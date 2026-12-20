@@ -1,0 +1,176 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The command line, for developers and scripts. It uses Mast.framework's functions as any other program would.
+
+use crate::effects::*;
+use crate::host;
+use crate::launch::{self, enter, leave, length, text_is};
+use crate::mac::Mac;
+use crate::own::{Buffer, fill, scratch};
+use crate::state::*;
+
+const HELP: &[u8] = b"mast runs Windows programs.
+
+  mast run [options] program.exe [arguments]   starts a program and waits; the exit code is the program's
+      --in folder                              it starts in this folder, which it sees as E:
+      --container id                           it uses this container instead of its own
+      --env NAME=value                         it gets this variable
+      --trace                                  its calls to Windows go to standard error
+  mast inspect program.exe                     says what a file is, without running it
+  mast containers                              lists containers
+  mast containers path id                      says where one is
+  mast containers delete id                    deletes one, with all that its programs wrote
+  mast doctor                                  says what Mast gets from this Mac
+  mast version
+";
+
+fn say(to: u64, b: &mut Buffer<Mac>) { host::write(to, b.at, b.size); }
+fn line(s: &Mac, to: u64, parts: &[u64]) {
+    let mut b = Buffer::new(s);
+    for i in 0..parts.len() { b.bytes(parts[i], length(parts[i])); }
+    b.byte(10);
+    say(to, &mut b);
+}
+fn w(s: &Mac, text: &[u8]) -> u64 { launch::words(s, text) }
+fn usage(s: &Mac, to: u64) -> u64 { let mut b = Buffer::new(s); b.text(HELP); say(to, &mut b); if to == 1 { 0 } else { 64 } }
+/// Says why something can't be done. The exit codes are those of a shell: 127 for no such program, 126 for one that
+/// doesn't run.
+fn failed(s: &Mac, what: u64, status: u64) -> u64 {
+    line(s, 2, &[w(s, b"mast: "), what, w(s, b": "), host::mast_strerror(status)]);
+    if status == launch::NOT_FOUND { 127 } else { 126 }
+}
+
+/// mast's main. It gives the exit code.
+pub fn run(count: u64, arguments: u64) -> u64 {
+    let s = enter();
+    let r = command(&s, count & 0xFFFFFFFF, arguments);
+    leave(s);
+    r
+}
+
+fn command(s: &Mac, count: u64, a: u64) -> u64 {
+    if count < 2 { return usage(s, 2); }
+    let (what, rest) = (peek(a + 8), a + 16);
+    let more = count - 2;
+    if text_is(what, b"run") { return run_program(s, rest); }
+    if text_is(what, b"inspect") && more == 1 { return inspect(s, peek(rest)); }
+    if text_is(what, b"containers") { return containers(s, rest, more); }
+    if text_is(what, b"doctor") && more == 0 { return doctor(s); }
+    if (text_is(what, b"version") || text_is(what, b"--version")) && more == 0 { line(s, 1, &[w(s, b"mast "), host::mast_version()]); return 0; }
+    if text_is(what, b"help") || text_is(what, b"--help") { return usage(s, 1); }
+    usage(s, 2)
+}
+
+/// `a` is the list of arguments after `run`, up to a 0.
+fn run_program(s: &Mac, a: u64) -> u64 {
+    let o = scratch(s, 40);
+    fill(o, 0, 40);
+    poke32(o, 40);
+    let mut variables = Buffer::new(s);
+    let mut a = a;
+    let mut chosen = 0u64;
+    loop {
+        let it = peek(a);
+        if it == 0 { return usage(s, 2); }
+        if peek8(it) != 45 { break; }
+        a += 8;
+        if text_is(it, b"--") { break; }
+        if text_is(it, b"--trace") { poke32(o + 36, 1); continue; }
+        let value = peek(a);
+        if value == 0 { return usage(s, 2); }
+        a += 8;
+        if text_is(it, b"--in") { poke(o + 8, value); }
+        else if text_is(it, b"--env") { variables.u64(value); }
+        else if text_is(it, b"--container") {
+            let to = scratch(s, 8);
+            let status = launch::open_container(value, to);
+            if status != 0 { return failed(s, value, status); }
+            chosen = peek(to);
+            poke(o + 24, chosen);
+        } else { return usage(s, 2); }
+    }
+    let program = peek(a);
+    if program == 0 { return usage(s, 2); }
+    variables.u64(0);
+    poke(o + 16, variables.at);
+    let to = scratch(s, 8);
+    let status = launch::launch(program, a + 8, o, to);
+    launch::free_container(chosen);
+    if status != 0 { return failed(s, program, status); }
+    let code = scratch(s, 4);
+    launch::wait(peek(to), code);
+    launch::release(peek(to));
+    let code = peek32(code);
+    // A shell sees eight bits of it. What isn't 0 stays so.
+    if code != 0 && code & 0xFF == 0 { 1 } else { code & 0xFF }
+}
+
+fn inspect(s: &Mac, path: u64) -> u64 {
+    let i = scratch(s, 600);
+    fill(i, 0, 600);
+    poke32(i, 600);
+    let status = launch::inspect(path, i);
+    if status != 0 { return failed(s, path, status); }
+    let machine = match peek32(i + 4) { 0x8664 => w(s, b"x86-64"), 0x14C => w(s, b"32-bit x86"), 0xAA64 => w(s, b"ARM64"), _ => w(s, b"other") };
+    let kind = if peek32(i + 12) != 0 { w(s, b"DLL") } else { match peek32(i + 8) { 2 => w(s, b"program with windows"), 3 => w(s, b"console program"), _ => w(s, b"driver or other") } };
+    line(s, 1, &[w(s, b"kind       "), kind]);
+    line(s, 1, &[w(s, b"processor  "), machine, w(s, if peek32(i + 16) != 0 { b", .NET" } else { b"" })]);
+    line(s, 1, &[w(s, b"company    "), i + 24]);
+    line(s, 1, &[w(s, b"product    "), i + 280]);
+    line(s, 1, &[w(s, b"signer     "), w(s, if peek32(i + 20) != 0 { b"named, not verified" } else { b"none" })]);
+    line(s, 1, &[w(s, b"container  "), if peek8(i + 536) != 0 { i + 536 } else { w(s, b"made at the first launch") }]);
+    0
+}
+
+fn containers(s: &Mac, a: u64, count: u64) -> u64 {
+    let to = scratch(s, 16);
+    if count == 0 || (count == 1 && text_is(peek(a), b"list")) {
+        let status = launch::list_containers(to, to + 8);
+        if status != 0 { return failed(s, w(s, b"containers"), status); }
+        for i in 0..peek(to + 8) {
+            let c = peek(peek(to) + 8 * i);
+            line(s, 1, &[launch::container_id(c), w(s, b"  "), launch::container_name(c)]);
+        }
+        launch::free_list(peek(to), peek(to + 8));
+        return 0;
+    }
+    if count != 2 { return usage(s, 2); }
+    let (what, id) = (peek(a), peek(a + 8));
+    let deletes = text_is(what, b"delete");
+    if !deletes && !text_is(what, b"path") { return usage(s, 2); }
+    let mut status = launch::open_container(id, to);
+    if status == 0 {
+        if deletes { status = launch::delete_container(peek(to)); } else { line(s, 1, &[launch::container_path(peek(to))]); }
+        launch::free_container(peek(to));
+    }
+    if status != 0 { return failed(s, id, status); }
+    0
+}
+
+fn system(s: &Mac, name: &[u8]) -> u64 {
+    let (at, size) = (scratch(s, 256), scratch(s, 8));
+    poke8(at, 0);
+    poke(size, 256);
+    host::sysctlbyname(w(s, name), at, size, 0, 0);
+    at
+}
+fn doctor(s: &Mac) -> u64 {
+    let caps = scratch(s, 16);
+    fill(caps, 0, 16);
+    poke32(caps, 16);
+    let status = launch::capabilities(caps);
+    line(s, 1, &[w(s, b"mast               "), host::mast_version()]);
+    line(s, 1, &[w(s, b"macOS              "), system(s, b"kern.osproductversion")]);
+    line(s, 1, &[w(s, b"chip               "), system(s, b"machdep.cpu.brand_string")]);
+    if status != 0 { line(s, 1, &[w(s, b"mast-host          "), host::mast_strerror(status)]); return 1; }
+    let names: [&[u8]; 3] = [b"4 KB pages         ", b"x86 memory order   ", b"address space      "];
+    let mut all = true;
+    for i in 0..3u64 {
+        let there = peek32(caps + 4 + 4 * i) != 0;
+        if !there { all = false; }
+        line(s, 1, &[w(s, names[i as usize]), w(s, if there { b"yes" } else { b"no" })]);
+    }
+    line(s, 1, &[w(s, b"graphics bridges   "), w(s, b"none in this version")]);
+    if all { 0 } else { 1 }
+}

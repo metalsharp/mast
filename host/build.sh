@@ -2,32 +2,49 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# host/build.sh: links mast-host.app into build/ and signs it.
+# host/build.sh: puts build/mast.framework together from what the other parts built, and signs it.
 #
 # 4 KB pages and x86's memory ordering need the entitlement com.apple.developer.cross-architecture-support, which
-# only a provisioning profile gives. MAST_IDENTITY names the certificate and MAST_PROFILE the profile's file. The
-# bundle takes the identifier that the profile is for.
+# only a provisioning profile gives. MAST_IDENTITY names the certificate and MAST_PROFILE the profile's file.
+# mast-host takes the identifier that the profile is for.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 : "${MAST_IDENTITY:?the signing certificate}" "${MAST_PROFILE:?the provisioning profile}"
-app=build/mast-host.app
-target=(-target arm64-apple-macos27.0)
-mkdir -p build/host
-for part in dispatch shims entry; do
-  clang "${target[@]}" -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"
-done
-clang "${target[@]}" -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
-clang "${target[@]}" -c cpu/host.s -o build/host/cpu-host.o
-clang "${target[@]}" -c build/tables.s -o build/host/tables.o
-clang "${target[@]}" -c build/text.s -o build/host/text.o
-clang "${target[@]}" -c host/main.s -o build/host/main.o
-rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+framework=build/mast.framework
+version=$framework/Versions/A
+app=$version/Helpers/mast-host.app
+compile() { clang -target arm64-apple-macos27.0 "$@"; }
+
+rm -rf build/host "$framework"
+mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources}
+for part in dispatch shims entry launch; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
+compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
+compile -c cpu/host.s -o build/host/cpu-host.o
+compile -c build/tables.s -o build/host/tables.o
+compile -c build/text.s -o build/host/text.o
+
+# All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.
+sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > build/host/visible
+printf '_mast_host_main\n_mast_command\n' >> build/host/visible
+compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/runtime.o build/cpu.o \
+  -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip
+compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
+  -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
 # The kernel sets the __GUEST segment aside before anything else gets memory, so that programs find their usual
 # place at 5 GB free, see docs/platform-facts.md.
-clang "${target[@]}" -o "$app/Contents/MacOS/mast-host" build/host/*.o build/runtime.o build/cpu.o \
-  -Wl,-segaddr,__GUEST,0x13a000000 -Wl,-segprot,__GUEST,-,- -Wl,-dead_strip
+compile -o "$app/Contents/MacOS/mast-host" host/guest-space.s "$version/Libraries/libmast.dylib" \
+  -Wl,-segaddr,__GUEST,0x13a000000 -Wl,-segprot,__GUEST,-,- -Wl,-rpath,@executable_path/../../../../Libraries
+compile -o "$version/Helpers/mast" host/mast.s "$version/Libraries/libmast.dylib" -Wl,-rpath,@executable_path/../Libraries
+
+cp include/mast.h "$version/Headers/"
+cp resources/Info.plist LICENSE "$version/Resources/"
+cp -R build/resources/system build/resources/system.hive "$version/Resources/"
+cp -R resources/files/. "$version/Resources/system/"
+grep -v '^#' resources/folders | while IFS= read -r folder; do mkdir -p "$version/Resources/system/$folder"; done
+ln -s A "$framework/Versions/Current"
+for name in mast Headers Libraries Helpers Resources; do ln -s "Versions/Current/$name" "$framework/$name"; done
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 security cms -D -i "$MAST_PROFILE" -o "$work/profile.plist" 2>/dev/null
@@ -38,7 +55,10 @@ identifier=$(plutil -extract 'com\.apple\.application-identifier' raw -o - "$wor
 cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "${identifier#*.}" "$app/Contents/Info.plist"
 cp "$MAST_PROFILE" "$app/Contents/embedded.provisionprofile"
-xattr -cr "$app"
-codesign --force --options runtime --timestamp=none --entitlements "$work/entitlements.plist" --sign "$MAST_IDENTITY" "$app" 2>&1 |
-  grep -v 'replacing existing signature' || true
-codesign --verify --strict "$app"
+xattr -cr "$framework"
+sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$@" 2>&1 | grep -v 'replacing existing signature' || true; }
+sign "$version/Libraries/libmast.dylib"
+sign --entitlements "$work/entitlements.plist" "$app"
+sign --identifier framework.mast.command "$version/Helpers/mast"
+sign "$framework"
+codesign --verify --strict --deep "$framework"

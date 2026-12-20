@@ -1,0 +1,655 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Mast.framework's functions, see `include/mast.h`: containers, and mast-host from the outside. They run in the
+//! process of whoever calls them, which needs no entitlement and has nothing of the guest in it.
+
+use crate::effects::*;
+use crate::host;
+use crate::image::{self, Facts};
+use crate::mac::{self, Mac};
+use crate::own::{Buffer, SCRATCH, SCRATCH_END, Wide, copy, fill, give_back, keep, same, scratch};
+use crate::state::*;
+use crate::text;
+
+pub const OK: u64 = 0;
+pub const INVALID_ARGUMENT: u64 = 1;
+pub const NOT_FOUND: u64 = 2;
+pub const ACCESS_DENIED: u64 = 3;
+pub const NOT_A_PROGRAM: u64 = 4;
+pub const IS_A_LIBRARY: u64 = 5;
+pub const UNSUPPORTED: u64 = 6;
+pub const BROKEN: u64 = 7;
+pub const IN_USE: u64 = 8;
+pub const SYSTEM_ERROR: u64 = 9;
+
+const SCRATCH_SIZE: u64 = 0x4000000;
+
+/// What a function of the API needs of its own: scratch space, and the record that says where it is.
+pub fn enter() -> Mac {
+    let s = Mac { thread: keep(THREAD_SIZE) };
+    s.set_t(PROCESS, keep(PROCESS_SIZE));
+    s.set_t(SCRATCH, mac::large(SCRATCH_SIZE));
+    s.set_t(SCRATCH_END, s.t(SCRATCH) + SCRATCH_SIZE);
+    s
+}
+pub fn leave(s: Mac) {
+    host::munmap(s.t(SCRATCH_END) - SCRATCH_SIZE, SCRATCH_SIZE);
+    give_back(s.t(PROCESS));
+    give_back(s.thread);
+}
+fn finish(s: Mac, r: Result<(), u64>) -> u64 { leave(s); match r { Ok(()) => OK, Err(e) => e } }
+
+fn host_error(e: u64) -> u64 {
+    match e { 2 | 20 => NOT_FOUND, 1 | 13 | 30 => ACCESS_DENIED, _ => SYSTEM_ERROR }
+}
+fn ok(result: u64) -> Result<(), u64> { if result & 0xFFFFFFFF == 0 { Ok(()) } else { Err(host_error(mac::number())) } }
+
+pub fn length(at: u64) -> u64 { host::strlen(at) }
+fn add(b: &mut Buffer<Mac>, at: u64) { b.bytes(at, length(at)); }
+pub fn text_is(at: u64, words: &[u8]) -> bool { starts(at, words) && peek8(at + words.len() as u64) == 0 }
+pub fn starts(at: u64, words: &[u8]) -> bool {
+    for i in 0..words.len() { if peek8(at + i as u64) != words[i] as u64 { return false; } }
+    true
+}
+fn keep_text(at: u64, size: u64) -> u64 { let p = keep(size + 1); copy(p, at, size); p }
+fn joined(s: &Mac, folder: u64, name: &[u8]) -> u64 {
+    let mut b = Buffer::new(s);
+    add(&mut b, folder);
+    b.text(name);
+    b.ended()
+}
+/// A path without links, `.` and `..`.
+fn real(s: &Mac, path: u64) -> Result<u64, u64> {
+    let to = scratch(s, 1024);
+    if path == 0 || peek8(path) == 0 { return Err(INVALID_ARGUMENT); }
+    if host::realpath(path, to) == 0 { return Err(host_error(mac::number())); }
+    Ok(to)
+}
+
+// Where things are.
+
+/// The framework's folder Versions/A, from the place of this library in Libraries.
+pub fn installation(s: &Mac) -> Result<u64, u64> {
+    let info = scratch(s, 32);
+    if host::dladdr(host::exports(), info) & 0xFFFFFFFF == 0 { return Err(BROKEN); }
+    let path = real(s, peek(info))?;
+    let mut n = length(path);
+    let mut slashes = 0u64;
+    while n > 0 && slashes < 2 { n -= 1; if peek8(path + n) == 47 { slashes += 1; } }
+    if n == 0 { return Err(BROKEN); }
+    poke8(path + n, 0);
+    Ok(path)
+}
+/// The folder that has all containers. MAST_CONTAINERS names another one, for tests.
+fn containers(s: &Mac) -> Result<u64, u64> {
+    let mut b = Buffer::new(s);
+    b.text(b"MAST_CONTAINERS");
+    let other = host::getenv(b.ended());
+    let mut b = Buffer::new(s);
+    if other != 0 && peek8(other) != 0 { add(&mut b, other); } else {
+        let mut h = Buffer::new(s);
+        h.text(b"HOME");
+        let mut home = host::getenv(h.ended());
+        if home == 0 || peek8(home) == 0 {
+            // struct passwd: pw_dir.
+            let user = host::getpwuid(host::getuid());
+            if user == 0 { return Err(SYSTEM_ERROR); }
+            home = peek(user + 48);
+        }
+        add(&mut b, home);
+        b.text(b"/Library/Application Support/Mast/Containers");
+    }
+    Ok(b.ended())
+}
+/// Makes a folder and those above it that aren't there.
+fn make_all(path: u64) -> Result<(), u64> {
+    let mut i = 1u64;
+    loop {
+        let c = peek8(path + i);
+        if c == 47 || c == 0 {
+            poke8(path + i, 0);
+            let made = host::mkdir(path, 0o700);
+            let e = if made & 0xFFFFFFFF == 0 { 17 } else { mac::number() };
+            poke8(path + i, c);
+            // It is there already, or is a volume's folder that is.
+            if e != 17 && c == 0 { return Err(host_error(e)); }
+            if c == 0 { return Ok(()); }
+        }
+        i += 1;
+    }
+}
+
+// Which container a program belongs to.
+
+const IDENTITY: &[u8] = b"framework.mast.identity";
+const NAME: &[u8] = b"framework.mast.name";
+
+fn hash(s: &Mac, at: u64, size: u64) -> u64 { let to = scratch(s, 32); host::CC_SHA256(at, size, to); to }
+fn letters(s: &Mac, at: u64) -> u64 {
+    let mut b = Buffer::new(s);
+    for i in 0..16u64 { b.hex(peek8(at + i), 2, false); }
+    b.ended()
+}
+/// Whether a name in a version resource is more than what a project template puts there.
+fn usable(name: Wide) -> bool { name.count != 0 && !name.starts(b"TODO:") && !name.starts(b"<") }
+
+fn narrow(s: &Mac, w: Wide) -> (u64, u64) { let (at, n, _) = text::narrow(s, text::UTF8, w, 63); (at, n) }
+
+/// The identity that the file itself gives: of the product, its maker and its signer.
+fn own_identity(s: &Mac, facts: &Facts) -> Option<u64> {
+    if !usable(facts.company) || !usable(facts.product) { return None; }
+    let mut b = Buffer::new(s);
+    let (at, n) = narrow(s, facts.company);
+    b.bytes(at, n);
+    b.byte(0);
+    let (at, n) = narrow(s, facts.product);
+    b.bytes(at, n);
+    b.byte(0);
+    b.bytes(facts.signer.at, facts.signer.size);
+    Some(letters(s, hash(s, b.at, b.size)))
+}
+fn folder_of(s: &Mac, program: u64) -> u64 {
+    let mut n = length(program);
+    while n > 1 && peek8(program + n - 1) != 47 { n -= 1; }
+    if n > 1 { n -= 1; }
+    let mut b = Buffer::new(s);
+    b.bytes(program, n);
+    b.ended()
+}
+/// The identity that the program's folder keeps, so that it moves with it. A folder that can't be written has that
+/// of its path.
+fn folder_identity(s: &Mac, program: u64, make: bool) -> Result<Option<u64>, u64> {
+    let folder = folder_of(s, program);
+    let file = mac::open_path(folder, O_FOLDER).map_err(host_error)?;
+    let id = scratch(s, 16);
+    let mut found = s.attribute(file, IDENTITY, id, 16) == Ok(16);
+    if !found && make {
+        s.random(id, 16);
+        if s.set_attribute(file, IDENTITY, id, 16).is_err() { copy(id, hash(s, folder, length(folder)), 16); }
+        found = true;
+    }
+    s.close(file);
+    Ok(if found { Some(letters(s, id)) } else { None })
+}
+
+/// The container that the program's own file lies in, if any. A tool in the folder of an installed program belongs to it.
+fn around(s: &Mac, program: u64) -> Result<Option<u64>, u64> {
+    let all = containers(s)?;
+    let Ok(all) = real(s, all) else { return Ok(None); };
+    let n = length(all);
+    if length(program) <= n + 1 || !same(all, program, n) || peek8(program + n) != 47 { return Ok(None); }
+    let mut b = Buffer::new(s);
+    let mut i = n + 1;
+    while peek8(program + i) != 47 { if peek8(program + i) == 0 { return Ok(None); } b.byte(peek8(program + i)); i += 1; }
+    Ok(Some(b.ended()))
+}
+
+fn look(s: &Mac, path: u64) -> Result<Facts, u64> {
+    let file = mac::open_path(path, O_READ).map_err(host_error)?;
+    let facts = match s.stat_open(file) {
+        Ok(it) => if it.kind != PLAIN { Err(NOT_A_PROGRAM) } else { image::read(s, file).map_err(|_| NOT_A_PROGRAM) },
+        Err(e) => Err(host_error(e)),
+    };
+    s.close(file);
+    facts
+}
+fn identity(s: &Mac, program: u64, facts: &Facts, make: bool) -> Result<Option<u64>, u64> {
+    if let Some(id) = around(s, program)? { return Ok(Some(id)); }
+    if let Some(id) = own_identity(s, facts) { return Ok(Some(id)); }
+    folder_identity(s, program, make)
+}
+
+// Containers. One in memory is its id, its name and its path.
+
+const C_ID: u64 = 0;
+const C_NAME: u64 = 8;
+const C_PATH: u64 = 16;
+
+/// An id is letters, digits and a few signs, so that it is never a path.
+fn good_id(id: u64) -> bool {
+    let mut i = 0u64;
+    loop {
+        let c = peek8(id + i);
+        if c == 0 { return i != 0 && i < 64; }
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 45) { return false; }
+        i += 1;
+    }
+}
+/// The container's object, if it is there.
+fn container(s: &Mac, id: u64) -> Result<u64, u64> {
+    if id == 0 || !good_id(id) { return Err(INVALID_ARGUMENT); }
+    let all = real(s, containers(s)?)?;
+    let mut b = Buffer::new(s);
+    add(&mut b, all);
+    b.byte(47);
+    add(&mut b, id);
+    let path = b.ended();
+    let file = mac::open_path(path, O_FOLDER).map_err(host_error)?;
+    let name = scratch(s, 1024);
+    let n = match s.attribute(file, NAME, name, 1023) { Ok(n) => n, Err(_) => 0 };
+    s.close(file);
+    let c = keep(24);
+    poke(c + C_ID, keep_text(id, length(id)));
+    poke(c + C_NAME, keep_text(name, n));
+    poke(c + C_PATH, keep_text(path, b.size));
+    Ok(c)
+}
+/// A new container is a folder with an empty hive and a name for people.
+fn make_container(s: &Mac, id: u64, name: u64, size: u64) -> Result<u64, u64> {
+    match container(s, id) { Err(NOT_FOUND) => {} r => return r }
+    let mut b = Buffer::new(s);
+    let all = containers(s)?;
+    add(&mut b, all);
+    b.byte(47);
+    add(&mut b, id);
+    let path = b.ended();
+    if host::mkdir(path, 0o700) & 0xFFFFFFFF != 0 { make_all(path)?; }
+    let file = mac::open_path(path, O_FOLDER).map_err(host_error)?;
+    let _ = s.set_attribute(file, NAME, name, least(size, 1000));
+    let mut n = Buffer::new(s);
+    n.text(b".mast.registry");
+    let hive = s.open(file, n.ended(), O_WRITE | O_CREATE);
+    s.close(file);
+    s.close(hive.map_err(host_error)?);
+    container(s, id)
+}
+fn container_for(s: &Mac, program: u64, facts: &Facts) -> Result<u64, u64> {
+    let Some(id) = identity(s, program, facts, true)? else { return Err(SYSTEM_ERROR); };
+    // Its name is the product's, or else the file's.
+    let (name, size) = if usable(facts.product) && own_identity(s, facts) != None { narrow(s, facts.product) } else {
+        let mut n = length(program);
+        while n > 0 && peek8(program + n - 1) != 47 { n -= 1; }
+        (program + n, length(program) - n)
+    };
+    make_container(s, id, name, size)
+}
+
+pub fn free_container(c: u64) -> u64 {
+    if c != 0 { give_back(peek(c + C_ID)); give_back(peek(c + C_NAME)); give_back(peek(c + C_PATH)); give_back(c); }
+    0
+}
+pub fn container_id(c: u64) -> u64 { if c == 0 { 0 } else { peek(c + C_ID) } }
+pub fn container_name(c: u64) -> u64 { if c == 0 { 0 } else { peek(c + C_NAME) } }
+pub fn container_path(c: u64) -> u64 { if c == 0 { 0 } else { peek(c + C_PATH) } }
+
+pub fn container_of(path: u64, to: u64) -> u64 {
+    if path == 0 || to == 0 { return INVALID_ARGUMENT; }
+    poke(to, 0);
+    let s = enter();
+    let r = match real(&s, path) { Ok(p) => match look(&s, p) { Ok(f) => container_for(&s, p, &f), Err(e) => Err(e) }, Err(e) => Err(e) };
+    finish(s, r.map(|c| poke(to, c)))
+}
+pub fn open_container(id: u64, to: u64) -> u64 {
+    if id == 0 || to == 0 { return INVALID_ARGUMENT; }
+    poke(to, 0);
+    let s = enter();
+    let r = container(&s, id);
+    finish(s, r.map(|c| poke(to, c)))
+}
+fn list(s: &Mac, to: u64, count: u64) -> Result<(), u64> {
+    let mut found = Buffer::new(s);
+    match mac::open_path(containers(s)?, O_FOLDER) {
+        Ok(file) => {
+            let names = s.list(file);
+            s.close(file);
+            let (at, size) = names.map_err(host_error)?;
+            let mut i = 0u64;
+            while i < size {
+                if good_id(at + i + 1) { if let Ok(c) = container(s, at + i + 1) { found.u64(c); } }
+                i += length(at + i + 1) + 2;
+            }
+        }
+        Err(2) => {}
+        Err(e) => return Err(host_error(e)),
+    }
+    poke(count, found.size / 8);
+    found.u64(0);
+    poke(to, keep_text(found.at, found.size));
+    Ok(())
+}
+pub fn list_containers(to: u64, count: u64) -> u64 {
+    if to == 0 || count == 0 { return INVALID_ARGUMENT; }
+    poke(to, 0);
+    poke(count, 0);
+    let s = enter();
+    let r = list(&s, to, count);
+    finish(s, r)
+}
+pub fn free_list(list: u64, count: u64) -> u64 {
+    if list != 0 { for i in 0..count { free_container(peek(list + 8 * i)); } give_back(list); }
+    0
+}
+
+/// Deletes what is in a folder. It goes by descriptors and follows no links, so it stays inside.
+fn empty(s: &Mac, folder: u64) -> Result<(), u64> {
+    let (at, size) = s.list(folder).map_err(host_error)?;
+    let mut i = 0u64;
+    while i < size {
+        let (kind, name) = (peek8(at + i), at + i + 1);
+        i += length(name) + 2;
+        if text_is(name, b".") || text_is(name, b"..") { continue; }
+        if kind == FOLDER {
+            let mark = s.t(SCRATCH);
+            let inner = s.open(folder, name, O_FOLDER | 0x100).map_err(host_error)?; // O_NOFOLLOW
+            let r = empty(s, inner);
+            s.close(inner);
+            s.set_t(SCRATCH, mark);
+            r?;
+        }
+        s.remove(folder, name, kind == FOLDER).map_err(host_error)?;
+    }
+    Ok(())
+}
+fn delete(s: &Mac, c: u64) -> Result<(), u64> {
+    let file = mac::open_path(peek(c + C_PATH), O_FOLDER).map_err(host_error)?;
+    let mut n = Buffer::new(s);
+    n.text(b".mast.registry");
+    // Every program in the container holds a lock on its hive.
+    let hive = s.open(file, n.ended(), O_READ);
+    let free = match hive { Ok(h) => s.lock(h, true), Err(_) => true };
+    let r = if free { empty(s, file) } else { Err(IN_USE) };
+    if let Ok(h) = hive { s.close(h); }
+    s.close(file);
+    r?;
+    ok(host::rmdir(peek(c + C_PATH)))
+}
+pub fn delete_container(c: u64) -> u64 {
+    if c == 0 { return INVALID_ARGUMENT; }
+    let s = enter();
+    let r = delete(&s, c);
+    finish(s, r)
+}
+
+// Looking at a program.
+
+fn put_text(s: &Mac, to: u64, room: u64, w: Wide) {
+    // Whole characters only: the text gets shorter until it fits.
+    let mut count = w.count;
+    loop {
+        let (at, n) = narrow(s, w.first(count));
+        if n < room { copy(to, at, n); return; }
+        count -= 1;
+    }
+}
+fn inspected(s: &Mac, path: u64, to: u64) -> Result<(), u64> {
+    let program = real(s, path)?;
+    let facts = look(s, program)?;
+    let b = scratch(s, 600);
+    fill(b, 0, 600);
+    let h = facts.headers;
+    poke32(b + 4, h.machine);
+    poke32(b + 8, h.subsystem);
+    poke32(b + 12, h.library as u64);
+    poke32(b + 16, h.managed as u64);
+    poke32(b + 20, (facts.signer.size != 0) as u64);
+    put_text(s, b + 24, 256, facts.company);
+    put_text(s, b + 280, 256, facts.product);
+    match identity(s, program, &facts, false) { Ok(Some(id)) => copy(b + 536, id, length(id)), _ => {} }
+    copy(to + 4, b + 4, least(peek32(to), 600) - 4);
+    Ok(())
+}
+pub fn inspect(path: u64, to: u64) -> u64 {
+    if path == 0 || to == 0 || peek32(to) < 24 { return INVALID_ARGUMENT; }
+    let s = enter();
+    let r = inspected(&s, path, to);
+    finish(s, r)
+}
+
+// Processes. `gate` keeps the fields and the process id in step, and `turn` lets one thread at a time wait.
+
+const P_ID: u64 = 0;
+const P_REPORT: u64 = 8;
+const P_CODE: u64 = 16;
+const P_DONE: u64 = 24;
+const P_HOLDERS: u64 = 32;
+const P_ENDED: u64 = 40;
+const P_PIPES: u64 = 48; // three descriptors and one, which is 0 for none
+const GATE: u64 = 80; // a pthread_mutex_t has 64 bytes
+const TURN: u64 = 144;
+const P_SIZE: u64 = 208;
+
+fn lock(m: u64) { host::pthread_mutex_lock(m); }
+fn unlock(m: u64) { host::pthread_mutex_unlock(m); }
+fn let_go(p: u64) {
+    lock(p + GATE);
+    let left = peek(p + P_HOLDERS) - 1;
+    poke(p + P_HOLDERS, left);
+    unlock(p + GATE);
+    if left == 0 {
+        host::close(peek(p + P_REPORT));
+        host::pthread_mutex_destroy(p + GATE);
+        host::pthread_mutex_destroy(p + TURN);
+        give_back(p);
+    }
+}
+
+/// Waits for the end and gives the exit code.
+fn await_end(p: u64) -> u64 {
+    lock(p + TURN);
+    if peek(p + P_DONE) == 0 {
+        let b = keep(128);
+        let mut got = 0u64;
+        loop {
+            let n = host::read(peek(p + P_REPORT), b + got, 4 - got);
+            if n == 0xFFFFFFFFFFFFFFFF { if mac::number() == 4 { continue; } break; }
+            got += n;
+            if n == 0 || got == 4 { break; }
+        }
+        // P_PID, with WEXITED and WNOWAIT, so that the id stays this process's until the gate is shut.
+        while host::waitid(1, peek(p + P_ID), b + 16, 0x24) & 0xFFFFFFFF != 0 && mac::number() == 4 {}
+        lock(p + GATE);
+        poke32(b + 8, 0);
+        host::waitpid(peek(p + P_ID), b + 8, 0);
+        let how = peek32(b + 8);
+        poke(p + P_CODE, if peek(p + P_ENDED) != 0 { 1 } else if got == 4 { peek32(b) }
+            else if how & 0x7F == 0 { (how >> 8) & 0xFF } else { crate::start::CANNOT_START + 1 });
+        poke(p + P_DONE, 1);
+        unlock(p + GATE);
+        give_back(b);
+    }
+    let code = peek(p + P_CODE);
+    unlock(p + TURN);
+    code
+}
+
+pub fn wait(p: u64, to: u64) -> u64 {
+    if p == 0 { return INVALID_ARGUMENT; }
+    let code = await_end(p);
+    if to != 0 { poke32(to, code); }
+    OK
+}
+/// Assembly makes a thread for this, with the record that has the process, the queue and the block.
+pub fn waiter(record: u64) -> u64 {
+    let p = peek(record);
+    poke(record + 24, await_end(p));
+    let_go(p);
+    if peek(record + 16) != 0 { host::deliver(record); } else { give_back(record); }
+    0
+}
+fn wait_apart(p: u64, queue: u64, block: u64) -> u64 {
+    let record = keep(32);
+    poke(record, p);
+    poke(record + 8, queue);
+    if block != 0 { host::dispatch_retain(queue); poke(record + 16, host::_Block_copy(block)); }
+    lock(p + GATE);
+    poke(p + P_HOLDERS, peek(p + P_HOLDERS) + 1);
+    unlock(p + GATE);
+    if host::start_waiter(record) & 0xFFFFFFFF == 0 { return OK; }
+    let_go(p);
+    if block != 0 { host::_Block_release(peek(record + 16)); host::dispatch_release(queue); }
+    give_back(record);
+    SYSTEM_ERROR
+}
+pub fn wait_async(p: u64, queue: u64, block: u64) -> u64 {
+    if p == 0 || queue == 0 || block == 0 { return INVALID_ARGUMENT; }
+    wait_apart(p, queue, block)
+}
+pub fn terminate(p: u64) -> u64 {
+    if p == 0 { return 0; }
+    lock(p + GATE);
+    if peek(p + P_DONE) == 0 { poke(p + P_ENDED, 1); host::kill(peek(p + P_ID), 9); }
+    unlock(p + GATE);
+    0
+}
+pub fn pipe_of(p: u64, which: u64) -> u64 {
+    let which = which & 0xFFFFFFFF;
+    if p == 0 || which > 2 { return 0xFFFFFFFFFFFFFFFF; }
+    peek(p + P_PIPES + 8 * which).wrapping_sub(1)
+}
+pub fn release(p: u64) -> u64 {
+    if p == 0 { return 0; }
+    lock(p + GATE);
+    let done = peek(p + P_DONE) != 0;
+    unlock(p + GATE);
+    // Something has to take the process's end, or it stays in the system's list.
+    if !done { wait_apart(p, 0, 0); }
+    let_go(p);
+    0
+}
+
+/// A pipe whose ends no other program gets.
+fn pipe(s: &Mac) -> Result<(u64, u64), u64> {
+    let b = scratch(s, 8);
+    ok(host::pipe(b))?;
+    host::fcntl(peek32(b), 2, 1); // F_SETFD, FD_CLOEXEC
+    host::fcntl(peek32(b + 4), 2, 1);
+    Ok((peek32(b), peek32(b + 4)))
+}
+
+/// Starts mast-host with these arguments after its name, which are addresses of texts, up to a 0. The text at
+/// `report` in them gets the number of the descriptor for the exit code.
+fn spawn(s: &Mac, root: u64, arguments: u64, environment: u64, stdio: u64) -> Result<u64, u64> {
+    let program = joined(s, root, b"/Helpers/mast-host.app/Contents/MacOS/mast-host");
+    let (report, report_in) = pipe(s)?;
+    let p = keep(P_SIZE);
+    host::pthread_mutex_init(p + GATE, 0);
+    host::pthread_mutex_init(p + TURN, 0);
+    poke(p + P_REPORT, report);
+    poke(p + P_HOLDERS, 1);
+    let (attributes, actions) = (scratch(s, 8), scratch(s, 8));
+    host::posix_spawnattr_init(attributes);
+    host::posix_spawn_file_actions_init(actions);
+    // POSIX_SPAWN_SETSIGDEF, SETSIGMASK and CLOEXEC_DEFAULT: nothing of the caller's signals and files but what is named here.
+    host::posix_spawnattr_setflags(attributes, 0x400C);
+    let (all, none) = (scratch(s, 4), scratch(s, 4));
+    poke32(all, 0xFFFFFFFF);
+    poke32(none, 0);
+    host::posix_spawnattr_setsigdefault(attributes, all);
+    host::posix_spawnattr_setsigmask(attributes, none);
+    host::posix_spawnattr_set_4k_page_size_np(attributes);
+    let mut r = OK;
+    let theirs = scratch(s, 24);
+    fill(theirs, 0, 24);
+    for i in 0..3u64 {
+        match stdio {
+            1 => match pipe(s) {
+                Ok((from, into)) => {
+                    let (mine, other) = if i == 0 { (into, from) } else { (from, into) };
+                    poke(p + P_PIPES + 8 * i, mine + 1);
+                    poke(theirs + 8 * i, other + 1);
+                    host::posix_spawn_file_actions_adddup2(actions, other, i);
+                }
+                Err(e) => r = e,
+            },
+            2 => { let null = words(s, b"/dev/null"); host::posix_spawn_file_actions_addopen(actions, i, null, 2, 0); }
+            _ => { if host::fcntl(i, 1, 0) & 0xFFFFFFFF != 0xFFFFFFFF { host::posix_spawn_file_actions_addinherit_np(actions, i); } }
+        }
+    }
+    host::posix_spawn_file_actions_adddup2(actions, report_in, 3);
+    if r == OK {
+        let id = scratch(s, 4);
+        let e = host::posix_spawn(id, program, actions, attributes, arguments, environment) & 0xFFFFFFFF;
+        if e != 0 { r = BROKEN; }
+        poke(p + P_ID, peek32(id));
+    }
+    host::posix_spawnattr_destroy(attributes);
+    host::posix_spawn_file_actions_destroy(actions);
+    host::close(report_in);
+    for i in 0..3u64 { if peek(theirs + 8 * i) != 0 { host::close(peek(theirs + 8 * i) - 1); } }
+    if r == OK { return Ok(p); }
+    for i in 0..3u64 { if peek(p + P_PIPES + 8 * i) != 0 { host::close(peek(p + P_PIPES + 8 * i) - 1); } }
+    let_go(p);
+    Err(r)
+}
+pub fn words(s: &Mac, w: &[u8]) -> u64 { let mut b = Buffer::new(s); b.text(w); b.ended() }
+
+/// mast_options, of which a caller may know only the first fields.
+fn option(o: u64, at: u64, wide: bool) -> u64 {
+    let size = if wide { 8u64 } else { 4 };
+    if o == 0 || peek32(o) < at + size { return 0; }
+    if wide { peek(o + at) } else { peek32(o + at) }
+}
+
+fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
+    let program = real(s, path)?;
+    let facts = look(s, program)?;
+    let h = facts.headers;
+    if h.library { return Err(IS_A_LIBRARY); }
+    if h.machine != 0x8664 || h.managed || (h.subsystem != 2 && h.subsystem != 3) { return Err(UNSUPPORTED); }
+    let root = installation(s)?;
+    let chosen = option(o, 24, true);
+    let (stdio, flags) = (option(o, 32, false), option(o, 36, false));
+    if stdio > 2 { return Err(INVALID_ARGUMENT); }
+    let work = option(o, 8, true);
+    let work = if work != 0 { real(s, work)? } else { words(s, b"") };
+    let place = if chosen != 0 { peek(chosen + C_PATH) } else {
+        let c = container_for(s, program, &facts)?;
+        let mut b = Buffer::new(s);
+        add(&mut b, peek(c + C_PATH));
+        free_container(c);
+        b.ended()
+    };
+    let mut a = Buffer::new(s);
+    a.u64(words(s, b"mast-host"));
+    a.u64(place);
+    a.u64(joined(s, root, b"/Resources"));
+    a.u64(program);
+    a.u64(work);
+    a.u64(words(s, b"3"));
+    let mut i = 0u64;
+    while arguments != 0 && peek(arguments + 8 * i) != 0 { a.u64(peek(arguments + 8 * i)); i += 1; }
+    a.u64(0);
+    let mut e = Buffer::new(s);
+    let mut own = peek(host::_NSGetEnviron());
+    while own != 0 && peek(own) != 0 { e.u64(peek(own)); own += 8; }
+    let mut more = option(o, 16, true);
+    while more != 0 && peek(more) != 0 {
+        let mut b = Buffer::new(s);
+        b.text(b"MAST_SET_");
+        add(&mut b, peek(more));
+        e.u64(b.ended());
+        more += 8;
+    }
+    if flags & 1 != 0 { e.u64(words(s, b"MAST_TRACE=1")); }
+    e.u64(0);
+    spawn(s, root, a.at, e.at, stdio)
+}
+pub fn launch(path: u64, arguments: u64, options: u64, to: u64) -> u64 {
+    if path == 0 || to == 0 { return INVALID_ARGUMENT; }
+    poke(to, 0);
+    let s = enter();
+    let r = start(&s, path, arguments, options);
+    finish(s, r.map(|p| poke(to, p)))
+}
+
+/// mast-host started with nothing but `-probe` says what it got, see `start::probe`.
+fn probe(s: &Mac) -> Result<u64, u64> {
+    let root = installation(s)?;
+    let mut a = Buffer::new(s);
+    a.u64(words(s, b"mast-host"));
+    a.u64(words(s, b"-probe"));
+    a.u64(0);
+    let p = spawn(s, root, a.at, peek(host::_NSGetEnviron()), 0)?;
+    let code = await_end(p);
+    let_go(p);
+    Ok(if code & 0xFFFFFF00 == 0x50524F00 { code & 0xFF } else { 0 })
+}
+pub fn capabilities(to: u64) -> u64 {
+    if to == 0 || peek32(to) < 16 { return INVALID_ARGUMENT; }
+    let s = enter();
+    let r = probe(&s);
+    let bits = match r { Ok(bits) => bits, Err(_) => 0 };
+    for i in 0..3u64 { poke32(to + 4 + 4 * i, (bits >> (i as u32)) & 1); }
+    finish(s, r.map(|_| ()))
+}

@@ -1,0 +1,179 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a program's file says of who made it, read without loading it: the version resource and the Authenticode
+//! signer. The file may say anything. Reads outside of what there is give 0, and every loop has an end.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, scratch};
+use crate::pe::{self, Headers};
+use crate::state::*;
+use crate::status::*;
+
+/// Some bytes, of which none is read past the end.
+#[derive(Clone, Copy)]
+pub struct Bytes { pub at: u64, pub size: u64 }
+
+const NONE: Bytes = Bytes { at: 0, size: 0 };
+
+impl Bytes {
+    fn has(self, from: u64, count: u64) -> bool { from <= self.size && count <= self.size - from }
+    fn u8(self, i: u64) -> u64 { if self.has(i, 1) { peek8(self.at + i) } else { 0 } }
+    fn u16(self, i: u64) -> u64 { if self.has(i, 2) { peek16(self.at + i) } else { 0 } }
+    fn u32(self, i: u64) -> u64 { if self.has(i, 4) { peek32(self.at + i) } else { 0 } }
+    fn part(self, from: u64, count: u64) -> Bytes { if self.has(from, count) { Bytes { at: self.at + from, size: count } } else { NONE } }
+    fn from(self, start: u64) -> Bytes { if start <= self.size { Bytes { at: self.at + start, size: self.size - start } } else { NONE } }
+    fn same(self, other: Bytes) -> bool { self.size == other.size && crate::own::same(self.at, other.at, self.size) }
+}
+
+/// What a file says.
+#[derive(Clone, Copy)]
+pub struct Facts { pub headers: Headers, pub company: Wide, pub product: Wide, pub signer: Bytes }
+
+/// Reads part of the file. No part that matters here is larger than 16 MB.
+fn fetch<S: Sys>(s: &S, file: u64, from: u64, size: u64) -> Bytes {
+    if size == 0 || size > 0x1000000 { return NONE; }
+    let at = scratch(s, size);
+    match s.read(file, at, size, Some(from)) { Ok(n) => Bytes { at, size: least(n, size) }, Err(_) => NONE }
+}
+
+pub fn read<S: Sys>(s: &S, file: u64) -> Result<Facts, u64> {
+    let (h, b) = pe::read_headers(s, file)?;
+    let start = Bytes { at: b, size: h.headers };
+    let nothing = Wide { at: 0, count: 0 };
+    let mut facts = Facts { headers: h, company: nothing, product: nothing, signer: NONE };
+    let wide = start.u16(h.at + 24) == 0x20B;
+    let directory = |i: u64| -> (u64, u64) {
+        let at = h.at + 24 + if wide { 112 } else { 96 } + 8 * i;
+        if i < h.directories { (start.u32(at), start.u32(at + 4)) } else { (0, 0) }
+    };
+    let (resources, size) = directory(pe::RESOURCES);
+    if resources != 0 && size >= 16 {
+        let version = version_block(s, file, &h, start, resources);
+        facts.company = text_of(version, b"CompanyName");
+        facts.product = text_of(version, b"ProductName");
+    }
+    // This one is a place in the file, unlike the others.
+    let (at, size) = directory(pe::CERTIFICATES);
+    if at != 0 && size > 8 {
+        let table = fetch(s, file, at, size);
+        // WIN_CERTIFICATE: its length, the revision, and 2 for PKCS #7.
+        if table.u16(6) == 2 { facts.signer = signer(table.part(8, least(table.u32(0), table.size).wrapping_sub(8))); }
+    }
+    Ok(facts)
+}
+
+/// Where an address in the image is in the file.
+fn place(h: &Headers, start: Bytes, address: u64) -> Option<u64> {
+    let mut i = 0u64;
+    while i < h.sections {
+        let x = h.section_table + 40 * i;
+        let (at, raw, from) = (start.u32(x + 12), start.u32(x + 16), start.u32(x + 20));
+        if address >= at && address - at < raw { return Some((from & !0x1FF) + address - at); }
+        i += 1;
+    }
+    None
+}
+
+/// One level of the resource tree: the entry with this number, or the first.
+fn entry<S: Sys>(s: &S, file: u64, table: u64, number: Option<u64>) -> Option<u64> {
+    let head = fetch(s, file, table, 16);
+    let count = head.u16(12) + head.u16(14);
+    let list = fetch(s, file, table + 16, 8 * count);
+    let mut i = 0u64;
+    while 8 * i + 8 <= list.size {
+        let hit = match number { Some(n) => list.u32(8 * i) == n, None => true };
+        if hit { return Some(list.u32(8 * i + 4)); }
+        i += 1;
+    }
+    None
+}
+
+fn version_block<S: Sys>(s: &S, file: u64, h: &Headers, start: Bytes, resources: u64) -> Bytes {
+    let Some(root) = place(h, start, resources) else { return NONE; };
+    let mut at = root;
+    // RT_VERSION, then the only name, then whatever language is first.
+    for number in [Some(16u64), None, None].iter() {
+        match entry(s, file, at, *number) { Some(e) => at = root + (e & 0x7FFFFFFF), None => return NONE }
+    }
+    let data = fetch(s, file, at, 16);
+    match place(h, start, data.u32(0)) { Some(from) => fetch(s, file, from, least(data.u32(4), 0x100000)), None => NONE }
+}
+
+/// A block of a version resource: its name, where its value starts, how large that is, and what is inside after it.
+fn block(b: Bytes) -> (Wide, u64, u64) {
+    let mut n = 0u64;
+    while b.u16(6 + 2 * n) != 0 { n += 1; }
+    let value = round_up(6 + 2 * n + 2, 4);
+    (Wide { at: b.at + 6, count: n }, value, b.u16(2) * if b.u16(4) != 0 { 2 } else { 1 })
+}
+/// The block inside another that has this name, or the first if there is no name.
+fn inside(b: Bytes, name: &[u8]) -> Bytes {
+    let (_, value, size) = block(b);
+    let mut at = round_up(value + size, 4);
+    while at + 6 < b.size {
+        let length = b.u16(at);
+        if length < 6 { break; }
+        let here = b.part(at, least(length, b.size - at));
+        if name.len() == 0 || block(here).0.is(name) { return here; }
+        at = round_up(at + length, 4);
+    }
+    NONE
+}
+fn text_of(version: Bytes, name: &[u8]) -> Wide {
+    let b = inside(inside(inside(version, b"StringFileInfo"), b""), name);
+    if b.size == 0 { return Wide { at: 0, count: 0 }; }
+    let (_, value, size) = block(b);
+    let text = b.part(value, least(size, b.size - least(value, b.size)));
+    let w = Wide { at: text.at, count: text.size / 2 };
+    let mut w = w.first(w.find(0));
+    while w.count != 0 && w.get(w.count - 1) == 32 { w = w.first(w.count - 1); }
+    while w.count != 0 && w.get(0) == 32 { w = w.from(1); }
+    w
+}
+
+/// An element of DER at the start of some bytes: its tag, what is in it, and all of it.
+fn element(b: Bytes) -> (u64, Bytes, Bytes) {
+    let first = b.u8(1);
+    let (mut size, mut head) = (first, 2u64);
+    if first & 0x80 != 0 {
+        let count = first & 0x7F;
+        if count == 0 || count > 4 { return (0, NONE, NONE); }
+        size = 0;
+        let mut i = 0u64;
+        while i < count { size = size << 8 | b.u8(2 + i); i += 1; }
+        head += count;
+    }
+    if !b.has(head, size) { return (0, NONE, NONE); }
+    (b.u8(0), b.part(head, size), b.part(0, head + size))
+}
+/// What comes after the first element.
+fn after(b: Bytes) -> Bytes { let (_, _, all) = element(b); if all.size == 0 { NONE } else { b.from(all.size) } }
+fn within(b: Bytes) -> Bytes { element(b).1 }
+
+/// The subject of the certificate that signed, as it is in a SignedData of PKCS #7 (RFC 2315). Nothing is verified:
+/// this tells programs apart, and gives them no rights.
+fn signer(b: Bytes) -> Bytes {
+    // ContentInfo is a type and, as [0], the SignedData: a version, algorithms, the content, certificates as [0],
+    // maybe lists of revoked ones as [1], and the signers.
+    let data = within(within(after(within(b))));
+    let rest = after(after(after(data)));
+    if element(rest).0 != 0xA0 { return NONE; }
+    let mut certificates = within(rest);
+    let mut signers = after(rest);
+    if element(signers).0 == 0xA1 { signers = after(signers); }
+    // The first signer has a version, and then the issuer and the serial number of its certificate.
+    let which = within(after(within(within(signers))));
+    let (_, _, issuer) = element(which);
+    let (_, _, serial) = element(after(which));
+    if issuer.size == 0 || serial.size == 0 { return NONE; }
+    while certificates.size != 0 {
+        // TBSCertificate: maybe a version as [0], the serial number, an algorithm, the issuer, the dates, the subject.
+        let mut c = within(within(certificates));
+        if element(c).0 == 0xA0 { c = after(c); }
+        let names = after(after(c));
+        if element(c).2.same(serial) && element(names).2.same(issuer) { return element(after(after(names))).2; }
+        certificates = after(certificates);
+    }
+    NONE
+}

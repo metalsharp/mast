@@ -1,6 +1,8 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// mast-host's own part: all else is in libmast.dylib.
+
 .text
 .p2align 2
 .globl _main
