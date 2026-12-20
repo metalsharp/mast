@@ -1,0 +1,78 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! oleaut32.dll's strings and variants. A BSTR points past the 4 bytes that hold its length in bytes, and two zero
+//! bytes follow its text; it lives on the process's heap. A VARIANT is 24 bytes: its type in the first two, and its
+//! value from byte 8.
+
+use crate::effects::*;
+use crate::heap;
+use crate::own::copy;
+use crate::process;
+use crate::state::*;
+
+const VT_BSTR: u64 = 8;
+const VT_DISPATCH: u64 = 9;
+const VT_UNKNOWN: u64 = 13;
+const VT_ARRAY: u64 = 0x2000;
+const VT_BYREF: u64 = 0x4000;
+const DISP_E_BADVARTYPE: u64 = 0x80020008;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+
+/// A BSTR of `bytes` bytes, copied from `from` if it isn't 0, or 0 if there is no room.
+fn new_string<S: Sys>(s: &S, from: u64, bytes: u64) -> Answer {
+    if bytes > 0x7FFFFFF0 { return Ok(0); }
+    let at = process::guest_keep(s, bytes + 6);
+    if at == 0 { return Ok(0); }
+    let p = s.span(at, bytes + 6, WRITE)?;
+    poke32(p, bytes);
+    if from != 0 && bytes != 0 { copy(p + 4, s.span(from, bytes, READ)?, bytes); }
+    poke16(p + 4 + bytes, 0);
+    poke8(p + 5 + bytes, 0);
+    Ok(at + 4)
+}
+fn free_string<S: Sys>(s: &S, b: u64) { if b != 0 { heap::free(s, s.p(HEAP), b - 4); } }
+
+pub fn SysAllocString<S: Sys>(s: &S, text: u64) -> Answer { if text == 0 { return Ok(0); } let n = s.length(text, 2)?; new_string(s, text, 2 * n) }
+pub fn SysAllocStringLen<S: Sys>(s: &S, text: u64, count: u64) -> Answer { new_string(s, text, 2 * (count & 0xFFFFFFFF)) }
+pub fn SysAllocStringByteLen<S: Sys>(s: &S, text: u64, count: u64) -> Answer { new_string(s, text, count & 0xFFFFFFFF) }
+pub fn SysFreeString<S: Sys>(s: &S, b: u64) -> Answer { free_string(s, b); Ok(0) }
+pub fn SysStringLen<S: Sys>(s: &S, b: u64) -> Answer { if b == 0 { Ok(0) } else { Ok(s.r32(b - 4)? / 2) } }
+pub fn SysStringByteLen<S: Sys>(s: &S, b: u64) -> Answer { if b == 0 { Ok(0) } else { s.r32(b - 4) } }
+fn replace<S: Sys>(s: &S, place: u64, new: u64, wanted: bool) -> Answer {
+    if new == 0 && wanted { return Ok(0); }
+    let old = s.r64(place)?;
+    free_string(s, old);
+    s.w64(place, new)?;
+    Ok(1)
+}
+pub fn SysReAllocString<S: Sys>(s: &S, place: u64, text: u64) -> Answer { let b = SysAllocString(s, text)?; replace(s, place, b, text != 0) }
+pub fn SysReAllocStringLen<S: Sys>(s: &S, place: u64, text: u64, count: u64) -> Answer { let b = SysAllocStringLen(s, text, count)?; replace(s, place, b, true) }
+
+pub fn VariantInit<S: Sys>(s: &S, v: u64) -> Answer { s.w16(v, 0)?; Ok(0) }
+/// Partial: an interface in it isn't released, and an array isn't destroyed; their memory stays.
+pub fn VariantClear<S: Sys>(s: &S, v: u64) -> Answer {
+    let kind = s.r16(v)?;
+    if kind & (VT_BYREF | VT_ARRAY) == 0 && kind == VT_BSTR { free_string(s, s.r64(v + 8)?); }
+    s.w16(v, 0)?;
+    Ok(0)
+}
+/// Partial: a VARIANT with an interface or an array isn't copied.
+pub fn VariantCopy<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    if to == from { return Ok(0); }
+    let kind = s.r16(from)?;
+    if kind & VT_BYREF == 0 && (kind & VT_ARRAY != 0 || kind == VT_DISPATCH || kind == VT_UNKNOWN) { return Ok(DISP_E_BADVARTYPE); }
+    VariantClear(s, to)?;
+    let p = s.span(to, 24, WRITE)?;
+    copy(p, s.span(from, 24, READ)?, 24);
+    if kind == VT_BSTR {
+        let b = s.r64(from + 8)?;
+        if b != 0 {
+            let n = s.r32(b - 4)?;
+            let c = new_string(s, b, n)?;
+            if c == 0 { s.w16(to, 0)?; return Ok(E_OUTOFMEMORY); }
+            s.w64(to + 8, c)?;
+        }
+    }
+    Ok(0)
+}

@@ -872,3 +872,64 @@ pub fn FlushViewOfFile<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
     let end = if size == 0 { base + whole } else { least(base + whole, (at + size + 0xFFF) & !0xFFF) };
     if s.flush_view(start, end - start) { Ok(1) } else { refuse(s, ACCESS_DENIED) }
 }
+
+// Access tokens and privileges. A token here holds no privilege that a program can enable: asking for one is told
+// ERROR_NOT_ALL_ASSIGNED, as Windows tells a process that lacks it. Each name has a LUID of Mast's own, which a
+// program only hands back.
+
+const PRIVILEGES: [&[u8]; 12] = [b"SeChangeNotifyPrivilege", b"SeBackupPrivilege", b"SeRestorePrivilege", b"SeSecurityPrivilege",
+    b"SeTakeOwnershipPrivilege", b"SeCreateSymbolicLinkPrivilege", b"SeLockMemoryPrivilege", b"SeDebugPrivilege",
+    b"SeShutdownPrivilege", b"SeIncreaseWorkingSetPrivilege", b"SeManageVolumePrivilege", b"SeSystemtimePrivilege"];
+const ERROR_NOT_ALL_ASSIGNED: u64 = 1300;
+const ERROR_NO_SUCH_PRIVILEGE: u64 = 1313;
+const FIRST_PRIVILEGE: u64 = 0x100;
+
+/// Partial: the token has no groups or privileges to ask about.
+pub fn OpenProcessToken<S: Sys>(s: &S, _process: u64, _access: u64, to: u64) -> Answer {
+    let o = object::new(object::TOKEN);
+    let h = match object::open(s, o) { Ok(h) => h, Err(_) => return fail(s, ERROR_NOT_ENOUGH_MEMORY) };
+    s.w64(to, h)?;
+    Ok(1)
+}
+fn privilege_of(name: Wide) -> u64 {
+    let mut i = 0u64;
+    while i < 12 {
+        let p = PRIVILEGES[i as usize];
+        if name.count == p.len() as u64 {
+            let mut k = 0u64;
+            while k < name.count && crate::own::lower(name.get(k)) == crate::own::lower(p[k as usize] as u64) { k += 1; }
+            if k == name.count { return FIRST_PRIVILEGE + i; }
+        }
+        i += 1;
+    }
+    0
+}
+fn looked_up<S: Sys>(s: &S, name: Wide, to: u64) -> Answer {
+    let n = privilege_of(name);
+    if n == 0 { return fail(s, ERROR_NO_SUCH_PRIVILEGE); }
+    s.w64(to, n)?;
+    Ok(1)
+}
+/// Partial: only the privileges that programs ask for most are known.
+pub fn LookupPrivilegeValueW<S: Sys>(s: &S, _system: u64, name: u64, to: u64) -> Answer { let w = s.wide(name)?; looked_up(s, w, to) }
+pub fn LookupPrivilegeValueA<S: Sys>(s: &S, _system: u64, name: u64, to: u64) -> Answer { let w = narrow_in(s, name)?; looked_up(s, w, to) }
+/// Partial: no privilege is held, so none changes; SeChangeNotifyPrivilege, which every process has, is no error.
+pub fn AdjustTokenPrivileges<S: Sys>(s: &S, token: u64, all: u64, new: u64, room: u64, old: u64, length: u64) -> Answer {
+    match object::get(s, token, object::TOKEN) { Ok(_) => {} Err(_) => return fail(s, ERROR_BAD_HANDLE) }
+    if old != 0 && room >= 4 { s.w32(old, 0)?; }
+    if length != 0 { s.w32(length, 4)?; }
+    let mut missing = false;
+    if all & 0xFF == 0 && new != 0 {
+        let count = s.r32(new)?;
+        let mut i = 0u64;
+        while i < count && i < 64 {
+            let (luid, attributes) = (s.r64(new + 4 + 12 * i)?, s.r32(new + 12 + 12 * i)?);
+            if attributes & 2 != 0 && luid != FIRST_PRIVILEGE { missing = true; }
+            i += 1;
+        }
+    }
+    set_last_error(s, if missing { ERROR_NOT_ALL_ASSIGNED } else { 0 });
+    Ok(1)
+}
+/// Large pages aren't to be had: Windows gives 0 then.
+pub fn GetLargePageMinimum<S: Sys>(_s: &S) -> Answer { Ok(0) }

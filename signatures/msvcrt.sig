@@ -21,6 +21,9 @@ data __initenv 8
 data __winitenv 8
 data _commode 4
 data _fmode 4
+data _iob 144
+?terminate@@YAXXZ = ucrtbase.terminate
+??1type_info@@UEAA@XZ guest partial
 
 module crt_io crt
 __iob_func ptr() implemented -

@@ -1,6 +1,7 @@
 # advapi32.dll: the registry, which is in kernelbase, and what else console programs ask it for.
 dll advapi32.dll 0x180C00000
 same kernelbase.dll RegOpenKeyExW RegOpenKeyExA RegOpenCurrentUser RegCreateKeyExW RegCreateKeyExA RegCloseKey RegFlushKey RegSetValueExW RegSetValueExA RegSetKeyValueW RegQueryValueExW RegQueryValueExA RegGetValueW RegGetValueA RegDeleteValueW RegDeleteValueA RegDeleteKeyExW RegDeleteKeyExA RegDeleteTreeW RegDeleteTreeA RegEnumKeyExW RegEnumKeyExA RegEnumValueW RegEnumValueA RegQueryInfoKeyW RegQueryInfoKeyA
+same kernelbase.dll OpenProcessToken AdjustTokenPrivileges LookupPrivilegeValueW LookupPrivilegeValueA GetFileSecurityW SetFileSecurityW
 
 module k_reg winreg
 RegOpenKeyW i32(handle,wstr,ptr) implemented

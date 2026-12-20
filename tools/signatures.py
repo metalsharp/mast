@@ -48,6 +48,8 @@ class Function:
 class Library:
     def __init__(self, name, base):
         self.name, self.base, self.exports, self.data = name, base, {}, {}
+        # The exports whose ordinal Windows fixes, which programs import by number.
+        self.ordinals = {}
 
 
 def page(header, name):
@@ -113,6 +115,8 @@ def read():
                             wrong('no type ' + t)
                     f = Function(words[0], module, m.group(1), arguments)
                     rest = words[2:]
+                    if rest and rest[0].startswith('@'):
+                        library.ordinals[words[0]] = int(rest.pop(0)[1:])
                     if rest and rest[0].startswith('service:'):
                         f.service = int(rest.pop(0)[8:], 16)
                     if rest and rest[0].split(':')[0] == 'host':
@@ -234,7 +238,15 @@ def image(library, code):
     names = sorted(list(library.exports) + list(library.data), key=lambda n: n.encode())
     exports_at = 0x1000 + aligned(len(text), 4096)
     count = len(names)
-    tables = 40 + 4 * count + 4 * count + 2 * count
+    # The ordinal of each name: the fixed ones, and the free numbers from 1 for the rest.
+    ordinal, used, free = dict(library.ordinals), set(library.ordinals.values()), 1
+    for name in names:
+        if name not in ordinal:
+            while free in used:
+                free += 1
+            ordinal[name], free = free, free + 1
+    slots = max(ordinal.values()) if ordinal else 0
+    tables = 40 + 4 * slots + 4 * count + 2 * count
     strings = bytearray(library.name.encode() + b'\0')
     name_at, target = [], []
     for name in names:
@@ -248,12 +260,15 @@ def image(library, code):
             strings += row.encode() + b'\0'
     exports_size = tables + len(strings)
     data_at = exports_at + aligned(exports_size, 4096)
+    target = [0] * slots
     for name in names:
         row = library.exports.get(name)
-        target.append(data_at + places['data ' + name] if name in library.data else forwards[name] if name in forwards else places[row.key])
-    exports = struct.pack('<IIHHIIIIIII', 0, 0, 0, 0, exports_at + tables, 1, count, count, exports_at + 40, exports_at + 40 + 4 * count,
-                          exports_at + 40 + 8 * count)
-    exports += struct.pack('<%dI' % count, *target) + struct.pack('<%dI' % count, *name_at) + struct.pack('<%dH' % count, *range(count)) + strings
+        target[ordinal[name] - 1] = (data_at + places['data ' + name] if name in library.data else forwards[name] if name in forwards
+                                     else places[row.key])
+    exports = struct.pack('<IIHHIIIIIII', 0, 0, 0, 0, exports_at + tables, 1, slots, count, exports_at + 40, exports_at + 40 + 4 * slots,
+                          exports_at + 40 + 4 * slots + 4 * count)
+    exports += (struct.pack('<%dI' % slots, *target) + struct.pack('<%dI' % count, *name_at)
+                + struct.pack('<%dH' % count, *[ordinal[n] - 1 for n in names]) + strings)
     sections = [(b'.text', 0x1000, bytes(text), 0x60000020), (b'.rdata', exports_at, exports, 0x40000040)]
     end = data_at
     if data:
@@ -474,6 +489,7 @@ def build(clang):
             if found:
                 lines.append('%s\t%s\t%s\n' % (library.name.lower(), name, found))
         lines += ['%s\t%s\timplemented\n' % (library.name.lower(), name) for name in library.data]
+        lines += ['%s\t#%d\t%s\n' % (library.name.lower(), number, status(library, name)) for name, number in library.ordinals.items()]
     write(os.path.join(BUILD, 'resources/signatures.db'), ''.join(sorted(lines, key=lambda l: l.encode())))
     write(os.path.join(BUILD, 'signatures.json'), '[\n' + ',\n'.join(json.dumps(r) for r in rows) + '\n]\n')
     print('%d functions, %s' % (len(functions), ', '.join('%s %d' % (l.name, len(l.exports)) for l in libraries.values())))

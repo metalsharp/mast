@@ -495,3 +495,28 @@ RtlAddFunctionTable = ntdll.RtlAddFunctionTable
 RtlDeleteFunctionTable = ntdll.RtlDeleteFunctionTable
 RtlCompareMemory = ntdll.RtlCompareMemory
 DebugBreak = ntdll.DbgBreakPoint
+
+module k_base securitybaseapi
+OpenProcessToken bool(handle,u32,ptr) partial processthreadsapi
+AdjustTokenPrivileges bool(handle,bool,ptr,u32,ptr,ptr) partial
+LookupPrivilegeValueW bool(wstr,wstr,ptr) partial winbase
+LookupPrivilegeValueA bool(str,str,ptr) partial winbase
+GetLargePageMinimum u64() implemented memoryapi
+
+module k_files fileapi
+GetLogicalDriveStringsW u32(u32,ptr) implemented
+SetFileApisToOEM void() partial
+SetFileApisToANSI void() implemented
+AreFileApisANSI bool() partial
+MoveFileWithProgressW bool(wstr,wstr,ptr,ptr,u32) partial winbase
+FindFirstStreamW handle(wstr,u32,ptr,u32) stub 0xFFFFFFFFFFFFFFFF 1
+FindNextStreamW bool(handle,ptr) stub 0 38
+GetFileSecurityW bool(wstr,u32,ptr,u32,ptr) stub 0 50 securitybaseapi
+SetFileSecurityW bool(wstr,u32,ptr) stub 0 50 securitybaseapi
+
+module k_files ioapiset
+DeviceIoControl bool(handle,u32,ptr,u32,ptr,u32,ptr,ptr) stub 0 1
+
+module k_text winbase
+FileTimeToDosDateTime bool(ptr,ptr,ptr) implemented
+DosDateTimeToFileTime bool(u16,u16,ptr) implemented
