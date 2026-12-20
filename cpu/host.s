@@ -288,6 +288,10 @@ _x86_host_memory:
     mov x5, #0
     b _mmap
 
+.globl _x86_host_release
+_x86_host_release:
+    b _munmap
+
 .globl _x86_host_writable
 _x86_host_writable:
     cmp x0, #0

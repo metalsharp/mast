@@ -7,7 +7,7 @@
 # call of the API, and the tests under fake effects.
 set -euo pipefail
 cd "$(dirname "$0")/src"
-allowed=" check command dispatch fake host launch mac own start tables trials "
+allowed=" check command dispatch fake host launch mac own start tables translations trials "
 bad=0
 for file in *.rt; do
   module=${file%.rt}

@@ -8,5 +8,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 cp runtime/imports runtime/test/imports   # the same functions of the host as the runtime
 JOBS="${JOBS:-10}" api-layer/build.sh runtime/test > build/test.log 2>&1 || { tail -20 build/test.log; exit 1; }
-clang -arch arm64 -mmacosx-version-min=27.0 -O1 runtime/test/main.c runtime/test/tables.s build/test.o build/text.s -o build/test-effects
+clang -arch arm64 -mmacosx-version-min=27.0 -O1 runtime/test/main.c runtime/test/tables.s build/test.o build/text.s -o build/test-effects \
+  -framework Security -framework CoreFoundation
 build/test-effects "$(find build/mast.framework/ -name system.hive | head -1)"

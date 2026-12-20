@@ -1,0 +1,336 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The translation cache: code that mast-translate translated ahead of time, one file per image, shared by every
+//! container, in `~/Library/Caches/Mast/Translations` (MAST_TRANSLATIONS names another folder, for tests).
+//!
+//! A file's name is its key: a hash of the image's headers and executable sections as mapped, the base it was
+//! mapped at, and the translator's version. Translated code has the guest's addresses in it as they were, so a
+//! file serves the image at that base only. The file is a tag, the key again and the blocks that `x86_ahead`
+//! wrote. The tag is HMAC-SHA256, under a key of this install that the Keychain holds, of all that follows it. A
+//! file whose tag or key is wrong is removed. What passes is copied into the code cache; nothing runs from disk.
+//!
+//! When a program starts, each of its images that is not one of Mast's is looked up. If any misses, mast-host is
+//! started again with MAST_TRANSLATE=1, at utility priority, and the program goes on with the JIT. That process
+//! loads the program as a launch would, translates each image that missed and writes its file, and exits without
+//! running any of the program. With MAST_TRANSLATE_WAIT set the program waits for it, and with
+//! MAST_TRANSLATIONS_SAY it tells what it took from the cache, for tests.
+
+use crate::effects::*;
+use crate::host;
+use crate::launch::words;
+use crate::mac::{self, Mac};
+use crate::module;
+use crate::own::{Buffer, copy, same, scratch};
+use crate::pe;
+use crate::state::*;
+
+/// "MASTTRN1".
+const MAGIC: u64 = 0x314E5254_5453414D;
+const TAG: u64 = 8;
+const NAME: u64 = 40;
+const NAME_ROOM: u64 = 160;
+const PAYLOAD: u64 = NAME + 8 + NAME_ROOM;
+/// What the largest file may be, and the room `x86_ahead` gets.
+const MOST_FILE: u64 = 160 << 20;
+const MOST_STARTS: u64 = 1 << 20;
+const SERVICE: &[u8] = b"framework.mast.translations";
+const ACCOUNT: &[u8] = b"cache integrity key";
+
+const O_READ: u64 = 0;
+const O_WRITE_NEW: u64 = 0x1 | 0x200 | 0x400 | 0x1000000;
+const O_FOLDER: u64 = 0x100000 | 0x1000000;
+const HERE: u64 = 0xFFFFFFFE;
+
+/// The key of this install for the tags, 32 bytes, from the Keychain, which gets a new one the first time.
+/// 0 if the Keychain gives none.
+fn secret(s: &Mac) -> u64 {
+    let names = scratch(s, 72);
+    host::mast_keychain_names(names);
+    let name = |i: u64| -> u64 { peek(names + 8 * i) };
+    let text = |t: &[u8]| -> u64 { host::CFStringCreateWithCString(0, words(s, t), 0x08000100) };
+    let query = |data: u64| -> u64 {
+        let d = host::CFDictionaryCreateMutable(0, 0, name(7), name(8));
+        host::CFDictionarySetValue(d, name(0), name(1));
+        host::CFDictionarySetValue(d, name(2), text(SERVICE));
+        host::CFDictionarySetValue(d, name(3), text(ACCOUNT));
+        if data == 0 { host::CFDictionarySetValue(d, name(4), name(6)); } else { host::CFDictionarySetValue(d, name(5), data); }
+        d
+    };
+    let key = scratch(s, 32);
+    let found = scratch(s, 8);
+    poke(found, 0);
+    let ask = query(0);
+    let status = host::SecItemCopyMatching(ask, found) & 0xFFFFFFFF;
+    host::CFRelease(ask);
+    if status == 0 && peek(found) != 0 {
+        let data = peek(found);
+        let good = host::CFDataGetLength(data) == 32;
+        if good { copy(key, host::CFDataGetBytePtr(data), 32); }
+        host::CFRelease(data);
+        return if good { key } else { 0 };
+    }
+    // errSecItemNotFound: this install has none yet.
+    if status != 0xFFFF9D2C { return 0; }
+    host::arc4random_buf(key, 32);
+    let data = host::CFDataCreate(0, key, 32);
+    let add = query(data);
+    let status = host::SecItemAdd(add, 0) & 0xFFFFFFFF;
+    host::CFRelease(add);
+    host::CFRelease(data);
+    if status == 0 { key } else { 0 }
+}
+
+/// The folder of the files, made if it isn't there. None if it can't be.
+fn folder(s: &Mac) -> Option<u64> {
+    let other = host::getenv(words(s, b"MAST_TRANSLATIONS"));
+    if other != 0 && peek8(other) != 0 {
+        host::mkdir(other, 0x1ED);
+        let fd = host::open(other, O_FOLDER, 0) & 0xFFFFFFFF;
+        return if fd == 0xFFFFFFFF { None } else { Some(fd) };
+    }
+    let home = host::getenv(words(s, b"HOME"));
+    if home == 0 { return None; }
+    let mut b = Buffer::new(s);
+    b.bytes(home, crate::launch::length(home));
+    b.text(b"/Library/Caches");
+    host::mkdir(b.ended(), 0x1ED);
+    b.text(b"/Mast");
+    host::mkdir(b.ended(), 0x1ED);
+    b.text(b"/Translations");
+    host::mkdir(b.ended(), 0x1ED);
+    let fd = host::open(b.ended(), O_FOLDER, 0) & 0xFFFFFFFF;
+    if fd == 0xFFFFFFFF { None } else { Some(fd) }
+}
+
+/// Whether Mast translates ahead of time and keeps translations: not when the translator is off.
+fn wanted(s: &Mac) -> bool {
+    let off = host::getenv(words(s, b"MAST_INTERPRET"));
+    off == 0 || peek8(off) == 0
+}
+
+/// The modules that are the program's own, not Mast's.
+fn own_module(m: u64) -> bool { peek(m + module::STATE) & module::SYSTEM == 0 }
+
+/// The key of an image as mapped: a text of at most NAME_ROOM bytes, and its length. None if it isn't readable.
+fn key(s: &Mac, m: u64) -> Option<(u64, u64)> {
+    let (base, size) = (peek(m + module::BASE), peek(m + module::SIZE));
+    let Ok(h) = pe::headers(base, size, size) else { return None; };
+    if h.headers > size || h.section_table + 40 * h.sections > size { return None; }
+    // A hash of each part, and then of those.
+    let mut hashes = Buffer::new(s);
+    hashes.reserve(32);
+    host::CC_SHA256(base, h.headers, hashes.at);
+    hashes.size = 32;
+    let mut i = 0u64;
+    while i < h.sections {
+        let e = base + h.section_table + 40 * i;
+        let (virtual_size, at, flags) = (peek32(e + 8), peek32(e + 12), peek32(e + 36));
+        if flags & 0x20000000 != 0 && at < size && virtual_size != 0 {
+            let n = if virtual_size > size - at { size - at } else { virtual_size };
+            hashes.reserve(32);
+            host::CC_SHA256(base + at, n, hashes.at + hashes.size);
+            hashes.size += 32;
+        }
+        i += 1;
+    }
+    let digest = scratch(s, 32);
+    host::CC_SHA256(hashes.at, hashes.size, digest);
+    let mut b = Buffer::new(s);
+    for k in 0..32u64 { b.hex(peek8(digest + k), 2, false); }
+    b.text(b"-");
+    b.hex(base, 16, false);
+    b.text(b"-v");
+    b.number(host::x86_version(), false);
+    let at = b.ended();
+    Some((at, b.size))
+}
+
+/// The tag of what follows it in a file of `size` bytes at `at`.
+fn tag(secret: u64, at: u64, size: u64, to: u64) { host::CCHmac(2, secret, 32, at + NAME, size - NAME, to); }
+
+/// Whether two tags are alike, looking at every byte.
+fn alike(a: u64, b: u64) -> bool {
+    let mut d = 0u64;
+    for i in 0..32u64 { d |= peek8(a + i) ^ peek8(b + i); }
+    d == 0
+}
+
+/// Loads each of the program's images whose translation is in the cache. Gives whether any was missing.
+pub fn use_cached(s: &Mac) -> bool {
+    if !wanted(s) { return false; }
+    let Some(fd) = folder(s) else { return false; };
+    let secret = secret(s);
+    let mut missing = false;
+    let count = s.p(MODULE_COUNT);
+    let mut i = 0u64;
+    while i < count {
+        let m = module::nth(s, i);
+        i += 1;
+        if !own_module(m) { continue; }
+        let Some((name, length)) = key(s, m) else { continue; };
+        if secret == 0 || !take(s, fd, secret, name, length, peek(m + module::BASE)) { missing = true; }
+    }
+    host::close(fd);
+    missing
+}
+
+/// Reads, checks and loads one file. False if there is none or it isn't good, and then it is removed.
+fn take(s: &Mac, fd: u64, secret: u64, name: u64, length: u64, base: u64) -> bool {
+    let file = host::openat(fd, name, O_READ | 0x1000000, 0) & 0xFFFFFFFF;
+    if file == 0xFFFFFFFF { return false; }
+    let stat = scratch(s, 144);
+    let size = if host::fstat(file, stat) & 0xFFFFFFFF == 0 { peek(stat + 96) } else { 0 };
+    if size < PAYLOAD || size > MOST_FILE { host::close(file); host::unlinkat(fd, name, 0); return false; }
+    let at = mac::large(size);
+    let mut got = 0u64;
+    while got < size {
+        let n = host::read(file, at + got, size - got);
+        if n == 0 || n >> 63 != 0 { break; }
+        got += n;
+    }
+    host::close(file);
+    let mine = scratch(s, 32);
+    let mut good = got == size && peek(at) == MAGIC && peek(at + NAME) == length && length <= NAME_ROOM
+        && same(at + NAME + 8, name, length);
+    if good {
+        tag(secret, at, size, mine);
+        good = alike(mine, at + TAG);
+    }
+    let blocks = if good { host::x86_load(s.thread, at + PAYLOAD, size - PAYLOAD, base) } else { 0 };
+    host::munmap(at, size);
+    if !good { host::unlinkat(fd, name, 0); }
+    // MAST_TRANSLATIONS_SAY tells what was taken and what was refused, for tests.
+    let say = host::getenv(words(s, b"MAST_TRANSLATIONS_SAY"));
+    if say != 0 && peek8(say) != 0 {
+        let mut b = Buffer::new(s);
+        if good { b.number(blocks, false); b.text(b" blocks from the translation cache"); } else { b.text(b"a translation that failed its check, removed"); }
+        s.tell(b.at, b.size);
+    }
+    let taken = blocks != 0;
+    taken
+}
+
+/// In mast-translate: translates each of the program's images that has no file, and writes its file.
+pub fn make(s: &Mac) -> u64 {
+    if !wanted(s) { return 0; }
+    let Some(fd) = folder(s) else { return 1; };
+    let secret = secret(s);
+    if secret == 0 { host::close(fd); return 1; }
+    let count = s.p(MODULE_COUNT);
+    let mut i = 0u64;
+    while i < count {
+        let m = module::nth(s, i);
+        i += 1;
+        if !own_module(m) { continue; }
+        let Some((name, length)) = key(s, m) else { continue; };
+        let probe = host::openat(fd, name, O_READ | 0x1000000, 0) & 0xFFFFFFFF;
+        if probe != 0xFFFFFFFF { host::close(probe); continue; }
+        write(s, fd, secret, m, name, length);
+    }
+    host::close(fd);
+    0
+}
+
+fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
+    let (base, size) = (peek(m + module::BASE), peek(m + module::SIZE));
+    let image = pe::Image { base, size };
+    let starts = mac::large(8 * MOST_STARTS);
+    let mut n = 0u64;
+    let entry = peek(m + module::ENTRY);
+    if entry != 0 { poke(starts, entry); n = 1; }
+    // Every function that the image exports, and every one that has unwind data.
+    let (exports, export_size) = image.directory(s, 0);
+    if exports != 0 {
+        let count = image.field(s, exports + 20).unwrap_or(0);
+        let table = image.field(s, exports + 28).unwrap_or(0);
+        if count != 0 {
+            if let Ok(rvas) = image.at(s, table, 4 * count) {
+                let mut k = 0u64;
+                while k < count && n < MOST_STARTS {
+                    let rva = peek32(rvas + 4 * k);
+                    // A forwarder's is in the directory: it is a name, and no code.
+                    if rva != 0 && (rva < exports || rva >= exports + export_size) { poke(starts + 8 * n, base + rva); n += 1; }
+                    k += 1;
+                }
+            }
+        }
+    }
+    let (functions, function_size) = image.directory(s, 3);
+    if functions != 0 {
+        if let Ok(table) = image.at(s, functions, function_size) {
+            let mut k = 0u64;
+            while k < function_size / 12 && n < MOST_STARTS { poke(starts + 8 * n, base + peek32(table + 12 * k)); n += 1; k += 1; }
+        }
+    }
+    let at = mac::large(MOST_FILE);
+    let written = host::x86_ahead(s.thread, starts, n, base, base + size, at + PAYLOAD, MOST_FILE - PAYLOAD);
+    host::munmap(starts, 8 * MOST_STARTS);
+    if written != 0 {
+        let total = PAYLOAD + written;
+        poke(at, MAGIC);
+        poke(at + NAME, length);
+        copy(at + NAME + 8, name, length);
+        tag(secret, at, total, at + TAG);
+        // Written under another name and then renamed, so that no one reads half a file.
+        let mut b = Buffer::new(s);
+        b.bytes(name, length);
+        b.text(b".");
+        b.number(host::getpid() & 0xFFFFFFFF, false);
+        let part = b.ended();
+        let file = host::openat(fd, part, O_WRITE_NEW, 0x1A4) & 0xFFFFFFFF;
+        if file != 0xFFFFFFFF {
+            let mut done = 0u64;
+            while done < total {
+                let k = host::write(file, at + done, total - done);
+                if k == 0 || k >> 63 != 0 { break; }
+                done += k;
+            }
+            host::close(file);
+            if done == total { host::renameat(fd, part, fd, name); } else { host::unlinkat(fd, part, 0); }
+        }
+    }
+    host::munmap(at, MOST_FILE);
+}
+
+/// Starts mast-host again to translate, at utility priority, with the arguments this one had. With
+/// MAST_TRANSLATE_WAIT set, waits for it.
+pub fn start_translating(s: &Mac, arguments: u64, environment: u64) {
+    let mut a = Buffer::new(s);
+    for i in 0..5u64 { a.u64(peek(arguments + 8 * i)); }
+    a.u64(words(s, b"-"));
+    a.u64(0);
+    let mut e = Buffer::new(s);
+    let mut p = environment;
+    while peek(p) != 0 { e.u64(peek(p)); p += 8; }
+    e.u64(words(s, b"MAST_TRANSLATE=1"));
+    e.u64(0);
+    let attributes = scratch(s, 8);
+    let id = scratch(s, 8);
+    host::posix_spawnattr_init(attributes);
+    host::posix_spawnattr_set_4k_page_size_np(attributes);
+    // QOS_CLASS_UTILITY.
+    host::posix_spawnattr_set_qos_class_np(attributes, 0x11);
+    // argv[0] is a name only: the path is the executable's own.
+    let path = scratch(s, 1032);
+    let room = scratch(s, 8);
+    poke(room, 1024);
+    let started = host::_NSGetExecutablePath(path, room) & 0xFFFFFFFF == 0
+        && host::posix_spawn(id, path, 0, attributes, a.at, e.at) & 0xFFFFFFFF == 0;
+    host::posix_spawnattr_destroy(attributes);
+    let wait = host::getenv(words(s, b"MAST_TRANSLATE_WAIT"));
+    if started && wait != 0 && peek8(wait) != 0 {
+        let status = scratch(s, 8);
+        host::waitpid(peek32(id), status, 0);
+    }
+}
+
+/// Whether this process is mast-translate.
+pub fn translating(environment: u64) -> bool {
+    let mut p = environment;
+    while peek(p) != 0 {
+        if crate::launch::starts(peek(p), b"MAST_TRANSLATE=1") { return true; }
+        p += 8;
+    }
+    false
+}

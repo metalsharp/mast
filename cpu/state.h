@@ -53,6 +53,12 @@ uint64_t x86_run(uint64_t *state, uint64_t count);
 // For tests: translates at most `count` instructions from RIP and runs them once. It gives the stop, STOP_ENOUGH if
 // there is none, or 0 if the first instruction wasn't translated.
 uint64_t x86_translated(uint64_t *state, uint64_t count);
+// Translates an image's code ahead of running it, from `count` addresses and what direct branches reach, into
+// `out`. How many bytes, or 0. x86_load copies such blocks into the code cache for an image at `low`.
+uint64_t x86_ahead(uint64_t *state, const uint64_t *starts, uint64_t count, uint64_t low, uint64_t high, void *out,
+                   uint64_t size);
+uint64_t x86_load(uint64_t *state, const void *at, uint64_t size, uint64_t low);
+uint64_t x86_version(void);
 // For tests: the arm64 words of the template of the instruction at RIP, at `to`. How many bytes, or 0.
 uint64_t x86_template(uint64_t *state, uint32_t *to, uint64_t size);
 // Drops the translations of guest code from `address` on, before its pages change or the host writes them.

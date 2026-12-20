@@ -36,6 +36,9 @@ static void prepare(uint64_t *state, const uint8_t *code, size_t size, const uin
 
 int main(void) {
     static char line[1 << 16];
+    static uint8_t saved[1 << 20];
+    int ahead = getenv("AHEAD") != NULL;
+    long loaded = 0;
     uint8_t *memory = mmap((void *)(CODE & ~0x3FFFull), 0x4000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
     if (memory == MAP_FAILED) return perror("mmap"), 1;
     pages[CODE >> 32] = (uint64_t)part;
@@ -61,6 +64,13 @@ int main(void) {
         prepare(two, code, size, regs, flags, data);
         // The code is new, so what was translated of the last line goes.
         x86_forget(two, CODE, 0x1000);
+        if (ahead) {
+            // Translated ahead, forgotten, and taken back from what was written, as a cached translation is.
+            uint64_t start = CODE;
+            uint64_t size = x86_ahead(two, &start, 1, CODE, CODE + 0x1000, saved, sizeof saved);
+            x86_forget(two, CODE, 0x1000);
+            if (size != 0) loaded += x86_load(two, saved, size, CODE);
+        }
         uint64_t stop2 = x86_run(two, 0);
         int bad = stop1 != stop2 || memcmp(after, (void *)DATA, 0x1000) != 0;
         for (int i = 0; i < 16; i++) bad |= one[i] != two[i];
@@ -76,6 +86,7 @@ int main(void) {
                 if (after[i] != ((uint8_t *)DATA)[i]) { printf("  memory at +%x: %02x and %02x\n", i, after[i], ((uint8_t *)DATA)[i]); break; }
         }
     }
+    if (ahead) printf("blocks: %ld blocks translated ahead and loaded\n", loaded);
     printf("blocks: %ld runs alike, %ld differ\n", alike, differ);
     return differ != 0;
 }

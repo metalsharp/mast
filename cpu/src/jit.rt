@@ -386,3 +386,238 @@ pub fn translated(state: u64, count: u64) -> u64 {
     if why == EXIT_STOP { return stopped(cpu); }
     crate::state::ENOUGH
 }
+
+// Translation ahead of time. `ahead` translates an image's code into plain memory and writes it out as blocks,
+// each with the places of its branches to the exits, which are the only addresses of the host in a block. `load`
+// copies such blocks into the code cache and points those branches at this process's exits. Guest addresses are
+// in the code as they are, so the blocks serve an image at the base it had when they were made.
+
+/// The version of what `ahead` writes. Blocks of another version are not loaded.
+pub const VERSION: u64 = 2;
+/// "MASTBLK1".
+const MAGIC: u64 = 0x314B4C4254534D4D;
+const HEADER: u64 = 48;
+const AHEAD_CODE: u64 = 64 << 20;
+const MOST_AHEAD: u64 = 1 << 18;
+const MOST_FIXUPS: u64 = 1 << 24;
+const SEEN: u64 = 1 << 20;
+/// Where the exits are in `ahead`'s memory: a word for each kind, then the table that `T` reads.
+const FAKE_EXITS: u64 = 32;
+const AHEAD_START: u64 = 128;
+
+pub fn version() -> u64 { VERSION }
+
+fn word_at(at: u64) -> u64 { let w: u32 = unsafe { load(at as usize as *const u32) }; w as u64 }
+fn byte_copy(to: u64, from: u64, size: u64) {
+    let mut i = 0u64;
+    while i < size { set(to.wrapping_add(i), get(from.wrapping_add(i))); i = i.wrapping_add(8); }
+}
+
+/// Adds `rip` to the work if it is in the image and new. False if there is no more room.
+fn want(seen: u64, work: u64, n: &mut u64, rip: u64, low: u64, high: u64) -> bool {
+    if rip < low || rip >= high { return true; }
+    let mut i = (rip ^ (rip >> 17)) & (SEEN - 1);
+    let mut tries = 0u64;
+    while tries < SEEN {
+        let e = seen.wrapping_add(i << 3);
+        let key = get(e);
+        if key == rip.wrapping_add(1) { return true; }
+        if key == 0 {
+            if *n >= MOST_AHEAD { return false; }
+            set(e, rip.wrapping_add(1));
+            set(work.wrapping_add(*n << 3), rip);
+            *n = n.wrapping_add(1);
+            return true;
+        }
+        i = i.wrapping_add(1) & (SEEN - 1);
+        tries = tries.wrapping_add(1);
+    }
+    false
+}
+
+/// x86_ahead(state, starts, count, low, high, out, size): translates the code of the image from `low` to before
+/// `high`, from the `count` addresses at `starts` and what direct jumps and calls reach from them in the image. It
+/// writes to `out`, which has room for `size` bytes, what `x86_load` takes, and gives how many bytes, or 0 if they
+/// don't fit or nothing could be translated.
+pub fn ahead(state: u64, starts: u64, count: u64, low: u64, high: u64, out: u64, size: u64) -> u64 {
+    let cpu = Cpu { at: state };
+    let scratch = host::memory(AHEAD_CODE);
+    let seen = host::memory(SEEN << 3);
+    let work = host::memory(MOST_AHEAD << 3);
+    let blocks = host::memory(MOST_AHEAD << 5);
+    if failed(scratch) || failed(seen) || failed(work) || failed(blocks) { return 0; }
+    // T reads the exits from a table: here each kind's exit is a word of its own at the start.
+    let table = scratch.wrapping_add(FAKE_EXITS);
+    let mut kind = 0u64;
+    while kind < 4 { set(table.wrapping_add(kind << 3), scratch.wrapping_add(kind << 2)); kind = kind.wrapping_add(1); }
+    set(table.wrapping_add(80), scratch.wrapping_add(EXIT_STOP << 2));
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < count { want(seen, work, &mut n, get(starts.wrapping_add(i << 3)), low, high); i = i.wrapping_add(1); }
+    let mut at = scratch.wrapping_add(AHEAD_START);
+    let end = scratch.wrapping_add(AHEAD_CODE);
+    let mut done = 0u64;
+    let mut next = 0u64;
+    while next < n && at.wrapping_add(MOST_BLOCK) <= end {
+        let rip = get(work.wrapping_add(next << 3));
+        next = next.wrapping_add(1);
+        let mut t = T::new(at, at.wrapping_add(MOST_BLOCK), table);
+        let stop = translate::block(cpu, &mut t, rip, translate::MOST_INSTRUCTIONS);
+        if stop == 0 { continue; }
+        let b = blocks.wrapping_add(done << 5);
+        set(b, rip);
+        set(b.wrapping_add(8), stop);
+        set(b.wrapping_add(16), at);
+        set(b.wrapping_add(24), t.c.at.wrapping_sub(at));
+        done = done.wrapping_add(1);
+        at = t.c.at.wrapping_add(15) & !15;
+        // What the block goes on to: its stubs that branch, and what follows it unless it jumped for good.
+        let mut s = 0u64;
+        while s < t.stub_count() {
+            let (target, k) = t.stub(s);
+            if k == EXIT_BRANCH { want(seen, work, &mut n, target, low, high); }
+            s = s.wrapping_add(1);
+        }
+        let op = t.ended;
+        if op != crate::ops::JMP && op != crate::ops::RET && op != crate::ops::INT3 {
+            want(seen, work, &mut n, stop, low, high);
+        }
+        if op == 0 {
+            // It stopped at an instruction without a template, which the interpreter will run.
+            match crate::decode::decode_at(cpu, stop) {
+                Ok(insn) => { if !translate::branches(insn.op) { want(seen, work, &mut n, insn.next, low, high); } }
+                Err(_) => {}
+            }
+        }
+    }
+    let written = write_out(scratch, blocks, done, low, out, size);
+    host::release(scratch, AHEAD_CODE);
+    host::release(seen, SEEN << 3);
+    host::release(work, MOST_AHEAD << 3);
+    host::release(blocks, MOST_AHEAD << 5);
+    written
+}
+
+/// Header, blocks, the places of branches to exits, and code. 0 if it doesn't fit.
+fn write_out(scratch: u64, blocks: u64, count: u64, low: u64, out: u64, size: u64) -> u64 {
+    if count == 0 { return 0; }
+    // First the fixups, after the table of blocks; then, once their number is known, the code.
+    let table = out.wrapping_add(HEADER);
+    let fixups = table.wrapping_add(count << 5);
+    if fixups > out.wrapping_add(size) { return 0; }
+    let mut fixed = 0u64;
+    let mut code = 0u64;
+    let mut i = 0u64;
+    while i < count {
+        let b = blocks.wrapping_add(i << 5);
+        let (from, length) = (get(b.wrapping_add(16)), get(b.wrapping_add(24)));
+        set(table.wrapping_add(i << 5), get(b).wrapping_sub(low));
+        set(table.wrapping_add((i << 5) + 8), get(b.wrapping_add(8)).wrapping_sub(low));
+        set(table.wrapping_add((i << 5) + 16), code);
+        set(table.wrapping_add((i << 5) + 24), length);
+        let mut k = 0u64;
+        while k < length {
+            let w = word_at(from.wrapping_add(k));
+            // `bl` to an exit, with the guest's address after it, or `b` to EXIT_INDIRECT, with nothing after.
+            if w & 0x7C000000 == 0x14000000 {
+                let offset = (w & 0x3FFFFFF) << 2;
+                let signed = if offset & 0x8000000 != 0 { offset | 0xFFFFFFFFF0000000 } else { offset };
+                let target = from.wrapping_add(k).wrapping_add(signed);
+                if target >= scratch && target <= scratch.wrapping_add(EXIT_STOP << 2) {
+                    let kind = target.wrapping_sub(scratch) >> 2;
+                    let link = w >> 31;
+                    let f = fixups.wrapping_add(fixed << 3);
+                    if f.wrapping_add(8) > out.wrapping_add(size) || fixed >= MOST_FIXUPS { return 0; }
+                    unsafe { store(f as usize as *mut u32, code.wrapping_add(k) as u32) }
+                    unsafe { store(f.wrapping_add(4) as usize as *mut u32, (kind | (link << 8)) as u32) }
+                    fixed = fixed.wrapping_add(1);
+                    // After a `bl` the guest's address follows, and for EXIT_STOP the stop too.
+                    k = k.wrapping_add(if link == 0 { 4 } else if kind == EXIT_STOP { 20 } else { 12 });
+                    continue;
+                }
+            }
+            k = k.wrapping_add(4);
+        }
+        code = code.wrapping_add(length.wrapping_add(15) & !15);
+        i = i.wrapping_add(1);
+    }
+    let start = fixups.wrapping_add(fixed << 3);
+    if start.wrapping_add(code) > out.wrapping_add(size) { return 0; }
+    i = 0;
+    while i < count {
+        let b = blocks.wrapping_add(i << 5);
+        let to = start.wrapping_add(get(table.wrapping_add((i << 5) + 16)));
+        byte_copy(to, get(b.wrapping_add(16)), get(b.wrapping_add(24)).wrapping_add(15) & !15);
+        i = i.wrapping_add(1);
+    }
+    set(out, MAGIC);
+    set(out.wrapping_add(8), VERSION);
+    set(out.wrapping_add(16), low);
+    set(out.wrapping_add(24), count);
+    set(out.wrapping_add(32), fixed);
+    set(out.wrapping_add(40), code);
+    start.wrapping_add(code).wrapping_sub(out)
+}
+
+/// x86_load(state, at, size, low): copies the blocks that `x86_ahead` wrote for an image at `low` into the code
+/// cache. It gives how many it took. Anything out of bounds and the rest is not taken; a block already there is
+/// kept.
+pub fn load_ahead(state: u64, at: u64, size: u64, low: u64) -> u64 {
+    let r = translator();
+    if r == 0 || get(r.wrapping_add(OFF)) != 0 || size < HEADER { return 0; }
+    if get(at) != MAGIC || get(at.wrapping_add(8)) != VERSION || get(at.wrapping_add(16)) != low { return 0; }
+    let (count, fixed, code) = (get(at.wrapping_add(24)), get(at.wrapping_add(32)), get(at.wrapping_add(40)));
+    if count > MOST_AHEAD || fixed > MOST_FIXUPS || code > AHEAD_CODE { return 0; }
+    let table = at.wrapping_add(HEADER);
+    let fixups = table.wrapping_add(count << 5);
+    let start = fixups.wrapping_add(fixed << 3);
+    if start.wrapping_add(code) != at.wrapping_add(size) { return 0; }
+    let cpu = Cpu { at: state };
+    host::lock();
+    host::writable(1);
+    let first = get(r.wrapping_add(AT));
+    let mut taken = 0u64;
+    let mut f = 0u64;
+    let mut i = 0u64;
+    while i < count {
+        let e = table.wrapping_add(i << 5);
+        let (rip, stop) = (low.wrapping_add(get(e)), low.wrapping_add(get(e.wrapping_add(8))));
+        let (offset, length) = (get(e.wrapping_add(16)), get(e.wrapping_add(24)));
+        if offset & 15 != 0 || length & 3 != 0 || length == 0 || length > MOST_BLOCK || offset > code
+            || length > code.wrapping_sub(offset) || stop <= rip { break; }
+        let place = get(r.wrapping_add(AT));
+        if place.wrapping_add(BLOCK_RECORD).wrapping_add(MOST_BLOCK) > get(r.wrapping_add(END)) { break; }
+        let mut good = true;
+        let block = place.wrapping_add(BLOCK_RECORD);
+        byte_copy(block, start.wrapping_add(offset), length.wrapping_add(15) & !15);
+        while f < fixed {
+            let fa = fixups.wrapping_add(f << 3);
+            let (site, both) = (word_at(fa), word_at(fa.wrapping_add(4)));
+            if site >= offset.wrapping_add(length) { break; }
+            let (kind, link) = (both & 0xFF, both >> 8);
+            let word = word_at(block.wrapping_add(site.wrapping_sub(offset)));
+            if site < offset || site & 3 != 0 || kind > EXIT_STOP || link > 1 || word & 0x7C000000 != 0x14000000
+                || word >> 31 != link { good = false; break; }
+            let to = if kind == EXIT_STOP { get(r.wrapping_add(EXIT_STOP_AT)) } else { get(r.wrapping_add(EXITS + (kind << 3))) };
+            let from = block.wrapping_add(site.wrapping_sub(offset));
+            if !reaches(from, to) { good = false; break; }
+            put_word(from, branch(from, to, link == 1));
+            f = f.wrapping_add(1);
+        }
+        if !good { break; }
+        if lookup(r, rip) == 0 {
+            set(place.wrapping_add(BLOCK_START), rip);
+            set(place.wrapping_add(BLOCK_END), stop);
+            set(place.wrapping_add(BLOCK_CHAINS), 0);
+            set(r.wrapping_add(AT), block.wrapping_add(length).wrapping_add(15) & !15);
+            insert(r, rip, block);
+            mark(cpu, rip, stop, true);
+            taken = taken.wrapping_add(1);
+        }
+        i = i.wrapping_add(1);
+    }
+    host::writable(0);
+    host::flush(first, get(r.wrapping_add(AT)).wrapping_sub(first));
+    host::unlock();
+    taken
+}

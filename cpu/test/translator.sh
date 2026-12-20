@@ -14,4 +14,5 @@ for test in blocks changes; do
 done
 python3 "$here/blocks.py" "$count" "$seed" > "$out/blocks.txt"
 "$out/blocks" < "$out/blocks.txt"
+AHEAD=1 "$out/blocks" < "$out/blocks.txt"
 "$out/changes" 5000
