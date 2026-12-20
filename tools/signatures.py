@@ -41,7 +41,7 @@ class Function:
 
     @property
     def kinds(self):
-        return ('h' if self.host else '') + ''.join(TYPES[a] for a in self.arguments) + '_' + TYPES[self.result]
+        return ('H' if self.host else '') + ''.join(TYPES[a] for a in self.arguments) + '_' + TYPES[self.result]
 
 
 class Library:
@@ -294,7 +294,7 @@ LOADS = {'b': 'ldrb w', 'h': 'ldrh w', 'w': 'ldr w', 's': 'ldrsw x', 'x': 'ldr x
 
 def thunk(kinds):
     """The assembly that all functions of one signature share. x19 is the thread and x21 the function."""
-    host = kinds.startswith('h')
+    host = kinds.startswith('H')
     arguments, result = kinds[host:].split('_')
     lines = ['_mast_thunk_%s:' % kinds]
     many = len(arguments) - 4
@@ -320,12 +320,14 @@ def thunk(kinds):
             if i >= 7:
                 lines.append('    str x9, [sp, #%d]' % (8 * (i - 7)))
         lines.append('    mov x0, x19')
-    lines.append('    blr x21')
+    lines.append('    bl _mast_call_host' if host else '    blr x21')
     if not host and beyond > 0:
         lines.append('    add sp, sp, #%d' % aligned(8 * beyond, 16))
     if result in 'fd':
         if host:
-            lines.append('    str q0, [x19, #256]')
+            # It says in `errno` what went wrong, which the Mac's library doesn't.
+            lines += ['    mov w2, #%d' % sum(k in 'fd' for k in arguments), '    b _mast_real_result_' + result]
+            return '\n'.join(lines) + '\n'
         else:
             lines += ['    stp x0, xzr, [x19, #256]']
         # What rax holds after such a function has no meaning, but a fault needs it as it was.

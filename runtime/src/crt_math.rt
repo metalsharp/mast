@@ -63,3 +63,63 @@ pub fn _chgsign<S: Sys>(_s: &S, v: u64) -> Answer { Ok(v ^ !HIDDEN) }
 pub fn _chgsignf<S: Sys>(_s: &S, v: u64) -> Answer { Ok(v ^ 0x80000000) }
 /// FLT_ROUNDS: toward zero 0, to the nearest 1, up 2 and down 3.
 pub fn __fpe_flt_rounds<S: Sys>(s: &S) -> Answer { Ok(match (s.t(MXCSR) >> 13) & 3 { 0 => 1, 1 => 3, 2 => 2, _ => 0 }) }
+
+/// What a result that isn't finite says: EDOM for no number and ERANGE for an infinite one, unless an argument was
+/// that already. The first arguments are in the vector registers. It gives the result, for EDOM x86's own.
+pub fn judge<S: Sys>(s: &S, bits: u64, reals: u64, single: bool) -> u64 {
+    let infinity = if single { 0x7F800000u64 } else { INFINITY };
+    let hidden = if single { 0x7FFFFFFFu64 } else { HIDDEN };
+    let none = bits & hidden > infinity;
+    let mut i = 0u64;
+    while i < reals {
+        let v = s.t(VECTORS + 16 * i) & hidden;
+        if v > infinity || (!none && v == infinity) { return bits; }
+        i += 1;
+    }
+    crate::crt::set_errno(s, if none { crate::crt::EDOM } else { crate::crt::ERANGE });
+    if !none { bits } else if single { 0xFFC00000 } else { 0xFFF8000000000000 }
+}
+
+/// The fraction as a whole number with its top bit at 52, and the power that goes with it.
+fn whole(size: u64) -> (u64, u64) {
+    let mut m = size & 0xFFFFFFFFFFFFF;
+    let mut e = (size >> 52) + 1100;
+    if size >> 52 == 0 { e += 1; while m >> 52 == 0 { m <<= 1; e -= 1; } } else { m |= 1 << 52; }
+    (m, e)
+}
+/// What is left of x after the nearest whole number of y, an even one if two are as near, and that number's low
+/// bits with its sign. Long division gives both without rounding.
+fn leave(x: u64, y: u64) -> Option<(u64, u64)> {
+    let (a, b) = (x & HIDDEN, y & HIDDEN);
+    if a > INFINITY { return Some((x, 0)); }
+    if b > INFINITY { return Some((y, 0)); }
+    if a == INFINITY || b == 0 { return None; }
+    if a == 0 || b == INFINITY { return Some((x, 0)); }
+    let ((mut m, mut e), (n, f)) = (whole(a), whole(b));
+    if e + 1 < f { return Some((x, 0)); }
+    let mut q = 0u64;
+    let mut rest = a;
+    if e >= f {
+        loop {
+            if m >= n { m -= n; q |= 1; }
+            if e == f { break; }
+            m <<= 1;
+            q = (q << 1) & 0x7FFFFFFF;
+            e -= 1;
+        }
+        rest = 0;
+        if m != 0 {
+            while m >> 52 == 0 { m <<= 1; e -= 1; }
+            rest = if e > 1100 { (m & 0xFFFFFFFFFFFFF) | (e - 1100) << 52 } else { m >> ((1101 - e) as u32) };
+        }
+    }
+    let (r, d) = (f64::from_bits(rest), f64::from_bits(b));
+    let other = d - r;
+    let mut answer = rest;
+    if other < r || (other == r && q & 1 != 0) { answer = (r - d).to_bits(); q += 1; }
+    let sign = !HIDDEN;
+    let q = q & 0x7FFFFFFF;
+    Some((answer ^ (x & sign), if (x ^ y) & sign != 0 { 0u64.wrapping_sub(q) } else { q }))
+}
+pub fn remquo<S: Sys>(s: &S, x: u64, y: u64, to: u64) -> Answer { let (r, q) = match leave(x, y) { Some(v) => v, None => { crate::crt::set_errno(s, crate::crt::EDOM); (0xFFF8000000000000, 0) } }; s.w32(to, q)?; Ok(r) }
+pub fn remquof<S: Sys>(s: &S, x: u64, y: u64, to: u64) -> Answer { let (r, q) = match leave(wider(x), wider(y)) { Some(v) => v, None => { crate::crt::set_errno(s, crate::crt::EDOM); (0xFFF8000000000000, 0) } }; s.w32(to, q)?; Ok(narrower(r)) }

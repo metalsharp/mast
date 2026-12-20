@@ -33,6 +33,8 @@ const APP_TYPE: u64 = 0x140;
 const THREAD_EXIT: u64 = 0x148;
 const ERROR_WAY: u64 = 0x150;
 pub const FINDS: u64 = 0x158;
+const PURE: u64 = 0x160;
+const OWN_INVALID: u64 = 0x168;
 
 // The guest's block.
 pub const ERRNO: u64 = 0x00;
@@ -54,6 +56,7 @@ const LCONV: u64 = 0x80; // 0x98 bytes
 const AT_EXIT: u64 = 0x120; // a table
 const AT_QUICK_EXIT: u64 = 0x138;
 const NUMBERS: u64 = 0x150; // errno's count, then pointers to the messages
+pub const ONE: u64 = 0x1C0; // a character for the console
 pub const STANDARD_FILES: u64 = 0x200; // three of 0x40 bytes
 pub const TIME: u64 = 0x300; // a struct tm
 pub const TIME_TEXT: u64 = 0x340; // 32 units
@@ -70,6 +73,7 @@ pub const EACCES: u64 = 13;
 pub const EEXIST: u64 = 17;
 pub const EINVAL: u64 = 22;
 pub const EMFILE: u64 = 24;
+pub const EDOM: u64 = 33;
 pub const ERANGE: u64 = 34;
 pub const EILSEQ: u64 = 42;
 pub const STRUNCATE: u64 = 80;
@@ -113,7 +117,9 @@ pub fn last_failed<S: Sys>(s: &S, value: u64) -> Answer { from_windows(s, crate:
 /// the program ends as `__fastfail` ends one.
 pub fn invalid<S: Sys>(s: &S, code: u64, value: u64) -> Answer {
     set_errno(s, code);
-    let handler = c(s, INVALID);
+    // A thread's own handler comes first. There is one thread.
+    let own = c(s, OWN_INVALID);
+    let handler = if own != 0 { own } else { c(s, INVALID) };
     if handler == 0 {
         tell(s, b"the program gave the C runtime an invalid argument and has no handler for that");
         process::leave(s, 0xC0000409);
@@ -178,6 +184,8 @@ pub fn __sys_errlist<S: Sys>(s: &S) -> Answer {
 }
 pub fn _set_invalid_parameter_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, INVALID); set_c(s, INVALID, f); Ok(old) }
 pub fn _get_invalid_parameter_handler<S: Sys>(s: &S) -> Answer { Ok(c(s, INVALID)) }
+pub fn _set_thread_local_invalid_parameter_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, OWN_INVALID); set_c(s, OWN_INVALID, f); Ok(old) }
+pub fn _get_thread_local_invalid_parameter_handler<S: Sys>(s: &S) -> Answer { Ok(c(s, OWN_INVALID)) }
 pub fn _invalid_parameter_noinfo<S: Sys>(s: &S) -> Answer { invalid(s, EINVAL, 0) }
 pub fn _invalid_parameter_noinfo_noreturn<S: Sys>(s: &S) -> Answer { invalid(s, EINVAL, 0)?; process::leave(s, 0xC0000409) }
 pub fn _invoke_watson<S: Sys>(s: &S, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> Answer { process::leave(s, 0xC0000409) }
@@ -243,7 +251,35 @@ pub fn _set_abort_behavior<S: Sys>(s: &S, flags: u64, mask: u64) -> Answer { let
 pub fn terminate<S: Sys>(s: &S) -> Answer { let f = c(s, TERMINATE); if f != 0 { s.call(f, &[])?; } abort(s) }
 pub fn set_terminate<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, TERMINATE); set_c(s, TERMINATE, f); Ok(old) }
 pub fn _get_terminate<S: Sys>(s: &S) -> Answer { Ok(c(s, TERMINATE)) }
-pub fn _purecall<S: Sys>(s: &S) -> Answer { tell(s, b"the program called a pure virtual function"); abort(s) }
+pub fn _purecall<S: Sys>(s: &S) -> Answer { let f = c(s, PURE); if f != 0 { s.call(f, &[])?; } else { tell(s, b"the program called a pure virtual function"); } abort(s) }
+pub fn _set_purecall_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, PURE); set_c(s, PURE, f); Ok(old) }
+pub fn _get_purecall_handler<S: Sys>(s: &S) -> Answer { Ok(c(s, PURE)) }
+/// What `assert` calls: "Assertion failed: expression, file name, line number", and the end.
+fn unmet<S: Sys>(s: &S, what: (u64, u64), file: (u64, u64), line: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    b.text(b"Assertion failed: ");
+    b.bytes(what.0, what.1);
+    b.text(b", file ");
+    b.bytes(file.0, file.1);
+    b.text(b", line ");
+    b.number(line & 0xFFFFFFFF, false);
+    b.byte(10);
+    crt_io::put_error(s, b.at, b.size);
+    abort(s)
+}
+pub fn _assert<S: Sys>(s: &S, what: u64, file: u64, line: u64) -> Answer {
+    let (n, m) = (if what == 0 { 0 } else { s.length(what, 1)? }, if file == 0 { 0 } else { s.length(file, 1)? });
+    let a = (if n == 0 { 0 } else { s.span(what, n, READ)? }, n);
+    let b = (if m == 0 { 0 } else { s.span(file, m, READ)? }, m);
+    unmet(s, a, b, line)
+}
+pub fn _wassert<S: Sys>(s: &S, what: u64, file: u64, line: u64) -> Answer {
+    let page = if page(s) == 0 { text::ANSI } else { page(s) };
+    let (a, b) = (s.wide(what)?, s.wide(file)?);
+    let (p, n, _) = text::narrow(s, page, a, 63);
+    let (q, m, _) = text::narrow(s, page, b, 63);
+    unmet(s, (p, n), (q, m), line)
+}
 
 // Signals: 2 interrupt, 4 illegal, 8 floating point, 11 access, 15 termination, 21 break, 22 abort, also 6.
 
@@ -514,13 +550,24 @@ pub fn _aligned_malloc<S: Sys>(s: &S, size: u64, unit: u64) -> Answer { aligned(
 pub fn _aligned_offset_malloc<S: Sys>(s: &S, size: u64, unit: u64, offset: u64) -> Answer { aligned(s, size, unit, offset) }
 pub fn _aligned_free<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0); } let block = s.r64((at - 8) & !7)?; free(s, block) }
 pub fn _aligned_msize<S: Sys>(s: &S, at: u64, _unit: u64, _offset: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, minus(1)); } let block = s.r64((at - 8) & !7)?; match heap::size(s, s.p(HEAP), block) { Some(n) => Ok(block + n - at), None => Ok(minus(1)) } }
-pub fn _aligned_realloc<S: Sys>(s: &S, at: u64, size: u64, unit: u64) -> Answer {
-    if at == 0 { return aligned(s, size, unit, 0); }
-    if size == 0 { _aligned_free(s, at)?; return Ok(0); }
-    let old = _aligned_msize(s, at, unit, 0)?;
-    let to = aligned(s, size, unit, 0)?;
-    if to != 0 { let n = least(old, size); s.give(to, s.span(at, n, READ)?, n)?; _aligned_free(s, at)?; }
+pub fn _aligned_realloc<S: Sys>(s: &S, at: u64, size: u64, unit: u64) -> Answer { realigned(s, at, size, unit, 0, false) }
+/// A block has no note of its size but the heap's, which `_aligned_msize` gets its answer from.
+fn realigned<S: Sys>(s: &S, at: u64, size: u64, unit: u64, offset: u64, clear: bool) -> Answer {
+    if at != 0 && size == 0 { _aligned_free(s, at)?; return Ok(0); }
+    let old = if at == 0 { 0 } else { _aligned_msize(s, at, unit, offset)? };
+    let to = aligned(s, size, unit, offset)?;
+    if to == 0 { return Ok(0); }
+    let n = least(old, size);
+    if n != 0 { s.give(to, s.span(at, n, READ)?, n)?; }
+    if clear && size > n { s.clear(to + n, size - n)?; }
+    if at != 0 { _aligned_free(s, at)?; }
     Ok(to)
+}
+pub fn _aligned_offset_realloc<S: Sys>(s: &S, at: u64, size: u64, unit: u64, offset: u64) -> Answer { realigned(s, at, size, unit, offset, false) }
+pub fn _aligned_recalloc<S: Sys>(s: &S, at: u64, count: u64, size: u64, unit: u64) -> Answer { _aligned_offset_recalloc(s, at, count, size, unit, 0) }
+pub fn _aligned_offset_recalloc<S: Sys>(s: &S, at: u64, count: u64, size: u64, unit: u64, offset: u64) -> Answer {
+    if size != 0 && count > 0xFFFFFFFFFFFFFFE0 / size { return bad(s, ENOMEM, 0); }
+    realigned(s, at, count * size, unit, offset, true)
 }
 pub fn _callnewh<S: Sys>(s: &S, size: u64) -> Answer { let f = c(s, NEW); if f == 0 { return Ok(0); } let r = s.call(f, &[size])?; Ok(if r & 0xFFFFFFFF != 0 { 1 } else { 0 }) }
 pub fn _set_new_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, NEW); set_c(s, NEW, f); Ok(old) }
@@ -652,5 +699,11 @@ pub fn fesetenv<S: Sys>(s: &S, from: u64) -> Answer {
     s.set_t(MXCSR, (s.t(MXCSR) & !0x3F) | bit(0x10, 0) | bit(0x80000, 1) | bit(8, 2) | bit(4, 3) | bit(2, 4) | bit(1, 5));
     Ok(0)
 }
+/// FE_INEXACT 1, FE_UNDERFLOW 2, FE_OVERFLOW 4, FE_DIVBYZERO 8 and FE_INVALID 16, as `_statusfp` has them.
+fn raised(v: u64) -> u64 { let bit = |value: u64, at: u64| -> u64 { if v & value != 0 { 1 << (at as u32) } else { 0 } }; bit(0x10, 0) | bit(8, 2) | bit(4, 3) | bit(2, 4) | bit(1, 5) }
+pub fn fetestexcept<S: Sys>(s: &S, which: u64) -> Answer { Ok(status(s.t(MXCSR) | (s.t(X87_STATUS) & 0x3F)) & which & 0x1F) }
+pub fn feclearexcept<S: Sys>(s: &S, which: u64) -> Answer { let m = raised(which); s.set_t(MXCSR, s.t(MXCSR) & !m); s.set_t(X87_STATUS, s.t(X87_STATUS) & !m); Ok(0) }
+pub fn fegetexceptflag<S: Sys>(s: &S, to: u64, which: u64) -> Answer { let v = fetestexcept(s, which)?; s.w32(to, v)?; Ok(0) }
+pub fn fesetexceptflag<S: Sys>(s: &S, from: u64, which: u64) -> Answer { let v = s.r32(from)?; let m = raised(which); s.set_t(MXCSR, (s.t(MXCSR) & !m) | (raised(v) & m)); s.set_t(X87_STATUS, s.t(X87_STATUS) & !m); Ok(0) }
 pub fn feholdexcept<S: Sys>(s: &S, to: u64) -> Answer { fegetenv(s, to)?; s.set_t(MXCSR, (s.t(MXCSR) & !0x3F) | 0x1F80); Ok(0) }
 pub fn __setusermatherr<S: Sys>(_s: &S, _f: u64) -> Answer { Ok(0) }

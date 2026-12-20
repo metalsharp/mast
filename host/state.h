@@ -10,6 +10,7 @@
 #define RSP 0x20
 #define R10 0x50
 #define RIP CPU_RIP
+#define XMM0 0x100
 
 #define THREAD_PROCESS 0x300
 #define THREAD_FRAME 0x310

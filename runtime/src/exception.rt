@@ -42,6 +42,10 @@ const UNWINDING: u64 = 2;
 const EXIT_UNWIND: u64 = 4;
 const TARGET_UNWIND: u64 = 0x20;
 const COLLIDED: u64 = 0x40;
+/// EXCEPTION_NESTED_CALL.
+const NESTED: u64 = 0x10;
+/// Where a frame of `stand` or of `s.call` has its mark.
+const MARK: u64 = 0xA8;
 
 /// Writes the processor's state as a CONTEXT into memory that was checked.
 pub fn capture<S: Sys>(s: &S, to: u64) {
@@ -291,16 +295,38 @@ fn dispatcher(at: u64, pc: u64, base: u64, entry: u64, frame: u64, target: u64, 
     poke32(at + 0x48, 0);
 }
 
-/// Where a call's own data for handlers goes: below the guest's stack pointer, which `s.call` starts from.
-fn room<S: Sys>(s: &S, size: u64) -> Answer {
-    let at = (s.t(RSP).wrapping_sub(size)) & !63;
-    if at < s.t(STACK_LOW) + 0x4000 && s.t(RSP) >= s.t(STACK_LOW) && s.t(RSP) < s.t(STACK_HIGH) { return Err(Fault::Raise(STACK_OVERFLOW)); }
+/// Where the processor stands while the runtime calls handlers.
+struct Stand { pc: u64, sp: u64, at: u64 }
+
+/// Makes room on the guest's stack below its stack pointer, for what handlers get to see, and lets the thread stand
+/// below that, in the same frame that `s.call` makes: an unwinder that comes by finds the way to where it stood.
+/// `mark` tells a later unwinding what was going on here: a DISPATCHER_CONTEXT, plus 1 for a search.
+fn stand<S: Sys>(s: &S, size: u64, mark: u64) -> Result<Stand, Fault> {
+    let (pc, sp) = (s.t(RIP), s.t(RSP));
+    let at = sp.wrapping_sub(size) & !63;
+    let low = at.wrapping_sub(0xC0);
+    if low < s.t(STACK_LOW) + 0x4000 && sp >= s.t(STACK_LOW) && sp < s.t(STACK_HIGH) { return Err(Fault::Raise(STACK_OVERFLOW)); }
     // The stack grows a page at a time, as it would if the program touched it.
-    let mut page = s.t(RSP) & !0xFFF;
-    while page >= at & !0xFFF { vm::grow(s, page); page -= 4096; }
-    s.span(at, size, WRITE)?;
-    s.set_t(RSP, at);
-    Ok(at)
+    let mut page = sp & !0xFFF;
+    while page >= low & !0xFFF { vm::grow(s, page); page -= 4096; }
+    s.span(low, size + 0xC0, WRITE)?;
+    poke(low + 0x80, pc);
+    poke(low + 0x88, 0x33);
+    poke(low + 0x90, s.t(FLAGS));
+    poke(low + 0x98, sp);
+    poke(low + 0xA0, 0x2B);
+    poke(low + MARK, if mark == 0 { 0 } else { at + mark });
+    s.set_t(RIP, s.p(CALL_RETURN));
+    s.set_t(RSP, low);
+    Ok(Stand { pc, sp, at })
+}
+fn back_from<S: Sys>(s: &S, from: &Stand) { s.set_t(RIP, from.pc); s.set_t(RSP, from.sp); }
+
+/// The DISPATCHER_CONTEXT of a search or an unwinding whose frame this is, or 0.
+fn under_way<S: Sys>(s: &S, pc: u64, sp: u64) -> Result<u64, Fault> {
+    if pc != s.p(CALL_RETURN) { return Ok(0); }
+    let mark = s.r64(sp + MARK)?;
+    if mark == 0 || s.r64((mark & !1) + 0x28)? == 0 { Ok(0) } else { Ok(mark) }
 }
 
 /// Raises an exception where the processor stands. If a handler lets the program go on, that is what happens;
@@ -337,20 +363,22 @@ pub fn dispatch<S: Sys>(s: &S, record: u64, context: u64) -> ! {
 /// Gives the context to go on with.
 fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
     // The kernel puts both on the thread's stack, the context first.
-    let at = room(s, CONTEXT_SIZE + 0x20 + RECORD_SIZE + 0x50 + 0x20)?;
+    let pointers_at = CONTEXT_SIZE + 0x20 + RECORD_SIZE + 8;
+    let at = stand(s, pointers_at + 0x80, pointers_at + 16 + 1)?.at;
     let (context, record) = (at, at + CONTEXT_SIZE + 0x20);
     copy(context, c, CONTEXT_SIZE);
     copy(record, r, RECORD_SIZE);
-    let pointers = record + RECORD_SIZE + 8;
+    let pointers = at + pointers_at;
     poke(pointers, record);
     poke(pointers + 8, context);
     let own = pointers + 16;
+    poke(own + 0x28, 0);
     let code = peek32(r + R_CODE);
 
     let mut v = s.p(VECTORED);
     while v != 0 {
         let next = peek(v);
-        if signed32(s.call(peek(v + 16), &[pointers])?) == 0xFFFFFFFFFFFFFFFF { return go_on(record, context); }
+        if signed32(s.call(peek(v + 16), &[pointers])?) == 0xFFFFFFFFFFFFFFFF { return go_on(s, record, context); }
         v = next;
     }
 
@@ -364,17 +392,23 @@ fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
         if pc == 0 || sp & 7 != 0 || sp < s.t(STACK_LOW) || sp >= s.t(STACK_HIGH) || steps > 100000 { break; }
         steps += 1;
         let before = sp;
+        // An exception in a handler: the frames up to the one that had it are nested.
+        if let Ok(mark) = under_way(s, pc, sp) { if mark & 1 != 0 {
+            poke32(record + R_FLAGS, peek32(record + R_FLAGS) | NESTED);
+            nested = most(nested, s.r64((mark & !1) + 0x18)?);
+        } }
         let found = step(s, 1, walk);
         let Ok((handler, data, frame, entry, base)) = found else { break; };
         if handler != 0 {
             if frame < s.t(STACK_LOW) || frame >= s.t(STACK_HIGH) { break; }
             dispatcher(own, pc, base, entry, frame, 0, context, handler, data, 0);
             let answer = s.call(handler, &[record, frame, context, own])? & 0xFFFFFFFF;
-            if nested == frame { poke32(record + R_FLAGS, peek32(record + R_FLAGS) & !0x10); nested = 0; }
+            poke(own + 0x28, 0);
+            if nested == frame { poke32(record + R_FLAGS, peek32(record + R_FLAGS) & !NESTED); nested = 0; }
             match answer {
-                0 => return go_on(record, context),
+                0 => return go_on(s, record, context),
                 1 => {}
-                2 => { poke32(record + R_FLAGS, peek32(record + R_FLAGS) | 0x10); nested = most(nested, peek(own + 0x18)); }
+                2 => { poke32(record + R_FLAGS, peek32(record + R_FLAGS) | NESTED); nested = most(nested, peek(own + 0x18)); }
                 _ => raise(s, INVALID_DISPOSITION, NONCONTINUABLE, &[]),
             }
         }
@@ -384,31 +418,40 @@ fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
     let filter = s.p(TOP_FILTER);
     if filter != 0 && code != STACK_BUFFER_OVERRUN {
         let answer = signed32(s.call(filter, &[pointers])?);
-        if answer == 0xFFFFFFFFFFFFFFFF { return go_on(record, context); }
+        if answer == 0xFFFFFFFFFFFFFFFF { return go_on(s, record, context); }
         if answer == 1 { process::leave(s, code); }
     }
     Err(Fault::Raise(code))
 }
 
-fn go_on(record: u64, context: u64) -> Answer {
-    if peek32(record + R_FLAGS) & NONCONTINUABLE != 0 { return Err(Fault::Raise(NONCONTINUABLE_EXCEPTION)); }
+fn go_on<S: Sys>(s: &S, record: u64, context: u64) -> Answer {
+    if peek32(record + R_FLAGS) & NONCONTINUABLE != 0 { raise(s, NONCONTINUABLE_EXCEPTION, NONCONTINUABLE, &[]); }
     Ok(context)
 }
 
+/// longjmp's unwinding: to a frame, with STATUS_LONGJUMP and the buffer in the record.
+pub fn jump<S: Sys>(s: &S, target: u64, pc: u64, buffer: u64, value: u64) -> Result<(), Fault> {
+    let record = stand(s, RECORD_SIZE + 8, 0)?.at;
+    fill(record, 0, RECORD_SIZE);
+    poke32(record + R_CODE, 0x80000026);
+    poke32(record + R_COUNT, 1);
+    poke(record + R_PARAMETERS, buffer);
+    unwind_to(s, target, pc, record, value, 0)
+}
+
 /// RtlUnwindEx: runs the termination handlers between here and the target frame, and goes on there. Without a
-/// target it goes to the end of the stack and returns. `s` stands in the call of the function that the guest made.
+/// target it goes to the end of the stack and returns. The walk starts where the thread stands.
 pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: u64, output: u64) -> Result<(), Fault> {
-    let sp = s.t(RSP);
-    let at = room(s, 2 * CONTEXT_SIZE + 0x40 + RECORD_SIZE + 0x60)?;
-    let (context, own) = (at, at + CONTEXT_SIZE + 0x20);
+    let from = scratch(s, CONTEXT_SIZE);
+    fill(from, 0, CONTEXT_SIZE);
+    capture(s, from);
+    let back = s.r64(s.t(RSP))?;
+    let own_at = CONTEXT_SIZE + 0x20;
+    let here = stand(s, own_at + 0x60 + RECORD_SIZE + 0x20, own_at)?;
+    let (context, own) = (here.at, here.at + own_at);
     let spare = own + 0x60;
-    // The caller's state is what the walk starts from.
-    s.set_t(RSP, sp);
-    capture(s, context);
-    s.set_t(RSP, at);
-    let back = s.r64(sp)?;
-    poke(context + C_RIP, back);
-    poke(context + C_RSP, sp + 8);
+    copy(context, from, CONTEXT_SIZE);
+    poke(own + 0x28, 0);
     let record = if given != 0 { s.span(given, RECORD_SIZE, WRITE)? } else {
         fill(spare, 0, RECORD_SIZE);
         poke32(spare + R_CODE, UNWIND);
@@ -417,22 +460,36 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
     };
     poke32(record + R_FLAGS, peek32(record + R_FLAGS) | UNWINDING | if target == 0 { EXIT_UNWIND } else { 0 });
     let walk = scratch(s, CONTEXT_SIZE);
+    let mut index = 0u64;
+    let mut collided = 0u64;
     loop {
         copy(walk, context, CONTEXT_SIZE);
         let pc = peek(walk + C_RIP);
         let start = peek(walk + C_RSP);
         if pc == 0 || start < s.t(STACK_LOW) || start >= s.t(STACK_HIGH) { break; }
+        // An exception in a termination handler ends the unwinding that called it, and this one goes on from there.
+        let mark = under_way(s, pc, start)?;
+        if mark != 0 && mark & 1 == 0 {
+            let old = s.span(s.r64(mark + 0x28)?, CONTEXT_SIZE, READ)?;
+            if peek(old + C_RSP) > start {
+                copy(context, old, CONTEXT_SIZE);
+                index = s.r32(mark + 0x48)?;
+                collided = COLLIDED;
+                continue;
+            }
+        }
         let (handler, data, frame, entry, base) = step(s, 2, walk)?;
         if target != 0 && frame > target { raise(s, INVALID_UNWIND_TARGET, NONCONTINUABLE, &[]); }
         if handler != 0 {
-            let mut more = if frame == target { TARGET_UNWIND } else { 0 };
-            let mut index = 0u64;
+            let mut more = collided | if frame == target { TARGET_UNWIND } else { 0 };
             loop {
                 dispatcher(own, pc, base, entry, frame, target_pc, context, handler, data, 0);
                 poke32(own + 0x48, index);
                 poke32(record + R_FLAGS, (peek32(record + R_FLAGS) & !(TARGET_UNWIND | COLLIDED)) | more);
                 if frame == target { set_reg(context, 0, value); }
-                match s.call(handler, &[record, frame, context, own])? & 0xFFFFFFFF {
+                let answer = s.call(handler, &[record, frame, context, own])? & 0xFFFFFFFF;
+                poke(own + 0x28, 0);
+                match answer {
                     1 => break,
                     3 => { index = peek32(own + 0x48); more |= COLLIDED; }
                     _ => raise(s, INVALID_DISPOSITION, NONCONTINUABLE, &[]),
@@ -454,10 +511,12 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
             s.resume();
         }
         if peek(walk + C_RSP) <= start { break; }
+        index = 0;
+        collided = 0;
         copy(context, walk, CONTEXT_SIZE);
     }
     if target != 0 { raise(s, BAD_STACK, NONCONTINUABLE, &[]); }
-    s.set_t(RSP, sp);
+    back_from(s, &here);
     Ok(())
 }
 
@@ -477,10 +536,12 @@ pub fn c_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64)
         if flags & (UNWINDING | EXIT_UNWIND) == 0 {
             if jump == 0 { continue; }
             let answer = if handler == 1 { 1 } else {
-                let pair = room(s, 0x20)?;
-                poke(pair, record);
-                poke(pair + 8, context);
-                signed32(s.call(base + handler, &[pair, frame])?)
+                let here = stand(s, 0x20, 0)?;
+                poke(here.at, record);
+                poke(here.at + 8, context);
+                let answer = signed32(s.call(base + handler, &[here.at, frame])?);
+                back_from(s, &here);
+                answer
             };
             if negative(answer) { return Ok(0); }
             if answer != 0 {

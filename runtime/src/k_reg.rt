@@ -8,7 +8,7 @@ use crate::effects::*;
 use crate::k_base::{FindResourceExW, fail, maybe_narrow, maybe_wide, narrow_in, put_wide};
 use crate::object::{self, KEY};
 use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
-use crate::registry::{self, NODE};
+use crate::registry::{self, ALL_RIGHTS, MAY_DELETE, MAY_LIST, MAY_QUERY, MAY_SET};
 use crate::state::*;
 use crate::status::*;
 use crate::text;
@@ -28,7 +28,7 @@ fn under<S: Sys>(s: &S, base: &[u8], more: &[u8]) -> Result<u64, u64> {
 }
 /// The key that a handle stands for, also one of the handles that are always there. HKEY_CLASSES_ROOT is the user's
 /// classes over those of the machine: the user's if it has what `path` names.
-fn node<S: Sys>(s: &S, h: u64, path: Wide) -> Result<u64, u64> {
+fn node<S: Sys>(s: &S, h: u64, path: Wide, need: u64) -> Result<u64, u64> {
     match h & 0xFFFFFFFF {
         0x80000000 => {
             match under(s, USER, b"\\Software\\Classes") { Ok(k) => if path.count != 0 && registry::open(s, k, path) != Err(OBJECT_NAME_NOT_FOUND) { return Ok(k); }, Err(_) => {} }
@@ -38,7 +38,7 @@ fn node<S: Sys>(s: &S, h: u64, path: Wide) -> Result<u64, u64> {
         0x80000002 => under(s, b"\\Registry\\Machine", b""),
         0x80000003 => under(s, b"\\Registry\\User", b""),
         0x80000005 => under(s, b"\\Registry\\Machine\\System\\CurrentControlSet\\Hardware Profiles\\Current", b""),
-        _ => Ok(peek(object::get(s, h, KEY)? + NODE)),
+        _ => registry::behind(s, h, need),
     }
 }
 /// A status as these functions return it.
@@ -46,32 +46,32 @@ fn said(r: Result<(), u64>) -> Answer { match r { Ok(()) => Ok(0), Err(e) => Ok(
 fn code(status: u64) -> u64 { match status { KEY_DELETED => 1018, NO_MORE_ENTRIES => 259, OBJECT_TYPE_MISMATCH => 6, CANNOT_DELETE => 5, e => win32(e) } }
 fn name_of<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
 
-fn open_key<S: Sys>(s: &S, h: u64, path: Wide, to: u64) -> Answer {
+fn open_key<S: Sys>(s: &S, h: u64, path: Wide, access: u64, to: u64) -> Answer {
     if to == 0 { return Ok(ERROR_BAD_PARAMETER); }
     if path.get(0) == 92 { return Ok(161); }
     if path.count == 0 && h & 0xFFFFFFF0 == 0x80000000 { s.w64(to, signed32(h))?; return Ok(0); }
-    match node(s, h, path) { Ok(base) => match registry::open(s, base, path) { Ok(k) => { let h = registry::handle(s, k)?; s.w64(to, h)?; Ok(0) } Err(e) => Ok(code(e)) }, Err(e) => Ok(code(e)) }
+    match node(s, h, path, 0) { Ok(base) => match registry::open(s, base, path) { Ok(k) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; Ok(0) } Err(e) => Ok(code(e)) }, Err(e) => Ok(code(e)) }
 }
-pub fn RegOpenKeyExW<S: Sys>(s: &S, h: u64, path: u64, _options: u64, _access: u64, to: u64) -> Answer { let w = name_of(s, path, false)?; open_key(s, h, w, to) }
-pub fn RegOpenKeyExA<S: Sys>(s: &S, h: u64, path: u64, _options: u64, _access: u64, to: u64) -> Answer { let w = name_of(s, path, true)?; open_key(s, h, w, to) }
-pub fn RegOpenKeyW<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { RegOpenKeyExW(s, h, path, 0, 0, to) }
-pub fn RegOpenKeyA<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { RegOpenKeyExA(s, h, path, 0, 0, to) }
-pub fn RegOpenCurrentUser<S: Sys>(s: &S, _access: u64, to: u64) -> Answer { match node(s, 0x80000001, NOTHING) { Ok(k) => { let h = registry::handle(s, k)?; s.w64(to, h)?; Ok(0) } Err(e) => Ok(code(e)) } }
-fn create_key<S: Sys>(s: &S, h: u64, path: Wide, options: u64, to: u64, did: u64) -> Answer {
+pub fn RegOpenKeyExW<S: Sys>(s: &S, h: u64, path: u64, _options: u64, access: u64, to: u64) -> Answer { let w = name_of(s, path, false)?; open_key(s, h, w, access, to) }
+pub fn RegOpenKeyExA<S: Sys>(s: &S, h: u64, path: u64, _options: u64, access: u64, to: u64) -> Answer { let w = name_of(s, path, true)?; open_key(s, h, w, access, to) }
+pub fn RegOpenKeyW<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { RegOpenKeyExW(s, h, path, 0, ALL_RIGHTS, to) }
+pub fn RegOpenKeyA<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { RegOpenKeyExA(s, h, path, 0, ALL_RIGHTS, to) }
+pub fn RegOpenCurrentUser<S: Sys>(s: &S, access: u64, to: u64) -> Answer { match node(s, 0x80000001, NOTHING, 0) { Ok(k) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; Ok(0) } Err(e) => Ok(code(e)) } }
+fn create_key<S: Sys>(s: &S, h: u64, path: Wide, options: u64, access: u64, to: u64, did: u64) -> Answer {
     if to == 0 { return Ok(ERROR_BAD_PARAMETER); }
     if path.get(0) == 92 { return Ok(161); }
-    let base = match node(s, h, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
-    match registry::create(s, base, path, options & 1 != 0) { Ok((k, made)) => { let h = registry::handle(s, k)?; s.w64(to, h)?; s.want32(did, if made { 1 } else { 2 })?; Ok(0) } Err(e) => Ok(code(e)) }
+    let base = match node(s, h, path, 0) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    match registry::create(s, base, path, options & 1 != 0) { Ok((k, made)) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; s.want32(did, if made { 1 } else { 2 })?; Ok(0) } Err(e) => Ok(code(e)) }
 }
-pub fn RegCreateKeyExW<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64, options: u64, _access: u64, _security: u64, to: u64, did: u64) -> Answer { if path == 0 || zero != 0 { return Ok(ERROR_BAD_PARAMETER); } let w = name_of(s, path, false)?; create_key(s, h, w, options, to, did) }
-pub fn RegCreateKeyExA<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64, options: u64, _access: u64, _security: u64, to: u64, did: u64) -> Answer { if path == 0 || zero != 0 { return Ok(ERROR_BAD_PARAMETER); } let w = name_of(s, path, true)?; create_key(s, h, w, options, to, did) }
-pub fn RegCreateKeyW<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { let w = name_of(s, path, false)?; create_key(s, h, w, 0, to, 0) }
-pub fn RegCreateKeyA<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { let w = name_of(s, path, true)?; create_key(s, h, w, 0, to, 0) }
+pub fn RegCreateKeyExW<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64, options: u64, access: u64, _security: u64, to: u64, did: u64) -> Answer { if path == 0 || zero != 0 { return Ok(ERROR_BAD_PARAMETER); } let w = name_of(s, path, false)?; create_key(s, h, w, options, access, to, did) }
+pub fn RegCreateKeyExA<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64, options: u64, access: u64, _security: u64, to: u64, did: u64) -> Answer { if path == 0 || zero != 0 { return Ok(ERROR_BAD_PARAMETER); } let w = name_of(s, path, true)?; create_key(s, h, w, options, access, to, did) }
+pub fn RegCreateKeyW<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { let w = name_of(s, path, false)?; create_key(s, h, w, 0, ALL_RIGHTS, to, 0) }
+pub fn RegCreateKeyA<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { let w = name_of(s, path, true)?; create_key(s, h, w, 0, ALL_RIGHTS, to, 0) }
 pub fn RegCloseKey<S: Sys>(s: &S, h: u64) -> Answer {
     if h & 0xFFFFFFF0 == 0x80000000 { return Ok(0); }
     match object::get(s, h, KEY) { Ok(_) => { object::close(s, h); Ok(0) } Err(_) => Ok(6) }
 }
-pub fn RegFlushKey<S: Sys>(s: &S, h: u64) -> Answer { match node(s, h, NOTHING) { Ok(_) => Ok(0), Err(e) => Ok(code(e)) } }
+pub fn RegFlushKey<S: Sys>(s: &S, h: u64) -> Answer { match node(s, h, NOTHING, MAY_QUERY) { Ok(_) => Ok(0), Err(e) => Ok(code(e)) } }
 
 fn set_value<S: Sys>(s: &S, key: Result<u64, u64>, name: Wide, kind: u64, from: u64, size: u64, narrow: bool) -> Answer {
     let k = match key { Ok(k) => k, Err(e) => return Ok(code(e)) };
@@ -80,11 +80,11 @@ fn set_value<S: Sys>(s: &S, key: Result<u64, u64>, name: Wide, kind: u64, from: 
     if narrow && is_text(kind) { let w = text::widen(s, text::ANSI, at, size).0; return said(registry::set(s, k, name, kind, w.at, 2 * w.count)); }
     said(registry::set(s, k, name, kind, at, size))
 }
-pub fn RegSetValueExW<S: Sys>(s: &S, h: u64, name: u64, _zero: u64, kind: u64, from: u64, size: u64) -> Answer { let w = name_of(s, name, false)?; set_value(s, node(s, h, NOTHING), w, kind, from, size, false) }
-pub fn RegSetValueExA<S: Sys>(s: &S, h: u64, name: u64, _zero: u64, kind: u64, from: u64, size: u64) -> Answer { let w = name_of(s, name, true)?; set_value(s, node(s, h, NOTHING), w, kind, from, size, true) }
+pub fn RegSetValueExW<S: Sys>(s: &S, h: u64, name: u64, _zero: u64, kind: u64, from: u64, size: u64) -> Answer { let w = name_of(s, name, false)?; set_value(s, node(s, h, NOTHING, MAY_SET), w, kind, from, size, false) }
+pub fn RegSetValueExA<S: Sys>(s: &S, h: u64, name: u64, _zero: u64, kind: u64, from: u64, size: u64) -> Answer { let w = name_of(s, name, true)?; set_value(s, node(s, h, NOTHING, MAY_SET), w, kind, from, size, true) }
 pub fn RegSetKeyValueW<S: Sys>(s: &S, h: u64, path: u64, name: u64, kind: u64, from: u64, size: u64) -> Answer {
     let (p, w) = (name_of(s, path, false)?, name_of(s, name, false)?);
-    let k = match node(s, h, p) { Ok(base) => registry::create(s, base, p, false).map(|(k, _)| k), Err(e) => Err(e) };
+    let k = match node(s, h, p, MAY_SET) { Ok(base) => registry::create(s, base, p, false).map(|(k, _)| k), Err(e) => Err(e) };
     set_value(s, k, w, kind, from, size, false)
 }
 
@@ -106,7 +106,7 @@ fn give_data<S: Sys>(s: &S, at: u64, n: u64, to: u64, size: u64) -> Answer {
     Ok(0)
 }
 fn query<S: Sys>(s: &S, h: u64, name: Wide, kind: u64, to: u64, size: u64, narrow: bool) -> Answer {
-    let k = match node(s, h, NOTHING) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let k = match node(s, h, NOTHING, MAY_QUERY) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     let v = match registry::get(k, name) { Ok(v) => v, Err(e) => return Ok(code(e)) };
     s.want32(kind, peek(v + registry::KIND))?;
     let (at, n) = data_of(s, v, narrow);
@@ -120,7 +120,7 @@ fn get_value<S: Sys>(s: &S, h: u64, path: Wide, name: Wide, flags: u64, kind: u6
     if flags & 0xFFFF == 0 || (to != 0 && size == 0) { return Ok(ERROR_BAD_PARAMETER); }
     // RRF_RT_REG_EXPAND_SZ needs RRF_NOEXPAND, unless any type will do.
     if flags & 4 != 0 && flags & 0x10000000 == 0 && flags & 0xFFFF != 0xFFFF { return Ok(ERROR_BAD_PARAMETER); }
-    let base = match node(s, h, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let base = match node(s, h, path, MAY_QUERY) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     let k = match registry::open(s, base, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     let v = match registry::get(k, name) { Ok(v) => v, Err(e) => return Ok(code(e)) };
     let (mut at, mut n, mut what) = (peek(v + registry::DATA), peek(v + registry::SIZE), peek(v + registry::KIND));
@@ -152,12 +152,12 @@ fn get_value<S: Sys>(s: &S, h: u64, path: Wide, name: Wide, flags: u64, kind: u6
 pub fn RegGetValueW<S: Sys>(s: &S, h: u64, path: u64, name: u64, flags: u64, kind: u64, to: u64, size: u64) -> Answer { let (p, w) = (name_of(s, path, false)?, name_of(s, name, false)?); get_value(s, h, p, w, flags, kind, to, size, false) }
 pub fn RegGetValueA<S: Sys>(s: &S, h: u64, path: u64, name: u64, flags: u64, kind: u64, to: u64, size: u64) -> Answer { let (p, w) = (name_of(s, path, true)?, name_of(s, name, true)?); get_value(s, h, p, w, flags, kind, to, size, true) }
 
-fn delete_value<S: Sys>(s: &S, h: u64, name: Wide) -> Answer { match node(s, h, NOTHING) { Ok(k) => said(registry::unset(s, k, name)), Err(e) => Ok(code(e)) } }
+fn delete_value<S: Sys>(s: &S, h: u64, name: Wide) -> Answer { match node(s, h, NOTHING, MAY_SET) { Ok(k) => said(registry::unset(s, k, name)), Err(e) => Ok(code(e)) } }
 pub fn RegDeleteValueW<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = name_of(s, name, false)?; delete_value(s, h, w) }
 pub fn RegDeleteValueA<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = name_of(s, name, true)?; delete_value(s, h, w) }
 fn delete_key<S: Sys>(s: &S, h: u64, path: Wide) -> Answer {
     if path.count == 0 { return Ok(ERROR_BAD_PARAMETER); }
-    let base = match node(s, h, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let base = match node(s, h, path, 0) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     match registry::open(s, base, path) { Ok(k) => said(registry::delete(s, k)), Err(e) => Ok(code(e)) }
 }
 pub fn RegDeleteKeyW<S: Sys>(s: &S, h: u64, path: u64) -> Answer { let w = name_of(s, path, false)?; delete_key(s, h, w) }
@@ -171,7 +171,7 @@ fn clear<S: Sys>(s: &S, k: u64) -> Result<(), u64> {
     Ok(())
 }
 fn delete_tree<S: Sys>(s: &S, h: u64, path: Wide) -> Answer {
-    let base = match node(s, h, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let base = match node(s, h, path, MAY_DELETE | MAY_LIST | MAY_QUERY | if path.count == 0 { MAY_SET } else { 0 }) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     let k = match registry::open(s, base, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     match clear(s, k) { Ok(()) => {}, Err(e) => return Ok(code(e)) }
     if path.count == 0 { Ok(0) } else { said(registry::delete(s, k)) }
@@ -195,7 +195,7 @@ fn give_name<S: Sys>(s: &S, w: Wide, to: u64, size: u64, narrow: bool) -> Result
     Ok(true)
 }
 fn enum_key<S: Sys>(s: &S, h: u64, number: u64, to: u64, size: u64, time: u64, narrow: bool) -> Answer {
-    let k = match node(s, h, NOTHING) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let k = match node(s, h, NOTHING, MAY_LIST) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     let inner = match registry::nth_key(k, number) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     s.want64(time, peek(inner + registry::TIME))?;
     Ok(if give_name(s, registry::name_of(inner), to, size, narrow)? { 0 } else { ERROR_MORE_DATA })
@@ -204,7 +204,7 @@ fn no_class<S: Sys>(s: &S, class: u64, size: u64, narrow: bool) -> Result<(), Fa
 pub fn RegEnumKeyExW<S: Sys>(s: &S, h: u64, number: u64, to: u64, size: u64, _zero: u64, class: u64, class_size: u64, time: u64) -> Answer { no_class(s, class, class_size, false)?; enum_key(s, h, number, to, size, time, false) }
 pub fn RegEnumKeyExA<S: Sys>(s: &S, h: u64, number: u64, to: u64, size: u64, _zero: u64, class: u64, class_size: u64, time: u64) -> Answer { no_class(s, class, class_size, true)?; enum_key(s, h, number, to, size, time, true) }
 fn enum_value<S: Sys>(s: &S, h: u64, number: u64, to: u64, room: u64, kind: u64, data: u64, size: u64, narrow: bool) -> Answer {
-    let k = match node(s, h, NOTHING) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let k = match node(s, h, NOTHING, MAY_QUERY) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     let v = match registry::nth_value(k, number) { Ok(v) => v, Err(e) => return Ok(code(e)) };
     if !give_name(s, registry::name_of(v), to, room, narrow)? { return Ok(ERROR_MORE_DATA); }
     s.want32(kind, peek(v + registry::KIND))?;
@@ -214,7 +214,7 @@ fn enum_value<S: Sys>(s: &S, h: u64, number: u64, to: u64, room: u64, kind: u64,
 pub fn RegEnumValueW<S: Sys>(s: &S, h: u64, number: u64, to: u64, room: u64, _zero: u64, kind: u64, data: u64, size: u64) -> Answer { enum_value(s, h, number, to, room, kind, data, size, false) }
 pub fn RegEnumValueA<S: Sys>(s: &S, h: u64, number: u64, to: u64, room: u64, _zero: u64, kind: u64, data: u64, size: u64) -> Answer { enum_value(s, h, number, to, room, kind, data, size, true) }
 fn key_info<S: Sys>(s: &S, h: u64, class: u64, class_size: u64, keys: u64, longest: u64, class_longest: u64, values: u64, name: u64, data: u64, security: u64, time: u64, narrow: bool) -> Answer {
-    let k = match node(s, h, NOTHING) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let k = match node(s, h, NOTHING, MAY_QUERY) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     no_class(s, class, class_size, narrow)?;
     let (a, b, c, d, e) = registry::measure(k);
     s.want32(keys, a)?;

@@ -267,6 +267,8 @@ module k_files winbase
 GetShortPathNameA u32(str,ptr,u32) partial
 CopyFileW bool(wstr,wstr,bool) implemented
 CopyFileA bool(str,str,bool) implemented
+CreateHardLinkW bool(wstr,wstr,ptr) implemented
+CreateHardLinkA bool(str,str,ptr) implemented
 MoveFileExW bool(wstr,wstr,u32) partial
 MoveFileExA bool(str,str,u32) partial
 MoveFileW bool(wstr,wstr) implemented

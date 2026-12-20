@@ -40,6 +40,12 @@ _set_abort_behavior u32(u32,u32) partial
 set_terminate ptr(ptr) implemented
 _get_terminate ptr() implemented
 _purecall i32() partial
+_set_purecall_handler ptr(ptr) implemented
+_get_purecall_handler ptr() implemented
+_assert void(ptr,ptr,u32) partial
+_wassert void(ptr,ptr,u32) partial
+_set_thread_local_invalid_parameter_handler ptr(ptr) implemented
+_get_thread_local_invalid_parameter_handler ptr() implemented
 signal ptr(i32,ptr) partial
 raise i32(i32) partial
 _seh_filter_exe i32(u32,ptr) partial
@@ -94,6 +100,9 @@ _aligned_offset_malloc ptr(u64,u64,u64) implemented
 _aligned_free void(ptr) implemented
 _aligned_msize u64(ptr,u64,u64) partial
 _aligned_realloc ptr(ptr,u64,u64) implemented
+_aligned_offset_realloc ptr(ptr,u64,u64,u64) implemented
+_aligned_recalloc ptr(ptr,u64,u64,u64) partial
+_aligned_offset_recalloc ptr(ptr,u64,u64,u64,u64) partial
 _callnewh i32(u64) implemented
 _set_new_handler ptr(ptr) implemented
 _query_new_handler ptr() implemented
@@ -122,6 +131,10 @@ fesetround i32(i32) implemented
 fegetenv i32(ptr) partial
 fesetenv i32(ptr) partial
 feholdexcept i32(ptr) partial
+fetestexcept i32(i32) implemented
+feclearexcept i32(i32) implemented
+fegetexceptflag i32(ptr,i32) implemented
+fesetexceptflag i32(ptr,i32) implemented
 __setusermatherr void(ptr) partial
 # Threads, programs that a program starts, and the console's keys aren't here yet.
 _beginthread u64(ptr,u32,ptr) stub 0xFFFFFFFFFFFFFFFF -
@@ -145,7 +158,6 @@ _wsystem i32(wstr) stub 0xFFFFFFFF -
 _getch i32() stub 0 -
 _getche i32() stub 0 -
 _kbhit i32() stub 0 -
-_putch i32(i32) stub 0xFFFFFFFF -
 _ungetch i32(i32) stub 0xFFFFFFFF -
 _set_se_translator ptr(ptr) stub 0 -
 __CxxFrameHandler i32(ptr,ptr,ptr,ptr) stub 1 -
@@ -353,6 +365,13 @@ _abs64 i64(i64) implemented
 div u64(i32,i32) implemented
 ldiv u64(i32,i32) implemented
 lldiv ptr(ptr,i64,i64) implemented
+imaxdiv ptr(ptr,i64,i64) implemented
+imaxabs i64(i64) implemented
+_lfind_s ptr(ptr,ptr,ptr,u64,ptr,ptr) implemented
+mbrtoc16 u64(ptr,ptr,u64,ptr) implemented
+mbrtoc32 u64(ptr,ptr,u64,ptr) implemented
+c16rtomb u64(ptr,u16,ptr) implemented
+c32rtomb u64(ptr,u32,ptr) implemented
 _byteswap_ushort u16(u16) implemented
 _byteswap_ulong u32(u32) implemented
 _byteswap_uint64 u64(u64) implemented
@@ -513,6 +532,37 @@ _wstat64 i32(wstr,ptr) implemented
 _wstat64i32 i32(wstr,ptr) implemented
 _wstat32 i32(wstr,ptr) implemented
 _fstat64 i32(i32,ptr) implemented
+_utime64 i32(str,ptr) implemented
+_utime32 i32(str,ptr) implemented
+_wutime64 i32(wstr,ptr) implemented
+_wutime32 i32(wstr,ptr) implemented
+_futime64 i32(i32,ptr) implemented
+_futime32 i32(i32,ptr) implemented
+_cputs i32(str) implemented
+_cputws i32(wstr) implemented
+_putch i32(i32) implemented
+_putwch u16(u16) implemented
+_fclose_nolock = ucrtbase.fclose
+_fflush_nolock = ucrtbase.fflush
+_fgetc_nolock = ucrtbase.fgetc
+_fgetwc_nolock = ucrtbase.fgetwc
+_fputc_nolock = ucrtbase.fputc
+_fputwc_nolock = ucrtbase.fputwc
+_fread_nolock = ucrtbase.fread
+_fseek_nolock = ucrtbase.fseek
+_fseeki64_nolock = ucrtbase._fseeki64
+_ftell_nolock = ucrtbase.ftell
+_ftelli64_nolock = ucrtbase._ftelli64
+_fwrite_nolock = ucrtbase.fwrite
+_getc_nolock = ucrtbase.getc
+_getwc_nolock = ucrtbase.getwc
+_putc_nolock = ucrtbase.putc
+_putwc_nolock = ucrtbase.putwc
+_ungetc_nolock = ucrtbase.ungetc
+_ungetwc_nolock = ucrtbase.ungetwc
+_putch_nolock = ucrtbase._putch
+_putwch_nolock = ucrtbase._putwch
+_fread_nolock_s = ucrtbase.fread_s
 _fstat64i32 i32(i32,ptr) implemented
 _fstat32 i32(i32,ptr) implemented
 _findfirst64 i64(str,ptr) implemented
@@ -532,6 +582,8 @@ frexp f64(f64,ptr) implemented
 modf f64(f64,ptr) implemented
 frexpf f32(f32,ptr) implemented
 modff f32(f32,ptr) implemented
+remquo f64(f64,f64,ptr) implemented
+remquof f32(f32,f32,ptr) implemented
 nan f64(str) partial
 nanf f32(str) partial
 _dclass i16(f64) implemented

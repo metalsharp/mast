@@ -122,6 +122,52 @@ _mast_bad_stack:
     str x0, [x19, #RAX]
     b Lrun
 
+// Calls the function of the Mac's library in x21, with its arguments in place, in the guest's rounding mode.
+.globl _mast_call_host
+_mast_call_host:
+    ldr w9, [x19, #CPU_MXCSR]
+    ands w9, w9, #0x6000
+    b.ne 1f
+    br x21
+    // x86 has down as 1 and up as 2, and arm64 the other way.
+1:  lsr w9, w9, #13
+    rbit w9, w9
+    lsr w9, w9, #30
+    mrs x24, fpcr
+    bfi x24, x9, #22, #2
+    msr fpcr, x24
+    mov x24, x30
+    blr x21
+    mrs x9, fpcr
+    and x9, x9, #~0xC00000
+    msr fpcr, x9
+    ret x24
+
+// Stores the real number that such a function gave. w2 is how many real numbers it took. One that isn't finite
+// may be an error.
+.globl _mast_real_result_d
+_mast_real_result_d:
+    fmov x1, d0
+    and x9, x1, #0x7FF0000000000000
+    mov x10, #0x7FF0000000000000
+    mov w3, #0
+    b 1f
+.globl _mast_real_result_f
+_mast_real_result_f:
+    fmov w1, s0
+    and w9, w1, #0x7F800000
+    mov w10, #0x7F800000
+    mov w3, #1
+1:  cmp x9, x10
+    b.eq 2f
+    str q0, [x19, #XMM0]
+    b _mast_returned
+    // The arguments are still where the guest put them.
+2:  mov x0, x19
+    bl _mast_math_error
+    stp x0, xzr, [x19, #XMM0]
+    b _mast_returned
+
 .globl _mast_thunk_missing
 _mast_thunk_missing:
     mov x0, x19

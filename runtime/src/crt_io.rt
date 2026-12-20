@@ -5,7 +5,7 @@
 //! the runtime's own, and the program has only an address that stands for it.
 
 use crate::crt::{self, EACCES, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ERANGE, EILSEQ, FILE_MODE, bad, c, from_windows, invalid, page, set_c, set_errno, shared};
-use crate::crt_text::{digit, single};
+use crate::crt_text::digit;
 use crate::effects::*;
 use crate::file;
 use crate::format;
@@ -92,6 +92,8 @@ fn open_path<S: Sys>(s: &S, name: Wide, flags: u64, share: u64, mode: u64) -> Re
     // A new file without _S_IWRITE is read-only.
     let mut attributes = if flags & 0x100 != 0 && mode & 0x80 == 0 { 1u64 } else { 0x80 };
     let mut access = access;
+    // What is there says which encoding to append in.
+    if flags & 8 != 0 && flags & 0x70000 != 0 { access |= 0x80000000; }
     if flags & 0x40 != 0 { attributes |= 0x4000000; access |= file::DELETE; }
     let h = k_files::create_file(s, name, access, sharing | if flags & 0x40 != 0 { 4 } else { 0 }, how, attributes)?;
     if h == END { from_windows(s, last_error(s)); return Ok(None); }
@@ -99,7 +101,32 @@ fn open_path<S: Sys>(s: &S, name: Wide, flags: u64, share: u64, mode: u64) -> Re
     if flags & 0x30000 != 0 { kind |= UTF16; }
     if flags & 0x40000 != 0 { kind |= UTF8; }
     if flags & 8 != 0 { kind |= APPEND; }
+    if flags & 0x70000 != 0 { kind = encoding(s, h, kind, access)?; }
     match new_fd(s, h, kind) { Some(fd) => Ok(Some(fd)), None => { object::close(s, h); set_errno(s, EMFILE); Ok(None) } }
+}
+/// The encoding of a file that is opened for Unicode: what its mark says, or else what was asked for. A new one
+/// gets a mark. `_O_WTEXT`, with neither encoding, makes UTF-16.
+fn encoding<S: Sys>(s: &S, h: u64, kind: u64, access: u64) -> Answer {
+    let o = match object::get(s, h, FILE) { Ok(o) => o, Err(_) => return Ok(kind) };
+    if peek(o + file::STATE) & file::SEEKS == 0 { return Ok(kind); }
+    let stat = match s.stat_open(peek(o + file::FD)) { Ok(v) => v, Err(_) => return Ok(kind) };
+    let b = scratch(s, 8);
+    if stat.size == 0 {
+        if access & 0x40000000 != 0 {
+            let (mark, size) = if kind & UTF8 != 0 { (0xBFBBEFu64, 3u64) } else { (0xFEFF, 2) };
+            poke(b, mark);
+            let _ = file::write(s, o, b, size, None);
+        }
+        return Ok(kind);
+    }
+    if access & 0x80000000 == 0 { return Ok(kind); }
+    let here = file::position(s, o);
+    poke(b, 0);
+    let n = match file::read(s, o, b, 3, Some(0)) { Ok(n) => n, Err(_) => 0 };
+    let (kind, skip) = if n == 3 && peek(b) & 0xFFFFFF == 0xBFBBEF { ((kind & !UTF16) | UTF8, 3) }
+        else if n >= 2 && peek16(b) == 0xFEFF { ((kind & !UTF8) | UTF16, 2) } else { (kind, here) };
+    file::set_position(s, o, skip);
+    Ok(kind)
 }
 fn opened<S: Sys>(s: &S, name: Wide, flags: u64, share: u64, mode: u64) -> Answer { Ok(match open_path(s, name, flags, share, mode)? { Some(fd) => fd, None => END }) }
 pub fn _open<S: Sys>(s: &S, name: u64, flags: u64, mode: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, END); } let w = narrow_name(s, name)?; opened(s, w, flags, 0x40, mode) }
@@ -834,12 +861,12 @@ fn scan<S: Sys>(s: &S, options: u64, mut r: Source, f: u64, list: u64) -> Answer
                     left -= 1;
                 }
                 let from = b.ended();
-                let (value, stop) = s.parse(from);
+                let (value, stop) = s.parse(from, !long);
                 if stop == from { return Ok(done); }
                 if quiet { continue; }
                 let to = s.r64(at)?;
                 at += 8;
-                if long { s.w64(to, value)?; } else { let v = single(s, value); s.w32(to, v)?; }
+                if long { s.w64(to, value)?; } else { s.w32(to, value)?; }
                 done += 1;
             }
             115 | 83 | 99 | 67 | 91 => {
@@ -1071,6 +1098,48 @@ pub fn _wstat32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = s.wide(na
 pub fn _fstat64<S: Sys>(s: &S, fd: u64, to: u64) -> Answer { stat_fd(s, fd, to, 0) }
 pub fn _fstat64i32<S: Sys>(s: &S, fd: u64, to: u64) -> Answer { stat_fd(s, fd, to, 1) }
 pub fn _fstat32<S: Sys>(s: &S, fd: u64, to: u64) -> Answer { stat_fd(s, fd, to, 2) }
+
+// The times of a file: when it was read, then when it was written, in seconds of 64 or of 32 bits. None is now.
+fn two_times<S: Sys>(s: &S, at: u64, short: bool) -> Result<Option<(u64, u64)>, Fault> {
+    if at == 0 { let now = s.now(); return Ok(Some((now, now))); }
+    let (a, b) = if short { (signed32(s.r32(at)?), signed32(s.r32(at + 4)?)) } else { (s.r64(at)?, s.r64(at + 8)?) };
+    // Up to 23:59:59 on 31 December 3000.
+    if a > 32536850399 || b > 32536850399 { return Ok(None); }
+    Ok(Some((a * 10000000 + 0x19DB1DED53E8000, b * 10000000 + 0x19DB1DED53E8000)))
+}
+fn time_name<S: Sys>(s: &S, name: u64, at: u64, narrow: bool, short: bool) -> Answer {
+    if name == 0 { return invalid(s, EINVAL, END); }
+    let w = if narrow { narrow_name(s, name)? } else { s.wide(name)? };
+    let Some((a, b)) = two_times(s, at, short)? else { return invalid(s, EINVAL, END); };
+    let r = k_files::set_times(s, w, a, b)?;
+    ended(s, r)
+}
+fn time_fd<S: Sys>(s: &S, fd: u64, at: u64, short: bool) -> Answer {
+    let Some(place) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    let h = peek(place);
+    let Some((a, b)) = two_times(s, at, short)? else { return invalid(s, EINVAL, END); };
+    let r = k_files::set_open_times(s, h, a, b)?;
+    ended(s, r)
+}
+pub fn _utime64<S: Sys>(s: &S, name: u64, at: u64) -> Answer { time_name(s, name, at, true, false) }
+pub fn _utime32<S: Sys>(s: &S, name: u64, at: u64) -> Answer { time_name(s, name, at, true, true) }
+pub fn _wutime64<S: Sys>(s: &S, name: u64, at: u64) -> Answer { time_name(s, name, at, false, false) }
+pub fn _wutime32<S: Sys>(s: &S, name: u64, at: u64) -> Answer { time_name(s, name, at, false, true) }
+pub fn _futime64<S: Sys>(s: &S, fd: u64, at: u64) -> Answer { time_fd(s, fd, at, false) }
+pub fn _futime32<S: Sys>(s: &S, fd: u64, at: u64) -> Answer { time_fd(s, fd, at, true) }
+
+// What goes to the console wherever standard output goes.
+fn to_console<S: Sys>(s: &S, from: u64, n: u64, narrow: bool) -> Result<bool, Fault> {
+    let h = k_files::create_file(s, crate::own::ascii(s, b"CONOUT$"), 0xC0000000, 3, 3, 0)?;
+    if h == END { return Ok(false); }
+    let r = if n == 0 { 1 } else if narrow { k_files::WriteConsoleA(s, h, from, n, 0, 0)? } else { k_files::WriteConsoleW(s, h, from, n, 0, 0)? };
+    object::close(s, h);
+    Ok(r != 0)
+}
+pub fn _cputs<S: Sys>(s: &S, from: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, END); } let n = s.length(from, 1)?; Ok(if to_console(s, from, n, true)? { 0 } else { END }) }
+pub fn _cputws<S: Sys>(s: &S, from: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, END); } let n = s.length(from, 2)?; Ok(if to_console(s, from, n, false)? { 0 } else { END }) }
+pub fn _putch<S: Sys>(s: &S, v: u64) -> Answer { let at = shared(s) + crt::ONE; poke8(at, v & 0xFF); Ok(if to_console(s, at, 1, true)? { v & 0xFFFFFFFF } else { END }) }
+pub fn _putwch<S: Sys>(s: &S, v: u64) -> Answer { let at = shared(s) + crt::ONE; poke16(at, v & 0xFFFF); Ok(if to_console(s, at, 1, false)? { v & 0xFFFF } else { 0xFFFF }) }
 
 // Searches. Windows' own does them, into a block that is kept.
 

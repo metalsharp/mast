@@ -46,7 +46,8 @@ static u64 fib(u64 n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
   X(f64_to_i64, (u64)to_i64(f(a ^ (b & 1)))) X(f64_to_u32, to_u32(f(a ^ (b & 1)))) \
   X(i64_to_f64, same((double)(i64)(a + b))) \
   X(f32_fused, same32(fmaf(g(a), g(b), g(a ^ b)))) X(f32_sqrt, same32(sqrtf(g(a ^ (b & 1))))) \
-  X(f32_to_i32, (uint32_t)to_i32(g(a ^ (b & 1)))) X(u64_to_f32, same32((float)(a + b)))
+  X(f32_to_i32, (uint32_t)to_i32(g(a ^ (b & 1)))) X(u64_to_f32, same32((float)(a + b))) \
+  X(f64_to_f32, same32((float)f(a ^ (b & 1)))) X(f32_to_f64, same((double)g(a ^ (b & 1))))
 
 static double f(u64 bits) { double x; memcpy(&x, &bits, 8); return x; }
 static float g(u64 bits) { float x; memcpy(&x, &bits, 4); return x; }
