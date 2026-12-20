@@ -13,6 +13,7 @@ uint64_t x86_forget(uint64_t *state, uint64_t address, uint64_t size) { return 0
 uint64_t x86_ahead(uint64_t *state, const uint64_t *starts, uint64_t count, uint64_t low, uint64_t high, void *out, uint64_t size) { return 0; }
 uint64_t x86_load(uint64_t *state, const void *at, uint64_t size, uint64_t low) { return 0; }
 uint64_t x86_version(void) { return 0; }
+uint64_t x86_counts(void) { return 0; }
 uint64_t mast_keychain_names(uint64_t *out) { return 0; }
 
 int main(int argc, char **argv) {

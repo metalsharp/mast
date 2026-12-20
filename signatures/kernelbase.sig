@@ -176,9 +176,14 @@ VirtualLock bool(ptr,u64) partial
 VirtualUnlock bool(ptr,u64) partial
 ReadProcessMemory bool(handle,ptr,ptr,u64,ptr) partial
 WriteProcessMemory bool(handle,ptr,ptr,u64,ptr) partial
-CreateFileMappingW handle(handle,ptr,u32,u32,u32,wstr) stub 0 120
-MapViewOfFile ptr(handle,u32,u32,u32,u64) stub 0 120
-UnmapViewOfFile bool(ptr) stub 0 120
+CreateFileMappingW handle(handle,ptr,u32,u32,u32,wstr) partial
+CreateFileMappingA handle(handle,ptr,u32,u32,u32,str) partial winbase
+OpenFileMappingW handle(u32,bool,wstr) implemented
+OpenFileMappingA handle(u32,bool,str) implemented winbase
+MapViewOfFile ptr(handle,u32,u32,u32,u64) implemented
+MapViewOfFileEx ptr(handle,u32,u32,u32,u64,ptr) implemented winbase
+UnmapViewOfFile bool(ptr) implemented
+FlushViewOfFile bool(ptr,u64) implemented
 
 module k_base heapapi
 GetProcessHeap handle() implemented

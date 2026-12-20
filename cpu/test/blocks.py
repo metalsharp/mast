@@ -141,7 +141,8 @@ def instruction(r):
         b = r.choice(FREE)
         first = [0x6A] + immediate(r, 1) if r.random() < 0.5 else [0xFF, 0x73, r.randrange(0, 0x78) & ~7]
         return first + rex(False, 0, b) + [0x58 + (b & 7)]
-    # What the translator leaves to the interpreter: mul, bt, shifts by cl, bsf, xadd, adc of a byte, lock add.
+    # Shifts by cl, and bsf and bsr; then what the translator leaves to the interpreter: mul, bt, xadd, adc of a
+    # byte, lock add.
     c = r.randrange(7)
     if c == 0:
         return operand(r, r.choice([2, 3]), 4, [0xF7], write=False)
@@ -150,7 +151,7 @@ def instruction(r):
     if c == 2:
         return operand(r, r.choice([2, 3]), r.choice([0, 1, 4, 5, 7]), [0xD3])
     if c == 3:
-        return operand(r, r.choice([2, 3]), reg, [0x0F, 0xBC], write=False)
+        return operand(r, r.choice([2, 3]), reg, [0x0F, r.choice([0xBC, 0xBD])], write=False)
     if c == 4:
         return operand(r, r.choice([2, 3]), reg, [0x0F, 0xC1])
     if c == 5:

@@ -336,8 +336,21 @@ _x86_host_disabled:
     ldp x29, x30, [sp], #16
     ret
 
+// Whether MAST_JIT_STATS asks for a count of the instructions that the interpreter runs while the translator is on.
+.globl _x86_host_counting
+_x86_host_counting:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, Lcounting@PAGE
+    add x0, x0, Lcounting@PAGEOFF
+    bl _getenv
+    cmp x0, #0
+    cset x0, ne
+    ldp x29, x30, [sp], #16
+    ret
+
 .cstring
 Linterpret: .asciz "MAST_INTERPRET"
+Lcounting: .asciz "MAST_JIT_STATS"
 
 .data
 .p2align 3

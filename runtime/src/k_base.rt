@@ -8,7 +8,7 @@ use crate::exception;
 use crate::heap;
 use crate::module;
 use crate::nt;
-use crate::object::{self, EVENT, MUTANT, SEMAPHORE};
+use crate::object::{self, EVENT, MUTANT, SECTION, SEMAPHORE};
 use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
 use crate::path;
 use crate::pe;
@@ -778,3 +778,97 @@ pub fn FlsFree<S: Sys>(s: &S, i: u64) -> Answer {
 }
 pub fn FlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i == 0 || i >= FLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(peek(fls(s) + 24 * i + 16)) }
 pub fn FlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i == 0 || i >= FLS_COUNT || peek(fls(s) + 24 * i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke(fls(s) + 24 * i + 16, value); Ok(1) }
+
+// File mappings. A section is a file, or memory, and a size. Each view of it is a region of its own whose pages are
+// the file's through the Mac's mmap: shared with the file when the view may write, and the process's own copy when
+// it may only read or copies what it writes. The page table limits what the guest does with them, as it does
+// everywhere.
+
+const SECTION_FILE: u64 = 64; // the file object, which the section holds a reference to, or 0 for memory
+const SECTION_SIZE: u64 = 72;
+const SECTION_PROTECT: u64 = 80;
+const FILE_MAP_COPY: u64 = 1;
+const FILE_MAP_WRITE: u64 = 2;
+const FILE_MAP_EXECUTE: u64 = 0x20;
+const SEC_IMAGE: u64 = 0x1000000;
+
+fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Result<(u64, bool), u64> {
+    let p = protect & 0xFF;
+    if p != 0x02 && p != 0x04 && p != 0x08 && p != 0x20 && p != 0x40 && p != 0x80 { return Err(INVALID_PAGE_PROTECTION); }
+    // Partial: an image's section, which the loader makes itself, isn't one a program can make.
+    if protect & SEC_IMAGE != 0 { return Err(NOT_SUPPORTED); }
+    let writes = p == 0x04 || p == 0x40;
+    let memory = h == 0xFFFFFFFFFFFFFFFF || h == 0xFFFFFFFF;
+    let mut file = 0u64;
+    let mut whole = size;
+    if memory {
+        if size == 0 { return Err(INVALID_PARAMETER); }
+    } else {
+        file = object::get(s, h, object::FILE)?;
+        if peek(file + crate::file::DEVICE) != 0 || peek(file + crate::file::STATE) & crate::file::IS_FOLDER != 0 { return Err(INVALID_PARAMETER); }
+        if writes && peek(file + crate::file::ACCESS) & crate::file::WRITE_DATA == 0 { return Err(ACCESS_DENIED); }
+        let fd = peek(file + crate::file::FD);
+        let stat = match s.stat_open(fd) { Ok(stat) => stat, Err(_) => return Err(ACCESS_DENIED) };
+        if size == 0 {
+            if stat.size == 0 { return Err(MAPPED_FILE_SIZE_ZERO); }
+            whole = stat.size;
+        } else if size > stat.size {
+            // A section larger than its file makes the file that large, if the section may write it.
+            if !writes { return Err(SECTION_TOO_BIG); }
+            match s.resize(fd, size) { Ok(_) => {} Err(_) => return Err(DISK_FULL) }
+        }
+    }
+    let (handle, old) = nt::create_object(s, SECTION, name, 0, 0, 0)?;
+    if old { return Ok((handle, true)); }
+    let o = object::get(s, handle, SECTION)?;
+    if file != 0 { poke(file + object::COUNT, peek(file + object::COUNT) + 1); }
+    poke(o + SECTION_FILE, file);
+    poke(o + SECTION_SIZE, whole);
+    poke(o + SECTION_PROTECT, p);
+    Ok((handle, false))
+}
+pub fn section_closed<S: Sys>(s: &S, o: u64) { let file = peek(o + SECTION_FILE); if file != 0 { object::release(s, file); } }
+
+/// Partial: the security attributes are ignored, and views of a section of memory don't share their pages.
+pub fn CreateFileMappingW<S: Sys>(s: &S, h: u64, _security: u64, protect: u64, high: u64, low: u64, name: u64) -> Answer {
+    let w = object_text(s, name, false)?;
+    made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))
+}
+pub fn CreateFileMappingA<S: Sys>(s: &S, h: u64, _security: u64, protect: u64, high: u64, low: u64, name: u64) -> Answer {
+    let w = object_text(s, name, true)?;
+    made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))
+}
+pub fn OpenFileMappingW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, SECTION, w) }
+pub fn OpenFileMappingA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; opened(s, SECTION, w) }
+
+fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
+    let o = object::get(s, h, SECTION)?;
+    let (total, p, file) = (peek(o + SECTION_SIZE), peek(o + SECTION_PROTECT), peek(o + SECTION_FILE));
+    if offset & 0xFFFF != 0 { return Err(MAPPED_ALIGNMENT); }
+    if offset >= total { return Err(INVALID_VIEW_SIZE); }
+    let length = if size == 0 { total - offset } else { size };
+    if length > total - offset { return Err(INVALID_VIEW_SIZE); }
+    let section_writes = p == 0x04 || p == 0x40;
+    let copies = access & FILE_MAP_COPY != 0 && access & FILE_MAP_WRITE == 0;
+    let writes = access & FILE_MAP_WRITE != 0;
+    let executes = access & FILE_MAP_EXECUTE != 0;
+    if writes && !section_writes { return Err(ACCESS_DENIED); }
+    if executes && p < 0x10 { return Err(ACCESS_DENIED); }
+    let protect = if copies { if executes { 0x80 } else { 0x08 } } else if writes { if executes { 0x40 } else { 0x04 } } else if executes { 0x20 } else { 0x02 };
+    let Some(base) = vm::view(s, at, length, protect) else { return Err(if at != 0 { CONFLICTING_ADDRESSES } else { NO_MEMORY }); };
+    let whole = (length + 0xFFF) & !0xFFF;
+    if file != 0 && !s.map_file(base, whole, peek(file + crate::file::FD), offset, writes) { vm::drop_view(s, base); return Err(NO_MEMORY); }
+    if !vm::view_pages(s, base, whole, protect) { vm::drop_view(s, base); return Err(NO_MEMORY); }
+    Ok(base)
+}
+fn viewed<S: Sys>(s: &S, r: Result<u64, u64>) -> Answer { match r { Ok(at) => Ok(at), Err(e) => refuse(s, e) } }
+pub fn MapViewOfFile<S: Sys>(s: &S, h: u64, access: u64, high: u64, low: u64, size: u64) -> Answer { viewed(s, new_view(s, h, access, (high << 32) | (low & 0xFFFFFFFF), size, 0)) }
+pub fn MapViewOfFileEx<S: Sys>(s: &S, h: u64, access: u64, high: u64, low: u64, size: u64, at: u64) -> Answer { viewed(s, new_view(s, h, access, (high << 32) | (low & 0xFFFFFFFF), size, at)) }
+pub fn UnmapViewOfFile<S: Sys>(s: &S, at: u64) -> Answer { if vm::drop_view(s, at) { Ok(1) } else { refuse(s, NOT_MAPPED_VIEW) } }
+/// The pages of a view that changed reach the file before it returns.
+pub fn FlushViewOfFile<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    let Some((base, whole)) = vm::view_of(s, at) else { return refuse(s, NOT_MAPPED_VIEW); };
+    let start = at & !0xFFF;
+    let end = if size == 0 { base + whole } else { least(base + whole, (at + size + 0xFFF) & !0xFFF) };
+    if s.flush_view(start, end - start) { Ok(1) } else { refuse(s, ACCESS_DENIED) }
+}
