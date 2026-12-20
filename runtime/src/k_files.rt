@@ -199,7 +199,12 @@ fn delete<S: Sys>(s: &S, name: Wide, folder: bool) -> Result<(), u64> {
     let o = file_of(s, h)?;
     let b = scratch(s, 8);
     poke(b, 1);
-    let r = if peek(o + file::DEVICE) != 0 { Err(ACCESS_DENIED) } else { nt::set_file_information(s, o, 13, b, 8) };
+    let mut r = if peek(o + file::DEVICE) != 0 { Err(ACCESS_DENIED) } else { nt::set_file_information(s, o, 13, b, 8) };
+    // It goes when its last handle closes, which can't fail. If this is the last, an error is told.
+    if r.is_ok() && peek(o + object::COUNT) == 1 && file::alone(s, o) {
+        poke(o + file::STATE, peek(o + file::STATE) & !file::DELETE_LATER);
+        r = file::remove(s, peek(o + file::DRIVE), peek(o + file::PATH), folder);
+    }
     object::close(s, h);
     match r { Err(CANNOT_DELETE) => Err(ACCESS_DENIED), r => r }
 }
@@ -224,7 +229,8 @@ fn copy_file<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Result<(), 
         Ok((h, _)) => {
             let b = file_of(s, h)?;
             let r = match file::copy_all(s, peek(a + file::FD), peek(b + file::FD)) { Ok(_) => Ok(()), Err(e) => Err(from_host(e)) };
-            // A copy has the date of the last write and the attributes of what it was made from.
+            // A copy has the date of the last write and the attributes of what it was made from, and half of one goes.
+            if r.is_err() { poke(b + file::STATE, peek(b + file::STATE) | file::DELETE_LATER); }
             match s.stat_open(peek(a + file::FD)) {
                 Ok(stat) => { s.set_times(peek(b + file::FD), s.now(), stat.written); file::set_attributes(s, b, file::attributes(s, peek(a + file::ROOT), &stat)); }
                 Err(_) => {}
@@ -237,7 +243,7 @@ fn copy_file<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Result<(), 
     object::close(s, source);
     r
 }
-fn copied<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Answer {
+pub fn copied<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Answer {
     match copy_file(s, from, to, only_new) { Ok(()) => Ok(1), Err(OBJECT_NAME_COLLISION) => fail(s, if only_new { ERROR_FILE_EXISTS } else { ERROR_DENIED }), Err(e) => refuse(s, e) }
 }
 pub fn CopyFileW<S: Sys>(s: &S, from: u64, to: u64, only_new: u64) -> Answer { let (a, b) = (name_of(s, from, false)?, name_of(s, to, false)?); copied(s, a, b, only_new != 0) }
@@ -248,13 +254,17 @@ pub fn moved<S: Sys>(s: &S, from: Wide, to: Wide, flags: u64) -> Answer {
     let r = match file_of(s, h) { Ok(o) => if peek(o + file::DEVICE) != 0 { Err(ACCESS_DENIED) } else { file::rename(s, o, spot, flags & 1 != 0) }, Err(e) => Err(e) };
     object::close(s, h);
     if r == Err(NOT_SAME_DEVICE) && flags & 2 != 0 {
-        return match copy_file(s, from, to, flags & 1 == 0) { Ok(()) => delete_file(s, from), Err(e) => refuse(s, e) };
+        return match copy_file(s, from, to, flags & 1 == 0) {
+            // The page has it that the move succeeds if the copy does, whether or not the original goes.
+            Ok(()) => { delete_file(s, from)?; Ok(1) }
+            Err(e) => refuse(s, e),
+        };
     }
     settle(s, r)
 }
 pub fn MoveFileExW<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { let a = name_of(s, from, false)?; if to == 0 { return fail(s, ERROR_CALL_NOT_IMPLEMENTED); } let b = name_of(s, to, false)?; moved(s, a, b, flags) }
 pub fn MoveFileExA<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { let a = name_of(s, from, true)?; if to == 0 { return fail(s, ERROR_CALL_NOT_IMPLEMENTED); } let b = name_of(s, to, true)?; moved(s, a, b, flags) }
-fn linked<S: Sys>(s: &S, new: Wide, old: Wide) -> Answer {
+pub fn linked<S: Sys>(s: &S, new: Wide, old: Wide) -> Answer {
     let of = match path::resolve(s, old) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
     let to = match path::resolve(s, new) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
     match file::link(s, of, to) { Ok(()) => Ok(1), Err(e) => refuse(s, e) }

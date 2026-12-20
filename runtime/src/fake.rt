@@ -1,0 +1,305 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Effects without a Mac: a file system in memory, of which any step can be made to fail, a clock that stands still,
+//! and no guest.
+
+use crate::effects::*;
+use crate::host;
+use crate::own::{Buffer, copy, fill, give_back, keep, scratch};
+use crate::state::*;
+
+#[derive(Clone, Copy)]
+pub struct Fake { pub thread: u64, pub world: u64 }
+
+// The world: some fields, then entries of folders, then what they name, then open files.
+const STEP: u64 = 0;
+const FAIL_AT: u64 = 8;
+const ERROR: u64 = 16;
+const WAY: u64 = 24;
+pub const FAILED_ONCE: u64 = 32;
+pub const MINDS: u64 = 40;
+/// Whether `show` was called, which the tests use once.
+pub const SHOWN: u64 = 48;
+const ENTRIES: u64 = 0x100; // of 96 bytes: the folder, what it names, the name
+const NODES: u64 = 0x4000; // of 80 bytes: links, kind, data, size, room, flags, writable, written, accessed, volume
+const FILES: u64 = 0x8000; // of 32 bytes: the node, the position, whether it appends
+const COUNT: u64 = 128;
+pub const WORLD_SIZE: u64 = 0xA000;
+
+impl Fake {
+    pub fn w(&self, field: u64) -> u64 { peek(self.world + field) }
+    pub fn set_w(&self, field: u64, value: u64) { poke(self.world + field, value); }
+    fn entry(&self, i: u64) -> u64 { self.world + ENTRIES + 96 * i }
+    fn node(&self, i: u64) -> u64 { self.world + NODES + 80 * i }
+    fn slot(&self, file: u64) -> u64 { self.world + FILES + 32 * (file - 100) }
+
+    pub fn empty(&self) {
+        for i in 0..COUNT { let data = peek(self.node(i) + 16); if data != 0 { give_back(data); } }
+        fill(self.world, 0, WORLD_SIZE);
+    }
+    /// From step `at` on: an error, a write of a half, or nothing more at all.
+    pub fn fail(&self, at: u64, error: u64, way: u64) { self.set_w(STEP, 0); self.set_w(FAIL_AT, at); self.set_w(ERROR, error); self.set_w(WAY, way); if at != 0 { self.set_w(FAILED_ONCE, 0); } }
+    fn turn(&self) -> Result<(), u64> {
+        let step = self.w(STEP) + 1;
+        self.set_w(STEP, step);
+        let at = self.w(FAIL_AT);
+        if at == 0 || self.w(WAY) == 1 || step < at || (step > at && self.w(WAY) != 2) { return Ok(()); }
+        self.set_w(FAILED_ONCE, 1);
+        Err(self.w(ERROR))
+    }
+    fn new_node(&self, kind: u64, volume: u64) -> u64 {
+        let mut i = 1u64;
+        while peek(self.node(i)) != 0 { i += 1; }
+        let n = self.node(i);
+        poke(n, 1);
+        poke(n + 8, kind);
+        poke(n + 48, 1);
+        poke(n + 72, volume);
+        i
+    }
+    fn new_file(&self, node: u64, append: bool) -> u64 {
+        let mut i = 0u64;
+        while peek(self.world + FILES + 32 * i) != 0 { i += 1; }
+        let f = self.world + FILES + 32 * i;
+        poke(f, node);
+        poke(f + 8, 0);
+        poke(f + 16, if append { 1 } else { 0 });
+        100 + i
+    }
+    pub fn open_files(&self) -> u64 { let mut n = 0u64; for i in 0..COUNT { if peek(self.world + FILES + 32 * i) != 0 { n += 1; } } n }
+    /// An open folder that is a volume's root.
+    pub fn root(&self, volume: u64) -> u64 { self.new_file(self.new_node(FOLDER, volume), false) }
+    /// An open file with these bytes, which is in no folder.
+    pub fn file(&self, from: u64, size: u64) -> u64 { let n = self.new_node(PLAIN, 1); self.put(n, 0, from, size); self.new_file(n, true) }
+    fn put(&self, node: u64, at: u64, from: u64, size: u64) {
+        let n = self.node(node);
+        let end = at + size;
+        if end > peek(n + 32) {
+            let room = end * 2;
+            let data = keep(room);
+            copy(data, peek(n + 16), peek(n + 24));
+            if peek(n + 16) != 0 { give_back(peek(n + 16)); }
+            poke(n + 16, data);
+            poke(n + 32, room);
+        }
+        copy(peek(n + 16) + at, from, size);
+        if end > peek(n + 24) { poke(n + 24, end); }
+    }
+    fn part(&self, folder: u64, at: u64, size: u64) -> u64 {
+        let minds = self.w(MINDS) != 0;
+        for i in 0..COUNT {
+            let e = self.entry(i);
+            if peek(e) != folder || peek(e) == 0 { continue; }
+            let mut k = 0u64;
+            while k < size && (peek8(e + 16 + k) == peek8(at + k) || (!minds && crate::own::lower(peek8(e + 16 + k)) == crate::own::lower(peek8(at + k)))) { k += 1; }
+            if k == size && peek8(e + 16 + k) == 0 { return e; }
+        }
+        0
+    }
+    /// The folder of a path's last name, that name, its size, and its entry or 0.
+    fn find(&self, root: u64, path: u64) -> Result<(u64, u64, u64, u64), u64> {
+        let mut folder = peek(self.slot(root));
+        let mut at = path;
+        loop {
+            let mut n = 0u64;
+            while peek8(at + n) != 0 && peek8(at + n) != 47 { n += 1; }
+            let last = peek8(at + n) == 0;
+            let e = self.part(folder, at, n);
+            if last { return Ok((folder, at, n, e)); }
+            if e == 0 { return Err(2); }
+            folder = peek(e + 8);
+            if peek(self.node(folder) + 8) != FOLDER { return Err(20); }
+            at += n + 1;
+        }
+    }
+    fn itself(&self, path: u64) -> bool { peek8(path) == 46 && peek8(path + 1) == 0 }
+    fn at(&self, root: u64, path: u64) -> Result<u64, u64> {
+        if self.itself(path) { return Ok(peek(self.slot(root))); }
+        let (_, _, _, e) = self.find(root, path)?;
+        if e == 0 { Err(2) } else { Ok(peek(e + 8)) }
+    }
+    fn name(&self, folder: u64, at: u64, size: u64, node: u64) {
+        let mut i = 0u64;
+        while peek(self.entry(i)) != 0 { i += 1; }
+        let e = self.entry(i);
+        poke(e, folder);
+        poke(e + 8, node);
+        copy(e + 16, at, size);
+        poke8(e + 16 + size, 0);
+    }
+    fn drop(&self, e: u64) {
+        let n = self.node(peek(e + 8));
+        poke(e, 0);
+        poke(n, peek(n) - 1);
+    }
+    /// Sets the scene: a file, or a folder if there is no text. `#` is an empty file.
+    pub fn add(&self, root: u64, path: &[u8], text: &[u8]) {
+        let mut b = Buffer::new(self);
+        b.text(path);
+        let path = b.ended();
+        let Ok((folder, at, size, _)) = self.find(root, path) else { return; };
+        let n = self.new_node(if text.len() == 0 { FOLDER } else { PLAIN }, peek(self.node(folder) + 72));
+        self.name(folder, at, size, n);
+        if text.len() > 0 && text[0] != 35 { let mut t = Buffer::new(self); t.text(text); self.put(n, 0, t.at, t.size); }
+    }
+    /// Writes out every name with its folder and what it names, and the size and first bytes of each file.
+    pub fn show(&self) {
+        let mut b = Buffer::new(self);
+        for i in 0..COUNT {
+            let e = self.entry(i);
+            if peek(e) == 0 { continue; }
+            let n = self.node(peek(e + 8));
+            b.number(peek(e), false); b.byte(32); b.number(peek(e + 8), false); b.byte(32);
+            let mut k = 0u64;
+            while peek8(e + 16 + k) != 0 { b.byte(peek8(e + 16 + k)); k += 1; }
+            b.byte(32); b.number(peek(n + 24), false); b.byte(32); b.bytes(peek(n + 16), least(peek(n + 24), 12)); b.byte(10);
+        }
+        host::write(1, b.at, b.size);
+    }
+    pub fn content(&self, root: u64, path: u64) -> (u64, u64) { match self.at(root, path) { Ok(n) => (peek(self.node(n) + 16), peek(self.node(n) + 24)), Err(_) => (0, 0) } }
+    fn what(&self, node: u64) -> Stat {
+        let n = self.node(node);
+        Stat { kind: peek(n + 8), size: peek(n + 24), allocated: peek(n + 24), created: 0, accessed: peek(n + 64), written: peek(n + 56), changed: 0, id: node, volume: peek(n + 72), links: peek(n), flags: peek(n + 40), writable: peek(n + 48) != 0 }
+    }
+}
+
+impl Place for Fake { fn thread(&self) -> u64 { self.thread } }
+impl GuestMem for Fake { fn span(&self, at: u64, _size: u64, need: u64) -> Result<u64, Fault> { if at < 0x10000 { Err(Fault::Access(at, need - 1)) } else { Ok(at) } } }
+impl Vm for Fake { fn commit(&self, _at: u64, _size: u64) -> bool { false } fn decommit(&self, _at: u64, _size: u64) {} }
+
+impl Fs for Fake {
+    fn open(&self, root: u64, path: u64, flags: u64) -> Done {
+        self.turn()?;
+        if self.itself(path) { return Ok(self.new_file(peek(self.slot(root)), false)); }
+        let (folder, at, size, e) = self.find(root, path)?;
+        let node = if e != 0 {
+            if flags & O_EXCLUSIVE != 0 { return Err(17); }
+            peek(e + 8)
+        } else {
+            if flags & O_CREATE == 0 { return Err(2); }
+            let n = self.new_node(PLAIN, peek(self.node(folder) + 72));
+            self.name(folder, at, size, n);
+            n
+        };
+        let kind = peek(self.node(node) + 8);
+        if flags & 3 != 0 && kind == FOLDER { return Err(21); }
+        if flags & O_FOLDER != 0 && kind != FOLDER { return Err(20); }
+        if flags & 3 != 0 && peek(self.node(node) + 48) == 0 { return Err(13); }
+        Ok(self.new_file(node, flags & O_APPEND != 0))
+    }
+    fn close(&self, file: u64) { poke(self.slot(file), 0); }
+    fn read(&self, file: u64, to: u64, size: u64, offset: Option<u64>) -> Done {
+        self.turn()?;
+        let f = self.slot(file);
+        let n = self.node(peek(f));
+        let at = match offset { Some(x) => x, None => peek(f + 8) };
+        let got = if at >= peek(n + 24) { 0 } else { least(size, peek(n + 24) - at) };
+        copy(to, peek(n + 16) + at, got);
+        if offset.is_none() { poke(f + 8, at + got); }
+        Ok(got)
+    }
+    fn write(&self, file: u64, from: u64, size: u64, offset: Option<u64>) -> Done {
+        self.turn()?;
+        let f = self.slot(file);
+        let mut size = size;
+        if self.w(WAY) == 1 && self.w(STEP) == self.w(FAIL_AT) { self.set_w(FAILED_ONCE, 1); size /= 2; if size == 0 { return Err(28); } }
+        let at = if peek(f + 16) != 0 { peek(self.node(peek(f)) + 24) } else { match offset { Some(x) => x, None => peek(f + 8) } };
+        self.put(peek(f), at, from, size);
+        if offset.is_none() { poke(f + 8, at + size); }
+        Ok(size)
+    }
+    fn seek(&self, file: u64, offset: u64, whence: u64) -> Done { let f = self.slot(file); if whence == 0 { poke(f + 8, offset); } Ok(peek(f + 8)) }
+    fn stat(&self, root: u64, path: u64) -> Result<Stat, u64> { self.turn()?; Ok(self.what(self.at(root, path)?)) }
+    fn stat_open(&self, file: u64) -> Result<Stat, u64> { self.turn()?; Ok(self.what(peek(self.slot(file)))) }
+    fn resize(&self, file: u64, size: u64) -> Done { self.turn()?; poke(self.node(peek(self.slot(file))) + 24, size); Ok(0) }
+    fn flush(&self, _file: u64) -> Done { self.turn()?; Ok(0) }
+    fn make_folder(&self, root: u64, path: u64) -> Done {
+        self.turn()?;
+        let (folder, at, size, e) = self.find(root, path)?;
+        if e != 0 { return Err(17); }
+        self.name(folder, at, size, self.new_node(FOLDER, peek(self.node(folder) + 72)));
+        Ok(0)
+    }
+    fn remove(&self, root: u64, path: u64, folder: bool) -> Done {
+        self.turn()?;
+        let (_, _, _, e) = self.find(root, path)?;
+        if e == 0 { return Err(2); }
+        let n = peek(e + 8);
+        if (peek(self.node(n) + 8) == FOLDER) != folder { return Err(if folder { 20 } else { 1 }); }
+        for i in 0..COUNT { if peek(self.entry(i)) == n { return Err(66); } }
+        self.drop(e);
+        Ok(0)
+    }
+    fn rename(&self, root: u64, from: u64, to_root: u64, to: u64) -> Done {
+        self.turn()?;
+        let (_, _, _, e) = self.find(root, from)?;
+        if e == 0 { return Err(2); }
+        let (folder, at, size, over) = self.find(to_root, to)?;
+        let node = peek(e + 8);
+        if peek(self.node(node) + 72) != peek(self.node(folder) + 72) { return Err(18); }
+        if over != 0 && over != e { if peek(over + 8) == node { return Ok(0); } self.drop(over); }
+        poke(e, 0);
+        self.name(folder, at, size, node);
+        Ok(0)
+    }
+    fn link(&self, root: u64, from: u64, to_root: u64, to: u64) -> Done {
+        self.turn()?;
+        let node = self.at(root, from)?;
+        let (folder, at, size, e) = self.find(to_root, to)?;
+        if e != 0 { return Err(17); }
+        self.name(folder, at, size, node);
+        poke(self.node(node), peek(self.node(node)) + 1);
+        Ok(0)
+    }
+    fn list(&self, file: u64) -> Result<(u64, u64), u64> {
+        self.turn()?;
+        let folder = peek(self.slot(file));
+        let mut b = Buffer::new(self);
+        b.byte(4); b.byte(46); b.byte(0); b.byte(4); b.byte(46); b.byte(46); b.byte(0);
+        for i in 0..COUNT {
+            let e = self.entry(i);
+            if peek(e) != folder { continue; }
+            b.byte(peek(self.node(peek(e + 8)) + 8));
+            let mut k = 0u64;
+            while peek8(e + 16 + k) != 0 { b.byte(peek8(e + 16 + k)); k += 1; }
+            b.byte(0);
+        }
+        Ok((b.at, b.size))
+    }
+    fn set_times(&self, file: u64, accessed: u64, written: u64) -> Done { self.turn()?; let n = self.node(peek(self.slot(file))); poke(n + 56, written); poke(n + 64, accessed); Ok(0) }
+    fn attribute(&self, _file: u64, _name: &[u8], _to: u64, _size: u64) -> Done { Err(93) }
+    fn set_attribute(&self, _file: u64, _name: &[u8], _from: u64, _size: u64) -> Done { Err(45) }
+    fn terminal(&self, _file: u64) -> bool { false }
+    fn minds_case(&self, _file: u64) -> bool { self.w(MINDS) != 0 }
+    fn set_mode(&self, file: u64, writable: bool) -> Done { self.turn()?; poke(self.node(peek(self.slot(file))) + 48, if writable { 1 } else { 0 }); Ok(0) }
+    fn set_flags(&self, file: u64, flags: u64) -> Done { self.turn()?; poke(self.node(peek(self.slot(file))) + 40, flags); Ok(0) }
+    fn lock(&self, _file: u64, _alone: bool) -> bool { true }
+    fn space(&self, _file: u64) -> (u64, u64) { (1 << 30, 1 << 29) }
+    fn temporary(&self) -> u64 { 0 }
+    fn remove_temporary(&self) {}
+}
+
+impl Clock for Fake {
+    fn now(&self) -> u64 { 0x1DC000000000000 }
+    fn ticks(&self) -> u64 { 5 }
+    fn sleep(&self, _units: u64) {}
+    fn ahead(&self, _time: u64) -> (u64, bool) { (0, false) }
+}
+impl Guest for Fake {
+    fn call(&self, _function: u64, _arguments: &[u64]) -> Answer { self.exit(90) }
+    fn resume(&self) -> ! { self.exit(91) }
+    fn exit(&self, code: u64) -> ! { host::exit(code); loop {} }
+}
+impl Machine for Fake {
+    fn random(&self, to: u64, size: u64) { fill(to, 7, size); }
+    fn tell(&self, _text: u64, _size: u64) {}
+    fn id(&self) -> u64 { 42 }
+    fn processors(&self) -> u64 { 1 }
+    fn memory(&self) -> u64 { 1 << 30 }
+    fn digits(&self, _to: u64, _room: u64, _kind: u64, _precision: u64, _bits: u64) -> u64 { 0 }
+    fn parse(&self, text: u64, _short: bool) -> (u64, u64) { (0, text) }
+    fn window(&self, _file: u64) -> (u64, u64) { (80, 25) }
+    fn terminal_mode(&self, _file: u64, _set: Option<u64>) -> u64 { 0 }
+}
+impl Sys for Fake {}

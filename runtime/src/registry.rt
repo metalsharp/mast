@@ -55,7 +55,10 @@ pub fn behind<S: Sys>(s: &S, handle: u64, need: u64) -> Result<u64, u64> {
 }
 
 
+// Windows documents both: https://learn.microsoft.com/en-us/windows/win32/sysinfo/registry-element-size-limits
 pub const NAME_LIMIT: u64 = 255;
+const DEPTH_LIMIT: u64 = 512;
+fn depth(key: u64) -> u64 { let mut k = key; let mut n = 0u64; while k != 0 { n += 1; k = peek(k + PARENT); } n }
 
 fn child(key: u64, name: Wide) -> u64 {
     let mut k = peek(key + CHILDREN);
@@ -171,28 +174,41 @@ fn record<S: Sys>(b: &mut Buffer<S>, kind: u64, path: Wide, name: Wide, value_ki
     poke32(at + 4, crc(at + 8, b.size - start - 8));
 }
 
-/// Plays a hive into the tree. It stops at the first record that isn't whole, and gives where that is.
+/// The size of the record here, or 0 if this is none. The checksum is the last thing that is looked at.
+fn whole(r: u64, left: u64) -> u64 {
+    if left < FIXED { return 0; }
+    let size = peek32(r);
+    if size < FIXED || size & 7 != 0 || size > left || peek32(r + 8).wrapping_sub(1) > 3 { return 0; }
+    let used = FIXED + 2 * peek32(r + 12) + 2 * peek32(r + 16) + peek32(r + 24);
+    if round_up(used, 8) != size || crc(r + 8, size - 8) != peek32(r + 4) { 0 } else { size }
+}
+
+/// Plays a hive into the tree, and gives how long it was. A program that was stopped while it wrote, or a full
+/// volume, can have left part of a record. What others wrote after it counts, so the next whole one is looked for.
 fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64) -> Result<u64, u64> {
-    let whole = s.stat_open(file).map_err(from_host)?.size;
-    if whole == 0 { return Ok(0); }
-    let b = keep(whole);
-    let got = s.read(file, b, whole, Some(0)).map_err(from_host)?;
-    if got < HEADER || peek(b) != MAGIC || peek32(b + 8) != 1 { give_back(b); return Err(CANNOT_LOAD_REGISTRY_FILE); }
+    let length = s.stat_open(file).map_err(from_host)?.size;
+    if length == 0 { return Ok(0); }
+    let b = keep(length);
+    let got = match s.read(file, b, length, Some(0)) { Ok(n) => n, Err(e) => { give_back(b); return Err(from_host(e)); } };
+    if got < HEADER { give_back(b); return Ok(0); }
+    if peek(b) != MAGIC || peek32(b + 8) != 1 { give_back(b); return Err(CANNOT_LOAD_REGISTRY_FILE); }
     let mut at = HEADER;
     while at + FIXED <= got {
         let r = b + at;
-        let size = peek32(r);
-        if size < FIXED || size & 7 != 0 || size > got - at || crc(r + 8, size - 8) != peek32(r + 4) { break; }
+        let size = whole(r, got - at);
+        if size == 0 { at += 1; continue; }
         let (paths, names, data) = (2 * peek32(r + 12), 2 * peek32(r + 16), peek32(r + 24));
-        if paths + names + data > size - FIXED { break; }
         let path = Wide { at: r + FIXED, count: paths / 2 };
         let name = Wide { at: r + FIXED + paths, count: names / 2 };
         let time = peek(r + 32);
         let mut key = root;
         let mut rest = path;
+        let mut levels = 1u64;
         loop {
             let (next, more) = part(rest);
             if next.count == 0 { break; }
+            levels += 1;
+            if levels > DEPTH_LIMIT || next.count > NAME_LIMIT { key = 0; break; }
             key = if peek32(r + 8) >= 3 { child(key, next) } else { make(key, next, layer, time) };
             if key == 0 { break; }
             rest = more;
@@ -208,7 +224,7 @@ fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64) -> Result<u64, u64> {
         at += size;
     }
     give_back(b);
-    Ok(at)
+    Ok(got)
 }
 
 /// Reads both hives. A container's that can't be read leaves the program without one, and is told of.
@@ -217,13 +233,22 @@ pub fn load<S: Sys>(s: &S, system: u64, container: u64) -> Result<(), u64> {
     s.set_p(REGISTRY, root);
     replay(s, system, root, SYSTEM)?;
     s.lock(container, false);
-    let end = replay(s, container, root, CONTAINER)?;
-    if end == 0 {
-        let b = scratch(s, HEADER);
-        poke(b, MAGIC);
-        poke(b + 8, 1);
-        s.write(container, b, HEADER, Some(0)).map_err(from_host)?;
-    } else { s.resize(container, end).map_err(from_host)?; }
+    let size = replay(s, container, root, CONTAINER)?;
+    if size == 0 {
+        // One program alone writes the start of a new hive, and the others wait for it.
+        while s.stat_open(container).map_err(from_host)?.size < HEADER {
+            if s.lock(container, true) {
+                if s.stat_open(container).map_err(from_host)?.size < HEADER {
+                    s.resize(container, 0).map_err(from_host)?;
+                    let b = scratch(s, HEADER);
+                    poke(b, MAGIC);
+                    poke(b + 8, 1);
+                    if s.write(container, b, HEADER, None).map_err(from_host)? != HEADER { return Err(DISK_FULL); }
+                }
+            } else { s.sleep(1000); }
+            s.lock(container, false);
+        }
+    }
     s.set_p(HIVE, container + 1);
     Ok(())
 }
@@ -241,15 +266,18 @@ fn put_path<S: Sys>(s: &S, b: &mut Buffer<S>, key: u64) {
     }
 }
 
+/// Writes a change of a key to the hive. It comes before the change to the tree, which then can't fail.
 fn log<S: Sys>(s: &S, kind: u64, key: u64, name: Wide, value_kind: u64, data: u64, size: u64) -> Result<(), u64> {
-    let time = s.now();
-    poke(key + TIME, time);
-    if peek(key + FLAGS) & VOLATILE != 0 || s.p(HIVE) == 0 { return Ok(()); }
-    let path = path_of(s, key);
+    if peek(key + FLAGS) & VOLATILE == 0 { log_path(s, kind, path_of(s, key), name, value_kind, data, size)?; }
+    poke(key + TIME, s.now());
+    Ok(())
+}
+fn log_path<S: Sys>(s: &S, kind: u64, path: Wide, name: Wide, value_kind: u64, data: u64, size: u64) -> Result<(), u64> {
+    if s.p(HIVE) == 0 { return Ok(()); }
     let mut b = Buffer::new(s);
-    record(&mut b, kind, path, name, value_kind, data, size, time);
-    // The file is open for appending, so the records of two processes never mix.
-    s.write(s.p(HIVE) - 1, b.at, b.size, None).map_err(from_host)?;
+    record(&mut b, kind, path, name, value_kind, data, size, s.now());
+    // The file is open for appending, so the records of two processes never mix. `replay` passes over a part.
+    if s.write(s.p(HIVE) - 1, b.at, b.size, None).map_err(from_host)? != b.size { return Err(DISK_FULL); }
     Ok(())
 }
 
@@ -337,12 +365,19 @@ pub fn create<S: Sys>(s: &S, base: u64, path: Wide, volatile: bool) -> Result<(u
         let next = child(k, name);
         made = !there(next);
         if made {
+            if depth(k) >= DEPTH_LIMIT { return Err(INVALID_PARAMETER); }
             // Only `\Registry` and what is right below it can't get new keys.
             if peek(k + PARENT) == 0 || peek(peek(k + PARENT) + PARENT) == 0 { return Err(ACCESS_DENIED); }
             if peek(k + FLAGS) & VOLATILE != 0 && !volatile { return Err(CHILD_MUST_BE_VOLATILE); }
+            if !volatile {
+                let mut whole = Buffer::new(s);
+                put_path(s, &mut whole, k);
+                whole.unit(92);
+                whole.wide(name);
+                log_path(s, 1, whole.done(), NOTHING, 0, 0, 0)?;
+            }
             poke(k + TIME, s.now());
             k = make(k, name, if volatile { VOLATILE } else { CONTAINER }, s.now());
-            log(s, 1, k, NOTHING, 0, 0, 0)?;
         } else { k = next; }
         rest = more;
     }
@@ -353,8 +388,9 @@ fn usable(key: u64) -> Result<(), u64> { if peek(key + FLAGS) & GONE != 0 { Err(
 pub fn set<S: Sys>(s: &S, key: u64, name: Wide, kind: u64, data: u64, size: u64) -> Result<(), u64> {
     usable(key)?;
     if name.count > 16383 { return Err(INVALID_PARAMETER); }
+    log(s, 2, key, name, kind, data, size)?;
     put_value(key, name, kind, data, size, CONTAINER);
-    log(s, 2, key, name, kind, data, size)
+    Ok(())
 }
 
 pub fn get(key: u64, name: Wide) -> Result<u64, u64> {
@@ -365,8 +401,9 @@ pub fn get(key: u64, name: Wide) -> Result<u64, u64> {
 
 pub fn unset<S: Sys>(s: &S, key: u64, name: Wide) -> Result<(), u64> {
     let v = get(key, name)?;
+    log(s, 3, key, name, 0, 0, 0)?;
     poke(v + FLAGS, peek(v + FLAGS) | GONE | CONTAINER);
-    log(s, 3, key, name, 0, 0, 0)
+    Ok(())
 }
 
 /// Deletes a key without keys in it.
@@ -374,9 +411,10 @@ pub fn delete<S: Sys>(s: &S, key: u64) -> Result<(), u64> {
     usable(key)?;
     if peek(key + PARENT) == 0 || peek(peek(key + PARENT) + PARENT) == 0 || peek(peek(peek(key + PARENT) + PARENT) + PARENT) == 0 { return Err(CANNOT_DELETE); }
     if nth(peek(key + CHILDREN), 0) != 0 { return Err(CANNOT_DELETE); }
+    log(s, 4, key, NOTHING, 0, 0, 0)?;
     forget_key(key, if peek(key + FLAGS) & VOLATILE != 0 { 0 } else { CONTAINER });
     poke(peek(key + PARENT) + TIME, s.now());
-    log(s, 4, key, NOTHING, 0, 0, 0)
+    Ok(())
 }
 
 /// The one of this number in a list, without those that are gone.

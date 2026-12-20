@@ -4,15 +4,27 @@ Mast runs Windows programs on Apple silicon Macs with macOS 27 or later. It load
 their x86-64 code to arm64, and answers their Windows API calls with arm64 code of its own. It is a framework
 and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code and never Rosetta.
 
-The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestone
-M0 of it: the foundations, and no program runs yet. [What M0 showed](docs/m0.md).
+The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestones
+M0 and M1 of it: the foundations, and console programs for x86-64 run in containers, through an interpreter.
+[What M0 showed](docs/m0.md), [what M1 has and lacks](docs/m1.md).
+
+```sh
+build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
+```
 
 | Folder | What it has |
 | --- | --- |
-| `api-layer/` | Windows API code in Rattle, how it is compiled, and its tests |
+| `runtime/` | The loader, the NT layer and the Windows API of Tier 0, in Rattle, and its tests under fake effects |
+| `cpu/` | The interpreter of x86-64 code, in Rattle, its decode tables from Rattle's x86 model, and its test |
+| `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; and how the framework is put together |
+| `include/` | `mast.h`, the framework's C API |
+| `signatures/` | The signature table: one row for each export of each DLL. See its [README](signatures/README.md) |
+| `resources/` | The system layer's registry and files |
+| `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, and M1's exit test |
+| `api-layer/` | How Rattle code is compiled, and M0's test of it |
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
 | `tools/` | Scripts to set up |
-| `docs/` | What was measured or looked up for M0 |
+| `docs/` | What each milestone showed, and what was measured or looked up |
 | `build/` | All that is generated |
 
 ## Building and testing
@@ -26,8 +38,20 @@ git clone --recurse-submodules https://github.com/aaf2tbz/mast
 The tools, from Homebrew: `bash coreutils findutils gawk gmp gnu-sed grep elan-init llvm`, with Xcode's command-line tools
 and Rust. If Lean should not go to your home folder, set `ELAN_HOME` to another.
 
+`build.sh` builds `build/mast.framework`, and `build.sh test` runs every test after it. Signing needs a certificate
+and a provisioning profile, named by `MAST_IDENTITY` and `MAST_PROFILE`: see `host/build.sh`. The parts one by one:
+
 ```sh
 tools/build-antt.sh               # Rattle's proof checker, once: 6 minutes
+cpu/build.sh && cpu/test/run.sh   # the interpreter, and a comparison with Rattle's x86 model
+python3 tools/signatures.py build "$(xcrun -f clang)"   # stub images, thunks and wrappers from the table
+api-layer/build.sh runtime        # the runtime: 3 minutes
+host/build.sh                     # the framework, signed
+tests/exit/run.sh                 # M1's exit test
+tests/conformance/run.sh          # Tier 0 against Microsoft's pages
+tests/framework/run.sh            # the C API, containers and layers
+runtime/test/run.sh               # files and the registry, with each step made to fail
+tests/fuzz/run.sh 2000 1          # damaged programs and registries
 api-layer/build.sh api-layer/m0   # a Windows API function in Rattle, to build/m0.o
 api-layer/build.sh api-layer/numbers
 api-layer/test/run.sh             # calls both from assembly, from C and from many threads

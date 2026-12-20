@@ -1,0 +1,308 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Runs the layers of files and the registry with effects that aren't the Mac's, and lets each one fail in turn.
+//!
+//! A change that a program asks for either happens or doesn't. So after an error what the program sees must be as
+//! before, after a success as it would be without a failure, and no file may stay open. When Mast is stopped in the
+//! middle, it must be one of the two. That is checked for every step of every change below.
+
+// The modules of `lib.rt`, as this is another crate of the same files.
+pub mod api;
+pub mod command;
+pub mod console;
+pub mod crt;
+pub mod crt_io;
+pub mod crt_math;
+pub mod crt_text;
+pub mod crt_time;
+pub mod dispatch;
+pub mod effects;
+pub mod exception;
+pub mod fake;
+pub mod file;
+pub mod format;
+pub mod heap;
+pub mod host;
+pub mod image;
+pub mod k_base;
+pub mod k_files;
+pub mod k_reg;
+pub mod k_text;
+pub mod launch;
+pub mod mac;
+pub mod messages;
+pub mod module;
+pub mod nt;
+pub mod object;
+pub mod own;
+pub mod path;
+pub mod pe;
+pub mod process;
+pub mod registry;
+pub mod rtl;
+pub mod sets;
+pub mod start;
+pub mod state;
+pub mod status;
+pub mod sync;
+pub mod tables;
+pub mod text;
+pub mod unwind_tables;
+pub mod vcrt;
+pub mod vm;
+
+use crate::fake::*;
+use crate::effects::*;
+use crate::file;
+use crate::host;
+use crate::k_files;
+use crate::own::{Buffer, SCRATCH, SCRATCH_END, Wide, ascii, copy, fill, keep, scratch};
+use crate::registry;
+use crate::state::*;
+use crate::status::*;
+
+fn say(s: &Fake, parts: &[&[u8]], n: u64) {
+    let mut b = Buffer::new(s);
+    for part in parts.iter() { b.text(*part); }
+    b.number(n, false);
+    b.byte(10);
+    host::write(1, b.at, b.size);
+}
+
+// What the program sees, as one number. The order of names doesn't matter.
+
+fn mix(h: u64, v: u64) -> u64 { let x = (h ^ v).wrapping_mul(0x9E3779B97F4A7C15); x ^ (x >> 29) }
+fn mix_bytes(h: u64, at: u64, size: u64) -> u64 { let mut h = mix(h, size); let mut i = 0u64; while i < size { h = mix(h, peek8(at + i)); i += 1; } h }
+fn size(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } n }
+
+fn view(s: &Fake, drive: u64, path: u64) -> u64 {
+    let Ok((at, count)) = file::names(s, drive, path) else { return 1; };
+    let mut sum = 0u64;
+    let mut i = 0u64;
+    while i < count {
+        let name = at + i + 1;
+        let n = size(name);
+        let mut b = Buffer::new(s);
+        if peek8(path) != 46 { b.bytes(path, size(path)); b.byte(47); }
+        b.bytes(name, n);
+        let whole = b.ended();
+        sum = sum.wrapping_add(match file::find(s, drive, whole) {
+            Ok(f) => {
+                let h = mix(mix_bytes(drive, whole, b.size), file::attributes(s, f.root, &f.stat));
+                if f.stat.kind == FOLDER { mix(h, view(s, drive, whole)) } else { let (data, length) = s.content(f.root, f.path); mix_bytes(h, data, length) }
+            }
+            Err(e) => mix(e, 77),
+        });
+        i += n + 2;
+    }
+    sum
+}
+fn both(s: &Fake) -> u64 { let dot = scratch(s, 8); poke16(dot, 46); mix(view(s, 67, dot), view(s, 68, dot)) }
+
+/// A process with a small system layer, a container that has changed some of it, and a program's folder.
+fn fresh(s: &Fake, minds: bool) {
+    s.empty();
+    s.set_w(MINDS, if minds { 1 } else { 0 });
+    let (system, container, program) = (s.root(1), s.root(1), s.root(2));
+    s.set_p(ROOT_SYSTEM, system);
+    s.set_p(ROOT_OVERLAY, container);
+    s.set_p(ROOT_PROGRAM, program);
+    s.add(system, b"windows", b"");
+    s.add(system, b"windows/a.txt", b"a of the system");
+    s.add(system, b"windows/b.txt", b"b of the system, which is longer");
+    s.add(system, b"windows/Case.txt", b"case");
+    s.add(system, b"windows/deleted.txt", b"must not be seen");
+    s.add(system, b"empty", b"");
+    s.add(system, b"marked", b"");
+    s.add(system, b"marked/one.txt", b"hidden");
+    s.add(container, b"windows", b"");
+    s.add(container, b"windows/b.txt", b"b of the container");
+    s.add(container, b"windows/own.txt", b"own");
+    s.add(container, b"windows/.wh.deleted.txt", b"#");
+    s.add(container, b"marked", b"");
+    s.add(container, b"marked/.wh.one.txt", b"#");
+    s.add(container, b"folder", b"");
+    s.add(container, b"folder/in.txt", b"in a folder");
+    s.add(program, b"data.txt", b"beside the program");
+}
+
+const CHANGES: u64 = 24;
+/// Change number `n`: whether it says that it happened.
+fn change(s: &Fake, n: u64) -> bool {
+    let w = |text: &[u8]| -> Wide { ascii(s, text) };
+    let made = |name: &[u8], access: u64, how: u64| -> Answer { let h = k_files::create_file(s, ascii(s, name), access, 0, how, 0)?; if h != NO_HANDLE { crate::object::close(s, h); } Ok(if h == NO_HANDLE { 0 } else { 1 }) };
+    const WRITE_: u64 = 0x40000000;
+    let r = match n {
+        0 => k_files::create_folder(s, w(b"C:\\windows\\new")),
+        1 => made(b"C:\\windows\\new.txt", WRITE_, 1),
+        2 => made(b"C:\\windows\\a.txt", WRITE_, 4),
+        3 => made(b"C:\\windows\\a.txt", WRITE_, 2),
+        4 => made(b"C:\\windows\\own.txt", WRITE_, 5),
+        5 => k_files::delete_file(s, w(b"C:\\windows\\a.txt")),
+        6 => k_files::delete_file(s, w(b"C:\\windows\\own.txt")),
+        7 => k_files::delete_file(s, w(b"C:\\windows\\b.txt")),
+        8 => k_files::remove_folder(s, w(b"C:\\empty")),
+        9 => k_files::remove_folder(s, w(b"C:\\marked")),
+        10 => k_files::moved(s, w(b"C:\\windows\\a.txt"), w(b"C:\\windows\\c.txt"), 0),
+        11 => k_files::moved(s, w(b"C:\\windows\\own.txt"), w(b"C:\\empty\\own.txt"), 0),
+        12 => k_files::moved(s, w(b"C:\\windows\\own.txt"), w(b"C:\\windows\\a.txt"), 1),
+        13 => k_files::moved(s, w(b"C:\\windows\\b.txt"), w(b"C:\\windows\\own.txt"), 1),
+        14 => k_files::moved(s, w(b"C:\\folder"), w(b"C:\\other"), 0),
+        15 => k_files::moved(s, w(b"C:\\windows\\case.txt"), w(b"C:\\windows\\CASE.txt"), 0),
+        16 => k_files::linked(s, w(b"C:\\windows\\link.txt"), w(b"C:\\windows\\a.txt")),
+        17 => k_files::set_attributes(s, w(b"C:\\windows\\a.txt"), 1),
+        18 => made(b"C:\\windows\\deleted.txt", WRITE_, 1),
+        19 => k_files::create_folder(s, w(b"D:\\new")),
+        // Those that write a copy under the name itself, as Windows does.
+        20 => k_files::copied(s, w(b"C:\\windows\\a.txt"), w(b"C:\\windows\\c.txt"), true),
+        21 => k_files::copied(s, w(b"C:\\windows\\a.txt"), w(b"C:\\windows\\b.txt"), false),
+        22 => k_files::moved(s, w(b"D:\\data.txt"), w(b"C:\\windows\\data.txt"), 2),
+        _ => k_files::moved(s, w(b"C:\\windows\\a.txt"), w(b"D:\\a.txt"), 2),
+    };
+    match r { Ok(v) => v & 0xFFFFFFFF != 0, Err(_) => false }
+}
+/// Another state that a copy may end in: without the file that it was to replace, or with both.
+fn other(s: &Fake, n: u64) -> bool {
+    let w = |text: &[u8]| -> Wide { ascii(s, text) };
+    let r = match n {
+        21 => k_files::delete_file(s, w(b"C:\\windows\\b.txt")),
+        22 => k_files::copied(s, w(b"D:\\data.txt"), w(b"C:\\windows\\data.txt"), true),
+        23 => k_files::copied(s, w(b"C:\\windows\\a.txt"), w(b"D:\\a.txt"), true),
+        _ => Ok(0),
+    };
+    r == Ok(1)
+}
+
+fn files(s: &Fake, minds: bool) -> u64 {
+    let mut bad = 0u64;
+    let mut steps = 0u64;
+    let start = s.t(SCRATCH);
+    for n in 0..CHANGES {
+        fresh(s, minds);
+        let before = both(s);
+        if !change(s, n) { say(s, &[b"a change that should work doesn't: "], n); bad += 1; continue; }
+        let after = both(s);
+        fresh(s, minds);
+        let third = if other(s, n) { both(s) } else { before };
+        // 0: one step fails. 1: the volume is full in the middle of a write. 2: it ends there, and nothing more is done.
+        for way in 0..3u64 {
+            let mut at = 1u64;
+            loop {
+                s.set_t(SCRATCH, start);
+                fresh(s, minds);
+                let open = s.open_files();
+                s.fail(at, match at % 3 { 0 => 5, 1 => 28, _ => 13 }, way);
+                let told = change(s, n);
+                let reached = s.w(FAILED_ONCE) != 0;
+                s.fail(0, 0, 0);
+                if !reached { break; }
+                steps += 1;
+                let now = both(s);
+                let right = if way == 2 { now == before || now == after || n >= 20 || (n == 13 && minds) }
+                    else if told { now == after || (n >= 22 && now == third) }
+                    else { now == before || (n == 21 && now == third) };
+                if !right && s.w(SHOWN) == 0 { s.set_w(SHOWN, 1); s.show(); }
+                if !right { say(s, &[b"change ", digit(n / 10), digit(n % 10), match way { 0 => b", an error", 1 => b", a full volume", _ => b", stopped" }, if told { b", told done" } else { b", told failed" }, b": the wrong state, at step "], at); bad += 1; }
+                if way != 2 && s.open_files() != open { say(s, &[b"change ", digit(n / 10), digit(n % 10), b": a file stays open, at step "], at); bad += 1; }
+                at += 1;
+            }
+        }
+    }
+    say(s, &[if minds { b"files, on a volume that minds case: steps that failed: " } else { b"files: steps that failed: " }], steps);
+    bad
+}
+fn digit(n: u64) -> &'static [u8] { match n { 0 => b"0", 1 => b"1", 2 => b"2", 3 => b"3", 4 => b"4", 5 => b"5", 6 => b"6", 7 => b"7", 8 => b"8", _ => b"9" } }
+
+// The registry.
+
+fn keys(key: u64) -> u64 {
+    let mut sum = 0u64;
+    let mut i = 0u64;
+    loop {
+        let Ok(v) = registry::nth_value(key, i) else { break; };
+        let name = registry::name_of(v);
+        sum = sum.wrapping_add(mix_bytes(mix_bytes(peek(v + registry::KIND), name.at, 2 * name.count), peek(v + registry::DATA), peek(v + registry::SIZE)));
+        i += 1;
+    }
+    i = 0;
+    loop {
+        let Ok(k) = registry::nth_key(key, i) else { break; };
+        let name = registry::name_of(k);
+        sum = sum.wrapping_add(mix(mix_bytes(3, name.at, 2 * name.count), keys(k)));
+        i += 1;
+    }
+    sum
+}
+fn loaded(s: &Fake, hive: u64, own: u64) -> u64 { s.set_p(HIVE, 0); if registry::load(s, hive, own).is_err() { return 1; } keys(s.p(REGISTRY)) }
+fn edit(s: &Fake, n: u64) -> bool {
+    let w = |text: &[u8]| -> Wide { ascii(s, text) };
+    let key = match registry::create(s, 0, w(b"Registry\\Machine\\Software\\Mast test"), false) { Ok((k, _)) => k, Err(_) => return false };
+    match n {
+        0 => true,
+        1 => { let data = scratch(s, 8); poke(data, 0x1122334455667788); registry::set(s, key, w(b"number"), 4, data, 4).is_ok() }
+        2 => registry::unset(s, key, w(b"there")).is_ok(),
+        3 => registry::create(s, key, w(b"one\\two\\three"), false).is_ok(),
+        4 => match registry::open(s, key, w(b"old")) { Ok(k) => registry::delete(s, k).is_ok(), Err(_) => false },
+        _ => { let data = scratch(s, 5000); fill(data, 65, 5000); registry::set(s, key, w(b"there"), 3, data, 5000).is_ok() }
+    }
+}
+fn hives(s: &Fake, system: u64, length: u64) -> u64 {
+    let mut bad = 0u64;
+    let mut steps = 0u64;
+    let start = s.t(SCRATCH);
+    let begin = || -> (u64, u64) {
+        s.set_t(SCRATCH, start);
+        s.empty();
+        let (hive, own) = (s.file(system, length), s.file(0, 0));
+        loaded(s, hive, own);
+        match registry::create(s, 0, ascii(s, b"Registry\\Machine\\Software\\Mast test"), false) { Ok((k, _)) => { registry::set(s, k, ascii(s, b"there"), 1, start, 6); } Err(_) => {} }
+        registry::create(s, 0, ascii(s, b"Registry\\Machine\\Software\\Mast test\\old"), false);
+        (hive, own)
+    };
+    for n in 0..6u64 {
+        begin();
+        let before = keys(s.p(REGISTRY));
+        if !edit(s, n) { say(s, &[b"an edit that should work doesn't: "], n); bad += 1; continue; }
+        let after = keys(s.p(REGISTRY));
+        for way in 0..2u64 {
+            let mut at = 1u64;
+            loop {
+                let (hive, own) = begin();
+                s.fail(at, 28, way);
+                let told = edit(s, n);
+                let reached = s.w(FAILED_ONCE) != 0;
+                s.fail(0, 0, 0);
+                if !reached { break; }
+                steps += 1;
+                let now = keys(s.p(REGISTRY));
+                // Three new keys are three changes.
+                if !(now == if told { after } else { before }) && n != 3 { say(s, &[b"edit ", digit(n), b": the wrong state, at step "], at); bad += 1; }
+                if loaded(s, hive, own) != now { say(s, &[b"edit ", digit(n), b": the hive has something else, at step "], at); bad += 1; }
+                // What is written after a part of a record counts.
+                if !edit(s, 1) { bad += 1; }
+                let now = keys(s.p(REGISTRY));
+                if loaded(s, hive, own) != now { say(s, &[b"edit ", digit(n), b": a later change is lost, at step "], at); bad += 1; }
+                at += 1;
+            }
+        }
+    }
+    say(s, &[b"registry: steps that failed: "], steps);
+    bad
+}
+
+/// The system layer's hive, and its size. It gives how many checks failed.
+pub fn run(hive: u64, length: u64) -> u64 {
+    let s = Fake { thread: keep(THREAD_SIZE), world: keep(WORLD_SIZE) };
+    s.set_t(PROCESS, keep(PROCESS_SIZE));
+    s.set_t(TEB, keep(0x2000));
+    let room = 0x8000000u64;
+    s.set_t(SCRATCH, keep(room));
+    s.set_t(SCRATCH_END, s.t(SCRATCH) + room);
+    let folder = ascii(&s, b"D:\\");
+    s.set_p(CURRENT_FOLDER, folder.at);
+    s.set_p(CURRENT_FOLDER + 8, folder.count);
+    for _ in 0..3 { crate::object::open(&s, crate::object::new(crate::object::PROCESS_OBJECT)); }
+    files(&s, false) + files(&s, true) + hives(&s, hive, length)
+}
+const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF;

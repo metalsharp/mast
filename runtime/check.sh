@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Copyright 2026 MetalSharp
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# runtime/check.sh: the API reaches the Mac only through its effects. So only these modules may name `host`: the
+# effects on macOS and the runtime's own memory, the parts that run before or around the guest rather than in a
+# call of the API, and the tests under fake effects.
+set -euo pipefail
+cd "$(dirname "$0")/src"
+allowed=" command dispatch fake host launch mac own start tables trials "
+bad=0
+for file in *.rt; do
+  module=${file%.rt}
+  if grep -q 'host::\|use crate::host' "$file" && [[ "$allowed" != *" $module "* ]]; then
+    echo "runtime/src/$file names host, and only the effects may"; bad=1
+  fi
+done
+[ $bad = 0 ] && echo "runtime: only$allowed name host"
+exit $bad

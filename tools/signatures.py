@@ -5,6 +5,7 @@
 
   signatures.py build CLANG     stub images, thunks, wrappers, the API-set schema and the signature database
   signatures.py links           the addresses of the pages that describe the functions, one a line
+  signatures.py provenance      PROVENANCE.md, from the table and from the last report of the conformance tests
 
 `signatures/README.md` has the format of the tables."""
 
@@ -462,8 +463,37 @@ def build(clang):
     print('%d functions, %s' % (len(functions), ', '.join('%s %d' % (l.name, len(l.exports)) for l in libraries.values())))
 
 
+def provenance():
+    """A row for each function: where its behaviour is from, what tests it, and the review and scan that wait."""
+    _, functions = read()
+    dlls = {}
+    for library in read()[0].values():
+        for name, row in library.exports.items():
+            if not isinstance(row, str):
+                dlls.setdefault(row.id, []).append(library.name)
+    fields = {}
+    report = os.path.join(BUILD, 'tests/conformance/report.txt')
+    if os.path.exists(report):
+        for line in open(report).read().splitlines()[1:]:
+            parts = line.split('\t')
+            if len(parts) >= 3 and parts[2].isdigit():
+                fields[parts[0]] = int(parts[2])
+    rows = []
+    for f in sorted(functions, key=lambda f: f.name.lower()):
+        source = '[Microsoft Learn](%s)' % f.doc if f.doc else ('guest code, see `signatures/guest.s`' if f.guest else 'no page of its own')
+        tested = '%d fields' % fields[f.name] if fields.get(f.name) else '–'
+        where = 'the Mac\'s C library' if f.host else ('x86 code' if f.guest else '`runtime/src/%s.rt`' % f.module)
+        rows.append('| `%s` | %s | %s | %s | %s | %s | Waits | Waits |' % (f.name, ', '.join(dlls.get(f.id, [])), f.status, where, source, tested))
+    head = open(os.path.join(ROOT, 'PROVENANCE.md')).read().split('<!-- rows -->')[0]
+    write(os.path.join(ROOT, 'PROVENANCE.md'), head + '<!-- rows -->\n\n| Function | DLLs | Status | Code | Written from | Conformance tests | Review | Scan |\n'
+          '| --- | --- | --- | --- | --- | --- | --- | --- |\n' + '\n'.join(rows) + '\n')
+    print('%d rows, %d with tests' % (len(rows), sum(1 for f in functions if fields.get(f.name))))
+
+
 if len(sys.argv) == 3 and sys.argv[1] == 'build':
     build(sys.argv[2])
+elif sys.argv[1:] == ['provenance']:
+    provenance()
 elif sys.argv[1:] == ['links']:
     print('\n'.join(sorted({f.doc for f in read()[1] if f.doc})))
 else:

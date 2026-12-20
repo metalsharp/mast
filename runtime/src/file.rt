@@ -111,7 +111,13 @@ fn look<S: Sys>(s: &S, root: u64, path: u64) -> Result<Found, u64> {
         Ok(stat) => return Ok(Found { root, path, stat }),
         Err(e) => if e != 2 || !s.minds_case(root) { return Err(e); },
     }
-    // On a volume that minds case each name is looked for in its folder.
+    let path = spelled(s, root, path)?;
+    let stat = s.stat(root, path)?;
+    Ok(Found { root, path, stat })
+}
+
+/// A path with each name as its folder has it, which a volume that doesn't mind case doesn't say.
+fn spelled<S: Sys>(s: &S, root: u64, path: u64) -> Result<u64, u64> {
     let mut real = Buffer::new(s);
     let (mut i, whole) = (0u64, size(path));
     while i < whole {
@@ -136,18 +142,31 @@ fn look<S: Sys>(s: &S, root: u64, path: u64) -> Result<Found, u64> {
         real.bytes(hit, size(hit));
         i = j + 1;
     }
-    let path = real.ended();
-    let stat = s.stat(root, path)?;
-    Ok(Found { root, path, stat })
+    Ok(real.ended())
+}
+
+/// What `look` found, or nothing. Any other error than that there is nothing stays one: a file that can't be looked
+/// at isn't one that is missing.
+fn there(found: Result<Found, u64>) -> Result<Option<Found>, u64> { match found { Ok(f) => Ok(Some(f)), Err(2) | Err(20) => Ok(None), Err(e) => Err(from_host(e)) } }
+/// Whether the system layer has a path of C: that shows if the container has nothing there.
+fn below<S: Sys>(s: &S, drive: u64, path: u64, root: u64) -> Result<bool, u64> {
+    if drive != 67 || (root == s.p(ROOT_TEMP) && root != 0) || hidden(s, path)? { return Ok(false); }
+    Ok(there(look(s, s.p(ROOT_SYSTEM), path))?.is_some())
+}
+fn hide<S: Sys>(s: &S, path: u64) -> Result<(), u64> {
+    let (root, to) = place(s, 67, path);
+    let file = s.open(root, mark(s, to, size(to)), O_WRITE | O_CREATE).map_err(from_host)?;
+    s.close(file);
+    Ok(())
 }
 
 /// Whether the container has a mark for this path of C: or for a folder that it is in.
-fn hidden<S: Sys>(s: &S, path: u64) -> bool {
+fn hidden<S: Sys>(s: &S, path: u64) -> Result<bool, u64> {
     let mut i = 0u64;
     loop {
         while peek8(path + i) != 0 && peek8(path + i) != 47 { i += 1; }
-        if look(s, s.p(ROOT_OVERLAY), mark(s, path, i)).is_ok() { return true; }
-        if peek8(path + i) == 0 { return false; }
+        if there(look(s, s.p(ROOT_OVERLAY), mark(s, path, i)))?.is_some() { return Ok(true); }
+        if peek8(path + i) == 0 { return Ok(false); }
         i += 1;
     }
 }
@@ -164,15 +183,15 @@ pub fn find<S: Sys>(s: &S, drive: u64, path: u64) -> Result<Found, u64> {
         }
     }
     match look(s, root, path) { Ok(f) => return Ok(f), Err(e) => if e != 2 && e != 20 { return Err(from_host(e)); } }
-    if below != 0 && !hidden(s, path) {
-        match look(s, below, path) { Ok(f) => return Ok(f), Err(_) => {} }
+    if below != 0 && !hidden(s, path)? {
+        match there(look(s, below, path))? { Some(f) => return Ok(f), None => {} }
     }
     let last = name_at(path);
     if last == 0 { return Err(OBJECT_NAME_NOT_FOUND); }
     let folder = bytes(s, &[(path, last - 1)]);
     let kind = if drive == 67 && below == 0 {
-        match look(s, root, folder) { Ok(f) => f.stat.kind, Err(_) => 0 }
-    } else { match find(s, drive, folder) { Ok(f) => f.stat.kind, Err(_) => 0 } };
+        match there(look(s, root, folder))? { Some(f) => f.stat.kind, None => 0 }
+    } else { match find(s, drive, folder) { Ok(f) => f.stat.kind, Err(OBJECT_NAME_NOT_FOUND) | Err(OBJECT_PATH_NOT_FOUND) => 0, Err(e) => return Err(e) } };
     Err(if kind == FOLDER { OBJECT_NAME_NOT_FOUND } else { OBJECT_PATH_NOT_FOUND })
 }
 
@@ -186,7 +205,12 @@ fn place<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
             let folder = bytes(s, &[(path, last - 1)]);
             match look(s, root, folder) {
                 Ok(f) => return (root, bytes(s, &[(f.path, size(f.path)), (path + last - 1, size(path) - last + 1)])),
-                Err(_) => { let (r, p) = place(s, drive, folder); s.make_folder(r, p); }
+                Err(_) => {
+                    // A folder that the system layer has gets its name from there.
+                    let folder = match spelled(s, s.p(ROOT_SYSTEM), folder) { Ok(real) => real, Err(_) => folder };
+                    let (r, p) = place(s, drive, folder);
+                    s.make_folder(r, p);
+                }
             }
         }
         return (root, path);
@@ -203,21 +227,34 @@ fn place<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
 }
 
 /// Copies a file or folder of the system layer into the container, as the program is about to change it.
-fn copy_up<S: Sys>(s: &S, path: u64, found: Found) -> Result<Found, u64> {
-    let (root, to) = place(s, 67, path);
+fn copy_up<S: Sys>(s: &S, found: Found) -> Result<Found, u64> {
+    // By the name that it has, which may differ in case from the one that the program gave.
+    let (root, to) = place(s, 67, spelled(s, found.root, found.path).map_err(from_host)?);
     if found.stat.kind == FOLDER {
         s.make_folder(root, to).map_err(from_host)?;
     } else {
+        // Under a name of Mast's own until it is whole, so that a part of it never stands for the file.
+        let mut name = Buffer::new(s);
+        name.bytes(to, name_at(to));
+        name.text(b".mast.");
+        name.number(s.id(), false);
+        name.byte(46);
+        name.number(s.ticks(), false);
+        let part = name.ended();
         let from = s.open(found.root, found.path, O_READ).map_err(from_host)?;
-        let file = match s.open(root, to, O_WRITE | O_CREATE | O_EXCLUSIVE) { Ok(f) => f, Err(e) => { s.close(from); return Err(from_host(e)); } };
-        let result = copy_all(s, from, file);
+        let file = match s.open(root, part, O_WRITE | O_CREATE | O_EXCLUSIVE) { Ok(f) => f, Err(e) => { s.close(from); return Err(from_host(e)); } };
+        let mut result = copy_all(s, from, file);
+        s.set_times(file, found.stat.accessed, found.stat.written);
         s.close(from);
         s.close(file);
-        match result { Ok(_) => {}, Err(e) => { s.remove(root, to, false); return Err(from_host(e)); } }
+        if result.is_ok() { result = s.rename(root, part, root, to); }
+        match result { Ok(_) => {}, Err(e) => { s.remove(root, part, false); return Err(from_host(e)); } }
     }
     look(s, root, to).map_err(from_host)
 }
 
+/// The host writes less than it was given when the volume is full.
+const NO_SPACE: u64 = 28;
 pub fn copy_all<S: Sys>(s: &S, from: u64, to: u64) -> Done {
     let room = 0x40000u64;
     let b = keep(room);
@@ -225,7 +262,7 @@ pub fn copy_all<S: Sys>(s: &S, from: u64, to: u64) -> Done {
     let result = loop {
         match s.read(from, b, room, Some(at)) {
             Ok(0) => break Ok(at),
-            Ok(n) => match s.write(to, b, n, Some(at)) { Ok(_) => at += n, Err(e) => break Err(e) },
+            Ok(n) => match s.write(to, b, n, Some(at)) { Ok(m) if m == n => at += n, Ok(_) => break Err(NO_SPACE), Err(e) => break Err(e) },
             Err(e) => break Err(e),
         }
     };
@@ -241,6 +278,16 @@ fn shared<S: Sys>(s: &S, stat: &Stat, access: u64, share: u64) -> bool {
         if o != 0 && peek(o + object::TYPE) == FILE && peek(o + ID) == stat.id && peek(o + VOLUME) == stat.volume && peek(o + DEVICE) == 0 {
             if clash(access, peek(o + SHARE)) || clash(peek(o + ACCESS), share) { return false; }
         }
+        i += 1;
+    }
+    true
+}
+/// Whether no other object of the process is this file.
+pub fn alone<S: Sys>(s: &S, o: u64) -> bool {
+    let mut i = 2u64;
+    while i < s.p(HANDLE_LIMIT) {
+        let other = peek(s.p(HANDLES) + 8 * i);
+        if other != 0 && other != o && peek(other + object::TYPE) == FILE && peek(other + ID) == peek(o + ID) && peek(other + VOLUME) == peek(o + VOLUME) && peek(other + DEVICE) == 0 { return false; }
         i += 1;
     }
     true
@@ -283,7 +330,7 @@ pub fn create<S: Sys>(s: &S, spot: Spot, wanted: u64, attributes: u64, share: u6
                 return Err(ACCESS_DENIED);
             }
             if !shared(s, &f.stat, if replaces { access | WRITE_DATA } else { access }, share) { return Err(SHARING_VIOLATION); }
-            let up = if (writes || replaces || access & 0x110 != 0) && f.root == s.p(ROOT_SYSTEM) && (!folder || access & 0x110 != 0) { copy_up(s, spot.path, f)? } else { f };
+            let up = if (writes || replaces || access & 0x110 != 0) && f.root == s.p(ROOT_SYSTEM) && (!folder || access & 0x110 != 0) { copy_up(s, f)? } else { f };
             if replaces { did = if how == SUPERSEDE { 0 } else { 3 }; }
             up
         }
@@ -297,14 +344,14 @@ pub fn create<S: Sys>(s: &S, spot: Spot, wanted: u64, attributes: u64, share: u6
                 let file = s.open(root, path, O_WRITE | O_CREATE | O_EXCLUSIVE).map_err(from_host)?;
                 s.close(file);
             }
-            look(s, root, path).map_err(from_host)?
+            match look(s, root, path) { Ok(f) => f, Err(e) => { s.remove(root, path, options & ONLY_FOLDER != 0); return Err(from_host(e)); } }
         }
         Err(e) => return Err(e),
     };
     let folder = found.stat.kind == FOLDER;
     let mode = if folder { O_READ | O_FOLDER } else if writes || did != 1 { O_BOTH } else { O_READ };
-    let file = s.open(found.root, found.path, mode).map_err(from_host)?;
-    if did == 0 || did == 3 { s.resize(file, 0).map_err(from_host)?; }
+    let file = match s.open(found.root, found.path, mode) { Ok(f) => f, Err(e) => { if did == 2 { s.remove(found.root, found.path, folder); } return Err(from_host(e)); } };
+    if did == 0 || did == 3 { match s.resize(file, 0) { Ok(_) => {} Err(e) => { s.close(file); return Err(from_host(e)); } } }
     if did != 1 && !folder {
         if attributes & 2 != 0 { s.set_flags(file, 0x8000); }
         if attributes & 1 != 0 { s.set_mode(file, false); }
@@ -347,9 +394,9 @@ pub fn names<S: Sys>(s: &S, drive: u64, path: u64) -> Result<(u64, u64), u64> {
         if !(layered && marked(at + i + 1)) && !dots(at + i + 1) { b.bytes(at + i, n + 2); }
         i += n + 2;
     }
-    if layered && found.root == s.p(ROOT_OVERLAY) && !hidden(s, path) {
-        match look(s, s.p(ROOT_SYSTEM), path) {
-            Ok(lower) => {
+    if layered && found.root == s.p(ROOT_OVERLAY) && !hidden(s, path)? {
+        match there(look(s, s.p(ROOT_SYSTEM), path))? {
+            Some(lower) => {
                 let (more, count) = list_of(s, lower.root, lower.path)?;
                 let mut k = 0u64;
                 while k < count {
@@ -358,7 +405,7 @@ pub fn names<S: Sys>(s: &S, drive: u64, path: u64) -> Result<(u64, u64), u64> {
                     k += n + 2;
                 }
             }
-            Err(_) => {}
+            None => {}
         }
     }
     Ok((b.at, b.size))
@@ -393,23 +440,20 @@ pub fn remove<S: Sys>(s: &S, drive: u64, path: u64, folder: bool) -> Result<(), 
         let (_, count) = names(s, drive, path)?;
         if count != 0 { return Err(DIRECTORY_NOT_EMPTY); }
     }
-    if found.root != s.p(ROOT_SYSTEM) {
-        if folder && drive == 67 {
-            // Only marks are left in it.
-            let (at, length) = list_of(s, found.root, found.path)?;
-            let mut i = 0u64;
-            while i < length {
-                let n = size(at + i + 1);
-                if marked(at + i + 1) { s.remove(found.root, bytes(s, &[(found.path, size(found.path)), (slash(s), 1), (at + i + 1, n)]), false); }
-                i += n + 2;
-            }
+    // The mark comes first. Without it, an error after the container's own file is gone would show the system's.
+    if below(s, drive, path, found.root)? { hide(s, path)?; }
+    if found.root == s.p(ROOT_SYSTEM) { return Ok(()); }
+    if folder && drive == 67 {
+        // Only marks are left in it.
+        let (at, length) = list_of(s, found.root, found.path)?;
+        let mut i = 0u64;
+        while i < length {
+            let n = size(at + i + 1);
+            if marked(at + i + 1) { s.remove(found.root, bytes(s, &[(found.path, size(found.path)), (slash(s), 1), (at + i + 1, n)]), false); }
+            i += n + 2;
         }
-        s.remove(found.root, found.path, folder).map_err(from_host)?;
-        if drive != 67 || found.root == s.p(ROOT_TEMP) || hidden(s, path) || look(s, s.p(ROOT_SYSTEM), path).is_err() { return Ok(()); }
     }
-    let (root, to) = place(s, 67, path);
-    let file = s.open(root, mark(s, to, size(to)), O_WRITE | O_CREATE).map_err(from_host)?;
-    s.close(file);
+    s.remove(found.root, found.path, folder).map_err(from_host)?;
     Ok(())
 }
 fn slash<S: Sys>(s: &S) -> u64 { let b = scratch(s, 16); poke8(b, 47); b }
@@ -420,25 +464,29 @@ pub fn rename<S: Sys>(s: &S, o: u64, to: Spot, over: bool) -> Result<(), u64> {
     let folder = peek(o + STATE) & IS_FOLDER != 0;
     if to.drive <= CONSOLE { return Err(OBJECT_NAME_INVALID); }
     let mut from = find(s, drive, path)?;
+    let mut replaced = None;
     match find(s, to.drive, to.path) {
         Ok(f) => if f.stat.id != from.stat.id || f.stat.volume != from.stat.volume {
             if !over { return Err(OBJECT_NAME_COLLISION); }
             if f.stat.kind == FOLDER || folder { return Err(ACCESS_DENIED); }
             if !f.stat.writable { return Err(ACCESS_DENIED); }
-            remove(s, to.drive, to.path, false)?;
+            replaced = Some(f);
         },
         Err(OBJECT_NAME_NOT_FOUND) => {}
         Err(e) => return Err(e),
     }
-    let below = drive == 67 && from.root != s.p(ROOT_TEMP) && !hidden(s, path) && look(s, s.p(ROOT_SYSTEM), path).is_ok();
+    let below = below(s, drive, path, from.root)?;
     // A folder with a part in the system layer would have to be copied whole.
     if below && folder { return Err(ACCESS_DENIED); }
     let (root, target) = place(s, to.drive, to.path);
-    if from.root == s.p(ROOT_SYSTEM) { from = copy_up(s, path, from)?; }
+    if from.root == s.p(ROOT_SYSTEM) { from = copy_up(s, from)?; }
+    // The mark comes before the change, as in `remove`. The host puts the file where another was in one step.
+    if below { hide(s, path)?; }
     s.rename(from.root, from.path, root, target).map_err(from_host)?;
-    if below {
-        let (r, p) = place(s, 67, path);
-        match s.open(r, mark(s, p, size(p)), O_WRITE | O_CREATE) { Ok(file) => s.close(file), Err(e) => return Err(from_host(e)) }
+    match replaced {
+        // On a volume that minds case, one whose name differed in that is still there.
+        Some(f) => if f.root == root && s.minds_case(root) && !(size(f.path) == size(target) && crate::own::same(f.path, target, size(target))) { s.remove(root, f.path, false); },
+        None => {}
     }
     let kept = keep(size(to.path) + 1);
     copy(kept, to.path, size(to.path));
@@ -460,7 +508,7 @@ pub fn link<S: Sys>(s: &S, of: Spot, to: Spot) -> Result<(), u64> {
     if from.stat.kind == FOLDER { return Err(ACCESS_DENIED); }
     match find(s, to.drive, to.path) { Ok(_) => return Err(OBJECT_NAME_COLLISION), Err(OBJECT_NAME_NOT_FOUND) => {} Err(e) => return Err(e) }
     if of.drive != to.drive { return Err(NOT_SAME_DEVICE); }
-    if from.root == s.p(ROOT_SYSTEM) { from = copy_up(s, of.path, from)?; }
+    if from.root == s.p(ROOT_SYSTEM) { from = copy_up(s, from)?; }
     let (root, target) = place(s, to.drive, to.path);
     s.link(from.root, from.path, root, target).map_err(from_host)?;
     Ok(())
@@ -519,6 +567,7 @@ pub fn write<S: Sys>(s: &S, o: u64, from: u64, count: u64, offset: Option<u64>) 
     let at = if at == END || access & WRITE_DATA == 0 { s.stat_open(peek(o + FD)).map_err(from_host)?.size } else { at };
     if negative(at) { return Err(INVALID_PARAMETER); }
     let n = s.write(peek(o + FD), from, count, Some(at)).map_err(from_host)?;
+    if n < count { return Err(DISK_FULL); }
     set_position(s, o, at + n);
     Ok(n)
 }
