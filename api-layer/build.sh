@@ -19,7 +19,7 @@ core="$root/build/stage0-core"
 rm -rf "$WORK"
 if [ -d "$core" ]; then cp -R "$core" "$WORK"; else mkdir -p "$WORK"; fi
 status=0
-bash "$root/rattle/rattle/reference/stage0/stage0.sh" --unproved "$crate/crates" "$root/build/$name.o" \
+bash "$root/src/mast-rattle/rattle/reference/stage0/stage0.sh" --unproved "$crate/crates" "$root/build/$name.o" \
   2> "$WORK/messages" || status=$?
 grep -v '^skipped [0-9]* core::' "$WORK/messages" >&2 || true
 
