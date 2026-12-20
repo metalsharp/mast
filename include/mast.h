@@ -90,6 +90,43 @@ typedef struct mast_image_info {
 /* Reads what a file is, without running or changing anything. */
 mast_status mast_inspect(const char *exe_path, mast_image_info *out);
 
+/* What mast_check says of each function that a program imports. */
+typedef enum mast_export_status {
+    MAST_CONFORMANT = 0,         /* tests cover all that its documentation says */
+    MAST_IMPLEMENTED = 1,
+    MAST_PARTIAL = 2,
+    MAST_STUB = 3,               /* it fails as its documentation says a failure looks */
+    MAST_ABSENT = 4,             /* neither Mast nor a DLL beside the program has it */
+} mast_export_status;
+
+typedef enum mast_verdict {
+    MAST_EXPECTED_TO_RUN = 0,
+    MAST_RUNS_WITH_GAPS = 1,     /* something it imports is partial, a stub, or absent and loaded late */
+    MAST_BLOCKED = 2,            /* something it needs at load is absent, so it can't start */
+} mast_verdict;
+
+typedef struct mast_import {
+    const char *image;           /* the program, or a DLL beside it that it loads */
+    const char *dll;             /* in small letters, with an API set as the DLL that has it */
+    const char *name;            /* or #ordinal */
+    uint32_t status;             /* a mast_export_status */
+    uint32_t delayed;            /* a delay load, which fails only when it is called */
+} mast_import;
+
+typedef struct mast_report {
+    uint32_t struct_size;        /* sizeof(mast_report) */
+    uint32_t verdict;            /* a mast_verdict */
+    size_t count;
+    const mast_import *imports;
+    size_t bridge_count;
+    const char *const *bridges;  /* what the program needs of bridges: Direct3D, OpenGL, Vulkan, OpenCL, audio, input */
+} mast_report;
+
+/* Compares what a program imports, and what the DLLs beside it import, with what Mast has. It runs nothing.
+   Functions found only at run time, through GetProcAddress, aren't seen. */
+mast_status mast_check(const char *exe_path, mast_report **out);
+void mast_report_free(mast_report *report);
+
 /* A container is the C: drive and the registry of one program and of all that it starts. mast_container_for gives
    the one that belongs to a program, and makes it if there is none. */
 mast_status mast_container_for(const char *exe_path, mast_container **out);

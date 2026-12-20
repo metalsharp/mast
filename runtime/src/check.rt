@@ -1,0 +1,379 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `mast check` and `mast_check`: which functions a program imports, from Mast or from DLLs beside it, and whether
+//! Mast has each. It reads files and runs nothing. `Resources/signatures.db`, which `tools/signatures.py` makes from
+//! the signature table, has a line `dll<tab>name<tab>status` for each export, in byte order, with forwarders
+//! followed to the function they lead to.
+
+use crate::effects::*;
+use crate::host;
+use crate::launch::{self, enter, leave, length};
+use crate::mac::{self, Mac};
+use crate::own::{Buffer, copy, give_back, keep, lower, scratch};
+use crate::pe;
+use crate::state::*;
+
+pub const CONFORMANT: u64 = 0;
+pub const IMPLEMENTED: u64 = 1;
+pub const PARTIAL: u64 = 2;
+pub const STUB: u64 = 3;
+pub const ABSENT: u64 = 4;
+
+pub const RUNS: u64 = 0;
+pub const GAPS: u64 = 1;
+pub const BLOCKED: u64 = 2;
+
+/// A mast_report: struct_size, verdict, count, imports, bridge_count, bridges.
+const REPORT: u64 = 48;
+/// A mast_import: image, dll, name, status, delayed.
+const IMPORT: u64 = 32;
+
+/// A whole file in memory.
+#[derive(Clone, Copy)]
+struct File { at: u64, size: u64 }
+
+fn read_file(s: &Mac, path: u64) -> Result<File, u64> {
+    let file = mac::open_path(path, O_READ).map_err(|_| launch::NOT_FOUND)?;
+    let r = match s.stat_open(file) {
+        Ok(stat) => {
+            if stat.kind != PLAIN { Err(launch::NOT_A_PROGRAM) } else {
+                let at = keep(stat.size + 1);
+                match s.read(file, at, stat.size, Some(0)) {
+                    Ok(n) => if n == stat.size { Ok(File { at, size: stat.size }) } else { give_back(at); Err(launch::BROKEN) },
+                    Err(_) => { give_back(at); Err(launch::ACCESS_DENIED) }
+                }
+            }
+        }
+        Err(_) => Err(launch::ACCESS_DENIED),
+    };
+    s.close(file);
+    r
+}
+
+/// An image as its file has it: where the sections of its memory are in the file.
+#[derive(Clone, Copy)]
+struct Image { f: File, h: pe::Headers, wide: bool }
+
+impl Image {
+    fn open(f: File) -> Result<Image, u64> {
+        let h = pe::headers(f.at, f.size, f.size).map_err(|_| launch::NOT_A_PROGRAM)?;
+        let wide = peek16(f.at + h.at + 24) == 0x20B;
+        Ok(Image { f, h, wide })
+    }
+    /// Where `size` bytes at this offset of the image's memory are in the file.
+    fn place(self, offset: u64, size: u64) -> Option<u64> {
+        if offset < self.h.headers { return if offset + size <= self.f.size { Some(self.f.at + offset) } else { None }; }
+        let mut i = 0u64;
+        while i < self.h.sections {
+            let x = self.f.at + self.h.section_table + 40 * i;
+            let (virtual_size, at, raw, from) = (peek32(x + 8), peek32(x + 12), peek32(x + 16), peek32(x + 20) & !0x1FF);
+            let span = most(virtual_size, raw);
+            if offset >= at && offset - at < span {
+                let into = offset - at;
+                if into + size > raw || from + into + size > self.f.size { return None; }
+                return Some(self.f.at + from + into);
+            }
+            i += 1;
+        }
+        None
+    }
+    fn directory(self, number: u64) -> (u64, u64) {
+        if number >= self.h.directories { return (0, 0); }
+        let at = self.f.at + self.h.at + 24 + if self.wide { 112 } else { 96 } + 8 * number;
+        (peek32(at), peek32(at + 4))
+    }
+    /// A text with a zero at its end, at most 512 bytes.
+    fn text(self, offset: u64) -> Option<(u64, u64)> {
+        let at = self.place(offset, 1)?;
+        let mut n = 0u64;
+        while n < 512 {
+            match self.place(offset + n, 1) { Some(p) => if peek8(p) == 0 { return Some((at, n)); }, None => return None }
+            n += 1;
+        }
+        None
+    }
+}
+
+/// The database, and where each of its lines starts.
+struct Database { at: u64, lines: u64, count: u64 }
+
+fn database(s: &Mac) -> Result<Database, u64> {
+    let root = launch::installation(s)?;
+    let mut b = Buffer::new(s);
+    b.bytes(root, length(root));
+    b.text(b"/Resources/signatures.db");
+    let f = read_file(s, b.ended()).map_err(|_| launch::BROKEN)?;
+    let mut starts = Buffer::new(s);
+    let mut i = 0u64;
+    let mut start = 0u64;
+    while i < f.size {
+        if peek8(f.at + i) == 10 { poke8(f.at + i, 0); starts.u64(f.at + start); start = i + 1; }
+        i += 1;
+    }
+    Ok(Database { at: f.at, lines: starts.at, count: starts.size / 8 })
+}
+
+/// Compares the line with the key's `size` bytes: below 0, equal 1 or above 2.
+fn order(line: u64, key: u64, size: u64) -> u64 {
+    let mut i = 0u64;
+    while i < size {
+        let (a, b) = (peek8(line + i), peek8(key + i));
+        if a != b { return if a < b { 0 } else { 2 }; }
+        i += 1;
+    }
+    1
+}
+
+impl Database {
+    /// The first line that starts with the key or comes after it.
+    fn first(&self, key: u64, size: u64) -> u64 {
+        let (mut low, mut high) = (0u64, self.count);
+        while low < high {
+            let middle = (low + high) / 2;
+            if order(peek(self.lines + 8 * middle), key, size) == 0 { low = middle + 1; } else { high = middle; }
+        }
+        low
+    }
+    fn has_dll(&self, s: &Mac, dll: u64) -> bool {
+        let mut b = Buffer::new(s);
+        b.bytes(dll, length(dll));
+        b.byte(9);
+        let i = self.first(b.at, b.size);
+        i < self.count && order(peek(self.lines + 8 * i), b.at, b.size) == 1
+    }
+    fn status(&self, s: &Mac, dll: u64, name: u64, size: u64) -> u64 {
+        let mut b = Buffer::new(s);
+        b.bytes(dll, length(dll));
+        b.byte(9);
+        b.bytes(name, size);
+        b.byte(9);
+        let i = self.first(b.at, b.size);
+        if i >= self.count { return ABSENT; }
+        let line = peek(self.lines + 8 * i);
+        if order(line, b.at, b.size) != 1 { return ABSENT; }
+        match peek8(line + b.size) {
+            99 => CONFORMANT,
+            105 => IMPLEMENTED,
+            112 => PARTIAL,
+            _ => STUB,
+        }
+    }
+}
+
+/// The name that the loader looks for: an API set's DLL, in small letters, with `.dll` if it has no extension.
+fn dll_name(s: &Mac, at: u64, size: u64) -> u64 {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < size { b.byte(lower(peek8(at + i))); i += 1; }
+    let name = b.ended();
+    if starts_with(name, b"api-") || starts_with(name, b"ext-") {
+        for (set, dll) in crate::sets::SETS.iter() {
+            if starts_with(name, *set) { let mut d = Buffer::new(s); d.text(*dll); return d.ended(); }
+        }
+    }
+    let mut dot = false;
+    i = 0;
+    while i < b.size { if peek8(name + i) == 46 { dot = true; } i += 1; }
+    if !dot { b.text(b".dll"); }
+    b.ended()
+}
+
+fn starts_with(at: u64, text: &[u8]) -> bool {
+    for i in 0..text.len() { if peek8(at + i as u64) != text[i] as u64 { return false; } }
+    true
+}
+
+fn same_text(a: u64, b: u64) -> bool {
+    let (n, m) = (length(a), length(b));
+    n == m && crate::own::same(a, b, n)
+}
+
+/// What a DLL is to the program, by its name in small letters.
+fn bridge(dll: u64) -> Option<&'static [u8]> {
+    if starts_with(dll, b"d3d9") || starts_with(dll, b"d3d10") || starts_with(dll, b"d3d11") || starts_with(dll, b"d3d12")
+        || starts_with(dll, b"dxgi") { return Some(b"Direct3D"); }
+    if starts_with(dll, b"opengl32") { return Some(b"OpenGL"); }
+    if starts_with(dll, b"vulkan-1") { return Some(b"Vulkan"); }
+    if starts_with(dll, b"opencl") { return Some(b"OpenCL"); }
+    if starts_with(dll, b"xaudio2") || starts_with(dll, b"dsound") || starts_with(dll, b"x3daudio") { return Some(b"audio"); }
+    if starts_with(dll, b"xinput") || starts_with(dll, b"dinput") { return Some(b"input"); }
+    None
+}
+
+/// What the check finds: a record of 4 words for each import, and the texts that they point into.
+struct Found<'a> { records: Buffer<'a, Mac>, texts: Buffer<'a, Mac>, bridges: Buffer<'a, Mac>, queue: Buffer<'a, Mac> }
+
+impl<'a> Found<'a> {
+    fn text(&mut self, at: u64, size: u64) -> u64 { let o = self.texts.size; self.texts.bytes(at, size); self.texts.byte(0); o }
+    fn add(&mut self, image: u64, dll: u64, name: u64, status: u64, delayed: bool) {
+        self.records.u64(image);
+        self.records.u64(dll);
+        self.records.u64(name);
+        self.records.u64(status | if delayed { 1 << 32 } else { 0 });
+    }
+    fn bridge(&mut self, kind: &[u8]) {
+        let mut i = 0u64;
+        while i < self.bridges.size {
+            let at = self.texts.at + peek(self.bridges.at + i);
+            if length(at) == kind.len() as u64 && starts_with(at, kind) { return; }
+            i += 8;
+        }
+        let o = self.texts.size;
+        self.texts.text(kind);
+        self.texts.byte(0);
+        self.bridges.u64(o);
+    }
+}
+
+/// The imports of one image, in its import table and, with `delayed`, in its table of delay loads.
+fn imports(s: &Mac, db: &Database, folder: u64, i: Image, image_name: u64, found: &mut Found, delayed: bool) {
+    let (start, size) = i.directory(if delayed { 13 } else { pe::IMPORTS });
+    if start == 0 || size == 0 { return; }
+    let unit = if i.wide { 8u64 } else { 4 };
+    let top = if i.wide { 1u64 << 63 } else { 1u64 << 31 };
+    let mut at = start;
+    let mut seen = 0u64;
+    while seen < 4096 {
+        let Some(d) = i.place(at, if delayed { 32 } else { 20 }) else { return; };
+        let (names, library) = if delayed { (peek32(d + 16), peek32(d + 4)) } else {
+            let lookup = peek32(d);
+            (if lookup != 0 { lookup } else { peek32(d + 16) }, peek32(d + 12))
+        };
+        if library == 0 || names == 0 { return; }
+        let Some((from, n)) = i.text(library) else { return; };
+        let dll = dll_name(s, from, n);
+        let dll_text = found.text(dll, length(dll));
+        match bridge(dll) { Some(kind) => found.bridge(kind), None => {} }
+        let system = db.has_dll(s, dll);
+        if !system {
+            // Beside the program, its own imports count too, once.
+            let mut b = Buffer::new(s);
+            b.bytes(folder, length(folder));
+            b.byte(47);
+            b.bytes(from, n);
+            let path = b.ended();
+            if !beside(found, dll) && host::access(path, 4) & 0xFFFFFFFF == 0 {
+                found.queue.u64(dll);
+                found.queue.u64(path);
+            }
+        }
+        let mut k = 0u64;
+        while k < 65536 {
+            let Some(e) = i.place(names + unit * k, unit) else { break; };
+            let entry = if i.wide { peek(e) } else { peek32(e) };
+            if entry == 0 { break; }
+            let (name, status) = if entry & top != 0 {
+                let mut b = Buffer::new(s);
+                b.byte(35);
+                b.number(entry & 0xFFFF, false);
+                let t = found.text(b.at, b.size);
+                // Mast's DLLs export by name only, and one beside the program may have anything.
+                (t, if system { ABSENT } else { IMPLEMENTED })
+            } else {
+                match i.text((entry & 0x7FFFFFFF) + 2) {
+                    Some((name_at, count)) => {
+                        let t = found.text(name_at, count);
+                        (t, if system { db.status(s, dll, name_at, count) } else { IMPLEMENTED })
+                    }
+                    None => break,
+                }
+            };
+            // A DLL that is neither Mast's nor beside the program has nothing.
+            let status = if !system && !beside(found, dll) { ABSENT } else { status };
+            found.add(image_name, dll_text, name, status, delayed);
+            k += 1;
+        }
+        at += if delayed { 32 } else { 20 };
+        seen += 1;
+    }
+}
+
+fn beside(found: &Found, dll: u64) -> bool {
+    let mut q = 0u64;
+    while q < found.queue.size { if same_text(peek(found.queue.at + q), dll) { return true; } q += 16; }
+    false
+}
+
+fn checked(s: &Mac, path: u64) -> Result<u64, u64> {
+    let db = database(s)?;
+    let mut found = Found { records: Buffer::new(s), texts: Buffer::new(s), bridges: Buffer::new(s), queue: Buffer::new(s) };
+    // The folder of the program, and its name.
+    let mut cut = length(path);
+    while cut > 0 && peek8(path + cut - 1) != 47 { cut -= 1; }
+    let folder = if cut == 0 { launch::words(s, b".") } else { let f = scratch(s, cut); copy(f, path, cut - 1); poke8(f + cut - 1, 0); f };
+    let program = found.text(path + cut, length(path) - cut);
+    let f = read_file(s, path)?;
+    let first = Image::open(f);
+    let i = match first { Ok(i) => i, Err(e) => { give_back(f.at); return Err(e); } };
+    if i.h.library { give_back(f.at); return Err(launch::IS_A_LIBRARY); }
+    imports(s, &db, folder, i, program, &mut found, false);
+    imports(s, &db, folder, i, program, &mut found, true);
+    give_back(f.at);
+    // Then each DLL beside it that something needs, as the queue grows.
+    let mut q = 0u64;
+    while q < found.queue.size {
+        let (dll, file) = (peek(found.queue.at + q), peek(found.queue.at + q + 8));
+        match read_file(s, file) {
+            Ok(f) => {
+                match Image::open(f) {
+                    Ok(i) => {
+                        let name = found.text(dll, length(dll));
+                        imports(s, &db, folder, i, name, &mut found, false);
+                        imports(s, &db, folder, i, name, &mut found, true);
+                    }
+                    Err(_) => {}
+                }
+                give_back(f.at);
+            }
+            Err(_) => {}
+        }
+        q += 16;
+    }
+    give_back(db.at);
+    // One block: the report, the imports, the bridges and the texts.
+    let count = found.records.size / 32;
+    let bridges = found.bridges.size / 8;
+    let total = REPORT + IMPORT * count + 8 * bridges + found.texts.size;
+    let r = keep(total);
+    let (records, list, texts) = (r + REPORT, r + REPORT + IMPORT * count, r + REPORT + IMPORT * count + 8 * bridges);
+    copy(texts, found.texts.at, found.texts.size);
+    let mut verdict = RUNS;
+    let mut k = 0u64;
+    while k < count {
+        let from = found.records.at + 32 * k;
+        let to = records + IMPORT * k;
+        let (status, delayed) = (peek(from + 24) & 0xFFFFFFFF, peek(from + 24) >> 32);
+        poke(to, texts + peek(from));
+        poke(to + 8, texts + peek(from + 8));
+        poke(to + 16, texts + peek(from + 16));
+        poke32(to + 24, status);
+        poke32(to + 28, delayed);
+        // A missing function stops the loader; one loaded late fails only when it is called.
+        let v = if status == ABSENT && delayed == 0 { BLOCKED } else if status >= PARTIAL { GAPS } else { RUNS };
+        if v > verdict { verdict = v; }
+        k += 1;
+    }
+    k = 0;
+    while k < bridges { poke(list + 8 * k, texts + peek(found.bridges.at + 8 * k)); k += 1; }
+    poke32(r, REPORT);
+    poke32(r + 4, verdict);
+    poke(r + 8, count);
+    poke(r + 16, records);
+    poke(r + 24, bridges);
+    poke(r + 32, list);
+    Ok(r)
+}
+
+/// mast_check.
+pub fn check(path: u64, to: u64) -> u64 {
+    if path == 0 || to == 0 { return launch::INVALID_ARGUMENT; }
+    poke(to, 0);
+    let s = enter();
+    let r = checked(&s, path);
+    leave(s);
+    match r { Ok(report) => { poke(to, report); launch::OK }, Err(e) => e }
+}
+
+/// mast_report_free.
+pub fn free(report: u64) -> u64 { if report != 0 { give_back(report); } 0 }

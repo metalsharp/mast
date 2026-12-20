@@ -39,7 +39,7 @@ compile -o "$version/Helpers/mast" host/mast.s "$version/Libraries/libmast.dylib
 
 cp include/mast.h "$version/Headers/"
 cp resources/Info.plist LICENSE "$version/Resources/"
-cp -R build/resources/system build/resources/system.hive "$version/Resources/"
+cp -R build/resources/system build/resources/system.hive build/resources/signatures.db "$version/Resources/"
 cp -R resources/files/. "$version/Resources/system/"
 grep -v '^#' resources/folders | while IFS= read -r folder; do mkdir -p "$version/Resources/system/$folder"; done
 ln -s A "$framework/Versions/Current"

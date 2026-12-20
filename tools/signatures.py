@@ -459,6 +459,22 @@ def build(clang):
                 rows.append({'dll': library.name, 'name': name, 'id': row.id, 'status': row.status, 'page': row.doc,
                              'signature': None if row.guest else '%s(%s)' % (row.result, ','.join(row.arguments))})
         rows += [{'dll': library.name, 'name': name, 'data': size} for name, size in library.data.items()]
+    # What `mast check` reads: each export with the status of the function that it leads to.
+    def status(library, name, depth=0):
+        row = library.exports.get(name)
+        if isinstance(row, str) and depth < 8:
+            dll, target = row.split('.', 1)
+            other = libraries.get(dll.lower() + '.dll')
+            return status(other, target, depth + 1) if other else None
+        return row.status if isinstance(row, Function) else None
+    lines = []
+    for library in libraries.values():
+        for name in library.exports:
+            found = status(library, name)
+            if found:
+                lines.append('%s\t%s\t%s\n' % (library.name.lower(), name, found))
+        lines += ['%s\t%s\timplemented\n' % (library.name.lower(), name) for name in library.data]
+    write(os.path.join(BUILD, 'resources/signatures.db'), ''.join(sorted(lines, key=lambda l: l.encode())))
     write(os.path.join(BUILD, 'signatures.json'), '[\n' + ',\n'.join(json.dumps(r) for r in rows) + '\n]\n')
     print('%d functions, %s' % (len(functions), ', '.join('%s %d' % (l.name, len(l.exports)) for l in libraries.values())))
 
