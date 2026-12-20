@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Copyright 2026 MetalSharp
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# build.sh CRATE_FOLDER: compiles the Rattle crate in this folder to an arm64 object file in build/.
+# Nothing of it is proved. The first run takes about five minutes, nearly all for `core`. Its results stay
+# in build/stage0-core, so later runs and other crates take about a minute. Delete that folder when
+# Rattle's `core` or its reference front end changes.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+crate=$(cd "$1" && pwd) name=$(basename "$1")
+for tool in coreutils findutils gawk gnu-sed grep; do
+  PATH="$(brew --prefix)/opt/$tool/libexec/gnubin:$PATH"
+done
+export PATH="$(brew --prefix)/bin:$PATH" TARGET=arm64-macos EXPORTS="$crate/exports"
+export ANTT="$root/build/cargo/release/antt" JOBS="${JOBS:-4}" WORK="$root/build/$name"
+core="$root/build/stage0-core"
+
+rm -rf "$WORK"
+if [ -d "$core" ]; then cp -R "$core" "$WORK"; else mkdir -p "$WORK"; fi
+status=0
+bash "$root/rattle/rattle/reference/stage0/stage0.sh" --unproved "$crate/crates" "$root/build/$name.o" \
+  2> "$WORK/messages" || status=$?
+grep -v '^skipped [0-9]* core::' "$WORK/messages" >&2 || true
+
+# Keeps what rests on `core` alone: all but the batches of items from its end on.
+if [ ! -d "$core" ] && [ -f "$WORK/skipped" ]; then
+  end=$(sed -nE '1s/^record \{failures = \[\]; count = ([0-9]+).*/\1/p' "$WORK/Crate_$name")
+  [ -n "$end" ] || { echo "error: no end of core in Crate_$name" >&2; exit 1; }
+  rm -rf "$core.new"
+  cp -R "$WORK" "$core.new"
+  cd "$core.new"
+  rm -f made messages arm64.s errors calls again skipped* statics src/Step* src/Arm64Items* \
+    Every src/Every.antt src/Whole.antt src/BuiltIn.antt src/Definers.antt src/Seen_*.antt \
+    Ends* BuiltIn* Definers* Main* Export_* ./*_"$name"* src/*_"$name".antt pieces/"$name".*
+  for mir in Mir* src/Mir*; do
+    number=${mir##*Mir} number=${number%%.*}
+    ((number < end)) || rm -f "$mir"
+  done
+  for module in src/*.antt; do
+    module=$(basename "$module" .antt)
+    [ "$module" = Lib ] || echo "pub mod $module"
+  done > src/Lib.antt.new
+  mv src/Lib.antt.new src/Lib.antt
+  mv "$core.new" "$core"
+fi
+exit "$status"

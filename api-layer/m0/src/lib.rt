@@ -1,0 +1,134 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The M0 test of Rattle as the language of Mast's API layer.
+//!
+//! `init_unicode_string` follows the public documentation of `RtlInitUnicodeString`. It never sees host
+//! memory. It performs its reads and writes of the guest's memory through a handler, which the caller picks.
+
+use core::operations::{load_unaligned, store_unaligned};
+
+/// The effect of touching guest memory. An address is the guest's, and may be anything.
+pub trait GuestMemory {
+    /// `None` is an access violation.
+    fn read_u16(&mut self, address: u64) -> Option<u16>;
+    /// This gives whether the write was made.
+    fn write_u16(&mut self, address: u64, value: u16) -> bool;
+    fn write_u64(&mut self, address: u64, value: u64) -> bool;
+}
+
+/// A handler for guest memory that is one block of the host's. `base` is where the guest's address 0 is.
+#[derive(Drop)]
+pub struct Window {
+    base: u64,
+    low: u64,
+    high: u64,
+}
+
+impl Window {
+    fn holds(&self, address: u64, size: u64) -> bool {
+        address >= self.low && address < self.high && self.high - address >= size
+    }
+
+    fn at(&self, address: u64) -> *mut u8 {
+        (self.base.wrapping_add(address)) as usize as *mut u8
+    }
+}
+
+impl GuestMemory for Window {
+    fn read_u16(&mut self, address: u64) -> Option<u16> {
+        if !self.holds(address, 2) {
+            return None;
+        }
+        Some(unsafe { load_unaligned(self.at(address) as *const u16) })
+    }
+
+    fn write_u16(&mut self, address: u64, value: u16) -> bool {
+        if !self.holds(address, 2) {
+            return false;
+        }
+        unsafe { store_unaligned(self.at(address) as *mut u16, value) };
+        true
+    }
+
+    fn write_u64(&mut self, address: u64, value: u64) -> bool {
+        if !self.holds(address, 8) {
+            return false;
+        }
+        unsafe { store_unaligned(self.at(address) as *mut u64, value) };
+        true
+    }
+}
+
+const STATUS_SUCCESS: u32 = 0;
+const STATUS_ACCESS_VIOLATION: u32 = 0xC0000005;
+
+/// The longest string whose size in bytes, with its terminator, fits 16 bits.
+const LONGEST: u64 = 0xFFFC;
+
+/// Makes a `UNICODE_STRING` at `target` for the string at `source`, which ends with a zero.
+pub fn init_unicode_string<M: GuestMemory>(memory: &mut M, target: u64, source: u64) -> u32 {
+    let mut size: u64 = 0;
+    let mut most: u64 = 0;
+    if source != 0 {
+        loop {
+            match memory.read_u16(source.wrapping_add(size)) {
+                None => return STATUS_ACCESS_VIOLATION,
+                Some(0) => break,
+                Some(_) => {}
+            }
+            if size == LONGEST {
+                break;
+            }
+            size = size.wrapping_add(2);
+        }
+        most = size.wrapping_add(2);
+    }
+    let done = memory.write_u16(target, size as u16)
+        && memory.write_u16(target.wrapping_add(2), most as u16)
+        && memory.write_u64(target.wrapping_add(8), source);
+    if done { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
+}
+
+/// Another handler: it lets `left` accesses through to the one inside, and then refuses all.
+#[derive(Drop)]
+pub struct Limited<M> {
+    inner: M,
+    left: u64,
+}
+
+impl<M: GuestMemory> Limited<M> {
+    fn allows(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+impl<M: GuestMemory> GuestMemory for Limited<M> {
+    fn read_u16(&mut self, address: u64) -> Option<u16> {
+        if self.allows() { self.inner.read_u16(address) } else { None }
+    }
+
+    fn write_u16(&mut self, address: u64, value: u16) -> bool {
+        self.allows() && self.inner.write_u16(address, value)
+    }
+
+    fn write_u64(&mut self, address: u64, value: u64) -> bool {
+        self.allows() && self.inner.write_u64(address, value)
+    }
+}
+
+/// What C or assembly calls: the function above, with the handler `Window`.
+pub fn entry(base: u64, low: u64, high: u64, target: u64, source: u64) -> u32 {
+    let mut memory = Window { base: base, low: low, high: high };
+    init_unicode_string(&mut memory, target, source)
+}
+
+/// The same with the handler `Limited`, so the same function meets an access violation at any point.
+pub fn entry_limited(base: u64, low: u64, high: u64, target: u64, source: u64, left: u64) -> u32 {
+    let mut memory = Limited { inner: Window { base: base, low: low, high: high }, left: left };
+    init_unicode_string(&mut memory, target, source)
+}
