@@ -97,6 +97,9 @@ Ltrace:
     b Lcall
 
 Lstopped:
+    // A translated block asks: the same as after a call of the API.
+    cmp x0, #STOP_SAFEPOINT
+    b.eq _mast_returned
     mov x1, x0
     mov x0, x19
     bl _mast_stopped

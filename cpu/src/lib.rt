@@ -8,16 +8,19 @@
 //! What each instruction does is written after the model's definitions, and `cpu/test` compares the two.
 
 pub mod decode;
+pub mod emit;
 pub mod float;
 pub mod host;
 pub mod integer;
+pub mod jit;
 pub mod memory;
 pub mod ops;
 pub mod state;
+pub mod translate;
 pub mod vector;
 pub mod x87;
 
-use crate::state::{Cpu, ENOUGH, FAULT_AT, LACKING, RIP, SINGLE_STEP, Stop, TF};
+use crate::state::{CODE_WRITTEN, Cpu, ENOUGH, FAULT_AT, LACKING, RIP, SAFEPOINT_STOP, SINGLE_STEP, Stop, TF};
 
 fn step(cpu: Cpu) -> Result<(), Stop> {
     let insn = decode::decode(cpu)?;
@@ -38,16 +41,53 @@ fn step(cpu: Cpu) -> Result<(), Stop> {
     if trap { Err(SINGLE_STEP) } else { Ok(()) }
 }
 
-/// Runs instructions until one stops, or until `count` of them are done if it isn't 0.
-pub fn run(state: u64, count: u64) -> u64 {
-    let cpu = Cpu { at: state };
-    let mut left = count;
+/// One instruction. A write to translated code drops the translation first.
+fn step_once(cpu: Cpu) -> Result<(), Stop> {
     loop {
         match step(cpu) {
+            Ok(()) => return Ok(()),
+            Err(stop) => {
+                if stop != CODE_WRITTEN { return Err(stop); }
+                jit::written(cpu);
+            }
+        }
+    }
+}
+
+/// Runs instructions until one stops, or until `count` of them are done if it isn't 0. With no count, what can be
+/// translated is, and the rest goes to the interpreter.
+pub fn run(state: u64, count: u64) -> u64 {
+    let cpu = Cpu { at: state };
+    let r = if count == 0 { jit::translator() } else { 0 };
+    if r == 0 {
+        let mut left = count;
+        loop {
+            match step_once(cpu) {
+                Ok(()) => {}
+                Err(stop) => return stop,
+            }
+            left = left.wrapping_sub(1);
+            if left == 0 { return ENOUGH; }
+        }
+    }
+    let here = unsafe { core::operations::load(r.wrapping_add(jit::HERE) as usize as *const u64) };
+    loop {
+        if cpu.flags() & TF == 0 {
+            let code = jit::find(cpu, r, cpu.get(RIP));
+            if code != here {
+                let why = host::enter(state, code);
+                if why == translate::EXIT_BRANCH {
+                    let site = cpu.get(jit::SITE);
+                    if site != 0 { jit::chain(cpu, r, site, cpu.get(RIP)); }
+                    continue;
+                }
+                if why == translate::EXIT_SAFEPOINT { return SAFEPOINT_STOP; }
+                if why == translate::EXIT_STOP { return jit::stopped(cpu); }
+            }
+        }
+        match step_once(cpu) {
             Ok(()) => {}
             Err(stop) => return stop,
         }
-        left = left.wrapping_sub(1);
-        if left == 0 { return ENOUGH; }
     }
 }

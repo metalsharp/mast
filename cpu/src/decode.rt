@@ -50,7 +50,20 @@ pub struct Insn {
     pub modrm: u64,
     /// Whether it is an MMX form, whose registers are x87's.
     pub mmx: bool,
+    /// How `address` is made, for the translator: base and index register, or NO_REGISTER, or RIP_BASE, the scale
+    /// as a shift, and the displacement. `segment` adds to it, unless the instruction is `lea`.
+    pub base: u64,
+    pub index: u64,
+    pub scale: u64,
+    pub displacement: u64,
+    /// FS or GS, the field of the state whose base `segment` is, or 0.
+    pub seg: u64,
+    /// Where the instruction starts.
+    pub at: u64,
 }
+
+pub const NO_REGISTER: u64 = 16;
+pub const RIP_BASE: u64 = 17;
 
 /// The bytes from `rip` on, and how many of them may run.
 #[derive(Clone, Copy)]
@@ -103,8 +116,10 @@ impl Bytes {
     }
 }
 
-pub fn decode(cpu: Cpu) -> Result<Insn, Stop> {
-    let rip = cpu.get(RIP);
+pub fn decode(cpu: Cpu) -> Result<Insn, Stop> { decode_at(cpu, cpu.get(RIP)) }
+
+/// The instruction at `rip`. Its `address` is worked out with the registers as they are.
+pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
     let bytes = Bytes::fetch(cpu, rip)?;
     let mut i = 0u64;
     let mut rex = 0u64;
@@ -168,6 +183,7 @@ pub fn decode(cpu: Cpu) -> Result<Insn, Stop> {
         own: (opcode & 7) | ((rex & 1) << 3), direct: false, address: 0, stacked: false, next: 0, rex: rex != 0, lock: lock,
         rep: rep, narrow: narrow, segment: if segment == 0 { 0 } else { cpu.get(segment) }, opcode: opcode,
         modrm: modrm, mmx: (form >> 41) & 1 != 0,
+        base: NO_REGISTER, index: NO_REGISTER, scale: 0, displacement: 0, seg: segment, at: rip,
     };
     let mut relative = false;
     if (form >> 39) & 1 != 0 {
@@ -187,23 +203,29 @@ pub fn decode(cpu: Cpu) -> Result<Insn, Stop> {
                 let index = ((sib >> 3) & 7) | ((rex & 2) << 2);
                 if index != 4 {
                     sum = cpu.reg(index) << ((sib >> 6) as u32);
+                    insn.index = index;
+                    insn.scale = sib >> 6;
                 }
                 base = sib & 7;
                 insn.stacked = base == 4 && rex & 1 == 0;
             } else if base == 5 && mode == 0 {
                 relative = true;
+                insn.base = RIP_BASE;
             }
             let far = mode == 2 || (mode == 0 && base == 5);
             if mode != 0 || base != 5 {
                 sum = sum.wrapping_add(cpu.reg(base | ((rex & 1) << 3)));
+                insn.base = base | ((rex & 1) << 3);
             }
             if far {
                 bytes.need(cpu, i.wrapping_add(4))?;
-                sum = sum.wrapping_add(signed(bytes.number(i, 2), 2));
+                insn.displacement = signed(bytes.number(i, 2), 2);
+                sum = sum.wrapping_add(insn.displacement);
                 i = i.wrapping_add(4);
             } else if mode == 1 {
                 bytes.need(cpu, i.wrapping_add(1))?;
-                sum = sum.wrapping_add(signed(bytes.byte(i), 0));
+                insn.displacement = signed(bytes.byte(i), 0);
+                sum = sum.wrapping_add(insn.displacement);
                 i = i.wrapping_add(1);
             }
             insn.address = sum;
@@ -232,6 +254,7 @@ pub fn decode(cpu: Cpu) -> Result<Insn, Stop> {
     insn.next = rip.wrapping_add(i);
     if relative {
         insn.address = insn.address.wrapping_add(insn.next);
+        insn.displacement = insn.displacement.wrapping_add(insn.next);
     }
     if narrow {
         insn.address &= 0xFFFFFFFF;

@@ -1,7 +1,9 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Runs the interpreter on the cases that `cases.py` makes, and prints what `model/Oracle.lean` prints.
+// Runs the interpreter on the cases that `cases.py` makes, and prints what `model/Oracle.lean` prints. With TRANSLATE
+// set, each case is translated and runs as arm64 code instead, and only what the translator leaves goes to the
+// interpreter; standard error says how many were translated.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +46,10 @@ int main(void) {
     pages[CODE >> 32] = (uint64_t)part;
     part[(CODE >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
     part[(DATA >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE;
-    _Alignas(16) uint64_t state[CPU_SIZE / 8];
+    // The state, and the thread's record after it, whose SAFEPOINT translated code reads.
+    _Alignas(16) uint64_t state[0x400 / 8];
+    int translate = getenv("TRANSLATE") != 0;
+    long translated = 0, cases = 0;
     while (fgets(line, sizeof line, stdin)) {
         char *at = line;
         memset((void *)CODE, 0xCC, 64);
@@ -71,7 +76,10 @@ int main(void) {
         state[CPU_PAGES / 8] = (uint64_t)pages;
         state[CPU_OPCODES / 8] = (uint64_t)x86_opcodes;
         state[CPU_FORMS / 8] = (uint64_t)x86_forms;
-        uint64_t stop = x86_run(state, 1);
+        uint64_t stop = 2;
+        cases++;
+        if (translate && (stop = x86_translated(state, 1)) != 0) translated++;
+        else stop = x86_run(state, 1);
         static const char *names[] = {"?", "syscall", "done", "fault14", "fault6", "fault13", "fault0", "fault3", "fault1", "fault19",
                                       "fault13", "int", "lacking", "fault16"};
         printf("%s %016llx", names[stop], state[CPU_RIP / 8]);
@@ -86,4 +94,5 @@ int main(void) {
         for (int i = 0; i < 8; i++) printf(" %04llx%016llx", state[CPU_X87 / 8 + 2 * i + 1], state[CPU_X87 / 8 + 2 * i]);
         putchar('\n');
     }
+    if (translate) fprintf(stderr, "%ld of %ld translated\n", translated, cases);
 }

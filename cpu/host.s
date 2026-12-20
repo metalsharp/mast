@@ -172,3 +172,172 @@ _x86_host_counter:
     isb
     mrs x0, cntvct_el0
     ret
+
+// The translator's side. Translated code keeps the guest's registers in the host's, see `src/translate.rt`, with
+// the state in x28. These move them between the state and the registers.
+
+// x86_host_enter(state, code) -> kind of exit: runs translated code until it leaves through x86_host_leave.
+.globl _x86_host_enter
+_x86_host_enter:
+    stp x29, x30, [sp, #-96]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    mov x28, x0
+    mov x16, x1
+    // NZCV from RFLAGS: N is SF, Z is ZF, C is CF and V is OF.
+    ldr x9, [x28, #0x88]
+    ubfx x10, x9, #0, #1
+    lsl x12, x10, #29
+    ubfx x10, x9, #6, #1
+    orr x12, x12, x10, lsl #30
+    ubfx x10, x9, #7, #1
+    orr x12, x12, x10, lsl #31
+    ubfx x10, x9, #11, #1
+    orr x12, x12, x10, lsl #28
+    msr nzcv, x12
+    // PF is set when the low byte of x4 has an even number of ones, and AF is bit 4 of x5.
+    ubfx x4, x9, #2, #1
+    eor x4, x4, #1
+    mov x5, x9
+    ldr x8, [x28, #0x00]
+    ldr x0, [x28, #0x08]
+    ldr x1, [x28, #0x10]
+    ldr x19, [x28, #0x18]
+    ldr x27, [x28, #0x20]
+    ldr x20, [x28, #0x28]
+    ldr x21, [x28, #0x30]
+    ldr x22, [x28, #0x38]
+    ldp x2, x3, [x28, #0x40]
+    ldp x10, x11, [x28, #0x50]
+    ldp x23, x24, [x28, #0x60]
+    ldp x25, x26, [x28, #0x70]
+    br x16
+
+// Where translated code leaves: x9 has the guest's RIP, x12 the kind of exit and x13 the jump it came from.
+.globl _x86_host_left
+_x86_host_left:
+    str x8, [x28, #0x00]
+    str x0, [x28, #0x08]
+    str x1, [x28, #0x10]
+    str x19, [x28, #0x18]
+    str x27, [x28, #0x20]
+    str x20, [x28, #0x28]
+    str x21, [x28, #0x30]
+    str x22, [x28, #0x38]
+    stp x2, x3, [x28, #0x40]
+    stp x10, x11, [x28, #0x50]
+    stp x23, x24, [x28, #0x60]
+    stp x25, x26, [x28, #0x70]
+    str x9, [x28, #0x80]
+    mrs x14, nzcv
+    ldr x15, [x28, #0x88]
+    mov x16, #0x8D5
+    bic x15, x15, x16
+    ubfx x16, x14, #29, #1
+    orr x15, x15, x16
+    ubfx x16, x14, #30, #1
+    orr x15, x15, x16, lsl #6
+    ubfx x16, x14, #31, #1
+    orr x15, x15, x16, lsl #7
+    ubfx x16, x14, #28, #1
+    orr x15, x15, x16, lsl #11
+    and x16, x5, #0x10
+    orr x15, x15, x16
+    eor x16, x4, x4, lsr #4
+    eor x16, x16, x16, lsr #2
+    eor x16, x16, x16, lsr #1
+    mvn x16, x16
+    and x16, x16, #1
+    orr x15, x15, x16, lsl #2
+    str x15, [x28, #0x88]
+    str x13, [x28, #0xD8]
+    mov x0, x12
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x23, x24, [sp, #48]
+    ldp x25, x26, [sp, #64]
+    ldp x27, x28, [sp, #80]
+    ldp x29, x30, [sp], #96
+    ret
+
+.globl _x86_host_leave
+_x86_host_leave:
+    adrp x0, _x86_host_left@PAGE
+    add x0, x0, _x86_host_left@PAGEOFF
+    ret
+
+// x86_host_jit_memory(size): mmap with MAP_JIT. x86_host_memory(size): ordinary memory, zeros.
+.globl _x86_host_jit_memory
+_x86_host_jit_memory:
+    mov x1, x0
+    mov x0, #0
+    mov x2, #7
+    mov x3, #0x1802
+    b 1f
+.globl _x86_host_memory
+_x86_host_memory:
+    mov x1, x0
+    mov x0, #0
+    mov x2, #3
+    mov x3, #0x1002
+1:  mov x4, #-1
+    mov x5, #0
+    b _mmap
+
+.globl _x86_host_writable
+_x86_host_writable:
+    cmp x0, #0
+    cset w0, eq
+    b _pthread_jit_write_protect_np
+
+.globl _x86_host_flush
+_x86_host_flush:
+    b _sys_icache_invalidate
+
+.globl _x86_host_lock
+_x86_host_lock:
+    adrp x0, _x86_translator_lock@PAGE
+    add x0, x0, _x86_translator_lock@PAGEOFF
+    b _pthread_mutex_lock
+
+.globl _x86_host_unlock
+_x86_host_unlock:
+    adrp x0, _x86_translator_lock@PAGE
+    add x0, x0, _x86_translator_lock@PAGEOFF
+    b _pthread_mutex_unlock
+
+.globl _x86_host_global
+_x86_host_global:
+    adrp x0, _x86_translator@PAGE
+    add x0, x0, _x86_translator@PAGEOFF
+    ret
+
+.globl _x86_host_fence
+_x86_host_fence:
+    dmb ish
+    ret
+
+.globl _x86_host_disabled
+_x86_host_disabled:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, Linterpret@PAGE
+    add x0, x0, Linterpret@PAGEOFF
+    bl _getenv
+    cmp x0, #0
+    cset x0, ne
+    ldp x29, x30, [sp], #16
+    ret
+
+.cstring
+Linterpret: .asciz "MAST_INTERPRET"
+
+.data
+.p2align 3
+_x86_translator: .quad 0
+// PTHREAD_MUTEX_INITIALIZER
+_x86_translator_lock: .quad 0x32AAABA7
+    .space 56

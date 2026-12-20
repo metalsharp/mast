@@ -36,18 +36,25 @@
 #define STOP_INTERRUPT 11
 #define STOP_LACKING 12
 #define STOP_X87 13
+#define STOP_SAFEPOINT 14
 
 #define PAGE_READ 1
 #define PAGE_WRITE 2
 #define PAGE_EXECUTE 4
 #define PAGE_GUARD 8
 #define PAGE_CLOCKS 16
+#define PAGE_CODE 128
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
 
 // Runs the processor of this state until an instruction stops it, or until `count` have run if it isn't 0.
 uint64_t x86_run(uint64_t *state, uint64_t count);
+// For tests: translates at most `count` instructions from RIP and runs them once. It gives the stop, STOP_ENOUGH if
+// there is none, or 0 if the first instruction wasn't translated.
+uint64_t x86_translated(uint64_t *state, uint64_t count);
+// Drops the translations of guest code from `address` on, before its pages change or the host writes them.
+uint64_t x86_forget(uint64_t *state, uint64_t address, uint64_t size);
 extern const uint16_t x86_opcodes[];
 extern const uint64_t x86_forms[];
 #endif

@@ -30,6 +30,9 @@ step "the API layer of M0"
 api-layer/build.sh api-layer/m0 && api-layer/build.sh api-layer/numbers && api-layer/test/run.sh
 step "the interpreter against Rattle's x86 model"
 cpu/test/run.sh 20 1
+step "the translator against the model, and against the interpreter"
+TRANSLATE=1 cpu/test/run.sh 20 1
+cpu/test/translator.sh 10000 1
 step "conformance"
 tests/conformance/run.sh
 step "files and the registry under fake effects"
@@ -40,3 +43,5 @@ step "damaged programs and registries"
 tests/fuzz/run.sh 2000 1
 step "M1's exit test"
 tests/exit/run.sh
+step "programs, translated and interpreted"
+tests/translator/run.sh 1 16

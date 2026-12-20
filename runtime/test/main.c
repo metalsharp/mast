@@ -8,6 +8,8 @@
 #include <stdlib.h>
 
 uint64_t mast_test_effects(const void *hive, uint64_t size);
+// The translator, which the fake effects never reach.
+uint64_t x86_forget(uint64_t *state, uint64_t address, uint64_t size) { return 0; }
 
 int main(int argc, char **argv) {
     FILE *f = argc == 2 ? fopen(argv[1], "rb") : NULL;
