@@ -24,7 +24,8 @@ PACKED PAIRWISE PMADDWD PMADDUBSW PSADBW PHMINPOSUW MPSADBW VSHIFT SHIFT_BYTES P
 SHUFP BLEND BLENDV PTEST PCMPSTR WIDEN INSERTPS EXTRACT INSERT PMOVMSKB MOVMSK VMOV VSTORE SCALAR_LOAD SCALAR_STORE
 SCALAR_MERGE MOVQ HALF_LOAD HALF_STORE HALF_MERGE DUPLICATE FROM_GPR TO_GPR MASKMOVDQU
 FARITH FSQRT FCMP FCOMI FPAIRWISE FADDSUB FDOT FESTIMATE FROUND INT_TO_FLOAT INT_TO_FLOATS FLOAT_TO_GPR
-FLOATS_TO_INTS FLOAT_TO_FLOAT""".split()
+FLOATS_TO_INTS FLOAT_TO_FLOAT
+MOVQ2DQ MOVDQ2Q MOVNTQ MASKMOVQ FROM_MMX TO_MMX""".split()
 
 # Where an operand is. REG is the ModRM byte's `reg`, RM its other one, and OPCODE the opcode's low bits.
 NONE, REG, RM, OPCODE, ACC, IMM, CL, ONE, ABSOLUTE = range(9)
@@ -54,6 +55,12 @@ def canonical(text, map, opcode, digit, register):
     rm, reg = REGISTERS[11 if digit == 2 else 10], REGISTERS[8 + digit]
     text = re.sub(r"\{ seg := Seg\.ds, origin := AddrOrigin\.regs \(some \(Gpr\.%s\)\) none, disp := 0x0+#64, "
                   r"addressSize := Size16Up\.b64 \}" % rm, "MEM", text)
+    # An MMX register is a number of 3 bits: that of `reg`, or that of the register that the probe put in `rm`.
+    mmx_rm = (11 if digit == 2 else 10) & 7
+    def mmx(m):
+        n = int(m[1] or "0", 16)
+        return "MRM" if register and n == mmx_rm else "MREG" if n == digit & 7 else m[0]
+    text = re.sub(r"\{ number := 0x0*([0-7]?)#3 \}", mmx, text)
     text = re.sub(r"0x0*([0-9a-f]*)#(\d+)", lambda m: f"#{m[1] or '0'}:{m[2]}", text)
     if register:
         text = text.replace("Gpr." + rm, "RM")
@@ -92,15 +99,43 @@ def first(pattern, text):
 
 
 def meaning(text, map, opcode):
-    """The operation, with its fields."""
+    """The operation, with its fields. An MMX form has the operation of its SSE form, and `mmx`."""
+    fields = operation(text, map, opcode)
+    # The model's `OrMmx.vec` is an SSE operand.
+    if re.search(r"\.mmx\b|MmxMove|MmxMem|fromMmx|toMmx", text):
+        fields["mmx"] = 1
+    return fields
+
+
+def operation(text, map, opcode):
     family, name = first(r"^Instr\.(\w+)", text), (re.findall(r"^Instr\.\w+ \((\w+\.\w+)", text) or [""])[0].split(".")[-1]
     size = (sizes(text) or [0])[0]
     kinds = operands(text)
     two = dict(a=kinds[0] if kinds else 0, b=kinds[1] if len(kinds) > 1 else 0)
     # `reg` of the model is both the ModRM field and, in 50 to 5F, 90 to 97, B0 to BF and 0F C8 to CF, the
     # opcode's own register, which the caller finds by the length.
-    if "number :=" in text or name in ("fromMmx", "toMmx", "movdq2q", "movq2dq"):
+    if "number :=" in text:
         return dict(op="UNSUPPORTED", sub=1)
+    if family == "mmxMove":
+        if name == "movFromInt":
+            return dict(op="FROM_GPR", size=size, a=RM)
+        if name == "movToInt":
+            return dict(op="TO_GPR", size=size, a=RM)
+        if name == "movq":
+            # MOVQ mm/m64, mm stores.
+            return dict(op="MOVQ", x=text.index("MREG") > min(text.find(it) for it in ("MRM", "MEM") if it in text))
+        if name in ("movq2dq", "movdq2q", "movntq", "maskmovq"):
+            return dict(op=name.upper())
+        if name == "pinsrw":
+            return dict(op="INSERT", size=1, b=RM)
+        if name == "pextrw":
+            return dict(op="EXTRACT", size=1, a=REG)
+        if name == "pmovmskb":
+            return dict(op="PMOVMSKB")
+    if family == "simdConvert" and name == "fromMmx":
+        return dict(op="FROM_MMX", size=size)
+    if family == "simdConvert" and name == "toMmx":
+        return dict(op="TO_MMX", sub="truncated" in text, size=size)
     if family == "arithmetic":
         if name in ("alu", "withCarry", "cmp"):
             sub = 7 if name == "cmp" else ALU[first(r"(?:AluOp|CarryOp)\.(\w+)", text)]
@@ -344,9 +379,9 @@ def meaning(text, map, opcode):
     raise Unknown
 
 
-def describe(op, sub=0, x=0, size=0, a=0, b=0, imm=0, modrm=0, lock=0):
+def describe(op, sub=0, x=0, size=0, a=0, b=0, imm=0, modrm=0, lock=0, mmx=0):
     return (OPS.index(op) | int(sub) << 8 | int(x) << 16 | size << 24 | a << 28 | b << 32
-            | imm << 36 | modrm << 39 | lock << 40)
+            | imm << 36 | modrm << 39 | lock << 40 | mmx << 41)
 
 
 class Entry:
@@ -381,7 +416,7 @@ class Entry:
     def has_modrm(self, rest):
         if in_opcode(self.map, self.opcode):
             return False
-        if "MEM" in self.text or re.search(r"\bX?RM\b", self.text):
+        if "MEM" in self.text or re.search(r"\b[XM]?RM\b", self.text):
             return True
         if rest <= 0 or "enter" in self.text:
             return False

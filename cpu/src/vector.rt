@@ -1,12 +1,13 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! SSE to SSE4.2, after `X86/Insn/Simd` of Rattle's x86 model.
+//! SSE to SSE4.2, and MMX, after `X86/Insn/Simd` of Rattle's x86 model.
 
 use crate::decode::{Insn, REG};
 use crate::float::{self, Unit};
 use crate::memory::{READ, WRITE, check, peek, poke, read, read_wide, write, write_wide};
 use crate::ops;
+use crate::x87;
 use crate::state::*;
 
 fn lane(x: u128, i: u64, size: u64) -> u64 { (x >> (i.wrapping_mul(bits(size)) as u32)) as u64 & mask(size) }
@@ -613,6 +614,147 @@ fn floating(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
     Ok(true)
 }
 
+/// An MMX register: the low 64 bits of x87's physical register of that number. SDM 1 9.5.
+fn mm(cpu: Cpu, i: u64) -> u64 { cpu.get(X87.wrapping_add((i & 7) << 4)) }
+
+/// Writing one sets the register's exponent and sign to ones.
+fn set_mm(cpu: Cpu, i: u64, x: u64) {
+    let at = X87.wrapping_add((i & 7) << 4);
+    cpu.set(at, x);
+    cpu.set(at.wrapping_add(8), 0xFFFF);
+}
+
+/// What an MMX instruction does to x87 once nothing can fault any more: all registers in use, and the top at 0.
+fn enter_mmx(cpu: Cpu) {
+    cpu.set(X87_TAGS, 0xFF);
+    cpu.set(X87_STATUS, cpu.get(X87_STATUS) & !0x3800);
+}
+
+/// The model resets the top before some steps that may fault, and it stays so if they do.
+fn reset_top(cpu: Cpu) { cpu.set(X87_STATUS, cpu.get(X87_STATUS) & !0x3800); }
+
+fn mmx_source(cpu: Cpu, insn: &Insn) -> Result<u64, Stop> {
+    if insn.direct { Ok(mm(cpu, insn.rm)) } else { read(cpu, insn.address, 3) }
+}
+
+/// The MMX forms, after `X86/Insn/Simd/MmxOperand` and `MmxMove`. Each does what its SSE form does to the low
+/// 64 bits, but for those that take halves or pairs.
+fn mmx(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    let size = insn.size;
+    let how = insn.imm & 0xFF;
+    // CVTPI2PS and CVTPI2PD from memory don't touch x87.
+    let enters = insn.op != ops::FROM_MMX || insn.direct;
+    if enters && x87::pending(cpu) { return Err(X87_ERROR); }
+    let old = mm(cpu, insn.reg);
+    let new = match insn.op {
+        ops::PACKED => packed(insn.sub, old as u128, mmx_source(cpu, insn)? as u128, size) as u64,
+        ops::PAIRWISE => pairwise(insn.sub, (old as u128) | ((mmx_source(cpu, insn)? as u128) << 64), 0, size) as u64,
+        ops::PMADDWD => multiply_add(old as u128, mmx_source(cpu, insn)? as u128, false) as u64,
+        ops::PMADDUBSW => multiply_add(old as u128, mmx_source(cpu, insn)? as u128, true) as u64,
+        ops::PSADBW => sum_of_differences(old as u128, mmx_source(cpu, insn)? as u128) as u64,
+        ops::VSHIFT => {
+            if insn.x != 0 {
+                let x = shift_lanes(insn.sub, mm(cpu, insn.rm) as u128, how, size) as u64;
+                enter_mmx(cpu);
+                set_mm(cpu, insn.rm, x);
+                return Ok(true);
+            }
+            shift_lanes(insn.sub, old as u128, mmx_source(cpu, insn)?, size) as u64
+        }
+        ops::PACK => pack((old as u128) | ((mmx_source(cpu, insn)? as u128) << 64), 0, insn.sub != 0, size) as u64,
+        ops::UNPCK => {
+            let b = mmx_source(cpu, insn)?;
+            if insn.sub != 0 { interleave((old >> 32) as u128, (b >> 32) as u128, false, size) as u64 }
+            else { interleave(old as u128, b as u128, false, size) as u64 }
+        }
+        ops::PSHUFB => {
+            let b = mmx_source(cpu, insn)?;
+            let mut x = 0u64;
+            let mut i = 0u64;
+            while i < 8 {
+                let k = (b >> ((i << 3) as u32)) & 0xFF;
+                if k & 0x80 == 0 { x |= ((old >> (((k & 7) << 3) as u32)) & 0xFF) << ((i << 3) as u32); }
+                i = i.wrapping_add(1);
+            }
+            x
+        }
+        ops::PALIGNR => {
+            let both = ((old as u128) << 64) | mmx_source(cpu, insn)? as u128;
+            if how >= 16 { 0 } else { (both >> ((how << 3) as u32)) as u64 }
+        }
+        ops::PSHUF => shuffle(mmx_source(cpu, insn)? as u128, how, 1, 0) as u64,
+        ops::FROM_GPR => if insn.direct { cpu.part(insn.rm, size, true) } else { read(cpu, insn.address, size)? },
+        ops::INSERT => {
+            let x = if insn.direct { cpu.reg(insn.rm) } else { read(cpu, insn.address, 1)? };
+            with_lane(old as u128, how & 3, 1, x) as u64
+        }
+        ops::MOVQ => {
+            if insn.x != 0 { enter_mmx(cpu); set_mm(cpu, insn.rm, old); return Ok(true); }
+            mm(cpu, insn.rm)
+        }
+        ops::MOVDQ2Q => lane(cpu.vector(insn.rm), 0, 3),
+        ops::TO_MMX => {
+            let double = size == 3;
+            let b = if insn.direct { cpu.vector(insn.rm) } else if double { read_wide(cpu, insn.address, true)? }
+                else { read(cpu, insn.address, 3)? as u128 };
+            // A SIMD exception leaves x87 as MMX has it.
+            enter_mmx(cpu);
+            let mut unit = Unit::new(cpu);
+            let mode = if insn.sub != 0 { float::TOWARD_ZERO } else { unit.mode() };
+            let low = unit.to_integer(lane(b, 0, size), double, 2, mode) & 0xFFFFFFFF;
+            let high = unit.to_integer(lane(b, 1, size), double, 2, mode) & 0xFFFFFFFF;
+            unit.settle()?;
+            low | (high << 32)
+        }
+        ops::FROM_MMX => {
+            let b = mmx_source(cpu, insn)? as u128;
+            let double = size == 3;
+            let mut unit = Unit::new(cpu);
+            let mut x = cpu.vector(insn.reg);
+            let mut i = 0u64;
+            while i < 2 {
+                x = with_lane(x, i, size, unit.from_integer(signed(lane(b, i, 2), 2), double));
+                i = i.wrapping_add(1);
+            }
+            if enters { enter_mmx(cpu); }
+            unit.settle()?;
+            cpu.set_vector(insn.reg, x);
+            return Ok(true);
+        }
+        ops::TO_GPR => {
+            let x = old & mask(size);
+            if insn.direct { cpu.set_part(insn.rm, size, true, x); } else { reset_top(cpu); write(cpu, insn.address, size, x)?; }
+            enter_mmx(cpu);
+            return Ok(true);
+        }
+        ops::EXTRACT => { cpu.set_reg(insn.reg, lane(mm(cpu, insn.rm) as u128, how & 3, 1)); enter_mmx(cpu); return Ok(true); }
+        ops::PMOVMSKB => { cpu.set_reg(insn.reg, signs(mm(cpu, insn.rm) as u128, 0)); enter_mmx(cpu); return Ok(true); }
+        ops::MOVQ2DQ => { cpu.set_vector(insn.reg, mm(cpu, insn.rm) as u128); enter_mmx(cpu); return Ok(true); }
+        ops::MOVNTQ => { reset_top(cpu); write(cpu, insn.address, 3, old)?; enter_mmx(cpu); return Ok(true); }
+        ops::MASKMOVQ => {
+            let at = (cpu.reg(RDI) & if insn.narrow { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF }).wrapping_add(insn.segment);
+            let chosen = signs(mm(cpu, insn.rm) as u128, 0);
+            enter_mmx(cpu);
+            let mut i = 0u64;
+            while i < 8 {
+                if (chosen >> (i as u32)) & 1 != 0 { check(cpu, at.wrapping_add(i), 1, WRITE)?; }
+                i = i.wrapping_add(1);
+            }
+            i = 0;
+            while i < 8 {
+                if (chosen >> (i as u32)) & 1 != 0 { poke(at.wrapping_add(i), 0, (old >> ((i << 3) as u32)) & 0xFF); }
+                i = i.wrapping_add(1);
+            }
+            enter_mmx(cpu);
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    };
+    enter_mmx(cpu);
+    set_mm(cpu, insn.reg, new);
+    Ok(true)
+}
+
 /// The instructions that save and load the state of SSE and x87.
 fn states(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
     match insn.op {
@@ -692,6 +834,13 @@ pub fn restore(cpu: Cpu, at: u64) {
 
 /// Runs an instruction of this file. False means it is in none of it.
 pub fn execute(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    if insn.mmx { return mmx(cpu, insn); }
+    if insn.op == ops::EMMS {
+        if x87::pending(cpu) { return Err(X87_ERROR); }
+        enter_mmx(cpu);
+        cpu.set(X87_TAGS, 0);
+        return Ok(true);
+    }
     if integer(cpu, insn)? { return Ok(true); }
     if floating(cpu, insn)? { return Ok(true); }
     states(cpu, insn)

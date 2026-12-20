@@ -14,7 +14,7 @@ import tables
 
 GIVEN = 0x800003800
 # What only the dispatcher can finish, or what the interpreter lacks. FXSAVE needs more memory.
-ELSEWHERE = {"UNSUPPORTED", "SYSCALL", "INT", "INT1", "INT3", "EMMS", "CPUID", "RDTSC", "SEG_LOAD", "SEG_STORE",
+ELSEWHERE = {"UNSUPPORTED", "SYSCALL", "INT", "INT1", "INT3", "CPUID", "RDTSC", "SEG_LOAD", "SEG_STORE",
              "FXSAVE", "FXRSTOR"}
 FLOATS = [0, 1, 2, 0x007FFFFF, 0x00800000, 0x00800001, 0x3F800000, 0x7F7FFFFF, 0x7F800000, 0x7F800001, 0x7FC00000,
           0x7FFFFFFF, 0x4B000000, 0x4F000000, 0x5F000000, 0x3F000000, 0x3EFFFFFF, 0x33800000, 0x40490FDB]
@@ -117,6 +117,8 @@ def main():
             form = r.choice(rows)
             digit, register, w, fields = form.digit, form.register, form.w, form.fields
             op = fields["op"]
+            if fields.get("mmx"):
+                op = "MMX_" + op
             if op in ELSEWHERE or len(sys.argv) > 4 and not op.startswith(sys.argv[4]):
                 continue
             floating = op.startswith("F") or op.startswith("INT_TO")
@@ -153,9 +155,9 @@ def main():
                 if not ((digit | (extra & 4) << 1) == number and op == "BIT"):
                     regs[number] = (target - bias - offset) % 2**64
                 tail = [(0x80 if wide else 0x40) | digit << 3 | rm] + list((offset % 2**32).to_bytes(4, "little")[:4 if wide else 1])
-            if op in ("STRING", "MASKMOVDQU"):
+            if op in ("STRING", "MASKMOVDQU", "MMX_MASKMOVQ"):
                 regs[6] = GIVEN + r.randrange(0, 48) - bias
-                regs[7] = GIVEN + r.randrange(0, 48) - (bias if op == "MASKMOVDQU" else 0)
+                regs[7] = GIVEN + r.randrange(0, 48) - (bias if op in ("MASKMOVDQU", "MMX_MASKMOVQ") else 0)
                 if fields.get("x"):
                     regs[1] = r.choice([0, 1, 2, 3, 5, 8])
                 if r.random() < 0.3:
@@ -186,6 +188,8 @@ def main():
             flags = 0x202 | r.getrandbits(12) & 0x8D5 | (r.random() < 0.25) << 10
             control = 0x1F80 if r.random() < 0.5 else r.getrandbits(16) & (0xFFFF if r.random() < 0.3 else 0xE07F) | (0 if r.random() < 0.3 else 0x1F80)
             x87 = [0x37F, 0, 0] + [0] * 8
+            if op.startswith("MMX") or op == "EMMS":
+                x87 = stack(r)
             if op == "X87":
                 x87 = stack(r)
                 if tail:
