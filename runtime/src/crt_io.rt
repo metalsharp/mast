@@ -1,0 +1,1107 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C runtime's files: descriptors, streams, and what `printf` and `scanf` do with them. A stream's record is
+//! the runtime's own, and the program has only an address that stands for it.
+
+use crate::crt::{self, EACCES, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ERANGE, EILSEQ, FILE_MODE, bad, c, from_windows, invalid, page, set_c, set_errno, shared};
+use crate::crt_text::{digit, single};
+use crate::effects::*;
+use crate::file;
+use crate::format;
+use crate::k_base::narrow_in;
+use crate::k_files;
+use crate::object::{self, FILE};
+use crate::own::{Buffer, Wide, copy, give_back, keep, scratch};
+use crate::rtl::{last_error, set_last_error};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const END: u64 = 0xFFFFFFFFFFFFFFFF;
+const TRUNCATE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+// Descriptors: for each a handle and flags.
+const LIMIT: u64 = 2048;
+const OPEN: u64 = 1;
+const APPEND: u64 = 2;
+const TEXT: u64 = 4;
+const UTF16: u64 = 8;
+const UTF8: u64 = 0x10;
+const ENDED: u64 = 0x20;
+
+/// Takes the process's three streams, which may be missing.
+pub fn set_up<S: Sys>(s: &S, r: u64, g: u64) {
+    let table = keep(16 * LIMIT);
+    poke(r + crt::FILES, table);
+    let mut i = 0u64;
+    while i < 3 {
+        let h = s.p(STANDARD + 8 * i);
+        if h != 0 && h != END { poke(table + 16 * i, h); poke(table + 16 * i + 8, OPEN | TEXT); }
+        let f = stream(s, r, g + crt::STANDARD_FILES + 0x40 * i, if h != 0 && h != END { i } else { END }, if i == 0 { READS } else { WRITES });
+        if i == 2 { poke(f + BUFFERING, NONE); }
+        i += 1;
+    }
+}
+fn slot<S: Sys>(s: &S, fd: u64) -> Option<u64> {
+    let i = fd & 0xFFFFFFFF;
+    if i >= LIMIT { return None; }
+    let at = c(s, crt::FILES) + 16 * i;
+    if peek(at + 8) & OPEN == 0 { None } else { Some(at) }
+}
+fn new_fd<S: Sys>(s: &S, handle: u64, flags: u64) -> Option<u64> {
+    let mut i = 0u64;
+    while i < LIMIT {
+        let at = c(s, crt::FILES) + 16 * i;
+        if peek(at + 8) & OPEN == 0 { poke(at, handle); poke(at + 8, flags | OPEN); return Some(i); }
+        i += 1;
+    }
+    None
+}
+/// Bytes of the file as they are. At the end there are none.
+fn raw_read<S: Sys>(s: &S, fd: u64, to: u64, n: u64) -> Option<u64> {
+    let Some(at) = slot(s, fd) else { set_errno(s, EBADF); return None; };
+    let r = match object::get(s, peek(at), FILE) { Ok(o) => file::read(s, o, to, n, None), Err(e) => Err(e) };
+    match r {
+        Ok(n) => Some(n),
+        Err(END_OF_FILE) | Err(PIPE_BROKEN) => Some(0),
+        Err(e) => { set_last_error(s, win32(e)); from_windows(s, win32(e)); if e == ACCESS_DENIED { set_errno(s, EBADF); } None }
+    }
+}
+fn raw_write<S: Sys>(s: &S, fd: u64, from: u64, n: u64) -> Option<u64> {
+    let Some(at) = slot(s, fd) else { set_errno(s, EBADF); return None; };
+    let place = if peek(at + 8) & APPEND != 0 { Some(file::END) } else { None };
+    let mut done = 0u64;
+    while done < n {
+        let r = match object::get(s, peek(at), FILE) { Ok(o) => file::write(s, o, from + done, n - done, place), Err(e) => Err(e) };
+        match r {
+            Ok(0) => break,
+            Ok(m) => done += m,
+            Err(e) => { set_last_error(s, win32(e)); from_windows(s, win32(e)); if e == ACCESS_DENIED { set_errno(s, EBADF); } return None; }
+        }
+    }
+    Some(done)
+}
+fn device<S: Sys>(s: &S, fd: u64) -> bool { match slot(s, fd) { Some(at) => match object::get(s, peek(at), FILE) { Ok(o) => peek(o + file::DEVICE) != 0, Err(_) => false }, None => false } }
+
+/// Opens a path with the flags of `_open`: a descriptor.
+fn open_path<S: Sys>(s: &S, name: Wide, flags: u64, share: u64, mode: u64) -> Result<Option<u64>, Fault> {
+    let access = match flags & 3 { 0 => 0x80000000u64, 1 => 0x40000000, 2 => 0xC0000000, _ => { invalid(s, EINVAL, 0)?; return Ok(None); } };
+    let sharing = match share & 0xFFFFFFFF { 0x10 => 0u64, 0x20 => 1, 0x30 => 2, _ => 3 };
+    let how = if flags & 0x100 != 0 { if flags & 0x400 != 0 { 1 } else if flags & 0x200 != 0 { 2 } else { 4 } } else if flags & 0x200 != 0 { 5 } else { 3 };
+    // A new file without _S_IWRITE is read-only.
+    let mut attributes = if flags & 0x100 != 0 && mode & 0x80 == 0 { 1u64 } else { 0x80 };
+    let mut access = access;
+    if flags & 0x40 != 0 { attributes |= 0x4000000; access |= file::DELETE; }
+    let h = k_files::create_file(s, name, access, sharing | if flags & 0x40 != 0 { 4 } else { 0 }, how, attributes)?;
+    if h == END { from_windows(s, last_error(s)); return Ok(None); }
+    let mut kind = if flags & 0x8000 != 0 { 0 } else if flags & 0x74000 != 0 || peek32(shared(s) + FILE_MODE) == 0x4000 { TEXT } else { 0 };
+    if flags & 0x30000 != 0 { kind |= UTF16; }
+    if flags & 0x40000 != 0 { kind |= UTF8; }
+    if flags & 8 != 0 { kind |= APPEND; }
+    match new_fd(s, h, kind) { Some(fd) => Ok(Some(fd)), None => { object::close(s, h); set_errno(s, EMFILE); Ok(None) } }
+}
+fn opened<S: Sys>(s: &S, name: Wide, flags: u64, share: u64, mode: u64) -> Answer { Ok(match open_path(s, name, flags, share, mode)? { Some(fd) => fd, None => END }) }
+pub fn _open<S: Sys>(s: &S, name: u64, flags: u64, mode: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, END); } let w = narrow_name(s, name)?; opened(s, w, flags, 0x40, mode) }
+pub fn _wopen<S: Sys>(s: &S, name: u64, flags: u64, mode: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, END); } let w = s.wide(name)?; opened(s, w, flags, 0x40, mode) }
+pub fn _sopen<S: Sys>(s: &S, name: u64, flags: u64, share: u64, mode: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, END); } let w = narrow_name(s, name)?; opened(s, w, flags, share, mode) }
+pub fn _wsopen<S: Sys>(s: &S, name: u64, flags: u64, share: u64, mode: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, END); } let w = s.wide(name)?; opened(s, w, flags, share, mode) }
+fn opened_s<S: Sys>(s: &S, to: u64, w: Wide, flags: u64, share: u64, mode: u64) -> Answer { if mode & !0x180 != 0 && flags & 0x100 != 0 { s.w32(to, END)?; return invalid(s, EINVAL, EINVAL); } let fd = opened(s, w, flags, share, mode)?; s.w32(to, fd)?; Ok(if fd == END { peek32(shared(s)) } else { 0 }) }
+pub fn _sopen_s<S: Sys>(s: &S, to: u64, name: u64, flags: u64, share: u64, mode: u64) -> Answer { if to == 0 || name == 0 { return invalid(s, EINVAL, EINVAL); } let w = narrow_name(s, name)?; opened_s(s, to, w, flags, share, mode) }
+pub fn _wsopen_s<S: Sys>(s: &S, to: u64, name: u64, flags: u64, share: u64, mode: u64) -> Answer { if to == 0 || name == 0 { return invalid(s, EINVAL, EINVAL); } let w = s.wide(name)?; opened_s(s, to, w, flags, share, mode) }
+pub fn _creat<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { _open(s, name, 0x302, mode) }
+/// A path in bytes: in UTF-8 if the locale is, and else in the ANSI code page.
+pub fn narrow_name<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> { let n = s.length(at, 1)?; Ok(text::widen(s, crt::text_page(s), s.span(at, n + 1, READ)?, n).0) }
+fn close_fd<S: Sys>(s: &S, at: u64) -> bool {
+    poke(at + 8, 0);
+    let r = object::close(s, peek(at));
+    if r != SUCCESS { from_windows(s, win32(r)); }
+    r == SUCCESS
+}
+pub fn _close<S: Sys>(s: &S, fd: u64) -> Answer { match slot(s, fd) { Some(at) => Ok(if close_fd(s, at) { 0 } else { END }), None => invalid(s, EBADF, END) } }
+/// `_read` takes `\r\n` for `\n` in text mode, and Control-Z for the end.
+pub fn _read<S: Sys>(s: &S, fd: u64, to: u64, n: u64) -> Answer {
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    if n >> 31 != 0 || (to == 0 && n != 0) { return invalid(s, EINVAL, END); }
+    if n == 0 || peek(at + 8) & ENDED != 0 { return Ok(0); }
+    let b = keep(n + 1);
+    let Some(m) = raw_read(s, fd, b, n) else { give_back(b); return Ok(END); };
+    let mut size = m;
+    if peek(at + 8) & TEXT != 0 && peek(at + 8) & (UTF16 | UTF8) == 0 {
+        let (mut i, mut k) = (0u64, 0u64);
+        while i < m {
+            let mut v = peek8(b + i);
+            i += 1;
+            if v == 26 { if !device(s, fd) { poke(at + 8, peek(at + 8) | ENDED); } break; }
+            if v == 13 {
+                // The byte after the last one is read ahead, to see whether it belongs to this.
+                if i == m && raw_read(s, fd, b + m, 1) == Some(1) { if peek8(b + m) == 10 { v = 10; } else { step_back(s, at); } }
+                else if i < m && peek8(b + i) == 10 { v = 10; i += 1; }
+            }
+            poke8(b + k, v);
+            k += 1;
+        }
+        size = k;
+    }
+    let r = s.give(to, b, size);
+    give_back(b);
+    r?;
+    Ok(size)
+}
+fn step_back<S: Sys>(s: &S, at: u64) { match object::get(s, peek(at), FILE) { Ok(o) => if peek(o + file::STATE) & file::SEEKS != 0 { let p = file::position(s, o); file::set_position(s, o, p - 1); }, Err(_) => {} } }
+pub fn _write<S: Sys>(s: &S, fd: u64, from: u64, n: u64) -> Answer {
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    if n >> 31 != 0 || (from == 0 && n != 0) { return invalid(s, EINVAL, END); }
+    if n == 0 { return Ok(0); }
+    let p = s.span(from, n, READ)?;
+    let done = if peek(at + 8) & TEXT != 0 && peek(at + 8) & (UTF16 | UTF8) == 0 {
+        let b = keep(2 * n);
+        let (mut i, mut k) = (0u64, 0u64);
+        while i < n { let v = peek8(p + i); if v == 10 { poke8(b + k, 13); k += 1; } poke8(b + k, v); k += 1; i += 1; }
+        let r = raw_write(s, fd, b, k);
+        give_back(b);
+        r
+    } else { raw_write(s, fd, p, n) };
+    Ok(match done { Some(0) => { set_errno(s, 28); END } Some(_) => n, None => END })
+}
+fn seek_fd<S: Sys>(s: &S, fd: u64, by: u64, from: u64) -> Answer {
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    poke(at + 8, peek(at + 8) & !ENDED);
+    match k_files::seek(s, peek(at), by, from & 0xFFFFFFFF) { Ok(v) => Ok(v), Err(e) => { set_last_error(s, e); from_windows(s, e); Ok(END) } }
+}
+pub fn _lseeki64<S: Sys>(s: &S, fd: u64, by: u64, from: u64) -> Answer { seek_fd(s, fd, by, from) }
+pub fn _lseek<S: Sys>(s: &S, fd: u64, by: u64, from: u64) -> Answer { let v = seek_fd(s, fd, by, from)?; if v != END && v >> 31 != 0 { return bad(s, EINVAL, END); } Ok(v) }
+pub fn _tell<S: Sys>(s: &S, fd: u64) -> Answer { _lseek(s, fd, 0, 1) }
+pub fn _telli64<S: Sys>(s: &S, fd: u64) -> Answer { seek_fd(s, fd, 0, 1) }
+pub fn _eof<S: Sys>(s: &S, fd: u64) -> Answer { let here = seek_fd(s, fd, 0, 1)?; if here == END { return Ok(END); } let end = seek_fd(s, fd, 0, 2)?; seek_fd(s, fd, here, 0)?; Ok(if here >= end { 1 } else { 0 }) }
+pub fn _filelengthi64<S: Sys>(s: &S, fd: u64) -> Answer { let here = seek_fd(s, fd, 0, 1)?; if here == END { return Ok(END); } let end = seek_fd(s, fd, 0, 2)?; seek_fd(s, fd, here, 0)?; Ok(end) }
+pub fn _filelength<S: Sys>(s: &S, fd: u64) -> Answer { _filelengthi64(s, fd) }
+pub fn _chsize_s<S: Sys>(s: &S, fd: u64, size: u64) -> Answer {
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, EBADF); };
+    if negative(size) { return invalid(s, EINVAL, EINVAL); }
+    let here = seek_fd(s, fd, 0, 1)?;
+    if here == END { return Ok(peek32(shared(s))); }
+    seek_fd(s, fd, size, 0)?;
+    let ok = k_files::SetEndOfFile(s, peek(at))?;
+    if ok == 0 { from_windows(s, last_error(s)); }
+    let error = peek32(shared(s));
+    seek_fd(s, fd, here, 0)?;
+    Ok(if ok != 0 { 0 } else { error })
+}
+pub fn _chsize<S: Sys>(s: &S, fd: u64, size: u64) -> Answer { Ok(if _chsize_s(s, fd, size)? == 0 { 0 } else { END }) }
+pub fn _commit<S: Sys>(s: &S, fd: u64) -> Answer { let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); }; if k_files::FlushFileBuffers(s, peek(at))? == 0 { from_windows(s, last_error(s)); return Ok(END); } Ok(0) }
+fn duplicate<S: Sys>(s: &S, at: u64) -> Result<u64, u64> { let o = object::any(s, peek(at))?; match object::open(s, o) { Ok(h) => Ok(h), Err(_) => Err(INVALID_HANDLE) } }
+pub fn _dup<S: Sys>(s: &S, fd: u64) -> Answer {
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    match duplicate(s, at) { Ok(h) => match new_fd(s, h, peek(at + 8)) { Some(n) => Ok(n), None => { object::close(s, h); bad(s, EMFILE, END) } }, Err(e) => { from_windows(s, win32(e)); Ok(END) } }
+}
+pub fn _dup2<S: Sys>(s: &S, fd: u64, to: u64) -> Answer {
+    let to = to & 0xFFFFFFFF;
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    if to >= LIMIT { return invalid(s, EBADF, END); }
+    if to == fd & 0xFFFFFFFF { return Ok(0); }
+    let h = match duplicate(s, at) { Ok(h) => h, Err(e) => { from_windows(s, win32(e)); return Ok(END); } };
+    match slot(s, to) { Some(old) => { close_fd(s, old); } None => {} }
+    let new = c(s, crt::FILES) + 16 * to;
+    poke(new, h);
+    poke(new + 8, peek(at + 8));
+    // The first three are also the process's.
+    if to < 3 { k_files::SetStdHandle(s, 0xFFFFFFF6 - to, h)?; }
+    Ok(0)
+}
+pub fn _isatty<S: Sys>(s: &S, fd: u64) -> Answer { let Some(at) = slot(s, fd) else { return invalid(s, EBADF, 0); }; Ok(if k_files::GetFileType(s, peek(at))? == 2 { 0x40 } else { 0 }) }
+pub fn _get_osfhandle<S: Sys>(s: &S, fd: u64) -> Answer { if fd & 0xFFFFFFFF == 0xFFFFFFFE { return bad(s, EBADF, minus(2)); } match slot(s, fd) { Some(at) => Ok(peek(at)), None => invalid(s, EBADF, END) } }
+pub fn _open_osfhandle<S: Sys>(s: &S, h: u64, flags: u64) -> Answer {
+    match object::get(s, h, FILE) { Ok(_) => {}, Err(e) => { from_windows(s, win32(e)); return Ok(END); } }
+    match new_fd(s, h, (if flags & 8 != 0 { APPEND } else { 0 }) | (if flags & 0x4000 != 0 { TEXT } else { 0 }) | (if flags & 0x30000 != 0 { TEXT | UTF16 } else { 0 }) | if flags & 0x40000 != 0 { TEXT | UTF8 } else { 0 }) { Some(fd) => Ok(fd), None => bad(s, EMFILE, END) }
+}
+pub fn _setmode<S: Sys>(s: &S, fd: u64, mode: u64) -> Answer {
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    let kind = match mode & 0xFFFFFFFF { 0x4000 => TEXT, 0x8000 => 0, 0x10000 | 0x20000 => TEXT | UTF16, 0x40000 => TEXT | UTF8, _ => return invalid(s, EINVAL, END) };
+    let old = peek(at + 8);
+    poke(at + 8, (old & !(TEXT | UTF16 | UTF8)) | kind);
+    Ok(if old & UTF16 != 0 { 0x20000 } else if old & UTF8 != 0 { 0x40000 } else if old & TEXT != 0 { 0x4000 } else { 0x8000 })
+}
+pub fn _locking<S: Sys>(s: &S, fd: u64, _how: u64, _size: u64) -> Answer { match slot(s, fd) { Some(_) => Ok(0), None => invalid(s, EBADF, END) } }
+
+// Streams.
+
+const PLACE: u64 = 0x00; // what the program has
+const FD: u64 = 0x08;
+const STATE: u64 = 0x10;
+const BYTES: u64 = 0x18;
+const ROOM: u64 = 0x20;
+const AT: u64 = 0x28;
+const COUNT: u64 = 0x30;
+const BACK: u64 = 0x38; // up to four units that were put back
+const BACKS: u64 = 0x40;
+const BUFFERING: u64 = 0x48;
+const NEXT: u64 = 0x50;
+const STREAM_SIZE: u64 = 0x60;
+
+const READS: u64 = 1;
+const WRITES: u64 = 2;
+const AT_END: u64 = 4;
+const FAILED: u64 = 8;
+const FILLED: u64 = 0x20; // the buffer has input
+const HELD: u64 = 0x40; // the buffer has output
+const NONE: u64 = 4; // _IONBF
+
+fn stream<S: Sys>(_s: &S, r: u64, place: u64, fd: u64, state: u64) -> u64 {
+    let f = keep(STREAM_SIZE);
+    poke(f + PLACE, place);
+    poke(f + FD, fd);
+    poke(f + STATE, state);
+    poke(f + ROOM, 4096);
+    poke(f + NEXT, peek(r + crt::STREAMS));
+    poke(r + crt::STREAMS, f);
+    f
+}
+fn of<S: Sys>(s: &S, place: u64) -> Option<u64> { let mut f = c(s, crt::STREAMS); while f != 0 && peek(f + PLACE) != place { f = peek(f + NEXT); } if f == 0 { None } else { Some(f) } }
+/// What a wrong stream makes of a call.
+fn no_stream<S: Sys>(s: &S, value: u64) -> Answer { invalid(s, EINVAL, value) }
+fn is(f: u64, bits: u64) -> bool { peek(f + STATE) & bits != 0 }
+fn add(f: u64, bits: u64) { poke(f + STATE, peek(f + STATE) | bits); }
+fn drop(f: u64, bits: u64) { poke(f + STATE, peek(f + STATE) & !bits); }
+fn fd_flags<S: Sys>(s: &S, f: u64) -> u64 { match slot(s, peek(f + FD)) { Some(at) => peek(at + 8), None => 0 } }
+
+fn flush<S: Sys>(s: &S, f: u64) -> bool {
+    if !is(f, HELD) { return true; }
+    drop(f, HELD);
+    let n = peek(f + COUNT);
+    poke(f + COUNT, 0);
+    if n != 0 && raw_write(s, peek(f + FD), peek(f + BYTES), n) != Some(n) { add(f, FAILED); return false; }
+    true
+}
+/// Input that was read ahead and isn't wanted: the file's position goes back to where the program is.
+fn forget<S: Sys>(s: &S, f: u64) {
+    if is(f, FILLED) {
+        let left = peek(f + COUNT) - peek(f + AT);
+        if left != 0 { match slot(s, peek(f + FD)) { Some(at) => { let _ = k_files::seek(s, peek(at), minus(left), 1); } None => {} } }
+    }
+    drop(f, FILLED);
+    poke(f + COUNT, 0);
+    poke(f + AT, 0);
+    poke(f + BACKS, 0);
+}
+fn buffer(f: u64) { if peek(f + BYTES) == 0 { poke(f + BYTES, keep(most(peek(f + ROOM), 2))); } }
+
+/// A byte of the file, or END.
+fn raw_byte<S: Sys>(s: &S, f: u64) -> u64 {
+    if peek(f + AT) >= peek(f + COUNT) {
+        if !is(f, READS) { set_errno(s, EBADF); add(f, FAILED); return END; }
+        if !flush(s, f) { return END; }
+        buffer(f);
+        let n = if peek(f + BUFFERING) == NONE { 1 } else { peek(f + ROOM) };
+        poke(f + AT, 0);
+        poke(f + COUNT, 0);
+        add(f, FILLED);
+        match raw_read(s, peek(f + FD), peek(f + BYTES), n) {
+            Some(0) => { add(f, AT_END); return END; }
+            Some(n) => poke(f + COUNT, n),
+            None => { add(f, FAILED); return END; }
+        }
+    }
+    let at = peek(f + AT);
+    poke(f + AT, at + 1);
+    peek8(peek(f + BYTES) + at)
+}
+/// A byte as the program gets it.
+fn get_byte<S: Sys>(s: &S, f: u64) -> u64 {
+    let n = peek(f + BACKS);
+    if n != 0 { poke(f + BACKS, n - 1); return peek16(f + BACK + 2 * (n - 1)) & 0xFF; }
+    if is(f, AT_END) { return END; }
+    let v = raw_byte(s, f);
+    if v == END || fd_flags(s, f) & TEXT == 0 { return v; }
+    if v == 26 { add(f, AT_END); return END; }
+    if v == 13 {
+        let next = raw_byte(s, f);
+        if next == 10 { return 10; }
+        if next != END { poke(f + AT, peek(f + AT) - 1); } else { drop(f, AT_END); }
+    }
+    v
+}
+fn put_back(f: u64, v: u64) -> bool { let n = peek(f + BACKS); if n == 4 { return false; } poke16(f + BACK + 2 * n, v); poke(f + BACKS, n + 1); drop(f, AT_END); true }
+fn raw_put<S: Sys>(s: &S, f: u64, v: u64) -> bool {
+    if is(f, FILLED) || peek(f + BACKS) != 0 { forget(s, f); }
+    if !is(f, WRITES) { set_errno(s, EBADF); add(f, FAILED); return false; }
+    buffer(f);
+    if peek(f + COUNT) >= peek(f + ROOM) && !flush(s, f) { return false; }
+    add(f, HELD);
+    let n = peek(f + COUNT);
+    poke8(peek(f + BYTES) + n, v);
+    poke(f + COUNT, n + 1);
+    true
+}
+fn put_byte<S: Sys>(s: &S, f: u64, v: u64) -> bool { if v == 10 && fd_flags(s, f) & TEXT != 0 && !raw_put(s, f, 13) { return false; } raw_put(s, f, v) }
+/// What follows each call that writes: a stream without a buffer, or one to the console, keeps nothing.
+fn settle<S: Sys>(s: &S, f: u64) -> bool { if is(f, HELD) && (peek(f + BUFFERING) == NONE || device(s, peek(f + FD))) { flush(s, f) } else { true } }
+/// A unit of wide text, in the encoding of the stream.
+fn put_wide<S: Sys>(s: &S, f: u64, w: Wide, i: u64) -> (u64, bool) {
+    let flags = fd_flags(s, f);
+    let (_, n, _) = text::decode16(w, i);
+    if flags & UTF16 != 0 && !device(s, peek(f + FD)) {
+        let v = w.get(i);
+        if v == 10 && !(raw_put(s, f, 13) && raw_put(s, f, 0)) { return (1, false); }
+        return (1, raw_put(s, f, v & 0xFF) && raw_put(s, f, v >> 8));
+    }
+    let to = if flags & UTF16 != 0 { s.p(OUTPUT_PAGE) } else if flags & UTF8 != 0 { text::UTF8 } else { page(s) };
+    if to == 0 { let v = w.get(i); if v > 255 { set_errno(s, EILSEQ); add(f, FAILED); return (1, false); } return (1, put_byte(s, f, v)); }
+    let (at, size, lost) = text::narrow(s, to, w.from(i).first(n), 63);
+    if lost && flags & (UTF16 | UTF8) == 0 { set_errno(s, EILSEQ); add(f, FAILED); return (n, false); }
+    let mut k = 0u64;
+    while k < size { if !put_byte(s, f, peek8(at + k)) { return (n, false); } k += 1; }
+    (n, true)
+}
+fn put_all_wide<S: Sys>(s: &S, f: u64, w: Wide) -> bool { let mut i = 0u64; while i < w.count { let mark = s.t(crate::own::SCRATCH); let (n, ok) = put_wide(s, f, w, i); s.set_t(crate::own::SCRATCH, mark); if !ok { return false; } i += n; } true }
+fn get_unit<S: Sys>(s: &S, f: u64) -> u64 {
+    let n = peek(f + BACKS);
+    if n != 0 { poke(f + BACKS, n - 1); return peek16(f + BACK + 2 * (n - 1)); }
+    let flags = fd_flags(s, f);
+    if flags & UTF16 != 0 && !device(s, peek(f + FD)) {
+        if is(f, AT_END) { return END; }
+        let (a, b) = (raw_byte(s, f), raw_byte(s, f));
+        if b == END { return END; }
+        let v = a | b << 8;
+        if v == 13 { let (a, b) = (raw_byte(s, f), raw_byte(s, f)); if b != END { if a | b << 8 == 10 { return 10; } poke(f + AT, peek(f + AT) - 2); } }
+        return v;
+    }
+    let from = if flags & (UTF8 | UTF16) != 0 { text::UTF8 } else { page(s) };
+    let v = get_byte(s, f);
+    if v == END || v < 128 || from == 0 { return v; }
+    let one = scratch(s, 8);
+    poke(one, v);
+    if from != text::UTF8 { return text::widen(s, from, one, 1).0.get(0); }
+    let mut size = 1u64;
+    let wanted = if v >= 0xF0 { 4 } else if v >= 0xE0 { 3 } else { 2 };
+    while size < wanted { let more = get_byte(s, f); if more == END { break; } poke8(one + size, more); size += 1; }
+    let w = text::widen(s, from, one, size).0;
+    if w.count > 1 { put_back(f, w.get(1)); }
+    w.get(0)
+}
+
+/// What a mode such as `rb+` asks of `_open`, and the stream's directions.
+fn parse_mode<S: Sys>(s: &S, w: Wide) -> Result<Option<(u64, u64)>, Fault> {
+    let mut i = 0u64;
+    while w.get(i) == 32 { i += 1; }
+    let (mut flags, mut state) = match w.get(i) { 114 => (0u64, READS), 119 => (0x301, WRITES), 97 => (0x109, WRITES), _ => { invalid(s, EINVAL, 0)?; return Ok(None); } };
+    i += 1;
+    while i < w.count {
+        match w.get(i) {
+            43 => { flags = (flags & !3) | 2; state = READS | WRITES; }
+            98 => flags |= 0x8000,
+            116 => flags |= 0x4000,
+            120 => flags |= 0x400,
+            84 => flags |= 0x1000,
+            68 => flags |= 0x40,
+            // `c`, `n`, `N`, `S` and `R` are hints about what Mast does anyway.
+            99 | 110 | 78 | 83 | 82 | 32 => {}
+            44 => {
+                let mut rest = w.from(i + 1);
+                while rest.get(0) == 32 { rest = rest.from(1); }
+                if !rest.starts(b"ccs") { invalid(s, EINVAL, 0)?; return Ok(None); }
+                rest = rest.from(rest.find(61) + 1);
+                while rest.get(0) == 32 { rest = rest.from(1); }
+                if rest.starts(b"UTF-8") { flags |= 0x40000; } else if rest.starts(b"UTF-16LE") || rest.starts(b"UNICODE") { flags |= 0x20000; } else { invalid(s, EINVAL, 0)?; return Ok(None); }
+                break;
+            }
+            _ => { invalid(s, EINVAL, 0)?; return Ok(None); }
+        }
+        i += 1;
+    }
+    Ok(Some((flags, state)))
+}
+fn open_stream<S: Sys>(s: &S, name: Wide, mode: Wide, share: u64, reuse: u64) -> Answer {
+    let Some((flags, state)) = parse_mode(s, mode)? else { return Ok(0); };
+    let Some(fd) = open_path(s, name, flags, share, 0x180)? else { return Ok(0); };
+    if reuse != 0 { poke(reuse + FD, fd); poke(reuse + STATE, state); return Ok(peek(reuse + PLACE)); }
+    let place = crt::guest(s, 0x40);
+    if place == 0 { return bad(s, ENOMEM, 0); }
+    let r = crt::record(s);
+    stream(s, r, place, fd, state);
+    Ok(place)
+}
+pub fn fopen<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { _fsopen(s, name, mode, 0x40) }
+pub fn _wfopen<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { _wfsopen(s, name, mode, 0x40) }
+pub fn _fsopen<S: Sys>(s: &S, name: u64, mode: u64, share: u64) -> Answer { if name == 0 || mode == 0 || s.r8(mode)? == 0 { return invalid(s, EINVAL, 0); } let (a, b) = (narrow_name(s, name)?, narrow_in(s, mode)?); if a.count == 0 { return bad(s, EINVAL, 0); } open_stream(s, a, b, share, 0) }
+pub fn _wfsopen<S: Sys>(s: &S, name: u64, mode: u64, share: u64) -> Answer { if name == 0 || mode == 0 || s.r16(mode)? == 0 { return invalid(s, EINVAL, 0); } let (a, b) = (s.wide(name)?, s.wide(mode)?); if a.count == 0 { return bad(s, EINVAL, 0); } open_stream(s, a, b, share, 0) }
+fn out<S: Sys>(s: &S, to: u64, f: u64) -> Answer { s.w64(to, f)?; Ok(if f == 0 { peek32(shared(s)) } else { 0 }) }
+/// The secure forms open a file for this program alone, unless it is only read.
+pub fn fopen_s<S: Sys>(s: &S, to: u64, name: u64, mode: u64) -> Answer { if to == 0 || name == 0 || mode == 0 { return invalid(s, EINVAL, EINVAL); } let f = _fsopen(s, name, mode, if s.r8(mode)? == 114 { 0x20 } else { 0x10 })?; out(s, to, f) }
+pub fn _wfopen_s<S: Sys>(s: &S, to: u64, name: u64, mode: u64) -> Answer { if to == 0 || name == 0 || mode == 0 { return invalid(s, EINVAL, EINVAL); } let f = _wfsopen(s, name, mode, if s.r16(mode)? == 114 { 0x20 } else { 0x10 })?; out(s, to, f) }
+fn close_stream<S: Sys>(s: &S, f: u64) -> bool {
+    let good = flush(s, f);
+    if is(f, FILLED) { forget(s, f); }
+    let closed = match slot(s, peek(f + FD)) { Some(at) => close_fd(s, at), None => true };
+    if peek(f + BYTES) != 0 { give_back(peek(f + BYTES)); }
+    let (place, next) = (peek(f + PLACE), peek(f + NEXT));
+    crate::own::fill(f, 0, STREAM_SIZE);
+    poke(f + PLACE, place);
+    poke(f + NEXT, next);
+    poke(f + FD, END);
+    poke(f + ROOM, 4096);
+    good && closed
+}
+pub fn fclose<S: Sys>(s: &S, at: u64) -> Answer {
+    let Some(f) = of(s, at) else { return no_stream(s, END); };
+    let good = close_stream(s, f);
+    // The three standard streams keep their places.
+    let first = shared(s) + crt::STANDARD_FILES;
+    if at < first || at >= first + 0xC0 {
+        let mut link = crt::record(s) + crt::STREAMS;
+        while peek(link) != f { link = peek(link) + NEXT; }
+        poke(link, peek(f + NEXT));
+        give_back(f);
+        crt::guest_free(s, at);
+    }
+    Ok(if good { 0 } else { END })
+}
+fn reopen<S: Sys>(s: &S, name: Option<Wide>, mode: Wide, at: u64) -> Answer {
+    let Some(f) = of(s, at) else { return no_stream(s, 0); };
+    match name {
+        Some(w) => { close_stream(s, f); open_stream(s, w, mode, 0x40, f) }
+        // Without a name only the mode changes, as far as it can.
+        None => { flush(s, f); match parse_mode(s, mode)? { Some((flags, _)) => { match slot(s, peek(f + FD)) { Some(p) => poke(p + 8, (peek(p + 8) & !TEXT) | if flags & 0x8000 != 0 { 0 } else { TEXT }), None => {} } Ok(at) } None => Ok(0) } }
+    }
+}
+pub fn freopen<S: Sys>(s: &S, name: u64, mode: u64, at: u64) -> Answer { if mode == 0 { return invalid(s, EINVAL, 0); } let m = narrow_in(s, mode)?; let w = if name == 0 { None } else { Some(narrow_name(s, name)?) }; reopen(s, w, m, at) }
+pub fn _wfreopen<S: Sys>(s: &S, name: u64, mode: u64, at: u64) -> Answer { if mode == 0 { return invalid(s, EINVAL, 0); } let m = s.wide(mode)?; let w = if name == 0 { None } else { Some(s.wide(name)?) }; reopen(s, w, m, at) }
+pub fn freopen_s<S: Sys>(s: &S, to: u64, name: u64, mode: u64, at: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let f = freopen(s, name, mode, at)?; out(s, to, f) }
+pub fn _wfreopen_s<S: Sys>(s: &S, to: u64, name: u64, mode: u64, at: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let f = _wfreopen(s, name, mode, at)?; out(s, to, f) }
+fn with_fd<S: Sys>(s: &S, fd: u64, mode: Wide) -> Answer {
+    if slot(s, fd) == None { return invalid(s, EBADF, 0); }
+    let Some((flags, state)) = parse_mode(s, mode)? else { return Ok(0); };
+    match slot(s, fd) { Some(at) => { if flags & 0x8000 != 0 { poke(at + 8, peek(at + 8) & !TEXT); } if flags & 0x4000 != 0 { poke(at + 8, peek(at + 8) | TEXT); } } None => {} }
+    let place = crt::guest(s, 0x40);
+    if place == 0 { return bad(s, ENOMEM, 0); }
+    let r = crt::record(s);
+    stream(s, r, place, fd & 0xFFFFFFFF, state);
+    Ok(place)
+}
+pub fn _fdopen<S: Sys>(s: &S, fd: u64, mode: u64) -> Answer { if mode == 0 { return invalid(s, EINVAL, 0); } let w = narrow_in(s, mode)?; with_fd(s, fd, w) }
+pub fn _wfdopen<S: Sys>(s: &S, fd: u64, mode: u64) -> Answer { if mode == 0 { return invalid(s, EINVAL, 0); } let w = s.wide(mode)?; with_fd(s, fd, w) }
+pub fn flush_all<S: Sys>(s: &S) -> u64 { let (mut n, mut f) = (0u64, c(s, crt::STREAMS)); while f != 0 { if peek(f + FD) != END { flush(s, f); n += 1; } f = peek(f + NEXT); } n }
+pub fn _flushall<S: Sys>(s: &S) -> Answer { Ok(flush_all(s)) }
+pub fn _fcloseall<S: Sys>(s: &S) -> Answer { let first = shared(s) + crt::STANDARD_FILES; let mut n = 0u64; loop { let mut f = c(s, crt::STREAMS); while f != 0 && peek(f + PLACE) >= first && peek(f + PLACE) < first + 0xC0 { f = peek(f + NEXT); } if f == 0 { return Ok(n); } fclose(s, peek(f + PLACE))?; n += 1; } }
+pub fn fflush<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { flush_all(s); return Ok(0); }
+    let Some(f) = of(s, at) else { return no_stream(s, END); };
+    if is(f, FILLED) { forget(s, f); }
+    Ok(if flush(s, f) { 0 } else { END })
+}
+pub fn __acrt_iob_func<S: Sys>(s: &S, i: u64) -> Answer { Ok(shared(s) + crt::STANDARD_FILES + 0x40 * (i & 3)) }
+pub fn _fileno<S: Sys>(s: &S, at: u64) -> Answer { match of(s, at) { Some(f) => Ok(if peek(f + FD) == END { minus(2) } else { peek(f + FD) }), None => no_stream(s, END) } }
+pub fn setvbuf<S: Sys>(s: &S, at: u64, own: u64, how: u64, size: u64) -> Answer {
+    let Some(f) = of(s, at) else { return no_stream(s, END); };
+    let how = how & 0xFFFFFFFF;
+    if how != 0 && how != 0x40 && how != 4 || (how != 4 && (size < 2 || size > 0x7FFFFFFF)) { return invalid(s, EINVAL, END); }
+    flush(s, f);
+    forget(s, f);
+    if peek(f + BYTES) != 0 { give_back(peek(f + BYTES)); poke(f + BYTES, 0); }
+    poke(f + BUFFERING, how);
+    poke(f + ROOM, if how == 4 { 4096 } else { size });
+    let _ = own;
+    Ok(0)
+}
+pub fn setbuf<S: Sys>(s: &S, at: u64, own: u64) -> Answer { setvbuf(s, at, own, if own == 0 { 4 } else { 0 }, 512) }
+pub fn feof<S: Sys>(s: &S, at: u64) -> Answer { match of(s, at) { Some(f) => Ok(if is(f, AT_END) { 0x10 } else { 0 }), None => no_stream(s, 0) } }
+pub fn ferror<S: Sys>(s: &S, at: u64) -> Answer { match of(s, at) { Some(f) => Ok(if is(f, FAILED) { 0x20 } else { 0 }), None => no_stream(s, 0) } }
+pub fn clearerr<S: Sys>(s: &S, at: u64) -> Answer { match of(s, at) { Some(f) => { drop(f, AT_END | FAILED); match slot(s, peek(f + FD)) { Some(p) => poke(p + 8, peek(p + 8) & !ENDED), None => {} } Ok(0) } None => no_stream(s, EINVAL) } }
+pub fn clearerr_s<S: Sys>(s: &S, at: u64) -> Answer { clearerr(s, at) }
+/// Where the program is: the file's position without what was read ahead and with what wasn't written yet.
+fn place<S: Sys>(s: &S, f: u64) -> Answer {
+    let at = seek_fd(s, peek(f + FD), 0, 1)?;
+    if at == END { return Ok(END); }
+    if is(f, HELD) { if fd_flags(s, f) & APPEND != 0 { flush(s, f); return seek_fd(s, peek(f + FD), 0, 1); } return Ok(at + peek(f + COUNT)); }
+    Ok(at - (peek(f + COUNT) - peek(f + AT)) - least(peek(f + BACKS), at))
+}
+pub fn _ftelli64<S: Sys>(s: &S, at: u64) -> Answer { match of(s, at) { Some(f) => place(s, f), None => no_stream(s, END) } }
+pub fn ftell<S: Sys>(s: &S, at: u64) -> Answer { let v = _ftelli64(s, at)?; if v != END && v >> 31 != 0 { return bad(s, EINVAL, END); } Ok(v) }
+pub fn _fseeki64<S: Sys>(s: &S, at: u64, by: u64, from: u64) -> Answer {
+    let Some(f) = of(s, at) else { return no_stream(s, END); };
+    if from & 0xFFFFFFFF > 2 { return invalid(s, EINVAL, END); }
+    let (by, from) = if from == 1 { let here = place(s, f)?; if here == END { return Ok(END); } let to = here.wrapping_add(by); if negative(to) { return bad(s, EINVAL, END); } (to, 0) } else { (by, from) };
+    if !flush(s, f) { return Ok(END); }
+    forget(s, f);
+    drop(f, AT_END);
+    Ok(if seek_fd(s, peek(f + FD), by, from)? == END { END } else { 0 })
+}
+pub fn fseek<S: Sys>(s: &S, at: u64, by: u64, from: u64) -> Answer { _fseeki64(s, at, by, from) }
+pub fn rewind<S: Sys>(s: &S, at: u64) -> Answer { _fseeki64(s, at, 0, 0)?; clearerr(s, at) }
+pub fn fgetpos<S: Sys>(s: &S, at: u64, to: u64) -> Answer { let v = _ftelli64(s, at)?; if v == END { return Ok(END); } s.w64(to, v)?; Ok(0) }
+pub fn fsetpos<S: Sys>(s: &S, at: u64, from: u64) -> Answer { let v = s.r64(from)?; _fseeki64(s, at, v, 0) }
+
+pub fn fgetc<S: Sys>(s: &S, at: u64) -> Answer { match of(s, at) { Some(f) => Ok(get_byte(s, f)), None => no_stream(s, END) } }
+pub fn getc<S: Sys>(s: &S, at: u64) -> Answer { fgetc(s, at) }
+pub fn getchar<S: Sys>(s: &S) -> Answer { let at = __acrt_iob_func(s, 0)?; fgetc(s, at) }
+pub fn fgetwc<S: Sys>(s: &S, at: u64) -> Answer { match of(s, at) { Some(f) => Ok(get_unit(s, f) & 0xFFFF), None => no_stream(s, 0xFFFF) } }
+pub fn getwc<S: Sys>(s: &S, at: u64) -> Answer { fgetwc(s, at) }
+pub fn getwchar<S: Sys>(s: &S) -> Answer { let at = __acrt_iob_func(s, 0)?; fgetwc(s, at) }
+pub fn ungetc<S: Sys>(s: &S, v: u64, at: u64) -> Answer { let Some(f) = of(s, at) else { return no_stream(s, END); }; if v == END || !is(f, READS) { return Ok(END); } flush(s, f); Ok(if put_back(f, v & 0xFF) { v & 0xFF } else { END }) }
+pub fn ungetwc<S: Sys>(s: &S, v: u64, at: u64) -> Answer { let Some(f) = of(s, at) else { return no_stream(s, 0xFFFF); }; if v == 0xFFFF || !is(f, READS) { return Ok(0xFFFF); } flush(s, f); Ok(if put_back(f, v) { v } else { 0xFFFF }) }
+pub fn fputc<S: Sys>(s: &S, v: u64, at: u64) -> Answer { let Some(f) = of(s, at) else { return no_stream(s, END); }; Ok(if put_byte(s, f, v & 0xFF) && settle(s, f) { v & 0xFF } else { END }) }
+pub fn putc<S: Sys>(s: &S, v: u64, at: u64) -> Answer { fputc(s, v, at) }
+pub fn putchar<S: Sys>(s: &S, v: u64) -> Answer { let at = __acrt_iob_func(s, 1)?; fputc(s, v, at) }
+pub fn fputwc<S: Sys>(s: &S, v: u64, at: u64) -> Answer { let Some(f) = of(s, at) else { return no_stream(s, 0xFFFF); }; let one = scratch(s, 8); poke(one, v & 0xFFFF); Ok(if put_wide(s, f, Wide { at: one, count: 1 }, 0).1 && settle(s, f) { v } else { 0xFFFF }) }
+pub fn putwc<S: Sys>(s: &S, v: u64, at: u64) -> Answer { fputwc(s, v, at) }
+pub fn putwchar<S: Sys>(s: &S, v: u64) -> Answer { let at = __acrt_iob_func(s, 1)?; fputwc(s, v, at) }
+pub fn _getw<S: Sys>(s: &S, at: u64) -> Answer { let Some(f) = of(s, at) else { return no_stream(s, END); }; let mut v = 0u64; for i in 0..4u64 { let b = get_byte(s, f); if b == END { return Ok(END); } v |= b << ((8 * i) as u32); } Ok(v) }
+pub fn _putw<S: Sys>(s: &S, v: u64, at: u64) -> Answer { let Some(f) = of(s, at) else { return no_stream(s, END); }; for i in 0..4u64 { if !put_byte(s, f, (v >> ((8 * i) as u32)) & 0xFF) { return Ok(END); } } Ok(if settle(s, f) { v } else { END }) }
+fn line<S: Sys>(s: &S, to: u64, room: u64, at: u64, unit: u64) -> Answer {
+    if to == 0 || negative(signed32(room)) || room == 0 { return if room == 0 && to != 0 { Ok(0) } else { invalid(s, EINVAL, 0) }; }
+    let Some(f) = of(s, at) else { return no_stream(s, 0); };
+    let mut n = 0u64;
+    while n < room - 1 {
+        let mark = s.t(crate::own::SCRATCH);
+        let v = if unit == 1 { get_byte(s, f) } else { get_unit(s, f) };
+        s.set_t(crate::own::SCRATCH, mark);
+        if v == END { if n == 0 || is(f, FAILED) { return Ok(0); } break; }
+        crate::crt_text::put(s, to + n * unit, unit, v)?;
+        n += 1;
+        if v == 10 { break; }
+    }
+    crate::crt_text::put(s, to + n * unit, unit, 0)?;
+    Ok(to)
+}
+pub fn fgets<S: Sys>(s: &S, to: u64, room: u64, at: u64) -> Answer { line(s, to, room, at, 1) }
+pub fn fgetws<S: Sys>(s: &S, to: u64, room: u64, at: u64) -> Answer { line(s, to, room, at, 2) }
+/// A line of the standard input without its end. A line that doesn't fit is an invalid argument.
+fn input_line<S: Sys>(s: &S, to: u64, room: u64, unit: u64) -> Answer {
+    if to == 0 || room == 0 { return invalid(s, EINVAL, 0); }
+    let at = __acrt_iob_func(s, 0)?;
+    let Some(f) = of(s, at) else { return no_stream(s, 0); };
+    let mut n = 0u64;
+    let mut over = false;
+    loop {
+        let v = if unit == 1 { get_byte(s, f) } else { get_unit(s, f) };
+        if v == END { if n == 0 { return Ok(0); } break; }
+        if v == 10 { break; }
+        if n + 1 >= room { over = true; } else { crate::crt_text::put(s, to + n * unit, unit, v)?; n += 1; }
+    }
+    if over { crate::crt_text::put(s, to, unit, 0)?; return invalid(s, ERANGE, 0); }
+    crate::crt_text::put(s, to + n * unit, unit, 0)?;
+    Ok(to)
+}
+pub fn gets<S: Sys>(s: &S, to: u64) -> Answer { input_line(s, to, END, 1) }
+pub fn gets_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer { input_line(s, to, room, 1) }
+pub fn _getws_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer { input_line(s, to, room, 2) }
+fn put_bytes<S: Sys>(s: &S, f: u64, at: u64, n: u64) -> bool { let mut i = 0u64; while i < n { if !put_byte(s, f, peek8(at + i)) { return false; } i += 1; } true }
+pub fn fputs<S: Sys>(s: &S, from: u64, at: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, END); } let Some(f) = of(s, at) else { return no_stream(s, END); }; let n = s.length(from, 1)?; let p = s.span(from, n + 1, READ)?; Ok(if put_bytes(s, f, p, n) && settle(s, f) { 0 } else { END }) }
+pub fn fputws<S: Sys>(s: &S, from: u64, at: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, 0xFFFFFFFF); } let Some(f) = of(s, at) else { return no_stream(s, END); }; let w = s.wide(from)?; Ok(if put_all_wide(s, f, w) && settle(s, f) { 0 } else { END }) }
+pub fn puts<S: Sys>(s: &S, from: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, END); } let at = __acrt_iob_func(s, 1)?; let Some(f) = of(s, at) else { return no_stream(s, END); }; let n = s.length(from, 1)?; let p = s.span(from, n + 1, READ)?; Ok(if put_bytes(s, f, p, n) && put_byte(s, f, 10) && settle(s, f) { 0 } else { END }) }
+pub fn _putws<S: Sys>(s: &S, from: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, END); } let at = __acrt_iob_func(s, 1)?; if fputws(s, from, at)? != 0 { return Ok(END); } Ok(if fputwc(s, 10, at)? == 0xFFFF { END } else { 0 }) }
+pub fn fread<S: Sys>(s: &S, to: u64, size: u64, count: u64, at: u64) -> Answer { fread_s(s, to, TRUNCATE, size, count, at) }
+pub fn fread_s<S: Sys>(s: &S, to: u64, room: u64, size: u64, count: u64, at: u64) -> Answer {
+    if size == 0 || count == 0 { return Ok(0); }
+    if to == 0 || count > TRUNCATE / size { return invalid(s, EINVAL, 0); }
+    let Some(f) = of(s, at) else { return no_stream(s, 0); };
+    let n = size * count;
+    if n > room { s.clear(to, room)?; return invalid(s, ERANGE, 0); }
+    let mut i = 0u64;
+    if fd_flags(s, f) & TEXT == 0 && peek(f + BACKS) == 0 && !is(f, AT_END) {
+        // Whole buffers don't go through the stream's own.
+        while i < n {
+            let left = peek(f + COUNT).wrapping_sub(peek(f + AT));
+            if is(f, FILLED) && left != 0 {
+                let m = least(left, n - i);
+                s.give(to + i, peek(f + BYTES) + peek(f + AT), m)?;
+                poke(f + AT, peek(f + AT) + m);
+                i += m;
+                continue;
+            }
+            if n - i >= peek(f + ROOM) {
+                if !is(f, READS) { set_errno(s, EBADF); add(f, FAILED); break; }
+                if !flush(s, f) { break; }
+                let m = least(n - i, 0x100000);
+                match raw_read(s, peek(f + FD), s.span(to + i, m, WRITE)?, m) { Some(0) => { add(f, AT_END); break; } Some(m) => i += m, None => { add(f, FAILED); break; } }
+                continue;
+            }
+            let v = raw_byte(s, f);
+            if v == END { break; }
+            s.w8(to + i, v)?;
+            i += 1;
+        }
+        return Ok(i / size);
+    }
+    while i < n { let v = get_byte(s, f); if v == END { break; } s.w8(to + i, v)?; i += 1; }
+    Ok(i / size)
+}
+pub fn fwrite<S: Sys>(s: &S, from: u64, size: u64, count: u64, at: u64) -> Answer {
+    if size == 0 || count == 0 { return Ok(0); }
+    if from == 0 || count > TRUNCATE / size { return invalid(s, EINVAL, 0); }
+    let Some(f) = of(s, at) else { return no_stream(s, 0); };
+    let n = size * count;
+    let p = s.span(from, n, READ)?;
+    if fd_flags(s, f) & TEXT == 0 && n >= peek(f + ROOM) && is(f, WRITES) {
+        if is(f, FILLED) || peek(f + BACKS) != 0 { forget(s, f); }
+        if !flush(s, f) { return Ok(0); }
+        return match raw_write(s, peek(f + FD), p, n) { Some(m) => Ok(m / size), None => { add(f, FAILED); Ok(0) } };
+    }
+    let mut i = 0u64;
+    while i < n { if !put_byte(s, f, peek8(p + i)) { return Ok(i / size); } i += 1; }
+    Ok(if settle(s, f) { count } else { 0 })
+}
+/// For `perror`.
+pub fn put_error<S: Sys>(s: &S, at: u64, n: u64) { match of(s, shared(s) + crt::STANDARD_FILES + 0x80) { Some(f) => { put_bytes(s, f, at, n); settle(s, f); } None => {} } }
+pub fn _lock_file<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(0) }
+pub fn _unlock_file<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(0) }
+pub fn _setmaxstdio<S: Sys>(s: &S, n: u64) -> Answer { let n = n & 0xFFFFFFFF; if n < 3 || n > 8192 { return invalid(s, EINVAL, END); } Ok(n) }
+pub fn _getmaxstdio<S: Sys>(_s: &S) -> Answer { Ok(512) }
+pub fn _fgetchar<S: Sys>(s: &S) -> Answer { getchar(s) }
+pub fn _fputchar<S: Sys>(s: &S, v: u64) -> Answer { putchar(s, v) }
+
+// printf. Options: 1 and 2 are about what doesn't fit, and 4 says that wide formats follow Microsoft's old rule.
+
+/// The text that a format and its arguments make, in 16-bit units, which are bytes for the narrow functions.
+fn formatted<S: Sys>(s: &S, options: u64, f: u64, list: u64, unit: u64) -> Result<Option<Wide>, Fault> {
+    if f == 0 { invalid(s, EINVAL, 0)?; return Ok(None); }
+    let w = if unit == 2 { s.wide(f)? } else { bytes_wide(s, f)? };
+    let flags = if unit == 1 { format::NARROW_STRINGS } else if options & 4 != 0 { 0 } else { format::STANDARD };
+    let r = format::print(s, w, list, flags, page(s))?;
+    if r == None { invalid(s, EINVAL, 0)?; }
+    Ok(r)
+}
+/// Bytes up to the zero, each a unit.
+fn bytes_wide<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> {
+    let n = s.length(at, 1)?;
+    let p = s.span(at, n + 1, READ)?;
+    let to = scratch(s, 2 * n + 2);
+    let mut i = 0u64;
+    while i <= n { poke16(to + 2 * i, peek8(p + i)); i += 1; }
+    Ok(Wide { at: to, count: n })
+}
+fn print_to<S: Sys>(s: &S, options: u64, at: u64, f: u64, list: u64, unit: u64) -> Answer {
+    let Some(stream) = of(s, at) else { return no_stream(s, END); };
+    let Some(w) = formatted(s, options, f, list, unit)? else { return Ok(END); };
+    let good = if unit == 2 { put_all_wide(s, stream, w) } else { let mut i = 0u64; while i < w.count && put_byte(s, stream, w.get(i)) { i += 1; } i == w.count };
+    Ok(if good && settle(s, stream) { w.count } else { END })
+}
+fn give_units<S: Sys>(s: &S, to: u64, w: Wide, n: u64, unit: u64) -> Result<(), Fault> {
+    if n == 0 { return Ok(()); }
+    if unit == 2 { return s.give(to, w.at, 2 * n); }
+    let p = s.span(to, n, WRITE)?;
+    let mut i = 0u64;
+    while i < n { poke8(p + i, w.get(i)); i += 1; }
+    Ok(())
+}
+fn print_text<S: Sys>(s: &S, options: u64, to: u64, room: u64, f: u64, list: u64, unit: u64) -> Answer {
+    if to == 0 && room != 0 { return invalid(s, EINVAL, END); }
+    let Some(w) = formatted(s, options, f, list, unit)? else { return Ok(END); };
+    if to == 0 { return Ok(w.count); }
+    if w.count < room { give_units(s, to, w, w.count, unit)?; crate::crt_text::put(s, to + w.count * unit, unit, 0)?; return Ok(w.count); }
+    if room == 0 { return Ok(if options & 2 != 0 { w.count } else { END }); }
+    if options & 2 != 0 { give_units(s, to, w, room - 1, unit)?; crate::crt_text::put(s, to + (room - 1) * unit, unit, 0)?; return Ok(w.count); }
+    give_units(s, to, w, room, unit)?;
+    Ok(if w.count == room { room } else { END })
+}
+fn print_text_s<S: Sys>(s: &S, options: u64, to: u64, room: u64, limit: u64, f: u64, list: u64, unit: u64) -> Answer {
+    if to == 0 && room == 0 && limit == 0 { return Ok(0); }
+    if to == 0 || room == 0 { return invalid(s, EINVAL, END); }
+    let Some(w) = formatted(s, options, f, list, unit)? else { crate::crt_text::put(s, to, unit, 0)?; return Ok(END); };
+    let most_units = if limit < room { limit } else { room - 1 };
+    if w.count > most_units {
+        if limit != TRUNCATE && limit >= room { crate::crt_text::put(s, to, unit, 0)?; return invalid(s, ERANGE, END); }
+        give_units(s, to, w, most_units, unit)?;
+        crate::crt_text::put(s, to + most_units * unit, unit, 0)?;
+        return Ok(END);
+    }
+    give_units(s, to, w, w.count, unit)?;
+    crate::crt_text::put(s, to + w.count * unit, unit, 0)?;
+    Ok(w.count)
+}
+pub fn __stdio_common_vfprintf<S: Sys>(s: &S, o: u64, at: u64, f: u64, _l: u64, list: u64) -> Answer { print_to(s, o, at, f, list, 1) }
+pub fn __stdio_common_vfprintf_s<S: Sys>(s: &S, o: u64, at: u64, f: u64, _l: u64, list: u64) -> Answer { print_to(s, o, at, f, list, 1) }
+pub fn __stdio_common_vfwprintf<S: Sys>(s: &S, o: u64, at: u64, f: u64, _l: u64, list: u64) -> Answer { print_to(s, o, at, f, list, 2) }
+pub fn __stdio_common_vfwprintf_s<S: Sys>(s: &S, o: u64, at: u64, f: u64, _l: u64, list: u64) -> Answer { print_to(s, o, at, f, list, 2) }
+pub fn __stdio_common_vsprintf<S: Sys>(s: &S, o: u64, to: u64, room: u64, f: u64, _l: u64, list: u64) -> Answer { print_text(s, o, to, room, f, list, 1) }
+pub fn __stdio_common_vswprintf<S: Sys>(s: &S, o: u64, to: u64, room: u64, f: u64, _l: u64, list: u64) -> Answer { print_text(s, o, to, room, f, list, 2) }
+pub fn __stdio_common_vsprintf_s<S: Sys>(s: &S, o: u64, to: u64, room: u64, f: u64, _l: u64, list: u64) -> Answer { if to == 0 || room == 0 { return invalid(s, EINVAL, END); } print_text_s(s, o, to, room, room, f, list, 1) }
+pub fn __stdio_common_vswprintf_s<S: Sys>(s: &S, o: u64, to: u64, room: u64, f: u64, _l: u64, list: u64) -> Answer { if to == 0 || room == 0 { return invalid(s, EINVAL, END); } print_text_s(s, o, to, room, room, f, list, 2) }
+pub fn __stdio_common_vsnprintf_s<S: Sys>(s: &S, o: u64, to: u64, room: u64, limit: u64, f: u64, _l: u64, list: u64) -> Answer { print_text_s(s, o, to, room, limit, f, list, 1) }
+pub fn __stdio_common_vsnwprintf_s<S: Sys>(s: &S, o: u64, to: u64, room: u64, limit: u64, f: u64, _l: u64, list: u64) -> Answer { print_text_s(s, o, to, room, limit, f, list, 2) }
+
+// scanf.
+
+/// Where the characters come from: a stream, or text of the guest's.
+struct Source { stream: u64, at: u64, left: u64, unit: u64, taken: u64 }
+fn take<S: Sys>(s: &S, r: &mut Source) -> Answer {
+    let v = if r.stream != 0 { if r.unit == 1 { get_byte(s, r.stream) } else { get_unit(s, r.stream) } } else if r.left == 0 { END } else { let v = crate::crt_text::get(s, r.at, r.unit)?; if v == 0 { END } else { r.at += r.unit; r.left -= 1; v } };
+    if v != END { r.taken += 1; }
+    Ok(v)
+}
+fn untake(r: &mut Source, v: u64) { if v == END { return; } r.taken -= 1; if r.stream != 0 { put_back(r.stream, v); } else { r.at -= r.unit; r.left += 1; } }
+fn blank(v: u64) -> bool { v == 32 || (v >= 9 && v <= 13) }
+fn skip<S: Sys>(s: &S, r: &mut Source) -> Result<bool, Fault> { loop { let v = take(s, r)?; if v == END { return Ok(false); } if !blank(v) { untake(r, v); return Ok(true); } } }
+
+/// Whether a character is in the set that starts at `i` in the format, behind its bracket.
+fn in_set(f: Wide, start: u64, end: u64, v: u64) -> bool {
+    let (mut i, mut found) = (start, false);
+    while i < end {
+        if f.get(i + 1) == 45 && i + 2 < end {
+            let (a, b) = (f.get(i), f.get(i + 2));
+            if (v >= a && v <= b) || (v >= b && v <= a) { found = true; }
+            i += 3;
+        } else { if f.get(i) == v { found = true; } i += 1; }
+    }
+    found
+}
+fn scan<S: Sys>(s: &S, options: u64, mut r: Source, f: u64, list: u64) -> Answer {
+    if f == 0 { return invalid(s, EINVAL, END); }
+    let f = if r.unit == 2 { s.wide(f)? } else { bytes_wide(s, f)? };
+    let (mut i, mut at, mut done) = (0u64, list, 0u64);
+    let nothing = |done: u64| -> Answer { Ok(if done == 0 { END } else { done }) };
+    while i < f.count {
+        let letter = f.get(i);
+        i += 1;
+        if blank(letter) { skip(s, &mut r)?; continue; }
+        if letter != 37 || f.get(i) == 37 {
+            if letter == 37 { i += 1; skip(s, &mut r)?; }
+            let v = take(s, &mut r)?;
+            if v == END { return nothing(done); }
+            if v != letter { untake(&mut r, v); return Ok(done); }
+            continue;
+        }
+        let quiet = f.get(i) == 42;
+        if quiet { i += 1; }
+        let (width, used) = text::number(f.from(i), 10);
+        i += used;
+        let width = if used == 0 { TRUNCATE } else { width };
+        let (mut size, mut long, mut short) = (4u64, false, false);
+        match f.get(i) {
+            104 => { i += 1; short = true; size = 2; if f.get(i) == 104 { i += 1; size = 1; } }
+            108 => { i += 1; long = true; if f.get(i) == 108 { i += 1; size = 8; } }
+            119 => { i += 1; long = true; }
+            76 => { i += 1; long = true; size = 8; }
+            106 | 122 | 116 => { i += 1; size = 8; }
+            73 => { i += 1; size = 8; if f.get(i) == 54 && f.get(i + 1) == 52 { i += 2; } else if f.get(i) == 51 && f.get(i + 1) == 50 { i += 2; size = 4; } }
+            _ => {}
+        }
+        let kind = f.get(i);
+        i += 1;
+        match kind {
+            110 => { if !quiet { let to = s.r64(at)?; at += 8; match size { 1 => s.w8(to, r.taken)?, 2 => s.w16(to, r.taken)?, 8 => s.w64(to, r.taken)?, _ => s.w32(to, r.taken)? } } }
+            100 | 105 | 117 | 111 | 120 | 88 | 112 => {
+                if !skip(s, &mut r)? { return nothing(done); }
+                let mut base = match kind { 105 => 0u64, 111 => 8, 120 | 88 | 112 => 16, _ => 10 };
+                let (mut left, mut value, mut less, mut any) = (width, 0u64, false, false);
+                let mut v = take(s, &mut r)?;
+                if (v == 45 || v == 43) && left > 1 { less = v == 45; left -= 1; v = take(s, &mut r)?; }
+                if v == 48 && left > 0 && (base == 0 || base == 16) {
+                    any = true;
+                    left -= 1;
+                    v = take(s, &mut r)?;
+                    if (v == 120 || v == 88) && left > 0 { base = 16; left -= 1; v = take(s, &mut r)?; } else if base == 0 { base = 8; }
+                }
+                if base == 0 { base = 10; }
+                while left > 0 && v != END && digit(v) < base { value = value.wrapping_mul(base).wrapping_add(digit(v)); any = true; left -= 1; v = take(s, &mut r)?; }
+                untake(&mut r, v);
+                if !any { return Ok(done); }
+                if quiet { continue; }
+                if less { value = minus(value); }
+                let to = s.r64(at)?;
+                at += 8;
+                match if kind == 112 { 8 } else { size } { 1 => s.w8(to, value)?, 2 => s.w16(to, value)?, 8 => s.w64(to, value)?, _ => s.w32(to, value)? }
+                done += 1;
+            }
+            101 | 69 | 102 | 70 | 103 | 71 | 97 | 65 => {
+                if !skip(s, &mut r)? { return nothing(done); }
+                let mut b = Buffer::new(s);
+                let mut left = width;
+                let (mut dot, mut power, mut hex, mut digits) = (false, false, false, false);
+                loop {
+                    let v = if left == 0 { END } else { take(s, &mut r)? };
+                    if v == END { break; }
+                    let last = if b.size == 0 { 0 } else { peek8(b.at + b.size - 1) };
+                    let first = peek8(b.at) != 45 && peek8(b.at) != 43;
+                    let start = b.size == 0 || (b.size == 1 && !first);
+                    let sign = (v == 43 || v == 45) && (b.size == 0 || (power && (last == if hex { 112 } else { 101 })));
+                    let ok = if sign { true }
+                        else if digit(v) < 10 || (hex && !power && digit(v) < 16) { digits = true; true }
+                        else if v == 46 && !dot && !power { dot = true; true }
+                        else if (v == 120 || v == 88) && last == 48 && b.size <= 2 && !hex && !dot { hex = true; digits = false; true }
+                        else if !power && digits && (v == if hex { 112 } else { 101 } || v == if hex { 80 } else { 69 }) { power = true; true }
+                        else {
+                            // `infinity` and `nan`, letter for letter.
+                            let word: &[u8] = b"infinity";
+                            let other: &[u8] = b"nan";
+                            let k = if start { 0 } else { b.size - if first { 0 } else { 1 } };
+                            let low = if v >= 65 && v <= 90 { v + 32 } else { v };
+                            !digits && !dot && ((k < 8 && word[k as usize] as u64 == low && (start || peek8(b.at + b.size - k) == 105)) || (k < 3 && other[k as usize] as u64 == low && (start || peek8(b.at + b.size - k) == 110)))
+                        };
+                    if !ok { untake(&mut r, v); break; }
+                    // The letters are kept small, so that the tests above need one form.
+                    b.byte(if v >= 65 && v <= 90 { v + 32 } else { v });
+                    left -= 1;
+                }
+                let from = b.ended();
+                let (value, stop) = s.parse(from);
+                if stop == from { return Ok(done); }
+                if quiet { continue; }
+                let to = s.r64(at)?;
+                at += 8;
+                if long { s.w64(to, value)?; } else { let v = single(s, value); s.w32(to, v)?; }
+                done += 1;
+            }
+            115 | 83 | 99 | 67 | 91 => {
+                let wide_function = r.unit == 2;
+                let wide = if long { true } else if short { false } else if kind == 83 || kind == 67 { !wide_function || options & 2 == 0 } else { wide_function && options & 2 != 0 };
+                let single_chars = kind == 99 || kind == 67;
+                let (start, mut end, mut not) = (i, i, false);
+                if kind == 91 {
+                    if f.get(end) == 94 { not = true; end += 1; }
+                    // A bracket right at the start is a member.
+                    if f.get(end) == 93 { end += 1; }
+                    while end < f.count && f.get(end) != 93 { end += 1; }
+                    if end >= f.count { return Ok(done); }
+                    i = end + 1;
+                }
+                if !single_chars && kind != 91 { if !skip(s, &mut r)? { return nothing(done); } }
+                let count = if single_chars && width == TRUNCATE { 1 } else { width };
+                let mut b = Buffer::new(s);
+                let mut ended = false;
+                while b.size / 2 < count {
+                    let v = take(s, &mut r)?;
+                    if v == END { ended = true; break; }
+                    let ok = if single_chars { true } else if kind == 91 { in_set(f, start + if not { 1 } else { 0 }, end, v) != not } else { !blank(v) };
+                    if !ok { untake(&mut r, v); break; }
+                    b.unit(v);
+                }
+                let w = b.done();
+                if w.count == 0 { return if ended { nothing(done) } else { Ok(done) }; }
+                if quiet { continue; }
+                let to = s.r64(at)?;
+                at += 8;
+                let room = if options & 1 != 0 { let n = s.r32(at)?; at += 8; n } else { TRUNCATE };
+                // The characters in the form that the program wants them in.
+                let (from, n, unit) = if wide == wide_function {
+                    if wide { (w.at, w.count, 2) } else { let p = scratch(s, w.count + 1); let mut k = 0u64; while k < w.count { poke8(p + k, w.get(k)); k += 1; } (p, w.count, 1) }
+                } else if wide {
+                    let p = scratch(s, w.count + 1);
+                    let mut k = 0u64;
+                    while k < w.count { poke8(p + k, w.get(k)); k += 1; }
+                    let w = if page(s) == 0 { w } else { text::widen(s, page(s), p, w.count).0 };
+                    (w.at, w.count, 2)
+                } else { let (p, n, _) = text::narrow(s, crt::text_page(s), w, 63); (p, n, 1) };
+                if n + if single_chars { 0 } else { 1 } > room { if room != 0 { crate::crt_text::put(s, to, unit, 0)?; } set_errno(s, ENOMEM); return Ok(done); }
+                s.give(to, from, n * unit)?;
+                if !single_chars { crate::crt_text::put(s, to + n * unit, unit, 0)?; }
+                done += 1;
+            }
+            _ => return invalid(s, EINVAL, if done == 0 { END } else { done }),
+        }
+    }
+    Ok(done)
+}
+fn scan_stream<S: Sys>(s: &S, o: u64, at: u64, f: u64, list: u64, unit: u64) -> Answer { let Some(stream) = of(s, at) else { return no_stream(s, END); }; scan(s, o, Source { stream, at: 0, left: 0, unit, taken: 0 }, f, list) }
+pub fn __stdio_common_vfscanf<S: Sys>(s: &S, o: u64, at: u64, f: u64, _l: u64, list: u64) -> Answer { scan_stream(s, o, at, f, list, 1) }
+pub fn __stdio_common_vfwscanf<S: Sys>(s: &S, o: u64, at: u64, f: u64, _l: u64, list: u64) -> Answer { scan_stream(s, o, at, f, list, 2) }
+pub fn __stdio_common_vsscanf<S: Sys>(s: &S, o: u64, at: u64, count: u64, f: u64, _l: u64, list: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, END); } scan(s, o, Source { stream: 0, at, left: count, unit: 1, taken: 0 }, f, list) }
+pub fn __stdio_common_vswscanf<S: Sys>(s: &S, o: u64, at: u64, count: u64, f: u64, _l: u64, list: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, END); } scan(s, o, Source { stream: 0, at, left: count, unit: 2, taken: 0 }, f, list) }
+
+// Files by name.
+
+/// What a function of Windows' said, as C's do.
+fn ended<S: Sys>(s: &S, ok: u64) -> Answer { if ok == 0 { from_windows(s, last_error(s)); Ok(END) } else { Ok(0) } }
+pub fn remove<S: Sys>(s: &S, name: u64) -> Answer { let w = narrow_name(s, name)?; let r = k_files::delete_file(s, w)?; ended(s, r) }
+pub fn _wremove<S: Sys>(s: &S, name: u64) -> Answer { let w = s.wide(name)?; let r = k_files::delete_file(s, w)?; ended(s, r) }
+pub fn _unlink<S: Sys>(s: &S, name: u64) -> Answer { remove(s, name) }
+pub fn _wunlink<S: Sys>(s: &S, name: u64) -> Answer { _wremove(s, name) }
+fn renamed<S: Sys>(s: &S, a: Wide, b: Wide) -> Answer { let r = k_files::moved(s, a, b, 2)?; if r == 0 && last_error(s) == ERROR_ALREADY_EXISTS { return bad(s, EEXIST, END); } ended(s, r) }
+pub fn rename<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let (a, b) = (narrow_name(s, from)?, narrow_name(s, to)?); renamed(s, a, b) }
+pub fn _wrename<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let (a, b) = (s.wide(from)?, s.wide(to)?); renamed(s, a, b) }
+fn access<S: Sys>(s: &S, w: Wide, mode: u64) -> Answer {
+    if mode & 0xFFFFFFF9 != 0 { return invalid(s, EINVAL, EINVAL); }
+    let bits = k_files::get_attributes(s, w)?;
+    if bits == 0xFFFFFFFF { from_windows(s, last_error(s)); return Ok(peek32(shared(s))); }
+    if mode & 2 != 0 && bits & 1 != 0 && bits & 0x10 == 0 { return bad(s, EACCES, EACCES); }
+    Ok(0)
+}
+pub fn _access_s<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, EINVAL); } let w = narrow_name(s, name)?; access(s, w, mode) }
+pub fn _waccess_s<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, EINVAL); } let w = s.wide(name)?; access(s, w, mode) }
+pub fn _access<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { Ok(if _access_s(s, name, mode)? == 0 { 0 } else { END }) }
+pub fn _waccess<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { Ok(if _waccess_s(s, name, mode)? == 0 { 0 } else { END }) }
+fn change_mode<S: Sys>(s: &S, w: Wide, mode: u64) -> Answer { let bits = k_files::get_attributes(s, w)?; if bits == 0xFFFFFFFF { return ended(s, 0); } let r = k_files::set_attributes(s, w, if mode & 0x80 != 0 { bits & !1 } else { bits | 1 })?; ended(s, r) }
+pub fn _chmod<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { let w = narrow_name(s, name)?; change_mode(s, w, mode) }
+pub fn _wchmod<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { let w = s.wide(name)?; change_mode(s, w, mode) }
+pub fn _umask<S: Sys>(_s: &S, _mode: u64) -> Answer { Ok(0) }
+pub fn _umask_s<S: Sys>(s: &S, _mode: u64, old: u64) -> Answer { if old == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(old, 0)?; Ok(0) }
+pub fn _mkdir<S: Sys>(s: &S, name: u64) -> Answer { let w = narrow_name(s, name)?; let r = k_files::create_folder(s, w)?; ended(s, r) }
+pub fn _wmkdir<S: Sys>(s: &S, name: u64) -> Answer { let w = s.wide(name)?; let r = k_files::create_folder(s, w)?; ended(s, r) }
+pub fn _rmdir<S: Sys>(s: &S, name: u64) -> Answer { let w = narrow_name(s, name)?; let r = k_files::remove_folder(s, w)?; ended(s, r) }
+pub fn _wrmdir<S: Sys>(s: &S, name: u64) -> Answer { let w = s.wide(name)?; let r = k_files::remove_folder(s, w)?; ended(s, r) }
+pub fn _chdir<S: Sys>(s: &S, name: u64) -> Answer { let w = narrow_name(s, name)?; let r = k_files::set_current(s, w)?; ended(s, r) }
+pub fn _wchdir<S: Sys>(s: &S, name: u64) -> Answer { let w = s.wide(name)?; let r = k_files::set_current(s, w)?; ended(s, r) }
+/// Text into a buffer of the caller's, or into a new one if it gives none.
+fn give_path<S: Sys>(s: &S, w: Wide, to: u64, room: u64, unit: u64) -> Answer {
+    let (at, n) = if unit == 1 { let (at, n, _) = text::narrow(s, crt::text_page(s), w, 63); (at, n) } else { (w.at, w.count) };
+    if to != 0 && n >= room { return bad(s, ERANGE, 0); }
+    let to = if to != 0 { to } else { crt::malloc(s, most(n + 1, room) * unit)? };
+    if to == 0 { return Ok(0); }
+    s.give(to, at, n * unit)?;
+    crate::crt_text::put(s, to + n * unit, unit, 0)?;
+    Ok(to)
+}
+pub fn _getcwd<S: Sys>(s: &S, to: u64, room: u64) -> Answer { give_path(s, k_files::current(s), to, room & 0xFFFFFFFF, 1) }
+pub fn _wgetcwd<S: Sys>(s: &S, to: u64, room: u64) -> Answer { give_path(s, k_files::current(s), to, room & 0xFFFFFFFF, 2) }
+pub fn _getdrive<S: Sys>(s: &S) -> Answer { Ok(text::upper(k_files::current(s).get(0)) - 64) }
+pub fn _fullpath<S: Sys>(s: &S, to: u64, name: u64, room: u64) -> Answer { let w = if name == 0 || s.r8(name)? == 0 { k_files::current(s) } else { let w = narrow_name(s, name)?; crate::path::full(s, w) }; give_path(s, w, to, if to == 0 { 0 } else { room }, 1) }
+pub fn _wfullpath<S: Sys>(s: &S, to: u64, name: u64, room: u64) -> Answer { let w = if name == 0 || s.r16(name)? == 0 { k_files::current(s) } else { let w = s.wide(name)?; crate::path::full(s, w) }; give_path(s, w, to, if to == 0 { 0 } else { room }, 2) }
+
+/// The parts of a path in order: drive, folders, name, extension. Each is where it starts and how many units.
+fn parts<S: Sys>(s: &S, at: u64, unit: u64) -> Result<[(u64, u64); 4], Fault> {
+    let n = s.length(at, unit)?;
+    let one = |i: u64| -> Answer { crate::crt_text::get(s, at + i * unit, unit) };
+    let drive = if n >= 2 && one(1)? == 58 { 2u64 } else { 0 };
+    let (mut last, mut i) = (drive, drive);
+    while i < n { let v = one(i)?; if v == 92 || v == 47 { last = i + 1; } i += 1; }
+    let (mut dot, mut k) = (n, last);
+    while k < n { if one(k)? == 46 { dot = k; } k += 1; }
+    Ok([(at, drive), (at + drive * unit, last - drive), (at + last * unit, dot - last), (at + dot * unit, n - dot)])
+}
+fn split_path<S: Sys>(s: &S, at: u64, places: [(u64, u64); 4], unit: u64) -> Answer {
+    if at == 0 { return invalid(s, EINVAL, EINVAL); }
+    let parts = parts(s, at, unit)?;
+    let mut i = 0usize;
+    while i < 4 {
+        let ((to, room), (from, n)) = (places[i], parts[i]);
+        if to != 0 {
+            if n >= room { let mut k = 0usize; while k < 4 { if places[k].0 != 0 && places[k].1 != 0 { crate::crt_text::put(s, places[k].0, unit, 0)?; } k += 1; } return invalid(s, ERANGE, ERANGE); }
+            if n != 0 { s.give(to, s.span(from, n * unit, READ)?, n * unit)?; }
+            crate::crt_text::put(s, to + n * unit, unit, 0)?;
+        }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn _splitpath<S: Sys>(s: &S, at: u64, d: u64, f: u64, n: u64, e: u64) -> Answer { split_path(s, at, [(d, 3), (f, 256), (n, 256), (e, 256)], 1) }
+pub fn _wsplitpath<S: Sys>(s: &S, at: u64, d: u64, f: u64, n: u64, e: u64) -> Answer { split_path(s, at, [(d, 3), (f, 256), (n, 256), (e, 256)], 2) }
+pub fn _splitpath_s<S: Sys>(s: &S, at: u64, d: u64, dn: u64, f: u64, fn_: u64, n: u64, nn: u64, e: u64, en: u64) -> Answer { split_path(s, at, [(d, dn), (f, fn_), (n, nn), (e, en)], 1) }
+pub fn _wsplitpath_s<S: Sys>(s: &S, at: u64, d: u64, dn: u64, f: u64, fn_: u64, n: u64, nn: u64, e: u64, en: u64) -> Answer { split_path(s, at, [(d, dn), (f, fn_), (n, nn), (e, en)], 2) }
+fn make_path<S: Sys>(s: &S, to: u64, room: u64, d: u64, f: u64, n: u64, e: u64, unit: u64) -> Answer {
+    if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    let mut b = Buffer::new(s);
+    let take = |b: &mut Buffer<S>, at: u64, limit: u64| -> Result<u64, Fault> { let (mut i, mut last) = (0u64, 0u64); while at != 0 && i < limit { let v = crate::crt_text::get(s, at + i * unit, unit)?; if v == 0 { break; } b.unit(v); last = v; i += 1; } Ok(last) };
+    if take(&mut b, d, 1)? != 0 { b.unit(58); }
+    let last = take(&mut b, f, TRUNCATE)?;
+    if last != 0 && last != 92 && last != 47 { b.unit(92); }
+    take(&mut b, n, TRUNCATE)?;
+    if e != 0 { let first = crate::crt_text::get(s, e, unit)?; if first != 0 && first != 46 { b.unit(46); } take(&mut b, e, TRUNCATE)?; }
+    let w = b.done();
+    if w.count >= room { crate::crt_text::put(s, to, unit, 0)?; return invalid(s, ERANGE, ERANGE); }
+    give_units(s, to, w, w.count, unit)?;
+    crate::crt_text::put(s, to + w.count * unit, unit, 0)?;
+    Ok(0)
+}
+pub fn _makepath<S: Sys>(s: &S, to: u64, d: u64, f: u64, n: u64, e: u64) -> Answer { make_path(s, to, 260, d, f, n, e, 1) }
+pub fn _wmakepath<S: Sys>(s: &S, to: u64, d: u64, f: u64, n: u64, e: u64) -> Answer { make_path(s, to, 260, d, f, n, e, 2) }
+pub fn _makepath_s<S: Sys>(s: &S, to: u64, room: u64, d: u64, f: u64, n: u64, e: u64) -> Answer { make_path(s, to, room, d, f, n, e, 1) }
+pub fn _wmakepath_s<S: Sys>(s: &S, to: u64, room: u64, d: u64, f: u64, n: u64, e: u64) -> Answer { make_path(s, to, room, d, f, n, e, 2) }
+
+/// A name in the temporary folder that nothing has.
+fn temporary<S: Sys>(s: &S) -> Wide {
+    let folder = k_files::temporary(s);
+    loop {
+        let mut b = Buffer::new(s);
+        b.wide(folder);
+        b.unit(115);
+        let r = scratch(s, 8);
+        s.random(r, 8);
+        b.hex(peek32(r), 6, true);
+        b.ascii(b".tmp");
+        let w = b.done();
+        match k_files::found(s, w) { Ok(_) => {}, Err(_) => return w }
+    }
+}
+pub fn tmpnam<S: Sys>(s: &S, to: u64) -> Answer { let w = temporary(s); let to = if to == 0 { shared(s) + crt::TEMP_NAME } else { to }; give_path(s, w, to, 260, 1) }
+pub fn tmpnam_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let w = temporary(s); if give_path(s, w, to, room, 1)? == 0 { s.w8(to, 0)?; return invalid(s, ERANGE, ERANGE); } Ok(0) }
+pub fn _wtmpnam<S: Sys>(s: &S, to: u64) -> Answer { let w = temporary(s); let to = if to == 0 { shared(s) + crt::TEMP_NAME } else { to }; give_path(s, w, to, 260, 2) }
+pub fn tmpfile<S: Sys>(s: &S) -> Answer { let w = temporary(s); open_stream(s, w, crate::own::ascii(s, b"w+bD"), 0x40, 0) }
+pub fn tmpfile_s<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let f = tmpfile(s)?; out(s, to, f) }
+
+// What a file is. `form` says how big the size and the times are: 0 for 64 and 64 bits, 1 for 32 and 64, 2 for 32
+// and 32.
+
+fn seconds(time: u64) -> u64 { crate::nt::unix(time) }
+fn give_stat<S: Sys>(s: &S, to: u64, form: u64, bits: u64, stat: &Stat, run: bool, drive: u64) -> Answer {
+    let size = match form { 0 => 56u64, 1 => 48, _ => 36 };
+    if form != 0 && stat.size >> 31 != 0 && stat.kind != FOLDER { s.clear(to, size)?; return bad(s, 132, END); }
+    let p = s.span(to, size, WRITE)?;
+    crate::own::fill(p, 0, size);
+    poke32(p, drive);
+    let folder = stat.kind == FOLDER;
+    let read = 0x124u64;
+    let mode = read | (if bits & 1 == 0 || folder { 0x92 } else { 0 }) | (if folder || run { 0x49 } else { 0 }) | if folder { 0x4000 } else if stat.kind == PLAIN { 0x8000 } else if stat.kind == 2 { 0x2000 } else { 0x1000 };
+    poke16(p + 6, mode);
+    poke16(p + 8, if folder { 1 } else { stat.links });
+    poke32(p + 16, drive);
+    let length = if folder || stat.kind != PLAIN { 0 } else { stat.size };
+    if form == 0 { poke(p + 24, length); } else { poke32(p + 20, length); }
+    let times = [seconds(stat.accessed), seconds(stat.written), seconds(stat.created)];
+    for i in 0..3u64 { let v = times[i as usize]; match form { 0 => poke(p + 32 + 8 * i, v), 1 => poke(p + 24 + 8 * i, v), _ => poke32(p + 24 + 4 * i, v) } }
+    Ok(0)
+}
+fn stat_name<S: Sys>(s: &S, w: Wide, to: u64, form: u64) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, END); }
+    let star = w.find(42) < w.count || w.find(63) < w.count;
+    match if star || w.count == 0 { Err(OBJECT_NAME_NOT_FOUND) } else { k_files::found(s, w) } {
+        Ok(f) => {
+            let end = w.from(w.after_last(46));
+            let run = end.is(b"exe") || end.is(b"bat") || end.is(b"cmd") || end.is(b"com");
+            let full = crate::path::full(s, w);
+            let bits = file::attributes(s, f.root, &f.stat);
+            give_stat(s, to, form, bits, &f.stat, run, if full.get(1) == 58 { text::upper(full.get(0)) - 65 } else { 0 })
+        }
+        Err(e) => { set_last_error(s, win32(e)); from_windows(s, win32(e)); set_errno(s, 2); Ok(END) }
+    }
+}
+fn stat_fd<S: Sys>(s: &S, fd: u64, to: u64, form: u64) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, END); }
+    let Some(at) = slot(s, fd) else { return invalid(s, EBADF, END); };
+    match k_files::stat_of(s, peek(at)) {
+        Ok((o, stat)) => { let bits = if stat.kind == PLAIN { file::attributes(s, peek(o + file::ROOT), &stat) } else { 0 }; give_stat(s, to, form, bits, &stat, false, fd & 0xFFFFFFFF) }
+        Err(_) => { let stat = Stat { kind: 2, size: 0, allocated: 0, created: 0x19DB1DED53E8000, accessed: 0x19DB1DED53E8000, written: 0x19DB1DED53E8000, changed: 0, id: 0, volume: 0, links: 1, flags: 0, writable: true }; give_stat(s, to, form, 0, &stat, false, fd & 0xFFFFFFFF) }
+    }
+}
+pub fn _stat64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = narrow_name(s, name)?; stat_name(s, w, to, 0) }
+pub fn _stat64i32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = narrow_name(s, name)?; stat_name(s, w, to, 1) }
+pub fn _stat32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = narrow_name(s, name)?; stat_name(s, w, to, 2) }
+pub fn _wstat64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = s.wide(name)?; stat_name(s, w, to, 0) }
+pub fn _wstat64i32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = s.wide(name)?; stat_name(s, w, to, 1) }
+pub fn _wstat32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = s.wide(name)?; stat_name(s, w, to, 2) }
+pub fn _fstat64<S: Sys>(s: &S, fd: u64, to: u64) -> Answer { stat_fd(s, fd, to, 0) }
+pub fn _fstat64i32<S: Sys>(s: &S, fd: u64, to: u64) -> Answer { stat_fd(s, fd, to, 1) }
+pub fn _fstat32<S: Sys>(s: &S, fd: u64, to: u64) -> Answer { stat_fd(s, fd, to, 2) }
+
+// Searches. Windows' own does them, into a block that is kept.
+
+fn give_found<S: Sys>(s: &S, from: u64, to: u64, form: u64, narrow: bool) -> Answer {
+    let d = s.span(from, 592, READ)?;
+    let bits = peek32(d) & 0x37;
+    s.w32(to, if bits == 0x80 { 0 } else { bits })?;
+    for i in 0..3u64 { let t = seconds(peek(d + 4 + 8 * i)); if form == 2 { s.w32(to + 4 + 4 * i, t)?; } else { s.w64(to + 8 + 8 * i, t)?; } }
+    let size = peek32(d + 28) << 32 | peek32(d + 32);
+    let name = match form { 0 => { s.w64(to + 32, size)?; 40u64 } 1 => { s.w32(to + 32, size)?; 36 } _ => { s.w32(to + 16, size)?; 20 } };
+    let w = s.wide(from + 44)?;
+    if narrow { let (at, n, _) = text::narrow(s, crt::text_page(s), w, 63); s.give(to + name, at, least(n, 259) + 1)?; } else { s.give_wide(to + name, w)?; }
+    Ok(0)
+}
+fn find_first<S: Sys>(s: &S, w: Wide, to: u64, form: u64, narrow: bool) -> Answer {
+    if c(s, crt::FINDS) == 0 { let at = crt::guest(s, 592); set_c(s, crt::FINDS, at); }
+    let block = c(s, crt::FINDS);
+    let h = k_files::find_first(s, w, block, false)?;
+    if h == END { return crt::last_failed(s, END); }
+    give_found(s, block, to, form, narrow)?;
+    Ok(h)
+}
+fn find_next<S: Sys>(s: &S, h: u64, to: u64, form: u64, narrow: bool) -> Answer { let block = c(s, crt::FINDS); if block == 0 || k_files::find_next(s, h, block, false)? == 0 { return crt::last_failed(s, END); } give_found(s, block, to, form, narrow) }
+pub fn _findfirst64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = narrow_name(s, name)?; find_first(s, w, to, 0, true) }
+pub fn _findfirst64i32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = narrow_name(s, name)?; find_first(s, w, to, 1, true) }
+pub fn _findfirst32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = narrow_name(s, name)?; find_first(s, w, to, 2, true) }
+pub fn _wfindfirst64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = s.wide(name)?; find_first(s, w, to, 0, false) }
+pub fn _wfindfirst64i32<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = s.wide(name)?; find_first(s, w, to, 1, false) }
+pub fn _findnext64<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, 0, true) }
+pub fn _findnext64i32<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, 1, true) }
+pub fn _findnext32<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, 2, true) }
+pub fn _wfindnext64<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, 0, false) }
+pub fn _wfindnext64i32<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, 1, false) }
+pub fn _findclose<S: Sys>(s: &S, h: u64) -> Answer { let r = k_files::FindClose(s, h)?; if r == 0 { return bad(s, EINVAL, END); } Ok(0) }

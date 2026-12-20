@@ -1,0 +1,656 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C runtime: how a program starts and ends, its environment, errors, memory, locale and signals.
+//! What a program may look at is in a block of the guest's, and everything else in a record of the runtime's.
+
+use crate::crt_io;
+use crate::effects::*;
+use crate::heap;
+use crate::k_base;
+use crate::own::{Buffer, Wide, ascii, copy, fill, keep, scratch};
+use crate::process;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+// The runtime's record.
+const SHARED: u64 = 0x00;
+pub const FILES: u64 = 0x08;
+pub const STREAMS: u64 = 0x10;
+/// The code page of the locale, 0 for "C".
+pub const PAGE: u64 = 0x18;
+const INVALID: u64 = 0x28;
+const NEW: u64 = 0x30;
+const NEW_MODE: u64 = 0x38;
+pub const SEED: u64 = 0x40;
+pub const TOKEN: u64 = 0x48; // and for wide text
+const ABORTS: u64 = 0x58;
+const SIGNALS: u64 = 0x60; // up to 23 of them
+const TERMINATE: u64 = 0x120;
+pub const NAMES: u64 = 0x138;
+const APP_TYPE: u64 = 0x140;
+const THREAD_EXIT: u64 = 0x148;
+const ERROR_WAY: u64 = 0x150;
+pub const FINDS: u64 = 0x158;
+
+// The guest's block.
+pub const ERRNO: u64 = 0x00;
+const DOS_ERROR: u64 = 0x04;
+const ARGC: u64 = 0x08;
+const ARGV: u64 = 0x10;
+const WARGV: u64 = 0x18;
+const ENVIRON: u64 = 0x20;
+const WENVIRON: u64 = 0x28;
+const COMMAND: u64 = 0x30;
+const WCOMMAND: u64 = 0x38;
+const COMMIT_MODE: u64 = 0x40;
+pub const FILE_MODE: u64 = 0x44;
+const PROGRAM: u64 = 0x48;
+const WPROGRAM: u64 = 0x50;
+pub const ZONE: u64 = 0x58; // its seconds, whether it has summer time, and the bias then
+pub const ZONE_NAMES: u64 = 0x68;
+const LCONV: u64 = 0x80; // 0x98 bytes
+const AT_EXIT: u64 = 0x120; // a table
+const AT_QUICK_EXIT: u64 = 0x138;
+const NUMBERS: u64 = 0x150; // errno's count, then pointers to the messages
+pub const STANDARD_FILES: u64 = 0x200; // three of 0x40 bytes
+pub const TIME: u64 = 0x300; // a struct tm
+pub const TIME_TEXT: u64 = 0x340; // 32 units
+const MESSAGE: u64 = 0x380; // 128 units
+const NAME: u64 = 0x480; // what setlocale returns, 64 bytes, and wide
+const EMPTY: u64 = 0x580;
+const KINDS: u64 = 0x600; // 384 words for characters from -128 on
+pub const TEMP_NAME: u64 = 0x900; // 260 units
+const SIZE: u64 = 0xC00;
+
+pub const EBADF: u64 = 9;
+pub const ENOMEM: u64 = 12;
+pub const EACCES: u64 = 13;
+pub const EEXIST: u64 = 17;
+pub const EINVAL: u64 = 22;
+pub const EMFILE: u64 = 24;
+pub const ERANGE: u64 = 34;
+pub const EILSEQ: u64 = 42;
+pub const STRUNCATE: u64 = 80;
+
+pub fn record<S: Sys>(s: &S) -> u64 {
+    let r = s.p(CRT);
+    if r != 0 { return r; }
+    let r = keep(0x200);
+    s.set_p(CRT, r);
+    let g = process::guest_keep(s, SIZE);
+    poke(r + SHARED, g);
+    poke(r + SEED, 1);
+    poke(r + ABORTS, 3);
+    poke32(g + FILE_MODE, 0x4000);
+    set_locale(s, 0);
+    crt_io::set_up(s, r, g);
+    r
+}
+pub fn c<S: Sys>(s: &S, field: u64) -> u64 { peek(record(s) + field) }
+pub fn set_c<S: Sys>(s: &S, field: u64, value: u64) { poke(record(s) + field, value); }
+/// The guest's block.
+pub fn shared<S: Sys>(s: &S) -> u64 { c(s, SHARED) }
+pub fn guest<S: Sys>(s: &S, size: u64) -> u64 { process::guest_keep(s, size) }
+pub fn guest_free<S: Sys>(s: &S, at: u64) { if at != 0 { heap::free(s, s.p(HEAP), at); } }
+
+// Errors.
+
+pub fn set_errno<S: Sys>(s: &S, code: u64) { poke32(shared(s) + ERRNO, code); }
+pub fn bad<S: Sys>(s: &S, code: u64, value: u64) -> Answer { set_errno(s, code); Ok(value) }
+/// errno for an error of Windows.
+pub fn from_windows<S: Sys>(s: &S, error: u64) {
+    poke32(shared(s) + DOS_ERROR, error);
+    set_errno(s, match error {
+        2 | 3 | 15 | 18 | 53 | 67 | 123 | 161 | 206 => 2, 4 => 24, 5 | 16 | 19 | 32 | 33 | 65 | 82 | 83 | 108 | 132 | 158 | 167 => 13, 6 | 114 | 130 => 9,
+        7 | 8 | 9 | 1816 => 12, 10 => 7, 11 => 8, 17 => 18, 80 | 183 => 17, 89 | 164 | 215 => 11, 109 => 32, 112 => 28, 128 | 129 => 10, 145 => 41, _ => 22,
+    });
+}
+pub fn last_failed<S: Sys>(s: &S, value: u64) -> Answer { from_windows(s, crate::rtl::last_error(s)); Ok(value) }
+
+/// What functions do with an argument that their page calls invalid: the program's handler decides, and without one
+/// the program ends as `__fastfail` ends one.
+pub fn invalid<S: Sys>(s: &S, code: u64, value: u64) -> Answer {
+    set_errno(s, code);
+    let handler = c(s, INVALID);
+    if handler == 0 {
+        tell(s, b"the program gave the C runtime an invalid argument and has no handler for that");
+        process::leave(s, 0xC0000409);
+    }
+    s.call(handler, &[0, 0, 0, 0, 0])?;
+    set_errno(s, code);
+    Ok(value)
+}
+pub fn _errno<S: Sys>(s: &S) -> Answer { Ok(shared(s) + ERRNO) }
+pub fn __doserrno<S: Sys>(s: &S) -> Answer { Ok(shared(s) + DOS_ERROR) }
+pub fn _get_errno<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(shared(s) + ERRNO))?; Ok(0) }
+pub fn _set_errno<S: Sys>(s: &S, v: u64) -> Answer { set_errno(s, v); Ok(0) }
+pub fn _get_doserrno<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(shared(s) + DOS_ERROR))?; Ok(0) }
+pub fn _set_doserrno<S: Sys>(s: &S, v: u64) -> Answer { poke32(shared(s) + DOS_ERROR, v); Ok(0) }
+fn message(code: u64) -> &'static [u8] {
+    match code {
+        0 => b"No error", 1 => b"Operation not permitted", 2 => b"No such file or directory", 3 => b"No such process", 4 => b"Interrupted function call",
+        5 => b"Input/output error", 6 => b"No such device or address", 7 => b"Arg list too long", 8 => b"Exec format error", 9 => b"Bad file descriptor",
+        10 => b"No child processes", 11 => b"Resource temporarily unavailable", 12 => b"Not enough space", 13 => b"Permission denied", 14 => b"Bad address",
+        16 => b"Resource device", 17 => b"File exists", 18 => b"Improper link", 19 => b"No such device", 20 => b"Not a directory", 21 => b"Is a directory",
+        22 => b"Invalid argument", 23 => b"Too many open files in system", 24 => b"Too many open files", 25 => b"Inappropriate I/O control operation",
+        27 => b"File too large", 28 => b"No space left on device", 29 => b"Invalid seek", 30 => b"Read-only file system", 31 => b"Too many links",
+        32 => b"Broken pipe", 33 => b"Domain error", 34 => b"Result too large", 36 => b"Resource deadlock avoided", 38 => b"Filename too long",
+        39 => b"No locks available", 40 => b"Function not implemented", 41 => b"Directory not empty", 42 => b"Illegal byte sequence", _ => b"Unknown error",
+    }
+}
+pub fn strerror<S: Sys>(s: &S, code: u64) -> Answer {
+    let to = shared(s) + MESSAGE;
+    let m = message(code & 0xFFFFFFFF);
+    for i in 0..m.len() { poke8(to + i as u64, m[i] as u64); }
+    poke8(to + m.len() as u64, 0);
+    Ok(to)
+}
+pub fn _wcserror<S: Sys>(s: &S, code: u64) -> Answer { let w = ascii(s, message(code & 0xFFFFFFFF)); copy(shared(s) + MESSAGE, w.at, 2 * w.count + 2); Ok(shared(s) + MESSAGE) }
+/// A text that goes into a buffer, cut to its size.
+pub fn strerror_s<S: Sys>(s: &S, to: u64, room: u64, code: u64) -> Answer {
+    if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    let at = strerror(s, code)?;
+    let n = least(s.length(at, 1)?, room - 1);
+    s.give(to, at, n)?;
+    s.w8(to + n, 0)?;
+    Ok(0)
+}
+pub fn perror<S: Sys>(s: &S, prefix: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    if prefix != 0 { let n = s.length(prefix, 1)?; if n != 0 { b.bytes(s.span(prefix, n, READ)?, n); b.text(b": "); } }
+    b.text(message(peek32(shared(s) + ERRNO)));
+    b.byte(10);
+    crt_io::put_error(s, b.at, b.size);
+    Ok(0)
+}
+pub fn __sys_nerr<S: Sys>(s: &S) -> Answer { poke32(shared(s) + NUMBERS, 43); Ok(shared(s) + NUMBERS) }
+pub fn __sys_errlist<S: Sys>(s: &S) -> Answer {
+    let g = shared(s);
+    if peek(g + NUMBERS + 8) == 0 {
+        let list = guest(s, 8 * 44);
+        let mut i = 0u64;
+        while i < 44 { let m = message(i); let at = guest(s, m.len() as u64 + 1); for k in 0..m.len() { poke8(at + k as u64, m[k] as u64); } poke(list + 8 * i, at); i += 1; }
+        poke(g + NUMBERS + 8, list);
+    }
+    Ok(peek(g + NUMBERS + 8))
+}
+pub fn _set_invalid_parameter_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, INVALID); set_c(s, INVALID, f); Ok(old) }
+pub fn _get_invalid_parameter_handler<S: Sys>(s: &S) -> Answer { Ok(c(s, INVALID)) }
+pub fn _invalid_parameter_noinfo<S: Sys>(s: &S) -> Answer { invalid(s, EINVAL, 0) }
+pub fn _invalid_parameter_noinfo_noreturn<S: Sys>(s: &S) -> Answer { invalid(s, EINVAL, 0)?; process::leave(s, 0xC0000409) }
+pub fn _invoke_watson<S: Sys>(s: &S, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> Answer { process::leave(s, 0xC0000409) }
+pub fn _set_error_mode<S: Sys>(s: &S, way: u64) -> Answer { let old = c(s, ERROR_WAY); if way & 0xFFFFFFFF == 3 { return Ok(old); } if way & 0xFFFFFFFF > 2 { return invalid(s, EINVAL, minus(1)); } set_c(s, ERROR_WAY, way); Ok(old) }
+
+// Functions for the end, in tables that the program or the runtime has: first, last and end.
+
+pub fn _initialize_onexit_table<S: Sys>(s: &S, t: u64) -> Answer { if t == 0 { return Ok(minus(1)); } if s.r64(t)? == s.r64(t + 16)? { s.clear(t, 24)?; } Ok(0) }
+pub fn _register_onexit_function<S: Sys>(s: &S, t: u64, f: u64) -> Answer {
+    if t == 0 { return Ok(minus(1)); }
+    let (mut first, mut last, end) = (s.r64(t)?, s.r64(t + 8)?, s.r64(t + 16)?);
+    if last == end {
+        let n = last - first;
+        let new = guest(s, 2 * n + 256);
+        if new == 0 { return Ok(minus(1)); }
+        if n != 0 { copy(new, s.span(first, n, READ)?, n); guest_free(s, first); }
+        first = new;
+        last = new + n;
+        s.w64(t, first)?;
+        s.w64(t + 16, new + 2 * n + 256)?;
+    }
+    s.w64(last, f)?;
+    s.w64(t + 8, last + 8)?;
+    Ok(0)
+}
+/// The last function runs first, and those that it adds run after it.
+pub fn _execute_onexit_table<S: Sys>(s: &S, t: u64) -> Answer {
+    if t == 0 { return Ok(minus(1)); }
+    loop {
+        let (first, last) = (s.r64(t)?, s.r64(t + 8)?);
+        if first == last { break; }
+        s.w64(t + 8, last - 8)?;
+        let f = s.r64(last - 8)?;
+        if f != 0 { s.call(f, &[])?; }
+    }
+    guest_free(s, s.r64(t)?);
+    s.clear(t, 24)?;
+    Ok(0)
+}
+pub fn _crt_atexit<S: Sys>(s: &S, f: u64) -> Answer { _register_onexit_function(s, shared(s) + AT_EXIT, f) }
+pub fn _crt_at_quick_exit<S: Sys>(s: &S, f: u64) -> Answer { _register_onexit_function(s, shared(s) + AT_QUICK_EXIT, f) }
+pub fn _register_thread_local_exe_atexit_callback<S: Sys>(s: &S, f: u64) -> Answer { set_c(s, THREAD_EXIT, f); Ok(0) }
+pub fn _initterm<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let mut at = from; while at < to { let f = s.r64(at)?; if f != 0 { s.call(f, &[])?; } at += 8; } Ok(0) }
+pub fn _initterm_e<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let mut at = from; while at < to { let f = s.r64(at)?; if f != 0 { let r = s.call(f, &[])?; if r & 0xFFFFFFFF != 0 { return Ok(r); } } at += 8; } Ok(0) }
+pub fn _cexit<S: Sys>(s: &S) -> Answer {
+    let f = c(s, THREAD_EXIT);
+    if f != 0 { set_c(s, THREAD_EXIT, 0); s.call(f, &[0, 0, 0])?; }
+    _execute_onexit_table(s, shared(s) + AT_EXIT)?;
+    crt_io::flush_all(s);
+    Ok(0)
+}
+pub fn _c_exit<S: Sys>(s: &S) -> Answer { crt_io::flush_all(s); Ok(0) }
+pub fn exit<S: Sys>(s: &S, code: u64) -> Answer { _cexit(s)?; process::exit(s, code) }
+pub fn _exit<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
+pub fn _Exit<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
+pub fn quick_exit<S: Sys>(s: &S, code: u64) -> Answer { _execute_onexit_table(s, shared(s) + AT_QUICK_EXIT)?; process::exit(s, code) }
+pub fn abort<S: Sys>(s: &S) -> Answer {
+    let f = peek(record(s) + SIGNALS + 8 * 22);
+    if f > 1 { raise(s, 22)?; }
+    process::exit(s, 3)
+}
+pub fn _set_abort_behavior<S: Sys>(s: &S, flags: u64, mask: u64) -> Answer { let old = c(s, ABORTS); set_c(s, ABORTS, (old & !mask) | (flags & mask)); Ok(old) }
+pub fn terminate<S: Sys>(s: &S) -> Answer { let f = c(s, TERMINATE); if f != 0 { s.call(f, &[])?; } abort(s) }
+pub fn set_terminate<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, TERMINATE); set_c(s, TERMINATE, f); Ok(old) }
+pub fn _get_terminate<S: Sys>(s: &S) -> Answer { Ok(c(s, TERMINATE)) }
+pub fn _purecall<S: Sys>(s: &S) -> Answer { tell(s, b"the program called a pure virtual function"); abort(s) }
+
+// Signals: 2 interrupt, 4 illegal, 8 floating point, 11 access, 15 termination, 21 break, 22 abort, also 6.
+
+fn signal_at<S: Sys>(s: &S, n: u64) -> Option<u64> { match n & 0xFFFFFFFF { 2 | 4 | 8 | 11 | 15 | 21 | 22 => Some(record(s) + SIGNALS + 8 * (n & 0xFFFFFFFF)), 6 => Some(record(s) + SIGNALS + 8 * 22), _ => None } }
+pub fn signal<S: Sys>(s: &S, n: u64, f: u64) -> Answer {
+    let Some(at) = signal_at(s, n) else { return bad(s, EINVAL, minus(1)); };
+    let old = peek(at);
+    // SIG_GET is 2, and SIG_ACK and SIG_ERR can't be set.
+    if f == 2 { return Ok(old); }
+    if f == 4 || f == minus(1) { return bad(s, EINVAL, minus(1)); }
+    poke(at, f);
+    Ok(old)
+}
+pub fn raise<S: Sys>(s: &S, n: u64) -> Answer {
+    let Some(at) = signal_at(s, n) else { return invalid(s, EINVAL, minus(1)); };
+    let f = peek(at);
+    if f == 1 { return Ok(0); }
+    if f == 0 { return process::exit(s, 3); }
+    poke(at, 0);
+    s.call(f, &[n])?;
+    Ok(0)
+}
+/// The filter around a program's start: an exception that stands for a signal goes to its handler.
+pub fn _seh_filter_exe<S: Sys>(s: &S, code: u64, pointers: u64) -> Answer {
+    let n = match code & 0xFFFFFFFF { 0xC0000005 => 11, 0xC000001D | 0xC0000096 => 4, 0xC000008D | 0xC000008E | 0xC000008F | 0xC0000090 | 0xC0000091 | 0xC0000092 | 0xC0000093 => 8, _ => 0 };
+    if n == 0 { return k_base::UnhandledExceptionFilter(s, pointers); }
+    let at = record(s) + SIGNALS + 8 * n;
+    let f = peek(at);
+    if f == 0 { return k_base::UnhandledExceptionFilter(s, pointers); }
+    if f == 1 { return Ok(minus(1)); }
+    poke(at, 0);
+    s.call(f, &[n, 0x83])?;
+    Ok(minus(1))
+}
+pub fn _seh_filter_dll<S: Sys>(s: &S, code: u64, pointers: u64) -> Answer { if code & 0xFFFFFFFF == 0xE06D7363 { _seh_filter_exe(s, code, pointers) } else { Ok(0) } }
+
+// The command line and the environment.
+
+/// Takes a command line apart by the rules of Microsoft's page "Parsing C command-line arguments": a list of where
+/// each argument is in scratch space and its units, and how many there are.
+pub fn split<S: Sys>(s: &S, line: Wide) -> (u64, u64) {
+    let mut list = Buffer::new(s);
+    let mut n = 0u64;
+    let mut i = 0u64;
+    let blank = |c: u64| -> bool { c == 32 || c == 9 };
+    // The program's name: quotes keep blanks together, and nothing else means anything.
+    let mut b = Buffer::new(s);
+    let mut quoted = false;
+    while i < line.count && (quoted || !blank(line.get(i))) { if line.get(i) == 34 { quoted = !quoted; } else { b.unit(line.get(i)); } i += 1; }
+    let w = b.done();
+    list.u64(w.at);
+    list.u64(w.count);
+    n += 1;
+    loop {
+        while i < line.count && blank(line.get(i)) { i += 1; }
+        if i >= line.count { break; }
+        let mut b = Buffer::new(s);
+        quoted = false;
+        while i < line.count && (quoted || !blank(line.get(i))) {
+            let mut slashes = 0u64;
+            while line.get(i) == 92 { slashes += 1; i += 1; }
+            if line.get(i) == 34 {
+                let mut k = 0u64;
+                while k < slashes / 2 { b.unit(92); k += 1; }
+                if slashes % 2 == 1 { b.unit(34); i += 1; }
+                else if quoted && line.get(i + 1) == 34 { b.unit(34); i += 2; }
+                else { quoted = !quoted; i += 1; }
+            } else {
+                let mut k = 0u64;
+                while k < slashes { b.unit(92); k += 1; }
+                if i < line.count && (quoted || !blank(line.get(i))) { b.unit(line.get(i)); i += 1; }
+            }
+        }
+        let w = b.done();
+        list.u64(w.at);
+        list.u64(w.count);
+        n += 1;
+    }
+    (list.at, n)
+}
+/// Text of the guest's that stays, in one of the two kinds.
+fn lasting<S: Sys>(s: &S, w: Wide, narrow: bool) -> u64 {
+    let (at, size) = if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); (at, n) } else { (w.at, 2 * w.count) };
+    let to = guest(s, size + 2);
+    if to != 0 { copy(to, at, size); }
+    to
+}
+fn command<S: Sys>(s: &S) -> Wide { let p = s.p(PARAMETERS); Wide { at: peek(p + 0x78), count: peek16(p + 0x70) / 2 } }
+fn arguments<S: Sys>(s: &S, narrow: bool) -> Answer {
+    let g = shared(s);
+    let place = g + if narrow { ARGV } else { WARGV };
+    if peek(place) != 0 { return Ok(0); }
+    let (list, n) = split(s, command(s));
+    let table = guest(s, 8 * n + 8);
+    if table == 0 { return Ok(ENOMEM); }
+    let mut i = 0u64;
+    while i < n { poke(table + 8 * i, lasting(s, Wide { at: peek(list + 16 * i), count: peek(list + 16 * i + 8) }, narrow)); i += 1; }
+    poke32(g + ARGC, n);
+    poke(place, table);
+    Ok(0)
+}
+pub fn _configure_narrow_argv<S: Sys>(s: &S, _mode: u64) -> Answer { arguments(s, true) }
+pub fn _configure_wide_argv<S: Sys>(s: &S, _mode: u64) -> Answer { arguments(s, false) }
+pub fn __p___argc<S: Sys>(s: &S) -> Answer { Ok(shared(s) + ARGC) }
+pub fn __p___argv<S: Sys>(s: &S) -> Answer { Ok(shared(s) + ARGV) }
+pub fn __p___wargv<S: Sys>(s: &S) -> Answer { Ok(shared(s) + WARGV) }
+pub fn __p__acmdln<S: Sys>(s: &S) -> Answer { let at = shared(s) + COMMAND; if peek(at) == 0 { poke(at, lasting(s, command(s), true)); } Ok(at) }
+pub fn __p__wcmdln<S: Sys>(s: &S) -> Answer { let at = shared(s) + WCOMMAND; if peek(at) == 0 { poke(at, lasting(s, command(s), false)); } Ok(at) }
+/// The command line behind the program's name.
+fn tail<S: Sys>(s: &S, at: u64, unit: u64) -> Answer {
+    let one = |p: u64| -> Answer { if unit == 1 { s.r8(p) } else { s.r16(p) } };
+    let (mut p, mut quoted) = (at, false);
+    loop { let c = one(p)?; if c == 0 || (c <= 32 && !quoted) { break; } if c == 34 { quoted = !quoted; } p += unit; }
+    loop { let c = one(p)?; if c == 0 || c > 32 { break; } p += unit; }
+    Ok(p)
+}
+pub fn _get_narrow_winmain_command_line<S: Sys>(s: &S) -> Answer { let at = peek(__p__acmdln(s)?); tail(s, at, 1) }
+pub fn _get_wide_winmain_command_line<S: Sys>(s: &S) -> Answer { let at = peek(__p__wcmdln(s)?); tail(s, at, 2) }
+fn program<S: Sys>(s: &S) -> Wide { let p = s.p(PARAMETERS); Wide { at: peek(p + 0x68), count: peek16(p + 0x60) / 2 } }
+pub fn __p__pgmptr<S: Sys>(s: &S) -> Answer { let at = shared(s) + PROGRAM; if peek(at) == 0 { poke(at, lasting(s, program(s), true)); } Ok(at) }
+pub fn __p__wpgmptr<S: Sys>(s: &S) -> Answer { let at = shared(s) + WPROGRAM; if peek(at) == 0 { poke(at, lasting(s, program(s), false)); } Ok(at) }
+pub fn _get_pgmptr<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let at = peek(__p__pgmptr(s)?); s.w64(to, at)?; Ok(0) }
+pub fn _get_wpgmptr<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let at = peek(__p__wpgmptr(s)?); s.w64(to, at)?; Ok(0) }
+
+/// Makes the table of one kind, or makes it again after a change. A text that is still the same stays where it is.
+fn table<S: Sys>(s: &S, narrow: bool) -> Result<u64, Fault> {
+    let place = shared(s) + if narrow { ENVIRON } else { WENVIRON };
+    let old = peek(place);
+    let mut list = Buffer::new(s);
+    let mut at = process::environment(s);
+    loop {
+        let w = s.wide(at)?;
+        if w.count == 0 { break; }
+        at += 2 * w.count + 2;
+        // The folders of drives, such as `=C:=C:\`, are no variables to C.
+        if w.get(0) == 61 { continue; }
+        let mut found = 0u64;
+        let mut i = old;
+        while found == 0 && old != 0 && s.r64(i)? != 0 {
+            let p = s.r64(i)?;
+            let same = if narrow { let v = k_base::narrow_in(s, p)?; v.count == w.count && crate::own::same(v.at, w.at, 2 * w.count) } else { let v = s.wide(p)?; v.count == w.count && crate::own::same(v.at, w.at, 2 * w.count) };
+            if same { found = p; }
+            i += 8;
+        }
+        list.u64(if found != 0 { found } else { lasting(s, w, narrow) });
+    }
+    list.u64(0);
+    let new = guest(s, list.size);
+    copy(new, list.at, list.size);
+    poke(place, new);
+    guest_free(s, old);
+    Ok(new)
+}
+pub fn _initialize_narrow_environment<S: Sys>(s: &S) -> Answer { table(s, true)?; Ok(0) }
+pub fn _initialize_wide_environment<S: Sys>(s: &S) -> Answer { table(s, false)?; Ok(0) }
+pub fn _get_initial_narrow_environment<S: Sys>(s: &S) -> Answer { if peek(shared(s) + ENVIRON) == 0 { table(s, true)?; } Ok(peek(shared(s) + ENVIRON)) }
+pub fn _get_initial_wide_environment<S: Sys>(s: &S) -> Answer { if peek(shared(s) + WENVIRON) == 0 { table(s, false)?; } Ok(peek(shared(s) + WENVIRON)) }
+pub fn __p__environ<S: Sys>(s: &S) -> Answer { _get_initial_narrow_environment(s)?; Ok(shared(s) + ENVIRON) }
+pub fn __p__wenviron<S: Sys>(s: &S) -> Answer { _get_initial_wide_environment(s)?; Ok(shared(s) + WENVIRON) }
+/// A variable's value in the table of its kind, or 0.
+fn find<S: Sys>(s: &S, name: u64, narrow: bool) -> Answer {
+    let wanted = if narrow { k_base::narrow_in(s, name)? } else { s.wide(name)? };
+    let mut i = if narrow { _get_initial_narrow_environment(s)? } else { _get_initial_wide_environment(s)? };
+    while s.r64(i)? != 0 {
+        let p = s.r64(i)?;
+        let w = if narrow { k_base::narrow_in(s, p)? } else { s.wide(p)? };
+        let n = process::name_end(w);
+        if text::same(w.first(n), wanted) { return Ok(if narrow { let mut k = p; while s.r8(k)? != 61 { k += 1; } k + 1 } else { p + 2 * (n + 1) }); }
+        i += 8;
+    }
+    Ok(0)
+}
+pub fn getenv<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, 0); } find(s, name, true) }
+pub fn _wgetenv<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, 0); } find(s, name, false) }
+fn getenv_to<S: Sys>(s: &S, needed: u64, to: u64, room: u64, name: u64, unit: u64) -> Answer {
+    if needed == 0 || (to == 0) != (room == 0) || name == 0 { return invalid(s, EINVAL, EINVAL); }
+    s.w64(needed, 0)?;
+    if room != 0 { s.clear(to, unit)?; }
+    let at = find(s, name, unit == 1)?;
+    if at == 0 { return Ok(0); }
+    let n = s.length(at, unit)? + 1;
+    s.w64(needed, n)?;
+    if n > room { return Ok(ERANGE); }
+    s.give(to, at, n * unit)?;
+    Ok(0)
+}
+pub fn getenv_s<S: Sys>(s: &S, needed: u64, to: u64, room: u64, name: u64) -> Answer { getenv_to(s, needed, to, room, name, 1) }
+pub fn _wgetenv_s<S: Sys>(s: &S, needed: u64, to: u64, room: u64, name: u64) -> Answer { getenv_to(s, needed, to, room, name, 2) }
+fn dupenv<S: Sys>(s: &S, out: u64, count: u64, name: u64, unit: u64) -> Answer {
+    if out == 0 || name == 0 { return invalid(s, EINVAL, EINVAL); }
+    s.w64(out, 0)?;
+    s.want64(count, 0)?;
+    let at = find(s, name, unit == 1)?;
+    if at == 0 { return Ok(0); }
+    let n = s.length(at, unit)? + 1;
+    let to = guest(s, n * unit);
+    s.give(to, at, n * unit)?;
+    s.w64(out, to)?;
+    s.want64(count, n)?;
+    Ok(0)
+}
+pub fn _dupenv_s<S: Sys>(s: &S, out: u64, count: u64, name: u64) -> Answer { dupenv(s, out, count, name, 1) }
+pub fn _wdupenv_s<S: Sys>(s: &S, out: u64, count: u64, name: u64) -> Answer { dupenv(s, out, count, name, 2) }
+/// An empty value takes the variable away.
+fn put<S: Sys>(s: &S, name: Wide, value: Wide) -> Answer {
+    process::set_variable(s, name, if value.count == 0 { None } else { Some(value) });
+    if peek(shared(s) + ENVIRON) != 0 { table(s, true)?; }
+    if peek(shared(s) + WENVIRON) != 0 { table(s, false)?; }
+    Ok(0)
+}
+fn put_whole<S: Sys>(s: &S, w: Wide) -> Answer { let n = w.find(61); if n == 0 || n == w.count { return bad(s, EINVAL, minus(1)); } put(s, w.first(n), w.from(n + 1)) }
+pub fn _putenv<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, minus(1)); } let w = k_base::narrow_in(s, at)?; put_whole(s, w) }
+pub fn _wputenv<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, minus(1)); } let w = s.wide(at)?; put_whole(s, w) }
+pub fn _putenv_s<S: Sys>(s: &S, name: u64, value: u64) -> Answer { if name == 0 || value == 0 { return invalid(s, EINVAL, EINVAL); } let (a, b) = (k_base::narrow_in(s, name)?, k_base::narrow_in(s, value)?); put(s, a, b) }
+pub fn _wputenv_s<S: Sys>(s: &S, name: u64, value: u64) -> Answer { if name == 0 || value == 0 { return invalid(s, EINVAL, EINVAL); } let (a, b) = (s.wide(name)?, s.wide(value)?); put(s, a, b) }
+
+pub fn _set_app_type<S: Sys>(s: &S, kind: u64) -> Answer { set_c(s, APP_TYPE, kind); Ok(0) }
+pub fn _query_app_type<S: Sys>(s: &S) -> Answer { Ok(c(s, APP_TYPE)) }
+pub fn __p__commode<S: Sys>(s: &S) -> Answer { Ok(shared(s) + COMMIT_MODE) }
+pub fn __p__fmode<S: Sys>(s: &S) -> Answer { Ok(shared(s) + FILE_MODE) }
+pub fn _get_fmode<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(shared(s) + FILE_MODE))?; Ok(0) }
+pub fn _set_fmode<S: Sys>(s: &S, mode: u64) -> Answer { let m = mode & 0xFFFFFFFF; if m != 0x4000 && m != 0x8000 { return invalid(s, EINVAL, EINVAL); } poke32(shared(s) + FILE_MODE, m); Ok(0) }
+pub fn _getpid<S: Sys>(s: &S) -> Answer { k_base::GetCurrentProcessId(s) }
+/// There is no command interpreter: `system(NULL)` says so, and a command isn't found.
+pub fn system<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0); } bad(s, 2, minus(1)) }
+pub fn _resetstkoflw<S: Sys>(_s: &S) -> Answer { Ok(1) }
+
+// Memory.
+
+fn most_memory(n: u64) -> bool { n > 0xFFFFFFFFFFFFFFE0 }
+pub fn get<S: Sys>(s: &S, size: u64, zero: bool) -> Answer {
+    loop {
+        if !most_memory(size) { let at = heap::allocate(s, s.p(HEAP), size, zero); if at != 0 { return Ok(at); } }
+        if c(s, NEW_MODE) == 0 || _callnewh(s, size)? == 0 { return bad(s, ENOMEM, 0); }
+    }
+}
+pub fn malloc<S: Sys>(s: &S, size: u64) -> Answer { get(s, size, false) }
+pub fn calloc<S: Sys>(s: &S, count: u64, size: u64) -> Answer { if size != 0 && count > 0xFFFFFFFFFFFFFFE0 / size { return bad(s, ENOMEM, 0); } get(s, count * size, true) }
+pub fn free<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 && !heap::free(s, s.p(HEAP), at) { return Err(Fault::Raise(HEAP_CORRUPTION)); } Ok(0) }
+pub fn realloc<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    if at == 0 { return get(s, size, false); }
+    if size == 0 { free(s, at)?; return Ok(0); }
+    if heap::size(s, s.p(HEAP), at) == None { return Err(Fault::Raise(HEAP_CORRUPTION)); }
+    let new = if most_memory(size) { 0 } else { heap::resize(s, s.p(HEAP), at, size, false, false) };
+    if new == 0 { bad(s, ENOMEM, 0) } else { Ok(new) }
+}
+pub fn _recalloc<S: Sys>(s: &S, at: u64, count: u64, size: u64) -> Answer {
+    if size != 0 && count > 0xFFFFFFFFFFFFFFE0 / size { return bad(s, ENOMEM, 0); }
+    if at == 0 { return get(s, count * size, true); }
+    if count * size == 0 { free(s, at)?; return Ok(0); }
+    let new = heap::resize(s, s.p(HEAP), at, count * size, true, false);
+    if new == 0 { bad(s, ENOMEM, 0) } else { Ok(new) }
+}
+pub fn _expand<S: Sys>(s: &S, at: u64, size: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, 0); } let new = heap::resize(s, s.p(HEAP), at, size, false, true); if new == 0 { bad(s, ENOMEM, 0) } else { Ok(new) } }
+pub fn _msize<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, minus(1)); } match heap::size(s, s.p(HEAP), at) { Some(n) => Ok(n), None => Ok(minus(1)) } }
+/// The block that an aligned one is in comes before it.
+fn aligned<S: Sys>(s: &S, size: u64, unit: u64, offset: u64) -> Answer {
+    if unit == 0 || unit & (unit - 1) != 0 || (offset != 0 && offset >= size) { return invalid(s, EINVAL, 0); }
+    let unit = most(unit, 8);
+    if size > 0xFFFFFFFFFFFFFF00 - unit { return bad(s, ENOMEM, 0); }
+    let at = get(s, size + unit + 16, false)?;
+    if at == 0 { return Ok(0); }
+    let to = round_up(at + 8 + offset, unit) - offset;
+    s.w64((to - 8) & !7, at)?;
+    Ok(to)
+}
+pub fn _aligned_malloc<S: Sys>(s: &S, size: u64, unit: u64) -> Answer { aligned(s, size, unit, 0) }
+pub fn _aligned_offset_malloc<S: Sys>(s: &S, size: u64, unit: u64, offset: u64) -> Answer { aligned(s, size, unit, offset) }
+pub fn _aligned_free<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0); } let block = s.r64((at - 8) & !7)?; free(s, block) }
+pub fn _aligned_msize<S: Sys>(s: &S, at: u64, _unit: u64, _offset: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, minus(1)); } let block = s.r64((at - 8) & !7)?; match heap::size(s, s.p(HEAP), block) { Some(n) => Ok(block + n - at), None => Ok(minus(1)) } }
+pub fn _aligned_realloc<S: Sys>(s: &S, at: u64, size: u64, unit: u64) -> Answer {
+    if at == 0 { return aligned(s, size, unit, 0); }
+    if size == 0 { _aligned_free(s, at)?; return Ok(0); }
+    let old = _aligned_msize(s, at, unit, 0)?;
+    let to = aligned(s, size, unit, 0)?;
+    if to != 0 { let n = least(old, size); s.give(to, s.span(at, n, READ)?, n)?; _aligned_free(s, at)?; }
+    Ok(to)
+}
+pub fn _callnewh<S: Sys>(s: &S, size: u64) -> Answer { let f = c(s, NEW); if f == 0 { return Ok(0); } let r = s.call(f, &[size])?; Ok(if r & 0xFFFFFFFF != 0 { 1 } else { 0 }) }
+pub fn _set_new_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, NEW); set_c(s, NEW, f); Ok(old) }
+pub fn _query_new_handler<S: Sys>(s: &S) -> Answer { Ok(c(s, NEW)) }
+pub fn _set_new_mode<S: Sys>(s: &S, mode: u64) -> Answer { if mode & 0xFFFFFFFF > 1 { return invalid(s, EINVAL, minus(1)); } let old = c(s, NEW_MODE); set_c(s, NEW_MODE, mode); Ok(old) }
+pub fn _query_new_mode<S: Sys>(s: &S) -> Answer { Ok(c(s, NEW_MODE)) }
+pub fn _get_heap_handle<S: Sys>(s: &S) -> Answer { k_base::GetProcessHeap(s) }
+pub fn _heapmin<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn _heapchk<S: Sys>(_s: &S) -> Answer { Ok(minus(2)) }
+
+// The locale: "C", or English (United States) in code page 1252 or in UTF-8.
+
+fn set_locale<S: Sys>(s: &S, page: u64) {
+    let r = s.p(CRT);
+    let g = peek(r + SHARED);
+    poke(r + PAGE, page);
+    let empty = g + EMPTY;
+    let name = if page == 0 { ascii(s, b"C") } else if page == text::UTF8 { ascii(s, b"English_United States.utf8") } else { ascii(s, b"English_United States.1252") };
+    let mut i = 0u64;
+    while i <= name.count { poke8(g + NAME + i, name.get(i)); poke16(g + NAME + 0x40 + 2 * i, name.get(i)); i += 1; }
+    // lconv: ten texts, eight numbers, and eight wide texts.
+    let l = g + LCONV;
+    let put = |at: u64, c: u64| -> u64 { poke16(empty + at, c); empty + at };
+    poke16(empty, 0);
+    let (dot, comma, dollar) = (put(4, 46), put(8, 44), put(12, 36));
+    // The narrow and the wide text of one ASCII sign are the same bytes.
+    poke(l, dot);
+    let more = [if page == 0 { empty } else { comma }, if page == 0 { empty } else { put(16, 0x03) }];
+    poke(l + 0x08, more[0]);
+    poke(l + 0x10, more[1]);
+    for at in [0x18u64, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48].iter() { poke(l + *at, empty); }
+    fill(l + 0x50, 0x7F, 8);
+    if page != 0 {
+        poke(l + 0x18, usd(empty));
+        poke(l + 0x20, dollar);
+        poke(l + 0x28, dot);
+        poke(l + 0x30, comma);
+        poke(l + 0x38, more[1]);
+        poke(l + 0x48, put(20, 45));
+        poke(l + 0x50, 0x0000000100010202);
+    }
+    poke(l + 0x58, dot);
+    poke(l + 0x60, more[0]);
+    for at in [0x68u64, 0x70, 0x78, 0x80, 0x88, 0x90].iter() { poke(l + *at, empty); }
+    if page != 0 { poke(l + 0x70, dollar); poke(l + 0x78, dot); poke(l + 0x80, comma); poke(l + 0x90, empty + 20); }
+    // What each character is, for the macros that look it up.
+    i = 0;
+    while i < 384 { poke16(g + KINDS + 2 * i, kind_in(s, page, i.wrapping_sub(128))); i += 1; }
+}
+fn usd(empty: u64) -> u64 { poke32(empty + 24, 0x445355); empty + 24 }
+/// What a character of the locale's code page is. Above 127 nothing is anything in "C" and in UTF-8.
+fn kind_in<S: Sys>(s: &S, page: u64, c: u64) -> u64 {
+    if negative(c) { return if c == minus(1) { 0 } else { kind_in(s, page, c & 0xFF) }; }
+    if c < 128 { return text::kind(c) & 0x1FF; }
+    if c > 255 || page != text::ANSI { return 0; }
+    let one = scratch(s, 8);
+    poke(one, c);
+    text::kind(text::widen(s, page, one, 1).0.get(0)) & 0x1FF
+}
+/// The same for `isalpha` and its like.
+pub fn kind_of<S: Sys>(s: &S, c: u64) -> u64 { let c = signed32(c); if c > 255 && !negative(c) { return 0; } peek16(shared(s) + KINDS + 2 * (least(c.wrapping_add(128), 383))) }
+pub fn page<S: Sys>(s: &S) -> u64 { c(s, PAGE) }
+/// The page that text of the locale is in; "C" has no letters beyond ASCII, but each byte is a unit there.
+pub fn text_page<S: Sys>(s: &S) -> u64 { let p = page(s); if p == 0 { text::ANSI } else { p } }
+fn choose<S: Sys>(s: &S, category: u64, name: Option<Wide>, wide: bool) -> Answer {
+    if category & 0xFFFFFFFF > 5 { return invalid(s, EINVAL, 0); }
+    match name {
+        Some(w) => {
+            let dot = w.find(46);
+            let after = w.from(dot + 1);
+            let page = if w.count == 0 { text::ANSI }
+                else if w.count == 1 && w.get(0) == 67 { 0 }
+                else if dot < w.count && (after.is(b"utf8") || after.is(b"utf-8") || after.is(b"65001")) { text::UTF8 }
+                else if dot < w.count && !(after.is(b"1252") || after.is(b"acp")) { return Ok(0); }
+                else if dot == 0 || w.first(dot).is(b"en-US") || w.first(dot).is(b"en_US") || w.first(dot).is(b"English_United States") || w.first(dot).is(b"English") || w.first(dot).is(b"en") || w.first(dot).is(b"American") || w.first(dot).is(b"english-us") { text::ANSI }
+                else { return Ok(0); };
+            // LC_ALL is 0 and LC_CTYPE 2. The other categories differ from "C" in nothing that depends on the page.
+            if category == 0 || category == 2 { set_locale(s, page); }
+        }
+        None => {}
+    }
+    Ok(shared(s) + NAME + if wide { 0x40 } else { 0 })
+}
+pub fn setlocale<S: Sys>(s: &S, category: u64, name: u64) -> Answer { let w = if name == 0 { None } else { Some(k_base::narrow_in(s, name)?) }; choose(s, category, w, false) }
+pub fn _wsetlocale<S: Sys>(s: &S, category: u64, name: u64) -> Answer { let w = if name == 0 { None } else { Some(s.wide(name)?) }; choose(s, category, w, true) }
+pub fn localeconv<S: Sys>(s: &S) -> Answer { Ok(shared(s) + LCONV) }
+/// Threads share the locale: 2 is _DISABLE_PER_THREAD_LOCALE.
+pub fn _configthreadlocale<S: Sys>(s: &S, how: u64) -> Answer { match signed32(how) { 0 | 1 | 2 => Ok(2), 0xFFFFFFFFFFFFFFFF => Ok(2), _ => invalid(s, EINVAL, minus(1)) } }
+pub fn ___lc_codepage_func<S: Sys>(s: &S) -> Answer { Ok(page(s)) }
+pub fn ___lc_collate_cp_func<S: Sys>(s: &S) -> Answer { Ok(page(s)) }
+pub fn ___mb_cur_max_func<S: Sys>(s: &S) -> Answer { Ok(if page(s) == text::UTF8 { 4 } else { 1 }) }
+pub fn __pctype_func<S: Sys>(s: &S) -> Answer { Ok(shared(s) + KINDS + 256) }
+pub fn ___lc_locale_name_func<S: Sys>(s: &S) -> Answer {
+    // A name for each of the six categories, or null for "C".
+    let at = guest(s, 48);
+    if page(s) != 0 { let w = ascii(s, b"en-US"); let name = guest(s, 12); copy(name, w.at, 12); let mut i = 0u64; while i < 6 { poke(at + 8 * i, name); i += 1; } }
+    Ok(at)
+}
+
+// The floating-point environment, in the terms of `_controlfp`.
+
+fn control(m: u64) -> u64 {
+    let bit = |at: u64, value: u64| -> u64 { if m & (1 << (at as u32)) != 0 { value } else { 0 } };
+    bit(7, 0x10) | bit(8, 0x80000) | bit(9, 8) | bit(10, 4) | bit(11, 2) | bit(12, 1) | ((m >> 13) & 3) << 8 | bit(15, 0x1000000)
+}
+fn status(m: u64) -> u64 {
+    let bit = |at: u64, value: u64| -> u64 { if m & (1 << (at as u32)) != 0 { value } else { 0 } };
+    bit(0, 0x10) | bit(1, 0x80000) | bit(2, 8) | bit(3, 4) | bit(4, 2) | bit(5, 1)
+}
+fn set_control<S: Sys>(s: &S, v: u64) {
+    let bit = |value: u64, at: u64| -> u64 { if v & value != 0 { 1 << (at as u32) } else { 0 } };
+    let m = bit(0x10, 7) | bit(0x80000, 8) | bit(8, 9) | bit(4, 10) | bit(2, 11) | bit(1, 12) | ((v >> 8) & 3) << 13 | if v & 0x3000000 != 0 { 0x8040 } else { 0 };
+    s.set_t(MXCSR, (s.t(MXCSR) & 0x3F) | m);
+}
+pub fn _control87<S: Sys>(s: &S, new: u64, mask: u64) -> Answer { let old = control(s.t(MXCSR)); let v = (old & !mask) | (new & mask); if mask != 0 { set_control(s, v); } Ok(control(s.t(MXCSR))) }
+/// It leaves the mask for denormals alone.
+pub fn _controlfp<S: Sys>(s: &S, new: u64, mask: u64) -> Answer { _control87(s, new, mask & !0x80000) }
+pub fn _controlfp_s<S: Sys>(s: &S, to: u64, new: u64, mask: u64) -> Answer { let v = _control87(s, new, mask & !0x80000)?; s.want32(to, v)?; Ok(0) }
+pub fn _statusfp<S: Sys>(s: &S) -> Answer { Ok(status(s.t(MXCSR))) }
+pub fn _clearfp<S: Sys>(s: &S) -> Answer { let old = status(s.t(MXCSR)); s.set_t(MXCSR, s.t(MXCSR) & !0x3F); s.set_t(X87_STATUS, s.t(X87_STATUS) & !0x7F); Ok(old) }
+pub fn _fpreset<S: Sys>(s: &S) -> Answer { s.set_t(MXCSR, 0x1F80); s.set_t(X87_CONTROL, 0x27F); s.set_t(X87_STATUS, 0); s.set_t(X87_TAGS, 0); Ok(0) }
+pub fn fegetround<S: Sys>(s: &S) -> Answer { Ok(((s.t(MXCSR) >> 13) & 3) << 8) }
+pub fn fesetround<S: Sys>(s: &S, way: u64) -> Answer { if way & 0xFFFFFCFF != 0 { return Ok(1); } s.set_t(MXCSR, (s.t(MXCSR) & !0x6000) | ((way >> 8) & 3) << 13); Ok(0) }
+pub fn fegetenv<S: Sys>(s: &S, to: u64) -> Answer { let m = s.t(MXCSR); s.w32(to, control(m))?; s.w32(to + 4, status(m))?; Ok(0) }
+pub fn fesetenv<S: Sys>(s: &S, from: u64) -> Answer {
+    let (v, st) = (s.r32(from)?, s.r32(from + 4)?);
+    set_control(s, v);
+    let bit = |value: u64, at: u64| -> u64 { if st & value != 0 { 1 << (at as u32) } else { 0 } };
+    s.set_t(MXCSR, (s.t(MXCSR) & !0x3F) | bit(0x10, 0) | bit(0x80000, 1) | bit(8, 2) | bit(4, 3) | bit(2, 4) | bit(1, 5));
+    Ok(0)
+}
+pub fn feholdexcept<S: Sys>(s: &S, to: u64) -> Answer { fegetenv(s, to)?; s.set_t(MXCSR, (s.t(MXCSR) & !0x3F) | 0x1F80); Ok(0) }
+pub fn __setusermatherr<S: Sys>(_s: &S, _f: u64) -> Answer { Ok(0) }

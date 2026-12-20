@@ -1,0 +1,507 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The loader: which images the process has, where their imports lead, and when their code starts and ends.
+
+use crate::effects::*;
+use crate::file;
+use crate::own::{ascii, Buffer, Wide, copy, fill, give_back, keep, keep_wide};
+use crate::path;
+use crate::pe::{self, Export, Image};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+use crate::vm;
+
+// A module's record in memory of the host's.
+pub const BASE: u64 = 0;
+pub const SIZE: u64 = 8;
+pub const ENTRY: u64 = 16;
+pub const NAME: u64 = 24; // a kept Wide, as is PATH
+pub const PATH: u64 = 40;
+pub const REFERENCES: u64 = 56;
+pub const STATE: u64 = 64;
+/// Its entry in the lists that the PEB has.
+pub const LINKS: u64 = 72;
+/// Its number among the modules with thread-local storage, plus one.
+pub const TLS_NUMBER: u64 = 80;
+/// Which modules it imports from: a kept list that ends with a zero.
+pub const NEEDS: u64 = 88;
+const RECORD: u64 = 128;
+const MOST: u64 = 1024;
+
+const STARTED: u64 = 1;
+const STARTING: u64 = 2;
+const PINNED: u64 = 4;
+const QUIET: u64 = 8;
+pub const SYSTEM: u64 = 16;
+
+pub const ATTACH: u64 = 1;
+pub const DETACH: u64 = 0;
+pub const THREAD_ATTACH: u64 = 2;
+pub const THREAD_DETACH: u64 = 3;
+
+pub fn nth<S: Place>(s: &S, i: u64) -> u64 { peek(s.p(MODULES) + 8 * i) }
+pub fn image(module: u64) -> Image { Image { base: peek(module + BASE), size: peek(module + SIZE) } }
+pub fn name(module: u64) -> Wide { Wide { at: peek(module + NAME), count: peek(module + NAME + 8) } }
+pub fn full_path(module: u64) -> Wide { Wide { at: peek(module + PATH), count: peek(module + PATH + 8) } }
+
+/// The module that an address is in.
+pub fn containing<S: Place>(s: &S, address: u64) -> Option<u64> {
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = nth(s, i);
+        if address >= peek(m + BASE) && address - peek(m + BASE) < peek(m + SIZE) { return Some(m); }
+        i += 1;
+    }
+    None
+}
+pub fn at_base<S: Place>(s: &S, base: u64) -> Option<u64> {
+    match containing(s, base) { Some(m) => if peek(m + BASE) == base { Some(m) } else { None }, None => None }
+}
+
+/// The DLL that has an API set's functions. The last number of a set's name doesn't count.
+fn api_set<S: Sys>(s: &S, name: Wide) -> Wide {
+    if !name.starts(b"api-") && !name.starts(b"ext-") { return name; }
+    for (set, host) in crate::sets::SETS.iter() {
+        if name.starts(set) { return crate::own::ascii(s, host); }
+    }
+    name
+}
+
+fn with_extension<S: Sys>(s: &S, wanted: Wide) -> Wide {
+    let last = wanted.from(wanted.after_last(92));
+    let mut b = Buffer::new(s);
+    if last.count != 0 && last.get(last.count - 1) == 46 { b.wide(wanted.first(wanted.count - 1)); return b.done(); }
+    b.wide(wanted);
+    if last.after_last(46) == 0 { b.ascii(b".dll"); }
+    b.done()
+}
+
+/// The loaded module of this name, which may be a path.
+pub fn loaded<S: Sys>(s: &S, wanted: Wide) -> Option<u64> {
+    let wanted = with_extension(s, api_set(s, wanted));
+    let whole = wanted.find(92) < wanted.count || wanted.find(47) < wanted.count;
+    let compared = if whole { path::full(s, wanted) } else { wanted };
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = nth(s, i);
+        if text::same(if whole { full_path(m) } else { name(m) }, compared) { return Some(m); }
+        i += 1;
+    }
+    None
+}
+
+fn join<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(folder);
+    if folder.count != 0 && folder.get(folder.count - 1) != 92 { b.unit(92); }
+    b.wide(name);
+    b.done()
+}
+
+fn exists<S: Sys>(s: &S, at: Wide) -> bool {
+    match path::resolve(s, at) { Ok(spot) => spot.drive > path::CONSOLE && file::find(s, spot.drive, spot.path).is_ok(), Err(_) => false }
+}
+
+/// Where a DLL is found: the DLL set first, then the folders of the search order.
+fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<(Wide, bool)> {
+    if wanted.find(92) < wanted.count || wanted.find(47) < wanted.count {
+        let whole = path::full(s, wanted);
+        return if exists(s, whole) { Some((whole, false)) } else { None };
+    }
+    let system = join(s, path::system_folder(s), wanted);
+    match path::resolve(s, system) {
+        Ok(spot) => if s.stat(s.p(ROOT_SYSTEM), spot.path).is_ok() { return Some((system, true)); },
+        Err(_) => {}
+    }
+    let own = join(s, from, wanted);
+    if from.count != 0 && exists(s, own) { return Some((own, false)); }
+    let exe = full_path(nth(s, 0));
+    let beside = join(s, exe.first(exe.after_last(92)), wanted);
+    if exists(s, beside) { return Some((beside, false)); }
+    let windows = crate::own::ascii(s, b"C:\\Windows");
+    for folder in [path::system_folder(s), windows, Wide { at: s.p(CURRENT_FOLDER), count: s.p(CURRENT_FOLDER + 8) }].iter() {
+        let place = join(s, *folder, wanted);
+        if exists(s, place) { return Some((place, false)); }
+    }
+    match crate::process::variable(s, crate::own::ascii(s, b"PATH")) {
+        Some(list) => {
+            let mut rest = list;
+            while rest.count != 0 {
+                let n = rest.find(59);
+                let place = join(s, rest.first(n), wanted);
+                if n != 0 && exists(s, place) { return Some((place, false)); }
+                rest = rest.from(n + 1);
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+fn say<S: Sys>(s: &S, parts: &[(&[u8], Wide)]) {
+    let mut b = Buffer::new(s);
+    for (words, name) in parts.iter() {
+        b.text(words);
+        let (at, n, _) = text::narrow(s, text::UTF8, *name, 63);
+        b.bytes(at, n);
+    }
+    s.tell(b.at, b.size);
+}
+const NONE: Wide = Wide { at: 0, count: 0 };
+
+/// Maps a file and enters it among the modules. Its imports come next, in `bind`.
+fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
+    let spot = path::resolve(s, at)?;
+    let found = file::find(s, spot.drive, spot.path)?;
+    let file = s.open(found.root, found.path, O_READ).map_err(from_host)?;
+    match pe::read_headers(s, file) {
+        Ok((h, _)) => {
+            let why: &[u8] = match h.machine {
+                0x8664 => if h.managed { b" is a .NET program, which Mast runs from M7 on" } else { b"" },
+                0x14C => b" is for 32-bit x86, which Mast runs from M6 on",
+                0xAA64 => b" is for ARM64, which Mast runs from M6 on",
+                _ => b" is for a processor that Mast doesn't run",
+            };
+            if why.len() != 0 {
+                s.close(file);
+                say(s, &[(b"", at), (why, NONE)]);
+                return Err(INVALID_IMAGE_FORMAT);
+            }
+        }
+        Err(_) => {}
+    }
+    let mapped = pe::map(s, file);
+    s.close(file);
+    let (base, h) = mapped?;
+    if s.p(MODULE_COUNT) + 1 >= MOST { return Err(NO_MEMORY); }
+    if s.p(MODULES) == 0 { s.set_p(MODULES, keep(8 * MOST)); }
+    let m = keep(RECORD);
+    poke(m + BASE, base);
+    poke(m + SIZE, round_up(h.size, 4096));
+    poke(m + ENTRY, if h.entry == 0 { 0 } else { base + h.entry });
+    let kept = keep_wide(at);
+    poke(m + PATH, kept.at);
+    poke(m + PATH + 8, kept.count);
+    let start = kept.after_last(92);
+    poke(m + NAME, kept.at + 2 * start);
+    poke(m + NAME + 8, kept.count - start);
+    poke(m + STATE, if system { SYSTEM } else { 0 });
+    poke(s.p(MODULES) + 8 * s.p(MODULE_COUNT), m);
+    s.set_p(MODULE_COUNT, s.p(MODULE_COUNT) + 1);
+    link(s, m);
+    Ok(m)
+}
+
+/// Puts the module into the lists of the PEB, which programs walk. These are the guest's.
+fn link<S: Sys>(s: &S, m: u64) {
+    let loader = peek(s.p(PEB) + 0x18);
+    let e = crate::process::guest_keep(s, 0x138 + 2 * full_path(m).count + 2);
+    if e == 0 { return; }
+    poke(m + LINKS, e);
+    // The order of loading, and of memory, which is the same.
+    append(loader + 0x10, e);
+    append(loader + 0x20, e + 0x10);
+    poke(e + 0x30, peek(m + BASE));
+    poke(e + 0x38, peek(m + ENTRY));
+    poke32(e + 0x40, peek(m + SIZE));
+    let text_at = e + 0x138;
+    copy(text_at, full_path(m).at, 2 * full_path(m).count);
+    unicode(e + 0x48, text_at, full_path(m).count);
+    unicode(e + 0x58, text_at + 2 * (full_path(m).count - name(m).count), name(m).count);
+    poke32(e + 0x68, if s.p(MODULE_COUNT) == 1 { 0x4000 } else { 0x4004 });
+    poke16(e + 0x6C, 1);
+}
+fn append(list: u64, entry: u64) {
+    let last = peek(list + 8);
+    poke(entry, list);
+    poke(entry + 8, last);
+    poke(last, entry);
+    poke(list + 8, entry);
+}
+fn unlink(entry: u64) {
+    let (next, last) = (peek(entry), peek(entry + 8));
+    if next == 0 || last == 0 { return; }
+    poke(last, next);
+    poke(next + 8, last);
+}
+/// Writes a UNICODE_STRING with room for a zero.
+pub fn unicode(at: u64, text: u64, count: u64) {
+    poke16(at, 2 * count);
+    poke16(at + 2, 2 * count + 2);
+    poke(at + 8, text);
+}
+
+/// Loads a DLL and what it needs, without running any of its code.
+fn bring<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, u64> {
+    match loaded(s, wanted) { Some(m) => { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
+    if depth > 64 { return Err(DLL_NOT_FOUND); }
+    let wanted = with_extension(s, api_set(s, wanted));
+    let Some((at, system)) = search(s, wanted, from) else { return Err(DLL_NOT_FOUND); };
+    let m = enter(s, at, system)?;
+    poke(m + REFERENCES, 1);
+    match bind(s, m, depth + 1) {
+        Ok(()) => Ok(m),
+        Err(e) => { drop(s, m); Err(e) }
+    }
+}
+
+/// Leads every import of a module to its function.
+fn bind<S: Sys>(s: &S, m: u64, depth: u64) -> Result<(), u64> {
+    let i = image(m);
+    let (start, size) = i.directory(s, pe::IMPORTS);
+    if start == 0 || size == 0 { return Ok(()); }
+    let mut needs = Buffer::new(s);
+    let folder = if peek(m + STATE) & SYSTEM != 0 { NONE } else { let p = full_path(m); p.first(p.after_last(92)) };
+    let mut at = start;
+    loop {
+        let d = i.at(s, at, 20)?;
+        let (lookup, library, table) = (peek32(d), peek32(d + 12), peek32(d + 16));
+        if library == 0 || table == 0 { break; }
+        let (from, n) = i.text(s, library)?;
+        let (wanted, _) = text::widen(s, text::ANSI, from, n);
+        let other = match bring(s, wanted, folder, depth) {
+            Ok(other) => other,
+            Err(e) => {
+                if e == DLL_NOT_FOUND { say(s, &[(b"", name(m)), (b" needs ", wanted), (b", which is neither part of Mast nor beside the program", NONE)]); }
+                return Err(e);
+            }
+        };
+        needs.u64(other);
+        let mut k = 0u64;
+        loop {
+            let entry = peek(i.at(s, (if lookup != 0 { lookup } else { table }) + 8 * k, 8)?);
+            if entry == 0 { break; }
+            let target = if entry >> 63 != 0 { by_number(s, other, entry & 0xFFFF, depth) } else {
+                let (name_at, count) = i.text(s, (entry & 0x7FFFFFFF) + 2)?;
+                by_name(s, other, name_at, count, depth)
+            };
+            let address = match target {
+                Ok(address) => address,
+                Err(e) => {
+                    let mut missing = Buffer::new(s);
+                    if entry >> 63 != 0 { missing.ascii(b"number "); missing.number(entry & 0xFFFF, true); } else {
+                        let (name_at, count) = i.text(s, (entry & 0x7FFFFFFF) + 2)?;
+                        missing.wide(text::widen(s, text::ANSI, name_at, count).0);
+                    }
+                    say(s, &[(b"", name(m)), (b" needs ", missing.done()), (b" of ", wanted), (b", which isn't there", NONE)]);
+                    return Err(if e == DLL_NOT_FOUND { e } else { ENTRYPOINT_NOT_FOUND });
+                }
+            };
+            let slot = table + 8 * k;
+            i.at(s, slot, 8)?;
+            poke(i.base + slot, address);
+            k += 1;
+        }
+        at += 20;
+    }
+    needs.u64(0);
+    let kept = keep(needs.size);
+    copy(kept, needs.at, needs.size);
+    poke(m + NEEDS, kept);
+    Ok(())
+}
+
+fn follow<S: Sys>(s: &S, export: Export, depth: u64) -> Result<u64, u64> {
+    match export {
+        Export::At(address) => Ok(address),
+        Export::Forward(at, count) => {
+            if depth > 64 { return Err(ENTRYPOINT_NOT_FOUND); }
+            let mut dot = count;
+            while dot > 0 && peek8(at + dot - 1) != 46 { dot -= 1; }
+            if dot < 2 { return Err(ENTRYPOINT_NOT_FOUND); }
+            let (library, _) = text::widen(s, text::ANSI, at, dot - 1);
+            let m = bring(s, library, NONE, depth + 1)?;
+            if peek8(at + dot) == 35 {
+                let (digits, _) = text::widen(s, text::ANSI, at + dot + 1, count - dot - 1);
+                return by_number(s, m, text::number(digits, 10).0, depth + 1);
+            }
+            by_name(s, m, at + dot, count - dot, depth + 1)
+        }
+    }
+}
+pub fn by_name<S: Sys>(s: &S, m: u64, name: u64, count: u64, depth: u64) -> Result<u64, u64> { follow(s, pe::by_name(s, image(m), name, count)?, depth) }
+pub fn by_number<S: Sys>(s: &S, m: u64, number: u64, depth: u64) -> Result<u64, u64> { follow(s, pe::by_ordinal(s, image(m), number)?, depth) }
+
+/// An export of one of Mast's own DLLs, for the runtime itself.
+pub fn own<S: Sys>(s: &S, m: u64, name: &[u8]) -> u64 {
+    let mut b = Buffer::new(s);
+    b.text(name);
+    match by_name(s, m, b.at, b.size, 0) { Ok(at) => at, Err(_) => 0 }
+}
+
+/// Gives a module with thread-local storage its number and the thread its block.
+fn tls<S: Sys>(s: &S, m: u64) -> Result<(), u64> {
+    let i = image(m);
+    let (start, size) = i.directory(s, pe::TLS);
+    if start == 0 || size < 40 || peek(m + TLS_NUMBER) != 0 { return Ok(()); }
+    let d = i.at(s, start, 40)?;
+    let number = s.p(TLS_USED);
+    s.set_p(TLS_USED, number + 1);
+    poke(m + TLS_NUMBER, number + 1);
+    match s.w32(peek(d + 16), number) { Ok(()) => {}, Err(_) => return Err(INVALID_IMAGE_FORMAT) }
+    tls_block(s, m)
+}
+
+/// The thread's copy of a module's thread-local storage.
+pub fn tls_block<S: Sys>(s: &S, m: u64) -> Result<(), u64> {
+    let number = peek(m + TLS_NUMBER) - 1;
+    let i = image(m);
+    let (start, _) = i.directory(s, pe::TLS);
+    let d = i.at(s, start, 40)?;
+    let (from, until, zeros) = (peek(d), peek(d + 8), peek32(d + 32));
+    if until < from || until - from > i.size || zeros > 0x7FFFFFFF { return Err(INVALID_IMAGE_FORMAT); }
+    let teb = s.t(TEB);
+    // The array grows by sixteen. Windows too leaves the old one to threads that still read it.
+    let old = peek(teb + 0x58);
+    if number & 15 == 0 {
+        let new = crate::process::guest_keep(s, 8 * (number + 16));
+        if new == 0 { return Err(NO_MEMORY); }
+        if old != 0 { copy(new, old, 8 * number); }
+        poke(teb + 0x58, new);
+    }
+    let block = crate::process::guest_keep(s, until - from + zeros + 16);
+    if block == 0 { return Err(NO_MEMORY); }
+    match s.span(from, until - from, READ) { Ok(at) => copy(block, at, until - from), Err(_) => return Err(INVALID_IMAGE_FORMAT) }
+    poke(peek(teb + 0x58) + 8 * number, block);
+    Ok(())
+}
+
+fn tls_calls<S: Sys>(s: &S, m: u64, reason: u64) -> Result<(), Fault> {
+    if peek(m + TLS_NUMBER) == 0 { return Ok(()); }
+    let i = image(m);
+    let (start, _) = i.directory(s, pe::TLS);
+    let mut list = s.r64(i.base + start + 24)?;
+    while list != 0 {
+        let function = s.r64(list)?;
+        if function == 0 { break; }
+        s.call(function, &[i.base, reason, 0])?;
+        list += 8;
+    }
+    Ok(())
+}
+
+/// Runs the start-up code of what a module needs, and then its own. `fixed` tells its DllMain that the program
+/// itself imports it.
+fn start<S: Sys>(s: &S, m: u64, fixed: bool) -> Result<bool, Fault> {
+    if peek(m + STATE) & (STARTED | STARTING) != 0 { return Ok(true); }
+    poke(m + STATE, peek(m + STATE) | STARTING);
+    let mut list = peek(m + NEEDS);
+    while list != 0 && peek(list) != 0 {
+        if !start(s, peek(list), fixed)? { return Ok(false); }
+        list += 8;
+    }
+    if m == nth(s, 0) { return Ok(true); }
+    let loader = peek(s.p(PEB) + 0x18);
+    if peek(m + LINKS) != 0 { append(loader + 0x30, peek(m + LINKS) + 0x20); }
+    poke(m + STATE, peek(m + STATE) & !STARTING | STARTED);
+    if peek(m + STATE) & SYSTEM != 0 { return Ok(true); }
+    tls_calls(s, m, ATTACH)?;
+    if peek(m + ENTRY) == 0 { return Ok(true); }
+    let result = s.call(peek(m + ENTRY), &[peek(m + BASE), ATTACH, if fixed { 1 } else { 0 }])?;
+    Ok(result & 0xFFFFFFFF != 0)
+}
+
+/// Loads the program: its image and everything it imports. `None` with a status is a program that can't start.
+pub fn program<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
+    let m = enter(s, at, false)?;
+    poke(m + REFERENCES, 1);
+    poke(m + STATE, PINNED);
+    poke(s.p(PEB) + 0x10, peek(m + BASE));
+    // ntdll and kernel32 are in every process, also one that imports neither.
+    for library in [ascii(s, b"ntdll.dll"), ascii(s, b"kernelbase.dll"), ascii(s, b"kernel32.dll")].iter() {
+        let other = bring(s, *library, NONE, 0)?;
+        poke(other + STATE, peek(other + STATE) | PINNED);
+    }
+    Ok(m)
+}
+
+/// What is left to do before the program's entry point runs: its imports, its storage, and the DLLs' code.
+pub fn begin<S: Sys>(s: &S, m: u64) -> Result<u64, Fault> {
+    match bind(s, m, 0) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        match tls(s, nth(s, i)) { Ok(()) => {}, Err(e) => return Ok(e) }
+        i += 1;
+    }
+    if !start(s, m, true)? { return Ok(DLL_INIT_FAILED); }
+    tls_calls(s, m, ATTACH)?;
+    Ok(0)
+}
+
+/// LoadLibrary: the module, or a status.
+pub fn load<S: Sys>(s: &S, wanted: Wide) -> Result<Result<u64, u64>, Fault> {
+    let before = s.p(MODULE_COUNT);
+    let m = match bring(s, wanted, NONE, 0) { Ok(m) => m, Err(e) => return Ok(Err(e)) };
+    let mut i = before;
+    while i < s.p(MODULE_COUNT) {
+        match tls(s, nth(s, i)) { Ok(()) => {}, Err(e) => { drop(s, m); return Ok(Err(e)); } }
+        i += 1;
+    }
+    if !start(s, m, false)? {
+        poke(m + STATE, peek(m + STATE) & !STARTED);
+        drop(s, m);
+        return Ok(Err(DLL_INIT_FAILED));
+    }
+    Ok(Ok(m))
+}
+
+/// FreeLibrary, with the modules that only this one needed.
+pub fn unload<S: Sys>(s: &S, m: u64) -> Result<(), Fault> {
+    if peek(m + STATE) & PINNED != 0 { return Ok(()); }
+    let left = peek(m + REFERENCES) - 1;
+    poke(m + REFERENCES, left);
+    if left != 0 { return Ok(()); }
+    if peek(m + STATE) & STARTED != 0 && peek(m + STATE) & SYSTEM == 0 {
+        poke(m + STATE, peek(m + STATE) & !STARTED);
+        if peek(m + ENTRY) != 0 { s.call(peek(m + ENTRY), &[peek(m + BASE), DETACH, 0])?; }
+        tls_calls(s, m, DETACH)?;
+    }
+    let mut list = peek(m + NEEDS);
+    poke(m + NEEDS, 0);
+    let kept = list;
+    while list != 0 && peek(list) != 0 { unload(s, peek(list))?; list += 8; }
+    if kept != 0 { give_back(kept); }
+    drop(s, m);
+    Ok(())
+}
+
+/// Takes a module out of the process. The system's DLLs stay, since they cost nothing.
+fn drop<S: Sys>(s: &S, m: u64) {
+    if peek(m + STATE) & (SYSTEM | PINNED) != 0 { return; }
+    let count = s.p(MODULE_COUNT);
+    let mut i = 0u64;
+    while i < count && nth(s, i) != m { i += 1; }
+    if i == count { return; }
+    copy(s.p(MODULES) + 8 * i, s.p(MODULES) + 8 * i + 8, 8 * (count - i - 1));
+    s.set_p(MODULE_COUNT, count - 1);
+    let e = peek(m + LINKS);
+    if e != 0 { unlink(e); unlink(e + 0x10); unlink(e + 0x20); crate::heap::free(s, s.p(HEAP), e); }
+    vm::drop_image(s, peek(m + BASE));
+    give_back(peek(m + PATH));
+    if peek(m + NEEDS) != 0 { give_back(peek(m + NEEDS)); }
+    give_back(m);
+}
+
+/// What the DLLs get to do when the process ends, the last started first.
+pub fn end<S: Sys>(s: &S) -> Result<(), Fault> {
+    let mut i = s.p(MODULE_COUNT);
+    if i != 0 { tls_calls(s, nth(s, 0), DETACH)?; }
+    while i > 1 {
+        i -= 1;
+        if i < s.p(MODULE_COUNT) {
+            let m = nth(s, i);
+            if peek(m + STATE) & (STARTED | SYSTEM) == STARTED {
+                poke(m + STATE, peek(m + STATE) & !STARTED);
+                if peek(m + ENTRY) != 0 { s.call(peek(m + ENTRY), &[peek(m + BASE), DETACH, 1])?; }
+                tls_calls(s, m, DETACH)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn pin(m: u64) { poke(m + STATE, peek(m + STATE) | PINNED); }
+pub fn quiet(m: u64) { poke(m + STATE, peek(m + STATE) | QUIET); }
+pub fn clear_block(at: u64, size: u64) { fill(at, 0, size); }

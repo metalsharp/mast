@@ -357,6 +357,13 @@ class Entry:
         self.map, self.opcode, self.pfx, self.digit, self.register, self.w = (
             int(it) for it in (map, opcode, pfx, digit, register, w))
         self.valid, self.line = length != "-", line
+        if self.map == 0 and (0xD8 <= self.opcode <= 0xDF or self.opcode == 0x9B):
+            # x87 tells its instructions apart by all of the ModRM byte, and so `x87.rt` does that. The size is
+            # that of an environment's fields.
+            self.valid, self.lock, self.text = True, False, f"x87 {self.opcode:x}"
+            self.modrm, self.constant = self.opcode != 0x9B, 0
+            self.fields = dict(op="X87", size=1 if self.pfx in (1, 4, 5) and not self.w else 2)
+            return
         if not self.valid:
             return
         self.lock, self.text = lock == "L", canonical(text, self.map, self.opcode, self.digit, self.register)

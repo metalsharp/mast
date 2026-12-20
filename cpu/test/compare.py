@@ -8,7 +8,7 @@ import collections
 import sys
 
 NAMES = (["stop", "rip"] + "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15 flags mxcsr".split()
-         + [f"xmm{i}" for i in range(16)] + ["memory"])
+         + [f"xmm{i}" for i in range(16)] + ["memory", "control", "status", "tags"] + [f"r{i}" for i in range(8)])
 
 
 def main():
@@ -38,6 +38,8 @@ def main():
             undefined = values[0] ^ values[-1]
             if name == "flags":
                 undefined |= 0x10000  # RF, which no program sees
+            if name == "status" and op[4:] in ("d9_f0", "d9_f1", "d9_f2", "d9_f3", "d9_f9", "d9_fb", "d9_fe", "d9_ff"):
+                undefined |= 0x200  # the processor picks the last bit, and C1 is about that
             if (int(mine[i], 16) ^ values[0]) & ~undefined:
                 wrong.append(f"{name} {mine[i]}, model {answers[0][i]}" + (f" but for {undefined:x}" if undefined else ""))
         if wrong:
@@ -47,7 +49,7 @@ def main():
                 fields = case.split()
                 print(f"{op} {fields[0]}\n    " + "\n    ".join(wrong[:4]))
                 print("    from", " ".join(f"{n}={v}" for n, v in zip(NAMES[2:20], fields[1:19])))
-                print("    ", " ".join(fields[19:22]), fields[35])
+                print("    ", " ".join(fields[19:22] if op[:3] != "X87" else fields[36:47]), fields[35])
         else:
             agree += 1
     print(f"{len(tried)} operations: {agree} cases agree, {sum(differ.values())} differ, {sum(silent.values())} have no answer")

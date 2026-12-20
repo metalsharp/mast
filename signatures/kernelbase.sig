@@ -1,0 +1,490 @@
+# kernelbase.dll, which has most of what kernel32.dll exports.
+dll kernelbase.dll 0x180800000
+
+module k_base errhandlingapi
+GetLastError u32() implemented
+SetLastError void(u32) implemented
+GetErrorMode u32() implemented
+SetErrorMode u32(u32) implemented
+SetThreadErrorMode bool(u32,ptr) implemented
+RaiseException void(u32,u32,u32,ptr) implemented
+SetUnhandledExceptionFilter ptr(ptr) implemented
+UnhandledExceptionFilter i32(ptr) partial
+
+module k_base debugapi
+IsDebuggerPresent bool() implemented
+CheckRemoteDebuggerPresent bool(handle,ptr) implemented
+OutputDebugStringW void(wstr) implemented
+OutputDebugStringA void(str) implemented
+
+module k_base winbase
+FormatMessageW u32(u32,ptr,u32,u32,ptr,u32,ptr) partial
+FormatMessageA u32(u32,ptr,u32,u32,ptr,u32,ptr) partial
+SetThreadAffinityMask u64(handle,u64) partial
+GetProcessAffinityMask bool(handle,ptr,ptr) implemented
+SetProcessAffinityMask bool(handle,u64) partial
+GetComputerNameA bool(ptr,ptr) implemented
+GetComputerNameW bool(ptr,ptr) implemented
+LocalAlloc ptr(u32,u64) implemented
+LocalFree ptr(ptr) implemented
+LocalSize u64(ptr) implemented
+LocalReAlloc ptr(ptr,u64,u32) implemented
+LocalLock ptr(ptr) implemented
+LocalUnlock bool(ptr) implemented
+LocalFlags u32(ptr) partial
+GetActiveProcessorCount u32(u16) implemented
+VerifyVersionInfoW bool(ptr,u32,u64) implemented
+CreateSemaphoreA handle(ptr,i32,i32,str) implemented
+
+module k_base processthreadsapi
+GetCurrentProcess handle() implemented
+GetCurrentThread handle() implemented
+GetCurrentProcessId u32() implemented
+GetCurrentThreadId u32() implemented
+GetProcessId u32(handle) implemented
+GetThreadId u32(handle) implemented
+OpenProcess handle(u32,bool,u32) partial
+ExitProcess void(u32) implemented
+ExitThread void(u32) partial
+TerminateProcess bool(handle,u32) implemented
+GetExitCodeProcess bool(handle,ptr) implemented
+GetExitCodeThread bool(handle,ptr) implemented
+GetStartupInfoW void(ptr) implemented
+GetStartupInfoA void(ptr) partial winbase
+GetCurrentProcessorNumber u32() partial
+GetPriorityClass u32(handle) implemented
+SetPriorityClass bool(handle,u32) partial
+GetThreadPriority i32(handle) implemented
+SetThreadPriority bool(handle,i32) partial
+GetProcessTimes bool(handle,ptr,ptr,ptr,ptr) partial
+IsProcessorFeaturePresent bool(u32) implemented
+FlushInstructionCache bool(handle,ptr,u64) implemented
+FlushProcessWriteBuffers void() implemented
+SwitchToThread bool() implemented
+TlsAlloc u32() implemented
+TlsFree bool(u32) implemented
+TlsGetValue ptr(u32) implemented
+TlsSetValue bool(u32,ptr) implemented
+CreateThread handle(ptr,u64,ptr,ptr,u32,ptr) stub 0 120
+CreateRemoteThread handle(handle,ptr,u64,ptr,ptr,u32,ptr) stub 0 120
+ResumeThread u32(handle) stub 0xFFFFFFFF 120
+SuspendThread u32(handle) stub 0xFFFFFFFF 120
+CreateProcessW bool(wstr,wstr,ptr,ptr,bool,u32,ptr,wstr,ptr,ptr) stub 0 120
+CreateProcessA bool(str,str,ptr,ptr,bool,u32,ptr,str,ptr,ptr) stub 0 120
+GetThreadContext bool(handle,ptr) stub 0 120
+SetThreadContext bool(handle,ptr) stub 0 120
+QueueUserAPC u32(ptr,handle,u64) stub 0 120
+
+module k_base processenv
+GetCommandLineW ptr() implemented
+GetCommandLineA ptr() implemented
+GetEnvironmentStringsW ptr() implemented
+GetEnvironmentStringsA ptr() implemented -
+FreeEnvironmentStringsW bool(ptr) implemented
+FreeEnvironmentStringsA bool(ptr) implemented
+GetEnvironmentVariableW u32(wstr,ptr,u32) implemented
+GetEnvironmentVariableA u32(str,ptr,u32) implemented winbase
+SetEnvironmentVariableW bool(wstr,wstr) implemented
+SetEnvironmentVariableA bool(str,str) implemented winbase
+ExpandEnvironmentStringsW u32(wstr,ptr,u32) implemented
+ExpandEnvironmentStringsA u32(str,ptr,u32) implemented
+
+module k_base sysinfoapi
+GetSystemInfo void(ptr) implemented
+GetNativeSystemInfo void(ptr) implemented
+GetVersion u32() implemented
+GetVersionExW bool(ptr) implemented
+GetVersionExA bool(ptr) implemented
+GlobalMemoryStatusEx bool(ptr) partial
+GetSystemDirectoryW u32(ptr,u32) implemented
+GetSystemDirectoryA u32(ptr,u32) implemented
+GetWindowsDirectoryW u32(ptr,u32) implemented
+GetWindowsDirectoryA u32(ptr,u32) implemented
+GetComputerNameExW bool(u32,ptr,ptr) partial
+VerSetConditionMask u64(u64,u32,u8) implemented winnt
+
+module k_base wow64apiset
+IsWow64Process bool(handle,ptr) implemented
+
+module k_base synchapi
+Sleep void(u32) implemented
+SleepEx u32(u32,bool) partial
+CreateEventW handle(ptr,bool,bool,wstr) partial
+CreateEventA handle(ptr,bool,bool,str) partial
+CreateEventExW handle(ptr,wstr,u32,u32) partial
+OpenEventW handle(u32,bool,wstr) partial
+SetEvent bool(handle) implemented
+ResetEvent bool(handle) implemented
+CreateMutexW handle(ptr,bool,wstr) partial
+CreateMutexA handle(ptr,bool,str) partial
+CreateMutexExW handle(ptr,wstr,u32,u32) partial
+OpenMutexW handle(u32,bool,wstr) partial
+ReleaseMutex bool(handle) implemented
+CreateSemaphoreW handle(ptr,i32,i32,wstr) partial
+CreateSemaphoreExW handle(ptr,i32,i32,wstr,u32,u32) partial
+ReleaseSemaphore bool(handle,i32,ptr) implemented
+WaitForSingleObject u32(handle,u32) partial
+WaitForSingleObjectEx u32(handle,u32,bool) partial
+WaitForMultipleObjects u32(u32,ptr,bool,u32) partial
+WaitForMultipleObjectsEx u32(u32,ptr,bool,u32,bool) partial
+InitializeCriticalSection void(ptr) implemented
+InitializeCriticalSectionAndSpinCount bool(ptr,u32) implemented
+InitializeCriticalSectionEx bool(ptr,u32,u32) implemented
+SleepConditionVariableCS bool(ptr,ptr,u32) partial
+SleepConditionVariableSRW bool(ptr,ptr,u32,u32) partial
+InitOnceBeginInitialize bool(ptr,u32,ptr,ptr) implemented
+InitOnceComplete bool(ptr,u32,ptr) implemented
+InitOnceExecuteOnce bool(ptr,ptr,ptr,ptr) implemented
+
+module k_base fibersapi
+FlsAlloc u32(ptr) partial
+FlsFree bool(u32) implemented
+FlsGetValue ptr(u32) implemented
+FlsSetValue bool(u32,ptr) implemented
+
+module k_base libloaderapi
+GetModuleHandleW handle(wstr) implemented
+GetModuleHandleA handle(str) implemented
+GetModuleHandleExW bool(u32,ptr,ptr) implemented
+GetModuleHandleExA bool(u32,ptr,ptr) implemented
+GetModuleFileNameW u32(handle,ptr,u32) implemented
+GetModuleFileNameA u32(handle,ptr,u32) implemented
+GetProcAddress ptr(handle,ptr) implemented
+LoadLibraryW handle(wstr) implemented
+LoadLibraryA handle(str) implemented
+LoadLibraryExW handle(wstr,handle,u32) partial
+LoadLibraryExA handle(str,handle,u32) partial
+FreeLibrary bool(handle) implemented
+DisableThreadLibraryCalls bool(handle) implemented
+FindResourceExW ptr(handle,ptr,ptr,u16) implemented
+FindResourceW ptr(handle,ptr,ptr) implemented winbase
+LoadResource ptr(handle,ptr) implemented
+LockResource ptr(ptr) implemented
+FreeResource bool(ptr) implemented
+SizeofResource u32(handle,ptr) implemented
+
+module k_base memoryapi
+VirtualAlloc ptr(ptr,u64,u32,u32) implemented
+VirtualAllocEx ptr(handle,ptr,u64,u32,u32) partial
+VirtualFree bool(ptr,u64,u32) implemented
+VirtualFreeEx bool(handle,ptr,u64,u32) partial
+VirtualProtect bool(ptr,u64,u32,ptr) implemented
+VirtualProtectEx bool(handle,ptr,u64,u32,ptr) partial
+VirtualQuery u64(ptr,ptr,u64) implemented
+VirtualQueryEx u64(handle,ptr,ptr,u64) partial
+VirtualLock bool(ptr,u64) partial
+VirtualUnlock bool(ptr,u64) partial
+ReadProcessMemory bool(handle,ptr,ptr,u64,ptr) partial
+WriteProcessMemory bool(handle,ptr,ptr,u64,ptr) partial
+CreateFileMappingW handle(handle,ptr,u32,u32,u32,wstr) stub 0 120
+MapViewOfFile ptr(handle,u32,u32,u32,u64) stub 0 120
+UnmapViewOfFile bool(ptr) stub 0 120
+
+module k_base heapapi
+GetProcessHeap handle() implemented
+GetProcessHeaps u32(u32,ptr) implemented
+HeapCreate handle(u32,u64,u64) implemented
+HeapDestroy bool(handle) implemented
+HeapValidate bool(handle,u32,ptr) implemented
+HeapSetInformation bool(handle,u32,ptr,u64) partial
+HeapQueryInformation bool(handle,u32,ptr,u64,ptr) partial
+HeapCompact u64(handle,u32) partial
+HeapLock bool(handle) implemented
+HeapUnlock bool(handle) implemented
+
+module k_files fileapi
+CreateFileW handle(wstr,u32,u32,ptr,u32,u32,handle) implemented
+CreateFileA handle(str,u32,u32,ptr,u32,u32,handle) implemented
+CreateFile2 handle(wstr,u32,u32,u32,ptr) implemented
+ReadFile bool(handle,ptr,u32,ptr,ptr) implemented
+WriteFile bool(handle,ptr,u32,ptr,ptr) implemented
+FlushFileBuffers bool(handle) implemented
+SetFilePointerEx bool(handle,u64,ptr,u32) implemented
+SetFilePointer u32(handle,u32,ptr,u32) implemented
+GetFileSizeEx bool(handle,ptr) implemented
+GetFileSize u32(handle,ptr) implemented
+SetEndOfFile bool(handle) implemented
+GetFileType u32(handle) implemented
+LockFile bool(handle,u32,u32,u32,u32) partial
+UnlockFile bool(handle,u32,u32,u32,u32) partial
+LockFileEx bool(handle,u32,u32,u32,u32,ptr) partial
+UnlockFileEx bool(handle,u32,u32,u32,ptr) partial
+GetFileTime bool(handle,ptr,ptr,ptr) implemented
+SetFileTime bool(handle,ptr,ptr,ptr) partial
+GetFileAttributesW u32(wstr) implemented
+GetFileAttributesA u32(str) implemented
+GetFileAttributesExW bool(wstr,u32,ptr) implemented
+GetFileAttributesExA bool(str,u32,ptr) implemented
+SetFileAttributesW bool(wstr,u32) partial
+SetFileAttributesA bool(str,u32) partial
+DeleteFileW bool(wstr) implemented
+DeleteFileA bool(str) implemented
+RemoveDirectoryW bool(wstr) implemented
+RemoveDirectoryA bool(str) implemented
+CreateDirectoryW bool(wstr,ptr) implemented
+CreateDirectoryA bool(str,ptr) implemented
+FindFirstFileW handle(wstr,ptr) implemented
+FindFirstFileA handle(str,ptr) implemented
+FindFirstFileExW handle(wstr,u32,ptr,u32,ptr,u32) partial
+FindFirstFileExA handle(str,u32,ptr,u32,ptr,u32) partial
+FindNextFileW bool(handle,ptr) implemented
+FindNextFileA bool(handle,ptr) implemented
+FindClose bool(handle) implemented
+GetFileInformationByHandle bool(handle,ptr) implemented
+SetFileInformationByHandle bool(handle,u32,ptr,u32) partial
+GetFinalPathNameByHandleW u32(handle,ptr,u32,u32) partial
+GetFullPathNameW u32(wstr,u32,ptr,ptr) implemented
+GetFullPathNameA u32(str,u32,ptr,ptr) implemented
+GetLongPathNameW u32(wstr,ptr,u32) partial
+GetLongPathNameA u32(str,ptr,u32) partial
+GetShortPathNameW u32(wstr,ptr,u32) partial
+GetTempPathW u32(u32,ptr) implemented
+GetTempPathA u32(u32,ptr) implemented
+GetTempPath2W u32(u32,ptr) implemented
+GetTempFileNameW u32(wstr,wstr,u32,ptr) implemented
+GetTempFileNameA u32(str,str,u32,ptr) implemented
+GetDriveTypeW u32(wstr) implemented
+GetDriveTypeA u32(str) implemented
+GetLogicalDrives u32() implemented
+GetDiskFreeSpaceExW bool(wstr,ptr,ptr,ptr) implemented
+GetDiskFreeSpaceExA bool(str,ptr,ptr,ptr) implemented
+GetDiskFreeSpaceW bool(wstr,ptr,ptr,ptr,ptr) implemented
+GetVolumeInformationW bool(wstr,ptr,u32,ptr,ptr,ptr,ptr,u32) partial
+
+module k_files handleapi
+CloseHandle bool(handle) implemented
+DuplicateHandle bool(handle,handle,handle,ptr,u32,bool,u32) partial
+GetHandleInformation bool(handle,ptr) partial
+SetHandleInformation bool(handle,u32,u32) partial
+CompareObjectHandles bool(handle,handle) implemented
+
+module k_files ioapiset
+GetOverlappedResult bool(handle,ptr,ptr,bool) partial
+CancelIo bool(handle) implemented
+CancelIoEx bool(handle,ptr) implemented
+
+module k_files winbase
+GetShortPathNameA u32(str,ptr,u32) partial
+CopyFileW bool(wstr,wstr,bool) implemented
+CopyFileA bool(str,str,bool) implemented
+MoveFileExW bool(wstr,wstr,u32) partial
+MoveFileExA bool(str,str,u32) partial
+MoveFileW bool(wstr,wstr) implemented
+MoveFileA bool(str,str) implemented
+GetFileInformationByHandleEx bool(handle,u32,ptr,u32) partial
+GetCurrentDirectoryW u32(u32,ptr) implemented
+GetCurrentDirectoryA u32(u32,ptr) implemented
+SetCurrentDirectoryW bool(wstr) implemented
+SetCurrentDirectoryA bool(str) implemented
+
+module k_files processenv
+GetStdHandle handle(u32) implemented
+SetStdHandle bool(u32,handle) implemented
+SearchPathW u32(wstr,wstr,wstr,u32,ptr,ptr) implemented
+SearchPathA u32(str,str,str,u32,ptr,ptr) implemented
+
+module k_files https://learn.microsoft.com/en-us/windows/console/console-functions
+GetConsoleMode bool(handle,ptr) implemented
+SetConsoleMode bool(handle,u32) partial
+WriteConsoleW bool(handle,ptr,u32,ptr,ptr) implemented
+WriteConsoleA bool(handle,ptr,u32,ptr,ptr) implemented
+ReadConsoleW bool(handle,ptr,u32,ptr,ptr) partial
+ReadConsoleA bool(handle,ptr,u32,ptr,ptr) partial
+GetConsoleCP u32() implemented
+GetConsoleOutputCP u32() implemented
+SetConsoleCP bool(u32) partial
+SetConsoleOutputCP bool(u32) partial
+SetConsoleCtrlHandler bool(ptr,bool) partial
+GetConsoleWindow handle() partial
+AllocConsole bool() partial
+FreeConsole bool() partial
+GetConsoleScreenBufferInfo bool(handle,ptr) partial
+SetConsoleTextAttribute bool(handle,u16) partial
+SetConsoleCursorPosition bool(handle,u32) partial
+SetConsoleTitleW bool(wstr) partial
+SetConsoleTitleA bool(str) partial
+GetConsoleTitleW u32(ptr,u32) partial
+FlushConsoleInputBuffer bool(handle) implemented
+ReadConsoleInputW bool(handle,ptr,u32,ptr) stub 0 120
+PeekConsoleInputW bool(handle,ptr,u32,ptr) stub 0 120
+GetNumberOfConsoleInputEvents bool(handle,ptr) stub 0 120
+FillConsoleOutputCharacterW bool(handle,u16,u32,u32,ptr) stub 0 120
+FillConsoleOutputAttribute bool(handle,u16,u32,u32,ptr) stub 0 120
+CreatePipe bool(ptr,ptr,ptr,u32) stub 0 120 namedpipeapi
+PeekNamedPipe bool(handle,ptr,u32,ptr,ptr,ptr) stub 0 120 namedpipeapi
+
+module k_text stringapiset
+MultiByteToWideChar i32(u32,u32,ptr,i32,ptr,i32) implemented
+WideCharToMultiByte i32(u32,u32,ptr,i32,ptr,i32,ptr,ptr) implemented
+GetStringTypeW bool(u32,ptr,i32,ptr) partial
+GetStringTypeExW bool(u32,u32,ptr,i32,ptr) partial
+CompareStringW i32(u32,u32,ptr,i32,ptr,i32) partial
+CompareStringEx i32(wstr,u32,ptr,i32,ptr,i32,ptr,ptr,u64) partial
+CompareStringOrdinal i32(ptr,i32,ptr,i32,bool) implemented
+
+module k_text winnls
+CompareStringA i32(u32,u32,ptr,i32,ptr,i32) partial
+GetACP u32() implemented
+GetOEMCP u32() implemented
+IsValidCodePage bool(u32) implemented
+IsDBCSLeadByte bool(u8) implemented
+IsDBCSLeadByteEx bool(u32,u8) implemented
+GetCPInfo bool(u32,ptr) implemented
+GetCPInfoExW bool(u32,u32,ptr) implemented
+FindNLSStringEx i32(wstr,u32,ptr,i32,ptr,i32,ptr,ptr,ptr,u64) partial
+LCMapStringW i32(u32,u32,ptr,i32,ptr,i32) partial
+LCMapStringEx i32(wstr,u32,ptr,i32,ptr,i32,ptr,ptr,u64) partial
+GetLocaleInfoW i32(u32,u32,ptr,i32) partial
+GetLocaleInfoA i32(u32,u32,ptr,i32) partial
+GetLocaleInfoEx i32(wstr,u32,ptr,i32) partial
+GetUserDefaultLCID u32() implemented
+GetSystemDefaultLCID u32() implemented
+GetThreadLocale u32() implemented
+SetThreadLocale bool(u32) partial
+GetUserDefaultLangID u16() implemented
+GetSystemDefaultLangID u16() implemented
+GetUserDefaultUILanguage u16() implemented
+GetSystemDefaultUILanguage u16() implemented
+IsValidLocale bool(u32,u32) partial
+IsValidLocaleName bool(wstr) partial
+GetUserDefaultLocaleName i32(ptr,i32) implemented
+GetSystemDefaultLocaleName i32(ptr,i32) implemented
+LCIDToLocaleName i32(u32,ptr,i32,u32) partial
+LocaleNameToLCID u32(wstr,u32) partial
+
+module k_text winbase
+lstrlenW i32(wstr) implemented
+lstrlenA i32(str) implemented
+lstrcpyW ptr(ptr,wstr) implemented
+lstrcpyA ptr(ptr,str) implemented
+lstrcpynW ptr(ptr,wstr,i32) implemented
+lstrcpynA ptr(ptr,str,i32) implemented
+lstrcatW ptr(ptr,wstr) implemented
+lstrcatA ptr(ptr,str) implemented
+lstrcmpW i32(wstr,wstr) implemented
+lstrcmpA i32(str,str) implemented
+lstrcmpiW i32(wstr,wstr) implemented
+lstrcmpiA i32(str,str) implemented
+
+module k_text datetimeapi
+GetDateFormatW i32(u32,u32,ptr,wstr,ptr,i32) partial
+GetDateFormatA i32(u32,u32,ptr,str,ptr,i32) partial
+GetDateFormatEx i32(wstr,u32,ptr,wstr,ptr,i32,wstr) partial
+GetTimeFormatW i32(u32,u32,ptr,wstr,ptr,i32) partial
+GetTimeFormatA i32(u32,u32,ptr,str,ptr,i32) partial
+GetTimeFormatEx i32(wstr,u32,ptr,wstr,ptr,i32) partial
+
+module k_text sysinfoapi
+GetSystemTime void(ptr) implemented
+GetLocalTime void(ptr) implemented
+GetSystemTimeAsFileTime void(ptr) implemented
+GetSystemTimePreciseAsFileTime void(ptr) implemented
+GetTickCount u32() implemented
+GetTickCount64 u64() implemented
+GetSystemTimeAdjustment bool(ptr,ptr,ptr) implemented
+
+module k_text timezoneapi
+SystemTimeToFileTime bool(ptr,ptr) implemented
+FileTimeToSystemTime bool(ptr,ptr) implemented
+GetTimeZoneInformation u32(ptr) partial
+GetDynamicTimeZoneInformation u32(ptr) partial
+SystemTimeToTzSpecificLocalTime bool(ptr,ptr,ptr) partial
+TzSpecificLocalTimeToSystemTime bool(ptr,ptr,ptr) partial
+
+module k_text fileapi
+FileTimeToLocalFileTime bool(ptr,ptr) implemented
+LocalFileTimeToFileTime bool(ptr,ptr) implemented
+CompareFileTime i32(ptr,ptr) implemented
+
+module k_text profileapi
+QueryPerformanceCounter bool(ptr) implemented
+QueryPerformanceFrequency bool(ptr) implemented
+
+module k_text realtimeapiset
+QueryInterruptTime void(ptr) implemented
+QueryUnbiasedInterruptTime bool(ptr) implemented
+
+module k_reg winreg
+RegOpenKeyExW i32(handle,wstr,u32,u32,ptr) implemented
+RegOpenKeyExA i32(handle,str,u32,u32,ptr) implemented
+RegOpenCurrentUser i32(u32,ptr) implemented
+RegCreateKeyExW i32(handle,wstr,u32,wstr,u32,u32,ptr,ptr,ptr) partial
+RegCreateKeyExA i32(handle,str,u32,str,u32,u32,ptr,ptr,ptr) partial
+RegCloseKey i32(handle) implemented
+RegFlushKey i32(handle) implemented
+RegSetValueExW i32(handle,wstr,u32,u32,ptr,u32) implemented
+RegSetValueExA i32(handle,str,u32,u32,ptr,u32) implemented
+RegSetKeyValueW i32(handle,wstr,wstr,u32,ptr,u32) implemented
+RegQueryValueExW i32(handle,wstr,ptr,ptr,ptr,ptr) implemented
+RegQueryValueExA i32(handle,str,ptr,ptr,ptr,ptr) implemented
+RegGetValueW i32(handle,wstr,wstr,u32,ptr,ptr,ptr) implemented
+RegGetValueA i32(handle,str,str,u32,ptr,ptr,ptr) implemented
+RegDeleteValueW i32(handle,wstr) implemented
+RegDeleteValueA i32(handle,str) implemented
+RegDeleteKeyExW i32(handle,wstr,u32,u32) implemented
+RegDeleteKeyExA i32(handle,str,u32,u32) implemented
+RegDeleteTreeW i32(handle,wstr) implemented
+RegDeleteTreeA i32(handle,str) implemented
+RegEnumKeyExW i32(handle,u32,ptr,ptr,ptr,ptr,ptr,ptr) implemented
+RegEnumKeyExA i32(handle,u32,ptr,ptr,ptr,ptr,ptr,ptr) implemented
+RegEnumValueW i32(handle,u32,ptr,ptr,ptr,ptr,ptr,ptr) implemented
+RegEnumValueA i32(handle,u32,ptr,ptr,ptr,ptr,ptr,ptr) implemented
+RegQueryInfoKeyW i32(handle,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr) partial
+RegQueryInfoKeyA i32(handle,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr) partial
+
+module k_reg winver
+GetFileVersionInfoSizeW u32(wstr,ptr) implemented
+GetFileVersionInfoSizeA u32(str,ptr) implemented
+GetFileVersionInfoSizeExW u32(u32,wstr,ptr) partial
+GetFileVersionInfoW bool(wstr,u32,u32,ptr) implemented
+GetFileVersionInfoA bool(str,u32,u32,ptr) implemented
+GetFileVersionInfoExW bool(u32,wstr,u32,u32,ptr) partial
+VerQueryValueW bool(ptr,wstr,ptr,ptr) implemented
+VerQueryValueA bool(ptr,str,ptr,ptr) partial
+
+# What kernelbase leads on to ntdll.
+HeapAlloc = ntdll.RtlAllocateHeap
+HeapFree = ntdll.RtlFreeHeap
+HeapReAlloc = ntdll.RtlReAllocateHeap
+HeapSize = ntdll.RtlSizeHeap
+EnterCriticalSection = ntdll.RtlEnterCriticalSection
+LeaveCriticalSection = ntdll.RtlLeaveCriticalSection
+TryEnterCriticalSection = ntdll.RtlTryEnterCriticalSection
+DeleteCriticalSection = ntdll.RtlDeleteCriticalSection
+SetCriticalSectionSpinCount = ntdll.RtlSetCriticalSectionSpinCount
+InitializeSRWLock = ntdll.RtlInitializeSRWLock
+AcquireSRWLockExclusive = ntdll.RtlAcquireSRWLockExclusive
+AcquireSRWLockShared = ntdll.RtlAcquireSRWLockShared
+ReleaseSRWLockExclusive = ntdll.RtlReleaseSRWLockExclusive
+ReleaseSRWLockShared = ntdll.RtlReleaseSRWLockShared
+TryAcquireSRWLockExclusive = ntdll.RtlTryAcquireSRWLockExclusive
+TryAcquireSRWLockShared = ntdll.RtlTryAcquireSRWLockShared
+InitializeConditionVariable = ntdll.RtlInitializeConditionVariable
+WakeConditionVariable = ntdll.RtlWakeConditionVariable
+WakeAllConditionVariable = ntdll.RtlWakeAllConditionVariable
+InitOnceInitialize = ntdll.RtlRunOnceInitialize
+InitializeSListHead = ntdll.RtlInitializeSListHead
+InterlockedPushEntrySList = ntdll.RtlInterlockedPushEntrySList
+InterlockedPopEntrySList = ntdll.RtlInterlockedPopEntrySList
+InterlockedFlushSList = ntdll.RtlInterlockedFlushSList
+QueryDepthSList = ntdll.RtlQueryDepthSList
+EncodePointer = ntdll.RtlEncodePointer
+DecodePointer = ntdll.RtlDecodePointer
+EncodeSystemPointer = ntdll.RtlEncodePointer
+DecodeSystemPointer = ntdll.RtlDecodePointer
+AddVectoredExceptionHandler = ntdll.RtlAddVectoredExceptionHandler
+RemoveVectoredExceptionHandler = ntdll.RtlRemoveVectoredExceptionHandler
+RtlCaptureContext = ntdll.RtlCaptureContext
+RtlLookupFunctionEntry = ntdll.RtlLookupFunctionEntry
+RtlVirtualUnwind = ntdll.RtlVirtualUnwind
+RtlUnwindEx = ntdll.RtlUnwindEx
+RtlUnwind = ntdll.RtlUnwind
+RtlPcToFileHeader = ntdll.RtlPcToFileHeader
+RtlRaiseException = ntdll.RtlRaiseException
+RtlRestoreContext = ntdll.RtlRestoreContext
+RtlCaptureStackBackTrace = ntdll.RtlCaptureStackBackTrace
+CaptureStackBackTrace = ntdll.RtlCaptureStackBackTrace
+RtlAddFunctionTable = ntdll.RtlAddFunctionTable
+RtlDeleteFunctionTable = ntdll.RtlDeleteFunctionTable
+RtlCompareMemory = ntdll.RtlCompareMemory
+DebugBreak = ntdll.DbgBreakPoint

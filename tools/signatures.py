@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+# Copyright 2026 MetalSharp
+# SPDX-License-Identifier: AGPL-3.0-only
+"""signatures.py: makes everything that follows from the signature table.
+
+  signatures.py build CLANG     stub images, thunks, wrappers, the API-set schema and the signature database
+  signatures.py links           the addresses of the pages that describe the functions, one a line
+
+`signatures/README.md` has the format of the tables."""
+
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TABLES = os.path.join(ROOT, 'signatures')
+BUILD = os.path.join(ROOT, 'build')
+STATUSES = ('conformant', 'implemented', 'partial', 'stub')
+TYPES = {'u8': 'b', 'u16': 'h', 'u32': 'w', 'i32': 's', 'u64': 'x', 'i64': 'x', 'i16': 'h', 'ptr': 'x', 'handle': 'x', 'str': 'x', 'wstr': 'x',
+         'bool': 'w', 'status': 'w', 'f32': 'f', 'f64': 'd', 'void': 'v'}
+PAGES = dict(line.split() for line in open(os.path.join(TABLES, 'crt-pages')) if not line.startswith('#'))
+DRIVER = {'wdm', 'ntifs', 'ntddk', 'wudfwdm'}
+HOLDER = '// Copyright 2026 MetalSharp\n// SPDX-License-Identifier: AGPL-3.0-only\n//\n// Made by tools/signatures.py.\n'
+
+
+class Function:
+    """One row: a function, however many DLLs export it."""
+
+    def __init__(self, name, module, result, arguments):
+        self.name, self.module, self.result, self.arguments = name, module, result, arguments
+        self.status, self.doc, self.service, self.id = None, None, None, None
+        self.guest = self.host = False
+        self.fail = None
+
+    @property
+    def key(self):
+        return self.module + '_' + self.name
+
+    @property
+    def kinds(self):
+        return ('h' if self.host else '') + ''.join(TYPES[a] for a in self.arguments) + '_' + TYPES[self.result]
+
+
+class Library:
+    def __init__(self, name, base):
+        self.name, self.base, self.exports, self.data = name, base, {}, {}
+
+
+def page(header, name):
+    if header is None or header == '-':
+        return None
+    if header.startswith('https:'):
+        return header
+    if header == 'crt':
+        return 'https://learn.microsoft.com/en-us/cpp/c-runtime-library/' + PAGES[name] if name in PAGES else None
+    start = 'https://learn.microsoft.com/en-us/windows%s/' % ('-hardware/drivers/ddi' if header in DRIVER else '/win32/api')
+    return '%s%s/nf-%s-%s' % (start, header, header, name.lower())
+
+
+def read():
+    """The libraries in the order of their files, and all functions."""
+    libraries, functions = {}, []
+    order = ['ntdll.sig', 'kernelbase.sig', 'kernel32.sig']
+    names = sorted((f for f in os.listdir(TABLES) if f.endswith('.sig')), key=lambda f: (order.index(f) if f in order else 9, f))
+    for file in names:
+        library, module, header, rows = None, None, None, {}
+        for number, line in enumerate(open(os.path.join(TABLES, file)), 1):
+            line = '' if line.startswith('#') else line.rstrip()
+            words = line.split()
+            if not words:
+                continue
+
+            def wrong(why):
+                sys.exit('%s:%d: %s' % (file, number, why))
+
+            if words[0] == 'dll':
+                library = libraries[words[1]] = Library(words[1], int(words[2], 16))
+            elif words[0] == 'module':
+                module, header = words[1], words[2] if len(words) > 2 else None
+            elif words[0] == 'alias':
+                for name, row in list(library.exports.items()):
+                    if name.startswith(words[2]) and isinstance(row, Function) and row.service is not None:
+                        library.exports[words[1] + name[len(words[2]):]] = row
+            elif words[0] == 'same':
+                # The functions of another DLL, all or those named.
+                source = libraries[words[1]]
+                for name in words[2:] or source.exports:
+                    if name not in source.exports:
+                        wrong('%s has no %s' % (words[1], name))
+                    library.exports.setdefault(name, source.exports[name])
+            elif words[0] == 'data':
+                library.data[words[1]] = int(words[2])
+            elif words[1] == '=':
+                library.exports[words[0]] = words[2]
+            else:
+                if words[0] in library.exports:
+                    wrong(words[0] + ' is there twice')
+                if words[1] == 'guest':
+                    f = Function(words[0], module, 'void', [])
+                    f.guest = True
+                    rest = words[2:]
+                else:
+                    m = re.match(r'(\w+)\(([\w,]*)\)$', words[1])
+                    if not m:
+                        wrong('no signature in ' + line)
+                    arguments = [a for a in m.group(2).split(',') if a]
+                    for t in [m.group(1)] + arguments:
+                        if t not in TYPES:
+                            wrong('no type ' + t)
+                    f = Function(words[0], module, m.group(1), arguments)
+                    rest = words[2:]
+                    if rest and rest[0].startswith('service:'):
+                        f.service = int(rest.pop(0)[8:], 16)
+                    if rest and rest[0].split(':')[0] == 'host':
+                        # A function of the Mac's C library, by its own name or the one given.
+                        f.host = rest.pop(0)[5:] or f.name
+                if not rest or rest[0] not in STATUSES:
+                    wrong('no status for ' + words[0])
+                f.status = rest.pop(0)
+                if f.status == 'stub':
+                    # What it returns and the last error, or - for none.
+                    f.fail = (int(rest[0], 0) & (1 << 64) - 1, None if rest[1] == '-' else int(rest[1], 0))
+                    rest = rest[2:]
+                f.doc = page(rest[0] if rest else header, f.name)
+                library.exports[f.name] = f
+                functions.append(f)
+    for i, f in enumerate(functions):
+        f.id = i + 1
+    for library in libraries.values():
+        for name, row in library.exports.items():
+            if isinstance(row, str):
+                where, other = row.rsplit('.', 1)
+                source = libraries.get(where + '.dll')
+                if source is None or other not in source.exports:
+                    sys.exit('%s: no %s for %s' % (library.name, row, name))
+    return libraries, functions
+
+
+# Machine code of the guest.
+
+def stub(f):
+    number = f.service if f.service is not None else 0x80000000 | f.id
+    if f.service is not None:
+        # mov r10, rcx; mov eax, N; test byte ptr [7FFE0308h], 1; jne +3; syscall; ret; int 2Eh; ret
+        return b'\x4c\x8b\xd1\xb8' + struct.pack('<I', number) + bytes.fromhex('f604250803fe7f01 7503 0f05 c3 cd2e c3')
+    # mov r10, rcx; nop word ptr [rax + rax]; mov eax, N; syscall; ret
+    return b'\x4c\x8b\xd1' + bytes.fromhex('660f1f440000') + b'\xb8' + struct.pack('<I', number) + b'\x0f\x05\xc3'
+
+
+def guest_code(clang):
+    """The functions of guest.s, each as its bytes."""
+    at = os.path.join(BUILD, 'guest.o')
+    subprocess.run([clang, '-target', 'x86_64-pc-windows-gnu', '-c', os.path.join(TABLES, 'guest.s'), '-o', at], check=True)
+    b = open(at, 'rb').read()
+    sections, symbols, count, optional = *struct.unpack_from('<2xH4xII', b), struct.unpack_from('<H', b, 16)[0]
+    for i in range(sections):
+        s = 20 + optional + 40 * i
+        if b[s:s + 8].rstrip(b'\0') == b'.text':
+            size, start = struct.unpack_from('<II', b, s + 16)
+            if struct.unpack_from('<H', b, s + 32)[0]:
+                sys.exit('guest.s has relocations')
+            text, section = b[start:start + size], i + 1
+    strings = symbols + 18 * count
+    found, i = [], 0
+    while i < count:
+        name, value, where, kind, storage, more = struct.unpack_from('<8sIhHBB', b, symbols + 18 * i)
+        if where == section and storage == 2:
+            if name[:4] == b'\0\0\0\0':
+                start = strings + struct.unpack_from('<I', name, 4)[0]
+                name = b[start:b.index(b'\0', start)]
+            found.append((value, name.rstrip(b'\0').decode()))
+        i += 1 + more
+    found.sort()
+    return {name: text[at:(found[i + 1][0] if i + 1 < len(found) else len(text))].rstrip(b'\x90') for i, (at, name) in enumerate(found)}
+
+
+# How the guest functions with a frame undo it: version 1, no prologue, two codes of offset 0. The first gives back
+# 128 bytes, and the second takes rip and rsp from an interrupt's frame.
+UNWIND = {'MastCallbackReturn': struct.pack('<BBBBBBBB', 1, 0, 2, 0, 0, 2 | 15 << 4, 0, 10)}
+
+
+def aligned(n, unit):
+    return (n + unit - 1) // unit * unit
+
+
+def version_resource(library):
+    """A .rsrc section with the version that Windows 11 25H2's DLLs give."""
+    def block(key, value, children=b'', text=False):
+        head = key.encode('utf-16-le') + b'\0\0'
+        body = head + b'\0' * (-(6 + len(head)) % 4) + value
+        if children:
+            body += b'\0' * (-(6 + len(body)) % 4) + children
+        return struct.pack('<HHH', 6 + len(body), len(value) // 2 if text else len(value), int(text)) + body
+
+    def padded(parts):
+        out = b''
+        for p in parts:
+            out += b'\0' * (-len(out) % 4) + p
+        return out
+
+    version = (10, 0, 26100, 1)
+    words = struct.pack('<HHHH', version[1], version[0], version[3], version[2])
+    fixed = struct.pack('<II', 0xFEEF04BD, 0x10000) + words + words + struct.pack('<IIIIIII', 0x3F, 0, 0x40004, 2, 0, 0, 0)
+    texts = [('CompanyName', 'MetalSharp'), ('FileDescription', 'Mast API'), ('FileVersion', '10.0.26100.1'),
+             ('InternalName', library.name), ('OriginalFilename', library.name), ('ProductName', 'Mast'),
+             ('ProductVersion', '10.0.26100.1')]
+    strings = padded([block(k, (v + '\0').encode('utf-16-le'), text=True) for k, v in texts])
+    info = block('VS_VERSION_INFO', fixed, padded([
+        block('StringFileInfo', b'', block('040904B0', b'', strings, True), True),
+        block('VarFileInfo', b'', block('Translation', struct.pack('<HH', 0x409, 1200)), True)]))
+    # Three folders of one entry each: type 16, name 1, language 0x409.
+    tree = b''
+    for level, number in enumerate((16, 1, 0x409)):
+        tree += struct.pack('<IIHHHHII', 0, 0, 0, 0, 0, 1, number, 24 * (level + 1) | (0x80000000 if level < 2 else 0))
+    return lambda rva: tree + struct.pack('<IIII', rva + 88, len(info), 0, 0) + info
+
+
+def image(library, code):
+    """The stub image: a PE32+ DLL with the exports, and nothing that runs when it is loaded."""
+    text, data, places = bytearray(), bytearray(), {}
+    for row in library.exports.values():
+        if isinstance(row, Function) and row.key not in places:
+            places[row.key] = 0x1000 + len(text)
+            body = code[row.name] if row.guest else stub(row)
+            text += body + b'\xcc' * (aligned(len(body), 32) - len(body))
+    for name, size in library.data.items():
+        data += b'\0' * (-len(data) % 16)
+        places['data ' + name] = len(data)
+        data += b'\0' * size
+    names = sorted(list(library.exports) + list(library.data), key=lambda n: n.encode())
+    exports_at = 0x1000 + aligned(len(text), 4096)
+    count = len(names)
+    tables = 40 + 4 * count + 4 * count + 2 * count
+    strings = bytearray(library.name.encode() + b'\0')
+    name_at, target = [], []
+    for name in names:
+        name_at.append(exports_at + tables + len(strings))
+        strings += name.encode() + b'\0'
+    forwards = {}
+    for name in names:
+        row = library.exports.get(name)
+        if isinstance(row, str):
+            forwards[name] = exports_at + tables + len(strings)
+            strings += row.encode() + b'\0'
+    exports_size = tables + len(strings)
+    data_at = exports_at + aligned(exports_size, 4096)
+    for name in names:
+        row = library.exports.get(name)
+        target.append(data_at + places['data ' + name] if name in library.data else forwards[name] if name in forwards else places[row.key])
+    exports = struct.pack('<IIHHIIIIIII', 0, 0, 0, 0, exports_at + tables, 1, count, count, exports_at + 40, exports_at + 40 + 4 * count,
+                          exports_at + 40 + 8 * count)
+    exports += struct.pack('<%dI' % count, *target) + struct.pack('<%dI' % count, *name_at) + struct.pack('<%dH' % count, *range(count)) + strings
+    sections = [(b'.text', 0x1000, bytes(text), 0x60000020), (b'.rdata', exports_at, exports, 0x40000040)]
+    end = data_at
+    if data:
+        sections.append((b'.data', data_at, bytes(data), 0xC0000040))
+        end = data_at + aligned(len(data), 4096)
+    unwound = [(places[row.key], len(code[name])) for name, row in library.exports.items() if name in UNWIND]
+    if unwound:
+        info = b''.join(UNWIND[name] for name in library.exports if name in UNWIND)
+        table = b''.join(struct.pack('<III', at, at + n, end + 12 * len(unwound) + 8 * i) for i, (at, n) in enumerate(unwound))
+        sections.append((b'.pdata', end, table + info, 0x40000040))
+        pdata, end = (end, len(table)), end + 4096
+    else:
+        pdata = (0, 0)
+    resources = version_resource(library)(end)
+    sections.append((b'.rsrc', end, resources, 0x40000040))
+    size = end + aligned(len(resources), 4096)
+    directories = [(exports_at, exports_size), (0, 0), (end, len(resources)), pdata] + [(0, 0)] * 12
+    head = b'MZ' + b'\0' * 58 + struct.pack('<I', 64) + b'PE\0\0'
+    head += struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0x2022)
+    head += struct.pack('<HBBIIIII', 0x20B, 14, 0, aligned(len(text), 512), 0, 0, 0, 0x1000)
+    # Windows' own DLLs say that they move: DYNAMIC_BASE, NX_COMPAT and HIGH_ENTROPY_VA.
+    head += struct.pack('<QIIHHHHHHIIIIHHQQQQII', library.base, 4096, 512, 10, 0, 10, 0, 10, 0, 0, size, 1024, 0, 3, 0x160,
+                        0x40000, 0x1000, 0x100000, 0x1000, 0, 16)
+    head += b''.join(struct.pack('<II', *d) for d in directories)
+    raw, body = 1024, b''
+    for name, rva, content, flags in sections:
+        padded = content + b'\0' * (-len(content) % 512)
+        head += struct.pack('<8sIIIIIIHHI', name, len(content), rva, len(padded), raw, 0, 0, 0, 0, flags)
+        raw += len(padded)
+        body += padded
+    return head + b'\0' * (1024 - len(head)) + body
+
+
+# Code of the host.
+
+GENERAL = [0x50, 0x10, 0x40, 0x48]  # r10, rdx, r8, r9
+LOADS = {'b': 'ldrb w', 'h': 'ldrh w', 'w': 'ldr w', 's': 'ldrsw x', 'x': 'ldr x', 'f': 'ldr w', 'd': 'ldr x'}
+
+
+def thunk(kinds):
+    """The assembly that all functions of one signature share. x19 is the thread and x21 the function."""
+    host = kinds.startswith('h')
+    arguments, result = kinds[host:].split('_')
+    lines = ['_mast_thunk_%s:' % kinds]
+    many = len(arguments) - 4
+    if many > 0:
+        lines.append('    stack_arguments %d' % (8 * many))
+    if host:
+        # The C library's own convention: real numbers in the vector registers.
+        general = real = 0
+        for i, kind in enumerate(arguments):
+            if kind in 'fd':
+                lines.append('    ldr %s%d, [x19, #%d]' % ('s' if kind == 'f' else 'd', real, 0x100 + 16 * i))
+                real += 1
+            else:
+                lines.append('    %s%d, [x19, #%d]' % (LOADS[kind], general, GENERAL[i]))
+                general += 1
+    else:
+        beyond = len(arguments) - 7
+        if beyond > 0:
+            lines.append('    sub sp, sp, #%d' % aligned(8 * beyond, 16))
+        for i, kind in reversed(list(enumerate(arguments))):
+            place = ('x19', 0x100 + 16 * i if kind in 'fd' else GENERAL[i]) if i < 4 else ('x20', 8 * (i - 4))
+            lines.append('    %s%d, [%s, #%d]' % (LOADS[kind], i + 1 if i < 7 else 9, *place))
+            if i >= 7:
+                lines.append('    str x9, [sp, #%d]' % (8 * (i - 7)))
+        lines.append('    mov x0, x19')
+    lines.append('    blr x21')
+    if not host and beyond > 0:
+        lines.append('    add sp, sp, #%d' % aligned(8 * beyond, 16))
+    if result in 'fd':
+        if host:
+            lines.append('    str q0, [x19, #256]')
+        else:
+            lines += ['    stp x0, xzr, [x19, #256]']
+        # What rax holds after such a function has no meaning, but a fault needs it as it was.
+    elif result in 'ws':
+        lines += ['    mov w0, w0', '    str x0, [x19]']
+    elif result in 'bh':
+        lines += ['    and x0, x0, #0x%x' % (0xFF if result == 'b' else 0xFFFF), '    str x0, [x19]']
+    else:
+        lines.append('    str x0, [x19]')
+    lines.append('    b _mast_returned')
+    return '\n'.join(lines) + '\n'
+
+
+def real(f):
+    return not f.guest
+
+
+def assembly(functions):
+    out = [HOLDER + '\n#include "host/state.h"\n#include "host/thunk.h"\n\n.text\n.p2align 2\n']
+    used = sorted({f.kinds for f in functions if real(f) and f.status != 'stub'})
+    out += [thunk(k) for k in used]
+    # For each export its thunk, its function, its name, and what a missing one returns.
+    out.append('\n.section __DATA,__const\n.p2align 3\n.globl _mast_exports\n_mast_exports:\n    .quad 0, 0, 0, 0\n')
+    for f in functions:
+        if f.guest:
+            out.append('    .quad 0, 0, Ln%d, 0\n' % f.id)
+        elif f.status == 'stub':
+            result, error = f.fail
+            out.append('    .quad _mast_thunk_missing, 0x%X, Ln%d, 0x%X\n' % (result, f.id, 1 << 63 if error is None else error))
+        else:
+            out.append('    .quad _mast_thunk_%s, _%s, Ln%d, 0\n' % (f.kinds, f.host or 'mast_' + f.key, f.id))
+    out.append('.globl _mast_export_limit\n_mast_export_limit:\n    .quad %d\n' % (len(functions) + 1))
+    services = {f.service: f for f in functions if f.service is not None}
+    limit = max(services) + 1
+    out.append('.globl _mast_services\n_mast_services:\n')
+    out += ['    .short %d\n' % (services[i].id if i in services else 0) for i in range(limit)]
+    out.append('.globl _mast_service_limit\n.p2align 3\n_mast_service_limit:\n    .quad %d\n' % limit)
+    out.append('.cstring\n' + ''.join('Ln%d: .asciz "%s"\n' % (f.id, f.name) for f in functions))
+    return ''.join(out)
+
+
+def wrappers(functions):
+    """A function for each export that gives back its scratch space and turns a fault into an exception."""
+    out = [HOLDER + '\n//! The doors of the API: a thunk of `host/` calls each of these with the thread and the arguments.\n\n'
+           'use crate::dispatch::finish;\nuse crate::effects::Place;\nuse crate::mac::Mac;\nuse crate::own::SCRATCH;\n\n']
+    exports = []
+    for f in functions:
+        if f.guest or f.host or f.status == 'stub':
+            continue
+        names = ['a%d' % i for i in range(len(f.arguments))]
+        out.append('pub fn %s(t: u64%s) -> u64 { let s = Mac { thread: t }; let m = s.t(SCRATCH); let r = crate::%s::%s(&s%s); finish(&s, m, r) }\n' % (
+            f.key, ''.join(', %s: u64' % n for n in names), f.module, f.name, ''.join(', ' + n for n in names)))
+        exports.append('mast_%s runtime::api::%s %s>i\n' % (f.key, f.key, 'i' * (1 + len(names))))
+    return ''.join(out), ''.join(exports)
+
+
+def sets():
+    rows = []
+    for line in open(os.path.join(TABLES, 'sets')):
+        words = line.split('#')[0].split()
+        if words:
+            rows.append((words[0], words[1]))
+    rows.sort(key=lambda r: (-len(r[0]), r[0]))
+    body = ''.join('    (b"%s", b"%s"),\n' % r for r in rows)
+    return HOLDER + '\n//! Which DLL has the functions of an API set. The longest name that fits counts.\n\npub static SETS: [(&[u8], &[u8]); %d] = [\n%s];\n' % (len(rows), body)
+
+
+C_TYPES = {'u8': 'unsigned char', 'u16': 'unsigned short', 'u32': 'unsigned int', 'i32': 'int', 'u64': 'unsigned long long', 'i64': 'long long', 'i16': 'short',
+           'ptr': 'void *', 'handle': 'HANDLE', 'str': 'const char *', 'wstr': 'const unsigned short *', 'bool': 'int',
+           'status': 'int', 'f32': 'float', 'f64': 'double', 'void': 'void'}
+
+
+def header(libraries):
+    """Prototypes for the conformance tests, from the same table as the thunks."""
+    out, done = [HOLDER + '#pragma once\n'], set()
+    for library in libraries.values():
+        for name, row in library.exports.items():
+            f = row
+            while isinstance(f, str):
+                where, other = f.rsplit('.', 1)
+                f = libraries[where + '.dll'].exports[other]
+            if name in done or f.guest:
+                continue
+            done.add(name)
+            # A function with a list of arguments of any length isn't in the table, so all are plain.
+            out.append('__declspec(dllimport) %s %s(%s);\n' % (C_TYPES[f.result], name, ', '.join(C_TYPES[a] for a in f.arguments) or 'void'))
+    return ''.join(out)
+
+
+def write(path, content):
+    """Leaves a file alone that has this already, so that what depends on it isn't made again."""
+    content = content if isinstance(content, bytes) else content.encode()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not os.path.exists(path) or open(path, 'rb').read() != content:
+        open(path, 'wb').write(content)
+
+
+def agree(functions):
+    """Stops if a row and its function in Rattle don't have the same arguments."""
+    for module in sorted({f.module for f in functions if not (f.guest or f.host or f.status == 'stub')}):
+        text = open(os.path.join(ROOT, 'runtime/src', module + '.rt')).read()
+        there = {m.group(1): m.group(2).count(': u64') for m in re.finditer(r'^pub fn (\w+)<S: Sys>\(_?s: &S(.*?)\) -> Answer', text, re.M)}
+        for f in functions:
+            if f.module == module and not (f.guest or f.host or f.status == 'stub') and there.get(f.name) != len(f.arguments):
+                sys.exit('%s::%s has %s arguments, and its row has %d' % (module, f.name, there.get(f.name), len(f.arguments)))
+
+
+def build(clang):
+    libraries, functions = read()
+    agree(functions)
+    code = guest_code(clang)
+    for library in libraries.values():
+        write(os.path.join(BUILD, 'resources/system/Windows/System32', library.name), image(library, code))
+        names = ''.join('%s%s\n' % (n, ' DATA' if n in library.data else '') for n in list(library.exports) + list(library.data))
+        write(os.path.join(BUILD, 'imports', library.name.rsplit('.', 1)[0] + '.def'), 'LIBRARY "%s"\nEXPORTS\n%s' % (library.name, names))
+    write(os.path.join(BUILD, 'thunks.s'), assembly(functions))
+    api, exports = wrappers(functions)
+    write(os.path.join(ROOT, 'runtime/src/api.rt'), api)
+    write(os.path.join(ROOT, 'runtime/exports'), open(os.path.join(ROOT, 'runtime/doors')).read() + exports)
+    write(os.path.join(ROOT, 'runtime/src/sets.rt'), sets())
+    write(os.path.join(BUILD, 'prototypes.h'), header(libraries))
+    rows = []
+    for library in libraries.values():
+        for name, row in sorted(library.exports.items()):
+            if isinstance(row, str):
+                rows.append({'dll': library.name, 'name': name, 'forward': row})
+            else:
+                rows.append({'dll': library.name, 'name': name, 'id': row.id, 'status': row.status, 'page': row.doc,
+                             'signature': None if row.guest else '%s(%s)' % (row.result, ','.join(row.arguments))})
+        rows += [{'dll': library.name, 'name': name, 'data': size} for name, size in library.data.items()]
+    write(os.path.join(BUILD, 'signatures.json'), '[\n' + ',\n'.join(json.dumps(r) for r in rows) + '\n]\n')
+    print('%d functions, %s' % (len(functions), ', '.join('%s %d' % (l.name, len(l.exports)) for l in libraries.values())))
+
+
+if len(sys.argv) == 3 and sys.argv[1] == 'build':
+    build(sys.argv[2])
+elif sys.argv[1:] == ['links']:
+    print('\n'.join(sorted({f.doc for f in read()[1] if f.doc})))
+else:
+    sys.exit(__doc__)

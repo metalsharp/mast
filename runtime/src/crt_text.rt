@@ -1,0 +1,640 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C runtime's functions on characters, text, memory and numbers in text. The narrow and the wide form of a
+//! function share one body, which gets the size of a unit.
+
+use crate::crt::{self, EILSEQ, EINVAL, ENOMEM, ERANGE, STRUNCATE, bad, invalid, kind_of, page, text_page};
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, scratch};
+use crate::state::*;
+use crate::text;
+
+const TRUNCATE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+pub fn get<S: Sys>(s: &S, at: u64, unit: u64) -> Answer { if unit == 1 { s.r8(at) } else { s.r16(at) } }
+pub fn put<S: Sys>(s: &S, at: u64, unit: u64, v: u64) -> Result<(), Fault> { if unit == 1 { s.w8(at, v) } else { s.w16(at, v) } }
+/// Case in the locale for bytes, and that of all characters for units.
+fn lower<S: Sys>(s: &S, c: u64, unit: u64) -> u64 { if c < 128 { text::lower(c) } else if unit == 2 { text::lower(c) } else { recase(s, c, false) } }
+fn recase<S: Sys>(s: &S, c: u64, up: bool) -> u64 {
+    if page(s) != text::ANSI { return c; }
+    let one = scratch(s, 8);
+    poke(one, c);
+    let w = text::widen(s, text::ANSI, one, 1).0;
+    let other = scratch(s, 8);
+    poke(other, if up { text::upper(w.get(0)) } else { text::lower(w.get(0)) });
+    let (at, n, lost) = text::narrow(s, text::ANSI, Wide { at: other, count: 1 }, 63);
+    if n == 1 && !lost { peek8(at) } else { c }
+}
+/// How many units come before the zero, and `limit` at most.
+fn limited<S: Sys>(s: &S, at: u64, limit: u64, unit: u64) -> Answer { let mut n = 0u64; while n < limit && get(s, at + n * unit, unit)? != 0 { n += 1; } Ok(n) }
+fn less(a: u64, b: u64) -> u64 { if a < b { minus(1) } else if a > b { 1 } else { 0 } }
+
+// Memory.
+
+pub fn memcpy<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { if n != 0 { let a = s.span(from, n, READ)?; s.give(to, a, n)?; } Ok(to) }
+pub fn memmove<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { memcpy(s, to, from, n) }
+pub fn memset<S: Sys>(s: &S, to: u64, v: u64, n: u64) -> Answer { if n != 0 { crate::own::fill(s.span(to, n, WRITE)?, v, n); } Ok(to) }
+pub fn memcmp<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer {
+    if n == 0 { return Ok(0); }
+    let (p, q) = (s.span(a, n, READ)?, s.span(b, n, READ)?);
+    if crate::own::same(p, q, n) { return Ok(0); }
+    let mut i = 0u64;
+    while peek8(p + i) == peek8(q + i) { i += 1; }
+    Ok(less(peek8(p + i), peek8(q + i)))
+}
+pub fn memchr<S: Sys>(s: &S, at: u64, v: u64, n: u64) -> Answer { let mut i = 0u64; while i < n { if s.r8(at + i)? == v & 0xFF { return Ok(at + i); } i += 1; } Ok(0) }
+pub fn memcpy_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, n: u64) -> Answer {
+    if n == 0 { return Ok(0); }
+    if to == 0 { return invalid(s, EINVAL, EINVAL); }
+    if from == 0 || room < n { s.clear(to, room)?; return if from == 0 { invalid(s, EINVAL, EINVAL) } else { invalid(s, ERANGE, ERANGE) }; }
+    memcpy(s, to, from, n)?;
+    Ok(0)
+}
+pub fn memmove_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, n: u64) -> Answer { if n == 0 { return Ok(0); } if to == 0 || from == 0 { return invalid(s, EINVAL, EINVAL); } if room < n { return invalid(s, ERANGE, ERANGE); } memcpy(s, to, from, n)?; Ok(0) }
+pub fn _memicmp<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { let mut i = 0u64; while i < n { let (x, y) = (lower(s, s.r8(a + i)?, 1), lower(s, s.r8(b + i)?, 1)); if x != y { return Ok(less(x, y)); } i += 1; } Ok(0) }
+pub fn _memccpy<S: Sys>(s: &S, to: u64, from: u64, v: u64, n: u64) -> Answer { let mut i = 0u64; while i < n { let c = s.r8(from + i)?; s.w8(to + i, c)?; i += 1; if c == v & 0xFF { return Ok(to + i); } } Ok(0) }
+pub fn _swab<S: Sys>(s: &S, from: u64, to: u64, n: u64) -> Answer { let mut i = 0u64; while i + 1 < n && !negative(n) { let v = s.r16(from + i)?; s.w16(to + i, v >> 8 | (v & 0xFF) << 8)?; i += 2; } Ok(0) }
+
+// Text.
+
+fn copy_text<S: Sys>(s: &S, to: u64, from: u64, unit: u64) -> Answer { let n = (s.length(from, unit)? + 1) * unit; s.give(to, s.span(from, n, READ)?, n)?; Ok(to) }
+fn append<S: Sys>(s: &S, to: u64, from: u64, limit: u64, unit: u64) -> Answer {
+    let n = limited(s, from, limit, unit)?;
+    let end = to + s.length(to, unit)? * unit;
+    if n != 0 { s.give(end, s.span(from, n * unit, READ)?, n * unit)?; }
+    put(s, end + n * unit, unit, 0)?;
+    Ok(to)
+}
+/// strncpy: zeros fill the rest.
+fn copy_some<S: Sys>(s: &S, to: u64, from: u64, count: u64, unit: u64) -> Answer { let n = limited(s, from, count, unit)?; if n != 0 { s.give(to, s.span(from, n * unit, READ)?, n * unit)?; } s.clear(to + n * unit, (count - n) * unit)?; Ok(to) }
+fn compare<S: Sys>(s: &S, a: u64, b: u64, limit: u64, unit: u64, fold: bool) -> Answer {
+    let mut i = 0u64;
+    while i < limit {
+        let (mut x, mut y) = (get(s, a + i * unit, unit)?, get(s, b + i * unit, unit)?);
+        if fold { x = lower(s, x, unit); y = lower(s, y, unit); }
+        if x != y { return Ok(less(x, y)); }
+        if x == 0 { break; }
+        i += 1;
+    }
+    Ok(0)
+}
+/// The order of words, when the locale isn't "C".
+fn collate<S: Sys>(s: &S, a: u64, b: u64, limit: u64, unit: u64, fold: bool) -> Answer {
+    if page(s) == 0 { return compare(s, a, b, limit, unit, fold); }
+    let (m, n) = (limited(s, a, limit, unit)?, limited(s, b, limit, unit)?);
+    let side = |at: u64, n: u64| -> Result<Wide, Fault> { if unit == 2 { s.units(at, n) } else { Ok(text::widen(s, text_page(s), if n == 0 { 0 } else { s.span(at, n, READ)? }, n).0) } };
+    Ok(crate::k_text::linguistic(side(a, m)?, side(b, n)?, if fold { 1 } else { 0 }).wrapping_sub(2))
+}
+fn find<S: Sys>(s: &S, at: u64, c: u64, unit: u64) -> Answer { let c = if unit == 1 { c & 0xFF } else { c & 0xFFFF }; let mut p = at; loop { let d = get(s, p, unit)?; if d == c { return Ok(p); } if d == 0 { return Ok(0); } p += unit; } }
+fn find_last<S: Sys>(s: &S, at: u64, c: u64, unit: u64) -> Answer { let c = if unit == 1 { c & 0xFF } else { c & 0xFFFF }; let (mut p, mut found) = (at, 0u64); loop { let d = get(s, p, unit)?; if d == c { found = p; } if d == 0 { return Ok(found); } p += unit; } }
+fn find_text<S: Sys>(s: &S, at: u64, wanted: u64, unit: u64) -> Answer {
+    let first = get(s, wanted, unit)?;
+    if first == 0 { return Ok(at); }
+    let mut p = at;
+    loop {
+        let c = get(s, p, unit)?;
+        if c == 0 { return Ok(0); }
+        if c == first { let mut i = unit; loop { let d = get(s, wanted + i, unit)?; if d == 0 { return Ok(p); } if get(s, p + i, unit)? != d { break; } i += unit; } }
+        p += unit;
+    }
+}
+fn among<S: Sys>(s: &S, c: u64, set: u64, unit: u64) -> Result<bool, Fault> { let mut p = set; loop { let d = get(s, p, unit)?; if d == 0 { return Ok(false); } if d == c { return Ok(true); } p += unit; } }
+/// How many units from the start are in the set, or aren't.
+fn reach<S: Sys>(s: &S, at: u64, set: u64, unit: u64, inside: bool) -> Answer { let mut n = 0u64; loop { let c = get(s, at + n * unit, unit)?; if c == 0 || among(s, c, set, unit)? != inside { return Ok(n); } n += 1; } }
+fn token<S: Sys>(s: &S, text: u64, set: u64, state: u64, unit: u64) -> Answer {
+    let start = if text != 0 { text } else { state };
+    if start == 0 { return Ok(0); }
+    let from = start + unit * reach(s, start, set, unit, true)?;
+    Ok(from)
+}
+/// The next token: where it is or 0, and where the search goes on. The state is kept by the two that call this.
+fn next_token<S: Sys>(s: &S, text: u64, set: u64, state: u64, unit: u64) -> Result<(u64, u64), Fault> {
+    let from = token(s, text, set, state, unit)?;
+    if from == 0 || get(s, from, unit)? == 0 { return Ok((0, from)); }
+    let end = from + unit * reach(s, from, set, unit, false)?;
+    if get(s, end, unit)? == 0 { return Ok((from, end)); }
+    put(s, end, unit, 0)?;
+    Ok((from, end + unit))
+}
+fn token_s<S: Sys>(s: &S, text: u64, set: u64, context: u64, unit: u64) -> Answer {
+    if context == 0 || set == 0 || (text == 0 && s.r64(context)? == 0) { return invalid(s, EINVAL, 0); }
+    let (at, next) = next_token(s, text, set, s.r64(context)?, unit)?;
+    s.w64(context, next)?;
+    Ok(at)
+}
+fn duplicate<S: Sys>(s: &S, at: u64, unit: u64) -> Answer { if at == 0 { return Ok(0); } let n = (s.length(at, unit)? + 1) * unit; let to = crt::malloc(s, n)?; if to != 0 { s.give(to, s.span(at, n, READ)?, n)?; } Ok(to) }
+fn recase_all<S: Sys>(s: &S, at: u64, limit: u64, unit: u64, up: bool) -> Answer {
+    let mut p = at;
+    while p < limit {
+        let c = get(s, p, unit)?;
+        if c == 0 { break; }
+        put(s, p, unit, if unit == 2 || c < 128 { if up { text::upper(c) } else { text::lower(c) } } else { recase(s, c, up) })?;
+        p += unit;
+    }
+    Ok(at)
+}
+fn recase_s<S: Sys>(s: &S, at: u64, room: u64, unit: u64, up: bool) -> Answer {
+    if at == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    if limited(s, at, room, unit)? == room { put(s, at, unit, 0)?; return invalid(s, EINVAL, EINVAL); }
+    recase_all(s, at, minus(1), unit, up)?;
+    Ok(0)
+}
+fn reverse<S: Sys>(s: &S, at: u64, unit: u64) -> Answer { let n = s.length(at, unit)?; let mut i = 0u64; while i < n / 2 { let (a, b) = (at + i * unit, at + (n - 1 - i) * unit); let (x, y) = (get(s, a, unit)?, get(s, b, unit)?); put(s, a, unit, y)?; put(s, b, unit, x)?; i += 1; } Ok(at) }
+fn set_all<S: Sys>(s: &S, at: u64, c: u64, limit: u64, unit: u64) -> Answer { let n = limited(s, at, limit, unit)?; let mut i = 0u64; while i < n { put(s, at + i * unit, unit, c)?; i += 1; } Ok(at) }
+/// The secure copies: at most `count` units of `from`, after `before` units of what is there.
+fn copy_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, count: u64, unit: u64, after: bool) -> Answer {
+    if to == 0 && room == 0 && count == 0 { return Ok(0); }
+    if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    let before = if after { limited(s, to, room, unit)? } else { 0 };
+    if before == room { put(s, to, unit, 0)?; return invalid(s, EINVAL, EINVAL); }
+    if count == 0 { if !after { put(s, to, unit, 0)?; } return Ok(0); }
+    if from == 0 { put(s, to, unit, 0)?; return invalid(s, EINVAL, EINVAL); }
+    let left = room - before;
+    let n = limited(s, from, if count == TRUNCATE { left } else { least(count, left) }, unit)?;
+    if n >= left {
+        if count == TRUNCATE {
+            s.give(to + before * unit, s.span(from, (left - 1) * unit + unit, READ)?, (left - 1) * unit)?;
+            put(s, to + (room - 1) * unit, unit, 0)?;
+            return Ok(STRUNCATE);
+        }
+        put(s, to, unit, 0)?;
+        return invalid(s, ERANGE, ERANGE);
+    }
+    if n != 0 { s.give(to + before * unit, s.span(from, n * unit, READ)?, n * unit)?; }
+    put(s, to + (before + n) * unit, unit, 0)?;
+    Ok(0)
+}
+/// The secure copies without a count: nothing may be cut, so the count is as large as can be.
+const ALL: u64 = 0x7FFFFFFFFFFFFFFF;
+pub fn strtok<S: Sys>(s: &S, text: u64, set: u64) -> Answer { let (at, next) = next_token(s, text, set, crt::c(s, crt::TOKEN), 1)?; crt::set_c(s, crt::TOKEN, next); Ok(at) }
+pub fn wcstok<S: Sys>(s: &S, text: u64, set: u64, context: u64) -> Answer {
+    if context != 0 { let (at, next) = next_token(s, text, set, s.r64(context)?, 2)?; s.w64(context, next)?; return Ok(at); }
+    let (at, next) = next_token(s, text, set, crt::c(s, crt::TOKEN + 8), 2)?;
+    crt::set_c(s, crt::TOKEN + 8, next);
+    Ok(at)
+}
+pub fn strlen<S: Sys>(s: &S, at: u64) -> Answer { s.length(at, 1) }
+pub fn wcslen<S: Sys>(s: &S, at: u64) -> Answer { s.length(at, 2) }
+pub fn strnlen<S: Sys>(s: &S, at: u64, n: u64) -> Answer { limited(s, at, n, 1) }
+pub fn wcsnlen<S: Sys>(s: &S, at: u64, n: u64) -> Answer { limited(s, at, n, 2) }
+pub fn strcpy<S: Sys>(s: &S, to: u64, from: u64) -> Answer { copy_text(s, to, from, 1) }
+pub fn wcscpy<S: Sys>(s: &S, to: u64, from: u64) -> Answer { copy_text(s, to, from, 2) }
+pub fn strncpy<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { copy_some(s, to, from, n, 1) }
+pub fn wcsncpy<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { copy_some(s, to, from, n, 2) }
+pub fn strcat<S: Sys>(s: &S, to: u64, from: u64) -> Answer { append(s, to, from, TRUNCATE, 1) }
+pub fn wcscat<S: Sys>(s: &S, to: u64, from: u64) -> Answer { append(s, to, from, TRUNCATE, 2) }
+pub fn strncat<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { append(s, to, from, n, 1) }
+pub fn wcsncat<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { append(s, to, from, n, 2) }
+pub fn strcmp<S: Sys>(s: &S, a: u64, b: u64) -> Answer { compare(s, a, b, TRUNCATE, 1, false) }
+pub fn wcscmp<S: Sys>(s: &S, a: u64, b: u64) -> Answer { compare(s, a, b, TRUNCATE, 2, false) }
+pub fn strncmp<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { compare(s, a, b, n, 1, false) }
+pub fn wcsncmp<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { compare(s, a, b, n, 2, false) }
+pub fn _stricmp<S: Sys>(s: &S, a: u64, b: u64) -> Answer { if a == 0 || b == 0 { return invalid(s, EINVAL, 0x7FFFFFFF); } compare(s, a, b, TRUNCATE, 1, true) }
+pub fn _wcsicmp<S: Sys>(s: &S, a: u64, b: u64) -> Answer { if a == 0 || b == 0 { return invalid(s, EINVAL, 0x7FFFFFFF); } compare(s, a, b, TRUNCATE, 2, true) }
+pub fn _strnicmp<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { if n != 0 && (a == 0 || b == 0) { return invalid(s, EINVAL, 0x7FFFFFFF); } compare(s, a, b, n, 1, true) }
+pub fn _wcsnicmp<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { if n != 0 && (a == 0 || b == 0) { return invalid(s, EINVAL, 0x7FFFFFFF); } compare(s, a, b, n, 2, true) }
+pub fn strcoll<S: Sys>(s: &S, a: u64, b: u64) -> Answer { collate(s, a, b, TRUNCATE, 1, false) }
+pub fn wcscoll<S: Sys>(s: &S, a: u64, b: u64) -> Answer { collate(s, a, b, TRUNCATE, 2, false) }
+pub fn _stricoll<S: Sys>(s: &S, a: u64, b: u64) -> Answer { collate(s, a, b, TRUNCATE, 1, true) }
+pub fn _wcsicoll<S: Sys>(s: &S, a: u64, b: u64) -> Answer { collate(s, a, b, TRUNCATE, 2, true) }
+pub fn _strncoll<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { collate(s, a, b, n, 1, false) }
+pub fn _wcsncoll<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { collate(s, a, b, n, 2, false) }
+pub fn _strnicoll<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { collate(s, a, b, n, 1, true) }
+pub fn _wcsnicoll<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { collate(s, a, b, n, 2, true) }
+pub fn strchr<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find(s, at, c, 1) }
+pub fn wcschr<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find(s, at, c, 2) }
+pub fn strrchr<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find_last(s, at, c, 1) }
+pub fn wcsrchr<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find_last(s, at, c, 2) }
+pub fn strstr<S: Sys>(s: &S, at: u64, wanted: u64) -> Answer { find_text(s, at, wanted, 1) }
+pub fn wcsstr<S: Sys>(s: &S, at: u64, wanted: u64) -> Answer { find_text(s, at, wanted, 2) }
+pub fn strspn<S: Sys>(s: &S, at: u64, set: u64) -> Answer { reach(s, at, set, 1, true) }
+pub fn wcsspn<S: Sys>(s: &S, at: u64, set: u64) -> Answer { reach(s, at, set, 2, true) }
+pub fn strcspn<S: Sys>(s: &S, at: u64, set: u64) -> Answer { reach(s, at, set, 1, false) }
+pub fn wcscspn<S: Sys>(s: &S, at: u64, set: u64) -> Answer { reach(s, at, set, 2, false) }
+pub fn strpbrk<S: Sys>(s: &S, at: u64, set: u64) -> Answer { let p = at + 1 * reach(s, at, set, 1, false)?; Ok(if get(s, p, 1)? == 0 { 0 } else { p }) }
+pub fn wcspbrk<S: Sys>(s: &S, at: u64, set: u64) -> Answer { let p = at + 2 * reach(s, at, set, 2, false)?; Ok(if get(s, p, 2)? == 0 { 0 } else { p }) }
+pub fn strtok_s<S: Sys>(s: &S, text: u64, set: u64, context: u64) -> Answer { token_s(s, text, set, context, 1) }
+pub fn wcstok_s<S: Sys>(s: &S, text: u64, set: u64, context: u64) -> Answer { token_s(s, text, set, context, 2) }
+pub fn _strdup<S: Sys>(s: &S, at: u64) -> Answer { duplicate(s, at, 1) }
+pub fn _wcsdup<S: Sys>(s: &S, at: u64) -> Answer { duplicate(s, at, 2) }
+pub fn _strlwr<S: Sys>(s: &S, at: u64) -> Answer { recase_all(s, at, minus(1), 1, false) }
+pub fn _wcslwr<S: Sys>(s: &S, at: u64) -> Answer { recase_all(s, at, minus(1), 2, false) }
+pub fn _strupr<S: Sys>(s: &S, at: u64) -> Answer { recase_all(s, at, minus(1), 1, true) }
+pub fn _wcsupr<S: Sys>(s: &S, at: u64) -> Answer { recase_all(s, at, minus(1), 2, true) }
+pub fn _strlwr_s<S: Sys>(s: &S, at: u64, room: u64) -> Answer { recase_s(s, at, room, 1, false) }
+pub fn _wcslwr_s<S: Sys>(s: &S, at: u64, room: u64) -> Answer { recase_s(s, at, room, 2, false) }
+pub fn _strupr_s<S: Sys>(s: &S, at: u64, room: u64) -> Answer { recase_s(s, at, room, 1, true) }
+pub fn _wcsupr_s<S: Sys>(s: &S, at: u64, room: u64) -> Answer { recase_s(s, at, room, 2, true) }
+pub fn _strrev<S: Sys>(s: &S, at: u64) -> Answer { reverse(s, at, 1) }
+pub fn _wcsrev<S: Sys>(s: &S, at: u64) -> Answer { reverse(s, at, 2) }
+pub fn _strset<S: Sys>(s: &S, at: u64, c: u64) -> Answer { set_all(s, at, c, TRUNCATE, 1) }
+pub fn _wcsset<S: Sys>(s: &S, at: u64, c: u64) -> Answer { set_all(s, at, c, TRUNCATE, 2) }
+pub fn _strnset<S: Sys>(s: &S, at: u64, c: u64, n: u64) -> Answer { set_all(s, at, c, n, 1) }
+pub fn _wcsnset<S: Sys>(s: &S, at: u64, c: u64, n: u64) -> Answer { set_all(s, at, c, n, 2) }
+pub fn strcpy_s<S: Sys>(s: &S, to: u64, room: u64, from: u64) -> Answer { copy_s(s, to, room, from, ALL, 1, false) }
+pub fn wcscpy_s<S: Sys>(s: &S, to: u64, room: u64, from: u64) -> Answer { copy_s(s, to, room, from, ALL, 2, false) }
+pub fn strncpy_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, n: u64) -> Answer { copy_s(s, to, room, from, n, 1, false) }
+pub fn wcsncpy_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, n: u64) -> Answer { copy_s(s, to, room, from, n, 2, false) }
+pub fn strcat_s<S: Sys>(s: &S, to: u64, room: u64, from: u64) -> Answer { copy_s(s, to, room, from, ALL, 1, true) }
+pub fn wcscat_s<S: Sys>(s: &S, to: u64, room: u64, from: u64) -> Answer { copy_s(s, to, room, from, ALL, 2, true) }
+pub fn strncat_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, n: u64) -> Answer { copy_s(s, to, room, from, n, 1, true) }
+pub fn wcsncat_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, n: u64) -> Answer { copy_s(s, to, room, from, n, 2, true) }
+pub fn strxfrm<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { transform(s, to, from, n, 1) }
+pub fn wcsxfrm<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer { transform(s, to, from, n, 2) }
+pub fn strtol<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 4, true) }
+pub fn wcstol<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 4, true) }
+pub fn strtoul<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 4, false) }
+pub fn wcstoul<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 4, false) }
+pub fn strtoll<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 8, true) }
+pub fn wcstoll<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 8, true) }
+pub fn strtoull<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 8, false) }
+pub fn wcstoull<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 8, false) }
+pub fn _strtoi64<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 8, true) }
+pub fn _wcstoi64<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 8, true) }
+pub fn _strtoui64<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 8, false) }
+pub fn _wcstoui64<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 8, false) }
+pub fn strtoimax<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 8, true) }
+pub fn wcstoimax<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 8, true) }
+pub fn strtoumax<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 1, 8, false) }
+pub fn wcstoumax<S: Sys>(s: &S, at: u64, end: u64, base: u64) -> Answer { whole(s, at, end, base, 2, 8, false) }
+pub fn atoi<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 1, 4, true) }
+pub fn _wtoi<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 2, 4, true) }
+pub fn atol<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 1, 4, true) }
+pub fn _wtol<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 2, 4, true) }
+pub fn atoll<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 1, 8, true) }
+pub fn _wtoll<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 2, 8, true) }
+pub fn _atoi64<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 1, 8, true) }
+pub fn _wtoi64<S: Sys>(s: &S, at: u64) -> Answer { whole(s, at, 0, 10, 2, 8, true) }
+pub fn strtod<S: Sys>(s: &S, at: u64, end: u64) -> Answer { real(s, at, end, 1) }
+pub fn wcstod<S: Sys>(s: &S, at: u64, end: u64) -> Answer { real(s, at, end, 2) }
+pub fn atof<S: Sys>(s: &S, at: u64) -> Answer { real(s, at, 0, 1) }
+pub fn _wtof<S: Sys>(s: &S, at: u64) -> Answer { real(s, at, 0, 2) }
+pub fn strtof<S: Sys>(s: &S, at: u64, end: u64) -> Answer { real(s, at, end, 1).map(|v| single(s, v)) }
+pub fn wcstof<S: Sys>(s: &S, at: u64, end: u64) -> Answer { real(s, at, end, 2).map(|v| single(s, v)) }
+pub fn strtold<S: Sys>(s: &S, at: u64, end: u64) -> Answer { real(s, at, end, 1) }
+pub fn wcstold<S: Sys>(s: &S, at: u64, end: u64) -> Answer { real(s, at, end, 2) }
+pub fn _itoa<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 1, if base & 0xFF == 10 { 4 } else { 0 }, 4)?; Ok(to) }
+pub fn _itow<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 2, if base & 0xFF == 10 { 4 } else { 0 }, 4)?; Ok(to) }
+pub fn _ltoa<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 1, if base & 0xFF == 10 { 4 } else { 0 }, 4)?; Ok(to) }
+pub fn _ltow<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 2, if base & 0xFF == 10 { 4 } else { 0 }, 4)?; Ok(to) }
+pub fn _ultoa<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 1, 0, 4)?; Ok(to) }
+pub fn _ultow<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 2, 0, 4)?; Ok(to) }
+pub fn _i64toa<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 1, if base & 0xFF == 10 { 8 } else { 0 }, 8)?; Ok(to) }
+pub fn _i64tow<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 2, if base & 0xFF == 10 { 8 } else { 0 }, 8)?; Ok(to) }
+pub fn _ui64toa<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 1, 0, 8)?; Ok(to) }
+pub fn _ui64tow<S: Sys>(s: &S, v: u64, to: u64, base: u64) -> Answer { digits(s, v, to, minus(1), base, 2, 0, 8)?; Ok(to) }
+pub fn _itoa_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 1, if base & 0xFF == 10 { 4 } else { 0 }, 4) }
+pub fn _itow_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 2, if base & 0xFF == 10 { 4 } else { 0 }, 4) }
+pub fn _ltoa_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 1, if base & 0xFF == 10 { 4 } else { 0 }, 4) }
+pub fn _ltow_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 2, if base & 0xFF == 10 { 4 } else { 0 }, 4) }
+pub fn _ultoa_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 1, 0, 4) }
+pub fn _ultow_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 2, 0, 4) }
+pub fn _i64toa_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 1, if base & 0xFF == 10 { 8 } else { 0 }, 8) }
+pub fn _i64tow_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 2, if base & 0xFF == 10 { 8 } else { 0 }, 8) }
+pub fn _ui64toa_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 1, 0, 8) }
+pub fn _ui64tow_s<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64) -> Answer { digits(s, v, to, room, base, 2, 0, 8) }
+
+/// strxfrm: in "C" the text itself, and else a key whose order is that of strcoll.
+fn transform<S: Sys>(s: &S, to: u64, from: u64, room: u64, unit: u64) -> Answer {
+    let n = s.length(from, unit)?;
+    if n < room { copy_text(s, to, from, unit)?; } else if room != 0 && to != 0 { put(s, to, unit, 0)?; }
+    Ok(n)
+}
+
+// Numbers.
+
+/// A whole number at the start of a text, as strtol and its like read it.
+fn whole<S: Sys>(s: &S, at: u64, end: u64, base: u64, unit: u64, size: u64, signed: bool) -> Answer {
+    let base = base & 0xFFFFFFFF;
+    if end != 0 { s.w64(end, at)?; }
+    if at == 0 || base == 1 || base > 36 { return invalid(s, EINVAL, 0); }
+    let mut p = at;
+    while space(get(s, p, unit)?) { p += unit; }
+    let mut c = get(s, p, unit)?;
+    let less = c == 45;
+    if c == 45 || c == 43 { p += unit; c = get(s, p, unit)?; }
+    let mut base = base;
+    if c == 48 && (base == 0 || base == 16) {
+        let x = get(s, p + unit, unit)?;
+        if (x == 120 || x == 88) && digit(get(s, p + 2 * unit, unit)?) < 16 { p += 2 * unit; base = 16; } else if base == 0 { base = 8; }
+    }
+    if base == 0 { base = 10; }
+    let (mut value, mut over, start) = (0u64, false, p);
+    loop {
+        let d = digit(get(s, p, unit)?);
+        if d >= base { break; }
+        if value > (0xFFFFFFFFFFFFFFFF - d) / base { over = true; } else { value = value * base + d; }
+        p += unit;
+    }
+    if p == start { return Ok(0); }
+    if end != 0 { s.w64(end, p)?; }
+    let highest = if size == 4 { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF };
+    if signed {
+        let limit = highest / 2 + if less { 1 } else { 0 };
+        if over || value > limit { return bad(s, ERANGE, if less { minus(limit) } else { limit }); }
+    } else if over || value > highest { return bad(s, ERANGE, highest); }
+    Ok(if less { minus(value) } else { value })
+}
+fn space(c: u64) -> bool { c == 32 || (c >= 9 && c <= 13) }
+pub fn digit(c: u64) -> u64 { if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 123 { c - 87 } else if c >= 65 && c < 91 { c - 55 } else { 99 } }
+/// A real number at the start of a text.
+fn real<S: Sys>(s: &S, at: u64, end: u64, unit: u64) -> Answer {
+    if end != 0 { s.w64(end, at)?; }
+    if at == 0 { return invalid(s, EINVAL, 0); }
+    let mut p = at;
+    while space(get(s, p, unit)?) { p += unit; }
+    let mut b = Buffer::new(s);
+    loop {
+        // Everything that a number, `infinity` or `nan(...)` may have.
+        let c = get(s, p + b.size * unit, unit)?;
+        if !(digit(c) < 36 || c == 43 || c == 45 || c == 46 || c == 40 || c == 41 || c == 95) { break; }
+        b.byte(c);
+    }
+    let from = b.ended();
+    let (value, stop) = s.parse(from);
+    if stop == from { return Ok(0); }
+    if end != 0 { s.w64(end, p + (stop - from) * unit)?; }
+    let size = value & 0x7FFFFFFFFFFFFFFF;
+    // It is out of range if it became infinite or nothing from digits that say something else.
+    let mut i = 0u64;
+    let (mut digits, mut hex) = (false, false);
+    while i < stop - from { let c = peek8(from + i); if c == 120 || c == 88 { hex = true; } if (c == 101 || c == 69) && !hex { break; } if c >= 49 && c < 58 { digits = true; } i += 1; }
+    let word = digit(peek8(from)) >= 10 && digit(peek8(from)) < 99 || digit(peek8(from + 1)) >= 10 && peek8(from) != 48 && digit(peek8(from + 1)) < 99 && digit(peek8(from)) == 99;
+    if (size == 0x7FF0000000000000 && !word) || (size == 0 && digits) { crt::set_errno(s, ERANGE); }
+    Ok(value)
+}
+/// A double as a float, in the low half.
+pub fn single<S: Sys>(s: &S, v: u64) -> u64 {
+    let f = f64::from_bits(v) as f32;
+    if f.to_bits() & 0x7FFFFFFF == 0x7F800000 && v & 0x7FFFFFFFFFFFFFFF != 0x7FF0000000000000 { crt::set_errno(s, ERANGE); }
+    f.to_bits() as u64
+}
+/// A number as text. `sign` is the size of a signed number or 0.
+fn digits<S: Sys>(s: &S, v: u64, to: u64, room: u64, base: u64, unit: u64, sign: u64, size: u64) -> Answer {
+    let base = base & 0xFFFFFFFF;
+    if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    if base < 2 || base > 36 { put(s, to, unit, 0)?; return invalid(s, EINVAL, EINVAL); }
+    let mut v = if size == 4 { v & 0xFFFFFFFF } else { v };
+    let less = sign != 0 && (if sign == 4 { v >> 31 != 0 } else { v >> 63 != 0 });
+    if less { v = if sign == 4 { minus(v) & 0xFFFFFFFF } else { minus(v) }; }
+    let b = scratch(s, 80);
+    let mut n = 0u64;
+    loop { let d = v % base; poke8(b + n, if d < 10 { 48 + d } else { 87 + d }); n += 1; v /= base; if v == 0 { break; } }
+    if less { poke8(b + n, 45); n += 1; }
+    if n >= room { put(s, to, unit, 0)?; return invalid(s, ERANGE, ERANGE); }
+    let mut i = 0u64;
+    while i < n { put(s, to + i * unit, unit, peek8(b + n - 1 - i))?; i += 1; }
+    put(s, to + n * unit, unit, 0)?;
+    Ok(0)
+}
+
+// Characters.
+
+pub fn isalpha<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x103) }
+pub fn iswalpha<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x103 }) }
+pub fn isupper<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x1) }
+pub fn iswupper<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x1 }) }
+pub fn islower<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x2) }
+pub fn iswlower<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x2 }) }
+pub fn isdigit<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x4) }
+pub fn iswdigit<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x4 }) }
+pub fn isxdigit<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x80) }
+pub fn iswxdigit<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x80 }) }
+pub fn isspace<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x8) }
+pub fn iswspace<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x8 }) }
+pub fn ispunct<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x10) }
+pub fn iswpunct<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x10 }) }
+pub fn isalnum<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x107) }
+pub fn iswalnum<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x107 }) }
+pub fn isgraph<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x117) }
+pub fn iswgraph<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x117 }) }
+pub fn isprint<S: Sys>(s: &S, c: u64) -> Answer { Ok(if c & 0xFFFFFFFF == 9 { 0 } else { kind_of(s, c) & 0x157 }) }
+pub fn iswprint<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 9 || c == 0xFFFF { 0 } else { text::kind(c) & 0x157 }) }
+pub fn iscntrl<S: Sys>(s: &S, c: u64) -> Answer { Ok(kind_of(s, c) & 0x20) }
+pub fn iswcntrl<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & 0x20 }) }
+pub fn isblank<S: Sys>(_s: &S, c: u64) -> Answer { let c = c & 0xFFFFFFFF; Ok(if c == 32 || c == 9 { 0x40 } else { 0 }) }
+pub fn iswblank<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c == 9 { 0x40 } else if c == 0xFFFF { 0 } else { text::kind(c) & 0x40 }) }
+pub fn _isctype<S: Sys>(s: &S, c: u64, mask: u64) -> Answer { Ok(kind_of(s, c) & mask & 0xFFFF) }
+pub fn iswctype<S: Sys>(_s: &S, c: u64, mask: u64) -> Answer { Ok(if c == 0xFFFF { 0 } else { text::kind(c) & mask & 0x1FF }) }
+pub fn __isascii<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c & 0xFFFFFFFF < 128 { 1 } else { 0 }) }
+pub fn __toascii<S: Sys>(_s: &S, c: u64) -> Answer { Ok(c & 127) }
+pub fn __iscsym<S: Sys>(s: &S, c: u64) -> Answer { Ok(if c == 95 { 1 } else { kind_of(s, c) & 0x107 }) }
+pub fn __iscsymf<S: Sys>(s: &S, c: u64) -> Answer { Ok(if c == 95 { 1 } else { kind_of(s, c) & 0x103 }) }
+pub fn tolower<S: Sys>(s: &S, c: u64) -> Answer { Ok(if c < 256 { lower(s, c, 1) } else { c }) }
+pub fn toupper<S: Sys>(s: &S, c: u64) -> Answer { Ok(if c < 128 { text::upper(c) } else if c < 256 { recase(s, c, true) } else { c }) }
+pub fn _tolower<S: Sys>(_s: &S, c: u64) -> Answer { Ok(c + 32) }
+pub fn _toupper<S: Sys>(_s: &S, c: u64) -> Answer { Ok(c.wrapping_sub(32)) }
+pub fn towlower<S: Sys>(_s: &S, c: u64) -> Answer { Ok(text::lower(c)) }
+pub fn towupper<S: Sys>(_s: &S, c: u64) -> Answer { Ok(text::upper(c)) }
+pub fn wctype<S: Sys>(s: &S, at: u64) -> Answer {
+    let n = s.length(at, 1)?;
+    let w = text::widen(s, text::ANSI, s.span(at, n + 1, READ)?, n).0;
+    for (name, mask) in [(b"alnum", 0x107u64), (b"alpha", 0x103), (b"cntrl", 0x20), (b"digit", 4), (b"graph", 0x117), (b"lower", 2), (b"print", 0x157), (b"punct", 0x10), (b"space", 8), (b"upper", 1), (b"blank", 0x48)].iter() {
+        if w.count == 5 && w.is(*name) { return Ok(*mask); }
+    }
+    Ok(if w.is(b"xdigit") { 0x80 } else { 0 })
+}
+
+// Characters of more bytes than one. A state of 8 bytes has the bytes of a UTF-8 character that isn't whole, in
+// its first half, and how many they are in the second.
+
+const ILLEGAL: u64 = 0xFFFFFFFFFFFFFFFF;
+const PARTIAL: u64 = 0xFFFFFFFFFFFFFFFE;
+fn from_bytes<S: Sys>(s: &S, to: u64, at: u64, count: u64, state: u64) -> Answer {
+    if at == 0 { s.clear(state, 8)?; return Ok(0); }
+    if count == 0 { return Ok(PARTIAL); }
+    let page = page(s);
+    if page != text::UTF8 {
+        let c = s.r8(at)?;
+        let w = if page == 0 || c < 128 { c } else { let one = scratch(s, 8); poke(one, c); text::widen(s, page, one, 1).0.get(0) };
+        if to != 0 { s.w16(to, w)?; }
+        return Ok(if w == 0 { 0 } else { 1 });
+    }
+    let b = scratch(s, 8);
+    poke(b, s.r32(state)?);
+    let had = s.r32(state + 4)? & 3;
+    let mut n = had;
+    let mut used = 0u64;
+    loop {
+        let first = peek8(b);
+        if n != 0 {
+            let size = if first < 0x80 { 1 } else if first >= 0xC2 && first < 0xE0 { 2 } else if first >= 0xE0 && first < 0xF0 { 3 } else if first >= 0xF0 && first < 0xF5 { 4 } else { 9 };
+            if size == 9 { s.clear(state, 8)?; return bad(s, EILSEQ, ILLEGAL); }
+            if n == size {
+                let (value, length, good) = text::decode(b, n);
+                s.clear(state, 8)?;
+                // What needs two units doesn't fit a wchar_t.
+                if !good || length != n || value > 0xFFFF { return bad(s, EILSEQ, ILLEGAL); }
+                if to != 0 { s.w16(to, value)?; }
+                return Ok(if value == 0 { 0 } else { used });
+            }
+        }
+        if used == count { s.w32(state, peek32(b))?; s.w32(state + 4, n)?; return Ok(PARTIAL); }
+        let c = s.r8(at + used)?;
+        if n != 0 && c & 0xC0 != 0x80 { s.clear(state, 8)?; return bad(s, EILSEQ, ILLEGAL); }
+        poke8(b + n, c);
+        n += 1;
+        used += 1;
+    }
+}
+/// One character as bytes in scratch space: where and how many, or none.
+fn to_bytes<S: Sys>(s: &S, w: Wide) -> Option<(u64, u64)> {
+    let page = page(s);
+    if page == 0 { let c = w.get(0); if c > 255 { return None; } let one = scratch(s, 8); poke(one, c); return Some((one, 1)); }
+    let (at, n, lost) = text::narrow(s, page, w, 63);
+    if lost { None } else { Some((at, n)) }
+}
+fn one<S: Sys>(s: &S, c: u64) -> Wide { let at = scratch(s, 8); poke(at, c & 0xFFFF); Wide { at, count: 1 } }
+/// The state of a caller that gives none.
+fn own_state<S: Sys>(s: &S, state: u64, which: u64) -> u64 { if state != 0 { state } else { crt::shared(s) + 0x170 + 8 * which } }
+pub fn mbrtowc<S: Sys>(s: &S, to: u64, at: u64, n: u64, state: u64) -> Answer { from_bytes(s, to, at, n, own_state(s, state, 0)) }
+pub fn mbrlen<S: Sys>(s: &S, at: u64, n: u64, state: u64) -> Answer { from_bytes(s, 0, at, n, own_state(s, state, 1)) }
+pub fn mbtowc<S: Sys>(s: &S, to: u64, at: u64, n: u64) -> Answer { if at == 0 || n == 0 { return Ok(0); } let st = own_state(s, 0, 2); s.clear(st, 8)?; let r = from_bytes(s, to, at, n, st)?; s.clear(st, 8)?; Ok(if r >= PARTIAL { minus(1) } else { r }) }
+pub fn mblen<S: Sys>(s: &S, at: u64, n: u64) -> Answer { mbtowc(s, 0, at, n) }
+pub fn wcrtomb<S: Sys>(s: &S, to: u64, c: u64, _state: u64) -> Answer { if to == 0 { return Ok(1); } match to_bytes(s, one(s, c)) { Some((at, n)) => { s.give(to, at, n)?; Ok(n) } None => bad(s, EILSEQ, ILLEGAL) } }
+pub fn wctomb<S: Sys>(s: &S, to: u64, c: u64) -> Answer { if to == 0 { return Ok(0); } wcrtomb(s, to, c, 0) }
+pub fn wcrtomb_s<S: Sys>(s: &S, got: u64, to: u64, room: u64, c: u64, _state: u64) -> Answer {
+    if to == 0 { s.want64(got, 1)?; return Ok(0); }
+    match to_bytes(s, one(s, c)) {
+        Some((at, n)) => { if n > room { s.clear(to, least(room, 1))?; return invalid(s, ERANGE, ERANGE); } s.give(to, at, n)?; s.want64(got, n)?; Ok(0) }
+        None => { s.want64(got, ILLEGAL)?; bad(s, EILSEQ, EILSEQ) }
+    }
+}
+pub fn wctomb_s<S: Sys>(s: &S, got: u64, to: u64, room: u64, c: u64) -> Answer { if to == 0 { s.want32(got, 0)?; return Ok(0); } match to_bytes(s, one(s, c)) { Some((at, n)) => { if n > room { return invalid(s, ERANGE, ERANGE); } s.give(to, at, n)?; s.want32(got, n)?; Ok(0) } None => { s.want32(got, minus(1))?; bad(s, EILSEQ, EILSEQ) } } }
+pub fn btowc<S: Sys>(s: &S, c: u64) -> Answer { let c = signed32(c); if c == minus(1) { return Ok(0xFFFF); } let c = c & 0xFF; if page(s) == 0 || c < 128 { return Ok(c); } if page(s) == text::UTF8 { return Ok(0xFFFF); } let at = scratch(s, 8); poke(at, c); Ok(text::widen(s, page(s), at, 1).0.get(0)) }
+pub fn wctob<S: Sys>(s: &S, c: u64) -> Answer { if c == 0xFFFF { return Ok(minus(1)); } match to_bytes(s, one(s, c)) { Some((at, 1)) => Ok(peek8(at)), _ => Ok(minus(1)) } }
+
+/// Text of the locale as units: how many, as mbstowcs counts. `next` gets where a counted source ended.
+fn all_wide<S: Sys>(s: &S, to: u64, at: u64, room: u64, next: u64) -> Answer {
+    let n = s.length(at, 1)?;
+    let p = s.span(at, n + 1, READ)?;
+    let (w, good) = if page(s) == 0 { let mut b = Buffer::new(s); let mut i = 0u64; while i < n { b.unit(peek8(p + i)); i += 1; } (b.done(), true) } else { text::widen(s, page(s), p, n) };
+    if !good { return bad(s, EILSEQ, ILLEGAL); }
+    if to == 0 { return Ok(w.count); }
+    let m = least(room, w.count);
+    s.give(to, w.at, 2 * m)?;
+    if m < room { s.w16(to + 2 * m, 0)?; s.want64(next, 0)?; } else if next != 0 {
+        // Where the bytes behind the last unit start.
+        let (_, used, _) = if page(s) == 0 { (0, m, false) } else { text::narrow(s, page(s), w.first(m), 63) };
+        s.w64(next, at + used)?;
+    }
+    Ok(m)
+}
+pub fn mbstowcs<S: Sys>(s: &S, to: u64, at: u64, room: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, ILLEGAL); } all_wide(s, to, at, room, 0) }
+pub fn mbsrtowcs<S: Sys>(s: &S, to: u64, at: u64, room: u64, _state: u64) -> Answer { let from = s.r64(at)?; all_wide(s, to, from, room, if to == 0 { 0 } else { at }) }
+pub fn wcstombs<S: Sys>(s: &S, to: u64, at: u64, room: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, ILLEGAL); } all_narrow(s, to, at, room, 0) }
+pub fn wcsrtombs<S: Sys>(s: &S, to: u64, at: u64, room: u64, _state: u64) -> Answer { let from = s.r64(at)?; all_narrow(s, to, from, room, if to == 0 { 0 } else { at }) }
+fn all_narrow<S: Sys>(s: &S, to: u64, at: u64, room: u64, next: u64) -> Answer {
+    let w = s.wide(at)?;
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let (_, n, _) = text::decode16(w, i);
+        let Some((p, size)) = to_bytes(s, w.from(i).first(n)) else { return bad(s, EILSEQ, ILLEGAL); };
+        // A character that doesn't fit whole isn't written.
+        if to != 0 && b.size + size > room { break; }
+        b.bytes(p, size);
+        i += n;
+    }
+    if to == 0 { return Ok(b.size); }
+    s.give(to, b.at, b.size)?;
+    if i == w.count && b.size < room { s.w8(to + b.size, 0)?; s.want64(next, 0)?; } else { s.want64(next, at + 2 * i)?; }
+    Ok(b.size)
+}
+pub fn mbstowcs_s<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, count: u64) -> Answer {
+    if (to == 0) != (room == 0) || (at == 0 && count != 0) { return invalid(s, EINVAL, EINVAL); }
+    if to == 0 { let n = all_wide(s, 0, at, 0, 0)?; if n == ILLEGAL { return Ok(EILSEQ); } s.want64(got, n + 1)?; return Ok(0); }
+    let n = all_wide(s, 0, at, 0, 0)?;
+    if n == ILLEGAL { s.w16(to, 0)?; s.want64(got, 0)?; return Ok(EILSEQ); }
+    let m = least(n, if count == TRUNCATE { room - 1 } else { count });
+    if m >= room { s.w16(to, 0)?; return invalid(s, ERANGE, ERANGE); }
+    all_wide(s, to, at, m, 0)?;
+    s.w16(to + 2 * m, 0)?;
+    s.want64(got, m + 1)?;
+    Ok(if count == TRUNCATE && m < n { STRUNCATE } else { 0 })
+}
+pub fn wcstombs_s<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, count: u64) -> Answer {
+    if (to == 0) != (room == 0) || (at == 0 && count != 0) { return invalid(s, EINVAL, EINVAL); }
+    let n = all_narrow(s, 0, at, 0, 0)?;
+    if n == ILLEGAL { if to != 0 { s.w8(to, 0)?; } s.want64(got, 0)?; return Ok(EILSEQ); }
+    if to == 0 { s.want64(got, n + 1)?; return Ok(0); }
+    let m = least(n, if count == TRUNCATE { room - 1 } else { count });
+    if m >= room { s.w8(to, 0)?; return invalid(s, ERANGE, ERANGE); }
+    let m = all_narrow(s, to, at, m, 0)?;
+    s.w8(to + m, 0)?;
+    s.want64(got, m + 1)?;
+    Ok(if count == TRUNCATE && m < n { STRUNCATE } else { 0 })
+}
+
+// Wide memory, searches and sorting, and what is left.
+
+fn swap<S: Sys>(s: &S, a: u64, b: u64, size: u64, room: u64) -> Result<(), Fault> { if a == b { return Ok(()); } let (p, q) = (s.span(a, size, WRITE)?, s.span(b, size, WRITE)?); copy(room, p, size); copy(p, q, size); copy(q, room, size); Ok(()) }
+/// Heap sort: it needs no memory, and no order of the elements makes it slow.
+fn sort<S: Sys>(s: &S, base: u64, count: u64, size: u64, f: u64, context: Option<u64>) -> Answer {
+    if (base == 0 && count != 0) || size == 0 || f == 0 { return invalid(s, EINVAL, 0); }
+    if count < 2 { return Ok(0); }
+    let room = crate::own::keep(size);
+    let after = |a: u64, b: u64| -> Result<bool, Fault> { let r = match context { Some(c) => s.call(f, &[c, a, b])?, None => s.call(f, &[a, b])? }; Ok(!negative(signed32(r)) && r & 0xFFFFFFFF != 0) };
+    let down = |start: u64, end: u64| -> Result<(), Fault> {
+        let mut root = start;
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end { return Ok(()); }
+            if child + 1 < end && after(base + (child + 1) * size, base + child * size)? { child += 1; }
+            if !after(base + child * size, base + root * size)? { return Ok(()); }
+            swap(s, base + root * size, base + child * size, size, room)?;
+            root = child;
+        }
+    };
+    let mut i = count / 2;
+    while i > 0 { i -= 1; down(i, count)?; }
+    let mut end = count - 1;
+    while end > 0 { swap(s, base, base + end * size, size, room)?; down(0, end)?; end -= 1; }
+    crate::own::give_back(room);
+    Ok(0)
+}
+pub fn qsort<S: Sys>(s: &S, base: u64, count: u64, size: u64, f: u64) -> Answer { sort(s, base, count, size, f, None) }
+pub fn qsort_s<S: Sys>(s: &S, base: u64, count: u64, size: u64, f: u64, context: u64) -> Answer { sort(s, base, count, size, f, Some(context)) }
+fn search<S: Sys>(s: &S, key: u64, base: u64, count: u64, size: u64, f: u64, context: Option<u64>) -> Answer {
+    if (base == 0 && count != 0) || size == 0 || f == 0 { return invalid(s, EINVAL, 0); }
+    let (mut low, mut high) = (0u64, count);
+    while low < high {
+        let middle = (low + high) / 2;
+        let at = base + middle * size;
+        let r = signed32(match context { Some(c) => s.call(f, &[c, key, at])?, None => s.call(f, &[key, at])? });
+        if r == 0 { return Ok(at); }
+        if negative(r) { high = middle; } else { low = middle + 1; }
+    }
+    Ok(0)
+}
+pub fn bsearch<S: Sys>(s: &S, key: u64, base: u64, count: u64, size: u64, f: u64) -> Answer { search(s, key, base, count, size, f, None) }
+pub fn bsearch_s<S: Sys>(s: &S, key: u64, base: u64, count: u64, size: u64, f: u64, context: u64) -> Answer { search(s, key, base, count, size, f, Some(context)) }
+pub fn _lfind<S: Sys>(s: &S, key: u64, base: u64, count: u64, size: u64, f: u64) -> Answer { let n = s.r32(count)?; let mut i = 0u64; while i < n { let at = base + i * (size & 0xFFFFFFFF); if s.call(f, &[key, at])? & 0xFFFFFFFF == 0 { return Ok(at); } i += 1; } Ok(0) }
+
+/// The generator of C's standard, with the numbers that its text gives as an example.
+pub fn rand<S: Sys>(s: &S) -> Answer { let v = (crt::c(s, crt::SEED).wrapping_mul(1103515245).wrapping_add(12345)) & 0xFFFFFFFF; crt::set_c(s, crt::SEED, v); Ok((v >> 16) & 0x7FFF) }
+pub fn srand<S: Sys>(s: &S, seed: u64) -> Answer { crt::set_c(s, crt::SEED, seed); Ok(0) }
+pub fn rand_s<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let b = scratch(s, 8); s.random(b, 4); s.w32(to, peek32(b))?; Ok(0) }
+pub fn abs<S: Sys>(_s: &S, v: u64) -> Answer { Ok(if negative(v) { minus(v) } else { v }) }
+pub fn labs<S: Sys>(_s: &S, v: u64) -> Answer { Ok(if negative(v) { minus(v) } else { v }) }
+pub fn llabs<S: Sys>(_s: &S, v: u64) -> Answer { Ok(if negative(v) { minus(v) } else { v }) }
+pub fn _abs64<S: Sys>(_s: &S, v: u64) -> Answer { Ok(if negative(v) { minus(v) } else { v }) }
+fn divide(a: u64, b: u64) -> Option<(u64, u64)> {
+    if b == 0 { return None; }
+    let (x, y) = (if negative(a) { minus(a) } else { a }, if negative(b) { minus(b) } else { b });
+    let (q, r) = (x / y, x % y);
+    Some((if negative(a) != negative(b) { minus(q) } else { q }, if negative(a) { minus(r) } else { r }))
+}
+/// div_t is the quotient and the remainder in one register.
+pub fn div<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { match divide(a, b) { Some((q, r)) => Ok((q & 0xFFFFFFFF) | r << 32), None => Err(Fault::Raise(0xC0000094)) } }
+pub fn ldiv<S: Sys>(s: &S, a: u64, b: u64) -> Answer { div(s, a, b) }
+/// lldiv_t has 16 bytes, so the caller says where it goes.
+pub fn lldiv<S: Sys>(s: &S, to: u64, a: u64, b: u64) -> Answer { match divide(a, b) { Some((q, r)) => { s.w64(to, q)?; s.w64(to + 8, r)?; Ok(to) } None => Err(Fault::Raise(0xC0000094)) } }
+pub fn _byteswap_ushort<S: Sys>(_s: &S, v: u64) -> Answer { Ok((v >> 8) | (v & 0xFF) << 8) }
+pub fn _byteswap_ulong<S: Sys>(_s: &S, v: u64) -> Answer { let mut r = 0u64; for i in 0..4u64 { r |= ((v >> ((8 * i) as u32)) & 0xFF) << ((24 - 8 * i) as u32); } Ok(r) }
+pub fn _byteswap_uint64<S: Sys>(_s: &S, v: u64) -> Answer { let mut r = 0u64; for i in 0..8u64 { r |= ((v >> ((8 * i) as u32)) & 0xFF) << ((56 - 8 * i) as u32); } Ok(r) }
+pub fn _rotl<S: Sys>(_s: &S, v: u64, n: u64) -> Answer { let n = (n & 31) as u32; Ok(v << n | v >> (32 - n)) }
+pub fn _rotr<S: Sys>(_s: &S, v: u64, n: u64) -> Answer { let n = (n & 31) as u32; Ok(v >> n | v << (32 - n)) }
+pub fn _rotl64<S: Sys>(_s: &S, v: u64, n: u64) -> Answer { let n = (n & 63) as u32; Ok(if n == 0 { v } else { v << n | v >> (64 - n) }) }
+pub fn _rotr64<S: Sys>(_s: &S, v: u64, n: u64) -> Answer { let n = (n & 63) as u32; Ok(if n == 0 { v } else { v >> n | v << (64 - n) }) }

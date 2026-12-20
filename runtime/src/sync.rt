@@ -1,0 +1,114 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Waiting, and the locks that are in the guest's memory. A process has one thread until M3, so nothing can
+//! signal what it waits for: a wait without end is told of, and then it does wait without end, as on Windows.
+
+use crate::effects::*;
+use crate::object::*;
+use crate::state::*;
+use crate::status::*;
+
+/// A wait without a limit.
+pub const FOREVER: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// Whether a wait for the object would end now.
+fn ready<S: Sys>(s: &S, o: u64) -> bool {
+    match peek(o + TYPE) {
+        EVENT | SEMAPHORE => peek(o + SIGNAL) != 0,
+        MUTANT => peek(o + SIGNAL) == 0 || peek(o + OWNER) == s.t(THREAD_ID),
+        FILE => true,
+        _ => false,
+    }
+}
+/// What the end of a wait does to it.
+fn take<S: Sys>(s: &S, o: u64) {
+    match peek(o + TYPE) {
+        EVENT => if peek(o + LIMIT) == 0 { poke(o + SIGNAL, 0); },
+        SEMAPHORE => poke(o + SIGNAL, peek(o + SIGNAL) - 1),
+        MUTANT => { poke(o + SIGNAL, peek(o + SIGNAL) + 1); poke(o + OWNER, s.t(THREAD_ID)); }
+        _ => {}
+    }
+}
+
+/// Waits for one or all of `count` objects, whose places are at `list` in the runtime's memory, for so many units
+/// of 100 ns. It gives the number of the one that ended it, or TIMEOUT.
+pub fn wait<S: Sys>(s: &S, list: u64, count: u64, all: bool, limit: u64) -> u64 {
+    let mut i = 0u64;
+    let mut n = 0u64;
+    while i < count {
+        let o = peek(list + 8 * i);
+        if ready(s, o) {
+            if !all { take(s, o); return i; }
+            n += 1;
+        }
+        i += 1;
+    }
+    if all && n == count {
+        let mut i = 0u64;
+        while i < count { take(s, peek(list + 8 * i)); i += 1; }
+        return 0;
+    }
+    pause(s, limit);
+    TIMEOUT
+}
+
+pub fn pause<S: Sys>(s: &S, limit: u64) {
+    if limit != FOREVER { if limit != 0 { s.sleep(limit); } return; }
+    tell(s, b"the program waits for something that only another thread could do, and Mast has threads from M3 on");
+    loop { s.sleep(36000000000); }
+}
+
+/// How long a LARGE_INTEGER of the NT functions says to wait: a negative number is from now, any other a date.
+pub fn limit_of<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(FOREVER); }
+    let v = s.r64(at)?;
+    if negative(v) { return Ok(minus(v)); }
+    let now = s.now();
+    Ok(if v > now { v - now } else { 0 })
+}
+pub fn milliseconds(value: u64) -> u64 { if value & 0xFFFFFFFF == 0xFFFFFFFF { FOREVER } else { (value & 0xFFFFFFFF) * 10000 } }
+
+// RTL_CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount.
+pub fn section_new<S: Sys>(s: &S, at: u64, spin: u64) -> Result<(), Fault> {
+    let p = s.span(at, 40, WRITE)?;
+    poke(p, 0xFFFFFFFFFFFFFFFF);
+    poke32(p + 8, 0xFFFFFFFF);
+    poke32(p + 12, 0);
+    poke(p + 16, 0);
+    poke(p + 24, 0);
+    poke(p + 32, spin & 0xFFFFFF);
+    Ok(())
+}
+pub fn section_enter<S: Sys>(s: &S, at: u64, only_try: bool) -> Result<bool, Fault> {
+    let p = s.span(at, 40, WRITE)?;
+    let me = s.t(THREAD_ID);
+    if peek32(p + 12) != 0 && peek(p + 16) != me && peek(p + 16) != 0 {
+        if only_try { return Ok(false); }
+        pause(s, FOREVER);
+    }
+    if peek32(p + 12) == 0 { poke32(p + 8, 0xFFFFFFFE); }
+    poke(p + 16, me);
+    poke32(p + 12, peek32(p + 12) + 1);
+    Ok(true)
+}
+pub fn section_leave<S: Sys>(s: &S, at: u64) -> Result<(), Fault> {
+    let p = s.span(at, 40, WRITE)?;
+    let left = peek32(p + 12).wrapping_sub(1) & 0xFFFFFFFF;
+    poke32(p + 12, left);
+    if left == 0 { poke(p + 16, 0); poke32(p + 8, 0xFFFFFFFF); }
+    Ok(())
+}
+
+// SRWLOCK: 1 is held alone, and 16 times the number that share it plus 1 is held by those.
+pub fn srw_take<S: Sys>(s: &S, at: u64, alone: bool, only_try: bool) -> Result<bool, Fault> {
+    let v = s.r64(at)?;
+    if v == 0 || (!alone && v > 1) { s.w64(at, if alone { 1 } else if v == 0 { 17 } else { v + 16 })?; return Ok(true); }
+    if only_try { return Ok(false); }
+    pause(s, FOREVER);
+    Ok(false)
+}
+pub fn srw_give<S: Sys>(s: &S, at: u64, alone: bool) -> Result<(), Fault> {
+    let v = s.r64(at)?;
+    s.w64(at, if alone || v <= 17 { 0 } else { v - 16 })
+}

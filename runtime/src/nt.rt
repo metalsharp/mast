@@ -1,0 +1,678 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The services of NT that ntdll exports, which raw system calls reach too. Each gives an NTSTATUS.
+
+use crate::effects::*;
+use crate::exception;
+use crate::file;
+use crate::module;
+use crate::object::{self, EVENT, FILE, KEY, MUTANT, SEMAPHORE};
+use crate::own::{Buffer, Wide, copy, scratch};
+use crate::path;
+use crate::process;
+use crate::registry;
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+use crate::vm;
+
+/// The status of something that gives nothing else.
+pub fn plain(r: Result<(), u64>) -> Answer { match r { Ok(()) => Ok(SUCCESS), Err(e) => Ok(e) } }
+
+/// The name in OBJECT_ATTRIBUTES, and the handle that it starts from.
+fn object_name<S: Sys>(s: &S, at: u64) -> Result<(Wide, u64), Fault> {
+    if at == 0 { return Ok((Wide { at: 0, count: 0 }, 0)); }
+    let name = s.r64(at + 16)?;
+    Ok((if name == 0 { Wide { at: 0, count: 0 } } else { s.unicode(name)? }, s.r64(at + 8)?))
+}
+
+fn file_spot<S: Sys>(s: &S, at: u64) -> Result<Result<path::Spot, u64>, Fault> {
+    let (name, root) = object_name(s, at)?;
+    if root == 0 {
+        // The NT form is required here: `\??\` before a drive, or `\Device`.
+        if !name.starts(b"\\??\\") && !name.starts(b"\\Device\\") && !name.starts(b"\\DosDevices\\") { return Ok(Err(OBJECT_PATH_SYNTAX_BAD)); }
+        if name.starts(b"\\DosDevices\\") {
+            let mut b = Buffer::new(s);
+            b.ascii(b"\\??\\");
+            b.wide(name.from(12));
+            return Ok(path::locate(s, b.done()));
+        }
+        return Ok(path::locate(s, name));
+    }
+    let o = match object::get(s, root, FILE) { Ok(o) => o, Err(e) => return Ok(Err(e)) };
+    let mut b = Buffer::new(s);
+    let folder = Wide { at: peek(o + file::FULL), count: peek(o + file::FULL + 8) };
+    b.wide(folder);
+    if name.count != 0 && folder.count != 0 && folder.get(folder.count - 1) != 92 { b.unit(92); }
+    b.wide(name);
+    Ok(path::locate(s, b.done()))
+}
+
+fn io_status<S: Sys>(s: &S, at: u64, status: u64, information: u64) -> Answer {
+    s.w64(at, status)?;
+    s.w64(at + 8, information)?;
+    Ok(status)
+}
+
+pub fn NtClose<S: Sys>(s: &S, handle: u64) -> Answer { Ok(object::close(s, handle)) }
+
+pub fn NtCreateFile<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, io: u64, _size: u64, file_attributes: u64, share: u64, how: u64, options: u64, _ea: u64, _ea_size: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let spot = match file_spot(s, attributes)? { Ok(spot) => spot, Err(e) => return Ok(e) };
+    match file::create(s, spot, access, file_attributes, share, how, options) {
+        Ok((handle, did)) => { s.w64(out, handle)?; io_status(s, io, SUCCESS, did) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn NtOpenFile<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, io: u64, share: u64, options: u64) -> Answer {
+    NtCreateFile(s, out, access, attributes, io, 0, 0, share, file::OPEN, options, 0, 0)
+}
+
+fn done_event<S: Sys>(s: &S, event: u64) { if event != 0 { match object::get(s, event, EVENT) { Ok(o) => poke(o + object::SIGNAL, 1), Err(_) => {} } } }
+fn offset_of<S: Sys>(s: &S, at: u64) -> Result<Option<u64>, Fault> { if at == 0 { Ok(None) } else { Ok(Some(s.r64(at)?)) } }
+
+pub fn NtReadFile<S: Sys>(s: &S, handle: u64, event: u64, _apc: u64, _context: u64, io: u64, to: u64, size: u64, offset: u64, _key: u64) -> Answer {
+    let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
+    let place = s.span(to, size, WRITE)?;
+    let at = offset_of(s, offset)?;
+    s.span(io, 16, WRITE)?;
+    let r = file::read(s, o, place, size, at);
+    done_event(s, event);
+    match r { Ok(n) => io_status(s, io, SUCCESS, n), Err(e) => io_status(s, io, e, 0) }
+}
+pub fn NtWriteFile<S: Sys>(s: &S, handle: u64, event: u64, _apc: u64, _context: u64, io: u64, from: u64, size: u64, offset: u64, _key: u64) -> Answer {
+    let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
+    let place = s.span(from, size, READ)?;
+    let at = offset_of(s, offset)?;
+    s.span(io, 16, WRITE)?;
+    let r = file::write(s, o, place, size, at);
+    done_event(s, event);
+    match r { Ok(n) => io_status(s, io, SUCCESS, n), Err(e) => io_status(s, io, e, 0) }
+}
+
+/// The parts of the FILE_INFORMATION_CLASS structures.
+pub fn file_information<S: Sys>(s: &S, o: u64, class: u64) -> Result<(u64, u64, u64), u64> {
+    let mut b = Buffer::new(s);
+    let device = peek(o + file::DEVICE) != 0;
+    if device && class != 14 && class != 16 && class != 8 { return Err(INVALID_PARAMETER); }
+    let stat = if device { empty_stat() } else { s.stat_open(peek(o + file::FD)).map_err(from_host)? };
+    let attributes = file::attributes(s, peek(o + file::ROOT), &stat);
+    let folder = stat.kind == FOLDER;
+    let size = if folder { 0 } else { stat.size };
+    let allocated = if folder { 0 } else { stat.allocated };
+    let full = Wide { at: peek(o + file::FULL), count: peek(o + file::FULL + 8) };
+    let mut least_size = 0u64;
+    let basic = |b: &mut Buffer<S>| { b.u64(stat.created); b.u64(stat.accessed); b.u64(stat.written); b.u64(stat.changed); b.u32(attributes); b.u32(0); };
+    let standard = |b: &mut Buffer<S>| {
+        b.u64(allocated); b.u64(size); b.u32(stat.links); b.byte((peek(o + file::STATE) & file::DELETE_LATER) >> 1); b.byte(if folder { 1 } else { 0 }); b.unit(0);
+    };
+    match class {
+        4 => basic(&mut b),
+        5 => standard(&mut b),
+        6 => b.u64(stat.id),
+        7 => b.u32(0),
+        8 => b.u32(peek(o + file::ACCESS)),
+        14 => b.u64(file::position(s, o)),
+        16 => b.u32(0x20),
+        17 => b.u32(0),
+        34 => { b.u64(stat.created); b.u64(stat.accessed); b.u64(stat.written); b.u64(stat.changed); b.u64(allocated); b.u64(size); b.u32(attributes); b.u32(0); }
+        35 => { b.u32(attributes); b.u32(0); }
+        59 => { b.u64(stat.volume); b.u64(stat.id); b.u64(0); }
+        9 | 48 | 18 => {
+            if class == 18 {
+                basic(&mut b);
+                standard(&mut b);
+                b.u64(stat.id);
+                b.u32(0);
+                b.u32(peek(o + file::ACCESS));
+                b.u64(file::position(s, o));
+                b.u32(0x20);
+                b.u32(0);
+            }
+            let name = full.from(2);
+            b.u32(2 * name.count);
+            least_size = b.size;
+            b.wide(name);
+        }
+        _ => return Err(INVALID_INFO_CLASS),
+    }
+    Ok((b.at, b.size, if least_size == 0 { b.size } else { least_size }))
+}
+fn empty_stat() -> Stat { Stat { kind: PLAIN, size: 0, allocated: 0, created: 0, accessed: 0, written: 0, changed: 0, id: 0, volume: 0, links: 1, flags: 0, writable: true } }
+
+pub fn NtQueryInformationFile<S: Sys>(s: &S, handle: u64, io: u64, to: u64, size: u64, class: u64) -> Answer {
+    let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
+    match file_information(s, o, class) {
+        Ok((at, whole, fixed)) => {
+            if size < fixed { return Ok(INFO_LENGTH_MISMATCH); }
+            s.give(to, at, least(size, whole))?;
+            io_status(s, io, if size < whole { BUFFER_OVERFLOW } else { SUCCESS }, least(size, whole))
+        }
+        Err(e) => Ok(e),
+    }
+}
+
+/// Sets what a class of information has. `at` is memory that the runtime can read, of `size` bytes.
+pub fn set_file_information<S: Sys>(s: &S, o: u64, class: u64, at: u64, size: u64) -> Result<(), u64> {
+    let fd = peek(o + file::FD);
+    let needs = |n: u64| -> Result<(), u64> { if size < n { Err(INFO_LENGTH_MISMATCH) } else { Ok(()) } };
+    if peek(o + file::DEVICE) != 0 { return Err(INVALID_PARAMETER); }
+    match class {
+        4 => {
+            needs(40)?;
+            let stat = s.stat_open(fd).map_err(from_host)?;
+            let keep = |v: u64, old: u64| -> u64 { if v == 0 || negative(v) { old } else { v } };
+            // Zero leaves a time as it is, and -1 and -2 turn updates off and on, which files of the Mac's don't have.
+            s.set_times(fd, keep(peek(at + 8), stat.accessed), keep(peek(at + 16), stat.written)).map_err(from_host)?;
+            let attributes = peek32(at + 32);
+            if attributes != 0 { file::set_attributes(s, o, attributes)?; }
+            Ok(())
+        }
+        10 | 65 => {
+            needs(20)?;
+            let root = peek(at + 8);
+            let count = peek32(at + 16) / 2;
+            if size < 20 + 2 * count { return Err(INVALID_PARAMETER); }
+            let name = Wide { at: at + 20, count };
+            let flags = if class == 10 { peek8(at) } else { peek32(at) };
+            let spot = if name.starts(b"\\??\\") { path::locate(s, name)? } else {
+                let mut b = Buffer::new(s);
+                let full = if root != 0 { object::get(s, root, FILE)? } else { o };
+                let own = Wide { at: peek(full + file::FULL), count: peek(full + file::FULL + 8) };
+                if root != 0 { b.wide(own); if own.get(own.count - 1) != 92 { b.unit(92); } } else { b.wide(own.first(own.after_last(92))); }
+                b.wide(name);
+                path::locate(s, b.done())?
+            };
+            if peek(o + file::ACCESS) & file::DELETE == 0 { return Err(ACCESS_DENIED); }
+            file::rename(s, o, spot, flags & 1 != 0)
+        }
+        13 | 64 => {
+            needs(1)?;
+            if peek(o + file::ACCESS) & file::DELETE == 0 { return Err(ACCESS_DENIED); }
+            let wanted = peek8(at) & 1 != 0;
+            if wanted {
+                let found = file::find(s, peek(o + file::DRIVE), peek(o + file::PATH))?;
+                if !found.stat.writable && found.root != s.p(ROOT_SYSTEM) && !(class == 64 && peek32(at) & 0x10 != 0) { return Err(CANNOT_DELETE); }
+                if peek(o + file::STATE) & file::IS_FOLDER != 0 && file::names(s, peek(o + file::DRIVE), peek(o + file::PATH))?.1 != 0 { return Err(DIRECTORY_NOT_EMPTY); }
+            }
+            poke(o + file::STATE, (peek(o + file::STATE) & !file::DELETE_LATER) | if wanted { file::DELETE_LATER } else { 0 });
+            Ok(())
+        }
+        14 => { needs(8)?; if negative(peek(at)) { return Err(INVALID_PARAMETER); } file::set_position(s, o, peek(at)); Ok(()) }
+        19 => {
+            needs(8)?;
+            // Room ahead of the data has no effect on the Mac, but less than the data cuts it off.
+            let stat = s.stat_open(fd).map_err(from_host)?;
+            if peek(at) < stat.size { s.resize(fd, peek(at)).map_err(from_host)?; }
+            Ok(())
+        }
+        20 => {
+            needs(8)?;
+            if peek(o + file::ACCESS) & file::WRITE_DATA == 0 { return Err(ACCESS_DENIED); }
+            if negative(peek(at)) { return Err(INVALID_PARAMETER); }
+            s.resize(fd, peek(at)).map_err(from_host)?;
+            Ok(())
+        }
+        _ => Err(INVALID_INFO_CLASS),
+    }
+}
+pub fn NtSetInformationFile<S: Sys>(s: &S, handle: u64, io: u64, from: u64, size: u64, class: u64) -> Answer {
+    let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
+    let at = s.span(from, size, READ)?;
+    match set_file_information(s, o, class, at, size) { Ok(()) => io_status(s, io, SUCCESS, 0), Err(e) => Ok(e) }
+}
+
+pub fn NtQueryDirectoryFile<S: Sys>(s: &S, handle: u64, event: u64, _apc: u64, _context: u64, io: u64, to: u64, size: u64, class: u64, one: u64, name: u64, restart: u64) -> Answer {
+    let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
+    if peek(o + file::STATE) & file::IS_FOLDER == 0 { return Ok(INVALID_PARAMETER); }
+    let start = match class { 1 => 64u64, 2 => 68, 3 => 94, 12 => 12, 37 => 104, 38 => 80, _ => return Ok(INVALID_INFO_CLASS) };
+    let first = peek(o + file::LIST) == 0;
+    if restart & 0xFF != 0 { file::restart(o); }
+    if name != 0 && (first || restart & 0xFF != 0) { file::set_pattern(o, s.unicode(name)?); }
+    let p = s.span(to, size, WRITE)?;
+    let (mut at, mut last) = (0u64, 0u64);
+    let mut any = false;
+    loop {
+        let before = peek(o + file::LIST_AT);
+        let (text, found) = match file::next(s, o) {
+            Ok(x) => x,
+            Err(e) => {
+                if any { break; }
+                done_event(s, event);
+                return io_status(s, io, if e == NO_MORE_FILES && first { NO_SUCH_FILE } else { e }, 0);
+            }
+        };
+        let need = start + 2 * text.count;
+        if at + need > size {
+            if any { poke(o + file::LIST_AT, before); break; }
+            poke(o + file::LIST_AT, before);
+            return Ok(if size < start { INFO_LENGTH_MISMATCH } else { BUFFER_OVERFLOW });
+        }
+        let e = p + at;
+        crate::own::fill(e, 0, start);
+        let stat = found.stat;
+        if class == 12 { poke32(e + 8, 2 * text.count); } else {
+            poke(e + 8, stat.created);
+            poke(e + 16, stat.accessed);
+            poke(e + 24, stat.written);
+            poke(e + 32, stat.changed);
+            poke(e + 40, if stat.kind == FOLDER { 0 } else { stat.size });
+            poke(e + 48, if stat.kind == FOLDER { 0 } else { stat.allocated });
+            poke32(e + 56, file::attributes(s, found.root, &stat));
+            poke32(e + 60, 2 * text.count);
+            if class == 37 { poke(e + 96, stat.id); }
+            if class == 38 { poke(e + 72, stat.id); }
+        }
+        copy(e + start, text.at, 2 * text.count);
+        if any { poke32(p + last, at - last); }
+        last = at;
+        any = true;
+        at += need;
+        let total = at;
+        if one & 0xFF != 0 { break; }
+        at = round_up(total, 8);
+        if at >= size { at = total; break; }
+    }
+    done_event(s, event);
+    io_status(s, io, SUCCESS, at)
+}
+
+pub fn NtFlushBuffersFile<S: Sys>(s: &S, handle: u64, io: u64) -> Answer {
+    let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
+    if peek(o + file::ACCESS) & 6 == 0 { return Ok(ACCESS_DENIED); }
+    if peek(o + file::DEVICE) == 0 && peek(o + file::STATE) & file::SEEKS != 0 {
+        match s.flush(peek(o + file::FD)) { Ok(_) => {}, Err(e) => return io_status(s, io, from_host(e), 0) }
+    }
+    io_status(s, io, SUCCESS, 0)
+}
+pub fn NtQueryAttributesFile<S: Sys>(s: &S, attributes: u64, to: u64) -> Answer {
+    let spot = match file_spot(s, attributes)? { Ok(spot) => spot, Err(e) => return Ok(e) };
+    if spot.drive <= path::CONSOLE { return Ok(INVALID_DEVICE_REQUEST); }
+    match file::find(s, spot.drive, spot.path) {
+        Ok(f) => {
+            let p = s.span(to, 40, WRITE)?;
+            poke(p, f.stat.created);
+            poke(p + 8, f.stat.accessed);
+            poke(p + 16, f.stat.written);
+            poke(p + 24, f.stat.changed);
+            poke(p + 32, file::attributes(s, f.root, &f.stat));
+            Ok(SUCCESS)
+        }
+        Err(e) => Ok(e),
+    }
+}
+
+/// Other processes need mast-session. Until then a handle can only be the process's own.
+fn own_process<S: Sys>(s: &S, handle: u64) -> Result<(), u64> { object::get(s, handle, object::PROCESS_OBJECT).map(|_| ()) }
+
+pub fn NtAllocateVirtualMemory<S: Sys>(s: &S, handle: u64, base: u64, zero_bits: u64, size: u64, kind: u64, protect: u64) -> Answer {
+    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let (at, length) = (s.r64(base)?, s.r64(size)?);
+    if zero_bits > 21 && zero_bits < 32 { return Ok(INVALID_PARAMETER_3); }
+    // Either the number of high bits that have to be zero, or a mask for the address.
+    let below = if zero_bits == 0 { 0 } else if zero_bits < 32 { 0x100000000u64 >> (zero_bits as u32) } else { zero_bits + 1 };
+    match vm::allocate(s, at, length, kind, protect, below) {
+        Ok((at, length)) => { s.w64(base, at)?; s.w64(size, length)?; Ok(SUCCESS) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn NtFreeVirtualMemory<S: Sys>(s: &S, handle: u64, base: u64, size: u64, kind: u64) -> Answer {
+    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    match vm::release(s, s.r64(base)?, s.r64(size)?, kind) {
+        Ok((at, length)) => { s.w64(base, at)?; s.w64(size, length)?; Ok(SUCCESS) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn NtProtectVirtualMemory<S: Sys>(s: &S, handle: u64, base: u64, size: u64, protect: u64, old: u64) -> Answer {
+    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    s.span(old, 4, WRITE)?;
+    match vm::protect(s, s.r64(base)?, s.r64(size)?, protect) {
+        Ok((at, length, was)) => { s.w64(base, at)?; s.w64(size, length)?; s.w32(old, was)?; Ok(SUCCESS) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn NtQueryVirtualMemory<S: Sys>(s: &S, handle: u64, at: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    if class != 0 { return Ok(INVALID_INFO_CLASS); }
+    if size < 48 { return Ok(INFO_LENGTH_MISMATCH); }
+    let Some((base, region, first, length, state, protect, kind)) = vm::query(s, at) else { return Ok(INVALID_PARAMETER); };
+    let p = s.span(to, 48, WRITE)?;
+    poke(p, base);
+    poke(p + 8, region);
+    poke(p + 16, first);
+    poke(p + 24, length);
+    poke32(p + 32, state);
+    poke32(p + 36, protect);
+    poke(p + 40, kind);
+    s.want64(got, 48)?;
+    Ok(SUCCESS)
+}
+pub fn NtReadVirtualMemory<S: Sys>(s: &S, handle: u64, from: u64, to: u64, size: u64, got: u64) -> Answer {
+    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let place = s.span(to, size, WRITE)?;
+    let Ok(source) = s.span(from, size, READ) else { s.want64(got, 0)?; return Ok(0x8000000D); };
+    copy(place, source, size);
+    s.want64(got, size)?;
+    Ok(SUCCESS)
+}
+pub fn NtWriteVirtualMemory<S: Sys>(s: &S, handle: u64, to: u64, from: u64, size: u64, got: u64) -> Answer {
+    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let source = s.span(from, size, READ)?;
+    let Ok(place) = s.span(to, size, WRITE) else { s.want64(got, 0)?; return Ok(ACCESS_VIOLATION); };
+    copy(place, source, size);
+    s.want64(got, size)?;
+    Ok(SUCCESS)
+}
+
+/// Finds an object by the name that the attributes have, or makes one.
+pub fn create_object<S: Sys>(s: &S, kind: u64, name: Wide, signal: u64, limit: u64, owner: u64) -> Result<(u64, bool), u64> {
+    // `Global\` and `Local\` are one place here.
+    let name = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) }
+        else if name.starts(b"\\BaseNamedObjects\\") { name.from(18) } else { name };
+    match object::named(s, name) {
+        Some(o) => return if peek(o + object::TYPE) == kind { Ok((open_handle(s, o)?, true)) } else { Err(OBJECT_TYPE_MISMATCH) },
+        None => {}
+    }
+    let o = object::new(kind);
+    object::set_name(o, name);
+    poke(o + object::SIGNAL, signal);
+    poke(o + object::LIMIT, limit);
+    poke(o + object::OWNER, owner);
+    Ok((open_handle(s, o)?, false))
+}
+pub fn open_handle<S: Sys>(s: &S, o: u64) -> Result<u64, u64> { match object::open(s, o) { Ok(h) => Ok(h), Err(_) => Err(NO_MEMORY) } }
+
+fn created<S: Sys>(s: &S, out: u64, r: Result<(u64, bool), u64>) -> Answer {
+    match r { Ok((h, old)) => { s.w64(out, h)?; Ok(if old { OBJECT_NAME_EXISTS } else { SUCCESS }) } Err(e) => Ok(e) }
+}
+pub fn NtCreateEvent<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, kind: u64, signal: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (name, _) = object_name(s, attributes)?;
+    if kind > 1 { return Ok(INVALID_PARAMETER_4); }
+    created(s, out, create_object(s, EVENT, name, if signal & 0xFF != 0 { 1 } else { 0 }, if kind == 0 { 1 } else { 0 }, 0))
+}
+pub fn set_event<S: Sys>(s: &S, handle: u64, value: u64, old: u64) -> Answer {
+    let o = match object::get(s, handle, EVENT) { Ok(o) => o, Err(e) => return Ok(e) };
+    s.want32(old, peek(o + object::SIGNAL))?;
+    poke(o + object::SIGNAL, value);
+    Ok(SUCCESS)
+}
+pub fn NtSetEvent<S: Sys>(s: &S, handle: u64, old: u64) -> Answer { set_event(s, handle, 1, old) }
+pub fn NtResetEvent<S: Sys>(s: &S, handle: u64, old: u64) -> Answer { set_event(s, handle, 0, old) }
+pub fn NtClearEvent<S: Sys>(s: &S, handle: u64) -> Answer { set_event(s, handle, 0, 0) }
+pub fn NtCreateMutant<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, owned: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (name, _) = object_name(s, attributes)?;
+    let mine = owned & 0xFF != 0;
+    created(s, out, create_object(s, MUTANT, name, if mine { 1 } else { 0 }, 0, if mine { s.t(THREAD_ID) } else { 0 }))
+}
+pub fn NtReleaseMutant<S: Sys>(s: &S, handle: u64, old: u64) -> Answer {
+    let o = match object::get(s, handle, MUTANT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let count = peek(o + object::SIGNAL);
+    if count == 0 || peek(o + object::OWNER) != s.t(THREAD_ID) { return Ok(MUTANT_NOT_OWNED); }
+    s.want32(old, 1u64.wrapping_sub(count))?;
+    poke(o + object::SIGNAL, count - 1);
+    Ok(SUCCESS)
+}
+pub fn NtCreateSemaphore<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, count: u64, limit: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (name, _) = object_name(s, attributes)?;
+    if limit == 0 || limit > 0x7FFFFFFF || count > limit { return Ok(INVALID_PARAMETER); }
+    created(s, out, create_object(s, SEMAPHORE, name, count, limit, 0))
+}
+pub fn NtReleaseSemaphore<S: Sys>(s: &S, handle: u64, by: u64, old: u64) -> Answer {
+    let o = match object::get(s, handle, SEMAPHORE) { Ok(o) => o, Err(e) => return Ok(e) };
+    let count = peek(o + object::SIGNAL);
+    if by == 0 || by > 0x7FFFFFFF { return Ok(INVALID_PARAMETER); }
+    if count + by > peek(o + object::LIMIT) { return Ok(SEMAPHORE_LIMIT_EXCEEDED); }
+    s.want32(old, count)?;
+    poke(o + object::SIGNAL, count + by);
+    Ok(SUCCESS)
+}
+/// Waits for the objects of `count` handles in the guest's memory.
+pub fn wait_handles<S: Sys>(s: &S, handles: u64, count: u64, all: bool, limit: u64) -> Answer {
+    if count == 0 || count > 64 { return Ok(INVALID_PARAMETER_1); }
+    let list = scratch(s, 8 * count);
+    let mut i = 0u64;
+    while i < count {
+        match object::any(s, s.r64(handles + 8 * i)?) {
+            Ok(o) => if peek(o + object::TYPE) == KEY { return Ok(OBJECT_TYPE_MISMATCH); } else { poke(list + 8 * i, o) },
+            Err(e) => return Ok(e),
+        }
+        i += 1;
+    }
+    Ok(sync::wait(s, list, count, all, limit))
+}
+pub fn NtWaitForSingleObject<S: Sys>(s: &S, handle: u64, _alertable: u64, limit: u64) -> Answer {
+    let limit = sync::limit_of(s, limit)?;
+    match object::any(s, handle) {
+        Ok(o) => { let list = scratch(s, 8); poke(list, o); Ok(sync::wait(s, list, 1, false, limit)) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn NtWaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, any: u64, _alertable: u64, limit: u64) -> Answer {
+    let limit = sync::limit_of(s, limit)?;
+    wait_handles(s, handles, count, any & 0xFF == 0, limit)
+}
+pub fn NtDelayExecution<S: Sys>(s: &S, _alertable: u64, limit: u64) -> Answer { let limit = sync::limit_of(s, limit)?; sync::pause(s, limit); Ok(SUCCESS) }
+pub fn NtYieldExecution<S: Sys>(_s: &S) -> Answer { Ok(0x40000024) }
+pub fn NtTestAlert<S: Sys>(_s: &S) -> Answer { Ok(SUCCESS) }
+
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+fn key_place<S: Sys>(s: &S, attributes: u64) -> Result<Result<(u64, Wide), u64>, Fault> {
+    let (name, root) = object_name(s, attributes)?;
+    if root == 0 {
+        if !name.starts(b"\\Registry") { return Ok(Err(OBJECT_PATH_SYNTAX_BAD)); }
+        return Ok(Ok((0, name)));
+    }
+    Ok(match object::get(s, root, KEY) { Ok(o) => Ok((peek(o + registry::NODE), name)), Err(e) => Err(e) })
+}
+pub fn NtCreateKey<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, _title: u64, _class: u64, options: u64, did: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (base, name) = match key_place(s, attributes)? { Ok(x) => x, Err(e) => return Ok(e) };
+    match registry::create(s, base, name, options & 1 != 0) {
+        Ok((k, made)) => { s.w64(out, registry::handle(s, k)?)?; s.want32(did, if made { 1 } else { 2 })?; Ok(SUCCESS) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn NtOpenKey<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (base, name) = match key_place(s, attributes)? { Ok(x) => x, Err(e) => return Ok(e) };
+    match registry::open(s, base, name) { Ok(k) => { s.w64(out, registry::handle(s, k)?)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+fn node<S: Sys>(s: &S, handle: u64) -> Result<u64, u64> { Ok(peek(object::get(s, handle, KEY)? + registry::NODE)) }
+
+pub fn NtSetValueKey<S: Sys>(s: &S, handle: u64, name: u64, _title: u64, kind: u64, data: u64, size: u64) -> Answer {
+    let k = match node(s, handle) { Ok(k) => k, Err(e) => return Ok(e) };
+    let name = if name == 0 { NOTHING } else { s.unicode(name)? };
+    let at = if size == 0 { 0 } else { s.span(data, size, READ)? };
+    plain(registry::set(s, k, name, kind, at, size))
+}
+
+/// Gives a structure with a part of fixed size and more after it, by the rules that the registry's services share.
+fn deliver<S: Sys>(s: &S, b: &Buffer<S>, fixed: u64, to: u64, size: u64, got: u64) -> Answer {
+    s.w32(got, b.size)?;
+    if size < fixed { return Ok(BUFFER_TOO_SMALL); }
+    s.give(to, b.at, least(size, b.size))?;
+    Ok(if size < b.size { BUFFER_OVERFLOW } else { SUCCESS })
+}
+fn value_information<S: Sys>(s: &S, v: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    let name = registry::name_of(v);
+    let (kind, data, length) = (peek(v + registry::KIND), peek(v + registry::DATA), peek(v + registry::SIZE));
+    let mut b = Buffer::new(s);
+    b.u32(0);
+    b.u32(kind);
+    let fixed;
+    match class {
+        0 => { b.u32(2 * name.count); fixed = 12; b.wide(name); }
+        1 => {
+            let start = round_up(20 + 2 * name.count, 8);
+            b.u32(start);
+            b.u32(length);
+            b.u32(2 * name.count);
+            fixed = 20;
+            b.wide(name);
+            while b.size < start { b.byte(0); }
+            b.bytes(data, length);
+        }
+        2 => { b.u32(length); fixed = 12; b.bytes(data, length); }
+        _ => return Ok(INVALID_PARAMETER),
+    }
+    deliver(s, &b, fixed, to, size, got)
+}
+pub fn NtQueryValueKey<S: Sys>(s: &S, handle: u64, name: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    let k = match node(s, handle) { Ok(k) => k, Err(e) => return Ok(e) };
+    match registry::get(k, s.unicode(name)?) { Ok(v) => value_information(s, v, class, to, size, got), Err(e) => Ok(e) }
+}
+pub fn NtEnumerateValueKey<S: Sys>(s: &S, handle: u64, index: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    let k = match node(s, handle) { Ok(k) => k, Err(e) => return Ok(e) };
+    match registry::nth_value(k, index) { Ok(v) => value_information(s, v, class, to, size, got), Err(e) => Ok(e) }
+}
+fn key_information<S: Sys>(s: &S, k: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    let name = registry::name_of(k);
+    let mut b = Buffer::new(s);
+    let fixed;
+    if class == 3 { fixed = 4; let p = registry::path_of(s, k); b.u32(2 * p.count); b.wide(p); return deliver(s, &b, fixed, to, size, got); }
+    b.u64(peek(k + registry::TIME));
+    b.u32(0);
+    match class {
+        0 => { b.u32(2 * name.count); fixed = 16; b.wide(name); }
+        1 => { b.u32(0xFFFFFFFF); b.u32(0); b.u32(2 * name.count); fixed = 24; b.wide(name); }
+        2 => {
+            let (keys, longest, values, value_name, data) = registry::measure(k);
+            b.u32(0xFFFFFFFF);
+            b.u32(0);
+            b.u32(keys);
+            b.u32(2 * longest);
+            b.u32(0);
+            b.u32(values);
+            b.u32(2 * value_name);
+            b.u32(data);
+            fixed = 44;
+        }
+        _ => return Ok(INVALID_PARAMETER),
+    }
+    deliver(s, &b, fixed, to, size, got)
+}
+pub fn NtEnumerateKey<S: Sys>(s: &S, handle: u64, index: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    let k = match node(s, handle) { Ok(k) => k, Err(e) => return Ok(e) };
+    match registry::nth_key(k, index) { Ok(c) => key_information(s, c, class, to, size, got), Err(e) => Ok(e) }
+}
+pub fn NtQueryKey<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    match node(s, handle) { Ok(k) => key_information(s, k, class, to, size, got), Err(e) => Ok(e) }
+}
+pub fn NtDeleteKey<S: Sys>(s: &S, handle: u64) -> Answer { match node(s, handle) { Ok(k) => plain(registry::delete(s, k)), Err(e) => Ok(e) } }
+pub fn NtDeleteValueKey<S: Sys>(s: &S, handle: u64, name: u64) -> Answer {
+    let name = s.unicode(name)?;
+    match node(s, handle) { Ok(k) => plain(registry::unset(s, k, name)), Err(e) => Ok(e) }
+}
+pub fn NtFlushKey<S: Sys>(s: &S, handle: u64) -> Answer {
+    match node(s, handle) { Ok(_) => { if s.p(HIVE) != 0 { let _ = s.flush(s.p(HIVE) - 1); } Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+
+/// Gives a structure of one size.
+fn whole<S: Sys>(s: &S, b: &Buffer<S>, to: u64, size: u64, got: u64) -> Answer {
+    s.want32(got, b.size)?;
+    if size < b.size { return Ok(INFO_LENGTH_MISMATCH); }
+    s.give(to, b.at, b.size)?;
+    Ok(SUCCESS)
+}
+pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let mut b = Buffer::new(s);
+    match class {
+        0 => { b.u64(STILL_ACTIVE); b.u64(s.p(PEB)); b.u64((1 << s.processors()) - 1); b.u64(8); b.u64(s.id() & !3); b.u64(0); }
+        7 | 26 | 30 => { if class == 30 { s.want32(got, 8)?; return Ok(0xC0000353); } b.u64(0); }
+        31 => b.u32(1),
+        27 | 43 => {
+            let path = module::full_path(module::nth(s, 0));
+            b.u32(2 * path.count | ((2 * path.count + 2) << 16));
+            b.u32(0);
+            b.u64(to + 16);
+            b.wide(path);
+            b.unit(0);
+        }
+        36 => b.u32(peek32(vm::SHARED + 0x330)),
+        _ => return Ok(INVALID_INFO_CLASS),
+    }
+    whole(s, &b, to, size, got)
+}
+pub const STILL_ACTIVE: u64 = 259;
+pub fn NtQueryInformationThread<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    match object::get(s, handle, object::THREAD_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) }
+    let mut b = Buffer::new(s);
+    match class {
+        0 => { b.u64(STILL_ACTIVE); b.u64(s.t(TEB)); b.u64(s.id() & !3); b.u64(s.t(THREAD_ID)); b.u64((1 << s.processors()) - 1); b.u32(8); b.u32(8); }
+        9 => b.u64(peek(module::nth(s, 0) + module::ENTRY)),
+        12 => b.u32(1),
+        _ => return Ok(INVALID_INFO_CLASS),
+    }
+    whole(s, &b, to, size, got)
+}
+pub fn NtSetInformationThread<S: Sys>(s: &S, handle: u64, class: u64, _from: u64, _size: u64) -> Answer {
+    match object::get(s, handle, object::THREAD_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) }
+    // Priorities, affinity and hiding from a debugger: accepted.
+    Ok(match class { 2 | 3 | 4 | 13 | 14 | 17 | 18 | 22 | 24 | 30 | 38 => SUCCESS, _ => INVALID_INFO_CLASS })
+}
+pub fn NtQuerySystemInformation<S: Sys>(s: &S, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    match class {
+        0 | 62 => {
+            let pages = s.memory() / 4096;
+            b.u32(0); b.u32(156250); b.u32(4096); b.u32(least(pages, 0xFFFFFFFF)); b.u32(1); b.u32(least(pages, 0xFFFFFFFF)); b.u32(0x10000); b.u32(0);
+            b.u64(0x10000); b.u64(vm::HIGHEST); b.u64((1 << s.processors()) - 1); b.byte(s.processors()); b.byte(0); b.unit(0); b.u32(0);
+        }
+        1 => { b.unit(9); b.unit(6); b.unit(0x1A05); b.unit(s.processors()); b.u32(0); }
+        3 => { b.u64(s.now() - s.ticks()); b.u64(s.now()); let (ahead, _) = s.ahead(unix(s.now())); b.u64(minus(ahead).wrapping_mul(10000000)); b.u32(0); b.u32(0); b.u64(0); b.u64(0); }
+        35 => b.unit(0x0100),
+        103 => { b.u32(8); b.u32(0); }
+        _ => return Ok(INVALID_INFO_CLASS),
+    }
+    if class == 103 { s.want32(got, 8)?; if size != 8 { return Ok(INFO_LENGTH_MISMATCH); } }
+    whole(s, &b, to, size, got)
+}
+/// Seconds since 1970 of a time in units since 1601.
+pub fn unix(time: u64) -> u64 { (time / 10000000).wrapping_sub(11644473600) }
+
+pub fn NtQuerySystemTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.now())?; Ok(SUCCESS) }
+pub fn NtQueryPerformanceCounter<S: Sys>(s: &S, to: u64, frequency: u64) -> Answer { s.w64(to, s.ticks())?; s.want64(frequency, 10000000)?; Ok(SUCCESS) }
+
+pub fn NtOpenProcess<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, client: u64) -> Answer {
+    let id = s.r64(client)?;
+    if id != s.id() & !3 { return Ok(0xC000000B); }
+    let o = match object::any(s, object::THIS_PROCESS) { Ok(o) => o, Err(e) => return Ok(e) };
+    match open_handle(s, o) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+pub fn NtTerminateProcess<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
+    // No handle means every other thread, of which there is none.
+    if handle == 0 { return Ok(SUCCESS); }
+    match own_process(s, handle) { Ok(()) => process::leave(s, code), Err(e) => Ok(e) }
+}
+pub fn NtTerminateThread<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
+    if handle != 0 { match object::get(s, handle, object::THREAD_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) } }
+    process::exit(s, code)
+}
+pub fn NtDuplicateObject<S: Sys>(s: &S, from: u64, handle: u64, to: u64, out: u64, _access: u64, _attributes: u64, options: u64) -> Answer {
+    match own_process(s, from) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let r = object::any(s, handle);
+    if options & 1 != 0 && r.is_ok() && to == 0 { return Ok(object::close(s, handle)); }
+    match own_process(s, to) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let o = match r { Ok(o) => o, Err(e) => return Ok(e) };
+    match open_handle(s, o) { Ok(h) => s.want64(out, h)?, Err(e) => return Ok(e) }
+    if options & 1 != 0 { object::close(s, handle); }
+    Ok(SUCCESS)
+}
+pub fn NtContinue<S: Sys>(s: &S, context: u64, _alertable: u64) -> Answer {
+    let c = s.span(context, exception::CONTEXT_SIZE, READ)?;
+    exception::restore(s, c);
+    s.resume()
+}
+pub fn NtRaiseException<S: Sys>(s: &S, record: u64, context: u64, _first: u64) -> Answer {
+    let r = s.span(record, exception::RECORD_SIZE, READ)?;
+    let c = s.span(context, exception::CONTEXT_SIZE, READ)?;
+    exception::restore(s, c);
+    exception::dispatch(s, r, c)
+}
+pub fn NtFlushInstructionCache<S: Sys>(_s: &S, _handle: u64, _at: u64, _size: u64) -> Answer { Ok(SUCCESS) }

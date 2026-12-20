@@ -1,0 +1,394 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The rest of ntdll: strings, heaps, locks, unwinding and the loader, as functions of the guest's.
+
+use crate::effects::*;
+use crate::exception;
+use crate::heap;
+use crate::module;
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, scratch};
+use crate::path;
+use crate::process;
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+use crate::text;
+use crate::unwind_tables;
+
+pub fn last_error<S: Place>(s: &S) -> u64 { peek32(s.t(TEB) + 0x68) }
+pub fn set_last_error<S: Place>(s: &S, code: u64) { poke32(s.t(TEB) + 0x68, code); }
+
+/// Writes a UNICODE_STRING or an ANSI_STRING, whose fields are alike.
+fn describe<S: Sys>(s: &S, at: u64, size: u64, room: u64, text: u64) -> Result<(), Fault> {
+    s.w16(at, size)?;
+    s.w16(at + 2, room)?;
+    s.w64(at + 8, text)
+}
+pub fn RtlInitUnicodeString<S: Sys>(s: &S, at: u64, text: u64) -> Answer {
+    if text == 0 { describe(s, at, 0, 0, 0)?; return Ok(0); }
+    let size = least(2 * s.length(text, 2)?, 0xFFFC);
+    describe(s, at, size, size + 2, text)?;
+    Ok(0)
+}
+pub fn RtlInitAnsiString<S: Sys>(s: &S, at: u64, text: u64) -> Answer {
+    if text == 0 { describe(s, at, 0, 0, 0)?; return Ok(0); }
+    let size = least(s.length(text, 1)?, 0xFFFE);
+    describe(s, at, size, size + 1, text)?;
+    Ok(0)
+}
+pub fn RtlInitString<S: Sys>(s: &S, at: u64, text: u64) -> Answer { RtlInitAnsiString(s, at, text) }
+pub fn RtlCreateUnicodeString<S: Sys>(s: &S, at: u64, text: u64) -> Answer {
+    let w = s.wide(text)?;
+    let b = process::guest_keep(s, 2 * w.count + 2);
+    if b == 0 || w.count > 0x7FFE { return Ok(0); }
+    copy(b, w.at, 2 * w.count);
+    describe(s, at, 2 * w.count, 2 * w.count + 2, b)?;
+    Ok(1)
+}
+pub fn RtlFreeUnicodeString<S: Sys>(s: &S, at: u64) -> Answer {
+    let b = s.r64(at + 8)?;
+    if b != 0 { heap::free(s, s.p(HEAP), b); describe(s, at, 0, 0, 0)?; }
+    Ok(0)
+}
+pub fn RtlFreeAnsiString<S: Sys>(s: &S, at: u64) -> Answer { RtlFreeUnicodeString(s, at) }
+pub fn RtlNtStatusToDosError<S: Sys>(s: &S, status: u64) -> Answer {
+    poke32(s.t(TEB) + 0x1250, status);
+    Ok(win32(status))
+}
+pub fn RtlAnsiStringToUnicodeString<S: Sys>(s: &S, to: u64, from: u64, make: u64) -> Answer {
+    let size = s.r16(from)?;
+    let (w, _) = text::widen(s, text::ANSI, if size == 0 { 0 } else { s.span(s.r64(from + 8)?, size, READ)? }, size);
+    if w.count > 0x7FFE { return Ok(INVALID_PARAMETER_2); }
+    if make & 0xFF != 0 {
+        let b = process::guest_keep(s, 2 * w.count + 2);
+        if b == 0 { return Ok(NO_MEMORY); }
+        copy(b, w.at, 2 * w.count);
+        describe(s, to, 2 * w.count, 2 * w.count + 2, b)?;
+    } else {
+        if s.r16(to + 2)? < 2 * w.count + 2 { return Ok(BUFFER_OVERFLOW); }
+        s.give_wide(s.r64(to + 8)?, w)?;
+        s.w16(to, 2 * w.count)?;
+    }
+    Ok(SUCCESS)
+}
+pub fn RtlUnicodeStringToAnsiString<S: Sys>(s: &S, to: u64, from: u64, make: u64) -> Answer {
+    let (at, size, _) = text::narrow(s, text::ANSI, s.unicode(from)?, 63);
+    if size > 0xFFFE { return Ok(INVALID_PARAMETER_2); }
+    if make & 0xFF != 0 {
+        let b = process::guest_keep(s, size + 1);
+        if b == 0 { return Ok(NO_MEMORY); }
+        copy(b, at, size);
+        describe(s, to, size, size + 1, b)?;
+        return Ok(SUCCESS);
+    }
+    let room = s.r16(to + 2)?;
+    let fits = size + 1 <= room;
+    if room == 0 { return Ok(BUFFER_OVERFLOW); }
+    let n = if fits { size } else { room - 1 };
+    s.give(s.r64(to + 8)?, at, n)?;
+    s.w8(s.r64(to + 8)? + n, 0)?;
+    s.w16(to, n)?;
+    Ok(if fits { SUCCESS } else { BUFFER_OVERFLOW })
+}
+pub fn RtlCompareUnicodeString<S: Sys>(s: &S, a: u64, b: u64, fold: u64) -> Answer {
+    let (a, b, fold) = (s.unicode(a)?, s.unicode(b)?, fold & 0xFF != 0);
+    let mut i = 0u64;
+    while i < a.count && i < b.count {
+        let (x, y) = if fold { (text::upper(a.get(i)), text::upper(b.get(i))) } else { (a.get(i), b.get(i)) };
+        if x != y { return Ok(x.wrapping_sub(y)); }
+        i += 1;
+    }
+    Ok((2 * a.count).wrapping_sub(2 * b.count))
+}
+pub fn RtlEqualUnicodeString<S: Sys>(s: &S, a: u64, b: u64, fold: u64) -> Answer {
+    let (a, b) = (s.unicode(a)?, s.unicode(b)?);
+    Ok(if a.count == b.count && text::compare(a, b, fold & 0xFF != 0) == 2 { 1 } else { 0 })
+}
+pub fn RtlCopyUnicodeString<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    if from == 0 { s.w16(to, 0)?; return Ok(0); }
+    let (w, room) = (s.unicode(from)?, s.r16(to + 2)?);
+    let size = least(2 * w.count, room);
+    s.give(s.r64(to + 8)?, w.at, size)?;
+    s.w16(to, size)?;
+    if size + 2 <= room { s.w16(s.r64(to + 8)? + size, 0)?; }
+    Ok(0)
+}
+fn append<S: Sys>(s: &S, to: u64, w: Wide) -> Answer {
+    let (size, room, at) = (s.r16(to)?, s.r16(to + 2)?, s.r64(to + 8)?);
+    if size + 2 * w.count > room { return Ok(BUFFER_TOO_SMALL); }
+    s.give(at + size, w.at, 2 * w.count)?;
+    let size = size + 2 * w.count;
+    s.w16(to, size)?;
+    if size + 2 <= room { s.w16(at + size, 0)?; }
+    Ok(SUCCESS)
+}
+pub fn RtlAppendUnicodeToString<S: Sys>(s: &S, to: u64, from: u64) -> Answer { if from == 0 { return Ok(SUCCESS); } let w = s.wide(from)?; append(s, to, w) }
+pub fn RtlAppendUnicodeStringToString<S: Sys>(s: &S, to: u64, from: u64) -> Answer { let w = s.unicode(from)?; append(s, to, w) }
+pub fn RtlUpcaseUnicodeChar<S: Sys>(_s: &S, c: u64) -> Answer { Ok(text::upper(c)) }
+pub fn RtlDowncaseUnicodeChar<S: Sys>(_s: &S, c: u64) -> Answer { Ok(text::lower(c)) }
+pub fn RtlTimeToSecondsSince1970<S: Sys>(s: &S, from: u64, to: u64) -> Answer {
+    let t = crate::nt::unix(s.r64(from)?);
+    if t >> 32 != 0 { return Ok(0); }
+    s.w32(to, t)?;
+    Ok(1)
+}
+pub fn RtlUniform<S: Sys>(s: &S, seed: u64) -> Answer {
+    // D. H. Lehmer's generator, which the page names.
+    let next = (s.r32(seed)? * 0x7FFFFFED + 0x7FFFFFC3) % 0x7FFFFFFF;
+    s.w32(seed, next)?;
+    Ok(next)
+}
+pub fn RtlRandomEx<S: Sys>(s: &S, seed: u64) -> Answer { RtlUniform(s, seed) }
+
+pub fn RtlGetVersion<S: Sys>(s: &S, to: u64) -> Answer {
+    let size = s.r32(to)?;
+    let p = s.span(to, if size == 284 { 284 } else { 276 }, WRITE)?;
+    fill(p + 4, 0, if size == 284 { 280 } else { 272 });
+    poke32(p + 4, 10);
+    poke32(p + 12, process::BUILD);
+    poke32(p + 16, 2);
+    if size == 284 { poke16(p + 280, 0x100); poke8(p + 282, 1); }
+    Ok(SUCCESS)
+}
+pub fn RtlGetNtVersionNumbers<S: Sys>(s: &S, major: u64, minor: u64, build: u64) -> Answer {
+    s.want32(major, 10)?;
+    s.want32(minor, 0)?;
+    s.want32(build, process::BUILD | 0xF0000000)?;
+    Ok(0)
+}
+pub fn RtlGetLastWin32Error<S: Sys>(s: &S) -> Answer { Ok(last_error(s)) }
+pub fn RtlSetLastWin32Error<S: Sys>(s: &S, code: u64) -> Answer { set_last_error(s, code); Ok(0) }
+pub fn RtlGetLastNtStatus<S: Sys>(s: &S) -> Answer { Ok(peek32(s.t(TEB) + 0x1250)) }
+pub fn RtlSetLastWin32ErrorAndNtStatusFromNtStatus<S: Sys>(s: &S, status: u64) -> Answer { let code = RtlNtStatusToDosError(s, status)?; set_last_error(s, code); Ok(0) }
+
+const HEAP_EXCEPTIONS: u64 = 4;
+
+fn heap_of<S: Sys>(s: &S, handle: u64) -> Result<u64, Fault> { match heap::of(s, handle) { Some(h) => Ok(h), None => Err(Fault::Raise(HEAP_CORRUPTION)) } }
+pub fn RtlAllocateHeap<S: Sys>(s: &S, handle: u64, flags: u64, size: u64) -> Answer {
+    let h = heap_of(s, handle)?;
+    let at = heap::allocate(s, h, size, flags & heap::ZERO != 0);
+    if at == 0 {
+        if (flags | peek(h)) & HEAP_EXCEPTIONS != 0 { return Err(Fault::Raise(NO_MEMORY)); }
+        set_last_error(s, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    Ok(at)
+}
+pub fn RtlFreeHeap<S: Sys>(s: &S, handle: u64, _flags: u64, at: u64) -> Answer {
+    if at == 0 { return Ok(1); }
+    let h = heap_of(s, handle)?;
+    if !heap::free(s, h, at) { return Err(Fault::Raise(HEAP_CORRUPTION)); }
+    Ok(1)
+}
+pub fn RtlReAllocateHeap<S: Sys>(s: &S, handle: u64, flags: u64, at: u64, size: u64) -> Answer {
+    let h = heap_of(s, handle)?;
+    if at == 0 { return Ok(0); }
+    if heap::size(s, h, at) == None { return Err(Fault::Raise(HEAP_CORRUPTION)); }
+    let new = heap::resize(s, h, at, size, flags & heap::ZERO != 0, flags & heap::IN_PLACE != 0);
+    if new == 0 {
+        if (flags | peek(h)) & HEAP_EXCEPTIONS != 0 { return Err(Fault::Raise(NO_MEMORY)); }
+        set_last_error(s, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    Ok(new)
+}
+pub fn RtlSizeHeap<S: Sys>(s: &S, handle: u64, _flags: u64, at: u64) -> Answer {
+    let h = heap_of(s, handle)?;
+    Ok(match heap::size(s, h, at) { Some(size) => size, None => 0xFFFFFFFFFFFFFFFF })
+}
+pub fn RtlCreateHeap<S: Sys>(s: &S, flags: u64, _base: u64, reserve: u64, _commit: u64, _lock: u64, _parameters: u64) -> Answer {
+    Ok(match heap::create(s, flags, if flags & 2 != 0 { 0 } else { reserve }) { Some(h) => peek(h + heap::HANDLE), None => 0 })
+}
+pub fn RtlDestroyHeap<S: Sys>(s: &S, handle: u64) -> Answer {
+    let h = heap_of(s, handle)?;
+    if h == s.p(HEAP) { return Ok(handle); }
+    heap::destroy(s, h);
+    Ok(0)
+}
+pub fn RtlValidateHeap<S: Sys>(s: &S, handle: u64, _flags: u64, at: u64) -> Answer {
+    Ok(match heap::of(s, handle) { Some(h) => if at == 0 || heap::size(s, h, at) != None { 1 } else { 0 }, None => 0 })
+}
+
+pub fn RtlInitializeCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_new(s, at, 2000)?; Ok(SUCCESS) }
+pub fn RtlInitializeCriticalSectionAndSpinCount<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(SUCCESS) }
+pub fn RtlInitializeCriticalSectionEx<S: Sys>(s: &S, at: u64, spin: u64, _flags: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(SUCCESS) }
+pub fn RtlSetCriticalSectionSpinCount<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { let old = s.r64(at + 32)?; s.w64(at + 32, spin)?; Ok(old & 0xFFFFFF) }
+pub fn RtlEnterCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_enter(s, at, false)?; Ok(SUCCESS) }
+pub fn RtlTryEnterCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { Ok(if sync::section_enter(s, at, true)? { 1 } else { 0 }) }
+pub fn RtlLeaveCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_leave(s, at)?; Ok(SUCCESS) }
+pub fn RtlDeleteCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { s.clear(at, 40)?; Ok(SUCCESS) }
+pub fn RtlInitializeSRWLock<S: Sys>(s: &S, at: u64) -> Answer { s.w64(at, 0)?; Ok(0) }
+pub fn RtlAcquireSRWLockExclusive<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_take(s, at, true, false)?; Ok(0) }
+pub fn RtlAcquireSRWLockShared<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_take(s, at, false, false)?; Ok(0) }
+pub fn RtlReleaseSRWLockExclusive<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_give(s, at, true)?; Ok(0) }
+pub fn RtlReleaseSRWLockShared<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_give(s, at, false)?; Ok(0) }
+pub fn RtlTryAcquireSRWLockExclusive<S: Sys>(s: &S, at: u64) -> Answer { Ok(if sync::srw_take(s, at, true, true)? { 1 } else { 0 }) }
+pub fn RtlTryAcquireSRWLockShared<S: Sys>(s: &S, at: u64) -> Answer { Ok(if sync::srw_take(s, at, false, true)? { 1 } else { 0 }) }
+pub fn RtlInitializeConditionVariable<S: Sys>(s: &S, at: u64) -> Answer { s.w64(at, 0)?; Ok(0) }
+// Nothing waits while this thread runs, so there is nothing to wake.
+pub fn RtlWakeConditionVariable<S: Sys>(s: &S, at: u64) -> Answer { s.r64(at)?; Ok(0) }
+pub fn RtlWakeAllConditionVariable<S: Sys>(s: &S, at: u64) -> Answer { s.r64(at)?; Ok(0) }
+pub fn RtlRunOnceInitialize<S: Sys>(s: &S, at: u64) -> Answer { s.w64(at, 0)?; Ok(0) }
+
+// SLIST_HEADER: the depth in the low 16 bits and a count of changes above it, then the first entry.
+fn list_head<S: Sys>(s: &S, at: u64) -> Answer {
+    if at & 15 != 0 { return Err(Fault::Raise(DATATYPE_MISALIGNMENT)); }
+    s.span(at, 16, WRITE)
+}
+pub fn RtlInitializeSListHead<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; poke(h, 0); poke(h + 8, 0); Ok(0) }
+pub fn RtlInterlockedPushEntrySList<S: Sys>(s: &S, at: u64, entry: u64) -> Answer {
+    let h = list_head(s, at)?;
+    let old = peek(h + 8) & !15;
+    s.w64(entry, old)?;
+    poke(h + 8, entry);
+    poke(h, (peek(h) & !0xFFFF).wrapping_add(0x10000) | ((peek(h) + 1) & 0xFFFF));
+    Ok(old)
+}
+pub fn RtlInterlockedPopEntrySList<S: Sys>(s: &S, at: u64) -> Answer {
+    let h = list_head(s, at)?;
+    let first = peek(h + 8) & !15;
+    if first != 0 { poke(h + 8, s.r64(first)?); poke(h, peek(h) - 1); }
+    Ok(first)
+}
+pub fn RtlInterlockedFlushSList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; let first = peek(h + 8) & !15; poke(h, 0); poke(h + 8, 0); Ok(first) }
+pub fn RtlQueryDepthSList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; Ok(peek16(h)) }
+pub fn RtlFirstEntrySList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; Ok(peek(h + 8) & !15) }
+
+/// The caller's state: the stack pointer and the place as they are after the call.
+fn caller<S: Sys>(s: &S) -> Answer {
+    let c = scratch(s, exception::CONTEXT_SIZE);
+    fill(c, 0, exception::CONTEXT_SIZE);
+    exception::capture(s, c);
+    let sp = s.t(RSP);
+    poke(c + exception::C_RIP, s.r64(sp)?);
+    poke(c + 0x98, sp + 8);
+    Ok(c)
+}
+pub fn RtlCaptureContext<S: Sys>(s: &S, to: u64) -> Answer { let c = caller(s)?; s.give(to, c, exception::CONTEXT_SIZE)?; Ok(0) }
+pub fn RtlRestoreContext<S: Sys>(s: &S, from: u64, record: u64) -> Answer {
+    let c = s.span(from, exception::CONTEXT_SIZE, READ)?;
+    if record != 0 && s.r32(record)? == 0x80000029 && s.r32(record + 24)? != 0 {
+        let next = s.call(s.r64(record + 32)?, &[record])?;
+        poke(c + exception::C_RIP, next);
+    }
+    exception::restore(s, c);
+    s.resume()
+}
+pub fn RtlLookupFunctionEntry<S: Sys>(s: &S, pc: u64, base: u64, _history: u64) -> Answer {
+    match exception::function_entry(s, pc) {
+        Some((entry, image)) => { s.w64(base, image)?; Ok(entry) }
+        None => {
+            match module::containing(s, pc) { Some(m) => s.w64(base, peek(m + module::BASE))?, None => s.w64(base, 0)? }
+            Ok(0)
+        }
+    }
+}
+pub fn RtlVirtualUnwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64, data: u64, frame: u64, _pointers: u64) -> Answer {
+    let c = s.span(context, exception::CONTEXT_SIZE, WRITE)?;
+    let e = s.span(entry, 12, READ)?;
+    let (handler, more, establisher) = exception::unwind(s, kind, base, pc, e, c)?;
+    s.want64(data, more)?;
+    s.w64(frame, establisher)?;
+    Ok(handler)
+}
+pub fn RtlUnwindEx<S: Sys>(s: &S, target: u64, pc: u64, record: u64, value: u64, context: u64, _history: u64) -> Answer { exception::unwind_to(s, target, pc, record, value, context)?; Ok(0) }
+pub fn RtlUnwind<S: Sys>(s: &S, target: u64, pc: u64, record: u64, value: u64) -> Answer { exception::unwind_to(s, target, pc, record, value, 0)?; Ok(0) }
+pub fn RtlRaiseException<S: Sys>(s: &S, record: u64) -> Answer {
+    let r = scratch(s, exception::RECORD_SIZE);
+    copy(r, s.span(record, exception::RECORD_SIZE, READ)?, exception::RECORD_SIZE);
+    let c = caller(s)?;
+    poke(r + 16, peek(c + exception::C_RIP));
+    exception::restore(s, c);
+    exception::dispatch(s, r, c)
+}
+pub fn RtlRaiseStatus<S: Sys>(s: &S, status: u64) -> Answer {
+    let c = caller(s)?;
+    exception::restore(s, c);
+    exception::raise(s, status, 1, &[])
+}
+pub fn RtlAddFunctionTable<S: Sys>(s: &S, at: u64, count: u64, base: u64) -> Answer { unwind_tables::add(s, at, count, base); Ok(1) }
+pub fn RtlDeleteFunctionTable<S: Sys>(s: &S, at: u64) -> Answer { Ok(if unwind_tables::remove(s, at) { 1 } else { 0 }) }
+pub fn RtlPcToFileHeader<S: Sys>(s: &S, pc: u64, base: u64) -> Answer {
+    let at = match module::containing(s, pc) { Some(m) => peek(m + module::BASE), None => 0 };
+    s.w64(base, at)?;
+    Ok(at)
+}
+pub fn RtlCaptureStackBackTrace<S: Sys>(s: &S, skip: u64, count: u64, to: u64, hash: u64) -> Answer {
+    let n = exception::walk(s, skip, count, to)?;
+    if hash != 0 { let (mut h, mut i) = (0u64, 0u64); while i < n { h = h.wrapping_add(s.r64(to + 8 * i)?); i += 1; } s.w32(hash, h)?; }
+    Ok(n)
+}
+/// A list of vectored handlers: the next, unused, and the function.
+pub fn RtlAddVectoredExceptionHandler<S: Sys>(s: &S, first: u64, function: u64) -> Answer {
+    let v = keep(24);
+    poke(v + 16, function);
+    let mut link = s.t(PROCESS) + VECTORED;
+    if first == 0 { while peek(link) != 0 { link = peek(link); } }
+    poke(v, peek(link));
+    poke(link, v);
+    Ok(v)
+}
+pub fn RtlRemoveVectoredExceptionHandler<S: Sys>(s: &S, handle: u64) -> Answer {
+    let mut link = s.t(PROCESS) + VECTORED;
+    while peek(link) != 0 && peek(link) != handle { link = peek(link); }
+    if peek(link) == 0 || handle == 0 { return Ok(0); }
+    poke(link, peek(handle));
+    give_back(handle);
+    Ok(1)
+}
+fn cookie<S: Place>() -> u64 { peek32(crate::vm::SHARED + 0x330) }
+pub fn RtlEncodePointer<S: Sys>(_s: &S, p: u64) -> Answer { let c = cookie::<S>(); Ok((p ^ c).rotate_right((c & 63) as u32)) }
+pub fn RtlDecodePointer<S: Sys>(_s: &S, p: u64) -> Answer { let c = cookie::<S>(); Ok(p.rotate_left((c & 63) as u32) ^ c) }
+pub fn RtlExitUserProcess<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
+
+pub fn RtlMoveMemory<S: Sys>(s: &S, to: u64, from: u64, size: u64) -> Answer { if size != 0 { let f = s.span(from, size, READ)?; s.give(to, f, size)?; } Ok(to) }
+pub fn RtlCopyMemory<S: Sys>(s: &S, to: u64, from: u64, size: u64) -> Answer { RtlMoveMemory(s, to, from, size) }
+pub fn RtlFillMemory<S: Sys>(s: &S, to: u64, size: u64, value: u64) -> Answer { if size != 0 { fill(s.span(to, size, WRITE)?, value, size); } Ok(to) }
+pub fn RtlZeroMemory<S: Sys>(s: &S, to: u64, size: u64) -> Answer { RtlFillMemory(s, to, size, 0) }
+pub fn RtlCompareMemory<S: Sys>(s: &S, a: u64, b: u64, size: u64) -> Answer {
+    if size == 0 { return Ok(0); }
+    let (a, b) = (s.span(a, size, READ)?, s.span(b, size, READ)?);
+    let mut n = 0u64;
+    while n < size && peek8(a + n) == peek8(b + n) { n += 1; }
+    Ok(n)
+}
+
+pub fn RtlGetFullPathName_U<S: Sys>(s: &S, name: u64, size: u64, to: u64, part: u64) -> Answer {
+    let full = path::full(s, s.wide(name)?);
+    let bytes = 2 * full.count;
+    if bytes + 2 > size { return Ok(bytes + 2); }
+    s.give_wide(to, full)?;
+    let last = full.after_last(92);
+    s.want64(part, if last == full.count { 0 } else { to + 2 * last })?;
+    Ok(bytes)
+}
+pub fn RtlDosPathNameToNtPathName_U<S: Sys>(s: &S, name: u64, to: u64, part: u64, _relative: u64) -> Answer {
+    let w = s.wide(name)?;
+    if w.count == 0 { return Ok(0); }
+    let full = path::full(s, w);
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\??\\");
+    b.wide(if full.starts(b"\\\\.\\") || full.starts(b"\\\\?\\") || full.starts(b"\\??\\") { full.from(4) } else { full });
+    let all = b.done();
+    let at = process::guest_keep(s, 2 * all.count + 2);
+    if at == 0 { return Ok(0); }
+    copy(at, all.at, 2 * all.count);
+    describe(s, to, 2 * all.count, 2 * all.count + 2, at)?;
+    let last = all.after_last(92);
+    s.want64(part, if last == all.count { 0 } else { at + 2 * last })?;
+    Ok(1)
+}
+pub fn RtlGetCurrentPeb<S: Sys>(s: &S) -> Answer { Ok(s.p(PEB)) }
+pub fn LdrLoadDll<S: Sys>(s: &S, _path: u64, _flags: u64, name: u64, out: u64) -> Answer {
+    let w = s.unicode(name)?;
+    match module::load(s, w)? { Ok(m) => { s.w64(out, peek(m + module::BASE))?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+pub fn LdrGetDllHandle<S: Sys>(s: &S, _path: u64, _flags: u64, name: u64, out: u64) -> Answer {
+    match module::loaded(s, s.unicode(name)?) { Some(m) => { s.w64(out, peek(m + module::BASE))?; Ok(SUCCESS) } None => Ok(DLL_NOT_FOUND) }
+}
+pub fn LdrGetProcedureAddress<S: Sys>(s: &S, base: u64, name: u64, number: u64, out: u64) -> Answer {
+    let Some(m) = module::at_base(s, base) else { return Ok(DLL_NOT_FOUND); };
+    let r = if name != 0 { let size = s.r16(name)?; module::by_name(s, m, s.span(s.r64(name + 8)?, size, READ)?, size, 0) } else { module::by_number(s, m, number, 0) };
+    match r { Ok(at) => { s.w64(out, at)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+pub fn LdrUnloadDll<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { module::unload(s, m)?; Ok(SUCCESS) } None => Ok(DLL_NOT_FOUND) } }
+pub fn __C_specific_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64) -> Answer { exception::c_handler(s, record, frame, context, own) }

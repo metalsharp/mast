@@ -1,0 +1,152 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The start of mast-host, after assembly made the guest's first thread: from the launcher's arguments to the
+//! program's entry point.
+
+use crate::effects::*;
+use crate::host;
+use crate::mac::{self, Mac};
+use crate::module;
+use crate::own::{Buffer, SCRATCH, SCRATCH_END, Wide, ascii, copy, keep};
+use crate::pe;
+use crate::process;
+use crate::registry;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+use crate::vm;
+
+const SCRATCH_SIZE: u64 = 0x10000000;
+
+/// The status that a launcher sees when Mast itself can't start the program.
+pub const CANNOT_START: u64 = 0xE0000001;
+
+fn length(at: u64) -> u64 { host::strlen(at) }
+fn starts(at: u64, words: &[u8]) -> bool {
+    for i in 0..words.len() { if peek8(at + i as u64) != words[i] as u64 { return false; } }
+    true
+}
+/// Says why the program doesn't start, with a name in it, and ends.
+fn give_up(s: &Mac, before: &[u8], name: u64, after: &[u8], code: u64) -> ! {
+    let mut b = Buffer::new(s);
+    b.text(before);
+    if name != 0 { b.bytes(name, length(name)); }
+    b.text(after);
+    s.tell(b.at, b.size);
+    s.exit(code)
+}
+
+fn folder(s: &Mac, path: u64, size: u64, what: &[u8]) -> u64 {
+    let p = keep(size + 1);
+    copy(p, path, size);
+    match mac::open_path(p, O_FOLDER) { Ok(fd) => fd, Err(_) => give_up(s, what, p, b" can't be opened", CANNOT_START) }
+}
+fn part(s: &Mac, root: u64, name: &[u8], flags: u64) -> Result<u64, u64> {
+    let mut b = Buffer::new(s);
+    b.text(name);
+    s.open(root, b.ended(), flags)
+}
+
+/// The launcher gives: the container's folder, Mast's resources, the program, a folder to work in or an empty
+/// text, the pipe for the exit code or -1, and the program's own arguments.
+pub fn start(count: u64, arguments: u64, environment: u64) -> u64 {
+    let t = keep(THREAD_SIZE);
+    let s = Mac { thread: t };
+    s.set_t(PROCESS, keep(PROCESS_SIZE));
+    s.set_t(SCRATCH, mac::large(SCRATCH_SIZE));
+    s.set_t(SCRATCH_END, s.t(SCRATCH) + SCRATCH_SIZE);
+    s.set_t(PAGES, mac::large(0x40000));
+    s.set_t(OPCODES, host::opcodes());
+    s.set_t(FORMS, host::forms());
+    host::set_first_thread(t);
+    let count = count & 0xFFFFFFFF;
+    if count < 6 { give_up(&s, b"mast-host is started by mast or by Mast.framework, not by hand", 0, b"", CANNOT_START); }
+    let argument = |i: u64| -> u64 { peek(arguments + 8 * i) };
+    let (container, resources, program, work) = (argument(1), argument(2), argument(3), argument(4));
+    let report = argument(5);
+    if peek8(report) != 45 {
+        let (w, _) = text::widen(&s, text::UTF8, report, length(report));
+        s.set_p(REPORT, text::number(w, 10).0 + 1);
+    }
+
+    if host::release_low() & 0xFFFFFFFF != 0 { give_up(&s, b"the low addresses can't be taken", 0, b"", CANNOT_START); }
+    for (low, high) in vm::PLACES.iter() {
+        if !mac::reserve(*low, *high - *low) { give_up(&s, b"the program's address space can't be taken", 0, b"", CANNOT_START); }
+    }
+    if !mac::reserve(vm::SHARED, 4096) { give_up(&s, b"the program's address space can't be taken", 0, b"", CANNOT_START); }
+
+    s.set_p(ROOT_OVERLAY, folder(&s, container, length(container), b"the container "));
+    let files = folder(&s, resources, length(resources), b"Mast's resources at ");
+    match part(&s, files, b"system", O_FOLDER) { Ok(fd) => s.set_p(ROOT_SYSTEM, fd), Err(_) => give_up(&s, b"there is no system layer at ", resources, b"", CANNOT_START) }
+    let mut slash = length(program);
+    while slash > 0 && peek8(program + slash - 1) != 47 { slash -= 1; }
+    s.set_p(ROOT_PROGRAM, if slash == 0 { folder(&s, dot(), 1, b"the folder ") } else { folder(&s, program, slash, b"the program's folder ") });
+    if peek8(work) != 0 { s.set_p(ROOT_FOLDER, folder(&s, work, length(work), b"the folder ")); }
+
+    let hive = match part(&s, files, b"system.hive", O_READ) { Ok(fd) => fd, Err(_) => give_up(&s, b"there is no system registry at ", resources, b"", CANNOT_START) };
+    let own = match part(&s, s.p(ROOT_OVERLAY), b".mast.registry", O_BOTH | O_APPEND | O_CREATE) {
+        Ok(fd) => fd, Err(_) => give_up(&s, b"the registry of the container at ", container, b" can't be opened", CANNOT_START),
+    };
+    if registry::load(&s, hive, own).is_err() { give_up(&s, b"the registry of the container at ", container, b" isn't one", CANNOT_START); }
+    s.close(hive);
+
+    // A program in the container is on C:, and any other is on D:.
+    let inside = length(container);
+    let mut at = Buffer::new(&s);
+    if slash > inside && crate::own::same(program, container, inside) && peek8(program + inside) == 47 {
+        at.ascii(b"C:\\");
+        let (rest, _) = text::widen(&s, text::UTF8, program + inside + 1, length(program) - inside - 1);
+        let mut i = 0u64;
+        while i < rest.count { at.unit(if rest.get(i) == 47 { 92 } else { rest.get(i) }); i += 1; }
+    } else {
+        at.ascii(b"D:\\");
+        at.wide(text::widen(&s, text::UTF8, program + slash, length(program) - slash).0);
+    }
+    let path = at.done();
+    let mut extra = Buffer::new(&s);
+    let mut e = environment;
+    while peek(e) != 0 {
+        let text_at = peek(e);
+        if starts(text_at, b"MAST_SET_") { extra.u64(text_at + 9); }
+        if starts(text_at, b"MAST_TRACE=") && peek8(text_at + 11) != 0 { s.set_p(TRACE, 1); }
+        e += 8;
+    }
+    extra.u64(0);
+
+    match run(&s, path, program, peek8(work) != 0, arguments + 48, count - 6, extra.at) {
+        Ok(()) => 0,
+        Err(status) => s.exit(status),
+    }
+}
+fn dot() -> u64 { let p = keep(2); poke8(p, 46); p }
+
+fn run(s: &Mac, path: Wide, program: u64, work: bool, arguments: u64, count: u64, extra: u64) -> Result<(), u64> {
+    process::set_up(s)?;
+    // The program's headers say how large its stack is, so its image comes before its thread.
+    process::set_folder(s, if work { ascii(s, b"E:\\") } else { path.first(path.after_last(92)) });
+    let spot = crate::path::resolve(s, path)?;
+    let found = match crate::file::find(s, spot.drive, spot.path) { Ok(f) => f, Err(_) => give_up(s, b"there is no program at ", program, b"", OBJECT_NAME_NOT_FOUND) };
+    let file = match s.open(found.root, found.path, O_READ) { Ok(f) => f, Err(_) => give_up(s, b"the program can't be read: ", program, b"", ACCESS_DENIED) };
+    let read = pe::read_headers(s, file);
+    s.close(file);
+    let Ok((h, _)) = read else { give_up(s, b"this is no Windows program: ", program, b"", INVALID_IMAGE_FORMAT) };
+    if h.library { give_up(s, b"this is a DLL, and not a program: ", program, b"", INVALID_IMAGE_FORMAT); }
+    process::set_up_thread(s, h.stack, h.stack_commit, (s.id() & !3) + 4)?;
+    process::describe(s, path, Wide { at: s.p(CURRENT_FOLDER), count: s.p(CURRENT_FOLDER + 8) }, arguments, count, extra);
+    let m = module::program(s, path)?;
+    let Some(nt) = module::loaded(s, ascii(s, b"ntdll.dll")) else { return Err(DLL_NOT_FOUND); };
+    s.set_p(CALL_RETURN, module::own(s, nt, b"MastCallbackReturn"));
+    match go(s, m) { Ok(status) => Err(status), Err(_) => Err(ACCESS_VIOLATION) }
+}
+
+/// Runs the DLLs' code and then the program. What comes back is a status that kept it from starting.
+fn go(s: &Mac, m: u64) -> Answer {
+    let status = module::begin(s, m)?;
+    if status != 0 { return Ok(status); }
+    let entry = peek(m + module::ENTRY);
+    if entry == 0 { return Ok(INVALID_IMAGE_FORMAT); }
+    // The first function of a thread gets the PEB, and what it returns ends the process.
+    let code = s.call(entry, &[s.p(PEB)])?;
+    process::exit(s, code & 0xFFFFFFFF)
+}

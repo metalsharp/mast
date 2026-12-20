@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 """cases.py PROBE COUNT SEED: random tests of each instruction form that the tables have, as lines for the
-model's `oracle` and for `cases.c`. COUNT is how many per form and prefix."""
+model's `oracle` and for `cases.c`. COUNT is how many per form and prefix. A fourth
+argument leaves only the operations whose names start with it."""
 
 import random
 import sys
@@ -13,7 +14,7 @@ import tables
 
 GIVEN = 0x800003800
 # What only the dispatcher can finish, or what the interpreter lacks. FXSAVE needs more memory.
-ELSEWHERE = {"UNSUPPORTED", "SYSCALL", "INT", "INT1", "INT3", "X87", "EMMS", "CPUID", "RDTSC", "SEG_LOAD", "SEG_STORE",
+ELSEWHERE = {"UNSUPPORTED", "SYSCALL", "INT", "INT1", "INT3", "EMMS", "CPUID", "RDTSC", "SEG_LOAD", "SEG_STORE",
              "FXSAVE", "FXRSTOR"}
 FLOATS = [0, 1, 2, 0x007FFFFF, 0x00800000, 0x00800001, 0x3F800000, 0x7F7FFFFF, 0x7F800000, 0x7F800001, 0x7FC00000,
           0x7FFFFFFF, 0x4B000000, 0x4F000000, 0x5F000000, 0x3F000000, 0x3EFFFFFF, 0x33800000, 0x40490FDB]
@@ -62,6 +63,43 @@ def lanes(r, floating):
     return x | (x ^ r.choice([0, 1, 1 << 63, 1 << 52])) << 64
 
 
+def extended(r):
+    """80 bits, as a number that is interesting in some way."""
+    kind = r.randrange(16)
+    sign = r.getrandbits(1) << 79
+    if kind < 2:
+        return sign | r.choice([0, 1, 1 << 62, (1 << 63) - 1, 1 << 63, 1 << 64 | 1 << 63, 0x3FFF << 64 | 1 << 63, 0x7FFF << 64 | 1 << 63,
+                                0x7FFF << 64 | 3 << 62, 0x7FFF << 64 | 5 << 61, 0x7FFE << 64 | (1 << 64) - 1, 0x3FFF << 64, 0x7FFF << 64,
+                                0x3FFE << 64 | 1 << 63, 0x403E << 64 | 1 << 63, 0x403D << 64 | (1 << 64) - 1])
+    if kind == 2:
+        return r.getrandbits(80)
+    if kind == 3:
+        return sign | r.getrandbits(r.randrange(1, 64))
+    mant = 1 << 63 | r.getrandbits(63) & (-1 << r.randrange(63))
+    if kind == 4:
+        e = r.choice([r.randrange(1, 80), 0x7FFE - r.randrange(80)])
+    elif kind < 8:
+        e = 0x3FFF + r.randrange(-3, 3)
+    elif kind == 8:
+        e = 0x3FFF + r.randrange(-1100, 1100)
+    else:
+        e = 0x3FFF + r.randrange(-70, 70)
+    return sign | e << 64 | mant
+
+
+def stack(r):
+    """The state of x87: the control and status words, which registers are in use, and all eight."""
+    usual = r.random() < 0.6
+    control = 0x37F if usual else 0x40 | r.getrandbits(4) << 8 | r.choice([0x3F, 0x3F, r.getrandbits(6)])
+    if control >> 8 & 3 == 1:
+        control |= 0x200
+    raised = r.getrandbits(6) if r.random() < 0.3 else 0
+    if r.random() < 0.9:
+        raised &= control
+    status = r.getrandbits(3) << 11 | r.getrandbits(3) << 8 | r.getrandbits(1) << 14 | raised
+    return [control, status, 0xFF if r.random() < 0.85 else r.getrandbits(8)] + [extended(r) for _ in range(8)]
+
+
 def forms(path):
     table = {}
     for line in open(path):
@@ -79,7 +117,7 @@ def main():
             form = r.choice(rows)
             digit, register, w, fields = form.digit, form.register, form.w, form.fields
             op = fields["op"]
-            if op in ELSEWHERE:
+            if op in ELSEWHERE or len(sys.argv) > 4 and not op.startswith(sys.argv[4]):
                 continue
             floating = op.startswith("F") or op.startswith("INT_TO")
             regs = [general(r) for _ in range(16)]
@@ -147,10 +185,18 @@ def main():
             code = prefixes + ([0x40 | rex] if rex is not None else []) + [[], [0x0F], [0x0F, 0x38], [0x0F, 0x3A]][map] + [opcode] + tail + last
             flags = 0x202 | r.getrandbits(12) & 0x8D5 | (r.random() < 0.25) << 10
             control = 0x1F80 if r.random() < 0.5 else r.getrandbits(16) & (0xFFFF if r.random() < 0.3 else 0xE07F) | (0 if r.random() < 0.3 else 0x1F80)
+            x87 = [0x37F, 0, 0] + [0] * 8
+            if op == "X87":
+                x87 = stack(r)
+                if tail:
+                    op += f"_{opcode:x}_{tail[0]:x}" if opcode == 0xD9 and tail[0] >= 0xD0 else f"_{opcode:x}_{'r' if register else 'm'}{digit}"
             vectors = [lanes(r, floating) for _ in range(16)]
             memory = b"".join(lanes(r, floating).to_bytes(16, "little") for _ in range(4))
+            if op.startswith("X87") and r.random() < 0.7:
+                memory = b"".join(extended(r).to_bytes(10, "little") for _ in range(7))[:64] if opcode == 0xDB else \
+                    b"".join(lanes(r, True).to_bytes(16, "little") for _ in range(4))
             out.append(" ".join([bytes(code).hex()] + [f"{it:x}" for it in regs] + [f"{flags:x}", f"{control:x}"]
-                                + [f"{it:x}" for it in vectors] + [memory.hex()]) + " " + op)
+                                + [f"{it:x}" for it in vectors] + [memory.hex()] + [f"{it:x}" for it in x87]) + " " + op)
     sys.stdout.write("\n".join(out) + "\n")
 
 

@@ -1,0 +1,86 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The console. It is the terminal that the program was started from: its text goes out as UTF-8, and what comes
+//! in gets Windows' line ends. A stream that leads to a file or a pipe is no console and stays as it is.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, give_back, keep, scratch};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+pub const LINE_INPUT: u64 = 2;
+pub const ECHO_INPUT: u64 = 4;
+pub const PROCESSED: u64 = 1;
+
+/// Text to the terminal.
+pub fn write_text<S: Sys>(s: &S, file: u64, words: Wide) -> Result<u64, u64> {
+    let (at, size, _) = text::narrow(s, text::UTF8, words, 63);
+    s.write(file, at, size, None).map_err(from_host)?;
+    Ok(words.count)
+}
+
+/// Bytes in the console's output code page.
+pub fn write_bytes<S: Sys>(s: &S, file: u64, from: u64, count: u64) -> Result<u64, u64> {
+    if s.p(OUTPUT_PAGE) == text::UTF8 { return s.write(file, from, count, None).map_err(from_host); }
+    let (words, _) = text::widen(s, s.p(OUTPUT_PAGE), from, count);
+    write_text(s, file, words)?;
+    Ok(count)
+}
+
+/// What was typed and not read yet: a kept Wide.
+const WAITING: u64 = TYPED;
+
+/// Up to `count` units of what is typed. In line mode it waits for a whole line, which ends with `\r\n`.
+pub fn read_text<S: Sys>(s: &S, count: u64) -> Result<Wide, u64> {
+    if s.p(WAITING) == 0 {
+        let b = scratch(s, 4096);
+        let n = s.read(0, b, 4096, None).map_err(from_host)?;
+        let (words, _) = text::widen(s, text::UTF8, b, n);
+        let mut line = Buffer::new(s);
+        let mut i = 0u64;
+        while i < words.count {
+            let c = words.get(i);
+            // Control-Z at the start of a line is the end of the input.
+            if c == 26 && i == 0 && s.p(CONSOLE_INPUT_MODE) & PROCESSED != 0 { break; }
+            if c == 10 && s.p(CONSOLE_INPUT_MODE) & PROCESSED != 0 { line.unit(13); }
+            line.unit(c);
+            i += 1;
+        }
+        let all = line.done();
+        if all.count == 0 { return Ok(all); }
+        let kept = crate::own::keep_wide(all);
+        s.set_p(WAITING, kept.at);
+        s.set_p(WAITING + 8, kept.count);
+    }
+    let waiting = Wide { at: s.p(WAITING), count: s.p(WAITING + 8) };
+    let mut out = Buffer::new(s);
+    out.wide(waiting.first(count));
+    let taken = out.done();
+    if count >= waiting.count { give_back(waiting.at); s.set_p(WAITING, 0); } else {
+        let rest = crate::own::keep_wide(waiting.from(count));
+        give_back(waiting.at);
+        s.set_p(WAITING, rest.at);
+        s.set_p(WAITING + 8, rest.count);
+    }
+    Ok(taken)
+}
+
+pub fn read_bytes<S: Sys>(s: &S, to: u64, count: u64) -> Result<u64, u64> {
+    if count == 0 { return Ok(0); }
+    // In a code page each unit is one byte; in UTF-8 it may be three.
+    let page = s.p(INPUT_PAGE);
+    let words = read_text(s, if page == text::UTF8 { most(count / 3, 1) } else { count })?;
+    let (at, size, _) = text::narrow(s, page, words, 63);
+    let n = least(size, count);
+    copy(to, at, n);
+    Ok(n)
+}
+
+pub fn set_input_mode<S: Sys>(s: &S, mode: u64) {
+    s.set_p(CONSOLE_INPUT_MODE, mode);
+    s.terminal_mode(0, Some((if mode & LINE_INPUT != 0 { 1 } else { 0 }) | if mode & ECHO_INPUT != 0 { 2 } else { 0 }));
+}
+
+pub fn line<S: Sys>(s: &S, file: u64, words: &[u8]) { let at = keep(words.len() as u64 + 1); for i in 0..words.len() { poke8(at + i as u64, words[i] as u64); } let _ = s.write(file, at, words.len() as u64, None); give_back(at); }

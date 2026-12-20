@@ -1,0 +1,1118 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! x87: a stack of eight numbers of 80 bits. No processor of Apple's has such numbers, so this works on whole
+//! numbers. It follows `X86/Insn/X87` and `X86/Arith/Extended.lean` of Rattle's x86 model, and where a processor
+//! may approximate, it gives the result that is right to more bits than the format has.
+
+use crate::decode::Insn;
+use crate::memory::{READ, WRITE, check, peek, poke, read};
+use crate::state::*;
+
+const INVALID: u64 = 1;
+const DENORMAL: u64 = 2;
+const BY_ZERO: u64 = 4;
+const OVERFLOW: u64 = 8;
+const UNDERFLOW: u64 = 16;
+const INEXACT: u64 = 32;
+const OPERANDS: u64 = 7;
+const STORES: u64 = 0x19;
+
+// The status word. Bits 7 and 15 follow from the others and are worked out when a program reads it.
+const STACK_FAULT: u64 = 0x40;
+const C0: u64 = 0x100;
+const C1: u64 = 0x200;
+const C2: u64 = 0x400;
+const C3: u64 = 0x4000;
+const CODES: u64 = C0 | C2 | C3;
+const TOP: u64 = 0x3800;
+
+const NEGATIVE: u64 = 0x8000000000000000;
+const INFINITE_EXPONENT: u64 = 0x7FFF;
+
+fn less(a: u64, b: u64) -> bool { a ^ NEGATIVE < b ^ NEGATIVE }
+fn minus(a: u64) -> u64 { 0u64.wrapping_sub(a) }
+
+// Numbers.
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Zero, Finite, Infinite, Nan, Unsupported }
+
+/// What a register holds. A finite number is `mant * 2^(exp - 63)` with the top bit of `mant` set.
+#[derive(Clone, Copy)]
+struct Number { kind: Kind, sign: u64, exp: u64, mant: u64, denormal: bool }
+
+/// 80 bits: the sign and the exponent, and the significand.
+#[derive(Clone, Copy)]
+struct Bits80 { high: u64, low: u64 }
+
+const INDEFINITE: Bits80 = Bits80 { high: 0xFFFF, low: 0xC000000000000000 };
+const NOTHING: Number = Number { kind: Kind::Unsupported, sign: 0, exp: 0, mant: 0, denormal: false };
+
+fn unpack(x: Bits80) -> Number {
+    let (sign, e, m) = ((x.high >> 15) & 1, x.high & 0x7FFF, x.low);
+    let of = |kind: Kind, exp: u64, mant: u64, denormal: bool| Number { kind: kind, sign: sign, exp: exp, mant: mant, denormal: denormal };
+    if e == 0 {
+        if m == 0 { return of(Kind::Zero, 0, 0, false); }
+        let up = m.leading_zeros() as u64;
+        return of(Kind::Finite, minus(16382).wrapping_sub(up), m << (up as u32), true);
+    }
+    if m >> 63 == 0 { return of(Kind::Unsupported, 0, 0, false); }
+    if e != 0x7FFF { return of(Kind::Finite, e.wrapping_sub(16383), m, false); }
+    if m << 1 == 0 { of(Kind::Infinite, 0, 0, false) } else { of(Kind::Nan, 0, m, false) }
+}
+fn of_integer(sign: u64, size: u64) -> Number {
+    if size == 0 { return Number { kind: Kind::Zero, sign: sign, exp: 0, mant: 0, denormal: false }; }
+    let up = size.leading_zeros() as u64;
+    Number { kind: Kind::Finite, sign: sign, exp: 63u64.wrapping_sub(up), mant: size << (up as u32), denormal: false }
+}
+/// A number of 32 or 64 bits, whose fraction has `fraction` bits.
+fn of_float(x: u64, fraction: u64, width: u64) -> Number {
+    let sign = (x >> (width.wrapping_sub(1) as u32)) & 1;
+    let top = (1u64 << (width.wrapping_sub(1).wrapping_sub(fraction) as u32)).wrapping_sub(1);
+    let e = (x >> (fraction as u32)) & top;
+    let m = x & (1u64 << (fraction as u32)).wrapping_sub(1);
+    let bias = top >> 1;
+    if e == 0 {
+        let mut n = of_integer(sign, m);
+        n.exp = n.exp.wrapping_sub(bias.wrapping_sub(1)).wrapping_sub(fraction);
+        n.denormal = m != 0;
+        return n;
+    }
+    let mant = NEGATIVE | (m << (63u64.wrapping_sub(fraction) as u32));
+    let kind = if e != top { Kind::Finite } else if m == 0 { Kind::Infinite } else { Kind::Nan };
+    Number { kind: kind, sign: sign, exp: e.wrapping_sub(bias), mant: mant, denormal: false }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum What { Finite, Infinite, ByZero, Wrong }
+
+/// The result before it is rounded: `mant * 2^exp`, and a little more if `more`.
+#[derive(Clone, Copy)]
+struct Exact { what: What, sign: u64, exp: u64, mant: u128, more: bool }
+
+fn finite(sign: u64, mant: u128, exp: u64, more: bool) -> Exact { Exact { what: What::Finite, sign: sign, exp: exp, mant: mant, more: more } }
+fn special(what: What, sign: u64) -> Exact { Exact { what: what, sign: sign, exp: 0, mant: 0, more: false } }
+fn exactly(x: Number) -> Exact {
+    match x.kind {
+        Kind::Zero => finite(x.sign, 0, 0, false),
+        Kind::Finite => finite(x.sign, x.mant as u128, x.exp.wrapping_sub(63), false),
+        Kind::Infinite => special(What::Infinite, x.sign),
+        _ => special(What::Wrong, 0),
+    }
+}
+
+/// Whether the magnitude grows, for what was cut off a number.
+fn grows(mode: u64, sign: u64, odd: bool, beyond_half: bool, half: bool, lost: bool) -> bool {
+    match mode {
+        0 => beyond_half || (half && odd),
+        1 => sign == 1 && lost,
+        2 => sign == 0 && lost,
+        _ => false,
+    }
+}
+/// `x`, whose top bit is set, without its low `cut` bits: the rounded rest, whether it lost any, and whether it grew.
+fn shorten(x: u128, more: bool, cut: u64, mode: u64, sign: u64) -> (u128, bool, bool) {
+    if cut == 0 {
+        let up = grows(mode, sign, x & 1 != 0, false, false, more);
+        return (if up { x.wrapping_add(1) } else { x }, more, up);
+    }
+    let (whole, rest) = if cut >= 128 { (0u128, x) } else { (x >> (cut as u32), x & (1u128 << (cut as u32)).wrapping_sub(1)) };
+    let half = if cut > 128 { 0u128 } else { 1u128 << (cut.wrapping_sub(1) as u32) };
+    let lost = rest != 0 || more;
+    let up = grows(mode, sign, whole & 1 != 0, half != 0 && (rest > half || (rest == half && more)), half != 0 && rest == half && !more, lost);
+    (if up { whole.wrapping_add(1) } else { whole }, lost, up)
+}
+
+/// A format: the bits of its significand, and the exponents of its smallest normal and its largest number.
+#[derive(Clone, Copy)]
+struct Format { bits: u64, least: u64, most: u64 }
+
+/// A finite result: the exponent, the significand with as many bits as the format has, and what happened.
+/// `endless` is an infinity.
+#[derive(Clone, Copy)]
+struct Fitted { endless: bool, exp: u64, mant: u64, raised: u64, up: bool }
+
+fn fit(f: Format, mode: u64, masked: u64, sign: u64, exp: u64, mant: u128, more: bool) -> Fitted {
+    if mant == 0 { return Fitted { endless: false, exp: f.least, mant: 0, raised: 0, up: false }; }
+    let zeros = mant.leading_zeros() as u64;
+    let x = mant << (zeros as u32);
+    let e = exp.wrapping_add(127).wrapping_sub(zeros);
+    let cut = 128u64.wrapping_sub(f.bits);
+    let limit = 1u128 << (f.bits as u32);
+    // Whether it is tiny is found after rounding, as if the exponent had no end.
+    let (free, free_lost, _) = shorten(x, more, cut, mode, sign);
+    let tiny = less(if free == limit { e.wrapping_add(1) } else { e }, f.least);
+    let (cut, start) = if less(e, f.least) {
+        let gap = f.least.wrapping_sub(e);
+        (if gap > 200 { 400 } else { cut.wrapping_add(gap) }, f.least)
+    } else { (cut, e) };
+    let (kept, lost, up) = shorten(x, more, cut, mode, sign);
+    let (kept, e) = if kept == limit { (kept >> 1, start.wrapping_add(1)) } else { (kept, start) };
+    let inexact = if lost { INEXACT } else { 0 };
+    if less(f.most, e) {
+        let endless = mode == 0 || (mode == 1 && sign == 1) || (mode == 2 && sign == 0);
+        let raised = OVERFLOW | if lost || masked & OVERFLOW != 0 { INEXACT } else { 0 };
+        return Fitted { endless: endless, exp: f.most, mant: limit.wrapping_sub(1) as u64, raised: raised, up: endless };
+    }
+    let raised = if tiny && masked & UNDERFLOW == 0 { UNDERFLOW | if free_lost { INEXACT } else { 0 } }
+        else { inexact | if tiny && lost { UNDERFLOW } else { 0 } };
+    Fitted { endless: false, exp: e, mant: kept as u64, raised: raised, up: up }
+}
+
+/// A result of 80 bits with what it raises, and whether rounding made it greater.
+#[derive(Clone, Copy)]
+struct Rounded { value: Bits80, raised: u64, up: bool }
+
+/// How an instruction rounds.
+#[derive(Clone, Copy)]
+struct Control { precision: u64, mode: u64, masked: u64 }
+
+fn in_range(c: Control, exp: u64, e: Exact, operands: u64) -> Rounded {
+    let bits = match c.precision { 0 => 24u64, 2 => 53, _ => 64 };
+    let r = fit(Format { bits: bits, least: minus(16382), most: 16383 }, c.mode, c.masked, e.sign, exp, e.mant, e.more);
+    let mant = r.mant << (64u64.wrapping_sub(bits) as u32);
+    let high = if r.endless { INFINITE_EXPONENT } else if mant >> 63 == 0 { 0 } else { r.exp.wrapping_add(16383) };
+    let low = if r.endless { NEGATIVE } else { mant };
+    Rounded { value: Bits80 { high: high | (e.sign << 15), low: low }, raised: operands | r.raised, up: r.up }
+}
+/// Rounds to a register. An overflow or underflow that isn't masked leaves the number with another exponent.
+fn round(c: Control, operands: u64, e: Exact) -> Rounded {
+    match e.what {
+        What::Infinite => return Rounded { value: Bits80 { high: INFINITE_EXPONENT | (e.sign << 15), low: NEGATIVE }, raised: operands, up: false },
+        What::ByZero => return Rounded { value: Bits80 { high: INFINITE_EXPONENT | (e.sign << 15), low: NEGATIVE }, raised: BY_ZERO, up: false },
+        What::Wrong => return Rounded { value: INDEFINITE, raised: INVALID, up: false },
+        What::Finite => {}
+    }
+    let r = in_range(c, e.exp, e, operands);
+    if r.raised & OVERFLOW != 0 && c.masked & OVERFLOW == 0 {
+        let mut again = in_range(c, e.exp.wrapping_sub(24576), e, operands);
+        if again.raised & OVERFLOW != 0 {
+            again.value = Bits80 { high: INFINITE_EXPONENT | (e.sign << 15), low: NEGATIVE };
+            again.raised |= INEXACT;
+            again.up = true;
+        } else { again.raised |= OVERFLOW; }
+        return again;
+    }
+    if r.raised & UNDERFLOW != 0 && c.masked & UNDERFLOW == 0 {
+        let mut again = in_range(c, e.exp.wrapping_add(24576), e, operands);
+        if again.raised & UNDERFLOW != 0 {
+            again.value = Bits80 { high: e.sign << 15, low: 0 };
+            again.raised |= INEXACT;
+            again.up = false;
+        } else { again.raised |= UNDERFLOW; }
+        return again;
+    }
+    r
+}
+
+/// What an operation gives if an operand is no number.
+fn propagate(x: Number, y: Number) -> Rounded {
+    const QUIET: u64 = 0x4000000000000000;
+    let signals = |n: Number| if n.mant & QUIET == 0 { INVALID } else { 0 };
+    let quiet = |n: Number, raised: u64| Rounded { value: Bits80 { high: INFINITE_EXPONENT | (n.sign << 15), low: n.mant | QUIET }, raised: raised, up: false };
+    let other = |n: Number| n.kind == Kind::Unsupported;
+    if other(x) || other(y) { return Rounded { value: INDEFINITE, raised: INVALID, up: false }; }
+    if x.kind == Kind::Nan && y.kind == Kind::Nan {
+        let second = x.mant < y.mant || (x.mant == y.mant && x.sign > y.sign);
+        return quiet(if second { y } else { x }, signals(x) | signals(y));
+    }
+    let n = if x.kind == Kind::Nan { x } else { y };
+    quiet(n, signals(n))
+}
+fn is_number(x: Number) -> bool { x.kind != Kind::Nan && x.kind != Kind::Unsupported }
+
+// Arithmetic.
+
+fn add(mode: u64, x: Number, y: Number) -> Exact {
+    if x.kind == Kind::Infinite || y.kind == Kind::Infinite {
+        if x.kind == y.kind { return if x.sign == y.sign { special(What::Infinite, x.sign) } else { special(What::Wrong, 0) }; }
+        return special(What::Infinite, if x.kind == Kind::Infinite { x.sign } else { y.sign });
+    }
+    let none = if mode == 1 { 1u64 } else { 0 };
+    if x.kind == Kind::Zero && y.kind == Kind::Zero { return finite(if x.sign == y.sign { x.sign } else { none }, 0, 0, false); }
+    if x.kind == Kind::Zero { return exactly(y); }
+    if y.kind == Kind::Zero { return exactly(x); }
+    let first = less(y.exp, x.exp) || (x.exp == y.exp && x.mant >= y.mant);
+    let (a, b) = if first { (x, y) } else { (y, x) };
+    let gap = a.exp.wrapping_sub(b.exp);
+    let (large, full) = ((a.mant as u128) << 62, (b.mant as u128) << 62);
+    let small = if gap >= 128 { 0 } else { full >> (gap as u32) };
+    let more = gap >= 128 || (small << (gap as u32)) != full;
+    let exp = a.exp.wrapping_sub(125);
+    if a.sign == b.sign { return finite(a.sign, large.wrapping_add(small), exp, more); }
+    let rest = large.wrapping_sub(small);
+    if rest == 0 && !more { return finite(none, 0, 0, false); }
+    finite(a.sign, if more { rest.wrapping_sub(1) } else { rest }, exp, more)
+}
+fn opposite(x: Number) -> Number { let mut y = x; y.sign ^= 1; y }
+fn multiply(x: Number, y: Number) -> Exact {
+    let sign = x.sign ^ y.sign;
+    if x.kind == Kind::Infinite || y.kind == Kind::Infinite {
+        return if x.kind == Kind::Zero || y.kind == Kind::Zero { special(What::Wrong, 0) } else { special(What::Infinite, sign) };
+    }
+    if x.kind == Kind::Zero || y.kind == Kind::Zero { return finite(sign, 0, 0, false); }
+    finite(sign, (x.mant as u128).wrapping_mul(y.mant as u128), x.exp.wrapping_add(y.exp).wrapping_sub(126), false)
+}
+fn divide(x: Number, y: Number) -> Exact {
+    let sign = x.sign ^ y.sign;
+    if x.kind == Kind::Infinite { return if y.kind == Kind::Infinite { special(What::Wrong, 0) } else { special(What::Infinite, sign) }; }
+    if y.kind == Kind::Infinite { return finite(sign, 0, 0, false); }
+    if y.kind == Kind::Zero { return if x.kind == Kind::Zero { special(What::Wrong, 0) } else { special(What::ByZero, sign) }; }
+    if x.kind == Kind::Zero { return finite(sign, 0, 0, false); }
+    let (quotient, rest) = long_division(x.mant as u128, y.mant as u128, 80);
+    finite(sign, quotient, x.exp.wrapping_sub(y.exp).wrapping_sub(80), rest != 0)
+}
+/// `a * 2^places / b` without what is behind the point, and whether anything is. `a` is below `2 * b`, which has a
+/// bit free above it.
+fn long_division(a: u128, b: u128, places: u64) -> (u128, u128) {
+    let (mut rest, mut quotient, mut i) = (a, 0u128, 0u64);
+    loop {
+        quotient <<= 1;
+        if rest >= b { rest = rest.wrapping_sub(b); quotient |= 1; }
+        if i == places { return (quotient, rest); }
+        rest <<= 1;
+        i = i.wrapping_add(1);
+    }
+}
+fn root(x: Number) -> Exact {
+    if x.kind == Kind::Zero { return finite(x.sign, 0, 0, false); }
+    if x.sign == 1 { return special(What::Wrong, 0); }
+    if x.kind == Kind::Infinite { return special(What::Infinite, 0); }
+    // Two bits of the number, which starts with one or two before the point, make one of the root.
+    let odd = x.exp & 1;
+    let mut left = (x.mant as u128) << (if odd == 1 { 64 } else { 63 });
+    let (mut rest, mut root, mut i) = (0u128, 0u128, 0u64);
+    while i < 80 {
+        rest = (rest << 2) | (left >> 126);
+        left <<= 2;
+        let next = (root << 2) | 1;
+        root <<= 1;
+        if rest >= next { rest = rest.wrapping_sub(next); root |= 1; }
+        i = i.wrapping_add(1);
+    }
+    // 80 bits of the root, the first of which is the one before the point.
+    let half = ((x.exp.wrapping_sub(odd) as i64) >> 1) as u64;
+    finite(0, root, half.wrapping_sub(79), rest != 0)
+}
+/// 0 for less, 1 for equal, 2 for greater.
+fn order(x: Number, y: Number) -> u64 {
+    let zero = |n: Number| n.kind == Kind::Zero;
+    if zero(x) && zero(y) { return 1; }
+    if zero(x) { return if y.sign == 1 { 2 } else { 0 }; }
+    if zero(y) { return if x.sign == 1 { 0 } else { 2 }; }
+    if x.sign != y.sign { return if x.sign == 1 { 0 } else { 2 }; }
+    let size = if x.kind == Kind::Infinite || y.kind == Kind::Infinite {
+        if x.kind == y.kind { 1u64 } else if x.kind == Kind::Infinite { 2 } else { 0 }
+    } else if x.exp != y.exp { if less(x.exp, y.exp) { 0 } else { 2 } }
+        else if x.mant == y.mant { 1 } else if x.mant < y.mant { 0 } else { 2 };
+    if x.sign == 1 { 2u64.wrapping_sub(size) } else { size }
+}
+/// The whole number next to a finite one below 2^64, whether it is another, and whether it is greater.
+fn whole(mode: u64, x: Number) -> (u128, bool, bool) {
+    if x.kind == Kind::Zero { return (0, false, false); }
+    let gap = 127u64.wrapping_sub(x.exp);
+    shorten((x.mant as u128) << 64, false, if less(gap, 400) { gap } else { 400 }, mode, x.sign)
+}
+
+// The functions that a processor approximates, in fixed point with 126 bits behind the point.
+
+const UNIT: u128 = 1u128 << 126;
+const PI: u128 = 0xC90FDAA22168C234C4C6628B80DC1CD1;
+const LN2: u128 = 0x2C5C85FDF473DE6AF278ECE600FCBDAB;
+const LOG2_E: u128 = 0x5C551D94AE0BF85DDF43FF68348E9F44;
+const LOG2_10: u128 = 0xD49A784BCD1B8AFE492BF6FF4DAFDB4C;
+const LOG10_2: u128 = 0x134413509F79FEF311F12B35816F922F;
+/// A right angle as a processor takes it: π cut to 66 bits, in units of 2^-65.
+const RIGHT_ANGLE: u128 = 0x3243F6A8885A308D3;
+
+/// The upper half of a product of 256 bits, and the lower one.
+fn product(a: u128, b: u128) -> (u128, u128) {
+    const LOW: u128 = 0xFFFFFFFFFFFFFFFF;
+    let (a1, a0, b1, b0) = (a >> 64, a & LOW, b >> 64, b & LOW);
+    let (low, left, right, high) = (a0.wrapping_mul(b0), a1.wrapping_mul(b0), a0.wrapping_mul(b1), a1.wrapping_mul(b1));
+    let middle = (low >> 64).wrapping_add(left & LOW).wrapping_add(right & LOW);
+    (high.wrapping_add(left >> 64).wrapping_add(right >> 64).wrapping_add(middle >> 64), (middle << 64) | (low & LOW))
+}
+fn times(a: u128, b: u128) -> u128 { let (high, low) = product(a, b); (high << 2) | (low >> 126) }
+/// `a / b` in fixed point, for `a` below `2 * b`.
+fn ratio(a: u128, b: u128) -> u128 { long_division(a, b, 126).0 }
+
+/// A number other than zero, as `mant * 2^exp` with the top bit of `mant` set.
+#[derive(Clone, Copy)]
+struct Long { mant: u128, exp: u64 }
+fn long(mant: u128, exp: u64) -> Long { let up = mant.leading_zeros(); Long { mant: mant << up, exp: exp.wrapping_sub(up as u64) } }
+fn fixed(x: Long) -> u128 { let right = minus(126).wrapping_sub(x.exp); if less(right, 1) { x.mant } else if right > 127 { 0 } else { x.mant >> (right as u32) } }
+fn scaled(x: Long, by: u128) -> Long { let (high, _) = product(x.mant, by); long(high, x.exp.wrapping_add(2)) }
+fn over(x: Long, y: Long) -> Long { long(ratio(x.mant >> 1, y.mant >> 1), x.exp.wrapping_sub(y.exp).wrapping_sub(126)) }
+fn near(sign: u64, x: Long) -> Exact { finite(sign, x.mant, x.exp, true) }
+
+/// `sin r / r` for an angle whose square is `square`, or `cos r`.
+fn waves(square: u128, cosine: bool) -> u128 {
+    let (mut sum, mut k) = (UNIT, 17u64);
+    while k > 0 {
+        k = k.wrapping_sub(1);
+        let n = k.wrapping_mul(2).wrapping_add(if cosine { 1 } else { 2 });
+        sum = UNIT.wrapping_sub(times(square, sum) / (n.wrapping_mul(n.wrapping_add(1)) as u128));
+    }
+    // The true value is always a little less than one.
+    if sum == UNIT { UNIT.wrapping_sub(1) } else { sum }
+}
+/// What is left of an angle after whole right angles: how many they are, whether the rest is below zero, and it.
+fn reduced(x: Number) -> (u64, bool, u128, u64) {
+    let turns = x.exp.wrapping_add(2);
+    if negative(turns) { return (0, false, x.mant as u128, x.exp.wrapping_sub(63)); }
+    let (mut rest, mut count, mut i) = (x.mant as u128, 0u64, 0u64);
+    loop {
+        count = count.wrapping_mul(2);
+        if rest >= RIGHT_ANGLE { rest = rest.wrapping_sub(RIGHT_ANGLE); count |= 1; }
+        if i == turns { break; }
+        rest <<= 1;
+        i = i.wrapping_add(1);
+    }
+    if rest << 1 > RIGHT_ANGLE { (count.wrapping_add(1), true, RIGHT_ANGLE.wrapping_sub(rest), minus(65)) } else { (count, false, rest, minus(65)) }
+}
+fn negative(x: u64) -> bool { x >> 63 != 0 }
+/// The sine of an angle and `turns` more right angles.
+fn sine(x: Number, turns: u64) -> Exact {
+    let (count, below, rest, exp) = reduced(x);
+    let quarter = (if turns == 0 && x.sign == 1 { count.wrapping_add(2) } else { count }).wrapping_add(turns) & 3;
+    let flipped = (quarter >> 1) & 1;
+    if rest == 0 { return if quarter & 1 == 1 { finite(flipped, UNIT, minus(126), false) } else { finite(flipped, 0, 0, false) }; }
+    let angle = long(rest, exp);
+    let f = fixed(angle);
+    if quarter & 1 == 1 { return finite(flipped, waves(times(f, f), true), minus(126), true); }
+    near(flipped ^ below as u64, scaled(angle, waves(times(f, f), false)))
+}
+fn tangent(x: Number) -> Exact {
+    let mut size = x;
+    size.sign = 0;
+    let (a, b) = (sine(size, 0), sine(size, 1));
+    let sign = a.sign ^ b.sign ^ x.sign;
+    if b.mant == 0 { return special(What::ByZero, sign); }
+    if a.mant == 0 { return finite(sign, 0, 0, false); }
+    near(sign, over(long(a.mant, a.exp), long(b.mant, b.exp)))
+}
+/// The angle of a point, `x` to the right and `y` up.
+fn angle(x: Number, y: Number) -> Exact {
+    let left = x.sign == 1;
+    let of = |v: u128| finite(y.sign, v, minus(126), true);
+    let (far_x, far_y) = (x.kind == Kind::Infinite, y.kind == Kind::Infinite);
+    if far_x && far_y { return of(if left { (PI >> 2).wrapping_mul(3) } else { PI >> 2 }); }
+    if far_x || y.kind == Kind::Zero { return if left { of(PI) } else { finite(y.sign, 0, 0, false) }; }
+    if far_y || x.kind == Kind::Zero { return of(PI >> 1); }
+    let steep = less(x.exp, y.exp) || (x.exp == y.exp && x.mant < y.mant);
+    let (a, b) = if steep { (x, y) } else { (y, x) };
+    let part = |n: Number| long(n.mant as u128, n.exp.wrapping_sub(63));
+    let slope = over(part(a), part(b));
+    let z = fixed(slope);
+    let square = times(z, z);
+    let norm = UNIT.wrapping_add(square);
+    let ratio_ = ratio(square, norm);
+    let (mut sum, mut k) = (UNIT, 128u64);
+    while k > 0 {
+        k = k.wrapping_sub(1);
+        let t = times(ratio_, sum);
+        sum = UNIT.wrapping_add(t).wrapping_sub(t / (k.wrapping_mul(2).wrapping_add(3) as u128));
+    }
+    let small = scaled(slope, ratio(sum, norm));
+    if !steep && !left { return near(y.sign, small); }
+    let small = fixed(small);
+    let acute = if steep { (PI >> 1).wrapping_sub(small) } else { small };
+    of(if left { PI.wrapping_sub(acute) } else { acute })
+}
+/// `2^x - 1` for `x` up to one.
+fn power(x: Number) -> Exact {
+    if x.kind == Kind::Zero { return finite(x.sign, 0, 0, false); }
+    if x.exp == 0 { return finite(x.sign, 1, if x.sign == 1 { minus(1) } else { 0 }, false); }
+    let y = scaled(long(x.mant as u128, x.exp.wrapping_sub(63)), LN2);
+    let f = fixed(y);
+    let (mut sum, mut k) = (UNIT, 40u64);
+    while k > 0 {
+        k = k.wrapping_sub(1);
+        let t = times(f, sum) / (k.wrapping_add(2) as u128);
+        sum = if x.sign == 1 { UNIT.wrapping_sub(t) } else { UNIT.wrapping_add(t) };
+    }
+    near(x.sign, scaled(y, if x.sign == 1 && sum == UNIT { UNIT.wrapping_sub(1) } else { sum }))
+}
+/// `y * log2 v`, for `v` either `2^turns * (b + a) / (b - a)` or one over that.
+fn logarithm(y: Number, below: bool, turns: u64, a: u128, b: u128) -> Exact {
+    if turns == 0 && a == 0 { return multiply(y, Number { kind: Kind::Zero, sign: below as u64, exp: 0, mant: 0, denormal: false }); }
+    if y.kind == Kind::Infinite { return special(What::Infinite, y.sign ^ below as u64); }
+    if y.kind == Kind::Zero { return finite(y.sign ^ below as u64, 0, 0, false); }
+    // A power of two has a whole logarithm.
+    if a == 0 { return finite(y.sign ^ below as u64, (y.mant as u128).wrapping_mul(turns as u128), y.exp.wrapping_sub(63), false); }
+    let value = {
+        let z = over(long(a, 0), long(b, 0));
+        let f = fixed(z);
+        let square = times(f, f);
+        let (mut sum, mut k) = (UNIT, 42u64);
+        while k > 0 {
+            k = k.wrapping_sub(1);
+            let t = times(square, sum);
+            sum = UNIT.wrapping_add(t).wrapping_sub((t << 1) / (k.wrapping_mul(2).wrapping_add(3) as u128));
+        }
+        let mut part = scaled(scaled(z, sum), LOG2_E);
+        part.exp = part.exp.wrapping_add(1);
+        if turns == 0 { part } else { long(((turns as u128) << 112).wrapping_add(fixed(part) >> 14), minus(112)) }
+    };
+    let (high, _) = product(value.mant, (y.mant as u128) << 64);
+    near(y.sign ^ below as u64, Long { mant: high, exp: value.exp.wrapping_add(y.exp).wrapping_add(1) })
+}
+/// `y * log2 x`.
+fn of_logarithm(x: Number, y: Number) -> Exact {
+    if x.kind == Kind::Zero { return divide(y, Number { kind: Kind::Zero, sign: 1, exp: 0, mant: 0, denormal: false }); }
+    if x.sign == 1 { return special(What::Wrong, 0); }
+    if x.kind == Kind::Infinite { return multiply(y, x); }
+    logarithm_of(y, x.mant as u128, x.exp)
+}
+/// The same of `mant * 2^(exp - 63)`, which has the bit 63 set.
+fn logarithm_of(y: Number, mant: u128, exp: u64) -> Exact {
+    let one = 1u128 << 63;
+    if !negative(exp) { return logarithm(y, false, exp, mant.wrapping_sub(one), mant.wrapping_add(one)); }
+    if mant == one { return logarithm(y, true, minus(exp), 0, 1); }
+    logarithm(y, true, minus(exp).wrapping_sub(1), (one << 1).wrapping_sub(mant), (one << 1).wrapping_add(mant))
+}
+/// `y * log2 (1 + x)`.
+fn of_logarithm_near_one(x: Number, y: Number) -> Exact {
+    if x.kind == Kind::Zero { return multiply(y, x); }
+    let m = x.mant as u128;
+    if x.sign == 0 && negative(x.exp) || x.sign == 1 && less(x.exp, minus(1)) {
+        // x / (2 + x), with both in units of `x`'s last place as far as they are told apart.
+        let gap = minus(x.exp);
+        let (a, two) = if gap > 60 { (m, 0u128) } else { (m, 1u128 << (gap.wrapping_add(64) as u32)) };
+        if two == 0 {
+            // Below 2^-60 the sum of the series is its first terms: x * log2 e * (1 - x / 2 + x * x / 3).
+            let f = fixed(long(m, x.exp.wrapping_sub(63)));
+            let curve = times(f, f) / 3;
+            let by = if x.sign == 1 { UNIT.wrapping_add(f >> 1).wrapping_add(curve) } else { UNIT.wrapping_sub(f >> 1).wrapping_add(curve) };
+            if y.kind == Kind::Zero { return finite(y.sign ^ x.sign, 0, 0, false); }
+            if y.kind == Kind::Infinite { return special(What::Infinite, y.sign ^ x.sign); }
+            let value = scaled(scaled(long(m, x.exp.wrapping_sub(63)), by), LOG2_E);
+            let (high, _) = product(value.mant, (y.mant as u128) << 64);
+            return near(y.sign ^ x.sign, Long { mant: high, exp: value.exp.wrapping_add(y.exp).wrapping_add(1) });
+        }
+        return logarithm(y, x.sign == 1, 0, a, if x.sign == 1 { two.wrapping_sub(m) } else { two.wrapping_add(m) });
+    }
+    let one = Number { kind: Kind::Finite, sign: 0, exp: 0, mant: NEGATIVE, denormal: false };
+    let sum = add(0, one, x);
+    let n = long(sum.mant, sum.exp);
+    logarithm_of(y, n.mant >> 64, n.exp.wrapping_add(127))
+}
+
+// The stack.
+
+fn status(cpu: Cpu) -> u64 { cpu.get(X87_STATUS) }
+fn set_status(cpu: Cpu, which: u64, value: u64) { cpu.set(X87_STATUS, (status(cpu) & !which) | (value & which)); }
+fn raise(cpu: Cpu, what: u64) { cpu.set(X87_STATUS, status(cpu) | what); }
+/// The exceptions that wait for the next instruction to report them.
+fn pending(cpu: Cpu) -> bool { status(cpu) & !cpu.get(X87_CONTROL) & 0x3F != 0 }
+/// The status word as a program reads it.
+pub fn status_word(cpu: Cpu) -> u64 { (status(cpu) & 0x7F7F) | if pending(cpu) { 0x8080 } else { 0 } }
+fn physical(cpu: Cpu, i: u64) -> u64 { ((status(cpu) >> 11).wrapping_add(i)) & 7 }
+fn holds(cpu: Cpu, i: u64) -> bool { (cpu.get(X87_TAGS) >> (physical(cpu, i) as u32)) & 1 == 1 }
+fn raw(cpu: Cpu, i: u64) -> Bits80 { let at = X87.wrapping_add(physical(cpu, i) << 4); Bits80 { high: cpu.get(at.wrapping_add(8)) & 0xFFFF, low: cpu.get(at) } }
+fn stack_fault(cpu: Cpu, over: bool) { raise(cpu, INVALID | STACK_FAULT); set_status(cpu, C1, if over { C1 } else { 0 }); }
+/// A register's bits. An empty one counts as the indefinite number.
+fn take(cpu: Cpu, i: u64) -> Bits80 { if holds(cpu, i) { raw(cpu, i) } else { stack_fault(cpu, false); INDEFINITE } }
+fn value(cpu: Cpu, i: u64) -> Number { if holds(cpu, i) { unpack(raw(cpu, i)) } else { stack_fault(cpu, false); NOTHING } }
+fn put(cpu: Cpu, i: u64, x: Bits80) {
+    let r = physical(cpu, i);
+    let at = X87.wrapping_add(r << 4);
+    cpu.set(at, x.low);
+    cpu.set(at.wrapping_add(8), x.high);
+    cpu.set(X87_TAGS, cpu.get(X87_TAGS) | (1u64 << (r as u32)));
+}
+fn free(cpu: Cpu, i: u64) { cpu.set(X87_TAGS, cpu.get(X87_TAGS) & !(1u64 << (physical(cpu, i) as u32))); }
+fn turn(cpu: Cpu, by: u64) { set_status(cpu, TOP, status(cpu).wrapping_add(by << 11)); }
+fn pop(cpu: Cpu) { free(cpu, 0); turn(cpu, 1); }
+fn push(cpu: Cpu, x: Bits80) { turn(cpu, 7); put(cpu, 0, x); }
+/// Whether a push has no room, which is told of.
+fn full(cpu: Cpu) -> bool { let it = holds(cpu, 7); if it { stack_fault(cpu, true); } it }
+
+fn control(cpu: Cpu) -> Control { let c = cpu.get(X87_CONTROL); Control { precision: (c >> 8) & 3, mode: (c >> 10) & 3, masked: c & 0x3F } }
+/// The same for what ignores the precision.
+fn widest(cpu: Cpu) -> Control { let mut c = control(cpu); c.precision = 3; c }
+fn report(cpu: Cpu, r: Rounded) -> Bits80 { raise(cpu, r.raised); if r.up { raise(cpu, C1); } r.value }
+fn denormals(x: Number, y: Number) -> u64 { if x.denormal || y.denormal { DENORMAL } else { 0 } }
+/// The result of a function of one number.
+fn one(cpu: Cpu, x: Number, f: fn(Number) -> Exact) -> Bits80 {
+    let r = if is_number(x) { round(widest(cpu), if x.denormal { DENORMAL } else { 0 }, f(x)) } else { propagate(x, x) };
+    report(cpu, r)
+}
+/// A result that the processor approximates, which is inexact even if it is right.
+fn approximate(cpu: Cpu, x: Number, y: Number, e: Exact) -> Bits80 {
+    let mut r = round(widest(cpu), denormals(x, y), e);
+    if e.what == What::Finite && e.mant != 0 { r.raised |= INEXACT; }
+    report(cpu, r)
+}
+
+/// All that an instruction changes, to undo it.
+#[derive(Clone, Copy)]
+struct Before { status: u64, tags: u64, low: [u64; 8], high: [u64; 8] }
+fn before(cpu: Cpu) -> Before {
+    let mut b = Before { status: status(cpu), tags: cpu.get(X87_TAGS), low: [0; 8], high: [0; 8] };
+    let mut i = 0usize;
+    while i < 8 {
+        let at = X87.wrapping_add((i as u64) << 4);
+        b.low[i] = cpu.get(at);
+        b.high[i] = cpu.get(at.wrapping_add(8));
+        i = i.wrapping_add(1);
+    }
+    b
+}
+fn undo(cpu: Cpu, b: &Before) {
+    cpu.set(X87_STATUS, b.status);
+    cpu.set(X87_TAGS, b.tags);
+    let mut i = 0usize;
+    while i < 8 {
+        let at = X87.wrapping_add((i as u64) << 4);
+        cpu.set(at, b.low[i]);
+        cpu.set(at.wrapping_add(8), b.high[i]);
+        i = i.wrapping_add(1);
+    }
+}
+
+// Memory.
+
+fn arithmetic(mode: u64, op: u64, x: Number, y: Number) -> Exact {
+    match op {
+        0 => add(mode, x, y),
+        1 => multiply(x, y),
+        4 => add(mode, x, opposite(y)),
+        5 => add(mode, y, opposite(x)),
+        6 => divide(x, y),
+        _ => divide(y, x),
+    }
+}
+fn compute(cpu: Cpu, to: u64, op: u64, y: Number) {
+    let x = value(cpu, to);
+    let c = control(cpu);
+    let r = if is_number(x) && is_number(y) { round(c, denormals(x, y), arithmetic(c.mode, op, x, y)) } else { propagate(x, y) };
+    put(cpu, to, report(cpu, r));
+}
+fn integer(x: u64, size: u64) -> Number { let v = signed(x, size); if negative(v) { of_integer(1, minus(v)) } else { of_integer(0, v) } }
+/// The operand in memory of D8, DA, DC and DE.
+fn operand(cpu: Cpu, insn: &Insn) -> Result<Number, Stop> {
+    Ok(match insn.opcode {
+        0xD8 => of_float(read(cpu, insn.address, 2)?, 23, 32),
+        0xDA => integer(read(cpu, insn.address, 2)?, 2),
+        0xDC => of_float(read(cpu, insn.address, 3)?, 52, 64),
+        _ => integer(read(cpu, insn.address, 1)?, 1),
+    })
+}
+fn ten_bytes(cpu: Cpu, at: u64) -> Result<Bits80, Stop> {
+    check(cpu, at, 10, READ)?;
+    Ok(Bits80 { high: peek(at.wrapping_add(8), 1), low: peek(at, 3) })
+}
+/// Whether an exception of `which` was raised that isn't masked.
+fn stopped(cpu: Cpu, which: u64) -> bool { status(cpu) & !cpu.get(X87_CONTROL) & which != 0 }
+/// Writes a converted number, unless converting it stopped the instruction.
+fn store(cpu: Cpu, at: u64, size: u64, x: u64) -> Result<(), Stop> {
+    if stopped(cpu, STORES) { return Ok(()); }
+    crate::memory::write(cpu, at, size, x)
+}
+fn store_ten(cpu: Cpu, at: u64, x: Bits80) -> Result<(), Stop> {
+    if stopped(cpu, STORES) { return Ok(()); }
+    check(cpu, at, 10, WRITE)?;
+    poke(at, 3, x.low);
+    poke(at.wrapping_add(8), 1, x.high);
+    Ok(())
+}
+fn store_float(cpu: Cpu, at: u64, double: bool) -> Result<(), Stop> {
+    let x = value(cpu, 0);
+    let (fraction, width, least, most) = if double { (52u64, 64u64, minus(1022), 1023u64) } else { (23, 32, minus(126), 127) };
+    let sign = x.sign << (width.wrapping_sub(1) as u32);
+    let infinity = most.wrapping_mul(2).wrapping_add(1) << (fraction as u32);
+    let quiet = 1u64 << (fraction.wrapping_sub(1) as u32);
+    let bits = match x.kind {
+        Kind::Zero => sign,
+        Kind::Infinite => sign | infinity,
+        Kind::Nan => {
+            if x.mant & 0x4000000000000000 == 0 { raise(cpu, INVALID); }
+            sign | infinity | quiet | ((x.mant & 0x7FFFFFFFFFFFFFFF) >> (63u64.wrapping_sub(fraction) as u32))
+        }
+        Kind::Unsupported => { raise(cpu, INVALID); (1u64 << (width.wrapping_sub(1) as u32)) | infinity | quiet }
+        Kind::Finite => {
+            let c = control(cpu);
+            let r = fit(Format { bits: fraction.wrapping_add(1), least: least, most: most }, c.mode, c.masked, x.sign, x.exp.wrapping_sub(63), x.mant as u128, false);
+            raise(cpu, r.raised | if r.up { C1 } else { 0 });
+            let leading = 1u64 << (fraction as u32);
+            sign | if r.endless { infinity } else if r.mant & leading == 0 { r.mant } else { (r.exp.wrapping_add(most) << (fraction as u32)) | (r.mant & leading.wrapping_sub(1)) }
+        }
+    };
+    store(cpu, at, if double { 3 } else { 2 }, bits)
+}
+/// The top as a whole number below `limit`, or none.
+fn to_whole(cpu: Cpu, mode: u64, limit: u128, below: bool) -> Option<(u64, u64)> {
+    let x = value(cpu, 0);
+    if !is_number(x) || x.kind == Kind::Infinite || (x.kind == Kind::Finite && less(63, x.exp)) { raise(cpu, INVALID); return None; }
+    let (v, lost, up) = whole(mode, x);
+    if v >= limit.wrapping_add((below && x.sign == 1) as u128) { raise(cpu, INVALID); return None; }
+    raise(cpu, if lost { INEXACT } else { 0 } | if up { C1 } else { 0 });
+    Some((x.sign, v as u64))
+}
+fn store_integer(cpu: Cpu, at: u64, size: u64, mode: u64) -> Result<(), Stop> {
+    let x = match to_whole(cpu, mode, 1u128 << (bits(size).wrapping_sub(1) as u32), true) {
+        Some((sign, v)) => if sign == 1 { minus(v) } else { v },
+        None => top(size),
+    };
+    store(cpu, at, size, x)
+}
+fn store_decimal(cpu: Cpu, at: u64) -> Result<(), Stop> {
+    let x = match to_whole(cpu, control(cpu).mode, 1000000000000000000, false) {
+        Some((sign, v)) => {
+            let (mut left, mut low, mut high, mut i) = (v, 0u64, sign << 15, 0u64);
+            while i < 18 {
+                let digit = left % 10;
+                left /= 10;
+                if i < 16 { low |= digit << ((i << 2) as u32); } else { high |= digit << ((i.wrapping_sub(16) << 2) as u32); }
+                i = i.wrapping_add(1);
+            }
+            Bits80 { high: high, low: low }
+        }
+        None => INDEFINITE,
+    };
+    store_ten(cpu, at, x)
+}
+fn load_decimal(x: Bits80) -> Number {
+    let (mut v, mut i) = (0u64, 18u64);
+    while i > 0 {
+        i = i.wrapping_sub(1);
+        let digit = if i < 16 { x.low >> ((i << 2) as u32) } else { x.high >> ((i.wrapping_sub(16) << 2) as u32) } & 15;
+        v = v.wrapping_mul(10).wrapping_add(digit);
+    }
+    of_integer((x.high >> 15) & 1, v)
+}
+
+// Instructions.
+
+/// What a comparison found, to report even if it is stopped: 0 for less, 1 for equal, 2 for greater, 3 for
+/// unordered.
+fn compare(cpu: Cpu, x: Number, y: Number, strict: bool) -> u64 {
+    if is_number(x) && is_number(y) { raise(cpu, denormals(x, y)); return order(x, y); }
+    let rejected = |n: Number| n.kind == Kind::Unsupported || (n.kind == Kind::Nan && (strict || n.mant & 0x4000000000000000 == 0));
+    if rejected(x) || rejected(y) { raise(cpu, INVALID); }
+    3
+}
+/// How an instruction ends: which exceptions stop it, and what a comparison reports.
+struct Ending { stops: u64, found: Option<u64>, flags: bool }
+fn ends(stops: u64) -> Result<Ending, Stop> { Ok(Ending { stops: stops, found: None, flags: false }) }
+fn compared(found: u64, flags: bool) -> Result<Ending, Stop> { Ok(Ending { stops: OPERANDS, found: Some(found), flags: flags }) }
+
+fn constant(cpu: Cpu, i: u64) {
+    let e = match i {
+        0 => finite(0, 1, 0, false),
+        1 => finite(0, LOG2_10, minus(126), true),
+        2 => finite(0, LOG2_E, minus(126), true),
+        3 => finite(0, PI, minus(126), true),
+        4 => finite(0, LOG10_2, minus(126), true),
+        5 => finite(0, LN2, minus(126), true),
+        _ => finite(0, 0, 0, false),
+    };
+    let r = round(widest(cpu), 0, e);
+    push(cpu, if full(cpu) { INDEFINITE } else { r.value });
+}
+fn loaded(cpu: Cpu, x: Number) {
+    let full = full(cpu);
+    push(cpu, one(cpu, if full { NOTHING } else { x }, exactly));
+}
+fn exponent(x: Number) -> Exact {
+    if x.kind == Kind::Zero { return special(What::ByZero, 1); }
+    if x.kind == Kind::Infinite { return special(What::Infinite, 0); }
+    exactly(if negative(x.exp) { of_integer(1, minus(x.exp)) } else { of_integer(0, x.exp) })
+}
+fn significand(x: Number) -> Exact { let mut y = x; y.exp = 0; exactly(y) }
+fn unit_if_finite(x: Number) -> Exact { if x.kind == Kind::Infinite { special(What::Wrong, 0) } else { finite(0, 1, 0, false) } }
+fn sine_of(x: Number) -> Exact { if x.kind == Kind::Infinite { special(What::Wrong, 0) } else if x.kind == Kind::Zero { exactly(x) } else { sine(x, 0) } }
+fn cosine_of(x: Number) -> Exact { if x.kind == Kind::Infinite { special(What::Wrong, 0) } else if x.kind == Kind::Zero { finite(0, 1, 0, false) } else { sine(x, 1) } }
+fn tangent_of(x: Number) -> Exact { if x.kind == Kind::Infinite { special(What::Wrong, 0) } else if x.kind == Kind::Zero { exactly(x) } else { tangent(x) } }
+/// A function of an angle, or of nothing if it is no number.
+fn wave(cpu: Cpu, x: Number, f: fn(Number) -> Exact) -> Bits80 {
+    if x.kind != Kind::Finite { return one(cpu, x, f); }
+    approximate(cpu, x, x, f(x))
+}
+
+/// The remainder of a division, or a part of the way to it.
+fn remainder(cpu: Cpu, nearest: bool, x: Number, y: Number) -> Exact {
+    let codes = |q: u64| set_status(cpu, C0 | C1 | C3, (if q & 4 != 0 { C0 } else { 0 }) | (if q & 2 != 0 { C3 } else { 0 }) | if q & 1 != 0 { C1 } else { 0 });
+    if x.kind == Kind::Infinite || y.kind == Kind::Zero { return special(What::Wrong, 0); }
+    if y.kind == Kind::Infinite || x.kind == Kind::Zero { codes(0); return exactly(x); }
+    let gap = x.exp.wrapping_sub(y.exp);
+    let v = y.mant as u128;
+    let unit = y.exp.wrapping_sub(63);
+    if negative(gap) {
+        // Only the nearest whole number can be one, if the divisor is less than twice the dividend.
+        let up = nearest && gap == minus(1) && x.mant > y.mant;
+        codes(up as u64);
+        return if up { finite(x.sign ^ 1, (v << 1).wrapping_sub(x.mant as u128), unit.wrapping_sub(1), false) } else { exactly(x) };
+    }
+    let steps = if gap < 64 { gap } else { 32u64.wrapping_add(gap & 31) };
+    let (mut rest, mut q, mut i) = (x.mant as u128, 0u64, 0u64);
+    loop {
+        q <<= 1;
+        if rest >= v { rest = rest.wrapping_sub(v); q |= 1; }
+        if i == steps { break; }
+        rest <<= 1;
+        i = i.wrapping_add(1);
+    }
+    if gap >= 64 {
+        codes(0);
+        raise(cpu, C2);
+        return finite(x.sign, rest, unit.wrapping_add(gap.wrapping_sub(steps)), false);
+    }
+    let up = nearest && (rest << 1 > v || (rest << 1 == v && q & 1 == 1));
+    codes(if up { q.wrapping_add(1) } else { q });
+    if up { finite(x.sign ^ 1, v.wrapping_sub(rest), unit, false) } else { finite(x.sign, rest, unit, false) }
+}
+fn scale(x: Number, y: Number) -> Exact {
+    if y.kind == Kind::Infinite {
+        return if y.sign == 1 { let mut far = y; far.sign = 0; divide(x, far) } else { multiply(x, y) };
+    }
+    let mut e = exactly(x);
+    if y.kind == Kind::Zero || negative(y.exp) { return e; }
+    let by = if y.exp > 16 { 0x20000 } else { y.mant >> (63u64.wrapping_sub(y.exp) as u32) };
+    e.exp = if y.sign == 1 { e.exp.wrapping_sub(by) } else { e.exp.wrapping_add(by) };
+    e
+}
+/// Joins the top register's number with the one below it: 0 and 1 for the remainders, 2 to scale.
+fn adjust(cpu: Cpu, same: Kind, what: u64) {
+    let y = value(cpu, 1);
+    let x = value(cpu, 0);
+    let mut c = widest(cpu);
+    // A second operand that changes nothing doesn't make a tiny number underflow.
+    if y.kind == same { c.masked |= UNDERFLOW; }
+    let r = if is_number(x) && is_number(y) {
+        let e = if what == 2 { scale(x, y) } else { remainder(cpu, what == 1, x, y) };
+        round(c, denormals(x, y), e)
+    } else { propagate(x, y) };
+    put(cpu, 0, report(cpu, r));
+}
+fn two(cpu: Cpu, f: fn(Number, Number) -> Exact) {
+    let (x, y) = (value(cpu, 0), value(cpu, 1));
+    let v = if is_number(x) && is_number(y) { approximate(cpu, x, y, f(x, y)) } else { report(cpu, propagate(x, y)) };
+    put(cpu, 1, v);
+    pop(cpu);
+}
+fn power_at_infinity(x: Number) -> Exact { if x.sign == 1 { finite(1, 1, 0, false) } else { special(What::Infinite, 0) } }
+fn is_beyond(x: Number) -> bool { x.kind == Kind::Finite && !negative(x.exp) && (x.exp != 0 || x.mant != NEGATIVE) }
+
+/// D9 E0 to D9 FF.
+fn function(cpu: Cpu, modrm: u64) -> Result<Ending, Stop> {
+    match modrm {
+        0xE0 => { let x = take(cpu, 0); let fault = !holds(cpu, 0); put(cpu, 0, if fault { x } else { Bits80 { high: x.high ^ 0x8000, low: x.low } }); }
+        0xE1 => { let x = take(cpu, 0); let fault = !holds(cpu, 0); put(cpu, 0, if fault { x } else { Bits80 { high: x.high & 0x7FFF, low: x.low } }); }
+        0xE4 => { let x = value(cpu, 0); let found = compare(cpu, x, of_integer(0, 0), true); return compared(found, false); }
+        0xE5 => {
+            let x = raw(cpu, 0);
+            let n = unpack(x);
+            let codes = if !holds(cpu, 0) { C3 | C0 } else {
+                match n.kind { Kind::Unsupported => 0, Kind::Nan => C0, Kind::Infinite => C2 | C0, Kind::Zero => C3, Kind::Finite => if n.denormal { C3 | C2 } else { C2 } }
+            };
+            set_status(cpu, CODES | C1, codes | if x.high >> 15 != 0 { C1 } else { 0 });
+            return ends(0);
+        }
+        0xE8..=0xEE => constant(cpu, modrm & 7),
+        0xF0 => {
+            let x = value(cpu, 0);
+            let v = if x.kind == Kind::Infinite { one(cpu, x, power_at_infinity) }
+                else if is_beyond(x) { raise(cpu, INEXACT); one(cpu, x, exactly) }
+                else if x.kind == Kind::Finite { approximate(cpu, x, x, power(x)) }
+                else { one(cpu, x, exactly) };
+            put(cpu, 0, v);
+        }
+        0xF1 => two(cpu, of_logarithm),
+        0xF2 | 0xFB | 0xFE | 0xFF => {
+            let pushes = modrm == 0xF2 || modrm == 0xFB;
+            let over = pushes && full(cpu);
+            let x = value(cpu, 0);
+            let x = if over { NOTHING } else { x };
+            if x.kind == Kind::Finite && less(62, x.exp) { raise(cpu, C2); return ends(OPERANDS); }
+            match modrm {
+                0xF2 => { put(cpu, 0, wave(cpu, x, tangent_of)); let v = one(cpu, x, unit_if_finite); push(cpu, v); }
+                0xFB => { put(cpu, 0, wave(cpu, x, sine_of)); let v = wave(cpu, x, cosine_of); push(cpu, v); }
+                0xFE => put(cpu, 0, wave(cpu, x, sine_of)),
+                _ => put(cpu, 0, wave(cpu, x, cosine_of)),
+            }
+        }
+        0xF3 => two(cpu, angle),
+        0xF4 => {
+            let over = full(cpu);
+            let x = value(cpu, 0);
+            let x = if over { NOTHING } else { x };
+            put(cpu, 0, one(cpu, x, exponent));
+            let v = one(cpu, x, significand);
+            push(cpu, v);
+        }
+        0xF5 => adjust(cpu, Kind::Infinite, 1),
+        0xF8 => adjust(cpu, Kind::Infinite, 0),
+        0xF6 => turn(cpu, 7),
+        0xF7 => turn(cpu, 1),
+        0xF9 => {
+            let x = value(cpu, 0);
+            let unfit = x.kind == Kind::Infinite || (x.kind == Kind::Finite && x.sign == 1 && !negative(x.exp));
+            if !unfit { two(cpu, of_logarithm_near_one); } else {
+                let y = value(cpu, 1);
+                let e = if x.kind == Kind::Infinite { if x.sign == 1 { special(What::Wrong, 0) } else { multiply(y, x) } }
+                    else if y.kind == Kind::Finite { raise(cpu, INEXACT); exactly(x) } else { multiply(y, x) };
+                let r = if is_number(y) { round(widest(cpu), denormals(x, y), e) } else { propagate(x, y) };
+                put(cpu, 1, report(cpu, r));
+                pop(cpu);
+            }
+        }
+        0xFA => { let x = value(cpu, 0); let c = control(cpu); let r = if is_number(x) { round(c, denormals(x, x), root(x)) } else { propagate(x, x) }; put(cpu, 0, report(cpu, r)); }
+        0xFC => {
+            let x = value(cpu, 0);
+            if x.kind == Kind::Finite && less(x.exp, 63) {
+                let (v, lost, up) = whole(control(cpu).mode, x);
+                raise(cpu, if lost { INEXACT } else { 0 } | if up { C1 } else { 0 });
+                let r = round(widest(cpu), denormals(x, x), finite(x.sign, v, 0, false));
+                put(cpu, 0, report(cpu, r));
+            } else { put(cpu, 0, one(cpu, x, exactly)); }
+        }
+        0xFD => adjust(cpu, Kind::Zero, 2),
+        _ => return Err(ILLEGAL),
+    }
+    ends(OPERANDS)
+}
+
+/// A conditional move takes its condition from the flags: below, equal, below or equal, and unordered.
+fn moves(cpu: Cpu, which: u64) -> bool {
+    let f = cpu.flags();
+    match which & 3 { 0 => f & CF != 0, 1 => f & ZF != 0, 2 => f & (CF | ZF) != 0, _ => f & PF != 0 }
+}
+
+/// What an instruction on numbers does.
+fn numeric(cpu: Cpu, insn: &Insn) -> Result<Ending, Stop> {
+    let (op, m) = (insn.opcode, insn.modrm);
+    let (digit, i) = ((m >> 3) & 7, m & 7);
+    if !insn.direct {
+        let at = insn.address;
+        if op & 1 == 0 {
+            let y = operand(cpu, insn)?;
+            if digit == 2 || digit == 3 {
+                let found = compare(cpu, value(cpu, 0), y, true);
+                if digit == 3 { pop(cpu); }
+                return compared(found, false);
+            }
+            compute(cpu, 0, digit, y);
+            return ends(OPERANDS);
+        }
+        match (op, digit) {
+            (0xD9, 0) => { let x = read(cpu, at, 2)?; loaded(cpu, of_float(x, 23, 32)); return ends(INVALID); }
+            (0xDD, 0) => { let x = read(cpu, at, 3)?; loaded(cpu, of_float(x, 52, 64)); return ends(INVALID); }
+            (0xDB, 0) => { let x = read(cpu, at, 2)?; loaded(cpu, integer(x, 2)); return ends(INVALID); }
+            (0xDF, 0) => { let x = read(cpu, at, 1)?; loaded(cpu, integer(x, 1)); return ends(INVALID); }
+            (0xDF, 5) => { let x = read(cpu, at, 3)?; loaded(cpu, integer(x, 3)); return ends(INVALID); }
+            (0xDF, 4) => { let x = ten_bytes(cpu, at)?; loaded(cpu, load_decimal(x)); return ends(INVALID); }
+            (0xDB, 5) => { let x = ten_bytes(cpu, at)?; let full = full(cpu); push(cpu, if full { INDEFINITE } else { x }); return ends(INVALID); }
+            (0xD9, 2) | (0xD9, 3) => store_float(cpu, at, false)?,
+            (0xDD, 2) | (0xDD, 3) => store_float(cpu, at, true)?,
+            (0xDB, 2) | (0xDB, 3) => store_integer(cpu, at, 2, control(cpu).mode)?,
+            (0xDF, 2) | (0xDF, 3) => store_integer(cpu, at, 1, control(cpu).mode)?,
+            (0xDF, 7) => store_integer(cpu, at, 3, control(cpu).mode)?,
+            (0xDB, 1) => store_integer(cpu, at, 2, 3)?,
+            (0xDD, 1) => store_integer(cpu, at, 3, 3)?,
+            (0xDF, 1) => store_integer(cpu, at, 1, 3)?,
+            (0xDF, 6) => store_decimal(cpu, at)?,
+            (0xDB, 7) => { let x = take(cpu, 0); store_ten(cpu, at, x)?; }
+            _ => return Err(ILLEGAL),
+        }
+        if digit != 2 { pop(cpu); }
+        return ends(STORES);
+    }
+    match (op, digit) {
+        (0xD8, 2) | (0xD8, 3) | (0xDC, 2) | (0xDC, 3) | (0xDE, 2) => {
+            let x = value(cpu, 0);
+            let found = compare(cpu, x, value(cpu, i), true);
+            if digit == 3 || op == 0xDE { pop(cpu); }
+            return compared(found, false);
+        }
+        (0xD8, _) => { let y = value(cpu, i); compute(cpu, 0, digit, y); }
+        (0xDE, 3) | (0xDA, 5) => {
+            if m != if op == 0xDE { 0xD9 } else { 0xE9 } { return Err(ILLEGAL); }
+            let x = value(cpu, 0);
+            let found = compare(cpu, x, value(cpu, 1), op == 0xDE);
+            pop(cpu);
+            pop(cpu);
+            return compared(found, false);
+        }
+        (0xDC, _) | (0xDE, _) => {
+            // Here the two that subtract and the two that divide have changed places.
+            let y = value(cpu, 0);
+            compute(cpu, i, if digit >= 4 { digit ^ 1 } else { digit }, y);
+            if op == 0xDE { pop(cpu); }
+        }
+        (0xD9, 0) => { let full = full(cpu); let x = take(cpu, i); push(cpu, if full { INDEFINITE } else { x }); return ends(INVALID); }
+        (0xD9, 1) | (0xDD, 1) | (0xDF, 1) => { let x = take(cpu, 0); let y = take(cpu, i); put(cpu, 0, y); put(cpu, i, x); }
+        (0xD9, 2) => if m != 0xD0 { return Err(ILLEGAL); },
+        (0xD9, 3) => { if holds(cpu, 0) { let x = raw(cpu, 0); put(cpu, i, x); } pop(cpu); return ends(STORES); }
+        (0xD9, _) => return function(cpu, m),
+        (0xDA, 0..=3) | (0xDB, 0..=3) => {
+            let (x, y) = (take(cpu, 0), take(cpu, i));
+            if !holds(cpu, 0) || !holds(cpu, i) { put(cpu, 0, INDEFINITE); } else { put(cpu, 0, if moves(cpu, digit) != (op == 0xDB) { y } else { x }); }
+        }
+        (0xDB, 5) | (0xDB, 6) | (0xDF, 5) | (0xDF, 6) => {
+            cpu.set_flags(OF | SF | AF, 0);
+            let x = value(cpu, 0);
+            let found = compare(cpu, x, value(cpu, i), digit == 6);
+            if op == 0xDF { pop(cpu); }
+            return compared(found, true);
+        }
+        (0xDD, 0) | (0xDF, 0) => { free(cpu, i); if op == 0xDF { pop(cpu); } }
+        (0xDD, 2) | (0xDD, 3) | (0xDF, 2) | (0xDF, 3) => { let x = take(cpu, 0); put(cpu, i, x); if digit == 3 || op == 0xDF { pop(cpu); } return ends(STORES); }
+        (0xDD, 4) | (0xDD, 5) => {
+            let x = value(cpu, 0);
+            let found = compare(cpu, x, value(cpu, i), false);
+            if digit == 5 { pop(cpu); }
+            return compared(found, false);
+        }
+        _ => return Err(ILLEGAL),
+    }
+    ends(OPERANDS)
+}
+
+/// An instruction on numbers, with what they all share.
+fn run(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let first = before(cpu);
+    let (op, m) = (insn.opcode, insn.modrm);
+    // C1 is cleared but by FNOP, the conditional moves, FCOMI and its relatives.
+    let moves = insn.direct && ((op == 0xD9 && m == 0xD0) || ((op == 0xDA || op == 0xDB) && m < 0xE0)
+        || ((op == 0xDB || op == 0xDF) && m >= 0xE8));
+    // It sees only the exceptions that it raises itself.
+    set_status(cpu, 0x3F | if moves { 0 } else { C1 }, 0);
+    if insn.direct && op == 0xD9 && (m == 0xF2 || m == 0xF5 || m == 0xF8 || m == 0xFB || m >= 0xFE) { set_status(cpu, C2, 0); }
+    let start = before(cpu);
+    let flags = cpu.flags();
+    let end = match numeric(cpu, insn) { Ok(end) => end, Err(stop) => { undo(cpu, &first); cpu.set(FLAGS, flags); return Err(stop); } };
+    if stopped(cpu, end.stops) {
+        let after = status(cpu);
+        undo(cpu, &start);
+        raise(cpu, after & end.stops);
+        if stopped(cpu, INVALID) { set_status(cpu, STACK_FAULT | C1, after); }
+    }
+    if let Some(found) = end.found {
+        let (equal, unordered, below) = (found == 1 || found == 3, found == 3, found == 0 || found == 3);
+        if end.flags {
+            cpu.set_flags(ZF | PF | CF, (if equal { ZF } else { 0 }) | (if unordered { PF } else { 0 }) | if below { CF } else { 0 });
+        } else {
+            set_status(cpu, CODES, (if equal { C3 } else { 0 }) | (if unordered { C2 } else { 0 }) | if below { C0 } else { 0 });
+        }
+    }
+    raise(cpu, first.status & 0x3F);
+    cpu.set(X87_IP, cpu.get(RIP));
+    cpu.set(X87_OPCODE, ((op & 7) << 8) | m);
+    if !insn.direct { cpu.set(X87_DATA, insn.address.wrapping_sub(insn.segment)); }
+    Ok(())
+}
+
+/// Two bits for each register, as the environment has them.
+fn tag_word(cpu: Cpu) -> u64 {
+    let (mut word, mut r) = (0u64, 0u64);
+    while r < 8 {
+        let at = X87.wrapping_add(r << 4);
+        let (low, high) = (cpu.get(at), cpu.get(at.wrapping_add(8)) & 0x7FFF);
+        let tag = if (cpu.get(X87_TAGS) >> (r as u32)) & 1 == 0 { 3u64 } else if low == 0 && high == 0 { 1 }
+            else if low >> 63 == 1 && high != 0 && high != 0x7FFF { 0 } else { 2 };
+        word |= tag << ((r << 1) as u32);
+        r = r.wrapping_add(1);
+    }
+    word
+}
+/// FNSTENV and FNSAVE.
+fn save(cpu: Cpu, at: u64, small: bool, registers: bool) -> Result<(), Stop> {
+    let unit = if small { 1u64 } else { 2 };
+    let size = 7u64 << (unit as u32);
+    check(cpu, at, if registers { size.wrapping_add(80) } else { size }, WRITE)?;
+    let half = if small { 0 } else { 0xFFFF0000 };
+    let put = |i: u64, v: u64| poke(at.wrapping_add(i << (unit as u32)), unit, v);
+    put(0, cpu.get(X87_CONTROL) | half);
+    put(1, status_word(cpu) | half);
+    put(2, tag_word(cpu) | half);
+    put(3, cpu.get(X87_IP));
+    put(4, if small { 0 } else { cpu.get(X87_OPCODE) << 16 });
+    put(5, cpu.get(X87_DATA));
+    put(6, half);
+    if !registers { return Ok(()); }
+    let mut i = 0u64;
+    while i < 8 {
+        let x = raw(cpu, i);
+        let to = at.wrapping_add(size).wrapping_add(i.wrapping_mul(10));
+        poke(to, 3, x.low);
+        poke(to.wrapping_add(8), 1, x.high);
+        i = i.wrapping_add(1);
+    }
+    Ok(())
+}
+/// FLDENV and FRSTOR.
+fn restore(cpu: Cpu, at: u64, small: bool, registers: bool) -> Result<(), Stop> {
+    let unit = if small { 1u64 } else { 2 };
+    let size = 7u64 << (unit as u32);
+    check(cpu, at, if registers { size.wrapping_add(80) } else { size }, READ)?;
+    let get = |i: u64, n: u64| peek(at.wrapping_add(i << (unit as u32)), n);
+    cpu.set(X87_CONTROL, (get(0, 1) & 0x1F3F) | 0x40);
+    cpu.set(X87_STATUS, get(1, 1) & 0x7F7F);
+    let word = get(2, 1);
+    let (mut tags, mut i) = (0u64, 0u64);
+    while i < 8 {
+        if (word >> ((i << 1) as u32)) & 3 != 3 { tags |= 1u64 << (i as u32); }
+        i = i.wrapping_add(1);
+    }
+    cpu.set(X87_TAGS, tags);
+    cpu.set(X87_IP, get(3, unit));
+    cpu.set(X87_DATA, get(5, unit));
+    cpu.set(X87_OPCODE, if small { 0 } else { (get(4, 2) >> 16) & 0x7FF });
+    if !registers { return Ok(()); }
+    i = 0;
+    while i < 8 {
+        let from = at.wrapping_add(size).wrapping_add(i.wrapping_mul(10));
+        let to = X87.wrapping_add(physical(cpu, i) << 4);
+        cpu.set(to, peek(from, 3));
+        cpu.set(to.wrapping_add(8), peek(from.wrapping_add(8), 1));
+        i = i.wrapping_add(1);
+    }
+    Ok(())
+}
+fn reset(cpu: Cpu) {
+    cpu.set(X87_CONTROL, 0x37F);
+    cpu.set(X87_STATUS, 0);
+    cpu.set(X87_TAGS, 0);
+    cpu.set(X87_IP, 0);
+    cpu.set(X87_DATA, 0);
+    cpu.set(X87_OPCODE, 0);
+}
+
+/// Runs an instruction of x87.
+pub fn execute(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let (op, m, at) = (insn.opcode, insn.modrm, insn.address);
+    let digit = (m >> 3) & 7;
+    let small = insn.size == 1;
+    if op == 0x9B { return if pending(cpu) { Err(X87_ERROR) } else { Ok(()) }; }
+    if !insn.direct {
+        // What doesn't wait for exceptions that are pending.
+        match (op, digit) {
+            (0xD9, 7) => return crate::memory::write(cpu, at, 1, cpu.get(X87_CONTROL)),
+            (0xDD, 7) => return crate::memory::write(cpu, at, 1, status_word(cpu)),
+            (0xD9, 6) => { save(cpu, at, small, false)?; cpu.set(X87_CONTROL, cpu.get(X87_CONTROL) | 0x3F); return Ok(()); }
+            (0xDD, 6) => { save(cpu, at, small, true)?; reset(cpu); return Ok(()); }
+            _ => {}
+        }
+        if pending(cpu) { return Err(X87_ERROR); }
+        match (op, digit) {
+            (0xD9, 5) => { let x = read(cpu, at, 1)?; cpu.set(X87_CONTROL, (x & 0x1F3F) | 0x40); return Ok(()); }
+            (0xD9, 4) => return restore(cpu, at, small, false),
+            (0xDD, 4) => return restore(cpu, at, small, true),
+            _ => {}
+        }
+    } else {
+        match (op, m) {
+            (0xDB, 0xE0) | (0xDB, 0xE1) | (0xDB, 0xE4) => return Ok(()),
+            (0xDB, 0xE2) => { set_status(cpu, 0x7F, 0); return Ok(()); }
+            (0xDB, 0xE3) => { reset(cpu); return Ok(()); }
+            (0xDF, 0xE0) => { cpu.set_part(0, 1, false, status_word(cpu)); return Ok(()); }
+            _ => {}
+        }
+        if pending(cpu) { return Err(X87_ERROR); }
+    }
+    run(cpu, insn)
+}

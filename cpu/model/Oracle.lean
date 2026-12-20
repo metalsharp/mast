@@ -6,7 +6,8 @@ import X86.Machine.Request
 import X86.Chip.Standing
 
 /-! Runs single instructions in the model. A line of the input has, in hexadecimal: the bytes, the sixteen
-registers, RFLAGS, MXCSR, the sixteen vector registers and 64 bytes of memory. The answer has why it stopped,
+registers, RFLAGS, MXCSR, the sixteen vector registers, 64 bytes of memory, and of x87 the control word, the status
+word, a bit for each register in use, and the eight registers. The answer has why it stopped,
 RIP, and the same again, with 192 bytes of memory. It comes twice: the undefined results are all zeros in the
 first and all ones in the second, so what differs is undefined. -/
 
@@ -36,6 +37,8 @@ def processor (ones : Bool) : CpuModel where
     | .rcp, x :: _ => Bits.ofNat width (estimated false x)
     | .rsqrt, x :: _ => Bits.ofNat width (estimated true x)
     | .looseFunctions, _ => 0
+    -- How far a partial remainder goes is the processor's choice. This is the interpreter's.
+    | .remainderStep, gap :: _ => Bits.ofNat width (gap % 32)
     | _, _ => if ones then Bits.allOnes width else 0
   lacksMsr _ := false
   features f := f ∈ features
@@ -127,12 +130,17 @@ def situation (fields : Array String) : Situation :=
   let data := Segment.flatData (.ofBits 0x2B#16) ring3
   let given := (parseBytes fields[35]!).map UInt8.ofNat
   let zeros := List.replicate 64 (0 : UInt8)
+  let x87 : X87 :=
+    { X87.initial with
+      reg := Table.ofFn fun r => Bits.ofNat 80 (number (39 + r.toNat))
+      inUse := Table.ofFn fun r => (number 38).testBit r.toNat
+      control := X87Control.ofBits (Bits.ofNat 16 (number 36)), status := X87Status.ofBits (Bits.ofNat 16 (number 37)) }
   let user : UserRegs :=
     { gpr := gpr, rip := Bits.ofNat 64 codeAt, flags := .ofBits (Bits.ofNat 64 (number 17))
       systemFlags := .ofBits (Bits.ofNat 64 (number 17))
       cs := .flatCode64 (.ofBits 0x33#16) ring3, ss := data, ds := data, es := data
       fs := { data with base := Bits.ofNat 64 0x40 }, gs := { data with base := Bits.ofNat 64 0x20 }
-      vec := vec, mask := .const 0#64, x87 := .initial, mxcsr := .ofBits (Bits.ofNat 32 (number 18))
+      vec := vec, mask := .const 0#64, x87 := x87, mxcsr := .ofBits (Bits.ofNat 32 (number 18))
       tiles := .initial, pkru := 0#32, ssp := 0#64 }
   ⟨⟨user, system, .initial⟩, ⟨(zeros ++ given ++ zeros).toArray⟩⟩
 
@@ -147,8 +155,10 @@ def shown (x : Ending × Situation) : String :=
     ++ [hexDigits r.rflags.toNat 16, hexDigits r.mxcsr.toBits.toNat 8]
     ++ (List.range 16).map (fun i => hexDigits ((r.vec.get (Bits.ofNat 5 i)).toNat % 2 ^ 128) 32)
     ++ [String.join (x.2.memory.bytes.toList.map fun b => hexDigits b.toNat 2)]
+    ++ [hexDigits r.x87.control.toBits.toNat 4, hexDigits r.x87.statusWord.toNat 4, hexDigits r.x87.shortTags.toNat 2]
+    ++ (List.range 8).map (fun i => hexDigits (r.x87.reg.get (Bits.ofNat 3 i)).toNat 20)
 
-instance : Inhabited Situation := ⟨situation (Array.replicate 36 "0")⟩
+instance : Inhabited Situation := ⟨situation (Array.replicate 47 "0")⟩
 
 def answer (line : String) : String :=
   let fields := (line.splitOn " ").toArray

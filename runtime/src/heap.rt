@@ -1,0 +1,187 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The guest's heaps. Blocks are in guest memory, 16 bytes after a header that says how large they are. All else
+//! is the host's, and a header is only believed with the right check in it, so a program that writes past a block
+//! can hurt no memory of the runtime's.
+
+use crate::effects::*;
+use crate::own::{copy, fill, give_back, keep};
+use crate::state::*;
+use crate::vm;
+
+const FLAGS: u64 = 0;
+const NEXT: u64 = 8;
+const COOKIE: u64 = 16;
+/// What is left of the newest piece of memory that blocks are cut from.
+const AT: u64 = 24;
+const END: u64 = 32;
+/// The size of the next piece.
+const GROWTH: u64 = 40;
+/// Every region: a list, its length and room.
+const PIECES: u64 = 48;
+const PIECE_COUNT: u64 = 56;
+const PIECE_ROOM: u64 = 64;
+/// The guest's name for the heap, a page of its own.
+pub const HANDLE: u64 = 72;
+const LIMIT: u64 = 80;
+const USED: u64 = 88;
+/// For each class of size the free blocks: a list, its length and room.
+const CLASSES: u64 = 128;
+const CLASS_COUNT: u64 = 112;
+const RECORD: u64 = CLASSES + 24 * CLASS_COUNT;
+
+pub const ZERO: u64 = 8;
+pub const IN_PLACE: u64 = 0x10;
+const LARGE: u64 = 0x40000;
+
+/// The class for a size, and how large its blocks are: steps of 16 to 1024, then four to each power of two.
+fn class(size: u64) -> (u64, u64) {
+    let size = most(round_up(size, 16), 16);
+    if size <= 1024 { return (size / 16 - 1, size); }
+    let (mut base, mut number) = (1024u64, 64u64);
+    while size > base * 2 { base *= 2; number += 4; }
+    let step = base / 4;
+    let quarter = (size - base + step - 1) / step;
+    (number + quarter - 1, base + quarter * step)
+}
+
+fn check_of(heap: u64, at: u64, size: u64, used: bool) -> u64 {
+    (at ^ peek(heap + COOKIE)).wrapping_mul(0x9E3779B97F4A7C15) ^ size.wrapping_mul(2).wrapping_add(if used { 1 } else { 0 })
+}
+
+/// Adds to a list whose place, length and room are at `list`.
+fn push(list: u64, value: u64) {
+    let (count, room) = (peek(list + 8), peek(list + 16));
+    if count == room {
+        let more = if room == 0 { 32 } else { room * 2 };
+        let new = keep(8 * more);
+        copy(new, peek(list), 8 * count);
+        if room != 0 { give_back(peek(list)); }
+        poke(list, new);
+        poke(list + 16, more);
+    }
+    poke(peek(list) + 8 * count, value);
+    poke(list + 8, count + 1);
+}
+
+/// A new heap. `limit` is the most that it may hold, or 0.
+pub fn create<S: Sys>(s: &S, flags: u64, limit: u64) -> Option<u64> {
+    let Ok((page, _)) = vm::allocate(s, 0, 4096, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0) else { return None; };
+    let heap = keep(RECORD);
+    poke(heap + FLAGS, flags);
+    poke(heap + HANDLE, page);
+    poke(heap + GROWTH, 0x10000);
+    poke(heap + LIMIT, limit);
+    s.random(heap + COOKIE, 8);
+    poke(heap + NEXT, s.p(HEAPS));
+    s.set_p(HEAPS, heap);
+    Some(heap)
+}
+
+/// The heap that the guest's handle stands for.
+pub fn of<S: Sys>(s: &S, handle: u64) -> Option<u64> {
+    let mut heap = s.p(HEAPS);
+    while heap != 0 && peek(heap + HANDLE) != handle { heap = peek(heap + NEXT); }
+    if heap == 0 { None } else { Some(heap) }
+}
+
+/// Memory for a block, or 0.
+pub fn allocate<S: Sys>(s: &S, heap: u64, size: u64, zero: bool) -> u64 {
+    if size > 0x7FFFFFFFFFFF { return 0; }
+    if peek(heap + LIMIT) != 0 && peek(heap + USED) + size > peek(heap + LIMIT) { return 0; }
+    let (number, room) = if size > LARGE { (0, 0) } else { class(size) };
+    let at;
+    if size > LARGE {
+        // Its region is found again by the block's address, which is 16 bytes after its start.
+        let Ok((base, _)) = vm::allocate(s, 0, size + 16, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0) else { return 0; };
+        push(heap + PIECES, base);
+        at = base + 16;
+    } else {
+        let list = heap + CLASSES + 24 * number;
+        let count = peek(list + 8);
+        if count != 0 {
+            at = peek(peek(list) + 8 * (count - 1));
+            poke(list + 8, count - 1);
+            if zero { fill(at, 0, size); }
+        } else {
+            if peek(heap + AT) + room + 16 > peek(heap + END) {
+                let growth = most(peek(heap + GROWTH), room + 16);
+                let Ok((base, whole)) = vm::allocate(s, 0, growth, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0) else { return 0; };
+                push(heap + PIECES, base);
+                poke(heap + AT, base);
+                poke(heap + END, base + whole);
+                if growth < 0x1000000 { poke(heap + GROWTH, growth * 2); }
+            }
+            at = peek(heap + AT) + 16;
+            poke(heap + AT, at + room);
+        }
+    }
+    poke(at - 16, size);
+    poke(at - 8, check_of(heap, at, size, true));
+    poke(heap + USED, peek(heap + USED) + size);
+    at
+}
+
+/// The size of a block of this heap, or nothing if it isn't one.
+pub fn size<S: Sys>(s: &S, heap: u64, at: u64) -> Option<u64> {
+    if at & 15 != 0 || at < 16 { return None; }
+    let Ok(h) = s.span(at - 16, 16, READ) else { return None; };
+    let size = peek(h);
+    if peek(h + 8) == check_of(heap, at, size, true) { Some(size) } else { None }
+}
+
+pub fn free<S: Sys>(s: &S, heap: u64, at: u64) -> bool {
+    let Some(size) = size(s, heap, at) else { return false; };
+    poke(heap + USED, peek(heap + USED) - size);
+    if size > LARGE {
+        let mut i = 0u64;
+        while i < peek(heap + PIECE_COUNT) && peek(peek(heap + PIECES) + 8 * i) != at - 16 { i += 1; }
+        if i < peek(heap + PIECE_COUNT) {
+            let last = peek(heap + PIECE_COUNT) - 1;
+            poke(peek(heap + PIECES) + 8 * i, peek(peek(heap + PIECES) + 8 * last));
+            poke(heap + PIECE_COUNT, last);
+        }
+        return vm::release(s, at - 16, 0, vm::MEM_RELEASE).is_ok();
+    }
+    poke(at - 8, check_of(heap, at, size, false));
+    let (number, _) = class(size);
+    push(heap + CLASSES + 24 * number, at);
+    true
+}
+
+/// A block of another size with the same contents, or 0, which leaves the old one.
+pub fn resize<S: Sys>(s: &S, heap: u64, at: u64, size_now: u64, zero: bool, in_place: bool) -> u64 {
+    let Some(old) = size(s, heap, at) else { return 0; };
+    let room = if old > LARGE { round_up(old + 16, 4096) - 16 } else { class(old).1 };
+    let same_class = size_now <= room && (size_now > LARGE) == (old > LARGE) && (size_now > LARGE || class(size_now).1 == room);
+    if same_class {
+        if zero && size_now > old { fill(at + old, 0, size_now - old); }
+        poke(at - 16, size_now);
+        poke(at - 8, check_of(heap, at, size_now, true));
+        poke(heap + USED, peek(heap + USED) - old + size_now);
+        return at;
+    }
+    if in_place { return 0; }
+    let new = allocate(s, heap, size_now, zero);
+    if new == 0 { return 0; }
+    copy(new, at, least(old, size_now));
+    free(s, heap, at);
+    new
+}
+
+pub fn destroy<S: Sys>(s: &S, heap: u64) {
+    let mut link = s.t(PROCESS) + HEAPS;
+    while peek(link) != heap { link = peek(link) + NEXT; }
+    poke(link, peek(heap + NEXT));
+    let mut i = 0u64;
+    while i < peek(heap + PIECE_COUNT) { let _ = vm::release(s, peek(peek(heap + PIECES) + 8 * i), 0, vm::MEM_RELEASE); i += 1; }
+    if peek(heap + PIECE_ROOM) != 0 { give_back(peek(heap + PIECES)); }
+    let _ = vm::release(s, peek(heap + HANDLE), 0, vm::MEM_RELEASE);
+    let mut k = 0u64;
+    while k < CLASS_COUNT {
+        if peek(heap + CLASSES + 24 * k + 16) != 0 { give_back(peek(heap + CLASSES + 24 * k)); }
+        k += 1;
+    }
+    give_back(heap);
+}

@@ -1,0 +1,333 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The process: what the program finds when it starts, and how it ends.
+
+use crate::effects::*;
+use crate::file;
+use crate::heap;
+use crate::module;
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, copy, keep, keep_wide};
+use crate::registry;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+use crate::vm;
+
+pub const BUILD: u64 = 26200;
+const VARIABLES: [(&[u8], &[u8]); 31] = [
+    (b"ALLUSERSPROFILE", b"C:\\ProgramData"), (b"APPDATA", b"C:\\Users\\User\\AppData\\Roaming"),
+    (b"CommonProgramFiles", b"C:\\Program Files\\Common Files"), (b"CommonProgramFiles(x86)", b"C:\\Program Files (x86)\\Common Files"),
+    (b"CommonProgramW6432", b"C:\\Program Files\\Common Files"), (b"COMPUTERNAME", b"DESKTOP"),
+    (b"ComSpec", b"C:\\Windows\\system32\\cmd.exe"), (b"HOMEDRIVE", b"C:"), (b"HOMEPATH", b"\\Users\\User"),
+    (b"LOCALAPPDATA", b"C:\\Users\\User\\AppData\\Local"), (b"LOGONSERVER", b"\\\\DESKTOP"), (b"OS", b"Windows_NT"),
+    (b"Path", b"C:\\Windows\\system32;C:\\Windows"), (b"PATHEXT", b".COM;.EXE;.BAT;.CMD"), (b"PROCESSOR_ARCHITECTURE", b"AMD64"),
+    (b"PROCESSOR_IDENTIFIER", b"Intel64 Family 6 Model 26 Stepping 5, GenuineIntel"), (b"PROCESSOR_LEVEL", b"6"),
+    (b"PROCESSOR_REVISION", b"1a05"), (b"ProgramData", b"C:\\ProgramData"), (b"ProgramFiles", b"C:\\Program Files"),
+    (b"ProgramFiles(x86)", b"C:\\Program Files (x86)"), (b"ProgramW6432", b"C:\\Program Files"), (b"PUBLIC", b"C:\\Users\\Public"),
+    (b"SystemDrive", b"C:"), (b"SystemRoot", b"C:\\Windows"), (b"TEMP", b"C:\\Users\\User\\AppData\\Local\\Temp"),
+    (b"TMP", b"C:\\Users\\User\\AppData\\Local\\Temp"), (b"USERDOMAIN", b"DESKTOP"), (b"USERNAME", b"User"),
+    (b"USERPROFILE", b"C:\\Users\\User"), (b"windir", b"C:\\Windows"),
+];
+
+/// Zeroed memory on the process's heap, which the guest can see, or 0.
+pub fn guest_keep<S: Sys>(s: &S, size: u64) -> u64 { heap::allocate(s, s.p(HEAP), size, true) }
+
+/// The PEB, its loader data and the parameters, before any image is there.
+pub fn set_up<S: Sys>(s: &S) -> Result<(), u64> {
+    vm::shared(s);
+    let (b, _) = vm::allocate(s, 0, 0x4000, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0)?;
+    s.set_p(PEB, b);
+    let Some(process_heap) = heap::create(s, 2, 0) else { return Err(NO_MEMORY); };
+    s.set_p(HEAP, process_heap);
+    let loader = b + 0x1000;
+    poke32(loader, 0x58);
+    poke8(loader + 4, 1);
+    for list in [0x10u64, 0x20, 0x30].iter() { poke(loader + *list, loader + *list); poke(loader + *list + 8, loader + *list); }
+    poke(b + 0x18, loader);
+    poke(b + 0x30, peek(process_heap + heap::HANDLE));
+    let lock = b + 0x2000;
+    poke32(lock + 8, 0xFFFFFFFF);
+    poke(b + 0x38, lock);
+    poke32(b + 0xB8, s.processors());
+    poke32(b + 0xE8, 1);
+    poke32(b + 0xEC, 16);
+    poke32(b + 0x118, 10);
+    poke32(b + 0x11C, 0);
+    poke16(b + 0x120, BUILD);
+    poke32(b + 0x124, 2);
+    poke32(b + 0x2C0, 1);
+    s.set_p(PARAMETERS, guest_keep(s, 0x440));
+    poke(b + 0x20, s.p(PARAMETERS));
+    s.set_p(INPUT_PAGE, text::OEM);
+    s.set_p(OUTPUT_PAGE, text::OEM);
+    s.set_p(CONSOLE_INPUT_MODE, 0x1F7);
+    s.set_p(CONSOLE_OUTPUT_MODE, 3);
+    s.set_p(CONSOLE_COLOR, 7);
+    s.set_p(START_TICKS, s.ticks());
+    // The process and its thread are objects with the first two handles, which no program gets.
+    let (p, t) = (object::new(object::PROCESS_OBJECT), object::new(object::THREAD_OBJECT));
+    let _ = object::open(s, p);
+    let _ = object::open(s, t);
+    Ok(())
+}
+
+/// A thread's TEB and stack. The processor's state is ready to call with.
+pub fn set_up_thread<S: Sys>(s: &S, reserve: u64, commit: u64, number: u64) -> Result<(), u64> {
+    let (teb, _) = vm::allocate(s, 0, 0x2000, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0)?;
+    let whole = round_up(if reserve == 0 { 0x100000 } else { most(reserve, 0x10000) }, 0x10000);
+    let (low, size) = vm::allocate(s, 0, whole, vm::MEM_RESERVE, 4, 0)?;
+    let first = least(round_up(most(commit, 0x4000), 4096), size - 0x3000);
+    let high = low + size;
+    vm::allocate(s, high - first, first, vm::MEM_COMMIT, 4, 0)?;
+    vm::allocate(s, high - first - 4096, 4096, vm::MEM_COMMIT, 0x104, 0)?;
+    poke(teb + 0x08, high);
+    poke(teb + 0x10, high - first);
+    poke(teb + 0x30, teb);
+    poke(teb + 0x40, s.id() & !3);
+    poke(teb + 0x48, number);
+    poke(teb + 0x60, s.p(PEB));
+    poke32(teb + 0x108, 0x409);
+    poke16(teb + 0x1258 + 2, 522);
+    poke(teb + 0x1260, teb + 0x1268);
+    poke(teb + 0x1478, low);
+    s.set_t(TEB, teb);
+    s.set_t(GS, teb);
+    s.set_t(THREAD_ID, number);
+    s.set_t(STACK_LOW, low);
+    s.set_t(STACK_HIGH, high);
+    s.set_t(RSP, high - 0x40);
+    s.set_t(FLAGS, 0x202);
+    s.set_t(MXCSR, 0x1F80);
+    s.set_t(X87_CONTROL, 0x27F);
+    Ok(())
+}
+
+fn quoted<S: Sys>(b: &mut Buffer<S>, word: Wide) {
+    // Windows programs take their command line apart by the rules on Microsoft's page "Parsing C command-line
+    // arguments": backslashes count twice only before a quote.
+    let mut plain = word.count != 0;
+    let mut i = 0u64;
+    while i < word.count { let c = word.get(i); if c == 32 || c == 9 || c == 34 { plain = false; } i += 1; }
+    if plain { b.wide(word); return; }
+    b.unit(34);
+    let (mut i, mut slashes) = (0u64, 0u64);
+    while i < word.count {
+        let c = word.get(i);
+        if c == 92 { slashes += 1; } else {
+            if c == 34 { let mut k = 0u64; while k <= slashes { b.unit(92); k += 1; } }
+            slashes = 0;
+        }
+        b.unit(c);
+        i += 1;
+    }
+    let mut k = 0u64;
+    while k < slashes { b.unit(92); k += 1; }
+    b.unit(34);
+}
+
+/// Fills the process's parameters. `arguments` are UTF-8 of the host's, `count` pointers.
+pub fn describe<S: Sys>(s: &S, program: Wide, folder: Wide, arguments: u64, count: u64, extra: u64) {
+    let p = s.p(PARAMETERS);
+    poke32(p, 0x440);
+    poke32(p + 4, 0x440);
+    poke32(p + 8, 1);
+    for i in 0..3 {
+        let h = match file::standard(s, i as u64) { Ok(h) => h, Err(_) => 0 };
+        poke(p + 0x20 + 8 * i as u64, h);
+        s.set_p(STANDARD + 8 * i as u64, h);
+    }
+    let place = |at: u64, text: Wide, room: u64| {
+        let to = guest_keep(s, most(2 * text.count + 2, room));
+        copy(to, text.at, 2 * text.count);
+        module::unicode(at, to, text.count);
+        if room != 0 { poke16(at + 2, room); }
+    };
+    set_folder(s, folder);
+    place(p + 0x38, folder, 0x208);
+    place(p + 0x60, program, 0);
+    let mut line = Buffer::new(s);
+    // The program's own name is always in quotes, as Explorer and cmd do with a path.
+    line.unit(34);
+    line.wide(program);
+    line.unit(34);
+    let mut i = 0u64;
+    while i < count {
+        let at = peek(arguments + 8 * i);
+        let mut n = 0u64;
+        while peek8(at + n) != 0 { n += 1; }
+        line.unit(32);
+        let (word, _) = text::widen(s, text::UTF8, at, n);
+        quoted(&mut line, word);
+        i += 1;
+    }
+    place(p + 0x70, line.done(), 0);
+    place(p + 0xB0, program, 0);
+    place(p + 0xC0, ascii(s, b"WinSta0\\Default"), 0);
+    let mut block = Buffer::new(s);
+    for (name, value) in VARIABLES.iter() {
+        // Windows keeps them in the order of their names, and this one is made here.
+        if name.len() == 2 && name[0] == b'O' {
+            block.ascii(b"NUMBER_OF_PROCESSORS=");
+            block.number(s.processors(), true);
+            block.unit(0);
+        }
+        block.ascii(name);
+        block.unit(61);
+        block.ascii(value);
+        block.unit(0);
+    }
+    block.unit(0);
+    let at = guest_keep(s, block.size);
+    copy(at, block.at, block.size);
+    poke(p + 0x80, at);
+    poke(p + 0x3F0, block.size);
+    // What the caller adds: `NAME=value` strings of the host's, up to a null pointer.
+    let mut e = extra;
+    while e != 0 && peek(e) != 0 {
+        let at = peek(e);
+        let mut n = 0u64;
+        while peek8(at + n) != 0 { n += 1; }
+        let (both, _) = text::widen(s, text::UTF8, at, n);
+        let split = both.find(61);
+        if split != 0 && split < both.count { set_variable(s, both.first(split), Some(both.from(split + 1))); }
+        e += 8;
+    }
+}
+
+/// Makes a full path the current folder. It gets a separator at its end.
+pub fn set_folder<S: Sys>(s: &S, folder: Wide) {
+    let mut b = Buffer::new(s);
+    b.wide(folder);
+    if folder.get(folder.count - 1) != 92 { b.unit(92); }
+    let kept = keep_wide(b.done());
+    if s.p(CURRENT_FOLDER) != 0 { crate::own::give_back(s.p(CURRENT_FOLDER)); }
+    s.set_p(CURRENT_FOLDER, kept.at);
+    s.set_p(CURRENT_FOLDER + 8, kept.count);
+    let p = s.p(PARAMETERS);
+    if peek(p + 0x40) != 0 && 2 * kept.count + 2 <= peek16(p + 0x3A) {
+        copy(peek(p + 0x40), kept.at, 2 * kept.count + 2);
+        poke16(p + 0x38, 2 * kept.count);
+    }
+}
+
+pub fn environment<S: Place>(s: &S) -> u64 { peek(s.p(PARAMETERS) + 0x80) }
+
+fn entry<S: Sys>(s: &S, at: u64) -> Wide { match s.wide(at) { Ok(w) => w, Err(_) => Wide { at: 0, count: 0 } } }
+/// Where a name ends in `NAME=value`. The first unit may be `=` itself, as in `=C:=C:\`.
+pub fn name_end(text: Wide) -> u64 { if text.get(0) == 61 { 1 + text.from(1).find(61) } else { text.find(61) } }
+
+/// A variable's value.
+pub fn variable<S: Sys>(s: &S, name: Wide) -> Option<Wide> {
+    let mut at = environment(s);
+    loop {
+        let text = entry(s, at);
+        if text.count == 0 { return None; }
+        let n = name_end(text);
+        if text::same(text.first(n), name) { return Some(text.from(n + 1)); }
+        at += 2 * text.count + 2;
+    }
+}
+
+/// Sets, changes or takes away a variable, in the order of names.
+pub fn set_variable<S: Sys>(s: &S, name: Wide, value: Option<Wide>) -> bool {
+    let mut b = Buffer::new(s);
+    let mut at = environment(s);
+    let mut waiting = match value { Some(_) => true, None => false };
+    let mut found = false;
+    let put = |b: &mut Buffer<S>| {
+        b.wide(name);
+        b.unit(61);
+        match value { Some(v) => b.wide(v), None => {} }
+        b.unit(0);
+    };
+    loop {
+        let text = entry(s, at);
+        if text.count == 0 { break; }
+        let order = text::compare(text.first(name_end(text)), name, true);
+        if order == 3 && waiting { put(&mut b); waiting = false; }
+        if order == 2 {
+            found = true;
+            if waiting { put(&mut b); waiting = false; }
+        } else { b.wide(Wide { at: text.at, count: text.count + 1 }); }
+        at += 2 * text.count + 2;
+    }
+    if waiting { put(&mut b); }
+    b.unit(0);
+    if b.size == 2 { b.unit(0); }
+    let p = s.p(PARAMETERS);
+    let new = guest_keep(s, b.size);
+    if new == 0 { return false; }
+    copy(new, b.at, b.size);
+    let old = peek(p + 0x80);
+    poke(p + 0x80, new);
+    poke(p + 0x3F0, b.size);
+    heap::free(s, s.p(HEAP), old);
+    found || value != None
+}
+
+/// Deletes what is in a folder of the host's.
+fn empty<S: Sys>(s: &S, root: u64) {
+    let dot = keep(8);
+    poke8(dot, 46);
+    let Ok((at, size)) = s.list(root) else { return; };
+    let mut i = 0u64;
+    while i < size {
+        let name = at + i + 1;
+        let mut n = 0u64;
+        while peek8(name + n) != 0 { n += 1; }
+        if !(peek8(name) == 46 && (n == 1 || (n == 2 && peek8(name + 1) == 46))) {
+            if peek8(at + i) == FOLDER {
+                match s.open(root, name, O_READ | O_FOLDER) { Ok(inner) => { empty(s, inner); s.close(inner); } Err(_) => {} }
+                let _ = s.remove(root, name, true);
+            } else { let _ = s.remove(root, name, false); }
+        }
+        i += n + 2;
+    }
+}
+
+/// Ends the process: the DLLs' code for it, then what the process leaves behind.
+pub fn exit<S: Sys>(s: &S, code: u64) -> Answer {
+    if s.p(EXITING) == 0 {
+        s.set_p(EXITING, 1);
+        module::end(s)?;
+    }
+    leave(s, code)
+}
+pub fn leave<S: Sys>(s: &S, code: u64) -> ! {
+    registry::compact(s);
+    if s.p(ROOT_TEMP) != 0 { empty(s, s.p(ROOT_TEMP)); s.remove_temporary(); }
+    s.exit(code)
+}
+
+/// What each read of `KUSER_SHARED_DATA` finds. The offsets are those of Microsoft's page on it.
+pub fn clocks<S: Sys>(s: &S) {
+    let k = vm::SHARED;
+    if s.p(CLOCKS_READY) == 0 {
+        s.set_p(CLOCKS_READY, 1);
+        poke32(k + 0x04, 0x0FA00000);
+        poke32(k + 0x2C, 0x86648664);
+        let root = ascii(s, b"C:\\Windows");
+        copy(k + 0x30, root.at, 2 * root.count + 2);
+        poke32(k + 0x260, BUILD);
+        poke32(k + 0x264, 1);
+        poke8(k + 0x268, 1);
+        poke16(k + 0x26A, 9);
+        poke32(k + 0x26C, 10);
+        // Which of PF_ are there: the pairs of CMPXCHG, RDTSC, SSE to SSE4.2, NX, CMPXCHG16B and others.
+        for feature in [2u64, 3, 6, 8, 10, 12, 13, 14, 23, 36, 37, 38].iter() { poke8(k + 0x274 + *feature, 1); }
+        poke32(k + 0x2D8, 1);
+        poke32(k + 0x2E8, s.memory() / 4096);
+        poke(k + 0x300, 10000000);
+        s.random(k + 0x330, 4);
+        poke32(k + 0x3C0, s.processors());
+    }
+    let ticks = s.ticks();
+    triple(k + 0x08, ticks);
+    triple(k + 0x14, s.now());
+    // A tick is 15.625 ms.
+    triple(k + 0x320, ticks / 156250);
+}
+/// A KSYSTEM_TIME: the low half, the high half, and that again.
+fn triple(at: u64, value: u64) { poke32(at, value); poke32(at + 4, value >> 32); poke32(at + 8, value >> 32); }

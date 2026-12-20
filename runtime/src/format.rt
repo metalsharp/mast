@@ -1,0 +1,230 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What `printf` and its relatives make of a format. One engine does all of them in 16-bit units: a narrow
+//! function's bytes are units below 256.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, scratch};
+use crate::state::*;
+use crate::text;
+
+/// `%s` is of bytes, as in a narrow function; without this it is of units.
+pub const NARROW_STRINGS: u64 = 1;
+/// The bytes of strings become units through the ANSI code page. Without this each byte is a unit.
+pub const DECODE: u64 = 2;
+/// `%s` is of bytes in a wide function too, as C's standard has it.
+pub const STANDARD: u64 = 4;
+
+struct Spec { left: bool, sign: u64, zero: bool, form: bool, width: u64, precision: Option<u64>, size: u64 }
+
+fn pad<S: Place>(b: &mut Buffer<S>, unit: u64, count: u64) { let mut i = 0u64; while i < count { b.unit(unit); i += 1; } }
+
+/// A field: what comes before the digits, and the digits, which zeros may precede.
+fn field<S: Place>(b: &mut Buffer<S>, spec: &Spec, prefix: Wide, zeros: u64, body: Wide, may_fill: bool) {
+    let size = prefix.count + zeros + body.count;
+    let room = if spec.width > size { spec.width - size } else { 0 };
+    let fill = spec.zero && !spec.left && may_fill;
+    if !spec.left && !fill { pad(b, 32, room); }
+    b.wide(prefix);
+    if fill { pad(b, 48, room); }
+    pad(b, 48, zeros);
+    b.wide(body);
+    if spec.left { pad(b, 32, room); }
+}
+
+/// The units of a multibyte string, or those of a wide one in a narrow function, as far as the precision goes.
+fn string<S: Sys>(s: &S, at: u64, wide: bool, flags: u64, page: u64, limit: Option<u64>) -> Result<Option<Wide>, Fault> {
+    if at == 0 { let w = crate::own::ascii(s, b"(null)"); return Ok(Some(match limit { Some(n) => w.first(n), None => w })); }
+    let mut b = Buffer::new(s);
+    let mut n = 0u64;
+    loop {
+        match limit { Some(most) => if n >= most { break; }, None => {} }
+        let c = if wide { s.r16(at + 2 * n)? } else { s.r8(at + n)? };
+        if c == 0 { break; }
+        b.unit(c);
+        n += 1;
+    }
+    let w = b.done();
+    if wide && flags & NARROW_STRINGS != 0 && flags & DECODE == 0 { return Ok(to_bytes(s, w, page, limit)); }
+    if !wide && (flags & DECODE != 0 || flags & NARROW_STRINGS == 0) {
+        let bytes = scratch(s, w.count + 1);
+        let mut i = 0u64;
+        while i < w.count { poke8(bytes + i, w.get(i)); i += 1; }
+        return Ok(Some(text::widen(s, if page == 0 { text::ANSI } else { page }, bytes, w.count).0));
+    }
+    Ok(Some(w))
+}
+
+/// Wide text as the bytes of the locale's code page, each a unit. In the "C" locale, page 0, a unit is a byte.
+fn to_bytes<S: Sys>(s: &S, w: Wide, page: u64, limit: Option<u64>) -> Option<Wide> {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let before = b.size;
+        if page == 0 {
+            if w.get(i) > 255 { return None; }
+            b.unit(w.get(i));
+            i += 1;
+        } else {
+            let (_, length, _) = text::decode16(w, i);
+            let (at, n, lost) = text::narrow(s, page, w.from(i).first(length), 63);
+            if lost { return None; }
+            let mut k = 0u64;
+            while k < n { b.unit(peek8(at + k)); k += 1; }
+            i += length;
+        }
+        // A character that doesn't fit whole isn't written.
+        match limit { Some(most) => if b.size > 2 * most { b.size = before; break; }, None => {} }
+    }
+    Some(b.done())
+}
+
+fn integer<S: Sys>(s: &S, value: u64, base: u64, upper: bool) -> Wide {
+    let end = scratch(s, 160) + 140;
+    let (mut at, mut v) = (end, value);
+    while v != 0 {
+        let d = v % base;
+        at -= 2;
+        poke16(at, if d < 10 { 48 + d } else if upper { 55 + d } else { 87 + d });
+        v /= base;
+    }
+    Wide { at, count: (end - at) / 2 }
+}
+
+/// A number that text in a format has.
+fn count_at(f: Wide, i: &mut u64) -> u64 { let (n, used) = text::number(f.from(*i), 10); *i += used; n }
+
+/// The text, or `None` for a format that the functions refuse. `list` is the guest's: a slot of 8 bytes for each
+/// argument. `page` is the locale's code page, 0 for "C".
+pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result<Option<Wide>, Fault> {
+    let mut b = Buffer::new(s);
+    let mut at = list;
+    let mut i = 0u64;
+    while i < f.count {
+        let c = f.get(i);
+        i += 1;
+        if c != 37 { b.unit(c); continue; }
+        if i >= f.count { return Ok(None); }
+        if f.get(i) == 37 { b.unit(37); i += 1; continue; }
+        let mut spec = Spec { left: false, sign: 0, zero: false, form: false, width: 0, precision: None, size: 4 };
+        loop {
+            match f.get(i) {
+                45 => spec.left = true,
+                43 => spec.sign = 43,
+                32 => if spec.sign == 0 { spec.sign = 32; },
+                48 => spec.zero = true,
+                35 => spec.form = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        if f.get(i) == 42 {
+            let n = signed32(s.r32(at)?);
+            at += 8;
+            i += 1;
+            if negative(n) { spec.left = true; spec.width = minus(n); } else { spec.width = n; }
+        } else { spec.width = count_at(f, &mut i); }
+        if f.get(i) == 46 {
+            i += 1;
+            if f.get(i) == 42 {
+                let n = signed32(s.r32(at)?);
+                at += 8;
+                i += 1;
+                spec.precision = if negative(n) { None } else { Some(n) };
+            } else { spec.precision = Some(count_at(f, &mut i)); }
+        }
+        if spec.width > 0x7FFFFFFF { return Ok(None); }
+        // What the argument's length is: 16 stands for `w` and 8 also for `l` before text.
+        let (mut long, mut short) = (false, false);
+        match f.get(i) {
+            104 => { i += 1; short = true; if f.get(i) == 104 { i += 1; spec.size = 1; } else { spec.size = 2; } }
+            108 => { i += 1; long = true; if f.get(i) == 108 { i += 1; spec.size = 8; } }
+            119 => { i += 1; long = true; }
+            106 | 122 | 116 => { i += 1; spec.size = 8; }
+            76 => i += 1,
+            73 => {
+                i += 1;
+                spec.size = 8;
+                if f.get(i) == 51 && f.get(i + 1) == 50 { i += 2; spec.size = 4; } else if f.get(i) == 54 && f.get(i + 1) == 52 { i += 2; }
+            }
+            _ => {}
+        }
+        let letter = f.get(i);
+        i += 1;
+        let empty = Wide { at: 0, count: 0 };
+        match letter {
+            100 | 105 | 117 | 120 | 88 | 111 | 112 => {
+                let raw = s.r64(at)?;
+                at += 8;
+                let size = if letter == 112 { 8 } else { spec.size };
+                let bits = (64 - 8 * size) as u32;
+                let mut value = (raw << bits) >> bits;
+                let mut prefix = Buffer::new(s);
+                if letter == 100 || letter == 105 {
+                    let minus_sign = (value >> ((8 * size - 1) as u32)) & 1 != 0;
+                    if minus_sign { value = (minus(value) << bits) >> bits; prefix.unit(45); } else if spec.sign != 0 { prefix.unit(spec.sign); }
+                }
+                let upper = letter == 88 || letter == 112;
+                let body = integer(s, value, match letter { 120 | 88 | 112 => 16, 111 => 8, _ => 10 }, upper);
+                let wanted = if letter == 112 { 16 } else { match spec.precision { Some(n) => n, None => 1 } };
+                let mut zeros = if wanted > body.count { wanted - body.count } else { 0 };
+                if spec.form && value != 0 && (letter == 120 || letter == 88) { prefix.unit(48); prefix.unit(letter); }
+                if spec.form && letter == 111 && zeros == 0 { zeros = 1; }
+                field(&mut b, &spec, prefix.done(), zeros, body, spec.precision == None);
+            }
+            101 | 69 | 102 | 70 | 103 | 71 | 97 | 65 => {
+                let bits = s.r64(at)?;
+                at += 8;
+                let mut prefix = Buffer::new(s);
+                if negative(bits) { prefix.unit(45); } else if spec.sign != 0 { prefix.unit(spec.sign); }
+                let small = letter >= 97;
+                let rest = bits & 0x7FFFFFFFFFFFFFFF;
+                if rest >= 0x7FF0000000000000 {
+                    let words: &[u8] = if rest == 0x7FF0000000000000 { if small { b"inf" } else { b"INF" } }
+                        else if bits == 0xFFF8000000000000 { if small { b"nan(ind)" } else { b"NAN(IND)" } }
+                        else if rest & 0x8000000000000 == 0 { if small { b"nan(snan)" } else { b"NAN(SNAN)" } }
+                        else if small { b"nan" } else { b"NAN" };
+                    field(&mut b, &spec, prefix.done(), 0, crate::own::ascii(s, words), false);
+                    continue;
+                }
+                let precision = match spec.precision { Some(n) => n, None => if letter == 97 || letter == 65 { 13 } else { 6 } };
+                let room = precision + 400;
+                let to = scratch(s, room);
+                let n = s.digits(to, room, letter | if spec.form { 0x100 } else { 0 }, precision, rest);
+                let mut from = 0u64;
+                if letter == 97 || letter == 65 { prefix.unit(48); prefix.unit(if small { 120 } else { 88 }); from = 2; }
+                let mut body = Buffer::new(s);
+                while from < n { body.unit(peek8(to + from)); from += 1; }
+                field(&mut b, &spec, prefix.done(), 0, body.done(), true);
+            }
+            99 | 67 => {
+                let value = s.r64(at)?;
+                at += 8;
+                let narrow = flags & NARROW_STRINGS != 0;
+                let wide = if long { true } else if short { false } else if flags & STANDARD != 0 { letter == 67 } else { (letter == 99) != narrow };
+                let one = scratch(s, 8);
+                let out = if wide {
+                    poke(one, value & 0xFFFF);
+                    let w = Wide { at: one, count: 1 };
+                    if narrow && flags & DECODE == 0 { match to_bytes(s, w, page, None) { Some(w) => w, None => return Ok(None) } } else { w }
+                } else {
+                    poke(one, value & 0xFF);
+                    if narrow && flags & DECODE == 0 { Wide { at: one, count: 1 } } else { text::widen(s, if page == 0 { text::ANSI } else { page }, one, 1).0 }
+                };
+                field(&mut b, &spec, empty, 0, out, true);
+            }
+            115 | 83 => {
+                let place = s.r64(at)?;
+                at += 8;
+                let narrow = flags & NARROW_STRINGS != 0;
+                let wide = if long { true } else if short { false } else if flags & STANDARD != 0 { letter == 83 } else { (letter == 115) != narrow };
+                let Some(w) = string(s, place, wide, flags, page, spec.precision)? else { return Ok(None); };
+                field(&mut b, &spec, empty, 0, w, true);
+            }
+            // `%n` is off in Microsoft's library unless the program turns it on.
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(b.done()))
+}

@@ -1,0 +1,132 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The runtime's own memory, which the guest never gets, and texts in it.
+//!
+//! What a call needs only until it returns comes from its thread's scratch space. The wrapper around each
+//! function of the API gives it back, see `api`. What stays comes from `keep`.
+
+use crate::effects::Place;
+use crate::host;
+use crate::state::*;
+
+pub const SCRATCH: u64 = 0x350;
+pub const SCRATCH_END: u64 = 0x358;
+
+/// Zeroed memory that stays.
+pub fn keep(size: u64) -> u64 { host::calloc(1, most(size, 1)) }
+pub fn give_back(at: u64) { host::free(at); }
+pub fn copy(to: u64, from: u64, size: u64) { if size != 0 { host::memmove(to, from, size); } }
+pub fn fill(to: u64, value: u64, size: u64) { if size != 0 { host::memset(to, value & 0xFF, size); } }
+pub fn same(a: u64, b: u64, size: u64) -> bool { size == 0 || host::memcmp(a, b, size) & 0xFFFFFFFF == 0 }
+
+/// Memory for as long as the call lasts. It isn't zeroed.
+pub fn scratch<S: Place>(s: &S, size: u64) -> u64 {
+    let at = s.t(SCRATCH);
+    let next = round_up(at.wrapping_add(size), 16);
+    if next > s.t(SCRATCH_END) {
+        return host::malloc(size);
+    }
+    s.set_t(SCRATCH, next);
+    at
+}
+
+/// UTF-16 text somewhere in memory that the runtime may read: where, and how many units.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Wide { pub at: u64, pub count: u64 }
+
+impl Wide {
+    pub fn get(self, i: u64) -> u64 { if i < self.count { peek16(self.at + 2 * i) } else { 0 } }
+    pub fn from(self, start: u64) -> Wide {
+        let start = least(start, self.count);
+        Wide { at: self.at + 2 * start, count: self.count - start }
+    }
+    pub fn first(self, count: u64) -> Wide { Wide { at: self.at, count: least(count, self.count) } }
+    /// Where `unit` first is, or the length.
+    pub fn find(self, unit: u64) -> u64 {
+        let mut i = 0u64;
+        while i < self.count && self.get(i) != unit { i += 1; }
+        i
+    }
+    /// One past where `unit` last is, or 0.
+    pub fn after_last(self, unit: u64) -> u64 {
+        let mut i = self.count;
+        while i > 0 && self.get(i - 1) != unit { i -= 1; }
+        i
+    }
+    /// Without the zeros at its end.
+    pub fn trim(self) -> Wide { let mut n = self.count; while n > 0 && self.get(n - 1) == 0 { n -= 1; } self.first(n) }
+    /// Whether it is this ASCII text, in either case.
+    pub fn is(self, text: &[u8]) -> bool { self.count == text.len() as u64 && self.starts(text) }
+    pub fn starts(self, text: &[u8]) -> bool {
+        if self.count < text.len() as u64 { return false; }
+        for i in 0..text.len() {
+            if lower(self.get(i as u64)) != lower(text[i] as u64) { return false; }
+        }
+        true
+    }
+}
+
+/// Of ASCII alone.
+pub fn lower(unit: u64) -> u64 { if unit >= 65 && unit <= 90 { unit + 32 } else { unit } }
+
+/// Something that grows, in scratch space. Its units are bytes; `unit16` and `wide` use two.
+pub struct Buffer<'a, S> { pub s: &'a S, pub at: u64, pub size: u64, pub room: u64 }
+
+impl<'a, S: Place> Buffer<'a, S> {
+    pub fn new(s: &'a S) -> Buffer<'a, S> { Buffer { s, at: scratch(s, 256), size: 0, room: 256 } }
+
+    pub fn reserve(&mut self, more: u64) {
+        if self.size + more > self.room {
+            let room = most(self.room * 2, self.size + more);
+            let at = scratch(self.s, room);
+            copy(at, self.at, self.size);
+            self.at = at;
+            self.room = room;
+        }
+    }
+    pub fn byte(&mut self, value: u64) { self.reserve(1); poke8(self.at + self.size, value); self.size += 1; }
+    pub fn unit(&mut self, value: u64) { self.reserve(2); poke16(self.at + self.size, value); self.size += 2; }
+    pub fn u32(&mut self, value: u64) { self.reserve(4); poke32(self.at + self.size, value); self.size += 4; }
+    pub fn u64(&mut self, value: u64) { self.reserve(8); poke(self.at + self.size, value); self.size += 8; }
+    pub fn bytes(&mut self, at: u64, size: u64) { self.reserve(size); copy(self.at + self.size, at, size); self.size += size; }
+    pub fn text(&mut self, text: &[u8]) { for i in 0..text.len() { self.byte(text[i] as u64); } }
+    /// ASCII as UTF-16.
+    pub fn ascii(&mut self, text: &[u8]) { for i in 0..text.len() { self.unit(text[i] as u64); } }
+    pub fn wide(&mut self, text: Wide) { self.bytes(text.at, 2 * text.count); }
+    /// The units so far. It has a zero after them.
+    pub fn done(&mut self) -> Wide {
+        self.unit(0);
+        self.size -= 2;
+        Wide { at: self.at, count: self.size / 2 }
+    }
+    /// The bytes so far, with a zero after them.
+    pub fn ended(&mut self) -> u64 { self.byte(0); self.size -= 1; self.at }
+    pub fn number(&mut self, value: u64, wide: bool) {
+        if value >= 10 { self.number(value / 10, wide); }
+        if wide { self.unit(48 + value % 10) } else { self.byte(48 + value % 10) }
+    }
+    pub fn hex(&mut self, value: u64, digits: u64, wide: bool) {
+        let mut i = digits;
+        while i > 0 {
+            i -= 1;
+            let d = (value >> ((4 * i) as u32)) & 15;
+            let c = if d < 10 { 48 + d } else { 87 + d };
+            if wide { self.unit(c) } else { self.byte(c) }
+        }
+    }
+}
+
+/// ASCII as UTF-16, in scratch space.
+pub fn ascii<S: Place>(s: &S, text: &[u8]) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(text);
+    b.done()
+}
+
+/// A copy that stays, with a zero after it.
+pub fn keep_wide(text: Wide) -> Wide {
+    let at = keep(2 * text.count + 2);
+    copy(at, text.at, 2 * text.count);
+    Wide { at, count: text.count }
+}

@@ -1,0 +1,358 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The guest's address space, with Windows' rules: regions at multiples of 64 KB, which are reserved as a whole
+//! and committed by pages of 4 KB. The interpreter reads the same table of pages on every access.
+
+use crate::effects::*;
+use crate::own::{copy, fill, keep, give_back};
+use crate::state::*;
+use crate::status::*;
+
+// A byte for each page. The first five are the interpreter's, see `cpu/state.h`.
+pub const EXECUTE: u64 = 4;
+pub const GUARD: u64 = 8;
+pub const CLOCKS: u64 = 16;
+pub const COMMITTED_PAGE: u64 = 32;
+/// Written pages become the process's own. An image's pages are copies already, so only queries see this.
+pub const COPY: u64 = 64;
+/// PAGE_EXECUTE, which an x86 processor reads all the same.
+pub const ONLY_EXECUTE: u64 = 128;
+
+pub const MEM_COMMIT: u64 = 0x1000;
+pub const MEM_RESERVE: u64 = 0x2000;
+pub const MEM_DECOMMIT: u64 = 0x4000;
+pub const MEM_RELEASE: u64 = 0x8000;
+pub const MEM_FREE: u64 = 0x10000;
+pub const MEM_PRIVATE: u64 = 0x20000;
+pub const MEM_RESET: u64 = 0x80000;
+pub const MEM_TOP_DOWN: u64 = 0x100000;
+pub const MEM_IMAGE: u64 = 0x1000000;
+const MEM_WRITE_WATCH: u64 = 0x200000;
+const MEM_RESET_UNDO: u64 = 0x1000000;
+const MEM_LARGE_PAGES: u64 = 0x20000000;
+
+/// Where the guest may have memory. `host/host.s` reserves these before the guest starts.
+pub const PLACES: [(u64, u64); 5] = [
+    (0x10000, 0x7FFE0000), (0x80000000, 0xFFFF0000), (0x140000000, 0x150000000),
+    (0x10000000000, 0x20000000000), (0x7FF600000000, 0x7FFF00000000),
+];
+pub const HIGHEST: u64 = 0x7FFFFFFEFFFF;
+pub const SHARED: u64 = 0x7FFE0000;
+
+// A region: where it starts, its size, the protection and kind it was made with.
+const REGION: u64 = 32;
+const ROOM: u64 = 65536;
+
+pub fn page(pages: u64, at: u64) -> u64 {
+    if at >> 47 != 0 { return 0; }
+    let part = peek(pages + (at >> 32) * 8);
+    if part == 0 { 0 } else { peek8(part + ((at >> 12) & 0xFFFFF)) }
+}
+
+fn set_page(pages: u64, at: u64, value: u64) {
+    let slot = pages + (at >> 32) * 8;
+    if peek(slot) == 0 { poke(slot, keep(0x100000)); }
+    poke8(peek(slot) + ((at >> 12) & 0xFFFFF), value);
+}
+
+pub fn check(pages: u64, at: u64, size: u64, need: u64) -> Result<(), Fault> {
+    if size == 0 { return Ok(()); }
+    let last = at.wrapping_add(size - 1);
+    if last < at || last >> 47 != 0 { return Err(Fault::Access(at, need >> 1)); }
+    let mut here = at;
+    loop {
+        let may = page(pages, here);
+        if may & need != need || may & GUARD != 0 { return Err(Fault::Access(here, need >> 1)); }
+        here = (here | 0xFFF) + 1;
+        if here > last { return Ok(()); }
+    }
+}
+
+/// The table's bits for a PAGE_ constant.
+fn bits(protect: u64) -> Option<u64> {
+    let base = match protect & 0xFF {
+        0x01 => 0, 0x02 => READ, 0x04 => READ | WRITE, 0x08 => READ | WRITE | COPY, 0x10 => READ | EXECUTE | ONLY_EXECUTE,
+        0x20 => READ | EXECUTE, 0x40 => READ | WRITE | EXECUTE, 0x80 => READ | WRITE | EXECUTE | COPY,
+        _ => return None,
+    };
+    if protect & !0x7FF != 0 || (protect & 0x700 != 0 && protect & 0xFF == 1) { return None; }
+    Some(base | COMMITTED_PAGE | if protect & 0x100 != 0 { GUARD } else { 0 })
+}
+
+/// And back.
+fn constant(may: u64) -> u64 {
+    let base = if may & EXECUTE == 0 {
+        if may & READ == 0 { 0x01 } else if may & WRITE == 0 { 0x02 } else if may & COPY != 0 { 0x08 } else { 0x04 }
+    } else if may & ONLY_EXECUTE != 0 { 0x10 } else if may & WRITE == 0 { 0x20 } else if may & COPY != 0 { 0x80 } else { 0x40 };
+    base | if may & GUARD != 0 { 0x100 } else { 0 }
+}
+
+fn region<S: Place>(s: &S, i: u64) -> u64 { s.p(REGIONS) + i * REGION }
+
+/// The number of the first region that ends after this address.
+fn after<S: Place>(s: &S, at: u64) -> u64 {
+    let (mut low, mut high) = (0u64, s.p(REGION_COUNT));
+    while low < high {
+        let middle = (low + high) / 2;
+        let r = region(s, middle);
+        if peek(r) + peek(r + 8) <= at { low = middle + 1; } else { high = middle; }
+    }
+    low
+}
+
+fn find<S: Place>(s: &S, at: u64) -> Option<u64> {
+    let i = after(s, at);
+    if i < s.p(REGION_COUNT) && peek(region(s, i)) <= at { Some(region(s, i)) } else { None }
+}
+
+fn free<S: Place>(s: &S, at: u64, size: u64) -> bool {
+    let i = after(s, at);
+    i >= s.p(REGION_COUNT) || peek(region(s, i)) >= at + size
+}
+
+fn inside(at: u64, size: u64) -> bool {
+    for (low, high) in PLACES.iter() {
+        if at >= *low && at < *high && size <= *high - at { return true; }
+    }
+    false
+}
+
+fn add<S: Place>(s: &S, at: u64, size: u64, protect: u64, kind: u64) -> bool {
+    let count = s.p(REGION_COUNT);
+    if s.p(REGIONS) == 0 { s.set_p(REGIONS, keep(ROOM * REGION)); }
+    if count + 1 >= ROOM { return false; }
+    let i = after(s, at);
+    let r = region(s, i);
+    copy(r + REGION, r, (count - i) * REGION);
+    poke(r, at);
+    poke(r + 8, size);
+    poke(r + 16, protect);
+    poke(r + 24, kind);
+    s.set_p(REGION_COUNT, count + 1);
+    true
+}
+
+/// A free place of this size in one of the PLACES, from the bottom or the top.
+fn look<S: Place>(s: &S, place: usize, size: u64, down: bool) -> Option<u64> {
+    let (low, high) = PLACES[place];
+    if size > high - low { return None; }
+    if down {
+        let mut at = (high - size) & !0xFFFF;
+        loop {
+            if at < low { return None; }
+            let i = after(s, at);
+            if i >= s.p(REGION_COUNT) || peek(region(s, i)) >= at + size { return Some(at); }
+            let base = peek(region(s, i));
+            if base < size { return None; }
+            at = (base - size) & !0xFFFF;
+        }
+    }
+    let mut at = if place == 3 { most(low, s.p(ARENA_NEXT)) } else { low };
+    loop {
+        if at + size > high { return None; }
+        let i = after(s, at);
+        if i >= s.p(REGION_COUNT) || peek(region(s, i)) >= at + size { return Some(at); }
+        at = round_up(peek(region(s, i)) + peek(region(s, i) + 8), 0x10000);
+    }
+}
+
+fn set_pages<S: Place>(s: &S, at: u64, size: u64, value: u64) {
+    let mut here = at;
+    while here < at + size { set_page(s.t(PAGES), here, value); here += 4096; }
+}
+
+/// Commits what isn't yet, and gives all the pages this protection.
+fn commit<S: Vm>(s: &S, at: u64, size: u64, value: u64) -> bool {
+    let mut here = at;
+    while here < at + size {
+        let mut end = here;
+        while end < at + size && page(s.t(PAGES), end) & COMMITTED_PAGE == 0 { end += 4096; }
+        if end != here && !s.commit(here, end - here) { return false; }
+        s.set_p(COMMITTED, s.p(COMMITTED) + (end - here));
+        here = if end == here { here + 4096 } else { end };
+    }
+    set_pages(s, at, size, value);
+    true
+}
+
+/// NtAllocateVirtualMemory: what it made, or a status. `below` limits the address if it isn't 0.
+pub fn allocate<S: Vm>(s: &S, at: u64, size: u64, kind: u64, protect: u64, below: u64) -> Result<(u64, u64), u64> {
+    let Some(value) = bits(protect) else { return Err(INVALID_PAGE_PROTECTION); };
+    if protect & 0xFF == 0x08 || protect & 0xFF == 0x80 { return Err(INVALID_PAGE_PROTECTION); }
+    if size == 0 || size >> 47 != 0 { return Err(INVALID_PARAMETER_4); }
+    if at > HIGHEST { return Err(INVALID_PARAMETER_2); }
+    if kind & !(MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN | MEM_WRITE_WATCH | MEM_RESET_UNDO | MEM_LARGE_PAGES) != 0
+        || kind & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO) == 0 {
+        return Err(INVALID_PARAMETER_5);
+    }
+    if kind & (MEM_RESET | MEM_RESET_UNDO) != 0 {
+        // The contents may stay, and here they do.
+        if kind & (MEM_COMMIT | MEM_RESERVE) != 0 { return Err(INVALID_PARAMETER_5); }
+        return match find(s, at) {
+            Some(_) => Ok((at & !0xFFF, round_up(at + size, 4096) - (at & !0xFFF))),
+            None => Err(CONFLICTING_ADDRESSES),
+        };
+    }
+    if kind & MEM_RESERVE == 0 && at != 0 {
+        let base = at & !0xFFF;
+        let whole = round_up(at + size, 4096) - base;
+        let Some(r) = find(s, base) else { return Err(CONFLICTING_ADDRESSES); };
+        if base + whole > peek(r) + peek(r + 8) || peek(r + 24) != MEM_PRIVATE { return Err(CONFLICTING_ADDRESSES); }
+        return if commit(s, base, whole, value) { Ok((base, whole)) } else { Err(NO_MEMORY) };
+    }
+    let (base, whole) = if at != 0 {
+        let base = at & !0xFFFF;
+        let whole = round_up(at + size, 4096) - base;
+        if !inside(base, whole) || !free(s, base, round_up(whole, 0x10000)) { return Err(CONFLICTING_ADDRESSES); }
+        (base, whole)
+    } else {
+        let whole = round_up(size, 4096);
+        let order: [usize; 3] = if below != 0 && below <= 0x80000000 { [0, 0, 0] } else if below != 0 && below <= 0x100000000 { [1, 0, 0] } else { [3, 1, 0] };
+        let mut found = None;
+        for place in order.iter() {
+            if found == None { found = look(s, *place, whole, kind & MEM_TOP_DOWN != 0); }
+        }
+        match found { Some(base) => (base, whole), None => return Err(NO_MEMORY) }
+    };
+    if !add(s, base, whole, protect, MEM_PRIVATE) { return Err(NO_MEMORY); }
+    if kind & MEM_COMMIT != 0 && !commit(s, base, whole, value) { return Err(NO_MEMORY); }
+    Ok((base, whole))
+}
+
+/// NtFreeVirtualMemory.
+pub fn release<S: Vm>(s: &S, at: u64, size: u64, kind: u64) -> Result<(u64, u64), u64> {
+    if kind != MEM_RELEASE && kind != MEM_DECOMMIT { return Err(INVALID_PARAMETER_4); }
+    let Some(r) = find(s, at) else { return Err(MEMORY_NOT_ALLOCATED); };
+    if peek(r + 24) != MEM_PRIVATE { return Err(UNABLE_TO_DELETE_SECTION); }
+    let (start, whole) = (peek(r), peek(r + 8));
+    let (base, length) = if size == 0 {
+        if at & !0xFFF != start { return Err(FREE_VM_NOT_AT_BASE); }
+        (start, whole)
+    } else { (at & !0xFFF, round_up(at + size, 4096) - (at & !0xFFF)) };
+    if base + length > start + whole { return Err(UNABLE_TO_FREE_VM); }
+    if kind == MEM_DECOMMIT {
+        drop_pages(s, base, length);
+        return Ok((base, length));
+    }
+    drop_pages(s, base, length);
+    let protect = peek(r + 16);
+    remove(s, r);
+    // Windows lets a part go, and the rest stays as regions of their own.
+    if base > start { add(s, start, base - start, protect, MEM_PRIVATE); }
+    if base + length < start + whole { add(s, base + length, start + whole - base - length, protect, MEM_PRIVATE); }
+    Ok((base, length))
+}
+
+fn drop_pages<S: Vm>(s: &S, at: u64, size: u64) {
+    let mut here = at;
+    while here < at + size {
+        if page(s.t(PAGES), here) & COMMITTED_PAGE != 0 { s.set_p(COMMITTED, s.p(COMMITTED) - 4096); }
+        here += 4096;
+    }
+    s.decommit(at, size);
+    set_pages(s, at, size, 0);
+}
+
+fn remove<S: Place>(s: &S, r: u64) {
+    let count = s.p(REGION_COUNT) - 1;
+    copy(r, r + REGION, s.p(REGIONS) + count * REGION - r);
+    s.set_p(REGION_COUNT, count);
+}
+
+/// NtProtectVirtualMemory: the pages, and how the first was.
+pub fn protect<S: Vm>(s: &S, at: u64, size: u64, protect: u64) -> Result<(u64, u64, u64), u64> {
+    let Some(value) = bits(protect) else { return Err(INVALID_PAGE_PROTECTION); };
+    if size == 0 { return Err(INVALID_PARAMETER_3); }
+    let base = at & !0xFFF;
+    let length = round_up(at.wrapping_add(size), 4096).wrapping_sub(base);
+    let Some(r) = find(s, base) else { return Err(INVALID_ADDRESS); };
+    if base + length > peek(r) + peek(r + 8) { return Err(INVALID_ADDRESS); }
+    let mut here = base;
+    while here < base + length {
+        if page(s.t(PAGES), here) & COMMITTED_PAGE == 0 { return Err(NOT_COMMITTED); }
+        here += 4096;
+    }
+    // A writable page of an image is the process's own from the start.
+    let image = peek(r + 24) == MEM_IMAGE;
+    if protect & 0x88 != 0 && !image { return Err(INVALID_PAGE_PROTECTION); }
+    let old = constant(page(s.t(PAGES), base));
+    set_pages(s, base, length, value);
+    Ok((base, length, old))
+}
+
+/// What MEMORY_BASIC_INFORMATION has: the base, the region's base and protection, the size, state, protection, kind.
+pub fn query<S: Place>(s: &S, at: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    if at > HIGHEST { return None; }
+    let base = at & !0xFFF;
+    let i = after(s, base);
+    let next = if i < s.p(REGION_COUNT) { peek(region(s, i)) } else { HIGHEST + 1 };
+    if next > base {
+        // Between regions it is free, or the host's, which the guest is told is reserved.
+        for (low, high) in PLACES.iter() {
+            if base < *low { return Some((base, base, 0x01, least(*low, next) - base, MEM_RESERVE, 0, MEM_PRIVATE)); }
+            if base < *high { return Some((base, 0, 0, least(*high, next) - base, MEM_FREE, 0x01, 0)); }
+        }
+        return Some((base, base, 0x01, next - base, MEM_RESERVE, 0, MEM_PRIVATE));
+    }
+    let r = region(s, i);
+    let (start, end) = (peek(r), peek(r) + peek(r + 8));
+    let first = page(s.t(PAGES), base);
+    let mut here = base + 4096;
+    while here < end && page(s.t(PAGES), here) == first { here += 4096; }
+    if first & COMMITTED_PAGE == 0 {
+        return Some((base, start, peek(r + 16), least(here, end) - base, MEM_RESERVE, 0, peek(r + 24)));
+    }
+    Some((base, start, peek(r + 16), least(here, end) - base, MEM_COMMIT, constant(first), peek(r + 24)))
+}
+
+/// Room for an image: at `wanted` if that is free, and else where Windows would put one.
+pub fn image<S: Vm>(s: &S, wanted: u64, size: u64, library: bool) -> Option<u64> {
+    let whole = round_up(size, 4096);
+    let place = if inside(wanted, whole) && wanted & 0xFFFF == 0 && free(s, wanted, whole) { Some(wanted) } else { None };
+    let found = match place {
+        Some(at) => Some(at),
+        None => match look(s, if library { 4 } else { 2 }, whole, true) { Some(at) => Some(at), None => look(s, 4, whole, true) },
+    };
+    let Some(at) = found else { return None; };
+    if !add(s, at, whole, 0x80, MEM_IMAGE) { return None; }
+    Some(at)
+}
+
+pub fn image_pages<S: Vm>(s: &S, at: u64, size: u64, protect: u64) -> bool {
+    match bits(protect) { Some(value) => commit(s, at, round_up(size, 4096), value), None => false }
+}
+
+pub fn drop_image<S: Vm>(s: &S, at: u64) {
+    match find(s, at) {
+        Some(r) => { drop_pages(s, peek(r), peek(r + 8)); remove(s, r); }
+        None => {}
+    }
+}
+
+/// `KUSER_SHARED_DATA`, which is in none of the regions that a program can free.
+pub fn shared<S: Vm>(s: &S) { if s.commit(SHARED, 4096) { set_page(s.t(PAGES), SHARED, READ | CLOCKS | COMMITTED_PAGE); } }
+
+/// Whether the page at this address is a guard of the thread's own stack. If so it becomes a part of the stack
+/// and the one below gets to be the guard. False with no room left.
+pub fn grow<S: Vm>(s: &S, at: u64) -> bool {
+    let page_at = at & !0xFFF;
+    if at < s.t(STACK_LOW) || at >= s.t(STACK_HIGH) || page(s.t(PAGES), page_at) & GUARD == 0 { return false; }
+    set_page(s.t(PAGES), page_at, READ | WRITE | COMMITTED_PAGE);
+    poke(s.t(TEB) + 0x10, page_at);
+    let next = page_at - 4096;
+    // The last page stays out of reach.
+    if next <= s.t(STACK_LOW) { return false; }
+    commit(s, next, 4096, READ | WRITE | GUARD | COMMITTED_PAGE)
+}
+
+/// Takes the guard off a page that isn't of the stack, and tells whether it had one.
+pub fn unguard<S: Place>(s: &S, at: u64) -> bool {
+    let value = page(s.t(PAGES), at);
+    if value & GUARD == 0 { return false; }
+    set_page(s.t(PAGES), at, value & !GUARD);
+    true
+}
+
+/// Whether code may run there.
+pub fn executable<S: Place>(s: &S, at: u64) -> bool { page(s.t(PAGES), at) & EXECUTE != 0 }

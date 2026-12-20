@@ -1,0 +1,183 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Paths. A program sees C:, which is the container over the system layer, D:, which is the folder that it was
+//! started from, and E: if the caller gave it another folder. A path can name nothing else of the Mac's.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, ascii};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const SLASH: u64 = 92;
+const DOT: u64 = 46;
+
+/// What a path names: a drive's letter and the rest as UTF-8 with `/`, or one of the devices.
+#[derive(Clone, Copy)]
+pub struct Spot { pub drive: u64, pub path: u64, pub full: Wide }
+
+pub const NULL_DEVICE: u64 = 1;
+pub const CONSOLE_IN: u64 = 2;
+pub const CONSOLE_OUT: u64 = 3;
+/// CON, which is the input or the output by what it is opened for.
+pub const CONSOLE: u64 = 4;
+
+fn slash(unit: u64) -> bool { unit == SLASH || unit == 47 }
+fn letter(unit: u64) -> bool { let c = text::lower(unit); c >= 97 && c <= 122 }
+
+/// The device that a name is, whatever folder it is in, or 0.
+fn device(name: Wide) -> u64 {
+    if name.is(b"NUL") { NULL_DEVICE } else if name.is(b"CONIN$") { CONSOLE_IN } else if name.is(b"CONOUT$") { CONSOLE_OUT }
+    else if name.is(b"CON") { CONSOLE } else { 0 }
+}
+
+/// What RtlGetFullPathName_U makes of a path: an absolute one, without `.` and `..`, `/`, and spaces and dots at its
+/// end. The current folder is the process's.
+pub fn full<S: Sys>(s: &S, path: Wide) -> Wide {
+    let current = Wide { at: s.p(CURRENT_FOLDER), count: s.p(CURRENT_FOLDER + 8) };
+    let mut b = Buffer::new(s);
+    let rest;
+    if slash(path.get(0)) && slash(path.get(1)) {
+        if path.get(2) == 63 && slash(path.get(3)) { b.wide(path); return b.done(); }
+        if path.get(2) == DOT && slash(path.get(3)) {
+            b.ascii(b"\\\\.\\");
+            rest = path.from(4);
+        } else {
+            b.ascii(b"\\\\");
+            rest = path.from(2);
+        }
+    } else if path.starts(b"\\??\\") { b.wide(path); return b.done(); }
+    else if letter(path.get(0)) && path.get(1) == 58 {
+        b.unit(text::upper(path.get(0)));
+        b.unit(58);
+        if slash(path.get(2)) { rest = path.from(3); b.unit(SLASH); }
+        else {
+            // Relative to the current folder of that drive, which is only kept for the one that is current.
+            if text::upper(path.get(0)) == current.get(0) { b.wide(current.from(2)); } else { b.unit(SLASH); }
+            rest = path.from(2);
+        }
+    } else if slash(path.get(0)) { b.wide(current.first(2)); b.unit(SLASH); rest = path.from(1); }
+    else {
+        if device(path) != 0 { b.ascii(b"\\\\.\\"); b.wide(path); return b.done(); }
+        b.wide(current);
+        rest = path;
+    }
+    // The part that `..` can't leave.
+    let least_size = if b.size >= 4 && peek16(b.at) == SLASH { b.size } else { 6 };
+    let mut i = 0u64;
+    let mut ended = false;
+    while i < rest.count {
+        let mut j = i;
+        while j < rest.count && !slash(rest.get(j)) { j += 1; }
+        let part = rest.from(i).first(j - i);
+        ended = j < rest.count;
+        if part.count == 0 || (part.count == 1 && part.get(0) == DOT) { ended = true; }
+        else if part.count == 2 && part.get(0) == DOT && part.get(1) == DOT {
+            // Up one: the buffer ends with a separator.
+            let mut size = b.size;
+            if size > least_size { size -= 2; }
+            while size > least_size && peek16(b.at + size - 2) != SLASH { size -= 2; }
+            b.size = size;
+            ended = true;
+        } else {
+            let mut n = part.count;
+            // Dots and spaces at the end don't count, and a dot at the end of any name doesn't.
+            if j >= rest.count { while n > 0 && (part.get(n - 1) == 32 || part.get(n - 1) == DOT) { n -= 1; } }
+            else if part.get(n - 1) == DOT { n -= 1; }
+            b.wide(part.first(n));
+            if ended { b.unit(SLASH); }
+        }
+        i = j + 1;
+    }
+    b.done()
+}
+
+/// What a full path names. It may have `\\?\`, `\\.\` or `\??\` before it.
+pub fn locate<S: Sys>(s: &S, path: Wide) -> Result<Spot, u64> {
+    let prefixed = path.starts(b"\\??\\") || path.starts(b"\\\\?\\") || path.starts(b"\\\\.\\");
+    let rest = if prefixed { path.from(4) } else { path };
+    if rest.count == 0 { return Err(OBJECT_NAME_INVALID); }
+    if prefixed || rest.count < 3 {
+        let d = device(rest);
+        if d != 0 { return Ok(Spot { drive: d, path: 0, full: rest }); }
+    }
+    if rest.starts(b"\\Device\\Null") { return Ok(Spot { drive: NULL_DEVICE, path: 0, full: rest }); }
+    if !letter(rest.get(0)) || rest.get(1) != 58 || (rest.count > 2 && rest.get(2) != SLASH) {
+        return Err(if path.get(0) == SLASH { OBJECT_PATH_NOT_FOUND } else { OBJECT_PATH_SYNTAX_BAD });
+    }
+    let drive = text::upper(rest.get(0));
+    if root(s, drive) == 0 { return Err(OBJECT_PATH_NOT_FOUND); }
+    let name = rest.from(3);
+    let last = name.from(name.after_last(SLASH));
+    if device(last) == NULL_DEVICE { return Ok(Spot { drive: NULL_DEVICE, path: 0, full: rest }); }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < name.count {
+        let (c, n, good) = text::decode16(name, i);
+        // The characters that no name may have. A colon would name a stream, which there are none of.
+        if !good || c < 32 || c == 34 || c == 42 || c == 47 || c == 58 || c == 60 || c == 62 || c == 63 || c == 124 {
+            return Err(OBJECT_NAME_INVALID);
+        }
+        if c == SLASH {
+            if name.get(i + 1) == SLASH { return Err(OBJECT_NAME_INVALID); }
+            if i + 1 < name.count { b.byte(47); }
+        } else {
+            // Names that the layers use themselves, and those that would leave the folder.
+            if (i == 0 || name.get(i - 1) == SLASH) && reserved(name.from(i)) { return Err(OBJECT_NAME_INVALID); }
+            text::put_utf8(&mut b, c);
+        }
+        i += n;
+    }
+    if b.size == 0 { b.byte(DOT); }
+    let at = b.ended();
+    Ok(Spot { drive, path: at, full: rest })
+}
+
+fn reserved(name: Wide) -> bool {
+    let one = name.first(name.find(SLASH));
+    one.starts(b".wh.") || one.starts(b".mast.") || one.is(b".") || one.is(b"..")
+}
+
+/// The folder of the Mac's that a drive is. For C: it is the container's.
+pub fn root<S: Sys>(s: &S, drive: u64) -> u64 {
+    match drive { 67 => s.p(ROOT_OVERLAY), 68 => s.p(ROOT_PROGRAM), 69 => s.p(ROOT_FOLDER), _ => 0 }
+}
+
+/// Makes a path from the guest into a spot.
+pub fn resolve<S: Sys>(s: &S, path: Wide) -> Result<Spot, u64> {
+    if path.count == 0 { return Err(OBJECT_PATH_NOT_FOUND); }
+    locate(s, full(s, path))
+}
+
+/// Whether a name fits a pattern with `*` and `?`, and the forms `<`, `>` and `"` that FindFirstFile makes of them.
+pub fn fits(name: Wide, pattern: Wide) -> bool {
+    if pattern.count == 0 || pattern.is(b"*") || pattern.is(b"*.*") { return true; }
+    let (mut n, mut p) = (0u64, 0u64);
+    // Where the last star was, and how much of the name it has.
+    let (mut star, mut from) = (0xFFFFFFFFu64, 0u64);
+    loop {
+        let c = pattern.get(p);
+        if p < pattern.count && (c == 42 || c == 60) { star = p; from = n; p += 1; continue; }
+        if n < name.count {
+            if p < pattern.count && (c == 63 || c == 62 || text::upper(c) == text::upper(name.get(n)) || (c == 34 && name.get(n) == DOT)) {
+                n += 1;
+                p += 1;
+                continue;
+            }
+        } else {
+            // A question mark is nothing at the end.
+            while p < pattern.count && (pattern.get(p) == 63 || pattern.get(p) == 62 || pattern.get(p) == 42 || pattern.get(p) == 60
+                || pattern.get(p) == 34) { p += 1; }
+            // `name.*` fits a name without a dot.
+            if p == pattern.count || (p + 2 == pattern.count && pattern.get(p) == DOT && pattern.get(p + 1) == 42) { return true; }
+        }
+        if star == 0xFFFFFFFF || from >= name.count { return false; }
+        from += 1;
+        n = from;
+        p = star + 1;
+    }
+}
+
+/// `C:\Windows\System32` and the like, for functions that tell where things are.
+pub fn system_folder<S: Sys>(s: &S) -> Wide { ascii(s, b"C:\\Windows\\System32") }

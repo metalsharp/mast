@@ -1,0 +1,302 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The effects on macOS.
+
+use crate::effects::*;
+use crate::host;
+use crate::own::{Buffer, fill, keep, scratch};
+use crate::state::*;
+use crate::vm;
+
+#[derive(Clone, Copy)]
+pub struct Mac { pub thread: u64 }
+
+impl Place for Mac { fn thread(&self) -> u64 { self.thread } }
+
+impl GuestMem for Mac {
+    fn span(&self, at: u64, size: u64, need: u64) -> Result<u64, Fault> {
+        vm::check(self.t(PAGES), at, size, need)?;
+        Ok(at)
+    }
+}
+
+const FAILED: u64 = 0xFFFFFFFFFFFFFFFF;
+// PROT_READ, PROT_WRITE; MAP_PRIVATE, MAP_FIXED, MAP_NORESERVE, MAP_ANON.
+const READ_WRITE: u64 = 3;
+const PRIVATE: u64 = 0x2;
+const FIXED: u64 = 0x10;
+const NORESERVE: u64 = 0x40;
+const ANONYMOUS: u64 = 0x1000;
+
+/// Takes a place for the guest, over whatever the host has there.
+pub fn reserve(at: u64, size: u64) -> bool {
+    host::mmap(at, size, 0, PRIVATE | FIXED | NORESERVE | ANONYMOUS, FAILED, 0) == at
+}
+/// Memory of the host's that costs nothing before it is touched.
+pub fn large(size: u64) -> u64 { host::mmap(0, size, READ_WRITE, PRIVATE | NORESERVE | ANONYMOUS, FAILED, 0) }
+
+impl Vm for Mac {
+    fn commit(&self, at: u64, size: u64) -> bool { host::mprotect(at, size, READ_WRITE) & 0xFFFFFFFF == 0 }
+    fn decommit(&self, at: u64, size: u64) { reserve(at, size); }
+}
+
+fn number() -> u64 { peek32(host::error()) }
+/// The result of a call that gives -1 for an error.
+fn done(result: u64) -> Done { if result == FAILED { Err(number()) } else { Ok(result) } }
+/// The same where the result has 32 bits.
+fn done32(result: u64) -> Done { done(signed32(result)) }
+
+/// A file by a path of the host's, for the launcher's arguments. The program's own paths go through `open`.
+pub fn open_path(path: u64, flags: u64) -> Done { done32(host::open(path, flags | 0x1000000, 0)) }
+
+const EPOCH: u64 = 116444736000000000;
+fn time(at: u64) -> u64 { peek(at).wrapping_mul(10000000).wrapping_add(peek(at + 8) / 100).wrapping_add(EPOCH) }
+fn put_time(at: u64, units: u64) {
+    let since = units.wrapping_sub(EPOCH);
+    poke(at, since / 10000000);
+    poke(at + 8, since % 10000000 * 100);
+}
+
+fn stat_at(b: u64) -> Stat {
+    Stat {
+        kind: (peek16(b + 4) >> 12) & 15, size: peek(b + 96), allocated: peek(b + 104) * 512,
+        created: time(b + 80), accessed: time(b + 32), written: time(b + 48), changed: time(b + 64),
+        id: peek(b + 8), volume: peek32(b), links: peek16(b + 6), flags: peek32(b + 116),
+        writable: peek16(b + 4) & 0o200 != 0,
+    }
+}
+
+// O_RESOLVE_BENEATH and O_CLOEXEC; AT_RESOLVE_BENEATH and AT_REMOVEDIR.
+const BENEATH: u64 = 0x1000 | 0x1000000;
+const AT_BENEATH: u64 = 0x2000;
+const AT_FOLDER: u64 = 0x80;
+
+fn zero_ended(text: &[u8], to: u64) { for i in 0..text.len() { poke8(to + i as u64, text[i] as u64); } poke8(to + text.len() as u64, 0); }
+
+impl Fs for Mac {
+    fn open(&self, root: u64, path: u64, flags: u64) -> Done { done32(host::openat(root, path, flags | BENEATH, 0o644)) }
+    fn close(&self, file: u64) { host::close(file); }
+    fn read(&self, file: u64, to: u64, size: u64, offset: Option<u64>) -> Done {
+        loop {
+            let r = done(match offset { Some(o) => host::pread(file, to, size, o), None => host::read(file, to, size) });
+            if r != Err(4) { return r; }
+        }
+    }
+    fn write(&self, file: u64, from: u64, size: u64, offset: Option<u64>) -> Done {
+        let mut sent = 0u64;
+        loop {
+            let left = size - sent;
+            let r = done(match offset {
+                Some(o) => host::pwrite(file, from + sent, left, o + sent),
+                None => host::write(file, from + sent, left),
+            });
+            match r {
+                Ok(n) => { sent += n; if sent >= size || n == 0 { return Ok(sent); } }
+                Err(4) => {}
+                Err(e) => return if sent != 0 { Ok(sent) } else { Err(e) },
+            }
+        }
+    }
+    fn seek(&self, file: u64, offset: u64, whence: u64) -> Done { done(host::lseek(file, offset, whence)) }
+    fn stat(&self, root: u64, path: u64) -> Result<Stat, u64> {
+        let b = scratch(self, 144);
+        done32(host::fstatat(root, path, b, AT_BENEATH))?;
+        Ok(stat_at(b))
+    }
+    fn stat_open(&self, file: u64) -> Result<Stat, u64> {
+        let b = scratch(self, 144);
+        done32(host::fstat(file, b))?;
+        Ok(stat_at(b))
+    }
+    fn resize(&self, file: u64, size: u64) -> Done { done32(host::ftruncate(file, size)) }
+    fn flush(&self, file: u64) -> Done { done32(host::fsync(file)) }
+    fn make_folder(&self, root: u64, path: u64) -> Done { done32(host::mkdirat(root, path, 0o755)) }
+    fn remove(&self, root: u64, path: u64, folder: bool) -> Done {
+        done32(host::unlinkat(root, path, AT_BENEATH | if folder { AT_FOLDER } else { 0 }))
+    }
+    fn rename(&self, root: u64, from: u64, to_root: u64, to: u64) -> Done { done32(host::renameat(root, from, to_root, to)) }
+    fn list(&self, file: u64) -> Result<(u64, u64), u64> {
+        // The stream closes its descriptor, so it gets its own.
+        let own = done32(host::dup(file))?;
+        let stream = host::fdopendir(own);
+        if stream == 0 {
+            let e = number();
+            host::close(own);
+            return Err(e);
+        }
+        host::rewinddir(stream);
+        let mut names = Buffer::new(self);
+        loop {
+            let entry = host::readdir(stream);
+            if entry == 0 { break; }
+            let size = peek16(entry + 18);
+            names.byte(peek8(entry + 20));
+            names.bytes(entry + 21, size);
+            names.byte(0);
+        }
+        host::closedir(stream);
+        Ok((names.at, names.size))
+    }
+    fn set_times(&self, file: u64, accessed: u64, written: u64) -> Done {
+        let b = scratch(self, 32);
+        put_time(b, accessed);
+        put_time(b + 16, written);
+        done32(host::futimens(file, b))
+    }
+    fn attribute(&self, file: u64, name: &[u8], to: u64, size: u64) -> Done {
+        let n = scratch(self, 128);
+        zero_ended(name, n);
+        done(host::fgetxattr(file, n, to, size, 0, 0))
+    }
+    fn set_attribute(&self, file: u64, name: &[u8], from: u64, size: u64) -> Done {
+        let n = scratch(self, 128);
+        zero_ended(name, n);
+        done32(host::fsetxattr(file, n, from, size, 0, 0))
+    }
+    fn terminal(&self, file: u64) -> bool { host::isatty(file) & 0xFFFFFFFF == 1 }
+    fn minds_case(&self, file: u64) -> bool { host::fpathconf(file, 11) & 0xFFFFFFFF == 1 } // _PC_CASE_SENSITIVE
+    fn set_mode(&self, file: u64, writable: bool) -> Done { done32(host::fchmod(file, if writable { 0o644 } else { 0o444 })) }
+    fn set_flags(&self, file: u64, flags: u64) -> Done { done32(host::fchflags(file, flags)) }
+    fn lock(&self, file: u64, alone: bool) -> bool { host::flock(file, if alone { 2 } else { 1 } | 4) & 0xFFFFFFFF == 0 }
+    fn space(&self, file: u64) -> (u64, u64) {
+        // struct statfs: f_bsize, then f_blocks, f_bfree and f_bavail.
+        let b = scratch(self, 2400);
+        if host::fstatfs(file, b) & 0xFFFFFFFF != 0 { return (0, 0); }
+        (peek(b + 8) * peek32(b), peek(b + 24) * peek32(b))
+    }
+    fn temporary(&self) -> u64 {
+        if self.p(ROOT_TEMP) == 0 {
+            let mut b = Buffer::new(self);
+            let n = scratch(self, 16);
+            zero_ended(b"TMPDIR", n);
+            let place = host::getenv(n);
+            if place != 0 { b.bytes(place, host::strlen(place)); } else { b.text(b"/tmp/"); }
+            b.text(b"/mast.XXXXXX");
+            let path = host::mkdtemp(b.ended());
+            if path == 0 { return 0; }
+            let kept = keep(b.size + 1);
+            host::memmove(kept, path, b.size + 1);
+            self.set_p(TEMP_PATH, kept);
+            match done32(host::open(path, O_FOLDER | 0x1000000, 0)) { Ok(fd) => self.set_p(ROOT_TEMP, fd), Err(_) => return 0 }
+        }
+        self.p(ROOT_TEMP)
+    }
+    fn remove_temporary(&self) { host::rmdir(self.p(TEMP_PATH)); }
+}
+
+impl Clock for Mac {
+    // CLOCK_REALTIME and CLOCK_MONOTONIC_RAW.
+    fn now(&self) -> u64 { host::clock_gettime_nsec_np(0) / 100 + EPOCH }
+    fn ticks(&self) -> u64 { host::clock_gettime_nsec_np(4) / 100 }
+    fn sleep(&self, units: u64) {
+        let b = scratch(self, 32);
+        poke(b, units / 10000000);
+        poke(b + 8, units % 10000000 * 100);
+        // An interrupted sleep goes on with what is left.
+        while host::nanosleep(b, b) & 0xFFFFFFFF != 0 && number() == 4 {}
+    }
+    fn ahead(&self, time: u64) -> (u64, bool) {
+        let b = scratch(self, 80);
+        poke(b, time);
+        host::localtime_r(b, b + 8);
+        (peek(b + 8 + 40), signed32(peek32(b + 8 + 32)).wrapping_sub(1) >> 63 == 0)
+    }
+}
+
+impl Guest for Mac {
+    fn call(&self, function: u64, arguments: &[u64]) -> Answer {
+        let (rip, rsp) = (self.t(RIP), self.t(RSP));
+        let count = arguments.len() as u64;
+        // The frame that a Windows function expects: a return address above a multiple of 16, and room for
+        // arguments, here sixteen. Above that is what an interrupt would push, so that an unwinder which comes to
+        // the stub at the return address finds its way to the code that called, see `tools/signatures.py`.
+        let top = rsp.wrapping_sub(0xC0) & !15;
+        let frame = top.wrapping_sub(8);
+        self.w64(frame, self.p(CALL_RETURN))?;
+        self.w64(top + 0x80, rip)?;
+        self.w64(top + 0x88, 0x33)?;
+        self.w64(top + 0x90, self.t(FLAGS))?;
+        self.w64(top + 0x98, rsp)?;
+        self.w64(top + 0xA0, 0x2B)?;
+        let mut i = 0u64;
+        while i < count {
+            let value = arguments[i as usize];
+            if i < 4 { self.set_t(match i { 0 => RCX, 1 => RDX, 2 => R8, _ => R9 }, value); }
+            else { self.w64(frame + 8 + 8 * i, value)?; }
+            i += 1;
+        }
+        self.set_t(RSP, frame);
+        self.set_t(RIP, function);
+        host::run_guest(self.thread);
+        self.set_t(RIP, rip);
+        self.set_t(RSP, rsp);
+        Ok(self.t(RAX))
+    }
+    fn resume(&self) -> ! { host::resume_guest(self.thread); loop {} }
+    fn exit(&self, code: u64) -> ! {
+        let report = self.p(REPORT);
+        if report != 0 {
+            let b = scratch(self, 8);
+            poke(b, code & 0xFFFFFFFF);
+            host::write(report - 1, b, 4);
+        }
+        host::exit(code & 0xFF);
+        loop {}
+    }
+}
+
+impl Machine for Mac {
+    fn random(&self, to: u64, size: u64) { host::arc4random_buf(to, size); }
+    fn tell(&self, text: u64, size: u64) {
+        let mut b = Buffer::new(self);
+        b.text(b"mast: ");
+        b.bytes(text, size);
+        b.byte(10);
+        host::write(2, b.at, b.size);
+    }
+    fn id(&self) -> u64 { host::getpid() & 0xFFFFFFFF }
+    fn processors(&self) -> u64 { system(self, b"hw.logicalcpu") & 0xFFFFFFFF }
+    fn memory(&self) -> u64 { system(self, b"hw.memsize") }
+    fn digits(&self, to: u64, room: u64, kind: u64, precision: u64, bits: u64) -> u64 {
+        host::format_double(to, room, kind, precision, bits) & 0xFFFFFFFF
+    }
+    fn parse(&self, text: u64) -> (u64, u64) {
+        let end = scratch(self, 8);
+        let value = host::strtod(text, end);
+        (value, peek(end))
+    }
+    fn window(&self, file: u64) -> (u64, u64) {
+        // TIOCGWINSZ: rows, then columns.
+        let b = scratch(self, 8);
+        poke(b, 0);
+        host::ioctl(file, 0x40087468, b);
+        if peek16(b) == 0 || peek16(b + 2) == 0 { (80, 25) } else { (peek16(b + 2), peek16(b)) }
+    }
+    fn terminal_mode(&self, file: u64, set: Option<u64>) -> u64 {
+        // struct termios: c_lflag is the fourth of its 64-bit words. ICANON is 0x100 and ECHO 8.
+        let b = scratch(self, 80);
+        fill(b, 0, 80);
+        if host::tcgetattr(file, b) & 0xFFFFFFFF != 0 { return 0; }
+        let old = peek(b + 24);
+        match set {
+            Some(mode) => {
+                poke(b + 24, (old & !0x108) | if mode & 1 != 0 { 0x100 } else { 0 } | if mode & 2 != 0 { 8 } else { 0 });
+                host::tcsetattr(file, 0, b);
+            }
+            None => {}
+        }
+        (if old & 0x100 != 0 { 1 } else { 0 }) | if old & 8 != 0 { 2 } else { 0 }
+    }
+}
+
+fn system(s: &Mac, name: &[u8]) -> u64 {
+    let b = scratch(s, 128);
+    poke(b, 0);
+    poke(b + 8, 8);
+    zero_ended(name, b + 16);
+    host::sysctlbyname(b + 16, b, b + 8, 0, 0);
+    peek(b)
+}
+
+impl Sys for Mac {}

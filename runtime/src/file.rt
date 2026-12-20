@@ -1,0 +1,576 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Files and folders, with Windows' rules over the layers.
+//!
+//! C: is two folders of the Mac's. What the container has comes before what the system layer has, and the system
+//! layer is never written: a file of it is copied up before its first change, and one that the program deletes
+//! gets a mark in the container, an empty file `.wh.NAME` beside where it would be. A mark stays when the name
+//! comes back, so that a new folder doesn't show what the old one had in the system layer.
+
+use crate::effects::*;
+use crate::object::{self, FILE};
+use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide, scratch};
+use crate::path::{self, CONSOLE, CONSOLE_IN, CONSOLE_OUT, NULL_DEVICE, Spot};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+// The fields of a file's object.
+pub const FD: u64 = 32;
+pub const ACCESS: u64 = 40;
+pub const SHARE: u64 = 48;
+pub const STATE: u64 = 56;
+pub const DEVICE: u64 = 64;
+pub const POSITION: u64 = 72;
+pub const ROOT: u64 = 80;
+pub const PATH: u64 = 88;
+pub const VOLUME: u64 = 96;
+pub const ID: u64 = 104;
+pub const LIST: u64 = 112;
+pub const LIST_SIZE: u64 = 120;
+pub const LIST_AT: u64 = 128;
+pub const FULL: u64 = 136; // a kept Wide
+pub const PATTERN: u64 = 160; // a kept Wide
+pub const DRIVE: u64 = 176;
+
+// The bits of STATE.
+pub const IS_FOLDER: u64 = 1;
+pub const DELETE_LATER: u64 = 2;
+/// The host can read it at any place.
+pub const SEEKS: u64 = 4;
+pub const STANDARD_STREAM: u64 = 8;
+
+pub const READ_DATA: u64 = 1;
+pub const WRITE_DATA: u64 = 2;
+pub const APPEND_DATA: u64 = 4;
+pub const DELETE: u64 = 0x10000;
+
+// How NtCreateFile goes about what is there.
+pub const SUPERSEDE: u64 = 0;
+pub const OPEN: u64 = 1;
+pub const CREATE: u64 = 2;
+pub const OPEN_IF: u64 = 3;
+pub const OVERWRITE: u64 = 4;
+pub const OVERWRITE_IF: u64 = 5;
+// And its options.
+pub const ONLY_FOLDER: u64 = 1;
+pub const ONLY_FILE: u64 = 0x40;
+pub const DELETE_ON_CLOSE: u64 = 0x1000;
+
+const TEMPORARY: &[u8] = b"users/user/appdata/local/temp";
+
+/// The GENERIC_ rights in a mask as a file's own.
+pub fn rights(mask: u64) -> u64 {
+    let mut r = mask & 0x1FFFFF;
+    if mask & 0x80000000 != 0 { r |= 0x120089; }
+    if mask & 0x40000000 != 0 { r |= 0x120116; }
+    if mask & 0x20000000 != 0 { r |= 0x1200A0; }
+    if mask & 0x12000000 != 0 { r |= 0x1F01FF; }
+    r
+}
+
+/// Where something is: the folder of the host's, the path in it, and what is there.
+#[derive(Clone, Copy)]
+pub struct Found { pub root: u64, pub path: u64, pub stat: Stat }
+
+fn bytes<S: Sys>(s: &S, parts: &[(u64, u64)]) -> u64 {
+    let mut b = Buffer::new(s);
+    for (at, size) in parts.iter() { b.bytes(*at, *size); }
+    b.ended()
+}
+fn size(path: u64) -> u64 { let mut n = 0u64; while peek8(path + n) != 0 { n += 1; } n }
+/// Where the last name of a path starts.
+fn name_at(path: u64) -> u64 {
+    let mut i = size(path);
+    while i > 0 && peek8(path + i - 1) != 47 { i -= 1; }
+    i
+}
+fn mark<S: Sys>(s: &S, path: u64, until: u64) -> u64 {
+    let mut start = until;
+    while start > 0 && peek8(path + start - 1) != 47 { start -= 1; }
+    let mut b = Buffer::new(s);
+    b.bytes(path, start);
+    b.text(b".wh.");
+    b.bytes(path + start, until - start);
+    b.ended()
+}
+
+/// The program's temporary folder isn't in the container: it goes when the process ends.
+fn temporary<S: Sys>(s: &S, path: u64) -> Option<u64> {
+    for i in 0..TEMPORARY.len() {
+        if text::lower(peek8(path + i as u64)) != TEMPORARY[i] as u64 { return None; }
+    }
+    let rest = path + TEMPORARY.len() as u64;
+    if peek8(rest) == 47 { Some(rest + 1) } else if peek8(rest) == 0 { let dot = scratch(s, 16); poke16(dot, 46); Some(dot) } else { None }
+}
+
+/// What a path below one root is, in whatever case its names are.
+fn look<S: Sys>(s: &S, root: u64, path: u64) -> Result<Found, u64> {
+    match s.stat(root, path) {
+        Ok(stat) => return Ok(Found { root, path, stat }),
+        Err(e) => if e != 2 || !s.minds_case(root) { return Err(e); },
+    }
+    // On a volume that minds case each name is looked for in its folder.
+    let mut real = Buffer::new(s);
+    let (mut i, whole) = (0u64, size(path));
+    while i < whole {
+        let mut j = i;
+        while j < whole && peek8(path + j) != 47 { j += 1; }
+        let folder = if real.size == 0 { let dot = scratch(s, 16); poke16(dot, 46); dot } else { real.ended() };
+        let file = s.open(root, folder, O_READ | O_FOLDER)?;
+        let names = s.list(file);
+        s.close(file);
+        let (at, length) = names?;
+        let (wanted, _) = text::widen(s, text::UTF8, path + i, j - i);
+        let mut k = 0u64;
+        let mut hit = 0u64;
+        while k < length && hit == 0 {
+            let n = size(at + k + 1);
+            let (name, _) = text::widen(s, text::UTF8, at + k + 1, n);
+            if text::same(name, wanted) { hit = at + k + 1; }
+            k += n + 2;
+        }
+        if hit == 0 { return Err(2); }
+        if real.size != 0 { real.byte(47); }
+        real.bytes(hit, size(hit));
+        i = j + 1;
+    }
+    let path = real.ended();
+    let stat = s.stat(root, path)?;
+    Ok(Found { root, path, stat })
+}
+
+/// Whether the container has a mark for this path of C: or for a folder that it is in.
+fn hidden<S: Sys>(s: &S, path: u64) -> bool {
+    let mut i = 0u64;
+    loop {
+        while peek8(path + i) != 0 && peek8(path + i) != 47 { i += 1; }
+        if look(s, s.p(ROOT_OVERLAY), mark(s, path, i)).is_ok() { return true; }
+        if peek8(path + i) == 0 { return false; }
+        i += 1;
+    }
+}
+
+/// What a path names, in the layers' order.
+pub fn find<S: Sys>(s: &S, drive: u64, path: u64) -> Result<Found, u64> {
+    let mut path = path;
+    let mut root = path::root(s, drive);
+    let mut below = if drive == 67 { s.p(ROOT_SYSTEM) } else { 0 };
+    if drive == 67 {
+        match temporary(s, path) {
+            Some(rest) => { path = rest; root = s.temporary(); below = 0; if root == 0 { return Err(INSUFFICIENT_RESOURCES); } }
+            None => {}
+        }
+    }
+    match look(s, root, path) { Ok(f) => return Ok(f), Err(e) => if e != 2 && e != 20 { return Err(from_host(e)); } }
+    if below != 0 && !hidden(s, path) {
+        match look(s, below, path) { Ok(f) => return Ok(f), Err(_) => {} }
+    }
+    let last = name_at(path);
+    if last == 0 { return Err(OBJECT_NAME_NOT_FOUND); }
+    let folder = bytes(s, &[(path, last - 1)]);
+    let kind = if drive == 67 && below == 0 {
+        match look(s, root, folder) { Ok(f) => f.stat.kind, Err(_) => 0 }
+    } else { match find(s, drive, folder) { Ok(f) => f.stat.kind, Err(_) => 0 } };
+    Err(if kind == FOLDER { OBJECT_NAME_NOT_FOUND } else { OBJECT_PATH_NOT_FOUND })
+}
+
+/// Where a new file of this path goes. Folders that only the system layer has are made in the container first.
+fn place<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
+    if drive == 67 {
+        match temporary(s, path) { Some(rest) => return (s.temporary(), rest), None => {} }
+        let root = s.p(ROOT_OVERLAY);
+        let last = name_at(path);
+        if last != 0 {
+            let folder = bytes(s, &[(path, last - 1)]);
+            match look(s, root, folder) {
+                Ok(f) => return (root, bytes(s, &[(f.path, size(f.path)), (path + last - 1, size(path) - last + 1)])),
+                Err(_) => { let (r, p) = place(s, drive, folder); s.make_folder(r, p); }
+            }
+        }
+        return (root, path);
+    }
+    let root = path::root(s, drive);
+    let last = name_at(path);
+    if last != 0 {
+        match look(s, root, bytes(s, &[(path, last - 1)])) {
+            Ok(f) => return (root, bytes(s, &[(f.path, size(f.path)), (path + last - 1, size(path) - last + 1)])),
+            Err(_) => {}
+        }
+    }
+    (root, path)
+}
+
+/// Copies a file or folder of the system layer into the container, as the program is about to change it.
+fn copy_up<S: Sys>(s: &S, path: u64, found: Found) -> Result<Found, u64> {
+    let (root, to) = place(s, 67, path);
+    if found.stat.kind == FOLDER {
+        s.make_folder(root, to).map_err(from_host)?;
+    } else {
+        let from = s.open(found.root, found.path, O_READ).map_err(from_host)?;
+        let file = match s.open(root, to, O_WRITE | O_CREATE | O_EXCLUSIVE) { Ok(f) => f, Err(e) => { s.close(from); return Err(from_host(e)); } };
+        let result = copy_all(s, from, file);
+        s.close(from);
+        s.close(file);
+        match result { Ok(_) => {}, Err(e) => { s.remove(root, to, false); return Err(from_host(e)); } }
+    }
+    look(s, root, to).map_err(from_host)
+}
+
+pub fn copy_all<S: Sys>(s: &S, from: u64, to: u64) -> Done {
+    let room = 0x40000u64;
+    let b = keep(room);
+    let mut at = 0u64;
+    let result = loop {
+        match s.read(from, b, room, Some(at)) {
+            Ok(0) => break Ok(at),
+            Ok(n) => match s.write(to, b, n, Some(at)) { Ok(_) => at += n, Err(e) => break Err(e) },
+            Err(e) => break Err(e),
+        }
+    };
+    give_back(b);
+    result
+}
+
+/// Whether other open files of the process let this one be opened so.
+fn shared<S: Sys>(s: &S, stat: &Stat, access: u64, share: u64) -> bool {
+    let mut i = 2u64;
+    while i < s.p(HANDLE_LIMIT) {
+        let o = peek(s.p(HANDLES) + 8 * i);
+        if o != 0 && peek(o + object::TYPE) == FILE && peek(o + ID) == stat.id && peek(o + VOLUME) == stat.volume && peek(o + DEVICE) == 0 {
+            if clash(access, peek(o + SHARE)) || clash(peek(o + ACCESS), share) { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+fn clash(access: u64, share: u64) -> bool {
+    (access & 0x21 != 0 && share & 1 == 0) || (access & 6 != 0 && share & 2 == 0) || (access & DELETE != 0 && share & 4 == 0)
+}
+
+fn device<S: Sys>(s: &S, spot: Spot, access: u64) -> Answer {
+    let kind = if spot.drive == CONSOLE { if access & WRITE_DATA != 0 { CONSOLE_OUT } else { CONSOLE_IN } } else { spot.drive };
+    let o = object::new(FILE);
+    poke(o + DEVICE, kind);
+    poke(o + FD, if kind == CONSOLE_IN { 0 } else { 1 });
+    poke(o + ACCESS, access);
+    poke(o + SHARE, 7);
+    object::open(s, o)
+}
+
+/// NtCreateFile: a handle, and 0 to 3 for what it did: superseded, opened, created, overwritten.
+pub fn create<S: Sys>(s: &S, spot: Spot, wanted: u64, attributes: u64, share: u64, how: u64, options: u64) -> Result<(u64, u64), u64> {
+    let access = rights(wanted);
+    if spot.drive <= CONSOLE {
+        return match device(s, spot, access) { Ok(h) => Ok((h, 1)), Err(_) => Err(NO_MEMORY) };
+    }
+    if options & (ONLY_FOLDER | ONLY_FILE) == ONLY_FOLDER | ONLY_FILE || how > OVERWRITE_IF { return Err(INVALID_PARAMETER); }
+    // A name with a separator at its end can only be a folder.
+    let ended = spot.full.count > 3 && spot.full.get(spot.full.count - 1) == 92;
+    let writes = access & (WRITE_DATA | APPEND_DATA) != 0;
+    let mut did = 1u64;
+    let mut found = match find(s, spot.drive, spot.path) {
+        Ok(f) => {
+            if how == CREATE { return Err(OBJECT_NAME_COLLISION); }
+            let folder = f.stat.kind == FOLDER;
+            if options & ONLY_FOLDER != 0 && !folder { return Err(NOT_A_DIRECTORY); }
+            if options & ONLY_FILE != 0 && folder { return Err(FILE_IS_A_DIRECTORY); }
+            if ended && !folder { return Err(OBJECT_NAME_INVALID); }
+            let replaces = how == SUPERSEDE || how == OVERWRITE || how == OVERWRITE_IF;
+            if replaces && folder { return Err(OBJECT_NAME_COLLISION); }
+            if !folder && f.root != s.p(ROOT_SYSTEM) && !f.stat.writable && (writes || replaces || options & DELETE_ON_CLOSE != 0) {
+                return Err(ACCESS_DENIED);
+            }
+            if !shared(s, &f.stat, if replaces { access | WRITE_DATA } else { access }, share) { return Err(SHARING_VIOLATION); }
+            let up = if (writes || replaces || access & 0x110 != 0) && f.root == s.p(ROOT_SYSTEM) && (!folder || access & 0x110 != 0) { copy_up(s, spot.path, f)? } else { f };
+            if replaces { did = if how == SUPERSEDE { 0 } else { 3 }; }
+            up
+        }
+        Err(OBJECT_NAME_NOT_FOUND) => {
+            if how == OPEN || how == OVERWRITE { return Err(OBJECT_NAME_NOT_FOUND); }
+            if ended && options & ONLY_FOLDER == 0 { return Err(OBJECT_NAME_INVALID); }
+            let (root, path) = place(s, spot.drive, spot.path);
+            did = 2;
+            if options & ONLY_FOLDER != 0 { s.make_folder(root, path).map_err(from_host)?; }
+            else {
+                let file = s.open(root, path, O_WRITE | O_CREATE | O_EXCLUSIVE).map_err(from_host)?;
+                s.close(file);
+            }
+            look(s, root, path).map_err(from_host)?
+        }
+        Err(e) => return Err(e),
+    };
+    let folder = found.stat.kind == FOLDER;
+    let mode = if folder { O_READ | O_FOLDER } else if writes || did != 1 { O_BOTH } else { O_READ };
+    let file = s.open(found.root, found.path, mode).map_err(from_host)?;
+    if did == 0 || did == 3 { s.resize(file, 0).map_err(from_host)?; }
+    if did != 1 && !folder {
+        if attributes & 2 != 0 { s.set_flags(file, 0x8000); }
+        if attributes & 1 != 0 { s.set_mode(file, false); }
+    }
+    let o = object::new(FILE);
+    poke(o + FD, file);
+    poke(o + ACCESS, access);
+    poke(o + SHARE, share);
+    poke(o + STATE, (if folder { IS_FOLDER } else if found.stat.kind == PLAIN { SEEKS } else { 0 })
+        | if options & DELETE_ON_CLOSE != 0 { DELETE_LATER } else { 0 });
+    poke(o + ROOT, found.root);
+    let kept = keep(size(spot.path) + 1);
+    copy(kept, spot.path, size(spot.path));
+    poke(o + PATH, kept);
+    poke(o + DRIVE, spot.drive);
+    poke(o + VOLUME, found.stat.volume);
+    poke(o + ID, found.stat.id);
+    let full = keep_wide(spot.full);
+    poke(o + FULL, full.at);
+    poke(o + FULL + 8, full.count);
+    match object::open(s, o) { Ok(h) => Ok((h, did)), Err(_) => Err(NO_MEMORY) }
+}
+
+/// What happens when the last handle of a file closes.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    if peek(o + DEVICE) == 0 && peek(o + STATE) & STANDARD_STREAM == 0 { s.close(peek(o + FD)); }
+    if peek(o + STATE) & DELETE_LATER != 0 { remove(s, peek(o + DRIVE), peek(o + PATH), peek(o + STATE) & IS_FOLDER != 0); }
+    for field in [PATH, FULL, PATTERN, LIST].iter() { if peek(o + *field) != 0 { give_back(peek(o + *field)); } }
+}
+
+/// The names in a folder of the guest's, over the layers: each a byte for its kind, UTF-8 and a zero.
+pub fn names<S: Sys>(s: &S, drive: u64, path: u64) -> Result<(u64, u64), u64> {
+    let found = find(s, drive, path)?;
+    let (at, length) = list_of(s, found.root, found.path)?;
+    let mut b = Buffer::new(s);
+    let layered = drive == 67 && found.root != s.p(ROOT_TEMP);
+    let mut i = 0u64;
+    while i < length {
+        let n = size(at + i + 1);
+        if !(layered && marked(at + i + 1)) && !dots(at + i + 1) { b.bytes(at + i, n + 2); }
+        i += n + 2;
+    }
+    if layered && found.root == s.p(ROOT_OVERLAY) && !hidden(s, path) {
+        match look(s, s.p(ROOT_SYSTEM), path) {
+            Ok(lower) => {
+                let (more, count) = list_of(s, lower.root, lower.path)?;
+                let mut k = 0u64;
+                while k < count {
+                    let n = size(more + k + 1);
+                    if !dots(more + k + 1) && !has(s, at, length, more + k + 1, n) { b.bytes(more + k, n + 2); }
+                    k += n + 2;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    Ok((b.at, b.size))
+}
+fn list_of<S: Sys>(s: &S, root: u64, path: u64) -> Result<(u64, u64), u64> {
+    let file = s.open(root, path, O_READ | O_FOLDER).map_err(from_host)?;
+    let names = s.list(file).map_err(from_host);
+    s.close(file);
+    names
+}
+/// Whether the runtime itself put this name there: a mark, or the hive.
+fn marked(name: u64) -> bool { peek32(name) == 0x2E68772E || (peek32(name) == 0x73616D2E && peek16(name + 4) == 0x2E74) }
+fn dots(name: u64) -> bool { peek8(name) == 46 && (peek8(name + 1) == 0 || (peek8(name + 1) == 46 && peek8(name + 2) == 0)) }
+/// Whether a list has a name or a mark for it.
+fn has<S: Sys>(s: &S, at: u64, length: u64, name: u64, count: u64) -> bool {
+    let (wanted, _) = text::widen(s, text::UTF8, name, count);
+    let mut i = 0u64;
+    while i < length {
+        let n = size(at + i + 1);
+        let skip = if marked(at + i + 1) { 4 } else { 0 };
+        let (other, _) = text::widen(s, text::UTF8, at + i + 1 + skip, n - skip);
+        if text::same(other, wanted) { return true; }
+        i += n + 2;
+    }
+    false
+}
+
+/// Deletes a file or an empty folder: from the container, and with a mark if the system layer has it too.
+pub fn remove<S: Sys>(s: &S, drive: u64, path: u64, folder: bool) -> Result<(), u64> {
+    let found = find(s, drive, path)?;
+    if folder {
+        let (_, count) = names(s, drive, path)?;
+        if count != 0 { return Err(DIRECTORY_NOT_EMPTY); }
+    }
+    if found.root != s.p(ROOT_SYSTEM) {
+        if folder && drive == 67 {
+            // Only marks are left in it.
+            let (at, length) = list_of(s, found.root, found.path)?;
+            let mut i = 0u64;
+            while i < length {
+                let n = size(at + i + 1);
+                if marked(at + i + 1) { s.remove(found.root, bytes(s, &[(found.path, size(found.path)), (slash(s), 1), (at + i + 1, n)]), false); }
+                i += n + 2;
+            }
+        }
+        s.remove(found.root, found.path, folder).map_err(from_host)?;
+        if drive != 67 || found.root == s.p(ROOT_TEMP) || hidden(s, path) || look(s, s.p(ROOT_SYSTEM), path).is_err() { return Ok(()); }
+    }
+    let (root, to) = place(s, 67, path);
+    let file = s.open(root, mark(s, to, size(to)), O_WRITE | O_CREATE).map_err(from_host)?;
+    s.close(file);
+    Ok(())
+}
+fn slash<S: Sys>(s: &S) -> u64 { let b = scratch(s, 16); poke8(b, 47); b }
+
+/// Renames what an open file is. `over` lets it replace a file.
+pub fn rename<S: Sys>(s: &S, o: u64, to: Spot, over: bool) -> Result<(), u64> {
+    let (drive, path) = (peek(o + DRIVE), peek(o + PATH));
+    let folder = peek(o + STATE) & IS_FOLDER != 0;
+    if to.drive <= CONSOLE { return Err(OBJECT_NAME_INVALID); }
+    let mut from = find(s, drive, path)?;
+    match find(s, to.drive, to.path) {
+        Ok(f) => if f.stat.id != from.stat.id || f.stat.volume != from.stat.volume {
+            if !over { return Err(OBJECT_NAME_COLLISION); }
+            if f.stat.kind == FOLDER || folder { return Err(ACCESS_DENIED); }
+            if !f.stat.writable { return Err(ACCESS_DENIED); }
+            remove(s, to.drive, to.path, false)?;
+        },
+        Err(OBJECT_NAME_NOT_FOUND) => {}
+        Err(e) => return Err(e),
+    }
+    let below = drive == 67 && from.root != s.p(ROOT_TEMP) && !hidden(s, path) && look(s, s.p(ROOT_SYSTEM), path).is_ok();
+    // A folder with a part in the system layer would have to be copied whole.
+    if below && folder { return Err(ACCESS_DENIED); }
+    let (root, target) = place(s, to.drive, to.path);
+    if from.root == s.p(ROOT_SYSTEM) { from = copy_up(s, path, from)?; }
+    s.rename(from.root, from.path, root, target).map_err(from_host)?;
+    if below {
+        let (r, p) = place(s, 67, path);
+        match s.open(r, mark(s, p, size(p)), O_WRITE | O_CREATE) { Ok(file) => s.close(file), Err(e) => return Err(from_host(e)) }
+    }
+    let kept = keep(size(to.path) + 1);
+    copy(kept, to.path, size(to.path));
+    give_back(peek(o + PATH));
+    poke(o + PATH, kept);
+    poke(o + DRIVE, to.drive);
+    poke(o + ROOT, root);
+    give_back(peek(o + FULL));
+    let full = keep_wide(to.full);
+    poke(o + FULL, full.at);
+    poke(o + FULL + 8, full.count);
+    Ok(())
+}
+
+/// The FILE_ATTRIBUTE_ bits.
+pub fn attributes<S: Sys>(s: &S, root: u64, stat: &Stat) -> u64 {
+    let hidden = if stat.flags & 0x8000 != 0 { 2 } else { 0 };
+    if stat.kind == FOLDER { return 0x10 | hidden; }
+    0x20 | hidden | if stat.writable || root == s.p(ROOT_SYSTEM) { 0 } else { 1 }
+}
+
+pub fn set_attributes<S: Sys>(s: &S, o: u64, bits: u64) -> Result<(), u64> {
+    let stat = s.stat_open(peek(o + FD)).map_err(from_host)?;
+    let flags = (stat.flags & !0x8000) | if bits & 2 != 0 { 0x8000 } else { 0 };
+    if flags != stat.flags { s.set_flags(peek(o + FD), flags).map_err(from_host)?; }
+    if stat.kind != FOLDER && (bits & 1 == 0) != stat.writable { s.set_mode(peek(o + FD), bits & 1 == 0).map_err(from_host)?; }
+    Ok(())
+}
+
+pub const HERE: u64 = 0xFFFFFFFFFFFFFFFE;
+pub const END: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// Reads into memory that was checked. END_OF_FILE is an error, as NtReadFile has it.
+pub fn read<S: Sys>(s: &S, o: u64, to: u64, count: u64, offset: Option<u64>) -> Result<u64, u64> {
+    if peek(o + ACCESS) & (READ_DATA | 0x20) == 0 { return Err(ACCESS_DENIED); }
+    if peek(o + STATE) & IS_FOLDER != 0 { return Err(INVALID_DEVICE_REQUEST); }
+    match peek(o + DEVICE) {
+        NULL_DEVICE => return Err(END_OF_FILE),
+        CONSOLE_IN => return crate::console::read_bytes(s, to, count),
+        CONSOLE_OUT => return Err(INVALID_HANDLE),
+        _ => {}
+    }
+    if peek(o + STATE) & SEEKS == 0 {
+        let n = s.read(peek(o + FD), to, count, None).map_err(from_host)?;
+        return if n == 0 && count != 0 { Err(PIPE_BROKEN) } else { Ok(n) };
+    }
+    let at = match offset { Some(x) => if x == HERE { position(s, o) } else { x }, None => position(s, o) };
+    if negative(at) { return Err(INVALID_PARAMETER); }
+    let n = s.read(peek(o + FD), to, count, Some(at)).map_err(from_host)?;
+    set_position(s, o, at + n);
+    if n == 0 && count != 0 { Err(END_OF_FILE) } else { Ok(n) }
+}
+
+pub fn write<S: Sys>(s: &S, o: u64, from: u64, count: u64, offset: Option<u64>) -> Result<u64, u64> {
+    let access = peek(o + ACCESS);
+    if access & (WRITE_DATA | APPEND_DATA) == 0 { return Err(ACCESS_DENIED); }
+    match peek(o + DEVICE) {
+        NULL_DEVICE => return Ok(count),
+        CONSOLE_OUT => return crate::console::write_bytes(s, peek(o + FD), from, count),
+        CONSOLE_IN => return Err(INVALID_HANDLE),
+        _ => {}
+    }
+    if peek(o + STATE) & SEEKS == 0 { return s.write(peek(o + FD), from, count, None).map_err(from_host); }
+    let at = match offset { Some(x) => if x == HERE { position(s, o) } else { x }, None => position(s, o) };
+    let at = if at == END || access & WRITE_DATA == 0 { s.stat_open(peek(o + FD)).map_err(from_host)?.size } else { at };
+    if negative(at) { return Err(INVALID_PARAMETER); }
+    let n = s.write(peek(o + FD), from, count, Some(at)).map_err(from_host)?;
+    set_position(s, o, at + n);
+    Ok(n)
+}
+
+/// A file that the process got as input or output keeps the host's position, which others may share.
+pub fn position<S: Sys>(s: &S, o: u64) -> u64 {
+    if peek(o + STATE) & STANDARD_STREAM != 0 {
+        return match s.seek(peek(o + FD), 0, 1) { Ok(at) => at, Err(_) => 0 };
+    }
+    peek(o + POSITION)
+}
+pub fn set_position<S: Sys>(s: &S, o: u64, at: u64) {
+    if peek(o + STATE) & STANDARD_STREAM != 0 { s.seek(peek(o + FD), at, 0); } else { poke(o + POSITION, at); }
+}
+
+/// The next name in an open folder that fits its pattern: its kind, name and what it is.
+pub fn next<S: Sys>(s: &S, o: u64) -> Result<(Wide, Found), u64> {
+    if peek(o + LIST) == 0 {
+        let mut b = Buffer::new(s);
+        // Windows gives these two first, but not for a drive's root.
+        if peek8(peek(o + PATH)) != 46 { b.byte(4); b.text(b"."); b.byte(0); b.byte(4); b.text(b".."); b.byte(0); }
+        let (at, count) = names(s, peek(o + DRIVE), peek(o + PATH))?;
+        b.bytes(at, count);
+        let kept = keep(b.size + 1);
+        copy(kept, b.at, b.size);
+        poke(o + LIST, kept);
+        poke(o + LIST_SIZE, b.size);
+        poke(o + LIST_AT, 0);
+    }
+    let pattern = Wide { at: peek(o + PATTERN), count: peek(o + PATTERN + 8) };
+    loop {
+        let i = peek(o + LIST_AT);
+        if i >= peek(o + LIST_SIZE) { return Err(NO_MORE_FILES); }
+        let name = peek(o + LIST) + i + 1;
+        let n = size(name);
+        poke(o + LIST_AT, i + n + 2);
+        let (wide, _) = text::widen(s, text::UTF8, name, n);
+        if !path::fits(wide, pattern) { continue; }
+        let folder = peek(o + PATH);
+        let path = if dots(name) { folder } else if peek8(folder) == 46 && peek8(folder + 1) == 0 { name }
+            else { bytes(s, &[(folder, size(folder)), (slash(s), 1), (name, n)]) };
+        match find(s, peek(o + DRIVE), path) { Ok(f) => return Ok((wide, f)), Err(_) => {} }
+    }
+}
+
+pub fn set_pattern(o: u64, pattern: Wide) {
+    if peek(o + PATTERN) != 0 { give_back(peek(o + PATTERN)); }
+    let kept = keep_wide(pattern);
+    poke(o + PATTERN, kept.at);
+    poke(o + PATTERN + 8, kept.count);
+}
+pub fn restart(o: u64) {
+    if peek(o + LIST) != 0 { give_back(peek(o + LIST)); }
+    poke(o + LIST, 0);
+}
+
+/// The object for a stream that the process was started with.
+pub fn standard<S: Sys>(s: &S, file: u64) -> Answer {
+    let o = object::new(FILE);
+    let terminal = s.terminal(file);
+    poke(o + FD, file);
+    poke(o + DEVICE, if !terminal { 0 } else if file == 0 { CONSOLE_IN } else { CONSOLE_OUT });
+    poke(o + ACCESS, if file == 0 { 0x120089 } else { 0x120196 });
+    poke(o + SHARE, 7);
+    let seeks = match s.stat_open(file) { Ok(stat) => stat.kind == PLAIN, Err(_) => return Ok(0) };
+    poke(o + STATE, STANDARD_STREAM | if seeks { SEEKS } else { 0 });
+    object::open(s, o)
+}

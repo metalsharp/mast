@@ -1,0 +1,780 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernelbase: errors, the process, its environment, modules, memory, locks and waiting.
+
+use crate::effects::*;
+use crate::exception;
+use crate::heap;
+use crate::module;
+use crate::nt;
+use crate::object::{self, EVENT, MUTANT, SEMAPHORE};
+use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
+use crate::path;
+use crate::pe;
+use crate::process;
+use crate::rtl::{self, last_error, set_last_error};
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+use crate::text;
+use crate::vm;
+
+// What the functions of kernel32 share.
+
+/// 0, with this error as the last one.
+pub fn fail<S: Sys>(s: &S, error: u64) -> Answer { set_last_error(s, error); Ok(0) }
+pub fn refuse<S: Sys>(s: &S, status: u64) -> Answer { poke32(s.t(TEB) + 0x1250, status); fail(s, win32(status)) }
+/// TRUE, or FALSE with the error of a status. The warnings count as errors.
+pub fn truth<S: Sys>(s: &S, status: u64) -> Answer { if status & 0x80000000 == 0 { Ok(1) } else { refuse(s, status) } }
+pub fn settle<S: Sys>(s: &S, r: Result<(), u64>) -> Answer { match r { Ok(()) => Ok(1), Err(e) => refuse(s, e) } }
+pub fn bool_of(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Text of the program's in its ANSI code page.
+pub fn narrow_in<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> {
+    let n = s.length(at, 1)?;
+    let p = s.span(at, n + 1, READ)?;
+    Ok(text::widen(s, text::ANSI, p, n).0)
+}
+/// The same where null is allowed, as an empty text.
+pub fn maybe_wide<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> { if at == 0 { Ok(Wide { at: 0, count: 0 }) } else { s.wide(at) } }
+pub fn maybe_narrow<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> { if at == 0 { Ok(Wide { at: 0, count: 0 }) } else { narrow_in(s, at) } }
+
+/// Gives text to a buffer of `room` units by the rule that most functions share: the units without the zero if it
+/// fits, and else how many it needs with it.
+pub fn put_wide<S: Sys>(s: &S, to: u64, room: u64, w: Wide) -> Answer {
+    if room <= w.count || to == 0 { return Ok(w.count + 1); }
+    s.give_wide(to, w)?;
+    Ok(w.count)
+}
+pub fn put_narrow<S: Sys>(s: &S, to: u64, room: u64, w: Wide) -> Answer {
+    let (at, size, _) = text::narrow(s, text::ANSI, w, 63);
+    if room <= size || to == 0 { return Ok(size + 1); }
+    s.give(to, at, size + 1)?;
+    Ok(size)
+}
+
+// Errors.
+
+pub fn GetLastError<S: Sys>(s: &S) -> Answer { Ok(last_error(s)) }
+pub fn SetLastError<S: Sys>(s: &S, code: u64) -> Answer { set_last_error(s, code); Ok(0) }
+pub fn GetErrorMode<S: Sys>(s: &S) -> Answer { Ok(s.p(ERROR_MODE)) }
+pub fn SetErrorMode<S: Sys>(s: &S, mode: u64) -> Answer { let old = s.p(ERROR_MODE); s.set_p(ERROR_MODE, mode); Ok(old) }
+pub fn SetThreadErrorMode<S: Sys>(s: &S, mode: u64, old: u64) -> Answer {
+    if mode & !0x8003 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.want32(old, s.p(ERROR_MODE))?;
+    s.set_p(ERROR_MODE, mode);
+    Ok(1)
+}
+pub fn RaiseException<S: Sys>(s: &S, code: u64, flags: u64, count: u64, from: u64) -> Answer {
+    let n = if from == 0 { 0 } else { least(count, 15) };
+    let list = if n == 0 { 0 } else { s.span(from, 8 * n, READ)? };
+    // The address that Windows gives is in RaiseException itself, so the state stays as it is.
+    exception::raise_with(s, code & !0x10000000, flags & 1, list, n)
+}
+pub fn SetUnhandledExceptionFilter<S: Sys>(s: &S, filter: u64) -> Answer { let old = s.p(TOP_FILTER); s.set_p(TOP_FILTER, filter); Ok(old) }
+pub fn UnhandledExceptionFilter<S: Sys>(s: &S, pointers: u64) -> Answer { let filter = s.p(TOP_FILTER); if filter != 0 { s.call(filter, &[pointers]) } else { Ok(1) } }
+pub fn IsDebuggerPresent<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn CheckRemoteDebuggerPresent<S: Sys>(s: &S, process: u64, to: u64) -> Answer {
+    match object::get(s, process, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) }
+}
+/// Without a debugger nobody gets the text, as on Windows. MAST_DEBUG_OUTPUT shows it.
+pub fn OutputDebugStringW<S: Sys>(s: &S, at: u64) -> Answer { if s.p(TRACE) != 0 { let w = maybe_wide(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); } Ok(0) }
+pub fn OutputDebugStringA<S: Sys>(s: &S, at: u64) -> Answer { if s.p(TRACE) != 0 { let w = maybe_narrow(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); } Ok(0) }
+
+const ARGUMENT_ARRAY: u64 = 0x2000;
+const FROM_MODULE: u64 = 0x800;
+const FROM_TEXT: u64 = 0x400;
+const FROM_SYSTEM: u64 = 0x1000;
+const IGNORE_INSERTS: u64 = 0x200;
+const ALLOCATE: u64 = 0x100;
+
+/// FormatMessage's work: the text, or an error.
+fn message<S: Sys>(s: &S, flags: u64, source: u64, id: u64, arguments: u64, narrow: bool) -> Result<Result<Wide, u64>, Fault> {
+    let pattern = if flags & FROM_TEXT != 0 { if narrow { narrow_in(s, source)? } else { s.wide(source)? } }
+        else if flags & FROM_SYSTEM != 0 {
+            match crate::messages::find(id) { Some(t) => { let mut b = Buffer::new(s); b.ascii(t); b.unit(13); b.unit(10); b.done() }, None => return Ok(Err(317)) }
+        } else if flags & FROM_MODULE != 0 {
+            let m = if source == 0 { module::nth(s, 0) } else { match module::at_base(s, source) { Some(m) => m, None => return Ok(Err(ERROR_BAD_HANDLE)) } };
+            match from_table(s, m, id) { Some(w) => w, None => return Ok(Err(317)) }
+        } else { return Ok(Err(ERROR_BAD_PARAMETER)); };
+    let width = flags & 0xFF;
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    // The place of the n-th argument: in an array, or in the list that a va_list points to.
+    let list = if arguments == 0 { 0 } else if flags & ARGUMENT_ARRAY != 0 { arguments } else { s.r64(arguments)? };
+    while i < pattern.count {
+        let c = pattern.get(i);
+        let d = pattern.get(i + 1);
+        if c == 37 && flags & IGNORE_INSERTS == 0 && i + 1 < pattern.count {
+            i += 2;
+            match d {
+                48 => break,
+                110 => { b.unit(13); b.unit(10); }
+                114 => b.unit(13),
+                116 => b.unit(9),
+                49..=57 => {
+                    let (mut n, mut digits) = (d - 48, 0u64);
+                    let next = pattern.get(i);
+                    if next >= 48 && next <= 57 { n = 10 * n + next - 48; digits = 1; }
+                    i += digits;
+                    if list == 0 { return Ok(Err(ERROR_BAD_PARAMETER)); }
+                    let mut format = Buffer::new(s);
+                    format.unit(37);
+                    if pattern.get(i) == 33 {
+                        i += 1;
+                        while i < pattern.count && pattern.get(i) != 33 { format.unit(pattern.get(i)); i += 1; }
+                        i += 1;
+                    } else { format.unit(115); }
+                    let one = list + 8 * (n - 1);
+                    let how = if narrow { crate::format::NARROW_STRINGS | crate::format::DECODE } else { 0 };
+                    match crate::format::print(s, format.done(), one, how, 0)? { Some(w) => b.wide(w), None => return Ok(Err(ERROR_BAD_PARAMETER)) }
+                }
+                _ => b.unit(d),
+            }
+            continue;
+        }
+        if width != 0 && (c == 13 || c == 10) {
+            // With a width the line ends of the text don't count.
+            b.unit(32);
+            i += if c == 13 && d == 10 { 2 } else { 1 };
+            continue;
+        }
+        b.unit(c);
+        i += 1;
+    }
+    Ok(Ok(b.done()))
+}
+/// A text of a module's message table, which is resource type 11.
+fn from_table<S: Sys>(s: &S, m: u64, id: u64) -> Option<Wide> {
+    let none = Wide { at: 0, count: 0 };
+    let image = module::image(m);
+    let Ok(e) = pe::resource(s, image, (11, none), (1, none), 0) else { return None; };
+    let Ok(t) = image.at(s, peek32(e), peek32(e + 4)) else { return None; };
+    let size = peek32(e + 4);
+    if size < 4 { return None; }
+    let mut i = 0u64;
+    while i < peek32(t) && 16 + 12 * i <= size {
+        let block = t + 4 + 12 * i;
+        if id >= peek32(block) && id <= peek32(block + 4) {
+            let (mut at, mut n) = (peek32(block + 8), peek32(block));
+            while at + 4 <= size {
+                let length = peek16(t + at);
+                if length < 4 || at + length > size { return None; }
+                if n == id {
+                    if peek16(t + at + 2) & 1 == 0 { return Some(text::widen(s, text::ANSI, t + at + 4, length - 4).0.trim()); }
+                    return Some(Wide { at: t + at + 4, count: (length - 4) / 2 }.trim());
+                }
+                at += length;
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+fn format_message<S: Sys>(s: &S, flags: u64, source: u64, id: u64, to: u64, room: u64, arguments: u64, narrow: bool) -> Answer {
+    let w = match message(s, flags, source, id, arguments, narrow)? { Ok(w) => w, Err(e) => return fail(s, e) };
+    if w.count == 0 { return Ok(0); }
+    let (at, size) = if narrow { let (p, n, _) = text::narrow(s, text::ANSI, w, 63); (p, n) } else { (w.at, 2 * w.count) };
+    let unit = if narrow { 1 } else { 2 };
+    if flags & ALLOCATE != 0 {
+        let block = heap::allocate(s, s.p(HEAP), most(size + unit, room * unit), true);
+        if block == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+        copy(block, at, size + unit);
+        s.w64(to, block)?;
+    } else {
+        if size + unit > room * unit { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+        s.give(to, at, size + unit)?;
+    }
+    Ok(size / unit)
+}
+pub fn FormatMessageW<S: Sys>(s: &S, flags: u64, source: u64, id: u64, _language: u64, to: u64, room: u64, arguments: u64) -> Answer { format_message(s, flags, source, id, to, room, arguments, false) }
+pub fn FormatMessageA<S: Sys>(s: &S, flags: u64, source: u64, id: u64, _language: u64, to: u64, room: u64, arguments: u64) -> Answer { format_message(s, flags, source, id, to, room, arguments, true) }
+
+// The process.
+
+pub fn GetCurrentProcess<S: Sys>(_s: &S) -> Answer { Ok(object::THIS_PROCESS) }
+pub fn GetCurrentThread<S: Sys>(_s: &S) -> Answer { Ok(object::THIS_THREAD) }
+pub fn GetCurrentProcessId<S: Sys>(s: &S) -> Answer { Ok(s.id() & !3) }
+pub fn GetCurrentThreadId<S: Sys>(s: &S) -> Answer { Ok(s.t(THREAD_ID)) }
+pub fn GetProcessId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => Ok(s.id() & !3), Err(e) => refuse(s, e) } }
+pub fn GetThreadId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => Ok(s.t(THREAD_ID)), Err(e) => refuse(s, e) } }
+pub fn OpenProcess<S: Sys>(s: &S, _access: u64, _inherit: u64, id: u64) -> Answer {
+    if id != s.id() & !3 { return fail(s, ERROR_BAD_PARAMETER); }
+    object::open(s, peek(s.p(HANDLES)))
+}
+pub fn ExitProcess<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
+/// The last thread's end is the process's.
+pub fn ExitThread<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
+pub fn TerminateProcess<S: Sys>(s: &S, h: u64, code: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => process::leave(s, code), Err(e) => refuse(s, e) } }
+pub fn GetExitCodeProcess<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, nt::STILL_ACTIVE)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => { s.w32(to, nt::STILL_ACTIVE)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetCommandLineW<S: Sys>(s: &S) -> Answer { Ok(peek(s.p(PARAMETERS) + 0x78)) }
+/// The same in bytes, made once.
+pub fn GetCommandLineA<S: Sys>(s: &S) -> Answer {
+    if s.p(COMMAND_LINE) == 0 {
+        let p = s.p(PARAMETERS);
+        let w = Wide { at: peek(p + 0x78), count: peek16(p + 0x70) / 2 };
+        let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+        let b = process::guest_keep(s, n + 1);
+        copy(b, at, n);
+        s.set_p(COMMAND_LINE, b);
+    }
+    Ok(s.p(COMMAND_LINE))
+}
+pub fn GetStartupInfoW<S: Sys>(s: &S, to: u64) -> Answer {
+    let b = s.span(to, 104, WRITE)?;
+    let p = s.p(PARAMETERS);
+    fill(b, 0, 104);
+    poke32(b, 104);
+    poke(b + 16, peek(p + 0xC8));
+    poke(b + 24, peek(p + 0xB8));
+    poke32(b + 60, 0x100); // STARTF_USESTDHANDLES
+    for i in 0..3 { poke(b + 80 + 8 * i as u64, s.p(STANDARD + 8 * i as u64)); }
+    Ok(0)
+}
+pub fn GetStartupInfoA<S: Sys>(s: &S, to: u64) -> Answer {
+    GetStartupInfoW(s, to)?;
+    s.w64(to + 16, 0)?;
+    s.w64(to + 24, 0)?;
+    Ok(0)
+}
+pub fn GetEnvironmentStringsW<S: Sys>(s: &S) -> Answer {
+    let size = peek(s.p(PARAMETERS) + 0x3F0);
+    let b = process::guest_keep(s, size + 2);
+    if b == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    copy(b, process::environment(s), size);
+    Ok(b)
+}
+pub fn GetEnvironmentStringsA<S: Sys>(s: &S) -> Answer {
+    let size = peek(s.p(PARAMETERS) + 0x3F0);
+    let (at, n, _) = text::narrow(s, text::ANSI, Wide { at: process::environment(s), count: size / 2 }, 63);
+    let b = process::guest_keep(s, n + 2);
+    if b == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    copy(b, at, n);
+    Ok(b)
+}
+pub fn FreeEnvironmentStringsW<S: Sys>(s: &S, at: u64) -> Answer { Ok(bool_of(heap::free(s, s.p(HEAP), at))) }
+pub fn FreeEnvironmentStringsA<S: Sys>(s: &S, at: u64) -> Answer { FreeEnvironmentStringsW(s, at) }
+pub fn GetEnvironmentVariableW<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer {
+    match process::variable(s, s.wide(name)?) { Some(v) => { set_last_error(s, 0); put_wide(s, to, room, v) } None => fail(s, ERROR_ENVVAR_NOT_FOUND) }
+}
+pub fn GetEnvironmentVariableA<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer {
+    match process::variable(s, narrow_in(s, name)?) { Some(v) => { set_last_error(s, 0); put_narrow(s, to, room, v) } None => fail(s, ERROR_ENVVAR_NOT_FOUND) }
+}
+fn set_variable<S: Sys>(s: &S, name: Wide, value: Option<Wide>) -> Answer {
+    if name.count == 0 || process::name_end(name) != name.count { return fail(s, ERROR_BAD_PARAMETER); }
+    if value == None && process::variable(s, name) == None { return fail(s, ERROR_ENVVAR_NOT_FOUND); }
+    if process::set_variable(s, name, value) { Ok(1) } else { fail(s, ERROR_NOT_ENOUGH_MEMORY) }
+}
+pub fn SetEnvironmentVariableW<S: Sys>(s: &S, name: u64, value: u64) -> Answer { let n = s.wide(name)?; let v = if value == 0 { None } else { Some(s.wide(value)?) }; set_variable(s, n, v) }
+pub fn SetEnvironmentVariableA<S: Sys>(s: &S, name: u64, value: u64) -> Answer { let n = narrow_in(s, name)?; let v = if value == 0 { None } else { Some(narrow_in(s, value)?) }; set_variable(s, n, v) }
+pub fn expand<S: Sys>(s: &S, from: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < from.count {
+        if from.get(i) == 37 {
+            let n = from.from(i + 1).find(37);
+            if i + 1 + n < from.count {
+                match process::variable(s, from.from(i + 1).first(n)) { Some(v) => { b.wide(v); i += n + 2; continue; } None => {} }
+                // An unknown one stays, and its second sign may start the next.
+                b.wide(from.from(i).first(n + 1));
+                i += n + 1;
+                continue;
+            }
+        }
+        b.unit(from.get(i));
+        i += 1;
+    }
+    b.done()
+}
+pub fn ExpandEnvironmentStringsW<S: Sys>(s: &S, from: u64, to: u64, room: u64) -> Answer {
+    let w = expand(s, s.wide(from)?);
+    if room > w.count { s.give_wide(to, w)?; }
+    Ok(w.count + 1)
+}
+pub fn ExpandEnvironmentStringsA<S: Sys>(s: &S, from: u64, to: u64, room: u64) -> Answer {
+    let (at, n, _) = text::narrow(s, text::ANSI, expand(s, narrow_in(s, from)?), 63);
+    if room > n { s.give(to, at, n + 1)?; }
+    Ok(n + 1)
+}
+
+pub fn GetSystemInfo<S: Sys>(s: &S, to: u64) -> Answer {
+    let b = s.span(to, 48, WRITE)?;
+    fill(b, 0, 48);
+    poke16(b, 9);
+    poke32(b + 4, 4096);
+    poke(b + 8, 0x10000);
+    poke(b + 16, vm::HIGHEST);
+    poke(b + 24, (1 << s.processors()) - 1);
+    poke32(b + 32, s.processors());
+    poke32(b + 36, 8664);
+    poke32(b + 40, 0x10000);
+    poke16(b + 44, 6);
+    poke16(b + 46, 0x1A05);
+    Ok(0)
+}
+pub fn GetNativeSystemInfo<S: Sys>(s: &S, to: u64) -> Answer { GetSystemInfo(s, to) }
+pub fn GetActiveProcessorCount<S: Sys>(s: &S, group: u64) -> Answer { if group != 0 && group != 0xFFFF { return fail(s, ERROR_BAD_PARAMETER); } Ok(s.processors()) }
+pub fn GetCurrentProcessorNumber<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn GetProcessAffinityMask<S: Sys>(s: &S, h: u64, own: u64, all: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    let mask = (1 << s.processors()) - 1;
+    s.w64(own, mask)?;
+    s.w64(all, mask)?;
+    Ok(1)
+}
+pub fn SetProcessAffinityMask<S: Sys>(s: &S, h: u64, mask: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    if mask & ((1 << s.processors()) - 1) == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(1)
+}
+pub fn SetThreadAffinityMask<S: Sys>(s: &S, h: u64, mask: u64) -> Answer {
+    match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    let all = (1 << s.processors()) - 1;
+    if mask & all == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(all)
+}
+pub fn GetPriorityClass<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => Ok(if peek(o + object::OWNER) == 0 { 0x20 } else { peek(o + object::OWNER) }), Err(e) => refuse(s, e) } }
+pub fn SetPriorityClass<S: Sys>(s: &S, h: u64, class: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) {
+        Ok(o) => match class { 0x20 | 0x40 | 0x80 | 0x100 | 0x4000 | 0x8000 => { poke(o + object::OWNER, class); Ok(1) } 0x100000 | 0x200000 => Ok(1), _ => fail(s, ERROR_BAD_PARAMETER) },
+        Err(e) => refuse(s, e),
+    }
+}
+pub fn GetThreadPriority<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(signed32(peek(o + object::OWNER))), Err(e) => { refuse(s, e)?; Ok(0x7FFFFFFF) } } }
+pub fn SetThreadPriority<S: Sys>(s: &S, h: u64, level: u64) -> Answer {
+    let level = signed32(level);
+    match object::get(s, h, object::THREAD_OBJECT) {
+        Ok(o) => if level.wrapping_add(2) <= 4 || level == 15 || level == minus(15) { poke(o + object::OWNER, level); Ok(1) } else { fail(s, ERROR_BAD_PARAMETER) },
+        Err(e) => refuse(s, e),
+    }
+}
+/// The whole time of the process counts as its own, since it has no other measure yet.
+pub fn GetProcessTimes<S: Sys>(s: &S, h: u64, made: u64, ended: u64, kernel: u64, user: u64) -> Answer {
+    match object::any(s, h) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    let ran = s.ticks() - s.p(START_TICKS);
+    s.w64(made, s.now() - ran)?;
+    s.w64(ended, 0)?;
+    s.w64(kernel, 0)?;
+    s.w64(user, ran)?;
+    Ok(1)
+}
+pub fn GetVersion<S: Sys>(_s: &S) -> Answer { Ok(10 | (process::BUILD << 16)) }
+/// Windows tells a program without a manifest for a later version that it is Windows 8; Mast tells all the truth.
+pub fn GetVersionExW<S: Sys>(s: &S, to: u64) -> Answer {
+    let size = s.r32(to)?;
+    if size != 276 && size != 284 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    rtl::RtlGetVersion(s, to)?;
+    Ok(1)
+}
+pub fn GetVersionExA<S: Sys>(s: &S, to: u64) -> Answer {
+    let size = s.r32(to)?;
+    if size != 148 && size != 156 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let p = s.span(to, size, WRITE)?;
+    fill(p + 4, 0, size - 4);
+    poke32(p + 4, 10);
+    poke32(p + 12, process::BUILD);
+    poke32(p + 16, 2);
+    if size == 156 { poke16(p + 152, 0x100); poke8(p + 154, 1); }
+    Ok(1)
+}
+pub fn VerSetConditionMask<S: Sys>(_s: &S, mask: u64, which: u64, how: u64) -> Answer {
+    // Three bits for each kind of number, in the order of the VER_ bits.
+    let mut m = mask;
+    let mut i = 0u64;
+    while i < 8 { if which & (1 << (i as u32)) != 0 { m |= (how & 7) << ((3 * i) as u32); } i += 1; }
+    Ok(m | 0x8000000000000000)
+}
+pub fn VerifyVersionInfoW<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> Answer {
+    let p = s.span(from, 284, READ)?;
+    // VER_MINORVERSION, MAJORVERSION, BUILDNUMBER, PLATFORMID, SERVICEPACKMINOR, SERVICEPACKMAJOR, SUITENAME, PRODUCT_TYPE.
+    let how = |bit: u64| -> u64 { (mask >> ((3 * bit) as u32)) & 7 };
+    let holds = |have: u64, want: u64, how: u64| -> bool { match how { 1 => have == want, 2 => have > want, 3 => have >= want, 4 => have < want, 5 => have <= want, _ => false } };
+    // The version is one number of several parts, so a later part counts only if those before are equal.
+    let mut decided = false;
+    let mut good = true;
+    let parts: [(u64, u64, u64); 5] = [(1, 10, peek32(p + 4)), (0, 0, peek32(p + 8)), (2, process::BUILD, peek32(p + 12)), (5, 0, peek16(p + 276)), (4, 0, peek16(p + 278))];
+    for (bit, have, want) in parts.iter() {
+        if which & (1 << (*bit as u32)) == 0 || decided { continue; }
+        good = holds(*have, *want, how(*bit));
+        if *have != *want { decided = true; }
+    }
+    if which & 8 != 0 && !holds(2, peek32(p + 16), how(3)) { good = false; }
+    if which & 0x80 != 0 && !holds(1, peek8(p + 282), how(7)) { good = false; }
+    if which & 0x40 != 0 { let suite = peek16(p + 280); if (how(6) == 6 && suite & 0x100 != suite) || (how(6) == 7 && suite & 0x100 == 0) { good = false; } }
+    if good { Ok(1) } else { fail(s, 1150) }
+}
+pub fn GlobalMemoryStatusEx<S: Sys>(s: &S, to: u64) -> Answer {
+    if s.r32(to)? != 64 { return fail(s, ERROR_BAD_PARAMETER); }
+    let b = s.span(to, 64, WRITE)?;
+    let all = s.memory();
+    poke32(b + 4, 50);
+    poke(b + 8, all);
+    poke(b + 16, all / 2);
+    poke(b + 24, all * 2);
+    poke(b + 32, all + all / 2);
+    poke(b + 40, 0x7FFFFFFE0000);
+    poke(b + 48, 0x7FFFFFFE0000 - s.p(COMMITTED));
+    poke(b + 56, 0);
+    Ok(1)
+}
+pub fn IsProcessorFeaturePresent<S: Sys>(_s: &S, feature: u64) -> Answer {
+    process::clocks(_s);
+    Ok(if feature < 64 { peek8(vm::SHARED + 0x274 + feature) } else { 0 })
+}
+pub fn GetSystemDirectoryW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { put_wide(s, to, room, path::system_folder(s)) }
+pub fn GetSystemDirectoryA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { put_narrow(s, to, room, path::system_folder(s)) }
+pub fn GetWindowsDirectoryW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { put_wide(s, to, room, ascii(s, b"C:\\Windows")) }
+pub fn GetWindowsDirectoryA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { put_narrow(s, to, room, ascii(s, b"C:\\Windows")) }
+pub fn GetComputerNameW<S: Sys>(s: &S, to: u64, size: u64) -> Answer {
+    let (w, room) = (ascii(s, b"DESKTOP"), s.r32(size)?);
+    if room <= w.count { s.w32(size, w.count + 1)?; return fail(s, 111); }
+    s.give_wide(to, w)?;
+    s.w32(size, w.count)?;
+    Ok(1)
+}
+pub fn GetComputerNameA<S: Sys>(s: &S, to: u64, size: u64) -> Answer {
+    let (w, room) = (ascii(s, b"DESKTOP"), s.r32(size)?);
+    if room <= w.count { s.w32(size, w.count + 1)?; return fail(s, 111); }
+    put_narrow(s, to, room, w)?;
+    s.w32(size, w.count)?;
+    Ok(1)
+}
+pub fn GetComputerNameExW<S: Sys>(s: &S, kind: u64, to: u64, size: u64) -> Answer {
+    if kind > 7 { return fail(s, ERROR_BAD_PARAMETER); }
+    // The names of a domain are empty.
+    let (w, room) = (if kind == 2 || kind == 6 { ascii(s, b"") } else { ascii(s, b"DESKTOP") }, s.r32(size)?);
+    if room <= w.count { s.w32(size, w.count + 1)?; return fail(s, ERROR_MORE_DATA); }
+    s.give_wide(to, w)?;
+    s.w32(size, w.count)?;
+    Ok(1)
+}
+pub fn IsWow64Process<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn FlushInstructionCache<S: Sys>(_s: &S, _h: u64, _at: u64, _size: u64) -> Answer { Ok(1) }
+pub fn FlushProcessWriteBuffers<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn Sleep<S: Sys>(s: &S, time: u64) -> Answer { sync::pause(s, sync::milliseconds(time)); Ok(0) }
+pub fn SleepEx<S: Sys>(s: &S, time: u64, _alertable: u64) -> Answer { sync::pause(s, sync::milliseconds(time)); Ok(0) }
+pub fn SwitchToThread<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+// Modules.
+
+fn module_name<S: Sys>(s: &S, wanted: Option<Wide>) -> Option<u64> { match wanted { None => Some(module::nth(s, 0)), Some(w) => module::loaded(s, w) } }
+fn handle_of<S: Sys>(s: &S, wanted: Option<Wide>) -> Answer { match module_name(s, wanted) { Some(m) => Ok(peek(m + module::BASE)), None => fail(s, ERROR_MOD_NOT_FOUND) } }
+pub fn GetModuleHandleW<S: Sys>(s: &S, name: u64) -> Answer { let w = if name == 0 { None } else { Some(s.wide(name)?) }; handle_of(s, w) }
+pub fn GetModuleHandleA<S: Sys>(s: &S, name: u64) -> Answer { let w = if name == 0 { None } else { Some(narrow_in(s, name)?) }; handle_of(s, w) }
+fn module_handle_ex<S: Sys>(s: &S, flags: u64, name: u64, out: u64, narrow: bool) -> Answer {
+    s.w64(out, 0)?;
+    if flags & !7 != 0 || flags & 3 == 3 { return fail(s, ERROR_BAD_PARAMETER); }
+    let m = if flags & 4 != 0 { module::containing(s, name) } else if name == 0 { Some(module::nth(s, 0)) }
+        else if narrow { module::loaded(s, narrow_in(s, name)?) } else { module::loaded(s, s.wide(name)?) };
+    match m {
+        Some(m) => {
+            if flags & 1 != 0 { module::pin(m); } else if flags & 2 == 0 { poke(m + module::REFERENCES, peek(m + module::REFERENCES) + 1); }
+            s.w64(out, peek(m + module::BASE))?;
+            Ok(1)
+        }
+        None => fail(s, ERROR_MOD_NOT_FOUND),
+    }
+}
+pub fn GetModuleHandleExW<S: Sys>(s: &S, flags: u64, name: u64, out: u64) -> Answer { module_handle_ex(s, flags, name, out, false) }
+pub fn GetModuleHandleExA<S: Sys>(s: &S, flags: u64, name: u64, out: u64) -> Answer { module_handle_ex(s, flags, name, out, true) }
+fn file_name<S: Sys>(s: &S, base: u64) -> Option<Wide> { match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base) } { Some(m) => Some(module::full_path(m)), None => None } }
+pub fn GetModuleFileNameW<S: Sys>(s: &S, base: u64, to: u64, room: u64) -> Answer {
+    let Some(w) = file_name(s, base) else { return fail(s, ERROR_MOD_NOT_FOUND); };
+    if room == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    if room <= w.count {
+        // What fits, with a zero.
+        s.give(to, w.at, 2 * (room - 1))?;
+        s.w16(to + 2 * (room - 1), 0)?;
+        set_last_error(s, ERROR_INSUFFICIENT_BUFFER);
+        return Ok(room);
+    }
+    s.give_wide(to, w)?;
+    set_last_error(s, 0);
+    Ok(w.count)
+}
+pub fn GetModuleFileNameA<S: Sys>(s: &S, base: u64, to: u64, room: u64) -> Answer {
+    let Some(w) = file_name(s, base) else { return fail(s, ERROR_MOD_NOT_FOUND); };
+    if room == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+    let whole = room > n;
+    s.give(to, at, if whole { n + 1 } else { room })?;
+    if !whole { s.w8(to + room - 1, 0)?; }
+    set_last_error(s, if whole { 0 } else { ERROR_INSUFFICIENT_BUFFER });
+    Ok(if whole { n } else { room })
+}
+pub fn GetProcAddress<S: Sys>(s: &S, base: u64, name: u64) -> Answer {
+    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base) } { Some(m) => m, None => return fail(s, ERROR_MOD_NOT_FOUND) };
+    let r = if name >> 16 == 0 { module::by_number(s, m, name, 0) } else {
+        let n = s.length(name, 1)?;
+        module::by_name(s, m, s.span(name, n + 1, READ)?, n, 0)
+    };
+    match r { Ok(at) => Ok(at), Err(_) => fail(s, if name >> 16 == 0 { 182 } else { ERROR_PROC_NOT_FOUND }) }
+}
+fn load_library<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
+    if name.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    // Loading as data has no effect of its own yet: the image is mapped and its code isn't run for a file of data.
+    let _ = flags;
+    match module::load(s, name)? { Ok(m) => Ok(peek(m + module::BASE)), Err(e) => refuse(s, if e == OBJECT_NAME_NOT_FOUND || e == OBJECT_PATH_NOT_FOUND { DLL_NOT_FOUND } else { e }) }
+}
+pub fn LoadLibraryW<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = s.wide(name)?; load_library(s, w, 0) }
+pub fn LoadLibraryA<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = narrow_in(s, name)?; load_library(s, w, 0) }
+pub fn LoadLibraryExW<S: Sys>(s: &S, name: u64, file: u64, flags: u64) -> Answer { if name == 0 || file != 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = s.wide(name)?; load_library(s, w, flags) }
+pub fn LoadLibraryExA<S: Sys>(s: &S, name: u64, file: u64, flags: u64) -> Answer { if name == 0 || file != 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = narrow_in(s, name)?; load_library(s, w, flags) }
+pub fn FreeLibrary<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { module::unload(s, m)?; Ok(1) } None => fail(s, ERROR_MOD_NOT_FOUND) } }
+pub fn DisableThreadLibraryCalls<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { module::quiet(m); Ok(1) } None => fail(s, ERROR_MOD_NOT_FOUND) } }
+
+/// A resource's type or name: a number below 65536, a text, or `#` and a number in text.
+fn key<S: Sys>(s: &S, at: u64) -> Result<(u64, Wide), Fault> {
+    if at >> 16 == 0 { return Ok((at, Wide { at: 0, count: 0 })); }
+    let w = s.wide(at)?;
+    if w.get(0) == 35 { return Ok((text::number(w.from(1), 10).0, Wide { at: 0, count: 0 })); }
+    Ok((0, w))
+}
+pub fn FindResourceExW<S: Sys>(s: &S, base: u64, kind: u64, name: u64, language: u64) -> Answer {
+    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return fail(s, ERROR_MOD_NOT_FOUND) };
+    let (kind, name) = (key(s, kind)?, key(s, name)?);
+    match pe::resource(s, module::image(m), kind, name, language) { Ok(at) => Ok(at), Err(e) => fail(s, e) }
+}
+pub fn FindResourceW<S: Sys>(s: &S, base: u64, name: u64, kind: u64) -> Answer { FindResourceExW(s, base, kind, name, 0) }
+pub fn LoadResource<S: Sys>(s: &S, base: u64, resource: u64) -> Answer {
+    if resource == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return fail(s, ERROR_MOD_NOT_FOUND) };
+    Ok(peek(m + module::BASE) + s.r32(resource)?)
+}
+pub fn LockResource<S: Sys>(_s: &S, at: u64) -> Answer { Ok(at) }
+pub fn FreeResource<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(0) }
+pub fn SizeofResource<S: Sys>(s: &S, _base: u64, resource: u64) -> Answer { if resource == 0 { return fail(s, ERROR_BAD_PARAMETER); } s.r32(resource + 4) }
+
+// Memory.
+
+pub fn VirtualAlloc<S: Sys>(s: &S, at: u64, size: u64, kind: u64, protect: u64) -> Answer { match vm::allocate(s, at, size, kind, protect, 0) { Ok((at, _)) => Ok(at), Err(e) => refuse(s, e) } }
+pub fn VirtualAllocEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64, protect: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualAlloc(s, at, size, kind, protect), Err(e) => refuse(s, e) } }
+pub fn VirtualFree<S: Sys>(s: &S, at: u64, size: u64, kind: u64) -> Answer {
+    if kind == vm::MEM_RELEASE && size != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    match vm::release(s, at, size, kind) { Ok(_) => Ok(1), Err(e) => refuse(s, e) }
+}
+pub fn VirtualFreeEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualFree(s, at, size, kind), Err(e) => refuse(s, e) } }
+pub fn VirtualProtect<S: Sys>(s: &S, at: u64, size: u64, protect: u64, old: u64) -> Answer {
+    if s.span(old, 4, WRITE).is_err() { return fail(s, 998); }
+    match vm::protect(s, at, size, protect) { Ok((_, _, was)) => { s.w32(old, was)?; Ok(1) } Err(e) => refuse(s, e) }
+}
+pub fn VirtualProtectEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, protect: u64, old: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualProtect(s, at, size, protect, old), Err(e) => refuse(s, e) } }
+pub fn VirtualQuery<S: Sys>(s: &S, at: u64, to: u64, size: u64) -> Answer { let r = nt::NtQueryVirtualMemory(s, object::THIS_PROCESS, at, 0, to, size, 0)?; if r == SUCCESS { Ok(48) } else { refuse(s, r) } }
+pub fn VirtualQueryEx<S: Sys>(s: &S, h: u64, at: u64, to: u64, size: u64) -> Answer { let r = nt::NtQueryVirtualMemory(s, h, at, 0, to, size, 0)?; if r == SUCCESS { Ok(48) } else { refuse(s, r) } }
+pub fn VirtualLock<S: Sys>(s: &S, at: u64, size: u64) -> Answer { if vm::check(s.t(PAGES), at, size, READ).is_ok() { Ok(1) } else { fail(s, 998) } }
+pub fn VirtualUnlock<S: Sys>(s: &S, at: u64, size: u64) -> Answer { if vm::check(s.t(PAGES), at, size, READ).is_ok() { fail(s, 158) } else { fail(s, 998) } }
+pub fn ReadProcessMemory<S: Sys>(s: &S, h: u64, from: u64, to: u64, size: u64, got: u64) -> Answer { let r = nt::NtReadVirtualMemory(s, h, from, to, size, got)?; truth(s, r) }
+pub fn WriteProcessMemory<S: Sys>(s: &S, h: u64, to: u64, from: u64, size: u64, got: u64) -> Answer { let r = nt::NtWriteVirtualMemory(s, h, to, from, size, got)?; truth(s, r) }
+pub fn GetProcessHeap<S: Sys>(s: &S) -> Answer { Ok(peek(s.p(HEAP) + heap::HANDLE)) }
+pub fn GetProcessHeaps<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
+    let (mut h, mut n) = (s.p(HEAPS), 0u64);
+    while h != 0 { n += 1; h = peek(h + 8); }
+    if n <= room {
+        let (mut h, mut i) = (s.p(HEAPS), n);
+        // The list has the newest first.
+        while h != 0 { i -= 1; s.w64(to + 8 * i, peek(h + heap::HANDLE))?; h = peek(h + 8); }
+    }
+    Ok(n)
+}
+pub fn HeapCreate<S: Sys>(s: &S, flags: u64, first: u64, limit: u64) -> Answer {
+    if limit != 0 && first > limit { return fail(s, ERROR_BAD_PARAMETER); }
+    match heap::create(s, flags & 0x40005, limit) { Some(h) => Ok(peek(h + heap::HANDLE)), None => fail(s, ERROR_NOT_ENOUGH_MEMORY) }
+}
+pub fn HeapDestroy<S: Sys>(s: &S, handle: u64) -> Answer {
+    match heap::of(s, handle) { Some(h) => if h == s.p(HEAP) { fail(s, ERROR_BAD_PARAMETER) } else { heap::destroy(s, h); Ok(1) }, None => fail(s, ERROR_BAD_HANDLE) }
+}
+pub fn HeapValidate<S: Sys>(s: &S, handle: u64, flags: u64, at: u64) -> Answer { rtl::RtlValidateHeap(s, handle, flags, at) }
+pub fn HeapSetInformation<S: Sys>(s: &S, _handle: u64, class: u64, _from: u64, _size: u64) -> Answer { if class <= 3 { Ok(1) } else { fail(s, ERROR_BAD_PARAMETER) } }
+pub fn HeapQueryInformation<S: Sys>(s: &S, _handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    if class != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.want64(got, 4)?;
+    if size < 4 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.w32(to, 2)?;
+    Ok(1)
+}
+pub fn HeapCompact<S: Sys>(_s: &S, _handle: u64, _flags: u64) -> Answer { Ok(0x10000) }
+pub fn HeapLock<S: Sys>(s: &S, handle: u64) -> Answer { if heap::of(s, handle) == None { fail(s, ERROR_BAD_HANDLE) } else { Ok(1) } }
+pub fn HeapUnlock<S: Sys>(s: &S, handle: u64) -> Answer { HeapLock(s, handle) }
+
+// LocalAlloc and GlobalAlloc are one allocator. A movable block's handle leads to a pointer to the memory, and has
+// bit 3 set, which no pointer to a block has.
+const MOVABLE: u64 = 2;
+pub fn LocalAlloc<S: Sys>(s: &S, flags: u64, size: u64) -> Answer {
+    let at = heap::allocate(s, s.p(HEAP), size, flags & 0x40 != 0);
+    if at == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    if flags & MOVABLE == 0 { return Ok(at); }
+    let entry = process::guest_keep(s, 32);
+    if entry == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    poke(entry + 8, at);
+    Ok(entry + 8)
+}
+fn movable(h: u64) -> bool { h & 15 == 8 }
+fn block<S: Sys>(s: &S, h: u64) -> Answer { if movable(h) { s.r64(h) } else { Ok(h) } }
+pub fn LocalFree<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return Ok(0); }
+    let at = block(s, h)?;
+    if !heap::free(s, s.p(HEAP), at) { set_last_error(s, ERROR_BAD_HANDLE); return Ok(h); }
+    if movable(h) { heap::free(s, s.p(HEAP), h - 8); }
+    Ok(0)
+}
+pub fn LocalSize<S: Sys>(s: &S, h: u64) -> Answer { let at = block(s, h)?; match heap::size(s, s.p(HEAP), at) { Some(n) => Ok(n), None => fail(s, ERROR_BAD_HANDLE) } }
+pub fn LocalReAlloc<S: Sys>(s: &S, h: u64, size: u64, flags: u64) -> Answer {
+    let at = block(s, h)?;
+    if flags & 0x80 != 0 { return Ok(h); }
+    let new = heap::resize(s, s.p(HEAP), at, size, flags & 0x40 != 0, !movable(h) && flags & MOVABLE == 0);
+    if new == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    if movable(h) { s.w64(h, new)?; return Ok(h); }
+    Ok(new)
+}
+pub fn LocalLock<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    if movable(h) { let n = s.r64(h + 8)?; s.w64(h + 8, n + 1)?; }
+    block(s, h)
+}
+pub fn LocalUnlock<S: Sys>(s: &S, h: u64) -> Answer {
+    if !movable(h) { return Ok(1); }
+    let n = s.r64(h + 8)?;
+    if n == 0 { return fail(s, 158); }
+    s.w64(h + 8, n - 1)?;
+    if n == 1 { return fail(s, 0); }
+    Ok(1)
+}
+pub fn LocalFlags<S: Sys>(s: &S, h: u64) -> Answer { if movable(h) { s.r64(h + 8) } else { Ok(0) } }
+
+// Locks, waiting and storage by thread.
+
+fn object_text<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+fn made<S: Sys>(s: &S, r: Result<(u64, bool), u64>) -> Answer { match r { Ok((h, old)) => { set_last_error(s, if old { ERROR_ALREADY_EXISTS } else { 0 }); Ok(h) } Err(e) => refuse(s, e) } }
+fn opened<S: Sys>(s: &S, kind: u64, name: Wide) -> Answer {
+    let name = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) } else { name };
+    match object::named(s, name) { Some(o) => if peek(o + object::TYPE) == kind { object::open(s, o) } else { fail(s, ERROR_BAD_HANDLE) }, None => fail(s, ERROR_FILE_NOT_FOUND) }
+}
+pub fn CreateEventW<S: Sys>(s: &S, _security: u64, manual: u64, signal: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0)) }
+pub fn CreateEventA<S: Sys>(s: &S, _security: u64, manual: u64, signal: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0)) }
+pub fn CreateEventExW<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; made(s, nt::create_object(s, EVENT, w, (flags >> 1) & 1, flags & 1, 0)) }
+pub fn OpenEventW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, EVENT, w) }
+pub fn SetEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::set_event(s, h, 1, 0)?; truth(s, r) }
+pub fn ResetEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::set_event(s, h, 0, 0)?; truth(s, r) }
+fn mutex<S: Sys>(s: &S, name: Wide, owned: bool) -> Answer { made(s, nt::create_object(s, MUTANT, name, bool_of(owned), 0, if owned { s.t(THREAD_ID) } else { 0 })) }
+pub fn CreateMutexW<S: Sys>(s: &S, _security: u64, owned: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; mutex(s, w, owned != 0) }
+pub fn CreateMutexA<S: Sys>(s: &S, _security: u64, owned: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; mutex(s, w, owned != 0) }
+pub fn CreateMutexExW<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; mutex(s, w, flags & 1 != 0) }
+pub fn OpenMutexW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, MUTANT, w) }
+pub fn ReleaseMutex<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::NtReleaseMutant(s, h, 0)?; truth(s, r) }
+fn semaphore<S: Sys>(s: &S, first: u64, limit: u64, name: Wide) -> Answer {
+    if negative(signed32(limit)) || limit == 0 || negative(signed32(first)) || first > limit { return fail(s, ERROR_BAD_PARAMETER); }
+    made(s, nt::create_object(s, SEMAPHORE, name, first, limit, 0))
+}
+pub fn CreateSemaphoreW<S: Sys>(s: &S, _security: u64, first: u64, limit: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w) }
+pub fn CreateSemaphoreA<S: Sys>(s: &S, _security: u64, first: u64, limit: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w) }
+pub fn CreateSemaphoreExW<S: Sys>(s: &S, _security: u64, first: u64, limit: u64, name: u64, _flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w) }
+pub fn ReleaseSemaphore<S: Sys>(s: &S, h: u64, by: u64, old: u64) -> Answer { let r = nt::NtReleaseSemaphore(s, h, by & 0xFFFFFFFF, old)?; truth(s, r) }
+const WAIT_FAILED: u64 = 0xFFFFFFFF;
+fn waited<S: Sys>(s: &S, r: u64) -> Answer { if r & 0x80000000 != 0 { refuse(s, r)?; Ok(WAIT_FAILED) } else { Ok(r) } }
+pub fn WaitForSingleObjectEx<S: Sys>(s: &S, h: u64, time: u64, _alertable: u64) -> Answer {
+    let r = match object::any(s, h) {
+        Ok(o) => if peek(o + object::TYPE) == object::KEY { OBJECT_TYPE_MISMATCH } else { let list = scratch(s, 8); poke(list, o); sync::wait(s, list, 1, false, sync::milliseconds(time)) },
+        Err(e) => e,
+    };
+    waited(s, r)
+}
+pub fn WaitForSingleObject<S: Sys>(s: &S, h: u64, time: u64) -> Answer { WaitForSingleObjectEx(s, h, time, 0) }
+pub fn WaitForMultipleObjectsEx<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64, _alertable: u64) -> Answer { let r = nt::wait_handles(s, handles, count, all != 0, sync::milliseconds(time))?; waited(s, r) }
+pub fn WaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64) -> Answer { WaitForMultipleObjectsEx(s, count, handles, all, time, 0) }
+
+pub fn InitializeCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_new(s, at, 2000)?; Ok(0) }
+pub fn InitializeCriticalSectionAndSpinCount<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(1) }
+pub fn InitializeCriticalSectionEx<S: Sys>(s: &S, at: u64, spin: u64, _flags: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(1) }
+pub fn SleepConditionVariableCS<S: Sys>(s: &S, at: u64, section: u64, time: u64) -> Answer {
+    s.r64(at)?;
+    sync::section_leave(s, section)?;
+    sync::pause(s, sync::milliseconds(time));
+    sync::section_enter(s, section, false)?;
+    fail(s, 1460)
+}
+pub fn SleepConditionVariableSRW<S: Sys>(s: &S, at: u64, lock: u64, time: u64, flags: u64) -> Answer {
+    s.r64(at)?;
+    sync::srw_give(s, lock, flags & 1 == 0)?;
+    sync::pause(s, sync::milliseconds(time));
+    sync::srw_take(s, lock, flags & 1 == 0, false)?;
+    fail(s, 1460)
+}
+
+// INIT_ONCE: the low two bits are 0 before, 1 while it runs and 2 once it is done, and the rest is the context.
+pub fn InitOnceBeginInitialize<S: Sys>(s: &S, at: u64, flags: u64, pending: u64, context: u64) -> Answer {
+    let v = s.r64(at)?;
+    if v & 3 == 2 { s.w32(pending, 0)?; s.want64(context, v & !3)?; return Ok(1); }
+    if flags & 1 != 0 { return fail(s, 31); }
+    if v & 3 == 1 && flags & 2 == 0 { sync::pause(s, sync::FOREVER); }
+    s.w64(at, 1)?;
+    s.w32(pending, 1)?;
+    Ok(1)
+}
+pub fn InitOnceComplete<S: Sys>(s: &S, at: u64, flags: u64, context: u64) -> Answer {
+    if s.r64(at)? & 3 != 1 { return fail(s, 31); }
+    if flags & 4 != 0 { if context != 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w64(at, 0)?; return Ok(1); }
+    if context & 3 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.w64(at, context | 2)?;
+    Ok(1)
+}
+pub fn InitOnceExecuteOnce<S: Sys>(s: &S, at: u64, function: u64, parameter: u64, context: u64) -> Answer {
+    let v = s.r64(at)?;
+    if v & 3 == 2 { s.want64(context, v & !3)?; return Ok(1); }
+    s.w64(at, 1)?;
+    // The function may give a context through its third argument.
+    let place = if context != 0 { context } else { let b = process::guest_keep(s, 16); b };
+    if context != 0 { s.w64(context, 0)?; }
+    let good = s.call(function, &[at, parameter, place])? & 0xFFFFFFFF != 0;
+    let given = s.r64(place)?;
+    if context == 0 { heap::free(s, s.p(HEAP), place); }
+    s.w64(at, if good { (given & !3) | 2 } else { 0 })?;
+    Ok(bool_of(good))
+}
+
+const TLS_SLOTS: u64 = 0x1480;
+const TLS_MORE: u64 = 0x1780;
+const TLS_COUNT: u64 = 1088;
+/// A byte for each index says whether it is taken.
+fn tls_taken<S: Sys>(s: &S) -> u64 { if s.p(TLS_TAKEN) == 0 { s.set_p(TLS_TAKEN, crate::own::keep(TLS_COUNT)); } s.p(TLS_TAKEN) }
+/// Where an index's value is. The ones past 64 are a block of their own.
+fn tls_place<S: Sys>(s: &S, i: u64) -> u64 {
+    let teb = s.t(TEB);
+    if i < 64 { return teb + TLS_SLOTS + 8 * i; }
+    if peek(teb + TLS_MORE) == 0 { poke(teb + TLS_MORE, process::guest_keep(s, 8 * 1024)); }
+    peek(teb + TLS_MORE) + 8 * (i - 64)
+}
+pub fn TlsAlloc<S: Sys>(s: &S) -> Answer {
+    let t = tls_taken(s);
+    let mut i = 0u64;
+    while i < TLS_COUNT { if peek8(t + i) == 0 { poke8(t + i, 1); poke(tls_place(s, i), 0); return Ok(i); } i += 1; }
+    set_last_error(s, ERROR_NO_MORE_ITEMS);
+    Ok(0xFFFFFFFF)
+}
+pub fn TlsFree<S: Sys>(s: &S, i: u64) -> Answer { let t = tls_taken(s); if i >= TLS_COUNT || peek8(t + i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke8(t + i, 0); poke(tls_place(s, i), 0); Ok(1) }
+pub fn TlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(peek(tls_place(s, i))) }
+pub fn TlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } poke(tls_place(s, i), value); Ok(1) }
+// Fiber-local storage: for each index whether it is taken, its callback and its value. Fibers come later.
+const FLS_COUNT: u64 = 4080;
+fn fls<S: Sys>(s: &S) -> u64 { if s.p(FLS_TABLE) == 0 { s.set_p(FLS_TABLE, crate::own::keep(24 * FLS_COUNT)); } s.p(FLS_TABLE) }
+pub fn FlsAlloc<S: Sys>(s: &S, callback: u64) -> Answer {
+    let t = fls(s);
+    // Index 0 is never given.
+    let mut i = 1u64;
+    while i < FLS_COUNT { let e = t + 24 * i; if peek(e) == 0 { poke(e, 1); poke(e + 8, callback); poke(e + 16, 0); return Ok(i); } i += 1; }
+    set_last_error(s, ERROR_NOT_ENOUGH_MEMORY);
+    Ok(0xFFFFFFFF)
+}
+pub fn FlsFree<S: Sys>(s: &S, i: u64) -> Answer {
+    let e = fls(s) + 24 * least(i, FLS_COUNT - 1);
+    if i >= FLS_COUNT || peek(e) == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (callback, value) = (peek(e + 8), peek(e + 16));
+    poke(e, 0);
+    poke(e + 16, 0);
+    if callback != 0 && value != 0 { s.call(callback, &[value])?; }
+    Ok(1)
+}
+pub fn FlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i == 0 || i >= FLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(peek(fls(s) + 24 * i + 16)) }
+pub fn FlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i == 0 || i >= FLS_COUNT || peek(fls(s) + 24 * i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke(fls(s) + 24 * i + 16, value); Ok(1) }

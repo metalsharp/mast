@@ -1,0 +1,492 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernelbase: code pages, case and order of text, the locale, and dates. Programs see English (United States),
+//! whatever the Mac is set to, so that they do the same everywhere. The time zone is the Mac's.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, maybe_wide, narrow_in, put_narrow, put_wide};
+use crate::nt::unix;
+use crate::own::{Buffer, Wide, ascii, copy, fill};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const LCID: u64 = 0x409;
+
+/// Text whose length is given, or 0xFFFFFFFF for up to its zero, which then counts.
+fn counted<S: Sys>(s: &S, at: u64, count: u64) -> Result<Wide, Fault> {
+    if count & 0xFFFFFFFF == 0xFFFFFFFF { let w = s.wide(at)?; Ok(Wide { at: w.at, count: w.count + 1 }) } else { s.units(at, count & 0xFFFFFFFF) }
+}
+
+pub fn MultiByteToWideChar<S: Sys>(s: &S, page: u64, flags: u64, from: u64, size: u64, to: u64, room: u64) -> Answer {
+    let page = text::real_page(page);
+    let size = size & 0xFFFFFFFF;
+    if size == 0 || from == 0 || (from == to && room != 0) || room >> 31 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & !0xF != 0 || (page == text::UTF8 && flags & !8 != 0) { return fail(s, ERROR_INVALID_FLAGS); }
+    let n = if size == 0xFFFFFFFF { s.length(from, 1)? + 1 } else { if size >> 31 != 0 { return fail(s, ERROR_BAD_PARAMETER); } size };
+    let (w, good) = text::widen(s, page, s.span(from, n, READ)?, n);
+    if !good && flags & 8 != 0 { return fail(s, ERROR_NO_UNICODE); }
+    if room == 0 { return Ok(w.count); }
+    s.give(to, w.at, 2 * least(w.count, room))?;
+    if w.count > room { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    Ok(w.count)
+}
+pub fn WideCharToMultiByte<S: Sys>(s: &S, page: u64, flags: u64, from: u64, count: u64, to: u64, room: u64, other: u64, used: u64) -> Answer {
+    let page = text::real_page(page);
+    let count = count & 0xFFFFFFFF;
+    if count == 0 || from == 0 || (from == to && room != 0) || room >> 31 != 0 || !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); }
+    if count != 0xFFFFFFFF && count >> 31 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if page == text::UTF8 {
+        if other != 0 || used != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+        if flags & !0x80 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    } else if flags & !0x6F0 != 0 || flags & 0x80 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    let w = counted(s, from, count)?;
+    let letter = if other == 0 { 63 } else { s.r8(other)? };
+    let (at, n, lost) = text::narrow(s, page, w, letter);
+    if lost && flags & 0x80 != 0 { return fail(s, ERROR_NO_UNICODE); }
+    s.want32(used, if lost { 1 } else { 0 })?;
+    if room == 0 { return Ok(n); }
+    s.give(to, at, least(n, room))?;
+    if n > room { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    Ok(n)
+}
+pub fn GetACP<S: Sys>(_s: &S) -> Answer { Ok(text::ANSI) }
+pub fn GetOEMCP<S: Sys>(_s: &S) -> Answer { Ok(text::OEM) }
+pub fn IsValidCodePage<S: Sys>(_s: &S, page: u64) -> Answer { Ok(if page > 3 && text::known(page) { 1 } else { 0 }) }
+/// No code page that is here has lead bytes.
+pub fn IsDBCSLeadByte<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn IsDBCSLeadByteEx<S: Sys>(s: &S, page: u64, _c: u64) -> Answer { if text::known(text::real_page(page)) { Ok(0) } else { fail(s, ERROR_BAD_PARAMETER) } }
+pub fn GetCPInfo<S: Sys>(s: &S, page: u64, to: u64) -> Answer {
+    let page = text::real_page(page);
+    if !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); }
+    let p = s.span(to, 20, WRITE)?;
+    fill(p, 0, 20);
+    poke32(p, if page == text::UTF8 { 4 } else { 1 });
+    poke8(p + 4, 63);
+    Ok(1)
+}
+pub fn GetCPInfoExW<S: Sys>(s: &S, page: u64, _flags: u64, to: u64) -> Answer {
+    if GetCPInfo(s, page, to)? == 0 { return Ok(0); }
+    let p = s.span(to, 544, WRITE)?;
+    let page = text::real_page(page);
+    fill(p + 20, 0, 524);
+    poke16(p + 18, if page == text::UTF8 { 0xFFFD } else { 63 });
+    poke32(p + 20, page);
+    let mut b = Buffer::new(s);
+    b.number(page, true);
+    b.ascii(match page { 1252 => b"  (ANSI - Latin I)", 437 => b"  (OEM - United States)", 65001 => b"  (UTF-8)", _ => b"" });
+    let name = b.done();
+    copy(p + 24, name.at, 2 * name.count);
+    Ok(1)
+}
+
+pub fn GetStringTypeW<S: Sys>(s: &S, kind: u64, from: u64, count: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 || count & 0xFFFFFFFF == 0 || kind & 7 == 0 || kind & (kind - 1) != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let w = counted(s, from, count)?;
+    let p = s.span(to, 2 * w.count, WRITE)?;
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        let one = text::kind(c);
+        poke16(p + 2 * i, match kind {
+            1 => one,
+            // The direction of a letter, a European digit, white space, or a neutral.
+            2 => if c >= 0x590 && c < 0x800 { 2 } else if one & 0x100 != 0 { 1 } else if one & 4 != 0 { 3 } else if one & 8 != 0 { 10 } else if one & 0x20 != 0 { 0 } else { 11 },
+            // C3_ALPHA, C3_SYMBOL, and the blocks of East Asia.
+            _ => (if one & 0x100 != 0 { 0x8000 } else { 0 }) | (if one & 0x10 != 0 { 8 } else { 0 }) | (if c >= 0x3041 && c < 0x3097 { 0x20 } else { 0 })
+                | (if c >= 0x30A1 && c < 0x30FB { 0x10 } else { 0 }) | if c >= 0x4E00 && c < 0xA000 { 0x100 } else { 0 },
+        });
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn GetStringTypeExW<S: Sys>(s: &S, _locale: u64, kind: u64, from: u64, count: u64, to: u64) -> Answer { GetStringTypeW(s, kind, from, count, to) }
+
+/// The place of a character in the order of words: what it is, then which, without its case.
+fn weight(c: u64) -> u64 {
+    let k = text::kind(c);
+    let group = if k & 0x100 != 0 { 4u64 } else if k & 4 != 0 { 3 } else if k & 8 != 0 { 1 } else if c == 0 { 0 } else { 2 };
+    // A letter with a mark of Latin 1 sorts with the letter.
+    let plain = match text::lower(c) {
+        0xE0..=0xE5 => 97, 0xE7 => 99, 0xE8..=0xEB => 101, 0xEC..=0xEF => 105, 0xF1 => 110, 0xF2..=0xF6 | 0xF8 => 111, 0xF9..=0xFC => 117, 0xFD | 0xFF => 121,
+        x => x,
+    };
+    (group << 16) | plain
+}
+/// The order of two texts as words: letters first, then their marks, then their case.
+pub fn linguistic(a: Wide, b: Wide, flags: u64) -> u64 {
+    let fold = flags & 0x8000011 != 0;
+    let marks = flags & 0x12 == 0;
+    let (mut i, mut second, mut third) = (0u64, 2u64, 2u64);
+    while i < a.count && i < b.count {
+        let (x, y) = (a.get(i), b.get(i));
+        if x != y {
+            let (u, v) = (weight(x), weight(y));
+            if u != v { return if u < v { 1 } else { 3 }; }
+            let (u, v) = (text::lower(x), text::lower(y));
+            if u != v { if second == 2 { second = if u < v { 1 } else { 3 }; } }
+            else if third == 2 { third = if x == u { 1 } else { 3 }; }
+        }
+        i += 1;
+    }
+    if a.count != b.count { return if a.count < b.count { 1 } else { 3 }; }
+    if marks && second != 2 { second } else if fold { 2 } else { third }
+}
+/// Text for a comparison, where -1 stands for up to the zero, which doesn't count.
+fn compared<S: Sys>(s: &S, at: u64, count: u64) -> Result<Wide, Fault> { if negative(signed32(count)) { s.wide(at) } else { s.units(at, count & 0xFFFFFFFF) } }
+const COMPARE_FLAGS: u64 = 0x1803101F | 0x8000000;
+fn compare_string<S: Sys>(s: &S, flags: u64, a: u64, m: u64, b: u64, n: u64) -> Answer {
+    if a == 0 || b == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & !COMPARE_FLAGS != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    Ok(linguistic(compared(s, a, m)?, compared(s, b, n)?, flags))
+}
+pub fn CompareStringW<S: Sys>(s: &S, _locale: u64, flags: u64, a: u64, m: u64, b: u64, n: u64) -> Answer { compare_string(s, flags, a, m, b, n) }
+pub fn CompareStringEx<S: Sys>(s: &S, _locale: u64, flags: u64, a: u64, m: u64, b: u64, n: u64, _version: u64, _zero: u64, _handle: u64) -> Answer { compare_string(s, flags, a, m, b, n) }
+pub fn CompareStringA<S: Sys>(s: &S, _locale: u64, flags: u64, a: u64, m: u64, b: u64, n: u64) -> Answer {
+    if a == 0 || b == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & !COMPARE_FLAGS != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    let side = |at: u64, count: u64| -> Result<Wide, Fault> { if negative(signed32(count)) { narrow_in(s, at) } else { let n = count & 0xFFFFFFFF; Ok(text::widen(s, text::ANSI, if n == 0 { 0 } else { s.span(at, n, READ)? }, n).0) } };
+    Ok(linguistic(side(a, m)?, side(b, n)?, flags))
+}
+pub fn CompareStringOrdinal<S: Sys>(s: &S, a: u64, m: u64, b: u64, n: u64, fold: u64) -> Answer {
+    if a == 0 || b == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(text::compare(compared(s, a, m)?, compared(s, b, n)?, fold != 0))
+}
+pub fn FindNLSStringEx<S: Sys>(s: &S, _locale: u64, flags: u64, text_at: u64, count: u64, wanted: u64, size: u64, found: u64, _version: u64, _zero: u64, _handle: u64) -> Answer {
+    let (w, v) = (compared(s, text_at, count)?, compared(s, wanted, size)?);
+    let kind = flags & 0xF00000;
+    let last = if v.count > w.count { return Ok(0xFFFFFFFF); } else { w.count - v.count };
+    let how = flags & !0xF00000;
+    let mut i = 0u64;
+    while i <= last {
+        // FIND_STARTSWITH, ENDSWITH, FROMSTART, FROMEND.
+        let at = match kind { 0x100000 => 0, 0x200000 => last, 0x800000 => last - i, _ => i };
+        if linguistic(w.from(at).first(v.count), v, how) == 2 { s.want32(found, v.count)?; return Ok(at); }
+        if kind & 0x300000 != 0 { break; }
+        i += 1;
+    }
+    set_last_error(s, 0);
+    Ok(0xFFFFFFFF)
+}
+
+fn map_string<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    let room = room & 0xFFFFFFFF;
+    if from == 0 || count == 0 || room >> 31 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & 0x300 == 0x300 { return fail(s, ERROR_INVALID_FLAGS); }
+    let w = if count >> 31 != 0 { counted(s, from, 0xFFFFFFFF)? } else { s.units(from, count)? };
+    if flags & 0x400 != 0 {
+        // A sort key: bytes whose order is the order of the texts. The parts are those of `linguistic`.
+        let mut b = Buffer::new(s);
+        let w = if w.count != 0 && w.get(w.count - 1) == 0 { w.first(w.count - 1) } else { w };
+        let mut i = 0u64;
+        while i < w.count { let k = weight(w.get(i)); b.byte((k >> 16) + 2); b.byte(((k >> 8) & 0xFF) | 1); b.byte(most(k & 0xFF, 1)); i += 1; }
+        b.byte(1);
+        if flags & 2 == 0 { let mut i = 0u64; while i < w.count { let c = text::lower(w.get(i)); b.byte(if weight(c) & 0xFFFF == c { 2 } else { most(c & 0xFF, 3) }); i += 1; } }
+        b.byte(1);
+        if flags & 1 == 0 { let mut i = 0u64; while i < w.count { b.byte(if text::lower(w.get(i)) == w.get(i) { 2 } else { 18 }); i += 1; } }
+        b.byte(1);
+        b.byte(1);
+        b.byte(0);
+        if room == 0 { return Ok(b.size); }
+        if room < b.size { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+        s.give(to, b.at, b.size)?;
+        return Ok(b.size);
+    }
+    if room == 0 { return Ok(w.count); }
+    if room < w.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let p = s.span(to, 2 * w.count, WRITE)?;
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        let d = if flags & 0x100 != 0 { text::lower(c) } else if flags & 0x200 != 0 { text::upper(c) } else { c };
+        poke16(p + 2 * i, if flags & 0x800 != 0 { ((d & 0xFF) << 8) | (d >> 8) } else { d });
+        i += 1;
+    }
+    Ok(w.count)
+}
+pub fn LCMapStringW<S: Sys>(s: &S, _locale: u64, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer { map_string(s, flags, from, count, to, room) }
+pub fn LCMapStringEx<S: Sys>(s: &S, _locale: u64, flags: u64, from: u64, count: u64, to: u64, room: u64, _version: u64, _zero: u64, _handle: u64) -> Answer { map_string(s, flags, from, count, to, room) }
+
+// The old functions on text. They catch a bad pointer and fail.
+
+pub fn lstrlenW<S: Sys>(s: &S, at: u64) -> Answer { Ok(if at == 0 { 0 } else { match s.length(at, 2) { Ok(n) => n, Err(_) => 0 } }) }
+pub fn lstrlenA<S: Sys>(s: &S, at: u64) -> Answer { Ok(if at == 0 { 0 } else { match s.length(at, 1) { Ok(n) => n, Err(_) => 0 } }) }
+pub fn lstrcpyW<S: Sys>(s: &S, to: u64, from: u64) -> Answer { let w = s.wide(from)?; s.give_wide(to, w)?; Ok(to) }
+pub fn lstrcpyA<S: Sys>(s: &S, to: u64, from: u64) -> Answer { let n = s.length(from, 1)?; s.give(to, s.span(from, n + 1, READ)?, n + 1)?; Ok(to) }
+pub fn lstrcpynW<S: Sys>(s: &S, to: u64, from: u64, room: u64) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if room == 0 || room >> 31 != 0 { return Ok(if room == 0 { to } else { 0 }); }
+    let mut n = 0u64;
+    while n < room - 1 && s.r16(from + 2 * n)? != 0 { s.w16(to + 2 * n, s.r16(from + 2 * n)?)?; n += 1; }
+    s.w16(to + 2 * n, 0)?;
+    Ok(to)
+}
+pub fn lstrcpynA<S: Sys>(s: &S, to: u64, from: u64, room: u64) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if room == 0 || room >> 31 != 0 { return Ok(if room == 0 { to } else { 0 }); }
+    let mut n = 0u64;
+    while n < room - 1 && s.r8(from + n)? != 0 { s.w8(to + n, s.r8(from + n)?)?; n += 1; }
+    s.w8(to + n, 0)?;
+    Ok(to)
+}
+pub fn lstrcatW<S: Sys>(s: &S, to: u64, from: u64) -> Answer { let n = s.length(to, 2)?; let w = s.wide(from)?; s.give_wide(to + 2 * n, w)?; Ok(to) }
+pub fn lstrcatA<S: Sys>(s: &S, to: u64, from: u64) -> Answer { let n = s.length(to, 1)?; lstrcpyA(s, to + n, from)?; Ok(to) }
+fn order<S: Sys>(a: Wide, b: Wide, fold: bool) -> Answer { Ok(linguistic(a, b, if fold { 1 } else { 0 }).wrapping_sub(2)) }
+/// A null pointer is less than any text.
+fn empties(a: u64, b: u64) -> Option<u64> { if a == 0 || b == 0 { Some(if a == b { 0 } else if a == 0 { minus(1) } else { 1 }) } else { None } }
+pub fn lstrcmpW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { match empties(a, b) { Some(v) => Ok(v), None => order::<S>(s.wide(a)?, s.wide(b)?, false) } }
+pub fn lstrcmpA<S: Sys>(s: &S, a: u64, b: u64) -> Answer { match empties(a, b) { Some(v) => Ok(v), None => order::<S>(narrow_in(s, a)?, narrow_in(s, b)?, false) } }
+pub fn lstrcmpiW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { match empties(a, b) { Some(v) => Ok(v), None => order::<S>(s.wide(a)?, s.wide(b)?, true) } }
+pub fn lstrcmpiA<S: Sys>(s: &S, a: u64, b: u64) -> Answer { match empties(a, b) { Some(v) => Ok(v), None => order::<S>(narrow_in(s, a)?, narrow_in(s, b)?, true) } }
+
+// The locale.
+
+const DAYS: [&[u8]; 7] = [b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday", b"Sunday"];
+const MONTHS: [&[u8]; 12] = [b"January", b"February", b"March", b"April", b"May", b"June", b"July", b"August", b"September", b"October", b"November", b"December"];
+fn short<S: Sys>(s: &S, name: &[u8]) -> Wide { ascii(s, name).first(3) }
+
+/// What LOCALE_ constant `what` is.
+fn fact<S: Sys>(s: &S, what: u64) -> Option<Wide> {
+    if what >= 0x2A && what <= 0x30 { return Some(ascii(s, DAYS[(what - 0x2A) as usize])); }
+    if what >= 0x31 && what <= 0x37 { return Some(short(s, DAYS[(what - 0x31) as usize])); }
+    if what >= 0x38 && what <= 0x43 { return Some(ascii(s, MONTHS[(what - 0x38) as usize])); }
+    if what >= 0x44 && what <= 0x4F { return Some(short(s, MONTHS[(what - 0x44) as usize])); }
+    if what == 0x6A || what == 0x6B { let mut b = Buffer::new(s); if what == 0x6B { b.unit(45); } b.unit(0x221E); return Some(b.done()); }
+    let words: &[u8] = match what {
+        0x01 | 0x09 => b"0409", 0x02 | 0x72 => b"English (United States)", 0x03 => b"ENU", 0x04 | 0x1001 | 0x6F => b"English",
+        0x05 | 0x0A | 0x0D | 0x12 | 0x24 | 0x1009 | 0x1010 => b"1", 0x06 | 0x08 | 0x1002 => b"United States", 0x07 => b"USA",
+        0x0B => b"437", 0x1004 => b"1252", 0x0C | 0x0F | 0x17 => b",", 0x0E | 0x16 => b".", 0x10 | 0x18 => b"3;0", 0x11 | 0x19 | 0x1A => b"2",
+        0x13 => b"0123456789", 0x14 => b"$", 0x15 => b"USD", 0x1B | 0x1C | 0x21 | 0x22 | 0x23 | 0x25 | 0x26 | 0x27 | 0x100D | 0x1005 | 0x100B | 0x100A => b"0",
+        0x1D => b"/", 0x1E => b":", 0x1F => b"M/d/yyyy", 0x20 => b"dddd, MMMM d, yyyy", 0x1003 => b"h:mm:ss tt", 0x79 => b"h:mm tt",
+        0x1006 => b"MMMM yyyy", 0x78 => b"MMMM d", 0x28 => b"AM", 0x29 => b"PM", 0x50 => b"", 0x51 => b"-", 0x52 | 0x53 | 0x55 | 0x56 | 0x57 => b"0",
+        0x54 => b"1", 0x59 => b"en", 0x5A => b"US", 0x5C => b"en-US", 0x67 => b"eng", 0x68 => b"USA", 0x69 => b"NaN", 0x6D => b"en-US",
+        0x1007 => b"US Dollar", 0x1008 => b"US Dollar", 0x100C => b"6", 0x5D => b"English", 0x1011 => b"10000", 0x1012 => b"37",
+        _ => return None,
+    };
+    Some(ascii(s, words))
+}
+/// The facts that LOCALE_RETURN_NUMBER gives as numbers, some of which are hexadecimal.
+fn number(what: u64, w: Wide) -> u64 { text::number(w, if what == 1 || what == 9 { 16 } else { 10 }).0 }
+fn locale_info<S: Sys>(s: &S, what: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    let wanted = what & 0xFFFFFFF & !0x8000000;
+    let Some(w) = fact(s, wanted) else { return fail(s, ERROR_INVALID_FLAGS); };
+    if what & 0x20000000 != 0 {
+        let unit = if narrow { 1 } else { 2 };
+        if room == 0 { return Ok(4 / unit); }
+        if room * unit < 4 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+        s.w32(to, number(wanted, w))?;
+        return Ok(4 / unit);
+    }
+    let n = if narrow { put_narrow(s, to, room, w)? } else { put_wide(s, to, room, w)? };
+    if room == 0 { return Ok(n); }
+    if n >= room || to == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    Ok(n + 1)
+}
+fn known_locale(id: u64) -> bool { match id & 0xFFFFFFFF { 0 | 0x400 | 0x800 | 0x7F | 0x1000 | LCID => true, _ => false } }
+fn known_name<S: Sys>(s: &S, at: u64) -> Result<bool, Fault> { if at == 0 { return Ok(true); } let w = s.wide(at)?; Ok(w.count == 0 || w.is(b"en-US") || w.is(b"en") || w.is(b"!x-sys-default-locale")) }
+pub fn GetLocaleInfoW<S: Sys>(s: &S, locale: u64, what: u64, to: u64, room: u64) -> Answer { if !known_locale(locale) { return fail(s, ERROR_BAD_PARAMETER); } locale_info(s, what, to, room, false) }
+pub fn GetLocaleInfoA<S: Sys>(s: &S, locale: u64, what: u64, to: u64, room: u64) -> Answer { if !known_locale(locale) { return fail(s, ERROR_BAD_PARAMETER); } locale_info(s, what, to, room, true) }
+pub fn GetLocaleInfoEx<S: Sys>(s: &S, locale: u64, what: u64, to: u64, room: u64) -> Answer { if !known_name(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); } locale_info(s, what, to, room, false) }
+pub fn GetUserDefaultLCID<S: Sys>(_s: &S) -> Answer { Ok(LCID) }
+pub fn GetSystemDefaultLCID<S: Sys>(_s: &S) -> Answer { Ok(LCID) }
+pub fn GetThreadLocale<S: Sys>(s: &S) -> Answer { Ok(peek32(s.t(TEB) + 0x108)) }
+pub fn SetThreadLocale<S: Sys>(s: &S, id: u64) -> Answer { if !known_locale(id) { return fail(s, ERROR_BAD_PARAMETER); } poke32(s.t(TEB) + 0x108, LCID); Ok(1) }
+pub fn GetUserDefaultLangID<S: Sys>(_s: &S) -> Answer { Ok(LCID) }
+pub fn GetSystemDefaultLangID<S: Sys>(_s: &S) -> Answer { Ok(LCID) }
+pub fn GetUserDefaultUILanguage<S: Sys>(_s: &S) -> Answer { Ok(LCID) }
+pub fn GetSystemDefaultUILanguage<S: Sys>(_s: &S) -> Answer { Ok(LCID) }
+pub fn IsValidLocale<S: Sys>(_s: &S, id: u64, _flags: u64) -> Answer { Ok(if known_locale(id) { 1 } else { 0 }) }
+pub fn IsValidLocaleName<S: Sys>(s: &S, at: u64) -> Answer { Ok(if at != 0 && known_name(s, at)? { 1 } else { 0 }) }
+fn give_name<S: Sys>(s: &S, to: u64, room: u64) -> Answer {
+    if room == 0 { return Ok(6); }
+    if room < 6 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give_wide(to, ascii(s, b"en-US"))?;
+    Ok(6)
+}
+pub fn GetUserDefaultLocaleName<S: Sys>(s: &S, to: u64, room: u64) -> Answer { give_name(s, to, room) }
+pub fn GetSystemDefaultLocaleName<S: Sys>(s: &S, to: u64, room: u64) -> Answer { give_name(s, to, room) }
+pub fn LCIDToLocaleName<S: Sys>(s: &S, id: u64, to: u64, room: u64, _flags: u64) -> Answer { if !known_locale(id) { return fail(s, ERROR_BAD_PARAMETER); } give_name(s, to, room) }
+pub fn LocaleNameToLCID<S: Sys>(s: &S, at: u64, _flags: u64) -> Answer { if known_name(s, at)? { Ok(LCID) } else { fail(s, ERROR_BAD_PARAMETER) } }
+
+// Time.
+
+/// The date of a number of days since 1 January 1601: year, month, day and day of the week, where 0 is Sunday.
+fn date(days: u64) -> (u64, u64, u64, u64) {
+    // Years start in March here, so that a leap day is the last of its year.
+    let z = days + 306 + 146097 * 4;
+    let era = z / 146097;
+    let of_era = z % 146097;
+    let year = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let m = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    (year + 400 * era + if month <= 2 { 1 } else { 0 }, month, day, (days + 1) % 7)
+}
+/// The days from 1 January 1601 to a date.
+fn days(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 584694
+}
+fn leap(year: u64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+fn month_days(year: u64, month: u64) -> u64 { match month { 2 => if leap(year) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 } }
+/// SYSTEMTIME, in the runtime's memory.
+fn put_system(p: u64, time: u64) {
+    let (year, month, day, week) = date(time / 864000000000);
+    let ms = time % 864000000000 / 10000;
+    poke16(p, year);
+    poke16(p + 2, month);
+    poke16(p + 4, week);
+    poke16(p + 6, day);
+    poke16(p + 8, ms / 3600000);
+    poke16(p + 10, ms / 60000 % 60);
+    poke16(p + 12, ms / 1000 % 60);
+    poke16(p + 14, ms % 1000);
+}
+fn system_time(p: u64) -> Option<u64> {
+    let (year, month, day, hour, minute, second, ms) = (peek16(p), peek16(p + 2), peek16(p + 6), peek16(p + 8), peek16(p + 10), peek16(p + 12), peek16(p + 14));
+    if year < 1601 || year > 30827 || month < 1 || month > 12 || day < 1 || day > month_days(year, month) || hour > 23 || minute > 59 || second > 59 || ms > 999 { return None; }
+    Some((days(year, month, day) * 86400000 + ((hour * 60 + minute) * 60 + second) * 1000 + ms) * 10000)
+}
+/// How far the Mac's zone is ahead of UTC, in units of 100 ns that may be negative.
+fn ahead<S: Sys>(s: &S, time: u64) -> u64 { s.ahead(unix(time)).0.wrapping_mul(10000000) }
+pub fn GetSystemTime<S: Sys>(s: &S, to: u64) -> Answer { put_system(s.span(to, 16, WRITE)?, s.now()); Ok(0) }
+pub fn GetLocalTime<S: Sys>(s: &S, to: u64) -> Answer { let now = s.now(); put_system(s.span(to, 16, WRITE)?, now.wrapping_add(ahead(s, now))); Ok(0) }
+pub fn GetSystemTimeAsFileTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.now())?; Ok(0) }
+pub fn GetSystemTimePreciseAsFileTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.now())?; Ok(0) }
+pub fn SystemTimeToFileTime<S: Sys>(s: &S, from: u64, to: u64) -> Answer { match system_time(s.span(from, 16, READ)?) { Some(t) => { s.w64(to, t)?; Ok(1) } None => fail(s, ERROR_BAD_PARAMETER) } }
+pub fn FileTimeToSystemTime<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let t = s.r64(from)?; if negative(t) { return fail(s, ERROR_BAD_PARAMETER); } put_system(s.span(to, 16, WRITE)?, t); Ok(1) }
+/// These two use the zone's offset of today, whatever the date is.
+pub fn FileTimeToLocalFileTime<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let t = s.r64(from)?.wrapping_add(ahead(s, s.now())); if negative(t) { return fail(s, ERROR_BAD_PARAMETER); } s.w64(to, t)?; Ok(1) }
+pub fn LocalFileTimeToFileTime<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let t = s.r64(from)?.wrapping_sub(ahead(s, s.now())); if negative(t) { return fail(s, ERROR_BAD_PARAMETER); } s.w64(to, t)?; Ok(1) }
+pub fn CompareFileTime<S: Sys>(s: &S, a: u64, b: u64) -> Answer { let (x, y) = (s.r64(a)?, s.r64(b)?); Ok(if x < y { minus(1) } else if x > y { 1 } else { 0 }) }
+pub fn GetTickCount<S: Sys>(s: &S) -> Answer { Ok(s.ticks() / 10000 & 0xFFFFFFFF) }
+pub fn GetTickCount64<S: Sys>(s: &S) -> Answer { Ok(s.ticks() / 10000) }
+pub fn QueryPerformanceCounter<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.ticks())?; Ok(1) }
+pub fn QueryPerformanceFrequency<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, 10000000)?; Ok(1) }
+pub fn QueryInterruptTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.ticks())?; Ok(0) }
+pub fn QueryUnbiasedInterruptTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.ticks())?; Ok(1) }
+pub fn GetSystemTimeAdjustment<S: Sys>(s: &S, by: u64, each: u64, off: u64) -> Answer { s.w32(by, 156250)?; s.w32(each, 156250)?; s.w32(off, 1)?; Ok(1) }
+
+/// Where the zone's offset changes after `from`, to the minute, or 0.
+fn change<S: Sys>(s: &S, from: u64, until: u64) -> u64 {
+    let (start, _) = s.ahead(from);
+    let mut low = from;
+    let mut high = from;
+    while s.ahead(high).0 == start { if high >= until { return 0; } low = high; high += 604800; }
+    while high - low > 60 { let middle = (low + high) / 2; if s.ahead(middle).0 == start { low = middle; } else { high = middle; } }
+    high - high % 60
+}
+/// TIME_ZONE_INFORMATION for the rules of the year that a time is in. The bias is what UTC has more.
+fn zone<S: Sys>(s: &S, p: u64, time: u64) -> u64 {
+    fill(p, 0, 172);
+    let (year, _, _, _) = date(time / 864000000000);
+    let start = unix(days(year, 1, 1) * 864000000000);
+    let (first, second) = { let a = change(s, start, start + 31622400); (a, if a == 0 { 0 } else { change(s, a, start + 31622400) }) };
+    let (now, summer) = s.ahead(unix(time));
+    let minutes = |seconds: u64| -> u64 { (if negative(seconds) { minus(minus(seconds) / 60) } else { seconds / 60 }) & 0xFFFFFFFF };
+    let put_name = |at: u64, words: &[u8]| { let w = ascii(s, words); copy(at, w.at, 2 * w.count); };
+    put_name(p + 4, b"Standard Time");
+    put_name(p + 88, b"Daylight Time");
+    if first == 0 || second == 0 { poke32(p, minutes(minus(now))); return 0; }
+    let standard = if s.ahead(first).1 { second } else { first };
+    let daylight = if standard == first { second } else { first };
+    let (plain, _) = s.ahead(standard);
+    let (moved, _) = s.ahead(daylight);
+    poke32(p, minutes(minus(plain)));
+    poke32(p + 168, minutes(plain.wrapping_sub(moved)));
+    // The rule: the month, the day of the week, which of them in the month with 5 for the last, and the local time.
+    for (at, when, before) in [(68u64, standard, moved), (152, daylight, plain)].iter() {
+        let local = (*when + 11644473600).wrapping_add(*before);
+        let (y, month, day, week) = date(local / 86400);
+        poke16(p + *at + 2, month);
+        poke16(p + *at + 4, week);
+        poke16(p + *at + 6, if day + 7 > month_days(y, month) && day > 28 { 5 } else { (day + 6) / 7 });
+        poke16(p + *at + 8, local / 3600 % 24);
+        poke16(p + *at + 10, local / 60 % 60);
+    }
+    if summer { 2 } else { 1 }
+}
+pub fn GetTimeZoneInformation<S: Sys>(s: &S, to: u64) -> Answer { let p = s.span(to, 172, WRITE)?; Ok(zone(s, p, s.now())) }
+pub fn GetDynamicTimeZoneInformation<S: Sys>(s: &S, to: u64) -> Answer { let p = s.span(to, 432, WRITE)?; fill(p, 0, 432); Ok(zone(s, p, s.now())) }
+/// The Mac's own zone is the only one that is here.
+pub fn SystemTimeToTzSpecificLocalTime<S: Sys>(s: &S, given: u64, from: u64, to: u64) -> Answer {
+    if given != 0 { s.span(given, 172, READ)?; }
+    match system_time(s.span(from, 16, READ)?) { Some(t) => { put_system(s.span(to, 16, WRITE)?, t.wrapping_add(ahead(s, t))); Ok(1) } None => fail(s, ERROR_BAD_PARAMETER) }
+}
+pub fn TzSpecificLocalTimeToSystemTime<S: Sys>(s: &S, given: u64, from: u64, to: u64) -> Answer {
+    if given != 0 { s.span(given, 172, READ)?; }
+    match system_time(s.span(from, 16, READ)?) {
+        Some(t) => { let first = t.wrapping_sub(ahead(s, t)); put_system(s.span(to, 16, WRITE)?, t.wrapping_sub(ahead(s, first))); Ok(1) }
+        None => fail(s, ERROR_BAD_PARAMETER),
+    }
+}
+
+/// Fills a picture such as `M/d/yyyy` or `h:mm:ss tt` from a SYSTEMTIME.
+fn picture<S: Sys>(s: &S, w: Wide, p: u64, dates: bool) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    let two = |b: &mut Buffer<S>, v: u64, n: u64| { if n > 1 && v < 10 { b.unit(48); } b.number(v, true); };
+    while i < w.count {
+        let c = w.get(i);
+        if c == 39 {
+            // Two signs stand for one, also inside quotes.
+            i += 1;
+            if w.get(i) == 39 { b.unit(39); i += 1; continue; }
+            while i < w.count { if w.get(i) == 39 { if w.get(i + 1) == 39 { b.unit(39); i += 2; continue; } i += 1; break; } b.unit(w.get(i)); i += 1; }
+            continue;
+        }
+        let mut n = 0u64;
+        while w.get(i + n) == c && i + n < w.count { n += 1; }
+        let week = (peek16(p + 4) + 6) % 7;
+        match (dates, c) {
+            (true, 100) => match n { 1 | 2 => two(&mut b, peek16(p + 6), n), 3 => b.wide(short(s, DAYS[week as usize])), _ => b.ascii(DAYS[week as usize]) },
+            (true, 77) => { let m = (peek16(p + 2) - 1) as usize; match n { 1 | 2 => two(&mut b, peek16(p + 2), n), 3 => b.wide(short(s, MONTHS[m])), _ => b.ascii(MONTHS[m]) } }
+            (true, 121) => if n > 2 { let y = peek16(p); b.unit(48 + y / 1000 % 10); b.unit(48 + y / 100 % 10); b.unit(48 + y / 10 % 10); b.unit(48 + y % 10); } else { two(&mut b, peek16(p) % 100, n) },
+            (true, 103) => b.ascii(b"A.D."),
+            (false, 104) => { let h = peek16(p + 8) % 12; two(&mut b, if h == 0 { 12 } else { h }, n) }
+            (false, 72) => two(&mut b, peek16(p + 8), n),
+            (false, 109) => two(&mut b, peek16(p + 10), n),
+            (false, 115) => two(&mut b, peek16(p + 12), n),
+            (false, 116) => { b.unit(if peek16(p + 8) < 12 { 65 } else { 80 }); if n > 1 { b.unit(77); } }
+            _ => { let mut k = 0u64; while k < n { b.unit(c); k += 1; } }
+        }
+        i += n;
+    }
+    b.done()
+}
+fn formatted<S: Sys>(s: &S, flags: u64, time: u64, given: Wide, has: bool, to: u64, room: u64, dates: bool, narrow: bool) -> Answer {
+    let p = crate::own::scratch(s, 16);
+    if time == 0 { let now = s.now(); put_system(p, now.wrapping_add(ahead(s, now))); } else {
+        copy(p, s.span(time, 16, READ)?, 16);
+        // The day of the week is worked out, whatever the program says.
+        if dates { poke16(p + 8, 0); poke16(p + 10, 0); poke16(p + 12, 0); poke16(p + 14, 0); } else { poke16(p, 2000); poke16(p + 2, 1); poke16(p + 6, 1); }
+        match system_time(p) { Some(t) => { put_system(p, t); } None => return fail(s, ERROR_BAD_PARAMETER) }
+    }
+    if has && flags & 0x7FFFFFFF != 0 && dates { return fail(s, ERROR_INVALID_FLAGS); }
+    let style = if has { given } else if dates { ascii(s, if flags & 2 != 0 { b"dddd, MMMM d, yyyy" } else if flags & 8 != 0 { b"MMMM yyyy" } else { b"M/d/yyyy" }) }
+        else { ascii(s, match flags & 0xF { 2 => b"h:mm tt", 1 => b"h tt", 4 => b"h:mm:ss", 8 => b"H:mm:ss", 10 => b"H:mm", 12 => b"HH:mm:ss", _ => b"h:mm:ss tt" }) };
+    let w = picture(s, style, p, dates);
+    let n = if narrow { put_narrow(s, to, room, w)? } else { put_wide(s, to, room, w)? };
+    if room == 0 { return Ok(n); }
+    if n >= room { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    Ok(n + 1)
+}
+pub fn GetDateFormatW<S: Sys>(s: &S, _locale: u64, flags: u64, time: u64, style: u64, to: u64, room: u64) -> Answer { let w = maybe_wide(s, style)?; formatted(s, flags, time, w, style != 0, to, room, true, false) }
+pub fn GetDateFormatA<S: Sys>(s: &S, _locale: u64, flags: u64, time: u64, style: u64, to: u64, room: u64) -> Answer { let w = maybe_narrow(s, style)?; formatted(s, flags, time, w, style != 0, to, room, true, true) }
+pub fn GetDateFormatEx<S: Sys>(s: &S, _locale: u64, flags: u64, time: u64, style: u64, to: u64, room: u64, _calendar: u64) -> Answer { let w = maybe_wide(s, style)?; formatted(s, flags, time, w, style != 0, to, room, true, false) }
+pub fn GetTimeFormatW<S: Sys>(s: &S, _locale: u64, flags: u64, time: u64, style: u64, to: u64, room: u64) -> Answer { let w = maybe_wide(s, style)?; formatted(s, flags, time, w, style != 0, to, room, false, false) }
+pub fn GetTimeFormatA<S: Sys>(s: &S, _locale: u64, flags: u64, time: u64, style: u64, to: u64, room: u64) -> Answer { let w = maybe_narrow(s, style)?; formatted(s, flags, time, w, style != 0, to, room, false, true) }
+pub fn GetTimeFormatEx<S: Sys>(s: &S, _locale: u64, flags: u64, time: u64, style: u64, to: u64, room: u64) -> Answer { let w = maybe_wide(s, style)?; formatted(s, flags, time, w, style != 0, to, room, false, false) }
+
+// For the C runtime.
+pub fn calendar(time: u64) -> (u64, u64, u64, u64) { date(time / 864000000000) }
+pub fn since_1601(year: u64, month: u64, day: u64) -> u64 { days(year, month, day) }
+pub fn day_name(i: u64) -> &'static [u8] { DAYS[((i + 6) % 7) as usize] }
+pub fn month_name(i: u64) -> &'static [u8] { MONTHS[(i % 12) as usize] }

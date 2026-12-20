@@ -1,0 +1,14 @@
+# kernel32.dll: what kernelbase has, and what only programs of old ask for.
+dll kernel32.dll 0x180400000
+same kernelbase.dll
+GlobalAlloc = kernelbase.LocalAlloc
+GlobalFree = kernelbase.LocalFree
+GlobalSize = kernelbase.LocalSize
+GlobalReAlloc = kernelbase.LocalReAlloc
+GlobalLock = kernelbase.LocalLock
+GlobalUnlock = kernelbase.LocalUnlock
+GlobalFlags = kernelbase.LocalFlags
+RtlMoveMemory = ntdll.RtlMoveMemory
+RtlFillMemory = ntdll.RtlFillMemory
+RtlZeroMemory = ntdll.RtlZeroMemory
+RtlCopyMemory = ntdll.RtlCopyMemory

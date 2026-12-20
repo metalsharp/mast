@@ -1,0 +1,299 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C runtime's dates. The time zone is the Mac's, and TZ has no say yet.
+
+use crate::crt::{self, EINVAL, ERANGE, TIME, TIME_TEXT, ZONE, ZONE_NAMES, bad, invalid, page, shared};
+use crate::crt_text;
+use crate::effects::*;
+use crate::k_text::{calendar, day_name, month_name, since_1601};
+use crate::nt::unix;
+use crate::own::{Buffer, Wide, ascii, fill};
+use crate::state::*;
+
+const END: u64 = 0xFFFFFFFFFFFFFFFF;
+/// The last second of 31 December 3000, with the room that a zone needs.
+const LAST: u64 = 0x793582AFF + 50400;
+const EPOCH: u64 = 11644473600;
+
+// struct tm: nine numbers of 32 bits.
+fn put_tm(p: u64, local: u64, summer: bool) {
+    let units = local.wrapping_add(EPOCH).wrapping_mul(10000000);
+    let (year, month, day, week) = calendar(units);
+    let of_day = local.wrapping_add(EPOCH) % 86400;
+    let values = [of_day % 60, of_day / 60 % 60, of_day / 3600, day, month - 1, year.wrapping_sub(1900), week, since_1601(year, month, day) - since_1601(year, 1, 1), if summer { 1 } else { 0 }];
+    for i in 0..9usize { poke32(p + 4 * i as u64, values[i]); }
+}
+fn fits(t: u64) -> bool { t <= LAST }
+fn broken<S: Sys>(s: &S, t: u64, p: u64, local: bool) { if local { let (by, summer) = s.ahead(t); put_tm(p, t.wrapping_add(by), summer); } else { put_tm(p, t, false); } }
+fn own_tm<S: Sys>(s: &S, at: u64, wide: bool, local: bool) -> Answer {
+    if at == 0 { return invalid(s, EINVAL, 0); }
+    let t = if wide { s.r64(at)? } else { signed32(s.r32(at)?) };
+    if !fits(t) { return bad(s, EINVAL, 0); }
+    let p = shared(s) + TIME;
+    broken(s, t, p, local);
+    Ok(p)
+}
+fn given_tm<S: Sys>(s: &S, to: u64, at: u64, wide: bool, local: bool) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, EINVAL); }
+    let p = s.span(to, 36, WRITE)?;
+    fill(p, 0xFF, 36);
+    if at == 0 { return invalid(s, EINVAL, EINVAL); }
+    let t = if wide { s.r64(at)? } else { signed32(s.r32(at)?) };
+    if !fits(t) { return bad(s, EINVAL, EINVAL); }
+    broken(s, t, p, local);
+    Ok(0)
+}
+pub fn _localtime64<S: Sys>(s: &S, at: u64) -> Answer { own_tm(s, at, true, true) }
+pub fn _localtime32<S: Sys>(s: &S, at: u64) -> Answer { own_tm(s, at, false, true) }
+pub fn _gmtime64<S: Sys>(s: &S, at: u64) -> Answer { own_tm(s, at, true, false) }
+pub fn _gmtime32<S: Sys>(s: &S, at: u64) -> Answer { own_tm(s, at, false, false) }
+pub fn _localtime64_s<S: Sys>(s: &S, to: u64, at: u64) -> Answer { given_tm(s, to, at, true, true) }
+pub fn _localtime32_s<S: Sys>(s: &S, to: u64, at: u64) -> Answer { given_tm(s, to, at, false, true) }
+pub fn _gmtime64_s<S: Sys>(s: &S, to: u64, at: u64) -> Answer { given_tm(s, to, at, true, false) }
+pub fn _gmtime32_s<S: Sys>(s: &S, to: u64, at: u64) -> Answer { given_tm(s, to, at, false, false) }
+pub fn _time64<S: Sys>(s: &S, to: u64) -> Answer { let t = unix(s.now()); s.want64(to, t)?; Ok(t) }
+pub fn _time32<S: Sys>(s: &S, to: u64) -> Answer { let t = unix(s.now()); s.want32(to, t)?; Ok(t) }
+/// Microsoft's counts from the start of the process and not what it used.
+pub fn clock<S: Sys>(s: &S) -> Answer { Ok((s.ticks() - s.p(START_TICKS)) / 10000) }
+fn difference(a: u64, b: u64) -> u64 { let d = a.wrapping_sub(b); if negative(d) { (-(minus(d) as f64)).to_bits() } else { (d as f64).to_bits() } }
+pub fn _difftime64<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(difference(a, b)) }
+pub fn _difftime32<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(difference(a, b)) }
+/// The time that a struct tm says, whose fields may be beyond their ranges. The struct gets them put right.
+fn made<S: Sys>(s: &S, at: u64, local: bool, highest: u64) -> Answer {
+    if at == 0 { return invalid(s, EINVAL, END); }
+    let p = s.span(at, 36, WRITE)?;
+    let field = |i: u64| -> u64 { signed32(peek32(p + 4 * i)) };
+    // Months from year 0, so that nothing is below zero.
+    let months = field(5).wrapping_add(1900).wrapping_mul(12).wrapping_add(field(4));
+    if months < 1601 * 12 || months > 4000 * 12 { return bad(s, EINVAL, END); }
+    let days = since_1601(months / 12, months % 12 + 1, 1).wrapping_add(field(3)).wrapping_sub(1);
+    let t = days.wrapping_mul(86400).wrapping_add(field(2).wrapping_mul(3600)).wrapping_add(field(1).wrapping_mul(60)).wrapping_add(field(0)).wrapping_sub(EPOCH);
+    let t = if !local { t } else {
+        let (first, _) = s.ahead(t);
+        let (by, summer) = s.ahead(t.wrapping_sub(first));
+        let t = t.wrapping_sub(by);
+        let said = field(8);
+        if said == 0 && summer { t.wrapping_add(3600) } else if said != 0 && !negative(said) && !summer { t.wrapping_sub(3600) } else { t }
+    };
+    if t > highest { return bad(s, EINVAL, END); }
+    broken(s, t, p, local);
+    Ok(t)
+}
+pub fn _mktime64<S: Sys>(s: &S, at: u64) -> Answer { made(s, at, true, LAST) }
+pub fn _mktime32<S: Sys>(s: &S, at: u64) -> Answer { made(s, at, true, 0x7FFFFFFF) }
+pub fn _mkgmtime64<S: Sys>(s: &S, at: u64) -> Answer { made(s, at, false, LAST) }
+pub fn _mkgmtime32<S: Sys>(s: &S, at: u64) -> Answer { made(s, at, false, 0x7FFFFFFF) }
+
+fn three<S: Sys>(s: &S, name: &[u8]) -> Wide { ascii(s, name).first(3) }
+fn number<S: Sys>(b: &mut Buffer<S>, v: u64, width: u64, fill: u64) {
+    let (mut limit, mut n) = (10u64, 1u64);
+    while n < width { if v < limit { b.unit(fill); } limit *= 10; n += 1; }
+    b.number(v, true);
+}
+/// Digits with what fills them in front. `number` above would put the fill after a digit if the widths were mixed.
+fn text_of<S: Sys>(s: &S, p: u64) -> Wide {
+    let f = |i: u64| -> u64 { peek32(p + 4 * i) };
+    let mut b = Buffer::new(s);
+    b.wide(three(s, day_name(f(6) % 7)));
+    b.unit(32);
+    b.wide(three(s, month_name(f(4))));
+    b.unit(32);
+    number(&mut b, f(3), 2, 48);
+    b.unit(32);
+    number(&mut b, f(2), 2, 48);
+    b.unit(58);
+    number(&mut b, f(1), 2, 48);
+    b.unit(58);
+    number(&mut b, f(0), 2, 48);
+    b.unit(32);
+    number(&mut b, signed32(f(5)).wrapping_add(1900), 4, 48);
+    b.unit(10);
+    b.done()
+}
+fn in_range(p: u64) -> bool { let f = |i: u64| -> u64 { peek32(p + 4 * i) }; f(0) < 61 && f(1) < 60 && f(2) < 24 && f(3) > 0 && f(3) < 32 && f(4) < 12 && signed32(f(5)).wrapping_add(1900) < 10000 && f(6) < 7 }
+fn asc<S: Sys>(s: &S, at: u64, to: u64, room: u64, unit: u64) -> Answer {
+    if at == 0 || to == 0 || room < 26 { return invalid(s, EINVAL, EINVAL); }
+    let p = s.span(at, 36, READ)?;
+    if !in_range(p) { crt_text::put(s, to, unit, 0)?; return invalid(s, EINVAL, EINVAL); }
+    let w = text_of(s, p);
+    let mut i = 0u64;
+    while i <= w.count { crt_text::put(s, to + i * unit, unit, w.get(i))?; i += 1; }
+    Ok(0)
+}
+pub fn asctime_s<S: Sys>(s: &S, to: u64, room: u64, at: u64) -> Answer { asc(s, at, to, room, 1) }
+pub fn _wasctime_s<S: Sys>(s: &S, to: u64, room: u64, at: u64) -> Answer { asc(s, at, to, room, 2) }
+pub fn asctime<S: Sys>(s: &S, at: u64) -> Answer { let to = shared(s) + TIME_TEXT; Ok(if asc(s, at, to, 26, 1)? == 0 { to } else { 0 }) }
+pub fn _wasctime<S: Sys>(s: &S, at: u64) -> Answer { let to = shared(s) + TIME_TEXT; Ok(if asc(s, at, to, 26, 2)? == 0 { to } else { 0 }) }
+fn ctime<S: Sys>(s: &S, t: u64, to: u64, room: u64, unit: u64) -> Answer {
+    if to == 0 || room < 26 { return invalid(s, EINVAL, EINVAL); }
+    if !fits(t) { crt_text::put(s, to, unit, 0)?; return bad(s, EINVAL, EINVAL); }
+    let p = shared(s) + TIME;
+    broken(s, t, p, true);
+    asc(s, p, to, room, unit)
+}
+pub fn _ctime64<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, 0); } let t = s.r64(at)?; let to = shared(s) + TIME_TEXT; Ok(if ctime(s, t, to, 26, 1)? == 0 { to } else { 0 }) }
+pub fn _ctime32<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, 0); } let t = signed32(s.r32(at)?); let to = shared(s) + TIME_TEXT; Ok(if ctime(s, t, to, 26, 1)? == 0 { to } else { 0 }) }
+pub fn _wctime64<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, 0); } let t = s.r64(at)?; let to = shared(s) + TIME_TEXT; Ok(if ctime(s, t, to, 26, 2)? == 0 { to } else { 0 }) }
+pub fn _ctime64_s<S: Sys>(s: &S, to: u64, room: u64, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, EINVAL); } let t = s.r64(at)?; ctime(s, t, to, room, 1) }
+pub fn _wctime64_s<S: Sys>(s: &S, to: u64, room: u64, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, EINVAL); } let t = s.r64(at)?; ctime(s, t, to, room, 2) }
+
+/// The week of the year and its year, as ISO 8601 counts them.
+fn iso(year: u64, of_year: u64, week: u64) -> (u64, u64) {
+    let day = (week + 6) % 7;
+    // The Thursday of the same week says which year it belongs to.
+    let thursday = of_year.wrapping_add(3).wrapping_sub(day);
+    let size = |y: u64| -> u64 { if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 366 } else { 365 } };
+    if negative(thursday) { let y = year - 1; return (thursday.wrapping_add(size(y)) / 7 + 1, y); }
+    if thursday >= size(year) { return ((thursday - size(year)) / 7 + 1, year + 1); }
+    (thursday / 7 + 1, year)
+}
+fn expand<S: Sys>(s: &S, b: &mut Buffer<S>, f: Wide, p: u64) -> bool {
+    let v = |i: u64| -> u64 { peek32(p + 4 * i) };
+    let year = signed32(v(5)).wrapping_add(1900);
+    let hour = if v(2) % 12 == 0 { 12 } else { v(2) % 12 };
+    let mut i = 0u64;
+    while i < f.count {
+        let c = f.get(i);
+        i += 1;
+        if c != 37 { b.unit(c); continue; }
+        let short = f.get(i) == 35;
+        if short { i += 1; }
+        // `E` and `O` ask for forms that this locale doesn't have.
+        if f.get(i) == 69 || f.get(i) == 79 { i += 1; }
+        let two = if short { 1 } else { 2 };
+        let c = f.get(i);
+        i += 1;
+        match c {
+            97 => b.wide(three(s, day_name(v(6) % 7))),
+            65 => b.ascii(day_name(v(6) % 7)),
+            98 | 104 => b.wide(three(s, month_name(v(4)))),
+            66 => b.ascii(month_name(v(4))),
+            99 => { let w = if page(s) == 0 { ascii(s, b"%a %b %e %H:%M:%S %Y") } else if short { ascii(s, b"%A, %B %#d, %Y %#I:%M:%S %p") } else { ascii(s, b"%#m/%#d/%Y %#I:%M:%S %p") }; if !expand(s, b, w, p) { return false; } }
+            67 => number(b, year / 100, two, 48),
+            100 => number(b, v(3), two, 48),
+            68 => if !expand(s, b, ascii(s, b"%m/%d/%y"), p) { return false; },
+            101 => number(b, v(3), two, 32),
+            70 => if !expand(s, b, ascii(s, b"%Y-%m-%d"), p) { return false; },
+            103 => number(b, iso(year, v(7), v(6)).1 % 100, two, 48),
+            71 => number(b, iso(year, v(7), v(6)).1, 1, 48),
+            72 => number(b, v(2), two, 48),
+            73 => number(b, hour, two, 48),
+            106 => number(b, v(7) + 1, if short { 1 } else { 3 }, 48),
+            109 => number(b, v(4) + 1, two, 48),
+            77 => number(b, v(1), two, 48),
+            110 => b.unit(10),
+            112 => b.ascii(if v(2) < 12 { b"AM" } else { b"PM" }),
+            114 => if !expand(s, b, ascii(s, b"%I:%M:%S %p"), p) { return false; },
+            82 => if !expand(s, b, ascii(s, b"%H:%M"), p) { return false; },
+            83 => number(b, v(0), two, 48),
+            116 => b.unit(9),
+            84 => if !expand(s, b, ascii(s, b"%H:%M:%S"), p) { return false; },
+            117 => number(b, if v(6) == 0 { 7 } else { v(6) }, 1, 48),
+            85 => number(b, (v(7) + 7 - v(6)) / 7, two, 48),
+            86 => number(b, iso(year, v(7), v(6)).0, two, 48),
+            119 => number(b, v(6), 1, 48),
+            87 => number(b, (v(7) + 7 - (v(6) + 6) % 7) / 7, two, 48),
+            120 => { let w = if page(s) == 0 { ascii(s, b"%m/%d/%y") } else if short { ascii(s, b"%A, %B %#d, %Y") } else { ascii(s, b"%#m/%#d/%Y") }; if !expand(s, b, w, p) { return false; } }
+            88 => { let w = if page(s) == 0 { ascii(s, b"%H:%M:%S") } else { ascii(s, b"%#I:%M:%S %p") }; if !expand(s, b, w, p) { return false; } }
+            121 => number(b, year % 100, two, 48),
+            89 => number(b, year, if short { 1 } else { 4 }, 48),
+            122 => {
+                let t = crt_text_time(s, p);
+                let (by, _) = s.ahead(t);
+                let size = if negative(by) { minus(by) } else { by };
+                b.unit(if negative(by) { 45 } else { 43 });
+                number(b, size / 3600, 2, 48);
+                number(b, size / 60 % 60, 2, 48);
+            }
+            90 => b.ascii(if signed32(v(8)) == 1 { b"Daylight Time" } else { b"Standard Time" }),
+            37 => b.unit(37),
+            _ => return false,
+        }
+    }
+    true
+}
+/// The time of a struct that is left as it is.
+fn crt_text_time<S: Sys>(s: &S, p: u64) -> u64 {
+    let v = |i: u64| -> u64 { peek32(p + 4 * i) };
+    let days = since_1601(signed32(v(5)).wrapping_add(1900), v(4) + 1, v(3));
+    let t = (days * 86400 + v(2) * 3600 + v(1) * 60 + v(0)).wrapping_sub(EPOCH);
+    t.wrapping_sub(s.ahead(t).0)
+}
+fn strf<S: Sys>(s: &S, to: u64, room: u64, f: Wide, at: u64, unit: u64) -> Answer {
+    if to == 0 || room == 0 { return invalid(s, EINVAL, 0); }
+    crt_text::put(s, to, unit, 0)?;
+    if at == 0 { return invalid(s, EINVAL, 0); }
+    let p = s.span(at, 36, READ)?;
+    if !in_range(p) { return invalid(s, EINVAL, 0); }
+    let mut b = Buffer::new(s);
+    if !expand(s, &mut b, f, p) { return invalid(s, EINVAL, 0); }
+    let w = b.done();
+    if w.count >= room { return bad(s, ERANGE, 0); }
+    let mut i = 0u64;
+    while i <= w.count { crt_text::put(s, to + i * unit, unit, w.get(i))?; i += 1; }
+    Ok(w.count)
+}
+pub fn strftime<S: Sys>(s: &S, to: u64, room: u64, f: u64, at: u64) -> Answer {
+    if f == 0 { return invalid(s, EINVAL, 0); }
+    let n = s.length(f, 1)?;
+    let p = s.span(f, n + 1, READ)?;
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < n { b.unit(peek8(p + i)); i += 1; }
+    let w = b.done();
+    strf(s, to, room, w, at, 1)
+}
+pub fn wcsftime<S: Sys>(s: &S, to: u64, room: u64, f: u64, at: u64) -> Answer { if f == 0 { return invalid(s, EINVAL, 0); } let w = s.wide(f)?; strf(s, to, room, w, at, 2) }
+
+/// The zone of the Mac as the variables of C's library have it: the seconds that UTC is ahead without summer time.
+fn zone<S: Sys>(s: &S) -> u64 {
+    let g = shared(s);
+    if peek(g + ZONE_NAMES) == 0 {
+        let now = unix(s.now());
+        // The winter is in one half of the year, and the summer in the other.
+        let (a, b) = (s.ahead(now), s.ahead(now.wrapping_add(15778800)));
+        let plain = if a.1 { b.0 } else { a.0 };
+        poke32(g + ZONE, minus(plain));
+        poke32(g + ZONE + 4, if a.1 || b.1 { 1 } else { 0 });
+        poke32(g + ZONE + 8, if a.1 || b.1 { minus(3600) } else { 0 });
+        for (i, name) in [(0u64, b"Standard Time"), (1, b"Daylight Time")].iter() {
+            let at = crt::guest(s, 16);
+            for k in 0..13usize { poke8(at + k as u64, name[k] as u64); }
+            poke(g + ZONE_NAMES + 8 * *i, at);
+        }
+    }
+    g
+}
+pub fn _tzset<S: Sys>(s: &S) -> Answer { zone(s); Ok(0) }
+pub fn __timezone<S: Sys>(s: &S) -> Answer { Ok(zone(s) + ZONE) }
+pub fn __daylight<S: Sys>(s: &S) -> Answer { Ok(zone(s) + ZONE + 4) }
+pub fn __dstbias<S: Sys>(s: &S) -> Answer { Ok(zone(s) + ZONE + 8) }
+pub fn __tzname<S: Sys>(s: &S) -> Answer { Ok(zone(s) + ZONE_NAMES) }
+pub fn _get_timezone<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(zone(s) + ZONE))?; Ok(0) }
+pub fn _get_daylight<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(zone(s) + ZONE + 4))?; Ok(0) }
+pub fn _get_dstbias<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(zone(s) + ZONE + 8))?; Ok(0) }
+pub fn _get_tzname<S: Sys>(s: &S, got: u64, to: u64, room: u64, which: u64) -> Answer {
+    if got == 0 || which & 0xFFFFFFFF > 1 || (to == 0) != (room == 0) { return invalid(s, EINVAL, EINVAL); }
+    let at = peek(zone(s) + ZONE_NAMES + 8 * which);
+    s.w64(got, 14)?;
+    if to == 0 { return Ok(0); }
+    if room < 14 { return Ok(ERANGE); }
+    s.give(to, at, 14)?;
+    Ok(0)
+}
+/// struct __timeb64: the time, the milliseconds, the minutes to UTC, and whether it is summer.
+pub fn _ftime64<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, 0); }
+    let (now, g) = (s.now(), zone(s));
+    s.w64(to, unix(now))?;
+    s.w16(to + 8, now / 10000 % 1000)?;
+    s.w16(to + 10, signed32(peek32(g + ZONE)).wrapping_add(0x1000000 * 60) / 60 - 0x1000000)?;
+    s.w16(to + 12, if s.ahead(unix(now)).1 { 1 } else { 0 })?;
+    Ok(0)
+}
+pub fn _ftime64_s<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } _ftime64(s, to)?; Ok(0) }
+pub fn _timespec64_get<S: Sys>(s: &S, to: u64, base: u64) -> Answer { if to == 0 || base & 0xFFFFFFFF != 1 { return Ok(0); } let now = s.now(); s.w64(to, unix(now))?; s.w32(to + 8, now % 10000000 * 100)?; Ok(1) }
+fn stamp<S: Sys>(s: &S, to: u64, f: &[u8]) -> Answer { let t = unix(s.now()); let p = crate::own::scratch(s, 40); broken(s, t, p, true); let mut b = Buffer::new(s); expand(s, &mut b, ascii(s, f), p); let w = b.done(); let mut i = 0u64; while i <= w.count { s.w8(to + i, w.get(i))?; i += 1; } Ok(to) }
+pub fn _strdate<S: Sys>(s: &S, to: u64) -> Answer { stamp(s, to, b"%m/%d/%y") }
+pub fn _strtime<S: Sys>(s: &S, to: u64) -> Answer { stamp(s, to, b"%H:%M:%S") }

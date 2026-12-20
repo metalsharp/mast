@@ -1,0 +1,135 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! vcruntime: jumps, and the parts of C++ that the runtime has. C++ exceptions can be thrown; the handlers that
+//! find a `catch` in a program of Microsoft's compiler aren't here yet, and the table says so.
+
+use crate::crt::{self, EINVAL, invalid};
+use crate::effects::*;
+use crate::exception;
+use crate::own::{Buffer, copy, scratch};
+use crate::state::*;
+
+// _JUMP_BUFFER of winnt.h: the frame, rbx, rsp, rbp, rsi, rdi, r12 to r15, rip, the two control words and xmm6 to
+// xmm15. The program has nothing but its 256 bytes.
+const KEPT: [(u64, u64); 8] = [(0x08, RBX), (0x18, RBP), (0x20, RSI), (0x28, RDI), (0x30, 0x60), (0x38, 0x68), (0x40, 0x70), (0x48, 0x78)];
+
+pub fn __intrinsic_setjmp<S: Sys>(s: &S, to: u64, frame: u64) -> Answer {
+    let p = s.span(to, 256, WRITE)?;
+    poke(p, frame);
+    for (at, register) in KEPT.iter() { poke(p + *at, s.t(*register)); }
+    // As the caller has them behind the call.
+    poke(p + 0x10, s.t(RSP) + 8);
+    poke(p + 0x50, s.t(RETURN));
+    poke32(p + 0x58, s.t(MXCSR));
+    poke16(p + 0x5C, s.t(X87_CONTROL));
+    copy(p + 0x60, s.thread() + VECTORS + 16 * 6, 160);
+    Ok(0)
+}
+pub fn __intrinsic_setjmpex<S: Sys>(s: &S, to: u64, frame: u64) -> Answer { __intrinsic_setjmp(s, to, frame) }
+/// The registers that a jump buffer has.
+pub fn load<S: Sys>(s: &S, from: u64) -> Result<(), Fault> {
+    let p = s.span(from, 256, READ)?;
+    for (at, register) in KEPT.iter() { s.set_t(*register, peek(p + *at)); }
+    s.set_t(RSP, peek(p + 0x10));
+    s.set_t(RIP, peek(p + 0x50));
+    s.set_t(MXCSR, peek32(p + 0x58) & 0xFFFF);
+    s.set_t(X87_CONTROL, (s.t(X87_CONTROL) & !0xFFFF) | peek16(p + 0x5C));
+    copy(s.thread() + VECTORS + 16 * 6, p + 0x60, 160);
+    Ok(())
+}
+/// With a frame the functions between here and there are unwound, and without one it is a plain jump.
+pub fn longjmp<S: Sys>(s: &S, from: u64, value: u64) -> Answer {
+    let value = if value & 0xFFFFFFFF == 0 { 1 } else { value & 0xFFFFFFFF };
+    let frame = s.r64(from)?;
+    if frame != 0 {
+        let r = scratch(s, 152);
+        crate::own::fill(r, 0, 152);
+        // STATUS_LONGJUMP, with the buffer. The program's handlers see the record, so it is on its stack.
+        poke32(r, 0x80000026);
+        poke32(r + 24, 1);
+        poke(r + 32, from);
+        let at = (s.t(RSP) - 0x200) & !15;
+        s.give(at, r, 152)?;
+        let rsp = s.t(RSP);
+        let back = s.r64(rsp)?;
+        s.w64(at - 8, back)?;
+        exception::unwind_to(s, frame, s.r64(from + 0x50)?, at, value, 0)?;
+    }
+    load(s, from)?;
+    s.set_t(RAX, value);
+    s.resume()
+}
+
+// C++.
+
+/// Throws: the magic number, the object, what it is, and the image that the addresses in that are relative to.
+pub fn _CxxThrowException<S: Sys>(s: &S, object: u64, what: u64) -> Answer {
+    let base = match crate::module::containing(s, what) { Some(m) => peek(m + crate::module::BASE), None => 0 };
+    exception::raise(s, 0xE06D7363, 1, &[0x19930520, object, what, base])
+}
+/// struct { const char *what; bool mine; }
+pub fn __std_exception_copy<S: Sys>(s: &S, from: u64, to: u64) -> Answer {
+    let what = s.r64(from)?;
+    if s.r8(from + 8)? == 0 || what == 0 { s.w64(to, what)?; s.w8(to + 8, 0)?; return Ok(0); }
+    let new = crate::crt_text::_strdup(s, what)?;
+    s.w64(to, new)?;
+    s.w8(to + 8, if new != 0 { 1 } else { 0 })?;
+    Ok(0)
+}
+pub fn __std_exception_destroy<S: Sys>(s: &S, at: u64) -> Answer { if s.r8(at + 8)? != 0 { let p = s.r64(at)?; crt::free(s, p)?; } s.clear(at, 9)?; Ok(0) }
+/// type_info's own part: the name that it made, then the compiler's name.
+pub fn __std_type_info_compare<S: Sys>(s: &S, a: u64, b: u64) -> Answer { if a == b { return Ok(0); } crate::crt_text::strcmp(s, a + 9, b + 9) }
+pub fn __std_type_info_hash<S: Sys>(s: &S, at: u64) -> Answer {
+    // FNV-1a, as Microsoft's page on std::hash says that its library uses, then folded.
+    let mut h = 0xCBF29CE484222325u64;
+    let mut p = at + 9;
+    loop { let c = s.r8(p)?; if c == 0 { break; } h = (h ^ c).wrapping_mul(0x100000001B3); p += 1; }
+    Ok(h ^ (h >> 32))
+}
+/// The name as the source has it. Plain classes and the simple types are put right, and others stay decorated.
+pub fn __std_type_info_name<S: Sys>(s: &S, at: u64, _list: u64) -> Answer {
+    let made = s.r64(at)?;
+    if made != 0 { return Ok(made); }
+    let name = at + 8;
+    let n = s.length(name, 1)?;
+    let p = s.span(name, n + 1, READ)?;
+    let mut b = Buffer::new(s);
+    let kind = if n > 4 && peek8(p + 1) == 63 && peek8(p + 2) == 65 { peek8(p + 3) } else { 0 };
+    if kind == 86 || kind == 85 || kind == 84 {
+        b.text(match kind { 86 => b"class ", 85 => b"struct ", _ => b"union " });
+        // Scopes come from the inside out: `.?AVinner@outer@@`.
+        let mut end = n - 2;
+        let mut first = true;
+        while end > 4 && end < n {
+            let mut start = end;
+            while start > 4 && peek8(p + start - 1) != 64 { start -= 1; }
+            if !first { b.text(b"::"); }
+            b.bytes(p + start, end - start);
+            first = false;
+            if start <= 4 { break; }
+            end = start - 1;
+        }
+        // Templates and names that stand for earlier ones need more than this.
+        let mut i = 4u64;
+        while i < n { if peek8(p + i) == 63 { b = Buffer::new(s); b.bytes(p + 1, n - 1); break; } i += 1; }
+    } else if n == 2 {
+        b.text(match peek8(p + 1) { 68 => b"char", 67 => b"signed char", 69 => b"unsigned char", 70 => b"short", 71 => b"unsigned short", 72 => b"int", 73 => b"unsigned int", 74 => b"long", 75 => b"unsigned long", 77 => b"float", 78 => b"double", 79 => b"long double", 88 => b"void", _ => b"?" });
+    } else if n == 3 && peek8(p + 1) == 95 {
+        b.text(match peek8(p + 2) { 74 => b"__int64", 75 => b"unsigned __int64", 78 => b"bool", 87 => b"wchar_t", 83 => b"char16_t", 85 => b"char32_t", _ => b"?" });
+    } else { b.bytes(p + least(1, n), n - least(1, n)); }
+    let from = b.ended();
+    let to = crt::guest(s, b.size + 1);
+    if to == 0 { return Ok(name); }
+    s.give(to, from, b.size + 1)?;
+    s.w64(at, to)?;
+    Ok(to)
+}
+pub fn __std_type_info_destroy_list<S: Sys>(_s: &S, _list: u64) -> Answer { Ok(0) }
+pub fn __std_terminate<S: Sys>(s: &S) -> Answer { crt::terminate(s) }
+pub fn __current_exception<S: Sys>(s: &S) -> Answer { Ok(crt::shared(s) + 0x1A0) }
+pub fn __current_exception_context<S: Sys>(s: &S) -> Answer { Ok(crt::shared(s) + 0x1A8) }
+pub fn __processing_throw<S: Sys>(s: &S) -> Answer { Ok(crt::shared(s) + 0x1B0) }
+pub fn __uncaught_exception<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn __uncaught_exceptions<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn _is_exception_typeof<S: Sys>(s: &S, _type: u64, _pointers: u64) -> Answer { invalid(s, EINVAL, 0) }

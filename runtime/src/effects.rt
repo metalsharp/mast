@@ -1,0 +1,211 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the API may do besides computing. A function of the API is generic over `Sys` and reaches the guest's
+//! memory, files, clocks and the rest through it alone. `mac::Mac` does it on macOS, and tests have their own.
+
+use crate::own::{Buffer, Wide, copy, fill};
+use crate::state::*;
+
+/// Why a function of the API doesn't return: an exception that Windows would raise in it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fault {
+    /// The guest's memory refused an access: the address, and 0 for a read or 1 for a write.
+    Access(u64, u64),
+    /// This exception code.
+    Raise(u64),
+}
+
+/// What goes into rax or xmm0.
+pub type Answer = Result<u64, Fault>;
+/// What the host did, or its error number.
+pub type Done = Result<u64, u64>;
+
+pub const READ: u64 = 1;
+pub const WRITE: u64 = 2;
+
+/// Where the records of the thread are.
+pub trait Place {
+    fn thread(&self) -> u64;
+
+    fn t(&self, field: u64) -> u64 { peek(self.thread() + field) }
+    fn set_t(&self, field: u64, value: u64) { poke(self.thread() + field, value); }
+    fn p(&self, field: u64) -> u64 { peek(self.t(PROCESS) + field) }
+    fn set_p(&self, field: u64, value: u64) { poke(self.t(PROCESS) + field, value); }
+}
+
+/// The guest's memory. Its addresses may be anything.
+pub trait GuestMem: Place {
+    /// Where the runtime reaches these bytes, if the guest may do with each what `need` says.
+    fn span(&self, at: u64, size: u64, need: u64) -> Result<u64, Fault>;
+
+    fn r8(&self, at: u64) -> Answer { Ok(peek8(self.span(at, 1, READ)?)) }
+    fn r16(&self, at: u64) -> Answer { Ok(peek16(self.span(at, 2, READ)?)) }
+    fn r32(&self, at: u64) -> Answer { Ok(peek32(self.span(at, 4, READ)?)) }
+    fn r64(&self, at: u64) -> Answer { Ok(peek(self.span(at, 8, READ)?)) }
+    fn w8(&self, at: u64, value: u64) -> Result<(), Fault> { poke8(self.span(at, 1, WRITE)?, value); Ok(()) }
+    fn w16(&self, at: u64, value: u64) -> Result<(), Fault> { poke16(self.span(at, 2, WRITE)?, value); Ok(()) }
+    fn w32(&self, at: u64, value: u64) -> Result<(), Fault> { poke32(self.span(at, 4, WRITE)?, value); Ok(()) }
+    fn w64(&self, at: u64, value: u64) -> Result<(), Fault> { poke(self.span(at, 8, WRITE)?, value); Ok(()) }
+    /// The same where a null pointer means that the caller doesn't want it.
+    fn want32(&self, at: u64, value: u64) -> Result<(), Fault> { if at != 0 { self.w32(at, value) } else { Ok(()) } }
+    fn want64(&self, at: u64, value: u64) -> Result<(), Fault> { if at != 0 { self.w64(at, value) } else { Ok(()) } }
+
+    fn give(&self, to: u64, from: u64, size: u64) -> Result<(), Fault> {
+        if size != 0 { copy(self.span(to, size, WRITE)?, from, size); }
+        Ok(())
+    }
+    fn clear(&self, at: u64, size: u64) -> Result<(), Fault> {
+        if size != 0 { fill(self.span(at, size, WRITE)?, 0, size); }
+        Ok(())
+    }
+
+    /// How many units come before the zero.
+    fn length(&self, at: u64, unit: u64) -> Answer {
+        let mut n = 0u64;
+        let mut until = 0u64;
+        let mut base = 0u64;
+        loop {
+            let here = at.wrapping_add(n * unit);
+            if here >= until || until == 0 {
+                // The page is checked once.
+                base = self.span(here, unit, READ)?.wrapping_sub(here);
+                until = (here | 0xFFF).wrapping_add(1);
+                if here & (unit - 1) != 0 { until = here.wrapping_add(unit); }
+            }
+            let from = base.wrapping_add(here);
+            if (if unit == 1 { peek8(from) } else { peek16(from) }) == 0 { return Ok(n); }
+            n += 1;
+        }
+    }
+    /// UTF-16 text up to its zero, where the guest has it.
+    fn wide(&self, at: u64) -> Result<Wide, Fault> {
+        let count = self.length(at, 2)?;
+        Ok(Wide { at: self.span(at, 2 * count + 2, READ)?, count })
+    }
+    fn units(&self, at: u64, count: u64) -> Result<Wide, Fault> {
+        if count == 0 { return Ok(Wide { at: 0, count: 0 }); }
+        Ok(Wide { at: self.span(at, 2 * count, READ)?, count })
+    }
+    /// What a UNICODE_STRING has.
+    fn unicode(&self, at: u64) -> Result<Wide, Fault> { self.units(self.r64(at + 8)?, self.r16(at)? / 2) }
+    /// Writes text with a zero after it.
+    fn give_wide(&self, to: u64, text: Wide) -> Result<(), Fault> {
+        let at = self.span(to, 2 * text.count + 2, WRITE)?;
+        copy(at, text.at, 2 * text.count);
+        poke16(at + 2 * text.count, 0);
+        Ok(())
+    }
+}
+
+/// The host's memory behind the guest's addresses.
+pub trait Vm: Place {
+    /// Makes whole pages of a reserved place usable. They are zero.
+    fn commit(&self, at: u64, size: u64) -> bool;
+    /// Takes them back, with what they hold.
+    fn decommit(&self, at: u64, size: u64);
+}
+
+/// What a file is. Times are in units of 100 ns since 1601.
+#[derive(Clone, Copy)]
+pub struct Stat {
+    pub kind: u64,
+    pub size: u64,
+    pub allocated: u64,
+    pub created: u64,
+    pub accessed: u64,
+    pub written: u64,
+    pub changed: u64,
+    pub id: u64,
+    pub volume: u64,
+    pub links: u64,
+    pub flags: u64,
+    pub writable: bool,
+}
+pub const FOLDER: u64 = 4;
+pub const PLAIN: u64 = 8;
+
+/// The host's files. A path is UTF-8 with a zero after it, below the folder of a descriptor, and can't leave it.
+pub trait Fs: Place {
+    fn open(&self, root: u64, path: u64, flags: u64) -> Done;
+    fn close(&self, file: u64);
+    fn read(&self, file: u64, to: u64, size: u64, offset: Option<u64>) -> Done;
+    fn write(&self, file: u64, from: u64, size: u64, offset: Option<u64>) -> Done;
+    fn seek(&self, file: u64, offset: u64, whence: u64) -> Done;
+    fn stat(&self, root: u64, path: u64) -> Result<Stat, u64>;
+    fn stat_open(&self, file: u64) -> Result<Stat, u64>;
+    fn resize(&self, file: u64, size: u64) -> Done;
+    fn flush(&self, file: u64) -> Done;
+    fn make_folder(&self, root: u64, path: u64) -> Done;
+    fn remove(&self, root: u64, path: u64, folder: bool) -> Done;
+    fn rename(&self, root: u64, from: u64, to_root: u64, to: u64) -> Done;
+    /// The names in a folder, each as a byte for its kind, the name and a zero: where, and how many bytes.
+    fn list(&self, file: u64) -> Result<(u64, u64), u64>;
+    fn set_times(&self, file: u64, accessed: u64, written: u64) -> Done;
+    fn attribute(&self, file: u64, name: &[u8], to: u64, size: u64) -> Done;
+    fn set_attribute(&self, file: u64, name: &[u8], from: u64, size: u64) -> Done;
+    fn terminal(&self, file: u64) -> bool;
+    /// Whether names that differ in case are different on the folder's volume.
+    fn minds_case(&self, file: u64) -> bool;
+    fn set_mode(&self, file: u64, writable: bool) -> Done;
+    fn set_flags(&self, file: u64, flags: u64) -> Done;
+    /// Takes a lock on an open file for as long as it is open, shared or alone, and tells whether it did.
+    fn lock(&self, file: u64, alone: bool) -> bool;
+    /// The total and the free bytes of the volume.
+    fn space(&self, file: u64) -> (u64, u64);
+    /// A folder that goes when the process ends. It is made when it is first asked for.
+    fn temporary(&self) -> u64;
+    /// Takes that folder away when it is empty.
+    fn remove_temporary(&self);
+}
+pub const O_READ: u64 = 0;
+pub const O_WRITE: u64 = 1;
+pub const O_BOTH: u64 = 2;
+pub const O_APPEND: u64 = 8;
+pub const O_CREATE: u64 = 0x200;
+pub const O_EXCLUSIVE: u64 = 0x800;
+pub const O_FOLDER: u64 = 0x100000;
+
+pub trait Clock: Place {
+    /// Units of 100 ns since 1601, in UTC.
+    fn now(&self) -> u64;
+    /// Units of 100 ns that never go back.
+    fn ticks(&self) -> u64;
+    fn sleep(&self, units: u64);
+    /// How many seconds the Mac's zone is ahead of UTC at a time in seconds since 1970, and whether it is summer.
+    fn ahead(&self, time: u64) -> (u64, bool);
+}
+
+pub trait Guest: Place {
+    /// Runs a function of the guest until it returns.
+    fn call(&self, function: u64, arguments: &[u64]) -> Answer;
+    /// Goes on in the guest with the registers as they are now, past any call that they leave. It never returns.
+    fn resume(&self) -> !;
+    fn exit(&self, code: u64) -> !;
+}
+
+pub trait Machine: Place {
+    fn random(&self, to: u64, size: u64);
+    /// A line for the person who runs the program. The guest never sees it.
+    fn tell(&self, text: u64, size: u64);
+    fn id(&self) -> u64;
+    fn processors(&self) -> u64;
+    fn memory(&self) -> u64;
+    /// A real number as text: `kind` is the letter of `printf`, and the size comes back.
+    fn digits(&self, to: u64, room: u64, kind: u64, precision: u64, bits: u64) -> u64;
+    /// The double that text starts with, and where it ends.
+    fn parse(&self, text: u64) -> (u64, u64);
+    /// A terminal's columns and rows.
+    fn window(&self, file: u64) -> (u64, u64);
+    /// Reads or sets whether a terminal gives lines and shows what is typed.
+    fn terminal_mode(&self, file: u64, set: Option<u64>) -> u64;
+}
+
+pub trait Sys: GuestMem + Vm + Fs + Clock + Guest + Machine {}
+
+/// Tells something, from ASCII.
+pub fn tell<S: Sys>(s: &S, text: &[u8]) {
+    let mut b = Buffer::new(s);
+    b.text(text);
+    s.tell(b.at, b.size);
+}

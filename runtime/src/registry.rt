@@ -1,0 +1,382 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The registry. A hive is a file that only grows: a header and a record for each change. The system layer's is
+//! read first and the container's after it, into one tree in memory, so whatever the container says of a key or a
+//! value wins and everything else comes from the system layer as it is today. Each change of the program's
+//! goes to the end of the container's file. When the process ends and no other has the file, the records
+//! that count for nothing any more are left out.
+//!
+//! A record: its size, the CRC-32 of what follows, its kind (1 key, 2 value, 3 value deleted, 4 key deleted), the units of the
+//! path and of the name, the value's type, the size of its data, the time, then path, name and data. All but
+//! the strings are 32-bit numbers, but for the time, which has 64 bits. `tools/hive.py` writes the same.
+
+use crate::effects::*;
+use crate::object::{self, KEY};
+use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide, scratch};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+// A key in memory.
+const NAME: u64 = 0; // a kept Wide
+const PARENT: u64 = 16;
+const CHILDREN: u64 = 24;
+const NEXT: u64 = 32;
+const VALUES: u64 = 40;
+const FLAGS: u64 = 48;
+pub const TIME: u64 = 56;
+const KEY_SIZE: u64 = 64;
+// A value. NAME, NEXT and FLAGS are as above.
+pub const KIND: u64 = 16;
+pub const DATA: u64 = 24;
+pub const SIZE: u64 = 40;
+const VALUE_SIZE: u64 = 64;
+
+const SYSTEM: u64 = 1;
+const CONTAINER: u64 = 2;
+const VOLATILE: u64 = 4;
+const GONE: u64 = 8;
+
+/// Which key an object stands for.
+pub const NODE: u64 = 32;
+
+pub const NAME_LIMIT: u64 = 255;
+
+fn child(key: u64, name: Wide) -> u64 {
+    let mut k = peek(key + CHILDREN);
+    while k != 0 && !text::same(name_of(k), name) { k = peek(k + NEXT); }
+    k
+}
+fn value(key: u64, name: Wide) -> u64 {
+    let mut v = peek(key + VALUES);
+    while v != 0 && !text::same(name_of(v), name) { v = peek(v + NEXT); }
+    v
+}
+pub fn name_of(node: u64) -> Wide { Wide { at: peek(node + NAME), count: peek(node + NAME + 8) } }
+fn there(node: u64) -> bool { node != 0 && peek(node + FLAGS) & GONE == 0 }
+
+/// Adds a node in the order of names, which is how they are enumerated.
+fn insert(list: u64, node: u64, name: Wide) {
+    let kept = keep_wide(name);
+    poke(node + NAME, kept.at);
+    poke(node + NAME + 8, kept.count);
+    let mut at = list;
+    while peek(at) != 0 && text::compare(name_of(peek(at)), name, true) == 1 { at = peek(at) + NEXT; }
+    poke(node + NEXT, peek(at));
+    poke(at, node);
+}
+
+/// The key of this name, made or brought back if need be.
+fn make(key: u64, name: Wide, flags: u64, time: u64) -> u64 {
+    let k = child(key, name);
+    if k != 0 {
+        if peek(k + FLAGS) & GONE != 0 { poke(k + TIME, time); }
+        poke(k + FLAGS, (peek(k + FLAGS) & !GONE) | flags);
+        return k;
+    }
+    let k = keep(KEY_SIZE);
+    poke(k + PARENT, key);
+    poke(k + FLAGS, flags);
+    poke(k + TIME, time);
+    insert(key + CHILDREN, k, name);
+    k
+}
+
+/// The next name of a path, and the rest.
+fn part(path: Wide) -> (Wide, Wide) {
+    let mut p = path;
+    while p.get(0) == 92 { p = p.from(1); }
+    let n = p.find(92);
+    (p.first(n), p.from(n + 1))
+}
+
+fn walk(key: u64, path: Wide) -> u64 {
+    let (mut k, mut rest) = (key, path);
+    loop {
+        let (name, more) = part(rest);
+        if name.count == 0 { return k; }
+        k = child(k, name);
+        if !there(k) { return 0; }
+        rest = more;
+    }
+}
+
+fn put_value(key: u64, name: Wide, kind: u64, data: u64, size: u64, flags: u64) {
+    let mut v = value(key, name);
+    if v == 0 {
+        v = keep(VALUE_SIZE);
+        insert(key + VALUES, v, name);
+    } else { give_back(peek(v + DATA)); }
+    let kept = keep(size);
+    copy(kept, data, size);
+    poke(v + DATA, kept);
+    poke(v + SIZE, size);
+    poke(v + KIND, kind);
+    poke(v + FLAGS, (peek(v + FLAGS) & !GONE) | flags);
+}
+
+fn forget_key(key: u64, flags: u64) {
+    poke(key + FLAGS, peek(key + FLAGS) | GONE | flags);
+    let mut v = peek(key + VALUES);
+    while v != 0 { poke(v + FLAGS, peek(v + FLAGS) | GONE | flags); v = peek(v + NEXT); }
+    let mut k = peek(key + CHILDREN);
+    while k != 0 { forget_key(k, flags); k = peek(k + NEXT); }
+}
+
+fn crc(at: u64, size: u64) -> u64 {
+    let (mut c, mut i) = (0xFFFFFFFFu64, 0u64);
+    while i < size {
+        c ^= peek8(at + i);
+        for _ in 0..8 { c = if c & 1 != 0 { (c >> 1) ^ 0xEDB88320 } else { c >> 1 }; }
+        i += 1;
+    }
+    c ^ 0xFFFFFFFF
+}
+
+const HEADER: u64 = 16;
+const MAGIC: u64 = 0x455649485453414D; // MASTHIVE
+const FIXED: u64 = 40;
+
+fn record<S: Sys>(b: &mut Buffer<S>, kind: u64, path: Wide, name: Wide, value_kind: u64, data: u64, size: u64, time: u64) {
+    let start = b.size;
+    b.u64(0);
+    b.u32(kind);
+    b.u32(path.count);
+    b.u32(name.count);
+    b.u32(value_kind);
+    b.u32(size);
+    b.u32(0);
+    b.u64(time);
+    b.wide(path);
+    b.wide(name);
+    b.bytes(data, size);
+    while b.size & 7 != 0 { b.byte(0); }
+    let at = b.at + start;
+    poke32(at, b.size - start);
+    poke32(at + 4, crc(at + 8, b.size - start - 8));
+}
+
+/// Plays a hive into the tree. It stops at the first record that isn't whole, and gives where that is.
+fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64) -> Result<u64, u64> {
+    let whole = s.stat_open(file).map_err(from_host)?.size;
+    if whole == 0 { return Ok(0); }
+    let b = keep(whole);
+    let got = s.read(file, b, whole, Some(0)).map_err(from_host)?;
+    if got < HEADER || peek(b) != MAGIC || peek32(b + 8) != 1 { give_back(b); return Err(CANNOT_LOAD_REGISTRY_FILE); }
+    let mut at = HEADER;
+    while at + FIXED <= got {
+        let r = b + at;
+        let size = peek32(r);
+        if size < FIXED || size & 7 != 0 || size > got - at || crc(r + 8, size - 8) != peek32(r + 4) { break; }
+        let (paths, names, data) = (2 * peek32(r + 12), 2 * peek32(r + 16), peek32(r + 24));
+        if paths + names + data > size - FIXED { break; }
+        let path = Wide { at: r + FIXED, count: paths / 2 };
+        let name = Wide { at: r + FIXED + paths, count: names / 2 };
+        let time = peek(r + 32);
+        let mut key = root;
+        let mut rest = path;
+        loop {
+            let (next, more) = part(rest);
+            if next.count == 0 { break; }
+            key = if peek32(r + 8) >= 3 { child(key, next) } else { make(key, next, layer, time) };
+            if key == 0 { break; }
+            rest = more;
+        }
+        if key != 0 {
+            match peek32(r + 8) {
+                2 => { put_value(key, name, peek32(r + 20), name.at + names, data, layer); poke(key + TIME, time); }
+                3 => { let v = value(key, name); if v != 0 { poke(v + FLAGS, peek(v + FLAGS) | GONE | layer); } }
+                4 => forget_key(key, layer),
+                _ => {}
+            }
+        }
+        at += size;
+    }
+    give_back(b);
+    Ok(at)
+}
+
+/// Reads both hives. A container's that can't be read leaves the program without one, and is told of.
+pub fn load<S: Sys>(s: &S, system: u64, container: u64) -> Result<(), u64> {
+    let root = keep(KEY_SIZE);
+    s.set_p(REGISTRY, root);
+    replay(s, system, root, SYSTEM)?;
+    s.lock(container, false);
+    let end = replay(s, container, root, CONTAINER)?;
+    if end == 0 {
+        let b = scratch(s, HEADER);
+        poke(b, MAGIC);
+        poke(b + 8, 1);
+        s.write(container, b, HEADER, Some(0)).map_err(from_host)?;
+    } else { s.resize(container, end).map_err(from_host)?; }
+    s.set_p(HIVE, container + 1);
+    Ok(())
+}
+
+pub fn path_of<S: Sys>(s: &S, key: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    put_path(s, &mut b, key);
+    b.done()
+}
+fn put_path<S: Sys>(s: &S, b: &mut Buffer<S>, key: u64) {
+    if peek(key + PARENT) != 0 {
+        put_path(s, b, peek(key + PARENT));
+        b.unit(92);
+        b.wide(name_of(key));
+    }
+}
+
+fn log<S: Sys>(s: &S, kind: u64, key: u64, name: Wide, value_kind: u64, data: u64, size: u64) -> Result<(), u64> {
+    let time = s.now();
+    poke(key + TIME, time);
+    if peek(key + FLAGS) & VOLATILE != 0 || s.p(HIVE) == 0 { return Ok(()); }
+    let path = path_of(s, key);
+    let mut b = Buffer::new(s);
+    record(&mut b, kind, path, name, value_kind, data, size, time);
+    // The file is open for appending, so the records of two processes never mix.
+    s.write(s.p(HIVE) - 1, b.at, b.size, None).map_err(from_host)?;
+    Ok(())
+}
+
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+/// What the container's own records come to.
+fn live<S: Sys>(s: &S, b: &mut Buffer<S>, key: u64) {
+    let flags = peek(key + FLAGS);
+    if flags & VOLATILE != 0 { return; }
+    let path = path_of(s, key);
+    if flags & GONE != 0 {
+        if flags & (SYSTEM | CONTAINER) == SYSTEM | CONTAINER { record(b, 4, path, NOTHING, 0, 0, 0, peek(key + TIME)); }
+        return;
+    }
+    if flags & CONTAINER != 0 { record(b, 1, path, NOTHING, 0, 0, 0, peek(key + TIME)); }
+    let mut v = peek(key + VALUES);
+    while v != 0 {
+        let f = peek(v + FLAGS);
+        if f & CONTAINER != 0 {
+            if f & GONE == 0 { record(b, 2, path, name_of(v), peek(v + KIND), peek(v + DATA), peek(v + SIZE), peek(key + TIME)); }
+            else if f & SYSTEM != 0 { record(b, 3, path, name_of(v), 0, 0, 0, peek(key + TIME)); }
+        }
+        v = peek(v + NEXT);
+    }
+    let mut k = peek(key + CHILDREN);
+    while k != 0 { live(s, b, k); k = peek(k + NEXT); }
+}
+
+/// Writes the container's hive anew if much of it counts for nothing and nothing else has it open.
+pub fn compact<S: Sys>(s: &S) {
+    if s.p(HIVE) == 0 { return; }
+    let file = s.p(HIVE) - 1;
+    let size = match s.stat_open(file) { Ok(stat) => stat.size, Err(_) => return };
+    if size == HEADER || !s.lock(file, true) { return; }
+    let mut b = Buffer::new(s);
+    b.u64(MAGIC);
+    b.u64(1);
+    live(s, &mut b, s.p(REGISTRY));
+    if b.size >= size { return; }
+    let (new, old) = (scratch(s, 32), scratch(s, 32));
+    for i in 0..19 { poke8(new + i as u64, b".mast.registry.new\0"[i] as u64); }
+    for i in 0..15 { poke8(old + i as u64, b".mast.registry\0"[i] as u64); }
+    let root = s.p(ROOT_OVERLAY);
+    match s.open(root, new, O_WRITE | O_CREATE | 0x400) {
+        Ok(next) => {
+            let written = s.write(next, b.at, b.size, Some(0));
+            let kept = s.flush(next);
+            s.close(next);
+            if written == Ok(b.size) && kept.is_ok() { s.rename(root, new, root, old); } else { s.remove(root, new, false); }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Opens a key below another. Both a missing key and a missing part before it are OBJECT_NAME_NOT_FOUND.
+pub fn open<S: Sys>(s: &S, base: u64, path: Wide) -> Result<u64, u64> {
+    if base != 0 && peek(base + FLAGS) & GONE != 0 { return Err(KEY_DELETED); }
+    let k = walk(if base == 0 { s.p(REGISTRY) } else { base }, path);
+    if k == 0 { Err(OBJECT_NAME_NOT_FOUND) } else { Ok(k) }
+}
+
+pub fn handle<S: Sys>(s: &S, key: u64) -> Answer {
+    let o = object::new(KEY);
+    poke(o + NODE, key);
+    object::open(s, o)
+}
+pub fn closed<S: Sys>(_s: &S, _object: u64) {}
+
+/// Opens a key, or makes it with all that are missing before it. The flag tells whether it made it.
+pub fn create<S: Sys>(s: &S, base: u64, path: Wide, volatile: bool) -> Result<(u64, bool), u64> {
+    if base != 0 && peek(base + FLAGS) & GONE != 0 { return Err(KEY_DELETED); }
+    let mut k = if base == 0 { s.p(REGISTRY) } else { base };
+    let mut rest = path;
+    let mut made = false;
+    loop {
+        let (name, more) = part(rest);
+        if name.count == 0 { return Ok((k, made)); }
+        if name.count > NAME_LIMIT { return Err(INVALID_PARAMETER); }
+        let next = child(k, name);
+        made = !there(next);
+        if made {
+            // Only `\Registry` and what is right below it can't get new keys.
+            if peek(k + PARENT) == 0 || peek(peek(k + PARENT) + PARENT) == 0 { return Err(ACCESS_DENIED); }
+            if peek(k + FLAGS) & VOLATILE != 0 && !volatile { return Err(CHILD_MUST_BE_VOLATILE); }
+            poke(k + TIME, s.now());
+            k = make(k, name, if volatile { VOLATILE } else { CONTAINER }, s.now());
+            log(s, 1, k, NOTHING, 0, 0, 0)?;
+        } else { k = next; }
+        rest = more;
+    }
+}
+
+fn usable(key: u64) -> Result<(), u64> { if peek(key + FLAGS) & GONE != 0 { Err(KEY_DELETED) } else { Ok(()) } }
+
+pub fn set<S: Sys>(s: &S, key: u64, name: Wide, kind: u64, data: u64, size: u64) -> Result<(), u64> {
+    usable(key)?;
+    if name.count > 16383 { return Err(INVALID_PARAMETER); }
+    put_value(key, name, kind, data, size, CONTAINER);
+    log(s, 2, key, name, kind, data, size)
+}
+
+pub fn get(key: u64, name: Wide) -> Result<u64, u64> {
+    usable(key)?;
+    let v = value(key, name);
+    if there(v) { Ok(v) } else { Err(OBJECT_NAME_NOT_FOUND) }
+}
+
+pub fn unset<S: Sys>(s: &S, key: u64, name: Wide) -> Result<(), u64> {
+    let v = get(key, name)?;
+    poke(v + FLAGS, peek(v + FLAGS) | GONE | CONTAINER);
+    log(s, 3, key, name, 0, 0, 0)
+}
+
+/// Deletes a key without keys in it.
+pub fn delete<S: Sys>(s: &S, key: u64) -> Result<(), u64> {
+    usable(key)?;
+    if peek(key + PARENT) == 0 || peek(peek(key + PARENT) + PARENT) == 0 || peek(peek(peek(key + PARENT) + PARENT) + PARENT) == 0 { return Err(CANNOT_DELETE); }
+    if nth(peek(key + CHILDREN), 0) != 0 { return Err(CANNOT_DELETE); }
+    forget_key(key, if peek(key + FLAGS) & VOLATILE != 0 { 0 } else { CONTAINER });
+    poke(peek(key + PARENT) + TIME, s.now());
+    log(s, 4, key, NOTHING, 0, 0, 0)
+}
+
+/// The one of this number in a list, without those that are gone.
+fn nth(list: u64, number: u64) -> u64 {
+    let (mut node, mut left) = (list, number);
+    while node != 0 {
+        if there(node) { if left == 0 { return node; } left -= 1; }
+        node = peek(node + NEXT);
+    }
+    0
+}
+pub fn nth_key(key: u64, number: u64) -> Result<u64, u64> { usable(key)?; match nth(peek(key + CHILDREN), number) { 0 => Err(NO_MORE_ENTRIES), k => Ok(k) } }
+pub fn nth_value(key: u64, number: u64) -> Result<u64, u64> { usable(key)?; match nth(peek(key + VALUES), number) { 0 => Err(NO_MORE_ENTRIES), v => Ok(v) } }
+
+/// How many keys and values it has, and the longest name of each and the largest data: units, units and bytes.
+pub fn measure(key: u64) -> (u64, u64, u64, u64, u64) {
+    let (mut keys, mut longest, mut values, mut name, mut data) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut k = peek(key + CHILDREN);
+    while k != 0 { if there(k) { keys += 1; longest = most(longest, name_of(k).count); } k = peek(k + NEXT); }
+    let mut v = peek(key + VALUES);
+    while v != 0 { if there(v) { values += 1; name = most(name, name_of(v).count); data = most(data, peek(v + SIZE)); } v = peek(v + NEXT); }
+    (keys, longest, values, name, data)
+}

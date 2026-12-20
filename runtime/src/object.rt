@@ -1,0 +1,118 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Objects and the handles to them. All are the process's own: sharing needs mast-session.
+
+use crate::effects::*;
+use crate::own::{copy, give_back, keep};
+use crate::state::*;
+use crate::status::*;
+
+// An object's record. What the fields after these three mean depends on its type.
+pub const TYPE: u64 = 0;
+pub const COUNT: u64 = 8;
+pub const NAME: u64 = 16; // a kept Wide: where, and 24 its units
+
+pub const FILE: u64 = 1;
+pub const EVENT: u64 = 2;
+pub const MUTANT: u64 = 3;
+pub const SEMAPHORE: u64 = 4;
+pub const KEY: u64 = 5;
+pub const PROCESS_OBJECT: u64 = 6;
+pub const THREAD_OBJECT: u64 = 7;
+pub const FIND: u64 = 8;
+
+// Of those that threads wait for.
+/// An event's state, a semaphore's count, or how often a mutant's owner has it.
+pub const SIGNAL: u64 = 32;
+/// Whether an event stays set, or a semaphore's limit.
+pub const LIMIT: u64 = 40;
+/// Which thread has a mutant, and whether one ended with it.
+pub const OWNER: u64 = 48;
+
+pub const SIZE: u64 = 256;
+pub const THIS_PROCESS: u64 = 0xFFFFFFFFFFFFFFFF;
+pub const THIS_THREAD: u64 = 0xFFFFFFFFFFFFFFFE;
+
+pub fn new(kind: u64) -> u64 {
+    let o = keep(SIZE);
+    poke(o + TYPE, kind);
+    o
+}
+
+/// A new handle. An object without one goes when its last closes.
+pub fn open<S: Sys>(s: &S, object: u64) -> Answer {
+    let limit = s.p(HANDLE_LIMIT);
+    let mut i = 0u64;
+    while i < limit && peek(s.p(HANDLES) + 8 * i) != 0 { i += 1; }
+    if i == limit {
+        let more = if limit == 0 { 256 } else { limit * 2 };
+        let table = keep(8 * more);
+        copy(table, s.p(HANDLES), 8 * limit);
+        if limit != 0 { give_back(s.p(HANDLES)); }
+        s.set_p(HANDLES, table);
+        s.set_p(HANDLE_LIMIT, more);
+    }
+    poke(s.p(HANDLES) + 8 * i, object);
+    poke(object + COUNT, peek(object + COUNT) + 1);
+    Ok(4 * (i + 1))
+}
+
+fn slot<S: Sys>(s: &S, handle: u64) -> Option<u64> {
+    // The low two bits are the program's to use.
+    let i = (handle >> 2).wrapping_sub(1);
+    if i >= s.p(HANDLE_LIMIT) { return None; }
+    let at = s.p(HANDLES) + 8 * i;
+    if peek(at) == 0 { None } else { Some(at) }
+}
+
+pub fn any<S: Sys>(s: &S, handle: u64) -> Result<u64, u64> {
+    if signed32(handle) == THIS_PROCESS { return Ok(peek(s.p(HANDLES))); }
+    if signed32(handle) == THIS_THREAD { return Ok(peek(s.p(HANDLES) + 8)); }
+    match slot(s, handle) { Some(at) => Ok(peek(at)), None => Err(INVALID_HANDLE) }
+}
+
+pub fn get<S: Sys>(s: &S, handle: u64, kind: u64) -> Result<u64, u64> {
+    let o = any(s, handle)?;
+    if peek(o + TYPE) == kind { Ok(o) } else { Err(OBJECT_TYPE_MISMATCH) }
+}
+
+/// Closes a handle, and the object with its last one.
+pub fn close<S: Sys>(s: &S, handle: u64) -> u64 {
+    if signed32(handle) == THIS_PROCESS || signed32(handle) == THIS_THREAD { return SUCCESS; }
+    // The first two are the process and the thread themselves, and no program gets them.
+    if handle >> 2 < 3 { return INVALID_HANDLE; }
+    let Some(at) = slot(s, handle) else { return INVALID_HANDLE; };
+    let object = peek(at);
+    poke(at, 0);
+    let left = peek(object + COUNT) - 1;
+    poke(object + COUNT, left);
+    if left == 0 {
+        if peek(object + TYPE) == FILE { crate::file::closed(s, object); }
+        if peek(object + TYPE) == KEY { crate::registry::closed(s, object); }
+        if peek(object + NAME) != 0 { give_back(peek(object + NAME)); }
+        give_back(object);
+    }
+    SUCCESS
+}
+
+/// An object of this type that has this name.
+pub fn named<S: Sys>(s: &S, name: crate::own::Wide) -> Option<u64> {
+    if name.count == 0 { return None; }
+    let mut i = 0u64;
+    while i < s.p(HANDLE_LIMIT) {
+        let o = peek(s.p(HANDLES) + 8 * i);
+        if o != 0 && peek(o + NAME) != 0 && peek(o + NAME + 8) == name.count
+            && crate::own::same(peek(o + NAME), name.at, 2 * name.count) { return Some(o); }
+        i += 1;
+    }
+    None
+}
+
+pub fn set_name(object: u64, name: crate::own::Wide) {
+    if name.count != 0 {
+        let kept = crate::own::keep_wide(name);
+        poke(object + NAME, kept.at);
+        poke(object + NAME + 8, kept.count);
+    }
+}

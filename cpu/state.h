@@ -18,6 +18,9 @@
 #define CPU_FORMS 0xD0
 #define CPU_VECTORS 0x100
 #define CPU_X87_CONTROL 0x200
+#define CPU_X87_STATUS 0x208
+#define CPU_X87_TAGS 0x210
+#define CPU_X87 0x220
 #define CPU_SIZE 0x300
 
 #define STOP_SYSCALL 1
@@ -32,6 +35,7 @@
 #define STOP_PROTECTION 10
 #define STOP_INTERRUPT 11
 #define STOP_LACKING 12
+#define STOP_X87 13
 
 #define PAGE_READ 1
 #define PAGE_WRITE 2

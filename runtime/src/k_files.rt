@@ -1,0 +1,632 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernelbase: files, folders, drives and the console.
+
+use crate::console;
+use crate::effects::*;
+use crate::file;
+use crate::k_base::{bool_of, fail, maybe_narrow, maybe_wide, narrow_in, put_narrow, put_wide, refuse, settle, truth};
+use crate::nt;
+use crate::object::{self, FILE, FIND};
+use crate::own::{Buffer, Wide, ascii, copy, fill, keep_wide, scratch};
+use crate::path;
+use crate::process;
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn failed<S: Sys>(s: &S, status: u64) -> Answer { refuse(s, status)?; Ok(NO_HANDLE) }
+pub fn file_of<S: Sys>(s: &S, h: u64) -> Result<u64, u64> { object::get(s, h, FILE) }
+/// A path from the program, as narrow text if `narrow` says so.
+fn name_of<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { narrow_in(s, at) } else { s.wide(at) } }
+fn put<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Answer { if narrow { put_narrow(s, to, room, w) } else { put_wide(s, to, room, w) } }
+/// Opens something for one use of its own.
+fn opened<S: Sys>(s: &S, name: Wide, access: u64, options: u64) -> Result<u64, u64> { file::create(s, path::resolve(s, name)?, access, 0, 7, file::OPEN, options).map(|(h, _)| h) }
+
+pub fn create_file<S: Sys>(s: &S, name: Wide, access: u64, share: u64, how: u64, flags: u64) -> Answer {
+    let action = match how { 1 => file::CREATE, 2 => file::OVERWRITE_IF, 3 => file::OPEN, 4 => file::OPEN_IF, 5 => file::OVERWRITE, _ => { fail(s, ERROR_BAD_PARAMETER)?; return Ok(NO_HANDLE); } };
+    if how == 5 && access & 0x50000000 == 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(NO_HANDLE); }
+    let spot = match path::resolve(s, name) { Ok(spot) => spot, Err(e) => return failed(s, if name.count == 0 { OBJECT_PATH_NOT_FOUND } else { e }) };
+    let mut options = if flags & 0x2000000 != 0 { 0 } else { file::ONLY_FILE };
+    let mut wanted = access | 0x100080;
+    if flags & 0x4000000 != 0 { options |= file::DELETE_ON_CLOSE; wanted |= file::DELETE; }
+    match file::create(s, spot, wanted, flags & 0xFFFF, share, action, options) {
+        Ok((h, did)) => { set_last_error(s, if (how == 2 && did == 3) || (how == 4 && did == 1) { ERROR_ALREADY_EXISTS } else { 0 }); Ok(h) }
+        Err(e) => { failed(s, e)?; if e == OBJECT_NAME_COLLISION { set_last_error(s, if how == 1 { ERROR_FILE_EXISTS } else { ERROR_DENIED }); } Ok(NO_HANDLE) }
+    }
+}
+pub fn CreateFileW<S: Sys>(s: &S, name: u64, access: u64, share: u64, _security: u64, how: u64, flags: u64, _template: u64) -> Answer { let w = name_of(s, name, false)?; create_file(s, w, access, share, how, flags) }
+pub fn CreateFileA<S: Sys>(s: &S, name: u64, access: u64, share: u64, _security: u64, how: u64, flags: u64, _template: u64) -> Answer { let w = name_of(s, name, true)?; create_file(s, w, access, share, how, flags) }
+pub fn CreateFile2<S: Sys>(s: &S, name: u64, access: u64, share: u64, how: u64, extended: u64) -> Answer {
+    // CREATEFILE2_EXTENDED_PARAMETERS: its size, the attributes and the flags.
+    let flags = if extended == 0 { 0 } else { s.r32(extended + 4)? | s.r32(extended + 8)? };
+    let w = name_of(s, name, false)?;
+    create_file(s, w, access, share, how, flags)
+}
+pub fn CloseHandle<S: Sys>(s: &S, h: u64) -> Answer { truth(s, object::close(s, h)) }
+pub fn DuplicateHandle<S: Sys>(s: &S, from: u64, h: u64, to: u64, out: u64, access: u64, inherit: u64, options: u64) -> Answer { let r = nt::NtDuplicateObject(s, from, h, to, out, access, inherit, options)?; truth(s, r) }
+pub fn GetHandleInformation<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::any(s, h) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
+/// Inheritance has no effect before programs can start others.
+pub fn SetHandleInformation<S: Sys>(s: &S, h: u64, _mask: u64, _flags: u64) -> Answer { match object::any(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+pub fn CompareObjectHandles<S: Sys>(s: &S, a: u64, b: u64) -> Answer { match (object::any(s, a), object::any(s, b)) { (Ok(x), Ok(y)) => Ok(bool_of(x == y)), _ => Ok(0) } }
+
+/// The place that an OVERLAPPED says, if there is one.
+fn place_of<S: Sys>(s: &S, overlapped: u64) -> Result<Option<u64>, Fault> { if overlapped == 0 { Ok(None) } else { Ok(Some(s.r64(overlapped + 16)?)) } }
+fn finished<S: Sys>(s: &S, overlapped: u64, status: u64, count: u64) -> Result<(), Fault> {
+    if overlapped == 0 { return Ok(()); }
+    s.w64(overlapped, status)?;
+    s.w64(overlapped + 8, count)?;
+    let event = s.r64(overlapped + 24)? & !1;
+    if event != 0 { nt::set_event(s, event, 1, 0)?; }
+    Ok(())
+}
+pub fn ReadFile<S: Sys>(s: &S, h: u64, to: u64, size: u64, got: u64, overlapped: u64) -> Answer {
+    s.want32(got, 0)?;
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let Ok(place) = s.span(to, size, WRITE) else { return fail(s, 998); };
+    let at = place_of(s, overlapped)?;
+    match file::read(s, o, place, size, at) {
+        Ok(n) => { finished(s, overlapped, SUCCESS, n)?; s.want32(got, n)?; Ok(1) }
+        // At the end a read of nothing succeeds, unless the program said from where.
+        Err(END_OF_FILE) => { finished(s, overlapped, END_OF_FILE, 0)?; if overlapped == 0 { Ok(1) } else { refuse(s, END_OF_FILE) } }
+        Err(e) => { finished(s, overlapped, e, 0)?; refuse(s, e) }
+    }
+}
+pub fn WriteFile<S: Sys>(s: &S, h: u64, from: u64, size: u64, got: u64, overlapped: u64) -> Answer {
+    s.want32(got, 0)?;
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let Ok(place) = s.span(from, size, READ) else { return fail(s, 998); };
+    let at = place_of(s, overlapped)?;
+    match file::write(s, o, place, size, at) {
+        Ok(n) => { finished(s, overlapped, SUCCESS, n)?; s.want32(got, n)?; Ok(1) }
+        Err(e) => { finished(s, overlapped, e, 0)?; refuse(s, e) }
+    }
+}
+pub fn GetOverlappedResult<S: Sys>(s: &S, _h: u64, overlapped: u64, got: u64, _wait: u64) -> Answer {
+    // Each request is done when ReadFile or WriteFile returns.
+    s.w32(got, s.r64(overlapped + 8)?)?;
+    let status = s.r64(overlapped)?;
+    truth(s, status)
+}
+pub fn CancelIo<S: Sys>(s: &S, h: u64) -> Answer { match file_of(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+pub fn CancelIoEx<S: Sys>(s: &S, h: u64, _overlapped: u64) -> Answer { match file_of(s, h) { Ok(_) => fail(s, 1168), Err(e) => refuse(s, e) } }
+pub fn FlushFileBuffers<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if peek(o + file::DEVICE) != 0 { return refuse(s, INVALID_HANDLE); }
+    if peek(o + file::ACCESS) & 6 == 0 { return refuse(s, ACCESS_DENIED); }
+    if peek(o + file::STATE) & file::SEEKS != 0 { match s.flush(peek(o + file::FD)) { Ok(_) => {}, Err(e) => return refuse(s, from_host(e)) } }
+    Ok(1)
+}
+
+/// Moves a file's position: where it is then, or an error code.
+pub fn seek<S: Sys>(s: &S, h: u64, by: u64, from: u64) -> Result<u64, u64> {
+    let o = file_of(s, h).map_err(win32)?;
+    if peek(o + file::DEVICE) != 0 || peek(o + file::STATE) & file::SEEKS == 0 { return Err(1); }
+    let base = match from { 0 => 0, 1 => file::position(s, o), 2 => match s.stat_open(peek(o + file::FD)) { Ok(stat) => stat.size, Err(e) => return Err(win32(from_host(e))) }, _ => return Err(ERROR_BAD_PARAMETER) };
+    let at = base.wrapping_add(by);
+    if negative(at) { return Err(ERROR_NEGATIVE_SEEK); }
+    file::set_position(s, o, at);
+    Ok(at)
+}
+pub fn SetFilePointerEx<S: Sys>(s: &S, h: u64, by: u64, new: u64, from: u64) -> Answer { match seek(s, h, by, from) { Ok(at) => { s.want64(new, at)?; Ok(1) } Err(e) => fail(s, e) } }
+pub fn SetFilePointer<S: Sys>(s: &S, h: u64, low: u64, high: u64, from: u64) -> Answer {
+    let by = if high == 0 { signed32(low) } else { (low & 0xFFFFFFFF) | (s.r32(high)? << 32) };
+    // Without the high half a position past 4 GB can't be told, so it isn't taken.
+    match seek(s, h, by, from) {
+        Ok(at) => { if high != 0 { s.w32(high, at >> 32)?; } set_last_error(s, 0); Ok(at & 0xFFFFFFFF) }
+        Err(e) => { fail(s, e)?; Ok(0xFFFFFFFF) }
+    }
+}
+pub fn stat_of<S: Sys>(s: &S, h: u64) -> Result<(u64, Stat), u64> {
+    let o = file_of(s, h)?;
+    if peek(o + file::DEVICE) != 0 { return Err(INVALID_DEVICE_REQUEST); }
+    Ok((o, s.stat_open(peek(o + file::FD)).map_err(from_host)?))
+}
+pub fn GetFileSizeEx<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match stat_of(s, h) { Ok((_, stat)) => { s.w64(to, stat.size)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetFileSize<S: Sys>(s: &S, h: u64, high: u64) -> Answer {
+    match stat_of(s, h) { Ok((_, stat)) => { s.want32(high, stat.size >> 32)?; set_last_error(s, 0); Ok(stat.size & 0xFFFFFFFF) } Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) } }
+}
+pub fn SetEndOfFile<S: Sys>(s: &S, h: u64) -> Answer {
+    let (o, _) = match stat_of(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
+    if peek(o + file::ACCESS) & file::WRITE_DATA == 0 { return refuse(s, ACCESS_DENIED); }
+    match s.resize(peek(o + file::FD), file::position(s, o)) { Ok(_) => Ok(1), Err(e) => refuse(s, from_host(e)) }
+}
+pub fn GetFileType<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    set_last_error(s, 0);
+    if peek(o + file::DEVICE) != 0 { return Ok(2); }
+    match s.stat_open(peek(o + file::FD)) { Ok(stat) => Ok(match stat.kind { FOLDER | PLAIN => 1, 2 | 6 => 2, 1 | 12 => 3, _ => 0 }), Err(e) => refuse(s, from_host(e)) }
+}
+/// One process of a container can't see what another locks yet; locks of its own never collide with one thread.
+pub fn LockFile<S: Sys>(s: &S, h: u64, _low: u64, _high: u64, _size: u64, _size_high: u64) -> Answer { match file_of(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+pub fn UnlockFile<S: Sys>(s: &S, h: u64, _low: u64, _high: u64, _size: u64, _size_high: u64) -> Answer { match file_of(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+pub fn LockFileEx<S: Sys>(s: &S, h: u64, _flags: u64, _zero: u64, _size: u64, _high: u64, _overlapped: u64) -> Answer { match file_of(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+pub fn UnlockFileEx<S: Sys>(s: &S, h: u64, _zero: u64, _size: u64, _high: u64, _overlapped: u64) -> Answer { match file_of(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+
+pub fn GetFileTime<S: Sys>(s: &S, h: u64, created: u64, accessed: u64, written: u64) -> Answer {
+    match stat_of(s, h) { Ok((_, stat)) => { s.want64(created, stat.created)?; s.want64(accessed, stat.accessed)?; s.want64(written, stat.written)?; Ok(1) } Err(e) => refuse(s, e) }
+}
+pub fn SetFileTime<S: Sys>(s: &S, h: u64, _created: u64, accessed: u64, written: u64) -> Answer {
+    let (o, stat) = match stat_of(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
+    if peek(o + file::ACCESS) & 0x100 == 0 { return refuse(s, ACCESS_DENIED); }
+    let a = if accessed == 0 { stat.accessed } else { s.r64(accessed)? };
+    let w = if written == 0 { stat.written } else { s.r64(written)? };
+    match s.set_times(peek(o + file::FD), a, w) { Ok(_) => Ok(1), Err(e) => refuse(s, from_host(e)) }
+}
+
+pub fn found<S: Sys>(s: &S, name: Wide) -> Result<file::Found, u64> {
+    let spot = path::resolve(s, name)?;
+    if spot.drive <= path::CONSOLE { return Err(OBJECT_NAME_INVALID); }
+    let f = file::find(s, spot.drive, spot.path)?;
+    if spot.full.count > 3 && spot.full.get(spot.full.count - 1) == 92 && f.stat.kind != FOLDER { return Err(OBJECT_NAME_INVALID); }
+    Ok(f)
+}
+pub fn get_attributes<S: Sys>(s: &S, name: Wide) -> Answer { match found(s, name) { Ok(f) => Ok(file::attributes(s, f.root, &f.stat)), Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) } } }
+pub fn GetFileAttributesW<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, false)?; get_attributes(s, w) }
+pub fn GetFileAttributesA<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, true)?; get_attributes(s, w) }
+/// The first 36 bytes of WIN32_FIND_DATA and of WIN32_FILE_ATTRIBUTE_DATA.
+fn describe<S: Sys>(s: &S, to: u64, f: &file::Found) {
+    poke32(to, file::attributes(s, f.root, &f.stat));
+    poke(to + 4, f.stat.created);
+    poke(to + 12, f.stat.accessed);
+    poke(to + 20, f.stat.written);
+    let size = if f.stat.kind == FOLDER { 0 } else { f.stat.size };
+    poke32(to + 28, size >> 32);
+    poke32(to + 32, size);
+}
+fn attributes_ex<S: Sys>(s: &S, name: Wide, level: u64, to: u64) -> Answer {
+    if level != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    match found(s, name) { Ok(f) => { describe(s, s.span(to, 36, WRITE)?, &f); Ok(1) } Err(e) => refuse(s, e) }
+}
+pub fn GetFileAttributesExW<S: Sys>(s: &S, name: u64, level: u64, to: u64) -> Answer { let w = name_of(s, name, false)?; attributes_ex(s, w, level, to) }
+pub fn GetFileAttributesExA<S: Sys>(s: &S, name: u64, level: u64, to: u64) -> Answer { let w = name_of(s, name, true)?; attributes_ex(s, w, level, to) }
+pub fn set_attributes<S: Sys>(s: &S, name: Wide, bits: u64) -> Answer {
+    let h = match opened(s, name, 0x100, 0) { Ok(h) => h, Err(e) => return refuse(s, e) };
+    let r = match file_of(s, h) { Ok(o) => if peek(o + file::DEVICE) != 0 { Err(OBJECT_NAME_INVALID) } else { file::set_attributes(s, o, bits) }, Err(e) => Err(e) };
+    object::close(s, h);
+    settle(s, r)
+}
+pub fn SetFileAttributesW<S: Sys>(s: &S, name: u64, bits: u64) -> Answer { let w = name_of(s, name, false)?; set_attributes(s, w, bits) }
+pub fn SetFileAttributesA<S: Sys>(s: &S, name: u64, bits: u64) -> Answer { let w = name_of(s, name, true)?; set_attributes(s, w, bits) }
+
+/// Opens something to take it away, and says that it goes when it closes.
+fn delete<S: Sys>(s: &S, name: Wide, folder: bool) -> Result<(), u64> {
+    let h = opened(s, name, file::DELETE, if folder { file::ONLY_FOLDER } else { file::ONLY_FILE })?;
+    let o = file_of(s, h)?;
+    let b = scratch(s, 8);
+    poke(b, 1);
+    let r = if peek(o + file::DEVICE) != 0 { Err(ACCESS_DENIED) } else { nt::set_file_information(s, o, 13, b, 8) };
+    object::close(s, h);
+    match r { Err(CANNOT_DELETE) => Err(ACCESS_DENIED), r => r }
+}
+pub fn delete_file<S: Sys>(s: &S, name: Wide) -> Answer { let r = delete(s, name, false); settle(s, r) }
+pub fn DeleteFileW<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, false)?; delete_file(s, w) }
+pub fn DeleteFileA<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, true)?; delete_file(s, w) }
+pub fn remove_folder<S: Sys>(s: &S, name: Wide) -> Answer { let r = delete(s, name, true); settle(s, r) }
+pub fn RemoveDirectoryW<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, false)?; remove_folder(s, w) }
+pub fn RemoveDirectoryA<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, true)?; remove_folder(s, w) }
+pub fn create_folder<S: Sys>(s: &S, name: Wide) -> Answer {
+    let spot = match path::resolve(s, name) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
+    match file::create(s, spot, 0x100001, 0, 7, file::CREATE, file::ONLY_FOLDER) { Ok((h, _)) => { object::close(s, h); Ok(1) } Err(e) => refuse(s, e) }
+}
+pub fn CreateDirectoryW<S: Sys>(s: &S, name: u64, _security: u64) -> Answer { let w = name_of(s, name, false)?; create_folder(s, w) }
+pub fn CreateDirectoryA<S: Sys>(s: &S, name: u64, _security: u64) -> Answer { let w = name_of(s, name, true)?; create_folder(s, w) }
+
+fn copy_file<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Result<(), u64> {
+    let source = opened(s, from, 0x80000000, file::ONLY_FILE)?;
+    let a = file_of(s, source)?;
+    let made = match path::resolve(s, to) { Ok(spot) => file::create(s, spot, 0x40000000, 0, 0, if only_new { file::CREATE } else { file::OVERWRITE_IF }, file::ONLY_FILE), Err(e) => Err(e) };
+    let r = match made {
+        Ok((h, _)) => {
+            let b = file_of(s, h)?;
+            let r = match file::copy_all(s, peek(a + file::FD), peek(b + file::FD)) { Ok(_) => Ok(()), Err(e) => Err(from_host(e)) };
+            // A copy has the date of the last write and the attributes of what it was made from.
+            match s.stat_open(peek(a + file::FD)) {
+                Ok(stat) => { s.set_times(peek(b + file::FD), s.now(), stat.written); file::set_attributes(s, b, file::attributes(s, peek(a + file::ROOT), &stat)); }
+                Err(_) => {}
+            }
+            object::close(s, h);
+            r
+        }
+        Err(e) => Err(e),
+    };
+    object::close(s, source);
+    r
+}
+fn copied<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Answer {
+    match copy_file(s, from, to, only_new) { Ok(()) => Ok(1), Err(OBJECT_NAME_COLLISION) => fail(s, if only_new { ERROR_FILE_EXISTS } else { ERROR_DENIED }), Err(e) => refuse(s, e) }
+}
+pub fn CopyFileW<S: Sys>(s: &S, from: u64, to: u64, only_new: u64) -> Answer { let (a, b) = (name_of(s, from, false)?, name_of(s, to, false)?); copied(s, a, b, only_new != 0) }
+pub fn CopyFileA<S: Sys>(s: &S, from: u64, to: u64, only_new: u64) -> Answer { let (a, b) = (name_of(s, from, true)?, name_of(s, to, true)?); copied(s, a, b, only_new != 0) }
+pub fn moved<S: Sys>(s: &S, from: Wide, to: Wide, flags: u64) -> Answer {
+    let spot = match path::resolve(s, to) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
+    let h = match opened(s, from, file::DELETE | 0x80, 0) { Ok(h) => h, Err(e) => return refuse(s, e) };
+    let r = match file_of(s, h) { Ok(o) => if peek(o + file::DEVICE) != 0 { Err(ACCESS_DENIED) } else { file::rename(s, o, spot, flags & 1 != 0) }, Err(e) => Err(e) };
+    object::close(s, h);
+    if r == Err(NOT_SAME_DEVICE) && flags & 2 != 0 {
+        return match copy_file(s, from, to, flags & 1 == 0) { Ok(()) => delete_file(s, from), Err(e) => refuse(s, e) };
+    }
+    settle(s, r)
+}
+pub fn MoveFileExW<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { let a = name_of(s, from, false)?; if to == 0 { return fail(s, ERROR_CALL_NOT_IMPLEMENTED); } let b = name_of(s, to, false)?; moved(s, a, b, flags) }
+pub fn MoveFileExA<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { let a = name_of(s, from, true)?; if to == 0 { return fail(s, ERROR_CALL_NOT_IMPLEMENTED); } let b = name_of(s, to, true)?; moved(s, a, b, flags) }
+pub fn MoveFileW<S: Sys>(s: &S, from: u64, to: u64) -> Answer { MoveFileExW(s, from, to, 2) }
+pub fn MoveFileA<S: Sys>(s: &S, from: u64, to: u64) -> Answer { MoveFileExA(s, from, to, 2) }
+
+// Searches. The object has the open folder, whose fields are those of a file.
+const OPEN_FOLDER: u64 = 32;
+pub fn find_first<S: Sys>(s: &S, pattern: Wide, to: u64, narrow: bool) -> Answer {
+    let full = path::full(s, pattern);
+    let start = full.after_last(92);
+    let mut wanted = full.from(start);
+    if pattern.count == 0 || wanted.count == 0 { return failed(s, if pattern.count == 0 { OBJECT_PATH_NOT_FOUND } else { OBJECT_NAME_NOT_FOUND }); }
+    // `*.` and the like keep their dot, which `full` took away.
+    if pattern.get(pattern.count - 1) == 46 && wanted.get(wanted.count - 1) == 42 { let mut b = Buffer::new(s); b.wide(wanted); b.unit(46); wanted = b.done(); }
+    let folder = match opened(s, full.first(start), 0x100001, file::ONLY_FOLDER) { Ok(h) => h, Err(e) => return failed(s, if e == OBJECT_NAME_NOT_FOUND { OBJECT_PATH_NOT_FOUND } else { e }) };
+    let o = match file_of(s, folder) { Ok(o) => o, Err(e) => return failed(s, e) };
+    file::set_pattern(o, wanted);
+    let p = s.span(to, if narrow { 320 } else { 592 }, WRITE)?;
+    match give_found(s, o, p, narrow) {
+        Ok(()) => { let f = object::new(FIND); poke(f + OPEN_FOLDER, folder); object::open(s, f) }
+        Err(e) => { object::close(s, folder); failed(s, if e == NO_MORE_FILES { NO_SUCH_FILE } else { e }) }
+    }
+}
+/// The next that fits, as WIN32_FIND_DATA. There are no short names.
+fn give_found<S: Sys>(s: &S, o: u64, p: u64, narrow: bool) -> Result<(), u64> {
+    let (name, f) = file::next(s, o)?;
+    fill(p, 0, if narrow { 320 } else { 592 });
+    describe(s, p, &f);
+    if narrow {
+        let (at, n, _) = text::narrow(s, text::ANSI, name, 63);
+        copy(p + 44, at, least(n, 259));
+    } else { copy(p + 44, name.at, 2 * least(name.count, 259)); }
+    Ok(())
+}
+pub fn FindFirstFileW<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = name_of(s, name, false)?; find_first(s, w, to, false) }
+pub fn FindFirstFileA<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = name_of(s, name, true)?; find_first(s, w, to, true) }
+pub fn FindFirstFileExW<S: Sys>(s: &S, name: u64, _level: u64, to: u64, _search: u64, _filter: u64, _flags: u64) -> Answer { let w = name_of(s, name, false)?; find_first(s, w, to, false) }
+pub fn FindFirstFileExA<S: Sys>(s: &S, name: u64, _level: u64, to: u64, _search: u64, _filter: u64, _flags: u64) -> Answer { let w = name_of(s, name, true)?; find_first(s, w, to, true) }
+pub fn find_next<S: Sys>(s: &S, h: u64, to: u64, narrow: bool) -> Answer {
+    let f = match object::get(s, h, FIND) { Ok(f) => f, Err(_) => return refuse(s, INVALID_HANDLE) };
+    let o = match file_of(s, peek(f + OPEN_FOLDER)) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let p = s.span(to, if narrow { 320 } else { 592 }, WRITE)?;
+    let r = give_found(s, o, p, narrow);
+    settle(s, r)
+}
+pub fn FindNextFileW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, false) }
+pub fn FindNextFileA<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, true) }
+pub fn FindClose<S: Sys>(s: &S, h: u64) -> Answer {
+    match object::get(s, h, FIND) { Ok(f) => { object::close(s, peek(f + OPEN_FOLDER)); object::close(s, h); Ok(1) } Err(_) => refuse(s, INVALID_HANDLE) }
+}
+
+pub fn GetFileInformationByHandle<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let (o, stat) = match stat_of(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
+    let p = s.span(to, 52, WRITE)?;
+    poke32(p, file::attributes(s, peek(o + file::ROOT), &stat));
+    poke(p + 4, stat.created);
+    poke(p + 12, stat.accessed);
+    poke(p + 20, stat.written);
+    poke32(p + 28, stat.volume);
+    let size = if stat.kind == FOLDER { 0 } else { stat.size };
+    poke32(p + 32, size >> 32);
+    poke32(p + 36, size);
+    poke32(p + 40, stat.links);
+    poke32(p + 44, stat.id >> 32);
+    poke32(p + 48, stat.id);
+    Ok(1)
+}
+pub fn GetFileInformationByHandleEx<S: Sys>(s: &S, h: u64, class: u64, to: u64, size: u64) -> Answer {
+    // The classes of NtQueryInformationFile that these are.
+    let inner = match class { 0 => 4, 1 => 5, 2 => 9, 9 => 35, 18 => 59, _ => { return fail(s, ERROR_BAD_PARAMETER); } };
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    match nt::file_information(s, o, inner) {
+        Ok((at, whole, fixed)) => {
+            if size < fixed { return fail(s, 24); }
+            if size < whole { return fail(s, ERROR_MORE_DATA); }
+            s.give(to, at, whole)?;
+            Ok(1)
+        }
+        Err(e) => refuse(s, e),
+    }
+}
+pub fn SetFileInformationByHandle<S: Sys>(s: &S, h: u64, class: u64, from: u64, size: u64) -> Answer {
+    let inner = match class { 0 => 4, 3 => 10, 4 => 13, 5 => 19, 6 => 20, 21 => 64, 22 => 65, _ => { return fail(s, ERROR_BAD_PARAMETER); } };
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let at = s.span(from, size, READ)?;
+    let r = nt::set_file_information(s, o, inner, at, size);
+    settle(s, r)
+}
+pub fn GetFinalPathNameByHandleW<S: Sys>(s: &S, h: u64, to: u64, room: u64, flags: u64) -> Answer {
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if peek(o + file::DEVICE) != 0 || peek(o + file::FULL) == 0 { return fail(s, 1); }
+    let full = Wide { at: peek(o + file::FULL), count: peek(o + file::FULL + 8) };
+    let mut b = Buffer::new(s);
+    // VOLUME_NAME_NONE is 4; the other names of volumes stay with Windows.
+    if flags & 4 != 0 { b.wide(full.from(2)); } else { b.ascii(b"\\\\?\\"); b.wide(full); }
+    put_wide(s, to, room, b.done())
+}
+
+fn full_path<S: Sys>(s: &S, name: Wide, room: u64, to: u64, part: u64, narrow: bool) -> Answer {
+    if name.count == 0 { return fail(s, ERROR_INVALID_NAME); }
+    let full = path::full(s, name);
+    let n = put(s, to, room, full, narrow)?;
+    if part != 0 && n < room {
+        let last = full.after_last(92);
+        let before = if narrow { text::narrow(s, text::ANSI, full.first(last), 63).1 } else { 2 * last };
+        s.w64(part, if last == full.count { 0 } else { to + before })?;
+    }
+    Ok(n)
+}
+pub fn GetFullPathNameW<S: Sys>(s: &S, name: u64, room: u64, to: u64, part: u64) -> Answer { let w = name_of(s, name, false)?; full_path(s, w, room, to, part, false) }
+pub fn GetFullPathNameA<S: Sys>(s: &S, name: u64, room: u64, to: u64, part: u64) -> Answer { let w = name_of(s, name, true)?; full_path(s, w, room, to, part, true) }
+/// There are no short names, so the long name is the one given, and a short one too.
+fn same_path<S: Sys>(s: &S, name: Wide, to: u64, room: u64, narrow: bool) -> Answer { match found(s, name) { Ok(_) => put(s, to, room, name, narrow), Err(e) => refuse(s, e) } }
+pub fn GetLongPathNameW<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer { let w = name_of(s, name, false)?; same_path(s, w, to, room, false) }
+pub fn GetLongPathNameA<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer { let w = name_of(s, name, true)?; same_path(s, w, to, room, true) }
+pub fn GetShortPathNameW<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer { let w = name_of(s, name, false)?; same_path(s, w, to, room, false) }
+pub fn GetShortPathNameA<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer { let w = name_of(s, name, true)?; same_path(s, w, to, room, true) }
+pub fn current<S: Sys>(s: &S) -> Wide {
+    let w = Wide { at: s.p(CURRENT_FOLDER), count: s.p(CURRENT_FOLDER + 8) };
+    // The separator at the end shows only for a drive's root.
+    if w.count > 3 { w.first(w.count - 1) } else { w }
+}
+pub fn GetCurrentDirectoryW<S: Sys>(s: &S, room: u64, to: u64) -> Answer { put_wide(s, to, room, current(s)) }
+pub fn GetCurrentDirectoryA<S: Sys>(s: &S, room: u64, to: u64) -> Answer { put_narrow(s, to, room, current(s)) }
+pub fn set_current<S: Sys>(s: &S, name: Wide) -> Answer {
+    let full = path::full(s, name);
+    match found(s, name) { Ok(f) => if f.stat.kind != FOLDER { return refuse(s, NOT_A_DIRECTORY); }, Err(e) => return refuse(s, e) }
+    process::set_folder(s, full);
+    Ok(1)
+}
+pub fn SetCurrentDirectoryW<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, false)?; set_current(s, w) }
+pub fn SetCurrentDirectoryA<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, true)?; set_current(s, w) }
+pub fn temporary<S: Sys>(s: &S) -> Wide {
+    for name in [ascii(s, b"TMP"), ascii(s, b"TEMP"), ascii(s, b"USERPROFILE")].iter() {
+        match process::variable(s, *name) {
+            Some(v) => { let mut b = Buffer::new(s); b.wide(path::full(s, v)); if peek16(b.at + b.size - 2) != 92 { b.unit(92); } return b.done(); }
+            None => {}
+        }
+    }
+    ascii(s, b"C:\\Windows\\")
+}
+pub fn GetTempPathW<S: Sys>(s: &S, room: u64, to: u64) -> Answer { put_wide(s, to, room, temporary(s)) }
+pub fn GetTempPathA<S: Sys>(s: &S, room: u64, to: u64) -> Answer { put_narrow(s, to, room, temporary(s)) }
+pub fn GetTempPath2W<S: Sys>(s: &S, room: u64, to: u64) -> Answer { put_wide(s, to, room, temporary(s)) }
+fn temporary_name<S: Sys>(s: &S, folder: Wide, prefix: Wide, number: u64, to: u64, narrow: bool) -> Answer {
+    if folder.count > 246 { return fail(s, ERROR_FILENAME_EXCED_RANGE); }
+    let mut n = if number & 0xFFFF != 0 { number & 0xFFFF } else { (s.ticks() / 10000 & 0xFFFF) | 1 };
+    let mut tries = 0u64;
+    loop {
+        let mut b = Buffer::new(s);
+        b.wide(folder);
+        if folder.count != 0 && folder.get(folder.count - 1) != 92 { b.unit(92); }
+        b.wide(prefix.first(3));
+        let digits = if n > 0xFFF { 4 } else if n > 0xFF { 3 } else if n > 15 { 2 } else { 1 };
+        let d = scratch(s, 8);
+        let mut k = 0u64;
+        while k < digits { let v = (n >> ((4 * (digits - 1 - k)) as u32)) & 15; poke8(d + k, if v < 10 { 48 + v } else { 55 + v }); k += 1; }
+        b.wide(text::widen(s, text::ANSI, d, digits).0);
+        b.ascii(b".tmp");
+        let name = b.done();
+        if number & 0xFFFF == 0 {
+            let spot = match path::resolve(s, name) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
+            match file::create(s, spot, 0x80000000, 0, 7, file::CREATE, file::ONLY_FILE) {
+                Ok((h, _)) => { object::close(s, h); }
+                Err(OBJECT_NAME_COLLISION) => { tries += 1; n = (n % 0xFFFF) + 1; if tries < 0xFFFF { continue; } return fail(s, ERROR_FILE_EXISTS); }
+                Err(OBJECT_PATH_NOT_FOUND) => return fail(s, ERROR_DIRECTORY_32),
+                Err(e) => return refuse(s, e),
+            }
+        }
+        put(s, to, 260, name, narrow)?;
+        return Ok(n);
+    }
+}
+pub fn GetTempFileNameW<S: Sys>(s: &S, folder: u64, prefix: u64, number: u64, to: u64) -> Answer { let (a, b) = (name_of(s, folder, false)?, maybe_wide(s, prefix)?); temporary_name(s, a, b, number, to, false) }
+pub fn GetTempFileNameA<S: Sys>(s: &S, folder: u64, prefix: u64, number: u64, to: u64) -> Answer { let (a, b) = (name_of(s, folder, true)?, maybe_narrow(s, prefix)?); temporary_name(s, a, b, number, to, true) }
+fn search_path<S: Sys>(s: &S, places: Option<Wide>, name: Wide, extension: Wide, room: u64, to: u64, part: u64, narrow: bool) -> Answer {
+    let mut b = Buffer::new(s);
+    b.wide(name);
+    if name.from(name.after_last(92)).after_last(46) == 0 { b.wide(extension); }
+    let wanted = b.done();
+    if wanted.find(92) < wanted.count || wanted.get(1) == 58 { return match found(s, wanted) { Ok(_) => full_path(s, wanted, room, to, part, narrow), Err(e) => refuse(s, e) }; }
+    let mut all = Buffer::new(s);
+    match places {
+        Some(p) => all.wide(p),
+        None => {
+            let exe = crate::module::full_path(crate::module::nth(s, 0));
+            all.wide(exe.first(exe.after_last(92)));
+            all.ascii(b";C:\\Windows\\System32;C:\\Windows;");
+            all.wide(current(s));
+            match process::variable(s, ascii(s, b"PATH")) { Some(v) => { all.unit(59); all.wide(v); } None => {} }
+        }
+    }
+    let mut rest = all.done();
+    while rest.count != 0 {
+        let n = rest.find(59);
+        let mut one = Buffer::new(s);
+        one.wide(rest.first(n));
+        if n != 0 && rest.get(n - 1) != 92 { one.unit(92); }
+        one.wide(wanted);
+        let place = one.done();
+        if n != 0 && found(s, place).is_ok() { return full_path(s, place, room, to, part, narrow); }
+        rest = rest.from(n + 1);
+    }
+    refuse(s, OBJECT_NAME_NOT_FOUND)
+}
+pub fn SearchPathW<S: Sys>(s: &S, places: u64, name: u64, extension: u64, room: u64, to: u64, part: u64) -> Answer {
+    let p = if places == 0 { None } else { Some(s.wide(places)?) };
+    let (n, e) = (name_of(s, name, false)?, maybe_wide(s, extension)?);
+    search_path(s, p, n, e, room, to, part, false)
+}
+pub fn SearchPathA<S: Sys>(s: &S, places: u64, name: u64, extension: u64, room: u64, to: u64, part: u64) -> Answer {
+    let p = if places == 0 { None } else { Some(narrow_in(s, places)?) };
+    let (n, e) = (name_of(s, name, true)?, maybe_narrow(s, extension)?);
+    search_path(s, p, n, e, room, to, part, true)
+}
+
+// Drives.
+
+fn drive_root<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<u64, Fault> {
+    let letter = if at == 0 { peek16(s.p(CURRENT_FOLDER)) } else { let w = name_of(s, at, narrow)?; if w.count < 2 || w.get(1) != 58 { return Ok(0); } text::upper(w.get(0)) };
+    Ok(path::root(s, letter))
+}
+pub fn GetDriveTypeW<S: Sys>(s: &S, at: u64) -> Answer { Ok(if drive_root(s, at, false)? == 0 { 1 } else { 3 }) }
+pub fn GetDriveTypeA<S: Sys>(s: &S, at: u64) -> Answer { Ok(if drive_root(s, at, true)? == 0 { 1 } else { 3 }) }
+pub fn GetLogicalDrives<S: Sys>(s: &S) -> Answer { Ok(0xC | if s.p(ROOT_FOLDER) != 0 { 0x10 } else { 0 }) }
+fn space<S: Sys>(s: &S, at: u64, narrow: bool, mine: u64, all: u64, free: u64) -> Answer {
+    let root = drive_root(s, at, narrow)?;
+    if root == 0 { return refuse(s, OBJECT_PATH_NOT_FOUND); }
+    let (whole, left) = s.space(root);
+    s.want64(mine, left)?;
+    s.want64(all, whole)?;
+    s.want64(free, left)?;
+    Ok(1)
+}
+pub fn GetDiskFreeSpaceExW<S: Sys>(s: &S, at: u64, mine: u64, all: u64, free: u64) -> Answer { space(s, at, false, mine, all, free) }
+pub fn GetDiskFreeSpaceExA<S: Sys>(s: &S, at: u64, mine: u64, all: u64, free: u64) -> Answer { space(s, at, true, mine, all, free) }
+pub fn GetDiskFreeSpaceW<S: Sys>(s: &S, at: u64, sectors: u64, size: u64, free: u64, all: u64) -> Answer {
+    let root = drive_root(s, at, false)?;
+    if root == 0 { return refuse(s, OBJECT_PATH_NOT_FOUND); }
+    let (whole, left) = s.space(root);
+    s.want32(sectors, 8)?;
+    s.want32(size, 512)?;
+    s.want32(free, least(left / 4096, 0xFFFFFFFF))?;
+    s.want32(all, least(whole / 4096, 0xFFFFFFFF))?;
+    Ok(1)
+}
+pub fn GetVolumeInformationW<S: Sys>(s: &S, at: u64, label: u64, label_room: u64, serial: u64, longest: u64, flags: u64, system: u64, system_room: u64) -> Answer {
+    let root = drive_root(s, at, false)?;
+    if root == 0 { return refuse(s, OBJECT_PATH_NOT_FOUND); }
+    let number = match s.stat_open(root) { Ok(stat) => stat.volume, Err(e) => return refuse(s, from_host(e)) };
+    if label != 0 && label_room != 0 { s.w16(label, 0)?; }
+    s.want32(serial, number)?;
+    s.want32(longest, 255)?;
+    // FILE_CASE_PRESERVED_NAMES and FILE_UNICODE_ON_DISK.
+    s.want32(flags, 6)?;
+    if system != 0 { if system_room < 5 { return fail(s, 24); } s.give_wide(system, ascii(s, b"NTFS"))?; }
+    Ok(1)
+}
+
+// The console.
+
+pub fn GetStdHandle<S: Sys>(s: &S, which: u64) -> Answer {
+    let i = 0xFFFFFFF6u64.wrapping_sub(which & 0xFFFFFFFF);
+    if i > 2 { return failed(s, INVALID_HANDLE); }
+    Ok(s.p(STANDARD + 8 * i))
+}
+pub fn SetStdHandle<S: Sys>(s: &S, which: u64, h: u64) -> Answer {
+    let i = 0xFFFFFFF6u64.wrapping_sub(which & 0xFFFFFFFF);
+    if i > 2 { return refuse(s, INVALID_HANDLE); }
+    s.set_p(STANDARD + 8 * i, h);
+    poke(s.p(PARAMETERS) + 0x20 + 8 * i, h);
+    Ok(1)
+}
+/// The console that a handle is of: CONSOLE_IN or CONSOLE_OUT.
+fn console_of<S: Sys>(s: &S, h: u64) -> Result<(u64, u64), u64> {
+    let o = match file_of(s, h) { Ok(o) => o, Err(_) => return Err(INVALID_HANDLE) };
+    let d = peek(o + file::DEVICE);
+    if d == path::CONSOLE_IN || d == path::CONSOLE_OUT { Ok((o, d)) } else { Err(INVALID_HANDLE) }
+}
+pub fn GetConsoleMode<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match console_of(s, h) { Ok((_, d)) => { s.w32(to, s.p(if d == path::CONSOLE_IN { CONSOLE_INPUT_MODE } else { CONSOLE_OUTPUT_MODE }))?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn SetConsoleMode<S: Sys>(s: &S, h: u64, mode: u64) -> Answer {
+    match console_of(s, h) {
+        Ok((_, d)) => {
+            if d == path::CONSOLE_IN { if mode & 6 == 4 { return fail(s, ERROR_BAD_PARAMETER); } console::set_input_mode(s, mode); } else { s.set_p(CONSOLE_OUTPUT_MODE, mode); }
+            Ok(1)
+        }
+        Err(e) => refuse(s, e),
+    }
+}
+fn write_console<S: Sys>(s: &S, h: u64, w: Wide, count: u64, got: u64) -> Answer {
+    match console_of(s, h) {
+        Ok((o, path::CONSOLE_OUT)) => match console::write_text(s, peek(o + file::FD), w) { Ok(_) => { s.want32(got, count)?; Ok(1) } Err(e) => refuse(s, e) },
+        _ => refuse(s, INVALID_HANDLE),
+    }
+}
+pub fn WriteConsoleW<S: Sys>(s: &S, h: u64, from: u64, count: u64, got: u64, _zero: u64) -> Answer { let w = s.units(from, count)?; write_console(s, h, w, count, got) }
+pub fn WriteConsoleA<S: Sys>(s: &S, h: u64, from: u64, count: u64, got: u64, _zero: u64) -> Answer { let at = s.span(from, count, READ)?; let w = text::widen(s, s.p(OUTPUT_PAGE), at, count).0; write_console(s, h, w, count, got) }
+pub fn ReadConsoleW<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64, _control: u64) -> Answer {
+    match console_of(s, h) {
+        Ok((_, path::CONSOLE_IN)) => { let p = s.span(to, 2 * count, WRITE)?; match console::read_text(s, count) { Ok(w) => { copy(p, w.at, 2 * w.count); s.w32(got, w.count)?; Ok(1) } Err(e) => refuse(s, e) } }
+        _ => refuse(s, INVALID_HANDLE),
+    }
+}
+pub fn ReadConsoleA<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64, _control: u64) -> Answer {
+    match console_of(s, h) {
+        Ok((_, path::CONSOLE_IN)) => { let p = s.span(to, count, WRITE)?; match console::read_bytes(s, p, count) { Ok(n) => { s.w32(got, n)?; Ok(1) } Err(e) => refuse(s, e) } }
+        _ => refuse(s, INVALID_HANDLE),
+    }
+}
+pub fn GetConsoleCP<S: Sys>(s: &S) -> Answer { Ok(s.p(INPUT_PAGE)) }
+pub fn GetConsoleOutputCP<S: Sys>(s: &S) -> Answer { Ok(s.p(OUTPUT_PAGE)) }
+pub fn SetConsoleCP<S: Sys>(s: &S, page: u64) -> Answer { if !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); } s.set_p(INPUT_PAGE, page); Ok(1) }
+pub fn SetConsoleOutputCP<S: Sys>(s: &S, page: u64) -> Answer { if !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); } s.set_p(OUTPUT_PAGE, page); Ok(1) }
+/// The handlers are kept, but Control-C ends the program as without one until it can run on a thread of its own.
+pub fn SetConsoleCtrlHandler<S: Sys>(_s: &S, _handler: u64, _add: u64) -> Answer { Ok(1) }
+pub fn GetConsoleWindow<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn AllocConsole<S: Sys>(s: &S) -> Answer { fail(s, ERROR_DENIED) }
+pub fn FreeConsole<S: Sys>(_s: &S) -> Answer { Ok(1) }
+pub fn GetConsoleScreenBufferInfo<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    match console_of(s, h) {
+        Ok((o, path::CONSOLE_OUT)) => {
+            let (columns, rows) = s.window(peek(o + file::FD));
+            let p = s.span(to, 22, WRITE)?;
+            fill(p, 0, 22);
+            poke16(p, columns);
+            poke16(p + 2, rows);
+            poke16(p + 8, s.p(CONSOLE_COLOR));
+            poke16(p + 14, columns - 1);
+            poke16(p + 16, rows - 1);
+            poke16(p + 18, columns);
+            poke16(p + 20, rows);
+            Ok(1)
+        }
+        _ => refuse(s, INVALID_HANDLE),
+    }
+}
+/// The colors of text, which a terminal takes as ANSI sequences. Windows counts blue, green, red and bright.
+pub fn SetConsoleTextAttribute<S: Sys>(s: &S, h: u64, color: u64) -> Answer {
+    match console_of(s, h) {
+        Ok((o, path::CONSOLE_OUT)) => {
+            s.set_p(CONSOLE_COLOR, color & 0xFFFF);
+            let turned = |c: u64| -> u64 { ((c & 1) << 2) | (c & 2) | ((c >> 2) & 1) };
+            let mut b = Buffer::new(s);
+            b.byte(27);
+            if color & 0xFF == 7 { b.text(b"[0m"); } else {
+                b.text(b"[");
+                b.number((if color & 8 != 0 { 90 } else { 30 }) + turned(color), false);
+                if color & 0xF0 != 0 { b.text(b";"); b.number((if color & 0x80 != 0 { 100 } else { 40 }) + turned(color >> 4), false); } else { b.text(b";49"); }
+                b.text(b"m");
+            }
+            let _ = s.write(peek(o + file::FD), b.at, b.size, None);
+            Ok(1)
+        }
+        _ => refuse(s, INVALID_HANDLE),
+    }
+}
+pub fn SetConsoleCursorPosition<S: Sys>(s: &S, h: u64, place: u64) -> Answer {
+    match console_of(s, h) {
+        Ok((o, path::CONSOLE_OUT)) => {
+            let mut b = Buffer::new(s);
+            b.byte(27);
+            b.text(b"[");
+            b.number(((place >> 16) & 0x7FFF) + 1, false);
+            b.text(b";");
+            b.number((place & 0x7FFF) + 1, false);
+            b.text(b"H");
+            let _ = s.write(peek(o + file::FD), b.at, b.size, None);
+            Ok(1)
+        }
+        _ => refuse(s, INVALID_HANDLE),
+    }
+}
+fn title<S: Sys>(s: &S, w: Wide) -> Answer { if s.p(CONSOLE_TITLE) != 0 { crate::own::give_back(s.p(CONSOLE_TITLE)); } let k = keep_wide(w); s.set_p(CONSOLE_TITLE, k.at); s.set_p(CONSOLE_TITLE + 8, k.count); Ok(1) }
+fn own_title<S: Sys>(s: &S) -> Wide { if s.p(CONSOLE_TITLE) == 0 { crate::module::full_path(crate::module::nth(s, 0)) } else { Wide { at: s.p(CONSOLE_TITLE), count: s.p(CONSOLE_TITLE + 8) } } }
+pub fn SetConsoleTitleW<S: Sys>(s: &S, at: u64) -> Answer { let w = name_of(s, at, false)?; title(s, w) }
+pub fn SetConsoleTitleA<S: Sys>(s: &S, at: u64) -> Answer { let w = name_of(s, at, true)?; title(s, w) }
+pub fn GetConsoleTitleW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { let w = own_title(s); if room != 0 { let n = least(w.count, room - 1); s.give(to, w.at, 2 * n)?; s.w16(to + 2 * n, 0)?; } Ok(w.count) }
+pub fn FlushConsoleInputBuffer<S: Sys>(s: &S, h: u64) -> Answer { match console_of(s, h) { Ok((_, path::CONSOLE_IN)) => { if s.p(TYPED) != 0 { crate::own::give_back(s.p(TYPED)); s.set_p(TYPED, 0); } Ok(1) } _ => refuse(s, INVALID_HANDLE) } }

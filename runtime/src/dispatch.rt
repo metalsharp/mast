@@ -1,0 +1,100 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Where assembly and the API meet: what follows a function of the API, and calls that lead nowhere.
+
+use crate::effects::*;
+use crate::exception;
+use crate::host;
+use crate::mac::Mac;
+use crate::own::{Buffer, SCRATCH, keep};
+use crate::state::*;
+use crate::status::*;
+
+/// Ends a function of the API: its scratch space is free again, and a fault becomes an exception.
+pub fn finish(s: &Mac, mark: u64, r: Answer) -> u64 {
+    s.set_t(SCRATCH, mark);
+    match r {
+        Ok(v) => v,
+        Err(Fault::Raise(code)) => exception::raise(s, code, 0, &[]),
+        Err(Fault::Access(at, kind)) => {
+            // The program sees it as a fault in the stub. If it was the next page of the stack, the stub's
+            // `syscall` runs again: rax gets the number back that it had.
+            exception::access(s, at, kind);
+            s.set_t(RIP, s.t(RIP) - 2);
+            s.t(EXPORT)
+        }
+    }
+}
+
+pub fn stopped(t: u64, stop: u64) -> u64 {
+    let s = Mac { thread: t };
+    let mark = s.t(SCRATCH);
+    exception::stopped(&s, stop);
+    s.set_t(SCRATCH, mark);
+    0
+}
+
+/// The arguments on the guest's stack aren't there.
+pub fn no_stack(t: u64, at: u64) -> u64 {
+    let s = Mac { thread: t };
+    finish(&s, s.t(SCRATCH), Err(Fault::Access(at, 0)))
+}
+
+fn name(id: u64) -> u64 { peek(host::exports() + 32 * id + 16) }
+fn put_name(b: &mut Buffer<Mac>, id: u64) { let at = name(id); b.bytes(at, host::strlen(at)); }
+
+/// A function that the table has and Mast hasn't. It says so once and fails as its page says a failure looks.
+pub fn missing(t: u64, result: u64, error: u64) -> u64 {
+    let s = Mac { thread: t };
+    let mark = s.t(SCRATCH);
+    let id = s.t(EXPORT) & 0xFFFFFF;
+    if s.p(TOLD) == 0 { s.set_p(TOLD, keep(0x10000)); }
+    let told = s.p(TOLD) + (id & 0xFFFF);
+    if peek8(told) == 0 {
+        poke8(told, 1);
+        let mut b = Buffer::new(&s);
+        put_name(&mut b, id);
+        b.text(b" isn't there yet; the program gets a failure from it");
+        s.tell(b.at, b.size);
+    }
+    if !negative(error) { poke32(s.t(TEB) + 0x68, error); }
+    s.set_t(SCRATCH, mark);
+    result
+}
+
+/// A number that no service of Mast's has.
+pub fn unknown(t: u64) -> u64 {
+    let s = Mac { thread: t };
+    let mark = s.t(SCRATCH);
+    let number = s.t(EXPORT) & 0xFFFFFFFF;
+    if s.p(TOLD) == 0 { s.set_p(TOLD, keep(0x10000)); }
+    let told = s.p(TOLD) + 0x8000 + (number & 0x7FFF);
+    if peek8(told) == 0 {
+        poke8(told, 1);
+        let mut b = Buffer::new(&s);
+        b.text(b"there is no system service 0x");
+        b.hex(number, 8, false);
+        s.tell(b.at, b.size);
+    }
+    s.set_t(SCRATCH, mark);
+    INVALID_SYSTEM_SERVICE
+}
+
+/// With MAST_TRACE set, each call is told with its first four arguments.
+pub fn trace(t: u64) -> u64 {
+    let s = Mac { thread: t };
+    let mark = s.t(SCRATCH);
+    let number = s.t(EXPORT);
+    let mut b = Buffer::new(&s);
+    if number & 0x80000000 != 0 { put_name(&mut b, number & 0xFFFFFF); } else { b.text(b"service 0x"); b.hex(number, 3, false); }
+    for field in [0x50u64, RDX, R8, R9].iter() { b.text(b" "); b.hex(s.t(*field), 12, false); }
+    b.text(b" from ");
+    b.hex(match s.r64(s.t(RSP)) { Ok(v) => v, Err(_) => 0 }, 12, false);
+    s.tell(b.at, b.size);
+    s.set_t(SCRATCH, mark);
+    0
+}
+
+/// The interpreter is about to read the page of the clocks.
+pub fn clock_page(t: u64, _page: u64) -> u64 { crate::process::clocks(&Mac { thread: t }); 0 }

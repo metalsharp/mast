@@ -1,0 +1,313 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! PE images, from Microsoft's "PE Format" page. A file may say anything: every place and size that it gives is
+//! compared with the file or the image before it is used, and what doesn't fit is INVALID_IMAGE_FORMAT.
+
+use crate::effects::*;
+use crate::own::{Wide, fill, scratch};
+use crate::state::*;
+use crate::status::*;
+use crate::vm;
+
+pub const EXPORTS: u64 = 0;
+pub const IMPORTS: u64 = 1;
+pub const RESOURCES: u64 = 2;
+pub const UNWIND_TABLE: u64 = 3;
+pub const CERTIFICATES: u64 = 4;
+pub const RELOCATIONS: u64 = 5;
+pub const TLS: u64 = 9;
+
+/// What the headers of a file say.
+#[derive(Clone, Copy)]
+pub struct Headers {
+    pub at: u64, // of the NT headers in the file
+    pub machine: u64,
+    pub sections: u64,
+    pub section_table: u64,
+    pub library: bool,
+    pub stripped: bool,
+    pub entry: u64,
+    pub base: u64,
+    pub alignment: u64,
+    pub size: u64,
+    pub headers: u64,
+    pub subsystem: u64,
+    pub stack: u64,
+    pub stack_commit: u64,
+    pub heap: u64,
+    pub directories: u64,
+    pub managed: bool,
+}
+
+const LARGEST: u64 = 0x7FFF0000;
+
+/// Reads the headers of the `size` bytes at `b`, the start of a file of `whole` bytes.
+pub fn headers(b: u64, size: u64, whole: u64) -> Result<Headers, u64> {
+    if size < 64 || peek16(b) != 0x5A4D { return Err(INVALID_IMAGE_FORMAT); }
+    let at = peek32(b + 60);
+    if at > size || size - at < 24 || peek32(b + at) != 0x4550 { return Err(INVALID_IMAGE_FORMAT); }
+    let n = b + at;
+    let (machine, sections, optional, flags) = (peek16(n + 4), peek16(n + 6), peek16(n + 20), peek16(n + 22));
+    let o = n + 24;
+    if optional < 96 || size - at - 24 < optional { return Err(INVALID_IMAGE_FORMAT); }
+    let mut h = Headers {
+        at, machine, sections, section_table: at + 24 + optional, library: flags & 0x2000 != 0, stripped: flags & 1 != 0, entry: peek32(o + 16),
+        base: 0, alignment: peek32(o + 32), size: peek32(o + 56), headers: peek32(o + 60), subsystem: peek16(o + 68),
+        stack: 0, stack_commit: 0, heap: 0, directories: 0, managed: false,
+    };
+    let wide = peek16(o) == 0x20B;
+    if flags & 2 == 0 || (!wide && peek16(o) != 0x10B) { return Err(INVALID_IMAGE_FORMAT); }
+    let first = if wide { 112u64 } else { 96 };
+    if optional < first { return Err(INVALID_IMAGE_FORMAT); }
+    let count = least(peek32(o + first - 4), (optional - first) / 8);
+    h.directories = if count > 16 { 16 } else { count };
+    h.managed = h.directories > 14 && peek32(o + first + 14 * 8) != 0;
+    if wide {
+        h.base = peek(o + 24);
+        h.stack = peek(o + 72);
+        h.stack_commit = peek(o + 80);
+        h.heap = peek(o + 88);
+    } else { h.base = peek32(o + 28); }
+    let file_alignment = peek32(o + 36);
+    if h.alignment == 0 || h.alignment & (h.alignment - 1) != 0 || file_alignment == 0 || file_alignment & (file_alignment - 1) != 0
+        || file_alignment > h.alignment || h.size == 0 || h.size > LARGEST || h.headers == 0 || h.headers > h.size || h.headers > whole
+        || h.section_table + 40 * sections > h.headers || h.section_table + 40 * sections > size
+        || sections > 96 || (h.entry >= h.size && h.entry != 0) || h.base & 0xFFFF != 0 {
+        return Err(INVALID_IMAGE_FORMAT);
+    }
+    Ok(h)
+}
+
+/// How much of a file its headers can take. Windows reads no more than a page before it maps the image, but a
+/// section table may go past it.
+pub const START: u64 = 65536;
+
+pub fn read_headers<S: Sys>(s: &S, file: u64) -> Result<(Headers, u64), u64> {
+    let whole = s.stat_open(file).map_err(from_host)?.size;
+    let b = scratch(s, START);
+    let got = s.read(file, b, START, Some(0)).map_err(from_host)?;
+    Ok((headers(b, got, whole)?, b))
+}
+
+/// Puts an image into the guest's memory: where, and whether that is where it wanted to be.
+pub fn map<S: Sys>(s: &S, file: u64) -> Result<(u64, Headers), u64> {
+    let (h, b) = read_headers(s, file)?;
+    let whole = s.stat_open(file).map_err(from_host)?.size;
+    let Some(base) = vm::image(s, h.base, h.size, h.library) else { return Err(NO_MEMORY); };
+    match fill_image(s, file, &h, b, whole, base) {
+        Ok(()) => Ok((base, h)),
+        Err(e) => { vm::drop_image(s, base); Err(e) }
+    }
+}
+
+fn fill_image<S: Sys>(s: &S, file: u64, h: &Headers, b: u64, whole: u64, base: u64) -> Result<(), u64> {
+    // An image with sections smaller than a page is one block with all rights, at the places of the file.
+    let flat = h.alignment < 4096;
+    if !vm::image_pages(s, base, if flat { h.size } else { h.headers }, if flat { 0x40 } else { 0x02 }) { return Err(NO_MEMORY); }
+    load(s, file, base, h.headers, 0)?;
+    let mut last = round_up(h.headers, h.alignment);
+    let mut i = 0u64;
+    while i < h.sections {
+        let x = b + h.section_table + 40 * i;
+        let (mut size, at, raw, from, flags) = (peek32(x + 8), peek32(x + 12), peek32(x + 16), peek32(x + 20), peek32(x + 36));
+        if size == 0 { size = raw; }
+        // Each starts at its alignment, after the one before, and inside the image.
+        if at & (h.alignment - 1) != 0 || at < last || at > h.size || size > h.size - at { return Err(INVALID_IMAGE_FORMAT); }
+        last = round_up(at + size, h.alignment);
+        if size != 0 && !flat && !vm::image_pages(s, base + at, size, 0x04) { return Err(NO_MEMORY); }
+        let from = from & !0x1FF;
+        let count = least(raw, round_up(size, 4096));
+        if from != 0 && count != 0 {
+            if from > whole || count > whole - from { return Err(INVALID_IMAGE_FORMAT); }
+            if at + count > round_up(h.size, 4096) { return Err(INVALID_IMAGE_FORMAT); }
+            load(s, file, base + at, count, from)?;
+        }
+        i += 1;
+    }
+    if base != h.base { relocate(s, base, h)?; }
+    // The rights come last, since the relocations may be in pages that the program can't write.
+    let mut i = 0u64;
+    while i < h.sections && !flat {
+        let x = b + h.section_table + 40 * i;
+        let (size, at, raw, flags) = (peek32(x + 8), peek32(x + 12), peek32(x + 16), peek32(x + 36));
+        let size = if size == 0 { raw } else { size };
+        let (run, look, write) = (flags & 0x20000000 != 0, flags & 0x40000000 != 0, flags & 0x80000000 != 0);
+        let protect = if write { if run { 0x40 } else { 0x04 } } else if run { if look { 0x20 } else { 0x10 } } else if look { 0x02 } else { 0x01 };
+        if size != 0 && !vm::image_pages(s, base + at, size, protect) { return Err(NO_MEMORY); }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn load<S: Sys>(s: &S, file: u64, to: u64, size: u64, from: u64) -> Result<(), u64> {
+    match s.span(to, size, WRITE) { Ok(_) => {}, Err(_) => if from != 0 { return Err(INVALID_IMAGE_FORMAT); } }
+    match s.read(file, to, size, Some(from)) {
+        Ok(n) => if n == size { Ok(()) } else { Err(INVALID_IMAGE_FORMAT) },
+        Err(e) => Err(from_host(e)),
+    }
+}
+
+/// An image in memory, whose headers were checked when it was mapped. The program may have changed it since, so
+/// places in it are checked here too.
+#[derive(Clone, Copy)]
+pub struct Image { pub base: u64, pub size: u64 }
+
+impl Image {
+    /// Where `size` bytes at this offset are, if the program can read them.
+    pub fn at<S: Sys>(self, s: &S, offset: u64, size: u64) -> Result<u64, u64> {
+        if offset > self.size || size > self.size - offset { return Err(INVALID_IMAGE_FORMAT); }
+        match s.span(self.base + offset, size, READ) { Ok(at) => Ok(at), Err(_) => Err(INVALID_IMAGE_FORMAT) }
+    }
+    /// A data directory: its offset and size, or zeros.
+    pub fn directory<S: Sys>(self, s: &S, number: u64) -> (u64, u64) {
+        let Ok(dos) = self.at(s, 0, 64) else { return (0, 0); };
+        let nt = peek32(dos + 60);
+        let Ok(o) = self.at(s, nt, 264) else { return (0, 0); };
+        if peek16(o + 24) != 0x20B || peek32(o + 24 + 108) <= number { return (0, 0); }
+        (peek32(o + 24 + 112 + 8 * number), peek32(o + 24 + 116 + 8 * number))
+    }
+    pub fn field<S: Sys>(self, s: &S, offset: u64) -> Result<u64, u64> { Ok(peek32(self.at(s, offset, 4)?)) }
+    /// How long the text with a zero at this offset is.
+    pub fn text<S: Sys>(self, s: &S, offset: u64) -> Result<(u64, u64), u64> {
+        let mut n = 0u64;
+        while peek8(self.at(s, offset + n, 1)?) != 0 { n += 1; }
+        Ok((self.base + offset, n))
+    }
+}
+
+fn relocate<S: Sys>(s: &S, base: u64, h: &Headers) -> Result<(), u64> {
+    if h.stripped { return Err(CONFLICTING_ADDRESSES); }
+    let image = Image { base, size: h.size };
+    let (start, size) = image.directory(s, RELOCATIONS);
+    if start == 0 || size == 0 { return Ok(()); }
+    let by = base.wrapping_sub(h.base);
+    let mut at = start;
+    while at < start + size {
+        let b = image.at(s, at, 8)?;
+        let (page, length) = (peek32(b), peek32(b + 4));
+        if length < 8 || length & 1 != 0 || length > start + size - at { return Err(INVALID_IMAGE_FORMAT); }
+        image.at(s, at, length)?;
+        let mut i = 8u64;
+        while i < length {
+            let entry = peek16(b + i);
+            let place = page + (entry & 0xFFF);
+            match entry >> 12 {
+                0 => {}
+                10 => { let p = image.at(s, place, 8)?; poke(p, peek(p).wrapping_add(by)); }
+                3 => { let p = image.at(s, place, 4)?; poke32(p, peek32(p).wrapping_add(by)); }
+                _ => return Err(INVALID_IMAGE_FORMAT),
+            }
+            i += 2;
+        }
+        at += length;
+    }
+    Ok(())
+}
+
+/// What an export is: an address, or a name elsewhere.
+pub enum Export { At(u64), Forward(u64, u64) }
+
+fn function<S: Sys>(s: &S, image: Image, index: u64) -> Result<Export, u64> {
+    let (start, size) = image.directory(s, EXPORTS);
+    let d = image.at(s, start, 40)?;
+    if index >= peek32(d + 20) { return Err(ENTRYPOINT_NOT_FOUND); }
+    let place = image.field(s, peek32(d + 28) + 4 * index)?;
+    if place == 0 || place >= image.size { return Err(ENTRYPOINT_NOT_FOUND); }
+    if place >= start && place < start + size {
+        let (at, n) = image.text(s, place)?;
+        return Ok(Export::Forward(at, n));
+    }
+    Ok(Export::At(image.base + place))
+}
+
+pub fn by_ordinal<S: Sys>(s: &S, image: Image, ordinal: u64) -> Result<Export, u64> {
+    let (start, size) = image.directory(s, EXPORTS);
+    if start == 0 || size < 40 { return Err(ENTRYPOINT_NOT_FOUND); }
+    let first = peek32(image.at(s, start, 40)? + 16);
+    if ordinal < first { return Err(ENTRYPOINT_NOT_FOUND); }
+    function(s, image, ordinal - first)
+}
+
+/// Finds a name of `count` bytes. The names are in order, as the format says.
+pub fn by_name<S: Sys>(s: &S, image: Image, name: u64, count: u64) -> Result<Export, u64> {
+    let (start, size) = image.directory(s, EXPORTS);
+    if start == 0 || size < 40 { return Err(ENTRYPOINT_NOT_FOUND); }
+    let d = image.at(s, start, 40)?;
+    let (names, ordinals) = (peek32(d + 32), peek32(d + 36));
+    let (mut low, mut high) = (0u64, peek32(d + 24));
+    while low < high {
+        let middle = (low + high) / 2;
+        let (at, n) = image.text(s, image.field(s, names + 4 * middle)?)?;
+        let mut i = 0u64;
+        while i < n && i < count && peek8(at + i) == peek8(name + i) { i += 1; }
+        let (a, b) = (if i < n { peek8(at + i) } else { 0 }, if i < count { peek8(name + i) } else { 0 });
+        if a == b {
+            return function(s, image, peek16(image.at(s, ordinals + 2 * middle, 2)?));
+        }
+        if a < b { low = middle + 1; } else { high = middle; }
+    }
+    Err(ENTRYPOINT_NOT_FOUND)
+}
+
+/// Finds a resource by its three keys: a number, or a name if it is a Wide with units. Language 0 takes the one
+/// that fits best: English, then neutral, then the first. It gives the place of its IMAGE_RESOURCE_DATA_ENTRY.
+pub fn resource<S: Sys>(s: &S, image: Image, kind: (u64, Wide), name: (u64, Wide), language: u64) -> Result<u64, u64> {
+    let (start, size) = image.directory(s, RESOURCES);
+    if start == 0 || size < 16 { return Err(ERROR_RESOURCE_DATA_NOT_FOUND); }
+    let a = entry(s, image, start, start, kind, ERROR_RESOURCE_TYPE_NOT_FOUND)?;
+    if a >> 31 == 0 { return Err(ERROR_RESOURCE_TYPE_NOT_FOUND); }
+    let b = entry(s, image, start, start + (a & 0x7FFFFFFF), name, ERROR_RESOURCE_NAME_NOT_FOUND)?;
+    if b >> 31 == 0 { return Err(ERROR_RESOURCE_NAME_NOT_FOUND); }
+    let table = start + (b & 0x7FFFFFFF);
+    let nothing = Wide { at: 0, count: 0 };
+    let order: [u64; 4] = if language != 0 { [language, language, language, language] } else { [0x409, 0x09, 0, 0xFFFFFFFF] };
+    for wanted in order.iter() {
+        match entry(s, image, start, table, (*wanted, nothing), ERROR_RESOURCE_LANG_NOT_FOUND) {
+            Ok(c) => if c >> 31 == 0 { image.at(s, start + c, 16).map_err(|_| ERROR_RESOURCE_DATA_NOT_FOUND)?; return Ok(image.base + start + c); },
+            Err(_) => {}
+        }
+    }
+    Err(ERROR_RESOURCE_LANG_NOT_FOUND)
+}
+
+/// One level of the tree. The number 0xFFFFFFFF takes whatever is first.
+fn entry<S: Sys>(s: &S, image: Image, start: u64, table: u64, key: (u64, Wide), missing: u64) -> Result<u64, u64> {
+    let Ok(t) = image.at(s, table, 16) else { return Err(missing); };
+    let count = peek16(t + 12) + peek16(t + 14);
+    let Ok(e) = image.at(s, table + 16, 8 * count) else { return Err(missing); };
+    let (number, name) = key;
+    let mut i = 0u64;
+    while i < count {
+        let id = peek32(e + 8 * i);
+        let hit = if id >> 31 != 0 {
+            match image.at(s, start + (id & 0x7FFFFFFF), 2) {
+                Ok(n) => {
+                    let units = peek16(n);
+                    image.at(s, start + (id & 0x7FFFFFFF) + 2, 2 * units).is_ok() && name.count != 0 && crate::text::same(Wide { at: n + 2, count: units }, name)
+                }
+                Err(_) => false,
+            }
+        } else { name.count == 0 && id == number };
+        if hit || (number == 0xFFFFFFFF && name.count == 0) { return Ok(peek32(e + 8 * i + 4)); }
+        i += 1;
+    }
+    Err(missing)
+}
+
+/// The function table entry for an address in an image, if it has one: its place in memory.
+pub fn function_entry<S: Sys>(s: &S, image: Image, address: u64) -> Option<u64> {
+    let (start, size) = image.directory(s, UNWIND_TABLE);
+    if start == 0 { return None; }
+    let Ok(table) = image.at(s, start, size) else { return None; };
+    let offset = address - image.base;
+    let (mut low, mut high) = (0u64, size / 12);
+    while low < high {
+        let middle = (low + high) / 2;
+        let e = table + 12 * middle;
+        if offset < peek32(e) { high = middle; } else if offset >= peek32(e + 4) { low = middle + 1; } else { return Some(e); }
+    }
+    None
+}
+
+pub fn zero(at: u64, size: u64) { fill(at, 0, size); }

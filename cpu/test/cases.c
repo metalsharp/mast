@@ -64,6 +64,8 @@ int main(void) {
             char two[3] = {at[0], at[1], 0};
             *(uint8_t *)(GIVEN + i) = (uint8_t)strtoul(two, 0, 16);
         }
+        for (int i = 0; i < 3; i++) state[CPU_X87_CONTROL / 8 + i] = hex(&at);
+        for (int i = 0; i < 8; i++) wide(&at, &state[CPU_X87 / 8 + 2 * i]);
         state[CPU_FS / 8] = 0x40;
         state[CPU_GS / 8] = 0x20;
         state[CPU_PAGES / 8] = (uint64_t)pages;
@@ -71,13 +73,17 @@ int main(void) {
         state[CPU_FORMS / 8] = (uint64_t)x86_forms;
         uint64_t stop = x86_run(state, 1);
         static const char *names[] = {"?", "syscall", "done", "fault14", "fault6", "fault13", "fault0", "fault3", "fault1", "fault19",
-                                      "fault13", "int", "lacking"};
+                                      "fault13", "int", "lacking", "fault16"};
         printf("%s %016llx", names[stop], state[CPU_RIP / 8]);
         for (int i = 0; i < 16; i++) printf(" %016llx", state[i]);
         printf(" %016llx %08llx", state[CPU_FLAGS / 8], state[CPU_MXCSR / 8]);
         for (int i = 0; i < 16; i++) printf(" %016llx%016llx", state[CPU_VECTORS / 8 + 2 * i + 1], state[CPU_VECTORS / 8 + 2 * i]);
         putchar(' ');
         for (int i = 0; i < 192; i++) printf("%02x", *(uint8_t *)(GIVEN - 64 + i));
+        uint64_t x87 = state[CPU_X87_STATUS / 8];
+        if (x87 & ~state[CPU_X87_CONTROL / 8] & 0x3F) x87 |= 0x8080;
+        printf(" %04llx %04llx %02llx", state[CPU_X87_CONTROL / 8], x87, state[CPU_X87_TAGS / 8]);
+        for (int i = 0; i < 8; i++) printf(" %04llx%016llx", state[CPU_X87 / 8 + 2 * i + 1], state[CPU_X87 / 8 + 2 * i]);
         putchar('\n');
     }
 }
