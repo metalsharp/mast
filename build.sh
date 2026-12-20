@@ -33,6 +33,8 @@ cpu/test/run.sh 20 1
 step "the translator against the model, and against the interpreter"
 TRANSLATE=1 cpu/test/run.sh 20 1
 cpu/test/translator.sh 10000 1
+step "the translator's simulation theorem, and the words it covers"
+cpu/proof/check.sh
 step "conformance"
 tests/conformance/run.sh
 step "files and the registry under fake effects"
