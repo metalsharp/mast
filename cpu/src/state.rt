@@ -1,0 +1,146 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a processor of the guest holds. `state.h` has the same offsets for assembly and C.
+
+use core::operations::{load, store};
+
+/// Why an instruction stops the interpreter. The one that asks for a system call or a breakpoint is over,
+/// and any other has changed nothing but memory and what `at_fault` tells.
+pub type Stop = u64;
+
+pub const SYSCALL: u64 = 1;
+/// The number of instructions that the caller asked for has run.
+pub const ENOUGH: u64 = 2;
+/// A page refuses an access. FAULT_AT has its address, and FAULT_KIND 0 for a read, 1 for a write, 8 for code.
+pub const ACCESS: u64 = 3;
+pub const ILLEGAL: u64 = 4;
+pub const PRIVILEGED_CODE: u64 = 5;
+pub const DIVIDE: u64 = 6;
+pub const BREAKPOINT: u64 = 7;
+pub const SINGLE_STEP: u64 = 8;
+/// A floating-point exception that MXCSR doesn't mask.
+pub const FLOAT: u64 = 9;
+/// A general protection fault: an address that isn't canonical, or that has to be a multiple of 16.
+pub const PROTECTION: u64 = 10;
+/// `int n`. FAULT_AT has the number.
+pub const INTERRUPT: u64 = 11;
+/// An instruction of the model that this interpreter lacks. FAULT_AT has which group.
+pub const LACKING: u64 = 12;
+
+pub const REGISTERS: u64 = 0;
+pub const RIP: u64 = 0x80;
+pub const FLAGS: u64 = 0x88;
+pub const FS: u64 = 0x90;
+pub const GS: u64 = 0x98;
+pub const MXCSR: u64 = 0xA0;
+/// What the last operation of `host_float` raised, as bits of MXCSR.
+pub const RAISED: u64 = 0xA8;
+pub const FAULT_AT: u64 = 0xB0;
+pub const FAULT_KIND: u64 = 0xB8;
+/// The table of pages, see `memory`.
+pub const PAGES: u64 = 0xC0;
+/// The two tables that `tables.py` makes.
+pub const OPCODES: u64 = 0xC8;
+pub const FORMS: u64 = 0xD0;
+pub const VECTORS: u64 = 0x100;
+pub const X87_CONTROL: u64 = 0x200;
+pub const X87_STATUS: u64 = 0x208;
+/// A bit for each physical register that isn't empty.
+pub const X87_TAGS: u64 = 0x210;
+/// The eight physical registers of x87, each 16 bytes.
+pub const X87: u64 = 0x220;
+
+pub const RAX: u64 = 0;
+pub const RCX: u64 = 1;
+pub const RDX: u64 = 2;
+pub const RBX: u64 = 3;
+pub const RSP: u64 = 4;
+pub const RBP: u64 = 5;
+pub const RSI: u64 = 6;
+pub const RDI: u64 = 7;
+
+pub const CF: u64 = 1;
+pub const PF: u64 = 4;
+pub const AF: u64 = 0x10;
+pub const ZF: u64 = 0x40;
+pub const SF: u64 = 0x80;
+pub const TF: u64 = 0x100;
+pub const DF: u64 = 0x400;
+pub const OF: u64 = 0x800;
+/// The flags that arithmetic sets.
+pub const STATUS: u64 = 0x8D5;
+
+/// A processor: where its state is.
+#[derive(Clone, Copy)]
+pub struct Cpu { pub at: u64 }
+
+impl Cpu {
+    pub fn get(self, field: u64) -> u64 { unsafe { load(self.at.wrapping_add(field) as usize as *const u64) } }
+    pub fn set(self, field: u64, value: u64) {
+        unsafe { store(self.at.wrapping_add(field) as usize as *mut u64, value) }
+    }
+
+    pub fn reg(self, number: u64) -> u64 { self.get((number & 15) << 3) }
+    pub fn set_reg(self, number: u64, value: u64) { self.set((number & 15) << 3, value) }
+
+    pub fn flags(self) -> u64 { self.get(FLAGS) }
+    /// Sets the flags in `which` as they are in `value`.
+    pub fn set_flags(self, which: u64, value: u64) {
+        self.set(FLAGS, (self.flags() & !which) | (value & which));
+    }
+
+    pub fn vector(self, number: u64) -> u128 {
+        let at = VECTORS.wrapping_add((number & 15) << 4);
+        self.get(at) as u128 | ((self.get(at.wrapping_add(8)) as u128) << 64)
+    }
+    pub fn set_vector(self, number: u64, value: u128) {
+        let at = VECTORS.wrapping_add((number & 15) << 4);
+        self.set(at, value as u64);
+        self.set(at.wrapping_add(8), (value >> 64) as u64);
+    }
+
+    /// The low `1 << size` bytes of a register. Without `rex`, 4 to 7 are `ah` to `bh`.
+    pub fn part(self, number: u64, size: u64, rex: bool) -> u64 {
+        if size == 0 && !rex && number >= 4 && number < 8 {
+            return (self.reg(number & 3) >> 8) & 0xFF;
+        }
+        self.reg(number) & mask(size)
+    }
+    /// Writes 32 bits with zeros above them, and fewer with the rest kept.
+    pub fn set_part(self, number: u64, size: u64, rex: bool, value: u64) {
+        if size == 3 {
+            self.set_reg(number, value);
+        } else if size == 2 {
+            self.set_reg(number, value & 0xFFFFFFFF);
+        } else if size == 1 {
+            self.set_reg(number, (self.reg(number) & !0xFFFF) | (value & 0xFFFF));
+        } else if !rex && number >= 4 && number < 8 {
+            self.set_reg(number & 3, (self.reg(number & 3) & !0xFF00) | ((value & 0xFF) << 8));
+        } else {
+            self.set_reg(number, (self.reg(number) & !0xFF) | (value & 0xFF));
+        }
+    }
+
+    pub fn fault(self, at: u64, kind: u64) -> Stop {
+        self.set(FAULT_AT, at);
+        self.set(FAULT_KIND, kind);
+        ACCESS
+    }
+}
+
+/// The low `1 << size` bytes.
+pub fn mask(size: u64) -> u64 {
+    if size >= 3 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << ((8u64 << size) as u32)).wrapping_sub(1) }
+}
+
+pub fn bits(size: u64) -> u64 { 8u64 << (size as u32) }
+
+/// The top bit of `1 << size` bytes.
+pub fn top(size: u64) -> u64 { 1u64 << (bits(size).wrapping_sub(1) as u32) }
+
+/// The low `1 << size` bytes as a signed number.
+pub fn signed(value: u64, size: u64) -> u64 {
+    let x = value & mask(size);
+    if x & top(size) != 0 { x | !mask(size) } else { x }
+}

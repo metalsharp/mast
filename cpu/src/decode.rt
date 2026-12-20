@@ -1,0 +1,241 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The bytes of an instruction. Which operation they are comes from the tables of `tables.py`.
+
+use core::operations::load;
+use crate::memory::{EXECUTE, allowed, check, peek};
+use crate::ops::{INVALID, NOP};
+use crate::state::{Cpu, FORMS, FS, GS, ILLEGAL, OPCODES, PAGES, PROTECTION, RIP, Stop, signed};
+
+/// Where an operand is, as in `tables.py`.
+pub const NOWHERE: u64 = 0;
+pub const REG: u64 = 1;
+pub const RM: u64 = 2;
+pub const OPCODE: u64 = 3;
+pub const ACC: u64 = 4;
+pub const IMM: u64 = 5;
+pub const CL: u64 = 6;
+pub const ONE: u64 = 7;
+pub const ABSOLUTE: u64 = 8;
+
+#[derive(Clone, Copy)]
+pub struct Insn {
+    pub op: u64,
+    pub sub: u64,
+    pub x: u64,
+    pub size: u64,
+    pub a: u64,
+    pub b: u64,
+    /// The constant, with its sign extended.
+    pub imm: u64,
+    /// The numbers of the ModRM byte's registers, and the one in the opcode.
+    pub reg: u64,
+    pub rm: u64,
+    pub own: u64,
+    /// Whether `rm` is a register. Otherwise `address` is where it points.
+    pub direct: bool,
+    pub address: u64,
+    /// Whether `address` adds to `rsp`, which `pop` moves first.
+    pub stacked: bool,
+    pub next: u64,
+    pub rex: bool,
+    pub lock: bool,
+    /// 0, 2 for F3 and 3 for F2.
+    pub rep: u64,
+    pub narrow: bool,
+    /// What FS or GS adds to an address, or 0.
+    pub segment: u64,
+    pub opcode: u64,
+    pub modrm: u64,
+}
+
+/// The bytes from `rip` on, and how many of them may run.
+#[derive(Clone, Copy)]
+struct Bytes { low: u64, high: u64, there: u64, rip: u64 }
+
+impl Bytes {
+    fn fetch(cpu: Cpu, rip: u64) -> Result<Bytes, Stop> {
+        check(cpu, rip, 1, EXECUTE)?;
+        let left = 0x1000u64.wrapping_sub(rip & 0xFFF);
+        if left >= 16 || allowed(cpu.get(PAGES), rip.wrapping_add(left)) & (EXECUTE | 8) == EXECUTE {
+            return Ok(Bytes { low: peek(rip, 3), high: peek(rip.wrapping_add(8), 3), there: 16, rip: rip });
+        }
+        let mut low = 0u64;
+        let mut high = 0u64;
+        let mut i = 0u64;
+        while i < left {
+            let byte = peek(rip.wrapping_add(i), 0);
+            if i < 8 { low |= byte << ((i << 3) as u32); } else { high |= byte << (((i & 7) << 3) as u32); }
+            i = i.wrapping_add(1);
+        }
+        Ok(Bytes { low: low, high: high, there: left, rip: rip })
+    }
+
+    fn byte(self, i: u64) -> u64 {
+        let word = if i < 8 { self.low } else { self.high };
+        (word >> (((i & 7) << 3) as u32)) & 0xFF
+    }
+
+    /// Whether the first `count` bytes may run.
+    fn need(self, cpu: Cpu, count: u64) -> Result<(), Stop> {
+        if count > 15 {
+            return Err(PROTECTION);
+        }
+        if count > self.there {
+            return Err(cpu.fault(self.rip.wrapping_add(self.there), 8));
+        }
+        Ok(())
+    }
+
+    /// `1 << size` bytes from `i` on.
+    fn number(self, i: u64, size: u64) -> u64 {
+        let mut value = 0u64;
+        let mut k = 0u64;
+        let count = 1u64 << (size as u32);
+        while k < count {
+            value |= self.byte(i.wrapping_add(k)) << ((k << 3) as u32);
+            k = k.wrapping_add(1);
+        }
+        value
+    }
+}
+
+pub fn decode(cpu: Cpu) -> Result<Insn, Stop> {
+    let rip = cpu.get(RIP);
+    let bytes = Bytes::fetch(cpu, rip)?;
+    let mut i = 0u64;
+    let mut rex = 0u64;
+    let mut small = false;
+    let mut narrow = false;
+    let mut lock = false;
+    let mut rep = 0u64;
+    let mut segment = 0u64;
+    loop {
+        bytes.need(cpu, i.wrapping_add(1))?;
+        let byte = bytes.byte(i);
+        if byte & 0xF0 == 0x40 {
+            rex = byte;
+        } else {
+            match byte {
+                0x66 => { small = true; }
+                0x67 => { narrow = true; }
+                0xF0 => { lock = true; }
+                0xF2 => { rep = 3; }
+                0xF3 => { rep = 2; }
+                0x2E | 0x36 | 0x3E | 0x26 => {}
+                0x64 => { segment = FS; }
+                0x65 => { segment = GS; }
+                _ => break,
+            }
+            rex = 0;
+        }
+        i = i.wrapping_add(1);
+    }
+    let mut map = 0u64;
+    let mut opcode = bytes.byte(i);
+    if opcode == 0x0F {
+        i = i.wrapping_add(1);
+        bytes.need(cpu, i.wrapping_add(1))?;
+        opcode = bytes.byte(i);
+        map = 1;
+        if opcode == 0x38 || opcode == 0x3A {
+            map = if opcode == 0x38 { 2 } else { 3 };
+            i = i.wrapping_add(1);
+            bytes.need(cpu, i.wrapping_add(1))?;
+            opcode = bytes.byte(i);
+        }
+    }
+    i = i.wrapping_add(1);
+    let modrm = if i < bytes.there && i < 16 { bytes.byte(i) } else { 0 };
+    let prefix = if rep == 0 { small as u64 } else if small { rep.wrapping_add(2) } else { rep };
+    let row = (((map << 8) | opcode) << 6) | (prefix << 3) | ((modrm >> 3) & 7);
+    let index = (row << 2) | (((modrm >> 6 == 3) as u64) << 1) | ((rex >> 3) & 1);
+    let number = unsafe { load(cpu.get(OPCODES).wrapping_add(index << 1) as usize as *const u16) } as u64;
+    let form = unsafe { load(cpu.get(FORMS).wrapping_add(number << 3) as usize as *const u64) };
+    let mut op = form & 0xFF;
+    if op == INVALID || (lock && (form >> 40) & 1 == 0) {
+        return Err(ILLEGAL);
+    }
+    if map == 0 && opcode == 0x90 && rex & 1 == 0 {
+        op = NOP;
+    }
+    let mut insn = Insn {
+        op: op, sub: (form >> 8) & 0xFF, x: (form >> 16) & 0xFF, size: (form >> 24) & 0xF,
+        a: (form >> 28) & 0xF, b: (form >> 32) & 0xF, imm: 0, reg: 0, rm: 0,
+        own: (opcode & 7) | ((rex & 1) << 3), direct: false, address: 0, stacked: false, next: 0, rex: rex != 0, lock: lock,
+        rep: rep, narrow: narrow, segment: if segment == 0 { 0 } else { cpu.get(segment) }, opcode: opcode,
+        modrm: modrm,
+    };
+    let mut relative = false;
+    if (form >> 39) & 1 != 0 {
+        i = i.wrapping_add(1);
+        bytes.need(cpu, i)?;
+        insn.reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+        insn.rm = (modrm & 7) | ((rex & 1) << 3);
+        let mode = modrm >> 6;
+        insn.direct = mode == 3;
+        if mode != 3 {
+            let mut base = modrm & 7;
+            let mut sum = 0u64;
+            if base == 4 {
+                i = i.wrapping_add(1);
+                bytes.need(cpu, i)?;
+                let sib = bytes.byte(i.wrapping_sub(1));
+                let index = ((sib >> 3) & 7) | ((rex & 2) << 2);
+                if index != 4 {
+                    sum = cpu.reg(index) << ((sib >> 6) as u32);
+                }
+                base = sib & 7;
+                insn.stacked = base == 4 && rex & 1 == 0;
+            } else if base == 5 && mode == 0 {
+                relative = true;
+            }
+            let far = mode == 2 || (mode == 0 && base == 5);
+            if mode != 0 || base != 5 {
+                sum = sum.wrapping_add(cpu.reg(base | ((rex & 1) << 3)));
+            }
+            if far {
+                bytes.need(cpu, i.wrapping_add(4))?;
+                sum = sum.wrapping_add(signed(bytes.number(i, 2), 2));
+                i = i.wrapping_add(4);
+            } else if mode == 1 {
+                bytes.need(cpu, i.wrapping_add(1))?;
+                sum = sum.wrapping_add(signed(bytes.byte(i), 0));
+                i = i.wrapping_add(1);
+            }
+            insn.address = sum;
+        }
+    }
+    let mut kind = (form >> 36) & 7;
+    if narrow && kind == 4 && (insn.a == ABSOLUTE || insn.b == ABSOLUTE) {
+        // With an address of 32 bits, a constant that is one has four bytes.
+        bytes.need(cpu, i.wrapping_add(4))?;
+        insn.imm = bytes.number(i, 2);
+        i = i.wrapping_add(4);
+        kind = 0;
+    }
+    if kind == 5 {
+        // Two bytes and one, of `enter`.
+        bytes.need(cpu, i.wrapping_add(3))?;
+        insn.imm = bytes.number(i, 1) | (bytes.byte(i.wrapping_add(2)) << 16);
+        i = i.wrapping_add(3);
+    } else if kind != 0 {
+        let size = kind.wrapping_sub(1);
+        let end = i.wrapping_add(1u64 << (size as u32));
+        bytes.need(cpu, end)?;
+        insn.imm = signed(bytes.number(i, size), size);
+        i = end;
+    }
+    insn.next = rip.wrapping_add(i);
+    if relative {
+        insn.address = insn.address.wrapping_add(insn.next);
+    }
+    if narrow {
+        insn.address &= 0xFFFFFFFF;
+    }
+    if insn.op != crate::ops::LEA {
+        insn.address = insn.address.wrapping_add(insn.segment);
+    }
+    Ok(insn)
+}

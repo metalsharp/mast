@@ -1,0 +1,130 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The guest's memory. Its addresses are the host's own, and a table says what each page allows, so that a
+//! refused access is found before it is made. No signal of the host is involved.
+//!
+//! The table's first level has a pointer for each 4 GB below 2^47, or zero. The second has a byte for each page.
+
+use core::operations::{compare_exchange, load, load_unaligned, store, store_unaligned};
+use crate::state::{Cpu, PAGES, PROTECTION, Stop};
+
+pub const READ: u64 = 1;
+pub const WRITE: u64 = 2;
+pub const EXECUTE: u64 = 4;
+/// The first access takes this off, and is told of it.
+pub const GUARD: u64 = 8;
+/// `KUSER_SHARED_DATA`, whose clocks are worked out when they are read.
+pub const CLOCKS: u64 = 16;
+
+/// Whether bits 47 to 63 are the same.
+pub fn canonical(address: u64) -> bool { address.wrapping_add(0x800000000000) >> 48 == 0 }
+
+fn pointer(at: u64) -> *mut u8 { at as usize as *mut u8 }
+
+/// What the page of an address allows.
+pub fn allowed(pages: u64, address: u64) -> u64 {
+    if address >> 47 != 0 {
+        return 0;
+    }
+    let part = unsafe { load(pointer(pages.wrapping_add((address >> 32) << 3)) as *const u64) };
+    if part == 0 {
+        return 0;
+    }
+    unsafe { load(pointer(part.wrapping_add((address >> 12) & 0xFFFFF)) as *const u8) as u64 }
+}
+
+/// Whether `size` bytes allow what `need` says. The fault is at the first byte that doesn't.
+pub fn check(cpu: Cpu, address: u64, size: u64, need: u64) -> Result<u64, Stop> {
+    let last = address.wrapping_add(size).wrapping_sub(1);
+    if address >> 47 != 0 || last >> 47 != 0 {
+        // The upper half is the kernel's, and what is in neither half is no address.
+        return Err(if canonical(address) && canonical(last) {
+            cpu.fault(address, if need & EXECUTE != 0 { 8 } else if need & WRITE != 0 { 1 } else { 0 })
+        } else { PROTECTION });
+    }
+    let pages = cpu.get(PAGES);
+    let mut at = address;
+    let mut found = 0u64;
+    loop {
+        let may = allowed(pages, at);
+        if may & need != need || may & GUARD != 0 {
+            return Err(cpu.fault(at, if need & EXECUTE != 0 { 8 } else if need & WRITE != 0 { 1 } else { 0 }));
+        }
+        found |= may;
+        let next = (at | 0xFFF).wrapping_add(1);
+        if next > last {
+            return Ok(found);
+        }
+        at = next;
+    }
+}
+
+/// `1 << size` bytes of the host's, at any address.
+pub fn peek(address: u64, size: u64) -> u64 {
+    let at = pointer(address);
+    unsafe {
+        if size == 3 { load_unaligned(at as *const u64) }
+        else if size == 2 { load_unaligned(at as *const u32) as u64 }
+        else if size == 1 { load_unaligned(at as *const u16) as u64 }
+        else { load(at as *const u8) as u64 }
+    }
+}
+
+pub fn poke(address: u64, size: u64, value: u64) {
+    let at = pointer(address);
+    unsafe {
+        if size == 3 { store_unaligned(at as *mut u64, value) }
+        else if size == 2 { store_unaligned(at as *mut u32, value as u32) }
+        else if size == 1 { store_unaligned(at as *mut u16, value as u16) }
+        else { store(at, value as u8) }
+    }
+}
+
+pub fn read(cpu: Cpu, address: u64, size: u64) -> Result<u64, Stop> {
+    let found = check(cpu, address, 1u64 << (size as u32), READ)?;
+    if found & CLOCKS != 0 {
+        crate::host::clock_page(address & !0xFFF);
+    }
+    Ok(peek(address, size))
+}
+
+pub fn write(cpu: Cpu, address: u64, size: u64, value: u64) -> Result<(), Stop> {
+    check(cpu, address, 1u64 << (size as u32), WRITE)?;
+    poke(address, size, value);
+    Ok(())
+}
+
+pub fn read_wide(cpu: Cpu, address: u64, aligned: bool) -> Result<u128, Stop> {
+    if aligned && address & 15 != 0 {
+        return Err(PROTECTION);
+    }
+    check(cpu, address, 16, READ)?;
+    Ok(peek(address, 3) as u128 | ((peek(address.wrapping_add(8), 3) as u128) << 64))
+}
+
+pub fn write_wide(cpu: Cpu, address: u64, aligned: bool, value: u128) -> Result<(), Stop> {
+    if aligned && address & 15 != 0 {
+        return Err(PROTECTION);
+    }
+    check(cpu, address, 16, WRITE)?;
+    poke(address, 3, value as u64);
+    poke(address.wrapping_add(8), 3, (value >> 64) as u64);
+    Ok(())
+}
+
+/// Writes `new` if `old` is still there. An address that isn't a multiple of the size gets no more than a
+/// plain write, where the processor would lock the bus.
+pub fn exchange(address: u64, size: u64, old: u64, new: u64) -> bool {
+    if address & (1u64 << (size as u32)).wrapping_sub(1) != 0 {
+        poke(address, size, new);
+        return true;
+    }
+    let at = pointer(address);
+    unsafe {
+        if size == 3 { compare_exchange(at as *mut u64, old, new) == old }
+        else if size == 2 { compare_exchange(at as *mut u32, old as u32, new as u32) == old as u32 }
+        else if size == 1 { compare_exchange(at as *mut u16, old as u16, new as u16) == old as u16 }
+        else { compare_exchange(at, old as u8, new as u8) == old as u8 }
+    }
+}

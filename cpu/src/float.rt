@@ -1,0 +1,224 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Floating-point numbers as bits, under MXCSR. The host's processor does the arithmetic in x86's rounding mode.
+//! What differs between the two is worked out here: NaNs, denormals that count as zero, results that are
+//! flushed to zero, and which exceptions hide which. It follows `X86/Arith/Ieee.lean` of Rattle's x86 model.
+
+use crate::host;
+use crate::state::{Cpu, FLOAT, MXCSR, RAISED, Stop};
+
+pub const ADD: u64 = 0;
+pub const SUBTRACT: u64 = 1;
+pub const MULTIPLY: u64 = 2;
+pub const DIVIDE: u64 = 3;
+pub const ROOT: u64 = 4;
+/// To the other size.
+pub const CONVERT: u64 = 5;
+/// From a signed number of 64 bits.
+pub const FROM_INTEGER: u64 = 6;
+/// To a whole number, as a float.
+pub const WHOLE: u64 = 7;
+/// To a signed number of 64 or 32 bits, by `mode`.
+pub const TO_64: u64 = 8;
+pub const TO_32: u64 = 9;
+
+pub const INVALID: u64 = 1;
+pub const DENORMAL: u64 = 2;
+pub const ZERO_DIVIDE: u64 = 4;
+pub const OVERFLOW: u64 = 8;
+pub const UNDERFLOW: u64 = 16;
+pub const INEXACT: u64 = 32;
+const EARLY: u64 = 7;
+const DENORMALS_ARE_ZERO: u64 = 0x40;
+const FLUSH_TO_ZERO: u64 = 0x8000;
+pub const TOWARD_ZERO: u64 = 3;
+
+/// What lanes of an instruction compute under, and what they raise.
+#[derive(Clone, Copy)]
+pub struct Unit { pub cpu: Cpu, pub control: u64, pub raised: u64 }
+
+pub fn sign(double: bool) -> u64 { if double { 0x8000000000000000 } else { 0x80000000 } }
+pub fn infinity(double: bool) -> u64 { if double { 0x7FF0000000000000 } else { 0x7F800000 } }
+fn quiet_bit(double: bool) -> u64 { if double { 0x0008000000000000 } else { 0x00400000 } }
+pub fn missing(double: bool) -> u64 { sign(double) | infinity(double) | quiet_bit(double) }
+
+fn magnitude(x: u64, double: bool) -> u64 { x & sign(double).wrapping_sub(1) }
+pub fn is_nan(x: u64, double: bool) -> bool { magnitude(x, double) > infinity(double) }
+fn is_signaling(x: u64, double: bool) -> bool { is_nan(x, double) && x & quiet_bit(double) == 0 }
+fn is_denormal(x: u64, double: bool) -> bool {
+    let size = magnitude(x, double);
+    size != 0 && size < quiet_bit(double) << 1
+}
+
+impl Unit {
+    pub fn new(cpu: Cpu) -> Unit { Unit { cpu: cpu, control: cpu.get(MXCSR), raised: 0 } }
+
+    pub fn mode(&self) -> u64 { (self.control >> 13) & 3 }
+
+    /// The number that an operand counts as.
+    pub fn read(&self, x: u64, double: bool) -> u64 {
+        if self.control & DENORMALS_ARE_ZERO != 0 && is_denormal(x, double) { x & sign(double) } else { x }
+    }
+
+    /// The first NaN, made quiet, if there is one.
+    fn nan(&mut self, a: u64, b: u64, double: bool) -> Option<u64> {
+        if !is_nan(a, double) && !is_nan(b, double) { return None; }
+        if is_signaling(a, double) || is_signaling(b, double) { self.raised |= INVALID; }
+        Some(if is_nan(a, double) { a } else { b } | quiet_bit(double))
+    }
+
+    /// One operation of two numbers. For one with a single operand, `b` is the same.
+    pub fn compute(&mut self, what: u64, a: u64, b: u64, double: bool) -> u64 {
+        if let Some(nan) = self.nan(a, b, double) { return nan; }
+        let (x, y) = (self.read(a, double), self.read(b, double));
+        let result = host::float((what << 1) | double as u64, x, y, self.mode(), self.cpu.at);
+        if self.cpu.get(RAISED) & OVERFLOW != 0 && self.control & (OVERFLOW << 7) == 0 {
+            self.exact_overflow(what, x, y, double);
+        }
+        if self.control & (UNDERFLOW << 7) == 0 && (what == MULTIPLY || what == DIVIDE)
+            && magnitude(result, double) <= quiet_bit(double) << 1 && self.cpu.get(RAISED) & INEXACT != 0 {
+            // The same for an underflow, with a greater exponent.
+            let flags = self.cpu.get(RAISED);
+            let much = if double { 0x5FE0000000000000 } else { 0x5F800000 };
+            let (small, other) = if what == MULTIPLY && magnitude(y, double) < magnitude(x, double) { (y, x) } else { (x, y) };
+            let larger = host::float((MULTIPLY << 1) | double as u64, small, much, 0, self.cpu.at);
+            host::float((what << 1) | double as u64, larger, other, self.mode(), self.cpu.at);
+            self.cpu.set(RAISED, (flags & !INEXACT) | (self.cpu.get(RAISED) & INEXACT));
+        }
+        self.finish(result, if is_denormal(x, double) || is_denormal(y, double) { DENORMAL } else { 0 }, double)
+    }
+
+    /// Where an overflow isn't masked, the result is only inexact if it would be with a wider exponent. The host
+    /// always says it is. The same on operands with smaller exponents tells.
+    fn exact_overflow(&self, what: u64, x: u64, y: u64, double: bool) {
+        let unit = quiet_bit(double) << 1;
+        let less = |v: u64, by: u64| if magnitude(v, double) > by.wrapping_mul(unit) { v.wrapping_sub(by.wrapping_mul(unit)) } else { v };
+        let far = if double { 512 } else { 64 };
+        let (p, q) = match what {
+            ADD | SUBTRACT => (less(x, 2), less(y, 2)),
+            MULTIPLY => if magnitude(x, double) > magnitude(y, double) { (less(x, far), y) } else { (x, less(y, far)) },
+            _ => (less(x, far), y),
+        };
+        host::float((what << 1) | double as u64, p, q, self.mode(), self.cpu.at);
+        self.cpu.set(RAISED, OVERFLOW | (self.cpu.get(RAISED) & INEXACT));
+    }
+
+    /// The result of rounding, with the exceptions of its operands.
+    fn finish(&mut self, result: u64, operands: u64, double: bool) -> u64 {
+        let raised = self.cpu.get(RAISED);
+        if raised & INVALID != 0 {
+            self.raised |= INVALID;
+            return missing(double);
+        }
+        if raised & ZERO_DIVIDE != 0 {
+            self.raised |= ZERO_DIVIDE;
+            return result;
+        }
+        let mut found = operands | (raised & (OVERFLOW | INEXACT));
+        let mut value = result;
+        let smallest = quiet_bit(double) << 1;
+        let size = magnitude(result, double);
+        // The host tells of a result that was tiny before it became the smallest normal number.
+        let tiny = (size != 0 && size < smallest) || (size == 0 && raised & (INEXACT | UNDERFLOW) != 0)
+            || (size == smallest && raised & UNDERFLOW != 0);
+        if tiny {
+            if self.control & (UNDERFLOW << 7) == 0 {
+                // It is told of even if it is exact.
+                found |= UNDERFLOW;
+            } else if self.control & FLUSH_TO_ZERO != 0 {
+                found |= UNDERFLOW | INEXACT;
+                value = result & sign(double);
+            } else if raised & INEXACT != 0 {
+                found |= UNDERFLOW;
+            }
+        }
+        self.raised |= found;
+        value
+    }
+
+    /// To the other size.
+    pub fn convert(&mut self, a: u64, double: bool) -> u64 {
+        if is_nan(a, double) {
+            if is_signaling(a, double) { self.raised |= INVALID; }
+            return if double { ((a >> 32) & 0x80000000) | 0x7FC00000 | ((a >> 29) & 0x3FFFFF) }
+                else { ((a & 0x80000000) << 32) | 0x7FF8000000000000 | ((a & 0x3FFFFF) << 29) };
+        }
+        let x = self.read(a, double);
+        let result = host::float((CONVERT << 1) | double as u64, x, 0, self.mode(), self.cpu.at);
+        if self.cpu.get(RAISED) & OVERFLOW != 0 && self.control & (OVERFLOW << 7) == 0 {
+            self.cpu.set(RAISED, OVERFLOW | if x & 0x1FFFFFFF != 0 { INEXACT } else { 0 });
+        } else if self.control & (UNDERFLOW << 7) == 0 && double && magnitude(result, false) <= 0x800000 && x & 0x1FFFFFFF == 0 {
+            self.cpu.set(RAISED, self.cpu.get(RAISED) & !INEXACT);
+        }
+        self.finish(result, if is_denormal(x, double) { DENORMAL } else { 0 }, !double)
+    }
+
+    pub fn from_integer(&mut self, a: u64, double: bool) -> u64 {
+        let result = host::float((FROM_INTEGER << 1) | double as u64, a, 0, self.mode(), self.cpu.at);
+        self.finish(result, 0, double)
+    }
+
+    /// To a signed number of `1 << size` bytes. One that doesn't fit becomes the least.
+    pub fn to_integer(&mut self, a: u64, double: bool, size: u64, mode: u64) -> u64 {
+        let what = if size == 3 { TO_64 } else { TO_32 };
+        let x = self.read(a, double);
+        let result = host::float((what << 1) | double as u64, x, 0, mode, self.cpu.at);
+        let raised = self.cpu.get(RAISED);
+        if raised & INVALID != 0 {
+            self.raised |= INVALID;
+            return if size == 3 { 0x8000000000000000 } else { 0x80000000 };
+        }
+        self.raised |= raised & INEXACT;
+        result
+    }
+
+    /// To a whole number, as `roundps` does under its constant.
+    pub fn whole(&mut self, a: u64, double: bool, how: u64) -> u64 {
+        if let Some(nan) = self.nan(a, a, double) { return nan; }
+        let mode = if how & 4 != 0 { self.mode() } else { how & 3 };
+        let result = host::float((WHOLE << 1) | double as u64, self.read(a, double), 0, mode, self.cpu.at);
+        if how & 8 == 0 { self.raised |= self.cpu.get(RAISED) & INEXACT; }
+        result
+    }
+
+    /// 0 for less, 1 for equal, 2 for greater and 3 if one is a NaN. `strict` takes a quiet NaN for invalid too.
+    pub fn compare(&mut self, a: u64, b: u64, double: bool, strict: bool) -> u64 {
+        if is_nan(a, double) || is_nan(b, double) {
+            if strict || is_signaling(a, double) || is_signaling(b, double) { self.raised |= INVALID; }
+            return 3;
+        }
+        let (x, y) = (self.read(a, double), self.read(b, double));
+        if is_denormal(x, double) || is_denormal(y, double) { self.raised |= DENORMAL; }
+        // As numbers in order: the negative ones count down from the sign bit.
+        let key = |v: u64| if v & sign(double) != 0 { sign(double).wrapping_sub(magnitude(v, double)) } else { sign(double).wrapping_add(v) };
+        let (p, q) = (key(x), key(y));
+        if p < q { 0 } else if p == q { 1 } else { 2 }
+    }
+
+    /// `minps` and `maxps`: the second number unless the first is strictly beyond it.
+    pub fn pick(&mut self, a: u64, b: u64, double: bool, wanted: u64) -> u64 {
+        let chosen = if self.compare(a, b, double, true) == wanted { a } else { b };
+        self.read(chosen, double)
+    }
+
+    /// Records the exceptions, and stops for one that isn't masked. Those of the operands then hide the others.
+    pub fn settle(&self) -> Result<(), Stop> {
+        let masked = (self.control >> 7) & 0x3F;
+        let early = self.raised & EARLY;
+        let recorded = if early & !masked != 0 { early } else { self.raised };
+        self.cpu.set(MXCSR, self.control | recorded);
+        if recorded & !masked != 0 { Err(FLOAT) } else { Ok(()) }
+    }
+}
+
+/// `1 / x` and the same of the root, to 12 bits. The processors' own tables aren't documented, only their bound
+/// on the error.
+pub fn estimate(cpu: Cpu, root: bool, x: u64) -> u64 {
+    let mut unit = Unit { cpu: cpu, control: 0x9FC0, raised: 0 };
+    let below = if root { unit.compute(ROOT, x, x, false) } else { unit.read(x, false) };
+    let exact = unit.compute(DIVIDE, 0x3F800000, below, false);
+    if is_nan(exact, false) || magnitude(exact, false) == infinity(false) { return exact; }
+    let rounded = exact.wrapping_add(0x400) & 0xFFFFF800;
+    if magnitude(rounded, false) == infinity(false) { exact } else { rounded }
+}

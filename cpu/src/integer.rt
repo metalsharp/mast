@@ -1,0 +1,727 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The general instructions. Each follows its definition in Rattle's x86 model, `X86/Insn/General`.
+//! Where the model leaves a flag open, this keeps it or clears it.
+
+use crate::decode::{ABSOLUTE, ACC, CL, IMM, Insn, ONE, OPCODE, REG, RM};
+use crate::memory::{READ, WRITE, canonical, check, exchange, peek, poke, read, write};
+use crate::ops;
+use crate::state::*;
+
+/// The operand `kind`, of `1 << size` bytes.
+pub fn value(cpu: Cpu, insn: &Insn, kind: u64, size: u64) -> Result<u64, Stop> {
+    if kind == REG { return Ok(cpu.part(insn.reg, size, insn.rex)); }
+    if kind == RM {
+        if insn.direct { return Ok(cpu.part(insn.rm, size, insn.rex)); }
+        return read(cpu, insn.address, size);
+    }
+    if kind == IMM { return Ok(insn.imm & mask(size)); }
+    if kind == OPCODE { return Ok(cpu.part(insn.own, size, insn.rex)); }
+    if kind == ACC { return Ok(cpu.part(RAX, size, true)); }
+    if kind == CL { return Ok(cpu.reg(RCX) & 0xFF); }
+    if kind == ONE { return Ok(1); }
+    read(cpu, insn.imm.wrapping_add(insn.segment), size)
+}
+
+pub fn assign(cpu: Cpu, insn: &Insn, kind: u64, size: u64, new: u64) -> Result<(), Stop> {
+    if kind == REG { cpu.set_part(insn.reg, size, insn.rex, new); }
+    else if kind == RM {
+        if !insn.direct { return write(cpu, insn.address, size, new); }
+        cpu.set_part(insn.rm, size, insn.rex, new);
+    }
+    else if kind == OPCODE { cpu.set_part(insn.own, size, insn.rex, new); }
+    else if kind == ACC { cpu.set_part(RAX, size, true, new); }
+    else { return write(cpu, insn.imm.wrapping_add(insn.segment), size, new); }
+    Ok(())
+}
+
+/// The old value of an operand that the instruction changes. Memory has to allow both.
+fn before(cpu: Cpu, insn: &Insn, kind: u64, size: u64) -> Result<u64, Stop> {
+    if kind == RM && !insn.direct {
+        check(cpu, insn.address, 1u64 << (size as u32), READ | WRITE)?;
+        return Ok(peek(insn.address, size));
+    }
+    value(cpu, insn, kind, size)
+}
+
+/// Puts `new` in place of `old`. If another thread was faster, this gives false and has done nothing.
+fn after(cpu: Cpu, insn: &Insn, kind: u64, size: u64, old: u64, new: u64) -> Result<bool, Stop> {
+    if kind == RM && !insn.direct {
+        if insn.lock || insn.op == ops::XCHG {
+            return Ok(exchange(insn.address, size, old, new & mask(size)));
+        }
+        poke(insn.address, size, new);
+        return Ok(true);
+    }
+    assign(cpu, insn, kind, size, new)?;
+    Ok(true)
+}
+
+/// ZF, SF and PF for a result.
+fn result_flags(x: u64, size: u64) -> u64 {
+    let x = x & mask(size);
+    let mut flags = 0u64;
+    if x == 0 { flags |= ZF; }
+    if x & top(size) != 0 { flags |= SF; }
+    if (x & 0xFF).count_ones() & 1 == 0 { flags |= PF; }
+    flags
+}
+
+fn add_flags(a: u64, b: u64, x: u64, size: u64) -> u64 {
+    let mut flags = result_flags(x, size) | ((a ^ b ^ x) & AF);
+    if ((a & b) | ((a | b) & !x)) & top(size) != 0 { flags |= CF; }
+    if (a ^ x) & (b ^ x) & top(size) != 0 { flags |= OF; }
+    flags
+}
+
+fn subtract_flags(a: u64, b: u64, x: u64, size: u64) -> u64 {
+    let mut flags = result_flags(x, size) | ((a ^ b ^ x) & AF);
+    if ((!a & b) | ((!a | b) & x)) & top(size) != 0 { flags |= CF; }
+    if (a ^ b) & (a ^ x) & top(size) != 0 { flags |= OF; }
+    flags
+}
+
+pub fn holds(flags: u64, condition: u64) -> bool {
+    let sign = (flags & SF != 0) != (flags & OF != 0);
+    let found = match condition >> 1 {
+        0 => flags & OF != 0,
+        1 => flags & CF != 0,
+        2 => flags & ZF != 0,
+        3 => flags & (CF | ZF) != 0,
+        4 => flags & SF != 0,
+        5 => flags & PF != 0,
+        6 => sign,
+        _ => sign || flags & ZF != 0,
+    };
+    found != (condition & 1 != 0)
+}
+
+fn alu(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let carry = cpu.flags() & CF;
+    let b = value(cpu, insn, insn.b, size)?;
+    if insn.sub == 7 {
+        let a = value(cpu, insn, insn.a, size)?;
+        cpu.set_flags(STATUS, subtract_flags(a, b, a.wrapping_sub(b), size));
+        return Ok(());
+    }
+    loop {
+        let a = before(cpu, insn, insn.a, size)?;
+        let x = match insn.sub {
+            0 => a.wrapping_add(b),
+            1 => a | b,
+            2 => a.wrapping_add(b).wrapping_add(carry),
+            3 => a.wrapping_sub(b).wrapping_sub(carry),
+            4 => a & b,
+            5 => a.wrapping_sub(b),
+            _ => a ^ b,
+        };
+        if after(cpu, insn, insn.a, size, a, x)? {
+            let flags = match insn.sub {
+                0 | 2 => add_flags(a, b, x, size),
+                3 | 5 => subtract_flags(a, b, x, size),
+                _ => result_flags(x, size),
+            };
+            cpu.set_flags(STATUS, flags);
+            return Ok(());
+        }
+    }
+}
+
+fn unary(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    loop {
+        let a = before(cpu, insn, insn.a, size)?;
+        let x = match insn.sub {
+            0 => a.wrapping_add(1),
+            1 => a.wrapping_sub(1),
+            2 => 0u64.wrapping_sub(a),
+            _ => !a,
+        };
+        if after(cpu, insn, insn.a, size, a, x)? {
+            match insn.sub {
+                0 => cpu.set_flags(STATUS & !CF, add_flags(a, 1, x, size)),
+                1 => cpu.set_flags(STATUS & !CF, subtract_flags(a, 1, x, size)),
+                2 => cpu.set_flags(STATUS, subtract_flags(0, a, x, size)),
+                _ => {}
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn negative(x: u128) -> bool { (x >> 127) != 0 }
+
+fn wide_signed(x: u64, size: u64) -> u128 {
+    let x = signed(x, size);
+    if x >> 63 != 0 { x as u128 | (0xFFFFFFFFFFFFFFFFu128 << 64) } else { x as u128 }
+}
+
+fn minus(x: u128) -> u128 { (!x).wrapping_add(1) }
+
+/// The low part of a signed product, and CF and OF if it isn't the whole.
+fn product(cpu: Cpu, a: u64, b: u64, size: u64) -> u64 {
+    let whole = wide_signed(a, size).wrapping_mul(wide_signed(b, size));
+    let low = whole as u64 & mask(size);
+    cpu.set_flags(CF | OF, if wide_signed(low, size) != whole { CF | OF } else { 0 });
+    low
+}
+
+fn multiply_divide(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let b = value(cpu, insn, insn.a, size)?;
+    let a = cpu.part(RAX, size, true);
+    // `ah` is the upper half of a byte's product, and `rdx` of any other.
+    let upper = if size == 0 { 4 } else { RDX };
+    let sign = insn.sub & 1 != 0;
+    if insn.sub < 2 {
+        let whole = if sign { wide_signed(a, size).wrapping_mul(wide_signed(b, size)) }
+            else { (a as u128).wrapping_mul(b as u128) };
+        let low = whole as u64 & mask(size);
+        let high = (whole >> (bits(size) as u32)) as u64 & mask(size);
+        cpu.set_part(RAX, size, true, low);
+        cpu.set_part(upper, size, false, high);
+        let fits = if sign { wide_signed(low, size) == whole } else { high == 0 };
+        cpu.set_flags(CF | OF, if fits { 0 } else { CF | OF });
+        return Ok(());
+    }
+    if b == 0 {
+        return Err(DIVIDE);
+    }
+    let high = cpu.part(upper, size, false);
+    let mut dividend = a as u128 | ((high as u128) << (bits(size) as u32));
+    let mut divisor = b as u128;
+    let mut flip = false;
+    let mut left = false;
+    if sign {
+        left = high & top(size) != 0;
+        if left {
+            dividend = minus(dividend);
+            if size != 3 {
+                dividend &= (1u128 << ((bits(size) << 1) as u32)).wrapping_sub(1);
+            }
+        }
+        let other = b & top(size) != 0;
+        if other { divisor = 0u64.wrapping_sub(signed(b, size)) as u128; }
+        flip = left != other;
+    }
+    let quotient = dividend / divisor;
+    let remainder = (dividend % divisor) as u64;
+    let most = if !sign { mask(size) as u128 } else if flip { top(size) as u128 } else { top(size).wrapping_sub(1) as u128 };
+    if quotient > most {
+        return Err(DIVIDE);
+    }
+    let low = quotient as u64;
+    cpu.set_part(RAX, size, true, if flip { 0u64.wrapping_sub(low) } else { low });
+    cpu.set_part(upper, size, false, if left { 0u64.wrapping_sub(remainder) } else { remainder });
+    Ok(())
+}
+
+/// The result of shift `sub` of `a` by `k`, which isn't 0, and its carry.
+fn shifted(sub: u64, a: u64, k: u64, size: u64, carry: bool) -> (u64, bool) {
+    let n = bits(size);
+    if sub < 2 {
+        let r = k & n.wrapping_sub(1);
+        let x = if r == 0 { a }
+            else if sub == 0 { (a << (r as u32)) | (a >> (n.wrapping_sub(r) as u32)) }
+            else { (a >> (r as u32)) | (a << (n.wrapping_sub(r) as u32)) } & mask(size);
+        return (x, if sub == 0 { x & 1 != 0 } else { x & top(size) != 0 });
+    }
+    if sub < 4 {
+        // The carry is one more bit of the number that rotates.
+        let mut x = a;
+        let mut c = carry;
+        let mut r = k % n.wrapping_add(1);
+        while r != 0 {
+            if sub == 2 {
+                let out = x & top(size) != 0;
+                x = ((x << 1) | c as u64) & mask(size);
+                c = out;
+            } else {
+                let out = x & 1 != 0;
+                x = (x >> 1) | if c { top(size) } else { 0 };
+                c = out;
+            }
+            r = r.wrapping_sub(1);
+        }
+        return (x, c);
+    }
+    if sub == 4 {
+        let out = k <= n && (a >> (n.wrapping_sub(k) as u32)) & 1 != 0;
+        return ((a << (k as u32)) & mask(size), out);
+    }
+    if sub == 5 {
+        return (a >> (k as u32), (a >> (k.wrapping_sub(1) as u32)) & 1 != 0);
+    }
+    let wide = signed(a, size) as i64;
+    (((wide >> (k as u32)) as u64) & mask(size), (wide >> (k.wrapping_sub(1) as u32)) & 1 != 0)
+}
+
+fn shift(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let k = value(cpu, insn, insn.b, 0)? & if size == 3 { 63 } else { 31 };
+    let a = before(cpu, insn, insn.a, size)?;
+    if k == 0 {
+        after(cpu, insn, insn.a, size, a, a)?;
+        return Ok(());
+    }
+    let (x, carry) = shifted(insn.sub, a, k, size, cpu.flags() & CF != 0);
+    after(cpu, insn, insn.a, size, a, x)?;
+    let mut flags = if carry { CF } else { 0 };
+    if (a ^ x) & top(size) != 0 { flags |= OF; }
+    if insn.sub < 4 {
+        cpu.set_flags(CF | OF, flags);
+    } else {
+        cpu.set_flags(STATUS, flags | result_flags(x, size));
+    }
+    Ok(())
+}
+
+fn double_shift(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let n = bits(size);
+    let mut k = value(cpu, insn, insn.b, 0)? & if size == 3 { 63 } else { 31 };
+    let old = before(cpu, insn, insn.a, size)?;
+    if k == 0 {
+        after(cpu, insn, insn.a, size, old, old)?;
+        return Ok(());
+    }
+    let mut a = old;
+    let mut b = cpu.part(insn.reg, size, true);
+    if k > n {
+        // Not defined. The bits of the operands follow each other in turn.
+        let c = a;
+        a = b;
+        b = c;
+        k = k.wrapping_sub(n);
+    }
+    let both = if insn.sub == 0 { ((a as u128) << (n as u32)) | b as u128 } else { ((b as u128) << (n as u32)) | a as u128 };
+    let x = if insn.sub == 0 { (both >> (n.wrapping_sub(k) as u32)) as u64 } else { (both >> (k as u32)) as u64 } & mask(size);
+    let carry = if insn.sub == 0 { a >> (n.wrapping_sub(k) as u32) } else { a >> (k.wrapping_sub(1) as u32) } & 1;
+    after(cpu, insn, insn.a, size, old, x)?;
+    let moved = if (old ^ x) & top(size) != 0 { OF } else { 0 };
+    cpu.set_flags(STATUS, carry | moved | result_flags(x, size));
+    Ok(())
+}
+
+fn bit_test(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let offset = if insn.b == IMM { insn.imm & bits(size).wrapping_sub(1) } else { signed(value(cpu, insn, insn.b, size)?, size) };
+    let mut word = *insn;
+    if !insn.direct {
+        let bytes = ((offset as i64) >> 3) as u64 & 0u64.wrapping_sub(1u64 << (size as u32));
+        word.address = insn.address.wrapping_add(bytes);
+    }
+    let i = (offset & bits(size).wrapping_sub(1)) as u32;
+    loop {
+        let a = if insn.sub == 0 { value(cpu, &word, insn.a, size)? } else { before(cpu, &word, insn.a, size)? };
+        let x = match insn.sub {
+            0 => a,
+            1 => a | (1u64 << i),
+            2 => a & !(1u64 << i),
+            _ => a ^ (1u64 << i),
+        };
+        if insn.sub == 0 || after(cpu, &word, insn.a, size, a, x)? {
+            cpu.set_flags(CF, (a >> i) & 1);
+            return Ok(());
+        }
+    }
+}
+
+fn crc32(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let mut data = value(cpu, insn, insn.b, insn.size)?;
+    let mut sum = cpu.reg(insn.reg) & 0xFFFFFFFF;
+    let mut left = 1u64 << (insn.size as u32);
+    while left != 0 {
+        sum ^= data & 0xFF;
+        data >>= 8;
+        let mut i = 0u64;
+        while i < 8 {
+            sum = (sum >> 1) ^ if sum & 1 != 0 { 0x82F63B78 } else { 0 };
+            i = i.wrapping_add(1);
+        }
+        left = left.wrapping_sub(1);
+    }
+    cpu.set_reg(insn.reg, sum);
+    Ok(())
+}
+
+fn compare_exchange(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let expected = cpu.part(RAX, size, true);
+    let new = value(cpu, insn, insn.b, size)?;
+    loop {
+        let old = before(cpu, insn, insn.a, size)?;
+        let same = old == expected;
+        // A failure writes memory back, and leaves a register alone.
+        let done = if same || !insn.direct { after(cpu, insn, insn.a, size, old, if same { new } else { old })? } else { true };
+        if done {
+            if !same { cpu.set_part(RAX, size, true, old); }
+            cpu.set_flags(STATUS, subtract_flags(expected, old, expected.wrapping_sub(old), size));
+            return Ok(());
+        }
+    }
+}
+
+fn compare_exchange_pair(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let at = insn.address;
+    let count = 1u64 << (size as u32);
+    if size == 3 && at & 15 != 0 {
+        return Err(PROTECTION);
+    }
+    check(cpu, at, count << 1, READ | WRITE)?;
+    let (a, d) = (cpu.part(RAX, size, true), cpu.part(RDX, size, true));
+    let (b, c) = (cpu.part(RBX, size, true), cpu.part(RCX, size, true));
+    loop {
+        let (low, high) = (peek(at, size), peek(at.wrapping_add(count), size));
+        let same = low == a && high == d;
+        let (x, y) = if same { (b, c) } else { (low, high) };
+        let done = if size == 3 { crate::host::exchange_wide(at, low, high, x, y) != 0 }
+            else { exchange(at, 3, low | (high << 32), x | (y << 32)) };
+        if done {
+            if !same {
+                cpu.set_part(RAX, size, true, low);
+                cpu.set_part(RDX, size, true, high);
+            }
+            cpu.set_flags(ZF, if same { ZF } else { 0 });
+            return Ok(());
+        }
+    }
+}
+
+pub fn push(cpu: Cpu, size: u64, x: u64) -> Result<(), Stop> {
+    let at = cpu.reg(RSP).wrapping_sub(1u64 << (size as u32));
+    write(cpu, at, size, x)?;
+    cpu.set_reg(RSP, at);
+    Ok(())
+}
+
+pub fn pop(cpu: Cpu, size: u64) -> Result<u64, Stop> {
+    let at = cpu.reg(RSP);
+    let x = read(cpu, at, size)?;
+    cpu.set_reg(RSP, at.wrapping_add(1u64 << (size as u32)));
+    Ok(x)
+}
+
+fn pop_operand(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let old = cpu.reg(RSP);
+    let x = pop(cpu, insn.size)?;
+    let mut target = *insn;
+    if insn.stacked {
+        target.address = insn.address.wrapping_add(1u64 << (insn.size as u32));
+    }
+    let done = assign(cpu, &target, insn.a, insn.size, x);
+    if done.is_err() { cpu.set_reg(RSP, old); }
+    done
+}
+
+fn enter(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let width = 1u64 << (size as u32);
+    let room = insn.imm & 0xFFFF;
+    let level = (insn.imm >> 16) & 31;
+    let mut at = cpu.reg(RSP).wrapping_sub(width);
+    write(cpu, at, size, cpu.reg(RBP))?;
+    let frame = at;
+    let mut i = 1u64;
+    let mut from = cpu.reg(RBP);
+    while i < level {
+        from = from.wrapping_sub(width);
+        let x = read(cpu, from, size)?;
+        at = at.wrapping_sub(width);
+        write(cpu, at, size, x)?;
+        i = i.wrapping_add(1);
+    }
+    if level != 0 {
+        at = at.wrapping_sub(width);
+        write(cpu, at, size, frame)?;
+    }
+    at = at.wrapping_sub(room);
+    check(cpu, at, width, WRITE)?;
+    cpu.set_part(RBP, size, true, frame);
+    cpu.set_reg(RSP, at);
+    Ok(())
+}
+
+/// How many elements of `size` a pass over memory has before either side leaves its page.
+fn within_page(address: u64, size: u64, backward: bool) -> u64 {
+    let offset = address & 0xFFF;
+    let width = 1u64 << (size as u32);
+    if backward {
+        if offset.wrapping_add(width) > 0x1000 { 0 } else { (offset >> (size as u32)).wrapping_add(1) }
+    } else {
+        0x1000u64.wrapping_sub(offset) >> (size as u32)
+    }
+}
+
+/// `movs`, `stos`, `lods`, `cmps` and `scas`, with their prefixes. The registers are right after each element,
+/// so a fault in the middle can be continued.
+fn string(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let backward = cpu.flags() & DF != 0;
+    let step = if backward { 0u64.wrapping_sub(1u64 << (size as u32)) } else { 1u64 << (size as u32) };
+    let room = if insn.narrow { 0xFFFFFFFFu64 } else { 0xFFFFFFFFFFFFFFFF };
+    let part = if insn.narrow { 2 } else { 3 };
+    let what = insn.sub;
+    let reads = what == 0 || what == 2 || what == 3;
+    loop {
+        let count = if insn.x == 0 { 1 } else { cpu.reg(RCX) & room };
+        if count == 0 {
+            return Ok(());
+        }
+        let source = (cpu.reg(RSI) & room).wrapping_add(insn.segment);
+        let target = cpu.reg(RDI) & room;
+        // One check serves all elements up to the end of a page.
+        let mut many = count;
+        if reads {
+            let here = within_page(source, size, backward);
+            if here < many { many = here; }
+        }
+        if what != 2 {
+            let here = within_page(target, size, backward);
+            if here < many { many = here; }
+        }
+        if many == 0 { many = 1; }
+        if reads {
+            let found = check(cpu, source, 1u64 << (size as u32), READ)?;
+            if found & crate::memory::CLOCKS != 0 { crate::host::clock_page(source & !0xFFF); }
+        }
+        if what != 2 { check(cpu, target, 1u64 << (size as u32), if what < 2 { WRITE } else { READ })?; }
+        let mut i = 0u64;
+        let mut offset = 0u64;
+        let mut over = insn.x == 0;
+        while i < many {
+            let (from, to) = (source.wrapping_add(offset), target.wrapping_add(offset));
+            offset = offset.wrapping_add(step);
+            i = i.wrapping_add(1);
+            match what {
+                0 => poke(to, size, peek(from, size)),
+                1 => poke(to, size, cpu.reg(RAX)),
+                2 => cpu.set_part(RAX, size, true, peek(from, size)),
+                _ => {
+                    let a = if what == 3 { peek(from, size) } else { cpu.part(RAX, size, true) };
+                    let b = peek(to, size);
+                    let flags = subtract_flags(a, b, a.wrapping_sub(b), size);
+                    cpu.set_flags(STATUS, flags);
+                    if (insn.x == 1 && flags & ZF == 0) || (insn.x == 2 && flags & ZF != 0) {
+                        over = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if reads { cpu.set_part(RSI, part, true, cpu.reg(RSI).wrapping_add(offset)); }
+        if what != 2 { cpu.set_part(RDI, part, true, cpu.reg(RDI).wrapping_add(offset)); }
+        if insn.x != 0 { cpu.set_part(RCX, part, true, cpu.reg(RCX).wrapping_sub(i)); }
+        if over {
+            return Ok(());
+        }
+    }
+}
+
+fn flag(cpu: Cpu, sub: u64) {
+    match sub {
+        0 => cpu.set_flags(CF, 0),
+        1 => cpu.set_flags(CF, CF),
+        2 => cpu.set_flags(CF, !cpu.flags()),
+        3 => cpu.set_flags(DF, 0),
+        4 => cpu.set_flags(DF, DF),
+        5 => cpu.set_part(4, 0, false, (cpu.flags() & 0xD5) | 2),
+        _ => cpu.set_flags(0xD5, cpu.part(4, 0, false)),
+    }
+}
+
+/// What the processor says of itself: x86-64 with SSE to SSE4.2, POPCNT, CMPXCHG16B, LAHF and SAHF.
+fn cpuid(cpu: Cpu) {
+    let leaf = cpu.reg(RAX) & 0xFFFFFFFF;
+    let (a, b, c, d) = match leaf {
+        // "GenuineIntel"
+        0 => (1, 0x756E6547, 0x6C65746E, 0x49656E69),
+        // FPU TSC MSR CX8 CMOV CLFSH MMX FXSR SSE SSE2, and SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT.
+        1 => (0x000106A5, 0x00000800, 0x00982201, 0x07888131),
+        0x80000000 => (0x80000008, 0, 0, 0),
+        // LAHF, and SYSCALL, NX and long mode.
+        0x80000001 => (0, 0, 1, 0x20100800),
+        // "Mast processor"
+        0x80000002 => (0x7473614D, 0x6F727020, 0x73736563, 0x0000726F),
+        0x80000008 => (0x00003027, 0, 0, 0),
+        _ => (0, 0, 0, 0),
+    };
+    cpu.set_reg(RAX, a);
+    cpu.set_reg(RBX, b);
+    cpu.set_reg(RCX, c);
+    cpu.set_reg(RDX, d);
+}
+
+/// The selectors that 64-bit Windows has in ES, CS, SS, DS, FS and GS.
+fn selector(number: u64) -> u64 {
+    match number { 1 => 0x33, 4 => 0x53, _ => 0x2B }
+}
+
+/// Runs an instruction of this file, and gives where the next one is. `None` means it is in none of it.
+pub fn execute(cpu: Cpu, insn: &Insn) -> Result<Option<u64>, Stop> {
+    let size = insn.size;
+    let next = insn.next;
+    match insn.op {
+        ops::ALU => alu(cpu, insn)?,
+        ops::MOV => { let x = value(cpu, insn, insn.b, size)?; assign(cpu, insn, insn.a, size, x)?; }
+        ops::LEA => cpu.set_part(insn.reg, size, true, insn.address),
+        ops::TEST => {
+            let x = value(cpu, insn, insn.a, size)? & value(cpu, insn, insn.b, size)?;
+            cpu.set_flags(STATUS, result_flags(x, size));
+        }
+        ops::JCC => {
+            if holds(cpu.flags(), insn.sub) { return Ok(Some(next.wrapping_add(insn.imm))); }
+        }
+        ops::CALL => {
+            let target = if insn.a == IMM { next.wrapping_add(insn.imm) } else { value(cpu, insn, insn.a, 3)? };
+            if !canonical(target) { return Err(PROTECTION); }
+            push(cpu, 3, next)?;
+            return Ok(Some(target));
+        }
+        ops::RET => {
+            let target = read(cpu, cpu.reg(RSP), 3)?;
+            if !canonical(target) { return Err(PROTECTION); }
+            pop(cpu, 3)?;
+            cpu.set_reg(RSP, cpu.reg(RSP).wrapping_add(insn.imm & 0xFFFF));
+            return Ok(Some(target));
+        }
+        ops::JMP => {
+            let target = if insn.a == IMM { next.wrapping_add(insn.imm) } else { value(cpu, insn, insn.a, 3)? };
+            return if canonical(target) { Ok(Some(target)) } else { Err(PROTECTION) };
+        }
+        ops::PUSH => { let x = value(cpu, insn, insn.a, size)?; push(cpu, size, x)?; }
+        ops::POP => pop_operand(cpu, insn)?,
+        ops::EXTEND => {
+            let x = value(cpu, insn, insn.b, insn.x)?;
+            cpu.set_part(insn.reg, size, true, if insn.sub != 0 { signed(x, insn.x) } else { x });
+        }
+        ops::UNARY => unary(cpu, insn)?,
+        ops::SHIFT => shift(cpu, insn)?,
+        ops::CMOV => {
+            let x = value(cpu, insn, insn.b, size)?;
+            let x = if holds(cpu.flags(), insn.sub) { x } else { cpu.part(insn.reg, size, true) };
+            cpu.set_part(insn.reg, size, true, x);
+        }
+        ops::SETCC => assign(cpu, insn, insn.a, 0, holds(cpu.flags(), insn.sub) as u64)?,
+        ops::IMUL => {
+            let b = value(cpu, insn, RM, size)?;
+            let a = if insn.sub == 0 { cpu.part(insn.reg, size, true) } else { insn.imm };
+            let x = product(cpu, a, b, size);
+            cpu.set_part(insn.reg, size, true, x);
+        }
+        ops::MULDIV => multiply_divide(cpu, insn)?,
+        ops::CWD => {
+            // `cbw` to `cdqe` widen a half of `rax`. `cwd` to `cqo` fill `rdx` with its sign.
+            if insn.opcode == 0x98 {
+                cpu.set_part(RAX, size, true, signed(cpu.reg(RAX), size.wrapping_sub(1)));
+            } else {
+                let x = signed(cpu.reg(RAX), size);
+                cpu.set_part(RDX, size, true, if x >> 63 != 0 { 0xFFFFFFFFFFFFFFFF } else { 0 });
+            }
+        }
+        ops::BSWAP => {
+            let x = cpu.part(insn.own, size, true);
+            let y = if size == 3 { x.swap_bytes() } else if size == 2 { x.swap_bytes() >> 32 } else { 0 };
+            cpu.set_part(insn.own, size, true, y);
+        }
+        ops::XCHG => {
+            let b = value(cpu, insn, insn.b, size)?;
+            loop {
+                let a = before(cpu, insn, insn.a, size)?;
+                if after(cpu, insn, insn.a, size, a, b)? { assign(cpu, insn, insn.b, size, a)?; break; }
+            }
+        }
+        ops::XADD => {
+            let b = value(cpu, insn, insn.b, size)?;
+            loop {
+                let a = before(cpu, insn, insn.a, size)?;
+                let x = a.wrapping_add(b);
+                if insn.direct { assign(cpu, insn, insn.b, size, a)?; }
+                if after(cpu, insn, insn.a, size, a, x)? {
+                    if !insn.direct { assign(cpu, insn, insn.b, size, a)?; }
+                    cpu.set_flags(STATUS, add_flags(a, b, x, size));
+                    break;
+                }
+            }
+        }
+        ops::CMPXCHG => compare_exchange(cpu, insn)?,
+        ops::CMPXCHG_PAIR => compare_exchange_pair(cpu, insn)?,
+        ops::LEAVE => {
+            let at = cpu.reg(RBP);
+            let x = read(cpu, at, size)?;
+            cpu.set_reg(RSP, at.wrapping_add(1u64 << (size as u32)));
+            cpu.set_part(RBP, size, true, x);
+        }
+        ops::ENTER => enter(cpu, insn)?,
+        ops::PUSHF => push(cpu, size, cpu.flags() & 0xFCFFFF)?,
+        ops::POPF => {
+            let x = pop(cpu, size)?;
+            cpu.set_flags(0x244DD5 & mask(size), x);
+        }
+        ops::DOUBLE_SHIFT => double_shift(cpu, insn)?,
+        ops::BIT => bit_test(cpu, insn)?,
+        ops::SCAN => {
+            let x = value(cpu, insn, insn.b, size)?;
+            if x != 0 {
+                let found = if insn.sub == 0 { x.trailing_zeros() as u64 } else { 63u64.wrapping_sub(x.leading_zeros() as u64) };
+                cpu.set_part(insn.reg, size, true, found);
+            }
+            cpu.set_flags(STATUS, if x == 0 { ZF } else { 0 });
+        }
+        ops::POPCNT => {
+            let x = value(cpu, insn, insn.b, size)?;
+            cpu.set_part(insn.reg, size, true, x.count_ones() as u64);
+            cpu.set_flags(STATUS, if x == 0 { ZF } else { 0 });
+        }
+        ops::CRC32 => crc32(cpu, insn)?,
+        ops::JRCXZ => {
+            let count = cpu.reg(RCX) & if insn.narrow { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF };
+            if count == 0 { return Ok(Some(next.wrapping_add(insn.imm))); }
+        }
+        ops::LOOP => {
+            let part = if insn.narrow { 2 } else { 3 };
+            let count = cpu.reg(RCX).wrapping_sub(1) & mask(part);
+            cpu.set_part(RCX, part, true, count);
+            let zero = cpu.flags() & ZF != 0;
+            if count != 0 && (insn.sub == 2 || (insn.sub == 1) == zero) { return Ok(Some(next.wrapping_add(insn.imm))); }
+        }
+        ops::FLAG => flag(cpu, insn.sub),
+        ops::STRING => string(cpu, insn)?,
+        ops::NOP => {}
+        ops::CLFLUSH => { check(cpu, insn.address, 1, READ)?; }
+        ops::CPUID => cpuid(cpu),
+        ops::RDTSC => {
+            let time = crate::host::counter();
+            cpu.set_reg(RAX, time & 0xFFFFFFFF);
+            cpu.set_reg(RDX, time >> 32);
+        }
+        ops::XLAT => {
+            let at = cpu.reg(RBX).wrapping_add(cpu.reg(RAX) & 0xFF) & if insn.narrow { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF };
+            let x = read(cpu, at.wrapping_add(insn.segment), 0)?;
+            cpu.set_part(RAX, 0, true, x);
+        }
+        ops::SEG_STORE => {
+            let x = selector(insn.reg & 7);
+            if insn.direct { cpu.set_part(insn.rm, size, true, x); } else { write(cpu, insn.address, 1, x)?; }
+        }
+        ops::SEG_LOAD => {
+            // Only the values that are there already.
+            if value(cpu, insn, RM, 1)? != selector(insn.reg & 7) { return Err(PROTECTION); }
+        }
+        ops::SYSCALL => {
+            cpu.set(RIP, next);
+            cpu.set_reg(RCX, next);
+            cpu.set_reg(11, cpu.flags());
+            return Err(SYSCALL);
+        }
+        ops::INT3 => { cpu.set(RIP, next); return Err(BREAKPOINT); }
+        ops::INT1 => { cpu.set(RIP, next); return Err(SINGLE_STEP); }
+        ops::INT => { cpu.set(FAULT_AT, insn.imm & 0xFF); return Err(INTERRUPT); }
+        ops::PRIVILEGED => return Err(PRIVILEGED_CODE),
+        _ => return Ok(None),
+    }
+    Ok(Some(next))
+}

@@ -1,0 +1,50 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// The state of a processor of the guest, for C and assembly. `src/state.rt` has the same offsets.
+#ifndef MAST_CPU_STATE_H
+#define MAST_CPU_STATE_H
+
+#define CPU_REGISTERS 0
+#define CPU_RIP 0x80
+#define CPU_FLAGS 0x88
+#define CPU_FS 0x90
+#define CPU_GS 0x98
+#define CPU_MXCSR 0xA0
+#define CPU_FAULT_AT 0xB0
+#define CPU_FAULT_KIND 0xB8
+#define CPU_PAGES 0xC0
+#define CPU_OPCODES 0xC8
+#define CPU_FORMS 0xD0
+#define CPU_VECTORS 0x100
+#define CPU_X87_CONTROL 0x200
+#define CPU_SIZE 0x300
+
+#define STOP_SYSCALL 1
+#define STOP_ENOUGH 2
+#define STOP_ACCESS 3
+#define STOP_ILLEGAL 4
+#define STOP_PRIVILEGED 5
+#define STOP_DIVIDE 6
+#define STOP_BREAKPOINT 7
+#define STOP_SINGLE_STEP 8
+#define STOP_FLOAT 9
+#define STOP_PROTECTION 10
+#define STOP_INTERRUPT 11
+#define STOP_LACKING 12
+
+#define PAGE_READ 1
+#define PAGE_WRITE 2
+#define PAGE_EXECUTE 4
+#define PAGE_GUARD 8
+#define PAGE_CLOCKS 16
+
+#ifndef __ASSEMBLER__
+#include <stdint.h>
+
+// Runs the processor of this state until an instruction stops it, or until `count` have run if it isn't 0.
+uint64_t x86_run(uint64_t *state, uint64_t count);
+extern const uint16_t x86_opcodes[];
+extern const uint64_t x86_forms[];
+#endif
+#endif

@@ -13,6 +13,7 @@ for tool in coreutils findutils gawk gnu-sed grep; do
   PATH="$(brew --prefix)/opt/$tool/libexec/gnubin:$PATH"
 done
 export PATH="$(brew --prefix)/bin:$PATH" TARGET=arm64-macos EXPORTS="$crate/exports"
+[ ! -f "$crate/imports" ] || export IMPORTS="$crate/imports"
 export ANTT="$root/build/cargo/release/antt" JOBS="${JOBS:-4}" WORK="$root/build/$name"
 core="$root/build/stage0-core"
 
@@ -32,7 +33,7 @@ if [ ! -d "$core" ] && [ -f "$WORK/skipped" ]; then
   cd "$core.new"
   rm -f made messages arm64.s errors calls again skipped* statics src/Step* src/Arm64Items* \
     Every src/Every.antt src/Whole.antt src/BuiltIn.antt src/Definers.antt src/Seen_*.antt \
-    Ends* BuiltIn* Definers* Main* Export_* ./*_"$name"* src/*_"$name".antt pieces/"$name".*
+    Ends* BuiltIn* Definers* Main* Functions* ./*_"$name"* src/*_"$name".antt pieces/"$name".*
   for mir in Mir* src/Mir*; do
     number=${mir##*Mir} number=${number%%.*}
     ((number < end)) || rm -f "$mir"

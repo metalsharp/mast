@@ -125,6 +125,24 @@ static u64 used(const char *name) {
   return !strcmp(name, "rem_i32") ? 0xFFFFFFFF : !strcmp(name, "shift_u8") ? 0xFF : ~0ull;
 }
 
+static u64 un(double x) { u64 bits; memcpy(&bits, &x, 8); return bits; }
+static double un_f(u64 bits) { double x; memcpy(&x, &bits, 8); return x; }
+
+// Ten arguments of three kinds, from C and, through Rattle, to C.
+double n_mixed(u64, double, float, u64, u64, double, u64, u64, u64, u64);
+double n_through(u64, double, float, u64, u64, double, u64, u64, u64, u64);
+static double own_mixed(u64 a, double b, float c, u64 d, u64 e, double f, u64 g, u64 h, u64 i, u64 j) {
+  uint32_t bits;
+  memcpy(&bits, &c, 4);
+  double sum = (b - f * (double)(i64)(h & 0xFFFF))
+      + (double)(i64)(a ^ (d << 3) ^ (e << 7) ^ (g << 11) ^ (i << 13) ^ (j << 17));
+  return un_f(un(sum) ^ ((u64)bits << 32));
+}
+double c_mixed(u64 a, double b, float c, u64 d, u64 e, double f, u64 g, u64 h, u64 i, u64 j) {
+  return own_mixed(a, b, c, d, e, f, g, h, i, j);
+}
+u64 c_small(double a, u64 b) { return un(a) * 3 + b; }
+
 int main(void) {
   long failures = 0, checks = 0;
   for (int i = 0; i < 200000; i++) {
@@ -140,6 +158,17 @@ int main(void) {
     u64 x = a, y = b;
     checks++;
     if (n_pointer_swap(&x, &y) != (a ^ b) || x != b || y != a) failures++;
+  }
+  for (int i = 0; i < 200000; i++) {
+    u64 v[8];
+    for (int k = 0; k < 8; k++) v[k] = next();
+    double b = (double)(i64)next() / 7, f = (double)(int32_t)next();
+    float c = (float)(i64)v[2];
+    u64 want = un(own_mixed(v[0], b, c, v[1], v[2], f, v[3], v[4], v[5], v[6]));
+    u64 through = want + (un(b) * 3 + v[0]);
+    checks += 2;
+    if (un(n_mixed(v[0], b, c, v[1], v[2], f, v[3], v[4], v[5], v[6])) != want) failures++;
+    if (un(n_through(v[0], b, c, v[1], v[2], f, v[3], v[4], v[5], v[6])) != through) failures++;
   }
   pthread_t threads[THREADS];
   for (u64 i = 0; i < THREADS; i++) pthread_create(&threads[i], NULL, shares, (void *)i);
