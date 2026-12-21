@@ -17,7 +17,8 @@ def hex (s : String) : Option Nat :=
 def operation : String → Option (Bool → Fin 16 → Fin 16 → Op)
   | "add" => some (.alu .add) | "or" => some (.alu .or) | "and" => some (.alu .and)
   | "sub" => some (.alu .sub) | "xor" => some (.alu .xor) | "cmp" => some (.alu .cmp)
-  | "mov" => some .mov | _ => none
+  | "mov" => some .mov | "test" => some .test | "xchg" => some .xchg
+  | "neg" => some fun w d _ => .neg w d | "not" => some fun w d _ => .not w d | _ => none
 
 /-- An empty string if the line agrees, or what is wrong. -/
 def check (line : String) : String :=

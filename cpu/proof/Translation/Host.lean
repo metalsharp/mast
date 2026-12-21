@@ -36,6 +36,13 @@ theorem run_ands (w : Bool) (t : State) (d n m : Reg) :
       .next ((t.setFlags (flagsOfLogic w x) (pf := evenParity x)).toGeneral w d x) := by
   simp [Instr.run, value_reg, reg]
 
+theorem run_orn (w : Bool) (t : State) (d n m : Reg) :
+    (Instr.logic w .orr true n (reg m) d).run t =
+      .next (t.toGeneral w d (narrowed w (t.get n ||| ~~~(narrowed w (t.get m))))) := by
+  simp [Instr.run, value_reg, reg, Logic.apply]
+
+@[simp] theorem get_zero (t : State) : t.get 31 = 0 := by simp [State.get]
+
 /-- What `cfinv` leaves. -/
 def _root_.Arm64.State.flip (t : State) : State := { t with flags := { t.flags with c := !t.flags.c } }.next
 
@@ -98,6 +105,12 @@ end
 @[simp] theorem scratch_ne : (scratch = pfHome) = False ∧ (scratch = afHome) = False ∧ (pfHome = scratch) = False ∧
     (afHome = scratch) = False := by decide
 @[simp] theorem scratch_ne_host (i : Fin 16) : (scratch = host i) = False := by simp [Ne.symm (host_ne_scratch i)]
+@[simp] theorem t1_ne_host (i : Fin 16) : (t1 = host i) = False := by simp [Ne.symm (host_ne_t1 i)]
+@[simp] theorem t3_ne_host (i : Fin 16) : (t3 = host i) = False := by simp [Ne.symm (host_ne_t3 i)]
+@[simp] theorem host_ne_t3' (i : Fin 16) : (host i = t3) = False := by simp [host_ne_t3 i]
+@[simp] theorem temporaries_ne : (t1 = pfHome) = False ∧ (t1 = afHome) = False ∧ (pfHome = t1) = False ∧
+    (afHome = t1) = False ∧ (t3 = pfHome) = False ∧ (t3 = afHome) = False ∧ (pfHome = t3) = False ∧
+    (afHome = t3) = False := by decide
 
 
 section

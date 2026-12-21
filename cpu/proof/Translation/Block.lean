@@ -3,7 +3,8 @@
 import Translation.Flags
 import Arm64.Exec
 
-/-! The simulation theorem for straight-line blocks of the register templates of `cpu/src/translate.rt`. A guest
+/-! The simulation theorem for straight-line blocks of the register templates of `cpu/src/translate.rt`: the ALU
+operations, mov, test, neg, not and xchg. A guest
 state and a host state are related when every guest register is in its host register, NZCV holds SF, ZF, CF and
 OF, x4 holds a value whose low byte has PF's parity and x5 one whose bit 4 is AF. Running the templates of a
 block from related states ends in related states: the host computes what the x86 model's functions compute. -/
@@ -22,12 +23,17 @@ def pfHome : Reg := 4
 def afHome : Reg := 5
 /-- A temporary for a result that only sets flags. -/
 def scratch : Reg := 6
+/-- `translate.rt`'s T1, where `test` puts its result, and T3, where `xchg` keeps a register. -/
+def t1 : Reg := 12
+def t3 : Reg := 14
 
 theorem host_lt (i : Fin 16) : (host i).toNat < 31 := by revert i; decide
 theorem host_injective (i j : Fin 16) : host i = host j ↔ i = j := by revert i j; decide
 theorem host_ne_pf (i : Fin 16) : host i ≠ pfHome := by revert i; decide
 theorem host_ne_af (i : Fin 16) : host i ≠ afHome := by revert i; decide
 theorem host_ne_scratch (i : Fin 16) : host i ≠ scratch := by revert i; decide
+theorem host_ne_t1 (i : Fin 16) : host i ≠ t1 := by revert i; decide
+theorem host_ne_t3 (i : Fin 16) : host i ≠ t3 := by revert i; decide
 
 /-- What the templates keep of a guest: its general registers and arithmetic flags. -/
 structure Guest where
@@ -48,10 +54,15 @@ structure Holds (g : Guest) (t : State) : Prop where
 inductive Alu | add | sub | and | or | xor | cmp
   deriving DecidableEq
 
-/-- The instructions whose templates the theorem covers: `op d, s` and `mov d, s` on 32 or 64 bits. -/
+/-- The instructions whose templates the theorem covers, on 32 or 64 bits: `op d, s`, `mov d, s`, `test d, s`,
+`neg d`, `not d` and `xchg d, s`. -/
 inductive Op
   | alu (op : Alu) (wide : Bool) (d s : Fin 16)
   | mov (wide : Bool) (d s : Fin 16)
+  | test (wide : Bool) (d s : Fin 16)
+  | neg (wide : Bool) (d : Fin 16)
+  | not (wide : Bool) (d : Fin 16)
+  | xchg (wide : Bool) (d s : Fin 16)
 
 def Guest.set (g : Guest) (d : Fin 16) (x : BitVec 64) : Guest :=
   { g with reg := fun i => if d = i then x else g.reg i }
@@ -81,6 +92,21 @@ def Op.exec : Op → Guest → Guest
     if op = .cmp then g else g.set d (x.setWidth 64)
   | .mov true d s, g => g.set d (g.reg s)
   | .mov false d s, g => g.set d ((g.reg s).setWidth 32 |>.setWidth 64)
+  | .test true d s, g => { g with flags := logicResult (AluOp.and.apply (g.reg d) (g.reg s)) g.flags }
+  | .test false d s, g =>
+    { g with flags := logicResult (AluOp.and.apply ((g.reg d).setWidth 32) ((g.reg s).setWidth 32)) g.flags }
+  | .neg true d, g =>
+    let a := g.reg d
+    ({ g with flags := UnaryOp.neg.flags a (UnaryOp.neg.apply a) g.flags } : Guest).set d (UnaryOp.neg.apply a)
+  | .neg false d, g =>
+    let a := (g.reg d).setWidth 32
+    ({ g with flags := UnaryOp.neg.flags a (UnaryOp.neg.apply a) g.flags } : Guest).set d
+      ((UnaryOp.neg.apply a).setWidth 64)
+  | .not true d, g => g.set d (~~~(g.reg d))
+  | .not false d, g => g.set d ((~~~((g.reg d).setWidth 32)).setWidth 64)
+  | .xchg true d s, g => (g.set d (g.reg s)).set s (g.reg d)
+  | .xchg false d s, g =>
+    (g.set d ((g.reg s).setWidth 32 |>.setWidth 64)).set s ((g.reg d).setWidth 32 |>.setWidth 64)
 
 def reg (m : Reg) : Operand := .shifted m .lsl 0
 def eorOf (d n m : Reg) : Instr := .logic true .eor false n (reg m) d
@@ -101,6 +127,12 @@ def Op.template : Op → List Instr
     | .xor => [.logic wide .eor false a (reg b) a, .logic wide .ands false a (reg a) 31, movOf true pfHome a,
         .movz true 0 afHome]
   | .mov wide d s => [movOf wide (host d) (host s)]
+  | .test wide d s => [.logic wide .ands false (host d) (reg (host s)) t1, movOf true pfHome t1, .movz true 0 afHome]
+  | .neg wide d =>
+    let a := host d
+    [movOf true afHome a, .addSub wide true true 31 (reg a) a, .cfinv, eorOf afHome afHome a, movOf true pfHome a]
+  | .not wide d => [.logic wide .orr true 31 (reg (host d)) (host d)]
+  | .xchg wide d s => [movOf true t3 (host d), movOf wide (host d) (host s), movOf wide (host s) t3]
 
 /-- Straight-line instructions, each of which has to go on to the next. -/
 def run : List Instr → State → Option State

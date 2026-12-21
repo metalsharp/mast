@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Prints the arm64 words of the template of each register form that `cpu/proof` has a theorem for: add, or, and,
-// sub, xor, cmp and mov on 32 or 64 bits, between any two registers. A line is the operation, whether it is 64
-// bits, the destination, the source and then the words in hex. `cpu/proof`'s `templates` reads them, decodes each
+// sub, xor, cmp, mov, test and xchg on 32 or 64 bits between any two registers, and neg and not of any register. A
+// line is the operation, whether it is 64 bits, the destination, the source (the destination again for neg and
+// not) and then the words in hex. `cpu/proof`'s `templates` reads them, decodes each
 // word with the arm64 model and checks that it is the instruction the theorem is about.
 
 #include <stdio.h>
@@ -26,17 +27,21 @@ int main(void) {
     state[CPU_OPCODES / 8] = (uint64_t)x86_opcodes;
     state[CPU_FORMS / 8] = (uint64_t)x86_forms;
     // The names `cpu/proof` gives them, and their opcodes of the form `op r/m, reg`.
-    static const char *names[] = {"add", "or", "and", "sub", "xor", "cmp", "mov"};
-    static const uint8_t opcodes[] = {0x01, 0x09, 0x21, 0x29, 0x31, 0x39, 0x89};
+    // neg and not are F7 /3 and /2, where the reg field is the operation.
+    static const char *names[] = {"add", "or", "and", "sub", "xor", "cmp", "mov", "test", "xchg", "neg", "not"};
+    static const uint8_t opcodes[] = {0x01, 0x09, 0x21, 0x29, 0x31, 0x39, 0x89, 0x85, 0x87, 0xF7, 0xF7};
     int lines = 0;
-    for (int k = 0; k < 7; k++)
+    for (int k = 0; k < 11; k++)
         for (int wide = 0; wide < 2; wide++)
             for (int d = 0; d < 16; d++)
                 for (int s = 0; s < 16; s++) {
+                    int unary = k >= 9;
+                    if (unary && s != d) continue;
+                    int field = unary ? (k == 9 ? 3 : 2) : s;
                     uint8_t *at = (uint8_t *)CODE;
-                    at[0] = (uint8_t)(0x40 | wide << 3 | (s >> 3) << 2 | (d >> 3));
+                    at[0] = (uint8_t)(0x40 | wide << 3 | (field >> 3) << 2 | (d >> 3));
                     at[1] = opcodes[k];
-                    at[2] = (uint8_t)(0xC0 | (s & 7) << 3 | (d & 7));
+                    at[2] = (uint8_t)(0xC0 | (field & 7) << 3 | (d & 7));
                     state[CPU_RIP / 8] = CODE;
                     uint32_t words[64];
                     uint64_t size = x86_template(state, words, sizeof words);
