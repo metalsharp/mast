@@ -1,0 +1,639 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Image lists: images of one size, kept as premultiplied BGRA pixels, drawn with their alpha, a mask's
+//! transparency or a colour key's, blended for selection and focus, with overlays and a drag image.
+//!
+//! A HIMAGELIST is the address of its record in the process's heap, as Windows' is the address of its object.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep};
+use crate::region::Rect;
+use crate::gdi;
+use crate::window;
+
+const IL_MAGIC: u64 = 0;
+const IL_COUNT: u64 = 8;
+const IL_ROOM: u64 = 16;
+const IL_CX: u64 = 24;
+const IL_CY: u64 = 32;
+const IL_FLAGS: u64 = 40;
+const IL_GROW: u64 = 48;
+const IL_BK: u64 = 56;
+const IL_PIXELS: u64 = 64;
+const IL_OVERLAYS: u64 = 72;
+const IL_BITMAP: u64 = 192;
+const IL_MASK_BITMAP: u64 = 200;
+const IL_SIZE: u64 = 208;
+const MAGIC: u64 = 0x5453414D4C4D4920;
+
+const CLR_NONE: u64 = 0xFFFFFFFF;
+const CLR_DEFAULT: u64 = 0xFF000000;
+const ILC_MASK: u64 = 1;
+const ILD_TRANSPARENT: u64 = 1;
+const ILD_BLEND25: u64 = 2;
+const ILD_BLEND50: u64 = 4;
+const ILD_MASK: u64 = 0x10;
+const ILD_IMAGE: u64 = 0x20;
+const ILD_PRESERVEALPHA: u64 = 0x1000;
+const NONE: u64 = 0xFFFFFFFF;
+
+/// The record of a HIMAGELIST, or 0 if it isn't one.
+pub fn list<S: Sys>(s: &S, h: u64) -> u64 {
+    if h == 0 || h & 7 != 0 { return 0; }
+    match s.span(h, IL_SIZE, READ) { Ok(p) => if peek(p + IL_MAGIC) == MAGIC { p } else { 0 }, Err(_) => 0 }
+}
+fn image_size(l: u64) -> u64 { 4 * peek(l + IL_CX) * peek(l + IL_CY) }
+pub fn pixels_of(l: u64, i: u64) -> u64 { peek(l + IL_PIXELS) + image_size(l) * i }
+pub fn count(l: u64) -> u64 { peek(l + IL_COUNT) }
+pub fn size(l: u64) -> (i64, i64) { (peek(l + IL_CX) as i64, peek(l + IL_CY) as i64) }
+fn room(l: u64, need: u64) -> bool {
+    if need <= peek(l + IL_ROOM) { return true; }
+    let grow = if peek(l + IL_GROW) < 4 { 4 } else { peek(l + IL_GROW) };
+    let room = ((need + grow - 1) / grow) * grow;
+    let at = keep(image_size(l) * room + 4);
+    if at == 0 { return false; }
+    let old = peek(l + IL_PIXELS);
+    if old != 0 { copy(at, old, image_size(l) * peek(l + IL_COUNT)); give_back(old); }
+    poke(l + IL_PIXELS, at);
+    poke(l + IL_ROOM, room);
+    true
+}
+fn stale<S: Sys>(s: &S, l: u64) {
+    // The bitmaps made for ImageList_GetImageInfo no longer show the list.
+    let b = peek(l + IL_BITMAP);
+    if b != 0 { let _ = gdi::DeleteObject(s, b); poke(l + IL_BITMAP, 0); }
+    let m = peek(l + IL_MASK_BITMAP);
+    if m != 0 { let _ = gdi::DeleteObject(s, m); poke(l + IL_MASK_BITMAP, 0); }
+}
+
+/// ImageList_Create: images of cx by cy; ILC_MASK 1 and the colour depths in ILC_COLOR* (all kept as 32 bits).
+pub fn ImageList_Create<S: Sys>(s: &S, cx: u64, cy: u64, flags: u64, initial: u64, grow: u64) -> Answer {
+    let (cx, cy) = (signed32(cx) as i64, signed32(cy) as i64);
+    if cx <= 0 || cy < 0 { return Ok(0); }
+    let h = crate::heap::allocate(s, s.p(HEAP), IL_SIZE, true);
+    if h == 0 { return Ok(0); }
+    let l = s.span(h, IL_SIZE, WRITE)?;
+    fill(l, 0, IL_SIZE);
+    poke(l + IL_MAGIC, MAGIC);
+    poke(l + IL_CX, cx as u64);
+    poke(l + IL_CY, cy as u64);
+    poke(l + IL_FLAGS, flags & 0xFFFFFFFF);
+    poke(l + IL_GROW, grow & 0xFFFF);
+    poke(l + IL_BK, CLR_NONE);
+    fill(l + IL_OVERLAYS, 0xFF, 8 * 15);
+    let _ = room(l, (initial & 0xFFFF) + 1);
+    Ok(h)
+}
+pub fn ImageList_Destroy<S: Sys>(s: &S, h: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(0); }
+    stale(s, l);
+    if peek(l + IL_PIXELS) != 0 { give_back(peek(l + IL_PIXELS)); }
+    poke(l + IL_MAGIC, 0);
+    crate::heap::free(s, s.p(HEAP), h);
+    Ok(1)
+}
+pub fn ImageList_GetImageCount<S: Sys>(s: &S, h: u64) -> Answer { let l = list(s, h); Ok(if l == 0 { 0 } else { count(l) }) }
+pub fn ImageList_SetImageCount<S: Sys>(s: &S, h: u64, n: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(0); }
+    let n = n & 0xFFFFFFFF;
+    if !room(l, n) { return Ok(0); }
+    let old = count(l);
+    if n > old { fill(pixels_of(l, old), 0, image_size(l) * (n - old)); }
+    poke(l + IL_COUNT, n);
+    stale(s, l);
+    Ok(1)
+}
+pub fn ImageList_GetIconSize<S: Sys>(s: &S, h: u64, cx: u64, cy: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(0); }
+    if cx != 0 { s.w32(cx, peek(l + IL_CX))?; }
+    if cy != 0 { s.w32(cy, peek(l + IL_CY))?; }
+    Ok(1)
+}
+/// ImageList_SetIconSize: a new size, and so no images.
+pub fn ImageList_SetIconSize<S: Sys>(s: &S, h: u64, cx: u64, cy: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 || signed32(cx) <= 0 || signed32(cy) <= 0 { return Ok(0); }
+    if peek(l + IL_PIXELS) != 0 { give_back(peek(l + IL_PIXELS)); }
+    poke(l + IL_PIXELS, 0); poke(l + IL_ROOM, 0); poke(l + IL_COUNT, 0);
+    poke(l + IL_CX, cx & 0xFFFFFFFF); poke(l + IL_CY, cy & 0xFFFFFFFF);
+    stale(s, l);
+    Ok(1)
+}
+pub fn ImageList_SetBkColor<S: Sys>(s: &S, h: u64, c: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(CLR_NONE); }
+    let old = peek(l + IL_BK);
+    poke(l + IL_BK, c & 0xFFFFFFFF);
+    Ok(old)
+}
+pub fn ImageList_GetBkColor<S: Sys>(s: &S, h: u64) -> Answer { let l = list(s, h); Ok(if l == 0 { CLR_NONE } else { peek(l + IL_BK) }) }
+pub fn ImageList_GetFlags<S: Sys>(s: &S, h: u64) -> Answer { let l = list(s, h); Ok(if l == 0 { 0 } else { peek(l + IL_FLAGS) }) }
+pub fn ImageList_SetFlags<S: Sys>(s: &S, h: u64, flags: u64) -> Answer { let l = list(s, h); if l == 0 { return Ok(0); } poke(l + IL_FLAGS, flags & 0xFFFFFFFF); Ok(1) }
+
+/// A bitmap's pixels as 32-bit BGRA rows from the top, in the runtime's memory: (pixels, width, height), or none.
+fn bitmap_pixels<S: Sys>(s: &S, b: u64) -> Option<(u64, i64, i64, bool)> {
+    let (w, h, depth) = gdi::bitmap_size(s, b)?;
+    if w <= 0 || h <= 0 { return None; }
+    let px = keep(4 * (w * h) as u64);
+    let has_alpha = gdi::bitmap_read(s, b, px) && depth == 32;
+    Some((px, w, h, has_alpha))
+}
+/// Pixels premultiplied; opaque where the source had no alpha.
+fn premultiply(px: u64, n: u64, alpha: bool) {
+    // A 32-bit bitmap whose alphas are all 0 has none.
+    let mut any = false;
+    if alpha { let mut i = 0u64; while i < n { if peek8(px + 4 * i + 3) != 0 { any = true; break; } i += 1; } }
+    let mut i = 0u64;
+    while i < n {
+        let p = px + 4 * i;
+        if !any { poke8(p + 3, 255); }
+        else {
+            let a = peek8(p + 3);
+            poke8(p, peek8(p) * a / 255); poke8(p + 1, peek8(p + 1) * a / 255); poke8(p + 2, peek8(p + 2) * a / 255);
+        }
+        i += 1;
+    }
+}
+/// Images from a strip of a bitmap, each cx wide; with a mask (1 is transparent) or a colour key. How many.
+fn add_strip<S: Sys>(s: &S, l: u64, at: u64, px: u64, w: i64, h: i64, alpha: bool, mask: u64, key: u64) -> u64 {
+    let (cx, cy) = size(l);
+    let n = if cx > 0 { (w / cx) as u64 } else { 0 };
+    let n = if n == 0 && w > 0 { 1 } else { n };
+    if !room(l, at + n) { return 0; }
+    let flags = peek(l + IL_FLAGS);
+    premultiply(px, (w * h) as u64, alpha && flags & 0xFE != 0 && (flags & 0xFE) >= 0x20);
+    let mut k = 0u64;
+    while k < n {
+        let dst = pixels_of(l, at + k);
+        fill(dst, 0, image_size(l));
+        let mut y = 0i64;
+        while y < cy && y < h {
+            let mut x = 0i64;
+            while x < cx {
+                let sx = k as i64 * cx + x;
+                if sx < w {
+                    let sp = px + 4 * (y * w + sx) as u64;
+                    let dp = dst + 4 * (y * cx + x) as u64;
+                    let c = peek32(sp);
+                    let clear = (mask != 0 && peek8(mask + (y * w + sx) as u64) != 0) || (key != NONE && (c & 0xFFFFFF) == key);
+                    poke32(dp, if clear { 0 } else { c });
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        k += 1;
+    }
+    n
+}
+/// A mask bitmap's pixels as one byte each, nonzero where it is set (white), in the runtime's memory.
+fn mask_bytes<S: Sys>(s: &S, m: u64, w: i64, h: i64) -> u64 {
+    if m == 0 { return 0; }
+    let Some((px, mw, mh, _)) = bitmap_pixels(s, m) else { return 0; };
+    let out = keep((w * h) as u64 + 1);
+    let mut i = 0i64;
+    while i < w * h {
+        let (x, y) = (i % w, i / w);
+        poke8(out + i as u64, if x < mw && y < mh && peek32(px + 4 * (y * mw + x) as u64) & 0xFFFFFF != 0 { 1 } else { 0 });
+        i += 1;
+    }
+    give_back(px);
+    out
+}
+/// ImageList_Add: the bitmap's images, with the mask's transparency in a masked list. The first's index, or -1.
+pub fn ImageList_Add<S: Sys>(s: &S, h: u64, bitmap: u64, mask: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(NONE); }
+    let Some((px, w, hh, alpha)) = bitmap_pixels(s, bitmap) else { return Ok(NONE); };
+    let m = if peek(l + IL_FLAGS) & ILC_MASK != 0 { mask_bytes(s, mask, w, hh) } else { 0 };
+    let at = count(l);
+    let n = add_strip(s, l, at, px, w, hh, alpha, m, NONE);
+    give_back(px);
+    if m != 0 { give_back(m); }
+    if n == 0 { return Ok(NONE); }
+    poke(l + IL_COUNT, at + n);
+    stale(s, l);
+    Ok(at)
+}
+/// ImageList_AddMasked: the colour is transparent, with CLR_DEFAULT the top-left pixel's.
+pub fn ImageList_AddMasked<S: Sys>(s: &S, h: u64, bitmap: u64, key: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(NONE); }
+    let Some((px, w, hh, alpha)) = bitmap_pixels(s, bitmap) else { return Ok(NONE); };
+    let key = key & 0xFFFFFFFF;
+    // COLORREF is BGR in its bytes; the pixels are BGRA, so the key's red and blue swap.
+    let k = if key == CLR_DEFAULT { peek32(px) & 0xFFFFFF } else if key == CLR_NONE { NONE } else { ((key & 0xFF) << 16) | (key & 0xFF00) | ((key >> 16) & 0xFF) };
+    let at = count(l);
+    let n = add_strip(s, l, at, px, w, hh, alpha, 0, k);
+    give_back(px);
+    if n == 0 { return Ok(NONE); }
+    poke(l + IL_COUNT, at + n);
+    stale(s, l);
+    Ok(at)
+}
+pub fn ImageList_Replace<S: Sys>(s: &S, h: u64, i: u64, bitmap: u64, mask: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 || i >= count(l) { return Ok(0); }
+    let Some((px, w, hh, alpha)) = bitmap_pixels(s, bitmap) else { return Ok(0); };
+    let m = if peek(l + IL_FLAGS) & ILC_MASK != 0 { mask_bytes(s, mask, w, hh) } else { 0 };
+    let (cx, _) = size(l);
+    let w1 = if w > cx { cx } else { w };
+    let _ = add_strip(s, l, i, px, w1, hh, alpha, m, NONE);
+    give_back(px);
+    if m != 0 { give_back(m); }
+    stale(s, l);
+    Ok(1)
+}
+/// Pixels scaled into the list's size, with their alpha, by the average of the pixels each covers.
+fn scale_into(dst: u64, cx: i64, cy: i64, src: u64, w: i64, h: i64) {
+    let mut y = 0i64;
+    while y < cy {
+        let mut x = 0i64;
+        while x < cx {
+            let (x0, x1) = (x * w / cx, ((x + 1) * w + cx - 1) / cx);
+            let (y0, y1) = (y * h / cy, ((y + 1) * h + cy - 1) / cy);
+            let (mut b, mut g, mut r, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut yy = y0;
+            while yy < y1 && yy < h {
+                let mut xx = x0;
+                while xx < x1 && xx < w {
+                    let p = src + 4 * (yy * w + xx) as u64;
+                    b += peek8(p); g += peek8(p + 1); r += peek8(p + 2); a += peek8(p + 3); n += 1;
+                    xx += 1;
+                }
+                yy += 1;
+            }
+            let d = dst + 4 * (y * cx + x) as u64;
+            if n == 0 { poke32(d, 0); } else { poke8(d, b / n); poke8(d + 1, g / n); poke8(d + 2, r / n); poke8(d + 3, a / n); }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+/// ImageList_ReplaceIcon: an icon at i, or added with -1, scaled to the list's size. Its index, or -1.
+pub fn ImageList_ReplaceIcon<S: Sys>(s: &S, h: u64, i: u64, icon: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(NONE); }
+    let Some((px, w, hh)) = crate::icons::pixels_of(s, icon) else { return Ok(NONE); };
+    let i = i & 0xFFFFFFFF;
+    let at = if i == NONE { count(l) } else if i < count(l) { i } else { return Ok(NONE); };
+    if !room(l, at + 1) { return Ok(NONE); }
+    let (cx, cy) = size(l);
+    scale_into(pixels_of(l, at), cx, cy, px, w, hh);
+    if at == count(l) { poke(l + IL_COUNT, at + 1); }
+    stale(s, l);
+    Ok(at)
+}
+/// ImageList_Remove: one image, or all with -1.
+pub fn ImageList_Remove<S: Sys>(s: &S, h: u64, i: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(0); }
+    let i = i & 0xFFFFFFFF;
+    if i == NONE { poke(l + IL_COUNT, 0); stale(s, l); return Ok(1); }
+    let n = count(l);
+    if i >= n { return Ok(0); }
+    copy(pixels_of(l, i), pixels_of(l, i + 1), image_size(l) * (n - i - 1));
+    poke(l + IL_COUNT, n - 1);
+    stale(s, l);
+    Ok(1)
+}
+/// ImageList_Copy: ILCF_MOVE 0 copies the source image over the destination's, ILCF_SWAP 1 swaps them; in one list.
+pub fn ImageList_Copy<S: Sys>(s: &S, to: u64, ito: u64, from: u64, ifrom: u64, flags: u64) -> Answer {
+    let (a, b) = (list(s, to), list(s, from));
+    if a == 0 || a != b || ito >= count(a) || ifrom >= count(a) { return Ok(0); }
+    let n = image_size(a);
+    if flags & 1 != 0 {
+        let t = keep(n);
+        copy(t, pixels_of(a, ito), n);
+        copy(pixels_of(a, ito), pixels_of(a, ifrom), n);
+        copy(pixels_of(a, ifrom), t, n);
+        give_back(t);
+    } else { copy(pixels_of(a, ito), pixels_of(a, ifrom), n); }
+    stale(s, a);
+    Ok(1)
+}
+pub fn ImageList_Duplicate<S: Sys>(s: &S, h: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(0); }
+    let n = ImageList_Create(s, peek(l + IL_CX), peek(l + IL_CY), peek(l + IL_FLAGS), count(l), peek(l + IL_GROW))?;
+    let m = list(s, n);
+    if m == 0 { return Ok(0); }
+    let _ = room(m, count(l));
+    copy(peek(m + IL_PIXELS), peek(l + IL_PIXELS), image_size(l) * count(l));
+    poke(m + IL_COUNT, count(l));
+    poke(m + IL_BK, peek(l + IL_BK));
+    copy(m + IL_OVERLAYS, l + IL_OVERLAYS, 8 * 15);
+    Ok(n)
+}
+/// ImageList_SetOverlayImage: image i as overlay 1 to 15.
+pub fn ImageList_SetOverlayImage<S: Sys>(s: &S, h: u64, i: u64, overlay: u64) -> Answer {
+    let l = list(s, h);
+    let o = overlay & 0xFFFFFFFF;
+    if l == 0 || o < 1 || o > 15 { return Ok(0); }
+    poke(l + IL_OVERLAYS + 8 * (o - 1), i & 0xFFFFFFFF);
+    Ok(1)
+}
+
+/// An image drawn: at (x, y), dx by dy of it (0 for all), over `bk` (CLR_NONE for none, CLR_DEFAULT the list's),
+/// blended toward `fg` for ILD_BLEND25 and ILD_BLEND50 (CLR_DEFAULT the selection's colour), its overlay after.
+pub fn draw<S: Sys>(s: &S, l: u64, i: u64, dc: u64, x: i64, y: i64, dx: i64, dy: i64, bk: u64, fg: u64, style: u64) -> bool {
+    if i >= count(l) { return false; }
+    let (cx, cy) = size(l);
+    let (w, h) = (if dx > 0 && dx < cx { dx } else { cx }, if dy > 0 && dy < cy { dy } else { cy });
+    let bk = if bk == CLR_DEFAULT { peek(l + IL_BK) } else { bk };
+    if style & ILD_MASK != 0 {
+        // The mask alone: black where the image is, white elsewhere.
+        let t = keep(image_size(l));
+        let src = pixels_of(l, i);
+        let mut k = 0u64;
+        while k < (cx * cy) as u64 { poke32(t + 4 * k, if peek8(src + 4 * k + 3) > 127 { 0xFF000000 } else { 0xFFFFFFFF }); k += 1; }
+        gdi::draw_pixels(s, dc, x, y, w, h, t, cx as u64, cy as u64, false);
+        give_back(t);
+        return true;
+    }
+    if style & ILD_TRANSPARENT == 0 && bk != CLR_NONE { gdi::fill_color(s, dc, Rect::new(x, y, x + w, y + h), bk); }
+    let blend = if style & ILD_BLEND50 != 0 { 128u64 } else if style & ILD_BLEND25 != 0 { 64 } else { 0 };
+    if blend == 0 {
+        gdi::draw_pixels(s, dc, x, y, w, h, pixels_of(l, i), cx as u64, cy as u64, style & ILD_PRESERVEALPHA == 0 || true);
+    } else {
+        // Blended toward the colour, keeping the image's alpha.
+        let c = if fg == CLR_DEFAULT || fg == CLR_NONE { crate::look::color(s, 13) } else { fg };
+        let (cr, cg, cb) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
+        let t = keep(image_size(l));
+        let src = pixels_of(l, i);
+        let mut k = 0u64;
+        while k < (cx * cy) as u64 {
+            let p = src + 4 * k;
+            let a = peek8(p + 3);
+            let mix = |v: u64, target: u64| -> u64 { (v * (256 - blend) + (target * a / 255) * blend) / 256 };
+            poke8(t + 4 * k, mix(peek8(p), cb));
+            poke8(t + 4 * k + 1, mix(peek8(p + 1), cg));
+            poke8(t + 4 * k + 2, mix(peek8(p + 2), cr));
+            poke8(t + 4 * k + 3, a);
+            k += 1;
+        }
+        gdi::draw_pixels(s, dc, x, y, w, h, t, cx as u64, cy as u64, true);
+        give_back(t);
+    }
+    // The overlay: INDEXTOOVERLAYMASK's 4 bits at 8, unless ILD_IMAGE.
+    let overlay = (style >> 8) & 0xF;
+    if overlay != 0 && style & ILD_IMAGE == 0 {
+        let oi = peek(l + IL_OVERLAYS + 8 * (overlay - 1));
+        if oi < count(l) { gdi::draw_pixels(s, dc, x, y, w, h, pixels_of(l, oi), cx as u64, cy as u64, true); }
+    }
+    true
+}
+pub fn ImageList_Draw<S: Sys>(s: &S, h: u64, i: u64, dc: u64, x: u64, y: u64, style: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(0); }
+    Ok(if draw(s, l, i & 0xFFFFFFFF, dc, signed32(x) as i64, signed32(y) as i64, 0, 0, CLR_DEFAULT, CLR_DEFAULT, style & 0xFFFFFFFF) { 1 } else { 0 })
+}
+pub fn ImageList_DrawEx<S: Sys>(s: &S, h: u64, i: u64, dc: u64, x: u64, y: u64, dx: u64, dy: u64, bk: u64, fg: u64, style: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 { return Ok(0); }
+    Ok(if draw(s, l, i & 0xFFFFFFFF, dc, signed32(x) as i64, signed32(y) as i64, signed32(dx) as i64, signed32(dy) as i64, bk & 0xFFFFFFFF, fg & 0xFFFFFFFF, style & 0xFFFFFFFF) { 1 } else { 0 })
+}
+/// IMAGELISTDRAWPARAMS: cbSize 0, himl 8, i 16, hdcDst 24, x 32, y 36, cx 40, cy 44, xBitmap 48, yBitmap 52,
+/// rgbBk 56, rgbFg 60, fStyle 64, dwRop 68, fState 72, Frame 76, crEffect 80.
+pub fn ImageList_DrawIndirect<S: Sys>(s: &S, at: u64) -> Answer {
+    let l = list(s, s.r64(at + 8)?);
+    if l == 0 { return Ok(0); }
+    Ok(if draw(s, l, s.r32(at + 16)?, s.r64(at + 24)?, signed32(s.r32(at + 32)?) as i64, signed32(s.r32(at + 36)?) as i64,
+               signed32(s.r32(at + 40)?) as i64, signed32(s.r32(at + 44)?) as i64, s.r32(at + 56)?, s.r32(at + 60)?, s.r32(at + 64)?) { 1 } else { 0 })
+}
+/// ImageList_GetIcon: an icon of the image.
+pub fn ImageList_GetIcon<S: Sys>(s: &S, h: u64, i: u64, _flags: u64) -> Answer {
+    let l = list(s, h);
+    let i = i & 0xFFFFFFFF;
+    if l == 0 || i >= count(l) { return Ok(0); }
+    let (cx, cy) = size(l);
+    Ok(crate::icons::icon_from_pixels(s, pixels_of(l, i), cx, cy))
+}
+/// ImageList_GetImageInfo: IMAGEINFO's hbmImage 0, hbmMask 8, rcImage 24. The bitmaps are made from the list,
+/// all its images in a row, and are the list's to free.
+pub fn ImageList_GetImageInfo<S: Sys>(s: &S, h: u64, i: u64, to: u64) -> Answer {
+    let l = list(s, h);
+    let i = i & 0xFFFFFFFF;
+    if l == 0 || i >= count(l) || to == 0 { return Ok(0); }
+    let (cx, cy) = size(l);
+    if peek(l + IL_BITMAP) == 0 {
+        let n = count(l) as i64;
+        let row = keep(image_size(l) * count(l));
+        let mask = keep(image_size(l) * count(l));
+        let mut k = 0i64;
+        while k < n {
+            let src = pixels_of(l, k as u64);
+            let mut y = 0i64;
+            while y < cy {
+                copy(row + 4 * (y * cx * n + k * cx) as u64, src + 4 * (y * cx) as u64, 4 * cx as u64);
+                let mut x = 0i64;
+                while x < cx { poke32(mask + 4 * (y * cx * n + k * cx + x) as u64, if peek8(src + 4 * (y * cx + x) as u64 + 3) > 127 { 0 } else { 0xFFFFFF }); x += 1; }
+                y += 1;
+            }
+            k += 1;
+        }
+        poke(l + IL_BITMAP, gdi::bitmap_from_pixels(s, row, cx * n, cy));
+        poke(l + IL_MASK_BITMAP, gdi::bitmap_from_pixels(s, mask, cx * n, cy));
+        give_back(row);
+        give_back(mask);
+    }
+    s.w64(to, peek(l + IL_BITMAP))?;
+    s.w64(to + 8, peek(l + IL_MASK_BITMAP))?;
+    s.w32(to + 16, 0)?;
+    s.w32(to + 20, 0)?;
+    window::write_rect(s, to + 24, Rect::new(cx * i as i64, 0, cx * (i as i64 + 1), cy))?;
+    Ok(1)
+}
+/// ImageList_LoadImageW: a bitmap resource (or icon, or a file with LR_LOADFROMFILE) cut into images cx wide,
+/// with `key` transparent (CLR_DEFAULT the top-left pixel's, CLR_NONE none).
+pub fn ImageList_LoadImageW<S: Sys>(s: &S, instance: u64, name: u64, cx: u64, grow: u64, key: u64, kind: u64, flags: u64) -> Answer {
+    let image = crate::icons::LoadImageW(s, instance, name, kind, 0, 0, flags | 0x2000)?;
+    if image == 0 { return Ok(0); }
+    let r = load_from(s, image, cx, grow, key, kind);
+    if kind & 0xFFFFFFFF == 0 { let _ = gdi::DeleteObject(s, image); } else { let _ = crate::icons::DestroyIcon(s, image); }
+    r
+}
+pub fn ImageList_LoadImageA<S: Sys>(s: &S, instance: u64, name: u64, cx: u64, grow: u64, key: u64, kind: u64, flags: u64) -> Answer {
+    let image = crate::icons::LoadImageA(s, instance, name, kind, 0, 0, flags | 0x2000)?;
+    if image == 0 { return Ok(0); }
+    let r = load_from(s, image, cx, grow, key, kind);
+    if kind & 0xFFFFFFFF == 0 { let _ = gdi::DeleteObject(s, image); } else { let _ = crate::icons::DestroyIcon(s, image); }
+    r
+}
+fn load_from<S: Sys>(s: &S, image: u64, cx: u64, grow: u64, key: u64, kind: u64) -> Answer {
+    if kind & 0xFFFFFFFF != 0 {
+        let (w, h) = crate::icons::icon_size(s, image);
+        let cx = if signed32(cx) > 0 { signed32(cx) as i64 } else { w };
+        let l = ImageList_Create(s, cx as u64, h as u64, 0x21, 1, grow)?;
+        let _ = ImageList_ReplaceIcon(s, l, NONE, image)?;
+        return Ok(l);
+    }
+    let Some((w, h, _)) = gdi::bitmap_size(s, image) else { return Ok(0); };
+    let cx = if signed32(cx) > 0 { signed32(cx) as i64 } else { h };
+    let masked = key & 0xFFFFFFFF != CLR_NONE;
+    let l = ImageList_Create(s, cx as u64, h as u64, 0x20 | if masked { ILC_MASK } else { 0 }, (w / cx) as u64, grow)?;
+    if l == 0 { return Ok(0); }
+    if masked { let _ = ImageList_AddMasked(s, l, image, key)?; } else { let _ = ImageList_Add(s, l, image, 0)?; }
+    Ok(l)
+}
+/// ImageList_Merge: one image of the first list with one of the second over it, offset by (dx, dy).
+pub fn ImageList_Merge<S: Sys>(s: &S, h1: u64, i1: u64, h2: u64, i2: u64, dx: u64, dy: u64) -> Answer {
+    let (a, b) = (list(s, h1), list(s, h2));
+    let (i1, i2) = (i1 & 0xFFFFFFFF, i2 & 0xFFFFFFFF);
+    if a == 0 || b == 0 || i1 >= count(a) || i2 >= count(b) { return Ok(0); }
+    let (ax, ay) = size(a);
+    let (bx, by) = size(b);
+    let (ox, oy) = (signed32(dx) as i64, signed32(dy) as i64);
+    let (l, t) = (if ox < 0 { ox } else { 0 }, if oy < 0 { oy } else { 0 });
+    let (r, bt) = (if ax > ox + bx { ax } else { ox + bx }, if ay > oy + by { ay } else { oy + by });
+    let (w, h) = (r - l, bt - t);
+    let n = ImageList_Create(s, w as u64, h as u64, 0x21, 1, 1)?;
+    let m = list(s, n);
+    if m == 0 { return Ok(0); }
+    let _ = room(m, 1);
+    let dst = pixels_of(m, 0);
+    fill(dst, 0, image_size(m));
+    let put = |src: u64, sw: i64, sh: i64, px: i64, py: i64| {
+        let mut y = 0i64;
+        while y < sh {
+            let mut x = 0i64;
+            while x < sw {
+                let sp = src + 4 * (y * sw + x) as u64;
+                let dp = dst + 4 * ((py + y) * w + px + x) as u64;
+                let sa = peek8(sp + 3);
+                let mut c = 0u64;
+                while c < 4 { poke8(dp + c, peek8(sp + c) + peek8(dp + c) * (255 - sa) / 255); c += 1; }
+                x += 1;
+            }
+            y += 1;
+        }
+    };
+    put(pixels_of(a, i1), ax, ay, -l, -t);
+    put(pixels_of(b, i2), bx, by, ox - l, oy - t);
+    poke(m + IL_COUNT, 1);
+    Ok(n)
+}
+
+// Dragging: one drag image for the process, drawn over the window that the drag is locked to.
+
+fn drag<S: Sys>(s: &S) -> u64 {
+    let mut d = s.p(DRAG_IMAGE);
+    if d == 0 { d = keep(96); s.set_p(DRAG_IMAGE, d); }
+    d
+}
+// The drag's record: list 0, hot spot 8 and 16, window 24, place 32 and 40, shown 48, drawn rectangle 56..88.
+pub fn ImageList_BeginDrag<S: Sys>(s: &S, h: u64, i: u64, hx: u64, hy: u64) -> Answer {
+    let l = list(s, h);
+    if l == 0 || (i & 0xFFFFFFFF) >= count(l) { return Ok(0); }
+    let d = drag(s);
+    if peek(d) != 0 { let _ = ImageList_Destroy(s, peek(d)); }
+    let copy_h = ImageList_Create(s, peek(l + IL_CX), peek(l + IL_CY), 0x21, 1, 1)?;
+    let c = list(s, copy_h);
+    if c == 0 { return Ok(0); }
+    let _ = room(c, 1);
+    copy(pixels_of(c, 0), pixels_of(l, i & 0xFFFFFFFF), image_size(l));
+    poke(c + IL_COUNT, 1);
+    poke(d, copy_h);
+    poke(d + 8, signed32(hx) as u64);
+    poke(d + 16, signed32(hy) as u64);
+    poke(d + 48, 0);
+    Ok(1)
+}
+fn drag_erase<S: Sys>(s: &S, d: u64) {
+    let w = window::record(s, peek(d + 24));
+    if peek(d + 48) == 0 { return; }
+    poke(d + 48, 0);
+    let r = Rect::new(peek(d + 56) as i64, peek(d + 64) as i64, peek(d + 72) as i64, peek(d + 80) as i64);
+    if w != 0 {
+        let mark = window::room_mark(s);
+        let at = window::room(s, 16);
+        let _ = window::write_rect(s, at, r);
+        // RDW_INVALIDATE 1 | RDW_ERASE 4 | RDW_UPDATENOW 0x100 | RDW_ALLCHILDREN 0x80, of the window's whole.
+        let _ = crate::paint::RedrawWindow(s, window::handle(w), at, 0, 0x185 | 0x400);
+        window::room_back(s, mark);
+    }
+}
+fn drag_draw<S: Sys>(s: &S, d: u64) {
+    let l = list(s, peek(d));
+    let w = window::record(s, peek(d + 24));
+    if l == 0 || w == 0 { return; }
+    let (cx, cy) = size(l);
+    let x = peek(d + 32) as i64 - peek(d + 8) as i64;
+    let y = peek(d + 40) as i64 - peek(d + 16) as i64;
+    let dc = crate::paint::GetDCEx(s, window::handle(w), 0, 0x403).unwrap_or(0);
+    if dc == 0 { return; }
+    let _ = draw(s, l, 0, dc, x, y, 0, 0, CLR_NONE, CLR_DEFAULT, ILD_BLEND50 | ILD_TRANSPARENT);
+    let _ = crate::paint::ReleaseDC(s, window::handle(w), dc);
+    poke(d + 48, 1);
+    poke(d + 56, x as u64); poke(d + 64, y as u64); poke(d + 72, (x + cx) as u64); poke(d + 80, (y + cy) as u64);
+}
+/// ImageList_DragEnter: the drag image shown over a window (its frame's coordinates), or the desktop's.
+pub fn ImageList_DragEnter<S: Sys>(s: &S, h: u64, x: u64, y: u64) -> Answer {
+    let d = drag(s);
+    if peek(d) == 0 { return Ok(0); }
+    poke(d + 24, h);
+    poke(d + 32, signed32(x) as u64);
+    poke(d + 40, signed32(y) as u64);
+    drag_draw(s, d);
+    Ok(1)
+}
+pub fn ImageList_DragMove<S: Sys>(s: &S, x: u64, y: u64) -> Answer {
+    let d = drag(s);
+    if peek(d) == 0 { return Ok(0); }
+    let shown = peek(d + 48) != 0;
+    drag_erase(s, d);
+    poke(d + 32, signed32(x) as u64);
+    poke(d + 40, signed32(y) as u64);
+    if shown { drag_draw(s, d); }
+    Ok(1)
+}
+pub fn ImageList_DragLeave<S: Sys>(s: &S, _h: u64) -> Answer { let d = drag(s); drag_erase(s, d); Ok(1) }
+pub fn ImageList_DragShowNolock<S: Sys>(s: &S, show: u64) -> Answer {
+    let d = drag(s);
+    if peek(d) == 0 { return Ok(0); }
+    if show & 0xFFFFFFFF != 0 { if peek(d + 48) == 0 { drag_draw(s, d); } } else { drag_erase(s, d); }
+    Ok(1)
+}
+pub fn ImageList_EndDrag<S: Sys>(s: &S) -> Answer {
+    let d = drag(s);
+    drag_erase(s, d);
+    if peek(d) != 0 { let _ = ImageList_Destroy(s, peek(d)); poke(d, 0); }
+    Ok(0)
+}
+/// ImageList_SetDragCursorImage: a second image merged into the drag image at (dx, dy) from its hot spot.
+pub fn ImageList_SetDragCursorImage<S: Sys>(s: &S, h: u64, i: u64, dx: u64, dy: u64) -> Answer {
+    let d = drag(s);
+    if peek(d) == 0 { return Ok(0); }
+    let merged = ImageList_Merge(s, peek(d), 0, h, i, dx, dy)?;
+    if merged == 0 { return Ok(0); }
+    let shown = peek(d + 48) != 0;
+    drag_erase(s, d);
+    let _ = ImageList_Destroy(s, peek(d));
+    poke(d, merged);
+    if shown { drag_draw(s, d); }
+    Ok(1)
+}
+/// ImageList_GetDragImage: the drag's list, with where the drag is and its hot spot.
+pub fn ImageList_GetDragImage<S: Sys>(s: &S, at: u64, hot: u64) -> Answer {
+    let d = drag(s);
+    if peek(d) == 0 { return Ok(0); }
+    if at != 0 { s.w32(at, peek(d + 32) & 0xFFFFFFFF)?; s.w32(at + 4, peek(d + 40) & 0xFFFFFFFF)?; }
+    if hot != 0 { s.w32(hot, peek(d + 8) & 0xFFFFFFFF)?; s.w32(hot + 4, peek(d + 16) & 0xFFFFFFFF)?; }
+    Ok(peek(d))
+}
+/// ImageList_Read, ImageList_Write and their Ex forms read and write image lists in IStreams, in the format of
+/// comctl32's own files, which Mast doesn't yet. Partial: they fail.
+pub fn ImageList_Read<S: Sys>(_s: &S, _stream: u64) -> Answer { Ok(0) }
+pub fn ImageList_Write<S: Sys>(_s: &S, _h: u64, _stream: u64) -> Answer { Ok(0) }
+pub fn ImageList_ReadEx<S: Sys>(_s: &S, _flags: u64, _stream: u64, _riid: u64, to: u64) -> Answer { let _ = to; Ok(0x80004001) }
+pub fn ImageList_WriteEx<S: Sys>(_s: &S, _h: u64, _flags: u64, _stream: u64) -> Answer { Ok(0x80004001) }
+/// HIMAGELIST_QueryInterface and ImageList_CoCreateInstance: the IImageList interface of an image list. Partial:
+/// Mast's image lists are used through their functions only.
+pub fn HIMAGELIST_QueryInterface<S: Sys>(s: &S, _h: u64, _riid: u64, to: u64) -> Answer { if to != 0 { s.w64(to, 0)?; } Ok(0x80004002) }
+pub fn ImageList_CoCreateInstance<S: Sys>(s: &S, _clsid: u64, _outer: u64, _riid: u64, to: u64) -> Answer { if to != 0 { s.w64(to, 0)?; } Ok(0x80040154) }
+pub fn ImageList_SetColorTable<S: Sys>(_s: &S, _h: u64, _start: u64, count: u64, _colors: u64) -> Answer { Ok(count & 0xFFFFFFFF) }

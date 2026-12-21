@@ -1,0 +1,229 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Regions: sets of pixels as lists of rectangles that don't overlap, for windows' update and visible areas and
+//! for gdi32's HRGN. A region is a kept record: how many rectangles, room for how many, and where they are, each
+//! four i64s, left, top, right and bottom, the right and bottom outside.
+
+use crate::own::{copy, give_back, keep};
+use crate::state::*;
+
+const COUNT: u64 = 0;
+const ROOM: u64 = 8;
+const RECTS: u64 = 16;
+const SIZE: u64 = 24;
+
+#[derive(Clone, Copy)]
+pub struct Rect { pub l: i64, pub t: i64, pub r: i64, pub b: i64 }
+
+impl Rect {
+    pub fn new(l: i64, t: i64, r: i64, b: i64) -> Rect { Rect { l, t, r, b } }
+    pub fn empty(self) -> bool { self.l >= self.r || self.t >= self.b }
+    pub fn and(self, o: Rect) -> Rect {
+        Rect { l: if self.l > o.l { self.l } else { o.l }, t: if self.t > o.t { self.t } else { o.t },
+               r: if self.r < o.r { self.r } else { o.r }, b: if self.b < o.b { self.b } else { o.b } }
+    }
+    pub fn or(self, o: Rect) -> Rect {
+        if self.empty() { return o; }
+        if o.empty() { return self; }
+        Rect { l: if self.l < o.l { self.l } else { o.l }, t: if self.t < o.t { self.t } else { o.t },
+               r: if self.r > o.r { self.r } else { o.r }, b: if self.b > o.b { self.b } else { o.b } }
+    }
+    pub fn moved(self, dx: i64, dy: i64) -> Rect { Rect { l: self.l + dx, t: self.t + dy, r: self.r + dx, b: self.b + dy } }
+    pub fn has(self, x: i64, y: i64) -> bool { x >= self.l && x < self.r && y >= self.t && y < self.b }
+    pub fn width(self) -> i64 { self.r - self.l }
+    pub fn height(self) -> i64 { self.b - self.t }
+}
+
+pub fn new() -> u64 { let r = keep(SIZE); poke(r + ROOM, 0); r }
+pub fn of(rect: Rect) -> u64 { let r = new(); add(r, rect); r }
+pub fn free(r: u64) { if r == 0 { return; } let at = peek(r + RECTS); if at != 0 { give_back(at); } give_back(r); }
+pub fn count(r: u64) -> u64 { peek(r + COUNT) }
+pub fn get(r: u64, i: u64) -> Rect {
+    let p = peek(r + RECTS) + 32 * i;
+    Rect { l: peek(p) as i64, t: peek(p + 8) as i64, r: peek(p + 16) as i64, b: peek(p + 24) as i64 }
+}
+fn set(r: u64, i: u64, x: Rect) {
+    let p = peek(r + RECTS) + 32 * i;
+    poke(p, x.l as u64); poke(p + 8, x.t as u64); poke(p + 16, x.r as u64); poke(p + 24, x.b as u64);
+}
+fn push(r: u64, x: Rect) {
+    if x.empty() { return; }
+    let n = peek(r + COUNT);
+    if n == peek(r + ROOM) {
+        let room = if n < 8 { 8 } else { 2 * n };
+        let at = keep(32 * room);
+        let old = peek(r + RECTS);
+        if old != 0 { copy(at, old, 32 * n); give_back(old); }
+        poke(r + RECTS, at);
+        poke(r + ROOM, room);
+    }
+    set(r, n, x);
+    poke(r + COUNT, n + 1);
+}
+pub fn clear(r: u64) { poke(r + COUNT, 0); }
+pub fn is_empty(r: u64) -> bool { peek(r + COUNT) == 0 }
+pub fn assign(to: u64, from: u64) {
+    if to == from { return; }
+    clear(to);
+    let n = count(from);
+    let mut i = 0u64;
+    while i < n { push(to, get(from, i)); i += 1; }
+}
+pub fn copied(from: u64) -> u64 { let r = new(); assign(r, from); r }
+pub fn set_rect(r: u64, x: Rect) { clear(r); push(r, x); }
+
+/// The rectangle's pixels taken out.
+pub fn cut(r: u64, c: Rect) {
+    if c.empty() { return; }
+    let n = count(r);
+    let mut i = 0u64;
+    let mut kept = 0u64;
+    // Pieces go at the end and are looked at again only if they come before `n`; the list is squeezed as it goes.
+    let extra = new();
+    while i < n {
+        let x = get(r, i);
+        let o = x.and(c);
+        if o.empty() { set(r, kept, x); kept += 1; }
+        else {
+            push(extra, Rect::new(x.l, x.t, x.r, c.t));
+            push(extra, Rect::new(x.l, c.b, x.r, x.b));
+            push(extra, Rect::new(x.l, o.t, c.l, o.b));
+            push(extra, Rect::new(c.r, o.t, x.r, o.b));
+        }
+        i += 1;
+    }
+    poke(r + COUNT, kept);
+    let m = count(extra);
+    let mut j = 0u64;
+    while j < m { push(r, get(extra, j)); j += 1; }
+    free(extra);
+}
+/// The rectangle's pixels added.
+pub fn add(r: u64, x: Rect) { if x.empty() { return; } cut(r, x); push(r, x); merge(r); }
+/// Only the pixels inside the rectangle kept.
+pub fn and_rect(r: u64, c: Rect) {
+    let n = count(r);
+    let mut i = 0u64;
+    let mut kept = 0u64;
+    while i < n {
+        let x = get(r, i).and(c);
+        if !x.empty() { set(r, kept, x); kept += 1; }
+        i += 1;
+    }
+    poke(r + COUNT, kept);
+}
+pub fn offset(r: u64, dx: i64, dy: i64) {
+    let n = count(r);
+    let mut i = 0u64;
+    while i < n { set(r, i, get(r, i).moved(dx, dy)); i += 1; }
+}
+pub fn bounds(r: u64) -> Rect {
+    let n = count(r);
+    let mut b = Rect::new(0, 0, 0, 0);
+    let mut i = 0u64;
+    while i < n { b = b.or(get(r, i)); i += 1; }
+    b
+}
+pub fn has(r: u64, x: i64, y: i64) -> bool {
+    let n = count(r);
+    let mut i = 0u64;
+    while i < n { if get(r, i).has(x, y) { return true; } i += 1; }
+    false
+}
+/// Whether any of the rectangle's pixels are in the region.
+pub fn touches(r: u64, c: Rect) -> bool {
+    let n = count(r);
+    let mut i = 0u64;
+    while i < n { if !get(r, i).and(c).empty() { return true; } i += 1; }
+    false
+}
+pub fn area(r: u64) -> i64 {
+    let n = count(r);
+    let mut a = 0i64;
+    let mut i = 0u64;
+    while i < n { let x = get(r, i); a += x.width() * x.height(); i += 1; }
+    a
+}
+pub fn equal(a: u64, b: u64) -> bool {
+    if area(a) != area(b) { return false; }
+    let d = copied(a);
+    let n = count(b);
+    let mut i = 0u64;
+    while i < n { cut(d, get(b, i)); i += 1; }
+    let same = is_empty(d);
+    free(d);
+    same
+}
+
+/// Neighbours of the same rows or columns made one, so that lists stay short.
+fn merge(r: u64) {
+    let mut again = true;
+    while again {
+        again = false;
+        let n = count(r);
+        let mut i = 0u64;
+        while i < n && !again {
+            let a = get(r, i);
+            let mut j = i + 1;
+            while j < n {
+                let b = get(r, j);
+                let joined = if a.l == b.l && a.r == b.r && (a.b == b.t || b.b == a.t) { Some(a.or(b)) }
+                    else if a.t == b.t && a.b == b.b && (a.r == b.l || b.r == a.l) { Some(a.or(b)) }
+                    else { None };
+                if let Some(x) = joined {
+                    set(r, i, x);
+                    set(r, j, get(r, n - 1));
+                    poke(r + COUNT, n - 1);
+                    again = true;
+                    break;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// CombineRgn's modes: RGN_AND 1, RGN_OR 2, RGN_XOR 3, RGN_DIFF 4, RGN_COPY 5. `to` may be `a` or `b`.
+pub fn combine(to: u64, a: u64, b: u64, mode: u64) {
+    let out = new();
+    match mode {
+        1 => {
+            let (n, m) = (count(a), count(b));
+            let mut i = 0u64;
+            while i < n {
+                let x = get(a, i);
+                let mut j = 0u64;
+                while j < m { push(out, x.and(get(b, j))); j += 1; }
+                i += 1;
+            }
+            merge(out);
+        }
+        2 => { assign(out, a); let m = count(b); let mut j = 0u64; while j < m { add(out, get(b, j)); j += 1; } }
+        3 => {
+            let d1 = copied(a);
+            let m = count(b);
+            let mut j = 0u64;
+            while j < m { cut(d1, get(b, j)); j += 1; }
+            let d2 = copied(b);
+            let n = count(a);
+            let mut i = 0u64;
+            while i < n { cut(d2, get(a, i)); i += 1; }
+            assign(out, d1);
+            let k = count(d2);
+            let mut q = 0u64;
+            while q < k { push(out, get(d2, q)); q += 1; }
+            merge(out);
+            free(d1);
+            free(d2);
+        }
+        4 => { assign(out, a); let m = count(b); let mut j = 0u64; while j < m { cut(out, get(b, j)); j += 1; } merge(out); }
+        _ => assign(out, a),
+    }
+    assign(to, out);
+    free(out);
+}
+
+/// The region's rectangles as a list for the drawing's targets: four i64s each.
+pub fn list(r: u64) -> (u64, u64) { (peek(r + RECTS), count(r)) }

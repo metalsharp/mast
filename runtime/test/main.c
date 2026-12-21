@@ -16,6 +16,7 @@ uint64_t x86_version(void) { return 0; }
 uint64_t x86_counts(void) { return 0; }
 uint64_t x86_wants_collect(void) { return 0; }
 uint64_t mast_span_quick(uint64_t t, uint64_t at, uint64_t size, uint64_t need) { return 0; }
+uint64_t mast_ui(uint64_t w, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { return 0; }
 uint64_t x86_collect(uint64_t *state) { return 0; }
 uint64_t x86_cache(uint64_t what) { return 0; }
 uint64_t mast_keychain_names(uint64_t *out) { return 0; }

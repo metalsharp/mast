@@ -1,0 +1,462 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Scroll bars: those of windows with WS_HSCROLL and WS_VSCROLL, and the ScrollBar control.
+//!
+//! A bar is its range, page, position, the thumb's place while it is dragged, and which arrows are disabled. It is
+//! drawn flat: a light track, grey arrows and a rounded grey thumb. Pressing it captures the mouse and sends
+//! WM_HSCROLL or WM_VSCROLL as Windows does: at once, then again after a pause, then every 50 ms while it is held.
+
+use crate::effects::*;
+use crate::look;
+use crate::own::{fill, keep};
+use crate::region::Rect;
+use crate::state::*;
+use crate::window::{self, handle, record, W_STYLE, W_SCROLL, W_STATE, W_PARENT, W_CL, W_CT, WS_VSCROLL, WS_HSCROLL, WS_DISABLED,
+                    SCROLL_SIZE};
+
+// A bar's record.
+const B_MIN: u64 = 0;
+const B_MAX: u64 = 8;
+const B_PAGE: u64 = 16;
+const B_POS: u64 = 24;
+const B_TRACK: u64 = 32;
+const B_DISABLED: u64 = 40;
+const B_DRAGGING: u64 = 48;
+const B_PRESSED: u64 = 56;
+const B_SIZE: u64 = 64;
+
+const SB_HORZ: u64 = 0;
+const SB_VERT: u64 = 1;
+const SB_CTL: u64 = 2;
+const SB_BOTH: u64 = 3;
+
+// The parts of a bar.
+const PART_NONE: u64 = 0;
+const PART_BACK: u64 = 1;
+const PART_PAGE_BACK: u64 = 2;
+const PART_THUMB: u64 = 3;
+const PART_PAGE_ON: u64 = 4;
+const PART_ON: u64 = 5;
+
+/// A window's bars' records, made with its defaults of 0 to 100.
+pub fn init<S: Sys>(_s: &S, w: u64) {
+    if peek(w + W_SCROLL) != 0 { return; }
+    let r = keep(2 * B_SIZE);
+    poke(r + B_MAX, 100);
+    poke(r + B_SIZE + B_MAX, 100);
+    poke(w + W_SCROLL, r);
+}
+fn is_control(w: u64) -> bool { let c = window::class_of_window(w); c != 0 && peek(c + window::C_BUILTIN) == window::B_SCROLLBAR }
+/// The record of a window's bar, or a ScrollBar control's own.
+fn bar_of<S: Sys>(s: &S, w: u64, bar: u64) -> u64 {
+    if bar == SB_CTL {
+        if !is_control(w) { return 0; }
+        let mut r = peek(w + W_STATE);
+        if r == 0 { r = keep(B_SIZE); poke(w + W_STATE, r); }
+        return r;
+    }
+    if bar > SB_VERT { return 0; }
+    init(s, w);
+    peek(w + W_SCROLL) + B_SIZE * bar
+}
+fn range_of(b: u64) -> (i64, i64, i64, i64) { (signed32(peek(b + B_MIN)) as i64, signed32(peek(b + B_MAX)) as i64, peek(b + B_PAGE) as i64, signed32(peek(b + B_POS)) as i64) }
+/// The highest position: the range's end less a page.
+fn top_pos(b: u64) -> i64 {
+    let (min, max, page, _) = range_of(b);
+    let v = max - if page > 0 { page - 1 } else { 0 };
+    if v < min { min } else { v }
+}
+fn clamp(b: u64) {
+    let (min, _, _, pos) = range_of(b);
+    let top = top_pos(b);
+    let p = if pos < min { min } else if pos > top { top } else { pos };
+    poke(b + B_POS, (p as u64) & 0xFFFFFFFF);
+}
+/// Whether a bar has anything to scroll.
+fn scrolls(b: u64) -> bool { let (min, max, page, _) = range_of(b); max > min && (page == 0 || page <= max - min) }
+
+// Geometry: along the bar, its length, the arrows' length, and the thumb's start and length (0 when there is no
+// thumb).
+
+#[derive(Clone, Copy)]
+struct Parts { length: i64, arrow: i64, thumb_at: i64, thumb: i64 }
+fn parts(b: u64, length: i64, thickness: i64, enabled: bool) -> Parts {
+    let arrow = if length < 2 * thickness { length / 2 } else { thickness };
+    let track = length - 2 * arrow;
+    let (min, max, page, pos) = range_of(b);
+    if !enabled || !scrolls(b) || track < 8 { return Parts { length, arrow, thumb_at: arrow, thumb: 0 }; }
+    let size = (max - min + 1) as i64;
+    let mut thumb = if page > 0 { track * page / size } else { thickness };
+    if thumb < 8 { thumb = 8; }
+    if thumb > track { thumb = track; }
+    let span = top_pos(b) - min;
+    let shown = if peek(b + B_DRAGGING) != 0 { signed32(peek(b + B_TRACK)) as i64 } else { pos };
+    let at = if span > 0 { arrow + (shown - min) * (track - thumb) / span } else { arrow };
+    Parts { length, arrow, thumb_at: at, thumb }
+}
+fn part_at(p: Parts, along: i64) -> u64 {
+    if along < 0 || along >= p.length { return PART_NONE; }
+    if along < p.arrow { return PART_BACK; }
+    if along >= p.length - p.arrow { return PART_ON; }
+    if p.thumb == 0 { return PART_PAGE_ON; }
+    if along < p.thumb_at { return PART_PAGE_BACK; }
+    if along < p.thumb_at + p.thumb { return PART_THUMB; }
+    PART_PAGE_ON
+}
+
+/// Draws a bar in `r` of a DC.
+fn draw<S: Sys>(s: &S, dc: u64, r: Rect, b: u64, vertical: bool, enabled: bool) {
+    let length = if vertical { r.height() } else { r.width() };
+    let thickness = if vertical { r.width() } else { r.height() };
+    let p = parts(b, length, thickness, enabled);
+    let pressed = peek(b + B_PRESSED);
+    look::fill(s, dc, r, 0xF0F0F0);
+    let piece = |from: i64, to: i64| -> Rect { if vertical { Rect::new(r.l, r.t + from, r.r, r.t + to) } else { Rect::new(r.l + from, r.t, r.l + to, r.b) } };
+    let disabled = peek(b + B_DISABLED);
+    let usable = enabled && scrolls(b);
+    let back = piece(0, p.arrow);
+    let on = piece(p.length - p.arrow, p.length);
+    if pressed == PART_BACK { look::fill(s, dc, back, 0xDADADA); }
+    if pressed == PART_ON { look::fill(s, dc, on, 0xDADADA); }
+    if pressed == PART_PAGE_BACK && p.thumb != 0 { look::fill(s, dc, piece(p.arrow, p.thumb_at), 0xE2E2E2); }
+    if pressed == PART_PAGE_ON && p.thumb != 0 { look::fill(s, dc, piece(p.thumb_at + p.thumb, p.length - p.arrow), 0xE2E2E2); }
+    let arrow_color = |off: bool| -> u64 { if !usable || off { 0xBFBFBF } else { 0x606060 } };
+    look::arrow(s, dc, back, if vertical { 0 } else { 2 }, arrow_color(disabled & 1 != 0));
+    look::arrow(s, dc, on, if vertical { 1 } else { 3 }, arrow_color(disabled & 2 != 0));
+    if p.thumb != 0 {
+        let t = piece(p.thumb_at, p.thumb_at + p.thumb);
+        let inset = if vertical { Rect::new(t.l + 3, t.t + 1, t.r - 3, t.b - 1) } else { Rect::new(t.l + 1, t.t + 3, t.r - 1, t.b - 3) };
+        let c = if pressed == PART_THUMB { 0x8F8F8F } else { 0xBDBDBD };
+        let pen = crate::gdi::stock_handle(8);
+        let brush = crate::gdi::solid_brush(s, c);
+        let old_pen = crate::gdi::SelectObject(s, dc, pen).unwrap_or(0);
+        let old_brush = crate::gdi::SelectObject(s, dc, brush).unwrap_or(0);
+        let round = if vertical { inset.width() } else { inset.height() };
+        let _ = crate::gdi::RoundRect(s, dc, inset.l as u64, inset.t as u64, (inset.r + 1) as u64, (inset.b + 1) as u64, round as u64, round as u64);
+        if old_pen != 0 { let _ = crate::gdi::SelectObject(s, dc, old_pen); }
+        if old_brush != 0 { let _ = crate::gdi::SelectObject(s, dc, old_brush); }
+        let _ = crate::gdi::DeleteObject(s, brush);
+    }
+}
+/// A window's bar, drawn by WM_NCPAINT, in `r` of its window's DC.
+pub fn draw_window_bar<S: Sys>(s: &S, w: u64, dc: u64, r: Rect, vertical: bool) {
+    let b = bar_of(s, w, if vertical { SB_VERT } else { SB_HORZ });
+    if b == 0 { return; }
+    draw(s, dc, r, b, vertical, peek(w + W_STYLE) & WS_DISABLED == 0);
+}
+fn redraw<S: Sys>(s: &S, w: u64, bar: u64) {
+    if bar == SB_CTL { crate::paint::invalidate(s, w, 0, false, 0, false); return; }
+    let _ = crate::defproc::paint_frame(s, w);
+}
+
+/// Shows or hides a window's bars, as its style says, and lays its client area out again.
+fn show_bars<S: Sys>(s: &S, w: u64, bar: u64, on: bool) -> Result<(), Fault> {
+    let style = peek(w + W_STYLE);
+    let bits = match bar { SB_HORZ => WS_HSCROLL, SB_VERT => WS_VSCROLL, _ => WS_HSCROLL | WS_VSCROLL };
+    let new = if on { style | bits } else { style & !bits };
+    if new == style { return Ok(()); }
+    // Showing a bar shrinks the client area, which can make the content fit and hide it again, and so on: while a
+    // change of the window's bars is being handled, a bar is shown but not hidden, as Windows settles.
+    let depth = peek(w + window::W_BAR_DEPTH);
+    if depth > 0 && !on { return Ok(()); }
+    poke(w + W_STYLE, new);
+    if depth > 3 { return Ok(()); }
+    poke(w + window::W_BAR_DEPTH, depth + 1);
+    let r = window::SetWindowPos(s, handle(w), 0, 0, 0, 0, 0, window::SWP_NOMOVE | window::SWP_NOSIZE | window::SWP_NOZORDER | window::SWP_NOACTIVATE | window::SWP_FRAMECHANGED);
+    poke(w + window::W_BAR_DEPTH, depth);
+    let _ = r?;
+    Ok(())
+}
+/// After a change: a window's bar shown if it scrolls and hidden if not, unless it stays disabled.
+fn after_change<S: Sys>(s: &S, w: u64, bar: u64, b: u64, keep_shown: bool, redraw_it: bool) -> Result<(), Fault> {
+    if bar != SB_CTL {
+        let wanted = scrolls(b) || keep_shown;
+        let bit = if bar == SB_HORZ { WS_HSCROLL } else { WS_VSCROLL };
+        let has = peek(w + W_STYLE) & bit != 0;
+        if wanted != has { show_bars(s, w, bar, wanted)?; return Ok(()); }
+    }
+    if redraw_it { redraw(s, w, bar); }
+    Ok(())
+}
+
+/// SCROLLINFO: cbSize 0, fMask 4 (SIF_RANGE 1, SIF_PAGE 2, SIF_POS 4, SIF_DISABLENOSCROLL 8, SIF_TRACKPOS 0x10),
+/// nMin 8, nMax 12, nPage 16, nPos 20, nTrackPos 24.
+pub fn SetScrollInfo<S: Sys>(s: &S, h: u64, bar: u64, at: u64, redraw_it: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let bar = bar & 0xFFFFFFFF;
+    let b = bar_of(s, w, bar);
+    if b == 0 { return Ok(0); }
+    let mask = s.r32(at + 4)?;
+    if mask & 1 != 0 { poke(b + B_MIN, s.r32(at + 8)?); poke(b + B_MAX, s.r32(at + 12)?); }
+    if mask & 2 != 0 { poke(b + B_PAGE, s.r32(at + 16)?); }
+    let (min, max, page, _) = range_of(b);
+    let size = max - min + 1;
+    if (page as i64) > size { poke(b + B_PAGE, if size < 0 { 0 } else { size as u64 }); }
+    if mask & 4 != 0 { poke(b + B_POS, s.r32(at + 20)?); }
+    clamp(b);
+    after_change(s, w, bar, b, mask & 8 != 0, redraw_it & 0xFFFFFFFF != 0)?;
+    Ok(peek(b + B_POS))
+}
+pub fn GetScrollInfo<S: Sys>(s: &S, h: u64, bar: u64, at: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let b = bar_of(s, w, bar & 0xFFFFFFFF);
+    if b == 0 { return Ok(0); }
+    let mask = s.r32(at + 4)?;
+    if mask & 1 != 0 { s.w32(at + 8, peek(b + B_MIN))?; s.w32(at + 12, peek(b + B_MAX))?; }
+    if mask & 2 != 0 { s.w32(at + 16, peek(b + B_PAGE))?; }
+    if mask & 4 != 0 { s.w32(at + 20, peek(b + B_POS))?; }
+    if mask & 0x10 != 0 { s.w32(at + 24, if peek(b + B_DRAGGING) != 0 { peek(b + B_TRACK) } else { peek(b + B_POS) })?; }
+    Ok(1)
+}
+pub fn SetScrollPos<S: Sys>(s: &S, h: u64, bar: u64, pos: u64, redraw_it: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let bar = bar & 0xFFFFFFFF;
+    let b = bar_of(s, w, bar);
+    if b == 0 { return Ok(0); }
+    let old = peek(b + B_POS);
+    poke(b + B_POS, pos & 0xFFFFFFFF);
+    clamp(b);
+    if redraw_it & 0xFFFFFFFF != 0 { redraw(s, w, bar); }
+    Ok(old)
+}
+pub fn GetScrollPos<S: Sys>(s: &S, h: u64, bar: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let b = bar_of(s, w, bar & 0xFFFFFFFF);
+    if b == 0 { return Ok(0); }
+    Ok(peek(b + B_POS))
+}
+pub fn SetScrollRange<S: Sys>(s: &S, h: u64, bar: u64, min: u64, max: u64, redraw_it: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let bar = bar & 0xFFFFFFFF;
+    let b = bar_of(s, w, bar);
+    if b == 0 { return Ok(0); }
+    poke(b + B_MIN, min & 0xFFFFFFFF);
+    poke(b + B_MAX, max & 0xFFFFFFFF);
+    poke(b + B_PAGE, 0);
+    clamp(b);
+    after_change(s, w, bar, b, false, redraw_it & 0xFFFFFFFF != 0)?;
+    Ok(1)
+}
+pub fn GetScrollRange<S: Sys>(s: &S, h: u64, bar: u64, min_to: u64, max_to: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let b = bar_of(s, w, bar & 0xFFFFFFFF);
+    if b == 0 { return Ok(0); }
+    s.w32(min_to, peek(b + B_MIN))?;
+    s.w32(max_to, peek(b + B_MAX))?;
+    Ok(1)
+}
+pub fn ShowScrollBar<S: Sys>(s: &S, h: u64, bar: u64, show: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let bar = bar & 0xFFFFFFFF;
+    if bar == SB_CTL { let _ = window::ShowWindow(s, h, if show & 0xFFFFFFFF != 0 { 5 } else { 0 })?; return Ok(1); }
+    show_bars(s, w, bar, show & 0xFFFFFFFF != 0)?;
+    Ok(1)
+}
+/// EnableScrollBar: ESB_DISABLE_LTUP 1, ESB_DISABLE_RTDN 2, ESB_DISABLE_BOTH 3, ESB_ENABLE_BOTH 0.
+pub fn EnableScrollBar<S: Sys>(s: &S, h: u64, bar: u64, arrows: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let bar = bar & 0xFFFFFFFF;
+    let mut changed = false;
+    let mut k = if bar == SB_BOTH { 0 } else { bar };
+    let last = if bar == SB_BOTH { 1 } else { bar };
+    while k <= last {
+        let b = bar_of(s, w, k);
+        if b != 0 && peek(b + B_DISABLED) != arrows & 3 { poke(b + B_DISABLED, arrows & 3); changed = true; redraw(s, w, k); }
+        k += 1;
+    }
+    Ok(if changed { 1 } else { 0 })
+}
+/// GetScrollBarInfo: OBJID_HSCROLL -6, OBJID_VSCROLL -5, OBJID_CLIENT -4 (a control's). SCROLLBARINFO's
+/// rcScrollBar 4, dxyLineButton 20, xyThumbTop 24, xyThumbBottom 28, rgstate 36.
+pub fn GetScrollBarInfo<S: Sys>(s: &S, h: u64, id: u64, at: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let id = signed32(id) as i64;
+    let bar = match id { -6 => SB_HORZ, -5 => SB_VERT, -4 => SB_CTL, _ => return crate::k_base::fail(s, 87) };
+    let b = bar_of(s, w, bar);
+    if b == 0 { return crate::k_base::fail(s, 87); }
+    let f = crate::defproc::frame(s, w);
+    let (ox, oy) = window::window_origin(s, w);
+    let r = match bar { SB_HORZ => f.hscroll, SB_VERT => f.vscroll, _ => Rect::new(0, 0, peek(w + window::W_W) as i64, peek(w + window::W_H) as i64) };
+    let vertical = bar == SB_VERT || (bar == SB_CTL && peek(w + W_STYLE) & 1 != 0);
+    let (length, thickness) = if vertical { (r.height(), r.width()) } else { (r.width(), r.height()) };
+    let p = parts(b, length, thickness, true);
+    window::write_rect(s, at + 4, r.moved(ox, oy))?;
+    s.w32(at + 20, p.arrow as u64)?;
+    s.w32(at + 24, p.thumb_at as u64)?;
+    s.w32(at + 28, (p.thumb_at + p.thumb) as u64)?;
+    s.clear(at + 36, 24)?;
+    let shown = bar == SB_CTL || peek(w + W_STYLE) & if bar == SB_HORZ { WS_HSCROLL } else { WS_VSCROLL } != 0;
+    if !shown { s.w32(at + 36, 0x8000)?; }
+    Ok(1)
+}
+
+// Tracking.
+
+/// Holds the mouse on a bar until it is let go, sending the scroll messages to `to`, with `from` as lParam.
+fn track<S: Sys>(s: &S, w: u64, b: u64, r: Rect, vertical: bool, x: i64, y: i64, to: u64, from: u64, origin_x: i64, origin_y: i64) -> Result<(), Fault> {
+    let length = if vertical { r.height() } else { r.width() };
+    let thickness = if vertical { r.width() } else { r.height() };
+    let along = |px: i64, py: i64| -> i64 { if vertical { py - r.t } else { px - r.l } };
+    let p = parts(b, length, thickness, true);
+    let part = part_at(p, along(x, y));
+    if part == PART_NONE || !scrolls(b) { return Ok(()); }
+    if (part == PART_BACK && peek(b + B_DISABLED) & 1 != 0) || (part == PART_ON && peek(b + B_DISABLED) & 2 != 0) { return Ok(()); }
+    let message = if vertical { 0x115 } else { 0x114 };
+    let command = match part { PART_BACK => 0, PART_ON => 1, PART_PAGE_BACK => 2, PART_PAGE_ON => 3, _ => 5 };
+    let grab = along(x, y) - p.thumb_at;
+    poke(b + B_PRESSED, part);
+    if part == PART_THUMB { poke(b + B_DRAGGING, 1); poke(b + B_TRACK, peek(b + B_POS)); }
+    let bar = if from != 0 { SB_CTL } else if vertical { SB_VERT } else { SB_HORZ };
+    redraw(s, w, bar);
+    let h = handle(w);
+    let _ = window::SetCapture(s, h)?;
+    if part != PART_THUMB { let _ = window::send(s, to, message, command, from)?; }
+    let mark = window::room_mark(s);
+    let msg = window::room(s, 48);
+    let mut next = s.ticks() + 4000000;
+    let (mut mx, mut my) = (x, y);
+    loop {
+        let mut done = false;
+        while crate::user::PeekMessageW(s, msg, 0, 0, 0, 1)? != 0 {
+            let m = s.r32(msg + 8)?;
+            if m == 0x202 || m == 0x2A2 { done = true; break; }
+            if m == 0x200 {
+                let lp = s.r64(msg + 24)?;
+                // The capture's messages come in the capture window's client coordinates.
+                mx = sign16(lp) + origin_x;
+                my = sign16(lp >> 16) + origin_y;
+                if part == PART_THUMB {
+                    let now = parts(b, length, thickness, true);
+                    let track_len = length - 2 * now.arrow - now.thumb;
+                    let (min, _, _, _) = range_of(b);
+                    let span = top_pos(b) - min;
+                    let off = along(mx, my) - grab - now.arrow;
+                    let mut pos = if track_len > 0 { min + off * span / track_len } else { min };
+                    if pos < min { pos = min; }
+                    if pos > top_pos(b) { pos = top_pos(b); }
+                    if pos as u64 & 0xFFFFFFFF != peek(b + B_TRACK) {
+                        poke(b + B_TRACK, (pos as u64) & 0xFFFFFFFF);
+                        redraw(s, w, bar);
+                        let _ = window::send(s, to, message, 5 | ((pos as u64 & 0xFFFF) << 16), from)?;
+                    }
+                }
+                continue;
+            }
+            if m == 0x100 && s.r64(msg + 16)? == 0x1B { done = true; break; }
+            if (m >= 0x200 && m <= 0x20E) || (m >= 0x100 && m <= 0x109) { continue; }
+            let _ = crate::user::TranslateMessage(s, msg)?;
+            let _ = crate::user::DispatchMessageW(s, msg)?;
+        }
+        if done || record(s, h) == 0 || s.p(CAPTURE) != w { break; }
+        if part != PART_THUMB && s.ticks() >= next {
+            let now = parts(b, length, thickness, true);
+            let here = part_at(now, along(mx, my));
+            // Paging stops when the thumb reaches the mouse.
+            if here == part { let _ = window::send(s, to, message, command, from)?; }
+            next = s.ticks() + 500000;
+        }
+        let wait = if part == PART_THUMB { 0xFFFFFFFF } else { 50 };
+        let _ = crate::user::MsgWaitForMultipleObjectsEx(s, 0, 0, wait, 0x4FF, 4)?;
+    }
+    window::room_back(s, mark);
+    if record(s, h) == 0 { return Ok(()); }
+    if part == PART_THUMB {
+        let pos = peek(b + B_TRACK);
+        let _ = window::send(s, to, message, 4 | ((pos & 0xFFFF) << 16), from)?;
+    }
+    poke(b + B_PRESSED, PART_NONE);
+    poke(b + B_DRAGGING, 0);
+    let _ = window::send(s, to, message, 8, from)?;
+    if s.p(CAPTURE) == w { let _ = window::ReleaseCapture(s)?; }
+    redraw(s, w, bar);
+    Ok(())
+}
+fn sign16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+/// A press on a window's bar: x and y in its window's coordinates.
+pub fn track_window<S: Sys>(s: &S, w: u64, vertical: bool, x: i64, y: i64) -> Result<(), Fault> {
+    let f = crate::defproc::frame(s, w);
+    let r = if vertical { f.vscroll } else { f.hscroll };
+    let b = bar_of(s, w, if vertical { SB_VERT } else { SB_HORZ });
+    if b == 0 || peek(w + W_STYLE) & WS_DISABLED != 0 { return Ok(()); }
+    track(s, w, b, r, vertical, x, y, w, 0, peek(w + W_CL) as i64, peek(w + W_CT) as i64)
+}
+
+// The ScrollBar control: SBS_HORZ 0, SBS_VERT 1, SBS_SIZEBOX 8, SBS_SIZEGRIP 0x10.
+
+pub fn control_proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let b = bar_of(s, w, SB_CTL);
+    let style = peek(w + W_STYLE);
+    let vertical = style & 1 != 0;
+    let size_box = style & 0x18 != 0;
+    match message {
+        // WM_CREATE.
+        0x01 => { fill(b, 0, B_SIZE); Ok(0) }
+        0x0F => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let dc = crate::paint::BeginPaint(s, h, ps)?;
+            let r = window::client_rect(w);
+            if size_box {
+                look::fill(s, dc, r, look::color(s, look::COLOR_BTNFACE));
+                if style & 0x10 != 0 {
+                    let at = window::room(s, 16);
+                    window::write_rect(s, at, r)?;
+                    let _ = look::DrawFrameControl(s, dc, at, 3, 8)?;
+                }
+            } else { draw(s, dc, r, b, vertical, style & WS_DISABLED == 0); }
+            let _ = crate::paint::EndPaint(s, h, ps)?;
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        // WM_LBUTTONDOWN and its double click.
+        0x201 | 0x203 => {
+            if size_box || style & WS_DISABLED != 0 { return Ok(0); }
+            let parent = peek(w + W_PARENT);
+            track(s, w, b, window::client_rect(w), vertical, sign16(lp), sign16(lp >> 16), parent, h, 0, 0)?;
+            Ok(0)
+        }
+        // WM_ENABLE.
+        0x0A => { crate::paint::invalidate(s, w, 0, true, 0, false); Ok(0) }
+        // WM_GETDLGCODE: arrows.
+        0x87 => Ok(0x1),
+        // WM_KEYDOWN: the arrows, Page Up and Down, Home and End scroll.
+        0x100 => {
+            let parent = peek(w + W_PARENT);
+            let message = if vertical { 0x115 } else { 0x114 };
+            let command = match wp & 0xFF { 0x25 | 0x26 => 0, 0x27 | 0x28 => 1, 0x21 => 2, 0x22 => 3, 0x24 => 6, 0x23 => 7, _ => 99 };
+            if command != 99 { let _ = window::send(s, parent, message, command, h)?; let _ = window::send(s, parent, message, 8, h)?; }
+            Ok(0)
+        }
+        // SBM_SETPOS, SBM_GETPOS, SBM_SETRANGE, SBM_GETRANGE, SBM_ENABLE_ARROWS, SBM_SETRANGEREDRAW, SBM_SETSCROLLINFO,
+        // SBM_GETSCROLLINFO, SBM_GETSCROLLBARINFO.
+        0xE0 => SetScrollPos(s, h, SB_CTL, wp, lp),
+        0xE1 => Ok(peek(b + B_POS)),
+        0xE2 | 0xE6 => {
+            let old = peek(b + B_POS);
+            poke(b + B_MIN, wp & 0xFFFFFFFF); poke(b + B_MAX, lp & 0xFFFFFFFF); poke(b + B_PAGE, 0);
+            clamp(b);
+            if message == 0xE6 { redraw(s, w, SB_CTL); }
+            Ok(if old != peek(b + B_POS) { old } else { 0 })
+        }
+        0xE3 => { if wp != 0 { s.w32(wp, peek(b + B_MIN))?; } if lp != 0 { s.w32(lp, peek(b + B_MAX))?; } Ok(0) }
+        0xE4 => EnableScrollBar(s, h, SB_CTL, wp),
+        0xE9 => SetScrollInfo(s, h, SB_CTL, lp, wp),
+        0xEA => GetScrollInfo(s, h, SB_CTL, lp),
+        0xEB => GetScrollBarInfo(s, h, 0xFFFFFFFC, lp),
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}
+pub fn thickness() -> i64 { SCROLL_SIZE }

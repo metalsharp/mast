@@ -1,0 +1,646 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The header control, SysHeader32: a row of column headings, each with text, an image, a bitmap, a sort arrow or
+//! the owner's drawing, that the user clicks, sizes by their dividers and reorders by dragging. List views keep one
+//! above their report view.
+
+use crate::common::{self, begin, end, redraw, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const H_ITEMS: u64 = 0;
+const H_COUNT: u64 = 8;
+const H_ROOM: u64 = 16;
+const H_IMAGES: u64 = 24;
+const H_HOT: u64 = 32;
+const H_PRESSED: u64 = 40;
+const H_TRACK: u64 = 48;
+const H_TRACK_START: u64 = 56;
+const H_TRACK_WIDTH: u64 = 64;
+const H_DRAG: u64 = 72;
+const H_DRAG_X: u64 = 80;
+const H_DRAG_FROM: u64 = 88;
+const H_MARGIN: u64 = 96;
+const H_FOCUS: u64 = 104;
+const H_INIT: u64 = 112;
+const H_DOWN_X: u64 = 120;
+const H_SIZE: u64 = 128;
+
+// An item.
+const I_WIDTH: u64 = 0;
+const I_TEXT: u64 = 8;
+const I_COUNT: u64 = 16;
+const I_FORMAT: u64 = 24;
+const I_PARAM: u64 = 32;
+const I_IMAGE: u64 = 40;
+const I_ORDER: u64 = 48;
+const I_BITMAP: u64 = 56;
+const I_STATE: u64 = 64;
+const I_SIZE: u64 = 72;
+
+const HDS_BUTTONS: u64 = 2;
+const HDS_HOTTRACK: u64 = 4;
+const HDS_HIDDEN: u64 = 8;
+const HDS_DRAGDROP: u64 = 0x40;
+const HDS_FULLDRAG: u64 = 0x80;
+const HDS_CHECKBOXES: u64 = 0x400;
+const HDS_NOSIZING: u64 = 0x800;
+
+const HDI_WIDTH: u64 = 1;
+const HDI_TEXT: u64 = 2;
+const HDI_FORMAT: u64 = 4;
+const HDI_LPARAM: u64 = 8;
+const HDI_BITMAP: u64 = 0x10;
+const HDI_IMAGE: u64 = 0x20;
+const HDI_ORDER: u64 = 0x80;
+const HDI_STATE: u64 = 0x200;
+
+const HDF_JUSTIFYMASK: u64 = 3;
+const HDF_OWNERDRAW: u64 = 0x8000;
+const HDF_IMAGE: u64 = 0x800;
+const HDF_BITMAP: u64 = 0x2000;
+const HDF_SORTUP: u64 = 0x400;
+const HDF_SORTDOWN: u64 = 0x200;
+const HDF_CHECKBOX: u64 = 0x40;
+const HDF_CHECKED: u64 = 0x80;
+const HDF_FIXEDWIDTH: u64 = 0x100;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+// Notifications, ANSI then Unicode.
+const HDN_ITEMCHANGING: u64 = 0xFFFFFED4;
+const HDN_ITEMCHANGED: u64 = 0xFFFFFED3;
+const HDN_ITEMCLICK: u64 = 0xFFFFFED2;
+const HDN_ITEMDBLCLICK: u64 = 0xFFFFFED1;
+const HDN_DIVIDERDBLCLICK: u64 = 0xFFFFFECF;
+const HDN_BEGINTRACK: u64 = 0xFFFFFECE;
+const HDN_ENDTRACK: u64 = 0xFFFFFECD;
+const HDN_TRACK: u64 = 0xFFFFFECC;
+const HDN_GETDISPINFO: u64 = 0xFFFFFECB;
+const HDN_BEGINDRAG: u64 = 0xFFFFFECA;
+const HDN_ENDDRAG: u64 = 0xFFFFFEC9;
+const HDN_ITEMSTATEICONCLICK: u64 = 0xFFFFFEC4;
+/// The Unicode code of a notification that has both: 20 below the ANSI one.
+fn coded(w: u64, ansi_code: u64) -> u64 { if common::ansi(w) { ansi_code } else { ansi_code - 20 } }
+
+fn make(w: u64) -> u64 {
+    let h = common::state(w, H_SIZE);
+    if peek(h + H_INIT) == 0 {
+        poke(h + H_INIT, 1);
+        poke(h + H_HOT, NONE);
+        poke(h + H_PRESSED, NONE);
+        poke(h + H_TRACK, NONE);
+        poke(h + H_DRAG, NONE);
+        poke(h + H_MARGIN, 3);
+        poke(h + H_FOCUS, NONE);
+    }
+    h
+}
+pub fn gone<S: Sys>(_s: &S, w: u64) {
+    let h = peek(w + window::W_STATE);
+    if h == 0 { return; }
+    let mut i = 0u64;
+    while i < count(h) { drop_text(peek(item(h, i) + I_TEXT)); i += 1; }
+    if peek(h + H_ITEMS) != 0 { give_back(peek(h + H_ITEMS)); }
+    give_back(h);
+    poke(w + window::W_STATE, 0);
+}
+pub fn count(h: u64) -> u64 { peek(h + H_COUNT) }
+fn item(h: u64, i: u64) -> u64 { peek(h + H_ITEMS) + I_SIZE * i }
+/// The index of the item shown at an order.
+fn at_order(h: u64, order: u64) -> u64 {
+    let mut i = 0u64;
+    while i < count(h) { if peek(item(h, i) + I_ORDER) == order { return i; } i += 1; }
+    NONE
+}
+/// An item's rectangle: across by the widths of those before it in order.
+pub fn item_rect(w: u64, h: u64, i: u64) -> Rect {
+    let c = window::client_rect(w);
+    let order = peek(item(h, i) + I_ORDER);
+    let mut x = 0i64;
+    let mut k = 0u64;
+    while k < order { let j = at_order(h, k); if j != NONE { x += peek(item(h, j) + I_WIDTH) as i64; } k += 1; }
+    Rect::new(x, c.t, x + peek(item(h, i) + I_WIDTH) as i64, c.b)
+}
+pub fn total_width(h: u64) -> i64 { let mut x = 0i64; let mut i = 0u64; while i < count(h) { x += peek(item(h, i) + I_WIDTH) as i64; i += 1; } x }
+/// HDHITTESTINFO's flags and the item at a point.
+fn hit_test(w: u64, h: u64, x: i64, y: i64) -> (u64, u64) {
+    let c = window::client_rect(w);
+    if y < c.t { return (0x100, NONE); }
+    if y >= c.b { return (0x200, NONE); }
+    if x < 0 { return (0x800, NONE); }
+    let mut k = 0u64;
+    while k < count(h) {
+        let i = at_order(h, k);
+        if i != NONE {
+            let r = item_rect(w, h, i);
+            let fixed = peek(item(h, i) + I_FORMAT) & HDF_FIXEDWIDTH != 0 || peek(w + W_STYLE) & HDS_NOSIZING != 0;
+            // The divider: 4 pixels either side of an item's right edge; past a zero width the hidden item's.
+            if !fixed && x >= r.r - 4 && x < r.r + 4 {
+                let next = at_order(h, k + 1);
+                if r.width() == 0 && x >= r.r { return (8, i); }
+                if next == NONE || x < r.r || peek(item(h, next) + I_WIDTH) > 0 { return (4, i); }
+            }
+            if r.has(x, y) { return (2, i); }
+        }
+        k += 1;
+    }
+    (0x400 | 1, NONE)
+}
+
+/// A notification with NMHEADER: the item, the mouse button and the item's HDITEM. Its answer.
+fn tell<S: Sys>(s: &S, w: u64, h: u64, code: u64, i: u64, button: u64, mask: u64) -> u64 {
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 40 + 72);
+    poke32(nm + 24, i & 0xFFFFFFFF);
+    poke32(nm + 28, button);
+    poke(nm + 32, 0);
+    if i < count(h) && mask != 0 {
+        let hi = nm + 40;
+        crate::own::fill(hi, 0, 72);
+        poke32(hi, mask);
+        let o = item(h, i);
+        poke32(hi + 4, peek(o + I_WIDTH));
+        poke32(hi + 28, peek(o + I_FORMAT));
+        poke(hi + 32, peek(o + I_PARAM));
+        poke32(hi + 40, peek(o + I_IMAGE));
+        poke32(hi + 44, peek(o + I_ORDER));
+        poke32(hi + 64, peek(o + I_STATE));
+        poke(nm + 32, hi);
+    }
+    let r = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    r
+}
+fn width_from<S: Sys>(s: &S, w: u64, h: u64, code: u64, i: u64, width: i64) -> (u64, i64) {
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 40 + 72);
+    poke32(nm + 24, i & 0xFFFFFFFF);
+    poke32(nm + 28, 0);
+    let hi = nm + 40;
+    crate::own::fill(hi, 0, 72);
+    poke32(hi, HDI_WIDTH);
+    poke32(hi + 4, (width as u64) & 0xFFFFFFFF);
+    poke(nm + 32, hi);
+    let r = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    let got = signed32(peek32(hi + 4)) as i64;
+    window::room_back(s, mark);
+    let _ = h;
+    (r, got)
+}
+fn set_width<S: Sys>(s: &S, w: u64, h: u64, i: u64, width: i64) {
+    let width = if width < 0 { 0 } else { width };
+    poke(item(h, i) + I_WIDTH, width as u64);
+    redraw(s, w);
+    let _ = tell(s, w, h, coded(w, HDN_ITEMCHANGED), i, 0, HDI_WIDTH);
+}
+
+/// An item's text, from HDN_GETDISPINFO when the item asks for it.
+fn text_of<S: Sys>(s: &S, w: u64, h: u64, i: u64) -> Wide {
+    let o = item(h, i);
+    if peek(o + I_TEXT) != common::CALLBACK { return wide(peek(o + I_TEXT), peek(o + I_COUNT)); }
+    // NMHDDISPINFO: NMHDR, iItem 24, mask 28, pszText 32, cchTextMax 40, iImage 44, lParam 48.
+    let nm = common::header(s, w, coded(w, HDN_GETDISPINFO), 56 + 2 * 260);
+    let buf = nm + 56;
+    poke16(buf, 0);
+    poke32(nm + 24, i);
+    poke32(nm + 28, HDI_TEXT);
+    poke(nm + 32, buf);
+    poke32(nm + 40, 260);
+    poke(nm + 48, peek(o + I_PARAM));
+    let _ = common::send_notify(s, w, 0, nm);
+    let at = peek(nm + 32);
+    if at == 0 { return Wide { at: 0, count: 0 }; }
+    if common::ansi(w) { crate::k_base::narrow_in(s, at).unwrap_or(Wide { at: 0, count: 0 }) } else { s.wide(at).unwrap_or(Wide { at: 0, count: 0 }) }
+}
+fn draw_item<S: Sys>(s: &S, w: u64, h: u64, dc: u64, i: u64) -> Result<(), Fault> {
+    let o = item(h, i);
+    let r = item_rect(w, h, i);
+    let fmt = peek(o + I_FORMAT);
+    let pressed = peek(h + H_PRESSED) == i;
+    let hot = peek(h + H_HOT) == i && peek(w + W_STYLE) & HDS_HOTTRACK != 0;
+    let back = if pressed { 0xDCDCDC } else if hot { 0xF2F2F2 } else { common::WHITE };
+    look::fill(s, dc, r, back);
+    look::line(s, dc, r.r - 1, r.t + 4, r.r - 1, r.b - 4, common::LINE);
+    look::line(s, dc, r.l, r.b - 1, r.r, r.b - 1, common::LINE);
+    if fmt & HDF_OWNERDRAW != 0 {
+        // ODS_SELECTED 1 when pressed; CtlType ODT_HEADER 100.
+        crate::controls::draw_item(s, w, 100, i, 1, if pressed { 1 } else { 0 }, dc, r, peek(o + I_PARAM))?;
+        return Ok(());
+    }
+    let margin = (peek(h + H_MARGIN) as i64) * 2;
+    let mut inner = Rect::new(r.l + margin, r.t, r.r - margin, r.b);
+    if pressed { inner = inner.moved(1, 1); }
+    if fmt & HDF_CHECKBOX != 0 && peek(w + W_STYLE) & HDS_CHECKBOXES != 0 {
+        let size = 13i64;
+        let cb = Rect::new(inner.l, inner.t + (inner.height() - size) / 2, inner.l + size, inner.t + (inner.height() - size) / 2 + size);
+        look::check_box(s, dc, cb, if fmt & HDF_CHECKED != 0 { 1 } else { 0 }, false, false);
+        inner.l += size + 4;
+    }
+    let images = peek(h + H_IMAGES);
+    let il = crate::imagelist::list(s, images);
+    if fmt & HDF_IMAGE != 0 && il != 0 {
+        let (iw, ih) = crate::imagelist::size(il);
+        let _ = crate::imagelist::draw(s, il, peek(o + I_IMAGE), dc, inner.l, inner.t + (inner.height() - ih) / 2, 0, 0, 0xFFFFFFFF, 0xFF000000, 1);
+        inner.l += iw + margin;
+    }
+    if fmt & HDF_BITMAP != 0 && peek(o + I_BITMAP) != 0 {
+        if let Some((bw, bh, _)) = crate::gdi::bitmap_size(s, peek(o + I_BITMAP)) {
+            let px = keep(4 * (bw * bh) as u64);
+            if crate::gdi::bitmap_read(s, peek(o + I_BITMAP), px) {
+                let mut k = 0u64;
+                while k < (bw * bh) as u64 { poke8(px + 4 * k + 3, 255); k += 1; }
+                crate::gdi::draw_pixels(s, dc, inner.l, inner.t + (inner.height() - bh) / 2, bw, bh, px, bw as u64, bh as u64, false);
+            }
+            give_back(px);
+            inner.l += bw + margin;
+        }
+    }
+    let sort = fmt & (HDF_SORTUP | HDF_SORTDOWN);
+    if sort != 0 { inner.r -= 14; }
+    let mark = window::room_mark(s);
+    let t = text_of(s, w, h, i);
+    // DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX, with the item's alignment.
+    let align = match fmt & HDF_JUSTIFYMASK { 1 => 2, 2 => 1, _ => 0 };
+    common::text(s, w, dc, t, inner, 0x20 | 4 | 0x8000 | 0x800 | align, common::TEXT);
+    window::room_back(s, mark);
+    if sort != 0 {
+        let ax = inner.r + 3;
+        let ay = (r.t + r.b) / 2;
+        look::arrow(s, dc, Rect::new(ax, ay - 4, ax + 9, ay + 4), if sort == HDF_SORTUP { 0 } else { 1 }, 0x808080);
+    }
+    Ok(())
+}
+fn paint<S: Sys>(s: &S, w: u64, h: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    look::fill(s, dc, c, common::WHITE);
+    look::line(s, dc, c.l, c.b - 1, c.r, c.b - 1, common::LINE);
+    let mark = window::room_mark(s);
+    let (cd, _) = common::custom_draw(s, w, 80, common::CDDS_PREPAINT, dc, c, 0, 0, 0);
+    window::room_back(s, mark);
+    if cd & common::CDRF_SKIPDEFAULT != 0 { return Ok(()); }
+    let mut k = 0u64;
+    while k < count(h) {
+        let i = at_order(h, k);
+        if i != NONE {
+            let r = item_rect(w, h, i);
+            let mut skip = false;
+            if cd & common::CDRF_NOTIFYITEMDRAW != 0 {
+                let mark = window::room_mark(s);
+                let (a, _) = common::custom_draw(s, w, 80, common::CDDS_ITEM | 1, dc, r, i, 0, peek(item(h, i) + I_PARAM));
+                window::room_back(s, mark);
+                skip = a & common::CDRF_SKIPDEFAULT != 0;
+            }
+            if !skip { draw_item(s, w, h, dc, i)?; }
+        }
+        k += 1;
+    }
+    // A column being dragged: a line where it would go.
+    if peek(h + H_DRAG) != NONE {
+        let x = drop_x(w, h, peek(h + H_DRAG_X) as i64);
+        look::fill(s, dc, Rect::new(x - 1, c.t, x + 1, c.b), crate::controls::ACCENT);
+    }
+    if cd & common::CDRF_NOTIFYPOSTPAINT != 0 {
+        let mark = window::room_mark(s);
+        let _ = common::custom_draw(s, w, 80, common::CDDS_POSTPAINT, dc, c, 0, 0, 0);
+        window::room_back(s, mark);
+    }
+    Ok(())
+}
+/// The order a dragged column would take at x.
+fn drop_order(w: u64, h: u64, x: i64) -> u64 {
+    let mut k = 0u64;
+    while k < count(h) {
+        let i = at_order(h, k);
+        if i != NONE { let r = item_rect(w, h, i); if x < (r.l + r.r) / 2 { return k; } }
+        k += 1;
+    }
+    count(h)
+}
+fn drop_x(w: u64, h: u64, x: i64) -> i64 {
+    let k = drop_order(w, h, x);
+    if k >= count(h) { return total_width(h); }
+    let i = at_order(h, k);
+    if i == NONE { 0 } else { item_rect(w, h, i).l }
+}
+/// An item moved to another order, the others shifting.
+fn reorder(h: u64, i: u64, to: u64) {
+    let from = peek(item(h, i) + I_ORDER);
+    let mut k = 0u64;
+    while k < count(h) {
+        let o = item(h, k);
+        let ord = peek(o + I_ORDER);
+        if k != i {
+            if from < to && ord > from && ord <= to { poke(o + I_ORDER, ord - 1); }
+            if from > to && ord >= to && ord < from { poke(o + I_ORDER, ord + 1); }
+        }
+        k += 1;
+    }
+    poke(item(h, i) + I_ORDER, to);
+}
+
+/// HDITEM's fields into an item, by its mask.
+fn read_item<S: Sys>(s: &S, w: u64, h: u64, o: u64, at: u64, ansi: bool, inserting: bool) -> Result<(), Fault> {
+    let mask = s.r32(at)?;
+    if mask & HDI_WIDTH != 0 { let v = signed32(s.r32(at + 4)?) as i64; poke(o + I_WIDTH, if v < 0 { 0 } else { v as u64 }); }
+    if mask & HDI_TEXT != 0 {
+        drop_text(peek(o + I_TEXT));
+        let (t, n) = keep_text(s, s.r64(at + 8)?, ansi)?;
+        poke(o + I_TEXT, t);
+        poke(o + I_COUNT, n);
+    }
+    if mask & HDI_FORMAT != 0 { poke(o + I_FORMAT, s.r32(at + 28)?); }
+    if mask & HDI_LPARAM != 0 { poke(o + I_PARAM, s.r64(at + 32)?); }
+    if mask & HDI_BITMAP != 0 { poke(o + I_BITMAP, s.r64(at + 16)?); }
+    if mask & HDI_IMAGE != 0 { poke(o + I_IMAGE, s.r32(at + 40)?); }
+    if mask & HDI_STATE != 0 { poke(o + I_STATE, s.r32(at + 64)?); }
+    if mask & HDI_ORDER != 0 && !inserting {
+        let to = s.r32(at + 44)?;
+        let i = (o - peek(h + H_ITEMS)) / I_SIZE;
+        if to < count(h) { reorder(h, i, to); }
+    }
+    let _ = w;
+    Ok(())
+}
+fn write_item<S: Sys>(s: &S, w: u64, h: u64, i: u64, at: u64, ansi: bool) -> Result<(), Fault> {
+    let o = item(h, i);
+    let mask = s.r32(at)?;
+    if mask & HDI_WIDTH != 0 { s.w32(at + 4, peek(o + I_WIDTH))?; }
+    if mask & HDI_TEXT != 0 {
+        if peek(o + I_TEXT) == common::CALLBACK { s.w64(at + 8, common::CALLBACK)?; }
+        else {
+            let to = s.r64(at + 8)?;
+            let room = s.r32(at + 24)?;
+            if to != 0 && room > 0 { let _ = common::give_text(s, to, room, wide(peek(o + I_TEXT), peek(o + I_COUNT)), ansi)?; }
+        }
+    }
+    if mask & HDI_FORMAT != 0 { s.w32(at + 28, peek(o + I_FORMAT))?; }
+    if mask & HDI_LPARAM != 0 { s.w64(at + 32, peek(o + I_PARAM))?; }
+    if mask & HDI_BITMAP != 0 { s.w64(at + 16, peek(o + I_BITMAP))?; }
+    if mask & HDI_IMAGE != 0 { s.w32(at + 40, peek(o + I_IMAGE))?; }
+    if mask & HDI_ORDER != 0 { s.w32(at + 44, peek(o + I_ORDER))?; }
+    if mask & HDI_STATE != 0 { s.w32(at + 64, peek(o + I_STATE))?; }
+    let _ = w;
+    Ok(())
+}
+fn insert<S: Sys>(s: &S, w: u64, h: u64, i: u64, at: u64, ansi: bool) -> Result<u64, Fault> {
+    if at == 0 { return Ok(NONE); }
+    let n = count(h);
+    let i = if i > n { n } else { i };
+    if n + 1 > peek(h + H_ROOM) {
+        let room = if peek(h + H_ROOM) == 0 { 8 } else { 2 * peek(h + H_ROOM) };
+        let a = keep(I_SIZE * room);
+        if peek(h + H_ITEMS) != 0 { copy(a, peek(h + H_ITEMS), I_SIZE * n); give_back(peek(h + H_ITEMS)); }
+        poke(h + H_ITEMS, a);
+        poke(h + H_ROOM, room);
+    }
+    let mut k = n;
+    while k > i { copy(item(h, k), item(h, k - 1), I_SIZE); k -= 1; }
+    let o = item(h, i);
+    crate::own::fill(o, 0, I_SIZE);
+    poke(o + I_ORDER, NONE);
+    poke(h + H_COUNT, n + 1);
+    read_item(s, w, h, o, at, ansi, true)?;
+    // Its order: the one asked, else its index; those at or after it shift along.
+    let mask = s.r32(at)?;
+    let order = if mask & HDI_ORDER != 0 { let v = s.r32(at + 44)?; if v > n { n } else { v } } else { i };
+    let mut k = 0u64;
+    while k <= n { let q = item(h, k); if k != i && peek(q + I_ORDER) >= order && peek(q + I_ORDER) != NONE { poke(q + I_ORDER, peek(q + I_ORDER) + 1); } k += 1; }
+    poke(o + I_ORDER, order);
+    redraw(s, w);
+    Ok(i)
+}
+fn delete<S: Sys>(s: &S, w: u64, h: u64, i: u64) -> bool {
+    let n = count(h);
+    if i >= n { return false; }
+    let o = item(h, i);
+    let order = peek(o + I_ORDER);
+    drop_text(peek(o + I_TEXT));
+    copy(o, item(h, i + 1), I_SIZE * (n - i - 1));
+    poke(h + H_COUNT, n - 1);
+    let mut k = 0u64;
+    while k < n - 1 { let q = item(h, k); if peek(q + I_ORDER) > order { poke(q + I_ORDER, peek(q + I_ORDER) - 1); } k += 1; }
+    redraw(s, w);
+    true
+}
+/// The height a header wants: its font's line and margins.
+pub fn wanted_height<S: Sys>(s: &S, w: u64) -> i64 { common::line_height(s, w) + 10 }
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let h = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, h, dc)?; end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        // WM_SETCURSOR: the sizing cursor over a divider.
+        0x20 => {
+            if wp == hw && lp & 0xFFFF == 1 {
+                let mark = window::room_mark(s);
+                let pt = window::room(s, 8);
+                let _ = window::GetCursorPos(s, pt)?;
+                let (ox, oy) = window::client_origin(s, w);
+                let (x, y) = (signed32(peek32(pt)) as i64 - ox, signed32(peek32(pt + 4)) as i64 - oy);
+                window::room_back(s, mark);
+                let (flags, _) = hit_test(w, h, x, y);
+                if flags & 0xC != 0 { let c = crate::icons::LoadCursorW(s, 0, 32644)?; let _ = crate::icons::SetCursor(s, c)?; return Ok(1); }
+            }
+            crate::defproc::def(s, hw, m, wp, lp, false)
+        }
+        0x200 => {
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            if peek(h + H_TRACK) != NONE {
+                let i = peek(h + H_TRACK);
+                let width = peek(h + H_TRACK_WIDTH) as i64 + x - peek(h + H_TRACK_START) as i64;
+                let width = if width < 0 { 0 } else { width };
+                if peek(w + W_STYLE) & HDS_FULLDRAG != 0 {
+                    let (refused, got) = width_from(s, w, h, coded(w, HDN_ITEMCHANGING), i, width);
+                    if refused & 0xFFFFFFFF == 0 { poke(item(h, i) + I_WIDTH, if got < 0 { 0 } else { got as u64 }); redraw(s, w); let _ = tell(s, w, h, coded(w, HDN_ITEMCHANGED), i, 0, HDI_WIDTH); }
+                } else {
+                    let (refused, _) = width_from(s, w, h, coded(w, HDN_TRACK), i, width);
+                    if refused & 0xFFFFFFFF == 0 { poke(item(h, i) + I_WIDTH, width as u64); redraw(s, w); }
+                }
+                return Ok(0);
+            }
+            if peek(h + H_DRAG) != NONE {
+                poke(h + H_DRAG_X, x as u64);
+                redraw(s, w);
+                return Ok(0);
+            }
+            if peek(h + H_PRESSED) != NONE && peek(w + W_STYLE) & HDS_DRAGDROP != 0 {
+                let moved = x - peek(h + H_DOWN_X) as i64;
+                if moved > 4 || moved < -4 {
+                    let i = peek(h + H_PRESSED);
+                    if tell(s, w, h, HDN_BEGINDRAG, i, 0, HDI_ORDER) & 0xFFFFFFFF == 0 {
+                        poke(h + H_DRAG, i);
+                        poke(h + H_PRESSED, NONE);
+                        poke(h + H_DRAG_X, x as u64);
+                        redraw(s, w);
+                    }
+                }
+                return Ok(0);
+            }
+            let (_, i) = hit_test(w, h, x, y);
+            if i != peek(h + H_HOT) {
+                poke(h + H_HOT, i);
+                redraw(s, w);
+                let mark = window::room_mark(s);
+                let tme = window::room(s, 24);
+                poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, hw); poke32(tme + 16, 0);
+                let _ = window::TrackMouseEvent(s, tme);
+                window::room_back(s, mark);
+            }
+            Ok(0)
+        }
+        0x2A3 => { if peek(h + H_HOT) != NONE { poke(h + H_HOT, NONE); redraw(s, w); } Ok(0) }
+        0x201 | 0x203 => {
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let (flags, i) = hit_test(w, h, x, y);
+            if flags & 0xC != 0 {
+                if m == 0x203 { let _ = tell(s, w, h, coded(w, HDN_DIVIDERDBLCLICK), i, 0, 0); return Ok(0); }
+                let (refused, _) = width_from(s, w, h, coded(w, HDN_BEGINTRACK), i, peek(item(h, i) + I_WIDTH) as i64);
+                if refused & 0xFFFFFFFF != 0 { return Ok(0); }
+                poke(h + H_TRACK, i);
+                poke(h + H_TRACK_START, x as u64);
+                poke(h + H_TRACK_WIDTH, peek(item(h, i) + I_WIDTH));
+                let _ = window::SetCapture(s, hw)?;
+                return Ok(0);
+            }
+            if flags & 2 != 0 {
+                if m == 0x203 { let _ = tell(s, w, h, coded(w, HDN_ITEMDBLCLICK), i, 0, 0); return Ok(0); }
+                let fmt = peek(item(h, i) + I_FORMAT);
+                if fmt & HDF_CHECKBOX != 0 && peek(w + W_STYLE) & HDS_CHECKBOXES != 0 && x < item_rect(w, h, i).l + 2 * peek(h + H_MARGIN) as i64 + 15 {
+                    let _ = tell(s, w, h, HDN_ITEMSTATEICONCLICK, i, 0, HDI_FORMAT);
+                    return Ok(0);
+                }
+                if peek(w + W_STYLE) & (HDS_BUTTONS | HDS_DRAGDROP) != 0 {
+                    poke(h + H_PRESSED, i);
+                    poke(h + H_DOWN_X, x as u64);
+                    let _ = window::SetCapture(s, hw)?;
+                    redraw(s, w);
+                }
+            }
+            Ok(0)
+        }
+        0x202 => {
+            let x = common::x_of(lp);
+            if peek(h + H_TRACK) != NONE {
+                let i = peek(h + H_TRACK);
+                poke(h + H_TRACK, NONE);
+                let _ = window::ReleaseCapture(s)?;
+                let width = peek(item(h, i) + I_WIDTH) as i64;
+                let (refused, got) = width_from(s, w, h, coded(w, HDN_ENDTRACK), i, width);
+                if refused & 0xFFFFFFFF == 0 { set_width(s, w, h, i, got); } else { set_width(s, w, h, i, peek(h + H_TRACK_WIDTH) as i64); }
+                return Ok(0);
+            }
+            if peek(h + H_DRAG) != NONE {
+                let i = peek(h + H_DRAG);
+                poke(h + H_DRAG, NONE);
+                let _ = window::ReleaseCapture(s)?;
+                let mut to = drop_order(w, h, x);
+                let from = peek(item(h, i) + I_ORDER);
+                if to > from { to -= 1; }
+                if to >= count(h) { to = count(h) - 1; }
+                // HDN_ENDDRAG with the new order in the item; nonzero keeps the old.
+                let mark = window::room_mark(s);
+                let nm = common::header(s, w, HDN_ENDDRAG, 40 + 72);
+                poke32(nm + 24, i); poke32(nm + 28, 0);
+                let hi = nm + 40;
+                crate::own::fill(hi, 0, 72);
+                poke32(hi, HDI_ORDER); poke32(hi + 44, to);
+                poke(nm + 32, hi);
+                let refused = common::send_notify(s, w, 0, nm)? & 0xFFFFFFFF != 0;
+                window::room_back(s, mark);
+                if !refused { reorder(h, i, to); }
+                redraw(s, w);
+                return Ok(0);
+            }
+            if peek(h + H_PRESSED) != NONE {
+                let i = peek(h + H_PRESSED);
+                poke(h + H_PRESSED, NONE);
+                let _ = window::ReleaseCapture(s)?;
+                redraw(s, w);
+                if item_rect(w, h, i).has(x, common::y_of(lp)) { let _ = tell(s, w, h, coded(w, HDN_ITEMCLICK), i, 0, 0); }
+            }
+            Ok(0)
+        }
+        0x215 => { poke(h + H_TRACK, NONE); poke(h + H_DRAG, NONE); poke(h + H_PRESSED, NONE); redraw(s, w); Ok(0) }
+        0x204 => { let _ = common::notify(s, w, common::NM_RCLICK); Ok(0) }
+        0x1200 => Ok(count(h)),
+        0x1201 => insert(s, w, h, wp & 0xFFFFFFFF, lp, true),
+        0x120A => insert(s, w, h, wp & 0xFFFFFFFF, lp, false),
+        0x1202 => Ok(if delete(s, w, h, wp & 0xFFFFFFFF) { 1 } else { 0 }),
+        0x1203 | 0x120B => { let i = wp & 0xFFFFFFFF; if i >= count(h) || lp == 0 { return Ok(0); } write_item(s, w, h, i, lp, m == 0x1203)?; Ok(1) }
+        0x1204 | 0x120C => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(h) || lp == 0 { return Ok(0); }
+            let mask = s.r32(lp)?;
+            if tell(s, w, h, coded(w, HDN_ITEMCHANGING), i, 0, mask) & 0xFFFFFFFF != 0 { return Ok(0); }
+            read_item(s, w, h, item(h, i), lp, m == 0x1204, false)?;
+            redraw(s, w);
+            let _ = tell(s, w, h, coded(w, HDN_ITEMCHANGED), i, 0, mask);
+            Ok(1)
+        }
+        // HDM_LAYOUT: the header's place at the top of the rectangle, which loses its height.
+        0x1205 => {
+            if lp == 0 { return Ok(0); }
+            let rect_at = s.r64(lp)?;
+            let pos = s.r64(lp + 8)?;
+            let r = window::read_rect(s, rect_at)?;
+            let hh = if peek(w + W_STYLE) & HDS_HIDDEN != 0 { 0 } else { wanted_height(s, w) };
+            s.w64(pos, hw)?;
+            s.w64(pos + 8, 0)?;
+            s.w32(pos + 16, (r.l as u64) & 0xFFFFFFFF)?;
+            s.w32(pos + 20, (r.t as u64) & 0xFFFFFFFF)?;
+            s.w32(pos + 24, (r.width() as u64) & 0xFFFFFFFF)?;
+            s.w32(pos + 28, hh as u64)?;
+            s.w32(pos + 32, if hh == 0 { 0x80 } else { 0x40 } | 0x14)?;
+            window::write_rect(s, rect_at, Rect::new(r.l, r.t + hh, r.r, r.b))?;
+            Ok(1)
+        }
+        0x1206 => {
+            if lp == 0 { return Ok(NONE & 0xFFFFFFFF); }
+            let (x, y) = (signed32(s.r32(lp)?) as i64, signed32(s.r32(lp + 4)?) as i64);
+            let (flags, i) = hit_test(w, h, x, y);
+            s.w32(lp + 8, flags)?;
+            s.w32(lp + 12, i & 0xFFFFFFFF)?;
+            Ok(i & 0xFFFFFFFF)
+        }
+        0x1207 => { let i = wp & 0xFFFFFFFF; if i >= count(h) || lp == 0 { return Ok(0); } window::write_rect(s, lp, item_rect(w, h, i))?; Ok(1) }
+        // HDM_SETIMAGELIST: HDSIL_NORMAL 0; the state list is kept the same.
+        0x1208 => { let old = peek(h + H_IMAGES); if wp & 0xFFFFFFFF == 0 { poke(h + H_IMAGES, lp); } redraw(s, w); Ok(old) }
+        0x1209 => Ok(peek(h + H_IMAGES)),
+        0x120F => { let i = at_order(h, wp & 0xFFFFFFFF); Ok(if i == NONE { wp & 0xFFFFFFFF } else { i }) }
+        0x1210 => Ok(0),
+        0x1211 => {
+            let n = wp & 0xFFFFFFFF;
+            if n != count(h) || lp == 0 { return Ok(0); }
+            let mut k = 0u64;
+            while k < n { s.w32(lp + 4 * k, at_order(h, k) & 0xFFFFFFFF)?; k += 1; }
+            Ok(1)
+        }
+        0x1212 => {
+            let n = wp & 0xFFFFFFFF;
+            if n != count(h) || lp == 0 { return Ok(0); }
+            let mut k = 0u64;
+            while k < n { let i = s.r32(lp + 4 * k)?; if i < count(h) { poke(item(h, i) + I_ORDER, k); } k += 1; }
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1213 => Ok(0xFFFFFFFF),
+        0x1214 => { let old = peek(h + H_MARGIN); poke(h + H_MARGIN, wp & 0xFFFFFFFF); redraw(s, w); Ok(old) }
+        0x1215 => Ok(peek(h + H_MARGIN)),
+        0x1216 | 0x1217 | 0x1218 => Ok(0),
+        0x1219 | 0x121A => Ok(0),
+        0x121B => Ok(peek(h + H_FOCUS) & 0xFFFFFFFF),
+        0x121C => { poke(h + H_FOCUS, lp & 0xFFFFFFFF); redraw(s, w); Ok(1) }
+        0x87 => Ok(0),
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

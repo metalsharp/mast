@@ -1,7 +1,8 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! user32.dll's functions of text, which programs without windows use too. Its windows come at M4.
+//! user32.dll's functions of text, which programs without windows use too, and the threads' queues of messages.
+//! Windows themselves are in `window`.
 
 use crate::effects::*;
 use crate::state::*;
@@ -29,13 +30,14 @@ pub fn CharPrevExA<S: Sys>(_s: &S, _page: u64, start: u64, at: u64, _flags: u64)
 pub fn CharNextW<S: Sys>(s: &S, at: u64) -> Answer { Ok(if s.r16(at)? == 0 { at } else { at + 2 }) }
 pub fn CharPrevW<S: Sys>(_s: &S, start: u64, at: u64) -> Answer { Ok(if at > start { at - 2 } else { start }) }
 
-// The thread's queue of messages, which M4's windows send theirs to. A queue: the first and last message, an
-// event that is set while it holds any, whether PostQuitMessage asked to quit, and with what.
-const Q_HEAD: u64 = 0;
-const Q_TAIL: u64 = 8;
-const Q_EVENT: u64 = 16;
-const Q_QUIT: u64 = 24;
-const Q_CODE: u64 = 32;
+// The thread's queue of messages. A queue: the first and last message, an event that is set while it holds any,
+// whether PostQuitMessage asked to quit, and with what, and the messages that other threads sent, see `window`.
+pub const Q_HEAD: u64 = 0;
+pub const Q_TAIL: u64 = 8;
+pub const Q_EVENT: u64 = 16;
+pub const Q_QUIT: u64 = 24;
+pub const Q_CODE: u64 = 32;
+pub const Q_SENT: u64 = 40;
 const Q_SIZE: u64 = 48;
 // A message: the next, then MSG's fields.
 const M_NEXT: u64 = 0;
@@ -57,14 +59,23 @@ pub fn queue_of(thread: u64) -> u64 {
     q
 }
 /// The thread of an id in this process.
+/// Whether a thread record is one of this process's running threads.
+pub fn thread_alive<S: Sys>(s: &S, thread: u64) -> bool {
+    let mut t = s.p(THREADS);
+    while t != 0 { if t == thread { return true; } t = peek(t + NEXT_THREAD); }
+    false
+}
 fn thread_by_id<S: Sys>(s: &S, id: u64) -> Option<u64> {
     let mut t = s.p(THREADS);
     while t != 0 { if peek(t + THREAD_ID) == id { return Some(t); } t = peek(t + NEXT_THREAD); }
     None
 }
 /// Puts a message at the end of a queue and sets its event.
-pub fn post_to<S: Sys>(s: &S, q: u64, window: u64, message: u64, w: u64, l: u64) {
+pub fn post_to<S: Sys>(s: &S, q: u64, window: u64, message: u64, w: u64, l: u64) { post_raw(s, q, window, message, w, l, 0); }
+/// As post_to, with MSG's last field, which marks input that `window::translate` makes messages of.
+pub fn post_raw<S: Sys>(s: &S, q: u64, window: u64, message: u64, w: u64, l: u64, mark: u64) {
     let m = crate::own::keep(8 + MSG_SIZE);
+    poke32(m + M_MSG + 44, mark);
     poke(m + M_MSG, window);
     poke32(m + M_MSG + 8, message & 0xFFFFFFFF);
     poke(m + M_MSG + 16, w);
@@ -74,23 +85,40 @@ pub fn post_to<S: Sys>(s: &S, q: u64, window: u64, message: u64, w: u64, l: u64)
     poke(q + Q_TAIL, m);
     wake_queue(s, q);
 }
-fn wake_queue<S: Sys>(s: &S, q: u64) {
+/// A message at the front of a queue, as TranslateMessage's characters go.
+pub fn post_front<S: Sys>(s: &S, q: u64, window: u64, message: u64, w: u64, l: u64) {
+    let m = crate::own::keep(8 + MSG_SIZE);
+    poke(m + M_MSG, window);
+    poke32(m + M_MSG + 8, message & 0xFFFFFFFF);
+    poke(m + M_MSG + 16, w);
+    poke(m + M_MSG + 24, l);
+    poke32(m + M_MSG + 32, (s.ticks() / 10000) & 0xFFFFFFFF);
+    poke(m + M_NEXT, peek(q + Q_HEAD));
+    poke(q + Q_HEAD, m);
+    if peek(q + Q_TAIL) == 0 { poke(q + Q_TAIL, m); }
+    wake_queue(s, q);
+}
+pub fn wake_queue<S: Sys>(s: &S, q: u64) {
     let e = peek(q + Q_EVENT);
     poke(e + crate::object::SIGNAL, 1);
     crate::sync::signal(s, e);
 }
 /// The first message in the queue that the filter takes: a window, or 0 for any, and a range of messages, or
 /// 0 and 0 for all. It is taken out if `remove`.
-fn take<S: Sys>(s: &S, q: u64, window: u64, low: u64, high: u64, remove: bool, to: u64) -> Result<bool, Fault> {
+pub fn take<S: Sys>(s: &S, q: u64, window: u64, low: u64, high: u64, remove: bool, to: u64) -> Result<bool, Fault> {
     let mut link = 0u64;
     let mut m = peek(q + Q_HEAD);
     while m != 0 {
         let kind = peek32(m + M_MSG + 8);
-        let fits = (window == 0 || window == 0xFFFFFFFFFFFFFFFF && peek(m + M_MSG) == 0 || peek(m + M_MSG) == window)
+        let fits = (window == 0 || window == 0xFFFFFFFFFFFFFFFF && peek(m + M_MSG) == 0 || peek(m + M_MSG) == window
+                || (window != 0xFFFFFFFFFFFFFFFF && peek32(m + M_MSG + 44) == 0 && match crate::window::IsChild(s, window, peek(m + M_MSG)) { Ok(v) => v != 0, Err(_) => false }))
             && ((low == 0 && high == 0) || (kind >= low && kind <= high));
         if fits {
             s.give(to, m + M_MSG, MSG_SIZE)?;
             if remove {
+                if (kind >= 0x100 && kind <= 0x109) || (kind >= 0x200 && kind <= 0x20E) || (kind >= 0xA0 && kind <= 0xAD) {
+                    crate::window::input_taken(s, kind, peek(m + M_MSG + 16), peek(m + M_MSG + 24));
+                }
                 let next = peek(m + M_NEXT);
                 if link == 0 { poke(q + Q_HEAD, next); } else { poke(link + M_NEXT, next); }
                 if peek(q + Q_TAIL) == m { poke(q + Q_TAIL, link); }
@@ -114,27 +142,37 @@ fn take<S: Sys>(s: &S, q: u64, window: u64, low: u64, high: u64, remove: bool, t
     }
     Ok(false)
 }
-/// GetMessage: waits for a message; 0 for WM_QUIT. Messages of windows come with M4.
+/// GetMessage: waits for a message; 0 for WM_QUIT.
 pub fn GetMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer {
     if to == 0 { crate::rtl::set_last_error(s, 87); return Ok(0xFFFFFFFF); }
+    if window != 0 && window & 0xFFFFFFFF != 0xFFFFFFFF && crate::window::record(s, window) == 0 { crate::rtl::set_last_error(s, 1400); return Ok(0xFFFFFFFF); }
     s.span(to, MSG_SIZE, WRITE)?;
-    let (low, high) = (low & 0xFFFFFFFF, high & 0xFFFFFFFF);
-    let q = queue_of(s.thread());
-    loop {
-        if take(s, q, window, low, high, true, to)? { return Ok(if s.r32(to + 8)? == WM_QUIT { 0 } else { 1 }); }
-        let e = peek(q + Q_EVENT);
-        poke(e + crate::object::SIGNAL, 0);
-        let _ = crate::sync::wait(s, crate::sync::one(s, e), 1, false, crate::sync::FOREVER, true)?;
-    }
+    let _ = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, true, true)?;
+    Ok(if s.r32(to + 8)? == WM_QUIT { 0 } else { 1 })
 }
-pub fn GetMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer { GetMessageW(s, to, window, low, high) }
+pub fn GetMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer {
+    let r = GetMessageW(s, to, window, low, high)?;
+    if r == 1 { narrow_message(s, to)?; }
+    Ok(r)
+}
+/// The character of WM_CHAR and its kin in the ANSI code page, for the A functions.
+fn narrow_message<S: Sys>(s: &S, to: u64) -> Result<(), Fault> {
+    let kind = s.r32(to + 8)?;
+    if kind == 0x102 || kind == 0x106 || kind == 0x103 { let c = s.r64(to + 16)?; s.w64(to + 16, crate::window::narrow_char(s, c))?; }
+    Ok(())
+}
 /// PeekMessage: a message if there is one, taken out with PM_REMOVE.
 pub fn PeekMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, flags: u64) -> Answer {
     s.span(to, MSG_SIZE, WRITE)?;
-    let q = queue_of(s.thread());
-    Ok(if take(s, q, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, to)? { 1 } else { 0 })
+    let got = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, false)?;
+    if !got { crate::window::present_now_and_then(s); }
+    Ok(if got { 1 } else { 0 })
 }
-pub fn PeekMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, flags: u64) -> Answer { PeekMessageW(s, to, window, low, high, flags) }
+pub fn PeekMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, flags: u64) -> Answer {
+    let r = PeekMessageW(s, to, window, low, high, flags)?;
+    if r == 1 { narrow_message(s, to)?; }
+    Ok(r)
+}
 pub fn PostThreadMessageW<S: Sys>(s: &S, id: u64, message: u64, w: u64, l: u64) -> Answer {
     let Some(t) = thread_by_id(s, id & 0xFFFFFFFF) else { crate::rtl::set_last_error(s, ERROR_INVALID_THREAD_ID); return Ok(0); };
     let q = queue_of(t);
@@ -149,20 +187,22 @@ pub fn PostQuitMessage<S: Sys>(s: &S, code: u64) -> Answer {
     wake_queue(s, q);
     Ok(0)
 }
-/// TranslateMessage makes characters of key messages, which come with M4's windows: until then there are none.
-pub fn TranslateMessage<S: Sys>(s: &S, at: u64) -> Answer {
-    let kind = s.r32(at + 8)?;
-    Ok(if kind == 0x100 || kind == 0x104 { 1 } else { 0 })
+/// TranslateMessage: WM_CHAR of WM_KEYDOWN, WM_SYSCHAR of WM_SYSKEYDOWN.
+pub fn TranslateMessage<S: Sys>(s: &S, at: u64) -> Answer { crate::window::translate_message(s, at, true) }
+/// DispatchMessage: to the window's procedure; WM_TIMER's with a function calls it.
+pub fn DispatchMessageW<S: Sys>(s: &S, at: u64) -> Answer { crate::window::dispatch(s, at, true) }
+pub fn DispatchMessageA<S: Sys>(s: &S, at: u64) -> Answer { crate::window::dispatch(s, at, false) }
+/// GetQueueStatus: QS_POSTMESSAGE 8, QS_PAINT 0x20, QS_SENDMESSAGE 0x40, QS_TIMER 0x10, in both words.
+pub fn GetQueueStatus<S: Sys>(s: &S, flags: u64) -> Answer {
+    let q = queue_of(s.thread());
+    let mut f = 0u64;
+    if peek(q + Q_HEAD) != 0 { f |= 8; }
+    if peek(q + Q_SENT) != 0 { f |= 0x40; }
+    if crate::paint::needs_paint(s, 0) != 0 { f |= 0x20; }
+    if crate::timers::any_due(s) { f |= 0x10; }
+    let f = f & flags & 0xFFFF;
+    Ok(f | (f << 16))
 }
-/// DispatchMessage: a message of a thread has no window to go to; WM_TIMER's with a function calls it.
-pub fn DispatchMessageW<S: Sys>(s: &S, at: u64) -> Answer {
-    let p = s.span(at, MSG_SIZE, READ)?;
-    let (window, kind, w, l, time) = (peek(p), peek32(p + 8), peek(p + 16), peek(p + 24), peek32(p + 32));
-    if kind == 0x113 && l != 0 { let _ = s.call(l, &[window, kind, w, time])?; }
-    Ok(0)
-}
-pub fn DispatchMessageA<S: Sys>(s: &S, at: u64) -> Answer { DispatchMessageW(s, at) }
-pub fn GetQueueStatus<S: Sys>(s: &S, _flags: u64) -> Answer { let q = queue_of(s.thread()); Ok(if peek(q + Q_HEAD) != 0 { 0x80008 } else { 0 }) }
 pub fn GetMessageTime<S: Sys>(s: &S) -> Answer { Ok((s.ticks() / 10000) & 0x7FFFFFFF) }
 
 /// MsgWaitForMultipleObjects(Ex): waits for the objects or for a message in the thread's queue, which is the
@@ -178,19 +218,34 @@ pub fn MsgWaitForMultipleObjectsEx<S: Sys>(s: &S, count: u64, handles: u64, time
         match crate::object::any(s, h) { Ok(o) => poke(list + 8 * i, o), Err(_) => { crate::rtl::set_last_error(s, 6); return Ok(0xFFFFFFFF); } }
         i += 1;
     }
+    crate::window::serve_sent(s, q)?;
+    // Painting and timers count as messages, as QS_PAINT and QS_TIMER do.
+    if flags & 1 == 0 && (crate::paint::needs_paint(s, 0) != 0 || crate::timers::any_due(s)) { return Ok(count); }
+    crate::window::present(s);
     let e = peek(q + Q_EVENT);
-    if peek(q + Q_HEAD) == 0 && peek(q + Q_QUIT) == 0 { poke(e + crate::object::SIGNAL, 0); }
+    if peek(q + Q_HEAD) == 0 && peek(q + Q_QUIT) == 0 && peek(q + Q_SENT) == 0 { poke(e + crate::object::SIGNAL, 0); }
     poke(list + 8 * count, e);
-    let r = crate::sync::wait(s, list, count + 1, flags & 1 != 0, crate::sync::milliseconds(time), flags & 2 != 0)?;
+    let limit = crate::sync::milliseconds(time);
+    let timer = crate::timers::wait_limit(s);
+    let r = crate::sync::wait(s, list, count + 1, flags & 1 != 0, if timer < limit { timer } else { limit }, flags & 2 != 0)?;
+    if r == 0x102 && timer < limit { return Ok(count); }
     Ok(if r & 0x80000000 != 0 { crate::rtl::set_last_error(s, crate::status::win32(r)); 0xFFFFFFFF } else { r })
 }
 pub fn MsgWaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64, mask: u64) -> Answer {
     MsgWaitForMultipleObjectsEx(s, count, handles, time, mask, if all & 0xFFFFFFFF != 0 { 1 } else { 0 })
 }
 
-/// MessageBox. Partial: until M4 shows an alert with AppKit, the caption and text go to the error output and the
-/// default button is the answer.
+/// MessageBox: an NSAlert, modal, while the thread waits. Without AppKit, as in tests, the caption and text go to
+/// the error output and the default button is the answer.
 fn message_box<S: Sys>(s: &S, text_w: crate::own::Wide, caption: crate::own::Wide, kind: u64) -> Answer {
+    crate::window::ready(s);
+    let record = crate::own::scratch(s, 48);
+    poke(record, caption.at); poke(record + 8, caption.count);
+    poke(record + 16, text_w.at); poke(record + 24, text_w.count);
+    poke(record + 32, kind & 0xFFFFFFFF); poke(record + 40, 0);
+    crate::window::present(s);
+    let answer = s.ui(crate::window::UI_ALERT, record, 0, 0, 0, 0, 0);
+    if answer != 0 { return Ok(answer); }
     let mut b = crate::own::Buffer::new(s);
     b.wide(caption);
     b.ascii(b": ");
@@ -308,6 +363,21 @@ const KEYS: [(u16, u8, u8, u8); 98] = [
     (0x7B, 88, 0, 0), (0x67, 71, b'7', 0), (0x68, 72, b'8', 0), (0x69, 73, b'9', 0), (0x64, 75, b'4', 0), (0x65, 76, b'5', 0), (0x66, 77, b'6', 0),
     (0x61, 79, b'1', 0), (0x62, 80, b'2', 0), (0x63, 81, b'3', 0), (0x60, 82, b'0', 0), (0x6E, 83, b'.', 0), (0x6F, 53, b'/', 1), (0xA0, 42, 0, 0),
 ];
+/// The character that a key makes on the US keyboard, with shift and caps lock as they are; 0 for none.
+pub fn key_char(vk: u64, shift: bool, caps: bool) -> u64 {
+    if vk >= 0x41 && vk <= 0x5A { return if shift != caps { vk } else { vk + 32 }; }
+    if shift {
+        let shifted: [(u16, u8); 21] = [(0x31, b'!'), (0x32, b'@'), (0x33, b'#'), (0x34, b'$'), (0x35, b'%'), (0x36, b'^'), (0x37, b'&'),
+            (0x38, b'*'), (0x39, b'('), (0x30, b')'), (0xBD, b'_'), (0xBB, b'+'), (0xDB, b'{'), (0xDD, b'}'), (0xBA, b':'), (0xDE, b'"'),
+            (0xC0, b'~'), (0xDC, b'|'), (0xBC, b'<'), (0xBE, b'>'), (0xBF, b'?')];
+        let mut i = 0usize;
+        while i < shifted.len() { if shifted[i].0 as u64 == vk { return shifted[i].1 as u64; } i += 1; }
+    }
+    // The keypad's digits and keys whose character is their own.
+    let mut i = 0usize;
+    while i < KEYS.len() { if KEYS[i].0 as u64 == vk { return KEYS[i].2 as u64; } i += 1; }
+    0
+}
 /// MapVirtualKey: MAPVK_VK_TO_VSC 0, VSC_TO_VK 1, VK_TO_CHAR 2, VSC_TO_VK_EX 3, VK_TO_VSC_EX 4.
 pub fn MapVirtualKeyW<S: Sys>(_s: &S, code: u64, kind: u64) -> Answer {
     let code = code & 0xFFFFFFFF;

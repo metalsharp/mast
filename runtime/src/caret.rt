@@ -1,0 +1,131 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The caret: one for the process, a rectangle inverted in its window's client area, that blinks while it is
+//! shown.
+
+use crate::effects::*;
+use crate::own::keep;
+use crate::state::*;
+use crate::window::{record, handle, W_THREAD};
+
+const C_WINDOW: u64 = 0;
+const C_X: u64 = 8;
+const C_Y: u64 = 16;
+const C_W: u64 = 24;
+const C_H: u64 = 32;
+/// How many HideCarets more than ShowCarets: shown at 0.
+const C_HIDDEN: u64 = 40;
+/// Whether it is drawn now, and when it next blinks.
+const C_DRAWN: u64 = 48;
+const C_BLINK: u64 = 56;
+const C_TIME: u64 = 64;
+const C_SIZE: u64 = 72;
+
+fn caret<S: Sys>(s: &S) -> u64 {
+    let c = s.p(CARET);
+    if c != 0 { return c; }
+    let c = keep(C_SIZE);
+    poke(c + C_TIME, 530);
+    s.set_p(CARET, c);
+    c
+}
+/// Inverts the caret's rectangle, which draws it or takes it away.
+fn flip<S: Sys>(s: &S, c: u64) {
+    let w = peek(c + C_WINDOW);
+    if w == 0 || record(s, handle(w)) == 0 { return; }
+    let (x, y) = (peek(c + C_X) as i64, peek(c + C_Y) as i64);
+    crate::gdi::invert_client(s, w, crate::region::Rect::new(x, y, x + peek(c + C_W) as i64, y + peek(c + C_H) as i64));
+    poke(c + C_DRAWN, peek(c + C_DRAWN) ^ 1);
+}
+fn undraw<S: Sys>(s: &S, c: u64) { if peek(c + C_DRAWN) != 0 { flip(s, c); } }
+fn draw<S: Sys>(s: &S, c: u64) {
+    if peek(c + C_DRAWN) == 0 && peek(c + C_HIDDEN) == 0 && peek(c + C_WINDOW) != 0 {
+        flip(s, c);
+        poke(c + C_BLINK, s.ticks() + peek(c + C_TIME) * 10000);
+    }
+}
+
+pub fn CreateCaret<S: Sys>(s: &S, h: u64, _bitmap: u64, width: u64, height: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let c = caret(s);
+    undraw(s, c);
+    poke(c + C_WINDOW, w);
+    poke(c + C_X, 0);
+    poke(c + C_Y, 0);
+    let width = signed32(width) as i64;
+    let height = signed32(height) as i64;
+    poke(c + C_W, if width > 0 { width as u64 } else { 1 });
+    poke(c + C_H, if height > 0 { height as u64 } else { 16 });
+    poke(c + C_HIDDEN, 1);
+    poke(c + C_DRAWN, 0);
+    Ok(1)
+}
+pub fn DestroyCaret<S: Sys>(s: &S) -> Answer {
+    let c = caret(s);
+    undraw(s, c);
+    poke(c + C_WINDOW, 0);
+    Ok(1)
+}
+pub fn window_gone<S: Sys>(s: &S, w: u64) { let c = s.p(CARET); if c != 0 && peek(c + C_WINDOW) == w { poke(c + C_WINDOW, 0); poke(c + C_DRAWN, 0); } }
+pub fn ShowCaret<S: Sys>(s: &S, h: u64) -> Answer {
+    let c = caret(s);
+    let w = peek(c + C_WINDOW);
+    if w == 0 || (h != 0 && record(s, h) != w) { return crate::k_base::fail(s, 1425); }
+    if peek(c + C_HIDDEN) > 0 { poke(c + C_HIDDEN, peek(c + C_HIDDEN) - 1); }
+    draw(s, c);
+    Ok(1)
+}
+pub fn HideCaret<S: Sys>(s: &S, h: u64) -> Answer {
+    let c = caret(s);
+    let w = peek(c + C_WINDOW);
+    if w == 0 || (h != 0 && record(s, h) != w) { return crate::k_base::fail(s, 1425); }
+    undraw(s, c);
+    poke(c + C_HIDDEN, peek(c + C_HIDDEN) + 1);
+    Ok(1)
+}
+pub fn SetCaretPos<S: Sys>(s: &S, x: u64, y: u64) -> Answer {
+    let c = caret(s);
+    if peek(c + C_WINDOW) == 0 { return crate::k_base::fail(s, 1425); }
+    let was = peek(c + C_DRAWN) != 0;
+    undraw(s, c);
+    poke(c + C_X, signed32(x));
+    poke(c + C_Y, signed32(y));
+    if was || peek(c + C_HIDDEN) == 0 { draw(s, c); }
+    Ok(1)
+}
+pub fn GetCaretPos<S: Sys>(s: &S, to: u64) -> Answer {
+    let c = caret(s);
+    s.w32(to, peek(c + C_X))?;
+    s.w32(to + 4, peek(c + C_Y))?;
+    Ok(1)
+}
+pub fn SetCaretBlinkTime<S: Sys>(s: &S, ms: u64) -> Answer { poke(caret(s) + C_TIME, if ms & 0xFFFFFFFF == 0 { 530 } else { ms & 0xFFFFFFFF }); Ok(1) }
+pub fn GetCaretBlinkTime<S: Sys>(s: &S) -> Answer { Ok(peek(caret(s) + C_TIME)) }
+/// Painting takes the caret away first and puts it back after, so that its inversion stays right.
+pub fn hide_for_paint<S: Sys>(s: &S, w: u64) -> bool {
+    let c = s.p(CARET);
+    if c == 0 || peek(c + C_WINDOW) != w || peek(c + C_DRAWN) == 0 { return false; }
+    flip(s, c);
+    true
+}
+pub fn show_after_paint<S: Sys>(s: &S, w: u64) {
+    let c = s.p(CARET);
+    if c != 0 && peek(c + C_WINDOW) == w { draw(s, c); }
+}
+/// How long until the caret blinks, in 100 ns; and it blinks if that is now.
+pub fn next_blink<S: Sys>(s: &S) -> u64 {
+    let c = s.p(CARET);
+    if c == 0 || peek(c + C_WINDOW) == 0 || peek(c + C_HIDDEN) != 0 { return crate::sync::FOREVER; }
+    if peek(peek(c + C_WINDOW) + W_THREAD) != s.thread() { return crate::sync::FOREVER; }
+    let now = s.ticks();
+    let due = peek(c + C_BLINK);
+    if now >= due {
+        flip(s, c);
+        poke(c + C_BLINK, now + peek(c + C_TIME) * 10000);
+        crate::window::present(s);
+        return peek(c + C_TIME) * 10000;
+    }
+    due - now
+}

@@ -1,0 +1,137 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The hot key control, msctls_hotkey32: a field that shows the key combination typed into it, such as
+//! "Ctrl + Shift + A", within the rules HKM_SETRULES gives.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, record, W_STYLE};
+
+const K_VK: u64 = 0;
+const K_MODS: u64 = 8;
+const K_INVALID: u64 = 16;
+const K_DEFAULT: u64 = 24;
+const K_FOCUS: u64 = 32;
+const K_SIZE: u64 = 40;
+
+const SHIFT: u64 = 1;
+const CONTROL: u64 = 2;
+const ALT: u64 = 4;
+const EXT: u64 = 8;
+
+/// The modifiers held now.
+fn held<S: Sys>(s: &S) -> u64 {
+    (if common::key_down(s, 0x10) { SHIFT } else { 0 }) | (if common::key_down(s, 0x11) { CONTROL } else { 0 }) | (if common::key_down(s, 0x12) { ALT } else { 0 })
+}
+/// The HKCOMB_ bit of a set of modifiers.
+fn combination(mods: u64) -> u64 {
+    match mods & 7 {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        4 => 8,
+        3 => 0x10,
+        5 => 0x20,
+        6 => 0x40,
+        _ => 0x80,
+    }
+}
+fn put(buf: u64, k: u64, text: &[u8]) -> u64 {
+    let mut i = 0usize;
+    while i < text.len() { poke16(buf + 2 * (k + i as u64), text[i] as u64); i += 1; }
+    k + text.len() as u64
+}
+/// A key's name, into the buffer from k.
+pub fn key_name(buf: u64, k: u64, vk: u64) -> u64 {
+    if (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) { poke16(buf + 2 * k, vk); return k + 1; }
+    if vk >= 0x70 && vk <= 0x87 {
+        let n = vk - 0x6F;
+        let k = put(buf, k, b"F");
+        if n >= 10 { poke16(buf + 2 * k, 48 + n / 10); poke16(buf + 2 * (k + 1), 48 + n % 10); return k + 2; }
+        poke16(buf + 2 * k, 48 + n);
+        return k + 1;
+    }
+    if vk >= 0x60 && vk <= 0x69 { let k = put(buf, k, b"Num "); poke16(buf + 2 * k, 48 + vk - 0x60); return k + 1; }
+    let name: &[u8] = match vk {
+        0x08 => b"Backspace", 0x09 => b"Tab", 0x0D => b"Enter", 0x13 => b"Pause", 0x14 => b"Caps Lock", 0x1B => b"Esc",
+        0x20 => b"Space", 0x21 => b"Page Up", 0x22 => b"Page Down", 0x23 => b"End", 0x24 => b"Home",
+        0x25 => b"Left", 0x26 => b"Up", 0x27 => b"Right", 0x28 => b"Down", 0x2C => b"Print Screen",
+        0x2D => b"Insert", 0x2E => b"Delete", 0x6A => b"Num *", 0x6B => b"Num +", 0x6D => b"Num -", 0x6E => b"Num Del",
+        0x6F => b"Num /", 0x90 => b"Num Lock", 0x91 => b"Scroll Lock",
+        0xBA => b";", 0xBB => b"=", 0xBC => b",", 0xBD => b"-", 0xBE => b".", 0xBF => b"/", 0xC0 => b"`",
+        0xDB => b"[", 0xDC => b"\\", 0xDD => b"]", 0xDE => b"'",
+        _ => b"?",
+    };
+    put(buf, k, name)
+}
+/// The combination as text, "None" for nothing, into the guest's room: its Wide.
+fn describe<S: Sys>(s: &S, vk: u64, mods: u64) -> crate::own::Wide {
+    let buf = crate::own::scratch(s, 256);
+    let mut k = 0u64;
+    if vk == 0 && mods == 0 { k = put(buf, k, b"None"); }
+    else {
+        if mods & CONTROL != 0 { k = put(buf, k, b"Ctrl + "); }
+        if mods & SHIFT != 0 { k = put(buf, k, b"Shift + "); }
+        if mods & ALT != 0 { k = put(buf, k, b"Alt + "); }
+        if vk != 0 { k = key_name(buf, k, vk); }
+    }
+    crate::own::Wide { at: buf, count: k }
+}
+fn paint<S: Sys>(s: &S, w: u64, k: u64, dc: u64) {
+    let c = window::client_rect(w);
+    let disabled = peek(w + W_STYLE) & window::WS_DISABLED != 0;
+    look::fill(s, dc, c, if disabled { common::FACE } else { common::WHITE });
+    let shown = if peek(k + K_FOCUS) != 0 && peek(k + K_VK) == 0 { held(s) } else { peek(k + K_MODS) };
+    let t = describe(s, peek(k + K_VK), shown);
+    common::text(s, w, dc, t, Rect::new(c.l + 3, c.t, c.r - 2, c.b), 0x24 | 0x20, if disabled { common::GRAY_TEXT } else { common::TEXT });
+}
+fn set<S: Sys>(s: &S, w: u64, k: u64, vk: u64, mods: u64) {
+    let mut mods = mods;
+    // A combination the rules forbid takes the default modifiers instead.
+    if vk != 0 && peek(k + K_INVALID) & combination(mods) != 0 { mods = peek(k + K_DEFAULT); }
+    poke(k + K_VK, vk);
+    poke(k + K_MODS, mods);
+    redraw(s, w);
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let k = common::state(w, K_SIZE);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, h, m, wp); paint(s, w, k, dc); end(s, h, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x07 => { poke(k + K_FOCUS, 1); redraw(s, w); Ok(0) }
+        0x08 => { poke(k + K_FOCUS, 0); redraw(s, w); Ok(0) }
+        0x201 => { let _ = window::SetFocus(s, h)?; Ok(0) }
+        // WM_GETDLGCODE: DLGC_WANTCHARS | DLGC_WANTARROWS; Tab and Enter go on to the dialog.
+        0x87 => Ok(0x80 | 1),
+        0x100 | 0x104 => {
+            let vk = wp & 0xFF;
+            match vk {
+                0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 => { if peek(k + K_VK) == 0 { redraw(s, w); } }
+                0x09 => { return crate::defproc::def(s, h, m, wp, lp, false); }
+                _ => {
+                    // Backspace, Delete, Esc or Space alone clears it.
+                    let mods = held(s);
+                    if mods == 0 && (vk == 0x08 || vk == 0x2E || vk == 0x1B || vk == 0x20) { set(s, w, k, 0, 0); }
+                    else { let ext = if (lp >> 24) & 1 != 0 { EXT } else { 0 }; set(s, w, k, vk, mods | ext); }
+                    crate::controls::notify(s, w, 0x300)?;
+                }
+            }
+            Ok(0)
+        }
+        0x101 | 0x105 => { if peek(k + K_VK) == 0 { redraw(s, w); } Ok(0) }
+        0x102 | 0x106 => Ok(0),
+        // HKM_SETHOTKEY: the key in the low byte, HOTKEYF_ modifiers in the next.
+        0x401 => { set(s, w, k, wp & 0xFF, (wp >> 8) & 0xFF); Ok(0) }
+        0x402 => Ok(peek(k + K_VK) | (peek(k + K_MODS) << 8)),
+        0x403 => { poke(k + K_INVALID, wp & 0xFF); poke(k + K_DEFAULT, lp & 0xFF); Ok(0) }
+        _ => crate::defproc::def(s, h, m, wp, lp, false),
+    }
+}

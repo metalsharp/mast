@@ -1,0 +1,484 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The extended combo box, ComboBoxEx32: a combo box of its own inside, owner drawn, whose items have images from an
+//! image list, indents and overlays as well as text. Its items are kept here (text in the inner combo too, so its edit
+//! and type-ahead work); CB_ messages go on to the inner combo; its notifications come to the parent as the
+//! ComboBoxEx's own, with CBEN_ENDEDIT when the edit's text is taken.
+
+use crate::common::{self, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const X_ITEMS: u64 = 0;
+const X_COUNT: u64 = 8;
+const X_ROOM: u64 = 16;
+const X_COMBO: u64 = 24;
+const X_EDIT: u64 = 32;
+const X_IMAGES: u64 = 40;
+const X_EX: u64 = 48;
+const X_CHANGED: u64 = 56;
+const X_INIT: u64 = 64;
+const X_SIZE: u64 = 72;
+
+// An item: COMBOBOXEXITEM's fields.
+const I_TEXT: u64 = 0;
+const I_COUNT: u64 = 8;
+const I_IMAGE: u64 = 16;
+const I_SELECTED: u64 = 24;
+const I_OVERLAY: u64 = 32;
+const I_INDENT: u64 = 40;
+const I_PARAM: u64 = 48;
+const I_SIZE: u64 = 56;
+
+const CBEIF_TEXT: u64 = 1;
+const CBEIF_IMAGE: u64 = 2;
+const CBEIF_SELECTEDIMAGE: u64 = 4;
+const CBEIF_OVERLAY: u64 = 8;
+const CBEIF_INDENT: u64 = 0x10;
+const CBEIF_LPARAM: u64 = 0x20;
+const CBEIF_DI_SETITEM: u64 = 0x10000000;
+
+const CBES_EX_NOEDITIMAGE: u64 = 1;
+const CBES_EX_NOEDITIMAGEINDENT: u64 = 2;
+const CBES_EX_PATHWORDBREAKPROC: u64 = 4;
+const CBES_EX_NOSIZELIMIT: u64 = 8;
+const CBES_EX_CASESENSITIVE: u64 = 0x10;
+
+const CBEN_GETDISPINFOA: u64 = 0xFFFFFCE0;
+const CBEN_INSERTITEM: u64 = 0xFFFFFCDF;
+const CBEN_DELETEITEM: u64 = 0xFFFFFCDE;
+const CBEN_BEGINEDIT: u64 = 0xFFFFFCDC;
+const CBEN_ENDEDITA: u64 = 0xFFFFFCDB;
+const CBEN_ENDEDITW: u64 = 0xFFFFFCDA;
+const CBEN_GETDISPINFOW: u64 = 0xFFFFFCD9;
+const NONE: u64 = 0xFFFFFFFF;
+const INDENT: i64 = 10;
+
+fn make(w: u64) -> u64 {
+    let x = common::state(w, X_SIZE);
+    if peek(x + X_INIT) == 0 { poke(x + X_INIT, 1); }
+    x
+}
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn count(x: u64) -> u64 { peek(x + X_COUNT) }
+fn item(x: u64, i: u64) -> u64 { peek(x + X_ITEMS) + I_SIZE * i }
+fn combo<S: Sys>(s: &S, x: u64) -> u64 { let h = peek(x + X_COMBO); if record(s, h) == 0 { 0 } else { h } }
+
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let x = peek(w + window::W_STATE);
+    if x == 0 { return; }
+    let mut i = 0u64;
+    while i < count(x) { drop_text(peek(item(x, i) + I_TEXT)); i += 1; }
+    if peek(x + X_ITEMS) != 0 { give_back(peek(x + X_ITEMS)); }
+    give_back(x);
+    poke(w + window::W_STATE, 0);
+    let _ = s;
+}
+
+/// The inner combo: as wide as the ComboBoxEx, its list as tall as the ComboBoxEx was made; owner drawn with strings.
+fn make_combo<S: Sys>(s: &S, w: u64, x: u64) {
+    let r = window::client_rect(w);
+    let kind = st(w) & 3;
+    let style = 0x40000000 | 0x10000000 | 0x10000 | 0x200000 | (if kind == 0 { 2 } else { kind }) | 0x10 | 0x200 | 0x40 | 0x400 | (st(w) & 0x100);
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, crate::own::ascii(s, b"ComboBox"), false);
+    let h = window::CreateWindowExW(s, 0, name, 0, style, 0, 0, (r.width() as u64) & 0xFFFFFFFF, (r.height() as u64) & 0xFFFFFFFF, handle(w), peek(w + window::W_ID), peek(w + window::W_INSTANCE), 0).unwrap_or(0);
+    window::room_back(s, mark);
+    poke(x + X_COMBO, h);
+    if h == 0 { return; }
+    let _ = window::SendMessageW(s, h, 0x30, crate::common::font(s, w), 0);
+    // Its edit, whose Enter and lost focus end the editing.
+    let e = window::GetWindow(s, h, 5).unwrap_or(0);
+    poke(x + X_EDIT, e);
+    if e != 0 {
+        if let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) {
+            let p = crate::module::own(s, m, b"MastComboExEditProc");
+            let _ = common::SetWindowSubclass(s, e, p, handle(w), 0);
+        }
+    }
+    // The ComboBoxEx is as tall as its combo's field.
+    let cr = window::rect_in_parent(record(s, h));
+    let me = window::rect_in_parent(w);
+    if cr.height() > 0 && cr.height() != me.height() {
+        let _ = window::SetWindowPos(s, handle(w), 0, 0, 0, (me.width() as u64) & 0xFFFFFFFF, (cr.height() as u64) & 0xFFFFFFFF, window::SWP_NOMOVE | window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+    }
+}
+
+/// CBEN_GETDISPINFO: NMCOMBOBOXEX's ceItem (COMBOBOXEXITEM at 24: mask 24, iItem 32, pszText 40, cchTextMax 48,
+/// iImage 52, iSelectedImage 56, iOverlay 60, iIndent 64, lParam 72). The fields asked for come back filled.
+fn disp_info<S: Sys>(s: &S, w: u64, x: u64, i: u64, mask: u64) -> (u64, u64) {
+    let t = item(x, i);
+    let ansi = common::ansi(w);
+    let nm = common::header(s, w, if ansi { CBEN_GETDISPINFOA } else { CBEN_GETDISPINFOW }, 80 + 2 * 264);
+    let buf = nm + 80;
+    poke16(buf, 0);
+    poke32(nm + 24, mask); poke(nm + 32, i); poke(nm + 40, buf); poke32(nm + 48, 260);
+    poke32(nm + 52, peek(t + I_IMAGE)); poke32(nm + 56, peek(t + I_SELECTED)); poke32(nm + 60, peek(t + I_OVERLAY)); poke32(nm + 64, peek(t + I_INDENT)); poke(nm + 72, peek(t + I_PARAM));
+    let _ = common::send_notify(s, w, 0, nm);
+    (peek32(nm + 24), nm)
+}
+/// The image an item shows: its own, or a callback's.
+fn image_of<S: Sys>(s: &S, w: u64, x: u64, i: u64, selected: bool) -> (u64, u64, u64) {
+    let t = item(x, i);
+    let mut image = if selected { peek(t + I_SELECTED) } else { peek(t + I_IMAGE) };
+    let mut overlay = peek(t + I_OVERLAY);
+    let mut indent = peek(t + I_INDENT);
+    // I_IMAGECALLBACK and I_INDENTCALLBACK: minus one, asked for with CBEN_GETDISPINFO.
+    if image == NONE || overlay == NONE || indent == NONE {
+        let mark = window::room_mark(s);
+        let (mask, nm) = disp_info(s, w, x, i, (if selected { CBEIF_SELECTEDIMAGE } else { CBEIF_IMAGE }) | CBEIF_OVERLAY | CBEIF_INDENT);
+        let _ = mask;
+        image = peek32(nm + if selected { 56 } else { 52 });
+        overlay = peek32(nm + 60);
+        indent = peek32(nm + 64);
+        window::room_back(s, mark);
+    }
+    (image, overlay, indent)
+}
+
+/// WM_DRAWITEM from the inner combo: the item's image after its indent, then its text.
+fn draw<S: Sys>(s: &S, w: u64, x: u64, at: u64) -> Result<u64, Fault> {
+    let i = s.r32(at + 8)?;
+    let state = s.r32(at + 16)?;
+    let dc = s.r64(at + 32)?;
+    let r = window::read_rect(s, at + 40)?;
+    // ODS_SELECTED 1, ODS_DISABLED 4, ODS_FOCUS 0x10, ODS_COMBOBOXEDIT 0x1000.
+    let in_field = state & 0x1000 != 0;
+    let selected = state & 1 != 0;
+    let field_with_edit = in_field && peek(x + X_EDIT) != 0;
+    let bk = if selected && !in_field { crate::controls::ACCENT } else { common::WHITE };
+    if !field_with_edit { look::fill(s, dc, r, bk); }
+    if i == NONE || i >= count(x) {
+        if field_with_edit { return Ok(1); }
+        return Ok(1);
+    }
+    let il = crate::imagelist::list(s, peek(x + X_IMAGES));
+    let (image, overlay, indent) = image_of(s, w, x, i, selected);
+    let mut left = r.l + 2;
+    if !in_field || peek(x + X_EX) & CBES_EX_NOEDITIMAGEINDENT == 0 { if !in_field { left += INDENT * (indent as i64 & 0xFFFF); } }
+    let draw_image = il != 0 && !(in_field && peek(x + X_EX) & CBES_EX_NOEDITIMAGE != 0);
+    if draw_image {
+        let (iw, ih) = crate::imagelist::size(il);
+        if image != 0xFFFFFFFF && image != 0xFFFFFFFE {
+            let style = 1 | (if overlay != 0 && overlay != 0xFFFFFFFF { (overlay & 0xF) << 8 } else { 0 }) | if selected && !in_field { 4 } else { 0 };
+            let _ = crate::imagelist::draw(s, il, image, dc, left, r.t + (r.height() - ih) / 2, 0, 0, 0xFFFFFFFF, if selected && !in_field { crate::controls::ACCENT } else { 0xFF000000 }, style);
+        }
+        left += iw + 4;
+    }
+    if field_with_edit { return Ok(1); }
+    let mark = window::room_mark(s);
+    let t = item_text(s, w, x, i);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let _ = crate::gdi::SetTextColor(s, dc, if selected && !in_field { common::SELECTED_TEXT } else if state & 4 != 0 { common::GRAY_TEXT } else { common::TEXT });
+    let _ = look::draw_text(s, dc, t, Rect::new(left, r.t, r.r - 2, r.b), 0x20 | 4 | 0x800 | 0x8000);
+    window::room_back(s, mark);
+    if state & 0x10 != 0 && !in_field { look::focus_rect(s, dc, r); }
+    Ok(1)
+}
+/// The item's text; a callback's in room the caller marks.
+fn item_text<S: Sys>(s: &S, w: u64, x: u64, i: u64) -> Wide {
+    let t = item(x, i);
+    if peek(t + I_TEXT) != common::CALLBACK { return wide(peek(t + I_TEXT), peek(t + I_COUNT)); }
+    let (_, nm) = disp_info(s, w, x, i, CBEIF_TEXT);
+    let at = peek(nm + 40);
+    if at == 0 { return Wide { at: 0, count: 0 }; }
+    if common::ansi(w) {
+        // The parent's ANSI text, in room the caller marked.
+        match crate::k_base::narrow_in(s, at) { Ok(v) => v, Err(_) => Wide { at: 0, count: 0 } }
+    } else {
+        // The pointer may be the parent's own string, in guest memory.
+        match s.wide(at) { Ok(v) => v, Err(_) => Wide { at: 0, count: 0 } }
+    }
+}
+
+// Items.
+
+fn grow(x: u64, n: u64) {
+    if n <= peek(x + X_ROOM) { return; }
+    let room = if peek(x + X_ROOM) == 0 { 16 } else { 2 * peek(x + X_ROOM) };
+    let a = keep(I_SIZE * room);
+    if peek(x + X_ITEMS) != 0 { copy(a, peek(x + X_ITEMS), I_SIZE * count(x)); give_back(peek(x + X_ITEMS)); }
+    poke(x + X_ITEMS, a);
+    poke(x + X_ROOM, room);
+}
+/// COMBOBOXEXITEM: mask 0, iItem 8, pszText 16, cchTextMax 24, iImage 28, iSelectedImage 32, iOverlay 36, iIndent 40,
+/// lParam 48.
+fn insert<S: Sys>(s: &S, w: u64, x: u64, at: u64, ansi: bool) -> Answer {
+    if at == 0 { return Ok(NONE_64); }
+    let n = count(x);
+    let mut i = s.r64(at + 8)?;
+    if i == 0xFFFFFFFFFFFFFFFF || i > n { i = n; }
+    grow(x, n + 1);
+    let mut k = n;
+    while k > i { copy(item(x, k), item(x, k - 1), I_SIZE); k -= 1; }
+    let t = item(x, i);
+    fill(t, 0, I_SIZE);
+    poke(x + X_COUNT, n + 1);
+    poke(t + I_IMAGE, 0xFFFFFFFE);
+    poke(t + I_SELECTED, 0xFFFFFFFE);
+    set(s, w, x, i, at, ansi)?;
+    // The inner combo's string at the same place.
+    let h = combo(s, x);
+    if h != 0 {
+        let mark = window::room_mark(s);
+        let text = if peek(t + I_TEXT) == common::CALLBACK { Wide { at: 0, count: 0 } } else { wide(peek(t + I_TEXT), peek(t + I_COUNT)) };
+        let p = window::room_text(s, text, false);
+        let _ = window::SendMessageW(s, h, 0x14A, i, p);
+        window::room_back(s, mark);
+    }
+    tell(s, w, x, CBEN_INSERTITEM, i);
+    Ok(i)
+}
+fn set<S: Sys>(s: &S, w: u64, x: u64, i: u64, at: u64, ansi: bool) -> Result<(), Fault> {
+    let t = item(x, i);
+    let mask = s.r32(at)?;
+    if mask & CBEIF_TEXT != 0 {
+        drop_text(peek(t + I_TEXT));
+        let (p, c) = keep_text(s, s.r64(at + 16)?, ansi)?;
+        poke(t + I_TEXT, p); poke(t + I_COUNT, c);
+    }
+    if mask & CBEIF_IMAGE != 0 { poke(t + I_IMAGE, s.r32(at + 28)?); }
+    if mask & CBEIF_SELECTEDIMAGE != 0 { poke(t + I_SELECTED, s.r32(at + 32)?); }
+    if mask & CBEIF_OVERLAY != 0 { poke(t + I_OVERLAY, s.r32(at + 36)?); }
+    if mask & CBEIF_INDENT != 0 { poke(t + I_INDENT, s.r32(at + 40)?); }
+    if mask & CBEIF_LPARAM != 0 { poke(t + I_PARAM, s.r64(at + 48)?); }
+    let _ = w;
+    Ok(())
+}
+fn get<S: Sys>(s: &S, w: u64, x: u64, at: u64, ansi: bool) -> Answer {
+    if at == 0 { return Ok(0); }
+    let mut i = s.r64(at + 8)?;
+    // Minus one: the edit's text, or the selected item.
+    if i == 0xFFFFFFFFFFFFFFFF {
+        let h = combo(s, x);
+        if s.r32(at)? & CBEIF_TEXT != 0 && peek(x + X_EDIT) != 0 {
+            let to = s.r64(at + 16)?;
+            let room = s.r32(at + 24)?;
+            if to != 0 && room > 0 {
+                if ansi { let _ = window::SendMessageA(s, peek(x + X_EDIT), 0x0D, room, to)?; } else { let _ = window::SendMessageW(s, peek(x + X_EDIT), 0x0D, room, to)?; }
+            }
+            return Ok(1);
+        }
+        i = if h != 0 { window::SendMessageW(s, h, 0x147, 0, 0)? } else { NONE_64 };
+        if i == NONE_64 || i & 0xFFFFFFFF == NONE { return Ok(0); }
+    }
+    if i >= count(x) { return Ok(0); }
+    let t = item(x, i);
+    let mask = s.r32(at)?;
+    if mask & CBEIF_TEXT != 0 {
+        let to = s.r64(at + 16)?;
+        let room = s.r32(at + 24)?;
+        if peek(t + I_TEXT) == common::CALLBACK { s.w64(at + 16, common::CALLBACK)?; }
+        else if to != 0 && room > 0 { let _ = common::give_text(s, to, room, wide(peek(t + I_TEXT), peek(t + I_COUNT)), ansi)?; }
+    }
+    if mask & CBEIF_IMAGE != 0 { s.w32(at + 28, peek(t + I_IMAGE) & 0xFFFFFFFF)?; }
+    if mask & CBEIF_SELECTEDIMAGE != 0 { s.w32(at + 32, peek(t + I_SELECTED) & 0xFFFFFFFF)?; }
+    if mask & CBEIF_OVERLAY != 0 { s.w32(at + 36, peek(t + I_OVERLAY) & 0xFFFFFFFF)?; }
+    if mask & CBEIF_INDENT != 0 { s.w32(at + 40, peek(t + I_INDENT) & 0xFFFFFFFF)?; }
+    if mask & CBEIF_LPARAM != 0 { s.w64(at + 48, peek(t + I_PARAM))?; }
+    let _ = w;
+    Ok(1)
+}
+fn delete<S: Sys>(s: &S, w: u64, x: u64, i: u64) -> Answer {
+    let n = count(x);
+    if i >= n { return Ok(NONE_64); }
+    tell(s, w, x, CBEN_DELETEITEM, i);
+    drop_text(peek(item(x, i) + I_TEXT));
+    copy(item(x, i), item(x, i + 1), I_SIZE * (n - i - 1));
+    poke(x + X_COUNT, n - 1);
+    let h = combo(s, x);
+    if h != 0 { let _ = window::SendMessageW(s, h, 0x144, i, 0)?; }
+    Ok(n - 1)
+}
+const NONE_64: u64 = 0xFFFFFFFFFFFFFFFF;
+/// CBEN_INSERTITEM and CBEN_DELETEITEM: NMCOMBOBOXEX with the item.
+fn tell<S: Sys>(s: &S, w: u64, x: u64, code: u64, i: u64) {
+    let t = item(x, i);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 80);
+    fill(nm + 24, 0, 56);
+    poke32(nm + 24, CBEIF_TEXT | CBEIF_IMAGE | CBEIF_SELECTEDIMAGE | CBEIF_OVERLAY | CBEIF_INDENT | CBEIF_LPARAM);
+    poke(nm + 32, i);
+    poke(nm + 40, if peek(t + I_TEXT) == common::CALLBACK { common::CALLBACK } else { 0 });
+    poke32(nm + 52, peek(t + I_IMAGE)); poke32(nm + 56, peek(t + I_SELECTED)); poke32(nm + 60, peek(t + I_OVERLAY)); poke32(nm + 64, peek(t + I_INDENT)); poke(nm + 72, peek(t + I_PARAM));
+    let _ = common::send_notify(s, w, 0, nm);
+    window::room_back(s, mark);
+}
+/// CBEN_ENDEDIT: NMCBEENDEDIT's fChanged 24, iNewSelection 28, szText 32 (260 units), iWhy after it. CBENF_KILLFOCUS 1,
+/// RETURN 2, ESCAPE 3, DROPDOWN 4. A nonzero answer keeps the old text.
+fn end_edit<S: Sys>(s: &S, w: u64, x: u64, why: u64) -> bool {
+    let e = peek(x + X_EDIT);
+    if e == 0 { return false; }
+    let ansi = common::ansi(w);
+    let mark = window::room_mark(s);
+    let size = if ansi { 32 + 260 + 4 } else { 32 + 520 + 4 };
+    let nm = common::header(s, w, if ansi { CBEN_ENDEDITA } else { CBEN_ENDEDITW }, size + 4);
+    poke32(nm + 24, peek(x + X_CHANGED));
+    let h = combo(s, x);
+    let sel = if h != 0 { window::SendMessageW(s, h, 0x147, 0, 0).unwrap_or(NONE_64) } else { NONE_64 };
+    poke32(nm + 28, sel & 0xFFFFFFFF);
+    if ansi { let _ = window::SendMessageA(s, e, 0x0D, 260, nm + 32); } else { let _ = window::SendMessageW(s, e, 0x0D, 260, nm + 32); }
+    poke32(nm + if ansi { 292 } else { 552 }, why);
+    let r = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    poke(x + X_CHANGED, 0);
+    r & 0xFFFFFFFF != 0
+}
+
+/// The edit's subclass: Enter and Esc end the editing; losing the focus too.
+pub fn MastComboExEditProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64, id_: u64, _data: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    let w = record(s, id_);
+    if w != 0 && window::builtin_of(w) == common::B_COMBOEX {
+        let x = make(w);
+        if peek(x + X_EDIT) == h {
+            if m == 0x100 && (wp & 0xFF == 0x0D || wp & 0xFF == 0x1B) {
+                let escape = wp & 0xFF == 0x1B;
+                let keep_old = end_edit(s, w, x, if escape { 3 } else { 2 });
+                if escape || keep_old {
+                    // The selected item's text back in the edit.
+                    let c = combo(s, x);
+                    if c != 0 { let sel = window::SendMessageW(s, c, 0x147, 0, 0)?; if sel & 0xFFFFFFFF != NONE && sel < count(x) { let mark = window::room_mark(s); let t = item_text(s, w, x, sel); let p = window::room_text(s, t, false); let _ = window::SetWindowTextW(s, h, p); window::room_back(s, mark); } }
+                }
+                return Ok(0);
+            }
+            if m == 0x102 && (wp & 0xFFFF == 13 || wp & 0xFFFF == 27) { return Ok(0); }
+            if m == 0x08 && peek(x + X_CHANGED) != 0 { let r = common::DefSubclassProc(s, h, m, wp, lp); let _ = end_edit(s, w, x, 1); return r; }
+        }
+    }
+    common::DefSubclassProc(s, h, m, wp, lp)
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let x = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); make_combo(s, w, x); Ok(0) }
+        0x0F => crate::defproc::def(s, hw, m, wp, lp, false),
+        0x14 => Ok(1),
+        0x05 => {
+            let h = combo(s, x);
+            if h != 0 {
+                let r = window::client_rect(w);
+                let cw = record(s, h);
+                // The combo keeps its dropped height; only its width follows.
+                let drop = window::rect_in_parent(cw);
+                let _ = window::SetWindowPos(s, h, 0, 0, 0, (r.width() as u64) & 0xFFFFFFFF, (drop.height() as u64) & 0xFFFFFFFF, window::SWP_NOMOVE | window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+            }
+            Ok(0)
+        }
+        0x07 => { let h = combo(s, x); if h != 0 { let _ = window::SetFocus(s, if peek(x + X_EDIT) != 0 { peek(x + X_EDIT) } else { h })?; } Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); let h = combo(s, x); if h != 0 { let _ = window::SendMessageW(s, h, 0x30, wp, lp)?; } Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x0A => { let h = combo(s, x); if h != 0 { let _ = window::EnableWindow(s, h, wp)?; } Ok(0) }
+        // The inner combo's commands, as the ComboBoxEx's.
+        0x111 => {
+            let code = (wp >> 16) & 0xFFFF;
+            if lp != peek(x + X_COMBO) { return Ok(0); }
+            // CBN_EDITCHANGE 5 marks the edit changed; CBN_SETFOCUS 3 begins editing; CBN_SELENDOK 9 drops it.
+            if code == 5 || code == 6 { poke(x + X_CHANGED, 1); }
+            if code == 3 && peek(x + X_EDIT) != 0 { let _ = common::notify(s, w, CBEN_BEGINEDIT); }
+            if code == 7 && peek(x + X_CHANGED) != 0 { let _ = end_edit(s, w, x, 4); }
+            let p = common::notify_parent(s, w);
+            if p != 0 { let _ = window::send(s, p, 0x111, (peek(w + window::W_ID) & 0xFFFF) | (code << 16), hw)?; }
+            Ok(0)
+        }
+        0x2B => if lp != 0 { draw(s, w, x, lp) } else { Ok(0) },
+        0x2C => {
+            // The items as tall as the images or the text.
+            if lp == 0 { return Ok(0); }
+            let mut h = common::line_height(s, w) + 2;
+            let il = crate::imagelist::list(s, peek(x + X_IMAGES));
+            if il != 0 { let (_, ih) = crate::imagelist::size(il); if ih + 2 > h { h = ih + 2; } }
+            s.w32(lp + 16, h as u64)?;
+            Ok(1)
+        }
+        0x4E => { let p = common::notify_parent(s, w); if p == 0 { return Ok(0); } window::send(s, p, m, wp, lp) }
+        0x133 | 0x134 | 0x135 | 0x136 | 0x137 | 0x138 => { let p = common::notify_parent(s, w); if p == 0 { return crate::defproc::def(s, hw, m, wp, lp, false); } window::send(s, p, m, wp, lp) }
+        // CBEM_ messages.
+        0x401 => insert(s, w, x, lp, true),
+        0x40B => insert(s, w, x, lp, false),
+        0x402 => {
+            let old = peek(x + X_IMAGES);
+            poke(x + X_IMAGES, lp);
+            let h = combo(s, x);
+            if h != 0 {
+                // The items' height follows the images'.
+                let il = crate::imagelist::list(s, lp);
+                let mut ih = common::line_height(s, w) + 2;
+                if il != 0 { let (_, v) = crate::imagelist::size(il); if v + 2 > ih { ih = v + 2; } }
+                let _ = window::SendMessageW(s, h, 0x153, 0xFFFFFFFF, ih as u64)?;
+                let _ = window::SendMessageW(s, h, 0x153, 0, ih as u64)?;
+            }
+            common::redraw(s, w);
+            Ok(old)
+        }
+        0x403 => Ok(peek(x + X_IMAGES)),
+        0x404 => get(s, w, x, lp, true),
+        0x40D => get(s, w, x, lp, false),
+        0x405 | 0x40C => {
+            if lp == 0 { return Ok(0); }
+            let mut i = s.r64(lp + 8)?;
+            if i == NONE_64 { let h = combo(s, x); i = if h != 0 { window::SendMessageW(s, h, 0x147, 0, 0)? } else { NONE_64 }; }
+            if i >= count(x) { return Ok(0); }
+            set(s, w, x, i, lp, m == 0x405)?;
+            // The combo's string too, for its edit and type-ahead.
+            let h = combo(s, x);
+            if h != 0 && s.r32(lp)? & CBEIF_TEXT != 0 {
+                let t = item(x, i);
+                let sel = window::SendMessageW(s, h, 0x147, 0, 0)?;
+                let mark = window::room_mark(s);
+                let p = window::room_text(s, if peek(t + I_TEXT) == common::CALLBACK { Wide { at: 0, count: 0 } } else { wide(peek(t + I_TEXT), peek(t + I_COUNT)) }, false);
+                let _ = window::SendMessageW(s, h, 0x144, i, 0)?;
+                let _ = window::SendMessageW(s, h, 0x14A, i, p)?;
+                window::room_back(s, mark);
+                if sel == i { let _ = window::SendMessageW(s, h, 0x14E, i, 0)?; }
+            }
+            common::redraw(s, w);
+            if let Some(c) = Some(combo(s, x)) { if c != 0 { let _ = crate::paint::InvalidateRect(s, c, 0, 1); } }
+            Ok(1)
+        }
+        0x144 => delete(s, w, x, wp & 0xFFFFFFFF),
+        0x406 => Ok(peek(x + X_COMBO)),
+        0x407 => Ok(peek(x + X_EDIT)),
+        0x408 | 0x40E => {
+            let old = peek(x + X_EX);
+            let mask = if m == 0x408 || wp == 0 { 0xFFFFFFFF } else { wp & 0xFFFFFFFF };
+            poke(x + X_EX, (old & !mask) | (lp & mask));
+            common::redraw(s, w);
+            Ok(old)
+        }
+        0x409 => Ok(peek(x + X_EX)),
+        0x40A => Ok(peek(x + X_CHANGED)),
+        0x40F => Ok(0),
+        // CB_RESETCONTENT: both emptied.
+        0x14B => {
+            while count(x) > 0 { let _ = delete(s, w, x, count(x) - 1)?; }
+            let h = combo(s, x);
+            if h != 0 { let _ = window::SendMessageW(s, h, 0x14B, 0, 0)?; }
+            Ok(0)
+        }
+        // CB_GETITEMDATA / SETITEMDATA: the items' lParam.
+        0x150 => { let i = wp & 0xFFFFFFFF; if i >= count(x) { return Ok(NONE_64); } Ok(peek(item(x, i) + I_PARAM)) }
+        0x151 => { let i = wp & 0xFFFFFFFF; if i >= count(x) { return Ok(NONE_64); } poke(item(x, i) + I_PARAM, lp); Ok(1) }
+        // CB_ADDSTRING and CB_INSERTSTRING aren't the ComboBoxEx's.
+        0x143 | 0x14A => Ok(NONE_64),
+        // WM_SETTEXT and WM_GETTEXT: the edit's, or the combo's.
+        0x0C | 0x0D | 0x0E => {
+            let target = if peek(x + X_EDIT) != 0 { peek(x + X_EDIT) } else { combo(s, x) };
+            if target == 0 { return crate::defproc::def(s, hw, m, wp, lp, false); }
+            window::SendMessageW(s, target, m, wp, lp)
+        }
+        _ => {
+            if m >= 0x140 && m <= 0x165 { let h = combo(s, x); if h == 0 { return Ok(NONE_64); } return window::SendMessageW(s, h, m, wp, lp); }
+            crate::defproc::def(s, hw, m, wp, lp, false)
+        }
+    }
+}

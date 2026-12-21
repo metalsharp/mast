@@ -1,0 +1,344 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The up-down control, msctls_updown32: two arrows that step a position through a range, with acceleration while
+//! held, beside a buddy window whose text shows the number (UDS_SETBUDDYINT) and whose arrow keys step it.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const U_LOW: u64 = 0;
+const U_HIGH: u64 = 8;
+const U_POS: u64 = 16;
+const U_BUDDY: u64 = 24;
+const U_BASE: u64 = 32;
+const U_ACCEL: u64 = 40;
+const U_ACCEL_COUNT: u64 = 48;
+const U_PRESSED: u64 = 56;
+const U_HELD_SINCE: u64 = 64;
+const U_HOT: u64 = 72;
+const U_INIT: u64 = 80;
+const U_SIZE: u64 = 88;
+
+const UDS_WRAP: u64 = 1;
+const UDS_SETBUDDYINT: u64 = 2;
+const UDS_ALIGNRIGHT: u64 = 4;
+const UDS_ALIGNLEFT: u64 = 8;
+const UDS_AUTOBUDDY: u64 = 0x10;
+const UDS_ARROWKEYS: u64 = 0x20;
+const UDS_HORZ: u64 = 0x40;
+const UDS_NOTHOUSANDS: u64 = 0x80;
+const TIMER: u64 = 0x5544;
+const UDN_DELTAPOS: u64 = 0xFFFFFD2E;
+
+fn make(w: u64) -> u64 {
+    let u = common::state(w, U_SIZE);
+    if peek(u + U_INIT) == 0 {
+        poke(u + U_INIT, 1);
+        // The documented default: the lower end 100 and the upper 0, so up goes down.
+        poke(u + U_LOW, 100);
+        poke(u + U_HIGH, 0);
+        poke(u + U_BASE, 10);
+        let a = keep(24);
+        poke32(a, 0); poke32(a + 4, 1); poke32(a + 8, 2); poke32(a + 12, 5); poke32(a + 16, 5); poke32(a + 20, 20);
+        poke(u + U_ACCEL, a);
+        poke(u + U_ACCEL_COUNT, 3);
+    }
+    u
+}
+pub fn gone<S: Sys>(_s: &S, w: u64) {
+    let u = peek(w + window::W_STATE);
+    if u == 0 { return; }
+    if peek(u + U_ACCEL) != 0 { give_back(peek(u + U_ACCEL)); }
+    give_back(u);
+    poke(w + window::W_STATE, 0);
+}
+fn low(u: u64) -> i64 { peek(u + U_LOW) as i64 }
+fn high(u: u64) -> i64 { peek(u + U_HIGH) as i64 }
+fn pos(u: u64) -> i64 { peek(u + U_POS) as i64 }
+fn lo_hi(u: u64) -> (i64, i64) { if low(u) <= high(u) { (low(u), high(u)) } else { (high(u), low(u)) } }
+fn clamp(u: u64, v: i64) -> i64 { let (a, b) = lo_hi(u); if v < a { a } else if v > b { b } else { v } }
+
+/// The buddy's number in its text, as UDS_SETBUDDYINT keeps it.
+fn read_buddy<S: Sys>(s: &S, w: u64, u: u64) -> Option<i64> {
+    let b = record(s, peek(u + U_BUDDY));
+    if b == 0 || peek(w + W_STYLE) & UDS_SETBUDDYINT == 0 { return None; }
+    let t = Wide { at: peek(b + window::W_TEXT), count: peek(b + window::W_TEXT_COUNT) };
+    let hex = peek(u + U_BASE) == 16;
+    let mut v = 0i64;
+    let mut neg = false;
+    let mut any = false;
+    let mut i = 0u64;
+    while i < t.count {
+        let c = t.get(i);
+        if c == 45 && !any { neg = true; }
+        else if c >= 48 && c <= 57 { v = v * if hex { 16 } else { 10 } + (c - 48) as i64; any = true; }
+        else if hex && c >= 65 && c <= 70 { v = v * 16 + (c - 55) as i64; any = true; }
+        else if hex && c >= 97 && c <= 102 { v = v * 16 + (c - 87) as i64; any = true; }
+        else if c == 120 || c == 88 { if v != 0 { return None; } }
+        else if c == 44 || c == 32 || c == 0xA0 { }
+        else { return None; }
+        i += 1;
+    }
+    if !any { return None; }
+    Some(if neg { -v } else { v })
+}
+fn write_buddy<S: Sys>(s: &S, w: u64, u: u64) {
+    let b = peek(u + U_BUDDY);
+    if record(s, b) == 0 || peek(w + W_STYLE) & UDS_SETBUDDYINT == 0 { return; }
+    let mark = window::room_mark(s);
+    let buf = window::room(s, 96);
+    let digits = crate::own::scratch(s, 96);
+    let mut n = 0u64;
+    let v = pos(u);
+    let hex = peek(u + U_BASE) == 16;
+    let mut a = if v < 0 { (-v) as u64 } else { v as u64 };
+    let mut count = 0;
+    loop {
+        if !hex && count == 3 && peek(w + W_STYLE) & UDS_NOTHOUSANDS == 0 { poke16(digits + 2 * n, 44); n += 1; count = 0; }
+        let d = if hex { a % 16 } else { a % 10 };
+        poke16(digits + 2 * n, if d < 10 { 48 + d } else { 55 + d });
+        n += 1;
+        count += 1;
+        a = if hex { a / 16 } else { a / 10 };
+        if a == 0 { break; }
+    }
+    let mut k = 0u64;
+    if hex { poke16(buf, 48); poke16(buf + 2, 120); k = 2; }
+    if v < 0 && !hex { poke16(buf, 45); k = 1; }
+    while n > 0 { n -= 1; poke16(buf + 2 * k, peek16(digits + 2 * n)); k += 1; }
+    poke16(buf + 2 * k, 0);
+    let _ = window::SendMessageW(s, b, 0x0C, 0, buf);
+    window::room_back(s, mark);
+}
+/// The delta for having held an arrow this long, by the accelerators.
+fn delta<S: Sys>(s: &S, u: u64) -> i64 {
+    let held = (s.ticks() - peek(u + U_HELD_SINCE)) / 10000000;
+    let mut d = 1i64;
+    let mut i = 0u64;
+    while i < peek(u + U_ACCEL_COUNT) {
+        let a = peek(u + U_ACCEL) + 8 * i;
+        if held >= peek32(a) { d = peek32(a + 4) as i64; }
+        i += 1;
+    }
+    d
+}
+/// A step up (+) or down (-): the parent may change or refuse it with UDN_DELTAPOS, then hears WM_VSCROLL.
+fn step<S: Sys>(s: &S, w: u64, u: u64, up: bool, amount: i64) -> Result<(), Fault> {
+    if let Some(v) = read_buddy(s, w, u) { poke(u + U_POS, clamp(u, v) as u64); }
+    // Up goes toward the upper end, whichever way the range runs.
+    let dir = if high(u) >= low(u) { 1 } else { -1 };
+    let d = if up { amount * dir } else { -amount * dir };
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, UDN_DELTAPOS, 32);
+    poke32(nm + 24, (pos(u) as u64) & 0xFFFFFFFF);
+    poke32(nm + 28, (d as u64) & 0xFFFFFFFF);
+    let refused = common::send_notify(s, w, 0, nm)? & 0xFFFFFFFF != 0;
+    let d = signed32(peek32(nm + 28)) as i64;
+    window::room_back(s, mark);
+    if refused { return Ok(()); }
+    let (a, b) = lo_hi(u);
+    let mut v = pos(u) + d;
+    if v > b { v = if peek(w + W_STYLE) & UDS_WRAP != 0 { a } else { b }; }
+    if v < a { v = if peek(w + W_STYLE) & UDS_WRAP != 0 { b } else { a }; }
+    poke(u + U_POS, v as u64);
+    write_buddy(s, w, u);
+    let p = common::notify_parent(s, w);
+    if p != 0 {
+        let m = if peek(w + W_STYLE) & UDS_HORZ != 0 { 0x114 } else { 0x115 };
+        let _ = window::send(s, p, m, 4 | (((v as u64) & 0xFFFF) << 16), handle(w))?;
+    }
+    Ok(())
+}
+fn end_scroll<S: Sys>(s: &S, w: u64) {
+    let p = common::notify_parent(s, w);
+    if p != 0 { let _ = window::send(s, p, if peek(w + W_STYLE) & UDS_HORZ != 0 { 0x114 } else { 0x115 }, 8, handle(w)); }
+}
+/// The halves: (up or right, down or left).
+fn halves(w: u64) -> (Rect, Rect) {
+    let c = window::client_rect(w);
+    if peek(w + W_STYLE) & UDS_HORZ != 0 { let mid = c.width() / 2; (Rect::new(mid, 0, c.r, c.b), Rect::new(0, 0, mid, c.b)) }
+    else { let mid = c.height() / 2; (Rect::new(0, 0, c.r, mid), Rect::new(0, mid, c.r, c.b)) }
+}
+fn paint<S: Sys>(s: &S, w: u64, u: u64, dc: u64) {
+    let c = window::client_rect(w);
+    look::fill(s, dc, c, common::FACE);
+    let (a, b) = halves(w);
+    let horz = peek(w + W_STYLE) & UDS_HORZ != 0;
+    let disabled = peek(w + W_STYLE) & window::WS_DISABLED != 0;
+    let pressed = peek(u + U_PRESSED);
+    let (lo, hi) = lo_hi(u);
+    let _ = (lo, hi);
+    let mut k = 0u64;
+    while k < 2 {
+        let r = if k == 0 { a } else { b };
+        let fill = if pressed == k + 1 { 0xD6D6D6 } else if peek(u + U_HOT) == k + 1 { 0xE8E8E8 } else { 0xFAFAFA };
+        crate::controls::round_rect(s, dc, Rect::new(r.l, r.t, r.r, r.b), 3, fill, 0xC4C4C4);
+        // look::arrow's ways: 0 up, 1 down, 2 left, 3 right.
+        let way = if horz { if k == 0 { 3 } else { 2 } } else { if k == 0 { 0 } else { 1 } };
+        look::arrow(s, dc, Rect::new(r.l + 2, r.t + 1, r.r - 2, r.b - 1), way, if disabled { common::GRAY_TEXT } else { common::TEXT });
+        k += 1;
+    }
+}
+/// The buddy chosen: the control placed at its side and the buddy made narrower, by UDS_ALIGNLEFT or RIGHT.
+fn set_buddy<S: Sys>(s: &S, w: u64, u: u64, b: u64) -> u64 {
+    let old = peek(u + U_BUDDY);
+    let bw = record(s, b);
+    poke(u + U_BUDDY, if bw != 0 { b } else { 0 });
+    if bw == 0 { return old; }
+    let st = peek(w + W_STYLE);
+    if st & (UDS_ALIGNLEFT | UDS_ALIGNRIGHT) != 0 {
+        let br = window::rect_in_parent(bw);
+        let mine = window::rect_in_parent(w);
+        let width = if mine.width() > 0 { mine.width() } else { 17 };
+        let flags = window::SWP_NOZORDER | window::SWP_NOACTIVATE;
+        let nb = if st & UDS_ALIGNRIGHT != 0 { Rect::new(br.l, br.t, br.r - width, br.b) } else { Rect::new(br.l + width, br.t, br.r, br.b) };
+        let _ = window::SetWindowPos(s, b, 0, nb.l as u64, nb.t as u64, nb.width() as u64, nb.height() as u64, flags);
+        let x = if st & UDS_ALIGNRIGHT != 0 { nb.r } else { br.l };
+        let _ = window::SetWindowPos(s, handle(w), 0, x as u64, br.t as u64, width as u64, br.height() as u64, flags);
+    }
+    if st & UDS_ARROWKEYS != 0 {
+        if let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) {
+            let proc = crate::module::own(s, m, b"MastUpDownBuddyProc");
+            let _ = common::SetWindowSubclass(s, b, proc, handle(w), 0);
+        }
+    }
+    if read_buddy(s, w, u).is_none() { write_buddy(s, w, u); }
+    old
+}
+/// The buddy's subclass: Up and Down step the control whose handle is the subclass's id.
+pub fn MastUpDownBuddyProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64, id: u64, _data: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    let w = record(s, id);
+    if m == 0x100 && w != 0 && (wp & 0xFF == 0x26 || wp & 0xFF == 0x28) {
+        let u = make(w);
+        if peek(u + U_PRESSED) == 0 { poke(u + U_HELD_SINCE, s.ticks()); }
+        let up = wp & 0xFF == 0x26;
+        step(s, w, u, up, delta(s, u))?;
+        return Ok(0);
+    }
+    if m == 0x101 && w != 0 && (wp & 0xFF == 0x26 || wp & 0xFF == 0x28) { end_scroll(s, w); return Ok(0); }
+    if m == 0x82 && w != 0 {
+        if let Some(md) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) {
+            let proc = crate::module::own(s, md, b"MastUpDownBuddyProc");
+            let _ = common::RemoveWindowSubclass(s, h, proc, id);
+        }
+    }
+    common::DefSubclassProc(s, h, m, wp, lp)
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let u = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, h, m, wp); paint(s, w, u, dc); end(s, h, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x01 => {
+            // UDS_AUTOBUDDY: the window before it in the Z order, GW_HWNDPREV 3.
+            if peek(w + W_STYLE) & UDS_AUTOBUDDY != 0 {
+                let prev = window::GetWindow(s, h, 3)?;
+                if prev != 0 { let _ = set_buddy(s, w, u, prev); }
+            }
+            Ok(0)
+        }
+        0x201 | 0x203 => {
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let (a, _) = halves(w);
+            let up = a.has(x, y);
+            poke(u + U_PRESSED, if up { 1 } else { 2 });
+            poke(u + U_HELD_SINCE, s.ticks());
+            let _ = window::SetCapture(s, h)?;
+            redraw(s, w);
+            step(s, w, u, up, 1)?;
+            let _ = crate::timers::SetTimer(s, h, TIMER, 500, 0)?;
+            Ok(0)
+        }
+        0x113 => {
+            if wp != TIMER || peek(u + U_PRESSED) == 0 { return Ok(0); }
+            let _ = crate::timers::SetTimer(s, h, TIMER, 100, 0)?;
+            step(s, w, u, peek(u + U_PRESSED) == 1, delta(s, u))?;
+            Ok(0)
+        }
+        0x202 | 0x215 => {
+            if peek(u + U_PRESSED) == 0 { return Ok(0); }
+            poke(u + U_PRESSED, 0);
+            let _ = crate::timers::KillTimer(s, h, TIMER)?;
+            if m == 0x202 { let _ = window::ReleaseCapture(s)?; }
+            end_scroll(s, w);
+            redraw(s, w);
+            Ok(0)
+        }
+        0x200 => {
+            let (a, b) = halves(w);
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let hot = if a.has(x, y) { 1 } else if b.has(x, y) { 2 } else { 0 };
+            if hot != peek(u + U_HOT) { poke(u + U_HOT, hot); redraw(s, w); }
+            Ok(0)
+        }
+        0x2A3 => { poke(u + U_HOT, 0); redraw(s, w); Ok(0) }
+        0x100 => {
+            if peek(w + W_STYLE) & UDS_ARROWKEYS != 0 && (wp & 0xFF == 0x26 || wp & 0xFF == 0x28) { step(s, w, u, wp & 0xFF == 0x26, 1)?; }
+            Ok(0)
+        }
+        // UDM_SETRANGE: the upper end in the low word, the lower in the high.
+        0x465 => { poke(u + U_HIGH, common::x_of(lp) as u64); poke(u + U_LOW, common::y_of(lp) as u64); poke(u + U_POS, clamp(u, pos(u)) as u64); Ok(0) }
+        0x466 => Ok(((high(u) as u64) & 0xFFFF) | (((low(u) as u64) & 0xFFFF) << 16)),
+        0x467 | 0x471 => {
+            let old = pos(u);
+            let v = if m == 0x467 { common::x_of(lp) } else { signed32(lp & 0xFFFFFFFF) as i64 };
+            poke(u + U_POS, clamp(u, v) as u64);
+            write_buddy(s, w, u);
+            Ok(if m == 0x467 { (old as u64) & 0xFFFF } else { (old as u64) & 0xFFFFFFFF })
+        }
+        // UDM_GETPOS: the position, with the high word nonzero if the buddy's text isn't a number.
+        0x468 => {
+            let bad = peek(w + W_STYLE) & UDS_SETBUDDYINT != 0 && record(s, peek(u + U_BUDDY)) != 0 && read_buddy(s, w, u).is_none();
+            if let Some(v) = read_buddy(s, w, u) { poke(u + U_POS, clamp(u, v) as u64); }
+            Ok(((pos(u) as u64) & 0xFFFF) | if bad { 0x10000 } else { 0 })
+        }
+        0x472 => {
+            let v = read_buddy(s, w, u);
+            if let Some(v) = v { poke(u + U_POS, clamp(u, v) as u64); }
+            let bad = peek(w + W_STYLE) & UDS_SETBUDDYINT != 0 && record(s, peek(u + U_BUDDY)) != 0 && v.is_none();
+            if lp != 0 { s.w32(lp, if bad { 1 } else { 0 })?; }
+            Ok((pos(u) as u64) & 0xFFFFFFFF)
+        }
+        0x469 => Ok(set_buddy(s, w, u, wp)),
+        0x46A => Ok(peek(u + U_BUDDY)),
+        // UDM_SETACCEL: UDACCEL pairs of seconds and increments.
+        0x46B => {
+            let n = wp & 0xFFFFFFFF;
+            if n == 0 || lp == 0 { return Ok(0); }
+            let a = keep(8 * n);
+            copy(a, s.span(lp, 8 * n, READ)?, 8 * n);
+            if peek(u + U_ACCEL) != 0 { give_back(peek(u + U_ACCEL)); }
+            poke(u + U_ACCEL, a);
+            poke(u + U_ACCEL_COUNT, n);
+            Ok(1)
+        }
+        0x46C => {
+            let n = peek(u + U_ACCEL_COUNT);
+            let room = wp & 0xFFFFFFFF;
+            let give = if room < n { room } else { n };
+            if lp != 0 && give > 0 { s.give(lp, peek(u + U_ACCEL), 8 * give)?; }
+            Ok(n)
+        }
+        0x46D => { let b = wp & 0xFFFFFFFF; if b != 10 && b != 16 { return Ok(0); } let old = peek(u + U_BASE); poke(u + U_BASE, b); write_buddy(s, w, u); Ok(old) }
+        0x46E => Ok(peek(u + U_BASE)),
+        0x46F => { poke(u + U_LOW, signed32(wp & 0xFFFFFFFF)); poke(u + U_HIGH, signed32(lp & 0xFFFFFFFF)); poke(u + U_POS, clamp(u, pos(u)) as u64); Ok(0) }
+        0x470 => {
+            if wp != 0 { s.w32(wp, peek(u + U_LOW) & 0xFFFFFFFF)?; }
+            if lp != 0 { s.w32(lp, peek(u + U_HIGH) & 0xFFFFFFFF)?; }
+            Ok(0)
+        }
+        0x87 => Ok(0),
+        _ => crate::defproc::def(s, h, m, wp, lp, false),
+    }
+}

@@ -1,0 +1,150 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The progress bar, msctls_progress32: a range, a position and a step; smooth or in blocks, across or up, and
+//! the marquee of PBS_MARQUEE that runs on a timer. States: normal, error (red) and paused (yellow).
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, record, W_STYLE};
+
+const P_LOW: u64 = 0;
+const P_HIGH: u64 = 8;
+const P_POS: u64 = 16;
+const P_STEP: u64 = 24;
+const P_BAR: u64 = 32;
+const P_BK: u64 = 40;
+const P_MARQUEE: u64 = 48;
+const P_MARQUEE_AT: u64 = 56;
+const P_STATE: u64 = 64;
+const P_SIZE: u64 = 72;
+
+const CLR_DEFAULT: u64 = 0xFF000000;
+const TIMER: u64 = 0x4D50;
+
+fn make(w: u64) -> u64 {
+    let p = common::state(w, P_SIZE);
+    if peek(p + P_HIGH) == 0 && peek(p + P_STEP) == 0 {
+        poke(p + P_HIGH, 100);
+        poke(p + P_STEP, 10);
+        poke(p + P_BAR, CLR_DEFAULT);
+        poke(p + P_BK, CLR_DEFAULT);
+        poke(p + P_STATE, 1);
+    }
+    p
+}
+fn low(p: u64) -> i64 { peek(p + P_LOW) as i64 }
+fn high(p: u64) -> i64 { peek(p + P_HIGH) as i64 }
+fn pos(p: u64) -> i64 { peek(p + P_POS) as i64 }
+fn set_pos<S: Sys>(s: &S, w: u64, p: u64, v: i64) -> u64 {
+    let old = pos(p);
+    let v = if v < low(p) { low(p) } else if v > high(p) { high(p) } else { v };
+    poke(p + P_POS, v as u64);
+    if v != old { redraw(s, w); }
+    (old as u64) & 0xFFFFFFFF
+}
+
+fn paint<S: Sys>(s: &S, w: u64, p: u64, dc: u64) {
+    let c = window::client_rect(w);
+    let bk = if peek(p + P_BK) == CLR_DEFAULT { 0xE6E6E6 } else { peek(p + P_BK) };
+    let bar = match peek(p + P_STATE) {
+        2 => 0x2B2BE0,
+        3 => 0x00B4E6,
+        _ => if peek(p + P_BAR) == CLR_DEFAULT { crate::controls::ACCENT } else { peek(p + P_BAR) },
+    };
+    let radius = if peek(w + W_STYLE) & 4 != 0 { c.width() / 2 } else { c.height() / 2 };
+    let radius = if radius > 4 { 4 } else { radius };
+    crate::controls::round_rect(s, dc, c, radius, bk, 0xC8C8C8);
+    let inner = Rect::new(c.l + 1, c.t + 1, c.r - 1, c.b - 1);
+    let vertical = peek(w + W_STYLE) & 4 != 0;
+    let length = if vertical { inner.height() } else { inner.width() };
+    if peek(p + P_MARQUEE) != 0 && peek(w + W_STYLE) & 8 != 0 {
+        // A block of a quarter of the length running along.
+        let block = length / 4;
+        let at = (peek(p + P_MARQUEE_AT) as i64) % (length + block) - block;
+        let (a, b) = (if at < 0 { 0 } else { at }, if at + block > length { length } else { at + block });
+        if b > a {
+            let r = if vertical { Rect::new(inner.l, inner.b - b, inner.r, inner.b - a) } else { Rect::new(inner.l + a, inner.t, inner.l + b, inner.b) };
+            crate::controls::round_rect(s, dc, r, radius - 1, bar, bar);
+        }
+        return;
+    }
+    let range = high(p) - low(p);
+    if range <= 0 { return; }
+    let filled = (pos(p) - low(p)) * length / range;
+    if filled <= 0 { return; }
+    let r = if vertical { Rect::new(inner.l, inner.b - filled, inner.r, inner.b) } else { Rect::new(inner.l, inner.t, inner.l + filled, inner.b) };
+    if peek(w + W_STYLE) & 1 != 0 || true {
+        crate::controls::round_rect(s, dc, r, radius - 1, bar, bar);
+    }
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let p = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, h, m, wp); paint(s, w, p, dc); end(s, h, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x02 => { let _ = crate::timers::KillTimer(s, h, TIMER); Ok(0) }
+        0x113 => {
+            if wp == TIMER { poke(p + P_MARQUEE_AT, peek(p + P_MARQUEE_AT) + 3); redraw(s, w); }
+            Ok(0)
+        }
+        // PBM_SETRANGE: 16-bit low and high in lParam; the old range back the same way.
+        0x401 => {
+            let old = (peek(p + P_LOW) & 0xFFFF) | ((peek(p + P_HIGH) & 0xFFFF) << 16);
+            poke(p + P_LOW, lp & 0xFFFF);
+            poke(p + P_HIGH, (lp >> 16) & 0xFFFF);
+            let _ = set_pos(s, w, p, pos(p));
+            redraw(s, w);
+            Ok(old)
+        }
+        0x402 => Ok(set_pos(s, w, p, signed32(wp & 0xFFFFFFFF) as i64)),
+        0x403 => Ok(set_pos(s, w, p, pos(p) + signed32(wp & 0xFFFFFFFF) as i64)),
+        0x404 => { let old = peek(p + P_STEP); poke(p + P_STEP, signed32(wp & 0xFFFFFFFF)); Ok(old & 0xFFFFFFFF) }
+        // PBM_STEPIT: around to the low end past the high one.
+        0x405 => {
+            let mut v = pos(p) + peek(p + P_STEP) as i64;
+            if v > high(p) { v = low(p) + (v - high(p)); }
+            Ok(set_pos(s, w, p, v))
+        }
+        0x406 => {
+            let old = (peek(p + P_LOW) & 0xFFFF) | ((peek(p + P_HIGH) & 0xFFFF) << 16);
+            poke(p + P_LOW, signed32(wp & 0xFFFFFFFF));
+            poke(p + P_HIGH, signed32(lp & 0xFFFFFFFF));
+            let _ = set_pos(s, w, p, pos(p));
+            redraw(s, w);
+            Ok(old)
+        }
+        // PBM_GETRANGE: the low end if wParam, else the high; PBRANGE filled if given.
+        0x407 => {
+            if lp != 0 { s.w32(lp, peek(p + P_LOW) & 0xFFFFFFFF)?; s.w32(lp + 4, peek(p + P_HIGH) & 0xFFFFFFFF)?; }
+            Ok((if wp & 0xFFFFFFFF != 0 { peek(p + P_LOW) } else { peek(p + P_HIGH) }) & 0xFFFFFFFF)
+        }
+        0x408 => Ok(peek(p + P_POS) & 0xFFFFFFFF),
+        0x409 => { let old = peek(p + P_BAR); poke(p + P_BAR, lp & 0xFFFFFFFF); redraw(s, w); Ok(old) }
+        0x2001 => { let old = peek(p + P_BK); poke(p + P_BK, lp & 0xFFFFFFFF); redraw(s, w); Ok(old) }
+        // PBM_SETMARQUEE: on with its interval in ms (30 for 0), or off.
+        0x40A => {
+            poke(p + P_MARQUEE, if wp & 0xFFFFFFFF != 0 { 1 } else { 0 });
+            if wp & 0xFFFFFFFF != 0 { let ms = if lp & 0xFFFFFFFF == 0 { 30 } else { lp & 0xFFFFFFFF }; let _ = crate::timers::SetTimer(s, h, TIMER, ms, 0)?; }
+            else { let _ = crate::timers::KillTimer(s, h, TIMER)?; }
+            redraw(s, w);
+            Ok(1)
+        }
+        0x40D => Ok(peek(p + P_STEP) & 0xFFFFFFFF),
+        0x40E => Ok(peek(p + P_BK)),
+        0x40F => Ok(peek(p + P_BAR)),
+        // PBM_SETSTATE: PBST_NORMAL 1, PBST_ERROR 2, PBST_PAUSED 3.
+        0x410 => { let old = peek(p + P_STATE); let n = wp & 0xFFFFFFFF; if n >= 1 && n <= 3 { poke(p + P_STATE, n); redraw(s, w); } Ok(old) }
+        0x411 => Ok(peek(p + P_STATE)),
+        // WM_GETDLGCODE: nothing it wants.
+        0x87 => Ok(0),
+        _ => crate::defproc::def(s, h, m, wp, lp, false),
+    }
+}

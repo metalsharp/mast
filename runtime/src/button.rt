@@ -1,0 +1,378 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Button class: push buttons, check boxes, radio buttons, group boxes and owner-drawn buttons, drawn in the
+//! neutral theme.
+
+use crate::controls::{self, ACCENT, ACCENT_DARK, round_rect};
+use crate::effects::*;
+use crate::state::*;
+use crate::look::{self, color, NONE};
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE, W_STATE, W_STATE2, W_PARENT, WS_DISABLED};
+
+// The state's bits, as BM_GETSTATE gives them: BST_CHECKED 1, BST_INDETERMINATE 2, BST_PUSHED 4, BST_FOCUS 8,
+// BST_HOT 0x200.
+const CHECK_BITS: u64 = 3;
+const PUSHED: u64 = 4;
+const FOCUSED: u64 = 8;
+const HOT: u64 = 0x200;
+/// Not a state's: a press of the space bar or the mouse is under way.
+const TRACKING: u64 = 0x10000;
+/// Not a state's: BM_SETDONTCLICK.
+const DONT_CLICK: u64 = 0x20000;
+/// Not a state's: the image of BM_SETIMAGE is an icon.
+const IMAGE_ICON: u64 = 0x40000;
+
+fn kind(w: u64) -> u64 { peek(w + W_STYLE) & 0xF }
+fn is_push(k: u64) -> bool { k == 0 || k == 1 || k == 0xA || k == 0xC || k == 0xD || k == 0xE || k == 0xF || k == 8 }
+fn is_check(k: u64) -> bool { k == 2 || k == 3 || k == 5 || k == 6 }
+fn is_radio(k: u64) -> bool { k == 4 || k == 9 }
+fn pushlike(w: u64) -> bool { peek(w + W_STYLE) & 0x1000 != 0 }
+fn redraw<S: Sys>(s: &S, w: u64) { crate::paint::invalidate(s, w, 0, true, 0, false); }
+
+fn set_state<S: Sys>(s: &S, w: u64, bits: u64, on: bool) {
+    let old = peek(w + W_STATE);
+    let new = if on { old | bits } else { old & !bits };
+    if new != old { poke(w + W_STATE, new); redraw(s, w); }
+}
+/// A click: an automatic check box or radio button changes, then BN_CLICKED.
+fn click<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    let k = kind(w);
+    let st = peek(w + W_STATE);
+    match k {
+        3 => { poke(w + W_STATE, (st & !CHECK_BITS) | if st & 1 != 0 { 0 } else { 1 }); redraw(s, w); }
+        6 => { let next = match st & CHECK_BITS { 0 => 1, 1 => 2, _ => 0 }; poke(w + W_STATE, (st & !CHECK_BITS) | next); redraw(s, w); }
+        9 => { check_radio_in_group(s, w)?; }
+        _ => {}
+    }
+    controls::notify(s, w, 0)
+}
+/// An automatic radio button checked, and the other automatic radio buttons of its group not.
+fn check_radio_in_group<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    let parent = peek(w + W_PARENT);
+    if parent == 0 { return Ok(()); }
+    let start = crate::dialog::group_start(s, parent, w);
+    let mut c = start;
+    let mut first = true;
+    while c != 0 {
+        if !first && peek(c + W_STYLE) & 0x20000 != 0 { break; }
+        first = false;
+        let cl = window::class_of_window(c);
+        if cl != 0 && peek(cl + window::C_BUILTIN) == window::B_BUTTON && kind(c) == 9 && c != w && peek(c + W_STATE) & CHECK_BITS != 0 {
+            poke(c + W_STATE, peek(c + W_STATE) & !CHECK_BITS);
+            redraw(s, c);
+        }
+        c = peek(c + window::W_NEXT);
+    }
+    if peek(w + W_STATE) & 1 == 0 { poke(w + W_STATE, (peek(w + W_STATE) & !CHECK_BITS) | 1); redraw(s, w); }
+    Ok(())
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let k = kind(w);
+    match message {
+        0x01 => { poke(w + W_STATE, 0); poke(w + W_STATE2, 0); Ok(0) }
+        0x0F | 0x318 => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let dc = if message == 0x0F { crate::paint::BeginPaint(s, h, ps)? } else { wp };
+            paint(s, w, dc)?;
+            if message == 0x0F { let _ = crate::paint::EndPaint(s, h, ps)?; }
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        // WM_SETTEXT: the text, then drawn again.
+        0x0C => { let r = crate::defproc::def(s, h, message, wp, lp, false)?; redraw(s, w); Ok(r) }
+        0x30 => { controls::set_font(s, w, wp, lp); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        // WM_ENABLE.
+        0x0A => { redraw(s, w); Ok(0) }
+        // WM_GETDLGCODE: DLGC_BUTTON 0x2000, DLGC_DEFPUSHBUTTON 0x10, DLGC_UNDEFPUSHBUTTON 0x20, DLGC_RADIOBUTTON
+        // 0x40, DLGC_STATIC 0x100.
+        0x87 => Ok(match k { 1 | 0xD | 0xF => 0x2000 | 0x10, 7 => 0x100, 4 | 9 => 0x2000 | 0x40, 0xB => 0x2000 | 0x20, _ => if is_push(k) { 0x2000 | 0x20 } else { 0x2000 } }),
+        0x07 => {
+            set_state(s, w, FOCUSED, true);
+            if peek(w + W_STYLE) & 0x4000 != 0 { controls::notify(s, w, 6)?; }
+            Ok(0)
+        }
+        0x08 => {
+            let st = peek(w + W_STATE);
+            poke(w + W_STATE, st & !(FOCUSED | TRACKING | PUSHED));
+            if s.p(crate::state::CAPTURE) == w { let _ = window::ReleaseCapture(s)?; }
+            redraw(s, w);
+            if peek(w + W_STYLE) & 0x4000 != 0 { controls::notify(s, w, 7)?; }
+            Ok(0)
+        }
+        // WM_LBUTTONDOWN, WM_LBUTTONDBLCLK.
+        0x201 | 0x203 => {
+            if k == 7 { return Ok(0); }
+            if message == 0x203 && (is_radio(k) || k == 0xB) && peek(w + W_STYLE) & 0x4000 != 0 { controls::notify(s, w, 5)?; }
+            let _ = window::SetFocus(s, h)?;
+            let _ = window::SetCapture(s, h)?;
+            poke(w + W_STATE, peek(w + W_STATE) | TRACKING);
+            set_state(s, w, PUSHED, true);
+            Ok(0)
+        }
+        0x200 => {
+            if peek(w + W_STATE) & TRACKING != 0 && s.p(crate::state::CAPTURE) == w {
+                let inside = window::client_rect(w).has(sign16(lp), sign16(lp >> 16));
+                set_state(s, w, PUSHED, inside);
+            } else if peek(w + W_STATE) & HOT == 0 {
+                set_state(s, w, HOT, true);
+                let mark = window::room_mark(s);
+                let tme = window::room(s, 24);
+                poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, h); poke32(tme + 16, 0);
+                let _ = window::TrackMouseEvent(s, tme)?;
+                window::room_back(s, mark);
+            }
+            Ok(0)
+        }
+        // WM_MOUSELEAVE.
+        0x2A3 => { set_state(s, w, HOT, false); Ok(0) }
+        0x202 => {
+            let st = peek(w + W_STATE);
+            if st & TRACKING == 0 { return Ok(0); }
+            poke(w + W_STATE, st & !TRACKING);
+            let was_pushed = st & PUSHED != 0;
+            set_state(s, w, PUSHED, false);
+            if s.p(crate::state::CAPTURE) == w { let _ = window::ReleaseCapture(s)?; }
+            if was_pushed && record(s, h) != 0 && window::client_rect(w).has(sign16(lp), sign16(lp >> 16)) { click(s, w)?; }
+            Ok(0)
+        }
+        // WM_CAPTURECHANGED.
+        0x215 => {
+            if lp != h && peek(w + W_STATE) & TRACKING != 0 { poke(w + W_STATE, peek(w + W_STATE) & !TRACKING); set_state(s, w, PUSHED, false); }
+            Ok(0)
+        }
+        // WM_KEYDOWN, WM_KEYUP: space presses and clicks; + and - set check boxes.
+        0x100 => {
+            if wp & 0xFFFF == 0x20 && lp & (1 << 30) == 0 { poke(w + W_STATE, peek(w + W_STATE) | TRACKING); set_state(s, w, PUSHED, true); }
+            Ok(0)
+        }
+        0x101 => {
+            if wp & 0xFFFF == 0x20 && peek(w + W_STATE) & TRACKING != 0 {
+                poke(w + W_STATE, peek(w + W_STATE) & !TRACKING);
+                set_state(s, w, PUSHED, false);
+                click(s, w)?;
+            }
+            Ok(0)
+        }
+        0x102 => {
+            let ch = wp & 0xFFFF;
+            if is_check(k) && (ch == 43 || ch == 61 || ch == 45) {
+                let want = if ch == 45 { 0 } else { 1 };
+                if peek(w + W_STATE) & CHECK_BITS != want && (k == 3 || k == 6) { click(s, w)?; }
+            }
+            Ok(0)
+        }
+        // WM_SYSKEYUP and the like go on.
+        // BM_GETCHECK.
+        0xF0 => Ok(if is_check(k) || is_radio(k) { peek(w + W_STATE) & CHECK_BITS } else { 0 }),
+        // BM_SETCHECK.
+        0xF1 => {
+            if !(is_check(k) || is_radio(k)) { return Ok(0); }
+            let v = wp & CHECK_BITS;
+            let v = if v == 2 && !(k == 5 || k == 6) { 1 } else { v };
+            let st = peek(w + W_STATE);
+            if st & CHECK_BITS != v { poke(w + W_STATE, (st & !CHECK_BITS) | v); redraw(s, w); }
+            // Checking a radio button makes it a tab stop, and its siblings not, as Windows does for auto radios.
+            if k == 9 && v != 0 { let st = peek(w + W_STYLE); poke(w + W_STYLE, st | 0x10000); }
+            Ok(0)
+        }
+        0xF2 => Ok(peek(w + W_STATE) & (CHECK_BITS | PUSHED | FOCUSED | HOT)),
+        0xF3 => { set_state(s, w, PUSHED, wp & 0xFFFFFFFF != 0); Ok(0) }
+        // BM_SETSTYLE: the type's bits.
+        0xF4 => {
+            let st = peek(w + W_STYLE);
+            poke(w + W_STYLE, (st & !0xFFFF) | (wp & 0xFFFF));
+            if lp & 0xFFFFFFFF != 0 { redraw(s, w); }
+            Ok(0)
+        }
+        // BM_CLICK: a press and a release, as from the mouse.
+        0xF5 => {
+            if peek(w + W_STYLE) & WS_DISABLED != 0 || peek(w + W_STATE) & DONT_CLICK != 0 && is_radio(k) { return Ok(0); }
+            let p = controls::parent(s, w);
+            if p != 0 && window::top_of(s, w) != s.p(crate::state::ACTIVE) { let _ = window::set_active(s, window::top_of(s, w))?; }
+            let _ = p;
+            click(s, w)?;
+            Ok(0)
+        }
+        0xF6 => Ok(peek(w + W_STATE2)),
+        // BM_SETIMAGE: IMAGE_BITMAP 0, IMAGE_ICON 1.
+        0xF7 => {
+            let old = peek(w + W_STATE2);
+            poke(w + W_STATE2, lp);
+            let st = peek(w + W_STATE);
+            poke(w + W_STATE, if wp & 0xFFFFFFFF == 1 { st | IMAGE_ICON } else { st & !IMAGE_ICON });
+            redraw(s, w);
+            Ok(old)
+        }
+        0xF8 => { let st = peek(w + W_STATE); poke(w + W_STATE, if wp & 0xFFFFFFFF != 0 { st | DONT_CLICK } else { st & !DONT_CLICK }); Ok(0) }
+        // WM_NCHITTEST: a group box lets the mouse through.
+        0x84 => { if k == 7 { return Ok(0xFFFFFFFFFFFFFFFF); } crate::defproc::def(s, h, message, wp, lp, false) }
+        // BCM_GETIDEALSIZE 0x1601: the text's size with room around it.
+        0x1601 => {
+            let (tw, th) = text_size(s, w);
+            let (cw, ch) = if is_push(k) { (tw + 24, th + 10) } else { (tw + 22, if th > 16 { th } else { 16 }) };
+            s.w32(lp, cw as u64)?; s.w32(lp + 4, ch as u64)?;
+            Ok(1)
+        }
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}
+fn sign16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+fn text_size<S: Sys>(s: &S, w: u64) -> (i64, i64) {
+    let dc = crate::gdi::CreateCompatibleDC(s, 0).unwrap_or(0);
+    let old = crate::gdi::SelectObject(s, dc, controls::font(s, w)).unwrap_or(0);
+    let r = look::draw_text_measure(s, dc, window::window_text(w), 0x20);
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    let _ = crate::gdi::DeleteDC(s, dc);
+    (r.width(), r.height())
+}
+/// The text's flags of DrawText from the button's alignment.
+fn text_format(w: u64, default_center: bool) -> u64 {
+    let st = peek(w + W_STYLE);
+    let horizontal = match st & 0x300 { 0x100 => 0, 0x200 => 2, 0x300 => 1, _ => if default_center { 1 } else { 0 } };
+    let vertical = match st & 0xC00 { 0x400 => 0, 0x800 => 8, _ => 4 };
+    let lines = if st & 0x2000 != 0 { 0x10 } else { 0x20 | vertical };
+    horizontal | lines
+}
+fn paint<S: Sys>(s: &S, w: u64, dc: u64) -> Result<(), Fault> {
+    let k = kind(w);
+    let r = window::client_rect(w);
+    let st = peek(w + W_STATE);
+    let enabled = peek(w + W_STYLE) & WS_DISABLED == 0 && window::IsWindowEnabled(s, handle(w))? != 0;
+    let old_font = crate::gdi::SelectObject(s, dc, controls::font(s, w)).unwrap_or(0);
+    let push = is_push(k) || ((is_check(k) || is_radio(k)) && pushlike(w));
+    let message = if push { 0x135 } else { 0x138 };
+    let brush = controls::color_brush(s, w, dc, message);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    if k == 0xB {
+        // Owner-drawn: ODS_SELECTED 1, ODS_DISABLED 4, ODS_FOCUS 0x10.
+        let mut state = 0u64;
+        if st & PUSHED != 0 { state |= 1; }
+        if !enabled { state |= 4; }
+        if st & FOCUSED != 0 { state |= 0x10; }
+        controls::draw_item(s, w, 4, 0, 1, state, dc, r, 0)?;
+        let _ = crate::gdi::SelectObject(s, dc, old_font);
+        return Ok(());
+    }
+    if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, r, brush); }
+    let text = window::window_text(w);
+    let prefix = 0u64;
+    if push {
+        let is_default = k == 1 || k == 0xD || k == 0xF;
+        let pressed = st & PUSHED != 0 || ((is_check(k) || is_radio(k)) && st & CHECK_BITS != 0);
+        let body = Rect::new(r.l + 1, r.t + 1, r.r - 1, r.b - 1);
+        let (fill, outline, text_color) = if !enabled { (0xF4F4F4, 0xD0D0D0, 0xA8A8A8) }
+            else if is_default && pressed { (ACCENT_DARK, ACCENT_DARK, 0xFFFFFF) }
+            else if is_default { (ACCENT, ACCENT, 0xFFFFFF) }
+            else if pressed { (0xDCDCDC, 0xA8A8A8, 0x1E1E1E) }
+            else if st & HOT != 0 { (0xFAFAFA, 0xB4B4B4, 0x1E1E1E) }
+            else { (0xFFFFFF, 0xC4C4C4, 0x1E1E1E) };
+        round_rect(s, dc, body, 7, fill, outline);
+        if image(s, w, dc, body, enabled)? { let _ = crate::gdi::SelectObject(s, dc, old_font); return Ok(()); }
+        let _ = crate::gdi::SetTextColor(s, dc, text_color);
+        let tr = Rect::new(body.l + 6, body.t + 2, body.r - 6, body.b - 2);
+        let _ = look::draw_text(s, dc, text, tr, text_format(w, true) | prefix);
+        if st & FOCUSED != 0 && !is_default {
+            let f = Rect::new(body.l + 3, body.t + 3, body.r - 3, body.b - 3);
+            round_rect(s, dc, f, 5, NONE, 0xF0B070);
+        }
+    } else if k == 7 {
+        // A group box: a rounded frame, its text over the frame's top line.
+        let h = controls::line_height(s, w);
+        let frame = Rect::new(r.l, r.t + h / 2, r.r, r.b);
+        round_rect(s, dc, frame, 8, NONE, 0xD0D0D0);
+        if text.count > 0 {
+            let tr = look::draw_text_measure(s, dc, text, 0x20);
+            let at = Rect::new(r.l + 8, r.t, r.l + 8 + tr.width() + 6, r.t + h);
+            if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, at, brush); }
+            let _ = crate::gdi::SetTextColor(s, dc, if enabled { crate::gdi::GetTextColor(s, dc).unwrap_or(0) } else { color(s, look::COLOR_GRAYTEXT) });
+            let _ = look::draw_text(s, dc, text, Rect::new(at.l + 3, at.t, at.r, at.b), 0x20);
+        }
+    } else {
+        // A check box or radio button: its box beside its text.
+        let size = 14i64;
+        let left_text = peek(w + W_STYLE) & 0x20 != 0;
+        let cy = r.t + (r.height() - size) / 2;
+        let bx = if left_text { r.r - size - 1 } else { r.l + 1 };
+        let b = Rect::new(bx, cy, bx + size, cy + size);
+        let checked = st & CHECK_BITS;
+        let pressed = st & PUSHED != 0;
+        let on = enabled && checked != 0;
+        let fill = if on { if pressed { ACCENT_DARK } else { ACCENT } } else if !enabled { 0xF4F4F4 } else if pressed { 0xE4E4E4 } else { 0xFFFFFF };
+        let outline = if on { if pressed { ACCENT_DARK } else { ACCENT } } else { 0xA8A8A8 };
+        if is_radio(k) {
+            look::ellipse(s, dc, b, fill, outline);
+            if checked != 0 {
+                let dot = Rect::new(b.l + 4, b.t + 4, b.r - 4, b.b - 4);
+                look::ellipse(s, dc, dot, if enabled { 0xFFFFFF } else { 0xA8A8A8 }, NONE);
+            }
+        } else {
+            round_rect(s, dc, b, 4, fill, outline);
+            if checked == 1 { look::check_mark(s, dc, Rect::new(b.l + 1, b.t + 1, b.r - 1, b.b - 1), if enabled { 0xFFFFFF } else { 0xA8A8A8 }); }
+            else if checked == 2 { look::fill(s, dc, Rect::new(b.l + 3, b.t + 6, b.r - 3, b.t + 8), if enabled { 0xFFFFFF } else { 0xA8A8A8 }); }
+        }
+        let tr = if left_text { Rect::new(r.l, r.t, b.l - 5, r.b) } else { Rect::new(b.r + 5, r.t, r.r, r.b) };
+        if !image(s, w, dc, tr, enabled)? {
+            if !enabled { let _ = crate::gdi::SetTextColor(s, dc, color(s, look::COLOR_GRAYTEXT)); }
+            let _ = look::draw_text(s, dc, text, tr, text_format(w, false) | prefix);
+            if st & FOCUSED != 0 && text.count > 0 {
+                let m = look::draw_text_measure(s, dc, text, 0x20);
+                let fy = tr.t + (tr.height() - m.height()) / 2;
+                let f = Rect::new(tr.l - 2, fy - 1, tr.l + m.width() + 2, fy + m.height() + 1);
+                let _ = look::focus_rect(s, dc, f);
+            }
+        }
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old_font);
+    Ok(())
+}
+/// BS_ICON and BS_BITMAP: the image of BM_SETIMAGE, in the middle of `r`. Whether one was drawn.
+fn image<S: Sys>(s: &S, w: u64, dc: u64, r: Rect, enabled: bool) -> Result<bool, Fault> {
+    let img = peek(w + W_STATE2);
+    if img == 0 || peek(w + W_STYLE) & 0xC0 == 0 { return Ok(false); }
+    if peek(w + W_STATE) & IMAGE_ICON != 0 {
+        let (iw, ih) = crate::icons::icon_size(s, img);
+        let _ = crate::icons::DrawIconEx(s, dc, ((r.l + (r.width() - iw) / 2) as u64) & 0xFFFFFFFF, ((r.t + (r.height() - ih) / 2) as u64) & 0xFFFFFFFF, img, 0, 0, 0, 0, 3)?;
+    } else if let Some((_, _, bw, bh)) = crate::gdi::bitmap_info(s, img) {
+        let mdc = crate::gdi::CreateCompatibleDC(s, dc)?;
+        let o = crate::gdi::SelectObject(s, mdc, img)?;
+        let (x, y) = (r.l + (r.width() - bw as i64) / 2, r.t + (r.height() - bh as i64) / 2);
+        let _ = crate::gdi::BitBlt(s, dc, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, bw, bh, mdc, 0, 0, 0xCC0020)?;
+        let _ = crate::gdi::SelectObject(s, mdc, o)?;
+        let _ = crate::gdi::DeleteDC(s, mdc)?;
+    }
+    let _ = enabled;
+    Ok(true)
+}
+
+/// CheckDlgButton, IsDlgButtonChecked, CheckRadioButton.
+pub fn CheckDlgButton<S: Sys>(s: &S, dialog: u64, id: u64, check: u64) -> Answer {
+    let c = window::GetDlgItem(s, dialog, id)?;
+    if c == 0 { return Ok(0); }
+    let _ = window::SendMessageW(s, c, 0xF1, check & 0xFFFFFFFF, 0)?;
+    Ok(1)
+}
+pub fn IsDlgButtonChecked<S: Sys>(s: &S, dialog: u64, id: u64) -> Answer {
+    let c = window::GetDlgItem(s, dialog, id)?;
+    if c == 0 { return Ok(0); }
+    window::SendMessageW(s, c, 0xF0, 0, 0)
+}
+pub fn CheckRadioButton<S: Sys>(s: &S, dialog: u64, first: u64, last: u64, check: u64) -> Answer {
+    let (first, last, check) = (first & 0xFFFFFFFF, last & 0xFFFFFFFF, check & 0xFFFFFFFF);
+    let d = record(s, dialog);
+    if d == 0 { return Ok(0); }
+    let mut c = peek(d + window::W_CHILD);
+    while c != 0 {
+        let id = peek(c + window::W_ID) & 0xFFFFFFFF;
+        if id >= first && id <= last { let _ = window::SendMessageW(s, handle(c), 0xF1, if id == check { 1 } else { 0 }, 0)?; }
+        c = peek(c + window::W_NEXT);
+    }
+    Ok(1)
+}

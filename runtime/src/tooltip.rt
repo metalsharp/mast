@@ -1,0 +1,624 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The tooltip, tooltips_class32: a popup of tools, each a window or a rectangle of one, that shows a tool's text
+//! when the mouse rests on it. Mouse messages reach it by TTM_RELAYEVENT or by subclassing (TTF_SUBCLASS); tracking
+//! tooltips (TTF_TRACK) are placed by the program. Text may come from TTN_GETDISPINFO or a string resource.
+
+use crate::common::{self, begin, end, redraw, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+// The tooltip's record.
+const T_TOOLS: u64 = 0;
+const T_COUNT: u64 = 8;
+const T_ROOM: u64 = 16;
+const T_ACTIVE: u64 = 24;
+const T_CURRENT: u64 = 32;
+const T_SHOWN: u64 = 40;
+const T_DELAY_INITIAL: u64 = 48;
+const T_DELAY_POP: u64 = 56;
+const T_DELAY_RESHOW: u64 = 64;
+const T_BK: u64 = 72;
+const T_FG: u64 = 80;
+const T_MAX_WIDTH: u64 = 88;
+const T_MARGIN: u64 = 96;
+const T_TRACKING: u64 = 128;
+const T_TRACK_X: u64 = 136;
+const T_TRACK_Y: u64 = 144;
+const T_TITLE: u64 = 152;
+const T_TITLE_COUNT: u64 = 160;
+const T_ICON: u64 = 168;
+const T_LAST_X: u64 = 176;
+const T_LAST_Y: u64 = 184;
+const T_WAITING: u64 = 192;
+const T_TEXT: u64 = 200;
+const T_TEXT_COUNT: u64 = 208;
+const T_INIT: u64 = 216;
+const T_HIDDEN_AT: u64 = 224;
+const T_SIZE: u64 = 232;
+
+// A tool.
+const O_FLAGS: u64 = 0;
+const O_HWND: u64 = 8;
+const O_ID: u64 = 16;
+const O_RECT: u64 = 24;
+const O_INSTANCE: u64 = 56;
+const O_TEXT: u64 = 64;
+const O_COUNT: u64 = 72;
+const O_PARAM: u64 = 80;
+const O_SIZE: u64 = 88;
+
+const TTF_IDISHWND: u64 = 1;
+const TTF_CENTERTIP: u64 = 2;
+const TTF_SUBCLASS: u64 = 0x10;
+const TTF_TRACK: u64 = 0x20;
+const TTF_ABSOLUTE: u64 = 0x80;
+const TTS_ALWAYSTIP: u64 = 1;
+const TTS_NOPREFIX: u64 = 2;
+const TTS_BALLOON: u64 = 0x40;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const TIMER_SHOW: u64 = 1;
+const TIMER_POP: u64 = 2;
+const TIMER_LEAVE: u64 = 3;
+const TTN_GETDISPINFOA: u64 = 0xFFFFFDF8;
+const TTN_GETDISPINFOW: u64 = 0xFFFFFDEE;
+const TTN_SHOW: u64 = 0xFFFFFDF7;
+const TTN_POP: u64 = 0xFFFFFDF6;
+/// A resource id in place of text: kept with this mark in the count.
+const RESOURCE: u64 = 0xFFFFFFFFFFFFFFFE;
+
+fn make(w: u64) -> u64 {
+    let t = common::state(w, T_SIZE);
+    if peek(t + T_INIT) == 0 {
+        poke(t + T_INIT, 1);
+        poke(t + T_ACTIVE, 1);
+        poke(t + T_CURRENT, NONE);
+        poke(t + T_DELAY_INITIAL, 500);
+        poke(t + T_DELAY_POP, 5000);
+        poke(t + T_DELAY_RESHOW, 100);
+        poke(t + T_BK, 0xE1FFFF);
+        poke(t + T_FG, 0x000000);
+        poke(t + T_MAX_WIDTH, 0xFFFFFFFFFFFFFFFF);
+        poke32(t + T_MARGIN, 4); poke32(t + T_MARGIN + 4, 2); poke32(t + T_MARGIN + 8, 4); poke32(t + T_MARGIN + 12, 2);
+    }
+    t
+}
+fn tool(t: u64, i: u64) -> u64 { peek(t + T_TOOLS) + O_SIZE * i }
+fn count(t: u64) -> u64 { peek(t + T_COUNT) }
+fn drop_tool_text(o: u64) { if peek(o + O_COUNT) != RESOURCE { drop_text(peek(o + O_TEXT)); } poke(o + O_TEXT, 0); poke(o + O_COUNT, 0); }
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let t = peek(w + window::W_STATE);
+    if t == 0 { return; }
+    let mut i = 0u64;
+    while i < count(t) { unhook_tool(s, w, tool(t, i)); drop_tool_text(tool(t, i)); i += 1; }
+    if peek(t + T_TOOLS) != 0 { give_back(peek(t + T_TOOLS)); }
+    drop_text(peek(t + T_TITLE));
+    drop_text(peek(t + T_TEXT));
+    give_back(t);
+    poke(w + window::W_STATE, 0);
+}
+fn subclass_proc<S: Sys>(s: &S) -> u64 {
+    match crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) { Some(m) => crate::module::own(s, m, b"MastTooltipToolProc"), None => 0 }
+}
+/// The window that a tool's mouse messages come from: its own, or the window its id is with TTF_IDISHWND.
+fn tool_window(o: u64) -> u64 { if peek(o + O_FLAGS) & TTF_IDISHWND != 0 { peek(o + O_ID) } else { peek(o + O_HWND) } }
+fn hook_tool<S: Sys>(s: &S, w: u64, o: u64) {
+    if peek(o + O_FLAGS) & TTF_SUBCLASS == 0 { return; }
+    let p = subclass_proc(s);
+    if p != 0 { let _ = common::SetWindowSubclass(s, tool_window(o), p, handle(w), 0); }
+}
+fn unhook_tool<S: Sys>(s: &S, w: u64, o: u64) {
+    if peek(o + O_FLAGS) & TTF_SUBCLASS == 0 { return; }
+    // Other tools of this tooltip in the same window keep it.
+    let t = peek(w + window::W_STATE);
+    let mut i = 0u64;
+    let mut others = 0u64;
+    while i < count(t) { let q = tool(t, i); if q != o && peek(q + O_FLAGS) & TTF_SUBCLASS != 0 && tool_window(q) == tool_window(o) { others += 1; } i += 1; }
+    if others > 0 { return; }
+    let p = subclass_proc(s);
+    if p != 0 { let _ = common::RemoveWindowSubclass(s, tool_window(o), p, handle(w)); }
+}
+/// The tool a TTTOOLINFO names, by its window and id.
+fn find<S: Sys>(s: &S, t: u64, info: u64) -> Result<u64, Fault> {
+    let hwnd = s.r64(info + 8)?;
+    let id = s.r64(info + 16)?;
+    let mut i = 0u64;
+    while i < count(t) { let o = tool(t, i); if peek(o + O_HWND) == hwnd && peek(o + O_ID) == id { return Ok(i); } i += 1; }
+    Ok(NONE)
+}
+/// A TTTOOLINFO's fields into a tool.
+fn read_info<S: Sys>(s: &S, o: u64, info: u64, ansi: bool, text_too: bool) -> Result<(), Fault> {
+    let size = s.r32(info)?;
+    poke(o + O_FLAGS, s.r32(info + 4)?);
+    poke(o + O_HWND, s.r64(info + 8)?);
+    poke(o + O_ID, s.r64(info + 16)?);
+    let r = window::read_rect(s, info + 24)?;
+    poke(o + O_RECT, r.l as u64); poke(o + O_RECT + 8, r.t as u64); poke(o + O_RECT + 16, r.r as u64); poke(o + O_RECT + 24, r.b as u64);
+    poke(o + O_INSTANCE, s.r64(info + 40)?);
+    if size >= 64 { poke(o + O_PARAM, s.r64(info + 56)?); }
+    if text_too { set_tool_text(s, o, s.r64(info + 48)?, ansi)?; }
+    Ok(())
+}
+fn set_tool_text<S: Sys>(s: &S, o: u64, text: u64, ansi: bool) -> Result<(), Fault> {
+    drop_tool_text(o);
+    if text != 0 && text != common::CALLBACK && text >> 16 == 0 { poke(o + O_TEXT, text); poke(o + O_COUNT, RESOURCE); return Ok(()); }
+    let (at, n) = keep_text(s, text, ansi)?;
+    poke(o + O_TEXT, at);
+    poke(o + O_COUNT, n);
+    Ok(())
+}
+fn write_info<S: Sys>(s: &S, o: u64, info: u64, ansi: bool) -> Result<(), Fault> {
+    let size = s.r32(info)?;
+    s.w32(info + 4, peek(o + O_FLAGS))?;
+    s.w64(info + 8, peek(o + O_HWND))?;
+    s.w64(info + 16, peek(o + O_ID))?;
+    window::write_rect(s, info + 24, tool_rect(o))?;
+    s.w64(info + 40, peek(o + O_INSTANCE))?;
+    if size >= 64 { s.w64(info + 56, peek(o + O_PARAM))?; }
+    // The text is copied to the program's buffer if it gave one, as TTM_GETTOOLINFO does.
+    let to = s.r64(info + 48)?;
+    if peek(o + O_COUNT) == RESOURCE { s.w64(info + 48, peek(o + O_TEXT))?; }
+    else if peek(o + O_TEXT) == common::CALLBACK { s.w64(info + 48, common::CALLBACK)?; }
+    else if to != 0 && to != common::CALLBACK && to >> 16 != 0 { let _ = common::give_text(s, to, 80, wide(peek(o + O_TEXT), peek(o + O_COUNT)), ansi)?; }
+    Ok(())
+}
+fn tool_rect(o: u64) -> Rect { Rect::new(peek(o + O_RECT) as i64, peek(o + O_RECT + 8) as i64, peek(o + O_RECT + 16) as i64, peek(o + O_RECT + 24) as i64) }
+
+/// The tool under a point of the screen, NONE for none.
+fn hit<S: Sys>(s: &S, t: u64, x: i64, y: i64) -> u64 {
+    let mut i = 0u64;
+    while i < count(t) {
+        let o = tool(t, i);
+        if peek(o + O_FLAGS) & TTF_TRACK == 0 {
+            let tw = record(s, tool_window(o));
+            if tw != 0 {
+                let (ox, oy) = window::client_origin(s, tw);
+                let (cx, cy) = (x - ox, y - oy);
+                let inside = if peek(o + O_FLAGS) & TTF_IDISHWND != 0 { window::client_rect(tw).has(cx, cy) && common::window_from_point(s, x, y) == tw } else { tool_rect(o).has(cx, cy) };
+                if inside { return i; }
+            }
+        }
+        i += 1;
+    }
+    NONE
+}
+/// The text to show for a tool: kept in the tooltip's record.
+fn fetch_text<S: Sys>(s: &S, w: u64, t: u64, o: u64) -> Result<(), Fault> {
+    drop_text(peek(t + T_TEXT));
+    poke(t + T_TEXT, 0); poke(t + T_TEXT_COUNT, 0);
+    let mut text = peek(o + O_TEXT);
+    let mut n = peek(o + O_COUNT);
+    let mut instance = peek(o + O_INSTANCE);
+    let mark = window::room_mark(s);
+    if text == common::CALLBACK {
+        let ansi = common::ansi_parent(s, w) && false;
+        let nm = common::header(s, w, if ansi { TTN_GETDISPINFOA } else { TTN_GETDISPINFOW }, 216);
+        poke(nm + 8, peek(o + O_ID));
+        poke(nm + 24, 0);
+        crate::own::fill(nm + 32, 0, 160);
+        poke(nm + 192, instance);
+        poke32(nm + 200, peek(o + O_FLAGS));
+        poke(nm + 208, peek(o + O_PARAM));
+        let target = tool_window(o);
+        let to = if peek(o + O_FLAGS) & TTF_IDISHWND != 0 { let tw = record(s, target); if tw != 0 { handle(crate::controls::parent(s, tw)) } else { 0 } } else { peek(o + O_HWND) };
+        if to != 0 { let _ = window::send(s, to, 0x4E, peek(o + O_ID), nm)?; }
+        let given = peek(nm + 24);
+        instance = peek(nm + 192);
+        // TTF_DI_SETITEM 0x8000: the answer kept as the tool's text.
+        if given == 0 { text = nm + 32; n = common::length(nm + 32, 80); }
+        else if given >> 16 == 0 { text = given; n = RESOURCE; }
+        else { let t2 = s.wide(given)?; text = t2.at; n = t2.count; }
+        if peek32(nm + 200) & 0x8000 != 0 && n != RESOURCE { set_tool_text(s, o, if given == 0 { 0 } else { given }, false)?; }
+    }
+    if n == RESOURCE {
+        let buf = window::room(s, 2 * 1024);
+        let got = crate::icons::LoadStringW(s, instance, text & 0xFFFF, buf, 1024)?;
+        let k = crate::own::keep_wide(Wide { at: buf, count: got });
+        poke(t + T_TEXT, k.at); poke(t + T_TEXT_COUNT, k.count);
+    } else if text != 0 && text != common::CALLBACK {
+        let k = crate::own::keep_wide(Wide { at: text, count: n });
+        poke(t + T_TEXT, k.at); poke(t + T_TEXT_COUNT, k.count);
+    }
+    window::room_back(s, mark);
+    Ok(())
+}
+/// The bubble's size for the text and title: the margins and a frame around them.
+fn bubble<S: Sys>(s: &S, w: u64, t: u64) -> (i64, i64) {
+    let dc = crate::paint::GetDC(s, handle(w)).unwrap_or(0);
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let max = peek(t + T_MAX_WIDTH) as i64;
+    let format = 0x400 | 0x40 | if peek(w + W_STYLE) & TTS_NOPREFIX != 0 { 0x800 } else { 0 } | if max > 0 { 0x10 } else { 0x20 };
+    let area = if max > 0 { Rect::new(0, 0, max, 0) } else { Rect::new(0, 0, 0, 0) };
+    let (_, r) = look::draw_text_rect(s, dc, wide(peek(t + T_TEXT), peek(t + T_TEXT_COUNT)), area, format);
+    let mut width = r.width();
+    let mut height = r.height();
+    if peek(t + T_TITLE) != 0 {
+        let bold = look::ui_bold_font(s);
+        let _ = crate::gdi::SelectObject(s, dc, bold);
+        let (_, tr) = look::draw_text_rect(s, dc, wide(peek(t + T_TITLE), peek(t + T_TITLE_COUNT)), Rect::new(0, 0, 0, 0), 0x400 | 0x20);
+        let iw = if peek(t + T_ICON) != 0 { 20 } else { 0 };
+        if tr.width() + iw > width { width = tr.width() + iw; }
+        height += tr.height() + 4;
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    let _ = crate::paint::ReleaseDC(s, handle(w), dc);
+    let m = peek(t + T_MARGIN);
+    let _ = m;
+    let (ml, mt, mr, mb) = (peek32(t + T_MARGIN) as i64, peek32(t + T_MARGIN + 4) as i64, peek32(t + T_MARGIN + 8) as i64, peek32(t + T_MARGIN + 12) as i64);
+    let extra = if peek(w + W_STYLE) & TTS_BALLOON != 0 { 12 } else { 2 };
+    (width + ml + mr + extra, height + mt + mb + extra)
+}
+fn show<S: Sys>(s: &S, w: u64, t: u64, i: u64) -> Result<(), Fault> {
+    let o = tool(t, i);
+    poke(t + T_CURRENT, i);
+    fetch_text(s, w, t, o)?;
+    if peek(t + T_TEXT_COUNT) == 0 { return Ok(()); }
+    let (bw, bh) = bubble(s, w, t);
+    let (mut x, mut y);
+    if peek(o + O_FLAGS) & TTF_TRACK != 0 {
+        x = peek(t + T_TRACK_X) as i64;
+        y = peek(t + T_TRACK_Y) as i64;
+        if peek(o + O_FLAGS) & TTF_ABSOLUTE == 0 { y += 20; }
+    } else if peek(o + O_FLAGS) & TTF_CENTERTIP != 0 {
+        let tw = record(s, tool_window(o));
+        let (ox, oy) = window::client_origin(s, tw);
+        let r = if peek(o + O_FLAGS) & TTF_IDISHWND != 0 { window::client_rect(tw) } else { tool_rect(o) };
+        x = ox + r.l + (r.width() - bw) / 2;
+        y = oy + r.b + 2;
+    } else {
+        x = peek(t + T_LAST_X) as i64;
+        y = peek(t + T_LAST_Y) as i64 + 20;
+    }
+    // On the screen, above the point if it would go off the bottom.
+    let (sw, sh) = window::screen_size(s);
+    if x + bw > sw { x = sw - bw; }
+    if x < 0 { x = 0; }
+    if y + bh > sh { y = y - bh - 24; }
+    // TTN_SHOW: the parent may place it itself, answering nonzero.
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, TTN_SHOW, 24);
+    poke(nm + 8, peek(o + O_ID));
+    let to = peek(o + O_HWND);
+    let placed = if to != 0 { window::send(s, to, 0x4E, peek(o + O_ID), nm)? & 0xFFFFFFFF != 0 } else { false };
+    window::room_back(s, mark);
+    // HWND_TOPMOST -1, SWP_NOACTIVATE | SWP_SHOWWINDOW, and the size whether placed or not.
+    let flags = window::SWP_NOACTIVATE | window::SWP_SHOWWINDOW | if placed { window::SWP_NOMOVE } else { 0 };
+    let _ = window::SetWindowPos(s, handle(w), 0xFFFFFFFFFFFFFFFF, x as u64, y as u64, bw as u64, bh as u64, flags)?;
+    poke(t + T_SHOWN, 1);
+    redraw(s, w);
+    if peek(o + O_FLAGS) & TTF_TRACK == 0 {
+        let pop = peek(t + T_DELAY_POP);
+        if pop > 0 && pop < 0x7FFFFFFF { let _ = crate::timers::SetTimer(s, handle(w), TIMER_POP, pop, 0)?; }
+        let _ = crate::timers::SetTimer(s, handle(w), TIMER_LEAVE, 100, 0)?;
+    }
+    Ok(())
+}
+fn hide<S: Sys>(s: &S, w: u64, t: u64) {
+    let _ = crate::timers::KillTimer(s, handle(w), TIMER_SHOW);
+    let _ = crate::timers::KillTimer(s, handle(w), TIMER_POP);
+    let _ = crate::timers::KillTimer(s, handle(w), TIMER_LEAVE);
+    poke(t + T_WAITING, 0);
+    if peek(t + T_SHOWN) == 0 { return; }
+    poke(t + T_SHOWN, 0);
+    poke(t + T_HIDDEN_AT, s.ticks());
+    let i = peek(t + T_CURRENT);
+    let _ = window::ShowWindow(s, handle(w), 0);
+    if i < count(t) {
+        let o = tool(t, i);
+        let mark = window::room_mark(s);
+        let nm = common::header(s, w, TTN_POP, 24);
+        poke(nm + 8, peek(o + O_ID));
+        if peek(o + O_HWND) != 0 { let _ = window::send(s, peek(o + O_HWND), 0x4E, peek(o + O_ID), nm); }
+        window::room_back(s, mark);
+    }
+}
+/// A mouse message of a tool's window: the timer to show, or the tip moved to another tool, or gone.
+fn relay<S: Sys>(s: &S, w: u64, t: u64, from: u64, m: u64, lp: u64) {
+    if peek(t + T_ACTIVE) == 0 { return; }
+    let fw = record(s, from);
+    if fw == 0 { return; }
+    // A press hides it; a move starts the wait or moves the tip.
+    if m == 0x201 || m == 0x204 || m == 0x207 || m == 0x100 || m == 0x104 { hide(s, w, t); poke(t + T_CURRENT, NONE); return; }
+    if m != 0x200 && m != 0xA0 { return; }
+    let (ox, oy) = window::client_origin(s, fw);
+    let (x, y) = if m == 0x200 { (common::x_of(lp) + ox, common::y_of(lp) + oy) } else { (common::x_of(lp), common::y_of(lp)) };
+    if x == peek(t + T_LAST_X) as i64 && y == peek(t + T_LAST_Y) as i64 { return; }
+    poke(t + T_LAST_X, x as u64);
+    poke(t + T_LAST_Y, y as u64);
+    // Only when the tool's window is in the active window, unless TTS_ALWAYSTIP.
+    if peek(w + W_STYLE) & TTS_ALWAYSTIP == 0 && s.p(ACTIVE) != window::top_of(s, fw) { return; }
+    let i = hit(s, t, x, y);
+    if i == peek(t + T_CURRENT) && (peek(t + T_SHOWN) != 0 || peek(t + T_WAITING) != 0) { return; }
+    let was_shown = peek(t + T_SHOWN) != 0 || (s.ticks() - peek(t + T_HIDDEN_AT)) < 1000000;
+    hide(s, w, t);
+    poke(t + T_CURRENT, i);
+    if i == NONE { return; }
+    poke(t + T_WAITING, 1);
+    let delay = if was_shown { peek(t + T_DELAY_RESHOW) } else { peek(t + T_DELAY_INITIAL) };
+    let _ = crate::timers::SetTimer(s, handle(w), TIMER_SHOW, if delay == 0 { 1 } else { delay }, 0);
+}
+/// The subclass of tools' windows: their mouse messages relayed, then on to the window.
+pub fn MastTooltipToolProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64, id: u64, _data: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    let w = record(s, id);
+    if w != 0 && crate::window::builtin_of(w) == common::B_TOOLTIP {
+        let t = make(w);
+        if (m >= 0x200 && m <= 0x20E) || m == 0xA0 { relay(s, w, t, h, m, lp); }
+        if m == 0x82 {
+            if let Some(md) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) {
+                let p = crate::module::own(s, md, b"MastTooltipToolProc");
+                let _ = common::RemoveWindowSubclass(s, h, p, id);
+            }
+        }
+    }
+    common::DefSubclassProc(s, h, m, wp, lp)
+}
+fn paint<S: Sys>(s: &S, w: u64, t: u64, dc: u64) {
+    let c = window::client_rect(w);
+    let bk = peek(t + T_BK);
+    if peek(w + W_STYLE) & TTS_BALLOON != 0 { crate::controls::round_rect(s, dc, c, 6, bk, 0x909090); }
+    else { look::fill(s, dc, c, bk); look::frame(s, dc, c, 0x909090); }
+    let (ml, mt, mr, mb) = (peek32(t + T_MARGIN) as i64, peek32(t + T_MARGIN + 4) as i64, peek32(t + T_MARGIN + 8) as i64, peek32(t + T_MARGIN + 12) as i64);
+    let inset = if peek(w + W_STYLE) & TTS_BALLOON != 0 { 6 } else { 1 };
+    let mut r = Rect::new(c.l + ml + inset, c.t + mt + inset, c.r - mr - inset, c.b - mb - inset);
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let _ = crate::gdi::SetTextColor(s, dc, peek(t + T_FG));
+    if peek(t + T_TITLE) != 0 {
+        let mut tr = r;
+        if peek(t + T_ICON) != 0 {
+            let icon = match peek(t + T_ICON) { 1 => 32516, 2 => 32515, 3 => 32513, v => v };
+            let _ = crate::icons::DrawIconEx(s, dc, r.l as u64, r.t as u64, icon, 16, 16, 0, 0, 3);
+            tr.l += 20;
+        }
+        let _ = crate::gdi::SelectObject(s, dc, look::ui_bold_font(s));
+        let h = look::draw_text(s, dc, wide(peek(t + T_TITLE), peek(t + T_TITLE_COUNT)), tr, 0x20 | 0x800);
+        r.t += h + 4;
+        let _ = crate::gdi::SelectObject(s, dc, common::font(s, w));
+    }
+    let max = peek(t + T_MAX_WIDTH) as i64;
+    let format = 0x40 | if peek(w + W_STYLE) & TTS_NOPREFIX != 0 { 0x800 } else { 0 } | if max > 0 { 0x10 } else { 0x20 };
+    let _ = look::draw_text(s, dc, wide(peek(t + T_TEXT), peek(t + T_TEXT_COUNT)), r, format);
+    let _ = crate::gdi::SelectObject(s, dc, old);
+}
+
+fn add<S: Sys>(s: &S, w: u64, t: u64, info: u64, ansi: bool) -> Result<u64, Fault> {
+    if info == 0 { return Ok(0); }
+    if find(s, t, info)? != NONE { return Ok(0); }
+    let n = count(t);
+    if n + 1 > peek(t + T_ROOM) {
+        let room = if peek(t + T_ROOM) == 0 { 8 } else { 2 * peek(t + T_ROOM) };
+        let a = keep(O_SIZE * room);
+        if peek(t + T_TOOLS) != 0 { copy(a, peek(t + T_TOOLS), O_SIZE * n); give_back(peek(t + T_TOOLS)); }
+        poke(t + T_TOOLS, a);
+        poke(t + T_ROOM, room);
+    }
+    let o = tool(t, n);
+    crate::own::fill(o, 0, O_SIZE);
+    read_info(s, o, info, ansi, true)?;
+    poke(t + T_COUNT, n + 1);
+    hook_tool(s, w, o);
+    Ok(1)
+}
+fn remove<S: Sys>(s: &S, w: u64, t: u64, i: u64) {
+    let o = tool(t, i);
+    if peek(t + T_CURRENT) == i { hide(s, w, t); poke(t + T_CURRENT, NONE); }
+    unhook_tool(s, w, o);
+    drop_tool_text(o);
+    let n = count(t);
+    copy(o, tool(t, i + 1), O_SIZE * (n - i - 1));
+    poke(t + T_COUNT, n - 1);
+    if peek(t + T_CURRENT) != NONE && peek(t + T_CURRENT) > i { poke(t + T_CURRENT, peek(t + T_CURRENT) - 1); }
+}
+fn get_text<S: Sys>(s: &S, w: u64, t: u64, room: u64, info: u64, ansi: bool) -> Result<u64, Fault> {
+    let i = find(s, t, info)?;
+    if i == NONE { return Ok(0); }
+    let o = tool(t, i);
+    let to = s.r64(info + 48)?;
+    if to == 0 { return Ok(0); }
+    let saved = (peek(t + T_TEXT), peek(t + T_TEXT_COUNT));
+    poke(t + T_TEXT, 0); poke(t + T_TEXT_COUNT, 0);
+    fetch_text(s, w, t, o)?;
+    let n = common::give_text(s, to, if room == 0 { 80 } else { room }, wide(peek(t + T_TEXT), peek(t + T_TEXT_COUNT)), ansi)?;
+    drop_text(peek(t + T_TEXT));
+    poke(t + T_TEXT, saved.0); poke(t + T_TEXT_COUNT, saved.1);
+    Ok(n)
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let t = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, h, m, wp); paint(s, w, t, dc); end(s, h, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        // WM_NCHITTEST: HTTRANSPARENT, so the mouse goes through to the tool.
+        0x84 => Ok(0xFFFFFFFFFFFFFFFF),
+        // WM_MOUSEACTIVATE: MA_NOACTIVATE.
+        0x21 => Ok(3),
+        0x113 => {
+            match wp {
+                TIMER_SHOW => {
+                    let _ = crate::timers::KillTimer(s, h, TIMER_SHOW)?;
+                    poke(t + T_WAITING, 0);
+                    let i = peek(t + T_CURRENT);
+                    if i < count(t) { show(s, w, t, i)?; }
+                }
+                TIMER_POP => { hide(s, w, t); }
+                TIMER_LEAVE => {
+                    // The mouse gone from the tool hides it, as a tooltip sees no WM_MOUSELEAVE of the tool.
+                    let mark = window::room_mark(s);
+                    let pt = window::room(s, 8);
+                    let _ = window::GetCursorPos(s, pt)?;
+                    let (x, y) = (signed32(peek32(pt)) as i64, signed32(peek32(pt + 4)) as i64);
+                    window::room_back(s, mark);
+                    let i = peek(t + T_CURRENT);
+                    if i < count(t) && hit(s, t, x, y) != i { hide(s, w, t); poke(t + T_CURRENT, NONE); }
+                }
+                _ => {}
+            }
+            Ok(0)
+        }
+        0x01 => {
+            // Always a topmost popup with no frame.
+            poke(w + W_STYLE, (peek(w + W_STYLE) & !(window::WS_CAPTION | window::WS_THICKFRAME | window::WS_BORDER)) | window::WS_POPUP);
+            poke(w + window::W_EXSTYLE, peek(w + window::W_EXSTYLE) | window::WS_EX_TOPMOST | window::WS_EX_TOOLWINDOW | window::WS_EX_NOACTIVATE);
+            Ok(0)
+        }
+        0x401 => { poke(t + T_ACTIVE, if wp & 0xFFFFFFFF != 0 { 1 } else { 0 }); if wp & 0xFFFFFFFF == 0 { hide(s, w, t); } Ok(0) }
+        // TTM_SETDELAYTIME: TTDT_AUTOMATIC 0, RESHOW 1, AUTOPOP 2, INITIAL 3; -1 for the default.
+        0x403 => {
+            let v = signed32(lp & 0xFFFF) as i64;
+            let v = if (lp & 0xFFFF) == 0xFFFF { -1 } else { v };
+            match wp & 0xFFFFFFFF {
+                0 => { let i = if v < 0 { 500 } else { v as u64 }; poke(t + T_DELAY_INITIAL, i); poke(t + T_DELAY_POP, 10 * i); poke(t + T_DELAY_RESHOW, i / 5); }
+                1 => poke(t + T_DELAY_RESHOW, if v < 0 { 100 } else { v as u64 }),
+                2 => poke(t + T_DELAY_POP, if v < 0 { 5000 } else { v as u64 }),
+                3 => poke(t + T_DELAY_INITIAL, if v < 0 { 500 } else { v as u64 }),
+                _ => {}
+            }
+            Ok(0)
+        }
+        0x415 => Ok(match wp & 0xFFFFFFFF { 1 => peek(t + T_DELAY_RESHOW), 2 => peek(t + T_DELAY_POP), _ => peek(t + T_DELAY_INITIAL) }),
+        0x404 => add(s, w, t, lp, true),
+        0x432 => add(s, w, t, lp, false),
+        0x405 | 0x433 => { let i = find(s, t, lp)?; if i != NONE { remove(s, w, t, i); } Ok(0) }
+        0x406 | 0x434 => {
+            let i = find(s, t, lp)?;
+            if i != NONE { let r = window::read_rect(s, lp + 24)?; let o = tool(t, i); poke(o + O_RECT, r.l as u64); poke(o + O_RECT + 8, r.t as u64); poke(o + O_RECT + 16, r.r as u64); poke(o + O_RECT + 24, r.b as u64); }
+            Ok(0)
+        }
+        // TTM_RELAYEVENT: a MSG, hwnd 0, message 8, lParam 24.
+        0x407 => {
+            if lp == 0 { return Ok(0); }
+            let (from, msg, l) = (s.r64(lp)?, s.r32(lp + 8)?, s.r64(lp + 24)?);
+            relay(s, w, t, from, msg, l);
+            Ok(0)
+        }
+        0x408 | 0x435 => { let i = find(s, t, lp)?; if i == NONE { return Ok(0); } write_info(s, tool(t, i), lp, m == 0x408)?; Ok(1) }
+        0x409 | 0x436 => {
+            let i = find(s, t, lp)?;
+            if i == NONE { return Ok(0); }
+            let o = tool(t, i);
+            unhook_tool(s, w, o);
+            read_info(s, o, lp, m == 0x409, true)?;
+            hook_tool(s, w, o);
+            if peek(t + T_CURRENT) == i && peek(t + T_SHOWN) != 0 { show(s, w, t, i)?; }
+            Ok(0)
+        }
+        // TTM_HITTEST: TTHITTESTINFO's hwnd 0, pt 8, ti 16.
+        0x40A | 0x437 => {
+            if lp == 0 { return Ok(0); }
+            let hw = record(s, s.r64(lp)?);
+            if hw == 0 { return Ok(0); }
+            let (ox, oy) = window::client_origin(s, hw);
+            let i = hit(s, t, signed32(s.r32(lp + 8)?) as i64 + ox, signed32(s.r32(lp + 12)?) as i64 + oy);
+            if i == NONE { return Ok(0); }
+            write_info(s, tool(t, i), lp + 16, m == 0x40A)?;
+            Ok(1)
+        }
+        0x40B => get_text(s, w, t, wp & 0xFFFFFFFF, lp, true),
+        0x438 => get_text(s, w, t, wp & 0xFFFFFFFF, lp, false),
+        0x40C | 0x439 => {
+            let i = find(s, t, lp)?;
+            if i == NONE { return Ok(0); }
+            let o = tool(t, i);
+            poke(o + O_INSTANCE, s.r64(lp + 40)?);
+            set_tool_text(s, o, s.r64(lp + 48)?, m == 0x40C)?;
+            if peek(t + T_CURRENT) == i && peek(t + T_SHOWN) != 0 { show(s, w, t, i)?; }
+            Ok(0)
+        }
+        0x40D => Ok(count(t)),
+        0x40E | 0x43A => { let i = wp & 0xFFFFFFFF; if i >= count(t) || lp == 0 { return Ok(0); } write_info(s, tool(t, i), lp, m == 0x40E)?; Ok(1) }
+        0x40F | 0x43B => {
+            let i = peek(t + T_CURRENT);
+            if i >= count(t) || peek(t + T_SHOWN) == 0 { return Ok(0); }
+            if lp != 0 { write_info(s, tool(t, i), lp, m == 0x40F)?; }
+            Ok(1)
+        }
+        0x410 => { let r = common::window_from_point(s, signed32(s.r32(lp)?) as i64, signed32(s.r32(lp + 4)?) as i64); Ok(if r == 0 { 0 } else { handle(r) }) }
+        // TTM_TRACKACTIVATE: a TTF_TRACK tool shown at TTM_TRACKPOSITION's place, or hidden.
+        0x411 => {
+            if wp & 0xFFFFFFFF != 0 {
+                let i = find(s, t, lp)?;
+                if i == NONE { return Ok(0); }
+                poke(t + T_TRACKING, 1);
+                show(s, w, t, i)?;
+            } else { poke(t + T_TRACKING, 0); hide(s, w, t); }
+            Ok(0)
+        }
+        0x412 => {
+            poke(t + T_TRACK_X, common::x_of(lp) as u64);
+            poke(t + T_TRACK_Y, common::y_of(lp) as u64);
+            let i = peek(t + T_CURRENT);
+            if peek(t + T_TRACKING) != 0 && i < count(t) { show(s, w, t, i)?; }
+            Ok(0)
+        }
+        0x413 => { poke(t + T_BK, wp & 0xFFFFFF); redraw(s, w); Ok(0) }
+        0x414 => { poke(t + T_FG, wp & 0xFFFFFF); redraw(s, w); Ok(0) }
+        0x416 => Ok(peek(t + T_BK)),
+        0x417 => Ok(peek(t + T_FG)),
+        0x418 => { let old = peek(t + T_MAX_WIDTH); poke(t + T_MAX_WIDTH, signed32(lp & 0xFFFFFFFF)); Ok(old & 0xFFFFFFFF) }
+        0x419 => Ok(peek(t + T_MAX_WIDTH) & 0xFFFFFFFF),
+        0x41A => { if lp != 0 { let r = window::read_rect(s, lp)?; poke32(t + T_MARGIN, r.l as u64); poke32(t + T_MARGIN + 4, r.t as u64); poke32(t + T_MARGIN + 8, r.r as u64); poke32(t + T_MARGIN + 12, r.b as u64); } Ok(0) }
+        0x41B => { if lp != 0 { window::write_rect(s, lp, Rect::new(peek32(t + T_MARGIN) as i64, peek32(t + T_MARGIN + 4) as i64, peek32(t + T_MARGIN + 8) as i64, peek32(t + T_MARGIN + 12) as i64))?; } Ok(0) }
+        0x41C => { hide(s, w, t); Ok(0) }
+        0x41D => { let i = peek(t + T_CURRENT); if peek(t + T_SHOWN) != 0 && i < count(t) { show(s, w, t, i)?; } Ok(0) }
+        0x41E => {
+            let i = find(s, t, lp)?;
+            if i == NONE { return Ok(0); }
+            let saved = (peek(t + T_TEXT), peek(t + T_TEXT_COUNT));
+            poke(t + T_TEXT, 0); poke(t + T_TEXT_COUNT, 0);
+            fetch_text(s, w, t, tool(t, i))?;
+            let (bw, bh) = bubble(s, w, t);
+            drop_text(peek(t + T_TEXT));
+            poke(t + T_TEXT, saved.0); poke(t + T_TEXT_COUNT, saved.1);
+            Ok(((bw as u64) & 0xFFFF) | (((bh as u64) & 0xFFFF) << 16))
+        }
+        // TTM_ADJUSTRECT: text's rectangle to the window's, or back.
+        0x41F => {
+            if lp == 0 { return Ok(0); }
+            let r = window::read_rect(s, lp)?;
+            let (ml, mt, mr, mb) = (peek32(t + T_MARGIN) as i64 + 1, peek32(t + T_MARGIN + 4) as i64 + 1, peek32(t + T_MARGIN + 8) as i64 + 1, peek32(t + T_MARGIN + 12) as i64 + 1);
+            let n = if wp & 0xFFFFFFFF != 0 { Rect::new(r.l - ml, r.t - mt, r.r + mr, r.b + mb) } else { Rect::new(r.l + ml, r.t + mt, r.r - mr, r.b - mb) };
+            window::write_rect(s, lp, n)?;
+            Ok(1)
+        }
+        // TTM_SETTITLE: TTI_NONE 0, INFO 1, WARNING 2, ERROR 3 or an icon.
+        0x420 | 0x421 => {
+            drop_text(peek(t + T_TITLE));
+            let (at, n) = keep_text(s, lp, m == 0x420)?;
+            poke(t + T_TITLE, if at == common::CALLBACK { 0 } else { at });
+            poke(t + T_TITLE_COUNT, n);
+            poke(t + T_ICON, wp);
+            Ok(1)
+        }
+        0x422 => {
+            let mark = window::room_mark(s);
+            let pt = window::room(s, 8);
+            let _ = window::GetCursorPos(s, pt)?;
+            poke(t + T_LAST_X, signed32(peek32(pt)));
+            poke(t + T_LAST_Y, signed32(peek32(pt + 4)));
+            window::room_back(s, mark);
+            if count(t) > 0 { show(s, w, t, 0)?; }
+            Ok(0)
+        }
+        // TTM_GETTITLE: TTGETTITLE's dwSize 0, uTitleBitmap 4, cch 8, pszTitle 16.
+        0x423 => {
+            if lp == 0 { return Ok(0); }
+            s.w32(lp + 4, peek(t + T_ICON) & 0xFFFFFFFF)?;
+            let room = s.r32(lp + 8)?;
+            let to = s.r64(lp + 16)?;
+            if to != 0 { let _ = common::give_text(s, to, room, wide(peek(t + T_TITLE), peek(t + T_TITLE_COUNT)), false)?; }
+            Ok(0)
+        }
+        0x200B => Ok(0),
+        _ => crate::defproc::def(s, h, m, wp, lp, false),
+    }
+}

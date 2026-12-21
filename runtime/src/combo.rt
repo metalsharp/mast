@@ -1,0 +1,557 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The ComboBox class: a list with an edit field (CBS_SIMPLE, CBS_DROPDOWN) or a field of its own
+//! (CBS_DROPDOWNLIST), the list always shown or dropped down below as a ComboLBox popup.
+
+use crate::controls::{self, ACCENT, round_rect};
+use crate::effects::*;
+use crate::state::*;
+use crate::look::{self, color, NONE};
+use crate::own::{keep, give_back};
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE, W_STATE, W_PARENT, WS_DISABLED};
+
+// The state's record.
+const C_EDIT: u64 = 0;
+const C_LIST: u64 = 8;
+const C_DROPPED: u64 = 16;
+const C_DROP_H: u64 = 24;
+const C_FIELD_H: u64 = 32;
+const C_EXTENDED: u64 = 40;
+const C_DROP_W: u64 = 48;
+const C_OPEN_SEL: u64 = 56;
+const C_FLAGS: u64 = 64;
+const C_MIN_VISIBLE: u64 = 72;
+const C_SIZE: u64 = 96;
+// C_FLAGS.
+const F_FOCUS: u64 = 1;
+const F_PRESSED: u64 = 2;
+const F_SIZING: u64 = 4;
+
+const CBS_SIMPLE: u64 = 1;
+const CBS_DROPDOWNLIST: u64 = 3;
+const CBS_OWNERDRAWFIXED: u64 = 0x10;
+const CBS_OWNERDRAWVARIABLE: u64 = 0x20;
+const CBS_AUTOHSCROLL: u64 = 0x40;
+const CBS_SORT: u64 = 0x100;
+const CBS_HASSTRINGS: u64 = 0x200;
+const CBS_NOINTEGRALHEIGHT: u64 = 0x400;
+const CBS_DISABLENOSCROLL: u64 = 0x800;
+const CBS_UPPERCASE: u64 = 0x2000;
+const CBS_LOWERCASE: u64 = 0x4000;
+
+const CB_ERR: u64 = 0xFFFFFFFFFFFFFFFF;
+const BUTTON_W: i64 = 20;
+
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn kind(w: u64) -> u64 { st(w) & 3 }
+fn state(w: u64) -> u64 { peek(w + W_STATE) }
+fn edit(c: u64) -> u64 { peek(c + C_EDIT) }
+fn list(c: u64) -> u64 { peek(c + C_LIST) }
+fn lsend<S: Sys>(s: &S, c: u64, m: u64, wp: u64, lp: u64) -> Answer { let l = list(c); if l == 0 { return Ok(CB_ERR); } window::send(s, l, m, wp, lp) }
+fn redraw<S: Sys>(s: &S, w: u64) { crate::paint::invalidate(s, w, 0, true, 0, false); }
+fn notify<S: Sys>(s: &S, w: u64, code: u64) -> Result<(), Fault> { controls::notify(s, w, code) }
+
+pub fn gone<S: Sys>(_s: &S, w: u64) {
+    let c = state(w);
+    if c == 0 { return; }
+    give_back(c);
+    poke(w + W_STATE, 0);
+}
+/// The field's rectangle and the button's, in the client area.
+fn parts<S: Sys>(s: &S, w: u64, c: u64) -> (Rect, Rect) {
+    let r = window::client_rect(w);
+    let fh = peek(c + C_FIELD_H) as i64;
+    let h = if kind(w) == CBS_SIMPLE { fh } else { r.height() };
+    let _ = s;
+    if kind(w) == CBS_SIMPLE { return (Rect::new(0, 0, r.r, h), Rect::new(r.r, 0, r.r, 0)); }
+    (Rect::new(0, 0, r.r - BUTTON_W, h), Rect::new(r.r - BUTTON_W, 0, r.r, h))
+}
+fn field_height<S: Sys>(s: &S, w: u64) -> i64 {
+    let fh = controls::line_height(s, w) + 8;
+    if st(w) & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE) != 0 {
+        let m = controls::measure_item(s, w, 3, 0xFFFFFFFF, 0, window::client_rect(w).width(), fh - 6).unwrap_or(fh - 6);
+        return m + 6;
+    }
+    fh
+}
+/// The children placed: the edit in the field, a simple combo's list below it.
+fn place<S: Sys>(s: &S, w: u64, c: u64) -> Result<(), Fault> {
+    let (field, _) = parts(s, w, c);
+    let e = edit(c);
+    if e != 0 { let _ = window::SetWindowPos(s, handle(e), 0, (field.l + 3) as u64, (field.t + 3) as u64, (field.width() - 6) as u64, (field.height() - 6) as u64, 0x14)?; }
+    if kind(w) == CBS_SIMPLE && list(c) != 0 {
+        let r = window::client_rect(w);
+        let _ = window::SetWindowPos(s, handle(list(c)), 0, 0, field.b as u64, r.r as u64, (r.b - field.b) as u64, 0x14)?;
+    }
+    Ok(())
+}
+
+/// What the list tells the combo box.
+pub fn list_notify<S: Sys>(s: &S, w: u64, code: u64) -> Result<(), Fault> {
+    let c = state(w);
+    if c == 0 { return Ok(()); }
+    match code {
+        // LBN_SELCHANGE: the field follows.
+        1 => {
+            update_field(s, w, c)?;
+            if kind(w) == CBS_SIMPLE || peek(c + C_DROPPED) == 0 { notify(s, w, 1)?; }
+        }
+        2 => notify(s, w, 2)?,
+        _ => {}
+    }
+    Ok(())
+}
+/// The edit's text, or the field drawn again, from the list's selection.
+fn update_field<S: Sys>(s: &S, w: u64, c: u64) -> Result<(), Fault> {
+    let e = edit(c);
+    if e != 0 {
+        let i = lsend(s, c, 0x188, 0, 0)?;
+        if i != CB_ERR {
+            let n = lsend(s, c, 0x18A, i, 0)?;
+            if n != CB_ERR {
+                let mark = window::room_mark(s);
+                let b = window::room(s, 2 * n + 2);
+                let _ = lsend(s, c, 0x189, i, b)?;
+                let _ = window::send(s, e, 0x0C, 0, b)?;
+                let _ = window::send(s, e, 0xB1, 0, 0xFFFFFFFF)?;
+                window::room_back(s, mark);
+            }
+        }
+    }
+    redraw(s, w);
+    Ok(())
+}
+/// Drops the list down below the combo box, or above it when there's no room below.
+fn open<S: Sys>(s: &S, w: u64, c: u64) -> Result<(), Fault> {
+    if kind(w) == CBS_SIMPLE || peek(c + C_DROPPED) != 0 || list(c) == 0 { return Ok(()); }
+    notify(s, w, 7)?;
+    let l = list(c);
+    let n = lsend(s, c, 0x18B, 0, 0)?;
+    let ih = lsend(s, c, 0x1A1, 0, 0)? as i64;
+    let most = peek(c + C_MIN_VISIBLE) as i64;
+    let rows = if n == 0 { 1 } else if n as i64 > most { most } else { n as i64 };
+    let mut h = rows * ih + 2;
+    let asked = peek(c + C_DROP_H) as i64 - peek(c + C_FIELD_H) as i64;
+    if st(w) & CBS_NOINTEGRALHEIGHT != 0 && asked > h { h = asked; }
+    let (ox, oy) = window::client_origin(s, w);
+    let r = window::client_rect(w);
+    let width = if (peek(c + C_DROP_W) as i64) > r.width() { peek(c + C_DROP_W) as i64 } else { r.width() };
+    let area = window::work_area(s);
+    let below = oy + r.b;
+    let y = if below + h > area.b && oy - h >= area.t { oy - h } else { below };
+    poke(c + C_OPEN_SEL, lsend(s, c, 0x188, 0, 0)?);
+    poke(c + C_DROPPED, 1);
+    let _ = window::SetWindowPos(s, handle(l), 0xFFFFFFFFFFFFFFFF, (ox as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, (width as u64) & 0xFFFFFFFF, (h as u64) & 0xFFFFFFFF, 0x10 | 0x40)?;
+    let sel = lsend(s, c, 0x188, 0, 0)?;
+    if sel != CB_ERR { let _ = lsend(s, c, 0x197, sel, 0)?; }
+    let _ = window::SetCapture(s, handle(l))?;
+    redraw(s, w);
+    Ok(())
+}
+/// Closes the dropped list: with `accept`, the selection stays and CBN_SELENDOK goes, else it goes back.
+pub fn list_close<S: Sys>(s: &S, w: u64, accept: bool) -> Result<(), Fault> {
+    let c = state(w);
+    if c == 0 || peek(c + C_DROPPED) == 0 { return Ok(()); }
+    poke(c + C_DROPPED, 0);
+    let l = list(c);
+    if s.p(crate::state::CAPTURE) == l { let _ = window::ReleaseCapture(s)?; }
+    let _ = window::ShowWindow(s, handle(l), 0)?;
+    let before = peek(c + C_OPEN_SEL);
+    let now = lsend(s, c, 0x188, 0, 0)?;
+    if accept {
+        if now != before { update_field(s, w, c)?; notify(s, w, 1)?; }
+        notify(s, w, 9)?;
+    } else {
+        if now != before { let _ = lsend(s, c, 0x186, before, 0)?; update_field(s, w, c)?; }
+        notify(s, w, 10)?;
+    }
+    notify(s, w, 8)?;
+    redraw(s, w);
+    Ok(())
+}
+fn toggle<S: Sys>(s: &S, w: u64, c: u64) -> Result<(), Fault> {
+    if peek(c + C_DROPPED) != 0 { list_close(s, w, true) } else { open(s, w, c) }
+}
+
+fn paint<S: Sys>(s: &S, w: u64, c: u64, dc: u64) -> Result<(), Fault> {
+    let r = window::client_rect(w);
+    let enabled = st(w) & WS_DISABLED == 0;
+    let old_font = crate::gdi::SelectObject(s, dc, controls::font(s, w)).unwrap_or(0);
+    let brush = controls::color_brush(s, w, dc, if kind(w) == CBS_DROPDOWNLIST { 0x138 } else { 0x133 });
+    if kind(w) == CBS_SIMPLE {
+        if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, r, brush); }
+        let (field, _) = parts(s, w, c);
+        round_rect(s, dc, field, 6, NONE, 0xC4C4C4);
+        let _ = crate::gdi::SelectObject(s, dc, old_font);
+        return Ok(());
+    }
+    if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, r, brush); }
+    let (field, button) = parts(s, w, c);
+    let whole = Rect::new(r.l, r.t, r.r, field.b);
+    let focused = peek(c + C_FLAGS) & F_FOCUS != 0;
+    let fill = if !enabled { 0xF4F4F4 } else { 0xFFFFFF };
+    round_rect(s, dc, Rect::new(whole.l, whole.t, whole.r - 1, whole.b - 1), 7, fill, if focused && kind(w) == CBS_DROPDOWNLIST { 0xF0B070 } else { 0xC4C4C4 });
+    // The button: a small blue square with a chevron, as the Mac's pop-up buttons.
+    let b = Rect::new(button.l + 2, button.t + 3, button.r - 3, button.b - 4);
+    round_rect(s, dc, b, 5, if enabled { ACCENT } else { 0xC8C8C8 }, NONE);
+    let mid = Rect::new(b.l, b.t + 1, b.r, b.t + b.height() / 2);
+    look::arrow(s, dc, mid, 0, 0xFFFFFF);
+    look::arrow(s, dc, Rect::new(b.l, b.t + b.height() / 2, b.r, b.b - 1), 1, 0xFFFFFF);
+    if kind(w) == CBS_DROPDOWNLIST {
+        let i = lsend(s, c, 0x188, 0, 0)?;
+        let tr = Rect::new(field.l + 6, field.t, field.r - 2, field.b);
+        if st(w) & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE) != 0 {
+            // ODS_COMBOBOXEDIT 0x1000, ODS_SELECTED 1, ODS_FOCUS 0x10.
+            let data = if i != CB_ERR { lsend(s, c, 0x199, i, 0)? } else { 0 };
+            let mut state = 0x1000u64;
+            if focused { state |= 0x11; }
+            if !enabled { state |= 4; }
+            controls::draw_item(s, w, 3, i, 1, state, dc, Rect::new(field.l + 3, field.t + 3, field.r - 1, field.b - 3), data)?;
+        } else if i != CB_ERR {
+            let n = lsend(s, c, 0x18A, i, 0)?;
+            let mark = window::room_mark(s);
+            let t = window::room(s, 2 * n + 2);
+            let _ = lsend(s, c, 0x189, i, t)?;
+            let _ = crate::gdi::SetBkMode(s, dc, 1);
+            let _ = crate::gdi::SetTextColor(s, dc, if enabled { crate::gdi::GetTextColor(s, dc).unwrap_or(0) } else { color(s, look::COLOR_GRAYTEXT) });
+            let _ = look::draw_text(s, dc, crate::own::Wide { at: t, count: n }, tr, 0x20 | 0x4 | 0x800 | 0x8000);
+            window::room_back(s, mark);
+        }
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old_font);
+    Ok(())
+}
+
+fn sign16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+
+/// The keys of a combo box, from it or its edit: arrows move the selection, F4 and Alt+Down drop the list, Enter
+/// and Esc close it. Whether the key was taken.
+fn key<S: Sys>(s: &S, w: u64, c: u64, vk: u64, alt: bool) -> Result<bool, Fault> {
+    let dropped = peek(c + C_DROPPED) != 0;
+    if alt && (vk == 0x26 || vk == 0x28) { if kind(w) != CBS_SIMPLE { toggle(s, w, c)?; } return Ok(true); }
+    match vk {
+        0x73 => { if kind(w) != CBS_SIMPLE { toggle(s, w, c)?; } return Ok(true); }
+        0x0D => { if dropped { list_close(s, w, true)?; return Ok(true); } return Ok(false); }
+        0x1B => { if dropped { list_close(s, w, false)?; return Ok(true); } return Ok(false); }
+        0x26 | 0x28 | 0x21 | 0x22 | 0x24 | 0x23 => {
+            if (vk == 0x24 || vk == 0x23) && edit(c) != 0 && !dropped { return Ok(false); }
+            if peek(c + C_EXTENDED) != 0 && !dropped && kind(w) != CBS_SIMPLE && (vk == 0x28) { open(s, w, c)?; return Ok(true); }
+            let n = lsend(s, c, 0x18B, 0, 0)?;
+            if n == 0 || n == CB_ERR { return Ok(true); }
+            let cur = lsend(s, c, 0x188, 0, 0)?;
+            let page = peek(c + C_MIN_VISIBLE);
+            let to = match vk {
+                0x26 => if cur == CB_ERR || cur == 0 { 0 } else { cur - 1 },
+                0x28 => if cur == CB_ERR { 0 } else if cur + 1 < n { cur + 1 } else { n - 1 },
+                0x21 => if cur == CB_ERR || cur < page { 0 } else { cur - page },
+                0x22 => if cur == CB_ERR { 0 } else if cur + page < n { cur + page } else { n - 1 },
+                0x24 => 0,
+                _ => n - 1,
+            };
+            if to != cur {
+                let _ = lsend(s, c, 0x186, to, 0)?;
+                update_field(s, w, c)?;
+                if !dropped { notify(s, w, 1)?; }
+            }
+            return Ok(true);
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    if message == 0x81 {
+        let c = keep(C_SIZE);
+        poke(c + C_MIN_VISIBLE, 30);
+        poke(w + W_STATE, c);
+        return crate::defproc::def(s, h, message, wp, lp, false);
+    }
+    let c = state(w);
+    if c == 0 { return crate::defproc::def(s, h, message, wp, lp, false); }
+    match message {
+        0x01 => {
+            let style = st(w);
+            let cy = signed32(s.r32(lp + 32)?) as i64;
+            poke(c + C_DROP_H, if cy > 0 { cy as u64 } else { 100 });
+            poke(c + C_FIELD_H, field_height(s, w) as u64);
+            // The list: LBS_NOTIFY 1, LBS_HASSTRINGS 0x40, LBS_COMBOBOX 0x8000, and the combo's sort and
+            // owner-draw styles.
+            let mut lstyle = 0x1u64 | 0x8000 | 0x00200000;
+            if style & CBS_SORT != 0 { lstyle |= 0x2; }
+            if style & CBS_HASSTRINGS != 0 { lstyle |= 0x40; }
+            if style & CBS_OWNERDRAWFIXED != 0 { lstyle |= 0x10; }
+            if style & CBS_OWNERDRAWVARIABLE != 0 { lstyle |= 0x20; }
+            if style & CBS_DISABLENOSCROLL != 0 { lstyle |= 0x1000; }
+            if style & CBS_NOINTEGRALHEIGHT != 0 { lstyle |= 0x100; }
+            let mark = window::room_mark(s);
+            let l = if kind(w) == CBS_SIMPLE {
+                window::create_builtin(s, window::B_LISTBOX, 0, 0, lstyle | window::WS_CHILD | window::WS_VISIBLE | 0x00800000, 0, 0, 10, 10, h, 1000, 0)?
+            } else {
+                window::create_builtin(s, window::B_COMBOLBOX, window::WS_EX_TOOLWINDOW | window::WS_EX_TOPMOST | window::WS_EX_NOACTIVATE, 0, lstyle | window::WS_POPUP | 0x00800000, 0, 0, 10, 10, h, 1000, h)?
+            };
+            window::room_back(s, mark);
+            poke(c + C_LIST, record(s, l));
+            // The list's own record knows its combo box.
+            let lr = record(s, l);
+            if lr != 0 && kind(w) == CBS_SIMPLE { let ls = peek(lr + W_STATE); if ls != 0 { poke(ls + 104, w); } }
+            if kind(w) != CBS_DROPDOWNLIST {
+                let mut estyle = window::WS_CHILD | window::WS_VISIBLE;
+                if style & CBS_AUTOHSCROLL != 0 { estyle |= 0x80; }
+                if style & CBS_UPPERCASE != 0 { estyle |= 0x8; }
+                if style & CBS_LOWERCASE != 0 { estyle |= 0x10; }
+                let mark = window::room_mark(s);
+                let e = window::create_builtin(s, window::B_EDIT, 0, 0, estyle, 0, 0, 10, 10, h, 1001, 0)?;
+                window::room_back(s, mark);
+                poke(c + C_EDIT, record(s, e));
+            }
+            // A drop-down's height is its field's; the height asked for is the dropped list's.
+            if kind(w) != CBS_SIMPLE {
+                poke(c + C_FLAGS, peek(c + C_FLAGS) | F_SIZING);
+                let _ = window::SetWindowPos(s, h, 0, 0, 0, window::rect_in_parent(w).width() as u64, peek(c + C_FIELD_H), 0x2 | 0x4 | 0x10)?;
+                poke(c + C_FLAGS, peek(c + C_FLAGS) & !F_SIZING);
+            }
+            place(s, w, c)?;
+            Ok(0)
+        }
+        0x02 => {
+            let l = list(c);
+            if l != 0 && kind(w) != CBS_SIMPLE && record(s, handle(l)) != 0 { let _ = window::DestroyWindow(s, handle(l))?; }
+            crate::defproc::def(s, h, message, wp, lp, false)
+        }
+        0x0F | 0x318 => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let dc = if message == 0x0F { crate::paint::BeginPaint(s, h, ps)? } else { wp };
+            paint(s, w, c, dc)?;
+            if message == 0x0F { let _ = crate::paint::EndPaint(s, h, ps)?; }
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        0x05 => { place(s, w, c)?; redraw(s, w); Ok(0) }
+        // WM_WINDOWPOSCHANGING: a drop-down keeps its field's height, taking the height asked as the list's.
+        0x46 => {
+            if kind(w) != CBS_SIMPLE && peek(c + C_FLAGS) & F_SIZING == 0 && s.r32(lp + 32)? & 1 == 0 {
+                let cy = signed32(s.r32(lp + 28)?) as i64;
+                if cy > peek(c + C_FIELD_H) as i64 { poke(c + C_DROP_H, cy as u64); }
+                s.w32(lp + 28, peek(c + C_FIELD_H))?;
+            }
+            crate::defproc::def(s, h, message, wp, lp, false)
+        }
+        0x30 => {
+            controls::set_font(s, w, wp, lp);
+            if edit(c) != 0 { let _ = window::send(s, edit(c), 0x30, wp, lp)?; }
+            if list(c) != 0 { let _ = window::send(s, list(c), 0x30, wp, lp)?; }
+            poke(c + C_FIELD_H, field_height(s, w) as u64);
+            if kind(w) != CBS_SIMPLE {
+                poke(c + C_FLAGS, peek(c + C_FLAGS) | F_SIZING);
+                let _ = window::SetWindowPos(s, h, 0, 0, 0, window::rect_in_parent(w).width() as u64, peek(c + C_FIELD_H), 0x2 | 0x4 | 0x10)?;
+                poke(c + C_FLAGS, peek(c + C_FLAGS) & !F_SIZING);
+            }
+            place(s, w, c)?;
+            Ok(0)
+        }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x07 => {
+            if edit(c) != 0 { let _ = window::SetFocus(s, handle(edit(c)))?; return Ok(0); }
+            poke(c + C_FLAGS, peek(c + C_FLAGS) | F_FOCUS);
+            redraw(s, w);
+            notify(s, w, 3)?;
+            Ok(0)
+        }
+        0x08 => {
+            let to = record(s, wp);
+            if to != 0 && (to == edit(c) || to == list(c)) { return Ok(0); }
+            if peek(c + C_DROPPED) != 0 { list_close(s, w, false)?; }
+            poke(c + C_FLAGS, peek(c + C_FLAGS) & !F_FOCUS);
+            redraw(s, w);
+            notify(s, w, 4)?;
+            Ok(0)
+        }
+        0x0A => {
+            if edit(c) != 0 { let _ = window::EnableWindow(s, handle(edit(c)), wp)?; }
+            if list(c) != 0 { let _ = window::EnableWindow(s, handle(list(c)), wp)?; }
+            redraw(s, w);
+            Ok(0)
+        }
+        // WM_COMMAND from the edit: its notifications as the combo's.
+        0x111 => {
+            let code = (wp >> 16) & 0xFFFF;
+            if record(s, lp) == edit(c) && edit(c) != 0 {
+                match code {
+                    0x300 => notify(s, w, 5)?,
+                    0x400 => notify(s, w, 6)?,
+                    0x100 => { poke(c + C_FLAGS, peek(c + C_FLAGS) | F_FOCUS); let _ = window::send(s, edit(c), 0xB1, 0, 0xFFFFFFFF)?; notify(s, w, 3)?; }
+                    0x200 => {
+                        let f = s.p(crate::state::FOCUS);
+                        if f != w && f != list(c) {
+                            if peek(c + C_DROPPED) != 0 { list_close(s, w, false)?; }
+                            poke(c + C_FLAGS, peek(c + C_FLAGS) & !F_FOCUS);
+                            notify(s, w, 4)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(0)
+        }
+        // WM_CTLCOLOR* from the children: the combo's parent decides.
+        0x133 | 0x134 | 0x138 => {
+            let p = peek(w + W_PARENT);
+            if p != 0 { let r = window::send(s, p, message, wp, lp)?; if r != 0 { return Ok(r); } }
+            crate::defproc::def(s, h, message, wp, lp, false)
+        }
+        0x2B | 0x2C | 0x2D | 0x39 => {
+            // The list's owner-draw messages go to the combo's parent, as from the combo box.
+            let p = peek(w + W_PARENT);
+            if p == 0 { return Ok(0); }
+            if message == 0x2B { s.w32(lp, 3)?; s.w32(lp + 4, peek(w + window::W_ID) & 0xFFFFFFFF)?; s.w64(lp + 24, h)?; }
+            if message == 0x2C { s.w32(lp, 3)?; s.w32(lp + 4, peek(w + window::W_ID) & 0xFFFFFFFF)?; }
+            if message == 0x2D { s.w32(lp, 3)?; s.w32(lp + 4, peek(w + window::W_ID) & 0xFFFFFFFF)?; s.w64(lp + 16, h)?; }
+            if message == 0x39 { s.w32(lp, 3)?; s.w32(lp + 4, peek(w + window::W_ID) & 0xFFFFFFFF)?; s.w64(lp + 8, h)?; }
+            window::send(s, p, message, peek(w + window::W_ID) & 0xFFFFFFFF, lp)
+        }
+        0x201 | 0x203 => {
+            let _ = window::SetFocus(s, h)?;
+            let (x, y) = (sign16(lp), sign16(lp >> 16));
+            let (field, button) = parts(s, w, c);
+            if kind(w) == CBS_SIMPLE { return Ok(0); }
+            if button.has(x, y) || (kind(w) == CBS_DROPDOWNLIST && field.has(x, y)) { toggle(s, w, c)?; }
+            if message == 0x203 { notify(s, w, 2)?; }
+            Ok(0)
+        }
+        0x100 => {
+            let alt = false;
+            if key(s, w, c, wp & 0xFFFF, alt)? { return Ok(0); }
+            Ok(0)
+        }
+        0x104 => {
+            if key(s, w, c, wp & 0xFFFF, true)? { return Ok(0); }
+            crate::defproc::def(s, h, message, wp, lp, false)
+        }
+        0x102 => {
+            // A drop-down list: type-ahead in its list.
+            if kind(w) == CBS_DROPDOWNLIST && wp & 0xFFFF >= 32 {
+                let before = lsend(s, c, 0x188, 0, 0)?;
+                let _ = lsend(s, c, 0x102, wp, lp)?;
+                let after = lsend(s, c, 0x188, 0, 0)?;
+                if after != before { update_field(s, w, c)?; if peek(c + C_DROPPED) == 0 { notify(s, w, 1)?; } }
+            }
+            Ok(0)
+        }
+        0x20A => {
+            if peek(c + C_DROPPED) != 0 { return lsend(s, c, message, wp, lp); }
+            let delta = sign16(wp >> 16);
+            let _ = key(s, w, c, if delta > 0 { 0x26 } else { 0x28 }, false)?;
+            Ok(0)
+        }
+        // WM_GETDLGCODE: DLGC_WANTARROWS 1, DLGC_WANTCHARS 0x80; while dropped, all keys.
+        0x87 => Ok(1 | 0x80 | if peek(c + C_DROPPED) != 0 { 4 } else { 0 }),
+        0x0C => {
+            if edit(c) != 0 { return window::send(s, edit(c), 0x0C, wp, lp); }
+            // A drop-down list's text selects the item that has it.
+            let i = lsend(s, c, 0x1A2, 0xFFFFFFFF, lp)?;
+            if i != CB_ERR { let _ = lsend(s, c, 0x186, i, 0)?; redraw(s, w); return Ok(1); }
+            Ok(CB_ERR)
+        }
+        0x0D | 0x0E => {
+            if edit(c) != 0 { return window::send(s, edit(c), message, wp, lp); }
+            let i = lsend(s, c, 0x188, 0, 0)?;
+            if i == CB_ERR { if message == 0x0D && wp != 0 && lp != 0 { s.w16(lp, 0)?; } return Ok(0); }
+            let n = lsend(s, c, 0x18A, i, 0)?;
+            if message == 0x0E { return Ok(n); }
+            let mark = window::room_mark(s);
+            let t = window::room(s, 2 * n + 2);
+            let _ = lsend(s, c, 0x189, i, t)?;
+            let r = window::give_text(s, lp, wp, crate::own::Wide { at: t, count: n }, false)?;
+            window::room_back(s, mark);
+            Ok(r)
+        }
+        // CB_GETEDITSEL, CB_LIMITTEXT, CB_SETEDITSEL.
+        0x140 => { if edit(c) == 0 { return Ok(CB_ERR); } window::send(s, edit(c), 0xB0, wp, lp) }
+        0x141 => { if edit(c) == 0 { return Ok(CB_ERR); } let _ = window::send(s, edit(c), 0xC5, wp, 0)?; Ok(1) }
+        0x142 => {
+            if edit(c) == 0 { return Ok(CB_ERR); }
+            let (a, b) = (lp & 0xFFFF, (lp >> 16) & 0xFFFF);
+            let a2 = if a == 0xFFFF { 0xFFFFFFFF } else { a };
+            let b2 = if b == 0xFFFF { 0xFFFFFFFF } else { b };
+            let _ = window::send(s, edit(c), 0xB1, a2, b2)?;
+            Ok(1)
+        }
+        // The list's messages.
+        0x143 => { let r = lsend(s, c, 0x180, wp, lp)?; Ok(r) }
+        0x144 => { let r = lsend(s, c, 0x182, wp, lp)?; redraw(s, w); Ok(r) }
+        0x145 => lsend(s, c, 0x18D, wp, lp),
+        0x146 => lsend(s, c, 0x18B, wp, lp),
+        0x147 => lsend(s, c, 0x188, wp, lp),
+        0x148 => lsend(s, c, 0x189, wp, lp),
+        0x149 => lsend(s, c, 0x18A, wp, lp),
+        0x14A => lsend(s, c, 0x181, wp, lp),
+        0x14B => { let r = lsend(s, c, 0x184, wp, lp)?; if edit(c) != 0 { let _ = window::send(s, edit(c), 0x0C, 0, 0)?; } redraw(s, w); Ok(r) }
+        0x14C => lsend(s, c, 0x18F, wp, lp),
+        0x158 => lsend(s, c, 0x1A2, wp, lp),
+        // CB_SELECTSTRING, CB_SETCURSEL: the field follows, without notifications.
+        0x14D => { let r = lsend(s, c, 0x18C, wp, lp)?; update_field(s, w, c)?; Ok(r) }
+        0x14E => {
+            let r = lsend(s, c, 0x186, wp, 0)?;
+            if r == CB_ERR && edit(c) != 0 { let _ = window::send(s, edit(c), 0x0C, 0, 0)?; }
+            update_field(s, w, c)?;
+            Ok(r)
+        }
+        0x14F => { if wp & 0xFFFFFFFF != 0 { open(s, w, c)?; } else { list_close(s, w, false)?; } Ok(1) }
+        0x150 => lsend(s, c, 0x199, wp, lp),
+        0x151 => lsend(s, c, 0x19A, wp, lp),
+        0x152 => {
+            let (ox, oy) = window::client_origin(s, w);
+            let r = window::client_rect(w);
+            window::write_rect(s, lp, Rect::new(ox, oy, ox + r.r, oy + peek(c + C_DROP_H) as i64))?;
+            Ok(1)
+        }
+        // CB_SETITEMHEIGHT: -1 is the field's.
+        0x153 => {
+            if signed32(wp) as i64 == -1 {
+                poke(c + C_FIELD_H, (lp & 0xFFFF) + 6);
+                if kind(w) != CBS_SIMPLE {
+                    poke(c + C_FLAGS, peek(c + C_FLAGS) | F_SIZING);
+                    let _ = window::SetWindowPos(s, h, 0, 0, 0, window::rect_in_parent(w).width() as u64, peek(c + C_FIELD_H), 0x2 | 0x4 | 0x10)?;
+                    poke(c + C_FLAGS, peek(c + C_FLAGS) & !F_SIZING);
+                }
+                place(s, w, c)?;
+                return Ok(0);
+            }
+            lsend(s, c, 0x1A0, wp, lp)
+        }
+        0x154 => { if signed32(wp) as i64 == -1 { return Ok(peek(c + C_FIELD_H) - 6); } lsend(s, c, 0x1A1, wp, lp) }
+        0x155 => { poke(c + C_EXTENDED, if wp & 0xFFFFFFFF != 0 { 1 } else { 0 }); Ok(0) }
+        0x156 => Ok(peek(c + C_EXTENDED)),
+        0x157 => Ok(peek(c + C_DROPPED)),
+        0x159 | 0x15A => Ok(0x0409),
+        0x15B => lsend(s, c, 0x18E, wp, lp),
+        0x15C => lsend(s, c, 0x197, wp, lp),
+        0x15D => lsend(s, c, 0x193, wp, lp),
+        0x15E => lsend(s, c, 0x194, wp, lp),
+        0x15F => Ok(if peek(c + C_DROP_W) as i64 > window::client_rect(w).width() { peek(c + C_DROP_W) } else { window::client_rect(w).width() as u64 }),
+        0x160 => { poke(c + C_DROP_W, wp & 0xFFFFFFFF); Ok(wp & 0xFFFFFFFF) }
+        0x161 => lsend(s, c, 0x1A8, wp, lp),
+        // CB_GETCOMBOBOXINFO: rcItem 4, rcButton 20, stateButton 36, hwndCombo 40, hwndItem 48, hwndList 56.
+        0x164 => {
+            let (field, button) = parts(s, w, c);
+            window::write_rect(s, lp + 4, field)?;
+            window::write_rect(s, lp + 20, button)?;
+            s.w32(lp + 36, if kind(w) == CBS_SIMPLE { 0x8000 } else if peek(c + C_DROPPED) != 0 { 8 } else { 0 })?;
+            s.w64(lp + 40, h)?;
+            s.w64(lp + 48, if edit(c) != 0 { handle(edit(c)) } else { h })?;
+            s.w64(lp + 56, handle(list(c)))?;
+            Ok(1)
+        }
+        0x1701 => { if wp & 0xFFFFFFFF == 0 { return Ok(0); } poke(c + C_MIN_VISIBLE, wp & 0xFFFFFFFF); Ok(1) }
+        0x1702 => Ok(peek(c + C_MIN_VISIBLE)),
+        0x1703 => { if edit(c) == 0 { return Ok(0); } window::send(s, edit(c), 0x1501, wp, lp) }
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}

@@ -19,6 +19,7 @@ _mast_host_main:
     cmp w0, #4096
     adr x0, Lpages
     b.ne Lsay
+    bl _mast_ui_prepare
     add x0, sp, #32
     bl _pthread_attr_init
     add x0, sp, #32
@@ -30,13 +31,9 @@ _mast_host_main:
     mov x3, sp
     bl _pthread_create
     cbnz w0, Lnothread
-    ldr x0, [sp, #24]
-    mov x1, #0
-    bl _pthread_join
-    // The guest's first thread can end before others: the last of them ends the process.
-1:  mov w0, #3600
-    bl _sleep
-    b 1b
+    // The main thread is AppKit's, once the program shows a window; until then it waits. The last of the guest's
+    // threads ends the process.
+    bl _mast_ui_main
 Lnothread:
     adr x0, Lthread
 Lsay:

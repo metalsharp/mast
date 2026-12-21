@@ -1,0 +1,371 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! DefWindowProc: what a window does with a message its procedure leaves, and its non-client area.
+//!
+//! The non-client area is laid out from the client area that WM_NCCALCSIZE gave: borders around, a menu bar at the
+//! top of a top-level window's surface (below the Mac's title bar), scroll bars at the right and the bottom of
+//! the client area, and the square where they meet.
+
+use crate::effects::*;
+use crate::look::{self, color};
+use crate::own::Wide;
+use crate::region::Rect;
+use crate::state::*;
+use crate::window::{self, handle, record, W_STYLE, W_EXSTYLE, W_PARENT, W_W, W_H, W_CL, W_CT, W_CR, W_CB, W_MENU, W_FLAGS,
+                    W_ICON, W_ICON_SMALL, W_UNICODE, WS_CHILD, WS_VSCROLL, WS_HSCROLL, WS_THICKFRAME, WS_BORDER, WS_DLGFRAME,
+                    WS_CAPTION, WS_VISIBLE, WS_EX_CLIENTEDGE, WS_EX_STATICEDGE, WS_EX_DLGMODALFRAME, MENU_HEIGHT, SCROLL_SIZE};
+
+// Hit tests' answers.
+pub const HTERROR: i64 = -2;
+pub const HTTRANSPARENT: i64 = -1;
+pub const HTNOWHERE: i64 = 0;
+pub const HTCLIENT: i64 = 1;
+pub const HTCAPTION: i64 = 2;
+pub const HTSIZE: i64 = 4;
+pub const HTMENU: i64 = 5;
+pub const HTHSCROLL: i64 = 6;
+pub const HTVSCROLL: i64 = 7;
+pub const HTLEFT: i64 = 10;
+pub const HTRIGHT: i64 = 11;
+pub const HTTOP: i64 = 12;
+pub const HTTOPLEFT: i64 = 13;
+pub const HTTOPRIGHT: i64 = 14;
+pub const HTBOTTOM: i64 = 15;
+pub const HTBOTTOMLEFT: i64 = 16;
+pub const HTBOTTOMRIGHT: i64 = 17;
+pub const HTBORDER: i64 = 18;
+
+/// Where the parts of a window's non-client area are, in its window's coordinates.
+#[derive(Clone, Copy)]
+pub struct Frame { pub inner: Rect, pub menu: Rect, pub vscroll: Rect, pub hscroll: Rect, pub corner: Rect, pub client: Rect }
+
+pub fn frame<S: Sys>(s: &S, w: u64) -> Frame {
+    let style = peek(w + W_STYLE);
+    let child = style & WS_CHILD != 0;
+    let (bl, bt, br, bb) = window::insets(s, style & !(WS_VSCROLL | WS_HSCROLL), peek(w + W_EXSTYLE), false, child);
+    let (ww, wh) = (peek(w + W_W) as i64, peek(w + W_H) as i64);
+    let inner = Rect::new(bl, bt, ww - br, wh - bb);
+    let client = Rect::new(peek(w + W_CL) as i64, peek(w + W_CT) as i64, peek(w + W_CR) as i64, peek(w + W_CB) as i64);
+    let none = Rect::new(0, 0, 0, 0);
+    let menu = if !child && peek(w + W_MENU) != 0 { Rect::new(inner.l, inner.t, inner.r, inner.t + MENU_HEIGHT) } else { none };
+    let vscroll = if style & WS_VSCROLL != 0 { Rect::new(client.r, client.t, client.r + SCROLL_SIZE, client.b) } else { none };
+    let hscroll = if style & WS_HSCROLL != 0 { Rect::new(client.l, client.b, client.r, client.b + SCROLL_SIZE) } else { none };
+    let corner = if style & WS_VSCROLL != 0 && style & WS_HSCROLL != 0 { Rect::new(client.r, client.b, client.r + SCROLL_SIZE, client.b + SCROLL_SIZE) } else { none };
+    Frame { inner, menu, vscroll, hscroll, corner, client }
+}
+
+/// WM_NCHITTEST's work, for a point in the window's coordinates.
+pub fn hit<S: Sys>(s: &S, w: u64, x: i64, y: i64) -> i64 {
+    let (ww, wh) = (peek(w + W_W) as i64, peek(w + W_H) as i64);
+    if x < 0 || y < 0 || x >= ww || y >= wh { return HTNOWHERE; }
+    let f = frame(s, w);
+    if f.client.has(x, y) { return HTCLIENT; }
+    if f.vscroll.has(x, y) { return HTVSCROLL; }
+    if f.hscroll.has(x, y) { return HTHSCROLL; }
+    let style = peek(w + W_STYLE);
+    if f.corner.has(x, y) { return if style & WS_THICKFRAME != 0 && style & WS_CHILD == 0 { HTBOTTOMRIGHT } else { HTSIZE }; }
+    if f.menu.has(x, y) { return HTMENU; }
+    if y < window::title_of(s, w) { return HTCAPTION; }
+    if style & WS_THICKFRAME != 0 && style & WS_CHILD != 0 {
+        let (left, right, top, bottom) = (x < f.inner.l, x >= f.inner.r, y < f.inner.t, y >= f.inner.b);
+        if top && left { return HTTOPLEFT; }
+        if top && right { return HTTOPRIGHT; }
+        if bottom && left { return HTBOTTOMLEFT; }
+        if bottom && right { return HTBOTTOMRIGHT; }
+        if left { return HTLEFT; }
+        if right { return HTRIGHT; }
+        if top { return HTTOP; }
+        if bottom { return HTBOTTOM; }
+    }
+    if !f.inner.has(x, y) { return HTBORDER; }
+    HTNOWHERE
+}
+
+/// WM_NCPAINT's work: borders, the menu bar, the scroll bars and their corner.
+pub fn paint_frame<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    if peek(w + W_STYLE) & WS_VISIBLE == 0 { return Ok(()); }
+    let f = frame(s, w);
+    let dc = crate::gdi::get_dc(s, w, true, false);
+    // The client area isn't the frame's to draw on.
+    let _ = crate::gdi::ExcludeClipRect(s, dc, f.client.l as u64, f.client.t as u64, f.client.r as u64, f.client.b as u64);
+    let style = peek(w + W_STYLE);
+    let ex = peek(w + W_EXSTYLE);
+    let whole = Rect::new(0, window::title_of(s, w), peek(w + W_W) as i64, peek(w + W_H) as i64);
+    if style & WS_CHILD != 0 {
+        let mut r = Rect::new(0, 0, whole.r, whole.b);
+        if style & WS_THICKFRAME != 0 {
+            r = look::edge(s, dc, r, 5, 15);
+            look::frame(s, dc, r, color(s, look::COLOR_BTNFACE));
+            look::frame(s, dc, Rect::new(r.l + 1, r.t + 1, r.r - 1, r.b - 1), color(s, look::COLOR_BTNFACE));
+            r = Rect::new(r.l + 2, r.t + 2, r.r - 2, r.b - 2);
+        } else if style & WS_DLGFRAME != 0 || ex & WS_EX_DLGMODALFRAME != 0 {
+            r = look::edge(s, dc, r, 5, 15);
+            look::frame(s, dc, r, color(s, look::COLOR_BTNFACE));
+            r = Rect::new(r.l + 1, r.t + 1, r.r - 1, r.b - 1);
+        } else if style & WS_BORDER != 0 {
+            look::frame(s, dc, r, color(s, look::COLOR_WINDOWFRAME));
+            r = Rect::new(r.l + 1, r.t + 1, r.r - 1, r.b - 1);
+        }
+        if ex & WS_EX_STATICEDGE != 0 { r = look::edge(s, dc, r, 2, 15); }
+        if ex & WS_EX_CLIENTEDGE != 0 {
+            // A client edge: a soft grey line, then a lighter one, as a Mac field's.
+            look::frame(s, dc, r, 0xA9A9A9);
+            look::frame(s, dc, Rect::new(r.l + 1, r.t + 1, r.r - 1, r.b - 1), 0xF4F4F4);
+        }
+    } else if style & WS_CAPTION != WS_CAPTION && (style & (WS_BORDER | WS_DLGFRAME | WS_THICKFRAME) != 0 || ex & WS_EX_DLGMODALFRAME != 0) {
+        look::frame(s, dc, Rect::new(0, 0, whole.r, whole.b), color(s, look::COLOR_WINDOWFRAME));
+    }
+    if f.menu.width() > 0 { crate::menu::draw_bar(s, w, dc, f.menu); }
+    if f.vscroll.width() > 0 { crate::scroll::draw_window_bar(s, w, dc, f.vscroll, true); }
+    if f.hscroll.width() > 0 { crate::scroll::draw_window_bar(s, w, dc, f.hscroll, false); }
+    if f.corner.width() > 0 { look::fill(s, dc, f.corner, color(s, look::COLOR_BTNFACE)); }
+    crate::gdi::release(s, dc);
+    Ok(())
+}
+
+fn signed16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+fn point_in_window<S: Sys>(s: &S, w: u64, lp: u64) -> (i64, i64) {
+    let (ox, oy) = window::window_origin(s, w);
+    (signed16(lp) - ox, signed16(lp >> 16) - oy)
+}
+fn parent_of<S: Sys>(s: &S, w: u64) -> u64 {
+    if peek(w + W_STYLE) & WS_CHILD == 0 { return 0; }
+    let p = peek(w + W_PARENT);
+    if p == window::desktop(s) { 0 } else { p }
+}
+/// The text a program gives in a message: wide, or narrow for the A procedures, or a resource's ordinal.
+fn text_param<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if narrow { crate::k_base::narrow_in(s, at) } else {
+        if s.r16(at)? == 0xFFFF { return Ok(Wide { at: 0, count: 0 }); }
+        s.wide(at)
+    }
+}
+
+pub fn DefWindowProcW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { def(s, h, message & 0xFFFFFFFF, wp, lp, false) }
+pub fn DefWindowProcA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { def(s, h, message & 0xFFFFFFFF, wp, lp, true) }
+pub fn def<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, narrow: bool) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    match message {
+        // WM_NCCREATE: the window's text from CREATESTRUCT's lpszName.
+        0x81 => {
+            if lp != 0 {
+                let name = s.r64(lp + 56)?;
+                let t = text_param(s, name, narrow)?;
+                if t.count != 0 { window::set_text(s, w, t); }
+            }
+            crate::scroll::init(s, w);
+            Ok(1)
+        }
+        // WM_NCCALCSIZE: the window's rectangle less its frame's.
+        0x83 => {
+            let style = peek(w + W_STYLE);
+            let child = style & WS_CHILD != 0;
+            let (l, t, r, b) = window::insets(s, style, peek(w + W_EXSTYLE), !child && peek(w + W_MENU) != 0, child);
+            let at = lp;
+            let x = window::read_rect(s, at)?;
+            let c = Rect::new(x.l + l, x.t + t, if x.r - r < x.l + l { x.l + l } else { x.r - r }, if x.b - b < x.t + t { x.t + t } else { x.b - b });
+            window::write_rect(s, at, c)?;
+            Ok(0)
+        }
+        0x84 => {
+            let (x, y) = point_in_window(s, w, lp);
+            Ok(hit(s, w, x, y) as u64)
+        }
+        0x85 => { paint_frame(s, w)?; Ok(0) }
+        // WM_NCACTIVATE: allowed; the frame is the Mac's.
+        0x86 => Ok(1),
+        // WM_NCLBUTTONDOWN and its double click.
+        0xA1 | 0xA3 => {
+            let (x, y) = point_in_window(s, w, lp);
+            match signed32(wp) as i64 {
+                HTMENU => { crate::menu::track_bar(s, w, x, y)?; }
+                HTVSCROLL => { crate::scroll::track_window(s, w, true, x, y)?; }
+                HTHSCROLL => { crate::scroll::track_window(s, w, false, x, y)?; }
+                _ => {}
+            }
+            Ok(0)
+        }
+        // WM_NCRBUTTONUP: the context menu.
+        0xA5 => { let _ = window::send(s, w, 0x7B, h, lp)?; Ok(0) }
+        0x0F => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let _ = crate::paint::BeginPaint(s, h, ps)?;
+            let _ = crate::paint::EndPaint(s, h, ps)?;
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        // WM_ERASEBKGND: the class's brush over the client area.
+        0x14 => {
+            let c = window::class_of_window(w);
+            let b = if c != 0 { look::brush_of(s, peek(c + window::C_BRUSH)) } else { 0 };
+            if b == 0 { return Ok(0); }
+            let r = window::client_rect(w);
+            let _ = crate::gdi::fill_rect(s, wp, r, b);
+            Ok(1)
+        }
+        // WM_SETTEXT, WM_GETTEXT, WM_GETTEXTLENGTH.
+        0x0C => {
+            let t = text_param(s, lp, narrow)?;
+            window::set_text(s, w, t);
+            Ok(1)
+        }
+        0x0D => window::give_text(s, lp, wp, window::window_text(w), narrow),
+        0x0E => {
+            let t = window::window_text(w);
+            if narrow { let (_, n, _) = crate::text::narrow(s, crate::text::ANSI, t, 63); Ok(n) } else { Ok(t.count) }
+        }
+        // WM_CLOSE.
+        0x10 => { let _ = window::DestroyWindow(s, h)?; Ok(0) }
+        // WM_QUERYENDSESSION, WM_QUERYOPEN.
+        0x11 | 0x13 => Ok(1),
+        // WM_SETREDRAW: off takes the window's WS_VISIBLE away without hiding it, as Windows does.
+        0x0B => {
+            let style = peek(w + W_STYLE);
+            if wp & 0xFFFFFFFF == 0 { poke(w + W_STYLE, style & !WS_VISIBLE); } else if style & WS_VISIBLE == 0 && peek(w + W_FLAGS) & window::F_SHOWN != 0 || style & WS_CHILD != 0 {
+                poke(w + W_STYLE, style | WS_VISIBLE);
+            }
+            window::gen_bump(s);
+            Ok(0)
+        }
+        // WM_SETCURSOR: the parent's say first, then the class's cursor in the client area.
+        0x20 => {
+            let p = parent_of(s, w);
+            if p != 0 && window::send(s, p, 0x20, wp, lp)? != 0 { return Ok(1); }
+            let ht = signed16(lp);
+            let cursor = match ht {
+                HTCLIENT => { let c = window::class_of_window(w); if c == 0 { 0 } else { peek(c + window::C_CURSOR) } }
+                HTLEFT | HTRIGHT => 32644,
+                HTTOP | HTBOTTOM => 32645,
+                HTTOPLEFT | HTBOTTOMRIGHT => 32642,
+                HTTOPRIGHT | HTBOTTOMLEFT => 32643,
+                HTERROR => { if (lp >> 16) & 0xFFFF == 0x201 { let _ = look::MessageBeep(s, 0); } 0 }
+                _ => 32512,
+            };
+            if cursor != 0 { let _ = crate::icons::SetCursor(s, cursor)?; return Ok(1); }
+            Ok(0)
+        }
+        // WM_MOUSEACTIVATE: the parent's say, else MA_ACTIVATE.
+        0x21 => {
+            let p = parent_of(s, w);
+            if p != 0 { let r = window::send(s, p, 0x21, wp, lp)?; if r != 0 { return Ok(r); } }
+            Ok(1)
+        }
+        // WM_ACTIVATE: the window takes the focus when it becomes active and isn't minimized.
+        0x06 => {
+            if wp & 0xFFFF != 0 && (wp >> 16) & 0xFFFF == 0 && peek(w + W_STYLE) & WS_CHILD == 0 {
+                let fo = s.p(FOCUS);
+                if fo == 0 || window::top_of(s, fo) != w { let _ = window::set_focus(s, w)?; }
+            }
+            Ok(0)
+        }
+        // WM_WINDOWPOSCHANGED: WM_MOVE and WM_SIZE.
+        0x47 => {
+            let flags = s.r32(lp + 32)?;
+            if flags & 0x2 == 0 && flags & 0x800 == 0 {
+                let (x, y) = if peek(w + W_STYLE) & WS_CHILD != 0 { let r = window::rect_in_parent(w); (r.l + peek(w + W_CL) as i64, r.t + peek(w + W_CT) as i64) } else { window::client_origin(s, w) };
+                let _ = window::send(s, w, 0x03, 0, window::pack(x, y))?;
+            }
+            if flags & 0x1 == 0 && flags & 0x1000 == 0 {
+                let style = peek(w + W_STYLE);
+                let kind = if style & window::WS_MINIMIZE != 0 { 1 } else if style & window::WS_MAXIMIZE != 0 { 2 } else { 0 };
+                let _ = window::send(s, w, 0x05, kind, window::client_size_lparam(w))?;
+            }
+            Ok(0)
+        }
+        // WM_SYSCOMMAND.
+        0x112 => {
+            match wp & 0xFFF0 {
+                0xF060 => { let _ = window::send(s, w, 0x10, 0, 0)?; }
+                0xF020 => { let _ = window::ShowWindow(s, h, 6)?; }
+                0xF030 => { let _ = window::ShowWindow(s, h, 3)?; }
+                0xF120 => { let _ = window::ShowWindow(s, h, 9)?; }
+                0xF100 => { crate::menu::key_menu(s, w, lp & 0xFFFF)?; }
+                0xF090 => { let (x, y) = point_in_window(s, w, lp); crate::menu::track_bar(s, w, x, y)?; }
+                _ => {}
+            }
+            Ok(0)
+        }
+        // WM_SYSKEYDOWN: Alt+F4 closes, F10 goes to the menu.
+        0x104 => {
+            let top = window::top_of(s, w);
+            if wp & 0xFFFF == 0x73 && lp & (1 << 29) != 0 { let _ = window::PostMessageW(s, handle(top), 0x112, 0xF060, 0)?; }
+            else if wp & 0xFFFF == 0x79 { poke(window::screen(s) + window::S_ALT_ALONE, 0); let _ = window::send(s, top, 0x112, 0xF100, 0)?; }
+            else if wp & 0xFFFF == 0x12 { poke(window::screen(s) + window::S_ALT_ALONE, if lp & (1 << 30) == 0 { 1 } else { peek(window::screen(s) + window::S_ALT_ALONE) }); }
+            else { poke(window::screen(s) + window::S_ALT_ALONE, 0); }
+            Ok(0)
+        }
+        // WM_SYSKEYUP: Alt pressed and let go alone goes to the menu.
+        0x105 => {
+            if wp & 0xFFFF == 0x12 && peek(window::screen(s) + window::S_ALT_ALONE) != 0 {
+                poke(window::screen(s) + window::S_ALT_ALONE, 0);
+                let top = window::top_of(s, w);
+                if peek(top + W_MENU) != 0 { let _ = window::send(s, top, 0x112, 0xF100, 0)?; }
+            }
+            Ok(0)
+        }
+        // WM_KEYDOWN: any key ends Alt's being alone.
+        0x100 => { poke(window::screen(s) + window::S_ALT_ALONE, 0); Ok(0) }
+        // WM_SYSCHAR: Alt and a letter: the menu's mnemonic.
+        0x106 => {
+            let top = window::top_of(s, w);
+            if wp & 0xFFFF != 32 && peek(top + W_MENU) != 0 { let _ = window::send(s, top, 0x112, 0xF100, wp & 0xFFFF)?; }
+            Ok(0)
+        }
+        // WM_CTLCOLOR*: the theme's colours.
+        0x132 | 0x133 | 0x134 | 0x135 | 0x136 | 0x137 | 0x138 => {
+            let field = message == 0x133 || message == 0x134;
+            let back = if field { look::COLOR_WINDOW } else if message == 0x137 { look::COLOR_SCROLLBAR } else { look::COLOR_BTNFACE };
+            let _ = crate::gdi::SetTextColor(s, wp, color(s, look::COLOR_WINDOWTEXT))?;
+            let _ = crate::gdi::SetBkColor(s, wp, color(s, back))?;
+            Ok(look::brush(s, back))
+        }
+        // WM_GETICON: ICON_SMALL 0, ICON_BIG 1, ICON_SMALL2 2.
+        0x7F => {
+            let i = if wp == 1 { peek(w + W_ICON) } else { let v = peek(w + W_ICON_SMALL); if v == 0 && wp == 2 { peek(w + W_ICON) } else { v } };
+            Ok(i)
+        }
+        0x80 => {
+            let field = if wp == 1 { W_ICON } else { W_ICON_SMALL };
+            let old = peek(w + field);
+            poke(w + field, lp);
+            Ok(old)
+        }
+        // WM_CANCELMODE.
+        0x1F => { if s.p(CAPTURE) == w { let _ = window::ReleaseCapture(s)?; } crate::menu::end_menus(s); Ok(0) }
+        // The parent's, for children: WM_CONTEXTMENU, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_APPCOMMAND, WM_HELP.
+        0x7B | 0x20A | 0x20E | 0x319 | 0x53 => {
+            let p = parent_of(s, w);
+            if p != 0 { return window::send(s, p, message, if message == 0x7B { wp } else { wp }, lp); }
+            Ok(0)
+        }
+        // WM_VKEYTOITEM, WM_CHARTOITEM.
+        0x2E | 0x2F => Ok(0xFFFFFFFFFFFFFFFF),
+        // WM_NOTIFYFORMAT: NF_QUERY 3.
+        0x55 => Ok(if lp == 3 { if peek(w + W_UNICODE) != 0 { 2 } else { 1 } } else { 0 }),
+        // WM_IME_CHAR: its character as WM_CHAR.
+        0x286 => { let _ = window::PostMessageW(s, h, 0x102, wp, lp)?; Ok(0) }
+        // WM_SYNCPAINT.
+        0x88 => { let _ = crate::paint::RedrawWindow(s, h, 0, 0, 0x4 | 0x200 | 0x400 | 0x80)?; Ok(0) }
+        // WM_POWERBROADCAST, WM_DEVICECHANGE.
+        0x218 | 0x219 => Ok(1),
+        // WM_QUERYUISTATE: nothing hidden.
+        0x129 => Ok(0),
+        // WM_PRINT: the frame and the client area.
+        0x317 => {
+            if lp & 0x2 != 0 { paint_frame(s, w)?; }
+            if lp & 0x4 != 0 { let _ = window::send(s, w, 0x318, wp, lp)?; }
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// The client area's background for a dialog-like window of the theme: what WM_CTLCOLORDLG's brush fills.
+pub fn erase_with<S: Sys>(s: &S, w: u64, dc: u64, b: u64) {
+    let r = window::client_rect(w);
+    let _ = crate::gdi::fill_rect(s, dc, r, b);
+}

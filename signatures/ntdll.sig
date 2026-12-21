@@ -157,9 +157,14 @@ LdrGetProcedureAddress      status(ptr,ptr,u32,ptr) implemented -
 LdrUnloadDll                status(ptr) implemented -
 DbgBreakPoint               guest implemented wdm
 MastCallbackReturn          guest implemented -
+MastConsolidateReturn       guest implemented -
 __C_specific_handler        u32(ptr,ptr,ptr,ptr) implemented winnt
 # The page probe that compilers call. It keeps every register, so it is guest code of its own, in `guest.s`.
 __chkstk                    guest implemented https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog
+
+module cxx -
+# Runs a C++ catch block for __CxxFrameHandler3, as the callback of an unwinding that consolidates frames.
+MastCallCatch               u64(ptr) implemented -
 
 alias Zw Nt
 

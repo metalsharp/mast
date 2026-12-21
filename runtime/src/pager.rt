@@ -1,0 +1,242 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The pager, SysPager: a window that holds one child (usually a toolbar) wider or taller than itself and scrolls it
+//! with arrow buttons at its ends. The child's size comes from the parent (PGN_CALCSIZE); scrolling tells the parent
+//! (PGN_SCROLL), which may change the step. PGS_AUTOSCROLL scrolls while the mouse rests on a button.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const P_CHILD: u64 = 0;
+const P_POS: u64 = 8;
+const P_EXTENT: u64 = 16;
+const P_BORDER: u64 = 24;
+const P_BUTTON: u64 = 32;
+const P_BK: u64 = 40;
+const P_PRESSED: u64 = 48;
+const P_HOT: u64 = 56;
+const P_FORWARD: u64 = 64;
+const P_INIT: u64 = 72;
+const P_TIMER: u64 = 80;
+const P_SIZE: u64 = 88;
+
+const PGS_HORZ: u64 = 1;
+const PGS_AUTOSCROLL: u64 = 2;
+const PGN_SCROLL: u64 = 0xFFFFFC7B;
+const PGN_CALCSIZE: u64 = 0xFFFFFC7A;
+const TIMER: u64 = 0x7067;
+// PGB_TOPORLEFT 0, BOTTOMORRIGHT 1; PGF_INVISIBLE 0, NORMAL 1, GRAYED 2, DEPRESSED 4, HOT 8.
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn make(w: u64) -> u64 {
+    let p = common::state(w, P_SIZE);
+    if peek(p + P_INIT) == 0 {
+        poke(p + P_INIT, 1);
+        poke(p + P_BUTTON, 12);
+        poke(p + P_BK, 0xFFFFFFFF);
+        poke(p + P_PRESSED, NONE);
+        poke(p + P_HOT, NONE);
+    }
+    p
+}
+fn horizontal(w: u64) -> bool { peek(w + W_STYLE) & PGS_HORZ != 0 }
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let p = peek(w + window::W_STATE);
+    if p == 0 { return; }
+    if peek(p + P_TIMER) != 0 { let _ = crate::timers::KillTimer(s, handle(w), TIMER); }
+    crate::own::give_back(p);
+    poke(w + window::W_STATE, 0);
+}
+
+/// The room the child shows in, between the buttons and the border.
+fn view(w: u64, p: u64) -> Rect {
+    let c = window::client_rect(w);
+    let b = peek(p + P_BORDER) as i64;
+    let k = peek(p + P_BUTTON) as i64;
+    if horizontal(w) { Rect::new(c.l + b + k, c.t + b, c.r - b - k, c.b - b) } else { Rect::new(c.l + b, c.t + b + k, c.r - b, c.b - b - k) }
+}
+fn length(w: u64, r: Rect) -> i64 { if horizontal(w) { r.width() } else { r.height() } }
+/// How far it may scroll: the child's extent less what shows.
+fn most(w: u64, p: u64) -> i64 {
+    let v = length(w, view(w, p));
+    let m = peek(p + P_EXTENT) as i64 - v;
+    if m < 0 { 0 } else { m }
+}
+fn button_rect(w: u64, p: u64, which: u64) -> Rect {
+    let c = window::client_rect(w);
+    let k = peek(p + P_BUTTON) as i64;
+    if horizontal(w) { if which == 0 { Rect::new(c.l, c.t, c.l + k, c.b) } else { Rect::new(c.r - k, c.t, c.r, c.b) } }
+    else if which == 0 { Rect::new(c.l, c.t, c.r, c.t + k) } else { Rect::new(c.l, c.b - k, c.r, c.b) }
+}
+/// A button's state: invisible when it can't scroll that way.
+fn button_state(w: u64, p: u64, which: u64) -> u64 {
+    let pos = peek(p + P_POS) as i64;
+    let can = if which == 0 { pos > 0 } else { pos < most(w, p) };
+    if !can { return 0; }
+    if peek(p + P_PRESSED) == which { return 4; }
+    if peek(p + P_HOT) == which { return 8; }
+    1
+}
+
+/// PGN_CALCSIZE: the child's width or height, from the parent; then the child placed at the scrolled position.
+fn recalc<S: Sys>(s: &S, w: u64, p: u64) {
+    let c = window::client_rect(w);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, PGN_CALCSIZE, 40);
+    poke32(nm + 24, if horizontal(w) { 1 } else { 2 });
+    poke32(nm + 28, (c.width() as u64) & 0xFFFFFFFF);
+    poke32(nm + 32, (c.height() as u64) & 0xFFFFFFFF);
+    let _ = common::send_notify(s, w, 0, nm);
+    let extent = signed32(peek32(nm + if horizontal(w) { 28 } else { 32 })) as i64;
+    window::room_back(s, mark);
+    poke(p + P_EXTENT, if extent < 0 { 0 } else { extent as u64 });
+    place(s, w, p);
+}
+fn place<S: Sys>(s: &S, w: u64, p: u64) {
+    let m = most(w, p);
+    if peek(p + P_POS) as i64 > m { poke(p + P_POS, m as u64); }
+    // With nothing to scroll, the buttons take no room.
+    let child = peek(p + P_CHILD);
+    if record(s, child) == 0 { redraw(s, w); return; }
+    let pos = peek(p + P_POS) as i64;
+    let none = m == 0;
+    let v = if none { let c = window::client_rect(w); let b = peek(p + P_BORDER) as i64; Rect::new(c.l + b, c.t + b, c.r - b, c.b - b) } else { view(w, p) };
+    let extent = peek(p + P_EXTENT) as i64;
+    let (x, y, cx, cy) = if horizontal(w) { (v.l - pos, v.t, if extent > v.width() { extent } else { v.width() }, v.height()) } else { (v.l, v.t - pos, v.width(), if extent > v.height() { extent } else { v.height() }) };
+    let _ = window::SetWindowPos(s, child, 0, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, (cx as u64) & 0xFFFFFFFF, (cy as u64) & 0xFFFFFFFF, window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+    redraw(s, w);
+}
+/// One step: PGN_SCROLL lets the parent change it. PGF_SCROLLUP 1, DOWN 2, LEFT 4, RIGHT 8.
+fn scroll<S: Sys>(s: &S, w: u64, p: u64, which: u64) {
+    let v = view(w, p);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, PGN_SCROLL, 64);
+    poke16(nm + 24, 0);
+    let c = window::client_rect(w);
+    // rcParent at 26, unaligned: four ints.
+    poke32(nm + 26, (c.l as u64) & 0xFFFFFFFF); poke32(nm + 30, (c.t as u64) & 0xFFFFFFFF); poke32(nm + 34, (c.r as u64) & 0xFFFFFFFF); poke32(nm + 38, (c.b as u64) & 0xFFFFFFFF);
+    let dir = if horizontal(w) { if which == 0 { 4 } else { 8 } } else if which == 0 { 1 } else { 2 };
+    poke32(nm + 42, dir);
+    let pos = peek(p + P_POS);
+    poke32(nm + 46, if horizontal(w) { pos } else { 0 });
+    poke32(nm + 50, if horizontal(w) { 0 } else { pos });
+    let step = length(w, v);
+    poke32(nm + 54, (if step < 1 { 1 } else { step }) as u64);
+    let _ = common::send_notify(s, w, 0, nm);
+    let mut d = signed32(peek32(nm + 54)) as i64;
+    window::room_back(s, mark);
+    if d <= 0 { d = 1; }
+    let mut np = pos as i64 + if which == 0 { -d } else { d };
+    let m = most(w, p);
+    if np < 0 { np = 0; }
+    if np > m { np = m; }
+    poke(p + P_POS, np as u64);
+    place(s, w, p);
+}
+fn paint<S: Sys>(s: &S, w: u64, p: u64, dc: u64) {
+    let c = window::client_rect(w);
+    let bk = if peek(p + P_BK) == 0xFFFFFFFF { common::FACE } else { peek(p + P_BK) };
+    look::fill(s, dc, c, bk);
+    let mut which = 0u64;
+    while which < 2 {
+        let state = button_state(w, p, which);
+        if state != 0 {
+            let r = button_rect(w, p, which);
+            if state & 4 != 0 { look::fill(s, dc, r, 0xD6D6D6); } else if state & 8 != 0 { look::fill(s, dc, r, common::HOT); }
+            let way = if horizontal(w) { if which == 0 { 2 } else { 3 } } else if which == 0 { 0 } else { 1 };
+            let mid = Rect::new(r.l + r.width() / 2 - 4, r.t + r.height() / 2 - 4, r.l + r.width() / 2 + 4, r.t + r.height() / 2 + 4);
+            look::arrow(s, dc, mid, way, common::TEXT);
+        }
+        which += 1;
+    }
+}
+fn hit(w: u64, p: u64, x: i64, y: i64) -> u64 {
+    let mut which = 0u64;
+    while which < 2 { if button_state(w, p, which) != 0 && button_rect(w, p, which).has(x, y) { return which; } which += 1; }
+    NONE
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let p = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, p, dc); end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x05 => { recalc(s, w, p); Ok(0) }
+        // The child's messages to its parent go on to the pager's.
+        0x111 | 0x4E | 0x2B | 0x2C => { let q = common::notify_parent(s, w); if q == 0 { return Ok(0); } window::send(s, q, m, wp, lp) }
+        0x201 | 0x203 => {
+            let i = hit(w, p, common::x_of(lp), common::y_of(lp));
+            if i == NONE { return Ok(0); }
+            poke(p + P_PRESSED, i);
+            let _ = window::SetCapture(s, hw)?;
+            scroll(s, w, p, i);
+            poke(p + P_TIMER, 1);
+            let _ = crate::timers::SetTimer(s, hw, TIMER, 300, 0);
+            Ok(0)
+        }
+        0x202 => {
+            if peek(p + P_PRESSED) != NONE { poke(p + P_PRESSED, NONE); let _ = window::ReleaseCapture(s)?; }
+            if peek(p + P_TIMER) != 0 && peek(w + W_STYLE) & PGS_AUTOSCROLL == 0 { poke(p + P_TIMER, 0); let _ = crate::timers::KillTimer(s, hw, TIMER); }
+            redraw(s, w);
+            Ok(0)
+        }
+        0x200 => {
+            let i = hit(w, p, common::x_of(lp), common::y_of(lp));
+            if i != peek(p + P_HOT) {
+                poke(p + P_HOT, i);
+                redraw(s, w);
+                let mark = window::room_mark(s);
+                let tme = window::room(s, 24);
+                poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, hw); poke32(tme + 16, 0);
+                let _ = window::TrackMouseEvent(s, tme);
+                window::room_back(s, mark);
+                if i != NONE && peek(w + W_STYLE) & PGS_AUTOSCROLL != 0 && peek(p + P_TIMER) == 0 { poke(p + P_TIMER, 1); let _ = crate::timers::SetTimer(s, hw, TIMER, 100, 0); }
+            }
+            Ok(0)
+        }
+        0x2A3 => {
+            poke(p + P_HOT, NONE);
+            if peek(p + P_PRESSED) == NONE && peek(p + P_TIMER) != 0 { poke(p + P_TIMER, 0); let _ = crate::timers::KillTimer(s, hw, TIMER); }
+            redraw(s, w);
+            Ok(0)
+        }
+        0x113 => {
+            if wp != TIMER { return Ok(0); }
+            let which = if peek(p + P_PRESSED) != NONE { peek(p + P_PRESSED) } else { peek(p + P_HOT) };
+            if which == NONE || button_state(w, p, which) == 0 { poke(p + P_TIMER, 0); let _ = crate::timers::KillTimer(s, hw, TIMER); return Ok(0); }
+            let _ = crate::timers::SetTimer(s, hw, TIMER, 50, 0);
+            scroll(s, w, p, which);
+            Ok(0)
+        }
+        // PGM_ messages.
+        0x1401 => {
+            poke(p + P_CHILD, lp);
+            if record(s, lp) != 0 && window::GetParent(s, lp)? != hw { let _ = window::SetParent(s, lp, hw)?; }
+            poke(p + P_POS, 0);
+            recalc(s, w, p);
+            Ok(0)
+        }
+        0x1402 => { recalc(s, w, p); Ok(0) }
+        0x1403 => { poke(p + P_FORWARD, wp & 1); Ok(0) }
+        0x1404 => { let old = peek(p + P_BK); poke(p + P_BK, lp & 0xFFFFFFFF); redraw(s, w); Ok(old & 0xFFFFFFFF) }
+        0x1405 => Ok(peek(p + P_BK) & 0xFFFFFFFF),
+        0x1406 => { let old = peek(p + P_BORDER); poke(p + P_BORDER, lp & 0xFFFF); recalc(s, w, p); Ok(old) }
+        0x1407 => Ok(peek(p + P_BORDER)),
+        0x1408 => { poke(p + P_POS, lp & 0xFFFFFFFF); place(s, w, p); Ok(0) }
+        0x1409 => Ok(peek(p + P_POS)),
+        0x140A => { let old = peek(p + P_BUTTON); poke(p + P_BUTTON, if lp & 0xFFFF < 4 { 4 } else { lp & 0xFFFF }); recalc(s, w, p); Ok(old) }
+        0x140B => Ok(peek(p + P_BUTTON)),
+        0x140C => Ok(button_state(w, p, lp & 1)),
+        0x140D => Ok(0),
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

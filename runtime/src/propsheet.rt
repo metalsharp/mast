@@ -1,0 +1,936 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Property sheets and wizards: PropertySheet, CreatePropertySheetPage, DestroyPropertySheetPage. The sheet is a
+//! dialog of Mast's own whose procedure is MastPropSheetProc. It holds a tab control (a wizard has none) over the
+//! pages, which are the program's dialogs made children of it, and the buttons under them. Pages are made when
+//! first shown, unless they ask for PSP_PREMATURE. They hear of what happens through WM_NOTIFY with PSHNOTIFY,
+//! and answer through DWLP_MSGRESULT.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep, Wide};
+use crate::region::Rect;
+use crate::window::{self, handle, record};
+
+// A page, in the runtime's memory: what HPROPSHEETPAGE points at.
+const G_MAGIC: u64 = 0;
+const G_PSP: u64 = 8;
+const G_SIZE_PSP: u64 = 16;
+const G_HWND: u64 = 24;
+const G_TEMPLATE: u64 = 32;
+const G_CX: u64 = 40;
+const G_CY: u64 = 48;
+const G_ANSI: u64 = 56;
+const G_SIZE: u64 = 64;
+const MAGIC: u64 = 0x4547415054534D; // "MSTPAGE"
+
+// The sheet.
+const P_HWND: u64 = 0;
+const P_FLAGS: u64 = 8;
+const P_PAGES: u64 = 16;
+const P_COUNT: u64 = 24;
+const P_CURRENT: u64 = 32;
+const P_TAB: u64 = 40;
+const P_RESULT: u64 = 48;
+const P_APPLIED: u64 = 56;
+const P_CHANGED: u64 = 64;
+const P_WIZARD: u64 = 72;
+const P_ANSI: u64 = 80;
+const P_START: u64 = 88;
+const P_CALLBACK: u64 = 96;
+const P_CAPTION: u64 = 104;
+const P_PAGE_W: u64 = 112;
+const P_PAGE_H: u64 = 120;
+const P_HEADER: u64 = 128;
+const P_MODELESS: u64 = 136;
+const P_CLOSED: u64 = 144;
+const P_RESTART: u64 = 152;
+const P_BUTTONS: u64 = 160;
+const P_INSTANCE: u64 = 168;
+const P_TEMPLATE: u64 = 176;
+const P_FINISH_SHOWN: u64 = 184;
+const P_SIZE: u64 = 192;
+const MAX_PAGES: u64 = 64;
+
+const PSH_PROPTITLE: u64 = 1;
+const PSH_PROPSHEETPAGE: u64 = 8;
+const PSH_WIZARDHASFINISH: u64 = 0x10;
+const PSH_WIZARD: u64 = 0x20;
+const PSH_USEPSTARTPAGE: u64 = 0x40;
+const PSH_NOAPPLYNOW: u64 = 0x80;
+const PSH_USECALLBACK: u64 = 0x100;
+const PSH_HASHELP: u64 = 0x200;
+const PSH_MODELESS: u64 = 0x400;
+const PSH_AEROWIZARD: u64 = 0x4000;
+const PSH_HEADER: u64 = 0x80000;
+const PSH_WIZARD97: u64 = 0x1000000;
+const PSP_DLGINDIRECT: u64 = 1;
+const PSP_USETITLE: u64 = 8;
+const PSP_USEREFPARENT: u64 = 0x40;
+const PSP_USECALLBACK: u64 = 0x80;
+const PSP_PREMATURE: u64 = 0x400;
+const PSP_HIDEHEADER: u64 = 0x800;
+const PSP_USEHEADERTITLE: u64 = 0x1000;
+const PSP_USEHEADERSUBTITLE: u64 = 0x2000;
+
+const PSN_SETACTIVE: u64 = 0xFFFFFF38;
+const PSN_KILLACTIVE: u64 = 0xFFFFFF37;
+const PSN_APPLY: u64 = 0xFFFFFF36;
+const PSN_RESET: u64 = 0xFFFFFF35;
+const PSN_HELP: u64 = 0xFFFFFF33;
+const PSN_WIZBACK: u64 = 0xFFFFFF32;
+const PSN_WIZNEXT: u64 = 0xFFFFFF31;
+const PSN_WIZFINISH: u64 = 0xFFFFFF30;
+const PSN_QUERYCANCEL: u64 = 0xFFFFFF2F;
+const PSN_QUERYINITIALFOCUS: u64 = 0xFFFFFF2B;
+const TCN_SELCHANGE: u64 = 0xFFFFFDD9;
+const TCN_SELCHANGING: u64 = 0xFFFFFDD8;
+
+const ID_TAB: u64 = 0x3020;
+const ID_APPLY: u64 = 0x3021;
+const ID_BACK: u64 = 0x3023;
+const ID_NEXT: u64 = 0x3024;
+const ID_FINISH: u64 = 0x3025;
+const ID_LINE: u64 = 0x3026;
+const IDOK: u64 = 1;
+const IDCANCEL: u64 = 2;
+const IDHELP: u64 = 9;
+const DWLP_MSGRESULT: u64 = 0;
+const DWLP_USER: u64 = 16;
+const HEADER_HEIGHT: i64 = 58;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn guest_alloc<S: Sys>(s: &S, n: u64) -> u64 {
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    crate::rtl::RtlAllocateHeap(s, heap, 8, n).unwrap_or(0)
+}
+fn guest_free<S: Sys>(s: &S, at: u64) {
+    if at == 0 { return; }
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, at);
+}
+fn page(p: u64, i: u64) -> u64 { peek(peek(p + P_PAGES) + 8 * i) }
+fn count(p: u64) -> u64 { peek(p + P_COUNT) }
+fn flags(p: u64) -> u64 { peek(p + P_FLAGS) }
+fn wizard(p: u64) -> bool { peek(p + P_WIZARD) != 0 }
+fn psp_flags<S: Sys>(s: &S, g: u64) -> u64 { s.r32(peek(g + G_PSP) + 4).unwrap_or(0) }
+fn psp_field<S: Sys>(s: &S, g: u64, at: u64) -> u64 { if at + 8 <= peek(g + G_SIZE_PSP) { s.r64(peek(g + G_PSP) + at).unwrap_or(0) } else { 0 } }
+/// A string of the program's, which may be a resource's number.
+fn text_of<S: Sys>(s: &S, at: u64, instance: u64, ansi: bool) -> Wide {
+    if at == 0 { return Wide { at: 0, count: 0 }; }
+    if at < 0x10000 {
+        let room = crate::own::scratch(s, 2 * 256);
+        let mark = window::room_mark(s);
+        let to = window::room(s, 2 * 256);
+        let n = crate::icons::LoadStringW(s, instance, at, to, 256).unwrap_or(0);
+        if n > 0 { if let Ok(p) = s.span(to, 2 * n, READ) { copy(room, p, 2 * n); } }
+        window::room_back(s, mark);
+        return Wide { at: room, count: n };
+    }
+    let t = if ansi { crate::k_base::narrow_in(s, at) } else { s.wide(at) };
+    match t { Ok(w) => w, Err(_) => Wide { at: 0, count: 0 } }
+}
+
+// Templates.
+
+/// The size of a dialog template: header, its strings and font, then each item's, on four-byte boundaries.
+fn sz_or_ord_size<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> {
+    let first = s.r16(at)?;
+    if first == 0 { return Ok(2); }
+    if first == 0xFFFF { return Ok(4); }
+    let mut n = 0u64;
+    while s.r16(at + 2 * n)? != 0 { n += 1; }
+    Ok(2 * n + 2)
+}
+fn template_size<S: Sys>(s: &S, t: u64) -> Result<u64, Fault> {
+    let extended = s.r16(t)? == 1 && s.r16(t + 2)? == 0xFFFF;
+    let style = if extended { s.r32(t + 12)? } else { s.r32(t)? };
+    let items = if extended { s.r16(t + 16)? } else { s.r16(t + 8)? };
+    let mut p = t + if extended { 26 } else { 18 };
+    p += sz_or_ord_size(s, p)?;
+    p += sz_or_ord_size(s, p)?;
+    p += sz_or_ord_size(s, p)?;
+    if style & 0x40 != 0 {
+        p += if extended { 6 } else { 2 };
+        p += sz_or_ord_size(s, p)?;
+    }
+    let mut i = 0u64;
+    while i < items {
+        p = (p + 3) & !3;
+        p += if extended { 24 } else { 18 };
+        p += sz_or_ord_size(s, p)?;
+        p += sz_or_ord_size(s, p)?;
+        let extra = s.r16(p)?;
+        p += 2 + extra;
+        i += 1;
+    }
+    Ok(p - t)
+}
+/// A page's template copied so that it makes a child of the sheet: WS_CHILD and DS_CONTROL in place of a popup's
+/// caption and frame, not yet shown.
+fn page_template<S: Sys>(s: &S, g: u64) -> Result<u64, Fault> {
+    if peek(g + G_TEMPLATE) != 0 { return Ok(peek(g + G_TEMPLATE)); }
+    let f = psp_flags(s, g);
+    let instance = psp_field(s, g, 8);
+    let named = psp_field(s, g, 16);
+    let t = if f & PSP_DLGINDIRECT != 0 { named } else {
+        let name = if named >> 16 != 0 && peek(g + G_ANSI) != 0 { window::room_text(s, crate::k_base::narrow_in(s, named)?, false) } else { named };
+        let e = crate::k_base::FindResourceExW(s, instance, 5, name, 0)?;
+        if e == 0 { 0 } else { crate::k_base::LoadResource(s, instance, e)? }
+    };
+    if t == 0 { return Ok(0); }
+    let n = template_size(s, t)?;
+    let c = guest_alloc(s, n + 8);
+    if c == 0 { return Ok(0); }
+    copy(s.span(c, n, WRITE)?, s.span(t, n, READ)?, n);
+    let extended = s.r16(c)? == 1 && s.r16(c + 2)? == 0xFFFF;
+    let at = if extended { c + 12 } else { c };
+    let ex_at = if extended { c + 8 } else { c + 4 };
+    // WS_POPUP, WS_CAPTION, WS_SYSMENU, WS_THICKFRAME, DS_MODALFRAME, WS_VISIBLE and DS_CENTER off; WS_CHILD,
+    // DS_CONTROL and DS_3DLOOK on; WS_EX_CONTROLPARENT.
+    let style = (s.r32(at)? & !(0x80000000 | 0xC00000 | 0x80000 | 0x40000 | 0x80 | 0x10000000 | 0x800)) | 0x40000000 | 0x400 | 4;
+    s.w32(at, style)?;
+    s.w32(ex_at, (s.r32(ex_at)? | 0x10000) & !(0x1 | 0x200 | 0x100))?;
+    poke(g + G_TEMPLATE, c);
+    poke(g + G_CX, s.r16(if extended { c + 22 } else { c + 14 })?);
+    poke(g + G_CY, s.r16(if extended { c + 24 } else { c + 16 })?);
+    Ok(c)
+}
+/// A page's title: PSP_USETITLE's, or its template's caption.
+fn page_title<S: Sys>(s: &S, g: u64) -> Wide {
+    let ansi = peek(g + G_ANSI) != 0;
+    if psp_flags(s, g) & PSP_USETITLE != 0 { return text_of(s, psp_field(s, g, 32), psp_field(s, g, 8), ansi); }
+    let t = match page_template(s, g) { Ok(t) => t, Err(_) => 0 };
+    if t == 0 { return Wide { at: 0, count: 0 }; }
+    let extended = s.r16(t).unwrap_or(0) == 1;
+    let mut p = t + if extended { 26 } else { 18 };
+    p += sz_or_ord_size(s, p).unwrap_or(2);
+    p += sz_or_ord_size(s, p).unwrap_or(2);
+    if s.r16(p).unwrap_or(0) == 0xFFFF { return Wide { at: 0, count: 0 }; }
+    s.wide(p).unwrap_or(Wide { at: 0, count: 0 })
+}
+
+// Pages made and given back.
+
+fn new_page<S: Sys>(s: &S, at: u64, ansi: bool) -> Result<u64, Fault> {
+    let size = s.r32(at)?;
+    if size < 64 { return Ok(0); }
+    let n = if size > 104 { size } else { 104 };
+    let c = guest_alloc(s, n);
+    if c == 0 { return Ok(0); }
+    copy(s.span(c, size, WRITE)?, s.span(at, size, READ)?, size);
+    let g = keep(G_SIZE);
+    poke(g + G_MAGIC, MAGIC);
+    poke(g + G_PSP, c);
+    poke(g + G_SIZE_PSP, size);
+    poke(g + G_ANSI, if ansi { 1 } else { 0 });
+    let f = s.r32(c + 4)?;
+    if f & PSP_USEREFPARENT != 0 && size >= 72 { let r = s.r64(c + 64)?; if r != 0 { s.w32(r, s.r32(r)? + 1)?; } }
+    if f & PSP_USECALLBACK != 0 && size >= 64 { let cb = s.r64(c + 56)?; if cb != 0 { let _ = s.call(cb, &[0, 0, c]); } }
+    Ok(g)
+}
+fn release<S: Sys>(s: &S, g: u64) {
+    if g == 0 || peek(g + G_MAGIC) != MAGIC { return; }
+    let c = peek(g + G_PSP);
+    let f = s.r32(c + 4).unwrap_or(0);
+    if f & PSP_USECALLBACK != 0 { let cb = psp_field(s, g, 56); if cb != 0 { let _ = s.call(cb, &[0, 1, c]); } }
+    if f & PSP_USEREFPARENT != 0 { let r = psp_field(s, g, 64); if r != 0 { let v = s.r32(r).unwrap_or(1); let _ = s.w32(r, if v > 0 { v - 1 } else { 0 }); } }
+    let h = peek(g + G_HWND);
+    if h != 0 && record(s, h) != 0 { let _ = window::DestroyWindow(s, h); }
+    guest_free(s, peek(g + G_TEMPLATE));
+    guest_free(s, c);
+    poke(g + G_MAGIC, 0);
+    give_back(g);
+}
+pub fn CreatePropertySheetPageW<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0); } new_page(s, at, false) }
+pub fn CreatePropertySheetPageA<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0); } new_page(s, at, true) }
+pub fn DestroyPropertySheetPage<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 || peek(h + G_MAGIC) != MAGIC { return Ok(0); }
+    release(s, h);
+    Ok(1)
+}
+
+// Talking to pages.
+
+fn notify_page<S: Sys>(s: &S, p: u64, g: u64, code: u64, lp: u64) -> u64 {
+    let h = peek(g + G_HWND);
+    if h == 0 || record(s, h) == 0 { return 0; }
+    let mark = window::room_mark(s);
+    let nm = window::room(s, 32);
+    poke(nm, peek(p + P_HWND)); poke(nm + 8, 0); poke32(nm + 16, code); poke(nm + 24, lp);
+    let r = window::SendMessageW(s, h, 0x4E, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    r
+}
+fn page_rect<S: Sys>(s: &S, p: u64) -> Rect {
+    let sheet = record(s, peek(p + P_HWND));
+    if wizard(p) {
+        let top = if peek(p + P_HEADER) != 0 { HEADER_HEIGHT } else { 0 };
+        return Rect::new(0, top, peek(p + P_PAGE_W) as i64, top + peek(p + P_PAGE_H) as i64);
+    }
+    // The tab control's display area.
+    let tab = peek(p + P_TAB);
+    let tw = record(s, tab);
+    if tw == 0 || sheet == 0 { return Rect::new(0, 0, 0, 0); }
+    let mark = window::room_mark(s);
+    let r = window::room(s, 16);
+    let c = window::client_rect(tw);
+    let _ = window::write_rect(s, r, c);
+    let _ = window::SendMessageW(s, tab, 0x1328, 0, r);
+    let inner = window::read_rect(s, r).unwrap_or(c);
+    window::room_back(s, mark);
+    let at = window::rect_in_parent(tw);
+    Rect::new(at.l + inner.l, at.t + inner.t, at.l + inner.r, at.t + inner.b)
+}
+/// Makes a page's window, if it has none.
+fn make_page<S: Sys>(s: &S, p: u64, g: u64) -> Result<u64, Fault> {
+    let h = peek(g + G_HWND);
+    if h != 0 && record(s, h) != 0 { return Ok(h); }
+    let c = peek(g + G_PSP);
+    let f = s.r32(c + 4)?;
+    if f & PSP_USECALLBACK != 0 { let cb = psp_field(s, g, 56); if cb != 0 && s.call(cb, &[0, 2, c])? & 0xFFFFFFFF == 0 { return Ok(0); } }
+    let t = page_template(s, g)?;
+    if t == 0 { return Ok(0); }
+    let proc = psp_field(s, g, 40);
+    let instance = psp_field(s, g, 8);
+    let sheet = peek(p + P_HWND);
+    let h = if peek(g + G_ANSI) != 0 { crate::dialog::CreateDialogIndirectParamA(s, instance, t, sheet, proc, c)? } else { crate::dialog::CreateDialogIndirectParamW(s, instance, t, sheet, proc, c)? };
+    if h == 0 { return Ok(0); }
+    poke(g + G_HWND, h);
+    let r = page_rect(s, p);
+    let _ = window::SetWindowPos(s, h, 0, (r.l as u64) & 0xFFFFFFFF, (r.t as u64) & 0xFFFFFFFF, r.width() as u64, r.height() as u64, window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+    Ok(h)
+}
+
+// Moving between pages.
+
+fn header_for<S: Sys>(s: &S, p: u64, g: u64) -> bool {
+    wizard(p) && flags(p) & (PSH_WIZARD97 | PSH_AEROWIZARD) != 0 && flags(p) & PSH_HEADER != 0 && psp_flags(s, g) & PSP_HIDEHEADER == 0
+}
+/// Shows page i: PSN_SETACTIVE, which may send it on (-1) or to a page by its resource's number.
+fn show_page<S: Sys>(s: &S, p: u64, i: u64, forward: bool) -> Result<bool, Fault> {
+    let mut i = i;
+    let mut tries = 0u64;
+    loop {
+        if i >= count(p) || tries > count(p) { return Ok(false); }
+        let g = page(p, i);
+        let h = make_page(s, p, g)?;
+        if h == 0 { return Ok(false); }
+        let old = peek(p + P_CURRENT);
+        poke(p + P_CURRENT, i);
+        // The header first, as the page's size depends on it.
+        let header = header_for(s, p, g);
+        if header != (peek(p + P_HEADER) != 0) { poke(p + P_HEADER, if header { 1 } else { 0 }); }
+        let r = if wizard(p) && !header { Rect::new(0, 0, peek(p + P_PAGE_W) as i64, peek(p + P_PAGE_H) as i64 + if flags(p) & (PSH_WIZARD97 | PSH_AEROWIZARD) != 0 && flags(p) & PSH_HEADER != 0 { HEADER_HEIGHT } else { 0 }) } else { page_rect(s, p) };
+        let _ = window::SetWindowPos(s, h, 0, (r.l as u64) & 0xFFFFFFFF, (r.t as u64) & 0xFFFFFFFF, r.width() as u64, r.height() as u64, window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+        let answer = notify_page(s, p, g, PSN_SETACTIVE, 0);
+        let a = answer & 0xFFFFFFFF;
+        if a == 0xFFFFFFFF {
+            poke(p + P_CURRENT, old);
+            tries += 1;
+            if forward { i += 1; } else if i == 0 { return Ok(false); } else { i -= 1; }
+            continue;
+        }
+        if a != 0 {
+            if let Some(j) = index_of_id(s, p, a) { if j != i { poke(p + P_CURRENT, old); i = j; tries += 1; continue; } }
+        }
+        // Hide the one before and show this one.
+        if old != NONE && old != i && old < count(p) {
+            let oh = peek(page(p, old) + G_HWND);
+            if oh != 0 { let _ = window::ShowWindow(s, oh, 0); }
+        }
+        let _ = window::ShowWindow(s, h, 5);
+        if !wizard(p) {
+            let _ = window::SendMessageW(s, peek(p + P_TAB), 0x130C, i, 0);
+        }
+        // The focus: what PSN_QUERYINITIALFOCUS names, or the page's first control.
+        let first = crate::dialog::GetNextDlgTabItem(s, h, 0, 0).unwrap_or(0);
+        let named = notify_page(s, p, g, PSN_QUERYINITIALFOCUS, first);
+        let to = if named != 0 && record(s, named) != 0 { named } else { first };
+        if to != 0 && window::GetActiveWindow(s).unwrap_or(0) == peek(p + P_HWND) { let _ = window::SetFocus(s, to); }
+        if wizard(p) { place_buttons(s, p); }
+        let _ = crate::paint::InvalidateRect(s, peek(p + P_HWND), 0, 1);
+        return Ok(true);
+    }
+}
+fn index_of_id<S: Sys>(s: &S, p: u64, id: u64) -> Option<u64> {
+    let mut i = 0u64;
+    while i < count(p) {
+        let g = page(p, i);
+        if psp_flags(s, g) & PSP_DLGINDIRECT == 0 && psp_field(s, g, 16) == id { return Some(i); }
+        if peek(g + G_HWND) == id { return Some(i); }
+        i += 1;
+    }
+    None
+}
+fn current(p: u64) -> u64 { let c = peek(p + P_CURRENT); if c < peek(p + P_COUNT) { page(p, c) } else { 0 } }
+/// PSN_KILLACTIVE to the page shown: TRUE keeps it.
+fn may_leave<S: Sys>(s: &S, p: u64) -> bool { let g = current(p); g == 0 || notify_page(s, p, g, PSN_KILLACTIVE, 0) & 0xFFFFFFFF == 0 }
+
+/// PSN_APPLY to every page made, `ok` true for OK. False if a page says its values are wrong.
+fn apply<S: Sys>(s: &S, p: u64, ok: bool) -> Result<bool, Fault> {
+    if !may_leave(s, p) { return Ok(false); }
+    let mut i = 0u64;
+    while i < count(p) {
+        let g = page(p, i);
+        if peek(g + G_HWND) != 0 {
+            let r = notify_page(s, p, g, PSN_APPLY, if ok { 1 } else { 0 }) & 0xFFFFFFFF;
+            if r == 1 || r == 2 {
+                // PSNRET_INVALID goes to the page; PSNRET_INVALID_NOCHANGEPAGE stays where it is.
+                if r == 1 && i != peek(p + P_CURRENT) { let _ = show_page(s, p, i, true)?; }
+                return Ok(false);
+            }
+        }
+        i += 1;
+    }
+    poke(p + P_APPLIED, 1);
+    poke(p + P_CHANGED, 0);
+    enable(s, p, ID_APPLY, false);
+    Ok(true)
+}
+fn close<S: Sys>(s: &S, p: u64, result: u64) {
+    poke(p + P_RESULT, result);
+    poke(p + P_CLOSED, 1);
+    let h = peek(p + P_HWND);
+    if peek(p + P_MODELESS) != 0 {
+        // A modeless sheet stays for the program to destroy; PSM_GETCURRENTPAGEHWND says it is done.
+        let _ = window::ShowWindow(s, h, 0);
+    } else { let _ = crate::dialog::EndDialog(s, h, result); }
+}
+fn result_of(p: u64) -> u64 {
+    let r = peek(p + P_RESTART);
+    if r != 0 { return r; }
+    if peek(p + P_APPLIED) != 0 { 1 } else { 0 }
+}
+fn cancel<S: Sys>(s: &S, p: u64) {
+    let g = current(p);
+    if g != 0 && notify_page(s, p, g, PSN_QUERYCANCEL, 0) & 0xFFFFFFFF != 0 { return; }
+    let mut i = 0u64;
+    while i < count(p) { let gi = page(p, i); if peek(gi + G_HWND) != 0 { let _ = notify_page(s, p, gi, PSN_RESET, 0); } i += 1; }
+    close(s, p, result_of(p));
+}
+
+// The buttons.
+
+fn button<S: Sys>(s: &S, p: u64, id: u64) -> u64 { window::GetDlgItem(s, peek(p + P_HWND), id).unwrap_or(0) }
+fn enable<S: Sys>(s: &S, p: u64, id: u64, on: bool) { let b = button(s, p, id); if b != 0 { let _ = window::EnableWindow(s, b, if on { 1 } else { 0 }); } }
+fn shown<S: Sys>(s: &S, p: u64, id: u64, on: bool) { let b = button(s, p, id); if b != 0 { let _ = window::ShowWindow(s, b, if on { 5 } else { 0 }); } }
+fn make_button<S: Sys>(s: &S, p: u64, id: u64, text: &[u8], default: bool) {
+    let mark = window::room_mark(s);
+    let class = window::room_text(s, crate::own::ascii(s, b"Button"), false);
+    let t = window::room_text(s, crate::own::ascii(s, text), false);
+    let sheet = peek(p + P_HWND);
+    let b = window::CreateWindowExW(s, 4, class, t, 0x50010000 | if default { 1 } else { 0 }, 0, 0, 10, 10, sheet, id, peek(p + P_INSTANCE), 0).unwrap_or(0);
+    window::room_back(s, mark);
+    if b != 0 {
+        let font = window::SendMessageW(s, sheet, 0x31, 0, 0).unwrap_or(0);
+        let _ = window::SendMessageW(s, b, 0x30, font, 0);
+    }
+}
+fn dlu<S: Sys>(s: &S, p: u64, x: i64, y: i64) -> (i64, i64) {
+    let w = record(s, peek(p + P_HWND));
+    if w == 0 { return (x, y); }
+    let (bx, by) = crate::dialog::base(s, w);
+    ((x * bx + 2) / 4, (y * by + 4) / 8)
+}
+/// The buttons along the bottom from the right, and for a wizard the line over them.
+fn place_buttons<S: Sys>(s: &S, p: u64) {
+    let sheet = record(s, peek(p + P_HWND));
+    if sheet == 0 { return; }
+    let c = window::client_rect(sheet);
+    let (bw, bh) = dlu(s, p, 50, 14);
+    let (gap, margin) = dlu(s, p, 4, 7);
+    let (_, mh) = dlu(s, p, 0, 7);
+    let y = c.b - mh - bh;
+    let mut x = c.r - margin;
+    let order: [u64; 7] = if wizard(p) { [IDHELP, IDCANCEL, ID_FINISH, ID_NEXT, ID_BACK, 0, 0] } else { [IDHELP, ID_APPLY, IDCANCEL, IDOK, 0, 0, 0] };
+    let mut k = 0usize;
+    while k < 7 {
+        let id = order[k];
+        k += 1;
+        if id == 0 { continue; }
+        let b = button(s, p, id);
+        if b == 0 || peek(record(s, b) + window::W_STYLE) & window::WS_VISIBLE == 0 { continue; }
+        // Back sits against Next with no gap, as wizards have it.
+        let step = if id == ID_BACK { bw } else { bw + gap };
+        x -= if id == ID_NEXT || id == ID_FINISH { bw } else { step };
+        let _ = window::SetWindowPos(s, b, 0, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, bw as u64, bh as u64, window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+        if id == ID_NEXT || id == ID_FINISH { x -= gap; if id == ID_FINISH && peek(p + P_FINISH_SHOWN) != 0 && button_visible(s, p, ID_NEXT) { x += gap; } }
+    }
+    if wizard(p) {
+        let line = button(s, p, ID_LINE);
+        if line != 0 { let _ = window::SetWindowPos(s, line, 0, 0, ((y - mh) as u64) & 0xFFFFFFFF, c.r as u64, 2, window::SWP_NOZORDER | window::SWP_NOACTIVATE); }
+    }
+}
+fn button_visible<S: Sys>(s: &S, p: u64, id: u64) -> bool { let b = button(s, p, id); b != 0 && peek(record(s, b) + window::W_STYLE) & window::WS_VISIBLE != 0 }
+/// PSM_SETWIZBUTTONS: PSWIZB_BACK 1, NEXT 2, FINISH 4, DISABLEDFINISH 8.
+fn wiz_buttons<S: Sys>(s: &S, p: u64, f: u64) {
+    poke(p + P_BUTTONS, f);
+    enable(s, p, ID_BACK, f & 1 != 0);
+    if flags(p) & PSH_WIZARDHASFINISH != 0 {
+        enable(s, p, ID_NEXT, f & 2 != 0);
+        enable(s, p, ID_FINISH, f & 4 != 0);
+    } else if f & (4 | 8) != 0 {
+        shown(s, p, ID_NEXT, false);
+        shown(s, p, ID_FINISH, true);
+        enable(s, p, ID_FINISH, f & 4 != 0);
+    } else {
+        shown(s, p, ID_FINISH, false);
+        shown(s, p, ID_NEXT, true);
+        enable(s, p, ID_NEXT, f & 2 != 0);
+    }
+    place_buttons(s, p);
+    // The default button follows: Next, else Finish.
+    let def = if button_visible(s, p, ID_NEXT) && f & 2 != 0 { ID_NEXT } else { ID_FINISH };
+    let _ = window::SendMessageW(s, peek(p + P_HWND), 0x401, def, 0);
+}
+fn wiz_go<S: Sys>(s: &S, p: u64, forward: bool) -> Result<(), Fault> {
+    let g = current(p);
+    if g == 0 { return Ok(()); }
+    let r = notify_page(s, p, g, if forward { PSN_WIZNEXT } else { PSN_WIZBACK }, 0) & 0xFFFFFFFF;
+    if r == 0xFFFFFFFF { return Ok(()); }
+    let target = if r != 0 { match index_of_id(s, p, r) { Some(j) => j, None => return Ok(()) } } else {
+        let c = peek(p + P_CURRENT);
+        if forward { c + 1 } else if c == 0 { return Ok(()); } else { c - 1 }
+    };
+    if target >= count(p) { return Ok(()); }
+    if !may_leave(s, p) { return Ok(()); }
+    let _ = show_page(s, p, target, forward)?;
+    Ok(())
+}
+fn finish<S: Sys>(s: &S, p: u64) {
+    let g = current(p);
+    if g != 0 && notify_page(s, p, g, PSN_WIZFINISH, 0) != 0 { return; }
+    poke(p + P_APPLIED, 1);
+    close(s, p, if peek(p + P_RESTART) != 0 { peek(p + P_RESTART) } else { 1 });
+}
+
+// The sheet.
+
+/// The caption: pszCaption, after "Properties for" with PSH_PROPTITLE.
+fn caption<S: Sys>(s: &S, p: u64) -> Wide {
+    let c = Wide { at: peek(p + P_CAPTION), count: peek(p + P_CAPTION + 8) };
+    if flags(p) & PSH_PROPTITLE == 0 || wizard(p) { return c; }
+    let tail = crate::own::ascii(s, b" Properties");
+    let q = crate::own::scratch(s, 2 * (c.count + tail.count + 1));
+    copy(q, c.at, 2 * c.count);
+    copy(q + 2 * c.count, tail.at, 2 * tail.count);
+    Wide { at: q, count: c.count + tail.count }
+}
+fn setup<S: Sys>(s: &S, h: u64, p: u64) -> Result<(), Fault> {
+    poke(p + P_HWND, h);
+    let _ = window::SetWindowLongPtrW(s, h, DWLP_USER, p)?;
+    let mark = window::room_mark(s);
+    let t = caption(s, p);
+    let _ = window::SetWindowTextW(s, h, window::room_text(s, t, false))?;
+    window::room_back(s, mark);
+    // The page area: the largest page, in the sheet's dialog units.
+    let mut w = 0u64;
+    let mut hh = 0u64;
+    let mut i = 0u64;
+    while i < count(p) {
+        let g = page(p, i);
+        let _ = page_template(s, g)?;
+        if peek(g + G_CX) > w { w = peek(g + G_CX); }
+        if peek(g + G_CY) > hh { hh = peek(g + G_CY); }
+        i += 1;
+    }
+    if w == 0 { w = 212; }
+    if hh == 0 { hh = 114; }
+    let (pw, ph) = dlu(s, p, w as i64, hh as i64);
+    poke(p + P_PAGE_W, pw as u64);
+    poke(p + P_PAGE_H, ph as u64);
+    let (m, mh) = dlu(s, p, 7, 7);
+    let (_, bh) = dlu(s, p, 0, 14);
+    let (cw, ch) = if wizard(p) {
+        let header = if flags(p) & (PSH_WIZARD97 | PSH_AEROWIZARD) != 0 && flags(p) & PSH_HEADER != 0 { HEADER_HEIGHT } else { 0 };
+        (pw, header + ph + 2 * mh + bh + mh)
+    } else {
+        // The tab control around the pages: its own frame and the row of tabs.
+        let tab_extra_w = 8i64;
+        let tab_extra_h = crate::common::line_height(s, record(s, h)) + 14;
+        (pw + tab_extra_w + 2 * m, ph + tab_extra_h + mh + mh + bh + mh)
+    };
+    // The window's size from the client's.
+    let sw = record(s, h);
+    let c = window::client_rect(sw);
+    let fw = peek(sw + window::W_W) as i64 - c.width();
+    let fh = peek(sw + window::W_H) as i64 - c.height();
+    let _ = window::SetWindowPos(s, h, 0, 0, 0, (cw + fw) as u64, (ch + fh) as u64, window::SWP_NOMOVE | window::SWP_NOZORDER | window::SWP_NOACTIVATE)?;
+    center(s, p);
+    if wizard(p) {
+        make_button(s, p, ID_BACK, b"< &Back", false);
+        make_button(s, p, ID_NEXT, b"&Next >", true);
+        make_button(s, p, ID_FINISH, b"Finish", false);
+        make_button(s, p, IDCANCEL, b"Cancel", false);
+        if flags(p) & PSH_HASHELP != 0 { make_button(s, p, IDHELP, b"&Help", false); }
+        // The etched line over the buttons.
+        let mark = window::room_mark(s);
+        let class = window::room_text(s, crate::own::ascii(s, b"Static"), false);
+        let _ = window::CreateWindowExW(s, 0, class, 0, 0x50000010, 0, 0, 10, 2, h, ID_LINE, peek(p + P_INSTANCE), 0);
+        window::room_back(s, mark);
+        if flags(p) & PSH_WIZARDHASFINISH == 0 { shown(s, p, ID_FINISH, false); }
+        wiz_buttons(s, p, 1 | 2);
+    } else {
+        let mark = window::room_mark(s);
+        let class = window::room_text(s, crate::own::ascii(s, b"SysTabControl32"), false);
+        let cr = window::client_rect(sw);
+        let tab = window::CreateWindowExW(s, 0, class, 0, 0x54000000 | 0x10000, (m as u64) & 0xFFFFFFFF, (mh as u64) & 0xFFFFFFFF, (cr.width() - 2 * m) as u64, (cr.height() - 3 * mh - bh) as u64, h, ID_TAB, peek(p + P_INSTANCE), 0)?;
+        window::room_back(s, mark);
+        poke(p + P_TAB, tab);
+        let font = window::SendMessageW(s, h, 0x31, 0, 0)?;
+        let _ = window::SendMessageW(s, tab, 0x30, font, 0)?;
+        let mut i = 0u64;
+        while i < count(p) { insert_tab(s, p, i, i); i += 1; }
+        make_button(s, p, IDOK, b"OK", true);
+        make_button(s, p, IDCANCEL, b"Cancel", false);
+        if flags(p) & PSH_NOAPPLYNOW == 0 { make_button(s, p, ID_APPLY, b"&Apply", false); enable(s, p, ID_APPLY, false); }
+        if flags(p) & PSH_HASHELP != 0 { make_button(s, p, IDHELP, b"&Help", false); }
+        place_buttons(s, p);
+    }
+    // Pages that ask to be made at once.
+    let mut i = 0u64;
+    while i < count(p) {
+        let g = page(p, i);
+        if psp_flags(s, g) & PSP_PREMATURE != 0 { let ph2 = make_page(s, p, g)?; if ph2 != 0 { let _ = window::ShowWindow(s, ph2, 0); } }
+        i += 1;
+    }
+    let start = peek(p + P_START);
+    if !show_page(s, p, if start < count(p) { start } else { 0 }, true)? { let _ = show_page(s, p, 0, true)?; }
+    if flags(p) & PSH_USECALLBACK != 0 && peek(p + P_CALLBACK) != 0 { let _ = s.call(peek(p + P_CALLBACK), &[h, 1, 0])?; }
+    Ok(())
+}
+fn center<S: Sys>(s: &S, p: u64) {
+    let sw = record(s, peek(p + P_HWND));
+    if sw == 0 { return; }
+    let owner = peek(sw + window::W_OWNER);
+    let area = if owner != 0 { let r = window::rect_in_parent(owner); r } else { window::work_area(s) };
+    let (w, h) = (peek(sw + window::W_W) as i64, peek(sw + window::W_H) as i64);
+    let mut x = area.l + (area.width() - w) / 2;
+    let mut y = area.t + (area.height() - h) / 2;
+    let screen = window::work_area(s);
+    if x + w > screen.r { x = screen.r - w; }
+    if y + h > screen.b { y = screen.b - h; }
+    if x < screen.l { x = screen.l; }
+    if y < screen.t { y = screen.t; }
+    let _ = window::SetWindowPos(s, peek(p + P_HWND), 0, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, 0, 0, window::SWP_NOSIZE | window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+}
+/// TCITEMW: mask 0, pszText 16, lParam 32; TCIF_TEXT 1.
+fn insert_tab<S: Sys>(s: &S, p: u64, i: u64, at: u64) {
+    let tab = peek(p + P_TAB);
+    if tab == 0 { return; }
+    let g = page(p, i);
+    let t = page_title(s, g);
+    let mark = window::room_mark(s);
+    let item = window::room(s, 40);
+    crate::own::fill(item, 0, 40);
+    poke32(item, 1);
+    poke(item + 16, window::room_text(s, t, false));
+    let _ = window::SendMessageW(s, tab, 0x133E, at, item);
+    window::room_back(s, mark);
+}
+fn paint<S: Sys>(s: &S, h: u64, p: u64) -> Result<(), Fault> {
+    let mark = window::room_mark(s);
+    let ps = window::room(s, 72);
+    let dc = crate::paint::BeginPaint(s, h, ps)?;
+    let g = current(p);
+    if dc != 0 && peek(p + P_HEADER) != 0 && g != 0 {
+        let w = record(s, h);
+        let c = window::client_rect(w);
+        let band = Rect::new(0, 0, c.r, HEADER_HEIGHT);
+        crate::look::fill(s, dc, band, 0xFFFFFF);
+        crate::look::line(s, dc, 0, HEADER_HEIGHT - 1, c.r, HEADER_HEIGHT - 1, 0xA0A0A0);
+        let _ = crate::gdi::SetBkMode(s, dc, 1);
+        let ansi = peek(g + G_ANSI) != 0;
+        let inst = psp_field(s, g, 8);
+        let f = psp_flags(s, g);
+        let old = crate::gdi::SelectObject(s, dc, crate::look::ui_bold_font(s)).unwrap_or(0);
+        if f & PSP_USEHEADERTITLE != 0 {
+            let t = text_of(s, psp_field(s, g, 72), inst, ansi);
+            let _ = crate::gdi::SetTextColor(s, dc, 0);
+            let _ = crate::look::draw_text(s, dc, t, Rect::new(22, 10, c.r - 22, 28), 0x20 | 0x800);
+        }
+        let _ = crate::gdi::SelectObject(s, dc, crate::common::font(s, w));
+        if f & PSP_USEHEADERSUBTITLE != 0 {
+            let t = text_of(s, psp_field(s, g, 80), inst, ansi);
+            let _ = crate::gdi::SetTextColor(s, dc, 0);
+            let _ = crate::look::draw_text(s, dc, t, Rect::new(38, 28, c.r - 22, HEADER_HEIGHT - 4), 0x10 | 0x800);
+        }
+        let _ = crate::gdi::SelectObject(s, dc, old);
+    }
+    let _ = crate::paint::EndPaint(s, h, ps)?;
+    window::room_back(s, mark);
+    Ok(())
+}
+fn answer<S: Sys>(s: &S, h: u64, v: u64) -> Answer { let _ = window::SetWindowLongPtrW(s, h, DWLP_MSGRESULT, v)?; Ok(1) }
+fn page_of_hwnd(p: u64, page_h: u64) -> Option<u64> {
+    let mut i = 0u64;
+    while i < count(p) { if peek(page(p, i) + G_HWND) == page_h { return Some(i); } i += 1; }
+    None
+}
+fn remove_page<S: Sys>(s: &S, p: u64, i: u64) {
+    if i >= count(p) { return; }
+    let g = page(p, i);
+    let was_current = peek(p + P_CURRENT) == i;
+    release(s, g);
+    let mut k = i;
+    while k + 1 < count(p) { poke(peek(p + P_PAGES) + 8 * k, page(p, k + 1)); k += 1; }
+    poke(p + P_COUNT, count(p) - 1);
+    let bits = peek(p + P_CHANGED);
+    let low = bits & ((1u64 << i) - 1);
+    poke(p + P_CHANGED, low | ((bits >> (i + 1)) << i));
+    if peek(p + P_TAB) != 0 { let _ = window::SendMessageW(s, peek(p + P_TAB), 0x1308, i, 0); }
+    if was_current {
+        poke(p + P_CURRENT, NONE);
+        if count(p) > 0 { let _ = show_page(s, p, if i < count(p) { i } else { count(p) - 1 }, true); }
+    } else if peek(p + P_CURRENT) > i && peek(p + P_CURRENT) != NONE { poke(p + P_CURRENT, peek(p + P_CURRENT) - 1); }
+}
+fn add_page<S: Sys>(s: &S, p: u64, g: u64, at: u64) -> bool {
+    if g == 0 || peek(g + G_MAGIC) != MAGIC || count(p) >= MAX_PAGES { return false; }
+    let at = if at > count(p) { count(p) } else { at };
+    let mut k = count(p);
+    while k > at { poke(peek(p + P_PAGES) + 8 * k, page(p, k - 1)); k -= 1; }
+    poke(peek(p + P_PAGES) + 8 * at, g);
+    poke(p + P_COUNT, count(p) + 1);
+    if peek(p + P_CURRENT) != NONE && peek(p + P_CURRENT) >= at { poke(p + P_CURRENT, peek(p + P_CURRENT) + 1); }
+    let _ = page_template(s, g);
+    insert_tab(s, p, at, at);
+    true
+}
+
+/// The sheet's dialog procedure.
+pub fn MastPropSheetProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    if m == 0x110 { setup(s, h, lp)?; return Ok(0); }
+    let p = window::GetWindowLongPtrW(s, h, DWLP_USER).unwrap_or(0);
+    if p == 0 { return Ok(0); }
+    match m {
+        0x0F => { if peek(p + P_HEADER) != 0 { paint(s, h, p)?; return Ok(1); } Ok(0) }
+        0x111 => {
+            let id = wp & 0xFFFF;
+            match id {
+                IDOK => { if apply(s, p, true)? { close(s, p, if result_of(p) > 1 { result_of(p) } else { 1 }); } }
+                IDCANCEL => cancel(s, p),
+                ID_APPLY => { let _ = apply(s, p, false)?; }
+                IDHELP => { let g = current(p); if g != 0 { let _ = notify_page(s, p, g, PSN_HELP, 0); } }
+                ID_BACK => { if button_visible(s, p, ID_BACK) && crate::window::IsWindowEnabled(s, button(s, p, ID_BACK))? != 0 { wiz_go(s, p, false)?; } }
+                ID_NEXT => { if button_visible(s, p, ID_NEXT) && crate::window::IsWindowEnabled(s, button(s, p, ID_NEXT))? != 0 { wiz_go(s, p, true)?; } }
+                ID_FINISH => finish(s, p),
+                _ => return Ok(0),
+            }
+            Ok(1)
+        }
+        0x4E => {
+            let from = s.r64(lp)?;
+            let code = s.r32(lp + 16)?;
+            if from == peek(p + P_TAB) {
+                if code == TCN_SELCHANGING { return answer(s, h, if may_leave(s, p) { 0 } else { 1 }); }
+                if code == TCN_SELCHANGE {
+                    let i = window::SendMessageW(s, peek(p + P_TAB), 0x130B, 0, 0)?;
+                    if i < count(p) { let _ = show_page(s, p, i, true)?; }
+                    return answer(s, h, 0);
+                }
+            }
+            Ok(0)
+        }
+        0x02 => {
+            let mut i = 0u64;
+            while i < count(p) { release(s, page(p, i)); i += 1; }
+            poke(p + P_COUNT, 0);
+            Ok(0)
+        }
+        // PSM_SETCURSEL: an index, or a page's handle.
+        0x465 => {
+            let i = if lp != 0 { match index_of_page(p, lp) { Some(i) => i, None => return answer(s, h, 0) } } else { wp };
+            if i >= count(p) || !may_leave(s, p) { return answer(s, h, 0); }
+            answer(s, h, if show_page(s, p, i, true)? { 1 } else { 0 })
+        }
+        0x466 => {
+            let i = if lp != 0 { match index_of_page(p, lp) { Some(i) => i, None => return answer(s, h, 0) } } else { wp };
+            remove_page(s, p, i);
+            answer(s, h, 0)
+        }
+        0x467 => answer(s, h, if add_page(s, p, lp, count(p)) { 1 } else { 0 }),
+        0x477 => {
+            // PSM_INSERTPAGE: after a page's handle, or at an index.
+            let at = if wp >> 16 == 0 { wp } else { match index_of_page(p, wp) { Some(i) => i + 1, None => count(p) } };
+            answer(s, h, if add_page(s, p, lp, at) { 1 } else { 0 })
+        }
+        // PSM_CHANGED and PSM_UNCHANGED: the Apply button follows whether any page has changes.
+        0x468 | 0x46D => {
+            let i = page_of_hwnd(p, wp);
+            if let Some(i) = i {
+                let bits = peek(p + P_CHANGED);
+                poke(p + P_CHANGED, if m == 0x468 { bits | (1 << i) } else { bits & !(1 << i) });
+            }
+            enable(s, p, ID_APPLY, peek(p + P_CHANGED) != 0);
+            answer(s, h, 0)
+        }
+        0x469 => { if peek(p + P_RESTART) < 2 { poke(p + P_RESTART, 2); } answer(s, h, 0) }
+        0x46A => { poke(p + P_RESTART, 3); answer(s, h, 0) }
+        0x46B => {
+            // PSM_CANCELTOCLOSE: Cancel goes, and OK says Close.
+            enable(s, p, IDCANCEL, false);
+            let b = button(s, p, IDOK);
+            if b != 0 { let mark = window::room_mark(s); let _ = window::SetWindowTextW(s, b, window::room_text(s, crate::own::ascii(s, b"Close"), false)); window::room_back(s, mark); }
+            answer(s, h, 0)
+        }
+        0x46C => {
+            let mut i = 0u64;
+            while i < count(p) {
+                let ph = peek(page(p, i) + G_HWND);
+                if ph != 0 { let r = window::SendMessageW(s, ph, 0x46C, wp, lp)?; if r != 0 { return answer(s, h, r); } }
+                i += 1;
+            }
+            answer(s, h, 0)
+        }
+        0x46E => answer(s, h, if apply(s, p, false)? { 1 } else { 0 }),
+        0x46F | 0x478 => {
+            let t = if lp == 0 { Wide { at: 0, count: 0 } } else if lp < 0x10000 { text_of(s, lp, peek(p + P_INSTANCE), false) } else if m == 0x46F { crate::k_base::narrow_in(s, lp)? } else { s.wide(lp)? };
+            let mark = window::room_mark(s);
+            let full = if wp & 1 != 0 { let tail = crate::own::ascii(s, b" Properties"); let q = crate::own::scratch(s, 2 * (t.count + tail.count)); copy(q, t.at, 2 * t.count); copy(q + 2 * t.count, tail.at, 2 * tail.count); Wide { at: q, count: t.count + tail.count } } else { t };
+            let _ = window::SetWindowTextW(s, h, window::room_text(s, full, false))?;
+            window::room_back(s, mark);
+            answer(s, h, 0)
+        }
+        0x470 => { wiz_buttons(s, p, lp); answer(s, h, 0) }
+        0x471 => {
+            // PSM_PRESSBUTTON: PSBTN_BACK 0, NEXT 1, FINISH 2, OK 3, APPLYNOW 4, CANCEL 5, HELP 6.
+            let id = match wp { 0 => ID_BACK, 1 => ID_NEXT, 2 => ID_FINISH, 3 => IDOK, 4 => ID_APPLY, 5 => IDCANCEL, _ => IDHELP };
+            let _ = window::PostMessageW(s, h, 0x111, id, button(s, p, id))?;
+            answer(s, h, 0)
+        }
+        0x472 => {
+            let i = match index_of_id(s, p, lp) { Some(i) => i, None => return answer(s, h, 0) };
+            if !may_leave(s, p) { return answer(s, h, 0); }
+            answer(s, h, if show_page(s, p, i, true)? { 1 } else { 0 })
+        }
+        0x473 | 0x479 => {
+            let t = if lp == 0 { Wide { at: 0, count: 0 } } else if m == 0x473 { crate::k_base::narrow_in(s, lp)? } else { s.wide(lp)? };
+            let b = button(s, p, ID_FINISH);
+            if b != 0 { let mark = window::room_mark(s); let _ = window::SetWindowTextW(s, b, window::room_text(s, t, false)); window::room_back(s, mark); }
+            shown(s, p, ID_NEXT, false);
+            shown(s, p, ID_BACK, false);
+            shown(s, p, ID_FINISH, true);
+            enable(s, p, ID_FINISH, true);
+            poke(p + P_FINISH_SHOWN, 1);
+            place_buttons(s, p);
+            let _ = window::SendMessageW(s, h, 0x401, ID_FINISH, 0);
+            answer(s, h, 0)
+        }
+        0x474 => answer(s, h, peek(p + P_TAB)),
+        0x475 => {
+            // PSM_ISDIALOGMESSAGE: for a modeless sheet's loop.
+            if peek(p + P_CLOSED) != 0 { return answer(s, h, 0); }
+            let r = crate::dialog::IsDialogMessageW(s, h, lp)?;
+            answer(s, h, r)
+        }
+        0x476 => { if peek(p + P_CLOSED) != 0 { return answer(s, h, 0); } let g = current(p); answer(s, h, if g != 0 { peek(g + G_HWND) } else { 0 }) }
+        0x47D | 0x47E | 0x47F | 0x480 => { let _ = crate::paint::InvalidateRect(s, h, 0, 1); answer(s, h, 0) }
+        0x481 => answer(s, h, match page_of_hwnd(p, lp) { Some(i) => i, None => NONE }),
+        0x482 => answer(s, h, if wp < count(p) { peek(page(p, wp) + G_HWND) } else { 0 }),
+        0x483 => answer(s, h, match index_of_page(p, lp) { Some(i) => i, None => NONE }),
+        0x484 => answer(s, h, if wp < count(p) { page(p, wp) } else { 0 }),
+        0x485 => answer(s, h, match index_of_id(s, p, lp) { Some(i) => i, None => NONE }),
+        0x486 => answer(s, h, if wp < count(p) { let g = page(p, wp); if psp_flags(s, g) & PSP_DLGINDIRECT == 0 { psp_field(s, g, 16) } else { 0 } } else { 0 }),
+        0x487 => answer(s, h, if peek(p + P_CLOSED) != 0 { peek(p + P_RESULT) } else { NONE }),
+        0x488 => answer(s, h, 1),
+        _ => Ok(0),
+    }
+}
+fn index_of_page(p: u64, g: u64) -> Option<u64> {
+    let mut i = 0u64;
+    while i < count(p) { if page(p, i) == g { return Some(i); } i += 1; }
+    None
+}
+
+fn sheet<S: Sys>(s: &S, at: u64, ansi: bool) -> Answer {
+    if at == 0 { return Ok(NONE); }
+    let size = s.r32(at)?;
+    if size < 64 { return Ok(NONE); }
+    let f = s.r32(at + 4)?;
+    let parent = s.r64(at + 8)?;
+    let instance = s.r64(at + 16)?;
+    let n = s.r32(at + 40)?;
+    let p = keep(P_SIZE);
+    poke(p + P_FLAGS, f);
+    poke(p + P_PAGES, keep(8 * MAX_PAGES));
+    poke(p + P_CURRENT, NONE);
+    poke(p + P_ANSI, if ansi { 1 } else { 0 });
+    poke(p + P_INSTANCE, instance);
+    poke(p + P_WIZARD, if f & (PSH_WIZARD | PSH_WIZARD97 | PSH_AEROWIZARD) != 0 { 1 } else { 0 });
+    poke(p + P_MODELESS, if f & PSH_MODELESS != 0 { 1 } else { 0 });
+    poke(p + P_CALLBACK, if f & PSH_USECALLBACK != 0 && size >= 72 { s.r64(at + 64)? } else { 0 });
+    let cap = text_of(s, s.r64(at + 32)?, instance, ansi);
+    let kept = crate::own::keep_wide(cap);
+    poke(p + P_CAPTION, kept.at);
+    poke(p + P_CAPTION + 8, kept.count);
+    // The pages: PROPSHEETPAGE structures one after another, or handles.
+    let list = s.r64(at + 56)?;
+    let mut i = 0u64;
+    let mut at_page = list;
+    while i < n && i < MAX_PAGES && list != 0 {
+        let g = if f & PSH_PROPSHEETPAGE != 0 {
+            let g = new_page(s, at_page, ansi)?;
+            at_page += s.r32(at_page)?;
+            g
+        } else { s.r64(list + 8 * i)? };
+        if g != 0 && peek(g + G_MAGIC) == MAGIC { poke(peek(p + P_PAGES) + 8 * count(p), g); poke(p + P_COUNT, count(p) + 1); }
+        i += 1;
+    }
+    // The first page: by index, or by its name with PSH_USEPSTARTPAGE.
+    let start = s.r64(at + 48)?;
+    poke(p + P_START, if f & PSH_USEPSTARTPAGE != 0 { start_by_name(s, p, start, ansi) } else { start & 0xFFFFFFFF });
+    if count(p) == 0 { give_back(peek(p + P_PAGES)); give_back(p); return Ok(NONE); }
+    // The sheet's own template: a dialog with no controls, in MS Shell Dlg of 8 points.
+    let t = guest_alloc(s, 64);
+    // WS_POPUP, WS_CAPTION, WS_SYSMENU, DS_MODALFRAME, DS_SETFONT, DS_3DLOOK.
+    let style = 0x80000000u64 | 0xC00000 | 0x80000 | 0x80 | 0x40 | 4;
+    s.w32(t, style)?;
+    s.w32(t + 4, 0x10000 | 0x100)?;
+    s.w16(t + 8, 0)?;
+    s.w16(t + 10, 0)?; s.w16(t + 12, 0)?; s.w16(t + 14, 220)?; s.w16(t + 16, 140)?;
+    s.w16(t + 18, 0)?; s.w16(t + 20, 0)?; s.w16(t + 22, 0)?;
+    s.w16(t + 24, 8)?;
+    let face = b"MS Shell Dlg";
+    let mut k = 0u64;
+    while k < face.len() as u64 { s.w16(t + 26 + 2 * k, face[k as usize] as u64)?; k += 1; }
+    s.w16(t + 26 + 2 * k, 0)?;
+    poke(p + P_TEMPLATE, t);
+    if f & PSH_USECALLBACK != 0 && peek(p + P_CALLBACK) != 0 { let _ = s.call(peek(p + P_CALLBACK), &[0, 2, t])?; }
+    let comctl = match crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) { Some(m) => m, None => { return Ok(NONE); } };
+    let proc = crate::module::own(s, comctl, b"MastPropSheetProc");
+    if f & PSH_MODELESS != 0 {
+        let h = crate::dialog::CreateDialogIndirectParamW(s, instance, t, parent, proc, p)?;
+        if h == 0 { return Ok(0); }
+        let _ = window::ShowWindow(s, h, 5)?;
+        return Ok(h);
+    }
+    let r = crate::dialog::DialogBoxIndirectParamW(s, instance, t, parent, proc, p)?;
+    let result = if r == NONE { NONE } else { peek(p + P_RESULT) };
+    guest_free(s, t);
+    give_back(peek(p + P_CAPTION));
+    give_back(peek(p + P_PAGES));
+    give_back(p);
+    Ok(result)
+}
+fn start_by_name<S: Sys>(s: &S, p: u64, name: u64, ansi: bool) -> u64 {
+    if name < 0x10000 { return match index_of_id(s, p, name) { Some(i) => i, None => 0 }; }
+    let want = text_of(s, name, 0, ansi);
+    let mut i = 0u64;
+    while i < count(p) {
+        let t = page_title(s, page(p, i));
+        if t.count == want.count {
+            let mut k = 0u64;
+            while k < t.count && t.get(k) == want.get(k) { k += 1; }
+            if k == t.count { return i; }
+        }
+        i += 1;
+    }
+    0
+}
+/// PropertySheet: for a modal sheet, 1 once OK or Finish applied its pages (or ID_PSRESTARTWINDOWS 2,
+/// ID_PSREBOOTSYSTEM 3), 0 if it was cancelled, -1 if it couldn't be made; for a modeless one its window.
+pub fn PropertySheetW<S: Sys>(s: &S, at: u64) -> Answer { sheet(s, at, false) }
+pub fn PropertySheetA<S: Sys>(s: &S, at: u64) -> Answer { sheet(s, at, true) }

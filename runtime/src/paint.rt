@@ -1,0 +1,568 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Painting: windows' update regions, WM_PAINT, BeginPaint and EndPaint, the DCs of windows, and scrolling.
+//!
+//! Each window keeps the part of its client area that needs painting, in its client area's coordinates, and
+//! flags for a frame to draw again (F_NCPAINT), a background to erase (F_ERASE) and a WM_PAINT asked for without
+//! an area (F_INTERNAL_PAINT). A window's thread gets WM_PAINT for its windows in the order they are drawn: a parent
+//! before its children, top-level windows from the top.
+//!
+//! What a window's DC may draw on is `visible`: its rectangle in its top-level window's surface, inside each
+//! ancestor's client area, less the siblings above it when it clips siblings and less its children when it clips
+//! children.
+
+use crate::effects::*;
+use crate::region::{self, Rect};
+use crate::state::*;
+use crate::window::{self, handle, record, W_CHILD, W_NEXT, W_PARENT, W_STYLE, W_FLAGS, W_UPDATE, W_THREAD,
+                    W_W, W_H, W_CL, W_CT, W_SW, W_SH, F_ERASE, F_NCPAINT, F_INTERNAL_PAINT, F_MINIMIZED, WS_VISIBLE,
+                    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WM_PAINT, WM_NCPAINT, WM_ERASEBKGND};
+
+// RedrawWindow's flags.
+const RDW_INVALIDATE: u64 = 0x1;
+const RDW_INTERNALPAINT: u64 = 0x2;
+const RDW_ERASE: u64 = 0x4;
+const RDW_VALIDATE: u64 = 0x8;
+const RDW_NOINTERNALPAINT: u64 = 0x10;
+const RDW_NOERASE: u64 = 0x20;
+const RDW_NOCHILDREN: u64 = 0x40;
+const RDW_ALLCHILDREN: u64 = 0x80;
+const RDW_UPDATENOW: u64 = 0x100;
+const RDW_ERASENOW: u64 = 0x200;
+const RDW_FRAME: u64 = 0x400;
+const RDW_NOFRAME: u64 = 0x800;
+// ScrollWindowEx's.
+const SW_SCROLLCHILDREN: u64 = 0x1;
+const SW_INVALIDATE: u64 = 0x2;
+const SW_ERASE: u64 = 0x4;
+
+// Which children an invalidation reaches: none, those that their parent paints over, or all.
+const KIDS_NONE: u64 = 0;
+const KIDS_BY_STYLE: u64 = 1;
+const KIDS_ALL: u64 = 2;
+
+fn shown(w: u64) -> bool { peek(w + W_STYLE) & WS_VISIBLE != 0 && peek(w + W_FLAGS) & F_MINIMIZED == 0 }
+/// Whether a window and all its ancestors are shown.
+fn shown_all<S: Sys>(s: &S, w: u64) -> bool {
+    let d = window::desktop(s);
+    let mut a = w;
+    while a != 0 && a != d && a != window::message_root(s) {
+        if !shown(a) { return false; }
+        a = peek(a + W_PARENT);
+    }
+    a == d
+}
+/// A window's rectangle in its top-level window's surface.
+fn surface_rect<S: Sys>(s: &S, w: u64) -> Rect {
+    let (x, y, _) = window::surface_origin(s, w);
+    Rect::new(x, y, x + peek(w + W_W) as i64, y + peek(w + W_H) as i64)
+}
+fn client_surface_rect<S: Sys>(s: &S, w: u64) -> Rect {
+    let (x, y, _) = window::surface_origin(s, w);
+    window::client_rect(w).moved(x + peek(w + W_CL) as i64, y + peek(w + W_CT) as i64)
+}
+/// Where a window's client area's top left is in its surface.
+pub fn client_in_surface<S: Sys>(s: &S, w: u64) -> (i64, i64) {
+    let (x, y, _) = window::surface_origin(s, w);
+    (x + peek(w + W_CL) as i64, y + peek(w + W_CT) as i64)
+}
+
+/// What a window may draw on: a new region in its surface's coordinates, empty when it can't be seen.
+pub fn visible<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64 {
+    let out = region::new();
+    if w == 0 || !shown_all(s, w) { return out; }
+    let top = window::top_of(s, w);
+    let mut r = if whole { surface_rect(s, w) } else { client_surface_rect(s, w) };
+    let mut a = w;
+    while a != top {
+        let p = peek(a + W_PARENT);
+        r = r.and(client_surface_rect(s, p));
+        a = p;
+    }
+    r = r.and(Rect::new(0, 0, peek(top + W_SW) as i64, peek(top + W_SH) as i64));
+    if r.empty() { return out; }
+    region::set_rect(out, r);
+    // Siblings above that it, or an ancestor of it, doesn't draw over.
+    a = w;
+    while a != top {
+        let p = peek(a + W_PARENT);
+        if peek(a + W_STYLE) & WS_CLIPSIBLINGS != 0 {
+            let mut sib = peek(p + W_CHILD);
+            while sib != 0 && sib != a {
+                if shown(sib) { region::cut(out, surface_rect(s, sib)); }
+                sib = peek(sib + W_NEXT);
+            }
+        }
+        a = p;
+    }
+    if clip_children {
+        let mut c = peek(w + W_CHILD);
+        while c != 0 {
+            if shown(c) { region::cut(out, surface_rect(s, c)); }
+            c = peek(c + W_NEXT);
+        }
+    }
+    out
+}
+
+fn update_of(w: u64) -> u64 {
+    let mut u = peek(w + W_UPDATE);
+    if u == 0 { u = region::new(); poke(w + W_UPDATE, u); }
+    u
+}
+/// Adds an area of a window's client area, a region of its client coordinates or 0 for all of it, to what it must
+/// paint; and the same area to its children's, as `kids` says.
+pub fn invalidate<S: Sys>(s: &S, w: u64, area: u64, erase: bool, kids: u64, frame: bool) {
+    if w == 0 || !shown(w) { return; }
+    let client = window::client_rect(w);
+    let u = update_of(w);
+    if area == 0 { region::add(u, client); } else {
+        let a = region::copied(area);
+        region::and_rect(a, client);
+        region::combine(u, u, a, 2);
+        region::free(a);
+    }
+    let mut f = peek(w + W_FLAGS);
+    if erase { f |= F_ERASE; }
+    if frame { f |= F_NCPAINT; }
+    poke(w + W_FLAGS, f);
+    if peek(w + W_THREAD) != s.thread() { window::wake_owner(s, w); }
+    if kids == KIDS_NONE || (kids == KIDS_BY_STYLE && peek(w + W_STYLE) & WS_CLIPCHILDREN != 0) { return; }
+    let mut c = peek(w + W_CHILD);
+    while c != 0 {
+        if shown(c) {
+            let cr = window::rect_in_parent(c);
+            let (ox, oy) = (cr.l + peek(c + W_CL) as i64, cr.t + peek(c + W_CT) as i64);
+            if area == 0 { invalidate(s, c, 0, erase, kids, true); } else if region::touches(area, cr) {
+                let sub = region::copied(area);
+                region::and_rect(sub, cr);
+                region::offset(sub, -ox, -oy);
+                invalidate(s, c, sub, erase, kids, true);
+                region::free(sub);
+            }
+        }
+        c = peek(c + W_NEXT);
+    }
+}
+fn invalidate_rect<S: Sys>(s: &S, w: u64, r: Rect, erase: bool, kids: u64, frame: bool) {
+    let a = region::of(r);
+    invalidate(s, w, a, erase, kids, frame);
+    region::free(a);
+}
+/// All of a window and its children, frame and all.
+pub fn invalidate_all<S: Sys>(s: &S, w: u64, erase: bool) { invalidate(s, w, 0, erase, KIDS_ALL, true); }
+/// What a window that moved or went away showed of its parent: `r` in the parent's client coordinates.
+pub fn invalidate_parent_area<S: Sys>(s: &S, p: u64, r: Rect) {
+    if p == 0 || p == window::desktop(s) || p == window::message_root(s) { return; }
+    invalidate_rect(s, p, r, true, KIDS_ALL, false);
+}
+/// Takes an area away from what a window must paint, or all of it and its flags.
+pub fn validate<S: Sys>(s: &S, w: u64, area: u64, kids: u64) {
+    let u = peek(w + W_UPDATE);
+    if area == 0 {
+        if u != 0 { region::clear(u); }
+        poke(w + W_FLAGS, peek(w + W_FLAGS) & !(F_ERASE | F_NCPAINT | F_INTERNAL_PAINT));
+    } else if u != 0 {
+        region::combine(u, u, area, 4);
+        if region::is_empty(u) { poke(w + W_FLAGS, peek(w + W_FLAGS) & !F_ERASE); }
+    }
+    if kids == KIDS_NONE || (kids == KIDS_BY_STYLE && peek(w + W_STYLE) & WS_CLIPCHILDREN != 0) { return; }
+    let mut c = peek(w + W_CHILD);
+    while c != 0 {
+        let cr = window::rect_in_parent(c);
+        if area == 0 { validate(s, c, 0, kids); } else if region::touches(area, cr) {
+            let sub = region::copied(area);
+            region::and_rect(sub, cr);
+            region::offset(sub, -(cr.l + peek(c + W_CL) as i64), -(cr.t + peek(c + W_CT) as i64));
+            validate(s, c, sub, kids);
+            region::free(sub);
+        }
+        c = peek(c + W_NEXT);
+    }
+}
+pub fn validate_all<S: Sys>(s: &S, w: u64) { validate(s, w, 0, KIDS_NONE); }
+fn wants_paint(w: u64) -> bool {
+    let u = peek(w + W_UPDATE);
+    (u != 0 && !region::is_empty(u)) || peek(w + W_FLAGS) & (F_NCPAINT | F_INTERNAL_PAINT) != 0
+}
+/// The first of this thread's windows, parents before children and from the top, that must be painted; inside
+/// `filter` and its children if it isn't 0.
+pub fn needs_paint<S: Sys>(s: &S, filter: u64) -> u64 {
+    let me = s.thread();
+    let mut t = peek(window::desktop(s) + W_CHILD);
+    while t != 0 {
+        if shown(t) {
+            let f = first_in(t, me, filter, filter == 0);
+            if f != 0 { return f; }
+        }
+        t = peek(t + W_NEXT);
+    }
+    0
+}
+fn first_in(w: u64, me: u64, filter: u64, inside: bool) -> u64 {
+    let inside = inside || w == filter;
+    if inside && peek(w + W_THREAD) == me && wants_paint(w) { return w; }
+    let mut c = peek(w + W_CHILD);
+    while c != 0 {
+        if shown(c) { let f = first_in(c, me, filter, inside); if f != 0 { return f; } }
+        c = peek(c + W_NEXT);
+    }
+    0
+}
+/// Paints a window and its children now, as UpdateWindow does.
+pub fn update_now<S: Sys>(s: &S, w: u64) -> Result<(), Fault> { update_tree(s, w, true) }
+fn update_tree<S: Sys>(s: &S, w: u64, kids: bool) -> Result<(), Fault> {
+    let h = handle(w);
+    if !shown(w) { return Ok(()); }
+    if wants_paint(w) {
+        let _ = window::send(s, w, WM_PAINT, 0, 0)?;
+        if record(s, h) == 0 { return Ok(()); }
+        // A procedure that doesn't paint has its window counted as painted.
+        if wants_paint(w) { validate_all(s, w); }
+    }
+    if !kids { return Ok(()); }
+    let list = window::children_list(w);
+    let mut i = 0u64;
+    loop {
+        let c = peek(list + 8 * i);
+        if c == 0 { break; }
+        if record(s, handle(c)) != 0 { update_tree(s, c, true)?; }
+        i += 1;
+    }
+    crate::own::give_back(list);
+    Ok(())
+}
+/// Draws the frame and erases the background now, of a window and its children.
+fn erase_now<S: Sys>(s: &S, w: u64, kids: bool) -> Result<(), Fault> {
+    if !shown(w) { return Ok(()); }
+    let f = peek(w + W_FLAGS);
+    if f & F_NCPAINT != 0 { poke(w + W_FLAGS, f & !F_NCPAINT); let _ = window::send(s, w, WM_NCPAINT, 1, 0)?; }
+    if peek(w + W_FLAGS) & F_ERASE != 0 {
+        poke(w + W_FLAGS, peek(w + W_FLAGS) & !F_ERASE);
+        let u = region::copied(update_of(w));
+        let (x, y) = client_in_surface(s, w);
+        region::offset(u, x, y);
+        let dc = crate::gdi::paint_dc(s, w, u);
+        let _ = window::send(s, w, WM_ERASEBKGND, dc, 0)?;
+        crate::gdi::release(s, dc);
+    }
+    if !kids { return Ok(()); }
+    let mut c = peek(w + W_CHILD);
+    while c != 0 { erase_now(s, c, true)?; c = peek(c + W_NEXT); }
+    Ok(())
+}
+
+// BeginPaint and EndPaint.
+
+/// BeginPaint: the frame drawn, the background erased, and a DC that draws only on what needed painting, which is
+/// now counted as painted. PAINTSTRUCT: hdc 0, fErase 8, rcPaint 12, fRestore 28, fIncUpdate 32, rgbReserved 36.
+pub fn BeginPaint<S: Sys>(s: &S, h: u64, ps: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    s.clear(ps, 72)?;
+    crate::caret::hide_for_paint(s, w);
+    let f = peek(w + W_FLAGS);
+    if f & F_NCPAINT != 0 {
+        poke(w + W_FLAGS, f & !F_NCPAINT);
+        let _ = window::send(s, w, WM_NCPAINT, 1, 0)?;
+        if record(s, h) == 0 { return Ok(0); }
+    }
+    let u = region::copied(update_of(w));
+    region::and_rect(u, window::client_rect(w));
+    let erase = peek(w + W_FLAGS) & F_ERASE != 0;
+    validate_all(s, w);
+    let bounds = region::bounds(u);
+    let (x, y) = client_in_surface(s, w);
+    region::offset(u, x, y);
+    let dc = crate::gdi::paint_dc(s, w, u);
+    let mut not_erased = 0u64;
+    if erase {
+        let r = window::send(s, w, WM_ERASEBKGND, dc, 0)?;
+        if r == 0 { not_erased = 1; }
+    }
+    s.w64(ps, dc)?;
+    s.w32(ps + 8, not_erased)?;
+    window::write_rect(s, ps + 12, if bounds.empty() { Rect::new(0, 0, 0, 0) } else { bounds })?;
+    Ok(dc)
+}
+pub fn EndPaint<S: Sys>(s: &S, h: u64, ps: u64) -> Answer {
+    let dc = s.r64(ps)?;
+    crate::gdi::release(s, dc);
+    let w = record(s, h);
+    if w != 0 { crate::caret::show_after_paint(s, w); }
+    Ok(1)
+}
+
+// Update regions.
+
+pub fn GetUpdateRect<S: Sys>(s: &S, h: u64, to: u64, erase: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let u = update_of(w);
+    let b = if region::is_empty(u) { Rect::new(0, 0, 0, 0) } else { region::bounds(u) };
+    if to != 0 { window::write_rect(s, to, b)?; }
+    if erase & 0xFFFFFFFF != 0 && !b.empty() { erase_now(s, w, false)?; }
+    Ok(if b.empty() { 0 } else { 1 })
+}
+pub fn GetUpdateRgn<S: Sys>(s: &S, h: u64, rgn: u64, erase: u64) -> Answer {
+    let w = record(s, h);
+    let r = crate::gdi::region_of(s, rgn);
+    if w == 0 || r == 0 { return Ok(0); }
+    let u = update_of(w);
+    region::assign(r, u);
+    if erase & 0xFFFFFFFF != 0 && !region::is_empty(u) { erase_now(s, w, false)?; }
+    Ok(if region::is_empty(r) { 1 } else if region::count(r) == 1 { 2 } else { 3 })
+}
+/// ExcludeUpdateRgn: the window's update region taken out of what a DC of its may draw on.
+pub fn ExcludeUpdateRgn<S: Sys>(s: &S, dc: u64, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let u = region::copied(update_of(w));
+    let o = crate::gdi::region_object(s, u);
+    let r = crate::gdi::ExtSelectClipRgn(s, dc, o, 4)?;
+    let _ = crate::gdi::DeleteObject(s, o)?;
+    Ok(r)
+}
+/// Every top-level window of the process's, for InvalidateRect and its kin with no window.
+fn each_top<S: Sys>(s: &S, erase: bool) {
+    let mut t = peek(window::desktop(s) + W_CHILD);
+    while t != 0 { invalidate(s, t, 0, erase, KIDS_ALL, true); t = peek(t + W_NEXT); }
+}
+pub fn InvalidateRect<S: Sys>(s: &S, h: u64, at: u64, erase: u64) -> Answer {
+    let erase = erase & 0xFFFFFFFF != 0;
+    if h == 0 { each_top(s, erase); return Ok(1); }
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if at == 0 { invalidate(s, w, 0, erase, KIDS_BY_STYLE, false); }
+    else { invalidate_rect(s, w, window::read_rect(s, at)?, erase, KIDS_BY_STYLE, false); }
+    Ok(1)
+}
+pub fn InvalidateRgn<S: Sys>(s: &S, h: u64, rgn: u64, erase: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let r = if rgn != 0 { crate::gdi::region_of(s, rgn) } else { 0 };
+    if rgn != 0 && r == 0 { return Ok(0); }
+    invalidate(s, w, r, erase & 0xFFFFFFFF != 0, KIDS_BY_STYLE, false);
+    Ok(1)
+}
+pub fn ValidateRect<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    if h == 0 { each_top(s, true); return Ok(1); }
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if at == 0 { validate(s, w, 0, KIDS_NONE); } else {
+        let a = region::of(window::read_rect(s, at)?);
+        validate(s, w, a, KIDS_BY_STYLE);
+        region::free(a);
+    }
+    Ok(1)
+}
+pub fn ValidateRgn<S: Sys>(s: &S, h: u64, rgn: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let r = if rgn != 0 { crate::gdi::region_of(s, rgn) } else { 0 };
+    validate(s, w, r, KIDS_BY_STYLE);
+    Ok(1)
+}
+/// RedrawWindow: invalidating or validating, and painting now, by its flags.
+pub fn RedrawWindow<S: Sys>(s: &S, h: u64, at: u64, rgn: u64, flags: u64) -> Answer {
+    let flags = flags & 0xFFFFFFFF;
+    if h == 0 {
+        let mut t = peek(window::desktop(s) + W_CHILD);
+        while t != 0 {
+            let next = peek(t + W_NEXT);
+            redraw(s, t, 0, flags | RDW_ALLCHILDREN)?;
+            t = next;
+        }
+        return Ok(1);
+    }
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let area = if at != 0 { region::of(window::read_rect(s, at)?) } else if rgn != 0 {
+        let r = crate::gdi::region_of(s, rgn);
+        if r == 0 { 0 } else { region::copied(r) }
+    } else { 0 };
+    let r = redraw(s, w, area, flags);
+    region::free(area);
+    r?;
+    Ok(1)
+}
+fn redraw<S: Sys>(s: &S, w: u64, area: u64, flags: u64) -> Result<(), Fault> {
+    let kids = if flags & RDW_ALLCHILDREN != 0 { KIDS_ALL } else if flags & RDW_NOCHILDREN != 0 { KIDS_NONE } else { KIDS_BY_STYLE };
+    if flags & RDW_INVALIDATE != 0 {
+        invalidate(s, w, area, flags & RDW_ERASE != 0 && flags & RDW_NOERASE == 0, kids, flags & RDW_FRAME != 0);
+        if flags & RDW_INTERNALPAINT != 0 { poke(w + W_FLAGS, peek(w + W_FLAGS) | F_INTERNAL_PAINT); }
+    } else if flags & RDW_INTERNALPAINT != 0 { poke(w + W_FLAGS, peek(w + W_FLAGS) | F_INTERNAL_PAINT); }
+    if flags & RDW_VALIDATE != 0 {
+        validate(s, w, area, kids);
+        let mut f = peek(w + W_FLAGS);
+        if flags & RDW_NOFRAME != 0 { f &= !F_NCPAINT; }
+        if flags & RDW_NOERASE != 0 { f &= !F_ERASE; }
+        if flags & RDW_NOINTERNALPAINT != 0 { f &= !F_INTERNAL_PAINT; }
+        poke(w + W_FLAGS, f);
+    }
+    if flags & RDW_UPDATENOW != 0 { update_tree(s, w, kids != KIDS_NONE)?; }
+    else if flags & RDW_ERASENOW != 0 { erase_now(s, w, kids != KIDS_NONE)?; }
+    Ok(())
+}
+pub fn UpdateWindow<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    update_now(s, w)?;
+    Ok(1)
+}
+/// LockWindowUpdate. Partial: drawing isn't held back.
+pub fn LockWindowUpdate<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
+
+// DCs of windows.
+
+pub fn GetDC<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return Ok(crate::gdi::get_dc(s, 0, false, false)); }
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    Ok(crate::gdi::get_dc(s, w, false, peek(w + W_STYLE) & WS_CLIPCHILDREN != 0))
+}
+pub fn GetWindowDC<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return Ok(crate::gdi::get_dc(s, 0, false, false)); }
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    Ok(crate::gdi::get_dc(s, w, true, false))
+}
+/// GetDCEx: DCX_WINDOW 1, DCX_CLIPCHILDREN 8, DCX_EXCLUDERGN 0x40, DCX_INTERSECTRGN 0x80, DCX_INTERSECTUPDATE 0x200.
+/// The region is in the screen's coordinates, as WM_NCPAINT's is.
+pub fn GetDCEx<S: Sys>(s: &S, h: u64, rgn: u64, flags: u64) -> Answer {
+    if h == 0 { return Ok(crate::gdi::get_dc(s, 0, false, false)); }
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let whole = flags & 1 != 0;
+    let dc = crate::gdi::get_dc(s, w, whole, flags & 8 != 0 || (!whole && peek(w + W_STYLE) & WS_CLIPCHILDREN != 0));
+    let r = if rgn > 1 { crate::gdi::region_of(s, rgn) } else { 0 };
+    if r != 0 && flags & 0xC0 != 0 {
+        let c = region::copied(r);
+        let (x, y) = if whole { window::window_origin(s, w) } else { window::client_origin(s, w) };
+        region::offset(c, -x, -y);
+        let o = crate::gdi::region_object(s, c);
+        let _ = crate::gdi::ExtSelectClipRgn(s, dc, o, if flags & 0x80 != 0 { 1 } else { 4 })?;
+        let _ = crate::gdi::DeleteObject(s, o)?;
+    }
+    if flags & 0x200 != 0 {
+        let u = region::copied(update_of(w));
+        if whole { region::offset(u, peek(w + W_CL) as i64, peek(w + W_CT) as i64); }
+        let o = crate::gdi::region_object(s, u);
+        let _ = crate::gdi::ExtSelectClipRgn(s, dc, o, 1)?;
+        let _ = crate::gdi::DeleteObject(s, o)?;
+        if flags & 0x200000 != 0 { validate_all(s, w); }
+    }
+    Ok(dc)
+}
+pub fn ReleaseDC<S: Sys>(s: &S, _h: u64, dc: u64) -> Answer { Ok(if crate::gdi::release(s, dc) { 1 } else { 0 }) }
+pub fn WindowFromDC<S: Sys>(s: &S, dc: u64) -> Answer { Ok(handle(crate::gdi::window_of_dc(s, dc))) }
+
+// Scrolling.
+
+/// ScrollWindowEx: the client area's pixels in `scroll` moved by dx and dy, only inside `clip`; what they uncover is
+/// given back, and invalidated with SW_INVALIDATE. The update region moves with them.
+pub fn ScrollWindowEx<S: Sys>(s: &S, h: u64, dx: u64, dy: u64, scroll_at: u64, clip_at: u64, rgn: u64, rect_at: u64, flags: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let (dx, dy) = (signed32(dx) as i64, signed32(dy) as i64);
+    let client = window::client_rect(w);
+    let scroll = if scroll_at != 0 { window::read_rect(s, scroll_at)?.and(client) } else { client };
+    let clip = if clip_at != 0 { window::read_rect(s, clip_at)?.and(client) } else { client };
+    let target = scroll.and(clip);
+    // The pixels that can be moved: those seen now, to where they will be seen.
+    let clip_children = peek(w + W_STYLE) & WS_CLIPCHILDREN != 0;
+    let vis = visible(s, w, false, clip_children);
+    let (cx, cy) = client_in_surface(s, w);
+    region::offset(vis, -cx, -cy);
+    let good = region::copied(vis);
+    region::and_rect(good, scroll);
+    region::offset(good, dx, dy);
+    region::and_rect(good, target);
+    region::combine(good, good, vis, 1);
+    if !region::is_empty(good) && (dx != 0 || dy != 0) {
+        let dc = crate::gdi::get_dc(s, w, false, clip_children);
+        let o = crate::gdi::region_object(s, region::copied(good));
+        let _ = crate::gdi::SelectClipRgn(s, dc, o)?;
+        let _ = crate::gdi::DeleteObject(s, o)?;
+        let _ = crate::gdi::BitBlt(s, dc, (scroll.l + dx) as u64, (scroll.t + dy) as u64, scroll.width() as u64, scroll.height() as u64,
+                                   dc, scroll.l as u64, scroll.t as u64, 0xCC0020)?;
+        crate::gdi::release(s, dc);
+    }
+    // What was to be painted moves too.
+    let u = update_of(w);
+    if !region::is_empty(u) {
+        let moved = region::copied(u);
+        region::and_rect(moved, scroll);
+        region::offset(moved, dx, dy);
+        region::and_rect(moved, target);
+        region::cut(u, target);
+        region::combine(u, u, moved, 2);
+        region::free(moved);
+    }
+    let bad = region::of(target);
+    region::combine(bad, bad, good, 4);
+    if flags & SW_INVALIDATE != 0 && !region::is_empty(bad) { invalidate(s, w, bad, flags & SW_ERASE != 0, KIDS_BY_STYLE, false); }
+    if flags & SW_SCROLLCHILDREN != 0 {
+        let list = window::children_list(w);
+        let mut i = 0u64;
+        loop {
+            let c = peek(list + 8 * i);
+            if c == 0 { break; }
+            let r = window::rect_in_parent(c);
+            if scroll_at == 0 || r.and(scroll).width() > 0 {
+                let _ = window::SetWindowPos(s, handle(c), 0, (r.l + dx) as u64, (r.t + dy) as u64, 0, 0,
+                                             window::SWP_NOZORDER | window::SWP_NOSIZE | window::SWP_NOACTIVATE | window::SWP_NOREDRAW)?;
+                if clip_children { invalidate_all(s, c, true); }
+            }
+            i += 1;
+        }
+        crate::own::give_back(list);
+    }
+    let kind = if region::is_empty(bad) { 1 } else if region::count(bad) == 1 { 2 } else { 3 };
+    let r = crate::gdi::region_of(s, rgn);
+    if rgn != 0 && r != 0 { region::assign(r, bad); }
+    if rect_at != 0 { window::write_rect(s, rect_at, if region::is_empty(bad) { Rect::new(0, 0, 0, 0) } else { region::bounds(bad) })?; }
+    region::free(bad);
+    region::free(good);
+    region::free(vis);
+    Ok(kind)
+}
+pub fn ScrollWindow<S: Sys>(s: &S, h: u64, dx: u64, dy: u64, scroll_at: u64, clip_at: u64) -> Answer {
+    let flags = SW_INVALIDATE | SW_ERASE | if scroll_at == 0 { SW_SCROLLCHILDREN } else { 0 };
+    let r = ScrollWindowEx(s, h, dx, dy, scroll_at, clip_at, 0, 0, flags)?;
+    Ok(if r == 0 { 0 } else { 1 })
+}
+/// ScrollDC: a DC's pixels moved, and what they uncover given back in its logical coordinates.
+pub fn ScrollDC<S: Sys>(s: &S, dc: u64, dx: u64, dy: u64, scroll_at: u64, clip_at: u64, rgn: u64, rect_at: u64) -> Answer {
+    let (dx, dy) = (signed32(dx) as i64, signed32(dy) as i64);
+    let box_rect = crate::gdi::clip_box(s, dc);
+    let scroll = if scroll_at != 0 { window::read_rect(s, scroll_at)? } else { box_rect };
+    let clip = if clip_at != 0 { window::read_rect(s, clip_at)? } else { box_rect };
+    let target = scroll.and(clip);
+    let saved = crate::gdi::SaveDC(s, dc)?;
+    let _ = crate::gdi::IntersectClipRect(s, dc, target.l as u64, target.t as u64, target.r as u64, target.b as u64)?;
+    let _ = crate::gdi::BitBlt(s, dc, (scroll.l + dx) as u64, (scroll.t + dy) as u64, scroll.width() as u64, scroll.height() as u64,
+                               dc, scroll.l as u64, scroll.t as u64, 0xCC0020)?;
+    let _ = crate::gdi::RestoreDC(s, dc, saved)?;
+    let bad = region::of(target);
+    region::cut(bad, scroll.moved(dx, dy).and(target));
+    let r = crate::gdi::region_of(s, rgn);
+    if rgn != 0 && r != 0 { region::assign(r, bad); }
+    if rect_at != 0 { window::write_rect(s, rect_at, if region::is_empty(bad) { Rect::new(0, 0, 0, 0) } else { region::bounds(bad) })?; }
+    region::free(bad);
+    Ok(1)
+}
+
+/// SetWindowRgn. Partial: the window keeps its rectangle's shape; the region is taken and freed, as Windows takes
+/// it.
+pub fn SetWindowRgn<S: Sys>(s: &S, h: u64, rgn: u64, redraw: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    if rgn != 0 { let _ = crate::gdi::DeleteObject(s, rgn)?; }
+    if redraw & 0xFFFFFFFF != 0 { invalidate_all(s, w, true); }
+    Ok(1)
+}
+pub fn GetWindowRgn<S: Sys>(_s: &S, _h: u64, _rgn: u64) -> Answer { Ok(0) }
+pub fn GetWindowRgnBox<S: Sys>(_s: &S, _h: u64, _to: u64) -> Answer { Ok(0) }
+pub fn DrawAnimatedRects<S: Sys>(_s: &S, _h: u64, _id: u64, _from: u64, _to: u64) -> Answer { Ok(1) }

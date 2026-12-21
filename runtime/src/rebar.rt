@@ -1,0 +1,708 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The rebar, ReBarWindow32: bands in rows along its parent's top, each with a gripper, a header of text and image,
+//! and a child window (often a toolbar) placed inside; bands moved and sized by dragging their grippers, minimized
+//! and maximized, broken onto new rows; chevrons for children cut short. It passes its children's WM_COMMAND and
+//! WM_NOTIFY on to its own parent. Vertical rebars (CCS_VERT) are laid out down the side.
+
+use crate::common::{self, begin, end, redraw, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const R_BANDS: u64 = 0;
+const R_COUNT: u64 = 8;
+const R_ROOM: u64 = 16;
+const R_IMAGES: u64 = 24;
+const R_BK: u64 = 32;
+const R_FG: u64 = 40;
+const R_HEIGHT: u64 = 48;
+const R_ROWS: u64 = 56;
+const R_DRAG: u64 = 64;
+const R_DRAG_X: u64 = 72;
+const R_DRAG_CX: u64 = 80;
+const R_TIPS: u64 = 88;
+const R_EX: u64 = 96;
+const R_INIT: u64 = 104;
+const R_LAYING: u64 = 112;
+const R_HOT_CHEVRON: u64 = 120;
+const R_SIZE: u64 = 128;
+
+// A band.
+const D_STYLE: u64 = 0;
+const D_FORE: u64 = 8;
+const D_BACK: u64 = 16;
+const D_TEXT: u64 = 24;
+const D_COUNT: u64 = 32;
+const D_IMAGE: u64 = 40;
+const D_CHILD: u64 = 48;
+const D_MIN_W: u64 = 56;
+const D_MIN_H: u64 = 64;
+const D_CX: u64 = 72;
+const D_BITMAP: u64 = 80;
+const D_ID: u64 = 88;
+const D_CHILD_H: u64 = 96;
+const D_MAX_H: u64 = 104;
+const D_INTEGRAL: u64 = 112;
+const D_IDEAL: u64 = 120;
+const D_PARAM: u64 = 128;
+const D_HEADER: u64 = 136;
+const D_L: u64 = 144;
+const D_T: u64 = 152;
+const D_R: u64 = 160;
+const D_B: u64 = 168;
+const D_ROW: u64 = 176;
+const D_CHEVRON: u64 = 184;
+const D_SIZE: u64 = 192;
+
+const RBBS_BREAK: u64 = 1;
+const RBBS_FIXEDSIZE: u64 = 2;
+const RBBS_CHILDEDGE: u64 = 4;
+const RBBS_HIDDEN: u64 = 8;
+const RBBS_VARIABLEHEIGHT: u64 = 0x40;
+const RBBS_GRIPPERALWAYS: u64 = 0x80;
+const RBBS_NOGRIPPER: u64 = 0x100;
+const RBBS_USECHEVRON: u64 = 0x200;
+const RBBS_HIDETITLE: u64 = 0x400;
+const RBBS_TOPALIGN: u64 = 0x800;
+
+const RBS_VARHEIGHT: u64 = 0x200;
+const RBS_BANDBORDERS: u64 = 0x400;
+const RBS_FIXEDORDER: u64 = 0x800;
+const RBS_AUTOSIZE: u64 = 0x2000;
+const RBS_DBLCLKTOGGLE: u64 = 0x8000;
+const CCS_BOTTOM: u64 = 3;
+const CCS_NORESIZE: u64 = 4;
+const CCS_NOPARENTALIGN: u64 = 8;
+const CCS_NODIVIDER: u64 = 0x40;
+const CCS_VERT: u64 = 0x80;
+
+const RBN_HEIGHTCHANGE: u64 = 0xFFFFFCC1;
+const RBN_LAYOUTCHANGED: u64 = 0xFFFFFCBF;
+const RBN_AUTOSIZE: u64 = 0xFFFFFCBE;
+const RBN_BEGINDRAG: u64 = 0xFFFFFCBD;
+const RBN_ENDDRAG: u64 = 0xFFFFFCBC;
+const RBN_DELETINGBAND: u64 = 0xFFFFFCBB;
+const RBN_DELETEDBAND: u64 = 0xFFFFFCBA;
+const RBN_CHILDSIZE: u64 = 0xFFFFFCB9;
+const RBN_CHEVRONPUSHED: u64 = 0xFFFFFCB7;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const GRIPPER: i64 = 10;
+const CHEVRON: i64 = 14;
+const MARGIN: i64 = 2;
+
+fn make(w: u64) -> u64 {
+    let r = common::state(w, R_SIZE);
+    if peek(r + R_INIT) == 0 {
+        poke(r + R_INIT, 1);
+        poke(r + R_BK, 0xFFFFFFFF);
+        poke(r + R_FG, 0xFFFFFFFF);
+        poke(r + R_DRAG, NONE);
+        poke(r + R_HOT_CHEVRON, NONE);
+    }
+    r
+}
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn count(r: u64) -> u64 { peek(r + R_COUNT) }
+fn band(r: u64, i: u64) -> u64 { peek(r + R_BANDS) + D_SIZE * i }
+fn vertical(w: u64) -> bool { st(w) & CCS_VERT != 0 }
+fn hidden(d: u64) -> bool { peek(d + D_STYLE) & RBBS_HIDDEN != 0 }
+fn rect_of(d: u64) -> Rect { Rect::new(peek(d + D_L) as i64, peek(d + D_T) as i64, peek(d + D_R) as i64, peek(d + D_B) as i64) }
+fn set_rect(d: u64, r: Rect) { poke(d + D_L, r.l as u64); poke(d + D_T, r.t as u64); poke(d + D_R, r.r as u64); poke(d + D_B, r.b as u64); }
+
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let r = peek(w + window::W_STATE);
+    if r == 0 { return; }
+    let mut i = 0u64;
+    while i < count(r) { drop_text(peek(band(r, i) + D_TEXT)); i += 1; }
+    if peek(r + R_BANDS) != 0 { give_back(peek(r + R_BANDS)); }
+    give_back(r);
+    poke(w + window::W_STATE, 0);
+    let _ = s;
+}
+
+// Layout.
+
+fn has_gripper(w: u64, r: u64, d: u64) -> bool {
+    let style = peek(d + D_STYLE);
+    if style & RBBS_NOGRIPPER != 0 { return false; }
+    if style & RBBS_GRIPPERALWAYS != 0 { return true; }
+    if style & RBBS_FIXEDSIZE != 0 { return false; }
+    // One band alone doesn't need one.
+    let mut shown = 0u64;
+    let mut i = 0u64;
+    while i < count(r) { if !hidden(band(r, i)) { shown += 1; } i += 1; }
+    let _ = w;
+    shown > 1
+}
+/// The header's width: the gripper, the image and the text, or cxHeader when given.
+fn header_width<S: Sys>(s: &S, w: u64, r: u64, d: u64) -> i64 {
+    if peek(d + D_HEADER) != NONE { return peek(d + D_HEADER) as i64; }
+    let mut x = if has_gripper(w, r, d) { GRIPPER } else { MARGIN };
+    let il = crate::imagelist::list(s, peek(r + R_IMAGES));
+    if il != 0 && peek(d + D_IMAGE) != 0xFFFFFFFF { let (iw, _) = crate::imagelist::size(il); x += iw + 2; }
+    let t = wide(peek(d + D_TEXT), peek(d + D_COUNT));
+    if t.count > 0 && peek(d + D_STYLE) & RBBS_HIDETITLE == 0 { x += common::text_width(s, w, t) + 4; }
+    x
+}
+/// A band's height: its child's least, or what it would have with RBBS_VARIABLEHEIGHT.
+fn band_height<S: Sys>(s: &S, w: u64, d: u64) -> i64 {
+    let mut h = peek(d + D_MIN_H) as i64;
+    if peek(d + D_STYLE) & RBBS_VARIABLEHEIGHT != 0 && peek(d + D_CHILD_H) as i64 > h { h = peek(d + D_CHILD_H) as i64; }
+    let lh = common::line_height(s, w);
+    let t = wide(peek(d + D_TEXT), peek(d + D_COUNT));
+    if t.count > 0 && lh > h { h = lh; }
+    if h < 1 { h = lh; }
+    h + 2 * MARGIN
+}
+/// A band's least width: its header and its child's least.
+fn least<S: Sys>(s: &S, w: u64, r: u64, d: u64) -> i64 {
+    header_width(s, w, r, d) + peek(d + D_MIN_W) as i64 + if peek(d + D_STYLE) & RBBS_USECHEVRON != 0 { CHEVRON } else { 0 } + MARGIN
+}
+fn layout<S: Sys>(s: &S, w: u64, r: u64) {
+    if peek(r + R_LAYING) != 0 { return; }
+    poke(r + R_LAYING, 1);
+    let c = window::client_rect(w);
+    let extent = if vertical(w) { c.height() } else { c.width() };
+    let extent = if extent <= 0 { 10000 } else { extent };
+    let border = if st(w) & RBS_BANDBORDERS != 0 { 2 } else { 0 };
+    // Rows: a band goes on a new row after a break, or when it would not fit at its least.
+    let n = count(r);
+    let mut row = 0u64;
+    let mut used = 0i64;
+    let mut first_in_row = true;
+    let mut i = 0u64;
+    while i < n {
+        let d = band(r, i);
+        if hidden(d) { i += 1; continue; }
+        let need = least(s, w, r, d);
+        if !first_in_row && (peek(d + D_STYLE) & RBBS_BREAK != 0 || used + need > extent) { row += 1; used = 0; first_in_row = true; }
+        poke(d + D_ROW, row);
+        used += if first_in_row { 0 } else { border } + need;
+        first_in_row = false;
+        i += 1;
+    }
+    let rows = if n == 0 { 0 } else { row + 1 };
+    poke(r + R_ROWS, rows);
+    // Each row: its bands' widths, the last stretching (or the others shrinking) to the edge.
+    let mut y = if st(w) & CCS_NODIVIDER == 0 && !vertical(w) { 2 } else { 0 };
+    let mut k = 0u64;
+    while k < rows {
+        let mut height = 0i64;
+        let mut want = 0i64;
+        let mut last = NONE;
+        let mut members = 0i64;
+        i = 0;
+        while i < n {
+            let d = band(r, i);
+            if !hidden(d) && peek(d + D_ROW) == k {
+                let h = band_height(s, w, d);
+                if h > height { height = h; }
+                let cx = peek(d + D_CX) as i64;
+                let l = least(s, w, r, d);
+                want += if cx > l { cx } else { l };
+                last = i;
+                members += 1;
+            }
+            i += 1;
+        }
+        let spare = extent - want - border * (members - 1);
+        let mut x = 0i64;
+        i = 0;
+        while i < n {
+            let d = band(r, i);
+            if !hidden(d) && peek(d + D_ROW) == k {
+                let l = least(s, w, r, d);
+                let cx = peek(d + D_CX) as i64;
+                let mut width = if cx > l { cx } else { l };
+                if i == last { width = extent - x; if width < l { width = l; } }
+                else if spare < 0 {
+                    // Too wide: this band gives up some of what is past its least.
+                    let over = -spare;
+                    let room = width - l;
+                    let give = if room < over { room } else { over };
+                    width -= give;
+                }
+                let box_r = if vertical(w) { Rect::new(y, x, y + height, x + width) } else { Rect::new(x, y, x + width, y + height) };
+                set_rect(d, box_r);
+                x += width + border;
+            }
+            i += 1;
+        }
+        y += height + if st(w) & RBS_BANDBORDERS != 0 { 2 } else { 0 };
+        k += 1;
+    }
+    let total = if rows == 0 { 0 } else { y };
+    place_children(s, w, r);
+    poke(r + R_LAYING, 0);
+    // A new height: RBN_HEIGHTCHANGE, and the rebar resized along its parent.
+    if total as u64 != peek(r + R_HEIGHT) {
+        poke(r + R_HEIGHT, total as u64);
+        fit_parent(s, w, r);
+        let _ = common::notify(s, w, RBN_HEIGHTCHANGE);
+    }
+}
+/// The child's place inside a band.
+fn child_rect<S: Sys>(s: &S, w: u64, r: u64, d: u64) -> Rect {
+    let b = rect_of(d);
+    let h = header_width(s, w, r, d);
+    let chevron = if peek(d + D_STYLE) & RBBS_USECHEVRON != 0 && peek(d + D_IDEAL) as i64 > band_inner(s, w, r, d) { CHEVRON } else { 0 };
+    poke(d + D_CHEVRON, if chevron > 0 { 1 } else { 0 });
+    if vertical(w) {
+        let x0 = b.l + MARGIN;
+        return Rect::new(x0, b.t + h, b.r - MARGIN, b.b - MARGIN - chevron);
+    }
+    let edge = if peek(d + D_STYLE) & RBBS_CHILDEDGE != 0 { 2 } else { 0 };
+    let ch = if peek(d + D_STYLE) & RBBS_VARIABLEHEIGHT != 0 { b.height() - 2 * MARGIN } else { let v = peek(d + D_MIN_H) as i64; if v > 0 && v < b.height() - 2 * MARGIN { v } else { b.height() - 2 * MARGIN } };
+    let top = if peek(d + D_STYLE) & RBBS_TOPALIGN != 0 { b.t + MARGIN } else { b.t + (b.height() - ch) / 2 };
+    Rect::new(b.l + h + edge, top, b.r - MARGIN - chevron - edge, top + ch)
+}
+fn band_inner<S: Sys>(s: &S, w: u64, r: u64, d: u64) -> i64 {
+    let b = rect_of(d);
+    (if vertical(w) { b.height() } else { b.width() }) - header_width(s, w, r, d) - MARGIN
+}
+fn place_children<S: Sys>(s: &S, w: u64, r: u64) {
+    let mut i = 0u64;
+    while i < count(r) {
+        let d = band(r, i);
+        let child = peek(d + D_CHILD);
+        let cw = record(s, child);
+        if cw != 0 {
+            if hidden(d) {
+                let _ = window::ShowWindow(s, child, 0);
+            } else {
+                let mut cr = child_rect(s, w, r, d);
+                // RBN_CHILDSIZE: NMREBARCHILDSIZE's uBand 24, wID 28, rcChild 32, rcBand 48; the parent may move it.
+                let mark = window::room_mark(s);
+                let nm = common::header(s, w, RBN_CHILDSIZE, 64);
+                poke32(nm + 24, i); poke32(nm + 28, peek(d + D_ID));
+                let _ = window::write_rect(s, nm + 32, cr);
+                let _ = window::write_rect(s, nm + 48, rect_of(d));
+                let _ = common::send_notify(s, w, 0, nm);
+                if let Ok(v) = window::read_rect(s, nm + 32) { cr = v; }
+                window::room_back(s, mark);
+                let now = window::rect_in_parent(cw);
+                if now.l != cr.l || now.t != cr.t || now.width() != cr.width() || now.height() != cr.height() || peek(cw + W_STYLE) & window::WS_VISIBLE == 0 {
+                    let _ = window::SetWindowPos(s, child, 0, (cr.l as u64) & 0xFFFFFFFF, (cr.t as u64) & 0xFFFFFFFF, nonneg(cr.width()), nonneg(cr.height()), window::SWP_NOZORDER | window::SWP_NOACTIVATE | window::SWP_SHOWWINDOW);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+fn nonneg(v: i64) -> u64 { if v < 0 { 0 } else { v as u64 } }
+/// Along the parent's top (or bottom, or side), as tall as the bands, unless CCS_NORESIZE or CCS_NOPARENTALIGN.
+fn fit_parent<S: Sys>(s: &S, w: u64, r: u64) {
+    let p = common::parent_of(w);
+    if p == 0 || st(w) & CCS_NORESIZE != 0 { return; }
+    let height = peek(r + R_HEIGHT) as i64;
+    let now = window::rect_in_parent(w);
+    let (x, y, cx, cy) = if st(w) & CCS_NOPARENTALIGN != 0 {
+        if vertical(w) { (now.l, now.t, height, now.height()) } else { (now.l, now.t, now.width(), height) }
+    } else {
+        let pc = window::client_rect(p);
+        if vertical(w) { (if st(w) & 3 == CCS_BOTTOM { pc.r - height } else { 0 }, 0, height, pc.height()) }
+        else { (0, if st(w) & 3 == CCS_BOTTOM { pc.b - height } else { 0 }, pc.width(), height) }
+    };
+    if now.l == x && now.t == y && now.width() == cx && now.height() == cy { return; }
+    let _ = window::SetWindowPos(s, handle(w), 0, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, nonneg(cx), nonneg(cy), window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+}
+fn changed<S: Sys>(s: &S, w: u64, r: u64) {
+    layout(s, w, r);
+    redraw(s, w);
+    let _ = common::notify(s, w, RBN_LAYOUTCHANGED);
+}
+
+// Painting.
+
+fn paint<S: Sys>(s: &S, w: u64, r: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    let bk = if peek(r + R_BK) == 0xFFFFFFFF { common::FACE } else { peek(r + R_BK) };
+    look::fill(s, dc, c, bk);
+    if st(w) & CCS_NODIVIDER == 0 && !vertical(w) { look::line(s, dc, c.l, c.t, c.r, c.t, 0xD8D8D8); }
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let mut i = 0u64;
+    while i < count(r) {
+        let d = band(r, i);
+        if !hidden(d) {
+            let b = rect_of(d);
+            if peek(d + D_BACK) != 0xFFFFFFFF && peek(d + D_BACK) != 0xFF000000 { look::fill(s, dc, b, peek(d + D_BACK)); }
+            if st(w) & RBS_BANDBORDERS != 0 {
+                look::line(s, dc, b.r, b.t + 1, b.r, b.b - 1, 0xC8C8C8);
+                look::line(s, dc, b.l, b.b, b.r, b.b, 0xC8C8C8);
+            }
+            let mut x = b.l;
+            if has_gripper(w, r, d) {
+                // Two columns of dots.
+                let mut y = b.t + 4;
+                while y < b.b - 4 { look::fill(s, dc, Rect::new(x + 3, y, x + 5, y + 2), 0xA0A0A0); look::fill(s, dc, Rect::new(x + 6, y + 2, x + 8, y + 4), 0xA0A0A0); y += 4; }
+                x += GRIPPER;
+            } else { x += MARGIN; }
+            let il = crate::imagelist::list(s, peek(r + R_IMAGES));
+            if il != 0 && peek(d + D_IMAGE) != 0xFFFFFFFF {
+                let (iw, ih) = crate::imagelist::size(il);
+                let _ = crate::imagelist::draw(s, il, peek(d + D_IMAGE), dc, x, b.t + (b.height() - ih) / 2, 0, 0, 0xFFFFFFFF, 0xFF000000, 1);
+                x += iw + 2;
+            }
+            let t = wide(peek(d + D_TEXT), peek(d + D_COUNT));
+            if t.count > 0 && peek(d + D_STYLE) & RBBS_HIDETITLE == 0 {
+                let fg = if peek(d + D_FORE) != 0xFFFFFFFF && peek(d + D_FORE) != 0xFF000000 { peek(d + D_FORE) } else if peek(r + R_FG) != 0xFFFFFFFF { peek(r + R_FG) } else { common::TEXT };
+                let _ = crate::gdi::SetTextColor(s, dc, fg);
+                let _ = look::draw_text(s, dc, t, Rect::new(x, b.t, x + common::text_width(s, w, t) + 4, b.b), 0x20 | 4 | 0x800);
+            }
+            if peek(d + D_CHEVRON) != 0 {
+                let cr = Rect::new(b.r - CHEVRON - MARGIN, b.t + MARGIN, b.r - MARGIN, b.b - MARGIN);
+                if peek(r + R_HOT_CHEVRON) == i { look::fill(s, dc, cr, common::HOT); look::frame(s, dc, cr, 0xC8C8C8); }
+                let mid = cr.l + cr.width() / 2;
+                let cy = cr.t + cr.height() / 2;
+                look::line(s, dc, mid - 3, cy - 3, mid, cy, common::TEXT); look::line(s, dc, mid, cy, mid - 4, cy + 4, common::TEXT);
+                look::line(s, dc, mid + 1, cy - 3, mid + 4, cy, common::TEXT); look::line(s, dc, mid + 4, cy, mid, cy + 4, common::TEXT);
+            }
+        }
+        i += 1;
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    Ok(())
+}
+
+// Bands.
+
+fn grow(r: u64, n: u64) {
+    if n <= peek(r + R_ROOM) { return; }
+    let room = if peek(r + R_ROOM) == 0 { 8 } else { 2 * peek(r + R_ROOM) };
+    let a = keep(D_SIZE * room);
+    if peek(r + R_BANDS) != 0 { copy(a, peek(r + R_BANDS), D_SIZE * count(r)); give_back(peek(r + R_BANDS)); }
+    poke(r + R_BANDS, a);
+    poke(r + R_ROOM, room);
+}
+/// REBARBANDINFO: cbSize 0, fMask 4, fStyle 8, clrFore 12, clrBack 16, lpText 24, cch 32, iImage 36, hwndChild 40,
+/// cxMinChild 48, cyMinChild 52, cx 56, hbmBack 64, wID 72, cyChild 76, cyMaxChild 80, cyIntegral 84, cxIdeal 88,
+/// lParam 96, cxHeader 104. Older programs give a smaller cbSize, without the fields past it.
+fn set_band<S: Sys>(s: &S, w: u64, r: u64, d: u64, at: u64, ansi: bool) -> Result<(), Fault> {
+    let size = s.r32(at)?;
+    let mask = s.r32(at + 4)?;
+    if mask & 1 != 0 { poke(d + D_STYLE, s.r32(at + 8)?); }
+    if mask & 2 != 0 { poke(d + D_FORE, s.r32(at + 12)?); poke(d + D_BACK, s.r32(at + 16)?); }
+    if mask & 4 != 0 { drop_text(peek(d + D_TEXT)); let (p, c) = keep_text(s, s.r64(at + 24)?, ansi)?; poke(d + D_TEXT, if p == common::CALLBACK { 0 } else { p }); poke(d + D_COUNT, if p == common::CALLBACK { 0 } else { c }); }
+    if mask & 8 != 0 { poke(d + D_IMAGE, s.r32(at + 36)?); }
+    if mask & 0x10 != 0 {
+        let old = peek(d + D_CHILD);
+        let child = s.r64(at + 40)?;
+        if old != 0 && old != child && record(s, old) != 0 { let _ = window::ShowWindow(s, old, 0); }
+        poke(d + D_CHILD, child);
+        // The child becomes the rebar's.
+        if child != 0 && record(s, child) != 0 && window::GetParent(s, child)? != handle(w) { let _ = window::SetParent(s, child, handle(w)); }
+    }
+    if mask & 0x20 != 0 {
+        poke(d + D_MIN_W, s.r32(at + 48)?); poke(d + D_MIN_H, s.r32(at + 52)?);
+        if size >= 88 { poke(d + D_CHILD_H, s.r32(at + 76)?); poke(d + D_MAX_H, s.r32(at + 80)?); poke(d + D_INTEGRAL, s.r32(at + 84)?); }
+    }
+    if mask & 0x40 != 0 { poke(d + D_CX, s.r32(at + 56)?); }
+    if mask & 0x80 != 0 { poke(d + D_BITMAP, s.r64(at + 64)?); }
+    if mask & 0x100 != 0 { poke(d + D_ID, s.r32(at + 72)?); }
+    if mask & 0x200 != 0 && size >= 92 { poke(d + D_IDEAL, s.r32(at + 88)?); }
+    if mask & 0x400 != 0 && size >= 104 { poke(d + D_PARAM, s.r64(at + 96)?); }
+    if mask & 0x800 != 0 && size >= 108 { poke(d + D_HEADER, s.r32(at + 104)?); }
+    let _ = w;
+    Ok(())
+}
+fn get_band<S: Sys>(s: &S, r: u64, i: u64, at: u64, ansi: bool) -> Result<bool, Fault> {
+    if i >= count(r) || at == 0 { return Ok(false); }
+    let d = band(r, i);
+    let size = s.r32(at)?;
+    let mask = s.r32(at + 4)?;
+    if mask & 1 != 0 { s.w32(at + 8, peek(d + D_STYLE))?; }
+    if mask & 2 != 0 { s.w32(at + 12, peek(d + D_FORE) & 0xFFFFFFFF)?; s.w32(at + 16, peek(d + D_BACK) & 0xFFFFFFFF)?; }
+    if mask & 4 != 0 {
+        let to = s.r64(at + 24)?;
+        let room = s.r32(at + 32)?;
+        if to != 0 && room > 0 { let _ = common::give_text(s, to, room, wide(peek(d + D_TEXT), peek(d + D_COUNT)), ansi)?; }
+    }
+    if mask & 8 != 0 { s.w32(at + 36, peek(d + D_IMAGE) & 0xFFFFFFFF)?; }
+    if mask & 0x10 != 0 { s.w64(at + 40, peek(d + D_CHILD))?; }
+    if mask & 0x20 != 0 {
+        s.w32(at + 48, peek(d + D_MIN_W))?; s.w32(at + 52, peek(d + D_MIN_H))?;
+        if size >= 88 { s.w32(at + 76, peek(d + D_CHILD_H))?; s.w32(at + 80, peek(d + D_MAX_H))?; s.w32(at + 84, peek(d + D_INTEGRAL))?; }
+    }
+    if mask & 0x40 != 0 { let b = rect_of(d); s.w32(at + 56, if peek(d + D_CX) != 0 { peek(d + D_CX) } else { (b.width() as u64) & 0xFFFFFFFF })?; }
+    if mask & 0x80 != 0 { s.w64(at + 64, peek(d + D_BITMAP))?; }
+    if mask & 0x100 != 0 { s.w32(at + 72, peek(d + D_ID))?; }
+    if mask & 0x200 != 0 && size >= 92 { s.w32(at + 88, peek(d + D_IDEAL))?; }
+    if mask & 0x400 != 0 && size >= 104 { s.w64(at + 96, peek(d + D_PARAM))?; }
+    if mask & 0x800 != 0 && size >= 108 { s.w32(at + 104, peek(d + D_HEADER) & 0xFFFFFFFF)?; }
+    Ok(true)
+}
+fn insert<S: Sys>(s: &S, w: u64, r: u64, i: u64, at: u64, ansi: bool) -> Result<bool, Fault> {
+    if at == 0 { return Ok(false); }
+    let n = count(r);
+    let i = if i > n { n } else { i };
+    grow(r, n + 1);
+    let mut k = n;
+    while k > i { copy(band(r, k), band(r, k - 1), D_SIZE); k -= 1; }
+    let d = band(r, i);
+    fill(d, 0, D_SIZE);
+    poke(d + D_FORE, 0xFFFFFFFF);
+    poke(d + D_BACK, 0xFFFFFFFF);
+    poke(d + D_IMAGE, 0xFFFFFFFF);
+    poke(d + D_HEADER, NONE);
+    poke(r + R_COUNT, n + 1);
+    set_band(s, w, r, d, at, ansi)?;
+    changed(s, w, r);
+    Ok(true)
+}
+/// NMREBAR: dwMask 24, uBand 28, fStyle 32, wID 36, lParam 40.
+fn tell_band<S: Sys>(s: &S, w: u64, r: u64, code: u64, i: u64) -> u64 {
+    let d = band(r, i);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 48);
+    poke32(nm + 24, 1 | 2 | 4); poke32(nm + 28, i); poke32(nm + 32, peek(d + D_STYLE)); poke32(nm + 36, peek(d + D_ID)); poke(nm + 40, peek(d + D_PARAM));
+    let v = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    v
+}
+fn delete<S: Sys>(s: &S, w: u64, r: u64, i: u64) -> bool {
+    let n = count(r);
+    if i >= n { return false; }
+    let _ = tell_band(s, w, r, RBN_DELETINGBAND, i);
+    let d = band(r, i);
+    let child = peek(d + D_CHILD);
+    if record(s, child) != 0 { let _ = window::ShowWindow(s, child, 0); }
+    drop_text(peek(d + D_TEXT));
+    copy(band(r, i), band(r, i + 1), D_SIZE * (n - i - 1));
+    poke(r + R_COUNT, n - 1);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, RBN_DELETEDBAND, 48);
+    fill(nm + 24, 0, 24);
+    poke32(nm + 28, i);
+    let _ = common::send_notify(s, w, 0, nm);
+    window::room_back(s, mark);
+    changed(s, w, r);
+    true
+}
+fn hit<S: Sys>(s: &S, w: u64, r: u64, x: i64, y: i64) -> (u64, u64) {
+    // RBHT_NOWHERE 1, CAPTION 2, CLIENT 3, GRABBER 4, CHEVRON 8, SPLITTER 0x10.
+    let mut i = 0u64;
+    while i < count(r) {
+        let d = band(r, i);
+        let b = rect_of(d);
+        if !hidden(d) && b.has(x, y) {
+            if has_gripper(w, r, d) && (if vertical(w) { y < b.t + GRIPPER } else { x < b.l + GRIPPER }) { return (4, i); }
+            if peek(d + D_CHEVRON) != 0 && x >= b.r - CHEVRON - MARGIN { return (8, i); }
+            if (if vertical(w) { y } else { x }) < (if vertical(w) { b.t } else { b.l }) + header_width(s, w, r, d) { return (2, i); }
+            return (3, i);
+        }
+        i += 1;
+    }
+    (1, NONE)
+}
+/// A band at its least width, or its ideal (or as wide as it may be).
+fn min_max<S: Sys>(s: &S, w: u64, r: u64, i: u64, max: bool, ideal: bool) {
+    if i >= count(r) { return; }
+    let d = band(r, i);
+    if max {
+        let want = if ideal && peek(d + D_IDEAL) != 0 { header_width(s, w, r, d) + peek(d + D_IDEAL) as i64 + MARGIN } else { 100000 };
+        poke(d + D_CX, want as u64);
+        // The others in its row back to their least.
+        let row = peek(d + D_ROW);
+        let mut k = 0u64;
+        while k < count(r) { let o = band(r, k); if k != i && peek(o + D_ROW) == row && !ideal { poke(o + D_CX, 0); } k += 1; }
+    } else { poke(d + D_CX, 0); }
+    changed(s, w, r);
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let r = make(w);
+    if let Some(v) = common::common_message(s, w, m, wp, lp) { return Ok(v); }
+    match m {
+        0x01 => { common::created(s, w); layout(s, w, r); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, r, dc)?; end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        // The parent resized, or the rebar: its bands laid out again.
+        0x05 => { if peek(r + R_LAYING) == 0 { fit_parent(s, w, r); layout(s, w, r); redraw(s, w); } Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); changed(s, w, r); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        // Its children's commands and notifications go on to its parent.
+        0x111 | 0x4E | 0x2B | 0x2C => {
+            let p = common::notify_parent(s, w);
+            if p == 0 { return Ok(0); }
+            window::send(s, p, m, wp, lp)
+        }
+        0x201 => {
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let (part, i) = hit(s, w, r, x, y);
+            if part == 8 {
+                // RBN_CHEVRONPUSHED: NMREBARCHEVRON's uBand 24, wID 28, lParam 32, rc 40, lParamNM 56.
+                let d = band(r, i);
+                let b = rect_of(d);
+                let mark = window::room_mark(s);
+                let nm = common::header(s, w, RBN_CHEVRONPUSHED, 64);
+                poke32(nm + 24, i); poke32(nm + 28, peek(d + D_ID)); poke(nm + 32, peek(d + D_PARAM));
+                let _ = window::write_rect(s, nm + 40, Rect::new(b.r - CHEVRON - MARGIN, b.t, b.r, b.b));
+                poke(nm + 56, 0);
+                let _ = common::send_notify(s, w, 0, nm);
+                window::room_back(s, mark);
+                return Ok(0);
+            }
+            if part == 4 || part == 2 {
+                if peek(band(r, i) + D_STYLE) & RBBS_FIXEDSIZE != 0 { return Ok(0); }
+                // RBN_BEGINDRAG may refuse.
+                if tell_band(s, w, r, RBN_BEGINDRAG, i) & 0xFFFFFFFF != 0 { return Ok(0); }
+                poke(r + R_DRAG, i);
+                poke(r + R_DRAG_X, (if vertical(w) { y } else { x }) as u64);
+                let b = rect_of(band(r, i));
+                poke(r + R_DRAG_CX, (if vertical(w) { b.height() } else { b.width() }) as u64);
+                let _ = window::SetCapture(s, hw)?;
+            }
+            Ok(0)
+        }
+        0x203 => {
+            let (part, i) = hit(s, w, r, common::x_of(lp), common::y_of(lp));
+            if (part == 2 || part == 4) && i != NONE {
+                let d = band(r, i);
+                let b = rect_of(d);
+                let at_least = (if vertical(w) { b.height() } else { b.width() }) <= least(s, w, r, d) + 2;
+                min_max(s, w, r, i, at_least, st(w) & RBS_DBLCLKTOGGLE == 0);
+            }
+            Ok(0)
+        }
+        0x200 => {
+            let drag = peek(r + R_DRAG);
+            if drag != NONE && drag < count(r) {
+                let v = if vertical(w) { common::y_of(lp) } else { common::x_of(lp) };
+                let delta = v - peek(r + R_DRAG_X) as i64;
+                // Dragging the gripper moves the band's left edge: the band before it grows and this one shrinks.
+                let d = band(r, drag);
+                let row = peek(d + D_ROW);
+                let mut prev = NONE;
+                let mut k = 0u64;
+                while k < drag { let o = band(r, k); if !hidden(o) && peek(o + D_ROW) == row { prev = k; } k += 1; }
+                if prev != NONE {
+                    let p = band(r, prev);
+                    let pb = rect_of(p);
+                    let pl = least(s, w, r, p);
+                    let mut nw = (if vertical(w) { pb.height() } else { pb.width() }) + delta;
+                    if nw < pl { nw = pl; }
+                    poke(p + D_CX, nw as u64);
+                    poke(r + R_DRAG_X, v as u64);
+                    layout(s, w, r);
+                    redraw(s, w);
+                }
+                return Ok(0);
+            }
+            let (part, i) = hit(s, w, r, common::x_of(lp), common::y_of(lp));
+            let hot = if part == 8 { i } else { NONE };
+            if hot != peek(r + R_HOT_CHEVRON) {
+                poke(r + R_HOT_CHEVRON, hot);
+                redraw(s, w);
+                let mark = window::room_mark(s);
+                let tme = window::room(s, 24);
+                poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, hw); poke32(tme + 16, 0);
+                let _ = window::TrackMouseEvent(s, tme);
+                window::room_back(s, mark);
+            }
+            Ok(0)
+        }
+        0x2A3 => { if peek(r + R_HOT_CHEVRON) != NONE { poke(r + R_HOT_CHEVRON, NONE); redraw(s, w); } Ok(0) }
+        0x202 => {
+            if peek(r + R_DRAG) != NONE {
+                let i = peek(r + R_DRAG);
+                poke(r + R_DRAG, NONE);
+                let _ = window::ReleaseCapture(s)?;
+                if i < count(r) { let _ = tell_band(s, w, r, RBN_ENDDRAG, i); }
+                let _ = common::notify(s, w, RBN_LAYOUTCHANGED);
+            }
+            Ok(0)
+        }
+        0x215 => { poke(r + R_DRAG, NONE); Ok(0) }
+        0x401 | 0x40A => Ok(if insert(s, w, r, wp & 0xFFFFFFFF, lp, m == 0x401)? { 1 } else { 0 }),
+        0x402 => Ok(if delete(s, w, r, wp & 0xFFFFFFFF) { 1 } else { 0 }),
+        // RB_GETBARINFO / SETBARINFO: REBARINFO's cbSize 0, fMask 4 (RBIM_IMAGELIST 1), himl 8.
+        0x403 => { if lp != 0 && s.r32(lp + 4)? & 1 != 0 { s.w64(lp + 8, peek(r + R_IMAGES))?; } Ok(1) }
+        0x404 => { if lp != 0 && s.r32(lp + 4)? & 1 != 0 { poke(r + R_IMAGES, s.r64(lp + 8)?); changed(s, w, r); } Ok(1) }
+        0x406 | 0x40B => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(r) || lp == 0 { return Ok(0); }
+            set_band(s, w, r, band(r, i), lp, m == 0x406)?;
+            changed(s, w, r);
+            Ok(1)
+        }
+        0x407 => { let old = common::notify_parent(s, w); poke(w + window::W_NOTIFY, record(s, wp)); Ok(if old == 0 { 0 } else { handle(old) }) }
+        // RB_HITTEST: RBHITTESTINFO's pt 0, flags 8, iBand 12.
+        0x408 => {
+            if lp == 0 { return Ok(NONE & 0xFFFFFFFF); }
+            let (x, y) = (signed32(s.r32(lp)?) as i64, signed32(s.r32(lp + 4)?) as i64);
+            let (part, i) = hit(s, w, r, x, y);
+            s.w32(lp + 8, part)?;
+            s.w32(lp + 12, i & 0xFFFFFFFF)?;
+            Ok(i & 0xFFFFFFFF)
+        }
+        0x409 => { let i = wp & 0xFFFFFFFF; if i >= count(r) || lp == 0 { return Ok(0); } window::write_rect(s, lp, rect_of(band(r, i)))?; Ok(1) }
+        0x40C => Ok(count(r)),
+        0x40D => Ok(peek(r + R_ROWS)),
+        0x40E => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(r) { return Ok(0); }
+            let b = rect_of(band(r, i));
+            Ok((if vertical(w) { b.width() } else { b.height() }) as u64)
+        }
+        0x410 => { let mut i = 0u64; while i < count(r) { if peek(band(r, i) + D_ID) == wp & 0xFFFFFFFF { return Ok(i); } i += 1; } Ok(0xFFFFFFFF) }
+        0x411 => Ok(peek(r + R_TIPS)),
+        0x412 => { poke(r + R_TIPS, wp); Ok(0) }
+        0x413 => { let old = peek(r + R_BK); poke(r + R_BK, lp & 0xFFFFFFFF); redraw(s, w); Ok(old & 0xFFFFFFFF) }
+        0x414 => Ok(peek(r + R_BK) & 0xFFFFFFFF),
+        0x415 => { let old = peek(r + R_FG); poke(r + R_FG, lp & 0xFFFFFFFF); redraw(s, w); Ok(old & 0xFFFFFFFF) }
+        0x416 => Ok(peek(r + R_FG) & 0xFFFFFFFF),
+        // RB_SIZETORECT: the bands fitted to the rectangle given.
+        0x417 => { if lp != 0 { let rc = window::read_rect(s, lp)?; let _ = window::SetWindowPos(s, hw, 0, (rc.l as u64) & 0xFFFFFFFF, (rc.t as u64) & 0xFFFFFFFF, nonneg(rc.width()), nonneg(rc.height()), window::SWP_NOZORDER | window::SWP_NOACTIVATE); } changed(s, w, r); Ok(1) }
+        0x418 => { let i = wp & 0xFFFFFFFF; if i < count(r) { poke(r + R_DRAG, i); poke(r + R_DRAG_X, (common::x_of(lp)) as u64); } Ok(0) }
+        0x419 => { poke(r + R_DRAG, NONE); Ok(0) }
+        0x41A => Ok(0),
+        0x41B => Ok(peek(r + R_HEIGHT)),
+        0x41C => Ok(if get_band(s, r, wp & 0xFFFFFFFF, lp, false)? { 1 } else { 0 }),
+        0x41D => Ok(if get_band(s, r, wp & 0xFFFFFFFF, lp, true)? { 1 } else { 0 }),
+        0x41E => { min_max(s, w, r, wp & 0xFFFFFFFF, false, false); Ok(0) }
+        0x41F => { min_max(s, w, r, wp & 0xFFFFFFFF, true, lp & 0xFFFFFFFF != 0); Ok(0) }
+        // RB_GETBANDBORDERS: the header's width on the left, the margins elsewhere.
+        0x422 => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(r) || lp == 0 { return Ok(0); }
+            let h = header_width(s, w, r, band(r, i));
+            window::write_rect(s, lp, Rect::new(h, MARGIN, MARGIN, MARGIN))?;
+            Ok(0)
+        }
+        0x423 => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(r) { return Ok(0); }
+            let d = band(r, i);
+            poke(d + D_STYLE, if lp & 0xFFFFFFFF != 0 { peek(d + D_STYLE) & !RBBS_HIDDEN } else { peek(d + D_STYLE) | RBBS_HIDDEN });
+            changed(s, w, r);
+            Ok(1)
+        }
+        0x425 | 0x426 => Ok(0),
+        0x427 => {
+            let (from, to) = (wp & 0xFFFFFFFF, lp & 0xFFFFFFFF);
+            let n = count(r);
+            if from >= n || to >= n { return Ok(0); }
+            let tmp = keep(D_SIZE);
+            copy(tmp, band(r, from), D_SIZE);
+            if from < to { copy(band(r, from), band(r, from + 1), D_SIZE * (to - from)); } else { let mut k = from; while k > to { copy(band(r, k), band(r, k - 1), D_SIZE); k -= 1; } }
+            copy(band(r, to), tmp, D_SIZE);
+            give_back(tmp);
+            changed(s, w, r);
+            Ok(1)
+        }
+        0x428 => { if lp != 0 { s.w32(lp, MARGIN as u64)?; s.w32(lp + 4, MARGIN as u64)?; s.w32(lp + 8, MARGIN as u64)?; s.w32(lp + 12, MARGIN as u64)?; } Ok(0) }
+        0x429 => { let old = peek(r + R_EX); let mask = if wp == 0 { 0xFFFFFFFF } else { wp & 0xFFFFFFFF }; poke(r + R_EX, (old & !mask) | (lp & mask)); Ok(old) }
+        0x42A => Ok(peek(r + R_EX)),
+        0x42B => Ok(0),
+        0x42C => { let i = wp & 0xFFFFFFFF; if i >= count(r) { return Ok(0); } poke(band(r, i) + D_CX, lp & 0xFFFFFFFF); changed(s, w, r); Ok(1) }
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

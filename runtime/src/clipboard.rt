@@ -1,0 +1,437 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The clipboard, kept with the Mac's general pasteboard.
+//!
+//! Text goes both ways: what a program puts as CF_UNICODETEXT or CF_TEXT goes to the pasteboard when it closes the
+//! clipboard, with CR LF made LF; text another Mac program copied comes as CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT and
+//! CF_LOCALE, with LF made CR LF. Other formats stay between the programs of this process. Partial: bitmaps and
+//! file lists aren't shared with Mac programs yet.
+
+use crate::effects::*;
+use crate::k_base::{LocalAlloc, LocalLock, LocalUnlock, LocalSize, LocalFree, fail};
+use crate::own::{Wide, give_back, keep};
+use crate::state::*;
+use crate::window::{self, handle, record};
+
+// The clipboard's record.
+const C_OPEN: u64 = 0;
+const C_OPEN_THREAD: u64 = 8;
+const C_OWNER: u64 = 16;
+const C_COUNT: u64 = 24;
+const C_SEQUENCE: u64 = 32;
+const C_HOST: u64 = 40;
+const C_CHANGED: u64 = 48;
+const C_VIEWER: u64 = 56;
+const C_LISTENERS: u64 = 64;
+const C_LISTENER_COUNT: u64 = 72;
+const C_HOST_TEXT: u64 = 80;
+const C_ENTRIES: u64 = 128;
+const MAX_ENTRIES: u64 = 64;
+const C_SIZE: u64 = 128 + 16 * 64;
+
+const CF_TEXT: u64 = 1;
+const CF_OEMTEXT: u64 = 7;
+const CF_UNICODETEXT: u64 = 13;
+const CF_LOCALE: u64 = 16;
+
+const ERROR_ACCESS_DENIED: u64 = 5;
+const ERROR_CLIPBOARD_NOT_OPEN: u64 = 1418;
+
+fn board<S: Sys>(s: &S) -> u64 {
+    let b = s.p(CLIPBOARD);
+    if b != 0 { return b; }
+    let b = keep(C_SIZE);
+    poke(b + C_LISTENERS, keep(8 * 32));
+    s.set_p(CLIPBOARD, b);
+    b
+}
+fn entry(b: u64, i: u64) -> u64 { b + C_ENTRIES + 16 * i }
+fn find(b: u64, format: u64) -> u64 {
+    let mut i = 0u64;
+    while i < peek(b + C_COUNT) { if peek(entry(b, i)) == format { return entry(b, i); } i += 1; }
+    0
+}
+fn drop_all<S: Sys>(s: &S, b: u64) {
+    let mut i = 0u64;
+    while i < peek(b + C_COUNT) {
+        let h = peek(entry(b, i) + 8);
+        if h != 0 { let _ = LocalFree(s, h); }
+        i += 1;
+    }
+    poke(b + C_COUNT, 0);
+    poke(b + C_HOST_TEXT, 0);
+}
+/// Another Mac program changed the pasteboard: what this process had is gone, and the pasteboard's text is there.
+fn sync<S: Sys>(s: &S, b: u64) {
+    let count = s.ui(window::UI_CLIP_COUNT, 0, 0, 0, 0, 0, 0);
+    if count == peek(b + C_HOST) { return; }
+    poke(b + C_HOST, count);
+    drop_all(s, b);
+    poke(b + C_OWNER, 0);
+    poke(b + C_SEQUENCE, peek(b + C_SEQUENCE) + 1);
+    let n = s.ui(window::UI_CLIP_GET, 0, 0, 0, 0, 0, 0);
+    poke(b + C_HOST_TEXT, if n > 0 { 1 } else { 0 });
+}
+/// The pasteboard's text as a handle of CF_UNICODETEXT, LF made CR LF.
+fn host_text<S: Sys>(s: &S) -> u64 {
+    let n = s.ui(window::UI_CLIP_GET, 0, 0, 0, 0, 0, 0);
+    if n == 0 { return 0; }
+    let raw = keep(2 * n + 2);
+    let got = s.ui(window::UI_CLIP_GET, raw, n, 0, 0, 0, 0);
+    let got = if got < n { got } else { n };
+    let mut lines = 0u64;
+    let mut i = 0u64;
+    while i < got { if peek16(raw + 2 * i) == 10 && (i == 0 || peek16(raw + 2 * i - 2) != 13) { lines += 1; } i += 1; }
+    let h = LocalAlloc(s, 0x42, 2 * (got + lines) + 2).unwrap_or(0);
+    if h == 0 { give_back(raw); return 0; }
+    let p = LocalLock(s, h).unwrap_or(0);
+    let mut k = 0u64;
+    i = 0;
+    while i < got {
+        let c = peek16(raw + 2 * i);
+        if c == 10 && (i == 0 || peek16(raw + 2 * i - 2) != 13) { poke16(p + 2 * k, 13); k += 1; }
+        poke16(p + 2 * k, c);
+        k += 1;
+        i += 1;
+    }
+    poke16(p + 2 * k, 0);
+    let _ = LocalUnlock(s, h);
+    give_back(raw);
+    h
+}
+/// The text of a CF_UNICODETEXT handle to the pasteboard, CR LF made LF.
+fn to_host<S: Sys>(s: &S, h: u64) {
+    let p = match LocalLock(s, h) { Ok(p) => p, Err(_) => return };
+    if p == 0 { return; }
+    let size = LocalSize(s, h).unwrap_or(0) / 2;
+    let mut n = 0u64;
+    while n < size && peek16(p + 2 * n) != 0 { n += 1; }
+    let out = keep(2 * n + 2);
+    let mut k = 0u64;
+    let mut i = 0u64;
+    while i < n {
+        let c = peek16(p + 2 * i);
+        if !(c == 13 && i + 1 < n && peek16(p + 2 * i + 2) == 10) { poke16(out + 2 * k, c); k += 1; }
+        i += 1;
+    }
+    let _ = LocalUnlock(s, h);
+    let count = s.ui(window::UI_CLIP_SET, out, k, 0, 0, 0, 0);
+    give_back(out);
+    let b = board(s);
+    poke(b + C_HOST, count);
+}
+/// Text of a narrow format as a handle of CF_UNICODETEXT, or the other way.
+fn convert<S: Sys>(s: &S, from: u64, to_format: u64) -> u64 {
+    let p = match LocalLock(s, from) { Ok(p) => p, Err(_) => return 0 };
+    if p == 0 { return 0; }
+    let size = LocalSize(s, from).unwrap_or(0);
+    let h = if to_format == CF_UNICODETEXT {
+        let mut n = 0u64;
+        while n < size && peek8(p + n) != 0 { n += 1; }
+        let (w, _) = crate::text::widen(s, crate::text::ANSI, p, n);
+        let h = LocalAlloc(s, 0x42, 2 * w.count + 2).unwrap_or(0);
+        if h != 0 { let q = LocalLock(s, h).unwrap_or(0); crate::own::copy(q, w.at, 2 * w.count); poke16(q + 2 * w.count, 0); let _ = LocalUnlock(s, h); }
+        h
+    } else {
+        let mut n = 0u64;
+        while 2 * n + 1 < size && peek16(p + 2 * n) != 0 { n += 1; }
+        let (at, m, _) = crate::text::narrow(s, crate::text::ANSI, Wide { at: p, count: n }, 63);
+        let h = LocalAlloc(s, 0x42, m + 1).unwrap_or(0);
+        if h != 0 { let q = LocalLock(s, h).unwrap_or(0); crate::own::copy(q, at, m); poke8(q + m, 0); let _ = LocalUnlock(s, h); }
+        h
+    };
+    let _ = LocalUnlock(s, from);
+    h
+}
+fn put(b: u64, format: u64, h: u64) -> bool {
+    let e = find(b, format);
+    if e != 0 { poke(e + 8, h); return true; }
+    let n = peek(b + C_COUNT);
+    if n >= MAX_ENTRIES { return false; }
+    poke(entry(b, n), format);
+    poke(entry(b, n) + 8, h);
+    poke(b + C_COUNT, n + 1);
+    true
+}
+fn has_format(b: u64, format: u64) -> bool {
+    if find(b, format) != 0 { return true; }
+    let text = peek(b + C_HOST_TEXT) != 0 || find(b, CF_UNICODETEXT) != 0 || find(b, CF_TEXT) != 0 || find(b, CF_OEMTEXT) != 0;
+    text && (format == CF_UNICODETEXT || format == CF_TEXT || format == CF_OEMTEXT || format == CF_LOCALE)
+}
+fn opened_here<S: Sys>(s: &S, b: u64) -> bool { peek(b + C_OPEN_THREAD) == s.thread() }
+
+pub fn OpenClipboard<S: Sys>(s: &S, h: u64) -> Answer {
+    let b = board(s);
+    if peek(b + C_OPEN_THREAD) != 0 && peek(b + C_OPEN_THREAD) != s.thread() { return fail(s, ERROR_ACCESS_DENIED); }
+    sync(s, b);
+    poke(b + C_OPEN, record(s, h));
+    poke(b + C_OPEN_THREAD, s.thread());
+    poke(b + C_CHANGED, 0);
+    Ok(1)
+}
+pub fn CloseClipboard<S: Sys>(s: &S) -> Answer {
+    let b = board(s);
+    if !opened_here(s, b) { return fail(s, ERROR_CLIPBOARD_NOT_OPEN); }
+    poke(b + C_OPEN, 0);
+    poke(b + C_OPEN_THREAD, 0);
+    if peek(b + C_CHANGED) != 0 {
+        poke(b + C_CHANGED, 0);
+        // Text that was put goes to the pasteboard; delayed text is asked for now.
+        let mut text = find(b, CF_UNICODETEXT);
+        if text != 0 && peek(text + 8) == 0 { render(s, b, CF_UNICODETEXT)?; }
+        if text == 0 {
+            let narrow = find(b, CF_TEXT);
+            if narrow != 0 && peek(narrow + 8) == 0 { render(s, b, CF_TEXT)?; }
+            let narrow = find(b, CF_TEXT);
+            if narrow != 0 && peek(narrow + 8) != 0 { let h = convert(s, peek(narrow + 8), CF_UNICODETEXT); if h != 0 { let _ = put(b, CF_UNICODETEXT, h); } }
+            text = find(b, CF_UNICODETEXT);
+        }
+        if text != 0 && peek(text + 8) != 0 { to_host(s, peek(text + 8)); }
+        else { poke(b + C_HOST, s.ui(window::UI_CLIP_SET, 0, 0, 0, 0, 0, 0)); }
+        poke(b + C_SEQUENCE, peek(b + C_SEQUENCE) + 1);
+        changed_notify(s, b)?;
+    }
+    Ok(1)
+}
+/// WM_CLIPBOARDUPDATE to the listeners, WM_DRAWCLIPBOARD to the first viewer.
+fn changed_notify<S: Sys>(s: &S, b: u64) -> Result<(), Fault> {
+    let mut i = 0u64;
+    while i < peek(b + C_LISTENER_COUNT) {
+        let w = record(s, peek(peek(b + C_LISTENERS) + 8 * i));
+        if w != 0 { window::post(s, w, 0x31D, 0, 0); }
+        i += 1;
+    }
+    let v = record(s, peek(b + C_VIEWER));
+    if v != 0 { let _ = window::send(s, v, 0x308, 0, 0)?; }
+    Ok(())
+}
+fn render<S: Sys>(s: &S, b: u64, format: u64) -> Result<(), Fault> {
+    let owner = record(s, peek(b + C_OWNER));
+    if owner != 0 { let _ = window::send(s, owner, 0x305, format, 0)?; }
+    Ok(())
+}
+pub fn EmptyClipboard<S: Sys>(s: &S) -> Answer {
+    let b = board(s);
+    if !opened_here(s, b) { return fail(s, ERROR_CLIPBOARD_NOT_OPEN); }
+    let old = record(s, peek(b + C_OWNER));
+    let open = peek(b + C_OPEN);
+    if old != 0 && old != open { let _ = window::send(s, old, 0x307, 0, 0)?; }
+    drop_all(s, b);
+    poke(b + C_OWNER, if open != 0 { handle(open) } else { 0 });
+    poke(b + C_CHANGED, 1);
+    Ok(1)
+}
+pub fn SetClipboardData<S: Sys>(s: &S, format: u64, h: u64) -> Answer {
+    let b = board(s);
+    let format = format & 0xFFFFFFFF;
+    if !opened_here(s, b) { return fail(s, ERROR_CLIPBOARD_NOT_OPEN); }
+    if format == 0 { return fail(s, 87); }
+    let e = find(b, format);
+    if e != 0 && peek(e + 8) != 0 && peek(e + 8) != h { let _ = LocalFree(s, peek(e + 8)); }
+    if !put(b, format, h) { return fail(s, 8); }
+    poke(b + C_CHANGED, 1);
+    if format == CF_UNICODETEXT || format == CF_TEXT || format == CF_OEMTEXT { poke(b + C_HOST_TEXT, 0); }
+    Ok(if h == 0 { 0 } else { h })
+}
+pub fn GetClipboardData<S: Sys>(s: &S, format: u64) -> Answer {
+    let b = board(s);
+    let format = format & 0xFFFFFFFF;
+    if !opened_here(s, b) { return fail(s, ERROR_CLIPBOARD_NOT_OPEN); }
+    let e = find(b, format);
+    if e != 0 {
+        if peek(e + 8) == 0 { render(s, b, format)?; }
+        let e = find(b, format);
+        return Ok(if e != 0 { peek(e + 8) } else { 0 });
+    }
+    // Text in the forms it was not put in.
+    if format == CF_UNICODETEXT || format == CF_TEXT || format == CF_OEMTEXT {
+        let mut unicode = find(b, CF_UNICODETEXT);
+        if unicode == 0 && peek(b + C_HOST_TEXT) != 0 {
+            let h = host_text(s);
+            if h != 0 { let _ = put(b, CF_UNICODETEXT, h); }
+            unicode = find(b, CF_UNICODETEXT);
+        }
+        if format == CF_UNICODETEXT {
+            if unicode != 0 { return Ok(peek(unicode + 8)); }
+            let narrow = if find(b, CF_TEXT) != 0 { find(b, CF_TEXT) } else { find(b, CF_OEMTEXT) };
+            if narrow == 0 || peek(narrow + 8) == 0 { return Ok(0); }
+            let h = convert(s, peek(narrow + 8), CF_UNICODETEXT);
+            if h != 0 { let _ = put(b, CF_UNICODETEXT, h); }
+            return Ok(h);
+        }
+        let from = if unicode != 0 { peek(unicode + 8) } else { let n = find(b, if format == CF_TEXT { CF_OEMTEXT } else { CF_TEXT }); if n == 0 { 0 } else { peek(n + 8) } };
+        if from == 0 { return Ok(0); }
+        let h = if unicode != 0 { convert(s, from, format) } else { from };
+        if h != 0 && h != from { let _ = put(b, format, h); }
+        return Ok(h);
+    }
+    if format == CF_LOCALE && has_format(b, CF_UNICODETEXT) {
+        let h = LocalAlloc(s, 0x42, 4)?;
+        let p = LocalLock(s, h)?;
+        poke32(p, 0x0409);
+        let _ = LocalUnlock(s, h)?;
+        let _ = put(b, CF_LOCALE, h);
+        return Ok(h);
+    }
+    Ok(0)
+}
+pub fn IsClipboardFormatAvailable<S: Sys>(s: &S, format: u64) -> Answer {
+    let b = board(s);
+    if !opened_here(s, b) { sync(s, b); }
+    Ok(if has_format(b, format & 0xFFFFFFFF) { 1 } else { 0 })
+}
+/// The formats in order: those put, then the text forms that are made from them.
+fn formats(b: u64, out: u64) -> u64 {
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < peek(b + C_COUNT) { poke(out + 8 * n, peek(entry(b, i))); n += 1; i += 1; }
+    for f in [CF_UNICODETEXT, CF_LOCALE, CF_TEXT, CF_OEMTEXT].iter() {
+        if has_format(b, *f) && find(b, *f) == 0 { poke(out + 8 * n, *f); n += 1; }
+    }
+    n
+}
+pub fn CountClipboardFormats<S: Sys>(s: &S) -> Answer {
+    let b = board(s);
+    if !opened_here(s, b) { sync(s, b); }
+    let out = crate::own::scratch(s, 8 * (MAX_ENTRIES + 8));
+    Ok(formats(b, out))
+}
+pub fn EnumClipboardFormats<S: Sys>(s: &S, after: u64) -> Answer {
+    let b = board(s);
+    if !opened_here(s, b) { return fail(s, ERROR_CLIPBOARD_NOT_OPEN); }
+    let out = crate::own::scratch(s, 8 * (MAX_ENTRIES + 8));
+    let n = formats(b, out);
+    let after = after & 0xFFFFFFFF;
+    if after == 0 { crate::rtl::set_last_error(s, 0); return Ok(if n > 0 { peek(out) } else { 0 }); }
+    let mut i = 0u64;
+    while i < n { if peek(out + 8 * i) == after { crate::rtl::set_last_error(s, 0); return Ok(if i + 1 < n { peek(out + 8 * (i + 1)) } else { 0 }); } i += 1; }
+    crate::rtl::set_last_error(s, 0);
+    Ok(0)
+}
+pub fn GetPriorityClipboardFormat<S: Sys>(s: &S, list: u64, count: u64) -> Answer {
+    let b = board(s);
+    sync(s, b);
+    let count = signed32(count) as i64;
+    if count <= 0 { return Ok(0); }
+    let mut any = false;
+    let mut i = 0u64;
+    while (i as i64) < count {
+        let f = s.r32(list + 4 * i)?;
+        if has_format(b, f) { return Ok(f); }
+        i += 1;
+    }
+    let out = crate::own::scratch(s, 8 * (MAX_ENTRIES + 8));
+    if formats(b, out) > 0 { any = true; }
+    Ok(if any { 0xFFFFFFFF } else { 0 })
+}
+pub fn GetUpdatedClipboardFormats<S: Sys>(s: &S, to: u64, room: u64, got: u64) -> Answer {
+    let b = board(s);
+    sync(s, b);
+    let out = crate::own::scratch(s, 8 * (MAX_ENTRIES + 8));
+    let n = formats(b, out);
+    s.w32(got, n)?;
+    if n > room & 0xFFFFFFFF { return fail(s, 122); }
+    let mut i = 0u64;
+    while i < n { s.w32(to + 4 * i, peek(out + 8 * i))?; i += 1; }
+    Ok(1)
+}
+pub fn GetClipboardSequenceNumber<S: Sys>(s: &S) -> Answer { let b = board(s); sync(s, b); Ok(peek(b + C_SEQUENCE) & 0xFFFFFFFF) }
+pub fn GetClipboardOwner<S: Sys>(s: &S) -> Answer { let b = board(s); sync(s, b); Ok(peek(b + C_OWNER)) }
+pub fn GetOpenClipboardWindow<S: Sys>(s: &S) -> Answer { let b = board(s); Ok(handle(peek(b + C_OPEN))) }
+pub fn SetClipboardViewer<S: Sys>(s: &S, h: u64) -> Answer {
+    let b = board(s);
+    let old = peek(b + C_VIEWER);
+    poke(b + C_VIEWER, h);
+    let w = record(s, h);
+    if w != 0 { let _ = window::send(s, w, 0x308, 0, 0)?; }
+    Ok(old)
+}
+pub fn GetClipboardViewer<S: Sys>(s: &S) -> Answer { Ok(peek(board(s) + C_VIEWER)) }
+/// ChangeClipboardChain: the viewer leaving gives its place to the next.
+pub fn ChangeClipboardChain<S: Sys>(s: &S, leaving: u64, next: u64) -> Answer {
+    let b = board(s);
+    if peek(b + C_VIEWER) == leaving { poke(b + C_VIEWER, next); return Ok(1); }
+    let v = record(s, peek(b + C_VIEWER));
+    if v != 0 { let _ = window::send(s, v, 0x30D, leaving, next)?; }
+    Ok(1)
+}
+pub fn AddClipboardFormatListener<S: Sys>(s: &S, h: u64) -> Answer {
+    let b = board(s);
+    if record(s, h) == 0 { return fail(s, 1400); }
+    let n = peek(b + C_LISTENER_COUNT);
+    if n >= 32 { return fail(s, 8); }
+    poke(peek(b + C_LISTENERS) + 8 * n, h);
+    poke(b + C_LISTENER_COUNT, n + 1);
+    Ok(1)
+}
+pub fn RemoveClipboardFormatListener<S: Sys>(s: &S, h: u64) -> Answer {
+    let b = board(s);
+    let l = peek(b + C_LISTENERS);
+    let n = peek(b + C_LISTENER_COUNT);
+    let mut i = 0u64;
+    while i < n {
+        if peek(l + 8 * i) == h { poke(l + 8 * i, peek(l + 8 * (n - 1))); poke(b + C_LISTENER_COUNT, n - 1); return Ok(1); }
+        i += 1;
+    }
+    fail(s, 87)
+}
+pub fn RegisterClipboardFormatW<S: Sys>(s: &S, at: u64) -> Answer {
+    let w = s.wide(at)?;
+    if w.count == 0 { return fail(s, 87); }
+    window::ready(s);
+    Ok(window::atom_of(s, w))
+}
+pub fn RegisterClipboardFormatA<S: Sys>(s: &S, at: u64) -> Answer {
+    let w = crate::k_base::narrow_in(s, at)?;
+    if w.count == 0 { return fail(s, 87); }
+    window::ready(s);
+    Ok(window::atom_of(s, w))
+}
+fn format_name<S: Sys>(s: &S, format: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let format = format & 0xFFFFFFFF;
+    if format < 0xC000 { return fail(s, 87); }
+    match window::atom_name(s, format) {
+        Some(w) => window::give_text(s, to, room, w, narrow),
+        None => fail(s, 87),
+    }
+}
+pub fn GetClipboardFormatNameW<S: Sys>(s: &S, format: u64, to: u64, room: u64) -> Answer { format_name(s, format, to, room, false) }
+pub fn GetClipboardFormatNameA<S: Sys>(s: &S, format: u64, to: u64, room: u64) -> Answer { format_name(s, format, to, room, true) }
+
+// For the runtime's own controls.
+
+/// Puts text on the clipboard, as a program would.
+pub fn put_text<S: Sys>(s: &S, h: u64, t: Wide) -> Result<(), Fault> {
+    if OpenClipboard(s, h)? == 0 { return Ok(()); }
+    let _ = EmptyClipboard(s)?;
+    let m = LocalAlloc(s, 0x42, 2 * t.count + 2)?;
+    if m != 0 {
+        let p = LocalLock(s, m)?;
+        crate::own::copy(p, t.at, 2 * t.count);
+        poke16(p + 2 * t.count, 0);
+        let _ = LocalUnlock(s, m)?;
+        let _ = SetClipboardData(s, CF_UNICODETEXT, m)?;
+    }
+    let _ = CloseClipboard(s)?;
+    Ok(())
+}
+/// The clipboard's text, in kept memory the caller gives back.
+pub fn get_text<S: Sys>(s: &S, h: u64) -> Result<Option<Wide>, Fault> {
+    if OpenClipboard(s, h)? == 0 { return Ok(None); }
+    let m = GetClipboardData(s, CF_UNICODETEXT)?;
+    let mut r = None;
+    if m != 0 {
+        let p = LocalLock(s, m)?;
+        let size = LocalSize(s, m)? / 2;
+        let mut n = 0u64;
+        while n < size && peek16(p + 2 * n) != 0 { n += 1; }
+        let k = keep(2 * n + 2);
+        crate::own::copy(k, p, 2 * n);
+        let _ = LocalUnlock(s, m)?;
+        r = Some(Wide { at: k, count: n });
+    }
+    let _ = CloseClipboard(s)?;
+    Ok(r)
+}
+pub fn has_text<S: Sys>(s: &S) -> bool { let b = board(s); sync(s, b); has_format(b, CF_UNICODETEXT) }

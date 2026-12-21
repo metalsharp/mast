@@ -1,0 +1,351 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! C++ exceptions of Microsoft's compiler on x64: `__CxxFrameHandler3` and its older names, which `.xdata` names
+//! for every function with a `try` or with objects to destroy. Every Visual C++ runtime from msvcr80 to
+//! vcruntime140 exports them, and they all read the same tables: the function's FuncInfo, its unwind map of
+//! states, its try blocks and their handlers, and the map from code addresses to states. LLVM's emitter and
+//! Clang's code for Microsoft's ABI describe the tables; nothing here comes from Microsoft's runtime.
+//!
+//! A search looks for a handler of the exception in the frame's try blocks whose states hold the frame's state.
+//! The handler takes the exception by unwinding to its frame with STATUS_UNWIND_CONSOLIDATE: the frames between
+//! destroy their objects, the frame itself destroys those of its try block, and `MastCallCatch` runs the catch
+//! block as a funclet, below all of them, so the thrown object, which lives in the frame that threw, is still
+//! there. The funclet gives the address to go on at.
+//!
+//! While a catch block runs, its frame is in the catch's first state, which no try block before it covers: the
+//! thread's list of the catches that run says so, so that an exception from the catch block isn't caught by the
+//! try block it came from again. The list also keeps the thrown object, which is destroyed when its last catch
+//! ends, unless it was thrown again.
+
+use crate::effects::*;
+use crate::state::*;
+
+const CPP: u64 = 0xE06D7363;
+const CONSOLIDATE: u64 = 0x80000029;
+const UNWINDING: u64 = 2;
+const EXIT_UNWIND: u64 = 4;
+const TARGET_UNWIND: u64 = 0x20;
+
+// EXCEPTION_RECORD and DISPATCHER_CONTEXT.
+const R_FLAGS: u64 = 4;
+const R_COUNT: u64 = 24;
+const R_PARAMETERS: u64 = 32;
+const D_PC: u64 = 0;
+const D_BASE: u64 = 8;
+const D_ENTRY: u64 = 0x10;
+const D_DATA: u64 = 0x38;
+
+// The thread's catches that run, in its block of the C runtime: how many, then for each the frame it runs for,
+// that frame's state while it runs, the thrown object and the exception's record.
+const ACTIVE: u64 = crate::crt::ACTIVE_CATCHES;
+const ENTRY: u64 = 32;
+const MOST: u64 = 16;
+
+/// A function's FuncInfo, read.
+struct Info { base: u64, states: u64, unwind_map: u64, tries: u64, try_map: u64, ips: u64, ip_map: u64, flags: u64 }
+
+fn info<S: Sys>(s: &S, base: u64, fi: u64) -> Result<Option<Info>, Fault> {
+    let magic = s.r32(fi)? & 0x1FFFFFFF;
+    if magic < 0x19930520 || magic > 0x19930522 { return Ok(None); }
+    Ok(Some(Info {
+        base,
+        states: s.r32(fi + 4)?,
+        unwind_map: rva(s, base, fi + 8)?,
+        tries: s.r32(fi + 12)?,
+        try_map: rva(s, base, fi + 16)?,
+        ips: s.r32(fi + 20)?,
+        ip_map: rva(s, base, fi + 24)?,
+        // EHFlags: 1, synchronous exceptions only; 4, noexcept.
+        flags: if magic >= 0x19930522 { s.r32(fi + 36)? } else { 0 },
+    }))
+}
+fn signed(v: u64) -> i64 { signed32(v) as i64 }
+/// An image-relative address that the table has, or 0.
+fn rva<S: Sys>(s: &S, base: u64, at: u64) -> Result<u64, Fault> { let v = s.r32(at)?; Ok(if v == 0 { 0 } else { base + v }) }
+
+/// The state at an address of the image: that of the last region that starts at or before it.
+fn ip_state<S: Sys>(s: &S, f: &Info, rva: u64) -> Result<i64, Fault> {
+    if f.ips == 0 || f.ip_map == 0 { return Ok(-1); }
+    let (mut lo, mut hi) = (0u64, f.ips);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if s.r32(f.ip_map + 8 * mid)? <= rva { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 { return Ok(-1); }
+    Ok(signed(s.r32(f.ip_map + 8 * (lo - 1) + 4)?))
+}
+
+/// A try block: its states, the last of its catches' states, how many handlers it has and where they are.
+struct Try { low: i64, high: i64, catch_high: i64, count: u64, handlers: u64 }
+fn try_block<S: Sys>(s: &S, f: &Info, t: u64) -> Result<Try, Fault> {
+    let e = f.try_map + 20 * t;
+    let h = s.r32(e + 16)?;
+    Ok(Try { low: signed(s.r32(e)?), high: signed(s.r32(e + 4)?), catch_high: signed(s.r32(e + 8)?), count: s.r32(e + 12)?, handlers: if h == 0 { 0 } else { f.base + h } })
+}
+
+/// If the function that a frame is in is a catch funclet: its try block and its HandlerType.
+fn owner<S: Sys>(s: &S, f: &Info, begin: u64) -> Result<Option<(u64, u64)>, Fault> {
+    let mut t = 0u64;
+    while t < f.tries {
+        let b = try_block(s, f, t)?;
+        let mut k = 0u64;
+        while k < b.count {
+            let h = b.handlers + 20 * k;
+            if s.r32(h + 12)? == begin { return Ok(Some((t, h))); }
+            k += 1;
+        }
+        t += 1;
+    }
+    Ok(None)
+}
+/// Whether it is a funclet that destroys an object, which an exception must not leave.
+fn is_cleanup<S: Sys>(s: &S, f: &Info, begin: u64) -> Result<bool, Fault> {
+    let mut i = 0u64;
+    while i < f.states { if s.r32(f.unwind_map + 8 * i + 4)? == begin { return Ok(true); } i += 1; }
+    Ok(false)
+}
+
+// The thread's catches.
+
+fn active<S: Sys>(s: &S) -> u64 { crate::crt::mine(s) + ACTIVE }
+/// The state of a frame whose catch block runs.
+fn active_state<S: Sys>(s: &S, frame: u64) -> Option<i64> {
+    let a = active(s);
+    let n = peek(a);
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let e = a + 8 + ENTRY * i;
+        if peek(e) == frame { return Some(peek(e + 8) as i64); }
+    }
+    None
+}
+/// Whether a catch that runs still has the object.
+fn held<S: Sys>(s: &S, object: u64) -> bool {
+    if object == 0 { return false; }
+    let a = active(s);
+    let mut i = 0u64;
+    while i < peek(a) { if peek(a + 8 + ENTRY * i + 16) == object { return true; } i += 1; }
+    false
+}
+/// The thrown object of the C++ exception that a record is, or that a consolidation of this runtime's catches.
+fn object_of<S: Sys>(s: &S, record: u64) -> u64 {
+    if record == 0 { return 0; }
+    let code = s.r32(record).unwrap_or(0);
+    if code == CONSOLIDATE && s.r32(record + R_COUNT).unwrap_or(0) >= 8 && s.r64(record + R_PARAMETERS).unwrap_or(0) == s.p(CATCH_CALL) {
+        return object_of(s, s.r64(record + R_PARAMETERS + 32).unwrap_or(0));
+    }
+    if code == CPP && s.r32(record + R_COUNT).unwrap_or(0) >= 3 { return s.r64(record + R_PARAMETERS + 8).unwrap_or(0); }
+    0
+}
+/// Takes away the catches whose frames `keep` says no to, and destroys the objects that no catch has any more,
+/// except the one of the exception that goes on.
+fn end_catches<S: Sys>(s: &S, going: u64, below: u64, at: u64) {
+    let a = active(s);
+    let mut i = 0u64;
+    let mut kept = 0u64;
+    let n = peek(a);
+    let gone = crate::own::scratch(s, 8 * MOST + 8);
+    let mut g = 0u64;
+    while i < n {
+        let e = a + 8 + ENTRY * i;
+        let f = peek(e);
+        if f < below || f == at {
+            poke(gone + 8 * g, peek(e + 24));
+            g += 1;
+        } else {
+            if kept != i { crate::own::copy(a + 8 + ENTRY * kept, e, ENTRY); }
+            kept += 1;
+        }
+        i += 1;
+    }
+    poke(a, kept);
+    let going_object = object_of(s, going);
+    let mut k = 0u64;
+    while k < g {
+        let record = peek(gone + 8 * k);
+        let object = object_of(s, record);
+        if object != 0 && object != going_object && !held(s, object) { let _ = crate::vcrt::__DestructExceptionObject(s, record); }
+        k += 1;
+    }
+}
+/// RtlUnwindEx calls this before it goes on in its target frame: the catches of the frames that it left are over.
+pub fn unwound<S: Sys>(s: &S, target: u64, record: u64) {
+    if s.t(CRT_OWN) == 0 || peek(active(s)) == 0 { return; }
+    end_catches(s, record, if target == 0 { 0xFFFFFFFFFFFFFFFF } else { target }, 1);
+}
+
+// Unwinding.
+
+/// Destroys the frame's objects from one state to another, which is one of its parents.
+fn unwind_frame<S: Sys>(s: &S, f: &Info, parent: u64, from: i64, to: i64) -> Result<(), Fault> {
+    let mut state = from;
+    let mut guard = 0u64;
+    while state > to && (state as u64) < f.states && guard < 0x100000 {
+        let e = f.unwind_map + 8 * state as u64;
+        let next = signed(s.r32(e)?);
+        let action = s.r32(e + 4)?;
+        if action != 0 { s.call(f.base + action, &[parent, parent])?; }
+        state = next;
+        guard += 1;
+    }
+    Ok(())
+}
+
+// Catching.
+
+/// The CatchableType of the thrown type that a handler takes, or 0. `ti` is the ThrowInfo, of the image at `tb`.
+fn catchable<S: Sys>(s: &S, f: &Info, h: u64, ti: u64, tb: u64) -> Result<u64, Fault> {
+    let adjectives = s.r32(h)?;
+    let want = f.base + s.r32(h + 4)?;
+    let attributes = s.r32(ti)?;
+    // A pointer to const or volatile can't be caught as one to neither.
+    if attributes & 1 != 0 && adjectives & 1 == 0 { return Ok(0); }
+    if attributes & 2 != 0 && adjectives & 2 == 0 { return Ok(0); }
+    let types = s.r32(ti + 12)?;
+    if types == 0 { return Ok(0); }
+    let array = tb + types;
+    let n = s.r32(array)?;
+    let mut k = 0u64;
+    while k < n && k < 4096 {
+        let ct = tb + s.r32(array + 4 + 4 * k)?;
+        let td = tb + s.r32(ct + 4)?;
+        let same = td == want || crate::crt_text::strcmp(s, td + 16, want + 16)? == 0;
+        // A type thrown by reference only (CT_ByReferenceOnly) is caught only by a reference.
+        if same && !(s.r32(ct)? & 2 != 0 && adjectives & 8 == 0) { return Ok(ct); }
+        k += 1;
+    }
+    Ok(0)
+}
+/// The address of the base class's part: PMD's displacements of the member, the vbtable's pointer and in it.
+fn adjust<S: Sys>(s: &S, p: u64, ct: u64) -> Result<u64, Fault> {
+    let member = signed(s.r32(ct + 8)?);
+    let table = signed(s.r32(ct + 12)?);
+    let entry = signed(s.r32(ct + 16)?);
+    let mut r = (p as i64).wrapping_add(member);
+    if table >= 0 {
+        let vbtable = s.r64((p as i64 + table) as u64)?;
+        r = r.wrapping_add(signed(s.r32((vbtable as i64 + entry) as u64)?)).wrapping_add(table);
+    }
+    Ok(r as u64)
+}
+/// The catch's object, in the parent's frame: a reference, a copy of a simple type, or a copy constructed.
+fn build<S: Sys>(s: &S, h: u64, ct: u64, tb: u64, object: u64, parent: u64) -> Result<(), Fault> {
+    let at = signed(s.r32(h + 8)?);
+    if at == 0 || ct == 0 || object == 0 { return Ok(()); }
+    let to = (parent as i64 + at) as u64;
+    let adjectives = s.r32(h)?;
+    let properties = s.r32(ct)?;
+    let size = s.r32(ct + 20)?;
+    if adjectives & 8 != 0 {
+        s.w64(to, adjust(s, object, ct)?)?;
+    } else if properties & 1 != 0 {
+        crate::crt_text::memmove(s, to, object, size)?;
+        // A pointer to a class points at the base's part.
+        if size == 8 { let p = s.r64(to)?; if p != 0 { s.w64(to, adjust(s, p, ct)?)?; } }
+    } else {
+        let copy = s.r32(ct + 24)?;
+        let from = adjust(s, object, ct)?;
+        if copy == 0 { crate::crt_text::memmove(s, to, from, size)?; }
+        else if properties & 4 != 0 { s.call(tb + copy, &[to, from, 1])?; }
+        else { s.call(tb + copy, &[to, from])?; }
+    }
+    Ok(())
+}
+
+/// __CxxFrameHandler3, and __CxxFrameHandler and __CxxFrameHandler2, which read the same tables.
+pub fn frame_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, dc: u64) -> Answer {
+    let _ = context;
+    let base = s.r64(dc + D_BASE)?;
+    let data = s.r64(dc + D_DATA)?;
+    let Some(f) = info(s, base, base + s.r32(data)?)? else { return Ok(1); };
+    let pc = s.r64(dc + D_PC)?.wrapping_sub(base);
+    let begin = s.r32(s.r64(dc + D_ENTRY)?)?;
+    let funclet = owner(s, &f, begin)?;
+    let parent = match funclet { Some((_, h)) => s.r64((frame as i64 + signed(s.r32(h + 16)?)) as u64)?, None => frame };
+    let state = match active_state(s, frame) { Some(v) => v, None => ip_state(s, &f, pc)? };
+    let flags = s.r32(record + R_FLAGS)?;
+    let code = s.r32(record)?;
+
+    if flags & (UNWINDING | EXIT_UNWIND) != 0 {
+        // The frame that a catch of this runtime's goes on in destroys what its try block had.
+        if flags & TARGET_UNWIND != 0 && code == CONSOLIDATE && s.r32(record + R_COUNT)? >= 8
+            && s.r64(record + R_PARAMETERS)? == s.p(CATCH_CALL) && s.r64(record + R_PARAMETERS + 8)? == frame {
+            let low = s.r64(record + R_PARAMETERS + 48)? as i64;
+            unwind_frame(s, &f, parent, state, low)?;
+            return Ok(1);
+        }
+        // A catch funclet's objects go, down to its catch's first state; its parent's frame does the rest.
+        let to = match funclet { Some((t, _)) => try_block(s, &f, t)?.high + 1, None => -1 };
+        unwind_frame(s, &f, parent, state, to)?;
+        return Ok(1);
+    }
+
+    if is_cleanup(s, &f, begin)? { crate::crt::terminate(s)?; }
+    let count = s.r32(record + R_COUNT)?;
+    let magic = if count >= 3 { s.r64(record + R_PARAMETERS)? & 0xFFFFFFFF } else { 0 };
+    let cpp = code == CPP && magic >= 0x19930520 && magic <= 0x19930522;
+    // With /EHs nothing but C++ exceptions is caught, and catch (...) takes the others only with /EHa.
+    if !cpp && (f.flags & 1 != 0 || code == CONSOLIDATE || code == 0x80000026) { return Ok(1); }
+    let (object, ti, tb) = if cpp { (s.r64(record + R_PARAMETERS + 8)?, s.r64(record + R_PARAMETERS + 16)?, if count >= 4 { s.r64(record + R_PARAMETERS + 24)? } else { 0 }) } else { (0, 0, 0) };
+    if cpp && ti == 0 { crate::crt::terminate(s)?; }
+    // In a catch funclet, only the try blocks of its catch block; its parent's frame has the others.
+    let (in_funclet, in_high, in_catch_high) = match funclet { Some((t, _)) => { let c = try_block(s, &f, t)?; (true, c.high, c.catch_high) } None => (false, 0, 0) };
+    let mut t = 0u64;
+    while t < f.tries {
+        let b = try_block(s, &f, t)?;
+        t += 1;
+        if state < b.low || state > b.high { continue; }
+        if in_funclet && (b.low <= in_high || b.catch_high > in_catch_high) { continue; }
+        let mut k = 0u64;
+        while k < b.count {
+            let h = b.handlers + 20 * k;
+            k += 1;
+            let everything = s.r32(h + 4)? == 0;
+            let ct = if !cpp || everything { 0 } else { catchable(s, &f, h, ti, tb)? };
+            if !everything && ct == 0 { continue; }
+            if cpp { build(s, h, ct, tb, object, parent)?; }
+            // The catch: unwinding to this frame, then MastCallCatch.
+            crate::exception::consolidate(s, frame, s.r64(dc + D_PC)?, &[s.p(CATCH_CALL), frame, base + s.r32(h + 12)?, parent, record, (b.high + 1) as u64, b.low as u64, 0])?;
+        }
+    }
+    // An exception may not leave a noexcept function.
+    if cpp && f.flags & 4 != 0 { crate::crt::terminate(s)?; }
+    Ok(1)
+}
+
+/// The consolidation's callback: runs the catch block and gives the address to go on at. Its record's parameters
+/// are this function's address, the frame, the funclet, the parent's frame, the exception's record, the frame's
+/// state while the catch runs and that of the try block.
+pub fn MastCallCatch<S: Sys>(s: &S, record: u64) -> Answer {
+    let p = record + R_PARAMETERS;
+    let (frame, funclet, parent, exception, state) = (s.r64(p + 8)?, s.r64(p + 16)?, s.r64(p + 24)?, s.r64(p + 32)?, s.r64(p + 40)?);
+    // A catch that ran for this frame is over: this one takes its place.
+    end_catches(s, record, 0, frame);
+    let a = active(s);
+    let n = peek(a);
+    let object = object_of(s, exception);
+    if n < MOST {
+        let e = a + 8 + ENTRY * n;
+        poke(e, frame);
+        poke(e + 8, state);
+        poke(e + 16, object);
+        poke(e + 24, exception);
+        poke(a, n + 1);
+    }
+    let mine = crate::crt::mine(s);
+    let (before, before_context) = (peek(mine + 0x1A0), peek(mine + 0x1A8));
+    poke(mine + 0x1A0, exception);
+    poke(mine + 0x1A8, 0);
+    let uncaught = peek32(mine + crate::crt::UNCAUGHT);
+    if uncaught > 0 { poke32(mine + crate::crt::UNCAUGHT, uncaught - 1); }
+    let next = s.call(funclet, &[parent, parent])?;
+    poke(mine + 0x1A0, before);
+    poke(mine + 0x1A8, before_context);
+    // Its entry is the last, unless the catch block ended others.
+    let m = peek(a);
+    if m > 0 && peek(a + 8 + ENTRY * (m - 1)) == frame { poke(a, m - 1); }
+    if object != 0 && !held(s, object) { crate::vcrt::__DestructExceptionObject(s, exception)?; }
+    Ok(next)
+}

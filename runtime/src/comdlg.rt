@@ -1,0 +1,586 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! comdlg32.dll, the common dialogs, as the Mac's own where it has them.
+//!
+//! The file dialogs are NSOpenPanel and NSSavePanel. What the user picks outside the program's drives becomes a
+//! grant, a drive of its own (see `grants`), so the path the program gets opens. ChooseColor and ChooseFont are
+//! Mac alerts with a colour well and with the Mac's font families. Find and Replace are dialogs of Mast's own,
+//! modeless, that tell their owner with the registered message "commdlg_FindReplace", as Microsoft's pages on
+//! FindText and FINDREPLACE describe. Printing has no printer yet: PrintDlg says that there is no default one.
+//! A hook or a template that a program gives is not used: the Mac's dialogs are what the user sees.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::*;
+use crate::text;
+use crate::window;
+
+// CommDlgExtendedError's codes.
+const CDERR_STRUCTSIZE: u64 = 0x0001;
+const CDERR_INITIALIZATION: u64 = 0x0002;
+const PDERR_NODEFAULTPRN: u64 = 0x1008;
+const FNERR_BUFFERTOOSMALL: u64 = 0x3003;
+const FRERR_BUFFERLENGTHZERO: u64 = 0x4001;
+
+fn set_error<S: Sys>(s: &S, e: u64) { s.set_p(DIALOG_ERROR, e); }
+pub fn CommDlgExtendedError<S: Sys>(s: &S) -> Answer { Ok(s.p(DIALOG_ERROR)) }
+
+fn read_text<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if narrow { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+/// A list of texts, each ended by a zero, ended by another: as wide text with the zeros kept.
+fn read_list<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    let mut b = Buffer::new(s);
+    if at == 0 { return Ok(b.done()); }
+    let mut p = at;
+    loop {
+        let w = read_text(s, p, narrow)?;
+        if w.count == 0 { break; }
+        b.wide(w);
+        b.unit(0);
+        p += if narrow { s.length(p, 1)? + 1 } else { 2 * (w.count + 1) };
+    }
+    Ok(b.done())
+}
+/// Writes text to the program's buffer of `room` units, with a zero after it; the units it needs if they don't fit.
+/// `w` may have zeros in it, which it keeps.
+fn write_text<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Result<Option<u64>, Fault> {
+    if narrow {
+        let (at, size, _) = text::narrow(s, text::ANSI, w, 63);
+        if size + 1 > room { return Ok(Some(size + 1)); }
+        s.give(to, at, size)?;
+        s.w8(to + size, 0)?;
+    } else {
+        if w.count + 1 > room { return Ok(Some(w.count + 1)); }
+        if w.count > 0 { s.give(to, w.at, 2 * w.count)?; }
+        s.w16(to + 2 * w.count, 0)?;
+    }
+    Ok(None)
+}
+/// How many units of the ANSI code page a wide text is.
+fn units<S: Sys>(s: &S, w: Wide, narrow: bool) -> u64 { if narrow { text::narrow(s, text::ANSI, w, 63).1 } else { w.count } }
+
+/// The extensions of a filter's patterns, `*.txt;*.log` → `txt;log`, into `b`; false for one that allows all.
+fn extensions(b: &mut Buffer, patterns: Wide) -> bool {
+    let mut i = 0u64;
+    while i < patterns.count {
+        let mut end = i;
+        while end < patterns.count && patterns.get(end) != 59 { end += 1; }
+        let one = patterns.from(i).first(end - i);
+        let mut a = 0u64;
+        while a < one.count && one.get(a) == 32 { a += 1; }
+        let one = one.from(a);
+        if one.is(b"*") || one.is(b"*.*") || one.count == 0 { return false; }
+        if one.count > 2 && one.get(0) == 42 && one.get(1) == 46 {
+            if b.size != 0 { b.byte(59); }
+            let mut k = 2u64;
+            while k < one.count { let c = one.get(k); if c < 128 && c != 42 && c != 63 { b.byte(c); } k += 1; }
+        }
+        i = end + 1;
+    }
+    true
+}
+
+// OPENFILENAMEW: lStructSize 0, hwndOwner 8, hInstance 16, lpstrFilter 24, lpstrCustomFilter 32, nMaxCustFilter 40,
+// nFilterIndex 44, lpstrFile 48, nMaxFile 56, lpstrFileTitle 64, nMaxFileTitle 72, lpstrInitialDir 80, lpstrTitle 88,
+// Flags 96, nFileOffset 100, nFileExtension 102, lpstrDefExt 104, lCustData 112, lpfnHook 120, lpTemplateName 128,
+// then pvReserved, dwReserved and FlagsEx to 152. The size of Windows NT 4's has none of those three: 136.
+const OFN_ALLOWMULTISELECT: u64 = 0x200;
+const OFN_EXPLORER: u64 = 0x80000;
+const OFN_PATHMUSTEXIST: u64 = 0x800;
+
+fn file_dialog<S: Sys>(s: &S, ofn: u64, save: bool, narrow: bool) -> Answer {
+    set_error(s, 0);
+    if ofn == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    let size = s.r32(ofn)?;
+    if size != 152 && size != 136 { set_error(s, CDERR_STRUCTSIZE); return Ok(0); }
+    let filter = read_list(s, s.r64(ofn + 24)?, narrow)?;
+    let index = s.r32(ofn + 44)?;
+    let file = s.r64(ofn + 48)?;
+    let room = s.r32(ofn + 56)?;
+    if file == 0 || room == 0 { set_error(s, FNERR_BUFFERTOOSMALL); return Ok(0); }
+    let flags = s.r32(ofn + 96)?;
+    let title = read_text(s, s.r64(ofn + 88)?, narrow)?;
+    let initial = read_text(s, s.r64(ofn + 80)?, narrow)?;
+    let given = read_text(s, file, narrow)?;
+    let default_ext = read_text(s, s.r64(ofn + 104)?, narrow)?;
+    // The types: those of all the filters, the chosen one first, unless one of them allows every file.
+    let mut types = Buffer::new(s);
+    let mut any = false;
+    let mut pairs = 0u64;
+    let mut i = 0u64;
+    let mut chosen_patterns = Wide { at: 0, count: 0 };
+    while i < filter.count {
+        let mut end = i;
+        while end < filter.count && filter.get(end) != 0 { end += 1; }
+        let mut end2 = end + 1;
+        while end2 < filter.count && filter.get(end2) != 0 { end2 += 1; }
+        if end2 > filter.count { break; }
+        pairs += 1;
+        let patterns = filter.from(end + 1).first(end2 - end - 1);
+        if pairs == (if index == 0 { 1 } else { index }) { chosen_patterns = patterns; }
+        i = end2 + 1;
+    }
+    if chosen_patterns.count != 0 && !extensions(&mut types, chosen_patterns) { any = true; }
+    let mut i = 0u64;
+    while i < filter.count && !any {
+        let mut end = i;
+        while end < filter.count && filter.get(end) != 0 { end += 1; }
+        let mut end2 = end + 1;
+        while end2 < filter.count && filter.get(end2) != 0 { end2 += 1; }
+        if end2 > filter.count { break; }
+        if !extensions(&mut types, filter.from(end + 1).first(end2 - end - 1)) { any = true; }
+        i = end2 + 1;
+    }
+    // Where it starts: the folder of the name given, else the initial folder; the name, to save.
+    let slash = given.after_last(92);
+    let (folder_w, name_w) = if slash > 0 { (given.first(slash - 1), given.from(slash)) } else { (initial, given) };
+    let folder = if folder_w.count != 0 { crate::grants::mac_of(s, folder_w) } else { None };
+    let folder_keep = match folder { Some(p) => keep_c(p), None => 0 };
+    let name = if name_w.count != 0 && save { let (at, n, _) = text::narrow(s, text::UTF8, name_w, 63); let k = keep(n + 1); copy(k, at, n); poke8(k + n, 0); k } else { 0 };
+    let types_at = if any || types.size == 0 { 0 } else { keep_c(types.ended()) };
+    let many = !save && flags & OFN_ALLOWMULTISELECT != 0;
+    let out_room = 65536u64;
+    let out = keep(out_room);
+    let record = keep(80);
+    let title_k = if title.count != 0 { keep_wide(title) } else { Wide { at: 0, count: 0 } };
+    poke(record, if save { 1 } else { 0 });
+    poke(record + 8, title_k.at); poke(record + 16, title_k.count);
+    poke(record + 24, folder_keep); poke(record + 32, name); poke(record + 40, types_at);
+    poke(record + 48, if many { 1 } else { 0 });
+    poke(record + 56, out); poke(record + 64, out_room); poke(record + 72, 0);
+    window::ready(s);
+    window::present(s);
+    let answer = s.ui(window::UI_PANEL, record, 0, 0, 0, 0, 0);
+    let result = if answer == 0 { Ok(0) } else { give_files(s, ofn, out, narrow, many, flags, default_ext, save) };
+    give_back(record);
+    give_back(out);
+    if folder_keep != 0 { give_back(folder_keep); }
+    if name != 0 { give_back(name); }
+    if types_at != 0 { give_back(types_at); }
+    if title_k.at != 0 { give_back(title_k.at); }
+    result
+}
+fn keep_c(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } let k = keep(n + 1); copy(k, at, n + 1); k }
+
+/// The chosen files to the program: one path, or with several the folder and then each name.
+fn give_files<S: Sys>(s: &S, ofn: u64, out: u64, narrow: bool, many: bool, flags: u64, default_ext: Wide, save: bool) -> Answer {
+    let mut list = Buffer::new(s);
+    let mut count = 0u64;
+    let mut p = out;
+    while peek8(p) != 0 {
+        let mut n = 0u64;
+        while peek8(p + n) != 0 { n += 1; }
+        match crate::grants::windows_of(s, p, false) {
+            Some(w) => { let k = keep_wide(w); list.u64(k.at); list.u64(k.count); count += 1; }
+            None => {}
+        }
+        p += n + 1;
+    }
+    if count == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    let first = Wide { at: peek(list.at), count: peek(list.at + 8) };
+    let mut b = Buffer::new(s);
+    let mut name_at = 0u64;
+    if many && count > 1 {
+        let slash = first.after_last(92);
+        let folder = first.first(slash - 1);
+        // C:\ keeps its backslash.
+        b.wide(folder);
+        if folder.count == 2 { b.unit(92); }
+        name_at = b.size / 2 + 1;
+        let mut i = 0u64;
+        while i < count {
+            let w = Wide { at: peek(list.at + 16 * i), count: peek(list.at + 16 * i + 8) };
+            b.unit(if flags & OFN_EXPLORER != 0 { 0 } else { 32 });
+            b.wide(w.from(w.after_last(92)));
+            i += 1;
+        }
+        if flags & OFN_EXPLORER != 0 { b.unit(0); }
+    } else {
+        let mut w = first;
+        // A name saved without an extension gets the default one.
+        let last = w.from(w.after_last(92));
+        if save && default_ext.count != 0 && last.find(46) == last.count {
+            let mut e = Buffer::new(s);
+            e.wide(w); e.unit(46); e.wide(default_ext);
+            w = e.done();
+        }
+        b.wide(w);
+        name_at = w.after_last(92);
+    }
+    let all = b.done();
+    let mut i = 0u64;
+    while i < count { give_back(peek(list.at + 16 * i)); i += 1; }
+    let file = s.r64(ofn + 48)?;
+    let room = s.r32(ofn + 56)?;
+    match write_text(s, file, room, all, narrow)? {
+        Some(need) => {
+            // The first two bytes say how many it needs.
+            if narrow { s.w16(file, need & 0xFFFF)?; } else { s.w16(file, need & 0xFFFF)?; }
+            set_error(s, FNERR_BUFFERTOOSMALL);
+            return Ok(0);
+        }
+        None => {}
+    }
+    if all.count > 0 && many && count > 1 && flags & OFN_EXPLORER != 0 {
+        // A list's second zero.
+        let end = units(s, all, narrow);
+        if narrow { s.w8(file + end, 0)?; } else { s.w16(file + 2 * end, 0)?; }
+    }
+    // Where the name is, and its extension, in units.
+    let before = units(s, all.first(name_at), narrow);
+    s.w16(ofn + 100, before & 0xFFFF)?;
+    let name = all.from(name_at);
+    let single = name.first(name.find(0));
+    let dot = single.after_last(46);
+    let ext = if dot == 0 || (many && count > 1) { 0 } else { before + units(s, single.first(dot), narrow) };
+    s.w16(ofn + 102, ext & 0xFFFF)?;
+    let title_buf = s.r64(ofn + 64)?;
+    let title_room = s.r32(ofn + 72)?;
+    if title_buf != 0 && title_room != 0 { let _ = write_text(s, title_buf, title_room, single, narrow)?; }
+    let _ = OFN_PATHMUSTEXIST;
+    Ok(1)
+}
+pub fn GetOpenFileNameW<S: Sys>(s: &S, ofn: u64) -> Answer { file_dialog(s, ofn, false, false) }
+pub fn GetOpenFileNameA<S: Sys>(s: &S, ofn: u64) -> Answer { file_dialog(s, ofn, false, true) }
+pub fn GetSaveFileNameW<S: Sys>(s: &S, ofn: u64) -> Answer { file_dialog(s, ofn, true, false) }
+pub fn GetSaveFileNameA<S: Sys>(s: &S, ofn: u64) -> Answer { file_dialog(s, ofn, true, true) }
+
+/// GetFileTitle: the name of a file without its folder. 0, or the units it needs, or a negative number for a
+/// path that isn't one.
+fn file_title<S: Sys>(s: &S, path: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let w = read_text(s, path, narrow)?;
+    if w.count == 0 { return Ok(0xFFFFFFFF); }
+    let name = w.from(w.after_last(92));
+    let name = name.from(name.after_last(47));
+    let name = name.from(name.after_last(58));
+    if name.count == 0 { return Ok(0xFFFFFFFE); }
+    let mut i = 0u64;
+    while i < name.count { let c = name.get(i); if c == 42 || c == 63 || c == 60 || c == 62 || c == 124 || c == 34 { return Ok(0xFFFFFFFE); } i += 1; }
+    let need = units(s, name, narrow) + 1;
+    if to == 0 || (room & 0xFFFF) < need { return Ok(need); }
+    let _ = write_text(s, to, room & 0xFFFF, name, narrow)?;
+    Ok(0)
+}
+pub fn GetFileTitleW<S: Sys>(s: &S, path: u64, to: u64, room: u64) -> Answer { file_title(s, path, to, room, false) }
+pub fn GetFileTitleA<S: Sys>(s: &S, path: u64, to: u64, room: u64) -> Answer { file_title(s, path, to, room, true) }
+
+// CHOOSECOLOR: lStructSize 0, hwndOwner 8, hInstance 16, rgbResult 24, lpCustColors 32, Flags 40, lCustData 48,
+// lpfnHook 56, lpTemplateName 64; 72 bytes. The same for the A form.
+fn choose_color<S: Sys>(s: &S, cc: u64) -> Answer {
+    set_error(s, 0);
+    if cc == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    if s.r32(cc)? != 72 { set_error(s, CDERR_STRUCTSIZE); return Ok(0); }
+    // CC_RGBINIT: the colour it starts with.
+    let start = if s.r32(cc + 40)? & 1 != 0 { s.r32(cc + 24)? & 0xFFFFFF } else { 0 };
+    let record = scratch(s, 16);
+    poke(record, start);
+    poke(record + 8, 0);
+    window::ready(s);
+    window::present(s);
+    if s.ui(window::UI_COLOR, record, 0, 0, 0, 0, 0) == 0 { return Ok(0); }
+    s.w32(cc + 24, peek(record) & 0xFFFFFF)?;
+    Ok(1)
+}
+pub fn ChooseColorW<S: Sys>(s: &S, cc: u64) -> Answer { choose_color(s, cc) }
+pub fn ChooseColorA<S: Sys>(s: &S, cc: u64) -> Answer { choose_color(s, cc) }
+
+// CHOOSEFONT: lStructSize 0, hwndOwner 8, hDC 16, lpLogFont 24, iPointSize 32, Flags 36, rgbColors 40, lCustData 48,
+// lpfnHook 56, lpTemplateName 64, hInstance 72, lpszStyle 80, nFontType 88, nSizeMin 92, nSizeMax 96; 104 bytes.
+// LOGFONT: lfHeight 0, lfWeight 16, lfItalic 20, lfUnderline 21, lfStrikeOut 22, lfCharSet 23, lfFaceName 28.
+const CF_INITTOLOGFONTSTRUCT: u64 = 0x40;
+fn choose_font<S: Sys>(s: &S, cf: u64, narrow: bool) -> Answer {
+    set_error(s, 0);
+    if cf == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    if s.r32(cf)? != 104 { set_error(s, CDERR_STRUCTSIZE); return Ok(0); }
+    let lf = s.r64(cf + 24)?;
+    if lf == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    let flags = s.r32(cf + 36)?;
+    let face = scratch(s, 64);
+    fill(face, 0, 64);
+    let record = scratch(s, 40);
+    poke(record, face);
+    poke(record + 8, 100); poke(record + 16, 0); poke(record + 24, 0); poke(record + 32, 0);
+    if flags & CF_INITTOLOGFONTSTRUCT != 0 {
+        let name = if narrow { crate::k_base::narrow_in(s, lf + 28)? } else { s.wide(lf + 28)? };
+        let n = if name.count > 31 { 31 } else { name.count };
+        copy(face, name.at, 2 * n);
+        let height = signed32(s.r32(lf)?) as i64;
+        let pixels = if height < 0 { 0 - height } else { height };
+        // Points from pixels at 96 to the inch; a cell height counts its leading, about an eighth.
+        let tenths = if height == 0 { 100 } else if height < 0 { (pixels * 720 + 48) / 96 } else { (pixels * 630 + 48) / 96 };
+        poke(record + 8, tenths as u64);
+        poke(record + 16, if s.r32(lf + 16)? >= 600 { 1 } else { 0 });
+        poke(record + 24, if s.r8(lf + 20)? != 0 { 1 } else { 0 });
+    }
+    window::ready(s);
+    window::present(s);
+    if s.ui(window::UI_FONT, record, 0, 0, 0, 0, 0) == 0 { return Ok(0); }
+    let tenths = peek(record + 8);
+    let bold = peek(record + 16) != 0;
+    let italic = peek(record + 24) != 0;
+    let height = (tenths * 96 + 360) / 720;
+    s.w32(lf, (0u64.wrapping_sub(height)) & 0xFFFFFFFF)?;
+    s.w32(lf + 4, 0)?; s.w32(lf + 8, 0)?; s.w32(lf + 12, 0)?;
+    s.w32(lf + 16, if bold { 700 } else { 400 })?;
+    s.w8(lf + 20, if italic { 1 } else { 0 })?;
+    // CF_EFFECTS keeps the underline and strikeout the program gave; without it there are none.
+    if flags & 0x100 == 0 { s.w8(lf + 21, 0)?; s.w8(lf + 22, 0)?; }
+    s.w8(lf + 23, 1)?;
+    let mut n = 0u64;
+    while n < 31 && peek16(face + 2 * n) != 0 { n += 1; }
+    let name = Wide { at: face, count: n };
+    let _ = write_text(s, lf + 28, 32, name, narrow)?;
+    s.w32(cf + 32, tenths & 0xFFFFFFFF)?;
+    // nFontType: SCREEN_FONTTYPE, with BOLD_FONTTYPE, ITALIC_FONTTYPE or REGULAR_FONTTYPE.
+    s.w16(cf + 88, 0x2000 | if bold { 0x100 } else { 0 } | if italic { 0x200 } else { 0 } | if !bold && !italic { 0x400 } else { 0 })?;
+    Ok(1)
+}
+pub fn ChooseFontW<S: Sys>(s: &S, cf: u64) -> Answer { choose_font(s, cf, false) }
+pub fn ChooseFontA<S: Sys>(s: &S, cf: u64) -> Answer { choose_font(s, cf, true) }
+
+// Printing: there is no printer yet.
+pub fn PrintDlgW<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
+pub fn PrintDlgA<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
+pub fn PageSetupDlgW<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
+pub fn PageSetupDlgA<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
+/// PrintDlgEx: S_OK with PD_RESULT_CANCEL in dwResultAction, at 120 of PRINTDLGEX, as when the user cancels.
+pub fn PrintDlgExW<S: Sys>(s: &S, pd: u64) -> Answer {
+    if pd == 0 { return Ok(0x80070057); }
+    set_error(s, PDERR_NODEFAULTPRN);
+    s.w32(pd + 120, 0)?;
+    Ok(0)
+}
+pub fn PrintDlgExA<S: Sys>(s: &S, pd: u64) -> Answer { PrintDlgExW(s, pd) }
+
+// Find and Replace. FINDREPLACE: lStructSize 0, hwndOwner 8, hInstance 16, Flags 24, lpstrFindWhat 32,
+// lpstrReplaceWith 40, wFindWhatLen 48, wReplaceWithLen 50, lCustData 56, lpfnHook 64, lpTemplateName 72; 80 bytes.
+const FR_DOWN: u64 = 0x1;
+const FR_WHOLEWORD: u64 = 0x2;
+const FR_MATCHCASE: u64 = 0x4;
+const FR_FINDNEXT: u64 = 0x8;
+const FR_REPLACE: u64 = 0x10;
+const FR_REPLACEALL: u64 = 0x20;
+const FR_DIALOGTERM: u64 = 0x40;
+const FR_NOUPDOWN: u64 = 0x400;
+const FR_NOMATCHCASE: u64 = 0x800;
+const FR_NOWHOLEWORD: u64 = 0x1000;
+const FR_HIDEUPDOWN: u64 = 0x4000;
+const FR_HIDEMATCHCASE: u64 = 0x8000;
+const FR_HIDEWHOLEWORD: u64 = 0x10000;
+// The controls, by the identifiers of dlgs.h that programs use with these dialogs.
+const EDT_FIND: u64 = 0x480;
+const EDT_REPLACE: u64 = 0x481;
+const CHX_WHOLE: u64 = 0x410;
+const CHX_CASE: u64 = 0x411;
+const RAD_UP: u64 = 0x420;
+const RAD_DOWN: u64 = 0x421;
+const PSH_REPLACE: u64 = 0x400;
+const PSH_ALL: u64 = 0x401;
+/// Each control that a flag greys, and one that hides it.
+const LIMITS: [[u64; 3]; 4] = [[CHX_WHOLE, FR_NOWHOLEWORD, FR_HIDEWHOLEWORD], [CHX_CASE, FR_NOMATCHCASE, FR_HIDEMATCHCASE], [RAD_UP, FR_NOUPDOWN, FR_HIDEUPDOWN], [RAD_DOWN, FR_NOUPDOWN, FR_HIDEUPDOWN]];
+/// DWLP_USER, where a dialog keeps a value of its procedure's.
+const DWLP_USER: u64 = 16;
+/// The dialog's state, kept by the window: the FINDREPLACE, whether it narrows text, whether it replaces.
+const F_STRUCT: u64 = 0;
+const F_NARROW: u64 = 8;
+const F_REPLACE: u64 = 16;
+const F_TEMPLATE: u64 = 24;
+const F_SIZE: u64 = 32;
+
+/// A dialog template being built in the guest's memory: DLGTEMPLATE, then its items, each on 4 bytes.
+struct Template { at: u64, size: u64, items: u64 }
+fn put16<S: Sys>(s: &S, t: &mut Template, v: u64) -> Result<(), Fault> { s.w16(t.at + t.size, v & 0xFFFF)?; t.size += 2; Ok(()) }
+fn put32<S: Sys>(s: &S, t: &mut Template, v: u64) -> Result<(), Fault> { s.w32(t.at + t.size, v & 0xFFFFFFFF)?; t.size += 4; Ok(()) }
+fn put_text<S: Sys>(s: &S, t: &mut Template, words: &[u8]) -> Result<(), Fault> {
+    let mut i = 0usize;
+    while i < words.len() { put16(s, t, words[i] as u64)?; i += 1; }
+    put16(s, t, 0)
+}
+fn item<S: Sys>(s: &S, t: &mut Template, class: u64, words: &[u8], style: u64, x: u64, y: u64, cx: u64, cy: u64, id: u64) -> Result<(), Fault> {
+    while t.size % 4 != 0 { put16(s, t, 0)?; }
+    put32(s, t, style | 0x50000000)?;
+    put32(s, t, 0)?;
+    put16(s, t, x)?; put16(s, t, y)?; put16(s, t, cx)?; put16(s, t, cy)?;
+    put16(s, t, id)?;
+    put16(s, t, 0xFFFF)?; put16(s, t, class)?;
+    put_text(s, t, words)?;
+    put16(s, t, 0)?;
+    t.items += 1;
+    Ok(())
+}
+fn guest_alloc<S: Sys>(s: &S, n: u64) -> u64 {
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    crate::rtl::RtlAllocateHeap(s, heap, 8, n).unwrap_or(0)
+}
+fn guest_free<S: Sys>(s: &S, at: u64) {
+    if at == 0 { return; }
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, at);
+}
+
+fn find_dialog<S: Sys>(s: &S, fr: u64, replace: bool, narrow: bool) -> Answer {
+    set_error(s, 0);
+    if fr == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    if s.r32(fr)? != 80 { set_error(s, CDERR_STRUCTSIZE); return Ok(0); }
+    let owner = s.r64(fr + 8)?;
+    if owner == 0 || window::IsWindow(s, owner)? == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    if s.r64(fr + 32)? == 0 || s.r16(fr + 48)? == 0 { set_error(s, FRERR_BUFFERLENGTHZERO); return Ok(0); }
+    if replace && (s.r64(fr + 40)? == 0 || s.r16(fr + 50)? == 0) { set_error(s, FRERR_BUFFERLENGTHZERO); return Ok(0); }
+    let flags = s.r32(fr + 24)?;
+    let tpl_at = guest_alloc(s, 1024);
+    let mut t = Template { at: tpl_at, size: 0, items: 0 };
+    // WS_POPUP, WS_CAPTION, WS_SYSMENU, DS_MODALFRAME, DS_3DLOOK, DS_SETFONT; Segoe UI of 9 points.
+    put32(s, &mut t, 0x80000000 | 0xC00000 | 0x80000 | 0x80 | 0x4 | 0x40)?;
+    put32(s, &mut t, 0)?;
+    put16(s, &mut t, 0)?;
+    put16(s, &mut t, 0)?; put16(s, &mut t, 0)?;
+    put16(s, &mut t, 236)?; put16(s, &mut t, if replace { 94 } else { 62 })?;
+    put16(s, &mut t, 0)?; put16(s, &mut t, 0)?;
+    put_text(s, &mut t, if replace { b"Replace" } else { b"Find" })?;
+    put16(s, &mut t, 9)?;
+    put_text(s, &mut t, b"Segoe UI")?;
+    // Static 0x82, edit 0x81, button 0x80. WS_TABSTOP 0x10000, WS_GROUP 0x20000, WS_BORDER 0x800000.
+    item(s, &mut t, 0x82, b"Fi&nd what:", 0, 4, 8, 48, 8, 0xFFFF)?;
+    item(s, &mut t, 0x81, b"", 0x10000 | 0x800000 | 0x80, 54, 6, 114, 12, EDT_FIND)?;
+    if replace {
+        item(s, &mut t, 0x82, b"Re&place with:", 0, 4, 26, 48, 8, 0xFFFF)?;
+        item(s, &mut t, 0x81, b"", 0x10000 | 0x800000 | 0x80, 54, 24, 114, 12, EDT_REPLACE)?;
+    }
+    let below = if replace { 46 } else { 26 };
+    item(s, &mut t, 0x80, b"Match &whole word only", 0x3 | 0x10000, 4, below, 110, 12, CHX_WHOLE)?;
+    item(s, &mut t, 0x80, b"Match &case", 0x3 | 0x10000, 4, below + 14, 110, 12, CHX_CASE)?;
+    if !replace {
+        item(s, &mut t, 0x80, b"Direction", 0x7, 118, below - 6, 54, 30, 0xFFFF)?;
+        item(s, &mut t, 0x80, b"&Up", 0x9 | 0x20000 | 0x10000, 122, below + 6, 22, 12, RAD_UP)?;
+        item(s, &mut t, 0x80, b"&Down", 0x9, 146, below + 6, 24, 12, RAD_DOWN)?;
+    }
+    item(s, &mut t, 0x80, b"&Find Next", 0x1 | 0x10000, 178, 6, 54, 14, 1)?;
+    if replace {
+        item(s, &mut t, 0x80, b"&Replace", 0x10000, 178, 24, 54, 14, PSH_REPLACE)?;
+        item(s, &mut t, 0x80, b"Replace &All", 0x10000, 178, 42, 54, 14, PSH_ALL)?;
+        item(s, &mut t, 0x80, b"Cancel", 0x10000, 178, 60, 54, 14, 2)?;
+    } else {
+        item(s, &mut t, 0x80, b"Cancel", 0x10000, 178, 24, 54, 14, 2)?;
+    }
+    s.w16(tpl_at + 8, t.items)?;
+    let state = guest_alloc(s, F_SIZE);
+    s.w64(state + F_STRUCT, fr)?;
+    s.w64(state + F_NARROW, if narrow { 1 } else { 0 })?;
+    s.w64(state + F_REPLACE, if replace { 1 } else { 0 })?;
+    s.w64(state + F_TEMPLATE, tpl_at)?;
+    let m = match crate::module::loaded(s, ascii(s, b"comdlg32.dll")) { Some(m) => m, None => { set_error(s, CDERR_INITIALIZATION); return Ok(0); } };
+    let proc = crate::module::own(s, m, b"MastFindReplaceProc");
+    let h = crate::dialog::CreateDialogIndirectParamW(s, peek(m + crate::module::BASE), tpl_at, owner, proc, state)?;
+    if h == 0 { guest_free(s, tpl_at); guest_free(s, state); set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    let _ = window::ShowWindow(s, h, 5)?;
+    Ok(h)
+}
+pub fn FindTextW<S: Sys>(s: &S, fr: u64) -> Answer { find_dialog(s, fr, false, false) }
+pub fn FindTextA<S: Sys>(s: &S, fr: u64) -> Answer { find_dialog(s, fr, false, true) }
+pub fn ReplaceTextW<S: Sys>(s: &S, fr: u64) -> Answer { find_dialog(s, fr, true, false) }
+pub fn ReplaceTextA<S: Sys>(s: &S, fr: u64) -> Answer { find_dialog(s, fr, true, true) }
+
+/// The registered message that tells the owner, by name.
+fn find_message<S: Sys>(s: &S) -> Result<u64, Fault> {
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, ascii(s, b"commdlg_FindReplace"), false);
+    let r = window::RegisterWindowMessageW(s, name);
+    window::room_back(s, mark);
+    r
+}
+/// An edit's text into one of the structure's buffers, of `room` units.
+fn take_text<S: Sys>(s: &S, h: u64, id: u64, to: u64, room: u64, narrow: bool) -> Result<(), Fault> {
+    if to == 0 || room == 0 { return Ok(()); }
+    let control = window::GetDlgItem(s, h, id)?;
+    let mark = window::room_mark(s);
+    let buffer = window::room(s, 2 * 1024);
+    let n = window::GetWindowTextW(s, control, buffer, 1024)?;
+    let mut w = Wide { at: scratch(s, 2 * n + 2), count: n };
+    copy(w.at, buffer, 2 * n);
+    window::room_back(s, mark);
+    if units(s, w, narrow) + 1 > room { w.count = if room > 1 { room - 1 } else { 0 }; }
+    let _ = write_text(s, to, room, w, narrow)?;
+    Ok(())
+}
+fn put_control_text<S: Sys>(s: &S, h: u64, id: u64, from: u64, narrow: bool) -> Result<(), Fault> {
+    if from == 0 { return Ok(()); }
+    let w = read_text(s, from, narrow)?;
+    let mark = window::room_mark(s);
+    let at = window::room_text(s, w, false);
+    let _ = window::SetWindowTextW(s, window::GetDlgItem(s, h, id)?, at)?;
+    window::room_back(s, mark);
+    Ok(())
+}
+/// Tells the owner, with the flags given: what the dialog's controls say, and what to do.
+fn tell<S: Sys>(s: &S, h: u64, state: u64, what: u64) -> Result<(), Fault> {
+    let fr = s.r64(state + F_STRUCT)?;
+    let narrow = s.r64(state + F_NARROW)? != 0;
+    take_text(s, h, EDT_FIND, s.r64(fr + 32)?, s.r16(fr + 48)?, narrow)?;
+    if s.r64(state + F_REPLACE)? != 0 { take_text(s, h, EDT_REPLACE, s.r64(fr + 40)?, s.r16(fr + 50)?, narrow)?; }
+    let mut flags = s.r32(fr + 24)? & !(FR_FINDNEXT | FR_REPLACE | FR_REPLACEALL | FR_DIALOGTERM | FR_WHOLEWORD | FR_MATCHCASE | FR_DOWN);
+    if crate::button::IsDlgButtonChecked(s, h, CHX_WHOLE)? != 0 { flags |= FR_WHOLEWORD; }
+    if crate::button::IsDlgButtonChecked(s, h, CHX_CASE)? != 0 { flags |= FR_MATCHCASE; }
+    // The Replace dialog searches down.
+    if s.r64(state + F_REPLACE)? != 0 || crate::button::IsDlgButtonChecked(s, h, RAD_DOWN)? != 0 { flags |= FR_DOWN; }
+    s.w32(fr + 24, flags | what)?;
+    let owner = s.r64(fr + 8)?;
+    let message = find_message(s)?;
+    let _ = window::SendMessageW(s, owner, message, 0, fr)?;
+    Ok(())
+}
+pub fn MastFindReplaceProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    match m & 0xFFFFFFFF {
+        // WM_INITDIALOG: lp is the state, which the window keeps.
+        0x110 => {
+            let _ = window::SetWindowLongPtrW(s, h, DWLP_USER, lp)?;
+            let fr = s.r64(lp + F_STRUCT)?;
+            let narrow = s.r64(lp + F_NARROW)? != 0;
+            let flags = s.r32(fr + 24)?;
+            put_control_text(s, h, EDT_FIND, s.r64(fr + 32)?, narrow)?;
+            if s.r64(lp + F_REPLACE)? != 0 { put_control_text(s, h, EDT_REPLACE, s.r64(fr + 40)?, narrow)?; }
+            let _ = crate::button::CheckDlgButton(s, h, CHX_WHOLE, if flags & FR_WHOLEWORD != 0 { 1 } else { 0 })?;
+            let _ = crate::button::CheckDlgButton(s, h, CHX_CASE, if flags & FR_MATCHCASE != 0 { 1 } else { 0 })?;
+            let _ = crate::button::CheckDlgButton(s, h, if flags & FR_DOWN != 0 { RAD_DOWN } else { RAD_UP }, 1)?;
+            // What it can't do is greyed, and what it hides isn't there.
+            let mut i = 0usize;
+            while i < LIMITS.len() {
+                let c = window::GetDlgItem(s, h, LIMITS[i][0])?;
+                if c != 0 {
+                    if flags & LIMITS[i][1] != 0 { let _ = window::EnableWindow(s, c, 0)?; }
+                    if flags & LIMITS[i][2] != 0 { let _ = window::ShowWindow(s, c, 0)?; }
+                }
+                i += 1;
+            }
+            Ok(1)
+        }
+        // WM_COMMAND.
+        0x111 => {
+            let state = window::GetWindowLongPtrW(s, h, DWLP_USER)?;
+            if state == 0 { return Ok(0); }
+            match wp & 0xFFFF {
+                1 => { tell(s, h, state, FR_FINDNEXT)?; Ok(1) }
+                PSH_REPLACE => { tell(s, h, state, FR_REPLACE)?; Ok(1) }
+                PSH_ALL => { tell(s, h, state, FR_REPLACEALL)?; Ok(1) }
+                2 => { tell(s, h, state, FR_DIALOGTERM)?; let _ = window::DestroyWindow(s, h)?; Ok(1) }
+                _ => Ok(0),
+            }
+        }
+        // WM_CLOSE is Cancel.
+        0x10 => { let _ = window::PostMessageW(s, h, 0x111, 2, 0)?; Ok(1) }
+        // WM_NCDESTROY: what the dialog kept goes.
+        0x82 => {
+            let state = window::GetWindowLongPtrW(s, h, DWLP_USER)?;
+            if state != 0 {
+                let _ = window::SetWindowLongPtrW(s, h, DWLP_USER, 0)?;
+                guest_free(s, s.r64(state + F_TEMPLATE)?);
+                guest_free(s, state);
+            }
+            let _ = lp;
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
+}

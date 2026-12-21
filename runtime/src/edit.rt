@@ -1,0 +1,1196 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Edit class: single-line and multi-line text, with selection, one level of undo, the clipboard, scrolling
+//! and word wrap.
+//!
+//! The text is one buffer of UTF-16. A line ends at CR LF, or at a lone LF. A multi-line control without
+//! ES_AUTOHSCROLL and WS_HSCROLL wraps its lines at spaces to its width. Character positions are indexes in the
+//! buffer, as Windows's are.
+
+use crate::controls::{self, ACCENT};
+use crate::effects::*;
+use crate::state::*;
+use crate::look::{self, color};
+use crate::own::{Wide, copy, give_back, keep};
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE, W_STATE, WS_DISABLED, WS_VSCROLL, WS_HSCROLL};
+
+// The state's record.
+const E_TEXT: u64 = 0;
+const E_LEN: u64 = 8;
+const E_CAP: u64 = 16;
+const E_ANCHOR: u64 = 24;
+const E_CARET: u64 = 32;
+const E_LIMIT: u64 = 40;
+const E_MODIFIED: u64 = 48;
+const E_LEFT: u64 = 56;
+const E_RIGHT: u64 = 64;
+const E_X: u64 = 72;
+const E_TOP: u64 = 80;
+const E_LINES: u64 = 88;
+const E_LINE_COUNT: u64 = 96;
+const E_LINE_ROOM: u64 = 104;
+const E_UNDO: u64 = 112;
+const E_UNDO_LEN: u64 = 120;
+const E_UNDO_ANCHOR: u64 = 128;
+const E_UNDO_CARET: u64 = 136;
+const E_CAN_UNDO: u64 = 144;
+const E_PASSWORD: u64 = 152;
+const E_FLAGS: u64 = 160;
+const E_TABS: u64 = 168;
+const E_WORD_PROC: u64 = 176;
+const E_CUE: u64 = 184;
+const E_CUE_COUNT: u64 = 192;
+const E_RUN: u64 = 200;
+const E_FORMAT: u64 = 208;
+const E_RECT_SET: u64 = 216;
+const E_RL: u64 = 224;
+const E_RT: u64 = 232;
+const E_RR: u64 = 240;
+const E_RB: u64 = 248;
+const E_GOAL_X: u64 = 256;
+const E_SIZE: u64 = 272;
+
+// E_FLAGS.
+const F_FOCUS: u64 = 1;
+const F_SELECTING: u64 = 2;
+const F_CARET: u64 = 4;
+const F_CUE_FOCUSED: u64 = 8;
+const F_WORDS: u64 = 16;
+
+// E_RUN: what the last change was, for undo's runs of typing.
+const RUN_NONE: u64 = 0;
+const RUN_TYPE: u64 = 1;
+const RUN_DELETE: u64 = 2;
+
+// Styles.
+const ES_CENTER: u64 = 0x1;
+const ES_RIGHT: u64 = 0x2;
+const ES_MULTILINE: u64 = 0x4;
+const ES_UPPERCASE: u64 = 0x8;
+const ES_LOWERCASE: u64 = 0x10;
+const ES_PASSWORD: u64 = 0x20;
+const ES_AUTOVSCROLL: u64 = 0x40;
+const ES_AUTOHSCROLL: u64 = 0x80;
+const ES_NOHIDESEL: u64 = 0x100;
+const ES_READONLY: u64 = 0x800;
+const ES_WANTRETURN: u64 = 0x1000;
+const ES_NUMBER: u64 = 0x2000;
+
+// Notifications.
+const EN_SETFOCUS: u64 = 0x100;
+const EN_KILLFOCUS: u64 = 0x200;
+const EN_CHANGE: u64 = 0x300;
+const EN_UPDATE: u64 = 0x400;
+const EN_MAXTEXT: u64 = 0x501;
+const EN_HSCROLL: u64 = 0x601;
+const EN_VSCROLL: u64 = 0x602;
+
+fn state(w: u64) -> u64 { peek(w + W_STATE) }
+fn multi(w: u64) -> bool { peek(w + W_STYLE) & ES_MULTILINE != 0 }
+fn style(w: u64) -> u64 { peek(w + W_STYLE) }
+fn len(e: u64) -> u64 { peek(e + E_LEN) }
+fn ch(e: u64, i: u64) -> u64 { peek16(peek(e + E_TEXT) + 2 * i) }
+fn text(e: u64) -> Wide { Wide { at: peek(e + E_TEXT), count: peek(e + E_LEN) } }
+fn sel(e: u64) -> (u64, u64) {
+    let (a, c) = (peek(e + E_ANCHOR), peek(e + E_CARET));
+    if a < c { (a, c) } else { (c, a) }
+}
+fn redraw<S: Sys>(s: &S, w: u64) { crate::paint::invalidate(s, w, 0, true, 0, false); }
+
+/// The state, made at WM_NCCREATE.
+fn make(w: u64) -> u64 {
+    let e = keep(E_SIZE);
+    let cap = 64u64;
+    poke(e + E_TEXT, keep(2 * cap + 2));
+    poke(e + E_CAP, cap);
+    poke(e + E_LIMIT, if multi(w) { 0xFFFFFFFF } else { 0x7FFFFFFE });
+    poke(e + E_GOAL_X, 0xFFFFFFFFFFFFFFFF);
+    poke(e + E_LINES, keep(16 * 16));
+    poke(e + E_LINE_ROOM, 16);
+    poke(e + E_LINE_COUNT, 1);
+    poke(e + E_TABS, 0);
+    if style(w) & ES_PASSWORD != 0 && !multi(w) { poke(e + E_PASSWORD, 0x25CF); }
+    poke(e + E_LEFT, 2);
+    poke(e + E_RIGHT, 2);
+    poke(w + W_STATE, e);
+    e
+}
+/// What WM_NCDESTROY leaves: the state given back.
+pub fn gone<S: Sys>(_s: &S, w: u64) {
+    let e = state(w);
+    if e == 0 { return; }
+    give_back(peek(e + E_TEXT));
+    give_back(peek(e + E_LINES));
+    if peek(e + E_UNDO) != 0 { give_back(peek(e + E_UNDO)); }
+    if peek(e + E_CUE) != 0 { give_back(peek(e + E_CUE)); }
+    give_back(e);
+    poke(w + W_STATE, 0);
+}
+
+// The buffer.
+
+fn reserve(e: u64, n: u64) {
+    if n <= peek(e + E_CAP) { return; }
+    let mut cap = peek(e + E_CAP);
+    while cap < n { cap = cap * 2; }
+    let t = keep(2 * cap + 2);
+    copy(t, peek(e + E_TEXT), 2 * len(e));
+    give_back(peek(e + E_TEXT));
+    poke(e + E_TEXT, t);
+    poke(e + E_CAP, cap);
+}
+/// The undo's copy of the text and selection, taken before a change that starts a new run.
+fn remember(e: u64, run: u64) {
+    if run != RUN_NONE && peek(e + E_RUN) == run { return; }
+    if peek(e + E_UNDO) != 0 { give_back(peek(e + E_UNDO)); }
+    let n = len(e);
+    let u = keep(2 * n + 2);
+    copy(u, peek(e + E_TEXT), 2 * n);
+    poke(e + E_UNDO, u);
+    poke(e + E_UNDO_LEN, n);
+    poke(e + E_UNDO_ANCHOR, peek(e + E_ANCHOR));
+    poke(e + E_UNDO_CARET, peek(e + E_CARET));
+    poke(e + E_CAN_UNDO, 1);
+    poke(e + E_RUN, run);
+}
+/// Replaces the selection with text, keeping to the limit; the caret after it. How many characters went in.
+fn replace_raw(e: u64, t: Wide) -> u64 {
+    let (a, b) = sel(e);
+    let n = len(e);
+    let removed = b - a;
+    let limit = peek(e + E_LIMIT);
+    let room = if n - removed >= limit { 0 } else { limit - (n - removed) };
+    let count = if t.count > room { room } else { t.count };
+    reserve(e, n - removed + count);
+    let buf = peek(e + E_TEXT);
+    // The tail moves to its place, then the new text goes in.
+    let tail = n - b;
+    if count != removed { copy(buf + 2 * (a + count), buf + 2 * b, 2 * tail); }
+    if count > 0 { copy(buf + 2 * a, t.at, 2 * count); }
+    poke(e + E_LEN, n - removed + count);
+    poke16(buf + 2 * (n - removed + count), 0);
+    poke(e + E_ANCHOR, a + count);
+    poke(e + E_CARET, a + count);
+    count
+}
+/// The text a program or the keyboard gives, filtered by the style: case, digits only, one line.
+fn filtered<S: Sys>(s: &S, w: u64, t: Wide) -> Wide {
+    let st = style(w);
+    if st & (ES_UPPERCASE | ES_LOWERCASE | ES_NUMBER) == 0 && multi(w) { return t; }
+    let out = crate::own::scratch(s, 2 * t.count + 2);
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < t.count {
+        let mut c = t.get(i);
+        if !multi(w) && (c == 13 || c == 10) { break; }
+        if st & ES_UPPERCASE != 0 && c >= 97 && c <= 122 { c -= 32; }
+        if st & ES_LOWERCASE != 0 && c >= 65 && c <= 90 { c += 32; }
+        poke16(out + 2 * n, c);
+        n += 1;
+        i += 1;
+    }
+    Wide { at: out, count: n }
+}
+
+// Lines.
+
+fn line_start(e: u64, i: u64) -> u64 { peek(peek(e + E_LINES) + 16 * i) }
+fn line_len(e: u64, i: u64) -> u64 { peek(peek(e + E_LINES) + 16 * i + 8) }
+fn lines(e: u64) -> u64 { peek(e + E_LINE_COUNT) }
+fn push_line(e: u64, start: u64, length: u64) {
+    let n = lines(e);
+    if n + 1 > peek(e + E_LINE_ROOM) {
+        let room = 2 * (n + 1);
+        let l = keep(16 * room);
+        copy(l, peek(e + E_LINES), 16 * n);
+        give_back(peek(e + E_LINES));
+        poke(e + E_LINES, l);
+        poke(e + E_LINE_ROOM, room);
+    }
+    let at = peek(e + E_LINES) + 16 * n;
+    poke(at, start);
+    poke(at + 8, length);
+    poke(e + E_LINE_COUNT, n + 1);
+}
+/// The line a character is on.
+fn line_of(e: u64, i: u64) -> u64 {
+    let n = lines(e);
+    let (mut lo, mut hi) = (0u64, n);
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if line_start(e, mid) <= i { lo = mid; } else { hi = mid; }
+    }
+    lo
+}
+/// The rectangle the text is drawn in, in the client area.
+fn format_rect<S: Sys>(s: &S, w: u64, e: u64) -> Rect {
+    if peek(e + E_RECT_SET) != 0 { return Rect::new(peek(e + E_RL) as i64, peek(e + E_RT) as i64, peek(e + E_RR) as i64, peek(e + E_RB) as i64); }
+    let c = window::client_rect(w);
+    let h = controls::line_height(s, w);
+    let (l, r) = (peek(e + E_LEFT) as i64, peek(e + E_RIGHT) as i64);
+    if multi(w) { Rect::new(c.l + l, c.t + 1, c.r - r, c.b - 1) }
+    else {
+        // One line: in the middle of the control's height.
+        let top = if c.height() > h { (c.height() - h) / 2 } else { 0 };
+        Rect::new(c.l + l, c.t + top, c.r - r, c.t + top + h)
+    }
+}
+fn wraps(w: u64) -> bool { multi(w) && style(w) & (ES_AUTOHSCROLL | WS_HSCROLL) == 0 }
+/// A DC with the control's font, to measure with.
+fn measure_dc<S: Sys>(s: &S, w: u64) -> (u64, u64) {
+    let dc = crate::gdi::CreateCompatibleDC(s, 0).unwrap_or(0);
+    let old = crate::gdi::SelectObject(s, dc, controls::font(s, w)).unwrap_or(0);
+    (dc, old)
+}
+fn end_measure<S: Sys>(s: &S, dc: u64, old: u64) {
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    let _ = crate::gdi::DeleteDC(s, dc);
+}
+fn tab_width<S: Sys>(s: &S, w: u64, e: u64) -> i64 {
+    let (_, _, average) = crate::gdi::font_height(s, controls::font(s, w));
+    let t = peek(e + E_TABS);
+    // Dialog units: 4 to an average character.
+    if t != 0 { (t as i64) * average / 4 } else { 8 * average }
+}
+/// The text as shown: the password character in place of each character.
+fn shown<S: Sys>(s: &S, e: u64, from: u64, count: u64) -> Wide {
+    let p = peek(e + E_PASSWORD);
+    if p == 0 { return Wide { at: peek(e + E_TEXT) + 2 * from, count }; }
+    let m = crate::own::scratch(s, 2 * count + 2);
+    let mut i = 0u64;
+    while i < count { poke16(m + 2 * i, p); i += 1; }
+    Wide { at: m, count }
+}
+/// Where each character of a piece of a line starts and the piece ends, from its start: count+1 numbers, in
+/// kept memory the caller gives back.
+fn positions<S: Sys>(s: &S, w: u64, e: u64, dc: u64, from: u64, count: u64) -> u64 {
+    let p = keep(8 * (count + 1) + 8);
+    let t = shown(s, e, from, count);
+    let ends = keep(8 * count + 8);
+    let tab = if multi(w) { tab_width(s, w, e) } else { 0 };
+    let d = crate::gdi::dc_of(s, dc);
+    let mut x = 0i64;
+    let mut start = 0u64;
+    let mut i = 0u64;
+    poke(p, 0);
+    while i <= count {
+        if i == count || (tab > 0 && t.get(i) == 9) {
+            let piece = Wide { at: t.at + 2 * start, count: i - start };
+            if piece.count > 0 {
+                let _ = crate::gdi::text_extent_of(s, d, piece, ends);
+                let mut k = 0u64;
+                while k < piece.count { poke(p + 8 * (start + k + 1), (x + peek(ends + 8 * k) as i64) as u64); k += 1; }
+                x += peek(ends + 8 * (piece.count - 1)) as i64;
+            }
+            if i < count {
+                x = (x / tab + 1) * tab;
+                poke(p + 8 * (i + 1), x as u64);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    give_back(ends);
+    p
+}
+/// The lines made again: at line breaks, and for a wrapping control at its width.
+fn layout<S: Sys>(s: &S, w: u64, e: u64) {
+    poke(e + E_LINE_COUNT, 0);
+    let n = len(e);
+    if !multi(w) { push_line(e, 0, n); return; }
+    let width = format_rect(s, w, e).width();
+    let wrap = wraps(w) && width > 0;
+    let (dc, old) = if wrap { measure_dc(s, w) } else { (0, 0) };
+    let mut start = 0u64;
+    loop {
+        // The paragraph: to CR LF, or LF.
+        let mut end = start;
+        while end < n && ch(e, end) != 10 && !(ch(e, end) == 13 && end + 1 < n && ch(e, end + 1) == 10) { end += 1; }
+        let brk = if end >= n { 0 } else if ch(e, end) == 13 { 2 } else { 1 };
+        if !wrap || end == start { push_line(e, start, end - start); }
+        else {
+            let p = positions(s, w, e, dc, start, end - start);
+            let mut ls = start;
+            while ls < end {
+                // The most characters that fit, then back to after a space.
+                let base = peek(p + 8 * (ls - start)) as i64;
+                let mut fit = ls;
+                while fit < end && peek(p + 8 * (fit - start + 1)) as i64 - base <= width { fit += 1; }
+                if fit == ls { fit = ls + 1; }
+                let mut cut = fit;
+                if fit < end {
+                    let mut k = fit;
+                    while k > ls && ch(e, k - 1) != 32 && ch(e, k - 1) != 9 { k -= 1; }
+                    if k > ls { cut = k; }
+                    // Spaces after the cut stay on this line.
+                    while cut < end && ch(e, cut) == 32 { cut += 1; }
+                }
+                push_line(e, ls, cut - ls);
+                ls = cut;
+            }
+            give_back(p);
+        }
+        if brk == 0 { break; }
+        start = end + brk;
+        if start >= n { push_line(e, n, 0); break; }
+    }
+    if lines(e) == 0 { push_line(e, 0, 0); }
+    if wrap { end_measure(s, dc, old); }
+}
+
+// Positions.
+
+fn line_height<S: Sys>(s: &S, w: u64) -> i64 { controls::line_height(s, w) }
+fn visible_lines<S: Sys>(s: &S, w: u64, e: u64) -> u64 {
+    let h = line_height(s, w);
+    let r = format_rect(s, w, e);
+    let n = if h > 0 { r.height() / h } else { 1 };
+    if n < 1 { 1 } else { n as u64 }
+}
+/// Where a line's text starts across, for its alignment.
+fn line_x<S: Sys>(s: &S, w: u64, e: u64, dc: u64, line: u64, r: Rect) -> i64 {
+    let st = style(w);
+    if st & (ES_CENTER | ES_RIGHT) == 0 { return r.l - peek(e + E_X) as i64; }
+    let p = positions(s, w, e, dc, line_start(e, line), line_len(e, line));
+    let width = peek(p + 8 * line_len(e, line)) as i64;
+    give_back(p);
+    if st & ES_RIGHT != 0 { r.r - width - peek(e + E_X) as i64 } else { r.l + (r.width() - width) / 2 - peek(e + E_X) as i64 }
+}
+/// A character's point in the client area: its left and its line's top.
+fn point_of<S: Sys>(s: &S, w: u64, e: u64, i: u64) -> (i64, i64) {
+    let line = line_of(e, i);
+    let r = format_rect(s, w, e);
+    let (dc, old) = measure_dc(s, w);
+    let start = line_start(e, line);
+    let k = if i > start + line_len(e, line) { line_len(e, line) } else { i - start };
+    let p = positions(s, w, e, dc, start, line_len(e, line));
+    let x = line_x(s, w, e, dc, line, r) + peek(p + 8 * k) as i64;
+    give_back(p);
+    end_measure(s, dc, old);
+    let y = r.t + (line as i64 - peek(e + E_TOP) as i64) * line_height(s, w);
+    (x, y)
+}
+/// The character nearest a point of the client area.
+fn index_at<S: Sys>(s: &S, w: u64, e: u64, x: i64, y: i64) -> u64 {
+    let r = format_rect(s, w, e);
+    let h = line_height(s, w);
+    let row = if y < r.t { -1 } else { (y - r.t) / h };
+    let line_i = peek(e + E_TOP) as i64 + row;
+    let line = if line_i < 0 { 0 } else if line_i as u64 >= lines(e) { lines(e) - 1 } else { line_i as u64 };
+    index_in_line(s, w, e, line, x)
+}
+fn index_in_line<S: Sys>(s: &S, w: u64, e: u64, line: u64, x: i64) -> u64 {
+    let r = format_rect(s, w, e);
+    let (dc, old) = measure_dc(s, w);
+    let start = line_start(e, line);
+    let n = line_len(e, line);
+    let p = positions(s, w, e, dc, start, n);
+    let lx = x - line_x(s, w, e, dc, line, r);
+    let mut k = 0u64;
+    while k < n {
+        let mid = (peek(p + 8 * k) as i64 + peek(p + 8 * (k + 1)) as i64) / 2;
+        if lx < mid { break; }
+        k += 1;
+    }
+    give_back(p);
+    end_measure(s, dc, old);
+    // A wrapped line's end is the next line's start; the caret stays on this line before its trailing space.
+    start + k
+}
+
+// The caret and scrolling.
+
+fn place_caret<S: Sys>(s: &S, w: u64, e: u64) {
+    if peek(e + E_FLAGS) & F_FOCUS == 0 { return; }
+    let (x, y) = point_of(s, w, e, peek(e + E_CARET));
+    let _ = crate::caret::SetCaretPos(s, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF);
+}
+/// Scrolls so the caret shows. Whether it scrolled.
+fn scroll_to_caret<S: Sys>(s: &S, w: u64, e: u64) -> bool {
+    let r = format_rect(s, w, e);
+    let mut moved = false;
+    if multi(w) {
+        let line = line_of(e, peek(e + E_CARET));
+        let top = peek(e + E_TOP);
+        let shown_n = visible_lines(s, w, e);
+        if line < top { poke(e + E_TOP, line); moved = true; }
+        else if line >= top + shown_n {
+            // ES_AUTOVSCROLL or a scroll bar lets it scroll; else the text stops at the bottom.
+            poke(e + E_TOP, line + 1 - shown_n); moved = true;
+        }
+    }
+    if !wraps(w) {
+        let (x, _) = point_of(s, w, e, peek(e + E_CARET));
+        let off = peek(e + E_X) as i64;
+        let width = r.width();
+        if x < r.l { let step = if multi(w) { width / 4 } else { width / 3 }; let mut v = off - (r.l - x) - step; if v < 0 { v = 0; } poke(e + E_X, v as u64); moved = true; }
+        else if x >= r.r { let step = if multi(w) { width / 4 } else { width / 3 }; let v = off + (x - r.r) + step; poke(e + E_X, v as u64); moved = true; }
+    }
+    if moved { update_bars(s, w, e); }
+    moved
+}
+fn update_bars<S: Sys>(s: &S, w: u64, e: u64) {
+    if !multi(w) { return; }
+    let mark = window::room_mark(s);
+    let si = window::room(s, 28);
+    if style(w) & WS_VSCROLL != 0 {
+        // An edit control's bars stay, disabled when there is nothing to scroll (SIF_DISABLENOSCROLL), as on
+        // Windows; a bar that came and went with the wrapping would change the wrapping again.
+        poke32(si, 28); poke32(si + 4, 1 | 2 | 4 | 8);
+        poke32(si + 8, 0); poke32(si + 12, lines(e) - 1 + 0); poke32(si + 16, visible_lines(s, w, e)); poke32(si + 20, peek(e + E_TOP));
+        let _ = crate::scroll::SetScrollInfo(s, handle(w), 1, si, 1);
+    }
+    if style(w) & WS_HSCROLL != 0 {
+        let r = format_rect(s, w, e);
+        poke32(si, 28); poke32(si + 4, 1 | 2 | 4 | 8);
+        poke32(si + 8, 0); poke32(si + 12, (widest(s, w, e) as u64) & 0xFFFFFFFF); poke32(si + 16, r.width() as u64); poke32(si + 20, peek(e + E_X));
+        let _ = crate::scroll::SetScrollInfo(s, handle(w), 0, si, 1);
+    }
+    window::room_back(s, mark);
+}
+fn widest<S: Sys>(s: &S, w: u64, e: u64) -> i64 {
+    let (dc, old) = measure_dc(s, w);
+    let mut most = 0i64;
+    let mut i = 0u64;
+    while i < lines(e) && i < 5000 {
+        let p = positions(s, w, e, dc, line_start(e, i), line_len(e, i));
+        let v = peek(p + 8 * line_len(e, i)) as i64;
+        if v > most { most = v; }
+        give_back(p);
+        i += 1;
+    }
+    end_measure(s, dc, old);
+    most + 8
+}
+
+// Changes.
+
+/// After the text changed: the lines made again, the caret shown, EN_UPDATE before the drawing and EN_CHANGE
+/// after.
+fn changed<S: Sys>(s: &S, w: u64, e: u64, notify: bool) -> Result<(), Fault> {
+    layout(s, w, e);
+    poke(e + E_MODIFIED, 1);
+    if notify { controls::notify(s, w, EN_UPDATE)?; }
+    if record(s, handle(w)) == 0 { return Ok(()); }
+    let scrolled = scroll_to_caret(s, w, e);
+    update_bars(s, w, e);
+    redraw(s, w);
+    place_caret(s, w, e);
+    if notify {
+        if scrolled { controls::notify(s, w, if multi(w) { EN_VSCROLL } else { EN_HSCROLL })?; }
+        controls::notify(s, w, EN_CHANGE)?;
+    }
+    Ok(())
+}
+/// Text typed or pasted in place of the selection.
+fn insert<S: Sys>(s: &S, w: u64, e: u64, t: Wide, run: u64) -> Result<bool, Fault> {
+    if style(w) & ES_READONLY != 0 { let _ = look::MessageBeep(s, 0); return Ok(false); }
+    let t = filtered(s, w, t);
+    let (a, b) = sel(e);
+    if t.count == 0 && a == b { return Ok(false); }
+    remember(e, run);
+    let room = peek(e + E_LIMIT);
+    let got = replace_raw(e, t);
+    if got < t.count || (len(e) >= room && t.count > 0 && got == 0) { controls::notify(s, w, EN_MAXTEXT)?; if got == 0 && a == b { return Ok(false); } }
+    // A single line without ES_AUTOHSCROLL takes only what fits.
+    if !multi(w) && style(w) & ES_AUTOHSCROLL == 0 {
+        let r = format_rect(s, w, e);
+        let (dc, old) = measure_dc(s, w);
+        let p = positions(s, w, e, dc, 0, len(e));
+        let width = peek(p + 8 * len(e)) as i64;
+        give_back(p);
+        end_measure(s, dc, old);
+        if width > r.width() && got > 0 {
+            // Taken back.
+            let at = peek(e + E_CARET) - got;
+            poke(e + E_ANCHOR, at);
+            let _ = replace_raw(e, Wide { at: 0, count: 0 });
+            let _ = at;
+            controls::notify(s, w, EN_MAXTEXT)?;
+            redraw(s, w);
+            return Ok(false);
+        }
+    }
+    changed(s, w, e, true)?;
+    Ok(true)
+}
+fn delete_selection<S: Sys>(s: &S, w: u64, e: u64, run: u64) -> Result<(), Fault> {
+    let (a, b) = sel(e);
+    if a == b || style(w) & ES_READONLY != 0 { return Ok(()); }
+    remember(e, run);
+    let _ = replace_raw(e, Wide { at: 0, count: 0 });
+    changed(s, w, e, true)
+}
+fn set_selection<S: Sys>(s: &S, w: u64, e: u64, anchor: u64, caret: u64) {
+    let n = len(e);
+    let (a, c) = (if anchor > n { n } else { anchor }, if caret > n { n } else { caret });
+    let changed_sel = a != peek(e + E_ANCHOR) || c != peek(e + E_CARET);
+    poke(e + E_ANCHOR, a);
+    poke(e + E_CARET, c);
+    poke(e + E_RUN, RUN_NONE);
+    if changed_sel {
+        let scrolled = scroll_to_caret(s, w, e);
+        let _ = scrolled;
+        redraw(s, w);
+    }
+    place_caret(s, w, e);
+}
+fn set_all<S: Sys>(s: &S, w: u64, e: u64, t: Wide) -> Result<(), Fault> {
+    poke(e + E_ANCHOR, 0);
+    poke(e + E_CARET, len(e));
+    let limit = peek(e + E_LIMIT);
+    poke(e + E_LIMIT, 0x7FFFFFFE);
+    let t = if multi(w) { t } else { filtered(s, w, t) };
+    let _ = replace_raw(e, t);
+    poke(e + E_LIMIT, limit);
+    poke(e + E_ANCHOR, 0);
+    poke(e + E_CARET, 0);
+    poke(e + E_X, 0);
+    poke(e + E_TOP, 0);
+    poke(e + E_CAN_UNDO, 0);
+    poke(e + E_RUN, RUN_NONE);
+    layout(s, w, e);
+    poke(e + E_MODIFIED, 0);
+    update_bars(s, w, e);
+    redraw(s, w);
+    place_caret(s, w, e);
+    Ok(())
+}
+
+// Words.
+
+fn is_word_char(c: u64) -> bool { !(c == 32 || c == 9 || c == 13 || c == 10) }
+fn word_left(e: u64, i: u64) -> u64 {
+    let mut k = i;
+    while k > 0 && !is_word_char(ch(e, k - 1)) { k -= 1; }
+    while k > 0 && is_word_char(ch(e, k - 1)) { k -= 1; }
+    k
+}
+fn word_right(e: u64, i: u64) -> u64 {
+    let n = len(e);
+    let mut k = i;
+    while k < n && is_word_char(ch(e, k)) { k += 1; }
+    while k < n && !is_word_char(ch(e, k)) && ch(e, k) != 13 && ch(e, k) != 10 { k += 1; }
+    if k == i && k < n { k += 1; }
+    k
+}
+
+// The clipboard.
+
+fn copy_out<S: Sys>(s: &S, w: u64, e: u64) -> Result<(), Fault> {
+    let (a, b) = sel(e);
+    if a == b || peek(e + E_PASSWORD) != 0 { return Ok(()); }
+    crate::clipboard::put_text(s, handle(w), Wide { at: peek(e + E_TEXT) + 2 * a, count: b - a })?;
+    Ok(())
+}
+fn paste<S: Sys>(s: &S, w: u64, e: u64) -> Result<(), Fault> {
+    let Some(t) = crate::clipboard::get_text(s, handle(w))? else { return Ok(()); };
+    let _ = insert(s, w, e, t, RUN_NONE)?;
+    give_back(t.at);
+    poke(e + E_RUN, RUN_NONE);
+    Ok(())
+}
+fn undo<S: Sys>(s: &S, w: u64, e: u64) -> Result<bool, Fault> {
+    if peek(e + E_CAN_UNDO) == 0 || style(w) & ES_READONLY != 0 { return Ok(false); }
+    // The copy and the text change places, so a second undo is a redo.
+    let (ut, un, ua, uc) = (peek(e + E_UNDO), peek(e + E_UNDO_LEN), peek(e + E_UNDO_ANCHOR), peek(e + E_UNDO_CARET));
+    let n = len(e);
+    let mine = keep(2 * n + 2);
+    copy(mine, peek(e + E_TEXT), 2 * n);
+    poke(e + E_UNDO, mine);
+    poke(e + E_UNDO_LEN, n);
+    poke(e + E_UNDO_ANCHOR, peek(e + E_ANCHOR));
+    poke(e + E_UNDO_CARET, peek(e + E_CARET));
+    poke(e + E_LEN, 0);
+    reserve(e, un);
+    copy(peek(e + E_TEXT), ut, 2 * un);
+    poke(e + E_LEN, un);
+    poke16(peek(e + E_TEXT) + 2 * un, 0);
+    give_back(ut);
+    poke(e + E_ANCHOR, ua);
+    poke(e + E_CARET, uc);
+    poke(e + E_RUN, RUN_NONE);
+    changed(s, w, e, true)?;
+    Ok(true)
+}
+
+// Drawing.
+
+fn paint<S: Sys>(s: &S, w: u64, e: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    let st = style(w);
+    let enabled = st & WS_DISABLED == 0;
+    let read_only = st & ES_READONLY != 0;
+    let old_font = crate::gdi::SelectObject(s, dc, controls::font(s, w)).unwrap_or(0);
+    let brush = controls::color_brush(s, w, dc, if read_only || !enabled { 0x138 } else { 0x133 });
+    if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, c, brush); }
+    let text_color = if enabled { crate::gdi::GetTextColor(s, dc).unwrap_or(0) } else { color(s, look::COLOR_GRAYTEXT) };
+    let r = format_rect(s, w, e);
+    let _ = crate::gdi::IntersectClipRect(s, dc, (r.l as u64) & 0xFFFFFFFF, (r.t as u64) & 0xFFFFFFFF, (r.r as u64) & 0xFFFFFFFF, (r.b as u64) & 0xFFFFFFFF);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let h = line_height(s, w);
+    let focused = peek(e + E_FLAGS) & F_FOCUS != 0;
+    let (a, b) = sel(e);
+    let show_sel = a != b && (focused || st & ES_NOHIDESEL != 0);
+    let sel_back = if focused { color(s, look::COLOR_HIGHLIGHT) } else { 0xDCDCDC };
+    let sel_text = if focused { color(s, look::COLOR_HIGHLIGHTTEXT) } else { text_color };
+    if len(e) == 0 && peek(e + E_CUE) != 0 && (!focused || peek(e + E_FLAGS) & F_CUE_FOCUSED != 0) {
+        let _ = crate::gdi::SetTextColor(s, dc, 0x9A9A9A);
+        let cue = Wide { at: peek(e + E_CUE), count: peek(e + E_CUE_COUNT) };
+        crate::gdi::draw_text_at(s, dc, r.l, r.t, cue);
+    }
+    let top = peek(e + E_TOP);
+    let mut line = top;
+    let mut y = r.t;
+    while line < lines(e) && y < r.b {
+        let start = line_start(e, line);
+        let n = line_len(e, line);
+        let p = positions(s, w, e, dc, start, n);
+        let x0 = line_x(s, w, e, dc, line, r);
+        // The selection's part of the line, and beyond its end for a selected line break.
+        if show_sel && b > start && a <= start + n {
+            let sa = if a > start { a - start } else { 0 };
+            let sb = if b < start + n { b - start } else { n };
+            let mut right = x0 + peek(p + 8 * sb) as i64;
+            if b > start + n && multi(w) { right += 4; }
+            look::fill(s, dc, Rect::new(x0 + peek(p + 8 * sa) as i64, y, right, y + h), sel_back);
+        }
+        // The text, piece by piece between tabs, each in its colour.
+        let mut k = 0u64;
+        while k < n {
+            let in_sel = show_sel && start + k >= a && start + k < b;
+            let mut j = k;
+            while j < n && ch(e, start + j) != 9 && (show_sel && start + j >= a && start + j < b) == in_sel { j += 1; }
+            if j > k {
+                let _ = crate::gdi::SetTextColor(s, dc, if in_sel { sel_text } else { text_color });
+                crate::gdi::draw_text_at(s, dc, x0 + peek(p + 8 * k) as i64, y, shown(s, e, start + k, j - k));
+                k = j;
+            } else { k += 1; }
+        }
+        give_back(p);
+        y += h;
+        line += 1;
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old_font);
+    Ok(())
+}
+
+fn sign16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+fn key_down<S: Sys>(s: &S, k: u64) -> bool { match window::GetKeyState(s, k) { Ok(v) => v & 0x8000 != 0, Err(_) => false } }
+
+/// The keys that move the caret, with Shift selecting.
+fn key<S: Sys>(s: &S, w: u64, e: u64, vk: u64) -> Result<(), Fault> {
+    let shift = key_down(s, 0x10);
+    let ctrl = key_down(s, 0x11);
+    let caret = peek(e + E_CARET);
+    let n = len(e);
+    let (a, b) = sel(e);
+    let line = line_of(e, caret);
+    let mut goal = false;
+    let target = match vk {
+        // Left and right: over a CR LF as one; without Shift, a selection collapses to its end.
+        0x25 => {
+            if !shift && a != b { a } else if ctrl { word_left(e, caret) }
+            else if caret >= 2 && ch(e, caret - 1) == 10 && ch(e, caret - 2) == 13 { caret - 2 } else if caret > 0 { caret - 1 } else { 0 }
+        }
+        0x27 => {
+            if !shift && a != b { b } else if ctrl { word_right(e, caret) }
+            else if caret + 1 < n && ch(e, caret) == 13 && ch(e, caret + 1) == 10 { caret + 2 } else if caret < n { caret + 1 } else { n }
+        }
+        0x26 | 0x28 | 0x21 | 0x22 => {
+            if !multi(w) { if vk == 0x26 || vk == 0x21 { 0 } else { n } }
+            else {
+                let page = visible_lines(s, w, e);
+                let to = match vk { 0x26 => if line > 0 { line - 1 } else { NO_LINE }, 0x28 => if line + 1 < lines(e) { line + 1 } else { NO_LINE },
+                                    0x21 => if line > page { line - page } else { 0 }, _ => if line + page < lines(e) { line + page } else { lines(e) - 1 } };
+                if vk == 0x21 || vk == 0x22 {
+                    let t = peek(e + E_TOP);
+                    let nt = if vk == 0x21 { if t > page { t - page } else { 0 } } else { let most = if lines(e) > page { lines(e) - page } else { 0 }; if t + page > most { most } else { t + page } };
+                    poke(e + E_TOP, nt);
+                }
+                if to == NO_LINE { if vk == 0x26 { 0 } else { n } } else {
+                    if peek(e + E_GOAL_X) == 0xFFFFFFFFFFFFFFFF { let (x, _) = point_of(s, w, e, caret); poke(e + E_GOAL_X, x as u64); }
+                    goal = true;
+                    index_in_line(s, w, e, to, peek(e + E_GOAL_X) as i64)
+                }
+            }
+        }
+        0x24 => if ctrl || !multi(w) { 0 } else { line_start(e, line) },
+        0x23 => if ctrl || !multi(w) { n } else { line_start(e, line) + line_len(e, line) },
+        // Delete: Shift cuts; Ctrl deletes to the line's end.
+        0x2E => {
+            if style(w) & ES_READONLY != 0 { return Ok(()); }
+            if shift { copy_out(s, w, e)?; delete_selection(s, w, e, RUN_NONE)?; return Ok(()); }
+            if a == b {
+                let end = if ctrl { line_start(e, line) + line_len(e, line) } else if caret + 1 < n && ch(e, caret) == 13 && ch(e, caret + 1) == 10 { caret + 2 } else if caret < n { caret + 1 } else { n };
+                if end == caret { return Ok(()); }
+                poke(e + E_ANCHOR, caret);
+                poke(e + E_CARET, end);
+            }
+            delete_selection(s, w, e, RUN_DELETE)?;
+            return Ok(());
+        }
+        // Insert: Ctrl copies, Shift pastes.
+        0x2D => { if ctrl { copy_out(s, w, e)?; } else if shift && style(w) & ES_READONLY == 0 { paste(s, w, e)?; } return Ok(()); }
+        _ => return Ok(()),
+    };
+    if !goal { poke(e + E_GOAL_X, 0xFFFFFFFFFFFFFFFF); }
+    let anchor = if shift { peek(e + E_ANCHOR) } else { target };
+    let old_top = peek(e + E_TOP);
+    set_selection(s, w, e, anchor, target);
+    if peek(e + E_TOP) != old_top { update_bars(s, w, e); redraw(s, w); }
+    if goal { poke(e + E_RUN, RUN_NONE); }
+    Ok(())
+}
+const NO_LINE: u64 = 0xFFFFFFFFFFFFFFFF;
+fn character<S: Sys>(s: &S, w: u64, e: u64, c: u64) -> Result<(), Fault> {
+    let ctrl = key_down(s, 0x11);
+    match c {
+        // Ctrl+A, C, V, X, Z.
+        1 => { set_selection(s, w, e, 0, len(e)); return Ok(()); }
+        3 => return copy_out(s, w, e),
+        0x16 => { if style(w) & ES_READONLY == 0 { paste(s, w, e)?; } return Ok(()); }
+        0x18 => { if style(w) & ES_READONLY == 0 { copy_out(s, w, e)?; delete_selection(s, w, e, RUN_NONE)?; } return Ok(()); }
+        0x1A => { let _ = undo(s, w, e)?; return Ok(()); }
+        8 => {
+            if style(w) & ES_READONLY != 0 { return Ok(()); }
+            let (a, b) = sel(e);
+            if a == b {
+                let caret = peek(e + E_CARET);
+                if caret == 0 { return Ok(()); }
+                let from = if ctrl { word_left(e, caret) } else if caret >= 2 && ch(e, caret - 1) == 10 && ch(e, caret - 2) == 13 { caret - 2 } else { caret - 1 };
+                poke(e + E_ANCHOR, from);
+            }
+            return delete_selection(s, w, e, RUN_DELETE);
+        }
+        13 => {
+            if !multi(w) { return Ok(()); }
+            let crlf = crate::own::scratch(s, 4);
+            poke16(crlf, 13); poke16(crlf + 2, 10);
+            let _ = insert(s, w, e, Wide { at: crlf, count: 2 }, RUN_TYPE)?;
+            poke(e + E_RUN, RUN_NONE);
+            return Ok(());
+        }
+        9 => { if !multi(w) { return Ok(()); } }
+        _ => { if c < 32 || c == 0x7F { return Ok(()); } }
+    }
+    if style(w) & ES_NUMBER != 0 && !(c >= 48 && c <= 57) { let _ = look::MessageBeep(s, 0); return Ok(()); }
+    let one = crate::own::scratch(s, 2);
+    poke16(one, c);
+    let _ = insert(s, w, e, Wide { at: one, count: 1 }, RUN_TYPE)?;
+    Ok(())
+}
+fn context_menu<S: Sys>(s: &S, w: u64, e: u64, lp: u64) -> Result<(), Fault> {
+    let h = handle(w);
+    let (mut x, mut y) = (sign16(lp), sign16(lp >> 16));
+    if lp & 0xFFFFFFFF == 0xFFFFFFFF { let (cx, cy) = window::client_origin(s, w); let (px, py) = point_of(s, w, e, peek(e + E_CARET)); x = cx + px; y = cy + py; }
+    let menu = crate::menu::CreatePopupMenu(s)?;
+    let (a, b) = sel(e);
+    let ro = style(w) & ES_READONLY != 0;
+    let pw = peek(e + E_PASSWORD) != 0;
+    let add = |id: u64, t: &[u8], on: bool| -> Result<(), Fault> {
+        let mark = crate::window::room_mark(s);
+        let p = crate::window::room_text(s, crate::own::ascii(s, t), false);
+        let r = crate::menu::AppendMenuW(s, menu, if on { 0 } else { 1 }, id, p);
+        crate::window::room_back(s, mark);
+        r?;
+        Ok(())
+    };
+    add(0x304, b"&Undo", peek(e + E_CAN_UNDO) != 0 && !ro)?;
+    let _ = crate::menu::AppendMenuW(s, menu, 0x800, 0, 0)?;
+    add(0x300, b"Cu&t", a != b && !ro && !pw)?;
+    add(0x301, b"&Copy", a != b && !pw)?;
+    add(0x302, b"&Paste", !ro && crate::clipboard::has_text(s))?;
+    add(0x303, b"&Delete", a != b && !ro)?;
+    let _ = crate::menu::AppendMenuW(s, menu, 0x800, 0, 0)?;
+    add(0xB1, b"Select &All", len(e) > 0 && !(a == 0 && b == len(e)))?;
+    let id = crate::menu::TrackPopupMenuEx(s, menu, 0x100 | 0x2, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, h, 0)?;
+    let _ = crate::menu::DestroyMenu(s, menu)?;
+    if record(s, h) == 0 || id == 0 { return Ok(()); }
+    if id == 0xB1 { set_selection(s, w, e, 0, len(e)); } else { let _ = window::SendMessageW(s, h, id, 0, 0)?; }
+    Ok(())
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    if message == 0x81 {
+        let e = make(w);
+        let _ = e;
+        // The CREATESTRUCT's text is the control's.
+        let name = s.r64(lp + 56)?;
+        if name != 0 && s.r16(name)? != 0xFFFF { let t = s.wide(name)?; let e = state(w); let _ = set_all(s, w, e, t); }
+        return Ok(1);
+    }
+    let e = state(w);
+    if e == 0 { return crate::defproc::def(s, h, message, wp, lp, false); }
+    match message {
+        0x01 => {
+            // WS_EX_CLIENTEDGE or WS_BORDER asks for margins of the font's.
+            layout(s, w, e);
+            update_bars(s, w, e);
+            Ok(0)
+        }
+        0x0F | 0x318 => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let dc = if message == 0x0F { crate::paint::BeginPaint(s, h, ps)? } else { wp };
+            paint(s, w, e, dc)?;
+            if message == 0x0F { let _ = crate::paint::EndPaint(s, h, ps)?; }
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        // WM_SIZE: the lines again for the new width.
+        0x05 => { layout(s, w, e); let _ = scroll_to_caret(s, w, e); update_bars(s, w, e); redraw(s, w); place_caret(s, w, e); Ok(0) }
+        0x0C => {
+            let t = if lp == 0 { Wide { at: 0, count: 0 } } else { s.wide(lp)? };
+            set_all(s, w, e, t)?;
+            if !multi(w) { controls::notify(s, w, EN_UPDATE)?; controls::notify(s, w, EN_CHANGE)?; }
+            Ok(1)
+        }
+        0x0D => window::give_text(s, lp, wp, text(e), false),
+        0x0E => Ok(len(e)),
+        0x30 => {
+            controls::set_font(s, w, wp, 0);
+            // EC_USEFONTINFO's margins.
+            let (_, _, average) = crate::gdi::font_height(s, controls::font(s, w));
+            let m = if average > 0 { (average / 2) as u64 } else { 2 };
+            poke(e + E_LEFT, if m < 2 { 2 } else { m }); poke(e + E_RIGHT, if m < 2 { 2 } else { m });
+            layout(s, w, e);
+            if peek(e + E_FLAGS) & F_FOCUS != 0 {
+                let _ = crate::caret::DestroyCaret(s);
+                let _ = crate::caret::CreateCaret(s, h, 0, 1, line_height(s, w) as u64);
+                place_caret(s, w, e);
+                let _ = crate::caret::ShowCaret(s, h);
+            }
+            if lp & 0xFFFFFFFF != 0 { redraw(s, w); }
+            Ok(0)
+        }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x07 => {
+            poke(e + E_FLAGS, peek(e + E_FLAGS) | F_FOCUS);
+            let _ = crate::caret::CreateCaret(s, h, 0, 1, line_height(s, w) as u64);
+            place_caret(s, w, e);
+            let _ = crate::caret::ShowCaret(s, h);
+            redraw(s, w);
+            controls::notify(s, w, EN_SETFOCUS)?;
+            Ok(0)
+        }
+        0x08 => {
+            poke(e + E_FLAGS, peek(e + E_FLAGS) & !(F_FOCUS | F_SELECTING));
+            let _ = crate::caret::DestroyCaret(s);
+            redraw(s, w);
+            controls::notify(s, w, EN_KILLFOCUS)?;
+            Ok(0)
+        }
+        0x0A => { redraw(s, w); Ok(0) }
+        // WM_GETDLGCODE: DLGC_WANTCHARS 0x80, DLGC_HASSETSEL 8, DLGC_WANTARROWS 1, DLGC_WANTALLKEYS 4.
+        0x87 => {
+            let mut code = 0x80 | 8 | 1;
+            if multi(w) {
+                code |= 4;
+                if lp != 0 {
+                    let m = s.r32(lp + 8)?;
+                    let k = s.r64(lp + 16)? & 0xFFFF;
+                    if m == 0x100 && (k == 0x1B || k == 9 || (k == 0x0D && style(w) & ES_WANTRETURN == 0)) { code &= !4; }
+                }
+            }
+            Ok(code)
+        }
+        0x201 | 0x203 => {
+            if s.p(crate::state::FOCUS) != w { let _ = window::SetFocus(s, h)?; }
+            let i = index_at(s, w, e, sign16(lp), sign16(lp >> 16));
+            if message == 0x203 {
+                let from = if i > 0 && is_word_char(ch(e, i - 1)) { word_left(e, i) } else { i };
+                let mut to = i;
+                while to < len(e) && is_word_char(ch(e, to)) { to += 1; }
+                set_selection(s, w, e, from, to);
+                poke(e + E_FLAGS, peek(e + E_FLAGS) | F_WORDS);
+            } else {
+                let anchor = if wp & 4 != 0 { peek(e + E_ANCHOR) } else { i };
+                set_selection(s, w, e, anchor, i);
+                poke(e + E_FLAGS, peek(e + E_FLAGS) & !F_WORDS);
+            }
+            poke(e + E_GOAL_X, 0xFFFFFFFFFFFFFFFF);
+            poke(e + E_FLAGS, peek(e + E_FLAGS) | F_SELECTING);
+            let _ = window::SetCapture(s, h)?;
+            let _ = crate::timers::SetTimer(s, h, 0x4D415354, 100, 0)?;
+            Ok(0)
+        }
+        0x200 => {
+            if peek(e + E_FLAGS) & F_SELECTING != 0 {
+                let i = index_at(s, w, e, sign16(lp), sign16(lp >> 16));
+                set_selection(s, w, e, peek(e + E_ANCHOR), i);
+            }
+            Ok(0)
+        }
+        0x202 | 0x215 => {
+            if peek(e + E_FLAGS) & F_SELECTING != 0 {
+                poke(e + E_FLAGS, peek(e + E_FLAGS) & !F_SELECTING);
+                let _ = crate::timers::KillTimer(s, h, 0x4D415354);
+                if message == 0x202 && s.p(crate::state::CAPTURE) == w { let _ = window::ReleaseCapture(s)?; }
+            }
+            Ok(0)
+        }
+        // WM_TIMER: while selecting with the mouse outside, the text scrolls toward it.
+        0x113 => {
+            if wp == 0x4D415354 && peek(e + E_FLAGS) & F_SELECTING != 0 {
+                let mark = window::room_mark(s);
+                let p = window::room(s, 8);
+                let _ = window::GetCursorPos(s, p)?;
+                let (cx, cy) = window::client_origin(s, w);
+                let (x, y) = (signed32(peek32(p)) as i64 - cx, signed32(peek32(p + 4)) as i64 - cy);
+                window::room_back(s, mark);
+                let r = format_rect(s, w, e);
+                if !r.has(x, y) {
+                    let i = index_at(s, w, e, x, y);
+                    set_selection(s, w, e, peek(e + E_ANCHOR), i);
+                }
+            }
+            Ok(0)
+        }
+        0x100 => { key(s, w, e, wp & 0xFFFF)?; Ok(0) }
+        0x102 => { character(s, w, e, wp & 0xFFFF)?; Ok(0) }
+        // WM_MOUSEWHEEL: three lines a notch.
+        0x20A => {
+            if !multi(w) { return crate::defproc::def(s, h, message, wp, lp, false); }
+            let delta = sign16(wp >> 16);
+            let n = (delta / 120 * 3) as i64;
+            scroll_lines(s, w, e, -n)?;
+            Ok(0)
+        }
+        0x115 => { vscroll(s, w, e, wp)?; Ok(0) }
+        0x114 => { hscroll(s, w, e, wp)?; Ok(0) }
+        0x7B => { context_menu(s, w, e, lp)?; Ok(0) }
+        // WM_CUT, WM_COPY, WM_PASTE, WM_CLEAR, WM_UNDO.
+        0x300 => { if style(w) & ES_READONLY == 0 { copy_out(s, w, e)?; delete_selection(s, w, e, RUN_NONE)?; } Ok(0) }
+        0x301 => { copy_out(s, w, e)?; Ok(0) }
+        0x302 => { if style(w) & ES_READONLY == 0 { paste(s, w, e)?; } Ok(0) }
+        0x303 => { delete_selection(s, w, e, RUN_NONE)?; Ok(0) }
+        0x304 | 0xC7 => Ok(if undo(s, w, e)? { 1 } else { 0 }),
+        // EM_GETSEL.
+        0xB0 => {
+            let (a, b) = sel(e);
+            if wp != 0 { s.w32(wp, a)?; }
+            if lp != 0 { s.w32(lp, b)?; }
+            Ok(if a > 0xFFFF || b > 0xFFFF { 0xFFFFFFFF } else { a | (b << 16) })
+        }
+        // EM_SETSEL: -1 as the start takes the selection away; the end -1 is the text's end.
+        0xB1 => {
+            let (a, b) = (signed32(wp) as i64, signed32(lp) as i64);
+            let n = len(e) as i64;
+            if a == -1 { let c = peek(e + E_CARET); set_selection(s, w, e, c, c); return Ok(1); }
+            let a2 = if a < 0 || a > n { n } else { a };
+            let b2 = if b < 0 || b > n { n } else { b };
+            set_selection(s, w, e, a2 as u64, b2 as u64);
+            Ok(1)
+        }
+        0xB2 => { window::write_rect(s, lp, format_rect(s, w, e))?; Ok(0) }
+        0xB3 | 0xB4 => {
+            if lp == 0 { poke(e + E_RECT_SET, 0); }
+            else {
+                let r = window::read_rect(s, lp)?;
+                let r = if wp != 0 { let c = format_rect(s, w, e); Rect::new(c.l + r.l, c.t + r.t, c.r + r.r, c.b + r.b) } else { r };
+                poke(e + E_RL, r.l as u64); poke(e + E_RT, r.t as u64); poke(e + E_RR, r.r as u64); poke(e + E_RB, r.b as u64);
+                poke(e + E_RECT_SET, 1);
+            }
+            layout(s, w, e);
+            if message == 0xB3 { redraw(s, w); }
+            Ok(0)
+        }
+        // EM_SCROLL: SB_LINEUP 0, SB_LINEDOWN 1, SB_PAGEUP 2, SB_PAGEDOWN 3.
+        0xB5 => {
+            if !multi(w) { return Ok(0); }
+            let page = visible_lines(s, w, e) as i64;
+            let n = match wp & 0xFFFF { 0 => -1, 1 => 1, 2 => -page, 3 => page, _ => return Ok(0) };
+            let before = peek(e + E_TOP) as i64;
+            scroll_lines(s, w, e, n)?;
+            let moved = peek(e + E_TOP) as i64 - before;
+            Ok(((moved as u64) & 0xFFFF) | (1 << 16))
+        }
+        // EM_LINESCROLL: characters across, lines down.
+        0xB6 => {
+            if !multi(w) { return Ok(0); }
+            let (_, _, average) = crate::gdi::font_height(s, controls::font(s, w));
+            let dx = signed32(wp) as i64 * average;
+            if dx != 0 && !wraps(w) { let v = peek(e + E_X) as i64 + dx; poke(e + E_X, if v < 0 { 0 } else { v as u64 }); redraw(s, w); }
+            scroll_lines(s, w, e, signed32(lp) as i64)?;
+            Ok(1)
+        }
+        0xB7 => { if scroll_to_caret(s, w, e) { redraw(s, w); place_caret(s, w, e); } Ok(1) }
+        0xB8 => Ok(peek(e + E_MODIFIED)),
+        0xB9 => { poke(e + E_MODIFIED, if wp & 0xFFFFFFFF != 0 { 1 } else { 0 }); Ok(0) }
+        0xBA => Ok(lines(e)),
+        // EM_LINEINDEX.
+        0xBB => {
+            let line = if signed32(wp) as i64 == -1 { line_of(e, peek(e + E_CARET)) } else { wp & 0xFFFFFFFF };
+            if line >= lines(e) { return Ok(0xFFFFFFFFFFFFFFFF); }
+            Ok(line_start(e, line))
+        }
+        // EM_SETHANDLE, EM_GETHANDLE: partial; the handle is the text's own memory, read only.
+        0xBC => Ok(0),
+        0xBD => Ok(peek(e + E_TEXT)),
+        0xBE => Ok(if multi(w) { peek(e + E_TOP) } else { 0 }),
+        // EM_LINELENGTH.
+        0xC1 => {
+            if signed32(wp) as i64 == -1 {
+                let (a, b) = sel(e);
+                let (la, lb) = (line_of(e, a), line_of(e, b));
+                let before = a - line_start(e, la);
+                let after = line_start(e, lb) + line_len(e, lb) - if b > line_start(e, lb) + line_len(e, lb) { line_start(e, lb) + line_len(e, lb) } else { b };
+                return Ok(before + after);
+            }
+            let i = wp & 0xFFFFFFFF;
+            if i > len(e) { return Ok(0); }
+            Ok(line_len(e, line_of(e, i)))
+        }
+        // EM_REPLACESEL.
+        0xC2 => {
+            let t = if lp == 0 { Wide { at: 0, count: 0 } } else { s.wide(lp)? };
+            let saved_ro = style(w);
+            poke(w + W_STYLE, saved_ro & !ES_READONLY);
+            if wp & 0xFFFFFFFF != 0 { poke(e + E_RUN, RUN_NONE); }
+            let can = peek(e + E_CAN_UNDO);
+            let _ = insert(s, w, e, t, RUN_NONE)?;
+            if wp & 0xFFFFFFFF == 0 { poke(e + E_CAN_UNDO, can); }
+            poke(e + E_RUN, RUN_NONE);
+            poke(w + W_STYLE, (style(w) & !ES_READONLY) | (saved_ro & ES_READONLY));
+            Ok(0)
+        }
+        // EM_GETLINE: the buffer's first WORD is its size; no terminating zero.
+        0xC4 => {
+            let line = if multi(w) { wp & 0xFFFFFFFF } else { 0 };
+            if line >= lines(e) { return Ok(0); }
+            let room = s.r16(lp)?;
+            let n = line_len(e, line);
+            let m = if n > room { room } else { n };
+            s.give(lp, peek(e + E_TEXT) + 2 * line_start(e, line), 2 * m)?;
+            Ok(m)
+        }
+        0xC5 => { let v = wp & 0xFFFFFFFF; poke(e + E_LIMIT, if v == 0 { 0x7FFFFFFE } else { v }); Ok(0) }
+        0xD5 => Ok(peek(e + E_LIMIT)),
+        0xC6 => Ok(peek(e + E_CAN_UNDO)),
+        0xC8 => Ok(wp & 0xFFFFFFFF),
+        // EM_LINEFROMCHAR: -1 is the selection's start's line.
+        0xC9 => {
+            let i = if signed32(wp) as i64 == -1 { let (a, _) = sel(e); a } else { wp & 0xFFFFFFFF };
+            Ok(line_of(e, if i > len(e) { len(e) } else { i }))
+        }
+        // EM_SETTABSTOPS: one value for all, in dialog units.
+        0xCB => {
+            let n = wp & 0xFFFFFFFF;
+            poke(e + E_TABS, if n == 0 { 0 } else if n == 1 || lp != 0 { s.r32(lp)? } else { 0 });
+            layout(s, w, e);
+            Ok(1)
+        }
+        0xCC => {
+            if multi(w) { return Ok(0); }
+            poke(e + E_PASSWORD, wp & 0xFFFF);
+            let st = style(w);
+            poke(w + W_STYLE, if wp & 0xFFFF != 0 { st | ES_PASSWORD } else { st & !ES_PASSWORD });
+            layout(s, w, e);
+            redraw(s, w);
+            Ok(0)
+        }
+        0xCD => { poke(e + E_CAN_UNDO, 0); poke(e + E_RUN, RUN_NONE); Ok(0) }
+        0xCE => Ok(if multi(w) { peek(e + E_TOP) } else { let (dc, old) = measure_dc(s, w); let i = index_in_line(s, w, e, 0, format_rect(s, w, e).l); end_measure(s, dc, old); i }),
+        0xCF => {
+            let st = style(w);
+            poke(w + W_STYLE, if wp & 0xFFFFFFFF != 0 { st | ES_READONLY } else { st & !ES_READONLY });
+            redraw(s, w);
+            Ok(1)
+        }
+        0xD0 => { poke(e + E_WORD_PROC, lp); Ok(0) }
+        0xD1 => Ok(peek(e + E_WORD_PROC)),
+        0xD2 => Ok(peek(e + E_PASSWORD)),
+        // EM_SETMARGINS: EC_LEFTMARGIN 1, EC_RIGHTMARGIN 2, EC_USEFONTINFO 0xFFFF.
+        0xD3 => {
+            let (_, _, average) = crate::gdi::font_height(s, controls::font(s, w));
+            let font_m = if average > 0 { (average / 2) as u64 } else { 2 };
+            if wp & 1 != 0 { let v = lp & 0xFFFF; poke(e + E_LEFT, if v == 0xFFFF { font_m } else { v }); }
+            if wp & 2 != 0 { let v = (lp >> 16) & 0xFFFF; poke(e + E_RIGHT, if v == 0xFFFF { font_m } else { v }); }
+            layout(s, w, e);
+            redraw(s, w);
+            Ok(0)
+        }
+        0xD4 => Ok(peek(e + E_LEFT) | (peek(e + E_RIGHT) << 16)),
+        // EM_POSFROMCHAR: the client point, x low and y high; past the end, -1.
+        0xD6 => {
+            let i = wp & 0xFFFFFFFF;
+            if i > len(e) { return Ok(0xFFFFFFFF); }
+            let (x, y) = point_of(s, w, e, i);
+            Ok(((x as u64) & 0xFFFF) | (((y as u64) & 0xFFFF) << 16))
+        }
+        // EM_CHARFROMPOS: the character low, its line high.
+        0xD7 => {
+            let i = index_at(s, w, e, sign16(lp), sign16(lp >> 16));
+            let line = line_of(e, i);
+            Ok((i & 0xFFFF) | ((line & 0xFFFF) << 16))
+        }
+        0xD8 | 0xD9 => Ok(0),
+        // EM_SETCUEBANNER, EM_GETCUEBANNER.
+        0x1501 => {
+            if peek(e + E_CUE) != 0 { give_back(peek(e + E_CUE)); poke(e + E_CUE, 0); }
+            if lp != 0 { let t = s.wide(lp)?; let k = crate::own::keep_wide(t); poke(e + E_CUE, k.at); poke(e + E_CUE_COUNT, k.count); }
+            let f = peek(e + E_FLAGS);
+            poke(e + E_FLAGS, if wp & 0xFFFFFFFF != 0 { f | F_CUE_FOCUSED } else { f & !F_CUE_FOCUSED });
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1502 => {
+            if peek(e + E_CUE) == 0 { return Ok(0); }
+            let _ = window::give_text(s, wp, lp, Wide { at: peek(e + E_CUE), count: peek(e + E_CUE_COUNT) }, false)?;
+            Ok(1)
+        }
+        0x1503 | 0x1504 => Ok(0),
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}
+fn scroll_lines<S: Sys>(s: &S, w: u64, e: u64, n: i64) -> Result<(), Fault> {
+    let page = visible_lines(s, w, e) as i64;
+    let most = if lines(e) as i64 > page { lines(e) as i64 - page } else { 0 };
+    let mut t = peek(e + E_TOP) as i64 + n;
+    if t > most { t = most; }
+    if t < 0 { t = 0; }
+    if t as u64 != peek(e + E_TOP) {
+        poke(e + E_TOP, t as u64);
+        update_bars(s, w, e);
+        redraw(s, w);
+        place_caret(s, w, e);
+        controls::notify(s, w, EN_VSCROLL)?;
+    }
+    Ok(())
+}
+fn vscroll<S: Sys>(s: &S, w: u64, e: u64, wp: u64) -> Result<(), Fault> {
+    let page = visible_lines(s, w, e) as i64;
+    match wp & 0xFFFF {
+        0 => scroll_lines(s, w, e, -1),
+        1 => scroll_lines(s, w, e, 1),
+        2 => scroll_lines(s, w, e, -page),
+        3 => scroll_lines(s, w, e, page),
+        4 | 5 => { let pos = ((wp >> 16) & 0xFFFF) as i64; scroll_lines(s, w, e, pos - peek(e + E_TOP) as i64) }
+        6 => scroll_lines(s, w, e, -(lines(e) as i64)),
+        7 => scroll_lines(s, w, e, lines(e) as i64),
+        _ => Ok(()),
+    }
+}
+fn hscroll<S: Sys>(s: &S, w: u64, e: u64, wp: u64) -> Result<(), Fault> {
+    if wraps(w) { return Ok(()); }
+    let (_, _, average) = crate::gdi::font_height(s, controls::font(s, w));
+    let width = format_rect(s, w, e).width();
+    let x = peek(e + E_X) as i64;
+    let v = match wp & 0xFFFF { 0 => x - average, 1 => x + average, 2 => x - width, 3 => x + width, 4 | 5 => ((wp >> 16) & 0xFFFF) as i64, 6 => 0, _ => x };
+    let v = if v < 0 { 0 } else { v };
+    if v != x {
+        poke(e + E_X, v as u64);
+        update_bars(s, w, e);
+        redraw(s, w);
+        place_caret(s, w, e);
+        controls::notify(s, w, EN_HSCROLL)?;
+    }
+    Ok(())
+}
+pub fn accent() -> u64 { ACCENT }

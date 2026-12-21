@@ -457,6 +457,39 @@ pub fn jump<S: Sys>(s: &S, target: u64, pc: u64, buffer: u64, value: u64) -> Res
     unwind_to(s, target, pc, record, value, 0)
 }
 
+/// A C++ catch: unwinding to a frame with STATUS_UNWIND_CONSOLIDATE and these parameters, of which the first is
+/// the function that runs the catch block and gives the place to go on at.
+pub fn consolidate<S: Sys>(s: &S, target: u64, pc: u64, parameters: &[u64]) -> Result<(), Fault> {
+    let record = stand(s, RECORD_SIZE + 8, 0)?.at;
+    fill(record, 0, RECORD_SIZE);
+    poke32(record + R_CODE, 0x80000029);
+    poke32(record + R_COUNT, parameters.len() as u64);
+    let mut i = 0u64;
+    while i < parameters.len() as u64 && i < 15 { poke(record + R_PARAMETERS + 8 * i, parameters[i as usize]); i += 1; }
+    unwind_to(s, target, pc, record, 0, 0)
+}
+
+/// Calls a consolidation's callback below where the thread stands, so that what the frames it unwound had is still
+/// there, in a frame of `MastConsolidateReturn`, whose unwind data give the target's context whole: a walk from
+/// the callback goes straight to the target's frame, past those that were unwound.
+fn call_consolidated<S: Sys>(s: &S, function: u64, record: u64, target: u64) -> Answer {
+    let sp = s.t(RSP);
+    let size = 0xC0 + CONTEXT_SIZE;
+    let top = sp.wrapping_sub(size + 0x40) & !63;
+    if top < s.t(STACK_LOW) + 0x4000 && sp >= s.t(STACK_LOW) && sp < s.t(STACK_HIGH) { return Err(Fault::Raise(STACK_OVERFLOW)); }
+    let mut page = sp & !0xFFF;
+    while page >= (top - 8) & !0xFFF { vm::grow(s, page); page -= 4096; }
+    s.span(top - 8, size + 8, WRITE)?;
+    poke(top + 0x80, peek(target + C_RIP));
+    poke(top + 0x88, 0x33);
+    poke(top + 0x90, peek32(target + C_EFLAGS));
+    poke(top + 0x98, peek(target + C_RSP));
+    poke(top + 0xA0, 0x2B);
+    poke(top + 0xA8, 0);
+    copy(top + 0xC0, target, CONTEXT_SIZE);
+    s.call_framed(function, &[record], s.p(CONSOLIDATE_RETURN), top)
+}
+
 /// RtlUnwindEx: runs the termination handlers between here and the target frame, and goes on there. Without a
 /// target it goes to the end of the stack and returns. The walk starts where the thread stands.
 pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: u64, output: u64) -> Result<(), Fault> {
@@ -517,9 +550,11 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
         if frame == target && target != 0 {
             set_reg(context, 0, value);
             if target_pc != 0 { poke(context + C_RIP, target_pc); }
+            // The C++ catches that ran in the frames it left are over.
+            crate::cxx::unwound(s, target, record);
             // A C++ catch block runs as a function of its own, which gives the place to go on at.
             if peek32(record + R_CODE) == 0x80000029 && peek32(record + R_COUNT) != 0 {
-                let next = s.call(peek(record + R_PARAMETERS), &[record])?;
+                let next = call_consolidated(s, peek(record + R_PARAMETERS), record, context)?;
                 poke(context + C_RIP, next);
             }
             if output != 0 { s.give(output, context, CONTEXT_SIZE)?; }
@@ -534,6 +569,7 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
         copy(context, walk, CONTEXT_SIZE);
     }
     if target != 0 { raise(s, BAD_STACK, NONCONTINUABLE, &[]); }
+    crate::cxx::unwound(s, 0, record);
     back_from(s, &here);
     Ok(())
 }

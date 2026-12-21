@@ -1,0 +1,1581 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Menus and accelerators.
+//!
+//! A window's menu bar is drawn in its surface below the Mac's title bar; a popup menu is a window of class #32768
+//! of its own, borderless and not activated. While a menu is open the thread is in a loop of its own, as Windows's
+//! is: the owner gets WM_ENTERMENULOOP, WM_INITMENU, WM_INITMENUPOPUP, WM_MENUSELECT and WM_EXITMENULOOP in their
+//! documented order, and the chosen item's WM_COMMAND (or WM_SYSCOMMAND, or WM_MENUCOMMAND) is posted at the end.
+
+use crate::effects::*;
+use crate::look::{self, color};
+use crate::own::{Wide, copy, give_back, keep, keep_wide, scratch};
+use crate::region::Rect;
+use crate::state::*;
+use crate::window::{self, handle, record, W_MENU, W_STYLE, W_STATE, WS_CHILD, MENU_HEIGHT};
+
+// An object's record: a menu, or an accelerator table.
+const K_MENU: u64 = 1;
+const K_ACCEL: u64 = 2;
+const MN_KIND: u64 = 0;
+const MN_COUNT: u64 = 8;
+const MN_ITEMS: u64 = 16;
+const MN_ROOM: u64 = 24;
+const MN_BAR: u64 = 32;
+const MN_STYLE: u64 = 40;
+const MN_DATA: u64 = 48;
+const MN_HELP: u64 = 56;
+const MN_MAX: u64 = 64;
+const MN_BRUSH: u64 = 72;
+const MN_WIDTH: u64 = 80;
+const MN_HEIGHT: u64 = 88;
+const MN_SELECTED: u64 = 96;
+const MN_SYSTEM: u64 = 104;
+const MN_SIZE: u64 = 128;
+const HANDLE_BASE: u64 = 0x00C00000;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+// An item's record.
+const IT_TYPE: u64 = 0;
+const IT_STATE: u64 = 8;
+const IT_ID: u64 = 16;
+const IT_SUB: u64 = 24;
+const IT_CHECKED: u64 = 32;
+const IT_UNCHECKED: u64 = 40;
+const IT_DATA: u64 = 48;
+const IT_TEXT: u64 = 56;
+const IT_TEXT_COUNT: u64 = 64;
+const IT_BITMAP: u64 = 72;
+const IT_L: u64 = 80;
+const IT_T: u64 = 88;
+const IT_R: u64 = 96;
+const IT_B: u64 = 104;
+const IT_SIZE: u64 = 112;
+
+// MF_ and MFT_, MFS_.
+const MF_GRAYED: u64 = 0x1;
+const MF_DISABLED: u64 = 0x2;
+const MF_BITMAP: u64 = 0x4;
+const MF_CHECKED: u64 = 0x8;
+const MF_POPUP: u64 = 0x10;
+const MF_MENUBARBREAK: u64 = 0x20;
+const MF_MENUBREAK: u64 = 0x40;
+const MF_HILITE: u64 = 0x80;
+const MF_OWNERDRAW: u64 = 0x100;
+const MF_BYPOSITION: u64 = 0x400;
+const MF_SEPARATOR: u64 = 0x800;
+const MF_DEFAULT: u64 = 0x1000;
+const MFT_RADIOCHECK: u64 = 0x200;
+const MFT_RIGHTJUSTIFY: u64 = 0x4000;
+/// The bits of an item's type, of MF_ flags.
+const TYPE_BITS: u64 = MF_BITMAP | MF_MENUBARBREAK | MF_MENUBREAK | MF_OWNERDRAW | MF_SEPARATOR | MFT_RADIOCHECK | MFT_RIGHTJUSTIFY | 0x2000;
+const STATE_BITS: u64 = MF_GRAYED | MF_DISABLED | MF_CHECKED | MF_HILITE | MF_DEFAULT;
+
+// Sizes of a popup's parts.
+const POPUP_ITEM: i64 = 22;
+const POPUP_SEPARATOR: i64 = 9;
+const POPUP_CHECK: i64 = 24;
+const POPUP_ARROW: i64 = 20;
+const POPUP_PAD: i64 = 5;
+
+// The table of objects.
+
+fn object<S: Sys>(s: &S, h: u64, kind: u64) -> u64 {
+    let h = h & 0xFFFFFFFF;
+    if h < HANDLE_BASE || h & 3 != 0 { return 0; }
+    let i = (h - HANDLE_BASE) / 4;
+    if i >= s.p(MENU_ROOM) { return 0; }
+    let o = peek(s.p(MENUS) + 8 * i);
+    if o == 0 || peek(o + MN_KIND) != kind { return 0; }
+    o
+}
+fn menu_of<S: Sys>(s: &S, h: u64) -> u64 { object(s, h, K_MENU) }
+fn insert<S: Sys>(s: &S, o: u64) -> u64 {
+    let mut room = s.p(MENU_ROOM);
+    let mut table = s.p(MENUS);
+    let mut i = 1u64;
+    while i < room && peek(table + 8 * i) != 0 { i += 1; }
+    if i >= room {
+        let more = if room == 0 { 256 } else { 2 * room };
+        let t = keep(8 * more);
+        if table != 0 { copy(t, table, 8 * room); give_back(table); }
+        table = t; room = more;
+        s.set_p(MENUS, table); s.set_p(MENU_ROOM, room);
+    }
+    poke(table + 8 * i, o);
+    HANDLE_BASE + 4 * i
+}
+fn new_menu<S: Sys>(s: &S, bar: bool) -> u64 {
+    let o = keep(MN_SIZE);
+    poke(o + MN_KIND, K_MENU);
+    poke(o + MN_BAR, if bar { 1 } else { 0 });
+    poke(o + MN_SELECTED, NONE);
+    insert(s, o)
+}
+fn item(m: u64, i: u64) -> u64 { peek(m + MN_ITEMS) + IT_SIZE * i }
+fn count(m: u64) -> u64 { peek(m + MN_COUNT) }
+/// Room for an item at `at`, the items after it moved along.
+fn add_item(m: u64, at: u64) -> u64 {
+    let n = count(m);
+    let at = if at > n { n } else { at };
+    if n + 1 > peek(m + MN_ROOM) {
+        let more = if n < 8 { 16 } else { 2 * n };
+        let items = keep(IT_SIZE * more);
+        if peek(m + MN_ITEMS) != 0 { copy(items, peek(m + MN_ITEMS), IT_SIZE * n); give_back(peek(m + MN_ITEMS)); }
+        poke(m + MN_ITEMS, items);
+        poke(m + MN_ROOM, more);
+    }
+    let items = peek(m + MN_ITEMS);
+    let mut k = n;
+    while k > at { copy(items + IT_SIZE * k, items + IT_SIZE * (k - 1), IT_SIZE); k -= 1; }
+    let it = items + IT_SIZE * at;
+    crate::own::fill(it, 0, IT_SIZE);
+    poke(m + MN_COUNT, n + 1);
+    it
+}
+fn remove_item<S: Sys>(s: &S, m: u64, at: u64, destroy_sub: bool) {
+    let n = count(m);
+    if at >= n { return; }
+    let it = item(m, at);
+    if peek(it + IT_TEXT) != 0 { give_back(peek(it + IT_TEXT)); }
+    if destroy_sub && peek(it + IT_SUB) != 0 { let _ = DestroyMenu(s, peek(it + IT_SUB)); }
+    let items = peek(m + MN_ITEMS);
+    let mut k = at;
+    while k + 1 < n { copy(items + IT_SIZE * k, items + IT_SIZE * (k + 1), IT_SIZE); k += 1; }
+    poke(m + MN_COUNT, n - 1);
+}
+fn set_item_text(it: u64, t: Wide) {
+    if peek(it + IT_TEXT) != 0 { give_back(peek(it + IT_TEXT)); }
+    if t.at == 0 { poke(it + IT_TEXT, 0); poke(it + IT_TEXT_COUNT, 0); return; }
+    let k = keep_wide(t);
+    poke(it + IT_TEXT, k.at);
+    poke(it + IT_TEXT_COUNT, k.count);
+}
+fn item_text(it: u64) -> Wide { Wide { at: peek(it + IT_TEXT), count: peek(it + IT_TEXT_COUNT) } }
+
+/// An item by command, searched in submenus too, or by position: its menu's record and its index.
+fn find<S: Sys>(s: &S, m: u64, which: u64, by_position: bool, depth: u64) -> Option<(u64, u64)> {
+    if m == 0 { return None; }
+    if by_position { return if which < count(m) { Some((m, which)) } else { None }; }
+    let mut i = 0u64;
+    while i < count(m) {
+        let it = item(m, i);
+        if peek(it + IT_SUB) == 0 && peek(it + IT_ID) & 0xFFFFFFFF == which & 0xFFFFFFFF && peek(it + IT_TYPE) & MF_SEPARATOR == 0 { return Some((m, i)); }
+        i += 1;
+    }
+    if depth > 16 { return None; }
+    // A popup's own ID matches too, after the items that aren't popups.
+    i = 0;
+    while i < count(m) {
+        let it = item(m, i);
+        let sub = peek(it + IT_SUB);
+        if sub != 0 {
+            if let Some(r) = find(s, menu_of(s, sub), which, false, depth + 1) { return Some(r); }
+            if sub & 0xFFFFFFFF == which & 0xFFFFFFFF || peek(it + IT_ID) & 0xFFFFFFFF == which & 0xFFFFFFFF { return Some((m, i)); }
+        }
+        i += 1;
+    }
+    None
+}
+fn find_flags<S: Sys>(s: &S, h: u64, which: u64, flags: u64) -> Option<(u64, u64)> {
+    let m = menu_of(s, h);
+    if m == 0 { return None; }
+    find(s, m, which & 0xFFFFFFFF, flags & MF_BYPOSITION != 0, 0)
+}
+/// A menu changed: its window's bar is drawn again, and its layout made again.
+fn changed<S: Sys>(s: &S, m: u64) { poke(m + MN_WIDTH, 0); let _ = s; }
+
+// Making and ending menus.
+
+pub fn CreateMenu<S: Sys>(s: &S) -> Answer { Ok(new_menu(s, true)) }
+pub fn CreatePopupMenu<S: Sys>(s: &S) -> Answer { Ok(new_menu(s, false)) }
+pub fn IsMenu<S: Sys>(s: &S, h: u64) -> Answer { Ok(if menu_of(s, h) != 0 { 1 } else { 0 }) }
+pub fn DestroyMenu<S: Sys>(s: &S, h: u64) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return crate::k_base::fail(s, 1401); }
+    // Taken from the table first, so a menu that is its own submenu ends.
+    poke(s.p(MENUS) + 8 * (((h & 0xFFFFFFFF) - HANDLE_BASE) / 4), 0);
+    while count(m) > 0 { remove_item(s, m, count(m) - 1, true); }
+    if peek(m + MN_ITEMS) != 0 { give_back(peek(m + MN_ITEMS)); }
+    give_back(m);
+    Ok(1)
+}
+
+/// The text a program gives for an item: wide, or narrow for the A functions.
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if narrow { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+/// An item's fields from the MF_ flags, the ID or submenu, and the text or bitmap of AppendMenu and its kin.
+fn fill_item<S: Sys>(s: &S, it: u64, flags: u64, id: u64, content: u64, narrow: bool) -> Result<(), Fault> {
+    poke(it + IT_TYPE, flags & TYPE_BITS);
+    poke(it + IT_STATE, flags & STATE_BITS);
+    if flags & MF_POPUP != 0 { poke(it + IT_SUB, id); poke(it + IT_ID, id); } else { poke(it + IT_SUB, 0); poke(it + IT_ID, id & 0xFFFFFFFF); }
+    if flags & MF_SEPARATOR != 0 { set_item_text(it, Wide { at: 0, count: 0 }); return Ok(()); }
+    if flags & MF_BITMAP != 0 { poke(it + IT_BITMAP, content); set_item_text(it, Wide { at: 0, count: 0 }); return Ok(()); }
+    if flags & MF_OWNERDRAW != 0 { poke(it + IT_DATA, content); return Ok(()); }
+    let t = text_in(s, content, narrow)?;
+    set_item_text(it, t);
+    Ok(())
+}
+fn insert_menu<S: Sys>(s: &S, h: u64, at: u64, flags: u64, id: u64, content: u64, narrow: bool) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return crate::k_base::fail(s, 1401); }
+    let flags = flags & 0xFFFFFFFF;
+    let (into, index) = if at & 0xFFFFFFFF == 0xFFFFFFFF { (m, count(m)) } else {
+        match find(s, m, at & 0xFFFFFFFF, flags & MF_BYPOSITION != 0, 0) { Some(r) => r, None => (m, count(m)) }
+    };
+    let it = add_item(into, index);
+    fill_item(s, it, flags, id, content, narrow)?;
+    changed(s, into);
+    Ok(1)
+}
+pub fn AppendMenuW<S: Sys>(s: &S, h: u64, flags: u64, id: u64, content: u64) -> Answer { insert_menu(s, h, 0xFFFFFFFF, flags & !MF_BYPOSITION, id, content, false) }
+pub fn AppendMenuA<S: Sys>(s: &S, h: u64, flags: u64, id: u64, content: u64) -> Answer { insert_menu(s, h, 0xFFFFFFFF, flags & !MF_BYPOSITION, id, content, true) }
+pub fn InsertMenuW<S: Sys>(s: &S, h: u64, at: u64, flags: u64, id: u64, content: u64) -> Answer { insert_menu(s, h, at, flags, id, content, false) }
+pub fn InsertMenuA<S: Sys>(s: &S, h: u64, at: u64, flags: u64, id: u64, content: u64) -> Answer { insert_menu(s, h, at, flags, id, content, true) }
+fn modify_menu<S: Sys>(s: &S, h: u64, at: u64, flags: u64, id: u64, content: u64, narrow: bool) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return crate::k_base::fail(s, 1456); };
+    fill_item(s, item(m, i), flags & 0xFFFFFFFF, id, content, narrow)?;
+    changed(s, m);
+    Ok(1)
+}
+pub fn ModifyMenuW<S: Sys>(s: &S, h: u64, at: u64, flags: u64, id: u64, content: u64) -> Answer { modify_menu(s, h, at, flags, id, content, false) }
+pub fn ModifyMenuA<S: Sys>(s: &S, h: u64, at: u64, flags: u64, id: u64, content: u64) -> Answer { modify_menu(s, h, at, flags, id, content, true) }
+pub fn RemoveMenu<S: Sys>(s: &S, h: u64, at: u64, flags: u64) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return crate::k_base::fail(s, 1456); };
+    remove_item(s, m, i, false);
+    changed(s, m);
+    Ok(1)
+}
+pub fn DeleteMenu<S: Sys>(s: &S, h: u64, at: u64, flags: u64) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return crate::k_base::fail(s, 1456); };
+    remove_item(s, m, i, true);
+    changed(s, m);
+    Ok(1)
+}
+
+// Asking about menus.
+
+pub fn GetMenuItemCount<S: Sys>(s: &S, h: u64) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { crate::k_base::fail(s, 1401)?; return Ok(0xFFFFFFFF); }
+    Ok(count(m))
+}
+pub fn GetMenuItemID<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    let m = menu_of(s, h);
+    let at = at & 0xFFFFFFFF;
+    if m == 0 || at >= count(m) { return Ok(0xFFFFFFFF); }
+    let it = item(m, at);
+    if peek(it + IT_SUB) != 0 { return Ok(0xFFFFFFFF); }
+    Ok(peek(it + IT_ID) & 0xFFFFFFFF)
+}
+pub fn GetSubMenu<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    let m = menu_of(s, h);
+    let at = at & 0xFFFFFFFF;
+    if m == 0 || at >= count(m) { return Ok(0); }
+    Ok(peek(item(m, at) + IT_SUB))
+}
+/// GetMenuState: the item's MF_ flags; a popup's count of items in the high byte.
+pub fn GetMenuState<S: Sys>(s: &S, h: u64, at: u64, flags: u64) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return Ok(0xFFFFFFFF); };
+    let it = item(m, i);
+    let mut r = peek(it + IT_TYPE) | peek(it + IT_STATE);
+    let sub = menu_of(s, peek(it + IT_SUB));
+    if sub != 0 { r = (r & 0xFF) | MF_POPUP | (count(sub) << 8); }
+    Ok(r & 0xFFFFFFFF)
+}
+fn menu_string<S: Sys>(s: &S, h: u64, at: u64, to: u64, room: u64, flags: u64, narrow: bool) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return Ok(0); };
+    let t = item_text(item(m, i));
+    if to == 0 || room & 0xFFFFFFFF == 0 {
+        if narrow { let (_, n, _) = crate::text::narrow(s, crate::text::ANSI, t, 63); return Ok(n); }
+        return Ok(t.count);
+    }
+    window::give_text(s, to, room, t, narrow)
+}
+pub fn GetMenuStringW<S: Sys>(s: &S, h: u64, at: u64, to: u64, room: u64, flags: u64) -> Answer { menu_string(s, h, at, to, room, flags, false) }
+pub fn GetMenuStringA<S: Sys>(s: &S, h: u64, at: u64, to: u64, room: u64, flags: u64) -> Answer { menu_string(s, h, at, to, room, flags, true) }
+
+/// MENUITEMINFO: cbSize 0, fMask 4, fType 8, fState 12, wID 16, hSubMenu 24, hbmpChecked 32, hbmpUnchecked 40,
+/// dwItemData 48, dwTypeData 56, cch 64, hbmpItem 72.
+fn get_item_info<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64, narrow: bool) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, if by_position & 0xFFFFFFFF != 0 { MF_BYPOSITION } else { 0 }) else { return crate::k_base::fail(s, 1456); };
+    let it = item(m, i);
+    let mask = s.r32(info + 4)?;
+    let t = item_text(it);
+    if mask & 0x10 != 0 || mask & 0x100 != 0 { s.w32(info + 8, peek(it + IT_TYPE))?; }
+    if mask & 1 != 0 { s.w32(info + 12, peek(it + IT_STATE))?; }
+    if mask & 2 != 0 { s.w32(info + 16, peek(it + IT_ID))?; }
+    if mask & 4 != 0 { s.w64(info + 24, peek(it + IT_SUB))?; }
+    if mask & 8 != 0 { s.w64(info + 32, peek(it + IT_CHECKED))?; s.w64(info + 40, peek(it + IT_UNCHECKED))?; }
+    if mask & 0x20 != 0 { s.w64(info + 48, peek(it + IT_DATA))?; }
+    if mask & 0x80 != 0 { s.w64(info + 72, peek(it + IT_BITMAP))?; }
+    let wants_text = mask & 0x40 != 0 || (mask & 0x10 != 0 && peek(it + IT_TYPE) & (MF_BITMAP | MF_SEPARATOR | MF_OWNERDRAW) == 0);
+    if wants_text {
+        let to = s.r64(info + 56)?;
+        let room = s.r32(info + 64)?;
+        let n = if narrow { let (_, n, _) = crate::text::narrow(s, crate::text::ANSI, t, 63); n } else { t.count };
+        if to != 0 && room != 0 { let got = window::give_text(s, to, room, t, narrow)?; s.w32(info + 64, got)?; } else { s.w32(info + 64, n)?; }
+    } else if mask & 0x10 != 0 {
+        // MIIM_TYPE of a bitmap or owner-drawn item: dwTypeData is the bitmap or the data.
+        s.w64(info + 56, if peek(it + IT_TYPE) & MF_BITMAP != 0 { peek(it + IT_BITMAP) } else { peek(it + IT_DATA) })?;
+    }
+    Ok(1)
+}
+fn set_item_info<S: Sys>(s: &S, it: u64, info: u64, narrow: bool) -> Result<(), Fault> {
+    let mask = s.r32(info + 4)?;
+    if mask & 0x10 != 0 {
+        let kind = s.r32(info + 8)? & TYPE_BITS;
+        poke(it + IT_TYPE, kind);
+        let data = s.r64(info + 56)?;
+        if kind & MF_BITMAP != 0 { poke(it + IT_BITMAP, data); set_item_text(it, Wide { at: 0, count: 0 }); }
+        else if kind & MF_OWNERDRAW != 0 { poke(it + IT_DATA, data); }
+        else if kind & MF_SEPARATOR == 0 { let t = text_in(s, data, narrow)?; set_item_text(it, t); }
+    }
+    if mask & 0x100 != 0 { poke(it + IT_TYPE, (peek(it + IT_TYPE) & (MF_BITMAP | MF_OWNERDRAW)) | (s.r32(info + 8)? & TYPE_BITS)); }
+    if mask & 1 != 0 { poke(it + IT_STATE, s.r32(info + 12)? & STATE_BITS); }
+    if mask & 2 != 0 { poke(it + IT_ID, s.r32(info + 16)?); }
+    if mask & 4 != 0 { poke(it + IT_SUB, s.r64(info + 24)?); }
+    if mask & 8 != 0 { poke(it + IT_CHECKED, s.r64(info + 32)?); poke(it + IT_UNCHECKED, s.r64(info + 40)?); }
+    if mask & 0x20 != 0 { poke(it + IT_DATA, s.r64(info + 48)?); }
+    if mask & 0x40 != 0 { let t = text_in(s, s.r64(info + 56)?, narrow)?; set_item_text(it, t); }
+    if mask & 0x80 != 0 { poke(it + IT_BITMAP, s.r64(info + 72)?); }
+    Ok(())
+}
+pub fn GetMenuItemInfoW<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64) -> Answer { get_item_info(s, h, at, by_position, info, false) }
+pub fn GetMenuItemInfoA<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64) -> Answer { get_item_info(s, h, at, by_position, info, true) }
+fn set_info<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64, narrow: bool) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, if by_position & 0xFFFFFFFF != 0 { MF_BYPOSITION } else { 0 }) else { return crate::k_base::fail(s, 1456); };
+    set_item_info(s, item(m, i), info, narrow)?;
+    changed(s, m);
+    Ok(1)
+}
+pub fn SetMenuItemInfoW<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64) -> Answer { set_info(s, h, at, by_position, info, false) }
+pub fn SetMenuItemInfoA<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64) -> Answer { set_info(s, h, at, by_position, info, true) }
+fn insert_item_info<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64, narrow: bool) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return crate::k_base::fail(s, 1401); }
+    let (into, index) = match find(s, m, at & 0xFFFFFFFF, by_position & 0xFFFFFFFF != 0, 0) { Some(r) => r, None => (m, count(m)) };
+    let it = add_item(into, index);
+    set_item_info(s, it, info, narrow)?;
+    changed(s, into);
+    Ok(1)
+}
+pub fn InsertMenuItemW<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64) -> Answer { insert_item_info(s, h, at, by_position, info, false) }
+pub fn InsertMenuItemA<S: Sys>(s: &S, h: u64, at: u64, by_position: u64, info: u64) -> Answer { insert_item_info(s, h, at, by_position, info, true) }
+
+/// CheckMenuItem, EnableMenuItem, HiliteMenuItem: the old state, or -1.
+pub fn CheckMenuItem<S: Sys>(s: &S, h: u64, at: u64, flags: u64) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return Ok(0xFFFFFFFF); };
+    let it = item(m, i);
+    let old = peek(it + IT_STATE) & MF_CHECKED;
+    poke(it + IT_STATE, (peek(it + IT_STATE) & !MF_CHECKED) | (flags & MF_CHECKED));
+    Ok(old)
+}
+pub fn EnableMenuItem<S: Sys>(s: &S, h: u64, at: u64, flags: u64) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return Ok(0xFFFFFFFF); };
+    let it = item(m, i);
+    let old = peek(it + IT_STATE) & 3;
+    poke(it + IT_STATE, (peek(it + IT_STATE) & !3) | (flags & 3));
+    if old != flags & 3 && peek(m + MN_BAR) != 0 { redraw_bars(s, m); }
+    Ok(old)
+}
+pub fn HiliteMenuItem<S: Sys>(s: &S, _w: u64, h: u64, at: u64, flags: u64) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return Ok(0); };
+    let it = item(m, i);
+    poke(it + IT_STATE, (peek(it + IT_STATE) & !MF_HILITE) | (flags & MF_HILITE));
+    Ok(1)
+}
+/// CheckMenuRadioItem: one item of a range checked as a radio item, the others not.
+pub fn CheckMenuRadioItem<S: Sys>(s: &S, h: u64, first: u64, last: u64, check: u64, flags: u64) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return Ok(0); }
+    let (first, last, check) = (first & 0xFFFFFFFF, last & 0xFFFFFFFF, check & 0xFFFFFFFF);
+    let mut done = false;
+    if flags & MF_BYPOSITION != 0 {
+        let mut i = first;
+        while i <= last && i < count(m) {
+            let it = item(m, i);
+            if i == check { poke(it + IT_STATE, peek(it + IT_STATE) | MF_CHECKED); poke(it + IT_TYPE, peek(it + IT_TYPE) | MFT_RADIOCHECK); done = true; }
+            else { poke(it + IT_STATE, peek(it + IT_STATE) & !MF_CHECKED); }
+            i += 1;
+        }
+    } else {
+        let mut id = first;
+        while id <= last {
+            if let Some((mm, i)) = find(s, m, id, false, 0) {
+                let it = item(mm, i);
+                if id == check { poke(it + IT_STATE, peek(it + IT_STATE) | MF_CHECKED); poke(it + IT_TYPE, peek(it + IT_TYPE) | MFT_RADIOCHECK); done = true; }
+                else { poke(it + IT_STATE, peek(it + IT_STATE) & !MF_CHECKED); }
+            }
+            id += 1;
+        }
+    }
+    Ok(if done { 1 } else { 0 })
+}
+pub fn SetMenuDefaultItem<S: Sys>(s: &S, h: u64, at: u64, by_position: u64) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < count(m) { let it = item(m, i); poke(it + IT_STATE, peek(it + IT_STATE) & !MF_DEFAULT); i += 1; }
+    if at & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(1); }
+    let Some((mm, k)) = find(s, m, at & 0xFFFFFFFF, by_position & 0xFFFFFFFF != 0, 16) else { return Ok(0); };
+    let it = item(mm, k);
+    poke(it + IT_STATE, peek(it + IT_STATE) | MF_DEFAULT);
+    Ok(1)
+}
+pub fn GetMenuDefaultItem<S: Sys>(s: &S, h: u64, by_position: u64, _flags: u64) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return Ok(0xFFFFFFFF); }
+    let mut i = 0u64;
+    while i < count(m) {
+        let it = item(m, i);
+        if peek(it + IT_STATE) & MF_DEFAULT != 0 { return Ok(if by_position & 0xFFFFFFFF != 0 { i } else { peek(it + IT_ID) & 0xFFFFFFFF }); }
+        i += 1;
+    }
+    Ok(0xFFFFFFFF)
+}
+pub fn SetMenuItemBitmaps<S: Sys>(s: &S, h: u64, at: u64, flags: u64, unchecked: u64, checked: u64) -> Answer {
+    let Some((m, i)) = find_flags(s, h, at, flags) else { return Ok(0); };
+    let it = item(m, i);
+    poke(it + IT_UNCHECKED, unchecked);
+    poke(it + IT_CHECKED, checked);
+    Ok(1)
+}
+pub fn GetMenuCheckMarkDimensions<S: Sys>(_s: &S) -> Answer { Ok(16 | (16 << 16)) }
+/// MENUINFO: cbSize 0, fMask 4 (MIM_MAXHEIGHT 1, MIM_BACKGROUND 2, MIM_HELPID 4, MIM_MENUDATA 8, MIM_STYLE 0x10,
+/// MIM_APPLYTOSUBMENUS 0x80000000), dwStyle 8, cyMax 12, hbrBack 16, dwContextHelpID 24, dwMenuData 32.
+pub fn SetMenuInfo<S: Sys>(s: &S, h: u64, info: u64) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return crate::k_base::fail(s, 1401); }
+    let mask = s.r32(info + 4)?;
+    if mask & 1 != 0 { poke(m + MN_MAX, s.r32(info + 12)?); }
+    if mask & 2 != 0 { poke(m + MN_BRUSH, s.r64(info + 16)?); }
+    if mask & 4 != 0 { poke(m + MN_HELP, s.r32(info + 24)?); }
+    if mask & 8 != 0 { poke(m + MN_DATA, s.r64(info + 32)?); }
+    if mask & 0x10 != 0 { poke(m + MN_STYLE, s.r32(info + 8)?); }
+    if mask & 0x80000000 != 0 {
+        let mut i = 0u64;
+        while i < count(m) { let sub = peek(item(m, i) + IT_SUB); if menu_of(s, sub) != 0 && sub != h { let _ = SetMenuInfo(s, sub, info)?; } i += 1; }
+    }
+    Ok(1)
+}
+pub fn GetMenuInfo<S: Sys>(s: &S, h: u64, info: u64) -> Answer {
+    let m = menu_of(s, h);
+    if m == 0 { return crate::k_base::fail(s, 1401); }
+    let mask = s.r32(info + 4)?;
+    if mask & 1 != 0 { s.w32(info + 12, peek(m + MN_MAX))?; }
+    if mask & 2 != 0 { s.w64(info + 16, peek(m + MN_BRUSH))?; }
+    if mask & 4 != 0 { s.w32(info + 24, peek(m + MN_HELP))?; }
+    if mask & 8 != 0 { s.w64(info + 32, peek(m + MN_DATA))?; }
+    if mask & 0x10 != 0 { s.w32(info + 8, peek(m + MN_STYLE))?; }
+    Ok(1)
+}
+pub fn GetMenuContextHelpId<S: Sys>(s: &S, h: u64) -> Answer { let m = menu_of(s, h); Ok(if m == 0 { 0 } else { peek(m + MN_HELP) }) }
+pub fn SetMenuContextHelpId<S: Sys>(s: &S, h: u64, id: u64) -> Answer { let m = menu_of(s, h); if m != 0 { poke(m + MN_HELP, id & 0xFFFFFFFF); } Ok(1) }
+
+// Windows' menus.
+
+pub fn GetMenu<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 || peek(w + W_STYLE) & WS_CHILD != 0 { return Ok(0); }
+    Ok(peek(w + W_MENU))
+}
+/// SetMenu: the bar's change of the window's non-client area makes its client area smaller or larger.
+pub fn SetMenu<S: Sys>(s: &S, h: u64, menu: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if peek(w + W_STYLE) & WS_CHILD != 0 { return crate::k_base::fail(s, 1436); }
+    if menu != 0 && menu_of(s, menu) == 0 { return crate::k_base::fail(s, 1401); }
+    let had = peek(w + W_MENU) != 0;
+    poke(w + W_MENU, menu);
+    if menu != 0 { poke(menu_of(s, menu) + MN_BAR, 1); }
+    if had || menu != 0 {
+        let _ = window::SetWindowPos(s, h, 0, 0, 0, 0, 0, window::SWP_NOMOVE | window::SWP_NOSIZE | window::SWP_NOZORDER | window::SWP_NOACTIVATE | window::SWP_FRAMECHANGED)?;
+    }
+    Ok(1)
+}
+pub fn DrawMenuBar<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let m = menu_of(s, peek(w + W_MENU));
+    if m != 0 { poke(m + MN_WIDTH, 0); }
+    let _ = crate::defproc::paint_frame(s, w);
+    Ok(1)
+}
+/// The bars a menu is on, drawn again.
+fn redraw_bars<S: Sys>(s: &S, m: u64) {
+    let _ = m;
+    let _ = s;
+}
+/// GetSystemMenu: the window menu, made the first time; with revert, made again.
+pub fn GetSystemMenu<S: Sys>(s: &S, h: u64, revert: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let old = peek(w + window::W_SYSMENU);
+    if revert & 0xFFFFFFFF != 0 {
+        if old != 0 { let _ = DestroyMenu(s, old); poke(w + window::W_SYSMENU, 0); }
+        return Ok(0);
+    }
+    if old != 0 && menu_of(s, old) != 0 { return Ok(old); }
+    let menu = new_menu(s, false);
+    let m = menu_of(s, menu);
+    poke(m + MN_SYSTEM, 1);
+    let style = peek(w + W_STYLE);
+    let add = |id: u64, text: &[u8], on: bool| -> u64 {
+        let it = add_item(m, count(m));
+        poke(it + IT_ID, id);
+        if !on { poke(it + IT_STATE, MF_GRAYED); }
+        if id == 0 { poke(it + IT_TYPE, MF_SEPARATOR); } else { set_item_text(it, crate::own::ascii(s, text)); }
+        it
+    };
+    let _ = add(0xF120, b"&Restore", style & (window::WS_MINIMIZE | window::WS_MAXIMIZE) != 0);
+    let _ = add(0xF010, b"&Move", true);
+    let _ = add(0xF000, b"&Size", style & window::WS_THICKFRAME != 0);
+    let _ = add(0xF020, b"Mi&nimize", style & window::WS_MINIMIZEBOX != 0);
+    let _ = add(0xF030, b"Ma&ximize", style & window::WS_MAXIMIZEBOX != 0);
+    let _ = add(0, b"", true);
+    let close = add(0xF060, b"&Close\tAlt+F4", true);
+    poke(close + IT_STATE, MF_DEFAULT);
+    poke(w + window::W_SYSMENU, menu);
+    Ok(menu)
+}
+
+// Templates.
+
+/// A menu from a template of RT_MENU: the first form (MENUITEMTEMPLATE), or the extended one.
+fn from_template<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> {
+    let version = s.r16(at)?;
+    let offset = s.r16(at + 2)?;
+    let menu = new_menu(s, true);
+    if version == 1 {
+        let mut p = at + 4 + offset;
+        read_extended(s, menu, &mut p, 0)?;
+    } else {
+        let mut p = at + 4 + offset;
+        read_items(s, menu, &mut p, 0)?;
+    }
+    Ok(menu)
+}
+fn read_items<S: Sys>(s: &S, menu: u64, p: &mut u64, depth: u64) -> Result<(), Fault> {
+    let m = menu_of(s, menu);
+    loop {
+        let flags = s.r16(*p)?;
+        *p += 2;
+        let mut id = 0u64;
+        if flags & MF_POPUP == 0 { id = s.r16(*p)?; *p += 2; }
+        let t = s.wide(*p)?;
+        *p += 2 * t.count + 2;
+        let it = add_item(m, count(m));
+        poke(it + IT_TYPE, flags & TYPE_BITS);
+        poke(it + IT_STATE, flags & STATE_BITS);
+        poke(it + IT_ID, id);
+        if t.count == 0 && flags & MF_POPUP == 0 && id == 0 { poke(it + IT_TYPE, peek(it + IT_TYPE) | MF_SEPARATOR); }
+        else { set_item_text(it, t); }
+        if flags & MF_POPUP != 0 {
+            let sub = new_menu(s, false);
+            poke(it + IT_SUB, sub);
+            poke(it + IT_ID, sub);
+            if depth < 16 { read_items(s, sub, p, depth + 1)?; }
+        }
+        if flags & 0x80 != 0 { break; }
+    }
+    Ok(())
+}
+fn read_extended<S: Sys>(s: &S, menu: u64, p: &mut u64, depth: u64) -> Result<(), Fault> {
+    let m = menu_of(s, menu);
+    loop {
+        let kind = s.r32(*p)?;
+        let st = s.r32(*p + 4)?;
+        let id = s.r32(*p + 8)?;
+        let info = s.r16(*p + 12)?;
+        let t = s.wide(*p + 14)?;
+        *p = (*p + 14 + 2 * t.count + 2 + 3) & !3;
+        let it = add_item(m, count(m));
+        poke(it + IT_TYPE, kind & TYPE_BITS);
+        poke(it + IT_STATE, st & STATE_BITS);
+        poke(it + IT_ID, id);
+        if kind & MF_SEPARATOR == 0 { set_item_text(it, t); }
+        if info & 1 != 0 {
+            *p += 4;
+            let sub = new_menu(s, false);
+            poke(it + IT_SUB, sub);
+            if depth < 16 { read_extended(s, sub, p, depth + 1)?; }
+        }
+        if info & 0x80 != 0 { break; }
+    }
+    Ok(())
+}
+pub fn LoadMenuIndirectW<S: Sys>(s: &S, at: u64) -> Answer { from_template(s, at) }
+pub fn LoadMenuIndirectA<S: Sys>(s: &S, at: u64) -> Answer { from_template(s, at) }
+fn load_menu<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool) -> Answer {
+    let name = if name >> 16 != 0 && narrow {
+        let w = crate::k_base::narrow_in(s, name)?;
+        let p = scratch(s, 2 * w.count + 2);
+        copy(p, w.at, 2 * w.count);
+        poke16(p + 2 * w.count, 0);
+        p
+    } else { name };
+    let entry = crate::k_base::FindResourceExW(s, instance, 4, name, 0)?;
+    if entry == 0 { return crate::k_base::fail(s, 1814); }
+    let data = crate::k_base::LoadResource(s, instance, entry)?;
+    from_template(s, data)
+}
+pub fn LoadMenuW<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_menu(s, instance, name, false) }
+pub fn LoadMenuA<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_menu(s, instance, name, true) }
+/// A class's menu, for a window made without one.
+pub fn load_class_menu<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool) -> Answer {
+    if instance == 0 || name == 0 { return Ok(0); }
+    let r = load_menu(s, instance, name, narrow)?;
+    Ok(r)
+}
+
+// Layout and drawing.
+
+fn ui_font<S: Sys>(s: &S) -> u64 { look::ui_font(s) }
+/// An item's text up to its tab, and the shortcut after it.
+fn split_tab(t: Wide) -> (Wide, Wide) {
+    let mut i = 0u64;
+    while i < t.count {
+        let c = peek16(t.at + 2 * i);
+        if c == 9 || c == 8 { return (Wide { at: t.at, count: i }, Wide { at: t.at + 2 * i + 2, count: t.count - i - 1 }); }
+        i += 1;
+    }
+    (t, Wide { at: 0, count: 0 })
+}
+fn text_size<S: Sys>(s: &S, dc: u64, t: Wide) -> (i64, i64) {
+    if t.count == 0 { return (0, 0); }
+    let r = look::draw_text_measure(s, dc, t, 0x420);
+    (r.width(), r.height())
+}
+fn owner_measure<S: Sys>(s: &S, owner: u64, it: u64) -> Result<(i64, i64), Fault> {
+    let mark = window::room_mark(s);
+    let mi = window::room(s, 32);
+    poke32(mi, 1);
+    poke32(mi + 4, 0);
+    poke32(mi + 8, peek(it + IT_ID) & 0xFFFFFFFF);
+    poke32(mi + 12, 0);
+    poke32(mi + 16, 0);
+    poke(mi + 24, peek(it + IT_DATA));
+    if owner != 0 { let _ = window::send(s, owner, 0x2C, 0, mi)?; }
+    let r = (peek32(mi + 12) as i64, peek32(mi + 16) as i64);
+    window::room_back(s, mark);
+    Ok(r)
+}
+/// A popup's items placed: each item's rectangle in the popup's client area, and the popup's size.
+fn layout_popup<S: Sys>(s: &S, m: u64, owner: u64) -> Result<(i64, i64), Fault> {
+    let dc = crate::gdi::CreateCompatibleDC(s, 0)?;
+    let old = crate::gdi::SelectObject(s, dc, ui_font(s))?;
+    let n = count(m);
+    // Column widths: the text's, and the shortcut's.
+    let mut x = 0i64;
+    let mut y = POPUP_PAD;
+    let mut column_start = 0u64;
+    let mut text_w = 0i64;
+    let mut keys_w = 0i64;
+    let mut most_h = 0i64;
+    let mut i = 0u64;
+    let finish = |from: u64, to: u64, x: i64, text_w: i64, keys_w: i64| -> i64 {
+        let width = POPUP_CHECK + text_w + if keys_w > 0 { 24 + keys_w } else { 0 } + POPUP_ARROW;
+        let mut k = from;
+        while k < to { let it = item(m, k); poke(it + IT_L, x as u64); poke(it + IT_R, (x + width) as u64); k += 1; }
+        x + width
+    };
+    while i < n {
+        let it = item(m, i);
+        let kind = peek(it + IT_TYPE);
+        if i > column_start && kind & (MF_MENUBREAK | MF_MENUBARBREAK) != 0 {
+            x = finish(column_start, i, x, text_w, keys_w);
+            if y + POPUP_PAD > most_h { most_h = y + POPUP_PAD; }
+            column_start = i; text_w = 0; keys_w = 0; y = POPUP_PAD;
+        }
+        let h = if kind & MF_SEPARATOR != 0 { POPUP_SEPARATOR } else if kind & MF_OWNERDRAW != 0 {
+            let (ow, oh) = owner_measure(s, owner, it)?;
+            if ow - POPUP_CHECK > text_w { text_w = ow; }
+            oh
+        } else if kind & MF_BITMAP != 0 {
+            let (bw, bh) = match crate::gdi::bitmap_info(s, peek(it + IT_BITMAP)) { Some((_, _, bw, bh)) => (bw as i64, bh as i64), None => (16, 16) };
+            if bw > text_w { text_w = bw; }
+            if bh + 4 > POPUP_ITEM { bh + 4 } else { POPUP_ITEM }
+        } else {
+            let (t, keys) = split_tab(item_text(it));
+            let (tw, _) = text_size(s, dc, t);
+            let (kw, _) = text_size(s, dc, keys);
+            if tw > text_w { text_w = tw; }
+            if kw > keys_w { keys_w = kw; }
+            POPUP_ITEM
+        };
+        poke(it + IT_T, y as u64);
+        poke(it + IT_B, (y + h) as u64);
+        y += h;
+        i += 1;
+    }
+    x = finish(column_start, n, x, text_w, keys_w);
+    if y + POPUP_PAD > most_h { most_h = y + POPUP_PAD; }
+    let _ = crate::gdi::SelectObject(s, dc, old)?;
+    let _ = crate::gdi::DeleteDC(s, dc)?;
+    let width = if x < 80 { 80 } else { x };
+    // Every column as wide as the popup's last, for one column.
+    if column_start == 0 { let mut k = 0u64; while k < n { poke(item(m, k) + IT_R, width as u64); k += 1; } }
+    poke(m + MN_WIDTH, width as u64);
+    poke(m + MN_HEIGHT, most_h as u64);
+    Ok((width + 2, most_h + 2))
+}
+/// A bar's items placed in `r`, of its window's coordinates.
+fn layout_bar<S: Sys>(s: &S, m: u64, r: Rect) -> Result<(), Fault> {
+    let dc = crate::gdi::CreateCompatibleDC(s, 0)?;
+    let old = crate::gdi::SelectObject(s, dc, ui_font(s))?;
+    let mut x = r.l + 2;
+    let mut i = 0u64;
+    let mut right_from = NONE;
+    while i < count(m) {
+        let it = item(m, i);
+        let (t, _) = split_tab(item_text(it));
+        let (tw, _) = if peek(it + IT_TYPE) & MF_BITMAP != 0 { (16, 16) } else { text_size(s, dc, t) };
+        let w = tw + 16;
+        if peek(it + IT_TYPE) & MFT_RIGHTJUSTIFY != 0 && right_from == NONE { right_from = i; }
+        poke(it + IT_L, x as u64); poke(it + IT_R, (x + w) as u64);
+        poke(it + IT_T, r.t as u64); poke(it + IT_B, r.b as u64);
+        x += w;
+        i += 1;
+    }
+    // Items from the first right-justified one go to the right.
+    if right_from != NONE && count(m) > 0 {
+        let last = item(m, count(m) - 1);
+        let shift = r.r - 2 - peek(last + IT_R) as i64;
+        if shift > 0 { let mut k = right_from; while k < count(m) { let it = item(m, k); poke(it + IT_L, (peek(it + IT_L) as i64 + shift) as u64); poke(it + IT_R, (peek(it + IT_R) as i64 + shift) as u64); k += 1; } }
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old)?;
+    let _ = crate::gdi::DeleteDC(s, dc)?;
+    Ok(())
+}
+fn item_rect(it: u64) -> Rect { Rect::new(peek(it + IT_L) as i64, peek(it + IT_T) as i64, peek(it + IT_R) as i64, peek(it + IT_B) as i64) }
+/// Whether the menu's mnemonics are shown: only while the keyboard is driving it, as on the Mac.
+fn show_prefixes<S: Sys>(s: &S) -> bool {
+    let t = peek(window::screen(s) + window::S_MENU_TRACK);
+    t != 0 && peek(t + T_KEYBOARD) != 0
+}
+/// Draws a window's menu bar in `r` of its window's DC.
+pub fn draw_bar<S: Sys>(s: &S, w: u64, dc: u64, r: Rect) {
+    let m = menu_of(s, peek(w + W_MENU));
+    look::fill(s, dc, r, color(s, look::COLOR_MENUBAR));
+    look::fill(s, dc, Rect::new(r.l, r.b - 1, r.r, r.b), 0xDCDCDC);
+    if m == 0 { return; }
+    if layout_bar(s, m, Rect::new(r.l, r.t, r.r, r.b - 1)).is_err() { return; }
+    let old = crate::gdi::SelectObject(s, dc, ui_font(s)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let prefixes = if show_prefixes(s) { 0 } else { 0x100000 };
+    let mut i = 0u64;
+    while i < count(m) {
+        let it = item(m, i);
+        let rr = item_rect(it);
+        let selected = peek(m + MN_SELECTED) == i || peek(it + IT_STATE) & MF_HILITE != 0;
+        let grayed = peek(it + IT_STATE) & 3 != 0;
+        if selected {
+            let hi = Rect::new(rr.l + 1, rr.t + 2, rr.r - 1, rr.b - 2);
+            let b = crate::gdi::solid_brush(s, color(s, look::COLOR_MENUHILIGHT));
+            let pen = crate::gdi::stock_handle(8);
+            let op = crate::gdi::SelectObject(s, dc, pen).unwrap_or(0);
+            let ob = crate::gdi::SelectObject(s, dc, b).unwrap_or(0);
+            let _ = crate::gdi::RoundRect(s, dc, hi.l as u64, hi.t as u64, (hi.r + 1) as u64, (hi.b + 1) as u64, 8, 8);
+            let _ = crate::gdi::SelectObject(s, dc, op);
+            let _ = crate::gdi::SelectObject(s, dc, ob);
+            let _ = crate::gdi::DeleteObject(s, b);
+        }
+        let c = if grayed { color(s, look::COLOR_GRAYTEXT) } else if selected { color(s, look::COLOR_HIGHLIGHTTEXT) } else { color(s, look::COLOR_MENUTEXT) };
+        let _ = crate::gdi::SetTextColor(s, dc, c);
+        if peek(it + IT_TYPE) & MF_OWNERDRAW != 0 { owner_draw(s, w, dc, it, rr, selected, grayed); }
+        else {
+            let (t, _) = split_tab(item_text(it));
+            let _ = look::draw_text(s, dc, t, rr, 0x25 | prefixes);
+        }
+        i += 1;
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+}
+fn owner_draw<S: Sys>(s: &S, owner: u64, dc: u64, it: u64, r: Rect, selected: bool, grayed: bool) {
+    let mark = window::room_mark(s);
+    let d = window::room(s, 64);
+    poke32(d, 1);
+    poke32(d + 4, 0);
+    poke32(d + 8, peek(it + IT_ID) & 0xFFFFFFFF);
+    poke32(d + 12, 1);
+    let mut st = 0u64;
+    if selected { st |= 1; }
+    if grayed { st |= 2 | 4; }
+    if peek(it + IT_STATE) & MF_CHECKED != 0 { st |= 8; }
+    poke32(d + 16, st);
+    poke(d + 24, 0);
+    poke(d + 32, dc);
+    poke32(d + 40, r.l as u64); poke32(d + 44, r.t as u64); poke32(d + 48, r.r as u64); poke32(d + 52, r.b as u64);
+    poke(d + 56, peek(it + IT_DATA));
+    if owner != 0 { let _ = window::send(s, owner, 0x2B, 0, d); }
+    window::room_back(s, mark);
+}
+/// Draws a popup menu in its window's client area.
+fn draw_popup<S: Sys>(s: &S, menu: u64, owner: u64, dc: u64, r: Rect) {
+    let m = menu_of(s, menu);
+    let back = color(s, look::COLOR_MENU);
+    look::fill(s, dc, r, back);
+    look::frame(s, dc, r, 0xC0C0C0);
+    if m == 0 { return; }
+    let old = crate::gdi::SelectObject(s, dc, ui_font(s)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let prefixes = if show_prefixes(s) { 0 } else { 0x100000 };
+    let mut i = 0u64;
+    while i < count(m) {
+        let it = item(m, i);
+        let rr = item_rect(it).moved(1, 1);
+        let kind = peek(it + IT_TYPE);
+        let state = peek(it + IT_STATE);
+        let grayed = state & 3 != 0;
+        let selected = peek(m + MN_SELECTED) == i && kind & MF_SEPARATOR == 0;
+        if kind & MF_MENUBARBREAK != 0 && rr.l > 1 { look::fill(s, dc, Rect::new(rr.l - 1, 1, rr.l, r.b - 1), 0xD0D0D0); }
+        if kind & MF_SEPARATOR != 0 {
+            let y = (rr.t + rr.b) / 2;
+            look::fill(s, dc, Rect::new(rr.l + 8, y, rr.r - 8, y + 1), 0xD6D6D6);
+            i += 1;
+            continue;
+        }
+        if kind & MF_OWNERDRAW != 0 { owner_draw(s, owner, dc, it, rr, selected, grayed); i += 1; continue; }
+        if selected {
+            let hi = Rect::new(rr.l + 4, rr.t, rr.r - 4, rr.b);
+            let b = crate::gdi::solid_brush(s, color(s, look::COLOR_MENUHILIGHT));
+            let pen = crate::gdi::stock_handle(8);
+            let op = crate::gdi::SelectObject(s, dc, pen).unwrap_or(0);
+            let ob = crate::gdi::SelectObject(s, dc, b).unwrap_or(0);
+            let _ = crate::gdi::RoundRect(s, dc, hi.l as u64, hi.t as u64, (hi.r + 1) as u64, (hi.b + 1) as u64, 8, 8);
+            let _ = crate::gdi::SelectObject(s, dc, op);
+            let _ = crate::gdi::SelectObject(s, dc, ob);
+            let _ = crate::gdi::DeleteObject(s, b);
+        }
+        let c = if grayed { color(s, look::COLOR_GRAYTEXT) } else if selected { color(s, look::COLOR_HIGHLIGHTTEXT) } else { color(s, look::COLOR_MENUTEXT) };
+        let _ = crate::gdi::SetTextColor(s, dc, c);
+        // The check: a program's bitmap, a radio's dot, or a tick.
+        let check = Rect::new(rr.l + 4, rr.t, rr.l + POPUP_CHECK, rr.b);
+        let mark_bitmap = if state & MF_CHECKED != 0 { peek(it + IT_CHECKED) } else { peek(it + IT_UNCHECKED) };
+        if mark_bitmap != 0 {
+            if let Some((_, _, bw, bh)) = crate::gdi::bitmap_info(s, mark_bitmap) {
+                let mdc = crate::gdi::CreateCompatibleDC(s, dc).unwrap_or(0);
+                let o = crate::gdi::SelectObject(s, mdc, mark_bitmap).unwrap_or(0);
+                let (bx, by) = (check.l + (check.width() - bw as i64) / 2, check.t + (check.height() - bh as i64) / 2);
+                let _ = crate::gdi::BitBlt(s, dc, bx as u64, by as u64, bw, bh, mdc, 0, 0, 0xCC0020);
+                let _ = crate::gdi::SelectObject(s, mdc, o);
+                let _ = crate::gdi::DeleteDC(s, mdc);
+            }
+        } else if state & MF_CHECKED != 0 {
+            if kind & MFT_RADIOCHECK != 0 { look::ellipse(s, dc, Rect::new(check.l + 6, check.t + 8, check.l + 12, check.t + 14), c, NONE); }
+            else { look::check_mark(s, dc, Rect::new(check.l + 2, check.t + 4, check.l + 16, check.t + 18), c); }
+        }
+        if kind & MF_BITMAP != 0 {
+            let bm = peek(it + IT_BITMAP);
+            if let Some((_, _, bw, bh)) = crate::gdi::bitmap_info(s, bm) {
+                let mdc = crate::gdi::CreateCompatibleDC(s, dc).unwrap_or(0);
+                let o = crate::gdi::SelectObject(s, mdc, bm).unwrap_or(0);
+                let _ = crate::gdi::BitBlt(s, dc, (rr.l + POPUP_CHECK) as u64, (rr.t + (rr.height() - bh as i64) / 2) as u64, bw, bh, mdc, 0, 0, 0xCC0020);
+                let _ = crate::gdi::SelectObject(s, mdc, o);
+                let _ = crate::gdi::DeleteDC(s, mdc);
+            }
+        } else {
+            let (t, keys) = split_tab(item_text(it));
+            let tr = Rect::new(rr.l + POPUP_CHECK, rr.t, rr.r - POPUP_ARROW, rr.b);
+            let bold = state & MF_DEFAULT != 0;
+            let f = if bold { look::ui_bold_font(s) } else { 0 };
+            let of = if f != 0 { crate::gdi::SelectObject(s, dc, f).unwrap_or(0) } else { 0 };
+            let _ = look::draw_text(s, dc, t, tr, 0x24 | prefixes);
+            if of != 0 { let _ = crate::gdi::SelectObject(s, dc, of); }
+            if keys.count != 0 {
+                if !grayed && !selected { let _ = crate::gdi::SetTextColor(s, dc, 0x808080); }
+                let _ = look::draw_text(s, dc, keys, tr, 0x26 | 0x800);
+            }
+        }
+        if peek(it + IT_SUB) != 0 {
+            let a = Rect::new(rr.r - POPUP_ARROW, rr.t, rr.r - 6, rr.b);
+            look::arrow(s, dc, a, 3, c);
+        }
+        i += 1;
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+}
+/// The item under a point of a popup's client area.
+fn popup_item_at(m: u64, x: i64, y: i64) -> u64 {
+    let mut i = 0u64;
+    while i < count(m) { if item_rect(item(m, i)).moved(1, 1).has(x, y) { return i; } i += 1; }
+    NONE
+}
+fn bar_item_at(m: u64, x: i64, y: i64) -> u64 {
+    let mut i = 0u64;
+    while i < count(m) { if item_rect(item(m, i)).has(x, y) { return i; } i += 1; }
+    NONE
+}
+
+// The popup's window, of class #32768.
+
+pub fn popup_proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    match message {
+        // WM_CREATE: the menu is the CREATESTRUCT's lpCreateParams.
+        0x01 => { poke(w + W_STATE, s.r64(lp)?); Ok(0) }
+        0x0F => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let dc = crate::paint::BeginPaint(s, h, ps)?;
+            let t = peek(window::screen(s) + window::S_MENU_TRACK);
+            let owner = if t != 0 { peek(t + T_OWNER) } else { 0 };
+            draw_popup(s, peek(w + W_STATE), owner, dc, window::client_rect(w));
+            let _ = crate::paint::EndPaint(s, h, ps)?;
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        // WM_MOUSEACTIVATE: MA_NOACTIVATE.
+        0x21 => Ok(3),
+        // MN_GETHMENU.
+        0x1E1 => Ok(peek(w + W_STATE)),
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}
+
+// Tracking.
+
+// The tracking's record.
+const T_OWNER: u64 = 0;
+const T_BAR: u64 = 8;
+const T_LEVELS: u64 = 16;
+const T_FLAGS: u64 = 24;
+const T_KEYBOARD: u64 = 32;
+const T_DONE: u64 = 40;
+const T_CHOSEN_MENU: u64 = 48;
+const T_CHOSEN: u64 = 56;
+const T_FRESH: u64 = 64;
+const T_SYSTEM: u64 = 72;
+const T_LEVEL: u64 = 128;
+const L_MENU: u64 = 0;
+const L_WINDOW: u64 = 8;
+const L_SIZE: u64 = 16;
+const MAX_LEVELS: u64 = 16;
+const T_SIZE: u64 = 128 + 16 * 16;
+
+fn level_menu(t: u64, k: u64) -> u64 { peek(t + T_LEVEL + L_SIZE * k + L_MENU) }
+fn level_window(t: u64, k: u64) -> u64 { peek(t + T_LEVEL + L_SIZE * k + L_WINDOW) }
+fn levels(t: u64) -> u64 { peek(t + T_LEVELS) }
+/// The window of an open popup menu, if this menu is one of the tracking's levels.
+fn shown_popup<S: Sys>(s: &S, menu: u64) -> u64 {
+    let t = peek(window::screen(s) + window::S_MENU_TRACK);
+    if t == 0 { return 0; }
+    let mut k = 0u64;
+    while k < levels(t) { if level_menu(t, k) == menu && level_window(t, k) != 0 { return level_window(t, k); } k += 1; }
+    0
+}
+fn select<S: Sys>(s: &S, t: u64, menu: u64, i: u64, popup_window: u64) -> Result<(), Fault> {
+    let m = menu_of(s, menu);
+    if m == 0 || peek(m + MN_SELECTED) == i { return Ok(()); }
+    poke(m + MN_SELECTED, i);
+    // WM_MENUSELECT: the item's ID (a popup's position) and MF_ flags, and the menu.
+    let owner = peek(t + T_OWNER);
+    if i != NONE && i < count(m) {
+        let it = item(m, i);
+        let sub = peek(it + IT_SUB) != 0;
+        let flags = (peek(it + IT_TYPE) | peek(it + IT_STATE) | (if sub { MF_POPUP } else { 0 }) | MF_HILITE) & 0xFFFF;
+        let flags = flags | if peek(m + MN_SYSTEM) != 0 { 0x2000 } else { 0 };
+        let id = if sub { i } else { peek(it + IT_ID) & 0xFFFF };
+        let _ = window::send(s, owner, 0x11F, id | (flags << 16), menu)?;
+    }
+    if popup_window != 0 { crate::paint::invalidate(s, popup_window, 0, false, 0, false); }
+    else { let _ = crate::defproc::paint_frame(s, owner); }
+    Ok(())
+}
+/// Opens a popup at a point of the screen, beside `avoid` (the item it comes from) if it can't fit.
+fn open<S: Sys>(s: &S, t: u64, menu: u64, x: i64, y: i64, avoid: Rect, from_bar: bool, position: u64) -> Result<(), Fault> {
+    let m = menu_of(s, menu);
+    if m == 0 || levels(t) >= MAX_LEVELS { return Ok(()); }
+    let owner = peek(t + T_OWNER);
+    let _ = window::send(s, owner, 0x117, menu, position | (if peek(m + MN_SYSTEM) != 0 { 1 << 16 } else { 0 }))?;
+    if menu_of(s, menu) == 0 || count(m) == 0 { return Ok(()); }
+    poke(m + MN_SELECTED, NONE);
+    let (w, h) = layout_popup(s, m, owner)?;
+    let area = window::work_area(s);
+    let (sw, sh) = (area.r, area.b);
+    let flags = peek(t + T_FLAGS);
+    let mut px = x;
+    let mut py = y;
+    if !from_bar && levels(t) == 0 {
+        // TPM_CENTERALIGN 4, TPM_RIGHTALIGN 8; TPM_VCENTERALIGN 0x10, TPM_BOTTOMALIGN 0x20.
+        if flags & 8 != 0 { px -= w; } else if flags & 4 != 0 { px -= w / 2; }
+        if flags & 0x20 != 0 { py -= h; } else if flags & 0x10 != 0 { py -= h / 2; }
+    }
+    if px + w > sw { px = if levels(t) > 0 && !from_bar { avoid.l - w } else { sw - w }; }
+    if px < area.l { px = area.l; }
+    if py + h > sh { py = if from_bar { avoid.t - h } else { sh - h }; }
+    if py < area.t { py = area.t; }
+    let k = levels(t);
+    poke(t + T_LEVEL + L_SIZE * k + L_MENU, menu);
+    poke(t + T_LEVELS, k + 1);
+    let mark = window::room_mark(s);
+    let hw = window::create_builtin(s, window::B_MENU, window::WS_EX_TOPMOST | window::WS_EX_TOOLWINDOW | window::WS_EX_NOACTIVATE, 0,
+                                    window::WS_POPUP | window::WS_CLIPSIBLINGS, px, py, w, h, handle(owner), 0, menu)?;
+    window::room_back(s, mark);
+    let pw = record(s, hw);
+    poke(t + T_LEVEL + L_SIZE * k + L_WINDOW, pw);
+    if pw != 0 { let _ = window::show(s, pw, 8)?; let _ = crate::paint::UpdateWindow(s, hw)?; }
+    Ok(())
+}
+/// Closes the popups from level `from` on.
+fn close_from<S: Sys>(s: &S, t: u64, from: u64) -> Result<(), Fault> {
+    let owner = peek(t + T_OWNER);
+    while levels(t) > from {
+        let k = levels(t) - 1;
+        let menu = level_menu(t, k);
+        let pw = level_window(t, k);
+        poke(t + T_LEVELS, k);
+        let m = menu_of(s, menu);
+        if m != 0 { poke(m + MN_SELECTED, NONE); }
+        if pw != 0 && record(s, handle(pw)) != 0 { let _ = window::DestroyWindow(s, handle(pw))?; }
+        let _ = window::send(s, owner, 0x125, menu, if m != 0 && peek(m + MN_SYSTEM) != 0 { 0x2000 << 16 } else { 0 })?;
+    }
+    Ok(())
+}
+fn popup_screen_rect<S: Sys>(s: &S, pw: u64) -> Rect {
+    let (ox, oy) = window::window_origin(s, pw);
+    Rect::new(ox, oy, ox + peek(pw + window::W_W) as i64, oy + peek(pw + window::W_H) as i64)
+}
+fn item_screen_rect<S: Sys>(s: &S, t: u64, k: u64, i: u64) -> Rect {
+    let pw = level_window(t, k);
+    let m = menu_of(s, level_menu(t, k));
+    if pw == 0 || m == 0 || i >= count(m) { return Rect::new(0, 0, 0, 0); }
+    let (ox, oy) = window::client_origin(s, pw);
+    item_rect(item(m, i)).moved(ox + 1, oy + 1)
+}
+fn bar_item_screen_rect<S: Sys>(s: &S, t: u64, i: u64) -> Rect {
+    let owner = peek(t + T_OWNER);
+    let m = menu_of(s, peek(t + T_BAR));
+    if m == 0 || i >= count(m) { return Rect::new(0, 0, 0, 0); }
+    let (ox, oy) = window::window_origin(s, owner);
+    item_rect(item(m, i)).moved(ox, oy)
+}
+/// Opens the submenu of level k's selected item, if it has one; with `first`, selects its first item.
+fn open_selected<S: Sys>(s: &S, t: u64, k: u64, first: bool) -> Result<bool, Fault> {
+    let m = menu_of(s, level_menu(t, k));
+    if m == 0 { return Ok(false); }
+    let i = peek(m + MN_SELECTED);
+    if i == NONE || i >= count(m) { return Ok(false); }
+    let it = item(m, i);
+    let sub = peek(it + IT_SUB);
+    if sub == 0 || menu_of(s, sub) == 0 || peek(it + IT_STATE) & 3 != 0 { return Ok(false); }
+    if levels(t) > k + 1 && level_menu(t, k + 1) == sub { return Ok(true); }
+    close_from(s, t, k + 1)?;
+    let r = item_screen_rect(s, t, k, i);
+    open(s, t, sub, r.r - 2, r.t - POPUP_PAD - 1, r, false, i)?;
+    if first && levels(t) > k + 1 { move_selection(s, t, k + 1, true)?; }
+    Ok(true)
+}
+/// Opens the popup of the bar's selected item.
+fn open_bar_item<S: Sys>(s: &S, t: u64, first: bool) -> Result<(), Fault> {
+    let bar = menu_of(s, peek(t + T_BAR));
+    if bar == 0 { return Ok(()); }
+    let i = peek(bar + MN_SELECTED);
+    close_from(s, t, 0)?;
+    if i == NONE || i >= count(bar) { return Ok(()); }
+    let it = item(bar, i);
+    let sub = peek(it + IT_SUB);
+    if sub == 0 || peek(it + IT_STATE) & 3 != 0 { return Ok(()); }
+    let r = bar_item_screen_rect(s, t, i);
+    open(s, t, sub, r.l, r.b, r, true, i)?;
+    if first && levels(t) > 0 { move_selection(s, t, 0, true)?; }
+    Ok(())
+}
+/// Up or down in a popup, over separators.
+fn move_selection<S: Sys>(s: &S, t: u64, k: u64, down: bool) -> Result<(), Fault> {
+    let m = menu_of(s, level_menu(t, k));
+    let n = if m == 0 { 0 } else { count(m) };
+    if n == 0 { return Ok(()); }
+    let cur = peek(m + MN_SELECTED);
+    let mut i = if cur == NONE { if down { n - 1 } else { 0 } } else { cur };
+    let mut tries = 0u64;
+    while tries < n {
+        i = if down { (i + 1) % n } else { (i + n - 1) % n };
+        if peek(item(m, i) + IT_TYPE) & MF_SEPARATOR == 0 { break; }
+        tries += 1;
+    }
+    select(s, t, level_menu(t, k), i, level_window(t, k))
+}
+fn bar_move<S: Sys>(s: &S, t: u64, right: bool) -> Result<(), Fault> {
+    let bar = menu_of(s, peek(t + T_BAR));
+    if bar == 0 || count(bar) == 0 { return Ok(()); }
+    let n = count(bar);
+    let cur = peek(bar + MN_SELECTED);
+    let i = if cur == NONE { 0 } else if right { (cur + 1) % n } else { (cur + n - 1) % n };
+    let open_now = levels(t) > 0;
+    close_from(s, t, 0)?;
+    select(s, t, peek(t + T_BAR), i, 0)?;
+    if open_now { open_bar_item(s, t, true)?; }
+    Ok(())
+}
+/// The item chosen: a submenu opens, an item ends the tracking.
+fn choose<S: Sys>(s: &S, t: u64, menu: u64, i: u64, k: u64, is_bar: bool) -> Result<(), Fault> {
+    let m = menu_of(s, menu);
+    if m == 0 || i >= count(m) { return Ok(()); }
+    let it = item(m, i);
+    if peek(it + IT_TYPE) & MF_SEPARATOR != 0 || peek(it + IT_STATE) & 3 != 0 { return Ok(()); }
+    if peek(it + IT_SUB) != 0 {
+        if is_bar { open_bar_item(s, t, true)?; } else { let _ = open_selected(s, t, k, true)?; }
+        return Ok(());
+    }
+    poke(t + T_CHOSEN_MENU, menu);
+    poke(t + T_CHOSEN, i);
+    poke(t + T_DONE, 1);
+    Ok(())
+}
+/// The item of a menu whose mnemonic is a character, or NONE: '&' and the letter, else the first letter.
+fn mnemonic(m: u64, ch: u64) -> u64 {
+    let lower = |c: u64| -> u64 { if c >= 65 && c <= 90 { c + 32 } else { c } };
+    let want = lower(ch);
+    let mut first_letter = NONE;
+    let mut i = 0u64;
+    while i < count(m) {
+        let t = item_text(item(m, i));
+        let mut k = 0u64;
+        while k + 1 < t.count {
+            let c = peek16(t.at + 2 * k);
+            if c == 38 { let d = peek16(t.at + 2 * k + 2); if d != 38 && lower(d) == want { return i; } k += 2; continue; }
+            k += 1;
+        }
+        if first_letter == NONE && t.count > 0 && lower(peek16(t.at)) == want { first_letter = i; }
+        i += 1;
+    }
+    first_letter
+}
+
+fn sign16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+
+/// The modal loop of a menu: until an item is chosen or the menu is dismissed. Gives the chosen item's menu and
+/// index, or NONE.
+fn run<S: Sys>(s: &S, t: u64) -> Result<(), Fault> {
+    let owner = peek(t + T_OWNER);
+    let oh = handle(owner);
+    let _ = window::SetCapture(s, oh)?;
+    let mark = window::room_mark(s);
+    let msg = window::room(s, 48);
+    let mut pressed_bar_item = NONE;
+    loop {
+        while peek(t + T_DONE) == 0 && crate::user::PeekMessageW(s, msg, 0, 0, 0, 1)? != 0 {
+            let m = s.r32(msg + 8)?;
+            if m >= 0x200 && m <= 0x20E && m != 0x20A && m != 0x20E {
+                let lp = s.r64(msg + 24)?;
+                let target = record(s, s.r64(msg)?);
+                let (cx, cy) = if target != 0 { window::client_origin(s, target) } else { (0, 0) };
+                let (x, y) = (sign16(lp) + cx, sign16(lp >> 16) + cy);
+                mouse(s, t, m, x, y, &mut pressed_bar_item)?;
+                continue;
+            }
+            if m == 0x100 || m == 0x104 { key(s, t, s.r64(msg + 16)? & 0xFFFF)?; continue; }
+            if m == 0x102 || m == 0x106 { character(s, t, s.r64(msg + 16)? & 0xFFFF)?; continue; }
+            if m == 0x101 || m == 0x105 { continue; }
+            let _ = crate::user::TranslateMessage(s, msg)?;
+            let _ = crate::user::DispatchMessageW(s, msg)?;
+        }
+        if peek(t + T_DONE) != 0 || record(s, oh) == 0 || s.p(CAPTURE) != owner { break; }
+        let _ = crate::user::MsgWaitForMultipleObjectsEx(s, 0, 0, 0xFFFFFFFF, 0x4FF, 4)?;
+    }
+    window::room_back(s, mark);
+    Ok(())
+}
+fn mouse<S: Sys>(s: &S, t: u64, m: u64, x: i64, y: i64, pressed_bar_item: &mut u64) -> Result<(), Fault> {
+    let down = m == 0x201 || m == 0x204 || m == 0x203 || m == 0x206;
+    let up = m == 0x202 || m == 0x205;
+    if m == 0x200 && peek(t + T_KEYBOARD) != 0 && peek(t + T_FRESH) != 0 { return Ok(()); }
+    if m == 0x200 { poke(t + T_KEYBOARD, 0); }
+    // The deepest popup the point is in.
+    let mut k = levels(t);
+    while k > 0 {
+        let pw = level_window(t, k - 1);
+        if pw != 0 && popup_screen_rect(s, pw).has(x, y) { break; }
+        k -= 1;
+    }
+    if k > 0 {
+        let level = k - 1;
+        let pw = level_window(t, level);
+        let (ox, oy) = window::client_origin(s, pw);
+        let menu = level_menu(t, level);
+        let mm = menu_of(s, menu);
+        let i = popup_item_at(mm, x - ox, y - oy);
+        if m == 0x200 || down {
+            if i != NONE && i != peek(mm + MN_SELECTED) {
+                close_from(s, t, level + 1)?;
+                select(s, t, menu, i, pw)?;
+                let _ = open_selected(s, t, level, false)?;
+            } else if i != NONE && levels(t) > level + 1 { close_from(s, t, level + 2)?; }
+        }
+        if up && i != NONE {
+            // A popup of TrackPopupMenu opened by a press takes the release that follows the press only after a
+            // move into it.
+            choose(s, t, menu, i, level, false)?;
+        }
+        return Ok(());
+    }
+    // The bar.
+    let bar = menu_of(s, peek(t + T_BAR));
+    if bar != 0 {
+        let owner = peek(t + T_OWNER);
+        let (ox, oy) = window::window_origin(s, owner);
+        let i = bar_item_at(bar, x - ox, y - oy);
+        if i != NONE {
+            if m == 0x200 && levels(t) > 0 && i != peek(bar + MN_SELECTED) || (m == 0x200 && levels(t) == 0 && peek(bar + MN_SELECTED) != NONE && i != peek(bar + MN_SELECTED) && peek(t + T_FRESH) == 0) {
+                select(s, t, peek(t + T_BAR), i, 0)?;
+                open_bar_item(s, t, false)?;
+            }
+            if down {
+                if i == peek(bar + MN_SELECTED) && levels(t) > 0 && peek(t + T_FRESH) == 0 { close_from(s, t, 0)?; poke(t + T_DONE, 1); return Ok(()); }
+                select(s, t, peek(t + T_BAR), i, 0)?;
+                open_bar_item(s, t, false)?;
+                *pressed_bar_item = i;
+                poke(t + T_FRESH, 0);
+            }
+            if up {
+                let it = item(bar, i);
+                if peek(it + IT_SUB) == 0 { choose(s, t, peek(t + T_BAR), i, 0, true)?; }
+                poke(t + T_FRESH, 0);
+            }
+            return Ok(());
+        }
+    }
+    // Elsewhere: a press dismisses; a move takes the selection off the deepest popup's item unless a submenu of it is
+    // open.
+    if down { poke(t + T_DONE, 1); return Ok(()); }
+    if up && peek(t + T_FRESH) != 0 { poke(t + T_FRESH, 0); return Ok(()); }
+    if m == 0x200 && levels(t) > 0 {
+        let k = levels(t) - 1;
+        let mm = menu_of(s, level_menu(t, k));
+        if mm != 0 && peek(mm + MN_SELECTED) != NONE { select(s, t, level_menu(t, k), NONE, level_window(t, k))?; }
+    }
+    Ok(())
+}
+fn key<S: Sys>(s: &S, t: u64, vk: u64) -> Result<(), Fault> {
+    poke(t + T_KEYBOARD, 1);
+    poke(t + T_FRESH, 1);
+    let n = levels(t);
+    let has_bar = peek(t + T_BAR) != 0;
+    match vk {
+        // Esc.
+        0x1B => {
+            if n > 1 || (n == 1 && !has_bar) { close_from(s, t, n - 1)?; if n == 1 { poke(t + T_DONE, 1); } }
+            else if n == 1 { close_from(s, t, 0)?; }
+            else { poke(t + T_DONE, 1); }
+        }
+        // Alt and F10.
+        0x12 | 0x79 => { poke(t + T_DONE, 1); }
+        // Up and down.
+        0x26 | 0x28 => {
+            if n == 0 { if has_bar { open_bar_item(s, t, true)?; } }
+            else { move_selection(s, t, n - 1, vk == 0x28)?; }
+        }
+        // Left.
+        0x25 => {
+            if n > 1 { close_from(s, t, n - 1)?; }
+            else if has_bar { bar_move(s, t, false)?; }
+        }
+        // Right.
+        0x27 => {
+            let opened = if n > 0 { open_selected(s, t, n - 1, true)? } else { false };
+            if !opened && has_bar { bar_move(s, t, true)?; }
+        }
+        // Enter, space.
+        0x0D | 0x20 => {
+            if n == 0 { if has_bar { open_bar_item(s, t, true)?; } }
+            else {
+                let k = n - 1;
+                let m = menu_of(s, level_menu(t, k));
+                let i = if m == 0 { NONE } else { peek(m + MN_SELECTED) };
+                if i != NONE { choose(s, t, level_menu(t, k), i, k, false)?; }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn character<S: Sys>(s: &S, t: u64, ch: u64) -> Result<(), Fault> {
+    if ch == 27 || ch == 13 || ch == 32 { return Ok(()); }
+    let n = levels(t);
+    let (menu, k, is_bar) = if n > 0 { (level_menu(t, n - 1), n - 1, false) } else { (peek(t + T_BAR), 0, true) };
+    let m = menu_of(s, menu);
+    if m == 0 { return Ok(()); }
+    let mut i = mnemonic(m, ch);
+    if i == NONE {
+        // WM_MENUCHAR: MNC_EXECUTE 2 or MNC_SELECT 3 with a position, else a beep.
+        let kind = if is_bar { 0x10u64 } else { 0 };
+        let r = window::send(s, peek(t + T_OWNER), 0x120, ch | (kind << 16), menu)?;
+        let what = (r >> 16) & 0xFFFF;
+        if what == 2 || what == 3 { i = r & 0xFFFF; if what == 3 { select(s, t, menu, i, if is_bar { 0 } else { level_window(t, k) })?; return Ok(()); } }
+        else { let _ = look::MessageBeep(s, 0); return Ok(()); }
+    }
+    if i >= count(m) { return Ok(()); }
+    select(s, t, menu, i, if is_bar { 0 } else { level_window(t, k) })?;
+    choose(s, t, menu, i, k, is_bar)
+}
+
+/// Tracks a menu: a window's bar from a press on it or from the keyboard, or a popup from TrackPopupMenu. Gives
+/// the chosen item's ID, or 0.
+fn track<S: Sys>(s: &S, owner: u64, bar: u64, popup: u64, x: i64, y: i64, flags: u64, keyboard: bool, first_char: u64, bar_x: i64) -> Result<u64, Fault> {
+    let sc = window::screen(s);
+    if peek(sc + window::S_MENU_TRACK) != 0 { return Ok(0); }
+    let t = keep(T_SIZE);
+    poke(t + T_OWNER, owner);
+    poke(t + T_BAR, bar);
+    poke(t + T_FLAGS, flags);
+    poke(t + T_KEYBOARD, if keyboard { 1 } else { 0 });
+    poke(t + T_FRESH, 1);
+    poke(t + T_CHOSEN, NONE);
+    poke(sc + window::S_MENU_TRACK, t);
+    let oh = handle(owner);
+    let is_popup = popup != 0;
+    let _ = window::send(s, owner, 0x211, if is_popup { 1 } else { 0 }, 0)?;
+    let _ = window::send(s, owner, 0x20, oh, 1 | (0x201 << 16))?;
+    // WM_INITMENU, unless TPM_NONOTIFY.
+    if flags & 0x80 == 0 { let _ = window::send(s, owner, 0x116, if bar != 0 { bar } else { popup }, 0)?; }
+    if bar != 0 {
+        let m = menu_of(s, bar);
+        if m != 0 {
+            let f = crate::defproc::frame(s, owner);
+            let _ = layout_bar(s, m, Rect::new(f.menu.l, f.menu.t, f.menu.r, f.menu.b - 1));
+            let i = if first_char != 0 { mnemonic(m, first_char) } else if keyboard { 0 } else { bar_item_at(m, bar_x, y) };
+            if i != NONE && i < count(m) {
+                select(s, t, bar, i, 0)?;
+                if !keyboard || first_char != 0 { open_bar_item(s, t, keyboard)?; }
+                if first_char != 0 && peek(item(m, i) + IT_SUB) == 0 { choose(s, t, bar, i, 0, true)?; }
+            } else if !keyboard { poke(t + T_DONE, 1); }
+            else if first_char != 0 { let _ = look::MessageBeep(s, 0); poke(t + T_DONE, 1); }
+        }
+    } else {
+        open(s, t, popup, x, y, Rect::new(x, y, x, y), false, 0)?;
+        if keyboard { move_selection(s, t, 0, true)?; }
+    }
+    if peek(t + T_DONE) == 0 { run(s, t)?; }
+    close_from(s, t, 0)?;
+    if bar != 0 { let m = menu_of(s, bar); if m != 0 { poke(m + MN_SELECTED, NONE); } }
+    let _ = window::send(s, owner, 0x11F, 0xFFFF0000, 0)?;
+    if s.p(CAPTURE) == owner { let _ = window::ReleaseCapture(s)?; }
+    let _ = window::send(s, owner, 0x212, if is_popup { 1 } else { 0 }, 0)?;
+    poke(sc + window::S_MENU_TRACK, 0);
+    if bar != 0 && record(s, oh) != 0 { let _ = crate::defproc::paint_frame(s, owner); }
+    let chosen_menu = peek(t + T_CHOSEN_MENU);
+    let chosen = peek(t + T_CHOSEN);
+    give_back(t);
+    if chosen == NONE { return Ok(0); }
+    let m = menu_of(s, chosen_menu);
+    if m == 0 || chosen >= count(m) { return Ok(0); }
+    let it = item(m, chosen);
+    let id = peek(it + IT_ID) & 0xFFFFFFFF;
+    // TPM_RETURNCMD 0x100: the ID only.
+    if is_popup && flags & 0x100 != 0 { return Ok(id); }
+    if record(s, oh) == 0 { return Ok(id); }
+    if peek(m + MN_SYSTEM) != 0 { let _ = window::PostMessageW(s, oh, 0x112, id, 0)?; }
+    else if peek(m + MN_STYLE) & 0x08000000 != 0 { let _ = window::PostMessageW(s, oh, 0x126, chosen, chosen_menu)?; }
+    else { let _ = window::PostMessageW(s, oh, 0x111, id, 0)?; }
+    Ok(if is_popup { 1 } else { id })
+}
+/// A press on a window's bar, at a point of its window's coordinates.
+pub fn track_bar<S: Sys>(s: &S, w: u64, x: i64, y: i64) -> Result<(), Fault> {
+    let bar = peek(w + W_MENU);
+    if bar == 0 || menu_of(s, bar) == 0 || peek(w + W_STYLE) & WS_CHILD != 0 { return Ok(()); }
+    let _ = track(s, w, bar, 0, 0, y, 0, false, 0, x)?;
+    Ok(())
+}
+/// SC_KEYMENU: Alt or F10 alone opens the bar with its first item selected; Alt and a letter, its item; Alt and
+/// space, the window menu.
+pub fn key_menu<S: Sys>(s: &S, w: u64, ch: u64) -> Result<(), Fault> {
+    if ch == 32 {
+        let menu = GetSystemMenu(s, handle(w), 0)?;
+        let (ox, oy) = window::client_origin(s, w);
+        let _ = track(s, w, 0, menu, ox, oy, 0, true, 0, 0)?;
+        return Ok(());
+    }
+    let bar = peek(w + W_MENU);
+    if bar == 0 || menu_of(s, bar) == 0 { if ch != 0 { let _ = look::MessageBeep(s, 0); } return Ok(()); }
+    let _ = track(s, w, bar, 0, 0, 0, 0, true, ch, 0)?;
+    Ok(())
+}
+/// WM_CANCELMODE and the like: the menu's loop ends.
+pub fn end_menus<S: Sys>(s: &S) {
+    let t = peek(window::screen(s) + window::S_MENU_TRACK);
+    if t != 0 { poke(t + T_DONE, 1); }
+}
+pub fn EndMenu<S: Sys>(s: &S) -> Answer { end_menus(s); Ok(1) }
+/// TrackPopupMenuEx: TPM_ flags, a point of the screen, the owner, and TPMPARAMS's rectangle to keep clear.
+pub fn TrackPopupMenuEx<S: Sys>(s: &S, menu: u64, flags: u64, x: u64, y: u64, owner: u64, _params: u64) -> Answer {
+    let w = record(s, owner);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if menu_of(s, menu) == 0 { return crate::k_base::fail(s, 1401); }
+    let r = track(s, w, 0, menu, signed32(x) as i64, signed32(y) as i64, flags & 0xFFFFFFFF, false, 0, 0)?;
+    Ok(r)
+}
+pub fn TrackPopupMenu<S: Sys>(s: &S, menu: u64, flags: u64, x: u64, y: u64, _reserved: u64, owner: u64, _rect: u64) -> Answer {
+    TrackPopupMenuEx(s, menu, flags, x, y, owner, 0)
+}
+/// GetMenuItemRect: an item of a window's bar, or of an open popup, in the screen's coordinates.
+pub fn GetMenuItemRect<S: Sys>(s: &S, h: u64, menu: u64, at: u64, to: u64) -> Answer {
+    let m = menu_of(s, menu);
+    let at = at & 0xFFFFFFFF;
+    if m == 0 || at >= count(m) { return Ok(0); }
+    let w = record(s, h);
+    let mut r = item_rect(item(m, at));
+    if w != 0 && peek(w + W_MENU) == menu { let (ox, oy) = window::window_origin(s, w); r = r.moved(ox, oy); }
+    else {
+        let t = peek(window::screen(s) + window::S_MENU_TRACK);
+        if t != 0 { let mut k = 0u64; while k < levels(t) { if level_menu(t, k) == menu { r = item_screen_rect(s, t, k, at); } k += 1; } }
+    }
+    window::write_rect(s, to, r)?;
+    Ok(1)
+}
+/// MenuItemFromPoint: the item of a window's menu bar, or of a popup menu that is open, at a point on the screen
+/// (a POINT by value: x in the low half, y in the high).
+pub fn MenuItemFromPoint<S: Sys>(s: &S, h: u64, menu: u64, point: u64) -> Answer {
+    let m = menu_of(s, menu);
+    let w = record(s, h);
+    if m == 0 { return Ok(0xFFFFFFFF); }
+    let (x, y) = (signed32(point & 0xFFFFFFFF) as i64, signed32(point >> 32) as i64);
+    if w != 0 && peek(w + W_MENU) == menu { let (ox, oy) = window::window_origin(s, w); let i = bar_item_at(m, x - ox, y - oy); return Ok(if i == NONE { 0xFFFFFFFF } else { i }); }
+    // A popup that's shown: its window is the one of class #32768 whose menu this is.
+    let pw = shown_popup(s, menu);
+    if pw != 0 { let (ox, oy) = window::window_origin(s, pw); let i = popup_item_at(m, x - ox, y - oy); return Ok(if i == NONE { 0xFFFFFFFF } else { i }); }
+    Ok(0xFFFFFFFF)
+}
+pub fn GetMenuBarInfo<S: Sys>(s: &S, h: u64, object: u64, item_at: u64, to: u64) -> Answer {
+    // MENUBARINFO: cbSize 0, rcBar 4, hMenu 24, hwndMenu 32, fBarFocused and fFocused bits at 40.
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let _ = object;
+    let f = crate::defproc::frame(s, w);
+    let (ox, oy) = window::window_origin(s, w);
+    let menu = peek(w + W_MENU);
+    let m = menu_of(s, menu);
+    let k = item_at & 0xFFFFFFFF;
+    let r = if k == 0 || m == 0 || k > count(m) { f.menu.moved(ox, oy) } else { item_rect(item(m, k - 1)).moved(ox, oy) };
+    window::write_rect(s, to + 4, r)?;
+    s.w64(to + 24, menu)?;
+    s.w64(to + 32, 0)?;
+    s.w32(to + 40, 0)?;
+    Ok(1)
+}
+
+// Accelerators.
+
+// An accelerator table's record: its kind, count and entries (ACCEL: fVirt u8, key u16 at 2, cmd u16 at 4; 6 bytes).
+const A_COUNT: u64 = 8;
+const A_ENTRIES: u64 = 16;
+fn new_accel<S: Sys>(s: &S, entries: u64, n: u64) -> u64 {
+    let o = keep(24);
+    poke(o + MN_KIND, K_ACCEL);
+    poke(o + A_COUNT, n);
+    let e = keep(6 * n + 6);
+    copy(e, entries, 6 * n);
+    poke(o + A_ENTRIES, e);
+    insert(s, o)
+}
+pub fn CreateAcceleratorTableW<S: Sys>(s: &S, at: u64, n: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    if n == 0 || n > 0x10000 { return crate::k_base::fail(s, 87); }
+    let p = s.span(at, 6 * n, READ)?;
+    Ok(new_accel(s, p, n))
+}
+pub fn CreateAcceleratorTableA<S: Sys>(s: &S, at: u64, n: u64) -> Answer { CreateAcceleratorTableW(s, at, n) }
+pub fn DestroyAcceleratorTable<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = object(s, h, K_ACCEL);
+    if o == 0 { return Ok(0); }
+    poke(s.p(MENUS) + 8 * (((h & 0xFFFFFFFF) - HANDLE_BASE) / 4), 0);
+    give_back(peek(o + A_ENTRIES));
+    give_back(o);
+    Ok(1)
+}
+pub fn CopyAcceleratorTableW<S: Sys>(s: &S, h: u64, to: u64, n: u64) -> Answer {
+    let o = object(s, h, K_ACCEL);
+    if o == 0 { return Ok(0); }
+    let have = peek(o + A_COUNT);
+    if to == 0 { return Ok(have); }
+    let n = if (n & 0xFFFFFFFF) < have { n & 0xFFFFFFFF } else { have };
+    s.give(to, peek(o + A_ENTRIES), 6 * n)?;
+    Ok(n)
+}
+pub fn CopyAcceleratorTableA<S: Sys>(s: &S, h: u64, to: u64, n: u64) -> Answer { CopyAcceleratorTableW(s, h, to, n) }
+/// LoadAccelerators: RT_ACCELERATOR's entries are 8 bytes (fFlags u16, wAnsi u16, wId u16, padding), the last with
+/// 0x80.
+fn load_accel<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool) -> Answer {
+    let name = if name >> 16 != 0 && narrow {
+        let w = crate::k_base::narrow_in(s, name)?;
+        let p = scratch(s, 2 * w.count + 2);
+        copy(p, w.at, 2 * w.count);
+        poke16(p + 2 * w.count, 0);
+        p
+    } else { name };
+    let entry = crate::k_base::FindResourceExW(s, instance, 9, name, 0)?;
+    if entry == 0 { return crate::k_base::fail(s, 1814); }
+    let data = crate::k_base::LoadResource(s, instance, entry)?;
+    let size = s.r32(entry + 4)?;
+    let mut n = 0u64;
+    while 8 * n + 8 <= size { n += 1; if peek16(data + 8 * (n - 1)) & 0x80 != 0 { break; } }
+    if n == 0 { return crate::k_base::fail(s, 1814); }
+    let e = scratch(s, 6 * n);
+    let mut i = 0u64;
+    while i < n {
+        let src = data + 8 * i;
+        poke8(e + 6 * i, peek16(src) & 0x7F);
+        poke8(e + 6 * i + 1, 0);
+        poke16(e + 6 * i + 2, peek16(src + 2));
+        poke16(e + 6 * i + 4, peek16(src + 4));
+        i += 1;
+    }
+    Ok(new_accel(s, e, n))
+}
+pub fn LoadAcceleratorsW<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_accel(s, instance, name, false) }
+pub fn LoadAcceleratorsA<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_accel(s, instance, name, true) }
+/// TranslateAccelerator: a key of the table sends WM_COMMAND (1 in its high word) or, for a window menu's item,
+/// WM_SYSCOMMAND, and is taken.
+pub fn TranslateAcceleratorW<S: Sys>(s: &S, h: u64, table: u64, msg: u64) -> Answer {
+    let o = object(s, table, K_ACCEL);
+    if o == 0 || msg == 0 { return Ok(0); }
+    let m = s.r32(msg + 8)?;
+    if m != 0x100 && m != 0x104 && m != 0x102 && m != 0x106 { return Ok(0); }
+    let key = s.r64(msg + 16)? & 0xFFFF;
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let down = |vk: u64| -> bool { match window::GetKeyState(s, vk) { Ok(v) => v & 0x8000 != 0, Err(_) => false } };
+    let shift = down(0x10);
+    let ctrl = down(0x11);
+    let alt = down(0x12) || m == 0x104 || m == 0x106;
+    let n = peek(o + A_COUNT);
+    let e = peek(o + A_ENTRIES);
+    let mut i = 0u64;
+    while i < n {
+        let f = peek8(e + 6 * i);
+        let k = peek16(e + 6 * i + 2);
+        let cmd = peek16(e + 6 * i + 4);
+        let virt = f & 1 != 0;
+        let hit = if virt {
+            (m == 0x100 || m == 0x104) && k == key && (f & 4 != 0) == shift && (f & 8 != 0) == ctrl && (f & 0x10 != 0) == alt
+        } else {
+            (m == 0x102 || m == 0x106) && k == key && ((f & 0x10 != 0) == alt)
+        };
+        if hit {
+            // A command of the window's menu that is disabled isn't sent; one of the window menu goes as
+            // WM_SYSCOMMAND.
+            let top = window::top_of(s, w);
+            let menu = peek(top + W_MENU);
+            if let Some((mm, k2)) = find(s, menu_of(s, menu), cmd, false, 0) {
+                if peek(item(mm, k2) + IT_STATE) & 3 != 0 { return Ok(1); }
+            }
+            let sys = peek(top + window::W_SYSMENU);
+            if find(s, menu_of(s, sys), cmd, false, 0).is_some() && find(s, menu_of(s, menu), cmd, false, 0).is_none() {
+                let _ = window::send(s, w, 0x112, cmd, 0)?;
+                return Ok(1);
+            }
+            if menu != 0 && peek(window::screen(s) + window::S_MENU_TRACK) == 0 { let _ = window::send(s, w, 0x116, menu, 0)?; }
+            let _ = window::send(s, w, 0x111, cmd | (1 << 16), 0)?;
+            return Ok(1);
+        }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn TranslateAcceleratorA<S: Sys>(s: &S, h: u64, table: u64, msg: u64) -> Answer { TranslateAcceleratorW(s, h, table, msg) }

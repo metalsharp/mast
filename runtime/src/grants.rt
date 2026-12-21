@@ -1,0 +1,177 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Folders that the user grants a program: those of a file chosen in a file panel, each a drive letter of its own
+//! from F: to Y:, as the specification's policy has it. A program sees its container as C:, its own folder as D:
+//! and the folder it was started in as E:; any other folder of the Mac it sees only once the user picks something
+//! in it. The container keeps its grants in `.mast.grants`, a line each: the letter, a tab, the folder's path, so
+//! that the program and the programs it starts have them the next time too.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::*;
+use crate::text;
+
+const FIRST: u64 = 70; // F
+const LAST: u64 = 89; // Y
+/// The table: a descriptor for each letter from A, then the path of each, UTF-8 with a zero after it.
+const PATHS: u64 = 8 * 26;
+const FILE: &[u8] = b".mast.grants";
+
+fn table<S: Sys>(s: &S) -> u64 {
+    let t = s.p(GRANTS);
+    if t != 0 { return t; }
+    let t = keep(16 * 26);
+    fill(t, 0, 16 * 26);
+    s.set_p(GRANTS, t);
+    load(s, t);
+    t
+}
+fn load<S: Sys>(s: &S, t: u64) {
+    let mut b = Buffer::new(s);
+    b.text(FILE);
+    let file = match s.open(s.p(ROOT_OVERLAY), b.ended(), O_READ) { Ok(f) => f, Err(_) => return };
+    let room = 16384u64;
+    let at = scratch(s, room + 1);
+    let n = match s.read(file, at, room, Some(0)) { Ok(n) => n, Err(_) => 0 };
+    s.close(file);
+    poke8(at + n, 0);
+    let mut i = 0u64;
+    while i < n {
+        let mut end = i;
+        while end < n && peek8(at + end) != 10 { end += 1; }
+        if end > i + 2 && peek8(at + i + 1) == 9 {
+            let letter = text::upper(peek8(at + i));
+            if letter >= FIRST && letter <= LAST {
+                let p = keep(end - i - 2 + 1);
+                copy(p, at + i + 2, end - i - 2);
+                poke8(p + end - i - 2, 0);
+                match s.open_granted(p, O_FOLDER) {
+                    Ok(fd) => { poke(t + 8 * (letter - 65), fd); poke(t + PATHS + 8 * (letter - 65), p); }
+                    Err(_) => give_back(p),
+                }
+            }
+        }
+        i = end + 1;
+    }
+}
+
+/// The folder of the Mac's that a granted letter is, as a descriptor; 0 for a letter without a grant.
+pub fn root<S: Sys>(s: &S, drive: u64) -> u64 {
+    if drive < FIRST || drive > LAST { return 0; }
+    peek(table(s) + 8 * (drive - 65))
+}
+/// The letters there are grants for, a bit each from A at bit 0, as GetLogicalDrives gives them.
+pub fn drives<S: Sys>(s: &S) -> u64 {
+    let t = table(s);
+    let mut bits = 0u64;
+    let mut d = FIRST;
+    while d <= LAST { if peek(t + 8 * (d - 65)) != 0 { bits |= 1 << (d - 65); } d += 1; }
+    bits
+}
+
+/// Grants a folder, by its full path: the letter that it has or now gets, or None when the letters are all
+/// taken or it can't be opened.
+pub fn grant<S: Sys>(s: &S, folder: u64) -> Option<u64> {
+    let t = table(s);
+    let n = length(folder);
+    let mut free = 0u64;
+    let mut d = FIRST;
+    while d <= LAST {
+        let p = peek(t + PATHS + 8 * (d - 65));
+        if p != 0 && length(p) == n && same_bytes(p, folder, n) { return Some(d); }
+        if p == 0 && free == 0 { free = d; }
+        d += 1;
+    }
+    if free == 0 { return None; }
+    let fd = match s.open_granted(folder, O_FOLDER) { Ok(fd) => fd, Err(_) => return None };
+    let p = keep(n + 1);
+    copy(p, folder, n + 1);
+    poke(t + 8 * (free - 65), fd);
+    poke(t + PATHS + 8 * (free - 65), p);
+    // Remembered for the container, after those there are.
+    let mut name = Buffer::new(s);
+    name.text(FILE);
+    match s.open(s.p(ROOT_OVERLAY), name.ended(), O_WRITE | O_APPEND | O_CREATE) {
+        Ok(file) => {
+            let mut line = Buffer::new(s);
+            line.byte(free);
+            line.byte(9);
+            line.bytes(folder, n);
+            line.byte(10);
+            let _ = s.write(file, line.at, line.size, None);
+            s.close(file);
+        }
+        Err(_) => {}
+    }
+    Some(free)
+}
+fn same_bytes(a: u64, b: u64, n: u64) -> bool {
+    let mut i = 0u64;
+    while i < n { if peek8(a + i) != peek8(b + i) { return false; } i += 1; }
+    true
+}
+fn length(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } n }
+
+/// The full path of a file or folder of the Mac's as the program names it: below one of its drives, the
+/// deepest that has it, or else on the letter of a new grant of its folder (of it, for a folder). UTF-8 in,
+/// with a zero after it. None if it can't be named.
+pub fn windows_of<S: Sys>(s: &S, mac: u64, is_folder: bool) -> Option<Wide> {
+    // The path as the Mac resolves it, as the drives' own are: /tmp is /private/tmp.
+    let real = scratch(s, 1100);
+    let full = if crate::host::realpath(mac, real) != 0 { real } else { mac };
+    let n = length(full);
+    let t = table(s);
+    let mut best = 0u64;
+    let mut best_size = 0u64;
+    let mut d = 65u64;
+    while d <= LAST {
+        let fd = if d >= FIRST { peek(t + 8 * (d - 65)) } else { crate::path::root(s, d) };
+        if fd != 0 {
+            match s.path_of(fd) {
+                Ok(p) => {
+                    let m = length(p);
+                    let m = if m > 1 && peek8(p + m - 1) == 47 { m - 1 } else { m };
+                    if m <= n && m > best_size && same_bytes(p, full, m) && (m == n || peek8(full + m) == 47) { best = d; best_size = m; }
+                }
+                Err(_) => {}
+            }
+        }
+        d += 1;
+    }
+    let mut rest = best_size;
+    if best == 0 {
+        // A grant of the folder it is in.
+        let mut slash = n;
+        if !is_folder { while slash > 0 && peek8(full + slash - 1) != 47 { slash -= 1; } if slash > 1 { slash -= 1; } }
+        let folder = scratch(s, slash + 1);
+        copy(folder, full, slash);
+        poke8(folder + slash, 0);
+        best = grant(s, folder)?;
+        rest = slash;
+    }
+    let mut b = Buffer::new(s);
+    b.unit(best);
+    b.unit(58);
+    b.unit(92);
+    let tail_at = full + rest + if rest < n && peek8(full + rest) == 47 { 1 } else { 0 };
+    let tail_size = n - (tail_at - full);
+    let (w, _) = text::widen(s, text::UTF8, tail_at, tail_size);
+    let mut i = 0u64;
+    while i < w.count { let c = w.get(i); b.unit(if c == 47 { 92 } else { c }); i += 1; }
+    Some(b.done())
+}
+
+/// The full path of the Mac's that a path of the program's names, UTF-8 with a zero after it, in scratch space;
+/// None for one on no drive, or on C: below the container's own files.
+pub fn mac_of<S: Sys>(s: &S, path: Wide) -> Option<u64> {
+    let spot = match crate::path::resolve(s, path) { Ok(spot) => spot, Err(_) => return None };
+    let fd = if spot.drive >= FIRST && spot.drive <= LAST { root(s, spot.drive) } else { crate::path::root(s, spot.drive) };
+    if fd == 0 || spot.path == 0 { return None; }
+    let base = match s.path_of(fd) { Ok(p) => p, Err(_) => return None };
+    let mut b = Buffer::new(s);
+    b.bytes(base, length(base));
+    let rest = spot.path;
+    if !(length(rest) == 1 && peek8(rest) == 46) { b.byte(47); b.bytes(rest, length(rest)); }
+    Some(b.ended())
+}

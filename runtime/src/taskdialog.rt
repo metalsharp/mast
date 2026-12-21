@@ -1,0 +1,586 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Task dialogs: TaskDialog and TaskDialogIndirect. The dialog is Mast's own, whose procedure is
+//! MastTaskDialogProc. From the top it holds the main icon and instruction, the content, the progress bar, the
+//! command links or radio buttons, the row with the verification box, the expando button and the push buttons, and
+//! the footer. The program's callback hears TDN_*, and the TDM_* messages change it while it shows.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep, Wide};
+use crate::region::Rect;
+use crate::window::{self, handle, record};
+
+// The dialog's state, in the runtime's memory.
+const T_HWND: u64 = 0;
+const T_CONFIG: u64 = 8;
+const T_FLAGS: u64 = 16;
+const T_BUTTON: u64 = 24;
+const T_RADIO: u64 = 32;
+const T_VERIFIED: u64 = 40;
+const T_EXPANDED: u64 = 48;
+const T_TICKS: u64 = 56;
+const T_INSTANCE: u64 = 64;
+const T_CALLBACK: u64 = 72;
+const T_DATA: u64 = 80;
+const T_ICON: u64 = 88;
+const T_FOOTER_ICON: u64 = 96;
+const T_TITLE_FONT: u64 = 104;
+const T_WIDTH: u64 = 112;
+const T_DEFAULT: u64 = 120;
+const T_CANCEL_OK: u64 = 128;
+const T_RADIO_DEFAULT: u64 = 136;
+const T_SIZE: u64 = 144;
+
+// The controls' ids.
+const ID_ICON: u64 = 0x7001;
+const ID_MAIN: u64 = 0x7002;
+const ID_CONTENT: u64 = 0x7003;
+const ID_EXPANDED: u64 = 0x7004;
+const ID_PROGRESS: u64 = 0x7005;
+const ID_VERIFY: u64 = 0x7006;
+const ID_EXPANDO: u64 = 0x7007;
+const ID_FOOTER_ICON: u64 = 0x7008;
+const ID_FOOTER: u64 = 0x7009;
+const ID_LINE: u64 = 0x700A;
+const TIMER: u64 = 0x7D;
+
+const TDF_ENABLE_HYPERLINKS: u64 = 1;
+const TDF_USE_HICON_MAIN: u64 = 2;
+const TDF_USE_HICON_FOOTER: u64 = 4;
+const TDF_ALLOW_DIALOG_CANCELLATION: u64 = 8;
+const TDF_USE_COMMAND_LINKS: u64 = 0x10;
+const TDF_USE_COMMAND_LINKS_NO_ICON: u64 = 0x20;
+const TDF_EXPAND_FOOTER_AREA: u64 = 0x40;
+const TDF_EXPANDED_BY_DEFAULT: u64 = 0x80;
+const TDF_VERIFICATION_FLAG_CHECKED: u64 = 0x100;
+const TDF_SHOW_PROGRESS_BAR: u64 = 0x200;
+const TDF_SHOW_MARQUEE_PROGRESS_BAR: u64 = 0x400;
+const TDF_CALLBACK_TIMER: u64 = 0x800;
+const TDF_POSITION_RELATIVE_TO_WINDOW: u64 = 0x1000;
+const TDF_NO_DEFAULT_RADIO_BUTTON: u64 = 0x4000;
+
+const TDN_CREATED: u64 = 0;
+const TDN_NAVIGATED: u64 = 1;
+const TDN_BUTTON_CLICKED: u64 = 2;
+const TDN_HYPERLINK_CLICKED: u64 = 3;
+const TDN_TIMER: u64 = 4;
+const TDN_DESTROYED: u64 = 5;
+const TDN_RADIO_BUTTON_CLICKED: u64 = 6;
+const TDN_DIALOG_CONSTRUCTED: u64 = 7;
+const TDN_VERIFICATION_CLICKED: u64 = 8;
+const TDN_HELP: u64 = 9;
+const TDN_EXPANDO_BUTTON_CLICKED: u64 = 10;
+const DWLP_USER: u64 = 16;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn guest_alloc<S: Sys>(s: &S, n: u64) -> u64 {
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    crate::rtl::RtlAllocateHeap(s, heap, 8, n).unwrap_or(0)
+}
+fn guest_free<S: Sys>(s: &S, at: u64) {
+    if at == 0 { return; }
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, at);
+}
+fn cfg32<S: Sys>(s: &S, t: u64, at: u64) -> u64 { s.r32(peek(t + T_CONFIG) + at).unwrap_or(0) }
+fn cfg64<S: Sys>(s: &S, t: u64, at: u64) -> u64 { s.r64(peek(t + T_CONFIG) + at).unwrap_or(0) }
+fn flags(t: u64) -> u64 { peek(t + T_FLAGS) }
+/// A string of TASKDIALOGCONFIG's, which may be a resource's number of hInstance.
+fn text<S: Sys>(s: &S, t: u64, at: u64) -> Wide {
+    if at == 0 { return Wide { at: 0, count: 0 }; }
+    if at < 0x10000 {
+        let room = crate::own::scratch(s, 2 * 1024);
+        let mark = window::room_mark(s);
+        let to = window::room(s, 2 * 1024);
+        let n = crate::icons::LoadStringW(s, peek(t + T_INSTANCE), at, to, 1024).unwrap_or(0);
+        if n > 0 { if let Ok(p) = s.span(to, 2 * n, READ) { copy(room, p, 2 * n); } }
+        window::room_back(s, mark);
+        return Wide { at: room, count: n };
+    }
+    s.wide(at).unwrap_or(Wide { at: 0, count: 0 })
+}
+/// The callback: TDN_*, with its answer; S_OK when there is none.
+fn tell<S: Sys>(s: &S, t: u64, code: u64, wp: u64, lp: u64) -> u64 {
+    let cb = peek(t + T_CALLBACK);
+    if cb == 0 { return 0; }
+    s.call(cb, &[peek(t + T_HWND), code, wp, lp, peek(t + T_DATA)]).unwrap_or(0) & 0xFFFFFFFF
+}
+/// TD_WARNING_ICON -1, TD_ERROR_ICON -2, TD_INFORMATION_ICON -3, TD_SHIELD_ICON -4, or the program's.
+fn icon<S: Sys>(s: &S, t: u64, v: u64, own_handle: bool) -> u64 {
+    if v == 0 { return 0; }
+    if own_handle { return v; }
+    let id = match v & 0xFFFF { 0xFFFF => 32515, 0xFFFE => 32513, 0xFFFD => 32516, 0xFFFC => 32518, _ => 0 };
+    if id != 0 { return crate::icons::LoadIconW(s, 0, id).unwrap_or(0); }
+    crate::icons::LoadIconW(s, peek(t + T_INSTANCE), v).unwrap_or(0)
+}
+
+// Building it.
+
+fn control<S: Sys>(s: &S, t: u64, class: &[u8], text_w: Wide, style: u64, id: u64) -> u64 {
+    let mark = window::room_mark(s);
+    let c = window::room_text(s, crate::own::ascii(s, class), false);
+    let tt = if text_w.count > 0 || text_w.at != 0 { window::room_text(s, text_w, false) } else { 0 };
+    let h = window::CreateWindowExW(s, 4, c, tt, 0x50000000 | style, 0, 0, 10, 10, peek(t + T_HWND), id, peek(t + T_INSTANCE), 0).unwrap_or(0);
+    window::room_back(s, mark);
+    if h != 0 {
+        let font = if id == ID_MAIN { peek(t + T_TITLE_FONT) } else { window::SendMessageW(s, peek(t + T_HWND), 0x31, 0, 0).unwrap_or(0) };
+        let _ = window::SendMessageW(s, h, 0x30, font, 0);
+    }
+    h
+}
+fn item<S: Sys>(s: &S, t: u64, id: u64) -> u64 { window::GetDlgItem(s, peek(t + T_HWND), id).unwrap_or(0) }
+/// Text with links becomes a SysLink; else a static.
+fn text_control<S: Sys>(s: &S, t: u64, w: Wide, id: u64) -> u64 {
+    if w.count == 0 { return 0; }
+    if flags(t) & TDF_ENABLE_HYPERLINKS != 0 && id != ID_MAIN { control(s, t, b"SysLink", w, 0x10000, id) } else { control(s, t, b"Static", w, 0, id) }
+}
+fn button_text<S: Sys>(s: &S, t: u64, at: u64) -> Wide { text(s, t, at) }
+fn build<S: Sys>(s: &S, t: u64) -> Result<(), Fault> {
+    let h = peek(t + T_HWND);
+    let c = peek(t + T_CONFIG);
+    let f = s.r32(c + 20)?;
+    poke(t + T_FLAGS, f);
+    poke(t + T_INSTANCE, s.r64(c + 12)?);
+    poke(t + T_CALLBACK, s.r64(c + 140)?);
+    poke(t + T_DATA, s.r64(c + 148)?);
+    poke(t + T_EXPANDED, if f & TDF_EXPANDED_BY_DEFAULT != 0 { 1 } else { 0 });
+    poke(t + T_VERIFIED, if f & TDF_VERIFICATION_FLAG_CHECKED != 0 { 1 } else { 0 });
+    let mark = window::room_mark(s);
+    let title = text(s, t, s.r64(c + 28)?);
+    let title = if title.count > 0 { title } else { crate::own::ascii(s, b"Task") };
+    let _ = window::SetWindowTextW(s, h, window::room_text(s, title, false))?;
+    window::room_back(s, mark);
+    // The icons.
+    let main_icon = icon(s, t, s.r64(c + 36)?, f & TDF_USE_HICON_MAIN != 0);
+    poke(t + T_ICON, main_icon);
+    if main_icon != 0 { let i = control(s, t, b"Static", Wide { at: 0, count: 0 }, 3, ID_ICON); let _ = window::SendMessageW(s, i, 0x170, main_icon, 0); }
+    let _ = text_control(s, t, text(s, t, s.r64(c + 44)?), ID_MAIN);
+    let _ = text_control(s, t, text(s, t, s.r64(c + 52)?), ID_CONTENT);
+    let expanded = text(s, t, s.r64(c + 100)?);
+    if expanded.count > 0 {
+        let _ = text_control(s, t, expanded, ID_EXPANDED);
+        let _ = control(s, t, b"Button", Wide { at: 0, count: 0 }, 0x10000, ID_EXPANDO);
+    }
+    if f & (TDF_SHOW_PROGRESS_BAR | TDF_SHOW_MARQUEE_PROGRESS_BAR) != 0 {
+        let p = control(s, t, b"msctls_progress32", Wide { at: 0, count: 0 }, if f & TDF_SHOW_MARQUEE_PROGRESS_BAR != 0 { 8 } else { 0 }, ID_PROGRESS);
+        if f & TDF_SHOW_MARQUEE_PROGRESS_BAR != 0 { let _ = window::SendMessageW(s, p, 0x40A, 1, 30); }
+    }
+    // The program's buttons: TASKDIALOG_BUTTON's nButtonID 0, pszButtonText 4.
+    let n = s.r32(c + 60)?;
+    let list = s.r64(c + 64)?;
+    let commands = f & (TDF_USE_COMMAND_LINKS | TDF_USE_COMMAND_LINKS_NO_ICON) != 0;
+    let mut i = 0u64;
+    while i < n && list != 0 {
+        let id = s.r32(list + 12 * i)?;
+        let tx = button_text(s, t, s.r64(list + 12 * i + 4)?);
+        // A command link's note is its text after the first line.
+        let _ = control(s, t, b"Button", tx, 0x10000 | if commands { 0xE | 0x2000 | 0x100 } else { 0 }, id);
+        i += 1;
+    }
+    // The radio buttons.
+    let nr = s.r32(c + 76)?;
+    let radios = s.r64(c + 80)?;
+    let mut i = 0u64;
+    while i < nr && radios != 0 {
+        let id = s.r32(radios + 12 * i)?;
+        let tx = button_text(s, t, s.r64(radios + 12 * i + 4)?);
+        let _ = control(s, t, b"Button", tx, 9 | if i == 0 { 0x20000 | 0x10000 } else { 0 }, id);
+        i += 1;
+    }
+    let def_radio = s.r32(c + 88)?;
+    if nr > 0 && f & TDF_NO_DEFAULT_RADIO_BUTTON == 0 {
+        let first = if radios != 0 { s.r32(radios)? } else { 0 };
+        let pick = if def_radio != 0 && item(s, t, def_radio) != 0 { def_radio } else { first };
+        let b = item(s, t, pick);
+        if b != 0 { let _ = window::SendMessageW(s, b, 0xF1, 1, 0); poke(t + T_RADIO, pick); }
+    }
+    // The common buttons: TDCBF_OK 1, YES 2, NO 4, CANCEL 8, RETRY 0x10, CLOSE 0x20.
+    let common = s.r32(c + 24)?;
+    let mut any = n > 0 && !commands;
+    if common & 1 != 0 { let _ = control(s, t, b"Button", crate::own::ascii(s, b"OK"), 0x10000, 1); any = true; }
+    if common & 2 != 0 { let _ = control(s, t, b"Button", crate::own::ascii(s, b"&Yes"), 0x10000, 6); any = true; }
+    if common & 4 != 0 { let _ = control(s, t, b"Button", crate::own::ascii(s, b"&No"), 0x10000, 7); any = true; }
+    if common & 0x10 != 0 { let _ = control(s, t, b"Button", crate::own::ascii(s, b"&Retry"), 0x10000, 4); any = true; }
+    if common & 8 != 0 { let _ = control(s, t, b"Button", crate::own::ascii(s, b"Cancel"), 0x10000, 2); any = true; }
+    if common & 0x20 != 0 { let _ = control(s, t, b"Button", crate::own::ascii(s, b"&Close"), 0x10000, 8); any = true; }
+    // With no button at all, an OK.
+    if !any && !(commands && n > 0) { let _ = control(s, t, b"Button", crate::own::ascii(s, b"OK"), 0x10000, 1); }
+    poke(t + T_CANCEL_OK, if f & TDF_ALLOW_DIALOG_CANCELLATION != 0 || common & 8 != 0 || item(s, t, 2) != 0 { 1 } else { 0 });
+    let verify = text(s, t, s.r64(c + 92)?);
+    if verify.count > 0 {
+        let v = control(s, t, b"Button", verify, 3 | 0x10000, ID_VERIFY);
+        if peek(t + T_VERIFIED) != 0 { let _ = window::SendMessageW(s, v, 0xF1, 1, 0); }
+    }
+    let footer = text(s, t, s.r64(c + 132)?);
+    if footer.count > 0 {
+        let _ = control(s, t, b"Static", Wide { at: 0, count: 0 }, 0x10, ID_LINE);
+        let fi = icon(s, t, s.r64(c + 124)?, f & TDF_USE_HICON_FOOTER != 0);
+        poke(t + T_FOOTER_ICON, fi);
+        if fi != 0 { let i = control(s, t, b"Static", Wide { at: 0, count: 0 }, 3, ID_FOOTER_ICON); let _ = window::SendMessageW(s, i, 0x170, fi, 0); }
+        let _ = text_control(s, t, footer, ID_FOOTER);
+    }
+    // The default button.
+    let d = s.r32(c + 72)?;
+    let default = if d != 0 && item(s, t, d) != 0 { d } else if n > 0 && list != 0 { s.r32(list)? } else if common & 1 != 0 { 1 } else if common & 2 != 0 { 6 } else if common & 0x10 != 0 { 4 } else if common & 8 != 0 { 2 } else { 1 };
+    poke(t + T_DEFAULT, default);
+    let _ = window::SendMessageW(s, h, 0x401, default, 0);
+    expando_text(s, t);
+    layout(s, t)?;
+    Ok(())
+}
+fn expando_text<S: Sys>(s: &S, t: u64) {
+    let b = item(s, t, ID_EXPANDO);
+    if b == 0 { return; }
+    let open = peek(t + T_EXPANDED) != 0;
+    let given = text(s, t, cfg64(s, t, if open { 108 } else { 116 }));
+    let w = if given.count > 0 { given } else { crate::own::ascii(s, if open { b"Hide details" } else { b"See details" }) };
+    let mark = window::room_mark(s);
+    let _ = window::SetWindowTextW(s, b, window::room_text(s, w, false));
+    window::room_back(s, mark);
+}
+/// The height of a control's text in a width, as its font sets it.
+fn text_height<S: Sys>(s: &S, h: u64, width: i64) -> i64 {
+    let w = record(s, h);
+    if w == 0 { return 0; }
+    let mark = window::room_mark(s);
+    let n = window::GetWindowTextLengthW(s, h).unwrap_or(0);
+    let buf = window::room(s, 2 * n + 2);
+    let _ = window::GetWindowTextW(s, h, buf, n + 1);
+    let words = match s.wide(buf) { Ok(x) => x, Err(_) => Wide { at: 0, count: 0 } };
+    let dc = crate::paint::GetDC(s, h).unwrap_or(0);
+    let mut height = 0i64;
+    if dc != 0 {
+        let font = window::SendMessageW(s, h, 0x31, 0, 0).unwrap_or(0);
+        let old = crate::gdi::SelectObject(s, dc, font).unwrap_or(0);
+        let (hh, _) = crate::look::draw_text_rect(s, dc, words, Rect::new(0, 0, width, 10000), 0x10 | 0x400 | 0x800);
+        height = hh;
+        let _ = crate::gdi::SelectObject(s, dc, old);
+        let _ = crate::paint::ReleaseDC(s, h, dc);
+    }
+    window::room_back(s, mark);
+    height
+}
+fn place<S: Sys>(s: &S, h: u64, x: i64, y: i64, w: i64, hh: i64) {
+    if h == 0 { return; }
+    let _ = window::SetWindowPos(s, h, 0, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, w as u64, hh as u64, window::SWP_NOZORDER | window::SWP_NOACTIVATE | window::SWP_SHOWWINDOW);
+}
+fn visible<S: Sys>(s: &S, h: u64, on: bool) { if h != 0 { let _ = window::ShowWindow(s, h, if on { 5 } else { 0 }); } }
+/// Lays the controls out from the top and sizes the dialog to them.
+fn layout<S: Sys>(s: &S, t: u64) -> Result<(), Fault> {
+    let h = peek(t + T_HWND);
+    let w = record(s, h);
+    if w == 0 { return Ok(()); }
+    let c = peek(t + T_CONFIG);
+    let f = flags(t);
+    let (bx, by) = crate::dialog::base(s, w);
+    let cx_dlu = s.r32(c + 156)? as i64;
+    let width = if cx_dlu > 0 { cx_dlu * bx / 4 } else { 360 };
+    let margin = 12i64;
+    let icon_w = if peek(t + T_ICON) != 0 { 32 + 10 } else { 0 };
+    let text_x = margin + icon_w;
+    let text_w = width - text_x - margin;
+    let mut y = margin;
+    let main = item(s, t, ID_MAIN);
+    if peek(t + T_ICON) != 0 { place(s, item(s, t, ID_ICON), margin, y, 32, 32); }
+    if main != 0 { let mh = text_height(s, main, text_w); place(s, main, text_x, y, text_w, mh); y += mh + 8; }
+    let content = item(s, t, ID_CONTENT);
+    if content != 0 { let ch = text_height(s, content, text_w); place(s, content, text_x, y, text_w, ch); y += ch + 8; }
+    let open = peek(t + T_EXPANDED) != 0;
+    let exp = item(s, t, ID_EXPANDED);
+    let in_footer = f & TDF_EXPAND_FOOTER_AREA != 0;
+    if exp != 0 && !in_footer {
+        if open { let eh = text_height(s, exp, text_w); place(s, exp, text_x, y, text_w, eh); y += eh + 8; } else { visible(s, exp, false); }
+    }
+    if peek(t + T_ICON) != 0 && y < margin + 40 { y = margin + 40; }
+    let prog = item(s, t, ID_PROGRESS);
+    if prog != 0 { place(s, prog, text_x, y, text_w, 14); y += 22; }
+    // Command links, each a tall button across the width, and radio buttons.
+    let commands = f & (TDF_USE_COMMAND_LINKS | TDF_USE_COMMAND_LINKS_NO_ICON) != 0;
+    let n = s.r32(c + 60)?;
+    let list = s.r64(c + 64)?;
+    if commands {
+        let mut i = 0u64;
+        while i < n && list != 0 {
+            let b = item(s, t, s.r32(list + 12 * i)?);
+            let bh = text_height(s, b, text_w - 20) + 16;
+            place(s, b, text_x, y, text_w, if bh < 36 { 36 } else { bh });
+            y += if bh < 36 { 36 } else { bh } + 4;
+            i += 1;
+        }
+    }
+    let nr = s.r32(c + 76)?;
+    let radios = s.r64(c + 80)?;
+    let line_h = 8 * by / 8 + 8;
+    let mut i = 0u64;
+    while i < nr && radios != 0 {
+        let b = item(s, t, s.r32(radios + 12 * i)?);
+        place(s, b, text_x, y, text_w, line_h);
+        y += line_h + 2;
+        i += 1;
+    }
+    // The band of buttons: the verification box and expando on the left, push buttons on the right.
+    y += 6;
+    let band_top = y;
+    let bw = 50 * bx / 4;
+    let bh = 14 * by / 8;
+    let mut x = width - margin;
+    let ids: [u64; 6] = [8, 2, 4, 7, 6, 1];
+    let mut k = 0usize;
+    while k < 6 { let b = item(s, t, ids[k]); if b != 0 { x -= bw; place(s, b, x, y, bw, bh); x -= 6; } k += 1; }
+    if !commands {
+        let mut i = n;
+        while i > 0 && list != 0 {
+            i -= 1;
+            let b = item(s, t, s.r32(list + 12 * i)?);
+            let tw = text_width(s, b) + 24;
+            let w2 = if tw > bw { tw } else { bw };
+            x -= w2;
+            place(s, b, x, y, w2, bh);
+            x -= 6;
+        }
+    }
+    let mut left_y = y;
+    let ex = item(s, t, ID_EXPANDO);
+    if ex != 0 { place(s, ex, margin, left_y, 100, bh); left_y += bh + 6; }
+    let v = item(s, t, ID_VERIFY);
+    if v != 0 { place(s, v, margin, left_y, if x - margin - 8 > 120 { x - margin - 8 } else { 200 }, line_h); left_y += line_h + 6; }
+    y = if left_y > band_top + bh + 10 { left_y } else { band_top + bh + 10 };
+    if exp != 0 && in_footer {
+        if open { let eh = text_height(s, exp, width - 2 * margin); place(s, exp, margin, y, width - 2 * margin, eh); y += eh + 8; } else { visible(s, exp, false); }
+    }
+    let footer = item(s, t, ID_FOOTER);
+    if footer != 0 {
+        place(s, item(s, t, ID_LINE), 0, y, width, 2);
+        y += 8;
+        let fx = if peek(t + T_FOOTER_ICON) != 0 { place(s, item(s, t, ID_FOOTER_ICON), margin, y, 16, 16); margin + 22 } else { margin };
+        let fh = text_height(s, footer, width - fx - margin);
+        place(s, footer, fx, y, width - fx - margin, fh);
+        y += (if fh > 16 { fh } else { 16 }) + 8;
+    }
+    // The window from the client's size, where it should be.
+    let cr = window::client_rect(w);
+    let fw = peek(w + window::W_W) as i64 - cr.width();
+    let fh = peek(w + window::W_H) as i64 - cr.height();
+    let (ww, wh) = (width + fw, y + margin / 2 + fh);
+    let parent = s.r64(c + 4)?;
+    let pw = record(s, parent);
+    let area = if pw != 0 && f & TDF_POSITION_RELATIVE_TO_WINDOW != 0 { window::rect_in_parent(window::top_of(s, pw)) } else { window::work_area(s) };
+    let x0 = area.l + (area.width() - ww) / 2;
+    let y0 = area.t + (area.height() - wh) / 3;
+    let _ = window::SetWindowPos(s, h, 0, (x0 as u64) & 0xFFFFFFFF, (y0 as u64) & 0xFFFFFFFF, ww as u64, wh as u64, window::SWP_NOZORDER | window::SWP_NOACTIVATE)?;
+    let _ = crate::paint::InvalidateRect(s, h, 0, 1);
+    Ok(())
+}
+/// The width of a control's text in its font.
+fn text_width<S: Sys>(s: &S, h: u64) -> i64 {
+    let w = record(s, h);
+    if w == 0 { return 0; }
+    let mark = window::room_mark(s);
+    let n = window::GetWindowTextLengthW(s, h).unwrap_or(0);
+    let buf = window::room(s, 2 * n + 2);
+    let _ = window::GetWindowTextW(s, h, buf, n + 1);
+    let words = match s.wide(buf) { Ok(x) => x, Err(_) => Wide { at: 0, count: 0 } };
+    let width = crate::common::text_width(s, w, words);
+    window::room_back(s, mark);
+    width
+}
+
+/// A button pressed: TDN_BUTTON_CLICKED, whose S_FALSE keeps the dialog.
+fn clicked<S: Sys>(s: &S, t: u64, id: u64) {
+    if tell(s, t, TDN_BUTTON_CLICKED, id, 0) == 1 { return; }
+    poke(t + T_BUTTON, id);
+    let _ = crate::dialog::EndDialog(s, peek(t + T_HWND), id);
+}
+fn set_element<S: Sys>(s: &S, t: u64, element: u64, lp: u64) -> Result<(), Fault> {
+    // TDE_CONTENT 0, TDE_EXPANDED_INFORMATION 1, TDE_FOOTER 2, TDE_MAIN_INSTRUCTION 3.
+    let id = match element { 0 => ID_CONTENT, 1 => ID_EXPANDED, 2 => ID_FOOTER, _ => ID_MAIN };
+    let w = text(s, t, lp);
+    let c = item(s, t, id);
+    if c == 0 { return Ok(()); }
+    let mark = window::room_mark(s);
+    let _ = window::SetWindowTextW(s, c, window::room_text(s, w, false))?;
+    window::room_back(s, mark);
+    Ok(())
+}
+
+/// The task dialog's procedure.
+pub fn MastTaskDialogProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    if m == 0x110 {
+        let t = lp;
+        poke(t + T_HWND, h);
+        let _ = window::SetWindowLongPtrW(s, h, DWLP_USER, t)?;
+        build(s, t)?;
+        let _ = tell(s, t, TDN_DIALOG_CONSTRUCTED, 0, 0);
+        let _ = tell(s, t, TDN_CREATED, 0, 0);
+        poke(t + T_TICKS, s.ticks());
+        if flags(t) & TDF_CALLBACK_TIMER != 0 { let _ = crate::timers::SetTimer(s, h, TIMER, 200, 0)?; }
+        let d = item(s, t, peek(t + T_DEFAULT));
+        if d != 0 { let _ = window::SetFocus(s, d)?; return Ok(0); }
+        return Ok(1);
+    }
+    let t = window::GetWindowLongPtrW(s, h, DWLP_USER).unwrap_or(0);
+    if t == 0 { return Ok(0); }
+    match m {
+        0x111 => {
+            let id = wp & 0xFFFF;
+            let code = (wp >> 16) & 0xFFFF;
+            if id == ID_EXPANDO {
+                poke(t + T_EXPANDED, if peek(t + T_EXPANDED) != 0 { 0 } else { 1 });
+                expando_text(s, t);
+                layout(s, t)?;
+                let _ = tell(s, t, TDN_EXPANDO_BUTTON_CLICKED, peek(t + T_EXPANDED), 0);
+                return Ok(1);
+            }
+            if id == ID_VERIFY {
+                let on = window::SendMessageW(s, item(s, t, ID_VERIFY), 0xF0, 0, 0)? == 1;
+                poke(t + T_VERIFIED, if on { 1 } else { 0 });
+                let _ = tell(s, t, TDN_VERIFICATION_CLICKED, if on { 1 } else { 0 }, 0);
+                return Ok(1);
+            }
+            // A radio button.
+            let nr = cfg32(s, t, 76);
+            let radios = cfg64(s, t, 80);
+            let mut i = 0u64;
+            while i < nr && radios != 0 {
+                if s.r32(radios + 12 * i)? == id { poke(t + T_RADIO, id); let _ = tell(s, t, TDN_RADIO_BUTTON_CLICKED, id, 0); return Ok(1); }
+                i += 1;
+            }
+            if id == 2 && code == 0 && peek(t + T_CANCEL_OK) == 0 && item(s, t, 2) == 0 { return Ok(1); }
+            if id >= ID_ICON && id <= ID_LINE { return Ok(0); }
+            clicked(s, t, id);
+            Ok(1)
+        }
+        0x4E => {
+            // NM_CLICK and NM_RETURN of a link: NMLINK's item.szUrl at 24 + 112.
+            let code = s.r32(lp + 16)?;
+            if code == 0xFFFFFFFE || code == 0xFFFFFFFC {
+                let _ = tell(s, t, TDN_HYPERLINK_CLICKED, 0, lp + 24 + 112);
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        0x113 => {
+            if wp == TIMER {
+                let ms = (s.ticks() - peek(t + T_TICKS)) / 10000;
+                if tell(s, t, TDN_TIMER, ms & 0xFFFFFFFF, 0) == 1 { poke(t + T_TICKS, s.ticks()); }
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        0x53 => { let _ = tell(s, t, TDN_HELP, 0, 0); Ok(1) }
+        0x02 => {
+            let _ = crate::timers::KillTimer(s, h, TIMER);
+            let _ = tell(s, t, TDN_DESTROYED, 0, 0);
+            Ok(0)
+        }
+        // TDM_NAVIGATE_PAGE: the controls go, and the new config's come.
+        0x465 => {
+            let mut c = window::GetWindow(s, h, 5)?;
+            while c != 0 { let next = window::GetWindow(s, c, 2)?; let _ = window::DestroyWindow(s, c)?; c = next; }
+            let old = peek(t + T_CONFIG);
+            let size = s.r32(lp)?;
+            let copy_at = guest_alloc(s, if size > 160 { size } else { 160 });
+            copy(s.span(copy_at, size, WRITE)?, s.span(lp, size, READ)?, size);
+            poke(t + T_CONFIG, copy_at);
+            guest_free(s, old);
+            build(s, t)?;
+            let _ = tell(s, t, TDN_NAVIGATED, 0, 0);
+            Ok(1)
+        }
+        0x466 => { clicked(s, t, wp & 0xFFFFFFFF); Ok(1) }
+        0x467 => { let p = item(s, t, ID_PROGRESS); if p != 0 { let st = window::GetWindowLongW(s, p, 0xFFFFFFF0)?; let _ = window::SetWindowLongW(s, p, 0xFFFFFFF0, if wp != 0 { st | 8 } else { st & !8 })?; } Ok(1) }
+        0x468 => { let p = item(s, t, ID_PROGRESS); Ok(if p != 0 { window::SendMessageW(s, p, 0x410, wp, 0)? } else { 0 }) }
+        0x469 => { let p = item(s, t, ID_PROGRESS); Ok(if p != 0 { window::SendMessageW(s, p, 0x401, 0, lp)? } else { 0 }) }
+        0x46A => { let p = item(s, t, ID_PROGRESS); Ok(if p != 0 { window::SendMessageW(s, p, 0x402, wp, 0)? } else { 0 }) }
+        0x46B => { let p = item(s, t, ID_PROGRESS); Ok(if p != 0 { window::SendMessageW(s, p, 0x40A, wp, lp)? } else { 0 }) }
+        0x46C | 0x472 => { set_element(s, t, wp, lp)?; if m == 0x46C { layout(s, t)?; } Ok(1) }
+        0x46E => {
+            let b = item(s, t, wp & 0xFFFFFFFF);
+            if b != 0 {
+                let _ = window::SendMessageW(s, b, 0xF5, 0, 0)?;
+            }
+            Ok(1)
+        }
+        0x46F | 0x470 => { let b = item(s, t, wp & 0xFFFFFFFF); if b != 0 { let _ = window::EnableWindow(s, b, if lp != 0 { 1 } else { 0 })?; } Ok(1) }
+        0x471 => {
+            let v = item(s, t, ID_VERIFY);
+            if v != 0 {
+                let _ = window::SendMessageW(s, v, 0xF1, if wp != 0 { 1 } else { 0 }, 0)?;
+                poke(t + T_VERIFIED, if wp != 0 { 1 } else { 0 });
+                if lp != 0 { let _ = window::SetFocus(s, v)?; }
+                let _ = tell(s, t, TDN_VERIFICATION_CLICKED, if wp != 0 { 1 } else { 0 }, 0);
+            }
+            Ok(1)
+        }
+        0x473 => Ok(1),
+        0x474 => {
+            // TDIE_ICON_MAIN 0, TDIE_ICON_FOOTER 1.
+            let footer = wp != 0;
+            let ic = icon(s, t, lp, flags(t) & if footer { TDF_USE_HICON_FOOTER } else { TDF_USE_HICON_MAIN } != 0);
+            let c = item(s, t, if footer { ID_FOOTER_ICON } else { ID_ICON });
+            if c != 0 { let _ = window::SendMessageW(s, c, 0x170, ic, 0)?; }
+            Ok(1)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// TaskDialogIndirect: S_OK, with the button, the radio button and the verification box chosen.
+pub fn TaskDialogIndirect<S: Sys>(s: &S, config: u64, button: u64, radio: u64, verified: u64) -> Answer {
+    if config == 0 { return Ok(0x80070057); }
+    let size = s.r32(config)?;
+    if size < 160 { return Ok(0x80070057); }
+    let t = keep(T_SIZE);
+    let c = guest_alloc(s, size);
+    copy(s.span(c, size, WRITE)?, s.span(config, size, READ)?, size);
+    poke(t + T_CONFIG, c);
+    poke(t + T_INSTANCE, s.r64(config + 12)?);
+    // Its template: a dialog of no controls in Segoe UI of 9 points, which the substitution table turns to the Mac's.
+    let tpl = guest_alloc(s, 64);
+    // WS_POPUP, WS_CAPTION, WS_SYSMENU, DS_MODALFRAME, DS_SETFONT.
+    s.w32(tpl, 0x80000000 | 0xC00000 | 0x80000 | 0x80 | 0x40)?;
+    s.w32(tpl + 4, 0x10000)?;
+    s.w16(tpl + 8, 0)?;
+    s.w16(tpl + 14, 220)?; s.w16(tpl + 16, 100)?;
+    s.w16(tpl + 24, 9)?;
+    let face = b"Segoe UI";
+    let mut k = 0u64;
+    while k < face.len() as u64 { s.w16(tpl + 26 + 2 * k, face[k as usize] as u64)?; k += 1; }
+    s.w16(tpl + 26 + 2 * k, 0)?;
+    // The main instruction's font: bold, larger.
+    let mark = window::room_mark(s);
+    let face_at = window::room_text(s, crate::own::ascii(s, b"Segoe UI"), false);
+    poke(t + T_TITLE_FONT, crate::gdi::CreateFontW(s, (0u64.wrapping_sub(16)) & 0xFFFFFFFF, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, face_at)?);
+    window::room_back(s, mark);
+    let comctl = match crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) { Some(m) => m, None => return Ok(0x80004005) };
+    let proc = crate::module::own(s, comctl, b"MastTaskDialogProc");
+    let parent = s.r64(config + 4)?;
+    let r = crate::dialog::DialogBoxIndirectParamW(s, peek(t + T_INSTANCE), tpl, parent, proc, t)?;
+    let failed = r == NONE;
+    if button != 0 && !failed { s.w32(button, peek(t + T_BUTTON))?; }
+    if radio != 0 && !failed { s.w32(radio, peek(t + T_RADIO))?; }
+    if verified != 0 && !failed { s.w32(verified, peek(t + T_VERIFIED))?; }
+    let _ = crate::gdi::DeleteObject(s, peek(t + T_TITLE_FONT));
+    guest_free(s, tpl);
+    guest_free(s, peek(t + T_CONFIG));
+    give_back(t);
+    Ok(if failed { 0x80004005 } else { 0 })
+}
+/// TaskDialog: TaskDialogIndirect with a config of these.
+pub fn TaskDialog<S: Sys>(s: &S, owner: u64, instance: u64, title: u64, main: u64, content: u64, buttons: u64, icon_v: u64, pressed: u64) -> Answer {
+    let c = guest_alloc(s, 160);
+    s.w32(c, 160)?;
+    s.w64(c + 4, owner)?;
+    s.w64(c + 12, instance)?;
+    s.w32(c + 24, buttons & 0xFFFFFFFF)?;
+    s.w64(c + 28, title)?;
+    s.w64(c + 36, icon_v)?;
+    s.w64(c + 44, main)?;
+    s.w64(c + 52, content)?;
+    let r = TaskDialogIndirect(s, c, pressed, 0, 0)?;
+    guest_free(s, c);
+    Ok(r)
+}

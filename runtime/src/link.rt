@@ -1,0 +1,484 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The link control, SysLink: text with links marked up as <a href="..." id="...">…</a>, wrapped to the control's
+//! width, the links underlined in the link colour. Clicking a link or pressing Enter or Space on the focused one sends
+//! NM_CLICK or NM_RETURN with NMLINK; Tab moves between links. LM_ messages read and change the links.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const K_TEXT: u64 = 0;
+const K_COUNT: u64 = 8;
+const K_LINKS: u64 = 16;
+const K_LINK_COUNT: u64 = 24;
+const K_PIECES: u64 = 32;
+const K_PIECE_COUNT: u64 = 40;
+const K_PIECE_ROOM: u64 = 48;
+const K_FOCUS: u64 = 56;
+const K_HOT: u64 = 64;
+const K_PRESSED: u64 = 72;
+const K_HEIGHT: u64 = 80;
+const K_WIDTH: u64 = 88;
+const K_INIT: u64 = 96;
+const K_SIZE: u64 = 104;
+
+// A link: where its text is, its id (48 units) and URL (2083 units with the zero), its state.
+const L_START: u64 = 0;
+const L_COUNT: u64 = 8;
+const L_STATE: u64 = 16;
+const L_ID: u64 = 24;
+const L_URL: u64 = 24 + 2 * 48;
+const L_SIZE: u64 = 24 + 2 * 48 + 2 * 2084;
+const MAX_LINKS: u64 = 64;
+
+// A piece of laid-out text: a word or a run of one link's or the plain text's, on one line.
+const P_START: u64 = 0;
+const P_COUNT: u64 = 8;
+const P_X: u64 = 16;
+const P_Y: u64 = 24;
+const P_W: u64 = 32;
+const P_LINK: u64 = 40;
+const P_SIZE: u64 = 48;
+
+const LIS_FOCUSED: u64 = 1;
+const LIS_ENABLED: u64 = 2;
+const LIS_VISITED: u64 = 4;
+const LIS_HOTTRACK: u64 = 8;
+const LWS_TRANSPARENT: u64 = 1;
+const LWS_IGNORERETURN: u64 = 2;
+const LWS_RIGHT: u64 = 0x20;
+const LINK: u64 = 0xCC6600;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn make(w: u64) -> u64 {
+    let k = common::state(w, K_SIZE);
+    if peek(k + K_INIT) == 0 {
+        poke(k + K_INIT, 1);
+        poke(k + K_LINKS, keep(L_SIZE * MAX_LINKS));
+        poke(k + K_FOCUS, NONE);
+        poke(k + K_HOT, NONE);
+        poke(k + K_PRESSED, NONE);
+    }
+    k
+}
+fn link(k: u64, i: u64) -> u64 { peek(k + K_LINKS) + L_SIZE * i }
+fn links(k: u64) -> u64 { peek(k + K_LINK_COUNT) }
+fn piece(k: u64, i: u64) -> u64 { peek(k + K_PIECES) + P_SIZE * i }
+fn text(k: u64) -> Wide { Wide { at: peek(k + K_TEXT), count: peek(k + K_COUNT) } }
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let k = peek(w + window::W_STATE);
+    if k == 0 { return; }
+    if peek(k + K_TEXT) != 0 { give_back(peek(k + K_TEXT)); }
+    if peek(k + K_PIECES) != 0 { give_back(peek(k + K_PIECES)); }
+    give_back(peek(k + K_LINKS));
+    give_back(k);
+    poke(w + window::W_STATE, 0);
+    let _ = s;
+}
+
+// The markup.
+
+fn lower(c: u64) -> u64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+/// Whether `word` (ASCII, lower case) is at `i` of `t`, case ignored.
+fn at_word(t: Wide, i: u64, word: &[u8]) -> bool {
+    let mut j = 0u64;
+    while j < word.len() as u64 { if i + j >= t.count || lower(t.get(i + j)) != word[j as usize] as u64 { return false; } j += 1; }
+    true
+}
+/// The value of an attribute, quoted or not, into `to` (room units): where it ends.
+fn attribute(t: Wide, i: u64, to: u64, room: u64) -> u64 {
+    let mut i = i;
+    while i < t.count && t.get(i) == 32 { i += 1; }
+    let quote = if i < t.count && (t.get(i) == 34 || t.get(i) == 39) { let q = t.get(i); i += 1; q } else { 0 };
+    let mut n = 0u64;
+    while i < t.count {
+        let c = t.get(i);
+        if quote != 0 && c == quote { i += 1; break; }
+        if quote == 0 && (c == 32 || c == 62) { break; }
+        if n + 1 < room { poke16(to + 2 * n, c); n += 1; }
+        i += 1;
+    }
+    poke16(to + 2 * n, 0);
+    i
+}
+/// The text without its markup, and its links.
+fn parse(k: u64, t: Wide) {
+    if peek(k + K_TEXT) != 0 { give_back(peek(k + K_TEXT)); }
+    let out = keep(2 * (t.count + 1));
+    let mut n = 0u64;
+    let mut count = 0u64;
+    let mut i = 0u64;
+    let mut open = NONE;
+    while i < t.count {
+        let c = t.get(i);
+        if c == 60 && at_word(t, i, b"<a") && i + 2 < t.count && (t.get(i + 2) == 32 || t.get(i + 2) == 62) && open == NONE && count < MAX_LINKS {
+            let l = link(k, count);
+            fill(l, 0, L_SIZE);
+            poke(l + L_STATE, LIS_ENABLED);
+            let mut j = i + 2;
+            loop {
+                while j < t.count && t.get(j) == 32 { j += 1; }
+                if j >= t.count { break; }
+                if t.get(j) == 62 { j += 1; break; }
+                if at_word(t, j, b"href=") { j = attribute(t, j + 5, l + L_URL, 2084); }
+                else if at_word(t, j, b"id=") { j = attribute(t, j + 3, l + L_ID, 48); }
+                else { j += 1; }
+            }
+            poke(l + L_START, n);
+            open = count;
+            count += 1;
+            i = j;
+            continue;
+        }
+        if c == 60 && open != NONE && at_word(t, i, b"</a>") {
+            let l = link(k, open);
+            poke(l + L_COUNT, n - peek(l + L_START));
+            open = NONE;
+            i += 4;
+            continue;
+        }
+        poke16(out + 2 * n, c);
+        n += 1;
+        i += 1;
+    }
+    if open != NONE { let l = link(k, open); poke(l + L_COUNT, n - peek(l + L_START)); }
+    poke16(out + 2 * n, 0);
+    poke(k + K_TEXT, out);
+    poke(k + K_COUNT, n);
+    poke(k + K_LINK_COUNT, count);
+}
+fn link_at(k: u64, pos: u64) -> u64 {
+    let mut i = 0u64;
+    while i < links(k) { let l = link(k, i); if pos >= peek(l + L_START) && pos < peek(l + L_START) + peek(l + L_COUNT) { return i; } i += 1; }
+    NONE
+}
+
+// Layout: words wrapped to the width, each split where a link starts or ends.
+
+fn add_piece(k: u64, start: u64, count: u64, x: i64, y: i64, width: i64, l: u64) {
+    let n = peek(k + K_PIECE_COUNT);
+    if n + 1 > peek(k + K_PIECE_ROOM) {
+        let room = if peek(k + K_PIECE_ROOM) == 0 { 32 } else { 2 * peek(k + K_PIECE_ROOM) };
+        let a = keep(P_SIZE * room);
+        if peek(k + K_PIECES) != 0 { copy(a, peek(k + K_PIECES), P_SIZE * n); give_back(peek(k + K_PIECES)); }
+        poke(k + K_PIECES, a);
+        poke(k + K_PIECE_ROOM, room);
+    }
+    let p = piece(k, n);
+    poke(p + P_START, start); poke(p + P_COUNT, count); poke(p + P_X, x as u64); poke(p + P_Y, y as u64); poke(p + P_W, width as u64); poke(p + P_LINK, l);
+    poke(k + K_PIECE_COUNT, n + 1);
+}
+fn layout<S: Sys>(s: &S, w: u64, k: u64, width: i64) -> (i64, i64) {
+    poke(k + K_PIECE_COUNT, 0);
+    let t = text(k);
+    let lh = common::line_height(s, w);
+    let font = common::font(s, w);
+    let mut x = 0i64;
+    let mut y = 0i64;
+    let mut widest = 0i64;
+    let mut i = 0u64;
+    while i < t.count {
+        let c = t.get(i);
+        if c == 13 || c == 10 {
+            if c == 13 && i + 1 < t.count && t.get(i + 1) == 10 { i += 1; }
+            x = 0; y += lh; i += 1;
+            continue;
+        }
+        // A word with the spaces after it, cut where the link it belongs to changes.
+        let l = link_at(k, i);
+        let mut j = i;
+        while j < t.count && t.get(j) != 32 && t.get(j) != 13 && t.get(j) != 10 && link_at(k, j) == l { j += 1; }
+        while j < t.count && t.get(j) == 32 && link_at(k, j) == l { j += 1; }
+        if j == i { j = i + 1; }
+        let word = Wide { at: t.at + 2 * i, count: j - i };
+        let ww = crate::gdi::text_width(s, font, word, 0);
+        // Trailing spaces don't make a word wrap.
+        let mut core = j;
+        while core > i && t.get(core - 1) == 32 { core -= 1; }
+        let cw = if core == j { ww } else { crate::gdi::text_width(s, font, Wide { at: t.at + 2 * i, count: core - i }, 0) };
+        if x > 0 && width > 0 && x + cw > width { x = 0; y += lh; }
+        add_piece(k, i, j - i, x, y, ww, l);
+        x += ww;
+        if x > widest { widest = x; }
+        i = j;
+    }
+    if t.count > 0 { y += lh; }
+    // LWS_RIGHT: each line against the right edge.
+    if peek(w + W_STYLE) & LWS_RIGHT != 0 && width > 0 {
+        let n = peek(k + K_PIECE_COUNT);
+        let mut a = 0u64;
+        while a < n {
+            let line = peek(piece(k, a) + P_Y);
+            let mut b = a;
+            let mut right = 0i64;
+            while b < n && peek(piece(k, b) + P_Y) == line { let p = piece(k, b); right = peek(p + P_X) as i64 + peek(p + P_W) as i64; b += 1; }
+            let shift = width - right;
+            let mut q = a;
+            while q < b { let p = piece(k, q); poke(p + P_X, (peek(p + P_X) as i64 + shift) as u64); q += 1; }
+            a = b;
+        }
+    }
+    poke(k + K_HEIGHT, y as u64);
+    poke(k + K_WIDTH, widest as u64);
+    (widest, y)
+}
+fn relayout<S: Sys>(s: &S, w: u64, k: u64) { let c = window::client_rect(w); let _ = layout(s, w, k, c.width()); }
+fn hit(k: u64, lh: i64, x: i64, y: i64) -> u64 {
+    let mut i = 0u64;
+    while i < peek(k + K_PIECE_COUNT) {
+        let p = piece(k, i);
+        let px = peek(p + P_X) as i64;
+        let py = peek(p + P_Y) as i64;
+        if peek(p + P_LINK) != NONE && x >= px && x < px + peek(p + P_W) as i64 && y >= py && y < py + lh { return peek(p + P_LINK); }
+        i += 1;
+    }
+    NONE
+}
+
+fn paint<S: Sys>(s: &S, w: u64, k: u64, dc: u64) {
+    let c = window::client_rect(w);
+    // WM_CTLCOLORSTATIC from the parent, unless transparent.
+    if peek(w + W_STYLE) & LWS_TRANSPARENT == 0 {
+        let brush = crate::controls::color_brush(s, w, dc, 0x138);
+        if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, c, brush); } else { look::fill(s, dc, c, common::FACE); }
+    }
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let lh = common::line_height(s, w);
+    let disabled = peek(w + W_STYLE) & window::WS_DISABLED != 0;
+    let t = text(k);
+    let mut i = 0u64;
+    while i < peek(k + K_PIECE_COUNT) {
+        let p = piece(k, i);
+        let (x, y, pw) = (peek(p + P_X) as i64, peek(p + P_Y) as i64, peek(p + P_W) as i64);
+        let l = peek(p + P_LINK);
+        let state = if l != NONE { peek(link(k, l) + L_STATE) } else { 0 };
+        let on = l != NONE && state & LIS_ENABLED != 0 && !disabled;
+        let color = if disabled { common::GRAY_TEXT } else if on { if state & LIS_VISITED != 0 { 0x8B1A55 } else { LINK } } else { { let v = crate::gdi::GetTextColor(s, dc).unwrap_or(0); if v == 0xFFFFFFFF { common::TEXT } else { v } } };
+        let _ = crate::gdi::SetTextColor(s, dc, color);
+        let word = Wide { at: t.at + 2 * peek(p + P_START), count: peek(p + P_COUNT) };
+        let _ = look::draw_text(s, dc, word, Rect::new(x, y, x + pw + 2, y + lh), 0x20 | 0x800 | 0x100);
+        if on {
+            // Underlined, but not under the spaces at its end unless the link goes on.
+            let mut core = peek(p + P_COUNT);
+            while core > 0 && peek16(word.at + 2 * (core - 1)) == 32 { core -= 1; }
+            let ul = if core == peek(p + P_COUNT) || link_at(k, peek(p + P_START) + peek(p + P_COUNT)) == l { pw } else { crate::gdi::text_width(s, common::font(s, w), Wide { at: word.at, count: core }, 0) };
+            look::line(s, dc, x, y + lh - 2, x + ul, y + lh - 2, color);
+        }
+        i += 1;
+    }
+    // The focused link's dotted rectangle, around its pieces.
+    let f = peek(k + K_FOCUS);
+    if f != NONE && window::GetFocus(s).unwrap_or(0) == handle(w) {
+        let mut j = 0u64;
+        while j < peek(k + K_PIECE_COUNT) {
+            let p = piece(k, j);
+            if peek(p + P_LINK) == f { let x = peek(p + P_X) as i64; let y = peek(p + P_Y) as i64; look::focus_rect(s, dc, Rect::new(x - 1, y, x + peek(p + P_W) as i64 + 1, y + lh)); }
+            j += 1;
+        }
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+}
+
+/// NM_CLICK or NM_RETURN: NMLINK's LITEM at 24 (mask 24, iLink 28, state 32, stateMask 36, szID 40, szUrl 136).
+fn tell<S: Sys>(s: &S, w: u64, k: u64, code: u64, i: u64) {
+    let l = link(k, i);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 4304);
+    fill(nm + 24, 0, 4280);
+    poke32(nm + 24, 1 | 2 | 4 | 8);
+    poke32(nm + 28, i);
+    poke32(nm + 32, peek(l + L_STATE));
+    poke32(nm + 36, 0xFFFFFFFF);
+    copy(nm + 40, l + L_ID, 2 * 48);
+    copy(nm + 136, l + L_URL, 2 * 2084);
+    let _ = common::send_notify(s, w, 0, nm);
+    window::room_back(s, mark);
+}
+fn set_focus_link<S: Sys>(s: &S, w: u64, k: u64, i: u64) {
+    let old = peek(k + K_FOCUS);
+    if old != NONE && old < links(k) { let l = link(k, old); poke(l + L_STATE, peek(l + L_STATE) & !LIS_FOCUSED); }
+    poke(k + K_FOCUS, i);
+    if i != NONE && i < links(k) { let l = link(k, i); poke(l + L_STATE, peek(l + L_STATE) | LIS_FOCUSED); }
+    redraw(s, w);
+}
+fn next_link(k: u64, from: u64, back: bool) -> u64 {
+    let n = links(k);
+    if n == 0 { return NONE; }
+    let mut i = from;
+    let mut tries = 0u64;
+    loop {
+        i = if back { if i == NONE || i == 0 { if i == 0 { return NONE; } n - 1 } else { i - 1 } } else if i == NONE { 0 } else { i + 1 };
+        if i >= n { return NONE; }
+        if peek(link(k, i) + L_STATE) & LIS_ENABLED != 0 { return i; }
+        tries += 1;
+        if tries > n { return NONE; }
+    }
+}
+/// LITEM's fields, set or read: LIF_ITEMINDEX 1, STATE 2, ITEMID 4, URL 8; by index, or by id.
+fn item<S: Sys>(s: &S, w: u64, k: u64, at: u64, set: bool) -> Answer {
+    if at == 0 { return Ok(0); }
+    let mask = s.r32(at)?;
+    let mut i = NONE;
+    if mask & 1 != 0 { i = s.r32(at + 4)?; }
+    else if mask & 4 != 0 {
+        let id = s.span(at + 16, 96, READ)?;
+        let mut j = 0u64;
+        while j < links(k) { if crate::text::same(Wide { at: id, count: common::length(id, 48) }, Wide { at: link(k, j) + L_ID, count: common::length(link(k, j) + L_ID, 48) }) { i = j; break; } j += 1; }
+    }
+    if i >= links(k) { return Ok(0); }
+    let l = link(k, i);
+    if set {
+        if mask & 2 != 0 { let m2 = s.r32(at + 12)?; poke(l + L_STATE, (peek(l + L_STATE) & !m2) | (s.r32(at + 8)? & m2)); }
+        if mask & 4 != 0 && mask & 1 != 0 { copy(l + L_ID, s.span(at + 16, 96, READ)?, 96); poke16(l + L_ID + 94, 0); }
+        if mask & 8 != 0 { copy(l + L_URL, s.span(at + 112, 2 * 2084, READ)?, 2 * 2084); poke16(l + L_URL + 2 * 2083, 0); }
+        redraw(s, w);
+    } else {
+        if mask & 2 != 0 { let m2 = s.r32(at + 12)?; s.w32(at + 8, peek(l + L_STATE) & m2)?; }
+        if mask & 4 != 0 { copy(s.span(at + 16, 96, WRITE)?, l + L_ID, 96); }
+        if mask & 8 != 0 { copy(s.span(at + 112, 2 * 2084, WRITE)?, l + L_URL, 2 * 2084); }
+    }
+    Ok(1)
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let k = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => {
+            common::created(s, w);
+            let t = Wide { at: peek(w + window::W_TEXT), count: peek(w + window::W_TEXT_COUNT) };
+            parse(k, t);
+            relayout(s, w, k);
+            Ok(0)
+        }
+        0x0C => {
+            let r = crate::defproc::def(s, hw, m, wp, lp, false)?;
+            let t = Wide { at: peek(w + window::W_TEXT), count: peek(w + window::W_TEXT_COUNT) };
+            parse(k, t);
+            poke(k + K_FOCUS, NONE);
+            relayout(s, w, k);
+            redraw(s, w);
+            Ok(r)
+        }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, k, dc); end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x05 => { relayout(s, w, k); redraw(s, w); Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); relayout(s, w, k); redraw(s, w); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x87 => Ok(1 | 2 | 0x80),
+        0x07 => {
+            if peek(k + K_FOCUS) == NONE {
+                // From behind with Shift+Tab: the last link.
+                let back = common::key_down(s, 0x10) && common::key_down(s, 0x09);
+                set_focus_link(s, w, k, next_link(k, NONE, back));
+            } else { redraw(s, w); }
+            Ok(0)
+        }
+        0x08 => { redraw(s, w); Ok(0) }
+        0x20 => {
+            if lp & 0xFFFF == 1 && peek(k + K_HOT) != NONE {
+                let c = crate::icons::LoadCursorW(s, 0, 32649)?;
+                let _ = crate::icons::SetCursor(s, c);
+                return Ok(1);
+            }
+            crate::defproc::def(s, hw, m, wp, lp, false)
+        }
+        0x200 => {
+            let i = hit(k, common::line_height(s, w), common::x_of(lp), common::y_of(lp));
+            let target = if i != NONE && peek(link(k, i) + L_STATE) & LIS_ENABLED != 0 { i } else { NONE };
+            if target != peek(k + K_HOT) {
+                let old = peek(k + K_HOT);
+                if old != NONE && old < links(k) { let l = link(k, old); poke(l + L_STATE, peek(l + L_STATE) & !LIS_HOTTRACK); }
+                if target != NONE { let l = link(k, target); poke(l + L_STATE, peek(l + L_STATE) | LIS_HOTTRACK); }
+                poke(k + K_HOT, target);
+                redraw(s, w);
+                let mark = window::room_mark(s);
+                let tme = window::room(s, 24);
+                poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, hw); poke32(tme + 16, 0);
+                let _ = window::TrackMouseEvent(s, tme);
+                window::room_back(s, mark);
+            }
+            Ok(0)
+        }
+        0x2A3 => {
+            let old = peek(k + K_HOT);
+            if old != NONE && old < links(k) { let l = link(k, old); poke(l + L_STATE, peek(l + L_STATE) & !LIS_HOTTRACK); }
+            poke(k + K_HOT, NONE);
+            redraw(s, w);
+            Ok(0)
+        }
+        0x201 => {
+            let i = hit(k, common::line_height(s, w), common::x_of(lp), common::y_of(lp));
+            if i != NONE && peek(link(k, i) + L_STATE) & LIS_ENABLED != 0 {
+                poke(k + K_PRESSED, i);
+                let _ = window::SetFocus(s, hw)?;
+                set_focus_link(s, w, k, i);
+                let _ = window::SetCapture(s, hw)?;
+            }
+            Ok(0)
+        }
+        0x202 => {
+            let pressed = peek(k + K_PRESSED);
+            if pressed == NONE { return Ok(0); }
+            poke(k + K_PRESSED, NONE);
+            let _ = window::ReleaseCapture(s)?;
+            let i = hit(k, common::line_height(s, w), common::x_of(lp), common::y_of(lp));
+            if i == pressed { tell(s, w, k, common::NM_CLICK, i); }
+            Ok(0)
+        }
+        0x100 => {
+            let vk = wp & 0xFF;
+            if vk == 0x09 {
+                let back = common::key_down(s, 0x10);
+                let next = next_link(k, peek(k + K_FOCUS), back);
+                if next == NONE {
+                    // Past the last link: on to the next control of the dialog.
+                    poke(k + K_FOCUS, NONE);
+                    let p = common::parent_of(w);
+                    if p != 0 { let _ = window::send(s, p, 0x28, if back { 1 } else { 0 }, 0)?; }
+                    return Ok(0);
+                }
+                set_focus_link(s, w, k, next);
+                return Ok(0);
+            }
+            if (vk == 0x0D && peek(w + W_STYLE) & LWS_IGNORERETURN == 0) || vk == 0x20 {
+                let f = peek(k + K_FOCUS);
+                if f != NONE && f < links(k) { tell(s, w, k, if vk == 0x0D { common::NM_RETURN } else { common::NM_CLICK }, f); }
+                return Ok(0);
+            }
+            Ok(0)
+        }
+        // LM_HITTEST: LHITTESTINFO's pt 0, item 8.
+        0x700 => {
+            if lp == 0 { return Ok(0); }
+            let (x, y) = (signed32(s.r32(lp)?) as i64, signed32(s.r32(lp + 4)?) as i64);
+            let i = hit(k, common::line_height(s, w), x, y);
+            if i == NONE { return Ok(0); }
+            let l = link(k, i);
+            s.w32(lp + 8, 1 | 2 | 4 | 8)?; s.w32(lp + 12, i)?; s.w32(lp + 16, peek(l + L_STATE))?; s.w32(lp + 20, 0xFFFFFFFF)?;
+            copy(s.span(lp + 24, 96, WRITE)?, l + L_ID, 96);
+            copy(s.span(lp + 120, 2 * 2084, WRITE)?, l + L_URL, 2 * 2084);
+            Ok(1)
+        }
+        // LM_GETIDEALHEIGHT (and LM_GETIDEALSIZE): the height for a width, the size into a SIZE.
+        0x701 => {
+            let width = if wp == 0 { window::client_rect(w).width() } else { wp as i64 };
+            let (x, y) = layout(s, w, k, width);
+            if lp != 0 { s.w32(lp, x as u64)?; s.w32(lp + 4, y as u64)?; }
+            relayout(s, w, k);
+            Ok(y as u64)
+        }
+        0x702 => item(s, w, k, lp, true),
+        0x703 => item(s, w, k, lp, false),
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

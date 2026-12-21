@@ -1,0 +1,160 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C runtime's console keys: _getch and _kbhit and their kin, which read keys one at a time from the
+//! console, without echo and without waiting for a line, as games and text programs do for their menus.
+//!
+//! They take the console's key records, as ReadConsoleInput does. A key with a character gives it; one without,
+//! such as an arrow or a function key, gives 0xE0 or 0, then its scan code on the next call, as Microsoft's page
+//! on _getch says. A character that the code page makes two bytes gives them one at a time.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::crt;
+use crate::text;
+
+const BACK: u64 = crt::CONSOLE_BACK;
+const WIDE_BACK: u64 = crt::CONSOLE_WIDE_BACK;
+const SET: u64 = 0x100000000;
+
+/// A key without a character: its scan code, and whether it is one of the keys that come after 0xE0. 0 for a
+/// key that gives nothing, as Shift does alone.
+fn extended(vk: u64, scan: u64) -> (u64, bool) {
+    let table: u64 = match vk {
+        0x21 => 0x49, 0x22 => 0x51, 0x23 => 0x4F, 0x24 => 0x47, 0x25 => 0x4B, 0x26 => 0x48, 0x27 => 0x4D, 0x28 => 0x50,
+        0x2D => 0x52, 0x2E => 0x53,
+        0x70 => 0x3B, 0x71 => 0x3C, 0x72 => 0x3D, 0x73 => 0x3E, 0x74 => 0x3F, 0x75 => 0x40, 0x76 => 0x41, 0x77 => 0x42,
+        0x78 => 0x43, 0x79 => 0x44, 0x7A => 0x85, 0x7B => 0x86,
+        _ => 0,
+    };
+    if table == 0 { return (0, false); }
+    let code = if scan != 0 && vk < 0x70 { scan } else { table };
+    (code, vk < 0x70)
+}
+/// The next key that gives something: its character, or for a key without one the 0 or 0xE0 and its code.
+/// None, without waiting, when there is none yet.
+fn next_key<S: Sys>(s: &S, wait: bool) -> Result<Option<(u64, u64, bool)>, Fault> {
+    loop {
+        if !wait {
+            let n = match crate::console::record_count(s) { Ok(n) => n, Err(_) => 0 };
+            if n == 0 { return Ok(None); }
+        }
+        let (at, n) = match crate::console::take_records(s, 1, false, false, true) { Ok(r) => r, Err(_) => return Ok(None) };
+        if n == 0 { if wait { continue; } return Ok(None); }
+        if peek16(at) != 1 || peek32(at + 4) == 0 { continue; }
+        let unit = peek16(at + 14);
+        if unit != 0 { return Ok(Some((unit, 0, false))); }
+        let (code, after_e0) = extended(peek16(at + 10), peek16(at + 12));
+        if code != 0 { return Ok(Some((0, code, after_e0))); }
+    }
+}
+/// Whether a key that gives something is waiting, with those that give nothing taken away.
+fn waiting<S: Sys>(s: &S) -> bool {
+    loop {
+        let n = match crate::console::record_count(s) { Ok(n) => n, Err(_) => 0 };
+        if n == 0 { return false; }
+        let (at, got) = match crate::console::take_records(s, 1, false, true, false) { Ok(r) => r, Err(_) => return false };
+        if got == 0 { return false; }
+        if peek16(at) == 1 && peek32(at + 4) != 0 {
+            if peek16(at + 14) != 0 { return true; }
+            let (code, _) = extended(peek16(at + 10), peek16(at + 12));
+            if code != 0 { return true; }
+        }
+        let _ = crate::console::take_records(s, 1, false, false, false);
+    }
+}
+
+fn get<S: Sys>(s: &S, wide: bool) -> Answer {
+    let field = if wide { WIDE_BACK } else { BACK };
+    let back = crt::c(s, field);
+    if back & SET != 0 { crt::set_c(s, field, 0); return Ok(back & 0xFFFF); }
+    match next_key(s, true)? {
+        None => Ok(if wide { 0xFFFF } else { 0xFFFFFFFF }),
+        Some((unit, code, after_e0)) => {
+            if unit == 0 {
+                crt::set_c(s, field, SET | code);
+                return Ok(if after_e0 { 0xE0 } else { 0 });
+            }
+            if wide { return Ok(unit); }
+            let w = scratch(s, 2);
+            poke16(w, unit);
+            let (at, size, _) = text::narrow(s, s.p(INPUT_PAGE), Wide { at: w, count: 1 }, 63);
+            if size == 0 { return Ok(63); }
+            if size > 1 { crt::set_c(s, field, SET | peek8(at + 1)); }
+            Ok(peek8(at))
+        }
+    }
+}
+pub fn _getch<S: Sys>(s: &S) -> Answer { get(s, false) }
+pub fn _getwch<S: Sys>(s: &S) -> Answer { get(s, true) }
+pub fn _getche<S: Sys>(s: &S) -> Answer {
+    let c = get(s, false)?;
+    if c != 0 && c != 0xE0 && c != 0xFFFFFFFF { let _ = crate::crt_io::_putch(s, c)?; }
+    Ok(c)
+}
+pub fn _getwche<S: Sys>(s: &S) -> Answer {
+    let c = get(s, true)?;
+    if c != 0 && c != 0xE0 && c != 0xFFFF { let _ = crate::crt_io::_putwch(s, c)?; }
+    Ok(c)
+}
+pub fn _kbhit<S: Sys>(s: &S) -> Answer {
+    if crt::c(s, BACK) & SET != 0 || crt::c(s, WIDE_BACK) & SET != 0 { return Ok(1); }
+    Ok(if waiting(s) { 1 } else { 0 })
+}
+/// Puts a character back for the next _getch; one at a time, as Windows has it.
+pub fn _ungetch<S: Sys>(s: &S, c: u64) -> Answer {
+    let c = c & 0xFFFFFFFF;
+    if c == 0xFFFFFFFF || crt::c(s, BACK) & SET != 0 { return Ok(0xFFFFFFFF); }
+    crt::set_c(s, BACK, SET | (c & 0xFF));
+    Ok(c & 0xFF)
+}
+pub fn _ungetwch<S: Sys>(s: &S, c: u64) -> Answer {
+    let c = c & 0xFFFF;
+    if c == 0xFFFF || crt::c(s, WIDE_BACK) & SET != 0 { return Ok(0xFFFF); }
+    crt::set_c(s, WIDE_BACK, SET | c);
+    Ok(c)
+}
+/// A line typed at the console, echoed, with Backspace taken back: into `at`, whose first byte is its room and
+/// second the length read; the text follows. The text's address.
+pub fn _cgets<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return crt::invalid(s, crt::EINVAL, 0); }
+    let room = s.r8(at)?;
+    let n = line(s, at + 2, if room == 0 { 0 } else { room - 1 }, 1)?;
+    s.w8(at + 1, n)?;
+    Ok(at + 2)
+}
+/// _cgets_s and _cgetws_s: into a buffer of `size` units; how many it read goes to `got`.
+pub fn _cgets_s<S: Sys>(s: &S, to: u64, size: u64, got: u64) -> Answer {
+    if to == 0 || got == 0 || size == 0 { return crt::invalid(s, crt::EINVAL, crt::EINVAL); }
+    let n = line(s, to, size - 1, 1)?;
+    s.w64(got, n)?;
+    Ok(0)
+}
+pub fn _cgetws_s<S: Sys>(s: &S, to: u64, size: u64, got: u64) -> Answer {
+    if to == 0 || got == 0 || size == 0 { return crt::invalid(s, crt::EINVAL, crt::EINVAL); }
+    let n = line(s, to, size - 1, 2)?;
+    s.w64(got, n)?;
+    Ok(0)
+}
+fn line<S: Sys>(s: &S, to: u64, most: u64, unit: u64) -> Answer {
+    let mut n = 0u64;
+    loop {
+        let c = if unit == 1 { get(s, false)? } else { get(s, true)? };
+        if c == 13 || c == 10 || c == 0xFFFFFFFF || c == 0xFFFF { break; }
+        if c == 0 || c == 0xE0 { let _ = if unit == 1 { get(s, false)? } else { get(s, true)? }; continue; }
+        if c == 8 {
+            if n > 0 {
+                n -= 1;
+                let _ = crate::crt_io::_putch(s, 8)?; let _ = crate::crt_io::_putch(s, 32)?; let _ = crate::crt_io::_putch(s, 8)?;
+            }
+            continue;
+        }
+        if n >= most { continue; }
+        if unit == 1 { s.w8(to + n, c)?; let _ = crate::crt_io::_putch(s, c)?; } else { s.w16(to + 2 * n, c)?; let _ = crate::crt_io::_putwch(s, c)?; }
+        n += 1;
+    }
+    if unit == 1 { s.w8(to + n, 0)?; } else { s.w16(to + 2 * n, 0)?; }
+    let _ = crate::crt_io::_putch(s, 13)?;
+    let _ = crate::crt_io::_putch(s, 10)?;
+    Ok(n)
+}

@@ -135,19 +135,12 @@ feclearexcept i32(i32) implemented
 fegetexceptflag i32(ptr,i32) implemented
 fesetexceptflag i32(ptr,i32) implemented
 __setusermatherr void(ptr) partial
-# Threads, programs that a program starts, and the console's keys aren't here yet.
+# Threads.
 _beginthread u64(ptr,u32,ptr) implemented
 _beginthreadex u64(ptr,u32,ptr,ptr,u32,ptr) implemented
 _endthread void() implemented
 _endthreadex void(u32) implemented
-_getch i32() stub 0 -
-_getche i32() stub 0 -
-_kbhit i32() stub 0 -
-_ungetch i32(i32) stub 0xFFFFFFFF -
 _set_se_translator ptr(ptr) stub 0 -
-__CxxFrameHandler i32(ptr,ptr,ptr,ptr) stub 1 -
-__CxxFrameHandler2 i32(ptr,ptr,ptr,ptr) stub 1 -
-__CxxFrameHandler3 i32(ptr,ptr,ptr,ptr) stub 1 -
 
 
 module crt_process crt
@@ -817,7 +810,10 @@ module vcrt crt
 __intrinsic_setjmp i32(ptr,ptr) implemented
 __intrinsic_setjmpex i32(ptr,ptr) implemented
 longjmp void(ptr,i32) implemented
-_CxxThrowException void(ptr,ptr) partial
+_CxxThrowException void(ptr,ptr) implemented
+__CxxFrameHandler i32(ptr,ptr,ptr,ptr) implemented
+__CxxFrameHandler2 i32(ptr,ptr,ptr,ptr) implemented
+__CxxFrameHandler3 i32(ptr,ptr,ptr,ptr) implemented
 __DestructExceptionObject void(ptr) implemented
 __std_exception_copy void(ptr,ptr) implemented
 __std_exception_destroy void(ptr) implemented
@@ -826,11 +822,11 @@ __std_type_info_hash u64(ptr) implemented
 __std_type_info_name ptr(ptr,ptr) partial
 __std_type_info_destroy_list void(ptr) partial
 __std_terminate void() implemented
-__current_exception ptr() partial
-__current_exception_context ptr() partial
+__current_exception ptr() implemented
+__current_exception_context ptr() implemented
 __processing_throw ptr() partial
-__uncaught_exception bool() partial
-__uncaught_exceptions i32() partial
+__uncaught_exception bool() implemented
+__uncaught_exceptions i32() implemented
 _is_exception_typeof i32(ptr,ptr) partial
 
 # What the API set api-ms-win-crt-private has beside its own.
@@ -862,3 +858,20 @@ _heapwalk i32(ptr) stub 0xFFFFFFFFFFFFFFFB -
 
 module crt_time crt
 _strftime_l u64(ptr,u64,str,ptr,ptr) partial
+
+module conio crt
+_getch i32() implemented
+_getwch u16() implemented
+_getche i32() implemented
+_getwche u16() implemented
+_kbhit i32() implemented
+_ungetch i32(i32) implemented
+_ungetwch u16(u16) implemented
+_cgets_s i32(ptr,u64,ptr) implemented
+_cgetws_s i32(ptr,u64,ptr) implemented
+_getch_nolock = ucrtbase._getch
+_getwch_nolock = ucrtbase._getwch
+_getche_nolock = ucrtbase._getche
+_getwche_nolock = ucrtbase._getwche
+_ungetch_nolock = ucrtbase._ungetch
+_ungetwch_nolock = ucrtbase._ungetwch

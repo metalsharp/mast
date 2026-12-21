@@ -1,0 +1,1350 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The tree view, SysTreeView32: items in a hierarchy that open and close, with text, images for normal, selected
+//! and expanded items, state images and check boxes, lines and buttons; selection by mouse and keys, incremental
+//! search, label editing, sorting, dragging's start; text, images and children asked of the parent by
+//! TVN_GETDISPINFO; custom draw. An item's handle is a number of the control's own, never reused while it lives.
+//! It lacks: several selected items (TVS_EX_MULTISELECT), info tips and tooltips for cut-off labels, and items of
+//! more than one row's height (iIntegral is kept but drawn as one row).
+
+use crate::common::{self, begin, end, redraw, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+// The tree's record.
+const T_ROOT: u64 = 0;
+const T_NODES: u64 = 8;
+const T_NODE_COUNT: u64 = 16;
+const T_NODE_ROOM: u64 = 24;
+const T_COUNT: u64 = 32;
+const T_SEL: u64 = 40;
+const T_DROP: u64 = 48;
+const T_TOP: u64 = 56;
+const T_X: u64 = 64;
+const T_INDENT: u64 = 72;
+const T_ITEM_H: u64 = 80;
+const T_NORMAL: u64 = 88;
+const T_STATE_IMAGES: u64 = 96;
+const T_BK: u64 = 104;
+const T_FG: u64 = 112;
+const T_LINE: u64 = 120;
+const T_MARK_COLOR: u64 = 128;
+const T_VIS: u64 = 136;
+const T_VIS_COUNT: u64 = 144;
+const T_VIS_ROOM: u64 = 152;
+const T_DIRTY: u64 = 160;
+const T_FLAGS: u64 = 168;
+const T_EDIT: u64 = 176;
+const T_EDIT_ITEM: u64 = 184;
+const T_DOWN: u64 = 192;
+const T_DOWN_X: u64 = 200;
+const T_DOWN_Y: u64 = 208;
+const T_SEARCH: u64 = 216;
+const T_SEARCH_N: u64 = 224;
+const T_SEARCH_TIME: u64 = 232;
+const T_HOT: u64 = 240;
+const T_EX: u64 = 248;
+const T_INSERT_MARK: u64 = 256;
+const T_MARK_AFTER: u64 = 264;
+const T_TIPS: u64 = 272;
+const T_SCROLL_TIME: u64 = 280;
+const T_WIDTH: u64 = 288;
+const T_INIT: u64 = 296;
+const T_DOWN_WAS: u64 = 304;
+const T_SIZE: u64 = 312;
+
+// A node.
+const N_ID: u64 = 0;
+const N_PARENT: u64 = 8;
+const N_FIRST: u64 = 16;
+const N_LAST: u64 = 24;
+const N_NEXT: u64 = 32;
+const N_PREV: u64 = 40;
+const N_TEXT: u64 = 48;
+const N_COUNT: u64 = 56;
+const N_IMAGE: u64 = 64;
+const N_SEL_IMAGE: u64 = 72;
+const N_EXP_IMAGE: u64 = 80;
+const N_STATE: u64 = 88;
+const N_PARAM: u64 = 96;
+const N_CHILDREN: u64 = 104;
+const N_INTEGRAL: u64 = 112;
+const N_LEVEL: u64 = 120;
+const N_VIS: u64 = 128;
+const N_STATE_EX: u64 = 136;
+const N_SIZE: u64 = 144;
+
+const F_FOCUS: u64 = 1;
+const F_NOREDRAW: u64 = 2;
+const F_CUSTOM: u64 = 4;
+
+const TVS_HASBUTTONS: u64 = 1;
+const TVS_HASLINES: u64 = 2;
+const TVS_LINESATROOT: u64 = 4;
+const TVS_EDITLABELS: u64 = 8;
+const TVS_DISABLEDRAGDROP: u64 = 0x10;
+const TVS_SHOWSELALWAYS: u64 = 0x20;
+const TVS_CHECKBOXES: u64 = 0x100;
+const TVS_TRACKSELECT: u64 = 0x200;
+const TVS_SINGLEEXPAND: u64 = 0x400;
+const TVS_FULLROWSELECT: u64 = 0x1000;
+const TVS_NOSCROLL: u64 = 0x2000;
+const TVS_NOHSCROLL: u64 = 0x8000;
+
+const TVIF_TEXT: u64 = 1;
+const TVIF_IMAGE: u64 = 2;
+const TVIF_PARAM: u64 = 4;
+const TVIF_STATE: u64 = 8;
+const TVIF_HANDLE: u64 = 0x10;
+const TVIF_SELECTEDIMAGE: u64 = 0x20;
+const TVIF_CHILDREN: u64 = 0x40;
+const TVIF_INTEGRAL: u64 = 0x80;
+const TVIF_STATEEX: u64 = 0x100;
+const TVIF_EXPANDEDIMAGE: u64 = 0x200;
+const TVIF_DI_SETITEM: u64 = 0x1000;
+
+const TVIS_SELECTED: u64 = 2;
+const TVIS_CUT: u64 = 4;
+const TVIS_DROPHILITED: u64 = 8;
+const TVIS_BOLD: u64 = 0x10;
+const TVIS_EXPANDED: u64 = 0x20;
+const TVIS_EXPANDEDONCE: u64 = 0x40;
+const TVIS_EXPANDPARTIAL: u64 = 0x80;
+const TVIS_OVERLAYMASK: u64 = 0xF00;
+const TVIS_STATEIMAGEMASK: u64 = 0xF000;
+
+const TVI_ROOT: u64 = 0xFFFFFFFFFFFF0000;
+const TVI_FIRST: u64 = 0xFFFFFFFFFFFF0001;
+const TVI_LAST: u64 = 0xFFFFFFFFFFFF0002;
+const TVI_SORT: u64 = 0xFFFFFFFFFFFF0003;
+const CALLBACK_IMAGE: u64 = 0xFFFFFFFF;
+const CHILDREN_CALLBACK: u64 = 0xFFFFFFFF;
+const CHILDREN_AUTO: u64 = 0xFFFFFFFE;
+
+// Notifications, ANSI; the Unicode ones are 49 lower.
+const TVN_SELCHANGINGA: u64 = 0xFFFFFE6F;
+const TVN_SELCHANGEDA: u64 = 0xFFFFFE6E;
+const TVN_GETDISPINFOA: u64 = 0xFFFFFE6D;
+const TVN_SETDISPINFOA: u64 = 0xFFFFFE6C;
+const TVN_ITEMEXPANDINGA: u64 = 0xFFFFFE6B;
+const TVN_ITEMEXPANDEDA: u64 = 0xFFFFFE6A;
+const TVN_BEGINDRAGA: u64 = 0xFFFFFE69;
+const TVN_BEGINRDRAGA: u64 = 0xFFFFFE68;
+const TVN_DELETEITEMA: u64 = 0xFFFFFE67;
+const TVN_BEGINLABELEDITA: u64 = 0xFFFFFE66;
+const TVN_ENDLABELEDITA: u64 = 0xFFFFFE65;
+const TVN_KEYDOWN: u64 = 0xFFFFFE64;
+const TVN_SINGLEEXPAND: u64 = 0xFFFFFE61;
+const TVC_UNKNOWN: u64 = 0;
+const TVC_BYMOUSE: u64 = 1;
+const TVC_BYKEYBOARD: u64 = 2;
+const EDIT_TIMER: u64 = 0x5445;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const BUTTON: i64 = 16;
+
+fn make(w: u64) -> u64 {
+    let t = common::state(w, T_SIZE);
+    if peek(t + T_INIT) == 0 {
+        poke(t + T_INIT, 1);
+        let root = keep(N_SIZE);
+        poke(root + N_STATE, TVIS_EXPANDED | TVIS_EXPANDEDONCE);
+        poke(root + N_LEVEL, NONE);
+        poke(t + T_ROOT, root);
+        poke(t + T_INDENT, 19);
+        poke(t + T_BK, 0xFFFFFFFF);
+        poke(t + T_FG, 0xFFFFFFFF);
+        poke(t + T_LINE, 0xFF000000);
+        poke(t + T_MARK_COLOR, 0);
+        poke(t + T_SEARCH, keep(2 * 64));
+        poke(t + T_DIRTY, 1);
+        poke(t + T_SCROLL_TIME, 200);
+    }
+    t
+}
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn root(t: u64) -> u64 { peek(t + T_ROOT) }
+fn focused(t: u64) -> bool { peek(t + T_FLAGS) & F_FOCUS != 0 }
+fn tree_redraw<S: Sys>(s: &S, w: u64, t: u64) { if peek(t + T_FLAGS) & F_NOREDRAW == 0 { redraw(s, w); } }
+
+// Handles: a node's number is its handle; 0 is none.
+
+fn node(t: u64, h: u64) -> u64 {
+    if h == TVI_ROOT { return root(t); }
+    if h == 0 || h > peek(t + T_NODE_COUNT) { return 0; }
+    peek(peek(t + T_NODES) + 8 * (h - 1))
+}
+fn id(n: u64) -> u64 { peek(n + N_ID) }
+fn new_node(t: u64) -> u64 {
+    let c = peek(t + T_NODE_COUNT);
+    if c + 1 > peek(t + T_NODE_ROOM) {
+        let room = if peek(t + T_NODE_ROOM) == 0 { 64 } else { 2 * peek(t + T_NODE_ROOM) };
+        let a = keep(8 * room);
+        if peek(t + T_NODES) != 0 { copy(a, peek(t + T_NODES), 8 * c); give_back(peek(t + T_NODES)); }
+        poke(t + T_NODES, a);
+        poke(t + T_NODE_ROOM, room);
+    }
+    let n = keep(N_SIZE);
+    poke(n + N_ID, c + 1);
+    poke(peek(t + T_NODES) + 8 * c, n);
+    poke(t + T_NODE_COUNT, c + 1);
+    poke(t + T_COUNT, peek(t + T_COUNT) + 1);
+    n
+}
+
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let t = peek(w + window::W_STATE);
+    if t == 0 { return; }
+    let mut i = 0u64;
+    while i < peek(t + T_NODE_COUNT) {
+        let n = peek(peek(t + T_NODES) + 8 * i);
+        if n != 0 { drop_text(peek(n + N_TEXT)); give_back(n); }
+        i += 1;
+    }
+    if peek(t + T_NODES) != 0 { give_back(peek(t + T_NODES)); }
+    if peek(t + T_VIS) != 0 { give_back(peek(t + T_VIS)); }
+    give_back(root(t));
+    give_back(peek(t + T_SEARCH));
+    give_back(t);
+    poke(w + window::W_STATE, 0);
+    let _ = s;
+}
+
+// The tree's shape.
+
+fn expanded(n: u64) -> bool { peek(n + N_STATE) & TVIS_EXPANDED != 0 }
+/// Whether an item shows a button: children, or the parent says it has some.
+fn has_children<S: Sys>(s: &S, w: u64, t: u64, n: u64) -> bool {
+    if peek(n + N_FIRST) != 0 { return true; }
+    let c = peek(n + N_CHILDREN);
+    if c == CHILDREN_CALLBACK {
+        let mark = window::room_mark(s);
+        let (_, _, _, _, k) = ask(s, w, t, n, TVIF_CHILDREN);
+        window::room_back(s, mark);
+        return k != 0;
+    }
+    c != 0 && c != CHILDREN_AUTO
+}
+/// The next item shown after this one: its first child if open, its next sibling, or an ancestor's.
+fn next_shown(t: u64, n: u64) -> u64 {
+    if peek(n + N_FIRST) != 0 && expanded(n) { return peek(n + N_FIRST); }
+    let mut k = n;
+    while k != 0 && k != root(t) {
+        if peek(k + N_NEXT) != 0 { return peek(k + N_NEXT); }
+        k = peek(k + N_PARENT);
+    }
+    0
+}
+/// Whether all of an item's ancestors are open.
+fn shown(t: u64, n: u64) -> bool {
+    let mut k = peek(n + N_PARENT);
+    while k != 0 && k != root(t) { if !expanded(k) { return false; } k = peek(k + N_PARENT); }
+    true
+}
+fn rebuild(t: u64) {
+    if peek(t + T_DIRTY) == 0 { return; }
+    poke(t + T_DIRTY, 0);
+    let mut n = peek(root(t) + N_FIRST);
+    let mut c = 0u64;
+    while n != 0 {
+        if c + 1 > peek(t + T_VIS_ROOM) {
+            let room = if peek(t + T_VIS_ROOM) == 0 { 64 } else { 2 * peek(t + T_VIS_ROOM) };
+            let a = keep(8 * room);
+            if peek(t + T_VIS) != 0 { copy(a, peek(t + T_VIS), 8 * c); give_back(peek(t + T_VIS)); }
+            poke(t + T_VIS, a);
+            poke(t + T_VIS_ROOM, room);
+        }
+        poke(peek(t + T_VIS) + 8 * c, n);
+        poke(n + N_VIS, c);
+        c += 1;
+        n = next_shown(t, n);
+    }
+    poke(t + T_VIS_COUNT, c);
+}
+fn vis_count(t: u64) -> u64 { rebuild(t); peek(t + T_VIS_COUNT) }
+fn vis(t: u64, i: u64) -> u64 { rebuild(t); if i < peek(t + T_VIS_COUNT) { peek(peek(t + T_VIS) + 8 * i) } else { 0 } }
+fn index_of(t: u64, n: u64) -> u64 { rebuild(t); if n == 0 || !shown(t, n) { NONE } else { peek(n + N_VIS) } }
+fn dirty(t: u64) { poke(t + T_DIRTY, 1); }
+
+// What items hold, asking the parent for what it keeps.
+
+/// Text, image, selected image, state and children: TVN_GETDISPINFO for what is LPSTR_TEXTCALLBACK and the like.
+/// The text is in the guest's room.
+fn ask<S: Sys>(s: &S, w: u64, t: u64, n: u64, want: u64) -> (Wide, u64, u64, u64, u64) {
+    let mut text = wide(peek(n + N_TEXT), peek(n + N_COUNT));
+    let mut image = peek(n + N_IMAGE);
+    let mut sel_image = peek(n + N_SEL_IMAGE);
+    let state = peek(n + N_STATE);
+    let mut children = peek(n + N_CHILDREN);
+    let mut need = 0u64;
+    if want & TVIF_TEXT != 0 && peek(n + N_TEXT) == common::CALLBACK { need |= TVIF_TEXT; }
+    if want & TVIF_IMAGE != 0 && image == CALLBACK_IMAGE { need |= TVIF_IMAGE; }
+    if want & TVIF_SELECTEDIMAGE != 0 && sel_image == CALLBACK_IMAGE { need |= TVIF_SELECTEDIMAGE; }
+    if want & TVIF_CHILDREN != 0 && children == CHILDREN_CALLBACK { need |= TVIF_CHILDREN; }
+    if need == 0 { return (text, image, sel_image, state, children); }
+    let ansi = common::ansi(w);
+    // NMTVDISPINFO: TVITEM at 24: mask 0, hItem 8, state 16, stateMask 20, pszText 24, cchTextMax 32, iImage 36,
+    // iSelectedImage 40, cChildren 44, lParam 48.
+    let nm = common::header(s, w, if ansi { TVN_GETDISPINFOA } else { TVN_GETDISPINFOA - 49 }, 24 + 56 + 2 * 520);
+    let tv = nm + 24;
+    let buf = nm + 24 + 56;
+    fill(tv, 0, 56);
+    poke16(buf, 0);
+    poke32(tv, need);
+    poke(tv + 8, id(n));
+    poke32(tv + 16, state);
+    poke32(tv + 20, 0xFFFF);
+    poke(tv + 24, buf);
+    poke32(tv + 32, 520);
+    poke32(tv + 36, image & 0xFFFFFFFF);
+    poke32(tv + 40, sel_image & 0xFFFFFFFF);
+    poke32(tv + 44, children & 0xFFFFFFFF);
+    poke(tv + 48, peek(n + N_PARAM));
+    let _ = common::send_notify(s, w, 0, nm);
+    if need & TVIF_TEXT != 0 {
+        let at = peek(tv + 24);
+        text = Wide { at: 0, count: 0 };
+        if at != 0 && at != common::CALLBACK {
+            text = if ansi { crate::k_base::narrow_in(s, at).unwrap_or(Wide { at: 0, count: 0 }) } else { s.wide(at).unwrap_or(Wide { at: 0, count: 0 }) };
+        }
+    }
+    if need & TVIF_IMAGE != 0 { image = peek32(tv + 36); }
+    if need & TVIF_SELECTEDIMAGE != 0 { sel_image = peek32(tv + 40); }
+    if need & TVIF_CHILDREN != 0 { children = peek32(tv + 44); }
+    // TVIF_DI_SETITEM: what it gave becomes the item's own.
+    if peek32(tv) & TVIF_DI_SETITEM != 0 {
+        if need & TVIF_TEXT != 0 { drop_text(peek(n + N_TEXT)); let k = crate::own::keep_wide(text); poke(n + N_TEXT, k.at); poke(n + N_COUNT, k.count); }
+        if need & TVIF_IMAGE != 0 { poke(n + N_IMAGE, image); }
+        if need & TVIF_SELECTEDIMAGE != 0 { poke(n + N_SEL_IMAGE, sel_image); }
+        if need & TVIF_CHILDREN != 0 { poke(n + N_CHILDREN, children); }
+    }
+    (text, image, sel_image, state, children)
+}
+fn text_of<S: Sys>(s: &S, w: u64, t: u64, n: u64) -> Wide { let (x, _, _, _, _) = ask(s, w, t, n, TVIF_TEXT); x }
+
+// Metrics.
+
+fn image_size<S: Sys>(s: &S, h: u64) -> (i64, i64) { let il = crate::imagelist::list(s, h); if il == 0 { (0, 0) } else { crate::imagelist::size(il) } }
+fn state_size<S: Sys>(s: &S, w: u64, t: u64) -> (i64, i64) {
+    if peek(t + T_STATE_IMAGES) != 0 { return image_size(s, peek(t + T_STATE_IMAGES)); }
+    if st(w) & TVS_CHECKBOXES != 0 { (16, 16) } else { (0, 0) }
+}
+fn row_height<S: Sys>(s: &S, w: u64, t: u64) -> i64 {
+    if peek(t + T_ITEM_H) != 0 { return peek(t + T_ITEM_H) as i64; }
+    let mut h = common::line_height(s, w) + 3;
+    let (_, ih) = image_size(s, peek(t + T_NORMAL));
+    if ih + 1 > h { h = ih + 1; }
+    let (_, sh) = state_size(s, w, t);
+    if sh + 1 > h { h = sh + 1; }
+    if h < 16 { 16 } else { h }
+}
+fn rows_shown<S: Sys>(s: &S, w: u64, t: u64) -> u64 {
+    let n = window::client_rect(w).height() / row_height(s, w, t);
+    if n < 1 { 1 } else { n as u64 }
+}
+fn level(t: u64, n: u64) -> i64 {
+    let mut l = 0i64;
+    let mut k = peek(n + N_PARENT);
+    while k != 0 && k != root(t) { l += 1; k = peek(k + N_PARENT); }
+    l
+}
+fn indent(t: u64) -> i64 { peek(t + T_INDENT) as i64 }
+fn root_room(w: u64) -> bool { st(w) & TVS_LINESATROOT != 0 && st(w) & (TVS_HASLINES | TVS_HASBUTTONS) != 0 }
+/// The left of an item's indentation: where its button goes, before scrolling.
+fn indent_left(w: u64, t: u64, n: u64) -> i64 { (level(t, n) - if root_room(w) { 0 } else { 1 }) * indent(t) }
+/// An item's parts across its row: (button, state icon, icon, label).
+fn parts<S: Sys>(s: &S, w: u64, t: u64, n: u64, y: i64) -> (Rect, Rect, Rect, Rect) {
+    let rh = row_height(s, w, t);
+    let x0 = indent_left(w, t, n) - peek(t + T_X) as i64;
+    let button = Rect::new(x0, y, x0 + indent(t), y + rh);
+    let mut x = x0 + indent(t);
+    if level(t, n) == 0 && !root_room(w) { x = -(peek(t + T_X) as i64) + 2; }
+    let (cw, ch) = state_size(s, w, t);
+    let state_r = Rect::new(x, y + (rh - ch) / 2, x + cw, y + (rh - ch) / 2 + ch);
+    if cw > 0 { x += cw + 1; }
+    let (iw, ih) = image_size(s, peek(t + T_NORMAL));
+    let icon = Rect::new(x, y + (rh - ih) / 2, x + iw, y + (rh - ih) / 2 + ih);
+    if iw > 0 { x += iw + 3; }
+    let mark = window::room_mark(s);
+    let tw = common::text_width(s, w, text_of(s, w, t, n));
+    let bold = peek(n + N_STATE) & TVIS_BOLD != 0;
+    window::room_back(s, mark);
+    let label = Rect::new(x, y, x + tw + 6 + if bold { tw / 12 + 1 } else { 0 }, y + rh);
+    (button, state_r, icon, label)
+}
+fn row_top<S: Sys>(s: &S, w: u64, t: u64, i: u64) -> i64 { (i as i64 - peek(t + T_TOP) as i64) * row_height(s, w, t) }
+/// TVHT_ flags and the item at a point.
+fn hit<S: Sys>(s: &S, w: u64, t: u64, x: i64, y: i64) -> (u64, u64) {
+    let c = window::client_rect(w);
+    let mut flags = 0u64;
+    if y < c.t { flags |= 0x100; }
+    if y >= c.b { flags |= 0x200; }
+    if x < c.l { flags |= 0x800; }
+    if x >= c.r { flags |= 0x400; }
+    if flags != 0 { return (flags, 0); }
+    let rh = row_height(s, w, t);
+    let i = peek(t + T_TOP) + (y / rh) as u64;
+    let n = vis(t, i);
+    if n == 0 { return (1, 0); }
+    let (b, sr, ir, lr) = parts(s, w, t, n, row_top(s, w, t, i));
+    let f = if lr.has(x, y) { 4 } else if ir.width() > 0 && ir.has(x, y) { 2 } else if sr.width() > 0 && sr.has(x, y) { 0x40 }
+        else if b.has(x, y) && st(w) & TVS_HASBUTTONS != 0 && has_children(s, w, t, n) { 0x10 }
+        else if x < b.l || (x < lr.l) { 8 } else { 0x20 };
+    (f, n)
+}
+
+// Scrolling.
+
+fn update_bars<S: Sys>(s: &S, w: u64, t: u64) {
+    if st(w) & TVS_NOSCROLL != 0 || peek(t + T_FLAGS) & F_NOREDRAW != 0 { return; }
+    let rows = rows_shown(s, w, t);
+    common::set_scroll(s, w, 1, vis_count(t) as i64 - 1, rows as i64, peek(t + T_TOP) as i64);
+    if st(w) & TVS_NOHSCROLL == 0 {
+        let width = content_width(s, w, t);
+        common::set_scroll(s, w, 0, width - 1, window::client_rect(w).width(), peek(t + T_X) as i64);
+    }
+}
+/// The widest row shown, for the horizontal bar.
+fn content_width<S: Sys>(s: &S, w: u64, t: u64) -> i64 {
+    let mut most = 0i64;
+    let first = peek(t + T_TOP);
+    let last = first + rows_shown(s, w, t) + 1;
+    let mut i = first;
+    while i < last && i < vis_count(t) {
+        let n = vis(t, i);
+        let (_, _, _, lr) = parts(s, w, t, n, 0);
+        let v = lr.r + peek(t + T_X) as i64;
+        if v > most { most = v; }
+        i += 1;
+    }
+    if (peek(t + T_WIDTH) as i64) > most && peek(t + T_X) > 0 { most = peek(t + T_WIDTH) as i64; }
+    poke(t + T_WIDTH, most as u64);
+    most
+}
+fn set_top<S: Sys>(s: &S, w: u64, t: u64, top: i64) {
+    let most = vis_count(t) as i64 - rows_shown(s, w, t) as i64;
+    let v = if top > most { most } else { top };
+    let v = if v < 0 { 0 } else { v } as u64;
+    if v != peek(t + T_TOP) { poke(t + T_TOP, v); update_bars(s, w, t); tree_redraw(s, w, t); }
+}
+fn set_x<S: Sys>(s: &S, w: u64, t: u64, x: i64) {
+    let most = content_width(s, w, t) - window::client_rect(w).width();
+    let v = if x > most { most } else { x };
+    let v = if v < 0 { 0 } else { v } as u64;
+    if v != peek(t + T_X) { poke(t + T_X, v); update_bars(s, w, t); tree_redraw(s, w, t); }
+}
+/// Opens an item's ancestors and scrolls it into view.
+fn ensure_visible<S: Sys>(s: &S, w: u64, t: u64, n: u64) -> bool {
+    let mut opened = false;
+    let mut k = peek(n + N_PARENT);
+    while k != 0 && k != root(t) {
+        if !expanded(k) { let _ = expand(s, w, t, k, 2, TVC_UNKNOWN, true); opened = true; }
+        k = peek(k + N_PARENT);
+    }
+    let i = index_of(t, n);
+    if i == NONE { return opened; }
+    let top = peek(t + T_TOP);
+    let rows = rows_shown(s, w, t);
+    if i < top { set_top(s, w, t, i as i64); } else if i >= top + rows { set_top(s, w, t, (i + 1 - rows) as i64); }
+    opened
+}
+
+// Expanding.
+
+/// TVN_ITEMEXPANDING and TVN_ITEMEXPANDED (NMTREEVIEW's action and itemNew), the first time or always.
+fn tell_expand<S: Sys>(s: &S, w: u64, n: u64, code: u64, action: u64) -> u64 { tell(s, w, code, action, 0, n) }
+/// NMTREEVIEW: action 24, itemOld 32, itemNew 88 (TVITEM: mask, hItem 8, state 16, stateMask 20, lParam 48).
+fn tell<S: Sys>(s: &S, w: u64, code: u64, action: u64, old: u64, new: u64) -> u64 {
+    let ansi = common::ansi(w);
+    let wide_code = match code { TVN_KEYDOWN | TVN_SINGLEEXPAND => code, _ => if ansi { code } else { code - 49 } };
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, wide_code, 152);
+    fill(nm + 24, 0, 128);
+    poke32(nm + 24, action);
+    if old != 0 { poke32(nm + 32, TVIF_HANDLE | TVIF_STATE | TVIF_PARAM); poke(nm + 40, id(old)); poke32(nm + 48, peek(old + N_STATE)); poke32(nm + 52, 0xFFFF); poke(nm + 80, peek(old + N_PARAM)); }
+    if new != 0 { poke32(nm + 88, TVIF_HANDLE | TVIF_STATE | TVIF_PARAM); poke(nm + 96, id(new)); poke32(nm + 104, peek(new + N_STATE)); poke32(nm + 108, 0xFFFF); poke(nm + 136, peek(new + N_PARAM)); }
+    let r = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    r
+}
+/// TVE_COLLAPSE 1, EXPAND 2, TOGGLE 3, with COLLAPSERESET 0x8000 and EXPANDPARTIAL 0x4000. `by_message` is
+/// TVM_EXPAND's, which tells the parent only until the item has been expanded once.
+fn expand<S: Sys>(s: &S, w: u64, t: u64, n: u64, how: u64, cause: u64, by_message: bool) -> bool {
+    if n == 0 || n == root(t) { return false; }
+    let open = expanded(n);
+    let want = match how & 3 { 1 => false, 2 => true, 3 => !open, _ => return false };
+    if want == open && how & 0x8000 == 0 { return false; }
+    let tell_it = !by_message || peek(n + N_STATE) & TVIS_EXPANDEDONCE == 0;
+    let action = if want { 2 } else { 1 };
+    let _ = cause;
+    if tell_it && tell_expand(s, w, n, TVN_ITEMEXPANDINGA, action) & 0xFFFFFFFF != 0 { return false; }
+    if want {
+        poke(n + N_STATE, peek(n + N_STATE) | TVIS_EXPANDED | TVIS_EXPANDEDONCE | if how & 0x4000 != 0 { TVIS_EXPANDPARTIAL } else { 0 });
+    } else {
+        poke(n + N_STATE, peek(n + N_STATE) & !(TVIS_EXPANDED | TVIS_EXPANDPARTIAL));
+        // The selection inside goes to the item closed.
+        let sel = node(t, peek(t + T_SEL));
+        if sel != 0 && inside(sel, n) { let _ = select(s, w, t, n, TVC_UNKNOWN); }
+        if how & 0x8000 != 0 {
+            // TVE_COLLAPSERESET: the children go, and the item may be expanded again as if for the first time.
+            delete_children(s, w, t, n);
+            poke(n + N_STATE, peek(n + N_STATE) & !TVIS_EXPANDEDONCE);
+        }
+    }
+    dirty(t);
+    if tell_it { let _ = tell_expand(s, w, n, TVN_ITEMEXPANDEDA, action); }
+    let most = vis_count(t) as i64 - rows_shown(s, w, t) as i64;
+    if peek(t + T_TOP) as i64 > most { poke(t + T_TOP, if most < 0 { 0 } else { most as u64 }); }
+    update_bars(s, w, t);
+    tree_redraw(s, w, t);
+    true
+}
+fn inside(n: u64, ancestor: u64) -> bool {
+    let mut k = peek(n + N_PARENT);
+    while k != 0 { if k == ancestor { return true; } k = peek(k + N_PARENT); }
+    false
+}
+
+// Selection.
+
+/// The caret moved: TVN_SELCHANGING, which may refuse it, then TVN_SELCHANGED.
+fn select<S: Sys>(s: &S, w: u64, t: u64, n: u64, cause: u64) -> bool {
+    let old = node(t, peek(t + T_SEL));
+    if old == n { return true; }
+    if tell(s, w, TVN_SELCHANGINGA, cause, old, n) & 0xFFFFFFFF != 0 { return false; }
+    if old != 0 { poke(old + N_STATE, peek(old + N_STATE) & !TVIS_SELECTED); }
+    poke(t + T_SEL, if n == 0 { 0 } else { id(n) });
+    if n != 0 { poke(n + N_STATE, peek(n + N_STATE) | TVIS_SELECTED); }
+    // TVS_SINGLEEXPAND: the item opens and the last one closes, as TVN_SINGLEEXPAND allows.
+    if n != 0 && st(w) & TVS_SINGLEEXPAND != 0 && cause == TVC_BYMOUSE {
+        let r = tell(s, w, TVN_SINGLEEXPAND, cause, old, n) & 0xFFFFFFFF;
+        // TVNRET_SKIPOLD 1, TVNRET_SKIPNEW 2.
+        if old != 0 && r & 1 == 0 && !inside(n, old) && expanded(old) { let _ = expand(s, w, t, old, 1, cause, false); }
+        if r & 2 == 0 { let _ = expand(s, w, t, n, 2, cause, false); }
+    }
+    if n != 0 { let _ = ensure_visible(s, w, t, n); }
+    tree_redraw(s, w, t);
+    let _ = tell(s, w, TVN_SELCHANGEDA, cause, old, n);
+    true
+}
+
+// Painting.
+
+fn paint<S: Sys>(s: &S, w: u64, t: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    let bk = if peek(t + T_BK) == 0xFFFFFFFF { common::WHITE } else { peek(t + T_BK) };
+    look::fill(s, dc, c, bk);
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let mark = window::room_mark(s);
+    let (cd, _) = common::custom_draw(s, w, 96, common::CDDS_PREPAINT, dc, c, 0, 0, 0);
+    window::room_back(s, mark);
+    if cd & common::CDRF_SKIPDEFAULT != 0 { let _ = crate::gdi::SelectObject(s, dc, old); return Ok(()); }
+    poke(t + T_FLAGS, (peek(t + T_FLAGS) & !F_CUSTOM) | if cd & common::CDRF_NOTIFYITEMDRAW != 0 { F_CUSTOM } else { 0 });
+    let rh = row_height(s, w, t);
+    let first = peek(t + T_TOP);
+    let mut i = first;
+    let total = vis_count(t);
+    while i < total {
+        let y = row_top(s, w, t, i);
+        if y >= c.b { break; }
+        paint_item(s, w, t, dc, vis(t, i), y, rh, bk)?;
+        i += 1;
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    if cd & common::CDRF_NOTIFYPOSTPAINT != 0 {
+        let mark = window::room_mark(s);
+        let _ = common::custom_draw(s, w, 96, common::CDDS_POSTPAINT, dc, c, 0, 0, 0);
+        window::room_back(s, mark);
+    }
+    Ok(())
+}
+fn line_color(t: u64) -> u64 { if peek(t + T_LINE) == 0xFF000000 { 0xB4B4B4 } else { peek(t + T_LINE) } }
+fn paint_item<S: Sys>(s: &S, w: u64, t: u64, dc: u64, n: u64, y: i64, rh: i64, bk: u64) -> Result<(), Fault> {
+    let mark = window::room_mark(s);
+    let (text, image, sel_image, state, _) = ask(s, w, t, n, TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE);
+    let (b, sr, ir, lr) = parts(s, w, t, n, y);
+    let c = window::client_rect(w);
+    let selected = state & TVIS_SELECTED != 0;
+    let drop = state & TVIS_DROPHILITED != 0 || peek(t + T_DROP) == id(n);
+    let show_sel = (selected && (focused(t) || st(w) & TVS_SHOWSELALWAYS != 0) && peek(t + T_DROP) == 0) || drop;
+    let fg_default = if peek(t + T_FG) == 0xFFFFFFFF { common::TEXT } else { peek(t + T_FG) };
+    let mut fg = if show_sel && (focused(t) || drop) { common::SELECTED_TEXT } else { fg_default };
+    let mut text_bk = if show_sel { if focused(t) || drop { crate::controls::ACCENT } else { common::UNFOCUSED } } else { NONE };
+    if peek(t + T_HOT) == id(n) && st(w) & TVS_TRACKSELECT != 0 && !show_sel { fg = crate::controls::ACCENT; }
+    if peek(t + T_FLAGS) & F_CUSTOM != 0 {
+        // NMTVCUSTOMDRAW: clrText 80, clrTextBk 84, iLevel 88.
+        let item_state = (if selected { 1 } else { 0 }) | (if selected && focused(t) { 0x10 } else { 0 }) | (if peek(t + T_HOT) == id(n) { 0x40 } else { 0 });
+        let row = Rect::new(c.l, y, c.r, y + rh);
+        let (a, nm) = common::custom_draw(s, w, 96, common::CDDS_ITEM | 1, dc, row, id(n), item_state, peek(n + N_PARAM));
+        let _ = a;
+        poke32(nm + 80, fg); poke32(nm + 84, if text_bk == NONE { bk } else { text_bk }); poke32(nm + 88, level(t, n) as u64);
+        // The answer is read after the parent changed the colours in place.
+        let a2 = a;
+        if a2 & common::CDRF_SKIPDEFAULT != 0 { window::room_back(s, mark); return Ok(()); }
+        let f2 = peek32(nm + 80);
+        let b2 = peek32(nm + 84);
+        if f2 != fg { fg = f2; }
+        if b2 != (if text_bk == NONE { bk } else { text_bk }) { text_bk = b2; }
+    }
+    // Lines: to the parent's line, down to the next sibling, and across to the item.
+    if st(w) & TVS_HASLINES != 0 {
+        let lc = line_color(t);
+        let mid_x = b.l + indent(t) / 2;
+        let mid_y = y + rh / 2;
+        if level(t, n) > 0 || root_room(w) {
+            look::line(s, dc, mid_x, mid_y, b.r, mid_y, lc);
+            let top = if peek(n + N_PREV) != 0 || level(t, n) > 0 { y } else { mid_y };
+            let bottom = if peek(n + N_NEXT) != 0 { y + rh } else { mid_y + 1 };
+            look::line(s, dc, mid_x, top, mid_x, bottom, lc);
+        }
+        // The ancestors' lines that continue past this row.
+        let mut k = peek(n + N_PARENT);
+        let mut x = b.l - indent(t) + indent(t) / 2;
+        while k != 0 && k != root(t) {
+            if peek(k + N_NEXT) != 0 && (level(t, k) > 0 || root_room(w)) { look::line(s, dc, x, y, x, y + rh, lc); }
+            x -= indent(t);
+            k = peek(k + N_PARENT);
+        }
+    }
+    if st(w) & TVS_HASBUTTONS != 0 && (level(t, n) > 0 || root_room(w)) && has_children(s, w, t, n) {
+        let size = 9i64;
+        let br = Rect::new(b.l + (indent(t) - size) / 2, y + (rh - size) / 2, b.l + (indent(t) - size) / 2 + size, y + (rh - size) / 2 + size);
+        if st(w) & TVS_HASLINES != 0 {
+            // A box with a minus, or a plus when closed.
+            look::fill(s, dc, br, common::WHITE);
+            look::frame(s, dc, br, 0x8C8C8C);
+            look::line(s, dc, br.l + 2, br.t + 4, br.r - 2, br.t + 4, common::TEXT);
+            if !expanded(n) { look::line(s, dc, br.l + 4, br.t + 2, br.l + 4, br.b - 2, common::TEXT); }
+        } else {
+            look::arrow(s, dc, Rect::new(br.l - 2, br.t - 2, br.r + 2, br.b + 2), if expanded(n) { 1 } else { 3 }, if peek(t + T_HOT) == id(n) { crate::controls::ACCENT } else { 0x6E6E6E });
+        }
+    }
+    // The state image: 1 unchecked, 2 checked, for check boxes.
+    let index = (state & TVIS_STATEIMAGEMASK) >> 12;
+    if sr.width() > 0 && index > 0 {
+        let il = crate::imagelist::list(s, peek(t + T_STATE_IMAGES));
+        if il != 0 { let _ = crate::imagelist::draw(s, il, index, dc, sr.l, sr.t, 0, 0, 0xFFFFFFFF, 0xFF000000, 1); }
+        else {
+            let size = 13i64;
+            let cb = Rect::new(sr.l + (sr.width() - size) / 2, sr.t + (sr.height() - size) / 2, sr.l + (sr.width() - size) / 2 + size, sr.t + (sr.height() - size) / 2 + size);
+            look::check_box(s, dc, cb, if index == 2 { 1 } else { 0 }, false, false);
+        }
+    }
+    let il = crate::imagelist::list(s, peek(t + T_NORMAL));
+    if il != 0 {
+        let which = if selected { sel_image } else if expanded(n) && peek(n + N_EXP_IMAGE) != CALLBACK_IMAGE && peek(n + N_STATE_EX) & 0x10000 != 0 { peek(n + N_EXP_IMAGE) } else { image };
+        if which != CALLBACK_IMAGE && which < 0x7FFFFFFF {
+            let _ = crate::imagelist::draw(s, il, which, dc, ir.l, ir.t, 0, 0, 0xFFFFFFFF, 0xFF000000, 1 | (state & TVIS_OVERLAYMASK) | if state & TVIS_CUT != 0 { 4 } else { 0 });
+        }
+    }
+    let full = st(w) & TVS_FULLROWSELECT != 0 && st(w) & TVS_HASLINES == 0;
+    let label = if full { Rect::new(lr.l, lr.t, c.r, lr.b) } else { lr };
+    if text_bk != NONE { look::fill(s, dc, if full { Rect::new(c.l, y, c.r, y + rh) } else { label }, text_bk); }
+    let bold = state & TVIS_BOLD != 0;
+    let old = if bold { crate::gdi::SelectObject(s, dc, look::ui_bold_font(s)).unwrap_or(0) } else { 0 };
+    let _ = crate::gdi::SetTextColor(s, dc, fg);
+    let _ = look::draw_text(s, dc, text, Rect::new(label.l + 3, label.t, label.r + 40, label.b), 0x20 | 4 | 0x800 | 0x100);
+    if bold { let _ = crate::gdi::SelectObject(s, dc, old); }
+    if selected && focused(t) && peek(t + T_DROP) == 0 { look::focus_rect(s, dc, label); }
+    if peek(t + T_INSERT_MARK) == id(n) {
+        let my = if peek(t + T_MARK_AFTER) != 0 { y + rh - 1 } else { y };
+        look::fill(s, dc, Rect::new(lr.l, my - 1, c.r - 4, my + 1), if peek(t + T_MARK_COLOR) == 0 { common::TEXT } else { peek(t + T_MARK_COLOR) });
+    }
+    window::room_back(s, mark);
+    Ok(())
+}
+
+// Items.
+
+/// TVINSERTSTRUCT: hParent 0, hInsertAfter 8, the item at 16 (TVITEMEX).
+fn insert<S: Sys>(s: &S, w: u64, t: u64, at: u64, ansi: bool) -> Result<u64, Fault> {
+    if at == 0 { return Ok(0); }
+    let ph = s.r64(at)?;
+    let after = s.r64(at + 8)?;
+    let parent = if ph == 0 || ph == TVI_ROOT { root(t) } else { node(t, ph) };
+    if parent == 0 { return Ok(0); }
+    let n = new_node(t);
+    poke(n + N_PARENT, parent);
+    poke(n + N_IMAGE, 0);
+    poke(n + N_SEL_IMAGE, 0);
+    poke(n + N_EXP_IMAGE, CALLBACK_IMAGE);
+    poke(n + N_INTEGRAL, 1);
+    set_item(s, w, t, n, at + 16, ansi, true)?;
+    // Where: first, last, sorted by text, or after a sibling.
+    let mut prev = 0u64;
+    if after == TVI_FIRST { prev = 0; }
+    else if after == TVI_SORT {
+        let mark = window::room_mark(s);
+        let mine = text_of(s, w, t, n);
+        let mut k = peek(parent + N_FIRST);
+        while k != 0 {
+            let theirs = text_of(s, w, t, k);
+            if crate::text::compare(mine, theirs, true) == 1 { break; }
+            prev = k;
+            k = peek(k + N_NEXT);
+        }
+        window::room_back(s, mark);
+    } else if after == TVI_LAST || after == 0 || after == TVI_ROOT { prev = peek(parent + N_LAST); }
+    else {
+        let a = node(t, after);
+        prev = if a != 0 && peek(a + N_PARENT) == parent { a } else { peek(parent + N_LAST) };
+    }
+    let next = if prev == 0 { peek(parent + N_FIRST) } else { peek(prev + N_NEXT) };
+    poke(n + N_PREV, prev);
+    poke(n + N_NEXT, next);
+    if prev == 0 { poke(parent + N_FIRST, n); } else { poke(prev + N_NEXT, n); }
+    if next == 0 { poke(parent + N_LAST, n); } else { poke(next + N_PREV, n); }
+    dirty(t);
+    if shown(t, n) { update_bars(s, w, t); tree_redraw(s, w, t); } else if peek(parent + N_FIRST) == n && parent != root(t) { tree_redraw(s, w, t); }
+    Ok(id(n))
+}
+/// TVITEMEX: mask 0, hItem 8, state 16, stateMask 20, pszText 24, cchTextMax 32, iImage 36, iSelectedImage 40,
+/// cChildren 44, lParam 48, iIntegral 56, uStateEx 60, hwnd 64, iExpandedImage 72.
+fn set_item<S: Sys>(s: &S, w: u64, t: u64, n: u64, at: u64, ansi: bool, inserting: bool) -> Result<(), Fault> {
+    let mask = s.r32(at)?;
+    if mask & TVIF_TEXT != 0 { drop_text(peek(n + N_TEXT)); let (p, c) = keep_text(s, s.r64(at + 24)?, ansi)?; poke(n + N_TEXT, p); poke(n + N_COUNT, c); }
+    if mask & TVIF_IMAGE != 0 { poke(n + N_IMAGE, s.r32(at + 36)?); }
+    if mask & TVIF_SELECTEDIMAGE != 0 { poke(n + N_SEL_IMAGE, s.r32(at + 40)?); }
+    if mask & TVIF_CHILDREN != 0 { poke(n + N_CHILDREN, s.r32(at + 44)?); }
+    if mask & TVIF_PARAM != 0 { poke(n + N_PARAM, s.r64(at + 48)?); }
+    if mask & TVIF_INTEGRAL != 0 { poke(n + N_INTEGRAL, s.r32(at + 56)?); }
+    if mask & TVIF_STATEEX != 0 { poke(n + N_STATE_EX, s.r32(at + 60)?); }
+    if mask & TVIF_EXPANDEDIMAGE != 0 { poke(n + N_EXP_IMAGE, s.r32(at + 72)?); poke(n + N_STATE_EX, peek(n + N_STATE_EX) | 0x10000); }
+    if mask & TVIF_STATE != 0 {
+        let m = s.r32(at + 20)?;
+        let v = s.r32(at + 16)?;
+        // TVIS_SELECTED isn't set this way but by selecting; TVIS_EXPANDED opens without telling.
+        let keep_mask = m & !(if inserting { 0 } else { TVIS_SELECTED });
+        let old = peek(n + N_STATE);
+        let new = (old & !keep_mask) | (v & keep_mask);
+        poke(n + N_STATE, new);
+        if (new ^ old) & TVIS_EXPANDED != 0 { dirty(t); update_bars(s, w, t); }
+    }
+    if st(w) & TVS_CHECKBOXES != 0 && peek(n + N_STATE) & TVIS_STATEIMAGEMASK == 0 && inserting { poke(n + N_STATE, peek(n + N_STATE) | 0x1000); }
+    if !inserting { redraw_node(s, w, t, n); }
+    Ok(())
+}
+fn get_item<S: Sys>(s: &S, w: u64, t: u64, at: u64, ansi: bool) -> Result<bool, Fault> {
+    if at == 0 { return Ok(false); }
+    let mask = s.r32(at)?;
+    let n = node(t, s.r64(at + 8)?);
+    if n == 0 || n == root(t) { return Ok(false); }
+    let mark = window::room_mark(s);
+    let (text, image, sel_image, _, children) = ask(s, w, t, n, mask);
+    if mask & TVIF_TEXT != 0 {
+        let to = s.r64(at + 24)?;
+        let room = s.r32(at + 32)?;
+        if to != 0 && room > 0 { let _ = common::give_text(s, to, room, text, ansi)?; }
+    }
+    if mask & TVIF_IMAGE != 0 { s.w32(at + 36, image & 0xFFFFFFFF)?; }
+    if mask & TVIF_SELECTEDIMAGE != 0 { s.w32(at + 40, sel_image & 0xFFFFFFFF)?; }
+    if mask & TVIF_CHILDREN != 0 {
+        let v = if children == CHILDREN_CALLBACK || children == CHILDREN_AUTO { if peek(n + N_FIRST) != 0 { 1 } else { 0 } } else { children };
+        s.w32(at + 44, v & 0xFFFFFFFF)?;
+    }
+    if mask & TVIF_PARAM != 0 { s.w64(at + 48, peek(n + N_PARAM))?; }
+    if mask & TVIF_STATE != 0 { let m = s.r32(at + 20)?; s.w32(at + 16, peek(n + N_STATE) & m)?; }
+    if mask & TVIF_INTEGRAL != 0 { s.w32(at + 56, peek(n + N_INTEGRAL))?; }
+    if mask & TVIF_STATEEX != 0 { s.w32(at + 60, peek(n + N_STATE_EX) & 0xFFFF)?; }
+    if mask & TVIF_EXPANDEDIMAGE != 0 { s.w32(at + 72, peek(n + N_EXP_IMAGE) & 0xFFFFFFFF)?; }
+    window::room_back(s, mark);
+    Ok(true)
+}
+fn redraw_node<S: Sys>(s: &S, w: u64, t: u64, n: u64) {
+    if peek(t + T_FLAGS) & F_NOREDRAW != 0 { return; }
+    let i = index_of(t, n);
+    if i == NONE { return; }
+    let y = row_top(s, w, t, i);
+    let c = window::client_rect(w);
+    if y + row_height(s, w, t) <= 0 || y >= c.b { return; }
+    let mark = window::room_mark(s);
+    let at = window::room(s, 16);
+    let _ = window::write_rect(s, at, Rect::new(0, y, c.r, y + row_height(s, w, t)));
+    let _ = crate::paint::InvalidateRect(s, handle(w), at, 1);
+    window::room_back(s, mark);
+}
+/// An item and what is under it go: TVN_DELETEITEM for each (with itemOld), the selection given up first.
+fn delete<S: Sys>(s: &S, w: u64, t: u64, n: u64) {
+    if n == 0 { return; }
+    if n == root(t) { delete_children(s, w, t, n); return; }
+    let sel = node(t, peek(t + T_SEL));
+    if sel != 0 && (sel == n || inside(sel, n)) {
+        // The selection moves to the next item, or the previous, or the parent.
+        let to = if peek(n + N_NEXT) != 0 { peek(n + N_NEXT) } else if peek(n + N_PREV) != 0 { peek(n + N_PREV) } else if peek(n + N_PARENT) != root(t) { peek(n + N_PARENT) } else { 0 };
+        if !select(s, w, t, to, TVC_UNKNOWN) { poke(t + T_SEL, 0); }
+    }
+    if peek(t + T_EDIT_ITEM) == id(n) { end_edit(s, w, t, false); }
+    delete_children(s, w, t, n);
+    let _ = tell(s, w, TVN_DELETEITEMA, 0, n, 0);
+    let parent = peek(n + N_PARENT);
+    let (prev, next) = (peek(n + N_PREV), peek(n + N_NEXT));
+    if prev == 0 { poke(parent + N_FIRST, next); } else { poke(prev + N_NEXT, next); }
+    if next == 0 { poke(parent + N_LAST, prev); } else { poke(next + N_PREV, prev); }
+    // A parent with no children left closes.
+    if peek(parent + N_FIRST) == 0 && parent != root(t) { poke(parent + N_STATE, peek(parent + N_STATE) & !(TVIS_EXPANDED | TVIS_EXPANDEDONCE)); }
+    if peek(t + T_DROP) == id(n) { poke(t + T_DROP, 0); }
+    if peek(t + T_HOT) == id(n) { poke(t + T_HOT, 0); }
+    if peek(t + T_INSERT_MARK) == id(n) { poke(t + T_INSERT_MARK, 0); }
+    poke(peek(t + T_NODES) + 8 * (id(n) - 1), 0);
+    drop_text(peek(n + N_TEXT));
+    give_back(n);
+    poke(t + T_COUNT, peek(t + T_COUNT) - 1);
+    dirty(t);
+}
+fn delete_children<S: Sys>(s: &S, w: u64, t: u64, n: u64) {
+    let mut k = peek(n + N_FIRST);
+    while k != 0 {
+        let next = peek(k + N_NEXT);
+        delete(s, w, t, k);
+        k = next;
+    }
+}
+fn after_delete<S: Sys>(s: &S, w: u64, t: u64) {
+    let most = vis_count(t) as i64 - rows_shown(s, w, t) as i64;
+    if peek(t + T_TOP) as i64 > most { poke(t + T_TOP, if most < 0 { 0 } else { most as u64 }); }
+    update_bars(s, w, t);
+    tree_redraw(s, w, t);
+}
+
+/// TVM_GETNEXTITEM.
+fn next_item<S: Sys>(s: &S, w: u64, t: u64, how: u64, h: u64) -> u64 {
+    let n = node(t, h);
+    let r = match how {
+        0 => peek(root(t) + N_FIRST),
+        1 => if n != 0 && n != root(t) { peek(n + N_NEXT) } else { 0 },
+        2 => if n != 0 && n != root(t) { peek(n + N_PREV) } else { 0 },
+        3 => if n != 0 && n != root(t) { let p = peek(n + N_PARENT); if p == root(t) { 0 } else { p } } else { 0 },
+        4 => if n != 0 { peek(n + N_FIRST) } else if h == 0 { peek(root(t) + N_FIRST) } else { 0 },
+        5 => vis(t, peek(t + T_TOP)),
+        6 => { let i = index_of(t, n); if n == 0 || i == NONE { 0 } else { vis(t, i + 1) } }
+        7 => { let i = index_of(t, n); if n == 0 || i == NONE || i == 0 { 0 } else { vis(t, i - 1) } }
+        8 => node(t, peek(t + T_DROP)),
+        9 => node(t, peek(t + T_SEL)),
+        0xA => { let c = vis_count(t); if c == 0 { 0 } else { vis(t, c - 1) } }
+        0xB => if n == 0 { node(t, peek(t + T_SEL)) } else { 0 },
+        _ => 0,
+    };
+    let _ = (s, w);
+    if r == 0 || r == root(t) { 0 } else { id(r) }
+}
+
+/// Sorting the children of an item by the program's comparison of lParams, or by text; and their children with
+/// `deep`. A stable merge sort.
+fn sort_children<S: Sys>(s: &S, w: u64, t: u64, parent: u64, f: u64, data: u64, deep: bool) -> Result<bool, Fault> {
+    if parent == 0 { return Ok(false); }
+    let mut n = 0u64;
+    let mut k = peek(parent + N_FIRST);
+    while k != 0 { n += 1; k = peek(k + N_NEXT); }
+    if n >= 2 {
+        let a = keep(8 * n);
+        let tmp = keep(8 * n);
+        let mut i = 0u64;
+        k = peek(parent + N_FIRST);
+        while k != 0 { poke(a + 8 * i, k); i += 1; k = peek(k + N_NEXT); }
+        let mut width = 1u64;
+        while width < n {
+            let mut lo = 0u64;
+            while lo < n {
+                let mid = if lo + width < n { lo + width } else { n };
+                let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+                let (mut x, mut y, mut o) = (lo, mid, lo);
+                while x < mid && y < hi {
+                    let (p, q) = (peek(a + 8 * x), peek(a + 8 * y));
+                    let c = if f != 0 { signed32(s.call(f, &[peek(p + N_PARAM), peek(q + N_PARAM), data])? & 0xFFFFFFFF) as i64 } else {
+                        let mark = window::room_mark(s);
+                        let tp = text_of(s, w, t, p);
+                        let tq = text_of(s, w, t, q);
+                        let v = crate::text::compare(tp, tq, true);
+                        window::room_back(s, mark);
+                        v as i64 - 2
+                    };
+                    if c <= 0 { poke(tmp + 8 * o, p); x += 1; } else { poke(tmp + 8 * o, q); y += 1; }
+                    o += 1;
+                }
+                while x < mid { poke(tmp + 8 * o, peek(a + 8 * x)); x += 1; o += 1; }
+                while y < hi { poke(tmp + 8 * o, peek(a + 8 * y)); y += 1; o += 1; }
+                lo += 2 * width;
+            }
+            copy(a, tmp, 8 * n);
+            width *= 2;
+        }
+        let mut i = 0u64;
+        while i < n {
+            let p = peek(a + 8 * i);
+            poke(p + N_PREV, if i == 0 { 0 } else { peek(a + 8 * (i - 1)) });
+            poke(p + N_NEXT, if i + 1 == n { 0 } else { peek(a + 8 * (i + 1)) });
+            i += 1;
+        }
+        poke(parent + N_FIRST, peek(a));
+        poke(parent + N_LAST, peek(a + 8 * (n - 1)));
+        give_back(a);
+        give_back(tmp);
+    }
+    if deep {
+        let mut k = peek(parent + N_FIRST);
+        while k != 0 { let _ = sort_children(s, w, t, k, f, data, true)?; k = peek(k + N_NEXT); }
+    }
+    dirty(t);
+    tree_redraw(s, w, t);
+    Ok(true)
+}
+
+// Label editing.
+
+fn edit_label<S: Sys>(s: &S, w: u64, t: u64, n: u64) -> u64 {
+    if n == 0 || n == root(t) { return 0; }
+    end_edit(s, w, t, true);
+    let _ = ensure_visible(s, w, t, n);
+    let ansi = common::ansi(w);
+    let mark = window::room_mark(s);
+    // TVN_BEGINLABELEDIT with NMTVDISPINFO's item: nonzero refuses.
+    let nm = common::header(s, w, if ansi { TVN_BEGINLABELEDITA } else { TVN_BEGINLABELEDITA - 49 }, 24 + 56);
+    let tv = nm + 24;
+    fill(tv, 0, 56);
+    poke32(tv, TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM | TVIF_STATE);
+    poke(tv + 8, id(n));
+    poke32(tv + 16, peek(n + N_STATE));
+    let text = text_of(s, w, t, n);
+    poke(tv + 24, window::room_text(s, text, ansi));
+    poke(tv + 48, peek(n + N_PARAM));
+    let refused = common::send_notify(s, w, 0, nm).unwrap_or(0) & 0xFFFFFFFF != 0;
+    if refused { window::room_back(s, mark); return 0; }
+    let i = index_of(t, n);
+    let (_, _, _, lr) = parts(s, w, t, n, row_top(s, w, t, i));
+    let name = window::room_text(s, crate::own::ascii(s, b"Edit"), false);
+    let initial = window::room_text(s, text, false);
+    let width = { let v = lr.width() + 40; let c = window::client_rect(w); if lr.l + v > c.r { if c.r - lr.l > 40 { c.r - lr.l } else { 40 } } else { v } };
+    // WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL.
+    let e = window::CreateWindowExW(s, 0, name, initial, 0x40000000 | 0x10000000 | 0x800000 | 0x80, lr.l as u64, lr.t as u64, width as u64, lr.height() as u64, handle(w), 0, peek(w + window::W_INSTANCE), 0).unwrap_or(0);
+    window::room_back(s, mark);
+    if e == 0 { return 0; }
+    let _ = window::SendMessageW(s, e, 0x30, common::font(s, w), 0);
+    let _ = window::SendMessageW(s, e, 0xB1, 0, 0xFFFFFFFFFFFFFFFF);
+    poke(t + T_EDIT, e);
+    poke(t + T_EDIT_ITEM, id(n));
+    if let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) {
+        let p = crate::module::own(s, m, b"MastTreeEditProc");
+        let _ = common::SetWindowSubclass(s, e, p, handle(w), 0);
+    }
+    let _ = window::SetFocus(s, e);
+    e
+}
+/// TVN_ENDLABELEDIT with the new text, or none when cancelled; a nonzero answer keeps it.
+fn end_edit<S: Sys>(s: &S, w: u64, t: u64, keep_it: bool) {
+    let e = peek(t + T_EDIT);
+    if e == 0 { return; }
+    let n = node(t, peek(t + T_EDIT_ITEM));
+    poke(t + T_EDIT, 0);
+    poke(t + T_EDIT_ITEM, 0);
+    let ew = record(s, e);
+    if n != 0 {
+        let ansi = common::ansi(w);
+        let mark = window::room_mark(s);
+        let nm = common::header(s, w, if ansi { TVN_ENDLABELEDITA } else { TVN_ENDLABELEDITA - 49 }, 24 + 56);
+        let tv = nm + 24;
+        fill(tv, 0, 56);
+        poke32(tv, TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM);
+        poke(tv + 8, id(n));
+        poke(tv + 48, peek(n + N_PARAM));
+        let mut new_text = Wide { at: 0, count: 0 };
+        if keep_it && ew != 0 {
+            new_text = Wide { at: peek(ew + window::W_TEXT), count: peek(ew + window::W_TEXT_COUNT) };
+            poke(tv + 24, window::room_text(s, new_text, ansi));
+            poke32(tv + 32, new_text.count + 1);
+        }
+        let accept = common::send_notify(s, w, 0, nm).unwrap_or(0) & 0xFFFFFFFF != 0;
+        if accept && keep_it && peek(n + N_TEXT) != common::CALLBACK {
+            drop_text(peek(n + N_TEXT));
+            let k = crate::own::keep_wide(new_text);
+            poke(n + N_TEXT, k.at); poke(n + N_COUNT, k.count);
+        }
+        window::room_back(s, mark);
+    }
+    let _ = window::DestroyWindow(s, e);
+    let _ = window::SetFocus(s, handle(w));
+    tree_redraw(s, w, t);
+}
+/// The label edit's subclass: Enter keeps and Esc cancels; losing the focus keeps.
+pub fn MastTreeEditProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64, id_: u64, _data: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    let w = record(s, id_);
+    if w != 0 && window::builtin_of(w) == common::B_TREE {
+        let t = make(w);
+        if peek(t + T_EDIT) == h {
+            if m == 0x87 { return Ok(4 | 1 | 2 | 0x80); }
+            if m == 0x100 && wp & 0xFF == 0x0D { end_edit(s, w, t, true); return Ok(0); }
+            if m == 0x100 && wp & 0xFF == 0x1B { end_edit(s, w, t, false); return Ok(0); }
+            if m == 0x102 && (wp & 0xFFFF == 13 || wp & 0xFFFF == 27) { return Ok(0); }
+            if m == 0x08 { let r = common::DefSubclassProc(s, h, m, wp, lp); end_edit(s, w, t, true); return r; }
+        }
+    }
+    common::DefSubclassProc(s, h, m, wp, lp)
+}
+
+// The mouse and keys.
+
+fn toggle_check<S: Sys>(s: &S, w: u64, t: u64, n: u64) {
+    let index = (peek(n + N_STATE) & TVIS_STATEIMAGEMASK) >> 12;
+    let next = if index == 2 { 1 } else { 2 };
+    poke(n + N_STATE, (peek(n + N_STATE) & !TVIS_STATEIMAGEMASK) | (next << 12));
+    redraw_node(s, w, t, n);
+}
+fn press<S: Sys>(s: &S, w: u64, t: u64, x: i64, y: i64, right: bool, double: bool) -> Result<(), Fault> {
+    let hw = handle(w);
+    end_edit(s, w, t, true);
+    if !focused(t) { let _ = window::SetFocus(s, hw)?; }
+    let (flags, n) = hit(s, w, t, x, y);
+    if right {
+        // A right click marks the item while the parent handles NM_RCLICK, then WM_CONTEXTMENU if it doesn't.
+        if n != 0 { poke(t + T_DROP, id(n)); redraw_node(s, w, t, n); }
+        let r = common::notify(s, w, if double { common::NM_RDBLCLK } else { common::NM_RCLICK })?;
+        if n != 0 { poke(t + T_DROP, 0); redraw_node(s, w, t, n); }
+        if r & 0xFFFFFFFF == 0 && !double {
+            let (ox, oy) = window::client_origin(s, w);
+            let _ = window::send(s, w, 0x7B, hw, (((x + ox) as u64) & 0xFFFF) | ((((y + oy) as u64) & 0xFFFF) << 16));
+        }
+        return Ok(());
+    }
+    if n == 0 {
+        let _ = common::notify(s, w, if double { common::NM_DBLCLK } else { common::NM_CLICK })?;
+        return Ok(());
+    }
+    if double {
+        if common::notify(s, w, common::NM_DBLCLK)? & 0xFFFFFFFF != 0 { return Ok(()); }
+        if flags & (2 | 4 | 0x20) != 0 && flags & 0x40 == 0 { let _ = expand(s, w, t, n, 3, TVC_BYMOUSE, false); }
+        return Ok(());
+    }
+    if flags & 0x10 != 0 { let _ = expand(s, w, t, n, 3, TVC_BYMOUSE, false); return Ok(()); }
+    if flags & 0x40 != 0 && st(w) & TVS_CHECKBOXES != 0 {
+        let _ = common::notify(s, w, common::NM_CLICK)?;
+        toggle_check(s, w, t, n);
+        return Ok(());
+    }
+    if flags & 8 != 0 && st(w) & TVS_FULLROWSELECT == 0 { let _ = common::notify(s, w, common::NM_CLICK)?; return Ok(()); }
+    poke(t + T_DOWN_WAS, if peek(t + T_SEL) == id(n) { 1 } else { 0 });
+    let _ = select(s, w, t, n, TVC_BYMOUSE);
+    poke(t + T_DOWN, id(n));
+    poke(t + T_DOWN_X, x as u64);
+    poke(t + T_DOWN_Y, y as u64);
+    let _ = window::SetCapture(s, hw)?;
+    Ok(())
+}
+fn key<S: Sys>(s: &S, w: u64, t: u64, vk: u64) -> Result<(), Fault> {
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, TVN_KEYDOWN, 32);
+    poke16(nm + 24, vk);
+    poke32(nm + 26, 0);
+    let r = common::send_notify(s, w, 0, nm)?;
+    window::room_back(s, mark);
+    let _ = r;
+    let cur = node(t, peek(t + T_SEL));
+    let total = vis_count(t);
+    if total == 0 { return Ok(()); }
+    let i = if cur == 0 { NONE } else { index_of(t, cur) };
+    let target = match vk {
+        0x26 => if i == NONE { vis(t, 0) } else if i > 0 { vis(t, i - 1) } else { 0 },
+        0x28 => if i == NONE { vis(t, 0) } else { vis(t, i + 1) },
+        0x24 => vis(t, 0),
+        0x23 => vis(t, total - 1),
+        0x21 => { let rows = rows_shown(s, w, t); if i == NONE { vis(t, 0) } else if i > rows { vis(t, i - rows) } else { vis(t, 0) } }
+        0x22 => { let rows = rows_shown(s, w, t); if i == NONE { vis(t, 0) } else if i + rows < total { vis(t, i + rows) } else { vis(t, total - 1) } }
+        0x25 | 0x08 => {
+            if cur == 0 { 0 } else if vk == 0x25 && expanded(cur) && peek(cur + N_FIRST) != 0 { let _ = expand(s, w, t, cur, 1, TVC_BYKEYBOARD, false); 0 }
+            else { let p = peek(cur + N_PARENT); if p == root(t) { 0 } else { p } }
+        }
+        0x27 => {
+            if cur == 0 { 0 } else if !expanded(cur) && has_children(s, w, t, cur) { let _ = expand(s, w, t, cur, 2, TVC_BYKEYBOARD, false); 0 }
+            else { peek(cur + N_FIRST) }
+        }
+        // The keypad's + opens, - closes, * opens all under the item.
+        0x6B => { if cur != 0 { let _ = expand(s, w, t, cur, 2, TVC_BYKEYBOARD, false); } 0 }
+        0x6D => { if cur != 0 { let _ = expand(s, w, t, cur, 1, TVC_BYKEYBOARD, false); } 0 }
+        0x6A => { if cur != 0 { expand_all(s, w, t, cur); } 0 }
+        0x20 => { if cur != 0 && st(w) & TVS_CHECKBOXES != 0 { toggle_check(s, w, t, cur); } 0 }
+        0x71 => { if cur != 0 && st(w) & TVS_EDITLABELS != 0 { let _ = edit_label(s, w, t, cur); } 0 }
+        0x0D => { let _ = common::notify(s, w, common::NM_RETURN); 0 }
+        _ => 0,
+    };
+    if target != 0 && target != root(t) { let _ = select(s, w, t, target, TVC_BYKEYBOARD); }
+    Ok(())
+}
+fn expand_all<S: Sys>(s: &S, w: u64, t: u64, n: u64) {
+    if has_children(s, w, t, n) { let _ = expand(s, w, t, n, 2, TVC_BYKEYBOARD, false); }
+    let mut k = peek(n + N_FIRST);
+    while k != 0 { expand_all(s, w, t, k); k = peek(k + N_NEXT); }
+}
+/// Typing a name finds the next item shown that it starts.
+fn type_ahead<S: Sys>(s: &S, w: u64, t: u64, c: u64) {
+    if c < 32 { return; }
+    let now = s.ticks();
+    if now - peek(t + T_SEARCH_TIME) > 10000000 || peek(t + T_SEARCH_N) >= 63 { poke(t + T_SEARCH_N, 0); }
+    poke(t + T_SEARCH_TIME, now);
+    let n = peek(t + T_SEARCH_N);
+    poke16(peek(t + T_SEARCH) + 2 * n, c);
+    poke(t + T_SEARCH_N, n + 1);
+    let want = Wide { at: peek(t + T_SEARCH), count: n + 1 };
+    let total = vis_count(t);
+    if total == 0 { return; }
+    let cur = node(t, peek(t + T_SEL));
+    let start = if cur == 0 { 0 } else { let i = index_of(t, cur); if i == NONE { 0 } else { i } };
+    let first = if n == 0 { start + 1 } else { start };
+    let mut k = 0u64;
+    while k < total {
+        let i = (first + k) % total;
+        let item = vis(t, i);
+        let mark = window::room_mark(s);
+        let x = text_of(s, w, t, item);
+        let hit = x.count >= want.count && crate::text::compare(Wide { at: x.at, count: want.count }, want, true) == 2;
+        window::room_back(s, mark);
+        if hit { let _ = select(s, w, t, item, TVC_BYKEYBOARD); return; }
+        k += 1;
+    }
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let t = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    let ansi_message = |a: u64| -> bool { m == a };
+    match m {
+        0x01 => { common::created(s, w); update_bars(s, w, t); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, t, dc)?; end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x05 => { update_bars(s, w, t); tree_redraw(s, w, t); Ok(0) }
+        0x7D => { dirty(t); update_bars(s, w, t); tree_redraw(s, w, t); Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); update_bars(s, w, t); tree_redraw(s, w, t); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x07 => { poke(t + T_FLAGS, peek(t + T_FLAGS) | F_FOCUS); tree_redraw(s, w, t); let _ = common::notify(s, w, common::NM_SETFOCUS); Ok(0) }
+        0x08 => { poke(t + T_FLAGS, peek(t + T_FLAGS) & !F_FOCUS); tree_redraw(s, w, t); let _ = common::notify(s, w, common::NM_KILLFOCUS); Ok(0) }
+        0x0B => { if wp & 0xFFFFFFFF == 0 { poke(t + T_FLAGS, peek(t + T_FLAGS) | F_NOREDRAW); } else { poke(t + T_FLAGS, peek(t + T_FLAGS) & !F_NOREDRAW); update_bars(s, w, t); redraw(s, w); } Ok(0) }
+        0x87 => Ok(1 | 0x80),
+        0x100 => { key(s, w, t, wp & 0xFF)?; Ok(0) }
+        0x102 => { type_ahead(s, w, t, wp & 0xFFFF); Ok(0) }
+        0x201 => { press(s, w, t, common::x_of(lp), common::y_of(lp), false, false)?; Ok(0) }
+        0x203 => { press(s, w, t, common::x_of(lp), common::y_of(lp), false, true)?; Ok(0) }
+        0x204 => { press(s, w, t, common::x_of(lp), common::y_of(lp), true, false)?; Ok(0) }
+        0x206 => { press(s, w, t, common::x_of(lp), common::y_of(lp), true, true)?; Ok(0) }
+        0x200 => {
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let down = peek(t + T_DOWN);
+            if down != 0 && wp & 1 != 0 {
+                let (dx, dy) = (x - peek(t + T_DOWN_X) as i64, y - peek(t + T_DOWN_Y) as i64);
+                if dx > 4 || dx < -4 || dy > 4 || dy < -4 {
+                    poke(t + T_DOWN, 0);
+                    let _ = window::ReleaseCapture(s)?;
+                    let n = node(t, down);
+                    if n != 0 && st(w) & TVS_DISABLEDRAGDROP == 0 {
+                        let mark = window::room_mark(s);
+                        let code = if common::ansi(w) { TVN_BEGINDRAGA } else { TVN_BEGINDRAGA - 49 };
+                        let nm = common::header(s, w, code, 152);
+                        fill(nm + 24, 0, 128);
+                        poke32(nm + 24, TVC_BYMOUSE);
+                        poke32(nm + 88, TVIF_HANDLE | TVIF_STATE | TVIF_PARAM); poke(nm + 96, id(n)); poke32(nm + 104, peek(n + N_STATE)); poke(nm + 136, peek(n + N_PARAM));
+                        poke32(nm + 144, peek(t + T_DOWN_X) & 0xFFFFFFFF); poke32(nm + 148, peek(t + T_DOWN_Y) & 0xFFFFFFFF);
+                        let _ = common::send_notify(s, w, 0, nm);
+                        window::room_back(s, mark);
+                    }
+                }
+                return Ok(0);
+            }
+            if st(w) & TVS_TRACKSELECT != 0 {
+                let (flags, n) = hit(s, w, t, x, y);
+                let h = if n != 0 && flags & (2 | 4) != 0 { id(n) } else { 0 };
+                if h != peek(t + T_HOT) { let old = node(t, peek(t + T_HOT)); poke(t + T_HOT, h); if old != 0 { redraw_node(s, w, t, old); } if n != 0 { redraw_node(s, w, t, n); } }
+            }
+            Ok(0)
+        }
+        0x202 => {
+            let down = peek(t + T_DOWN);
+            if down != 0 {
+                poke(t + T_DOWN, 0);
+                let _ = window::ReleaseCapture(s)?;
+                let (flags, n) = hit(s, w, t, common::x_of(lp), common::y_of(lp));
+                let r = common::notify(s, w, common::NM_CLICK)?;
+                // A click on the label of the item already selected edits it, after a moment.
+                if r & 0xFFFFFFFF == 0 && n != 0 && id(n) == down && flags & 4 != 0 && peek(t + T_DOWN_WAS) != 0 && st(w) & TVS_EDITLABELS != 0 {
+                    let _ = crate::timers::SetTimer(s, hw, EDIT_TIMER, 500, 0)?;
+                }
+            }
+            Ok(0)
+        }
+        0x113 => {
+            if wp == EDIT_TIMER {
+                let _ = crate::timers::KillTimer(s, hw, EDIT_TIMER)?;
+                let n = node(t, peek(t + T_SEL));
+                if n != 0 && focused(t) { let _ = edit_label(s, w, t, n); }
+            }
+            Ok(0)
+        }
+        0x215 => { poke(t + T_DOWN, 0); Ok(0) }
+        0x2A3 => { if peek(t + T_HOT) != 0 { poke(t + T_HOT, 0); tree_redraw(s, w, t); } Ok(0) }
+        0x115 => {
+            let most = vis_count(t) as i64 - rows_shown(s, w, t) as i64;
+            let p = common::scrolled(s, w, 1, wp, peek(t + T_TOP) as i64, 1, rows_shown(s, w, t) as i64, if most < 0 { 0 } else { most });
+            set_top(s, w, t, p);
+            Ok(0)
+        }
+        0x114 => {
+            let c = window::client_rect(w);
+            let p = common::scrolled(s, w, 0, wp, peek(t + T_X) as i64, 10, c.width(), content_width(s, w, t) - c.width());
+            set_x(s, w, t, p);
+            Ok(0)
+        }
+        0x20A => {
+            let delta = common::y_of(wp);
+            let lines = -delta / 40;
+            set_top(s, w, t, peek(t + T_TOP) as i64 + if lines == 0 { if delta < 0 { 1 } else { -1 } } else { lines });
+            Ok(0)
+        }
+        0x20E => { set_x(s, w, t, peek(t + T_X) as i64 + common::y_of(wp) / 2); Ok(0) }
+        0x1100 | 0x1132 => insert(s, w, t, lp, ansi_message(0x1100)),
+        0x1101 => {
+            if lp == 0 || lp == TVI_ROOT { delete_children(s, w, t, root(t)); poke(t + T_SEL, 0); poke(t + T_TOP, 0); poke(t + T_X, 0); }
+            else { let n = node(t, lp); if n == 0 { return Ok(0); } delete(s, w, t, n); }
+            after_delete(s, w, t);
+            Ok(1)
+        }
+        0x1102 => { let n = node(t, lp); if n == 0 { return Ok(0); } let _ = expand(s, w, t, n, wp & 0xFFFFFFFF, TVC_UNKNOWN, true); Ok(1) }
+        0x1104 => {
+            if lp == 0 { return Ok(0); }
+            let n = node(t, s.r64(lp)?);
+            if n == 0 || n == root(t) { return Ok(0); }
+            let i = index_of(t, n);
+            if i == NONE { return Ok(0); }
+            let y = row_top(s, w, t, i);
+            let (_, _, _, lr) = parts(s, w, t, n, y);
+            let r = if wp & 0xFFFFFFFF != 0 { lr } else { Rect::new(0, y, window::client_rect(w).r, y + row_height(s, w, t)) };
+            window::write_rect(s, lp, r)?;
+            Ok(1)
+        }
+        0x1105 => Ok(peek(t + T_COUNT)),
+        0x1106 => Ok(peek(t + T_INDENT)),
+        0x1107 => { let v = wp & 0xFFFFFFFF; poke(t + T_INDENT, if v < 4 { 4 } else { v }); tree_redraw(s, w, t); Ok(0) }
+        0x1108 => Ok(match wp & 0xFFFFFFFF { 0 => peek(t + T_NORMAL), 2 => peek(t + T_STATE_IMAGES), _ => 0 }),
+        0x1109 => {
+            let slot = match wp & 0xFFFFFFFF { 0 => T_NORMAL, 2 => T_STATE_IMAGES, _ => return Ok(0) };
+            let old = peek(t + slot);
+            poke(t + slot, lp);
+            update_bars(s, w, t);
+            tree_redraw(s, w, t);
+            Ok(old)
+        }
+        0x110A => Ok(next_item(s, w, t, wp & 0xFFFFFFFF, lp)),
+        0x110B => {
+            let n = if lp == 0 { 0 } else { node(t, lp) };
+            if lp != 0 && n == 0 { return Ok(0); }
+            match wp & 0xFF {
+                // TVGN_CARET, with TVSI_NOSINGLEEXPAND 0x8000 ignored.
+                9 => Ok(if select(s, w, t, n, TVC_UNKNOWN) { 1 } else { 0 }),
+                8 => { poke(t + T_DROP, if n == 0 { 0 } else { id(n) }); tree_redraw(s, w, t); Ok(1) }
+                5 => { if n != 0 { let _ = ensure_visible(s, w, t, n); let i = index_of(t, n); if i != NONE { set_top(s, w, t, i as i64); } } Ok(1) }
+                _ => Ok(0),
+            }
+        }
+        0x110C => Ok(if get_item(s, w, t, lp, true)? { 1 } else { 0 }),
+        0x113E => Ok(if get_item(s, w, t, lp, false)? { 1 } else { 0 }),
+        0x110D | 0x113F => {
+            if lp == 0 { return Ok(0); }
+            let n = node(t, s.r64(lp + 8)?);
+            if n == 0 || n == root(t) { return Ok(0); }
+            set_item(s, w, t, n, lp, m == 0x110D, false)?;
+            Ok(1)
+        }
+        0x110E | 0x1141 => Ok(edit_label(s, w, t, node(t, lp))),
+        0x110F => Ok(peek(t + T_EDIT)),
+        0x1110 => Ok(rows_shown(s, w, t)),
+        0x1111 => {
+            if lp == 0 { return Ok(0); }
+            let (x, y) = (signed32(s.r32(lp)?) as i64, signed32(s.r32(lp + 4)?) as i64);
+            let (flags, n) = hit(s, w, t, x, y);
+            s.w32(lp + 8, flags)?;
+            s.w64(lp + 16, if n == 0 { 0 } else { id(n) })?;
+            Ok(if n == 0 { 0 } else { id(n) })
+        }
+        0x1112 => {
+            // TVM_CREATEDRAGIMAGE: an image list of the item's icon and label.
+            let n = node(t, lp);
+            if n == 0 { return Ok(0); }
+            let il = crate::imagelist::list(s, peek(t + T_NORMAL));
+            if il == 0 { return Ok(0); }
+            let (iw, ih) = crate::imagelist::size(il);
+            let h = crate::imagelist::ImageList_Create(s, iw as u64, ih as u64, 0x20 | 1, 1, 1)?;
+            let icon = crate::imagelist::ImageList_GetIcon(s, peek(t + T_NORMAL), peek(n + N_IMAGE), 0)?;
+            if icon != 0 { let _ = crate::imagelist::ImageList_ReplaceIcon(s, h, 0xFFFFFFFF, icon); let _ = crate::icons::DestroyIcon(s, icon); }
+            Ok(h)
+        }
+        0x1113 => { let n = if lp == 0 || lp == TVI_ROOT { root(t) } else { node(t, lp) }; Ok(if sort_children(s, w, t, n, 0, 0, wp & 0xFFFFFFFF != 0)? { 1 } else { 0 }) }
+        0x1114 => { let n = node(t, lp); if n == 0 { return Ok(0); } Ok(if ensure_visible(s, w, t, n) { 1 } else { 0 }) }
+        0x1115 => {
+            // TVSORTCB: hParent 0, lpfnCompare 8, lParam 16.
+            if lp == 0 { return Ok(0); }
+            let ph = s.r64(lp)?;
+            let n = if ph == 0 || ph == TVI_ROOT { root(t) } else { node(t, ph) };
+            let f = s.r64(lp + 8)?;
+            let data = s.r64(lp + 16)?;
+            Ok(if sort_children(s, w, t, n, f, data, wp & 0xFFFFFFFF != 0)? { 1 } else { 0 })
+        }
+        0x1116 => { end_edit(s, w, t, wp & 0xFFFFFFFF == 0); Ok(1) }
+        0x1117 | 0x1140 => {
+            let n = peek(t + T_SEARCH_N);
+            if lp != 0 { let _ = common::give_text(s, lp, n + 1, Wide { at: peek(t + T_SEARCH), count: n }, m == 0x1117)?; }
+            Ok(n)
+        }
+        0x1118 => { let old = peek(t + T_TIPS); poke(t + T_TIPS, wp); Ok(old) }
+        0x1119 => Ok(peek(t + T_TIPS)),
+        0x111A => { poke(t + T_INSERT_MARK, if lp == 0 { 0 } else { lp }); poke(t + T_MARK_AFTER, wp & 1); tree_redraw(s, w, t); Ok(1) }
+        0x111B => {
+            let old = row_height(s, w, t) as u64;
+            let v = wp & 0xFFFF;
+            // -1 back to the default; odd heights made even unless TVS_NONEVENHEIGHT.
+            let v = if v == 0xFFFF { 0 } else if st(w) & 0x4000 == 0 && v & 1 != 0 { v - 1 } else { v };
+            poke(t + T_ITEM_H, v);
+            update_bars(s, w, t);
+            tree_redraw(s, w, t);
+            Ok(old)
+        }
+        0x111C => Ok(row_height(s, w, t) as u64),
+        0x111D => { let old = peek(t + T_BK); poke(t + T_BK, lp & 0xFFFFFFFF); tree_redraw(s, w, t); Ok(old & 0xFFFFFFFF) }
+        0x111E => { let old = peek(t + T_FG); poke(t + T_FG, lp & 0xFFFFFFFF); tree_redraw(s, w, t); Ok(old & 0xFFFFFFFF) }
+        0x111F => Ok(peek(t + T_BK) & 0xFFFFFFFF),
+        0x1120 => Ok(peek(t + T_FG) & 0xFFFFFFFF),
+        0x1121 => { let old = peek(t + T_SCROLL_TIME); poke(t + T_SCROLL_TIME, wp & 0xFFFFFFFF); Ok(old) }
+        0x1122 => Ok(peek(t + T_SCROLL_TIME)),
+        0x1125 => { let old = peek(t + T_MARK_COLOR); poke(t + T_MARK_COLOR, lp & 0xFFFFFFFF); Ok(old) }
+        0x1126 => Ok(peek(t + T_MARK_COLOR)),
+        0x1127 => { let n = node(t, wp); if n == 0 || n == root(t) { return Ok(0); } Ok(peek(n + N_STATE) & lp & 0xFFFFFFFF) }
+        0x1128 => { let old = peek(t + T_LINE); poke(t + T_LINE, lp & 0xFFFFFFFF); tree_redraw(s, w, t); Ok(old & 0xFFFFFFFF) }
+        0x1129 => Ok(peek(t + T_LINE) & 0xFFFFFFFF),
+        0x112A | 0x112B => Ok(wp),
+        0x112C => {
+            let old = peek(t + T_EX);
+            let mask = if wp == 0 { 0xFFFFFFFF } else { wp & 0xFFFFFFFF };
+            poke(t + T_EX, (old & !mask) | (lp & mask));
+            tree_redraw(s, w, t);
+            Ok(0)
+        }
+        0x112D => Ok(peek(t + T_EX)),
+        0x113B => Ok(1),
+        0x1146 => Ok(if peek(t + T_SEL) != 0 { 1 } else { 0 }),
+        0x1147 => Ok(0),
+        // TVM_GETITEMPARTRECT: TVGETITEMPARTRECTINFO hti 0, prc 8, partID 16 (TVGIPR_BUTTON 1).
+        0x1148 => {
+            if lp == 0 { return Ok(0); }
+            let n = node(t, s.r64(lp)?);
+            let to = s.r64(lp + 8)?;
+            if n == 0 || to == 0 { return Ok(0); }
+            let i = index_of(t, n);
+            if i == NONE { return Ok(0); }
+            let (b, _, _, _) = parts(s, w, t, n, row_top(s, w, t, i));
+            window::write_rect(s, to, b)?;
+            Ok(1)
+        }
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

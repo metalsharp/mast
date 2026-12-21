@@ -1,0 +1,711 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Dialog boxes: made from templates (DLGTEMPLATE and DLGTEMPLATEEX), modal and modeless, the dialog manager's
+//! keyboard (IsDialogMessage), and DefDlgProc.
+//!
+//! A dialog's font sets its units: a horizontal unit is a quarter of the font's average character width, a
+//! vertical one an eighth of its height. "MS Shell Dlg" and the other dialog fonts come out as the Mac's UI font by
+//! the font substitution table.
+
+use crate::controls;
+use crate::effects::*;
+use crate::own::{Wide, give_back, keep};
+use crate::region::Rect;
+use crate::state::*;
+use crate::window::{self, handle, record, W_STYLE, W_STATE, W_EXTRA, W_PARENT, W_ID, W_CHILD, W_NEXT, W_PREV, WS_CHILD, WS_VISIBLE, WS_DISABLED};
+
+// The dialog's state.
+const D_UNICODE: u64 = 0;
+const D_RESULT: u64 = 8;
+const D_ENDED: u64 = 16;
+const D_DEF_ID: u64 = 24;
+const D_FOCUS: u64 = 32;
+const D_FONT: u64 = 40;
+const D_BASE_X: u64 = 48;
+const D_BASE_Y: u64 = 56;
+const D_MODAL: u64 = 64;
+const D_OWN_FONT: u64 = 72;
+const D_SIZE: u64 = 96;
+
+// The window's extra bytes: DWLP_MSGRESULT 0, DWLP_DLGPROC 8, DWLP_USER 16.
+const DWLP_MSGRESULT: u64 = 0;
+const DWLP_DLGPROC: u64 = 8;
+
+const WS_TABSTOP: u64 = 0x10000;
+const WS_GROUP: u64 = 0x20000;
+const WS_EX_CONTROLPARENT: u64 = 0x10000;
+
+const DS_ABSALIGN: u64 = 0x1;
+const DS_SETFONT: u64 = 0x40;
+const DS_MODALFRAME: u64 = 0x80;
+const DS_NOFAILCREATE: u64 = 0x10;
+const DS_CONTROL: u64 = 0x400;
+const DS_CENTER: u64 = 0x800;
+const DS_CENTERMOUSE: u64 = 0x1000;
+
+// DLGC_.
+const DLGC_WANTARROWS: u64 = 0x1;
+const DLGC_WANTTAB: u64 = 0x2;
+const DLGC_WANTALLKEYS: u64 = 0x4;
+const DLGC_HASSETSEL: u64 = 0x8;
+const DLGC_DEFPUSHBUTTON: u64 = 0x10;
+const DLGC_UNDEFPUSHBUTTON: u64 = 0x20;
+const DLGC_RADIOBUTTON: u64 = 0x40;
+const DLGC_WANTCHARS: u64 = 0x80;
+const DLGC_STATIC: u64 = 0x100;
+const DLGC_BUTTON: u64 = 0x2000;
+
+fn state<S: Sys>(s: &S, w: u64) -> u64 {
+    let d = peek(w + W_STATE);
+    if d != 0 { return d; }
+    let d = keep(D_SIZE);
+    poke(d + D_UNICODE, 1);
+    let (bx, by) = base_units(s, 0);
+    poke(d + D_BASE_X, bx as u64);
+    poke(d + D_BASE_Y, by as u64);
+    poke(w + W_STATE, d);
+    d
+}
+fn extra(w: u64, at: u64) -> u64 { let e = peek(w + W_EXTRA); if e == 0 { 0 } else { peek(e + at) } }
+fn set_extra(w: u64, at: u64, v: u64) { let e = peek(w + W_EXTRA); if e != 0 { poke(e + at, v); } }
+
+/// A font's dialog base units: its average width (of the letters, as Windows measures it) and its height.
+fn base_units<S: Sys>(s: &S, font: u64) -> (i64, i64) {
+    let f = if font == 0 { crate::look::ui_font(s) } else { font };
+    let (height, _, _) = crate::gdi::font_height(s, f);
+    let letters = crate::own::ascii(s, b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+    let width = crate::gdi::text_width(s, f, letters, 0);
+    let x = (width / 26 + 1) / 2;
+    (if x < 1 { 1 } else { x }, if height < 1 { 1 } else { height })
+}
+fn dx(d: u64, v: i64) -> i64 { v * peek(d + D_BASE_X) as i64 / 4 }
+fn dy(d: u64, v: i64) -> i64 { v * peek(d + D_BASE_Y) as i64 / 8 }
+
+// Templates.
+
+/// A sz_Or_Ord: none (0), an ordinal (0xFFFF then a number), or text. Its address, and where the next field is.
+fn sz_or_ord<S: Sys>(s: &S, at: u64) -> Result<(u64, u64), Fault> {
+    let first = s.r16(at)?;
+    if first == 0 { return Ok((0, at + 2)); }
+    if first == 0xFFFF { return Ok((at, at + 4)); }
+    let t = s.wide(at)?;
+    Ok((at, at + 2 * t.count + 2))
+}
+fn is_ordinal<S: Sys>(s: &S, at: u64) -> bool { at != 0 && s.r16(at).unwrap_or(0) == 0xFFFF }
+
+/// Makes a dialog from a template: its window, font and controls, then WM_INITDIALOG. Its handle, or 0.
+fn create<S: Sys>(s: &S, instance: u64, template: u64, owner_h: u64, proc: u64, param: u64, unicode: bool, modal: bool) -> Answer {
+    let extended = s.r16(template)? == 1 && s.r16(template + 2)? == 0xFFFF;
+    let (style, exstyle, count, x, y, cx, cy, mut p) = if extended {
+        (s.r32(template + 12)?, s.r32(template + 8)?, s.r16(template + 16)?, signed16(s.r16(template + 18)?), signed16(s.r16(template + 20)?),
+         signed16(s.r16(template + 22)?), signed16(s.r16(template + 24)?), template + 26)
+    } else {
+        (s.r32(template)?, s.r32(template + 4)?, s.r16(template + 8)?, signed16(s.r16(template + 10)?), signed16(s.r16(template + 12)?),
+         signed16(s.r16(template + 14)?), signed16(s.r16(template + 16)?), template + 18)
+    };
+    let (menu_at, next) = sz_or_ord(s, p)?; p = next;
+    let (class_at, next) = sz_or_ord(s, p)?; p = next;
+    let (title_at, next) = sz_or_ord(s, p)?; p = next;
+    // The font: its size in points, and for DLGTEMPLATEEX its weight, italic and character set.
+    let mut font = 0u64;
+    let mut own_font = false;
+    if style & DS_SETFONT != 0 {
+        let points = s.r16(p)?;
+        p += 2;
+        let (weight, italic, charset) = if extended { let v = (s.r16(p)?, s.r8(p + 2)?, s.r8(p + 3)?); p += 4; v } else { (0, 0, 0) };
+        let face = s.wide(p)?;
+        p += 2 * face.count + 2;
+        let face_at = if face.count > 0 { p - 2 * face.count - 2 } else { 0 };
+        if points == 0x7FFF { font = crate::gdi::stock_handle(17); }
+        else {
+            let height = (0u64).wrapping_sub((points * 96 + 36) / 72);
+            font = crate::gdi::CreateFontW(s, height & 0xFFFFFFFF, 0, 0, 0, weight, italic, 0, 0, charset, 0, 0, 0, 0, face_at)?;
+            own_font = true;
+        }
+    }
+    let owner = record(s, owner_h);
+    // The window.
+    let mark = window::room_mark(s);
+    let d0 = keep(D_SIZE);
+    let (bx, by) = base_units(s, font);
+    poke(d0 + D_BASE_X, bx as u64);
+    poke(d0 + D_BASE_Y, by as u64);
+    let mut wstyle = style & 0xFFFF0000 & !WS_VISIBLE;
+    let mut wex = exstyle;
+    if style & DS_MODALFRAME != 0 { wex |= 0x1; }
+    if style & DS_CONTROL != 0 { wstyle &= !(0x00C00000 | 0x00080000); wex |= WS_EX_CONTROLPARENT; }
+    let menu = if menu_at != 0 { crate::menu::LoadMenuW(s, instance, if is_ordinal(s, menu_at) { s.r16(menu_at + 2)? } else { menu_at })? } else { 0 };
+    // The client area's size, then the window's.
+    let (cw, ch) = (dx(d0, cx), dy(d0, cy));
+    let rect = window::room(s, 16);
+    window::write_rect(s, rect, Rect::new(0, 0, cw, ch))?;
+    let _ = window::AdjustWindowRectEx(s, rect, wstyle, if menu != 0 { 1 } else { 0 }, wex)?;
+    let r = window::read_rect(s, rect)?;
+    let (ww, wh) = (r.width(), r.height());
+    let mut px = dx(d0, x);
+    let mut py = dy(d0, y);
+    if wstyle & WS_CHILD == 0 {
+        if style & DS_CENTER != 0 || style & DS_CENTERMOUSE != 0 {
+            let area = if owner != 0 { let t = window::top_of(s, owner); let (ox, oy) = window::window_origin(s, t); Rect::new(ox, oy, ox + peek(t + window::W_W) as i64, oy + peek(t + window::W_H) as i64) } else { window::work_area(s) };
+            px = area.l + (area.width() - ww) / 2;
+            py = area.t + (area.height() - wh) / 2;
+        } else if style & DS_ABSALIGN == 0 && owner != 0 {
+            let (ox, oy) = window::client_origin(s, owner);
+            px += ox; py += oy;
+        }
+        // Kept on the screen.
+        let area = window::work_area(s);
+        if px + ww > area.r { px = area.r - ww; }
+        if py + wh > area.b { py = area.b - wh; }
+        if px < area.l { px = area.l; }
+        if py < area.t { py = area.t; }
+    }
+    let h = if class_at != 0 && !is_ordinal(s, class_at) {
+        window::CreateWindowExW(s, wex, class_at, title_at, wstyle, (px as u64) & 0xFFFFFFFF, (py as u64) & 0xFFFFFFFF, (ww as u64) & 0xFFFFFFFF, (wh as u64) & 0xFFFFFFFF, owner_h, menu, instance, param)?
+    } else {
+        window::create_builtin(s, window::B_DIALOG, wex, title_at, wstyle, px, py, ww, wh, owner_h, menu, param)?
+    };
+    window::room_back(s, mark);
+    let w = record(s, h);
+    if w == 0 { give_back(d0); if own_font { let _ = crate::gdi::DeleteObject(s, font); } return Ok(0); }
+    let old = peek(w + W_STATE);
+    if old != 0 { give_back(old); }
+    poke(w + W_STATE, d0);
+    let d = d0;
+    poke(d + D_UNICODE, if unicode { 1 } else { 0 });
+    poke(d + D_FONT, font);
+    poke(d + D_OWN_FONT, if own_font { 1 } else { 0 });
+    poke(d + D_MODAL, if modal { 1 } else { 0 });
+    set_extra(w, DWLP_DLGPROC, proc);
+    window::remember_proc(s, proc, unicode);
+    if font != 0 { let _ = window::send(s, w, 0x30, font, 0)?; }
+    // The controls, each on a DWORD's boundary.
+    let mut i = 0u64;
+    while i < count {
+        p = (p + 3) & !3;
+        let (cstyle, cex, ix, iy, icx, icy, id) = if extended {
+            let v = (s.r32(p + 8)?, s.r32(p + 4)?, signed16(s.r16(p + 12)?), signed16(s.r16(p + 14)?), signed16(s.r16(p + 16)?), signed16(s.r16(p + 18)?), s.r32(p + 20)?);
+            p += 24; v
+        } else {
+            let v = (s.r32(p)?, s.r32(p + 4)?, signed16(s.r16(p + 8)?), signed16(s.r16(p + 10)?), signed16(s.r16(p + 12)?), signed16(s.r16(p + 14)?), s.r16(p + 16)?);
+            p += 18; v
+        };
+        let (cls, next) = sz_or_ord(s, p)?; p = next;
+        let (title, next) = sz_or_ord(s, p)?; p = next;
+        let extra_count = s.r16(p)?;
+        let data = if extra_count > 0 { p } else { 0 };
+        p += 2 + extra_count;
+        if record(s, h) == 0 { return Ok(0); }
+        let cs = (cstyle | WS_CHILD) & 0xFFFFFFFF;
+        let cx2 = (dx(d, ix) as u64) & 0xFFFFFFFF;
+        let cy2 = (dy(d, iy) as u64) & 0xFFFFFFFF;
+        let cw2 = (dx(d, icx) as u64) & 0xFFFFFFFF;
+        let ch2 = (dy(d, icy) as u64) & 0xFFFFFFFF;
+        let mark = window::room_mark(s);
+        let c = if is_ordinal(s, cls) {
+            let kind = match s.r16(cls + 2)? { 0x80 => window::B_BUTTON, 0x81 => window::B_EDIT, 0x82 => window::B_STATIC, 0x83 => window::B_LISTBOX, 0x84 => window::B_SCROLLBAR, 0x85 => window::B_COMBOBOX, _ => 0 };
+            if kind == 0 { 0 } else { window::create_builtin(s, kind, cex | 0x4, title, cs, signed32(cx2) as i64, signed32(cy2) as i64, signed32(cw2) as i64, signed32(ch2) as i64, h, id, data)? }
+        } else {
+            window::CreateWindowExW(s, cex | 0x4, cls, title, cs, cx2, cy2, cw2, ch2, h, id, instance, data)?
+        };
+        window::room_back(s, mark);
+        if c == 0 {
+            if style & DS_NOFAILCREATE == 0 { let _ = window::DestroyWindow(s, h)?; return Ok(0); }
+        } else if font != 0 { let _ = window::SendMessageW(s, c, 0x30, font, 0)?; }
+        // The first default push button is the dialog's default.
+        if c != 0 && cs & 0xF == 1 && peek(d + D_DEF_ID) == 0 && window::builtin_of(record(s, c)) == window::B_BUTTON { poke(d + D_DEF_ID, id & 0xFFFF); }
+        i += 1;
+    }
+    if record(s, h) == 0 { return Ok(0); }
+    // WM_INITDIALOG with the first control that takes the Tab key; TRUE asks for it to have the focus.
+    let first = GetNextDlgTabItem(s, h, 0, 0)?;
+    let r = window::send(s, w, 0x110, first, param)?;
+    if record(s, h) == 0 { return Ok(0); }
+    if r != 0 && first != 0 { set_dialog_focus(s, w, record(s, first))?; }
+    if (style & WS_VISIBLE != 0 || modal) && peek(d + D_ENDED) == 0 {
+        let _ = window::ShowWindow(s, h, 1)?;
+        let _ = crate::paint::UpdateWindow(s, h)?;
+    }
+    Ok(h)
+}
+fn signed16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+fn template_of<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool) -> Result<u64, Fault> {
+    let mark = window::room_mark(s);
+    let name = if name >> 16 != 0 && narrow { window::room_text(s, crate::k_base::narrow_in(s, name)?, false) } else { name };
+    let entry = crate::k_base::FindResourceExW(s, instance, 5, name, 0)?;
+    window::room_back(s, mark);
+    if entry == 0 { return Ok(0); }
+    crate::k_base::LoadResource(s, instance, entry)
+}
+pub fn CreateDialogIndirectParamW<S: Sys>(s: &S, instance: u64, template: u64, parent: u64, proc: u64, param: u64) -> Answer { create(s, instance, template, parent, proc, param, true, false) }
+pub fn CreateDialogIndirectParamA<S: Sys>(s: &S, instance: u64, template: u64, parent: u64, proc: u64, param: u64) -> Answer { create(s, instance, template, parent, proc, param, false, false) }
+pub fn CreateDialogParamW<S: Sys>(s: &S, instance: u64, name: u64, parent: u64, proc: u64, param: u64) -> Answer {
+    let t = template_of(s, instance, name, false)?;
+    if t == 0 { return crate::k_base::fail(s, 1812); }
+    create(s, instance, t, parent, proc, param, true, false)
+}
+pub fn CreateDialogParamA<S: Sys>(s: &S, instance: u64, name: u64, parent: u64, proc: u64, param: u64) -> Answer {
+    let t = template_of(s, instance, name, true)?;
+    if t == 0 { return crate::k_base::fail(s, 1812); }
+    create(s, instance, t, parent, proc, param, false, false)
+}
+/// A modal dialog: its owner disabled, its own loop until EndDialog, then its result.
+fn modal<S: Sys>(s: &S, instance: u64, template: u64, parent: u64, proc: u64, param: u64, unicode: bool) -> Answer {
+    let p = record(s, parent);
+    let owner = if p != 0 { window::top_of(s, p) } else { 0 };
+    let owner_was_enabled = owner != 0 && peek(owner + W_STYLE) & WS_DISABLED == 0;
+    if owner_was_enabled { let _ = window::EnableWindow(s, handle(owner), 0)?; }
+    let h = create(s, instance, template, if owner != 0 { handle(owner) } else { 0 }, proc, param, unicode, true)?;
+    if h == 0 {
+        if owner_was_enabled { let _ = window::EnableWindow(s, handle(owner), 1)?; }
+        return Ok(0xFFFFFFFFFFFFFFFF);
+    }
+    let w = record(s, h);
+    let d = state(s, w);
+    // The message in the guest's memory, which GetMessage and DispatchMessage read and write.
+    let mark = window::room_mark(s);
+    let msg = window::room(s, 48);
+    let mut quit = false;
+    let mut quit_code = 0u64;
+    while record(s, h) != 0 && peek(d + D_ENDED) == 0 {
+        // WM_ENTERIDLE to the owner when the queue is empty, MSGF_DIALOGBOX 0.
+        if crate::user::PeekMessageW(s, msg, 0, 0, 0, 0)? == 0 && owner != 0 {
+            let _ = window::send(s, owner, 0x121, 0, h)?;
+            if record(s, h) == 0 || peek(d + D_ENDED) != 0 { break; }
+        }
+        let r = crate::user::GetMessageW(s, msg, 0, 0, 0)?;
+        if r == 0 { quit = true; quit_code = s.r64(msg + 16)?; break; }
+        if record(s, h) == 0 { break; }
+        if IsDialogMessageW(s, h, msg)? == 0 {
+            let _ = crate::user::TranslateMessage(s, msg)?;
+            let _ = crate::user::DispatchMessageW(s, msg)?;
+        }
+    }
+    window::room_back(s, mark);
+    let result = if record(s, h) != 0 { peek(d + D_RESULT) } else { 0 };
+    if owner_was_enabled && record(s, handle(owner)) != 0 { let _ = window::EnableWindow(s, handle(owner), 1)?; let _ = window::set_active(s, owner)?; }
+    if record(s, h) != 0 { let _ = window::DestroyWindow(s, h)?; }
+    if quit { let _ = crate::user::PostQuitMessage(s, quit_code)?; }
+    Ok(result)
+}
+pub fn DialogBoxIndirectParamW<S: Sys>(s: &S, instance: u64, template: u64, parent: u64, proc: u64, param: u64) -> Answer { modal(s, instance, template, parent, proc, param, true) }
+pub fn DialogBoxIndirectParamA<S: Sys>(s: &S, instance: u64, template: u64, parent: u64, proc: u64, param: u64) -> Answer { modal(s, instance, template, parent, proc, param, false) }
+pub fn DialogBoxParamW<S: Sys>(s: &S, instance: u64, name: u64, parent: u64, proc: u64, param: u64) -> Answer {
+    let t = template_of(s, instance, name, false)?;
+    if t == 0 { crate::k_base::fail(s, 1812)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    modal(s, instance, t, parent, proc, param, true)
+}
+pub fn DialogBoxParamA<S: Sys>(s: &S, instance: u64, name: u64, parent: u64, proc: u64, param: u64) -> Answer {
+    let t = template_of(s, instance, name, true)?;
+    if t == 0 { crate::k_base::fail(s, 1812)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    modal(s, instance, t, parent, proc, param, false)
+}
+/// EndDialog: the result kept; a modal dialog's loop ends, the dialog hidden at once.
+pub fn EndDialog<S: Sys>(s: &S, h: u64, result: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let d = state(s, w);
+    poke(d + D_RESULT, result);
+    poke(d + D_ENDED, 1);
+    if peek(d + D_MODAL) != 0 {
+        let owner = peek(w + window::W_OWNER);
+        if owner != 0 { let _ = window::EnableWindow(s, handle(owner), 1)?; }
+        let _ = window::SetWindowPos(s, h, 0, 0, 0, 0, 0, 0x80 | 0x1 | 0x2 | 0x4 | 0x10)?;
+    }
+    // The loop may be waiting for a message.
+    window::post(s, w, 0, 0, 0);
+    Ok(1)
+}
+
+// Focus and navigation.
+
+/// The focus to a control the dialog's way: an edit's text selected, a push button the default meanwhile.
+fn set_dialog_focus<S: Sys>(s: &S, dialog: u64, c: u64) -> Result<(), Fault> {
+    if c == 0 { return Ok(()); }
+    let code = window::send(s, c, 0x87, 0, 0)?;
+    if code & DLGC_HASSETSEL != 0 { let _ = window::send(s, c, 0xB1, 0, 0xFFFFFFFF)?; }
+    // Default push button: the focused push button while it has the focus, else the dialog's own.
+    let d = state(s, dialog);
+    let def = peek(d + D_DEF_ID);
+    let fo = s.p(FOCUS);
+    if fo != 0 && fo != c {
+        let fcode = window::send(s, fo, 0x87, 0, 0)?;
+        if fcode & DLGC_DEFPUSHBUTTON != 0 && peek(fo + W_ID) & 0xFFFF != def { let _ = window::send(s, fo, 0xF4, 0, 1)?; }
+    }
+    if code & (DLGC_UNDEFPUSHBUTTON | DLGC_DEFPUSHBUTTON) != 0 {
+        if def != 0 && peek(c + W_ID) & 0xFFFF != def { let dc = find_id(s, dialog, def); if dc != 0 { let _ = window::send(s, dc, 0xF4, 0, 1)?; } }
+        let _ = window::send(s, c, 0xF4, 1, 1)?;
+    } else if def != 0 {
+        let dc = find_id(s, dialog, def);
+        if dc != 0 && window::send(s, dc, 0x87, 0, 0)? & DLGC_UNDEFPUSHBUTTON != 0 { let _ = window::send(s, dc, 0xF4, 1, 1)?; }
+    }
+    let _ = window::set_focus(s, c)?;
+    poke(d + D_FOCUS, c);
+    Ok(())
+}
+fn find_id<S: Sys>(s: &S, dialog: u64, id: u64) -> u64 { let h = window::GetDlgItem(s, handle(dialog), id).unwrap_or(0); record(s, h) }
+fn usable(c: u64) -> bool { peek(c + W_STYLE) & WS_VISIBLE != 0 && peek(c + W_STYLE) & WS_DISABLED == 0 }
+fn controlparent(c: u64) -> bool { peek(c + window::W_EXSTYLE) & WS_EX_CONTROLPARENT != 0 && peek(c + W_CHILD) != 0 }
+/// The controls of a dialog in their order, controls of WS_EX_CONTROLPARENT children included.
+fn flatten(dialog: u64, out: u64, n: &mut u64, depth: u64) {
+    let mut c = peek(dialog + W_CHILD);
+    while c != 0 && *n < 1024 {
+        if controlparent(c) && depth < 8 { if usable(c) { flatten(c, out, n, depth + 1); } }
+        else { poke(out + 8 * *n, c); *n += 1; }
+        c = peek(c + W_NEXT);
+    }
+}
+/// The dialog a control is in: the first ancestor that isn't a control parent.
+fn dialog_of<S: Sys>(s: &S, c: u64) -> u64 {
+    let mut d = peek(c + W_PARENT);
+    while d != 0 && controlparent(d) && peek(d + W_STYLE) & WS_CHILD != 0 && peek(d + W_PARENT) != window::desktop(s) { d = peek(d + W_PARENT); }
+    d
+}
+pub fn GetNextDlgTabItem<S: Sys>(s: &S, h: u64, from: u64, previous: u64) -> Answer {
+    let d = record(s, h);
+    if d == 0 { return crate::k_base::fail(s, 1400); }
+    let out = keep(8 * 1024);
+    let mut n = 0u64;
+    flatten(d, out, &mut n, 0);
+    let c = record(s, from);
+    let mut at = n;
+    let mut i = 0u64;
+    while i < n { if peek(out + 8 * i) == c { at = i; break; } i += 1; }
+    let mut result = 0u64;
+    let mut k = 1u64;
+    while k <= n {
+        let idx = if previous & 0xFFFFFFFF != 0 { (at + n * 2 - k) % n } else if at == n { k - 1 } else { (at + k) % n };
+        let x = peek(out + 8 * idx);
+        if usable(x) && peek(x + W_STYLE) & WS_TABSTOP != 0 { result = handle(x); break; }
+        k += 1;
+    }
+    if result == 0 && c != 0 { result = handle(c); }
+    give_back(out);
+    Ok(result)
+}
+/// The control a group's first control is: back from `c` to one with WS_GROUP.
+pub fn group_start<S: Sys>(_s: &S, _parent: u64, c: u64) -> u64 {
+    let mut x = c;
+    while peek(x + W_STYLE) & WS_GROUP == 0 && peek(x + W_PREV) != 0 { x = peek(x + W_PREV); }
+    x
+}
+pub fn GetNextDlgGroupItem<S: Sys>(s: &S, h: u64, from: u64, previous: u64) -> Answer {
+    let d = record(s, h);
+    if d == 0 { return crate::k_base::fail(s, 1400); }
+    let c = record(s, from);
+    if c == 0 { return GetNextDlgTabItem(s, h, 0, previous); }
+    let start = group_start(s, d, c);
+    // The group: from its start to before the next WS_GROUP.
+    let out = keep(8 * 1024);
+    let mut n = 0u64;
+    let mut x = start;
+    let mut first = true;
+    while x != 0 && n < 1024 {
+        if !first && peek(x + W_STYLE) & WS_GROUP != 0 { break; }
+        first = false;
+        poke(out + 8 * n, x);
+        n += 1;
+        x = peek(x + W_NEXT);
+    }
+    let mut at = 0u64;
+    let mut i = 0u64;
+    while i < n { if peek(out + 8 * i) == c { at = i; } i += 1; }
+    let mut result = handle(c);
+    let mut k = 1u64;
+    while k < n {
+        let idx = if previous & 0xFFFFFFFF != 0 { (at + n - k) % n } else { (at + k) % n };
+        let y = peek(out + 8 * idx);
+        if usable(y) { result = handle(y); break; }
+        k += 1;
+    }
+    give_back(out);
+    Ok(result)
+}
+/// The control whose text has a mnemonic: '&' and the character.
+fn mnemonic_control<S: Sys>(s: &S, d: u64, ch: u64) -> u64 {
+    let lower = |c: u64| -> u64 { if c >= 65 && c <= 90 { c + 32 } else { c } };
+    let want = lower(ch);
+    let out = keep(8 * 1024);
+    let mut n = 0u64;
+    flatten(d, out, &mut n, 0);
+    let mut found = 0u64;
+    let mut i = 0u64;
+    while i < n && found == 0 {
+        let c = peek(out + 8 * i);
+        if usable(c) || (peek(c + W_STYLE) & WS_VISIBLE != 0) {
+            let t = window::window_text(c);
+            let mut k = 0u64;
+            while k + 1 < t.count {
+                if t.get(k) == 38 {
+                    let next = t.get(k + 1);
+                    if next == 38 { k += 2; continue; }
+                    if lower(next) == want { found = c; }
+                    break;
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    give_back(out);
+    let _ = s;
+    found
+}
+
+/// IsDialogMessage: a message for the dialog or one of its controls, with the dialog manager's keys, handled.
+fn is_dialog_message<S: Sys>(s: &S, h: u64, msg: u64) -> Answer {
+    let d = record(s, h);
+    if d == 0 || msg == 0 { return Ok(0); }
+    let target = record(s, s.r64(msg)?);
+    if target == 0 || (target != d && window::IsChild(s, h, handle(target))? == 0) { return Ok(0); }
+    let m = s.r32(msg + 8)?;
+    let wp = s.r64(msg + 16)?;
+    let code = if m == 0x100 || m == 0x102 || m == 0x106 { window::send(s, target, 0x87, wp, msg)? } else { 0 };
+    if m == 0x100 && code & DLGC_WANTALLKEYS == 0 {
+        let vk = wp & 0xFFFF;
+        if vk == 9 && code & DLGC_WANTTAB == 0 {
+            {
+                let shift = window::GetKeyState(s, 0x10)? & 0x8000 != 0;
+                let next = GetNextDlgTabItem(s, h, handle(target), if shift { 1 } else { 0 })?;
+                if next != 0 { set_dialog_focus(s, d, record(s, next))?; }
+                return Ok(1);
+            }
+        }
+        if (vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28) && code & DLGC_WANTARROWS == 0 {
+            {
+                let back = vk == 0x25 || vk == 0x26;
+                let next = GetNextDlgGroupItem(s, h, handle(target), if back { 1 } else { 0 })?;
+                let n = record(s, next);
+                if n != 0 && n != target {
+                    let ncode = window::send(s, n, 0x87, 0, 0)?;
+                    set_dialog_focus(s, d, n)?;
+                    if ncode & DLGC_RADIOBUTTON != 0 { let _ = window::send(s, n, 0xF5, 0, 0)?; }
+                }
+                return Ok(1);
+            }
+        }
+        match vk {
+            0x0D => {
+                let dd = state(s, d);
+                let mut id = peek(dd + D_DEF_ID);
+                let mut c = 0u64;
+                if code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON) != 0 { id = peek(target + W_ID) & 0xFFFF; c = target; }
+                if id == 0 { id = 1; }
+                if c == 0 { c = find_id(s, d, id); }
+                if c == 0 || usable(c) {
+                    let _ = window::send(s, d, 0x111, id | (0 << 16), if c != 0 { handle(c) } else { 0 })?;
+                }
+                return Ok(1);
+            }
+            0x1B => {
+                let c = find_id(s, d, 2);
+                if c == 0 || usable(c) { let _ = window::send(s, d, 0x111, 2, if c != 0 { handle(c) } else { 0 })?; }
+                return Ok(1);
+            }
+            _ => {}
+        }
+    }
+    // Characters a control doesn't want are mnemonics.
+    if (m == 0x102 && code & DLGC_WANTCHARS == 0 && code & DLGC_WANTALLKEYS == 0) || m == 0x106 {
+        let ch = wp & 0xFFFF;
+        if ch > 32 || (m == 0x106 && ch >= 32) {
+            let c = mnemonic_control(s, d, ch);
+            if c != 0 {
+                let ccode = window::send(s, c, 0x87, 0, 0)?;
+                if ccode & DLGC_STATIC != 0 || peek(c + W_STYLE) & WS_DISABLED != 0 {
+                    // A label: the next control that takes the focus.
+                    let mut n = peek(c + W_NEXT);
+                    while n != 0 && !(usable(n) && window::send(s, n, 0x87, 0, 0)? & DLGC_STATIC == 0) { n = peek(n + W_NEXT); }
+                    if n != 0 { set_dialog_focus(s, d, n)?; }
+                } else if ccode & DLGC_BUTTON != 0 {
+                    set_dialog_focus(s, d, c)?;
+                    let _ = window::send(s, c, 0xF5, 0, 0)?;
+                } else { set_dialog_focus(s, d, c)?; }
+                return Ok(1);
+            }
+            if m == 0x102 { let _ = crate::look::MessageBeep(s, 0); return Ok(1); }
+        }
+    }
+    let _ = crate::user::TranslateMessage(s, msg)?;
+    let _ = crate::user::DispatchMessageW(s, msg)?;
+    Ok(1)
+}
+pub fn IsDialogMessageW<S: Sys>(s: &S, h: u64, msg: u64) -> Answer { is_dialog_message(s, h, msg) }
+pub fn IsDialogMessageA<S: Sys>(s: &S, h: u64, msg: u64) -> Answer { is_dialog_message(s, h, msg) }
+
+// The dialog's procedure.
+
+/// Messages whose dialog procedure's answer is the result itself, not DWLP_MSGRESULT's.
+fn direct_result(m: u64) -> bool { (m >= 0x132 && m <= 0x138) || m == 0x39 || m == 0x2E || m == 0x2F || m == 0x37 || m == 0x110 || m == 0x19 }
+pub fn def_dlg<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let d = state(s, w);
+    let proc = extra(w, DWLP_DLGPROC);
+    if proc != 0 && message != 0x81 && message != 0x01 {
+        set_extra(w, DWLP_MSGRESULT, 0);
+        let r = window::call_proc(s, w, proc, peek(d + D_UNICODE) != 0, message, wp, lp, unicode)?;
+        if record(s, h) == 0 { return Ok(r); }
+        if r & 0xFFFFFFFF != 0 || (direct_result(message) && r != 0) {
+            return Ok(if direct_result(message) { r } else { extra(w, DWLP_MSGRESULT) });
+        }
+    }
+    match message {
+        0x14 => {
+            let b = window::send(s, w, 0x136, wp, h)?;
+            let b = if b == 0 { crate::look::brush(s, crate::look::COLOR_BTNFACE) } else { b };
+            let _ = crate::gdi::fill_rect(s, wp, window::client_rect(w), b);
+            Ok(1)
+        }
+        0x30 => { poke(d + D_FONT, wp); if lp & 0xFFFFFFFF != 0 { crate::paint::invalidate(s, w, 0, true, 0, false); } Ok(0) }
+        0x31 => Ok(peek(d + D_FONT)),
+        // WM_CLOSE: as Esc, if there is a Cancel that works.
+        0x10 => {
+            let c = find_id(s, w, 2);
+            if c == 0 || usable(c) { let _ = window::PostMessageW(s, h, 0x111, 2, if c != 0 { handle(c) } else { 0 })?; }
+            Ok(0)
+        }
+        // WM_ACTIVATE: the focus kept and given back.
+        0x06 => {
+            if wp & 0xFFFF == 0 {
+                let f = s.p(FOCUS);
+                if f != 0 && window::IsChild(s, h, handle(f))? != 0 { poke(d + D_FOCUS, f); }
+            } else {
+                let f = peek(d + D_FOCUS);
+                if f != 0 && record(s, handle(f)) != 0 && window::IsChild(s, h, handle(f))? != 0 { let _ = window::set_focus(s, f)?; }
+                else { let first = GetNextDlgTabItem(s, h, 0, 0)?; if first != 0 { set_dialog_focus(s, w, record(s, first))?; } }
+            }
+            Ok(0)
+        }
+        0x07 => {
+            let f = peek(d + D_FOCUS);
+            if f != 0 && record(s, handle(f)) != 0 && f != w { let _ = window::set_focus(s, f)?; }
+            else { let first = GetNextDlgTabItem(s, h, 0, 0)?; if first != 0 { set_dialog_focus(s, w, record(s, first))?; } }
+            Ok(0)
+        }
+        // WM_NEXTDLGCTL: lp nonzero, wp is the control; else wp says next or previous.
+        0x28 => {
+            if lp & 0xFFFF != 0 { let c = record(s, wp); if c != 0 { set_dialog_focus(s, w, c)?; } }
+            else {
+                let f = s.p(FOCUS);
+                let n = GetNextDlgTabItem(s, h, handle(f), wp)?;
+                if n != 0 { set_dialog_focus(s, w, record(s, n))?; }
+            }
+            Ok(0)
+        }
+        // DM_GETDEFID, DM_SETDEFID, DM_REPOSITION.
+        0x400 => Ok(if peek(d + D_DEF_ID) != 0 { peek(d + D_DEF_ID) | (0x534B << 16) } else { 0 }),
+        0x401 => {
+            let old = peek(d + D_DEF_ID);
+            let new = wp & 0xFFFF;
+            if old != 0 { let c = find_id(s, w, old); if c != 0 && window::send(s, c, 0x87, 0, 0)? & DLGC_DEFPUSHBUTTON != 0 { let _ = window::send(s, c, 0xF4, 0, 1)?; } }
+            poke(d + D_DEF_ID, new);
+            let c = find_id(s, w, new);
+            if c != 0 && window::send(s, c, 0x87, 0, 0)? & DLGC_UNDEFPUSHBUTTON != 0 { let _ = window::send(s, c, 0xF4, 1, 1)?; }
+            Ok(1)
+        }
+        0x402 => Ok(0),
+        // WM_GETDLGCODE: a dialog that's a control takes nothing more.
+        0x87 => Ok(0),
+        0x82 => {
+            if peek(d + D_OWN_FONT) != 0 && peek(d + D_FONT) != 0 { let _ = crate::gdi::DeleteObject(s, peek(d + D_FONT)); }
+            give_back(d);
+            poke(w + W_STATE, 0);
+            crate::defproc::def(s, h, message, wp, lp, !unicode)
+        }
+        // WM_CTLCOLORDLG and the like.
+        0x132 | 0x133 | 0x134 | 0x135 | 0x136 | 0x137 | 0x138 => crate::defproc::def(s, h, message, wp, lp, !unicode),
+        _ => crate::defproc::def(s, h, message, wp, lp, !unicode),
+    }
+}
+pub fn proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { def_dlg(s, h, message, wp, lp, true) }
+pub fn DefDlgProcW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { def_dlg(s, h, message & 0xFFFFFFFF, wp, lp, true) }
+pub fn DefDlgProcA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { def_dlg(s, h, message & 0xFFFFFFFF, wp, lp, false) }
+
+// The items' helpers.
+
+fn item<S: Sys>(s: &S, h: u64, id: u64) -> Result<u64, Fault> { window::GetDlgItem(s, h, id) }
+pub fn SetDlgItemTextW<S: Sys>(s: &S, h: u64, id: u64, text: u64) -> Answer { let c = item(s, h, id)?; if c == 0 { return Ok(0); } window::SetWindowTextW(s, c, text) }
+pub fn SetDlgItemTextA<S: Sys>(s: &S, h: u64, id: u64, text: u64) -> Answer { let c = item(s, h, id)?; if c == 0 { return Ok(0); } window::SetWindowTextA(s, c, text) }
+pub fn GetDlgItemTextW<S: Sys>(s: &S, h: u64, id: u64, to: u64, room: u64) -> Answer {
+    let c = item(s, h, id)?;
+    if c == 0 { if to != 0 && room & 0xFFFFFFFF != 0 { s.w16(to, 0)?; } return Ok(0); }
+    window::GetWindowTextW(s, c, to, room)
+}
+pub fn GetDlgItemTextA<S: Sys>(s: &S, h: u64, id: u64, to: u64, room: u64) -> Answer {
+    let c = item(s, h, id)?;
+    if c == 0 { if to != 0 && room & 0xFFFFFFFF != 0 { s.w8(to, 0)?; } return Ok(0); }
+    window::GetWindowTextA(s, c, to, room)
+}
+pub fn SendDlgItemMessageW<S: Sys>(s: &S, h: u64, id: u64, m: u64, wp: u64, lp: u64) -> Answer { let c = item(s, h, id)?; if c == 0 { return Ok(0); } window::SendMessageW(s, c, m, wp, lp) }
+pub fn SendDlgItemMessageA<S: Sys>(s: &S, h: u64, id: u64, m: u64, wp: u64, lp: u64) -> Answer { let c = item(s, h, id)?; if c == 0 { return Ok(0); } window::SendMessageA(s, c, m, wp, lp) }
+pub fn SetDlgItemInt<S: Sys>(s: &S, h: u64, id: u64, value: u64, signed: u64) -> Answer {
+    let c = item(s, h, id)?;
+    if c == 0 { return Ok(0); }
+    let mark = window::room_mark(s);
+    let buf = window::room(s, 48);
+    let mut n = 0u64;
+    let neg = signed & 0xFFFFFFFF != 0 && (signed32(value) as i64) < 0;
+    let mut v = if neg { (-(signed32(value) as i64)) as u64 } else { value & 0xFFFFFFFF };
+    let digits = crate::own::scratch(s, 32);
+    let mut k = 0u64;
+    loop { poke16(digits + 2 * k, 48 + v % 10); k += 1; v /= 10; if v == 0 { break; } }
+    if neg { poke16(buf, 45); n = 1; }
+    while k > 0 { k -= 1; poke16(buf + 2 * n, peek16(digits + 2 * k)); n += 1; }
+    poke16(buf + 2 * n, 0);
+    let r = window::SetWindowTextW(s, c, buf);
+    window::room_back(s, mark);
+    r
+}
+pub fn GetDlgItemInt<S: Sys>(s: &S, h: u64, id: u64, ok: u64, signed: u64) -> Answer {
+    if ok != 0 { s.w32(ok, 0)?; }
+    let c = item(s, h, id)?;
+    if c == 0 { return Ok(0); }
+    let mark = window::room_mark(s);
+    let room = window::room(s, 2 * 64);
+    let n = window::GetWindowTextW(s, c, room, 64)?;
+    let buf = crate::own::scratch(s, 2 * 64);
+    crate::own::copy(buf, room, 2 * 64);
+    window::room_back(s, mark);
+    let mut i = 0u64;
+    while i < n && (peek16(buf + 2 * i) == 32 || peek16(buf + 2 * i) == 9) { i += 1; }
+    let mut neg = false;
+    if i < n && peek16(buf + 2 * i) == 45 && signed & 0xFFFFFFFF != 0 { neg = true; i += 1; } else if i < n && peek16(buf + 2 * i) == 43 { i += 1; }
+    let start = i;
+    let mut v = 0u64;
+    while i < n && peek16(buf + 2 * i) >= 48 && peek16(buf + 2 * i) <= 57 {
+        v = v * 10 + (peek16(buf + 2 * i) - 48);
+        if v > 0xFFFFFFFF { return Ok(0); }
+        i += 1;
+    }
+    while i < n && (peek16(buf + 2 * i) == 32 || peek16(buf + 2 * i) == 9) { i += 1; }
+    if i == start || i != n { return Ok(0); }
+    if signed & 0xFFFFFFFF != 0 && v > if neg { 0x80000000 } else { 0x7FFFFFFF } { return Ok(0); }
+    if ok != 0 { s.w32(ok, 1)?; }
+    Ok(if neg { (0u64).wrapping_sub(v) & 0xFFFFFFFF } else { v })
+}
+/// MapDialogRect: dialog units to pixels, by the dialog's font.
+pub fn MapDialogRect<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let d = state(s, w);
+    let r = window::read_rect(s, at)?;
+    window::write_rect(s, at, Rect::new(dx(d, r.l), dy(d, r.t), dx(d, r.r), dy(d, r.b)))?;
+    Ok(1)
+}
+pub fn GetDialogBaseUnits<S: Sys>(s: &S) -> Answer {
+    let (x, y) = base_units(s, 0);
+    Ok(((x as u64) & 0xFFFF) | (((y as u64) & 0xFFFF) << 16))
+}
+pub fn DlgDirListW<S: Sys>(s: &S, h: u64, path: u64, list: u64, _static_id: u64, flags: u64) -> Answer {
+    if list & 0xFFFFFFFF == 0 { return Ok(1); }
+    let c = item(s, h, list)?;
+    if c == 0 { return Ok(0); }
+    let _ = window::SendMessageW(s, c, 0x184, 0, 0)?;
+    let _ = window::SendMessageW(s, c, 0x18D, flags & 0xFFFF, if path == 0 { crate::own::ascii(s, b"*.*\0").at } else { path })?;
+    Ok(1)
+}
+pub fn controls_font<S: Sys>(s: &S, w: u64) -> u64 { controls::font(s, w) }
+pub fn base<S: Sys>(s: &S, w: u64) -> (i64, i64) { let d = state(s, w); (peek(d + D_BASE_X) as i64, peek(d + D_BASE_Y) as i64) }
+pub fn wide_none() -> Wide { Wide { at: 0, count: 0 } }

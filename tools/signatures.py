@@ -48,6 +48,7 @@ class Function:
 class Library:
     def __init__(self, name, base):
         self.name, self.base, self.exports, self.data = name, base, {}, {}
+        self.lead = {}
         # The exports whose ordinal Windows fixes, which programs import by number.
         self.ordinals = {}
 
@@ -66,7 +67,7 @@ def page(header, name):
 def read():
     """The libraries in the order of their files, and all functions."""
     libraries, functions = {}, []
-    order = ['ntdll.sig', 'kernelbase.sig', 'kernel32.sig', 'ucrtbase.sig']
+    order = ['ntdll.sig', 'kernelbase.sig', 'kernel32.sig', 'ucrtbase.sig', 'msvcrt.sig']
     names = sorted((f for f in os.listdir(TABLES) if f.endswith('.sig')), key=lambda f: (order.index(f) if f in order else 9, f))
     for file in names:
         library, module, header, rows = None, None, None, {}
@@ -95,7 +96,10 @@ def read():
                         wrong('%s has no %s' % (words[1], name))
                     library.exports.setdefault(name, source.exports[name])
             elif words[0] == 'data':
+                # Its size, and room before it that its address doesn't show, as a vftable's locator has.
                 library.data[words[1]] = int(words[2])
+                if len(words) > 3:
+                    library.lead[words[1]] = int(words[3])
             elif words[1] == '=':
                 library.exports[words[0]] = words[2]
             else:
@@ -187,6 +191,21 @@ def guest_code(clang):
 UNWIND = {'MastCallbackReturn': struct.pack('<BBBBBBBB', 1, 0, 2, 0, 0, 2 | 15 << 4, 0, 10)}
 
 
+def consolidation_unwind():
+    """MastConsolidateReturn's: a CONTEXT is 0xC0 bytes above the stack pointer, and an interrupt's frame 0x80 above
+    it. The nonvolatile registers and xmm6 to xmm15 come from the CONTEXT, then rip and rsp from that frame."""
+    codes = b''
+    for n in (3, 5, 6, 7, 12, 13, 14, 15):
+        codes += struct.pack('<BBH', 0, 4 | n << 4, (0xC0 + 0x78 + 8 * n) // 8)
+    for n in range(6, 16):
+        codes += struct.pack('<BBH', 0, 8 | n << 4, (0xC0 + 0x1A0 + 16 * n) // 16)
+    codes += struct.pack('<BBBB', 0, 2 | 15 << 4, 0, 10)
+    return struct.pack('<BBBB', 1, 0, len(codes) // 2, 0) + codes
+
+
+UNWIND['MastConsolidateReturn'] = consolidation_unwind()
+
+
 def aligned(n, unit):
     return (n + unit - 1) // unit * unit
 
@@ -233,6 +252,7 @@ def image(library, code):
             text += body + b'\xcc' * (aligned(len(body), 32) - len(body))
     for name, size in library.data.items():
         data += b'\0' * (-len(data) % 16)
+        data += b'\0' * library.lead.get(name, 0)
         places['data ' + name] = len(data)
         data += b'\0' * size
     names = sorted(list(library.exports) + list(library.data), key=lambda n: n.encode())
@@ -276,8 +296,12 @@ def image(library, code):
         end = data_at + aligned(len(data), 4096)
     unwound = [(places[row.key], len(code[name])) for name, row in library.exports.items() if name in UNWIND]
     if unwound:
-        info = b''.join(UNWIND[name] for name in library.exports if name in UNWIND)
-        table = b''.join(struct.pack('<III', at, at + n, end + 12 * len(unwound) + 8 * i) for i, (at, n) in enumerate(unwound))
+        infos = [UNWIND[name] for name, row in library.exports.items() if name in UNWIND]
+        info, offsets = b'', []
+        for one in infos:
+            offsets.append(len(info))
+            info += one + b'\0' * (-len(one) % 4)
+        table = b''.join(struct.pack('<III', at, at + n, end + 12 * len(unwound) + offsets[i]) for i, (at, n) in enumerate(unwound))
         sections.append((b'.pdata', end, table + info, 0x40000040))
         pdata, end = (end, len(table)), end + 4096
     else:
@@ -449,7 +473,7 @@ def agree(functions):
     """Stops if a row and its function in Rattle don't have the same arguments."""
     for module in sorted({f.module for f in functions if not (f.guest or f.host or f.status == 'stub')}):
         text = open(os.path.join(ROOT, 'runtime/src', module + '.rt')).read()
-        there = {m.group(1): m.group(2).count(': u64') for m in re.finditer(r'^pub fn (\w+)<S: Sys>\(_?s: &S(.*?)\) -> Answer', text, re.M)}
+        there = {m.group(1): m.group(2).count(': u64') for m in re.finditer(r'^pub fn (\w+)<S: Sys>\(_?s: &S([^{;]*?)\)\s*-> Answer', text, re.M)}
         for f in functions:
             if f.module == module and not (f.guest or f.host or f.status == 'stub') and there.get(f.name) != len(f.arguments):
                 sys.exit('%s::%s has %s arguments, and its row has %d' % (module, f.name, there.get(f.name), len(f.arguments)))

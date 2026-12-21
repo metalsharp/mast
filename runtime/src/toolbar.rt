@@ -1,0 +1,1209 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The toolbar, ToolbarWindow32: buttons with images and text in a row (wrapping when asked), separators, check
+//! buttons and groups, drop-down buttons, hot tracking in the flat style, tooltips, custom draw; images from image
+//! lists or bitmaps added to it, among them comctl32's standard pictures, which Mast draws itself; strings added to
+//! it; WM_COMMAND to its parent for clicks. It lacks the customize dialog (TB_CUSTOMIZE) and TB_SAVERESTORE's
+//! registry, which answer as if the user changed nothing.
+
+use crate::common::{self, begin, end, redraw, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+// The toolbar's record.
+const B_BUTTONS: u64 = 0;
+const B_COUNT: u64 = 8;
+const B_ROOM: u64 = 16;
+const B_STRINGS: u64 = 24;
+const B_STRING_COUNT: u64 = 32;
+const B_STRING_ROOM: u64 = 40;
+const B_LISTS: u64 = 48;
+const B_HOT_LISTS: u64 = 56;
+const B_DISABLED_LISTS: u64 = 64;
+const B_BITMAP_W: u64 = 72;
+const B_BITMAP_H: u64 = 80;
+const B_BUTTON_W: u64 = 88;
+const B_BUTTON_H: u64 = 96;
+const B_EX: u64 = 104;
+const B_HOT: u64 = 112;
+const B_PRESSED: u64 = 120;
+const B_PRESSED_IN: u64 = 128;
+const B_TIPS: u64 = 136;
+const B_TOOLS: u64 = 144;
+const B_ROWS: u64 = 152;
+const B_INDENT: u64 = 160;
+const B_PAD_X: u64 = 168;
+const B_PAD_Y: u64 = 176;
+const B_MIN_W: u64 = 184;
+const B_MAX_W: u64 = 192;
+const B_TEXT_ROWS: u64 = 200;
+const B_DRAW_FLAGS_MASK: u64 = 208;
+const B_DRAW_FLAGS: u64 = 216;
+const B_INIT: u64 = 224;
+const B_OWN_LIST: u64 = 232;
+const B_FLAGS: u64 = 240;
+const B_LIST_GAP: u64 = 248;
+const B_INSERT_MARK: u64 = 256;
+const B_INSERT_FLAGS: u64 = 264;
+const B_ANCHOR: u64 = 272;
+const B_SIZE: u64 = 280;
+
+// A button: TBBUTTON's fields, its own string, and where it is laid out.
+const T_IMAGE: u64 = 0;
+const T_ID: u64 = 8;
+const T_STATE: u64 = 16;
+const T_STYLE: u64 = 24;
+const T_DATA: u64 = 32;
+const T_STRING: u64 = 40;
+const T_TEXT: u64 = 48;
+const T_COUNT: u64 = 56;
+const T_L: u64 = 64;
+const T_T: u64 = 72;
+const T_R: u64 = 80;
+const T_B: u64 = 88;
+const T_CX: u64 = 96;
+const T_SIZE: u64 = 104;
+
+const MAX_LISTS: u64 = 8;
+const F_NOREDRAW: u64 = 1;
+
+const TBSTATE_CHECKED: u64 = 1;
+const TBSTATE_PRESSED: u64 = 2;
+const TBSTATE_ENABLED: u64 = 4;
+const TBSTATE_HIDDEN: u64 = 8;
+const TBSTATE_INDETERMINATE: u64 = 0x10;
+const TBSTATE_WRAP: u64 = 0x20;
+const TBSTATE_MARKED: u64 = 0x80;
+
+const BTNS_SEP: u64 = 1;
+const BTNS_CHECK: u64 = 2;
+const BTNS_GROUP: u64 = 4;
+const BTNS_DROPDOWN: u64 = 8;
+const BTNS_AUTOSIZE: u64 = 0x10;
+const BTNS_NOPREFIX: u64 = 0x20;
+const BTNS_SHOWTEXT: u64 = 0x40;
+const BTNS_WHOLEDROPDOWN: u64 = 0x80;
+
+const TBSTYLE_TOOLTIPS: u64 = 0x100;
+const TBSTYLE_WRAPABLE: u64 = 0x200;
+const TBSTYLE_ALTDRAG: u64 = 0x400;
+const TBSTYLE_FLAT: u64 = 0x800;
+const TBSTYLE_LIST: u64 = 0x1000;
+const TBSTYLE_TRANSPARENT: u64 = 0x8000;
+const CCS_TOP: u64 = 1;
+const CCS_BOTTOM: u64 = 3;
+const CCS_NORESIZE: u64 = 4;
+const CCS_NOPARENTALIGN: u64 = 8;
+const CCS_NODIVIDER: u64 = 0x40;
+const CCS_VERT: u64 = 0x80;
+
+const EX_DRAWDDARROWS: u64 = 1;
+const EX_MIXEDBUTTONS: u64 = 8;
+const EX_HIDECLIPPEDBUTTONS: u64 = 0x10;
+
+const TBN_GETBUTTONINFOA: u64 = 0xFFFFFD44;
+const TBN_DROPDOWN: u64 = 0xFFFFFD3A;
+const TBN_HOTITEMCHANGE: u64 = 0xFFFFFD37;
+const TBN_GETINFOTIPA: u64 = 0xFFFFFD35;
+const TBN_GETINFOTIPW: u64 = 0xFFFFFD34;
+const TTN_GETDISPINFOA: u64 = 0xFFFFFDF8;
+const TTN_GETDISPINFOW: u64 = 0xFFFFFDEE;
+const I_IMAGENONE: u64 = 0xFFFFFFFE;
+const I_IMAGECALLBACK: u64 = 0xFFFFFFFF;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const ARROW_W: i64 = 13;
+
+fn make(w: u64) -> u64 {
+    let b = common::state(w, B_SIZE);
+    if peek(b + B_INIT) == 0 {
+        poke(b + B_INIT, 1);
+        poke(b + B_LISTS, keep(8 * MAX_LISTS));
+        poke(b + B_HOT_LISTS, keep(8 * MAX_LISTS));
+        poke(b + B_DISABLED_LISTS, keep(8 * MAX_LISTS));
+        poke(b + B_BITMAP_W, 16);
+        poke(b + B_BITMAP_H, 15);
+        poke(b + B_HOT, NONE);
+        poke(b + B_PRESSED, NONE);
+        poke(b + B_PAD_X, 7);
+        poke(b + B_PAD_Y, 6);
+        poke(b + B_TEXT_ROWS, 1);
+        poke(b + B_LIST_GAP, 4);
+        poke(b + B_INSERT_MARK, NONE);
+    }
+    b
+}
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn count(b: u64) -> u64 { peek(b + B_COUNT) }
+fn button(b: u64, i: u64) -> u64 { peek(b + B_BUTTONS) + T_SIZE * i }
+fn list_slot(b: u64, which: u64, k: u64) -> u64 { peek(b + which) + 8 * (k & (MAX_LISTS - 1)) }
+fn flat(w: u64) -> bool { st(w) & TBSTYLE_FLAT != 0 }
+fn list_style(w: u64) -> bool { st(w) & TBSTYLE_LIST != 0 }
+fn rect_of(t: u64) -> Rect { Rect::new(peek(t + T_L) as i64, peek(t + T_T) as i64, peek(t + T_R) as i64, peek(t + T_B) as i64) }
+fn set_rect(t: u64, r: Rect) { poke(t + T_L, r.l as u64); poke(t + T_T, r.t as u64); poke(t + T_R, r.r as u64); poke(t + T_B, r.b as u64); }
+fn hidden(t: u64) -> bool { peek(t + T_STATE) & TBSTATE_HIDDEN != 0 }
+fn separator(t: u64) -> bool { peek(t + T_STYLE) & BTNS_SEP != 0 }
+fn enabled(t: u64) -> bool { peek(t + T_STATE) & TBSTATE_ENABLED != 0 }
+
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let b = peek(w + window::W_STATE);
+    if b == 0 { return; }
+    let mut i = 0u64;
+    while i < count(b) { drop_text(peek(button(b, i) + T_TEXT)); i += 1; }
+    i = 0;
+    while i < peek(b + B_STRING_COUNT) { drop_text(peek(peek(b + B_STRINGS) + 16 * i)); i += 1; }
+    if peek(b + B_BUTTONS) != 0 { give_back(peek(b + B_BUTTONS)); }
+    if peek(b + B_STRINGS) != 0 { give_back(peek(b + B_STRINGS)); }
+    if peek(b + B_OWN_LIST) != 0 { let _ = crate::imagelist::ImageList_Destroy(s, peek(b + B_OWN_LIST)); }
+    give_back(peek(b + B_LISTS));
+    give_back(peek(b + B_HOT_LISTS));
+    give_back(peek(b + B_DISABLED_LISTS));
+    give_back(b);
+    poke(w + window::W_STATE, 0);
+}
+
+// Text and images of a button.
+
+/// A button's text: its own, or the string pool's at iString.
+fn text_of(b: u64, t: u64) -> Wide {
+    if peek(t + T_TEXT) != 0 { return wide(peek(t + T_TEXT), peek(t + T_COUNT)); }
+    let k = peek(t + T_STRING);
+    if k < peek(b + B_STRING_COUNT) { let at = peek(b + B_STRINGS) + 16 * k; return wide(peek(at), peek(at + 8)); }
+    Wide { at: 0, count: 0 }
+}
+/// Whether a button shows its text: always, unless TBSTYLE_EX_MIXEDBUTTONS keeps it for BTNS_SHOWTEXT.
+fn shows_text(b: u64, t: u64) -> bool {
+    if peek(b + B_TEXT_ROWS) == 0 { return false; }
+    if peek(b + B_EX) & EX_MIXEDBUTTONS != 0 && peek(t + T_STYLE) & BTNS_SHOWTEXT == 0 { return false; }
+    text_of(b, t).count > 0
+}
+/// The image list and index of a button's image: MAKELONG(index, list).
+fn image<S: Sys>(s: &S, b: u64, t: u64, which: u64) -> (u64, u64) {
+    let v = peek(t + T_IMAGE) & 0xFFFFFFFF;
+    if v == I_IMAGENONE || v == I_IMAGECALLBACK { return (0, 0); }
+    let k = (v >> 16) & 0xFFFF;
+    let mut h = peek(list_slot(b, which, k));
+    if h == 0 && which != B_LISTS { h = peek(list_slot(b, B_LISTS, k)); }
+    let l = crate::imagelist::list(s, h);
+    (l, v & 0xFFFF)
+}
+fn image_size<S: Sys>(s: &S, b: u64) -> (i64, i64) {
+    let l = crate::imagelist::list(s, peek(list_slot(b, B_LISTS, 0)));
+    if l != 0 { return crate::imagelist::size(l); }
+    (peek(b + B_BITMAP_W) as i64, peek(b + B_BITMAP_H) as i64)
+}
+fn has_images<S: Sys>(s: &S, b: u64) -> bool { crate::imagelist::list(s, peek(list_slot(b, B_LISTS, 0))) != 0 }
+
+// Layout.
+
+fn text_height<S: Sys>(s: &S, w: u64) -> i64 { common::line_height(s, w) }
+/// The size of the buttons that aren't autosized: TB_SETBUTTONSIZE's, or the images' and the text's.
+fn button_size<S: Sys>(s: &S, w: u64, b: u64) -> (i64, i64) {
+    let (iw, ih) = image_size(s, b);
+    let pad_x = peek(b + B_PAD_X) as i64;
+    let pad_y = peek(b + B_PAD_Y) as i64;
+    let mut width = iw + pad_x;
+    let mut height = ih + pad_y + 1;
+    let mut any_text = false;
+    let mut widest = 0i64;
+    let mut i = 0u64;
+    while i < count(b) {
+        let t = button(b, i);
+        if !separator(t) && shows_text(b, t) {
+            any_text = true;
+            if peek(t + T_STYLE) & BTNS_AUTOSIZE == 0 { let v = common::text_width(s, w, text_of(b, t)); if v > widest { widest = v; } }
+        }
+        i += 1;
+    }
+    if any_text {
+        if list_style(w) {
+            let th = text_height(s, w) + pad_y;
+            if th > height { height = th; }
+        } else {
+            height += text_height(s, w) * peek(b + B_TEXT_ROWS) as i64;
+            if widest + pad_x > width { width = widest + pad_x; }
+        }
+    }
+    if peek(b + B_BUTTON_W) != 0 && (peek(b + B_BUTTON_W) as i64) > width { width = peek(b + B_BUTTON_W) as i64; }
+    if peek(b + B_BUTTON_H) != 0 && (peek(b + B_BUTTON_H) as i64) > height { height = peek(b + B_BUTTON_H) as i64; }
+    if peek(b + B_MIN_W) != 0 && width < peek(b + B_MIN_W) as i64 { width = peek(b + B_MIN_W) as i64; }
+    if peek(b + B_MAX_W) != 0 && width > peek(b + B_MAX_W) as i64 { width = peek(b + B_MAX_W) as i64; }
+    (width, height)
+}
+/// One button's width: separators' own, autosized buttons' by their content, a drop-down's arrow added.
+fn width_of<S: Sys>(s: &S, w: u64, b: u64, t: u64, uniform: i64) -> i64 {
+    if separator(t) { let v = peek(t + T_IMAGE) as i64; return if v > 0 && v < 1000 { v } else if flat(w) { 6 } else { 8 }; }
+    if peek(t + T_CX) != 0 { return peek(t + T_CX) as i64; }
+    let mut width = uniform;
+    if peek(t + T_STYLE) & BTNS_AUTOSIZE != 0 || (list_style(w) && peek(b + B_BUTTON_W) == 0) {
+        let (iw, _) = image_size(s, b);
+        let (l, _) = image(s, b, t, B_LISTS);
+        let img = if l != 0 || (!has_images(s, b) && peek(t + T_IMAGE) & 0xFFFFFFFF != I_IMAGENONE && !list_style(w)) { iw } else { 0 };
+        let tw = if shows_text(b, t) { common::text_width(s, w, text_of(b, t)) } else { 0 };
+        let pad = peek(b + B_PAD_X) as i64;
+        width = if list_style(w) { img + if tw > 0 { tw + if img > 0 { peek(b + B_LIST_GAP) as i64 } else { 0 } + 2 } else { 0 } + pad }
+            else { let v = if tw > img { tw } else { img }; v + pad };
+        if peek(b + B_MIN_W) != 0 && width < peek(b + B_MIN_W) as i64 { width = peek(b + B_MIN_W) as i64; }
+        if peek(b + B_MAX_W) != 0 && width > peek(b + B_MAX_W) as i64 { width = peek(b + B_MAX_W) as i64; }
+    }
+    let style = peek(t + T_STYLE);
+    if style & BTNS_WHOLEDROPDOWN != 0 || (style & BTNS_DROPDOWN != 0 && peek(b + B_EX) & EX_DRAWDDARROWS != 0) { width += ARROW_W; }
+    width
+}
+fn layout<S: Sys>(s: &S, w: u64, b: u64) {
+    let (bw, bh) = button_size(s, w, b);
+    let c = window::client_rect(w);
+    let wraps = st(w) & TBSTYLE_WRAPABLE != 0;
+    let top = if st(w) & CCS_NODIVIDER == 0 { 2 } else { 0 };
+    let mut x = peek(b + B_INDENT) as i64;
+    let mut y = top;
+    let mut rows = 1u64;
+    let mut i = 0u64;
+    while i < count(b) {
+        let t = button(b, i);
+        if hidden(t) { set_rect(t, Rect::new(0, 0, 0, 0)); i += 1; continue; }
+        let width = width_of(s, w, b, t, bw);
+        if wraps && x > peek(b + B_INDENT) as i64 && x + width > c.r && !separator(t) && c.r > 0 { x = peek(b + B_INDENT) as i64; y += bh; rows += 1; }
+        if st(w) & CCS_VERT != 0 {
+            set_rect(t, Rect::new(0, y, if separator(t) { bw } else { bw }, y + if separator(t) { width } else { bh }));
+            y += if separator(t) { width } else { bh };
+        } else {
+            set_rect(t, Rect::new(x, y, x + width, y + bh));
+            x += width;
+        }
+        if peek(t + T_STATE) & TBSTATE_WRAP != 0 && st(w) & CCS_VERT == 0 { x = peek(b + B_INDENT) as i64; y += bh + if separator(t) { width_of(s, w, b, t, bw) } else { 0 }; rows += 1; }
+        i += 1;
+    }
+    poke(b + B_ROWS, rows);
+    update_tools(s, w, b);
+}
+/// The width and height the buttons take: TB_GETMAXSIZE's and TB_GETIDEALSIZE's.
+fn extent<S: Sys>(s: &S, w: u64, b: u64) -> (i64, i64) {
+    layout(s, w, b);
+    let (mut most_x, mut most_y) = (0i64, 0i64);
+    let mut i = 0u64;
+    while i < count(b) {
+        let t = button(b, i);
+        if !hidden(t) { let r = rect_of(t); if r.r > most_x { most_x = r.r; } if r.b > most_y { most_y = r.b; } }
+        i += 1;
+    }
+    if most_y == 0 { let (_, bh) = button_size(s, w, b); most_y = bh + if st(w) & CCS_NODIVIDER == 0 { 2 } else { 0 }; }
+    (most_x, most_y)
+}
+/// TB_AUTOSIZE: along its parent's top (or bottom), unless it says otherwise.
+fn autosize<S: Sys>(s: &S, w: u64, b: u64) {
+    let (_, height) = extent(s, w, b);
+    if st(w) & CCS_NORESIZE != 0 { layout(s, w, b); redraw(s, w); return; }
+    let p = common::parent_of(w);
+    if p == 0 { return; }
+    let pc = window::client_rect(p);
+    let r = window::rect_in_parent(w);
+    let h = height + 2;
+    let (x, y, width) = if st(w) & CCS_NOPARENTALIGN != 0 { (r.l, r.t, r.width()) } else {
+        let y = if st(w) & 3 == CCS_BOTTOM { pc.b - h } else { 0 };
+        (0, y, pc.width())
+    };
+    let _ = window::SetWindowPos(s, handle(w), 0, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, (width as u64) & 0xFFFFFFFF, (h as u64) & 0xFFFFFFFF, window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+    layout(s, w, b);
+    redraw(s, w);
+}
+fn hit(w: u64, b: u64, x: i64, y: i64) -> u64 {
+    let _ = w;
+    let mut i = 0u64;
+    while i < count(b) { let t = button(b, i); if !hidden(t) && rect_of(t).has(x, y) { return i; } i += 1; }
+    NONE
+}
+fn index_of(b: u64, id: u64) -> u64 {
+    let mut i = 0u64;
+    while i < count(b) { if peek(button(b, i) + T_ID) == id & 0xFFFFFFFF { return i; } i += 1; }
+    NONE
+}
+fn changed<S: Sys>(s: &S, w: u64, b: u64) { layout(s, w, b); if peek(b + B_FLAGS) & F_NOREDRAW == 0 { redraw(s, w); } }
+
+// Painting.
+
+fn paint<S: Sys>(s: &S, w: u64, b: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    if st(w) & TBSTYLE_TRANSPARENT == 0 { look::fill(s, dc, c, common::FACE); }
+    if st(w) & CCS_NODIVIDER == 0 { look::line(s, dc, c.l, c.t, c.r, c.t, 0xD8D8D8); }
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let mark = window::room_mark(s);
+    let (cd, _) = common::custom_draw(s, w, 160, common::CDDS_PREPAINT, dc, c, 0, 0, 0);
+    window::room_back(s, mark);
+    if cd & common::CDRF_SKIPDEFAULT == 0 {
+        let mut i = 0u64;
+        while i < count(b) {
+            let t = button(b, i);
+            if !hidden(t) && rect_of(t).r <= c.r + if peek(b + B_EX) & EX_HIDECLIPPEDBUTTONS != 0 { 0 } else { 10000 } { paint_button(s, w, b, dc, i, cd & common::CDRF_NOTIFYITEMDRAW != 0)?; }
+            i += 1;
+        }
+        if peek(b + B_INSERT_MARK) != NONE && peek(b + B_INSERT_MARK) < count(b) {
+            let r = rect_of(button(b, peek(b + B_INSERT_MARK)));
+            let x = if peek(b + B_INSERT_FLAGS) & 1 != 0 { r.r } else { r.l };
+            look::fill(s, dc, Rect::new(x - 1, r.t, x + 1, r.b), common::TEXT);
+        }
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    if cd & common::CDRF_NOTIFYPOSTPAINT != 0 {
+        let mark = window::room_mark(s);
+        let _ = common::custom_draw(s, w, 160, common::CDDS_POSTPAINT, dc, c, 0, 0, 0);
+        window::room_back(s, mark);
+    }
+    Ok(())
+}
+/// A disabled button's picture: its image greyed and faded.
+fn draw_gray<S: Sys>(s: &S, l: u64, i: u64, dc: u64, x: i64, y: i64) {
+    if i >= crate::imagelist::count(l) { return; }
+    let (cx, cy) = crate::imagelist::size(l);
+    let n = (cx * cy) as u64;
+    let src = crate::imagelist::pixels_of(l, i);
+    let px = keep(4 * n);
+    let mut k = 0u64;
+    while k < n {
+        let p = src + 4 * k;
+        let a = peek8(p + 3);
+        let g = (peek8(p) * 11 + peek8(p + 1) * 59 + peek8(p + 2) * 30) / 100;
+        // Lighter and half seen, premultiplied as the list keeps them.
+        let v = (g + 3 * a) / 4;
+        let a2 = a / 2;
+        let v2 = v * a2 / if a == 0 { 1 } else { a };
+        poke8(px + 4 * k, v2); poke8(px + 4 * k + 1, v2); poke8(px + 4 * k + 2, v2); poke8(px + 4 * k + 3, a2);
+        k += 1;
+    }
+    crate::gdi::draw_pixels(s, dc, x, y, cx, cy, px, cx as u64, cy as u64, true);
+    give_back(px);
+}
+fn paint_button<S: Sys>(s: &S, w: u64, b: u64, dc: u64, i: u64, notify_items: bool) -> Result<(), Fault> {
+    let t = button(b, i);
+    let r = rect_of(t);
+    let state = peek(t + T_STATE);
+    let style = peek(t + T_STYLE);
+    if separator(t) {
+        if flat(w) {
+            if st(w) & CCS_VERT != 0 { let y = r.t + r.height() / 2; look::line(s, dc, r.l + 2, y, r.r - 2, y, 0xC8C8C8); }
+            else { let x = r.l + r.width() / 2; look::line(s, dc, x, r.t + 3, x, r.b - 3, 0xC8C8C8); }
+        }
+        return Ok(());
+    }
+    let pressed = peek(b + B_PRESSED) == i && peek(b + B_PRESSED_IN) != 0 || state & TBSTATE_PRESSED != 0;
+    let checked = state & TBSTATE_CHECKED != 0;
+    let hot = peek(b + B_HOT) == i && enabled(t);
+    let mut fg = if enabled(t) { common::TEXT } else { common::GRAY_TEXT };
+    if notify_items {
+        // NMTBCUSTOMDRAW: clrText 104, clrBtnFace 116.
+        let item_state = (if pressed || checked { 1 } else { 0 }) | (if !enabled(t) { 4 } else { 0 }) | (if checked { 8 } else { 0 }) | (if hot { 0x40 } else { 0 });
+        let mark = window::room_mark(s);
+        let (a, nm) = common::custom_draw(s, w, 160, common::CDDS_ITEM | 1, dc, r, peek(t + T_ID), item_state, peek(t + T_DATA));
+        poke32(nm + 104, fg);
+        let c = peek32(nm + 104);
+        window::room_back(s, mark);
+        if a & common::CDRF_SKIPDEFAULT != 0 { return Ok(()); }
+        fg = c;
+    }
+    let split = style & BTNS_DROPDOWN != 0 && style & BTNS_WHOLEDROPDOWN == 0 && peek(b + B_EX) & EX_DRAWDDARROWS != 0;
+    let arrow = style & BTNS_WHOLEDROPDOWN != 0 || split;
+    let face = Rect::new(r.l, r.t, if split { r.r - ARROW_W } else { r.r }, r.b);
+    // Faces: flat ones only when hot, pressed or checked.
+    if flat(w) {
+        if pressed { look::fill(s, dc, r, 0xD6D6D6); look::frame(s, dc, r, 0xA8A8A8); }
+        else if checked { look::fill(s, dc, r, if hot { 0xD8E6F2 } else { 0xE4ECF4 }); look::frame(s, dc, r, 0xA8B8C8); }
+        else if hot { look::fill(s, dc, r, common::HOT); look::frame(s, dc, r, 0xC8C8C8); }
+        if split && (hot || pressed) { look::line(s, dc, face.r, r.t + 2, face.r, r.b - 2, 0xB4B4B4); }
+    } else {
+        look::push_button(s, dc, face, pressed || checked, false, !enabled(t), hot);
+        if split { look::push_button(s, dc, Rect::new(face.r, r.t, r.r, r.b), peek(b + B_PRESSED) == i && peek(b + B_PRESSED_IN) == 2, false, !enabled(t), hot); }
+    }
+    let shift = if pressed || checked { 1 } else { 0 };
+    let (iw, ih) = image_size(s, b);
+    let (l, index) = image(s, b, t, if hot { B_HOT_LISTS } else if !enabled(t) { B_DISABLED_LISTS } else { B_LISTS });
+    let content = Rect::new(face.l + shift, face.t + shift, face.r - if arrow && !split { ARROW_W } else { 0 } + shift, face.b + shift);
+    let text = text_of(b, t);
+    let show_text = shows_text(b, t);
+    let has_image = l != 0;
+    let pad_y = peek(b + B_PAD_Y) as i64;
+    if list_style(w) {
+        let gap = peek(b + B_LIST_GAP) as i64;
+        let tw = if show_text { common::text_width(s, w, text) } else { 0 };
+        let total = (if has_image { iw } else { 0 }) + if show_text { tw + if has_image { gap } else { 0 } } else { 0 };
+        let mut x = if peek(t + T_STYLE) & BTNS_AUTOSIZE != 0 || peek(b + B_BUTTON_W) == 0 { content.l + peek(b + B_PAD_X) as i64 / 2 } else { content.l + (content.width() - total) / 2 };
+        if has_image {
+            draw_image(s, b, l, index, dc, x, content.t + (content.height() - ih) / 2, t);
+            x += iw + gap;
+        }
+        if show_text {
+            let _ = crate::gdi::SetTextColor(s, dc, fg);
+            let _ = look::draw_text(s, dc, text, Rect::new(x, content.t, content.r, content.b), 0x20 | 4 | 0x8000 | if style & BTNS_NOPREFIX != 0 { 0x800 } else { 0 } | (peek(b + B_DRAW_FLAGS) & peek(b + B_DRAW_FLAGS_MASK)));
+        }
+    } else {
+        let th = if show_text { text_height(s, w) * peek(b + B_TEXT_ROWS) as i64 } else { 0 };
+        let img_h = if has_image || !show_text { ih } else { 0 };
+        let total = img_h + th + if show_text && has_image { 1 } else { 0 };
+        let y0 = content.t + (content.height() - total) / 2;
+        if has_image { draw_image(s, b, l, index, dc, content.l + (content.width() - iw) / 2, y0, t); }
+        if show_text {
+            let _ = crate::gdi::SetTextColor(s, dc, fg);
+            let tr = Rect::new(content.l + 1, y0 + img_h + 1, content.r - 1, y0 + img_h + 1 + th);
+            let format = if peek(b + B_TEXT_ROWS) > 1 { 1 | 0x10 | 0x8000 } else { 1 | 0x20 | 0x8000 };
+            let _ = look::draw_text(s, dc, text, tr, format | if style & BTNS_NOPREFIX != 0 { 0x800 } else { 0 } | (peek(b + B_DRAW_FLAGS) & peek(b + B_DRAW_FLAGS_MASK)));
+        }
+    }
+    if arrow {
+        let ar = Rect::new(r.r - ARROW_W, r.t, r.r, r.b);
+        look::arrow(s, dc, Rect::new(ar.l + 2 + shift, ar.t + ar.height() / 2 - 5, ar.r - 2 + shift, ar.t + ar.height() / 2 + 5), 1, fg);
+    }
+    if state & TBSTATE_MARKED != 0 { look::frame(s, dc, r, crate::controls::ACCENT); }
+    let _ = pad_y;
+    Ok(())
+}
+fn draw_image<S: Sys>(s: &S, b: u64, l: u64, index: u64, dc: u64, x: i64, y: i64, t: u64) {
+    let _ = b;
+    if !enabled(t) {
+        // A list for disabled buttons draws as it is; else the image greyed.
+        draw_gray(s, l, index, dc, x, y);
+        return;
+    }
+    let style = 1 | if peek(t + T_STATE) & TBSTATE_INDETERMINATE != 0 { 4 } else { 0 };
+    let _ = crate::imagelist::draw(s, l, index, dc, x, y, 0, 0, 0xFFFFFFFF, 0xFF000000, style);
+}
+
+// Tooltips: a tool for each button, its id the button's command; the text from the parent.
+
+fn make_tips<S: Sys>(s: &S, w: u64, b: u64) {
+    if st(w) & TBSTYLE_TOOLTIPS == 0 || record(s, peek(b + B_TIPS)) != 0 { return; }
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, crate::own::ascii(s, b"tooltips_class32"), false);
+    let tip = window::CreateWindowExW(s, 0, name, 0, 0x80000000 | 1, 0x80000000, 0x80000000, 0x80000000, 0x80000000, handle(w), 0, peek(w + window::W_INSTANCE), 0).unwrap_or(0);
+    window::room_back(s, mark);
+    poke(b + B_TIPS, tip);
+    poke(b + B_TOOLS, 0);
+    if tip != 0 {
+        let m = window::room_mark(s);
+        let nm = common::header(s, w, common::NM_TOOLTIPSCREATED, 32);
+        poke(nm + 24, tip);
+        let _ = common::send_notify(s, w, 0, nm);
+        window::room_back(s, m);
+    }
+}
+fn update_tools<S: Sys>(s: &S, w: u64, b: u64) {
+    let tip = peek(b + B_TIPS);
+    if record(s, tip) == 0 { return; }
+    let mark = window::room_mark(s);
+    let ti = window::room(s, 72);
+    // The tools as there were, by index; their ids changed to the buttons' commands.
+    while peek(b + B_TOOLS) > 0 {
+        fill(ti, 0, 72); poke32(ti, 72); poke(ti + 8, handle(w)); poke(ti + 16, peek(b + B_TOOLS) | 0x8000000000000000);
+        let _ = window::SendMessageW(s, tip, 0x433, 0, ti);
+        poke(b + B_TOOLS, peek(b + B_TOOLS) - 1);
+    }
+    let mut i = 0u64;
+    while i < count(b) {
+        let t = button(b, i);
+        fill(ti, 0, 72); poke32(ti, 72); poke(ti + 8, handle(w)); poke(ti + 16, peek(t + T_ID));
+        let _ = window::SendMessageW(s, tip, 0x433, 0, ti);
+        if !separator(t) && !hidden(t) {
+            let r = rect_of(t);
+            poke32(ti + 24, (r.l as u64) & 0xFFFFFFFF); poke32(ti + 28, (r.t as u64) & 0xFFFFFFFF); poke32(ti + 32, (r.r as u64) & 0xFFFFFFFF); poke32(ti + 36, (r.b as u64) & 0xFFFFFFFF);
+            poke(ti + 48, common::CALLBACK);
+            let _ = window::SendMessageW(s, tip, 0x432, 0, ti);
+        }
+        i += 1;
+    }
+    window::room_back(s, mark);
+}
+fn relay<S: Sys>(s: &S, w: u64, b: u64, m: u64, wp: u64, lp: u64) {
+    let tip = peek(b + B_TIPS);
+    if record(s, tip) == 0 { return; }
+    let mark = window::room_mark(s);
+    let msg = window::room(s, 48);
+    fill(msg, 0, 48);
+    poke(msg, handle(w)); poke32(msg + 8, m); poke(msg + 16, wp); poke(msg + 24, lp);
+    let _ = window::SendMessageW(s, tip, 0x407, 0, msg);
+    window::room_back(s, mark);
+}
+/// The tooltip asks for a button's text: TBN_GETINFOTIP to the parent, then TTN_GETDISPINFO passed on.
+fn tip_text<S: Sys>(s: &S, w: u64, b: u64, lp: u64) -> Answer {
+    let code = s.r32(lp + 16)?;
+    let id = s.r64(lp + 8)?;
+    let i = index_of(b, id);
+    let ansi = code == TTN_GETDISPINFOA;
+    // TBN_GETINFOTIP: pszText 24, cchTextMax 32, iItem 36, lParam 40.
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, if common::ansi(w) { TBN_GETINFOTIPA } else { TBN_GETINFOTIPW }, 48 + 2 * 256);
+    let buf = nm + 48;
+    poke16(buf, 0);
+    poke(nm + 24, buf); poke32(nm + 32, 256); poke32(nm + 36, id & 0xFFFFFFFF); poke(nm + 40, if i != NONE { peek(button(b, i) + T_DATA) } else { 0 });
+    let _ = common::send_notify(s, w, 0, nm)?;
+    let got = if common::ansi(w) { peek8(buf) != 0 } else { peek16(buf) != 0 };
+    if got {
+        // NMTTDISPINFO: lpszText 24, szText 32 (80 units), hinst 192.
+        let t = if common::ansi(w) { crate::k_base::narrow_in(s, buf)? } else { Wide { at: buf, count: common::length(buf, 256) } };
+        let at = window::room_text(s, t, ansi);
+        s.w64(lp + 24, at)?;
+        window::room_back(s, mark);
+        return Ok(0);
+    }
+    window::room_back(s, mark);
+    let r = common::send_notify(s, w, 0, lp)?;
+    // Nothing from the parent: the button's own text when it doesn't show it.
+    if s.r64(lp + 24)? == 0 && peek16(s.span(lp + 32, 2, READ)?) == 0 && i != NONE {
+        let t = text_of(b, button(b, i));
+        if t.count > 0 { let mark = window::room_mark(s); let at = window::room_text(s, t, ansi); s.w64(lp + 24, at)?; let _ = mark; }
+    }
+    Ok(r)
+}
+
+// Buttons.
+
+fn grow(b: u64, n: u64) {
+    if n <= peek(b + B_ROOM) { return; }
+    let room = if peek(b + B_ROOM) == 0 { 16 } else { 2 * peek(b + B_ROOM) };
+    let room = if room < n { n } else { room };
+    let a = keep(T_SIZE * room);
+    if peek(b + B_BUTTONS) != 0 { copy(a, peek(b + B_BUTTONS), T_SIZE * count(b)); give_back(peek(b + B_BUTTONS)); }
+    poke(b + B_BUTTONS, a);
+    poke(b + B_ROOM, room);
+}
+/// TBBUTTON: iBitmap 0, idCommand 4, fsState 8, fsStyle 9, dwData 16, iString 24.
+fn insert<S: Sys>(s: &S, w: u64, b: u64, i: u64, at: u64, ansi: bool) -> Result<bool, Fault> {
+    let n = count(b);
+    let i = if i > n { n } else { i };
+    grow(b, n + 1);
+    let mut k = n;
+    while k > i { copy(button(b, k), button(b, k - 1), T_SIZE); k -= 1; }
+    let t = button(b, i);
+    fill(t, 0, T_SIZE);
+    poke(t + T_IMAGE, s.r32(at)?);
+    poke(t + T_ID, s.r32(at + 4)?);
+    poke(t + T_STATE, peek8(s.span(at + 8, 1, READ)?));
+    poke(t + T_STYLE, peek8(s.span(at + 9, 1, READ)?));
+    poke(t + T_DATA, s.r64(at + 16)?);
+    let string = s.r64(at + 24)?;
+    // iString: an index into the strings added, or the text itself.
+    if string >> 16 != 0 && string != NONE {
+        let (p, c) = keep_text(s, string, ansi)?;
+        poke(t + T_TEXT, p); poke(t + T_COUNT, c); poke(t + T_STRING, NONE);
+    } else { poke(t + T_STRING, if string == NONE { NONE } else { string & 0xFFFF }); }
+    poke(b + B_COUNT, n + 1);
+    if peek(b + B_HOT) != NONE && peek(b + B_HOT) >= i { poke(b + B_HOT, peek(b + B_HOT) + 1); }
+    Ok(true)
+}
+fn add_buttons<S: Sys>(s: &S, w: u64, b: u64, n: u64, at: u64, before: u64, ansi: bool) -> Result<bool, Fault> {
+    if at == 0 { return Ok(false); }
+    let mut k = 0u64;
+    while k < n { let _ = insert(s, w, b, before + k, at + 32 * k, ansi)?; k += 1; }
+    changed(s, w, b);
+    Ok(true)
+}
+fn delete<S: Sys>(s: &S, w: u64, b: u64, i: u64) -> bool {
+    let n = count(b);
+    if i >= n { return false; }
+    drop_text(peek(button(b, i) + T_TEXT));
+    copy(button(b, i), button(b, i + 1), T_SIZE * (n - i - 1));
+    poke(b + B_COUNT, n - 1);
+    if peek(b + B_HOT) == i { poke(b + B_HOT, NONE); } else if peek(b + B_HOT) != NONE && peek(b + B_HOT) > i { poke(b + B_HOT, peek(b + B_HOT) - 1); }
+    if peek(b + B_PRESSED) != NONE { poke(b + B_PRESSED, NONE); }
+    changed(s, w, b);
+    true
+}
+/// TBBUTTONINFO: cbSize 0, dwMask 4, idCommand 8, iImage 12, fsState 16, fsStyle 17, cx 18, lParam 24, pszText 32,
+/// cchText 40. TBIF_IMAGE 1, TEXT 2, STATE 4, STYLE 8, LPARAM 0x10, COMMAND 0x20, SIZE 0x40, BYINDEX 0x80000000.
+fn button_info<S: Sys>(s: &S, w: u64, b: u64, which: u64, at: u64, set: bool, ansi: bool) -> Result<u64, Fault> {
+    if at == 0 { return Ok(NONE & 0xFFFFFFFF); }
+    let mask = s.r32(at + 4)?;
+    let i = if mask & 0x80000000 != 0 { which & 0xFFFFFFFF } else { index_of(b, which) };
+    if i >= count(b) { return Ok(NONE & 0xFFFFFFFF); }
+    let t = button(b, i);
+    if set {
+        if mask & 1 != 0 { poke(t + T_IMAGE, s.r32(at + 12)?); }
+        if mask & 2 != 0 { drop_text(peek(t + T_TEXT)); let (p, c) = keep_text(s, s.r64(at + 32)?, ansi)?; poke(t + T_TEXT, p); poke(t + T_COUNT, c); }
+        if mask & 4 != 0 { poke(t + T_STATE, peek8(s.span(at + 16, 1, READ)?)); }
+        if mask & 8 != 0 { poke(t + T_STYLE, peek8(s.span(at + 17, 1, READ)?)); }
+        if mask & 0x10 != 0 { poke(t + T_DATA, s.r64(at + 24)?); }
+        if mask & 0x20 != 0 { poke(t + T_ID, s.r32(at + 8)?); }
+        if mask & 0x40 != 0 { poke(t + T_CX, peek16(s.span(at + 18, 2, READ)?)); }
+        changed(s, w, b);
+        return Ok(1);
+    }
+    if mask & 1 != 0 { s.w32(at + 12, peek(t + T_IMAGE) & 0xFFFFFFFF)?; }
+    if mask & 2 != 0 {
+        let to = s.r64(at + 32)?;
+        let room = s.r32(at + 40)?;
+        if to != 0 && room > 0 { let _ = common::give_text(s, to, room, text_of(b, t), ansi)?; }
+    }
+    if mask & 4 != 0 { poke8(s.span(at + 16, 1, WRITE)?, peek(t + T_STATE)); }
+    if mask & 8 != 0 { poke8(s.span(at + 17, 1, WRITE)?, peek(t + T_STYLE)); }
+    if mask & 0x10 != 0 { s.w64(at + 24, peek(t + T_DATA))?; }
+    if mask & 0x20 != 0 { s.w32(at + 8, peek(t + T_ID))?; }
+    if mask & 0x40 != 0 { poke16(s.span(at + 18, 2, WRITE)?, (rect_of(t).width() as u64) & 0xFFFF); }
+    Ok(i)
+}
+/// TB_ADDSTRING: from the program's text, a list ended by an empty string, or a string resource; the first one's
+/// index.
+fn add_strings<S: Sys>(s: &S, b: u64, instance: u64, at: u64, ansi: bool) -> Result<u64, Fault> {
+    let first = peek(b + B_STRING_COUNT);
+    if instance != 0 && at >> 16 == 0 {
+        // A string resource, whose first character splits it when it isn't a letter or digit.
+        let mark = window::room_mark(s);
+        let buf = window::room(s, 2 * 1024);
+        let n = crate::icons::LoadStringW(s, instance, at & 0xFFFF, buf, 1024)?;
+        if n == 0 { window::room_back(s, mark); return Ok(NONE & 0xFFFFFFFF); }
+        let sep = peek16(buf);
+        let split = !((sep >= 48 && sep <= 57) || (sep >= 65 && sep <= 90) || (sep >= 97 && sep <= 122) || sep > 127);
+        if split {
+            let mut start = 1u64;
+            let mut k = 1u64;
+            while k <= n {
+                if k == n || peek16(buf + 2 * k) == sep { add_string(b, Wide { at: buf + 2 * start, count: k - start }); start = k + 1; }
+                k += 1;
+            }
+        } else { add_string(b, Wide { at: buf, count: n }); }
+        window::room_back(s, mark);
+        return Ok(first);
+    }
+    if at == 0 { return Ok(NONE & 0xFFFFFFFF); }
+    let mut p = at;
+    let mut guard = 0u64;
+    loop {
+        let t = if ansi { crate::k_base::narrow_in(s, p)? } else { s.wide(p)? };
+        if t.count == 0 { break; }
+        add_string(b, t);
+        p += if ansi { s.length(p, 1)? + 1 } else { 2 * (t.count + 1) };
+        guard += 1;
+        if guard > 4096 { break; }
+    }
+    Ok(first)
+}
+fn add_string(b: u64, t: Wide) {
+    let n = peek(b + B_STRING_COUNT);
+    if n + 1 > peek(b + B_STRING_ROOM) {
+        let room = if peek(b + B_STRING_ROOM) == 0 { 16 } else { 2 * peek(b + B_STRING_ROOM) };
+        let a = keep(16 * room);
+        if peek(b + B_STRINGS) != 0 { copy(a, peek(b + B_STRINGS), 16 * n); give_back(peek(b + B_STRINGS)); }
+        poke(b + B_STRINGS, a);
+        poke(b + B_STRING_ROOM, room);
+    }
+    let k = crate::own::keep_wide(t);
+    poke(peek(b + B_STRINGS) + 16 * n, k.at);
+    poke(peek(b + B_STRINGS) + 16 * n + 8, k.count);
+    poke(b + B_STRING_COUNT, n + 1);
+}
+
+/// The list made for bitmaps added by TB_ADDBITMAP; its images' size the bitmap size.
+fn own_list<S: Sys>(s: &S, b: u64) -> u64 {
+    let mut h = peek(b + B_OWN_LIST);
+    if h == 0 {
+        h = crate::imagelist::ImageList_Create(s, peek(b + B_BITMAP_W), peek(b + B_BITMAP_H), 0x20 | 1, 16, 16).unwrap_or(0);
+        poke(b + B_OWN_LIST, h);
+        if peek(list_slot(b, B_LISTS, 0)) == 0 { poke(list_slot(b, B_LISTS, 0), h); }
+    }
+    h
+}
+/// TB_ADDBITMAP: TBADDBITMAP's hInst 0, nID 8: a bitmap resource, an HBITMAP with hInst 0, or comctl32's own
+/// pictures with HINST_COMMCTRL. The index of its first image.
+fn add_bitmap<S: Sys>(s: &S, w: u64, b: u64, n: u64, at: u64) -> Result<u64, Fault> {
+    if at == 0 { return Ok(NONE & 0xFFFFFFFF); }
+    let instance = s.r64(at)?;
+    let id = s.r64(at + 8)?;
+    let h = own_list(s, b);
+    let first = crate::imagelist::ImageList_GetImageCount(s, h)?;
+    if instance == NONE {
+        standard_images(s, b, h, id & 0xFFFF);
+        changed(s, w, b);
+        return Ok(first);
+    }
+    let bitmap = if instance == 0 { id } else { crate::icons::LoadBitmapW(s, instance, id)? };
+    if bitmap == 0 { return Ok(NONE & 0xFFFFFFFF); }
+    // The light grey of old toolbar bitmaps is their background.
+    let added = crate::imagelist::ImageList_AddMasked(s, h, bitmap, 0xC0C0C0)?;
+    if instance != 0 { let _ = crate::gdi::DeleteObject(s, bitmap); }
+    let _ = n;
+    changed(s, w, b);
+    Ok(if added == 0xFFFFFFFF { NONE & 0xFFFFFFFF } else { first })
+}
+/// comctl32's standard pictures, drawn by Mast in the neutral theme: IDB_STD_ 0 and 1 (15), IDB_VIEW_ 4 and 5
+/// (12), IDB_HIST_ 8 and 9 (5).
+fn standard_images<S: Sys>(s: &S, b: u64, h: u64, which: u64) {
+    let large = which & 1 != 0;
+    let size = if large { 24i64 } else { 16 };
+    let n = match which & !1 { 0 => 15u64, 4 => 12, 8 => 5, _ => 0 };
+    let set = which & !1;
+    let mut k = 0u64;
+    while k < n {
+        let px = keep((4 * size * size) as u64);
+        draw_standard(px, size, set, k);
+        let bm = crate::gdi::bitmap_from_pixels(s, px, size, size);
+        give_back(px);
+        if bm != 0 {
+            let l = crate::imagelist::list(s, h);
+            let (cx, _) = if l != 0 { crate::imagelist::size(l) } else { (16, 16) };
+            if cx != size && k == 0 && crate::imagelist::ImageList_GetImageCount(s, h).unwrap_or(0) == 0 { let _ = crate::imagelist::ImageList_SetIconSize(s, h, size as u64, size as u64); }
+            let _ = crate::imagelist::ImageList_Add(s, h, bm, 0);
+            let _ = crate::gdi::DeleteObject(s, bm);
+        }
+        k += 1;
+    }
+    let _ = b;
+}
+/// A picture of the standard set: plain shapes in dark grey and the accent, premultiplied BGRA.
+fn draw_standard(px: u64, size: i64, set: u64, k: u64) {
+    fill(px, 0, (4 * size * size) as u64);
+    let u = size / 16;
+    let u = if u < 1 { 1 } else { u };
+    let dark = 0x505050u64;
+    let accent = 0xD77800u64;
+    let paper = 0xFFFFFFu64;
+    let rect = |l: i64, t: i64, r: i64, bb: i64, c: u64| {
+        let mut y = t * u;
+        while y < bb * u && y < size {
+            let mut x = l * u;
+            while x < r * u && x < size { let p = px + (4 * (y * size + x)) as u64; poke8(p, c & 0xFF); poke8(p + 1, (c >> 8) & 0xFF); poke8(p + 2, (c >> 16) & 0xFF); poke8(p + 3, 0xFF); x += 1; }
+            y += 1;
+        }
+    };
+    let page = |l: i64, t: i64, r: i64, bb: i64| { rect(l, t, r, bb, dark); rect(l + 1, t + 1, r - 1, bb - 1, paper); };
+    match set {
+        0 => match k {
+            // Cut, copy, paste, undo, redo, delete, new, open, save, preview, properties, help, find, replace, print.
+            0 => { rect(4, 2, 6, 9, dark); rect(10, 2, 12, 9, dark); rect(3, 9, 7, 14, accent); rect(9, 9, 13, 14, accent); }
+            1 => { page(2, 1, 10, 11); page(6, 5, 14, 15); }
+            2 => { rect(3, 2, 13, 15, 0x3C6E9C); rect(6, 1, 10, 4, dark); page(7, 6, 14, 15); }
+            3 => { rect(3, 6, 11, 8, accent); rect(3, 4, 5, 10, accent); rect(10, 8, 12, 13, accent); }
+            4 => { rect(5, 6, 13, 8, accent); rect(11, 4, 13, 10, accent); rect(4, 8, 6, 13, accent); }
+            5 => { rect(3, 3, 5, 5, 0x2020C8); rect(5, 5, 7, 7, 0x2020C8); rect(7, 7, 9, 9, 0x2020C8); rect(9, 9, 11, 11, 0x2020C8); rect(11, 11, 13, 13, 0x2020C8); rect(11, 3, 13, 5, 0x2020C8); rect(9, 5, 11, 7, 0x2020C8); rect(5, 9, 7, 11, 0x2020C8); rect(3, 11, 5, 13, 0x2020C8); }
+            6 => { page(3, 1, 13, 15); rect(10, 1, 13, 4, dark); }
+            7 => { rect(1, 4, 7, 6, 0x30A0E0); rect(1, 6, 15, 14, 0x30A0E0); rect(3, 8, 15, 14, 0x60C8F0); }
+            8 => { rect(2, 2, 14, 14, 0x3C6E9C); rect(4, 2, 12, 7, paper); rect(5, 10, 11, 14, dark); }
+            9 => { page(2, 1, 11, 14); rect(8, 8, 13, 13, accent); rect(12, 12, 15, 15, dark); }
+            10 => { page(2, 2, 14, 14); rect(4, 5, 12, 6, dark); rect(4, 8, 12, 9, dark); rect(4, 11, 9, 12, dark); }
+            11 => { rect(5, 2, 11, 4, accent); rect(9, 4, 11, 8, accent); rect(7, 7, 9, 10, accent); rect(7, 12, 9, 14, accent); }
+            12 => { rect(3, 3, 9, 4, dark); rect(3, 8, 9, 9, dark); rect(3, 3, 4, 9, dark); rect(8, 3, 9, 9, dark); rect(9, 9, 13, 13, dark); }
+            13 => { rect(2, 3, 7, 8, dark); rect(3, 4, 6, 7, paper); rect(9, 8, 14, 13, accent); rect(7, 4, 10, 5, dark); rect(9, 5, 10, 8, dark); }
+            _ => { rect(4, 1, 12, 5, paper); rect(4, 1, 12, 2, dark); rect(2, 5, 14, 11, dark); rect(4, 10, 12, 15, paper); rect(4, 14, 12, 15, dark); }
+        },
+        4 => match k {
+            // Large icons, small icons, list, details, sort by name, size, date, type, parent folder, network drive,
+            // disconnect, new folder.
+            0 => { rect(2, 2, 7, 7, accent); rect(9, 2, 14, 7, accent); rect(2, 9, 7, 14, accent); rect(9, 9, 14, 14, accent); }
+            1 => { rect(2, 3, 4, 5, accent); rect(6, 3, 8, 5, accent); rect(10, 3, 12, 5, accent); rect(2, 8, 4, 10, accent); rect(6, 8, 8, 10, accent); rect(10, 8, 12, 10, accent); }
+            2 => { rect(2, 3, 4, 5, accent); rect(5, 3, 13, 5, dark); rect(2, 7, 4, 9, accent); rect(5, 7, 13, 9, dark); rect(2, 11, 4, 13, accent); rect(5, 11, 13, 13, dark); }
+            3 => { rect(2, 3, 14, 4, dark); rect(2, 6, 14, 7, dark); rect(2, 9, 14, 10, dark); rect(2, 12, 14, 13, dark); rect(6, 3, 7, 13, dark); }
+            4 => { rect(3, 3, 7, 4, dark); rect(3, 7, 9, 8, dark); rect(3, 11, 11, 12, dark); rect(12, 3, 13, 13, accent); }
+            5 => { rect(3, 10, 5, 13, accent); rect(7, 7, 9, 13, accent); rect(11, 3, 13, 13, accent); }
+            6 => { page(2, 2, 14, 14); rect(2, 2, 14, 5, accent); }
+            7 => { page(3, 1, 13, 15); rect(5, 5, 11, 6, dark); rect(5, 8, 11, 9, dark); }
+            8 => { rect(1, 5, 15, 14, 0x30A0E0); rect(6, 2, 10, 4, accent); rect(7, 4, 9, 10, accent); }
+            9 => { rect(2, 3, 14, 9, dark); rect(4, 5, 12, 7, 0x60C8F0); rect(7, 9, 9, 12, dark); rect(3, 12, 13, 13, dark); }
+            10 => { rect(2, 3, 14, 9, dark); rect(4, 5, 12, 7, 0x60C8F0); rect(3, 11, 13, 13, 0x2020C8); }
+            _ => { rect(1, 4, 7, 6, 0x30A0E0); rect(1, 6, 15, 14, 0x30A0E0); rect(9, 7, 11, 13, paper); rect(7, 9, 13, 11, paper); }
+        },
+        _ => match k {
+            // Back, forward, favourites, add to favourites, view tree.
+            0 => { rect(6, 7, 13, 9, accent); rect(4, 6, 6, 10, accent); rect(3, 7, 4, 9, accent); }
+            1 => { rect(3, 7, 10, 9, accent); rect(10, 6, 12, 10, accent); rect(12, 7, 13, 9, accent); }
+            2 => { rect(6, 2, 10, 14, 0x20B4E8); rect(2, 6, 14, 10, 0x20B4E8); }
+            3 => { rect(6, 2, 10, 14, 0x20B4E8); rect(2, 6, 14, 10, 0x20B4E8); rect(11, 11, 15, 12, dark); rect(12, 10, 13, 13, dark); }
+            _ => { rect(2, 2, 6, 5, accent); rect(4, 5, 5, 13, dark); rect(5, 7, 9, 8, dark); rect(9, 6, 13, 9, accent); rect(5, 12, 9, 13, dark); rect(9, 11, 13, 14, accent); }
+        },
+    }
+}
+
+// The mouse.
+
+/// Clicked: a check button toggles (a group's others let go), then WM_COMMAND to the parent.
+fn clicked<S: Sys>(s: &S, w: u64, b: u64, i: u64) -> Result<(), Fault> {
+    let t = button(b, i);
+    let style = peek(t + T_STYLE);
+    if style & BTNS_CHECK != 0 {
+        if style & BTNS_GROUP != 0 {
+            if peek(t + T_STATE) & TBSTATE_CHECKED == 0 {
+                // The group: the buttons with BTNS_GROUP next to it.
+                let mut k = i;
+                while k > 0 && peek(button(b, k - 1) + T_STYLE) & (BTNS_GROUP | BTNS_CHECK) == BTNS_GROUP | BTNS_CHECK { k -= 1; }
+                while k < count(b) && peek(button(b, k) + T_STYLE) & (BTNS_GROUP | BTNS_CHECK) == BTNS_GROUP | BTNS_CHECK {
+                    let o = button(b, k);
+                    poke(o + T_STATE, peek(o + T_STATE) & !TBSTATE_CHECKED);
+                    k += 1;
+                }
+                poke(t + T_STATE, peek(t + T_STATE) | TBSTATE_CHECKED);
+            }
+        } else { poke(t + T_STATE, peek(t + T_STATE) ^ TBSTATE_CHECKED); }
+    }
+    redraw(s, w);
+    let p = common::notify_parent(s, w);
+    if p != 0 { let _ = window::send(s, p, 0x111, peek(t + T_ID) & 0xFFFF, handle(w))?; }
+    Ok(())
+}
+/// TBN_DROPDOWN: NMTOOLBAR's iItem 24, tbButton 32, rcButton 80. The answer: TBDDRET_DEFAULT 0, NODEFAULT 1,
+/// TREATPRESSED 2.
+fn drop_down<S: Sys>(s: &S, w: u64, b: u64, i: u64) -> u64 {
+    let t = button(b, i);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, TBN_DROPDOWN, 96);
+    fill(nm + 24, 0, 72);
+    poke32(nm + 24, peek(t + T_ID));
+    poke32(nm + 32, peek(t + T_IMAGE)); poke32(nm + 36, peek(t + T_ID)); poke8(nm + 40, peek(t + T_STATE)); poke8(nm + 41, peek(t + T_STYLE)); poke(nm + 48, peek(t + T_DATA));
+    let _ = window::write_rect(s, nm + 80, rect_of(t));
+    let r = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    r & 0xFFFFFFFF
+}
+/// NMMOUSE: dwItemSpec 24 (the command), dwItemData 32, pt 40, dwHitInfo 48.
+fn tell_mouse<S: Sys>(s: &S, w: u64, b: u64, code: u64, i: u64, x: i64, y: i64) -> u64 {
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 56);
+    let (id, data) = if i < count(b) { (peek(button(b, i) + T_ID), peek(button(b, i) + T_DATA)) } else { (NONE, 0) };
+    poke(nm + 24, id); poke(nm + 32, data); poke32(nm + 40, (x as u64) & 0xFFFFFFFF); poke32(nm + 44, (y as u64) & 0xFFFFFFFF); poke(nm + 48, 0);
+    let r = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    r
+}
+fn set_hot<S: Sys>(s: &S, w: u64, b: u64, i: u64, flags: u64) {
+    let old = peek(b + B_HOT);
+    if old == i { return; }
+    // TBN_HOTITEMCHANGE: NMTBHOTITEM's idOld 24, idNew 28, dwFlags 32; nonzero keeps the old.
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, TBN_HOTITEMCHANGE, 40);
+    poke32(nm + 24, if old < count(b) { peek(button(b, old) + T_ID) } else { 0 });
+    poke32(nm + 28, if i < count(b) { peek(button(b, i) + T_ID) } else { 0 });
+    poke32(nm + 32, flags | if i == NONE { 0x20 } else if old == NONE { 0x10 } else { 0 });
+    let r = common::send_notify(s, w, 0, nm).unwrap_or(0);
+    window::room_back(s, mark);
+    if r & 0xFFFFFFFF != 0 { return; }
+    poke(b + B_HOT, i);
+    redraw(s, w);
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let b = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); make_tips(s, w, b); layout(s, w, b); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, b, dc)?; end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => { if st(w) & TBSTYLE_TRANSPARENT != 0 { return crate::defproc::def(s, hw, m, wp, lp, false); } look::fill(s, wp, window::client_rect(w), common::FACE); Ok(1) }
+        0x05 => { layout(s, w, b); Ok(0) }
+        0x7D => { changed(s, w, b); Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); changed(s, w, b); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x0B => { if wp & 0xFFFFFFFF == 0 { poke(b + B_FLAGS, peek(b + B_FLAGS) | F_NOREDRAW); } else { poke(b + B_FLAGS, peek(b + B_FLAGS) & !F_NOREDRAW); changed(s, w, b); } Ok(0) }
+        // The parent resizing: WM_SIZE passed on by programs that let the toolbar follow it.
+        0x4E => {
+            let from = s.r64(lp)?;
+            if from == peek(b + B_TIPS) {
+                let code = s.r32(lp + 16)?;
+                if code == TTN_GETDISPINFOA || code == TTN_GETDISPINFOW { return tip_text(s, w, b, lp); }
+                return common::send_notify(s, w, 0, lp);
+            }
+            Ok(0)
+        }
+        0x200 => {
+            relay(s, w, b, m, wp, lp);
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let i = hit(w, b, x, y);
+            let pressed = peek(b + B_PRESSED);
+            if pressed != NONE {
+                let inside = i == pressed;
+                let v = if inside { if peek(b + B_PRESSED_IN) == 2 { 2 } else { 1 } } else { 0 };
+                let was = peek(b + B_PRESSED_IN);
+                if (was != 0) != (v != 0) { poke(b + B_PRESSED_IN, if inside { 1 } else { 0 }); redraw(s, w); }
+                return Ok(0);
+            }
+            if flat(w) {
+                let target = if i != NONE && !separator(button(b, i)) && enabled(button(b, i)) { i } else { NONE };
+                if target != peek(b + B_HOT) {
+                    set_hot(s, w, b, target, 1);
+                    let mark = window::room_mark(s);
+                    let tme = window::room(s, 24);
+                    poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, hw); poke32(tme + 16, 0);
+                    let _ = window::TrackMouseEvent(s, tme);
+                    window::room_back(s, mark);
+                }
+            }
+            Ok(0)
+        }
+        0x2A3 => { if peek(b + B_PRESSED) == NONE { set_hot(s, w, b, NONE, 1); } Ok(0) }
+        0x201 | 0x203 => {
+            relay(s, w, b, m, wp, lp);
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let i = hit(w, b, x, y);
+            if i == NONE { let _ = tell_mouse(s, w, b, common::NM_CLICK, NONE, x, y); return Ok(0); }
+            let t = button(b, i);
+            if separator(t) || !enabled(t) { return Ok(0); }
+            let style = peek(t + T_STYLE);
+            let on_arrow = style & BTNS_DROPDOWN != 0 && (style & BTNS_WHOLEDROPDOWN != 0 || peek(b + B_EX) & EX_DRAWDDARROWS == 0 || x >= rect_of(t).r - ARROW_W);
+            if on_arrow {
+                poke(b + B_PRESSED, i);
+                poke(b + B_PRESSED_IN, 2);
+                redraw(s, w);
+                let _ = crate::paint::UpdateWindow(s, hw);
+                let r = drop_down(s, w, b, i);
+                poke(b + B_PRESSED, NONE);
+                poke(b + B_PRESSED_IN, 0);
+                redraw(s, w);
+                // TBDDRET_TREATPRESSED: a click after all.
+                if r == 2 { clicked(s, w, b, i)?; }
+                return Ok(0);
+            }
+            poke(b + B_PRESSED, i);
+            poke(b + B_PRESSED_IN, 1);
+            let _ = window::SetCapture(s, hw)?;
+            redraw(s, w);
+            Ok(0)
+        }
+        0x202 => {
+            relay(s, w, b, m, wp, lp);
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let pressed = peek(b + B_PRESSED);
+            if pressed == NONE { return Ok(0); }
+            let inside = peek(b + B_PRESSED_IN) != 0 && hit(w, b, x, y) == pressed;
+            poke(b + B_PRESSED, NONE);
+            poke(b + B_PRESSED_IN, 0);
+            let _ = window::ReleaseCapture(s)?;
+            redraw(s, w);
+            let r = tell_mouse(s, w, b, common::NM_CLICK, if inside { pressed } else { NONE }, x, y);
+            if inside && r & 0xFFFFFFFF == 0 && pressed < count(b) { clicked(s, w, b, pressed)?; }
+            Ok(0)
+        }
+        0x204 | 0x206 => { relay(s, w, b, m, wp, lp); Ok(0) }
+        0x205 => {
+            relay(s, w, b, m, wp, lp);
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let r = tell_mouse(s, w, b, common::NM_RCLICK, hit(w, b, x, y), x, y);
+            if r & 0xFFFFFFFF == 0 { return crate::defproc::def(s, hw, m, wp, lp, false); }
+            Ok(0)
+        }
+        0x215 => { if peek(b + B_PRESSED) != NONE { poke(b + B_PRESSED, NONE); poke(b + B_PRESSED_IN, 0); redraw(s, w); } Ok(0) }
+        // TB_ENABLEBUTTON, CHECKBUTTON, PRESSBUTTON, HIDEBUTTON, INDETERMINATE, MARKBUTTON.
+        0x401 | 0x402 | 0x403 | 0x404 | 0x405 | 0x406 => {
+            let i = index_of(b, wp);
+            if i == NONE { return Ok(0); }
+            let bit = match m { 0x401 => TBSTATE_ENABLED, 0x402 => TBSTATE_CHECKED, 0x403 => TBSTATE_PRESSED, 0x404 => TBSTATE_HIDDEN, 0x405 => TBSTATE_INDETERMINATE, _ => TBSTATE_MARKED };
+            let t = button(b, i);
+            let on = lp & 0xFFFF != 0;
+            let old = peek(t + T_STATE);
+            let new = if on { old | bit } else { old & !bit };
+            if new != old {
+                poke(t + T_STATE, new);
+                if bit == TBSTATE_ENABLED && !on && peek(b + B_HOT) == i { poke(b + B_HOT, NONE); }
+                if bit == TBSTATE_HIDDEN { changed(s, w, b); } else { redraw(s, w); }
+            }
+            Ok(1)
+        }
+        // TB_ISBUTTONENABLED … ISBUTTONHIGHLIGHTED.
+        0x409 | 0x40A | 0x40B | 0x40C | 0x40D | 0x40E => {
+            let i = index_of(b, wp);
+            if i == NONE { return Ok(0); }
+            let bit = match m { 0x409 => TBSTATE_ENABLED, 0x40A => TBSTATE_CHECKED, 0x40B => TBSTATE_PRESSED, 0x40C => TBSTATE_HIDDEN, 0x40D => TBSTATE_INDETERMINATE, _ => TBSTATE_MARKED };
+            Ok(if peek(button(b, i) + T_STATE) & bit != 0 { 1 } else { 0 })
+        }
+        0x411 => { let i = index_of(b, wp); if i == NONE { return Ok(0); } poke(button(b, i) + T_STATE, lp & 0xFF); changed(s, w, b); Ok(1) }
+        0x412 => { let i = index_of(b, wp); if i == NONE { return Ok(NONE & 0xFFFFFFFF); } Ok(peek(button(b, i) + T_STATE)) }
+        0x413 => add_bitmap(s, w, b, wp, lp),
+        0x414 | 0x444 => Ok(if add_buttons(s, w, b, wp & 0xFFFFFFFF, lp, count(b), m == 0x414)? { 1 } else { 0 }),
+        0x415 | 0x443 => {
+            let i = wp & 0xFFFFFFFF;
+            let at = if i == 0xFFFFFFFF { count(b) } else { i };
+            if lp == 0 { return Ok(0); }
+            let _ = insert(s, w, b, at, lp, m == 0x415)?;
+            changed(s, w, b);
+            Ok(1)
+        }
+        0x416 => Ok(if delete(s, w, b, wp & 0xFFFFFFFF) { 1 } else { 0 }),
+        // TB_GETBUTTON: TBBUTTON.
+        0x417 => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(b) || lp == 0 { return Ok(0); }
+            let t = button(b, i);
+            s.w32(lp, peek(t + T_IMAGE) & 0xFFFFFFFF)?;
+            s.w32(lp + 4, peek(t + T_ID))?;
+            poke8(s.span(lp + 8, 1, WRITE)?, peek(t + T_STATE));
+            poke8(s.span(lp + 9, 1, WRITE)?, peek(t + T_STYLE));
+            s.w64(lp + 16, peek(t + T_DATA))?;
+            s.w64(lp + 24, if peek(t + T_STRING) == NONE { NONE } else { peek(t + T_STRING) })?;
+            Ok(1)
+        }
+        0x418 => Ok(count(b)),
+        0x419 => Ok(index_of(b, wp) & 0xFFFFFFFF),
+        // TB_SAVERESTORE and TB_CUSTOMIZE: nothing kept, nothing changed.
+        0x41A | 0x44C | 0x41B => Ok(0),
+        0x41C | 0x44D => add_strings(s, b, wp, lp, m == 0x41C),
+        0x41D => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(b) || lp == 0 { return Ok(0); }
+            window::write_rect(s, lp, rect_of(button(b, i)))?;
+            Ok(if hidden(button(b, i)) { 0 } else { 1 })
+        }
+        0x41E => Ok(0),
+        0x41F => { poke(b + B_BUTTON_W, lp & 0xFFFF); poke(b + B_BUTTON_H, (lp >> 16) & 0xFFFF); changed(s, w, b); Ok(1) }
+        0x420 => {
+            let old_w = peek(b + B_BITMAP_W);
+            let (nw, nh) = (lp & 0xFFFF, (lp >> 16) & 0xFFFF);
+            poke(b + B_BITMAP_W, if nw == 0 { 1 } else { nw });
+            poke(b + B_BITMAP_H, if nh == 0 { 1 } else { nh });
+            if peek(b + B_OWN_LIST) != 0 && old_w != nw && crate::imagelist::ImageList_GetImageCount(s, peek(b + B_OWN_LIST))? == 0 { let _ = crate::imagelist::ImageList_SetIconSize(s, peek(b + B_OWN_LIST), nw, nh); }
+            changed(s, w, b);
+            Ok(1)
+        }
+        0x421 => { autosize(s, w, b); Ok(0) }
+        0x423 => Ok(peek(b + B_TIPS)),
+        0x424 => { poke(b + B_TIPS, wp); poke(b + B_TOOLS, 0); update_tools(s, w, b); Ok(0) }
+        0x425 => { let old = common::notify_parent(s, w); poke(w + window::W_NOTIFY, record(s, wp)); Ok(if old == 0 { 0 } else { handle(old) }) }
+        0x427 => { poke(b + B_ROWS, wp & 0xFFFF); changed(s, w, b); if lp != 0 { let (x, y) = extent(s, w, b); window::write_rect(s, lp, Rect::new(0, 0, x, y))?; } Ok(0) }
+        0x428 => Ok(peek(b + B_ROWS)),
+        0x429 => Ok(0),
+        0x42A => { let i = index_of(b, wp); if i == NONE { return Ok(0); } poke(button(b, i) + T_ID, lp & 0xFFFFFFFF); update_tools(s, w, b); Ok(1) }
+        0x42B => { let i = index_of(b, wp); if i == NONE { return Ok(0); } poke(button(b, i) + T_IMAGE, lp & 0xFFFFFFFF); redraw(s, w); Ok(1) }
+        0x42C => { let i = index_of(b, wp); if i == NONE { return Ok(0); } Ok(peek(button(b, i) + T_IMAGE) & 0xFFFFFFFF) }
+        0x42D | 0x44B => {
+            let i = index_of(b, wp);
+            if i == NONE { return Ok(NONE & 0xFFFFFFFF); }
+            let t = text_of(b, button(b, i));
+            if lp != 0 { let _ = common::give_text(s, lp, t.count + 1, t, m == 0x42D)?; }
+            Ok(t.count)
+        }
+        // TB_REPLACEBITMAP: TBREPLACEBITMAP's hInstNew 16, nIDNew 24; the bitmaps' images replaced.
+        0x42E => {
+            if lp == 0 { return Ok(0); }
+            let h = own_list(s, b);
+            let _ = crate::imagelist::ImageList_Remove(s, h, 0xFFFFFFFF)?;
+            let mark = window::room_mark(s);
+            let add = window::room(s, 16);
+            poke(add, s.r64(lp + 16)?);
+            poke(add + 8, s.r64(lp + 24)?);
+            let r = add_bitmap(s, w, b, 0, add)?;
+            window::room_back(s, mark);
+            Ok(if r == 0xFFFFFFFF { 0 } else { 1 })
+        }
+        0x42F => { poke(b + B_INDENT, wp & 0xFFFFFFFF); changed(s, w, b); Ok(1) }
+        // TB_SETIMAGELIST, GETIMAGELIST, LOADIMAGES, GETRECT, SETHOTIMAGELIST, GETHOTIMAGELIST, SETDISABLEDIMAGELIST,
+        // GETDISABLEDIMAGELIST.
+        0x430 => { let slot = list_slot(b, B_LISTS, wp); let old = peek(slot); poke(slot, lp); changed(s, w, b); Ok(old) }
+        0x431 => Ok(peek(list_slot(b, B_LISTS, 0))),
+        0x432 => { let h = if peek(list_slot(b, B_LISTS, 0)) != 0 { peek(list_slot(b, B_LISTS, 0)) } else { own_list(s, b) }; if lp == NONE { standard_images(s, b, h, wp & 0xFFFF); } changed(s, w, b); Ok(crate::imagelist::ImageList_GetImageCount(s, h)?) }
+        0x433 => {
+            let i = index_of(b, wp);
+            if i == NONE || lp == 0 { return Ok(0); }
+            window::write_rect(s, lp, rect_of(button(b, i)))?;
+            Ok(1)
+        }
+        0x434 => { let slot = list_slot(b, B_HOT_LISTS, wp); let old = peek(slot); poke(slot, lp); Ok(old) }
+        0x435 => Ok(peek(list_slot(b, B_HOT_LISTS, 0))),
+        0x436 => { let slot = list_slot(b, B_DISABLED_LISTS, wp); let old = peek(slot); poke(slot, lp); Ok(old) }
+        0x437 => Ok(peek(list_slot(b, B_DISABLED_LISTS, 0))),
+        0x438 => { poke(w + W_STYLE, lp & 0xFFFFFFFF); changed(s, w, b); Ok(0) }
+        0x439 => Ok(st(w)),
+        0x43A => { let (bw, bh) = button_size(s, w, b); Ok(((bw as u64) & 0xFFFF) | (((bh as u64) & 0xFFFF) << 16)) }
+        0x43B => { poke(b + B_MIN_W, lp & 0xFFFF); poke(b + B_MAX_W, (lp >> 16) & 0xFFFF); changed(s, w, b); Ok(1) }
+        0x43C => { poke(b + B_TEXT_ROWS, wp & 0xFFFFFFFF); changed(s, w, b); Ok(1) }
+        0x43D => Ok(0),
+        0x445 => {
+            // TB_HITTEST: the index, or minus one less than the nearest separator.
+            if lp == 0 { return Ok(NONE); }
+            let (x, y) = (signed32(s.r32(lp)?) as i64, signed32(s.r32(lp + 4)?) as i64);
+            let i = hit(w, b, x, y);
+            if i == NONE { return Ok(NONE); }
+            if separator(button(b, i)) { return Ok(((-(i as i64) - 1) as u64)); }
+            Ok(i)
+        }
+        0x446 => { let old = peek(b + B_DRAW_FLAGS_MASK) & peek(b + B_DRAW_FLAGS); poke(b + B_DRAW_FLAGS_MASK, wp & 0xFFFFFFFF); poke(b + B_DRAW_FLAGS, lp & 0xFFFFFFFF); redraw(s, w); Ok(old) }
+        0x447 => Ok(peek(b + B_HOT) & 0xFFFFFFFF),
+        0x448 => { let old = peek(b + B_HOT); let v = wp & 0xFFFFFFFF; set_hot(s, w, b, if v == 0xFFFFFFFF || v >= count(b) { NONE } else { v }, 0x400); Ok(old & 0xFFFFFFFF) }
+        0x449 => { let old = peek(b + B_ANCHOR); poke(b + B_ANCHOR, wp & 1); Ok(old) }
+        0x44A => Ok(peek(b + B_ANCHOR)),
+        // TB_MAPACCELERATOR: the button whose text has the letter after &.
+        0x44E | 0x45A => {
+            let c = wp & 0xFFFF;
+            let lower = |v: u64| -> u64 { if v >= 65 && v <= 90 { v + 32 } else { v } };
+            let mut i = 0u64;
+            while i < count(b) {
+                let t = text_of(b, button(b, i));
+                let mut k = 0u64;
+                while k + 1 < t.count {
+                    if t.get(k) == 38 && lower(t.get(k + 1)) == lower(c) { if lp != 0 { s.w32(lp, peek(button(b, i) + T_ID))?; } return Ok(1); }
+                    k += 1;
+                }
+                i += 1;
+            }
+            Ok(0)
+        }
+        0x44F => { if lp != 0 { s.w32(lp, (peek(b + B_INSERT_MARK) & 0xFFFFFFFF))?; s.w32(lp + 4, peek(b + B_INSERT_FLAGS))?; } Ok(0) }
+        0x450 => { if lp != 0 { let v = s.r32(lp)?; poke(b + B_INSERT_MARK, if v == 0xFFFFFFFF { NONE } else { v }); poke(b + B_INSERT_FLAGS, s.r32(lp + 4)?); redraw(s, w); } Ok(0) }
+        0x451 => {
+            // TB_INSERTMARKHITTEST: before or after the nearest button.
+            if lp == 0 || wp == 0 { return Ok(0); }
+            let (x, y) = (signed32(s.r32(wp)?) as i64, signed32(s.r32(wp + 4)?) as i64);
+            let i = hit(w, b, x, y);
+            if i == NONE { s.w32(lp, 0xFFFFFFFF)?; s.w32(lp + 4, 0)?; return Ok(0); }
+            let r = rect_of(button(b, i));
+            s.w32(lp, i)?;
+            s.w32(lp + 4, if x > r.l + r.width() / 2 { 1 } else { 0 })?;
+            Ok(1)
+        }
+        0x452 => {
+            let (from, to) = (wp & 0xFFFFFFFF, lp & 0xFFFFFFFF);
+            let n = count(b);
+            if from >= n || to >= n { return Ok(0); }
+            let tmp = keep(T_SIZE);
+            copy(tmp, button(b, from), T_SIZE);
+            if from < to { copy(button(b, from), button(b, from + 1), T_SIZE * (to - from)); } else { let mut k = from; while k > to { copy(button(b, k), button(b, k - 1), T_SIZE); k -= 1; } }
+            copy(button(b, to), tmp, T_SIZE);
+            give_back(tmp);
+            changed(s, w, b);
+            Ok(1)
+        }
+        0x453 => { let (x, y) = extent(s, w, b); if lp != 0 { s.w32(lp, x as u64)?; s.w32(lp + 4, y as u64)?; } Ok(1) }
+        0x454 => { let old = peek(b + B_EX); let mask = if wp == 0 { 0xFFFFFFFF } else { wp & 0xFFFFFFFF }; poke(b + B_EX, (old & !mask) | (lp & mask)); changed(s, w, b); Ok(old) }
+        0x455 => Ok(peek(b + B_EX)),
+        0x456 => Ok(((peek(b + B_PAD_X) & 0xFFFF) | ((peek(b + B_PAD_Y) & 0xFFFF) << 16))),
+        0x457 => {
+            let old = (peek(b + B_PAD_X) & 0xFFFF) | ((peek(b + B_PAD_Y) & 0xFFFF) << 16);
+            let (px, py) = (lp & 0xFFFF, (lp >> 16) & 0xFFFF);
+            poke(b + B_PAD_X, if px == 0xFFFF { 7 } else { px });
+            poke(b + B_PAD_Y, if py == 0xFFFF { 6 } else { py });
+            changed(s, w, b);
+            Ok(old)
+        }
+        0x458 | 0x459 => Ok(0),
+        // TB_GETBUTTONINFO / SETBUTTONINFO, W and A.
+        0x43F => button_info(s, w, b, wp, lp, false, false),
+        0x440 => button_info(s, w, b, wp, lp, true, false),
+        0x441 => button_info(s, w, b, wp, lp, false, true),
+        0x442 => button_info(s, w, b, wp, lp, true, true),
+        // TB_GETSTRING: wParam MAKEWPARAM(room, index).
+        0x45B | 0x45C => {
+            let (room, k) = (wp & 0xFFFF, (wp >> 16) & 0xFFFF);
+            if k >= peek(b + B_STRING_COUNT) { return Ok(NONE); }
+            let at = peek(b + B_STRINGS) + 16 * k;
+            let t = wide(peek(at), peek(at + 8));
+            if lp != 0 && room > 0 { let _ = common::give_text(s, lp, room, t, m == 0x45C)?; }
+            Ok(t.count)
+        }
+        0x45D => Ok(0),
+        0x45E => { let old = peek(b + B_HOT); let v = wp & 0xFFFFFFFF; set_hot(s, w, b, if v == 0xFFFFFFFF || v >= count(b) { NONE } else { v }, lp & 0xFFFFFFFF); Ok(old & 0xFFFFFFFF) }
+        0x45F => { let mut i = 0u64; let mut n = 0u64; while i < count(b) { let t = text_of(b, button(b, i)); let mut k = 0u64; while k + 1 < t.count { if t.get(k) == 38 && (t.get(k + 1) | 32) == (wp & 0xFFFF | 32) { n += 1; } k += 1; } i += 1; } if lp != 0 { s.w32(lp, n)?; } Ok(0) }
+        0x460 => { poke(b + B_LIST_GAP, wp & 0xFFFF); changed(s, w, b); Ok(0) }
+        0x461 => Ok(0),
+        0x462 => { let mut n = 0u64; let mut k = 0u64; while k < MAX_LISTS { if peek(list_slot(b, B_LISTS, k)) != 0 { n = k + 1; } k += 1; } Ok(n) }
+        // TB_GETIDEALSIZE: wParam true for the height.
+        0x463 => { let (x, y) = extent(s, w, b); if lp != 0 { if wp & 0xFFFFFFFF != 0 { s.w32(lp + 4, y as u64)?; } else { s.w32(lp, x as u64)?; } } Ok(1) }
+        0x465 | 0x466 => {
+            // TBMETRICS: cbSize 0, dwMask 4, cxPad 8, cyPad 12, cxBarPad 16, cyBarPad 20, cxButtonSpacing 24, cyButtonSpacing 28.
+            if lp == 0 { return Ok(0); }
+            let mask = s.r32(lp + 4)?;
+            if m == 0x465 {
+                if mask & 1 != 0 { s.w32(lp + 8, peek(b + B_PAD_X))?; s.w32(lp + 12, peek(b + B_PAD_Y))?; }
+                if mask & 2 != 0 { s.w32(lp + 16, 0)?; s.w32(lp + 20, 0)?; }
+                if mask & 4 != 0 { s.w32(lp + 24, 0)?; s.w32(lp + 28, 0)?; }
+            } else if mask & 1 != 0 { poke(b + B_PAD_X, s.r32(lp + 8)?); poke(b + B_PAD_Y, s.r32(lp + 12)?); changed(s, w, b); }
+            Ok(0)
+        }
+        0x467 | 0x468 | 0x469 => Ok(0),
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

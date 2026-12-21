@@ -1,0 +1,830 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The tab control, SysTabControl32: tabs with text and an image above (or below, or beside) a panel that the
+//! program puts its pages on; in one row with arrows to scroll it or in several rows, the selected tab's row next
+//! to the panel; buttons in place of tabs; fixed widths, owner draw, tooltips and the program's bytes in each item.
+//! Vertical tabs (TCS_VERTICAL) are laid out in a column with their text across, not turned.
+
+use crate::common::{self, begin, end, redraw, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const T_ITEMS: u64 = 0;
+const T_COUNT: u64 = 8;
+const T_ROOM: u64 = 16;
+const T_EXTRA: u64 = 24;
+const T_SEL: u64 = 32;
+const T_FOCUS: u64 = 40;
+const T_HOT: u64 = 48;
+const T_IMAGES: u64 = 56;
+const T_FIXED_W: u64 = 64;
+const T_FIXED_H: u64 = 72;
+const T_PAD_X: u64 = 80;
+const T_PAD_Y: u64 = 88;
+const T_MIN_W: u64 = 96;
+const T_FIRST: u64 = 104;
+const T_ROWS: u64 = 112;
+const T_TIPS: u64 = 120;
+const T_EX: u64 = 128;
+const T_FLAGS: u64 = 136;
+const T_ARROWS: u64 = 144;
+const T_INIT: u64 = 152;
+const T_TOOLS: u64 = 160;
+const T_PRESSED: u64 = 168;
+const T_SIZE: u64 = 176;
+
+// An item: text, its units, image, state; where it is laid out and its row; then the program's bytes.
+const I_TEXT: u64 = 0;
+const I_COUNT: u64 = 8;
+const I_IMAGE: u64 = 16;
+const I_STATE: u64 = 24;
+const I_L: u64 = 32;
+const I_T: u64 = 40;
+const I_R: u64 = 48;
+const I_B: u64 = 56;
+const I_ROW: u64 = 64;
+const I_DATA: u64 = 72;
+
+const F_FOCUS: u64 = 1;
+const F_NOREDRAW: u64 = 2;
+
+const TCS_BOTTOM: u64 = 2;
+const TCS_MULTISELECT: u64 = 4;
+const TCS_FLATBUTTONS: u64 = 8;
+const TCS_FORCEICONLEFT: u64 = 0x10;
+const TCS_FORCELABELLEFT: u64 = 0x20;
+const TCS_HOTTRACK: u64 = 0x40;
+const TCS_VERTICAL: u64 = 0x80;
+const TCS_BUTTONS: u64 = 0x100;
+const TCS_MULTILINE: u64 = 0x200;
+const TCS_FIXEDWIDTH: u64 = 0x400;
+const TCS_RAGGEDRIGHT: u64 = 0x800;
+const TCS_FOCUSONBUTTONDOWN: u64 = 0x1000;
+const TCS_OWNERDRAWFIXED: u64 = 0x2000;
+const TCS_TOOLTIPS: u64 = 0x4000;
+const TCS_FOCUSNEVER: u64 = 0x8000;
+
+const TCIF_TEXT: u64 = 1;
+const TCIF_IMAGE: u64 = 2;
+const TCIF_PARAM: u64 = 8;
+const TCIF_STATE: u64 = 0x10;
+const TCIS_BUTTONPRESSED: u64 = 1;
+const TCIS_HIGHLIGHTED: u64 = 2;
+
+const TCN_KEYDOWN: u64 = 0xFFFFFDDA;
+const TCN_SELCHANGE: u64 = 0xFFFFFDD9;
+const TCN_SELCHANGING: u64 = 0xFFFFFDD8;
+const TCN_FOCUSCHANGE: u64 = 0xFFFFFDD6;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const ARROW_W: i64 = 17;
+const PANEL_LINE: u64 = 0xC4C4C4;
+const TAB_FACE: u64 = 0xE6E6E6;
+
+fn make(w: u64) -> u64 {
+    let t = common::state(w, T_SIZE);
+    if peek(t + T_INIT) == 0 {
+        poke(t + T_INIT, 1);
+        poke(t + T_EXTRA, 8);
+        poke(t + T_SEL, NONE);
+        poke(t + T_FOCUS, NONE);
+        poke(t + T_HOT, NONE);
+        poke(t + T_PAD_X, 6);
+        poke(t + T_PAD_Y, 3);
+        poke(t + T_MIN_W, NONE);
+        poke(t + T_PRESSED, NONE);
+    }
+    t
+}
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn count(t: u64) -> u64 { peek(t + T_COUNT) }
+fn item_size(t: u64) -> u64 { I_DATA + ((peek(t + T_EXTRA) + 7) & !7) }
+fn item(t: u64, i: u64) -> u64 { peek(t + T_ITEMS) + item_size(t) * i }
+fn buttons(w: u64) -> bool { st(w) & TCS_BUTTONS != 0 }
+fn vertical(w: u64) -> bool { st(w) & TCS_VERTICAL != 0 }
+fn multiline(w: u64) -> bool { st(w) & TCS_MULTILINE != 0 || vertical(w) }
+fn bottom(w: u64) -> bool { st(w) & TCS_BOTTOM != 0 }
+fn focused(t: u64) -> bool { peek(t + T_FLAGS) & F_FOCUS != 0 }
+fn rect_of(o: u64) -> Rect { Rect::new(peek(o + I_L) as i64, peek(o + I_T) as i64, peek(o + I_R) as i64, peek(o + I_B) as i64) }
+fn set_rect(o: u64, r: Rect) { poke(o + I_L, r.l as u64); poke(o + I_T, r.t as u64); poke(o + I_R, r.r as u64); poke(o + I_B, r.b as u64); }
+
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let t = peek(w + window::W_STATE);
+    if t == 0 { return; }
+    let mut i = 0u64;
+    while i < count(t) { drop_text(peek(item(t, i) + I_TEXT)); i += 1; }
+    if peek(t + T_ITEMS) != 0 { give_back(peek(t + T_ITEMS)); }
+    give_back(t);
+    poke(w + window::W_STATE, 0);
+    let _ = s;
+}
+
+// Measures and layout.
+
+fn image_size<S: Sys>(s: &S, t: u64) -> (i64, i64) {
+    let il = crate::imagelist::list(s, peek(t + T_IMAGES));
+    if il == 0 { (0, 0) } else { crate::imagelist::size(il) }
+}
+fn tab_height<S: Sys>(s: &S, w: u64, t: u64) -> i64 {
+    if peek(t + T_FIXED_H) != 0 { return peek(t + T_FIXED_H) as i64; }
+    let (_, ih) = image_size(s, t);
+    let lh = common::line_height(s, w);
+    let content = if ih > lh { ih } else { lh };
+    content + 2 * peek(t + T_PAD_Y) as i64 + if buttons(w) { 0 } else { 1 }
+}
+fn tab_width<S: Sys>(s: &S, w: u64, t: u64, i: u64) -> i64 {
+    let fixed = st(w) & TCS_FIXEDWIDTH != 0 || (st(w) & TCS_OWNERDRAWFIXED != 0 && peek(t + T_FIXED_W) != 0);
+    if fixed { return if peek(t + T_FIXED_W) != 0 { peek(t + T_FIXED_W) as i64 } else { 96 }; }
+    let o = item(t, i);
+    let tw = common::text_width(s, w, wide(peek(o + I_TEXT), peek(o + I_COUNT)));
+    let (iw, _) = image_size(s, t);
+    let has_image = iw > 0 && peek(o + I_IMAGE) != NONE & 0xFFFFFFFF && (peek(o + I_IMAGE) as i64) >= 0 && peek(o + I_IMAGE) < 0x7FFFFFFF;
+    let mut width = tw + 2 * peek(t + T_PAD_X) as i64 + if has_image { iw + if tw > 0 { 4 } else { 0 } } else { 0 };
+    let min = if peek(t + T_MIN_W) == NONE { if buttons(w) { 0 } else { 2 * peek(t + T_PAD_X) as i64 + 12 } } else { peek(t + T_MIN_W) as i64 };
+    if width < min { width = min; }
+    width
+}
+/// The strip's extent across the panel: the rows times their height.
+fn strip<S: Sys>(s: &S, w: u64, t: u64) -> i64 {
+    if count(t) == 0 && !buttons(w) { return tab_height(s, w, t) + 2; }
+    let rows = if peek(t + T_ROWS) == 0 { 1 } else { peek(t + T_ROWS) as i64 };
+    if vertical(w) { return column_width(s, w, t) * rows + 2; }
+    rows * (tab_height(s, w, t) + if buttons(w) { 3 } else { 0 }) + 2
+}
+fn column_width<S: Sys>(s: &S, w: u64, t: u64) -> i64 {
+    let mut most = 0i64;
+    let mut i = 0u64;
+    while i < count(t) { let v = tab_width(s, w, t, i); if v > most { most = v; } i += 1; }
+    if most == 0 { 40 } else { most }
+}
+/// The panel: the client area without the strip, and its border.
+fn panel<S: Sys>(s: &S, w: u64, t: u64) -> Rect {
+    let c = window::client_rect(w);
+    let k = strip(s, w, t);
+    if vertical(w) {
+        if bottom(w) { Rect::new(c.l, c.t, c.r - k + 1, c.b) } else { Rect::new(c.l + k - 1, c.t, c.r, c.b) }
+    } else if bottom(w) { Rect::new(c.l, c.t, c.r, c.b - k + 1) } else { Rect::new(c.l, c.t + k - 1, c.r, c.b) }
+}
+/// Lays the tabs out: their rectangles and rows, the selected tab's row next to the panel.
+fn layout<S: Sys>(s: &S, w: u64, t: u64) {
+    let n = count(t);
+    let c = window::client_rect(w);
+    poke(t + T_ARROWS, 0);
+    if n == 0 { poke(t + T_ROWS, 0); return; }
+    let h = tab_height(s, w, t);
+    let gap = if buttons(w) { 3 } else { 0 };
+    if vertical(w) {
+        // A column (or more) of tabs down the side.
+        let cw = column_width(s, w, t);
+        let per = { let v = (c.height() - 4) / (h + gap); if v < 1 { 1 } else { v as u64 } };
+        let cols = (n + per - 1) / per;
+        poke(t + T_ROWS, cols);
+        let mut i = 0u64;
+        while i < n {
+            let col = i / per;
+            let k = i % per;
+            let x = if bottom(w) { c.r - 2 - (col as i64 + 1) * cw } else { 2 + col as i64 * cw };
+            let y = 2 + k as i64 * (h + gap);
+            let o = item(t, i);
+            set_rect(o, Rect::new(x, y, x + cw, y + h));
+            poke(o + I_ROW, col);
+            i += 1;
+        }
+        return;
+    }
+    let width = c.width() - 4;
+    if !multiline(w) {
+        // One row: from the first shown, with arrows when they don't all fit.
+        let mut total = 0i64;
+        let mut i = 0u64;
+        while i < n { total += tab_width(s, w, t, i) + gap; i += 1; }
+        let arrows = total > width;
+        poke(t + T_ARROWS, if arrows { 1 } else { 0 });
+        if !arrows { poke(t + T_FIRST, 0); }
+        if peek(t + T_FIRST) >= n { poke(t + T_FIRST, n - 1); }
+        let mut x = 2i64;
+        let mut i = 0u64;
+        while i < n {
+            let o = item(t, i);
+            let tw = tab_width(s, w, t, i);
+            if i < peek(t + T_FIRST) {
+                set_rect(o, Rect::new(-10000, 0, -10000 + tw, h));
+            } else {
+                let y = if bottom(w) { c.b - 2 - h } else { 2 };
+                set_rect(o, Rect::new(x, y, x + tw, y + h));
+                x += tw + gap;
+            }
+            poke(o + I_ROW, 0);
+            i += 1;
+        }
+        poke(t + T_ROWS, 1);
+        return;
+    }
+    // Several rows: each row as many as fit; rows filled out to the width unless TCS_RAGGEDRIGHT.
+    let row_starts = keep(8 * (n + 1));
+    let mut rows = 0u64;
+    let mut x = 0i64;
+    let mut i = 0u64;
+    while i < n {
+        let tw = tab_width(s, w, t, i);
+        if i == 0 || (x + tw > width && x > 0) { poke(row_starts + 8 * rows, i); rows += 1; x = 0; }
+        poke(item(t, i) + I_ROW, rows - 1);
+        x += tw + gap;
+        i += 1;
+    }
+    poke(row_starts + 8 * rows, n);
+    poke(t + T_ROWS, rows);
+    // The row whose tab is selected goes next to the panel; tabs (not buttons) swap rows to keep it there.
+    let sel = peek(t + T_SEL);
+    let sel_row = if sel < n && !buttons(w) { peek(item(t, sel) + I_ROW) } else { 0 };
+    let mut r = 0u64;
+    while r < rows {
+        let a = peek(row_starts + 8 * r);
+        let b = peek(row_starts + 8 * (r + 1));
+        let mut natural = 0i64;
+        let mut k = a;
+        while k < b { natural += tab_width(s, w, t, k) + gap; k += 1; }
+        let stretch = rows > 1 && st(w) & TCS_RAGGEDRIGHT == 0 && !(st(w) & TCS_FIXEDWIDTH != 0);
+        let spare = if stretch && natural < width { width - natural } else { 0 };
+        let each = if b > a { spare / (b - a) as i64 } else { 0 };
+        // Its place from the panel outward: the selected row is 0.
+        // The first row is next to the panel; for tabs the rows turn round so the selected one is.
+        let order = if buttons(w) { rows - 1 - r } else { (r + rows - sel_row) % rows };
+        let y = if bottom(w) { c.b - 2 - (order as i64 + 1) * (h + gap) + gap } else { 2 + (rows - 1 - order) as i64 * (h + gap) };
+        let mut x = 2i64;
+        let mut k = a;
+        while k < b {
+            let tw = tab_width(s, w, t, k) + each + if k + 1 == b && stretch { spare - each * (b - a) as i64 } else { 0 };
+            set_rect(item(t, k), Rect::new(x, y, x + tw, y + h));
+            x += tw + gap;
+            k += 1;
+        }
+        r += 1;
+    }
+    give_back(row_starts);
+}
+/// A tab's rectangle as drawn: the selected one a little larger, over the panel's edge.
+fn drawn_rect(w: u64, t: u64, i: u64) -> Rect {
+    let r = rect_of(item(t, i));
+    if buttons(w) || peek(t + T_SEL) != i { return r; }
+    if vertical(w) { return if bottom(w) { Rect::new(r.l - 1, r.t - 2, r.r + 2, r.b + 2) } else { Rect::new(r.l - 2, r.t - 2, r.r + 1, r.b + 2) }; }
+    if bottom(w) { Rect::new(r.l - 2, r.t - 1, r.r + 2, r.b + 2) } else { Rect::new(r.l - 2, r.t - 2, r.r + 2, r.b + 1) }
+}
+fn arrow_rects(w: u64) -> (Rect, Rect) {
+    let c = window::client_rect(w);
+    let y = if bottom(w) { c.b - ARROW_W - 2 } else { 2 };
+    (Rect::new(c.r - 2 * ARROW_W - 2, y, c.r - ARROW_W - 2, y + ARROW_W), Rect::new(c.r - ARROW_W - 2, y, c.r - 2, y + ARROW_W))
+}
+fn hit<S: Sys>(s: &S, w: u64, t: u64, x: i64, y: i64) -> (u64, u64) {
+    let _ = s;
+    if peek(t + T_ARROWS) != 0 {
+        let (a, b) = arrow_rects(w);
+        if a.has(x, y) || b.has(x, y) { return (1, NONE); }
+    }
+    // The selected tab first, as it is drawn over its neighbours.
+    let sel = peek(t + T_SEL);
+    if sel < count(t) && drawn_rect(w, t, sel).has(x, y) { return (part_at(s, w, t, sel, x), sel); }
+    let mut i = 0u64;
+    while i < count(t) {
+        if rect_of(item(t, i)).has(x, y) { return (part_at(s, w, t, i, x), i); }
+        i += 1;
+    }
+    (1, NONE)
+}
+/// TCHT_ONITEMICON 2 or TCHT_ONITEMLABEL 4.
+fn part_at<S: Sys>(s: &S, w: u64, t: u64, i: u64, x: i64) -> u64 {
+    let (iw, _) = image_size(s, t);
+    let o = item(t, i);
+    if iw > 0 && (peek(o + I_IMAGE) as i64) >= 0 && peek(o + I_IMAGE) < 0x7FFFFFFF {
+        let r = rect_of(o);
+        let (icon_l, _) = content_left(s, w, t, i, r);
+        if x >= icon_l && x < icon_l + iw { return 2; }
+    }
+    4
+}
+/// Where a tab's icon and its text begin, centred together unless forced left.
+fn content_left<S: Sys>(s: &S, w: u64, t: u64, i: u64, r: Rect) -> (i64, i64) {
+    let o = item(t, i);
+    let (iw, _) = image_size(s, t);
+    let has_image = iw > 0 && (peek(o + I_IMAGE) as i64) >= 0 && peek(o + I_IMAGE) < 0x7FFFFFFF;
+    let tw = common::text_width(s, w, wide(peek(o + I_TEXT), peek(o + I_COUNT)));
+    let pad = peek(t + T_PAD_X) as i64;
+    let content = tw + if has_image { iw + if tw > 0 { 4 } else { 0 } } else { 0 };
+    let left = if st(w) & (TCS_FORCEICONLEFT | TCS_FORCELABELLEFT) != 0 { r.l + pad } else { r.l + (r.width() - content) / 2 };
+    let icon_l = if st(w) & TCS_FORCEICONLEFT != 0 { r.l + pad } else { left };
+    let text_l = if has_image { if st(w) & TCS_FORCELABELLEFT != 0 { icon_l + iw + 4 } else { left + iw + 4 } } else { left };
+    (icon_l, text_l)
+}
+
+// Painting.
+
+fn paint<S: Sys>(s: &S, w: u64, t: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    look::fill(s, dc, c, common::FACE);
+    if !buttons(w) {
+        let p = panel(s, w, t);
+        look::frame(s, dc, p, PANEL_LINE);
+    }
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let n = count(t);
+    let sel = peek(t + T_SEL);
+    // The selected tab last, over the rest.
+    let mut i = 0u64;
+    while i < n { if i != sel { paint_tab(s, w, t, dc, i)?; } i += 1; }
+    if sel < n { paint_tab(s, w, t, dc, sel)?; }
+    if peek(t + T_ARROWS) != 0 {
+        let (a, b) = arrow_rects(w);
+        let first = peek(t + T_FIRST);
+        look::push_button(s, dc, a, false, false, first == 0, false);
+        look::push_button(s, dc, b, false, false, false, false);
+        look::arrow(s, dc, a, 2, if first == 0 { common::GRAY_TEXT } else { common::TEXT });
+        look::arrow(s, dc, b, 3, common::TEXT);
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    Ok(())
+}
+fn paint_tab<S: Sys>(s: &S, w: u64, t: u64, dc: u64, i: u64) -> Result<(), Fault> {
+    let o = item(t, i);
+    let r = drawn_rect(w, t, i);
+    if r.r < -1000 { return Ok(()); }
+    let c = window::client_rect(w);
+    if peek(t + T_ARROWS) != 0 && r.r > c.r - 2 * ARROW_W - 2 && r.l >= c.r - 2 * ARROW_W - 2 { return Ok(()); }
+    let selected = peek(t + T_SEL) == i;
+    let state = peek(o + I_STATE);
+    let hot = peek(t + T_HOT) == i && st(w) & TCS_HOTTRACK != 0;
+    let pressed = buttons(w) && (selected || state & TCIS_BUTTONPRESSED != 0);
+    if buttons(w) {
+        if st(w) & TCS_FLATBUTTONS != 0 {
+            if pressed { look::fill(s, dc, r, 0xDCDCDC); look::frame(s, dc, r, 0xADADAD); }
+            else if hot { look::fill(s, dc, r, common::HOT); }
+        } else { look::push_button(s, dc, r, pressed, false, false, hot); }
+    } else {
+        let face = if selected { common::FACE } else if hot || state & TCIS_HIGHLIGHTED != 0 { common::HOT } else { TAB_FACE };
+        look::fill(s, dc, r, face);
+        // Three sides; the side on the panel open for the selected tab.
+        if vertical(w) {
+            if bottom(w) {
+                look::line(s, dc, r.l, r.t, r.r - 1, r.t, PANEL_LINE); look::line(s, dc, r.r - 1, r.t, r.r - 1, r.b - 1, PANEL_LINE); look::line(s, dc, r.l, r.b - 1, r.r, r.b - 1, PANEL_LINE);
+            } else {
+                look::line(s, dc, r.l, r.t, r.r, r.t, PANEL_LINE); look::line(s, dc, r.l, r.t, r.l, r.b - 1, PANEL_LINE); look::line(s, dc, r.l, r.b - 1, r.r, r.b - 1, PANEL_LINE);
+            }
+        } else if bottom(w) {
+            look::line(s, dc, r.l, r.t, r.l, r.b - 1, PANEL_LINE); look::line(s, dc, r.l, r.b - 1, r.r - 1, r.b - 1, PANEL_LINE); look::line(s, dc, r.r - 1, r.t, r.r - 1, r.b, PANEL_LINE);
+        } else {
+            look::line(s, dc, r.l, r.b, r.l, r.t, PANEL_LINE); look::line(s, dc, r.l, r.t, r.r - 1, r.t, PANEL_LINE); look::line(s, dc, r.r - 1, r.t, r.r - 1, r.b, PANEL_LINE);
+        }
+        if selected && !vertical(w) {
+            let edge = if bottom(w) { Rect::new(r.l + 1, r.t, r.r - 1, r.t + 1) } else { Rect::new(r.l + 1, r.b - 1, r.r - 1, r.b) };
+            look::fill(s, dc, edge, common::FACE);
+            // An accent along the selected tab's outer edge.
+            let accent = if bottom(w) { Rect::new(r.l + 1, r.b - 3, r.r - 1, r.b - 1) } else { Rect::new(r.l + 1, r.t + 1, r.r - 1, r.t + 3) };
+            look::fill(s, dc, accent, crate::controls::ACCENT);
+        }
+    }
+    if st(w) & TCS_OWNERDRAWFIXED != 0 {
+        // WM_DRAWITEM: ODT_TAB 101, ODS_SELECTED 1, ODS_FOCUS 0x10; itemData the item's first 8 bytes.
+        let ods = (if selected { 1 } else { 0 }) | (if selected && focused(t) { 0x10 } else { 0 });
+        let data = if peek(t + T_EXTRA) >= 8 { peek(o + I_DATA) } else { 0 };
+        crate::controls::draw_item(s, w, 101, i, 1, ods, dc, rect_of(o), data)?;
+        return Ok(());
+    }
+    let inner = rect_of(o);
+    let (icon_l, text_l) = content_left(s, w, t, i, inner);
+    let il = crate::imagelist::list(s, peek(t + T_IMAGES));
+    let image = peek(o + I_IMAGE);
+    if il != 0 && (image as i64) >= 0 && image < 0x7FFFFFFF {
+        let (_, ih) = crate::imagelist::size(il);
+        let _ = crate::imagelist::draw(s, il, image, dc, icon_l, inner.t + (inner.height() - ih) / 2 + if selected && !buttons(w) { -1 } else { 0 }, 0, 0, 0xFFFFFFFF, 0xFF000000, 1);
+    }
+    let _ = crate::gdi::SetTextColor(s, dc, if peek(w + W_STYLE) & window::WS_DISABLED == 0 { common::TEXT } else { common::GRAY_TEXT });
+    let tr = Rect::new(text_l, inner.t + if selected && !buttons(w) { -1 } else { 0 }, inner.r - peek(t + T_PAD_X) as i64 + 2, inner.b);
+    let _ = look::draw_text(s, dc, wide(peek(o + I_TEXT), peek(o + I_COUNT)), tr, 0x20 | 4 | 0x8000);
+    if selected && focused(t) && st(w) & TCS_FOCUSNEVER == 0 {
+        look::focus_rect(s, dc, Rect::new(inner.l + 3, inner.t + 3, inner.r - 3, inner.b - 2));
+    }
+    Ok(())
+}
+
+// Items.
+
+fn grow(t: u64, n: u64) {
+    if n <= peek(t + T_ROOM) { return; }
+    let room = if peek(t + T_ROOM) == 0 { 8 } else { 2 * peek(t + T_ROOM) };
+    let room = if room < n { n } else { room };
+    let a = keep(item_size(t) * room);
+    if peek(t + T_ITEMS) != 0 { copy(a, peek(t + T_ITEMS), item_size(t) * count(t)); give_back(peek(t + T_ITEMS)); }
+    poke(t + T_ITEMS, a);
+    poke(t + T_ROOM, room);
+}
+/// TCITEM: mask 0, dwState 4, dwStateMask 8, pszText 16, cchTextMax 24, iImage 28; the program's bytes at 32.
+fn set_item<S: Sys>(s: &S, t: u64, o: u64, at: u64, ansi: bool) -> Result<(), Fault> {
+    let mask = s.r32(at)?;
+    if mask & TCIF_TEXT != 0 { drop_text(peek(o + I_TEXT)); let (p, n) = keep_text(s, s.r64(at + 16)?, ansi)?; poke(o + I_TEXT, p); poke(o + I_COUNT, n); }
+    if mask & TCIF_IMAGE != 0 { poke(o + I_IMAGE, s.r32(at + 28)?); }
+    if mask & TCIF_STATE != 0 { let m = s.r32(at + 8)?; poke(o + I_STATE, (peek(o + I_STATE) & !m) | (s.r32(at + 4)? & m)); }
+    if mask & TCIF_PARAM != 0 {
+        let n = peek(t + T_EXTRA);
+        if n > 0 { copy(o + I_DATA, s.span(at + 32, n, READ)?, n); }
+    }
+    Ok(())
+}
+fn get_item<S: Sys>(s: &S, t: u64, i: u64, at: u64, ansi: bool) -> Result<bool, Fault> {
+    if i >= count(t) || at == 0 { return Ok(false); }
+    let o = item(t, i);
+    let mask = s.r32(at)?;
+    if mask & TCIF_TEXT != 0 {
+        let to = s.r64(at + 16)?;
+        let room = s.r32(at + 24)?;
+        if to != 0 && room > 0 { let _ = common::give_text(s, to, room, wide(peek(o + I_TEXT), peek(o + I_COUNT)), ansi)?; }
+    }
+    if mask & TCIF_IMAGE != 0 { s.w32(at + 28, peek(o + I_IMAGE) & 0xFFFFFFFF)?; }
+    if mask & TCIF_STATE != 0 { let m = s.r32(at + 8)?; s.w32(at + 4, peek(o + I_STATE) & m)?; }
+    if mask & TCIF_PARAM != 0 {
+        let n = peek(t + T_EXTRA);
+        if n > 0 { copy(s.span(at + 32, n, WRITE)?, o + I_DATA, n); }
+    }
+    Ok(true)
+}
+fn insert<S: Sys>(s: &S, w: u64, t: u64, i: u64, at: u64, ansi: bool) -> Result<u64, Fault> {
+    if at == 0 { return Ok(0xFFFFFFFF); }
+    let n = count(t);
+    let i = if i > n { n } else { i };
+    grow(t, n + 1);
+    let size = item_size(t);
+    let mut k = n;
+    while k > i { copy(item(t, k), item(t, k - 1), size); k -= 1; }
+    let o = item(t, i);
+    fill(o, 0, size);
+    poke(o + I_IMAGE, 0xFFFFFFFF);
+    poke(t + T_COUNT, n + 1);
+    set_item(s, t, o, at, ansi)?;
+    // The selection moves with the items; the first item becomes the selection.
+    if peek(t + T_SEL) != NONE && peek(t + T_SEL) >= i && n > 0 { poke(t + T_SEL, peek(t + T_SEL) + 1); }
+    if peek(t + T_FOCUS) != NONE && peek(t + T_FOCUS) >= i && n > 0 { poke(t + T_FOCUS, peek(t + T_FOCUS) + 1); }
+    if n == 0 { poke(t + T_SEL, 0); poke(t + T_FOCUS, 0); }
+    changed(s, w, t);
+    Ok(i)
+}
+fn delete<S: Sys>(s: &S, w: u64, t: u64, i: u64) -> bool {
+    let n = count(t);
+    if i >= n { return false; }
+    drop_text(peek(item(t, i) + I_TEXT));
+    let size = item_size(t);
+    copy(item(t, i), item(t, i + 1), size * (n - i - 1));
+    poke(t + T_COUNT, n - 1);
+    // The selection is gone with its item, and moves down after it.
+    let sel = peek(t + T_SEL);
+    if sel == i { poke(t + T_SEL, NONE); } else if sel != NONE && sel > i { poke(t + T_SEL, sel - 1); }
+    let f = peek(t + T_FOCUS);
+    if f == i { poke(t + T_FOCUS, NONE); } else if f != NONE && f > i { poke(t + T_FOCUS, f - 1); }
+    if peek(t + T_HOT) != NONE { poke(t + T_HOT, NONE); }
+    if peek(t + T_FIRST) > 0 && peek(t + T_FIRST) >= n - 1 { poke(t + T_FIRST, peek(t + T_FIRST) - 1); }
+    changed(s, w, t);
+    true
+}
+fn changed<S: Sys>(s: &S, w: u64, t: u64) {
+    layout(s, w, t);
+    update_tools(s, w, t);
+    if peek(t + T_FLAGS) & F_NOREDRAW == 0 { redraw(s, w); }
+}
+
+// Tooltips: a tool for each tab, its id the tab's index and its text asked of the parent.
+
+fn make_tips<S: Sys>(s: &S, w: u64, t: u64) {
+    if st(w) & TCS_TOOLTIPS == 0 || record(s, peek(t + T_TIPS)) != 0 { return; }
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, crate::own::ascii(s, b"tooltips_class32"), false);
+    // WS_POPUP | TTS_ALWAYSTIP, owned by the tab control.
+    let tip = window::CreateWindowExW(s, 0, name, 0, 0x80000000 | 1, 0x80000000, 0x80000000, 0x80000000, 0x80000000, handle(w), 0, peek(w + window::W_INSTANCE), 0).unwrap_or(0);
+    window::room_back(s, mark);
+    poke(t + T_TIPS, tip);
+    poke(t + T_TOOLS, 0);
+    // NM_TOOLTIPSCREATED to the parent, with the tooltip's handle at 24.
+    if tip != 0 {
+        let m = window::room_mark(s);
+        let nm = common::header(s, w, common::NM_TOOLTIPSCREATED, 32);
+        poke(nm + 24, tip);
+        let _ = common::send_notify(s, w, 0, nm);
+        window::room_back(s, m);
+    }
+}
+fn update_tools<S: Sys>(s: &S, w: u64, t: u64) {
+    let tip = peek(t + T_TIPS);
+    if record(s, tip) == 0 { return; }
+    let mark = window::room_mark(s);
+    let ti = window::room(s, 72);
+    let n = count(t);
+    // TTTOOLINFOW: cbSize 0, uFlags 4, hwnd 8, uId 16, rect 24, hinst 40, lpszText 48, lParam 56.
+    while peek(t + T_TOOLS) > n {
+        fill(ti, 0, 72); poke32(ti, 72); poke(ti + 8, handle(w)); poke(ti + 16, peek(t + T_TOOLS) - 1);
+        let _ = window::SendMessageW(s, tip, 0x433, 0, ti);
+        poke(t + T_TOOLS, peek(t + T_TOOLS) - 1);
+    }
+    while peek(t + T_TOOLS) < n {
+        fill(ti, 0, 72); poke32(ti, 72); poke(ti + 8, handle(w)); poke(ti + 16, peek(t + T_TOOLS)); poke(ti + 48, common::CALLBACK);
+        let _ = window::SendMessageW(s, tip, 0x432, 0, ti);
+        poke(t + T_TOOLS, peek(t + T_TOOLS) + 1);
+    }
+    let mut i = 0u64;
+    while i < n {
+        fill(ti, 0, 72); poke32(ti, 72); poke(ti + 8, handle(w)); poke(ti + 16, i);
+        let r = rect_of(item(t, i));
+        poke32(ti + 24, (r.l as u64) & 0xFFFFFFFF); poke32(ti + 28, (r.t as u64) & 0xFFFFFFFF); poke32(ti + 32, (r.r as u64) & 0xFFFFFFFF); poke32(ti + 36, (r.b as u64) & 0xFFFFFFFF);
+        let _ = window::SendMessageW(s, tip, 0x434, 0, ti);
+        i += 1;
+    }
+    window::room_back(s, mark);
+}
+fn relay<S: Sys>(s: &S, w: u64, t: u64, m: u64, wp: u64, lp: u64) {
+    let tip = peek(t + T_TIPS);
+    if record(s, tip) == 0 { return; }
+    let mark = window::room_mark(s);
+    let msg = window::room(s, 48);
+    fill(msg, 0, 48);
+    poke(msg, handle(w)); poke32(msg + 8, m); poke(msg + 16, wp); poke(msg + 24, lp);
+    let _ = window::SendMessageW(s, tip, 0x407, 0, msg);
+    window::room_back(s, mark);
+}
+
+// Selection.
+
+/// The selection moved by the user: TCN_SELCHANGING, which may refuse it, then TCN_SELCHANGE.
+fn choose<S: Sys>(s: &S, w: u64, t: u64, i: u64) -> Result<bool, Fault> {
+    if i >= count(t) || i == peek(t + T_SEL) { return Ok(false); }
+    if common::notify(s, w, TCN_SELCHANGING)? & 0xFFFFFFFF != 0 { return Ok(false); }
+    poke(t + T_SEL, i);
+    poke(t + T_FOCUS, i);
+    ensure_shown(s, w, t, i);
+    changed(s, w, t);
+    let _ = common::notify(s, w, TCN_SELCHANGE)?;
+    Ok(true)
+}
+fn ensure_shown<S: Sys>(s: &S, w: u64, t: u64, i: u64) {
+    if multiline(w) || peek(t + T_ARROWS) == 0 { return; }
+    if i < peek(t + T_FIRST) { poke(t + T_FIRST, i); layout(s, w, t); return; }
+    let c = window::client_rect(w);
+    let limit = c.r - 2 * ARROW_W - 4;
+    let mut guard = 0u64;
+    while rect_of(item(t, i)).r > limit && peek(t + T_FIRST) < i && guard < 1000 {
+        poke(t + T_FIRST, peek(t + T_FIRST) + 1);
+        layout(s, w, t);
+        guard += 1;
+    }
+}
+fn scroll<S: Sys>(s: &S, w: u64, t: u64, right: bool) {
+    let first = peek(t + T_FIRST);
+    if right {
+        // Only while the last tab is past the arrows.
+        let n = count(t);
+        if n == 0 { return; }
+        let c = window::client_rect(w);
+        if rect_of(item(t, n - 1)).r <= c.r - 2 * ARROW_W - 4 { return; }
+        poke(t + T_FIRST, first + 1);
+    } else {
+        if first == 0 { return; }
+        poke(t + T_FIRST, first - 1);
+    }
+    layout(s, w, t);
+    update_tools(s, w, t);
+    redraw(s, w);
+    // WM_HSCROLL to the tab control's parent, as its up-down control would send.
+    let p = common::parent_of(w);
+    if p != 0 { let _ = window::send(s, p, 0x114, 4 | ((peek(t + T_FIRST) & 0xFFFF) << 16), 0); }
+}
+
+fn adjust<S: Sys>(s: &S, w: u64, t: u64, larger: bool, at: u64) -> Result<(), Fault> {
+    let r = window::read_rect(s, at)?;
+    let k = strip(s, w, t);
+    let (l, tp, rt, b) = if buttons(w) {
+        if vertical(w) { if bottom(w) { (0, 0, k, 0) } else { (k, 0, 0, 0) } } else if bottom(w) { (0, 0, 0, k) } else { (0, k, 0, 0) }
+    } else if vertical(w) {
+        if bottom(w) { (4, 4, k + 2, 4) } else { (k + 2, 4, 4, 4) }
+    } else if bottom(w) { (4, 4, 4, k + 2) } else { (4, k + 2, 4, 4) };
+    let out = if larger { Rect::new(r.l - l, r.t - tp, r.r + rt, r.b + b) } else { Rect::new(r.l + l, r.t + tp, r.r - rt, r.b - b) };
+    window::write_rect(s, at, out)
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let t = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); make_tips(s, w, t); layout(s, w, t); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, t, dc)?; end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => { look::fill(s, wp, window::client_rect(w), common::FACE); Ok(1) }
+        0x05 => { changed(s, w, t); Ok(0) }
+        0x7D => { changed(s, w, t); Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); changed(s, w, t); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x07 => { poke(t + T_FLAGS, peek(t + T_FLAGS) | F_FOCUS); redraw(s, w); let _ = common::notify(s, w, common::NM_SETFOCUS); Ok(0) }
+        0x08 => { poke(t + T_FLAGS, peek(t + T_FLAGS) & !F_FOCUS); redraw(s, w); let _ = common::notify(s, w, common::NM_KILLFOCUS); Ok(0) }
+        0x0B => { if wp & 0xFFFFFFFF == 0 { poke(t + T_FLAGS, peek(t + T_FLAGS) | F_NOREDRAW); } else { poke(t + T_FLAGS, peek(t + T_FLAGS) & !F_NOREDRAW); redraw(s, w); } Ok(0) }
+        0x87 => Ok(1 | 0x80),
+        // WM_NOTIFY from its tooltip goes on to the parent.
+        0x4E => { if s.r64(lp)? == peek(t + T_TIPS) { return common::send_notify(s, w, 0, lp); } Ok(0) }
+        0x100 => {
+            // TCN_KEYDOWN, packed: wVKey 24, flags 26.
+            let mark = window::room_mark(s);
+            let nm = common::header(s, w, TCN_KEYDOWN, 32);
+            poke16(nm + 24, wp & 0xFFFF);
+            poke32(nm + 26, (lp >> 16) & 0xFFFF);
+            let _ = common::send_notify(s, w, 0, nm);
+            window::room_back(s, mark);
+            let n = count(t);
+            if n == 0 { return Ok(0); }
+            let cur = if peek(t + T_FOCUS) < n { peek(t + T_FOCUS) } else if peek(t + T_SEL) < n { peek(t + T_SEL) } else { 0 };
+            let target = match wp & 0xFF {
+                0x25 | 0x26 => if cur > 0 { cur - 1 } else { NONE },
+                0x27 | 0x28 => if cur + 1 < n { cur + 1 } else { NONE },
+                0x24 => 0,
+                0x23 => n - 1,
+                _ => NONE,
+            };
+            if target != NONE {
+                if buttons(w) { poke(t + T_FOCUS, target); let _ = common::notify(s, w, TCN_FOCUSCHANGE); redraw(s, w); } else { let _ = choose(s, w, t, target)?; }
+            } else if (wp & 0xFF == 0x20 || wp & 0xFF == 0x0D) && buttons(w) { let _ = choose(s, w, t, cur)?; }
+            Ok(0)
+        }
+        0x201 | 0x203 => {
+            relay(s, w, t, m, wp, lp);
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            if peek(t + T_ARROWS) != 0 {
+                let (a, b) = arrow_rects(w);
+                if a.has(x, y) { scroll(s, w, t, false); return Ok(0); }
+                if b.has(x, y) { scroll(s, w, t, true); return Ok(0); }
+            }
+            let (_, i) = hit(s, w, t, x, y);
+            if i == NONE { return Ok(0); }
+            if st(w) & TCS_FOCUSONBUTTONDOWN != 0 && st(w) & TCS_FOCUSNEVER == 0 { let _ = window::SetFocus(s, hw)?; }
+            if buttons(w) && st(w) & TCS_MULTISELECT != 0 && common::key_down(s, 0x11) {
+                let o = item(t, i);
+                poke(o + I_STATE, peek(o + I_STATE) ^ TCIS_BUTTONPRESSED);
+                redraw(s, w);
+                return Ok(0);
+            }
+            if buttons(w) && st(w) & TCS_MULTISELECT != 0 {
+                // A plain click on buttons that may be pressed together: the others let go.
+                let mut k = 0u64;
+                while k < count(t) { let o = item(t, k); poke(o + I_STATE, peek(o + I_STATE) & !TCIS_BUTTONPRESSED); k += 1; }
+            }
+            poke(t + T_PRESSED, i);
+            let _ = choose(s, w, t, i)?;
+            Ok(0)
+        }
+        0x202 => {
+            relay(s, w, t, m, wp, lp);
+            if peek(t + T_PRESSED) != NONE {
+                poke(t + T_PRESSED, NONE);
+                let _ = common::notify(s, w, common::NM_CLICK);
+            }
+            Ok(0)
+        }
+        0x204 | 0x205 => {
+            relay(s, w, t, m, wp, lp);
+            if m == 0x205 { let r = common::notify(s, w, common::NM_RCLICK)?; if r & 0xFFFFFFFF == 0 { return crate::defproc::def(s, hw, m, wp, lp, false); } }
+            Ok(0)
+        }
+        0x200 => {
+            relay(s, w, t, m, wp, lp);
+            if st(w) & TCS_HOTTRACK != 0 {
+                let (_, i) = hit(s, w, t, common::x_of(lp), common::y_of(lp));
+                if i != peek(t + T_HOT) {
+                    poke(t + T_HOT, i);
+                    redraw(s, w);
+                    // WM_MOUSELEAVE when it leaves.
+                    let mark = window::room_mark(s);
+                    let tme = window::room(s, 24);
+                    poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, hw); poke32(tme + 16, 0);
+                    let _ = window::TrackMouseEvent(s, tme);
+                    window::room_back(s, mark);
+                }
+            }
+            Ok(0)
+        }
+        0x2A3 => { if peek(t + T_HOT) != NONE { poke(t + T_HOT, NONE); redraw(s, w); } Ok(0) }
+        0x1302 => Ok(peek(t + T_IMAGES)),
+        0x1303 => { let old = peek(t + T_IMAGES); poke(t + T_IMAGES, lp); changed(s, w, t); Ok(old) }
+        0x1304 => Ok(count(t)),
+        0x1305 => Ok(if get_item(s, t, wp & 0xFFFFFFFF, lp, true)? { 1 } else { 0 }),
+        0x133C => Ok(if get_item(s, t, wp & 0xFFFFFFFF, lp, false)? { 1 } else { 0 }),
+        0x1306 | 0x133D => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(t) || lp == 0 { return Ok(0); }
+            set_item(s, t, item(t, i), lp, m == 0x1306)?;
+            changed(s, w, t);
+            Ok(1)
+        }
+        0x1307 => insert(s, w, t, wp & 0xFFFFFFFF, lp, true),
+        0x133E => insert(s, w, t, wp & 0xFFFFFFFF, lp, false),
+        0x1308 => Ok(if delete(s, w, t, wp & 0xFFFFFFFF) { 1 } else { 0 }),
+        0x1309 => {
+            let mut i = 0u64;
+            while i < count(t) { drop_text(peek(item(t, i) + I_TEXT)); i += 1; }
+            poke(t + T_COUNT, 0);
+            poke(t + T_SEL, NONE); poke(t + T_FOCUS, NONE); poke(t + T_HOT, NONE); poke(t + T_FIRST, 0);
+            changed(s, w, t);
+            Ok(1)
+        }
+        0x130A => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(t) || lp == 0 { return Ok(0); }
+            window::write_rect(s, lp, rect_of(item(t, i)))?;
+            Ok(1)
+        }
+        0x130B => Ok(peek(t + T_SEL) & 0xFFFFFFFF),
+        0x130C => {
+            let i = wp & 0xFFFFFFFF;
+            let old = peek(t + T_SEL);
+            if i >= count(t) { return Ok(0xFFFFFFFF); }
+            poke(t + T_SEL, i);
+            poke(t + T_FOCUS, i);
+            ensure_shown(s, w, t, i);
+            changed(s, w, t);
+            Ok(old & 0xFFFFFFFF)
+        }
+        // TCM_HITTEST: TCHITTESTINFO's pt 0, flags 8.
+        0x130D => {
+            if lp == 0 { return Ok(0xFFFFFFFF); }
+            let (x, y) = (signed32(s.r32(lp)?) as i64, signed32(s.r32(lp + 4)?) as i64);
+            let (flags, i) = hit(s, w, t, x, y);
+            s.w32(lp + 8, flags)?;
+            Ok(i & 0xFFFFFFFF)
+        }
+        0x130E => { if count(t) != 0 { return Ok(0); } poke(t + T_EXTRA, wp & 0xFFFFFFFF); poke(t + T_ROOM, 0); if peek(t + T_ITEMS) != 0 { give_back(peek(t + T_ITEMS)); poke(t + T_ITEMS, 0); } Ok(1) }
+        0x1328 => { if lp != 0 { adjust(s, w, t, wp & 0xFFFFFFFF != 0, lp)?; } Ok(0) }
+        0x1329 => {
+            let old = { let (fw, fh) = (if peek(t + T_FIXED_W) != 0 { peek(t + T_FIXED_W) } else { 96 }, tab_height(s, w, t) as u64); (fw & 0xFFFF) | ((fh & 0xFFFF) << 16) };
+            poke(t + T_FIXED_W, lp & 0xFFFF);
+            poke(t + T_FIXED_H, (lp >> 16) & 0xFFFF);
+            changed(s, w, t);
+            Ok(old)
+        }
+        0x132A => {
+            // TCM_REMOVEIMAGE: image indexes above it move down one.
+            let gone_index = wp & 0xFFFFFFFF;
+            let _ = crate::imagelist::ImageList_Remove(s, peek(t + T_IMAGES), gone_index);
+            let mut i = 0u64;
+            while i < count(t) {
+                let o = item(t, i);
+                let v = peek(o + I_IMAGE);
+                if v == gone_index { poke(o + I_IMAGE, 0xFFFFFFFF); } else if v > gone_index && v < 0x7FFFFFFF { poke(o + I_IMAGE, v - 1); }
+                i += 1;
+            }
+            changed(s, w, t);
+            Ok(0)
+        }
+        0x132B => { poke(t + T_PAD_X, lp & 0xFFFF); poke(t + T_PAD_Y, (lp >> 16) & 0xFFFF); changed(s, w, t); Ok(0) }
+        0x132C => Ok(if count(t) == 0 { 0 } else { peek(t + T_ROWS) }),
+        0x132D => Ok(peek(t + T_TIPS)),
+        0x132E => { poke(t + T_TIPS, wp); poke(t + T_TOOLS, 0); update_tools(s, w, t); Ok(0) }
+        0x132F => Ok(if peek(t + T_FOCUS) == NONE { peek(t + T_SEL) & 0xFFFFFFFF } else { peek(t + T_FOCUS) & 0xFFFFFFFF }),
+        0x1330 => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(t) { return Ok(0); }
+            if buttons(w) { poke(t + T_FOCUS, i); redraw(s, w); } else { let _ = choose(s, w, t, i)?; }
+            Ok(0)
+        }
+        0x1331 => {
+            let old = if peek(t + T_MIN_W) == NONE { 2 * peek(t + T_PAD_X) + 12 } else { peek(t + T_MIN_W) };
+            let v = lp & 0xFFFFFFFF;
+            poke(t + T_MIN_W, if v == 0xFFFFFFFF { NONE } else { v });
+            changed(s, w, t);
+            Ok(old)
+        }
+        0x1332 => {
+            // TCM_DESELECTALL: buttons let go, all but the selection when wParam is true.
+            let mut i = 0u64;
+            while i < count(t) {
+                if !(wp & 0xFFFFFFFF != 0 && i == peek(t + T_SEL)) { let o = item(t, i); poke(o + I_STATE, peek(o + I_STATE) & !TCIS_BUTTONPRESSED); }
+                i += 1;
+            }
+            if wp & 0xFFFFFFFF == 0 { poke(t + T_SEL, NONE); }
+            redraw(s, w);
+            Ok(0)
+        }
+        0x1333 => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(t) { return Ok(0); }
+            let o = item(t, i);
+            let on = lp & 0xFFFF != 0;
+            poke(o + I_STATE, if on { peek(o + I_STATE) | TCIS_HIGHLIGHTED } else { peek(o + I_STATE) & !TCIS_HIGHLIGHTED });
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1334 => {
+            let old = peek(t + T_EX);
+            let mask = if wp == 0 { 0xFFFFFFFF } else { wp & 0xFFFFFFFF };
+            poke(t + T_EX, (old & !mask) | (lp & mask));
+            redraw(s, w);
+            Ok(old)
+        }
+        0x1335 => Ok(peek(t + T_EX)),
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

@@ -1,0 +1,818 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The ListBox class, and ComboLBox, the list that a combo box drops down.
+
+use crate::controls::{self, ACCENT};
+use crate::effects::*;
+use crate::state::*;
+use crate::look::{self, color};
+use crate::own::{Wide, copy, give_back, keep, keep_wide};
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE, W_STATE, WS_DISABLED, WS_VSCROLL, WS_HSCROLL};
+
+// The state's record.
+const L_ITEMS: u64 = 0;
+const L_COUNT: u64 = 8;
+const L_ROOM: u64 = 16;
+const L_TOP: u64 = 24;
+const L_CARET: u64 = 32;
+const L_ANCHOR: u64 = 40;
+const L_CUR: u64 = 48;
+const L_ITEM_H: u64 = 56;
+const L_EXTENT: u64 = 64;
+const L_X: u64 = 72;
+const L_COLUMN: u64 = 80;
+const L_FLAGS: u64 = 88;
+const L_TABS: u64 = 96;
+const L_COMBO: u64 = 104;
+const L_SEARCH: u64 = 112;
+const L_SEARCH_COUNT: u64 = 120;
+const L_SEARCH_TIME: u64 = 128;
+const L_SIZE: u64 = 192;
+// An item's record.
+const I_TEXT: u64 = 0;
+const I_COUNT: u64 = 8;
+const I_DATA: u64 = 16;
+const I_SELECTED: u64 = 24;
+const I_HEIGHT: u64 = 32;
+const I_SIZE: u64 = 40;
+// L_FLAGS.
+const F_FOCUS: u64 = 1;
+const F_TRACKING: u64 = 2;
+const F_NOREDRAW: u64 = 4;
+const F_DROPPED_PRESS: u64 = 8;
+
+// Styles.
+const LBS_NOTIFY: u64 = 0x1;
+const LBS_SORT: u64 = 0x2;
+const LBS_NOREDRAW: u64 = 0x4;
+const LBS_MULTIPLESEL: u64 = 0x8;
+const LBS_OWNERDRAWFIXED: u64 = 0x10;
+const LBS_OWNERDRAWVARIABLE: u64 = 0x20;
+const LBS_HASSTRINGS: u64 = 0x40;
+const LBS_USETABSTOPS: u64 = 0x80;
+const LBS_MULTICOLUMN: u64 = 0x200;
+const LBS_WANTKEYBOARDINPUT: u64 = 0x400;
+const LBS_EXTENDEDSEL: u64 = 0x800;
+const LBS_NODATA: u64 = 0x2000;
+const LBS_NOSEL: u64 = 0x4000;
+
+const LB_ERR: u64 = 0xFFFFFFFFFFFFFFFF;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn state(w: u64) -> u64 { peek(w + W_STATE) }
+fn count(l: u64) -> u64 { peek(l + L_COUNT) }
+fn item(l: u64, i: u64) -> u64 { peek(l + L_ITEMS) + I_SIZE * i }
+fn owner_draw(w: u64) -> bool { st(w) & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE) != 0 }
+fn has_strings(w: u64) -> bool { !owner_draw(w) || st(w) & LBS_HASSTRINGS != 0 }
+fn multiple(w: u64) -> bool { st(w) & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL) != 0 }
+fn item_text(l: u64, i: u64) -> Wide { let it = item(l, i); Wide { at: peek(it + I_TEXT), count: peek(it + I_COUNT) } }
+fn redraw<S: Sys>(s: &S, w: u64) { let l = state(w); if l != 0 && peek(l + L_FLAGS) & F_NOREDRAW != 0 { return; } crate::paint::invalidate(s, w, 0, true, 0, false); }
+
+fn make<S: Sys>(s: &S, w: u64) -> u64 {
+    let l = keep(L_SIZE);
+    poke(l + L_CUR, NONE);
+    poke(l + L_CARET, 0);
+    poke(l + L_ANCHOR, 0);
+    poke(l + L_ITEM_H, (controls::line_height(s, w) + 2) as u64);
+    poke(l + L_SEARCH, keep(2 * 64));
+    if st(w) & LBS_NOREDRAW != 0 { poke(l + L_FLAGS, F_NOREDRAW); }
+    poke(w + W_STATE, l);
+    l
+}
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let l = state(w);
+    if l == 0 { return; }
+    clear(s, w, l, false);
+    if peek(l + L_ITEMS) != 0 { give_back(peek(l + L_ITEMS)); }
+    give_back(peek(l + L_SEARCH));
+    give_back(l);
+    poke(w + W_STATE, 0);
+}
+/// WM_DELETEITEM to the parent for an item with data, as Windows sends it.
+fn deleted<S: Sys>(s: &S, w: u64, l: u64, i: u64) {
+    let data = peek(item(l, i) + I_DATA);
+    if data == 0 && !owner_draw(w) { return; }
+    let p = controls::parent(s, w);
+    if p == 0 { return; }
+    let mark = window::room_mark(s);
+    let d = window::room(s, 32);
+    poke32(d, if peek(l + L_COMBO) != 0 { 3 } else { 2 });
+    poke32(d + 4, peek(w + window::W_ID) & 0xFFFFFFFF);
+    poke32(d + 8, i);
+    poke(d + 16, handle(w));
+    poke(d + 24, data);
+    let _ = window::send(s, p, 0x2D, peek(w + window::W_ID) & 0xFFFFFFFF, d);
+    window::room_back(s, mark);
+}
+fn clear<S: Sys>(s: &S, w: u64, l: u64, notify: bool) {
+    let n = count(l);
+    let mut i = 0u64;
+    while i < n {
+        if notify { deleted(s, w, l, i); }
+        let t = peek(item(l, i) + I_TEXT);
+        if t != 0 { give_back(t); }
+        i += 1;
+    }
+    poke(l + L_COUNT, 0);
+    poke(l + L_TOP, 0);
+    poke(l + L_CUR, NONE);
+    poke(l + L_CARET, 0);
+    poke(l + L_ANCHOR, 0);
+}
+fn grow(l: u64, n: u64) {
+    if n <= peek(l + L_ROOM) { return; }
+    let room = if n < 16 { 16 } else { 2 * n };
+    let items = keep(I_SIZE * room);
+    if peek(l + L_ITEMS) != 0 { copy(items, peek(l + L_ITEMS), I_SIZE * count(l)); give_back(peek(l + L_ITEMS)); }
+    poke(l + L_ITEMS, items);
+    poke(l + L_ROOM, room);
+}
+/// Where a sorted item goes: by its text, or by WM_COMPAREITEM for owner-drawn items without text.
+fn sorted_place<S: Sys>(s: &S, w: u64, l: u64, t: Wide, data: u64) -> Result<u64, Fault> {
+    let n = count(l);
+    let mut i = 0u64;
+    while i < n {
+        let c = if has_strings(w) { compare_text(t, item_text(l, i)) } else { compare_owner(s, w, l, data, i)? };
+        if c < 0 { return Ok(i); }
+        i += 1;
+    }
+    Ok(n)
+}
+fn lower(c: u64) -> u64 { if c >= 65 && c <= 90 { c + 32 } else if c >= 0xC0 && c <= 0xDE && c != 0xD7 { c + 32 } else { c } }
+fn compare_text(a: Wide, b: Wide) -> i64 {
+    let n = if a.count < b.count { a.count } else { b.count };
+    let mut i = 0u64;
+    while i < n {
+        let (x, y) = (lower(a.get(i)), lower(b.get(i)));
+        if x != y { return if x < y { -1 } else { 1 }; }
+        i += 1;
+    }
+    if a.count < b.count { -1 } else if a.count > b.count { 1 } else { 0 }
+}
+/// COMPAREITEMSTRUCT: CtlType 0, CtlID 4, hwndItem 8, itemID1 16, itemData1 24, itemID2 32, itemData2 40, dwLocaleId 48.
+fn compare_owner<S: Sys>(s: &S, w: u64, l: u64, data: u64, i: u64) -> Result<i64, Fault> {
+    let p = controls::parent(s, w);
+    if p == 0 { return Ok(1); }
+    let mark = window::room_mark(s);
+    let c = window::room(s, 56);
+    poke32(c, 2);
+    poke32(c + 4, peek(w + window::W_ID) & 0xFFFFFFFF);
+    poke(c + 8, handle(w));
+    poke32(c + 16, 0xFFFFFFFF);
+    poke(c + 24, data);
+    poke32(c + 32, i);
+    poke(c + 40, peek(item(l, i) + I_DATA));
+    poke32(c + 48, 0x0409);
+    let r = window::send(s, p, 0x39, peek(w + window::W_ID) & 0xFFFFFFFF, c)?;
+    window::room_back(s, mark);
+    Ok(signed32(r) as i64)
+}
+/// Adds or inserts an item: its index, or LB_ERR.
+fn add<S: Sys>(s: &S, w: u64, l: u64, at: u64, lp: u64, sort: bool) -> Result<u64, Fault> {
+    let (t, data) = if has_strings(w) { (if lp == 0 { Wide { at: 0, count: 0 } } else { s.wide(lp)? }, 0) } else { (Wide { at: 0, count: 0 }, lp) };
+    let n = count(l);
+    let i = if sort && st(w) & LBS_SORT != 0 { sorted_place(s, w, l, t, data)? } else if at == NONE || at > n { n } else { at };
+    grow(l, n + 1);
+    let items = peek(l + L_ITEMS);
+    let mut k = n;
+    while k > i { copy(items + I_SIZE * k, items + I_SIZE * (k - 1), I_SIZE); k -= 1; }
+    let it = items + I_SIZE * i;
+    crate::own::fill(it, 0, I_SIZE);
+    if has_strings(w) { let kept = keep_wide(t); poke(it + I_TEXT, kept.at); poke(it + I_COUNT, kept.count); }
+    poke(it + I_DATA, data);
+    poke(l + L_COUNT, n + 1);
+    let cur = peek(l + L_CUR);
+    if cur != NONE && cur >= i { poke(l + L_CUR, cur + 1); }
+    if st(w) & LBS_OWNERDRAWVARIABLE != 0 {
+        let h = controls::measure_item(s, w, 2, i, if has_strings(w) { 0 } else { data }, window::client_rect(w).width(), peek(l + L_ITEM_H) as i64)?;
+        poke(it + I_HEIGHT, h as u64);
+    }
+    update_bar(s, w, l);
+    redraw(s, w);
+    Ok(i)
+}
+fn remove<S: Sys>(s: &S, w: u64, l: u64, i: u64) -> u64 {
+    let n = count(l);
+    if i >= n { return LB_ERR; }
+    deleted(s, w, l, i);
+    let t = peek(item(l, i) + I_TEXT);
+    if t != 0 { give_back(t); }
+    let items = peek(l + L_ITEMS);
+    let mut k = i;
+    while k + 1 < n { copy(items + I_SIZE * k, items + I_SIZE * (k + 1), I_SIZE); k += 1; }
+    poke(l + L_COUNT, n - 1);
+    let cur = peek(l + L_CUR);
+    if cur != NONE { if cur == i { poke(l + L_CUR, NONE); } else if cur > i { poke(l + L_CUR, cur - 1); } }
+    if peek(l + L_CARET) >= n - 1 && peek(l + L_CARET) > 0 { poke(l + L_CARET, peek(l + L_CARET) - 1); }
+    if peek(l + L_TOP) > 0 && peek(l + L_TOP) >= n - 1 { poke(l + L_TOP, peek(l + L_TOP) - 1); }
+    update_bar(s, w, l);
+    redraw(s, w);
+    n - 1
+}
+
+// Geometry.
+
+fn item_height(w: u64, l: u64, i: u64) -> i64 {
+    if st(w) & LBS_OWNERDRAWVARIABLE != 0 && i < count(l) { let h = peek(item(l, i) + I_HEIGHT) as i64; if h > 0 { return h; } }
+    peek(l + L_ITEM_H) as i64
+}
+fn columns<S: Sys>(s: &S, w: u64, l: u64) -> bool { let _ = s; let _ = l; st(w) & LBS_MULTICOLUMN != 0 }
+fn column_width<S: Sys>(s: &S, w: u64, l: u64) -> i64 {
+    let c = peek(l + L_COLUMN) as i64;
+    if c > 0 { return c; }
+    let (_, _, average) = crate::gdi::font_height(s, controls::font(s, w));
+    15 * average
+}
+fn rows<S: Sys>(s: &S, w: u64, l: u64) -> u64 {
+    let h = window::client_rect(w).height();
+    let ih = peek(l + L_ITEM_H) as i64;
+    let n = if ih > 0 { h / ih } else { 1 };
+    if n < 1 { 1 } else { n as u64 }
+}
+/// How many items show from the top, whole.
+fn page<S: Sys>(s: &S, w: u64, l: u64) -> u64 {
+    if columns(s, w, l) {
+        let c = window::client_rect(w).width() / column_width(s, w, l);
+        return rows(s, w, l) * if c < 1 { 1 } else { c as u64 };
+    }
+    let h = window::client_rect(w).height();
+    let mut y = 0i64;
+    let mut i = peek(l + L_TOP);
+    let mut n = 0u64;
+    while i < count(l) { y += item_height(w, l, i); if y > h { break; } n += 1; i += 1; }
+    if n < 1 { 1 } else { n }
+}
+fn item_rect<S: Sys>(s: &S, w: u64, l: u64, i: u64) -> Rect {
+    let c = window::client_rect(w);
+    let top = peek(l + L_TOP);
+    if columns(s, w, l) {
+        let r = rows(s, w, l);
+        let cw = column_width(s, w, l);
+        let rel = i as i64 - top as i64;
+        let rr = r as i64;
+        let col = if rel >= 0 { rel / rr } else { -((-rel + rr - 1) / rr) };
+        let row = rel - col * rr;
+        let ih = peek(l + L_ITEM_H) as i64;
+        return Rect::new(col * cw, row * ih, col * cw + cw, row * ih + ih);
+    }
+    let mut y = 0i64;
+    if i >= top { let mut k = top; while k < i { y += item_height(w, l, k); k += 1; } }
+    else { let mut k = i; while k < top { y -= item_height(w, l, k); k += 1; } }
+    let x = -(peek(l + L_X) as i64);
+    let right = if peek(l + L_EXTENT) as i64 > c.width() { x + peek(l + L_EXTENT) as i64 } else { c.r };
+    Rect::new(x, y, right, y + item_height(w, l, i))
+}
+fn item_at<S: Sys>(s: &S, w: u64, l: u64, x: i64, y: i64) -> u64 {
+    let n = count(l);
+    if n == 0 { return NONE; }
+    if columns(s, w, l) {
+        let r = rows(s, w, l) as i64;
+        let cw = column_width(s, w, l);
+        let ih = peek(l + L_ITEM_H) as i64;
+        let col = if x < 0 { 0 } else { x / cw };
+        let row = if y < 0 { 0 } else { let v = y / ih; if v >= r { r - 1 } else { v } };
+        let i = peek(l + L_TOP) as i64 + col * r + row;
+        return if i as u64 >= n { n - 1 } else { i as u64 };
+    }
+    let mut i = peek(l + L_TOP);
+    let mut top = 0i64;
+    if y < 0 { return if i > 0 { i - 1 } else { 0 }; }
+    while i < n {
+        let h = item_height(w, l, i);
+        if y < top + h { return i; }
+        top += h;
+        i += 1;
+    }
+    n - 1
+}
+fn update_bar<S: Sys>(s: &S, w: u64, l: u64) {
+    if peek(l + L_FLAGS) & F_NOREDRAW != 0 { return; }
+    let mark = window::room_mark(s);
+    let si = window::room(s, 28);
+    let disable_no_scroll = if st(w) & 0x1000 != 0 { 8 } else { 0 };
+    if columns(s, w, l) {
+        if st(w) & WS_HSCROLL != 0 {
+            let r = rows(s, w, l);
+            let cols = (count(l) + r - 1) / r;
+            let shown = (window::client_rect(w).width() / column_width(s, w, l)) as u64;
+            poke32(si, 28); poke32(si + 4, 7 | disable_no_scroll); poke32(si + 8, 0); poke32(si + 12, if cols > 0 { cols - 1 } else { 0 });
+            poke32(si + 16, if shown < 1 { 1 } else { shown }); poke32(si + 20, peek(l + L_TOP) / r);
+            let _ = crate::scroll::SetScrollInfo(s, handle(w), 0, si, 1);
+        }
+    } else {
+        if st(w) & WS_VSCROLL != 0 {
+            poke32(si, 28); poke32(si + 4, 7 | disable_no_scroll); poke32(si + 8, 0); poke32(si + 12, if count(l) > 0 { count(l) - 1 } else { 0 });
+            poke32(si + 16, page(s, w, l)); poke32(si + 20, peek(l + L_TOP));
+            let _ = crate::scroll::SetScrollInfo(s, handle(w), 1, si, 1);
+        }
+        if st(w) & WS_HSCROLL != 0 {
+            poke32(si, 28); poke32(si + 4, 7 | disable_no_scroll); poke32(si + 8, 0); poke32(si + 12, peek(l + L_EXTENT));
+            poke32(si + 16, (window::client_rect(w).width() + 1) as u64); poke32(si + 20, peek(l + L_X));
+            let _ = crate::scroll::SetScrollInfo(s, handle(w), 0, si, 1);
+        }
+    }
+    window::room_back(s, mark);
+}
+fn set_top<S: Sys>(s: &S, w: u64, l: u64, top: i64) {
+    let n = count(l) as i64;
+    let most = if columns(s, w, l) { n - 1 } else { n - page(s, w, l) as i64 };
+    let mut t = if top > most { most } else { top };
+    if t < 0 { t = 0; }
+    if columns(s, w, l) { let r = rows(s, w, l) as i64; t = t / r * r; }
+    if t as u64 != peek(l + L_TOP) { poke(l + L_TOP, t as u64); update_bar(s, w, l); redraw(s, w); }
+}
+fn show_item<S: Sys>(s: &S, w: u64, l: u64, i: u64) {
+    if i >= count(l) { return; }
+    let top = peek(l + L_TOP);
+    if i < top { set_top(s, w, l, i as i64); return; }
+    let p = page(s, w, l);
+    if i >= top + p { set_top(s, w, l, i as i64 - p as i64 + 1); }
+}
+
+// Selection.
+
+fn notify<S: Sys>(s: &S, w: u64, l: u64, code: u64) -> Result<(), Fault> {
+    let combo = peek(l + L_COMBO);
+    if combo != 0 { return crate::combo::list_notify(s, combo, code); }
+    if st(w) & LBS_NOTIFY != 0 { controls::notify(s, w, code)?; }
+    Ok(())
+}
+fn select_one<S: Sys>(s: &S, w: u64, l: u64, i: u64) {
+    if peek(l + L_CUR) != i { poke(l + L_CUR, i); redraw(s, w); }
+    if i != NONE { poke(l + L_CARET, i); show_item(s, w, l, i); }
+}
+fn set_range<S: Sys>(s: &S, w: u64, l: u64, a: u64, b: u64, on: bool) {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    let mut i = a;
+    while i <= b && i < count(l) { poke(item(l, i) + I_SELECTED, if on { 1 } else { 0 }); i += 1; }
+    redraw(s, w);
+}
+fn selected(w: u64, l: u64, i: u64) -> bool {
+    if i >= count(l) { return false; }
+    if multiple(w) { peek(item(l, i) + I_SELECTED) != 0 } else { peek(l + L_CUR) == i }
+}
+/// A click or key on an item: how it changes the selection, as the style says.
+fn choose<S: Sys>(s: &S, w: u64, l: u64, i: u64, shift: bool, ctrl: bool, from_mouse: bool) -> Result<(), Fault> {
+    if i >= count(l) || st(w) & LBS_NOSEL != 0 { return Ok(()); }
+    let old_cur = peek(l + L_CUR);
+    if st(w) & LBS_EXTENDEDSEL != 0 {
+        if shift {
+            let anchor = peek(l + L_ANCHOR);
+            if !ctrl { set_range(s, w, l, 0, if count(l) > 0 { count(l) - 1 } else { 0 }, false); }
+            set_range(s, w, l, anchor, i, true);
+        } else if ctrl && from_mouse {
+            let it = item(l, i);
+            poke(it + I_SELECTED, if peek(it + I_SELECTED) != 0 { 0 } else { 1 });
+            poke(l + L_ANCHOR, i);
+        } else if !ctrl {
+            set_range(s, w, l, 0, if count(l) > 0 { count(l) - 1 } else { 0 }, false);
+            poke(item(l, i) + I_SELECTED, 1);
+            poke(l + L_ANCHOR, i);
+        }
+        poke(l + L_CARET, i);
+        show_item(s, w, l, i);
+        redraw(s, w);
+    } else if st(w) & LBS_MULTIPLESEL != 0 {
+        if from_mouse {
+            let it = item(l, i);
+            poke(it + I_SELECTED, if peek(it + I_SELECTED) != 0 { 0 } else { 1 });
+        }
+        poke(l + L_CARET, i);
+        show_item(s, w, l, i);
+        redraw(s, w);
+    } else {
+        select_one(s, w, l, i);
+        if old_cur == i { return Ok(()); }
+    }
+    notify(s, w, l, 1)
+}
+
+// Drawing.
+
+fn paint<S: Sys>(s: &S, w: u64, l: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    let enabled = st(w) & WS_DISABLED == 0;
+    let old_font = crate::gdi::SelectObject(s, dc, controls::font(s, w)).unwrap_or(0);
+    let brush = controls::color_brush(s, w, dc, 0x134);
+    if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, c, brush); }
+    let text_color = if enabled { crate::gdi::GetTextColor(s, dc).unwrap_or(0) } else { color(s, look::COLOR_GRAYTEXT) };
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let focused = peek(l + L_FLAGS) & F_FOCUS != 0 || peek(l + L_COMBO) != 0;
+    let n = count(l);
+    let mut i = peek(l + L_TOP);
+    while i < n {
+        let r = item_rect(s, w, l, i);
+        if r.t >= c.b && !columns(s, w, l) { break; }
+        if r.l >= c.r && columns(s, w, l) { break; }
+        let sel = selected(w, l, i);
+        let caret_here = focused && peek(l + L_CARET) == i && multiple(w) && peek(l + L_COMBO) == 0;
+        if owner_draw(w) {
+            // ODS_SELECTED 1, ODS_DISABLED 4, ODS_FOCUS 0x10.
+            let mut state = 0u64;
+            if sel { state |= 1; }
+            if !enabled { state |= 4; }
+            if focused && peek(l + L_CARET) == i { state |= 0x10; }
+            controls::draw_item(s, w, 2, i, 1, state, dc, r, peek(item(l, i) + I_DATA))?;
+        } else {
+            if sel {
+                let back = if focused && enabled { ACCENT } else { 0xDCDCDC };
+                look::fill(s, dc, r, back);
+                let _ = crate::gdi::SetTextColor(s, dc, if focused && enabled { 0xFFFFFF } else { text_color });
+            } else { let _ = crate::gdi::SetTextColor(s, dc, text_color); }
+            let tr = Rect::new(r.l + 3, r.t, r.r - 2, r.b);
+            let format = 0x20 | 0x4 | 0x800 | if st(w) & LBS_USETABSTOPS != 0 { 0x40 } else { 0 };
+            let _ = look::draw_text(s, dc, item_text(l, i), tr, format);
+            if caret_here { look::focus_rect(s, dc, r); }
+        }
+        i += 1;
+    }
+    // An empty list with the focus shows where the caret is.
+    if n == 0 && focused && multiple(w) { look::focus_rect(s, dc, Rect::new(0, 0, c.r, peek(l + L_ITEM_H) as i64)); }
+    let _ = crate::gdi::SelectObject(s, dc, old_font);
+    Ok(())
+}
+
+fn sign16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+fn key_down<S: Sys>(s: &S, k: u64) -> bool { match window::GetKeyState(s, k) { Ok(v) => v & 0x8000 != 0, Err(_) => false } }
+
+/// Keys: the arrows, Page Up and Down, Home and End move; space selects in a multiple-selection list.
+fn key<S: Sys>(s: &S, w: u64, l: u64, vk: u64) -> Result<(), Fault> {
+    let n = count(l);
+    if n == 0 { return Ok(()); }
+    let caret = if multiple(w) { peek(l + L_CARET) } else { let c = peek(l + L_CUR); if c == NONE { 0 } else { c } };
+    let p = page(s, w, l);
+    let r = rows(s, w, l);
+    let cols = columns(s, w, l);
+    let to = match vk {
+        0x26 => if caret > 0 { caret - 1 } else { 0 },
+        0x28 => if peek(l + L_CUR) == NONE && !multiple(w) { 0 } else if caret + 1 < n { caret + 1 } else { n - 1 },
+        0x25 => if cols { if caret >= r { caret - r } else { 0 } } else { set_top(s, w, l, 0); return Ok(()); },
+        0x27 => if cols { if caret + r < n { caret + r } else { n - 1 } } else { return Ok(()); },
+        0x21 => if caret >= p { caret - p + 1 } else { 0 },
+        0x22 => if caret + p < n { caret + p - 1 } else { n - 1 },
+        0x24 => 0,
+        0x23 => n - 1,
+        0x20 => {
+            if st(w) & LBS_MULTIPLESEL != 0 || (st(w) & LBS_EXTENDEDSEL != 0 && key_down(s, 0x11)) {
+                let it = item(l, caret);
+                poke(it + I_SELECTED, if peek(it + I_SELECTED) != 0 { 0 } else { 1 });
+                poke(l + L_ANCHOR, caret);
+                redraw(s, w);
+                notify(s, w, l, 1)?;
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    if st(w) & LBS_MULTIPLESEL != 0 { poke(l + L_CARET, to); show_item(s, w, l, to); redraw(s, w); return Ok(()); }
+    choose(s, w, l, to, key_down(s, 0x10), key_down(s, 0x11), false)
+}
+/// A character typed: the next item whose text starts with what was typed lately.
+fn type_ahead<S: Sys>(s: &S, w: u64, l: u64, c: u64) -> Result<(), Fault> {
+    if !has_strings(w) || c < 32 { return Ok(()); }
+    let now = s.ticks();
+    let mut n = peek(l + L_SEARCH_COUNT);
+    if now - peek(l + L_SEARCH_TIME) > 10_000_000 || n >= 63 { n = 0; }
+    poke(l + L_SEARCH_TIME, now);
+    poke16(peek(l + L_SEARCH) + 2 * n, c);
+    n += 1;
+    poke(l + L_SEARCH_COUNT, n);
+    let want = Wide { at: peek(l + L_SEARCH), count: n };
+    let total = count(l);
+    if total == 0 { return Ok(()); }
+    let cur = if peek(l + L_CUR) == NONE { 0 } else { peek(l + L_CUR) };
+    let start = if n == 1 { cur + 1 } else { cur };
+    let mut k = 0u64;
+    while k < total {
+        let i = (start + k) % total;
+        if prefix(want, item_text(l, i)) { return choose(s, w, l, i, false, false, false); }
+        k += 1;
+    }
+    Ok(())
+}
+fn prefix(want: Wide, t: Wide) -> bool {
+    if want.count > t.count { return false; }
+    let mut i = 0u64;
+    while i < want.count { if lower(want.get(i)) != lower(t.get(i)) { return false; } i += 1; }
+    true
+}
+/// LB_FINDSTRING and LB_FINDSTRINGEXACT: from after `start`, around.
+fn find_string<S: Sys>(s: &S, w: u64, l: u64, start: u64, lp: u64, exact: bool) -> Result<u64, Fault> {
+    let n = count(l);
+    if n == 0 { return Ok(LB_ERR); }
+    let from = if signed32(start) as i64 == -1 || start & 0xFFFFFFFF >= n { 0 } else { (start & 0xFFFFFFFF) + 1 };
+    let mut k = 0u64;
+    if has_strings(w) {
+        let want = if lp == 0 { Wide { at: 0, count: 0 } } else { s.wide(lp)? };
+        while k < n {
+            let i = (from + k) % n;
+            let t = item_text(l, i);
+            if if exact { compare_text(want, t) == 0 } else { prefix(want, t) } { return Ok(i); }
+            k += 1;
+        }
+    } else {
+        while k < n { let i = (from + k) % n; if peek(item(l, i) + I_DATA) == lp { return Ok(i); } k += 1; }
+    }
+    Ok(LB_ERR)
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, combo_list: bool) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    if message == 0x81 {
+        let l = make(s, w);
+        if combo_list { let p = s.r64(lp + 0)?; poke(l + L_COMBO, record(s, p)); }
+        return crate::defproc::def(s, h, message, wp, lp, false);
+    }
+    let l = state(w);
+    if l == 0 { return crate::defproc::def(s, h, message, wp, lp, false); }
+    match message {
+        0x01 => {
+            if st(w) & LBS_OWNERDRAWFIXED != 0 {
+                let ih = controls::measure_item(s, w, 2, 0, 0, window::client_rect(w).width(), peek(l + L_ITEM_H) as i64)?;
+                poke(l + L_ITEM_H, ih as u64);
+            }
+            update_bar(s, w, l);
+            Ok(0)
+        }
+        0x0F | 0x318 => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let dc = if message == 0x0F { crate::paint::BeginPaint(s, h, ps)? } else { wp };
+            paint(s, w, l, dc)?;
+            if message == 0x0F { let _ = crate::paint::EndPaint(s, h, ps)?; }
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        0x05 => { update_bar(s, w, l); redraw(s, w); Ok(0) }
+        0x30 => {
+            controls::set_font(s, w, wp, lp);
+            if !owner_draw(w) { poke(l + L_ITEM_H, (controls::line_height(s, w) + 2) as u64); }
+            update_bar(s, w, l);
+            Ok(0)
+        }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x07 => { poke(l + L_FLAGS, peek(l + L_FLAGS) | F_FOCUS); redraw(s, w); notify(s, w, l, 4)?; Ok(0) }
+        0x08 => { poke(l + L_FLAGS, peek(l + L_FLAGS) & !F_FOCUS); redraw(s, w); notify(s, w, l, 5)?; Ok(0) }
+        0x0A => { redraw(s, w); Ok(0) }
+        // WM_SETREDRAW.
+        0x0B => {
+            let f = peek(l + L_FLAGS);
+            if wp & 0xFFFFFFFF == 0 { poke(l + L_FLAGS, f | F_NOREDRAW); } else { poke(l + L_FLAGS, f & !F_NOREDRAW); update_bar(s, w, l); redraw(s, w); }
+            Ok(0)
+        }
+        // WM_GETDLGCODE: DLGC_WANTARROWS 1, DLGC_WANTCHARS 0x80.
+        0x87 => Ok(1 | 0x80),
+        0x201 | 0x203 => {
+            if peek(l + L_COMBO) == 0 && s.p(crate::state::FOCUS) != w { let _ = window::SetFocus(s, h)?; }
+            let (x, y) = (sign16(lp), sign16(lp >> 16));
+            if peek(l + L_COMBO) != 0 && !window::client_rect(w).has(x, y) { crate::combo::list_close(s, peek(l + L_COMBO), false)?; return Ok(0); }
+            let i = item_at(s, w, l, x, y);
+            if i != NONE { choose(s, w, l, i, wp & 4 != 0, wp & 8 != 0, true)?; }
+            if message == 0x203 && i != NONE { notify(s, w, l, 2)?; return Ok(0); }
+            poke(l + L_FLAGS, peek(l + L_FLAGS) | F_TRACKING);
+            if peek(l + L_COMBO) == 0 { let _ = window::SetCapture(s, h)?; }
+            Ok(0)
+        }
+        0x200 => {
+            let (x, y) = (sign16(lp), sign16(lp >> 16));
+            let combo = peek(l + L_COMBO) != 0;
+            if peek(l + L_FLAGS) & F_TRACKING != 0 || (combo && window::client_rect(w).has(x, y)) {
+                if peek(l + L_FLAGS) & F_TRACKING != 0 && !combo {
+                    // Dragging past the edges scrolls.
+                    let c = window::client_rect(w);
+                    if y < 0 { set_top(s, w, l, peek(l + L_TOP) as i64 - 1); }
+                    if y >= c.b { set_top(s, w, l, peek(l + L_TOP) as i64 + 1); }
+                }
+                let i = item_at(s, w, l, x, y);
+                if i != NONE && !(st(w) & LBS_MULTIPLESEL != 0) {
+                    if multiple(w) { if peek(l + L_FLAGS) & F_TRACKING != 0 { choose(s, w, l, i, true, wp & 8 != 0, true)?; } }
+                    else if combo { select_one(s, w, l, i); }
+                    else { choose(s, w, l, i, false, false, true)?; }
+                }
+            }
+            Ok(0)
+        }
+        0x202 => {
+            let tracking = peek(l + L_FLAGS) & F_TRACKING != 0;
+            poke(l + L_FLAGS, peek(l + L_FLAGS) & !F_TRACKING);
+            if peek(l + L_COMBO) != 0 {
+                let (x, y) = (sign16(lp), sign16(lp >> 16));
+                if window::client_rect(w).has(x, y) { crate::combo::list_close(s, peek(l + L_COMBO), true)?; }
+                return Ok(0);
+            }
+            if tracking && s.p(crate::state::CAPTURE) == w { let _ = window::ReleaseCapture(s)?; }
+            Ok(0)
+        }
+        0x100 => {
+            if st(w) & LBS_WANTKEYBOARDINPUT != 0 {
+                let p = controls::parent(s, w);
+                let caret = peek(l + L_CARET);
+                let r = window::send(s, p, 0x2E, (wp & 0xFFFF) | ((caret & 0xFFFF) << 16), h)?;
+                let r = signed32(r) as i64;
+                if r == -2 { return Ok(0); }
+                if r >= 0 { choose(s, w, l, r as u64, false, false, false)?; return Ok(0); }
+            }
+            key(s, w, l, wp & 0xFFFF)?;
+            Ok(0)
+        }
+        0x102 => {
+            if st(w) & LBS_WANTKEYBOARDINPUT != 0 && !has_strings(w) {
+                let p = controls::parent(s, w);
+                let r = signed32(window::send(s, p, 0x2F, (wp & 0xFFFF) | ((peek(l + L_CARET) & 0xFFFF) << 16), h)?) as i64;
+                if r >= 0 { choose(s, w, l, r as u64, false, false, false)?; }
+                return Ok(0);
+            }
+            type_ahead(s, w, l, wp & 0xFFFF)?;
+            Ok(0)
+        }
+        0x20A => {
+            let delta = sign16(wp >> 16);
+            set_top(s, w, l, peek(l + L_TOP) as i64 - delta / 120 * 3);
+            Ok(0)
+        }
+        0x115 | 0x114 => {
+            let horizontal = message == 0x114;
+            if horizontal && !columns(s, w, l) {
+                let width = window::client_rect(w).width();
+                let x = peek(l + L_X) as i64;
+                let v = match wp & 0xFFFF { 0 => x - 10, 1 => x + 10, 2 => x - width, 3 => x + width, 4 | 5 => ((wp >> 16) & 0xFFFF) as i64, 6 => 0, 7 => peek(l + L_EXTENT) as i64, _ => x };
+                let most = peek(l + L_EXTENT) as i64 - width;
+                let v = if v > most { most } else { v };
+                let v = if v < 0 { 0 } else { v };
+                poke(l + L_X, v as u64);
+                update_bar(s, w, l);
+                redraw(s, w);
+                return Ok(0);
+            }
+            let step = if columns(s, w, l) { rows(s, w, l) as i64 } else { 1 };
+            let p = page(s, w, l) as i64;
+            let top = peek(l + L_TOP) as i64;
+            let to = match wp & 0xFFFF { 0 => top - step, 1 => top + step, 2 => top - p, 3 => top + p, 4 | 5 => ((wp >> 16) & 0xFFFF) as i64 * step, 6 => 0, 7 => count(l) as i64, _ => top };
+            set_top(s, w, l, to);
+            Ok(0)
+        }
+        // LB_ADDSTRING, LB_INSERTSTRING.
+        0x180 => add(s, w, l, NONE, lp, true),
+        0x181 => add(s, w, l, if signed32(wp) as i64 == -1 { NONE } else { wp & 0xFFFFFFFF }, lp, false),
+        0x182 => Ok(remove(s, w, l, wp & 0xFFFFFFFF)),
+        // LB_SELITEMRANGEEX: the first and last; last before first deselects.
+        0x183 => {
+            if !multiple(w) { return Ok(LB_ERR); }
+            let (a, b) = (wp & 0xFFFFFFFF, lp & 0xFFFFFFFF);
+            if a <= b { set_range(s, w, l, a, b, true); } else { set_range(s, w, l, b, a, false); }
+            Ok(0)
+        }
+        0x184 => { clear(s, w, l, true); update_bar(s, w, l); redraw(s, w); Ok(0) }
+        // LB_SETSEL: wp on or off, lp the item or -1 for all.
+        0x185 => {
+            if !multiple(w) { return Ok(LB_ERR); }
+            let on = wp & 0xFFFFFFFF != 0;
+            if signed32(lp) as i64 == -1 { if count(l) > 0 { set_range(s, w, l, 0, count(l) - 1, on); } return Ok(0); }
+            let i = lp & 0xFFFFFFFF;
+            if i >= count(l) { return Ok(LB_ERR); }
+            poke(item(l, i) + I_SELECTED, if on { 1 } else { 0 });
+            if on { poke(l + L_CARET, i); show_item(s, w, l, i); }
+            redraw(s, w);
+            Ok(0)
+        }
+        // LB_SETCURSEL.
+        0x186 => {
+            if multiple(w) { return Ok(LB_ERR); }
+            let i = if signed32(wp) as i64 == -1 { NONE } else { wp & 0xFFFFFFFF };
+            if i != NONE && i >= count(l) { select_one(s, w, l, NONE); return Ok(LB_ERR); }
+            select_one(s, w, l, i);
+            Ok(if i == NONE { LB_ERR } else { i })
+        }
+        0x187 => { let i = wp & 0xFFFFFFFF; if i >= count(l) { return Ok(LB_ERR); } Ok(if selected(w, l, i) { 1 } else { 0 }) }
+        // LB_GETCURSEL: a multiple-selection list gives its caret.
+        0x188 => {
+            if multiple(w) { return Ok(if count(l) == 0 { LB_ERR } else { peek(l + L_CARET) }); }
+            let c = peek(l + L_CUR);
+            Ok(if c == NONE { LB_ERR } else { c })
+        }
+        // LB_GETTEXT, LB_GETTEXTLEN.
+        0x189 => {
+            let i = wp & 0xFFFFFFFF;
+            if i >= count(l) { return Ok(LB_ERR); }
+            if !has_strings(w) { s.w64(lp, peek(item(l, i) + I_DATA))?; return Ok(8); }
+            let t = item_text(l, i);
+            s.give(lp, t.at, 2 * t.count)?;
+            s.w16(lp + 2 * t.count, 0)?;
+            Ok(t.count)
+        }
+        0x18A => { let i = wp & 0xFFFFFFFF; if i >= count(l) { return Ok(LB_ERR); } Ok(if has_strings(w) { peek(item(l, i) + I_COUNT) } else { 8 }) }
+        0x18B => Ok(count(l)),
+        // LB_SELECTSTRING.
+        0x18C => {
+            let i = find_string(s, w, l, wp, lp, false)?;
+            if i == LB_ERR || multiple(w) { return Ok(LB_ERR); }
+            select_one(s, w, l, i);
+            Ok(i)
+        }
+        0x18D => crate::listbox::dir(s, w, l, wp, lp),
+        0x18E => Ok(peek(l + L_TOP)),
+        0x18F => find_string(s, w, l, wp, lp, false),
+        0x1A2 => find_string(s, w, l, wp, lp, true),
+        0x190 => {
+            if !multiple(w) { return Ok(LB_ERR); }
+            let mut n = 0u64;
+            let mut i = 0u64;
+            while i < count(l) { if peek(item(l, i) + I_SELECTED) != 0 { n += 1; } i += 1; }
+            Ok(n)
+        }
+        0x191 => {
+            if !multiple(w) { return Ok(LB_ERR); }
+            let room = wp & 0xFFFFFFFF;
+            let mut n = 0u64;
+            let mut i = 0u64;
+            while i < count(l) && n < room { if peek(item(l, i) + I_SELECTED) != 0 { s.w32(lp + 4 * n, i)?; n += 1; } i += 1; }
+            Ok(n)
+        }
+        0x192 => { poke(l + L_TABS, if wp & 0xFFFFFFFF > 0 && lp != 0 { s.r32(lp)? } else { 0 }); redraw(s, w); Ok(1) }
+        0x193 => Ok(peek(l + L_EXTENT)),
+        0x194 => { poke(l + L_EXTENT, wp & 0xFFFF); update_bar(s, w, l); redraw(s, w); Ok(0) }
+        0x195 => { poke(l + L_COLUMN, wp & 0xFFFF); update_bar(s, w, l); redraw(s, w); Ok(0) }
+        0x197 => { let i = wp & 0xFFFFFFFF; if i >= count(l) && count(l) > 0 { return Ok(LB_ERR); } set_top(s, w, l, i as i64); Ok(0) }
+        0x198 => { let i = wp & 0xFFFFFFFF; if i >= count(l) && !(i == 0 && count(l) == 0) { return Ok(LB_ERR); } window::write_rect(s, lp, item_rect(s, w, l, i))?; Ok(1) }
+        0x199 => { let i = wp & 0xFFFFFFFF; if i >= count(l) { return Ok(LB_ERR); } Ok(peek(item(l, i) + I_DATA)) }
+        0x19A => { let i = wp & 0xFFFFFFFF; if i >= count(l) { return Ok(LB_ERR); } poke(item(l, i) + I_DATA, lp); Ok(1) }
+        0x19B => {
+            if !multiple(w) { return Ok(LB_ERR); }
+            set_range(s, w, l, lp & 0xFFFF, (lp >> 16) & 0xFFFF, wp & 0xFFFFFFFF != 0);
+            Ok(0)
+        }
+        0x19C => { poke(l + L_ANCHOR, wp & 0xFFFFFFFF); Ok(0) }
+        0x19D => Ok(peek(l + L_ANCHOR)),
+        0x19E => { let i = wp & 0xFFFFFFFF; if i >= count(l) { return Ok(LB_ERR); } poke(l + L_CARET, i); show_item(s, w, l, i); redraw(s, w); Ok(0) }
+        0x19F => Ok(if multiple(w) { peek(l + L_CARET) } else { let c = peek(l + L_CUR); if c == NONE { 0 } else { c } }),
+        0x1A0 => {
+            let hgt = lp & 0xFFFF;
+            if hgt == 0 || hgt > 255 { return Ok(LB_ERR); }
+            if st(w) & LBS_OWNERDRAWVARIABLE != 0 { let i = wp & 0xFFFFFFFF; if i < count(l) { poke(item(l, i) + I_HEIGHT, hgt); } }
+            else { poke(l + L_ITEM_H, hgt); }
+            update_bar(s, w, l);
+            redraw(s, w);
+            Ok(0)
+        }
+        0x1A1 => Ok(item_height(w, l, wp & 0xFFFFFFFF) as u64),
+        0x1A5 | 0x1A6 => Ok(0x0409),
+        // LB_SETCOUNT: LBS_NODATA's count.
+        0x1A7 => {
+            if st(w) & LBS_NODATA == 0 { return Ok(LB_ERR); }
+            let n = wp & 0xFFFFFFFF;
+            grow(l, n);
+            let mut i = count(l);
+            while i < n { crate::own::fill(item(l, i), 0, I_SIZE); i += 1; }
+            poke(l + L_COUNT, n);
+            update_bar(s, w, l);
+            redraw(s, w);
+            Ok(0)
+        }
+        0x1A8 => { grow(l, count(l) + (wp & 0xFFFFFFFF)); Ok(peek(l + L_ROOM)) }
+        // LB_ITEMFROMPOINT: the item low, 1 high when the point is outside the client area.
+        0x1A9 => {
+            let (x, y) = (sign16(lp), sign16(lp >> 16));
+            let i = item_at(s, w, l, x, y);
+            if i == NONE { return Ok(0x10000 | 0xFFFF); }
+            let outside = if window::client_rect(w).has(x, y) { 0 } else { 1 };
+            Ok((i & 0xFFFF) | (outside << 16))
+        }
+        0x1B2 => Ok(rows(s, w, l)),
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}
+/// LB_DIR: the files of a pattern, with DDL_DIRECTORY 0x10 and DDL_DRIVES 0x4000 adding folders and drives.
+/// Partial: files and folders only, without attributes' filtering beyond them.
+pub fn dir<S: Sys>(s: &S, w: u64, l: u64, flags: u64, pattern: u64) -> Answer {
+    let mark = window::room_mark(s);
+    let data = window::room(s, 600);
+    let h = crate::k_files::FindFirstFileW(s, pattern, data)?;
+    let mut last = LB_ERR;
+    if h != 0xFFFFFFFFFFFFFFFF {
+        loop {
+            let attributes = peek32(data);
+            let name = data + 44;
+            let is_dir = attributes & 0x10 != 0;
+            if !is_dir || flags & 0x10 != 0 {
+                let t = s.wide(name)?;
+                if is_dir {
+                    let b = crate::own::scratch(s, 2 * t.count + 6);
+                    poke16(b, 91);
+                    copy(b + 2, t.at, 2 * t.count);
+                    poke16(b + 2 + 2 * t.count, 93);
+                    poke16(b + 4 + 2 * t.count, 0);
+                    last = add(s, w, l, NONE, b, true)?;
+                } else { last = add(s, w, l, NONE, name, true)?; }
+            }
+            if crate::k_files::FindNextFileW(s, h, data)? == 0 { break; }
+        }
+        let _ = crate::k_files::FindClose(s, h)?;
+    }
+    window::room_back(s, mark);
+    Ok(last)
+}

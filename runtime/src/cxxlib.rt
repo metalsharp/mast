@@ -1,0 +1,395 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C++ classes that the Visual C++ runtimes export, and run-time type information.
+//!
+//! msvcrt.dll, msvcr80.dll to msvcr120.dll and vcruntime140.dll have type_info, whose vftable each class's
+//! type descriptor points to, and dynamic_cast and typeid, which the compiler calls as __RTDynamicCast and
+//! __RTtypeid. The old runtimes also have std::exception, bad_cast, bad_typeid and __non_rtti_object, which
+//! their C++ libraries (msvcp80.dll to msvcp120.dll) import, and operator new and delete.
+//!
+//! Each of these DLLs has a block, MastCxxTypes, that is filled when it starts: for each class a type
+//! descriptor, a complete object locator with its hierarchy, and what a throw of it needs. The vftables are
+//! data exports with a slot before them for the locator, as the compiler's own have. Their formats are those
+//! that LLVM's Microsoft C++ ABI writes for x64, with offsets from the image's base.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::crt;
+
+const TYPE_INFO: u64 = 0;
+const EXCEPTION: u64 = 1;
+const BAD_CAST: u64 = 2;
+const BAD_TYPEID: u64 = 3;
+const NON_RTTI: u64 = 4;
+const BAD_ALLOC: u64 = 5;
+const CLASSES: u64 = 6;
+/// Each class's part of the block.
+const PART: u64 = 0x100;
+const P_TYPE: u64 = 0x00;
+const P_LOCATOR: u64 = 0x40;
+const P_HIERARCHY: u64 = 0x58;
+const P_BASE: u64 = 0x68;
+const P_BASES: u64 = 0x88;
+const P_CATCHABLE: u64 = 0xA0;
+const P_CATCHABLES: u64 = 0xC8;
+const P_THROW: u64 = 0xD8;
+
+const NAMES: [&[u8]; 6] = [b".?AVtype_info@@", b".?AVexception@std@@", b".?AVbad_cast@std@@", b".?AVbad_typeid@std@@", b".?AV__non_rtti_object@std@@", b".?AVbad_alloc@std@@"];
+const TABLES: [&[u8]; 6] = [b"??_7type_info@@6B@", b"??_7exception@std@@6B@", b"??_7bad_cast@std@@6B@", b"??_7bad_typeid@std@@6B@", b"??_7__non_rtti_object@std@@6B@", b"??_7bad_alloc@std@@6B@"];
+const DELETERS: [&[u8]; 6] = [b"??_Gtype_info@@UEAAPEAXI@Z", b"??_Gexception@std@@UEAAPEAXI@Z", b"??_Gbad_cast@std@@UEAAPEAXI@Z", b"??_Gbad_typeid@std@@UEAAPEAXI@Z", b"??_G__non_rtti_object@std@@UEAAPEAXI@Z", b"??_Gbad_alloc@std@@UEAAPEAXI@Z"];
+const COPIES: [&[u8]; 6] = [b"", b"??0exception@std@@QEAA@AEBV01@@Z", b"??0bad_cast@std@@QEAA@AEBV01@@Z", b"??0bad_typeid@std@@QEAA@AEBV01@@Z", b"??0__non_rtti_object@std@@QEAA@AEBV01@@Z", b"??0bad_alloc@std@@QEAA@AEBV01@@Z"];
+/// Each class's direct base: none for 9.
+const PARENTS: [u64; 6] = [9, 9, EXCEPTION, EXCEPTION, BAD_TYPEID, EXCEPTION];
+/// The size of an exception: its vftable, the text and whether the object owns it.
+const SIZE: u64 = 24;
+
+/// The DLLs that have the block, the newest first.
+const RUNTIMES: [&[u8]; 7] = [b"vcruntime140.dll", b"msvcr120.dll", b"msvcr110.dll", b"msvcr100.dll", b"msvcr90.dll", b"msvcr80.dll", b"msvcrt.dll"];
+
+fn depth(k: u64) -> u64 { let mut n = 0u64; let mut c = k; while PARENTS[c as usize] != 9 { c = PARENTS[c as usize]; n += 1; } n }
+fn rva(at: u64, base: u64) -> u64 { (at - base) & 0xFFFFFFFF }
+
+/// Fills a runtime's block and vftables as it starts; any other module has no block and is left as it is.
+pub fn prepare<S: Sys>(s: &S, m: u64) {
+    let block = crate::module::own(s, m, b"MastCxxTypes");
+    if block == 0 { return; }
+    let base = peek(m + crate::module::BASE);
+    let drop = crate::module::own(s, m, b"MastCxxDropThrown");
+    let what = crate::module::own(s, m, b"?what@exception@std@@UEBAPEBDXZ");
+    let mut k = 0u64;
+    while k < CLASSES {
+        let r = block + PART * k;
+        let name = NAMES[k as usize];
+        poke(r + P_TYPE, crate::module::own(s, m, TABLES[TYPE_INFO as usize]));
+        poke(r + P_TYPE + 8, 0);
+        let mut i = 0usize;
+        while i < name.len() { poke8(r + P_TYPE + 16 + i as u64, name[i] as u64); i += 1; }
+        poke8(r + P_TYPE + 16 + name.len() as u64, 0);
+        // The complete object locator: x64's, its own place given, its vftable at the object's start.
+        let l = r + P_LOCATOR;
+        poke32(l, 1); poke32(l + 4, 0); poke32(l + 8, 0);
+        poke32(l + 12, rva(r + P_TYPE, base)); poke32(l + 16, rva(r + P_HIERARCHY, base)); poke32(l + 20, rva(l, base));
+        // Single inheritance: the class, then its bases, each with its own hierarchy.
+        let n = depth(k) + 1;
+        poke32(r + P_HIERARCHY, 0); poke32(r + P_HIERARCHY + 4, 0); poke32(r + P_HIERARCHY + 8, n); poke32(r + P_HIERARCHY + 12, rva(r + P_BASES, base));
+        let b = r + P_BASE;
+        poke32(b, rva(r + P_TYPE, base)); poke32(b + 4, n - 1);
+        poke32(b + 8, 0); poke32(b + 12, 0xFFFFFFFF); poke32(b + 16, 0);
+        poke32(b + 20, 0x40); poke32(b + 24, rva(r + P_HIERARCHY, base));
+        let mut c = k;
+        let mut j = 0u64;
+        loop {
+            poke32(r + P_BASES + 4 * j, rva(block + PART * c + P_BASE, base));
+            poke32(r + P_CATCHABLES + 4 + 4 * j, rva(block + PART * c + P_CATCHABLE, base));
+            j += 1;
+            if PARENTS[c as usize] == 9 { break; }
+            c = PARENTS[c as usize];
+        }
+        poke32(r + P_BASES + 4 * j, 0);
+        poke32(r + P_CATCHABLES, n);
+        // What a throw of it needs: each class it can be caught as, copied by its copy constructor.
+        let t = r + P_CATCHABLE;
+        poke32(t, 0); poke32(t + 4, rva(r + P_TYPE, base));
+        poke32(t + 8, 0); poke32(t + 12, 0xFFFFFFFF); poke32(t + 16, 0);
+        poke32(t + 20, if k == TYPE_INFO { 0 } else { SIZE });
+        let copy = if k == TYPE_INFO { 0 } else { crate::module::own(s, m, COPIES[k as usize]) };
+        poke32(t + 24, if copy == 0 { 0 } else { rva(copy, base) });
+        let w = r + P_THROW;
+        poke32(w, 0); poke32(w + 4, if drop == 0 { 0 } else { rva(drop, base) }); poke32(w + 8, 0); poke32(w + 12, rva(r + P_CATCHABLES, base));
+        // The vftable: the deleting destructor, then what().
+        let v = crate::module::own(s, m, TABLES[k as usize]);
+        if v != 0 {
+            poke(v - 8, l);
+            poke(v, crate::module::own(s, m, DELETERS[k as usize]));
+            if k != TYPE_INFO { poke(v + 8, what); }
+        }
+        k += 1;
+    }
+}
+
+/// The runtime whose classes Mast's own objects have: the first that the process has.
+fn runtime<S: Sys>(s: &S) -> u64 {
+    let mut i = 0usize;
+    while i < RUNTIMES.len() {
+        match crate::module::loaded(s, crate::own::ascii(s, RUNTIMES[i])) {
+            Some(m) => { if crate::module::own(s, m, b"MastCxxTypes") != 0 { return m; } }
+            None => {}
+        }
+        i += 1;
+    }
+    0
+}
+fn table<S: Sys>(s: &S, k: u64) -> u64 { let m = runtime(s); if m == 0 { 0 } else { crate::module::own(s, m, TABLES[k as usize]) } }
+
+/// Throws a new exception of class k with this text, as `throw k(text)` would.
+fn throw<S: Sys>(s: &S, k: u64, text: &[u8]) -> Answer {
+    let m = runtime(s);
+    if m == 0 { return crt::terminate(s); }
+    let object = crt::malloc(s, SIZE)?;
+    let words = crt::malloc(s, text.len() as u64 + 1)?;
+    if object == 0 || words == 0 { return crt::terminate(s); }
+    let mut i = 0usize;
+    while i < text.len() { s.w8(words + i as u64, text[i] as u64)?; i += 1; }
+    s.w8(words + text.len() as u64, 0)?;
+    s.w64(object, crate::module::own(s, m, TABLES[k as usize]))?;
+    s.w64(object + 8, words)?;
+    s.w64(object + 16, 1)?;
+    let info = crate::module::own(s, m, b"MastCxxTypes") + PART * k + P_THROW;
+    crate::vcrt::_CxxThrowException(s, object, info)
+}
+/// What a throw of Mast's own ends with: the object, which it allocated.
+pub fn MastCxxDropThrown<S: Sys>(s: &S, object: u64) -> Answer {
+    if object == 0 { return Ok(0); }
+    let _ = end(s, object)?;
+    crt::free(s, object)
+}
+
+// std::exception: { vftable, const char *what, int owns }.
+fn begin<S: Sys>(s: &S, this: u64, k: u64) -> Result<(), Fault> { s.w64(this, table(s, k))?; s.w64(this + 8, 0)?; s.w64(this + 16, 0) }
+/// Gives the object text: its own copy, or that text itself.
+fn say<S: Sys>(s: &S, this: u64, text: u64, copied: bool) -> Result<(), Fault> {
+    if text != 0 && copied {
+        let copy = crate::crt_text::_strdup(s, text)?;
+        s.w64(this + 8, copy)?;
+        s.w64(this + 16, if copy != 0 { 1 } else { 0 })?;
+    } else {
+        s.w64(this + 8, text)?;
+        s.w64(this + 16, 0)?;
+    }
+    Ok(())
+}
+fn end<S: Sys>(s: &S, this: u64) -> Answer {
+    if s.r8(this + 16)? != 0 { let text = s.r64(this + 8)?; crt::free(s, text)?; }
+    s.w64(this + 8, 0)?;
+    s.w64(this + 16, 0)?;
+    Ok(0)
+}
+fn copy_of<S: Sys>(s: &S, this: u64, other: u64, k: u64) -> Answer {
+    s.w64(this, table(s, k))?;
+    let owns = s.r8(other + 16)? != 0;
+    say(s, this, s.r64(other + 8)?, owns)?;
+    Ok(this)
+}
+fn assign<S: Sys>(s: &S, this: u64, other: u64) -> Answer {
+    if this == other { return Ok(this); }
+    let _ = end(s, this)?;
+    let owns = s.r8(other + 16)? != 0;
+    say(s, this, s.r64(other + 8)?, owns)?;
+    Ok(this)
+}
+/// The deleting destructors' work: one object, or with bit 2 an array, its count before it; bit 1 frees it.
+fn delete<S: Sys>(s: &S, this: u64, flags: u64, size: u64, ends: bool) -> Answer {
+    if flags & 2 != 0 {
+        let count = s.r64(this - 8)?;
+        let mut i = count;
+        while i > 0 { i -= 1; if ends { let _ = end(s, this + size * i)?; } }
+        if flags & 1 != 0 { crt::free(s, this - 8)?; }
+        return Ok(this - 8);
+    }
+    if ends { let _ = end(s, this)?; }
+    if flags & 1 != 0 { crt::free(s, this)?; }
+    Ok(this)
+}
+fn made<S: Sys>(s: &S, this: u64, k: u64, text: u64, copied: bool) -> Answer { begin(s, this, k)?; say(s, this, text, copied)?; Ok(this) }
+/// A constructor's default text, which it keeps as it is.
+fn made_default<S: Sys>(s: &S, this: u64, k: u64, text: &[u8]) -> Answer {
+    begin(s, this, k)?;
+    let words = crt::malloc(s, text.len() as u64 + 1)?;
+    if words == 0 { return Ok(this); }
+    let mut i = 0usize;
+    while i < text.len() { s.w8(words + i as u64, text[i] as u64)?; i += 1; }
+    s.w8(words + text.len() as u64, 0)?;
+    s.w64(this + 8, words)?;
+    s.w64(this + 16, 1)?;
+    Ok(this)
+}
+
+pub fn exception_new<S: Sys>(s: &S, this: u64) -> Answer { begin(s, this, EXCEPTION)?; Ok(this) }
+pub fn exception_from<S: Sys>(s: &S, this: u64, text: u64) -> Answer { let t = s.r64(text)?; made(s, this, EXCEPTION, t, true) }
+pub fn exception_kept<S: Sys>(s: &S, this: u64, text: u64, _kept: u64) -> Answer { let t = s.r64(text)?; made(s, this, EXCEPTION, t, false) }
+pub fn exception_copy<S: Sys>(s: &S, this: u64, other: u64) -> Answer { copy_of(s, this, other, EXCEPTION) }
+pub fn exception_end<S: Sys>(s: &S, this: u64) -> Answer { end(s, this) }
+pub fn exception_assign<S: Sys>(s: &S, this: u64, other: u64) -> Answer { assign(s, this, other) }
+pub fn exception_delete<S: Sys>(s: &S, this: u64, flags: u64) -> Answer { delete(s, this, flags, SIZE, true) }
+pub fn exception_what<S: Sys>(s: &S, this: u64) -> Answer {
+    let text = s.r64(this + 8)?;
+    if text != 0 { return Ok(text); }
+    // The text of one without any: a string of the runtime's own, which no one frees.
+    let m = runtime(s);
+    let block = if m == 0 { 0 } else { crate::module::own(s, m, b"MastCxxTypes") };
+    if block == 0 { return Ok(0); }
+    let at = block + PART * CLASSES;
+    if s.r8(at)? == 0 {
+        let words: &[u8] = b"Unknown exception";
+        let mut i = 0usize;
+        while i < words.len() { s.w8(at + i as u64, words[i] as u64)?; i += 1; }
+        s.w8(at + words.len() as u64, 0)?;
+    }
+    Ok(at)
+}
+
+pub fn bad_cast_from<S: Sys>(s: &S, this: u64, text: u64) -> Answer { made(s, this, BAD_CAST, text, true) }
+pub fn bad_cast_from_ref<S: Sys>(s: &S, this: u64, text: u64) -> Answer { let t = s.r64(text)?; made(s, this, BAD_CAST, t, false) }
+pub fn bad_cast_new<S: Sys>(s: &S, this: u64) -> Answer { made_default(s, this, BAD_CAST, b"bad cast") }
+pub fn bad_cast_copy<S: Sys>(s: &S, this: u64, other: u64) -> Answer { copy_of(s, this, other, BAD_CAST) }
+pub fn bad_cast_delete<S: Sys>(s: &S, this: u64, flags: u64) -> Answer { delete(s, this, flags, SIZE, true) }
+pub fn bad_typeid_from<S: Sys>(s: &S, this: u64, text: u64) -> Answer { made(s, this, BAD_TYPEID, text, true) }
+pub fn bad_typeid_new<S: Sys>(s: &S, this: u64) -> Answer { made_default(s, this, BAD_TYPEID, b"bad typeid") }
+pub fn bad_typeid_copy<S: Sys>(s: &S, this: u64, other: u64) -> Answer { copy_of(s, this, other, BAD_TYPEID) }
+pub fn bad_typeid_delete<S: Sys>(s: &S, this: u64, flags: u64) -> Answer { delete(s, this, flags, SIZE, true) }
+pub fn non_rtti_from<S: Sys>(s: &S, this: u64, text: u64) -> Answer { made(s, this, NON_RTTI, text, true) }
+pub fn non_rtti_copy<S: Sys>(s: &S, this: u64, other: u64) -> Answer { copy_of(s, this, other, NON_RTTI) }
+pub fn non_rtti_delete<S: Sys>(s: &S, this: u64, flags: u64) -> Answer { delete(s, this, flags, SIZE, true) }
+pub fn bad_alloc_new<S: Sys>(s: &S, this: u64) -> Answer { made_default(s, this, BAD_ALLOC, b"bad allocation") }
+pub fn bad_alloc_from<S: Sys>(s: &S, this: u64, text: u64) -> Answer { made(s, this, BAD_ALLOC, text, false) }
+pub fn bad_alloc_copy<S: Sys>(s: &S, this: u64, other: u64) -> Answer { copy_of(s, this, other, BAD_ALLOC) }
+pub fn bad_alloc_delete<S: Sys>(s: &S, this: u64, flags: u64) -> Answer { delete(s, this, flags, SIZE, true) }
+
+// type_info: { vftable, the name made from it, the compiler's name }.
+pub fn type_info_delete<S: Sys>(s: &S, this: u64, flags: u64) -> Answer { delete(s, this, flags, 0, false) }
+pub fn type_info_name<S: Sys>(s: &S, this: u64) -> Answer { crate::vcrt::__std_type_info_name(s, this + 8, 0) }
+pub fn type_info_name_in<S: Sys>(s: &S, this: u64, _list: u64) -> Answer { crate::vcrt::__std_type_info_name(s, this + 8, 0) }
+pub fn type_info_raw_name<S: Sys>(s: &S, this: u64) -> Answer { Ok(this + 16) }
+pub fn type_info_equal<S: Sys>(s: &S, this: u64, other: u64) -> Answer { Ok(if same(s, this, other)? { 1 } else { 0 }) }
+pub fn type_info_unequal<S: Sys>(s: &S, this: u64, other: u64) -> Answer { Ok(if same(s, this, other)? { 0 } else { 1 }) }
+pub fn type_info_before<S: Sys>(s: &S, this: u64, other: u64) -> Answer {
+    let r = crate::vcrt::__std_type_info_compare(s, this + 8, other + 8)?;
+    Ok(if (signed32(r & 0xFFFFFFFF) as i64) < 0 { 1 } else { 0 })
+}
+/// Frees the name that name() made.
+pub fn type_info_forget<S: Sys>(s: &S, this: u64) -> Answer {
+    let made = s.r64(this + 8)?;
+    if made != 0 { s.w64(this + 8, 0)?; crt::free(s, made)?; }
+    Ok(0)
+}
+pub fn type_info_forget_static<S: Sys>(s: &S, this: u64) -> Answer { type_info_forget(s, this) }
+fn same<S: Sys>(s: &S, a: u64, b: u64) -> Result<bool, Fault> {
+    if a == b { return Ok(true); }
+    Ok(crate::crt_text::strcmp(s, a + 17, b + 17)? & 0xFFFFFFFF == 0)
+}
+
+// Operators new and delete.
+pub fn operator_new<S: Sys>(s: &S, size: u64) -> Answer {
+    let n = if size == 0 { 1 } else { size };
+    loop {
+        let p = crt::malloc(s, n)?;
+        if p != 0 { return Ok(p); }
+        if crt::_callnewh(s, n)? == 0 { return throw(s, BAD_ALLOC, b"bad allocation"); }
+    }
+}
+pub fn operator_new_debug<S: Sys>(s: &S, size: u64, _kind: u64, _file: u64, _line: u64) -> Answer { operator_new(s, size) }
+pub fn operator_delete<S: Sys>(s: &S, p: u64) -> Answer { crt::free(s, p) }
+pub fn operator_delete_sized<S: Sys>(s: &S, p: u64, _size: u64) -> Answer { crt::free(s, p) }
+
+// Run-time type information.
+/// The complete object locator of a polymorphic object, from the vftable that `at` points to.
+fn locator<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> { let table = s.r64(at)?; s.r64(table - 8) }
+/// The object that contains the one at `at`: back by the vftable's offset, and by the constructor's
+/// displacement when the class has one.
+fn whole<S: Sys>(s: &S, at: u64, l: u64) -> Result<u64, Fault> {
+    let mut p = at.wrapping_sub(s.r32(l + 4)?);
+    let cd = s.r32(l + 8)?;
+    if cd != 0 { p = p.wrapping_sub(signed32(s.r32(at.wrapping_sub(cd))?)); }
+    Ok(p)
+}
+fn image_of<S: Sys>(s: &S, l: u64) -> Result<u64, Fault> { Ok(l.wrapping_sub(s.r32(l + 20)?)) }
+fn same_type<S: Sys>(s: &S, a: u64, b: u64) -> Result<bool, Fault> {
+    if a == b { return Ok(true); }
+    Ok(crate::crt_text::strcmp(s, a + 16, b + 16)? & 0xFFFFFFFF == 0)
+}
+/// A base class descriptor's place in the object whose start is `whole`.
+fn place_of<S: Sys>(s: &S, d: u64, whole: u64) -> Result<u64, Fault> {
+    let mut off = signed32(s.r32(d + 8)?);
+    let pdisp = signed32(s.r32(d + 12)?) as i64;
+    if pdisp >= 0 {
+        let vbtable = s.r64(whole.wrapping_add(pdisp as u64))?;
+        off = off.wrapping_add(pdisp as u64).wrapping_add(signed32(s.r32(vbtable.wrapping_add(signed32(s.r32(d + 16)?)))?));
+    }
+    Ok(whole.wrapping_add(off))
+}
+/// Whether the class whose hierarchy is `h` has `source` as a public base.
+fn public_base<S: Sys>(s: &S, base: u64, h: u64, source: u64) -> Result<bool, Fault> {
+    let n = s.r32(h + 8)?;
+    let array = base + s.r32(h + 12)?;
+    let mut i = 0u64;
+    while i < n {
+        let d = base + s.r32(array + 4 * i)?;
+        if s.r32(d + 20)? & 1 == 0 && same_type(s, base + s.r32(d)?, source)? { return Ok(true); }
+        i += 1;
+    }
+    Ok(false)
+}
+fn cast<S: Sys>(s: &S, at: u64, delta: u64, source: u64, target: u64) -> Result<u64, Fault> {
+    let l = locator(s, at)?;
+    let base = image_of(s, l)?;
+    let w = whole(s, at, l)?;
+    let from = at.wrapping_sub(signed32(delta & 0xFFFFFFFF));
+    let h = base + s.r32(l + 16)?;
+    let n = s.r32(h + 8)?;
+    let array = base + s.r32(h + 12)?;
+    // Down: a target that has the source object, publicly, as a base; there must be one such.
+    let mut found = 0u64;
+    let mut count = 0u64;
+    let mut i = 0u64;
+    while i < n {
+        let d = base + s.r32(array + 4 * i)?;
+        if same_type(s, base + s.r32(d)?, target)? {
+            let inside = s.r32(d + 4)?;
+            let mut j = i;
+            let mut has = false;
+            while j <= i + inside && j < n {
+                let e = base + s.r32(array + 4 * j)?;
+                if same_type(s, base + s.r32(e)?, source)? && place_of(s, e, w)? == from { has = true; }
+                j += 1;
+            }
+            let own = s.r32(d + 24)?;
+            let public = s.r32(d + 20)? & 0x40 == 0 || own == 0 || public_base(s, base, base + own, source)?;
+            if has && public {
+                let p = place_of(s, d, w)?;
+                if count == 0 || p != found { count += 1; found = p; }
+            }
+        }
+        i += 1;
+    }
+    if count == 1 { return Ok(found); }
+    if count > 1 { return Ok(0); }
+    // Across: the source object public in the whole one, and the target an unambiguous public base of it.
+    let mut public_source = false;
+    let mut i = 0u64;
+    while i < n {
+        let d = base + s.r32(array + 4 * i)?;
+        if s.r32(d + 20)? & 1 == 0 && same_type(s, base + s.r32(d)?, source)? && place_of(s, d, w)? == from { public_source = true; }
+        i += 1;
+    }
+    if !public_source { return Ok(0); }
+    let mut i = 0u64;
+    while i < n {
+        let d = base + s.r32(array + 4 * i)?;
+        if s.r32(d + 20)? & 3 == 0 && same_type(s, base + s.r32(d)?, target)? {
+            let p = place_of(s, d, w)?;
+            if count == 0 || p != found { count += 1; found = p; }
+        }
+        i += 1;
+    }
+    Ok(if count == 1 { found } else { 0 })
+}
+pub fn __RTDynamicCast<S: Sys>(s: &S, at: u64, delta: u64, source: u64, target: u64, reference: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let r = match cast(s, at, delta, source, target) { Ok(p) => p, Err(_) => return throw(s, NON_RTTI, b"Access violation - no RTTI data!") };
+    if r == 0 && reference & 0xFFFFFFFF != 0 { return throw(s, BAD_CAST, b"Bad dynamic_cast!"); }
+    Ok(r)
+}
+pub fn __RTtypeid<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return throw(s, BAD_TYPEID, b"Attempted a typeid of NULL pointer!"); }
+    let found = match locator(s, at) {
+        Ok(l) => match image_of(s, l) { Ok(base) => match s.r32(l + 12) { Ok(t) => Some(base + t), Err(_) => None }, Err(_) => None },
+        Err(_) => None,
+    };
+    match found { Some(t) => Ok(t), None => throw(s, NON_RTTI, b"Access violation - no RTTI data!") }
+}
+pub fn __RTCastToVoid<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let r = match locator(s, at) { Ok(l) => whole(s, at, l), Err(f) => Err(f) };
+    match r { Ok(p) => Ok(p), Err(_) => throw(s, NON_RTTI, b"Access violation - no RTTI data!") }
+}

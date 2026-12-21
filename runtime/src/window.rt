@@ -1,0 +1,2782 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! user32's windows: classes, the tree of windows, their messages, and what AppKit tells of the Mac's windows.
+//!
+//! Every window's state is here, in the runtime, and queries never wait for AppKit. A top-level window has an
+//! NSWindow of the host's (`host/ui.m`), whose content shows the window's surface: 32-bit pixels that its own
+//! drawing and its children's go to (`paint`, `gdi`). A window's rectangle is the NSWindow's frame, the Mac's
+//! title bar its caption; the menu bar, borders and scroll bars are drawn in the surface. One Windows pixel is one
+//! point of the Mac's.
+//!
+//! AppKit's events come on a thread of the host's (`event`), which puts raw input in the queue of the window's
+//! thread; that thread makes Windows' messages of it when it takes it (`translate`), where the focus, the capture
+//! and hit-testing are its own. Moves, sizes and activation are kept as pending and done by the window's thread at
+//! its next look at its queue (`pending`).
+
+use crate::effects::*;
+use crate::own::{Wide, copy, fill, give_back, keep, keep_wide, scratch};
+use crate::region::Rect;
+use crate::state::*;
+use crate::user::{post_to, queue_of};
+
+// What `host/ui.m`'s mast_ui does.
+pub const UI_START: u64 = 1;
+pub const UI_WINDOW_NEW: u64 = 2;
+pub const UI_WINDOW_SHOW: u64 = 3;
+pub const UI_WINDOW_FRAME: u64 = 4;
+pub const UI_WINDOW_TITLE: u64 = 5;
+pub const UI_WINDOW_DESTROY: u64 = 6;
+pub const UI_PRESENT: u64 = 8;
+pub const UI_CURSOR: u64 = 9;
+pub const UI_SCREEN: u64 = 10;
+pub const UI_ACTIVATE: u64 = 11;
+pub const UI_ALERT: u64 = 12;
+pub const UI_PANEL: u64 = 13;
+pub const UI_CLIP_GET: u64 = 14;
+pub const UI_CLIP_SET: u64 = 15;
+pub const UI_CLIP_COUNT: u64 = 16;
+pub const UI_BEEP: u64 = 17;
+pub const UI_SNAPSHOT: u64 = 18;
+pub const UI_WINDOW_ORDER: u64 = 19;
+pub const UI_TICK: u64 = 20;
+pub const UI_CURSOR_IMAGE: u64 = 21;
+pub const UI_ATTENTION: u64 = 22;
+pub const UI_COLOR: u64 = 23;
+pub const UI_FONT: u64 = 24;
+// AppKit's events.
+const EV_MOUSE: u64 = 1;
+const EV_KEY: u64 = 2;
+const EV_WHEEL: u64 = 3;
+const EV_RESIZE: u64 = 4;
+const EV_MOVE: u64 = 5;
+const EV_CLOSE: u64 = 6;
+const EV_ACTIVATE: u64 = 7;
+const EV_QUIT: u64 = 8;
+const EV_EXPOSE: u64 = 9;
+const EV_MINIMIZE: u64 = 10;
+
+// A window's record.
+pub const W_HANDLE: u64 = 0;
+pub const W_CLASS: u64 = 8;
+pub const W_STYLE: u64 = 16;
+pub const W_EXSTYLE: u64 = 24;
+pub const W_PARENT: u64 = 32;
+pub const W_OWNER: u64 = 40;
+pub const W_CHILD: u64 = 48;
+pub const W_NEXT: u64 = 56;
+pub const W_PREV: u64 = 64;
+pub const W_THREAD: u64 = 72;
+pub const W_PROC: u64 = 80;
+pub const W_UNICODE: u64 = 88;
+pub const W_ID: u64 = 96;
+pub const W_INSTANCE: u64 = 104;
+pub const W_USERDATA: u64 = 112;
+pub const W_TEXT: u64 = 120;
+pub const W_TEXT_COUNT: u64 = 128;
+/// The window's rectangle: to its parent's client area for a child, on the screen for a top-level window.
+pub const W_X: u64 = 136;
+pub const W_Y: u64 = 144;
+pub const W_W: u64 = 152;
+pub const W_H: u64 = 160;
+/// The client area, from the window's top left.
+pub const W_CL: u64 = 168;
+pub const W_CT: u64 = 176;
+pub const W_CR: u64 = 184;
+pub const W_CB: u64 = 192;
+/// The host's window of a top-level window, and its surface: pixels, width and height.
+pub const W_SLOT: u64 = 200;
+pub const W_PIXELS: u64 = 208;
+pub const W_SW: u64 = 216;
+pub const W_SH: u64 = 224;
+/// The update region, in the client area's coordinates.
+pub const W_UPDATE: u64 = 232;
+pub const W_FLAGS: u64 = 240;
+pub const W_EXTRA: u64 = 248;
+pub const W_EXTRA_SIZE: u64 = 256;
+pub const W_PROPS: u64 = 264;
+pub const W_MENU: u64 = 272;
+/// The DC of a class with CS_OWNDC or CS_CLASSDC.
+pub const W_DC: u64 = 280;
+/// Scroll bars' state, see `controls`.
+pub const W_SCROLL: u64 = 288;
+/// Where AppKit last put a top-level window's content.
+pub const W_HOST_X: u64 = 296;
+pub const W_HOST_Y: u64 = 304;
+pub const W_HOST_W: u64 = 312;
+pub const W_HOST_H: u64 = 320;
+/// The rectangle that SW_RESTORE gives back.
+pub const W_NORMAL_X: u64 = 328;
+pub const W_NORMAL_Y: u64 = 336;
+pub const W_NORMAL_W: u64 = 344;
+pub const W_NORMAL_H: u64 = 352;
+pub const W_ICON: u64 = 360;
+pub const W_ICON_SMALL: u64 = 368;
+/// A control's font, and its state of its own kind, see `controls`.
+pub const W_FONT: u64 = 376;
+pub const W_STATE: u64 = 384;
+pub const W_STATE2: u64 = 392;
+/// The child that had the focus when a top-level window was last active.
+pub const W_FOCUS_CHILD: u64 = 400;
+/// How many messages are being handled for the window, which DestroyWindow waits out before it frees it.
+pub const W_BUSY: u64 = 408;
+/// The window menu, made by GetSystemMenu.
+pub const W_SYSMENU: u64 = 416;
+/// comctl32's: the subclass chain, the window its notifications go to, and its CCM_ flags (bit 0 ANSI, the version
+/// from bit 8); how deep a change of the window's scroll bars is.
+pub const W_SUBCLASS: u64 = 424;
+pub const W_NOTIFY: u64 = 432;
+pub const W_COMMON_FLAGS: u64 = 440;
+pub const W_BAR_DEPTH: u64 = 448;
+pub const W_SIZE: u64 = 512;
+
+// W_FLAGS.
+pub const F_ERASE: u64 = 1;
+pub const F_NCPAINT: u64 = 2;
+pub const F_DIRTY: u64 = 4;
+pub const F_DESTROYING: u64 = 8;
+pub const F_SIZE: u64 = 16;
+pub const F_MOVE: u64 = 32;
+pub const F_ACTIVATE: u64 = 64;
+pub const F_DEACTIVATE: u64 = 128;
+pub const F_MAXIMIZED: u64 = 512;
+pub const F_MINIMIZED: u64 = 1024;
+pub const F_SHOWN: u64 = 2048;
+pub const F_MINIMIZE: u64 = 4096;
+pub const F_RESTORE: u64 = 8192;
+pub const F_DESTROYED: u64 = 16384;
+pub const F_MESSAGE_ONLY: u64 = 32768;
+pub const F_INTERNAL_PAINT: u64 = 65536;
+pub const F_TRACK_LEAVE: u64 = 131072;
+pub const F_PENDING: u64 = F_SIZE | F_MOVE | F_ACTIVATE | F_DEACTIVATE | F_MINIMIZE | F_RESTORE;
+
+// A class's record.
+const C_NEXT: u64 = 0;
+const C_NAME: u64 = 8;
+const C_NAME_COUNT: u64 = 16;
+const C_ATOM: u64 = 24;
+pub const C_STYLE: u64 = 32;
+pub const C_PROC: u64 = 40;
+const C_UNICODE: u64 = 48;
+const C_CLS_EXTRA: u64 = 56;
+const C_WND_EXTRA: u64 = 64;
+const C_INSTANCE: u64 = 72;
+pub const C_ICON: u64 = 80;
+pub const C_CURSOR: u64 = 88;
+pub const C_BRUSH: u64 = 96;
+const C_MENU: u64 = 104;
+pub const C_ICON_SMALL: u64 = 112;
+const C_EXTRA: u64 = 120;
+/// Which of Mast's own classes, by the B_ numbers, or 0.
+pub const C_BUILTIN: u64 = 128;
+const C_SIZE: u64 = 160;
+
+// Mast's own classes and their procedures.
+pub const B_BUTTON: u64 = 1;
+pub const B_STATIC: u64 = 2;
+pub const B_EDIT: u64 = 3;
+pub const B_LISTBOX: u64 = 4;
+pub const B_COMBOBOX: u64 = 5;
+pub const B_COMBOLBOX: u64 = 6;
+pub const B_SCROLLBAR: u64 = 7;
+pub const B_DIALOG: u64 = 8;
+pub const B_DESKTOP: u64 = 9;
+pub const B_MESSAGE: u64 = 10;
+pub const B_MENU: u64 = 11;
+pub const B_COUNT: u64 = 32;
+
+// Messages.
+pub const WM_CREATE: u64 = 0x01;
+pub const WM_DESTROY: u64 = 0x02;
+pub const WM_MOVE: u64 = 0x03;
+pub const WM_SIZE: u64 = 0x05;
+pub const WM_ACTIVATE: u64 = 0x06;
+pub const WM_SETFOCUS: u64 = 0x07;
+pub const WM_KILLFOCUS: u64 = 0x08;
+pub const WM_ENABLE: u64 = 0x0A;
+pub const WM_SETREDRAW: u64 = 0x0B;
+pub const WM_SETTEXT: u64 = 0x0C;
+pub const WM_GETTEXT: u64 = 0x0D;
+pub const WM_GETTEXTLENGTH: u64 = 0x0E;
+pub const WM_PAINT: u64 = 0x0F;
+pub const WM_CLOSE: u64 = 0x10;
+pub const WM_QUIT: u64 = 0x12;
+pub const WM_ERASEBKGND: u64 = 0x14;
+pub const WM_SYSCOLORCHANGE: u64 = 0x15;
+pub const WM_SHOWWINDOW: u64 = 0x18;
+pub const WM_ACTIVATEAPP: u64 = 0x1C;
+pub const WM_CANCELMODE: u64 = 0x1F;
+pub const WM_SETCURSOR: u64 = 0x20;
+pub const WM_MOUSEACTIVATE: u64 = 0x21;
+pub const WM_CHILDACTIVATE: u64 = 0x22;
+pub const WM_GETMINMAXINFO: u64 = 0x24;
+pub const WM_NEXTDLGCTL: u64 = 0x28;
+pub const WM_DRAWITEM: u64 = 0x2B;
+pub const WM_MEASUREITEM: u64 = 0x2C;
+pub const WM_DELETEITEM: u64 = 0x2D;
+pub const WM_SETFONT: u64 = 0x30;
+pub const WM_GETFONT: u64 = 0x31;
+pub const WM_WINDOWPOSCHANGING: u64 = 0x46;
+pub const WM_WINDOWPOSCHANGED: u64 = 0x47;
+pub const WM_NOTIFY: u64 = 0x4E;
+pub const WM_CONTEXTMENU: u64 = 0x7B;
+pub const WM_STYLECHANGING: u64 = 0x7C;
+pub const WM_STYLECHANGED: u64 = 0x7D;
+pub const WM_GETICON: u64 = 0x7F;
+pub const WM_SETICON: u64 = 0x80;
+pub const WM_NCCREATE: u64 = 0x81;
+pub const WM_NCDESTROY: u64 = 0x82;
+pub const WM_NCCALCSIZE: u64 = 0x83;
+pub const WM_NCHITTEST: u64 = 0x84;
+pub const WM_NCPAINT: u64 = 0x85;
+pub const WM_NCACTIVATE: u64 = 0x86;
+pub const WM_GETDLGCODE: u64 = 0x87;
+pub const WM_NCMOUSEMOVE: u64 = 0xA0;
+pub const WM_NCLBUTTONDOWN: u64 = 0xA1;
+pub const WM_NCLBUTTONUP: u64 = 0xA2;
+pub const WM_NCLBUTTONDBLCLK: u64 = 0xA3;
+pub const WM_KEYDOWN: u64 = 0x100;
+pub const WM_KEYUP: u64 = 0x101;
+pub const WM_CHAR: u64 = 0x102;
+pub const WM_DEADCHAR: u64 = 0x103;
+pub const WM_SYSKEYDOWN: u64 = 0x104;
+pub const WM_SYSKEYUP: u64 = 0x105;
+pub const WM_SYSCHAR: u64 = 0x106;
+pub const WM_INITDIALOG: u64 = 0x110;
+pub const WM_COMMAND: u64 = 0x111;
+pub const WM_SYSCOMMAND: u64 = 0x112;
+pub const WM_TIMER: u64 = 0x113;
+pub const WM_HSCROLL: u64 = 0x114;
+pub const WM_VSCROLL: u64 = 0x115;
+pub const WM_INITMENU: u64 = 0x116;
+pub const WM_INITMENUPOPUP: u64 = 0x117;
+pub const WM_MENUSELECT: u64 = 0x11F;
+pub const WM_ENTERIDLE: u64 = 0x121;
+pub const WM_CTLCOLORMSGBOX: u64 = 0x132;
+pub const WM_CTLCOLOREDIT: u64 = 0x133;
+pub const WM_CTLCOLORLISTBOX: u64 = 0x134;
+pub const WM_CTLCOLORBTN: u64 = 0x135;
+pub const WM_CTLCOLORDLG: u64 = 0x136;
+pub const WM_CTLCOLORSCROLLBAR: u64 = 0x137;
+pub const WM_CTLCOLORSTATIC: u64 = 0x138;
+pub const WM_MOUSEMOVE: u64 = 0x200;
+pub const WM_LBUTTONDOWN: u64 = 0x201;
+pub const WM_LBUTTONUP: u64 = 0x202;
+pub const WM_LBUTTONDBLCLK: u64 = 0x203;
+pub const WM_RBUTTONDOWN: u64 = 0x204;
+pub const WM_RBUTTONUP: u64 = 0x205;
+pub const WM_MBUTTONDOWN: u64 = 0x207;
+pub const WM_MOUSEWHEEL: u64 = 0x20A;
+pub const WM_MOUSEHWHEEL: u64 = 0x20E;
+pub const WM_PARENTNOTIFY: u64 = 0x210;
+pub const WM_ENTERMENULOOP: u64 = 0x211;
+pub const WM_EXITMENULOOP: u64 = 0x212;
+pub const WM_CAPTURECHANGED: u64 = 0x215;
+pub const WM_MOUSELEAVE: u64 = 0x2A3;
+pub const WM_CUT: u64 = 0x300;
+pub const WM_COPY: u64 = 0x301;
+pub const WM_PASTE: u64 = 0x302;
+pub const WM_CLEAR: u64 = 0x303;
+pub const WM_UNDO: u64 = 0x304;
+pub const WM_PRINTCLIENT: u64 = 0x318;
+
+// Styles.
+pub const WS_OVERLAPPED: u64 = 0;
+pub const WS_TABSTOP: u64 = 0x10000;
+pub const WS_GROUP: u64 = 0x20000;
+pub const WS_THICKFRAME: u64 = 0x40000;
+pub const WS_SYSMENU: u64 = 0x80000;
+pub const WS_HSCROLL: u64 = 0x100000;
+pub const WS_VSCROLL: u64 = 0x200000;
+pub const WS_DLGFRAME: u64 = 0x400000;
+pub const WS_BORDER: u64 = 0x800000;
+pub const WS_CAPTION: u64 = 0xC00000;
+pub const WS_MAXIMIZE: u64 = 0x1000000;
+pub const WS_CLIPCHILDREN: u64 = 0x2000000;
+pub const WS_CLIPSIBLINGS: u64 = 0x4000000;
+pub const WS_DISABLED: u64 = 0x8000000;
+pub const WS_VISIBLE: u64 = 0x10000000;
+pub const WS_MINIMIZE: u64 = 0x20000000;
+pub const WS_CHILD: u64 = 0x40000000;
+pub const WS_POPUP: u64 = 0x80000000;
+pub const WS_EX_DLGMODALFRAME: u64 = 0x1;
+pub const WS_EX_NOPARENTNOTIFY: u64 = 0x4;
+pub const WS_EX_TOPMOST: u64 = 0x8;
+pub const WS_EX_TRANSPARENT: u64 = 0x20;
+pub const WS_EX_TOOLWINDOW: u64 = 0x80;
+pub const WS_EX_WINDOWEDGE: u64 = 0x100;
+pub const WS_EX_CLIENTEDGE: u64 = 0x200;
+pub const WS_EX_CONTROLPARENT: u64 = 0x10000;
+pub const WS_EX_STATICEDGE: u64 = 0x20000;
+pub const WS_EX_APPWINDOW: u64 = 0x40000;
+pub const WS_EX_LAYERED: u64 = 0x80000;
+pub const WS_EX_NOACTIVATE: u64 = 0x8000000;
+
+// SetWindowPos's flags.
+pub const SWP_NOSIZE: u64 = 0x1;
+pub const SWP_NOMOVE: u64 = 0x2;
+pub const SWP_NOZORDER: u64 = 0x4;
+pub const SWP_NOREDRAW: u64 = 0x8;
+pub const SWP_NOACTIVATE: u64 = 0x10;
+pub const SWP_FRAMECHANGED: u64 = 0x20;
+pub const SWP_SHOWWINDOW: u64 = 0x40;
+pub const SWP_HIDEWINDOW: u64 = 0x80;
+pub const SWP_NOOWNERZORDER: u64 = 0x200;
+pub const SWP_NOSENDCHANGING: u64 = 0x400;
+pub const SWP_STATECHANGED: u64 = 0x8000;
+
+const HWND_BASE: u64 = 0x10000;
+const HWND_MESSAGE: u64 = 0xFFFFFFFFFFFFFFFD;
+const HWND_BROADCAST: u64 = 0xFFFF;
+const CW_USEDEFAULT: u64 = 0x80000000;
+/// What marks raw input in a queued MSG's lPrivate, see `translate`.
+const RAW: u64 = 0x4D415354;
+/// The menu bar's height and the scroll bars' width, as GetSystemMetrics gives them.
+pub const MENU_HEIGHT: i64 = 20;
+pub const SCROLL_SIZE: i64 = 17;
+
+// Process-wide state of the screen: its size, the work area's margins, the title bar's height, and a count that
+// changes when any window's place does, which DCs compare to know their clip is still right.
+const S_WIDTH: u64 = 0;
+const S_HEIGHT: u64 = 8;
+pub const S_WORK_TOP: u64 = 16;
+pub const S_WORK_BOTTOM: u64 = 24;
+const S_TITLE: u64 = 32;
+const S_SCALE: u64 = 40;
+pub const S_GENERATION: u64 = 48;
+const S_CASCADE: u64 = 56;
+const S_DESKTOP: u64 = 64;
+const S_MESSAGE_ROOT: u64 = 72;
+const S_STARTED: u64 = 80;
+const S_ATOM: u64 = 88;
+const S_PROCS: u64 = 96;
+const S_ACTIVE_APP: u64 = 104;
+const S_LAST_PRESENT: u64 = 112;
+/// The theme's font, see `look`; the cursor that is set, and ShowCursor's count; ClipCursor's rectangle.
+pub const S_UI_FONT: u64 = 120;
+pub const S_CURSOR: u64 = 128;
+pub const S_CURSOR_COUNT: u64 = 136;
+pub const S_CLIP: u64 = 144;
+pub const S_DOTTED: u64 = 176;
+/// Alt pressed with no other key since, which opens the menu when it is let go.
+pub const S_ALT_ALONE: u64 = 184;
+/// The menu being tracked, if one is.
+pub const S_MENU_TRACK: u64 = 192;
+pub const S_UI_BOLD: u64 = 200;
+/// comctl32's classes registered in the process.
+pub const S_COMMON: u64 = 208;
+const S_SIZE: u64 = 256;
+
+// The input's record: each virtual key's state (a byte: 0x80 down, 1 toggled), then the character that each key
+// last made, for TranslateMessage; the cursor's place; the window that TrackMouseEvent watches; the last
+// message's place and time.
+const I_KEYS: u64 = 0;
+const I_CHARS: u64 = 256;
+const I_CURSOR_X: u64 = 768;
+const I_CURSOR_Y: u64 = 776;
+const I_TRACKED: u64 = 784;
+const I_POS: u64 = 792;
+const I_CURSOR: u64 = 800;
+const I_SHOW_COUNT: u64 = 808;
+// The last button pressed, where and when, for double clicks of SendInput.
+const I_CLICK_TIME: u64 = 816;
+const I_CLICK_AT: u64 = 824;
+const I_CLICK_BUTTON: u64 = 840;
+// The keys as the messages taken so far left them, which GetKeyState gives: Windows' synchronous state.
+const I_SYNC: u64 = 848;
+const I_SIZE: u64 = 1104;
+
+pub fn gen_bump<S: Sys>(s: &S) { let sc = screen(s); poke(sc + S_GENERATION, peek(sc + S_GENERATION) + 1); }
+
+/// The screen's record, measured once.
+pub fn screen<S: Sys>(s: &S) -> u64 {
+    let sc = s.p(SCREEN);
+    if sc != 0 { return sc; }
+    let sc = keep(S_SIZE);
+    let b = scratch(s, 48);
+    fill(b, 0, 48);
+    if s.ui(UI_SCREEN, b, 0, 0, 0, 0, 0) != 0 {
+        for i in 0..6 { poke(sc + 8 * i as u64, peek(b + 8 * i as u64)); }
+    } else {
+        let (w, h) = s.screen();
+        poke(sc + S_WIDTH, w); poke(sc + S_HEIGHT, h);
+        poke(sc + S_WORK_TOP, 0); poke(sc + S_WORK_BOTTOM, 0);
+        poke(sc + S_TITLE, 28); poke(sc + S_SCALE, 1);
+    }
+    s.set_p(SCREEN, sc);
+    sc
+}
+pub fn screen_size<S: Sys>(s: &S) -> (i64, i64) { let sc = screen(s); (peek(sc + S_WIDTH) as i64, peek(sc + S_HEIGHT) as i64) }
+/// The work area: the screen without the Mac's menu bar and Dock.
+pub fn work_area<S: Sys>(s: &S) -> Rect {
+    let sc = screen(s);
+    Rect::new(0, peek(sc + S_WORK_TOP) as i64, peek(sc + S_WIDTH) as i64, peek(sc + S_HEIGHT) as i64 - peek(sc + S_WORK_BOTTOM) as i64)
+}
+pub fn title_height<S: Sys>(s: &S) -> i64 { peek(screen(s) + S_TITLE) as i64 }
+pub fn input<S: Sys>(s: &S) -> u64 {
+    let i = s.p(INPUT);
+    if i != 0 { return i; }
+    let i = keep(I_SIZE);
+    s.set_p(INPUT, i);
+    i
+}
+
+// Handles.
+
+/// The record of a window's handle, or 0. Handles are 32-bit values, sign-extended or not.
+pub fn record<S: Sys>(s: &S, h: u64) -> u64 {
+    let h = h & 0xFFFFFFFF;
+    if h < HWND_BASE || h & 1 != 0 { return 0; }
+    let i = (h - HWND_BASE) / 2;
+    if i >= s.p(WINDOW_ROOM) { return 0; }
+    let w = peek(s.p(WINDOWS) + 8 * i);
+    if w == 0 || peek(w + W_FLAGS) & F_DESTROYED != 0 { 0 } else { w }
+}
+pub fn handle(w: u64) -> u64 { if w == 0 { 0 } else { peek(w + W_HANDLE) } }
+fn new_handle<S: Sys>(s: &S, w: u64) -> u64 {
+    let mut room = s.p(WINDOW_ROOM);
+    let mut table = s.p(WINDOWS);
+    let mut i = 1u64;
+    while i < room && peek(table + 8 * i) != 0 { i += 1; }
+    if i >= room {
+        let more = if room == 0 { 256 } else { 2 * room };
+        let t = keep(8 * more);
+        if table != 0 { copy(t, table, 8 * room); give_back(table); }
+        table = t;
+        room = more;
+        s.set_p(WINDOWS, table);
+        s.set_p(WINDOW_ROOM, room);
+    }
+    poke(table + 8 * i, w);
+    HWND_BASE + 2 * i
+}
+fn free_handle<S: Sys>(s: &S, h: u64) {
+    let i = ((h & 0xFFFFFFFF) - HWND_BASE) / 2;
+    if i < s.p(WINDOW_ROOM) { poke(s.p(WINDOWS) + 8 * i, 0); }
+}
+pub fn desktop<S: Sys>(s: &S) -> u64 { ready(s); peek(screen(s) + S_DESKTOP) }
+pub fn message_root<S: Sys>(s: &S) -> u64 { ready(s); peek(screen(s) + S_MESSAGE_ROOT) }
+/// Whether a window is a top-level one: its parent is the desktop, or the root of message-only windows.
+pub fn top_level<S: Sys>(s: &S, w: u64) -> bool { let p = peek(w + W_PARENT); p == desktop(s) || p == message_root(s) }
+/// The top-level window that a window is in.
+pub fn top_of<S: Sys>(s: &S, w: u64) -> u64 {
+    let mut x = w;
+    while x != 0 && !top_level(s, x) && peek(x + W_PARENT) != 0 { x = peek(x + W_PARENT); }
+    x
+}
+
+/// Sets the tables up, and Mast's own classes, the first time.
+pub fn ready<S: Sys>(s: &S) {
+    let sc = screen(s);
+    if peek(sc + S_DESKTOP) != 0 { return; }
+    let (w, h) = (peek(sc + S_WIDTH), peek(sc + S_HEIGHT));
+    let d = keep(W_SIZE);
+    poke(d + W_HANDLE, new_handle(s, d));
+    poke(d + W_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+    poke(d + W_W, w); poke(d + W_H, h); poke(d + W_CR, w); poke(d + W_CB, h);
+    poke(d + W_UPDATE, crate::region::new());
+    poke(sc + S_DESKTOP, d);
+    let m = keep(W_SIZE);
+    poke(m + W_HANDLE, new_handle(s, m));
+    poke(m + W_UPDATE, crate::region::new());
+    poke(sc + S_MESSAGE_ROOT, m);
+    poke(sc + S_ATOM, 0xC000);
+    crate::controls::register(s);
+    poke(d + W_CLASS, class_by_builtin(s, B_DESKTOP));
+    poke(m + W_CLASS, class_by_builtin(s, B_MESSAGE));
+}
+/// AppKit, started the first time a window is made.
+fn start_ui<S: Sys>(s: &S) {
+    let sc = screen(s);
+    if peek(sc + S_STARTED) != 0 { return; }
+    poke(sc + S_STARTED, 1);
+    let t = s.new_thread();
+    if t == 0 { return; }
+    s.set_p(UI_THREAD, t);
+    s.ui(UI_START, t, 0, 0, 0, 0, 0);
+}
+
+// Memory of the guest's for structures that messages point to.
+
+/// Room in the guest's memory, for the time of a call: give it back with `room_back(s, mark)`.
+pub fn room<S: Sys>(s: &S, size: u64) -> u64 {
+    let mut base = s.t(UI_ROOM);
+    const ROOM_SIZE: u64 = 0x40000;
+    if base == 0 {
+        base = crate::heap::allocate(s, s.p(HEAP), ROOM_SIZE, true);
+        s.set_t(UI_ROOM, base);
+        s.set_t(UI_ROOM_USED, 0);
+    }
+    let used = s.t(UI_ROOM_USED);
+    let size = (size + 15) & !15;
+    // Past its end, memory of its own that isn't given back: rare, and better than failing.
+    if used + size > ROOM_SIZE { return crate::heap::allocate(s, s.p(HEAP), size, true); }
+    s.set_t(UI_ROOM_USED, used + size);
+    fill(base + used, 0, size);
+    base + used
+}
+pub fn room_mark<S: Sys>(s: &S) -> u64 { s.t(UI_ROOM_USED) }
+pub fn room_back<S: Sys>(s: &S, mark: u64) { s.set_t(UI_ROOM_USED, mark); }
+/// Text into the guest's memory, ended by a zero: UTF-16, or the ANSI code page's if `narrow`.
+pub fn room_text<S: Sys>(s: &S, w: Wide, narrow: bool) -> u64 {
+    if narrow {
+        let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
+        let to = room(s, n + 1);
+        copy(to, at, n);
+        poke8(to + n, 0);
+        to
+    } else {
+        let to = room(s, 2 * w.count + 2);
+        copy(to, w.at, 2 * w.count);
+        poke16(to + 2 * w.count, 0);
+        to
+    }
+}
+
+// Classes.
+
+/// A class's name or atom, as programs give it: an atom below 0x10000, else text.
+fn class_name<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at >> 16 == 0 { return Ok(Wide { at: at, count: 0xFFFFFFFF }); }
+    if narrow { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+fn find_class<S: Sys>(s: &S, name: Wide) -> u64 {
+    let c = find_class_once(s, name);
+    if c != 0 { return c; }
+    // comctl32's classes are there once it is loaded.
+    if crate::common::register_if_loaded(s) { return find_class_once(s, name); }
+    0
+}
+fn find_class_once<S: Sys>(s: &S, name: Wide) -> u64 {
+    ready(s);
+    let mut c = s.p(CLASSES);
+    while c != 0 {
+        if name.count == 0xFFFFFFFF { if peek(c + C_ATOM) == name.at & 0xFFFF { return c; } }
+        else if crate::text::same(Wide { at: peek(c + C_NAME), count: peek(c + C_NAME_COUNT) }, name) { return c; }
+        c = peek(c + C_NEXT);
+    }
+    0
+}
+pub fn class_by_builtin<S: Sys>(s: &S, kind: u64) -> u64 {
+    let mut c = s.p(CLASSES);
+    while c != 0 { if peek(c + C_BUILTIN) == kind { return c; } c = peek(c + C_NEXT); }
+    0
+}
+pub fn class_of_window(w: u64) -> u64 { peek(w + W_CLASS) }
+pub fn builtin_of(w: u64) -> u64 { let c = peek(w + W_CLASS); if c == 0 { 0 } else { peek(c + C_BUILTIN) } }
+/// Registers one of Mast's own classes, whose procedure is the export of user32's that `proc` names.
+pub fn register_builtin<S: Sys>(s: &S, name: &[u8], kind: u64, proc: &[u8], style: u64, extra: u64, cursor: u64, brush: u64) {
+    register_builtin_in(s, b"user32.dll", name, kind, proc, style, extra, cursor, brush);
+}
+/// Registers one of Mast's own classes, whose procedure is the export of `dll` that `proc` names.
+pub fn register_builtin_in<S: Sys>(s: &S, dll: &[u8], name: &[u8], kind: u64, proc: &[u8], style: u64, extra: u64, cursor: u64, brush: u64) {
+    let c = keep(C_SIZE);
+    let w = keep_wide(crate::own::ascii(s, name));
+    poke(c + C_NAME, w.at);
+    poke(c + C_NAME_COUNT, w.count);
+    let atom = peek(screen(s) + S_ATOM);
+    poke(screen(s) + S_ATOM, atom + 1);
+    poke(c + C_ATOM, atom);
+    poke(c + C_STYLE, style);
+    let address = export_of(s, dll, proc);
+    poke(c + C_PROC, address);
+    poke(c + C_UNICODE, 1);
+    poke(c + C_WND_EXTRA, extra);
+    poke(c + C_CURSOR, cursor);
+    poke(c + C_BRUSH, brush);
+    poke(c + C_BUILTIN, kind);
+    poke(c + C_NEXT, s.p(CLASSES));
+    s.set_p(CLASSES, c);
+    let mut procs = s.p(BUILTIN_PROCS);
+    if procs == 0 { procs = keep(8 * B_COUNT); s.set_p(BUILTIN_PROCS, procs); }
+    poke(procs + 8 * kind, address);
+}
+/// An export of user32 itself.
+fn own_export<S: Sys>(s: &S, name: &[u8]) -> u64 { export_of(s, b"user32.dll", name) }
+/// An export of one of Mast's DLLs.
+fn export_of<S: Sys>(s: &S, dll: &[u8], name: &[u8]) -> u64 {
+    let Some(m) = crate::module::loaded(s, crate::own::ascii(s, dll)) else { return 0; };
+    crate::module::own(s, m, name)
+}
+
+/// WNDCLASSEX(W/A): cbSize 0, style 4, lpfnWndProc 8, cbClsExtra 16, cbWndExtra 20, hInstance 24, hIcon 32,
+/// hCursor 40, hbrBackground 48, lpszMenuName 56, lpszClassName 64, hIconSm 72. WNDCLASS lacks cbSize and hIconSm.
+fn register<S: Sys>(s: &S, at: u64, ex: bool, narrow: bool) -> Answer {
+    let base = if ex { at } else { at - 4 };
+    let style = s.r32(base + 4)?;
+    let proc = s.r64(base + 8)?;
+    let name_at = s.r64(base + 64)?;
+    let name = class_name(s, name_at, narrow)?;
+    if name.count == 0xFFFFFFFF || name.count == 0 { return crate::k_base::fail(s, 87); }
+    let existing = find_class(s, name);
+    if existing != 0 && peek(existing + C_BUILTIN) == 0 { return crate::k_base::fail(s, 1410); }
+    let c = keep(C_SIZE);
+    let kept = keep_wide(name);
+    poke(c + C_NAME, kept.at);
+    poke(c + C_NAME_COUNT, kept.count);
+    let atom = peek(screen(s) + S_ATOM);
+    poke(screen(s) + S_ATOM, atom + 1);
+    poke(c + C_ATOM, atom);
+    poke(c + C_STYLE, style);
+    poke(c + C_PROC, proc);
+    poke(c + C_UNICODE, if narrow { 0 } else { 1 });
+    poke(c + C_CLS_EXTRA, s.r32(base + 16)?);
+    poke(c + C_WND_EXTRA, s.r32(base + 20)?);
+    poke(c + C_INSTANCE, s.r64(base + 24)?);
+    poke(c + C_ICON, s.r64(base + 32)?);
+    poke(c + C_CURSOR, s.r64(base + 40)?);
+    poke(c + C_BRUSH, s.r64(base + 48)?);
+    poke(c + C_MENU, s.r64(base + 56)?);
+    if ex { poke(c + C_ICON_SMALL, s.r64(base + 72)?); }
+    poke(c + C_EXTRA, keep(peek(c + C_CLS_EXTRA) + 8));
+    // A class of the program's with the name of one of Mast's own comes first, as superclassing wants.
+    poke(c + C_NEXT, s.p(CLASSES));
+    s.set_p(CLASSES, c);
+    remember_proc(s, proc, !narrow);
+    Ok(atom)
+}
+pub fn RegisterClassW<S: Sys>(s: &S, at: u64) -> Answer { register(s, at, false, false) }
+pub fn RegisterClassA<S: Sys>(s: &S, at: u64) -> Answer { register(s, at, false, true) }
+pub fn RegisterClassExW<S: Sys>(s: &S, at: u64) -> Answer { register(s, at, true, false) }
+pub fn RegisterClassExA<S: Sys>(s: &S, at: u64) -> Answer { register(s, at, true, true) }
+fn unregister<S: Sys>(s: &S, at: u64, narrow: bool) -> Answer {
+    let name = class_name(s, at, narrow)?;
+    let c = find_class(s, name);
+    if c == 0 || peek(c + C_BUILTIN) != 0 { return crate::k_base::fail(s, 1411); }
+    let mut link = 0u64;
+    let mut x = s.p(CLASSES);
+    while x != 0 && x != c { link = x; x = peek(x + C_NEXT); }
+    if link == 0 { s.set_p(CLASSES, peek(c + C_NEXT)); } else { poke(link + C_NEXT, peek(c + C_NEXT)); }
+    Ok(1)
+}
+pub fn UnregisterClassW<S: Sys>(s: &S, at: u64, _instance: u64) -> Answer { unregister(s, at, false) }
+pub fn UnregisterClassA<S: Sys>(s: &S, at: u64, _instance: u64) -> Answer { unregister(s, at, true) }
+fn class_info<S: Sys>(s: &S, at: u64, to: u64, ex: bool, narrow: bool) -> Answer {
+    let name = class_name(s, at, narrow)?;
+    let c = find_class(s, name);
+    if c == 0 { return crate::k_base::fail(s, 1411); }
+    let base = if ex { to } else { to - 4 };
+    s.w32(base + 4, peek(c + C_STYLE))?;
+    s.w64(base + 8, peek(c + C_PROC))?;
+    s.w32(base + 16, peek(c + C_CLS_EXTRA))?;
+    s.w32(base + 20, peek(c + C_WND_EXTRA))?;
+    s.w64(base + 24, peek(c + C_INSTANCE))?;
+    s.w64(base + 32, peek(c + C_ICON))?;
+    s.w64(base + 40, peek(c + C_CURSOR))?;
+    s.w64(base + 48, peek(c + C_BRUSH))?;
+    s.w64(base + 56, peek(c + C_MENU))?;
+    s.w64(base + 64, at)?;
+    if ex { s.w64(base + 72, peek(c + C_ICON_SMALL))?; }
+    Ok(peek(c + C_ATOM))
+}
+pub fn GetClassInfoW<S: Sys>(s: &S, _instance: u64, at: u64, to: u64) -> Answer { class_info(s, at, to, false, false) }
+pub fn GetClassInfoA<S: Sys>(s: &S, _instance: u64, at: u64, to: u64) -> Answer { class_info(s, at, to, false, true) }
+pub fn GetClassInfoExW<S: Sys>(s: &S, _instance: u64, at: u64, to: u64) -> Answer { class_info(s, at, to, true, false) }
+pub fn GetClassInfoExA<S: Sys>(s: &S, _instance: u64, at: u64, to: u64) -> Answer { class_info(s, at, to, true, true) }
+fn class_long<S: Sys>(s: &S, h: u64, index: u64, value: u64, set: bool) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let c = peek(w + W_CLASS);
+    let index = signed32(index) as i64;
+    let field = match index {
+        -10 => C_BRUSH, -12 => C_CURSOR, -14 => C_ICON, -34 => C_ICON_SMALL, -24 => C_PROC, -26 => C_STYLE,
+        -16 => C_INSTANCE, -18 => C_WND_EXTRA, -20 => C_CLS_EXTRA, -8 => C_MENU, -32 => C_ATOM,
+        _ => {
+            if index >= 0 && (index as u64) + 8 <= peek(c + C_CLS_EXTRA) + 8 {
+                let at = peek(c + C_EXTRA) + index as u64;
+                let old = peek(at);
+                if set { poke(at, value); }
+                return Ok(old);
+            }
+            return crate::k_base::fail(s, 1413);
+        }
+    };
+    let old = peek(c + field);
+    if set && field != C_ATOM { poke(c + field, value); }
+    Ok(old)
+}
+pub fn GetClassLongPtrW<S: Sys>(s: &S, h: u64, index: u64) -> Answer { class_long(s, h, index, 0, false) }
+pub fn GetClassLongPtrA<S: Sys>(s: &S, h: u64, index: u64) -> Answer { class_long(s, h, index, 0, false) }
+pub fn SetClassLongPtrW<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { class_long(s, h, index, value, true) }
+pub fn SetClassLongPtrA<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { class_long(s, h, index, value, true) }
+pub fn GetClassLongW<S: Sys>(s: &S, h: u64, index: u64) -> Answer { Ok(class_long(s, h, index, 0, false)? & 0xFFFFFFFF) }
+pub fn GetClassLongA<S: Sys>(s: &S, h: u64, index: u64) -> Answer { Ok(class_long(s, h, index, 0, false)? & 0xFFFFFFFF) }
+pub fn SetClassLongW<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { Ok(class_long(s, h, index, value & 0xFFFFFFFF, true)? & 0xFFFFFFFF) }
+pub fn SetClassLongA<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { Ok(class_long(s, h, index, value & 0xFFFFFFFF, true)? & 0xFFFFFFFF) }
+pub fn GetClassWord<S: Sys>(s: &S, h: u64, index: u64) -> Answer { Ok(class_long(s, h, index, 0, false)? & 0xFFFF) }
+pub fn GetClassNameW<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let c = peek(w + W_CLASS);
+    give_text(s, to, room, Wide { at: peek(c + C_NAME), count: peek(c + C_NAME_COUNT) }, false)
+}
+pub fn GetClassNameA<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let c = peek(w + W_CLASS);
+    give_text(s, to, room, Wide { at: peek(c + C_NAME), count: peek(c + C_NAME_COUNT) }, true)
+}
+pub fn RealGetWindowClassW<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer { GetClassNameW(s, h, to, room) }
+pub fn RealGetWindowClassA<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer { GetClassNameA(s, h, to, room) }
+
+/// Text into a buffer of `room` units, cut to fit with its zero, as GetWindowText gives it: how many units.
+pub fn give_text<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if room == 0 || to == 0 { return Ok(0); }
+    if narrow {
+        let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
+        let n = if n > room - 1 { room - 1 } else { n };
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)?;
+        Ok(n)
+    } else {
+        let n = if w.count > room - 1 { room - 1 } else { w.count };
+        s.give(to, w.at, 2 * n)?;
+        s.w16(to + 2 * n, 0)?;
+        Ok(n)
+    }
+}
+
+// Window procedures, which are ANSI or Unicode.
+
+/// Remembers whether a procedure takes Unicode, for CallWindowProc.
+pub fn remember_proc<S: Sys>(s: &S, proc: u64, unicode: bool) {
+    if proc == 0 { return; }
+    let sc = screen(s);
+    let mut p = peek(sc + S_PROCS);
+    while p != 0 { if peek(p + 8) == proc { poke(p + 16, if unicode { 1 } else { 0 }); return; } p = peek(p); }
+    let p = keep(24);
+    poke(p, peek(sc + S_PROCS));
+    poke(p + 8, proc);
+    poke(p + 16, if unicode { 1 } else { 0 });
+    poke(sc + S_PROCS, p);
+}
+fn proc_unicode<S: Sys>(s: &S, proc: u64, otherwise: bool) -> bool {
+    if builtin_proc(s, proc) != 0 { return true; }
+    let mut p = peek(screen(s) + S_PROCS);
+    while p != 0 { if peek(p + 8) == proc { return peek(p + 16) != 0; } p = peek(p); }
+    otherwise
+}
+/// Which of Mast's own procedures an address is, by its B_ number, or 0.
+pub fn builtin_proc<S: Sys>(s: &S, proc: u64) -> u64 {
+    let procs = s.p(BUILTIN_PROCS);
+    if procs == 0 || proc == 0 { return 0; }
+    let mut k = 1u64;
+    while k < B_COUNT { if peek(procs + 8 * k) == proc { return k; } k += 1; }
+    0
+}
+
+/// Calls a window procedure: Mast's own directly, a program's in the guest, with the message's text converted when
+/// the caller and the procedure differ in ANSI and Unicode.
+pub fn call_proc<S: Sys>(s: &S, w: u64, proc: u64, proc_unicode: bool, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    let h = handle(w);
+    if proc_unicode == unicode || !converts(message) { return call_direct(s, w, h, proc, message, wp, lp); }
+    let mark = room_mark(s);
+    let r = convert_call(s, w, h, proc, message, wp, lp, unicode);
+    room_back(s, mark);
+    r
+}
+fn call_direct<S: Sys>(s: &S, w: u64, h: u64, proc: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    if proc == 0 { return Ok(0); }
+    poke(w + W_BUSY, peek(w + W_BUSY) + 1);
+    let kind = builtin_proc(s, proc);
+    let r = if kind != 0 { crate::controls::dispatch(s, kind, h, message, wp, lp) } else { s.call(proc, &[h, message & 0xFFFFFFFF, wp, lp]) };
+    poke(w + W_BUSY, peek(w + W_BUSY) - 1);
+    if peek(w + W_BUSY) == 0 && peek(w + W_FLAGS) & F_DESTROYED != 0 { give_back(w); }
+    r
+}
+fn converts(message: u64) -> bool {
+    let m = message & 0xFFFFFFFF;
+    m == WM_SETTEXT || m == WM_GETTEXT || m == WM_CHAR || m == WM_SYSCHAR || m == WM_DEADCHAR || m == WM_NCCREATE || m == WM_CREATE
+        || m == 0xC2 || m == 0x180 || m == 0x181 || m == 0x18F || m == 0x1A2 || m == 0x18C || m == 0x189
+        || m == 0x143 || m == 0x14A || m == 0x14C || m == 0x158 || m == 0x14D || m == 0x148
+}
+/// Whether a list box's or combo box's items are text, which their messages convert.
+fn items_are_text(w: u64, message: u64) -> bool {
+    let style = peek(w + W_STYLE);
+    if message >= 0x180 && message < 0x1C0 { style & 0x40 != 0 || style & 0x30 == 0 } else { style & 0x200 != 0 || style & 0x30 == 0 }
+}
+fn convert_call<S: Sys>(s: &S, w: u64, h: u64, proc: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    let m = message & 0xFFFFFFFF;
+    // The caller's text is the other kind of the procedure's: `unicode` is the caller's.
+    if m == WM_CHAR || m == WM_SYSCHAR || m == WM_DEADCHAR {
+        let c = if unicode { narrow_char(s, wp) } else { wide_char(s, wp) };
+        return call_direct(s, w, h, proc, message, c, lp);
+    }
+    if m == WM_NCCREATE || m == WM_CREATE {
+        if lp == 0 { return call_direct(s, w, h, proc, message, wp, lp); }
+        let cs = room(s, 80);
+        copy(cs, s.span(lp, 80, READ)?, 80);
+        let name = peek(cs + 56);
+        if name != 0 && name >> 16 != 0 { poke(cs + 56, convert_text(s, name, unicode)?); }
+        let class = peek(cs + 64);
+        if class != 0 && class >> 16 != 0 { poke(cs + 64, convert_text(s, class, unicode)?); }
+        return call_direct(s, w, h, proc, message, wp, cs);
+    }
+    if m == WM_GETTEXT || m == 0x189 || m == 0x148 {
+        // The procedure writes its kind into room of ours, which goes back as the caller's kind.
+        let units = if m == WM_GETTEXT { wp & 0xFFFFFFFF } else {
+            let len_message = if m == 0x189 { 0x18A } else { 0x149 };
+            call_direct(s, w, h, proc, len_message, wp, 0)? + 1
+        };
+        if m != WM_GETTEXT && !items_are_text(w, m) { return call_direct(s, w, h, proc, message, wp, lp); }
+        let size = if unicode { 2 * units + 2 } else { 2 * units + 2 };
+        let b = room(s, size + 2);
+        let n = call_direct(s, w, h, proc, message, if m == WM_GETTEXT { if unicode { 2 * units } else { units } } else { wp }, b)?;
+        if n == 0xFFFFFFFF || (n as i64) < 0 { return Ok(n); }
+        let text = if unicode {
+            let (x, _) = crate::text::widen(s, crate::text::ANSI, b, n);
+            x
+        } else { Wide { at: b, count: n } };
+        if m == WM_GETTEXT {
+            return give_text(s, lp, units, text, !unicode);
+        }
+        // LB_GETTEXT and CB_GETLBTEXT: the buffer is as long as GETTEXTLEN said.
+        return give_text(s, lp, text.count * 2 + 2, text, !unicode);
+    }
+    // The rest pass text in lParam.
+    if (m >= 0x180 && m < 0x1C0) || (m >= 0x140 && m < 0x170) {
+        if !items_are_text(w, m) { return call_direct(s, w, h, proc, message, wp, lp); }
+    }
+    if lp == 0 { return call_direct(s, w, h, proc, message, wp, lp); }
+    let t = convert_text(s, lp, unicode)?;
+    call_direct(s, w, h, proc, message, wp, t)
+}
+/// Text of the guest's turned to the other kind, in room of ours: `from_unicode` says what it is now.
+fn convert_text<S: Sys>(s: &S, at: u64, from_unicode: bool) -> Answer {
+    if from_unicode { let w = s.wide(at)?; Ok(room_text(s, w, true)) }
+    else { let w = crate::k_base::narrow_in(s, at)?; Ok(room_text(s, w, false)) }
+}
+pub fn narrow_char<S: Sys>(s: &S, c: u64) -> u64 {
+    let b = scratch(s, 4);
+    poke16(b, c & 0xFFFF);
+    let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, Wide { at: b, count: 1 }, 63);
+    if n == 1 { peek8(at) } else if n == 2 { peek8(at) | (peek8(at + 1) << 8) } else { 63 }
+}
+pub fn wide_char<S: Sys>(s: &S, c: u64) -> u64 {
+    let b = scratch(s, 4);
+    poke8(b, c & 0xFF);
+    let (w, _) = crate::text::widen(s, crate::text::ANSI, b, 1);
+    if w.count >= 1 { w.get(0) } else { c & 0xFF }
+}
+
+// Sending and posting.
+
+/// SendMessage of the runtime's own, as Unicode: to the window's procedure on its thread.
+pub fn send<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) -> Answer { send_as(s, w, message, wp, lp, true) }
+pub fn send_as<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    if w == 0 || peek(w + W_FLAGS) & F_DESTROYED != 0 { return Ok(0); }
+    let t = peek(w + W_THREAD);
+    if t != 0 && t != s.thread() { return send_across(s, w, message, wp, lp, unicode); }
+    call_proc(s, w, peek(w + W_PROC), peek(w + W_UNICODE) != 0, message, wp, lp, unicode)
+}
+
+// A message sent from another thread: its window, message and parameters, the caller's kind of text, its result,
+// whether it is done, and the event that the caller waits on.
+const SM_NEXT: u64 = 0;
+const SM_WINDOW: u64 = 8;
+const SM_MESSAGE: u64 = 16;
+const SM_W: u64 = 24;
+const SM_L: u64 = 32;
+const SM_UNICODE: u64 = 40;
+const SM_RESULT: u64 = 48;
+const SM_DONE: u64 = 56;
+const SM_EVENT: u64 = 64;
+const SM_ABANDONED: u64 = 72;
+const SM_SIZE: u64 = 80;
+
+fn send_across<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    let m = keep(SM_SIZE);
+    poke(m + SM_WINDOW, w);
+    poke(m + SM_MESSAGE, message);
+    poke(m + SM_W, wp);
+    poke(m + SM_L, lp);
+    poke(m + SM_UNICODE, if unicode { 1 } else { 0 });
+    let e = crate::object::new(crate::object::EVENT);
+    poke(e + crate::object::LIMIT, 1);
+    poke(e + crate::object::COUNT, 1);
+    poke(m + SM_EVENT, e);
+    let q = queue_of(peek(w + W_THREAD));
+    let mut link = peek(q + crate::user::Q_SENT);
+    if link == 0 { poke(q + crate::user::Q_SENT, m); } else { while peek(link + SM_NEXT) != 0 { link = peek(link + SM_NEXT); } poke(link + SM_NEXT, m); }
+    crate::user::wake_queue(s, q);
+    // While it waits, messages that others send to this thread are served, so that two threads that send to each
+    // other don't stop.
+    let own = queue_of(s.thread());
+    let list = keep(16);
+    while peek(m + SM_DONE) == 0 {
+        serve_sent(s, own)?;
+        if peek(m + SM_DONE) != 0 { break; }
+        let oe = peek(own + crate::user::Q_EVENT);
+        if peek(own + crate::user::Q_SENT) == 0 { poke(oe + crate::object::SIGNAL, 0); }
+        poke(list, e);
+        poke(list + 8, oe);
+        let r = crate::sync::wait(s, list, 2, false, crate::sync::milliseconds(5000), false)?;
+        // A window whose thread is gone answers 0.
+        if r == 0x102 && (peek(w + W_FLAGS) & F_DESTROYED != 0 || !crate::user::thread_alive(s, peek(w + W_THREAD))) { poke(m + SM_ABANDONED, 1); break; }
+    }
+    give_back(list);
+    let r = peek(m + SM_RESULT);
+    if peek(m + SM_ABANDONED) == 0 { give_back(m); }
+    Ok(r)
+}
+/// Handles the messages that other threads have sent to this one.
+pub fn serve_sent<S: Sys>(s: &S, q: u64) -> Result<(), Fault> {
+    loop {
+        let m = peek(q + crate::user::Q_SENT);
+        if m == 0 { return Ok(()); }
+        poke(q + crate::user::Q_SENT, peek(m + SM_NEXT));
+        let w = peek(m + SM_WINDOW);
+        let r = if peek(w + W_FLAGS) & F_DESTROYED != 0 { 0 } else {
+            call_proc(s, w, peek(w + W_PROC), peek(w + W_UNICODE) != 0, peek(m + SM_MESSAGE), peek(m + SM_W), peek(m + SM_L), peek(m + SM_UNICODE) != 0)?
+        };
+        if peek(m + SM_ABANDONED) != 0 { give_back(m); continue; }
+        poke(m + SM_RESULT, r);
+        poke(m + SM_DONE, 1);
+        let e = peek(m + SM_EVENT);
+        poke(e + crate::object::SIGNAL, 1);
+        crate::sync::signal(s, e);
+    }
+}
+
+fn send_message<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    if h & 0xFFFFFFFF == HWND_BROADCAST {
+        let list = top_levels(s);
+        let mut i = 0u64;
+        while peek(list + 8 * i) != 0 { let _ = send_as(s, peek(list + 8 * i), message, wp, lp, unicode)?; i += 1; }
+        give_back(list);
+        return Ok(1);
+    }
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    send_as(s, w, message, wp, lp, unicode)
+}
+pub fn SendMessageW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { send_message(s, h, message, wp, lp, true) }
+pub fn SendMessageA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { send_message(s, h, message, wp, lp, false) }
+/// SendMessageTimeout. Partial: it waits as long as SendMessage, and the result is always given.
+pub fn SendMessageTimeoutW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, _flags: u64, _time: u64, result: u64) -> Answer {
+    if record(s, h) == 0 && h & 0xFFFFFFFF != HWND_BROADCAST { return crate::k_base::fail(s, 1400); }
+    let r = send_message(s, h, message, wp, lp, true)?;
+    s.want64(result, r)?;
+    Ok(1)
+}
+pub fn SendMessageTimeoutA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, _flags: u64, _time: u64, result: u64) -> Answer {
+    if record(s, h) == 0 && h & 0xFFFFFFFF != HWND_BROADCAST { return crate::k_base::fail(s, 1400); }
+    let r = send_message(s, h, message, wp, lp, false)?;
+    s.want64(result, r)?;
+    Ok(1)
+}
+/// SendNotifyMessage: as SendMessage on the window's thread; to another thread it is posted, without waiting.
+pub fn SendNotifyMessageW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w != 0 && peek(w + W_THREAD) != s.thread() { return PostMessageW(s, h, message, wp, lp); }
+    let _ = send_message(s, h, message, wp, lp, true)?;
+    Ok(1)
+}
+pub fn SendNotifyMessageA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { SendNotifyMessageW(s, h, message, wp, lp) }
+pub fn InSendMessage<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn InSendMessageEx<S: Sys>(_s: &S, _reserved: u64) -> Answer { Ok(0) }
+pub fn ReplyMessage<S: Sys>(_s: &S, _result: u64) -> Answer { Ok(0) }
+
+pub fn post<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) {
+    let q = queue_of(peek(w + W_THREAD));
+    post_to(s, q, handle(w), message, wp, lp);
+}
+fn post_message<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    if h == 0 { return crate::user::PostThreadMessageW(s, s.t(THREAD_ID), message, wp, lp); }
+    if h & 0xFFFFFFFF == HWND_BROADCAST {
+        let list = top_levels(s);
+        let mut i = 0u64;
+        while peek(list + 8 * i) != 0 { post(s, peek(list + 8 * i), message, wp, lp); i += 1; }
+        give_back(list);
+        return Ok(1);
+    }
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    post(s, w, message, wp, lp);
+    Ok(1)
+}
+pub fn PostMessageW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { post_message(s, h, message, wp, lp) }
+pub fn PostMessageA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { post_message(s, h, message, wp, lp) }
+
+pub fn CallWindowProcW<S: Sys>(s: &S, proc: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return if proc != 0 { s.call(proc, &[h, message & 0xFFFFFFFF, wp, lp]) } else { Ok(0) }; }
+    call_proc(s, w, proc, proc_unicode(s, proc, true), message, wp, lp, true)
+}
+pub fn CallWindowProcA<S: Sys>(s: &S, proc: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return if proc != 0 { s.call(proc, &[h, message & 0xFFFFFFFF, wp, lp]) } else { Ok(0) }; }
+    call_proc(s, w, proc, proc_unicode(s, proc, false), message, wp, lp, false)
+}
+
+// Registered messages and clipboard formats share atoms from 0xC000, by name.
+pub fn atom_of<S: Sys>(s: &S, name: Wide) -> u64 {
+    let mut a = s.p(ATOMS);
+    while a != 0 {
+        if crate::text::same(Wide { at: peek(a + 8), count: peek(a + 16) }, name) { return peek(a + 24); }
+        a = peek(a);
+    }
+    let kept = keep_wide(name);
+    let a = keep(32);
+    poke(a, s.p(ATOMS));
+    poke(a + 8, kept.at);
+    poke(a + 16, kept.count);
+    let atom = peek(screen(s) + S_ATOM);
+    poke(screen(s) + S_ATOM, atom + 1);
+    poke(a + 24, atom);
+    s.set_p(ATOMS, a);
+    atom
+}
+pub fn atom_name<S: Sys>(s: &S, atom: u64) -> Option<Wide> {
+    let mut a = s.p(ATOMS);
+    while a != 0 { if peek(a + 24) == atom { return Some(Wide { at: peek(a + 8), count: peek(a + 16) }); } a = peek(a); }
+    let mut c = s.p(CLASSES);
+    while c != 0 { if peek(c + C_ATOM) == atom { return Some(Wide { at: peek(c + C_NAME), count: peek(c + C_NAME_COUNT) }); } c = peek(c + C_NEXT); }
+    None
+}
+pub fn RegisterWindowMessageW<S: Sys>(s: &S, at: u64) -> Answer { ready(s); let w = s.wide(at)?; if w.count == 0 { return crate::k_base::fail(s, 87); } Ok(atom_of(s, w)) }
+pub fn RegisterWindowMessageA<S: Sys>(s: &S, at: u64) -> Answer { ready(s); let w = crate::k_base::narrow_in(s, at)?; if w.count == 0 { return crate::k_base::fail(s, 87); } Ok(atom_of(s, w)) }
+
+// Making and ending windows.
+
+/// Where the next window of CW_USEDEFAULT goes.
+fn cascade<S: Sys>(s: &S) -> (i64, i64) {
+    let sc = screen(s);
+    let n = peek(sc + S_CASCADE);
+    poke(sc + S_CASCADE, (n + 1) % 8);
+    let wa = work_area(s);
+    (wa.l + 60 + 26 * n as i64, wa.t + 40 + 26 * n as i64)
+}
+
+/// The non-client area's widths: left, top, right and bottom, by the window's style. A top-level window with a
+/// caption has the Mac's title bar above its surface; a menu bar is in the surface.
+pub fn insets<S: Sys>(s: &S, style: u64, exstyle: u64, menu: bool, child: bool) -> (i64, i64, i64, i64) {
+    let mut l = 0i64;
+    let mut t = 0i64;
+    if !child {
+        if style & WS_CAPTION == WS_CAPTION { t = title_height(s); }
+        else if style & (WS_BORDER | WS_DLGFRAME | WS_THICKFRAME) != 0 || exstyle & WS_EX_DLGMODALFRAME != 0 { l = 1; t = 1; }
+        if menu { t += MENU_HEIGHT; }
+    } else {
+        if exstyle & WS_EX_CLIENTEDGE != 0 { l += 2; }
+        if exstyle & WS_EX_STATICEDGE != 0 { l += 1; }
+        if style & WS_THICKFRAME != 0 { l += 4; }
+        else if style & WS_DLGFRAME != 0 || exstyle & WS_EX_DLGMODALFRAME != 0 { l += 3; }
+        else if style & WS_BORDER != 0 { l += 1; }
+        t = l;
+    }
+    let (mut r, mut b) = (l, if !child && style & WS_CAPTION != WS_CAPTION { l } else if !child { 0 } else { l });
+    if style & WS_VSCROLL != 0 { r += SCROLL_SIZE; }
+    if style & WS_HSCROLL != 0 { b += SCROLL_SIZE; }
+    (l, t, r, b)
+}
+pub fn window_insets<S: Sys>(s: &S, w: u64) -> (i64, i64, i64, i64) {
+    let child = !top_level(s, w);
+    insets(s, peek(w + W_STYLE), peek(w + W_EXSTYLE), !child && peek(w + W_MENU) != 0, child)
+}
+/// The height of the Mac's title bar above a top-level window's surface, or 0.
+pub fn title_of<S: Sys>(s: &S, w: u64) -> i64 {
+    if top_level(s, w) && peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION && peek(w + W_SLOT) != 0 { title_height(s) } else { 0 }
+}
+
+/// CreateWindowEx.
+fn create<S: Sys>(s: &S, exstyle: u64, class_at: u64, name_at: u64, style: u64, x: u64, y: u64, cx: u64, cy: u64,
+                  parent_h: u64, menu: u64, instance: u64, param: u64, narrow: bool) -> Answer {
+    ready(s);
+    let cname = class_name(s, class_at, narrow)?;
+    let c = find_class(s, cname);
+    if c == 0 { return crate::k_base::fail(s, 1407); }
+    let (exstyle, mut style) = (exstyle & 0xFFFFFFFF, style & 0xFFFFFFFF);
+    let mut parent = 0u64;
+    let mut owner = 0u64;
+    let mut message_only = false;
+    if parent_h & 0xFFFFFFFF == HWND_MESSAGE & 0xFFFFFFFF { message_only = true; }
+    else if style & WS_CHILD != 0 {
+        parent = record(s, parent_h);
+        if parent == 0 { return crate::k_base::fail(s, 1406); }
+    } else if parent_h != 0 {
+        let o = record(s, parent_h);
+        if o != 0 { owner = top_of(s, o); }
+    }
+    let child = parent != 0;
+    // Overlapped windows have a caption and clip their siblings.
+    if !child && style & WS_POPUP == 0 { style |= WS_CAPTION | WS_CLIPSIBLINGS; }
+    if child { style &= !WS_POPUP; }
+    let mut exstyle = exstyle;
+    if exstyle & WS_EX_DLGMODALFRAME != 0 || (!child && style & (WS_DLGFRAME | WS_THICKFRAME) != 0) { exstyle |= WS_EX_WINDOWEDGE; }
+    let w = keep(W_SIZE);
+    let h = new_handle(s, w);
+    poke(w + W_HANDLE, h);
+    poke(w + W_CLASS, c);
+    poke(w + W_STYLE, style & !WS_VISIBLE);
+    poke(w + W_EXSTYLE, exstyle);
+    poke(w + W_THREAD, s.thread());
+    poke(w + W_PROC, peek(c + C_PROC));
+    poke(w + W_UNICODE, peek(c + C_UNICODE));
+    poke(w + W_INSTANCE, instance);
+    poke(w + W_OWNER, owner);
+    poke(w + W_UPDATE, crate::region::new());
+    let extra = peek(c + C_WND_EXTRA);
+    poke(w + W_EXTRA_SIZE, extra);
+    poke(w + W_EXTRA, keep(extra + 8));
+    if child { poke(w + W_ID, menu); } else if menu != 0 { poke(w + W_MENU, menu); }
+    else if peek(c + C_MENU) != 0 { poke(w + W_MENU, crate::menu::load_class_menu(s, peek(c + C_INSTANCE), peek(c + C_MENU), peek(c + C_UNICODE) == 0)?); }
+    if message_only { poke(w + W_FLAGS, F_MESSAGE_ONLY); }
+    // The rectangle: CW_USEDEFAULT for overlapped windows only.
+    let (mut px, mut py, mut pw, mut ph) = (signed32(x) as i64, signed32(y) as i64, signed32(cx) as i64, signed32(cy) as i64);
+    if !child && style & WS_POPUP == 0 {
+        if x & 0xFFFFFFFF == CW_USEDEFAULT { let (a, b) = cascade(s); px = a; py = b; }
+        if cx & 0xFFFFFFFF == CW_USEDEFAULT {
+            let wa = work_area(s);
+            pw = wa.width() * 3 / 5;
+            ph = wa.height() * 3 / 5;
+        }
+    } else {
+        if x & 0xFFFFFFFF == CW_USEDEFAULT { px = 0; py = 0; }
+        if cx & 0xFFFFFFFF == CW_USEDEFAULT { pw = 0; ph = 0; }
+    }
+    if pw < 0 { pw = 0; }
+    if ph < 0 { ph = 0; }
+    poke(w + W_X, px as u64);
+    poke(w + W_Y, py as u64);
+    poke(w + W_W, pw as u64);
+    poke(w + W_H, ph as u64);
+    // Into the tree: children at the bottom of their siblings, top-level windows on top.
+    let p = if child { parent } else if message_only { message_root(s) } else { desktop(s) };
+    poke(w + W_PARENT, p);
+    if child { link_last(p, w); } else { link_first(p, w); }
+    let (l, t, r, b) = window_insets(s, w);
+    poke(w + W_CL, l as u64); poke(w + W_CT, t as u64);
+    poke(w + W_CR, most_i(pw - r, l) as u64); poke(w + W_CB, most_i(ph - b, t) as u64);
+    if !child && !message_only { host_window(s, w); }
+    gen_bump(s);
+    // WM_NCCREATE, WM_NCCALCSIZE and WM_CREATE, with CREATESTRUCT.
+    let mark = room_mark(s);
+    let cs = room(s, 80);
+    poke(cs, param);
+    poke(cs + 8, instance);
+    poke(cs + 16, menu);
+    poke(cs + 24, parent_h);
+    poke32(cs + 32, ph as u64);
+    poke32(cs + 36, pw as u64);
+    poke32(cs + 40, py as u64);
+    poke32(cs + 44, px as u64);
+    poke32(cs + 48, style);
+    poke(cs + 56, name_at);
+    poke(cs + 64, class_at);
+    poke32(cs + 72, exstyle);
+    let unicode = !narrow;
+    if send_as(s, w, WM_NCCREATE, 0, cs, unicode)? == 0 { room_back(s, mark); end(s, w)?; return crate::k_base::fail(s, 1400); }
+    if record(s, h) == 0 { room_back(s, mark); return Ok(0); }
+    calc_client(s, w)?;
+    if send_as(s, w, WM_CREATE, 0, cs, unicode)? as u32 == 0xFFFFFFFF { room_back(s, mark); end(s, w)?; return crate::k_base::fail(s, 1400); }
+    room_back(s, mark);
+    if record(s, h) == 0 { return Ok(0); }
+    let _ = send(s, w, WM_SIZE, 0, client_size_lparam(w))?;
+    let _ = send(s, w, WM_MOVE, 0, pack(peek(w + W_X) as i64 + peek(w + W_CL) as i64, peek(w + W_Y) as i64 + peek(w + W_CT) as i64))?;
+    if child && exstyle & WS_EX_NOPARENTNOTIFY == 0 {
+        let _ = send(s, parent, WM_PARENTNOTIFY, WM_CREATE | ((peek(w + W_ID) & 0xFFFF) << 16), h)?;
+    }
+    if record(s, h) == 0 { return Ok(0); }
+    if style & WS_VISIBLE != 0 {
+        let how = if style & WS_MAXIMIZE != 0 { 3 } else if style & WS_MINIMIZE != 0 { 6 } else { 5 };
+        show(s, w, how)?;
+    }
+    Ok(h)
+}
+fn most_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+pub fn pack(x: i64, y: i64) -> u64 { ((x as u64) & 0xFFFF) | (((y as u64) & 0xFFFF) << 16) }
+pub fn client_size_lparam(w: u64) -> u64 {
+    let cw = peek(w + W_CR) as i64 - peek(w + W_CL) as i64;
+    let ch = peek(w + W_CB) as i64 - peek(w + W_CT) as i64;
+    pack(if cw < 0 { 0 } else { cw }, if ch < 0 { 0 } else { ch })
+}
+/// A window of one of Mast's own classes, made by the runtime itself (menus' popups, dialogs' controls).
+pub fn create_builtin<S: Sys>(s: &S, kind: u64, exstyle: u64, name: u64, style: u64, x: i64, y: i64, cx: i64, cy: i64, parent: u64, id: u64, param: u64) -> Answer {
+    ready(s);
+    let c = class_by_builtin(s, kind);
+    if c == 0 { return crate::k_base::fail(s, 1407); }
+    create(s, exstyle, peek(c + C_ATOM), name, style, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, (cx as u64) & 0xFFFFFFFF, (cy as u64) & 0xFFFFFFFF, parent, id, 0, param, false)
+}
+pub fn CreateWindowExW<S: Sys>(s: &S, exstyle: u64, class: u64, name: u64, style: u64, x: u64, y: u64, cx: u64, cy: u64, parent: u64, menu: u64, instance: u64, param: u64) -> Answer {
+    create(s, exstyle, class, name, style, x, y, cx, cy, parent, menu, instance, param, false)
+}
+pub fn CreateWindowExA<S: Sys>(s: &S, exstyle: u64, class: u64, name: u64, style: u64, x: u64, y: u64, cx: u64, cy: u64, parent: u64, menu: u64, instance: u64, param: u64) -> Answer {
+    create(s, exstyle, class, name, style, x, y, cx, cy, parent, menu, instance, param, true)
+}
+
+/// The host's window of a top-level window: made hidden, with the Mac's frame that the style asks for.
+fn host_window<S: Sys>(s: &S, w: u64) {
+    start_ui(s);
+    let style = peek(w + W_STYLE);
+    let ex = peek(w + W_EXSTYLE);
+    let mut flags = 0u64;
+    if style & WS_CAPTION == WS_CAPTION { flags |= 1 | 4; }
+    if style & WS_THICKFRAME != 0 && style & WS_CAPTION == WS_CAPTION { flags |= 2; }
+    if style & WS_MINIMIZEBOX != 0 { flags |= 8; }
+    if ex & WS_EX_TOOLWINDOW != 0 { flags |= 16; }
+    if ex & WS_EX_TOPMOST != 0 { flags |= 32; }
+    if style & WS_POPUP != 0 { flags |= 64; }
+    let title = title_height(s);
+    let (x, y, cw, ch) = (peek(w + W_X) as i64, peek(w + W_Y) as i64, peek(w + W_W) as i64, peek(w + W_H) as i64);
+    let t = if flags & 1 != 0 { title } else { 0 };
+    let slot = s.ui(UI_WINDOW_NEW, handle(w), pack32(x, y + t), pack32(cw, most_i(ch - t, 1)), flags, 0, 0);
+    poke(w + W_SLOT, slot);
+    resize_surface(s, w);
+}
+pub const WS_MINIMIZEBOX: u64 = 0x20000;
+pub const WS_MAXIMIZEBOX: u64 = 0x10000;
+fn pack32(a: i64, b: i64) -> u64 { ((a as u64) & 0xFFFFFFFF) | (((b as u64) & 0xFFFFFFFF) << 32) }
+/// A top-level window's surface, the size of its rectangle without the Mac's title bar, keeping what fits.
+fn resize_surface<S: Sys>(s: &S, w: u64) {
+    if !top_level(s, w) || peek(w + W_FLAGS) & F_MESSAGE_ONLY != 0 { return; }
+    let t = title_of(s, w);
+    let nw = most_i(peek(w + W_W) as i64, 1) as u64;
+    let nh = most_i(peek(w + W_H) as i64 - t, 1) as u64;
+    let (ow, oh, old) = (peek(w + W_SW), peek(w + W_SH), peek(w + W_PIXELS));
+    if nw == ow && nh == oh && old != 0 { return; }
+    let p = keep(4 * nw * nh);
+    fill(p, 0xFF, 4 * nw * nh);
+    if old != 0 {
+        let cw = if nw < ow { nw } else { ow };
+        let ch = if nh < oh { nh } else { oh };
+        let mut row = 0u64;
+        while row < ch { copy(p + 4 * nw * row, old + 4 * ow * row, 4 * cw); row += 1; }
+        give_back(old);
+    }
+    poke(w + W_PIXELS, p);
+    poke(w + W_SW, nw);
+    poke(w + W_SH, nh);
+}
+
+fn link_first(p: u64, w: u64) {
+    let first = peek(p + W_CHILD);
+    poke(w + W_NEXT, first);
+    poke(w + W_PREV, 0);
+    if first != 0 { poke(first + W_PREV, w); }
+    poke(p + W_CHILD, w);
+}
+fn link_last(p: u64, w: u64) {
+    let mut last = peek(p + W_CHILD);
+    if last == 0 { link_first(p, w); return; }
+    while peek(last + W_NEXT) != 0 { last = peek(last + W_NEXT); }
+    poke(last + W_NEXT, w);
+    poke(w + W_PREV, last);
+    poke(w + W_NEXT, 0);
+}
+fn link_after(after: u64, w: u64) {
+    let next = peek(after + W_NEXT);
+    poke(w + W_NEXT, next);
+    poke(w + W_PREV, after);
+    if next != 0 { poke(next + W_PREV, w); }
+    poke(after + W_NEXT, w);
+}
+fn unlink(w: u64) {
+    let p = peek(w + W_PARENT);
+    let (prev, next) = (peek(w + W_PREV), peek(w + W_NEXT));
+    if prev != 0 { poke(prev + W_NEXT, next); } else if p != 0 { poke(p + W_CHILD, next); }
+    if next != 0 { poke(next + W_PREV, prev); }
+    poke(w + W_NEXT, 0);
+    poke(w + W_PREV, 0);
+}
+
+/// WM_NCCALCSIZE: the client area that the window's procedure gives for its rectangle.
+pub fn calc_client<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    let mark = room_mark(s);
+    let r = room(s, 16);
+    let (x, y, ww, wh) = (peek(w + W_X) as i64, peek(w + W_Y) as i64, peek(w + W_W) as i64, peek(w + W_H) as i64);
+    poke32(r, x as u64); poke32(r + 4, y as u64); poke32(r + 8, (x + ww) as u64); poke32(r + 12, (y + wh) as u64);
+    let _ = send(s, w, WM_NCCALCSIZE, 0, r)?;
+    let (l, t, rr, b) = (signed32(peek32(r)) as i64 - x, signed32(peek32(r + 4)) as i64 - y, signed32(peek32(r + 8)) as i64 - x, signed32(peek32(r + 12)) as i64 - y);
+    room_back(s, mark);
+    poke(w + W_CL, l as u64); poke(w + W_CT, t as u64);
+    poke(w + W_CR, most_i(rr, l) as u64); poke(w + W_CB, most_i(b, t) as u64);
+    Ok(())
+}
+
+/// DestroyWindow's work: the owned windows and the children first gone, WM_DESTROY down the tree and
+/// WM_NCDESTROY up it, and the record freed once no message for it is being handled.
+fn end<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    if peek(w + W_FLAGS) & (F_DESTROYING | F_DESTROYED) != 0 { return Ok(()); }
+    poke(w + W_FLAGS, peek(w + W_FLAGS) | F_DESTROYING);
+    let h = handle(w);
+    if top_level(s, w) {
+        // Owned windows go first.
+        let list = top_levels(s);
+        let mut i = 0u64;
+        while peek(list + 8 * i) != 0 { let o = peek(list + 8 * i); if peek(o + W_OWNER) == w { end(s, o)?; } i += 1; }
+        give_back(list);
+    }
+    if peek(w + W_STYLE) & WS_VISIBLE != 0 {
+        set_pos(s, w, 0, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE, false)?;
+    }
+    if !top_level(s, w) && peek(w + W_EXSTYLE) & WS_EX_NOPARENTNOTIFY == 0 {
+        let p = peek(w + W_PARENT);
+        let _ = send(s, p, WM_PARENTNOTIFY, WM_DESTROY | ((peek(w + W_ID) & 0xFFFF) << 16), h)?;
+    }
+    destroy_messages(s, w)?;
+    Ok(())
+}
+fn destroy_messages<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    let h = handle(w);
+    if s.p(FOCUS) == w { s.set_p(FOCUS, 0); }
+    if s.p(CAPTURE) == w { s.set_p(CAPTURE, 0); }
+    let _ = send(s, w, WM_DESTROY, 0, 0)?;
+    // Children, which WM_DESTROY may have taken already.
+    loop {
+        let mut c = peek(w + W_CHILD);
+        while c != 0 && peek(c + W_FLAGS) & F_DESTROYED != 0 { c = peek(c + W_NEXT); }
+        if c == 0 { break; }
+        poke(c + W_FLAGS, peek(c + W_FLAGS) | F_DESTROYING);
+        destroy_messages(s, c)?;
+    }
+    let _ = send(s, w, WM_NCDESTROY, 0, 0)?;
+    crate::timers::kill_window(s, w);
+    crate::caret::window_gone(s, w);
+    if s.p(ACTIVE) == w {
+        s.set_p(ACTIVE, 0);
+        let o = peek(w + W_OWNER);
+        if o != 0 && record(s, handle(o)) != 0 { let _ = set_active(s, o)?; }
+    }
+    if s.p(FOCUS) == w { s.set_p(FOCUS, 0); }
+    let slot = peek(w + W_SLOT);
+    if slot != 0 { s.ui(UI_WINDOW_DESTROY, slot, 0, 0, 0, 0, 0); }
+    unlink(w);
+    // Whose owner this was are owned by none.
+    free_handle(s, h);
+    crate::gdi::window_gone(s, w);
+    crate::region::free(peek(w + W_UPDATE));
+    if peek(w + W_PIXELS) != 0 { give_back(peek(w + W_PIXELS)); }
+    if peek(w + W_EXTRA) != 0 { give_back(peek(w + W_EXTRA)); }
+    if peek(w + W_TEXT) != 0 { give_back(peek(w + W_TEXT)); }
+    crate::controls::window_gone(s, w);
+    poke(w + W_FLAGS, peek(w + W_FLAGS) | F_DESTROYED);
+    gen_bump(s);
+    if peek(w + W_BUSY) == 0 { give_back(w); }
+    Ok(())
+}
+pub fn DestroyWindow<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if peek(w + W_THREAD) != s.thread() { return crate::k_base::fail(s, 5); }
+    end(s, w)?;
+    Ok(1)
+}
+
+/// All top-level windows in order from the top, as a kept list ended by 0.
+pub fn top_levels<S: Sys>(s: &S) -> u64 { children_list(desktop(s)) }
+pub fn children_list(p: u64) -> u64 {
+    let mut n = 0u64;
+    let mut c = peek(p + W_CHILD);
+    while c != 0 { n += 1; c = peek(c + W_NEXT); }
+    let list = keep(8 * n + 8);
+    let mut i = 0u64;
+    c = peek(p + W_CHILD);
+    while c != 0 { poke(list + 8 * i, c); i += 1; c = peek(c + W_NEXT); }
+    list
+}
+
+// Showing, moving and sizing.
+
+/// ShowWindow's commands.
+pub fn show<S: Sys>(s: &S, w: u64, how: u64) -> Answer {
+    let was = peek(w + W_STYLE) & WS_VISIBLE != 0;
+    let top = top_level(s, w);
+    let how = how & 0xFFFFFFFF;
+    match how {
+        0 => {
+            if !was { return Ok(0); }
+            let _ = send(s, w, WM_SHOWWINDOW, 0, 0)?;
+            set_pos(s, w, 0, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE, false)?;
+            if top && s.p(ACTIVE) == w {
+                let o = peek(w + W_OWNER);
+                if o != 0 { set_active(s, o)?; } else { s.set_p(ACTIVE, 0); }
+            }
+        }
+        2 | 6 | 7 | 11 => {
+            if !was { let _ = send(s, w, WM_SHOWWINDOW, 1, 0)?; }
+            if top {
+                save_normal(w);
+                poke(w + W_STYLE, peek(w + W_STYLE) | WS_MINIMIZE | WS_VISIBLE);
+                poke(w + W_FLAGS, peek(w + W_FLAGS) | F_MINIMIZED);
+                let slot = peek(w + W_SLOT);
+                if slot != 0 { s.ui(UI_WINDOW_SHOW, slot, 3, 0, 0, 0, 0); }
+                let _ = send(s, w, WM_SIZE, 1, 0)?;
+            } else {
+                set_pos(s, w, 0, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE, false)?;
+            }
+        }
+        3 => {
+            if !was { let _ = send(s, w, WM_SHOWWINDOW, 1, 0)?; }
+            if top {
+                if peek(w + W_FLAGS) & F_MAXIMIZED == 0 { save_normal(w); }
+                poke(w + W_STYLE, (peek(w + W_STYLE) | WS_MAXIMIZE) & !WS_MINIMIZE);
+                poke(w + W_FLAGS, (peek(w + W_FLAGS) | F_MAXIMIZED) & !F_MINIMIZED);
+                let wa = work_area(s);
+                set_pos(s, w, 0, wa.l, wa.t, wa.width(), wa.height(), SWP_SHOWWINDOW | SWP_NOZORDER | SWP_FRAMECHANGED, false)?;
+                activate_shown(s, w)?;
+            } else {
+                set_pos(s, w, 0, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER, false)?;
+            }
+        }
+        9 => {
+            if !was { let _ = send(s, w, WM_SHOWWINDOW, 1, 0)?; }
+            let f = peek(w + W_FLAGS);
+            if top && f & (F_MINIMIZED | F_MAXIMIZED) != 0 {
+                poke(w + W_STYLE, peek(w + W_STYLE) & !(WS_MINIMIZE | WS_MAXIMIZE));
+                poke(w + W_FLAGS, f & !(F_MINIMIZED | F_MAXIMIZED));
+                let slot = peek(w + W_SLOT);
+                if f & F_MINIMIZED != 0 && slot != 0 { s.ui(UI_WINDOW_SHOW, slot, 5, 0, 0, 0, 0); }
+                let (x, y, ww, wh) = (peek(w + W_NORMAL_X) as i64, peek(w + W_NORMAL_Y) as i64, peek(w + W_NORMAL_W) as i64, peek(w + W_NORMAL_H) as i64);
+                set_pos(s, w, 0, x, y, ww, wh, SWP_SHOWWINDOW | SWP_NOZORDER | SWP_FRAMECHANGED, false)?;
+            } else {
+                set_pos(s, w, 0, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER, false)?;
+            }
+            if top { activate_shown(s, w)?; }
+        }
+        _ => {
+            // SW_SHOWNORMAL 1, SW_SHOW 5, SW_SHOWNA 8, SW_SHOWNOACTIVATE 4, SW_SHOWDEFAULT 10.
+            if !was { let _ = send(s, w, WM_SHOWWINDOW, 1, 0)?; }
+            if record(s, handle(w)) == 0 { return Ok(0); }
+            // A child isn't activated, and keeps its place among its siblings: a dialog's order is its Tab order.
+            let activate = how != 4 && how != 8 && top;
+            let flags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | if activate { 0 } else { SWP_NOACTIVATE | SWP_NOZORDER };
+            set_pos(s, w, 0, 0, 0, 0, 0, flags, false)?;
+            if top && activate { activate_shown(s, w)?; }
+        }
+    }
+    Ok(if was { 1 } else { 0 })
+}
+fn save_normal(w: u64) {
+    for f in [W_X, W_Y, W_W, W_H].iter() { poke(w + *f + (W_NORMAL_X - W_X), peek(w + *f)); }
+}
+fn activate_shown<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    if peek(w + W_EXSTYLE) & WS_EX_NOACTIVATE != 0 || peek(w + W_FLAGS) & F_MESSAGE_ONLY != 0 { return Ok(()); }
+    set_active(s, w)?;
+    Ok(())
+}
+pub fn ShowWindow<S: Sys>(s: &S, h: u64, how: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    // The first ShowWindow of the program's main window takes the startup information's command.
+    let how = if how & 0xFFFFFFFF == 10 { 1 } else { how };
+    show(s, w, how)
+}
+pub fn ShowWindowAsync<S: Sys>(s: &S, h: u64, how: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if peek(w + W_THREAD) != s.thread() { post(s, w, 0x7FFF0001, how, 0); return Ok(1); }
+    show(s, w, how)
+}
+pub fn ShowOwnedPopups<S: Sys>(_s: &S, _h: u64, _show: u64) -> Answer { Ok(1) }
+
+/// SetWindowPos's work. `from_host` is a change that AppKit made, which doesn't go back to it.
+pub fn set_pos<S: Sys>(s: &S, w: u64, after: u64, x: i64, y: i64, cx: i64, cy: i64, flags: u64, from_host: bool) -> Result<(), Fault> {
+    let mut flags = flags & 0xFFFF;
+    let (mut x, mut y, mut cx, mut cy) = (x, y, cx, cy);
+    let mut after = after;
+    let (ox, oy, ow, oh) = (peek(w + W_X) as i64, peek(w + W_Y) as i64, peek(w + W_W) as i64, peek(w + W_H) as i64);
+    if flags & SWP_NOMOVE != 0 { x = ox; y = oy; }
+    if flags & SWP_NOSIZE != 0 { cx = ow; cy = oh; }
+    if cx < 0 { cx = 0; }
+    if cy < 0 { cy = 0; }
+    let h = handle(w);
+    let mark = room_mark(s);
+    let pos = room(s, 40);
+    if flags & SWP_NOSENDCHANGING == 0 {
+        poke(pos, h); poke(pos + 8, after);
+        poke32(pos + 16, x as u64); poke32(pos + 20, y as u64); poke32(pos + 24, cx as u64); poke32(pos + 28, cy as u64);
+        poke32(pos + 32, flags);
+        let _ = send(s, w, WM_WINDOWPOSCHANGING, 0, pos)?;
+        if record(s, h) == 0 { room_back(s, mark); return Ok(()); }
+        after = peek(pos + 8);
+        x = signed32(peek32(pos + 16)) as i64; y = signed32(peek32(pos + 20)) as i64;
+        cx = signed32(peek32(pos + 24)) as i64; cy = signed32(peek32(pos + 28)) as i64;
+        flags = peek32(pos + 32);
+        if flags & SWP_NOMOVE != 0 { x = ox; y = oy; }
+        if flags & SWP_NOSIZE != 0 { cx = ow; cy = oh; }
+    }
+    let moved = x != ox || y != oy;
+    let sized = cx != ow || cy != oh;
+    let was_visible = peek(w + W_STYLE) & WS_VISIBLE != 0;
+    let top = top_level(s, w);
+    // What the window covered before, for its parent to paint again.
+    let old_rect = rect_in_parent(w);
+    poke(w + W_X, x as u64); poke(w + W_Y, y as u64); poke(w + W_W, cx as u64); poke(w + W_H, cy as u64);
+    if sized || moved || flags & SWP_FRAMECHANGED != 0 { calc_client(s, w)?; }
+    if flags & SWP_SHOWWINDOW != 0 { poke(w + W_STYLE, peek(w + W_STYLE) | WS_VISIBLE); }
+    if flags & SWP_HIDEWINDOW != 0 { poke(w + W_STYLE, peek(w + W_STYLE) & !WS_VISIBLE); }
+    let visible = peek(w + W_STYLE) & WS_VISIBLE != 0;
+    if flags & SWP_NOZORDER == 0 { reorder(s, w, after); }
+    gen_bump(s);
+    if top {
+        if sized || flags & SWP_FRAMECHANGED != 0 { resize_surface(s, w); }
+        let slot = peek(w + W_SLOT);
+        if slot != 0 && !from_host {
+            let t = title_of(s, w);
+            if moved || sized { s.ui(UI_WINDOW_FRAME, slot, pack32(x, y + t), pack32(cx, most_i(cy - t, 1)), 0, 0, 0); }
+            if visible && !was_visible {
+                s.ui(UI_WINDOW_SHOW, slot, if flags & SWP_NOACTIVATE != 0 { 2 } else { 1 }, 0, 0, 0, 0);
+                poke(w + W_FLAGS, peek(w + W_FLAGS) | F_SHOWN);
+            }
+            if !visible && was_visible { s.ui(UI_WINDOW_SHOW, slot, 0, 0, 0, 0, 0); }
+            if flags & SWP_NOZORDER == 0 && visible { s.ui(UI_WINDOW_ORDER, slot, if after == 1 { 0 } else { 1 }, 0, 0, 0, 0); }
+        }
+    }
+    // What to paint again.
+    if flags & SWP_NOREDRAW == 0 {
+        if visible && (sized || moved || flags & SWP_FRAMECHANGED != 0 || !was_visible) {
+            crate::paint::invalidate_all(s, w, true);
+        }
+        if !top && (was_visible && (moved || sized || !visible)) {
+            let p = peek(w + W_PARENT);
+            crate::paint::invalidate_parent_area(s, p, old_rect);
+        }
+    }
+    if record(s, h) == 0 { room_back(s, mark); return Ok(()); }
+    poke(pos, h); poke(pos + 8, after);
+    poke32(pos + 16, x as u64); poke32(pos + 20, y as u64); poke32(pos + 24, cx as u64); poke32(pos + 28, cy as u64);
+    let mut done = flags;
+    if !moved { done |= SWP_NOMOVE; }
+    if !sized { done |= SWP_NOSIZE; }
+    poke32(pos + 32, done);
+    let _ = send(s, w, WM_WINDOWPOSCHANGED, 0, pos)?;
+    room_back(s, mark);
+    Ok(())
+}
+/// The window's rectangle in its parent's client coordinates; a top-level window's on the screen.
+pub fn rect_in_parent(w: u64) -> Rect {
+    let (x, y, ww, wh) = (peek(w + W_X) as i64, peek(w + W_Y) as i64, peek(w + W_W) as i64, peek(w + W_H) as i64);
+    Rect::new(x, y, x + ww, y + wh)
+}
+/// Moves a window in its siblings' order: HWND_TOP 0, HWND_BOTTOM 1, HWND_TOPMOST -1, HWND_NOTOPMOST -2, or after
+/// a sibling.
+fn reorder<S: Sys>(s: &S, w: u64, after: u64) {
+    let p = peek(w + W_PARENT);
+    let a = after & 0xFFFFFFFF;
+    if a == 0xFFFFFFFF { poke(w + W_EXSTYLE, peek(w + W_EXSTYLE) | WS_EX_TOPMOST); }
+    if a == 0xFFFFFFFE { poke(w + W_EXSTYLE, peek(w + W_EXSTYLE) & !WS_EX_TOPMOST); }
+    if a == 0 || a == 0xFFFFFFFF || a == 0xFFFFFFFE { unlink(w); link_first(p, w); return; }
+    if a == 1 { unlink(w); link_last(p, w); return; }
+    let o = record(s, after);
+    if o == 0 || o == w || peek(o + W_PARENT) != p { return; }
+    unlink(w);
+    link_after(o, w);
+}
+pub fn SetWindowPos<S: Sys>(s: &S, h: u64, after: u64, x: u64, y: u64, cx: u64, cy: u64, flags: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    set_pos(s, w, after, signed32(x) as i64, signed32(y) as i64, signed32(cx) as i64, signed32(cy) as i64, flags, false)?;
+    if flags & SWP_NOACTIVATE == 0 && top_level(s, w) && peek(w + W_STYLE) & WS_VISIBLE != 0 && flags & SWP_SHOWWINDOW != 0 { activate_shown(s, w)?; }
+    Ok(1)
+}
+pub fn MoveWindow<S: Sys>(s: &S, h: u64, x: u64, y: u64, cx: u64, cy: u64, repaint: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | if repaint & 0xFFFFFFFF == 0 { SWP_NOREDRAW } else { 0 };
+    set_pos(s, w, 0, signed32(x) as i64, signed32(y) as i64, signed32(cx) as i64, signed32(cy) as i64, flags, false)?;
+    Ok(1)
+}
+pub fn BringWindowToTop<S: Sys>(s: &S, h: u64) -> Answer { SetWindowPos(s, h, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) }
+// BeginDeferWindowPos and its kin do each change at once.
+pub fn BeginDeferWindowPos<S: Sys>(_s: &S, _count: u64) -> Answer { Ok(0x4D41) }
+pub fn DeferWindowPos<S: Sys>(s: &S, info: u64, h: u64, after: u64, x: u64, y: u64, cx: u64, cy: u64, flags: u64) -> Answer {
+    let _ = SetWindowPos(s, h, after, x, y, cx, cy, flags)?;
+    Ok(info)
+}
+pub fn EndDeferWindowPos<S: Sys>(_s: &S, _info: u64) -> Answer { Ok(1) }
+
+// Where windows are.
+
+/// The screen's coordinates of a window's top left.
+pub fn window_origin<S: Sys>(s: &S, w: u64) -> (i64, i64) {
+    if top_level(s, w) || peek(w + W_PARENT) == 0 { return (peek(w + W_X) as i64, peek(w + W_Y) as i64); }
+    let (px, py) = client_origin(s, peek(w + W_PARENT));
+    (px + peek(w + W_X) as i64, py + peek(w + W_Y) as i64)
+}
+/// The screen's coordinates of a window's client area's top left.
+pub fn client_origin<S: Sys>(s: &S, w: u64) -> (i64, i64) {
+    if w == desktop(s) { return (0, 0); }
+    let (x, y) = window_origin(s, w);
+    (x + peek(w + W_CL) as i64, y + peek(w + W_CT) as i64)
+}
+/// A window's place in its top-level window's surface, and the top-level window.
+pub fn surface_origin<S: Sys>(s: &S, w: u64) -> (i64, i64, u64) {
+    let top = top_of(s, w);
+    let (x, y) = window_origin(s, w);
+    (x - peek(top + W_X) as i64, y - peek(top + W_Y) as i64 - title_of(s, top), top)
+}
+pub fn client_rect(w: u64) -> Rect { Rect::new(0, 0, peek(w + W_CR) as i64 - peek(w + W_CL) as i64, peek(w + W_CB) as i64 - peek(w + W_CT) as i64) }
+fn give_rect<S: Sys>(s: &S, to: u64, r: Rect) -> Result<(), Fault> {
+    let p = s.span(to, 16, WRITE)?;
+    poke32(p, r.l as u64); poke32(p + 4, r.t as u64); poke32(p + 8, r.r as u64); poke32(p + 12, r.b as u64);
+    Ok(())
+}
+pub fn read_rect<S: Sys>(s: &S, at: u64) -> Result<Rect, Fault> {
+    let p = s.span(at, 16, READ)?;
+    Ok(Rect::new(signed32(peek32(p)) as i64, signed32(peek32(p + 4)) as i64, signed32(peek32(p + 8)) as i64, signed32(peek32(p + 12)) as i64))
+}
+pub fn write_rect<S: Sys>(s: &S, to: u64, r: Rect) -> Result<(), Fault> { give_rect(s, to, r) }
+pub fn GetWindowRect<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let (x, y) = window_origin(s, w);
+    give_rect(s, to, Rect::new(x, y, x + peek(w + W_W) as i64, y + peek(w + W_H) as i64))?;
+    Ok(1)
+}
+pub fn GetClientRect<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    give_rect(s, to, client_rect(w))?;
+    Ok(1)
+}
+fn map_points<S: Sys>(s: &S, from: u64, to: u64, at: u64, count: u64) -> Answer {
+    let (fx, fy) = if from == 0 { (0, 0) } else { let w = record(s, from); if w == 0 { return crate::k_base::fail(s, 1400); } client_origin(s, w) };
+    let (tx, ty) = if to == 0 { (0, 0) } else { let w = record(s, to); if w == 0 { return crate::k_base::fail(s, 1400); } client_origin(s, w) };
+    let (dx, dy) = (fx - tx, fy - ty);
+    let p = s.span(at, 8 * count, WRITE)?;
+    let mut i = 0u64;
+    while i < count {
+        poke32(p + 8 * i, (signed32(peek32(p + 8 * i)) as i64 + dx) as u64);
+        poke32(p + 8 * i + 4, (signed32(peek32(p + 8 * i + 4)) as i64 + dy) as u64);
+        i += 1;
+    }
+    Ok(((dx as u64) & 0xFFFF) | (((dy as u64) & 0xFFFF) << 16))
+}
+pub fn MapWindowPoints<S: Sys>(s: &S, from: u64, to: u64, at: u64, count: u64) -> Answer { map_points(s, from, to, at, count & 0xFFFFFFFF) }
+pub fn ClientToScreen<S: Sys>(s: &S, h: u64, at: u64) -> Answer { map_points(s, h, 0, at, 1)?; Ok(1) }
+pub fn ScreenToClient<S: Sys>(s: &S, h: u64, at: u64) -> Answer { map_points(s, 0, h, at, 1)?; Ok(1) }
+
+/// The visible window deepest in the tree at a point of the screen, from a window down: what mouse input goes to.
+pub fn window_at<S: Sys>(s: &S, w: u64, x: i64, y: i64, skip_disabled: bool) -> u64 {
+    let mut c = peek(w + W_CHILD);
+    let (cx, cy) = client_origin(s, w);
+    if client_rect(w).has(x - cx, y - cy) {
+        while c != 0 {
+            let style = peek(c + W_STYLE);
+            if style & WS_VISIBLE != 0 && rect_in_parent(c).has(x - cx, y - cy) && !(skip_disabled && style & WS_DISABLED != 0) && !transparent(c) {
+                return window_at(s, c, x, y, skip_disabled);
+            }
+            c = peek(c + W_NEXT);
+        }
+    }
+    w
+}
+/// Static controls without SS_NOTIFY let the mouse through, as their WM_NCHITTEST's HTTRANSPARENT does. So do
+/// group boxes.
+fn transparent(w: u64) -> bool {
+    let k = builtin_of(w);
+    let style = peek(w + W_STYLE);
+    (k == B_STATIC && style & 0x100 == 0) || (k == B_BUTTON && style & 0xF == 7) || peek(w + W_EXSTYLE) & WS_EX_TRANSPARENT != 0
+}
+pub fn WindowFromPoint<S: Sys>(s: &S, point: u64) -> Answer {
+    let (x, y) = (signed32(point & 0xFFFFFFFF) as i64, signed32(point >> 32) as i64);
+    let mut t = peek(desktop(s) + W_CHILD);
+    while t != 0 {
+        if peek(t + W_STYLE) & WS_VISIBLE != 0 && rect_in_parent(t).has(x, y) { return Ok(handle(window_at(s, t, x, y, false))); }
+        t = peek(t + W_NEXT);
+    }
+    Ok(0)
+}
+pub fn ChildWindowFromPointEx<S: Sys>(s: &S, h: u64, point: u64, flags: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let (x, y) = (signed32(point & 0xFFFFFFFF) as i64, signed32(point >> 32) as i64);
+    if !client_rect(w).has(x, y) { return Ok(0); }
+    let mut c = peek(w + W_CHILD);
+    while c != 0 {
+        let style = peek(c + W_STYLE);
+        let skip = (flags & 1 != 0 && style & WS_VISIBLE == 0) || (flags & 2 != 0 && style & WS_DISABLED != 0) || (flags & 4 != 0 && transparent(c));
+        if !skip && rect_in_parent(c).has(x, y) { return Ok(handle(c)); }
+        c = peek(c + W_NEXT);
+    }
+    Ok(h)
+}
+pub fn ChildWindowFromPoint<S: Sys>(s: &S, h: u64, point: u64) -> Answer { ChildWindowFromPointEx(s, h, point, 0) }
+pub fn RealChildWindowFromPoint<S: Sys>(s: &S, h: u64, point: u64) -> Answer { ChildWindowFromPointEx(s, h, point, 1) }
+
+/// AdjustWindowRect(Ex): the window's rectangle for a client area.
+pub fn AdjustWindowRectEx<S: Sys>(s: &S, at: u64, style: u64, menu: u64, exstyle: u64) -> Answer {
+    let r = read_rect(s, at)?;
+    let child = style & WS_CHILD != 0;
+    let mut style = style & 0xFFFFFFFF;
+    if !child && style & WS_POPUP == 0 { style |= WS_CAPTION; }
+    let (l, t, rr, b) = insets(s, style & !(WS_VSCROLL | WS_HSCROLL), exstyle, menu & 0xFFFFFFFF != 0, child);
+    give_rect(s, at, Rect::new(r.l - l, r.t - t, r.r + rr, r.b + b))?;
+    Ok(1)
+}
+pub fn AdjustWindowRect<S: Sys>(s: &S, at: u64, style: u64, menu: u64) -> Answer { AdjustWindowRectEx(s, at, style, menu, 0) }
+pub fn AdjustWindowRectExForDpi<S: Sys>(s: &S, at: u64, style: u64, menu: u64, exstyle: u64, _dpi: u64) -> Answer { AdjustWindowRectEx(s, at, style, menu, exstyle) }
+
+// Relations.
+
+pub fn IsWindow<S: Sys>(s: &S, h: u64) -> Answer { Ok(if record(s, h) != 0 { 1 } else { 0 }) }
+pub fn IsWindowVisible<S: Sys>(s: &S, h: u64) -> Answer {
+    let mut w = record(s, h);
+    if w == 0 { return Ok(0); }
+    while w != 0 && w != desktop(s) && w != message_root(s) {
+        if peek(w + W_STYLE) & WS_VISIBLE == 0 { return Ok(0); }
+        w = peek(w + W_PARENT);
+    }
+    Ok(1)
+}
+pub fn IsWindowEnabled<S: Sys>(s: &S, h: u64) -> Answer { let w = record(s, h); Ok(if w != 0 && peek(w + W_STYLE) & WS_DISABLED == 0 { 1 } else { 0 }) }
+pub fn IsWindowUnicode<S: Sys>(s: &S, h: u64) -> Answer { let w = record(s, h); Ok(if w != 0 && peek(w + W_UNICODE) != 0 { 1 } else { 0 }) }
+pub fn IsIconic<S: Sys>(s: &S, h: u64) -> Answer { let w = record(s, h); Ok(if w != 0 && peek(w + W_STYLE) & WS_MINIMIZE != 0 { 1 } else { 0 }) }
+pub fn IsZoomed<S: Sys>(s: &S, h: u64) -> Answer { let w = record(s, h); Ok(if w != 0 && peek(w + W_STYLE) & WS_MAXIMIZE != 0 { 1 } else { 0 }) }
+pub fn IsChild<S: Sys>(s: &S, parent: u64, h: u64) -> Answer {
+    let p = record(s, parent);
+    let mut w = record(s, h);
+    if p == 0 || w == 0 { return Ok(0); }
+    while w != 0 && peek(w + W_STYLE) & WS_CHILD != 0 {
+        w = peek(w + W_PARENT);
+        if w == p { return Ok(1); }
+    }
+    Ok(0)
+}
+pub fn EnableWindow<S: Sys>(s: &S, h: u64, enable: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let was_disabled = peek(w + W_STYLE) & WS_DISABLED != 0;
+    let enable = enable & 0xFFFFFFFF != 0;
+    if enable == was_disabled {
+        if enable { poke(w + W_STYLE, peek(w + W_STYLE) & !WS_DISABLED); } else { poke(w + W_STYLE, peek(w + W_STYLE) | WS_DISABLED); }
+        if !enable {
+            if s.p(FOCUS) != 0 && (s.p(FOCUS) == w || IsChild(s, h, handle(s.p(FOCUS)))? != 0) { set_focus(s, 0)?; }
+            if s.p(CAPTURE) == w { s.set_p(CAPTURE, 0); }
+        }
+        let _ = send(s, w, WM_ENABLE, if enable { 1 } else { 0 }, 0)?;
+        crate::paint::invalidate_all(s, w, true);
+    }
+    Ok(if was_disabled { 1 } else { 0 })
+}
+pub fn GetParent<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if peek(w + W_STYLE) & WS_CHILD != 0 { return Ok(handle(peek(w + W_PARENT))); }
+    Ok(handle(peek(w + W_OWNER)))
+}
+/// GetAncestor: GA_PARENT 1, GA_ROOT 2, GA_ROOTOWNER 3.
+pub fn GetAncestor<S: Sys>(s: &S, h: u64, kind: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 || w == desktop(s) { return Ok(0); }
+    match kind & 0xFFFFFFFF {
+        1 => Ok(handle(peek(w + W_PARENT))),
+        2 => Ok(handle(top_of(s, w))),
+        _ => { let mut t = top_of(s, w); while peek(t + W_OWNER) != 0 { t = peek(t + W_OWNER); } Ok(handle(t)) }
+    }
+}
+pub fn SetParent<S: Sys>(s: &S, h: u64, parent: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let old = peek(w + W_PARENT);
+    let p = if parent == 0 { desktop(s) } else { let p = record(s, parent); if p == 0 { return crate::k_base::fail(s, 1400); } p };
+    let visible = peek(w + W_STYLE) & WS_VISIBLE != 0;
+    if visible { show(s, w, 0)?; }
+    unlink(w);
+    poke(w + W_PARENT, p);
+    link_first(p, w);
+    if p != desktop(s) && peek(w + W_SLOT) != 0 { s.ui(UI_WINDOW_DESTROY, peek(w + W_SLOT), 0, 0, 0, 0, 0); poke(w + W_SLOT, 0); }
+    if p == desktop(s) && peek(w + W_SLOT) == 0 { host_window(s, w); }
+    gen_bump(s);
+    if visible { show(s, w, 5)?; }
+    Ok(handle(old))
+}
+/// GetWindow: GW_HWNDFIRST 0, GW_HWNDLAST 1, GW_HWNDNEXT 2, GW_HWNDPREV 3, GW_OWNER 4, GW_CHILD 5, GW_ENABLEDPOPUP 6.
+pub fn GetWindow<S: Sys>(s: &S, h: u64, kind: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let p = peek(w + W_PARENT);
+    Ok(handle(match kind & 0xFFFFFFFF {
+        0 => if p != 0 { peek(p + W_CHILD) } else { w },
+        1 => { let mut x = w; while peek(x + W_NEXT) != 0 { x = peek(x + W_NEXT); } x }
+        2 => peek(w + W_NEXT),
+        3 => peek(w + W_PREV),
+        4 => peek(w + W_OWNER),
+        5 => peek(w + W_CHILD),
+        _ => 0,
+    }))
+}
+pub fn GetTopWindow<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = if h == 0 { desktop(s) } else { record(s, h) };
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    Ok(handle(peek(w + W_CHILD)))
+}
+pub fn GetNextWindow<S: Sys>(s: &S, h: u64, kind: u64) -> Answer { GetWindow(s, h, kind) }
+pub fn GetDesktopWindow<S: Sys>(s: &S) -> Answer { Ok(handle(desktop(s))) }
+pub fn GetShellWindow<S: Sys>(s: &S) -> Answer { Ok(handle(desktop(s))) }
+pub fn GetLastActivePopup<S: Sys>(_s: &S, h: u64) -> Answer { Ok(h) }
+pub fn GetWindowThreadProcessId<S: Sys>(s: &S, h: u64, process: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    s.want32(process, s.id() & !3)?;
+    let t = peek(w + W_THREAD);
+    Ok(if t != 0 { peek(t + THREAD_ID) } else { s.t(THREAD_ID) })
+}
+pub fn GetDlgItem<S: Sys>(s: &S, h: u64, id: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let mut c = peek(w + W_CHILD);
+    while c != 0 { if peek(c + W_ID) & 0xFFFFFFFF == id & 0xFFFFFFFF { return Ok(handle(c)); } c = peek(c + W_NEXT); }
+    crate::k_base::fail(s, 1421)
+}
+pub fn GetDlgCtrlID<S: Sys>(s: &S, h: u64) -> Answer { let w = record(s, h); if w == 0 { return crate::k_base::fail(s, 1400); } Ok(peek(w + W_ID) & 0xFFFFFFFF) }
+pub fn SetDlgCtrlID<S: Sys>(s: &S, h: u64, id: u64) -> Answer { let w = record(s, h); if w == 0 { return crate::k_base::fail(s, 1400); } let old = peek(w + W_ID); poke(w + W_ID, id); Ok(old) }
+
+/// The windows that EnumWindows, EnumChildWindows and EnumThreadWindows go through, listed before the first call.
+fn each<S: Sys>(s: &S, list: u64, proc: u64, lp: u64) -> Answer {
+    let mut i = 0u64;
+    while peek(list + 8 * i) != 0 {
+        let w = peek(list + 8 * i);
+        i += 1;
+        if record(s, handle(w)) == 0 { continue; }
+        if s.call(proc, &[handle(w), lp])? & 0xFFFFFFFF == 0 { give_back(list); return Ok(0); }
+    }
+    give_back(list);
+    Ok(1)
+}
+pub fn EnumWindows<S: Sys>(s: &S, proc: u64, lp: u64) -> Answer { let l = top_levels(s); each(s, l, proc, lp)?; Ok(1) }
+pub fn EnumThreadWindows<S: Sys>(s: &S, id: u64, proc: u64, lp: u64) -> Answer {
+    let all = top_levels(s);
+    let mut i = 0u64;
+    let mut j = 0u64;
+    while peek(all + 8 * i) != 0 {
+        let w = peek(all + 8 * i);
+        let t = peek(w + W_THREAD);
+        if t != 0 && peek(t + THREAD_ID) == id & 0xFFFFFFFF { poke(all + 8 * j, w); j += 1; }
+        i += 1;
+    }
+    poke(all + 8 * j, 0);
+    each(s, all, proc, lp)
+}
+pub fn EnumChildWindows<S: Sys>(s: &S, h: u64, proc: u64, lp: u64) -> Answer {
+    let p = if h == 0 { desktop(s) } else { record(s, h) };
+    if p == 0 { return crate::k_base::fail(s, 1400); }
+    // All below it, parents before their children.
+    let mut n = 0u64;
+    count_below(p, &mut n);
+    let list = keep(8 * n + 8);
+    let mut i = 0u64;
+    list_below(p, list, &mut i);
+    poke(list + 8 * i, 0);
+    each(s, list, proc, lp)
+}
+fn count_below(p: u64, n: &mut u64) { let mut c = peek(p + W_CHILD); while c != 0 { *n += 1; count_below(c, n); c = peek(c + W_NEXT); } }
+fn list_below(p: u64, list: u64, i: &mut u64) { let mut c = peek(p + W_CHILD); while c != 0 { poke(list + 8 * *i, c); *i += 1; list_below(c, list, i); c = peek(c + W_NEXT); } }
+pub fn EnumDesktopWindows<S: Sys>(s: &S, _desk: u64, proc: u64, lp: u64) -> Answer { EnumWindows(s, proc, lp) }
+
+/// FindWindow(Ex): by class and title, either of which may be absent.
+fn find<S: Sys>(s: &S, parent: u64, after: u64, class_at: u64, title_at: u64, narrow: bool) -> Answer {
+    let p = if parent == 0 || parent & 0xFFFFFFFF == HWND_MESSAGE & 0xFFFFFFFF { if parent == 0 { desktop(s) } else { message_root(s) } } else { record(s, parent) };
+    if p == 0 { return crate::k_base::fail(s, 1400); }
+    let class = if class_at == 0 { 0 } else { let n = class_name(s, class_at, narrow)?; let c = find_class(s, n); if c == 0 { return crate::k_base::fail(s, 1407) } c };
+    let title = if title_at == 0 { None } else if narrow { Some(crate::k_base::narrow_in(s, title_at)?) } else { Some(s.wide(title_at)?) };
+    let mut c = if after == 0 { peek(p + W_CHILD) } else { let a = record(s, after); if a == 0 { 0 } else { peek(a + W_NEXT) } };
+    while c != 0 {
+        let fits_class = class == 0 || peek(c + W_CLASS) == class;
+        let fits_title = match title { None => true, Some(t) => crate::text::same(Wide { at: peek(c + W_TEXT), count: peek(c + W_TEXT_COUNT) }, t) };
+        if fits_class && fits_title { return Ok(handle(c)); }
+        c = peek(c + W_NEXT);
+    }
+    crate::k_base::fail(s, 1400)
+}
+pub fn FindWindowW<S: Sys>(s: &S, class: u64, title: u64) -> Answer { find(s, 0, 0, class, title, false) }
+pub fn FindWindowA<S: Sys>(s: &S, class: u64, title: u64) -> Answer { find(s, 0, 0, class, title, true) }
+pub fn FindWindowExW<S: Sys>(s: &S, parent: u64, after: u64, class: u64, title: u64) -> Answer { find(s, parent, after, class, title, false) }
+pub fn FindWindowExA<S: Sys>(s: &S, parent: u64, after: u64, class: u64, title: u64) -> Answer { find(s, parent, after, class, title, true) }
+
+// Text.
+
+pub fn window_text(w: u64) -> Wide { Wide { at: peek(w + W_TEXT), count: peek(w + W_TEXT_COUNT) } }
+/// Sets a window's own text, which a top-level window's Mac title shows.
+pub fn set_text<S: Sys>(s: &S, w: u64, t: Wide) {
+    let old = peek(w + W_TEXT);
+    let kept = keep_wide(t);
+    poke(w + W_TEXT, kept.at);
+    poke(w + W_TEXT_COUNT, kept.count);
+    if old != 0 { give_back(old); }
+    let slot = peek(w + W_SLOT);
+    if slot != 0 { s.ui(UI_WINDOW_TITLE, slot, kept.at, kept.count, 0, 0, 0); }
+}
+pub fn SetWindowTextW<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    Ok(if send_as(s, w, WM_SETTEXT, 0, at, true)? != 0 { 1 } else { 0 })
+}
+pub fn SetWindowTextA<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    Ok(if send_as(s, w, WM_SETTEXT, 0, at, false)? != 0 { 1 } else { 0 })
+}
+pub fn GetWindowTextW<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if room & 0xFFFFFFFF == 0 { return Ok(0); }
+    // Another process's windows give their own text; here every window is ours, whose procedure answers.
+    send_as(s, w, WM_GETTEXT, room & 0xFFFFFFFF, to, true)
+}
+pub fn GetWindowTextA<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if room & 0xFFFFFFFF == 0 { return Ok(0); }
+    send_as(s, w, WM_GETTEXT, room & 0xFFFFFFFF, to, false)
+}
+pub fn GetWindowTextLengthW<S: Sys>(s: &S, h: u64) -> Answer { let w = record(s, h); if w == 0 { return crate::k_base::fail(s, 1400); } send_as(s, w, WM_GETTEXTLENGTH, 0, 0, true) }
+pub fn GetWindowTextLengthA<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let n = send_as(s, w, WM_GETTEXTLENGTH, 0, 0, false)?;
+    // ANSI text may take two bytes a character.
+    Ok(if peek(w + W_UNICODE) != 0 { 2 * n } else { n })
+}
+pub fn InternalGetWindowText<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    give_text(s, to, room, window_text(w), false)
+}
+
+// Window longs: GWLP_WNDPROC -4, GWLP_HINSTANCE -6, GWLP_HWNDPARENT -8, GWLP_ID -12, GWL_STYLE -16,
+// GWL_EXSTYLE -20, GWLP_USERDATA -21; from 0, the extra bytes.
+fn window_long<S: Sys>(s: &S, h: u64, index: u64, value: u64, set: bool, size: u64, unicode: bool) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let index = signed32(index) as i64;
+    if index >= 0 {
+        let i = index as u64;
+        if i + size > peek(w + W_EXTRA_SIZE) { return crate::k_base::fail(s, 1413); }
+        let at = peek(w + W_EXTRA) + i;
+        let old = if size == 8 { peek(at) } else { peek32(at) };
+        if set { if size == 8 { poke(at, value); } else { poke32(at, value); } }
+        return Ok(old);
+    }
+    let old = match index {
+        -4 => peek(w + W_PROC),
+        -6 => peek(w + W_INSTANCE),
+        -8 => handle(peek(w + W_OWNER)),
+        -12 => peek(w + W_ID),
+        -16 => peek(w + W_STYLE),
+        -20 => peek(w + W_EXSTYLE),
+        -21 => peek(w + W_USERDATA),
+        _ => return crate::k_base::fail(s, 1413),
+    };
+    if set {
+        match index {
+            -4 => { poke(w + W_PROC, value); poke(w + W_UNICODE, if unicode { 1 } else { 0 }); remember_proc(s, value, unicode); }
+            -6 => poke(w + W_INSTANCE, value),
+            -8 => { let o = record(s, value); poke(w + W_OWNER, o); }
+            -12 => poke(w + W_ID, value),
+            -16 | -20 => {
+                let mark = room_mark(s);
+                let ss = room(s, 8);
+                poke32(ss, old); poke32(ss + 4, value & 0xFFFFFFFF);
+                let which = if index == -16 { 0xFFFFFFF0 } else { 0xFFFFFFEC };
+                let _ = send(s, w, WM_STYLECHANGING, which, ss)?;
+                let new = peek32(ss + 4);
+                // WS_VISIBLE and WS_CHILD's change take effect on the window's state too.
+                if index == -16 { poke(w + W_STYLE, new); } else { poke(w + W_EXSTYLE, new); }
+                let _ = send(s, w, WM_STYLECHANGED, which, ss)?;
+                room_back(s, mark);
+                gen_bump(s);
+            }
+            _ => poke(w + W_USERDATA, value),
+        }
+    }
+    Ok(if size == 4 { old & 0xFFFFFFFF } else { old })
+}
+pub fn GetWindowLongPtrW<S: Sys>(s: &S, h: u64, index: u64) -> Answer { window_long(s, h, index, 0, false, 8, true) }
+pub fn GetWindowLongPtrA<S: Sys>(s: &S, h: u64, index: u64) -> Answer { window_long(s, h, index, 0, false, 8, false) }
+pub fn SetWindowLongPtrW<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { window_long(s, h, index, value, true, 8, true) }
+pub fn SetWindowLongPtrA<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { window_long(s, h, index, value, true, 8, false) }
+pub fn GetWindowLongW<S: Sys>(s: &S, h: u64, index: u64) -> Answer { window_long(s, h, index, 0, false, 4, true) }
+pub fn GetWindowLongA<S: Sys>(s: &S, h: u64, index: u64) -> Answer { window_long(s, h, index, 0, false, 4, false) }
+pub fn SetWindowLongW<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { window_long(s, h, index, value & 0xFFFFFFFF, true, 4, true) }
+pub fn SetWindowLongA<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer { window_long(s, h, index, value & 0xFFFFFFFF, true, 4, false) }
+pub fn GetWindowWord<S: Sys>(s: &S, h: u64, index: u64) -> Answer { Ok(window_long(s, h, index, 0, false, 4, true)? & 0xFFFF) }
+pub fn SetWindowWord<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let i = index & 0xFFFFFFFF;
+    if i + 2 > peek(w + W_EXTRA_SIZE) { return crate::k_base::fail(s, 1413); }
+    let at = peek(w + W_EXTRA) + i;
+    let old = peek16(at);
+    poke16(at, value & 0xFFFF);
+    Ok(old)
+}
+/// A long of the window's for the runtime's own controls.
+pub fn extra_at(w: u64, i: u64) -> u64 { peek(w + W_EXTRA) + i }
+
+// Properties: by an atom or a name.
+fn prop_key<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<u64, Fault> {
+    if at >> 16 == 0 { return Ok(at & 0xFFFF); }
+    let w = if narrow { crate::k_base::narrow_in(s, at)? } else { s.wide(at)? };
+    Ok(atom_of(s, w))
+}
+fn prop<S: Sys>(s: &S, h: u64, key: u64, value: u64, what: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let mut link = 0u64;
+    let mut p = peek(w + W_PROPS);
+    while p != 0 && peek(p + 8) != key { link = p; p = peek(p); }
+    match what {
+        0 => Ok(if p == 0 { 0 } else { peek(p + 16) }),
+        1 => {
+            if p == 0 { let n = keep(24); poke(n, peek(w + W_PROPS)); poke(n + 8, key); poke(w + W_PROPS, n); p = n; }
+            poke(p + 16, value);
+            Ok(1)
+        }
+        _ => {
+            if p == 0 { return Ok(0); }
+            let v = peek(p + 16);
+            if link == 0 { poke(w + W_PROPS, peek(p)); } else { poke(link, peek(p)); }
+            give_back(p);
+            Ok(v)
+        }
+    }
+}
+pub fn SetPropW<S: Sys>(s: &S, h: u64, at: u64, value: u64) -> Answer { let k = prop_key(s, at, false)?; prop(s, h, k, value, 1) }
+pub fn SetPropA<S: Sys>(s: &S, h: u64, at: u64, value: u64) -> Answer { let k = prop_key(s, at, true)?; prop(s, h, k, value, 1) }
+pub fn GetPropW<S: Sys>(s: &S, h: u64, at: u64) -> Answer { let k = prop_key(s, at, false)?; prop(s, h, k, 0, 0) }
+pub fn GetPropA<S: Sys>(s: &S, h: u64, at: u64) -> Answer { let k = prop_key(s, at, true)?; prop(s, h, k, 0, 0) }
+pub fn RemovePropW<S: Sys>(s: &S, h: u64, at: u64) -> Answer { let k = prop_key(s, at, false)?; prop(s, h, k, 0, 2) }
+pub fn RemovePropA<S: Sys>(s: &S, h: u64, at: u64) -> Answer { let k = prop_key(s, at, true)?; prop(s, h, k, 0, 2) }
+
+// Placement.
+
+/// WINDOWPLACEMENT: length 0, flags 4, showCmd 8, ptMinPosition 12, ptMaxPosition 20, rcNormalPosition 28.
+pub fn GetWindowPlacement<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let f = peek(w + W_FLAGS);
+    s.w32(to + 4, 0)?;
+    s.w32(to + 8, if f & F_MINIMIZED != 0 { 2 } else if f & F_MAXIMIZED != 0 { 3 } else if peek(w + W_STYLE) & WS_VISIBLE != 0 { 1 } else { 0 })?;
+    s.w64(to + 12, 0xFFFFFFFFFFFFFFFF)?;
+    s.w64(to + 20, 0xFFFFFFFFFFFFFFFF)?;
+    let r = if f & (F_MINIMIZED | F_MAXIMIZED) != 0 {
+        let (x, y) = (peek(w + W_NORMAL_X) as i64, peek(w + W_NORMAL_Y) as i64);
+        Rect::new(x, y, x + peek(w + W_NORMAL_W) as i64, y + peek(w + W_NORMAL_H) as i64)
+    } else { rect_in_parent(w) };
+    give_rect(s, to + 28, r)?;
+    Ok(1)
+}
+pub fn SetWindowPlacement<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let how = s.r32(at + 8)?;
+    let r = read_rect(s, at + 28)?;
+    set_pos(s, w, 0, r.l, r.t, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE, false)?;
+    save_normal(w);
+    let _ = show(s, w, how)?;
+    Ok(1)
+}
+/// WINDOWINFO: cbSize 0, rcWindow 4, rcClient 20, dwStyle 36, dwExStyle 40, dwWindowStatus 44, cxWindowBorders 48,
+/// cyWindowBorders 52, atomWindowType 56, wCreatorVersion 58.
+pub fn GetWindowInfo<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let (x, y) = window_origin(s, w);
+    give_rect(s, to + 4, Rect::new(x, y, x + peek(w + W_W) as i64, y + peek(w + W_H) as i64))?;
+    let (cx, cy) = client_origin(s, w);
+    let c = client_rect(w);
+    give_rect(s, to + 20, c.moved(cx, cy))?;
+    s.w32(to + 36, peek(w + W_STYLE))?;
+    s.w32(to + 40, peek(w + W_EXSTYLE))?;
+    s.w32(to + 44, if s.p(ACTIVE) == w { 1 } else { 0 })?;
+    s.w32(to + 48, peek(w + W_CL))?;
+    s.w32(to + 52, peek(w + W_CL))?;
+    s.w16(to + 56, peek(peek(w + W_CLASS) + C_ATOM))?;
+    s.w16(to + 58, 0x0500)?;
+    Ok(1)
+}
+
+// Focus, activation and capture.
+
+/// SetFocus's work: WM_KILLFOCUS to the old, WM_SETFOCUS to the new. The new window's top-level window is
+/// activated first.
+pub fn set_focus<S: Sys>(s: &S, w: u64) -> Answer {
+    let old = s.p(FOCUS);
+    if w == old { return Ok(handle(old)); }
+    if w != 0 {
+        if peek(w + W_STYLE) & WS_DISABLED != 0 { return Ok(0); }
+        let top = top_of(s, w);
+        if s.p(ACTIVE) != top { set_active(s, top)?; }
+        if s.p(FOCUS) == w { return Ok(handle(old)); }
+    }
+    let old = s.p(FOCUS);
+    s.set_p(FOCUS, w);
+    if w != 0 { let top = top_of(s, w); poke(top + W_FOCUS_CHILD, w); }
+    if old != 0 && record(s, handle(old)) != 0 { let _ = send(s, old, WM_KILLFOCUS, handle(w), 0)?; }
+    if w != 0 && s.p(FOCUS) == w { let _ = send(s, w, WM_SETFOCUS, handle(old), 0)?; }
+    Ok(handle(old))
+}
+pub fn SetFocus<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return set_focus(s, 0); }
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    set_focus(s, w)
+}
+pub fn GetFocus<S: Sys>(s: &S) -> Answer { Ok(handle(s.p(FOCUS))) }
+/// Activation's work: WM_NCACTIVATE and WM_ACTIVATE to the old and the new, WM_ACTIVATEAPP the first time.
+pub fn set_active<S: Sys>(s: &S, w: u64) -> Answer {
+    let old = s.p(ACTIVE);
+    if w == old { return Ok(handle(old)); }
+    s.set_p(ACTIVE, w);
+    if old != 0 && record(s, handle(old)) != 0 {
+        let _ = send(s, old, WM_NCACTIVATE, 0, handle(w))?;
+        let _ = send(s, old, WM_ACTIVATE, 0, handle(w))?;
+        let f = s.p(FOCUS);
+        if f != 0 && top_of(s, f) == old { s.set_p(FOCUS, 0); let _ = send(s, f, WM_KILLFOCUS, 0, 0)?; }
+    }
+    if w == 0 { return Ok(handle(old)); }
+    let sc = screen(s);
+    if peek(sc + S_ACTIVE_APP) == 0 {
+        poke(sc + S_ACTIVE_APP, 1);
+        let _ = send(s, w, WM_ACTIVATEAPP, 1, 0)?;
+    }
+    let _ = send(s, w, WM_NCACTIVATE, 1, handle(old))?;
+    let minimized = if peek(w + W_STYLE) & WS_MINIMIZE != 0 { 1u64 << 16 } else { 0 };
+    let _ = send(s, w, WM_ACTIVATE, 1 | minimized, handle(old))?;
+    let slot = peek(w + W_SLOT);
+    if slot != 0 { s.ui(UI_ACTIVATE, slot, 0, 0, 0, 0, 0); }
+    Ok(handle(old))
+}
+pub fn SetActiveWindow<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    set_active(s, top_of(s, w))
+}
+pub fn GetActiveWindow<S: Sys>(s: &S) -> Answer { Ok(handle(s.p(ACTIVE))) }
+pub fn GetForegroundWindow<S: Sys>(s: &S) -> Answer { Ok(handle(s.p(ACTIVE))) }
+pub fn SetForegroundWindow<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    set_active(s, top_of(s, w))?;
+    Ok(1)
+}
+pub fn AllowSetForegroundWindow<S: Sys>(_s: &S, _id: u64) -> Answer { Ok(1) }
+pub fn LockSetForegroundWindow<S: Sys>(_s: &S, _code: u64) -> Answer { Ok(1) }
+pub fn SetCapture<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    let old = s.p(CAPTURE);
+    s.set_p(CAPTURE, w);
+    if old != 0 && old != w { let _ = send(s, old, WM_CAPTURECHANGED, 0, h)?; }
+    Ok(handle(old))
+}
+pub fn ReleaseCapture<S: Sys>(s: &S) -> Answer {
+    let old = s.p(CAPTURE);
+    s.set_p(CAPTURE, 0);
+    if old != 0 { let _ = send(s, old, WM_CAPTURECHANGED, 0, 0)?; }
+    Ok(1)
+}
+pub fn GetCapture<S: Sys>(s: &S) -> Answer { Ok(handle(s.p(CAPTURE))) }
+pub fn FlashWindow<S: Sys>(_s: &S, _h: u64, _invert: u64) -> Answer { Ok(0) }
+pub fn FlashWindowEx<S: Sys>(_s: &S, _info: u64) -> Answer { Ok(0) }
+pub fn CloseWindow<S: Sys>(s: &S, h: u64) -> Answer { ShowWindow(s, h, 6)?; Ok(1) }
+pub fn OpenIcon<S: Sys>(s: &S, h: u64) -> Answer { ShowWindow(s, h, 9)?; Ok(1) }
+
+// The message loop.
+
+/// The next message for the thread: messages that others send are handled first, then AppKit's pending changes,
+/// then the posted and input messages, then WM_PAINT, then WM_TIMER. Surfaces that changed are shown before
+/// waiting.
+pub fn next<S: Sys>(s: &S, to: u64, h: u64, low: u64, high: u64, remove: bool, wait: bool) -> Result<bool, Fault> {
+    let q = queue_of(s.thread());
+    let filter = if h == 0 || h & 0xFFFFFFFF == 0xFFFFFFFF { 0 } else { record(s, h) };
+    let window_filter = if h & 0xFFFFFFFF == 0xFFFFFFFF { 0xFFFFFFFFFFFFFFFF } else { h };
+    loop {
+        serve_sent(s, q)?;
+        pending(s)?;
+        if crate::user::take(s, q, window_filter, low, high, remove, to)? {
+            if s.r32(to + 44)? == RAW {
+                if !translate(s, to)? { if !remove { let _ = crate::user::take(s, q, window_filter, low, high, true, to)?; } continue; }
+            }
+            return Ok(true);
+        }
+        let fits = |m: u64| -> bool { (low == 0 && high == 0) || (m >= low && m <= high) };
+        if fits(WM_PAINT) && h & 0xFFFFFFFF != 0xFFFFFFFF {
+            let p = crate::paint::needs_paint(s, filter);
+            if p != 0 { give_message(s, to, handle(p), WM_PAINT, 0, 0)?; return Ok(true); }
+        }
+        if fits(WM_TIMER) {
+            if let Some((w, id, proc)) = crate::timers::due(s, filter, remove) {
+                give_message(s, to, handle(w), WM_TIMER, id, proc)?;
+                return Ok(true);
+            }
+        }
+        present(s);
+        if !wait { return Ok(false); }
+        let e = peek(q + crate::user::Q_EVENT);
+        poke(e + crate::object::SIGNAL, 0);
+        let limit = crate::timers::wait_limit(s);
+        let _ = crate::sync::wait(s, crate::sync::one(s, e), 1, false, limit, true)?;
+    }
+}
+fn give_message<S: Sys>(s: &S, to: u64, h: u64, message: u64, wp: u64, lp: u64) -> Result<(), Fault> {
+    let p = s.span(to, 48, WRITE)?;
+    fill(p, 0, 48);
+    poke(p, h);
+    poke32(p + 8, message);
+    poke(p + 16, wp);
+    poke(p + 24, lp);
+    poke32(p + 32, (s.ticks() / 10000) & 0xFFFFFFFF);
+    let i = input(s);
+    poke32(p + 36, peek(i + I_CURSOR_X));
+    poke32(p + 40, peek(i + I_CURSOR_Y));
+    Ok(())
+}
+/// Shows the surfaces of this thread's windows that changed.
+pub fn present<S: Sys>(s: &S) {
+    let mut t = peek(desktop(s) + W_CHILD);
+    while t != 0 {
+        let f = peek(t + W_FLAGS);
+        if f & F_DIRTY != 0 && peek(t + W_THREAD) == s.thread() {
+            poke(t + W_FLAGS, f & !F_DIRTY);
+            let slot = peek(t + W_SLOT);
+            if slot != 0 && peek(t + W_PIXELS) != 0 {
+                s.ui(UI_PRESENT, slot, peek(t + W_PIXELS), pack32(peek(t + W_SW) as i64, peek(t + W_SH) as i64), 4 * peek(t + W_SW), 0, 0);
+            }
+        }
+        t = peek(t + W_NEXT);
+    }
+    poke(screen(s) + S_LAST_PRESENT, s.ticks());
+}
+/// Shows changed surfaces if the last showing was a frame ago, for programs that draw without waiting.
+pub fn present_now_and_then<S: Sys>(s: &S) {
+    if s.ticks() - peek(screen(s) + S_LAST_PRESENT) > 160000 { present(s); }
+}
+
+/// AppKit's changes to this thread's top-level windows: moves, sizes, activation, minimizing.
+fn pending<S: Sys>(s: &S) -> Result<(), Fault> {
+    let mut t = peek(desktop(s) + W_CHILD);
+    while t != 0 {
+        let next_window = peek(t + W_NEXT);
+        let f = peek(t + W_FLAGS);
+        if f & F_PENDING != 0 && peek(t + W_THREAD) == s.thread() {
+            poke(t + W_FLAGS, f & !F_PENDING);
+            if f & (F_SIZE | F_MOVE) != 0 && f & F_MINIMIZED == 0 {
+                let ti = title_of(s, t);
+                let (x, y, ww, wh) = (peek(t + W_HOST_X) as i64, peek(t + W_HOST_Y) as i64 - ti, peek(t + W_HOST_W) as i64, peek(t + W_HOST_H) as i64 + ti);
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE | if f & F_SIZE == 0 { SWP_NOSIZE } else { 0 } | if f & F_MOVE == 0 { SWP_NOMOVE } else { 0 };
+                set_pos(s, t, 0, x, y, ww, wh, flags, true)?;
+                if f & F_SIZE != 0 { crate::paint::update_now(s, t)?; }
+            }
+            if f & F_MINIMIZE != 0 {
+                poke(t + W_STYLE, peek(t + W_STYLE) | WS_MINIMIZE);
+                poke(t + W_FLAGS, peek(t + W_FLAGS) | F_MINIMIZED);
+                let _ = send(s, t, WM_SIZE, 1, 0)?;
+            }
+            if f & F_RESTORE != 0 {
+                poke(t + W_STYLE, peek(t + W_STYLE) & !WS_MINIMIZE);
+                poke(t + W_FLAGS, peek(t + W_FLAGS) & !F_MINIMIZED);
+                let _ = send(s, t, WM_SIZE, 0, client_size_lparam(t))?;
+                crate::paint::invalidate_all(s, t, true);
+            }
+            if f & F_ACTIVATE != 0 && record(s, handle(t)) != 0 {
+                set_active(s, t)?;
+                // The focus comes back to where it was.
+                let fc = peek(t + W_FOCUS_CHILD);
+                if s.p(FOCUS) == 0 && fc != 0 && record(s, handle(fc)) != 0 && top_of(s, fc) == t { set_focus(s, fc)?; }
+            }
+            if f & F_DEACTIVATE != 0 && s.p(ACTIVE) == t {
+                // Another of this process's windows may be the one that became active.
+                let _ = send(s, t, WM_NCACTIVATE, 0, 0)?;
+                let _ = send(s, t, WM_ACTIVATE, 0, 0)?;
+                let fo = s.p(FOCUS);
+                if fo != 0 && top_of(s, fo) == t { s.set_p(FOCUS, 0); let _ = send(s, fo, WM_KILLFOCUS, 0, 0)?; }
+                s.set_p(ACTIVE, 0);
+                if s.p(CAPTURE) != 0 { let c = s.p(CAPTURE); s.set_p(CAPTURE, 0); let _ = send(s, c, WM_CAPTURECHANGED, 0, 0)?; }
+            }
+        }
+        t = next_window;
+    }
+    Ok(())
+}
+
+/// Makes Windows' message of raw input in place: the mouse's to the window under it or with the capture, in its
+/// client's coordinates or as a non-client message; keys to the window with the focus. False if it goes nowhere.
+fn translate<S: Sys>(s: &S, to: u64) -> Result<bool, Fault> {
+    let p = s.span(to, 48, WRITE)?;
+    let top = record(s, peek(p));
+    poke32(p + 44, 0);
+    let message = peek32(p + 8);
+    if top == 0 { return Ok(false); }
+    let i = input(s);
+    if message >= WM_KEYDOWN && message <= WM_SYSCHAR {
+        let f = s.p(FOCUS);
+        let target = if f != 0 && top_of(s, f) == top { f } else { top };
+        poke(p, handle(target));
+        return Ok(true);
+    }
+    // The mouse: lParam has the screen's point, wParam the MK_ flags.
+    let (x, y) = (signed32(peek(p + 24) & 0xFFFFFFFF) as i64, signed32(peek(p + 24) >> 32) as i64);
+    let capture = s.p(CAPTURE);
+    let target = if capture != 0 && peek(capture + W_THREAD) == s.thread() { capture } else { window_at(s, top, x, y, true) };
+    // A disabled window, or one under a modal one, takes no input.
+    if peek(target + W_STYLE) & WS_DISABLED != 0 && capture == 0 { return Ok(false); }
+    let h = handle(target);
+    // TrackMouseEvent's WM_MOUSELEAVE when the mouse goes to another window.
+    let tracked = peek(i + I_TRACKED);
+    if tracked != 0 && tracked != target && record(s, handle(tracked)) != 0 {
+        poke(i + I_TRACKED, 0);
+        post(s, tracked, WM_MOUSELEAVE, 0, 0);
+    }
+    if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
+        let f = s.p(FOCUS);
+        let wt = if peek(target + W_STYLE) & WS_DISABLED == 0 { target } else if f != 0 { f } else { top };
+        poke(p, handle(wt));
+        poke(p + 24, pack(x, y));
+        return Ok(true);
+    }
+    let hit = if capture != 0 { 1 } else { signed32(send(s, target, WM_NCHITTEST, 0, pack(x, y))?) };
+    if record(s, h) == 0 { return Ok(false); }
+    let mut kind = message;
+    // Double clicks only to classes that ask for them.
+    if (kind == 0x203 || kind == 0x206 || kind == 0x209) && peek(peek(target + W_CLASS) + C_STYLE) & 8 == 0 { kind -= 2; }
+    if capture == 0 {
+        let _ = send(s, target, WM_SETCURSOR, h, (hit & 0xFFFF) | (kind << 16))?;
+    }
+    if kind >= 0x201 && kind != 0x202 && kind != 0x205 && kind != 0x208 {
+        // WM_MOUSEACTIVATE: the window's top-level window comes to the front unless it says no.
+        let t = top_of(s, target);
+        if s.p(ACTIVE) != t && peek(t + W_EXSTYLE) & WS_EX_NOACTIVATE == 0 {
+            let r = send(s, target, WM_MOUSEACTIVATE, handle(t), (hit & 0xFFFF) | (kind << 16))?;
+            if r != 3 && r != 4 { set_active(s, t)?; }
+            if r == 4 || r == 2 { return Ok(false); }
+        }
+    }
+    poke(p, h);
+    if hit == 1 {
+        let (cx, cy) = client_origin(s, target);
+        poke32(p + 8, kind);
+        poke(p + 24, pack(x - cx, y - cy));
+    } else {
+        // HTERROR -2 and HTNOWHERE 0 still go as non-client messages, which DefWindowProc ignores.
+        poke32(p + 8, kind - 0x200 + 0xA0);
+        poke(p + 16, hit as u64 & 0xFFFFFFFF);
+        poke(p + 24, pack(x, y));
+    }
+    Ok(true)
+}
+pub fn GetMessagePos<S: Sys>(s: &S) -> Answer { let i = input(s); Ok(pack(peek(i + I_CURSOR_X) as i64, peek(i + I_CURSOR_Y) as i64)) }
+pub fn GetMessageExtraInfo<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn GetInputState<S: Sys>(s: &S) -> Answer { let q = queue_of(s.thread()); Ok(if peek(q + crate::user::Q_HEAD) != 0 { 1 } else { 0 }) }
+pub fn WaitMessage<S: Sys>(s: &S) -> Answer {
+    let q = queue_of(s.thread());
+    serve_sent(s, q)?;
+    if peek(q + crate::user::Q_HEAD) != 0 || crate::paint::needs_paint(s, 0) != 0 { return Ok(1); }
+    present(s);
+    let e = peek(q + crate::user::Q_EVENT);
+    poke(e + crate::object::SIGNAL, 0);
+    let _ = crate::sync::wait(s, crate::sync::one(s, e), 1, false, crate::timers::wait_limit(s), false)?;
+    Ok(1)
+}
+
+/// DispatchMessage: to the window's procedure, or WM_TIMER's function.
+pub fn dispatch<S: Sys>(s: &S, at: u64, unicode: bool) -> Answer {
+    let p = s.span(at, 48, READ)?;
+    let (h, message, wp, lp, time) = (peek(p), peek32(p + 8), peek(p + 16), peek(p + 24), peek32(p + 32));
+    if message == WM_TIMER && lp != 0 { return s.call(lp, &[h, message, wp, time]); }
+    if message == 0x7FFF0001 { let w = record(s, h); if w != 0 { let _ = show(s, w, wp)?; } return Ok(0); }
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let r = send_as(s, w, message, wp, lp, unicode)?;
+    // A procedure that doesn't paint has its window painted anyway, so that WM_PAINT doesn't come again and again.
+    if message == WM_PAINT && record(s, h) != 0 { crate::paint::validate_all(s, w); }
+    Ok(r)
+}
+
+// AppKit's events, on its thread, with the runtime's lock.
+
+pub fn event(record_at: u64, kind: u64, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let s = crate::mac::Mac { thread: record_at };
+    let mark = s.t(crate::own::SCRATCH);
+    on_event(&s, kind, id, a, b, c, d);
+    s.set_t(crate::own::SCRATCH, mark);
+    0
+}
+fn on_event<S: Sys>(s: &S, kind: u64, id: u64, a: u64, b: u64, c: u64, d: u64) {
+    if kind == EV_QUIT {
+        // Command-Q: each top-level window that has a caption is asked to close, as the Windows' shell does at
+        // shutting down.
+        let list = top_levels(s);
+        let mut i = 0u64;
+        while peek(list + 8 * i) != 0 {
+            let w = peek(list + 8 * i);
+            if peek(w + W_STYLE) & WS_VISIBLE != 0 && peek(w + W_OWNER) == 0 && peek(w + W_FLAGS) & F_MESSAGE_ONLY == 0 { post(s, w, WM_SYSCOMMAND, 0xF060, 0); }
+            i += 1;
+        }
+        give_back(list);
+        return;
+    }
+    let w = record(s, id);
+    if w == 0 || !top_level(s, w) { return; }
+    let i = input(s);
+    match kind {
+        EV_MOUSE => {
+            // a: 0 move, 1 to 3 down, 4 to 6 up, 7 to 9 double; b, c: the surface's point; d: modifiers.
+            let t = title_of(s, w);
+            let (sx, sy) = (signed32(b) as i64 + peek(w + W_X) as i64, signed32(c) as i64 + peek(w + W_Y) as i64 + t);
+            poke(i + I_CURSOR_X, sx as u64);
+            poke(i + I_CURSOR_Y, sy as u64);
+            let buttons = [0u64, 1, 2, 3, 1, 2, 3, 1, 2, 3];
+            let button = if a < 10 { buttons[a as usize] } else { 0 };
+            let vk = [0u64, 1, 2, 4];
+            if a >= 1 && a <= 3 { poke8(i + I_KEYS + vk[button as usize], 0x80); }
+            if a >= 7 && a <= 9 { poke8(i + I_KEYS + vk[button as usize], 0x80); }
+            if a >= 4 && a <= 6 { poke8(i + I_KEYS + vk[button as usize], 0); }
+            let message = if a == 0 { WM_MOUSEMOVE } else if a <= 3 { [0u64, 0x201, 0x204, 0x207][a as usize] }
+                else if a <= 6 { [0u64, 0x202, 0x205, 0x208][(a - 3) as usize] } else { [0u64, 0x203, 0x206, 0x209][(a - 6) as usize] };
+            let wp = mouse_flags(d);
+            post_raw(s, w, message, wp, pack32(sx, sy));
+        }
+        EV_WHEEL => {
+            let t = title_of(s, w);
+            let (sx, sy) = (signed32(a & 0xFFFFFFFF) as i64 + peek(w + W_X) as i64, signed32(a >> 32) as i64 + peek(w + W_Y) as i64 + t);
+            let (dy, dx) = (signed32(b & 0xFFFFFFFF) as i64, signed32(b >> 32) as i64);
+            if dy != 0 { post_raw(s, w, WM_MOUSEWHEEL, ((dy as u64 & 0xFFFF) << 16) | mouse_flags(c), pack32(sx, sy)); }
+            if dx != 0 { post_raw(s, w, WM_MOUSEHWHEEL, (((-dx) as u64 & 0xFFFF) << 16) | mouse_flags(c), pack32(sx, sy)); }
+        }
+        EV_KEY => {
+            // a: the virtual key and the scan code; b: 1 down, 0 up, 2 a repeat; c: the character; d: modifiers.
+            let vk = a & 0xFFFF;
+            let scan = (a >> 16) & 0x1FF;
+            if vk == 0 { return; }
+            key_input(s, w, vk, scan, b, c, d);
+        }
+        EV_RESIZE => {
+            poke(w + W_HOST_W, a); poke(w + W_HOST_H, b);
+            poke(w + W_FLAGS, peek(w + W_FLAGS) | F_SIZE);
+            wake_owner(s, w);
+        }
+        _ => on_window_event(s, w, kind, a, b),
+    }
+}
+/// A key pressed or let go, from the Mac's keyboard or from SendInput: the keys' state, the character that
+/// TranslateMessage will make, and the message, to the top-level window `w`. b: 1 down, 0 up, 2 a repeat; c: the
+/// character; d: the modifiers, 1 shift, 2 control, 4 alt.
+fn key_input<S: Sys>(s: &S, w: u64, vk: u64, scan: u64, b: u64, c: u64, d: u64) {
+            let i = input(s);
+            let down = b != 0;
+            let old = peek8(i + I_KEYS + vk);
+            let toggled = if down && b == 1 { (old & 1) ^ 1 } else { old & 1 };
+            poke8(i + I_KEYS + vk, if down { 0x80 | toggled } else { toggled });
+            // Left and right kinds of the modifiers.
+            let side = match vk { 0x10 => 0xA0, 0x11 => 0xA2, 0x12 => 0xA4, _ => 0 };
+            if side != 0 { poke8(i + I_KEYS + side, if down { 0x80 } else { 0 }); }
+            let alt = d & 4 != 0;
+            let ctrl = d & 2 != 0;
+            let sys = (alt && !ctrl) || vk == 0x79 || (vk == 0x12 && !ctrl);
+            let message = if down { if sys { WM_SYSKEYDOWN } else { WM_KEYDOWN } } else if sys { WM_SYSKEYUP } else { WM_KEYUP };
+            let lp = 1 | ((scan & 0xFF) << 16) | (if scan & 0x100 != 0 { 1 << 24 } else { 0 }) | (if alt { 1 << 29 } else { 0 })
+                | (if old & 0x80 != 0 { 1 << 30 } else { 0 }) | (if down { 0 } else { 1 << 31 });
+            // The character that TranslateMessage makes. With Alt it is the key's own, not the Mac's Option one.
+            let mut ch = c;
+            if alt && ((vk >= 0x41 && vk <= 0x5A) || (vk >= 0x30 && vk <= 0x39)) { ch = if vk >= 0x41 && d & 1 == 0 { vk + 32 } else { vk }; }
+            if ctrl && vk >= 0x41 && vk <= 0x5A { ch = vk - 0x40; }
+            if down { poke16(i + I_CHARS + 2 * vk, ch); }
+            post_raw(s, w, message, vk, lp);
+}
+fn on_window_event<S: Sys>(s: &S, w: u64, kind: u64, a: u64, b: u64) {
+    match kind {
+        EV_MOVE => {
+            poke(w + W_HOST_X, a); poke(w + W_HOST_Y, b);
+            poke(w + W_FLAGS, peek(w + W_FLAGS) | F_MOVE);
+            if peek(w + W_FLAGS) & F_SIZE == 0 {
+                poke(w + W_HOST_W, peek(w + W_W));
+                poke(w + W_HOST_H, (peek(w + W_H) as i64 - title_of(s, w)) as u64);
+            }
+            wake_owner(s, w);
+        }
+        EV_CLOSE => post(s, w, WM_SYSCOMMAND, 0xF060, 0),
+        EV_ACTIVATE => {
+            let f = peek(w + W_FLAGS) & !(F_ACTIVATE | F_DEACTIVATE);
+            poke(w + W_FLAGS, f | if a != 0 { F_ACTIVATE } else { F_DEACTIVATE });
+            wake_owner(s, w);
+        }
+        EV_MINIMIZE => {
+            let f = peek(w + W_FLAGS) & !(F_MINIMIZE | F_RESTORE);
+            poke(w + W_FLAGS, f | if a != 0 { F_MINIMIZE } else { F_RESTORE });
+            wake_owner(s, w);
+        }
+        EV_EXPOSE => { poke(w + W_FLAGS, peek(w + W_FLAGS) | F_DIRTY); wake_owner(s, w); }
+        _ => {}
+    }
+}
+pub fn wake_owner<S: Sys>(s: &S, w: u64) { crate::user::wake_queue(s, queue_of(peek(w + W_THREAD))); }
+/// MK_ flags of the modifiers and buttons that an event carries.
+fn mouse_flags(m: u64) -> u64 {
+    let mut f = 0u64;
+    if m & 32 != 0 { f |= 1; }
+    if m & 64 != 0 { f |= 2; }
+    if m & 1 != 0 { f |= 4; }
+    if m & 2 != 0 || m & 8 != 0 { f |= 8; }
+    if m & 128 != 0 { f |= 0x10; }
+    f
+}
+fn post_raw<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) {
+    let q = queue_of(peek(w + W_THREAD));
+    crate::user::post_raw(s, q, handle(w), message, wp, lp, RAW);
+}
+
+// Keys.
+
+pub fn key_state<S: Sys>(s: &S, vk: u64) -> u64 { peek8(input(s) + I_KEYS + (vk & 0xFF)) }
+/// A key's state as the messages taken so far left it.
+pub fn sync_key_state<S: Sys>(s: &S, vk: u64) -> u64 { peek8(input(s) + I_SYNC + (vk & 0xFF)) }
+pub fn GetKeyState<S: Sys>(s: &S, vk: u64) -> Answer {
+    let k = sync_key_state(s, vk);
+    Ok((if k & 0x80 != 0 { 0xFF80 } else { 0 }) | (k & 1))
+}
+pub fn GetAsyncKeyState<S: Sys>(s: &S, vk: u64) -> Answer { Ok(if key_state(s, vk) & 0x80 != 0 { 0x8000 } else { 0 }) }
+pub fn GetKeyboardState<S: Sys>(s: &S, to: u64) -> Answer { s.give(to, input(s) + I_SYNC, 256)?; Ok(1) }
+pub fn SetKeyboardState<S: Sys>(s: &S, at: u64) -> Answer { let p = s.span(at, 256, READ)?; copy(input(s) + I_SYNC, p, 256); Ok(1) }
+/// A message of input taken from the queue: the keys' synchronous state follows it. Shift, Ctrl and Alt set their
+/// left or right key too, by the scan code or the extended bit.
+fn set_sync(i: u64, vk: u64, down: bool) {
+    let old = peek8(i + (vk & 0xFF));
+    poke8(i + (vk & 0xFF), if down { 0x80 | if old & 0x80 == 0 { (old & 1) ^ 1 } else { old & 1 } } else { old & 1 });
+}
+pub fn input_taken<S: Sys>(s: &S, message: u64, wp: u64, lp: u64) {
+    let i = input(s) + I_SYNC;
+    match message {
+        0x100 | 0x101 | 0x104 | 0x105 => {
+            let down = message == 0x100 || message == 0x104;
+            let vk = wp & 0xFF;
+            set_sync(i, vk, down);
+            let extended = lp & 0x1000000 != 0;
+            match vk {
+                0x10 => set_sync(i, if (lp >> 16) & 0xFF == 0x36 { 0xA1 } else { 0xA0 }, down),
+                0x11 => set_sync(i, if extended { 0xA3 } else { 0xA2 }, down),
+                0x12 => set_sync(i, if extended { 0xA5 } else { 0xA4 }, down),
+                0xA0 | 0xA1 => set_sync(i, 0x10, down),
+                0xA2 | 0xA3 => set_sync(i, 0x11, down),
+                0xA4 | 0xA5 => set_sync(i, 0x12, down),
+                _ => {}
+            }
+        }
+        0x201 | 0x203 | 0xA1 | 0xA3 => set_sync(i, 1, true),
+        0x202 | 0xA2 => set_sync(i, 1, false),
+        0x204 | 0x206 | 0xA4 | 0xA6 => set_sync(i, 2, true),
+        0x205 | 0xA5 => set_sync(i, 2, false),
+        0x207 | 0x209 | 0xA7 | 0xA9 => set_sync(i, 4, true),
+        0x208 | 0xA8 => set_sync(i, 4, false),
+        0x20B | 0x20D | 0xAB | 0xAD => set_sync(i, if (wp >> 16) & 0xFFFF == 2 { 6 } else { 5 }, true),
+        0x20C | 0xAC => set_sync(i, if (wp >> 16) & 0xFFFF == 2 { 6 } else { 5 }, false),
+        _ => {}
+    }
+}
+/// TranslateMessage: WM_CHAR, or WM_SYSCHAR, of the character that the key made.
+pub fn translate_message<S: Sys>(s: &S, at: u64, unicode: bool) -> Answer {
+    let p = s.span(at, 48, READ)?;
+    let (h, message, vk, lp) = (peek(p), peek32(p + 8), peek(p + 16) & 0xFF, peek(p + 24));
+    if message != WM_KEYDOWN && message != WM_SYSKEYDOWN { return Ok(0); }
+    let ch = if vk == 0xE7 { (peek(p + 16) >> 16) & 0xFFFF } else { peek16(input(s) + I_CHARS + 2 * vk) };
+    if ch == 0 { return Ok(0); }
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let c = if unicode { ch } else { narrow_char(s, ch) };
+    let q = queue_of(s.thread());
+    // At the queue's front, so that it comes before what was posted since.
+    crate::user::post_front(s, q, h, if message == WM_SYSKEYDOWN { WM_SYSCHAR } else { WM_CHAR }, c, lp);
+    Ok(1)
+}
+pub fn GetCursorPos<S: Sys>(s: &S, to: u64) -> Answer {
+    let i = input(s);
+    s.w32(to, peek(i + I_CURSOR_X))?;
+    s.w32(to + 4, peek(i + I_CURSOR_Y))?;
+    Ok(1)
+}
+pub fn GetPhysicalCursorPos<S: Sys>(s: &S, to: u64) -> Answer { GetCursorPos(s, to) }
+/// SetCursorPos. Partial: the Mac's cursor stays; the place is what programs read back.
+pub fn SetCursorPos<S: Sys>(s: &S, x: u64, y: u64) -> Answer {
+    let i = input(s);
+    poke(i + I_CURSOR_X, x & 0xFFFFFFFF);
+    poke(i + I_CURSOR_Y, y & 0xFFFFFFFF);
+    Ok(1)
+}
+/// TRACKMOUSEEVENT: cbSize 0, dwFlags 4, hwndTrack 8, dwHoverTime 16. TME_LEAVE 2; TME_CANCEL 0x80000000.
+pub fn TrackMouseEvent<S: Sys>(s: &S, at: u64) -> Answer {
+    let flags = s.r32(at + 4)?;
+    let w = record(s, s.r64(at + 8)?);
+    let i = input(s);
+    if flags & 0x80000000 != 0 { if peek(i + I_TRACKED) == w { poke(i + I_TRACKED, 0); } return Ok(1); }
+    if flags & 2 != 0 && w != 0 { poke(i + I_TRACKED, w); }
+    Ok(1)
+}
+pub fn _TrackMouseEvent<S: Sys>(s: &S, at: u64) -> Answer { TrackMouseEvent(s, at) }
+/// DragDetect: the mouse captured until it leaves the drag rectangle around the point (TRUE) or its left button
+/// is let go or Esc is pressed (FALSE).
+pub fn DragDetect<S: Sys>(s: &S, h: u64, point: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let (px, py) = (signed32(point & 0xFFFFFFFF) as i64, signed32(point >> 32) as i64);
+    let (dx, dy) = (crate::user::GetSystemMetrics(s, 68).unwrap_or(4) as i64 / 2, crate::user::GetSystemMetrics(s, 69).unwrap_or(4) as i64 / 2);
+    let _ = SetCapture(s, h)?;
+    let mark = room_mark(s);
+    let msg = room(s, 48);
+    let mut result = 0u64;
+    loop {
+        if record(s, h) == 0 { break; }
+        if crate::user::PeekMessageW(s, msg, 0, 0, 0, 1)? == 0 {
+            let _ = crate::user::MsgWaitForMultipleObjectsEx(s, 0, 0, 0xFFFFFFFF, 0x4FF, 4)?;
+            continue;
+        }
+        let m = s.r32(msg + 8)?;
+        if m == WM_MOUSEMOVE {
+            let (x, y) = (signed32(s.r64(msg + 24)? & 0xFFFF) as i64, signed32((s.r64(msg + 24)? >> 16) & 0xFFFF) as i64);
+            let (x, y) = (if x >= 0x8000 { x - 0x10000 } else { x }, if y >= 0x8000 { y - 0x10000 } else { y });
+            let (ox, oy) = client_origin(s, record(s, s.r64(msg)?));
+            let (sx, sy) = (x + ox, y + oy);
+            if sx < px - dx || sx > px + dx || sy < py - dy || sy > py + dy { result = 1; break; }
+        } else if m == 0x202 || m == 0x205 { break; }
+        else if m == WM_KEYDOWN && s.r64(msg + 16)? & 0xFF == 0x1B { break; }
+        else { let _ = crate::user::TranslateMessage(s, msg)?; let _ = crate::user::DispatchMessageW(s, msg)?; }
+    }
+    room_back(s, mark);
+    if s.p(CAPTURE) == w { let _ = ReleaseCapture(s)?; }
+    Ok(result)
+}
+
+// Input that programs make.
+
+/// The top-level window that keys from SendInput go to: the active one.
+fn key_window<S: Sys>(s: &S) -> u64 {
+    let a = s.p(ACTIVE);
+    if a != 0 && record(s, handle(a)) != 0 { return a; }
+    let f = s.p(FOCUS);
+    if f != 0 && record(s, handle(f)) != 0 { return top_of(s, f); }
+    0
+}
+/// One keyboard input: a virtual key, or with KEYEVENTF_UNICODE 4 a character as VK_PACKET; KEYEVENTF_KEYUP 2,
+/// KEYEVENTF_SCANCODE 8, KEYEVENTF_EXTENDEDKEY 1.
+fn send_key<S: Sys>(s: &S, vk: u64, scan: u64, flags: u64) {
+    let w = key_window(s);
+    let i = input(s);
+    let up = flags & 2 != 0;
+    if flags & 4 != 0 {
+        // VK_PACKET: no key's state changes; the character goes in wParam's high word.
+        if w == 0 { return; }
+        let message = if up { WM_KEYUP } else { WM_KEYDOWN };
+        post_raw(s, w, message, 0xE7 | ((scan & 0xFFFF) << 16), 1 | if up { 0xC0000000 } else { 0 });
+        return;
+    }
+    let mut vk = vk & 0xFF;
+    let mut scan = scan & 0xFF;
+    if flags & 8 != 0 { vk = crate::user::MapVirtualKeyW(s, scan, 3).unwrap_or(0); }
+    if scan == 0 { scan = crate::user::MapVirtualKeyW(s, vk, 0).unwrap_or(0) & 0xFF; }
+    if flags & 1 != 0 { scan |= 0x100; }
+    if vk == 0 { return; }
+    let state = |k: u64| -> bool { peek8(i + I_KEYS + k) & 0x80 != 0 };
+    let shift = state(0x10) || (vk == 0x10 && !up);
+    let ctrl = state(0x11) || (vk == 0x11 && !up);
+    let alt = state(0x12) || (vk == 0x12 && !up);
+    let caps = peek8(i + I_KEYS + 0x14) & 1 != 0;
+    let mods = (if shift { 1 } else { 0 }) | (if ctrl { 2 } else { 0 }) | (if alt { 4 } else { 0 });
+    let ch = crate::user::key_char(vk, shift, caps);
+    // The generic modifiers stand for their left keys too.
+    let side = match vk { 0xA0 | 0xA1 => 0x10, 0xA2 | 0xA3 => 0x11, 0xA4 | 0xA5 => 0x12, _ => 0 };
+    let vk = if side != 0 { side } else { vk };
+    let repeat = !up && peek8(i + I_KEYS + vk) & 0x80 != 0;
+    if w == 0 {
+        // No window: only the keys' state.
+        let old = peek8(i + I_KEYS + vk);
+        poke8(i + I_KEYS + vk, if up { old & 1 } else { 0x80 | ((old & 1) ^ 1) });
+        return;
+    }
+    key_input(s, w, vk, scan, if up { 0 } else if repeat { 2 } else { 1 }, ch, mods);
+}
+/// One mouse input: MOUSEEVENTF_MOVE 1, LEFTDOWN 2, LEFTUP 4, RIGHTDOWN 8, RIGHTUP 0x10, MIDDLEDOWN 0x20,
+/// MIDDLEUP 0x40, XDOWN 0x80, XUP 0x100, WHEEL 0x800, HWHEEL 0x1000, ABSOLUTE 0x8000.
+fn send_mouse<S: Sys>(s: &S, dx: u64, dy: u64, data: u64, flags: u64) {
+    let i = input(s);
+    let (mut x, mut y) = (peek(i + I_CURSOR_X) as i64, peek(i + I_CURSOR_Y) as i64);
+    if flags & 1 != 0 {
+        if flags & 0x8000 != 0 {
+            let (sw, sh) = screen_size(s);
+            x = (signed32(dx) as i64 * sw + 32768) / 65536;
+            y = (signed32(dy) as i64 * sh + 32768) / 65536;
+        } else { x += signed32(dx) as i64; y += signed32(dy) as i64; }
+        poke(i + I_CURSOR_X, x as u64);
+        poke(i + I_CURSOR_Y, y as u64);
+    }
+    let capture = s.p(CAPTURE);
+    let top = if capture != 0 { top_of(s, capture) } else { let h = WindowFromPoint(s, pack32(x, y)).unwrap_or(0); let r = record(s, h); if r == 0 { 0 } else { top_of(s, r) } };
+    let mut buttons = 0u64;
+    let keys = [(1u64, 0x201u64, 2u64, 4u64), (2, 0x204, 8, 0x10), (4, 0x207, 0x20, 0x40)];
+    let at = pack32(x, y);
+    if flags & 1 != 0 && top != 0 { post_raw(s, top, WM_MOUSEMOVE, mouse_state(s), at); }
+    for k in keys.iter() {
+        let (vk, down_message, down, up) = *k;
+        if flags & down != 0 {
+            poke8(i + I_KEYS + vk, 0x80);
+            buttons |= 1;
+            if top != 0 {
+                // A second press soon, near the first, is a double click.
+                let now = s.ticks() / 10000;
+                let last = peek(i + I_CLICK_TIME);
+                let place = peek(i + I_CLICK_AT);
+                let (lx, ly) = (signed32(place & 0xFFFFFFFF) as i64, signed32(place >> 32) as i64);
+                let near = (x - lx) * (x - lx) <= 16 && (y - ly) * (y - ly) <= 16;
+                let double = peek(i + I_CLICK_BUTTON) == vk && now - last <= crate::look::GetDoubleClickTime(s).unwrap_or(500) && near;
+                post_raw(s, top, if double { down_message + 2 } else { down_message }, mouse_state(s), at);
+                poke(i + I_CLICK_TIME, if double { 0 } else { now });
+                poke(i + I_CLICK_AT, at);
+                poke(i + I_CLICK_BUTTON, vk);
+            }
+        }
+        if flags & up != 0 {
+            poke8(i + I_KEYS + vk, 0);
+            if top != 0 { post_raw(s, top, down_message + 1, mouse_state(s), at); }
+        }
+    }
+    let _ = buttons;
+    if flags & 0x800 != 0 && top != 0 { post_raw(s, top, WM_MOUSEWHEEL, ((data & 0xFFFF) << 16) | mouse_state(s), at); }
+    if flags & 0x1000 != 0 && top != 0 { post_raw(s, top, WM_MOUSEHWHEEL, ((data & 0xFFFF) << 16) | mouse_state(s), at); }
+}
+/// MK_ flags of the buttons and modifiers as they are.
+fn mouse_state<S: Sys>(s: &S) -> u64 {
+    let i = input(s);
+    let k = |v: u64| -> bool { peek8(i + I_KEYS + v) & 0x80 != 0 };
+    (if k(1) { 1 } else { 0 }) | (if k(2) { 2 } else { 0 }) | (if k(0x10) { 4 } else { 0 }) | (if k(0x11) { 8 } else { 0 }) | (if k(4) { 0x10 } else { 0 })
+}
+/// SendInput: INPUT is 40 bytes for 64-bit programs, its union at 8; 28 for 32-bit ones, at 4. The inputs go in
+/// as the keyboard's and mouse's would. How many went.
+pub fn SendInput<S: Sys>(s: &S, count: u64, at: u64, size: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    let u = if size == 28 { 4 } else if size == 40 { 8 } else { return crate::k_base::fail(s, 87); };
+    let n = count & 0xFFFFFFFF;
+    let mut i = 0u64;
+    while i < n {
+        let p = at + size * i;
+        let kind = s.r32(p)?;
+        if kind == 0 {
+            send_mouse(s, s.r32(p + u)?, s.r32(p + u + 4)?, s.r32(p + u + 8)?, s.r32(p + u + 12)?);
+        } else if kind == 1 {
+            send_key(s, s.r16(p + u)?, s.r16(p + u + 2)?, s.r32(p + u + 4)?);
+        }
+        i += 1;
+    }
+    Ok(n)
+}
+pub fn keybd_event<S: Sys>(s: &S, vk: u64, scan: u64, flags: u64, _extra: u64) -> Answer { send_key(s, vk & 0xFF, scan & 0xFF, flags & 0xFFFFFFFF); Ok(0) }
+pub fn mouse_event<S: Sys>(s: &S, flags: u64, dx: u64, dy: u64, data: u64, _extra: u64) -> Answer { send_mouse(s, dx, dy, data, flags & 0xFFFFFFFF); Ok(0) }
+/// BlockInput: Mast can't hold back the Mac's input; it says so.
+pub fn BlockInput<S: Sys>(s: &S, _block: u64) -> Answer { crate::k_base::fail(s, 5) }
+/// GetLastInputInfo: LASTINPUTINFO's cbSize 0, dwTime 4: the tick of the last input, which Mast keeps as now.
+pub fn GetLastInputInfo<S: Sys>(s: &S, at: u64) -> Answer { s.w32(at + 4, (s.ticks() / 10000) & 0xFFFFFFFF)?; Ok(1) }
+
+/// PrintWindow: the window as it shows, its frame too unless PW_CLIENTONLY 1, copied into a DC once what it has
+/// to paint is painted.
+pub fn PrintWindow<S: Sys>(s: &S, h: u64, dc: u64, flags: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    // RDW_UPDATENOW 0x100 | RDW_ALLCHILDREN 0x80 | RDW_ERASENOW 0x200.
+    let _ = crate::paint::RedrawWindow(s, h, 0, 0, 0x380)?;
+    let client = flags & 1 != 0;
+    let from = if client { crate::paint::GetDC(s, h)? } else { crate::paint::GetWindowDC(s, h)? };
+    if from == 0 { return Ok(0); }
+    let (cw, ch) = if client { let r = client_rect(w); (r.r, r.b) } else { (peek(w + W_W) as i64, peek(w + W_H) as i64) };
+    let r = crate::gdi::BitBlt(s, dc, 0, 0, (cw as u64) & 0xFFFFFFFF, (ch as u64) & 0xFFFFFFFF, from, 0, 0, 0xCC0020)?;
+    let _ = crate::paint::ReleaseDC(s, h, from)?;
+    Ok(r)
+}

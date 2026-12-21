@@ -23,13 +23,16 @@ compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
 compile -c cpu/host.s -o build/host/cpu-host.o
 compile -c build/tables.s -o build/host/tables.o
 compile -c build/text.s -o build/host/text.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/ui.m -o build/host/ui.o
+compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
 
 # All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.
 sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > build/host/visible
 printf '_mast_host_main\n_mast_command\n' >> build/host/visible
 compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/runtime.o build/cpu.o \
   -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip \
-  -framework Security -framework CoreFoundation -framework CoreGraphics
+  -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
+  -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers
 compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
   -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
 # The kernel sets the __GUEST segment aside before anything else gets memory, so that programs find their usual

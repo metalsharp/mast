@@ -1,0 +1,335 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The status bar, msctls_statusbar32: a strip along its parent's bottom (or top) in parts, each with text whose
+//! tabs centre or right-align it, an icon, a tooltip, or the owner's drawing; a simple mode of one part for menu
+//! help; and a size grip.
+
+use crate::common::{self, begin, end, redraw, drop_text, keep_text, wide};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const S_PARTS: u64 = 0;
+const S_COUNT: u64 = 8;
+const S_SIMPLE: u64 = 16;
+const S_MIN_HEIGHT: u64 = 24;
+const S_BK: u64 = 32;
+const S_SIMPLE_PART: u64 = 40;
+const S_SIZE: u64 = 40 + P_SIZE;
+
+// A part: its right edge, text, text's units, flags, icon, tip and tip's units.
+const P_RIGHT: u64 = 0;
+const P_TEXT: u64 = 8;
+const P_COUNT: u64 = 16;
+const P_FLAGS: u64 = 24;
+const P_ICON: u64 = 32;
+const P_TIP: u64 = 40;
+const P_TIP_COUNT: u64 = 48;
+const P_SIZE: u64 = 56;
+const MAX_PARTS: u64 = 256;
+
+const SBT_OWNERDRAW: u64 = 0x1000;
+const SBT_NOBORDERS: u64 = 0x100;
+const SBT_POPOUT: u64 = 0x200;
+const SBARS_SIZEGRIP: u64 = 0x100;
+const CCS_TOP: u64 = 1;
+const CCS_NORESIZE: u64 = 4;
+const CCS_NOPARENTALIGN: u64 = 8;
+const CLR_DEFAULT: u64 = 0xFF000000;
+
+fn make(w: u64) -> u64 {
+    let st = common::state(w, S_SIZE);
+    if peek(st + S_PARTS) == 0 {
+        let parts = keep(P_SIZE * MAX_PARTS);
+        poke(st + S_PARTS, parts);
+        poke(st + S_COUNT, 1);
+        poke(parts + P_RIGHT, 0xFFFFFFFFFFFFFFFF);
+        poke(st + S_BK, CLR_DEFAULT);
+    }
+    st
+}
+fn clear_part(p: u64) {
+    drop_text(peek(p + P_TEXT));
+    drop_text(peek(p + P_TIP));
+    poke(p + P_TEXT, 0); poke(p + P_COUNT, 0); poke(p + P_TIP, 0); poke(p + P_TIP_COUNT, 0);
+}
+pub fn gone<S: Sys>(_s: &S, w: u64) {
+    let st = peek(w + window::W_STATE);
+    if st == 0 { return; }
+    let parts = peek(st + S_PARTS);
+    let mut i = 0u64;
+    while i < MAX_PARTS { clear_part(parts + P_SIZE * i); i += 1; }
+    clear_part(st + S_SIMPLE_PART);
+    give_back(parts);
+    give_back(st);
+    poke(w + window::W_STATE, 0);
+}
+fn part(st: u64, i: u64) -> u64 { if i == 255 { st + S_SIMPLE_PART } else { peek(st + S_PARTS) + P_SIZE * i } }
+fn simple(st: u64) -> bool { peek(st + S_SIMPLE) != 0 }
+fn height<S: Sys>(s: &S, w: u64, st: u64) -> i64 {
+    let h = common::line_height(s, w) + 8;
+    let min = peek(st + S_MIN_HEIGHT) as i64 + 2;
+    if min > h { min } else { h }
+}
+/// A part's rectangle in the client area.
+fn part_rect(w: u64, st: u64, i: u64) -> Rect {
+    let c = window::client_rect(w);
+    if simple(st) || i == 255 { return Rect::new(c.l, c.t + 2, c.r, c.b); }
+    let left = if i == 0 { 0 } else { peek(part(st, i - 1) + P_RIGHT) as i64 };
+    let r = peek(part(st, i) + P_RIGHT) as i64;
+    let right = if r < 0 || r > c.r { c.r } else { r };
+    Rect::new(if left < 0 { c.r } else { left }, c.t + 2, right, c.b)
+}
+/// The text of a part, its tabs splitting it into left, centred and right: drawn in r.
+pub fn draw_part<S: Sys>(s: &S, dc: u64, r: Rect, t: Wide, flags: u64) {
+    if flags & SBT_NOBORDERS == 0 {
+        let c = 0xD4D4D4;
+        look::line(s, dc, r.r - 1, r.t + 3, r.r - 1, r.b - 3, c);
+        if flags & SBT_POPOUT != 0 { look::frame(s, dc, r, 0xB0B0B0); }
+    }
+    let inner = Rect::new(r.l + 4, r.t, r.r - 4, r.b);
+    let mut piece = 0u64;
+    let mut start = 0u64;
+    let mut i = 0u64;
+    while i <= t.count {
+        if i == t.count || (t.get(i) == 9 && flags & 0x800 == 0 && piece < 2) {
+            let sub = Wide { at: t.at + 2 * start, count: i - start };
+            // DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS, left, centred or right.
+            let align = match piece { 0 => 0, 1 => 1, _ => 2 };
+            let _ = look::draw_text(s, dc, sub, inner, 0x20 | 4 | 0x800 | 0x8000 | align);
+            piece += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+fn paint<S: Sys>(s: &S, w: u64, st: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    let bk = if peek(st + S_BK) == CLR_DEFAULT { common::FACE } else { peek(st + S_BK) };
+    look::fill(s, dc, c, bk);
+    look::line(s, dc, c.l, c.t, c.r, c.t, 0xD8D8D8);
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let _ = crate::gdi::SetTextColor(s, dc, common::TEXT);
+    let n = if simple(st) { 1 } else { peek(st + S_COUNT) };
+    let mut i = 0u64;
+    while i < n {
+        let index = if simple(st) { 255 } else { i };
+        let p = part(st, index);
+        let mut r = part_rect(w, st, index);
+        if index != 255 && i + 1 == n && peek(w + W_STYLE) & SBARS_SIZEGRIP != 0 && r.r > c.r - 14 { r.r = c.r - 14; }
+        if r.r > r.l {
+            let flags = peek(p + P_FLAGS);
+            if flags & SBT_OWNERDRAW != 0 {
+                crate::controls::draw_item(s, w, 0, index, 1, 0, dc, r, peek(p + P_TEXT))?;
+            } else {
+                if peek(p + P_ICON) != 0 {
+                    let (iw, ih) = crate::icons::icon_size(s, peek(p + P_ICON));
+                    let size = if ih > r.height() - 4 { r.height() - 4 } else { 16 };
+                    let _ = (iw, ih);
+                    let _ = crate::icons::DrawIconEx(s, dc, (r.l + 3) as u64, (r.t + (r.height() - size) / 2) as u64, peek(p + P_ICON), size as u64, size as u64, 0, 0, 3);
+                    r.l += size + 4;
+                }
+                draw_part(s, dc, r, wide(peek(p + P_TEXT), peek(p + P_COUNT)), flags | if i + 1 == n { SBT_NOBORDERS } else { 0 });
+            }
+        }
+        i += 1;
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+    // The size grip: three diagonal rows of dots in the corner, when the parent can be sized and isn't maximized.
+    if peek(w + W_STYLE) & SBARS_SIZEGRIP != 0 && grip_shown(s, w) {
+        let mut k = 0i64;
+        while k < 3 {
+            let mut j = 0i64;
+            while j <= k {
+                let x = c.r - 4 - 4 * j;
+                let y = c.b - 4 - 4 * (k - j);
+                look::fill(s, dc, Rect::new(x - 2, y - 2, x, y), 0xA0A0A0);
+                j += 1;
+            }
+            k += 1;
+        }
+    }
+    Ok(())
+}
+fn grip_shown<S: Sys>(s: &S, w: u64) -> bool {
+    let top = window::top_of(s, w);
+    top != 0 && peek(top + W_STYLE) & window::WS_THICKFRAME != 0 && peek(top + W_STYLE) & window::WS_MAXIMIZE == 0
+}
+/// Along the parent's bottom or top, the parent's width, unless CCS_NOPARENTALIGN or CCS_NORESIZE.
+fn place<S: Sys>(s: &S, w: u64, st: u64) {
+    let style = peek(w + W_STYLE);
+    if style & (CCS_NORESIZE | CCS_NOPARENTALIGN) != 0 { return; }
+    let p = record(s, peek(w + window::W_PARENT));
+    if p == 0 { return; }
+    let pc = window::client_rect(p);
+    let hh = height(s, w, st);
+    let y = if style & 3 == CCS_TOP { 0 } else { pc.b - hh };
+    let _ = window::SetWindowPos(s, handle(w), 0, 0, y as u64, pc.width() as u64, hh as u64, window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+}
+fn set_text<S: Sys>(s: &S, w: u64, st: u64, wp: u64, lp: u64, ansi: bool) -> Result<u64, Fault> {
+    let index = wp & 0xFF;
+    if index != 255 && index >= peek(st + S_COUNT) { return Ok(0); }
+    let p = part(st, index);
+    let flags = wp & 0xFF00;
+    drop_text(peek(p + P_TEXT));
+    poke(p + P_TEXT, 0); poke(p + P_COUNT, 0);
+    poke(p + P_FLAGS, flags);
+    if flags & SBT_OWNERDRAW != 0 { poke(p + P_TEXT, lp); }
+    else {
+        let (at, n) = keep_text(s, lp, ansi)?;
+        poke(p + P_TEXT, if at == common::CALLBACK { 0 } else { at });
+        poke(p + P_COUNT, n);
+    }
+    let r = part_rect(w, st, index);
+    if (index == 255) == simple(st) {
+        let mark = window::room_mark(s);
+        let at = window::room(s, 16);
+        window::write_rect(s, at, r)?;
+        let _ = crate::paint::InvalidateRect(s, handle(w), at, 1)?;
+        window::room_back(s, mark);
+    }
+    Ok(1)
+}
+fn get_text<S: Sys>(s: &S, st: u64, wp: u64, lp: u64, ansi: bool) -> Result<u64, Fault> {
+    let index = wp & 0xFF;
+    if index != 255 && index >= peek(st + S_COUNT) { return Ok(0); }
+    let p = part(st, index);
+    let flags = peek(p + P_FLAGS);
+    if flags & SBT_OWNERDRAW != 0 { return Ok(peek(p + P_TEXT)); }
+    let t = wide(peek(p + P_TEXT), peek(p + P_COUNT));
+    let n = if lp != 0 { common::give_text(s, lp, 0x7FFFFFFF, t, ansi)? } else { t.count };
+    Ok((n & 0xFFFF) | (flags << 16))
+}
+/// NM_CLICK and the rest with NMMOUSE: the part, its data and the point.
+fn mouse<S: Sys>(s: &S, w: u64, st: u64, code: u64, lp: u64) -> Answer {
+    let (x, y) = (common::x_of(lp), common::y_of(lp));
+    let mut index = 0xFFFFFFFFFFFFFFFE;
+    if simple(st) { index = 255; } else {
+        let mut i = 0u64;
+        while i < peek(st + S_COUNT) { if part_rect(w, st, i).has(x, y) { index = i; break; } i += 1; }
+    }
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 56);
+    poke(nm + 24, index);
+    poke(nm + 32, 0);
+    poke32(nm + 40, (x as u64) & 0xFFFFFFFF);
+    poke32(nm + 44, (y as u64) & 0xFFFFFFFF);
+    poke(nm + 48, 0);
+    let r = common::send_notify(s, w, 0, nm);
+    window::room_back(s, mark);
+    r
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let st = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp & 0xFFFFFFFF, lp) {
+        if m != 0x2001 { return Ok(r); }
+    }
+    match m {
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, h, m, wp); paint(s, w, st, dc)?; end(s, h, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x01 => {
+            let cs = lp;
+            let name = s.r64(cs + 56)?;
+            if name != 0 { let _ = set_text(s, w, st, 0, name, false)?; }
+            place(s, w, st);
+            Ok(0)
+        }
+        // WM_SIZE, which the parent forwards: back along its edge.
+        0x05 => { place(s, w, st); redraw(s, w); Ok(0) }
+        0x0C => { let _ = set_text(s, w, st, 0, lp, false)?; crate::defproc::def(s, h, m, wp, lp, false) }
+        // WM_NCHITTEST: the grip sizes the parent, HTBOTTOMRIGHT 17, through HTTRANSPARENT to it.
+        0x84 => {
+            if peek(w + W_STYLE) & SBARS_SIZEGRIP != 0 && grip_shown(s, w) {
+                let (ox, oy) = window::client_origin(s, w);
+                let c = window::client_rect(w);
+                let (x, y) = (common::x_of(lp) - ox, common::y_of(lp) - oy);
+                if x >= c.r - 14 && y >= c.b - 14 { return Ok(0xFFFFFFFFFFFFFFFF); }
+            }
+            Ok(1)
+        }
+        0x201 => { let _ = mouse(s, w, st, common::NM_CLICK, lp)?; Ok(0) }
+        0x203 => { let _ = mouse(s, w, st, common::NM_DBLCLK, lp)?; Ok(0) }
+        0x204 => { let _ = mouse(s, w, st, common::NM_RCLICK, lp)?; Ok(0) }
+        0x206 => { let _ = mouse(s, w, st, common::NM_RDBLCLK, lp)?; Ok(0) }
+        0x401 => set_text(s, w, st, wp, lp, true),
+        0x40B => set_text(s, w, st, wp, lp, false),
+        0x402 => get_text(s, st, wp, lp, true),
+        0x40D => get_text(s, st, wp, lp, false),
+        0x403 | 0x40C => {
+            let index = wp & 0xFF;
+            if index != 255 && index >= peek(st + S_COUNT) { return Ok(0); }
+            let p = part(st, index);
+            Ok((peek(p + P_COUNT) & 0xFFFF) | (peek(p + P_FLAGS) << 16))
+        }
+        // SB_SETPARTS: the right edges, -1 for the last to the end.
+        0x404 => {
+            let n = wp & 0xFFFFFFFF;
+            if n == 0 || n > MAX_PARTS || lp == 0 { return Ok(0); }
+            let mut i = 0u64;
+            while i < n { poke(part(st, i) + P_RIGHT, signed32(s.r32(lp + 4 * i)?)); i += 1; }
+            let mut k = n;
+            while k < peek(st + S_COUNT) { clear_part(part(st, k)); k += 1; }
+            poke(st + S_COUNT, n);
+            redraw(s, w);
+            Ok(1)
+        }
+        0x406 => {
+            let n = peek(st + S_COUNT);
+            let room = wp & 0xFFFFFFFF;
+            if lp != 0 {
+                let mut i = 0u64;
+                while i < n && i < room { s.w32(lp + 4 * i, peek(part(st, i) + P_RIGHT) & 0xFFFFFFFF)?; i += 1; }
+            }
+            Ok(n)
+        }
+        // SB_GETBORDERS: horizontal, vertical and between parts.
+        0x407 => { s.w32(lp, 0)?; s.w32(lp + 4, 2)?; s.w32(lp + 8, 2)?; Ok(1) }
+        0x408 => { poke(st + S_MIN_HEIGHT, wp & 0xFFFF); place(s, w, st); Ok(0) }
+        0x409 => { poke(st + S_SIMPLE, if wp & 0xFFFFFFFF != 0 { 1 } else { 0 }); redraw(s, w); let _ = common::notify(s, w, 0xFFFFFC2F); Ok(0) }
+        0x40A => {
+            let index = wp & 0xFF;
+            if index != 255 && index >= peek(st + S_COUNT) { return Ok(0); }
+            window::write_rect(s, lp, part_rect(w, st, index))?;
+            Ok(1)
+        }
+        0x40E => Ok(if simple(st) { 1 } else { 0 }),
+        // SB_SETICON: a part's icon, -1 for the simple part.
+        0x40F => {
+            let index = if wp & 0xFFFFFFFF == 0xFFFFFFFF { 255 } else { wp & 0xFF };
+            if index != 255 && index >= peek(st + S_COUNT) { return Ok(0); }
+            poke(part(st, index) + P_ICON, lp);
+            redraw(s, w);
+            Ok(1)
+        }
+        0x414 => { let index = if wp & 0xFFFFFFFF == 0xFFFFFFFF { 255 } else { wp & 0xFF }; Ok(peek(part(st, index) + P_ICON)) }
+        0x410 | 0x411 => {
+            let index = wp & 0xFF;
+            if index >= peek(st + S_COUNT) { return Ok(0); }
+            let p = part(st, index);
+            drop_text(peek(p + P_TIP));
+            let (at, n) = keep_text(s, lp, m == 0x410)?;
+            poke(p + P_TIP, if at == common::CALLBACK { 0 } else { at });
+            poke(p + P_TIP_COUNT, n);
+            Ok(0)
+        }
+        0x412 | 0x413 => {
+            let index = wp & 0xFFFF;
+            let room = (wp >> 16) & 0xFFFF;
+            if index >= peek(st + S_COUNT) || lp == 0 { return Ok(0); }
+            let p = part(st, index);
+            let _ = common::give_text(s, lp, room, wide(peek(p + P_TIP), peek(p + P_TIP_COUNT)), m == 0x412)?;
+            Ok(0)
+        }
+        0x2001 => { let old = peek(st + S_BK); poke(st + S_BK, lp & 0xFFFFFFFF); redraw(s, w); Ok(old) }
+        0x87 => Ok(0),
+        _ => crate::defproc::def(s, h, m, wp, lp, false),
+    }
+}

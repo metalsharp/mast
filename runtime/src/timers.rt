@@ -1,0 +1,120 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SetTimer's timers. WM_TIMER is made when a thread looks at its queue and finds nothing else, as Windows does:
+//! at most one for each timer, however late.
+
+use crate::effects::*;
+use crate::own::{give_back, keep};
+use crate::state::*;
+use crate::window::{record, handle, W_THREAD};
+
+// A timer: the next, its window or 0, its id, its interval and when it is due (100 ns), its function, its thread.
+const T_NEXT: u64 = 0;
+const T_WINDOW: u64 = 8;
+const T_ID: u64 = 16;
+const T_INTERVAL: u64 = 24;
+const T_DUE: u64 = 32;
+const T_PROC: u64 = 40;
+const T_THREAD: u64 = 48;
+const T_SIZE: u64 = 56;
+
+fn find<S: Sys>(s: &S, w: u64, id: u64) -> u64 {
+    let mut t = s.p(UI_TIMERS);
+    while t != 0 {
+        if peek(t + T_WINDOW) == w && peek(t + T_ID) == id && (w != 0 || peek(t + T_THREAD) == s.thread()) { return t; }
+        t = peek(t + T_NEXT);
+    }
+    0
+}
+fn set<S: Sys>(s: &S, h: u64, id: u64, ms: u64, proc: u64) -> Answer {
+    let w = if h == 0 { 0 } else { record(s, h) };
+    if h != 0 && w == 0 { return crate::k_base::fail(s, 1400); }
+    let ms = ms & 0xFFFFFFFF;
+    // USER_TIMER_MINIMUM and USER_TIMER_MAXIMUM.
+    let ms = if ms < 10 { 10 } else if ms > 0x7FFFFFFF { 0x7FFFFFFF } else { ms };
+    let mut id = id;
+    if w == 0 {
+        // A timer without a window gets an id of its own, unless the id names one of the thread's.
+        if id == 0 || find(s, 0, id) == 0 {
+            id = 0x7F00;
+            while find(s, 0, id) != 0 { id += 1; }
+        }
+    }
+    let mut t = find(s, w, id);
+    if t == 0 {
+        t = keep(T_SIZE);
+        poke(t + T_WINDOW, w);
+        poke(t + T_ID, id);
+        poke(t + T_THREAD, if w != 0 { peek(w + W_THREAD) } else { s.thread() });
+        poke(t + T_NEXT, s.p(UI_TIMERS));
+        s.set_p(UI_TIMERS, t);
+    }
+    poke(t + T_INTERVAL, ms * 10000);
+    poke(t + T_DUE, s.ticks() + ms * 10000);
+    poke(t + T_PROC, proc);
+    crate::user::wake_queue(s, crate::user::queue_of(peek(t + T_THREAD)));
+    Ok(if w == 0 { id } else if id == 0 { 1 } else { id })
+}
+pub fn SetTimer<S: Sys>(s: &S, h: u64, id: u64, ms: u64, proc: u64) -> Answer { set(s, h, id, ms, proc) }
+pub fn SetCoalescableTimer<S: Sys>(s: &S, h: u64, id: u64, ms: u64, proc: u64, _delay: u64) -> Answer { set(s, h, id, ms, proc) }
+pub fn KillTimer<S: Sys>(s: &S, h: u64, id: u64) -> Answer {
+    let w = if h == 0 { 0 } else { record(s, h) };
+    let t = find(s, w, id);
+    if t == 0 { return crate::k_base::fail(s, 1402); }
+    unlink(s, t);
+    Ok(1)
+}
+fn unlink<S: Sys>(s: &S, t: u64) {
+    let mut link = 0u64;
+    let mut x = s.p(UI_TIMERS);
+    while x != 0 && x != t { link = x; x = peek(x + T_NEXT); }
+    if x == 0 { return; }
+    if link == 0 { s.set_p(UI_TIMERS, peek(t + T_NEXT)); } else { poke(link + T_NEXT, peek(t + T_NEXT)); }
+    give_back(t);
+}
+pub fn kill_window<S: Sys>(s: &S, w: u64) {
+    loop {
+        let mut t = s.p(UI_TIMERS);
+        while t != 0 && peek(t + T_WINDOW) != w { t = peek(t + T_NEXT); }
+        if t == 0 { return; }
+        unlink(s, t);
+    }
+}
+/// A timer of this thread's that is due, for a window or its children if `filter` isn't 0: its window, id and
+/// function. When it is taken, it is due again an interval from now.
+pub fn due<S: Sys>(s: &S, filter: u64, remove: bool) -> Option<(u64, u64, u64)> {
+    let now = s.ticks();
+    let mut t = s.p(UI_TIMERS);
+    while t != 0 {
+        let w = peek(t + T_WINDOW);
+        if peek(t + T_THREAD) == s.thread() && now >= peek(t + T_DUE)
+            && (filter == 0 || w == filter || (w != 0 && match crate::window::IsChild(s, handle(filter), handle(w)) { Ok(v) => v != 0, Err(_) => false })) {
+            if remove { poke(t + T_DUE, now + peek(t + T_INTERVAL)); }
+            return Some((w, peek(t + T_ID), peek(t + T_PROC)));
+        }
+        t = peek(t + T_NEXT);
+    }
+    None
+}
+pub fn any_due<S: Sys>(s: &S) -> bool {
+    let now = s.ticks();
+    let mut t = s.p(UI_TIMERS);
+    while t != 0 { if peek(t + T_THREAD) == s.thread() && now >= peek(t + T_DUE) { return true; } t = peek(t + T_NEXT); }
+    false
+}
+/// How long the thread may wait before its next timer, or the caret's blink, is due: for sync::wait.
+pub fn wait_limit<S: Sys>(s: &S) -> u64 {
+    let now = s.ticks();
+    let mut limit = crate::caret::next_blink(s);
+    let mut t = s.p(UI_TIMERS);
+    while t != 0 {
+        if peek(t + T_THREAD) == s.thread() {
+            let d = peek(t + T_DUE);
+            let left = if d > now { d - now } else { 0 };
+            if left < limit { limit = left; }
+        }
+        t = peek(t + T_NEXT);
+    }
+    limit
+}

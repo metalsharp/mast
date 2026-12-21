@@ -1,0 +1,289 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The IP address control, SysIPAddress32: four fields of up to three digits with dots between them. Typing three
+//! digits or a dot moves on to the next field, Backspace at a field's start goes back; each field keeps to its range
+//! (0 to 255 unless IPM_SETRANGE says) and tells the parent with IPN_FIELDCHANGED when it is left. EN_CHANGE,
+//! EN_SETFOCUS and EN_KILLFOCUS come to the parent as the control's own.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const A_FIELDS: u64 = 0;
+const A_LOW: u64 = 32;
+const A_HIGH: u64 = 64;
+const A_INIT: u64 = 96;
+const A_FOCUS: u64 = 104;
+const A_SETTING: u64 = 112;
+const A_SIZE: u64 = 120;
+
+const IPN_FIELDCHANGED: u64 = 0xFFFFFCA4;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn make(w: u64) -> u64 {
+    let a = common::state(w, A_SIZE);
+    if peek(a + A_INIT) == 0 {
+        poke(a + A_INIT, 1);
+        let mut k = 0u64;
+        while k < 4 { poke(a + A_HIGH + 8 * k, 255); k += 1; }
+    }
+    a
+}
+fn field(a: u64, k: u64) -> u64 { peek(a + A_FIELDS + 8 * (k & 3)) }
+fn which<S: Sys>(s: &S, a: u64, h: u64) -> u64 {
+    let _ = s;
+    let mut k = 0u64;
+    while k < 4 { if field(a, k) == h && h != 0 { return k; } k += 1; }
+    NONE
+}
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let a = peek(w + window::W_STATE);
+    if a == 0 { return; }
+    crate::own::give_back(a);
+    poke(w + window::W_STATE, 0);
+    let _ = s;
+}
+
+fn layout<S: Sys>(s: &S, w: u64, a: u64) {
+    let c = window::client_rect(w);
+    let dot = 6i64;
+    let width = (c.width() - 3 * dot - 4) / 4;
+    let lh = common::line_height(s, w);
+    let y = (c.height() - lh) / 2;
+    let mut k = 0u64;
+    while k < 4 {
+        let x = 2 + k as i64 * (width + dot);
+        let h = field(a, k);
+        if h != 0 { let _ = window::SetWindowPos(s, h, 0, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, (if width > 0 { width } else { 0 }) as u64, (if lh > 0 { lh } else { 0 }) as u64, window::SWP_NOZORDER | window::SWP_NOACTIVATE); }
+        k += 1;
+    }
+}
+fn make_fields<S: Sys>(s: &S, w: u64, a: u64) {
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, crate::own::ascii(s, b"Edit"), false);
+    let mut k = 0u64;
+    while k < 4 {
+        // ES_CENTER 1, ES_NUMBER 0x2000; WS_CHILD, WS_VISIBLE.
+        let disabled = peek(w + W_STYLE) & window::WS_DISABLED;
+        let h = window::CreateWindowExW(s, 0, name, 0, 0x40000000 | 0x10000000 | 1 | 0x2000 | disabled, 0, 0, 10, 10, handle(w), 0, peek(w + window::W_INSTANCE), 0).unwrap_or(0);
+        poke(a + A_FIELDS + 8 * k, h);
+        if h != 0 {
+            let _ = window::SendMessageW(s, h, 0xC5, 3, 0);
+            let _ = window::SendMessageW(s, h, 0x30, common::font(s, w), 0);
+            if let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) {
+                let p = crate::module::own(s, m, b"MastIPFieldProc");
+                let _ = common::SetWindowSubclass(s, h, p, handle(w), k);
+            }
+        }
+        k += 1;
+    }
+    window::room_back(s, mark);
+    layout(s, w, a);
+}
+
+/// A field's number, or none when it is empty.
+fn value<S: Sys>(s: &S, a: u64, k: u64) -> Option<u64> {
+    let h = field(a, k);
+    if h == 0 { return None; }
+    let mark = window::room_mark(s);
+    let buf = window::room(s, 16);
+    let n = window::SendMessageW(s, h, 0x0D, 8, buf).unwrap_or(0);
+    let mut v = 0u64;
+    let mut i = 0u64;
+    while i < n { let c = peek16(buf + 2 * i); if c >= 48 && c <= 57 { v = v * 10 + (c - 48); } i += 1; }
+    window::room_back(s, mark);
+    if n == 0 { None } else { Some(v) }
+}
+fn set_value<S: Sys>(s: &S, a: u64, k: u64, v: Option<u64>) {
+    let h = field(a, k);
+    if h == 0 { return; }
+    let mark = window::room_mark(s);
+    let buf = window::room(s, 16);
+    let mut n = 0u64;
+    if let Some(x) = v {
+        let x = x & 0xFFFF;
+        if x >= 100 { poke16(buf + 2 * n, 48 + x / 100); n += 1; }
+        if x >= 10 { poke16(buf + 2 * n, 48 + (x / 10) % 10); n += 1; }
+        poke16(buf + 2 * n, 48 + x % 10); n += 1;
+    }
+    poke16(buf + 2 * n, 0);
+    poke(a + A_SETTING, 1);
+    let _ = window::SendMessageW(s, h, 0x0C, 0, buf);
+    poke(a + A_SETTING, 0);
+    window::room_back(s, mark);
+}
+/// A field left: kept to its range, and IPN_FIELDCHANGED, whose answer may change it.
+fn leave<S: Sys>(s: &S, w: u64, a: u64, k: u64) {
+    let v = value(s, a, k);
+    let low = peek(a + A_LOW + 8 * k);
+    let high = peek(a + A_HIGH + 8 * k);
+    let mut x = match v { Some(n) => n, None => NONE };
+    if x != NONE { if x < low { x = low; } if x > high { x = high; } }
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, IPN_FIELDCHANGED, 32);
+    poke32(nm + 24, k);
+    poke32(nm + 28, x & 0xFFFFFFFF);
+    let _ = common::send_notify(s, w, 0, nm);
+    let back = signed32(peek32(nm + 28)) as i64;
+    window::room_back(s, mark);
+    let fixed = if back < 0 { None } else { let mut b = back as u64; if b < low { b = low; } if b > high { b = high; } Some(b) };
+    let had = match v { Some(n) => n as i64, None => -1 };
+    let now = match fixed { Some(n) => n as i64, None => -1 };
+    if had != now { set_value(s, a, k, fixed); }
+}
+fn go_to<S: Sys>(s: &S, a: u64, k: u64, select: bool) {
+    let h = field(a, k);
+    if h == 0 { return; }
+    let _ = window::SetFocus(s, h);
+    if select { let _ = window::SendMessageW(s, h, 0xB1, 0, 0xFFFFFFFF); }
+}
+fn command<S: Sys>(s: &S, w: u64, code: u64) {
+    let p = common::notify_parent(s, w);
+    if p != 0 { let _ = window::send(s, p, 0x111, (peek(w + window::W_ID) & 0xFFFF) | (code << 16), handle(w)); }
+}
+
+/// The fields' subclass: dots and full fields move on, Backspace at the start and arrows at the ends move across.
+pub fn MastIPFieldProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64, id_: u64, data: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    let w = record(s, id_);
+    if w == 0 || window::builtin_of(w) != common::B_IPADDRESS { return common::DefSubclassProc(s, h, m, wp, lp); }
+    let a = make(w);
+    let k = data & 3;
+    match m {
+        0x102 => {
+            let c = wp & 0xFFFF;
+            if c == 46 || c == 32 {
+                // A dot: on to the next field, if this one has something.
+                if value(s, a, k).is_some() && k < 3 { go_to(s, a, k + 1, true); }
+                return Ok(0);
+            }
+            if c >= 48 && c <= 57 {
+                let r = common::DefSubclassProc(s, h, m, wp, lp)?;
+                let n = window::SendMessageW(s, h, 0x0E, 0, 0)?;
+                let sel = window::SendMessageW(s, h, 0xB0, 0, 0)?;
+                if n >= 3 && sel & 0xFFFF == n && k < 3 { go_to(s, a, k + 1, true); }
+                return Ok(r);
+            }
+            if c == 8 {
+                let sel = window::SendMessageW(s, h, 0xB0, 0, 0)?;
+                if sel == 0 && k > 0 {
+                    // Back into the field before, at its end.
+                    let prev = field(a, k - 1);
+                    let _ = window::SetFocus(s, prev);
+                    let n = window::SendMessageW(s, prev, 0x0E, 0, 0)?;
+                    let _ = window::SendMessageW(s, prev, 0xB1, n, n);
+                    return Ok(0);
+                }
+            }
+            if c < 32 && c != 8 { return Ok(0); }
+            if c >= 32 && !(c >= 48 && c <= 57) { return Ok(0); }
+            common::DefSubclassProc(s, h, m, wp, lp)
+        }
+        0x100 => {
+            let vk = wp & 0xFF;
+            let n = window::SendMessageW(s, h, 0x0E, 0, 0)?;
+            let sel = window::SendMessageW(s, h, 0xB0, 0, 0)?;
+            let (start, stop) = (sel & 0xFFFF, (sel >> 16) & 0xFFFF);
+            if (vk == 0x27 || vk == 0x28) && start == n && stop == n && k < 3 { go_to(s, a, k + 1, false); let nh = field(a, k + 1); let _ = window::SendMessageW(s, nh, 0xB1, 0, 0); return Ok(0); }
+            if (vk == 0x25 || vk == 0x26) && start == 0 && stop == 0 && k > 0 { let ph = field(a, k - 1); let _ = window::SetFocus(s, ph); let pn = window::SendMessageW(s, ph, 0x0E, 0, 0)?; let _ = window::SendMessageW(s, ph, 0xB1, pn, pn); return Ok(0); }
+            if vk == 0x24 { go_to(s, a, 0, false); return Ok(0); }
+            if vk == 0x23 { let lh = field(a, 3); let _ = window::SetFocus(s, lh); let ln = window::SendMessageW(s, lh, 0x0E, 0, 0)?; let _ = window::SendMessageW(s, lh, 0xB1, ln, ln); return Ok(0); }
+            common::DefSubclassProc(s, h, m, wp, lp)
+        }
+        0x07 => {
+            let was = peek(a + A_FOCUS);
+            poke(a + A_FOCUS, k + 1);
+            let r = common::DefSubclassProc(s, h, m, wp, lp);
+            let _ = window::SendMessageW(s, h, 0xB1, 0, 0xFFFFFFFF);
+            if was == 0 { command(s, w, 0x100); }
+            r
+        }
+        0x08 => {
+            let r = common::DefSubclassProc(s, h, m, wp, lp);
+            leave(s, w, a, k);
+            // Focus going outside the control: EN_KILLFOCUS.
+            let to = record(s, wp);
+            let inside = to != 0 && which(s, a, wp) != NONE;
+            if !inside { poke(a + A_FOCUS, 0); command(s, w, 0x200); }
+            r
+        }
+        _ => common::DefSubclassProc(s, h, m, wp, lp),
+    }
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let a = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); make_fields(s, w, a); Ok(0) }
+        0x0F | 0x318 => {
+            let (dc, ps, mark) = begin(s, hw, m, wp);
+            let c = window::client_rect(w);
+            let disabled = peek(w + W_STYLE) & window::WS_DISABLED != 0;
+            look::fill(s, dc, c, if disabled { common::FACE } else { common::WHITE });
+            look::frame(s, dc, c, 0xC4C4C4);
+            // The dots between the fields.
+            let mut k = 0u64;
+            while k < 3 {
+                let fr = window::rect_in_parent(record(s, field(a, k)));
+                let x = fr.r + 2;
+                let y = fr.b - 4;
+                look::fill(s, dc, Rect::new(x, y, x + 2, y + 2), if disabled { common::GRAY_TEXT } else { common::TEXT });
+                k += 1;
+            }
+            end(s, hw, m, ps, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        0x05 => { layout(s, w, a); redraw(s, w); Ok(0) }
+        0x07 => { go_to(s, a, 0, true); Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); let mut k = 0u64; while k < 4 { let h = field(a, k); if h != 0 { let _ = window::SendMessageW(s, h, 0x30, wp, lp)?; } k += 1; } layout(s, w, a); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x0A => { let mut k = 0u64; while k < 4 { let h = field(a, k); if h != 0 { let _ = window::EnableWindow(s, h, wp)?; } k += 1; } redraw(s, w); Ok(0) }
+        // EN_CHANGE from a field, while not set by the control itself.
+        0x111 => {
+            let code = (wp >> 16) & 0xFFFF;
+            if code == 0x300 && peek(a + A_SETTING) == 0 { command(s, w, 0x300); }
+            Ok(0)
+        }
+        0x133 | 0x138 => { let p = common::notify_parent(s, w); if p == 0 { return crate::defproc::def(s, hw, m, wp, lp, false); } window::send(s, p, m, wp, lp) }
+        // IPM_CLEARADDRESS, SETADDRESS, GETADDRESS, SETRANGE, SETFOCUS, ISBLANK.
+        0x464 => { let mut k = 0u64; while k < 4 { set_value(s, a, k, None); k += 1; } Ok(0) }
+        0x465 => { let mut k = 0u64; while k < 4 { set_value(s, a, k, Some((lp >> (24 - 8 * k)) & 0xFF)); k += 1; } Ok(1) }
+        0x466 => {
+            let mut v = 0u64;
+            let mut filled = 0u64;
+            let mut k = 0u64;
+            while k < 4 {
+                if let Some(x) = value(s, a, k) { v |= (if x > 255 { 255 } else { x }) << (24 - 8 * k); filled += 1; }
+                k += 1;
+            }
+            if lp != 0 { s.w32(lp, v)?; }
+            Ok(filled)
+        }
+        0x467 => {
+            let k = wp & 0xFFFFFFFF;
+            if k > 3 { return Ok(0); }
+            let (low, high) = (lp & 0xFF, (lp >> 8) & 0xFF);
+            if low > high { return Ok(0); }
+            poke(a + A_LOW + 8 * k, low);
+            poke(a + A_HIGH + 8 * k, high);
+            Ok(1)
+        }
+        0x468 => {
+            let k = wp & 0xFFFFFFFF;
+            // Past the last field, or minus one: the first empty one, else the first.
+            let target = if k < 4 { k } else { let mut f = 0u64; let mut i = 0u64; while i < 4 { if value(s, a, i).is_none() { f = i; break; } i += 1; } f };
+            go_to(s, a, target, true);
+            Ok(0)
+        }
+        0x469 => { let mut k = 0u64; while k < 4 { if value(s, a, k).is_some() { return Ok(0); } k += 1; } Ok(1) }
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

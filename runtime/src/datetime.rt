@@ -1,0 +1,665 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The date and time picker, SysDateTimePick32: a date or time shown by a format of fields (d, M, y, h, H, m, s,
+//! t and their repeats, quoted text, X for the program's own fields), each changed by the arrow keys or typed in;
+//! the month calendar drops down below it (or an up-down pair sits at its end with DTS_UPDOWN); DTS_SHOWNONE puts a
+//! check box before it for "no date". DTN_DATETIMECHANGE tells the parent of each change.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep, Wide};
+use crate::look;
+use crate::monthcal::{date_of, day_of, month_days, read_date, write_date};
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const D_DATE: u64 = 0;
+const D_MS: u64 = 8;
+const D_VALID: u64 = 16;
+const D_FIELDS: u64 = 24;
+const D_FIELD_COUNT: u64 = 32;
+const D_FORMAT: u64 = 40;
+const D_FORMAT_COUNT: u64 = 48;
+const D_ACTIVE: u64 = 56;
+const D_TYPED: u64 = 64;
+const D_TYPED_COUNT: u64 = 72;
+const D_CAL: u64 = 80;
+const D_MIN: u64 = 88;
+const D_MAX: u64 = 96;
+const D_RANGE: u64 = 104;
+const D_MC_STYLE: u64 = 112;
+const D_MC_FONT: u64 = 120;
+const D_MC_COLORS: u64 = 128;
+const D_INIT: u64 = 176;
+const D_PRESSED: u64 = 184;
+const D_CUSTOM: u64 = 192;
+const D_SIZE: u64 = 200;
+
+// A field: its kind, how many letters, and where it is in the format (for literal text and X fields).
+const F_KIND: u64 = 0;
+const F_LETTERS: u64 = 8;
+const F_START: u64 = 16;
+const F_COUNT: u64 = 24;
+const F_SIZE: u64 = 32;
+const MAX_FIELDS: u64 = 48;
+
+const K_TEXT: u64 = 0;
+const K_DAY: u64 = 1;
+const K_MONTH: u64 = 2;
+const K_YEAR: u64 = 3;
+const K_HOUR12: u64 = 4;
+const K_HOUR24: u64 = 5;
+const K_MINUTE: u64 = 6;
+const K_SECOND: u64 = 7;
+const K_AMPM: u64 = 8;
+const K_CALLBACK: u64 = 9;
+const K_WEEKDAY: u64 = 10;
+
+const DTS_UPDOWN: u64 = 1;
+const DTS_SHOWNONE: u64 = 2;
+const DTS_RIGHTALIGN: u64 = 32;
+const DTN_DATETIMECHANGE: u64 = 0xFFFFFD09;
+const DTN_FORMATW: u64 = 0xFFFFFD19;
+const DTN_FORMATA: u64 = 0xFFFFFD0C;
+const DTN_FORMATQUERYW: u64 = 0xFFFFFD1A;
+const DTN_FORMATQUERYA: u64 = 0xFFFFFD0D;
+const DTN_WMKEYDOWNW: u64 = 0xFFFFFD18;
+const DTN_WMKEYDOWNA: u64 = 0xFFFFFD0B;
+const DTN_DROPDOWN: u64 = 0xFFFFFD0E;
+const DTN_CLOSEUP: u64 = 0xFFFFFD0F;
+const MCN_SELECT: u64 = 0xFFFFFD16;
+// Mast's own: the calendar closes after its message is handled.
+const CLOSE_LATER: u64 = 0x10FF;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const BUTTON: i64 = 18;
+const CHECK: i64 = 18;
+const DAY_NAMES: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
+const MONTH_NAMES: [&[u8]; 12] = [b"January", b"February", b"March", b"April", b"May", b"June", b"July", b"August", b"September", b"October", b"November", b"December"];
+
+fn make<S: Sys>(s: &S, w: u64) -> u64 {
+    let d = common::state(w, D_SIZE);
+    if peek(d + D_INIT) == 0 {
+        poke(d + D_INIT, 1);
+        poke(d + D_FIELDS, keep(F_SIZE * MAX_FIELDS));
+        poke(d + D_TYPED, keep(16));
+        let now = crate::k_text::local_now(s);
+        poke(d + D_DATE, now / 864000000000);
+        poke(d + D_MS, now % 864000000000 / 10000);
+        poke(d + D_VALID, 1);
+        poke(d + D_ACTIVE, NONE);
+        let mut k = 0u64;
+        while k < 6 { poke(d + D_MC_COLORS + 8 * k, NONE); k += 1; }
+        parse_format(s, w, d, Wide { at: 0, count: 0 });
+    }
+    d
+}
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn field(d: u64, i: u64) -> u64 { peek(d + D_FIELDS) + F_SIZE * i }
+fn fields(d: u64) -> u64 { peek(d + D_FIELD_COUNT) }
+fn format(d: u64) -> Wide { Wide { at: peek(d + D_FORMAT), count: peek(d + D_FORMAT_COUNT) } }
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let d = peek(w + window::W_STATE);
+    if d == 0 { return; }
+    let cal = peek(d + D_CAL);
+    if cal != 0 && record(s, cal) != 0 { let _ = window::DestroyWindow(s, cal); }
+    give_back(peek(d + D_FIELDS));
+    give_back(peek(d + D_TYPED));
+    if peek(d + D_FORMAT) != 0 { give_back(peek(d + D_FORMAT)); }
+    give_back(d);
+    poke(w + window::W_STATE, 0);
+}
+
+// The format.
+
+/// The style's format: DTS_SHORTDATEFORMAT 0, LONGDATEFORMAT 4, TIMEFORMAT 9, SHORTDATECENTURYFORMAT 12, in en-US's.
+fn default_format<S: Sys>(s: &S, w: u64) -> Wide {
+    match (st(w) >> 2) & 3 { 1 => crate::own::ascii(s, b"dddd, MMMM d, yyyy"), 2 => crate::own::ascii(s, b"h:mm:ss tt"), _ => crate::own::ascii(s, b"M/d/yyyy") }
+}
+fn parse_format<S: Sys>(s: &S, w: u64, d: u64, given: Wide) {
+    if peek(d + D_FORMAT) != 0 { give_back(peek(d + D_FORMAT)); }
+    let t = if given.count > 0 { given } else { default_format(s, w) };
+    let kept = crate::own::keep_wide(t);
+    poke(d + D_FORMAT, kept.at);
+    poke(d + D_FORMAT_COUNT, kept.count);
+    poke(d + D_CUSTOM, if given.count > 0 { 1 } else { 0 });
+    let t = kept;
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < t.count && n < MAX_FIELDS {
+        let c = t.get(i);
+        let f = field(d, n);
+        if c == 39 {
+            // Quoted text; two quotes are one.
+            let start = i + 1;
+            let mut j = start;
+            while j < t.count && t.get(j) != 39 { j += 1; }
+            poke(f + F_KIND, K_TEXT); poke(f + F_START, start); poke(f + F_COUNT, j - start); poke(f + F_LETTERS, 0);
+            if j == start { poke(f + F_START, i); poke(f + F_COUNT, if j < t.count { 1 } else { 0 }); }
+            n += 1;
+            i = j + 1;
+            continue;
+        }
+        let kind = match c { 100 => K_DAY, 77 => K_MONTH, 121 => K_YEAR, 104 => K_HOUR12, 72 => K_HOUR24, 109 => K_MINUTE, 115 => K_SECOND, 116 => K_AMPM, 88 => K_CALLBACK, _ => K_TEXT };
+        let mut j = i + 1;
+        if kind != K_TEXT { while j < t.count && t.get(j) == c { j += 1; } }
+        else { while j < t.count { let x = t.get(j); if x == 39 || x == 100 || x == 77 || x == 121 || x == 104 || x == 72 || x == 109 || x == 115 || x == 116 || x == 88 { break; } j += 1; } }
+        let letters = j - i;
+        let kind = if kind == K_DAY && letters >= 3 { K_WEEKDAY } else { kind };
+        poke(f + F_KIND, kind); poke(f + F_LETTERS, letters); poke(f + F_START, i); poke(f + F_COUNT, letters);
+        n += 1;
+        i = j;
+    }
+    poke(d + D_FIELD_COUNT, n);
+    if peek(d + D_ACTIVE) != NONE && peek(d + D_ACTIVE) >= n { poke(d + D_ACTIVE, NONE); }
+}
+fn editable(d: u64, i: u64) -> bool { let k = peek(field(d, i) + F_KIND); k != K_TEXT }
+
+// Values.
+
+fn hour(d: u64) -> u64 { peek(d + D_MS) / 3600000 }
+fn minute(d: u64) -> u64 { peek(d + D_MS) / 60000 % 60 }
+fn second(d: u64) -> u64 { peek(d + D_MS) / 1000 % 60 }
+fn number<S: Sys>(s: &S, v: u64, width: u64) -> Wide {
+    let mut n = 1u64;
+    let mut x = v / 10;
+    while x > 0 { n += 1; x /= 10; }
+    let total = if n < width { width } else { n };
+    let p = crate::own::scratch(s, 2 * total + 2);
+    let mut i = total;
+    let mut y = v;
+    while i > 0 { i -= 1; poke16(p + 2 * i, 48 + y % 10); y /= 10; }
+    Wide { at: p, count: total }
+}
+/// A field's text: the program's for X fields (DTN_FORMAT), else the value as the letters ask.
+fn field_text<S: Sys>(s: &S, w: u64, d: u64, i: u64) -> Wide {
+    let f = field(d, i);
+    let letters = peek(f + F_LETTERS);
+    let (y, mo, day, week) = date_of(peek(d + D_DATE));
+    match peek(f + F_KIND) {
+        K_TEXT => Wide { at: peek(d + D_FORMAT) + 2 * peek(f + F_START), count: peek(f + F_COUNT) },
+        K_DAY => number(s, day, if letters >= 2 { 2 } else { 1 }),
+        K_WEEKDAY => name_text(s, DAY_NAMES[week as usize], letters),
+        K_MONTH => if letters >= 3 { name_text(s, MONTH_NAMES[(mo - 1) as usize], letters) } else { number(s, mo, letters) },
+        K_YEAR => if letters <= 2 { number(s, y % 100, letters) } else { number(s, y, 4) },
+        K_HOUR12 => { let h = hour(d) % 12; number(s, if h == 0 { 12 } else { h }, min2(letters)) }
+        K_HOUR24 => number(s, hour(d), min2(letters)),
+        K_MINUTE => number(s, minute(d), min2(letters)),
+        K_SECOND => number(s, second(d), min2(letters)),
+        K_AMPM => crate::own::ascii(s, if hour(d) < 12 { if letters == 1 { b"A" } else { b"AM" } } else if letters == 1 { b"P" } else { b"PM" }),
+        _ => callback_text(s, w, d, i),
+    }
+}
+fn min2(v: u64) -> u64 { if v > 2 { 2 } else { v } }
+/// A name, cut to three letters for ddd and MMM.
+fn name_text<S: Sys>(s: &S, name: &[u8], letters: u64) -> Wide { let t = crate::own::ascii(s, name); if letters == 3 && t.count > 3 { Wide { at: t.at, count: 3 } } else { t } }
+/// DTN_FORMAT: NMDATETIMEFORMAT's pszFormat 24, st 32, pszDisplay 48, szDisplay 56 (64 units).
+fn callback_text<S: Sys>(s: &S, w: u64, d: u64, i: u64) -> Wide {
+    let f = field(d, i);
+    let ansi = common::ansi(w);
+    let nm = common::header(s, w, if ansi { DTN_FORMATA } else { DTN_FORMATW }, 184);
+    let fmt = window::room_text(s, Wide { at: peek(d + D_FORMAT) + 2 * peek(f + F_START), count: peek(f + F_COUNT) }, ansi);
+    poke(nm + 24, fmt);
+    let _ = write_date(s, nm + 32, peek(d + D_DATE), peek(d + D_MS));
+    poke(nm + 48, nm + 56);
+    poke16(nm + 56, 0);
+    let _ = common::send_notify(s, w, 0, nm);
+    let at = peek(nm + 48);
+    if at == 0 { return Wide { at: 0, count: 0 }; }
+    let got = if ansi { crate::k_base::narrow_in(s, at) } else { s.wide(at) };
+    match got { Ok(t) => t, Err(_) => Wide { at: 0, count: 0 } }
+}
+/// The fields laid out from the left (or right): where each one starts and how wide it is.
+fn field_rect<S: Sys>(s: &S, w: u64, d: u64, i: u64) -> Rect {
+    let c = text_rect(w);
+    let mut x = c.l;
+    let mut k = 0u64;
+    while k < i { x += common::text_width(s, w, field_text(s, w, d, k)); k += 1; }
+    let fw = common::text_width(s, w, field_text(s, w, d, i));
+    let total = if st(w) & DTS_RIGHTALIGN != 0 { total_width(s, w, d) } else { 0 };
+    let shift = if st(w) & DTS_RIGHTALIGN != 0 { c.width() - total } else { 0 };
+    Rect::new(x + shift, c.t, x + shift + fw, c.b)
+}
+fn total_width<S: Sys>(s: &S, w: u64, d: u64) -> i64 {
+    let mut x = 0i64;
+    let mut k = 0u64;
+    while k < fields(d) { x += common::text_width(s, w, field_text(s, w, d, k)); k += 1; }
+    x
+}
+fn text_rect(w: u64) -> Rect {
+    let c = window::client_rect(w);
+    let l = c.l + 3 + if st(w) & DTS_SHOWNONE != 0 { CHECK } else { 0 };
+    Rect::new(l, c.t, c.r - BUTTON - 2, c.b)
+}
+fn button_rect(w: u64) -> Rect { let c = window::client_rect(w); Rect::new(c.r - BUTTON, c.t, c.r, c.b) }
+fn check_rect(w: u64) -> Rect { let c = window::client_rect(w); Rect::new(c.l + 2, c.t + (c.height() - 13) / 2, c.l + 15, c.t + (c.height() - 13) / 2 + 13) }
+
+// Changes.
+
+fn clamp(d: u64, day: u64) -> u64 {
+    if peek(d + D_RANGE) & 1 != 0 && day < peek(d + D_MIN) { return peek(d + D_MIN); }
+    if peek(d + D_RANGE) & 2 != 0 && day > peek(d + D_MAX) { return peek(d + D_MAX); }
+    day
+}
+/// NMDATETIMECHANGE: dwFlags 24 (GDT_VALID 0, GDT_NONE 1), st 28.
+fn changed<S: Sys>(s: &S, w: u64, d: u64) {
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, DTN_DATETIMECHANGE, 48);
+    poke32(nm + 24, if peek(d + D_VALID) != 0 { 0 } else { 1 });
+    let _ = write_date(s, nm + 28, peek(d + D_DATE), peek(d + D_MS));
+    let _ = common::send_notify(s, w, 0, nm);
+    window::room_back(s, mark);
+    redraw(s, w);
+}
+fn set_date_parts(d: u64, y: u64, mo: u64, day: u64) {
+    let y = if y < 1601 { 1601 } else if y > 9999 { 9999 } else { y };
+    let mo = if mo < 1 { 1 } else if mo > 12 { 12 } else { mo };
+    let day = if day < 1 { 1 } else if day > month_days(y, mo) { month_days(y, mo) } else { day };
+    poke(d + D_DATE, clamp(d, day_of(y, mo, day)));
+}
+fn wrap(v: u64, low: u64, high: u64, up: bool) -> u64 { if up { if v >= high { low } else { v + 1 } } else if v <= low { high } else { v - 1 } }
+/// The active field one step up or down, wrapping within its range as Windows does.
+fn step<S: Sys>(s: &S, w: u64, d: u64, i: u64, up: bool) {
+    let f = field(d, i);
+    let (y, mo, day, _) = date_of(peek(d + D_DATE));
+    match peek(f + F_KIND) {
+        K_DAY | K_WEEKDAY => set_date_parts(d, y, mo, wrap(day, 1, month_days(y, mo), up)),
+        K_MONTH => set_date_parts(d, y, wrap(mo, 1, 12, up), day),
+        K_YEAR => set_date_parts(d, if up { y + 1 } else { y - 1 }, mo, day),
+        K_HOUR12 | K_HOUR24 => { let h = wrap(hour(d), 0, 23, up); poke(d + D_MS, h * 3600000 + minute(d) * 60000 + second(d) * 1000); }
+        K_MINUTE => { let m = wrap(minute(d), 0, 59, up); poke(d + D_MS, hour(d) * 3600000 + m * 60000 + second(d) * 1000); }
+        K_SECOND => { let x = wrap(second(d), 0, 59, up); poke(d + D_MS, hour(d) * 3600000 + minute(d) * 60000 + x * 1000); }
+        K_AMPM => { let h = (hour(d) + 12) % 24; poke(d + D_MS, h * 3600000 + minute(d) * 60000 + second(d) * 1000); }
+        K_CALLBACK => { key_to_program(s, w, d, i, if up { 0x26 } else { 0x28 }); return; }
+        _ => return,
+    }
+    changed(s, w, d);
+}
+/// DTN_WMKEYDOWN: NMDATETIMEWMKEYDOWN's nVirtKey 24, pszFormat 32, st 40; the program changes the date.
+fn key_to_program<S: Sys>(s: &S, w: u64, d: u64, i: u64, vk: u64) {
+    let f = field(d, i);
+    let ansi = common::ansi(w);
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, if ansi { DTN_WMKEYDOWNA } else { DTN_WMKEYDOWNW }, 56);
+    poke32(nm + 24, vk);
+    poke(nm + 32, window::room_text(s, Wide { at: peek(d + D_FORMAT) + 2 * peek(f + F_START), count: peek(f + F_COUNT) }, ansi));
+    let _ = write_date(s, nm + 40, peek(d + D_DATE), peek(d + D_MS));
+    let _ = common::send_notify(s, w, 0, nm);
+    let new_date = read_date(s, nm + 40).unwrap_or(None);
+    let p = s.span(nm + 40, 16, READ);
+    window::room_back(s, mark);
+    if let Some(nd) = new_date {
+        if let Ok(p) = p { poke(d + D_MS, peek16(p + 8) * 3600000 + peek16(p + 10) * 60000 + peek16(p + 12) * 1000); }
+        poke(d + D_DATE, clamp(d, nd));
+        changed(s, w, d);
+    }
+}
+/// A digit typed into the active field: it grows until it can't, then the next field.
+fn typed<S: Sys>(s: &S, w: u64, d: u64, digit: u64) {
+    let i = peek(d + D_ACTIVE);
+    if i == NONE || i >= fields(d) { return; }
+    let f = field(d, i);
+    let kind = peek(f + F_KIND);
+    if kind == K_TEXT || kind == K_AMPM || kind == K_CALLBACK || kind == K_WEEKDAY || (kind == K_MONTH && peek(f + F_LETTERS) >= 3) { return; }
+    let n = peek(d + D_TYPED_COUNT);
+    let t = peek(d + D_TYPED);
+    let mut v = 0u64;
+    let mut k = 0u64;
+    while k < n { v = v * 10 + peek8(t + k); k += 1; }
+    v = v * 10 + digit;
+    poke8(t + n, digit);
+    poke(d + D_TYPED_COUNT, n + 1);
+    let (y, mo, day, _) = date_of(peek(d + D_DATE));
+    let (most, digits) = match kind { K_DAY => (month_days(y, mo), 2), K_MONTH => (12, 2), K_YEAR => (9999, if peek(f + F_LETTERS) <= 2 { 2 } else { 4 }), K_HOUR12 => (12, 2), K_HOUR24 => (23, 2), _ => (59, 2) };
+    // Too much for the field: the digit starts it again.
+    let v = if v > most { poke8(t, digit); poke(d + D_TYPED_COUNT, 1); digit } else { v };
+    match kind {
+        K_DAY => if v >= 1 { set_date_parts(d, y, mo, v); },
+        K_MONTH => if v >= 1 { set_date_parts(d, y, v, day); },
+        K_YEAR => { let yy = if digits == 2 { if v < 50 { 2000 + v } else { 1900 + v } } else { v }; if peek(d + D_TYPED_COUNT) >= digits || yy >= 1601 { set_date_parts(d, yy, mo, day); } }
+        K_HOUR12 => { let pm = hour(d) >= 12; let h = v % 12 + if pm { 12 } else { 0 }; poke(d + D_MS, h * 3600000 + minute(d) * 60000 + second(d) * 1000); }
+        K_HOUR24 => poke(d + D_MS, v * 3600000 + minute(d) * 60000 + second(d) * 1000),
+        K_MINUTE => poke(d + D_MS, hour(d) * 3600000 + v * 60000 + second(d) * 1000),
+        _ => poke(d + D_MS, hour(d) * 3600000 + minute(d) * 60000 + v * 1000),
+    }
+    changed(s, w, d);
+    // Full: on to the next field.
+    if peek(d + D_TYPED_COUNT) >= digits || v * 10 > most { poke(d + D_TYPED_COUNT, 0); move_field(s, w, d, true); }
+}
+fn move_field<S: Sys>(s: &S, w: u64, d: u64, forward: bool) {
+    let n = fields(d);
+    if n == 0 { return; }
+    poke(d + D_TYPED_COUNT, 0);
+    let mut i = peek(d + D_ACTIVE);
+    let mut tries = 0u64;
+    loop {
+        i = if i == NONE { if forward { 0 } else { n - 1 } } else if forward { (i + 1) % n } else { (i + n - 1) % n };
+        if editable(d, i) { break; }
+        tries += 1;
+        if tries > n { return; }
+    }
+    poke(d + D_ACTIVE, i);
+    redraw(s, w);
+}
+
+// The calendar that drops down.
+
+fn drop_down<S: Sys>(s: &S, w: u64, d: u64) -> Result<(), Fault> {
+    if peek(d + D_CAL) != 0 && record(s, peek(d + D_CAL)) != 0 { return Ok(()); }
+    let _ = common::notify(s, w, DTN_DROPDOWN);
+    // Below the control, or above when the screen ends.
+    let mark = window::room_mark(s);
+    let pt = window::room(s, 8);
+    let c = window::client_rect(w);
+    poke32(pt, 0); poke32(pt + 4, (c.b as u64) & 0xFFFFFFFF);
+    let _ = window::ClientToScreen(s, handle(w), pt)?;
+    let (x, y) = (signed32(peek32(pt)) as i64, signed32(peek32(pt + 4)) as i64);
+    let name = window::room_text(s, crate::own::ascii(s, b"SysMonthCal32"), false);
+    // WS_POPUP, WS_BORDER.
+    let cal = window::CreateWindowExW(s, 0x80, name, 0, 0x80000000 | 0x800000 | (peek(d + D_MC_STYLE) & 0xFFFF), (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, 10, 10, handle(w), 0, peek(w + window::W_INSTANCE), 0)?;
+    window::room_back(s, mark);
+    if cal == 0 { return Ok(()); }
+    poke(d + D_CAL, cal);
+    let _ = window::SendMessageW(s, cal, 0x2009, handle(w), 0)?;
+    if peek(d + D_MC_FONT) != 0 { let _ = window::SendMessageW(s, cal, 0x30, peek(d + D_MC_FONT), 0)?; }
+    let mut k = 0u64;
+    while k < 6 { let v = peek(d + D_MC_COLORS + 8 * k); if v != NONE { let _ = window::SendMessageW(s, cal, 0x100A, k, v)?; } k += 1; }
+    // Its range and date, then its least size.
+    let m2 = window::room_mark(s);
+    let two = window::room(s, 32);
+    if peek(d + D_RANGE) != 0 {
+        if peek(d + D_RANGE) & 1 != 0 { write_date(s, two, peek(d + D_MIN), 0)?; }
+        if peek(d + D_RANGE) & 2 != 0 { write_date(s, two + 16, peek(d + D_MAX), 0)?; }
+        let _ = window::SendMessageW(s, cal, 0x1012, peek(d + D_RANGE), two)?;
+    }
+    write_date(s, two, peek(d + D_DATE), 0)?;
+    let _ = window::SendMessageW(s, cal, 0x1002, 0, two)?;
+    let _ = window::SendMessageW(s, cal, 0x1009, 0, two)?;
+    let r = window::read_rect(s, two)?;
+    window::room_back(s, m2);
+    let screen = window::work_area(s);
+    let mut cy = y;
+    if y + r.height() + 2 > screen.b { cy = y - c.height() - r.height() - 2; }
+    let cx = if st(w) & DTS_RIGHTALIGN != 0 { let rr = window::rect_in_parent(w); x + rr.width() - r.width() - 2 } else { x };
+    let _ = window::SetWindowPos(s, cal, 0, (cx as u64) & 0xFFFFFFFF, (cy as u64) & 0xFFFFFFFF, (r.width() + 2) as u64, (r.height() + 2) as u64, window::SWP_NOZORDER | window::SWP_SHOWWINDOW | window::SWP_NOACTIVATE);
+    if let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) {
+        let p = crate::module::own(s, m, b"MastDateCalendarProc");
+        let _ = common::SetWindowSubclass(s, cal, p, handle(w), 0);
+    }
+    let _ = window::SetCapture(s, cal)?;
+    poke(d + D_PRESSED, 1);
+    redraw(s, w);
+    Ok(())
+}
+fn close_up<S: Sys>(s: &S, w: u64, d: u64) {
+    let cal = peek(d + D_CAL);
+    if cal == 0 { return; }
+    poke(d + D_CAL, 0);
+    poke(d + D_PRESSED, 0);
+    if record(s, cal) != 0 {
+        let _ = window::ReleaseCapture(s);
+        let _ = window::ShowWindow(s, cal, 0);
+        // Destroyed once the message that closed it is done with.
+        let _ = window::PostMessageW(s, handle(w), CLOSE_LATER, cal, 0);
+    }
+    let _ = common::notify(s, w, DTN_CLOSEUP);
+    redraw(s, w);
+}
+/// The dropped calendar's subclass: a click outside it, Escape or the focus leaving closes it; Enter takes its date.
+pub fn MastDateCalendarProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64, id_: u64, _data: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    let w = record(s, id_);
+    if w == 0 || window::builtin_of(w) != common::B_DATETIME { return common::DefSubclassProc(s, h, m, wp, lp); }
+    let d = make(s, w);
+    if peek(d + D_CAL) != h { return common::DefSubclassProc(s, h, m, wp, lp); }
+    match m {
+        0x201 | 0x204 | 0x207 => {
+            let cw = record(s, h);
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            if cw != 0 && !window::client_rect(cw).has(x, y) { close_up(s, w, d); return Ok(0); }
+            common::DefSubclassProc(s, h, m, wp, lp)
+        }
+        0x100 => {
+            let vk = wp & 0xFF;
+            if vk == 0x1B { close_up(s, w, d); return Ok(0); }
+            if vk == 0x0D || (vk == 0x73) {
+                let mark = window::room_mark(s);
+                let st0 = window::room(s, 16);
+                let _ = window::SendMessageW(s, h, 0x1001, 0, st0)?;
+                let got = read_date(s, st0)?;
+                window::room_back(s, mark);
+                if let Some(nd) = got { take_date(s, w, d, nd); }
+                close_up(s, w, d);
+                return Ok(0);
+            }
+            common::DefSubclassProc(s, h, m, wp, lp)
+        }
+        0x08 | 0x1F => { let r = common::DefSubclassProc(s, h, m, wp, lp); close_up(s, w, d); r }
+        _ => common::DefSubclassProc(s, h, m, wp, lp),
+    }
+}
+fn take_date<S: Sys>(s: &S, w: u64, d: u64, nd: u64) {
+    let was_valid = peek(d + D_VALID);
+    poke(d + D_VALID, 1);
+    if nd != peek(d + D_DATE) || was_valid == 0 { poke(d + D_DATE, clamp(d, nd)); changed(s, w, d); }
+}
+
+// Painting.
+
+fn paint<S: Sys>(s: &S, w: u64, d: u64, dc: u64) {
+    let c = window::client_rect(w);
+    let disabled = st(w) & window::WS_DISABLED != 0;
+    let valid = peek(d + D_VALID) != 0;
+    look::fill(s, dc, c, if disabled { common::FACE } else { common::WHITE });
+    look::frame(s, dc, c, 0xC4C4C4);
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    if st(w) & DTS_SHOWNONE != 0 { look::check_box(s, dc, check_rect(w), if valid { 1 } else { 0 }, disabled, false); }
+    let focused = window::GetFocus(s).unwrap_or(0) == handle(w);
+    let mut i = 0u64;
+    while i < fields(d) {
+        let r = field_rect(s, w, d, i);
+        let t = field_text(s, w, d, i);
+        let active = focused && peek(d + D_ACTIVE) == i && valid;
+        if active { look::fill(s, dc, Rect::new(r.l, r.t + 3, r.r, r.b - 3), crate::controls::ACCENT); }
+        let _ = crate::gdi::SetTextColor(s, dc, if active { common::WHITE } else if disabled || !valid { common::GRAY_TEXT } else { common::TEXT });
+        let _ = look::draw_text(s, dc, t, r, 0x20 | 4 | 0x800 | 0x100);
+        i += 1;
+    }
+    // The drop-down button, or the up-down pair.
+    let b = button_rect(w);
+    if st(w) & DTS_UPDOWN != 0 {
+        let half = b.t + b.height() / 2;
+        look::push_button(s, dc, Rect::new(b.l, b.t + 1, b.r - 1, half), peek(d + D_PRESSED) == 2, false, disabled, false);
+        look::push_button(s, dc, Rect::new(b.l, half, b.r - 1, b.b - 1), peek(d + D_PRESSED) == 3, false, disabled, false);
+        look::arrow(s, dc, Rect::new(b.l + 5, b.t + 3, b.r - 6, half - 2), 0, if disabled { common::GRAY_TEXT } else { common::TEXT });
+        look::arrow(s, dc, Rect::new(b.l + 5, half + 2, b.r - 6, b.b - 3), 1, if disabled { common::GRAY_TEXT } else { common::TEXT });
+    } else {
+        if peek(d + D_PRESSED) == 1 { look::fill(s, dc, Rect::new(b.l, b.t + 1, b.r - 1, b.b - 1), 0xE4E4E4); }
+        look::arrow(s, dc, Rect::new(b.l + 4, b.t + b.height() / 2 - 3, b.r - 5, b.t + b.height() / 2 + 3), 1, if disabled { common::GRAY_TEXT } else { common::TEXT });
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+}
+fn text_of_all<S: Sys>(s: &S, w: u64, d: u64) -> Wide {
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < fields(d) { n += field_text(s, w, d, i).count; i += 1; }
+    let p = crate::own::scratch(s, 2 * n + 2);
+    let mut at = 0u64;
+    i = 0;
+    while i < fields(d) { let t = field_text(s, w, d, i); copy(p + 2 * at, t.at, 2 * t.count); at += t.count; i += 1; }
+    Wide { at: p, count: n }
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let d = make(s, w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); if st(w) & DTS_SHOWNONE != 0 { poke(d + D_VALID, 1); } Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, d, dc); end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x05 => { redraw(s, w); Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); redraw(s, w); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x87 => Ok(1 | 0x100),
+        0x07 => { if peek(d + D_ACTIVE) == NONE { move_field(s, w, d, true); } let _ = common::notify(s, w, 0xFFFFFFF9); redraw(s, w); Ok(0) }
+        0x08 => { poke(d + D_TYPED_COUNT, 0); let _ = common::notify(s, w, 0xFFFFFFF8); redraw(s, w); Ok(0) }
+        0x0D => { let t = text_of_all(s, w, d); let r = common::give_text(s, lp, wp, t, false)?; Ok(r) }
+        0x0E => Ok(text_of_all(s, w, d).count),
+        0x201 | 0x203 => {
+            let _ = window::SetFocus(s, hw)?;
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            if st(w) & DTS_SHOWNONE != 0 && check_rect(w).has(x, y) {
+                poke(d + D_VALID, if peek(d + D_VALID) != 0 { 0 } else { 1 });
+                changed(s, w, d);
+                return Ok(0);
+            }
+            let b = button_rect(w);
+            if b.has(x, y) {
+                if st(w) & DTS_UPDOWN != 0 {
+                    let up = y < b.t + b.height() / 2;
+                    poke(d + D_PRESSED, if up { 2 } else { 3 });
+                    if peek(d + D_ACTIVE) == NONE { move_field(s, w, d, true); }
+                    let i = peek(d + D_ACTIVE);
+                    if i != NONE && peek(d + D_VALID) != 0 { step(s, w, d, i, up); }
+                    let _ = window::SetCapture(s, hw)?;
+                    redraw(s, w);
+                } else if peek(d + D_CAL) == 0 { drop_down(s, w, d)?; }
+                return Ok(0);
+            }
+            // A field clicked becomes the active one.
+            let mut i = 0u64;
+            while i < fields(d) {
+                let r = field_rect(s, w, d, i);
+                if editable(d, i) && x >= r.l && x < r.r { poke(d + D_ACTIVE, i); poke(d + D_TYPED_COUNT, 0); redraw(s, w); break; }
+                i += 1;
+            }
+            Ok(0)
+        }
+        0x202 => { if peek(d + D_PRESSED) >= 2 { poke(d + D_PRESSED, 0); let _ = window::ReleaseCapture(s)?; redraw(s, w); } Ok(0) }
+        0x100 | 0x104 => {
+            let vk = wp & 0xFF;
+            let alt = m == 0x104;
+            if (alt && vk == 0x28) || vk == 0x73 { if st(w) & DTS_UPDOWN == 0 { drop_down(s, w, d)?; } return Ok(0); }
+            if m == 0x104 { return crate::defproc::def(s, hw, m, wp, lp, false); }
+            if peek(d + D_VALID) == 0 && vk != 0x20 { return Ok(0); }
+            match vk {
+                0x25 => move_field(s, w, d, false),
+                0x27 => move_field(s, w, d, true),
+                0x26 | 0x28 | 0x6B | 0x6D => { if peek(d + D_ACTIVE) == NONE { move_field(s, w, d, true); } let i = peek(d + D_ACTIVE); if i != NONE { poke(d + D_TYPED_COUNT, 0); step(s, w, d, i, vk == 0x26 || vk == 0x6B); } }
+                0x24 => { poke(d + D_ACTIVE, NONE); move_field(s, w, d, true); }
+                0x23 => { poke(d + D_ACTIVE, NONE); move_field(s, w, d, false); }
+                0x20 => { if st(w) & DTS_SHOWNONE != 0 { poke(d + D_VALID, if peek(d + D_VALID) != 0 { 0 } else { 1 }); changed(s, w, d); } }
+                _ => {
+                    let i = peek(d + D_ACTIVE);
+                    if i != NONE && peek(field(d, i) + F_KIND) == K_CALLBACK { key_to_program(s, w, d, i, vk); }
+                }
+            }
+            Ok(0)
+        }
+        0x102 => {
+            let ch = wp & 0xFFFF;
+            if ch >= 48 && ch <= 57 { typed(s, w, d, ch - 48); return Ok(0); }
+            // A or P sets the half of the day; a separator moves on.
+            let i = peek(d + D_ACTIVE);
+            if i != NONE && peek(field(d, i) + F_KIND) == K_AMPM && (ch | 32 == 97 || ch | 32 == 112) {
+                let pm = ch | 32 == 112;
+                let h = hour(d) % 12 + if pm { 12 } else { 0 };
+                poke(d + D_MS, h * 3600000 + minute(d) * 60000 + second(d) * 1000);
+                changed(s, w, d);
+                return Ok(0);
+            }
+            if ch == 47 || ch == 58 || ch == 46 || ch == 45 || ch == 44 || ch == 32 { if ch != 32 || peek(d + D_TYPED_COUNT) > 0 { move_field(s, w, d, true); } }
+            Ok(0)
+        }
+        0x4E => {
+            // The dropped calendar's choice.
+            let from = s.r64(lp)?;
+            let code = s.r32(lp + 16)?;
+            if from == peek(d + D_CAL) && code == MCN_SELECT {
+                if let Some(nd) = read_date(s, lp + 24)? { take_date(s, w, d, nd); }
+                close_up(s, w, d);
+            }
+            Ok(0)
+        }
+        CLOSE_LATER => { if record(s, wp) != 0 && wp != peek(d + D_CAL) { let _ = window::DestroyWindow(s, wp)?; } Ok(0) }
+        // DTM_GETSYSTEMTIME: GDT_VALID 0 or GDT_NONE 1.
+        0x1001 => {
+            if st(w) & DTS_SHOWNONE != 0 && peek(d + D_VALID) == 0 { return Ok(1); }
+            if lp == 0 { return Ok(0xFFFFFFFF); }
+            write_date(s, lp, peek(d + D_DATE), peek(d + D_MS))?;
+            Ok(0)
+        }
+        0x1002 => {
+            if wp & 0xFFFFFFFF == 1 {
+                if st(w) & DTS_SHOWNONE == 0 { return Ok(0); }
+                poke(d + D_VALID, 0);
+                redraw(s, w);
+                return Ok(1);
+            }
+            if lp == 0 { return Ok(0); }
+            let Some(nd) = read_date(s, lp)? else { return Ok(0) };
+            let p = s.span(lp, 16, READ)?;
+            let ms = peek16(p + 8) * 3600000 + peek16(p + 10) * 60000 + peek16(p + 12) * 1000 + peek16(p + 14);
+            if peek16(p + 8) > 23 || peek16(p + 10) > 59 || peek16(p + 12) > 59 { return Ok(0); }
+            poke(d + D_DATE, clamp(d, nd));
+            poke(d + D_MS, ms);
+            poke(d + D_VALID, 1);
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1003 => {
+            if lp != 0 {
+                if peek(d + D_RANGE) & 1 != 0 { write_date(s, lp, peek(d + D_MIN), 0)?; } else { crate::own::fill(s.span(lp, 16, WRITE)?, 0, 16); }
+                if peek(d + D_RANGE) & 2 != 0 { write_date(s, lp + 16, peek(d + D_MAX), 0)?; } else { crate::own::fill(s.span(lp + 16, 16, WRITE)?, 0, 16); }
+            }
+            Ok(peek(d + D_RANGE))
+        }
+        0x1004 => {
+            let flags = wp & 3;
+            let mut range = 0u64;
+            if flags & 1 != 0 && lp != 0 { if let Some(x) = read_date(s, lp)? { poke(d + D_MIN, x); range |= 1; } }
+            if flags & 2 != 0 && lp != 0 { if let Some(x) = read_date(s, lp + 16)? { poke(d + D_MAX, x); range |= 2; } }
+            poke(d + D_RANGE, range);
+            poke(d + D_DATE, clamp(d, peek(d + D_DATE)));
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1005 | 0x1032 => {
+            let t = if lp == 0 { Wide { at: 0, count: 0 } } else if m == 0x1005 { crate::k_base::narrow_in(s, lp)? } else { s.wide(lp)? };
+            parse_format(s, w, d, t);
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1006 => { let k = wp & 0xFFFFFFFF; if k > 5 { return Ok(0xFFFFFFFF); } let old = peek(d + D_MC_COLORS + 8 * k); poke(d + D_MC_COLORS + 8 * k, lp & 0xFFFFFFFF); let cal = peek(d + D_CAL); if cal != 0 { let _ = window::SendMessageW(s, cal, 0x100A, k, lp)?; } Ok(if old == NONE { 0xFFFFFFFF } else { old }) }
+        0x1007 => { let k = wp & 0xFFFFFFFF; if k > 5 { return Ok(0xFFFFFFFF); } let v = peek(d + D_MC_COLORS + 8 * k); Ok(if v == NONE { 0xFFFFFFFF } else { v }) }
+        0x1008 => Ok(peek(d + D_CAL)),
+        0x1009 => { poke(d + D_MC_FONT, wp); Ok(0) }
+        0x100A => Ok(peek(d + D_MC_FONT)),
+        0x100B => { let old = peek(d + D_MC_STYLE); poke(d + D_MC_STYLE, lp & 0xFFFFFFFF); Ok(old) }
+        0x100C => Ok(peek(d + D_MC_STYLE)),
+        0x100D => { close_up(s, w, d); Ok(0) }
+        // DTM_GETDATETIMEPICKERINFO: cbSize 0, rcCheck 4, stateCheck 20, rcButton 24, stateButton 40, hwndEdit 48,
+        // hwndUD 56, hwndDropDown 64.
+        0x100E => {
+            if lp == 0 { return Ok(0); }
+            window::write_rect(s, lp + 4, if st(w) & DTS_SHOWNONE != 0 { check_rect(w) } else { Rect::new(0, 0, 0, 0) })?;
+            s.w32(lp + 20, if peek(d + D_VALID) != 0 { 0x10 } else { 0 })?;
+            window::write_rect(s, lp + 24, button_rect(w))?;
+            s.w32(lp + 40, if peek(d + D_PRESSED) != 0 { 8 } else { 0 })?;
+            s.w64(lp + 48, 0)?; s.w64(lp + 56, 0)?; s.w64(lp + 64, peek(d + D_CAL))?;
+            Ok(0)
+        }
+        0x100F => {
+            if lp == 0 { return Ok(0); }
+            let width = total_width(s, w, d) + BUTTON + 8 + if st(w) & DTS_SHOWNONE != 0 { CHECK } else { 0 };
+            s.w32(lp, width as u64)?;
+            s.w32(lp + 4, (common::line_height(s, w) + 8) as u64)?;
+            Ok(1)
+        }
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

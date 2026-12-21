@@ -40,6 +40,16 @@ MastCallbackReturn:
     syscall
     int3
 
+// Where a C++ catch block's consolidation returns to, as MastCallbackReturn. Its unwind data give back the
+// whole context of the frame that the catch goes on in, which is above it: see `exception::call_consolidated`.
+.globl MastConsolidateReturn
+.p2align 4
+MastConsolidateReturn:
+    mov r10, rax
+    mov eax, 0x80000000
+    syscall
+    int3
+
 // msvcrt.dll's type_info::~type_info(this). The name it keeps is the process's until it exits.
 .globl "??1type_info@@UEAA@XZ"
 .p2align 4

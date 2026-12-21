@@ -1,0 +1,343 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The animation control, SysAnimate32: a silent AVI clip, from a resource of type "AVI" or a file, played on a
+//! timer (or ACS_TIMER's, the same here) between two frames, a number of times or for ever. The frames are 8-bit
+//! (uncompressed or RLE8), 16, 24 or 32-bit uncompressed, as the clips programs show copying and searching are.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const A_DATA: u64 = 0;
+const A_SIZE_DATA: u64 = 8;
+const A_FRAMES: u64 = 16;
+const A_COUNT: u64 = 24;
+const A_WIDTH: u64 = 32;
+const A_HEIGHT: u64 = 40;
+const A_DEPTH: u64 = 48;
+const A_COMPRESSION: u64 = 56;
+const A_PALETTE: u64 = 64;
+const A_MS: u64 = 72;
+const A_CURRENT: u64 = 80;
+const A_FROM: u64 = 88;
+const A_TO: u64 = 96;
+const A_REPEAT: u64 = 104;
+const A_PLAYING: u64 = 112;
+const A_PIXELS: u64 = 120;
+const A_DECODED: u64 = 128;
+const A_KEY: u64 = 136;
+const A_SIZE: u64 = 144;
+const ACS_CENTER: u64 = 1;
+const ACS_TRANSPARENT: u64 = 2;
+const ACS_AUTOPLAY: u64 = 4;
+const ACN_START: u64 = 1;
+const ACN_STOP: u64 = 2;
+const TIMER: u64 = 0x414E;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn make(w: u64) -> u64 { common::state(w, A_SIZE) }
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn close(c: u64) {
+    if peek(c + A_DATA) != 0 { give_back(peek(c + A_DATA)); }
+    if peek(c + A_FRAMES) != 0 { give_back(peek(c + A_FRAMES)); }
+    if peek(c + A_PIXELS) != 0 { give_back(peek(c + A_PIXELS)); }
+    let mut k = 0u64;
+    while k < A_SIZE { poke(c + k, 0); k += 8; }
+}
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let c = peek(w + window::W_STATE);
+    if c == 0 { return; }
+    let _ = crate::timers::KillTimer(s, handle(w), TIMER);
+    close(c);
+    give_back(c);
+    poke(w + window::W_STATE, 0);
+}
+
+// The clip.
+
+fn fourcc(at: u64) -> u64 { peek32(at) }
+const RIFF: u64 = 0x46464952;
+const LIST: u64 = 0x5453494C;
+const AVI_: u64 = 0x20495641;
+const HDRL: u64 = 0x6C726468;
+const MOVI: u64 = 0x69766F6D;
+const AVIH: u64 = 0x68697661;
+const STRL: u64 = 0x6C727473;
+const STRH: u64 = 0x68727473;
+const STRF: u64 = 0x66727473;
+const VIDS: u64 = 0x73646976;
+const REC_: u64 = 0x20636572;
+
+/// Reads the clip at `data`, `size` bytes of the runtime's that the control now owns: its frame size, its format,
+/// and where each frame is.
+fn parse(c: u64, data: u64, size: u64) -> bool {
+    if size < 12 || fourcc(data) != RIFF || fourcc(data + 8) != AVI_ { return false; }
+    let end = data + if peek32(data + 4) + 8 < size { peek32(data + 4) + 8 } else { size };
+    let frames = keep(8 * 4096);
+    poke(c + A_FRAMES, frames);
+    poke(c + A_COUNT, 0);
+    walk(c, data + 12, end);
+    peek(c + A_DEPTH) != 0 && peek(c + A_COUNT) > 0 && peek(c + A_WIDTH) > 0 && peek(c + A_HEIGHT) > 0
+}
+fn walk(c: u64, from: u64, end: u64) {
+    let mut at = from;
+    let mut in_video = false;
+    while at + 8 <= end {
+        let id = fourcc(at);
+        let n = peek32(at + 4);
+        let body = at + 8;
+        if body + n > end { break; }
+        if id == LIST && n >= 4 {
+            let kind = fourcc(body);
+            if kind == HDRL || kind == STRL || kind == MOVI || kind == REC_ { walk(c, body + 4, body + n); }
+        } else if id == AVIH && n >= 40 {
+            let us = peek32(body);
+            poke(c + A_MS, if us >= 1000 { us / 1000 } else { 66 });
+        } else if id == STRH && n >= 8 {
+            in_video = fourcc(body) == VIDS;
+            if in_video && peek(c + A_DEPTH) == 0 {
+                // dwScale 20, dwRate 24: the frame time, if the main header lacked one.
+                if n >= 28 && peek32(body + 24) != 0 && peek(c + A_MS) == 0 { poke(c + A_MS, peek32(body + 20) * 1000 / peek32(body + 24)); }
+            }
+        } else if id == STRF && n >= 40 && in_video && peek(c + A_DEPTH) == 0 {
+            // BITMAPINFOHEADER: width 4, height 8, bit count 14, compression 16, colours used 32.
+            poke(c + A_WIDTH, peek32(body + 4));
+            let h = signed32(peek32(body + 8)) as i64;
+            poke(c + A_HEIGHT, if h < 0 { (0 - h) as u64 } else { h as u64 });
+            poke(c + A_DEPTH, peek16(body + 14));
+            poke(c + A_COMPRESSION, peek32(body + 16));
+            let used = if peek32(body + 32) != 0 { peek32(body + 32) } else if peek16(body + 14) <= 8 { 1 << peek16(body + 14) } else { 0 };
+            let head = peek32(body);
+            poke(c + A_PALETTE, if used > 0 && head + 4 * used <= n { body + head } else { 0 });
+        } else if (id >> 16) == 0x6264 || (id >> 16) == 0x6364 {
+            // ##db and ##dc: a frame of the video stream.
+            let count = peek(c + A_COUNT);
+            if count < 4096 { poke(peek(c + A_FRAMES) + 8 * count, at); poke(c + A_COUNT, count + 1); }
+        }
+        at = body + ((n + 1) & !1);
+    }
+}
+
+fn colour(pal: u64, i: u64) -> u64 { if pal == 0 { 0xFF000000 | (i * 0x010101) } else { 0xFF000000 | (peek32(pal + 4 * (i & 0xFF)) & 0xFFFFFF) } }
+/// A frame into the 32-bit pixels, top row first; RLE8 frames change those of the frame before.
+fn decode(c: u64, k: u64) {
+    let w = peek(c + A_WIDTH);
+    let h = peek(c + A_HEIGHT);
+    let px = peek(c + A_PIXELS);
+    let chunk = peek(peek(c + A_FRAMES) + 8 * k);
+    let n = peek32(chunk + 4);
+    let src = chunk + 8;
+    let depth = peek(c + A_DEPTH);
+    let pal = peek(c + A_PALETTE);
+    if n == 0 { return; }
+    if peek(c + A_COMPRESSION) == 1 {
+        let mut x = 0u64;
+        let mut y = 0u64;
+        let mut i = 0u64;
+        while i + 1 < n {
+            let a = peek8(src + i);
+            let b = peek8(src + i + 1);
+            i += 2;
+            if a > 0 {
+                let mut j = 0u64;
+                while j < a { if x < w && y < h { poke32(px + 4 * ((h - 1 - y) * w + x), colour(pal, b)); } x += 1; j += 1; }
+            } else if b == 0 { x = 0; y += 1; }
+            else if b == 1 { break; }
+            else if b == 2 { if i + 1 < n { x += peek8(src + i); y += peek8(src + i + 1); } i += 2; }
+            else {
+                let mut j = 0u64;
+                while j < b && i + j < n { if x < w && y < h { poke32(px + 4 * ((h - 1 - y) * w + x), colour(pal, peek8(src + i + j))); } x += 1; j += 1; }
+                i += (b + 1) & !1;
+            }
+        }
+        return;
+    }
+    if peek(c + A_COMPRESSION) != 0 { return; }
+    let stride = ((w * depth + 31) / 32) * 4;
+    let mut y = 0u64;
+    while y < h {
+        let row = src + (h - 1 - y) * stride;
+        if row + stride > src + n + stride { break; }
+        let mut x = 0u64;
+        while x < w {
+            let v = match depth {
+                8 => colour(pal, peek8(row + x)),
+                16 => { let p = peek16(row + 2 * x); let r = (p >> 10) & 31; let g = (p >> 5) & 31; let b = p & 31; 0xFF000000 | ((r * 255 / 31) << 16) | ((g * 255 / 31) << 8) | (b * 255 / 31) }
+                24 => 0xFF000000 | peek8(row + 3 * x) | (peek8(row + 3 * x + 1) << 8) | (peek8(row + 3 * x + 2) << 16),
+                _ => 0xFF000000 | (peek32(row + 4 * x) & 0xFFFFFF),
+            };
+            poke32(px + 4 * (y * w + x), v);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+/// Brings the pixels to frame k, decoding from the last one shown (or from the start for RLE).
+fn seek(c: u64, k: u64) {
+    if k >= peek(c + A_COUNT) { return; }
+    let d = peek(c + A_DECODED);
+    if peek(c + A_COMPRESSION) == 1 {
+        let start = if d != NONE && d <= k { d + 1 } else { crate::own::fill(peek(c + A_PIXELS), 0, 4 * peek(c + A_WIDTH) * peek(c + A_HEIGHT)); 0 };
+        let mut i = start;
+        while i <= k { decode(c, i); i += 1; }
+    } else { decode(c, k); }
+    poke(c + A_DECODED, k);
+    poke(c + A_CURRENT, k);
+}
+/// The colour that shows through with ACS_TRANSPARENT: the frame's top left pixel.
+fn clear_key(c: u64) {
+    let px = peek(c + A_PIXELS);
+    let key = peek32(px) & 0xFFFFFF;
+    let n = peek(c + A_WIDTH) * peek(c + A_HEIGHT);
+    let mut i = 0u64;
+    while i < n { if peek32(px + 4 * i) & 0xFFFFFF == key { poke32(px + 4 * i, 0); } i += 1; }
+}
+
+fn open<S: Sys>(s: &S, w: u64, c: u64, instance: u64, name: u64, narrow: bool) -> Answer {
+    stop(s, w, c, false);
+    close(c);
+    poke(c + A_DECODED, NONE);
+    if name == 0 { redraw(s, w); return Ok(1); }
+    // A resource of type "AVI" if the name is a number or the module has it; else a file.
+    let mut data = 0u64;
+    let mut size = 0u64;
+    let module = if instance != 0 { instance } else { peek(w + window::W_INSTANCE) };
+    let kind = window::room_text(s, crate::own::ascii(s, b"AVI"), false);
+    let rname = if name < 0x10000 { name } else if narrow { window::room_text(s, crate::k_base::narrow_in(s, name)?, false) } else { name };
+    let found = crate::k_base::FindResourceW(s, module, rname, kind).unwrap_or(0);
+    if found != 0 {
+        let at = crate::k_base::LoadResource(s, module, found).unwrap_or(0);
+        let n = crate::k_base::SizeofResource(s, module, found).unwrap_or(0);
+        if at != 0 && n > 0 { let p = s.span(at, n, READ)?; data = keep(n); copy(data, p, n); size = n; }
+    }
+    if data == 0 && name >= 0x10000 {
+        let path = if narrow { window::room_text(s, crate::k_base::narrow_in(s, name)?, false) } else { name };
+        let h = crate::k_files::CreateFileW(s, path, 0x80000000, 1, 0, 3, 0, 0).unwrap_or(NONE);
+        if h != NONE && h != 0 {
+            let n = crate::k_files::GetFileSize(s, h, 0).unwrap_or(0xFFFFFFFF);
+            if n != 0xFFFFFFFF && n > 0 && n < 0x10000000 {
+                let buffer = crate::k_base::VirtualAlloc(s, 0, n, 0x3000, 4).unwrap_or(0);
+                if buffer != 0 {
+                    let mark = window::room_mark(s);
+                    let got = window::room(s, 8);
+                    if crate::k_files::ReadFile(s, h, buffer, n, got, 0).unwrap_or(0) != 0 {
+                        let read = peek32(got);
+                        let p = s.span(buffer, read, READ)?;
+                        data = keep(read); copy(data, p, read); size = read;
+                    }
+                    window::room_back(s, mark);
+                    let _ = crate::k_base::VirtualFree(s, buffer, 0, 0x8000);
+                }
+            }
+            let _ = crate::k_files::CloseHandle(s, h);
+        }
+    }
+    if data == 0 { return Ok(0); }
+    poke(c + A_DATA, data);
+    poke(c + A_SIZE_DATA, size);
+    if !parse(c, data, size) || (peek(c + A_COMPRESSION) != 0 && peek(c + A_COMPRESSION) != 1) || (peek(c + A_COMPRESSION) == 1 && peek(c + A_DEPTH) != 8) {
+        close(c);
+        return Ok(0);
+    }
+    poke(c + A_PIXELS, keep(4 * peek(c + A_WIDTH) * peek(c + A_HEIGHT)));
+    seek(c, 0);
+    // Without ACS_CENTER the control takes the clip's size.
+    if st(w) & ACS_CENTER == 0 {
+        let _ = window::SetWindowPos(s, handle(w), 0, 0, 0, peek(c + A_WIDTH), peek(c + A_HEIGHT), window::SWP_NOMOVE | window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+    }
+    redraw(s, w);
+    if st(w) & ACS_AUTOPLAY != 0 { play(s, w, c, 0, NONE, NONE); }
+    Ok(1)
+}
+fn tell<S: Sys>(s: &S, w: u64, code: u64) {
+    let parent = common::parent_of(w);
+    if parent != 0 { let _ = window::SendMessageW(s, handle(parent), 0x111, (code << 16) | (peek(w + window::W_ID) & 0xFFFF), handle(w)); }
+}
+fn play<S: Sys>(s: &S, w: u64, c: u64, from: u64, to: u64, repeat: u64) -> u64 {
+    let n = peek(c + A_COUNT);
+    if n == 0 { return 0; }
+    let to = if to == 0xFFFF || to == NONE || to >= n { n - 1 } else { to };
+    let from = if from >= n { n - 1 } else { from };
+    if from > to { return 0; }
+    poke(c + A_FROM, from);
+    poke(c + A_TO, to);
+    poke(c + A_REPEAT, repeat);
+    seek(c, from);
+    redraw(s, w);
+    if from == to && repeat != NONE { return 1; }
+    poke(c + A_PLAYING, 1);
+    let ms = if peek(c + A_MS) > 0 { peek(c + A_MS) } else { 66 };
+    let _ = crate::timers::SetTimer(s, handle(w), TIMER, ms, 0);
+    tell(s, w, ACN_START);
+    1
+}
+fn stop<S: Sys>(s: &S, w: u64, c: u64, notify: bool) {
+    if peek(c + A_PLAYING) == 0 { return; }
+    poke(c + A_PLAYING, 0);
+    let _ = crate::timers::KillTimer(s, handle(w), TIMER);
+    if notify { tell(s, w, ACN_STOP); }
+}
+fn tick<S: Sys>(s: &S, w: u64, c: u64) {
+    if peek(c + A_PLAYING) == 0 { return; }
+    let k = peek(c + A_CURRENT);
+    if k >= peek(c + A_TO) {
+        let r = peek(c + A_REPEAT);
+        if r != NONE && r != 0xFFFFFFFF { if r <= 1 { stop(s, w, c, true); return; } poke(c + A_REPEAT, r - 1); }
+        seek(c, peek(c + A_FROM));
+    } else { seek(c, k + 1); }
+    redraw(s, w);
+}
+
+fn paint<S: Sys>(s: &S, w: u64, c: u64, dc: u64) {
+    let r = window::client_rect(w);
+    // The parent's background (WM_CTLCOLORSTATIC) under a transparent clip.
+    let parent = common::parent_of(w);
+    let mut back = crate::look::color(s, 15);
+    if parent != 0 {
+        let brush = window::SendMessageW(s, handle(parent), 0x138, dc, handle(w)).unwrap_or(0);
+        if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, r, brush); back = NONE; }
+    }
+    if back != NONE { look::fill(s, dc, r, back); }
+    if peek(c + A_PIXELS) == 0 { return; }
+    let (cw, ch) = (peek(c + A_WIDTH) as i64, peek(c + A_HEIGHT) as i64);
+    let (x, y) = if st(w) & ACS_CENTER != 0 { ((r.width() - cw) / 2, (r.height() - ch) / 2) } else { (0, 0) };
+    if st(w) & ACS_TRANSPARENT != 0 {
+        let n = (cw * ch) as u64;
+        let copy_px = keep(4 * n);
+        copy(copy_px, peek(c + A_PIXELS), 4 * n);
+        let saved = peek(c + A_PIXELS);
+        poke(c + A_PIXELS, copy_px);
+        clear_key(c);
+        poke(c + A_PIXELS, saved);
+        crate::gdi::draw_pixels(s, dc, x, y, cw, ch, copy_px, cw as u64, ch as u64, true);
+        give_back(copy_px);
+    } else {
+        crate::gdi::draw_pixels(s, dc, x, y, cw, ch, peek(c + A_PIXELS), cw as u64, ch as u64, false);
+    }
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let c = make(w);
+    match m {
+        0x01 => { common::created(s, w); poke(c + A_DECODED, NONE); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, c, dc); end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x84 => Ok(0xFFFFFFFFFFFFFFFF),
+        0x113 => { if wp == TIMER { tick(s, w, c); } Ok(0) }
+        // ACM_OPENA, ACM_OPENW: the module in wParam, the name in lParam.
+        0x464 => open(s, w, c, wp, lp, true),
+        0x467 => open(s, w, c, wp, lp, false),
+        // ACM_PLAY: repeats in wParam (-1 for ever), from and to in lParam's halves.
+        0x465 => { let rep = wp & 0xFFFFFFFF; Ok(play(s, w, c, lp & 0xFFFF, (lp >> 16) & 0xFFFF, if rep == 0xFFFFFFFF { NONE } else { rep })) }
+        0x466 => { stop(s, w, c, true); Ok(1) }
+        0x468 => Ok(peek(c + A_PLAYING)),
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}

@@ -1,0 +1,980 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! comctl32.dll's own part: its classes' registration, window subclassing, the dynamic arrays DPA and DSA, and
+//! what its controls share, WM_NOTIFY and custom draw. The controls are in their own modules.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, fill, give_back, keep, Wide};
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_PARENT, W_ID, W_STYLE, W_STATE};
+
+// The kinds of comctl32's classes, after user32's.
+pub const B_STATUS: u64 = 12;
+pub const B_TOOLBAR: u64 = 13;
+pub const B_TOOLTIP: u64 = 14;
+pub const B_TAB: u64 = 15;
+pub const B_TREE: u64 = 16;
+pub const B_LIST: u64 = 17;
+pub const B_HEADER: u64 = 18;
+pub const B_PROGRESS: u64 = 19;
+pub const B_TRACKBAR: u64 = 20;
+pub const B_UPDOWN: u64 = 21;
+pub const B_HOTKEY: u64 = 22;
+pub const B_REBAR: u64 = 23;
+pub const B_COMBOEX: u64 = 24;
+pub const B_PAGER: u64 = 25;
+pub const B_LINK: u64 = 26;
+pub const B_DATETIME: u64 = 27;
+pub const B_MONTHCAL: u64 = 28;
+pub const B_IPADDRESS: u64 = 29;
+pub const B_ANIMATE: u64 = 30;
+pub const B_NATIVEFONT: u64 = 31;
+
+/// comctl32's classes, with their procedures' exports.
+pub fn register<S: Sys>(s: &S) {
+    if peek(window::screen(s) + window::S_COMMON) != 0 { return; }
+    poke(window::screen(s) + window::S_COMMON, 1);
+    // CS_DBLCLKS 8, CS_GLOBALCLASS 0x4000, CS_HREDRAW 2, CS_VREDRAW 1; the arrow; no brush but for those that say.
+    let dll = b"comctl32.dll";
+    window::register_builtin_in(s, dll, b"msctls_statusbar32", B_STATUS, b"MastStatusProc", 0x4008 | 3, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"tooltips_class32", B_TOOLTIP, b"MastTooltipProc", 0x4008 | 0x20000, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysTabControl32", B_TAB, b"MastTabProc", 0x4008 | 3, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysTreeView32", B_TREE, b"MastTreeProc", 0x4008, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysListView32", B_LIST, b"MastListViewProc", 0x4008, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysHeader32", B_HEADER, b"MastHeaderProc", 0x4008, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"msctls_progress32", B_PROGRESS, b"MastProgressProc", 0x4000 | 3, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"msctls_trackbar32", B_TRACKBAR, b"MastTrackbarProc", 0x4000, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"msctls_updown32", B_UPDOWN, b"MastUpDownProc", 0x4000 | 3, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"msctls_hotkey32", B_HOTKEY, b"MastHotkeyProc", 0x4000, 0, 32513, 0);
+    window::register_builtin_in(s, dll, b"ToolbarWindow32", B_TOOLBAR, b"MastToolbarProc", 0x4008, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"ReBarWindow32", B_REBAR, b"MastRebarProc", 0x4008, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"ComboBoxEx32", B_COMBOEX, b"MastComboExProc", 0x4008, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysPager", B_PAGER, b"MastPagerProc", 0x4000 | 3, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysIPAddress32", B_IPADDRESS, b"MastIPAddressProc", 0x4000, 0, 32513, 0);
+    window::register_builtin_in(s, dll, b"SysLink", B_LINK, b"MastLinkProc", 0x4000, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysMonthCal32", B_MONTHCAL, b"MastMonthCalProc", 0x4000, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysDateTimePick32", B_DATETIME, b"MastDateTimeProc", 0x4000, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"SysAnimate32", B_ANIMATE, b"MastAnimateProc", 0x4000 | 3, 0, 32512, 0);
+    window::register_builtin_in(s, dll, b"NativeFontCtl", B_NATIVEFONT, b"MastNativeFontProc", 0x4000, 0, 32512, 0);
+}
+/// When a class isn't found: comctl32's, if the process has comctl32 loaded, as Windows registers them as it loads.
+pub fn register_if_loaded<S: Sys>(s: &S) -> bool {
+    if peek(window::screen(s) + window::S_COMMON) != 0 { return false; }
+    if crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")).is_none() { return false; }
+    register(s);
+    true
+}
+/// The procedure of a comctl32 class.
+pub fn dispatch<S: Sys>(s: &S, kind: u64, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    match kind {
+        B_STATUS => crate::statusbar::proc(s, h, m, wp, lp),
+        B_TOOLTIP => crate::tooltip::proc(s, h, m, wp, lp),
+        B_LIST => crate::listview::proc(s, h, m, wp, lp),
+        B_TAB => crate::tab::proc(s, h, m, wp, lp),
+        B_TREE => crate::treeview::proc(s, h, m, wp, lp),
+        B_HEADER => crate::header::proc(s, h, m, wp, lp),
+        B_PROGRESS => crate::progress::proc(s, h, m, wp, lp),
+        B_TRACKBAR => crate::trackbar::proc(s, h, m, wp, lp),
+        B_UPDOWN => crate::updown::proc(s, h, m, wp, lp),
+        B_HOTKEY => crate::hotkey::proc(s, h, m, wp, lp),
+        B_TOOLBAR => crate::toolbar::proc(s, h, m, wp, lp),
+        B_REBAR => crate::rebar::proc(s, h, m, wp, lp),
+        B_COMBOEX => crate::comboex::proc(s, h, m, wp, lp),
+        B_PAGER => crate::pager::proc(s, h, m, wp, lp),
+        B_IPADDRESS => crate::ipaddress::proc(s, h, m, wp, lp),
+        B_LINK => crate::link::proc(s, h, m, wp, lp),
+        B_MONTHCAL => crate::monthcal::proc(s, h, m, wp, lp),
+        B_DATETIME => crate::datetime::proc(s, h, m, wp, lp),
+        B_ANIMATE => crate::animate::proc(s, h, m, wp, lp),
+        // NativeFontCtl is a window that shows nothing; what its font is set to is all it holds.
+        _ => crate::defproc::def(s, h, m, wp, lp, false),
+    }
+}
+/// A window ends: its subclass chain, and what one of these classes holds.
+pub fn window_gone<S: Sys>(s: &S, kind: u64, w: u64) {
+    let c = chain(w);
+    if c != 0 { poke(w + window::W_SUBCLASS, 0); give_back(c); }
+    if kind >= B_STATUS { gone(s, kind, w); }
+}
+/// What a window of these classes holds goes back when it ends.
+pub fn gone<S: Sys>(s: &S, kind: u64, w: u64) {
+    let st = peek(w + W_STATE);
+    if st == 0 { return; }
+    match kind {
+        B_LIST => crate::listview::gone(s, w),
+        B_TAB => crate::tab::gone(s, w),
+        B_TREE => crate::treeview::gone(s, w),
+        B_HEADER => crate::header::gone(s, w),
+        B_TOOLTIP => crate::tooltip::gone(s, w),
+        B_STATUS => crate::statusbar::gone(s, w),
+        B_TRACKBAR => crate::trackbar::gone(s, w),
+        B_UPDOWN => crate::updown::gone(s, w),
+        B_TOOLBAR => crate::toolbar::gone(s, w),
+        B_REBAR => crate::rebar::gone(s, w),
+        B_COMBOEX => crate::comboex::gone(s, w),
+        B_PAGER => crate::pager::gone(s, w),
+        B_IPADDRESS => crate::ipaddress::gone(s, w),
+        B_LINK => crate::link::gone(s, w),
+        B_MONTHCAL => crate::monthcal::gone(s, w),
+        B_DATETIME => crate::datetime::gone(s, w),
+        B_ANIMATE => crate::animate::gone(s, w),
+        _ => { give_back(st); poke(w + W_STATE, 0); }
+    }
+}
+
+pub fn MastStatusProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_STATUS, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastToolbarProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_TOOLBAR, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastTooltipProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_TOOLTIP, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastTabProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_TAB, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastTreeProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_TREE, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastListViewProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_LIST, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastHeaderProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_HEADER, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastProgressProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_PROGRESS, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastTrackbarProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_TRACKBAR, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastUpDownProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_UPDOWN, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastHotkeyProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_HOTKEY, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastRebarProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_REBAR, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastComboExProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_COMBOEX, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastPagerProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_PAGER, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastLinkProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_LINK, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastDateTimeProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_DATETIME, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastMonthCalProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_MONTHCAL, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastIPAddressProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_IPADDRESS, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastAnimateProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_ANIMATE, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastNativeFontProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { dispatch(s, B_NATIVEFONT, h, m & 0xFFFFFFFF, wp, lp) }
+
+pub fn InitCommonControls<S: Sys>(s: &S) -> Answer { register(s); Ok(0) }
+/// INITCOMMONCONTROLSEX: dwSize 0, dwICC 4. All classes are registered whatever it names.
+pub fn InitCommonControlsEx<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 || s.r32(at)? != 8 { return Ok(0); }
+    register(s);
+    Ok(1)
+}
+/// DllGetVersion: DLLVERSIONINFO's cbSize 0, dwMajorVersion 4, dwMinorVersion 8, dwBuildNumber 12, dwPlatformID 16.
+/// Mast's controls are those of comctl32 6.10.
+pub fn DllGetVersion<S: Sys>(s: &S, at: u64) -> Answer {
+    let size = s.r32(at)?;
+    if size < 20 { return Ok(0x80070057); }
+    s.w32(at + 4, 6)?;
+    s.w32(at + 8, 10)?;
+    s.w32(at + 12, 22621)?;
+    s.w32(at + 16, 2)?;
+    Ok(0)
+}
+pub fn InitMUILanguage<S: Sys>(s: &S, language: u64) -> Answer { s.set_p(COMMON_LANGUAGE, language & 0xFFFF); Ok(0) }
+pub fn GetMUILanguage<S: Sys>(s: &S) -> Answer { let l = s.p(COMMON_LANGUAGE); Ok(if l == 0 { 0x0409 } else { l }) }
+
+// WM_NOTIFY.
+
+/// NMHDR in the guest's memory, at least `size` bytes: hwndFrom 0, idFrom 8, code 16. Its address.
+pub fn header<S: Sys>(s: &S, w: u64, code: u64, size: u64) -> u64 {
+    let at = window::room(s, if size < 24 { 24 } else { size });
+    poke(at, handle(w));
+    poke(at + 8, peek(w + W_ID));
+    poke32(at + 16, code & 0xFFFFFFFF);
+    at
+}
+/// WM_NOTIFY of a filled-in NMHDR to the control's parent, or another window. Its answer.
+pub fn send_notify<S: Sys>(s: &S, w: u64, to: u64, at: u64) -> Answer {
+    let p = if to != 0 { to } else { notify_parent(s, w) };
+    if p == 0 { return Ok(0); }
+    window::send(s, p, 0x4E, peek(w + W_ID), at)
+}
+/// A notification with no more than its NMHDR, as NM_CLICK.
+pub fn notify<S: Sys>(s: &S, w: u64, code: u64) -> Answer {
+    let mark = window::room_mark(s);
+    let at = header(s, w, code, 24);
+    let r = send_notify(s, w, 0, at);
+    window::room_back(s, mark);
+    r
+}
+/// The window that a control notifies: CCM_SETNOTIFYWINDOW's, or the parent.
+pub fn notify_parent<S: Sys>(s: &S, w: u64) -> u64 {
+    let n = peek(w + window::W_NOTIFY);
+    if n != 0 && record(s, handle(n)) != 0 { return n; }
+    crate::controls::parent(s, w)
+}
+/// Codes of common notifications.
+pub const NM_CLICK: u64 = 0xFFFFFFFE;
+pub const NM_DBLCLK: u64 = 0xFFFFFFFD;
+pub const NM_RETURN: u64 = 0xFFFFFFFC;
+pub const NM_RCLICK: u64 = 0xFFFFFFFB;
+pub const NM_RDBLCLK: u64 = 0xFFFFFFFA;
+pub const NM_SETFOCUS: u64 = 0xFFFFFFF9;
+pub const NM_KILLFOCUS: u64 = 0xFFFFFFF8;
+pub const NM_CUSTOMDRAW: u64 = 0xFFFFFFF4;
+pub const NM_HOVER: u64 = 0xFFFFFFF3;
+pub const NM_RELEASEDCAPTURE: u64 = 0xFFFFFFF0;
+pub const NM_TOOLTIPSCREATED: u64 = 0xFFFFFFEB;
+
+// Custom draw: NMCUSTOMDRAW is NMHDR, dwDrawStage 24, hdc 32, rc 40, dwItemSpec 56, uItemState 64, lItemlParam 72.
+
+pub const CDDS_PREPAINT: u64 = 1;
+pub const CDDS_POSTPAINT: u64 = 2;
+pub const CDDS_ITEM: u64 = 0x10000;
+pub const CDDS_SUBITEM: u64 = 0x20000;
+pub const CDRF_DODEFAULT: u64 = 0;
+pub const CDRF_NEWFONT: u64 = 2;
+pub const CDRF_SKIPDEFAULT: u64 = 4;
+pub const CDRF_NOTIFYPOSTPAINT: u64 = 0x10;
+pub const CDRF_NOTIFYITEMDRAW: u64 = 0x20;
+pub const CDRF_NOTIFYSUBITEMDRAW: u64 = 0x20;
+/// NM_CUSTOMDRAW with a structure of `size` bytes whose fields after NMCUSTOMDRAW the caller fills: (answer, its
+/// address in the guest's memory, which stays until the caller's room mark goes back).
+pub fn custom_draw<S: Sys>(s: &S, w: u64, size: u64, stage: u64, dc: u64, r: Rect, item: u64, state: u64, param: u64) -> (u64, u64) {
+    let at = header(s, w, NM_CUSTOMDRAW, size);
+    poke32(at + 24, stage);
+    poke(at + 32, dc);
+    let _ = window::write_rect(s, at + 40, r);
+    poke(at + 56, item);
+    poke32(at + 64, state);
+    poke(at + 72, param);
+    (send_notify(s, w, 0, at).unwrap_or(0), at)
+}
+
+// Common messages of all comctl32 controls: CCM_SETBKCOLOR 0x2001, CCM_SETCOLORSCHEME 0x2002, CCM_GETCOLORSCHEME
+// 0x2003, CCM_GETDROPTARGET 0x2004, CCM_SETUNICODEFORMAT 0x2005, CCM_GETUNICODEFORMAT 0x2006, CCM_SETVERSION 0x2007,
+// CCM_GETVERSION 0x2008, CCM_SETNOTIFYWINDOW 0x2009, CCM_SETWINDOWTHEME 0x200B, CCM_DPISCALE 0x200C.
+
+/// The answer to a CCM_ message that all controls share, if this is one.
+pub fn common_message<S: Sys>(s: &S, w: u64, m: u64, wp: u64, lp: u64) -> Option<u64> {
+    match m {
+        0x2005 => { let old = peek(w + window::W_COMMON_FLAGS) & 1; poke(w + window::W_COMMON_FLAGS, (peek(w + window::W_COMMON_FLAGS) & !1) | if wp & 0xFFFFFFFF != 0 { 0 } else { 1 }); Some(old ^ 1) }
+        0x2006 => Some((peek(w + window::W_COMMON_FLAGS) & 1) ^ 1),
+        0x2007 => { let old = peek(w + window::W_COMMON_FLAGS) >> 8; poke(w + window::W_COMMON_FLAGS, (peek(w + window::W_COMMON_FLAGS) & 0xFF) | ((wp & 0xFF) << 8)); Some(if old == 0 { 6 } else { old }) }
+        0x2008 => { let v = peek(w + window::W_COMMON_FLAGS) >> 8; Some(if v == 0 { 6 } else { v }) }
+        0x2009 => { let old = peek(w + window::W_NOTIFY); poke(w + window::W_NOTIFY, record(s, wp)); Some(if old != 0 { handle(old) } else { 0 }) }
+        0x200B | 0x200C | 0x2002 | 0x2004 => Some(0),
+        0x2003 => { let _ = lp; Some(0) }
+        _ => None,
+    }
+}
+/// Whether the control talks to its parent in ANSI: NFR_ANSI 1 to WM_NOTIFYFORMAT.
+pub fn ansi_parent<S: Sys>(s: &S, w: u64) -> bool {
+    let p = notify_parent(s, w);
+    if p == 0 { return false; }
+    // NF_QUERY 3.
+    window::send(s, p, 0x55, handle(w), 3).unwrap_or(2) == 1
+}
+
+// Window subclassing: SetWindowSubclass and the rest. The window's procedure becomes MastSubclassProc, which calls
+// the chain from its last added, each DefSubclassProc going one down, until the window's own procedure.
+
+const SC_COUNT: u64 = 0;
+const SC_PROC: u64 = 8;
+const SC_UNICODE: u64 = 16;
+const SC_DEPTH: u64 = 24;
+const SC_ENTRIES: u64 = 32;
+const SC_MAX: u64 = 32;
+// Each entry: the procedure, its id, its data.
+const SC_ENTRY: u64 = 24;
+const SC_FRAMES: u64 = SC_ENTRIES + SC_MAX * SC_ENTRY;
+const SC_MAX_FRAMES: u64 = 64;
+const SC_SIZE: u64 = SC_FRAMES + 8 * SC_MAX_FRAMES;
+
+fn chain(w: u64) -> u64 { peek(w + window::W_SUBCLASS) }
+fn entry(c: u64, i: u64) -> u64 { c + SC_ENTRIES + SC_ENTRY * i }
+fn find_entry(c: u64, proc: u64, id: u64) -> u64 {
+    let mut i = 0u64;
+    while i < peek(c + SC_COUNT) { let e = entry(c, i); if peek(e) == proc && peek(e + 8) == id { return i; } i += 1; }
+    NONE
+}
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+/// SetWindowSubclass: a procedure added to the window's chain, or its data changed if it's there with this id.
+pub fn SetWindowSubclass<S: Sys>(s: &S, h: u64, proc: u64, id: u64, data: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 || proc == 0 { return Ok(0); }
+    let mut c = chain(w);
+    if c == 0 {
+        c = keep(SC_SIZE);
+        poke(c + SC_PROC, peek(w + window::W_PROC));
+        poke(c + SC_UNICODE, peek(w + window::W_UNICODE));
+        poke(w + window::W_SUBCLASS, c);
+        let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"comctl32.dll")) else { return Ok(0); };
+        poke(w + window::W_PROC, crate::module::own(s, m, b"MastSubclassProc"));
+        poke(w + window::W_UNICODE, 1);
+    }
+    let i = find_entry(c, proc, id);
+    if i != NONE { poke(entry(c, i) + 16, data); return Ok(1); }
+    let n = peek(c + SC_COUNT);
+    if n >= SC_MAX { return Ok(0); }
+    let e = entry(c, n);
+    poke(e, proc); poke(e + 8, id); poke(e + 16, data);
+    poke(c + SC_COUNT, n + 1);
+    Ok(1)
+}
+pub fn GetWindowSubclass<S: Sys>(s: &S, h: u64, proc: u64, id: u64, to: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 || chain(w) == 0 { return Ok(0); }
+    let i = find_entry(chain(w), proc, id);
+    if i == NONE { return Ok(0); }
+    if to != 0 { s.w64(to, peek(entry(chain(w), i) + 16))?; }
+    Ok(1)
+}
+pub fn RemoveWindowSubclass<S: Sys>(s: &S, h: u64, proc: u64, id: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 || chain(w) == 0 { return Ok(0); }
+    let c = chain(w);
+    let i = find_entry(c, proc, id);
+    if i == NONE { return Ok(0); }
+    let n = peek(c + SC_COUNT);
+    copy(entry(c, i), entry(c, i + 1), SC_ENTRY * (n - i - 1));
+    poke(c + SC_COUNT, n - 1);
+    // Calls going on in the chain keep their place below what went.
+    let mut f = 0u64;
+    while f < peek(c + SC_DEPTH) {
+        let at = c + SC_FRAMES + 8 * f;
+        if peek(at) != NONE && peek(at) > i && peek(at) < 0x8000 { poke(at, peek(at) - 1); }
+        f += 1;
+    }
+    if n == 1 && peek(c + SC_DEPTH) == 0 { unhook(s, w); }
+    Ok(1)
+}
+/// The window's own procedure back, with the chain empty and no call in it.
+fn unhook<S: Sys>(_s: &S, w: u64) {
+    let c = chain(w);
+    if c == 0 { return; }
+    poke(w + window::W_PROC, peek(c + SC_PROC));
+    poke(w + window::W_UNICODE, peek(c + SC_UNICODE));
+    poke(w + window::W_SUBCLASS, 0);
+    give_back(c);
+}
+/// The chain's next below the call going on, or the window's own procedure.
+fn call_from<S: Sys>(s: &S, w: u64, c: u64, below: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let depth = peek(c + SC_DEPTH);
+    if below == 0 || depth >= SC_MAX_FRAMES {
+        return window::call_proc(s, w, peek(c + SC_PROC), peek(c + SC_UNICODE) != 0, m, wp, lp, true);
+    }
+    let i = below - 1;
+    let frame = c + SC_FRAMES + 8 * depth;
+    poke(frame, i);
+    poke(c + SC_DEPTH, depth + 1);
+    let e = entry(c, i);
+    let h = handle(w);
+    let r = s.call(peek(e), &[h, m, wp, lp, peek(e + 8), peek(e + 16)]);
+    let c2 = chain(w);
+    if c2 != 0 {
+        poke(c2 + SC_DEPTH, peek(c2 + SC_DEPTH) - 1);
+        if peek(c2 + SC_COUNT) == 0 && peek(c2 + SC_DEPTH) == 0 { unhook(s, w); }
+    }
+    r
+}
+/// The procedure of subclassed windows: the chain from its top.
+pub fn MastSubclassProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let c = chain(w);
+    if c == 0 { return crate::defproc::def(s, h, m, wp, lp, false); }
+    let m = m & 0xFFFFFFFF;
+    let r = call_from(s, w, c, peek(c + SC_COUNT), m, wp, lp);
+    // WM_NCDESTROY: the chain ends with the window, after its procedures have seen it.
+    if m == 0x82 && record(s, h) != 0 && chain(w) != 0 && peek(chain(w) + SC_DEPTH) == 0 { unhook(s, w); }
+    r
+}
+/// DefSubclassProc: the next procedure below the one whose call this is.
+pub fn DefSubclassProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let c = chain(w);
+    if c == 0 || peek(c + SC_DEPTH) == 0 { return window::call_proc(s, w, peek(w + window::W_PROC), peek(w + window::W_UNICODE) != 0, m & 0xFFFFFFFF, wp, lp, true); }
+    let at = peek(c + SC_FRAMES + 8 * (peek(c + SC_DEPTH) - 1));
+    call_from(s, w, c, at, m & 0xFFFFFFFF, wp, lp)
+}
+
+// DPA: dynamic arrays of pointers. A handle is a record: count 0, pointers 8, heap 16, room 24, grow 32. The
+// layout is the documented one's start (cpItems, then the array), which some programs read directly.
+
+const DPA_COUNT: u64 = 0;
+const DPA_ITEMS: u64 = 8;
+const DPA_ROOM: u64 = 24;
+const DPA_GROW: u64 = 32;
+const DPA_SIZE: u64 = 40;
+fn dpa_make<S: Sys>(s: &S, grow: u64) -> u64 {
+    let d = crate::heap::allocate(s, s.p(HEAP), DPA_SIZE, true);
+    if d == 0 { return 0; }
+    fill(d, 0, DPA_SIZE);
+    poke(d + DPA_GROW, if grow == 0 { 8 } else { grow });
+    d
+}
+fn dpa_room<S: Sys>(s: &S, d: u64, need: u64) -> bool {
+    if need <= peek(d + DPA_ROOM) { return true; }
+    let grow = peek(d + DPA_GROW);
+    let room = ((need + grow - 1) / grow) * grow;
+    let at = crate::heap::allocate(s, s.p(HEAP), 8 * room, true);
+    if at == 0 { return false; }
+    let old = peek(d + DPA_ITEMS);
+    if old != 0 { copy(at, old, 8 * peek(d + DPA_COUNT)); crate::heap::free(s, s.p(HEAP), old); }
+    poke(d + DPA_ITEMS, at);
+    poke(d + DPA_ROOM, room);
+    true
+}
+pub fn DPA_Create<S: Sys>(s: &S, grow: u64) -> Answer { Ok(dpa_make(s, grow & 0xFFFFFFFF)) }
+pub fn DPA_CreateEx<S: Sys>(s: &S, grow: u64, _heap: u64) -> Answer { Ok(dpa_make(s, grow & 0xFFFFFFFF)) }
+pub fn DPA_Destroy<S: Sys>(s: &S, d: u64) -> Answer {
+    if d == 0 { return Ok(1); }
+    if peek(d + DPA_ITEMS) != 0 { crate::heap::free(s, s.p(HEAP), peek(d + DPA_ITEMS)); }
+    crate::heap::free(s, s.p(HEAP), d);
+    Ok(1)
+}
+pub fn DPA_GetSize<S: Sys>(_s: &S, d: u64) -> Answer { Ok(if d == 0 { 0 } else { 8 * peek(d + DPA_ROOM) + DPA_SIZE }) }
+pub fn DPA_Grow<S: Sys>(s: &S, d: u64, n: u64) -> Answer { if d == 0 { return Ok(0); } Ok(if dpa_room(s, d, n & 0xFFFFFFFF) { 1 } else { 0 }) }
+pub fn DPA_GetPtr<S: Sys>(_s: &S, d: u64, i: u64) -> Answer {
+    if d == 0 || i >= peek(d + DPA_COUNT) { return Ok(0); }
+    Ok(peek(peek(d + DPA_ITEMS) + 8 * i))
+}
+pub fn DPA_GetPtrIndex<S: Sys>(_s: &S, d: u64, p: u64) -> Answer {
+    if d == 0 { return Ok(NONE); }
+    let mut i = 0u64;
+    while i < peek(d + DPA_COUNT) { if peek(peek(d + DPA_ITEMS) + 8 * i) == p { return Ok(i); } i += 1; }
+    Ok(NONE)
+}
+/// DPA_InsertPtr: at `i`, or at the end for DA_LAST 0x7FFFFFFF or beyond. Its index, or -1.
+pub fn DPA_InsertPtr<S: Sys>(s: &S, d: u64, i: u64, p: u64) -> Answer {
+    if d == 0 { return Ok(NONE); }
+    let n = peek(d + DPA_COUNT);
+    let i = if (i as i64) < 0 || i > n { n } else { i };
+    if !dpa_room(s, d, n + 1) { return Ok(NONE); }
+    let items = peek(d + DPA_ITEMS);
+    let mut k = n;
+    while k > i { poke(items + 8 * k, peek(items + 8 * (k - 1))); k -= 1; }
+    poke(items + 8 * i, p);
+    poke(d + DPA_COUNT, n + 1);
+    Ok(i)
+}
+pub fn DPA_SetPtr<S: Sys>(s: &S, d: u64, i: u64, p: u64) -> Answer {
+    if d == 0 || (i as i64) < 0 { return Ok(0); }
+    let n = peek(d + DPA_COUNT);
+    if i >= n {
+        if !dpa_room(s, d, i + 1) { return Ok(0); }
+        fill(peek(d + DPA_ITEMS) + 8 * n, 0, 8 * (i + 1 - n));
+        poke(d + DPA_COUNT, i + 1);
+    }
+    poke(peek(d + DPA_ITEMS) + 8 * i, p);
+    Ok(1)
+}
+pub fn DPA_DeletePtr<S: Sys>(_s: &S, d: u64, i: u64) -> Answer {
+    if d == 0 || i >= peek(d + DPA_COUNT) { return Ok(0); }
+    let items = peek(d + DPA_ITEMS);
+    let p = peek(items + 8 * i);
+    let n = peek(d + DPA_COUNT);
+    copy(items + 8 * i, items + 8 * (i + 1), 8 * (n - i - 1));
+    poke(d + DPA_COUNT, n - 1);
+    Ok(p)
+}
+pub fn DPA_DeleteAllPtrs<S: Sys>(_s: &S, d: u64) -> Answer { if d == 0 { return Ok(0); } poke(d + DPA_COUNT, 0); Ok(1) }
+pub fn DPA_Clone<S: Sys>(s: &S, d: u64, into: u64) -> Answer {
+    if d == 0 { return Ok(0); }
+    let to = if into != 0 { into } else { dpa_make(s, peek(d + DPA_GROW)) };
+    if to == 0 { return Ok(0); }
+    let n = peek(d + DPA_COUNT);
+    if !dpa_room(s, to, n) { return Ok(0); }
+    copy(peek(to + DPA_ITEMS), peek(d + DPA_ITEMS), 8 * n);
+    poke(to + DPA_COUNT, n);
+    Ok(to)
+}
+/// DPA_EnumCallback: the function for each pointer, (p, data), until it answers 0.
+pub fn DPA_EnumCallback<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
+    if d == 0 || f == 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < peek(d + DPA_COUNT) {
+        if s.call(f, &[peek(peek(d + DPA_ITEMS) + 8 * i), data])? & 0xFFFFFFFF == 0 { break; }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn DPA_DestroyCallback<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer { DPA_EnumCallback(s, d, f, data)?; DPA_Destroy(s, d) }
+/// DPA_Sort: stable, by the program's comparison (a, b, data); an insertion sort into a merge's halves.
+pub fn DPA_Sort<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
+    if d == 0 || f == 0 { return Ok(0); }
+    let n = peek(d + DPA_COUNT);
+    let items = peek(d + DPA_ITEMS);
+    let tmp = keep(8 * n + 8);
+    let mut width = 1u64;
+    while width < n {
+        let mut lo = 0u64;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let (mut a, mut b, mut k) = (lo, mid, lo);
+            while a < mid && b < hi {
+                let c = signed32(s.call(f, &[peek(items + 8 * a), peek(items + 8 * b), data])? & 0xFFFFFFFF) as i64;
+                if c <= 0 { poke(tmp + 8 * k, peek(items + 8 * a)); a += 1; } else { poke(tmp + 8 * k, peek(items + 8 * b)); b += 1; }
+                k += 1;
+            }
+            while a < mid { poke(tmp + 8 * k, peek(items + 8 * a)); a += 1; k += 1; }
+            while b < hi { poke(tmp + 8 * k, peek(items + 8 * b)); b += 1; k += 1; }
+            lo += 2 * width;
+        }
+        copy(items, tmp, 8 * n);
+        width *= 2;
+    }
+    give_back(tmp);
+    Ok(1)
+}
+/// DPA_Search: DPAS_SORTED 1 searches by halves, DPAS_INSERTBEFORE 2 and DPAS_INSERTAFTER 4 give where it would go.
+pub fn DPA_Search<S: Sys>(s: &S, d: u64, find: u64, start: u64, f: u64, data: u64, options: u64) -> Answer {
+    if d == 0 || f == 0 { return Ok(NONE); }
+    let n = peek(d + DPA_COUNT);
+    let items = peek(d + DPA_ITEMS);
+    if options & 1 == 0 {
+        let mut i = if (start as i64) < 0 { 0 } else { start };
+        while i < n { if s.call(f, &[find, peek(items + 8 * i), data])? & 0xFFFFFFFF == 0 { return Ok(i); } i += 1; }
+        return Ok(NONE);
+    }
+    let (mut lo, mut hi) = (0i64, n as i64 - 1);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let c = signed32(s.call(f, &[find, peek(items + 8 * mid as u64), data])? & 0xFFFFFFFF) as i64;
+        if c == 0 { return Ok(mid as u64); }
+        if c < 0 { hi = mid - 1; } else { lo = mid + 1; }
+    }
+    if options & 2 != 0 { return Ok(lo as u64); }
+    if options & 4 != 0 { return Ok(lo as u64); }
+    Ok(NONE)
+}
+
+// DSA: dynamic arrays of structures of a fixed size. A handle: count 0, items 8, item size 16, room 24, grow 32.
+
+const DSA_COUNT: u64 = 0;
+const DSA_ITEMS: u64 = 8;
+const DSA_ITEM: u64 = 16;
+const DSA_ROOM: u64 = 24;
+const DSA_GROW: u64 = 32;
+pub fn DSA_Create<S: Sys>(s: &S, size: u64, grow: u64) -> Answer {
+    let d = crate::heap::allocate(s, s.p(HEAP), 40, true);
+    if d == 0 { return Ok(0); }
+    fill(d, 0, 40);
+    poke(d + DSA_ITEM, size & 0xFFFFFFFF);
+    poke(d + DSA_GROW, if grow & 0xFFFFFFFF == 0 { 8 } else { grow & 0xFFFFFFFF });
+    Ok(d)
+}
+fn dsa_room<S: Sys>(s: &S, d: u64, need: u64) -> bool {
+    if need <= peek(d + DSA_ROOM) { return true; }
+    let grow = peek(d + DSA_GROW);
+    let room = ((need + grow - 1) / grow) * grow;
+    let size = peek(d + DSA_ITEM);
+    let at = crate::heap::allocate(s, s.p(HEAP), size * room, true);
+    if at == 0 { return false; }
+    let old = peek(d + DSA_ITEMS);
+    if old != 0 { copy(at, old, size * peek(d + DSA_COUNT)); crate::heap::free(s, s.p(HEAP), old); }
+    poke(d + DSA_ITEMS, at);
+    poke(d + DSA_ROOM, room);
+    true
+}
+pub fn DSA_Destroy<S: Sys>(s: &S, d: u64) -> Answer {
+    if d == 0 { return Ok(1); }
+    if peek(d + DSA_ITEMS) != 0 { crate::heap::free(s, s.p(HEAP), peek(d + DSA_ITEMS)); }
+    crate::heap::free(s, s.p(HEAP), d);
+    Ok(1)
+}
+pub fn DSA_GetItemPtr<S: Sys>(_s: &S, d: u64, i: u64) -> Answer {
+    if d == 0 || i >= peek(d + DSA_COUNT) { return Ok(0); }
+    Ok(peek(d + DSA_ITEMS) + peek(d + DSA_ITEM) * i)
+}
+pub fn DSA_GetItem<S: Sys>(s: &S, d: u64, i: u64, to: u64) -> Answer {
+    if d == 0 || i >= peek(d + DSA_COUNT) { return Ok(0); }
+    s.give(to, peek(d + DSA_ITEMS) + peek(d + DSA_ITEM) * i, peek(d + DSA_ITEM))?;
+    Ok(1)
+}
+pub fn DSA_InsertItem<S: Sys>(s: &S, d: u64, i: u64, from: u64) -> Answer {
+    if d == 0 { return Ok(NONE); }
+    let n = peek(d + DSA_COUNT);
+    let i = if (i as i64) < 0 || i > n { n } else { i };
+    if !dsa_room(s, d, n + 1) { return Ok(NONE); }
+    let size = peek(d + DSA_ITEM);
+    let items = peek(d + DSA_ITEMS);
+    let mut k = n;
+    while k > i { copy(items + size * k, items + size * (k - 1), size); k -= 1; }
+    copy(items + size * i, s.span(from, size, READ)?, size);
+    poke(d + DSA_COUNT, n + 1);
+    Ok(i)
+}
+pub fn DSA_SetItem<S: Sys>(s: &S, d: u64, i: u64, from: u64) -> Answer {
+    if d == 0 || (i as i64) < 0 { return Ok(0); }
+    let n = peek(d + DSA_COUNT);
+    let size = peek(d + DSA_ITEM);
+    if i >= n {
+        if !dsa_room(s, d, i + 1) { return Ok(0); }
+        fill(peek(d + DSA_ITEMS) + size * n, 0, size * (i + 1 - n));
+        poke(d + DSA_COUNT, i + 1);
+    }
+    copy(peek(d + DSA_ITEMS) + size * i, s.span(from, size, READ)?, size);
+    Ok(1)
+}
+pub fn DSA_DeleteItem<S: Sys>(_s: &S, d: u64, i: u64) -> Answer {
+    if d == 0 || i >= peek(d + DSA_COUNT) { return Ok(0); }
+    let size = peek(d + DSA_ITEM);
+    let items = peek(d + DSA_ITEMS);
+    let n = peek(d + DSA_COUNT);
+    copy(items + size * i, items + size * (i + 1), size * (n - i - 1));
+    poke(d + DSA_COUNT, n - 1);
+    Ok(1)
+}
+pub fn DSA_DeleteAllItems<S: Sys>(_s: &S, d: u64) -> Answer { if d == 0 { return Ok(0); } poke(d + DSA_COUNT, 0); Ok(1) }
+pub fn DSA_GetSize<S: Sys>(_s: &S, d: u64) -> Answer { Ok(if d == 0 { 0 } else { peek(d + DSA_ITEM) * peek(d + DSA_ROOM) + 40 }) }
+pub fn DSA_EnumCallback<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
+    if d == 0 || f == 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < peek(d + DSA_COUNT) {
+        if s.call(f, &[peek(d + DSA_ITEMS) + peek(d + DSA_ITEM) * i, data])? & 0xFFFFFFFF == 0 { break; }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn DSA_DestroyCallback<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer { DSA_EnumCallback(s, d, f, data)?; DSA_Destroy(s, d) }
+
+/// Str_SetPtrW: a copy of the text in a new block of the process's heap at *to, the old one freed.
+pub fn Str_SetPtrW<S: Sys>(s: &S, to: u64, text: u64) -> Answer {
+    let old = s.r64(to)?;
+    let mut new = 0u64;
+    if text != 0 {
+        let t = s.wide(text)?;
+        new = crate::heap::allocate(s, s.p(HEAP), 2 * t.count + 2, false);
+        if new == 0 { return Ok(0); }
+        copy(new, t.at, 2 * t.count);
+        poke16(new + 2 * t.count, 0);
+    }
+    if old != 0 { crate::heap::free(s, s.p(HEAP), old); }
+    s.w64(to, new)?;
+    Ok(1)
+}
+
+/// GetEffectiveClientRect: the client area less the controls that the list names and that show. The list is
+/// pairs of DWORDs, ending with a 0; the second of each pair is a control's id.
+pub fn GetEffectiveClientRect<S: Sys>(s: &S, h: u64, to: u64, list: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let mut r = window::client_rect(w);
+    let mut p = list;
+    loop {
+        if s.r32(p)? == 0 { break; }
+        let id = s.r32(p + 4)?;
+        let c = record(s, window::GetDlgItem(s, h, id)?);
+        if c != 0 && peek(c + W_STYLE) & window::WS_VISIBLE != 0 {
+            let cr = window::rect_in_parent(c);
+            // A control along an edge takes that strip.
+            if cr.t <= r.t && cr.b < r.b && cr.width() >= r.width() / 2 { if cr.b > r.t { r.t = cr.b; } }
+            else if cr.b >= r.b && cr.t > r.t && cr.width() >= r.width() / 2 { if cr.t < r.b { r.b = cr.t; } }
+            else if cr.l <= r.l && cr.r < r.r { if cr.r > r.l { r.l = cr.r; } }
+            else if cr.r >= r.r && cr.l > r.l { if cr.l < r.r { r.r = cr.l; } }
+        }
+        p += 8;
+    }
+    window::write_rect(s, to, r)?;
+    Ok(0)
+}
+/// ShowHideMenuCtl: the menu item checked and the control shown, or both off. The list is pairs as in
+/// GetEffectiveClientRect, after a first pair of the menu's.
+pub fn ShowHideMenuCtl<S: Sys>(s: &S, h: u64, id: u64, list: u64) -> Answer {
+    if list == 0 { return Ok(0); }
+    let menu = s.r64(list + 8)?;
+    let mut p = list + 16;
+    loop {
+        let item = s.r32(p)?;
+        if item == 0 { return Ok(0); }
+        if item == id & 0xFFFFFFFF {
+            let control = s.r32(p + 4)?;
+            let on = crate::menu::GetMenuState(s, menu, item, 0)? & 8 != 0;
+            let _ = crate::menu::CheckMenuItem(s, menu, item, if on { 0 } else { 8 })?;
+            let c = window::GetDlgItem(s, h, control)?;
+            if c != 0 { let _ = window::ShowWindow(s, c, if on { 0 } else { 5 })?; }
+            return Ok(1);
+        }
+        p += 8;
+    }
+}
+/// MenuHelp: WM_MENUSELECT's help text in a status bar; the list is pairs of a command's base and a string id.
+pub fn MenuHelp<S: Sys>(s: &S, message: u64, wp: u64, lp: u64, _menu: u64, instance: u64, status: u64, ids: u64) -> Answer {
+    if message & 0xFFFFFFFF != 0x11F || status == 0 { return Ok(0); }
+    let flags = (wp >> 16) & 0xFFFF;
+    let item = wp & 0xFFFF;
+    // A menu closed (flags 0xFFFF, no menu): the status bar goes back to its parts.
+    if flags == 0xFFFF && lp == 0 { let _ = window::SendMessageW(s, status, 0x409, 0, 0)?; return Ok(0); }
+    let mut text_id = 0u64;
+    if ids != 0 && flags & 0x10 == 0 {
+        let mut p = ids;
+        loop {
+            let base = s.r32(p)?;
+            let sid = s.r32(p + 4)?;
+            if base == 0 && sid == 0 { break; }
+            if item >= base { text_id = sid + (item - base); }
+            p += 8;
+        }
+    }
+    let mark = window::room_mark(s);
+    let buf = window::room(s, 2 * 256);
+    if text_id != 0 { let _ = crate::icons::LoadStringW(s, instance, text_id, buf, 256)?; }
+    // SB_SIMPLE 0x409 on, then SB_SETTEXTW 0x40B of the simple part (255).
+    let _ = window::SendMessageW(s, status, 0x409, 1, 0)?;
+    let _ = window::SendMessageW(s, status, 0x40B, 255, buf)?;
+    window::room_back(s, mark);
+    Ok(0)
+}
+/// CreateStatusWindowW: a status bar along the parent's bottom with its text.
+pub fn CreateStatusWindowW<S: Sys>(s: &S, style: u64, text: u64, parent: u64, id: u64) -> Answer {
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, crate::own::ascii(s, b"msctls_statusbar32"), false);
+    let h = window::CreateWindowExW(s, 0, name, text, style, 0, 0, 0, 0, parent, id & 0xFFFFFFFF, 0, 0)?;
+    window::room_back(s, mark);
+    Ok(h)
+}
+pub fn CreateStatusWindowA<S: Sys>(s: &S, style: u64, text: u64, parent: u64, id: u64) -> Answer {
+    let mark = window::room_mark(s);
+    let wide = if text != 0 { let t = crate::k_base::narrow_in(s, text)?; window::room_text(s, t, false) } else { 0 };
+    let r = CreateStatusWindowW(s, style, wide, parent, id);
+    window::room_back(s, mark);
+    r
+}
+/// DrawStatusTextW: a status bar's part: its text, tabs splitting it into left, centred and right; SBT_NOBORDERS
+/// 0x100, SBT_POPOUT 0x200, SBT_RTLREADING 0x400.
+pub fn DrawStatusTextW<S: Sys>(s: &S, dc: u64, at: u64, text: u64, flags: u64) -> Answer {
+    let r = window::read_rect(s, at)?;
+    let t = if text == 0 { Wide { at: 0, count: 0 } } else { s.wide(text)? };
+    crate::statusbar::draw_part(s, dc, r, t, flags);
+    Ok(0)
+}
+pub fn DrawStatusTextA<S: Sys>(s: &S, dc: u64, at: u64, text: u64, flags: u64) -> Answer {
+    let r = window::read_rect(s, at)?;
+    let t = if text == 0 { Wide { at: 0, count: 0 } } else { crate::k_base::narrow_in(s, text)? };
+    crate::statusbar::draw_part(s, dc, r, t, flags);
+    Ok(0)
+}
+/// CreateUpDownControl: an up-down control, its buddy, range and position set.
+pub fn CreateUpDownControl<S: Sys>(s: &S, style: u64, x: u64, y: u64, cx: u64, cy: u64, parent: u64, id: u64, instance: u64, buddy: u64, upper: u64, lower: u64, pos: u64) -> Answer {
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, crate::own::ascii(s, b"msctls_updown32"), false);
+    let h = window::CreateWindowExW(s, 0, name, 0, style, x, y, cx, cy, parent, id & 0xFFFFFFFF, instance, 0)?;
+    window::room_back(s, mark);
+    if h == 0 { return Ok(0); }
+    // UDM_SETBUDDY 0x469, UDM_SETRANGE32 0x46F, UDM_SETPOS32 0x471.
+    if buddy != 0 { let _ = window::SendMessageW(s, h, 0x469, buddy, 0)?; }
+    let _ = window::SendMessageW(s, h, 0x46F, lower & 0xFFFFFFFF, upper & 0xFFFFFFFF)?;
+    let _ = window::SendMessageW(s, h, 0x471, 0, pos & 0xFFFFFFFF)?;
+    Ok(h)
+}
+/// CreateToolbarEx: a toolbar with its bitmap's images and its buttons.
+pub fn CreateToolbarEx<S: Sys>(s: &S, parent: u64, style: u64, id: u64, count: u64, instance: u64, bitmap: u64, buttons: u64, n: u64, bx: u64, by: u64, ix: u64, iy: u64, size: u64) -> Answer {
+    let mark = window::room_mark(s);
+    let name = window::room_text(s, crate::own::ascii(s, b"ToolbarWindow32"), false);
+    let h = window::CreateWindowExW(s, 0, name, 0, style, 0, 0, 100, 30, parent, id & 0xFFFFFFFF, instance, 0)?;
+    if h == 0 { window::room_back(s, mark); return Ok(0); }
+    // TB_BUTTONSTRUCTSIZE 0x41E, TB_SETBITMAPSIZE 0x420, TB_SETBUTTONSIZE 0x41F, TB_ADDBITMAP 0x413, TB_ADDBUTTONSW 0x444.
+    let _ = window::SendMessageW(s, h, 0x41E, size & 0xFFFFFFFF, 0)?;
+    if ix & 0xFFFFFFFF != 0 && iy & 0xFFFFFFFF != 0 { let _ = window::SendMessageW(s, h, 0x420, 0, (ix & 0xFFFF) | ((iy & 0xFFFF) << 16))?; }
+    if bx & 0xFFFFFFFF != 0 && by & 0xFFFFFFFF != 0 { let _ = window::SendMessageW(s, h, 0x41F, 0, (bx & 0xFFFF) | ((by & 0xFFFF) << 16))?; }
+    let add = window::room(s, 16);
+    poke(add, instance);
+    poke(add + 8, bitmap);
+    let _ = window::SendMessageW(s, h, 0x413, count & 0xFFFFFFFF, add)?;
+    if n & 0xFFFFFFFF != 0 { let _ = window::SendMessageW(s, h, 0x444, n & 0xFFFFFFFF, buttons)?; }
+    window::room_back(s, mark);
+    Ok(h)
+}
+/// CreateMappedBitmap: a bitmap resource with its colours mapped (COLORMAP pairs), the system's button colours
+/// for the standard grays unless CMB_MASKED.
+pub fn CreateMappedBitmap<S: Sys>(s: &S, instance: u64, id: u64, _flags: u64, maps: u64, count: u64) -> Answer {
+    let b = crate::icons::LoadImageW(s, instance, id, 0, 0, 0, 0x2000)?;
+    if b == 0 || maps == 0 || count & 0xFFFFFFFF == 0 { return Ok(b); }
+    let mut i = 0u64;
+    while i < count & 0xFFFFFFFF {
+        let from = s.r32(maps + 8 * i)?;
+        let to = s.r32(maps + 8 * i + 4)?;
+        crate::gdi::map_bitmap_color(s, b, from, to);
+        i += 1;
+    }
+    Ok(b)
+}
+
+// Drag lists: a list box whose items the user drags. The list box's parent gets DRAGLISTMSGSTRING's message.
+
+/// MakeDragList: the list box subclassed, so a drag of its items sends the parent DL_BEGINDRAG and the rest.
+pub fn MakeDragList<S: Sys>(s: &S, h: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    poke(w + window::W_COMMON_FLAGS, peek(w + window::W_COMMON_FLAGS) | 0x10000);
+    Ok(1)
+}
+/// LBItemFromPt: the item of a list box under a point on the screen, scrolling when `auto` and it is just above or
+/// below.
+pub fn LBItemFromPt<S: Sys>(s: &S, h: u64, point: u64, auto: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(NONE & 0xFFFFFFFF); }
+    let (x, y) = (signed32(point & 0xFFFFFFFF) as i64, signed32(point >> 32) as i64);
+    let (ox, oy) = window::client_origin(s, w);
+    let r = window::client_rect(w);
+    let (cx, cy) = (x - ox, y - oy);
+    if cx < r.l || cx >= r.r { return Ok(0xFFFFFFFF); }
+    if cy < r.t || cy >= r.b {
+        if auto & 0xFFFFFFFF != 0 {
+            let top = window::SendMessageW(s, h, 0x18E, 0, 0)?;
+            if cy < r.t && top > 0 { let _ = window::SendMessageW(s, h, 0x197, top - 1, 0)?; }
+            if cy >= r.b { let _ = window::SendMessageW(s, h, 0x197, top + 1, 0)?; }
+        }
+        return Ok(0xFFFFFFFF);
+    }
+    // LB_ITEMFROMPOINT 0x1A9: the item in the low word, 1 in the high word when outside.
+    let r = window::SendMessageW(s, h, 0x1A9, 0, ((cx as u64) & 0xFFFF) | (((cy as u64) & 0xFFFF) << 16))?;
+    if (r >> 16) & 0xFFFF != 0 { return Ok(0xFFFFFFFF); }
+    Ok(r & 0xFFFF)
+}
+/// DrawInsert: the insertion arrow beside a drag list's item, or none for -1.
+pub fn DrawInsert<S: Sys>(s: &S, parent: u64, h: u64, item: u64) -> Answer {
+    let p = record(s, parent);
+    let w = record(s, h);
+    if p == 0 || w == 0 { return Ok(0); }
+    let _ = item;
+    crate::paint::invalidate(s, p, 0, true, 0, false);
+    Ok(0)
+}
+
+/// FlatSB_ functions: flat scroll bars are the ordinary ones.
+pub fn InitializeFlatSB<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
+pub fn UninitializeFlatSB<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(0) }
+pub fn FlatSB_SetScrollProp<S: Sys>(_s: &S, _h: u64, _index: u64, _value: u64, _redraw: u64) -> Answer { Ok(1) }
+pub fn FlatSB_GetScrollProp<S: Sys>(s: &S, _h: u64, _index: u64, to: u64) -> Answer { if to != 0 { s.w32(to, 0)?; } Ok(1) }
+
+/// DrawShadowText: text with its shadow under it, offset by (dx, dy).
+pub fn DrawShadowText<S: Sys>(s: &S, dc: u64, text: u64, count: u64, at: u64, flags: u64, color: u64, shadow: u64, dx: u64, dy: u64) -> Answer {
+    let r = window::read_rect(s, at)?;
+    let n = if signed32(count) < 0 { s.wide(text)?.count } else { count & 0xFFFFFFFF };
+    let t = Wide { at: s.span(text, 2 * n, READ)?, count: n };
+    let old_mode = crate::gdi::SetBkMode(s, dc, 1)?;
+    let old = crate::gdi::SetTextColor(s, dc, shadow & 0xFFFFFF)?;
+    let (ox, oy) = (signed32(dx) as i64, signed32(dy) as i64);
+    let _ = crate::look::draw_text(s, dc, t, Rect::new(r.l + ox, r.t + oy, r.r + ox, r.b + oy), flags & 0xFFFFFFFF);
+    let _ = crate::gdi::SetTextColor(s, dc, color & 0xFFFFFF)?;
+    let h = crate::look::draw_text(s, dc, t, r, flags & 0xFFFFFFFF);
+    let _ = crate::gdi::SetTextColor(s, dc, old)?;
+    let _ = crate::gdi::SetBkMode(s, dc, old_mode)?;
+    Ok(h as u64)
+}
+
+// Helpers of the controls.
+
+/// A control's text field: kept as wide text in the runtime's memory (at, count), or LPSTR_TEXTCALLBACK.
+pub const CALLBACK: u64 = 0xFFFFFFFFFFFFFFFF;
+/// Text from a program for an item: UTF-16 or ANSI, kept; LPSTR_TEXTCALLBACK (-1) as is. (at, count).
+pub fn keep_text<S: Sys>(s: &S, text: u64, ansi: bool) -> Result<(u64, u64), Fault> {
+    if text == CALLBACK { return Ok((CALLBACK, 0)); }
+    if text == 0 { return Ok((0, 0)); }
+    let t = if ansi { crate::k_base::narrow_in(s, text)? } else { s.wide(text)? };
+    let k = crate::own::keep_wide(t);
+    Ok((k.at, k.count))
+}
+pub fn drop_text(at: u64) { if at != 0 && at != CALLBACK { give_back(at); } }
+/// An item's text given to a program's buffer of `room` characters, UTF-16 or ANSI. The characters given.
+pub fn give_text<S: Sys>(s: &S, to: u64, room: u64, t: Wide, ansi: bool) -> Result<u64, Fault> {
+    if to == 0 || room == 0 { return Ok(0); }
+    window::give_text(s, to, room, t, ansi)
+}
+/// The window's state record, or a new one of `size` bytes.
+pub fn state(w: u64, size: u64) -> u64 {
+    let st = peek(w + W_STATE);
+    if st != 0 { return st; }
+    let st = keep(size);
+    poke(w + W_STATE, st);
+    st
+}
+/// The control's font as WM_SETFONT gave it, or the UI's.
+pub fn font<S: Sys>(s: &S, w: u64) -> u64 { crate::controls::font(s, w) }
+pub fn parent_of(w: u64) -> u64 { peek(w + W_PARENT) }
+pub fn redraw<S: Sys>(s: &S, w: u64) { crate::paint::invalidate(s, w, 0, true, 0, false); }
+/// The accent of selections, as the Mac's.
+pub const SELECTED: u64 = 0xD77800;
+pub const SELECTED_TEXT: u64 = 0xFFFFFF;
+pub const UNFOCUSED: u64 = 0xDCDCDC;
+pub const LINE: u64 = 0xD0D0D0;
+
+/// BeginPaint for WM_PAINT, or WM_PRINTCLIENT's DC: (dc, PAINTSTRUCT, room mark).
+pub fn begin<S: Sys>(s: &S, h: u64, message: u64, wp: u64) -> (u64, u64, u64) {
+    let mark = window::room_mark(s);
+    let ps = window::room(s, 72);
+    let dc = if message == 0x0F { crate::paint::BeginPaint(s, h, ps).unwrap_or(0) } else { wp };
+    (dc, ps, mark)
+}
+pub fn end<S: Sys>(s: &S, h: u64, message: u64, ps: u64, mark: u64) {
+    if message == 0x0F { let _ = crate::paint::EndPaint(s, h, ps); }
+    window::room_back(s, mark);
+}
+/// A scroll bar of the control set: SB_HORZ 0 or SB_VERT 1.
+pub fn set_scroll<S: Sys>(s: &S, w: u64, bar: u64, max: i64, page: i64, pos: i64) {
+    let mark = window::room_mark(s);
+    let si = window::room(s, 28);
+    poke32(si, 28);
+    poke32(si + 4, 7);
+    poke32(si + 8, 0);
+    poke32(si + 12, if max < 0 { 0 } else { max as u64 });
+    poke32(si + 16, if page < 0 { 0 } else { page as u64 });
+    poke32(si + 20, if pos < 0 { 0 } else { pos as u64 });
+    let _ = crate::scroll::SetScrollInfo(s, handle(w), bar, si, 1);
+    window::room_back(s, mark);
+}
+/// The new position that WM_HSCROLL or WM_VSCROLL asks for: from the position, a line, a page and the most.
+pub fn scrolled<S: Sys>(s: &S, w: u64, bar: u64, wp: u64, pos: i64, line: i64, page: i64, most: i64) -> i64 {
+    let code = wp & 0xFFFF;
+    let p = match code {
+        0 => pos - line,
+        1 => pos + line,
+        2 => pos - page,
+        3 => pos + page,
+        4 | 5 => {
+            // The thumb's 32-bit place: SIF_TRACKPOS 0x10.
+            let mark = window::room_mark(s);
+            let si = window::room(s, 28);
+            poke32(si, 28); poke32(si + 4, 0x10);
+            let _ = crate::scroll::GetScrollInfo(s, handle(w), bar, si);
+            let t = signed32(peek32(si + 24)) as i64;
+            window::room_back(s, mark);
+            t
+        }
+        6 => 0,
+        7 => most,
+        _ => pos,
+    };
+    if p > most { if most < 0 { 0 } else { most } } else if p < 0 { 0 } else { p }
+}
+/// Whether a key is down.
+pub fn key_down<S: Sys>(s: &S, vk: u64) -> bool { match window::GetKeyState(s, vk) { Ok(v) => v & 0x8000 != 0, Err(_) => false } }
+/// A signed 16-bit coordinate from a message's lParam.
+pub fn x_of(lp: u64) -> i64 { let v = lp & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+pub fn y_of(lp: u64) -> i64 { x_of(lp >> 16) }
+/// A kept text as a Wide.
+pub fn wide(at: u64, count: u64) -> Wide { Wide { at: if at == CALLBACK { 0 } else { at }, count: if at == CALLBACK { 0 } else { count } } }
+/// Text drawn with the control's font, transparent, in a colour; the old font back after.
+pub fn text<S: Sys>(s: &S, w: u64, dc: u64, t: Wide, r: Rect, format: u64, c: u64) {
+    let old = crate::gdi::SelectObject(s, dc, font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let _ = crate::gdi::SetTextColor(s, dc, c);
+    let _ = crate::look::draw_text(s, dc, t, r, format);
+    let _ = crate::gdi::SelectObject(s, dc, old);
+}
+/// The width of text in the control's font.
+pub fn text_width<S: Sys>(s: &S, w: u64, t: Wide) -> i64 { crate::gdi::text_width(s, font(s, w), t, 0) }
+pub fn line_height<S: Sys>(s: &S, w: u64) -> i64 { crate::controls::line_height(s, w) }
+/// The program's text from an item structure's pointer field: UTF-16 or ANSI, or the callback mark.
+pub fn read_text<S: Sys>(s: &S, at: u64, ansi: bool) -> Result<Wide, Fault> {
+    if at == 0 || at == CALLBACK { return Ok(Wide { at: 0, count: 0 }); }
+    if ansi { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+/// Colours of the neutral theme.
+pub const FACE: u64 = 0xF0F0F0;
+pub const TEXT: u64 = 0x202020;
+pub const GRAY_TEXT: u64 = 0x8C8C8C;
+pub const WHITE: u64 = 0xFFFFFF;
+pub const HOT: u64 = 0xFBEAD8;
+/// The window under a point of the screen: its record, or 0.
+pub fn window_from_point<S: Sys>(s: &S, x: i64, y: i64) -> u64 {
+    let h = window::WindowFromPoint(s, ((x as u64) & 0xFFFFFFFF) | (((y as u64) & 0xFFFFFFFF) << 32)).unwrap_or(0);
+    record(s, h)
+}
+/// The units of UTF-16 text in the runtime's memory before its 0, at most `most`.
+pub fn length(at: u64, most: u64) -> u64 { let mut n = 0u64; while n < most && peek16(at + 2 * n) != 0 { n += 1; } n }
+/// Whether the control's notifications are ANSI: from WM_NOTIFYFORMAT when it was made, or CCM_SETUNICODEFORMAT.
+pub fn ansi(w: u64) -> bool { peek(w + window::W_COMMON_FLAGS) & 1 != 0 }
+/// What all of comctl32's controls do as they are made: ask the parent which notifications it wants.
+pub fn created<S: Sys>(s: &S, w: u64) {
+    let a = ansi_parent(s, w);
+    poke(w + window::W_COMMON_FLAGS, (peek(w + window::W_COMMON_FLAGS) & !1) | if a { 1 } else { 0 });
+}

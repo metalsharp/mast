@@ -1,0 +1,332 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The trackbar, msctls_trackbar32: a thumb on a channel between a range's ends, moved by the mouse and keys,
+//! with tick marks, a selection range and buddies at its ends. It tells its parent by WM_HSCROLL or WM_VSCROLL.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{copy, give_back, keep};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const T_MIN: u64 = 0;
+const T_MAX: u64 = 8;
+const T_POS: u64 = 16;
+const T_LINE: u64 = 24;
+const T_PAGE: u64 = 32;
+const T_SEL_START: u64 = 40;
+const T_SEL_END: u64 = 48;
+const T_FREQ: u64 = 56;
+const T_TICS: u64 = 64;
+const T_TIC_COUNT: u64 = 72;
+const T_THUMB_LEN: u64 = 80;
+const T_DRAG: u64 = 88;
+const T_DRAG_OFFSET: u64 = 96;
+const T_FOCUS: u64 = 104;
+const T_BUDDY_LEFT: u64 = 112;
+const T_BUDDY_RIGHT: u64 = 120;
+const T_TOOLTIP: u64 = 128;
+const T_INIT: u64 = 136;
+const T_SIZE: u64 = 144;
+
+const TBS_VERT: u64 = 2;
+const TBS_TOP: u64 = 4;
+const TBS_BOTH: u64 = 8;
+const TBS_NOTICKS: u64 = 0x10;
+const TBS_ENABLESELRANGE: u64 = 0x20;
+const TBS_FIXEDLENGTH: u64 = 0x40;
+const TBS_NOTHUMB: u64 = 0x80;
+const TBS_REVERSED: u64 = 0x200;
+
+fn make(w: u64) -> u64 {
+    let t = common::state(w, T_SIZE);
+    if peek(t + T_INIT) == 0 {
+        poke(t + T_INIT, 1);
+        poke(t + T_MAX, 100);
+        poke(t + T_LINE, 1);
+        poke(t + T_PAGE, 20);
+        poke(t + T_FREQ, 1);
+        poke(t + T_THUMB_LEN, 20);
+    }
+    t
+}
+pub fn gone<S: Sys>(_s: &S, w: u64) {
+    let t = peek(w + window::W_STATE);
+    if t == 0 { return; }
+    if peek(t + T_TICS) != 0 { give_back(peek(t + T_TICS)); }
+    give_back(t);
+    poke(w + window::W_STATE, 0);
+}
+fn vertical(w: u64) -> bool { peek(w + W_STYLE) & TBS_VERT != 0 }
+fn min(t: u64) -> i64 { peek(t + T_MIN) as i64 }
+fn max(t: u64) -> i64 { peek(t + T_MAX) as i64 }
+fn pos(t: u64) -> i64 { peek(t + T_POS) as i64 }
+fn clamp(t: u64, v: i64) -> i64 { if v < min(t) { min(t) } else if v > max(t) { max(t) } else { v } }
+
+/// The channel: along the middle, or toward the side away from the ticks.
+fn channel(w: u64, t: u64) -> Rect {
+    let c = window::client_rect(w);
+    let half = (peek(t + T_THUMB_LEN) as i64) / 2;
+    let st = peek(w + W_STYLE);
+    if vertical(w) {
+        let x = if st & TBS_BOTH != 0 { c.width() / 2 } else if st & TBS_TOP != 0 { c.r - half - 4 } else { c.l + half + 4 };
+        Rect::new(x - 2, c.t + 8, x + 2, c.b - 8)
+    } else {
+        let y = if st & TBS_BOTH != 0 { c.height() / 2 } else if st & TBS_TOP != 0 { c.b - half - 4 } else { c.t + half + 4 };
+        Rect::new(c.l + 8, y - 2, c.r - 8, y + 2)
+    }
+}
+/// The place along the channel of a position.
+fn place(w: u64, t: u64, v: i64) -> i64 {
+    let ch = channel(w, t);
+    let (a, b) = if vertical(w) { (ch.t, ch.b) } else { (ch.l, ch.r) };
+    let range = max(t) - min(t);
+    if range <= 0 { return a; }
+    let reversed = peek(w + W_STYLE) & TBS_REVERSED != 0 && false;
+    let off = (v - min(t)) * (b - a) / range;
+    if reversed { b - off } else { a + off }
+}
+fn value_at(w: u64, t: u64, at: i64) -> i64 {
+    let ch = channel(w, t);
+    let (a, b) = if vertical(w) { (ch.t, ch.b) } else { (ch.l, ch.r) };
+    if b <= a { return min(t); }
+    let range = max(t) - min(t);
+    clamp(t, min(t) + ((at - a) * range + (b - a) / 2) / (b - a))
+}
+fn thumb(w: u64, t: u64) -> Rect {
+    let ch = channel(w, t);
+    let p = place(w, t, pos(t));
+    let len = peek(t + T_THUMB_LEN) as i64;
+    if vertical(w) { Rect::new((ch.l + ch.r) / 2 - len / 2, p - 5, (ch.l + ch.r) / 2 + len / 2, p + 6) }
+    else { Rect::new(p - 5, (ch.t + ch.b) / 2 - len / 2, p + 6, (ch.t + ch.b) / 2 + len / 2) }
+}
+fn tic_at<S: Sys>(s: &S, w: u64, dc: u64, t: u64, v: i64, long: bool) {
+    let ch = channel(w, t);
+    let p = place(w, t, v);
+    let half = (peek(t + T_THUMB_LEN) as i64) / 2;
+    let st = peek(w + W_STYLE);
+    let n = if long { 6 } else { 4 };
+    let c = 0x909090;
+    if vertical(w) {
+        let mid = (ch.l + ch.r) / 2;
+        if st & TBS_TOP == 0 || st & TBS_BOTH != 0 { look::line(s, dc, mid + half + 2, p, mid + half + 2 + n, p, c); }
+        if st & TBS_TOP != 0 || st & TBS_BOTH != 0 { look::line(s, dc, mid - half - 2 - n, p, mid - half - 2, p, c); }
+    } else {
+        let mid = (ch.t + ch.b) / 2;
+        if st & TBS_TOP == 0 || st & TBS_BOTH != 0 { look::line(s, dc, p, mid + half + 2, p, mid + half + 2 + n, c); }
+        if st & TBS_TOP != 0 || st & TBS_BOTH != 0 { look::line(s, dc, p, mid - half - 2 - n, p, mid - half - 2, c); }
+    }
+}
+fn paint<S: Sys>(s: &S, w: u64, t: u64, dc: u64) {
+    let c = window::client_rect(w);
+    // The parent's WM_CTLCOLORSTATIC brush, as Windows uses for the background.
+    let brush = crate::controls::color_brush(s, w, dc, 0x138);
+    if brush != 0 { let _ = crate::gdi::fill_rect(s, dc, c, brush); } else { look::fill(s, dc, c, common::FACE); }
+    let ch = channel(w, t);
+    crate::controls::round_rect(s, dc, ch, 2, 0xD8D8D8, 0xC0C0C0);
+    let st = peek(w + W_STYLE);
+    // The selection, accented in the channel.
+    if st & TBS_ENABLESELRANGE != 0 && peek(t + T_SEL_END) as i64 > peek(t + T_SEL_START) as i64 {
+        let (a, b) = (place(w, t, peek(t + T_SEL_START) as i64), place(w, t, peek(t + T_SEL_END) as i64));
+        let r = if vertical(w) { Rect::new(ch.l, a, ch.r, b) } else { Rect::new(a, ch.t, b, ch.b) };
+        look::fill(s, dc, r, crate::controls::ACCENT);
+    }
+    if st & TBS_NOTICKS == 0 {
+        tic_at(s, w, dc, t, min(t), true);
+        tic_at(s, w, dc, t, max(t), true);
+        let freq = peek(t + T_FREQ) as i64;
+        if st & 1 != 0 && freq > 0 {
+            let mut v = min(t) + freq;
+            let mut n = 0;
+            while v < max(t) && n < 2000 { tic_at(s, w, dc, t, v, false); v += freq; n += 1; }
+        }
+        let mut i = 0u64;
+        while i < peek(t + T_TIC_COUNT) { tic_at(s, w, dc, t, peek(peek(t + T_TICS) + 8 * i) as i64, false); i += 1; }
+    }
+    if st & TBS_NOTHUMB == 0 {
+        let th = thumb(w, t);
+        let disabled = peek(w + W_STYLE) & window::WS_DISABLED != 0;
+        let fill = if disabled { 0xC8C8C8 } else if peek(t + T_DRAG) != 0 { crate::controls::ACCENT_DARK } else { crate::controls::ACCENT };
+        crate::controls::round_rect(s, dc, th, 4, fill, fill);
+    }
+    if peek(t + T_FOCUS) != 0 { look::focus_rect(s, dc, c); }
+}
+
+/// The parent told, by WM_HSCROLL or WM_VSCROLL with the code and the position.
+fn tell<S: Sys>(s: &S, w: u64, t: u64, code: u64) {
+    let p = common::notify_parent(s, w);
+    if p == 0 { return; }
+    let wp = code | if code == 4 || code == 5 { ((pos(t) as u64) & 0xFFFF) << 16 } else { 0 };
+    let _ = window::send(s, p, if vertical(w) { 0x115 } else { 0x114 }, wp, handle(w));
+}
+fn move_to<S: Sys>(s: &S, w: u64, t: u64, v: i64, code: u64) {
+    let v = clamp(t, v);
+    if v != pos(t) { poke(t + T_POS, v as u64); redraw(s, w); }
+    tell(s, w, t, code);
+}
+fn add_tic(t: u64, v: i64) {
+    let n = peek(t + T_TIC_COUNT);
+    let a = keep(8 * (n + 1));
+    if peek(t + T_TICS) != 0 { copy(a, peek(t + T_TICS), 8 * n); give_back(peek(t + T_TICS)); }
+    poke(a + 8 * n, v as u64);
+    poke(t + T_TICS, a);
+    poke(t + T_TIC_COUNT, n + 1);
+}
+fn redraw_if<S: Sys>(s: &S, w: u64, flag: u64) { if flag & 0xFFFFFFFF != 0 { redraw(s, w); } }
+fn place_buddies<S: Sys>(s: &S, w: u64, t: u64) {
+    let r = window::rect_in_parent(w);
+    let flags = window::SWP_NOSIZE | window::SWP_NOZORDER | window::SWP_NOACTIVATE;
+    let left = record(s, peek(t + T_BUDDY_LEFT));
+    if left != 0 {
+        let b = window::rect_in_parent(left);
+        let (x, y) = if vertical(w) { (r.l + (r.width() - b.width()) / 2, r.t - b.height()) } else { (r.l - b.width(), r.t + (r.height() - b.height()) / 2) };
+        let _ = window::SetWindowPos(s, handle(left), 0, x as u64, y as u64, 0, 0, flags);
+    }
+    let right = record(s, peek(t + T_BUDDY_RIGHT));
+    if right != 0 {
+        let b = window::rect_in_parent(right);
+        let (x, y) = if vertical(w) { (r.l + (r.width() - b.width()) / 2, r.b) } else { (r.r, r.t + (r.height() - b.height()) / 2) };
+        let _ = window::SetWindowPos(s, handle(right), 0, x as u64, y as u64, 0, 0, flags);
+    }
+}
+
+pub fn proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    let t = make(w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, h, m, wp); paint(s, w, t, dc); end(s, h, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x01 => {
+            if peek(w + W_STYLE) & TBS_FIXEDLENGTH == 0 {
+                let c = window::client_rect(w);
+                let room = if vertical(w) { c.width() } else { c.height() };
+                let len = if room - 12 < 20 { if room - 12 < 8 { 8 } else { room - 12 } } else { 20 };
+                poke(t + T_THUMB_LEN, len as u64);
+            }
+            Ok(0)
+        }
+        0x07 => { poke(t + T_FOCUS, 1); redraw(s, w); Ok(0) }
+        0x08 => { poke(t + T_FOCUS, 0); redraw(s, w); Ok(0) }
+        // WM_GETDLGCODE: DLGC_WANTARROWS.
+        0x87 => Ok(1),
+        0x100 => {
+            let vk = wp & 0xFF;
+            let (line, page) = (peek(t + T_LINE) as i64, peek(t + T_PAGE) as i64);
+            match vk {
+                0x25 | 0x26 => move_to(s, w, t, pos(t) - line, 0),
+                0x27 | 0x28 => move_to(s, w, t, pos(t) + line, 1),
+                0x21 => move_to(s, w, t, pos(t) - page, 2),
+                0x22 => move_to(s, w, t, pos(t) + page, 3),
+                0x24 => move_to(s, w, t, min(t), 6),
+                0x23 => move_to(s, w, t, max(t), 7),
+                _ => return Ok(0),
+            }
+            tell(s, w, t, 8);
+            Ok(0)
+        }
+        0x201 => {
+            let _ = window::SetFocus(s, h)?;
+            let (x, y) = (common::x_of(lp), common::y_of(lp));
+            let th = thumb(w, t);
+            if th.has(x, y) {
+                poke(t + T_DRAG, 1);
+                let along = if vertical(w) { y - (th.t + th.b) / 2 } else { x - (th.l + th.r) / 2 };
+                poke(t + T_DRAG_OFFSET, along as u64);
+                let _ = window::SetCapture(s, h)?;
+                redraw(s, w);
+            } else {
+                let at = if vertical(w) { y } else { x };
+                let p = place(w, t, pos(t));
+                let page = peek(t + T_PAGE) as i64;
+                if at < p { move_to(s, w, t, pos(t) - page, 2); } else { move_to(s, w, t, pos(t) + page, 3); }
+                tell(s, w, t, 8);
+            }
+            Ok(0)
+        }
+        0x200 => {
+            if peek(t + T_DRAG) == 0 { return Ok(0); }
+            let at = if vertical(w) { common::y_of(lp) } else { common::x_of(lp) } - peek(t + T_DRAG_OFFSET) as i64;
+            let v = value_at(w, t, at);
+            if v != pos(t) { poke(t + T_POS, v as u64); redraw(s, w); tell(s, w, t, 5); }
+            Ok(0)
+        }
+        0x202 => {
+            if peek(t + T_DRAG) == 0 { return Ok(0); }
+            poke(t + T_DRAG, 0);
+            let _ = window::ReleaseCapture(s)?;
+            tell(s, w, t, 4);
+            tell(s, w, t, 8);
+            redraw(s, w);
+            Ok(0)
+        }
+        0x215 => { if peek(t + T_DRAG) != 0 { poke(t + T_DRAG, 0); redraw(s, w); } Ok(0) }
+        0x400 => Ok((pos(t) as u64) & 0xFFFFFFFF),
+        0x401 => Ok((min(t) as u64) & 0xFFFFFFFF),
+        0x402 => Ok((max(t) as u64) & 0xFFFFFFFF),
+        0x403 => { let i = wp & 0xFFFFFFFF; Ok(if i < peek(t + T_TIC_COUNT) { peek(peek(t + T_TICS) + 8 * i) & 0xFFFFFFFF } else { 0xFFFFFFFF }) }
+        0x404 => { let v = signed32(lp & 0xFFFFFFFF) as i64; if v < min(t) || v > max(t) { return Ok(0); } add_tic(t, v); redraw(s, w); Ok(1) }
+        0x405 | 0x422 => { poke(t + T_POS, clamp(t, signed32(lp & 0xFFFFFFFF) as i64) as u64); if m == 0x422 { tell(s, w, t, 4); } redraw_if(s, w, if m == 0x422 { 1 } else { wp }); Ok(0) }
+        0x406 => {
+            poke(t + T_MIN, (common::x_of(lp) as u64));
+            poke(t + T_MAX, (common::y_of(lp) as u64));
+            poke(t + T_POS, clamp(t, pos(t)) as u64);
+            if (max(t) - min(t)) / 5 > 0 && peek(t + T_PAGE) == 20 { poke(t + T_PAGE, ((max(t) - min(t)) / 5) as u64); }
+            redraw_if(s, w, wp);
+            Ok(0)
+        }
+        0x407 => { poke(t + T_MIN, signed32(lp & 0xFFFFFFFF)); poke(t + T_POS, clamp(t, pos(t)) as u64); redraw_if(s, w, wp); Ok(0) }
+        0x408 => { poke(t + T_MAX, signed32(lp & 0xFFFFFFFF)); poke(t + T_POS, clamp(t, pos(t)) as u64); redraw_if(s, w, wp); Ok(0) }
+        0x409 => { if peek(t + T_TICS) != 0 { give_back(peek(t + T_TICS)); } poke(t + T_TICS, 0); poke(t + T_TIC_COUNT, 0); redraw_if(s, w, wp); Ok(0) }
+        0x40A => { poke(t + T_SEL_START, (common::x_of(lp) as u64)); poke(t + T_SEL_END, (common::y_of(lp) as u64)); redraw_if(s, w, wp); Ok(0) }
+        0x40B => { poke(t + T_SEL_START, signed32(lp & 0xFFFFFFFF)); redraw_if(s, w, wp); Ok(0) }
+        0x40C => { poke(t + T_SEL_END, signed32(lp & 0xFFFFFFFF)); redraw_if(s, w, wp); Ok(0) }
+        // TBM_GETPTICS: the custom ticks as DWORDs, in memory that is the control's: here the guest's room isn't
+        // lasting, so a block of the process's heap kept with the control.
+        0x40E => {
+            let n = peek(t + T_TIC_COUNT);
+            if n == 0 { return Ok(0); }
+            let at = crate::heap::allocate(s, s.p(HEAP), 4 * n, false);
+            let mut i = 0u64;
+            while i < n { s.w32(at + 4 * i, peek(peek(t + T_TICS) + 8 * i) & 0xFFFFFFFF)?; i += 1; }
+            Ok(at)
+        }
+        0x40F => { let i = wp & 0xFFFFFFFF; if i >= peek(t + T_TIC_COUNT) { return Ok(0xFFFFFFFF); } Ok((place(w, t, peek(peek(t + T_TICS) + 8 * i) as i64) as u64) & 0xFFFFFFFF) }
+        0x410 => {
+            if peek(w + W_STYLE) & TBS_NOTICKS != 0 { return Ok(0); }
+            let freq = peek(t + T_FREQ) as i64;
+            let auto = if peek(w + W_STYLE) & 1 != 0 && freq > 0 { ((max(t) - min(t) - 1) / freq) as u64 } else { 0 };
+            Ok(2 + peek(t + T_TIC_COUNT) + auto)
+        }
+        0x411 => Ok(peek(t + T_SEL_START) & 0xFFFFFFFF),
+        0x412 => Ok(peek(t + T_SEL_END) & 0xFFFFFFFF),
+        0x413 => { poke(t + T_SEL_START, 0); poke(t + T_SEL_END, 0); redraw_if(s, w, wp); Ok(0) }
+        0x414 => { poke(t + T_FREQ, wp & 0xFFFFFFFF); redraw(s, w); Ok(0) }
+        0x415 => { let old = peek(t + T_PAGE); poke(t + T_PAGE, signed32(lp & 0xFFFFFFFF)); Ok(old & 0xFFFFFFFF) }
+        0x416 => Ok(peek(t + T_PAGE) & 0xFFFFFFFF),
+        0x417 => { let old = peek(t + T_LINE); poke(t + T_LINE, signed32(lp & 0xFFFFFFFF)); Ok(old & 0xFFFFFFFF) }
+        0x418 => Ok(peek(t + T_LINE) & 0xFFFFFFFF),
+        0x419 => { window::write_rect(s, lp, thumb(w, t))?; Ok(0) }
+        0x41A => { let ch = channel(w, t); window::write_rect(s, lp, if vertical(w) { Rect::new(ch.t, ch.l, ch.b, ch.r) } else { ch })?; Ok(0) }
+        0x41B => { poke(t + T_THUMB_LEN, wp & 0xFFFF); redraw(s, w); Ok(0) }
+        0x41C => Ok(peek(t + T_THUMB_LEN)),
+        0x41D => { poke(t + T_TOOLTIP, wp); Ok(0) }
+        0x41E => Ok(peek(t + T_TOOLTIP)),
+        0x41F => Ok(0),
+        // TBM_SETBUDDY: wParam true for the left or top, false for the right or bottom.
+        0x420 => {
+            let slot = if wp & 0xFFFFFFFF != 0 { T_BUDDY_LEFT } else { T_BUDDY_RIGHT };
+            let old = peek(t + slot);
+            poke(t + slot, lp);
+            place_buddies(s, w, t);
+            Ok(old)
+        }
+        0x421 => Ok(peek(t + if wp & 0xFFFFFFFF != 0 { T_BUDDY_LEFT } else { T_BUDDY_RIGHT })),
+        0x05 | 0x03 => { place_buddies(s, w, t); crate::defproc::def(s, h, m, wp, lp, false) }
+        _ => crate::defproc::def(s, h, m, wp, lp, false),
+    }
+}

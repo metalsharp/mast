@@ -1,0 +1,807 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The month calendar, SysMonthCal32: as many months as fit, each a grid of six weeks under the names of the days,
+//! with arrows to go back and on, today's date at the foot, and the selected day (or a run of days with
+//! MCS_MULTISELECT) filled in the accent. Clicking the title steps out to the months of a year, the years of a decade,
+//! the decades of a century. Dates are kept as days from 1 January 1601, the Gregorian calendar's only.
+
+use crate::common::{self, begin, end, redraw};
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{give_back, keep, Wide};
+use crate::look;
+use crate::region::Rect;
+use crate::window::{self, handle, record, W_STYLE};
+
+const M_START: u64 = 0;
+const M_END: u64 = 8;
+const M_TODAY: u64 = 16;
+const M_TODAY_SET: u64 = 24;
+const M_FIRST: u64 = 32;
+const M_MAXSEL: u64 = 40;
+const M_FIRST_DAY: u64 = 48;
+const M_FIRST_DAY_SET: u64 = 56;
+const M_MIN: u64 = 64;
+const M_MAX: u64 = 72;
+const M_RANGE: u64 = 80;
+const M_COLORS: u64 = 88;
+const M_DELTA: u64 = 136;
+const M_VIEW: u64 = 144;
+const M_ROWS: u64 = 152;
+const M_COLS: u64 = 160;
+const M_STATES: u64 = 168;
+const M_BORDER: u64 = 176;
+const M_INIT: u64 = 184;
+const M_ANCHOR: u64 = 192;
+const M_DRAGGING: u64 = 200;
+const M_HOT: u64 = 208;
+const M_SIZE: u64 = 216;
+const MAX_MONTHS: u64 = 12;
+
+const MCS_DAYSTATE: u64 = 1;
+const MCS_MULTISELECT: u64 = 2;
+const MCS_WEEKNUMBERS: u64 = 4;
+const MCS_NOTODAYCIRCLE: u64 = 8;
+const MCS_NOTODAY: u64 = 16;
+const MCS_NOTRAILINGDATES: u64 = 64;
+const MCS_SHORTDAYSOFWEEK: u64 = 128;
+const MCS_NOSELCHANGEONNAV: u64 = 0x100;
+
+const MCN_SELECT: u64 = 0xFFFFFD16;
+const MCN_GETDAYSTATE: u64 = 0xFFFFFD19;
+const MCN_SELCHANGE: u64 = 0xFFFFFD13;
+const MCN_VIEWCHANGE: u64 = 0xFFFFFD12;
+
+const MCHT_TITLEMONTH: u64 = 0x10001;
+const MCHT_TITLEBTNNEXT: u64 = 0x1010003;
+const MCHT_TITLEBTNPREV: u64 = 0x2010003;
+const MCHT_TITLEBK: u64 = 0x10000;
+const MCHT_CALENDARBK: u64 = 0x20000;
+const MCHT_CALENDARDATE: u64 = 0x20001;
+const MCHT_CALENDARDATENEXT: u64 = 0x1020001;
+const MCHT_CALENDARDATEPREV: u64 = 0x2020001;
+const MCHT_CALENDARDAY: u64 = 0x20002;
+const MCHT_CALENDARWEEKNUM: u64 = 0x20003;
+const MCHT_TODAYLINK: u64 = 0x30000;
+const MCHT_NOWHERE: u64 = 0;
+
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const MONTH_NAMES: [&[u8]; 12] = [b"January", b"February", b"March", b"April", b"May", b"June", b"July", b"August", b"September", b"October", b"November", b"December"];
+const SHORT_MONTHS: [&[u8]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
+// Monday first, as LOCALE_IFIRSTDAYOFWEEK counts.
+const DAY_NAMES: [&[u8]; 7] = [b"Mo", b"Tu", b"We", b"Th", b"Fr", b"Sa", b"Su"];
+const DAY_LETTERS: [&[u8]; 7] = [b"M", b"T", b"W", b"T", b"F", b"S", b"S"];
+
+// Dates.
+
+/// The year, month, day and day of the week (Sunday 0) of a day counted from 1 January 1601.
+pub fn date_of(days: u64) -> (u64, u64, u64, u64) { crate::k_text::date(days) }
+pub fn day_of(year: u64, month: u64, day: u64) -> u64 { crate::k_text::days(year, month, day) }
+pub fn month_days(year: u64, month: u64) -> u64 {
+    match month { 2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+/// Today in the Mac's zone.
+pub fn today<S: Sys>(s: &S) -> u64 { crate::k_text::local_now(s) / 864000000000 }
+/// A SYSTEMTIME's date, if it is one.
+pub fn read_date<S: Sys>(s: &S, at: u64) -> Result<Option<u64>, Fault> {
+    let p = s.span(at, 16, READ)?;
+    let (y, m, d) = (peek16(p), peek16(p + 2), peek16(p + 6));
+    if y < 1601 || y > 30827 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return Ok(None); }
+    Ok(Some(day_of(y, m, d)))
+}
+/// A date into a SYSTEMTIME, its time of day `ms` after midnight.
+pub fn write_date<S: Sys>(s: &S, to: u64, days: u64, ms: u64) -> Result<(), Fault> {
+    let p = s.span(to, 16, WRITE)?;
+    let (y, m, d, week) = date_of(days);
+    poke16(p, y); poke16(p + 2, m); poke16(p + 4, week); poke16(p + 6, d);
+    poke16(p + 8, ms / 3600000); poke16(p + 10, ms / 60000 % 60); poke16(p + 12, ms / 1000 % 60); poke16(p + 14, ms % 1000);
+    Ok(())
+}
+/// A month as a count of months from January of year 0.
+fn month_index(days: u64) -> u64 { let (y, m, _, _) = date_of(days); y * 12 + m - 1 }
+fn month_start(index: u64) -> u64 { day_of(index / 12, index % 12 + 1, 1) }
+/// ISO week number of a date.
+fn week_number(days: u64) -> u64 {
+    let (_, _, _, week) = date_of(days);
+    let monday_based = (week + 6) % 7;
+    let thursday = days + 3 - monday_based;
+    let (ty, _, _, _) = date_of(thursday);
+    (thursday - day_of(ty, 1, 1)) / 7 + 1
+}
+
+fn make<S: Sys>(s: &S, w: u64) -> u64 {
+    let c = common::state(w, M_SIZE);
+    if peek(c + M_INIT) == 0 {
+        poke(c + M_INIT, 1);
+        let t = today(s);
+        poke(c + M_TODAY, t);
+        poke(c + M_START, t);
+        poke(c + M_END, t);
+        poke(c + M_FIRST, month_index(t));
+        poke(c + M_MAXSEL, 7);
+        // Sunday first, as en-US has it.
+        poke(c + M_FIRST_DAY, 6);
+        poke(c + M_ROWS, 1);
+        poke(c + M_COLS, 1);
+        poke(c + M_HOT, NONE);
+        poke(c + M_STATES, keep(8 * (MAX_MONTHS + 2)));
+        // MCSC_BACKGROUND, TEXT, TITLEBK, TITLETEXT, MONTHBK, TRAILINGTEXT.
+        poke(c + M_COLORS, 0xFFFFFF);
+        poke(c + M_COLORS + 8, 0x000000);
+        poke(c + M_COLORS + 16, 0xF0F0F0);
+        poke(c + M_COLORS + 24, 0x000000);
+        poke(c + M_COLORS + 32, 0xFFFFFF);
+        poke(c + M_COLORS + 40, 0x9A9A9A);
+    }
+    c
+}
+fn st(w: u64) -> u64 { peek(w + W_STYLE) }
+fn color(c: u64, k: u64) -> u64 { peek(c + M_COLORS + 8 * k) }
+fn months(c: u64) -> u64 { peek(c + M_ROWS) * peek(c + M_COLS) }
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let c = peek(w + window::W_STATE);
+    if c == 0 { return; }
+    give_back(peek(c + M_STATES));
+    give_back(c);
+    poke(w + window::W_STATE, 0);
+    let _ = s;
+}
+
+// Sizes: a cell for each day, a title above, the names of the days, six weeks.
+
+struct Metrics { cell_w: i64, cell_h: i64, title: i64, names: i64, week: i64, block_w: i64, block_h: i64, footer: i64, gap: i64 }
+fn metrics<S: Sys>(s: &S, w: u64) -> Metrics {
+    let lh = common::line_height(s, w);
+    let digits = common::text_width(s, w, crate::own::ascii(s, b"00"));
+    let cell_w = if digits + 10 > lh + 8 { digits + 10 } else { lh + 8 };
+    let cell_h = lh + 4;
+    let title = lh + 12;
+    let names = lh + 4;
+    let week = if st(w) & MCS_WEEKNUMBERS != 0 { cell_w } else { 0 };
+    let block_w = week + 7 * cell_w + 8;
+    let block_h = title + names + 6 * cell_h + 6;
+    let footer = if st(w) & MCS_NOTODAY != 0 { 0 } else { lh + 6 };
+    Metrics { cell_w: cell_w, cell_h: cell_h, title: title, names: names, week: week, block_w: block_w, block_h: block_h, footer: footer, gap: 8 }
+}
+fn layout<S: Sys>(s: &S, w: u64, c: u64) {
+    let m = metrics(s, w);
+    let r = window::client_rect(w);
+    let b = peek(c + M_BORDER) as i64;
+    let mut cols = (r.width() - 2 * b + m.gap) / (m.block_w + m.gap);
+    let mut rows = (r.height() - 2 * b - m.footer + m.gap) / (m.block_h + m.gap);
+    if cols < 1 { cols = 1; }
+    if rows < 1 { rows = 1; }
+    if cols > 12 { cols = 12; }
+    while (cols * rows) as u64 > MAX_MONTHS { rows -= 1; }
+    poke(c + M_ROWS, rows as u64);
+    poke(c + M_COLS, cols as u64);
+}
+/// The rectangle of the k-th month shown, centred in the control.
+fn block(w: u64, c: u64, m: &Metrics, k: u64) -> Rect {
+    let r = window::client_rect(w);
+    let cols = peek(c + M_COLS) as i64;
+    let rows = peek(c + M_ROWS) as i64;
+    let total_w = cols * m.block_w + (cols - 1) * m.gap;
+    let total_h = rows * m.block_h + (rows - 1) * m.gap;
+    let x0 = r.l + (r.width() - total_w) / 2;
+    let y0 = r.t + (r.height() - m.footer - total_h) / 2;
+    let (row, col) = ((k / peek(c + M_COLS)) as i64, (k % peek(c + M_COLS)) as i64);
+    let x = x0 + col * (m.block_w + m.gap);
+    let y = y0 + row * (m.block_h + m.gap);
+    Rect::new(x, y, x + m.block_w, y + m.block_h)
+}
+/// The first day in a month's grid: the first day of the week on or before the 1st, a week earlier if the 1st
+/// starts it (so the month before shows), as Windows has it.
+fn grid_start(c: u64, index: u64) -> u64 {
+    let first = month_start(index);
+    let (_, _, _, week) = date_of(first);
+    // Our first day of the week, Sunday-based.
+    let fd = (peek(c + M_FIRST_DAY) + 1) % 7;
+    let back = (week + 7 - fd) % 7;
+    first - if back == 0 { 7 } else { back }
+}
+fn days_rect(b: Rect, m: &Metrics) -> Rect { Rect::new(b.l + 4 + m.week, b.t + m.title + m.names, b.l + 4 + m.week + 7 * m.cell_w, b.t + m.title + m.names + 6 * m.cell_h) }
+fn in_range(c: u64, d: u64) -> bool {
+    if peek(c + M_RANGE) & 1 != 0 && d < peek(c + M_MIN) { return false; }
+    if peek(c + M_RANGE) & 2 != 0 && d > peek(c + M_MAX) { return false; }
+    true
+}
+fn clamp(c: u64, d: u64) -> u64 {
+    if peek(c + M_RANGE) & 1 != 0 && d < peek(c + M_MIN) { return peek(c + M_MIN); }
+    if peek(c + M_RANGE) & 2 != 0 && d > peek(c + M_MAX) { return peek(c + M_MAX); }
+    d
+}
+
+// Hit testing: what is at a point, and its date.
+
+struct Hit { what: u64, date: u64, month: u64, row: u64, col: u64 }
+fn hit<S: Sys>(s: &S, w: u64, c: u64, x: i64, y: i64) -> Hit {
+    let m = metrics(s, w);
+    let none = Hit { what: MCHT_NOWHERE, date: NONE, month: NONE, row: 0, col: 0 };
+    let r = window::client_rect(w);
+    if !r.has(x, y) { return none; }
+    if m.footer > 0 && y >= r.b - m.footer { return Hit { what: MCHT_TODAYLINK, date: peek(c + M_TODAY), month: NONE, row: 0, col: 0 }; }
+    let n = months(c);
+    let mut k = 0u64;
+    while k < n {
+        let b = block(w, c, &m, k);
+        if b.has(x, y) {
+            let index = peek(c + M_FIRST) + k;
+            if y < b.t + m.title {
+                if k == 0 && x < b.l + 24 { return Hit { what: MCHT_TITLEBTNPREV, date: NONE, month: index, row: 0, col: 0 }; }
+                if k + 1 == peek(c + M_COLS) && x >= b.r - 24 { return Hit { what: MCHT_TITLEBTNNEXT, date: NONE, month: index, row: 0, col: 0 }; }
+                return Hit { what: if x > b.l + 24 && x < b.r - 24 { MCHT_TITLEMONTH } else { MCHT_TITLEBK }, date: NONE, month: index, row: 0, col: 0 };
+            }
+            if peek(c + M_VIEW) != 0 {
+                // Years, decades, centuries: a grid of four by three.
+                let body = Rect::new(b.l + 4, b.t + m.title, b.r - 4, b.b - 4);
+                if !body.has(x, y) { return Hit { what: MCHT_CALENDARBK, date: NONE, month: index, row: 0, col: 0 }; }
+                let col = ((x - body.l) * 4 / body.width()) as u64;
+                let row = ((y - body.t) * 3 / body.height()) as u64;
+                return Hit { what: MCHT_CALENDARDATE, date: NONE, month: index, row: row, col: col };
+            }
+            let days = days_rect(b, &m);
+            if y < days.t { return Hit { what: MCHT_CALENDARDAY, date: NONE, month: index, row: 0, col: ((x - days.l) / m.cell_w) as u64 }; }
+            if x < days.l && m.week > 0 && y < days.b { let row = ((y - days.t) / m.cell_h) as u64; return Hit { what: MCHT_CALENDARWEEKNUM, date: grid_start(c, index) + 7 * row, month: index, row: row, col: 0 }; }
+            if days.has(x, y) {
+                let row = ((y - days.t) / m.cell_h) as u64;
+                let col = ((x - days.l) / m.cell_w) as u64;
+                let d = grid_start(c, index) + 7 * row + col;
+                let dm = month_index(d);
+                let what = if dm < index { MCHT_CALENDARDATEPREV } else if dm > index { MCHT_CALENDARDATENEXT } else { MCHT_CALENDARDATE };
+                // Trailing dates show only before the first month and after the last.
+                if what != MCHT_CALENDARDATE && (st(w) & MCS_NOTRAILINGDATES != 0 || (what == MCHT_CALENDARDATEPREV && k != 0) || (what == MCHT_CALENDARDATENEXT && k + 1 != n)) {
+                    return Hit { what: MCHT_CALENDARBK, date: NONE, month: index, row: row, col: col };
+                }
+                return Hit { what: what, date: d, month: index, row: row, col: col };
+            }
+            return Hit { what: MCHT_CALENDARBK, date: NONE, month: index, row: 0, col: 0 };
+        }
+        k += 1;
+    }
+    none
+}
+
+// Painting.
+
+fn text_at<S: Sys>(s: &S, dc: u64, t: Wide, r: Rect, format: u64, fg: u64) {
+    let _ = crate::gdi::SetTextColor(s, dc, fg);
+    let _ = look::draw_text(s, dc, t, r, format | 0x20 | 4 | 0x800);
+}
+fn number_text<S: Sys>(s: &S, v: u64) -> Wide {
+    let mut n = 1u64;
+    let mut x = v / 10;
+    while x > 0 { n += 1; x /= 10; }
+    let p = crate::own::scratch(s, 2 * n);
+    let mut i = n;
+    let mut y = v;
+    while i > 0 { i -= 1; poke16(p + 2 * i, 48 + y % 10); y /= 10; }
+    Wide { at: p, count: n }
+}
+fn joined<S: Sys>(s: &S, a: &[u8], b: Wide) -> Wide {
+    let p = crate::own::scratch(s, 2 * (a.len() as u64 + b.count + 1));
+    let mut i = 0u64;
+    while i < a.len() as u64 { poke16(p + 2 * i, a[i as usize] as u64); i += 1; }
+    poke16(p + 2 * i, 32);
+    let mut j = 0u64;
+    while j < b.count { poke16(p + 2 * (i + 1 + j), b.get(j)); j += 1; }
+    Wide { at: p, count: i + 1 + b.count }
+}
+fn paint<S: Sys>(s: &S, w: u64, c: u64, dc: u64) {
+    let m = metrics(s, w);
+    let r = window::client_rect(w);
+    look::fill(s, dc, r, color(c, 0));
+    let old = crate::gdi::SelectObject(s, dc, common::font(s, w)).unwrap_or(0);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let n = months(c);
+    let view = peek(c + M_VIEW);
+    let (_, _, _, _) = date_of(peek(c + M_TODAY));
+    let mut k = 0u64;
+    while k < n {
+        let b = block(w, c, &m, k);
+        let index = peek(c + M_FIRST) + k;
+        let (year, month) = (index / 12, index % 12 + 1);
+        // The title, with the arrows on the first and last of the top row.
+        let title = Rect::new(b.l, b.t, b.r, b.t + m.title);
+        look::fill(s, dc, title, color(c, 2));
+        let bold = look::ui_bold_font(s);
+        let was = crate::gdi::SelectObject(s, dc, bold).unwrap_or(0);
+        let name = match view {
+            0 => joined(s, MONTH_NAMES[(month - 1) as usize], number_text(s, year)),
+            1 => number_text(s, year),
+            2 => { let from = year / 10 * 10; let a = number_text(s, from); let bw = number_text(s, from + 9); let p = crate::own::scratch(s, 2 * (a.count + bw.count + 1)); crate::own::copy(p, a.at, 2 * a.count); poke16(p + 2 * a.count, 0x2013); crate::own::copy(p + 2 * (a.count + 1), bw.at, 2 * bw.count); Wide { at: p, count: a.count + 1 + bw.count } }
+            _ => { let from = year / 100 * 100; let a = number_text(s, from); let bw = number_text(s, from + 99); let p = crate::own::scratch(s, 2 * (a.count + bw.count + 1)); crate::own::copy(p, a.at, 2 * a.count); poke16(p + 2 * a.count, 0x2013); crate::own::copy(p + 2 * (a.count + 1), bw.at, 2 * bw.count); Wide { at: p, count: a.count + 1 + bw.count } }
+        };
+        text_at(s, dc, name, title, 1, color(c, 3));
+        let _ = crate::gdi::SelectObject(s, dc, was);
+        if k == 0 { look::arrow(s, dc, Rect::new(b.l + 6, title.t + m.title / 2 - 5, b.l + 16, title.t + m.title / 2 + 5), 2, color(c, 3)); }
+        if k + 1 == peek(c + M_COLS) { look::arrow(s, dc, Rect::new(b.r - 16, title.t + m.title / 2 - 5, b.r - 6, title.t + m.title / 2 + 5), 3, color(c, 3)); }
+        if view != 0 { paint_zoomed(s, w, c, dc, &m, b, index, view); k += 1; continue; }
+        look::fill(s, dc, Rect::new(b.l, b.t + m.title, b.r, b.b), color(c, 4));
+        // The names of the days, from the first day of the week.
+        let days = days_rect(b, &m);
+        let mut i = 0u64;
+        while i < 7 {
+            let dn = (peek(c + M_FIRST_DAY) + i) % 7;
+            let label = if st(w) & MCS_SHORTDAYSOFWEEK != 0 { DAY_LETTERS[dn as usize] } else { DAY_NAMES[dn as usize] };
+            text_at(s, dc, crate::own::ascii(s, label), Rect::new(days.l + i as i64 * m.cell_w, b.t + m.title, days.l + (i as i64 + 1) * m.cell_w, days.t - 2), 1, color(c, 1));
+            i += 1;
+        }
+        look::line(s, dc, days.l, days.t - 2, days.r, days.t - 2, 0xD0D0D0);
+        let start = grid_start(c, index);
+        let states = if st(w) & MCS_DAYSTATE != 0 { peek(peek(c + M_STATES) + 8 * (k + 1)) } else { 0 };
+        let mut row = 0u64;
+        while row < 6 {
+            if m.week > 0 { text_at(s, dc, number_text(s, week_number(start + 7 * row)), Rect::new(b.l + 4, days.t + row as i64 * m.cell_h, days.l, days.t + (row as i64 + 1) * m.cell_h), 1, color(c, 5)); }
+            let mut col = 0u64;
+            while col < 7 {
+                let d = start + 7 * row + col;
+                let dm = month_index(d);
+                let (_, _, day, _) = date_of(d);
+                let cell = Rect::new(days.l + col as i64 * m.cell_w, days.t + row as i64 * m.cell_h, days.l + (col as i64 + 1) * m.cell_w, days.t + (row as i64 + 1) * m.cell_h);
+                let trailing = dm != index;
+                let shown = !trailing || (st(w) & MCS_NOTRAILINGDATES == 0 && ((dm < index && k == 0) || (dm > index && k + 1 == n)));
+                if shown {
+                    let selected = !trailing && d >= peek(c + M_START) && d <= peek(c + M_END);
+                    let mut fg = if trailing || !in_range(c, d) { color(c, 5) } else { color(c, 1) };
+                    if selected { crate::controls::round_rect(s, dc, Rect::new(cell.l + 1, cell.t + 1, cell.r - 1, cell.b - 1), 4, crate::controls::ACCENT, look::NONE); fg = common::WHITE; }
+                    else if peek(c + M_HOT) == d && in_range(c, d) { crate::controls::round_rect(s, dc, Rect::new(cell.l + 1, cell.t + 1, cell.r - 1, cell.b - 1), 4, common::HOT, look::NONE); }
+                    if d == peek(c + M_TODAY) && st(w) & MCS_NOTODAYCIRCLE == 0 && !trailing {
+                        crate::controls::round_rect(s, dc, Rect::new(cell.l + 1, cell.t + 1, cell.r - 1, cell.b - 1), 4, look::NONE, if selected { 0x7A3A00 } else { crate::controls::ACCENT });
+                    }
+                    let is_bold = !trailing && states & (1 << (day - 1)) != 0;
+                    let was = if is_bold { crate::gdi::SelectObject(s, dc, look::ui_bold_font(s)).unwrap_or(0) } else { 0 };
+                    text_at(s, dc, number_text(s, day), cell, 1, fg);
+                    if is_bold { let _ = crate::gdi::SelectObject(s, dc, was); }
+                }
+                col += 1;
+            }
+            row += 1;
+        }
+        k += 1;
+    }
+    // Today, at the foot.
+    if m.footer > 0 {
+        let (ty, tm, td, _) = date_of(peek(c + M_TODAY));
+        let label = joined(s, b"Today:", joined(s, SHORT_MONTHS[(tm - 1) as usize], joined_num(s, td, ty)));
+        let fr = Rect::new(r.l, r.b - m.footer, r.r, r.b);
+        text_at(s, dc, label, fr, 1, color(c, 1));
+    }
+    let _ = crate::gdi::SelectObject(s, dc, old);
+}
+fn joined_num<S: Sys>(s: &S, day: u64, year: u64) -> Wide {
+    let d = number_text(s, day);
+    let y = number_text(s, year);
+    let p = crate::own::scratch(s, 2 * (d.count + y.count + 2));
+    crate::own::copy(p, d.at, 2 * d.count);
+    poke16(p + 2 * d.count, 44);
+    poke16(p + 2 * d.count + 2, 32);
+    crate::own::copy(p + 2 * (d.count + 2), y.at, 2 * y.count);
+    Wide { at: p, count: d.count + 2 + y.count }
+}
+/// The year's months, the decade's years or the century's decades, four by three.
+fn paint_zoomed<S: Sys>(s: &S, w: u64, c: u64, dc: u64, m: &Metrics, b: Rect, index: u64, view: u64) {
+    let _ = w;
+    look::fill(s, dc, Rect::new(b.l, b.t + m.title, b.r, b.b), color(c, 4));
+    let body = Rect::new(b.l + 4, b.t + m.title, b.r - 4, b.b - 4);
+    let (sy, sm, _, _) = date_of(peek(c + M_START));
+    let year = index / 12;
+    let mut i = 0u64;
+    while i < 12 {
+        let (row, col) = ((i / 4) as i64, (i % 4) as i64);
+        let cell = Rect::new(body.l + col * body.width() / 4, body.t + row * body.height() / 3, body.l + (col + 1) * body.width() / 4, body.t + (row + 1) * body.height() / 3);
+        let (label, selected, outside) = match view {
+            1 => (crate::own::ascii(s, SHORT_MONTHS[i as usize]), sy == year && sm == i + 1, false),
+            2 => { let y = year / 10 * 10 - 1 + i; (number_text(s, y), sy == y, i == 0 || i == 11) }
+            _ => { let y = year / 100 * 100 - 10 + 10 * i; (number_text(s, y), sy / 10 * 10 == y, i == 0 || i == 11) }
+        };
+        let mut fg = if outside { color(c, 5) } else { color(c, 1) };
+        if selected { crate::controls::round_rect(s, dc, Rect::new(cell.l + 2, cell.t + 2, cell.r - 2, cell.b - 2), 4, crate::controls::ACCENT, look::NONE); fg = common::WHITE; }
+        text_at(s, dc, label, cell, 1, fg);
+        i += 1;
+    }
+}
+
+// Changes, with their notifications.
+
+/// NMSELCHANGE (and MCN_SELECT): stSelStart 24, stSelEnd 40.
+fn tell_selection<S: Sys>(s: &S, w: u64, c: u64, code: u64) {
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, code, 56);
+    let _ = write_date(s, nm + 24, peek(c + M_START), 0);
+    let _ = write_date(s, nm + 40, peek(c + M_END), 0);
+    let _ = common::send_notify(s, w, 0, nm);
+    window::room_back(s, mark);
+}
+/// MCN_GETDAYSTATE: the bold days of the months shown and the part-months beside them.
+fn ask_states<S: Sys>(s: &S, w: u64, c: u64) {
+    if st(w) & MCS_DAYSTATE == 0 { return; }
+    let n = months(c) + 2;
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, MCN_GETDAYSTATE, 56);
+    let first = peek(c + M_FIRST) - 1;
+    let _ = write_date(s, nm + 24, month_start(first), 0);
+    poke32(nm + 40, n);
+    let array = window::room(s, 4 * n);
+    poke(nm + 48, array);
+    let _ = common::send_notify(s, w, 0, nm);
+    let given = peek(nm + 48);
+    let mut k = 0u64;
+    while k < n && k < MAX_MONTHS + 2 {
+        let v = if given != 0 { match s.r32(given + 4 * k) { Ok(x) => x, Err(_) => 0 } } else { 0 };
+        poke(peek(c + M_STATES) + 8 * k, v);
+        k += 1;
+    }
+    window::room_back(s, mark);
+}
+/// The months shown start at `first`, kept within the range.
+fn show<S: Sys>(s: &S, w: u64, c: u64, first: u64) {
+    let mut f = first;
+    if peek(c + M_RANGE) & 2 != 0 { let last = month_index(peek(c + M_MAX)); if f + months(c) > last + 1 { f = last + 1 - if months(c) > last + 1 { last + 1 } else { months(c) }; } }
+    if peek(c + M_RANGE) & 1 != 0 { let first_ok = month_index(peek(c + M_MIN)); if f < first_ok { f = first_ok; } }
+    if f == peek(c + M_FIRST) { return; }
+    poke(c + M_FIRST, f);
+    ask_states(s, w, c);
+    redraw(s, w);
+}
+/// Shows a date's month if it isn't shown.
+fn bring_into_view<S: Sys>(s: &S, w: u64, c: u64, d: u64) {
+    let mi = month_index(d);
+    let first = peek(c + M_FIRST);
+    if mi < first { show(s, w, c, mi); } else if mi >= first + months(c) { show(s, w, c, mi + 1 - months(c)); }
+}
+fn select<S: Sys>(s: &S, w: u64, c: u64, from: u64, to: u64, notify_select: bool) {
+    let (a, b) = if from <= to { (from, to) } else { (to, from) };
+    let (a, b) = (clamp(c, a), clamp(c, b));
+    let b = if b - a + 1 > peek(c + M_MAXSEL) { if from <= to { a + peek(c + M_MAXSEL) - 1 } else { b } } else { b };
+    let a = if b - a + 1 > peek(c + M_MAXSEL) { b + 1 - peek(c + M_MAXSEL) } else { a };
+    let changed = a != peek(c + M_START) || b != peek(c + M_END);
+    poke(c + M_START, a);
+    poke(c + M_END, b);
+    bring_into_view(s, w, c, if from <= to { b } else { a });
+    redraw(s, w);
+    if changed { tell_selection(s, w, c, MCN_SELCHANGE); }
+    if notify_select { tell_selection(s, w, c, MCN_SELECT); }
+}
+fn navigate<S: Sys>(s: &S, w: u64, c: u64, forward: bool) {
+    let view = peek(c + M_VIEW);
+    if view != 0 {
+        // A year, a decade or a century on or back.
+        let step = match view { 1 => 12u64, 2 => 120, _ => 1200 };
+        let f = peek(c + M_FIRST);
+        let nf = if forward { f + step } else if f >= step { f - step } else { f };
+        poke(c + M_FIRST, nf);
+        redraw(s, w);
+        return;
+    }
+    let delta = if peek(c + M_DELTA) != 0 { peek(c + M_DELTA) } else { months(c) };
+    let f = peek(c + M_FIRST);
+    let nf = if forward { f + delta } else if f >= delta { f - delta } else { 0 };
+    show(s, w, c, nf);
+    if st(w) & MCS_NOSELCHANGEONNAV == 0 && st(w) & MCS_MULTISELECT == 0 {
+        // The selection follows to the same day of the new month.
+        let (_, _, day, _) = date_of(peek(c + M_START));
+        let mi = if forward { month_index(peek(c + M_START)) + delta } else { month_index(peek(c + M_START)) - if month_index(peek(c + M_START)) >= delta { delta } else { 0 } };
+        let (y, mo) = (mi / 12, mi % 12 + 1);
+        let d = day_of(y, mo, if day > month_days(y, mo) { month_days(y, mo) } else { day });
+        let d = clamp(c, d);
+        if d != peek(c + M_START) { poke(c + M_START, d); poke(c + M_END, d); tell_selection(s, w, c, MCN_SELCHANGE); }
+    }
+}
+fn set_view<S: Sys>(s: &S, w: u64, c: u64, view: u64) {
+    let old = peek(c + M_VIEW);
+    if old == view || view > 3 { return; }
+    poke(c + M_VIEW, view);
+    // NMVIEWCHANGE: dwOldView 24, dwNewView 28.
+    let mark = window::room_mark(s);
+    let nm = common::header(s, w, MCN_VIEWCHANGE, 32);
+    poke32(nm + 24, old); poke32(nm + 28, view);
+    let _ = common::send_notify(s, w, 0, nm);
+    window::room_back(s, mark);
+    redraw(s, w);
+}
+
+pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, hw);
+    if w == 0 { return Ok(0); }
+    let c = make(s, w);
+    if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
+    match m {
+        0x01 => { common::created(s, w); layout(s, w, c); ask_states(s, w, c); Ok(0) }
+        0x0F | 0x318 => { let (dc, ps, mark) = begin(s, hw, m, wp); paint(s, w, c, dc); end(s, hw, m, ps, mark); Ok(0) }
+        0x14 => Ok(1),
+        0x05 => { layout(s, w, c); ask_states(s, w, c); redraw(s, w); Ok(0) }
+        0x30 => { crate::controls::set_font(s, w, wp, lp); layout(s, w, c); redraw(s, w); Ok(0) }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x87 => Ok(1),
+        0x07 | 0x08 => { redraw(s, w); Ok(0) }
+        0x201 | 0x203 => {
+            let _ = window::SetFocus(s, hw)?;
+            let h = hit(s, w, c, common::x_of(lp), common::y_of(lp));
+            match h.what {
+                MCHT_TITLEBTNPREV => navigate(s, w, c, false),
+                MCHT_TITLEBTNNEXT => navigate(s, w, c, true),
+                MCHT_TITLEMONTH => { let v = peek(c + M_VIEW); if v < 3 { set_view(s, w, c, v + 1); } }
+                MCHT_TODAYLINK => { let t = peek(c + M_TODAY); if in_range(c, t) { poke(c + M_VIEW, 0); select(s, w, c, t, t, true); } }
+                MCHT_CALENDARDATE | MCHT_CALENDARDATEPREV | MCHT_CALENDARDATENEXT => {
+                    if peek(c + M_VIEW) != 0 {
+                        // A month, year or decade chosen: one step in.
+                        let index = h.month;
+                        let i = h.row * 4 + h.col;
+                        let year = index / 12;
+                        let view = peek(c + M_VIEW);
+                        let target = match view {
+                            1 => year * 12 + i,
+                            2 => (year / 10 * 10 - 1 + i) * 12,
+                            _ => (year / 100 * 100 - 10 + 10 * i) * 12,
+                        };
+                        if view == 1 {
+                            show(s, w, c, target);
+                            if st(w) & MCS_MULTISELECT == 0 {
+                                let (_, _, day, _) = date_of(peek(c + M_START));
+                                let (y, mo) = (target / 12, target % 12 + 1);
+                                let d = clamp(c, day_of(y, mo, if day > month_days(y, mo) { month_days(y, mo) } else { day }));
+                                if d != peek(c + M_START) { poke(c + M_START, d); poke(c + M_END, d); tell_selection(s, w, c, MCN_SELCHANGE); }
+                            }
+                        } else { poke(c + M_FIRST, target); }
+                        set_view(s, w, c, view - 1);
+                        return Ok(0);
+                    }
+                    if !in_range(c, h.date) { return Ok(0); }
+                    if st(w) & MCS_MULTISELECT != 0 && common::key_down(s, 0x10) {
+                        select(s, w, c, peek(c + M_ANCHOR), h.date, false);
+                    } else {
+                        poke(c + M_ANCHOR, h.date);
+                        select(s, w, c, h.date, h.date, false);
+                    }
+                    if st(w) & MCS_MULTISELECT != 0 { poke(c + M_DRAGGING, 1); let _ = window::SetCapture(s, hw)?; }
+                    else { tell_selection(s, w, c, MCN_SELECT); }
+                }
+                _ => {}
+            }
+            Ok(0)
+        }
+        0x200 => {
+            let h = hit(s, w, c, common::x_of(lp), common::y_of(lp));
+            if peek(c + M_DRAGGING) != 0 && h.date != NONE && in_range(c, h.date) { select(s, w, c, peek(c + M_ANCHOR), h.date, false); }
+            let hot = if h.what == MCHT_CALENDARDATE { h.date } else { NONE };
+            if hot != peek(c + M_HOT) {
+                poke(c + M_HOT, hot);
+                redraw(s, w);
+                let mark = window::room_mark(s);
+                let tme = window::room(s, 24);
+                poke32(tme, 24); poke32(tme + 4, 2); poke(tme + 8, hw); poke32(tme + 16, 0);
+                let _ = window::TrackMouseEvent(s, tme);
+                window::room_back(s, mark);
+            }
+            Ok(0)
+        }
+        0x2A3 => { poke(c + M_HOT, NONE); redraw(s, w); Ok(0) }
+        0x202 => {
+            if peek(c + M_DRAGGING) != 0 { poke(c + M_DRAGGING, 0); let _ = window::ReleaseCapture(s)?; tell_selection(s, w, c, MCN_SELECT); }
+            Ok(0)
+        }
+        0x215 => { poke(c + M_DRAGGING, 0); Ok(0) }
+        0x100 => {
+            let vk = wp & 0xFF;
+            let cur = if st(w) & MCS_MULTISELECT != 0 && common::key_down(s, 0x10) { peek(c + M_END) } else { peek(c + M_START) };
+            let ctrl = common::key_down(s, 0x11);
+            let target = match vk {
+                0x25 => cur - 1,
+                0x27 => cur + 1,
+                0x26 => cur - 7,
+                0x28 => cur + 7,
+                0x21 | 0x22 => {
+                    let (y, mo, d, _) = date_of(cur);
+                    let step = if ctrl { 12 } else { 1 };
+                    let mi = y * 12 + mo - 1;
+                    let ni = if vk == 0x21 { if mi >= step { mi - step } else { mi } } else { mi + step };
+                    let (ny, nm) = (ni / 12, ni % 12 + 1);
+                    day_of(ny, nm, if d > month_days(ny, nm) { month_days(ny, nm) } else { d })
+                }
+                0x24 => { let (y, mo, _, _) = date_of(cur); day_of(y, mo, 1) }
+                0x23 => { let (y, mo, _, _) = date_of(cur); day_of(y, mo, month_days(y, mo)) }
+                _ => NONE,
+            };
+            if target != NONE && in_range(c, target) {
+                if st(w) & MCS_MULTISELECT != 0 && common::key_down(s, 0x10) { select(s, w, c, peek(c + M_ANCHOR), target, false); }
+                else { poke(c + M_ANCHOR, target); select(s, w, c, target, target, false); }
+            }
+            Ok(0)
+        }
+        // MCM_GETCURSEL / SETCURSEL.
+        0x1001 => { if st(w) & MCS_MULTISELECT != 0 || lp == 0 { return Ok(0); } write_date(s, lp, peek(c + M_START), 0)?; Ok(1) }
+        0x1002 => {
+            if st(w) & MCS_MULTISELECT != 0 || lp == 0 { return Ok(0); }
+            let Some(d) = read_date(s, lp)? else { return Ok(0) };
+            if !in_range(c, d) { return Ok(0); }
+            poke(c + M_START, d); poke(c + M_END, d); poke(c + M_ANCHOR, d);
+            bring_into_view(s, w, c, d);
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1003 => Ok(peek(c + M_MAXSEL)),
+        0x1004 => { if st(w) & MCS_MULTISELECT == 0 || wp & 0xFFFFFFFF == 0 { return Ok(0); } poke(c + M_MAXSEL, wp & 0xFFFFFFFF); Ok(1) }
+        0x1005 => { if st(w) & MCS_MULTISELECT == 0 || lp == 0 { return Ok(0); } write_date(s, lp, peek(c + M_START), 0)?; write_date(s, lp + 16, peek(c + M_END), 0)?; Ok(1) }
+        0x1006 => {
+            if st(w) & MCS_MULTISELECT == 0 || lp == 0 { return Ok(0); }
+            let Some(a) = read_date(s, lp)? else { return Ok(0) };
+            let Some(b) = read_date(s, lp + 16)? else { return Ok(0) };
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            if b - a + 1 > peek(c + M_MAXSEL) || !in_range(c, a) || !in_range(c, b) { return Ok(0); }
+            poke(c + M_START, a); poke(c + M_END, b); poke(c + M_ANCHOR, a);
+            bring_into_view(s, w, c, a);
+            redraw(s, w);
+            Ok(1)
+        }
+        // MCM_GETMONTHRANGE: GMR_VISIBLE 0 the whole months; GMR_DAYSTATE 1 with the trailing days.
+        0x1007 => {
+            let n = months(c);
+            let first = peek(c + M_FIRST);
+            if wp & 0xFFFFFFFF == 1 {
+                let a = grid_start(c, first);
+                let b = grid_start(c, first + n - 1) + 41;
+                if lp != 0 { write_date(s, lp, a, 0)?; write_date(s, lp + 16, b, 0)?; }
+                let mut count = n;
+                if month_index(a) < first { count += 1; }
+                if month_index(b) > first + n - 1 { count += 1; }
+                return Ok(count);
+            }
+            if lp != 0 { write_date(s, lp, month_start(first), 0)?; write_date(s, lp + 16, month_start(first + n) - 1, 0)?; }
+            Ok(n)
+        }
+        0x1008 => {
+            if lp == 0 { return Ok(0); }
+            let n = wp & 0xFFFFFFFF;
+            let mut k = 0u64;
+            while k < n && k < MAX_MONTHS + 2 { poke(peek(c + M_STATES) + 8 * k, s.r32(lp + 4 * k)?); k += 1; }
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1009 => {
+            if lp == 0 { return Ok(0); }
+            let mm = metrics(s, w);
+            let width = mm.block_w + 2 * peek(c + M_BORDER) as i64;
+            // At least as wide as the footer.
+            let fw = common::text_width(s, w, crate::own::ascii(s, b"Today: Sep 30, 2026")) + 8;
+            window::write_rect(s, lp, Rect::new(0, 0, if fw > width { fw } else { width }, mm.block_h + mm.footer + 2 * peek(c + M_BORDER) as i64))?;
+            Ok(1)
+        }
+        0x100A => { let k = wp & 0xFFFFFFFF; if k > 5 { return Ok(0xFFFFFFFF); } let old = color(c, k); poke(c + M_COLORS + 8 * k, lp & 0xFFFFFFFF); redraw(s, w); Ok(old) }
+        0x100B => { let k = wp & 0xFFFFFFFF; if k > 5 { return Ok(0xFFFFFFFF); } Ok(color(c, k)) }
+        0x100C => {
+            if lp == 0 { poke(c + M_TODAY, today(s)); poke(c + M_TODAY_SET, 0); }
+            else if let Some(d) = read_date(s, lp)? { poke(c + M_TODAY, d); poke(c + M_TODAY_SET, 1); }
+            redraw(s, w);
+            Ok(0)
+        }
+        0x100D => { if lp == 0 { return Ok(0); } write_date(s, lp, peek(c + M_TODAY), 0)?; Ok(1) }
+        // MCM_HITTEST: MCHITTESTINFO's cbSize 0, pt 4, uHit 12, st 16, then rc 32, iOffset 48, iRow 52, iCol 56.
+        0x100E => {
+            if lp == 0 { return Ok(NONE); }
+            let size = s.r32(lp)?;
+            let (x, y) = (signed32(s.r32(lp + 4)?) as i64, signed32(s.r32(lp + 8)?) as i64);
+            let h = hit(s, w, c, x, y);
+            s.w32(lp + 12, h.what)?;
+            if h.date != NONE { write_date(s, lp + 16, h.date, 0)?; }
+            if size >= 60 {
+                let mm = metrics(s, w);
+                if h.month != NONE {
+                    let k = h.month - peek(c + M_FIRST);
+                    let b = block(w, c, &mm, k);
+                    let days = days_rect(b, &mm);
+                    let cell = Rect::new(days.l + h.col as i64 * mm.cell_w, days.t + h.row as i64 * mm.cell_h, days.l + (h.col as i64 + 1) * mm.cell_w, days.t + (h.row as i64 + 1) * mm.cell_h);
+                    window::write_rect(s, lp + 32, cell)?;
+                    s.w32(lp + 48, k)?;
+                }
+                s.w32(lp + 52, h.row)?; s.w32(lp + 56, h.col)?;
+            }
+            Ok(h.what)
+        }
+        0x100F => {
+            let old = peek(c + M_FIRST_DAY) | if peek(c + M_FIRST_DAY_SET) != 0 { 0x10000 } else { 0 };
+            let v = lp & 0xFFFFFFFF;
+            if v == 0xFFFFFFFF { poke(c + M_FIRST_DAY, 6); poke(c + M_FIRST_DAY_SET, 0); } else { poke(c + M_FIRST_DAY, v % 7); poke(c + M_FIRST_DAY_SET, if v % 7 != 6 { 1 } else { 0 }); }
+            redraw(s, w);
+            Ok(old)
+        }
+        0x1010 => Ok(peek(c + M_FIRST_DAY) | if peek(c + M_FIRST_DAY_SET) != 0 { 0x10000 } else { 0 }),
+        // MCM_GETRANGE / SETRANGE: GDTR_MIN 1, GDTR_MAX 2.
+        0x1011 => {
+            if lp != 0 {
+                if peek(c + M_RANGE) & 1 != 0 { write_date(s, lp, peek(c + M_MIN), 0)?; } else { crate::own::fill(s.span(lp, 16, WRITE)?, 0, 16); }
+                if peek(c + M_RANGE) & 2 != 0 { write_date(s, lp + 16, peek(c + M_MAX), 0)?; } else { crate::own::fill(s.span(lp + 16, 16, WRITE)?, 0, 16); }
+            }
+            Ok(peek(c + M_RANGE))
+        }
+        0x1012 => {
+            let flags = wp & 3;
+            let mut range = 0u64;
+            if flags & 1 != 0 && lp != 0 { if let Some(d) = read_date(s, lp)? { poke(c + M_MIN, d); range |= 1; } }
+            if flags & 2 != 0 && lp != 0 { if let Some(d) = read_date(s, lp + 16)? { poke(c + M_MAX, d); range |= 2; } }
+            if range & 3 == 3 && peek(c + M_MIN) > peek(c + M_MAX) { return Ok(0); }
+            poke(c + M_RANGE, range);
+            let (a, b) = (clamp(c, peek(c + M_START)), clamp(c, peek(c + M_END)));
+            poke(c + M_START, a); poke(c + M_END, if b < a { a } else { b });
+            show(s, w, c, peek(c + M_FIRST));
+            redraw(s, w);
+            Ok(1)
+        }
+        0x1013 => Ok(if peek(c + M_DELTA) != 0 { peek(c + M_DELTA) } else { months(c) }),
+        0x1014 => { let old = peek(c + M_DELTA); poke(c + M_DELTA, wp & 0xFFFFFFFF); Ok(old) }
+        0x1015 => Ok((common::text_width(s, w, crate::own::ascii(s, b"Today: Sep 30, 2026")) + 8) as u64),
+        0x1016 => Ok(peek(c + M_VIEW)),
+        0x1017 => Ok(months(c)),
+        // MCM_GETCALENDARGRIDINFO: MCGRIDINFO's cbSize 0, dwPart 4, dwFlags 8, iCalendar 12, iRow 16, iCol 20,
+        // bSelected 24, stStart 28, stEnd 44, rc 60, pszName 80, cchName 88.
+        0x1018 => {
+            if lp == 0 { return Ok(0); }
+            let part = s.r32(lp + 4)?;
+            let flags = s.r32(lp + 8)?;
+            let k = s.r32(lp + 12)?;
+            let row = s.r32(lp + 16)?;
+            let col = s.r32(lp + 20)?;
+            let mm = metrics(s, w);
+            if k >= months(c) && part >= 4 { return Ok(0); }
+            let b = block(w, c, &mm, if k < months(c) { k } else { 0 });
+            let days = days_rect(b, &mm);
+            let index = peek(c + M_FIRST) + k;
+            let r = match part {
+                0 => window::client_rect(w),
+                1 => Rect::new(b.r - 24, b.t, b.r, b.t + mm.title),
+                2 => Rect::new(b.l, b.t, b.l + 24, b.t + mm.title),
+                3 => { let cr = window::client_rect(w); Rect::new(cr.l, cr.b - mm.footer, cr.r, cr.b) }
+                4 => b,
+                5 => Rect::new(b.l, b.t, b.r, b.t + mm.title),
+                6 => Rect::new(days.l, b.t + mm.title, days.r, days.b),
+                7 => Rect::new(days.l, days.t + row as i64 * mm.cell_h, days.r, days.t + (row as i64 + 1) * mm.cell_h),
+                _ => Rect::new(days.l + col as i64 * mm.cell_w, days.t + row as i64 * mm.cell_h, days.l + (col as i64 + 1) * mm.cell_w, days.t + (row as i64 + 1) * mm.cell_h),
+            };
+            window::write_rect(s, lp + 60, r)?;
+            if flags & 2 != 0 && part >= 4 {
+                let (a, z) = match part {
+                    4 | 5 | 6 => (month_start(index), month_start(index + 1) - 1),
+                    7 => (grid_start(c, index) + 7 * row, grid_start(c, index) + 7 * row + 6),
+                    _ => { let d = grid_start(c, index) + 7 * row + col; (d, d) }
+                };
+                write_date(s, lp + 28, a, 0)?;
+                write_date(s, lp + 44, z, 0)?;
+                if part == 8 { s.w32(lp + 24, if a >= peek(c + M_START) && a <= peek(c + M_END) { 1 } else { 0 })?; }
+            }
+            if flags & 4 != 0 {
+                let to = s.r64(lp + 80)?;
+                let room = s.r32(lp + 88)?;
+                if to != 0 && room > 0 {
+                    let (y, mo) = (index / 12, index % 12 + 1);
+                    let name = match part {
+                        5 => joined(s, MONTH_NAMES[(mo - 1) as usize], number_text(s, y)),
+                        8 => { let d = grid_start(c, index) + 7 * row + col; let (_, _, dd, _) = date_of(d); number_text(s, dd) }
+                        _ => crate::own::ascii(s, DAY_NAMES[((peek(c + M_FIRST_DAY) + col) % 7) as usize]),
+                    };
+                    let _ = common::give_text(s, to, room, name, false)?;
+                }
+            }
+            Ok(1)
+        }
+        0x101B => Ok(1),
+        0x101C => Ok(0),
+        // MCM_SIZERECTTOMIN: the rectangle cut to whole months.
+        0x101D => {
+            if lp == 0 { return Ok(0); }
+            let r = window::read_rect(s, lp)?;
+            let mm = metrics(s, w);
+            let b = 2 * peek(c + M_BORDER) as i64;
+            let mut cols = (r.width() - b + mm.gap) / (mm.block_w + mm.gap);
+            let mut rows = (r.height() - b - mm.footer + mm.gap) / (mm.block_h + mm.gap);
+            if cols < 1 { cols = 1; }
+            if rows < 1 { rows = 1; }
+            window::write_rect(s, lp, Rect::new(r.l, r.t, r.l + cols * mm.block_w + (cols - 1) * mm.gap + b, r.t + rows * mm.block_h + (rows - 1) * mm.gap + mm.footer + b))?;
+            Ok(0)
+        }
+        0x101E => { poke(c + M_BORDER, if wp & 0xFFFFFFFF != 0 { lp & 0xFFFF } else { 0 }); layout(s, w, c); redraw(s, w); Ok(0) }
+        0x101F => Ok(peek(c + M_BORDER)),
+        0x1020 => { let v = lp & 0xFFFFFFFF; if v > 3 { return Ok(0); } set_view(s, w, c, v); Ok(1) }
+        _ => crate::defproc::def(s, hw, m, wp, lp, false),
+    }
+}
