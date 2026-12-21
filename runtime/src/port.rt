@@ -1,0 +1,220 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! I/O completion ports: queues of packets, each of a key, an OVERLAPPED, a status and a count of bytes. A file
+//! joined to a port posts a packet there when an overlapped operation of it ends, see `k_files`, and threads take
+//! them in the order they came. A port's SIGNAL counts its packets, so a wait for it ends while it has one; the
+//! thread then takes the packet itself, with the runtime's lock still held.
+
+use crate::effects::*;
+use crate::k_base::{fail, refuse};
+use crate::nt;
+use crate::object::{self, COUNT, PORT, SIGNAL};
+use crate::own::{give_back, keep};
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+
+// A port's fields: the first and the last packet.
+const FIRST: u64 = 96;
+const LAST: u64 = 104;
+// A packet's fields.
+const NEXT: u64 = 0;
+const KEY: u64 = 8;
+const OVERLAPPED: u64 = 16;
+const STATUS: u64 = 24;
+const INFORMATION: u64 = 32;
+const PACKET: u64 = 40;
+
+// A file's fields, after those of `file`: its port, which it holds a reference to, its key, and its modes.
+const FILE_PORT: u64 = 192;
+const FILE_KEY: u64 = 200;
+const FILE_MODES: u64 = 208;
+/// FILE_SKIP_COMPLETION_PORT_ON_SUCCESS and FILE_SKIP_SET_EVENT_ON_HANDLE.
+pub const SKIP_PORT: u64 = 1;
+pub const SKIP_EVENT: u64 = 2;
+
+/// A new port, with a handle to it.
+pub fn create<S: Sys>(s: &S) -> Result<u64, u64> { nt::open_handle(s, object::new(PORT)) }
+
+/// Puts a packet at the end of the port's queue, and wakes a thread that waits for it.
+pub fn post<S: Sys>(s: &S, o: u64, key: u64, overlapped: u64, status: u64, information: u64) {
+    let p = keep(PACKET);
+    poke(p + NEXT, 0);
+    poke(p + KEY, key);
+    poke(p + OVERLAPPED, overlapped);
+    poke(p + STATUS, status);
+    poke(p + INFORMATION, information);
+    if peek(o + LAST) == 0 { poke(o + FIRST, p); } else { poke(peek(o + LAST) + NEXT, p); }
+    poke(o + LAST, p);
+    poke(o + SIGNAL, peek(o + SIGNAL) + 1);
+    sync::signal(s, o);
+}
+
+/// Takes the first packet: its key, OVERLAPPED, status and count.
+fn take(o: u64) -> Option<(u64, u64, u64, u64)> {
+    let p = peek(o + FIRST);
+    if p == 0 { return None; }
+    poke(o + FIRST, peek(p + NEXT));
+    if peek(o + FIRST) == 0 { poke(o + LAST, 0); }
+    poke(o + SIGNAL, peek(o + SIGNAL) - 1);
+    let r = (peek(p + KEY), peek(p + OVERLAPPED), peek(p + STATUS), peek(p + INFORMATION));
+    give_back(p);
+    Some(r)
+}
+
+/// Waits until the port has a packet, for so many units: whether one came, or the wait's end, as `sync::wait` gives.
+fn await_packet<S: Sys>(s: &S, o: u64, limit: u64, alertable: bool) -> Result<u64, Fault> {
+    if peek(o + SIGNAL) != 0 { return Ok(0); }
+    sync::wait(s, sync::one(s, o), 1, false, limit, alertable)
+}
+
+/// The last reference to a port went: its packets go with it.
+pub fn closed<S: Sys>(_s: &S, o: u64) { while take(o).is_some() {} }
+/// A file closed: it lets go of its port.
+pub fn file_closed<S: Sys>(s: &S, file: u64) {
+    if peek(file + FILE_PORT) != 0 { object::release(s, peek(file + FILE_PORT)); poke(file + FILE_PORT, 0); }
+}
+
+/// An overlapped operation of a file ended at once with `status`: the packet that its port gets, if it has one and
+/// the event's handle doesn't have its lowest bit set. It tells whether the file's event is to be set.
+pub fn finished<S: Sys>(s: &S, file: u64, overlapped: u64, status: u64, count: u64, event: u64) -> bool {
+    let port = peek(file + FILE_PORT);
+    let modes = peek(file + FILE_MODES);
+    // An operation that fails at once posts nothing, and one that succeeds at once posts unless the file says not to.
+    if port != 0 && event & 1 == 0 && status == SUCCESS && modes & SKIP_PORT == 0 {
+        post(s, port, peek(file + FILE_KEY), overlapped, status, count);
+    }
+    modes & SKIP_EVENT == 0
+}
+
+// What kernelbase exports.
+
+/// CreateIoCompletionPort: a new port for INVALID_HANDLE_VALUE, or a file joined to a port, new or `existing`.
+/// Partial: how many threads may run at once is taken and not kept.
+pub fn CreateIoCompletionPort<S: Sys>(s: &S, file: u64, existing: u64, key: u64, _threads: u64) -> Answer {
+    let port = if existing == 0 {
+        match create(s) { Ok(h) => h, Err(e) => return refuse(s, e) }
+    } else {
+        match object::get(s, existing, PORT) { Ok(_) => existing, Err(e) => return refuse(s, e) }
+    };
+    if file == 0xFFFFFFFFFFFFFFFF {
+        if existing != 0 { return fail(s, 87); }
+        return Ok(port);
+    }
+    let f = match object::get(s, file, object::FILE) {
+        Ok(f) => f,
+        Err(e) => { if existing == 0 { object::close(s, port); } return refuse(s, e); }
+    };
+    // A file joins one port only.
+    if peek(f + FILE_PORT) != 0 { if existing == 0 { object::close(s, port); } return fail(s, 87); }
+    let o = object::any(s, port).unwrap_or(0);
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    poke(f + FILE_PORT, o);
+    poke(f + FILE_KEY, key);
+    Ok(port)
+}
+
+/// GetQueuedCompletionStatus. Without a packet: FALSE, and a null OVERLAPPED. With a packet of an operation that
+/// failed: FALSE, its OVERLAPPED, and the error.
+pub fn GetQueuedCompletionStatus<S: Sys>(s: &S, h: u64, count: u64, key: u64, overlapped: u64, time: u64) -> Answer {
+    let o = match object::get(s, h, PORT) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    s.span(count, 4, WRITE)?;
+    s.span(key, 8, WRITE)?;
+    s.span(overlapped, 8, WRITE)?;
+    let r = await_packet(s, o, sync::milliseconds(time), false)?;
+    let Some((k, ov, status, n)) = (if r == 0 { take(o) } else { None }) else {
+        s.w64(overlapped, 0)?;
+        return fail(s, if r == TIMEOUT { 258 } else { 735 });
+    };
+    s.w32(count, n)?;
+    s.w64(key, k)?;
+    s.w64(overlapped, ov)?;
+    if status != SUCCESS { return refuse(s, status); }
+    Ok(1)
+}
+
+/// GetQueuedCompletionStatusEx: up to `most` packets, as OVERLAPPED_ENTRY records of 32 bytes.
+pub fn GetQueuedCompletionStatusEx<S: Sys>(s: &S, h: u64, entries: u64, most: u64, removed: u64, time: u64, alertable: u64) -> Answer {
+    let o = match object::get(s, h, PORT) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let most = most & 0xFFFFFFFF;
+    if most == 0 { return fail(s, 87); }
+    s.span(entries, 32 * most, WRITE)?;
+    s.span(removed, 4, WRITE)?;
+    let r = await_packet(s, o, sync::milliseconds(time), alertable & 0xFF != 0)?;
+    s.w32(removed, 0)?;
+    if r == USER_APC { return fail(s, 192); }
+    if r != 0 { return fail(s, if r == TIMEOUT { 258 } else { 735 }); }
+    let mut n = 0u64;
+    while n < most {
+        let Some((k, ov, status, count)) = take(o) else { break };
+        let e = entries + 32 * n;
+        s.w64(e, k)?;
+        s.w64(e + 8, ov)?;
+        s.w64(e + 16, status)?;
+        s.w64(e + 24, count & 0xFFFFFFFF)?;
+        n += 1;
+    }
+    s.w32(removed, n)?;
+    Ok(1)
+}
+
+pub fn PostQueuedCompletionStatus<S: Sys>(s: &S, h: u64, count: u64, key: u64, overlapped: u64) -> Answer {
+    match object::get(s, h, PORT) {
+        Ok(o) => { post(s, o, key, overlapped, SUCCESS, count & 0xFFFFFFFF); Ok(1) }
+        Err(e) => refuse(s, e),
+    }
+}
+
+pub fn SetFileCompletionNotificationModes<S: Sys>(s: &S, h: u64, modes: u64) -> Answer {
+    match object::get(s, h, object::FILE) {
+        Ok(f) => { poke(f + FILE_MODES, modes & 0xFF); Ok(1) }
+        Err(e) => refuse(s, e),
+    }
+}
+
+// What ntdll exports.
+
+/// NtCreateIoCompletion. Partial: how many threads may run at once is taken and not kept.
+pub fn NtCreateIoCompletion<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, _threads: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    match create(s) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+pub fn NtSetIoCompletion<S: Sys>(s: &S, h: u64, key: u64, context: u64, status: u64, information: u64) -> Answer {
+    match object::get(s, h, PORT) { Ok(o) => { post(s, o, key, context, status & 0xFFFFFFFF, information); Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+/// NtRemoveIoCompletion: TIMEOUT if no packet came in time.
+pub fn NtRemoveIoCompletion<S: Sys>(s: &S, h: u64, key: u64, context: u64, block: u64, limit: u64) -> Answer {
+    let o = match object::get(s, h, PORT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let limit = sync::limit_of(s, limit)?;
+    let r = await_packet(s, o, limit, false)?;
+    if r != 0 { return Ok(r); }
+    let Some((k, ov, status, n)) = take(o) else { return Ok(TIMEOUT) };
+    s.w64(key, k)?;
+    s.w64(context, ov)?;
+    s.w64(block, status)?;
+    s.w64(block + 8, n)?;
+    Ok(SUCCESS)
+}
+/// NtRemoveIoCompletionEx: FILE_IO_COMPLETION_INFORMATION records of 32 bytes.
+pub fn NtRemoveIoCompletionEx<S: Sys>(s: &S, h: u64, entries: u64, most: u64, removed: u64, limit: u64, alertable: u64) -> Answer {
+    let o = match object::get(s, h, PORT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let most = most & 0xFFFFFFFF;
+    if most == 0 { return Ok(INVALID_PARAMETER); }
+    let limit = sync::limit_of(s, limit)?;
+    let r = await_packet(s, o, limit, alertable & 0xFF != 0)?;
+    s.w32(removed, 0)?;
+    if r != 0 { return Ok(r); }
+    let mut n = 0u64;
+    while n < most {
+        let Some((k, ov, status, count)) = take(o) else { break };
+        let e = entries + 32 * n;
+        s.w64(e, k)?;
+        s.w64(e + 8, ov)?;
+        s.w64(e + 16, status)?;
+        s.w64(e + 24, count)?;
+        n += 1;
+    }
+    s.w32(removed, n)?;
+    Ok(SUCCESS)
+}

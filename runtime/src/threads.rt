@@ -22,6 +22,9 @@ use crate::sync;
 pub const PLAIN: u64 = 0;
 pub const CRT: u64 = 1;
 pub const CRT_CLOSES: u64 = 2;
+/// A worker or a waiter of a thread pool, see `pool`: its parameter is its pool or its waiter.
+pub const POOL_WORKER: u64 = 3;
+pub const POOL_WAITER: u64 = 4;
 /// STILL_ACTIVE: the code of a thread that runs.
 pub const STILL_ACTIVE: u64 = 259;
 /// What TERMINATING holds besides the code, so that a code of 0 is seen.
@@ -38,6 +41,9 @@ pub fn first<S: Sys>(s: &S) {
     poke(o + CODE, STILL_ACTIVE);
     s.set_t(OWN_OBJECT, o);
     s.set_t(NEXT_THREAD, 0);
+    s.set_t(CREATED, s.now());
+    poke(o + object::BORN, s.t(CREATED));
+    s.set_t(HOST_THREAD, s.host_thread());
     s.set_p(THREADS, s.thread());
     s.set_p(THREAD_COUNT, 1);
     s.set_p(THREAD_NEXT, s.t(THREAD_ID) + 4);
@@ -64,6 +70,8 @@ pub fn create<S: Sys>(s: &S, size: u64, flags: u64, start: u64, parameter: u64, 
     poke(t + OWN_OBJECT, o);
     poke(t + START, start);
     poke(t + PARAMETER, parameter);
+    poke(t + CREATED, s.now());
+    poke(o + object::BORN, peek(t + CREATED));
     poke(t + HOW, how);
     poke(t + OWN_HANDLE, h);
     poke(t + SUSPENDED, if flags & CREATE_SUSPENDED != 0 { 1 } else { 0 });
@@ -88,6 +96,7 @@ fn unlink<S: Sys>(s: &S, t: u64) {
 
 /// What a new thread runs first, holding the runtime's lock. It never returns.
 pub fn run<S: Sys>(s: &S) -> ! {
+    s.set_t(HOST_THREAD, s.host_thread());
     hold(s);
     let code = match begin(s) {
         // _beginthread's function returns nothing.
@@ -100,7 +109,11 @@ pub fn run<S: Sys>(s: &S) -> ! {
 fn begin<S: Sys>(s: &S) -> Answer {
     if let Err(status) = module::thread_storage(s) { process::leave(s, status); }
     module::thread_calls(s, module::THREAD_ATTACH)?;
-    s.call(s.t(START), &[s.t(PARAMETER)])
+    match s.t(HOW) {
+        POOL_WORKER => crate::pool::work(s),
+        POOL_WAITER => crate::pool::watch(s),
+        _ => s.call(s.t(START), &[s.t(PARAMETER)]),
+    }
 }
 
 /// Ends the calling thread: its DLLs and fiber-local storage hear of it first. The last thread ends the process.
@@ -131,8 +144,13 @@ pub fn finish<S: Sys>(s: &S, code: u64) -> ! {
     }
     if s.t(CRT_OWN) != 0 { crate::crt::guest_free(s, s.t(CRT_OWN)); s.set_t(CRT_OWN, 0); }
     if s.t(FLS_VALUES) != 0 { give_back(s.t(FLS_VALUES)); s.set_t(FLS_VALUES, 0); }
-    while s.t(APCS) != 0 { let a = s.t(APCS); s.set_t(APCS, peek(a + 16)); give_back(a); }
+    while s.t(APCS) != 0 { let a = s.t(APCS); s.set_t(APCS, peek(a + sync::APC_NEXT)); give_back(a); }
     let o = s.t(OWN_OBJECT);
+    let (user, system) = s.thread_times(s.t(HOST_THREAD));
+    poke(o + object::ENDED, s.now());
+    poke(o + object::USER_TIME, user);
+    poke(o + object::SYSTEM_TIME, system);
+    if s.t(DESCRIPTION) != 0 { give_back(s.t(DESCRIPTION)); s.set_t(DESCRIPTION, 0); }
     poke(o + CODE, code & 0xFFFFFFFF);
     poke(o + SIGNAL, 1);
     poke(o + RECORDS, 0);
@@ -149,6 +167,16 @@ pub fn finish<S: Sys>(s: &S, code: u64) -> ! {
 /// Ends the thread here if another asked it to, and waits here while it is suspended.
 pub fn check_end<S: Sys>(s: &S) {
     if s.t(TERMINATING) != 0 { finish(s, s.t(TERMINATING) & 0xFFFFFFFF); }
+    let p = s.t(PRIORITY_WANTED);
+    if p != 0 { s.set_t(PRIORITY_WANTED, 0); s.set_priority(p & 0xFFFFFFFF); }
+}
+
+/// A thread's priority, which it takes as its quality of service: at once if it is this thread, and otherwise at
+/// its next safepoint.
+pub fn prioritize<S: Sys>(s: &S, o: u64, level: u64) {
+    let t = records_of(o);
+    if t == 0 { return; }
+    if t == s.thread() { s.set_priority(level); } else { poke(t + PRIORITY_WANTED, (level & 0xFFFFFFFF) | 1 << 32); ask(s, t); }
 }
 fn hold<S: Sys>(s: &S) {
     loop {
@@ -163,7 +191,7 @@ fn hold<S: Sys>(s: &S) {
 pub fn safepoint<S: Sys>(s: &S) { hold(s); }
 
 /// Asks another thread to stop at its next safepoint, and wakes it if it waits.
-fn ask<S: Sys>(s: &S, t: u64) {
+pub fn ask<S: Sys>(s: &S, t: u64) {
     poke(t + SAFEPOINT, 1);
     sync::rouse(s, t);
 }

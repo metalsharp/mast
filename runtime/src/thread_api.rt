@@ -1,0 +1,248 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What kernelbase and ntdll export of threads besides their beginning and end, see `threads`: their registers,
+//! priorities, names, times and stacks, alerts, and the native ways to start them.
+
+use crate::effects::*;
+use crate::exception::{self, CONTEXT_SIZE};
+use crate::k_base::{bool_of, fail, refuse};
+use crate::nt;
+use crate::object::{self, BORN, ENDED, MUTANT, SEMAPHORE, SYSTEM_TIME, THREAD_OBJECT, TYPE, USER_TIME};
+use crate::own::{copy, give_back, keep_wide, scratch, Wide};
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+use crate::threads;
+
+/// STATUS_ALERTED.
+const ALERTED_STATUS: u64 = 0x101;
+/// STATUS_INVALID_CID.
+const INVALID_CID: u64 = 0xC000000B;
+const WAIT_FAILED: u64 = 0xFFFFFFFF;
+/// The tag of a key that a thread waits for in NtWaitForAlertByThreadId.
+const ALERT_KEY: u64 = 8 << 56;
+
+/// The records of a thread of the process by its number, or 0.
+fn by_number<S: Sys>(s: &S, number: u64) -> u64 {
+    let mut t = s.p(THREADS);
+    while t != 0 && peek(t + THREAD_ID) != number & 0xFFFFFFFF { t = peek(t + NEXT_THREAD); }
+    t
+}
+
+/// Waits until a suspended thread has stopped at its safepoint, or sleeps in a wait: its registers don't change
+/// then. A thread that isn't suspended may run on, as on Windows.
+fn stopped<S: Sys>(s: &S, t: u64) {
+    while t != s.thread() && peek(t + SUSPENDED) != 0 && peek(t + IN_GUEST) != 0 { s.give_way(); }
+}
+
+/// The registers of a thread into a CONTEXT, with the flags that the program gave.
+fn get_context<S: Sys>(s: &S, h: u64, to: u64) -> Result<u64, Fault> {
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let t = threads::records_of(o);
+    if t == 0 { return Ok(ACCESS_DENIED); }
+    let place = s.span(to, CONTEXT_SIZE, WRITE)?;
+    let flags = peek32(place + 0x30);
+    if t == s.thread() {
+        // The calling thread's registers are those of where it called.
+        let c = crate::rtl::caller(s)?;
+        copy(place, c, CONTEXT_SIZE);
+    } else {
+        stopped(s, t);
+        exception::capture_at(t, place);
+    }
+    poke32(place + 0x30, flags);
+    // No debug registers are set.
+    if flags & 0x10 != 0 { let mut i = 0u64; while i < 6 { poke(place + 0x48 + 8 * i, 0); i += 1; } }
+    Ok(SUCCESS)
+}
+/// A thread's registers from a CONTEXT, as far as its flags say. The calling thread goes on with them at once.
+fn set_context<S: Sys>(s: &S, h: u64, from: u64) -> Result<u64, Fault> {
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let t = threads::records_of(o);
+    if t == 0 { return Ok(ACCESS_DENIED); }
+    let place = s.span(from, CONTEXT_SIZE, READ)?;
+    if t == s.thread() {
+        exception::restore(s, place);
+        s.resume();
+    }
+    stopped(s, t);
+    exception::restore_at(t, place);
+    Ok(SUCCESS)
+}
+
+pub fn GetThreadContext<S: Sys>(s: &S, h: u64, to: u64) -> Answer { let r = get_context(s, h, to)?; crate::k_base::truth(s, r) }
+pub fn SetThreadContext<S: Sys>(s: &S, h: u64, from: u64) -> Answer { let r = set_context(s, h, from)?; crate::k_base::truth(s, r) }
+pub fn NtGetContextThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { get_context(s, h, to) }
+pub fn NtSetContextThread<S: Sys>(s: &S, h: u64, from: u64) -> Answer { set_context(s, h, from) }
+
+/// SetThreadDescription: an HRESULT. The calling thread's name goes to the Mac's tools as well.
+pub fn SetThreadDescription<S: Sys>(s: &S, h: u64, text: u64) -> Answer {
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(_) => return Ok(0x80070006) };
+    let t = threads::records_of(o);
+    let w = s.wide(text)?;
+    if t == 0 { return Ok(0); }
+    if peek(t + DESCRIPTION) != 0 { give_back(peek(t + DESCRIPTION)); }
+    let kept = keep_wide(w);
+    poke(t + DESCRIPTION, kept.at);
+    poke(t + DESCRIPTION + 8, kept.count);
+    if t == s.thread() {
+        let (at, n, _) = crate::text::narrow(s, crate::text::UTF8, w, 63);
+        let c = scratch(s, n + 1);
+        copy(c, at, n);
+        poke8(c + n, 0);
+        s.set_name(c);
+    }
+    Ok(0)
+}
+/// GetThreadDescription: the text, in memory of LocalAlloc, and an HRESULT.
+pub fn GetThreadDescription<S: Sys>(s: &S, h: u64, out: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(_) => return Ok(0x80070006) };
+    let t = threads::records_of(o);
+    let w = if t == 0 || peek(t + DESCRIPTION) == 0 { Wide { at: 0, count: 0 } } else { Wide { at: peek(t + DESCRIPTION), count: peek(t + DESCRIPTION + 8) } };
+    let to = crate::k_base::LocalAlloc(s, 0, 2 * w.count + 2)?;
+    if to == 0 { return Ok(0x8007000E); }
+    s.give(to, w.at, 2 * w.count)?;
+    s.w16(to + 2 * w.count, 0)?;
+    s.w64(out, to)?;
+    Ok(0)
+}
+
+/// GetThreadTimes: when it began and ended, and how long it ran the program and the system.
+pub fn GetThreadTimes<S: Sys>(s: &S, h: u64, made: u64, ended: u64, system: u64, user: u64) -> Answer {
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let t = threads::records_of(o);
+    let (u, k) = if t == 0 { (peek(o + USER_TIME), peek(o + SYSTEM_TIME)) } else { s.thread_times(peek(t + HOST_THREAD)) };
+    s.w64(made, peek(o + BORN))?;
+    s.w64(ended, if t == 0 { peek(o + ENDED) } else { 0 })?;
+    s.w64(system, k)?;
+    s.w64(user, u)?;
+    Ok(1)
+}
+
+pub fn GetCurrentThreadStackLimits<S: Sys>(s: &S, low: u64, high: u64) -> Answer {
+    let teb = s.t(TEB);
+    s.w64(low, peek(teb + 0x1478))?;
+    s.w64(high, peek(teb + 0x08))?;
+    Ok(0)
+}
+/// SetThreadStackGuarantee: the size before goes back where the new one was. It only grows.
+pub fn SetThreadStackGuarantee<S: Sys>(s: &S, size: u64) -> Answer {
+    let wanted = s.r32(size)?;
+    let before = s.t(STACK_GUARANTEE);
+    if wanted > before { s.set_t(STACK_GUARANTEE, wanted); poke32(s.t(TEB) + 0x1748, wanted); }
+    s.w32(size, before)?;
+    Ok(1)
+}
+/// SetThreadIdealProcessor: the Mac places threads itself, so the one before is always the first.
+pub fn SetThreadIdealProcessor<S: Sys>(s: &S, h: u64, processor: u64) -> Answer {
+    match object::get(s, h, THREAD_OBJECT) { Ok(_) => {}, Err(e) => { refuse(s, e)?; return Ok(0xFFFFFFFF); } }
+    if processor & 0xFFFFFFFF > 64 { fail(s, 87)?; return Ok(0xFFFFFFFF); }
+    Ok(0)
+}
+pub fn SetThreadPriorityBoost<S: Sys>(s: &S, h: u64, _off: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+pub fn GetThreadPriorityBoost<S: Sys>(s: &S, h: u64, off: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(_) => { s.w32(off, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
+/// GetThreadIOPendingFlag: every operation has ended when its call returns.
+pub fn GetThreadIOPendingFlag<S: Sys>(s: &S, h: u64, pending: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(_) => { s.w32(pending, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetProcessIdOfThread<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(_) => Ok(s.id() & !3), Err(e) => refuse(s, e) } }
+
+/// Signals an event, a semaphore or a mutant, as SetEvent, ReleaseSemaphore and ReleaseMutex do.
+fn signal_object<S: Sys>(s: &S, h: u64) -> Answer {
+    match object::any(s, h) {
+        Ok(o) => match peek(o + TYPE) {
+            object::EVENT => nt::set_event(s, h, 1, 0),
+            SEMAPHORE => nt::NtReleaseSemaphore(s, h, 1, 0),
+            MUTANT => nt::NtReleaseMutant(s, h, 0),
+            _ => Ok(OBJECT_TYPE_MISMATCH),
+        },
+        Err(e) => Ok(e),
+    }
+}
+fn wait_for<S: Sys>(s: &S, h: u64, limit: u64, alertable: bool) -> Answer {
+    match object::any(s, h) { Ok(o) => sync::wait(s, sync::one(s, o), 1, false, limit, alertable), Err(e) => Ok(e) }
+}
+pub fn SignalObjectAndWait<S: Sys>(s: &S, signal: u64, wait: u64, time: u64, alertable: u64) -> Answer {
+    let status = signal_object(s, signal)?;
+    if status & 0x80000000 != 0 { refuse(s, status)?; return Ok(WAIT_FAILED); }
+    let r = wait_for(s, wait, sync::milliseconds(time), alertable & 0xFF != 0)?;
+    if r & 0x80000000 != 0 { refuse(s, r)?; return Ok(WAIT_FAILED); }
+    Ok(r)
+}
+pub fn NtSignalAndWaitForSingleObject<S: Sys>(s: &S, signal: u64, wait: u64, alertable: u64, limit: u64) -> Answer {
+    let status = signal_object(s, signal)?;
+    if status & 0x80000000 != 0 { return Ok(status); }
+    let limit = sync::limit_of(s, limit)?;
+    wait_for(s, wait, limit, alertable & 0xFF != 0)
+}
+
+/// NtQueueApcThread: the function gets three arguments.
+pub fn NtQueueApcThread<S: Sys>(s: &S, h: u64, function: u64, one: u64, two: u64, three: u64) -> Answer {
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let t = threads::records_of(o);
+    if t == 0 { return Ok(UNSUCCESSFUL); }
+    sync::queue_apc(s, t, function, one, two, three);
+    Ok(SUCCESS)
+}
+
+/// NtAlertThreadByThreadId: the thread's next NtWaitForAlertByThreadId, or the one that sleeps, ends.
+pub fn NtAlertThreadByThreadId<S: Sys>(s: &S, number: u64) -> Answer {
+    let t = by_number(s, number);
+    if t == 0 { return Ok(INVALID_CID); }
+    poke(t + ALERTED, 1);
+    sync::wake_key(s, ALERT_KEY | t, true);
+    Ok(SUCCESS)
+}
+/// NtWaitForAlertByThreadId: STATUS_ALERTED, or TIMEOUT. The address only says what the thread waits for.
+pub fn NtWaitForAlertByThreadId<S: Sys>(s: &S, _address: u64, limit: u64) -> Answer {
+    let me = s.thread();
+    if peek(me + ALERTED) == 0 {
+        let limit = sync::limit_of(s, limit)?;
+        sync::wait_key(s, ALERT_KEY | me, sync::deadline(s, limit));
+    }
+    if peek(me + ALERTED) == 0 { return Ok(TIMEOUT); }
+    poke(me + ALERTED, 0);
+    Ok(ALERTED_STATUS)
+}
+
+/// RtlCreateUserThread, for this process only.
+pub fn RtlCreateUserThread<S: Sys>(s: &S, process: u64, _security: u64, suspended: u64, _zero: u64, _reserve: u64, commit: u64, start: u64, parameter: u64, out: u64, client: u64) -> Answer {
+    if other_process(s, process) { return Ok(ACCESS_DENIED); }
+    match threads::create(s, commit, if suspended & 0xFF != 0 { threads::CREATE_SUSPENDED } else { 0 }, start, parameter, threads::PLAIN) {
+        Ok((h, number)) => {
+            s.want64(out, h)?;
+            if client != 0 { s.w64(client, s.id() & !3)?; s.w64(client + 8, number)?; }
+            Ok(SUCCESS)
+        }
+        Err(e) => Ok(e),
+    }
+}
+/// NtCreateThreadEx: THREAD_CREATE_FLAGS_CREATE_SUSPENDED is 1. Partial: the attribute list is taken and not read.
+pub fn NtCreateThreadEx<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, process: u64, start: u64, argument: u64, flags: u64, _zero: u64, size: u64, _reserve: u64, _list: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    if other_process(s, process) { return Ok(ACCESS_DENIED); }
+    match threads::create(s, size, if flags & 1 != 0 { threads::CREATE_SUSPENDED } else { 0 }, start, argument, threads::PLAIN) {
+        Ok((h, _)) => { s.w64(out, h)?; Ok(SUCCESS) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn RtlExitUserThread<S: Sys>(s: &S, code: u64) -> Answer { threads::end(s, code & 0xFFFFFFFF) }
+pub fn NtSuspendThread<S: Sys>(s: &S, h: u64, before: u64) -> Answer {
+    match object::get(s, h, THREAD_OBJECT) { Ok(o) => { let n = threads::suspend(s, o); s.want32(before, n)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+pub fn NtResumeThread<S: Sys>(s: &S, h: u64, before: u64) -> Answer {
+    match object::get(s, h, THREAD_OBJECT) { Ok(o) => { let n = threads::resume(s, o); s.want32(before, n)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+/// NtOpenThread: by the thread's number in a CLIENT_ID.
+pub fn NtOpenThread<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, client: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let t = by_number(s, s.r64(client + 8)?);
+    if t == 0 { return Ok(INVALID_CID); }
+    match nt::open_handle(s, peek(t + OWN_OBJECT)) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+
+/// Whether a handle is of another process than this one.
+fn other_process<S: Sys>(s: &S, process: u64) -> bool {
+    if process == 0xFFFFFFFFFFFFFFFF { return false; }
+    match object::get(s, process, object::PROCESS_OBJECT) { Ok(o) => o != peek(s.p(HANDLES)), Err(_) => true }
+}

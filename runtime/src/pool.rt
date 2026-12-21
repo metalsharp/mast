@@ -1,0 +1,646 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Thread pools: the pools of Windows Vista, with their work, timers, waits and cleanup groups, and the older
+//! QueueUserWorkItem, RegisterWaitForSingleObject and timer queues, which use the same pools.
+//!
+//! A pool is a queue of callbacks to run and the guest threads that run them, its workers, which it starts as it
+//! needs them and which end after a while with nothing to do. Its waiters are threads that wait for the objects of
+//! its waits and for its timers, and queue their callbacks when they end; each waits for at most 63 objects, and
+//! the first has all the timers. The objects that a program gets, PTP_WORK and the others, are records in the
+//! runtime's memory, which the program only hands back.
+
+use crate::effects::*;
+use crate::k_base::{bool_of, fail, refuse};
+use crate::object::{self, COUNT};
+use crate::own::{give_back, keep};
+use crate::state::*;
+use crate::status::*;
+use crate::sync::{self, FOREVER};
+use crate::threads;
+
+// A pool: its queue, how many workers it has and how many of them wait for work, how many it may have and keeps,
+// whether it closed, and its first waiter.
+const FIRST: u64 = 0;
+const LAST: u64 = 8;
+const WORKERS: u64 = 16;
+const IDLE: u64 = 24;
+const MOST: u64 = 32;
+const LEAST: u64 = 40;
+const CLOSED_POOL: u64 = 48;
+const WAITERS: u64 = 56;
+const POOL_SIZE: u64 = 64;
+/// How long a worker waits for work before it ends: 20 s.
+const IDLE_TIME: u64 = 200000000;
+
+// A waiter: its thread, its first item, whether its items changed, the next waiter, its pool, and its lists of
+// the objects it waits for and their items.
+const W_THREAD: u64 = 0;
+const W_ITEMS: u64 = 8;
+const W_CHANGED: u64 = 16;
+const W_NEXT: u64 = 24;
+const W_LIST: u64 = 32;
+const W_ARMED: u64 = 40;
+const WAITER_SIZE: u64 = 48;
+const MOST_WAITS: u64 = 63;
+
+// A callback in the queue: the next, its item, and what the item's callback is told.
+const E_NEXT: u64 = 0;
+const E_ITEM: u64 = 8;
+const E_RESULT: u64 = 16;
+
+// An item, which is what a program gets.
+const KIND: u64 = 0;
+const FUNCTION: u64 = 8;
+const CONTEXT: u64 = 16;
+const ITEM_POOL: u64 = 24;
+const GROUP: u64 = 32;
+const GROUP_NEXT: u64 = 40;
+/// How many of its callbacks are in the queue, and how many run.
+const PENDING: u64 = 48;
+const RUNNING: u64 = 56;
+/// Of a timer: when it is due, or 0, and its period.
+const DUE: u64 = 64;
+const PERIOD: u64 = 72;
+/// Of a wait: the object, which it holds a reference to, or 0, and when it times out, and for how long each time.
+const OBJECT: u64 = 80;
+const WAIT_END: u64 = 88;
+const TIMEOUT: u64 = 96;
+/// The waiter that has it, and the next item of that waiter.
+const WAITER: u64 = 104;
+const ITEMS_NEXT: u64 = 112;
+/// WT_ flags of the older functions.
+const FLAGS: u64 = 120;
+/// Whether the program closed it: it goes once no callback of it is queued or runs, and no waiter has it.
+const CLOSED: u64 = 128;
+/// An event to set then, which it holds a reference to.
+const DONE_EVENT: u64 = 136;
+/// Of a timer of a timer queue: the queue, and the next timer of the queue.
+const QUEUE: u64 = 144;
+const QUEUE_NEXT: u64 = 152;
+/// The callback of its cleanup group for callbacks that don't run.
+const CANCEL: u64 = 160;
+const ITEM_SIZE: u64 = 168;
+
+// Kinds of item.
+const WORK: u64 = 1;
+const TIMER: u64 = 2;
+const WAIT: u64 = 3;
+const SIMPLE: u64 = 4;
+const OLD_WORK: u64 = 5;
+const OLD_WAIT: u64 = 6;
+const OLD_TIMER: u64 = 7;
+
+// WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE and WT_EXECUTEINTIMERTHREAD.
+const IN_WAITER: u64 = 4;
+const ONLY_ONCE: u64 = 8;
+const IN_TIMER_THREAD: u64 = 0x20;
+
+// The record of a callback while it runs, which is its PTP_CALLBACK_INSTANCE: its item, and what to do when it
+// returns.
+const N_ITEM: u64 = 0;
+const N_EVENT: u64 = 8;
+const N_SECTION: u64 = 16;
+const N_MUTEX: u64 = 24;
+const N_SEMAPHORE: u64 = 32;
+const N_RELEASE: u64 = 40;
+const N_LIBRARY: u64 = 48;
+/// Whether the callback is no longer counted as one that runs, see DisassociateCurrentThreadFromCallback.
+const N_LOOSE: u64 = 56;
+const INSTANCE_SIZE: u64 = 64;
+
+// The tags of keys that threads wait for in `sync::wait_key`.
+const IDLE_KEY: u64 = 6 << 56;
+const ITEM_KEY: u64 = 7 << 56;
+
+const WAIT_OBJECT_0: u64 = 0;
+const WAIT_TIMEOUT: u64 = 0x102;
+const INVALID: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn new_pool() -> u64 {
+    let p = keep(POOL_SIZE);
+    poke(p + MOST, 512);
+    p
+}
+fn default_pool<S: Sys>(s: &S) -> u64 {
+    if s.p(POOL) == 0 { s.set_p(POOL, new_pool()); }
+    s.p(POOL)
+}
+
+/// The pool and cleanup group of a TP_CALLBACK_ENVIRON, and its callback for callbacks that a group cancels.
+fn environment<S: Sys>(s: &S, at: u64) -> Result<(u64, u64, u64), Fault> {
+    if at == 0 { return Ok((default_pool(s), 0, 0)); }
+    let pool = s.r64(at + 8)?;
+    Ok((if pool == 0 { default_pool(s) } else { pool }, s.r64(at + 16)?, s.r64(at + 24)?))
+}
+
+fn new_item<S: Sys>(s: &S, kind: u64, function: u64, context: u64, pool: u64, group: u64, cancel: u64) -> u64 {
+    let item = keep(ITEM_SIZE);
+    poke(item + KIND, kind);
+    poke(item + FUNCTION, function);
+    poke(item + CONTEXT, context);
+    poke(item + ITEM_POOL, pool);
+    poke(item + WAIT_END, FOREVER);
+    poke(item + TIMEOUT, FOREVER);
+    poke(item + CANCEL, cancel);
+    if group != 0 {
+        poke(item + GROUP, group);
+        poke(item + GROUP_NEXT, peek(group));
+        poke(group, item);
+    }
+    let _ = s.t(PROCESS);
+    item
+}
+
+/// A new thread of the pool, either a worker or a waiter: its records, or 0.
+fn start<S: Sys>(s: &S, parameter: u64, how: u64) -> u64 {
+    match threads::create(s, 0, 0, 0, parameter, how) {
+        Ok((h, _)) => {
+            let t = match object::any(s, h) { Ok(o) => threads::records_of(o), Err(_) => 0 };
+            object::close(s, h);
+            t
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Queues a callback of the item, and gets a worker to it: one that waits, or a new one.
+fn enqueue<S: Sys>(s: &S, item: u64, result: u64) {
+    let pool = peek(item + ITEM_POOL);
+    let e = keep(24);
+    poke(e + E_ITEM, item);
+    poke(e + E_RESULT, result);
+    if peek(pool + LAST) == 0 { poke(pool + FIRST, e); } else { poke(peek(pool + LAST) + E_NEXT, e); }
+    poke(pool + LAST, e);
+    poke(item + PENDING, peek(item + PENDING) + 1);
+    if peek(pool + IDLE) != 0 {
+        poke(pool + IDLE, peek(pool + IDLE) - 1);
+        sync::wake_key(s, IDLE_KEY | pool, false);
+    } else if peek(pool + WORKERS) < peek(pool + MOST) {
+        if start(s, pool, threads::POOL_WORKER) != 0 { poke(pool + WORKERS, peek(pool + WORKERS) + 1); }
+    }
+}
+
+/// Takes the item's callbacks out of the queue, so that they don't run.
+fn unqueue<S: Sys>(s: &S, item: u64) {
+    let pool = peek(item + ITEM_POOL);
+    let mut at = pool + FIRST;
+    let mut last = 0u64;
+    while peek(at) != 0 {
+        let e = peek(at);
+        if peek(e + E_ITEM) == item {
+            poke(at, peek(e + E_NEXT));
+            give_back(e);
+            poke(item + PENDING, peek(item + PENDING) - 1);
+        } else {
+            last = e;
+            at = e + E_NEXT;
+        }
+    }
+    poke(pool + LAST, last);
+    finished(s, item);
+}
+
+/// What a worker runs: callbacks from the queue, until it has waited long enough for one.
+pub fn work<S: Sys>(s: &S) -> Answer {
+    let pool = s.t(PARAMETER);
+    loop {
+        let e = peek(pool + FIRST);
+        if e == 0 {
+            if peek(pool + CLOSED_POOL) != 0 { break; }
+            poke(pool + IDLE, peek(pool + IDLE) + 1);
+            if !sync::wait_key(s, IDLE_KEY | pool, sync::deadline(s, IDLE_TIME)) {
+                poke(pool + IDLE, peek(pool + IDLE) - 1);
+                if peek(pool + FIRST) == 0 && peek(pool + WORKERS) > peek(pool + LEAST) { break; }
+            }
+            continue;
+        }
+        poke(pool + FIRST, peek(e + E_NEXT));
+        if peek(pool + FIRST) == 0 { poke(pool + LAST, 0); }
+        let (item, result) = (peek(e + E_ITEM), peek(e + E_RESULT));
+        give_back(e);
+        poke(item + PENDING, peek(item + PENDING) - 1);
+        run(s, item, result)?;
+    }
+    poke(pool + WORKERS, peek(pool + WORKERS) - 1);
+    Ok(0)
+}
+
+/// Runs a callback of the item in this thread.
+fn run<S: Sys>(s: &S, item: u64, result: u64) -> Result<(), Fault> {
+    poke(item + RUNNING, peek(item + RUNNING) + 1);
+    let n = keep(INSTANCE_SIZE);
+    poke(n + N_ITEM, item);
+    let before = s.t(CALLBACK);
+    s.set_t(CALLBACK, n);
+    let (f, c) = (peek(item + FUNCTION), peek(item + CONTEXT));
+    let r = match peek(item + KIND) {
+        WORK | TIMER => s.call(f, &[n, c, item]),
+        WAIT => s.call(f, &[n, c, item, result]),
+        SIMPLE => s.call(f, &[n, c]),
+        OLD_WORK => s.call(f, &[c]),
+        // WAITORTIMERCALLBACK: whether a timer or a timeout ended the wait.
+        _ => s.call(f, &[c, result]),
+    };
+    s.set_t(CALLBACK, before);
+    r?;
+    returned(s, n)
+}
+
+/// What a callback asked to have done when it returns.
+fn returned<S: Sys>(s: &S, n: u64) -> Result<(), Fault> {
+    let item = peek(n + N_ITEM);
+    if peek(n + N_SECTION) != 0 { sync::section_leave(s, peek(n + N_SECTION))?; }
+    if peek(n + N_MUTEX) != 0 { crate::nt::NtReleaseMutant(s, peek(n + N_MUTEX), 0)?; }
+    if peek(n + N_SEMAPHORE) != 0 { crate::nt::NtReleaseSemaphore(s, peek(n + N_SEMAPHORE), peek(n + N_RELEASE), 0)?; }
+    if peek(n + N_EVENT) != 0 { crate::nt::set_event(s, peek(n + N_EVENT), 1, 0)?; }
+    if peek(n + N_LIBRARY) != 0 { crate::k_base::FreeLibrary(s, peek(n + N_LIBRARY))?; }
+    if peek(n + N_LOOSE) == 0 { poke(item + RUNNING, peek(item + RUNNING) - 1); }
+    give_back(n);
+    finished(s, item);
+    Ok(())
+}
+
+/// After a callback of the item ran or left the queue: threads that wait for its callbacks look again, and a closed
+/// item goes if nothing has it.
+fn finished<S: Sys>(s: &S, item: u64) {
+    if peek(item + RUNNING) != 0 || peek(item + PENDING) != 0 { return; }
+    sync::wake_key(s, ITEM_KEY | item, true);
+    if peek(item + CLOSED) == 0 || peek(item + WAITER) != 0 { return; }
+    if peek(item + DONE_EVENT) != 0 {
+        let event = peek(item + DONE_EVENT);
+        poke(event + object::SIGNAL, 1);
+        sync::signal(s, event);
+        object::release(s, event);
+    }
+    if peek(item + OBJECT) != 0 { object::release(s, peek(item + OBJECT)); }
+    let group = peek(item + GROUP);
+    if group != 0 {
+        let mut at = group;
+        while peek(at) != 0 && peek(at) != item { at = peek(at) + GROUP_NEXT; }
+        if peek(at) == item { poke(at, peek(item + GROUP_NEXT)); }
+    }
+    let queue = peek(item + QUEUE);
+    if queue != 0 {
+        let mut at = queue;
+        while peek(at) != 0 && peek(at) != item { at = peek(at) + QUEUE_NEXT; }
+        if peek(at) == item { poke(at, peek(item + QUEUE_NEXT)); }
+    }
+    give_back(item);
+}
+
+/// Waits until no callback of the item is queued or runs, after taking those that are queued out if `cancel`.
+fn settle<S: Sys>(s: &S, item: u64, cancel: bool) {
+    if cancel { unqueue(s, item); }
+    while peek(item + RUNNING) != 0 || peek(item + PENDING) != 0 {
+        sync::wait_key(s, ITEM_KEY | item, FOREVER);
+    }
+}
+
+/// The program is done with the item: it stops, and goes once its callbacks have run.
+fn close<S: Sys>(s: &S, item: u64) {
+    disarm(s, item);
+    poke(item + CLOSED, 1);
+    finished(s, item);
+}
+
+// Waiters.
+
+/// A waiter of the pool for a timer, or for a wait if `wait`: one with room, or a new one.
+fn waiter_for<S: Sys>(s: &S, pool: u64, wait: bool) -> u64 {
+    let mut w = peek(pool + WAITERS);
+    while w != 0 {
+        if !wait || waits_of(w) < MOST_WAITS { return w; }
+        w = peek(w + W_NEXT);
+    }
+    let w = keep(WAITER_SIZE);
+    poke(w + W_LIST, keep(8 * (MOST_WAITS + 1)));
+    poke(w + W_ARMED, keep(8 * (MOST_WAITS + 1)));
+    // Timers go to the first waiter, so a new one goes last.
+    let mut at = pool + WAITERS;
+    while peek(at) != 0 { at = peek(at) + W_NEXT; }
+    poke(at, w);
+    poke(w + W_THREAD, start(s, w, threads::POOL_WAITER));
+    w
+}
+fn waits_of(w: u64) -> u64 {
+    let mut n = 0u64;
+    let mut item = peek(w + W_ITEMS);
+    while item != 0 { if peek(item + OBJECT) != 0 { n += 1; } item = peek(item + ITEMS_NEXT); }
+    n
+}
+/// Gives the item to a waiter, if no waiter has it, and has the waiter look at its items again.
+fn arm<S: Sys>(s: &S, item: u64, wait: bool) {
+    if peek(item + WAITER) == 0 {
+        let w = waiter_for(s, peek(item + ITEM_POOL), wait);
+        poke(item + ITEMS_NEXT, peek(w + W_ITEMS));
+        poke(w + W_ITEMS, item);
+        poke(item + WAITER, w);
+    }
+    nudge(s, peek(item + WAITER));
+}
+fn nudge<S: Sys>(s: &S, w: u64) {
+    poke(w + W_CHANGED, 1);
+    if peek(w + W_THREAD) != 0 { sync::rouse(s, peek(w + W_THREAD)); }
+}
+/// Stops a timer or a wait; its waiter lets go of it.
+fn disarm<S: Sys>(s: &S, item: u64) {
+    poke(item + DUE, 0);
+    if peek(item + OBJECT) != 0 { object::release(s, peek(item + OBJECT)); poke(item + OBJECT, 0); }
+    poke(item + WAIT_END, FOREVER);
+    if peek(item + WAITER) != 0 { nudge(s, peek(item + WAITER)); }
+}
+fn armed(item: u64) -> bool { peek(item + CLOSED) == 0 && (peek(item + DUE) != 0 || peek(item + OBJECT) != 0) }
+
+/// What a waiter runs: it waits for the objects of its waits and for its timers, and queues their callbacks.
+pub fn watch<S: Sys>(s: &S) -> Answer {
+    let w = s.t(PARAMETER);
+    let (list, items) = (peek(w + W_LIST), peek(w + W_ARMED));
+    loop {
+        poke(w + W_CHANGED, 0);
+        let mut n = 0u64;
+        let mut end = FOREVER;
+        let mut at = w + W_ITEMS;
+        while peek(at) != 0 {
+            let item = peek(at);
+            if !armed(item) {
+                // What stopped leaves the waiter, and goes if it closed.
+                poke(at, peek(item + ITEMS_NEXT));
+                poke(item + WAITER, 0);
+                finished(s, item);
+                continue;
+            }
+            if peek(item + OBJECT) != 0 && n < MOST_WAITS {
+                poke(list + 8 * n, peek(item + OBJECT));
+                poke(items + 8 * n, item);
+                n += 1;
+                if peek(item + WAIT_END) < end { end = peek(item + WAIT_END); }
+            }
+            if peek(item + DUE) != 0 && peek(item + DUE) < end { end = peek(item + DUE); }
+            at = item + ITEMS_NEXT;
+        }
+        let r = sync::wait_or_change(s, list, n, end, w + W_CHANGED);
+        if r < n {
+            let item = peek(items + 8 * r);
+            if peek(item + WAITER) == w && peek(item + OBJECT) == peek(list + 8 * r) { fired(s, item, WAIT_OBJECT_0)?; }
+        }
+        let now = s.ticks();
+        let mut item = peek(w + W_ITEMS);
+        while item != 0 {
+            let next = peek(item + ITEMS_NEXT);
+            let due = peek(item + DUE);
+            if due != 0 && due <= now && peek(item + CLOSED) == 0 {
+                let period = peek(item + PERIOD);
+                poke(item + DUE, if period == 0 { 0 } else if due + period > now { (due + period) | 1 } else { (now + period) | 1 });
+                // A timer of a timer queue tells its callback that a timer ended the wait.
+                dispatch(s, item, 1)?;
+            }
+            if peek(item + OBJECT) != 0 && peek(item + WAIT_END) <= now && peek(item + CLOSED) == 0 { fired(s, item, WAIT_TIMEOUT)?; }
+            item = next;
+        }
+    }
+}
+
+/// A wait ended, by its object or by its timeout. A wait of the pools of Vista ends with that, and one of
+/// RegisterWaitForSingleObject waits again unless it was to run only once.
+fn fired<S: Sys>(s: &S, item: u64, result: u64) -> Result<(), Fault> {
+    let old = peek(item + KIND) == OLD_WAIT;
+    if !old || peek(item + FLAGS) & ONLY_ONCE != 0 {
+        if peek(item + OBJECT) != 0 { object::release(s, peek(item + OBJECT)); }
+        poke(item + OBJECT, 0);
+        poke(item + WAIT_END, FOREVER);
+    } else {
+        poke(item + WAIT_END, sync::deadline(s, peek(item + TIMEOUT)));
+    }
+    dispatch(s, item, if old { if result == WAIT_TIMEOUT { 1 } else { 0 } } else { result })
+}
+/// Queues a callback, or runs it in the waiter if the older functions asked for that.
+fn dispatch<S: Sys>(s: &S, item: u64, result: u64) -> Result<(), Fault> {
+    if peek(item + FLAGS) & (IN_WAITER | IN_TIMER_THREAD) != 0 { run(s, item, result) } else { enqueue(s, item, result); Ok(()) }
+}
+
+// Times of the pools of Vista: a FILETIME, negative from now, 0 for now, or a date.
+fn units_of<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> {
+    let v = s.r64(at)?;
+    if v == 0 { return Ok(0); }
+    sync::limit_of(s, at)
+}
+
+// What kernelbase exports: the pools of Vista.
+
+pub fn CreateThreadpool<S: Sys>(_s: &S, _reserved: u64) -> Answer { Ok(new_pool()) }
+/// CloseThreadpool: its workers end once they have nothing to do.
+pub fn CloseThreadpool<S: Sys>(s: &S, pool: u64) -> Answer {
+    if pool == 0 || pool == s.p(POOL) { return Ok(0); }
+    poke(pool + CLOSED_POOL, 1);
+    poke(pool + IDLE, 0);
+    sync::wake_key(s, IDLE_KEY | pool, true);
+    Ok(0)
+}
+pub fn SetThreadpoolThreadMaximum<S: Sys>(_s: &S, pool: u64, most: u64) -> Answer { poke(pool + MOST, if most & 0xFFFFFFFF == 0 { 1 } else { most & 0xFFFFFFFF }); Ok(0) }
+pub fn SetThreadpoolThreadMinimum<S: Sys>(s: &S, pool: u64, least: u64) -> Answer {
+    poke(pool + LEAST, least & 0xFFFFFFFF);
+    while peek(pool + WORKERS) < peek(pool + LEAST) {
+        if start(s, pool, threads::POOL_WORKER) == 0 { return fail(s, 8); }
+        poke(pool + WORKERS, peek(pool + WORKERS) + 1);
+    }
+    Ok(1)
+}
+
+pub fn CreateThreadpoolWork<S: Sys>(s: &S, function: u64, context: u64, environment_at: u64) -> Answer {
+    let (pool, group, cancel) = environment(s, environment_at)?;
+    Ok(new_item(s, WORK, function, context, pool, group, cancel))
+}
+pub fn SubmitThreadpoolWork<S: Sys>(s: &S, work: u64) -> Answer { enqueue(s, work, 0); Ok(0) }
+pub fn WaitForThreadpoolWorkCallbacks<S: Sys>(s: &S, work: u64, cancel: u64) -> Answer { settle(s, work, cancel & 0xFF != 0); Ok(0) }
+pub fn CloseThreadpoolWork<S: Sys>(s: &S, work: u64) -> Answer { close(s, work); Ok(0) }
+pub fn TrySubmitThreadpoolCallback<S: Sys>(s: &S, function: u64, context: u64, environment_at: u64) -> Answer {
+    let (pool, group, cancel) = environment(s, environment_at)?;
+    let item = new_item(s, SIMPLE, function, context, pool, group, cancel);
+    poke(item + CLOSED, 1);
+    enqueue(s, item, 0);
+    Ok(1)
+}
+
+pub fn CreateThreadpoolTimer<S: Sys>(s: &S, function: u64, context: u64, environment_at: u64) -> Answer {
+    let (pool, group, cancel) = environment(s, environment_at)?;
+    Ok(new_item(s, TIMER, function, context, pool, group, cancel))
+}
+/// SetThreadpoolTimerEx: whether the timer was set. Partial: the window of time in which it may fire is taken, and
+/// each timer fires when it is due.
+pub fn SetThreadpoolTimerEx<S: Sys>(s: &S, timer: u64, due: u64, period: u64, _window: u64) -> Answer {
+    let was = peek(timer + DUE) != 0;
+    if due == 0 {
+        poke(timer + DUE, 0);
+        if peek(timer + WAITER) != 0 { nudge(s, peek(timer + WAITER)); }
+    } else {
+        let units = units_of(s, due)?;
+        poke(timer + DUE, s.ticks().wrapping_add(units) | 1);
+        poke(timer + PERIOD, (period & 0xFFFFFFFF) * 10000);
+        arm(s, timer, false);
+    }
+    Ok(bool_of(was))
+}
+pub fn SetThreadpoolTimer<S: Sys>(s: &S, timer: u64, due: u64, period: u64, window: u64) -> Answer { SetThreadpoolTimerEx(s, timer, due, period, window)?; Ok(0) }
+pub fn IsThreadpoolTimerSet<S: Sys>(_s: &S, timer: u64) -> Answer { Ok(bool_of(peek(timer + DUE) != 0)) }
+pub fn WaitForThreadpoolTimerCallbacks<S: Sys>(s: &S, timer: u64, cancel: u64) -> Answer { settle(s, timer, cancel & 0xFF != 0); Ok(0) }
+pub fn CloseThreadpoolTimer<S: Sys>(s: &S, timer: u64) -> Answer { close(s, timer); Ok(0) }
+
+pub fn CreateThreadpoolWait<S: Sys>(s: &S, function: u64, context: u64, environment_at: u64) -> Answer {
+    let (pool, group, cancel) = environment(s, environment_at)?;
+    Ok(new_item(s, WAIT, function, context, pool, group, cancel))
+}
+/// SetThreadpoolWaitEx: whether the wait was set and hadn't ended.
+pub fn SetThreadpoolWaitEx<S: Sys>(s: &S, wait: u64, h: u64, timeout: u64, _reserved: u64) -> Answer {
+    let was = peek(wait + OBJECT) != 0;
+    if peek(wait + OBJECT) != 0 { object::release(s, peek(wait + OBJECT)); poke(wait + OBJECT, 0); }
+    poke(wait + WAIT_END, FOREVER);
+    if h == 0 {
+        if peek(wait + WAITER) != 0 { nudge(s, peek(wait + WAITER)); }
+        return Ok(bool_of(was));
+    }
+    let o = match object::any(s, h) { Ok(o) => o, Err(_) => return Ok(bool_of(was)) };
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    poke(wait + OBJECT, o);
+    if timeout != 0 { let units = units_of(s, timeout)?; poke(wait + WAIT_END, sync::deadline(s, units)); }
+    arm(s, wait, true);
+    Ok(bool_of(was))
+}
+pub fn SetThreadpoolWait<S: Sys>(s: &S, wait: u64, h: u64, timeout: u64) -> Answer { SetThreadpoolWaitEx(s, wait, h, timeout, 0)?; Ok(0) }
+pub fn WaitForThreadpoolWaitCallbacks<S: Sys>(s: &S, wait: u64, cancel: u64) -> Answer { settle(s, wait, cancel & 0xFF != 0); Ok(0) }
+pub fn CloseThreadpoolWait<S: Sys>(s: &S, wait: u64) -> Answer { close(s, wait); Ok(0) }
+
+pub fn CreateThreadpoolCleanupGroup<S: Sys>(_s: &S) -> Answer { Ok(keep(8)) }
+/// CloseThreadpoolCleanupGroupMembers: each member stops, its callbacks run or, if `cancel`, those that are queued
+/// don't, and it closes. The group's callback hears of each member whose callbacks it cancelled.
+pub fn CloseThreadpoolCleanupGroupMembers<S: Sys>(s: &S, group: u64, cancel: u64, context: u64) -> Answer {
+    let cancel = cancel & 0xFF != 0;
+    while peek(group) != 0 {
+        let item = peek(group);
+        poke(group, peek(item + GROUP_NEXT));
+        poke(item + GROUP, 0);
+        disarm(s, item);
+        let had = peek(item + PENDING) != 0;
+        settle(s, item, cancel);
+        if cancel && had && peek(item + CANCEL) != 0 { s.call(peek(item + CANCEL), &[peek(item + CONTEXT), context])?; }
+        close(s, item);
+    }
+    Ok(0)
+}
+pub fn CloseThreadpoolCleanupGroup<S: Sys>(_s: &S, group: u64) -> Answer { give_back(group); Ok(0) }
+
+// What a callback asks to have done when it returns.
+pub fn SetEventWhenCallbackReturns<S: Sys>(_s: &S, n: u64, event: u64) -> Answer { poke(n + N_EVENT, event); Ok(0) }
+pub fn ReleaseSemaphoreWhenCallbackReturns<S: Sys>(_s: &S, n: u64, semaphore: u64, count: u64) -> Answer { poke(n + N_SEMAPHORE, semaphore); poke(n + N_RELEASE, count & 0xFFFFFFFF); Ok(0) }
+pub fn ReleaseMutexWhenCallbackReturns<S: Sys>(_s: &S, n: u64, mutex: u64) -> Answer { poke(n + N_MUTEX, mutex); Ok(0) }
+pub fn LeaveCriticalSectionWhenCallbackReturns<S: Sys>(_s: &S, n: u64, section: u64) -> Answer { poke(n + N_SECTION, section); Ok(0) }
+pub fn FreeLibraryWhenCallbackReturns<S: Sys>(_s: &S, n: u64, module: u64) -> Answer { poke(n + N_LIBRARY, module); Ok(0) }
+/// CallbackMayRunLong: another worker takes the queue's next callback if there is one.
+pub fn CallbackMayRunLong<S: Sys>(s: &S, n: u64) -> Answer {
+    let pool = peek(peek(n + N_ITEM) + ITEM_POOL);
+    if peek(pool + FIRST) != 0 && peek(pool + IDLE) == 0 && peek(pool + WORKERS) < peek(pool + MOST) {
+        if start(s, pool, threads::POOL_WORKER) != 0 { poke(pool + WORKERS, peek(pool + WORKERS) + 1); }
+    }
+    Ok(1)
+}
+/// DisassociateCurrentThreadFromCallback: the callback no longer counts as one that runs.
+pub fn DisassociateCurrentThreadFromCallback<S: Sys>(s: &S, n: u64) -> Answer {
+    if peek(n + N_LOOSE) == 0 {
+        poke(n + N_LOOSE, 1);
+        let item = peek(n + N_ITEM);
+        poke(item + RUNNING, peek(item + RUNNING) - 1);
+        sync::wake_key(s, ITEM_KEY | item, true);
+    }
+    Ok(0)
+}
+
+// What kernelbase exports: the older functions.
+
+pub fn QueueUserWorkItem<S: Sys>(s: &S, function: u64, context: u64, flags: u64) -> Answer {
+    let item = new_item(s, OLD_WORK, function, context, default_pool(s), 0, 0);
+    poke(item + FLAGS, flags & 0xFFFFFFFF);
+    poke(item + CLOSED, 1);
+    enqueue(s, item, 0);
+    Ok(1)
+}
+
+/// RegisterWaitForSingleObject: the wait's handle goes to `out`.
+pub fn RegisterWaitForSingleObject<S: Sys>(s: &S, out: u64, h: u64, function: u64, context: u64, time: u64, flags: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let o = match object::any(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if !object::listed(o) { return fail(s, 6); }
+    let item = new_item(s, OLD_WAIT, function, context, default_pool(s), 0, 0);
+    poke(item + FLAGS, flags & 0xFFFFFFFF);
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    poke(item + OBJECT, o);
+    poke(item + TIMEOUT, sync::milliseconds(time));
+    poke(item + WAIT_END, sync::deadline(s, sync::milliseconds(time)));
+    arm(s, item, true);
+    s.w64(out, item)?;
+    Ok(1)
+}
+pub fn UnregisterWait<S: Sys>(s: &S, item: u64) -> Answer { UnregisterWaitEx(s, item, 0) }
+/// UnregisterWaitEx and DeleteTimerQueueTimer: with INVALID_HANDLE_VALUE it waits for the callbacks that run, with
+/// an event it sets that once they have, and with neither it fails with ERROR_IO_PENDING if some run.
+pub fn UnregisterWaitEx<S: Sys>(s: &S, item: u64, event: u64) -> Answer {
+    if item == 0 { return fail(s, 6); }
+    disarm(s, item);
+    let busy = peek(item + RUNNING) != 0 || peek(item + PENDING) != 0;
+    if event == INVALID {
+        settle(s, item, false);
+    } else if event != 0 {
+        if let Ok(o) = object::get(s, event, object::EVENT) { poke(o + COUNT, peek(o + COUNT) + 1); poke(item + DONE_EVENT, o); }
+    }
+    close(s, item);
+    if busy && event == 0 { return fail(s, 997); }
+    Ok(1)
+}
+
+/// A timer queue: its first timer.
+pub fn CreateTimerQueue<S: Sys>(_s: &S) -> Answer { Ok(keep(8)) }
+fn queue_of<S: Sys>(s: &S, queue: u64) -> u64 {
+    if queue != 0 { return queue; }
+    if s.p(TIMER_QUEUE) == 0 { s.set_p(TIMER_QUEUE, keep(8)); }
+    s.p(TIMER_QUEUE)
+}
+fn set_old_timer<S: Sys>(s: &S, item: u64, due: u64, period: u64) {
+    poke(item + DUE, s.ticks().wrapping_add((due & 0xFFFFFFFF) * 10000) | 1);
+    poke(item + PERIOD, (period & 0xFFFFFFFF) * 10000);
+    arm(s, item, false);
+}
+pub fn CreateTimerQueueTimer<S: Sys>(s: &S, out: u64, queue: u64, function: u64, context: u64, due: u64, period: u64, flags: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let queue = queue_of(s, queue);
+    let item = new_item(s, OLD_TIMER, function, context, default_pool(s), 0, 0);
+    poke(item + FLAGS, flags & 0xFFFFFFFF);
+    poke(item + QUEUE, queue);
+    poke(item + QUEUE_NEXT, peek(queue));
+    poke(queue, item);
+    set_old_timer(s, item, due, if flags & ONLY_ONCE != 0 { 0 } else { period });
+    s.w64(out, item)?;
+    Ok(1)
+}
+pub fn ChangeTimerQueueTimer<S: Sys>(s: &S, _queue: u64, item: u64, due: u64, period: u64) -> Answer {
+    if item == 0 { return fail(s, 87); }
+    set_old_timer(s, item, due, period);
+    Ok(1)
+}
+pub fn DeleteTimerQueueTimer<S: Sys>(s: &S, _queue: u64, item: u64, event: u64) -> Answer { UnregisterWaitEx(s, item, event) }
+/// DeleteTimerQueueEx: each of its timers as DeleteTimerQueueTimer. Partial: with an event, the event is set once the
+/// callbacks of the first of them that ran have.
+pub fn DeleteTimerQueueEx<S: Sys>(s: &S, queue: u64, event: u64) -> Answer {
+    let queue = queue_of(s, queue);
+    let mut busy = false;
+    while peek(queue) != 0 {
+        let item = peek(queue);
+        poke(queue, peek(item + QUEUE_NEXT));
+        poke(item + QUEUE, 0);
+        if peek(item + RUNNING) != 0 || peek(item + PENDING) != 0 { busy = true; }
+        UnregisterWaitEx(s, item, event)?;
+    }
+    if queue != s.p(TIMER_QUEUE) { give_back(queue); }
+    if event != 0 && event != INVALID && !busy { crate::nt::set_event(s, event, 1, 0)?; }
+    if busy && event == 0 { return fail(s, 997); }
+    Ok(1)
+}
+pub fn DeleteTimerQueue<S: Sys>(s: &S, queue: u64) -> Answer { DeleteTimerQueueEx(s, queue, 0) }

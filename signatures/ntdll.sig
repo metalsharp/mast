@@ -155,3 +155,32 @@ __C_specific_handler        u32(ptr,ptr,ptr,ptr) implemented winnt
 __chkstk                    guest implemented https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog
 
 alias Zw Nt
+
+module timer ntifs
+NtCreateTimer               status(ptr,u32,ptr,u32) implemented -
+NtOpenTimer                 status(ptr,u32,ptr) implemented -
+NtSetTimer                  status(handle,ptr,ptr,ptr,bool,i32,ptr) partial -
+NtCancelTimer               status(handle,ptr) implemented -
+
+module port ntifs
+NtCreateIoCompletion        status(ptr,u32,ptr,u32) partial -
+NtSetIoCompletion           status(handle,u64,u64,status,u64) implemented -
+NtRemoveIoCompletion        status(handle,ptr,ptr,ptr,ptr) implemented -
+NtRemoveIoCompletionEx      status(handle,ptr,u32,ptr,ptr,bool) implemented -
+
+module thread_api ntifs
+NtGetContextThread          status(handle,ptr) implemented -
+NtSetContextThread          status(handle,ptr) implemented -
+NtSignalAndWaitForSingleObject status(handle,handle,bool,ptr) implemented -
+NtQueueApcThread            status(handle,ptr,ptr,ptr,ptr) implemented -
+NtAlertThreadByThreadId     status(u64) implemented -
+NtWaitForAlertByThreadId    status(ptr,ptr) implemented -
+NtCreateThreadEx            status(ptr,u32,ptr,handle,ptr,ptr,u32,u64,u64,u64,ptr) partial -
+NtSuspendThread             status(handle,ptr) implemented -
+NtResumeThread              status(handle,ptr) implemented -
+NtOpenThread                status(ptr,u32,ptr,ptr) partial -
+RtlCreateUserThread         status(handle,ptr,bool,u32,u64,u64,ptr,ptr,ptr,ptr) implemented -
+RtlExitUserThread           void(u32) implemented -
+
+module fiber winternl
+RtlUserFiberStart           void() implemented -

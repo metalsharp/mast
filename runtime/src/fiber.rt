@@ -1,0 +1,168 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Fibers: a thread's guest stack and registers, switched by SwitchToFiber.
+//!
+//! A fiber is a record in the guest's memory, whose first field is its data, as GetFiberData reads it, and whose
+//! address the TEB has at 0x20, as GetCurrentFiber reads it. A switch happens in a call of the API: the registers
+//! that a call keeps, the stack and the fiber-local storage go to the record of the fiber that runs, and those of
+//! the other come back; the stub's `ret` then goes on where the other fiber called, see `tools/signatures.py`. A new
+//! fiber goes on at `ntdll`'s RtlUserFiberStart, which calls its function. When that returns, the thread ends.
+
+use crate::effects::*;
+use crate::k_base::{fail, refuse};
+use crate::own::give_back;
+use crate::state::*;
+use crate::status::*;
+use crate::vm;
+
+// A fiber's record.
+const DATA: u64 = 0x00;
+const STACK_TOP: u64 = 0x08;
+const STACK_LIMIT: u64 = 0x10;
+const STACK_BOTTOM: u64 = 0x18;
+const FLS: u64 = 0x20;
+const GUARANTEE: u64 = 0x28;
+const FIBER_FLAGS: u64 = 0x30;
+const START: u64 = 0x38;
+const SAVED_RIP: u64 = 0x40;
+const SAVED_RSP: u64 = 0x48;
+/// RBX, RBP, RSI, RDI and R12 to R15.
+const SAVED: u64 = 0x50;
+const SAVED_MXCSR: u64 = 0x90;
+const SAVED_X87: u64 = 0x98;
+/// XMM6 to XMM15.
+const SAVED_VECTORS: u64 = 0xA0;
+/// Whether the stack is the fiber's own, which DeleteFiber frees.
+const OWN_STACK: u64 = 0x140;
+const RECORD: u64 = 0x1000;
+
+/// FIBER_FLAG_FLOAT_SWITCH: the fiber has its own MXCSR and x87 control word.
+const FLOAT_SWITCH: u64 = 1;
+const ERROR_ALREADY_FIBER: u64 = 1280;
+const ERROR_ALREADY_THREAD: u64 = 1281;
+
+/// The registers of the CPU's state that a call keeps: RBX, RBP, RSI, RDI, and R12 to R15.
+fn kept(i: u64) -> u64 { match i { 0 => RBX, 1 => RBP, 2 => RSI, 3 => RDI, _ => 0x60 + 8 * (i - 4) } }
+
+fn new_record<S: Sys>(s: &S) -> Result<u64, u64> { Ok(vm::allocate(s, 0, RECORD, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0)?.0) }
+
+/// ConvertThreadToFiberEx: the thread becomes a fiber, with its stack.
+pub fn ConvertThreadToFiberEx<S: Sys>(s: &S, data: u64, flags: u64) -> Answer {
+    if s.t(FIBER) != 0 { return fail(s, ERROR_ALREADY_FIBER); }
+    let f = match new_record(s) { Ok(f) => f, Err(e) => return refuse(s, e) };
+    let teb = s.t(TEB);
+    poke(f + DATA, data);
+    poke(f + FIBER_FLAGS, flags & FLOAT_SWITCH);
+    poke(f + STACK_TOP, peek(teb + 0x08));
+    poke(f + STACK_LIMIT, peek(teb + 0x10));
+    poke(f + STACK_BOTTOM, peek(teb + 0x1478));
+    poke(teb + 0x20, f);
+    s.set_t(FIBER, f);
+    Ok(f)
+}
+pub fn ConvertThreadToFiber<S: Sys>(s: &S, data: u64) -> Answer { ConvertThreadToFiberEx(s, data, 0) }
+pub fn ConvertFiberToThread<S: Sys>(s: &S) -> Answer {
+    let f = s.t(FIBER);
+    if f == 0 { return fail(s, ERROR_ALREADY_THREAD); }
+    poke(s.t(TEB) + 0x20, 0);
+    s.set_t(FIBER, 0);
+    let _ = vm::release(s, f, 0, vm::MEM_RELEASE);
+    Ok(1)
+}
+pub fn IsThreadAFiber<S: Sys>(s: &S) -> Answer { Ok(if s.t(FIBER) != 0 { 1 } else { 0 }) }
+
+/// CreateFiberEx: a fiber with a stack of its own, which first runs `start` with `data`.
+pub fn CreateFiberEx<S: Sys>(s: &S, commit: u64, reserve: u64, flags: u64, start: u64, data: u64) -> Answer {
+    let reserve = if reserve == 0 { s.p(STACK_RESERVE) } else { reserve };
+    let whole = round_up(if reserve < 0x10000 { 0x10000 } else { reserve }, 0x10000);
+    let (low, size) = match vm::allocate(s, 0, whole, vm::MEM_RESERVE, 4, 0) { Ok(r) => r, Err(e) => return refuse(s, e) };
+    let wanted = if commit == 0 { s.p(STACK_COMMIT) } else { commit };
+    let first = round_up(if wanted < 0x4000 { 0x4000 } else { wanted }, 4096);
+    let first = if first > size - 0x3000 { size - 0x3000 } else { first };
+    let high = low + size;
+    let mut made = vm::allocate(s, high - first, first, vm::MEM_COMMIT, 4, 0).is_ok();
+    if made { made = vm::allocate(s, high - first - 4096, 4096, vm::MEM_COMMIT, 0x104, 0).is_ok(); }
+    let f = if made { match new_record(s) { Ok(f) => f, Err(_) => 0 } } else { 0 };
+    if f == 0 { let _ = vm::release(s, low, 0, vm::MEM_RELEASE); return refuse(s, NO_MEMORY); }
+    poke(f + DATA, data);
+    poke(f + FIBER_FLAGS, flags & FLOAT_SWITCH);
+    poke(f + STACK_TOP, high);
+    poke(f + STACK_LIMIT, high - first);
+    poke(f + STACK_BOTTOM, low);
+    poke(f + START, start);
+    poke(f + SAVED_RIP, s.p(FIBER_START));
+    poke(f + SAVED_RSP, high - 0x40);
+    poke(f + SAVED_MXCSR, 0x1F80);
+    poke(f + SAVED_X87, 0x27F);
+    poke(f + OWN_STACK, 1);
+    Ok(f)
+}
+pub fn CreateFiber<S: Sys>(s: &S, size: u64, start: u64, data: u64) -> Answer { CreateFiberEx(s, size, 0, 0, start, data) }
+
+/// SwitchToFiber: the calling fiber's state goes to its record, and the other goes on where it was.
+pub fn SwitchToFiber<S: Sys>(s: &S, to: u64) -> Answer {
+    let from = s.t(FIBER);
+    if from == 0 || to == 0 || to == from { return Ok(0); }
+    s.span(to, RECORD, READ)?;
+    let teb = s.t(TEB);
+    // Where the call returns to, and the stack after the return.
+    let rsp = s.t(RSP);
+    poke(from + SAVED_RIP, s.r64(rsp)?);
+    poke(from + SAVED_RSP, rsp + 8);
+    let mut i = 0u64;
+    while i < 8 { poke(from + SAVED + 8 * i, s.t(kept(i))); i += 1; }
+    poke(from + SAVED_MXCSR, s.t(MXCSR));
+    poke(from + SAVED_X87, s.t(X87_CONTROL));
+    crate::own::copy(from + SAVED_VECTORS, s.thread() + VECTORS + 16 * 6, 160);
+    poke(from + STACK_LIMIT, peek(teb + 0x10));
+    poke(from + GUARANTEE, s.t(STACK_GUARANTEE));
+    poke(from + FLS, s.t(FLS_VALUES));
+    // The other fiber's.
+    let mut i = 0u64;
+    while i < 8 { s.set_t(kept(i), peek(to + SAVED + 8 * i)); i += 1; }
+    if peek(to + FIBER_FLAGS) & FLOAT_SWITCH != 0 {
+        s.set_t(MXCSR, peek(to + SAVED_MXCSR));
+        s.set_t(X87_CONTROL, peek(to + SAVED_X87));
+    }
+    crate::own::copy(s.thread() + VECTORS + 16 * 6, to + SAVED_VECTORS, 160);
+    poke(teb + 0x20, to);
+    poke(teb + 0x08, peek(to + STACK_TOP));
+    poke(teb + 0x10, peek(to + STACK_LIMIT));
+    poke(teb + 0x1478, peek(to + STACK_BOTTOM));
+    s.set_t(STACK_HIGH, peek(to + STACK_TOP));
+    s.set_t(STACK_LOW, peek(to + STACK_BOTTOM));
+    s.set_t(STACK_GUARANTEE, peek(to + GUARANTEE));
+    s.set_t(FLS_VALUES, peek(to + FLS));
+    s.set_t(FIBER, to);
+    // The stub's `ret` takes the other fiber's place to go on from its stack.
+    let top = peek(to + SAVED_RSP) - 8;
+    s.w64(top, peek(to + SAVED_RIP))?;
+    s.set_t(RSP, top);
+    Ok(0)
+}
+
+/// DeleteFiber: its fiber-local storage hears of it, and its stack goes. A fiber that deletes itself ends its thread.
+pub fn DeleteFiber<S: Sys>(s: &S, f: u64) -> Answer {
+    if f == 0 { return Ok(0); }
+    if f == s.t(FIBER) { crate::threads::end(s, 0); }
+    s.span(f, RECORD, READ)?;
+    if peek(f + FLS) != 0 {
+        let mine = s.t(FLS_VALUES);
+        s.set_t(FLS_VALUES, peek(f + FLS));
+        let r = crate::k_base::fls_end(s);
+        give_back(s.t(FLS_VALUES));
+        s.set_t(FLS_VALUES, mine);
+        r?;
+    }
+    if peek(f + OWN_STACK) != 0 { let _ = vm::release(s, peek(f + STACK_BOTTOM), 0, vm::MEM_RELEASE); }
+    let _ = vm::release(s, f, 0, vm::MEM_RELEASE);
+    Ok(0)
+}
+
+/// RtlUserFiberStart, where a new fiber begins: it runs the fiber's function, and its return ends the thread.
+pub fn RtlUserFiberStart<S: Sys>(s: &S) -> Answer {
+    let f = s.t(FIBER);
+    s.call(peek(f + START), &[peek(f + DATA)])?;
+    crate::threads::end(s, 0)
+}

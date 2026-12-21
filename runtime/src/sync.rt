@@ -31,6 +31,12 @@ const SRW_KEY: u64 = 2 << 56;
 const CONDITION_KEY: u64 = 3 << 56;
 const ONCE_KEY: u64 = 4 << 56;
 
+/// What `wait_or_change` gives when its word changed.
+pub const CHANGED: u64 = 0xFFFF;
+/// An APC's record: its function, three arguments, and the next.
+const APC_SIZE: u64 = 40;
+pub const APC_NEXT: u64 = 32;
+
 /// How many objects one wait may have: MAXIMUM_WAIT_OBJECTS.
 pub const MOST_OBJECTS: u64 = 64;
 // A wait block: the next in the object's list, the thread, and the object.
@@ -61,7 +67,8 @@ fn sleep<S: Sys>(s: &S, units: u64) {
 /// Whether a wait for the object would end now.
 fn ready<S: Sys>(s: &S, o: u64) -> bool {
     match peek(o + TYPE) {
-        EVENT | SEMAPHORE | THREAD_OBJECT => peek(o + SIGNAL) != 0,
+        // A port's SIGNAL counts its packets, which the waiter takes itself, see `port`.
+        EVENT | SEMAPHORE | THREAD_OBJECT | TIMER | PORT | PROCESS_OBJECT => peek(o + SIGNAL) != 0,
         MUTANT => peek(o + SIGNAL) == 0 || peek(o + OWNER) == s.t(THREAD_ID),
         FILE => true,
         _ => false,
@@ -70,7 +77,7 @@ fn ready<S: Sys>(s: &S, o: u64) -> bool {
 /// What the end of a wait does to the object. It tells whether a mutant was abandoned.
 fn take<S: Sys>(s: &S, o: u64) -> bool {
     match peek(o + TYPE) {
-        EVENT => { if peek(o + LIMIT) == 0 { poke(o + SIGNAL, 0); } false }
+        EVENT | TIMER => { if peek(o + LIMIT) == 0 { poke(o + SIGNAL, 0); } false }
         SEMAPHORE => { poke(o + SIGNAL, peek(o + SIGNAL) - 1); false }
         MUTANT => {
             poke(o + SIGNAL, peek(o + SIGNAL) + 1);
@@ -86,6 +93,7 @@ fn take<S: Sys>(s: &S, o: u64) -> bool {
 /// What ends the wait now, if anything does: the number of the object, with ABANDONED added for a mutant whose
 /// owner ended.
 fn ended<S: Sys>(s: &S, list: u64, count: u64, all: bool) -> Option<u64> {
+    crate::timer::fire(s);
     let mut i = 0u64;
     let mut n = 0u64;
     while i < count {
@@ -113,7 +121,8 @@ fn enlist<S: Sys>(s: &S, list: u64, count: u64, on: bool) {
     let mut i = 0u64;
     while i < count {
         let (b, o) = (first + BLOCK * i, peek(list + 8 * i));
-        if on {
+        if !listed(o) {
+        } else if on {
             poke(b, peek(o + WAITERS));
             poke(b + 8, s.thread());
             poke(b + 16, o);
@@ -137,15 +146,23 @@ pub fn signal<S: Sys>(s: &S, o: u64) {
 /// of 100 ns. It gives the number of the one that ended it, TIMEOUT, or USER_APC if the wait is `alertable` and an
 /// APC came, which then ran.
 pub fn wait<S: Sys>(s: &S, list: u64, count: u64, all: bool, limit: u64, alertable: bool) -> Answer {
-    let end = deadline(s, limit);
+    let result = wait_in(s, list, count, all, deadline(s, limit), alertable, 0);
+    if result == USER_APC { run_apcs(s)?; }
+    Ok(result)
+}
+/// A wait for any of the objects until `end`, which also ends, with CHANGED, once the word at `word` isn't 0.
+pub fn wait_or_change<S: Sys>(s: &S, list: u64, count: u64, end: u64, word: u64) -> u64 { wait_in(s, list, count, false, end, false, word) }
+
+fn wait_in<S: Sys>(s: &S, list: u64, count: u64, all: bool, end: u64, alertable: bool, word: u64) -> u64 {
     // The objects stay while the thread waits for them, even if their handles close.
     let mut i = 0u64;
     while i < count { let o = peek(list + 8 * i); poke(o + COUNT, peek(o + COUNT) + 1); i += 1; }
     let result = loop {
         if alertable && s.t(APCS) != 0 { break USER_APC; }
         if let Some(r) = ended(s, list, count, all) { break r; }
-        let units = left(s, end);
-        if units == 0 { break TIMEOUT; }
+        if word != 0 && peek(word) != 0 { break CHANGED; }
+        let units = least(left(s, end), crate::timer::soonest(s));
+        if units == 0 { if left(s, end) == 0 { break TIMEOUT; } continue; }
         poke32(s.thread() + WAKE, 0);
         enlist(s, list, count, true);
         s.block(s.thread() + WAKE, units);
@@ -154,20 +171,22 @@ pub fn wait<S: Sys>(s: &S, list: u64, count: u64, all: bool, limit: u64, alertab
     };
     let mut i = 0u64;
     while i < count { release(s, peek(list + 8 * i)); i += 1; }
-    if result == USER_APC { run_apcs(s)?; }
-    Ok(result)
+    result
 }
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 /// Sleeps for so many units, or until an APC comes if `alertable`. It gives SUCCESS or USER_APC.
 pub fn pause<S: Sys>(s: &S, limit: u64, alertable: bool) -> Answer {
     if limit == 0 && !(alertable && s.t(APCS) != 0) { s.give_way(); }
     let end = deadline(s, limit);
     loop {
+        // A timer's APC for this thread comes in its wait.
+        if alertable { crate::timer::fire(s); }
         if alertable && s.t(APCS) != 0 { run_apcs(s)?; return Ok(USER_APC); }
         let units = left(s, end);
         if units == 0 { return Ok(SUCCESS); }
         poke32(s.thread() + WAKE, 0);
-        sleep(s, units);
+        sleep(s, if alertable { least(units, crate::timer::soonest(s)) } else { units });
     }
 }
 
@@ -175,23 +194,29 @@ pub fn pause<S: Sys>(s: &S, limit: u64, alertable: bool) -> Answer {
 pub fn run_apcs<S: Sys>(s: &S) -> Result<(), Fault> {
     while s.t(APCS) != 0 {
         let a = s.t(APCS);
-        s.set_t(APCS, peek(a + 16));
-        let (function, argument) = (peek(a), peek(a + 8));
+        s.set_t(APCS, peek(a + APC_NEXT));
+        let (function, one, two, three) = (peek(a), peek(a + 8), peek(a + 16), peek(a + 24));
         crate::own::give_back(a);
-        s.call(function, &[argument])?;
+        s.call(function, &[one, two, three])?;
     }
     Ok(())
 }
 /// Queues an APC for a thread, and wakes it if it waits.
-pub fn queue_apc<S: Sys>(s: &S, thread: u64, function: u64, argument: u64) {
-    let a = keep(24);
+pub fn queue_apc<S: Sys>(s: &S, thread: u64, function: u64, one: u64, two: u64, three: u64) {
+    let a = keep(APC_SIZE);
     poke(a, function);
-    poke(a + 8, argument);
+    poke(a + 8, one);
+    poke(a + 16, two);
+    poke(a + 24, three);
+    poke(a + APC_NEXT, 0);
     let mut at = thread + APCS;
-    while peek(at) != 0 { at = peek(at) + 16; }
+    while peek(at) != 0 { at = peek(at) + APC_NEXT; }
     poke(at, a);
     rouse(s, thread);
 }
+
+/// A wait for one object, for `wait`.
+pub fn one<S: Sys>(s: &S, o: u64) -> u64 { let list = crate::own::scratch(s, 8); poke(list, o); list }
 
 /// Sleeps until `wake_key` wakes it for `key`, or until `end`. It tells whether that woke it.
 pub fn wait_key<S: Sys>(s: &S, key: u64, end: u64) -> bool {

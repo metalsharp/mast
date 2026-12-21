@@ -1,0 +1,186 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Waitable timers.
+//!
+//! A timer is due at a time in units of `Clock::ticks`, and nothing runs at that time. Each wait sleeps no longer
+//! than until the soonest timer of the process is due, and what looks at timers fires first those that are due, see
+//! `fire`. That is enough: a timer's state can only be seen by a wait or a call of the API, and its APC only runs in
+//! an alertable wait of the thread that set it.
+
+use crate::effects::*;
+use crate::k_base::{made, object_text, opened, refuse};
+use crate::nt;
+use crate::object::{self, COUNT, LIMIT, SIGNAL, TIMER, TYPE};
+use crate::own::Wide;
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+
+// A timer's fields, after those of what threads wait for. LIMIT is 1 for a timer that stays signalled, which NT
+// calls a notification timer, and 0 for one that the end of a wait resets, a synchronization timer.
+/// When it is due, or 0 if it isn't set.
+const DUE: u64 = 96;
+/// How long after each time it is due again, or 0.
+const PERIOD: u64 = 104;
+/// The object of the thread whose APC it queues, which it holds a reference to, the function and its argument.
+const APC_THREAD: u64 = 112;
+const APC_FUNCTION: u64 = 120;
+const APC_ARGUMENT: u64 = 128;
+/// The next timer of the process.
+const NEXT: u64 = 136;
+
+/// A timer, or the one of that name: its handle, and whether it was there already.
+pub fn create<S: Sys>(s: &S, name: Wide, manual: bool) -> Result<(u64, bool), u64> {
+    let (h, old) = nt::create_object(s, TIMER, name, 0, if manual { 1 } else { 0 }, 0)?;
+    if !old {
+        let o = object::any(s, h)?;
+        poke(o + NEXT, s.p(TIMERS));
+        s.set_p(TIMERS, o);
+    }
+    Ok((h, old))
+}
+
+fn drop_apc<S: Sys>(s: &S, o: u64) {
+    if peek(o + APC_THREAD) != 0 { object::release(s, peek(o + APC_THREAD)); }
+    poke(o + APC_THREAD, 0);
+    poke(o + APC_FUNCTION, 0);
+}
+
+/// Sets a timer due in `units`, and again each `period` after if that isn't 0. The timer isn't signalled until then.
+/// With a function, it queues an APC for the calling thread each time it is due.
+pub fn set<S: Sys>(s: &S, o: u64, units: u64, period: u64, function: u64, argument: u64) {
+    drop_apc(s, o);
+    poke(o + SIGNAL, 0);
+    poke(o + DUE, s.ticks().wrapping_add(units) | 1);
+    poke(o + PERIOD, period);
+    if function != 0 {
+        let me = s.t(OWN_OBJECT);
+        poke(me + COUNT, peek(me + COUNT) + 1);
+        poke(o + APC_THREAD, me);
+        poke(o + APC_FUNCTION, function);
+        poke(o + APC_ARGUMENT, argument);
+    }
+    // Threads that wait for it look again, and sleep no longer than until it is due.
+    sync::signal(s, o);
+}
+
+/// Stops a timer; its state stays.
+pub fn cancel<S: Sys>(s: &S, o: u64) {
+    poke(o + DUE, 0);
+    drop_apc(s, o);
+}
+
+/// Fires the timers that are due: each is signalled, queues its APC, and is set again if it has a period.
+pub fn fire<S: Sys>(s: &S) {
+    let mut o = s.p(TIMERS);
+    if o == 0 { return; }
+    let now = s.ticks();
+    while o != 0 {
+        let due = peek(o + DUE);
+        if due != 0 && due <= now {
+            poke(o + SIGNAL, 1);
+            sync::signal(s, o);
+            let thread = peek(o + APC_THREAD);
+            if thread != 0 && crate::threads::records_of(thread) != 0 {
+                // The arguments of the function: its own, and when the timer fired, as a FILETIME.
+                let time = s.now();
+                sync::queue_apc(s, crate::threads::records_of(thread), peek(o + APC_FUNCTION), peek(o + APC_ARGUMENT), time & 0xFFFFFFFF, time >> 32);
+            }
+            let period = peek(o + PERIOD);
+            if period == 0 {
+                cancel(s, o);
+            } else {
+                let next = due + period;
+                poke(o + DUE, if next > now { next } else { now + period } | 1);
+            }
+        }
+        o = peek(o + NEXT);
+    }
+}
+
+/// How long until the soonest timer is due, or FOREVER.
+pub fn soonest<S: Sys>(s: &S) -> u64 {
+    let mut o = s.p(TIMERS);
+    if o == 0 { return sync::FOREVER; }
+    let mut first = sync::FOREVER;
+    while o != 0 {
+        let due = peek(o + DUE);
+        if due != 0 && due < first { first = due; }
+        o = peek(o + NEXT);
+    }
+    sync::left(s, first)
+}
+
+/// The last reference to a timer went.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    drop_apc(s, o);
+    let mut at = s.t(PROCESS) + TIMERS;
+    while peek(at) != 0 && peek(at) != o { at = peek(at) + NEXT; }
+    if peek(at) == o { poke(at, peek(o + NEXT)); }
+}
+
+fn timer_of<S: Sys>(s: &S, h: u64) -> Result<u64, u64> { object::get(s, h, TIMER) }
+
+// What kernelbase exports.
+
+/// CreateWaitableTimerW. Partial: security attributes are taken and not kept.
+pub fn CreateWaitableTimerW<S: Sys>(s: &S, _security: u64, manual: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; made(s, create(s, w, manual & 0xFF != 0)) }
+pub fn CreateWaitableTimerA<S: Sys>(s: &S, _security: u64, manual: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; made(s, create(s, w, manual & 0xFF != 0)) }
+/// CREATE_WAITABLE_TIMER_MANUAL_RESET is 1. A high resolution, 2, is what every timer has here.
+pub fn CreateWaitableTimerExW<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; made(s, create(s, w, flags & 1 != 0)) }
+pub fn CreateWaitableTimerExA<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, true)?; made(s, create(s, w, flags & 1 != 0)) }
+pub fn OpenWaitableTimerW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, TIMER, w) }
+pub fn OpenWaitableTimerA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = crate::k_base::maybe_narrow(s, name)?; opened(s, TIMER, w) }
+
+/// SetWaitableTimer: a negative due time is from now, any other a date. Partial: `resume`, waking a Mac that
+/// sleeps, is taken and not done.
+pub fn SetWaitableTimer<S: Sys>(s: &S, h: u64, due: u64, period: u64, function: u64, argument: u64, _resume: u64) -> Answer {
+    let o = match timer_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if due == 0 { return refuse(s, INVALID_PARAMETER); }
+    if (period & 0xFFFFFFFF) >> 31 != 0 { return refuse(s, INVALID_PARAMETER); }
+    let units = sync::limit_of(s, due)?;
+    set(s, o, units, (period & 0xFFFFFFFF) * 10000, function, argument);
+    Ok(1)
+}
+/// SetWaitableTimerEx: the same, and the delay that the program allows, which isn't needed.
+pub fn SetWaitableTimerEx<S: Sys>(s: &S, h: u64, due: u64, period: u64, function: u64, argument: u64, _wake: u64, _delay: u64) -> Answer {
+    SetWaitableTimer(s, h, due, period, function, argument, 0)
+}
+pub fn CancelWaitableTimer<S: Sys>(s: &S, h: u64) -> Answer {
+    match timer_of(s, h) { Ok(o) => { cancel(s, o); Ok(1) } Err(e) => refuse(s, e) }
+}
+
+// What ntdll exports.
+
+/// NtCreateTimer: NotificationTimer is 0 and SynchronizationTimer 1.
+pub fn NtCreateTimer<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, kind: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (name, _) = nt::object_name(s, attributes)?;
+    if kind & 0xFFFFFFFF > 1 { return Ok(INVALID_PARAMETER_4); }
+    nt::created(s, out, create(s, name, kind & 0xFFFFFFFF == 0))
+}
+pub fn NtOpenTimer<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (name, _) = nt::object_name(s, attributes)?;
+    match object::named(s, name) {
+        Some(o) => if peek(o + TYPE) == TIMER { match nt::open_handle(s, o) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) } } else { Ok(OBJECT_TYPE_MISMATCH) },
+        None => Ok(OBJECT_NAME_NOT_FOUND),
+    }
+}
+/// NtSetTimer: the state before goes to `before` if it isn't null. Its APC gets the context and the time.
+pub fn NtSetTimer<S: Sys>(s: &S, h: u64, due: u64, function: u64, context: u64, _resume: u64, period: u64, before: u64) -> Answer {
+    let o = match timer_of(s, h) { Ok(o) => o, Err(e) => return Ok(e) };
+    if due == 0 { return Ok(INVALID_PARAMETER); }
+    let state = peek(o + SIGNAL);
+    let units = sync::limit_of(s, due)?;
+    set(s, o, units, (period & 0x7FFFFFFF) * 10000, function, context);
+    if before != 0 { s.w8(before, if state != 0 { 1 } else { 0 })?; }
+    Ok(SUCCESS)
+}
+pub fn NtCancelTimer<S: Sys>(s: &S, h: u64, state: u64) -> Answer {
+    let o = match timer_of(s, h) { Ok(o) => o, Err(e) => return Ok(e) };
+    cancel(s, o);
+    if state != 0 { s.w8(state, if peek(o + SIGNAL) != 0 { 1 } else { 0 })?; }
+    Ok(SUCCESS)
+}

@@ -490,12 +490,325 @@ static int many_threads(void) {
     return 1;
 }
 
+// Waitable timers: one that a wait resets, one that stays set and comes again, and one with an APC.
+static volatile LONG timer_apcs;
+static void CALLBACK timer_apc(void *arg, DWORD low, DWORD high) { InterlockedIncrement((LONG *)arg); }
+static HANDLE shared_timer;
+static DWORD WINAPI waits_for_timer(void *arg) { return WaitForSingleObject(shared_timer, 5000) == WAIT_OBJECT_0 ? 0 : 1; }
+static int waitable_timers(void) {
+    HANDLE t = CreateWaitableTimerW(NULL, FALSE, NULL);
+    CHECK(t != NULL, "no timer");
+    LARGE_INTEGER due = { .QuadPart = -300000 };
+    DWORD before = GetTickCount();
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE), "SetWaitableTimer failed");
+    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "signalled before it was due");
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0, "never signalled");
+    DWORD took = GetTickCount() - before;
+    CHECK(took >= 20 && took < 1500, "due after %lu ms, not 30", took);
+    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "the wait didn't reset it");
+    CloseHandle(t);
+    // One that stays set, with a period.
+    t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_MANUAL_RESET, TIMER_ALL_ACCESS);
+    due.QuadPart = -100000;
+    SetWaitableTimer(t, &due, 10, NULL, NULL, FALSE);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "a manual timer reset");
+    CHECK(CancelWaitableTimer(t) && WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "cancelling changed its state");
+    CloseHandle(t);
+    // Its APC runs in the thread that set it, in an alertable wait.
+    t = CreateWaitableTimerW(NULL, FALSE, NULL);
+    timer_apcs = 0;
+    due.QuadPart = -200000;
+    SetWaitableTimer(t, &due, 0, timer_apc, (void *)&timer_apcs, FALSE);
+    CHECK(SleepEx(3000, TRUE) == WAIT_IO_COMPLETION && timer_apcs == 1, "the timer's APC didn't run: %ld", timer_apcs);
+    // Another thread that waits for it.
+    shared_timer = t;
+    HANDLE w = start(waits_for_timer, NULL);
+    Sleep(10);
+    due.QuadPart = -200000;
+    SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE);
+    DWORD code = 9;
+    WaitForSingleObject(w, 5000);
+    GetExitCodeThread(w, &code);
+    CHECK(code == 0, "the other thread didn't see the timer");
+    CloseHandle(w); CloseHandle(t);
+    return 1;
+}
+
+// Completion ports: packets between threads, a timeout, several at once, and a file's operations.
+static HANDLE port;
+static volatile LONG64 port_sum;
+static DWORD WINAPI port_worker(void *arg) {
+    for (;;) {
+        DWORD bytes; ULONG_PTR key; OVERLAPPED *ov;
+        if (!GetQueuedCompletionStatus(port, &bytes, &key, &ov, 10000)) return 1;
+        if (key == 0) return 0;
+        InterlockedAdd64(&port_sum, bytes);
+    }
+}
+static int completion_ports(void) {
+    port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    CHECK(port != NULL, "no port");
+    port_sum = 0;
+    HANDLE h[4];
+    for (int i = 0; i < 4; i++) h[i] = start(port_worker, NULL);
+    for (int i = 1; i <= 20000; i++) PostQueuedCompletionStatus(port, i, 1, NULL);
+    for (int i = 0; i < 4; i++) PostQueuedCompletionStatus(port, 0, 0, NULL);
+    join(h, 4);
+    CHECK(port_sum == 20000LL * 20001 / 2, "sum %lld", port_sum);
+    DWORD bytes; ULONG_PTR key; OVERLAPPED *ov = (OVERLAPPED *)1;
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &ov, 10) && ov == NULL && GetLastError() == WAIT_TIMEOUT, "an empty port gave something");
+    for (int i = 0; i < 5; i++) PostQueuedCompletionStatus(port, 100 + i, 9, (OVERLAPPED *)(INT_PTR)(i + 1));
+    OVERLAPPED_ENTRY e[8];
+    ULONG got = 0;
+    CHECK(GetQueuedCompletionStatusEx(port, e, 8, &got, 0, FALSE) && got == 5, "took %lu packets", got);
+    CHECK(e[0].lpCompletionKey == 9 && e[4].dwNumberOfBytesTransferred == 104 && e[2].lpOverlapped == (OVERLAPPED *)3, "the packets aren't in order");
+    // A file's operation posts its packet.
+    char path[MAX_PATH];
+    GetTempPathA(MAX_PATH, path);
+    strcat(path, "mast-port.txt");
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE, "no file");
+    CHECK(CreateIoCompletionPort(f, port, 7, 0) == port, "the file didn't join the port");
+    OVERLAPPED o = { 0 };
+    BOOL done = WriteFile(f, "hello, port", 11, NULL, &o);
+    CHECK(done || GetLastError() == ERROR_IO_PENDING, "the write failed");
+    CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &ov, 1000) && key == 7 && bytes == 11 && ov == &o, "no packet for the write: key %llu, %lu bytes", (unsigned long long)key, bytes);
+    CloseHandle(f);
+    CloseHandle(port);
+    return 1;
+}
+
+// The thread pools of Vista.
+static volatile LONG pool_count, pool_inside, pool_most_inside;
+static void CALLBACK counts_work(PTP_CALLBACK_INSTANCE n, void *c, PTP_WORK w) {
+    LONG in = InterlockedIncrement(&pool_inside);
+    LONG m;
+    while (in > (m = pool_most_inside) && InterlockedCompareExchange(&pool_most_inside, in, m) != m) {}
+    InterlockedIncrement(&pool_count);
+    InterlockedDecrement(&pool_inside);
+}
+static void CALLBACK counts_simple(PTP_CALLBACK_INSTANCE n, void *c) { InterlockedIncrement(&pool_count); }
+static void CALLBACK counts_timer(PTP_CALLBACK_INSTANCE n, void *c, PTP_TIMER t) { InterlockedIncrement(&pool_count); }
+static volatile LONG wait_result;
+static void CALLBACK saw_wait(PTP_CALLBACK_INSTANCE n, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { wait_result = r; SetEventWhenCallbackReturns(n, (HANDLE)c); }
+static int until(volatile LONG *v, LONG at_least) { for (int i = 0; i < 500 && *v < at_least; i++) Sleep(10); return *v >= at_least; }
+static int vista_pool(void) {
+    pool_count = 0;
+    PTP_WORK work = CreateThreadpoolWork(counts_work, NULL, NULL);
+    CHECK(work != NULL, "no work");
+    for (int i = 0; i < 1000; i++) SubmitThreadpoolWork(work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CHECK(pool_count == 1000, "%ld callbacks of 1000", pool_count);
+    CloseThreadpoolWork(work);
+    pool_count = 0;
+    for (int i = 0; i < 100; i++) CHECK(TrySubmitThreadpoolCallback(counts_simple, NULL, NULL), "TrySubmitThreadpoolCallback failed");
+    CHECK(until(&pool_count, 100), "%ld simple callbacks of 100", pool_count);
+    // A timer with a period.
+    pool_count = 0;
+    PTP_TIMER timer = CreateThreadpoolTimer(counts_timer, NULL, NULL);
+    FILETIME due; ULARGE_INTEGER u = { .QuadPart = (ULONGLONG)-200000 };
+    due.dwLowDateTime = u.LowPart; due.dwHighDateTime = u.HighPart;
+    SetThreadpoolTimer(timer, &due, 10, 0);
+    CHECK(IsThreadpoolTimerSet(timer), "the timer isn't set");
+    CHECK(until(&pool_count, 5), "the timer fired %ld times", pool_count);
+    SetThreadpoolTimer(timer, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    LONG then = pool_count;
+    Sleep(50);
+    CHECK(pool_count == then && !IsThreadpoolTimerSet(timer), "the timer went on after it stopped");
+    CloseThreadpoolTimer(timer);
+    // A wait, ended by its object and then by its timeout.
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL), ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    PTP_WAIT wait = CreateThreadpoolWait(saw_wait, done, NULL);
+    wait_result = 99;
+    SetThreadpoolWait(wait, ev, NULL);
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(done, 3000) == WAIT_OBJECT_0 && wait_result == WAIT_OBJECT_0, "the wait's callback: %ld", wait_result);
+    u.QuadPart = (ULONGLONG)-200000;
+    due.dwLowDateTime = u.LowPart; due.dwHighDateTime = u.HighPart;
+    SetThreadpoolWait(wait, ev, &due);
+    CHECK(WaitForSingleObject(done, 3000) == WAIT_OBJECT_0 && wait_result == WAIT_TIMEOUT, "the wait's timeout: %ld", wait_result);
+    WaitForThreadpoolWaitCallbacks(wait, FALSE);
+    CloseThreadpoolWait(wait);
+    CloseHandle(done); CloseHandle(ev);
+    // A pool of one thread, with a cleanup group.
+    PTP_POOL pool = CreateThreadpool(NULL);
+    SetThreadpoolThreadMaximum(pool, 1);
+    CHECK(SetThreadpoolThreadMinimum(pool, 1), "SetThreadpoolThreadMinimum failed");
+    PTP_CLEANUP_GROUP group = CreateThreadpoolCleanupGroup();
+    TP_CALLBACK_ENVIRON environment;
+    InitializeThreadpoolEnvironment(&environment);
+    SetThreadpoolCallbackPool(&environment, pool);
+    SetThreadpoolCallbackCleanupGroup(&environment, group, NULL);
+    pool_count = 0; pool_most_inside = 0;
+    for (int i = 0; i < 3; i++) {
+        PTP_WORK w = CreateThreadpoolWork(counts_work, NULL, &environment);
+        for (int j = 0; j < 50; j++) SubmitThreadpoolWork(w);
+    }
+    CloseThreadpoolCleanupGroupMembers(group, FALSE, NULL);
+    CHECK(pool_count == 150, "%ld callbacks of the group's 150", pool_count);
+    CHECK(pool_most_inside == 1, "%ld callbacks at once in a pool of one", pool_most_inside);
+    CloseThreadpoolCleanupGroup(group);
+    DestroyThreadpoolEnvironment(&environment);
+    CloseThreadpool(pool);
+    return 1;
+}
+
+// QueueUserWorkItem, RegisterWaitForSingleObject and timer queues.
+static volatile LONG old_count, old_timeouts;
+static DWORD WINAPI old_work(void *c) { InterlockedIncrement(&old_count); return 0; }
+static void CALLBACK old_wait(void *c, BOOLEAN timed_out) { if (timed_out) InterlockedIncrement(&old_timeouts); else InterlockedIncrement(&old_count); }
+static int legacy_pool(void) {
+    old_count = 0;
+    for (int i = 0; i < 100; i++) CHECK(QueueUserWorkItem(old_work, NULL, WT_EXECUTEDEFAULT), "QueueUserWorkItem failed");
+    CHECK(until(&old_count, 100), "%ld work items of 100", old_count);
+    // A wait that comes again for each signal.
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), registered;
+    old_count = 0; old_timeouts = 0;
+    CHECK(RegisterWaitForSingleObject(&registered, ev, old_wait, NULL, INFINITE, WT_EXECUTEDEFAULT), "RegisterWaitForSingleObject failed");
+    for (int i = 1; i <= 5; i++) { SetEvent(ev); CHECK(until(&old_count, i), "signal %d had no callback", i); }
+    CHECK(UnregisterWaitEx(registered, INVALID_HANDLE_VALUE), "UnregisterWaitEx failed");
+    SetEvent(ev);
+    Sleep(30);
+    CHECK(old_count == 5, "a callback after the wait was unregistered");
+    // One that times out, once.
+    ResetEvent(ev);
+    CHECK(RegisterWaitForSingleObject(&registered, ev, old_wait, NULL, 20, WT_EXECUTEONLYONCE), "RegisterWaitForSingleObject failed");
+    CHECK(until(&old_timeouts, 1), "no timeout");
+    Sleep(60);
+    CHECK(old_timeouts == 1, "it timed out %ld times, not once", old_timeouts);
+    UnregisterWaitEx(registered, INVALID_HANDLE_VALUE);
+    CloseHandle(ev);
+    // A timer queue.
+    HANDLE queue = CreateTimerQueue(), timer;
+    old_timeouts = 0;
+    CHECK(CreateTimerQueueTimer(&timer, queue, old_wait, NULL, 10, 10, WT_EXECUTEDEFAULT), "CreateTimerQueueTimer failed");
+    CHECK(until(&old_timeouts, 3), "the queue's timer fired %ld times", old_timeouts);
+    CHECK(DeleteTimerQueueEx(queue, INVALID_HANDLE_VALUE), "DeleteTimerQueueEx failed");
+    LONG then = old_timeouts;
+    Sleep(40);
+    CHECK(old_timeouts == then, "the timer fired after its queue went");
+    return 1;
+}
+
+// Fibers: switches back and forth keep each one's registers, stack and fiber-local storage.
+static void *main_fiber, *fibers[2];
+static DWORD fls_slot;
+static volatile long trail[4000];
+static volatile int trail_at;
+static void WINAPI fiber_body(void *data) {
+    int me = (int)(INT_PTR)data;
+    double sum = 0.5 * me;
+    FlsSetValue(fls_slot, (void *)(INT_PTR)(100 + me));
+    for (int i = 0; i < 1000; i++) {
+        trail[trail_at++] = me;
+        sum += 1.0;
+        if (FlsGetValue(fls_slot) != (void *)(INT_PTR)(100 + me)) trail[trail_at++] = -1;
+        SwitchToFiber(main_fiber);
+    }
+    trail[trail_at++] = sum == 0.5 * me + 1000.0 ? 10 + me : -2;
+    SwitchToFiber(main_fiber);
+}
+static int fiber_switches(void) {
+    int x = 5;
+    main_fiber = ConvertThreadToFiber(&x);
+    CHECK(main_fiber != NULL && IsThreadAFiber(), "the thread didn't become a fiber");
+    CHECK(GetCurrentFiber() == main_fiber && GetFiberData() == &x, "GetCurrentFiber or GetFiberData is wrong");
+    fls_slot = FlsAlloc(NULL);
+    FlsSetValue(fls_slot, (void *)42);
+    fibers[0] = CreateFiber(0, fiber_body, (void *)1);
+    fibers[1] = CreateFiber(0, fiber_body, (void *)2);
+    CHECK(fibers[0] && fibers[1], "no fibers");
+    trail_at = 0;
+    double mine = 3.0;
+    for (int i = 0; i < 1001; i++) {
+        SwitchToFiber(fibers[0]);
+        SwitchToFiber(fibers[1]);
+        mine += 2.0;
+    }
+    CHECK(trail_at == 2002, "%d steps of 2002", trail_at);
+    for (int i = 0; i < 2000; i++) CHECK(trail[i] == 1 + (i & 1), "step %d was fiber %ld", i, trail[i]);
+    CHECK(trail[2000] == 11 && trail[2001] == 12, "a fiber lost its registers: %ld %ld", trail[2000], trail[2001]);
+    CHECK(mine == 3.0 + 2002.0, "the main fiber lost its registers");
+    CHECK(FlsGetValue(fls_slot) == (void *)42, "the main fiber's storage changed");
+    DeleteFiber(fibers[0]);
+    DeleteFiber(fibers[1]);
+    CHECK(ConvertFiberToThread() && !IsThreadAFiber(), "ConvertFiberToThread failed");
+    FlsFree(fls_slot);
+    return 1;
+}
+
+// GetThreadContext and SetThreadContext on a suspended thread.
+static volatile LONG landed;
+static void landing(void) { landed = 1; ExitThread(55); }
+static int contexts(void) {
+    spins = 0; stop_spinning = 0; landed = 0;
+    HANDLE h = start(spinner, NULL);
+    Sleep(20);
+    SuspendThread(h);
+    CONTEXT c = { .ContextFlags = CONTEXT_FULL };
+    CHECK(GetThreadContext(h, &c), "GetThreadContext failed: %lu", GetLastError());
+    CHECK(c.Rip != 0 && c.Rsp != 0 && c.ContextFlags == CONTEXT_FULL, "rip %llx rsp %llx", c.Rip, c.Rsp);
+    LONG64 at = spins;
+    Sleep(20);
+    CHECK(spins == at, "the thread ran while suspended");
+    c.Rip = (DWORD64)landing;
+    c.Rsp = (c.Rsp & ~15ULL) - 0x108;
+    CHECK(SetThreadContext(h, &c), "SetThreadContext failed");
+    ResumeThread(h);
+    CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0, "the thread didn't end");
+    DWORD code = 0;
+    GetExitCodeThread(h, &code);
+    CHECK(landed && code == 55, "the thread went on elsewhere: code %lu", code);
+    CloseHandle(h);
+    // The calling thread's own registers.
+    CONTEXT mine = { .ContextFlags = CONTEXT_CONTROL };
+    CHECK(GetThreadContext(GetCurrentThread(), &mine) && mine.Rsp > (DWORD64)&mine - 0x10000 && mine.Rsp < (DWORD64)&mine + 0x10000, "own context's stack is elsewhere");
+    return 1;
+}
+
+// Priorities, names, times, stack limits, and SignalObjectAndWait.
+static HANDLE ping2, pong2;
+static DWORD WINAPI signals_back(void *arg) {
+    for (int i = 0; i < 1000; i++) if (WaitForSingleObject(ping2, 5000) != WAIT_OBJECT_0 || !SetEvent(pong2)) return 1;
+    return 0;
+}
+static int thread_details(void) {
+    CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_ABOVE_NORMAL, "priority");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    CHECK(SUCCEEDED(SetThreadDescription(GetCurrentThread(), L"stress main")), "SetThreadDescription failed");
+    WCHAR *name = NULL;
+    CHECK(SUCCEEDED(GetThreadDescription(GetCurrentThread(), &name)) && name && wcscmp(name, L"stress main") == 0, "the description came back otherwise");
+    LocalFree(name);
+    FILETIME made, ended, kernel, user;
+    CHECK(GetThreadTimes(GetCurrentThread(), &made, &ended, &kernel, &user) && (made.dwHighDateTime | made.dwLowDateTime) != 0, "GetThreadTimes");
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    CHECK(low < (ULONG_PTR)&low && (ULONG_PTR)&low < high, "the stack limits %llx-%llx miss %p", (unsigned long long)low, (unsigned long long)high, (void *)&low);
+    ULONG guarantee = 0x10000;
+    CHECK(SetThreadStackGuarantee(&guarantee), "SetThreadStackGuarantee failed");
+    ping2 = CreateEventW(NULL, FALSE, FALSE, NULL);
+    pong2 = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE h = start(signals_back, NULL);
+    for (int i = 0; i < 1000; i++) CHECK(SignalObjectAndWait(ping2, pong2, 5000, FALSE) == WAIT_OBJECT_0, "SignalObjectAndWait at %d", i);
+    DWORD code = 9;
+    WaitForSingleObject(h, 5000);
+    GetExitCodeThread(h, &code);
+    CHECK(code == 0, "the other side failed");
+    CHECK(GetThreadTimes(h, &made, &ended, &kernel, &user) && (ended.dwHighDateTime | ended.dwLowDateTime) != 0, "an ended thread has no end time");
+    CloseHandle(h); CloseHandle(ping2); CloseHandle(pong2);
+    return 1;
+}
+
 static const struct { const char *name; int (*run)(void); } checks[] = {
     { "atomics", atomics }, { "compare_swap", compare_swap }, { "critical_sections", critical_sections },
     { "srw_locks", srw_locks }, { "condition_variables", condition_variables }, { "events", events },
     { "semaphores", semaphores }, { "mutexes", mutexes }, { "storage", storage }, { "addresses", addresses },
     { "init_once", init_once }, { "ordering", ordering }, { "suspension", suspension }, { "apc_delivery", apc_delivery },
     { "crt_threads", crt_threads }, { "code_under_threads", code_under_threads }, { "many_threads", many_threads },
+    { "waitable_timers", waitable_timers }, { "completion_ports", completion_ports }, { "vista_pool", vista_pool },
+    { "legacy_pool", legacy_pool }, { "fiber_switches", fiber_switches }, { "contexts", contexts },
+    { "thread_details", thread_details },
 };
 
 int main(int argc, char **argv) {

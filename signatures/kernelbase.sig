@@ -73,8 +73,6 @@ TerminateThread bool(handle,u32) implemented
 OpenThread handle(u32,bool,u32) partial
 CreateProcessW bool(wstr,wstr,ptr,ptr,bool,u32,ptr,wstr,ptr,ptr) stub 0 120
 CreateProcessA bool(str,str,ptr,ptr,bool,u32,ptr,str,ptr,ptr) stub 0 120
-GetThreadContext bool(handle,ptr) stub 0 120
-SetThreadContext bool(handle,ptr) stub 0 120
 QueueUserAPC u32(ptr,handle,u64) implemented
 
 module k_base processenv
@@ -270,6 +268,7 @@ CompareObjectHandles bool(handle,handle) implemented
 
 module k_files ioapiset
 GetOverlappedResult bool(handle,ptr,ptr,bool) partial
+GetOverlappedResultEx bool(handle,ptr,ptr,u32,bool) partial
 CancelIo bool(handle) implemented
 CancelIoEx bool(handle,ptr) implemented
 
@@ -549,3 +548,98 @@ CreateSymbolicLinkW u8(wstr,wstr,u32) stub 0 1314
 ReadDirectoryChangesW bool(handle,ptr,u32,bool,u32,ptr,ptr,ptr) stub 0 1
 module k_files fileapi
 GetVolumePathNameW bool(wstr,ptr,u32) stub 0 1
+
+module thread_api processthreadsapi
+GetThreadContext bool(handle,ptr) implemented
+SetThreadContext bool(handle,ptr) implemented
+SetThreadDescription i32(handle,wstr) implemented
+GetThreadDescription i32(handle,ptr) implemented
+GetThreadTimes bool(handle,ptr,ptr,ptr,ptr) implemented
+GetCurrentThreadStackLimits void(ptr,ptr) implemented
+SetThreadStackGuarantee bool(ptr) implemented
+SetThreadIdealProcessor u32(handle,u32) implemented
+SetThreadPriorityBoost bool(handle,bool) implemented
+GetThreadPriorityBoost bool(handle,ptr) implemented
+GetThreadIOPendingFlag bool(handle,ptr) implemented
+GetProcessIdOfThread u32(handle) implemented
+
+module thread_api synchapi
+SignalObjectAndWait u32(handle,handle,u32,bool) implemented
+
+module timer synchapi
+CreateWaitableTimerW handle(ptr,bool,wstr) partial
+CreateWaitableTimerA handle(ptr,bool,str) partial
+CreateWaitableTimerExW handle(ptr,wstr,u32,u32) partial
+CreateWaitableTimerExA handle(ptr,str,u32,u32) partial
+OpenWaitableTimerW handle(u32,bool,wstr) implemented
+OpenWaitableTimerA handle(u32,bool,str) implemented
+SetWaitableTimer bool(handle,ptr,i32,ptr,ptr,bool) partial
+SetWaitableTimerEx bool(handle,ptr,i32,ptr,ptr,ptr,u32) implemented
+CancelWaitableTimer bool(handle) implemented
+
+module port ioapiset
+CreateIoCompletionPort handle(handle,handle,u64,u32) partial
+GetQueuedCompletionStatus bool(handle,ptr,ptr,ptr,u32) implemented
+GetQueuedCompletionStatusEx bool(handle,ptr,u32,ptr,u32,bool) implemented
+PostQueuedCompletionStatus bool(handle,u32,u64,ptr) implemented
+
+module port winbase
+SetFileCompletionNotificationModes bool(handle,u8) implemented
+
+module pool threadpoolapiset
+CreateThreadpool ptr(ptr) implemented
+CloseThreadpool void(ptr) implemented
+SetThreadpoolThreadMaximum void(ptr,u32) implemented
+SetThreadpoolThreadMinimum bool(ptr,u32) implemented
+CreateThreadpoolWork ptr(ptr,ptr,ptr) implemented
+SubmitThreadpoolWork void(ptr) implemented
+WaitForThreadpoolWorkCallbacks void(ptr,bool) implemented
+CloseThreadpoolWork void(ptr) implemented
+TrySubmitThreadpoolCallback bool(ptr,ptr,ptr) implemented
+CreateThreadpoolTimer ptr(ptr,ptr,ptr) implemented
+SetThreadpoolTimer void(ptr,ptr,u32,u32) partial
+SetThreadpoolTimerEx bool(ptr,ptr,u32,u32) partial
+IsThreadpoolTimerSet bool(ptr) implemented
+WaitForThreadpoolTimerCallbacks void(ptr,bool) implemented
+CloseThreadpoolTimer void(ptr) implemented
+CreateThreadpoolWait ptr(ptr,ptr,ptr) implemented
+SetThreadpoolWait void(ptr,handle,ptr) implemented
+SetThreadpoolWaitEx bool(ptr,handle,ptr,ptr) implemented
+WaitForThreadpoolWaitCallbacks void(ptr,bool) implemented
+CloseThreadpoolWait void(ptr) implemented
+CreateThreadpoolCleanupGroup ptr() implemented
+CloseThreadpoolCleanupGroupMembers void(ptr,bool,ptr) implemented
+CloseThreadpoolCleanupGroup void(ptr) implemented
+SetEventWhenCallbackReturns void(ptr,handle) implemented
+ReleaseSemaphoreWhenCallbackReturns void(ptr,handle,u32) implemented
+ReleaseMutexWhenCallbackReturns void(ptr,handle) implemented
+LeaveCriticalSectionWhenCallbackReturns void(ptr,ptr) implemented
+FreeLibraryWhenCallbackReturns void(ptr,ptr) implemented
+CallbackMayRunLong bool(ptr) implemented
+DisassociateCurrentThreadFromCallback void(ptr) implemented
+
+module pool threadpoollegacyapiset
+QueueUserWorkItem bool(ptr,ptr,u32) implemented
+CreateTimerQueue handle() implemented
+CreateTimerQueueTimer bool(ptr,handle,ptr,ptr,u32,u32,u32) implemented
+ChangeTimerQueueTimer bool(handle,handle,u32,u32) implemented
+DeleteTimerQueueTimer bool(handle,handle,handle) implemented
+DeleteTimerQueueEx bool(handle,handle) partial
+
+module pool winbase
+RegisterWaitForSingleObject bool(ptr,handle,ptr,ptr,u32,u32) implemented
+UnregisterWait bool(ptr) implemented
+UnregisterWaitEx bool(ptr,handle) implemented
+DeleteTimerQueue bool(handle) implemented
+
+module fiber winbase
+ConvertThreadToFiber ptr(ptr) implemented
+ConvertThreadToFiberEx ptr(ptr,u32) implemented
+ConvertFiberToThread bool() implemented
+CreateFiber ptr(u64,ptr,ptr) implemented
+CreateFiberEx ptr(u64,u64,u32,ptr,ptr) implemented
+SwitchToFiber void(ptr) implemented
+DeleteFiber void(ptr) implemented
+
+module fiber fibersapi
+IsThreadAFiber bool() implemented
