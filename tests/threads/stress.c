@@ -395,7 +395,13 @@ static int suspension(void) {
 static volatile DWORD apc_thread;
 static volatile LONG apcs;
 static void CALLBACK apc(ULONG_PTR p) { apc_thread = GetCurrentThreadId(); InterlockedAdd(&apcs, (LONG)p); }
-static DWORD WINAPI alertable(void *arg) { DWORD r = SleepEx(10000, TRUE); return r == WAIT_IO_COMPLETION ? 0 : 1; }
+// It waits until both APCs have run: the first may wake it before the second is queued, and a thread that has ended
+// can't be given an APC.
+static DWORD WINAPI alertable(void *arg) {
+    DWORD r = WAIT_IO_COMPLETION;
+    while (apcs < 11 && r == WAIT_IO_COMPLETION) r = SleepEx(10000, TRUE);
+    return r == WAIT_IO_COMPLETION ? 0 : 1;
+}
 static int apc_delivery(void) {
     apcs = 0;
     DWORD id;
