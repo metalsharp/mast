@@ -21,8 +21,34 @@ uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
 static uint64_t pages[0x8000];
 static uint8_t part[0x100000];
 
+// A number for a lane of 64 bits: random bits, or a double or two floats that arithmetic meets, among them the
+// edges of what the translator's templates take, NaNs, infinities and denormals.
+static uint64_t lane(void) {
+    static const uint64_t special[] = {0, 0x8000000000000000ull, 0x3FF0000000000000ull, 0xBFF0000000000000ull,
+        0x7FF0000000000000ull, 0xFFF0000000000000ull, 0x7FF8000000000000ull, 0xFFF8000000000000ull,
+        0x7FF4000000000001ull, 0x0000000000000001ull, 0x000FFFFFFFFFFFFFull, 0x0010000000000000ull,
+        0x20B0000000000000ull, 0x20AFFFFFFFFFFFFFull, 0x5EF0000000000000ull, 0x5EEFFFFFFFFFFFFFull,
+        0x41DFFFFFFFC00000ull, 0x41E0000000000000ull, 0xC1E0000000000000ull, 0x43E0000000000000ull,
+        0x3F80000000000000ull | 0x3F800000ull, 0x7F8000007FC00000ull, 0x0000000100400000ull, 0x4F0000004E800000ull};
+    int k = rand() % 10;
+    if (k < 3) return ((uint64_t)rand() << 40) ^ ((uint64_t)rand() << 20) ^ (uint64_t)rand();
+    if (k < 5) return special[rand() % (sizeof special / sizeof special[0])];
+    if (k < 8) {
+        double d = (double)(rand() % 2000 - 1000) / (double)(rand() % 64 + 1);
+        if (rand() % 4 == 0) d *= 1e30;
+        if (rand() % 4 == 0) d /= 1e30;
+        uint64_t u;
+        memcpy(&u, &d, 8);
+        return u;
+    }
+    float f[2] = {(float)(rand() % 2000 - 1000) / (float)(rand() % 64 + 1), (float)(rand() % 200) * 0.37f};
+    uint64_t u;
+    memcpy(&u, f, 8);
+    return u;
+}
+
 static void prepare(uint64_t *state, const uint8_t *code, size_t size, const uint64_t *regs, uint64_t flags,
-                    const uint8_t *data, const uint8_t *vectors) {
+                    const uint8_t *data, const uint8_t *vectors, uint64_t mxcsr) {
     memset((void *)CODE, 0xCC, 0x1000);
     memcpy((void *)CODE, code, size);
     memcpy((void *)DATA, data, 0x1000);
@@ -30,7 +56,7 @@ static void prepare(uint64_t *state, const uint8_t *code, size_t size, const uin
     memcpy(state, regs, 16 * 8);
     state[CPU_RIP / 8] = CODE;
     state[CPU_FLAGS / 8] = flags;
-    state[CPU_MXCSR / 8] = 0x1F80;
+    state[CPU_MXCSR / 8] = mxcsr;
     state[CPU_X87_CONTROL / 8] = 0x37F;
     memcpy((uint8_t *)state + VECTORS, vectors, 0x100);
     state[CPU_PAGES / 8] = (uint64_t)pages;
@@ -73,12 +99,28 @@ int main(void) {
             while (site_count < 64) { sites[site_count++] = strtoull(at, &at, 16); if (*at != ',') break; at++; }
         }
         for (int i = 0; i < 0x1000; i++) data[i] = (uint8_t)rand();
-        for (int i = 0; i < 0x100; i++) vectors[i] = (uint8_t)rand();
+        for (int i = 0; i < 0x100; i += 8) { uint64_t v = lane(); memcpy(data + i, &v, 8); }
+        for (int i = 0; i < 0x100; i += 8) { uint64_t v = lane(); memcpy(vectors + i, &v, 8); }
+        // Mostly as Windows starts a thread, some with flags raised already, and some that the templates refuse.
+        static const uint64_t controls[] = {0x1F80, 0x1F80, 0x1F80, 0x1FA0, 0x1FBF, 0x9F80, 0x1FC0, 0x3F80, 0x7F80, 0x1F00, 0x1D80};
+        uint64_t mxcsr = controls[rand() % (sizeof controls / sizeof controls[0])];
         n++;
-        prepare(one, code, size, regs, flags, data, vectors);
+        // ONLY=N runs line N alone, with what it would have had among the others.
+        if (getenv("ONLY") && n != atol(getenv("ONLY"))) continue;
+        prepare(one, code, size, regs, flags, data, vectors, mxcsr);
+        if (getenv("TRACE")) {
+            // Where the interpreter is after each of the first instructions.
+            for (int k = 1; k < 80; k++) {
+                prepare(one, code, size, regs, flags, data, vectors, mxcsr);
+                uint64_t s = x86_run(one, k);
+                printf("  %d: rip +%llx stop %llu rcx %llx\n", k, one[CPU_RIP / 8] - CODE, s, one[1]);
+                if (s != 2) break;
+            }
+            prepare(one, code, size, regs, flags, data, vectors, mxcsr);
+        }
         uint64_t stop1 = x86_run(one, 100000);
         memcpy(after, (void *)DATA, 0x1000);
-        prepare(two, code, size, regs, flags, data, vectors);
+        prepare(two, code, size, regs, flags, data, vectors, mxcsr);
         // The code is new, so what was translated of the last line goes.
         x86_forget(two, CODE, 0x1000);
         if (ahead) {
@@ -104,6 +146,7 @@ int main(void) {
         bad |= one[CPU_RIP / 8] != two[CPU_RIP / 8];
         bad |= memcmp((uint8_t *)one + VECTORS, (uint8_t *)two + VECTORS, 0x100) != 0;
         bad |= (one[CPU_FLAGS / 8] & 0xFFF) != (two[CPU_FLAGS / 8] & 0xFFF);
+        bad |= one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8];
         if (!bad) { alike++; continue; }
         if (++differ <= 5) {
             printf("differ: line %ld, stops %llu and %llu, rip %llx and %llx\n  %s", n, stop1, stop2, one[CPU_RIP / 8], two[CPU_RIP / 8], line);
@@ -111,6 +154,7 @@ int main(void) {
                 if (one[i] != two[i]) printf("  register %d: %016llx interpreted, %016llx translated\n", i, one[i], two[i]);
             for (int i = 0; i < 16; i++)
                 if (memcmp((uint8_t *)one + VECTORS + 16 * i, (uint8_t *)two + VECTORS + 16 * i, 16) != 0) printf("  xmm%d differs\n", i);
+            if (one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8]) printf("  mxcsr %llx and %llx\n", one[CPU_MXCSR / 8], two[CPU_MXCSR / 8]);
             if ((one[CPU_FLAGS / 8] ^ two[CPU_FLAGS / 8]) & 0xFFF) printf("  flags %03llx and %03llx\n", one[CPU_FLAGS / 8] & 0xFFF, two[CPU_FLAGS / 8] & 0xFFF);
             for (int i = 0; i < 0x1000; i++)
                 if (after[i] != ((uint8_t *)DATA)[i]) { printf("  memory at +%x: %02x and %02x\n", i, after[i], ((uint8_t *)DATA)[i]); break; }

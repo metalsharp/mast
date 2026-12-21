@@ -188,6 +188,8 @@ _x86_host_enter:
     stp x27, x28, [sp, #80]
     mov x28, x0
     mov x16, x1
+    // What the host's arithmetic raises from here is folded into MXCSR as the code leaves.
+    msr fpsr, xzr
     // NZCV from RFLAGS: N is SF, Z is ZF, C is CF and V is OF.
     ldr x9, [x28, #0x88]
     ubfx x10, x9, #0, #1
@@ -255,6 +257,15 @@ _x86_host_left:
     orr x15, x15, x16, lsl #2
     str x15, [x28, #0x88]
     str x13, [x28, #0xD8]
+    // MXCSR gets what the translated SSE arithmetic raised, whose templates allow only what x86 raises as well.
+    // Arm: invalid 0, divide by zero 1, overflow 2, underflow 3, inexact 4.
+    mrs x14, fpsr
+    and x15, x14, #1
+    ubfx x16, x14, #1, #4
+    orr x15, x15, x16, lsl #2
+    ldr x16, [x28, #0xA0]
+    orr x16, x16, x15
+    str x16, [x28, #0xA0]
     mov x0, x12
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]

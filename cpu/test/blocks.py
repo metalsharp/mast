@@ -49,7 +49,52 @@ def immediate(r, n):
     return [r.randrange(256) for _ in range(n)]
 
 
+def sse(r, prefix, opcode, reg, gpr_rm=False, w=False, imm=None, memory_ok=True, register_ok=True):
+    """An SSE instruction: a mandatory prefix, then REX, 0F and the opcode, with register `reg` and either a register,
+    of the SIMD unit's or a general one, or memory at rbx plus a byte."""
+    use_memory = memory_ok and (not register_ok or r.random() < 0.35)
+    if use_memory:
+        rm = 3
+        tail = [0x40 | (reg & 7) << 3 | 3, r.randrange(0, 0x78)]
+    else:
+        rm = r.randrange(16)
+        tail = direct(reg, rm)
+    x = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (1 if (not use_memory and rm & 8) else 0)
+    return ([prefix] if prefix else []) + ([x] if x != 0x40 else []) + [0x0F] + opcode + tail + (imm or [])
+
+
+def scalar_float(r):
+    """movss and movsd, movq, and the scalar arithmetic, comparisons and conversions of SSE."""
+    double = r.random() < 0.6
+    p = 0xF2 if double else 0xF3
+    x, y = r.randrange(16), r.randrange(16)
+    k = r.randrange(12)
+    if k == 0:
+        return sse(r, p, [0x10], x)
+    if k == 1:
+        return sse(r, p, [0x11], x)
+    if k == 2:
+        return sse(r, 0xF3, [0x7E], x, memory_ok=False) if r.random() < 0.5 else sse(r, 0x66, [0xD6], x, memory_ok=False)
+    if k < 6:
+        return sse(r, p, [r.choice([0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0x51])], x)
+    if k == 6:
+        return sse(r, 0x66 if double else None, [r.choice([0x2E, 0x2F])], x)
+    if k == 7:
+        return sse(r, p, [0xC2], x, imm=[r.randrange(8)])
+    if k == 8:
+        return sse(r, p, [0x2A], x, gpr_rm=True, w=r.random() < 0.5)
+    if k == 9:
+        return sse(r, p, [r.choice([0x2C, 0x2D])], r.choice(FREE), w=r.random() < 0.5)
+    if k == 10:
+        if r.random() < 0.5:
+            return sse(r, 0x66, [0x3A, 0x0B if double else 0x0A], x, imm=[r.randrange(16)])
+        return sse(r, p, [0x5A], x)
+    return sse(r, 0x66, [0x54 + r.randrange(4) if r.random() < 0.5 else 0xEF], x)
+
+
 def instruction(r):
+    if r.random() < 0.25:
+        return scalar_float(r)
     kind = r.randrange(26)
     size = pick_size(r)
     wide_op = 0 if size == 0 else 1
@@ -98,7 +143,7 @@ def instruction(r):
         op = r.choice([0xB6, 0xBE]) + source
         code = operand(r, source, reg, [0x0F, op], write=False)
         # The size prefix belongs to the source here; use REX.W for a destination of 64 bits.
-        code = [b for b in code if b != 0x66]
+        code = code[1:] if code[0] == 0x66 else code
         if dest == 3:
             code = ([code[0] | 8] + code[1:]) if code[0] & 0xF0 == 0x40 else [0x48] + code
         return code

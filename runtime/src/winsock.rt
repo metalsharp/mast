@@ -1,0 +1,2930 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows Sockets, ws2_32.dll and the extensions of mswsock.dll, on the host's BSD sockets.
+//!
+//! A socket is a file object of the device SOCKET_DEVICE whose descriptor is a socket of the host's, always in
+//! non-blocking mode: a socket that blocks, as Windows' do unless the program says otherwise, waits in `poll` without
+//! the runtime's lock and tries again. Addresses, options, flags and errors are translated one by one, as Microsoft's
+//! pages describe Windows' and the macOS manual pages the host's.
+//!
+//! Overlapped operations that can't finish at once wait in the socket's queues, one for reading and one for writing.
+//! One thread of the host per process, the waiter, sleeps in kqueue until a socket that has a queue is ready, then does
+//! what it can of each queue under the runtime's lock and finishes those requests as Windows does: the OVERLAPPED gets
+//! the status and the count, the file's completion port a packet, the event is set and the completion routine queued
+//! as an APC. Nothing wakes the waiter while nothing waits. WSAEventSelect uses the same waiter.
+
+use crate::effects::*;
+use crate::file::{ACCESS, DEVICE, FD};
+use crate::object::{self, COUNT, FILE};
+use crate::own::{give_back, keep, scratch, copy, fill, Buffer, Wide};
+use crate::path::SOCKET_DEVICE;
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+
+// What the host's side of `Net` does.
+pub const NET_SOCKET: u64 = 1;
+pub const NET_BIND: u64 = 2;
+pub const NET_LISTEN: u64 = 3;
+pub const NET_ACCEPT: u64 = 4;
+pub const NET_CONNECT: u64 = 5;
+pub const NET_SHUTDOWN: u64 = 6;
+pub const NET_SEND_MESSAGE: u64 = 7;
+pub const NET_RECEIVE_MESSAGE: u64 = 8;
+pub const NET_GET_OPTION: u64 = 9;
+pub const NET_SET_OPTION: u64 = 10;
+pub const NET_OWN_NAME: u64 = 11;
+pub const NET_PEER_NAME: u64 = 12;
+/// poll(fds, count, milliseconds), which waits.
+pub const NET_POLL: u64 = 13;
+pub const NET_CONTROL: u64 = 14;
+pub const NET_FLAGS: u64 = 15;
+/// getaddrinfo, whose error is 1000 and EAI_ code, and freeaddrinfo.
+pub const NET_LOOKUP: u64 = 16;
+pub const NET_FREE_LOOKUP: u64 = 17;
+/// getnameinfo(address, size, record): the record has the host's buffer and its size, the service's and its size,
+/// and the flags.
+pub const NET_NAME_OF: u64 = 18;
+pub const NET_HOST_NAME: u64 = 19;
+pub const NET_KQUEUE: u64 = 20;
+/// kevent(queue, changes, count, events, count, wait), which waits if `wait` is 1.
+pub const NET_KEVENT: u64 = 21;
+pub const NET_CLOSE: u64 = 22;
+pub const NET_INTERFACES: u64 = 23;
+pub const NET_FREE_INTERFACES: u64 = 24;
+pub const NET_INDEX_OF: u64 = 25;
+pub const NET_NAME_OF_INDEX: u64 = 26;
+pub const NET_SERVICE_BY_NAME: u64 = 27;
+pub const NET_SERVICE_BY_PORT: u64 = 28;
+pub const NET_PROTOCOL_BY_NAME: u64 = 29;
+pub const NET_PROTOCOL_BY_NUMBER: u64 = 30;
+/// inet_pton(family, text, to) of the host's families, and inet_ntop(family, address, to, size).
+pub const NET_TEXT_TO_ADDRESS: u64 = 31;
+pub const NET_ADDRESS_TO_TEXT: u64 = 32;
+
+// Errors of Windows Sockets.
+pub const WSAEINTR: u64 = 10004;
+pub const WSAEBADF: u64 = 10009;
+pub const WSAEACCES: u64 = 10013;
+pub const WSAEFAULT: u64 = 10014;
+pub const WSAEINVAL: u64 = 10022;
+pub const WSAEMFILE: u64 = 10024;
+pub const WSAEWOULDBLOCK: u64 = 10035;
+pub const WSAEINPROGRESS: u64 = 10036;
+pub const WSAEALREADY: u64 = 10037;
+pub const WSAENOTSOCK: u64 = 10038;
+pub const WSAEMSGSIZE: u64 = 10040;
+pub const WSAENOPROTOOPT: u64 = 10042;
+pub const WSAEOPNOTSUPP: u64 = 10045;
+pub const WSAEAFNOSUPPORT: u64 = 10047;
+pub const WSAENOBUFS: u64 = 10055;
+pub const WSAEISCONN: u64 = 10056;
+pub const WSAENOTCONN: u64 = 10057;
+pub const WSAESHUTDOWN: u64 = 10058;
+pub const WSAETIMEDOUT: u64 = 10060;
+pub const WSAVERNOTSUPPORTED: u64 = 10092;
+pub const WSANOTINITIALISED: u64 = 10093;
+pub const WSATYPE_NOT_FOUND: u64 = 10109;
+pub const WSAHOST_NOT_FOUND: u64 = 11001;
+pub const WSATRY_AGAIN: u64 = 11002;
+pub const WSANO_RECOVERY: u64 = 11003;
+pub const WSANO_DATA: u64 = 11004;
+pub const WSA_IO_INCOMPLETE: u64 = 996;
+pub const WSA_IO_PENDING: u64 = 997;
+pub const WSA_OPERATION_ABORTED: u64 = 995;
+pub const WSA_NOT_ENOUGH_MEMORY: u64 = 8;
+
+/// SOCKET_ERROR and INVALID_SOCKET.
+const SOCKET_ERROR: u64 = 0xFFFFFFFF;
+const INVALID_SOCKET: u64 = 0xFFFFFFFFFFFFFFFF;
+
+// Address families: Windows', and the host's.
+const AF_UNSPEC: u64 = 0;
+const AF_INET: u64 = 2;
+const AF_INET6: u64 = 23;
+const HOST_INET6: u64 = 30;
+
+// The host's numbers.
+const EINTR: u64 = 4;
+const EAGAIN: u64 = 35;
+const EINPROGRESS: u64 = 36;
+const EPIPE: u64 = 32;
+const POLLIN: u64 = 1;
+const POLLPRI: u64 = 2;
+const POLLOUT: u64 = 4;
+const POLLERR: u64 = 8;
+const POLLHUP: u64 = 0x10;
+const POLLNVAL: u64 = 0x20;
+const SOL_SOCKET: u64 = 0xFFFF;
+const SO_ERROR: u64 = 0x1007;
+const SO_NOSIGPIPE: u64 = 0x1022;
+const FIONREAD: u64 = 0x4004667F;
+const FIONBIO: u64 = 0x8004667E;
+const SIOCATMARK: u64 = 0x40047307;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const O_NONBLOCK: u64 = 4;
+const MSG_TRUNC: u64 = 0x10;
+const FOREVER: u64 = 0xFFFFFFFF;
+
+/// A socket's own record, from its file object.
+const SOCKET_RECORD: u64 = 216;
+const SR_FAMILY: u64 = 0;
+const SR_TYPE: u64 = 8;
+const SR_PROTOCOL: u64 = 16;
+const SR_FLAGS: u64 = 24;
+/// The requests that wait to read or accept, and those that wait to write or connect.
+const SR_READS: u64 = 32;
+const SR_WRITES: u64 = 40;
+/// The number that the waiter knows it by, and the next socket of the process's list of those it watches.
+const SR_KEY: u64 = 48;
+const SR_NEXT: u64 = 56;
+/// WSAEventSelect: the event, the events selected, those recorded, and an error for each.
+const SR_EVENT: u64 = 64;
+const SR_SELECTED: u64 = 72;
+const SR_HAPPENED: u64 = 80;
+const SR_ERRORS: u64 = 88; // ten of 4 bytes
+/// SO_RCVTIMEO and SO_SNDTIMEO, in milliseconds, 0 for none.
+const SR_RECEIVE_TIME: u64 = 128;
+const SR_SEND_TIME: u64 = 136;
+/// When it connected, in units of the clock, and the error that its connecting ended with, for SO_ERROR.
+const SR_CONNECTED_AT: u64 = 144;
+const SR_ERROR: u64 = 152;
+/// What the waiter watches the descriptor for now: POLLIN and POLLOUT.
+const SR_WATCHED: u64 = 160;
+const SR_SIZE: u64 = 168;
+
+// SR_FLAGS.
+const NONBLOCKING: u64 = 1;
+const OVERLAPPED: u64 = 2;
+const LISTENING: u64 = 4;
+const BOUND: u64 = 8;
+const CONNECTED: u64 = 16;
+const CONNECTING: u64 = 32;
+const SHUT_SEND: u64 = 64;
+const SHUT_RECEIVE: u64 = 128;
+const EXCLUSIVE: u64 = 256;
+/// connect began without waiting, and FD_CONNECT told of its end.
+const CONNECT_ASKED: u64 = 0x1000;
+const CONNECT_TOLD: u64 = 0x2000;
+/// The events of WSAEventSelect that may be recorded again: FD_READ, FD_WRITE and the rest by their bits.
+const ENABLED_SHIFT: u64 = 16;
+
+// The FD_ events.
+const FD_READ: u64 = 1;
+const FD_WRITE: u64 = 2;
+const FD_OOB: u64 = 4;
+const FD_ACCEPT: u64 = 8;
+const FD_CONNECT: u64 = 16;
+const FD_CLOSE: u64 = 32;
+
+/// Gives SOCKET_ERROR, with WSAGetLastError's error.
+fn wsa_fail<S: Sys>(s: &S, error: u64) -> Answer { set_last_error(s, error); Ok(SOCKET_ERROR) }
+fn wsa_ok<S: Sys>(s: &S, value: u64) -> Answer { set_last_error(s, 0); Ok(value) }
+
+/// WSAGetLastError's error for an error number of the host's: those of sockets are 10000 more on both, as Windows
+/// Sockets took BSD's numbers.
+pub fn wsa_error(number: u64) -> u64 {
+    match number {
+        1 | 13 => WSAEACCES,
+        4 => WSAEINTR,
+        9 => WSAENOTSOCK,
+        12 => WSAENOBUFS,
+        14 => WSAEFAULT,
+        23 | 24 => WSAEMFILE,
+        EPIPE => WSAESHUTDOWN,
+        102 => WSAEOPNOTSUPP,
+        _ => if number >= 35 && number <= 66 { 10000 + number } else { WSAEINVAL },
+    }
+}
+
+/// The status in an OVERLAPPED for an error number of the host's.
+fn status_of(number: u64) -> u64 {
+    match number {
+        54 | EPIPE => CONNECTION_RESET,
+        61 => CONNECTION_REFUSED,
+        53 => CONNECTION_ABORTED,
+        60 => IO_TIMEOUT,
+        51 => NETWORK_UNREACHABLE,
+        65 => HOST_UNREACHABLE,
+        48 => ADDRESS_ALREADY_EXISTS,
+        49 => INVALID_ADDRESS_COMPONENT,
+        57 => INVALID_CONNECTION,
+        40 => BUFFER_OVERFLOW,
+        12 | 55 => INSUFFICIENT_RESOURCES,
+        1 | 13 => ACCESS_DENIED,
+        _ => UNSUCCESSFUL,
+    }
+}
+
+/// WSAGetLastError's error for the status of an overlapped request.
+pub fn wsa_of_status(status: u64) -> u64 {
+    match status {
+        SUCCESS => 0,
+        CONNECTION_RESET | REMOTE_DISCONNECT => 10054,
+        CONNECTION_REFUSED => 10061,
+        CONNECTION_ABORTED | LOCAL_DISCONNECT => 10053,
+        IO_TIMEOUT => WSAETIMEDOUT,
+        NETWORK_UNREACHABLE => 10051,
+        HOST_UNREACHABLE => 10065,
+        ADDRESS_ALREADY_EXISTS => 10048,
+        INVALID_ADDRESS_COMPONENT => 10049,
+        INVALID_CONNECTION => WSAENOTCONN,
+        BUFFER_OVERFLOW => WSAEMSGSIZE,
+        INSUFFICIENT_RESOURCES | NO_MEMORY => WSAENOBUFS,
+        ACCESS_DENIED => WSAEACCES,
+        CANCELLED => WSA_OPERATION_ABORTED,
+        INVALID_HANDLE => WSAENOTSOCK,
+        _ => win32(status),
+    }
+}
+
+fn record(o: u64) -> u64 { peek(o + SOCKET_RECORD) }
+fn state_of(o: u64) -> u64 { peek(record(o) + SR_FLAGS) }
+fn set_flag(o: u64, flag: u64) { poke(record(o) + SR_FLAGS, state_of(o) | flag); }
+fn clear_flag(o: u64, flag: u64) { poke(record(o) + SR_FLAGS, state_of(o) & !flag); }
+fn fd(o: u64) -> u64 { peek(o + FD) }
+
+/// Whether a file object is a socket.
+pub fn is_socket(o: u64) -> bool { peek(o + DEVICE) == SOCKET_DEVICE }
+
+/// The object of a socket's handle, or WSAGetLastError's error.
+fn socket_of<S: Sys>(s: &S, h: u64) -> Result<u64, u64> {
+    if s.p(WSA_STARTED) == 0 { return Err(WSANOTINITIALISED); }
+    match object::get(s, h, FILE) {
+        Ok(o) => if is_socket(o) { Ok(o) } else { Err(WSAENOTSOCK) },
+        Err(_) => Err(WSAENOTSOCK),
+    }
+}
+
+// Addresses. Windows' start with a family of 16 bits; the host's with a length and a family of 8 bits each.
+
+/// The host's form of a guest's address of `size` bytes, in scratch memory, and its length.
+fn to_host<S: Sys>(s: &S, at: u64, size: u64) -> Result<(u64, u64), u64> {
+    if at == 0 || size < 2 || size >= 0x80000000 { return Err(WSAEFAULT); }
+    let Ok(p) = s.span(at, size, READ) else { return Err(WSAEFAULT); };
+    let h = scratch(s, 128);
+    fill(h, 0, 128);
+    match peek16(p) {
+        AF_INET => {
+            if size < 16 { return Err(WSAEFAULT); }
+            copy(h + 2, p + 2, 14);
+            poke8(h, 16);
+            poke8(h + 1, AF_INET);
+            Ok((h, 16))
+        }
+        AF_INET6 => {
+            // The old form has no scope.
+            if size < 24 { return Err(WSAEFAULT); }
+            copy(h + 2, p + 2, if size >= 28 { 26 } else { 22 });
+            poke8(h, 28);
+            poke8(h + 1, HOST_INET6);
+            Ok((h, 28))
+        }
+        AF_UNSPEC => { poke8(h, 16); Ok((h, 16)) }
+        _ => Err(WSAEAFNOSUPPORT),
+    }
+}
+
+/// How many bytes Windows' form of a host's address takes.
+fn windows_size(h: u64) -> u64 { if peek8(h + 1) == HOST_INET6 { 28 } else { 16 } }
+
+/// Writes Windows' form of the host's address at `h` where the guest wants it, with its length at `size_at`, an
+/// int that says how much room there is. A null `to` wants nothing.
+fn to_guest<S: Sys>(s: &S, h: u64, to: u64, size_at: u64) -> Result<(), u64> {
+    if to == 0 { return Ok(()); }
+    if size_at == 0 { return Err(WSAEFAULT); }
+    let Ok(room) = s.r32(size_at) else { return Err(WSAEFAULT); };
+    let n = put_address(s, h, to, room)?;
+    let _ = s.w32(size_at, n);
+    Ok(())
+}
+/// The same with the room given: how many bytes it wrote.
+fn put_address<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Result<u64, u64> {
+    let n = windows_size(h);
+    if room < n || room >= 0x80000000 { return Err(WSAEFAULT); }
+    let Ok(p) = s.span(to, n, WRITE) else { return Err(WSAEFAULT); };
+    fill(p, 0, n);
+    copy(p + 2, h + 2, n - 2);
+    poke16(p, if peek8(h + 1) == HOST_INET6 { AF_INET6 } else { peek8(h + 1) });
+    Ok(n)
+}
+
+// Making and ending sockets.
+
+fn host_family(family: u64) -> Option<u64> {
+    match family { AF_INET => Some(AF_INET), AF_INET6 => Some(HOST_INET6), _ => None }
+}
+
+/// Sets an option of the host's that is an int.
+fn set_int<S: Sys>(s: &S, fd: u64, level: u64, name: u64, value: u64) -> Done {
+    let v = scratch(s, 4);
+    poke32(v, value);
+    s.net(NET_SET_OPTION, fd, level, name, v, 4, 0)
+}
+fn get_int<S: Sys>(s: &S, fd: u64, level: u64, name: u64) -> Done {
+    let v = scratch(s, 8);
+    poke32(v, 0);
+    poke32(v + 4, 4);
+    s.net(NET_GET_OPTION, fd, level, name, v, v + 4, 0)?;
+    Ok(peek32(v))
+}
+
+/// Makes the descriptor non-blocking, and keeps writes to a socket that was shut from raising SIGPIPE.
+fn prepare<S: Sys>(s: &S, fd: u64) {
+    let flags = s.net(NET_FLAGS, fd, F_GETFL, 0, 0, 0, 0).unwrap_or(0);
+    let _ = s.net(NET_FLAGS, fd, F_SETFL, flags | O_NONBLOCK, 0, 0, 0);
+    let _ = set_int(s, fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
+}
+
+/// A socket's file object for a descriptor, with a handle to it.
+fn wrap<S: Sys>(s: &S, fd: u64, family: u64, kind: u64, protocol: u64, flags: u64, inherit: bool) -> Result<u64, u64> {
+    let o = socket_object(s, fd, family, kind, protocol, flags);
+    match object::open(s, o) {
+        Ok(h) => {
+            if inherit { let _ = object::set_flags(s, h, 1, 1); }
+            Ok(h)
+        }
+        Err(_) => { let _ = s.net(NET_CLOSE, fd, 0, 0, 0, 0, 0); poke(o + FD, 0xFFFFFFFFFFFFFFFF); object::release(s, o); Err(WSAENOBUFS) }
+    }
+}
+/// A socket's file object for a descriptor, without a handle yet.
+fn socket_object<S: Sys>(s: &S, fd: u64, family: u64, kind: u64, protocol: u64, flags: u64) -> u64 {
+    let o = object::new(FILE);
+    let r = keep(SR_SIZE);
+    poke(o + DEVICE, SOCKET_DEVICE);
+    poke(o + FD, fd);
+    poke(o + ACCESS, crate::file::READ_DATA | crate::file::WRITE_DATA);
+    poke(o + SOCKET_RECORD, r);
+    poke(r + SR_FAMILY, family);
+    poke(r + SR_TYPE, kind);
+    poke(r + SR_PROTOCOL, protocol);
+    // Every event may be recorded at first.
+    poke(r + SR_FLAGS, flags | (0x3FF << ENABLED_SHIFT));
+    s.set_p(SOCKET_KEYS, s.p(SOCKET_KEYS) + 1);
+    poke(r + SR_KEY, s.p(SOCKET_KEYS));
+    o
+}
+
+/// socket and WSASocket: a socket of a family, a type and a protocol of Windows'.
+fn make<S: Sys>(s: &S, family: u64, kind: u64, protocol: u64, flags: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(INVALID_SOCKET); }
+    let family = family & 0xFFFFFFFF;
+    let (kind, protocol) = (kind & 0xFFFFFFFF, protocol & 0xFFFFFFFF);
+    let Some(host) = host_family(family) else { set_last_error(s, WSAEAFNOSUPPORT); return Ok(INVALID_SOCKET); };
+    if kind < 1 || kind > 5 { set_last_error(s, 10044); return Ok(INVALID_SOCKET); }
+    let fd = match s.net(NET_SOCKET, host, kind, protocol, 0, 0, 0) {
+        Ok(fd) => fd,
+        Err(e) => { set_last_error(s, if e == 43 { 10043 } else { wsa_error(e) }); return Ok(INVALID_SOCKET); }
+    };
+    prepare(s, fd);
+    // Windows' sockets of IPv6 take only IPv6 unless told otherwise.
+    if family == AF_INET6 { let _ = set_int(s, fd, 41, 27, 1); }
+    // WSA_FLAG_OVERLAPPED; socket() makes sockets that may be overlapped too.
+    let state = if flags & 1 != 0 { OVERLAPPED } else { 0 };
+    match wrap(s, fd, family, kind, protocol, state, flags & 0x80 == 0) {
+        Ok(h) => wsa_ok(s, h),
+        Err(e) => { set_last_error(s, e); Ok(INVALID_SOCKET) }
+    }
+}
+
+/// When the last handle of a socket closes: the requests that wait end as cancelled, and the descriptor closes.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    let r = record(o);
+    if r == 0 { return; }
+    cancel_all(s, o, 0);
+    unwatch(s, o);
+    if peek(r + SR_EVENT) != 0 { object::release(s, peek(r + SR_EVENT)); }
+    if fd(o) != 0xFFFFFFFFFFFFFFFF { let _ = s.net(NET_CLOSE, fd(o), 0, 0, 0, 0, 0); }
+    poke(o + FD, 0xFFFFFFFFFFFFFFFF);
+    give_back(r);
+    poke(o + SOCKET_RECORD, 0);
+}
+
+/// Waits until the descriptor is ready for `events`, for so many milliseconds or FOREVER, without the runtime's
+/// lock: what poll gave, 0 if the time ran out.
+fn wait_for<S: Sys>(s: &S, fd: u64, events: u64, ms: u64) -> Result<u64, u64> {
+    let p = scratch(s, 8);
+    loop {
+        poke32(p, fd);
+        poke32(p + 4, events);
+        match s.net(NET_POLL, p, 1, if ms == FOREVER { 0xFFFFFFFF } else { ms }, 0, 0, 0) {
+            Ok(0) => return Ok(0),
+            Ok(_) => return Ok(peek16(p + 6)),
+            Err(EINTR) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The error that a connection that was underway ended with, from the host, or 0 if it connected.
+fn connect_result<S: Sys>(s: &S, o: u64) -> u64 {
+    let e = get_int(s, fd(o), SOL_SOCKET, SO_ERROR).unwrap_or(22);
+    clear_flag(o, CONNECTING);
+    if e == 0 {
+        set_flag(o, CONNECTED | BOUND);
+        poke(record(o) + SR_CONNECTED_AT, s.now());
+    } else {
+        poke(record(o) + SR_ERROR, wsa_error(e));
+    }
+    e
+}
+
+/// Whether a socket that was connecting has finished, either way, and so whether it is still underway.
+fn settle_connect<S: Sys>(s: &S, o: u64) -> bool {
+    if state_of(o) & CONNECTING == 0 { return false; }
+    let ready = wait_for(s, fd(o), POLLOUT, 0).unwrap_or(0);
+    if ready == 0 { return true; }
+    connect_result(s, o);
+    false
+}
+
+// Requests that wait: an overlapped one whose socket wasn't ready.
+
+const Q_NEXT: u64 = 0;
+const Q_KIND: u64 = 8;
+const Q_OVERLAPPED: u64 = 16;
+/// A copy of the WSABUFs, as Windows Sockets take them before the call returns, and how many.
+const Q_BUFFERS: u64 = 24;
+const Q_COUNT: u64 = 32;
+/// The flags of a receive or a send, Windows'.
+const Q_FLAGS: u64 = 40;
+/// recvfrom's address and the int of its size, in the guest's memory; or the host's form of sendto's, kept.
+const Q_ADDRESS: u64 = 48;
+const Q_ADDRESS_SIZE: u64 = 56;
+/// The completion routine, and the thread that asked, whose APC it is.
+const Q_ROUTINE: u64 = 64;
+const Q_THREAD: u64 = 72;
+/// AcceptEx: the socket that takes the connection, its buffer, and the sizes of its parts.
+const Q_OTHER: u64 = 80;
+const Q_BUFFER: u64 = 88;
+const Q_SIZES: u64 = 96;
+/// How much of a send went already, or what an accept received.
+const Q_DONE: u64 = 104;
+/// The socket whose request it is, which hears of its end: for AcceptEx the one that listens.
+const Q_FILE: u64 = 112;
+const Q_SIZE: u64 = 120;
+
+const K_RECEIVE: u64 = 1;
+const K_SEND: u64 = 2;
+const K_ACCEPT: u64 = 3;
+const K_CONNECT: u64 = 4;
+/// AcceptEx that accepted, and waits for the first data on the new socket.
+const K_ACCEPT_DATA: u64 = 5;
+
+/// A record for `child::watch` of this kind is the waiter.
+pub const SOCKET_WAITER: u64 = 2;
+
+fn new_request<S: Sys>(s: &S, o: u64, kind: u64, overlapped: u64, routine: u64) -> u64 {
+    let q = keep(Q_SIZE);
+    poke(q + Q_FILE, o);
+    poke(q + Q_KIND, kind);
+    poke(q + Q_OVERLAPPED, overlapped);
+    poke(q + Q_ROUTINE, routine);
+    poke(q + Q_THREAD, s.thread());
+    q
+}
+fn free_request(q: u64) {
+    if peek(q + Q_BUFFERS) != 0 { give_back(peek(q + Q_BUFFERS)); }
+    if peek(q + Q_KIND) == K_SEND && peek(q + Q_ADDRESS) != 0 { give_back(peek(q + Q_ADDRESS)); }
+    give_back(q);
+}
+
+/// Copies `count` WSABUFs of the guest's.
+fn copy_buffers<S: Sys>(s: &S, at: u64, count: u64) -> Result<u64, u64> {
+    if count == 0 || count > 1024 { return Err(WSAEINVAL); }
+    let Ok(p) = s.span(at, count * 16, READ) else { return Err(WSAEFAULT); };
+    let b = keep(count * 16);
+    copy(b, p, count * 16);
+    Ok(b)
+}
+
+/// Puts a request at the end of one of the socket's queues, and has the waiter watch it.
+fn enqueue<S: Sys>(s: &S, o: u64, queue: u64, q: u64) -> bool {
+    let mut at = record(o) + queue;
+    while peek(at) != 0 { at = peek(at) + Q_NEXT; }
+    poke(at, q);
+    if !watch(s, o) {
+        poke(at, 0);
+        return false;
+    }
+    // A request that waits says so in its OVERLAPPED.
+    let ov = peek(q + Q_OVERLAPPED);
+    let _ = s.w64(ov, PENDING);
+    let _ = s.w64(ov + 8, 0);
+    true
+}
+
+/// The first request of a queue goes.
+fn dequeue(o: u64, queue: u64) -> u64 {
+    let q = peek(record(o) + queue);
+    if q != 0 { poke(record(o) + queue, peek(q + Q_NEXT)); }
+    q
+}
+
+/// A request that finished, at once or later, as Windows tells it: the OVERLAPPED, the port, the event and the
+/// routine. `later` for one that waited, which posts to the port whatever its status and the file's modes.
+fn finish_request<S: Sys>(s: &S, o: u64, overlapped: u64, routine: u64, thread: u64, status: u64, count: u64, flags: u64, later: bool) {
+    let _ = s.w64(overlapped, status);
+    let _ = s.w64(overlapped + 8, count);
+    // The flags that WSAGetOverlappedResult gives, where sockets don't use the offset.
+    let _ = s.w32(overlapped + 16, flags);
+    let event = s.r64(overlapped + 24).unwrap_or(0);
+    let set = if later { crate::port::completed(s, o, overlapped, status, count, event); true }
+        else { crate::port::finished(s, o, overlapped, status, count, event) };
+    // The event of a request with a routine is the program's own, which Windows leaves alone.
+    if event & !1 != 0 && set && routine == 0 { let _ = crate::nt::set_event(s, event & !1, 1, 0); }
+    if routine != 0 { crate::sync::queue_apc4(s, thread, routine, wsa_of_status(status), count, overlapped, flags); }
+}
+/// A request that waited ends. An AcceptEx's lets go of the socket that it accepted into, and when it waited for
+/// data on that socket, of the one that listens too.
+fn finish_queued<S: Sys>(s: &S, _o: u64, q: u64, status: u64, count: u64, flags: u64) {
+    let file = peek(q + Q_FILE);
+    finish_request(s, file, peek(q + Q_OVERLAPPED), peek(q + Q_ROUTINE), peek(q + Q_THREAD), status, count, flags, true);
+    if peek(q + Q_KIND) == K_ACCEPT || peek(q + Q_KIND) == K_ACCEPT_DATA {
+        let other = peek(q + Q_OTHER);
+        if other != 0 { object::release(s, other); }
+    }
+    if peek(q + Q_KIND) == K_ACCEPT_DATA { object::release(s, file); }
+    free_request(q);
+}
+
+/// Ends the requests that wait on a socket as cancelled: all, or those of one OVERLAPPED. Whether any were.
+fn cancel_all<S: Sys>(s: &S, o: u64, overlapped: u64) -> bool {
+    let r = record(o);
+    if r == 0 { return false; }
+    let mut any = false;
+    for queue in [SR_READS, SR_WRITES].iter() {
+        let mut at = r + *queue;
+        while peek(at) != 0 {
+            let q = peek(at);
+            if overlapped == 0 || peek(q + Q_OVERLAPPED) == overlapped {
+                poke(at, peek(q + Q_NEXT));
+                finish_queued(s, o, q, CANCELLED, 0, 0);
+                any = true;
+            } else {
+                at = q + Q_NEXT;
+            }
+        }
+    }
+    any
+}
+
+/// CancelIo and CancelIoEx of a socket: the requests that this thread asked for, or those of one OVERLAPPED.
+pub fn cancel<S: Sys>(s: &S, o: u64, overlapped: u64, all_threads: bool) -> bool {
+    if overlapped != 0 || all_threads { return cancel_all(s, o, overlapped); }
+    let r = record(o);
+    let mut any = false;
+    for queue in [SR_READS, SR_WRITES].iter() {
+        let mut at = r + *queue;
+        while peek(at) != 0 {
+            let q = peek(at);
+            if peek(q + Q_THREAD) == s.thread() {
+                poke(at, peek(q + Q_NEXT));
+                finish_queued(s, o, q, CANCELLED, 0, 0);
+                any = true;
+            } else { at = q + Q_NEXT; }
+        }
+    }
+    any
+}
+
+// The waiter.
+
+/// What the waiter should watch a socket's descriptor for: its queues, and the events that WSAEventSelect wants
+/// and may record now.
+fn wanted(o: u64) -> u64 {
+    let r = record(o);
+    let mut events = 0u64;
+    if peek(r + SR_READS) != 0 { events |= POLLIN; }
+    if peek(r + SR_WRITES) != 0 { events |= POLLOUT; }
+    let selected = peek(r + SR_SELECTED) & (state_of(o) >> ENABLED_SHIFT);
+    if selected & (FD_READ | FD_ACCEPT | FD_CLOSE | FD_OOB) != 0 { events |= POLLIN; }
+    if selected & (FD_WRITE | FD_CONNECT) != 0 { events |= POLLOUT; }
+    events
+}
+
+/// Starts the waiter, once a process.
+fn waiter_queue<S: Sys>(s: &S) -> Option<u64> {
+    if s.p(SOCKET_QUEUE) != 0 { return Some(s.p(SOCKET_QUEUE) - 1); }
+    let kq = match s.net(NET_KQUEUE, 0, 0, 0, 0, 0, 0) { Ok(kq) => kq, Err(_) => return None };
+    let w = s.new_thread();
+    if w == 0 { let _ = s.net(NET_CLOSE, kq, 0, 0, 0, 0, 0); return None; }
+    // It takes the runtime's lock only while it does what it found, and never waits holding it.
+    poke(w + LOCKS, 0);
+    let r = keep(48);
+    poke(r + 16, kq);
+    poke(r + 24, w);
+    poke(r + 32, SOCKET_WAITER);
+    poke(r + 40, s.t(PROCESS));
+    if !s.watch(r) { give_back(r); let _ = s.net(NET_CLOSE, kq, 0, 0, 0, 0, 0); return None; }
+    s.set_p(SOCKET_QUEUE, kq + 1);
+    Some(kq)
+}
+
+/// Has the waiter watch what the socket wants now, once each: kqueue tells of each registration one time.
+fn watch<S: Sys>(s: &S, o: u64) -> bool {
+    let r = record(o);
+    let want = wanted(o);
+    let new = want & !peek(r + SR_WATCHED);
+    if new == 0 { return true; }
+    let Some(kq) = waiter_queue(s) else { return false; };
+    // struct kevent: ident, filter, flags, fflags, data, udata. EV_ADD | EV_ONESHOT.
+    let changes = scratch(s, 64);
+    fill(changes, 0, 64);
+    let mut n = 0u64;
+    if new & POLLIN != 0 { let c = changes + 32 * n; poke(c, fd(o)); poke16(c + 8, 0xFFFF); poke16(c + 10, 0x11); poke(c + 24, peek(r + SR_KEY)); n += 1; }
+    if new & POLLOUT != 0 { let c = changes + 32 * n; poke(c, fd(o)); poke16(c + 8, 0xFFFE); poke16(c + 10, 0x11); poke(c + 24, peek(r + SR_KEY)); n += 1; }
+    if s.net(NET_KEVENT, kq, changes, n, 0, 0, 0).is_err() { return false; }
+    poke(r + SR_WATCHED, peek(r + SR_WATCHED) | new);
+    // On the list that the waiter looks its sockets up in.
+    let mut at = s.p(SOCKET_LIST);
+    while at != 0 && at != o { at = peek(record(at) + SR_NEXT); }
+    if at == 0 { poke(r + SR_NEXT, s.p(SOCKET_LIST)); s.set_p(SOCKET_LIST, o); }
+    true
+}
+
+/// Takes a socket off the waiter's list.
+fn unwatch<S: Sys>(s: &S, o: u64) {
+    if s.p(SOCKET_LIST) == o { s.set_p(SOCKET_LIST, peek(record(o) + SR_NEXT)); return; }
+    let mut at = s.p(SOCKET_LIST);
+    while at != 0 {
+        let next = peek(record(at) + SR_NEXT);
+        if next == o { poke(record(at) + SR_NEXT, peek(record(o) + SR_NEXT)); return; }
+        at = next;
+    }
+}
+
+/// The waiter's thread, from `child::watch`: forever, the sockets that kqueue says are ready.
+pub fn waiter(r: u64) -> u64 {
+    let s = crate::mac::Mac { thread: peek(r + 24) };
+    s.set_t(PROCESS, peek(r + 40));
+    let kq = peek(r + 16);
+    let events = keep(32 * 16);
+    loop {
+        let n = match s.net(NET_KEVENT, kq, 0, 0, events, 16, 1) { Ok(n) => n, Err(_) => continue };
+        crate::host::mast_runtime_lock();
+        let mark = s.t(crate::own::SCRATCH);
+        let mut i = 0u64;
+        while i < n {
+            let e = events + 32 * i;
+            let key = peek(e + 24);
+            let read = peek16(e + 8) == 0xFFFF;
+            let mut o = s.p(SOCKET_LIST);
+            while o != 0 && peek(record(o) + SR_KEY) != key { o = peek(record(o) + SR_NEXT); }
+            if o != 0 {
+                let r = record(o);
+                poke(r + SR_WATCHED, peek(r + SR_WATCHED) & !(if read { POLLIN } else { POLLOUT }));
+                if read { serve_reads(&s, o); } else { serve_writes(&s, o); }
+                if record(o) != 0 {
+                    check_events(&s, o);
+                    let _ = watch(&s, o);
+                    if wanted(o) == 0 && peek(record(o) + SR_WATCHED) == 0 { unwatch(&s, o); }
+                }
+            }
+            i += 1;
+        }
+        s.set_t(crate::own::SCRATCH, mark);
+        crate::host::mast_runtime_unlock();
+    }
+}
+
+/// Does what the read queue can now: receives and accepts, in order, until one would wait.
+fn serve_reads<S: Sys>(s: &S, o: u64) {
+    loop {
+        let q = peek(record(o) + SR_READS);
+        if q == 0 { return; }
+        match peek(q + Q_KIND) {
+            K_ACCEPT => {
+                match accept_into(s, o, q) {
+                Err(EAGAIN) => return,
+                Err(e) => { dequeue(o, SR_READS); finish_queued(s, o, q, status_of(e), 0, 0); }
+                Ok(true) => { dequeue(o, SR_READS); finish_queued(s, o, q, SUCCESS, peek(q + Q_DONE), 0); }
+                // It waits now for the first data on the socket that it accepted into.
+                Ok(false) => {
+                    dequeue(o, SR_READS);
+                    poke(q + Q_NEXT, 0);
+                    poke(q + Q_KIND, K_ACCEPT_DATA);
+                    poke(o + COUNT, peek(o + COUNT) + 1);
+                    let other = peek(q + Q_OTHER);
+                    if !enqueue(s, other, SR_READS, q) { finish_queued(s, o, q, INSUFFICIENT_RESOURCES, 0, 0); }
+                }
+                }
+                enable(o, FD_ACCEPT);
+            }
+            K_ACCEPT_DATA => {
+                match receive_into(s, o, peek(q + Q_BUFFER), peek(q + Q_SIZES)) {
+                    Err(EAGAIN) => return,
+                    Err(e) => { dequeue(o, SR_READS); finish_queued(s, o, q, status_of(e), 0, 0); }
+                    Ok(n) => { dequeue(o, SR_READS); finish_queued(s, o, q, SUCCESS, n, 0); }
+                }
+            }
+            _ => {
+                let address = peek(q + Q_ADDRESS);
+                match receive(s, o, peek(q + Q_BUFFERS), peek(q + Q_COUNT), peek(q + Q_FLAGS), address != 0) {
+                    Err(EAGAIN) => return,
+                    Err(e) => { dequeue(o, SR_READS); finish_queued(s, o, q, status_of(e), 0, 0); }
+                    Ok((n, truncated, from)) => {
+                        dequeue(o, SR_READS);
+                        if address != 0 && from != 0 { let _ = to_guest(s, from, address, peek(q + Q_ADDRESS_SIZE)); }
+                        finish_queued(s, o, q, if truncated { BUFFER_OVERFLOW } else { SUCCESS }, n, 0);
+                    }
+                }
+                enable(o, FD_READ);
+            }
+        }
+    }
+}
+
+/// Does what the write queue can now: sends, all of each, and connections underway.
+fn serve_writes<S: Sys>(s: &S, o: u64) {
+    loop {
+        let q = peek(record(o) + SR_WRITES);
+        if q == 0 { return; }
+        if peek(q + Q_KIND) == K_CONNECT {
+            if state_of(o) & CONNECTING != 0 {
+                if wait_for(s, fd(o), POLLOUT, 0).unwrap_or(0) == 0 { return; }
+                let e = connect_result(s, o);
+                if e != 0 { dequeue(o, SR_WRITES); finish_queued(s, o, q, status_of(e), 0, 0); continue; }
+            }
+            // Connected: what ConnectEx sends after, if anything, goes as a send.
+            if peek(q + Q_COUNT) == 0 { dequeue(o, SR_WRITES); finish_queued(s, o, q, SUCCESS, 0, 0); continue; }
+            poke(q + Q_KIND, K_SEND);
+        }
+        let to = peek(q + Q_ADDRESS);
+        match send_some(s, o, peek(q + Q_BUFFERS), peek(q + Q_COUNT), peek(q + Q_DONE), peek(q + Q_FLAGS), to, peek(q + Q_ADDRESS_SIZE)) {
+            Err(EAGAIN) => return,
+            Err(e) => { dequeue(o, SR_WRITES); finish_queued(s, o, q, status_of(e), peek(q + Q_DONE), 0); }
+            Ok(n) => {
+                poke(q + Q_DONE, peek(q + Q_DONE) + n);
+                if peek(q + Q_DONE) < total(peek(q + Q_BUFFERS), peek(q + Q_COUNT)) && peek(record(o) + SR_TYPE) == 1 { return; }
+                dequeue(o, SR_WRITES);
+                finish_queued(s, o, q, SUCCESS, peek(q + Q_DONE), 0);
+            }
+        }
+    }
+}
+
+/// How many bytes WSABUFs, copied, have.
+fn total(buffers: u64, count: u64) -> u64 {
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < count { n += peek32(buffers + 16 * i); i += 1; }
+    n
+}
+
+// WSAEventSelect's records.
+
+fn bit_of(event: u64) -> u64 { let mut i = 0u64; while i < 10 && (1u64 << (i as u32)) != event { i += 1; } i }
+fn enable(o: u64, event: u64) { if record(o) != 0 { set_flag(o, event << ENABLED_SHIFT); } }
+fn enabled(o: u64, event: u64) -> bool { state_of(o) & (event << ENABLED_SHIFT) != 0 }
+
+/// Records a network event if the socket selected it and it may be recorded now, and sets the socket's event.
+fn note<S: Sys>(s: &S, o: u64, event: u64, error: u64) {
+    let r = record(o);
+    if peek(r + SR_SELECTED) & event == 0 || !enabled(o, event) { return; }
+    clear_flag(o, event << ENABLED_SHIFT);
+    poke(r + SR_HAPPENED, peek(r + SR_HAPPENED) | event);
+    poke32(r + SR_ERRORS + 4 * bit_of(event), error);
+    if peek(r + SR_EVENT) != 0 { signal_object(s, peek(r + SR_EVENT)); }
+}
+
+/// Records what holds now of the events that the socket selected.
+fn check_events<S: Sys>(s: &S, o: u64) {
+    let r = record(o);
+    if peek(r + SR_SELECTED) == 0 { return; }
+    if settle_connect(s, o) { return; }
+    let state = state_of(o);
+    // A connection that the program began without waiting is told of once, as it ends either way.
+    if state & CONNECT_ASKED != 0 && state & CONNECT_TOLD == 0 {
+        set_flag(o, CONNECT_TOLD);
+        note(s, o, FD_CONNECT, peek(r + SR_ERROR));
+        if peek(r + SR_ERROR) != 0 { return; }
+    }
+    let ready = wait_for(s, fd(o), POLLIN | POLLOUT | POLLPRI, 0).unwrap_or(0);
+    if state & LISTENING != 0 {
+        if ready & POLLIN != 0 { note(s, o, FD_ACCEPT, 0); }
+        return;
+    }
+    if ready & POLLIN != 0 {
+        let waiting = waiting_bytes(s, o);
+        if waiting > 0 { note(s, o, FD_READ, 0); } else { note(s, o, FD_CLOSE, 0); }
+    } else if ready & POLLHUP != 0 {
+        note(s, o, FD_CLOSE, if ready & POLLERR != 0 { 10054 } else { 0 });
+    }
+    if ready & POLLPRI != 0 { note(s, o, FD_OOB, 0); }
+    if ready & POLLOUT != 0 && state & CONNECTED != 0 { note(s, o, FD_WRITE, 0); }
+}
+
+/// Sets an event that the socket holds a reference to.
+fn signal_object<S: Sys>(s: &S, e: u64) {
+    crate::shared_object::begin(s, e, true);
+    poke(e + object::SIGNAL, 1);
+    crate::shared_object::end(s, e);
+    crate::sync::signal(s, e);
+}
+
+fn waiting_bytes<S: Sys>(s: &S, o: u64) -> u64 {
+    let v = scratch(s, 4);
+    poke32(v, 0);
+    match s.net(NET_CONTROL, fd(o), FIONREAD, v, 0, 0, 0) { Ok(_) => peek32(v), Err(_) => 0 }
+}
+
+// Moving bytes.
+
+/// The host's flags for Windows' flags of a receive or a send: MSG_OOB, MSG_PEEK and MSG_DONTROUTE are alike, and
+/// the rest the runtime does itself or has no use for.
+fn host_flags(flags: u64) -> u64 { flags & 7 }
+
+/// A msghdr for WSABUFs, copied, past the first `skip` bytes, with an address of the host's form or room for one.
+fn message<S: Sys>(s: &S, buffers: u64, count: u64, skip: u64, name: u64, name_size: u64, sending: bool) -> Result<u64, u64> {
+    let m = scratch(s, 48 + 16 * count);
+    fill(m, 0, 48);
+    let iov = m + 48;
+    let (mut n, mut skip, mut i) = (0u64, skip, 0u64);
+    while i < count {
+        let (length, at) = (peek32(buffers + 16 * i), peek(buffers + 16 * i + 8));
+        i += 1;
+        if skip >= length { skip -= length; continue; }
+        let Ok(p) = s.span(at + skip, length - skip, if sending { READ } else { WRITE }) else { return Err(14); };
+        poke(iov + 16 * n, p);
+        poke(iov + 16 * n + 8, length - skip);
+        skip = 0;
+        n += 1;
+    }
+    poke(m, name);
+    poke32(m + 8, name_size);
+    poke(m + 16, iov);
+    poke32(m + 24, n);
+    Ok(m)
+}
+
+/// Receives what there is now into WSABUFs: how many bytes, whether a datagram was cut short, and where it came
+/// from in the host's form when that is wanted. EAGAIN if nothing is there.
+fn receive<S: Sys>(s: &S, o: u64, buffers: u64, count: u64, flags: u64, want_from: bool) -> Result<(u64, bool, u64), u64> {
+    let stream = peek(record(o) + SR_TYPE) == 1;
+    // A receive of nothing on a stream waits until there is something, as Windows' does; the host's returns at once.
+    if stream && total(buffers, count) == 0 {
+        let ready = wait_for(s, fd(o), POLLIN, 0)?;
+        return if ready == 0 { Err(EAGAIN) } else { Ok((0, false, 0)) };
+    }
+    let from = if want_from { let a = scratch(s, 128); fill(a, 0, 128); a } else { 0 };
+    let m = message(s, buffers, count, 0, from, if want_from { 128 } else { 0 }, false)?;
+    let n = s.net(NET_RECEIVE_MESSAGE, fd(o), m, host_flags(flags), 0, 0, 0)?;
+    let truncated = !stream && peek32(m + 44) & MSG_TRUNC != 0;
+    Ok((n, truncated, if want_from && peek32(m + 8) != 0 { from } else { 0 }))
+}
+
+/// Receives into one buffer of the guest's.
+fn receive_into<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Result<u64, u64> {
+    let b = scratch(s, 16);
+    poke(b, size);
+    poke(b + 8, to);
+    match receive(s, o, b, 1, 0, false) { Ok((n, _, _)) => Ok(n), Err(e) => Err(e) }
+}
+
+/// Sends what it can now from WSABUFs, past the first `skip` bytes: how many went. A datagram socket that isn't
+/// connected sends to `to`, the host's form of an address; a stream ignores it, as Windows does.
+fn send_some<S: Sys>(s: &S, o: u64, buffers: u64, count: u64, skip: u64, flags: u64, to: u64, to_size: u64) -> Result<u64, u64> {
+    let datagram = peek(record(o) + SR_TYPE) != 1;
+    let (to, to_size) = if datagram { (to, to_size) } else { (0, 0) };
+    let m = message(s, buffers, count, skip, to, to_size, true)?;
+    match s.net(NET_SEND_MESSAGE, fd(o), m, host_flags(flags), 0, 0, 0) {
+        Ok(n) => Ok(n),
+        // The peer went, or this end shut: Windows tells them apart.
+        Err(EPIPE) => Err(if state_of(o) & SHUT_SEND != 0 { EPIPE } else { 54 }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Takes the next connection of a listening socket for AcceptEx into the socket that the request names, and writes
+/// both addresses after the data in its buffer. Whether the request is done: one that wants data first waits for it.
+fn accept_into<S: Sys>(s: &S, o: u64, q: u64) -> Result<bool, u64> {
+    let h = scratch(s, 128);
+    fill(h, 0, 128);
+    let size = scratch(s, 4);
+    poke32(size, 128);
+    let new = s.net(NET_ACCEPT, fd(o), h, size, 0, 0, 0)?;
+    let _ = set_int(s, new, SOL_SOCKET, SO_NOSIGPIPE, 1);
+    let other = peek(q + Q_OTHER);
+    if record(other) == 0 { let _ = s.net(NET_CLOSE, new, 0, 0, 0, 0, 0); return Err(9); }
+    if fd(other) != 0xFFFFFFFFFFFFFFFF { let _ = s.net(NET_CLOSE, fd(other), 0, 0, 0, 0, 0); }
+    poke(other + FD, new);
+    set_flag(other, CONNECTED | BOUND);
+    poke(record(other) + SR_CONNECTED_AT, s.now());
+    // The addresses, each in a slot that has 16 bytes more than the address, as AcceptEx's page asks.
+    let (buffer, data) = (peek(q + Q_BUFFER), peek(q + Q_SIZES));
+    let (local_room, remote_room) = (peek(q + Q_COUNT), peek(q + Q_FLAGS));
+    let mine = scratch(s, 128);
+    fill(mine, 0, 128);
+    poke32(size, 128);
+    let _ = s.net(NET_OWN_NAME, new, mine, size, 0, 0, 0);
+    let _ = put_address(s, mine, buffer + data, local_room);
+    let _ = put_address(s, h, buffer + data + local_room, remote_room);
+    if data == 0 { poke(q + Q_DONE, 0); return Ok(true); }
+    match receive_into(s, other, buffer, data) {
+        Ok(n) => { poke(q + Q_DONE, n); Ok(true) }
+        Err(EAGAIN) => { poke(q + Q_BUFFER, buffer); poke(q + Q_SIZES, data); Ok(false) }
+        Err(e) => Err(e),
+    }
+}
+
+// Waiting as a socket that blocks does.
+
+/// How long a call of a socket that blocks waits to read or write: SO_RCVTIMEO or SO_SNDTIMEO, or forever.
+fn patience(o: u64, reading: bool) -> u64 {
+    let ms = peek(record(o) + if reading { SR_RECEIVE_TIME } else { SR_SEND_TIME });
+    if ms == 0 { FOREVER } else { ms }
+}
+
+/// What a call that would wait does: WSAEWOULDBLOCK for a socket that doesn't block, else waits for `events` as
+/// long as the socket's time allows. Ok to try again.
+fn hold<S: Sys>(s: &S, o: u64, events: u64, reading: bool) -> Result<(), u64> {
+    if state_of(o) & NONBLOCKING != 0 { return Err(WSAEWOULDBLOCK); }
+    match wait_for(s, fd(o), events, patience(o, reading)) {
+        Ok(0) => Err(WSAETIMEDOUT),
+        Ok(_) => if record(o) == 0 { Err(WSAEINTR) } else { Ok(()) },
+        Err(e) => Err(wsa_error(e)),
+    }
+}
+
+/// A receive that returns when it has something: its count, and whether a datagram was cut short. WSAGetLastError's
+/// error if it fails.
+fn receive_now<S: Sys>(s: &S, o: u64, buffers: u64, count: u64, flags: u64, from: u64, from_size: u64) -> Result<(u64, bool), u64> {
+    if state_of(o) & SHUT_RECEIVE != 0 { return Err(WSAESHUTDOWN); }
+    if peek(record(o) + SR_TYPE) == 1 && state_of(o) & CONNECTED == 0 { return Err(WSAENOTCONN); }
+    // MSG_WAITALL on a stream fills the buffers unless the connection ends.
+    let all = flags & 8 != 0 && peek(record(o) + SR_TYPE) == 1 && state_of(o) & NONBLOCKING == 0;
+    let wanted_bytes = total(buffers, count);
+    let mut got = 0u64;
+    loop {
+        let (b, n_buffers) = if got == 0 { (buffers, count) } else { past(s, buffers, count, got) };
+        match receive(s, o, b, n_buffers, flags & !8, from != 0) {
+            Ok((n, truncated, address)) => {
+                if from != 0 && address != 0 { to_guest(s, address, from, from_size)?; }
+                rearm(s, o, if flags & 1 != 0 { FD_OOB } else { FD_READ });
+                got += n;
+                if !all || n == 0 || got >= wanted_bytes { return Ok((got, truncated)); }
+            }
+            Err(EAGAIN) => {
+                rearm(s, o, FD_READ);
+                if got != 0 && !all { return Ok((got, false)); }
+                hold(s, o, POLLIN, true)?;
+            }
+            Err(e) => { rearm(s, o, FD_READ); return if got != 0 { Ok((got, false)) } else { Err(wsa_error(e)) }; }
+        }
+    }
+}
+
+/// WSABUFs past their first `skip` bytes, in scratch memory.
+fn past<S: Sys>(s: &S, buffers: u64, count: u64, skip: u64) -> (u64, u64) {
+    let b = scratch(s, 16 * count + 16);
+    let (mut n, mut skip, mut i) = (0u64, skip, 0u64);
+    while i < count {
+        let length = peek32(buffers + 16 * i);
+        if skip >= length { skip -= length; } else {
+            poke(b + 16 * n, length - skip);
+            poke(b + 16 * n + 8, peek(buffers + 16 * i + 8) + skip);
+            skip = 0;
+            n += 1;
+        }
+        i += 1;
+    }
+    (b, n)
+}
+
+/// A send that returns when it has sent: all of it for a socket that blocks, what went for one that doesn't.
+fn send_now<S: Sys>(s: &S, o: u64, buffers: u64, count: u64, flags: u64, to: u64, to_size: u64) -> Result<u64, u64> {
+    if state_of(o) & SHUT_SEND != 0 { return Err(WSAESHUTDOWN); }
+    let stream = peek(record(o) + SR_TYPE) == 1;
+    if stream && state_of(o) & CONNECTED == 0 { return Err(WSAENOTCONN); }
+    let (host_to, host_size) = if to != 0 && !stream { to_host(s, to, to_size)? } else { (0, 0) };
+    let whole = total(buffers, count);
+    let mut sent = 0u64;
+    loop {
+        match send_some(s, o, buffers, count, sent, flags, host_to, host_size) {
+            Ok(n) => {
+                sent += n;
+                if sent >= whole || !stream || state_of(o) & NONBLOCKING != 0 { return Ok(sent); }
+            }
+            Err(EAGAIN) => {
+                // FD_WRITE is told again once it can send.
+                rearm(s, o, FD_WRITE);
+                if sent != 0 && state_of(o) & NONBLOCKING != 0 { return Ok(sent); }
+                hold(s, o, POLLOUT, false)?;
+            }
+            Err(e) => return if sent != 0 { Ok(sent) } else { Err(wsa_error(e)) },
+        }
+    }
+}
+
+/// A call that re-enables an event of WSAEventSelect: it may be recorded again, and is if it holds now.
+fn rearm<S: Sys>(s: &S, o: u64, event: u64) {
+    if record(o) == 0 { return; }
+    enable(o, event);
+    if peek(record(o) + SR_SELECTED) & event != 0 {
+        check_events(s, o);
+        let _ = watch(s, o);
+    }
+}
+
+// What ws2_32 exports.
+
+/// WSAStartup: versions 1.0 to 2.2. Each start needs its WSACleanup.
+pub fn WSAStartup<S: Sys>(s: &S, version: u64, data: u64) -> Answer {
+    let (major, minor) = (version & 0xFF, (version >> 8) & 0xFF);
+    if major == 0 { return Ok(WSAVERNOTSUPPORTED); }
+    let given = if major > 2 || (major == 2 && minor > 2) { 0x0202 } else { version & 0xFFFF };
+    if data == 0 { return Ok(WSAEFAULT); }
+    let Ok(p) = s.span(data, 408, WRITE) else { return Ok(WSAEFAULT); };
+    fill(p, 0, 408);
+    poke16(p, given);
+    poke16(p + 2, 0x0202);
+    // iMaxSockets and iMaxUdpDg, which only versions before 2 use.
+    poke16(p + 4, if major < 2 { 32767 } else { 0 });
+    poke16(p + 6, if major < 2 { 65467 } else { 0 });
+    let description = b"WinSock 2.0";
+    let mut i = 0usize;
+    while i < description.len() { poke8(p + 16 + i as u64, description[i] as u64); i += 1; }
+    let running = b"Running";
+    i = 0;
+    while i < running.len() { poke8(p + 273 + i as u64, running[i] as u64); i += 1; }
+    s.set_p(WSA_STARTED, s.p(WSA_STARTED) + 1);
+    Ok(0)
+}
+pub fn WSACleanup<S: Sys>(s: &S) -> Answer {
+    if s.p(WSA_STARTED) == 0 { return wsa_fail(s, WSANOTINITIALISED); }
+    s.set_p(WSA_STARTED, s.p(WSA_STARTED) - 1);
+    wsa_ok(s, 0)
+}
+pub fn WSAIsBlocking<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+pub fn socket<S: Sys>(s: &S, family: u64, kind: u64, protocol: u64) -> Answer { make(s, family, kind, protocol, 1) }
+/// WSASocketW: a socket from a WSAPROTOCOL_INFOW that WSADuplicateSocket filled takes the one that it duplicated.
+pub fn WSASocketW<S: Sys>(s: &S, family: u64, kind: u64, protocol: u64, info: u64, _group: u64, flags: u64) -> Answer {
+    if info != 0 {
+        if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(INVALID_SOCKET); }
+        let reserved = match s.r32(info + 112) { Ok(v) => v, Err(_) => { set_last_error(s, WSAEFAULT); return Ok(INVALID_SOCKET); } };
+        if reserved != 0 { return crate::winsock::take_shared(s, info, flags); }
+        let f = if signed32(family) == 0xFFFFFFFFFFFFFFFF { s.r32(info + 76)? } else { family };
+        let k = if signed32(kind) == 0xFFFFFFFFFFFFFFFF { s.r32(info + 88)? } else { kind };
+        let p = if signed32(protocol) == 0xFFFFFFFFFFFFFFFF { s.r32(info + 92)? } else { protocol };
+        return make(s, f, k, p, flags);
+    }
+    make(s, family, kind, protocol, flags)
+}
+pub fn WSASocketA<S: Sys>(s: &S, family: u64, kind: u64, protocol: u64, info: u64, group: u64, flags: u64) -> Answer {
+    // The two forms of WSAPROTOCOL_INFO are alike up to the name, which this doesn't read.
+    WSASocketW(s, family, kind, protocol, info, group, flags)
+}
+
+/// closesocket: the requests that wait end as cancelled, and their ports hear of it, before the handle goes.
+pub fn closesocket<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    cancel_all(s, o, 0);
+    if object::close(s, h) != SUCCESS { return wsa_fail(s, WSAENOTSOCK); }
+    wsa_ok(s, 0)
+}
+
+pub fn bind<S: Sys>(s: &S, h: u64, address: u64, size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    if state_of(o) & BOUND != 0 { return wsa_fail(s, WSAEINVAL); }
+    let (a, n) = match to_host(s, address, size & 0xFFFFFFFF) { Ok(x) => x, Err(e) => return wsa_fail(s, e) };
+    if peek8(a + 1) != host_family(peek(record(o) + SR_FAMILY)).unwrap_or(0) { return wsa_fail(s, WSAEFAULT); }
+    // Windows lets a socket take a port whose old connections linger, unless SO_EXCLUSIVEADDRUSE says no.
+    if peek(record(o) + SR_TYPE) == 1 && state_of(o) & EXCLUSIVE == 0 { let _ = set_int(s, fd(o), SOL_SOCKET, 4, 1); }
+    match s.net(NET_BIND, fd(o), a, n, 0, 0, 0) {
+        Ok(_) => { set_flag(o, BOUND); wsa_ok(s, 0) }
+        Err(e) => wsa_fail(s, wsa_error(e)),
+    }
+}
+
+pub fn listen<S: Sys>(s: &S, h: u64, backlog: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    if state_of(o) & BOUND == 0 { return wsa_fail(s, WSAEINVAL); }
+    if state_of(o) & CONNECTED != 0 { return wsa_fail(s, WSAEISCONN); }
+    if peek(record(o) + SR_TYPE) != 1 { return wsa_fail(s, WSAEOPNOTSUPP); }
+    // SOMAXCONN, and SOMAXCONN_HINT(n) which is -n.
+    let b = signed32(backlog);
+    let n = if b == 0x7FFFFFFF { 128 } else if b >= 0x8000000000000000 { least(0u64.wrapping_sub(b), 0xFFFF) } else { b };
+    match s.net(NET_LISTEN, fd(o), n, 0, 0, 0, 0) {
+        Ok(_) => { set_flag(o, LISTENING); check_events(s, o); let _ = watch(s, o); wsa_ok(s, 0) }
+        Err(e) => wsa_fail(s, wsa_error(e)),
+    }
+}
+
+/// accept: a new socket like the listening one, which also selects the same events of WSAEventSelect.
+pub fn accept<S: Sys>(s: &S, h: u64, address: u64, size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(INVALID_SOCKET); } };
+    if state_of(o) & LISTENING == 0 { set_last_error(s, WSAEINVAL); return Ok(INVALID_SOCKET); }
+    let a = scratch(s, 128);
+    let n = scratch(s, 4);
+    loop {
+        fill(a, 0, 128);
+        poke32(n, 128);
+        match s.net(NET_ACCEPT, fd(o), a, n, 0, 0, 0) {
+            Ok(new) => {
+                rearm(s, o, FD_ACCEPT);
+                let r = record(o);
+                let state = state_of(o) & (NONBLOCKING | OVERLAPPED);
+                let _ = set_int(s, new, SOL_SOCKET, SO_NOSIGPIPE, 1);
+                let handle = match wrap(s, new, peek(r + SR_FAMILY), peek(r + SR_TYPE), peek(r + SR_PROTOCOL), state | CONNECTED | BOUND, false) {
+                    Ok(x) => x,
+                    Err(e) => { set_last_error(s, e); return Ok(INVALID_SOCKET); }
+                };
+                let c = object::get(s, handle, FILE).unwrap_or(0);
+                poke(record(c) + SR_CONNECTED_AT, s.now());
+                if let Err(e) = to_guest(s, a, address, size) {
+                    let _ = object::close(s, handle);
+                    set_last_error(s, e);
+                    return Ok(INVALID_SOCKET);
+                }
+                if peek(r + SR_SELECTED) != 0 {
+                    poke(record(c) + SR_SELECTED, peek(r + SR_SELECTED));
+                    let e = peek(r + SR_EVENT);
+                    if e != 0 { poke(e + COUNT, peek(e + COUNT) + 1); poke(record(c) + SR_EVENT, e); }
+                    check_events(s, c);
+                    let _ = watch(s, c);
+                }
+                set_last_error(s, 0);
+                return Ok(handle);
+            }
+            Err(EAGAIN) => {
+                rearm(s, o, FD_ACCEPT);
+                if let Err(e) = hold(s, o, POLLIN, true) { set_last_error(s, e); return Ok(INVALID_SOCKET); }
+            }
+            Err(EINTR) => {}
+            Err(e) => { set_last_error(s, wsa_error(e)); return Ok(INVALID_SOCKET); }
+        }
+    }
+}
+/// WSAAccept. Partial: a condition function isn't asked; every connection is accepted.
+pub fn WSAAccept<S: Sys>(s: &S, h: u64, address: u64, size: u64, _condition: u64, _data: u64) -> Answer { accept(s, h, address, size) }
+
+/// connect: one that blocks waits for the connection; one that doesn't says WSAEWOULDBLOCK and tells later.
+pub fn connect<S: Sys>(s: &S, h: u64, address: u64, size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    if settle_connect(s, o) { return wsa_fail(s, WSAEALREADY); }
+    let stream = peek(record(o) + SR_TYPE) == 1;
+    if stream && state_of(o) & CONNECTED != 0 { return wsa_fail(s, WSAEISCONN); }
+    if state_of(o) & LISTENING != 0 { return wsa_fail(s, WSAEINVAL); }
+    let (a, n) = match to_host(s, address, size & 0xFFFFFFFF) { Ok(x) => x, Err(e) => return wsa_fail(s, e) };
+    poke(record(o) + SR_ERROR, 0);
+    match s.net(NET_CONNECT, fd(o), a, n, 0, 0, 0) {
+        Ok(_) => {
+            set_flag(o, CONNECTED | BOUND);
+            poke(record(o) + SR_CONNECTED_AT, s.now());
+            if state_of(o) & NONBLOCKING != 0 { set_flag(o, CONNECT_ASKED); clear_flag(o, CONNECT_TOLD); }
+            check_events(s, o);
+            let _ = watch(s, o);
+            wsa_ok(s, 0)
+        }
+        Err(EINPROGRESS) | Err(EINTR) => {
+            set_flag(o, CONNECTING | BOUND);
+            if state_of(o) & NONBLOCKING != 0 {
+                set_flag(o, CONNECT_ASKED);
+                clear_flag(o, CONNECT_TOLD);
+                let _ = watch(s, o);
+                return wsa_fail(s, WSAEWOULDBLOCK);
+            }
+            let ms = patience(o, false);
+            match wait_for(s, fd(o), POLLOUT, ms) {
+                Ok(0) => { clear_flag(o, CONNECTING); wsa_fail(s, WSAETIMEDOUT) }
+                Ok(_) => { let e = connect_result(s, o); if e == 0 { wsa_ok(s, 0) } else { wsa_fail(s, wsa_error(e)) } }
+                Err(e) => wsa_fail(s, wsa_error(e)),
+            }
+        }
+        Err(e) => wsa_fail(s, wsa_error(e)),
+    }
+}
+/// WSAConnect. Partial: there is no quality of service, and no data goes with the connection.
+pub fn WSAConnect<S: Sys>(s: &S, h: u64, address: u64, size: u64, _out: u64, _in: u64, _sqos: u64, _gqos: u64) -> Answer { connect(s, h, address, size) }
+
+pub fn shutdown<S: Sys>(s: &S, h: u64, how: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let how = how & 0xFFFFFFFF;
+    if how > 2 { return wsa_fail(s, WSAEINVAL); }
+    match s.net(NET_SHUTDOWN, fd(o), how, 0, 0, 0, 0) {
+        Ok(_) => {
+            if how != 1 { set_flag(o, SHUT_RECEIVE); }
+            if how != 0 { set_flag(o, SHUT_SEND); }
+            wsa_ok(s, 0)
+        }
+        Err(e) => wsa_fail(s, wsa_error(e)),
+    }
+}
+
+/// One WSABUF in scratch memory.
+fn one_buffer<S: Sys>(s: &S, at: u64, size: u64) -> u64 {
+    let b = scratch(s, 16);
+    poke(b, size & 0xFFFFFFFF);
+    poke(b + 8, at);
+    b
+}
+
+pub fn recv<S: Sys>(s: &S, h: u64, to: u64, size: u64, flags: u64) -> Answer { recvfrom(s, h, to, size, flags, 0, 0) }
+pub fn recvfrom<S: Sys>(s: &S, h: u64, to: u64, size: u64, flags: u64, from: u64, from_size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    if signed32(size) >= 0x8000000000000000 { return wsa_fail(s, WSAEINVAL); }
+    match receive_now(s, o, one_buffer(s, to, size), 1, flags & 0xFFFFFFFF, from, from_size) {
+        Ok((_, true)) => wsa_fail(s, WSAEMSGSIZE),
+        Ok((n, false)) => wsa_ok(s, n),
+        Err(e) => wsa_fail(s, e),
+    }
+}
+pub fn send<S: Sys>(s: &S, h: u64, from: u64, size: u64, flags: u64) -> Answer { sendto(s, h, from, size, flags, 0, 0) }
+pub fn sendto<S: Sys>(s: &S, h: u64, from: u64, size: u64, flags: u64, to: u64, to_size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    if signed32(size) >= 0x8000000000000000 { return wsa_fail(s, WSAEINVAL); }
+    match send_now(s, o, one_buffer(s, from, size), 1, flags & 0xFFFFFFFF, to, to_size & 0xFFFFFFFF) {
+        Ok(n) => wsa_ok(s, n),
+        Err(e) => wsa_fail(s, e),
+    }
+}
+
+/// WSARecv and WSARecvFrom, which may be overlapped.
+fn wsa_receive<S: Sys>(s: &S, h: u64, buffers: u64, count: u64, got: u64, flags_at: u64, from: u64, from_size: u64, overlapped: u64, routine: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let count = count & 0xFFFFFFFF;
+    let b = match copy_buffers(s, buffers, count) { Ok(b) => b, Err(e) => return wsa_fail(s, e) };
+    receive_request(s, o, b, count, got, flags_at, from, from_size, overlapped, routine)
+}
+/// The same with WSABUFs that it has copied, which it lets go of.
+fn receive_request<S: Sys>(s: &S, o: u64, b: u64, count: u64, got: u64, flags_at: u64, from: u64, from_size: u64, overlapped: u64, routine: u64) -> Answer {
+    let flags = if flags_at == 0 { 0 } else { match s.r32(flags_at) { Ok(f) => f, Err(_) => { give_back(b); return wsa_fail(s, WSAEFAULT); } } };
+    if overlapped == 0 {
+        let r = receive_now(s, o, b, count, flags, from, from_size);
+        give_back(b);
+        return match r {
+            Ok((n, truncated)) => {
+                let _ = s.want32(got, n);
+                if flags_at != 0 { let _ = s.w32(flags_at, if truncated { 0x8000 } else { 0 }); }
+                if truncated { wsa_fail(s, WSAEMSGSIZE) } else { wsa_ok(s, 0) }
+            }
+            Err(e) => wsa_fail(s, e),
+        };
+    }
+    if state_of(o) & SHUT_RECEIVE != 0 { give_back(b); return wsa_fail(s, WSAESHUTDOWN); }
+    // A request goes behind those that wait already.
+    if peek(record(o) + SR_READS) == 0 {
+        match receive(s, o, b, count, flags, from != 0) {
+            Ok((n, truncated, address)) => {
+                give_back(b);
+                if from != 0 && address != 0 { let _ = to_guest(s, address, from, from_size); }
+                let _ = s.want32(got, n);
+                if flags_at != 0 { let _ = s.w32(flags_at, if truncated { 0x8000 } else { 0 }); }
+                let status = if truncated { BUFFER_OVERFLOW } else { SUCCESS };
+                finish_request(s, o, overlapped, routine, s.thread(), status, n, 0, false);
+                rearm(s, o, FD_READ);
+                return if truncated { wsa_fail(s, WSAEMSGSIZE) } else { wsa_ok(s, 0) };
+            }
+            Err(EAGAIN) => {}
+            Err(e) => {
+                give_back(b);
+                let _ = s.w64(overlapped, status_of(e));
+                return wsa_fail(s, wsa_error(e));
+            }
+        }
+    }
+    let q = new_request(s, o, K_RECEIVE, overlapped, routine);
+    poke(q + Q_BUFFERS, b);
+    poke(q + Q_COUNT, count);
+    poke(q + Q_FLAGS, flags);
+    poke(q + Q_ADDRESS, from);
+    poke(q + Q_ADDRESS_SIZE, from_size);
+    if !enqueue(s, o, SR_READS, q) { free_request(q); return wsa_fail(s, WSAENOBUFS); }
+    wsa_fail(s, WSA_IO_PENDING)
+}
+pub fn WSARecv<S: Sys>(s: &S, h: u64, buffers: u64, count: u64, got: u64, flags: u64, overlapped: u64, routine: u64) -> Answer {
+    wsa_receive(s, h, buffers, count, got, flags, 0, 0, overlapped, routine)
+}
+pub fn WSARecvFrom<S: Sys>(s: &S, h: u64, buffers: u64, count: u64, got: u64, flags: u64, from: u64, from_size: u64, overlapped: u64, routine: u64) -> Answer {
+    wsa_receive(s, h, buffers, count, got, flags, from, from_size, overlapped, routine)
+}
+
+/// WSASend and WSASendTo, which may be overlapped. An overlapped send on a stream ends when all of it went.
+fn wsa_send<S: Sys>(s: &S, h: u64, buffers: u64, count: u64, sent: u64, flags: u64, to: u64, to_size: u64, overlapped: u64, routine: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let (count, flags) = (count & 0xFFFFFFFF, flags & 0xFFFFFFFF);
+    let b = match copy_buffers(s, buffers, count) { Ok(b) => b, Err(e) => return wsa_fail(s, e) };
+    send_request(s, o, b, count, sent, flags, to, to_size, overlapped, routine)
+}
+/// The same with WSABUFs that it has copied, which it lets go of.
+fn send_request<S: Sys>(s: &S, o: u64, b: u64, count: u64, sent: u64, flags: u64, to: u64, to_size: u64, overlapped: u64, routine: u64) -> Answer {
+    if overlapped == 0 {
+        let r = send_now(s, o, b, count, flags, to, to_size & 0xFFFFFFFF);
+        give_back(b);
+        return match r { Ok(n) => { let _ = s.want32(sent, n); wsa_ok(s, 0) } Err(e) => wsa_fail(s, e) };
+    }
+    if state_of(o) & SHUT_SEND != 0 { give_back(b); return wsa_fail(s, WSAESHUTDOWN); }
+    let stream = peek(record(o) + SR_TYPE) == 1;
+    if stream && state_of(o) & CONNECTED == 0 && state_of(o) & CONNECTING == 0 { give_back(b); return wsa_fail(s, WSAENOTCONN); }
+    let (host_to, host_size) = if to != 0 && !stream {
+        match to_host(s, to, to_size & 0xFFFFFFFF) { Ok(x) => x, Err(e) => { give_back(b); return wsa_fail(s, e); } }
+    } else { (0, 0) };
+    let whole = total(b, count);
+    let mut done = 0u64;
+    if peek(record(o) + SR_WRITES) == 0 && state_of(o) & CONNECTING == 0 {
+        match send_some(s, o, b, count, 0, flags, host_to, host_size) {
+            Ok(n) => {
+                done = n;
+                if n >= whole || !stream {
+                    give_back(b);
+                    let _ = s.want32(sent, n);
+                    finish_request(s, o, overlapped, routine, s.thread(), SUCCESS, n, 0, false);
+                    return wsa_ok(s, 0);
+                }
+            }
+            Err(EAGAIN) => {}
+            Err(e) => {
+                give_back(b);
+                let _ = s.w64(overlapped, status_of(e));
+                return wsa_fail(s, wsa_error(e));
+            }
+        }
+    }
+    let q = new_request(s, o, K_SEND, overlapped, routine);
+    poke(q + Q_BUFFERS, b);
+    poke(q + Q_COUNT, count);
+    poke(q + Q_FLAGS, flags);
+    poke(q + Q_DONE, done);
+    if host_to != 0 {
+        let kept = keep(host_size);
+        copy(kept, host_to, host_size);
+        poke(q + Q_ADDRESS, kept);
+        poke(q + Q_ADDRESS_SIZE, host_size);
+    }
+    if !enqueue(s, o, SR_WRITES, q) { free_request(q); return wsa_fail(s, WSAENOBUFS); }
+    wsa_fail(s, WSA_IO_PENDING)
+}
+pub fn WSASend<S: Sys>(s: &S, h: u64, buffers: u64, count: u64, sent: u64, flags: u64, overlapped: u64, routine: u64) -> Answer {
+    wsa_send(s, h, buffers, count, sent, flags, 0, 0, overlapped, routine)
+}
+pub fn WSASendTo<S: Sys>(s: &S, h: u64, buffers: u64, count: u64, sent: u64, flags: u64, to: u64, to_size: u64, overlapped: u64, routine: u64) -> Answer {
+    wsa_send(s, h, buffers, count, sent, flags, to, to_size, overlapped, routine)
+}
+
+/// WSAGetOverlappedResult: TRUE with the count and flags of a request that ended well, FALSE with its error.
+pub fn WSAGetOverlappedResult<S: Sys>(s: &S, h: u64, overlapped: u64, count: u64, wait: u64, flags: u64) -> Answer {
+    if let Err(e) = socket_of(s, h) { set_last_error(s, e); return Ok(0); }
+    if !crate::named_pipe::wait_for(s, overlapped, wait & 0xFF != 0)? { set_last_error(s, WSA_IO_INCOMPLETE); return Ok(0); }
+    let status = s.r64(overlapped)?;
+    s.want32(count, s.r64(overlapped + 8)?)?;
+    s.want32(flags, s.r32(overlapped + 16)?)?;
+    let error = wsa_of_status(status);
+    if error == 0 { set_last_error(s, 0); Ok(1) } else { set_last_error(s, error); Ok(0) }
+}
+
+pub fn getsockname<S: Sys>(s: &S, h: u64, to: u64, size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    if state_of(o) & (BOUND | CONNECTED | CONNECTING) == 0 { return wsa_fail(s, WSAEINVAL); }
+    name_of(s, o, NET_OWN_NAME, to, size)
+}
+pub fn getpeername<S: Sys>(s: &S, h: u64, to: u64, size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    name_of(s, o, NET_PEER_NAME, to, size)
+}
+fn name_of<S: Sys>(s: &S, o: u64, what: u64, to: u64, size: u64) -> Answer {
+    if to == 0 { return wsa_fail(s, WSAEFAULT); }
+    let a = scratch(s, 128);
+    fill(a, 0, 128);
+    let n = scratch(s, 4);
+    poke32(n, 128);
+    match s.net(what, fd(o), a, n, 0, 0, 0) {
+        Ok(_) => match to_guest(s, a, to, size) { Ok(_) => wsa_ok(s, 0), Err(e) => wsa_fail(s, e) },
+        Err(e) => wsa_fail(s, wsa_error(e)),
+    }
+}
+
+// Options.
+
+/// The host's level and name for an option of Windows', when the two differ only in number.
+fn host_option(level: u64, name: u64) -> Option<(u64, u64)> {
+    match level {
+        SOL_SOCKET => match name {
+            1 | 2 | 4 | 8 | 0x10 | 0x20 | 0x40 | 0x100 | 0x1001 | 0x1002 | 0x1003 | 0x1004 | 0x1008 => Some((level, name)),
+            _ => None,
+        },
+        // TCP_NODELAY; TCP_MAXSEG; TCP_KEEPALIVE, which Windows calls TCP_KEEPIDLE too; TCP_KEEPCNT; TCP_KEEPINTVL;
+        // TCP_FASTOPEN.
+        6 => match name { 1 => Some((6, 1)), 4 => Some((6, 2)), 3 => Some((6, 0x10)), 16 => Some((6, 0x102)), 17 => Some((6, 0x101)), 15 => Some((6, 0x105)), _ => None },
+        // IP_OPTIONS to IP_TTL, the multicast options, IP_DONTFRAGMENT, IP_PKTINFO, IP_RECVTTL and IP_RECVTOS.
+        0 => match name {
+            1 | 2 | 3 | 4 | 9 | 10 | 11 | 12 | 13 => Some((0, name)),
+            14 => Some((0, 28)), 19 => Some((0, 26)), 21 => Some((0, 24)), 40 => Some((0, 27)),
+            _ => None,
+        },
+        // IPV6_UNICAST_HOPS, the multicast options, IPV6_V6ONLY, IPV6_PKTINFO and IPV6_RECVTCLASS.
+        41 => match name {
+            4 | 9 | 10 | 11 | 12 | 13 | 27 => Some((41, name)),
+            19 => Some((41, 46)), 40 => Some((41, 35)), 21 => Some((41, 37)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn setsockopt<S: Sys>(s: &S, h: u64, level: u64, name: u64, value: u64, size: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let (level, name, size) = (level & 0xFFFFFFFF, name & 0xFFFFFFFF, size & 0xFFFFFFFF);
+    if value == 0 && size != 0 { return wsa_fail(s, WSAEFAULT); }
+    let Ok(p) = s.span(value, size, READ) else { return wsa_fail(s, WSAEFAULT); };
+    // Most of Windows' options that are a BOOL or a DWORD may be given in fewer bytes.
+    let int = if size >= 4 { peek32(p) } else if size == 2 { peek16(p) } else if size == 1 { peek8(p) } else { 0 };
+    let r = record(o);
+    if level == SOL_SOCKET {
+        match name {
+            // SO_RCVTIMEO and SO_SNDTIMEO, in milliseconds, which the runtime keeps.
+            0x1006 => { if size < 4 { return wsa_fail(s, WSAEFAULT); } poke(r + SR_RECEIVE_TIME, int); return wsa_ok(s, 0); }
+            0x1005 => { if size < 4 { return wsa_fail(s, WSAEFAULT); } poke(r + SR_SEND_TIME, int); return wsa_ok(s, 0); }
+            // SO_LINGER: two shorts on Windows, two ints on the host.
+            0x80 => {
+                if size < 4 { return wsa_fail(s, WSAEFAULT); }
+                let v = scratch(s, 8);
+                poke32(v, peek16(p));
+                poke32(v + 4, peek16(p + 2));
+                return match s.net(NET_SET_OPTION, fd(o), SOL_SOCKET, 0x80, v, 8, 0) { Ok(_) => wsa_ok(s, 0), Err(e) => wsa_fail(s, wsa_error(e)) };
+            }
+            // SO_DONTLINGER.
+            0xFFFFFF7F => {
+                let v = scratch(s, 8);
+                poke32(v, if int != 0 { 0 } else { 1 });
+                poke32(v + 4, 0);
+                let _ = s.net(NET_SET_OPTION, fd(o), SOL_SOCKET, 0x80, v, 8, 0);
+                return wsa_ok(s, 0);
+            }
+            // SO_EXCLUSIVEADDRUSE: no other socket may take the port, which is the host's way without SO_REUSEADDR.
+            0xFFFFFFFB => {
+                if int != 0 { set_flag(o, EXCLUSIVE); let _ = set_int(s, fd(o), SOL_SOCKET, 4, 0); } else { clear_flag(o, EXCLUSIVE); }
+                return wsa_ok(s, 0);
+            }
+            // SO_REUSEADDR lets datagram sockets share a port too, as multicast programs expect.
+            4 => {
+                if state_of(o) & EXCLUSIVE != 0 && int != 0 { return wsa_fail(s, WSAEINVAL); }
+                if peek(r + SR_TYPE) != 1 { let _ = set_int(s, fd(o), SOL_SOCKET, 0x200, if int != 0 { 1 } else { 0 }); }
+                return match set_int(s, fd(o), SOL_SOCKET, 4, if int != 0 { 1 } else { 0 }) { Ok(_) => wsa_ok(s, 0), Err(e) => wsa_fail(s, wsa_error(e)) };
+            }
+            // SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, SO_CONDITIONAL_ACCEPT, SO_PAUSE_ACCEPT,
+            // SO_RANDOMIZE_PORT, SO_PORT_SCALABILITY and SO_REUSE_UNICASTPORT: what they ask is so already, or the
+            // host decides it.
+            0x700B | 0x7010 | 0x3002 | 0x3003 | 0x3005 | 0x3006 | 0x3007 => return wsa_ok(s, 0),
+            _ => {}
+        }
+    }
+    // IP_UNICAST_IF and IPV6_UNICAST_IF: an interface by its index, for IPv4 in network order.
+    if (level == 0 || level == 41) && name == 31 {
+        let index = if level == 0 { swap32(int) } else { int };
+        return match set_int(s, fd(o), level, if level == 0 { 25 } else { 125 }, index) { Ok(_) => wsa_ok(s, 0), Err(e) => wsa_fail(s, wsa_error(e)) };
+    }
+    // UDP_NOCHECKSUM, IP_MTU_DISCOVER and TCP_NOURG: the host does its own.
+    if (level == 17 && name == 1) || (level == 0 && name == 71) || (level == 6 && name == 7) { return wsa_ok(s, 0); }
+    let Some((host_level, host_name)) = host_option(level, name) else { return wsa_fail(s, WSAENOPROTOOPT); };
+    // The host takes the multicast TTL and loop as an int too.
+    let given = if size < 4 && size > 0 { let v = scratch(s, 4); poke32(v, int); (v, 4) } else { (p, size) };
+    match s.net(NET_SET_OPTION, fd(o), host_level, host_name, given.0, given.1, 0) {
+        Ok(_) => wsa_ok(s, 0),
+        Err(e) => wsa_fail(s, if e == 42 { WSAENOPROTOOPT } else { wsa_error(e) }),
+    }
+}
+
+pub fn getsockopt<S: Sys>(s: &S, h: u64, level: u64, name: u64, value: u64, size_at: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let (level, name) = (level & 0xFFFFFFFF, name & 0xFFFFFFFF);
+    let Ok(room) = s.r32(size_at) else { return wsa_fail(s, WSAEFAULT); };
+    let r = record(o);
+    if level == SOL_SOCKET {
+        match name {
+            0x1006 => return give_int(s, value, size_at, room, peek(r + SR_RECEIVE_TIME)),
+            0x1005 => return give_int(s, value, size_at, room, peek(r + SR_SEND_TIME)),
+            // SO_TYPE and SO_ACCEPTCONN, which the runtime knows.
+            0x1008 => return give_int(s, value, size_at, room, peek(r + SR_TYPE)),
+            2 => return give_int(s, value, size_at, room, if state_of(o) & LISTENING != 0 { 1 } else { 0 }),
+            // SO_ERROR: a connection that failed, else what the host has.
+            SO_ERROR => {
+                let kept = peek(r + SR_ERROR);
+                poke(r + SR_ERROR, 0);
+                if kept != 0 { return give_int(s, value, size_at, room, kept); }
+                let e = get_int(s, fd(o), SOL_SOCKET, SO_ERROR).unwrap_or(0);
+                return give_int(s, value, size_at, room, if e == 0 { 0 } else { wsa_error(e) });
+            }
+            0xFFFFFFFB => return give_int(s, value, size_at, room, if state_of(o) & EXCLUSIVE != 0 { 1 } else { 0 }),
+            0x80 | 0xFFFFFF7F => {
+                let v = scratch(s, 8);
+                poke(v, 0);
+                let n = scratch(s, 4);
+                poke32(n, 8);
+                let _ = s.net(NET_GET_OPTION, fd(o), SOL_SOCKET, 0x80, v, n, 0);
+                if name == 0xFFFFFF7F { return give_int(s, value, size_at, room, if peek32(v) == 0 { 1 } else { 0 }); }
+                if room < 4 { return wsa_fail(s, WSAEFAULT); }
+                if s.w16(value, peek32(v)).is_err() || s.w16(value + 2, peek32(v + 4)).is_err() { return wsa_fail(s, WSAEFAULT); }
+                let _ = s.w32(size_at, 4);
+                return wsa_ok(s, 0);
+            }
+            // SO_CONNECT_TIME: seconds since it connected, or 0xFFFFFFFF.
+            0x700C => {
+                let at = peek(r + SR_CONNECTED_AT);
+                return give_int(s, value, size_at, room, if at == 0 || state_of(o) & CONNECTED == 0 { 0xFFFFFFFF } else { (s.now() - at) / 10000000 });
+            }
+            // SO_MAX_MSG_SIZE: a datagram's most, or none for a stream.
+            0x2003 => return give_int(s, value, size_at, room, if peek(r + SR_TYPE) == 1 { 0xFFFFFFFF } else if peek(r + SR_FAMILY) == AF_INET6 { 65527 } else { 65507 }),
+            // SO_GROUP_ID and SO_GROUP_PRIORITY.
+            0x2001 | 0x2002 => return give_int(s, value, size_at, room, 0),
+            // SO_PROTOCOL_INFOW and SO_PROTOCOL_INFOA.
+            0x2005 | 0x2004 => {
+                let size = if name == 0x2005 { 628 } else { 372 };
+                if room < size { let _ = s.w32(size_at, size); return wsa_fail(s, WSAEFAULT); }
+                if protocol_info(s, o, value, name == 0x2005).is_err() { return wsa_fail(s, WSAEFAULT); }
+                let _ = s.w32(size_at, size);
+                return wsa_ok(s, 0);
+            }
+            _ => {}
+        }
+    }
+    let Some((host_level, host_name)) = host_option(level, name) else { return wsa_fail(s, WSAENOPROTOOPT); };
+    let v = scratch(s, 64);
+    fill(v, 0, 64);
+    let n = scratch(s, 4);
+    poke32(n, least(room, 64));
+    match s.net(NET_GET_OPTION, fd(o), host_level, host_name, v, n, 0) {
+        Ok(_) => {
+            // A BOOL or an int: Windows gives 4 bytes, and 1 for a true BOOL as the host does.
+            let got = least(peek32(n), room);
+            if s.give(value, v, got).is_err() { return wsa_fail(s, WSAEFAULT); }
+            let _ = s.w32(size_at, got);
+            wsa_ok(s, 0)
+        }
+        Err(e) => wsa_fail(s, if e == 42 { WSAENOPROTOOPT } else { wsa_error(e) }),
+    }
+}
+
+/// getsockopt's answer that is an int.
+fn give_int<S: Sys>(s: &S, value: u64, size_at: u64, room: u64, v: u64) -> Answer {
+    if room < 4 { return wsa_fail(s, WSAEFAULT); }
+    if s.w32(value, v).is_err() { return wsa_fail(s, WSAEFAULT); }
+    let _ = s.w32(size_at, 4);
+    wsa_ok(s, 0)
+}
+
+/// The bytes of 32 bits the other way round.
+fn swap32(v: u64) -> u64 { ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | ((v >> 24) & 0xFF) }
+fn swap16(v: u64) -> u64 { ((v & 0xFF) << 8) | ((v >> 8) & 0xFF) }
+
+/// A WSAPROTOCOL_INFO of the socket's kind, as the catalog of Microsoft's own providers describes it.
+fn protocol_info<S: Sys>(s: &S, o: u64, to: u64, wide: bool) -> Result<(), Fault> {
+    let size = if wide { 628 } else { 372 };
+    let p = s.span(to, size, WRITE)?;
+    fill(p, 0, size);
+    let r = record(o);
+    let (family, kind) = (peek(r + SR_FAMILY), peek(r + SR_TYPE));
+    let protocol = if peek(r + SR_PROTOCOL) != 0 { peek(r + SR_PROTOCOL) } else if kind == 1 { 6 } else if kind == 2 { 17 } else { 0 };
+    // XP1_GUARANTEED_DELIVERY, ORDER, GRACEFUL_CLOSE, EXPEDITED_DATA and IFS_HANDLES for a stream;
+    // XP1_CONNECTIONLESS, MESSAGE_ORIENTED, SUPPORT_BROADCAST, SUPPORT_MULTIPOINT and IFS_HANDLES for datagrams.
+    poke32(p, if kind == 1 { 0x20066 } else { 0x20609 });
+    // PFL_MATCHES_PROTOCOL_ZERO.
+    poke32(p + 16, 8);
+    // The provider: the GUID that the Microsoft providers of TCP/IP share.
+    poke32(p + 20, 0xE70F1AA0);
+    poke16(p + 24, 0xAB8B);
+    poke16(p + 26, 0x11CF);
+    poke(p + 28, 0x92A1485F8000A38C);
+    poke32(p + 36, if family == AF_INET6 { 1009 } else { 1001 } + kind);
+    // A chain of one: a base provider.
+    poke32(p + 40, 1);
+    poke32(p + 72, 2);
+    poke32(p + 76, family);
+    poke32(p + 80, if family == AF_INET6 { 28 } else { 16 });
+    poke32(p + 84, if family == AF_INET6 { 28 } else { 16 });
+    poke32(p + 88, kind);
+    poke32(p + 92, protocol);
+    // BIGENDIAN.
+    poke32(p + 100, 0);
+    poke32(p + 108, if kind == 1 { 0 } else { 65467 });
+    let name: &[u8] = if kind == 1 { if family == AF_INET6 { b"MSAFD Tcpip [TCP/IPv6]" } else { b"MSAFD Tcpip [TCP/IP]" } }
+        else if kind == 2 { if family == AF_INET6 { b"MSAFD Tcpip [UDP/IPv6]" } else { b"MSAFD Tcpip [UDP/IP]" } }
+        else if family == AF_INET6 { b"MSAFD Tcpip [RAW/IPv6]" } else { b"MSAFD Tcpip [RAW/IP]" };
+    let mut i = 0usize;
+    while i < name.len() {
+        if wide { poke16(p + 116 + 2 * i as u64, name[i] as u64); } else { poke8(p + 116 + i as u64, name[i] as u64); }
+        i += 1;
+    }
+    Ok(())
+}
+
+// Controls.
+
+/// FIONBIO, FIONREAD and SIOCATMARK, of ioctlsocket and WSAIoctl.
+fn control<S: Sys>(s: &S, o: u64, code: u64, value: u64) -> Result<u64, u64> {
+    match code {
+        FIONBIO => {
+            // A socket that selects events can't be made to block again.
+            if value == 0 && peek(record(o) + SR_SELECTED) != 0 { return Err(WSAEINVAL); }
+            if value != 0 { set_flag(o, NONBLOCKING); } else { clear_flag(o, NONBLOCKING); }
+            Ok(0)
+        }
+        FIONREAD => Ok(if state_of(o) & LISTENING != 0 { 0 } else { waiting_bytes(s, o) }),
+        SIOCATMARK => {
+            let v = scratch(s, 4);
+            poke32(v, 0);
+            let _ = s.net(NET_CONTROL, fd(o), SIOCATMARK, v, 0, 0, 0);
+            // TRUE when no urgent data waits.
+            Ok(if peek32(v) != 0 || wait_for(s, fd(o), POLLPRI, 0).unwrap_or(0) & POLLPRI == 0 { 1 } else { 0 })
+        }
+        _ => Err(WSAEINVAL),
+    }
+}
+
+pub fn ioctlsocket<S: Sys>(s: &S, h: u64, code: u64, value: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let Ok(v) = s.r32(value) else { return wsa_fail(s, WSAEFAULT); };
+    match control(s, o, code & 0xFFFFFFFF, v) {
+        Ok(r) => { if code & 0xFFFFFFFF != FIONBIO && s.w32(value, r).is_err() { return wsa_fail(s, WSAEFAULT); } wsa_ok(s, 0) }
+        Err(e) => wsa_fail(s, e),
+    }
+}
+
+/// The GUIDs of the extensions that SIO_GET_EXTENSION_FUNCTION_POINTER gives, as two halves, and their names.
+const EXTENSIONS: [(u64, u64, &[u8]); 7] = [
+    (0x11CFCBACB5367DF1, 0x92A1485F8000CA95, b"AcceptEx"),
+    (0x4660DDF325A207B9, 0x3E06748CE576E98E, b"ConnectEx"),
+    (0x11CFCBACB5367DF2, 0x92A1485F8000CA95, b"GetAcceptExSockaddrs"),
+    (0x436F86307FDA2E11, 0xC5EFEEA636F531A0, b"DisconnectEx"),
+    (0x436B6F1FF689D7C8, 0x22C351E34FE5538A, b"WSARecvMsg"),
+    (0x43CA754FA441E712, 0x6D60CF44EE0DA784, b"WSASendMsg"),
+    (0x11CFCBACB5367DF0, 0x92A1485F8000CA95, b"TransmitFile"),
+];
+
+pub fn WSAIoctl<S: Sys>(s: &S, h: u64, code: u64, input: u64, in_size: u64, output: u64, out_size: u64, returned: u64, overlapped: u64, routine: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let (code, in_size, out_size) = (code & 0xFFFFFFFF, in_size & 0xFFFFFFFF, out_size & 0xFFFFFFFF);
+    let mut written = 0u64;
+    match code {
+        // SIO_GET_EXTENSION_FUNCTION_POINTER.
+        0xC8000006 => {
+            if in_size < 16 || out_size < 8 { return wsa_fail(s, WSAEFAULT); }
+            let (Ok(low), Ok(high)) = (s.r64(input), s.r64(input + 8)) else { return wsa_fail(s, WSAEFAULT); };
+            let mut found = 0u64;
+            let mut i = 0usize;
+            while i < EXTENSIONS.len() {
+                if EXTENSIONS[i].0 == low && EXTENSIONS[i].1 == high { found = own_export(s, EXTENSIONS[i].2); }
+                i += 1;
+            }
+            if found == 0 { return wsa_fail(s, WSAEINVAL); }
+            if s.w64(output, found).is_err() { return wsa_fail(s, WSAEFAULT); }
+            written = 8;
+        }
+        // SIO_BASE_HANDLE and the BSP handles: there are no layered providers, so the socket is its own base.
+        0x48000022 | 0x4800001B | 0x4800001C | 0x4800001D => {
+            if out_size < 8 { return wsa_fail(s, WSAEFAULT); }
+            if s.w64(output, h).is_err() { return wsa_fail(s, WSAEFAULT); }
+            written = 8;
+        }
+        FIONBIO | FIONREAD | SIOCATMARK => {
+            let v = if code == FIONBIO { if in_size < 4 { return wsa_fail(s, WSAEFAULT); } s.r32(input).unwrap_or(0) } else { 0 };
+            match control(s, o, code, v) {
+                Ok(r) => if code != FIONBIO {
+                    if out_size < 4 || s.w32(output, r).is_err() { return wsa_fail(s, WSAEFAULT); }
+                    written = 4;
+                },
+                Err(e) => return wsa_fail(s, e),
+            }
+        }
+        // SIO_KEEPALIVE_VALS: on or off, then the time before the first probe and between them, in milliseconds.
+        0x98000004 => {
+            if in_size < 12 { return wsa_fail(s, WSAEFAULT); }
+            let (Ok(on), Ok(time), Ok(interval)) = (s.r32(input), s.r32(input + 4), s.r32(input + 8)) else { return wsa_fail(s, WSAEFAULT); };
+            let _ = set_int(s, fd(o), SOL_SOCKET, 8, if on != 0 { 1 } else { 0 });
+            if on != 0 {
+                let _ = set_int(s, fd(o), 6, 0x10, most((time + 999) / 1000, 1));
+                let _ = set_int(s, fd(o), 6, 0x101, most((interval + 999) / 1000, 1));
+            }
+        }
+        // SIO_UDP_CONNRESET, SIO_UDP_NETRESET and SIO_LOOPBACK_FAST_PATH: the host does as it does.
+        0x9800000C | 0x9800000F | 0x98000010 => {}
+        // SIO_ADDRESS_LIST_QUERY.
+        0x48000016 => match crate::winsock::address_list(s, peek(record(o) + SR_FAMILY), output, out_size) {
+            Ok(n) => written = n,
+            Err((e, n)) => { let _ = s.want32(returned, n); return wsa_fail(s, e); }
+        },
+        _ => return wsa_fail(s, WSAEINVAL),
+    }
+    let _ = s.want32(returned, written);
+    if overlapped != 0 { finish_request(s, o, overlapped, routine, s.thread(), SUCCESS, written, 0, false); }
+    wsa_ok(s, 0)
+}
+
+/// An export of ws2_32 itself, which is where the extensions are.
+fn own_export<S: Sys>(s: &S, name: &[u8]) -> u64 {
+    let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"ws2_32.dll")) else { return 0; };
+    crate::module::own(s, m, name)
+}
+
+// Waiting for many sockets.
+
+/// What poll gave for a socket, as WSAPoll's flags: POLLRDNORM, POLLRDBAND, POLLWRNORM, POLLERR, POLLHUP, POLLNVAL.
+fn poll_to_windows(events: u64) -> u64 {
+    let mut w = 0u64;
+    if events & POLLIN != 0 { w |= 0x100; }
+    if events & POLLPRI != 0 { w |= 0x200; }
+    if events & POLLOUT != 0 { w |= 0x10; }
+    if events & POLLERR != 0 { w |= 1; }
+    if events & POLLHUP != 0 { w |= 2; }
+    if events & POLLNVAL != 0 { w |= 4; }
+    w
+}
+fn windows_to_poll(events: u64) -> u64 {
+    let mut p = 0u64;
+    if events & 0x300 != 0 { p |= POLLIN; }
+    if events & 0x400 != 0 { p |= POLLPRI; }
+    if events & 0x30 != 0 { p |= POLLOUT; }
+    p
+}
+
+/// What a socket is ready for now or after a wait: the pollfds of the host, one for each socket, `count` of them.
+/// The runtime's lock is let go while it waits. The number ready, or WSAGetLastError's error.
+fn poll_many<S: Sys>(s: &S, fds: u64, count: u64, ms: u64) -> Result<u64, u64> {
+    loop {
+        match s.net(NET_POLL, fds, count, ms, 0, 0, 0) {
+            Ok(n) => return Ok(n),
+            Err(EINTR) => continue,
+            Err(e) => return Err(wsa_error(e)),
+        }
+    }
+}
+
+pub fn WSAPoll<S: Sys>(s: &S, list: u64, count: u64, time: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { return wsa_fail(s, WSANOTINITIALISED); }
+    let count = count & 0xFFFFFFFF;
+    if count == 0 || count > 0x100000 { return wsa_fail(s, WSAEINVAL); }
+    let Ok(p) = s.span(list, 16 * count, WRITE) else { return wsa_fail(s, WSAEFAULT); };
+    let fds = keep(8 * count);
+    let mut i = 0u64;
+    while i < count {
+        let h = peek(p + 16 * i);
+        poke16(p + 16 * i + 10, 0);
+        // A negative socket is left out, as with poll.
+        let o = if h >= 0x8000000000000000 { 0 } else { socket_of(s, h).unwrap_or(0) };
+        poke32(fds + 8 * i, if o == 0 { 0xFFFFFFFF } else { fd(o) });
+        poke32(fds + 8 * i + 4, windows_to_poll(peek16(p + 16 * i + 8)));
+        if o == 0 && h < 0x8000000000000000 { poke16(p + 16 * i + 10, 4); }
+        else if o != 0 && state_of(o) & (CONNECTED | CONNECTING | LISTENING) == 0 && peek(record(o) + SR_TYPE) == 1 {
+            // A stream that never connected is told to have hung up, as Windows does.
+            poke16(p + 16 * i + 10, 2);
+            poke32(fds + 8 * i, 0xFFFFFFFF);
+        }
+        i += 1;
+    }
+    let time = signed32(time);
+    let ms = if time >= 0x8000000000000000 { FOREVER } else { time };
+    // Those that Windows told of already, an unknown socket or a stream that never connected, mean no wait.
+    let mut ready_now = 0u64;
+    i = 0;
+    while i < count { if peek16(p + 16 * i + 10) != 0 { ready_now += 1; } i += 1; }
+    let r = poll_many(s, fds, count, if ready_now != 0 { 0 } else { ms });
+    // The list may have moved while the lock was let go only if the program freed it, which is its own fault.
+    let Ok(p) = s.span(list, 16 * count, WRITE) else { give_back(fds); return wsa_fail(s, WSAEFAULT); };
+    let n = match r { Ok(_) => {
+        let mut n = 0u64;
+        i = 0;
+        while i < count {
+            let got = poll_to_windows(peek16(fds + 8 * i + 6));
+            let given = peek16(p + 16 * i + 10);
+            let asked = peek16(p + 16 * i + 8);
+            // Only what was asked for, besides the errors and the end.
+            let w = given | (got & (asked | 7));
+            poke16(p + 16 * i + 10, w);
+            if w != 0 { n += 1; }
+            i += 1;
+        }
+        n
+    } Err(e) => { give_back(fds); return wsa_fail(s, e); } };
+    give_back(fds);
+    wsa_ok(s, n)
+}
+
+/// select: the fd_sets name sockets, each a u_int count then that many SOCKETs; those that are ready stay.
+pub fn select<S: Sys>(s: &S, _count: u64, reads: u64, writes: u64, errors: u64, time: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { return wsa_fail(s, WSANOTINITIALISED); }
+    let sets = [reads, writes, errors];
+    let mut total_count = 0u64;
+    let mut k = 0usize;
+    while k < 3 {
+        if sets[k] != 0 {
+            let Ok(n) = s.r32(sets[k]) else { return wsa_fail(s, WSAEFAULT); };
+            if n > 0x10000 || s.span(sets[k] + 8, 8 * n, WRITE).is_err() { return wsa_fail(s, WSAEFAULT); }
+            total_count += n;
+        }
+        k += 1;
+    }
+    if total_count == 0 { return wsa_fail(s, WSAEINVAL); }
+    let fds = keep(8 * total_count);
+    let objects = keep(8 * total_count);
+    let mut at = 0u64;
+    let mut unique = 0u64;
+    k = 0;
+    while k < 3 {
+        if sets[k] != 0 {
+            let n = peek32(sets[k]);
+            let mut i = 0u64;
+            while i < n {
+                let h = peek(sets[k] + 8 + 8 * i);
+                let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { give_back(fds); give_back(objects); return wsa_fail(s, e); } };
+                // One pollfd for each socket: the host tells of a descriptor that is there twice only once.
+                let mut slot = 0u64;
+                while slot < unique && peek32(fds + 8 * slot) != fd(o) { slot += 1; }
+                if slot == unique { poke32(fds + 8 * slot, fd(o)); poke32(fds + 8 * slot + 4, 0); unique += 1; }
+                let events = if k == 0 { POLLIN } else if k == 1 { POLLOUT } else { POLLPRI | POLLOUT };
+                poke16(fds + 8 * slot + 4, peek16(fds + 8 * slot + 4) | events);
+                poke(objects + 8 * at, o | (slot << 48));
+                at += 1;
+                i += 1;
+            }
+        }
+        k += 1;
+    }
+    let ms = if time == 0 { FOREVER } else {
+        let (Ok(seconds), Ok(micro)) = (s.r32(time), s.r32(time + 4)) else { give_back(fds); give_back(objects); return wsa_fail(s, WSAEFAULT); };
+        least(seconds * 1000 + (micro + 999) / 1000, 0x7FFFFFFF)
+    };
+    if let Err(e) = poll_many(s, fds, unique, ms) { give_back(fds); give_back(objects); return wsa_fail(s, e); }
+    let mut ready = 0u64;
+    at = 0;
+    k = 0;
+    while k < 3 {
+        if sets[k] != 0 {
+            let n = peek32(sets[k]);
+            let mut kept = 0u64;
+            let mut i = 0u64;
+            while i < n {
+                let o = peek(objects + 8 * at) & 0xFFFFFFFFFFFF;
+                let got = peek16(fds + 8 * (peek(objects + 8 * at) >> 48) + 6);
+                let connecting = record(o) != 0 && state_of(o) & CONNECTING != 0;
+                // A connection that was underway: done for the writers, failed for the errors.
+                let failed = connecting && got & (POLLOUT | POLLERR | POLLHUP) != 0 && connect_result(s, o) != 0;
+                let yes = match k {
+                    0 => got & (POLLIN | POLLHUP | POLLERR) != 0,
+                    1 => got & POLLOUT != 0 && !failed && (record(o) == 0 || state_of(o) & CONNECTING == 0),
+                    _ => got & POLLPRI != 0 || failed || (connecting && got & POLLERR != 0),
+                };
+                if yes { poke(sets[k] + 8 + 8 * kept, peek(sets[k] + 8 + 8 * i)); kept += 1; }
+                at += 1;
+                i += 1;
+            }
+            poke32(sets[k], kept);
+            ready += kept;
+        }
+        k += 1;
+    }
+    give_back(fds);
+    give_back(objects);
+    wsa_ok(s, ready)
+}
+
+/// __WSAFDIsSet, which FD_ISSET calls.
+pub fn __WSAFDIsSet<S: Sys>(s: &S, h: u64, set: u64) -> Answer {
+    let Ok(n) = s.r32(set) else { return Ok(0); };
+    let mut i = 0u64;
+    while i < least(n, 0x10000) {
+        if s.r64(set + 8 + 8 * i)? == h { return Ok(1); }
+        i += 1;
+    }
+    Ok(0)
+}
+
+// WSAEventSelect.
+
+pub fn WSAEventSelect<S: Sys>(s: &S, h: u64, event: u64, events: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let r = record(o);
+    let e = if event == 0 { 0 } else { match object::get(s, event, object::EVENT) { Ok(e) => e, Err(_) => return wsa_fail(s, WSAEINVAL) } };
+    if peek(r + SR_EVENT) != 0 { object::release(s, peek(r + SR_EVENT)); poke(r + SR_EVENT, 0); }
+    poke(r + SR_SELECTED, events & 0x3FF);
+    if events & 0x3FF == 0 { return wsa_ok(s, 0); }
+    if e != 0 { poke(e + COUNT, peek(e + COUNT) + 1); poke(r + SR_EVENT, e); }
+    // It makes the socket one that doesn't block, and anything that holds now is recorded at once.
+    set_flag(o, NONBLOCKING | (0x3FF << ENABLED_SHIFT));
+    check_events(s, o);
+    let _ = watch(s, o);
+    wsa_ok(s, 0)
+}
+
+/// WSAEnumNetworkEvents: what was recorded, which is then forgotten, and the event reset if it is given.
+pub fn WSAEnumNetworkEvents<S: Sys>(s: &S, h: u64, event: u64, to: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    let r = record(o);
+    let Ok(p) = s.span(to, 44, WRITE) else { return wsa_fail(s, WSAEFAULT); };
+    // What holds now, if the waiter hasn't looked yet.
+    check_events(s, o);
+    poke32(p, peek(r + SR_HAPPENED));
+    copy(p + 4, r + SR_ERRORS, 40);
+    poke(r + SR_HAPPENED, 0);
+    fill(r + SR_ERRORS, 0, 40);
+    if event != 0 { let _ = crate::nt::set_event(s, event, 0, 0); }
+    wsa_ok(s, 0)
+}
+
+/// WSACreateEvent: an event that is reset by hand, not set.
+pub fn WSACreateEvent<S: Sys>(s: &S) -> Answer {
+    let h = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?;
+    if h == 0 { set_last_error(s, WSA_NOT_ENOUGH_MEMORY); }
+    Ok(h)
+}
+
+// Byte order and addresses as text.
+
+pub fn htonl<S: Sys>(_s: &S, v: u64) -> Answer { Ok(swap32(v)) }
+pub fn ntohl<S: Sys>(_s: &S, v: u64) -> Answer { Ok(swap32(v)) }
+pub fn htons<S: Sys>(_s: &S, v: u64) -> Answer { Ok(swap16(v)) }
+pub fn ntohs<S: Sys>(_s: &S, v: u64) -> Answer { Ok(swap16(v)) }
+pub fn WSAHtonl<S: Sys>(s: &S, h: u64, v: u64, to: u64) -> Answer { wsa_order(s, h, to, swap32(v), 4) }
+pub fn WSANtohl<S: Sys>(s: &S, h: u64, v: u64, to: u64) -> Answer { wsa_order(s, h, to, swap32(v), 4) }
+pub fn WSAHtons<S: Sys>(s: &S, h: u64, v: u64, to: u64) -> Answer { wsa_order(s, h, to, swap16(v), 2) }
+pub fn WSANtohs<S: Sys>(s: &S, h: u64, v: u64, to: u64) -> Answer { wsa_order(s, h, to, swap16(v), 2) }
+fn wsa_order<S: Sys>(s: &S, h: u64, to: u64, v: u64, size: u64) -> Answer {
+    if let Err(e) = socket_of(s, h) { return wsa_fail(s, e); }
+    let r = if size == 4 { s.w32(to, v) } else { s.w16(to, v) };
+    match r { Ok(_) => wsa_ok(s, 0), Err(_) => wsa_fail(s, WSAEFAULT) }
+}
+
+/// A number of inet_addr's text: decimal, octal after 0, or hex after 0x; how many characters, 0 for none.
+fn part_of(at: u64) -> (u64, u64) {
+    let (mut base, mut i) = (10u64, 0u64);
+    if peek8(at) == 48 {
+        if peek8(at + 1) | 32 == 120 { base = 16; i = 2; } else { base = 8; i = 1; }
+    }
+    let start = i;
+    let mut v = 0u64;
+    loop {
+        let c = peek8(at + i);
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c | 32 >= 97 && c | 32 <= 102 { (c | 32) - 87 } else { 99 };
+        if d >= base { break; }
+        v = v * base + d;
+        if v > 0xFFFFFFFF { return (0, 0); }
+        i += 1;
+    }
+    // "0" alone is octal with no digits after it.
+    if i == start && base == 8 { return (0, 1); }
+    if i == start { return (0, 0); }
+    (v, i)
+}
+
+/// inet_addr's address in network order of a C string, in its forms of one to four parts; INADDR_NONE if it isn't one.
+fn dotted(at: u64) -> u64 {
+    let mut parts = [0u64; 4];
+    let mut n = 0usize;
+    let mut i = 0u64;
+    loop {
+        let (v, length) = part_of(at + i);
+        if length == 0 || n == 4 { return 0xFFFFFFFF; }
+        parts[n] = v;
+        n += 1;
+        i += length;
+        let c = peek8(at + i);
+        if c == 46 { i += 1; continue; }
+        // Windows stops at a space too.
+        if c == 0 || c == 32 { break; }
+        return 0xFFFFFFFF;
+    }
+    let host = match n {
+        1 => parts[0],
+        2 => if parts[0] > 255 || parts[1] > 0xFFFFFF { return 0xFFFFFFFF; } else { (parts[0] << 24) | parts[1] },
+        3 => if parts[0] > 255 || parts[1] > 255 || parts[2] > 0xFFFF { return 0xFFFFFFFF; } else { (parts[0] << 24) | (parts[1] << 16) | parts[2] },
+        _ => if parts[0] > 255 || parts[1] > 255 || parts[2] > 255 || parts[3] > 255 { return 0xFFFFFFFF; } else { (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3] },
+    };
+    swap32(host)
+}
+
+pub fn inet_addr<S: Sys>(s: &S, text: u64) -> Answer {
+    if text == 0 { return Ok(0xFFFFFFFF); }
+    let n = s.length(text, 1)?;
+    let p = s.span(text, n + 1, READ)?;
+    Ok(dotted(p))
+}
+
+/// The thread's block for results that Windows Sockets keep until the next call of the kind.
+fn results<S: Sys>(s: &S) -> u64 {
+    if s.t(NET_RESULTS) == 0 { s.set_t(NET_RESULTS, crate::process::guest_keep(s, RESULTS_SIZE)); }
+    s.t(NET_RESULTS)
+}
+const RESULTS_SIZE: u64 = 4096;
+/// Where each kind goes in it.
+const R_NTOA: u64 = 0;
+const R_HOST: u64 = 64;
+const R_HOST_END: u64 = 2048;
+const R_SERVICE: u64 = 2048;
+const R_SERVICE_END: u64 = 3072;
+const R_PROTOCOL: u64 = 3072;
+
+pub fn inet_ntoa<S: Sys>(s: &S, address: u64) -> Answer {
+    let r = results(s);
+    if r == 0 { return Ok(0); }
+    let mut b = Buffer::new(s);
+    let mut k = 0u64;
+    while k < 4 {
+        if k != 0 { b.byte(46); }
+        b.number((address >> (8 * k)) & 0xFF, false);
+        k += 1;
+    }
+    b.byte(0);
+    s.give(r + R_NTOA, b.at, b.size)?;
+    Ok(r + R_NTOA)
+}
+
+/// inet_pton of Windows' families: 1 when it is an address, 0 when it isn't, SOCKET_ERROR for another family.
+pub fn inet_pton<S: Sys>(s: &S, family: u64, text: u64, to: u64) -> Answer {
+    let family = family & 0xFFFFFFFF;
+    let Some(host) = host_family(family) else { return wsa_fail(s, WSAEAFNOSUPPORT); };
+    if text == 0 || to == 0 { return wsa_fail(s, WSAEFAULT); }
+    let n = s.length(text, 1)?;
+    let p = s.span(text, n + 1, READ)?;
+    let size = if family == AF_INET { 4 } else { 16 };
+    let a = scratch(s, 16);
+    match s.net(NET_TEXT_TO_ADDRESS, host, p, a, 0, 0, 0) {
+        Ok(1) => { if s.give(to, a, size).is_err() { return wsa_fail(s, WSAEFAULT); } wsa_ok(s, 1) }
+        _ => wsa_ok(s, 0),
+    }
+}
+pub fn InetPtonW<S: Sys>(s: &S, family: u64, text: u64, to: u64) -> Answer {
+    if text == 0 { return wsa_fail(s, WSAEFAULT); }
+    let w = s.wide(text)?;
+    let Some(utf8) = crate::text::host_text(s, w) else { return wsa_ok(s, 0); };
+    let family = family & 0xFFFFFFFF;
+    let Some(host) = host_family(family) else { return wsa_fail(s, WSAEAFNOSUPPORT); };
+    let a = scratch(s, 16);
+    match s.net(NET_TEXT_TO_ADDRESS, host, utf8, a, 0, 0, 0) {
+        Ok(1) => { if s.give(to, a, if family == AF_INET { 4 } else { 16 }).is_err() { return wsa_fail(s, WSAEFAULT); } wsa_ok(s, 1) }
+        _ => wsa_ok(s, 0),
+    }
+}
+/// inet_ntop: the text, in the caller's buffer, or NULL.
+pub fn inet_ntop<S: Sys>(s: &S, family: u64, address: u64, to: u64, size: u64) -> Answer {
+    match ntop(s, family, address) {
+        Ok(b) => {
+            let n = c_length(b);
+            if size < n + 1 { set_last_error(s, 122); return Ok(0); }
+            if s.give(to, b, n + 1).is_err() { set_last_error(s, WSAEFAULT); return Ok(0); }
+            set_last_error(s, 0);
+            Ok(to)
+        }
+        Err(e) => { set_last_error(s, e); Ok(0) }
+    }
+}
+pub fn InetNtopW<S: Sys>(s: &S, family: u64, address: u64, to: u64, size: u64) -> Answer {
+    match ntop(s, family, address) {
+        Ok(b) => {
+            let n = c_length(b);
+            if size < n + 1 { set_last_error(s, 122); return Ok(0); }
+            let mut i = 0u64;
+            while i <= n { if s.w16(to + 2 * i, peek8(b + i)).is_err() { set_last_error(s, WSAEFAULT); return Ok(0); } i += 1; }
+            set_last_error(s, 0);
+            Ok(to)
+        }
+        Err(e) => { set_last_error(s, e); Ok(0) }
+    }
+}
+fn ntop<S: Sys>(s: &S, family: u64, address: u64) -> Result<u64, u64> {
+    let family = family & 0xFFFFFFFF;
+    let Some(host) = host_family(family) else { return Err(WSAEAFNOSUPPORT); };
+    let Ok(p) = s.span(address, if family == AF_INET { 4 } else { 16 }, READ) else { return Err(WSAEFAULT); };
+    let b = scratch(s, 64);
+    match s.net(NET_ADDRESS_TO_TEXT, host, p, b, 64, 0, 0) { Ok(_) => Ok(b), Err(_) => Err(WSAEINVAL) }
+}
+
+/// The text of an address of Windows' with its port, as WSAAddressToString writes it: a.b.c.d:port, or
+/// [address%scope]:port for IPv6; ASCII in scratch memory.
+fn address_text<S: Sys>(s: &S, address: u64, size: u64) -> Result<u64, u64> {
+    let (h, _) = to_host(s, address, size)?;
+    let family = peek8(h + 1);
+    let port = swap16(peek16(h + 2));
+    let mut b = Buffer::new(s);
+    let text = scratch(s, 64);
+    if family == AF_INET {
+        if s.net(NET_ADDRESS_TO_TEXT, AF_INET, h + 4, text, 64, 0, 0).is_err() { return Err(WSAEINVAL); }
+        b.bytes(text, c_length(text));
+    } else if family == HOST_INET6 {
+        if s.net(NET_ADDRESS_TO_TEXT, HOST_INET6, h + 8, text, 64, 0, 0).is_err() { return Err(WSAEINVAL); }
+        if port != 0 { b.byte(91); }
+        b.bytes(text, c_length(text));
+        let scope = peek32(h + 24);
+        if scope != 0 { b.byte(37); b.number(scope, false); }
+        if port != 0 { b.byte(93); }
+    } else { return Err(WSAEINVAL); }
+    if port != 0 { b.byte(58); b.number(port, false); }
+    Ok(b.ended())
+}
+pub fn WSAAddressToStringW<S: Sys>(s: &S, address: u64, size: u64, _info: u64, to: u64, room_at: u64) -> Answer {
+    let t = match address_text(s, address, size & 0xFFFFFFFF) { Ok(t) => t, Err(e) => return wsa_fail(s, e) };
+    let n = c_length(t);
+    let Ok(room) = s.r32(room_at) else { return wsa_fail(s, WSAEFAULT); };
+    let _ = s.w32(room_at, n + 1);
+    if room < n + 1 || to == 0 { return wsa_fail(s, WSAEFAULT); }
+    let mut i = 0u64;
+    while i <= n { if s.w16(to + 2 * i, peek8(t + i)).is_err() { return wsa_fail(s, WSAEFAULT); } i += 1; }
+    wsa_ok(s, 0)
+}
+pub fn WSAAddressToStringA<S: Sys>(s: &S, address: u64, size: u64, _info: u64, to: u64, room_at: u64) -> Answer {
+    let t = match address_text(s, address, size & 0xFFFFFFFF) { Ok(t) => t, Err(e) => return wsa_fail(s, e) };
+    let n = c_length(t);
+    let Ok(room) = s.r32(room_at) else { return wsa_fail(s, WSAEFAULT); };
+    let _ = s.w32(room_at, n + 1);
+    if room < n + 1 || to == 0 { return wsa_fail(s, WSAEFAULT); }
+    if s.give(to, t, n + 1).is_err() { return wsa_fail(s, WSAEFAULT); }
+    wsa_ok(s, 0)
+}
+
+/// WSAStringToAddress: an address of the family, with a port and an IPv6 scope if the text has them.
+fn text_address<S: Sys>(s: &S, text: u64, family: u64, to: u64, room_at: u64) -> Answer {
+    let family = family & 0xFFFFFFFF;
+    let Ok(room) = s.r32(room_at) else { return wsa_fail(s, WSAEFAULT); };
+    let need = if family == AF_INET6 { 28 } else { 16 };
+    if room < need { let _ = s.w32(room_at, need); return wsa_fail(s, WSAEFAULT); }
+    let Some(host) = host_family(family) else { return wsa_fail(s, WSAEINVAL); };
+    let n = c_length(text);
+    let copy_at = scratch(s, n + 1);
+    copy(copy_at, text, n + 1);
+    let (mut start, mut port, mut scope) = (copy_at, 0u64, 0u64);
+    let mut i = 0u64;
+    if family == AF_INET6 && peek8(copy_at) == 91 {
+        // [address%scope]:port
+        start = copy_at + 1;
+        while i < n && peek8(copy_at + i) != 93 { i += 1; }
+        if i == n { return wsa_fail(s, WSAEINVAL); }
+        poke8(copy_at + i, 0);
+        if peek8(copy_at + i + 1) == 58 { port = decimal(copy_at + i + 2); }
+    } else if family == AF_INET {
+        while i < n && peek8(copy_at + i) != 58 { i += 1; }
+        if i < n { poke8(copy_at + i, 0); port = decimal(copy_at + i + 1); }
+    }
+    if family == AF_INET6 {
+        let mut k = 0u64;
+        while peek8(start + k) != 0 && peek8(start + k) != 37 { k += 1; }
+        if peek8(start + k) == 37 { poke8(start + k, 0); scope = decimal(start + k + 1); }
+    }
+    if port > 0xFFFF { return wsa_fail(s, WSAEINVAL); }
+    let a = scratch(s, 16);
+    let address = if family == AF_INET && dotted(start) != 0xFFFFFFFF && c_length(start) != 0 { poke32(a, dotted(start)); true }
+        else { s.net(NET_TEXT_TO_ADDRESS, host, start, a, 0, 0, 0) == Ok(1) };
+    if !address { return wsa_fail(s, WSAEINVAL); }
+    let Ok(p) = s.span(to, need, WRITE) else { return wsa_fail(s, WSAEFAULT); };
+    fill(p, 0, need);
+    poke16(p, family);
+    poke16(p + 2, swap16(port));
+    if family == AF_INET { copy(p + 4, a, 4); } else { copy(p + 8, a, 16); poke32(p + 24, scope); }
+    let _ = s.w32(room_at, need);
+    wsa_ok(s, 0)
+}
+pub fn WSAStringToAddressA<S: Sys>(s: &S, text: u64, family: u64, _info: u64, to: u64, room_at: u64) -> Answer {
+    if text == 0 { return wsa_fail(s, WSAEINVAL); }
+    let n = s.length(text, 1)?;
+    let p = s.span(text, n + 1, READ)?;
+    text_address(s, p, family, to, room_at)
+}
+pub fn WSAStringToAddressW<S: Sys>(s: &S, text: u64, family: u64, _info: u64, to: u64, room_at: u64) -> Answer {
+    if text == 0 { return wsa_fail(s, WSAEINVAL); }
+    let w = s.wide(text)?;
+    let Some(utf8) = crate::text::host_text(s, w) else { return wsa_fail(s, WSAEINVAL); };
+    text_address(s, utf8, family, to, room_at)
+}
+
+/// The length of a C string of the runtime's.
+fn c_length(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } n }
+/// A decimal number at the start of a C string, past 0xFFFFFFFF if it is too long or has none.
+fn decimal(at: u64) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0u64;
+    while peek8(at + i) >= 48 && peek8(at + i) <= 57 && i < 10 { v = v * 10 + peek8(at + i) - 48; i += 1; }
+    if i == 0 || (peek8(at + i) != 0 && peek8(at + i) != 37) { 0x100000000 } else { v }
+}
+
+// Names.
+
+/// WSAGetLastError's error for an EAI_ error of the host's, which NET_LOOKUP gives as 1000 and it.
+fn lookup_error(e: u64) -> u64 {
+    match e {
+        1002 => WSATRY_AGAIN,
+        1003 | 1012 => WSAEINVAL,
+        1004 | 1011 => WSANO_RECOVERY,
+        1005 => WSAEAFNOSUPPORT,
+        1006 => WSA_NOT_ENOUGH_MEMORY,
+        1007 => WSANO_DATA,
+        1009 => WSATYPE_NOT_FOUND,
+        1010 => 10044,
+        1013 => 10043,
+        1014 => WSAEFAULT,
+        _ => WSAHOST_NOT_FOUND,
+    }
+}
+
+/// The host's hints for Windows' ADDRINFO hints, and whether every kind of socket will do.
+fn host_hints<S: Sys>(s: &S, hints: u64) -> Result<(u64, bool), u64> {
+    let h = scratch(s, 48);
+    fill(h, 0, 48);
+    if hints == 0 { return Ok((h, true)); }
+    let Ok(p) = s.span(hints, 48, READ) else { return Err(WSAEFAULT); };
+    let given = peek32(p);
+    // AI_PASSIVE, AI_CANONNAME, AI_NUMERICHOST, AI_ALL, AI_ADDRCONFIG and AI_V4MAPPED are alike; AI_NUMERICSERV
+    // differs; the rest the host has no use for.
+    let mut f = given & 0xD07;
+    if given & 8 != 0 { f |= 0x1000; }
+    poke32(h, f);
+    poke32(h + 4, match peek32(p + 4) { AF_UNSPEC => 0, AF_INET => AF_INET, AF_INET6 => HOST_INET6, _ => return Err(WSAEAFNOSUPPORT) });
+    poke32(h + 8, peek32(p + 8));
+    poke32(h + 12, peek32(p + 12));
+    Ok((h, peek32(p + 8) == 0 && peek32(p + 12) == 0))
+}
+
+/// The local host's name without the host's domain, as Windows' gethostname gives it, in scratch memory.
+fn local_name<S: Sys>(s: &S) -> u64 {
+    let b = scratch(s, 256);
+    fill(b, 0, 256);
+    let _ = s.net(NET_HOST_NAME, b, 255, 0, 0, 0, 0);
+    let n = c_length(b);
+    if n > 6 && peek8(b + n - 6) == 46 && peek(b + n - 6) & 0xFFFFFFFFFFFF == 0x6C61636F6C2E { poke8(b + n - 6, 0); }
+    b
+}
+
+/// getaddrinfo and GetAddrInfoW: the host's answers as Windows' ADDRINFO, each in one block of the guest's heap
+/// with its address and, for the first, its canonical name. Gives the error, 0 if none.
+fn lookup<S: Sys>(s: &S, node: u64, service: u64, hints: u64, out: u64, wide: bool) -> u64 {
+    if s.p(WSA_STARTED) == 0 { return WSANOTINITIALISED; }
+    if out == 0 { return WSAEINVAL; }
+    let _ = s.w64(out, 0);
+    let (h, any_kind) = match host_hints(s, hints) { Ok(x) => x, Err(e) => return e };
+    if node == 0 && service == 0 { return WSAHOST_NOT_FOUND; }
+    // Windows looks up the local host's addresses for an empty name.
+    let node = if node != 0 && c_length(node) == 0 { local_name(s) } else { node };
+    let result = scratch(s, 8);
+    poke(result, 0);
+    if let Err(e) = s.net(NET_LOOKUP, node, service, h, result, 0, 0) { return lookup_error(e); }
+    let mut previous = 0u64;
+    let mut first = true;
+    let mut at = peek(result);
+    while at != 0 {
+        let family = peek32(at + 4);
+        let address = peek(at + 32);
+        let skip = (family != AF_INET && family != HOST_INET6) || address == 0
+            || (any_kind && !first_of_address(peek(result), at));
+        if !skip {
+            let canon = if first && peek(at + 24) != 0 { peek(at + 24) } else { 0 };
+            let canon_size = if canon == 0 { 0 } else if wide { 2 * c_length(canon) + 2 } else { c_length(canon) + 1 };
+            let block = crate::process::guest_keep(s, 48 + 32 + canon_size);
+            if block == 0 { break; }
+            fill(block, 0, 48 + 32 + canon_size);
+            poke32(block, peek32(h) & 2);
+            poke32(block + 4, if family == HOST_INET6 { AF_INET6 } else { AF_INET });
+            poke32(block + 8, if any_kind { 0 } else { peek32(at + 8) });
+            poke32(block + 12, if any_kind { 0 } else { peek32(at + 12) });
+            let _ = put_address(s, address, block + 48, 28);
+            poke(block + 16, windows_size(address));
+            poke(block + 32, block + 48);
+            if canon != 0 {
+                let c = block + 80;
+                if wide {
+                    let (w, _) = crate::text::widen(s, crate::text::UTF8, canon, c_length(canon));
+                    copy(c, w.at, 2 * w.count);
+                } else { copy(c, canon, c_length(canon)); }
+                poke(block + 24, c);
+            }
+            if previous == 0 { let _ = s.w64(out, block); } else { poke(previous + 40, block); }
+            previous = block;
+            first = false;
+        }
+        at = peek(at + 40);
+    }
+    let _ = s.net(NET_FREE_LOOKUP, peek(result), 0, 0, 0, 0, 0);
+    if previous == 0 { WSAHOST_NOT_FOUND } else { 0 }
+}
+
+/// Whether an answer is the first of the list with its address, as the host gives one for each kind of socket.
+fn first_of_address(list: u64, this: u64) -> bool {
+    let mut at = list;
+    while at != this {
+        let (a, b) = (peek(at + 32), peek(this + 32));
+        if a != 0 && b != 0 && peek8(a + 1) == peek8(b + 1) && crate::own::same(a, b, peek8(b)) { return false; }
+        at = peek(at + 40);
+    }
+    true
+}
+
+pub fn getaddrinfo<S: Sys>(s: &S, node: u64, service: u64, hints: u64, out: u64) -> Answer {
+    let n = if node == 0 { 0 } else { let k = s.length(node, 1)?; s.span(node, k + 1, READ)? };
+    let v = if service == 0 { 0 } else { let k = s.length(service, 1)?; s.span(service, k + 1, READ)? };
+    let e = lookup(s, n, v, hints, out, false);
+    set_last_error(s, e);
+    Ok(e)
+}
+pub fn GetAddrInfoW<S: Sys>(s: &S, node: u64, service: u64, hints: u64, out: u64) -> Answer {
+    let n = if node == 0 { 0 } else { match crate::text::host_text(s, s.wide(node)?) { Some(t) => t, None => { set_last_error(s, WSAHOST_NOT_FOUND); return Ok(WSAHOST_NOT_FOUND); } } };
+    let v = if service == 0 { 0 } else { match crate::text::host_text(s, s.wide(service)?) { Some(t) => t, None => { set_last_error(s, WSATYPE_NOT_FOUND); return Ok(WSATYPE_NOT_FOUND); } } };
+    let e = lookup(s, n, v, hints, out, true);
+    set_last_error(s, e);
+    Ok(e)
+}
+pub fn freeaddrinfo<S: Sys>(s: &S, list: u64) -> Answer {
+    let mut at = list;
+    while at != 0 {
+        let next = s.r64(at + 40)?;
+        crate::heap::free(s, s.p(HEAP), at);
+        at = next;
+    }
+    Ok(0)
+}
+pub fn FreeAddrInfoW<S: Sys>(s: &S, list: u64) -> Answer { freeaddrinfo(s, list) }
+
+/// getnameinfo's work: the host's and the service's names in scratch memory, as UTF-8. Gives the error, 0 if none.
+fn name_info<S: Sys>(s: &S, address: u64, size: u64, want_host: bool, want_service: bool, flags: u64) -> Result<(u64, u64), u64> {
+    if s.p(WSA_STARTED) == 0 { return Err(WSANOTINITIALISED); }
+    if !want_host && !want_service { return Err(WSANO_DATA); }
+    let (h, n) = to_host(s, address, size & 0xFFFFFFFF)?;
+    let host = scratch(s, 1025);
+    let service = scratch(s, 32);
+    poke8(host, 0);
+    poke8(service, 0);
+    let c = scratch(s, 40);
+    poke(c, if want_host { host } else { 0 });
+    poke(c + 8, if want_host { 1025 } else { 0 });
+    poke(c + 16, if want_service { service } else { 0 });
+    poke(c + 24, if want_service { 32 } else { 0 });
+    poke(c + 32, flags & 0x1F);
+    match s.net(NET_NAME_OF, h, n, c, 0, 0, 0) { Ok(_) => Ok((host, service)), Err(e) => Err(lookup_error(e)) }
+}
+pub fn getnameinfo<S: Sys>(s: &S, address: u64, size: u64, host: u64, host_size: u64, service: u64, service_size: u64, flags: u64) -> Answer {
+    let (host_size, service_size) = (host_size & 0xFFFFFFFF, service_size & 0xFFFFFFFF);
+    match name_info(s, address, size, host != 0 && host_size != 0, service != 0 && service_size != 0, flags) {
+        Ok((h, v)) => {
+            if host != 0 && host_size != 0 {
+                let n = c_length(h);
+                if n + 1 > host_size || s.give(host, h, n + 1).is_err() { set_last_error(s, WSAEFAULT); return Ok(WSAEFAULT); }
+            }
+            if service != 0 && service_size != 0 {
+                let n = c_length(v);
+                if n + 1 > service_size || s.give(service, v, n + 1).is_err() { set_last_error(s, WSAEFAULT); return Ok(WSAEFAULT); }
+            }
+            set_last_error(s, 0);
+            Ok(0)
+        }
+        Err(e) => { set_last_error(s, e); Ok(e) }
+    }
+}
+pub fn GetNameInfoW<S: Sys>(s: &S, address: u64, size: u64, host: u64, host_size: u64, service: u64, service_size: u64, flags: u64) -> Answer {
+    let (host_size, service_size) = (host_size & 0xFFFFFFFF, service_size & 0xFFFFFFFF);
+    match name_info(s, address, size, host != 0 && host_size != 0, service != 0 && service_size != 0, flags) {
+        Ok((h, v)) => {
+            let pairs = [(host, host_size, h), (service, service_size, v)];
+            let mut k = 0usize;
+            while k < 2 {
+                let (to, room, text) = pairs[k];
+                if to != 0 && room != 0 {
+                    let (w, _) = crate::text::widen(s, crate::text::UTF8, text, c_length(text));
+                    if w.count + 1 > room || s.give_wide(to, w).is_err() || s.w16(to + 2 * w.count, 0).is_err() { set_last_error(s, WSAEFAULT); return Ok(WSAEFAULT); }
+                }
+                k += 1;
+            }
+            set_last_error(s, 0);
+            Ok(0)
+        }
+        Err(e) => { set_last_error(s, e); Ok(e) }
+    }
+}
+
+pub fn gethostname<S: Sys>(s: &S, to: u64, size: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { return wsa_fail(s, WSANOTINITIALISED); }
+    let b = local_name(s);
+    let n = c_length(b);
+    if to == 0 || signed32(size) < n + 1 || s.give(to, b, n + 1).is_err() { return wsa_fail(s, WSAEFAULT); }
+    wsa_ok(s, 0)
+}
+pub fn GetHostNameW<S: Sys>(s: &S, to: u64, size: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { return wsa_fail(s, WSANOTINITIALISED); }
+    let b = local_name(s);
+    let (w, _) = crate::text::widen(s, crate::text::UTF8, b, c_length(b));
+    if to == 0 || signed32(size) < w.count + 1 || s.give_wide(to, w).is_err() || s.w16(to + 2 * w.count, 0).is_err() { return wsa_fail(s, WSAEFAULT); }
+    wsa_ok(s, 0)
+}
+
+/// Puts bytes at `at` of the thread's results if they fit before `end`: where, or 0.
+fn put_bytes<S: Sys>(s: &S, at: &mut u64, end: u64, from: u64, size: u64) -> u64 {
+    let place = (*at + 7) & !7;
+    if place + size > end || s.give(place, from, size).is_err() { return 0; }
+    *at = place + size;
+    place
+}
+
+/// A HOSTENT of a name and IPv4 or IPv6 addresses, the host's kind, from a list of the host's addrinfo or one
+/// address, in the thread's results.
+fn host_entry<S: Sys>(s: &S, name: u64, addresses: u64, count: u64, size: u64, family: u64) -> u64 {
+    let r = results(s);
+    if r == 0 { return 0; }
+    let h = r + R_HOST;
+    let mut at = h + 32;
+    let end = r + R_HOST_END;
+    let zero = scratch(s, 8);
+    poke(zero, 0);
+    let aliases = put_bytes(s, &mut at, end, zero, 8);
+    let list = scratch(s, 8 * count + 8);
+    let mut i = 0u64;
+    let mut kept = 0u64;
+    while i < count {
+        let a = put_bytes(s, &mut at, end, addresses + size * i, size);
+        if a != 0 { poke(list + 8 * kept, a); kept += 1; }
+        i += 1;
+    }
+    poke(list + 8 * kept, 0);
+    let addresses_at = put_bytes(s, &mut at, end, list, 8 * kept + 8);
+    let n = c_length(name);
+    let name_at = put_bytes(s, &mut at, end, name, n + 1);
+    let e = scratch(s, 32);
+    fill(e, 0, 32);
+    poke(e, name_at);
+    poke(e + 8, aliases);
+    poke16(e + 16, family);
+    poke16(e + 18, size);
+    poke(e + 24, addresses_at);
+    if s.give(h, e, 32).is_err() { return 0; }
+    h
+}
+
+pub fn gethostbyname<S: Sys>(s: &S, name: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(0); }
+    let n = if name == 0 { local_name(s) } else { let k = s.length(name, 1)?; s.span(name, k + 1, READ)? };
+    let n = if c_length(n) == 0 { local_name(s) } else { n };
+    let hints = scratch(s, 48);
+    fill(hints, 0, 48);
+    poke32(hints, 2);
+    poke32(hints + 4, AF_INET);
+    poke32(hints + 8, 1);
+    let result = scratch(s, 8);
+    poke(result, 0);
+    if let Err(e) = s.net(NET_LOOKUP, n, 0, hints, result, 0, 0) { set_last_error(s, lookup_error(e)); return Ok(0); }
+    let addresses = scratch(s, 4 * 32);
+    let mut count = 0u64;
+    let mut at = peek(result);
+    let canon = if at != 0 && peek(at + 24) != 0 { peek(at + 24) } else { n };
+    while at != 0 && count < 32 {
+        if peek32(at + 4) == AF_INET && peek(at + 32) != 0 { poke32(addresses + 4 * count, peek32(peek(at + 32) + 4)); count += 1; }
+        at = peek(at + 40);
+    }
+    let name_copy = scratch(s, c_length(canon) + 1);
+    copy(name_copy, canon, c_length(canon) + 1);
+    let _ = s.net(NET_FREE_LOOKUP, peek(result), 0, 0, 0, 0, 0);
+    if count == 0 { set_last_error(s, WSANO_DATA); return Ok(0); }
+    let h = host_entry(s, name_copy, addresses, count, 4, AF_INET);
+    set_last_error(s, if h == 0 { WSAENOBUFS } else { 0 });
+    Ok(h)
+}
+
+pub fn gethostbyaddr<S: Sys>(s: &S, address: u64, size: u64, family: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(0); }
+    let (size, family) = (size & 0xFFFFFFFF, family & 0xFFFFFFFF);
+    let want = if family == AF_INET { 4 } else if family == AF_INET6 { 16 } else { set_last_error(s, WSAEAFNOSUPPORT); return Ok(0); };
+    if size < want { set_last_error(s, WSAEFAULT); return Ok(0); }
+    let Ok(p) = s.span(address, want, READ) else { set_last_error(s, WSAEFAULT); return Ok(0); };
+    let w = scratch(s, 28);
+    fill(w, 0, 28);
+    poke16(w, family);
+    if family == AF_INET { copy(w + 4, p, 4); } else { copy(w + 8, p, 16); }
+    // NI_NAMEREQD: an address without a name isn't found.
+    match name_info(s, w, if family == AF_INET { 16 } else { 28 }, true, false, 4) {
+        Ok((name, _)) => {
+            let h = host_entry(s, name, p, 1, want, family);
+            set_last_error(s, if h == 0 { WSAENOBUFS } else { 0 });
+            Ok(h)
+        }
+        Err(e) => { set_last_error(s, e); Ok(0) }
+    }
+}
+
+/// A list of C strings of the host's, a pointer to pointers that ends in NULL, copied into the thread's results.
+fn put_list<S: Sys>(s: &S, at: &mut u64, end: u64, list: u64) -> u64 {
+    let mut n = 0u64;
+    while list != 0 && n < 16 && peek(list + 8 * n) != 0 { n += 1; }
+    let pointers = scratch(s, 8 * n + 8);
+    let mut i = 0u64;
+    while i < n {
+        let text = peek(list + 8 * i);
+        poke(pointers + 8 * i, put_bytes(s, at, end, text, c_length(text) + 1));
+        i += 1;
+    }
+    poke(pointers + 8 * n, 0);
+    put_bytes(s, at, end, pointers, 8 * n + 8)
+}
+
+/// A SERVENT of the host's servent, in the thread's results: Windows' of 64 bits puts the protocol before the port.
+fn service_entry<S: Sys>(s: &S, found: u64) -> Answer {
+    if found == 0 { set_last_error(s, WSANO_DATA); return Ok(0); }
+    let r = results(s);
+    if r == 0 { set_last_error(s, WSAENOBUFS); return Ok(0); }
+    let mut at = r + R_SERVICE + 32;
+    let end = r + R_SERVICE_END;
+    let name = peek(found);
+    let protocol = peek(found + 24);
+    let e = scratch(s, 32);
+    fill(e, 0, 32);
+    poke(e, put_bytes(s, &mut at, end, name, c_length(name) + 1));
+    poke(e + 8, put_list(s, &mut at, end, peek(found + 8)));
+    poke(e + 16, if protocol == 0 { 0 } else { put_bytes(s, &mut at, end, protocol, c_length(protocol) + 1) });
+    poke16(e + 24, peek32(found + 16));
+    s.give(r + R_SERVICE, e, 32)?;
+    set_last_error(s, 0);
+    Ok(r + R_SERVICE)
+}
+fn protocol_entry<S: Sys>(s: &S, found: u64) -> Answer {
+    if found == 0 { set_last_error(s, WSANO_DATA); return Ok(0); }
+    let r = results(s);
+    if r == 0 { set_last_error(s, WSAENOBUFS); return Ok(0); }
+    let mut at = r + R_PROTOCOL + 24;
+    let end = r + RESULTS_SIZE;
+    let name = peek(found);
+    let e = scratch(s, 24);
+    fill(e, 0, 24);
+    poke(e, put_bytes(s, &mut at, end, name, c_length(name) + 1));
+    poke(e + 8, put_list(s, &mut at, end, peek(found + 8)));
+    poke16(e + 16, peek32(found + 16));
+    s.give(r + R_PROTOCOL, e, 24)?;
+    set_last_error(s, 0);
+    Ok(r + R_PROTOCOL)
+}
+/// A C string of the guest's, or 0 for NULL.
+fn c_of<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> { if at == 0 { Ok(0) } else { let n = s.length(at, 1)?; s.span(at, n + 1, READ) } }
+
+pub fn getservbyname<S: Sys>(s: &S, name: u64, protocol: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(0); }
+    let (n, p) = (c_of(s, name)?, c_of(s, protocol)?);
+    if n == 0 { set_last_error(s, WSAEFAULT); return Ok(0); }
+    let found = s.net(NET_SERVICE_BY_NAME, n, p, 0, 0, 0, 0).unwrap_or(0);
+    service_entry(s, found)
+}
+pub fn getservbyport<S: Sys>(s: &S, port: u64, protocol: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(0); }
+    let p = c_of(s, protocol)?;
+    let found = s.net(NET_SERVICE_BY_PORT, port & 0xFFFF, p, 0, 0, 0, 0).unwrap_or(0);
+    service_entry(s, found)
+}
+pub fn getprotobyname<S: Sys>(s: &S, name: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(0); }
+    let n = c_of(s, name)?;
+    if n == 0 { set_last_error(s, WSAEFAULT); return Ok(0); }
+    let found = s.net(NET_PROTOCOL_BY_NAME, n, 0, 0, 0, 0, 0).unwrap_or(0);
+    protocol_entry(s, found)
+}
+pub fn getprotobynumber<S: Sys>(s: &S, number: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, WSANOTINITIALISED); return Ok(0); }
+    let found = s.net(NET_PROTOCOL_BY_NUMBER, number & 0xFFFFFFFF, 0, 0, 0, 0, 0).unwrap_or(0);
+    protocol_entry(s, found)
+}
+
+// The extensions of mswsock.
+
+/// AcceptEx: the next connection goes into the socket that `other` names, with the first data and both addresses
+/// in the buffer. It is always overlapped.
+pub fn AcceptEx<S: Sys>(s: &S, h: u64, other_h: u64, buffer: u64, data: u64, local: u64, remote: u64, received: u64, overlapped: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    let other = match socket_of(s, other_h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    let (data, local, remote) = (data & 0xFFFFFFFF, local & 0xFFFFFFFF, remote & 0xFFFFFFFF);
+    if state_of(o) & LISTENING == 0 || state_of(other) & (CONNECTED | BOUND | LISTENING | CONNECTING) != 0 { set_last_error(s, WSAEINVAL); return Ok(0); }
+    if overlapped == 0 { set_last_error(s, 87); return Ok(0); }
+    let need = if peek(record(o) + SR_FAMILY) == AF_INET6 { 44 } else { 32 };
+    if local < need || remote < need { set_last_error(s, WSAEINVAL); return Ok(0); }
+    if s.span(buffer, data + local + remote, WRITE).is_err() { set_last_error(s, WSAEFAULT); return Ok(0); }
+    let q = new_request(s, o, K_ACCEPT, overlapped, 0);
+    poke(other + COUNT, peek(other + COUNT) + 1);
+    poke(q + Q_OTHER, other);
+    poke(q + Q_BUFFER, buffer);
+    poke(q + Q_SIZES, data);
+    poke(q + Q_COUNT, local);
+    poke(q + Q_FLAGS, remote);
+    if peek(record(o) + SR_READS) == 0 {
+        match accept_into(s, o, q) {
+            Ok(true) => {
+                rearm(s, o, FD_ACCEPT);
+                let n = peek(q + Q_DONE);
+                let _ = s.want32(received, n);
+                finish_request(s, o, overlapped, 0, s.thread(), SUCCESS, n, 0, false);
+                object::release(s, other);
+                free_request(q);
+                set_last_error(s, 0);
+                return Ok(1);
+            }
+            Ok(false) => {
+                rearm(s, o, FD_ACCEPT);
+                poke(q + Q_KIND, K_ACCEPT_DATA);
+                poke(o + COUNT, peek(o + COUNT) + 1);
+                if !enqueue(s, other, SR_READS, q) { finish_queued(s, o, q, INSUFFICIENT_RESOURCES, 0, 0); set_last_error(s, WSAENOBUFS); return Ok(0); }
+                set_last_error(s, WSA_IO_PENDING);
+                return Ok(0);
+            }
+            Err(EAGAIN) => {}
+            Err(e) => {
+                object::release(s, other);
+                free_request(q);
+                set_last_error(s, wsa_error(e));
+                return Ok(0);
+            }
+        }
+    }
+    if !enqueue(s, o, SR_READS, q) { object::release(s, other); free_request(q); set_last_error(s, WSAENOBUFS); return Ok(0); }
+    set_last_error(s, WSA_IO_PENDING);
+    Ok(0)
+}
+
+/// GetAcceptExSockaddrs: where AcceptEx put the two addresses, and how long each is.
+pub fn GetAcceptExSockaddrs<S: Sys>(s: &S, buffer: u64, data: u64, local: u64, _remote: u64, local_at: u64, local_size: u64, remote_at: u64, remote_size: u64) -> Answer {
+    let (data, local) = (data & 0xFFFFFFFF, local & 0xFFFFFFFF);
+    let mine = buffer + data;
+    let theirs = mine + local;
+    let mine_size = if s.r16(mine)? == AF_INET6 { 28 } else { 16 };
+    let theirs_size = if s.r16(theirs)? == AF_INET6 { 28 } else { 16 };
+    s.want64(local_at, mine)?;
+    s.want32(local_size, mine_size)?;
+    s.want64(remote_at, theirs)?;
+    s.want32(remote_size, theirs_size)?;
+    Ok(0)
+}
+
+/// ConnectEx: a socket that is bound connects, then sends what is given. It is always overlapped.
+pub fn ConnectEx<S: Sys>(s: &S, h: u64, address: u64, size: u64, from: u64, count: u64, sent: u64, overlapped: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    if overlapped == 0 { set_last_error(s, 87); return Ok(0); }
+    if peek(record(o) + SR_TYPE) != 1 { set_last_error(s, WSAEOPNOTSUPP); return Ok(0); }
+    if state_of(o) & BOUND == 0 || state_of(o) & LISTENING != 0 { set_last_error(s, WSAEINVAL); return Ok(0); }
+    if state_of(o) & CONNECTED != 0 { set_last_error(s, WSAEISCONN); return Ok(0); }
+    if state_of(o) & CONNECTING != 0 { set_last_error(s, WSAEALREADY); return Ok(0); }
+    let (a, n) = match to_host(s, address, size & 0xFFFFFFFF) { Ok(x) => x, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    let count = count & 0xFFFFFFFF;
+    if count != 0 && s.span(from, count, READ).is_err() { set_last_error(s, WSAEFAULT); return Ok(0); }
+    poke(record(o) + SR_ERROR, 0);
+    match s.net(NET_CONNECT, fd(o), a, n, 0, 0, 0) {
+        Ok(_) => { set_flag(o, CONNECTED); poke(record(o) + SR_CONNECTED_AT, s.now()); }
+        Err(EINPROGRESS) | Err(EINTR) => set_flag(o, CONNECTING),
+        Err(e) => { set_last_error(s, wsa_error(e)); return Ok(0); }
+    }
+    let _ = sent;
+    let q = new_request(s, o, K_CONNECT, overlapped, 0);
+    if count != 0 {
+        let b = keep(16);
+        poke(b, count);
+        poke(b + 8, from);
+        poke(q + Q_BUFFERS, b);
+        poke(q + Q_COUNT, 1);
+    }
+    if !enqueue(s, o, SR_WRITES, q) { free_request(q); set_last_error(s, WSAENOBUFS); return Ok(0); }
+    // A connection that is there already is done as soon as the waiter looks.
+    set_last_error(s, WSA_IO_PENDING);
+    Ok(0)
+}
+
+/// DisconnectEx: the connection ends, and with TF_REUSE_SOCKET the socket may connect or accept again.
+pub fn DisconnectEx<S: Sys>(s: &S, h: u64, overlapped: u64, flags_given: u64, _reserved: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    if state_of(o) & CONNECTED == 0 { set_last_error(s, WSAENOTCONN); return Ok(0); }
+    let _ = s.net(NET_SHUTDOWN, fd(o), 2, 0, 0, 0, 0);
+    if flags_given & 2 != 0 {
+        let r = record(o);
+        let host = host_family(peek(r + SR_FAMILY)).unwrap_or(AF_INET);
+        match s.net(NET_SOCKET, host, peek(r + SR_TYPE), peek(r + SR_PROTOCOL), 0, 0, 0) {
+            Ok(new) => {
+                cancel_all(s, o, 0);
+                unwatch(s, o);
+                let _ = s.net(NET_CLOSE, fd(o), 0, 0, 0, 0, 0);
+                prepare(s, new);
+                poke(o + FD, new);
+                poke(r + SR_WATCHED, 0);
+                poke(r + SR_FLAGS, (state_of(o) & (NONBLOCKING | OVERLAPPED)) | (0x3FF << ENABLED_SHIFT));
+            }
+            Err(e) => { set_last_error(s, wsa_error(e)); return Ok(0); }
+        }
+    } else {
+        set_flag(o, SHUT_SEND | SHUT_RECEIVE);
+    }
+    if overlapped != 0 { finish_request(s, o, overlapped, 0, s.thread(), SUCCESS, 0, 0, false); }
+    set_last_error(s, 0);
+    Ok(1)
+}
+
+/// SIO_ADDRESS_LIST_QUERY: the addresses of the family that the Mac's interfaces that are up have, besides
+/// loopback, as a SOCKET_ADDRESS_LIST. How many bytes, or the error and how many it needs.
+pub fn address_list<S: Sys>(s: &S, family: u64, to: u64, room: u64) -> Result<u64, (u64, u64)> {
+    let list = scratch(s, 8);
+    poke(list, 0);
+    if s.net(NET_INTERFACES, list, 0, 0, 0, 0, 0).is_err() { return Err((WSAENOBUFS, 0)); }
+    let host = host_family(family).unwrap_or(AF_INET);
+    let size = if family == AF_INET6 { 28 } else { 16 };
+    let mut n = 0u64;
+    let mut at = peek(list);
+    while at != 0 {
+        let a = peek(at + 24);
+        if a != 0 && peek8(a + 1) == host && peek32(at + 16) & 9 == 1 { n += 1; }
+        at = peek(at);
+    }
+    let need = 8 + 16 * n + size * n;
+    if room < need || to == 0 { let _ = s.net(NET_FREE_INTERFACES, peek(list), 0, 0, 0, 0, 0); return Err((WSAEFAULT, need)); }
+    let Ok(p) = s.span(to, need, WRITE) else { let _ = s.net(NET_FREE_INTERFACES, peek(list), 0, 0, 0, 0, 0); return Err((WSAEFAULT, need)); };
+    fill(p, 0, need);
+    poke32(p, n);
+    let mut i = 0u64;
+    at = peek(list);
+    while at != 0 && i < n {
+        let a = peek(at + 24);
+        if a != 0 && peek8(a + 1) == host && peek32(at + 16) & 9 == 1 {
+            let place = to + 8 + 16 * n + size * i;
+            let _ = put_address(s, a, place, size);
+            poke(p + 8 + 16 * i, place);
+            poke32(p + 16 + 16 * i, size);
+            i += 1;
+        }
+        at = peek(at);
+    }
+    let _ = s.net(NET_FREE_INTERFACES, peek(list), 0, 0, 0, 0, 0);
+    Ok(need)
+}
+
+// Sockets in other processes.
+
+/// A record for `child::watch` of this kind gives a socket to the process that asks for it.
+pub const SOCKET_GIVER: u64 = 3;
+
+/// The name in the session folder by which a duplicated socket is given.
+fn shared_name<S: Sys>(s: &S, key: u64) -> u64 {
+    let mut b = Buffer::new(s);
+    b.text(b"sock-");
+    b.hex(key, 8, false);
+    b.ended()
+}
+
+/// WSADuplicateSocket: a WSAPROTOCOL_INFO by which another process, or this one, gets the same socket once.
+fn duplicate<S: Sys>(s: &S, h: u64, info: u64, wide: bool) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => return wsa_fail(s, e) };
+    if info == 0 || protocol_info(s, o, info, wide).is_err() { return wsa_fail(s, WSAEFAULT); }
+    s.set_p(SOCKET_KEYS, s.p(SOCKET_KEYS) + 1);
+    let key = (((s.id() >> 2) & 0xFFFF) << 16) | (s.p(SOCKET_KEYS) & 0xFFFF) | 0x80000000;
+    let name = shared_name(s, key);
+    let (listener, lock) = match s.serve(name, false) { Ok(x) => x, Err(e) => return wsa_fail(s, wsa_error(e)) };
+    // F_DUPFD_CLOEXEC: the copy keeps the socket while it waits to be taken.
+    let copy_fd = match s.net(NET_FLAGS, fd(o), 67, 0, 0, 0, 0) { Ok(c) => c, Err(e) => { s.unserve(name, listener, lock); return wsa_fail(s, wsa_error(e)); } };
+    let w = s.new_thread();
+    let r = keep(72);
+    let kept_name = keep(c_length(name) + 1);
+    copy(kept_name, name, c_length(name) + 1);
+    poke(r + 16, listener);
+    poke(r + 24, w);
+    poke(r + 32, SOCKET_GIVER);
+    poke(r + 40, copy_fd);
+    poke(r + 48, lock);
+    poke(r + 56, kept_name);
+    if w != 0 { poke(w + LOCKS, 0); }
+    if w == 0 || !s.watch(r) {
+        s.unserve(name, listener, lock);
+        let _ = s.net(NET_CLOSE, copy_fd, 0, 0, 0, 0, 0);
+        give_back(kept_name);
+        give_back(r);
+        return wsa_fail(s, WSAENOBUFS);
+    }
+    let _ = s.w32(info + 112, key);
+    wsa_ok(s, 0)
+}
+pub fn WSADuplicateSocketW<S: Sys>(s: &S, h: u64, _process: u64, info: u64) -> Answer { duplicate(s, h, info, true) }
+pub fn WSADuplicateSocketA<S: Sys>(s: &S, h: u64, _process: u64, info: u64) -> Answer { duplicate(s, h, info, false) }
+
+/// The giver's thread, from `child::watch`: waits for one to ask, hands it the socket, and ends.
+pub fn giver(r: u64) -> u64 {
+    let s = crate::mac::Mac { thread: peek(r + 24) };
+    let (listener, copy_fd, lock, name) = (peek(r + 16), peek(r + 40), peek(r + 48), peek(r + 56));
+    if let Ok(c) = s.take(listener) {
+        let _ = send_descriptor(&s, c, copy_fd);
+        let _ = s.net(NET_CLOSE, c, 0, 0, 0, 0, 0);
+    }
+    crate::host::mast_runtime_lock();
+    s.unserve(name, listener, lock);
+    let _ = s.net(NET_CLOSE, copy_fd, 0, 0, 0, 0, 0);
+    crate::host::mast_runtime_unlock();
+    crate::host::munmap(s.t(crate::own::SCRATCH_END) - crate::own::SCRATCH_SIZE, crate::own::SCRATCH_SIZE);
+    give_back(name);
+    give_back(s.thread);
+    give_back(r);
+    0
+}
+
+/// Sends a descriptor over a socket of the host's with SCM_RIGHTS, and one byte with it.
+fn send_descriptor<S: Sys>(s: &S, over: u64, given: u64) -> Done {
+    let m = scratch(s, 48 + 16 + 16 + 8);
+    fill(m, 0, 88);
+    let (iov, control, byte) = (m + 48, m + 64, m + 80);
+    poke8(byte, 1);
+    poke(iov, byte);
+    poke(iov + 8, 1);
+    // cmsghdr: its length, SOL_SOCKET and SCM_RIGHTS, then the descriptor.
+    poke32(control, 16);
+    poke32(control + 4, SOL_SOCKET);
+    poke32(control + 8, 1);
+    poke32(control + 12, given);
+    poke(m + 16, iov);
+    poke32(m + 24, 1);
+    poke(m + 32, control);
+    poke32(m + 40, 16);
+    s.net(NET_SEND_MESSAGE, over, m, 0, 0, 0, 0)
+}
+/// Receives one, waiting for it as long as it takes.
+fn receive_descriptor<S: Sys>(s: &S, over: u64) -> Done {
+    let m = scratch(s, 88);
+    fill(m, 0, 88);
+    let (iov, control, byte) = (m + 48, m + 64, m + 80);
+    poke(iov, byte);
+    poke(iov + 8, 1);
+    poke(m + 16, iov);
+    poke32(m + 24, 1);
+    poke(m + 32, control);
+    poke32(m + 40, 16);
+    loop {
+        match s.net(NET_RECEIVE_MESSAGE, over, m, 0, 0, 0, 0) {
+            Ok(_) => break,
+            Err(EAGAIN) => { wait_for(s, over, POLLIN, FOREVER)?; }
+            Err(EINTR) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if peek32(m + 40) < 16 || peek32(control + 8) != 1 { return Err(9); }
+    Ok(peek32(control + 12))
+}
+
+/// WSASocket from a WSAPROTOCOL_INFO that WSADuplicateSocket filled: the socket that it gives.
+pub fn take_shared<S: Sys>(s: &S, info: u64, flags: u64) -> Answer {
+    let key = s.r32(info + 112)?;
+    let name = shared_name(s, key);
+    let (c, _) = match s.reach(name) { Ok(x) => x, Err(_) => { set_last_error(s, WSAEINVAL); return Ok(INVALID_SOCKET); } };
+    let got = receive_descriptor(s, c);
+    let _ = s.net(NET_CLOSE, c, 0, 0, 0, 0, 0);
+    let new = match got { Ok(f) => f, Err(e) => { set_last_error(s, wsa_error(e)); return Ok(INVALID_SOCKET); } };
+    let o = adopted(s, new, if flags & 1 != 0 { OVERLAPPED } else { 0 });
+    match object::open(s, o) {
+        Ok(h) => { if flags & 0x80 == 0 { let _ = object::set_flags(s, h, 1, 1); } set_last_error(s, 0); Ok(h) }
+        Err(_) => { object::release(s, o); set_last_error(s, WSAENOBUFS); Ok(INVALID_SOCKET) }
+    }
+}
+
+/// The object of a socket of the host's that this process got from another, by inheritance or duplication: what it
+/// is, the host tells.
+pub fn adopted<S: Sys>(s: &S, new: u64, flags: u64) -> u64 {
+    prepare(s, new);
+    let kind = get_int(s, new, SOL_SOCKET, 0x1008).unwrap_or(1);
+    let a = scratch(s, 128);
+    fill(a, 0, 128);
+    let n = scratch(s, 4);
+    poke32(n, 128);
+    let _ = s.net(NET_OWN_NAME, new, a, n, 0, 0, 0);
+    let family = if peek8(a + 1) == HOST_INET6 { AF_INET6 } else { AF_INET };
+    let mut state = flags | BOUND;
+    if get_int(s, new, SOL_SOCKET, 2).unwrap_or(0) != 0 { state |= LISTENING; }
+    poke32(n, 128);
+    if s.net(NET_PEER_NAME, new, a, n, 0, 0, 0).is_ok() { state |= CONNECTED; }
+    let o = socket_object(s, new, family, kind, if kind == 1 { 6 } else if kind == 2 { 17 } else { 0 }, state);
+    if state & CONNECTED != 0 { poke(record(o) + SR_CONNECTED_AT, s.now()); }
+    o
+}
+
+// Sockets as files: ReadFile, WriteFile and the rest.
+
+/// ReadFile of a socket.
+pub fn read_file<S: Sys>(s: &S, h: u64, to: u64, size: u64, got: u64, overlapped: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    let b = keep(16);
+    poke(b, size & 0xFFFFFFFF);
+    poke(b + 8, to);
+    file_answer(s, receive_request(s, o, b, 1, got, 0, 0, 0, overlapped, s.t(IO_ROUTINE))?)
+}
+pub fn write_file<S: Sys>(s: &S, h: u64, from: u64, size: u64, sent: u64, overlapped: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    let b = keep(16);
+    poke(b, size & 0xFFFFFFFF);
+    poke(b + 8, from);
+    file_answer(s, send_request(s, o, b, 1, sent, 0, 0, 0, overlapped, s.t(IO_ROUTINE))?)
+}
+/// A BOOL of ReadFile or WriteFile for the answer of Windows Sockets'; the last error stays as it said.
+fn file_answer<S: Sys>(_s: &S, answer: u64) -> Answer { Ok(if answer == 0 { 1 } else { 0 }) }
+
+/// What NtReadFile and file::read do with a socket that blocks.
+pub fn read<S: Sys>(s: &S, o: u64, to: u64, count: u64) -> Result<u64, u64> {
+    match receive_now(s, o, one_buffer(s, to, count), 1, 0, 0, 0) {
+        Ok((n, _)) => Ok(n),
+        Err(e) => Err(status_of_wsa(e)),
+    }
+}
+pub fn write<S: Sys>(s: &S, o: u64, from: u64, count: u64) -> Result<u64, u64> {
+    match send_now(s, o, one_buffer(s, from, count), 1, 0, 0, 0) {
+        Ok(n) => Ok(n),
+        Err(e) => Err(status_of_wsa(e)),
+    }
+}
+fn status_of_wsa(e: u64) -> u64 {
+    match e {
+        10054 => CONNECTION_RESET,
+        10053 => CONNECTION_ABORTED,
+        10061 => CONNECTION_REFUSED,
+        WSAETIMEDOUT => IO_TIMEOUT,
+        WSAENOTCONN => INVALID_CONNECTION,
+        WSAEWOULDBLOCK => 0xC00000D8,
+        _ => UNSUCCESSFUL,
+    }
+}
+
+pub fn WSAGetLastError<S: Sys>(s: &S) -> Answer { Ok(peek32(s.t(TEB) + 0x68)) }
+pub fn WSASetLastError<S: Sys>(s: &S, code: u64) -> Answer { set_last_error(s, code); Ok(0) }

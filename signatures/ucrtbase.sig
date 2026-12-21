@@ -818,6 +818,7 @@ __intrinsic_setjmp i32(ptr,ptr) implemented
 __intrinsic_setjmpex i32(ptr,ptr) implemented
 longjmp void(ptr,i32) implemented
 _CxxThrowException void(ptr,ptr) partial
+__DestructExceptionObject void(ptr) implemented
 __std_exception_copy void(ptr,ptr) implemented
 __std_exception_destroy void(ptr) implemented
 __std_type_info_compare i32(ptr,ptr) implemented
