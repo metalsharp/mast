@@ -17,6 +17,7 @@
 #define BY 0x10000ull
 
 uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
+uint64_t x86_counts(void);
 
 static uint64_t pages[0x8000];
 static uint8_t part[0x100000];
@@ -79,7 +80,7 @@ int main(void) {
         part[((CODE + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
         part[((DATA + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE;
     }
-    _Alignas(16) static uint64_t one[0x80], two[0x80];
+    _Alignas(16) static uint64_t one[0x200], two[0x200];
     static uint8_t data[0x1000], after[0x1000], vectors[0x100];
     long alike = 0, differ = 0, n = 0;
     srand(7);
@@ -162,5 +163,9 @@ int main(void) {
     }
     if (ahead) printf("blocks: %ld blocks translated ahead%s and loaded\n", loaded, moved ? " at another base" : "");
     printf("blocks: %ld runs alike, %ld differ\n", alike, differ);
+    // With MAST_JIT_STATS: what the translator left to the interpreter, as "count op sub", for the test to name.
+    const uint64_t *counts = (const uint64_t *)x86_counts();
+    if (counts && getenv("MAST_JIT_STATS"))
+        for (int i = 0; i < 128 * 256; i++) if (counts[i]) fprintf(stderr, "%llu %d %d\n", counts[i], i >> 8, i & 255);
     return differ != 0;
 }

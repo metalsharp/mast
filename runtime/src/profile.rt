@@ -1,0 +1,435 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Initialization files: GetPrivateProfileString and the rest of profileapi, as Microsoft Learn describes them.
+//! A file is read whole on each call and written whole on each change, as Mast keeps no cache of them. A name
+//! without a folder is in the Windows folder, and the profile functions without "Private" use win.ini there.
+//! A file that begins with UTF-16's byte order mark is read and written as UTF-16, others as the ANSI code page.
+//! Sections and keys are found without regard to case; a value has the blanks around it and a pair of quotes
+//! taken off. Lines that begin with a semicolon are comments.
+
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::own::{Buffer, Wide, ascii};
+use crate::rtl::set_last_error;
+use crate::state::{peek, peek8, poke16};
+use crate::text;
+
+const ERROR_FILE_NOT_FOUND: u64 = 2;
+const ERROR_INVALID_PARAMETER: u64 = 87;
+
+/// The name of the file a program means.
+fn file_name<S: Sys>(s: &S, name: Wide) -> Wide {
+    let mut i = 0u64;
+    while i < name.count { let c = name.get(i); if c == 92 || c == 47 || c == 58 { return name; } i += 1; }
+    let mut b = Buffer::new(s);
+    b.ascii(b"C:\\Windows\\");
+    b.wide(name);
+    b.done()
+}
+
+/// The text of a file, and whether it was UTF-16; None if it can't be read.
+fn load<S: Sys>(s: &S, name: Wide) -> Result<Option<(Wide, bool)>, Fault> {
+    // GENERIC_READ, shared, OPEN_EXISTING.
+    let h = crate::k_files::create_file(s, name, 0x80000000, 3, 3, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(None); }
+    let o = match crate::k_files::file_of(s, h) { Ok(o) => o, Err(_) => { crate::object::close(s, h); return Ok(None); } };
+    let size = match s.stat_open(peek(o + crate::file::FD)) { Ok(st) => st.size, Err(_) => 0 };
+    let at = crate::own::scratch(s, size + 2);
+    let mut got = 0u64;
+    while got < size {
+        match crate::file::read(s, o, at + got, size - got, Some(got)) { Ok(n) => { if n == 0 { break; } got += n; } Err(_) => break }
+    }
+    crate::object::close(s, h);
+    if got >= 2 && peek8(at) == 0xFF && peek8(at + 1) == 0xFE {
+        return Ok(Some((Wide { at: at + 2, count: (got - 2) / 2 }, true)));
+    }
+    // UTF-8's byte order mark is passed over; the rest is ANSI, as Windows reads it.
+    let (start, page) = if got >= 3 && peek8(at) == 0xEF && peek8(at + 1) == 0xBB && peek8(at + 2) == 0xBF { (3u64, text::UTF8) } else { (0u64, text::ANSI) };
+    let (w, _) = text::widen(s, page, at + start, got - start);
+    Ok(Some((w, false)))
+}
+
+/// Writes a file's text whole.
+fn save<S: Sys>(s: &S, name: Wide, content: Wide, wide: bool) -> Result<bool, Fault> {
+    // GENERIC_WRITE, shared, CREATE_ALWAYS.
+    let h = crate::k_files::create_file(s, name, 0x40000000, 3, 2, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(false); }
+    let o = match crate::k_files::file_of(s, h) { Ok(o) => o, Err(_) => { crate::object::close(s, h); return Ok(false); } };
+    let mut ok = true;
+    if wide {
+        let mut b = Buffer::new(s);
+        b.byte(0xFF);
+        b.byte(0xFE);
+        b.wide(content);
+        if crate::file::write(s, o, b.at, b.size, Some(0)).is_err() { ok = false; }
+    } else {
+        let (bytes, n, _) = text::narrow(s, text::ANSI, content, 63);
+        if n != 0 && crate::file::write(s, o, bytes, n, Some(0)).is_err() { ok = false; }
+    }
+    crate::object::close(s, h);
+    Ok(ok)
+}
+
+fn blank(c: u64) -> bool { c == 32 || c == 9 }
+
+/// A line from `i`: where its text ends, and where the next line begins.
+fn line_at(t: Wide, i: u64) -> (u64, u64) {
+    let mut e = i;
+    while e < t.count && t.get(e) != 10 && t.get(e) != 13 { e += 1; }
+    let mut next = e;
+    if next < t.count && t.get(next) == 13 { next += 1; }
+    if next < t.count && t.get(next) == 10 { next += 1; }
+    (e, next)
+}
+/// Without blanks at either end.
+fn trimmed(t: Wide, a: u64, e: u64) -> (u64, u64) {
+    let (mut a, mut e) = (a, e);
+    while a < e && blank(t.get(a)) { a += 1; }
+    while e > a && blank(t.get(e - 1)) { e -= 1; }
+    (a, e)
+}
+fn fold(c: u64) -> u64 { if c >= 97 && c <= 122 { c - 32 } else { c } }
+/// Whether units `a`..`e` of `t` are `name`, in either case.
+fn same_as(t: Wide, a: u64, e: u64, name: Wide) -> bool {
+    if e - a != name.count { return false; }
+    let mut i = 0u64;
+    while i < name.count { if fold(t.get(a + i)) != fold(name.get(i)) { return false; } i += 1; }
+    true
+}
+
+/// What a line is: 0 blank or a comment, 1 a section's header with its name's span, 2 a key with its name's
+/// and its value's spans.
+fn kind_of(t: Wide, a: u64, e: u64) -> (u64, u64, u64, u64, u64) {
+    let (a, e) = trimmed(t, a, e);
+    if a == e || t.get(a) == 59 { return (0, 0, 0, 0, 0); }
+    if t.get(a) == 91 {
+        let mut c = a + 1;
+        while c < e && t.get(c) != 93 { c += 1; }
+        let (na, ne) = trimmed(t, a + 1, c);
+        return (1, na, ne, 0, 0);
+    }
+    let mut q = a;
+    while q < e && t.get(q) != 61 { q += 1; }
+    let (ka, ke) = trimmed(t, a, q);
+    if q == e { return (2, ka, ke, e, e); }
+    let (va, ve) = trimmed(t, q + 1, e);
+    // A pair of quotes around a value is taken off.
+    if ve > va + 1 && (t.get(va) == 34 || t.get(va) == 39) && t.get(ve - 1) == t.get(va) { return (2, ka, ke, va + 1, ve - 1); }
+    (2, ka, ke, va, ve)
+}
+
+/// The names of the sections, or of the keys of `section`, each with a zero after it.
+fn names<S: Sys>(s: &S, t: Wide, section: Option<Wide>) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut inside = false;
+    let mut i = 0u64;
+    while i < t.count {
+        let (e, next) = line_at(t, i);
+        let (k, na, ne, _, _) = kind_of(t, i, e);
+        if k == 1 {
+            match section {
+                None => { b.wide(Wide { at: t.at + 2 * na, count: ne - na }); b.unit(0); }
+                Some(n) => inside = same_as(t, na, ne, n),
+            }
+        } else if k == 2 && inside {
+            b.wide(Wide { at: t.at + 2 * na, count: ne - na });
+            b.unit(0);
+        }
+        if next == i { break; }
+        i = next;
+    }
+    b.done()
+}
+/// The lines of `section`, each `key=value` with a zero after it.
+fn section_lines<S: Sys>(s: &S, t: Wide, section: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut inside = false;
+    let mut i = 0u64;
+    while i < t.count {
+        let (e, next) = line_at(t, i);
+        let (k, na, ne, _, _) = kind_of(t, i, e);
+        if k == 1 { inside = same_as(t, na, ne, section); } else if k == 2 && inside {
+            // The key and its value, each without the blanks around it, as Windows keeps them.
+            b.wide(Wide { at: t.at + 2 * na, count: ne - na });
+            let eq = Wide { at: t.at + 2 * i, count: e - i }.find(61);
+            if i + eq < e {
+                let (va, ve) = trimmed(t, i + eq + 1, e);
+                b.unit(61);
+                b.wide(Wide { at: t.at + 2 * va, count: ve - va });
+            }
+            b.unit(0);
+        }
+        if next == i { break; }
+        i = next;
+    }
+    b.done()
+}
+/// The value of `key` in `section`, if it is there.
+fn value_of(t: Wide, section: Wide, key: Wide) -> Option<Wide> {
+    let mut inside = false;
+    let mut i = 0u64;
+    while i < t.count {
+        let (e, next) = line_at(t, i);
+        let (k, na, ne, va, ve) = kind_of(t, i, e);
+        if k == 1 { inside = same_as(t, na, ne, section); } else if k == 2 && inside && same_as(t, na, ne, key) {
+            return Some(Wide { at: t.at + 2 * va, count: ve - va });
+        }
+        if next == i { break; }
+        i = next;
+    }
+    None
+}
+
+/// Gives text to a program's buffer of `room` units, as the profile functions do: a list (of texts each with a
+/// zero after it) is cut to leave two zeros at its end, a text one. The count given, without the last zero.
+fn give_out<S: Sys>(s: &S, content: Wide, to: u64, room: u64, narrow: bool, list: bool) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if room == 0 || to == 0 { return Ok(0); }
+    let (at, n) = if narrow { let (b, n, _) = text::narrow(s, text::ANSI, content, 63); (b, n) } else { (content.at, content.count) };
+    let unit = if narrow { 1 } else { 2 };
+    let put0 = |i: u64| -> Result<(), Fault> { if narrow { s.w8(to + i, 0) } else { s.w16(to + 2 * i, 0) } };
+    if list {
+        if n + 1 <= room {
+            s.give(to, at, unit * n)?;
+            put0(n)?;
+            if n == 0 && room > 1 { put0(1)?; }
+            return Ok(n);
+        }
+        if room < 2 { put0(0)?; return Ok(0); }
+        s.give(to, at, unit * (room - 2))?;
+        put0(room - 2)?;
+        put0(room - 1)?;
+        return Ok(room - 2);
+    }
+    if n + 1 <= room { s.give(to, at, unit * n)?; put0(n)?; return Ok(n); }
+    s.give(to, at, unit * (room - 1))?;
+    put0(room - 1)?;
+    Ok(room - 1)
+}
+
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Option<Wide>, Fault> {
+    if at == 0 { return Ok(None); }
+    Ok(Some(if narrow { narrow_in(s, at)? } else { s.wide(at)? }))
+}
+fn some_or(v: Option<Wide>, empty: Wide) -> Wide { match v { Some(w) => w, None => empty } }
+
+fn get_string<S: Sys>(s: &S, section: u64, key: u64, default: u64, to: u64, room: u64, file: Wide, narrow: bool) -> Answer {
+    let section = text_in(s, section, narrow)?;
+    let key = text_in(s, key, narrow)?;
+    let empty = Wide { at: 0, count: 0 };
+    let default = match text_in(s, default, narrow)? {
+        Some(d) => { let mut n = d.count; while n > 0 && d.get(n - 1) == 32 { n -= 1; } d.first(n) }
+        None => empty,
+    };
+    let loaded = load(s, file_name(s, file))?;
+    let t = match loaded { Some((t, _)) => t, None => {
+        set_last_error(s, ERROR_FILE_NOT_FOUND);
+        return if section.is_none() || key.is_none() { give_out(s, empty, to, room, narrow, true) } else { give_out(s, default, to, room, narrow, false) };
+    } };
+    match section {
+        None => { let l = names(s, t, None); give_out(s, l, to, room, narrow, true) }
+        Some(sec) => match key {
+            None => { let l = names(s, t, Some(sec)); give_out(s, l, to, room, narrow, true) }
+            Some(k) => match value_of(t, sec, k) {
+                Some(v) => { set_last_error(s, 0); give_out(s, v, to, room, narrow, false) }
+                None => { set_last_error(s, ERROR_FILE_NOT_FOUND); give_out(s, default, to, room, narrow, false) }
+            },
+        },
+    }
+}
+
+fn get_int<S: Sys>(s: &S, section: u64, key: u64, default: u64, file: Wide, narrow: bool) -> Answer {
+    let (section, key) = match (text_in(s, section, narrow)?, text_in(s, key, narrow)?) { (Some(a), Some(b)) => (a, b), _ => return Ok(default & 0xFFFFFFFF) };
+    let t = match load(s, file_name(s, file))? { Some((t, _)) => t, None => return Ok(default & 0xFFFFFFFF) };
+    let v = match value_of(t, section, key) { Some(v) => v, None => return Ok(default & 0xFFFFFFFF) };
+    // The digits that begin the value; a value below zero is zero, as Microsoft Learn says.
+    if v.get(0) == 45 { return Ok(0); }
+    let mut n = 0u64;
+    let mut i = 0u64;
+    if v.get(0) == 48 && (v.get(1) == 120 || v.get(1) == 88) {
+        i = 2;
+        loop {
+            let c = v.get(i);
+            let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { break };
+            n = (n << 4 | d) & 0xFFFFFFFF;
+            i += 1;
+        }
+        return Ok(n);
+    }
+    while i < v.count && v.get(i) >= 48 && v.get(i) <= 57 { n = (n * 10 + v.get(i) - 48) & 0xFFFFFFFF; i += 1; }
+    Ok(n)
+}
+
+/// Changes a file: `key` None takes the section away, `value` None the key; `lines` (key=value texts each with
+/// a zero after it) replaces the section's lines.
+fn change<S: Sys>(s: &S, file: Wide, section: Wide, key: Option<Wide>, value: Option<Wide>, lines: Option<Wide>) -> Result<bool, Fault> {
+    let name = file_name(s, file);
+    let (t, wide) = match load(s, name)? { Some(x) => x, None => (Wide { at: 0, count: 0 }, false) };
+    let removing_section = key.is_none() && lines.is_none();
+    // Where the section's last line that isn't blank ends, and whether the key is there.
+    let mut found = false;
+    let mut last_end = 0u64;
+    let mut inside = false;
+    let mut i = 0u64;
+    while i < t.count {
+        let (e, next) = line_at(t, i);
+        let (k, na, ne, _, _) = kind_of(t, i, e);
+        if k == 1 { inside = same_as(t, na, ne, section); if inside { found = true; last_end = next; } } else if inside && k != 0 { last_end = next; }
+        if next == i { break; }
+        i = next;
+    }
+    let mut b = Buffer::new(s);
+    let new_line = |b: &mut Buffer<S>, k: Wide, v: Wide| { b.wide(k); b.unit(61); b.wide(v); b.unit(13); b.unit(10); };
+    let mut done = false;
+    let mut inside = false;
+    let mut i = 0u64;
+    while i < t.count {
+        let (e, next) = line_at(t, i);
+        let (k, na, ne, _, _) = kind_of(t, i, e);
+        let whole = Wide { at: t.at + 2 * i, count: next - i };
+        if k == 1 { inside = same_as(t, na, ne, section); }
+        let mut keep = true;
+        if inside {
+            if removing_section { keep = false; }
+            else if lines.is_some() { if k != 1 { keep = false; } }
+            else if k == 2 { if let Some(kn) = key { if same_as(t, na, ne, kn) && !done {
+                keep = false;
+                done = true;
+                if let Some(v) = value { new_line(&mut b, Wide { at: t.at + 2 * na, count: ne - na }, v); }
+            } } }
+        }
+        if keep {
+            b.wide(whole);
+            // A last line without its line break gets one, so more can follow it.
+            if next == t.count && e == next && (k != 0 || e > i) { b.unit(13); b.unit(10); }
+        }
+        if inside && next == last_end && !removing_section {
+            if let Some(l) = lines {
+                let mut j = 0u64;
+                while j < l.count { let z = l.from(j).find(0); if z > 0 { b.wide(l.from(j).first(z)); b.unit(13); b.unit(10); } j += z + 1; }
+            } else if !done { match (key, value) { (Some(kn), Some(v)) => { new_line(&mut b, kn, v); done = true; } _ => {} } }
+        }
+        if next == i { break; }
+        i = next;
+    }
+    if !found && !removing_section {
+        let has = match lines { Some(l) => l.count != 0, None => value.is_some() };
+        if has {
+            b.unit(91); b.wide(section); b.unit(93); b.unit(13); b.unit(10);
+            if let Some(l) = lines {
+                let mut j = 0u64;
+                while j < l.count { let z = l.from(j).find(0); if z > 0 { b.wide(l.from(j).first(z)); b.unit(13); b.unit(10); } j += z + 1; }
+            } else { match (key, value) { (Some(kn), Some(v)) => new_line(&mut b, kn, v), _ => {} } }
+        }
+    }
+    let out = b.done();
+    if out.count == t.count && crate::own::same(out.at, t.at, 2 * t.count) && t.count != 0 { return Ok(true); }
+    save(s, name, out, wide)
+}
+
+fn write_string<S: Sys>(s: &S, section: u64, key: u64, value: u64, file: Wide, narrow: bool) -> Answer {
+    let section = match text_in(s, section, narrow)? {
+        Some(w) => w,
+        // All three absent asks for the cache to be written, and Mast keeps none.
+        None => return if key == 0 && value == 0 { Ok(1) } else { fail(s, ERROR_INVALID_PARAMETER) },
+    };
+    let key = text_in(s, key, narrow)?;
+    let value = if key.is_some() { text_in(s, value, narrow)? } else { None };
+    if change(s, file, section, key, value, None)? { set_last_error(s, 0); Ok(1) } else { fail(s, 5) }
+}
+/// A list in memory of the program's: texts each with a zero after it, and a zero after the last.
+fn list_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    let mut b = Buffer::new(s);
+    let mut p = at;
+    loop {
+        let w = if narrow { narrow_in(s, p)? } else { s.wide(p)? };
+        if w.count == 0 { break; }
+        b.wide(w);
+        b.unit(0);
+        p += if narrow { s.length(p, 1)? + 1 } else { 2 * w.count + 2 };
+    }
+    Ok(b.done())
+}
+fn write_section<S: Sys>(s: &S, section: u64, lines: u64, file: Wide, narrow: bool) -> Answer {
+    let section = match text_in(s, section, narrow)? { Some(w) => w, None => return fail(s, ERROR_INVALID_PARAMETER) };
+    let ok = if lines == 0 { change(s, file, section, None, None, None)? } else { let l = list_in(s, lines, narrow)?; change(s, file, section, Some(Wide { at: 0, count: 0 }), None, Some(l))? };
+    if ok { Ok(1) } else { fail(s, 5) }
+}
+
+fn file_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    Ok(match text_in(s, at, narrow)? { Some(w) => w, None => ascii(s, b"win.ini") })
+}
+
+pub fn GetPrivateProfileStringW<S: Sys>(s: &S, section: u64, key: u64, default: u64, to: u64, room: u64, file: u64) -> Answer { let f = file_in(s, file, false)?; get_string(s, section, key, default, to, room, f, false) }
+pub fn GetPrivateProfileStringA<S: Sys>(s: &S, section: u64, key: u64, default: u64, to: u64, room: u64, file: u64) -> Answer { let f = file_in(s, file, true)?; get_string(s, section, key, default, to, room, f, true) }
+pub fn GetProfileStringW<S: Sys>(s: &S, section: u64, key: u64, default: u64, to: u64, room: u64) -> Answer { let f = ascii(s, b"win.ini"); get_string(s, section, key, default, to, room, f, false) }
+pub fn GetProfileStringA<S: Sys>(s: &S, section: u64, key: u64, default: u64, to: u64, room: u64) -> Answer { let f = ascii(s, b"win.ini"); get_string(s, section, key, default, to, room, f, true) }
+pub fn GetPrivateProfileIntW<S: Sys>(s: &S, section: u64, key: u64, default: u64, file: u64) -> Answer { let f = file_in(s, file, false)?; get_int(s, section, key, default, f, false) }
+pub fn GetPrivateProfileIntA<S: Sys>(s: &S, section: u64, key: u64, default: u64, file: u64) -> Answer { let f = file_in(s, file, true)?; get_int(s, section, key, default, f, true) }
+pub fn GetProfileIntW<S: Sys>(s: &S, section: u64, key: u64, default: u64) -> Answer { let f = ascii(s, b"win.ini"); get_int(s, section, key, default, f, false) }
+pub fn GetProfileIntA<S: Sys>(s: &S, section: u64, key: u64, default: u64) -> Answer { let f = ascii(s, b"win.ini"); get_int(s, section, key, default, f, true) }
+pub fn WritePrivateProfileStringW<S: Sys>(s: &S, section: u64, key: u64, value: u64, file: u64) -> Answer { let f = file_in(s, file, false)?; write_string(s, section, key, value, f, false) }
+pub fn WritePrivateProfileStringA<S: Sys>(s: &S, section: u64, key: u64, value: u64, file: u64) -> Answer { let f = file_in(s, file, true)?; write_string(s, section, key, value, f, true) }
+pub fn WriteProfileStringW<S: Sys>(s: &S, section: u64, key: u64, value: u64) -> Answer { let f = ascii(s, b"win.ini"); write_string(s, section, key, value, f, false) }
+pub fn WriteProfileStringA<S: Sys>(s: &S, section: u64, key: u64, value: u64) -> Answer { let f = ascii(s, b"win.ini"); write_string(s, section, key, value, f, true) }
+
+fn get_section<S: Sys>(s: &S, section: u64, to: u64, room: u64, file: Wide, narrow: bool) -> Answer {
+    let section = match text_in(s, section, narrow)? { Some(w) => w, None => return fail(s, ERROR_INVALID_PARAMETER) };
+    let t = match load(s, file_name(s, file))? { Some((t, _)) => t, None => { set_last_error(s, ERROR_FILE_NOT_FOUND); Wide { at: 0, count: 0 } } };
+    let l = section_lines(s, t, section);
+    give_out(s, l, to, room, narrow, true)
+}
+pub fn GetPrivateProfileSectionW<S: Sys>(s: &S, section: u64, to: u64, room: u64, file: u64) -> Answer { let f = file_in(s, file, false)?; get_section(s, section, to, room, f, false) }
+pub fn GetPrivateProfileSectionA<S: Sys>(s: &S, section: u64, to: u64, room: u64, file: u64) -> Answer { let f = file_in(s, file, true)?; get_section(s, section, to, room, f, true) }
+pub fn GetProfileSectionW<S: Sys>(s: &S, section: u64, to: u64, room: u64) -> Answer { let f = ascii(s, b"win.ini"); get_section(s, section, to, room, f, false) }
+pub fn WritePrivateProfileSectionW<S: Sys>(s: &S, section: u64, lines: u64, file: u64) -> Answer { let f = file_in(s, file, false)?; write_section(s, section, lines, f, false) }
+pub fn WritePrivateProfileSectionA<S: Sys>(s: &S, section: u64, lines: u64, file: u64) -> Answer { let f = file_in(s, file, true)?; write_section(s, section, lines, f, true) }
+
+fn section_names<S: Sys>(s: &S, to: u64, room: u64, file: Wide, narrow: bool) -> Answer {
+    let t = match load(s, file_name(s, file))? { Some((t, _)) => t, None => Wide { at: 0, count: 0 } };
+    let l = names(s, t, None);
+    give_out(s, l, to, room, narrow, true)
+}
+pub fn GetPrivateProfileSectionNamesW<S: Sys>(s: &S, to: u64, room: u64, file: u64) -> Answer { let f = file_in(s, file, false)?; section_names(s, to, room, f, false) }
+pub fn GetPrivateProfileSectionNamesA<S: Sys>(s: &S, to: u64, room: u64, file: u64) -> Answer { let f = file_in(s, file, true)?; section_names(s, to, room, f, true) }
+
+/// GetPrivateProfileStruct: a struct written by WritePrivateProfileStruct, as hexadecimal digits with a byte of
+/// sum after them.
+pub fn GetPrivateProfileStructW<S: Sys>(s: &S, section: u64, key: u64, to: u64, size: u64, file: u64) -> Answer {
+    let f = file_in(s, file, false)?;
+    let (section, key) = match (text_in(s, section, false)?, text_in(s, key, false)?) { (Some(a), Some(b)) => (a, b), _ => return fail(s, ERROR_INVALID_PARAMETER) };
+    let t = match load(s, file_name(s, f))? { Some((t, _)) => t, None => return fail(s, ERROR_FILE_NOT_FOUND) };
+    let v = match value_of(t, section, key) { Some(v) => v, None => return fail(s, ERROR_FILE_NOT_FOUND) };
+    let size = size & 0xFFFFFFFF;
+    if v.count != 2 * size + 2 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let digit = |c: u64| -> u64 { if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { 16 } };
+    let mut sum = 0u64;
+    let mut i = 0u64;
+    while i <= size {
+        let (h, l) = (digit(v.get(2 * i)), digit(v.get(2 * i + 1)));
+        if h > 15 || l > 15 { return fail(s, ERROR_INVALID_PARAMETER); }
+        let byte = h * 16 + l;
+        if i < size { s.w8(to + i, byte)?; sum = (sum + byte) & 0xFF; } else if byte != sum { return fail(s, ERROR_INVALID_PARAMETER); }
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn WritePrivateProfileStructW<S: Sys>(s: &S, section: u64, key: u64, from: u64, size: u64, file: u64) -> Answer {
+    let f = file_in(s, file, false)?;
+    let section = match text_in(s, section, false)? { Some(w) => w, None => return fail(s, ERROR_INVALID_PARAMETER) };
+    let key = text_in(s, key, false)?;
+    let value = if from == 0 { None } else {
+        let mut b = Buffer::new(s);
+        let mut sum = 0u64;
+        let mut i = 0u64;
+        while i < (size & 0xFFFFFFFF) { let byte = peek8(s.span(from + i, 1, READ)?); sum = (sum + byte) & 0xFF; b.hex(byte, 2, true); i += 1; }
+        b.hex(sum, 2, true);
+        let w = b.done();
+        // Upper-case digits, as Windows writes them.
+        let mut j = 0u64;
+        while j < w.count { let c = w.get(j); if c >= 97 { poke16(w.at + 2 * j, c - 32); } j += 1; }
+        Some(w)
+    };
+    if change(s, f, section, key, value, None)? { Ok(1) } else { fail(s, 5) }
+}

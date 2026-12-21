@@ -14,6 +14,8 @@
 #define RECORD_OUTER 0
 #define RECORD_RSP 8
 #define RECORD_SCRATCH 16
+// And the direct call that was being made when the run began, see mast_direct.
+#define RECORD_DIRECT 24
 
 // mast_run_guest(thread): runs the guest from its registers on until the function that they enter returns, which
 // is a call of number 0. The stub with that call is the return address.
@@ -29,9 +31,15 @@ _mast_run_guest:
     ldr x10, [x19, #RSP]
     ldr x11, [x19, #THREAD_SCRATCH]
     stp x9, x10, [sp, #64]
-    str x11, [sp, #80]
+    ldr x10, [x19, #CPU_DIRECT_FRAME]
+    stp x11, x10, [sp, #80]
     add x9, sp, #64
     str x9, [x19, #THREAD_FRAME]
+    // Translated code calls the API through mast_direct, and a run of its own makes no direct call yet.
+    adrp x9, _mast_direct@PAGE
+    add x9, x9, _mast_direct@PAGEOFF
+    str x9, [x19, #CPU_DIRECT]
+    str xzr, [x19, #CPU_DIRECT_FRAME]
 
 Lrun:
     // Guest code runs without the runtime's lock.
@@ -78,11 +86,13 @@ Lexport:
 .globl _mast_returned
 _mast_returned:
     ldr x9, [x19, #THREAD_SAFEPOINT]
-    cbz x9, Lrun
+    cbz x9, 1f
     str xzr, [x19, #THREAD_SAFEPOINT]
     mov x0, x19
     bl _mast_safepoint
-    b Lrun
+1:  ldr x9, [x19, #CPU_DIRECT_FRAME]
+    cbz x9, Lrun
+    b Ldirect_back
 
 Lservice:
     adrp x9, _mast_service_limit@PAGE
@@ -97,7 +107,7 @@ Lunknown:
     mov x0, x19
     bl _mast_unknown
     str x0, [x19, #RAX]
-    b Lrun
+    b _mast_returned
 
 Ltrace:
     and w9, w22, #0x7FFFFFFF
@@ -120,6 +130,8 @@ Ldone:
     str x9, [x19, #RAX]
     ldp x9, x10, [sp, #64]
     str x9, [x19, #THREAD_FRAME]
+    ldr x10, [sp, #88]
+    str x10, [x19, #CPU_DIRECT_FRAME]
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]
     ldp x23, x24, [sp, #48]
@@ -133,7 +145,7 @@ _mast_bad_stack:
     mov x1, x9
     bl _mast_no_stack
     str x0, [x19, #RAX]
-    b Lrun
+    b _mast_returned
 
 // Calls the function of the Mac's library in x21, with its arguments in place, in the guest's rounding mode.
 .globl _mast_call_host
@@ -206,6 +218,128 @@ _mast_resume_guest:
 2:  str x9, [x19, #THREAD_FRAME]
     ldr x10, [x9, #RECORD_SCRATCH]
     str x10, [x19, #THREAD_SCRATCH]
+    // Direct calls made inside the run are over with it.
+    str xzr, [x19, #CPU_DIRECT_FRAME]
     sub x29, x9, #64
     mov sp, x29
     b Lrun
+
+// mast_direct: a call of the API, or a service of NT, made straight from translated code at its syscall, without
+// leaving the run loop. x28 is the thread, x8 the guest's RAX with the number, x9 the guest's next RIP, and the
+// guest's other registers are in the host's, see `cpu/host.s`. It gives x16 = 0 with the guest's registers back
+// when the call was made. With x16 = 1 it made none, and the code leaves for the run loop, which makes it: that is
+// so for the call that ends a run, whose stub the run loop's frame belongs to.
+//
+// The code that called may be gone when the call returns, if the code cache was collected meanwhile, and the guest
+// may not go on after its syscall, if the call changed RIP. Then this leaves as the code would, from where it was.
+// The frame: x29 and x30, the thread, the next RIP, the outer direct call's frame, and the collections before.
+#define DIRECT_THREAD 16
+#define DIRECT_NEXT 24
+#define DIRECT_OUTER 32
+#define DIRECT_EPOCH 40
+.globl _mast_direct
+_mast_direct:
+    tbz w8, #31, 1f
+    tst w8, #0x7FFFFFFF
+    b.ne 1f
+    mov x16, #1
+    ret
+1:  stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x28, x9, [sp, #DIRECT_THREAD]
+    // The guest's registers to the thread, as when the code leaves.
+    bl _x86_host_spill
+    mov x19, x28
+    // No collection can run while this thread is in guest code, so the count is the one the code is from.
+    bl _x86_code_epoch
+    ldr x10, [x19, #CPU_DIRECT_FRAME]
+    stp x10, x0, [sp, #DIRECT_OUTER]
+    mov x9, sp
+    str x9, [x19, #CPU_DIRECT_FRAME]
+    // As the syscall instruction does: RCX gets the next RIP and R11 RFLAGS.
+    ldr x9, [sp, #DIRECT_NEXT]
+    str x9, [x19, #8]
+    ldr x10, [x19, #CPU_FLAGS]
+    str x10, [x19, #0x58]
+    bl _mast_runtime_lock
+    str xzr, [x19, #THREAD_IN_GUEST]
+    ldr w22, [x19, #RAX]
+    str x22, [x19, #THREAD_EXPORT]
+    ldr x9, [x19, #THREAD_PROCESS]
+    ldr x9, [x9, #PROCESS_TRACE]
+    cbnz x9, Ltrace
+    b Lcall
+
+// From _mast_returned, with the runtime's lock held, and any safepoint passed.
+Ldirect_back:
+    mov sp, x9
+    ldr x10, [sp, #DIRECT_OUTER]
+    str x10, [x19, #CPU_DIRECT_FRAME]
+    // Back in guest code, as for the run loop; a collection from here on asks this thread to stop first.
+    mov x9, #1
+    str x9, [x19, #THREAD_IN_GUEST]
+    bl _x86_code_epoch
+    ldr x10, [sp, #DIRECT_EPOCH]
+    cmp x0, x10
+    b.ne Ldirect_gone
+    ldr x9, [x19, #RIP]
+    ldr x10, [sp, #DIRECT_NEXT]
+    cmp x9, x10
+    b.ne Ldirect_leave
+    bl _mast_runtime_unlock
+    ldr x28, [sp, #DIRECT_THREAD]
+    bl _x86_host_fill
+    mov x16, #0
+    ldp x29, x30, [sp], #48
+    ret
+Ldirect_gone:
+    // The shadow stack has addresses of the code that went.
+    mov x0, x19
+    bl _x86_shadow_reset
+Ldirect_leave:
+    bl _mast_runtime_unlock
+    ldr x28, [sp, #DIRECT_THREAD]
+    bl _x86_host_fill
+    // Out of the translated code as by a branch that isn't chained, to where the guest goes on: the stack is the
+    // translated code's again.
+    ldr x9, [x28, #RIP]
+    mov x12, #0
+    mov x13, #0
+    ldp x29, x30, [sp], #48
+    b _x86_host_left
+
+// uint64_t mast_span_quick(thread, at, size, need): whether an access of the guest's memory that lies on one page
+// may go ahead at once: the page has the bits of `need` (READ 1, WRITE 2), no GUARD (8), and, for a write, no CODE
+// (128) of the translator's. 0 sends `GuestMem::span` in `runtime/src/mac.rt` the long way, which also explains a
+// refusal. The page table is the one `runtime/src/vm.rt` keeps: a pointer for each 4 GB, then a byte a page.
+.globl _mast_span_quick
+.p2align 2
+_mast_span_quick:
+    cbz x2, 1f
+    add x9, x1, x2
+    sub x9, x9, #1
+    eor x10, x9, x1
+    cmp x10, #0xFFF
+    b.hi 1f
+    cmp x9, x1
+    b.lo 1f
+    lsr x10, x9, #47
+    cbnz x10, 1f
+    ldr x10, [x0, #CPU_PAGES]
+    lsr x11, x1, #32
+    ldr x10, [x10, x11, lsl #3]
+    cbz x10, 1f
+    ubfx x11, x1, #12, #20
+    ldrb w10, [x10, x11]
+    // The bits it must have and those it must not: GUARD always, CODE for a write.
+    tst x3, #2
+    mov x11, #8
+    mov x12, #(8 | 128)
+    csel x11, x12, x11, ne
+    orr x11, x11, x3
+    and x10, x10, x11
+    cmp x10, x3
+    cset x0, eq
+    ret
+1:  mov x0, #0
+    ret

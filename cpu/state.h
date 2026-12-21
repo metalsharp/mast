@@ -21,6 +21,9 @@
 #define CPU_X87_STATUS 0x208
 #define CPU_X87_TAGS 0x210
 #define CPU_X87 0x220
+#define CPU_SHADOW_EPOCH 0x2C0
+#define CPU_DIRECT 0x2C8
+#define CPU_DIRECT_FRAME 0x2D0
 #define CPU_SIZE 0x300
 
 #define STOP_SYSCALL 1

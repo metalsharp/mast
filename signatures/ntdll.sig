@@ -11,6 +11,9 @@ NtQueryInformationFile      status(handle,ptr,ptr,u32,u32) service:0x11 partial
 NtSetInformationFile        status(handle,ptr,ptr,u32,u32) service:0x27 partial
 NtQueryDirectoryFile        status(handle,handle,ptr,ptr,ptr,ptr,u32,u32,u32,ptr,u32) service:0x35 partial
 NtFlushBuffersFile          status(handle,ptr) service:0x4B implemented
+NtQueryVolumeInformationFile status(handle,ptr,ptr,u32,u32) implemented
+NtDeviceIoControlFile       status(handle,handle,ptr,ptr,ptr,u32,ptr,u32,ptr,u32) partial
+NtFsControlFile             status(handle,handle,ptr,ptr,ptr,u32,ptr,u32,ptr,u32) partial
 NtAllocateVirtualMemory     status(handle,ptr,u64,ptr,u32,u32) service:0x18 implemented
 NtFreeVirtualMemory         status(handle,ptr,ptr,u32) service:0x1E implemented
 NtQueryVirtualMemory        status(handle,ptr,u32,ptr,u64,ptr) service:0x23 partial
@@ -129,6 +132,9 @@ RtlRaiseException           void(ptr) implemented winnt
 RtlRaiseStatus              void(u32) implemented ntifs
 RtlAddFunctionTable         u8(ptr,u32,u64) implemented winnt
 RtlDeleteFunctionTable      u8(ptr) implemented winnt
+RtlAddGrowableFunctionTable status(ptr,ptr,u32,u32,u64,u64) implemented winnt
+RtlGrowFunctionTable        void(ptr,u32) implemented winnt
+RtlDeleteGrowableFunctionTable void(ptr) implemented winnt
 RtlPcToFileHeader           ptr(ptr,ptr) implemented winnt
 RtlCaptureStackBackTrace    u16(u32,u32,ptr,ptr) implemented winnt
 RtlAddVectoredExceptionHandler ptr(u32,ptr) implemented -
@@ -185,3 +191,6 @@ RtlExitUserThread           void(u32) implemented -
 
 module fiber winternl
 RtlUserFiberStart           void() implemented -
+
+module k_base winnt
+VerSetConditionMask u64(u64,u32,u8) implemented

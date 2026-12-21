@@ -428,7 +428,8 @@ def header(libraries):
             while isinstance(f, str):
                 where, other = f.rsplit('.', 1)
                 f = libraries[where + '.dll'].exports[other]
-            if name in done or f.guest:
+            # C++'s decorated names, such as `?terminate@@YAXXZ`, can't be declared in C.
+            if name in done or f.guest or not re.match(r'^[A-Za-z_]\w*$', name):
                 continue
             done.add(name)
             # A function with a list of arguments of any length isn't in the table, so all are plain.

@@ -11,6 +11,12 @@
 //!
 //! Writing a page that has translated code stops the writer with CODE_WRITTEN, see `memory`. The blocks of that
 //! page are dropped, and the write goes on.
+//!
+//! The cache has a budget, 128 MB or what MAST_CODE_CACHE says in megabytes, in four generations that fill in
+//! turn. When the last is full, the oldest is to be dropped: the thread that found it full is asked to stop, and
+//! goes to the interpreter until then. At its safepoint the runtime holds every other thread out of guest code
+//! and calls `collect`, which drops the oldest generation's blocks, unlinks the jumps made to them, and gives
+//! their memory to new blocks. A full table of addresses or of jumps asks for the same.
 
 use core::operations::{load, store};
 use crate::emit::*;
@@ -20,6 +26,9 @@ use crate::translate::{self, EXIT_BRANCH, EXIT_INTERPRET, EXIT_SAFEPOINT, EXIT_S
 
 const ENTRIES: u64 = 1 << 20;
 const CACHE: u64 = 128 << 20;
+const GENERATIONS: u64 = 4;
+/// The least budget that MAST_CODE_CACHE may give, for tests.
+const LEAST_CACHE: u64 = 4 << 20;
 /// The last part of the cache is for `translated`, which tests use.
 const TEST_AREA: u64 = 1 << 20;
 const CHAINS: u64 = 1 << 20;
@@ -43,7 +52,20 @@ const LOG: u64 = 88;
 const LOG_COUNT: u64 = 96;
 /// With MAST_JIT_STATS: how often the interpreter ran each operation, by `op * 256 + sub`, while the translator was on.
 pub const COUNTS: u64 = 112;
-const RECORD: u64 = 128;
+/// The generations: where the first begins, how big each is, which is being filled, how many were begun, and
+/// whether `collect` is wanted.
+const GEN_BASE: u64 = 128;
+const GEN_SIZE: u64 = 136;
+const GEN_NOW: u64 = 144;
+const GEN_BEGUN: u64 = 152;
+const WANT: u64 = 160;
+/// The other list of jumps, which `collect` copies the jumps that stay into.
+const CHAINS_OTHER: u64 = 168;
+/// How many times `collect` dropped a generation, and how many blocks it dropped.
+/// `host.s`'s x86_code_epoch reads COLLECTIONS.
+const COLLECTIONS: u64 = 176;
+const DROPPED: u64 = 184;
+const RECORD: u64 = 256;
 
 /// Of a block's record: where its guest code starts and ends, and the list of jumps made to it.
 const BLOCK_START: u64 = 0;
@@ -89,16 +111,25 @@ fn make() -> u64 {
     let r = host::memory(RECORD);
     if failed(r) { return 0; }
     if host::disabled() != 0 { set(r.wrapping_add(OFF), 1); return r; }
+    let mb = host::budget();
+    let size = if mb == 0 { CACHE } else { let b = mb << 20; if b < LEAST_CACHE { LEAST_CACHE } else if b > (4u64 << 30) { 4u64 << 30 } else { b } };
     let table = host::memory(ENTRIES << 4);
-    let cache = host::jit_memory(CACHE);
+    let cache = host::jit_memory(size);
     let chains = host::memory(CHAINS << 4);
+    let other = host::memory(CHAINS << 4);
     let log = host::memory(ENTRIES << 3);
-    if failed(table) || failed(cache) || failed(chains) || failed(log) { set(r.wrapping_add(OFF), 1); return r; }
+    if failed(table) || failed(cache) || failed(chains) || failed(other) || failed(log) { set(r.wrapping_add(OFF), 1); return r; }
+    set(r.wrapping_add(CHAINS_OTHER), other);
+    let base = cache.wrapping_add(4096);
+    set(r.wrapping_add(GEN_BASE), base);
+    set(r.wrapping_add(GEN_SIZE), ((size - TEST_AREA - 4096) / GENERATIONS) & !15);
+    set(r.wrapping_add(GEN_NOW), 0);
+    set(r.wrapping_add(GEN_BEGUN), 1);
     set(r.wrapping_add(LOG), log);
     set(r.wrapping_add(TABLE), table);
     set(r.wrapping_add(CHAIN_AT), chains);
     set(r.wrapping_add(CHAIN_END), chains.wrapping_add(CHAINS << 4));
-    set(r.wrapping_add(END), cache.wrapping_add(CACHE - TEST_AREA));
+    set(r.wrapping_add(END), cache.wrapping_add(size - TEST_AREA));
     if host::counting() != 0 { set(r.wrapping_add(COUNTS), host::memory(COUNTED << 3)); }
     host::writable(1);
     let mut c = Code { at: cache, end: cache.wrapping_add(4096) };
@@ -153,7 +184,7 @@ fn make() -> u64 {
     jump(&mut c, leave);
     host::writable(0);
     host::flush(cache, c.at.wrapping_sub(cache));
-    set(r.wrapping_add(AT), (c.at.wrapping_add(15)) & !15);
+    set(r.wrapping_add(AT), base);
     r
 }
 
@@ -204,6 +235,8 @@ fn insert(r: u64, rip: u64, code: u64) {
             let n = get(r.wrapping_add(LOG_COUNT));
             set(get(r.wrapping_add(LOG)).wrapping_add(n << 3), rip);
             set(r.wrapping_add(LOG_COUNT), n.wrapping_add(1));
+            // A table three quarters full is slow to search: the oldest generation goes.
+            if n.wrapping_add(1) > (ENTRIES >> 2).wrapping_mul(3) { set(r.wrapping_add(WANT), 1); }
             return;
         }
         i = (i.wrapping_add(1)) & (ENTRIES - 1);
@@ -225,11 +258,30 @@ pub fn find(cpu: Cpu, r: u64, rip: u64) -> u64 {
     code
 }
 
+/// Where the generation being filled ends.
+fn generation_end(r: u64) -> u64 { get(r.wrapping_add(GEN_BASE)).wrapping_add(get(r.wrapping_add(GEN_SIZE)).wrapping_mul(get(r.wrapping_add(GEN_NOW)).wrapping_add(1))) }
+
+/// Whether a block of `MOST_BLOCK` fits at AT, in the generation being filled or in the next if none was put
+/// there yet. When neither has room, the oldest generation has to go first, and `collect` is wanted.
+fn room(r: u64) -> bool {
+    if get(r.wrapping_add(WANT)) != 0 { return false; }
+    if get(r.wrapping_add(AT)).wrapping_add(BLOCK_RECORD).wrapping_add(MOST_BLOCK) <= generation_end(r) { return true; }
+    let next = get(r.wrapping_add(GEN_NOW)).wrapping_add(1);
+    if next < GENERATIONS && get(r.wrapping_add(GEN_BEGUN)) <= next {
+        set(r.wrapping_add(GEN_NOW), next);
+        set(r.wrapping_add(GEN_BEGUN), next.wrapping_add(1));
+        set(r.wrapping_add(AT), get(r.wrapping_add(GEN_BASE)).wrapping_add(get(r.wrapping_add(GEN_SIZE)).wrapping_mul(next)));
+        return true;
+    }
+    set(r.wrapping_add(WANT), 1);
+    false
+}
+
 fn translate(cpu: Cpu, r: u64, rip: u64) -> u64 {
     let here = get(r.wrapping_add(HERE));
+    // Without room this thread stops at its next safepoint, where the runtime calls `collect`.
+    if !room(r) { cpu.set(translate::SAFEPOINT, 1); return here; }
     let at = get(r.wrapping_add(AT));
-    let end = get(r.wrapping_add(END));
-    if at.wrapping_add(MOST_BLOCK) > end { return here; }
     host::writable(1);
     let code = at.wrapping_add(BLOCK_RECORD);
     let mut t = T::new(code, at.wrapping_add(MOST_BLOCK), r.wrapping_add(EXITS));
@@ -271,6 +323,7 @@ pub fn chain(cpu: Cpu, r: u64, site: u64, rip: u64) {
     // The block may have been dropped since.
     if lookup(r, rip) == target {
         let c = get(r.wrapping_add(CHAIN_AT));
+        if c.wrapping_add(16) > get(r.wrapping_add(CHAIN_END)) { set(r.wrapping_add(WANT), 1); }
         if c.wrapping_add(16) <= get(r.wrapping_add(CHAIN_END)) {
             set(r.wrapping_add(CHAIN_AT), c.wrapping_add(16));
             let record = target.wrapping_sub(BLOCK_RECORD);
@@ -329,6 +382,126 @@ fn forget(r: u64, low: u64, high: u64) {
     host::writable(0);
 }
 
+/// x86_wants_collect(): whether `collect` is wanted.
+pub fn wants_collect() -> u64 {
+    let r = get(host::global());
+    if r == 0 || get(r.wrapping_add(OFF)) != 0 { 0 } else { get(r.wrapping_add(WANT)) }
+}
+
+/// x86_collect(state): drops the oldest generation of the cache and begins to fill it again. The runtime calls it
+/// with no other thread in guest code, since a thread in a dropped block would run code that is written over.
+/// The jumps that blocks of other generations made to its blocks go back to EXIT_BRANCH, and the jumps that its
+/// own blocks made are forgotten. It gives how many blocks it dropped.
+pub fn collect(_state: u64) -> u64 {
+    let r = get(host::global());
+    if r == 0 || get(r.wrapping_add(OFF)) != 0 { return 0; }
+    host::lock();
+    if get(r.wrapping_add(WANT)) == 0 { host::unlock(); return 0; }
+    let base = get(r.wrapping_add(GEN_BASE));
+    let size = get(r.wrapping_add(GEN_SIZE));
+    // The oldest is the one after the one being filled. One that was never begun has nothing to drop, and the
+    // next collection takes the one after it.
+    let now = get(r.wrapping_add(GEN_NOW));
+    let old = now.wrapping_add(1) % GENERATIONS;
+    let low = base.wrapping_add(size.wrapping_mul(old));
+    let high = low.wrapping_add(size);
+    let here = get(r.wrapping_add(HERE));
+    let back = get(r.wrapping_add(EXITS + EXIT_BRANCH * 8));
+    let log = get(r.wrapping_add(LOG));
+    let mut count = get(r.wrapping_add(LOG_COUNT));
+    let mut dropped = 0u64;
+    host::writable(1);
+    // First the blocks of the oldest generation, and the addresses that go to the interpreter, which cost little
+    // to find again.
+    let mut i = 0u64;
+    while i < count {
+        let rip = get(log.wrapping_add(i << 3));
+        let e = entry(r, rip);
+        let mut drop = e == 0;
+        if !drop {
+            let code = get(e.wrapping_add(8));
+            if code == here || (code >= low && code < high) {
+                drop = true;
+                set(e, GONE);
+                if code != here {
+                    dropped = dropped.wrapping_add(1);
+                    let record = code.wrapping_sub(BLOCK_RECORD);
+                    let mut c = get(record.wrapping_add(BLOCK_CHAINS));
+                    while c != 0 {
+                        let site = get(c);
+                        if site < low || site >= high { put_word(site, branch(site, back, true)); host::flush(site, 4); }
+                        c = get(c.wrapping_add(8));
+                    }
+                    set(record.wrapping_add(BLOCK_CHAINS), 0);
+                }
+            }
+        }
+        if drop {
+            count = count.wrapping_sub(1);
+            set(log.wrapping_add(i << 3), get(log.wrapping_add(count << 3)));
+        } else {
+            i = i.wrapping_add(1);
+        }
+    }
+    set(r.wrapping_add(LOG_COUNT), count);
+    // Then the jumps of the blocks that stay, copied to the other list without those from the dropped blocks.
+    let other = get(r.wrapping_add(CHAINS_OTHER));
+    let mut to = other;
+    let mut i = 0u64;
+    while i < count {
+        let e = entry(r, get(log.wrapping_add(i << 3)));
+        if e != 0 {
+            let code = get(e.wrapping_add(8));
+            if code != here {
+                let record = code.wrapping_sub(BLOCK_RECORD);
+                let mut c = get(record.wrapping_add(BLOCK_CHAINS));
+                let mut list = 0u64;
+                while c != 0 {
+                    let site = get(c);
+                    if site < low || site >= high {
+                        set(to, site);
+                        set(to.wrapping_add(8), list);
+                        list = to;
+                        to = to.wrapping_add(16);
+                    }
+                    c = get(c.wrapping_add(8));
+                }
+                set(record.wrapping_add(BLOCK_CHAINS), list);
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    let chains = get(r.wrapping_add(CHAIN_END)).wrapping_sub(CHAINS << 4);
+    set(r.wrapping_add(CHAINS_OTHER), chains);
+    set(r.wrapping_add(CHAIN_AT), to);
+    set(r.wrapping_add(CHAIN_END), other.wrapping_add(CHAINS << 4));
+    host::writable(0);
+    set(r.wrapping_add(GEN_NOW), old);
+    set(r.wrapping_add(GEN_BEGUN), GENERATIONS);
+    set(r.wrapping_add(AT), low);
+    set(r.wrapping_add(COLLECTIONS), get(r.wrapping_add(COLLECTIONS)).wrapping_add(1));
+    set(r.wrapping_add(DROPPED), get(r.wrapping_add(DROPPED)).wrapping_add(dropped));
+    host::fence();
+    set(r.wrapping_add(WANT), 0);
+    host::unlock();
+    dropped
+}
+
+/// x86_cache(what): facts of the cache, for tests and MAST_JIT_STATS. 0: collections; 1: blocks they dropped;
+/// 2: the budget in bytes; 3: blocks now; 4: the generation being filled.
+pub fn cache_facts(what: u64) -> u64 {
+    let r = get(host::global());
+    if r == 0 || get(r.wrapping_add(OFF)) != 0 { return 0; }
+    match what {
+        0 => get(r.wrapping_add(COLLECTIONS)),
+        1 => get(r.wrapping_add(DROPPED)),
+        2 => get(r.wrapping_add(GEN_SIZE)).wrapping_mul(GENERATIONS),
+        3 => get(r.wrapping_add(LOG_COUNT)),
+        4 => get(r.wrapping_add(GEN_NOW)),
+        _ => 0,
+    }
+}
+
 /// After CODE_WRITTEN: drops the blocks of the page that was to be written, which then has no CODE.
 pub fn written(cpu: Cpu) {
     let page = cpu.get(FAULT_AT) & !0xFFF;
@@ -373,6 +546,25 @@ pub fn template(state: u64, to: u64, size: u64) -> u64 {
     t.c.at.wrapping_sub(to)
 }
 
+/// Empties the thread's shadow stack of returns, see `translate::SHADOW`, unless it is from the cache as it is now:
+/// a collection may have dropped the code its pairs name. Collections happen only while no thread runs translated
+/// code, so a look as a thread starts to is enough. `always` empties it anyway.
+pub fn fresh_shadow(cpu: Cpu, r: u64, always: bool) {
+    let epoch = get(r.wrapping_add(COLLECTIONS)).wrapping_add(1);
+    if !always && cpu.get(translate::SHADOW_EPOCH) == epoch { return; }
+    let mut i = 0u64;
+    while i < translate::SHADOW_BYTES { cpu.set(translate::SHADOW.wrapping_add(i), 0); i = i.wrapping_add(8); }
+    cpu.set(translate::SHADOW_TOP, 0);
+    cpu.set(translate::SHADOW_EPOCH, epoch);
+}
+
+/// x86_shadow_reset(state): empties the thread's shadow stack, after a collection that the thread didn't see.
+pub fn shadow_reset(state: u64) -> u64 {
+    let r = get(host::global());
+    if r != 0 { fresh_shadow(Cpu { at: state }, r, true); }
+    0
+}
+
 /// x86_translated(state, count): for tests. Translates at most `count` instructions from RIP, apart from the cache,
 /// and runs them once. It gives the stop, ENOUGH if there is none, or 0 if the interpreter has to run the first.
 pub fn translated(state: u64, count: u64) -> u64 {
@@ -389,6 +581,8 @@ pub fn translated(state: u64, count: u64) -> u64 {
     host::flush(at, t.c.at.wrapping_sub(at));
     host::unlock();
     if stop == 0 { return 0; }
+    // The test area is used again, so no pair may name it later.
+    fresh_shadow(cpu, r, true);
     let why = host::enter(state, at);
     if why == EXIT_INTERPRET && cpu.get(crate::state::RIP) == rip { return 0; }
     if why == EXIT_STOP { return stopped(cpu); }
@@ -401,7 +595,7 @@ pub fn translated(state: u64, count: u64) -> u64 {
 // in the code as they are, so the blocks serve an image at the base it had when they were made.
 
 /// The version of what `ahead` writes. Blocks of another version are not loaded.
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
 /// "MASTBLK1".
 const MAGIC: u64 = 0x314B4C4254534D4D;
 const HEADER: u64 = 64;
@@ -678,8 +872,9 @@ pub fn load_ahead(state: u64, at: u64, size: u64, low: u64) -> u64 {
         let (offset, length) = (get(e.wrapping_add(16)), get(e.wrapping_add(24)));
         if offset & 15 != 0 || length & 3 != 0 || length == 0 || length > MOST_BLOCK || offset > code
             || length > code.wrapping_sub(offset) || stop <= rip { break; }
+        // What doesn't fit before a collection is translated later, as the program runs it.
+        if !room(r) { set(r.wrapping_add(WANT), 0); break; }
         let place = get(r.wrapping_add(AT));
-        if place.wrapping_add(BLOCK_RECORD).wrapping_add(MOST_BLOCK) > get(r.wrapping_add(END)) { break; }
         let mut good = true;
         let block = place.wrapping_add(BLOCK_RECORD);
         byte_copy(block, start.wrapping_add(offset), length.wrapping_add(15) & !15);

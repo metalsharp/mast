@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 llvm=$(brew --prefix)/opt/llvm/bin out=build/tests/conformance
 rm -rf "$out" && mkdir -p "$out/lib"
-for name in ntdll kernel32 advapi32 version ucrtbase vcruntime140; do
+for name in ntdll kernel32 advapi32 version ucrtbase vcruntime140 crypt32 dbghelp user32 ws2_32; do
   "$llvm/llvm-dlltool" -m i386:x86-64 -d "build/imports/$name.def" -l "$out/lib/lib$name.a"
 done
 compile() {
@@ -22,5 +22,5 @@ for source in tests/conformance/*/*.c; do
   name=$(basename "$(dirname "$source")")-$(basename "$source" .c)
   compile "$source" "$out/$name.o"
   x86_64-w64-mingw32-ld -nostdlib -e start --subsystem console -o "$out/$name.exe" "$out/$name.o" "$out/test.o" \
-    -L "$out/lib" -lkernel32 -ladvapi32 -lversion -lucrtbase -lvcruntime140 -lntdll
+    -L "$out/lib" -lkernel32 -ladvapi32 -lversion -lucrtbase -lvcruntime140 -lntdll -lcrypt32 -ldbghelp -luser32 -lws2_32
 done

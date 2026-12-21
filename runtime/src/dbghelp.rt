@@ -1,0 +1,618 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! dbghelp.dll: symbols, stack walks and minidumps of the program's own process. Mast's modules carry no PDBs
+//! that it reads, so a symbol is the nearest export at or below an address, as dbghelp gives when a module's
+//! symbols are only its exports (SymExport); there are no line numbers. Stack walks unwind with the modules'
+//! unwind tables, as RtlVirtualUnwind does. Minidumps hold the system's facts, the modules, the threads that
+//! the dumping one knows the context of, and the exception.
+
+use crate::effects::*;
+use crate::exception;
+use crate::k_base::{fail, narrow_in};
+use crate::module;
+use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
+use crate::pe::{self, Image};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::text;
+
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_MOD_NOT_FOUND: u64 = 126;
+const ERROR_INVALID_ADDRESS: u64 = 487;
+const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
+
+// SYMBOL_INFO
+const SI_SIZE: u64 = 28;
+const SI_MOD_BASE: u64 = 32;
+const SI_FLAGS: u64 = 40;
+const SI_ADDRESS: u64 = 56;
+const SI_TAG: u64 = 72;
+const SI_NAME_LENGTH: u64 = 76;
+const SI_MAX_NAME: u64 = 80;
+const SI_NAME: u64 = 84;
+/// SymTagPublicSymbol, and SYMFLAG_EXPORT.
+const TAG_PUBLIC: u64 = 10;
+const FLAG_EXPORT: u64 = 0x200;
+
+/// The options and search path, which dbghelp keeps for the process.
+const DEFAULT_OPTIONS: u64 = 0x2 | 0x4;
+
+pub fn SymInitialize<S: Sys>(_s: &S, _process: u64, _path: u64, _invade: u64) -> Answer { Ok(1) }
+pub fn SymInitializeW<S: Sys>(_s: &S, _process: u64, _path: u64, _invade: u64) -> Answer { Ok(1) }
+pub fn SymCleanup<S: Sys>(_s: &S, _process: u64) -> Answer { Ok(1) }
+pub fn SymRefreshModuleList<S: Sys>(_s: &S, _process: u64) -> Answer { Ok(1) }
+pub fn SymGetOptions<S: Sys>(s: &S) -> Answer { Ok(if s.p(SYMBOL_OPTIONS) & 1 << 40 != 0 { s.p(SYMBOL_OPTIONS) & 0xFFFFFFFF } else { DEFAULT_OPTIONS }) }
+pub fn SymSetOptions<S: Sys>(s: &S, options: u64) -> Answer { s.set_p(SYMBOL_OPTIONS, (options & 0xFFFFFFFF) | 1 << 40); Ok(options & 0xFFFFFFFF) }
+/// The search path: the one that was set, or the program's folder.
+fn search_path<S: Sys>(s: &S) -> Wide {
+    let kept = s.p(SYMBOL_PATH);
+    if kept != 0 { return Wide { at: peek(kept), count: peek(kept + 8) }; }
+    let p = module::full_path(module::nth(s, 0));
+    let mut end = p.count;
+    while end > 0 && p.get(end - 1) != 92 { end -= 1; }
+    p.first(if end > 1 { end - 1 } else { end })
+}
+pub fn SymGetSearchPathW<S: Sys>(s: &S, _process: u64, to: u64, room: u64) -> Answer {
+    let w = search_path(s);
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let n = if w.count < room { w.count } else { room - 1 };
+    s.give_wide(to, w.first(n))?;
+    s.w16(to + 2 * n, 0)?;
+    Ok(1)
+}
+pub fn SymGetSearchPath<S: Sys>(s: &S, _process: u64, to: u64, room: u64) -> Answer {
+    let w = search_path(s);
+    let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let n = if n < room { n } else { room - 1 };
+    s.give(to, at, n)?;
+    s.w8(to + n, 0)?;
+    Ok(1)
+}
+fn set_path<S: Sys>(s: &S, w: Wide) {
+    let old = s.p(SYMBOL_PATH);
+    let kept = crate::own::keep_wide(w);
+    let r = crate::own::keep(16);
+    poke(r, kept.at);
+    poke(r + 8, kept.count);
+    s.set_p(SYMBOL_PATH, r);
+    if old != 0 { crate::own::give_back(peek(old)); crate::own::give_back(old); }
+}
+pub fn SymSetSearchPathW<S: Sys>(s: &S, _process: u64, path: u64) -> Answer { let w = if path != 0 { s.wide(path)? } else { Wide { at: 0, count: 0 } }; if w.count == 0 { s.set_p(SYMBOL_PATH, 0); } else { set_path(s, w); } Ok(1) }
+pub fn SymSetSearchPath<S: Sys>(s: &S, _process: u64, path: u64) -> Answer { let w = if path != 0 { narrow_in(s, path)? } else { Wide { at: 0, count: 0 } }; if w.count == 0 { s.set_p(SYMBOL_PATH, 0); } else { set_path(s, w); } Ok(1) }
+
+/// The nearest export at or below an address in its module: its address and name (bytes in the image).
+fn nearest_export<S: Sys>(s: &S, m: u64, address: u64) -> Option<(u64, u64, u64)> {
+    let image = module::image(m);
+    let (start, size) = image.directory(s, pe::EXPORTS);
+    if start == 0 || size < 40 { return None; }
+    let d = image.at(s, start, 40).ok()?;
+    let (functions, count_functions, count_names, names, ordinals) = (peek32(d + 28), peek32(d + 20), peek32(d + 24), peek32(d + 32), peek32(d + 36));
+    let mut best = 0u64;
+    let mut best_name = 0u64;
+    let mut best_length = 0u64;
+    let mut i = 0u64;
+    while i < count_names {
+        let ordinal = match image.at(s, ordinals + 2 * i, 2) { Ok(p) => peek16(p), Err(_) => return None };
+        if ordinal < count_functions {
+            let place = match image.field(s, functions + 4 * ordinal) { Ok(v) => v, Err(_) => return None };
+            // Forwards are names, not code.
+            if place != 0 && !(place >= start && place < start + size) {
+                let at = image.base + place;
+                if at <= address && at > best {
+                    if let Ok(off) = image.field(s, names + 4 * i) {
+                        if let Ok((name, n)) = image.text(s, off) { best = at; best_name = name; best_length = n; }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if best == 0 { None } else { Some((best, best_name, best_length)) }
+}
+/// A symbol for an address: its address, its name as a Wide, and its module's base.
+fn symbol<S: Sys>(s: &S, address: u64) -> Option<(u64, Wide, u64)> {
+    let m = module::containing(s, address)?;
+    let base = peek(m + module::BASE);
+    match nearest_export(s, m, address) {
+        Some((at, name, n)) => {
+            let w = scratch(s, 2 * n + 2);
+            let mut i = 0u64;
+            while i < n { poke16(w + 2 * i, peek8(name + i)); i += 1; }
+            Some((at, Wide { at: w, count: n }, base))
+        }
+        None => None,
+    }
+}
+fn from_address<S: Sys>(s: &S, address: u64, displacement: u64, info: u64, wide: bool) -> Answer {
+    if info == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let Some((at, name, base)) = symbol(s, address) else {
+        return fail(s, if module::containing(s, address).is_some() { ERROR_INVALID_ADDRESS } else { ERROR_MOD_NOT_FOUND });
+    };
+    let max = s.r32(info + SI_MAX_NAME)?;
+    let head = scratch(s, SI_NAME);
+    copy(head, s.span(info, SI_NAME, READ)?, SI_NAME);
+    fill(head + 4, 0, SI_MAX_NAME - 4);
+    poke32(head + SI_SIZE, 0);
+    poke(head + SI_MOD_BASE, base);
+    poke32(head + SI_FLAGS, FLAG_EXPORT);
+    poke(head + SI_ADDRESS, at);
+    poke32(head + SI_TAG, TAG_PUBLIC);
+    poke32(head + SI_NAME_LENGTH, name.count);
+    s.give(info + 4, head + 4, SI_MAX_NAME - 4)?;
+    if max != 0 {
+        let n = if name.count < max { name.count } else { max - 1 };
+        if wide { s.give_wide(info + SI_NAME, name.first(n))?; s.w16(info + SI_NAME + 2 * n, 0)?; }
+        else { let (a, m, _) = text::narrow(s, text::ANSI, name.first(n), 63); s.give(info + SI_NAME, a, m)?; s.w8(info + SI_NAME + m, 0)?; }
+    }
+    s.want64(displacement, address - at)?;
+    Ok(1)
+}
+pub fn SymFromAddr<S: Sys>(s: &S, _process: u64, address: u64, displacement: u64, info: u64) -> Answer { from_address(s, address, displacement, info, false) }
+pub fn SymFromAddrW<S: Sys>(s: &S, _process: u64, address: u64, displacement: u64, info: u64) -> Answer { from_address(s, address, displacement, info, true) }
+/// SymGetSymFromAddr64: IMAGEHLP_SYMBOL64, its size, address, size, flags, max name length and name.
+pub fn SymGetSymFromAddr64<S: Sys>(s: &S, _process: u64, address: u64, displacement: u64, info: u64) -> Answer {
+    let Some((at, name, _)) = symbol(s, address) else { return fail(s, ERROR_INVALID_ADDRESS); };
+    s.w64(info + 8, at)?;
+    s.w32(info + 16, 0)?;
+    s.w32(info + 20, FLAG_EXPORT)?;
+    let max = s.r32(info + 24)?;
+    if max != 0 {
+        let n = if name.count < max { name.count } else { max - 1 };
+        let (a, m, _) = text::narrow(s, text::ANSI, name.first(n), 63);
+        s.give(info + 28, a, m)?;
+        s.w8(info + 28 + m, 0)?;
+    }
+    s.want64(displacement, address - at)?;
+    Ok(1)
+}
+/// SymFromName: an export of any module, by its name, or `module!name`.
+fn from_name<S: Sys>(s: &S, w: Wide, info: u64, wide: bool) -> Answer {
+    let bang = w.find(33);
+    let (only, name) = if bang < w.count { (Some(w.first(bang)), w.from(bang + 1)) } else { (None, w) };
+    let (bytes, n, _) = text::narrow(s, text::ANSI, name, 63);
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = module::nth(s, i);
+        let mine = match only { Some(o) => { let mn = module::name(m); let dot = mn.find(46); equal_folded(mn.first(dot), o) || equal_folded(mn, o) } None => true };
+        if mine {
+            if let Ok(pe::Export::At(at)) = pe::by_name(s, module::image(m), bytes, n) { return from_address(s, at, 0, info, wide); }
+        }
+        i += 1;
+    }
+    fail(s, ERROR_MOD_NOT_FOUND)
+}
+fn equal_folded(a: Wide, b: Wide) -> bool {
+    if a.count != b.count { return false; }
+    let mut i = 0u64;
+    while i < a.count { if text::lower(a.get(i)) != text::lower(b.get(i)) { return false; } i += 1; }
+    true
+}
+pub fn SymFromName<S: Sys>(s: &S, _process: u64, name: u64, info: u64) -> Answer { let w = narrow_in(s, name)?; from_name(s, w, info, false) }
+pub fn SymFromNameW<S: Sys>(s: &S, _process: u64, name: u64, info: u64) -> Answer { let w = s.wide(name)?; from_name(s, w, info, true) }
+/// There are no line numbers without PDBs.
+pub fn SymGetLineFromAddr64<S: Sys>(s: &S, _process: u64, _address: u64, _displacement: u64, _line: u64) -> Answer { fail(s, ERROR_INVALID_ADDRESS) }
+pub fn SymGetLineFromAddrW64<S: Sys>(s: &S, _process: u64, _address: u64, _displacement: u64, _line: u64) -> Answer { fail(s, ERROR_INVALID_ADDRESS) }
+pub fn SymGetModuleBase64<S: Sys>(s: &S, _process: u64, address: u64) -> Answer {
+    match module::containing(s, address) { Some(m) => Ok(peek(m + module::BASE)), None => { set_last_error(s, ERROR_MOD_NOT_FOUND); Ok(0) } }
+}
+pub fn SymFunctionTableAccess64<S: Sys>(s: &S, _process: u64, address: u64) -> Answer {
+    match exception::function_entry(s, address) { Some((entry, _)) => Ok(entry), None => Ok(0) }
+}
+/// SymLoadModuleEx and SymLoadModule64: modules are loaded already; the base of the one named, or the one given.
+pub fn SymLoadModuleExW<S: Sys>(s: &S, _process: u64, _file: u64, image: u64, _module: u64, base: u64, _size: u64, _data: u64, _flags: u64) -> Answer {
+    if base != 0 { return Ok(base); }
+    if image != 0 { let w = s.wide(image)?; if let Some(m) = by_path(s, w) { return Ok(peek(m + module::BASE)); } }
+    set_last_error(s, ERROR_MOD_NOT_FOUND);
+    Ok(0)
+}
+pub fn SymLoadModuleEx<S: Sys>(s: &S, _process: u64, _file: u64, image: u64, _module: u64, base: u64, _size: u64, _data: u64, _flags: u64) -> Answer {
+    if base != 0 { return Ok(base); }
+    if image != 0 { let w = narrow_in(s, image)?; if let Some(m) = by_path(s, w) { return Ok(peek(m + module::BASE)); } }
+    set_last_error(s, ERROR_MOD_NOT_FOUND);
+    Ok(0)
+}
+pub fn SymLoadModule64<S: Sys>(s: &S, process: u64, file: u64, image: u64, name: u64, base: u64, size: u64) -> Answer { SymLoadModuleEx(s, process, file, image, name, base, size, 0, 0) }
+pub fn SymUnloadModule64<S: Sys>(_s: &S, _process: u64, _base: u64) -> Answer { Ok(1) }
+/// A module by its path, or by the name that ends it.
+fn by_path<S: Sys>(s: &S, w: Wide) -> Option<u64> {
+    let mut start = w.count;
+    while start > 0 && w.get(start - 1) != 92 && w.get(start - 1) != 47 { start -= 1; }
+    let alone = w.from(start);
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = module::nth(s, i);
+        if equal_folded(module::name(m), alone) { return Some(m); }
+        i += 1;
+    }
+    None
+}
+/// SymGetModuleInfoW64: IMAGEHLP_MODULEW64's first fields, up to the size the caller gives.
+pub fn SymGetModuleInfoW64<S: Sys>(s: &S, _process: u64, address: u64, info: u64) -> Answer {
+    let Some(m) = module::containing(s, address) else { return fail(s, ERROR_MOD_NOT_FOUND); };
+    let size = s.r32(info)?;
+    if size < 0x260 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let b = scratch(s, size);
+    fill(b, 0, size);
+    poke32(b, size);
+    poke(b + 8, peek(m + module::BASE));
+    poke32(b + 16, peek(m + module::SIZE));
+    let image = module::image(m);
+    if let Ok(dos) = image.at(s, 0, 64) { if let Ok(nt) = image.at(s, peek32(dos + 60), 24 + 72) { poke32(b + 20, peek32(nt + 8)); poke32(b + 24, peek32(nt + 24 + 64)); } }
+    // SymExport.
+    poke32(b + 32, 4);
+    let name = module::name(m);
+    let dot = name.find(46);
+    let short = name.first(if dot < 32 { dot } else { 31 });
+    copy(b + 36, short.at, 2 * short.count);
+    let path = module::full_path(m);
+    let n = if path.count < 255 { path.count } else { 255 };
+    copy(b + 36 + 64, path.at, 2 * n);
+    copy(b + 36 + 64 + 512, path.at, 2 * n);
+    s.give(info, b, size)?;
+    Ok(1)
+}
+pub fn SymGetModuleInfo64<S: Sys>(s: &S, _process: u64, address: u64, info: u64) -> Answer {
+    let Some(m) = module::containing(s, address) else { return fail(s, ERROR_MOD_NOT_FOUND); };
+    let size = s.r32(info)?;
+    if size < 0x248 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let b = scratch(s, size);
+    fill(b, 0, size);
+    poke32(b, size);
+    poke(b + 8, peek(m + module::BASE));
+    poke32(b + 16, peek(m + module::SIZE));
+    poke32(b + 32, 4);
+    let name = module::name(m);
+    let dot = name.find(46);
+    let short = name.first(if dot < 32 { dot } else { 31 });
+    let (a, n, _) = text::narrow(s, text::ANSI, short, 63);
+    copy(b + 36, a, n);
+    let (a, n, _) = text::narrow(s, text::ANSI, module::full_path(m), 63);
+    let n = if n < 255 { n } else { 255 };
+    copy(b + 36 + 32, a, n);
+    copy(b + 36 + 32 + 256, a, n);
+    s.give(info, b, size)?;
+    Ok(1)
+}
+/// EnumerateLoadedModulesW64: calls the callback with each module's path, base, size and the context.
+pub fn EnumerateLoadedModulesW64<S: Sys>(s: &S, _process: u64, callback: u64, context: u64) -> Answer {
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = module::nth(s, i);
+        let path = module::full_path(m);
+        let at = crate::process::guest_keep(s, 2 * path.count + 2);
+        s.give_wide(at, path)?;
+        s.w16(at + 2 * path.count, 0)?;
+        let r = s.call(callback, &[at, peek(m + module::BASE), peek(m + module::SIZE), context])?;
+        crate::heap::free(s, s.p(HEAP), at);
+        if r & 0xFFFFFFFF == 0 { break; }
+        i += 1;
+    }
+    Ok(1)
+}
+
+/// ImageNtHeader: the NT headers of an image in memory.
+pub fn ImageNtHeader<S: Sys>(s: &S, base: u64) -> Answer {
+    let dos = s.span(base, 64, READ)?;
+    if peek16(dos) != 0x5A4D { return fail(s, 193); }
+    let nt = base + peek32(dos + 60);
+    let p = s.span(nt, 4, READ)?;
+    if peek32(p) != 0x4550 { return fail(s, 193); }
+    Ok(nt)
+}
+/// ImageDirectoryEntryToData(Ex): where a data directory of a mapped image is, and its size.
+pub fn ImageDirectoryEntryToDataEx<S: Sys>(s: &S, base: u64, _mapped: u64, number: u64, size: u64, header: u64) -> Answer {
+    let Some(m) = module::at_base(s, base) else {
+        // An image that isn't loaded: its headers say its size.
+        let nt = ImageNtHeader(s, base)?;
+        if nt == 0 { return Ok(0); }
+        let image = Image { base, size: peek32(s.span(nt + 24 + 56, 4, READ)?) };
+        return directory(s, image, number, size, header);
+    };
+    directory(s, module::image(m), number & 0xFFFF, size, header)
+}
+fn directory<S: Sys>(s: &S, image: Image, number: u64, size: u64, header: u64) -> Answer {
+    let (start, n) = image.directory(s, number);
+    s.want64(header, 0)?;
+    if start == 0 { s.want32(size, 0)?; set_last_error(s, 0); return Ok(0); }
+    s.want32(size, n)?;
+    Ok(image.base + start)
+}
+pub fn ImageDirectoryEntryToData<S: Sys>(s: &S, base: u64, mapped: u64, number: u64, size: u64) -> Answer { ImageDirectoryEntryToDataEx(s, base, mapped, number, size, 0) }
+
+// Stack walks.
+
+const C_RSP: u64 = 0x98;
+const C_RBP: u64 = 0xA0;
+const C_RIP: u64 = exception::C_RIP;
+// STACKFRAME64: AddrPC 0, AddrReturn 16, AddrFrame 32, AddrStack 48, AddrBStore 64, FuncTableEntry 80,
+// Params 88, Far 120, Virtual 124, Reserved 128, KdHelp 152; each ADDRESS64 an offset, a segment and a mode.
+const F_PC: u64 = 0;
+const F_RETURN: u64 = 16;
+const F_FRAME: u64 = 32;
+const F_STACK: u64 = 48;
+const F_TABLE: u64 = 80;
+const F_PARAMS: u64 = 88;
+const F_VIRTUAL: u64 = 124;
+const F_RESERVED: u64 = 128;
+/// AddrModeFlat
+const FLAT: u64 = 3;
+
+/// Unwinds a context in the runtime's memory one frame: false if it can't.
+fn unwind_once<S: Sys>(s: &S, c: u64) -> Result<bool, Fault> {
+    let pc = peek(c + C_RIP);
+    match exception::function_entry(s, pc) {
+        Some((entry, base)) => {
+            let e = s.span(entry, 12, READ)?;
+            exception::unwind(s, 0, base, pc, e, c)?;
+        }
+        None => {
+            // A leaf: the return address is at the top of the stack.
+            let sp = peek(c + C_RSP);
+            let Ok(p) = s.span(sp, 8, READ) else { return Ok(false); };
+            poke(c + C_RIP, peek(p));
+            poke(c + C_RSP, sp + 8);
+        }
+    }
+    Ok(peek(c + C_RIP) != 0 && module::containing(s, peek(c + C_RIP)).is_some())
+}
+/// StackWalk64 and StackWalkEx for x64 (IMAGE_FILE_MACHINE_AMD64): the first call gives the frame of the context,
+/// each next one unwinds it a frame. Partial: the memory, table and base callbacks are not called; the process's
+/// own memory and tables are read.
+pub fn StackWalk64<S: Sys>(s: &S, machine: u64, _process: u64, _thread: u64, frame: u64, context: u64, _read: u64, _table: u64, _base: u64, _translate: u64) -> Answer {
+    if machine & 0xFFFF != 0x8664 || frame == 0 || context == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let c = scratch(s, exception::CONTEXT_SIZE);
+    copy(c, s.span(context, exception::CONTEXT_SIZE, READ)?, exception::CONTEXT_SIZE);
+    let f = s.span(frame, 256, WRITE)?;
+    // Reserved[0] counts the frames walked.
+    let walked = peek(f + F_RESERVED);
+    if walked != 0 {
+        if !unwind_once(s, c)? { return Ok(0); }
+        s.give(context, c, exception::CONTEXT_SIZE)?;
+    } else if peek(f + F_PC) != 0 {
+        poke(c + C_RIP, peek(f + F_PC));
+        if peek(f + F_STACK) != 0 { poke(c + C_RSP, peek(f + F_STACK)); }
+    }
+    let (pc, sp) = (peek(c + C_RIP), peek(c + C_RSP));
+    if pc == 0 { return Ok(0); }
+    // The return address: one more unwind of a copy.
+    let d = scratch(s, exception::CONTEXT_SIZE);
+    copy(d, c, exception::CONTEXT_SIZE);
+    let back = if unwind_once(s, d)? { peek(d + C_RIP) } else { 0 };
+    let f = s.span(frame, 256, WRITE)?;
+    let mut k = 0u64;
+    while k < 5 { let at = f + 16 * k; poke32(at + 12, FLAT); poke16(at + 8, 0); k += 1; }
+    poke(f + F_PC, pc);
+    poke(f + F_RETURN, back);
+    poke(f + F_FRAME, if peek(c + C_RBP) != 0 { peek(c + C_RBP) } else { peek(d + C_RSP) - 16 });
+    poke(f + F_STACK, sp);
+    poke(f + F_TABLE, match exception::function_entry(s, pc) { Some((e, _)) => e, None => 0 });
+    // The first four parameters' home space above the return address.
+    k = 0;
+    while k < 4 { poke(f + F_PARAMS + 8 * k, match s.span(peek(d + C_RSP) + 8 * k, 8, READ) { Ok(p) => peek(p), Err(_) => 0 }); k += 1; }
+    poke32(f + F_VIRTUAL, 1);
+    poke(f + F_RESERVED, walked + 1);
+    Ok(1)
+}
+
+// Names that MSVC decorates.
+
+/// UnDecorateSymbolName: an MSVC name's scopes as `outer::inner::name`, constructors, destructors and operators
+/// named; names that aren't decorated are copied. Partial: types, arguments and qualifiers aren't spelled, as
+/// with UNDNAME_NAME_ONLY, whatever the flags ask for.
+pub fn UnDecorateSymbolName<S: Sys>(s: &S, name: u64, to: u64, room: u64, _flags: u64) -> Answer {
+    let w = narrow_in(s, name)?;
+    let out = undecorate(s, w);
+    let room = room & 0xFFFFFFFF;
+    if room == 0 || to == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let (a, n, _) = text::narrow(s, text::ANSI, out, 63);
+    let n = if n < room { n } else { room - 1 };
+    s.give(to, a, n)?;
+    s.w8(to + n, 0)?;
+    Ok(n)
+}
+pub fn UnDecorateSymbolNameW<S: Sys>(s: &S, name: u64, to: u64, room: u64, _flags: u64) -> Answer {
+    let w = s.wide(name)?;
+    let out = undecorate(s, w);
+    let room = room & 0xFFFFFFFF;
+    if room == 0 || to == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let n = if out.count < room { out.count } else { room - 1 };
+    s.give_wide(to, out.first(n))?;
+    s.w16(to + 2 * n, 0)?;
+    Ok(n)
+}
+/// The operators of `?_X` and `?X` names.
+fn operator_name(c: u64, under: bool) -> &'static [u8] {
+    if under {
+        return match c {
+            48 => b"operator/=", 49 => b"operator%=", 50 => b"operator>>=", 51 => b"operator<<=", 52 => b"operator&=", 53 => b"operator|=",
+            54 => b"operator^=", 55 => b"`vftable'", 56 => b"`vbtable'", 57 => b"`vcall'", 65 => b"`typeof'", 66 => b"`local static guard'",
+            68 => b"`vbase destructor'", 69 => b"`vector deleting destructor'", 70 => b"`default constructor closure'",
+            71 => b"`scalar deleting destructor'", 72 => b"`vector constructor iterator'", 73 => b"`vector destructor iterator'",
+            85 => b"operator new[]", 86 => b"operator delete[]", _ => b"operator?",
+        };
+    }
+    match c {
+        50 => b"operator new", 51 => b"operator delete", 52 => b"operator=", 53 => b"operator>>", 54 => b"operator<<", 55 => b"operator!",
+        56 => b"operator==", 57 => b"operator!=", 65 => b"operator[]", 66 => b"operator ", 67 => b"operator->", 68 => b"operator*",
+        69 => b"operator++", 70 => b"operator--", 71 => b"operator-", 72 => b"operator+", 73 => b"operator&", 74 => b"operator->*",
+        75 => b"operator/", 76 => b"operator%", 77 => b"operator<", 78 => b"operator<=", 79 => b"operator>", 80 => b"operator>=",
+        81 => b"operator,", 82 => b"operator()", 83 => b"operator~", 84 => b"operator^", 85 => b"operator|", 86 => b"operator&&",
+        87 => b"operator||", 88 => b"operator*=", 89 => b"operator+=", 90 => b"operator-=", _ => b"operator?",
+    }
+}
+fn undecorate<S: Sys>(s: &S, w: Wide) -> Wide {
+    if w.count < 2 || w.get(0) != 63 { return w; }
+    // `??` begins a special name: a code, or `_` and a code; `??$` a template, which is spelled as it is.
+    let mut i = 1u64;
+    let mut special = 0u64;
+    let mut special_under = false;
+    let mut first = Wide { at: 0, count: 0 };
+    if w.get(1) == 63 {
+        if w.count < 3 || w.get(2) == 36 { return w; }
+        if w.get(2) == 95 { if w.count < 4 { return w; } special_under = true; special = w.get(3); i = 4; } else { special = w.get(2); i = 3; }
+    } else {
+        if w.get(1) == 36 { return w; }
+        let start = i;
+        while i < w.count && w.get(i) != 64 { i += 1; }
+        first = w.from(start).first(i - start);
+        i += 1;
+    }
+    // The scopes, innermost first, up to "@@".
+    let scopes = scratch(s, 16 * 32);
+    let mut count = 0u64;
+    while i < w.count && w.get(i) != 64 && count < 32 {
+        let start = i;
+        while i < w.count && w.get(i) != 64 { i += 1; }
+        poke(scopes + 16 * count, w.at + 2 * start);
+        poke(scopes + 16 * count + 8, i - start);
+        count += 1;
+        i += 1;
+    }
+    let mut b = Buffer::new(s);
+    let mut k = count;
+    while k > 0 {
+        k -= 1;
+        b.wide(Wide { at: peek(scopes + 16 * k), count: peek(scopes + 16 * k + 8) });
+        b.ascii(b"::");
+    }
+    let class = if count > 0 { Wide { at: peek(scopes), count: peek(scopes + 8) } } else { Wide { at: 0, count: 0 } };
+    if special == 0 { b.wide(first); }
+    else if !special_under && special == 48 { b.wide(class); }
+    else if !special_under && special == 49 { b.unit(126); b.wide(class); }
+    else { b.ascii(operator_name(special, special_under)); }
+    b.done()
+}
+
+// Minidumps.
+
+/// MiniDumpWriteDump: a dump of the system's facts, the modules, the dumping thread with the context the
+/// exception gives, and the exception. Partial: other threads, memory and handles aren't dumped, whatever the
+/// type asks for, and the callbacks aren't called.
+pub fn MiniDumpWriteDump<S: Sys>(s: &S, _process: u64, _id: u64, file: u64, _kind: u64, exception_info: u64, _user: u64, _callback: u64) -> Answer {
+    let f = match crate::k_files::file_of(s, file) { Ok(o) => o, Err(_) => return fail(s, 6) };
+    let mut b = Buffer::new(s);
+    // The header and the directory of four streams.
+    let streams = 4u64;
+    b.u32(0x504D444D);
+    b.u32(0xA793);
+    b.u32(streams);
+    b.u32(32);
+    b.u32(0);
+    b.u32(s.now() / 10000000 - 11644473600);
+    b.u64(0);
+    let directory = b.size;
+    let mut k = 0u64;
+    while k < streams { b.u32(0); b.u32(0); b.u32(0); k += 1; }
+    // SystemInfoStream (7): x64, the processors, Windows 10.0.19045 for a workstation.
+    let at = b.size;
+    b.bytes(scratch_zero(s, 56), 56);
+    let p = b.at + at;
+    poke16(p, 9);
+    poke16(p + 2, 6);
+    poke16(p + 4, 0);
+    poke8(p + 6, s.fact(b"hw.ncpu"));
+    poke8(p + 7, 1);
+    poke32(p + 8, 10);
+    poke32(p + 12, 0);
+    poke32(p + 16, 19045);
+    poke32(p + 20, 2);
+    let csd_at = b.size;
+    poke32(b.at + at + 24, csd_at);
+    b.u32(0);
+    b.byte(0);
+    b.byte(0);
+    put_dir(&mut b, directory, 0, 7, at, 56);
+    // ModuleListStream (4).
+    let count = s.p(MODULE_COUNT);
+    let names = scratch(s, 8 * (count + 1));
+    k = 0;
+    while k < count {
+        let m = module::nth(s, k);
+        let path = module::full_path(m);
+        while b.size & 3 != 0 { b.byte(0); }
+        poke(names + 8 * k, b.size);
+        b.u32(2 * path.count);
+        b.wide(path);
+        b.byte(0);
+        b.byte(0);
+        k += 1;
+    }
+    while b.size & 3 != 0 { b.byte(0); }
+    let list = b.size;
+    b.u32(count);
+    k = 0;
+    while k < count {
+        let m = module::nth(s, k);
+        let e = b.size;
+        b.bytes(scratch_zero(s, 108), 108);
+        let p = b.at + e;
+        poke(p, peek(m + module::BASE));
+        poke32(p + 8, peek(m + module::SIZE));
+        let image = module::image(m);
+        if let Ok(dos) = image.at(s, 0, 64) { if let Ok(nt) = image.at(s, peek32(dos + 60), 24 + 72) { poke32(p + 16, peek32(nt + 8)); poke32(p + 12, peek32(nt + 24 + 64)); } }
+        poke32(p + 20, peek(names + 8 * k));
+        k += 1;
+    }
+    put_dir(&mut b, directory, 1, 4, list, b.size - list);
+    // ExceptionStream (6) and ThreadListStream (3), from the exception's pointers: a record and a context.
+    let thread_id = peek32(s.thread() + THREAD_ID);
+    let mut context_at = 0u64;
+    if exception_info != 0 {
+        let e = s.span(exception_info, 16, READ)?;
+        let (id, pointers) = (peek32(e), peek(e + 4));
+        let ptrs = s.span(pointers, 16, READ)?;
+        let (record, context) = (peek(ptrs), peek(ptrs + 8));
+        while b.size & 15 != 0 { b.byte(0); }
+        context_at = b.size;
+        b.bytes(s.span(context, exception::CONTEXT_SIZE, READ)?, exception::CONTEXT_SIZE);
+        let at = b.size;
+        b.u32(id);
+        b.u32(0);
+        // MINIDUMP_EXCEPTION: code, flags, record, address, parameters and their count.
+        let r = s.span(record, exception::RECORD_SIZE, READ)?;
+        b.u32(peek32(r));
+        b.u32(peek32(r + 4));
+        b.u64(peek(r + 8));
+        b.u64(peek(r + 16));
+        b.u32(peek32(r + 24));
+        b.u32(0);
+        let mut j = 0u64;
+        while j < 15 { b.u64(peek(r + 32 + 8 * j)); j += 1; }
+        b.u32(exception::CONTEXT_SIZE);
+        b.u32(context_at);
+        put_dir(&mut b, directory, 2, 6, at, b.size - at);
+    } else {
+        put_dir(&mut b, directory, 2, 0, 0, 0);
+    }
+    let at = b.size;
+    b.u32(if context_at != 0 { 1 } else { 0 });
+    if context_at != 0 {
+        b.u32(thread_id);
+        b.u32(0);
+        b.u32(0);
+        b.u32(0);
+        b.u64(s.t(TEB));
+        b.u64(0);
+        b.u32(0);
+        b.u32(0);
+        b.u32(exception::CONTEXT_SIZE);
+        b.u32(context_at);
+    }
+    put_dir(&mut b, directory, 3, 3, at, b.size - at);
+    match crate::file::write(s, f, b.at, b.size, None) {
+        Ok(n) if n == b.size => Ok(1),
+        Ok(_) => fail(s, 112),
+        Err(e) => fail(s, crate::status::win32(e)),
+    }
+}
+fn scratch_zero<S: Sys>(s: &S, n: u64) -> u64 { let a = scratch(s, n); fill(a, 0, n); a }
+fn put_dir<S: Sys>(b: &mut Buffer<S>, directory: u64, i: u64, kind: u64, at: u64, size: u64) {
+    let d = b.at + directory + 12 * i;
+    poke32(d, kind);
+    poke32(d + 4, size);
+    poke32(d + 8, at);
+}

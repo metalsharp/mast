@@ -173,23 +173,15 @@ _x86_host_counter:
     mrs x0, cntvct_el0
     ret
 
-// The translator's side. Translated code keeps the guest's registers in the host's, see `src/translate.rt`, with
-// the state in x28. These move them between the state and the registers.
-
-// x86_host_enter(state, code) -> kind of exit: runs translated code until it leaves through x86_host_leave.
-.globl _x86_host_enter
-_x86_host_enter:
-    stp x29, x30, [sp, #-96]!
-    mov x29, sp
-    stp x19, x20, [sp, #16]
-    stp x21, x22, [sp, #32]
-    stp x23, x24, [sp, #48]
-    stp x25, x26, [sp, #64]
-    stp x27, x28, [sp, #80]
-    mov x28, x0
-    mov x16, x1
-    // What the host's arithmetic raises from here is folded into MXCSR as the code leaves.
+// The guest's registers from the state into the host's, and back. FILL uses x9, x10 and x12 on the way; SPILL
+// takes RIP from x9 and uses x14 to x16.
+.macro FILL
+    // What the host's arithmetic raises from here is folded into MXCSR as the code leaves. Writing FPSR is slow,
+    // and it is mostly clear already.
+    mrs x9, fpsr
+    cbz x9, 1f
     msr fpsr, xzr
+1:
     // NZCV from RFLAGS: N is SF, Z is ZF, C is CF and V is OF.
     ldr x9, [x28, #0x88]
     ubfx x10, x9, #0, #1
@@ -217,11 +209,17 @@ _x86_host_enter:
     ldp x10, x11, [x28, #0x50]
     ldp x23, x24, [x28, #0x60]
     ldp x25, x26, [x28, #0x70]
-    br x16
+    ldp q0, q1, [x28, #0x100]
+    ldp q2, q3, [x28, #0x120]
+    ldp q4, q5, [x28, #0x140]
+    ldp q6, q7, [x28, #0x160]
+    ldp q8, q9, [x28, #0x180]
+    ldp q10, q11, [x28, #0x1A0]
+    ldp q12, q13, [x28, #0x1C0]
+    ldp q14, q15, [x28, #0x1E0]
+.endm
 
-// Where translated code leaves: x9 has the guest's RIP, x12 the kind of exit and x13 the jump it came from.
-.globl _x86_host_left
-_x86_host_left:
+.macro SPILL
     str x8, [x28, #0x00]
     str x0, [x28, #0x08]
     str x1, [x28, #0x10]
@@ -235,6 +233,14 @@ _x86_host_left:
     stp x23, x24, [x28, #0x60]
     stp x25, x26, [x28, #0x70]
     str x9, [x28, #0x80]
+    stp q0, q1, [x28, #0x100]
+    stp q2, q3, [x28, #0x120]
+    stp q4, q5, [x28, #0x140]
+    stp q6, q7, [x28, #0x160]
+    stp q8, q9, [x28, #0x180]
+    stp q10, q11, [x28, #0x1A0]
+    stp q12, q13, [x28, #0x1C0]
+    stp q14, q15, [x28, #0x1E0]
     mrs x14, nzcv
     ldr x15, [x28, #0x88]
     mov x16, #0x8D5
@@ -256,7 +262,6 @@ _x86_host_left:
     and x16, x16, #1
     orr x15, x15, x16, lsl #2
     str x15, [x28, #0x88]
-    str x13, [x28, #0xD8]
     // MXCSR gets what the translated SSE arithmetic raised, whose templates allow only what x86 raises as well.
     // Arm: invalid 0, divide by zero 1, overflow 2, underflow 3, inexact 4.
     mrs x14, fpsr
@@ -266,13 +271,47 @@ _x86_host_left:
     ldr x16, [x28, #0xA0]
     orr x16, x16, x15
     str x16, [x28, #0xA0]
+.endm
+
+// The translator's side. Translated code keeps the guest's registers in the host's, see `src/translate.rt`, with
+// the state in x28. These move them between the state and the registers.
+
+// x86_host_enter(state, code) -> kind of exit: runs translated code until it leaves through x86_host_leave.
+.globl _x86_host_enter
+_x86_host_enter:
+    stp x29, x30, [sp, #-160]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    // xmm0 to xmm15 are v0 to v15, whose low halves from v8 up belong to the caller.
+    stp d8, d9, [sp, #96]
+    stp d10, d11, [sp, #112]
+    stp d12, d13, [sp, #128]
+    stp d14, d15, [sp, #144]
+    mov x28, x0
+    mov x16, x1
+    FILL
+    br x16
+
+// Where translated code leaves: x9 has the guest's RIP, x12 the kind of exit and x13 the jump it came from.
+.globl _x86_host_left
+_x86_host_left:
+    SPILL
+    str x13, [x28, #0xD8]
     mov x0, x12
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]
     ldp x23, x24, [sp, #48]
     ldp x25, x26, [sp, #64]
     ldp x27, x28, [sp, #80]
-    ldp x29, x30, [sp], #96
+    ldp d8, d9, [sp, #96]
+    ldp d10, d11, [sp, #112]
+    ldp d12, d13, [sp, #128]
+    ldp d14, d15, [sp, #144]
+    ldp x29, x30, [sp], #160
     ret
 
 .globl _x86_host_leave
@@ -359,8 +398,20 @@ _x86_host_counting:
     ldp x29, x30, [sp], #16
     ret
 
+.globl _x86_host_budget
+_x86_host_budget:
+    stp x29, x30, [sp, #-16]!
+    adrp x0, Lbudget@PAGE
+    add x0, x0, Lbudget@PAGEOFF
+    bl _getenv
+    cbz x0, 1f
+    bl _atol
+1:  ldp x29, x30, [sp], #16
+    ret
+
 .cstring
 Linterpret: .asciz "MAST_INTERPRET"
+Lbudget: .asciz "MAST_CODE_CACHE"
 Lcounting: .asciz "MAST_JIT_STATS"
 
 .data
@@ -369,3 +420,28 @@ _x86_translator: .quad 0
 // PTHREAD_MUTEX_INITIALIZER
 _x86_translator_lock: .quad 0x32AAABA7
     .space 56
+
+.text
+.p2align 2
+
+// x86_host_spill and x86_host_fill: SPILL and FILL for the runtime, which calls the API straight from translated
+// code, see `host/dispatch.s`'s mast_direct. x28 is the state.
+.globl _x86_host_spill
+_x86_host_spill:
+    SPILL
+    ret
+
+.globl _x86_host_fill
+_x86_host_fill:
+    FILL
+    ret
+
+// x86_code_epoch(): how many times the code cache was collected, COLLECTIONS in the translator's record (see
+// `src/jit.rt`). Translated code that called the runtime is still there when this is what it was before the call.
+.globl _x86_code_epoch
+_x86_code_epoch:
+    adrp x0, _x86_translator@PAGE
+    ldr x0, [x0, _x86_translator@PAGEOFF]
+    cbz x0, 1f
+    ldr x0, [x0, #176]
+1:  ret

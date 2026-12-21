@@ -49,13 +49,14 @@ def immediate(r, n):
     return [r.randrange(256) for _ in range(n)]
 
 
-def sse(r, prefix, opcode, reg, gpr_rm=False, w=False, imm=None, memory_ok=True, register_ok=True):
+def sse(r, prefix, opcode, reg, gpr_rm=False, w=False, imm=None, memory_ok=True, register_ok=True, aligned=False):
     """An SSE instruction: a mandatory prefix, then REX, 0F and the opcode, with register `reg` and either a register,
     of the SIMD unit's or a general one, or memory at rbx plus a byte."""
     use_memory = memory_ok and (not register_ok or r.random() < 0.35)
     if use_memory:
         rm = 3
-        tail = [0x40 | (reg & 7) << 3 | 3, r.randrange(0, 0x78)]
+        disp = r.randrange(0, 0x78)
+        tail = [0x40 | (reg & 7) << 3 | 3, disp & ~15 if aligned and r.random() < 0.9 else disp]
     else:
         rm = r.randrange(16)
         tail = direct(reg, rm)
@@ -92,7 +93,47 @@ def scalar_float(r):
     return sse(r, 0x66, [0x54 + r.randrange(4) if r.random() < 0.5 else 0xEF], x)
 
 
+# The packed forms of SSE that the translator has in NEON, and some it leaves to the interpreter: 66 0F, then
+# 66 0F 38 and 66 0F 3A, with what they take.
+PACKED_66 = [0xFC, 0xFD, 0xFE, 0xD4, 0xF8, 0xF9, 0xFA, 0xFB, 0xEC, 0xED, 0xDC, 0xDD, 0xE8, 0xE9, 0xD8, 0xD9, 0xE0, 0xE3,
+             0xEE, 0xDE, 0xEA, 0xDA, 0xF4, 0xE5, 0xE4, 0xD5, 0x74, 0x75, 0x76, 0x64, 0x65, 0x66, 0xDB, 0xDF, 0xEB, 0xEF,
+             0x60, 0x61, 0x62, 0x6C, 0x68, 0x69, 0x6A, 0x6D, 0x63, 0x67, 0x6B, 0xD1, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2,
+             0xF3, 0xF5, 0xF6]
+PACKED_38 = [0x00, 0x1C, 0x1D, 0x1E, 0x28, 0x29, 0x2B, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x08,
+             0x09, 0x0A, 0x0B, 0x04]
+
+
+def packed(r):
+    """Whole numbers, logic, shifts, shuffles, packing, masks of signs, and arithmetic and comparisons of floats."""
+    x = r.randrange(16)
+    k = r.randrange(14)
+    if k < 5:
+        return sse(r, 0x66, [r.choice(PACKED_66)], x, aligned=True)
+    if k < 7:
+        return sse(r, 0x66, [0x38, r.choice(PACKED_38)], x, aligned=True)
+    if k == 7:
+        opcode, n = r.choice([(0x71, 2), (0x71, 4), (0x71, 6), (0x72, 2), (0x72, 4), (0x72, 6), (0x73, 2), (0x73, 6),
+                              (0x73, 3), (0x73, 7)])
+        return sse(r, 0x66, [opcode], n, memory_ok=False, imm=[r.choice([0, 1, 3, 7, 8, 15, 16, 31, 32, 63, 64, 200, r.randrange(256)])])
+    if k == 8:
+        which = r.randrange(5)
+        if which < 3:
+            return sse(r, [0x66, 0xF2, 0xF3][which], [0x70], x, imm=[r.randrange(256)], aligned=True)
+        return sse(r, 0x66 if which == 4 else None, [0xC6], x, imm=[r.randrange(256)], aligned=True)
+    if k == 9:
+        return sse(r, 0x66, [0x3A, 0x0F], x, imm=[r.choice([0, 1, 5, 15, 16, 17, 24, 31, 32, r.randrange(256)])], aligned=True)
+    if k == 10:
+        g = r.choice(FREE)
+        return r.choice([sse(r, 0x66, [0xD7], g, memory_ok=False), sse(r, None, [0x50], g, memory_ok=False),
+                         sse(r, 0x66, [0x50], g, memory_ok=False)])
+    if k == 11:
+        return sse(r, r.choice([None, 0x66]), [0xC2], x, imm=[r.randrange(8)], aligned=True)
+    return sse(r, r.choice([None, 0x66]), [r.choice([0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0x51])], x, aligned=True)
+
+
 def instruction(r):
+    if r.random() < 0.15:
+        return packed(r)
     if r.random() < 0.25:
         return scalar_float(r)
     kind = r.randrange(26)

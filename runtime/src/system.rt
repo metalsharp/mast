@@ -1,0 +1,906 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What kernel32 tells of the system and the process: processors and their caches, what the process has used, its
+//! modules as psapi lists them, the folders that DLLs are looked for in, volumes, numbers and money as the locale
+//! writes them, and the place that the user is in.
+
+use crate::effects::*;
+use crate::k_base::{fail, put_wide, refuse};
+use crate::module;
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
+const ERROR_MORE_DATA: u64 = 234;
+const ERROR_NO_MORE_FILES: u64 = 18;
+const ERROR_NOT_FOUND: u64 = 1168;
+const ERROR_INVALID_HANDLE: u64 = 6;
+const ERROR_INVALID_FLAGS: u64 = 1004;
+
+// Processors.
+
+/// The processors as the host groups them: how many of the fastest kind and of the other, which macOS calls
+/// performance levels 0 and 1. A Mac with one kind has none of the other.
+fn kinds<S: Sys>(s: &S) -> (u64, u64) {
+    let all = s.processors();
+    let fast = s.fact(b"hw.perflevel0.logicalcpu") & 0xFFFFFFFF;
+    if fast == 0 || fast > all { return (all, 0); }
+    (fast, all - fast)
+}
+
+/// The caches: level, size, line and whether it is shared by all, for the first-level data and code caches and
+/// the second level, as the fastest kind of processor has them.
+fn caches<S: Sys>(s: &S) -> [(u64, u64, u64); 3] {
+    let line = most(s.fact(b"hw.cachelinesize") & 0xFFFFFFFF, 64);
+    let data = s.fact(b"hw.perflevel0.l1dcachesize") & 0xFFFFFFFF;
+    let code = s.fact(b"hw.perflevel0.l1icachesize") & 0xFFFFFFFF;
+    let second = s.fact(b"hw.perflevel0.l2cachesize") & 0xFFFFFFFF;
+    [
+        (if data != 0 { data } else { most(s.fact(b"hw.l1dcachesize") & 0xFFFFFFFF, 65536) }, line, 2),
+        (if code != 0 { code } else { most(s.fact(b"hw.l1icachesize") & 0xFFFFFFFF, 131072) }, line, 1),
+        (if second != 0 { second } else { most(s.fact(b"hw.l2cachesize") & 0xFFFFFFFF, 4194304) }, line, 0),
+    ]
+}
+
+/// GetLogicalProcessorInformation: a core for each processor, a cache of each kind for each core and a second
+/// level for all, one NUMA node and one package. Each entry is 32 bytes.
+pub fn GetLogicalProcessorInformation<S: Sys>(s: &S, to: u64, size_at: u64) -> Answer {
+    let n = s.processors();
+    let all = if n >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << n) - 1 };
+    let count = n + 2 * n + 1 + 1 + 1;
+    let need = 32 * count;
+    let room = s.r32(size_at)?;
+    s.w32(size_at, need)?;
+    if room < need || to == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let p = s.span(to, need, WRITE)?;
+    fill(p, 0, need);
+    let c = caches(s);
+    let mut at = p;
+    let mut i = 0u64;
+    while i < n {
+        // RelationProcessorCore, without SMT.
+        poke(at, 1 << i);
+        poke32(at + 8, 0);
+        at += 32;
+        let mut k = 0usize;
+        while k < 2 {
+            poke(at, 1 << i);
+            poke32(at + 8, 2);
+            cache_descriptor(at + 16, 1, c[k].0, c[k].1, c[k].2);
+            at += 32;
+            k += 1;
+        }
+        i += 1;
+    }
+    poke(at, all);
+    poke32(at + 8, 2);
+    cache_descriptor(at + 16, 2, c[2].0, c[2].1, c[2].2);
+    at += 32;
+    // RelationNumaNode 0, and RelationProcessorPackage.
+    poke(at, all);
+    poke32(at + 8, 1);
+    at += 32;
+    poke(at, all);
+    poke32(at + 8, 3);
+    set_last_error(s, 0);
+    Ok(1)
+}
+/// CACHE_DESCRIPTOR: level, associativity, line, size and type; 8-way, as Windows reports for these.
+fn cache_descriptor(at: u64, level: u64, size: u64, line: u64, kind: u64) {
+    poke8(at, level);
+    poke8(at + 1, 8);
+    poke16(at + 2, line);
+    poke32(at + 4, size);
+    poke32(at + 8, kind);
+}
+
+/// GetLogicalProcessorInformationEx: the same of the kinds asked for, each as long as it is, with the
+/// efficiency class of each core: 1 for the fast processors, 0 for the others.
+pub fn GetLogicalProcessorInformationEx<S: Sys>(s: &S, relation: u64, to: u64, size_at: u64) -> Answer {
+    let relation = relation & 0xFFFFFFFF;
+    let n = s.processors();
+    let (fast, _) = kinds(s);
+    let all = if n >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << n) - 1 };
+    let mut b = Buffer::new(s);
+    if wanted(relation, 0) {
+        let mut i = 0u64;
+        while i < n {
+            let e = entry(&mut b, 0, 48);
+            poke8(e + 8, 0);
+            poke8(e + 9, if i < fast { 1 } else { 0 });
+            poke16(e + 30, 1);
+            poke(e + 32, 1 << i);
+            i += 1;
+        }
+    }
+    if wanted(relation, 1) {
+        let e = entry(&mut b, 1, 48);
+        poke16(e + 30, 1);
+        poke(e + 32, all);
+    }
+    if wanted(relation, 2) {
+        let c = caches(s);
+        let mut i = 0u64;
+        while i < n {
+            let mut k = 0usize;
+            while k < 2 {
+                let e = entry(&mut b, 2, 56);
+                cache_relation(e, 1, c[k].0, c[k].1, c[k].2, 1 << i);
+                k += 1;
+            }
+            i += 1;
+        }
+        let e = entry(&mut b, 2, 56);
+        cache_relation(e, 2, c[2].0, c[2].1, c[2].2, all);
+    }
+    if wanted(relation, 3) {
+        let e = entry(&mut b, 3, 48);
+        poke16(e + 30, 1);
+        poke(e + 32, all);
+    }
+    if wanted(relation, 4) {
+        // RelationGroup: one group with every processor.
+        let e = entry(&mut b, 4, 80);
+        poke16(e + 8, 1);
+        poke16(e + 10, 1);
+        poke8(e + 32, n);
+        poke8(e + 33, n);
+        poke(e + 72, all);
+    }
+    if b.size == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let room = s.r32(size_at)?;
+    s.w32(size_at, b.size)?;
+    if room < b.size || to == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, b.at, b.size)?;
+    set_last_error(s, 0);
+    Ok(1)
+}
+fn wanted(relation: u64, kind: u64) -> bool { relation == 0xFFFF || relation == kind }
+/// A new entry of so many bytes, zeroed, with its kind and size: where it is in the buffer.
+fn entry<S: Place>(b: &mut Buffer<S>, kind: u64, size: u64) -> u64 {
+    b.reserve(size);
+    let e = b.at + b.size;
+    fill(e, 0, size);
+    poke32(e, kind);
+    poke32(e + 4, size);
+    b.size += size;
+    e
+}
+fn cache_relation(e: u64, level: u64, size: u64, line: u64, kind: u64, mask: u64) {
+    poke8(e + 8, level);
+    poke8(e + 9, 8);
+    poke16(e + 10, line);
+    poke32(e + 12, size);
+    poke32(e + 16, kind);
+    poke16(e + 38, 1);
+    poke(e + 40, mask);
+}
+
+// What the process has used.
+
+/// The host's account of this process, or None.
+fn used<S: Sys>(s: &S) -> Option<u64> {
+    let u = scratch(s, 176);
+    if s.usage(u) { Some(u) } else { None }
+}
+/// Only this process's own handle, or the pseudo-handle, may be asked about.
+fn this_process<S: Sys>(s: &S, h: u64) -> Result<(), u64> {
+    let o = object::get(s, h, object::PROCESS_OBJECT)?;
+    if crate::child::other(o) { Err(ACCESS_DENIED) } else { Ok(()) }
+}
+
+/// GetProcessIoCounters: the bytes that the process read and wrote of disks, as the host counts them.
+pub fn GetProcessIoCounters<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if let Err(e) = this_process(s, h) { return refuse(s, e); }
+    let p = s.span(to, 48, WRITE)?;
+    fill(p, 0, 48);
+    if let Some(u) = used(s) {
+        // ri_diskio_bytesread and ri_diskio_byteswritten; the counts are of the transfers, which the host doesn't
+        // keep, so each byte counts once a page.
+        poke(p + 24, peek(u + 144));
+        poke(p + 32, peek(u + 152));
+        poke(p, (peek(u + 144) + 4095) / 4096);
+        poke(p + 8, (peek(u + 152) + 4095) / 4096);
+    }
+    Ok(1)
+}
+
+/// K32GetProcessMemoryInfo: PROCESS_MEMORY_COUNTERS or its EX form, from what is resident and the footprint.
+pub fn K32GetProcessMemoryInfo<S: Sys>(s: &S, h: u64, to: u64, size: u64) -> Answer {
+    if let Err(e) = this_process(s, h) { return refuse(s, e); }
+    let size = size & 0xFFFFFFFF;
+    if size < 72 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let n = if size >= 80 { 80 } else { 72 };
+    let p = s.span(to, n, WRITE)?;
+    fill(p, 0, n);
+    poke32(p, n);
+    if let Some(u) = used(s) {
+        let (resident, footprint) = (peek(u + 64), peek(u + 72));
+        poke32(p + 4, peek(u + 168));
+        poke(p + 8, most(peek(u + 160), resident));
+        poke(p + 16, resident);
+        poke(p + 56, footprint);
+        poke(p + 64, most(footprint, resident));
+        if n == 80 { poke(p + 72, footprint); }
+    }
+    Ok(1)
+}
+
+/// QueryThreadCycleTime: the time the thread ran, in units of the clock, which serve as its cycles.
+pub fn QueryThreadCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let kernel = scratch(s, 8);
+    let user = scratch(s, 8);
+    // GetThreadTimes into the runtime's memory, by way of the guest's: the times are read back at once.
+    let place = crate::process::guest_keep(s, 32);
+    if place == 0 { return fail(s, 8); }
+    let r = crate::thread_api::GetThreadTimes(s, h, place, place + 8, place + 16, place + 24)?;
+    poke(kernel, s.r64(place + 16)?);
+    poke(user, s.r64(place + 24)?);
+    crate::heap::free(s, s.p(HEAP), place);
+    if r == 0 { return Ok(0); }
+    s.w64(to, (peek(kernel) + peek(user)) * 100)?;
+    Ok(1)
+}
+
+// The modules of a process, as psapi lists them.
+
+pub fn K32EnumProcessModules<S: Sys>(s: &S, h: u64, to: u64, room: u64, got: u64) -> Answer {
+    if let Err(e) = this_process(s, h) { return refuse(s, e); }
+    let count = s.p(MODULE_COUNT);
+    s.w32(got, 8 * count)?;
+    let mut i = 0u64;
+    while i < count && 8 * (i + 1) <= (room & 0xFFFFFFFF) {
+        s.w64(to + 8 * i, peek(module::nth(s, i) + module::BASE))?;
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn K32EnumProcessModulesEx<S: Sys>(s: &S, h: u64, to: u64, room: u64, got: u64, _filter: u64) -> Answer { K32EnumProcessModules(s, h, to, room, got) }
+
+/// The module at a base, or the program's for 0.
+fn module_at<S: Sys>(s: &S, h: u64, base: u64) -> Result<u64, u64> {
+    this_process(s, h)?;
+    if base == 0 { return Ok(module::nth(s, 0)); }
+    match module::at_base(s, base) { Some(m) => Ok(m), None => Err(INVALID_HANDLE) }
+}
+/// Copies text as GetModuleBaseName does: what fits, with a zero, and its length without it.
+fn give_name<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let n = least(w.count, room - 1);
+    if narrow {
+        let (at, size, _) = text::narrow(s, text::ANSI, w.first(n), 63);
+        s.give(to, at, size)?;
+        s.w8(to + size, 0)?;
+        return Ok(size);
+    }
+    s.give(to, w.at, 2 * n)?;
+    s.w16(to + 2 * n, 0)?;
+    Ok(n)
+}
+pub fn K32GetModuleBaseNameW<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::name(m), false), Err(e) => refuse(s, e) }
+}
+pub fn K32GetModuleBaseNameA<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::name(m), true), Err(e) => refuse(s, e) }
+}
+pub fn K32GetModuleFileNameExW<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::full_path(m), false), Err(e) => refuse(s, e) }
+}
+pub fn K32GetModuleFileNameExA<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::full_path(m), true), Err(e) => refuse(s, e) }
+}
+/// K32GetModuleInformation: MODULEINFO, its base, size and entry.
+pub fn K32GetModuleInformation<S: Sys>(s: &S, h: u64, base: u64, to: u64, size: u64) -> Answer {
+    let m = match module_at(s, h, base) { Ok(m) => m, Err(e) => return refuse(s, e) };
+    if size & 0xFFFFFFFF < 24 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.w64(to, peek(m + module::BASE))?;
+    s.w32(to + 8, peek(m + module::SIZE))?;
+    s.w32(to + 12, 0)?;
+    s.w64(to + 16, peek(m + module::ENTRY))?;
+    Ok(1)
+}
+
+// The folders that DLLs are looked for in.
+
+/// AddDllDirectory: a folder of an absolute path, looked in after the program's own; its cookie is its entry.
+pub fn AddDllDirectory<S: Sys>(s: &S, folder: u64) -> Answer {
+    if folder == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let w = s.wide(folder)?;
+    if w.count < 3 || w.get(1) != 58 || (w.get(2) != 92 && w.get(2) != 47) {
+        if !(w.count > 2 && w.get(0) == 92 && w.get(1) == 92) { return fail(s, ERROR_INVALID_PARAMETER); }
+    }
+    let e = keep(24);
+    let kept = crate::own::keep_wide(crate::path::full(s, w));
+    poke(e, s.p(DLL_FOLDERS));
+    poke(e + 8, kept.at);
+    poke(e + 16, kept.count);
+    s.set_p(DLL_FOLDERS, e);
+    Ok(e)
+}
+pub fn RemoveDllDirectory<S: Sys>(s: &S, cookie: u64) -> Answer {
+    let mut link = 0u64;
+    let mut e = s.p(DLL_FOLDERS);
+    while e != 0 && e != cookie { link = e; e = peek(e); }
+    if e == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    if link == 0 { s.set_p(DLL_FOLDERS, peek(e)); } else { poke(link, peek(e)); }
+    give_back(peek(e + 8));
+    give_back(e);
+    Ok(1)
+}
+/// SetDefaultDllDirectories: which folders LoadLibrary looks in. Mast keeps the flags; it looks in its own DLL set
+/// and the program's folder whatever they say.
+pub fn SetDefaultDllDirectories<S: Sys>(s: &S, flags: u64) -> Answer {
+    if flags & 0x1F00 == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    s.set_p(DLL_SEARCH, flags & 0xFFFFFFFF);
+    Ok(1)
+}
+/// SetDllDirectory: one more folder, looked in after the program's; NULL forgets it.
+pub fn SetDllDirectoryW<S: Sys>(s: &S, folder: u64) -> Answer {
+    let w = if folder == 0 { Wide { at: 0, count: 0 } } else { s.wide(folder)? };
+    set_dll_directory(s, w)
+}
+pub fn SetDllDirectoryA<S: Sys>(s: &S, folder: u64) -> Answer {
+    let w = if folder == 0 { Wide { at: 0, count: 0 } } else { crate::k_base::narrow_in(s, folder)? };
+    set_dll_directory(s, w)
+}
+fn set_dll_directory<S: Sys>(s: &S, w: Wide) -> Answer {
+    if s.p(DLL_FOLDER) != 0 { give_back(s.p(DLL_FOLDER)); }
+    s.set_p(DLL_FOLDER, 0);
+    s.set_p(DLL_FOLDER + 8, 0);
+    if w.count != 0 {
+        let kept = crate::own::keep_wide(crate::path::full(s, w));
+        s.set_p(DLL_FOLDER, kept.at);
+        s.set_p(DLL_FOLDER + 8, kept.count);
+    }
+    Ok(1)
+}
+pub fn GetDllDirectoryW<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
+    let w = Wide { at: s.p(DLL_FOLDER), count: s.p(DLL_FOLDER + 8) };
+    put_wide(s, to, room & 0xFFFFFFFF, w)
+}
+/// The folders that the program added, for `module::search`: the one SetDllDirectory gave, then AddDllDirectory's.
+pub fn folders<S: Sys>(s: &S, i: u64) -> Option<Wide> {
+    let mut k = 0u64;
+    if s.p(DLL_FOLDER) != 0 {
+        if i == 0 { return Some(Wide { at: s.p(DLL_FOLDER), count: s.p(DLL_FOLDER + 8) }); }
+        k = 1;
+    }
+    let mut e = s.p(DLL_FOLDERS);
+    while e != 0 {
+        if k == i { return Some(Wide { at: peek(e + 8), count: peek(e + 16) }); }
+        k += 1;
+        e = peek(e);
+    }
+    None
+}
+
+/// FreeLibraryAndExitThread.
+pub fn FreeLibraryAndExitThread<S: Sys>(s: &S, base: u64, code: u64) -> Answer {
+    let _ = crate::k_base::FreeLibrary(s, base)?;
+    crate::k_base::ExitThread(s, code)
+}
+
+/// NeedCurrentDirectoryForExePath: whether a program's name is looked for in the current folder, which it is
+/// unless NoDefaultCurrentDirectoryInExePath is set and the name has no folder.
+pub fn NeedCurrentDirectoryForExePathW<S: Sys>(s: &S, name: u64) -> Answer {
+    let w = s.wide(name)?;
+    if w.find(92) < w.count { return Ok(1); }
+    Ok(if crate::process::variable(s, ascii(s, b"NoDefaultCurrentDirectoryInExePath")).is_some() { 0 } else { 1 })
+}
+pub fn NeedCurrentDirectoryForExePathA<S: Sys>(s: &S, name: u64) -> Answer {
+    let w = crate::k_base::narrow_in(s, name)?;
+    if w.find(92) < w.count { return Ok(1); }
+    Ok(if crate::process::variable(s, ascii(s, b"NoDefaultCurrentDirectoryInExePath")).is_some() { 0 } else { 1 })
+}
+
+/// FindResourceA.
+pub fn FindResourceA<S: Sys>(s: &S, base: u64, name: u64, kind: u64) -> Answer {
+    let n = resource_key(s, name)?;
+    let k = resource_key(s, kind)?;
+    crate::k_base::FindResourceExW(s, base, k, n, 0)
+}
+/// A resource's name or type in ANSI as one in UTF-16, in guest memory that stays until the process ends: a
+/// number passes through.
+fn resource_key<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> {
+    if at >> 16 == 0 { return Ok(at); }
+    let w = crate::k_base::narrow_in(s, at)?;
+    let place = crate::process::guest_keep(s, 2 * w.count + 2);
+    if place == 0 { return Ok(0); }
+    s.give_wide(place, w)?;
+    s.w16(place + 2 * w.count, 0)?;
+    Ok(place)
+}
+
+/// ReOpenFile: another handle to the same file, with other access. Partial: the new access isn't checked against
+/// how the file was shared, and the flags of the new handle are those of the old.
+pub fn ReOpenFile<S: Sys>(s: &S, h: u64, access: u64, _share: u64, _flags: u64) -> Answer {
+    let this = object::THIS_PROCESS;
+    let place = crate::process::guest_keep(s, 8);
+    if place == 0 { return fail(s, 8); }
+    let r = crate::k_files::DuplicateHandle(s, this, h, this, place, access, 0, 0)?;
+    let new = s.r64(place)?;
+    crate::heap::free(s, s.p(HEAP), place);
+    if r == 0 { return Ok(0xFFFFFFFFFFFFFFFF); }
+    Ok(new)
+}
+
+/// CancelSynchronousIo. Partial: a thread's read of a file or a pipe waits in the host, where it can't be woken, so
+/// this says that the thread has none to cancel.
+pub fn CancelSynchronousIo<S: Sys>(s: &S, h: u64) -> Answer {
+    match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => fail(s, ERROR_NOT_FOUND), Err(e) => refuse(s, e) }
+}
+
+// Volumes: each drive of the container is one.
+
+/// The letters of the drives there are, from GetLogicalDrives.
+fn drive_letters<S: Sys>(s: &S) -> u64 { crate::k_files::GetLogicalDrives(s).unwrap_or(4) }
+
+/// A volume's name: \\?\Volume{GUID}\, whose GUID tells the drive.
+fn volume_name<S: Sys>(s: &S, letter: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\\\?\\Volume{4d617374-0000-4000-8000-0000000000");
+    b.hex(letter, 2, true);
+    b.ascii(b"}\\");
+    b.done()
+}
+/// The drive of a volume's name, or 0.
+fn volume_letter<S: Sys>(s: &S, w: Wide) -> u64 {
+    let start = volume_name(s, 65);
+    if w.count < start.count - 1 { return 0; }
+    let prefix = start.count - 4;
+    let mut i = 0u64;
+    while i < prefix { if text::lower(w.get(i)) != text::lower(start.get(i)) { return 0; } i += 1; }
+    let (letter, n) = text::number(w.from(prefix).first(2), 16);
+    if n != 2 || letter < 65 || letter > 90 { return 0; }
+    letter
+}
+
+/// FindFirstVolumeW: a search whose handle is the next drive's number, from 1, in a kept record.
+pub fn FindFirstVolumeW<S: Sys>(s: &S, to: u64, room: u64) -> Answer {
+    let r = keep(8);
+    poke(r, 0);
+    let o = object::new(object::SNAPSHOT);
+    poke(o + VOLUME_SEARCH, r);
+    let h = match object::open(s, o) { Ok(h) => h, Err(_) => return fail(s, 8) };
+    if FindNextVolumeW(s, h, to, room)? == 0 { let _ = object::close(s, h); return Ok(0xFFFFFFFFFFFFFFFF); }
+    Ok(h)
+}
+/// Where a search of volumes keeps the next letter: a field of the object that snapshots don't use.
+const VOLUME_SEARCH: u64 = 200;
+pub fn FindNextVolumeW<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer {
+    let o = match object::get(s, h, object::SNAPSHOT) { Ok(o) => o, Err(_) => return fail(s, ERROR_INVALID_HANDLE) };
+    let r = peek(o + VOLUME_SEARCH);
+    if r == 0 { return fail(s, ERROR_INVALID_HANDLE); }
+    let letters = drive_letters(s);
+    let mut i = peek(r);
+    while i < 26 && letters & (1 << i) == 0 { i += 1; }
+    if i >= 26 { return fail(s, ERROR_NO_MORE_FILES); }
+    let w = volume_name(s, 65 + i);
+    if (room & 0xFFFFFFFF) <= w.count { return fail(s, 206); }
+    s.give_wide(to, w)?;
+    s.w16(to + 2 * w.count, 0)?;
+    poke(r, i + 1);
+    Ok(1)
+}
+pub fn FindVolumeClose<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = match object::get(s, h, object::SNAPSHOT) { Ok(o) => o, Err(_) => return fail(s, ERROR_INVALID_HANDLE) };
+    if peek(o + VOLUME_SEARCH) == 0 { return fail(s, ERROR_INVALID_HANDLE); }
+    give_back(peek(o + VOLUME_SEARCH));
+    poke(o + VOLUME_SEARCH, 0);
+    Ok(if object::close(s, h) == SUCCESS { 1 } else { 0 })
+}
+/// GetVolumePathNamesForVolumeNameW: the drive's root, as a list that ends in two zeros.
+pub fn GetVolumePathNamesForVolumeNameW<S: Sys>(s: &S, volume: u64, to: u64, room: u64, got: u64) -> Answer {
+    let w = s.wide(volume)?;
+    let letter = volume_letter(s, w);
+    if letter == 0 || drive_letters(s) & (1 << (letter - 65)) == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    s.want32(got, 5)?;
+    if (room & 0xFFFFFFFF) < 5 { return fail(s, ERROR_MORE_DATA); }
+    let units = [letter, 58, 92, 0, 0];
+    let mut i = 0usize;
+    while i < 5 { s.w16(to + 2 * i as u64, units[i])?; i += 1; }
+    Ok(1)
+}
+/// GetVolumeNameForVolumeMountPointW: a drive's root's volume.
+pub fn GetVolumeNameForVolumeMountPointW<S: Sys>(s: &S, root: u64, to: u64, room: u64) -> Answer {
+    let w = s.wide(root)?;
+    if w.count < 3 || w.get(1) != 58 || w.get(2) != 92 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let letter = text::upper(w.get(0));
+    if letter < 65 || letter > 90 || drive_letters(s) & (1 << (letter - 65)) == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let v = volume_name(s, letter);
+    if (room & 0xFFFFFFFF) <= v.count { return fail(s, 206); }
+    s.give_wide(to, v)?;
+    s.w16(to + 2 * v.count, 0)?;
+    Ok(1)
+}
+/// GetVolumePathNameW: the root of the drive that a path is on.
+pub fn GetVolumePathNameW<S: Sys>(s: &S, path: u64, to: u64, room: u64) -> Answer {
+    let w = crate::path::full(s, s.wide(path)?);
+    if w.count < 2 || w.get(1) != 58 { return fail(s, ERROR_INVALID_PARAMETER); }
+    if (room & 0xFFFFFFFF) < 4 { return fail(s, 206); }
+    s.w16(to, text::upper(w.get(0)))?;
+    s.w16(to + 2, 58)?;
+    s.w16(to + 4, 92)?;
+    s.w16(to + 6, 0)?;
+    Ok(1)
+}
+
+// The locale's numbers, money and place. Mast's locale is en-US: see `k_text`.
+
+/// A number in text, as GetNumberFormat takes it: its digits before and after the point, and whether it is
+/// negative. None if it isn't one.
+fn parse_number(w: Wide) -> Option<(Wide, Wide, bool)> {
+    let negative = w.get(0) == 45;
+    let body = if negative { w.from(1) } else { w };
+    let point = body.find(46);
+    let (whole, part) = (body.first(point), if point < body.count { body.from(point + 1) } else { Wide { at: 0, count: 0 } });
+    if whole.count == 0 && part.count == 0 { return None; }
+    let mut i = 0u64;
+    while i < whole.count { let c = whole.get(i); if c < 48 || c > 57 { return None; } i += 1; }
+    i = 0;
+    while i < part.count { let c = part.get(i); if c < 48 || c > 57 { return None; } i += 1; }
+    Some((whole, part, negative))
+}
+
+/// The format of numbers: digits after the point, a leading zero, the grouping (3, or 0 for none), the point,
+/// the separator and the order of the negative sign; from a NUMBERFMTW or CURRENCYFMTW, or the locale's.
+struct Format { digits: u64, leading: bool, grouping: u64, point: Wide, separator: Wide, negative: u64, positive: u64, symbol: Wide }
+
+fn format_of<S: Sys>(s: &S, given: u64, money: bool) -> Result<Format, Fault> {
+    if given == 0 {
+        return Ok(Format { digits: 2, leading: true, grouping: 3, point: ascii(s, b"."), separator: ascii(s, b","), negative: if money { 0 } else { 1 }, positive: 0, symbol: ascii(s, b"$") });
+    }
+    // NUMBERFMTW: NumDigits, LeadingZero, Grouping, lpDecimalSep, lpThousandSep, NegativeOrder; CURRENCYFMTW adds
+    // PositiveOrder and lpCurrencySymbol.
+    let grouping = s.r32(given + 8)?;
+    Ok(Format {
+        digits: s.r32(given)?,
+        leading: s.r32(given + 4)? != 0,
+        // 3 groups by threes; 30 and 32 begin with a group of three too, which is all Mast does of them.
+        grouping: if grouping >= 10 { grouping / 10 } else { grouping },
+        point: s.wide(s.r64(given + 16)?)?,
+        separator: s.wide(s.r64(given + 24)?)?,
+        negative: s.r32(given + 32)?,
+        positive: if money { s.r32(given + 36)? } else { 0 },
+        symbol: if money { s.wide(s.r64(given + 40)?)? } else { Wide { at: 0, count: 0 } },
+    })
+}
+
+/// The number in the format, rounded half away from zero.
+fn format_number<S: Sys>(s: &S, value: Wide, f: &Format, money: bool) -> Option<Wide> {
+    let (whole, part, negative) = parse_number(value)?;
+    // The digits, all of them, then rounded at f.digits after the point.
+    let mut digits = Buffer::new(s);
+    digits.unit(48);
+    digits.wide(whole);
+    let mut i = 0u64;
+    while i < f.digits { digits.unit(if i < part.count { part.get(i) } else { 48 }); i += 1; }
+    let all = digits.done();
+    if f.digits < part.count && part.get(f.digits) >= 53 {
+        let mut k = all.count;
+        loop {
+            k -= 1;
+            let c = peek16(all.at + 2 * k);
+            if c == 57 { poke16(all.at + 2 * k, 48); } else { poke16(all.at + 2 * k, c + 1); break; }
+            if k == 0 { break; }
+        }
+    }
+    // Without the zeros in front, but one before the point if asked.
+    let point_at = all.count - f.digits;
+    let mut first = 0u64;
+    while first + 1 < point_at && peek16(all.at + 2 * first) == 48 { first += 1; }
+    let int_part = Wide { at: all.at + 2 * first, count: point_at - first };
+    let zero_whole = int_part.count == 1 && int_part.get(0) == 48;
+    let mut b = Buffer::new(s);
+    if !(zero_whole && !f.leading && f.digits != 0) {
+        let mut k = 0u64;
+        while k < int_part.count {
+            b.unit(int_part.get(k));
+            let left = int_part.count - k - 1;
+            if f.grouping != 0 && left != 0 && left % f.grouping == 0 { b.wide(f.separator); }
+            k += 1;
+        }
+    }
+    if f.digits != 0 {
+        b.wide(f.point);
+        b.wide(Wide { at: all.at + 2 * point_at, count: f.digits });
+    }
+    let n = b.done();
+    // Is anything left that isn't zero, for the sign?
+    let mut nonzero = false;
+    let mut k = 0u64;
+    while k < all.count { if peek16(all.at + 2 * k) != 48 { nonzero = true; } k += 1; }
+    let negative = negative && nonzero;
+    let mut out = Buffer::new(s);
+    if money {
+        let sym = f.symbol;
+        if !negative {
+            match f.positive { 1 => { out.wide(n); out.wide(sym); } 2 => { out.wide(sym); out.unit(32); out.wide(n); } 3 => { out.wide(n); out.unit(32); out.wide(sym); } _ => { out.wide(sym); out.wide(n); } }
+        } else {
+            match f.negative {
+                0 => { out.unit(40); out.wide(sym); out.wide(n); out.unit(41); }
+                1 => { out.unit(45); out.wide(sym); out.wide(n); }
+                2 => { out.wide(sym); out.unit(45); out.wide(n); }
+                3 => { out.wide(sym); out.wide(n); out.unit(45); }
+                4 => { out.unit(40); out.wide(n); out.wide(sym); out.unit(41); }
+                5 => { out.unit(45); out.wide(n); out.wide(sym); }
+                6 => { out.wide(n); out.unit(45); out.wide(sym); }
+                7 => { out.wide(n); out.wide(sym); out.unit(45); }
+                8 => { out.unit(45); out.wide(n); out.unit(32); out.wide(sym); }
+                9 => { out.unit(45); out.wide(sym); out.unit(32); out.wide(n); }
+                10 => { out.wide(n); out.unit(32); out.wide(sym); out.unit(45); }
+                11 => { out.wide(sym); out.unit(32); out.wide(n); out.unit(45); }
+                12 => { out.wide(sym); out.unit(32); out.unit(45); out.wide(n); }
+                13 => { out.wide(n); out.unit(45); out.unit(32); out.wide(sym); }
+                14 => { out.unit(40); out.wide(sym); out.unit(32); out.wide(n); out.unit(41); }
+                _ => { out.unit(40); out.wide(n); out.unit(32); out.wide(sym); out.unit(41); }
+            }
+        }
+    } else if negative {
+        match f.negative { 0 => { out.unit(40); out.wide(n); out.unit(41); } 2 => { out.unit(45); out.unit(32); out.wide(n); } 3 => { out.wide(n); out.unit(45); } 4 => { out.wide(n); out.unit(32); out.unit(45); } _ => { out.unit(45); out.wide(n); } }
+    } else {
+        out.wide(n);
+    }
+    Some(out.done())
+}
+
+fn number_format<S: Sys>(s: &S, value: u64, given: u64, to: u64, room: u64, money: bool) -> Answer {
+    let w = s.wide(value)?;
+    let f = format_of(s, given, money)?;
+    let Some(out) = format_number(s, w, &f, money) else { return fail(s, ERROR_INVALID_PARAMETER); };
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return Ok(out.count + 1); }
+    if room <= out.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give_wide(to, out)?;
+    s.w16(to + 2 * out.count, 0)?;
+    Ok(out.count + 1)
+}
+fn known_locale_name<S: Sys>(s: &S, name: u64) -> Result<bool, Fault> {
+    if name == 0 { return Ok(true); }
+    let w = s.wide(name)?;
+    Ok(w.count == 0 || w.is(b"en-US") || w.is(b"en") || w.is(b"!x-sys-default-locale"))
+}
+pub fn GetNumberFormatEx<S: Sys>(s: &S, locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
+    if !known_locale_name(s, locale)? { return fail(s, ERROR_INVALID_PARAMETER); }
+    if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    number_format(s, value, given, to, room, false)
+}
+pub fn GetNumberFormatW<S: Sys>(s: &S, _locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
+    if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    number_format(s, value, given, to, room, false)
+}
+pub fn GetCurrencyFormatEx<S: Sys>(s: &S, locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
+    if !known_locale_name(s, locale)? { return fail(s, ERROR_INVALID_PARAMETER); }
+    if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    number_format(s, value, given, to, room, true)
+}
+pub fn GetCurrencyFormatW<S: Sys>(s: &S, _locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
+    if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    number_format(s, value, given, to, room, true)
+}
+
+/// EnumSystemLocalesW and EnumSystemLocalesEx: the one locale there is, by its LCID in hexadecimal or its name.
+pub fn EnumSystemLocalesW<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer {
+    let place = crate::process::guest_keep(s, 18);
+    if place == 0 { return fail(s, 8); }
+    s.give_wide(place, ascii(s, b"00000409"))?;
+    s.w16(place + 16, 0)?;
+    let _ = s.call(function, &[place])?;
+    crate::heap::free(s, s.p(HEAP), place);
+    Ok(1)
+}
+pub fn EnumSystemLocalesEx<S: Sys>(s: &S, function: u64, flags: u64, parameter: u64, _reserved: u64) -> Answer {
+    let place = crate::process::guest_keep(s, 12);
+    if place == 0 { return fail(s, 8); }
+    s.give_wide(place, ascii(s, b"en-US"))?;
+    s.w16(place + 10, 0)?;
+    // LOCALE_SPECIFICDATA, unless only neutral ones are asked for.
+    if flags == 0 || flags & 2 != 0 { let _ = s.call(function, &[place, 2, parameter])?; }
+    crate::heap::free(s, s.p(HEAP), place);
+    Ok(1)
+}
+/// ResolveLocaleName: the locale that a name comes to, which is en-US for every one Mast knows.
+pub fn ResolveLocaleName<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer {
+    if !known_locale_name(s, name)? {
+        let w = s.wide(name)?;
+        // Another English one, or a language alone, comes to the one there is; others to none.
+        if !(w.count >= 2 && text::lower(w.get(0)) == 101 && text::lower(w.get(1)) == 110) {
+            if (room & 0xFFFFFFFF) == 0 { return Ok(1); }
+            s.w16(to, 0)?;
+            return Ok(1);
+        }
+    }
+    let w = ascii(s, b"en-US");
+    let room = room & 0xFFFFFFFF;
+    if room == 0 || to == 0 { return Ok(w.count + 1); }
+    if room <= w.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give_wide(to, w)?;
+    s.w16(to + 2 * w.count, 0)?;
+    Ok(w.count + 1)
+}
+
+/// GetUserGeoID: the United States, whose GEOID is 244.
+pub fn GetUserGeoID<S: Sys>(_s: &S, _class: u64) -> Answer { Ok(244) }
+/// GetGeoInfoW: what the United States is, by the GEO_ kind asked for.
+pub fn GetGeoInfoW<S: Sys>(s: &S, id: u64, kind: u64, to: u64, room: u64, _language: u64) -> Answer {
+    if id & 0xFFFFFFFF != 244 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let words: &[u8] = match kind & 0xFFFFFFFF {
+        1 => b"244", 2 => b"39.76", 3 => b"-98.5", 4 => b"US", 5 => b"USA", 6 => b"en-us", 7 => b"00000409",
+        8 => b"United States", 9 => b"United States of America", 12 => b"840", 13 => b"19", 14 => b"1", 15 => b"USD",
+        16 => b"$", 17 => b"US", 18 => b"244",
+        _ => return fail(s, ERROR_INVALID_FLAGS),
+    };
+    let w = ascii(s, words);
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return Ok(w.count + 1); }
+    if room <= w.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give_wide(to, w)?;
+    s.w16(to + 2 * w.count, 0)?;
+    Ok(w.count + 1)
+}
+
+// The console's cursor and its control events.
+
+/// GetConsoleCursorInfo: its size in percent and whether it shows, as SetConsoleCursorInfo left them.
+pub fn GetConsoleCursorInfo<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if crate::k_files::console_out(s, h).is_none() { return fail(s, ERROR_INVALID_HANDLE); }
+    let hidden = s.p(CURSOR_STATE) & 1 != 0;
+    let size = s.p(CURSOR_STATE) >> 8;
+    s.w32(to, if size == 0 { 25 } else { size })?;
+    s.w32(to + 4, if hidden { 0 } else { 1 })?;
+    Ok(1)
+}
+/// SetConsoleCursorInfo: shows or hides the terminal's cursor.
+pub fn SetConsoleCursorInfo<S: Sys>(s: &S, h: u64, from: u64) -> Answer {
+    let Some(fd) = crate::k_files::console_out(s, h) else { return fail(s, ERROR_INVALID_HANDLE); };
+    let (size, visible) = (s.r32(from)?, s.r32(from + 4)?);
+    if size < 1 || size > 100 { return fail(s, ERROR_INVALID_PARAMETER); }
+    s.set_p(CURSOR_STATE, (size << 8) | if visible == 0 { 1 } else { 0 });
+    let mut b = Buffer::new(s);
+    b.byte(27);
+    b.text(if visible == 0 { b"[?25l" } else { b"[?25h" });
+    let _ = s.write(fd, b.at, b.size, None);
+    Ok(1)
+}
+
+// The console's input records and control events: see `console`.
+
+fn read_input<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64, narrow: bool, peek_only: bool) -> Answer {
+    if !crate::k_files::console_in(s, h) { return fail(s, ERROR_INVALID_HANDLE); }
+    let (at, n) = match crate::console::take_records(s, count & 0xFFFFFFFF, narrow, peek_only, !peek_only && count != 0) { Ok(r) => r, Err(e) => return refuse(s, e) };
+    if n != 0 { s.give(to, at, 20 * n)?; }
+    s.w32(got, n)?;
+    Ok(1)
+}
+pub fn ReadConsoleInputW<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64) -> Answer { read_input(s, h, to, count, got, false, false) }
+pub fn ReadConsoleInputA<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64) -> Answer { read_input(s, h, to, count, got, true, false) }
+pub fn PeekConsoleInputW<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64) -> Answer { read_input(s, h, to, count, got, false, true) }
+pub fn PeekConsoleInputA<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64) -> Answer { read_input(s, h, to, count, got, true, true) }
+pub fn GetNumberOfConsoleInputEvents<S: Sys>(s: &S, h: u64, got: u64) -> Answer {
+    if !crate::k_files::console_in(s, h) { return fail(s, ERROR_INVALID_HANDLE); }
+    match crate::console::record_count(s) { Ok(n) => { s.w32(got, n)?; Ok(1) } Err(e) => refuse(s, e) }
+}
+/// WriteConsoleInput: records to read later, after those there are. A key's character in ANSI becomes UTF-16.
+fn write_input<S: Sys>(s: &S, h: u64, from: u64, count: u64, got: u64, narrow: bool) -> Answer {
+    if !crate::k_files::console_in(s, h) { return fail(s, ERROR_INVALID_HANDLE); }
+    let count = count & 0xFFFFFFFF;
+    let r = scratch(s, 20);
+    let mut i = 0u64;
+    while i < count {
+        copy(r, s.span(from + 20 * i, 20, READ)?, 20);
+        if narrow && peek16(r) == 1 {
+            let byte = scratch(s, 1);
+            poke8(byte, peek16(r + 14) & 0xFF);
+            let (w, _) = text::widen(s, s.p(INPUT_PAGE), byte, 1);
+            poke16(r + 14, w.get(0));
+        }
+        crate::console::add_record(s, r);
+        i += 1;
+    }
+    s.w32(got, count)?;
+    Ok(1)
+}
+pub fn WriteConsoleInputW<S: Sys>(s: &S, h: u64, from: u64, count: u64, got: u64) -> Answer { write_input(s, h, from, count, got, false) }
+pub fn WriteConsoleInputA<S: Sys>(s: &S, h: u64, from: u64, count: u64, got: u64) -> Answer { write_input(s, h, from, count, got, true) }
+
+pub fn SetConsoleCtrlHandler<S: Sys>(s: &S, handler: u64, add: u64) -> Answer {
+    if crate::console::set_handler(s, handler, add & 0xFFFFFFFF != 0) { Ok(1) } else { fail(s, ERROR_INVALID_PARAMETER) }
+}
+pub fn GenerateConsoleCtrlEvent<S: Sys>(s: &S, event: u64, group: u64) -> Answer {
+    if crate::console::generate(s, event & 0xFFFFFFFF, group & 0xFFFFFFFF) { Ok(1) } else { fail(s, ERROR_INVALID_PARAMETER) }
+}
+pub fn CtrlRoutine<S: Sys>(s: &S, event: u64) -> Answer { crate::console::CtrlRoutine(s, event) }
+
+/// FillConsoleOutputCharacter: so many of a character from a place, as the terminal writes them: it goes there,
+/// writes them, which go on to the next lines, and comes back to where its cursor was. What would go past the
+/// screen's end isn't written.
+fn fill_output<S: Sys>(s: &S, h: u64, unit: u64, count: u64, place: u64, got: u64) -> Answer {
+    let Some(fd) = crate::k_files::console_out(s, h) else { return fail(s, ERROR_INVALID_HANDLE); };
+    let (columns, rows) = s.window(fd);
+    let (x, y) = (place & 0x7FFF, (place >> 16) & 0x7FFF);
+    if x >= columns || y >= rows { s.want32(got, 0)?; return Ok(1); }
+    let count = least(count & 0xFFFFFFFF, columns * rows - (y * columns + x));
+    let mut b = Buffer::new(s);
+    // Save the cursor, go to the place, and keep the last column from scrolling the screen.
+    b.byte(27);
+    b.text(b"7");
+    b.byte(27);
+    b.text(b"[");
+    b.number(y + 1, false);
+    b.text(b";");
+    b.number(x + 1, false);
+    b.text(b"H");
+    let one = scratch(s, 2);
+    poke16(one, unit);
+    let (at, size, _) = text::narrow(s, text::UTF8, Wide { at: one, count: 1 }, 63);
+    let mut i = 0u64;
+    while i < count {
+        if i == count - 1 && (y * columns + x + i + 1) == columns * rows {
+            // The last cell of the screen: written without moving past it.
+            b.byte(27);
+            b.text(b"[?7l");
+            b.bytes(at, size);
+            b.byte(27);
+            b.text(b"[?7h");
+        } else {
+            b.bytes(at, size);
+        }
+        i += 1;
+    }
+    b.byte(27);
+    b.text(b"8");
+    let _ = s.write(fd, b.at, b.size, None);
+    s.want32(got, count)?;
+    Ok(1)
+}
+pub fn FillConsoleOutputCharacterW<S: Sys>(s: &S, h: u64, unit: u64, count: u64, place: u64, got: u64) -> Answer { fill_output(s, h, unit & 0xFFFF, count, place, got) }
+pub fn FillConsoleOutputCharacterA<S: Sys>(s: &S, h: u64, byte: u64, count: u64, place: u64, got: u64) -> Answer {
+    let b = scratch(s, 1);
+    poke8(b, byte & 0xFF);
+    let (w, _) = text::widen(s, s.p(OUTPUT_PAGE), b, 1);
+    fill_output(s, h, w.get(0), count, place, got)
+}
+/// FillConsoleOutputAttribute. Partial: a terminal can't color what it has already written without writing it
+/// again, and Mast doesn't keep the screen's characters, so the colors stay; the count is what was asked.
+pub fn FillConsoleOutputAttribute<S: Sys>(s: &S, h: u64, _attribute: u64, count: u64, place: u64, got: u64) -> Answer {
+    let Some(fd) = crate::k_files::console_out(s, h) else { return fail(s, ERROR_INVALID_HANDLE); };
+    let (columns, rows) = s.window(fd);
+    let (x, y) = (place & 0x7FFF, (place >> 16) & 0x7FFF);
+    let n = if x >= columns || y >= rows { 0 } else { least(count & 0xFFFFFFFF, columns * rows - (y * columns + x)) };
+    s.want32(got, n)?;
+    Ok(1)
+}
+
+// Processor groups: Mast has one, group 0, with every processor.
+
+fn all_processors<S: Sys>(s: &S) -> u64 { let n = s.processors(); if n >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << n) - 1 } }
+pub fn GetProcessGroupAffinity<S: Sys>(s: &S, h: u64, count: u64, to: u64) -> Answer {
+    if let Err(e) = object::get(s, h, object::PROCESS_OBJECT) { return refuse(s, e); }
+    let room = s.r16(count)?;
+    s.w16(count, 1)?;
+    if room < 1 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.w16(to, 0)?;
+    Ok(1)
+}
+pub fn GetThreadGroupAffinity<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); }
+    s.clear(to, 16)?;
+    s.w64(to, all_processors(s))?;
+    Ok(1)
+}
+/// SetThreadGroupAffinity. The host places threads itself, so a mask is checked and kept as the answer to
+/// GetThreadGroupAffinity's question would be, which is all of them.
+pub fn SetThreadGroupAffinity<S: Sys>(s: &S, h: u64, from: u64, previous: u64) -> Answer {
+    if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); }
+    let (mask, group) = (s.r64(from)?, s.r16(from + 8)?);
+    if group != 0 || mask == 0 || mask & !all_processors(s) != 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    if previous != 0 { s.clear(previous, 16)?; s.w64(previous, all_processors(s))?; }
+    Ok(1)
+}

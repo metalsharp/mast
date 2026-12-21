@@ -1,0 +1,1360 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Security identifiers, access control lists and security descriptors, as advapi32 makes, reads and writes them,
+//! and the token of Mast's one user. The container has one user, `User`, a standard user whose token holds the
+//! groups Windows gives such a user and is not elevated. Mast doesn't check access by descriptors: the host's
+//! own permissions decide; an object's descriptor is one that grants its user, SYSTEM and Administrators all
+//! access, as Windows' default one does, and a descriptor that is set is taken and not kept.
+
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::text;
+
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
+const ERROR_INVALID_SID: u64 = 1337;
+const ERROR_INVALID_ACL: u64 = 1336;
+const ERROR_INVALID_SECURITY_DESCR: u64 = 1338;
+const ERROR_NONE_MAPPED: u64 = 1332;
+const ERROR_NO_TOKEN: u64 = 1008;
+const ERROR_INVALID_HANDLE: u64 = 6;
+const ERROR_ALLOTTED_SPACE_EXCEEDED: u64 = 1344;
+const ERROR_NO_SUCH_LOGON_SESSION: u64 = 1312;
+const ERROR_INVALID_OWNER: u64 = 1307;
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
+
+/// The user's domain, the machine's: S-1-5-21-1000-1000-1000, and the user's relative id, as the registry's
+/// HKEY_CURRENT_USER names them.
+const USER_RID: u64 = 1001;
+const COMPUTER: &[u8] = b"DESKTOP";
+
+// SIDs, in the runtime's memory: revision 1, how many subauthorities, the authority in 6 bytes big-endian, and
+// the subauthorities.
+
+fn sid_length(at: u64) -> u64 { 8 + 4 * peek8(at + 1) }
+/// A SID of an authority and its subauthorities, in scratch space.
+fn make_sid<S: Sys>(s: &S, authority: u64, subs: &[u64]) -> u64 {
+    let at = scratch(s, 8 + 4 * subs.len() as u64);
+    poke8(at, 1);
+    poke8(at + 1, subs.len() as u64);
+    let mut k = 0u64;
+    while k < 6 { poke8(at + 2 + k, (authority >> (8 * (5 - k))) & 0xFF); k += 1; }
+    let mut i = 0usize;
+    while i < subs.len() { poke32(at + 8 + 4 * i as u64, subs[i]); i += 1; }
+    at
+}
+fn authority_of(at: u64) -> u64 { let mut v = 0u64; let mut k = 0u64; while k < 6 { v = (v << 8) | peek8(at + 2 + k); k += 1; } v }
+fn sub(at: u64, i: u64) -> u64 { peek32(at + 8 + 4 * i) }
+fn same_sid(a: u64, b: u64) -> bool { sid_length(a) == sid_length(b) && crate::own::same(a, b, sid_length(a)) }
+pub fn user_sid<S: Sys>(s: &S) -> u64 { make_sid(s, 5, &[21, 1000, 1000, 1000, USER_RID]) }
+fn domain_sid<S: Sys>(s: &S) -> u64 { make_sid(s, 5, &[21, 1000, 1000, 1000]) }
+fn system_sid<S: Sys>(s: &S) -> u64 { make_sid(s, 5, &[18]) }
+fn administrators_sid<S: Sys>(s: &S) -> u64 { make_sid(s, 5, &[32, 544]) }
+
+/// The well-known SIDs: their WELL_KNOWN_SID_TYPE, authority and up to two subauthorities, and how many.
+const WELL_KNOWN: [(u64, u64, u64, u64, u64); 52] = [
+    (0, 0, 1, 0, 0), (1, 1, 1, 0, 0), (2, 2, 1, 0, 0), (3, 3, 1, 0, 0), (4, 3, 1, 1, 0), (5, 3, 1, 2, 0), (6, 3, 1, 3, 0),
+    (7, 5, 0, 0, 0), (8, 5, 1, 1, 0), (9, 5, 1, 2, 0), (10, 5, 1, 3, 0), (11, 5, 1, 4, 0), (12, 5, 1, 6, 0), (13, 5, 1, 7, 0),
+    (14, 5, 1, 8, 0), (15, 5, 1, 9, 0), (16, 5, 1, 10, 0), (17, 5, 1, 11, 0), (18, 5, 1, 12, 0), (19, 5, 1, 13, 0), (20, 5, 1, 14, 0),
+    (22, 5, 1, 18, 0), (23, 5, 1, 19, 0), (24, 5, 1, 20, 0), (25, 5, 1, 32, 0), (26, 5, 2, 32, 544), (27, 5, 2, 32, 545),
+    (28, 5, 2, 32, 546), (29, 5, 2, 32, 547), (30, 5, 2, 32, 548), (31, 5, 2, 32, 549), (32, 5, 2, 32, 550), (33, 5, 2, 32, 551),
+    (34, 5, 2, 32, 552), (36, 5, 2, 32, 555), (37, 5, 2, 32, 556), (54, 5, 1, 15, 0), (55, 5, 1, 1000, 0), (57, 5, 2, 32, 558),
+    (58, 5, 2, 32, 559), (62, 5, 2, 32, 568), (63, 5, 1, 17, 0), (64, 5, 2, 32, 569), (65, 16, 1, 0, 0), (66, 16, 1, 4096, 0),
+    (67, 16, 1, 8192, 0), (68, 16, 1, 12288, 0), (69, 16, 1, 16384, 0), (70, 5, 1, 33, 0), (71, 3, 1, 4, 0), (79, 16, 1, 8448, 0),
+    (84, 15, 2, 2, 1),
+];
+
+/// A well-known SID by its type, in scratch space; the relative ones of a domain take it from `domain`, a SID in
+/// the runtime's memory, or the machine's.
+fn well_known<S: Sys>(s: &S, kind: u64, domain: u64) -> Option<u64> {
+    let mut i = 0usize;
+    while i < WELL_KNOWN.len() {
+        let (k, authority, count, a, b) = WELL_KNOWN[i];
+        if k == kind {
+            return Some(if count == 0 { make_sid(s, authority, &[]) } else if count == 1 { make_sid(s, authority, &[a]) } else { make_sid(s, authority, &[a, b]) });
+        }
+        i += 1;
+    }
+    // The local logon (S-1-2-0... is WinLocalSid; these are S-1-2-0 and S-1-2-1), the console's logon, the local
+    // account, and the account's own of a domain.
+    match kind {
+        80 => return Some(make_sid(s, 2, &[0])),
+        81 => return Some(make_sid(s, 2, &[1])),
+        85 => return Some(make_sid(s, 15, &[3, 1])),
+        105 => return Some(make_sid(s, 5, &[113])),
+        106 => return Some(make_sid(s, 5, &[114])),
+        _ => {}
+    }
+    // WinAccountAdministratorSid 38 and WinAccountGuestSid 39, and the domain's groups: 500, 501, and so on.
+    let rid = match kind { 38 => 500, 39 => 501, 40 => 502, 41 => 512, 42 => 513, 43 => 514, 44 => 515, 45 => 516, 46 => 517, 47 => 518, _ => return None };
+    let d = if domain != 0 { domain } else { domain_sid(s) };
+    if peek8(d + 1) != 4 || sub(d, 0) != 21 { return None; }
+    Some(make_sid(s, 5, &[sub(d, 0), sub(d, 1), sub(d, 2), sub(d, 3), rid]))
+}
+
+/// A SID from the guest, checked, copied to scratch space.
+fn sid_in<S: Sys>(s: &S, at: u64) -> Result<Option<u64>, Fault> {
+    if at == 0 { return Ok(None); }
+    let head = s.span(at, 8, READ)?;
+    if peek8(head) != 1 || peek8(head + 1) > 15 { return Ok(None); }
+    let n = sid_length(head);
+    let p = s.span(at, n, READ)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    Ok(Some(c))
+}
+
+/// A SID as text: S-1-authority-sub-sub.
+fn sid_text<S: Sys>(s: &S, at: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"S-1-");
+    let a = authority_of(at);
+    if a >> 32 != 0 { b.ascii(b"0x"); b.hex(a, 12, true); } else { b.number(a, true); }
+    let mut i = 0u64;
+    while i < peek8(at + 1) { b.unit(45); b.number(sub(at, i), true); i += 1; }
+    b.done()
+}
+/// A SID from text: S-1- and numbers, or an abbreviation of SDDL. Where it is in scratch space, and how many
+/// units it took.
+fn sid_from_text<S: Sys>(s: &S, w: Wide) -> Option<(u64, u64)> {
+    if w.count >= 2 && text::upper(w.get(0)) == 83 && w.get(1) == 45 {
+        let mut i = 2u64;
+        let (revision, n) = text::number(w.from(i), 10);
+        if n == 0 || revision != 1 { return None; }
+        i += n;
+        if w.get(i) != 45 { return None; }
+        i += 1;
+        let (authority, n) = if w.get(i) == 48 && (w.get(i + 1) == 120 || w.get(i + 1) == 88) { let (v, n) = text::number(w.from(i + 2), 16); (v, n + 2) } else { text::number(w.from(i), 10) };
+        if n == 0 { return None; }
+        i += n;
+        let subs = scratch(s, 8 * 15);
+        let mut count = 0u64;
+        while i < w.count && w.get(i) == 45 && count < 15 {
+            let (v, n) = text::number(w.from(i + 1), 10);
+            if n == 0 || v > 0xFFFFFFFF { return None; }
+            poke(subs + 8 * count, v);
+            count += 1;
+            i += 1 + n;
+        }
+        let at = scratch(s, 8 + 4 * count);
+        poke8(at, 1);
+        poke8(at + 1, count);
+        let mut k = 0u64;
+        while k < 6 { poke8(at + 2 + k, (authority >> (8 * (5 - k))) & 0xFF); k += 1; }
+        k = 0;
+        while k < count { poke32(at + 8 + 4 * k, peek(subs + 8 * k)); k += 1; }
+        return Some((at, i));
+    }
+    if w.count < 2 { return None; }
+    let (a, b) = (text::upper(w.get(0)), text::upper(w.get(1)));
+    let mut i = 0usize;
+    while i < ABBREVIATIONS.len() {
+        let (x, y, kind) = ABBREVIATIONS[i];
+        if a == x as u64 && b == y as u64 {
+            let at = match kind { 1000 => user_sid(s), 1001 => make_sid(s, 5, &[21, 1000, 1000, 1000, 500]), 1002 => make_sid(s, 5, &[21, 1000, 1000, 1000, 501]), _ => well_known(s, kind, 0)? };
+            return Some((at, 2));
+        }
+        i += 1;
+    }
+    None
+}
+/// SDDL's abbreviations of SIDs: two letters and the well-known type, or 1000 for the user, 1001 for the local
+/// Administrator and 1002 for the local Guest.
+const ABBREVIATIONS: [(u8, u8, u64); 33] = [
+    (b'W', b'D', 1), (b'C', b'O', 3), (b'C', b'G', 4), (b'O', b'W', 71), (b'N', b'U', 9), (b'I', b'U', 11), (b'S', b'U', 12),
+    (b'A', b'N', 13), (b'E', b'D', 15), (b'P', b'S', 16), (b'A', b'U', 17), (b'R', b'C', 18), (b'S', b'Y', 22), (b'L', b'S', 23),
+    (b'N', b'S', 24), (b'B', b'A', 26), (b'B', b'U', 27), (b'B', b'G', 28), (b'P', b'U', 29), (b'A', b'O', 30), (b'S', b'O', 31),
+    (b'P', b'O', 32), (b'B', b'O', 33), (b'R', b'E', 34), (b'R', b'U', 36), (b'N', b'O', 37), (b'L', b'W', 66), (b'M', b'E', 67),
+    (b'H', b'I', 68), (b'S', b'I', 69), (b'W', b'R', 70), (b'A', b'C', 84), (b'L', b'A', 1001),
+];
+/// The abbreviation of a SID, or None.
+fn abbreviation_of<S: Sys>(s: &S, at: u64) -> Option<(u64, u64)> {
+    let mut i = 0usize;
+    while i < ABBREVIATIONS.len() {
+        let (x, y, kind) = ABBREVIATIONS[i];
+        let known = match kind { 1000 => Some(user_sid(s)), 1001 => Some(make_sid(s, 5, &[21, 1000, 1000, 1000, 500])), 1002 => None, _ => well_known(s, kind, 0) };
+        if let Some(k) = known { if same_sid(k, at) { return Some((x as u64, y as u64)); } }
+        i += 1;
+    }
+    None
+}
+
+/// Writes a SID from the runtime's memory to the guest, with room for so many bytes.
+fn give_sid<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer {
+    let n = sid_length(at);
+    if room < n { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, at, n)?;
+    Ok(1)
+}
+/// A SID in memory of LocalAlloc's, as functions that return one there give it.
+fn local_sid<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> {
+    let n = sid_length(at);
+    let p = crate::process::guest_keep(s, n);
+    if p != 0 { s.give(p, at, n)?; }
+    Ok(p)
+}
+
+// The functions on SIDs.
+
+pub fn AllocateAndInitializeSid<S: Sys>(s: &S, authority: u64, count: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, out: u64) -> Answer {
+    let count = count & 0xFF;
+    if count > 8 || authority == 0 || out == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let p = s.span(authority, 6, READ)?;
+    let all = [a0, a1, a2, a3, a4, a5, a6, a7];
+    let at = scratch(s, 8 + 4 * count);
+    poke8(at, 1);
+    poke8(at + 1, count);
+    copy(at + 2, p, 6);
+    let mut i = 0u64;
+    while i < count { poke32(at + 8 + 4 * i, all[i as usize] & 0xFFFFFFFF); i += 1; }
+    let place = local_sid(s, at)?;
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(out, place)?;
+    Ok(1)
+}
+pub fn FreeSid<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { crate::heap::free(s, s.p(HEAP), at); } Ok(0) }
+pub fn InitializeSid<S: Sys>(s: &S, at: u64, authority: u64, count: u64) -> Answer {
+    let count = count & 0xFF;
+    if count > 15 { return Ok(0); }
+    let p = s.span(at, 8, WRITE)?;
+    poke8(p, 1);
+    poke8(p + 1, count);
+    copy(p + 2, s.span(authority, 6, READ)?, 6);
+    Ok(1)
+}
+pub fn GetSidLengthRequired<S: Sys>(_s: &S, count: u64) -> Answer { Ok(8 + 4 * (count & 0xFF)) }
+pub fn GetLengthSid<S: Sys>(s: &S, at: u64) -> Answer { let p = s.span(at, 8, READ)?; Ok(sid_length(p)) }
+pub fn IsValidSid<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    match s.span(at, 8, READ) { Ok(p) => Ok(if peek8(p) == 1 && peek8(p + 1) <= 15 && s.span(at, sid_length(p), READ).is_ok() { 1 } else { 0 }), Err(_) => Ok(0) }
+}
+pub fn EqualSid<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    let (Some(x), Some(y)) = (sid_in(s, a)?, sid_in(s, b)?) else { return fail(s, ERROR_INVALID_SID); };
+    set_last_error(s, 0);
+    Ok(if same_sid(x, y) { 1 } else { 0 })
+}
+pub fn EqualPrefixSid<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    let (Some(x), Some(y)) = (sid_in(s, a)?, sid_in(s, b)?) else { return fail(s, ERROR_INVALID_SID); };
+    if peek8(x + 1) != peek8(y + 1) || peek8(x + 1) == 0 { return Ok(0); }
+    Ok(if crate::own::same(x, y, sid_length(x) - 4) { 1 } else { 0 })
+}
+pub fn CopySid<S: Sys>(s: &S, room: u64, to: u64, from: u64) -> Answer {
+    let Some(x) = sid_in(s, from)? else { return fail(s, ERROR_INVALID_SID); };
+    give_sid(s, x, to, room & 0xFFFFFFFF)
+}
+pub fn GetSidIdentifierAuthority<S: Sys>(_s: &S, at: u64) -> Answer { Ok(at + 2) }
+pub fn GetSidSubAuthorityCount<S: Sys>(_s: &S, at: u64) -> Answer { Ok(at + 1) }
+pub fn GetSidSubAuthority<S: Sys>(_s: &S, at: u64, i: u64) -> Answer { Ok(at + 8 + 4 * (i & 0xFFFFFFFF)) }
+
+pub fn CreateWellKnownSid<S: Sys>(s: &S, kind: u64, domain: u64, to: u64, size_at: u64) -> Answer {
+    let d = match sid_in(s, domain)? { Some(d) => d, None => if domain != 0 { return fail(s, ERROR_INVALID_SID); } else { 0 } };
+    let Some(at) = well_known(s, kind & 0xFFFFFFFF, d) else { return fail(s, ERROR_INVALID_PARAMETER); };
+    let n = sid_length(at);
+    let room = s.r32(size_at)?;
+    s.w32(size_at, n)?;
+    if to == 0 || room < n { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, at, n)?;
+    Ok(1)
+}
+pub fn IsWellKnownSid<S: Sys>(s: &S, at: u64, kind: u64) -> Answer {
+    let Some(x) = sid_in(s, at)? else { return Ok(0); };
+    let Some(k) = well_known(s, kind & 0xFFFFFFFF, 0) else { return Ok(0); };
+    Ok(if same_sid(x, k) { 1 } else { 0 })
+}
+pub fn GetWindowsAccountDomainSid<S: Sys>(s: &S, at: u64, to: u64, size_at: u64) -> Answer {
+    let Some(x) = sid_in(s, at)? else { return fail(s, ERROR_INVALID_SID); };
+    if peek8(x + 1) < 4 || sub(x, 0) != 21 || authority_of(x) != 5 { return fail(s, 1257); }
+    let d = make_sid(s, 5, &[sub(x, 0), sub(x, 1), sub(x, 2), sub(x, 3)]);
+    let room = s.r32(size_at)?;
+    s.w32(size_at, 24)?;
+    if room < 24 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, d, 24)?;
+    Ok(1)
+}
+
+fn sid_to_string<S: Sys>(s: &S, at: u64, out: u64, narrow: bool) -> Answer {
+    let Some(x) = sid_in(s, at)? else { return fail(s, ERROR_INVALID_SID); };
+    if out == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let w = sid_text(s, x);
+    let place = local_text(s, w, narrow)?;
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(out, place)?;
+    Ok(1)
+}
+/// Text in memory of LocalAlloc's, with its zero.
+fn local_text<S: Sys>(s: &S, w: Wide, narrow: bool) -> Result<u64, Fault> {
+    if narrow {
+        let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+        let p = crate::process::guest_keep(s, n + 1);
+        if p == 0 { return Ok(0); }
+        s.give(p, at, n)?;
+        s.w8(p + n, 0)?;
+        return Ok(p);
+    }
+    let p = crate::process::guest_keep(s, 2 * w.count + 2);
+    if p == 0 { return Ok(0); }
+    s.give_wide(p, w)?;
+    s.w16(p + 2 * w.count, 0)?;
+    Ok(p)
+}
+pub fn ConvertSidToStringSidW<S: Sys>(s: &S, at: u64, out: u64) -> Answer { sid_to_string(s, at, out, false) }
+pub fn ConvertSidToStringSidA<S: Sys>(s: &S, at: u64, out: u64) -> Answer { sid_to_string(s, at, out, true) }
+fn string_to_sid<S: Sys>(s: &S, w: Wide, out: u64) -> Answer {
+    if out == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let Some((at, n)) = sid_from_text(s, w) else { return fail(s, ERROR_INVALID_SID); };
+    if n != w.count { return fail(s, ERROR_INVALID_SID); }
+    let place = local_sid(s, at)?;
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(out, place)?;
+    Ok(1)
+}
+pub fn ConvertStringSidToSidW<S: Sys>(s: &S, at: u64, out: u64) -> Answer { if at == 0 { return fail(s, ERROR_INVALID_PARAMETER); } let w = s.wide(at)?; string_to_sid(s, w, out) }
+pub fn ConvertStringSidToSidA<S: Sys>(s: &S, at: u64, out: u64) -> Answer { if at == 0 { return fail(s, ERROR_INVALID_PARAMETER); } let w = narrow_in(s, at)?; string_to_sid(s, w, out) }
+
+// Names of accounts.
+
+/// The name, domain and SID_NAME_USE of a SID, or None.
+/// The name, domain and SID_NAME_USE of a well-known SID's kind.
+fn named(kind: u64) -> Option<(&'static [u8], &'static [u8], u64)> {
+    Some(match kind {
+        0 => (b"NULL SID", b"", 5), 1 => (b"Everyone", b"", 5), 2 => (b"LOCAL", b"", 5), 3 => (b"CREATOR OWNER", b"", 5),
+        4 => (b"CREATOR GROUP", b"", 5), 9 => (b"NETWORK", b"NT AUTHORITY", 5), 11 => (b"INTERACTIVE", b"NT AUTHORITY", 5),
+        12 => (b"SERVICE", b"NT AUTHORITY", 5), 13 => (b"ANONYMOUS LOGON", b"NT AUTHORITY", 5), 16 => (b"SELF", b"NT AUTHORITY", 5),
+        17 => (b"Authenticated Users", b"NT AUTHORITY", 5), 22 => (b"SYSTEM", b"NT AUTHORITY", 5),
+        23 => (b"LOCAL SERVICE", b"NT AUTHORITY", 5), 24 => (b"NETWORK SERVICE", b"NT AUTHORITY", 5), 25 => (b"BUILTIN", b"BUILTIN", 3),
+        26 => (b"Administrators", b"BUILTIN", 4), 27 => (b"Users", b"BUILTIN", 4), 28 => (b"Guests", b"BUILTIN", 4),
+        54 => (b"This Organization", b"NT AUTHORITY", 5), 67 => (b"Medium Mandatory Level", b"Mandatory Label", 10),
+        68 => (b"High Mandatory Level", b"Mandatory Label", 10), 81 => (b"CONSOLE LOGON", b"", 5),
+        _ => return None,
+    })
+}
+fn account_of<S: Sys>(s: &S, at: u64) -> Option<(&'static [u8], &'static [u8], u64)> {
+    if same_sid(at, user_sid(s)) { return Some((b"User", COMPUTER, 1)); }
+    if same_sid(at, domain_sid(s)) { return Some((COMPUTER, COMPUTER, 3)); }
+    let kinds = [0u64, 1, 2, 3, 4, 9, 11, 12, 13, 16, 17, 22, 23, 24, 25, 26, 27, 28, 54, 67, 68, 81];
+    let mut i = 0usize;
+    while i < kinds.len() {
+        if let Some(k) = well_known(s, kinds[i], 0) { if same_sid(k, at) { return named(kinds[i]); } }
+        i += 1;
+    }
+    None
+}
+fn lookup_sid<S: Sys>(s: &S, at: u64, name: u64, name_size: u64, domain: u64, domain_size: u64, usage: u64, narrow: bool) -> Answer {
+    let Some(x) = sid_in(s, at)? else { return fail(s, ERROR_INVALID_SID); };
+    let Some((n, d, u)) = account_of(s, x) else { return fail(s, ERROR_NONE_MAPPED); };
+    let (nw, dw) = (ascii(s, n), ascii(s, d));
+    let (room_n, room_d) = (s.r32(name_size)?, s.r32(domain_size)?);
+    if room_n <= nw.count || room_d <= dw.count || (name == 0 && nw.count != 0) {
+        s.w32(name_size, nw.count + 1)?;
+        s.w32(domain_size, dw.count + 1)?;
+        return fail(s, ERROR_INSUFFICIENT_BUFFER);
+    }
+    put_text(s, name, nw, narrow)?;
+    if domain != 0 { put_text(s, domain, dw, narrow)?; }
+    s.w32(name_size, nw.count)?;
+    s.w32(domain_size, dw.count)?;
+    s.want32(usage, u)?;
+    Ok(1)
+}
+fn put_text<S: Sys>(s: &S, to: u64, w: Wide, narrow: bool) -> Result<(), Fault> {
+    if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); s.give(to, at, n)?; s.w8(to + n, 0) } else { s.give_wide(to, w)?; s.w16(to + 2 * w.count, 0) }
+}
+pub fn LookupAccountSidW<S: Sys>(s: &S, _system: u64, at: u64, name: u64, name_size: u64, domain: u64, domain_size: u64, usage: u64) -> Answer { lookup_sid(s, at, name, name_size, domain, domain_size, usage, false) }
+pub fn LookupAccountSidA<S: Sys>(s: &S, _system: u64, at: u64, name: u64, name_size: u64, domain: u64, domain_size: u64, usage: u64) -> Answer { lookup_sid(s, at, name, name_size, domain, domain_size, usage, true) }
+/// The SID of an account by its name, alone or as DOMAIN\name, without minding case.
+fn sid_of_name<S: Sys>(s: &S, w: Wide) -> Option<(u64, &'static [u8], u64)> {
+    let slash = w.find(92);
+    let alone = if slash < w.count { w.from(slash + 1) } else { w };
+    if equal_text(alone, b"User") { return Some((user_sid(s), COMPUTER, 1)); }
+    if equal_text(alone, COMPUTER) { return Some((domain_sid(s), COMPUTER, 3)); }
+    let kinds = [0u64, 1, 2, 3, 4, 9, 11, 12, 13, 16, 17, 22, 23, 24, 25, 26, 27, 28, 54, 67, 68, 81];
+    let mut i = 0usize;
+    while i < kinds.len() {
+        let k = well_known(s, kinds[i], 0)?;
+        if let Some((n, d, u)) = account_of(s, k) { if equal_text(alone, n) { return Some((k, d, u)); } }
+        i += 1;
+    }
+    None
+}
+fn equal_text(w: Wide, t: &[u8]) -> bool {
+    if w.count != t.len() as u64 { return false; }
+    let mut i = 0u64;
+    while i < w.count { if text::lower(w.get(i)) != text::lower(t[i as usize] as u64) { return false; } i += 1; }
+    true
+}
+fn lookup_name<S: Sys>(s: &S, w: Wide, sid: u64, sid_size: u64, domain: u64, domain_size: u64, usage: u64, narrow: bool) -> Answer {
+    let Some((at, d, u)) = sid_of_name(s, w) else { return fail(s, ERROR_NONE_MAPPED); };
+    let dw = ascii(s, d);
+    let n = sid_length(at);
+    let (room_s, room_d) = (s.r32(sid_size)?, s.r32(domain_size)?);
+    if room_s < n || room_d <= dw.count || sid == 0 {
+        s.w32(sid_size, n)?;
+        s.w32(domain_size, dw.count + 1)?;
+        return fail(s, ERROR_INSUFFICIENT_BUFFER);
+    }
+    s.give(sid, at, n)?;
+    s.w32(sid_size, n)?;
+    if domain != 0 { put_text(s, domain, dw, narrow)?; }
+    s.w32(domain_size, dw.count)?;
+    s.want32(usage, u)?;
+    Ok(1)
+}
+pub fn LookupAccountNameW<S: Sys>(s: &S, _system: u64, name: u64, sid: u64, sid_size: u64, domain: u64, domain_size: u64, usage: u64) -> Answer {
+    let w = s.wide(name)?;
+    lookup_name(s, w, sid, sid_size, domain, domain_size, usage, false)
+}
+pub fn LookupAccountNameA<S: Sys>(s: &S, _system: u64, name: u64, sid: u64, sid_size: u64, domain: u64, domain_size: u64, usage: u64) -> Answer {
+    let w = narrow_in(s, name)?;
+    lookup_name(s, w, sid, sid_size, domain, domain_size, usage, true)
+}
+
+// ACLs: revision, a zero, the size, how many ACEs and a zero; each ACE its type, flags and size, then its mask
+// and its SID for the kinds Mast makes.
+
+const ACL_REVISION: u64 = 2;
+pub fn InitializeAcl<S: Sys>(s: &S, at: u64, size: u64, revision: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    if size < 8 || size > 0xFFFF || (revision != 2 && revision != 4) { return fail(s, ERROR_INVALID_PARAMETER); }
+    let p = s.span(at, 8, WRITE)?;
+    poke8(p, revision);
+    poke8(p + 1, 0);
+    poke16(p + 2, size & !3);
+    poke16(p + 4, 0);
+    poke16(p + 6, 0);
+    Ok(1)
+}
+/// Where the ACEs of an ACL end, from its start, and whether it is well formed.
+fn aces_end<S: Sys>(s: &S, acl: u64) -> Result<Option<u64>, Fault> {
+    let head = s.span(acl, 8, READ)?;
+    let (size, count) = (peek16(head + 2), peek16(head + 4));
+    if size < 8 || (peek8(head) != 2 && peek8(head) != 4) { return Ok(None); }
+    let p = s.span(acl, size, READ)?;
+    let mut off = 8u64;
+    let mut i = 0u64;
+    while i < count {
+        if off + 4 > size { return Ok(None); }
+        let n = peek16(p + off + 2);
+        if n < 4 || off + n > size { return Ok(None); }
+        off += n;
+        i += 1;
+    }
+    Ok(Some(off))
+}
+pub fn IsValidAcl<S: Sys>(s: &S, acl: u64) -> Answer { if acl == 0 { return Ok(0); } Ok(if aces_end(s, acl)?.is_some() { 1 } else { 0 }) }
+/// Adds an ACE of a mask and a SID at the end of an ACL.
+fn add_ace<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, kind: u64, mask: u64, sid: u64) -> Answer {
+    let Some(x) = sid_in(s, sid)? else { return fail(s, ERROR_INVALID_SID); };
+    let Some(end) = aces_end(s, acl)? else { return fail(s, ERROR_INVALID_ACL); };
+    let p = s.span(acl, 8, WRITE)?;
+    let size = peek16(p + 2);
+    let n = 8 + sid_length(x);
+    if end + n > size { return fail(s, ERROR_ALLOTTED_SPACE_EXCEEDED); }
+    let whole = s.span(acl, size, WRITE)?;
+    let e = whole + end;
+    poke8(e, kind);
+    poke8(e + 1, flags & 0xFF);
+    poke16(e + 2, n);
+    poke32(e + 4, mask & 0xFFFFFFFF);
+    copy(e + 8, x, sid_length(x));
+    poke16(whole + 4, peek16(whole + 4) + 1);
+    if revision > peek8(whole) { poke8(whole, revision); }
+    Ok(1)
+}
+pub fn AddAccessAllowedAce<S: Sys>(s: &S, acl: u64, revision: u64, mask: u64, sid: u64) -> Answer { add_ace(s, acl, revision, 0, 0, mask, sid) }
+pub fn AddAccessAllowedAceEx<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, mask: u64, sid: u64) -> Answer { add_ace(s, acl, revision, flags, 0, mask, sid) }
+pub fn AddAccessDeniedAce<S: Sys>(s: &S, acl: u64, revision: u64, mask: u64, sid: u64) -> Answer { add_ace(s, acl, revision, 0, 1, mask, sid) }
+pub fn AddAccessDeniedAceEx<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, mask: u64, sid: u64) -> Answer { add_ace(s, acl, revision, flags, 1, mask, sid) }
+pub fn AddMandatoryAce<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, policy: u64, sid: u64) -> Answer { add_ace(s, acl, revision, flags, 0x11, policy, sid) }
+/// AddAce: ACEs made elsewhere, at a place in the list; MAXDWORD puts them at its end.
+pub fn AddAce<S: Sys>(s: &S, acl: u64, _revision: u64, start: u64, from: u64, length: u64) -> Answer {
+    let Some(end) = aces_end(s, acl)? else { return fail(s, ERROR_INVALID_ACL); };
+    let length = length & 0xFFFFFFFF;
+    let p = s.span(acl, 8, WRITE)?;
+    let (size, count) = (peek16(p + 2), peek16(p + 4));
+    if end + length > size { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let new = s.span(from, length, READ)?;
+    // How many ACEs come.
+    let mut added = 0u64;
+    let mut off = 0u64;
+    while off + 4 <= length { let n = peek16(new + off + 2); if n < 4 { return fail(s, ERROR_INVALID_PARAMETER); } off += n; added += 1; }
+    let whole = s.span(acl, size, WRITE)?;
+    // Where the place is.
+    let start = start & 0xFFFFFFFF;
+    let mut at = 8u64;
+    let mut i = 0u64;
+    while i < start && i < count { at += peek16(whole + at + 2); i += 1; }
+    let tail = scratch(s, end - at + 1);
+    copy(tail, whole + at, end - at);
+    copy(whole + at, new, length);
+    copy(whole + at + length, tail, end - at);
+    poke16(whole + 4, count + added);
+    Ok(1)
+}
+pub fn GetAce<S: Sys>(s: &S, acl: u64, index: u64, out: u64) -> Answer {
+    let Some(_) = aces_end(s, acl)? else { return fail(s, ERROR_INVALID_ACL); };
+    let p = s.span(acl, 8, READ)?;
+    let count = peek16(p + 4);
+    let index = index & 0xFFFFFFFF;
+    if index >= count { return fail(s, ERROR_INVALID_PARAMETER); }
+    let whole = s.span(acl, peek16(p + 2), READ)?;
+    let mut at = 8u64;
+    let mut i = 0u64;
+    while i < index { at += peek16(whole + at + 2); i += 1; }
+    s.w64(out, acl + at)?;
+    Ok(1)
+}
+pub fn DeleteAce<S: Sys>(s: &S, acl: u64, index: u64) -> Answer {
+    let Some(end) = aces_end(s, acl)? else { return fail(s, ERROR_INVALID_ACL); };
+    let p = s.span(acl, 8, READ)?;
+    let (size, count) = (peek16(p + 2), peek16(p + 4));
+    let index = index & 0xFFFFFFFF;
+    if index >= count { return fail(s, ERROR_INVALID_PARAMETER); }
+    let whole = s.span(acl, size, WRITE)?;
+    let mut at = 8u64;
+    let mut i = 0u64;
+    while i < index { at += peek16(whole + at + 2); i += 1; }
+    let n = peek16(whole + at + 2);
+    copy(whole + at, whole + at + n, end - at - n);
+    fill(whole + end - n, 0, n);
+    poke16(whole + 4, count - 1);
+    Ok(1)
+}
+/// GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2).
+pub fn GetAclInformation<S: Sys>(s: &S, acl: u64, to: u64, size: u64, class: u64) -> Answer {
+    let Some(end) = aces_end(s, acl)? else { return fail(s, ERROR_INVALID_ACL); };
+    let p = s.span(acl, 8, READ)?;
+    match class & 0xFFFFFFFF {
+        1 => { if size & 0xFFFFFFFF < 4 { return fail(s, ERROR_INSUFFICIENT_BUFFER); } s.w32(to, peek8(p))?; }
+        2 => {
+            if size & 0xFFFFFFFF < 12 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+            s.w32(to, peek16(p + 4))?;
+            s.w32(to + 4, end)?;
+            s.w32(to + 8, peek16(p + 2) - end)?;
+        }
+        _ => return fail(s, ERROR_INVALID_PARAMETER),
+    }
+    Ok(1)
+}
+
+/// An ACL in scratch space of ACEs that allow: each a mask, flags and a SID in the runtime's memory.
+fn build_acl<S: Sys>(s: &S, aces: &[(u64, u64, u64)]) -> u64 {
+    let mut size = 8u64;
+    let mut i = 0usize;
+    while i < aces.len() { size += 8 + sid_length(aces[i].2); i += 1; }
+    let at = scratch(s, size);
+    poke8(at, ACL_REVISION);
+    poke8(at + 1, 0);
+    poke16(at + 2, size);
+    poke16(at + 4, aces.len() as u64);
+    poke16(at + 6, 0);
+    let mut off = 8u64;
+    i = 0;
+    while i < aces.len() {
+        let (mask, flags, sid) = aces[i];
+        let n = 8 + sid_length(sid);
+        poke8(at + off, 0);
+        poke8(at + off + 1, flags);
+        poke16(at + off + 2, n);
+        poke32(at + off + 4, mask);
+        copy(at + off + 8, sid, sid_length(sid));
+        off += n;
+        i += 1;
+    }
+    at
+}
+/// The ACL that each object has: all access for the user, SYSTEM and Administrators.
+fn default_acl<S: Sys>(s: &S, inherit: u64) -> u64 {
+    let (u, y, a) = (user_sid(s), system_sid(s), administrators_sid(s));
+    build_acl(s, &[(0x1F01FF | 0x10000000, inherit, u), (0x1F01FF | 0x10000000, inherit, y), (0x1F01FF | 0x10000000, inherit, a)])
+}
+
+// Security descriptors. Self-relative: revision, a zero, the control, then the offsets of the owner, the group,
+// the SACL and the DACL. Absolute: the same first four bytes, then pointers to them.
+
+const SE_OWNER_DEFAULTED: u64 = 1;
+const SE_GROUP_DEFAULTED: u64 = 2;
+const SE_DACL_PRESENT: u64 = 4;
+const SE_DACL_DEFAULTED: u64 = 8;
+const SE_SACL_PRESENT: u64 = 0x10;
+const SE_SACL_DEFAULTED: u64 = 0x20;
+const SE_DACL_AUTO_INHERITED: u64 = 0x400;
+const SE_DACL_PROTECTED: u64 = 0x1000;
+const SE_SACL_PROTECTED: u64 = 0x2000;
+const SE_SELF_RELATIVE: u64 = 0x8000;
+
+/// The parts of a descriptor, each in the runtime's memory or 0: owner, group, SACL, DACL, and the control.
+struct Parts { owner: u64, group: u64, sacl: u64, dacl: u64, control: u64 }
+
+/// The parts of a descriptor in the guest's memory, copied.
+fn parts_of<S: Sys>(s: &S, sd: u64) -> Result<Option<Parts>, Fault> {
+    let head = s.span(sd, 4, READ)?;
+    if peek8(head) != 1 { return Ok(None); }
+    let control = peek16(head + 2);
+    let (o, g, sa, da) = if control & SE_SELF_RELATIVE != 0 {
+        let p = s.span(sd, 20, READ)?;
+        let f = [peek32(p + 4), peek32(p + 8), peek32(p + 12), peek32(p + 16)];
+        (if f[0] != 0 { sd + f[0] } else { 0 }, if f[1] != 0 { sd + f[1] } else { 0 }, if f[2] != 0 { sd + f[2] } else { 0 }, if f[3] != 0 { sd + f[3] } else { 0 })
+    } else {
+        let p = s.span(sd, 40, READ)?;
+        (peek(p + 8), peek(p + 16), peek(p + 24), peek(p + 32))
+    };
+    let owner = match sid_in(s, o)? { Some(x) => x, None => 0 };
+    let group = match sid_in(s, g)? { Some(x) => x, None => 0 };
+    let sacl = if control & SE_SACL_PRESENT != 0 && sa != 0 { acl_copy(s, sa)? } else { 0 };
+    let dacl = if control & SE_DACL_PRESENT != 0 && da != 0 { acl_copy(s, da)? } else { 0 };
+    Ok(Some(Parts { owner, group, sacl, dacl, control }))
+}
+fn acl_copy<S: Sys>(s: &S, acl: u64) -> Result<u64, Fault> {
+    let p = s.span(acl, 8, READ)?;
+    let n = peek16(p + 2);
+    let c = scratch(s, n);
+    copy(c, s.span(acl, n, READ)?, n);
+    Ok(c)
+}
+fn acl_size(at: u64) -> u64 { peek16(at + 2) }
+/// A self-relative descriptor of the parts, in scratch space, and its size.
+fn self_relative<S: Sys>(s: &S, p: &Parts) -> (u64, u64) {
+    let mut size = 20u64;
+    let (o, g, sa, da) = (if p.owner != 0 { sid_length(p.owner) } else { 0 }, if p.group != 0 { sid_length(p.group) } else { 0 },
+        if p.sacl != 0 { acl_size(p.sacl) } else { 0 }, if p.dacl != 0 { acl_size(p.dacl) } else { 0 });
+    size += o + g + sa + da;
+    let at = scratch(s, size);
+    fill(at, 0, size);
+    poke8(at, 1);
+    poke16(at + 2, (p.control & !SE_SELF_RELATIVE) | SE_SELF_RELATIVE);
+    let mut off = 20u64;
+    if sa != 0 { poke32(at + 12, off); copy(at + off, p.sacl, sa); off += sa; }
+    if da != 0 { poke32(at + 16, off); copy(at + off, p.dacl, da); off += da; }
+    if o != 0 { poke32(at + 4, off); copy(at + off, p.owner, o); off += o; }
+    if g != 0 { poke32(at + 8, off); copy(at + off, p.group, g); }
+    (at, size)
+}
+/// The descriptor of an object for the parts asked for: OWNER 1, GROUP 2, DACL 4, SACL 8, LABEL 0x10.
+fn object_parts<S: Sys>(s: &S, wanted: u64, folder: bool) -> Parts {
+    Parts {
+        owner: if wanted & 1 != 0 { user_sid(s) } else { 0 },
+        group: if wanted & 2 != 0 { user_sid(s) } else { 0 },
+        sacl: if wanted & 0x10 != 0 {
+            // A label of medium integrity that no one lower may write: SYSTEM_MANDATORY_LABEL_NO_WRITE_UP.
+            let medium = make_sid(s, 16, &[8192]);
+            let a = build_acl(s, &[(1, if folder { 3 } else { 0 }, medium)]);
+            poke8(a + 8, 0x11);
+            a
+        } else { 0 },
+        dacl: if wanted & 4 != 0 { default_acl(s, if folder { 3 } else { 0 }) } else { 0 },
+        control: (if wanted & 4 != 0 { SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED } else { 0 }) | if wanted & 0x18 != 0 { SE_SACL_PRESENT } else { 0 },
+    }
+}
+
+pub fn InitializeSecurityDescriptor<S: Sys>(s: &S, at: u64, revision: u64) -> Answer {
+    if revision & 0xFFFFFFFF != 1 { return fail(s, 1305); }
+    let p = s.span(at, 40, WRITE)?;
+    fill(p, 0, 40);
+    poke8(p, 1);
+    Ok(1)
+}
+pub fn IsValidSecurityDescriptor<S: Sys>(s: &S, sd: u64) -> Answer {
+    if sd == 0 { return Ok(0); }
+    match parts_of(s, sd) { Ok(Some(_)) => Ok(1), _ => fail(s, ERROR_INVALID_SECURITY_DESCR) }
+}
+pub fn GetSecurityDescriptorLength<S: Sys>(s: &S, sd: u64) -> Answer {
+    let Some(p) = parts_of(s, sd)? else { return Ok(0); };
+    let (_, n) = self_relative(s, &p);
+    let head = s.span(sd, 4, READ)?;
+    Ok(if peek16(head + 2) & SE_SELF_RELATIVE != 0 { n } else { n + 20 })
+}
+pub fn GetSecurityDescriptorControl<S: Sys>(s: &S, sd: u64, control: u64, revision: u64) -> Answer {
+    let p = s.span(sd, 4, READ)?;
+    s.w16(control, peek16(p + 2))?;
+    s.w32(revision, peek8(p))?;
+    Ok(1)
+}
+pub fn SetSecurityDescriptorControl<S: Sys>(s: &S, sd: u64, which: u64, set: u64) -> Answer {
+    let which = which & 0xFFFF;
+    // Only these can be set by it.
+    if which & !(0x100 | 0x200 | 0x400 | 0x800 | SE_DACL_PROTECTED | SE_SACL_PROTECTED | 0x4000) != 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let p = s.span(sd, 4, WRITE)?;
+    poke16(p + 2, (peek16(p + 2) & !which) | (set & which));
+    Ok(1)
+}
+/// Sets a pointer of an absolute descriptor: the owner at 8, the group at 16, the SACL at 24 and the DACL at 32.
+fn set_part<S: Sys>(s: &S, sd: u64, offset: u64, value: u64, present: u64, defaulted: u64, is_present: bool, is_defaulted: bool) -> Answer {
+    let p = s.span(sd, 40, WRITE)?;
+    if peek16(p + 2) & SE_SELF_RELATIVE != 0 { return fail(s, ERROR_INVALID_SECURITY_DESCR); }
+    poke(p + offset, if is_present || present == 0 { value } else { 0 });
+    let mut c = peek16(p + 2) & !(present | defaulted);
+    if present != 0 && is_present { c |= present; }
+    if is_defaulted { c |= defaulted; }
+    poke16(p + 2, c);
+    Ok(1)
+}
+pub fn SetSecurityDescriptorOwner<S: Sys>(s: &S, sd: u64, sid: u64, defaulted: u64) -> Answer { set_part(s, sd, 8, sid, 0, SE_OWNER_DEFAULTED, true, defaulted & 0xFF != 0) }
+pub fn SetSecurityDescriptorGroup<S: Sys>(s: &S, sd: u64, sid: u64, defaulted: u64) -> Answer { set_part(s, sd, 16, sid, 0, SE_GROUP_DEFAULTED, true, defaulted & 0xFF != 0) }
+pub fn SetSecurityDescriptorDacl<S: Sys>(s: &S, sd: u64, present: u64, acl: u64, defaulted: u64) -> Answer { set_part(s, sd, 32, acl, SE_DACL_PRESENT, SE_DACL_DEFAULTED, present & 0xFF != 0, defaulted & 0xFF != 0) }
+pub fn SetSecurityDescriptorSacl<S: Sys>(s: &S, sd: u64, present: u64, acl: u64, defaulted: u64) -> Answer { set_part(s, sd, 24, acl, SE_SACL_PRESENT, SE_SACL_DEFAULTED, present & 0xFF != 0, defaulted & 0xFF != 0) }
+/// Reads a part: its address in the guest, and whether the control says it is there and defaulted.
+fn get_part<S: Sys>(s: &S, sd: u64, index: u64) -> Result<(u64, u64), Fault> {
+    let head = s.span(sd, 4, READ)?;
+    let control = peek16(head + 2);
+    let at = if control & SE_SELF_RELATIVE != 0 { let p = s.span(sd, 20, READ)?; let off = peek32(p + 4 + 4 * index); if off != 0 { sd + off } else { 0 } }
+        else { let p = s.span(sd, 40, READ)?; peek(p + 8 + 8 * index) };
+    Ok((at, control))
+}
+pub fn GetSecurityDescriptorOwner<S: Sys>(s: &S, sd: u64, out: u64, defaulted: u64) -> Answer {
+    let (at, c) = get_part(s, sd, 0)?;
+    s.w64(out, at)?;
+    s.w32(defaulted, if c & SE_OWNER_DEFAULTED != 0 { 1 } else { 0 })?;
+    Ok(1)
+}
+pub fn GetSecurityDescriptorGroup<S: Sys>(s: &S, sd: u64, out: u64, defaulted: u64) -> Answer {
+    let (at, c) = get_part(s, sd, 1)?;
+    s.w64(out, at)?;
+    s.w32(defaulted, if c & SE_GROUP_DEFAULTED != 0 { 1 } else { 0 })?;
+    Ok(1)
+}
+pub fn GetSecurityDescriptorDacl<S: Sys>(s: &S, sd: u64, present: u64, out: u64, defaulted: u64) -> Answer {
+    let (at, c) = get_part(s, sd, 3)?;
+    s.w32(present, if c & SE_DACL_PRESENT != 0 { 1 } else { 0 })?;
+    if c & SE_DACL_PRESENT != 0 { s.w64(out, at)?; s.w32(defaulted, if c & SE_DACL_DEFAULTED != 0 { 1 } else { 0 })?; }
+    Ok(1)
+}
+pub fn GetSecurityDescriptorSacl<S: Sys>(s: &S, sd: u64, present: u64, out: u64, defaulted: u64) -> Answer {
+    let (at, c) = get_part(s, sd, 2)?;
+    s.w32(present, if c & SE_SACL_PRESENT != 0 { 1 } else { 0 })?;
+    if c & SE_SACL_PRESENT != 0 { s.w64(out, at)?; s.w32(defaulted, if c & SE_SACL_DEFAULTED != 0 { 1 } else { 0 })?; }
+    Ok(1)
+}
+pub fn MakeSelfRelativeSD<S: Sys>(s: &S, sd: u64, to: u64, size_at: u64) -> Answer {
+    let Some(p) = parts_of(s, sd)? else { return fail(s, ERROR_INVALID_SECURITY_DESCR); };
+    let (at, n) = self_relative(s, &p);
+    let room = s.r32(size_at)?;
+    if room < n || to == 0 { s.w32(size_at, n)?; return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, at, n)?;
+    Ok(1)
+}
+
+/// A descriptor of the parts in memory of LocalAlloc's, self-relative, and its size.
+fn local_descriptor<S: Sys>(s: &S, p: &Parts) -> Result<(u64, u64), Fault> {
+    let (at, n) = self_relative(s, p);
+    let place = crate::process::guest_keep(s, n);
+    if place != 0 { s.give(place, at, n)?; }
+    Ok((place, n))
+}
+
+/// GetSecurityInfo and GetNamedSecurityInfo: the default descriptor of an object, with pointers into it for the
+/// parts asked for. The descriptor is LocalFree's to free.
+fn security_info<S: Sys>(s: &S, folder: bool, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64, out: u64) -> Answer {
+    let p = object_parts(s, wanted & 0x1F, folder);
+    let (place, _) = local_descriptor(s, &p)?;
+    if place == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    let head = s.span(place, 20, READ)?;
+    let offsets = [peek32(head + 4), peek32(head + 8), peek32(head + 16), peek32(head + 12)];
+    let outs = [owner, group, dacl, sacl];
+    let mut i = 0usize;
+    while i < 4 { if outs[i] != 0 { s.w64(outs[i], if offsets[i] != 0 { place + offsets[i] } else { 0 })?; } i += 1; }
+    if out != 0 { s.w64(out, place)?; } else if owner == 0 && group == 0 && dacl == 0 && sacl == 0 { crate::heap::free(s, s.p(HEAP), place); }
+    Ok(0)
+}
+/// Whether a handle is of a folder, for the flags of inheritance of its ACEs.
+fn handle_is_folder<S: Sys>(s: &S, h: u64) -> bool {
+    match object::get(s, h, object::FILE) { Ok(o) => peek(o + crate::file::STATE) & crate::file::IS_FOLDER != 0, Err(_) => false }
+}
+pub fn GetSecurityInfo<S: Sys>(s: &S, h: u64, kind: u64, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64, out: u64) -> Answer {
+    if h == 0 || object::any(s, h).is_err() { return Ok(ERROR_INVALID_HANDLE); }
+    let _ = kind;
+    security_info(s, handle_is_folder(s, h), wanted, owner, group, dacl, sacl, out)
+}
+fn named_info<S: Sys>(s: &S, name: Wide, kind: u64, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64, out: u64) -> Answer {
+    let folder = match kind & 0xFFFFFFFF {
+        // SE_FILE_OBJECT: the file must be there.
+        1 => {
+            let a = crate::k_files::get_attributes(s, name)?;
+            if a == 0xFFFFFFFF { return Ok(crate::rtl::last_error(s)); }
+            a & 0x10 != 0
+        }
+        // SE_REGISTRY_KEY and the others: keys are like folders.
+        4 => true,
+        _ => false,
+    };
+    security_info(s, folder, wanted, owner, group, dacl, sacl, out)
+}
+pub fn GetNamedSecurityInfoW<S: Sys>(s: &S, name: u64, kind: u64, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64, out: u64) -> Answer {
+    if name == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let w = s.wide(name)?;
+    named_info(s, w, kind, wanted, owner, group, dacl, sacl, out)
+}
+pub fn GetNamedSecurityInfoA<S: Sys>(s: &S, name: u64, kind: u64, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64, out: u64) -> Answer {
+    if name == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let w = narrow_in(s, name)?;
+    named_info(s, w, kind, wanted, owner, group, dacl, sacl, out)
+}
+/// SetSecurityInfo and SetNamedSecurityInfo. Partial: the parts are checked and not kept.
+pub fn SetSecurityInfo<S: Sys>(s: &S, h: u64, _kind: u64, _wanted: u64, owner: u64, _group: u64, dacl: u64, _sacl: u64) -> Answer {
+    if h == 0 || object::any(s, h).is_err() { return Ok(ERROR_INVALID_HANDLE); }
+    if owner != 0 { let Some(x) = sid_in(s, owner)? else { return Ok(ERROR_INVALID_SID); }; if !same_sid(x, user_sid(s)) && !same_sid(x, administrators_sid(s)) { return Ok(ERROR_INVALID_OWNER); } }
+    if dacl != 0 && aces_end(s, dacl)?.is_none() { return Ok(ERROR_INVALID_ACL); }
+    Ok(0)
+}
+/// Partial, as SetSecurityInfo.
+pub fn SetNamedSecurityInfoW<S: Sys>(s: &S, name: u64, kind: u64, _wanted: u64, owner: u64, _group: u64, dacl: u64, _sacl: u64) -> Answer {
+    if name == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let w = s.wide(name)?;
+    if kind & 0xFFFFFFFF == 1 && crate::k_files::get_attributes(s, w)? == 0xFFFFFFFF { return Ok(crate::rtl::last_error(s)); }
+    if owner != 0 { let Some(x) = sid_in(s, owner)? else { return Ok(ERROR_INVALID_SID); }; if !same_sid(x, user_sid(s)) && !same_sid(x, administrators_sid(s)) { return Ok(ERROR_INVALID_OWNER); } }
+    if dacl != 0 && aces_end(s, dacl)?.is_none() { return Ok(ERROR_INVALID_ACL); }
+    Ok(0)
+}
+/// Partial, as SetSecurityInfo.
+pub fn SetNamedSecurityInfoA<S: Sys>(s: &S, name: u64, kind: u64, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64) -> Answer {
+    if name == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let w = narrow_in(s, name)?;
+    if kind & 0xFFFFFFFF == 1 && crate::k_files::get_attributes(s, w)? == 0xFFFFFFFF { return Ok(crate::rtl::last_error(s)); }
+    let _ = (wanted, group, sacl);
+    if owner != 0 { let Some(x) = sid_in(s, owner)? else { return Ok(ERROR_INVALID_SID); }; if !same_sid(x, user_sid(s)) && !same_sid(x, administrators_sid(s)) { return Ok(ERROR_INVALID_OWNER); } }
+    if dacl != 0 && aces_end(s, dacl)?.is_none() { return Ok(ERROR_INVALID_ACL); }
+    Ok(0)
+}
+/// GetFileSecurity and GetKernelObjectSecurity: the default descriptor, self-relative, in the caller's memory.
+fn give_descriptor<S: Sys>(s: &S, folder: bool, wanted: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let p = object_parts(s, wanted & 0x1F, folder);
+    let (at, n) = self_relative(s, &p);
+    s.w32(needed, n)?;
+    if room & 0xFFFFFFFF < n || to == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, at, n)?;
+    Ok(1)
+}
+pub fn GetFileSecurityW<S: Sys>(s: &S, name: u64, wanted: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let w = s.wide(name)?;
+    let a = crate::k_files::get_attributes(s, w)?;
+    if a == 0xFFFFFFFF { return Ok(0); }
+    give_descriptor(s, a & 0x10 != 0, wanted, to, room, needed)
+}
+pub fn GetFileSecurityA<S: Sys>(s: &S, name: u64, wanted: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let w = narrow_in(s, name)?;
+    let a = crate::k_files::get_attributes(s, w)?;
+    if a == 0xFFFFFFFF { return Ok(0); }
+    give_descriptor(s, a & 0x10 != 0, wanted, to, room, needed)
+}
+pub fn GetKernelObjectSecurity<S: Sys>(s: &S, h: u64, wanted: u64, to: u64, room: u64, needed: u64) -> Answer {
+    if object::any(s, h).is_err() { return fail(s, ERROR_INVALID_HANDLE); }
+    give_descriptor(s, handle_is_folder(s, h), wanted, to, room, needed)
+}
+/// SetFileSecurity and SetKernelObjectSecurity. Partial: the descriptor is checked and not kept.
+pub fn SetFileSecurityW<S: Sys>(s: &S, name: u64, _wanted: u64, sd: u64) -> Answer {
+    let w = s.wide(name)?;
+    if crate::k_files::get_attributes(s, w)? == 0xFFFFFFFF { return Ok(0); }
+    if parts_of(s, sd)?.is_none() { return fail(s, ERROR_INVALID_SECURITY_DESCR); }
+    Ok(1)
+}
+/// Partial, as SetFileSecurityW.
+pub fn SetFileSecurityA<S: Sys>(s: &S, name: u64, _wanted: u64, sd: u64) -> Answer {
+    let w = narrow_in(s, name)?;
+    if crate::k_files::get_attributes(s, w)? == 0xFFFFFFFF { return Ok(0); }
+    if parts_of(s, sd)?.is_none() { return fail(s, ERROR_INVALID_SECURITY_DESCR); }
+    Ok(1)
+}
+/// Partial, as SetFileSecurityW.
+pub fn SetKernelObjectSecurity<S: Sys>(s: &S, h: u64, _wanted: u64, sd: u64) -> Answer {
+    if object::any(s, h).is_err() { return fail(s, ERROR_INVALID_HANDLE); }
+    if parts_of(s, sd)?.is_none() { return fail(s, ERROR_INVALID_SECURITY_DESCR); }
+    Ok(1)
+}
+
+// SetEntriesInAcl: a new ACL of the old one's ACEs and those that EXPLICIT_ACCESS entries give.
+
+fn entries_in_acl<S: Sys>(s: &S, count: u64, entries: u64, old: u64, out: u64, narrow: bool) -> Answer {
+    if out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let count = count & 0xFFFFFFFF;
+    // Each new ACE: its type, flags, mask and SID; first the denials, then the old ACEs that are kept, then the
+    // grants, as Windows orders them.
+    let list = scratch(s, 32 * (count + 64));
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < count {
+        let e = s.span(entries + 48 * i, 48, READ)?;
+        let (mask, mode, inherit) = (peek32(e), peek32(e + 4), peek32(e + 8));
+        let (form, name) = (peek32(e + 16 + 12), peek(e + 16 + 24));
+        let sid = match form {
+            0 => match sid_in(s, name)? { Some(x) => x, None => return Ok(ERROR_INVALID_SID) },
+            1 => {
+                let w = if narrow { narrow_in(s, name)? } else { s.wide(name)? };
+                let found = if equal_text(w, b"CURRENT_USER") { Some(user_sid(s)) } else if equal_text(w, b"CREATOR OWNER") { well_known(s, 3, 0) } else { match sid_of_name(s, w) { Some((x, _, _)) => Some(x), None => None } };
+                match found { Some(x) => x, None => return Ok(ERROR_NONE_MAPPED) }
+            }
+            _ => return Ok(ERROR_INVALID_PARAMETER),
+        };
+        let r = list + 32 * n;
+        poke(r, match mode { 3 => 1, 4 => 0xFF, _ => 0 });
+        poke(r + 8, inherit & 0xFF);
+        poke(r + 16, mask);
+        poke(r + 24, sid);
+        // SET_ACCESS and REVOKE_ACCESS take the trustee's old ACEs away.
+        poke(r + 8, peek(r + 8) | if mode == 2 || mode == 4 { 0x100 } else { 0 });
+        n += 1;
+        i += 1;
+    }
+    // The ACL in scratch space: room for all.
+    let mut size = 8u64;
+    let old_copy = if old != 0 { match aces_end(s, old)? { Some(_) => acl_copy(s, old)?, None => return Ok(ERROR_INVALID_ACL) } } else { 0 };
+    if old_copy != 0 { size += acl_size(old_copy); }
+    i = 0;
+    while i < n { size += 8 + sid_length(peek(list + 32 * i + 24)); i += 1; }
+    let at = scratch(s, size);
+    fill(at, 0, size);
+    poke8(at, ACL_REVISION);
+    let mut off = 8u64;
+    let mut aces = 0u64;
+    // Denials first.
+    i = 0;
+    while i < n {
+        let r = list + 32 * i;
+        if peek(r) == 1 { off = put_ace(at, off, 1, peek(r + 8) & 0xFF, peek(r + 16), peek(r + 24)); aces += 1; }
+        i += 1;
+    }
+    // The old ACEs of trustees whose ACEs aren't set or revoked.
+    if old_copy != 0 {
+        let count_old = peek16(old_copy + 4);
+        let mut o = 8u64;
+        let mut k = 0u64;
+        while k < count_old {
+            let length = peek16(old_copy + o + 2);
+            let kind = peek8(old_copy + o);
+            let mut dropped = false;
+            if kind <= 1 {
+                let sid = old_copy + o + 8;
+                let mut j = 0u64;
+                while j < n { let r = list + 32 * j; if peek(r + 8) & 0x100 != 0 && same_sid(sid, peek(r + 24)) { dropped = true; } j += 1; }
+            }
+            if !dropped { copy(at + off, old_copy + o, length); off += length; aces += 1; }
+            o += length;
+            k += 1;
+        }
+    }
+    i = 0;
+    while i < n {
+        let r = list + 32 * i;
+        if peek(r) == 0 { off = put_ace(at, off, 0, peek(r + 8) & 0xFF, peek(r + 16), peek(r + 24)); aces += 1; }
+        i += 1;
+    }
+    poke16(at + 2, off);
+    poke16(at + 4, aces);
+    let place = crate::process::guest_keep(s, off);
+    if place == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.give(place, at, off)?;
+    s.w64(out, place)?;
+    Ok(0)
+}
+fn put_ace(at: u64, off: u64, kind: u64, flags: u64, mask: u64, sid: u64) -> u64 {
+    let n = 8 + sid_length(sid);
+    poke8(at + off, kind);
+    poke8(at + off + 1, flags);
+    poke16(at + off + 2, n);
+    poke32(at + off + 4, mask);
+    copy(at + off + 8, sid, sid_length(sid));
+    off + n
+}
+pub fn SetEntriesInAclW<S: Sys>(s: &S, count: u64, entries: u64, old: u64, out: u64) -> Answer { entries_in_acl(s, count, entries, old, out, false) }
+pub fn SetEntriesInAclA<S: Sys>(s: &S, count: u64, entries: u64, old: u64, out: u64) -> Answer { entries_in_acl(s, count, entries, old, out, true) }
+
+// SDDL.
+
+/// Rights by their letters in SDDL.
+const RIGHTS: [(u8, u8, u64); 30] = [
+    (b'G', b'A', 0x10000000), (b'G', b'R', 0x80000000), (b'G', b'W', 0x40000000), (b'G', b'X', 0x20000000), (b'R', b'C', 0x20000),
+    (b'S', b'D', 0x10000), (b'W', b'D', 0x40000), (b'W', b'O', 0x80000), (b'R', b'P', 0x10), (b'W', b'P', 0x20), (b'C', b'C', 1),
+    (b'D', b'C', 2), (b'L', b'C', 4), (b'S', b'W', 8), (b'L', b'O', 0x80), (b'D', b'T', 0x40), (b'C', b'R', 0x100), (b'F', b'A', 0x1F01FF),
+    (b'F', b'R', 0x120089), (b'F', b'W', 0x120116), (b'F', b'X', 0x1200A0), (b'K', b'A', 0xF003F), (b'K', b'R', 0x20019),
+    (b'K', b'W', 0x20006), (b'K', b'X', 0x20019), (b'N', b'R', 2), (b'N', b'W', 1), (b'N', b'X', 4), (b'A', b'S', 0x1000000), (b'M', b'A', 0x2000000),
+];
+const ACE_FLAGS: [(u8, u8, u64); 7] = [(b'O', b'I', 1), (b'C', b'I', 2), (b'N', b'P', 4), (b'I', b'O', 8), (b'I', b'D', 0x10), (b'S', b'A', 0x40), (b'F', b'A', 0x80)];
+
+fn letters(w: Wide, i: u64) -> (u64, u64) { (text::upper(w.get(i)), text::upper(w.get(i + 1))) }
+
+/// Parses an ACL's text from `i`: its flags, then ACEs in parentheses. The ACL in scratch space, its flags as
+/// control bits, and where it ended.
+fn parse_acl<S: Sys>(s: &S, w: Wide, start: u64) -> Option<(u64, u64, u64)> {
+    let mut i = start;
+    let mut control = 0u64;
+    loop {
+        if i >= w.count || w.get(i) == 40 { break; }
+        let (a, b) = letters(w, i);
+        if a == 80 && b != 65 { control |= 0x1000; i += 1; continue; }
+        if a == 65 && b == 73 { control |= 0x400; i += 2; continue; }
+        if a == 65 && b == 82 { control |= 0x100; i += 2; continue; }
+        if a == 78 && b == 79 && w.get(i + 2) == 95 { i += 15; continue; }
+        break;
+    }
+    let mut b = Buffer::new(s);
+    let mut aces = 0u64;
+    while i < w.count && w.get(i) == 40 {
+        i += 1;
+        // The type.
+        let end_type = field_end(w, i);
+        let t = w.from(i).first(end_type - i);
+        let kind = if equal_text(t, b"A") { 0 } else if equal_text(t, b"D") { 1 } else if equal_text(t, b"AU") { 2 } else if equal_text(t, b"AL") { 3 }
+            else if equal_text(t, b"ML") { 0x11 } else if equal_text(t, b"OA") { 5 } else if equal_text(t, b"OD") { 6 } else { return None };
+        i = end_type + 1;
+        // The flags.
+        let end_flags = field_end(w, i);
+        let mut flags = 0u64;
+        while i + 1 < end_flags {
+            let (x, y) = letters(w, i);
+            let mut found = false;
+            let mut k = 0usize;
+            while k < ACE_FLAGS.len() { if ACE_FLAGS[k].0 as u64 == x && ACE_FLAGS[k].1 as u64 == y { flags |= ACE_FLAGS[k].2; found = true; } k += 1; }
+            if !found { return None; }
+            i += 2;
+        }
+        i = end_flags + 1;
+        // The rights: a number or letters.
+        let end_rights = field_end(w, i);
+        let mut mask = 0u64;
+        if w.get(i) == 48 && (w.get(i + 1) == 120 || w.get(i + 1) == 88) { mask = text::number(w.from(i + 2).first(end_rights - i - 2), 16).0; }
+        else if w.get(i) >= 48 && w.get(i) <= 57 { mask = text::number(w.from(i).first(end_rights - i), 10).0; }
+        else {
+            while i + 1 < end_rights {
+                let (x, y) = letters(w, i);
+                let mut found = false;
+                let mut k = 0usize;
+                while k < RIGHTS.len() { if RIGHTS[k].0 as u64 == x && RIGHTS[k].1 as u64 == y { mask |= RIGHTS[k].2; found = true; } k += 1; }
+                if !found { return None; }
+                i += 2;
+            }
+        }
+        i = end_rights + 1;
+        // The object's GUID and the inherited one's, which Mast's ACEs of these kinds don't carry.
+        i = field_end(w, i) + 1;
+        i = field_end(w, i) + 1;
+        // The SID, up to the parenthesis.
+        let mut end_sid = i;
+        while end_sid < w.count && w.get(end_sid) != 41 && w.get(end_sid) != 59 { end_sid += 1; }
+        let (sid, n) = sid_from_text(s, w.from(i).first(end_sid - i))?;
+        if n != end_sid - i { return None; }
+        let mut close = end_sid;
+        while close < w.count && w.get(close) != 41 { close += 1; }
+        if close >= w.count { return None; }
+        i = close + 1;
+        let size = 8 + sid_length(sid);
+        b.reserve(size);
+        let e = b.at + b.size;
+        poke8(e, if kind == 5 { 0 } else if kind == 6 { 1 } else { kind });
+        poke8(e + 1, flags);
+        poke16(e + 2, size);
+        poke32(e + 4, mask);
+        copy(e + 8, sid, sid_length(sid));
+        b.size += size;
+        aces += 1;
+    }
+    let total = 8 + b.size;
+    let at = scratch(s, total);
+    poke8(at, ACL_REVISION);
+    poke8(at + 1, 0);
+    poke16(at + 2, total);
+    poke16(at + 4, aces);
+    poke16(at + 6, 0);
+    copy(at + 8, b.at, b.size);
+    Some((at, control, i))
+}
+fn field_end(w: Wide, from: u64) -> u64 { let mut i = from; while i < w.count && w.get(i) != 59 && w.get(i) != 41 { i += 1; } i }
+
+/// A descriptor's parts from SDDL.
+fn parse_sddl<S: Sys>(s: &S, w: Wide) -> Option<Parts> {
+    let mut p = Parts { owner: 0, group: 0, sacl: 0, dacl: 0, control: 0 };
+    let mut i = 0u64;
+    while i < w.count {
+        while i < w.count && w.get(i) == 32 { i += 1; }
+        if i + 1 >= w.count { break; }
+        let part = text::upper(w.get(i));
+        if w.get(i + 1) != 58 { return None; }
+        i += 2;
+        match part {
+            79 | 71 => {
+                let mut end = i;
+                while end < w.count && !(end + 1 < w.count && w.get(end + 1) == 58 && (text::upper(w.get(end)) == 79 || text::upper(w.get(end)) == 71 || text::upper(w.get(end)) == 68 || text::upper(w.get(end)) == 83)) { end += 1; }
+                let (sid, n) = sid_from_text(s, w.from(i).first(end - i))?;
+                if part == 79 { p.owner = sid; } else { p.group = sid; }
+                i += n;
+            }
+            68 => { let (acl, control, end) = parse_acl(s, w, i)?; p.dacl = acl; p.control |= SE_DACL_PRESENT | control; i = end; }
+            83 => { let (acl, control, end) = parse_acl(s, w, i)?; p.sacl = acl; p.control |= SE_SACL_PRESENT | (control << 1); i = end; }
+            _ => return None,
+        }
+    }
+    Some(p)
+}
+fn string_to_descriptor<S: Sys>(s: &S, w: Wide, revision: u64, out: u64, size: u64) -> Answer {
+    if revision & 0xFFFFFFFF != 1 { return fail(s, 1305); }
+    if out == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let Some(p) = parse_sddl(s, w) else { return fail(s, ERROR_INVALID_PARAMETER); };
+    let (place, n) = local_descriptor(s, &p)?;
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(out, place)?;
+    s.want32(size, n)?;
+    Ok(1)
+}
+pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW<S: Sys>(s: &S, text: u64, revision: u64, out: u64, size: u64) -> Answer {
+    if text == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let w = s.wide(text)?;
+    string_to_descriptor(s, w, revision, out, size)
+}
+pub fn ConvertStringSecurityDescriptorToSecurityDescriptorA<S: Sys>(s: &S, text: u64, revision: u64, out: u64, size: u64) -> Answer {
+    if text == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let w = narrow_in(s, text)?;
+    string_to_descriptor(s, w, revision, out, size)
+}
+
+/// A SID in SDDL: its abbreviation, or its text.
+fn sddl_sid<S: Sys>(s: &S, b: &mut Buffer<S>, sid: u64) {
+    match abbreviation_of(s, sid) { Some((x, y)) => { b.unit(x); b.unit(y); } None => { let t = sid_text(s, sid); b.wide(t); } }
+}
+fn sddl_acl<S: Sys>(s: &S, b: &mut Buffer<S>, acl: u64, control: u64, sacl: bool) {
+    let shift = if sacl { 1 } else { 0 };
+    if control & (0x1000 << shift) != 0 { b.unit(80); }
+    if control & (0x400 << shift) != 0 { b.ascii(b"AI"); }
+    if control & (0x100 << shift) != 0 { b.ascii(b"AR"); }
+    let count = peek16(acl + 4);
+    let mut off = 8u64;
+    let mut i = 0u64;
+    while i < count {
+        let e = acl + off;
+        let kind = peek8(e);
+        b.unit(40);
+        b.ascii(match kind { 0 => b"A", 1 => b"D", 2 => b"AU", 3 => b"AL", 0x11 => b"ML", _ => b"A" });
+        b.unit(59);
+        let mut k = 0usize;
+        while k < ACE_FLAGS.len() { if peek8(e + 1) & ACE_FLAGS[k].2 != 0 { b.unit(ACE_FLAGS[k].0 as u64); b.unit(ACE_FLAGS[k].1 as u64); } k += 1; }
+        b.unit(59);
+        let mask = peek32(e + 4);
+        let mut named = false;
+        k = 0;
+        while k < RIGHTS.len() { if RIGHTS[k].2 == mask && (kind == 0x11 || RIGHTS[k].0 != b'N') { b.unit(RIGHTS[k].0 as u64); b.unit(RIGHTS[k].1 as u64); named = true; break; } k += 1; }
+        if !named { b.ascii(b"0x"); b.hex(mask, 0, true); }
+        b.ascii(b";;;");
+        sddl_sid(s, b, e + 8);
+        b.unit(41);
+        off += peek16(e + 2);
+        i += 1;
+    }
+}
+fn descriptor_to_string<S: Sys>(s: &S, sd: u64, revision: u64, wanted: u64, out: u64, size: u64, narrow: bool) -> Answer {
+    if revision & 0xFFFFFFFF != 1 { return fail(s, 1305); }
+    let Some(p) = parts_of(s, sd)? else { return fail(s, ERROR_INVALID_SECURITY_DESCR); };
+    let mut b = Buffer::new(s);
+    if wanted & 1 != 0 && p.owner != 0 { b.ascii(b"O:"); sddl_sid(s, &mut b, p.owner); }
+    if wanted & 2 != 0 && p.group != 0 { b.ascii(b"G:"); sddl_sid(s, &mut b, p.group); }
+    if wanted & 4 != 0 && p.control & SE_DACL_PRESENT != 0 {
+        b.ascii(b"D:");
+        if p.dacl == 0 { b.ascii(b"NO_ACCESS_CONTROL"); } else { sddl_acl(s, &mut b, p.dacl, p.control, false); }
+    }
+    if wanted & 0x18 != 0 && p.control & SE_SACL_PRESENT != 0 && p.sacl != 0 { b.ascii(b"S:"); sddl_acl(s, &mut b, p.sacl, p.control, true); }
+    let w = b.done();
+    let place = local_text(s, w, narrow)?;
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(out, place)?;
+    s.want32(size, w.count + 1)?;
+    Ok(1)
+}
+pub fn ConvertSecurityDescriptorToStringSecurityDescriptorW<S: Sys>(s: &S, sd: u64, revision: u64, wanted: u64, out: u64, size: u64) -> Answer { descriptor_to_string(s, sd, revision, wanted, out, size, false) }
+pub fn ConvertSecurityDescriptorToStringSecurityDescriptorA<S: Sys>(s: &S, sd: u64, revision: u64, wanted: u64, out: u64, size: u64) -> Answer { descriptor_to_string(s, sd, revision, wanted, out, size, true) }
+
+// The token.
+
+/// The groups of the user's token: each a SID and its attributes. Mandatory, enabled by default and enabled is 7.
+fn groups<S: Sys>(s: &S) -> [(u64, u64); 9] {
+    [
+        (make_sid(s, 1, &[0]), 7),
+        (make_sid(s, 5, &[32, 545]), 7),
+        // Administrators, for denying only, as a user's token that UAC filtered has it.
+        (administrators_sid(s), 0x10),
+        (make_sid(s, 5, &[4]), 7),
+        (make_sid(s, 2, &[1]), 7),
+        (make_sid(s, 5, &[11]), 7),
+        (make_sid(s, 5, &[15]), 7),
+        (make_sid(s, 2, &[0]), 7),
+        (make_sid(s, 16, &[8192]), 0x60),
+    ]
+}
+/// The privileges of a standard user: their LUIDs, and which are enabled.
+const PRIVILEGES: [(u64, u64); 5] = [(19, 0), (23, 3), (25, 0), (33, 0), (34, 0)];
+
+/// GetTokenInformation: what a class asks of the user's token.
+pub fn GetTokenInformation<S: Sys>(s: &S, token: u64, class: u64, to: u64, room: u64, got: u64) -> Answer {
+    if !is_token(s, token) { return fail(s, ERROR_INVALID_HANDLE); }
+    let room = room & 0xFFFFFFFF;
+    let mut b = Buffer::new(s);
+    // Each class is built at the guest's address `to`, as pointers in it point into it.
+    match class & 0xFFFFFFFF {
+        // TokenUser, TokenOwner, TokenPrimaryGroup: a pointer (and attributes), then the SID.
+        1 | 4 | 5 => {
+            let sid = user_sid(s);
+            let head = if class == 1 { 16 } else { 8 };
+            b.u64(to + head);
+            if head == 16 { b.u64(0); }
+            b.bytes(sid, sid_length(sid));
+        }
+        // TokenGroups: the count, then each SID_AND_ATTRIBUTES, then the SIDs.
+        2 => {
+            let g = groups(s);
+            b.u64(g.len() as u64);
+            let mut off = 8 + 16 * g.len() as u64;
+            let mut i = 0usize;
+            while i < g.len() { b.u64(to + off); b.u64(g[i].1); off += sid_length(g[i].0); i += 1; }
+            i = 0;
+            while i < g.len() { b.bytes(g[i].0, sid_length(g[i].0)); i += 1; }
+        }
+        // TokenPrivileges.
+        3 => {
+            b.u32(PRIVILEGES.len() as u64);
+            let mut i = 0usize;
+            while i < PRIVILEGES.len() { b.u32(PRIVILEGES[i].0); b.u32(0); b.u32(PRIVILEGES[i].1); i += 1; }
+        }
+        // TokenDefaultDacl.
+        6 => {
+            let acl = build_acl(s, &[(0x10000000, 0, user_sid(s)), (0x10000000, 0, system_sid(s))]);
+            b.u64(to + 8);
+            b.bytes(acl, acl_size(acl));
+        }
+        // TokenSource: "User32  " and a LUID.
+        7 => { b.text(b"User32  "); b.u64(0x3E7); }
+        // TokenType: TokenPrimary.
+        8 => b.u32(1),
+        // TokenStatistics.
+        10 => {
+            b.u64(0x1001);
+            b.u64(0x1000);
+            b.u64(0x7FFFFFFFFFFFFFFF);
+            b.u32(1);
+            b.u32(0);
+            b.u32(4096);
+            b.u32(4096);
+            b.u32(9);
+            b.u32(PRIVILEGES.len() as u64);
+            b.u64(0x1002);
+        }
+        // TokenSessionId.
+        12 => b.u32(1),
+        // TokenElevationType: TokenElevationTypeDefault.
+        18 => b.u32(1),
+        19 => return fail(s, ERROR_NO_SUCH_LOGON_SESSION),
+        // TokenElevation: not elevated.
+        20 => b.u32(0),
+        // TokenHasRestrictions, TokenVirtualizationAllowed, TokenVirtualizationEnabled, TokenUIAccess.
+        21 | 23 | 24 | 26 => b.u32(0),
+        // TokenIntegrityLevel: medium.
+        25 => {
+            let sid = make_sid(s, 16, &[8192]);
+            b.u64(to + 16);
+            b.u64(0x60);
+            b.bytes(sid, sid_length(sid));
+        }
+        // TokenMandatoryPolicy: TOKEN_MANDATORY_POLICY_NO_WRITE_UP and NEW_PROCESS_MIN.
+        27 => b.u32(3),
+        // TokenIsAppContainer, TokenAppContainerNumber.
+        29 | 32 => b.u32(0),
+        // TokenAppContainerSid: none.
+        31 => b.u64(0),
+        _ => return fail(s, ERROR_INVALID_PARAMETER),
+    }
+    s.w32(got, b.size)?;
+    if room < b.size { return fail(s, if class == 2 || class == 1 || class == 3 || class == 6 || class == 25 { ERROR_INSUFFICIENT_BUFFER } else { 24 }); }
+    s.give(to, b.at, b.size)?;
+    Ok(1)
+}
+/// Whether a handle is a token, or the pseudo-handle of the process's own (-4) or the thread's effective one (-6).
+fn is_token<S: Sys>(s: &S, h: u64) -> bool { h == 0xFFFFFFFFFFFFFFFC || h == 0xFFFFFFFFFFFFFFFA || h == 0xFFFFFFFFFFFFFFFB || object::get(s, h, object::TOKEN).is_ok() }
+
+/// CheckTokenMembership: whether a SID is one of the token's enabled groups or its user.
+pub fn CheckTokenMembership<S: Sys>(s: &S, token: u64, sid: u64, out: u64) -> Answer {
+    if token != 0 && !is_token(s, token) { return fail(s, ERROR_INVALID_HANDLE); }
+    let Some(x) = sid_in(s, sid)? else { return fail(s, ERROR_INVALID_SID); };
+    let mut member = same_sid(x, user_sid(s));
+    let g = groups(s);
+    let mut i = 0usize;
+    while i < g.len() { if g[i].1 & 4 != 0 && same_sid(x, g[i].0) { member = true; } i += 1; }
+    s.w32(out, if member { 1 } else { 0 })?;
+    Ok(1)
+}
+/// OpenThreadToken: no thread impersonates, so none has a token of its own.
+pub fn OpenThreadToken<S: Sys>(s: &S, h: u64, _access: u64, _self: u64, out: u64) -> Answer {
+    if object::get(s, h, object::THREAD_OBJECT).is_err() { return fail(s, ERROR_INVALID_HANDLE); }
+    s.w64(out, 0)?;
+    fail(s, ERROR_NO_TOKEN)
+}
+/// DuplicateToken and DuplicateTokenEx: another handle to a token of the same user.
+pub fn DuplicateTokenEx<S: Sys>(s: &S, token: u64, _access: u64, _attributes: u64, _level: u64, _kind: u64, out: u64) -> Answer {
+    if !is_token(s, token) { return fail(s, ERROR_INVALID_HANDLE); }
+    let o = object::new(object::TOKEN);
+    match object::open(s, o) { Ok(h) => { s.w64(out, h)?; Ok(1) } Err(_) => fail(s, ERROR_NOT_ENOUGH_MEMORY) }
+}
+pub fn DuplicateToken<S: Sys>(s: &S, token: u64, level: u64, out: u64) -> Answer { DuplicateTokenEx(s, token, 0, 0, level, 2, out) }
+/// ImpersonateSelf and RevertToSelf: the thread acts as the process's user, which it is already.
+pub fn ImpersonateSelf<S: Sys>(_s: &S, _level: u64) -> Answer { Ok(1) }
+pub fn RevertToSelf<S: Sys>(_s: &S) -> Answer { Ok(1) }
+
+/// AccessCheck: Mast grants what is asked for of its default descriptors, by the DACL that is given: the denials
+/// that match the user's groups are subtracted, and the grants added.
+pub fn AccessCheck<S: Sys>(s: &S, sd: u64, token: u64, desired: u64, mapping: u64, _privileges: u64, _length: u64, granted: u64, status: u64) -> Answer {
+    if !is_token(s, token) { return fail(s, ERROR_NO_TOKEN); }
+    let Some(p) = parts_of(s, sd)? else { return fail(s, ERROR_INVALID_SECURITY_DESCR); };
+    let mut want = desired & 0xFFFFFFFF;
+    // GENERIC_ rights by the mapping: read, write, execute, all.
+    if mapping != 0 {
+        let m = s.span(mapping, 16, READ)?;
+        let generic = [(0x80000000u64, 0u64), (0x40000000, 4), (0x20000000, 8), (0x10000000, 12)];
+        let mut i = 0usize;
+        while i < 4 { if want & generic[i].0 != 0 { want = (want & !generic[i].0) | peek32(m + generic[i].1); } i += 1; }
+    }
+    let mut allowed = 0u64;
+    let mut denied = 0u64;
+    if p.control & SE_DACL_PRESENT == 0 || p.dacl == 0 { allowed = 0xFFFFFFFF; } else {
+        let count = peek16(p.dacl + 4);
+        let mut off = 8u64;
+        let mut i = 0u64;
+        while i < count {
+            let e = p.dacl + off;
+            if peek8(e + 1) & 8 == 0 && (peek8(e) == 0 || peek8(e) == 1) && applies(s, e + 8) {
+                let mut mask = peek32(e + 4);
+                if mapping != 0 {
+                    let m = s.span(mapping, 16, READ)?;
+                    let generic = [(0x80000000u64, 0u64), (0x40000000, 4), (0x20000000, 8), (0x10000000, 12)];
+                    let mut k = 0usize;
+                    while k < 4 { if mask & generic[k].0 != 0 { mask = (mask & !generic[k].0) | peek32(m + generic[k].1); } k += 1; }
+                }
+                if peek8(e) == 1 { denied |= mask & !allowed; } else { allowed |= mask & !denied; }
+            }
+            off += peek16(e + 2);
+            i += 1;
+        }
+    }
+    // MAXIMUM_ALLOWED asks for all that is allowed.
+    let result = if want & 0x2000000 != 0 { allowed & !denied } else if want & !allowed == 0 && want & denied == 0 { want } else { 0 };
+    s.w32(granted, result)?;
+    s.w32(status, if result != 0 { 1 } else { 0 })?;
+    if result == 0 { set_last_error(s, 5); }
+    Ok(1)
+}
+/// Whether an ACE's SID is the user's or one of its enabled groups'.
+fn applies<S: Sys>(s: &S, sid: u64) -> bool {
+    if same_sid(sid, user_sid(s)) { return true; }
+    // The owner's rights apply to the owner, who is the user.
+    if let Some(k) = well_known(s, 3, 0) { if same_sid(sid, k) { return true; } }
+    let g = groups(s);
+    let mut i = 0usize;
+    while i < g.len() { if g[i].1 & 4 != 0 && same_sid(sid, g[i].0) { return true; } i += 1; }
+    false
+}
+/// MapGenericMask: GENERIC_ rights to the specific ones of a mapping.
+pub fn MapGenericMask<S: Sys>(s: &S, mask: u64, mapping: u64) -> Answer {
+    let m = s.span(mapping, 16, READ)?;
+    let mut v = s.r32(mask)?;
+    let generic = [(0x80000000u64, 0u64), (0x40000000, 4), (0x20000000, 8), (0x10000000, 12)];
+    let mut i = 0usize;
+    while i < 4 { if v & generic[i].0 != 0 { v = (v & !generic[i].0) | peek32(m + generic[i].1); } i += 1; }
+    s.w32(mask, v)?;
+    Ok(0)
+}

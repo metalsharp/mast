@@ -1,0 +1,163 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The shell's folders: where a known folder or a CSIDL is in the container, as SHGetKnownFolderPath and
+//! SHGetFolderPath give it. The container has one user, `User`, and its folders are where Windows puts them.
+
+use crate::effects::*;
+use crate::own::{Wide, ascii};
+use crate::state::*;
+use crate::text;
+
+const NONE: u64 = 0xFF;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+/// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) and of ERROR_PATH_NOT_FOUND.
+const NOT_FOUND: u64 = 0x80070002;
+const PATH_NOT_FOUND: u64 = 0x80070003;
+
+/// Each folder: its KNOWNFOLDERID as two little-endian words, its CSIDL or NONE, and its path.
+const FOLDERS: [(u64, u64, u64, &[u8]); 53] = [
+    (0x4CF665F93EB685DB, 0x3D9F7265EFE33AA0, 0x1A, b"C:\\Users\\User\\AppData\\Roaming"), // RoamingAppData
+    (0x4FCF6FBAF1B32785, 0x9170157F8E7B559D, 0x1C, b"C:\\Users\\User\\AppData\\Local"), // LocalAppData
+    (0x4FF61780A520A1A4, 0x16AFC543731618BD, NONE, b"C:\\Users\\User\\AppData\\LocalLow"), // LocalAppDataLow
+    (0x4DC3FDC162AB5D82, 0x975D491D0D07DDA9, 0x23, b"C:\\ProgramData"), // ProgramData
+    (0x47600E225E6C858F, 0x7371B61733EAFE9A, 0x28, b"C:\\Users\\User"), // Profile
+    (0x46AF238FFDD39AD0, 0xC7690348856CB4AD, 0x05, b"C:\\Users\\User\\Documents"), // Documents
+    (0x424CDB2CB4BFCC3A, 0x41C6879AE97F29B0, 0x10, b"C:\\Users\\User\\Desktop"), // Desktop
+    (0x4565123F374DE290, 0x7B465E92C4396491, NONE, b"C:\\Users\\User\\Downloads"), // Downloads
+    (0x48D36D194BD8D571, 0x430E0820224297BE, 0x0D, b"C:\\Users\\User\\Music"), // Music
+    (0x46764E1E33E28130, 0xBBC33B5C39985A83, 0x27, b"C:\\Users\\User\\Pictures"), // Pictures
+    (0x455B99B518989B1D, 0xFCDDE4747CAB1C84, 0x0E, b"C:\\Users\\User\\Videos"), // Videos
+    (0x43B0BB9D4C5C32FF, 0xA4AA4EE5722DB4B5, NONE, b"C:\\Users\\User\\Saved Games"), // SavedGames
+    (0x42F21D43F38BF404, 0x23FC280BDE670593, 0x24, b"C:\\Windows"), // Windows
+    (0x4E5D02E71AC14E77, 0xB79851AEB12E44B7, 0x25, b"C:\\Windows\\System32"), // System
+    (0x4857B2F1D65231B0, 0x277DEAC6E7A8CEA4, 0x29, b"C:\\Windows\\SysWOW64"), // SystemX86
+    (0x494EC1BF905E63B6, 0x1AD2D332B7659CB2, 0x26, b"C:\\Program Files"), // ProgramFiles
+    (0x4BFCA0FB7C5A40EF, 0x8EFAB9E0F2C04A87, 0x2A, b"C:\\Program Files (x86)"), // ProgramFilesX86
+    (0x444B6AF06D809377, 0x0E20023F77A35789, NONE, b"C:\\Program Files"), // ProgramFilesX64
+    (0x47A29F6DF7F1ED05, 0x66F0C617D329AEAA, 0x2B, b"C:\\Program Files\\Common Files"), // ProgramFilesCommon
+    (0x4D3ED9C6DE974D24, 0x17B9205145F491BF, 0x2C, b"C:\\Program Files (x86)\\Common Files"), // ProgramFilesCommonX86
+    (0x4AE3AE11FD228CB7, 0xFEB80A91F3164C86, 0x14, b"C:\\Windows\\Fonts"), // Fonts
+    (0x48DB664EA63293E8, 0xF709059E75DF79A0, 0x15, b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Templates"), // Templates
+    (0x4D63C82ADFDF76A2, 0x857345AC44566A90, NONE, b"C:\\Users\\Public"), // Public
+    (0x45A8DCE4ED4824AF, 0x3436086579FCE281, 0x2E, b"C:\\Users\\Public\\Documents"), // PublicDocuments
+    (0x4863F20FC4AA340D, 0x25BAE6F27EF8EFAF, 0x19, b"C:\\Users\\Public\\Desktop"), // PublicDesktop
+    (0x4BB0C50A0762D272, 0x809B72CD7D6982A3, NONE, b"C:\\Users"), // UserProfiles
+    (0x4EC1AB48625B53C3, 0x19FC4641EFA11FBA, 0x0B, b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"), // StartMenu
+    (0x44C32E2BA77F5D77, 0x514A0501A6ABA2A6, 0x02, b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"), // Programs
+    (0x4C97F46AB97D20BB, 0x54084308365E10BA, 0x07, b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"), // Startup
+    (0x438AEBD2AE50C081, 0x7A98342E098A5586, 0x08, b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Recent"), // Recent
+    (0x404B27C08983036C, 0x74FDDC102D10088F, 0x09, b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"), // SendTo
+    (0x4D8A68AD1777F761, 0xDD33FA59B730BD87, 0x06, b"C:\\Users\\User\\Favorites"), // Favorites
+    (0x425133BE352481E8, 0x9DCFEDCA076085BA, 0x20, b"C:\\Users\\User\\AppData\\Local\\Microsoft\\Windows\\INetCache"), // InternetCache
+    (0x4171C0E92B0F765D, 0xF64FB811A6088E90, 0x21, b"C:\\Users\\User\\AppData\\Local\\Microsoft\\Windows\\INetCookies"), // Cookies
+    (0x432EB784D9DC8A3B, 0x6359A730115A81A7, 0x22, b"C:\\Users\\User\\AppData\\Local\\Microsoft\\Windows\\History"), // History
+    (0x491DD62EA4115719, 0x67B0E38B4BE77CAA, 0x16, b"C:\\ProgramData\\Microsoft\\Windows\\Start Menu"), // CommonStartMenu
+    (0x49F26AFE0139D44E, 0xB8FFE6CAAF3D9086, 0x17, b"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"), // CommonPrograms
+    (0x47C5D9CD82A5EA35, 0x6E4E712F5DE12996, 0x18, b"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"), // CommonStartup
+    (0x4FEFA42D724EF170, 0x4FBA6F840EB6269F, 0x30, b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"), // AdminTools
+    (0x42962ADB8AD10C31, 0x72C9321270E4F7A8, 0x38, b"C:\\Windows\\resources"), // ResourceDir
+    (0x4A6722195CD7AEE2, 0xCB6056E19C6C5DB8, NONE, b"C:\\Users\\User\\AppData\\Local\\Programs"), // UserProgramFiles
+    (0x429897573214FAB5, 0xFF44AADEA99261BB, 0x35, b"C:\\Users\\Public\\Music"), // PublicMusic
+    (0x413C6907B6EBFB86, 0xC57CF0ABC24FF79A, 0x36, b"C:\\Users\\Public\\Pictures"), // PublicPictures
+    (0x49FB61852400183A, 0xA32B602A394AD8A2, 0x37, b"C:\\Users\\Public\\Videos"), // PublicVideos
+    (0x4F301FB83D644C9B, 0xC0795F2370F6459B, NONE, b"C:\\Users\\Public\\Downloads"), // PublicDownloads
+    (0x434757ACB94237E7, 0xF7D1326C8CB05191, 0x2D, b"C:\\ProgramData\\Microsoft\\Windows\\Templates"), // CommonTemplates
+    (0x404CC6A9BFB9D5E0, 0x6849AFB66DAEB2B2, NONE, b"C:\\Users\\User\\Links"), // Links
+    (0x4EABD3AD3B193882, 0x9FB51F9D82695A96, NONE, b"C:\\Users\\User\\Pictures\\Saved Pictures"), // SavedPictures
+    (0x4F837CE2AB5FB87B, 0x7B53C94608555D91, NONE, b"C:\\Users\\User\\Pictures\\Camera Roll"), // CameraRoll
+    (0x4682DF94B7BEDE81, 0x6FB82026A557D8A7, NONE, b"C:\\Users\\User\\Pictures\\Screenshots"), // Screenshots
+    (0x462BC6CB56784854, 0x82B8AC50E3886981, NONE, b"C:\\Users\\User\\Contacts"), // Contacts
+    (0x4622CA5CBCBD3057, 0x16E50ADB56BC2DB4, NONE, b"C:\\Users\\User\\AppData\\Local\\Programs\\Common"), // UserProgramFilesCommon
+    (0x4797BAC3D0384E7D, 0xB592B329A2CB148F, 0x2F, b"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"), // CommonAdminTools
+];
+
+/// The path of a folder by its id, or of a CSIDL.
+fn by_id(lo: u64, hi: u64) -> Option<&'static [u8]> {
+    let mut i = 0usize;
+    while i < FOLDERS.len() { if FOLDERS[i].0 == lo && FOLDERS[i].1 == hi { return Some(FOLDERS[i].3); } i += 1; }
+    None
+}
+fn by_csidl(csidl: u64) -> Option<&'static [u8]> {
+    // CSIDL_DESKTOP is the desktop's folder in the file system too.
+    let csidl = if csidl == 0 { 0x10 } else { csidl };
+    let mut i = 0usize;
+    while i < FOLDERS.len() { if FOLDERS[i].2 == csidl { return Some(FOLDERS[i].3); } i += 1; }
+    None
+}
+
+/// Makes a folder and those it is in, as they are missing. Whether it is there at the end.
+pub fn make_all<S: Sys>(s: &S, path: Wide) -> bool {
+    let mut i = 3u64;
+    loop {
+        while i < path.count && path.get(i) != 92 { i += 1; }
+        let part = path.first(i);
+        let _ = crate::k_files::create_folder(s, part);
+        if i >= path.count { break; }
+        i += 1;
+    }
+    crate::k_files::folder_exists(s, path)
+}
+
+/// The path, made if `create`, and whether it is there.
+fn give_folder<S: Sys>(s: &S, path: &[u8], create: bool) -> (Wide, bool) {
+    let w = ascii(s, path);
+    let there = if create { make_all(s, w) } else { crate::k_files::folder_exists(s, w) };
+    (w, there)
+}
+
+/// SHGetKnownFolderPath: the path in memory of CoTaskMemAlloc. KF_FLAG_CREATE makes it; Mast makes the
+/// user's folders as they are asked for, as Windows has them all, unless KF_FLAG_DONT_VERIFY says not to look.
+pub fn SHGetKnownFolderPath<S: Sys>(s: &S, id: u64, flags: u64, _token: u64, out: u64) -> Answer {
+    if out == 0 { return Ok(E_INVALIDARG); }
+    s.w64(out, 0)?;
+    if id == 0 { return Ok(E_INVALIDARG); }
+    let (lo, hi) = (s.r64(id)?, s.r64(id + 8)?);
+    let Some(path) = by_id(lo, hi) else { return Ok(NOT_FOUND); };
+    let verify = flags & 0x4000 == 0;
+    let (w, there) = give_folder(s, path, verify);
+    if verify && !there { return Ok(NOT_FOUND); }
+    let place = crate::process::guest_keep(s, 2 * w.count + 2);
+    if place == 0 { return Ok(E_OUTOFMEMORY); }
+    s.give_wide(place, w)?;
+    s.w16(place + 2 * w.count, 0)?;
+    s.w64(out, place)?;
+    Ok(0)
+}
+
+/// SHGetFolderPath: into MAX_PATH units, with CSIDL_FLAG_CREATE (0x8000) to make it.
+fn folder_path<S: Sys>(s: &S, csidl: u64, to: u64, narrow: bool) -> Answer {
+    let Some(path) = by_csidl(csidl & 0xFF) else { return Ok(E_INVALIDARG); };
+    let (w, there) = give_folder(s, path, true);
+    if !there && csidl & 0x8000 == 0 { return Ok(PATH_NOT_FOUND); }
+    if narrow {
+        let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)?;
+    } else {
+        s.give_wide(to, w)?;
+        s.w16(to + 2 * w.count, 0)?;
+    }
+    Ok(0)
+}
+pub fn SHGetFolderPathW<S: Sys>(s: &S, _window: u64, csidl: u64, _token: u64, _flags: u64, to: u64) -> Answer { folder_path(s, csidl, to, false) }
+pub fn SHGetFolderPathA<S: Sys>(s: &S, _window: u64, csidl: u64, _token: u64, _flags: u64, to: u64) -> Answer { folder_path(s, csidl, to, true) }
+/// SHGetSpecialFolderPath: a BOOL, and makes it if `create`.
+pub fn SHGetSpecialFolderPathW<S: Sys>(s: &S, _window: u64, to: u64, csidl: u64, create: u64) -> Answer {
+    Ok(if folder_path(s, csidl | if create != 0 { 0x8000 } else { 0 }, to, false)? == 0 { 1 } else { 0 })
+}
+pub fn SHGetSpecialFolderPathA<S: Sys>(s: &S, _window: u64, to: u64, csidl: u64, create: u64) -> Answer {
+    Ok(if folder_path(s, csidl | if create != 0 { 0x8000 } else { 0 }, to, true)? == 0 { 1 } else { 0 })
+}
+/// SHCreateDirectoryEx: a folder and those it is in; ERROR_ALREADY_EXISTS when it was there.
+pub fn SHCreateDirectoryExW<S: Sys>(s: &S, _window: u64, path: u64, _security: u64) -> Answer {
+    let w = crate::path::full(s, s.wide(path)?);
+    if crate::k_files::folder_exists(s, w) { return Ok(183); }
+    if make_all(s, w) { Ok(0) } else { Ok(crate::rtl::last_error(s)) }
+}
+pub fn SHCreateDirectoryExA<S: Sys>(s: &S, _window: u64, path: u64, _security: u64) -> Answer {
+    let w = crate::path::full(s, crate::k_base::narrow_in(s, path)?);
+    if crate::k_files::folder_exists(s, w) { return Ok(183); }
+    if make_all(s, w) { Ok(0) } else { Ok(crate::rtl::last_error(s)) }
+}

@@ -335,3 +335,121 @@ pub fn CryptAcquireContextW<S: Sys>(s: &S, to: u64, _container: u64, _provider: 
 pub fn CryptAcquireContextA<S: Sys>(s: &S, to: u64, container: u64, provider: u64, kind: u64, flags: u64) -> Answer { CryptAcquireContextW(s, to, container, provider, kind, flags) }
 pub fn CryptGenRandom<S: Sys>(s: &S, _provider: u64, size: u64, to: u64) -> Answer { SystemFunction036(s, to, size & 0xFFFFFFFF) }
 pub fn CryptReleaseContext<S: Sys>(_s: &S, _provider: u64, _flags: u64) -> Answer { Ok(1) }
+
+// Changes, and the old and remote functions.
+
+/// A watch: the next, the key, whether its subtree counts, the changes it waits for, and the event.
+const W_NEXT: u64 = 0;
+const W_KEY: u64 = 8;
+const W_TREE: u64 = 16;
+const W_FILTER: u64 = 24;
+const W_EVENT: u64 = 32;
+
+/// RegNotifyChangeKeyValue: the event is set at the next change of the kinds asked for, once. Without an event
+/// it waits for that change. Partial: changes that other processes make aren't seen.
+pub fn RegNotifyChangeKeyValue<S: Sys>(s: &S, h: u64, tree: u64, filter: u64, event: u64, asynchronous: u64) -> Answer {
+    let filter = filter & 0xFFFFFFFF;
+    if filter & !0x1000000F != 0 || filter & 0xF == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let key = match node(s, h, NOTHING, MAY_LIST) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let asynchronous = asynchronous & 0xFF != 0;
+    if asynchronous && event == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    // The event to set: the caller's, or one of the runtime's own to wait for here.
+    let (own, h_event) = if asynchronous { (false, event) } else {
+        match crate::nt::create_object(s, object::EVENT, NOTHING, 0, 1, 0) { Ok((h, _)) => (true, h), Err(e) => return Ok(code(e)) }
+    };
+    let o = match object::get(s, h_event, object::EVENT) { Ok(o) => o, Err(e) => return Ok(code(e)) };
+    poke(o + object::COUNT, peek(o + object::COUNT) + 1);
+    let w = crate::own::keep(40);
+    poke(w + W_NEXT, s.p(REGISTRY_WATCHES));
+    poke(w + W_KEY, key);
+    poke(w + W_TREE, if tree & 0xFF != 0 { 1 } else { 0 });
+    poke(w + W_FILTER, filter & 0xF);
+    poke(w + W_EVENT, o);
+    s.set_p(REGISTRY_WATCHES, w);
+    if own {
+        let _ = crate::k_base::WaitForSingleObject(s, h_event, 0xFFFFFFFF)?;
+        object::close(s, h_event);
+    }
+    Ok(0)
+}
+/// Tells the watches of a key, and of the keys it is in for those that watch their subtree, of a change:
+/// REG_NOTIFY_CHANGE_NAME 1 or REG_NOTIFY_CHANGE_LAST_SET 4.
+pub fn changed<S: Sys>(s: &S, key: u64, kind: u64) {
+    let mut link = 0u64;
+    let mut w = s.p(REGISTRY_WATCHES);
+    while w != 0 {
+        let next = peek(w + W_NEXT);
+        let mut hit = false;
+        if peek(w + W_FILTER) & kind != 0 {
+            let mut k = key;
+            let mut first = true;
+            while k != 0 {
+                if k == peek(w + W_KEY) && (first || peek(w + W_TREE) != 0) { hit = true; break; }
+                first = false;
+                k = registry::parent_of(k);
+            }
+        }
+        if hit {
+            let o = peek(w + W_EVENT);
+            poke(o + object::SIGNAL, 1);
+            crate::sync::signal(s, o);
+            object::release(s, o);
+            if link == 0 { s.set_p(REGISTRY_WATCHES, next); } else { poke(link + W_NEXT, next); }
+            crate::own::give_back(w);
+        } else {
+            link = w;
+        }
+        w = next;
+    }
+}
+
+/// RegQueryValue: the default value of a key or of one in it, which must be text.
+fn query_default<S: Sys>(s: &S, h: u64, path: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    // RRF_RT_REG_SZ, and RRF_NOEXPAND.
+    let r = get_value(s, h, path, NOTHING, 0x10000002, 0, to, size, narrow)?;
+    // A key without a default value gives an empty text.
+    if r == 2 {
+        let base = match node(s, h, path, MAY_QUERY) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+        if let Err(e) = registry::open(s, base, path) { return Ok(code(e)); }
+        let unit = if narrow { 1 } else { 2 };
+        if size != 0 { let room = if to == 0 { 0 } else { s.r32(size)? }; s.w32(size, unit)?; if to != 0 { if room < unit { return Ok(ERROR_MORE_DATA); } if narrow { s.w8(to, 0)?; } else { s.w16(to, 0)?; } } }
+        return Ok(0);
+    }
+    Ok(r)
+}
+pub fn RegQueryValueW<S: Sys>(s: &S, h: u64, path: u64, to: u64, size: u64) -> Answer { let w = name_of(s, path, false)?; query_default(s, h, w, to, size, false) }
+pub fn RegQueryValueA<S: Sys>(s: &S, h: u64, path: u64, to: u64, size: u64) -> Answer { let w = name_of(s, path, true)?; query_default(s, h, w, to, size, true) }
+/// RegSetValue: the default value of a key, which it makes if it isn't there, as text.
+fn set_default<S: Sys>(s: &S, h: u64, path: Wide, kind: u64, from: u64, narrow: bool) -> Answer {
+    if kind & 0xFFFFFFFF != SZ || from == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let base = match node(s, h, path, 0) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let k = match registry::create(s, base, path, false) { Ok((k, _)) => k, Err(e) => return Ok(code(e)) };
+    let w = if narrow { narrow_in(s, from)? } else { s.wide(from)? };
+    let b = scratch(s, 2 * w.count + 2);
+    copy(b, w.at, 2 * w.count);
+    poke16(b + 2 * w.count, 0);
+    said(registry::set(s, k, NOTHING, SZ, b, 2 * w.count + 2))
+}
+pub fn RegSetValueW<S: Sys>(s: &S, h: u64, path: u64, kind: u64, from: u64, _size: u64) -> Answer { let w = name_of(s, path, false)?; set_default(s, h, w, kind, from, false) }
+pub fn RegSetValueA<S: Sys>(s: &S, h: u64, path: u64, kind: u64, from: u64, _size: u64) -> Answer { let w = name_of(s, path, true)?; set_default(s, h, w, kind, from, true) }
+/// RegConnectRegistry: this machine's predefined keys are themselves; another machine can't be reached.
+fn connect<S: Sys>(s: &S, machine: Wide, h: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let mut name = machine;
+    while name.count != 0 && name.get(0) == 92 { name = name.from(1); }
+    if name.count != 0 && !name.is(b"DESKTOP") && !name.is(b"localhost") && !name.is(b"127.0.0.1") && !name.is(b".") { return Ok(53); }
+    let h = h & 0xFFFFFFFF;
+    if h != 0x80000002 && h != 0x80000003 && h != 0x80000000 && h != 0x80000001 && h != 0x80000005 { return Ok(6); }
+    s.w64(to, h)?;
+    Ok(0)
+}
+pub fn RegConnectRegistryW<S: Sys>(s: &S, machine: u64, h: u64, to: u64) -> Answer { let w = name_of(s, machine, false)?; connect(s, w, h, to) }
+pub fn RegConnectRegistryA<S: Sys>(s: &S, machine: u64, h: u64, to: u64) -> Answer { let w = name_of(s, machine, true)?; connect(s, w, h, to) }
+/// RegLoadKey, RegUnLoadKey, RegSaveKey and RegRestoreKey need SeRestorePrivilege or SeBackupPrivilege, which
+/// Mast's standard user doesn't hold, as on Windows.
+pub fn RegLoadKeyW<S: Sys>(_s: &S, _h: u64, _path: u64, _file: u64) -> Answer { Ok(1314) }
+pub fn RegLoadKeyA<S: Sys>(_s: &S, _h: u64, _path: u64, _file: u64) -> Answer { Ok(1314) }
+pub fn RegUnLoadKeyW<S: Sys>(_s: &S, _h: u64, _path: u64) -> Answer { Ok(1314) }
+pub fn RegSaveKeyW<S: Sys>(_s: &S, _h: u64, _file: u64, _security: u64) -> Answer { Ok(1314) }
+pub fn RegSaveKeyExW<S: Sys>(_s: &S, _h: u64, _file: u64, _security: u64, _flags: u64) -> Answer { Ok(1314) }
+pub fn RegRestoreKeyW<S: Sys>(_s: &S, _h: u64, _file: u64, _flags: u64) -> Answer { Ok(1314) }

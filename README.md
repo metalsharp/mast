@@ -5,10 +5,11 @@ their x86-64 code to arm64, and answers their Windows API calls with arm64 code 
 and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code and never Rosetta.
 
 The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestones
-M0 to M2 of it: the foundations; console programs for x86-64 run in containers; and a translator, ahead of time and
-just in time, with a simulation theorem for its register templates, that runs a Windows build of Clang, 7-Zip's
-command line and zstd. [What M0 showed](docs/m0.md), [what M1 has and lacks](docs/m1.md),
-[what M2 has and lacks](docs/m2.md).
+M0 to M2 of it, and M3 waiting for the owner's word: the foundations; console programs for x86-64 run in containers;
+a translator, ahead of time and just in time, with a simulation theorem for its register templates, that runs a
+Windows build of Clang, 7-Zip's command line and zstd; and threads, processes, pipes, sockets and guest JIT engines,
+which run Node.js with worker threads, LuaJIT and PyPy. [What M0 showed](docs/m0.md),
+[what M1 has and lacks](docs/m1.md), [what M2 has and lacks](docs/m2.md), [what M3 has and lacks](docs/m3.md).
 
 ```sh
 build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
@@ -22,7 +23,7 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, con
 | `include/` | `mast.h`, the framework's C API |
 | `signatures/` | The signature table: one row for each export of each DLL. See its [README](signatures/README.md) |
 | `resources/` | The system layer's registry and files |
-| `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, the translator's programs, and the exit tests of M1 and M2 (`tests/corpus`, with programs downloaded to `build/corpus`) |
+| `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, the translator's programs, the exit tests of M1, M2 and M3 (`tests/corpus` and `tests/stress`, with programs downloaded to `build/corpus` and `build/downloads`), and the speed budgets (`tests/speed`) |
 | `api-layer/` | How Rattle code is compiled, and M0's test of it |
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
 | `tools/` | Scripts to set up |
@@ -54,6 +55,13 @@ tests/conformance/run.sh          # Tier 0 against Microsoft's pages
 tests/framework/run.sh            # the C API, containers and layers
 runtime/test/run.sh               # files and the registry, with each step made to fail
 tests/fuzz/run.sh 2000 1          # damaged programs and registries
+tests/corpus/run.sh               # M2's exit test: zstd, 7-Zip and Clang against the Mac's own
+cpu/test/translator.sh 5000 4     # random runs, translated against interpreted
+tests/threads/run.sh 1            # threads, waits, pools, fibers, and the code cache under a guest JIT
+tests/processes/run.sh            # child processes, pipes, cmd.exe
+tests/sockets/run.sh              # Windows Sockets
+tests/stress/run.sh 3             # M3's exit test: Node.js, LuaJIT and PyPy, three rounds
+tests/speed/budgets.sh            # the speed budgets, measured
 api-layer/build.sh api-layer/m0   # a Windows API function in Rattle, to build/m0.o
 api-layer/build.sh api-layer/numbers
 api-layer/test/run.sh             # calls both from assembly, from C and from many threads

@@ -3,4 +3,4 @@
 
 #include <windows.h>
 __declspec(dllimport) int helper(void);
-int main(void) { MessageBoxA(0, "x", "y", 0); return helper(); }
+int main(void) { UserHandleGrantAccess(0, 0, 0); return helper(); }

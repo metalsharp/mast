@@ -1,0 +1,377 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The rest of advapi32 that programs ask for: Event Tracing for Windows, the event log, and CryptoAPI's hashes.
+//! ETW has no listeners in Mast's container, so providers register and their events are dropped, as Windows
+//! drops events that no session enables. The event log is a text file, `C:\Windows\Logs\Application.log`, a
+//! line for each event. CryptoAPI hashes with the Mac's CommonCrypto; it holds no keys, as a container's user
+//! has none in its key containers.
+
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::text;
+
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_INVALID_HANDLE: u64 = 6;
+const ERROR_MORE_DATA: u64 = 234;
+const ERROR_NO_MORE_ITEMS: u64 = 259;
+const NTE_BAD_HASH: u64 = 0x80090002;
+const NTE_BAD_KEY: u64 = 0x80090003;
+const NTE_BAD_ALGID: u64 = 0x80090008;
+const NTE_BAD_FLAGS: u64 = 0x80090009;
+const NTE_BAD_TYPE: u64 = 0x8009000A;
+const NTE_BAD_HASH_STATE: u64 = 0x8009000C;
+const NTE_NO_KEY: u64 = 0x8009000D;
+const NTE_BAD_UID: u64 = 0x80090001;
+
+/// The provider handle that CryptAcquireContext gives.
+const PROVIDER: u64 = 0x4D415354;
+
+// The objects: each in the runtime's memory, in a list; the guest has their addresses as its handles.
+const O_NEXT: u64 = 0;
+const O_KIND: u64 = 8;
+const O_ALGORITHM: u64 = 16;
+const O_DATA: u64 = 24;
+const O_SIZE: u64 = 32;
+const O_ROOM: u64 = 40;
+const O_DONE: u64 = 48;
+const O_DIGEST: u64 = 64;
+const O_TOTAL: u64 = 128;
+
+const HASH: u64 = 1;
+const EVENT_SOURCE: u64 = 2;
+const PROVIDER_REGISTRATION: u64 = 3;
+
+fn new_object<S: Sys>(s: &S, kind: u64) -> u64 {
+    let o = keep(O_TOTAL);
+    poke(o + O_KIND, kind);
+    poke(o + O_NEXT, s.p(ADVAPI_OBJECTS));
+    s.set_p(ADVAPI_OBJECTS, o);
+    o
+}
+/// An object of a kind, by the handle the guest has, if it is one.
+fn object_of<S: Sys>(s: &S, h: u64, kind: u64) -> Option<u64> {
+    let mut o = s.p(ADVAPI_OBJECTS);
+    while o != 0 { if o == h { return if peek(o + O_KIND) == kind { Some(o) } else { None }; } o = peek(o + O_NEXT); }
+    None
+}
+fn forget<S: Sys>(s: &S, o: u64) {
+    let mut link = 0u64;
+    let mut x = s.p(ADVAPI_OBJECTS);
+    while x != 0 {
+        if x == o {
+            if link == 0 { s.set_p(ADVAPI_OBJECTS, peek(x + O_NEXT)); } else { poke(link + O_NEXT, peek(x + O_NEXT)); }
+            if peek(x + O_DATA) != 0 { give_back(peek(x + O_DATA)); }
+            give_back(x);
+            return;
+        }
+        link = x;
+        x = peek(x + O_NEXT);
+    }
+}
+
+// Event Tracing for Windows.
+
+/// EventRegister: a registration that no session enables, so its callback is never called.
+pub fn EventRegister<S: Sys>(s: &S, provider: u64, _callback: u64, _context: u64, out: u64) -> Answer {
+    if provider == 0 || out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    s.span(provider, 16, READ)?;
+    let o = new_object(s, PROVIDER_REGISTRATION);
+    s.w64(out, o)?;
+    Ok(0)
+}
+pub fn EventUnregister<S: Sys>(s: &S, h: u64) -> Answer {
+    match object_of(s, h, PROVIDER_REGISTRATION) { Some(o) => { forget(s, o); Ok(0) } None => Ok(ERROR_INVALID_HANDLE) }
+}
+pub fn EventSetInformation<S: Sys>(s: &S, h: u64, _class: u64, _info: u64, _size: u64) -> Answer {
+    if object_of(s, h, PROVIDER_REGISTRATION).is_none() { return Ok(ERROR_INVALID_HANDLE); }
+    Ok(0)
+}
+/// EventWrite and its kin: no session is listening, so the event goes nowhere and the call succeeds.
+pub fn EventWrite<S: Sys>(_s: &S, _h: u64, _descriptor: u64, _count: u64, _data: u64) -> Answer { Ok(0) }
+pub fn EventWriteTransfer<S: Sys>(_s: &S, _h: u64, _descriptor: u64, _activity: u64, _related: u64, _count: u64, _data: u64) -> Answer { Ok(0) }
+pub fn EventWriteEx<S: Sys>(_s: &S, _h: u64, _descriptor: u64, _filter: u64, _flags: u64, _activity: u64, _related: u64, _count: u64, _data: u64) -> Answer { Ok(0) }
+pub fn EventWriteString<S: Sys>(_s: &S, _h: u64, _level: u64, _keyword: u64, _text: u64) -> Answer { Ok(0) }
+pub fn EventEnabled<S: Sys>(_s: &S, _h: u64, _descriptor: u64) -> Answer { Ok(0) }
+pub fn EventProviderEnabled<S: Sys>(_s: &S, _h: u64, _level: u64, _keyword: u64) -> Answer { Ok(0) }
+/// EventActivityIdControl: the thread's activity id, which is all zeros until it is set. Partial: one id is
+/// kept for the process, not one for each thread.
+pub fn EventActivityIdControl<S: Sys>(s: &S, code: u64, id: u64) -> Answer {
+    if id == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    match code & 0xFFFFFFFF {
+        // EVENT_ACTIVITY_CTRL_GET_ID 1, SET_ID 2, CREATE_ID 3, GET_SET_ID 4, CREATE_SET_ID 5.
+        1 => s.clear(id, 16)?,
+        2 => { s.span(id, 16, READ)?; }
+        3 | 5 => { let r = scratch(s, 16); s.random(r, 16); poke8(r + 7, (peek8(r + 7) & 0x0F) | 0x40); poke8(r + 8, (peek8(r + 8) & 0x3F) | 0x80); s.give(id, r, 16)?; }
+        4 => { s.span(id, 16, WRITE)?; s.clear(id, 16)?; }
+        _ => return Ok(ERROR_INVALID_PARAMETER),
+    }
+    Ok(0)
+}
+
+// The event log.
+
+const LOG: &[u8] = b"C:\\Windows\\Logs\\Application.log";
+
+fn register_source<S: Sys>(s: &S, server: Wide, name: Wide) -> Answer {
+    // A server that isn't this machine can't be reached.
+    if server.count != 0 && !server.is(b"DESKTOP") && !server.is(b"\\\\DESKTOP") && !server.is(b"localhost") { return fail(s, 1722); }
+    if name.count == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let o = new_object(s, EVENT_SOURCE);
+    let kept = crate::own::keep_wide(name);
+    poke(o + O_DATA, kept.at);
+    poke(o + O_SIZE, kept.count);
+    Ok(o)
+}
+pub fn RegisterEventSourceW<S: Sys>(s: &S, server: u64, name: u64) -> Answer {
+    let w = if server != 0 { s.wide(server)? } else { Wide { at: 0, count: 0 } };
+    if name == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let n = s.wide(name)?;
+    register_source(s, w, n)
+}
+pub fn RegisterEventSourceA<S: Sys>(s: &S, server: u64, name: u64) -> Answer {
+    let w = if server != 0 { narrow_in(s, server)? } else { Wide { at: 0, count: 0 } };
+    if name == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let n = narrow_in(s, name)?;
+    register_source(s, w, n)
+}
+pub fn DeregisterEventSource<S: Sys>(s: &S, h: u64) -> Answer {
+    match object_of(s, h, EVENT_SOURCE) { Some(o) => { forget(s, o); Ok(1) } None => fail(s, ERROR_INVALID_HANDLE) }
+}
+/// ReportEvent: a line in the log of the time, the kind, the source, the event's id and its texts.
+fn report<S: Sys>(s: &S, h: u64, kind: u64, category: u64, id: u64, count: u64, texts: u64, narrow: bool) -> Answer {
+    let Some(o) = object_of(s, h, EVENT_SOURCE) else { return fail(s, ERROR_INVALID_HANDLE); };
+    let mut b = Buffer::new(s);
+    let t = scratch(s, 16);
+    crate::k_text::put_system(t, s.now());
+    let parts = [peek16(t), peek16(t + 2), peek16(t + 6), peek16(t + 8), peek16(t + 10), peek16(t + 12)];
+    let mut i = 0usize;
+    while i < 6 {
+        if parts[i] < 10 { b.unit(48); }
+        b.number(parts[i], true);
+        b.unit(if i < 2 { 45 } else if i == 2 { 32 } else if i < 5 { 58 } else { 32 });
+        i += 1;
+    }
+    b.ascii(match kind & 0xFFFF { 1 => b"Error", 2 => b"Warning", 8 => b"Success Audit", 16 => b"Failure Audit", _ => b"Information" });
+    b.unit(32);
+    b.wide(Wide { at: peek(o + O_DATA), count: peek(o + O_SIZE) });
+    b.ascii(b" event ");
+    b.number(id & 0xFFFF, true);
+    if category & 0xFFFF != 0 { b.ascii(b" category "); b.number(category & 0xFFFF, true); }
+    b.unit(58);
+    let mut k = 0u64;
+    while k < (count & 0xFFFF) {
+        let at = s.r64(texts + 8 * k)?;
+        if at != 0 {
+            b.unit(32);
+            let w = if narrow { narrow_in(s, at)? } else { s.wide(at)? };
+            // A text's line breaks become spaces, so each event keeps to one line.
+            let mut j = 0u64;
+            while j < w.count { let c = w.get(j); b.unit(if c == 13 || c == 10 { 32 } else { c }); j += 1; }
+        }
+        k += 1;
+    }
+    b.unit(13);
+    b.unit(10);
+    let line = b.done();
+    let (bytes, n, _) = text::narrow(s, text::UTF8, line, 63);
+    let folder = ascii(s, b"C:\\Windows\\Logs");
+    crate::shell::make_all(s, folder);
+    let name = ascii(s, LOG);
+    // FILE_APPEND_DATA, shared for reading and writing, opened always.
+    let file = crate::k_files::create_file(s, name, 4 | 0x100000, 3, 4, 0x80)?;
+    if file == 0xFFFFFFFFFFFFFFFF { return Ok(0); }
+    if let Ok(f) = crate::k_files::file_of(s, file) { let _ = crate::file::write(s, f, bytes, n, None); }
+    crate::object::close(s, file);
+    set_last_error(s, 0);
+    Ok(1)
+}
+pub fn ReportEventW<S: Sys>(s: &S, h: u64, kind: u64, category: u64, id: u64, _user: u64, count: u64, _size: u64, texts: u64, _data: u64) -> Answer { report(s, h, kind, category, id, count, texts, false) }
+pub fn ReportEventA<S: Sys>(s: &S, h: u64, kind: u64, category: u64, id: u64, _user: u64, count: u64, _size: u64, texts: u64, _data: u64) -> Answer { report(s, h, kind, category, id, count, texts, true) }
+
+// CryptoAPI: hashes, and the providers' facts.
+
+/// The kind of digest of an ALG_ID: CALG_MD5, CALG_SHA1, CALG_SHA_256, CALG_SHA_384, CALG_SHA_512.
+fn digest_kind(algorithm: u64) -> u64 {
+    match algorithm { 0x8003 => 1, 0x8004 => 2, 0x800C => 3, 0x800D => 4, 0x800E => 5, _ => 0 }
+}
+fn digest_size(kind: u64) -> u64 { match kind { 1 => 16, 2 => 20, 3 => 32, 4 => 48, 5 => 64, _ => 0 } }
+
+/// CryptCreateHash: a hash of an algorithm. Partial: the keyed ones (HMAC, MAC) need a key, which Mast's
+/// providers don't hold.
+pub fn CryptCreateHash<S: Sys>(s: &S, provider: u64, algorithm: u64, key: u64, flags: u64, out: u64) -> Answer {
+    if provider != PROVIDER { return fail(s, NTE_BAD_UID); }
+    if flags != 0 { return fail(s, NTE_BAD_FLAGS); }
+    if key != 0 { return fail(s, NTE_BAD_KEY); }
+    let algorithm = algorithm & 0xFFFFFFFF;
+    if digest_kind(algorithm) == 0 { return fail(s, NTE_BAD_ALGID); }
+    let o = new_object(s, HASH);
+    poke(o + O_ALGORITHM, algorithm);
+    s.w64(out, o)?;
+    Ok(1)
+}
+pub fn CryptHashData<S: Sys>(s: &S, h: u64, from: u64, size: u64, _flags: u64) -> Answer {
+    let Some(o) = object_of(s, h, HASH) else { return fail(s, NTE_BAD_HASH); };
+    if peek(o + O_DONE) != 0 { return fail(s, NTE_BAD_HASH_STATE); }
+    let size = size & 0xFFFFFFFF;
+    if size == 0 { return Ok(1); }
+    let p = s.span(from, size, READ)?;
+    let (have, room) = (peek(o + O_SIZE), peek(o + O_ROOM));
+    if have + size > room {
+        let mut more = if room == 0 { 256 } else { 2 * room };
+        while more < have + size { more = 2 * more; }
+        let new = keep(more);
+        if have != 0 { copy(new, peek(o + O_DATA), have); }
+        if peek(o + O_DATA) != 0 { give_back(peek(o + O_DATA)); }
+        poke(o + O_DATA, new);
+        poke(o + O_ROOM, more);
+    }
+    copy(peek(o + O_DATA) + have, p, size);
+    poke(o + O_SIZE, have + size);
+    Ok(1)
+}
+/// The digest of a hash, made the first time it is asked for; then the hash takes no more data.
+fn finish<S: Sys>(s: &S, o: u64) -> u64 {
+    let kind = digest_kind(peek(o + O_ALGORITHM));
+    if peek(o + O_DONE) == 0 {
+        let at = if peek(o + O_DATA) != 0 { peek(o + O_DATA) } else { o + O_DIGEST };
+        s.digest(kind, 0, 0, at, peek(o + O_SIZE), o + O_DIGEST);
+        poke(o + O_DONE, 1);
+    }
+    digest_size(kind)
+}
+/// Gives bytes as CryptoAPI's Get functions do: the size always, the bytes if they fit.
+fn give_bytes<S: Sys>(s: &S, at: u64, n: u64, to: u64, size_at: u64) -> Answer {
+    if size_at == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let room = s.r32(size_at)?;
+    s.w32(size_at, n)?;
+    if to == 0 { return Ok(1); }
+    if room < n { return fail(s, ERROR_MORE_DATA); }
+    s.give(to, at, n)?;
+    Ok(1)
+}
+pub fn CryptGetHashParam<S: Sys>(s: &S, h: u64, which: u64, to: u64, size_at: u64, flags: u64) -> Answer {
+    let Some(o) = object_of(s, h, HASH) else { return fail(s, NTE_BAD_HASH); };
+    if flags != 0 { return fail(s, NTE_BAD_FLAGS); }
+    let v = scratch(s, 8);
+    match which & 0xFFFFFFFF {
+        // HP_ALGID
+        1 => { poke32(v, peek(o + O_ALGORITHM)); give_bytes(s, v, 4, to, size_at) }
+        // HP_HASHVAL
+        2 => { let n = if to == 0 { digest_size(digest_kind(peek(o + O_ALGORITHM))) } else { finish(s, o) }; give_bytes(s, o + O_DIGEST, n, to, size_at) }
+        // HP_HASHSIZE
+        4 => { poke32(v, digest_size(digest_kind(peek(o + O_ALGORITHM)))); give_bytes(s, v, 4, to, size_at) }
+        _ => fail(s, NTE_BAD_TYPE),
+    }
+}
+/// CryptSetHashParam: HP_HASHVAL sets the digest, as one signs a digest made elsewhere.
+pub fn CryptSetHashParam<S: Sys>(s: &S, h: u64, which: u64, from: u64, flags: u64) -> Answer {
+    let Some(o) = object_of(s, h, HASH) else { return fail(s, NTE_BAD_HASH); };
+    if flags != 0 { return fail(s, NTE_BAD_FLAGS); }
+    if which & 0xFFFFFFFF != 2 { return fail(s, NTE_BAD_TYPE); }
+    let n = digest_size(digest_kind(peek(o + O_ALGORITHM)));
+    copy(o + O_DIGEST, s.span(from, n, READ)?, n);
+    poke(o + O_DONE, 1);
+    Ok(1)
+}
+pub fn CryptDuplicateHash<S: Sys>(s: &S, h: u64, _reserved: u64, _flags: u64, out: u64) -> Answer {
+    let Some(o) = object_of(s, h, HASH) else { return fail(s, NTE_BAD_HASH); };
+    let c = new_object(s, HASH);
+    let next = peek(c + O_NEXT);
+    copy(c, o, O_TOTAL);
+    poke(c + O_NEXT, next);
+    if peek(o + O_DATA) != 0 { let d = keep(peek(o + O_ROOM)); copy(d, peek(o + O_DATA), peek(o + O_SIZE)); poke(c + O_DATA, d); }
+    s.w64(out, c)?;
+    Ok(1)
+}
+pub fn CryptDestroyHash<S: Sys>(s: &S, h: u64) -> Answer {
+    match object_of(s, h, HASH) { Some(o) => { forget(s, o); Ok(1) } None => fail(s, NTE_BAD_HASH) }
+}
+/// The keys. Mast's providers have no key containers and make no keys, so there is never a key to use: these
+/// functions are partial, and a key handle is always a bad one.
+pub fn CryptGetUserKey<S: Sys>(s: &S, provider: u64, _spec: u64, _out: u64) -> Answer {
+    if provider != PROVIDER { return fail(s, NTE_BAD_UID); }
+    fail(s, NTE_NO_KEY)
+}
+pub fn CryptDestroyKey<S: Sys>(s: &S, _key: u64) -> Answer { fail(s, NTE_BAD_KEY) }
+pub fn CryptExportKey<S: Sys>(s: &S, _key: u64, _with: u64, _kind: u64, _flags: u64, _to: u64, _size: u64) -> Answer { fail(s, NTE_BAD_KEY) }
+pub fn CryptDecrypt<S: Sys>(s: &S, _key: u64, _hash: u64, _last: u64, _flags: u64, _data: u64, _size: u64) -> Answer { fail(s, NTE_BAD_KEY) }
+pub fn CryptEncrypt<S: Sys>(s: &S, _key: u64, _hash: u64, _last: u64, _flags: u64, _data: u64, _size: u64, _room: u64) -> Answer { fail(s, NTE_BAD_KEY) }
+pub fn CryptSignHashW<S: Sys>(s: &S, h: u64, _spec: u64, _description: u64, _flags: u64, _to: u64, _size: u64) -> Answer {
+    if object_of(s, h, HASH).is_none() { return fail(s, NTE_BAD_HASH); }
+    fail(s, NTE_NO_KEY)
+}
+pub fn CryptSignHashA<S: Sys>(s: &S, h: u64, spec: u64, description: u64, flags: u64, to: u64, size: u64) -> Answer { CryptSignHashW(s, h, spec, description, flags, to, size) }
+
+/// The providers that CryptEnumProviders lists: their names and types.
+const PROVIDERS: [(&[u8], u64); 4] = [
+    (b"Microsoft Base Cryptographic Provider v1.0", 1),
+    (b"Microsoft Enhanced Cryptographic Provider v1.0", 1),
+    (b"Microsoft Enhanced RSA and AES Cryptographic Provider", 24),
+    (b"Microsoft Strong Cryptographic Provider", 1),
+];
+fn enum_providers<S: Sys>(s: &S, index: u64, kind: u64, to: u64, size_at: u64, narrow: bool) -> Answer {
+    let index = index & 0xFFFFFFFF;
+    if index as usize >= PROVIDERS.len() { return fail(s, ERROR_NO_MORE_ITEMS); }
+    let (name, t) = PROVIDERS[index as usize];
+    s.want32(kind, t)?;
+    let w = ascii(s, name);
+    let (at, n) = if narrow { let (a, n, _) = text::narrow(s, text::ANSI, w, 63); let c = scratch(s, n + 1); copy(c, a, n); poke8(c + n, 0); (c, n + 1) }
+        else { let c = scratch(s, 2 * w.count + 2); copy(c, w.at, 2 * w.count); poke16(c + 2 * w.count, 0); (c, 2 * w.count + 2) };
+    give_bytes(s, at, n, to, size_at)
+}
+pub fn CryptEnumProvidersW<S: Sys>(s: &S, index: u64, _reserved: u64, _flags: u64, kind: u64, to: u64, size: u64) -> Answer { enum_providers(s, index, kind, to, size, false) }
+pub fn CryptEnumProvidersA<S: Sys>(s: &S, index: u64, _reserved: u64, _flags: u64, kind: u64, to: u64, size: u64) -> Answer { enum_providers(s, index, kind, to, size, true) }
+
+/// The algorithms the provider lists for PP_ENUMALGS: its id, its bits, its name.
+const ALGORITHMS: [(u64, u64, &[u8]); 5] = [(0x8003, 128, b"MD5"), (0x8004, 160, b"SHA-1"), (0x800C, 256, b"SHA-256"), (0x800D, 384, b"SHA-384"), (0x800E, 512, b"SHA-512")];
+
+pub fn CryptGetProvParam<S: Sys>(s: &S, provider: u64, which: u64, to: u64, size_at: u64, flags: u64) -> Answer {
+    if provider != PROVIDER { return fail(s, NTE_BAD_UID); }
+    let v = scratch(s, 64);
+    match which & 0xFFFFFFFF {
+        // PP_ENUMALGS: with CRYPT_FIRST, from the start.
+        1 => {
+            if flags & 1 != 0 { s.set_p(ALGORITHM_AT, 0); }
+            let i = s.p(ALGORITHM_AT);
+            if i as usize >= ALGORITHMS.len() { return fail(s, ERROR_NO_MORE_ITEMS); }
+            let (id, bits, name) = ALGORITHMS[i as usize];
+            crate::own::fill(v, 0, 32);
+            poke32(v, id);
+            poke32(v + 4, bits);
+            poke32(v + 8, name.len() as u64 + 1);
+            let mut k = 0usize;
+            while k < name.len() { poke8(v + 12 + k as u64, name[k] as u64); k += 1; }
+            let r = give_bytes(s, v, 32, to, size_at)?;
+            if r == 1 && to != 0 { s.set_p(ALGORITHM_AT, i + 1); }
+            Ok(r)
+        }
+        // PP_ENUMCONTAINERS: there are none.
+        2 => fail(s, ERROR_NO_MORE_ITEMS),
+        // PP_IMPTYPE: CRYPT_IMPL_SOFTWARE.
+        3 => { poke32(v, 2); give_bytes(s, v, 4, to, size_at) }
+        // PP_NAME
+        4 => {
+            let last = 3usize;
+            let name = PROVIDERS[last].0;
+            let mut k = 0usize;
+            while k < name.len() { poke8(v + k as u64, name[k] as u64); k += 1; }
+            poke8(v + name.len() as u64, 0);
+            give_bytes(s, v, name.len() as u64 + 1, to, size_at)
+        }
+        // PP_VERSION: 2.0.
+        5 => { poke32(v, 0x200); give_bytes(s, v, 4, to, size_at) }
+        // PP_CONTAINER, PP_UNIQUE_CONTAINER: the default container's name, which is empty.
+        6 | 36 => { poke8(v, 0); give_bytes(s, v, 1, to, size_at) }
+        // PP_PROVTYPE: PROV_RSA_FULL.
+        16 => { poke32(v, 1); give_bytes(s, v, 4, to, size_at) }
+        _ => fail(s, NTE_BAD_TYPE),
+    }
+}
+pub fn CryptGetDefaultProviderW<S: Sys>(s: &S, kind: u64, _reserved: u64, _flags: u64, to: u64, size: u64) -> Answer {
+    let i = match kind & 0xFFFFFFFF { 1 => 3, 24 => 2, _ => return fail(s, NTE_BAD_TYPE) };
+    enum_providers(s, i, 0, to, size, false)
+}

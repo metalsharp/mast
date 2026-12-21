@@ -647,7 +647,7 @@ pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64
             b.wide(path);
             b.unit(0);
         }
-        36 => b.u32(peek32(vm::SHARED + 0x330)),
+        36 => b.u32(crate::rtl::cookie(s)),
         _ => return Ok(INVALID_INFO_CLASS),
     }
     whole(s, &b, to, size, got)
@@ -742,3 +742,93 @@ pub fn NtRaiseException<S: Sys>(s: &S, record: u64, context: u64, _first: u64) -
     exception::dispatch(s, r, c)
 }
 pub fn NtFlushInstructionCache<S: Sys>(_s: &S, _handle: u64, _at: u64, _size: u64) -> Answer { Ok(SUCCESS) }
+
+// Volumes and devices.
+
+/// NtQueryVolumeInformationFile: FileFsVolumeInformation 1, FileFsSizeInformation 3, FileFsDeviceInformation 4,
+/// FileFsAttributeInformation 5, FileFsFullSizeInformation 7 and FileFsSectorSizeInformation 11 of the volume a
+/// handle's file is on.
+pub fn NtQueryVolumeInformationFile<S: Sys>(s: &S, handle: u64, io: u64, to: u64, size: u64, class: u64) -> Answer {
+    let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
+    let device = peek(o + file::DEVICE);
+    let fd = peek(o + file::FD);
+    let mut b = Buffer::new(s);
+    let fixed;
+    match class & 0xFFFFFFFF {
+        1 => {
+            let volume = if device == 0 { match s.stat_open(fd) { Ok(st) => st.volume, Err(_) => 0 } } else { 0 };
+            b.u64(0);
+            b.u32(volume & 0xFFFFFFFF);
+            b.u32(0);
+            b.byte(0);
+            b.byte(0);
+            fixed = 18;
+        }
+        3 | 7 => {
+            if device != 0 { return Ok(INVALID_DEVICE_REQUEST); }
+            let (whole, left) = s.space(fd);
+            b.u64(whole / 4096);
+            b.u64(left / 4096);
+            if class & 0xFFFFFFFF == 7 { b.u64(left / 4096); }
+            b.u32(8);
+            b.u32(512);
+            fixed = b.size;
+        }
+        4 => {
+            // FILE_DEVICE_DISK, FILE_DEVICE_CONSOLE, FILE_DEVICE_NAMED_PIPE, FILE_DEVICE_NULL.
+            let kind = if device == 0 { 7 } else if device == path::CONSOLE_IN || device == path::CONSOLE_OUT { 0x50 } else if device == path::PIPE_DEVICE { 0x11 } else if device == path::NULL_DEVICE { 0x15 } else { 0x12 };
+            b.u32(kind);
+            b.u32(0);
+            fixed = 8;
+        }
+        5 => {
+            if device != 0 { return Ok(INVALID_DEVICE_REQUEST); }
+            // FILE_CASE_PRESERVED_NAMES and FILE_UNICODE_ON_DISK, as GetVolumeInformation says.
+            b.u32(6);
+            b.u32(255);
+            b.u32(8);
+            b.ascii(b"NTFS");
+            fixed = 12;
+        }
+        11 => {
+            if device != 0 { return Ok(INVALID_DEVICE_REQUEST); }
+            b.u32(512);
+            b.u32(4096);
+            b.u32(4096);
+            b.u32(4096);
+            b.u32(0);
+            b.u32(0);
+            b.u32(0);
+            fixed = 28;
+        }
+        _ => return Ok(INVALID_INFO_CLASS),
+    }
+    let size = size & 0xFFFFFFFF;
+    if size < fixed { return Ok(INFO_LENGTH_MISMATCH); }
+    let n = if size < b.size { size } else { b.size };
+    s.give(to, b.at, n)?;
+    io_status(s, io, if size < b.size { BUFFER_OVERFLOW } else { SUCCESS }, n)
+}
+/// The control codes of files and devices that Mast answers: FSCTL_GET_REPARSE_POINT finds none, since the
+/// Mac's links aren't reparse points to programs yet; FSCTL_SET_SPARSE is taken, as the Mac's files are sparse
+/// already. Others are refused as a device that doesn't know them refuses them. The status and the bytes given.
+pub fn control<S: Sys>(s: &S, handle: u64, code: u64, _input: u64, _input_size: u64, _output: u64, _output_size: u64) -> Result<(u64, u64), Fault> {
+    let o = match object::any(s, handle) { Ok(o) => o, Err(e) => return Ok((e, 0)) };
+    if peek(o + object::TYPE) != FILE { return Ok((OBJECT_TYPE_MISMATCH, 0)); }
+    let device = peek(o + file::DEVICE);
+    Ok(match code & 0xFFFFFFFF {
+        0x900A8 => if device == 0 { (NOT_A_REPARSE_POINT, 0) } else { (INVALID_DEVICE_REQUEST, 0) },
+        0x900C4 => if device == 0 { (SUCCESS, 0) } else { (INVALID_DEVICE_REQUEST, 0) },
+        _ => (INVALID_DEVICE_REQUEST, 0),
+    })
+}
+/// NtDeviceIoControlFile and NtFsControlFile. Partial: as `control`; what it does is done before it returns, so
+/// the event and the APC aren't used.
+pub fn NtDeviceIoControlFile<S: Sys>(s: &S, handle: u64, event: u64, _apc: u64, _context: u64, io: u64, code: u64, input: u64, input_size: u64, output: u64, output_size: u64) -> Answer {
+    let (status, n) = control(s, handle, code, input, input_size, output, output_size)?;
+    if status & 0xC0000000 != 0xC0000000 && event != 0 { let _ = set_event(s, event, 1, 0)?; }
+    io_status(s, io, status, n)
+}
+pub fn NtFsControlFile<S: Sys>(s: &S, handle: u64, event: u64, apc: u64, context: u64, io: u64, code: u64, input: u64, input_size: u64, output: u64, output_size: u64) -> Answer {
+    NtDeviceIoControlFile(s, handle, event, apc, context, io, code, input, input_size, output, output_size)
+}

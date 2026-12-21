@@ -1,0 +1,948 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! iphlpapi.dll, the IP Helper: the Mac's network interfaces and their addresses as Windows describes them, from
+//! the host's getifaddrs. An interface keeps its host name (en0, lo0) as its name and its alias; its index is the
+//! host's; its LUID is made of its index and its type; its GUID is Mast's own of its index. The host doesn't say
+//! which servers of names and which gateways an interface has, so none are given.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
+use crate::state::*;
+use crate::text;
+use crate::winsock::{NET_ADDRESS_TO_TEXT, NET_CLOSE, NET_CONNECT, NET_FREE_INTERFACES, NET_INTERFACES, NET_OWN_NAME, NET_SOCKET};
+
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
+const ERROR_BUFFER_OVERFLOW: u64 = 111;
+const ERROR_NO_DATA: u64 = 232;
+const ERROR_NOT_FOUND: u64 = 1168;
+const ERROR_FILE_NOT_FOUND: u64 = 2;
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
+const ERROR_NOT_SUPPORTED: u64 = 50;
+const ERROR_NETWORK_UNREACHABLE: u64 = 1231;
+
+const AF_UNSPEC: u64 = 0;
+const AF_INET: u64 = 2;
+const AF_INET6: u64 = 23;
+const HOST_INET6: u64 = 30;
+const HOST_LINK: u64 = 18;
+
+const IF_TYPE_OTHER: u64 = 1;
+const IF_TYPE_ETHERNET: u64 = 6;
+const IF_TYPE_LOOPBACK: u64 = 24;
+const IF_TYPE_TUNNEL: u64 = 131;
+
+/// The host's flags of an interface.
+const IFF_UP: u64 = 1;
+const IFF_LOOPBACK: u64 = 8;
+const IFF_POINTOPOINT: u64 = 0x10;
+const IFF_RUNNING: u64 = 0x40;
+
+/// An interface as Mast gathers it: the host's name, a C string in its list; its index; the host's flags; its
+/// type as Windows names it; its MTU; its hardware address and its length; the host's if_data; and its speed.
+const I_NAME: u64 = 0;
+const I_INDEX: u64 = 8;
+const I_FLAGS: u64 = 16;
+const I_TYPE: u64 = 24;
+const I_MTU: u64 = 32;
+const I_MAC: u64 = 40;
+const I_MAC_LENGTH: u64 = 48;
+const I_DATA: u64 = 56;
+const I_SPEED: u64 = 64;
+const I_SIZE: u64 = 72;
+const MOST: u64 = 128;
+
+/// The host's interfaces, while their list is held: where the records are, how many, and the list to free.
+struct Interfaces { at: u64, count: u64, list: u64 }
+
+fn gather<S: Sys>(s: &S) -> Option<Interfaces> {
+    let head = scratch(s, 8);
+    poke(head, 0);
+    if s.net(NET_INTERFACES, head, 0, 0, 0, 0, 0).is_err() { return None; }
+    let list = peek(head);
+    let at = scratch(s, I_SIZE * MOST);
+    let mut count = 0u64;
+    let mut e = list;
+    while e != 0 && count < MOST {
+        let a = peek(e + 24);
+        if a != 0 && peek8(a + 1) == HOST_LINK {
+            let r = at + I_SIZE * count;
+            fill(r, 0, I_SIZE);
+            let flags = peek32(e + 16);
+            let data = peek(e + 48);
+            let host_type = peek8(a + 4);
+            poke(r + I_NAME, peek(e + 8));
+            poke(r + I_INDEX, peek16(a + 2));
+            poke(r + I_FLAGS, flags);
+            poke(r + I_TYPE, if flags & IFF_LOOPBACK != 0 || host_type == 24 { IF_TYPE_LOOPBACK } else if host_type == 6 { IF_TYPE_ETHERNET }
+                else if flags & IFF_POINTOPOINT != 0 { IF_TYPE_TUNNEL } else { IF_TYPE_OTHER });
+            // sockaddr_dl: the name's length at 5 and the address's at 6, both from 8.
+            let (name_length, mac_length) = (peek8(a + 5), least(peek8(a + 6), 8));
+            copy(r + I_MAC, a + 8 + name_length, mac_length);
+            poke(r + I_MAC_LENGTH, mac_length);
+            poke(r + I_DATA, data);
+            // if_data: its MTU at 8 and its rate in bits at 16.
+            if data != 0 { poke(r + I_MTU, peek32(data + 8)); poke(r + I_SPEED, peek32(data + 16)); }
+            if peek(r + I_MTU) == 0 { poke(r + I_MTU, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 16384 } else { 1500 }); }
+            if peek(r + I_SPEED) == 0 { poke(r + I_SPEED, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 1073741824 } else { 1000000000 }); }
+            count += 1;
+        }
+        e = peek(e);
+    }
+    Some(Interfaces { at, count, list })
+}
+fn release<S: Sys>(s: &S, i: &Interfaces) { let _ = s.net(NET_FREE_INTERFACES, i.list, 0, 0, 0, 0, 0); }
+
+fn c_length(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } n }
+/// Whether two C strings are the same.
+fn same_name(a: u64, b: u64) -> bool {
+    let n = c_length(a);
+    n == c_length(b) && crate::own::same(a, b, n)
+}
+/// An interface's name in UTF-16.
+fn name_of<S: Sys>(s: &S, r: u64) -> Wide { let (w, _) = text::widen(s, text::UTF8, peek(r + I_NAME), c_length(peek(r + I_NAME))); w }
+fn is_up(r: u64) -> bool { peek(r + I_FLAGS) & (IFF_UP | IFF_RUNNING) == (IFF_UP | IFF_RUNNING) }
+fn luid(r: u64) -> u64 { (peek(r + I_INDEX) << 24) | (peek(r + I_TYPE) << 48) }
+
+/// The record of an interface by its index or its LUID, or 0.
+fn by_index(i: &Interfaces, index: u64) -> u64 {
+    let mut k = 0u64;
+    while k < i.count { let r = i.at + I_SIZE * k; if peek(r + I_INDEX) == index { return r; } k += 1; }
+    0
+}
+fn by_luid(i: &Interfaces, value: u64) -> u64 {
+    let mut k = 0u64;
+    while k < i.count { let r = i.at + I_SIZE * k; if luid(r) == value { return r; } k += 1; }
+    0
+}
+fn by_name<S: Sys>(s: &S, i: &Interfaces, name: Wide) -> u64 {
+    let mut k = 0u64;
+    while k < i.count {
+        let r = i.at + I_SIZE * k;
+        let w = name_of(s, r);
+        if w.count == name.count && crate::own::same(w.at, name.at, 2 * w.count) { return r; }
+        k += 1;
+    }
+    0
+}
+
+/// The IPv4 and IPv6 addresses of the host's list that are an interface's, by their entries of the list, that
+/// `family` (Windows') takes.
+fn addresses_of(i: &Interfaces, r: u64, family: u64, each: u64) -> u64 {
+    let mut n = 0u64;
+    let mut e = i.list;
+    while e != 0 && n < 64 {
+        let a = peek(e + 24);
+        if a != 0 && same_name(peek(e + 8), peek(r + I_NAME)) {
+            let f = peek8(a + 1);
+            if (f == AF_INET && family != AF_INET6) || (f == HOST_INET6 && family != AF_INET) { poke(each + 8 * n, e); n += 1; }
+        }
+        e = peek(e);
+    }
+    n
+}
+/// How many bits a host's netmask has.
+fn prefix_length(mask: u64) -> u64 {
+    if mask == 0 { return 0; }
+    let (from, size) = if peek8(mask + 1) == HOST_INET6 { (8u64, 16u64) } else { (4u64, 4u64) };
+    let mut bits = 0u64;
+    let mut k = 0u64;
+    while k < size && k + from < most(peek8(mask), from + size) {
+        let mut byte = peek8(mask + from + k);
+        while byte != 0 { bits += byte & 1; byte >>= 1; }
+        k += 1;
+    }
+    bits
+}
+/// Writes Windows' form of a host's address at `to` in the runtime's memory: how many bytes.
+fn convert(h: u64, to: u64) -> u64 {
+    if peek8(h + 1) == HOST_INET6 {
+        fill(to, 0, 28);
+        poke16(to, AF_INET6);
+        copy(to + 2, h + 2, 26);
+        28
+    } else {
+        fill(to, 0, 16);
+        poke16(to, AF_INET);
+        copy(to + 2, h + 2, 6);
+        16
+    }
+}
+/// An IPv6 address's scope as Windows' prefix and suffix origins give it: link-local, or not.
+fn link_local(h: u64) -> bool { peek8(h + 1) == HOST_INET6 && peek8(h + 8) == 0xFE && peek8(h + 9) & 0xC0 == 0x80 }
+
+/// Mast's GUID of an interface: 4D617374-6966-4000-8000-00000000IIII, in the order of a GUID's bytes.
+fn guid_of(index: u64, to: u64) {
+    poke32(to, 0x4D617374);
+    poke16(to + 4, 0x6966);
+    poke16(to + 6, 0x4000);
+    poke8(to + 8, 0x80);
+    fill(to + 9, 0, 5);
+    poke8(to + 14, (index >> 8) & 0xFF);
+    poke8(to + 15, index & 0xFF);
+}
+/// The GUID's text in ANSI, with braces, at `to`: 38 bytes and a zero.
+fn guid_text(index: u64, to: u64) {
+    let start = b"{4D617374-6966-4000-8000-00000000";
+    let mut k = 0usize;
+    while k < start.len() { poke8(to + k as u64, start[k] as u64); k += 1; }
+    let digits = b"0123456789ABCDEF";
+    let mut d = 0u64;
+    while d < 4 { poke8(to + 33 + d, digits[((index >> (12 - 4 * d)) & 15) as usize] as u64); d += 1; }
+    poke8(to + 37, 125);
+    poke8(to + 38, 0);
+}
+/// The index of a GUID of Mast's, or None.
+fn index_of_guid(at: u64) -> Option<u64> {
+    if peek32(at) != 0x4D617374 || peek16(at + 4) != 0x6966 || peek16(at + 6) != 0x4000 || peek8(at + 8) != 0x80 { return None; }
+    Some((peek8(at + 14) << 8) | peek8(at + 15))
+}
+
+// GetAdaptersAddresses.
+
+const ADAPTER: u64 = 448;
+const UNICAST: u64 = 64;
+const PREFIX: u64 = 40;
+
+/// GetAdaptersAddresses. Partial: no servers of names, gateways, WINS servers, anycast or multicast addresses,
+/// and no DNS suffixes, since the host doesn't tell them for an interface.
+pub fn GetAdaptersAddresses<S: Sys>(s: &S, family: u64, flags: u64, _reserved: u64, to: u64, size_at: u64) -> Answer {
+    let family = family & 0xFFFFFFFF;
+    if size_at == 0 || (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) { return Ok(ERROR_INVALID_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = adapters(s, &i, family, flags & 0xFFFFFFFF, to, size_at);
+    release(s, &i);
+    r
+}
+fn adapters<S: Sys>(s: &S, i: &Interfaces, family: u64, flags: u64, to: u64, size_at: u64) -> Answer {
+    let skip_unicast = flags & 1 != 0;
+    let with_prefixes = flags & 0x10 != 0;
+    let skip_friendly = flags & 0x20 != 0;
+    // What it takes: the adapters, then their addresses and prefixes, then their texts, each part aligned to 8.
+    let mut need = 0u64;
+    let mut listed = 0u64;
+    let each = scratch(s, 8 * 64);
+    let mut k = 0u64;
+    while k < i.count {
+        let r = i.at + I_SIZE * k;
+        let n = addresses_of(i, r, family, each);
+        if family == AF_UNSPEC || n != 0 {
+            listed += 1;
+            need += ADAPTER;
+            if !skip_unicast { need += n * (UNICAST + 32); }
+            if with_prefixes { need += n * (PREFIX + 32); }
+            let name = name_of(s, r);
+            // The adapter's GUID in ANSI, its empty DNS suffix, its description and its friendly name.
+            need += 40 + 8 + 2 * (2 * name.count + 2) + 8;
+        }
+        k += 1;
+    }
+    if listed == 0 { return Ok(ERROR_NO_DATA); }
+    let room = s.r32(size_at)?;
+    if to == 0 || room < need { s.w32(size_at, need)?; return Ok(ERROR_BUFFER_OVERFLOW); }
+    let base = s.span(to, need, WRITE)?;
+    fill(base, 0, need);
+    // Where the next of each kind goes, as offsets from `to`.
+    let mut next = ADAPTER * listed;
+    let mut a = 0u64;
+    let mut previous = 0u64;
+    k = 0;
+    while k < i.count {
+        let r = i.at + I_SIZE * k;
+        let n = addresses_of(i, r, family, each);
+        k += 1;
+        if !(family == AF_UNSPEC || n != 0) { continue; }
+        let p = base + ADAPTER * a;
+        if previous != 0 { poke(previous + 8, to + ADAPTER * a); }
+        previous = p;
+        a += 1;
+        poke32(p, ADAPTER);
+        poke32(p + 4, peek(r + I_INDEX));
+        // The texts.
+        guid_text(peek(r + I_INDEX), base + next);
+        poke(p + 16, to + next);
+        next += 40;
+        poke(p + 56, to + next);
+        next += 8;
+        let name = name_of(s, r);
+        copy(base + next, name.at, 2 * name.count);
+        poke(p + 64, to + next);
+        next += 2 * name.count + 2;
+        copy(base + next, name.at, 2 * name.count);
+        poke(p + 72, if skip_friendly { to + next - 2 * name.count - 2 } else { to + next });
+        next += 2 * name.count + 2;
+        next = (next + 7) & !7;
+        copy(p + 80, r + I_MAC, peek(r + I_MAC_LENGTH));
+        poke32(p + 88, peek(r + I_MAC_LENGTH));
+        poke32(p + 96, peek(r + I_MTU));
+        poke32(p + 100, peek(r + I_TYPE));
+        poke32(p + 104, if is_up(r) { 1 } else { 2 });
+        poke32(p + 108, peek(r + I_INDEX));
+        // The zones: the interface's index for link and subnet, 1 for the others.
+        let mut z = 0u64;
+        while z < 16 { poke32(p + 112 + 4 * z, if z == 1 || z == 2 { peek(r + I_INDEX) } else if z == 0 || z == 15 { 0 } else { 1 }); z += 1; }
+        poke(p + 184, peek(r + I_SPEED));
+        poke(p + 192, peek(r + I_SPEED));
+        poke32(p + 216, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 75 } else { 25 });
+        poke32(p + 220, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 75 } else { 25 });
+        poke(p + 224, luid(r));
+        poke32(p + 248, 1);
+        guid_of(peek(r + I_INDEX), p + 252);
+        // NET_IF_CONNECTION_DEDICATED, and TUNNEL_TYPE_NONE.
+        poke32(p + 268, 1);
+        let mut has4 = false;
+        let mut has6 = false;
+        let mut first_unicast = 0u64;
+        let mut first_prefix = 0u64;
+        let mut last_unicast = 0u64;
+        let mut last_prefix = 0u64;
+        let mut j = 0u64;
+        while j < n {
+            let e = peek(each + 8 * j);
+            let h = peek(e + 24);
+            if peek8(h + 1) == AF_INET { has4 = true; } else { has6 = true; }
+            if !skip_unicast {
+                let u = base + next;
+                poke32(u, UNICAST);
+                // IP_ADAPTER_ADDRESS_DNS_ELIGIBLE, unless it is a loopback's or a link's own.
+                poke32(u + 4, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK || link_local(h) { 0 } else { 1 });
+                let sa = u + UNICAST;
+                let size = convert(h, sa);
+                poke(u + 16, to + next + UNICAST);
+                poke32(u + 24, size);
+                let (prefix_origin, suffix_origin) = if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { (2, 2) } else if link_local(h) { (2, 4) }
+                    else if peek8(h + 1) == AF_INET { (3, 3) } else { (4, 5) };
+                poke32(u + 32, prefix_origin);
+                poke32(u + 36, suffix_origin);
+                // IpDadStatePreferred, and lifetimes without end.
+                poke32(u + 40, 4);
+                poke32(u + 44, 0xFFFFFFFF);
+                poke32(u + 48, 0xFFFFFFFF);
+                poke32(u + 52, 0xFFFFFFFF);
+                poke8(u + 56, prefix_length(peek(e + 32)));
+                if last_unicast != 0 { poke(last_unicast + 8, to + next); } else { first_unicast = to + next; }
+                last_unicast = u;
+                next += UNICAST + 32;
+            }
+            if with_prefixes {
+                let q = base + next;
+                poke32(q, PREFIX);
+                let sa = q + PREFIX;
+                let size = convert(h, sa);
+                // The network: the address with the bits past the prefix cleared.
+                let bits = prefix_length(peek(e + 32));
+                let (from, length) = if size == 28 { (8u64, 16u64) } else { (4u64, 4u64) };
+                let mut b = 0u64;
+                while b < length {
+                    let keep_bits = if bits >= 8 * (b + 1) { 8 } else if bits > 8 * b { bits - 8 * b } else { 0 };
+                    let mask = if keep_bits == 8 { 0xFF } else { (0xFF00 >> keep_bits) & 0xFF };
+                    poke8(sa + from + b, peek8(sa + from + b) & mask);
+                    b += 1;
+                }
+                if size == 28 { poke32(sa + 24, 0); }
+                poke(q + 16, to + next + PREFIX);
+                poke32(q + 24, size);
+                poke32(q + 32, bits);
+                if last_prefix != 0 { poke(last_prefix + 8, to + next); } else { first_prefix = to + next; }
+                last_prefix = q;
+                next += PREFIX + 32;
+            }
+            j += 1;
+        }
+        poke(p + 24, first_unicast);
+        poke(p + 176, first_prefix);
+        // IP_ADAPTER_IPV4_ENABLED and IP_ADAPTER_IPV6_ENABLED.
+        poke32(p + 92, (if has4 { 0x80 } else { 0 }) | if has6 { 0x100 } else { 0 });
+    }
+    s.w32(size_at, need)?;
+    Ok(0)
+}
+
+/// GetAdaptersInfo: the old list, of IPv4 only. Partial: no gateways, DHCP servers or WINS servers.
+pub fn GetAdaptersInfo<S: Sys>(s: &S, to: u64, size_at: u64) -> Answer {
+    if size_at == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = adapters_info(s, &i, to, size_at);
+    release(s, &i);
+    r
+}
+fn adapters_info<S: Sys>(s: &S, i: &Interfaces, to: u64, size_at: u64) -> Answer {
+    const INFO: u64 = 704;
+    let each = scratch(s, 8 * 64);
+    let mut listed = 0u64;
+    let mut extra = 0u64;
+    let mut k = 0u64;
+    while k < i.count {
+        let r = i.at + I_SIZE * k;
+        let n = addresses_of(i, r, AF_INET, each);
+        if n != 0 && peek(r + I_TYPE) != IF_TYPE_LOOPBACK { listed += 1; if n > 1 { extra += n - 1; } }
+        k += 1;
+    }
+    if listed == 0 { return Ok(ERROR_NO_DATA); }
+    let need = INFO * listed + 48 * extra;
+    let room = s.r32(size_at)?;
+    if to == 0 || room < need { s.w32(size_at, need)?; return Ok(ERROR_BUFFER_OVERFLOW); }
+    let base = s.span(to, need, WRITE)?;
+    fill(base, 0, need);
+    let mut more = INFO * listed;
+    let mut a = 0u64;
+    k = 0;
+    while k < i.count {
+        let r = i.at + I_SIZE * k;
+        let n = addresses_of(i, r, AF_INET, each);
+        k += 1;
+        if n == 0 || peek(r + I_TYPE) == IF_TYPE_LOOPBACK { continue; }
+        let p = base + INFO * a;
+        if a + 1 < listed { poke(p, to + INFO * (a + 1)); }
+        poke32(p + 8, peek(r + I_INDEX));
+        guid_text(peek(r + I_INDEX), p + 12);
+        let name_length = c_length(peek(r + I_NAME));
+        copy(p + 272, peek(r + I_NAME), least(name_length, 131));
+        poke32(p + 404, peek(r + I_MAC_LENGTH));
+        copy(p + 408, r + I_MAC, peek(r + I_MAC_LENGTH));
+        poke32(p + 416, peek(r + I_INDEX));
+        // MIB_IF_TYPE_ETHERNET 6, or MIB_IF_TYPE_OTHER 1.
+        poke32(p + 420, if peek(r + I_TYPE) == IF_TYPE_ETHERNET { 6 } else { 1 });
+        poke32(p + 424, 1);
+        let mut j = 0u64;
+        let mut last = 0u64;
+        while j < n {
+            let e = peek(each + 8 * j);
+            let item = if j == 0 { p + 440 } else { let x = base + more; more += 48; x };
+            if j == 0 { poke(p + 432, to + 440 + INFO * a); }
+            if last != 0 { poke(last, to + (item - base)); }
+            dotted(s, peek(e + 24) + 4, item + 8);
+            if peek(e + 32) != 0 { dotted(s, peek(e + 32) + 4, item + 24); }
+            poke32(item + 40, peek(r + I_INDEX));
+            last = item;
+            j += 1;
+        }
+        // No gateway, DHCP server or WINS server: their strings say none.
+        dotted_zero(p + 488 + 8);
+        dotted_zero(p + 488 + 24);
+        dotted_zero(p + 536 + 8);
+        dotted_zero(p + 536 + 24);
+        a += 1;
+    }
+    s.w32(size_at, need)?;
+    Ok(0)
+}
+/// An IPv4 address of four bytes at `from`, as dotted text in 16 bytes at `to`.
+fn dotted<S: Sys>(s: &S, from: u64, to: u64) {
+    let mut b = Buffer::new(s);
+    let mut k = 0u64;
+    while k < 4 { if k != 0 { b.byte(46); } b.number(peek8(from + k), false); k += 1; }
+    copy(to, b.at, least(b.size, 15));
+}
+fn dotted_zero(to: u64) { let mut k = 0u64; while k < 7 { poke8(to + k, if k % 2 == 0 { 48 } else { 46 }); k += 1; } }
+
+// Tables of interfaces.
+
+const ROW2: u64 = 1352;
+
+/// A MIB_IF_ROW2 of an interface at `p` in the runtime's memory.
+fn row2<S: Sys>(s: &S, r: u64, p: u64) {
+    fill(p, 0, ROW2);
+    poke(p, luid(r));
+    poke32(p + 8, peek(r + I_INDEX));
+    guid_of(peek(r + I_INDEX), p + 12);
+    let name = name_of(s, r);
+    copy(p + 28, name.at, 2 * least(name.count, 256));
+    copy(p + 542, name.at, 2 * least(name.count, 256));
+    poke32(p + 1056, peek(r + I_MAC_LENGTH));
+    copy(p + 1060, r + I_MAC, peek(r + I_MAC_LENGTH));
+    copy(p + 1092, r + I_MAC, peek(r + I_MAC_LENGTH));
+    poke32(p + 1124, peek(r + I_MTU));
+    poke32(p + 1128, peek(r + I_TYPE));
+    poke32(p + 1132, 0);
+    // NdisMedium802_3 for Ethernet, NdisMediumLoopback 11, NdisMediumIP 19 for a tunnel.
+    poke32(p + 1136, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 11 } else if peek(r + I_TYPE) == IF_TYPE_TUNNEL { 19 } else { 0 });
+    poke32(p + 1140, 0);
+    // NET_IF_ACCESS_LOOPBACK 1, BROADCAST 2, POINT_TO_POINT 3.
+    poke32(p + 1144, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 1 } else if peek(r + I_FLAGS) & IFF_POINTOPOINT != 0 { 3 } else { 2 });
+    poke32(p + 1148, 0);
+    // HardwareInterface and ConnectorPresent for one with a hardware address.
+    poke8(p + 1152, if peek(r + I_MAC_LENGTH) != 0 { 1 | 4 } else { 0 });
+    poke32(p + 1156, if is_up(r) { 1 } else { 2 });
+    poke32(p + 1160, if peek(r + I_FLAGS) & IFF_UP != 0 { 1 } else { 2 });
+    poke32(p + 1164, if is_up(r) { 1 } else { 2 });
+    guid_of(peek(r + I_INDEX), p + 1168);
+    poke32(p + 1184, 1);
+    poke(p + 1192, peek(r + I_SPEED));
+    poke(p + 1200, peek(r + I_SPEED));
+    let d = peek(r + I_DATA);
+    if d != 0 {
+        // if_data: packets in 20, errors in 24, out 28, errors 32, bytes in 40 and out 44, multicasts 48 and 52,
+        // drops in 56, unknown protocols 60.
+        poke(p + 1208, peek32(d + 40));
+        poke(p + 1216, peek32(d + 20) - least(peek32(d + 48), peek32(d + 20)));
+        poke(p + 1224, peek32(d + 48));
+        poke(p + 1232, peek32(d + 56));
+        poke(p + 1240, peek32(d + 24));
+        poke(p + 1248, peek32(d + 60));
+        poke(p + 1256, peek32(d + 40));
+        poke(p + 1280, peek32(d + 44));
+        poke(p + 1288, peek32(d + 28) - least(peek32(d + 52), peek32(d + 28)));
+        poke(p + 1296, peek32(d + 52));
+        poke(p + 1312, peek32(d + 32));
+        poke(p + 1320, peek32(d + 44));
+    }
+}
+
+/// GetIfTable2 and GetIfTable2Ex: a MIB_IF_TABLE2 that FreeMibTable frees.
+pub fn GetIfTable2<S: Sys>(s: &S, out: u64) -> Answer { GetIfTable2Ex(s, 0, out) }
+pub fn GetIfTable2Ex<S: Sys>(s: &S, level: u64, out: u64) -> Answer {
+    if out == 0 || level & 0xFFFFFFFF > 1 { return Ok(ERROR_INVALID_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let size = 8 + ROW2 * most(i.count, 1);
+    let t = crate::process::guest_keep(s, size);
+    if t == 0 { release(s, &i); return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    let p = s.span(t, size, WRITE)?;
+    fill(p, 0, 8);
+    poke32(p, i.count);
+    let mut k = 0u64;
+    while k < i.count { row2(s, i.at + I_SIZE * k, p + 8 + ROW2 * k); k += 1; }
+    release(s, &i);
+    s.w64(out, t)?;
+    Ok(0)
+}
+/// GetIfEntry2: the row of the interface that its LUID, or with none its index, names.
+pub fn GetIfEntry2<S: Sys>(s: &S, row: u64) -> Answer { GetIfEntry2Ex(s, 0, row) }
+pub fn GetIfEntry2Ex<S: Sys>(s: &S, _level: u64, row: u64) -> Answer {
+    if row == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let (value, index) = (s.r64(row)?, s.r32(row + 8)?);
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = if value != 0 { by_luid(&i, value) } else { by_index(&i, index) };
+    if r == 0 { release(s, &i); return Ok(ERROR_FILE_NOT_FOUND); }
+    let p = scratch(s, ROW2);
+    row2(s, r, p);
+    release(s, &i);
+    s.give(row, p, ROW2)?;
+    Ok(0)
+}
+pub fn FreeMibTable<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { crate::heap::free(s, s.p(HEAP), at); } Ok(0) }
+
+/// GetNumberOfInterfaces.
+pub fn GetNumberOfInterfaces<S: Sys>(s: &S, out: u64) -> Answer {
+    if out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let n = i.count;
+    release(s, &i);
+    s.w32(out, n)?;
+    Ok(0)
+}
+
+/// GetIpAddrTable: each IPv4 address, with its interface, mask and broadcast address, in order if asked.
+pub fn GetIpAddrTable<S: Sys>(s: &S, to: u64, size_at: u64, order: u64) -> Answer {
+    if size_at == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let rows = scratch(s, 24 * 256);
+    let mut n = 0u64;
+    let each = scratch(s, 8 * 64);
+    let mut k = 0u64;
+    while k < i.count {
+        let r = i.at + I_SIZE * k;
+        let m = addresses_of(&i, r, AF_INET, each);
+        let mut j = 0u64;
+        while j < m && n < 256 {
+            let e = peek(each + 8 * j);
+            let p = rows + 24 * n;
+            fill(p, 0, 24);
+            copy(p, peek(e + 24) + 4, 4);
+            poke32(p + 4, peek(r + I_INDEX));
+            if peek(e + 32) != 0 { copy(p + 8, peek(e + 32) + 4, 4); }
+            // The broadcast address's lowest bit, as Windows gives it.
+            poke32(p + 12, 1);
+            poke32(p + 16, 65535);
+            // MIB_IPADDR_PRIMARY.
+            poke16(p + 22, 1);
+            n += 1;
+            j += 1;
+        }
+        k += 1;
+    }
+    release(s, &i);
+    let need = 4 + 24 * n;
+    let room = s.r32(size_at)?;
+    if to == 0 || room < need { s.w32(size_at, need)?; return Ok(ERROR_INSUFFICIENT_BUFFER); }
+    if order != 0 { sort_rows(rows, n, scratch(s, 24)); }
+    s.w32(to, n)?;
+    s.give(to + 4, rows, 24 * n)?;
+    Ok(0)
+}
+/// Sorts rows of addresses by their address, in network order.
+fn sort_rows(rows: u64, n: u64, t: u64) {
+    let mut a = 1u64;
+    while a < n {
+        let mut b = a;
+        while b > 0 && crate::winsock::swap32(peek32(rows + 24 * (b - 1))) > crate::winsock::swap32(peek32(rows + 24 * b)) {
+            copy(t, rows + 24 * b, 24);
+            copy(rows + 24 * b, rows + 24 * (b - 1), 24);
+            copy(rows + 24 * (b - 1), t, 24);
+            b -= 1;
+        }
+        a += 1;
+    }
+}
+
+/// GetUnicastIpAddressTable: MIB_UNICASTIPADDRESS_TABLE, which FreeMibTable frees.
+pub fn GetUnicastIpAddressTable<S: Sys>(s: &S, family: u64, out: u64) -> Answer {
+    let family = family & 0xFFFF;
+    if out == 0 || (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) { return Ok(ERROR_INVALID_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let rows = scratch(s, 80 * 256);
+    let mut n = 0u64;
+    let each = scratch(s, 8 * 64);
+    let mut k = 0u64;
+    while k < i.count {
+        let r = i.at + I_SIZE * k;
+        let m = addresses_of(&i, r, family, each);
+        let mut j = 0u64;
+        while j < m && n < 256 {
+            let e = peek(each + 8 * j);
+            let h = peek(e + 24);
+            let p = rows + 80 * n;
+            fill(p, 0, 80);
+            convert(h, p);
+            poke(p + 32, luid(r));
+            poke32(p + 40, peek(r + I_INDEX));
+            let (prefix_origin, suffix_origin) = if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { (2, 2) } else if link_local(h) { (2, 4) } else if peek8(h + 1) == AF_INET { (3, 3) } else { (4, 5) };
+            poke32(p + 44, prefix_origin);
+            poke32(p + 48, suffix_origin);
+            poke32(p + 52, 0xFFFFFFFF);
+            poke32(p + 56, 0xFFFFFFFF);
+            poke8(p + 60, prefix_length(peek(e + 32)));
+            poke32(p + 64, 4);
+            n += 1;
+            j += 1;
+        }
+        k += 1;
+    }
+    release(s, &i);
+    let size = 8 + 80 * most(n, 1);
+    let t = crate::process::guest_keep(s, size);
+    if t == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.w32(t, n)?;
+    s.give(t + 8, rows, 80 * n)?;
+    s.w64(out, t)?;
+    Ok(0)
+}
+
+/// GetNetworkParams: FIXED_INFO with the host's name. Partial: no servers of names.
+pub fn GetNetworkParams<S: Sys>(s: &S, to: u64, size_at: u64) -> Answer {
+    const FIXED: u64 = 600;
+    if size_at == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let room = s.r32(size_at)?;
+    if to == 0 || room < FIXED { s.w32(size_at, FIXED)?; return Ok(ERROR_BUFFER_OVERFLOW); }
+    let p = s.span(to, FIXED, WRITE)?;
+    fill(p, 0, FIXED);
+    let name = scratch(s, 256);
+    fill(name, 0, 256);
+    let _ = s.net(crate::winsock::NET_HOST_NAME, name, 255, 0, 0, 0, 0);
+    let mut n = c_length(name);
+    // The part before ".local", as Windows' name has no domain.
+    let mut k = 0u64;
+    while k < n { if peek8(name + k) == 46 { n = k; break; } k += 1; }
+    copy(p, name, least(n, 131));
+    // HYBRID_NODETYPE.
+    poke32(p + 320, 8);
+    Ok(0)
+}
+
+// LUIDs, names and GUIDs.
+
+pub fn ConvertInterfaceIndexToLuid<S: Sys>(s: &S, index: u64, out: u64) -> Answer {
+    if out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = by_index(&i, index & 0xFFFFFFFF);
+    let value = if r != 0 { luid(r) } else { 0 };
+    release(s, &i);
+    s.w64(out, value)?;
+    Ok(if r == 0 { ERROR_FILE_NOT_FOUND } else { 0 })
+}
+pub fn ConvertInterfaceLuidToIndex<S: Sys>(s: &S, at: u64, out: u64) -> Answer {
+    if at == 0 || out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let value = s.r64(at)?;
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = by_luid(&i, value);
+    let index = if r != 0 { peek(r + I_INDEX) } else { 0 };
+    release(s, &i);
+    s.w32(out, index)?;
+    Ok(if r == 0 { ERROR_FILE_NOT_FOUND } else { 0 })
+}
+/// The name of an interface by its LUID, in UTF-16 or ANSI, with room for so many units.
+fn luid_to_name<S: Sys>(s: &S, at: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    if at == 0 || to == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let value = s.r64(at)?;
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = by_luid(&i, value);
+    if r == 0 { release(s, &i); return Ok(ERROR_FILE_NOT_FOUND); }
+    let name = name_of(s, r);
+    release(s, &i);
+    if room & 0xFFFFFFFF <= name.count { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    if narrow {
+        let (b, n, _) = text::narrow(s, text::ANSI, name, 63);
+        s.give(to, b, n)?;
+        s.w8(to + n, 0)?;
+    } else {
+        s.give_wide(to, name)?;
+        s.w16(to + 2 * name.count, 0)?;
+    }
+    Ok(0)
+}
+pub fn ConvertInterfaceLuidToNameW<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer { luid_to_name(s, at, to, room, false) }
+pub fn ConvertInterfaceLuidToNameA<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer { luid_to_name(s, at, to, room, true) }
+pub fn ConvertInterfaceLuidToAlias<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer { luid_to_name(s, at, to, room, false) }
+fn name_to_luid<S: Sys>(s: &S, name: Wide, out: u64) -> Answer {
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = by_name(s, &i, name);
+    let value = if r != 0 { luid(r) } else { 0 };
+    release(s, &i);
+    if r == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    s.w64(out, value)?;
+    Ok(0)
+}
+pub fn ConvertInterfaceNameToLuidW<S: Sys>(s: &S, name: u64, out: u64) -> Answer {
+    if name == 0 || out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let w = s.wide(name)?;
+    name_to_luid(s, w, out)
+}
+pub fn ConvertInterfaceNameToLuidA<S: Sys>(s: &S, name: u64, out: u64) -> Answer {
+    if name == 0 || out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let w = crate::k_base::narrow_in(s, name)?;
+    name_to_luid(s, w, out)
+}
+pub fn ConvertInterfaceAliasToLuid<S: Sys>(s: &S, name: u64, out: u64) -> Answer { ConvertInterfaceNameToLuidW(s, name, out) }
+pub fn ConvertInterfaceLuidToGuid<S: Sys>(s: &S, at: u64, out: u64) -> Answer {
+    if at == 0 || out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let value = s.r64(at)?;
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = by_luid(&i, value);
+    let index = if r != 0 { peek(r + I_INDEX) } else { 0 };
+    release(s, &i);
+    if r == 0 { return Ok(ERROR_FILE_NOT_FOUND); }
+    let g = scratch(s, 16);
+    guid_of(index, g);
+    s.give(out, g, 16)?;
+    Ok(0)
+}
+pub fn ConvertInterfaceGuidToLuid<S: Sys>(s: &S, at: u64, out: u64) -> Answer {
+    if at == 0 || out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let g = scratch(s, 16);
+    copy(g, s.span(at, 16, READ)?, 16);
+    let Some(index) = index_of_guid(g) else { return Ok(ERROR_FILE_NOT_FOUND); };
+    ConvertInterfaceIndexToLuid(s, index, out)
+}
+
+/// if_nametoindex and if_indextoname, with the host's names.
+pub fn if_nametoindex<S: Sys>(s: &S, name: u64) -> Answer {
+    if name == 0 { return Ok(0); }
+    let n = s.length(name, 1)?;
+    let at = scratch(s, n + 1);
+    copy(at, s.span(name, n, READ)?, n);
+    poke8(at + n, 0);
+    Ok(s.net(crate::winsock::NET_INDEX_OF, at, 0, 0, 0, 0, 0).unwrap_or(0))
+}
+pub fn if_indextoname<S: Sys>(s: &S, index: u64, to: u64) -> Answer {
+    let b = scratch(s, 32);
+    fill(b, 0, 32);
+    match s.net(crate::winsock::NET_NAME_OF_INDEX, index & 0xFFFFFFFF, b, 0, 0, 0, 0) {
+        Ok(_) => { let n = c_length(b); s.give(to, b, n + 1)?; Ok(to) }
+        Err(_) => Ok(0),
+    }
+}
+
+// Routes.
+
+/// The address this host would send from to reach a host's address, and the interface it has: found by
+/// connecting a socket of datagrams, which sends nothing.
+fn source_for<S: Sys>(s: &S, h: u64, size: u64, source: u64) -> Option<u64> {
+    let fd = match s.net(NET_SOCKET, peek8(h + 1), 2, 0, 0, 0, 0) { Ok(fd) => fd, Err(_) => return None };
+    let length = scratch(s, 8);
+    poke(length, 128);
+    let ok = s.net(NET_CONNECT, fd, h, size, 0, 0, 0).is_ok() && s.net(NET_OWN_NAME, fd, source, length, 0, 0, 0).is_ok();
+    let _ = s.net(NET_CLOSE, fd, 0, 0, 0, 0, 0);
+    if !ok { return None; }
+    // The interface that has that address.
+    let i = gather(s)?;
+    let mut found = None;
+    let mut e = i.list;
+    while e != 0 {
+        let a = peek(e + 24);
+        if a != 0 && peek8(a + 1) == peek8(source + 1) {
+            let same = if peek8(a + 1) == AF_INET { peek32(a + 4) == peek32(source + 4) } else { crate::own::same(a + 8, source + 8, 16) };
+            if same {
+                let mut k = 0u64;
+                while k < i.count { let r = i.at + I_SIZE * k; if same_name(peek(r + I_NAME), peek(e + 8)) { found = Some(r); break; } k += 1; }
+                if found.is_some() { break; }
+            }
+        }
+        e = peek(e);
+    }
+    let result = match found { Some(r) => Some(peek(r + I_INDEX) | (luid(r) & 0xFFFF000000000000)), None => None };
+    release(s, &i);
+    result
+}
+
+/// GetBestRoute2: the interface and source address for a destination, with the route as the default one.
+/// Partial: the route's next hop isn't known, so it is 0, and a destination on a network of the interface gets
+/// that network as its prefix only for the loopback's.
+pub fn GetBestRoute2<S: Sys>(s: &S, _luid: u64, _index: u64, _source: u64, destination: u64, _options: u64, route: u64, best: u64) -> Answer {
+    if destination == 0 || route == 0 || best == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let family = s.r16(destination)?;
+    let (h, size) = match crate::winsock::to_host(s, destination, if family == AF_INET6 { 28 } else { 16 }) { Ok(x) => x, Err(_) => return Ok(ERROR_INVALID_PARAMETER) };
+    if peek8(h + 1) == HOST_INET6 && size == 28 && peek16(h + 2) == 0 { poke16(h + 2, 0x3500); }
+    if peek8(h + 1) == AF_INET && peek16(h + 2) == 0 { poke16(h + 2, 0x3500); }
+    let source = scratch(s, 128);
+    fill(source, 0, 128);
+    let Some(found) = source_for(s, h, size, source) else { return Ok(ERROR_NETWORK_UNREACHABLE); };
+    let index = found & 0xFFFFFFFF;
+    let kind = found >> 48;
+    let r = scratch(s, 104);
+    fill(r, 0, 104);
+    poke(r, (index << 24) | (kind << 48));
+    poke32(r + 8, index);
+    // DestinationPrefix: 0.0.0.0/0 or ::/0 of the family, or the loopback's own.
+    poke16(r + 12, if peek8(h + 1) == HOST_INET6 { AF_INET6 } else { AF_INET });
+    if kind == IF_TYPE_LOOPBACK { convert(h, r + 12); poke16(r + 14, 0); poke8(r + 40, if peek8(h + 1) == HOST_INET6 { 128 } else { 8 }); }
+    poke16(r + 44, if peek8(h + 1) == HOST_INET6 { AF_INET6 } else { AF_INET });
+    poke32(r + 76, 0xFFFFFFFF);
+    poke32(r + 80, 0xFFFFFFFF);
+    poke32(r + 84, if kind == IF_TYPE_LOOPBACK { 256 } else { 25 });
+    // MIB_IPPROTO_NETMGMT, and NlroManual.
+    poke32(r + 88, 3);
+    poke8(r + 92, if kind == IF_TYPE_LOOPBACK { 1 } else { 0 });
+    poke8(r + 95, 0);
+    s.give(route, r, 104)?;
+    let b = scratch(s, 28);
+    let n = convert(source, b);
+    poke16(b + 2, 0);
+    s.clear(best, 28)?;
+    s.give(best, b, n)?;
+    Ok(0)
+}
+/// GetBestInterface and GetBestInterfaceEx: the index of the interface for a destination.
+pub fn GetBestInterface<S: Sys>(s: &S, address: u64, out: u64) -> Answer {
+    if out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let h = scratch(s, 16);
+    fill(h, 0, 16);
+    poke8(h, 16);
+    poke8(h + 1, AF_INET);
+    poke16(h + 2, 0x3500);
+    poke32(h + 4, address & 0xFFFFFFFF);
+    let source = scratch(s, 128);
+    fill(source, 0, 128);
+    match source_for(s, h, 16, source) { Some(found) => { s.w32(out, found & 0xFFFFFFFF)?; Ok(0) } None => Ok(ERROR_NETWORK_UNREACHABLE) }
+}
+pub fn GetBestInterfaceEx<S: Sys>(s: &S, address: u64, out: u64) -> Answer {
+    if address == 0 || out == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let family = s.r16(address)?;
+    let (h, size) = match crate::winsock::to_host(s, address, if family == AF_INET6 { 28 } else { 16 }) { Ok(x) => x, Err(_) => return Ok(ERROR_INVALID_PARAMETER) };
+    if peek16(h + 2) == 0 { poke16(h + 2, 0x3500); }
+    let source = scratch(s, 128);
+    fill(source, 0, 128);
+    match source_for(s, h, size, source) { Some(found) => { s.w32(out, found & 0xFFFFFFFF)?; Ok(0) } None => Ok(ERROR_NETWORK_UNREACHABLE) }
+}
+
+// Notifications of changes. Mast tells of the state when asked to at the start, from a thread of its own as
+// Windows does; it doesn't yet watch the host for changes after.
+
+/// A notification's handle: a kept record of the callback, its context and its kind.
+pub fn NotifyIpInterfaceChange<S: Sys>(s: &S, family: u64, callback: u64, context: u64, initial: u64, out: u64) -> Answer {
+    notify(s, family, callback, context, initial, out, 0)
+}
+pub fn NotifyUnicastIpAddressChange<S: Sys>(s: &S, family: u64, callback: u64, context: u64, initial: u64, out: u64) -> Answer {
+    notify(s, family, callback, context, initial, out, 1)
+}
+pub fn NotifyRouteChange2<S: Sys>(s: &S, family: u64, callback: u64, context: u64, initial: u64, out: u64) -> Answer {
+    notify(s, family, callback, context, initial, out, 2)
+}
+fn notify<S: Sys>(s: &S, family: u64, callback: u64, context: u64, initial: u64, out: u64, kind: u64) -> Answer {
+    let family = family & 0xFFFF;
+    if callback == 0 || out == 0 || (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) { return Ok(ERROR_INVALID_PARAMETER); }
+    // In the guest's memory, so that the thread that tells of the start can be given it.
+    let h = crate::process::guest_keep(s, 32);
+    if h == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(h, callback)?;
+    s.w64(h + 8, context)?;
+    s.w64(h + 16, kind)?;
+    s.w64(h + 24, 0x4E4F5446)?;
+    s.w64(out, h)?;
+    if initial & 0xFF != 0 {
+        let library = crate::module::loaded(s, ascii(s, b"iphlpapi.dll"));
+        let routine = match library { Some(m) => crate::module::own(s, m, b"MastNotifyStart"), None => 0 };
+        if routine != 0 {
+            match crate::threads::create(s, 0, 0, routine, h, 0) { Ok((t, _)) => { let _ = crate::object::close(s, t); } Err(_) => {} }
+        }
+    }
+    Ok(0)
+}
+/// The start of the thread that tells a new notification of the state: MibInitialNotification, with no row.
+pub fn MastNotifyStart<S: Sys>(s: &S, h: u64) -> Answer {
+    if s.r64(h + 24)? != 0x4E4F5446 { return Ok(0); }
+    let (callback, context) = (s.r64(h)?, s.r64(h + 8)?);
+    let _ = s.call(callback, &[context, 0, 3])?;
+    Ok(0)
+}
+pub fn CancelMibChangeNotify2<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    match s.r64(h + 24) { Ok(0x4E4F5446) => {} _ => return Ok(ERROR_INVALID_PARAMETER) }
+    s.w64(h + 24, 0)?;
+    Ok(0)
+}
+
+/// GetIpInterfaceEntry: an interface's IP settings by its LUID or index and family.
+pub fn GetIpInterfaceEntry<S: Sys>(s: &S, row: u64) -> Answer {
+    if row == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    let family = s.r16(row)?;
+    if family != AF_INET && family != AF_INET6 { return Ok(ERROR_INVALID_PARAMETER); }
+    let (value, index) = (s.r64(row + 8)?, s.r32(row + 16)?);
+    let Some(i) = gather(s) else { return Ok(ERROR_NOT_ENOUGH_MEMORY); };
+    let r = if value != 0 { by_luid(&i, value) } else { by_index(&i, index) };
+    if r == 0 { release(s, &i); return Ok(ERROR_NOT_FOUND); }
+    let p = scratch(s, 168);
+    fill(p, 0, 168);
+    poke16(p, family);
+    poke(p + 8, luid(r));
+    poke32(p + 16, peek(r + I_INDEX));
+    poke32(p + 20, 65535);
+    poke8(p + 44, 1);
+    poke8(p + 45, 1);
+    poke32(p + 52, 1);
+    poke32(p + 56, 1);
+    poke32(p + 60, 30000);
+    poke32(p + 64, 1000);
+    poke32(p + 68, 600000);
+    poke32(p + 72, 2);
+    poke32(p + 76, 2000);
+    poke32(p + 80 + 4, peek(r + I_INDEX));
+    poke32(p + 80 + 8, peek(r + I_INDEX));
+    poke32(p + 148, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 75 } else { 25 });
+    poke32(p + 152, peek(r + I_MTU));
+    poke8(p + 156, if is_up(r) { 1 } else { 0 });
+    poke8(p + 158, if family == AF_INET6 { 1 } else { 0 });
+    poke8(p + 159, 1);
+    poke32(p + 160, 30000);
+    release(s, &i);
+    s.give(row, p, 168)?;
+    Ok(0)
+}
+/// InitializeIpInterfaceEntry: the values that mean none were given.
+pub fn InitializeIpInterfaceEntry<S: Sys>(s: &S, row: u64) -> Answer {
+    let p = s.span(row, 168, WRITE)?;
+    fill(p, 0, 168);
+    let mut k = 20u64;
+    while k < 168 { if k < 40 || (k >= 52 && k < 80) || k >= 144 { poke32(p + k, 0xFFFFFFFF); } k += 4; }
+    poke(p + 8, 0);
+    poke32(p + 16, 0);
+    poke(p + 24, 0);
+    let mut b = 40u64;
+    while b < 49 { poke8(p + b, 0xFF); b += 1; }
+    let mut c = 156u64;
+    while c < 160 { poke8(p + c, 0xFF); c += 1; }
+    poke8(p + 164, 0);
+    poke8(p + 165, 0);
+    poke8(p + 166, 0xFF);
+    Ok(0)
+}

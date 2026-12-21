@@ -28,3 +28,351 @@ pub fn CharLowerW<S: Sys>(s: &S, at: u64) -> Answer {
 pub fn CharPrevExA<S: Sys>(_s: &S, _page: u64, start: u64, at: u64, _flags: u64) -> Answer { Ok(if at > start { at - 1 } else { start }) }
 pub fn CharNextW<S: Sys>(s: &S, at: u64) -> Answer { Ok(if s.r16(at)? == 0 { at } else { at + 2 }) }
 pub fn CharPrevW<S: Sys>(_s: &S, start: u64, at: u64) -> Answer { Ok(if at > start { at - 2 } else { start }) }
+
+// The thread's queue of messages, which M4's windows send theirs to. A queue: the first and last message, an
+// event that is set while it holds any, whether PostQuitMessage asked to quit, and with what.
+const Q_HEAD: u64 = 0;
+const Q_TAIL: u64 = 8;
+const Q_EVENT: u64 = 16;
+const Q_QUIT: u64 = 24;
+const Q_CODE: u64 = 32;
+const Q_SIZE: u64 = 48;
+// A message: the next, then MSG's fields.
+const M_NEXT: u64 = 0;
+const M_MSG: u64 = 8;
+const MSG_SIZE: u64 = 48;
+const WM_QUIT: u64 = 0x12;
+const ERROR_INVALID_THREAD_ID: u64 = 1444;
+
+/// A thread's queue, made if it has none.
+pub fn queue_of(thread: u64) -> u64 {
+    let q = peek(thread + MESSAGES);
+    if q != 0 { return q; }
+    let q = crate::own::keep(Q_SIZE);
+    let e = crate::object::new(crate::object::EVENT);
+    poke(e + crate::object::LIMIT, 1);
+    poke(e + crate::object::COUNT, 1);
+    poke(q + Q_EVENT, e);
+    poke(thread + MESSAGES, q);
+    q
+}
+/// The thread of an id in this process.
+fn thread_by_id<S: Sys>(s: &S, id: u64) -> Option<u64> {
+    let mut t = s.p(THREADS);
+    while t != 0 { if peek(t + THREAD_ID) == id { return Some(t); } t = peek(t + NEXT_THREAD); }
+    None
+}
+/// Puts a message at the end of a queue and sets its event.
+pub fn post_to<S: Sys>(s: &S, q: u64, window: u64, message: u64, w: u64, l: u64) {
+    let m = crate::own::keep(8 + MSG_SIZE);
+    poke(m + M_MSG, window);
+    poke32(m + M_MSG + 8, message & 0xFFFFFFFF);
+    poke(m + M_MSG + 16, w);
+    poke(m + M_MSG + 24, l);
+    poke32(m + M_MSG + 32, (s.ticks() / 10000) & 0xFFFFFFFF);
+    if peek(q + Q_TAIL) == 0 { poke(q + Q_HEAD, m); } else { poke(peek(q + Q_TAIL) + M_NEXT, m); }
+    poke(q + Q_TAIL, m);
+    wake_queue(s, q);
+}
+fn wake_queue<S: Sys>(s: &S, q: u64) {
+    let e = peek(q + Q_EVENT);
+    poke(e + crate::object::SIGNAL, 1);
+    crate::sync::signal(s, e);
+}
+/// The first message in the queue that the filter takes: a window, or 0 for any, and a range of messages, or
+/// 0 and 0 for all. It is taken out if `remove`.
+fn take<S: Sys>(s: &S, q: u64, window: u64, low: u64, high: u64, remove: bool, to: u64) -> Result<bool, Fault> {
+    let mut link = 0u64;
+    let mut m = peek(q + Q_HEAD);
+    while m != 0 {
+        let kind = peek32(m + M_MSG + 8);
+        let fits = (window == 0 || window == 0xFFFFFFFFFFFFFFFF && peek(m + M_MSG) == 0 || peek(m + M_MSG) == window)
+            && ((low == 0 && high == 0) || (kind >= low && kind <= high));
+        if fits {
+            s.give(to, m + M_MSG, MSG_SIZE)?;
+            if remove {
+                let next = peek(m + M_NEXT);
+                if link == 0 { poke(q + Q_HEAD, next); } else { poke(link + M_NEXT, next); }
+                if peek(q + Q_TAIL) == m { poke(q + Q_TAIL, link); }
+                crate::own::give_back(m);
+            }
+            return Ok(true);
+        }
+        link = m;
+        m = peek(m + M_NEXT);
+    }
+    // WM_QUIT comes when no other message is left.
+    if peek(q + Q_QUIT) != 0 && (low == 0 && high == 0 || (WM_QUIT >= low && WM_QUIT <= high)) {
+        let b = crate::own::scratch(s, MSG_SIZE);
+        crate::own::fill(b, 0, MSG_SIZE);
+        poke32(b + 8, WM_QUIT);
+        poke(b + 16, peek(q + Q_CODE));
+        poke32(b + 32, (s.ticks() / 10000) & 0xFFFFFFFF);
+        s.give(to, b, MSG_SIZE)?;
+        if remove { poke(q + Q_QUIT, 0); }
+        return Ok(true);
+    }
+    Ok(false)
+}
+/// GetMessage: waits for a message; 0 for WM_QUIT. Messages of windows come with M4.
+pub fn GetMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer {
+    if to == 0 { crate::rtl::set_last_error(s, 87); return Ok(0xFFFFFFFF); }
+    s.span(to, MSG_SIZE, WRITE)?;
+    let (low, high) = (low & 0xFFFFFFFF, high & 0xFFFFFFFF);
+    let q = queue_of(s.thread());
+    loop {
+        if take(s, q, window, low, high, true, to)? { return Ok(if s.r32(to + 8)? == WM_QUIT { 0 } else { 1 }); }
+        let e = peek(q + Q_EVENT);
+        poke(e + crate::object::SIGNAL, 0);
+        let _ = crate::sync::wait(s, crate::sync::one(s, e), 1, false, crate::sync::FOREVER, true)?;
+    }
+}
+pub fn GetMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer { GetMessageW(s, to, window, low, high) }
+/// PeekMessage: a message if there is one, taken out with PM_REMOVE.
+pub fn PeekMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, flags: u64) -> Answer {
+    s.span(to, MSG_SIZE, WRITE)?;
+    let q = queue_of(s.thread());
+    Ok(if take(s, q, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, to)? { 1 } else { 0 })
+}
+pub fn PeekMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, flags: u64) -> Answer { PeekMessageW(s, to, window, low, high, flags) }
+pub fn PostThreadMessageW<S: Sys>(s: &S, id: u64, message: u64, w: u64, l: u64) -> Answer {
+    let Some(t) = thread_by_id(s, id & 0xFFFFFFFF) else { crate::rtl::set_last_error(s, ERROR_INVALID_THREAD_ID); return Ok(0); };
+    let q = queue_of(t);
+    post_to(s, q, 0, message, w, l);
+    Ok(1)
+}
+pub fn PostThreadMessageA<S: Sys>(s: &S, id: u64, message: u64, w: u64, l: u64) -> Answer { PostThreadMessageW(s, id, message, w, l) }
+pub fn PostQuitMessage<S: Sys>(s: &S, code: u64) -> Answer {
+    let q = queue_of(s.thread());
+    poke(q + Q_QUIT, 1);
+    poke(q + Q_CODE, code & 0xFFFFFFFF);
+    wake_queue(s, q);
+    Ok(0)
+}
+/// TranslateMessage makes characters of key messages, which come with M4's windows: until then there are none.
+pub fn TranslateMessage<S: Sys>(s: &S, at: u64) -> Answer {
+    let kind = s.r32(at + 8)?;
+    Ok(if kind == 0x100 || kind == 0x104 { 1 } else { 0 })
+}
+/// DispatchMessage: a message of a thread has no window to go to; WM_TIMER's with a function calls it.
+pub fn DispatchMessageW<S: Sys>(s: &S, at: u64) -> Answer {
+    let p = s.span(at, MSG_SIZE, READ)?;
+    let (window, kind, w, l, time) = (peek(p), peek32(p + 8), peek(p + 16), peek(p + 24), peek32(p + 32));
+    if kind == 0x113 && l != 0 { let _ = s.call(l, &[window, kind, w, time])?; }
+    Ok(0)
+}
+pub fn DispatchMessageA<S: Sys>(s: &S, at: u64) -> Answer { DispatchMessageW(s, at) }
+pub fn GetQueueStatus<S: Sys>(s: &S, _flags: u64) -> Answer { let q = queue_of(s.thread()); Ok(if peek(q + Q_HEAD) != 0 { 0x80008 } else { 0 }) }
+pub fn GetMessageTime<S: Sys>(s: &S) -> Answer { Ok((s.ticks() / 10000) & 0x7FFFFFFF) }
+
+/// MsgWaitForMultipleObjects(Ex): waits for the objects or for a message in the thread's queue, which is the
+/// one more that it can give. MWMO_WAITALL waits for all the objects and a message; MWMO_ALERTABLE takes APCs.
+pub fn MsgWaitForMultipleObjectsEx<S: Sys>(s: &S, count: u64, handles: u64, time: u64, _mask: u64, flags: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if count > 63 { crate::rtl::set_last_error(s, 87); return Ok(0xFFFFFFFF); }
+    let q = queue_of(s.thread());
+    let list = crate::own::scratch(s, 8 * (count + 1));
+    let mut i = 0u64;
+    while i < count {
+        let h = s.r64(handles + 8 * i)?;
+        match crate::object::any(s, h) { Ok(o) => poke(list + 8 * i, o), Err(_) => { crate::rtl::set_last_error(s, 6); return Ok(0xFFFFFFFF); } }
+        i += 1;
+    }
+    let e = peek(q + Q_EVENT);
+    if peek(q + Q_HEAD) == 0 && peek(q + Q_QUIT) == 0 { poke(e + crate::object::SIGNAL, 0); }
+    poke(list + 8 * count, e);
+    let r = crate::sync::wait(s, list, count + 1, flags & 1 != 0, crate::sync::milliseconds(time), flags & 2 != 0)?;
+    Ok(if r & 0x80000000 != 0 { crate::rtl::set_last_error(s, crate::status::win32(r)); 0xFFFFFFFF } else { r })
+}
+pub fn MsgWaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64, mask: u64) -> Answer {
+    MsgWaitForMultipleObjectsEx(s, count, handles, time, mask, if all & 0xFFFFFFFF != 0 { 1 } else { 0 })
+}
+
+/// MessageBox. Partial: until M4 shows an alert with AppKit, the caption and text go to the error output and the
+/// default button is the answer.
+fn message_box<S: Sys>(s: &S, text_w: crate::own::Wide, caption: crate::own::Wide, kind: u64) -> Answer {
+    let mut b = crate::own::Buffer::new(s);
+    b.wide(caption);
+    b.ascii(b": ");
+    b.wide(text_w);
+    b.unit(10);
+    let w = b.done();
+    let (at, n, _) = text::narrow(s, text::UTF8, w, 63);
+    let _ = s.write(2, at, n, None);
+    // The buttons' answers in order, and which is the default.
+    let answers: [u64; 3] = match kind & 0xF { 1 => [1, 2, 0], 2 => [3, 4, 5], 3 => [6, 7, 2], 4 => [6, 7, 0], 5 => [4, 2, 0], 6 => [2, 10, 11], _ => [1, 0, 0] };
+    let default = ((kind >> 8) & 0xF) as usize;
+    Ok(if default < 3 && answers[default] != 0 { answers[default] } else { answers[0] })
+}
+pub fn MessageBoxW<S: Sys>(s: &S, _owner: u64, t: u64, caption: u64, kind: u64) -> Answer {
+    let w = if t != 0 { s.wide(t)? } else { crate::own::Wide { at: 0, count: 0 } };
+    let c = if caption != 0 { s.wide(caption)? } else { crate::own::ascii(s, b"Error") };
+    message_box(s, w, c, kind)
+}
+pub fn MessageBoxA<S: Sys>(s: &S, _owner: u64, t: u64, caption: u64, kind: u64) -> Answer {
+    let w = if t != 0 { crate::k_base::narrow_in(s, t)? } else { crate::own::Wide { at: 0, count: 0 } };
+    let c = if caption != 0 { crate::k_base::narrow_in(s, caption)? } else { crate::own::ascii(s, b"Error") };
+    message_box(s, w, c, kind)
+}
+pub fn MessageBoxExW<S: Sys>(s: &S, owner: u64, t: u64, caption: u64, kind: u64, _language: u64) -> Answer { MessageBoxW(s, owner, t, caption, kind) }
+
+/// The window station and desktop: one of each, WinSta0 and Default, visible.
+const STATION: u64 = 0x4D5753;
+const DESKTOP: u64 = 0x4D4453;
+pub fn GetProcessWindowStation<S: Sys>(_s: &S) -> Answer { Ok(STATION) }
+pub fn GetThreadDesktop<S: Sys>(_s: &S, _id: u64) -> Answer { Ok(DESKTOP) }
+fn user_object_information<S: Sys>(s: &S, h: u64, which: u64, to: u64, size: u64, needed: u64, narrow: bool) -> Answer {
+    if h != STATION && h != DESKTOP { crate::rtl::set_last_error(s, 6); return Ok(0); }
+    let b = crate::own::scratch(s, 64);
+    let n = match which & 0xFFFFFFFF {
+        // UOI_FLAGS: not inherited, WSF_VISIBLE.
+        1 => { poke32(b, 0); poke32(b + 4, 0); poke32(b + 8, 1); 12 }
+        // UOI_NAME, UOI_TYPE
+        2 | 3 => {
+            let t: &[u8] = if which & 0xFFFFFFFF == 2 { if h == STATION { b"WinSta0" } else { b"Default" } } else if h == STATION { b"WindowStation" } else { b"Desktop" };
+            let mut i = 0usize;
+            if narrow { while i < t.len() { poke8(b + i as u64, t[i] as u64); i += 1; } poke8(b + t.len() as u64, 0); t.len() as u64 + 1 }
+            else { while i < t.len() { poke16(b + 2 * i as u64, t[i] as u64); i += 1; } poke16(b + 2 * t.len() as u64, 0); 2 * t.len() as u64 + 2 }
+        }
+        // UOI_USER_SID: none for these objects.
+        4 => 0,
+        // UOI_IO: whether it takes input.
+        6 => { poke32(b, 1); 4 }
+        _ => { crate::rtl::set_last_error(s, 87); return Ok(0); }
+    };
+    s.want32(needed, n)?;
+    if size & 0xFFFFFFFF < n { crate::rtl::set_last_error(s, 122); return Ok(0); }
+    if n != 0 { s.give(to, b, n)?; }
+    Ok(1)
+}
+pub fn GetUserObjectInformationW<S: Sys>(s: &S, h: u64, which: u64, to: u64, size: u64, needed: u64) -> Answer { user_object_information(s, h, which, to, size, needed, false) }
+pub fn GetUserObjectInformationA<S: Sys>(s: &S, h: u64, which: u64, to: u64, size: u64, needed: u64) -> Answer { user_object_information(s, h, which, to, size, needed, true) }
+pub fn CloseWindowStation<S: Sys>(_s: &S, h: u64) -> Answer { Ok(if h == STATION { 1 } else { 0 }) }
+pub fn CloseDesktop<S: Sys>(_s: &S, h: u64) -> Answer { Ok(if h == DESKTOP { 1 } else { 0 }) }
+
+/// GetSystemMetrics: the screen is the Mac's main display; the rest are Windows' sizes at 96 dots an inch.
+/// Partial: until M4 measures AppKit's, those sizes are Windows' own defaults.
+pub fn GetSystemMetrics<S: Sys>(s: &S, index: u64) -> Answer {
+    let (w, h) = s.screen();
+    Ok(match index & 0xFFFFFFFF {
+        0 | 16 | 78 => w,
+        1 | 79 => h,
+        17 => if h > 63 { h - 63 } else { h },
+        2 | 3 | 9 | 10 | 20 | 21 => 17,
+        4 | 51 => 23,
+        5 | 6 => 1,
+        7 | 8 => 3,
+        11 | 12 | 13 | 14 => 32,
+        15 => 20,
+        19 | 75 | 80 | 81 => 1,
+        28 | 34 => 136,
+        29 | 35 => 39,
+        30 | 31 => 22,
+        32 | 33 | 92 => 4,
+        36 | 37 | 68 | 69 => 4,
+        38 | 39 => 75,
+        43 => 3,
+        45 | 46 => 2,
+        47 => 160,
+        48 => 28,
+        49 | 50 => 16,
+        52 | 53 => 22,
+        54 | 55 => 19,
+        57 | 58 => 160,
+        59 => w + 12,
+        60 => h + 12,
+        61 => w + 16,
+        62 => h + 16 - 40,
+        63 => 3,
+        // SM_REMOTESESSION, SM_SHUTTINGDOWN and the rest that are false.
+        _ => 0,
+    })
+}
+
+// Keys: virtual keys, scan codes of the US keyboard and their characters.
+
+/// Each key: its virtual key, its scan code, its character, and whether the scan code is an extended one.
+const KEYS: [(u16, u8, u8, u8); 98] = [
+    (0x1B, 1, 27, 0), (0x31, 2, b'1', 0), (0x32, 3, b'2', 0), (0x33, 4, b'3', 0), (0x34, 5, b'4', 0), (0x35, 6, b'5', 0), (0x36, 7, b'6', 0),
+    (0x37, 8, b'7', 0), (0x38, 9, b'8', 0), (0x39, 10, b'9', 0), (0x30, 11, b'0', 0), (0xBD, 12, b'-', 0), (0xBB, 13, b'=', 0), (0x08, 14, 8, 0),
+    (0x09, 15, 9, 0), (0x51, 16, b'Q', 0), (0x57, 17, b'W', 0), (0x45, 18, b'E', 0), (0x52, 19, b'R', 0), (0x54, 20, b'T', 0), (0x59, 21, b'Y', 0),
+    (0x55, 22, b'U', 0), (0x49, 23, b'I', 0), (0x4F, 24, b'O', 0), (0x50, 25, b'P', 0), (0xDB, 26, b'[', 0), (0xDD, 27, b']', 0), (0x0D, 28, 13, 0),
+    (0x11, 29, 0, 0), (0x41, 30, b'A', 0), (0x53, 31, b'S', 0), (0x44, 32, b'D', 0), (0x46, 33, b'F', 0), (0x47, 34, b'G', 0), (0x48, 35, b'H', 0),
+    (0x4A, 36, b'J', 0), (0x4B, 37, b'K', 0), (0x4C, 38, b'L', 0), (0xBA, 39, b';', 0), (0xDE, 40, b'\'', 0), (0xC0, 41, b'`', 0), (0x10, 42, 0, 0),
+    (0xDC, 43, b'\\', 0), (0x5A, 44, b'Z', 0), (0x58, 45, b'X', 0), (0x43, 46, b'C', 0), (0x56, 47, b'V', 0), (0x42, 48, b'B', 0), (0x4E, 49, b'N', 0),
+    (0x4D, 50, b'M', 0), (0xBC, 51, b',', 0), (0xBE, 52, b'.', 0), (0xBF, 53, b'/', 0), (0xA1, 54, 0, 0), (0x6A, 55, b'*', 0), (0x12, 56, 0, 0),
+    (0x20, 57, b' ', 0), (0x14, 58, 0, 0), (0x70, 59, 0, 0), (0x71, 60, 0, 0), (0x72, 61, 0, 0), (0x73, 62, 0, 0), (0x74, 63, 0, 0),
+    (0x75, 64, 0, 0), (0x76, 65, 0, 0), (0x77, 66, 0, 0), (0x78, 67, 0, 0), (0x79, 68, 0, 0), (0x90, 69, 0, 1), (0x91, 70, 0, 0),
+    (0x24, 71, 0, 1), (0x26, 72, 0, 1), (0x21, 73, 0, 1), (0x6D, 74, b'-', 0), (0x25, 75, 0, 1), (0x0C, 76, 0, 0), (0x27, 77, 0, 1),
+    (0x6B, 78, b'+', 0), (0x23, 79, 0, 1), (0x28, 80, 0, 1), (0x22, 81, 0, 1), (0x2D, 82, 0, 1), (0x2E, 83, 0, 1), (0x7A, 87, 0, 0),
+    (0x7B, 88, 0, 0), (0x67, 71, b'7', 0), (0x68, 72, b'8', 0), (0x69, 73, b'9', 0), (0x64, 75, b'4', 0), (0x65, 76, b'5', 0), (0x66, 77, b'6', 0),
+    (0x61, 79, b'1', 0), (0x62, 80, b'2', 0), (0x63, 81, b'3', 0), (0x60, 82, b'0', 0), (0x6E, 83, b'.', 0), (0x6F, 53, b'/', 1), (0xA0, 42, 0, 0),
+];
+/// MapVirtualKey: MAPVK_VK_TO_VSC 0, VSC_TO_VK 1, VK_TO_CHAR 2, VSC_TO_VK_EX 3, VK_TO_VSC_EX 4.
+pub fn MapVirtualKeyW<S: Sys>(_s: &S, code: u64, kind: u64) -> Answer {
+    let code = code & 0xFFFFFFFF;
+    match kind & 0xFFFFFFFF {
+        0 | 4 => {
+            // The left and right keys of shift, control and alt.
+            let vk = match code { 0xA2 | 0xA3 => 0x11, 0xA4 | 0xA5 => 0x12, _ => code };
+            if code == 0xA1 { return Ok(54); }
+            let mut i = 0usize;
+            while i < KEYS.len() {
+                let (v, scan, _, extended) = KEYS[i];
+                if v as u64 == vk {
+                    let right = code == 0xA3 || code == 0xA5;
+                    return Ok(if kind & 0xFFFFFFFF == 4 && (extended != 0 || right) { 0xE000 | scan as u64 } else { scan as u64 });
+                }
+                i += 1;
+            }
+            Ok(0)
+        }
+        1 | 3 => {
+            let extended = code & 0xFF00 == 0xE000;
+            let scan = code & 0xFF;
+            if kind & 0xFFFFFFFF == 3 {
+                match (scan, extended) { (42, _) => return Ok(0xA0), (54, _) => return Ok(0xA1), (29, false) => return Ok(0xA2), (29, true) => return Ok(0xA3), (56, false) => return Ok(0xA4), (56, true) => return Ok(0xA5), _ => {} }
+            }
+            if scan == 54 { return Ok(0x10); }
+            let mut i = 0usize;
+            while i < KEYS.len() { if KEYS[i].1 as u64 == scan { return Ok(KEYS[i].0 as u64); } i += 1; }
+            Ok(0)
+        }
+        2 => {
+            let mut i = 0usize;
+            while i < KEYS.len() { if KEYS[i].0 as u64 == code { return Ok(KEYS[i].2 as u64); } i += 1; }
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
+}
+pub fn MapVirtualKeyA<S: Sys>(s: &S, code: u64, kind: u64) -> Answer { MapVirtualKeyW(s, code, kind) }
+pub fn MapVirtualKeyExW<S: Sys>(s: &S, code: u64, kind: u64, _layout: u64) -> Answer { MapVirtualKeyW(s, code, kind) }
+
+/// CharUpperA and CharLowerA: a character in the low byte, or a string of the ANSI code page, in place.
+pub fn CharUpperA<S: Sys>(s: &S, at: u64) -> Answer {
+    if at >> 16 == 0 { return Ok(ansi_case(at & 0xFF, true)); }
+    let n = s.length(at, 1)?;
+    let p = s.span(at, n, WRITE)?;
+    let mut i = 0u64;
+    while i < n { poke8(p + i, ansi_case(peek8(p + i), true)); i += 1; }
+    Ok(at)
+}
+pub fn CharLowerA<S: Sys>(s: &S, at: u64) -> Answer {
+    if at >> 16 == 0 { return Ok(ansi_case(at & 0xFF, false)); }
+    let n = s.length(at, 1)?;
+    let p = s.span(at, n, WRITE)?;
+    let mut i = 0u64;
+    while i < n { poke8(p + i, ansi_case(peek8(p + i), false)); i += 1; }
+    Ok(at)
+}
+/// A byte of code page 1252 in the other case.
+fn ansi_case(c: u64, up: bool) -> u64 {
+    if up {
+        if (c >= 97 && c <= 122) || (c >= 0xE0 && c <= 0xFE && c != 0xF7) { return c - 32; }
+        match c { 0x9A => 0x8A, 0x9C => 0x8C, 0x9E => 0x8E, 0xFF => 0x9F, _ => c }
+    } else {
+        if (c >= 65 && c <= 90) || (c >= 0xC0 && c <= 0xDE && c != 0xD7) { return c + 32; }
+        match c { 0x8A => 0x9A, 0x8C => 0x9C, 0x8E => 0x9E, 0x9F => 0xFF, _ => c }
+    }
+}

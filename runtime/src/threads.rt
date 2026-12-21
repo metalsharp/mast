@@ -102,7 +102,17 @@ pub fn run<S: Sys>(s: &S) -> ! {
         // _beginthread's function returns nothing.
         Ok(code) => if s.t(HOW) == CRT_CLOSES { 0 } else { code & 0xFFFFFFFF },
         // An exception that no handler took has ended the process already; this is a fault of the runtime's.
-        Err(_) => process::leave(s, ACCESS_VIOLATION),
+        Err(f) => {
+            if s.p(TRACE) != 0 {
+                let mut b = crate::own::Buffer::new(s);
+                match f {
+                    Fault::Access(at, write) => { b.text(if write != 0 { b"a thread's start wrote 0x" } else { b"a thread's start read 0x" }); b.hex(at, 12, false); }
+                    Fault::Raise(code) => { b.text(b"a thread's start raised 0x"); b.hex(code, 8, false); }
+                }
+                s.tell(b.at, b.size);
+            }
+            process::leave(s, ACCESS_VIOLATION)
+        }
     };
     end(s, code)
 }
@@ -192,8 +202,37 @@ fn hold<S: Sys>(s: &S) {
     }
 }
 
-/// What a thread does at a safepoint, which another thread asked for.
-pub fn safepoint<S: Sys>(s: &S) { hold(s); }
+/// What a thread does at a safepoint, which another thread asked for, or the translator when its cache is full.
+pub fn safepoint<S: Sys>(s: &S) {
+    if s.cache_full() { collect_code(s); }
+    hold(s);
+}
+
+/// Drops the oldest generation of the code cache, see `cpu::jit::collect`. Every other thread is suspended and
+/// asked to stop, and this waits, holding the runtime's lock between looks, until none runs guest code. A thread
+/// that returns from a call of the API needs the lock to go on and then stops at its safepoint, so none can be in
+/// guest code while the lock is held.
+fn collect_code<S: Sys>(s: &S) {
+    let me = s.thread();
+    let mut t = s.p(THREADS);
+    while t != 0 { if t != me { poke(t + SUSPENDED, peek(t + SUSPENDED) + 1); ask(s, t); } t = peek(t + NEXT_THREAD); }
+    loop {
+        let mut busy = false;
+        let mut t = s.p(THREADS);
+        while t != 0 { if t != me && peek(t + IN_GUEST) != 0 { busy = true; } t = peek(t + NEXT_THREAD); }
+        if !busy { break; }
+        s.give_way();
+    }
+    s.collect_code();
+    let mut t = s.p(THREADS);
+    while t != 0 {
+        if t != me {
+            let before = peek(t + SUSPENDED);
+            if before != 0 { poke(t + SUSPENDED, before - 1); if before == 1 { sync::rouse(s, t); } }
+        }
+        t = peek(t + NEXT_THREAD);
+    }
+}
 
 /// Asks another thread to stop at its next safepoint, and wakes it if it waits.
 pub fn ask<S: Sys>(s: &S, t: u64) {

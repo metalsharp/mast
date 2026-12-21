@@ -5,7 +5,7 @@
 
 use crate::effects::*;
 use crate::host;
-use crate::own::{Buffer, fill, give_back, keep, scratch};
+use crate::own::{Buffer, copy, fill, give_back, keep, scratch};
 use crate::state::*;
 use crate::vm;
 
@@ -16,6 +16,8 @@ impl Place for Mac { fn thread(&self) -> u64 { self.thread } }
 
 impl GuestMem for Mac {
     fn span(&self, at: u64, size: u64, need: u64) -> Result<u64, Fault> {
+        // Most accesses lie on one page that allows them: `host/dispatch.s` sees to those in a few instructions.
+        if host::mast_span_quick(self.thread, at, size, need) != 0 { return Ok(at); }
         vm::check(self.t(PAGES), at, size, need)?;
         // Mast writes the guest's code itself: what was translated of it goes.
         if need & WRITE != 0 && vm::has_code(self.t(PAGES), at, size) { host::x86_forget(self.thread, at, size); }
@@ -42,6 +44,8 @@ impl Vm for Mac {
     fn commit(&self, at: u64, size: u64) -> bool { host::mprotect(at, size, READ_WRITE) & 0xFFFFFFFF == 0 }
     fn decommit(&self, at: u64, size: u64) { reserve(at, size); }
     fn forget_code(&self, at: u64, size: u64) { host::x86_forget(self.thread, at, size); }
+    fn cache_full(&self) -> bool { host::x86_wants_collect() != 0 }
+    fn collect_code(&self) { host::x86_collect(self.thread); }
     fn loaded_images(&self, from: u64) { crate::translations::loaded_later(self, from); }
     fn map_file(&self, at: u64, size: u64, file: u64, offset: u64, shared: bool) -> bool {
         // MAP_SHARED.
@@ -272,6 +276,68 @@ impl Machine for Mac {
     fn id(&self) -> u64 { crate::child::number_of(host::getpid() & 0xFFFFFFFF) }
     fn processors(&self) -> u64 { system(self, b"hw.logicalcpu") & 0xFFFFFFFF }
     fn memory(&self) -> u64 { system(self, b"hw.memsize") }
+    fn fact(&self, name: &[u8]) -> u64 { system(self, name) }
+    fn root_certificates(&self) -> (u64, u64) {
+        let mut b = Buffer::new(self);
+        let list = scratch(self, 8);
+        // SecTrustCopyAnchorCertificates, then the user's (0) and the administrator's (1) trust settings.
+        let mut source = 0u64;
+        while source < 3 {
+            poke(list, 0);
+            let status = if source == 0 { host::SecTrustCopyAnchorCertificates(list) } else { host::SecTrustSettingsCopyCertificates(source - 1, list) };
+            if status & 0xFFFFFFFF == 0 && peek(list) != 0 {
+                let array = peek(list);
+                let n = host::CFArrayGetCount(array);
+                let mut i = 0u64;
+                while i < n {
+                    let data = host::SecCertificateCopyData(host::CFArrayGetValueAtIndex(array, i));
+                    if data != 0 {
+                        let size = host::CFDataGetLength(data);
+                        // Trust settings name certificates of any kind, a developer's own among them: only roots,
+                        // which name themselves as issuer, are the store's.
+                        let at = host::CFDataGetBytePtr(data);
+                        if source == 0 || self_issued(at, size) {
+                            b.u32(size);
+                            b.bytes(at, size);
+                        }
+                        host::CFRelease(data);
+                    }
+                    i += 1;
+                }
+                host::CFRelease(array);
+            }
+            source += 1;
+        }
+        if b.size == 0 { return (0, 0); }
+        let kept = keep(b.size);
+        copy(kept, b.at, b.size);
+        (kept, b.size)
+    }
+    fn screen(&self) -> (u64, u64) { let d = host::CGMainDisplayID() & 0xFFFFFFFF; (host::CGDisplayPixelsWide(d), host::CGDisplayPixelsHigh(d)) }
+    fn digest(&self, kind: u64, key: u64, key_size: u64, at: u64, size: u64, to: u64) -> u64 {
+        let n = match kind { 1 => 16, 2 => 20, 3 => 32, 4 => 48, 5 => 64, _ => return 0 };
+        if key_size != 0 || key != 0 {
+            // CCHmacAlgorithm: SHA1 0, MD5 1, SHA256 2, SHA384 3, SHA512 4.
+            let algorithm = match kind { 1 => 1, 2 => 0, 3 => 2, 4 => 3, _ => 4 };
+            host::CCHmac(algorithm, key, key_size, at, size, to);
+            return n;
+        }
+        match kind { 1 => { host::CC_MD5(at, size, to); } 2 => { host::CC_SHA1(at, size, to); } 3 => { host::CC_SHA256(at, size, to); } 4 => { host::CC_SHA384(at, size, to); } _ => { host::CC_SHA512(at, size, to); } }
+        n
+    }
+    fn usage(&self, to: u64) -> bool {
+        fill(to, 0, 176);
+        // RUSAGE_INFO_V2, and RUSAGE_SELF.
+        if host::proc_pid_rusage(host::getpid() & 0xFFFFFFFF, 2, to) & 0xFFFFFFFF != 0 { return false; }
+        let r = scratch(self, 144);
+        fill(r, 0, 144);
+        if host::getrusage(0, r) & 0xFFFFFFFF == 0 {
+            // ru_maxrss is in bytes on the Mac; ru_minflt and ru_majflt.
+            poke(to + 160, peek(r + 32));
+            poke(to + 168, peek(r + 64) + peek(r + 72));
+        }
+        true
+    }
     fn digits(&self, to: u64, room: u64, kind: u64, precision: u64, bits: u64) -> u64 {
         host::format_double(to, room, kind, precision, bits) & 0xFFFFFFFF
     }
@@ -320,6 +386,7 @@ const ETIMEDOUT: u64 = 60;
 impl Threads for Mac {
     fn block(&self, at: u64, units: u64) -> bool {
         let end = if units == crate::sync::FOREVER { units } else { self.ticks().wrapping_add(units) };
+        self.set_p(SLEEPS, self.p(SLEEPS) + 1);
         host::mast_runtime_unlock();
         while peek32(at) == 0 {
             if end == crate::sync::FOREVER { host::os_sync_wait_on_address(at, 0, 4, 0); continue; }
@@ -332,7 +399,7 @@ impl Threads for Mac {
         host::mast_runtime_lock();
         peek32(at) != 0
     }
-    fn wake(&self, at: u64) { host::os_sync_wake_by_address_any(at, 4, 0); }
+    fn wake(&self, at: u64) { self.set_p(WAKES, self.p(WAKES) + 1); host::os_sync_wake_by_address_any(at, 4, 0); }
     fn give_way(&self) {
         host::mast_runtime_unlock();
         host::sched_yield();
@@ -416,6 +483,12 @@ impl Children for Mac {
     }
     fn watch(&self, record: u64) -> bool { host::mast_start_watcher(record) & 0xFFFFFFFF == 0 }
     fn kill(&self, id: u64) { host::kill(id, 9); }
+    fn interrupt(&self, id: u64, number: u64) { host::kill(id, number); }
+    fn catch_signals(&self, numbers: u64) {
+        let mut i = 1u64;
+        // SIG_IGN, which kqueue's EVFILT_SIGNAL still sees.
+        while i < 32 { if numbers & (1 << i) != 0 { host::signal(i, 1); } i += 1; }
+    }
     fn waiting(&self, file: u64) -> Done {
         let n = scratch(self, 8);
         poke(n, 0);
@@ -814,4 +887,41 @@ impl Mac {
             }
         }
     }
+}
+
+/// A DER element at `at`, before `end`: its tag, where its content starts, and its length.
+fn der(at: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if at + 2 > end { return None; }
+    let tag = peek8(at);
+    let first = peek8(at + 1);
+    if first < 0x80 { return if at + 2 + first <= end { Some((tag, at + 2, first)) } else { None }; }
+    let n = first & 0x7F;
+    if n == 0 || n > 4 || at + 2 + n > end { return None; }
+    let mut length = 0u64;
+    let mut i = 0u64;
+    while i < n { length = (length << 8) | peek8(at + 2 + i); i += 1; }
+    if at + 2 + n + length > end { None } else { Some((tag, at + 2 + n, length)) }
+}
+
+/// Whether a certificate's issuer is its subject, as a root's is.
+fn self_issued(at: u64, size: u64) -> bool {
+    let end = at + size;
+    let Some((_, c, l)) = der(at, end) else { return false; };
+    let Some((_, start, tl)) = der(c, c + l) else { return false; };
+    let mut q = start;
+    let tbs_end = start + tl;
+    // version (optional, [0]), serial, signature, issuer, validity, subject.
+    let mut fields = [0u64; 6];
+    let mut lengths = [0u64; 6];
+    let mut k = 0usize;
+    while k < 6 && q < tbs_end {
+        let Some((tag, cq, cl)) = der(q, tbs_end) else { return false; };
+        if k == 0 && tag != 0xA0 { k = 1; }
+        fields[k] = q;
+        lengths[k] = cq + cl - q;
+        q = cq + cl;
+        k += 1;
+    }
+    if k < 6 { return false; }
+    lengths[3] == lengths[5] && crate::own::same(fields[3], fields[5], lengths[3])
 }

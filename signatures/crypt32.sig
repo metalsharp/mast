@@ -1,0 +1,33 @@
+# crypt32.dll: certificate stores over the Mac's trusted roots, certificates decoded from DER, and binary as text.
+dll crypt32.dll 0x182A00000
+
+module crypt32 wincrypt
+CertOpenStore handle(ptr,u32,u64,u32,ptr) implemented
+CertOpenSystemStoreW handle(u64,wstr) implemented
+CertOpenSystemStoreA handle(u64,str) implemented
+CertDuplicateStore handle(handle) implemented
+CertCloseStore bool(handle,u32) implemented
+CertEnumCertificatesInStore ptr(handle,ptr) implemented
+CertFindCertificateInStore ptr(handle,u32,u32,u32,ptr,ptr) partial
+CertDuplicateCertificateContext ptr(ptr) implemented
+CertFreeCertificateContext bool(ptr) implemented
+CertCreateCertificateContext ptr(u32,ptr,u32) implemented
+CertAddEncodedCertificateToStore bool(handle,u32,ptr,u32,u32,ptr) implemented
+CertAddCertificateContextToStore bool(handle,ptr,u32,ptr) implemented
+CertDeleteCertificateFromStore bool(ptr) implemented
+CertGetCertificateContextProperty bool(ptr,u32,ptr,ptr) implemented
+CertGetEnhancedKeyUsage bool(ptr,u32,ptr,ptr) implemented
+CertVerifyTimeValidity i32(ptr,ptr) implemented
+CertCompareCertificateName bool(u32,ptr,ptr) implemented
+CertCompareCertificate bool(u32,ptr,ptr) implemented
+CertFindExtension ptr(str,u32,ptr) implemented
+CertNameToStrW u32(u32,ptr,u32,ptr,u32) implemented
+CertNameToStrA u32(u32,ptr,u32,ptr,u32) implemented
+CertGetNameStringW u32(ptr,u32,u32,ptr,ptr,u32) partial
+CertGetNameStringA u32(ptr,u32,u32,ptr,ptr,u32) partial
+CryptBinaryToStringA bool(ptr,u32,u32,ptr,ptr) partial
+CryptBinaryToStringW bool(ptr,u32,u32,ptr,ptr) partial
+CryptStringToBinaryA bool(str,u32,u32,ptr,ptr,ptr,ptr) partial
+CryptStringToBinaryW bool(wstr,u32,u32,ptr,ptr,ptr,ptr) partial
+CertEnumCRLsInStore ptr(handle,ptr) implemented
+CertFreeCRLContext bool(ptr) implemented

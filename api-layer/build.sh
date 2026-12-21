@@ -23,6 +23,11 @@ status=0
 bash "$root/src/mast-rattle/rattle/reference/stage0/stage0.sh" --unproved "$crate/crates" "$root/build/$name.o" \
   2> "$WORK/messages" || status=$?
 grep -v '^skipped [0-9]* core::' "$WORK/messages" >&2 || true
+# An item of the crate's own that the front end skips is compiled as a trap: a failure, not a warning.
+if grep -q "^skipped [0-9]* $name::\|^not compiled:" "$WORK/messages"; then
+  echo "error: items of $name were skipped" >&2
+  [ "$status" -ne 0 ] || status=1
+fi
 
 # Keeps what rests on `core` alone: all but the batches of items from its end on.
 if [ ! -d "$core" ] && [ -f "$WORK/skipped" ]; then

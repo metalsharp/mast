@@ -5,7 +5,7 @@
 //! in gets Windows' line ends. A stream that leads to a file or a pipe is no console and stays as it is.
 
 use crate::effects::*;
-use crate::own::{Buffer, Wide, copy, give_back, keep, scratch};
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, scratch};
 use crate::state::*;
 use crate::status::*;
 use crate::text;
@@ -84,3 +84,353 @@ pub fn set_input_mode<S: Sys>(s: &S, mode: u64) {
 }
 
 pub fn line<S: Sys>(s: &S, file: u64, words: &[u8]) { let at = keep(words.len() as u64 + 1); for i in 0..words.len() { poke8(at + i as u64, words[i] as u64); } let _ = s.write(file, at, words.len() as u64, None); give_back(at); }
+
+// Input records: what ReadConsoleInput gives. The terminal sends characters and the escape sequences of VT keys;
+// each becomes a key going down and coming up, as Windows reports one typed key.
+
+const RECORD: u64 = 20;
+const KEY_EVENT: u64 = 1;
+const WINDOW_BUFFER_SIZE_EVENT: u64 = 4;
+const SHIFT: u64 = 0x10;
+const LEFT_CTRL: u64 = 8;
+const LEFT_ALT: u64 = 2;
+const ENHANCED: u64 = 0x100;
+
+/// Room for `more` records.
+fn room_for<S: Sys>(s: &S, more: u64) {
+    let need = s.p(INPUT_COUNT) + more;
+    if need <= s.p(INPUT_ROOM) { return; }
+    let room = most(need, most(2 * s.p(INPUT_ROOM), 64));
+    let at = keep(RECORD * room);
+    if s.p(INPUT_RECORDS) != 0 { copy(at, s.p(INPUT_RECORDS), RECORD * s.p(INPUT_COUNT)); give_back(s.p(INPUT_RECORDS)); }
+    s.set_p(INPUT_RECORDS, at);
+    s.set_p(INPUT_ROOM, room);
+}
+/// Adds a record of 20 bytes from `from`, in the runtime's memory.
+pub fn add_record<S: Sys>(s: &S, from: u64) {
+    room_for(s, 1);
+    copy(s.p(INPUT_RECORDS) + RECORD * s.p(INPUT_COUNT), from, RECORD);
+    s.set_p(INPUT_COUNT, s.p(INPUT_COUNT) + 1);
+}
+/// A key going down and then up: its virtual key, scan code, character and the state of the other keys.
+fn key<S: Sys>(s: &S, virtual_key: u64, scan: u64, unit: u64, state: u64) {
+    let r = scratch(s, RECORD);
+    let mut down = 1u64;
+    while down < 2 {
+        fill(r, 0, RECORD);
+        poke16(r, KEY_EVENT);
+        poke32(r + 4, down);
+        poke16(r + 8, 1);
+        poke16(r + 10, virtual_key);
+        poke16(r + 12, scan);
+        poke16(r + 14, unit);
+        poke32(r + 16, state);
+        add_record(s, r);
+        down = if down == 1 { 0 } else { 2 };
+    }
+}
+
+/// The scan codes of the letters a to z, of the PC keyboard's first set.
+const LETTER_SCANS: [u8; 26] = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44];
+/// The punctuation of an American keyboard: the character, the one with Shift, its virtual key and scan code.
+const MARKS: [(u8, u8, u8, u8); 11] = [
+    (59, 58, 0xBA, 39), (61, 43, 0xBB, 13), (44, 60, 0xBC, 51), (45, 95, 0xBD, 12), (46, 62, 0xBE, 52), (47, 63, 0xBF, 53),
+    (96, 126, 0xC0, 41), (91, 123, 0xDB, 26), (92, 124, 0xDC, 43), (93, 125, 0xDD, 27), (39, 34, 0xDE, 40),
+];
+/// The characters above the digits 1 to 9 and 0, with Shift.
+const SHIFTED_DIGITS: [u8; 10] = [41, 33, 64, 35, 36, 37, 94, 38, 42, 40];
+
+/// One typed character, with Alt if it came after an escape.
+fn character<S: Sys>(s: &S, c: u64, alt: u64) {
+    if c >= 97 && c <= 122 { return key(s, c - 32, LETTER_SCANS[(c - 97) as usize] as u64, c, alt); }
+    if c >= 65 && c <= 90 { return key(s, c, LETTER_SCANS[(c - 65) as usize] as u64, c, alt | SHIFT); }
+    if c >= 48 && c <= 57 { return key(s, c, if c == 48 { 11 } else { c - 47 }, c, alt); }
+    match c {
+        13 | 10 => return key(s, 0x0D, 28, 13, alt),
+        9 => return key(s, 0x09, 15, 9, alt),
+        8 | 127 => return key(s, 0x08, 14, 8, alt),
+        27 => return key(s, 0x1B, 1, 27, alt),
+        32 => return key(s, 0x20, 57, 32, alt),
+        0 => return key(s, 0x20, 57, 0, alt | LEFT_CTRL),
+        _ => {}
+    }
+    // Control and a letter.
+    if c >= 1 && c <= 26 { return key(s, c + 64, LETTER_SCANS[(c - 1) as usize] as u64, c, alt | LEFT_CTRL); }
+    let mut i = 0usize;
+    while i < 10 { if SHIFTED_DIGITS[i] as u64 == c { return key(s, 48 + i as u64, if i == 0 { 11 } else { i as u64 + 1 }, c, alt | SHIFT); } i += 1; }
+    i = 0;
+    while i < MARKS.len() {
+        let (plain, shifted, vk, scan) = MARKS[i];
+        if plain as u64 == c { return key(s, vk as u64, scan as u64, c, alt); }
+        if shifted as u64 == c { return key(s, vk as u64, scan as u64, c, alt | SHIFT); }
+        i += 1;
+    }
+    // Any other character has no key of its own: Windows gives such typed text with virtual key 0.
+    key(s, 0, 0, c, alt);
+}
+
+/// The state of the other keys from the modifier of a VT sequence: 1 plus a bit each of Shift, Alt and Control.
+fn modifiers(m: u64) -> u64 {
+    if m < 2 { return 0; }
+    let b = m - 1;
+    (if b & 1 != 0 { SHIFT } else { 0 }) | (if b & 2 != 0 { LEFT_ALT } else { 0 }) | if b & 4 != 0 { LEFT_CTRL } else { 0 }
+}
+/// A key that a VT sequence named: its virtual key and scan code, or None.
+fn named_key(final_byte: u64, number: u64) -> Option<(u64, u64)> {
+    match final_byte {
+        65 => Some((0x26, 72)), 66 => Some((0x28, 80)), 67 => Some((0x27, 77)), 68 => Some((0x25, 75)),
+        72 => Some((0x24, 71)), 70 => Some((0x23, 79)),
+        80 => Some((0x70, 59)), 81 => Some((0x71, 60)), 82 => Some((0x72, 61)), 83 => Some((0x73, 62)),
+        90 => Some((0x09, 15)),
+        126 => match number {
+            1 | 7 => Some((0x24, 71)), 2 => Some((0x2D, 82)), 3 => Some((0x2E, 83)), 4 | 8 => Some((0x23, 79)),
+            5 => Some((0x21, 73)), 6 => Some((0x22, 81)),
+            11 => Some((0x70, 59)), 12 => Some((0x71, 60)), 13 => Some((0x72, 61)), 14 => Some((0x73, 62)), 15 => Some((0x74, 63)),
+            17 => Some((0x75, 64)), 18 => Some((0x76, 65)), 19 => Some((0x77, 66)), 20 => Some((0x78, 67)), 21 => Some((0x79, 68)),
+            23 => Some((0x7A, 87)), 24 => Some((0x7B, 88)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Turns what the terminal sent into records: UTF-8 characters, and escape sequences as the keys they are.
+fn records_of_text<S: Sys>(s: &S, at: u64, n: u64) {
+    let (words, _) = text::widen(s, text::UTF8, at, n);
+    let mut i = 0u64;
+    while i < words.count {
+        let c = words.get(i);
+        if c != 27 || i + 1 >= words.count { character(s, c, 0); i += 1; continue; }
+        let next = words.get(i + 1);
+        if next != 91 && next != 79 {
+            // Escape and a character is that character with Alt.
+            character(s, next, LEFT_ALT);
+            i += 2;
+            continue;
+        }
+        // CSI or SS3: numbers apart by semicolons, then a final byte from @ to ~.
+        let mut k = i + 2;
+        let mut numbers = [0u64; 4];
+        let mut count = 0usize;
+        while k < words.count {
+            let d = words.get(k);
+            if d >= 48 && d <= 57 { if count == 0 { count = 1; } numbers[count - 1] = numbers[count - 1] * 10 + d - 48; }
+            else if d == 59 { if count == 0 { count = 1; } if count < 4 { count += 1; } }
+            else { break; }
+            k += 1;
+        }
+        if k >= words.count { character(s, 27, 0); i += 1; continue; }
+        let f = words.get(k);
+        let mods = if f == 126 { if count >= 2 { modifiers(numbers[1]) } else { 0 } } else if count >= 2 { modifiers(numbers[1]) } else if count == 1 && next == 79 { modifiers(numbers[0]) } else { 0 };
+        let back_tab = if f == 90 { SHIFT } else { 0 };
+        match named_key(f, numbers[0]) {
+            Some((vk, scan)) => {
+                let enhanced = if vk >= 0x21 && vk <= 0x2E { ENHANCED } else { 0 };
+                key(s, vk, scan, if vk == 0x09 { 9 } else { 0 }, mods | enhanced | back_tab);
+            }
+            None => {}
+        }
+        i = k + 1;
+    }
+}
+
+/// Reads what the terminal has, without waiting if `wait` is false, and makes records of it. The terminal gives
+/// each key as it is typed, without echoing it, for as long as this reads.
+fn fill_records<S: Sys>(s: &S, wait: bool) -> Result<(), u64> {
+    size_record(s);
+    if s.p(INPUT_COUNT) != 0 && wait { return Ok(()); }
+    let mode = s.terminal_mode(0, Some(0));
+    let p = scratch(s, 8);
+    poke32(p, 0);
+    // POLLIN.
+    poke16(p + 4, 1);
+    poke16(p + 6, 0);
+    let ready = if wait { true } else { match s.net(crate::winsock::NET_POLL, p, 1, 0, 0, 0, 0) { Ok(n) => n != 0, Err(_) => false } };
+    let mut result = Ok(());
+    if ready {
+        let b = scratch(s, 1024);
+        match s.read(0, b, 1024, None) {
+            Ok(n) => records_of_text(s, b, n),
+            Err(e) => result = Err(from_host(e)),
+        }
+    }
+    s.terminal_mode(0, Some(mode));
+    result
+}
+/// A record of the window's size, when the terminal's has changed since the last.
+fn size_record<S: Sys>(s: &S) {
+    if s.p(CONSOLE_INPUT_MODE) & 8 == 0 { return; }
+    let (columns, rows) = s.window(1);
+    let now = (columns << 16) | rows;
+    if now == s.p(INPUT_SIZE) { return; }
+    s.set_p(INPUT_SIZE, now);
+    let r = scratch(s, RECORD);
+    fill(r, 0, RECORD);
+    poke16(r, WINDOW_BUFFER_SIZE_EVENT);
+    poke16(r + 4, columns);
+    poke16(r + 6, rows);
+    add_record(s, r);
+}
+
+/// Up to `count` records, in scratch space, with their characters in the input code page if `narrow`; taken away
+/// unless `peek_only`. Where they are and how many.
+pub fn take_records<S: Sys>(s: &S, count: u64, narrow: bool, peek_only: bool, wait: bool) -> Result<(u64, u64), u64> {
+    if wait { while s.p(INPUT_COUNT) == 0 { fill_records(s, true)?; } } else { fill_records(s, false)?; }
+    let n = least(count, s.p(INPUT_COUNT));
+    if n == 0 { return Ok((0, 0)); }
+    let from = s.p(INPUT_RECORDS);
+    let all = scratch(s, RECORD * n);
+    copy(all, from, RECORD * n);
+    let mut i = 0u64;
+    while i < n {
+        let r = from + RECORD * i;
+        let out = all + RECORD * i;
+        if narrow && peek16(r) == KEY_EVENT {
+            let unit = peek16(r + 14);
+            let w = scratch(s, 2);
+            poke16(w, unit);
+            let (at, size, _) = text::narrow(s, s.p(INPUT_PAGE), Wide { at: w, count: 1 }, 63);
+            poke16(out + 14, if size == 0 { 0 } else { peek8(at) });
+        }
+        i += 1;
+    }
+    if !peek_only {
+        copy(from, from + RECORD * n, RECORD * (s.p(INPUT_COUNT) - n));
+        s.set_p(INPUT_COUNT, s.p(INPUT_COUNT) - n);
+    }
+    Ok((all, n))
+}
+/// How many records there are now.
+pub fn record_count<S: Sys>(s: &S) -> Result<u64, u64> { fill_records(s, false)?; Ok(s.p(INPUT_COUNT)) }
+
+// The console's control events: Control-C, Control-Break and the console's closing. The terminal's signals
+// become them once a program has a handler, and GenerateConsoleCtrlEvent sends them.
+
+pub const CTRL_C: u64 = 0;
+pub const CTRL_BREAK: u64 = 1;
+pub const CTRL_CLOSE: u64 = 2;
+/// What a process ended by Control-C gives as its code.
+pub const CONTROL_C_EXIT: u64 = 0xC000013A;
+/// The kind of the watcher of signals, see `child::watch`.
+pub const SIGNAL_WATCHER: u64 = 4;
+const SIGHUP: u64 = 1;
+const SIGINT: u64 = 2;
+const SIGQUIT: u64 = 3;
+
+/// SetConsoleCtrlHandler: adds or takes away a function, or with none, ignores Control-C or stops ignoring it.
+pub fn set_handler<S: Sys>(s: &S, handler: u64, add: bool) -> bool {
+    watch_signals(s);
+    if handler == 0 { s.set_p(CTRL_IGNORED, if add { 1 } else { 0 }); return true; }
+    let n = s.p(CTRL_COUNT);
+    if add {
+        let at = keep(8 * (n + 1));
+        if n != 0 { copy(at, s.p(CTRL_HANDLERS), 8 * n); give_back(s.p(CTRL_HANDLERS)); }
+        poke(at + 8 * n, handler);
+        s.set_p(CTRL_HANDLERS, at);
+        s.set_p(CTRL_COUNT, n + 1);
+        return true;
+    }
+    // The last that was added of it goes.
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let at = s.p(CTRL_HANDLERS);
+        if peek(at + 8 * i) == handler {
+            copy(at + 8 * i, at + 8 * (i + 1), 8 * (n - i - 1));
+            s.set_p(CTRL_COUNT, n - 1);
+            return true;
+        }
+    }
+    false
+}
+
+/// Starts the watcher of the terminal's signals, once a process.
+fn watch_signals<S: Sys>(s: &S) {
+    if s.p(SIGNAL_QUEUE) != 0 { return; }
+    let kq = match s.net(crate::winsock::NET_KQUEUE, 0, 0, 0, 0, 0, 0) { Ok(kq) => kq, Err(_) => return };
+    // struct kevent for SIGINT, SIGQUIT and SIGHUP: EVFILT_SIGNAL and EV_ADD.
+    let changes = scratch(s, 96);
+    fill(changes, 0, 96);
+    let numbers = [SIGINT, SIGQUIT, SIGHUP];
+    let mut i = 0usize;
+    while i < 3 { let c = changes + 32 * i as u64; poke(c, numbers[i]); poke16(c + 8, 0xFFFA); poke16(c + 10, 1); i += 1; }
+    if s.net(crate::winsock::NET_KEVENT, kq, changes, 3, 0, 0, 0).is_err() { let _ = s.net(crate::winsock::NET_CLOSE, kq, 0, 0, 0, 0, 0); return; }
+    let w = s.new_thread();
+    if w == 0 { let _ = s.net(crate::winsock::NET_CLOSE, kq, 0, 0, 0, 0, 0); return; }
+    poke(w + LOCKS, 0);
+    let r = keep(48);
+    poke(r + 16, kq);
+    poke(r + 24, w);
+    poke(r + 32, SIGNAL_WATCHER);
+    poke(r + 40, s.t(PROCESS));
+    if !s.watch(r) { give_back(r); let _ = s.net(crate::winsock::NET_CLOSE, kq, 0, 0, 0, 0, 0); return; }
+    s.catch_signals((1 << SIGINT) | (1 << SIGQUIT) | (1 << SIGHUP));
+    s.set_p(SIGNAL_QUEUE, kq + 1);
+}
+
+/// What the watcher of signals runs: it waits for each and sends its event.
+pub fn signals(r: u64) -> u64 {
+    let s = crate::mac::Mac { thread: peek(r + 24) };
+    s.set_t(PROCESS, peek(r + 40));
+    let kq = peek(r + 16);
+    let events = keep(32 * 4);
+    loop {
+        let n = match s.net(crate::winsock::NET_KEVENT, kq, 0, 0, events, 4, 1) { Ok(n) => n, Err(_) => continue };
+        crate::host::mast_runtime_lock();
+        let mark = s.t(crate::own::SCRATCH);
+        let mut i = 0u64;
+        while i < n {
+            let number = peek(events + 32 * i);
+            send_event(&s, if number == SIGINT { CTRL_C } else if number == SIGQUIT { CTRL_BREAK } else { CTRL_CLOSE });
+            i += 1;
+        }
+        s.set_t(crate::own::SCRATCH, mark);
+        crate::host::mast_runtime_unlock();
+    }
+}
+
+/// Has a new thread of this process run its handlers for an event, as Windows does.
+pub fn send_event<S: Sys>(s: &S, event: u64) {
+    if event == CTRL_C && s.p(CTRL_IGNORED) != 0 { return; }
+    let kernelbase = match crate::module::loaded(s, crate::own::ascii(s, b"kernelbase.dll")) { Some(m) => m, None => return };
+    let routine = crate::module::own(s, kernelbase, b"CtrlRoutine");
+    if routine == 0 { return; }
+    match crate::threads::create(s, 0, 0, routine, event, 0) {
+        Ok((h, _)) => { let _ = crate::object::close(s, h); }
+        Err(_) => {}
+    }
+}
+
+/// CtrlRoutine: the start of the thread that runs the handlers, the last added first, until one says it handled
+/// the event. With none that did, the process ends as Windows' own handler ends it.
+pub fn CtrlRoutine<S: Sys>(s: &S, event: u64) -> Answer {
+    let event = event & 0xFFFFFFFF;
+    let mut i = s.p(CTRL_COUNT);
+    while i > 0 {
+        i -= 1;
+        if i >= s.p(CTRL_COUNT) { continue; }
+        let handler = peek(s.p(CTRL_HANDLERS) + 8 * i);
+        if s.call(handler, &[event])? & 0xFFFFFFFF != 0 { return Ok(0); }
+    }
+    crate::process::exit(s, CONTROL_C_EXIT)
+}
+
+/// GenerateConsoleCtrlEvent: Control-C or Control-Break to the processes of a group that share this console. Group
+/// 0 is all of them: this process and those it started; another is the process of that number and those it
+/// started, which Mast's children take care of themselves.
+pub fn generate<S: Sys>(s: &S, event: u64, group: u64) -> bool {
+    if event > CTRL_BREAK { return false; }
+    let signal = if event == CTRL_C { SIGINT } else { SIGQUIT };
+    let own = s.id() & !3;
+    let mut found = group == 0 || group == own;
+    if group == 0 || group == own { send_event(s, event); }
+    let mut p = s.p(CHILDREN);
+    while p != 0 {
+        if (group == 0 || peek(p + crate::object::NUMBER) == group) && peek(p + crate::child::HOST_ID) != 0 {
+            s.interrupt(peek(p + crate::child::HOST_ID), signal);
+            found = true;
+        }
+        p = peek(p + crate::child::NEXT_CHILD);
+    }
+    found
+}

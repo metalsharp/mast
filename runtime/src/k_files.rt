@@ -226,6 +226,8 @@ pub fn found<S: Sys>(s: &S, name: Wide) -> Result<file::Found, u64> {
     if spot.full.count > 3 && spot.full.get(spot.full.count - 1) == 92 && f.stat.kind != FOLDER { return Err(OBJECT_NAME_INVALID); }
     Ok(f)
 }
+/// Whether a folder is there.
+pub fn folder_exists<S: Sys>(s: &S, name: Wide) -> bool { match found(s, name) { Ok(f) => file::attributes(s, f.root, &f.stat) & 0x10 != 0, Err(_) => false } }
 pub fn get_attributes<S: Sys>(s: &S, name: Wide) -> Answer { match found(s, name) { Ok(f) => Ok(file::attributes(s, f.root, &f.stat)), Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) } } }
 pub fn GetFileAttributesW<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, false)?; get_attributes(s, w) }
 pub fn GetFileAttributesA<S: Sys>(s: &S, name: u64) -> Answer { let w = name_of(s, name, true)?; get_attributes(s, w) }
@@ -617,6 +619,10 @@ pub fn SetStdHandle<S: Sys>(s: &S, which: u64, h: u64) -> Answer {
     poke(s.p(PARAMETERS) + 0x20 + 8 * i, h);
     Ok(1)
 }
+/// Whether a handle is of the console's input.
+pub fn console_in<S: Sys>(s: &S, h: u64) -> bool { match console_of(s, h) { Ok((_, path::CONSOLE_IN)) => true, _ => false } }
+/// The descriptor of the console's output that a handle is of.
+pub fn console_out<S: Sys>(s: &S, h: u64) -> Option<u64> { match console_of(s, h) { Ok((o, path::CONSOLE_OUT)) => Some(peek(o + file::FD)), _ => None } }
 /// The console that a handle is of: CONSOLE_IN or CONSOLE_OUT.
 fn console_of<S: Sys>(s: &S, h: u64) -> Result<(u64, u64), u64> {
     let o = match file_of(s, h) { Ok(o) => o, Err(_) => return Err(INVALID_HANDLE) };
@@ -658,7 +664,6 @@ pub fn GetConsoleOutputCP<S: Sys>(s: &S) -> Answer { Ok(s.p(OUTPUT_PAGE)) }
 pub fn SetConsoleCP<S: Sys>(s: &S, page: u64) -> Answer { if !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); } s.set_p(INPUT_PAGE, page); Ok(1) }
 pub fn SetConsoleOutputCP<S: Sys>(s: &S, page: u64) -> Answer { if !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); } s.set_p(OUTPUT_PAGE, page); Ok(1) }
 /// The handlers are kept, but Control-C ends the program as without one until it can run on a thread of its own.
-pub fn SetConsoleCtrlHandler<S: Sys>(_s: &S, _handler: u64, _add: u64) -> Answer { Ok(1) }
 pub fn GetConsoleWindow<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn AllocConsole<S: Sys>(s: &S) -> Answer { fail(s, ERROR_DENIED) }
 pub fn FreeConsole<S: Sys>(_s: &S) -> Answer { Ok(1) }
@@ -721,7 +726,7 @@ fn own_title<S: Sys>(s: &S) -> Wide { if s.p(CONSOLE_TITLE) == 0 { crate::module
 pub fn SetConsoleTitleW<S: Sys>(s: &S, at: u64) -> Answer { let w = name_of(s, at, false)?; title(s, w) }
 pub fn SetConsoleTitleA<S: Sys>(s: &S, at: u64) -> Answer { let w = name_of(s, at, true)?; title(s, w) }
 pub fn GetConsoleTitleW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { let w = own_title(s); if room != 0 { let n = least(w.count, room - 1); s.give(to, w.at, 2 * n)?; s.w16(to + 2 * n, 0)?; } Ok(w.count) }
-pub fn FlushConsoleInputBuffer<S: Sys>(s: &S, h: u64) -> Answer { match console_of(s, h) { Ok((_, path::CONSOLE_IN)) => { if s.p(TYPED) != 0 { crate::own::give_back(s.p(TYPED)); s.set_p(TYPED, 0); } Ok(1) } _ => refuse(s, INVALID_HANDLE) } }
+pub fn FlushConsoleInputBuffer<S: Sys>(s: &S, h: u64) -> Answer { match console_of(s, h) { Ok((_, path::CONSOLE_IN)) => { if s.p(TYPED) != 0 { crate::own::give_back(s.p(TYPED)); s.set_p(TYPED, 0); } s.set_p(INPUT_COUNT, 0); Ok(1) } _ => refuse(s, INVALID_HANDLE) } }
 
 /// The root of each drive, `C:\\` and so on, each with a zero after it and one more at the end. It gives the units
 /// written without the last zero, or the room needed if there isn't enough.
@@ -742,3 +747,149 @@ pub fn MoveFileWithProgressW<S: Sys>(s: &S, from: u64, to: u64, _progress: u64, 
 pub fn SetFileApisToOEM<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn SetFileApisToANSI<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn AreFileApisANSI<S: Sys>(_s: &S) -> Answer { Ok(1) }
+
+/// DeviceIoControl: the codes that `nt::control` answers. Partial: as it.
+pub fn DeviceIoControl<S: Sys>(s: &S, h: u64, code: u64, input: u64, input_size: u64, output: u64, output_size: u64, returned: u64, overlapped: u64) -> Answer {
+    let (status, n) = crate::nt::control(s, h, code, input, input_size & 0xFFFFFFFF, output, output_size & 0xFFFFFFFF)?;
+    if overlapped != 0 {
+        s.w64(overlapped, status)?;
+        s.w64(overlapped + 8, n)?;
+    }
+    s.want32(returned, n)?;
+    if status & 0xC0000000 == 0xC0000000 { return refuse(s, status); }
+    Ok(1)
+}
+
+pub fn GetDiskFreeSpaceA<S: Sys>(s: &S, at: u64, sectors: u64, size: u64, free: u64, all: u64) -> Answer {
+    let root = drive_root(s, at, true)?;
+    if root == 0 { return refuse(s, OBJECT_PATH_NOT_FOUND); }
+    let (whole, left) = s.space(root);
+    s.want32(sectors, 8)?;
+    s.want32(size, 512)?;
+    s.want32(free, least(left / 4096, 0xFFFFFFFF))?;
+    s.want32(all, least(whole / 4096, 0xFFFFFFFF))?;
+    Ok(1)
+}
+pub fn GetVolumeInformationA<S: Sys>(s: &S, at: u64, label: u64, label_room: u64, serial: u64, longest: u64, flags: u64, system: u64, system_room: u64) -> Answer {
+    let root = drive_root(s, at, true)?;
+    if root == 0 { return refuse(s, OBJECT_PATH_NOT_FOUND); }
+    let number = match s.stat_open(root) { Ok(stat) => stat.volume, Err(e) => return refuse(s, from_host(e)) };
+    if label != 0 && label_room != 0 { s.w8(label, 0)?; }
+    s.want32(serial, number)?;
+    s.want32(longest, 255)?;
+    s.want32(flags, 6)?;
+    if system != 0 {
+        if system_room < 5 { return fail(s, 24); }
+        s.w32(system, 0x5346544E)?;
+        s.w8(system + 4, 0)?;
+    }
+    Ok(1)
+}
+pub fn GetLogicalDriveStringsA<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
+    let drives = GetLogicalDrives(s)?;
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < 26 { if drives & (1 << i) != 0 { b.byte(65 + i); b.byte(58); b.byte(92); b.byte(0); } i += 1; }
+    let n = b.size;
+    if n + 1 > (room & 0xFFFFFFFF) { return Ok(n + 1); }
+    b.byte(0);
+    s.give(to, b.at, b.size)?;
+    Ok(n)
+}
+
+// Serial ports. Mast's containers have none, so a handle is never of one: each of these refuses a handle as
+// Windows refuses one that isn't of a communications device.
+
+fn not_a_port<S: Sys>(s: &S, h: u64) -> Answer {
+    if crate::object::any(s, h).is_err() { return fail(s, 6); }
+    fail(s, 1)
+}
+pub fn GetCommState<S: Sys>(s: &S, h: u64, _dcb: u64) -> Answer { not_a_port(s, h) }
+pub fn SetCommState<S: Sys>(s: &S, h: u64, _dcb: u64) -> Answer { not_a_port(s, h) }
+pub fn GetCommTimeouts<S: Sys>(s: &S, h: u64, _to: u64) -> Answer { not_a_port(s, h) }
+pub fn SetCommTimeouts<S: Sys>(s: &S, h: u64, _timeouts: u64) -> Answer { not_a_port(s, h) }
+pub fn SetupComm<S: Sys>(s: &S, h: u64, _input: u64, _output: u64) -> Answer { not_a_port(s, h) }
+pub fn PurgeComm<S: Sys>(s: &S, h: u64, _flags: u64) -> Answer { not_a_port(s, h) }
+pub fn ClearCommError<S: Sys>(s: &S, h: u64, _errors: u64, _status: u64) -> Answer { not_a_port(s, h) }
+pub fn EscapeCommFunction<S: Sys>(s: &S, h: u64, _function: u64) -> Answer { not_a_port(s, h) }
+pub fn GetCommModemStatus<S: Sys>(s: &S, h: u64, _to: u64) -> Answer { not_a_port(s, h) }
+pub fn SetCommMask<S: Sys>(s: &S, h: u64, _mask: u64) -> Answer { not_a_port(s, h) }
+pub fn WaitCommEvent<S: Sys>(s: &S, h: u64, _to: u64, _overlapped: u64) -> Answer { not_a_port(s, h) }
+
+/// BuildCommDCB: a DCB's members from a mode string, either `COM1: 9600,n,8,1,x` or `baud=9600 parity=N
+/// data=8 stop=1 xon=on`. Only the members the string names change, but fBinary, which is always set.
+fn build_dcb<S: Sys>(s: &S, text: Wide, dcb: u64) -> Answer {
+    let mut t = text;
+    // A device's name before a colon is passed over.
+    let colon = t.find(58);
+    if colon < t.count && t.starts(b"COM") { t = t.from(colon + 1); }
+    let mut flags = s.r32(dcb + 8)? | 1;
+    let mut words: [u64; 16] = [0; 16];
+    let mut ends: [u64; 16] = [0; 16];
+    let mut n = 0usize;
+    let mut i = 0u64;
+    while i < t.count && n < 16 {
+        while i < t.count && (t.get(i) == 32 || t.get(i) == 44 || t.get(i) == 9) { i += 1; }
+        if i >= t.count { break; }
+        let a = i;
+        while i < t.count && t.get(i) != 32 && t.get(i) != 44 && t.get(i) != 9 { i += 1; }
+        words[n] = a;
+        ends[n] = i;
+        n += 1;
+    }
+    let number = |a: u64, e: u64| -> Option<u64> {
+        if a == e { return None; }
+        let mut v = 0u64;
+        let mut j = a;
+        while j < e { let c = t.get(j); if c < 48 || c > 57 { return None; } v = v * 10 + c - 48; j += 1; }
+        Some(v)
+    };
+    let parity = |c: u64| -> Option<u64> { match crate::own::lower(c) { 110 => Some(0), 111 => Some(1), 101 => Some(2), 109 => Some(3), 115 => Some(4), _ => None } };
+    let keyed = n > 0 && t.from(words[0]).first(ends[0] - words[0]).find(61) < ends[0] - words[0];
+    let mut k = 0usize;
+    while k < n {
+        let (a, e) = (words[k], ends[k]);
+        let w = t.from(a).first(e - a);
+        if keyed {
+            let eq = w.find(61);
+            if eq >= w.count { return fail(s, 87); }
+            let (name, v) = (w.first(eq), w.from(eq + 1));
+            let (va, ve) = (a + eq + 1, e);
+            if name.is(b"baud") { match number(va, ve) { Some(b) => s.w32(dcb + 4, b)?, None => return fail(s, 87) } }
+            else if name.is(b"parity") { match parity(v.get(0)) { Some(p) => { s.w8(dcb + 19, p)?; if p != 0 { flags |= 2; } else { flags &= !2; } } None => return fail(s, 87) } }
+            else if name.is(b"data") { match number(va, ve) { Some(d) => s.w8(dcb + 18, d)?, None => return fail(s, 87) } }
+            else if name.is(b"stop") { if v.is(b"1") { s.w8(dcb + 20, 0)?; } else if v.is(b"1.5") { s.w8(dcb + 20, 1)?; } else if v.is(b"2") { s.w8(dcb + 20, 2)?; } else { return fail(s, 87); } }
+            else if name.is(b"xon") { if v.is(b"on") { flags |= 0x300; } else { flags &= !0x300; } }
+            else if name.is(b"odsr") { if v.is(b"on") { flags |= 8; } else { flags &= !8; } }
+            else if name.is(b"octs") { if v.is(b"on") { flags |= 4; } else { flags &= !4; } }
+            else if name.is(b"dtr") { let d = if v.is(b"on") { 1 } else if v.is(b"hs") { 2 } else { 0 }; flags = (flags & !0x30) | (d << 4); }
+            else if name.is(b"rts") { let r = if v.is(b"on") { 1 } else if v.is(b"hs") { 2 } else if v.is(b"tg") { 3 } else { 0 }; flags = (flags & !0x3000) | (r << 12); }
+            else if name.is(b"idsr") { if v.is(b"on") { flags |= 0x40; } else { flags &= !0x40; } }
+            else if name.is(b"to") {}
+            else { return fail(s, 87); }
+        } else {
+            match k {
+                0 => {
+                    let b = match number(a, e) { Some(b) => b, None => return fail(s, 87) };
+                    // MODE's two digits for the rates of old.
+                    let rate = match b { 11 => 110, 15 => 150, 30 => 300, 60 => 600, 12 => 1200, 24 => 2400, 48 => 4800, 96 => 9600, 19 => 19200, _ => b };
+                    s.w32(dcb + 4, rate)?;
+                }
+                1 => match parity(w.get(0)) { Some(p) => { s.w8(dcb + 19, p)?; if p != 0 { flags |= 2; } else { flags &= !2; } } None => return fail(s, 87) },
+                2 => match number(a, e) { Some(d) => s.w8(dcb + 18, d)?, None => return fail(s, 87) },
+                3 => { if w.is(b"1") { s.w8(dcb + 20, 0)?; } else if w.is(b"1.5") { s.w8(dcb + 20, 1)?; } else if w.is(b"2") { s.w8(dcb + 20, 2)?; } else { return fail(s, 87); } }
+                4 => {
+                    if w.is(b"x") { flags = (flags & !0x303C) | 0x300 | 0x10 | 0x1000; }
+                    else if w.is(b"p") { flags = (flags & !0x330C) | 0xC | 0x20 | 0x2000; }
+                    else { return fail(s, 87); }
+                }
+                _ => return fail(s, 87),
+            }
+        }
+        k += 1;
+    }
+    s.w32(dcb + 8, flags)?;
+    Ok(1)
+}
+pub fn BuildCommDCBW<S: Sys>(s: &S, text: u64, dcb: u64) -> Answer { let w = s.wide(text)?; build_dcb(s, w, dcb) }
+pub fn BuildCommDCBA<S: Sys>(s: &S, text: u64, dcb: u64) -> Answer { let w = narrow_in(s, text)?; build_dcb(s, w, dcb) }

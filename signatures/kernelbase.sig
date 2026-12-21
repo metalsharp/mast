@@ -99,7 +99,7 @@ GetSystemDirectoryA u32(ptr,u32) implemented
 GetWindowsDirectoryW u32(ptr,u32) implemented
 GetWindowsDirectoryA u32(ptr,u32) implemented
 GetComputerNameExW bool(u32,ptr,ptr) partial
-VerSetConditionMask u64(u64,u32,u8) implemented winnt
+VerSetConditionMask = ntdll.VerSetConditionMask
 
 module k_base wow64apiset
 IsWow64Process bool(handle,ptr) implemented
@@ -263,6 +263,8 @@ GetDiskFreeSpaceExW bool(wstr,ptr,ptr,ptr) implemented
 GetDiskFreeSpaceExA bool(str,ptr,ptr,ptr) implemented
 GetDiskFreeSpaceW bool(wstr,ptr,ptr,ptr,ptr) implemented
 GetVolumeInformationW bool(wstr,ptr,u32,ptr,ptr,ptr,ptr,u32) partial
+GetVolumeInformationA bool(str,ptr,u32,ptr,ptr,ptr,ptr,u32) partial
+GetDiskFreeSpaceA bool(str,ptr,ptr,ptr,ptr) implemented
 
 module k_files handleapi
 CloseHandle bool(handle) implemented
@@ -308,7 +310,6 @@ GetConsoleCP u32() implemented
 GetConsoleOutputCP u32() implemented
 SetConsoleCP bool(u32) partial
 SetConsoleOutputCP bool(u32) partial
-SetConsoleCtrlHandler bool(ptr,bool) partial
 GetConsoleWindow handle() partial
 AllocConsole bool() partial
 FreeConsole bool() partial
@@ -319,11 +320,6 @@ SetConsoleTitleW bool(wstr) partial
 SetConsoleTitleA bool(str) partial
 GetConsoleTitleW u32(ptr,u32) partial
 FlushConsoleInputBuffer bool(handle) implemented
-ReadConsoleInputW bool(handle,ptr,u32,ptr) stub 0 120
-PeekConsoleInputW bool(handle,ptr,u32,ptr) stub 0 120
-GetNumberOfConsoleInputEvents bool(handle,ptr) stub 0 120
-FillConsoleOutputCharacterW bool(handle,u16,u32,u32,ptr) stub 0 120
-FillConsoleOutputAttribute bool(handle,u16,u32,u32,ptr) stub 0 120
 
 module k_text stringapiset
 MultiByteToWideChar i32(u32,u32,ptr,i32,ptr,i32) implemented
@@ -510,17 +506,16 @@ GetLargePageMinimum u64() implemented memoryapi
 
 module k_files fileapi
 GetLogicalDriveStringsW u32(u32,ptr) implemented
+GetLogicalDriveStringsA u32(u32,ptr) implemented
 SetFileApisToOEM void() partial
 SetFileApisToANSI void() implemented
 AreFileApisANSI bool() partial
 MoveFileWithProgressW bool(wstr,wstr,ptr,ptr,u32) partial winbase
 FindFirstStreamW handle(wstr,u32,ptr,u32) stub 0xFFFFFFFFFFFFFFFF 1
 FindNextStreamW bool(handle,ptr) stub 0 38
-GetFileSecurityW bool(wstr,u32,ptr,u32,ptr) stub 0 50 securitybaseapi
-SetFileSecurityW bool(wstr,u32,ptr) stub 0 50 securitybaseapi
 
 module k_files ioapiset
-DeviceIoControl bool(handle,u32,ptr,u32,ptr,u32,ptr,ptr) stub 0 1
+DeviceIoControl bool(handle,u32,ptr,u32,ptr,u32,ptr,ptr) partial
 
 module k_text winbase
 FileTimeToDosDateTime bool(ptr,ptr,ptr) implemented
@@ -532,15 +527,8 @@ OpenSemaphoreA handle(u32,bool,str) implemented winbase
 
 # What programs ask for that Mast doesn't do yet, each failing as Windows does when it can't.
 module k_base jobapi2
-CreateJobObjectW handle(ptr,wstr) stub 0 120
-AssignProcessToJobObject bool(handle,handle) stub 0 120
-SetInformationJobObject bool(handle,u32,ptr,u32) stub 0 120
 module k_base processtopologyapi
-GetProcessGroupAffinity bool(handle,ptr,ptr) stub 0 1
-GetThreadGroupAffinity bool(handle,ptr) stub 0 1
-SetThreadGroupAffinity bool(handle,ptr,ptr) stub 0 1
 module k_base sysinfoapi
-GetLogicalProcessorInformationEx bool(u32,ptr,ptr) stub 0 1
 module peers tlhelp32
 CreateToolhelp32Snapshot handle(u32,u32) implemented
 Process32FirstW bool(handle,ptr) implemented
@@ -559,13 +547,10 @@ module peers winbase
 QueryFullProcessImageNameW bool(handle,u32,ptr,ptr) implemented
 QueryFullProcessImageNameA bool(handle,u32,ptr,ptr) implemented
 module k_base psapi
-K32EnumProcessModulesEx bool(handle,ptr,u32,ptr,u32) stub 0 1
-K32GetProcessMemoryInfo bool(handle,ptr,u32) stub 0 1
 module k_files winbase
 CreateSymbolicLinkW u8(wstr,wstr,u32) stub 0 1314
 ReadDirectoryChangesW bool(handle,ptr,u32,bool,u32,ptr,ptr,ptr) stub 0 1
 module k_files fileapi
-GetVolumePathNameW bool(wstr,ptr,u32) stub 0 1
 
 module thread_api processthreadsapi
 GetThreadContext bool(handle,ptr) implemented
@@ -699,3 +684,127 @@ CreateNamedPipeA handle(ptr,u32,u32,u32,u32,u32,u32,ptr) implemented
 WaitNamedPipeA bool(ptr,u32) implemented
 GetNamedPipeHandleStateA bool(handle,ptr,ptr,ptr,ptr,ptr,u32) implemented
 CallNamedPipeA bool(ptr,ptr,u32,ptr,u32,ptr,u32) implemented
+
+module system sysinfoapi
+GetLogicalProcessorInformation bool(ptr,ptr) implemented
+GetLogicalProcessorInformationEx bool(u32,ptr,ptr) implemented
+module system winbase
+GetProcessIoCounters bool(handle,ptr) implemented
+module system processthreadsapi
+GetProcessGroupAffinity bool(handle,ptr,ptr) implemented
+GetThreadGroupAffinity bool(handle,ptr) implemented
+SetThreadGroupAffinity bool(handle,ptr,ptr) partial
+QueryThreadCycleTime bool(handle,ptr) implemented realtimeapiset
+module system psapi
+K32GetProcessMemoryInfo bool(handle,ptr,u32) implemented
+K32EnumProcessModules bool(handle,ptr,u32,ptr) implemented
+K32EnumProcessModulesEx bool(handle,ptr,u32,ptr,u32) implemented
+K32GetModuleBaseNameW u32(handle,handle,ptr,u32) implemented
+K32GetModuleBaseNameA u32(handle,handle,ptr,u32) implemented
+K32GetModuleFileNameExW u32(handle,handle,ptr,u32) implemented
+K32GetModuleFileNameExA u32(handle,handle,ptr,u32) implemented
+K32GetModuleInformation bool(handle,handle,ptr,u32) implemented
+module system libloaderapi
+AddDllDirectory ptr(wstr) implemented
+RemoveDllDirectory bool(ptr) implemented
+SetDefaultDllDirectories bool(u32) partial
+FreeLibraryAndExitThread void(handle,u32) implemented
+FindResourceA ptr(handle,str,str) implemented winbase
+module system winbase
+SetDllDirectoryW bool(wstr) implemented
+SetDllDirectoryA bool(str) implemented
+GetDllDirectoryW u32(u32,ptr) implemented
+NeedCurrentDirectoryForExePathW bool(wstr) implemented processenv
+NeedCurrentDirectoryForExePathA bool(str) implemented processenv
+module system fileapi
+ReOpenFile handle(handle,u32,u32,u32) partial winbase
+FindFirstVolumeW handle(ptr,u32) implemented
+FindNextVolumeW bool(handle,ptr,u32) implemented
+FindVolumeClose bool(handle) implemented
+GetVolumePathNamesForVolumeNameW bool(wstr,ptr,u32,ptr) implemented
+GetVolumeNameForVolumeMountPointW bool(wstr,ptr,u32) implemented
+GetVolumePathNameW bool(wstr,ptr,u32) implemented
+module system ioapiset
+CancelSynchronousIo bool(handle) partial
+module system winnls
+GetNumberFormatEx i32(wstr,u32,wstr,ptr,ptr,i32) implemented
+GetNumberFormatW i32(u32,u32,wstr,ptr,ptr,i32) implemented
+GetCurrencyFormatEx i32(wstr,u32,wstr,ptr,ptr,i32) implemented
+GetCurrencyFormatW i32(u32,u32,wstr,ptr,ptr,i32) implemented
+EnumSystemLocalesW bool(ptr,u32) implemented
+EnumSystemLocalesEx bool(ptr,u32,u64,ptr) implemented
+ResolveLocaleName i32(wstr,ptr,i32) implemented
+GetUserGeoID u32(u32) implemented
+GetGeoInfoW i32(u32,u32,ptr,i32,u16) implemented
+module system consoleapi
+GetConsoleCursorInfo bool(handle,ptr) implemented
+SetConsoleCursorInfo bool(handle,ptr) implemented
+ReadConsoleInputW bool(handle,ptr,u32,ptr) implemented
+ReadConsoleInputA bool(handle,ptr,u32,ptr) implemented
+PeekConsoleInputW bool(handle,ptr,u32,ptr) implemented
+PeekConsoleInputA bool(handle,ptr,u32,ptr) implemented
+GetNumberOfConsoleInputEvents bool(handle,ptr) implemented
+WriteConsoleInputW bool(handle,ptr,u32,ptr) implemented
+WriteConsoleInputA bool(handle,ptr,u32,ptr) implemented
+SetConsoleCtrlHandler bool(ptr,bool) implemented
+GenerateConsoleCtrlEvent bool(u32,u32) implemented
+CtrlRoutine u32(ptr) implemented
+FillConsoleOutputCharacterW bool(handle,u16,u32,u32,ptr) implemented
+FillConsoleOutputCharacterA bool(handle,u8,u32,u32,ptr) implemented
+FillConsoleOutputAttribute bool(handle,u16,u32,u32,ptr) partial
+module job jobapi2
+CreateJobObjectW handle(ptr,wstr) implemented
+CreateJobObjectA handle(ptr,str) implemented winbase
+OpenJobObjectW handle(u32,bool,wstr) implemented
+OpenJobObjectA handle(u32,bool,str) implemented winbase
+AssignProcessToJobObject bool(handle,handle) implemented
+TerminateJobObject bool(handle,u32) implemented
+SetInformationJobObject bool(handle,u32,ptr,u32) partial
+QueryInformationJobObject bool(handle,u32,ptr,u32,ptr) partial
+IsProcessInJob bool(handle,handle,ptr) implemented jobapi
+
+module security securitybaseapi
+GetFileSecurityW bool(wstr,u32,ptr,u32,ptr) implemented
+SetFileSecurityW bool(wstr,u32,ptr) partial
+
+module k_files winbase
+# Containers have no serial ports, so every handle is refused as one that isn't of a communications device.
+GetCommState bool(handle,ptr) implemented
+SetCommState bool(handle,ptr) implemented
+GetCommTimeouts bool(handle,ptr) implemented
+SetCommTimeouts bool(handle,ptr) implemented
+SetupComm bool(handle,u32,u32) implemented
+PurgeComm bool(handle,u32) implemented
+ClearCommError bool(handle,ptr,ptr) implemented
+EscapeCommFunction bool(handle,u32) implemented
+GetCommModemStatus bool(handle,ptr) implemented
+SetCommMask bool(handle,u32) implemented
+WaitCommEvent bool(handle,ptr,ptr) implemented
+BuildCommDCBW bool(wstr,ptr) partial
+BuildCommDCBA bool(str,ptr) partial
+
+module k_base winbase
+MulDiv i32(i32,i32,i32) implemented
+
+module profile winbase
+GetPrivateProfileStringW u32(wstr,wstr,wstr,ptr,u32,wstr) implemented
+GetPrivateProfileStringA u32(str,str,str,ptr,u32,str) implemented
+GetProfileStringW u32(wstr,wstr,wstr,ptr,u32) implemented
+GetProfileStringA u32(str,str,str,ptr,u32) implemented
+GetPrivateProfileIntW u32(wstr,wstr,i32,wstr) implemented
+GetPrivateProfileIntA u32(str,str,i32,str) implemented
+GetProfileIntW u32(wstr,wstr,i32) implemented
+GetProfileIntA u32(str,str,i32) implemented
+WritePrivateProfileStringW bool(wstr,wstr,wstr,wstr) implemented
+WritePrivateProfileStringA bool(str,str,str,str) implemented
+WriteProfileStringW bool(wstr,wstr,wstr) implemented
+WriteProfileStringA bool(str,str,str) implemented
+GetPrivateProfileSectionW u32(wstr,ptr,u32,wstr) implemented
+GetPrivateProfileSectionA u32(str,ptr,u32,str) implemented
+GetProfileSectionW u32(wstr,ptr,u32) implemented
+WritePrivateProfileSectionW bool(wstr,ptr,wstr) implemented
+WritePrivateProfileSectionA bool(str,ptr,str) implemented
+GetPrivateProfileSectionNamesW u32(ptr,u32,wstr) implemented
+GetPrivateProfileSectionNamesA u32(ptr,u32,str) implemented
+GetPrivateProfileStructW bool(wstr,wstr,ptr,u32,wstr) implemented
+WritePrivateProfileStructW bool(wstr,wstr,ptr,u32,wstr) implemented

@@ -1,0 +1,39 @@
+# dbghelp.dll: symbols from exports, stack walks with the unwind tables, and minidumps.
+dll dbghelp.dll 0x182C00000
+
+module dbghelp dbghelp
+SymInitialize bool(handle,str,bool) implemented
+SymInitializeW bool(handle,wstr,bool) implemented
+SymCleanup bool(handle) implemented
+SymRefreshModuleList bool(handle) implemented
+SymGetOptions u32() implemented
+SymSetOptions u32(u32) implemented
+SymGetSearchPathW bool(handle,ptr,u32) implemented
+SymGetSearchPath bool(handle,ptr,u32) implemented
+SymSetSearchPathW bool(handle,wstr) implemented
+SymSetSearchPath bool(handle,str) implemented
+SymFromAddr bool(handle,u64,ptr,ptr) implemented
+SymFromAddrW bool(handle,u64,ptr,ptr) implemented
+SymGetSymFromAddr64 bool(handle,u64,ptr,ptr) implemented
+SymFromName bool(handle,str,ptr) implemented
+SymFromNameW bool(handle,wstr,ptr) implemented
+SymGetLineFromAddr64 bool(handle,u64,ptr,ptr) implemented
+SymGetLineFromAddrW64 bool(handle,u64,ptr,ptr) implemented
+SymGetModuleBase64 u64(handle,u64) implemented
+SymFunctionTableAccess64 ptr(handle,u64) implemented
+SymLoadModuleExW u64(handle,handle,wstr,wstr,u64,u32,ptr,u32) implemented
+SymLoadModuleEx u64(handle,handle,str,str,u64,u32,ptr,u32) implemented
+SymLoadModule64 u64(handle,handle,str,str,u64,u32) implemented
+SymUnloadModule64 bool(handle,u64) implemented
+SymGetModuleInfoW64 bool(handle,u64,ptr) implemented
+SymGetModuleInfo64 bool(handle,u64,ptr) implemented
+EnumerateLoadedModulesW64 bool(handle,ptr,ptr) implemented
+ImageNtHeader ptr(ptr) implemented
+ImageDirectoryEntryToDataEx ptr(ptr,bool,u16,ptr,ptr) implemented
+ImageDirectoryEntryToData ptr(ptr,bool,u16,ptr) implemented
+StackWalk64 bool(u32,handle,handle,ptr,ptr,ptr,ptr,ptr,ptr) partial
+UnDecorateSymbolName u32(str,ptr,u32,u32) partial
+UnDecorateSymbolNameW u32(wstr,ptr,u32,u32) partial
+
+module dbghelp minidumpapiset
+MiniDumpWriteDump bool(handle,u32,handle,u32,ptr,ptr,ptr) partial

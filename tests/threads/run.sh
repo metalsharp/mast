@@ -18,4 +18,20 @@ for round in $(seq "${1:-3}"); do
 done
 echo "interpreted:"
 (cd "$out" && MAST_INTERPRET=1 "$mast" run stress.exe) || failed=$((failed + 1))
+
+# The code cache under pressure: a budget of 4 MB, which the program's code fills many times over while four
+# threads run it. Generations are dropped and the answers are the interpreter's.
+python3 tests/threads/cache.py "$out/cache.c"
+x86_64-w64-mingw32-gcc -O1 -static "$out/cache.c" -o "$out/cache.exe"
+echo "code cache:"
+(cd "$out" && MAST_INTERPRET=1 "$mast" run cache.exe > cache-interpreted.txt)
+(cd "$out" && MAST_CODE_CACHE=4 MAST_JIT_STATS=1 "$mast" run cache.exe > cache-translated.txt 2> cache-stats.txt) || failed=$((failed + 1))
+# Each process that ran guest code says its line; the program's is the one that collected.
+line=$(grep -o 'code cache.*' "$out/cache-stats.txt" | awk -F'[ ,]+' '{ print $(NF-4), $0 }' | sort -n | tail -1 | cut -d' ' -f2-)
+collections=$(echo "$line" | sed -n 's/.* \([0-9]*\) collections.*/\1/p')
+if cmp -s "$out/cache-interpreted.txt" "$out/cache-translated.txt" && [ "${collections:-0}" -gt 0 ]; then
+  echo "  4 MB budget: $line; the interpreter's answers"
+else
+  echo "  FAILED: $line"; diff "$out/cache-interpreted.txt" "$out/cache-translated.txt" | head -5; failed=$((failed + 1))
+fi
 [ "$failed" = 0 ] && echo "threads: passed" || { echo "threads: $failed runs failed"; exit 1; }

@@ -14,6 +14,10 @@ uint64_t x86_ahead(uint64_t *state, const uint64_t *starts, uint64_t count, uint
 uint64_t x86_load(uint64_t *state, const void *at, uint64_t size, uint64_t low) { return 0; }
 uint64_t x86_version(void) { return 0; }
 uint64_t x86_counts(void) { return 0; }
+uint64_t x86_wants_collect(void) { return 0; }
+uint64_t mast_span_quick(uint64_t t, uint64_t at, uint64_t size, uint64_t need) { return 0; }
+uint64_t x86_collect(uint64_t *state) { return 0; }
+uint64_t x86_cache(uint64_t what) { return 0; }
 uint64_t mast_keychain_names(uint64_t *out) { return 0; }
 
 int main(int argc, char **argv) {
