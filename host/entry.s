@@ -33,10 +33,10 @@ _mast_host_main:
     ldr x0, [sp, #24]
     mov x1, #0
     bl _pthread_join
-    mov w0, #126
-    ldp x29, x30, [sp, #128]
-    add sp, sp, #144
-    ret
+    // The guest's first thread can end before others: the last of them ends the process.
+1:  mov w0, #3600
+    bl _sleep
+    b 1b
 Lnothread:
     adr x0, Lthread
 Lsay:
@@ -60,6 +60,7 @@ Lguest:
     cmp w0, #0
     adr x0, Lorder
     b.ne Lsay
+    bl _mast_runtime_lock
     ldp x0, x1, [x19]
     ldr x2, [x19, #16]
     bl _mast_start

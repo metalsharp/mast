@@ -94,16 +94,10 @@ _mast_release_low:
     place _mast_table_kinds, _mast_kinds
     place _mast_export_table, _mast_exports
 
-// The interpreter knows no thread when it reads the page of the clocks, and any thread's records lead there.
+// The first thread's records, for what has no thread of its own.
 .globl _mast_set_first_thread
 _mast_set_first_thread:
     adrp x9, _mast_first_thread@PAGE
     str x0, [x9, _mast_first_thread@PAGEOFF]
     ret
-.globl _x86_host_clock_page
-_x86_host_clock_page:
-    mov x1, x0
-    adrp x9, _mast_first_thread@PAGE
-    ldr x0, [x9, _mast_first_thread@PAGEOFF]
-    b _mast_clock_page
 .zerofill __DATA,__bss,_mast_first_thread,8,3

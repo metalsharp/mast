@@ -18,6 +18,7 @@ use crate::state::*;
 use crate::status::*;
 use crate::sync;
 use crate::text;
+use crate::threads;
 use crate::vm;
 
 // What the functions of kernel32 share.
@@ -199,17 +200,59 @@ pub fn GetCurrentThread<S: Sys>(_s: &S) -> Answer { Ok(object::THIS_THREAD) }
 pub fn GetCurrentProcessId<S: Sys>(s: &S) -> Answer { Ok(s.id() & !3) }
 pub fn GetCurrentThreadId<S: Sys>(s: &S) -> Answer { Ok(s.t(THREAD_ID)) }
 pub fn GetProcessId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => Ok(s.id() & !3), Err(e) => refuse(s, e) } }
-pub fn GetThreadId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => Ok(s.t(THREAD_ID)), Err(e) => refuse(s, e) } }
+pub fn GetThreadId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(peek(o + object::NUMBER)), Err(e) => refuse(s, e) } }
 pub fn OpenProcess<S: Sys>(s: &S, _access: u64, _inherit: u64, id: u64) -> Answer {
     if id != s.id() & !3 { return fail(s, ERROR_BAD_PARAMETER); }
     object::open(s, peek(s.p(HANDLES)))
 }
 pub fn ExitProcess<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
 /// The last thread's end is the process's.
-pub fn ExitThread<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
+pub fn ExitThread<S: Sys>(s: &S, code: u64) -> Answer { threads::end(s, code & 0xFFFFFFFF) }
 pub fn TerminateProcess<S: Sys>(s: &S, h: u64, code: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => process::leave(s, code), Err(e) => refuse(s, e) } }
 pub fn GetExitCodeProcess<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, nt::STILL_ACTIVE)?; Ok(1) } Err(e) => refuse(s, e) } }
-pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => { s.w32(to, nt::STILL_ACTIVE)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => { s.w32(to, peek(o + object::CODE))?; Ok(1) } Err(e) => refuse(s, e) } }
+
+// Threads.
+
+/// CreateThread. Partial: security attributes are taken and not kept.
+pub fn CreateThread<S: Sys>(s: &S, _security: u64, size: u64, start: u64, parameter: u64, flags: u64, id: u64) -> Answer {
+    if start == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    match threads::create(s, size, flags & 0xFFFFFFFF, start, parameter, threads::PLAIN) {
+        Ok((h, number)) => { s.want32(id, number)?; Ok(h) }
+        Err(e) => refuse(s, e),
+    }
+}
+/// CreateRemoteThread: only into this process, which needs no session.
+pub fn CreateRemoteThread<S: Sys>(s: &S, process: u64, security: u64, size: u64, start: u64, parameter: u64, flags: u64, id: u64) -> Answer {
+    match object::get(s, process, object::PROCESS_OBJECT) {
+        Ok(o) => if o != peek(s.p(HANDLES)) { return fail(s, ERROR_ACCESS_DENIED); },
+        Err(e) => return refuse(s, e),
+    }
+    CreateThread(s, security, size, start, parameter, flags, id)
+}
+pub fn ResumeThread<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(threads::resume(s, o)), Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) } } }
+pub fn SuspendThread<S: Sys>(s: &S, h: u64) -> Answer {
+    match object::get(s, h, object::THREAD_OBJECT) {
+        Ok(o) => if threads::records_of(o) == 0 { fail(s, ERROR_ACCESS_DENIED)?; Ok(0xFFFFFFFF) } else { Ok(threads::suspend(s, o)) },
+        Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) }
+    }
+}
+pub fn TerminateThread<S: Sys>(s: &S, h: u64, code: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => { threads::terminate(s, o, code); Ok(1) } Err(e) => refuse(s, e) } }
+pub fn OpenThread<S: Sys>(s: &S, _access: u64, _inherit: u64, id: u64) -> Answer {
+    let mut t = s.p(THREADS);
+    while t != 0 {
+        if peek(t + THREAD_ID) == id & 0xFFFFFFFF { return match object::open(s, peek(t + OWN_OBJECT)) { Ok(h) => Ok(h), Err(_) => fail(s, ERROR_NOT_ENOUGH_MEMORY) }; }
+        t = peek(t + NEXT_THREAD);
+    }
+    fail(s, ERROR_BAD_PARAMETER)
+}
+/// QueueUserAPC: the APC runs when the thread next waits alertably.
+pub fn QueueUserAPC<S: Sys>(s: &S, function: u64, h: u64, argument: u64) -> Answer {
+    match object::get(s, h, object::THREAD_OBJECT) {
+        Ok(o) => { let t = threads::records_of(o); if t == 0 { return fail(s, ERROR_GEN_FAILURE); } sync::queue_apc(s, t, function, argument); Ok(1) }
+        Err(e) => refuse(s, e),
+    }
+}
 pub fn GetCommandLineW<S: Sys>(s: &S) -> Answer { Ok(peek(s.p(PARAMETERS) + 0x78)) }
 /// The same in bytes, made once.
 pub fn GetCommandLineA<S: Sys>(s: &S) -> Answer {
@@ -452,11 +495,18 @@ pub fn GetComputerNameExW<S: Sys>(s: &S, kind: u64, to: u64, size: u64) -> Answe
     Ok(1)
 }
 pub fn IsWow64Process<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
-pub fn FlushInstructionCache<S: Sys>(_s: &S, _h: u64, _at: u64, _size: u64) -> Answer { Ok(1) }
+/// Drops what was translated of the range, so that every thread runs the code that is there now. Translating takes
+/// the translator's lock, so a translation of the old code that another thread was making when the code was written
+/// is done before this, and goes with the rest. A null address is all of the process's code.
+pub fn FlushInstructionCache<S: Sys>(s: &S, h: u64, at: u64, size: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    if at == 0 { s.forget_code(0, vm::HIGHEST); } else if size != 0 { s.forget_code(at, size); }
+    Ok(1)
+}
 pub fn FlushProcessWriteBuffers<S: Sys>(_s: &S) -> Answer { Ok(0) }
-pub fn Sleep<S: Sys>(s: &S, time: u64) -> Answer { sync::pause(s, sync::milliseconds(time)); Ok(0) }
-pub fn SleepEx<S: Sys>(s: &S, time: u64, _alertable: u64) -> Answer { sync::pause(s, sync::milliseconds(time)); Ok(0) }
-pub fn SwitchToThread<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn Sleep<S: Sys>(s: &S, time: u64) -> Answer { sync::pause(s, sync::milliseconds(time), false)?; Ok(0) }
+pub fn SleepEx<S: Sys>(s: &S, time: u64, alertable: u64) -> Answer { sync::pause(s, sync::milliseconds(time), alertable & 0xFFFFFFFF != 0) }
+pub fn SwitchToThread<S: Sys>(s: &S) -> Answer { s.give_way(); Ok(1) }
 
 // Modules.
 
@@ -674,54 +724,59 @@ pub fn CreateSemaphoreExW<S: Sys>(s: &S, _security: u64, first: u64, limit: u64,
 pub fn ReleaseSemaphore<S: Sys>(s: &S, h: u64, by: u64, old: u64) -> Answer { let r = nt::NtReleaseSemaphore(s, h, by & 0xFFFFFFFF, old)?; truth(s, r) }
 const WAIT_FAILED: u64 = 0xFFFFFFFF;
 fn waited<S: Sys>(s: &S, r: u64) -> Answer { if r & 0x80000000 != 0 { refuse(s, r)?; Ok(WAIT_FAILED) } else { Ok(r) } }
-pub fn WaitForSingleObjectEx<S: Sys>(s: &S, h: u64, time: u64, _alertable: u64) -> Answer {
+pub fn WaitForSingleObjectEx<S: Sys>(s: &S, h: u64, time: u64, alertable: u64) -> Answer {
     let r = match object::any(s, h) {
-        Ok(o) => if peek(o + object::TYPE) == object::KEY { OBJECT_TYPE_MISMATCH } else { let list = scratch(s, 8); poke(list, o); sync::wait(s, list, 1, false, sync::milliseconds(time)) },
+        Ok(o) => if peek(o + object::TYPE) == object::KEY { OBJECT_TYPE_MISMATCH } else { let list = scratch(s, 8); poke(list, o); sync::wait(s, list, 1, false, sync::milliseconds(time), alertable & 0xFFFFFFFF != 0)? },
         Err(e) => e,
     };
     waited(s, r)
 }
 pub fn WaitForSingleObject<S: Sys>(s: &S, h: u64, time: u64) -> Answer { WaitForSingleObjectEx(s, h, time, 0) }
-pub fn WaitForMultipleObjectsEx<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64, _alertable: u64) -> Answer { let r = nt::wait_handles(s, handles, count, all != 0, sync::milliseconds(time))?; waited(s, r) }
+pub fn WaitForMultipleObjectsEx<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64, alertable: u64) -> Answer { let r = nt::wait_handles(s, handles, count & 0xFFFFFFFF, all & 0xFFFFFFFF != 0, sync::milliseconds(time), alertable & 0xFFFFFFFF != 0)?; waited(s, r) }
 pub fn WaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64) -> Answer { WaitForMultipleObjectsEx(s, count, handles, all, time, 0) }
 
 pub fn InitializeCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_new(s, at, 2000)?; Ok(0) }
 pub fn InitializeCriticalSectionAndSpinCount<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(1) }
 pub fn InitializeCriticalSectionEx<S: Sys>(s: &S, at: u64, spin: u64, _flags: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(1) }
-pub fn SleepConditionVariableCS<S: Sys>(s: &S, at: u64, section: u64, time: u64) -> Answer {
-    s.r64(at)?;
-    sync::section_leave(s, section)?;
-    sync::pause(s, sync::milliseconds(time));
-    sync::section_enter(s, section, false)?;
-    fail(s, 1460)
+pub fn SleepConditionVariableCS<S: Sys>(s: &S, at: u64, section: u64, time: u64) -> Answer { sync::sleep_on_section(s, at, section, sync::milliseconds(time)) }
+/// CONDITION_VARIABLE_LOCKMODE_SHARED is 1.
+pub fn SleepConditionVariableSRW<S: Sys>(s: &S, at: u64, lock: u64, time: u64, flags: u64) -> Answer { sync::sleep_on_srw(s, at, lock, sync::milliseconds(time), flags & 1 != 0) }
+pub fn WaitOnAddress<S: Sys>(s: &S, at: u64, compare: u64, size: u64, time: u64) -> Answer {
+    match sync::wait_address(s, at, compare, size, sync::milliseconds(time))? {
+        None => fail(s, ERROR_BAD_PARAMETER),
+        Some(true) => Ok(1),
+        Some(false) => fail(s, sync::ERROR_TIMEOUT),
+    }
 }
-pub fn SleepConditionVariableSRW<S: Sys>(s: &S, at: u64, lock: u64, time: u64, flags: u64) -> Answer {
-    s.r64(at)?;
-    sync::srw_give(s, lock, flags & 1 == 0)?;
-    sync::pause(s, sync::milliseconds(time));
-    sync::srw_take(s, lock, flags & 1 == 0, false)?;
-    fail(s, 1460)
-}
+pub fn WakeByAddressSingle<S: Sys>(s: &S, at: u64) -> Answer { sync::wake_address(s, at, false); Ok(0) }
+pub fn WakeByAddressAll<S: Sys>(s: &S, at: u64) -> Answer { sync::wake_address(s, at, true); Ok(0) }
 
 // INIT_ONCE: the low two bits are 0 before, 1 while it runs and 2 once it is done, and the rest is the context.
+/// INIT_ONCE_CHECK_ONLY is 1, INIT_ONCE_ASYNC 2 and INIT_ONCE_INIT_FAILED 4. Partial: an asynchronous one runs
+/// in one thread at a time like the others.
 pub fn InitOnceBeginInitialize<S: Sys>(s: &S, at: u64, flags: u64, pending: u64, context: u64) -> Answer {
-    let v = s.r64(at)?;
+    if flags & 1 != 0 {
+        let v = s.r64(at)?;
+        if v & 3 != 2 { return fail(s, 31); }
+        s.w32(pending, 0)?;
+        s.want64(context, v & !3)?;
+        return Ok(1);
+    }
+    let v = sync::once_state(s, at)?;
     if v & 3 == 2 { s.w32(pending, 0)?; s.want64(context, v & !3)?; return Ok(1); }
-    if flags & 1 != 0 { return fail(s, 31); }
-    if v & 3 == 1 && flags & 2 == 0 { sync::pause(s, sync::FOREVER); }
     s.w64(at, 1)?;
     s.w32(pending, 1)?;
     Ok(1)
 }
 pub fn InitOnceComplete<S: Sys>(s: &S, at: u64, flags: u64, context: u64) -> Answer {
     if s.r64(at)? & 3 != 1 { return fail(s, 31); }
-    if flags & 4 != 0 { if context != 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w64(at, 0)?; return Ok(1); }
+    if flags & 4 != 0 { if context != 0 { return fail(s, ERROR_BAD_PARAMETER); } sync::once_done(s, at, 0)?; return Ok(1); }
     if context & 3 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    s.w64(at, context | 2)?;
+    sync::once_done(s, at, context | 2)?;
     Ok(1)
 }
 pub fn InitOnceExecuteOnce<S: Sys>(s: &S, at: u64, function: u64, parameter: u64, context: u64) -> Answer {
-    let v = s.r64(at)?;
+    let v = sync::once_state(s, at)?;
     if v & 3 == 2 { s.want64(context, v & !3)?; return Ok(1); }
     s.w64(at, 1)?;
     // The function may give a context through its third argument.
@@ -730,7 +785,7 @@ pub fn InitOnceExecuteOnce<S: Sys>(s: &S, at: u64, function: u64, parameter: u64
     let good = s.call(function, &[at, parameter, place])? & 0xFFFFFFFF != 0;
     let given = s.r64(place)?;
     if context == 0 { heap::free(s, s.p(HEAP), place); }
-    s.w64(at, if good { (given & !3) | 2 } else { 0 })?;
+    sync::once_done(s, at, if good { (given & !3) | 2 } else { 0 })?;
     Ok(bool_of(good))
 }
 
@@ -739,45 +794,87 @@ const TLS_MORE: u64 = 0x1780;
 const TLS_COUNT: u64 = 1088;
 /// A byte for each index says whether it is taken.
 fn tls_taken<S: Sys>(s: &S) -> u64 { if s.p(TLS_TAKEN) == 0 { s.set_p(TLS_TAKEN, crate::own::keep(TLS_COUNT)); } s.p(TLS_TAKEN) }
-/// Where an index's value is. The ones past 64 are a block of their own.
-fn tls_place<S: Sys>(s: &S, i: u64) -> u64 {
-    let teb = s.t(TEB);
+/// Where an index's value is, of the thread of the TEB at `teb`. The ones past 64 are a block of their own.
+fn tls_place_of<S: Sys>(s: &S, teb: u64, i: u64) -> u64 {
     if i < 64 { return teb + TLS_SLOTS + 8 * i; }
     if peek(teb + TLS_MORE) == 0 { poke(teb + TLS_MORE, process::guest_keep(s, 8 * 1024)); }
     peek(teb + TLS_MORE) + 8 * (i - 64)
 }
+fn tls_place<S: Sys>(s: &S, i: u64) -> u64 { tls_place_of(s, s.t(TEB), i) }
+/// Clears an index in every thread, as a new or a freed one is.
+fn tls_clear<S: Sys>(s: &S, i: u64) {
+    let mut t = s.p(THREADS);
+    if t == 0 { poke(tls_place(s, i), 0); return; }
+    while t != 0 { poke(tls_place_of(s, peek(t + TEB), i), 0); t = peek(t + NEXT_THREAD); }
+}
 pub fn TlsAlloc<S: Sys>(s: &S) -> Answer {
     let t = tls_taken(s);
     let mut i = 0u64;
-    while i < TLS_COUNT { if peek8(t + i) == 0 { poke8(t + i, 1); poke(tls_place(s, i), 0); return Ok(i); } i += 1; }
+    while i < TLS_COUNT { if peek8(t + i) == 0 { poke8(t + i, 1); tls_clear(s, i); return Ok(i); } i += 1; }
     set_last_error(s, ERROR_NO_MORE_ITEMS);
     Ok(0xFFFFFFFF)
 }
-pub fn TlsFree<S: Sys>(s: &S, i: u64) -> Answer { let t = tls_taken(s); if i >= TLS_COUNT || peek8(t + i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke8(t + i, 0); poke(tls_place(s, i), 0); Ok(1) }
+pub fn TlsFree<S: Sys>(s: &S, i: u64) -> Answer { let t = tls_taken(s); if i >= TLS_COUNT || peek8(t + i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke8(t + i, 0); tls_clear(s, i); Ok(1) }
 pub fn TlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(peek(tls_place(s, i))) }
 pub fn TlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } poke(tls_place(s, i), value); Ok(1) }
-// Fiber-local storage: for each index whether it is taken, its callback and its value. Fibers come later.
+// Fiber-local storage: for each index whether it is taken and its callback, and each thread's values. Partial:
+// fibers share their thread's values.
 const FLS_COUNT: u64 = 4080;
 fn fls<S: Sys>(s: &S) -> u64 { if s.p(FLS_TABLE) == 0 { s.set_p(FLS_TABLE, crate::own::keep(24 * FLS_COUNT)); } s.p(FLS_TABLE) }
+fn fls_values_of(t: u64) -> u64 { if peek(t + FLS_VALUES) == 0 { poke(t + FLS_VALUES, crate::own::keep(8 * FLS_COUNT)); } peek(t + FLS_VALUES) }
+fn fls_value<S: Sys>(s: &S, i: u64) -> u64 { fls_values_of(s.thread()) + 8 * i }
+/// At a thread's end: the callbacks of its values that aren't null.
+pub fn fls_end<S: Sys>(s: &S) -> Result<(), Fault> {
+    if s.t(FLS_VALUES) == 0 { return Ok(()); }
+    let t = fls(s);
+    let mut i = 1u64;
+    while i < FLS_COUNT {
+        let (value, callback) = (peek(fls_value(s, i)), peek(t + 24 * i + 8));
+        if peek(t + 24 * i) != 0 && value != 0 && callback != 0 { poke(fls_value(s, i), 0); s.call(callback, &[value])?; }
+        i += 1;
+    }
+    Ok(())
+}
 pub fn FlsAlloc<S: Sys>(s: &S, callback: u64) -> Answer {
     let t = fls(s);
     // Index 0 is never given.
     let mut i = 1u64;
-    while i < FLS_COUNT { let e = t + 24 * i; if peek(e) == 0 { poke(e, 1); poke(e + 8, callback); poke(e + 16, 0); return Ok(i); } i += 1; }
+    while i < FLS_COUNT {
+        let e = t + 24 * i;
+        if peek(e) == 0 {
+            poke(e, 1);
+            poke(e + 8, callback);
+            let mut th = s.p(THREADS);
+            while th != 0 { if peek(th + FLS_VALUES) != 0 { poke(peek(th + FLS_VALUES) + 8 * i, 0); } th = peek(th + NEXT_THREAD); }
+            if s.p(THREADS) == 0 { poke(fls_value(s, i), 0); }
+            return Ok(i);
+        }
+        i += 1;
+    }
     set_last_error(s, ERROR_NOT_ENOUGH_MEMORY);
     Ok(0xFFFFFFFF)
 }
 pub fn FlsFree<S: Sys>(s: &S, i: u64) -> Answer {
     let e = fls(s) + 24 * least(i, FLS_COUNT - 1);
     if i >= FLS_COUNT || peek(e) == 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    let (callback, value) = (peek(e + 8), peek(e + 16));
+    let callback = peek(e + 8);
     poke(e, 0);
-    poke(e + 16, 0);
-    if callback != 0 && value != 0 { s.call(callback, &[value])?; }
+    // The callback runs for each thread's value, in the thread that frees the index.
+    let mut th = s.p(THREADS);
+    if th == 0 { th = s.thread(); }
+    while th != 0 {
+        if peek(th + FLS_VALUES) != 0 {
+            let at = peek(th + FLS_VALUES) + 8 * i;
+            let value = peek(at);
+            poke(at, 0);
+            if callback != 0 && value != 0 { s.call(callback, &[value])?; }
+        }
+        th = if s.p(THREADS) == 0 { 0 } else { peek(th + NEXT_THREAD) };
+    }
     Ok(1)
 }
-pub fn FlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i == 0 || i >= FLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(peek(fls(s) + 24 * i + 16)) }
-pub fn FlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i == 0 || i >= FLS_COUNT || peek(fls(s) + 24 * i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke(fls(s) + 24 * i + 16, value); Ok(1) }
+pub fn FlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i == 0 || i >= FLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(peek(fls_value(s, i))) }
+pub fn FlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i == 0 || i >= FLS_COUNT || peek(fls(s) + 24 * i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke(fls_value(s, i), value); Ok(1) }
 
 // File mappings. A section is a file, or memory, and a size. Each view of it is a region of its own whose pages are
 // the file's through the Mac's mmap: shared with the file when the view may write, and the process's own copy when

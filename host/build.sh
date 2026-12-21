@@ -18,7 +18,7 @@ compile() { clang -target arm64-apple-macos27.0 "$@"; }
 
 rm -rf build/host "$framework"
 mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources}
-for part in dispatch shims entry launch keychain; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
+for part in dispatch shims entry threads launch keychain; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
 compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
 compile -c cpu/host.s -o build/host/cpu-host.o
 compile -c build/tables.s -o build/host/tables.o

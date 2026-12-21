@@ -137,10 +137,10 @@ fegetexceptflag i32(ptr,i32) implemented
 fesetexceptflag i32(ptr,i32) implemented
 __setusermatherr void(ptr) partial
 # Threads, programs that a program starts, and the console's keys aren't here yet.
-_beginthread u64(ptr,u32,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_beginthreadex u64(ptr,u32,ptr,ptr,u32,ptr) stub 0 -
-_endthread void() stub 0 -
-_endthreadex void(u32) stub 0 -
+_beginthread u64(ptr,u32,ptr) implemented
+_beginthreadex u64(ptr,u32,ptr,ptr,u32,ptr) implemented
+_endthread void() implemented
+_endthreadex void(u32) implemented
 _popen ptr(ptr,ptr) stub 0 -
 _wpopen ptr(ptr,ptr) stub 0 -
 _pclose i32(ptr) stub 0xFFFFFFFF -

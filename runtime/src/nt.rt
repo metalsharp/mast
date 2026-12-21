@@ -396,6 +396,7 @@ pub fn set_event<S: Sys>(s: &S, handle: u64, value: u64, old: u64) -> Answer {
     let o = match object::get(s, handle, EVENT) { Ok(o) => o, Err(e) => return Ok(e) };
     s.want32(old, peek(o + object::SIGNAL))?;
     poke(o + object::SIGNAL, value);
+    if value != 0 { sync::signal(s, o); }
     Ok(SUCCESS)
 }
 pub fn NtSetEvent<S: Sys>(s: &S, handle: u64, old: u64) -> Answer { set_event(s, handle, 1, old) }
@@ -413,6 +414,7 @@ pub fn NtReleaseMutant<S: Sys>(s: &S, handle: u64, old: u64) -> Answer {
     if count == 0 || peek(o + object::OWNER) != s.t(THREAD_ID) { return Ok(MUTANT_NOT_OWNED); }
     s.want32(old, 1u64.wrapping_sub(count))?;
     poke(o + object::SIGNAL, count - 1);
+    if count == 1 { poke(o + object::OWNER, 0); sync::signal(s, o); }
     Ok(SUCCESS)
 }
 pub fn NtCreateSemaphore<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, count: u64, limit: u64) -> Answer {
@@ -428,10 +430,11 @@ pub fn NtReleaseSemaphore<S: Sys>(s: &S, handle: u64, by: u64, old: u64) -> Answ
     if count + by > peek(o + object::LIMIT) { return Ok(SEMAPHORE_LIMIT_EXCEEDED); }
     s.want32(old, count)?;
     poke(o + object::SIGNAL, count + by);
+    sync::signal(s, o);
     Ok(SUCCESS)
 }
 /// Waits for the objects of `count` handles in the guest's memory.
-pub fn wait_handles<S: Sys>(s: &S, handles: u64, count: u64, all: bool, limit: u64) -> Answer {
+pub fn wait_handles<S: Sys>(s: &S, handles: u64, count: u64, all: bool, limit: u64, alertable: bool) -> Answer {
     if count == 0 || count > 64 { return Ok(INVALID_PARAMETER_1); }
     let list = scratch(s, 8 * count);
     let mut i = 0u64;
@@ -442,22 +445,24 @@ pub fn wait_handles<S: Sys>(s: &S, handles: u64, count: u64, all: bool, limit: u
         }
         i += 1;
     }
-    Ok(sync::wait(s, list, count, all, limit))
+    sync::wait(s, list, count, all, limit, alertable)
 }
-pub fn NtWaitForSingleObject<S: Sys>(s: &S, handle: u64, _alertable: u64, limit: u64) -> Answer {
+pub fn NtWaitForSingleObject<S: Sys>(s: &S, handle: u64, alertable: u64, limit: u64) -> Answer {
     let limit = sync::limit_of(s, limit)?;
     match object::any(s, handle) {
-        Ok(o) => { let list = scratch(s, 8); poke(list, o); Ok(sync::wait(s, list, 1, false, limit)) }
+        Ok(o) => { let list = scratch(s, 8); poke(list, o); sync::wait(s, list, 1, false, limit, alertable & 0xFF != 0) }
         Err(e) => Ok(e),
     }
 }
-pub fn NtWaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, any: u64, _alertable: u64, limit: u64) -> Answer {
+/// WaitAllObject is 0 and WaitAnyObject 1.
+pub fn NtWaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, any: u64, alertable: u64, limit: u64) -> Answer {
     let limit = sync::limit_of(s, limit)?;
-    wait_handles(s, handles, count, any & 0xFF == 0, limit)
+    wait_handles(s, handles, count & 0xFFFFFFFF, any & 0xFFFFFFFF == 0, limit, alertable & 0xFF != 0)
 }
-pub fn NtDelayExecution<S: Sys>(s: &S, _alertable: u64, limit: u64) -> Answer { let limit = sync::limit_of(s, limit)?; sync::pause(s, limit); Ok(SUCCESS) }
-pub fn NtYieldExecution<S: Sys>(_s: &S) -> Answer { Ok(0x40000024) }
-pub fn NtTestAlert<S: Sys>(_s: &S) -> Answer { Ok(SUCCESS) }
+pub fn NtDelayExecution<S: Sys>(s: &S, alertable: u64, limit: u64) -> Answer { let limit = sync::limit_of(s, limit)?; sync::pause(s, limit, alertable & 0xFF != 0) }
+/// STATUS_NO_YIELD_PERFORMED is 0x40000024; Mast always lets others run.
+pub fn NtYieldExecution<S: Sys>(s: &S) -> Answer { s.give_way(); Ok(SUCCESS) }
+pub fn NtTestAlert<S: Sys>(s: &S) -> Answer { if s.t(APCS) != 0 { sync::run_apcs(s)?; return Ok(USER_APC); } Ok(SUCCESS) }
 
 const NOTHING: Wide = Wide { at: 0, count: 0 };
 
@@ -600,10 +605,12 @@ pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64
 }
 pub const STILL_ACTIVE: u64 = 259;
 pub fn NtQueryInformationThread<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
-    match object::get(s, handle, object::THREAD_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) }
+    let o = match object::get(s, handle, object::THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let t = crate::threads::records_of(o);
     let mut b = Buffer::new(s);
     match class {
-        0 => { b.u64(STILL_ACTIVE); b.u64(s.t(TEB)); b.u64(s.id() & !3); b.u64(s.t(THREAD_ID)); b.u64((1 << s.processors()) - 1); b.u32(8); b.u32(8); }
+        // THREAD_BASIC_INFORMATION: the exit status, the TEB, the client id, the affinity and the priorities.
+        0 => { b.u64(peek(o + object::CODE)); b.u64(if t == 0 { 0 } else { peek(t + TEB) }); b.u64(s.id() & !3); b.u64(peek(o + object::NUMBER)); b.u64((1 << s.processors()) - 1); b.u32(8); b.u32(8); }
         9 => b.u64(peek(module::nth(s, 0) + module::ENTRY)),
         12 => b.u32(1),
         _ => return Ok(INVALID_INFO_CLASS),
@@ -649,9 +656,12 @@ pub fn NtTerminateProcess<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
     if handle == 0 { return Ok(SUCCESS); }
     match own_process(s, handle) { Ok(()) => process::leave(s, code), Err(e) => Ok(e) }
 }
+/// A null handle is the calling thread, as is the pseudo-handle.
 pub fn NtTerminateThread<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
-    if handle != 0 { match object::get(s, handle, object::THREAD_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) } }
-    process::exit(s, code)
+    let o = if handle == 0 { s.t(OWN_OBJECT) } else { match object::get(s, handle, object::THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) } };
+    if o == s.t(OWN_OBJECT) { crate::threads::end(s, code & 0xFFFFFFFF); }
+    crate::threads::terminate(s, o, code);
+    Ok(SUCCESS)
 }
 pub fn NtDuplicateObject<S: Sys>(s: &S, from: u64, handle: u64, to: u64, out: u64, _access: u64, _attributes: u64, options: u64) -> Answer {
     match own_process(s, from) { Ok(()) => {}, Err(e) => return Ok(e) }

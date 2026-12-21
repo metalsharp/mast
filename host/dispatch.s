@@ -34,9 +34,17 @@ _mast_run_guest:
     str x9, [x19, #THREAD_FRAME]
 
 Lrun:
+    // Guest code runs without the runtime's lock.
+    mov x9, #1
+    str x9, [x19, #THREAD_IN_GUEST]
+    bl _mast_runtime_unlock
     mov x0, x19
     mov x1, #0
     bl _x86_run
+    mov x20, x0
+    bl _mast_runtime_lock
+    str xzr, [x19, #THREAD_IN_GUEST]
+    mov x0, x20
     cmp x0, #STOP_SYSCALL
     b.ne Lstopped
     // The number: an export of Mast's if its top bit is set, else a service of NT.
@@ -66,12 +74,14 @@ Lexport:
     cbz x9, Lunknown
     br x9
 
-// Every thunk ends here.
+// Every thunk ends here. Another thread may have asked this one to stop.
 .globl _mast_returned
 _mast_returned:
     ldr x9, [x19, #THREAD_SAFEPOINT]
     cbz x9, Lrun
     str xzr, [x19, #THREAD_SAFEPOINT]
+    mov x0, x19
+    bl _mast_safepoint
     b Lrun
 
 Lservice:

@@ -14,7 +14,7 @@
 #define DATA 0x800003000ull
 #define VECTORS 0x100
 
-uint64_t x86_host_clock_page(uint64_t page) { return 0; }
+uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
 
 static uint64_t pages[0x8000];
 static uint8_t part[0x100000];

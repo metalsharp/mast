@@ -45,7 +45,7 @@ GetProcessId u32(handle) implemented
 GetThreadId u32(handle) implemented
 OpenProcess handle(u32,bool,u32) partial
 ExitProcess void(u32) implemented
-ExitThread void(u32) partial
+ExitThread void(u32) implemented
 TerminateProcess bool(handle,u32) implemented
 GetExitCodeProcess bool(handle,ptr) implemented
 GetExitCodeThread bool(handle,ptr) implemented
@@ -65,15 +65,17 @@ TlsAlloc u32() implemented
 TlsFree bool(u32) implemented
 TlsGetValue ptr(u32) implemented
 TlsSetValue bool(u32,ptr) implemented
-CreateThread handle(ptr,u64,ptr,ptr,u32,ptr) stub 0 120
-CreateRemoteThread handle(handle,ptr,u64,ptr,ptr,u32,ptr) stub 0 120
-ResumeThread u32(handle) stub 0xFFFFFFFF 120
-SuspendThread u32(handle) stub 0xFFFFFFFF 120
+CreateThread handle(ptr,u64,ptr,ptr,u32,ptr) partial
+CreateRemoteThread handle(handle,ptr,u64,ptr,ptr,u32,ptr) partial
+ResumeThread u32(handle) implemented
+SuspendThread u32(handle) implemented
+TerminateThread bool(handle,u32) implemented
+OpenThread handle(u32,bool,u32) partial
 CreateProcessW bool(wstr,wstr,ptr,ptr,bool,u32,ptr,wstr,ptr,ptr) stub 0 120
 CreateProcessA bool(str,str,ptr,ptr,bool,u32,ptr,str,ptr,ptr) stub 0 120
 GetThreadContext bool(handle,ptr) stub 0 120
 SetThreadContext bool(handle,ptr) stub 0 120
-QueueUserAPC u32(ptr,handle,u64) stub 0 120
+QueueUserAPC u32(ptr,handle,u64) implemented
 
 module k_base processenv
 GetCommandLineW ptr() implemented
@@ -108,7 +110,7 @@ IsWow64Process bool(handle,ptr) implemented
 
 module k_base synchapi
 Sleep void(u32) implemented
-SleepEx u32(u32,bool) partial
+SleepEx u32(u32,bool) implemented
 CreateEventW handle(ptr,bool,bool,wstr) partial
 CreateEventA handle(ptr,bool,bool,str) partial
 CreateEventExW handle(ptr,wstr,u32,u32) partial
@@ -123,15 +125,18 @@ ReleaseMutex bool(handle) implemented
 CreateSemaphoreW handle(ptr,i32,i32,wstr) partial
 CreateSemaphoreExW handle(ptr,i32,i32,wstr,u32,u32) partial
 ReleaseSemaphore bool(handle,i32,ptr) implemented
-WaitForSingleObject u32(handle,u32) partial
-WaitForSingleObjectEx u32(handle,u32,bool) partial
-WaitForMultipleObjects u32(u32,ptr,bool,u32) partial
-WaitForMultipleObjectsEx u32(u32,ptr,bool,u32,bool) partial
+WaitForSingleObject u32(handle,u32) implemented
+WaitForSingleObjectEx u32(handle,u32,bool) implemented
+WaitForMultipleObjects u32(u32,ptr,bool,u32) implemented
+WaitForMultipleObjectsEx u32(u32,ptr,bool,u32,bool) implemented
 InitializeCriticalSection void(ptr) implemented
 InitializeCriticalSectionAndSpinCount bool(ptr,u32) implemented
 InitializeCriticalSectionEx bool(ptr,u32,u32) implemented
-SleepConditionVariableCS bool(ptr,ptr,u32) partial
-SleepConditionVariableSRW bool(ptr,ptr,u32,u32) partial
+SleepConditionVariableCS bool(ptr,ptr,u32) implemented
+SleepConditionVariableSRW bool(ptr,ptr,u32,u32) implemented
+WaitOnAddress bool(ptr,ptr,u64,u32) implemented
+WakeByAddressSingle void(ptr) implemented
+WakeByAddressAll void(ptr) implemented
 InitOnceBeginInitialize bool(ptr,u32,ptr,ptr) implemented
 InitOnceComplete bool(ptr,u32,ptr) implemented
 InitOnceExecuteOnce bool(ptr,ptr,ptr,ptr) implemented

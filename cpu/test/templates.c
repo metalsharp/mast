@@ -14,7 +14,7 @@
 
 #define CODE 0x800001000ull
 
-uint64_t x86_host_clock_page(uint64_t page) { return 0; }
+uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
 
 int main(void) {
     static uint64_t pages[0x8000];

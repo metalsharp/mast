@@ -34,7 +34,6 @@ const THREAD_EXIT: u64 = 0x148;
 const ERROR_WAY: u64 = 0x150;
 pub const FINDS: u64 = 0x158;
 const PURE: u64 = 0x160;
-const OWN_INVALID: u64 = 0x168;
 /// msvcrt.dll's `_iob`, once it was looked for: 1 if msvcrt.dll wasn't there.
 pub const OLD_IOB: u64 = 0x170;
 
@@ -98,16 +97,24 @@ pub fn c<S: Sys>(s: &S, field: u64) -> u64 { peek(record(s) + field) }
 pub fn set_c<S: Sys>(s: &S, field: u64, value: u64) { poke(record(s) + field, value); }
 /// The guest's block.
 pub fn shared<S: Sys>(s: &S) -> u64 { c(s, SHARED) }
+/// The thread's block in the guest's memory, made when it is first needed: what Windows keeps for each thread
+/// at the same offsets as in the process's block, errno, the C++ exception, conversion states, `localtime`'s
+/// struct and the texts of `asctime` and `strerror`.
+pub fn mine<S: Sys>(s: &S) -> u64 {
+    if s.t(CRT_OWN) == 0 { s.set_t(CRT_OWN, process::guest_keep(s, MINE_SIZE)); }
+    s.t(CRT_OWN)
+}
+const MINE_SIZE: u64 = 0x480;
 pub fn guest<S: Sys>(s: &S, size: u64) -> u64 { process::guest_keep(s, size) }
 pub fn guest_free<S: Sys>(s: &S, at: u64) { if at != 0 { heap::free(s, s.p(HEAP), at); } }
 
 // Errors.
 
-pub fn set_errno<S: Sys>(s: &S, code: u64) { poke32(shared(s) + ERRNO, code); }
+pub fn set_errno<S: Sys>(s: &S, code: u64) { poke32(mine(s) + ERRNO, code); }
 pub fn bad<S: Sys>(s: &S, code: u64, value: u64) -> Answer { set_errno(s, code); Ok(value) }
 /// errno for an error of Windows.
 pub fn from_windows<S: Sys>(s: &S, error: u64) {
-    poke32(shared(s) + DOS_ERROR, error);
+    poke32(mine(s) + DOS_ERROR, error);
     set_errno(s, match error {
         2 | 3 | 15 | 18 | 53 | 67 | 123 | 161 | 206 => 2, 4 => 24, 5 | 16 | 19 | 32 | 33 | 65 | 82 | 83 | 108 | 132 | 158 | 167 => 13, 6 | 114 | 130 => 9,
         7 | 8 | 9 | 1816 => 12, 10 => 7, 11 => 8, 17 => 18, 80 | 183 => 17, 89 | 164 | 215 => 11, 109 => 32, 112 => 28, 128 | 129 => 10, 145 => 41, _ => 22,
@@ -120,7 +127,7 @@ pub fn last_failed<S: Sys>(s: &S, value: u64) -> Answer { from_windows(s, crate:
 pub fn invalid<S: Sys>(s: &S, code: u64, value: u64) -> Answer {
     set_errno(s, code);
     // A thread's own handler comes first. There is one thread.
-    let own = c(s, OWN_INVALID);
+    let own = s.t(OWN_INVALID);
     let handler = if own != 0 { own } else { c(s, INVALID) };
     if handler == 0 {
         tell(s, b"the program gave the C runtime an invalid argument and has no handler for that");
@@ -130,12 +137,12 @@ pub fn invalid<S: Sys>(s: &S, code: u64, value: u64) -> Answer {
     set_errno(s, code);
     Ok(value)
 }
-pub fn _errno<S: Sys>(s: &S) -> Answer { Ok(shared(s) + ERRNO) }
-pub fn __doserrno<S: Sys>(s: &S) -> Answer { Ok(shared(s) + DOS_ERROR) }
-pub fn _get_errno<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(shared(s) + ERRNO))?; Ok(0) }
+pub fn _errno<S: Sys>(s: &S) -> Answer { Ok(mine(s) + ERRNO) }
+pub fn __doserrno<S: Sys>(s: &S) -> Answer { Ok(mine(s) + DOS_ERROR) }
+pub fn _get_errno<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(mine(s) + ERRNO))?; Ok(0) }
 pub fn _set_errno<S: Sys>(s: &S, v: u64) -> Answer { set_errno(s, v); Ok(0) }
-pub fn _get_doserrno<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(shared(s) + DOS_ERROR))?; Ok(0) }
-pub fn _set_doserrno<S: Sys>(s: &S, v: u64) -> Answer { poke32(shared(s) + DOS_ERROR, v); Ok(0) }
+pub fn _get_doserrno<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } s.w32(to, peek32(mine(s) + DOS_ERROR))?; Ok(0) }
+pub fn _set_doserrno<S: Sys>(s: &S, v: u64) -> Answer { poke32(mine(s) + DOS_ERROR, v); Ok(0) }
 fn message(code: u64) -> &'static [u8] {
     match code {
         0 => b"No error", 1 => b"Operation not permitted", 2 => b"No such file or directory", 3 => b"No such process", 4 => b"Interrupted function call",
@@ -149,13 +156,13 @@ fn message(code: u64) -> &'static [u8] {
     }
 }
 pub fn strerror<S: Sys>(s: &S, code: u64) -> Answer {
-    let to = shared(s) + MESSAGE;
+    let to = mine(s) + MESSAGE;
     let m = message(code & 0xFFFFFFFF);
     for i in 0..m.len() { poke8(to + i as u64, m[i] as u64); }
     poke8(to + m.len() as u64, 0);
     Ok(to)
 }
-pub fn _wcserror<S: Sys>(s: &S, code: u64) -> Answer { let w = ascii(s, message(code & 0xFFFFFFFF)); copy(shared(s) + MESSAGE, w.at, 2 * w.count + 2); Ok(shared(s) + MESSAGE) }
+pub fn _wcserror<S: Sys>(s: &S, code: u64) -> Answer { let w = ascii(s, message(code & 0xFFFFFFFF)); copy(mine(s) + MESSAGE, w.at, 2 * w.count + 2); Ok(mine(s) + MESSAGE) }
 /// A text that goes into a buffer, cut to its size.
 pub fn strerror_s<S: Sys>(s: &S, to: u64, room: u64, code: u64) -> Answer {
     if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
@@ -168,7 +175,7 @@ pub fn strerror_s<S: Sys>(s: &S, to: u64, room: u64, code: u64) -> Answer {
 pub fn perror<S: Sys>(s: &S, prefix: u64) -> Answer {
     let mut b = Buffer::new(s);
     if prefix != 0 { let n = s.length(prefix, 1)?; if n != 0 { b.bytes(s.span(prefix, n, READ)?, n); b.text(b": "); } }
-    b.text(message(peek32(shared(s) + ERRNO)));
+    b.text(message(peek32(mine(s) + ERRNO)));
     b.byte(10);
     crt_io::put_error(s, b.at, b.size);
     Ok(0)
@@ -186,8 +193,8 @@ pub fn __sys_errlist<S: Sys>(s: &S) -> Answer {
 }
 pub fn _set_invalid_parameter_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, INVALID); set_c(s, INVALID, f); Ok(old) }
 pub fn _get_invalid_parameter_handler<S: Sys>(s: &S) -> Answer { Ok(c(s, INVALID)) }
-pub fn _set_thread_local_invalid_parameter_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = c(s, OWN_INVALID); set_c(s, OWN_INVALID, f); Ok(old) }
-pub fn _get_thread_local_invalid_parameter_handler<S: Sys>(s: &S) -> Answer { Ok(c(s, OWN_INVALID)) }
+pub fn _set_thread_local_invalid_parameter_handler<S: Sys>(s: &S, f: u64) -> Answer { let old = s.t(OWN_INVALID); s.set_t(OWN_INVALID, f); Ok(old) }
+pub fn _get_thread_local_invalid_parameter_handler<S: Sys>(s: &S) -> Answer { Ok(s.t(OWN_INVALID)) }
 pub fn _invalid_parameter_noinfo<S: Sys>(s: &S) -> Answer { invalid(s, EINVAL, 0) }
 pub fn _invalid_parameter_noinfo_noreturn<S: Sys>(s: &S) -> Answer { invalid(s, EINVAL, 0)?; process::leave(s, 0xC0000409) }
 pub fn _invoke_watson<S: Sys>(s: &S, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> Answer { process::leave(s, 0xC0000409) }
@@ -746,3 +753,25 @@ pub fn fegetexceptflag<S: Sys>(s: &S, to: u64, which: u64) -> Answer { let v = f
 pub fn fesetexceptflag<S: Sys>(s: &S, from: u64, which: u64) -> Answer { let v = s.r32(from)?; let m = raised(which); s.set_t(MXCSR, (s.t(MXCSR) & !m) | (raised(v) & m)); s.set_t(X87_STATUS, s.t(X87_STATUS) & !m); Ok(0) }
 pub fn feholdexcept<S: Sys>(s: &S, to: u64) -> Answer { fegetenv(s, to)?; s.set_t(MXCSR, (s.t(MXCSR) & !0x3F) | 0x1F80); Ok(0) }
 pub fn __setusermatherr<S: Sys>(_s: &S, _f: u64) -> Answer { Ok(0) }
+
+// Threads of the C runtime.
+
+/// _beginthreadex: a thread whose function returns its code. Partial: security attributes are taken and not kept.
+pub fn _beginthreadex<S: Sys>(s: &S, _security: u64, size: u64, start: u64, argument: u64, flags: u64, id: u64) -> Answer {
+    if start == 0 { return invalid(s, EINVAL, 0); }
+    match crate::threads::create(s, size & 0xFFFFFFFF, flags & crate::threads::CREATE_SUSPENDED, start, argument, crate::threads::CRT) {
+        Ok((h, number)) => { s.want32(id, number)?; Ok(h) }
+        Err(e) => { from_windows(s, win32(e)); Ok(0) }
+    }
+}
+/// _beginthread: the same for a function that returns nothing, and whose handle closes when it ends.
+pub fn _beginthread<S: Sys>(s: &S, start: u64, size: u64, argument: u64) -> Answer {
+    if start == 0 { return invalid(s, EINVAL, FAILED); }
+    match crate::threads::create(s, size & 0xFFFFFFFF, 0, start, argument, crate::threads::CRT_CLOSES) {
+        Ok((h, _)) => Ok(h),
+        Err(e) => { from_windows(s, win32(e)); Ok(FAILED) }
+    }
+}
+const FAILED: u64 = 0xFFFFFFFFFFFFFFFF;
+pub fn _endthreadex<S: Sys>(s: &S, code: u64) -> Answer { crate::threads::end(s, code & 0xFFFFFFFF) }
+pub fn _endthread<S: Sys>(s: &S) -> Answer { crate::threads::end(s, 0) }

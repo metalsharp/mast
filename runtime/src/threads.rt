@@ -1,0 +1,218 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The guest's threads. Each is a thread of the host with records of its own, a TEB, a stack in the guest's memory,
+//! its own copy of each module's thread-local storage, and an object that is signalled when it ends. The process
+//! keeps a list of them. The last thread to end ends the process, as on Windows.
+//!
+//! Another thread asks one to stop through its SAFEPOINT, which its code looks at between instructions and in
+//! each wait: to end it, or to keep it suspended until it is resumed.
+
+use crate::effects::*;
+use crate::module;
+use crate::object::{self, CODE, NUMBER, RECORDS, SIGNAL};
+use crate::own::give_back;
+use crate::process;
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+
+/// How a thread began: CreateThread, or the C runtime's _beginthreadex, or _beginthread, whose handle closes at
+/// its end.
+pub const PLAIN: u64 = 0;
+pub const CRT: u64 = 1;
+pub const CRT_CLOSES: u64 = 2;
+/// STILL_ACTIVE: the code of a thread that runs.
+pub const STILL_ACTIVE: u64 = 259;
+/// What TERMINATING holds besides the code, so that a code of 0 is seen.
+const ENDING: u64 = 1 << 32;
+/// CREATE_SUSPENDED and STACK_SIZE_PARAM_IS_A_RESERVATION.
+pub const CREATE_SUSPENDED: u64 = 4;
+pub const RESERVATION: u64 = 0x10000;
+
+/// The first thread: its object is the second of the process's handles.
+pub fn first<S: Sys>(s: &S) {
+    let o = peek(s.p(HANDLES) + 8);
+    poke(o + RECORDS, s.thread());
+    poke(o + NUMBER, s.t(THREAD_ID));
+    poke(o + CODE, STILL_ACTIVE);
+    s.set_t(OWN_OBJECT, o);
+    s.set_t(NEXT_THREAD, 0);
+    s.set_p(THREADS, s.thread());
+    s.set_p(THREAD_COUNT, 1);
+    s.set_p(THREAD_NEXT, s.t(THREAD_ID) + 4);
+}
+
+/// The records of the thread of an object, while it runs.
+pub fn records_of(o: u64) -> u64 { peek(o + RECORDS) }
+
+/// A new thread that begins at `start` with `parameter`: its handle and number, or a status.
+pub fn create<S: Sys>(s: &S, size: u64, flags: u64, start: u64, parameter: u64, how: u64) -> Result<(u64, u64), u64> {
+    let t = s.new_thread();
+    if t == 0 { return Err(NO_MEMORY); }
+    let number = s.p(THREAD_NEXT);
+    let (reserve, commit) = if flags & RESERVATION != 0 { (size, 0) } else { (most(s.p(STACK_RESERVE), size), size) };
+    process::set_up_thread_of(s, t, reserve, if commit == 0 { s.p(STACK_COMMIT) } else { commit }, number)?;
+    s.set_p(THREAD_NEXT, number + 4);
+    let o = object::new(object::THREAD_OBJECT);
+    poke(o + RECORDS, t);
+    poke(o + NUMBER, number);
+    poke(o + CODE, STILL_ACTIVE);
+    // The thread's own reference, which goes at its end.
+    poke(o + object::COUNT, 1);
+    let h = match object::open(s, o) { Ok(h) => h, Err(_) => return Err(NO_MEMORY) };
+    poke(t + OWN_OBJECT, o);
+    poke(t + START, start);
+    poke(t + PARAMETER, parameter);
+    poke(t + HOW, how);
+    poke(t + OWN_HANDLE, h);
+    poke(t + SUSPENDED, if flags & CREATE_SUSPENDED != 0 { 1 } else { 0 });
+    poke(t + NEXT_THREAD, s.p(THREADS));
+    s.set_p(THREADS, t);
+    s.set_p(THREAD_COUNT, s.p(THREAD_COUNT) + 1);
+    if !s.start_thread(t) {
+        unlink(s, t);
+        poke(o + SIGNAL, 1);
+        object::release(s, o);
+        let _ = object::close(s, h);
+        return Err(NO_MEMORY);
+    }
+    Ok((h, number))
+}
+
+fn unlink<S: Sys>(s: &S, t: u64) {
+    let mut at = s.t(PROCESS) + THREADS;
+    while peek(at) != 0 && peek(at) != t { at = peek(at) + NEXT_THREAD; }
+    if peek(at) == t { poke(at, peek(t + NEXT_THREAD)); s.set_p(THREAD_COUNT, s.p(THREAD_COUNT) - 1); }
+}
+
+/// What a new thread runs first, holding the runtime's lock. It never returns.
+pub fn run<S: Sys>(s: &S) -> ! {
+    hold(s);
+    let code = match begin(s) {
+        // _beginthread's function returns nothing.
+        Ok(code) => if s.t(HOW) == CRT_CLOSES { 0 } else { code & 0xFFFFFFFF },
+        // An exception that no handler took has ended the process already; this is a fault of the runtime's.
+        Err(_) => process::leave(s, ACCESS_VIOLATION),
+    };
+    end(s, code)
+}
+fn begin<S: Sys>(s: &S) -> Answer {
+    if let Err(status) = module::thread_storage(s) { process::leave(s, status); }
+    module::thread_calls(s, module::THREAD_ATTACH)?;
+    s.call(s.t(START), &[s.t(PARAMETER)])
+}
+
+/// Ends the calling thread: its DLLs and fiber-local storage hear of it first. The last thread ends the process.
+pub fn end<S: Sys>(s: &S, code: u64) -> ! {
+    if s.p(THREAD_COUNT) <= 1 {
+        let _ = process::exit(s, code);
+        process::leave(s, code);
+    }
+    let _ = crate::k_base::fls_end(s);
+    let _ = module::thread_calls(s, module::THREAD_DETACH);
+    finish(s, code)
+}
+
+/// Ends the calling thread with nothing more run in it.
+pub fn finish<S: Sys>(s: &S, code: u64) -> ! {
+    let me = s.t(THREAD_ID);
+    // Mutants that it has are abandoned: the next thread to wait for one gets it, and is told.
+    let mut i = 0u64;
+    while i < s.p(HANDLE_LIMIT) {
+        let o = peek(s.p(HANDLES) + 8 * i);
+        if o != 0 && peek(o + object::TYPE) == object::MUTANT && peek(o + SIGNAL) != 0 && peek(o + object::OWNER) == me {
+            poke(o + SIGNAL, 0);
+            poke(o + object::OWNER, 0);
+            poke(o + object::ORPHANED, 1);
+            sync::signal(s, o);
+        }
+        i += 1;
+    }
+    if s.t(CRT_OWN) != 0 { crate::crt::guest_free(s, s.t(CRT_OWN)); s.set_t(CRT_OWN, 0); }
+    if s.t(FLS_VALUES) != 0 { give_back(s.t(FLS_VALUES)); s.set_t(FLS_VALUES, 0); }
+    while s.t(APCS) != 0 { let a = s.t(APCS); s.set_t(APCS, peek(a + 16)); give_back(a); }
+    let o = s.t(OWN_OBJECT);
+    poke(o + CODE, code & 0xFFFFFFFF);
+    poke(o + SIGNAL, 1);
+    poke(o + RECORDS, 0);
+    sync::signal(s, o);
+    if s.t(HOW) == CRT_CLOSES { let _ = object::close(s, s.t(OWN_HANDLE)); }
+    unlink(s, s.thread());
+    let last = s.p(THREAD_COUNT) == 0;
+    object::release(s, o);
+    // While the process ends, the thread that ends it does the rest.
+    if last && s.p(EXITING) == 0 { process::leave(s, code); }
+    s.end_thread()
+}
+
+/// Ends the thread here if another asked it to, and waits here while it is suspended.
+pub fn check_end<S: Sys>(s: &S) {
+    if s.t(TERMINATING) != 0 { finish(s, s.t(TERMINATING) & 0xFFFFFFFF); }
+}
+fn hold<S: Sys>(s: &S) {
+    loop {
+        check_end(s);
+        if s.t(SUSPENDED) == 0 { return; }
+        poke32(s.thread() + WAKE, 0);
+        if s.t(SUSPENDED) != 0 { s.block(s.thread() + WAKE, sync::FOREVER); }
+    }
+}
+
+/// What a thread does at a safepoint, which another thread asked for.
+pub fn safepoint<S: Sys>(s: &S) { hold(s); }
+
+/// Asks another thread to stop at its next safepoint, and wakes it if it waits.
+fn ask<S: Sys>(s: &S, t: u64) {
+    poke(t + SAFEPOINT, 1);
+    sync::rouse(s, t);
+}
+
+/// SuspendThread: the count before.
+pub fn suspend<S: Sys>(s: &S, o: u64) -> u64 {
+    let t = records_of(o);
+    if t == 0 { return 0; }
+    let before = peek(t + SUSPENDED);
+    poke(t + SUSPENDED, before + 1);
+    if t == s.thread() { hold(s); } else { ask(s, t); }
+    before
+}
+/// ResumeThread: the count before.
+pub fn resume<S: Sys>(s: &S, o: u64) -> u64 {
+    let t = records_of(o);
+    if t == 0 { return 0; }
+    let before = peek(t + SUSPENDED);
+    if before != 0 {
+        poke(t + SUSPENDED, before - 1);
+        if before == 1 { sync::rouse(s, t); }
+    }
+    before
+}
+/// TerminateThread.
+pub fn terminate<S: Sys>(s: &S, o: u64, code: u64) {
+    let t = records_of(o);
+    if t == 0 { return; }
+    if t == s.thread() { finish(s, code); }
+    poke(t + TERMINATING, ENDING | (code & 0xFFFFFFFF));
+    ask(s, t);
+}
+/// Has every other thread end when it next can, while the process ends.
+pub fn end_others<S: Sys>(s: &S) {
+    let mut t = s.p(THREADS);
+    while t != 0 {
+        if t != s.thread() { poke(t + TERMINATING, ENDING); poke(t + SUSPENDED, 0); ask(s, t); }
+        t = peek(t + NEXT_THREAD);
+    }
+}
+
+/// Whether a thread stands still where its registers can be read: it is suspended and runs no guest code.
+pub fn stands(o: u64) -> bool {
+    let t = records_of(o);
+    t != 0 && peek(t + SUSPENDED) != 0 && peek(t + IN_GUEST) == 0
+}
+/// Waits until a suspended thread stands still.
+pub fn wait_still<S: Sys>(s: &S, o: u64) {
+    let t = records_of(o);
+    if t == 0 || t == s.thread() { return; }
+    while peek(t + SUSPENDED) != 0 && peek(t + IN_GUEST) != 0 && records_of(o) != 0 { s.give_way(); }
+}

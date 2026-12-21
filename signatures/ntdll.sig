@@ -47,7 +47,7 @@ NtWaitForMultipleObjects    status(u32,ptr,u32,u32,ptr) service:0x5B implemented
 NtDelayExecution            status(u32,ptr) service:0x34 implemented -
 NtYieldExecution            status() service:0x46 implemented -
 NtQueryPerformanceCounter   status(ptr,ptr) service:0x31 implemented -
-NtTerminateThread           status(handle,u32) service:0x53 partial -
+NtTerminateThread           status(handle,u32) service:0x53 implemented -
 NtTestAlert                 status() service:0x1D3 implemented -
 NtContinue                  status(ptr,u32) service:0x43 implemented -
 NtRaiseException            status(ptr,ptr,u32) service:0x174 implemented -
@@ -106,6 +106,11 @@ RtlTryAcquireSRWLockShared  u8(ptr) implemented -
 RtlInitializeConditionVariable void(ptr) implemented -
 RtlWakeConditionVariable    void(ptr) implemented -
 RtlWakeAllConditionVariable void(ptr) implemented -
+RtlSleepConditionVariableCS status(ptr,ptr,ptr) implemented -
+RtlSleepConditionVariableSRW status(ptr,ptr,ptr,u32) implemented -
+RtlWaitOnAddress            status(ptr,ptr,u64,ptr) implemented -
+RtlWakeAddressSingle        void(ptr) implemented -
+RtlWakeAddressAll           void(ptr) implemented -
 RtlRunOnceInitialize        void(ptr) implemented ntddk
 RtlInitializeSListHead      void(ptr) implemented -
 RtlInterlockedPushEntrySList ptr(ptr,ptr) implemented -

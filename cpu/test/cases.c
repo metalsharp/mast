@@ -15,7 +15,7 @@
 #define DATA 0x800003000ull
 #define GIVEN (DATA + 0x800)
 
-uint64_t x86_host_clock_page(uint64_t page) { return 0; }
+uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
 
 static uint64_t hex(char **at) {
     uint64_t value = strtoull(*at, at, 16);

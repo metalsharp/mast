@@ -341,21 +341,25 @@ fn tls<S: Sys>(s: &S, m: u64) -> Result<(), u64> {
     s.set_p(TLS_USED, number + 1);
     poke(m + TLS_NUMBER, number + 1);
     match s.w32(peek(d + 16), number) { Ok(()) => {}, Err(_) => return Err(INVALID_IMAGE_FORMAT) }
-    tls_block(s, m)
+    // Every thread that runs gets the module's storage, not only the one that loads it.
+    let mut t = s.p(THREADS);
+    if t == 0 { return tls_block(s, m, s.t(TEB), true); }
+    while t != 0 { tls_block(s, m, peek(t + TEB), true)?; t = peek(t + NEXT_THREAD); }
+    Ok(())
 }
 
-/// The thread's copy of a module's thread-local storage.
-pub fn tls_block<S: Sys>(s: &S, m: u64) -> Result<(), u64> {
+/// A thread's copy of a module's thread-local storage, in the array of the TEB at `teb`. `grow` says that the
+/// module's number is new, so that the array may need room for it.
+fn tls_block<S: Sys>(s: &S, m: u64, teb: u64, grow: bool) -> Result<(), u64> {
     let number = peek(m + TLS_NUMBER) - 1;
     let i = image(m);
     let (start, _) = i.directory(s, pe::TLS);
     let d = i.at(s, start, 40)?;
     let (from, until, zeros) = (peek(d), peek(d + 8), peek32(d + 32));
     if until < from || until - from > i.size || zeros > 0x7FFFFFFF { return Err(INVALID_IMAGE_FORMAT); }
-    let teb = s.t(TEB);
     // The array grows by sixteen. Windows too leaves the old one to threads that still read it.
     let old = peek(teb + 0x58);
-    if number & 15 == 0 {
+    if grow && number & 15 == 0 {
         let new = crate::process::guest_keep(s, 8 * (number + 16));
         if new == 0 { return Err(NO_MEMORY); }
         if old != 0 { copy(new, old, 8 * number); }
@@ -365,6 +369,40 @@ pub fn tls_block<S: Sys>(s: &S, m: u64) -> Result<(), u64> {
     if block == 0 { return Err(NO_MEMORY); }
     match s.span(from, until - from, READ) { Ok(at) => copy(block, at, until - from), Err(_) => return Err(INVALID_IMAGE_FORMAT) }
     poke(peek(teb + 0x58) + 8 * number, block);
+    Ok(())
+}
+
+/// A new thread's storage of each module that has it, before it runs.
+pub fn thread_storage<S: Sys>(s: &S) -> Result<(), u64> {
+    let used = s.p(TLS_USED);
+    if used == 0 { return Ok(()); }
+    let teb = s.t(TEB);
+    let array = crate::process::guest_keep(s, 8 * round_up(used, 16));
+    if array == 0 { return Err(NO_MEMORY); }
+    poke(teb + 0x58, array);
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = nth(s, i);
+        if peek(m + TLS_NUMBER) != 0 { tls_block(s, m, teb, false)?; }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Tells each module that a thread begins or ends: its TLS callbacks and its DllMain, unless it asked not to be
+/// told, see DisableThreadLibraryCalls. The program's own image has only callbacks.
+pub fn thread_calls<S: Sys>(s: &S, reason: u64) -> Result<(), Fault> {
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = nth(s, i);
+        i += 1;
+        let state = peek(m + STATE);
+        if state & STARTED == 0 && m != nth(s, 0) { continue; }
+        if state & SYSTEM != 0 { continue; }
+        tls_calls(s, m, reason)?;
+        if m == nth(s, 0) || state & QUIET != 0 || peek(m + ENTRY) == 0 { continue; }
+        s.call(peek(m + ENTRY), &[peek(m + BASE), reason, 0])?;
+    }
     Ok(())
 }
 
