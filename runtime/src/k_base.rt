@@ -378,6 +378,19 @@ pub fn GetSystemInfo<S: Sys>(s: &S, to: u64) -> Answer {
 pub fn GetNativeSystemInfo<S: Sys>(s: &S, to: u64) -> Answer { GetSystemInfo(s, to) }
 pub fn GetActiveProcessorCount<S: Sys>(s: &S, group: u64) -> Answer { if group != 0 && group != 0xFFFF { return fail(s, ERROR_BAD_PARAMETER); } Ok(s.processors()) }
 pub fn GetCurrentProcessorNumber<S: Sys>(_s: &S) -> Answer { Ok(0) }
+/// PROCESSOR_NUMBER: Group 0, Number 2, Reserved 3. Partial, as GetCurrentProcessorNumber: group 0, processor 0.
+pub fn GetCurrentProcessorNumberEx<S: Sys>(s: &S, to: u64) -> Answer {
+    s.w16(to, 0)?;
+    s.w8(to + 2, 0)?;
+    s.w8(to + 3, 0)?;
+    Ok(0)
+}
+/// A program of Mast's is no packaged app: APPMODEL_ERROR_NO_PACKAGE, as for any desktop program.
+pub fn GetCurrentPackageId<S: Sys>(s: &S, length: u64, _buffer: u64) -> Answer {
+    if length == 0 { return Ok(87); }
+    let _ = s.r32(length)?;
+    Ok(15700)
+}
 pub fn GetProcessAffinityMask<S: Sys>(s: &S, h: u64, own: u64, all: u64) -> Answer {
     match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return refuse(s, e) }
     let mask = (1 << s.processors()) - 1;
@@ -600,7 +613,20 @@ fn load_library<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
     if name.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
     // Loading as data has no effect of its own yet: the image is mapped and its code isn't run for a file of data.
     let _ = flags;
-    match module::load(s, name)? { Ok(m) => Ok(peek(m + module::BASE)), Err(e) => refuse(s, if e == OBJECT_NAME_NOT_FOUND || e == OBJECT_PATH_NOT_FOUND { DLL_NOT_FOUND } else { e }) }
+    match module::load(s, name)? {
+        Ok(m) => Ok(peek(m + module::BASE)),
+        Err(e) => {
+            // With MAST_TRACE set, the DLL that couldn't be loaded is told, as GetProcAddress tells a name.
+            if s.p(TRACE) != 0 {
+                let mut b = crate::own::Buffer::new(s);
+                b.text(b"LoadLibrary: no ");
+                let (at, k, _) = crate::text::narrow(s, crate::text::ANSI, name, 63);
+                b.bytes(at, k);
+                s.tell(b.at, b.size);
+            }
+            refuse(s, if e == OBJECT_NAME_NOT_FOUND || e == OBJECT_PATH_NOT_FOUND { DLL_NOT_FOUND } else { e })
+        }
+    }
 }
 pub fn LoadLibraryW<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = s.wide(name)?; load_library(s, w, 0) }
 pub fn LoadLibraryA<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = narrow_in(s, name)?; load_library(s, w, 0) }
@@ -680,7 +706,27 @@ pub fn HeapQueryInformation<S: Sys>(s: &S, _handle: u64, class: u64, to: u64, si
 }
 pub fn HeapCompact<S: Sys>(_s: &S, _handle: u64, _flags: u64) -> Answer { Ok(0x10000) }
 pub fn HeapLock<S: Sys>(s: &S, handle: u64) -> Answer { if heap::of(s, handle) == None { fail(s, ERROR_BAD_HANDLE) } else { Ok(1) } }
+/// The Mac is one NUMA node, number 0.
+pub fn GetNumaHighestNodeNumber<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
 pub fn HeapUnlock<S: Sys>(s: &S, handle: u64) -> Answer { HeapLock(s, handle) }
+/// Partial: the heap's blocks, in use and free, one each call; the regions they are in aren't told apart.
+/// PROCESS_HEAP_ENTRY: lpData 0, cbData 8, cbOverhead 12, iRegionIndex 13, wFlags 14 (PROCESS_HEAP_ENTRY_BUSY 4),
+/// then 24 bytes of Block or Region.
+pub fn HeapWalk<S: Sys>(s: &S, handle: u64, entry: u64) -> Answer {
+    let Some(h) = heap::of(s, handle) else { return fail(s, ERROR_BAD_HANDLE); };
+    let previous = s.r64(entry)?;
+    match heap::walk(s, h, previous) {
+        Some((at, size, used, _)) => {
+            s.clear(entry, 40)?;
+            s.w64(entry, at)?;
+            s.w32(entry + 8, size)?;
+            s.w8(entry + 12, 16)?;
+            s.w16(entry + 14, if used { 4 } else { 0 })?;
+            Ok(1)
+        }
+        None => fail(s, ERROR_NO_MORE_ITEMS),
+    }
+}
 
 // LocalAlloc and GlobalAlloc are one allocator. A movable block's handle leads to a pointer to the memory, and has
 // bit 3 set, which no pointer to a block has.
@@ -695,7 +741,7 @@ pub fn LocalAlloc<S: Sys>(s: &S, flags: u64, size: u64) -> Answer {
     Ok(entry + 8)
 }
 fn movable(h: u64) -> bool { h & 15 == 8 }
-fn block<S: Sys>(s: &S, h: u64) -> Answer { if movable(h) { s.r64(h) } else { Ok(h) } }
+pub fn block<S: Sys>(s: &S, h: u64) -> Answer { if movable(h) { s.r64(h) } else { Ok(h) } }
 pub fn LocalFree<S: Sys>(s: &S, h: u64) -> Answer {
     if h == 0 { return Ok(0); }
     let at = block(s, h)?;
@@ -934,13 +980,14 @@ const FILE_MAP_COPY: u64 = 1;
 const FILE_MAP_WRITE: u64 = 2;
 const FILE_MAP_EXECUTE: u64 = 0x20;
 const SEC_IMAGE: u64 = 0x1000000;
+/// In a section's protection: the section is an image's, which its views lay out as the loader does.
+const IMAGE_SECTION: u64 = 0x100;
 
 fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Result<(u64, bool), u64> {
     let p = protect & 0xFF;
     if p != 0x02 && p != 0x04 && p != 0x08 && p != 0x20 && p != 0x40 && p != 0x80 { return Err(INVALID_PAGE_PROTECTION); }
-    // Partial: an image's section, which the loader makes itself, isn't one a program can make.
-    if protect & SEC_IMAGE != 0 { return Err(NOT_SUPPORTED); }
-    let writes = p == 0x04 || p == 0x40;
+    let image = protect & SEC_IMAGE != 0;
+    let writes = !image && (p == 0x04 || p == 0x40);
     let memory = h == 0xFFFFFFFFFFFFFFFF || h == 0xFFFFFFFF;
     let mut file = 0u64;
     let mut whole = size;
@@ -952,7 +999,10 @@ fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Re
         if writes && peek(file + crate::file::ACCESS) & crate::file::WRITE_DATA == 0 { return Err(ACCESS_DENIED); }
         let fd = peek(file + crate::file::FD);
         let stat = match s.stat_open(fd) { Ok(stat) => stat, Err(_) => return Err(ACCESS_DENIED) };
-        if size == 0 {
+        if image {
+            // An image's section is as large as the image laid out, which its headers say.
+            match crate::pe::read_headers(s, fd) { Ok((h, _)) => whole = h.size, Err(_) => return Err(INVALID_IMAGE_FORMAT) }
+        } else if size == 0 {
             if stat.size == 0 { return Err(MAPPED_FILE_SIZE_ZERO); }
             whole = stat.size;
         } else if size > stat.size {
@@ -986,7 +1036,7 @@ fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Re
     }
     poke(o + SECTION_FILE, file);
     poke(o + SECTION_SIZE, whole);
-    poke(o + SECTION_PROTECT, p);
+    poke(o + SECTION_PROTECT, if image { p | IMAGE_SECTION } else { p });
     Ok((handle, existed))
 }
 /// The name of a section's file in the session folder: a hash of its name, in which case matters as it does on
@@ -1051,6 +1101,7 @@ pub fn OpenFileMappingA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -
 fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
     let o = object::get(s, h, SECTION)?;
     let (total, p, file) = (peek(o + SECTION_SIZE), peek(o + SECTION_PROTECT), peek(o + SECTION_FILE));
+    if p & IMAGE_SECTION != 0 { return image_view(s, file, offset, size, at); }
     if offset & 0xFFFF != 0 { return Err(MAPPED_ALIGNMENT); }
     if offset >= total { return Err(INVALID_VIEW_SIZE); }
     let length = if size == 0 { total - offset } else { size };
@@ -1070,6 +1121,20 @@ fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64)
     if memory != 0 && !s.map_file(base, whole, memory - 1, offset, !copies) { vm::drop_view(s, base); return Err(NO_MEMORY); }
     if !vm::view_pages(s, base, whole, protect) { vm::drop_view(s, base); return Err(NO_MEMORY); }
     Ok(base)
+}
+/// A view of an image's section: the whole image, laid out as the loader lays out one, with its sections' rights
+/// and moved to where the view is. Partial: its pages are the view's own, and not the file's.
+fn image_view<S: Sys>(s: &S, file: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
+    if offset != 0 { return Err(INVALID_VIEW_SIZE); }
+    let fd = peek(file + crate::file::FD);
+    let (h, b) = match crate::pe::read_headers(s, fd) { Ok(x) => x, Err(_) => return Err(INVALID_IMAGE_FORMAT) };
+    if size != 0 && size > h.size { return Err(INVALID_VIEW_SIZE); }
+    let whole = match s.stat_open(fd) { Ok(stat) => stat.size, Err(_) => return Err(ACCESS_DENIED) };
+    let Some(base) = vm::view(s, at, h.size, 0x02) else { return Err(if at != 0 { CONFLICTING_ADDRESSES } else { NO_MEMORY }); };
+    match crate::pe::fill_image(s, fd, &h, b, whole, base) {
+        Ok(()) => Ok(base),
+        Err(e) => { vm::drop_view(s, base); Err(e) }
+    }
 }
 fn viewed<S: Sys>(s: &S, r: Result<u64, u64>) -> Answer { match r { Ok(at) => Ok(at), Err(e) => refuse(s, e) } }
 pub fn MapViewOfFile<S: Sys>(s: &S, h: u64, access: u64, high: u64, low: u64, size: u64) -> Answer { viewed(s, new_view(s, h, access, (high << 32) | (low & 0xFFFFFFFF), size, 0)) }
@@ -1159,4 +1224,35 @@ pub fn MulDiv<S: Sys>(_s: &S, a: u64, b: u64, c: u64) -> Answer {
     let q = if negative { -q } else { q };
     if q > 0x7FFFFFFF || q < -0x80000000 { return Ok(0xFFFFFFFF); }
     Ok(q as u64 & 0xFFFFFFFF)
+}
+
+/// Windows 10 or 11 Pro, as GetVersionEx says the version is.
+pub fn GetProductInfo<S: Sys>(s: &S, _major: u64, _minor: u64, _sp_major: u64, _sp_minor: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(0); }
+    s.w32(to, 0x30)?;
+    Ok(1)
+}
+/// Mast doesn't start a program again after it fails, or after an update: the request is kept for nothing.
+pub fn RegisterApplicationRestart<S: Sys>(_s: &S, _line: u64, _flags: u64) -> Answer { Ok(0) }
+pub fn UnregisterApplicationRestart<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn GetApplicationRestartSettings<S: Sys>(_s: &S, _process: u64, _line: u64, _size: u64, _flags: u64) -> Answer { Ok(0x80070490) }
+/// MEMORYSTATUS, from MEMORYSTATUSEX: the same numbers.
+pub fn GlobalMemoryStatus<S: Sys>(s: &S, to: u64) -> Answer {
+    let all = s.memory();
+    let b = s.span(to, 56, WRITE)?;
+    poke32(b, 56);
+    poke32(b + 4, 50);
+    poke(b + 8, all);
+    poke(b + 16, all / 2);
+    poke(b + 24, all * 2);
+    poke(b + 32, all + all / 2);
+    poke(b + 40, 0x7FFFFFFE0000);
+    poke(b + 48, 0x7FFFFFFE0000 - s.p(COMMITTED));
+    Ok(0)
+}
+/// The Mac's alert sound; Beep waits as long as the tone would have lasted.
+pub fn Beep<S: Sys>(s: &S, _frequency: u64, duration: u64) -> Answer {
+    s.ui(crate::window::UI_BEEP, 0, 0, 0, 0, 0, 0);
+    sync::pause(s, sync::milliseconds(duration & 0xFFFFFFFF), false)?;
+    Ok(1)
 }

@@ -83,6 +83,32 @@ pub fn EventRegister<S: Sys>(s: &S, provider: u64, _callback: u64, _context: u64
     s.w64(out, o)?;
     Ok(0)
 }
+// Classic event tracing, of providers registered with RegisterTraceGuids. A Mac has no trace sessions, so a provider
+// is registered and never enabled: its callback isn't called, and there is no session to log to.
+/// RegisterTraceGuids: TRACE_GUID_REGISTRATION is Guid 0 and RegHandle 8, each of the `count` given a handle.
+pub fn RegisterTraceGuidsW<S: Sys>(s: &S, callback: u64, _context: u64, control: u64, count: u64, guids: u64, _mof: u64, _resource: u64, out: u64) -> Answer {
+    if callback == 0 || control == 0 || out == 0 || (count & 0xFFFFFFFF != 0 && guids == 0) { return Ok(ERROR_INVALID_PARAMETER); }
+    s.span(control, 16, READ)?;
+    let o = new_object(s, PROVIDER_REGISTRATION);
+    let mut k = 0;
+    while k < count & 0xFFFFFFFF { s.w64(guids + 16 * k + 8, o)?; k += 1; }
+    s.w64(out, o)?;
+    Ok(0)
+}
+pub fn RegisterTraceGuidsA<S: Sys>(s: &S, callback: u64, context: u64, control: u64, count: u64, guids: u64, mof: u64, resource: u64, out: u64) -> Answer {
+    RegisterTraceGuidsW(s, callback, context, control, count, guids, mof, resource, out)
+}
+pub fn UnregisterTraceGuids<S: Sys>(s: &S, h: u64) -> Answer {
+    match object_of(s, h, PROVIDER_REGISTRATION) { Some(o) => { forget(s, o); Ok(0) } None => Ok(ERROR_INVALID_PARAMETER) }
+}
+/// TraceEvent: no session is enabled, so any session handle is invalid.
+pub fn TraceEvent<S: Sys>(_s: &S, _session: u64, header: u64) -> Answer {
+    if header == 0 { return Ok(ERROR_INVALID_PARAMETER); }
+    Ok(ERROR_INVALID_HANDLE)
+}
+pub fn GetTraceLoggerHandle<S: Sys>(s: &S, _buffer: u64) -> Answer { crate::rtl::set_last_error(s, ERROR_INVALID_HANDLE); Ok(0xFFFFFFFFFFFFFFFF) }
+pub fn GetTraceEnableLevel<S: Sys>(s: &S, _session: u64) -> Answer { crate::rtl::set_last_error(s, ERROR_INVALID_HANDLE); Ok(0) }
+pub fn GetTraceEnableFlags<S: Sys>(s: &S, _session: u64) -> Answer { crate::rtl::set_last_error(s, ERROR_INVALID_HANDLE); Ok(0) }
 pub fn EventUnregister<S: Sys>(s: &S, h: u64) -> Answer {
     match object_of(s, h, PROVIDER_REGISTRATION) { Some(o) => { forget(s, o); Ok(0) } None => Ok(ERROR_INVALID_HANDLE) }
 }
@@ -374,4 +400,51 @@ pub fn CryptGetProvParam<S: Sys>(s: &S, provider: u64, which: u64, to: u64, size
 pub fn CryptGetDefaultProviderW<S: Sys>(s: &S, kind: u64, _reserved: u64, _flags: u64, to: u64, size: u64) -> Answer {
     let i = match kind & 0xFFFFFFFF { 1 => 3, 24 => 2, _ => return fail(s, NTE_BAD_TYPE) };
     enum_providers(s, i, 0, to, size, false)
+}
+
+/// IsTextUnicode's tests, as Microsoft documents their flags: whether the bytes look like UTF-16 text. Each test
+/// that the caller asks for, or all of them with no flags given, is made; the answer is true when some test of
+/// IS_TEXT_UNICODE_UNICODE_MASK passed and none of IS_TEXT_UNICODE_NOT_UNICODE_MASK did.
+pub fn IsTextUnicode<S: Sys>(s: &S, at: u64, size: u64, flags: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    let wanted = if flags == 0 { 0xFFFF } else { let f = s.r32(flags)? as u64; if f == 0 { 0xFFFF } else { f } };
+    if size < 2 || at == 0 { if flags != 0 { s.w32(flags, 0)?; } return Ok(0); }
+    let b = s.span(at, size, READ)?;
+    let units = size / 2;
+    let mut found = 0u64;
+    if size & 1 != 0 { found |= 0x200; }
+    let first = peek16(b);
+    if first == 0xFEFF { found |= 8; }
+    if first == 0xFFFE { found |= 0x80; }
+    let (mut low_ascii, mut high_ascii) = (true, true);
+    let (mut zero_high, mut zero_low) = (0u64, 0u64);
+    let mut controls = false;
+    let mut reverse_controls = false;
+    let mut illegal = false;
+    let mut i = 0u64;
+    while i < units {
+        let u = peek16(b + 2 * i);
+        if u >> 8 != 0 { low_ascii = false; }
+        if u & 0xFF != 0 { high_ascii = false; }
+        if u >> 8 == 0 { zero_high += 1; }
+        if u & 0xFF == 0 { zero_low += 1; }
+        if u == 0x0D || u == 0x0A || u == 0x09 || u == 0x20 { controls = true; }
+        if u == 0x0D00 || u == 0x0A00 || u == 0x0900 || u == 0x2000 { reverse_controls = true; }
+        if u == 0xFFFF || (u == 0xFFFE && i != 0) { illegal = true; }
+        i += 1;
+    }
+    if low_ascii { found |= 1; }
+    if high_ascii { found |= 0x10; }
+    // Statistics: text that is mostly Latin has a zero high byte in most units, and a zero low byte in few.
+    if zero_high * 4 >= units * 3 && zero_low * 4 < units { found |= 2; }
+    if zero_low * 4 >= units * 3 && zero_high * 4 < units { found |= 0x20; }
+    if controls { found |= 4; }
+    if reverse_controls { found |= 0x40; }
+    if illegal { found |= 0x100; }
+    // A zero byte in the text: it isn't ANSI.
+    let mut j = 0u64;
+    while j < size { if peek8(b + j) == 0 { found |= 0x1000; break; } j += 1; }
+    let got = found & wanted;
+    if flags != 0 { s.w32(flags, got)?; }
+    Ok(if got & 0xF != 0 && got & 0xF00 == 0 { 1 } else { 0 })
 }

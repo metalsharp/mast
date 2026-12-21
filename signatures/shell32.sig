@@ -4,6 +4,7 @@ dll shell32.dll 0x182200000
 
 module shellapi shlobj_core
 ILCreateFromPathW ptr(wstr) @190 implemented
+SHOpenFolderAndSelectItems i32(ptr,u32,ptr,u32) partial
 ILCreateFromPathA ptr(str) @189 implemented
 ILFree void(ptr) @155 implemented
 ILGetSize u32(ptr) @152 implemented
@@ -56,6 +57,7 @@ SHGetFolderPathA i32(handle,i32,handle,u32,ptr) implemented
 SHGetSpecialFolderPathW bool(handle,ptr,i32,bool) implemented
 SHGetSpecialFolderPathA bool(handle,ptr,i32,bool) implemented
 SHCreateDirectoryExW i32(handle,wstr,ptr) implemented
+SHCreateDirectory i32(handle,wstr) @165 implemented
 SHCreateDirectoryExA i32(handle,str,ptr) implemented
 module com shobjidl_core
 SHCreateItemFromIDList i32(ptr,ptr,ptr) implemented
@@ -122,6 +124,36 @@ MastFileDialog_SetClientGuid i32(ptr,u64) implemented -
 MastFileDialog_ClearClientData i32(ptr) implemented -
 MastFileDialog_SetFilter i32(ptr,u64) implemented -
 MastFileDialog_GetResults i32(ptr,u64) implemented -
+MastCustomize_QueryInterface i32(ptr,u64,u64) implemented -
+MastCustomize_AddRef u32(ptr) implemented -
+MastCustomize_Release u32(ptr) implemented -
+MastCustomize_EnableOpenDropDown i32(ptr,u64) partial -
+MastCustomize_AddMenu i32(ptr,u64,u64) partial -
+MastCustomize_AddPushButton i32(ptr,u64,u64) partial -
+MastCustomize_AddComboBox i32(ptr,u64) partial -
+MastCustomize_AddRadioButtonList i32(ptr,u64) partial -
+MastCustomize_AddCheckButton i32(ptr,u64,u64,u64) partial -
+MastCustomize_AddEditBox i32(ptr,u64,u64) partial -
+MastCustomize_AddSeparator i32(ptr,u64) partial -
+MastCustomize_AddText i32(ptr,u64,u64) partial -
+MastCustomize_SetControlLabel i32(ptr,u64,u64) partial -
+MastCustomize_GetControlState i32(ptr,u64,u64) partial -
+MastCustomize_SetControlState i32(ptr,u64,u64) partial -
+MastCustomize_GetEditBoxText i32(ptr,u64,u64) partial -
+MastCustomize_SetEditBoxText i32(ptr,u64,u64) partial -
+MastCustomize_GetCheckButtonState i32(ptr,u64,u64) partial -
+MastCustomize_SetCheckButtonState i32(ptr,u64,u64) partial -
+MastCustomize_AddControlItem i32(ptr,u64,u64,u64) partial -
+MastCustomize_RemoveControlItem i32(ptr,u64,u64) partial -
+MastCustomize_RemoveAllControlItems i32(ptr,u64) implemented -
+MastCustomize_GetControlItemState i32(ptr,u64,u64,u64) partial -
+MastCustomize_SetControlItemState i32(ptr,u64,u64,u64) partial -
+MastCustomize_GetSelectedControlItem i32(ptr,u64,u64) partial -
+MastCustomize_SetSelectedControlItem i32(ptr,u64,u64) partial -
+MastCustomize_StartVisualGroup i32(ptr,u64,u64) partial -
+MastCustomize_EndVisualGroup i32(ptr) partial -
+MastCustomize_MakeProminent i32(ptr,u64) partial -
+MastCustomize_SetControlItemText i32(ptr,u64,u64,u64) partial -
 MastFileDialog_GetSelectedItems i32(ptr,u64) implemented -
 MastFileDialog_SetSaveAsItem i32(ptr,u64) implemented -
 MastFileDialog_SetProperties i32(ptr,u64) implemented -
@@ -181,7 +213,7 @@ MastLinkFile_Save i32(ptr,u64,u64) implemented -
 MastLinkFile_SaveCompleted i32(ptr,u64) implemented -
 MastLinkFile_GetCurFile i32(ptr,u64) implemented -
 module com shobjidl_core
-data MastComTables 2568
+data MastComTables 3528
 # shell32 exports shlwapi's string functions too, and programs link them from either.
 StrChrW = shlwapi.StrChrW
 StrChrIW = shlwapi.StrChrIW
@@ -197,3 +229,23 @@ StrStrA = shlwapi.StrStrA
 StrStrIA = shlwapi.StrStrIA
 StrCmpNA = shlwapi.StrCmpNA
 StrCmpNIA = shlwapi.StrCmpNIA
+module dragdrop objidl
+MastDataObject_QueryInterface i32(ptr,u64,u64) implemented -
+MastDataObject_AddRef u32(ptr) implemented -
+MastDataObject_Release u32(ptr) implemented -
+MastDataObject_GetData i32(ptr,u64,u64) implemented -
+MastDataObject_GetDataHere i32(ptr,u64,u64) implemented -
+MastDataObject_QueryGetData i32(ptr,u64) implemented -
+MastDataObject_GetCanonicalFormatEtc i32(ptr,u64,u64) implemented -
+MastDataObject_SetData i32(ptr,u64,u64,u32) implemented -
+MastDataObject_EnumFormatEtc i32(ptr,u32,u64) implemented -
+MastDataObject_DAdvise i32(ptr,u64,u32,u64,u64) implemented -
+MastDataObject_DUnadvise i32(ptr,u32) implemented -
+MastDataObject_EnumDAdvise i32(ptr,u64) implemented -
+MastEnumFormats_QueryInterface i32(ptr,u64,u64) implemented -
+MastEnumFormats_AddRef u32(ptr) implemented -
+MastEnumFormats_Release u32(ptr) implemented -
+MastEnumFormats_Next i32(ptr,u32,u64,u64) implemented -
+MastEnumFormats_Skip i32(ptr,u32) implemented -
+MastEnumFormats_Reset i32(ptr) implemented -
+MastEnumFormats_Clone i32(ptr,u64) implemented -

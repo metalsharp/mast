@@ -221,3 +221,20 @@ PathToRegion handle(handle) implemented
 SetMiterLimit bool(handle,f32,ptr) implemented
 GetMiterLimit bool(handle,ptr) implemented
 
+module gdi wingdi
+GetCharABCWidthsFloatW bool(handle,u32,u32,ptr) partial
+GetCharABCWidthsFloatA bool(handle,u32,u32,ptr) partial
+GetCharWidthFloatW bool(handle,u32,u32,ptr) partial
+GetCharWidthFloatA bool(handle,u32,u32,ptr) partial
+GetOutlineTextMetricsA u32(handle,u32,ptr) partial
+GetCharacterPlacementW u32(handle,ptr,i32,i32,ptr,u32) partial
+GetCharacterPlacementA u32(handle,ptr,i32,i32,ptr,u32) partial
+TranslateCharsetInfo bool(ptr,ptr,u32) implemented
+UpdateColors bool(handle) implemented
+StartDocW i32(handle,ptr) partial
+StartDocA i32(handle,ptr) partial
+EndDoc i32(handle) partial
+StartPage i32(handle) partial
+EndPage i32(handle) partial
+AbortDoc i32(handle) partial
+SetAbortProc i32(handle,ptr) partial

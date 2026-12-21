@@ -806,6 +806,67 @@ _timespec64_get i32(ptr,i32) implemented
 _strdate ptr(ptr) implemented
 _strtime ptr(ptr) implemented
 
+module cxxrt crt
+__AdjustPointer ptr(ptr,ptr) implemented
+_Getdays ptr() implemented
+_Getmonths ptr() implemented
+_W_Getdays ptr() implemented
+_W_Getmonths ptr() implemented
+_Gettnames ptr() partial
+_W_Gettnames ptr() partial
+_Strftime u64(ptr,u64,ptr,ptr,ptr) partial
+_Wcsftime u64(ptr,u64,ptr,ptr,ptr) partial
+_lock_locales void() implemented
+_unlock_locales void() implemented
+__strncnt u64(ptr,u64) implemented
+_get_stream_buffer_pointers i32(ptr,ptr,ptr,ptr) partial
+_ismbblead i32(i32) implemented
+eptr_create void(ptr) implemented -
+eptr_destroy void(ptr) implemented -
+eptr_copy void(ptr,ptr) implemented -
+eptr_assign void(ptr,ptr) implemented -
+eptr_compare bool(ptr,ptr) implemented -
+eptr_to_bool bool(ptr) implemented -
+eptr_swap void(ptr,ptr) implemented -
+eptr_current void(ptr) implemented -
+eptr_copy_exception void(ptr,ptr,ptr) implemented -
+eptr_rethrow void(ptr) implemented -
+cs_new ptr(ptr) implemented -
+cs_end void(ptr) implemented -
+cs_lock void(ptr) implemented -
+cs_try_lock bool(ptr) implemented -
+cs_try_lock_for bool(ptr,u32) implemented -
+cs_unlock void(ptr) implemented -
+scoped_new ptr(ptr,ptr) implemented -
+scoped_end void(ptr) implemented -
+spin_new ptr(ptr,ptr) implemented -
+spin_end void(ptr) implemented -
+spin_once bool(ptr) implemented -
+yield_now void() implemented -
+cv_new ptr(ptr) implemented -
+cv_end void(ptr) implemented -
+cv_wait void(ptr,ptr) implemented -
+cv_wait_for bool(ptr,ptr,u32) implemented -
+cv_notify_one void(ptr) implemented -
+cv_notify_all void(ptr) implemented -
+event_new ptr(ptr) implemented -
+event_end void(ptr) implemented -
+event_set void(ptr) implemented -
+event_reset void(ptr) implemented -
+event_wait u64(ptr,u32) implemented -
+concrt_alloc ptr(u64) implemented -
+concrt_free void(ptr) implemented -
+virtual_processors u32() implemented -
+not_canceling bool() implemented -
+concrt_log2 u32(u64) implemented -
+schedule void(ptr,ptr) partial -
+trace_agents void() implemented -
+nothing void() implemented -
+crt_debugger_hook void(i32) implemented -
+clean_type_names void(ptr) implemented -
+crt_lcmap_a i32(ptr,ptr,u32,ptr,i32,ptr,i32,i32,i32) partial -
+crt_compare_a i32(ptr,ptr,u32,ptr,i32,ptr,i32,i32) partial -
+
 module vcrt crt
 __intrinsic_setjmp i32(ptr,ptr) implemented
 __intrinsic_setjmpex i32(ptr,ptr) implemented

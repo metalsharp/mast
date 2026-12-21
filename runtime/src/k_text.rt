@@ -359,6 +359,9 @@ fn ahead<S: Sys>(s: &S, time: u64) -> u64 { s.ahead(unix(time)).0.wrapping_mul(1
 pub fn GetSystemTime<S: Sys>(s: &S, to: u64) -> Answer { put_system(s.span(to, 16, WRITE)?, s.now()); Ok(0) }
 /// Now in the Mac's zone, in units of 100 ns from 1601.
 pub fn local_now<S: Sys>(s: &S) -> u64 { let now = s.now(); now.wrapping_add(ahead(s, now)) }
+/// The clock is the Mac's, which a program may not set: the token never holds SeSystemtimePrivilege.
+pub fn SetSystemTime<S: Sys>(s: &S, from: u64) -> Answer { s.span(from, 16, READ)?; crate::k_base::fail(s, 1314) }
+pub fn SetLocalTime<S: Sys>(s: &S, from: u64) -> Answer { s.span(from, 16, READ)?; crate::k_base::fail(s, 1314) }
 pub fn GetLocalTime<S: Sys>(s: &S, to: u64) -> Answer { let now = s.now(); put_system(s.span(to, 16, WRITE)?, now.wrapping_add(ahead(s, now))); Ok(0) }
 pub fn GetSystemTimeAsFileTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.now())?; Ok(0) }
 pub fn GetSystemTimePreciseAsFileTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.now())?; Ok(0) }
@@ -517,3 +520,46 @@ pub fn DosDateTimeToFileTime<S: Sys>(s: &S, date: u64, time: u64, to: u64) -> An
     poke16(p + 14, 0);
     match system_time(p) { Some(t) => { s.w64(to, t)?; Ok(1) } None => fail(s, ERROR_BAD_PARAMETER) }
 }
+
+/// LCMapStringA: the text widened, mapped as the W form maps it, and narrowed again; a sort key is bytes either way.
+pub fn LCMapStringA<S: Sys>(s: &S, _locale: u64, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if from == 0 || count & 0xFFFFFFFF == 0 || room >> 31 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & 0x300 == 0x300 { return fail(s, ERROR_INVALID_FLAGS); }
+    let w = if count & 0x80000000 != 0 {
+        let n = s.length(from, 1)?;
+        text::widen(s, text::ANSI, s.span(from, n + 1, READ)?, n + 1).0
+    } else { let n = count & 0xFFFFFFFF; text::widen(s, text::ANSI, s.span(from, n, READ)?, n).0 };
+    let inner = crate::shellapi::guest_alloc(s, 2 * w.count + 2);
+    if inner == 0 { return fail(s, 8); }
+    s.give_wide(inner, w)?;
+    let r = if flags & 0x400 != 0 { map_string(s, flags, inner, w.count, to, room) } else {
+        let out = crate::shellapi::guest_alloc(s, 2 * w.count + 2);
+        let r = map_string(s, flags, inner, w.count, out, w.count);
+        let r = match r {
+            Ok(n) if n != 0 => {
+                let mapped = s.units(out, n)?;
+                let (at, size, _) = text::narrow(s, text::ANSI, mapped, 63);
+                if room == 0 { Ok(size) } else if room < size { fail(s, ERROR_INSUFFICIENT_BUFFER) } else { s.give(to, at, size)?; Ok(size) }
+            }
+            other => other,
+        };
+        crate::shellapi::guest_free(s, out);
+        r
+    };
+    crate::shellapi::guest_free(s, inner);
+    r
+}
+/// GetStringTypeExA: each byte's character's type, as the W form gives it.
+pub fn GetStringTypeExA<S: Sys>(s: &S, _locale: u64, kind: u64, from: u64, count: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 || count & 0xFFFFFFFF == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let n = if count & 0x80000000 != 0 { s.length(from, 1)? + 1 } else { count & 0xFFFFFFFF };
+    let w = text::widen(s, text::ANSI, s.span(from, n, READ)?, n).0;
+    let inner = crate::shellapi::guest_alloc(s, 2 * w.count + 2);
+    if inner == 0 { return fail(s, 8); }
+    s.give_wide(inner, w)?;
+    let r = GetStringTypeW(s, kind, inner, w.count, to);
+    crate::shellapi::guest_free(s, inner);
+    r
+}
+pub fn GetStringTypeA<S: Sys>(s: &S, locale: u64, kind: u64, from: u64, count: u64, to: u64) -> Answer { GetStringTypeExA(s, locale, kind, from, count, to) }

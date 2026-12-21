@@ -71,4 +71,16 @@ data MastCxxTypes 1664
 ??3@YAXPEAX_K@Z = msvcr100.operator_delete_sized
 ??_V@YAXPEAX_K@Z = msvcr100.operator_delete_sized
 
+# exception_ptr, for std::exception_ptr in the C++ library and the program.
+?__ExceptionPtrCreate@@YAXPEAX@Z = msvcr100.eptr_create
+?__ExceptionPtrDestroy@@YAXPEAX@Z = msvcr100.eptr_destroy
+?__ExceptionPtrCopy@@YAXPEAXPEBX@Z = msvcr100.eptr_copy
+?__ExceptionPtrAssign@@YAXPEAXPEBX@Z = msvcr100.eptr_assign
+?__ExceptionPtrCompare@@YA_NPEBX0@Z = msvcr100.eptr_compare
+?__ExceptionPtrToBool@@YA_NPEBX@Z = msvcr100.eptr_to_bool
+?__ExceptionPtrSwap@@YAXPEAX0@Z = msvcr100.eptr_swap
+?__ExceptionPtrCurrentException@@YAXPEAX@Z = msvcr100.eptr_current
+?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z = msvcr100.eptr_copy_exception
+?__ExceptionPtrRethrow@@YAXPEBX@Z = msvcr100.eptr_rethrow
+
 same msvcrt.dll

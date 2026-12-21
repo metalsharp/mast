@@ -1,0 +1,116 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Monitors: the Mac's main screen is the one monitor, `\\.\DISPLAY1`, the primary, with the work area that
+//! `window::work_area` gives, without the menu bar and the Dock.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::{Wide, ascii};
+use crate::region::Rect;
+use crate::window;
+
+/// The monitor's handle.
+pub const MONITOR: u64 = 0x4D4F4E31;
+const MONITOR_DEFAULTTONULL: u64 = 0;
+
+fn whole<S: Sys>(s: &S) -> Rect { let (w, h) = window::screen_size(s); Rect::new(0, 0, w, h) }
+fn put_rect(at: u64, r: Rect) { poke32(at, r.l as u64); poke32(at + 4, r.t as u64); poke32(at + 8, r.r as u64); poke32(at + 12, r.b as u64); }
+fn read_rect<S: Sys>(s: &S, at: u64) -> Result<Rect, Fault> {
+    Ok(Rect::new(s.r32(at)? as i32 as i64, s.r32(at + 4)? as i32 as i64, s.r32(at + 8)? as i32 as i64, s.r32(at + 12)? as i32 as i64))
+}
+/// The monitor, or for MONITOR_DEFAULTTONULL none when the place is off the screen.
+fn by_place<S: Sys>(s: &S, r: Rect, flags: u64) -> u64 {
+    let screen = whole(s);
+    let meets = r.l < screen.r && r.r > screen.l && r.t < screen.b && r.b > screen.t;
+    if !meets && flags & 0xFFFFFFFF == MONITOR_DEFAULTTONULL { 0 } else { MONITOR }
+}
+
+/// POINT by value: x in the low 32 bits, y in the high.
+pub fn MonitorFromPoint<S: Sys>(s: &S, point: u64, flags: u64) -> Answer {
+    let (x, y) = ((point & 0xFFFFFFFF) as u32 as i32 as i64, (point >> 32) as u32 as i32 as i64);
+    Ok(by_place(s, Rect::new(x, y, x + 1, y + 1), flags))
+}
+pub fn MonitorFromRect<S: Sys>(s: &S, at: u64, flags: u64) -> Answer {
+    if at == 0 { return Ok(if flags & 0xFFFFFFFF == MONITOR_DEFAULTTONULL { 0 } else { MONITOR }); }
+    let r = read_rect(s, at)?;
+    Ok(by_place(s, Rect::new(r.l, r.t, if r.r > r.l { r.r } else { r.l + 1 }, if r.b > r.t { r.b } else { r.t + 1 }), flags))
+}
+pub fn MonitorFromWindow<S: Sys>(s: &S, h: u64, flags: u64) -> Answer {
+    if h == 0 || window::record(s, h) == 0 { return Ok(if flags & 0xFFFFFFFF == MONITOR_DEFAULTTONULL { 0 } else { MONITOR }); }
+    let at = crate::shellapi::guest_alloc(s, 16);
+    if at == 0 { return Ok(MONITOR); }
+    let got = window::GetWindowRect(s, h, at);
+    let answer = match got { Ok(n) if n != 0 => MonitorFromRect(s, at, flags), _ => Ok(MONITOR) };
+    crate::shellapi::guest_free(s, at);
+    answer
+}
+
+/// MONITORINFO: cbSize 0, rcMonitor 4, rcWork 20, dwFlags 36; MONITORINFOEX adds szDevice at 40, 32 units.
+fn monitor_info<S: Sys>(s: &S, h: u64, to: u64, narrow: bool) -> Answer {
+    if h != MONITOR || to == 0 { crate::rtl::set_last_error(s, 87); return Ok(0); }
+    let size = s.r32(to)?;
+    let ex = if narrow { 72 } else { 104 };
+    if size != 40 && size != ex { crate::rtl::set_last_error(s, 87); return Ok(0); }
+    let b = s.span(to, size, WRITE)?;
+    put_rect(b + 4, whole(s));
+    put_rect(b + 20, window::work_area(s));
+    poke32(b + 36, 1);
+    if size == ex {
+        let name = ascii(s, b"\\\\.\\DISPLAY1");
+        let mut i = 0u64;
+        while i < 32 {
+            let c = if i < name.count { name.get(i) } else { 0 };
+            if narrow { poke8(b + 40 + i, c); } else { poke16(b + 40 + 2 * i, c); }
+            i += 1;
+        }
+    }
+    Ok(1)
+}
+pub fn GetMonitorInfoW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { monitor_info(s, h, to, false) }
+pub fn GetMonitorInfoA<S: Sys>(s: &S, h: u64, to: u64) -> Answer { monitor_info(s, h, to, true) }
+
+/// The callback once, for the one monitor, with its rectangle, within the clip if there is one.
+pub fn EnumDisplayMonitors<S: Sys>(s: &S, dc: u64, clip: u64, proc: u64, data: u64) -> Answer {
+    if proc == 0 { return Ok(0); }
+    let mut r = whole(s);
+    if clip != 0 {
+        let c = read_rect(s, clip)?;
+        r = Rect::new(if c.l > r.l { c.l } else { r.l }, if c.t > r.t { c.t } else { r.t }, if c.r < r.r { c.r } else { r.r }, if c.b < r.b { c.b } else { r.b });
+        if r.l >= r.r || r.t >= r.b { return Ok(1); }
+    }
+    let at = crate::shellapi::guest_alloc(s, 16);
+    if at == 0 { return Ok(0); }
+    let b = s.span(at, 16, WRITE)?;
+    put_rect(b, r);
+    let _ = s.call(proc, &[MONITOR, dc, at, data])?;
+    crate::shellapi::guest_free(s, at);
+    Ok(1)
+}
+
+/// DISPLAY_DEVICE for the one adapter and its monitor: cb 0, DeviceName 4 (32 units), DeviceString (128 units),
+/// StateFlags, DeviceID, DeviceKey.
+fn put(at: u64, text: Wide, room: u64, narrow: bool) {
+    let mut i = 0u64;
+    while i < room { let c = if i < text.count { text.get(i) } else { 0 }; if narrow { poke8(at + i, c); } else { poke16(at + 2 * i, c); } i += 1; }
+}
+fn display_device<S: Sys>(s: &S, device: u64, index: u64, to: u64, narrow: bool) -> Answer {
+    if index & 0xFFFFFFFF != 0 || to == 0 { return Ok(0); }
+    let unit = if narrow { 1 } else { 2 };
+    let size = s.r32(to)?;
+    let need = 4 + unit * (32 + 128) + 4 + unit * (128 + 128);
+    if size < need { return Ok(0); }
+    let b = s.span(to, need, WRITE)?;
+    let monitor = device != 0;
+    let name: &[u8] = if monitor { b"\\\\.\\DISPLAY1\\Monitor0" } else { b"\\\\.\\DISPLAY1" };
+    let what: &[u8] = if monitor { b"Built-in Display" } else { b"Apple GPU" };
+    put(b + 4, ascii(s, name), 32, narrow);
+    put(b + 4 + 32 * unit, ascii(s, what), 128, narrow);
+    // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP 1, PRIMARY_DEVICE 4; a monitor's ACTIVE 1 and ATTACHED 2.
+    poke32(b + 4 + 160 * unit, if monitor { 3 } else { 5 });
+    put(b + 8 + 160 * unit, ascii(s, b""), 128, narrow);
+    put(b + 8 + 288 * unit, ascii(s, b""), 128, narrow);
+    Ok(1)
+}
+pub fn EnumDisplayDevicesW<S: Sys>(s: &S, device: u64, index: u64, to: u64, _flags: u64) -> Answer { display_device(s, device, index, to, false) }
+pub fn EnumDisplayDevicesA<S: Sys>(s: &S, device: u64, index: u64, to: u64, _flags: u64) -> Answer { display_device(s, device, index, to, true) }

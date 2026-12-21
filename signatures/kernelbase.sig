@@ -52,6 +52,7 @@ GetExitCodeThread bool(handle,ptr) implemented
 GetStartupInfoW void(ptr) implemented
 GetStartupInfoA void(ptr) partial winbase
 GetCurrentProcessorNumber u32() partial
+GetCurrentProcessorNumberEx void(ptr) partial
 GetPriorityClass u32(handle) implemented
 SetPriorityClass bool(handle,u32) partial
 GetThreadPriority i32(handle) implemented
@@ -99,6 +100,7 @@ GetSystemDirectoryA u32(ptr,u32) implemented
 GetWindowsDirectoryW u32(ptr,u32) implemented
 GetWindowsDirectoryA u32(ptr,u32) implemented
 GetComputerNameExW bool(u32,ptr,ptr) partial
+GetNumaHighestNodeNumber bool(ptr) implemented
 VerSetConditionMask = ntdll.VerSetConditionMask
 
 module k_base wow64apiset
@@ -202,6 +204,7 @@ HeapQueryInformation bool(handle,u32,ptr,u64,ptr) partial
 HeapCompact u64(handle,u32) partial
 HeapLock bool(handle) implemented
 HeapUnlock bool(handle) implemented
+HeapWalk bool(handle,ptr) partial
 
 module k_files fileapi
 CreateFileW handle(wstr,u32,u32,ptr,u32,u32,handle) implemented
@@ -385,6 +388,8 @@ GetTimeFormatEx i32(wstr,u32,ptr,wstr,ptr,i32) partial
 module k_text sysinfoapi
 GetSystemTime void(ptr) implemented
 GetLocalTime void(ptr) implemented
+SetSystemTime bool(ptr) implemented
+SetLocalTime bool(ptr) implemented
 GetSystemTimeAsFileTime void(ptr) implemented
 GetSystemTimePreciseAsFileTime void(ptr) implemented
 GetTickCount u32() implemented
@@ -527,6 +532,8 @@ OpenSemaphoreA handle(u32,bool,str) implemented winbase
 
 # What programs ask for that Mast doesn't do yet, each failing as Windows does when it can't.
 module k_base jobapi2
+module k_base appmodel
+GetCurrentPackageId i32(ptr,ptr) implemented
 module k_base processtopologyapi
 module k_base sysinfoapi
 module peers tlhelp32
@@ -695,6 +702,33 @@ GetProcessGroupAffinity bool(handle,ptr,ptr) implemented
 GetThreadGroupAffinity bool(handle,ptr) implemented
 SetThreadGroupAffinity bool(handle,ptr,ptr) partial
 QueryThreadCycleTime bool(handle,ptr) implemented realtimeapiset
+GetThreadIdealProcessorEx bool(handle,ptr) implemented
+SetThreadIdealProcessorEx bool(handle,ptr,ptr) partial
+CreateRemoteThreadEx handle(handle,ptr,u64,ptr,ptr,u32,ptr,ptr) partial
+module system winbase
+GetActiveProcessorGroupCount u16() implemented
+GetMaximumProcessorGroupCount u16() implemented
+GetMaximumProcessorCount u32(u16) implemented
+GetNumaNodeProcessorMask bool(u8,ptr) implemented
+GetNumaProcessorNode bool(u8,ptr) implemented
+module system winbase
+CreateUmsCompletionList bool(ptr) implemented
+CreateUmsThreadContext bool(ptr) implemented
+DeleteUmsCompletionList bool(ptr) implemented
+DeleteUmsThreadContext bool(ptr) implemented
+DequeueUmsCompletionListItems bool(ptr,u32,ptr) implemented
+EnterUmsSchedulingMode bool(ptr) implemented
+ExecuteUmsThread bool(ptr) implemented
+GetCurrentUmsThread ptr() implemented
+GetNextUmsListItem ptr(ptr) implemented
+GetUmsCompletionListEvent bool(ptr,ptr) implemented
+QueryUmsThreadInformation bool(ptr,u32,ptr,u32,ptr) implemented
+SetUmsThreadInformation bool(ptr,u32,ptr,u32) implemented
+UmsThreadYield bool(ptr) implemented
+GetUmsSystemThreadInformation bool(handle,ptr) implemented
+module system systemtopologyapi
+GetNumaNodeProcessorMaskEx bool(u16,ptr) implemented
+GetNumaProcessorNodeEx bool(ptr,ptr) implemented
 module system psapi
 K32GetProcessMemoryInfo bool(handle,ptr,u32) implemented
 K32EnumProcessModules bool(handle,ptr,u32,ptr) implemented
@@ -808,3 +842,23 @@ GetPrivateProfileSectionNamesW u32(ptr,u32,wstr) implemented
 GetPrivateProfileSectionNamesA u32(ptr,u32,str) implemented
 GetPrivateProfileStructW bool(wstr,wstr,ptr,u32,wstr) implemented
 WritePrivateProfileStructW bool(wstr,wstr,ptr,u32,wstr) implemented
+
+module k_base sysinfoapi
+GetProductInfo bool(u32,u32,u32,u32,ptr) implemented
+module k_base winbase
+RegisterApplicationRestart i32(wstr,u32) partial
+UnregisterApplicationRestart i32() partial
+GetApplicationRestartSettings i32(handle,ptr,ptr,ptr) partial
+GlobalMemoryStatus void(ptr) implemented
+Beep bool(u32,u32) partial
+module k_files winbase
+CopyFileExW bool(wstr,wstr,ptr,ptr,ptr,u32) partial
+CopyFileExA bool(str,str,ptr,ptr,ptr,u32) partial
+ReplaceFileW bool(wstr,wstr,wstr,u32,ptr,ptr) partial
+ReplaceFileA bool(str,str,str,u32,ptr,ptr) partial
+SetCommBreak bool(handle) implemented
+ClearCommBreak bool(handle) implemented
+module k_text winnls
+LCMapStringA i32(u32,u32,ptr,i32,ptr,i32) partial
+GetStringTypeExA bool(u32,u32,ptr,i32,ptr) partial
+GetStringTypeA bool(u32,u32,ptr,i32,ptr) partial

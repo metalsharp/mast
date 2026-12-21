@@ -142,12 +142,25 @@ pub fn take<S: Sys>(s: &S, q: u64, window: u64, low: u64, high: u64, remove: boo
     }
     Ok(false)
 }
+/// WH_KEYBOARD, as a key's message is about to be taken: HC_ACTION 0 when it is taken out, HC_NOREMOVE 3 when it is
+/// only looked at; with the key and the message's lParam. True when the hook kept it from the program.
+fn kept_by_hook<S: Sys>(s: &S, msg: u64, removed: bool) -> Result<bool, Fault> {
+    let kind = s.r32(msg + 8)? as u64;
+    if kind < 0x100 || kind > 0x105 || kind == 0x102 || kind == 0x103 { return Ok(false); }
+    if !crate::hooks::any(s, crate::hooks::WH_KEYBOARD) { return Ok(false); }
+    let r = crate::hooks::run_code(s, crate::hooks::WH_KEYBOARD, if removed { 0 } else { 3 }, s.r64(msg + 16)?, s.r64(msg + 24)?)?;
+    Ok(r & 0xFFFFFFFF != 0)
+}
 /// GetMessage: waits for a message; 0 for WM_QUIT.
 pub fn GetMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer {
     if to == 0 { crate::rtl::set_last_error(s, 87); return Ok(0xFFFFFFFF); }
     if window != 0 && window & 0xFFFFFFFF != 0xFFFFFFFF && crate::window::record(s, window) == 0 { crate::rtl::set_last_error(s, 1400); return Ok(0xFFFFFFFF); }
     s.span(to, MSG_SIZE, WRITE)?;
-    let _ = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, true, true)?;
+    loop {
+        let _ = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, true, true)?;
+        if !kept_by_hook(s, to, true)? { break; }
+    }
+    if crate::hooks::any(s, crate::hooks::WH_GETMESSAGE) { crate::hooks::run(s, crate::hooks::WH_GETMESSAGE, 1, to)?; }
     Ok(if s.r32(to + 8)? == WM_QUIT { 0 } else { 1 })
 }
 pub fn GetMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer {
@@ -164,8 +177,14 @@ fn narrow_message<S: Sys>(s: &S, to: u64) -> Result<(), Fault> {
 /// PeekMessage: a message if there is one, taken out with PM_REMOVE.
 pub fn PeekMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, flags: u64) -> Answer {
     s.span(to, MSG_SIZE, WRITE)?;
-    let got = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, false)?;
+    let mut got = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, false)?;
+    // A key that WH_KEYBOARD keeps from the program goes, and the next message is looked for.
+    while got && kept_by_hook(s, to, flags & 1 != 0)? {
+        if flags & 1 == 0 { let _ = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, true, false)?; }
+        got = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, false)?;
+    }
     if !got { crate::window::present_now_and_then(s); }
+    if got && crate::hooks::any(s, crate::hooks::WH_GETMESSAGE) { crate::hooks::run(s, crate::hooks::WH_GETMESSAGE, flags & 1, to)?; }
     Ok(if got { 1 } else { 0 })
 }
 pub fn PeekMessageA<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, flags: u64) -> Answer {
@@ -446,3 +465,104 @@ fn ansi_case(c: u64, up: bool) -> u64 {
         match c { 0x8A => 0x9A, 0x8C => 0x9C, 0x8E => 0x9E, 0x9F => 0xFF, _ => c }
     }
 }
+
+// The keyboard's layout and characters: the US keyboard, as `KEYS` has it.
+
+/// HKL: the language in both halves, US English.
+pub const LAYOUT: u64 = 0x04090409;
+pub fn GetKeyboardLayout<S: Sys>(_s: &S, _thread: u64) -> Answer { Ok(LAYOUT) }
+pub fn GetKeyboardLayoutList<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
+    if room & 0xFFFFFFFF != 0 && to != 0 { s.w64(to, LAYOUT)?; }
+    Ok(1)
+}
+fn down(st: u64, k: u64) -> bool { st != 0 && peek8(st + k) & 0x80 != 0 }
+/// The character of a key with the keys' state that the program gives: shift, caps lock and control as it says.
+fn key_unit<S: Sys>(s: &S, vk: u64, scan: u64, state: u64) -> Result<u64, Fault> {
+    if scan & 0x8000 != 0 { return Ok(0); }
+    let st = if state == 0 { 0 } else { s.span(state, 256, READ)? };
+    let shift = down(st, 0x10);
+    let caps = st != 0 && peek8(st + 0x14) & 1 != 0;
+    let vk = vk & 0xFF;
+    let c = key_char(vk, shift, caps);
+    // Control with a letter is the control character; with alt too it is AltGr, which the US keyboard hasn't.
+    if down(st, 0x11) && !down(st, 0x12) {
+        if vk >= 0x41 && vk <= 0x5A { return Ok(vk - 0x40); }
+        return Ok(match vk { 0xDB => 0x1B, 0xDC => 0x1C, 0xDD => 0x1D, 0x08 => 0x7F, 0x0D => 0x0A, 0x20 => 0x20, _ => 0 });
+    }
+    if down(st, 0x11) && down(st, 0x12) { return Ok(0); }
+    Ok(c)
+}
+pub fn ToUnicodeEx<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, room: u64, _flags: u64, _layout: u64) -> Answer {
+    let c = key_unit(s, vk, scan, state)?;
+    if c == 0 { return Ok(0); }
+    if room & 0xFFFFFFFF == 0 || to == 0 { return Ok(0); }
+    s.w16(to, c)?;
+    if room & 0xFFFFFFFF > 1 { s.w16(to + 2, 0)?; }
+    Ok(1)
+}
+pub fn ToUnicode<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, room: u64, flags: u64) -> Answer { ToUnicodeEx(s, vk, scan, state, to, room, flags, LAYOUT) }
+/// ToAscii: the character in the low byte of the WORD.
+pub fn ToAsciiEx<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, _flags: u64, _layout: u64) -> Answer {
+    let c = key_unit(s, vk, scan, state)?;
+    if c == 0 || to == 0 { return Ok(0); }
+    s.w16(to, c & 0xFF)?;
+    Ok(1)
+}
+pub fn ToAscii<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, flags: u64) -> Answer { ToAsciiEx(s, vk, scan, state, to, flags, LAYOUT) }
+
+// Characters' classes, as GetStringType gives them: C1_UPPER 1, C1_LOWER 2, C1_DIGIT 4, C1_ALPHA 0x100.
+fn class_of(c: u64) -> u64 { text::kind(c & 0xFFFF) }
+fn class_of_ansi<S: Sys>(s: &S, c: u64) -> u64 {
+    let b = crate::own::scratch(s, 1);
+    poke8(b, c & 0xFF);
+    let w = text::widen(s, text::ANSI, b, 1).0;
+    if w.count == 0 { 0 } else { text::kind(w.get(0)) }
+}
+pub fn IsCharUpperW<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if class_of(c) & 1 != 0 { 1 } else { 0 }) }
+pub fn IsCharLowerW<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if class_of(c) & 2 != 0 { 1 } else { 0 }) }
+pub fn IsCharAlphaW<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if class_of(c) & 0x100 != 0 { 1 } else { 0 }) }
+pub fn IsCharAlphaNumericW<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if class_of(c) & 0x104 != 0 { 1 } else { 0 }) }
+pub fn IsCharUpperA<S: Sys>(s: &S, c: u64) -> Answer { Ok(if class_of_ansi(s, c) & 1 != 0 { 1 } else { 0 }) }
+pub fn IsCharLowerA<S: Sys>(s: &S, c: u64) -> Answer { Ok(if class_of_ansi(s, c) & 2 != 0 { 1 } else { 0 }) }
+pub fn IsCharAlphaA<S: Sys>(s: &S, c: u64) -> Answer { Ok(if class_of_ansi(s, c) & 0x100 != 0 { 1 } else { 0 }) }
+pub fn IsCharAlphaNumericA<S: Sys>(s: &S, c: u64) -> Answer { Ok(if class_of_ansi(s, c) & 0x104 != 0 { 1 } else { 0 }) }
+
+/// MSGBOXPARAMS: cbSize 0, hwndOwner 8, hInstance 16, lpszText 24, lpszCaption 32, dwStyle 40. A text or caption
+/// below 0x10000 is a string resource of hInstance.
+fn box_text<S: Sys>(s: &S, instance: u64, at: u64, narrow: bool) -> Result<crate::own::Wide, Fault> {
+    if at == 0 { return Ok(crate::own::Wide { at: 0, count: 0 }); }
+    if at < 0x10000 {
+        let room = crate::shellapi::guest_alloc(s, 2 * 1024);
+        if room == 0 { return Ok(crate::own::Wide { at: 0, count: 0 }); }
+        let n = crate::icons::LoadStringW(s, instance, at, room, 1024)?;
+        let w = crate::own::keep_wide(s.units(room, n)?);
+        crate::shellapi::guest_free(s, room);
+        return Ok(w);
+    }
+    if narrow { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+fn message_box_indirect<S: Sys>(s: &S, p: u64, narrow: bool) -> Answer {
+    if p == 0 { return Ok(0); }
+    let instance = s.r64(p + 16)?;
+    let t = box_text(s, instance, s.r64(p + 24)?, narrow)?;
+    let c = box_text(s, instance, s.r64(p + 32)?, narrow)?;
+    let c = if c.count == 0 { crate::own::ascii(s, b"Error") } else { c };
+    message_box(s, t, c, s.r32(p + 40)?)
+}
+pub fn MessageBoxIndirectW<S: Sys>(s: &S, p: u64) -> Answer { message_box_indirect(s, p, false) }
+pub fn MessageBoxIndirectA<S: Sys>(s: &S, p: u64) -> Answer { message_box_indirect(s, p, true) }
+
+/// No integrity levels: every message reaches every window, and the filter has nothing to change.
+pub fn ChangeWindowMessageFilterEx<S: Sys>(s: &S, _h: u64, _message: u64, action: u64, info: u64) -> Answer {
+    if action & 0xFFFFFFFF > 3 { crate::rtl::set_last_error(s, 87); return Ok(0); }
+    // CHANGEFILTERSTRUCT: cbSize, ExtStatus MSGFLTINFO_NONE.
+    if info != 0 { s.w32(info + 4, 0)?; }
+    Ok(1)
+}
+pub fn ChangeWindowMessageFilter<S: Sys>(_s: &S, _message: u64, _action: u64) -> Answer { Ok(1) }
+/// Accessibility's events go to no listener.
+pub fn NotifyWinEvent<S: Sys>(_s: &S, _event: u64, _h: u64, _object: u64, _child: u64) -> Answer { Ok(0) }
+/// ExitWindowsEx: a program doesn't log the Mac's user off or restart it, as a program without the privilege
+/// doesn't on Windows. Installers that offer a restart go on without one.
+pub fn ExitWindowsEx<S: Sys>(s: &S, _flags: u64, _reason: u64) -> Answer { crate::k_base::fail(s, 1314) }
+pub fn GetComboBoxInfo<S: Sys>(s: &S, h: u64, info: u64) -> Answer { crate::window::SendMessageW(s, h, 0x164, 0, info) }

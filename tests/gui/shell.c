@@ -338,6 +338,44 @@ static void test_com_dialogs(void) {
         CHECK(IFileDialog_GetResult(cancel, &none) != S_OK && !none, "no result after Cancel");
         IFileDialog_Release(cancel);
     }
+    /* IFileDialogCustomize: the controls a program adds, as Notepad++'s dialogs do; they keep what is set. */
+    static const IID my_IID_IFileDialogCustomize = { 0xe6fdd21a, 0x163f, 0x4975, { 0x9c, 0x8c, 0xa6, 0x9f, 0x1b, 0xa3, 0x70, 0x34 } };
+    IFileDialog *custom = NULL;
+    CoCreateInstance(&my_CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &my_IID_IFileDialog, (void **)&custom);
+    IFileDialogCustomize *c = NULL;
+    CHECK(custom && IFileDialog_QueryInterface(custom, &my_IID_IFileDialogCustomize, (void **)&c) == S_OK && c, "QueryInterface(IFileDialogCustomize)");
+    if (c) {
+        BOOL on = FALSE;
+        CHECK(IFileDialogCustomize_AddCheckButton(c, 1, L"Read only", TRUE) == S_OK, "AddCheckButton");
+        CHECK(IFileDialogCustomize_GetCheckButtonState(c, 1, &on) == S_OK && on, "a check button as added");
+        CHECK(IFileDialogCustomize_SetCheckButtonState(c, 1, FALSE) == S_OK && IFileDialogCustomize_GetCheckButtonState(c, 1, &on) == S_OK && !on, "SetCheckButtonState");
+        CHECK(IFileDialogCustomize_AddCheckButton(c, 1, L"again", FALSE) == E_INVALIDARG, "an id taken");
+        CDCONTROLSTATEF state = 0;
+        CHECK(IFileDialogCustomize_GetControlState(c, 1, &state) == S_OK && state == (CDCS_ENABLED | CDCS_VISIBLE), "a control enabled and visible: %x", (unsigned)state);
+        CHECK(IFileDialogCustomize_SetControlState(c, 1, CDCS_VISIBLE) == S_OK && IFileDialogCustomize_GetControlState(c, 1, &state) == S_OK && state == CDCS_VISIBLE, "SetControlState");
+        DWORD item = 0;
+        CHECK(IFileDialogCustomize_AddComboBox(c, 2) == S_OK, "AddComboBox");
+        CHECK(IFileDialogCustomize_GetSelectedControlItem(c, 2, &item) == E_FAIL, "no item selected");
+        CHECK(IFileDialogCustomize_AddControlItem(c, 2, 10, L"ten") == S_OK && IFileDialogCustomize_AddControlItem(c, 2, 11, L"eleven") == S_OK, "AddControlItem");
+        CHECK(IFileDialogCustomize_SetSelectedControlItem(c, 2, 11) == S_OK && IFileDialogCustomize_GetSelectedControlItem(c, 2, &item) == S_OK && item == 11, "the item selected: %lu", item);
+        CHECK(IFileDialogCustomize_SetSelectedControlItem(c, 2, 12) == E_INVALIDARG, "no item 12");
+        CHECK(IFileDialogCustomize_RemoveControlItem(c, 2, 11) == S_OK && IFileDialogCustomize_GetSelectedControlItem(c, 2, &item) == E_FAIL, "the selected item removed");
+        CHECK(IFileDialogCustomize_RemoveAllControlItems(c, 2) == E_NOTIMPL, "RemoveAllControlItems isn't implemented, as Microsoft Learn says");
+        WCHAR *text = NULL;
+        CHECK(IFileDialogCustomize_AddEditBox(c, 3, L"typed") == S_OK, "AddEditBox");
+        CHECK(IFileDialogCustomize_GetEditBoxText(c, 3, &text) == S_OK && text && !wcscmp(text, L"typed"), "GetEditBoxText");
+        CoTaskMemFree(text);
+        CHECK(IFileDialogCustomize_SetEditBoxText(c, 3, L"other") == S_OK && IFileDialogCustomize_GetEditBoxText(c, 3, &text) == S_OK && text && !wcscmp(text, L"other"), "SetEditBoxText");
+        CoTaskMemFree(text);
+        CHECK(IFileDialogCustomize_StartVisualGroup(c, 4, L"Group") == S_OK && IFileDialogCustomize_AddText(c, 5, L"text") == S_OK
+            && IFileDialogCustomize_EndVisualGroup(c) == S_OK && IFileDialogCustomize_MakeProminent(c, 4) == S_OK, "a visual group");
+        CHECK(IFileDialogCustomize_SetControlLabel(c, 99, L"none") == E_INVALIDARG, "an unknown control");
+        IFileDialog *back = NULL;
+        CHECK(IFileDialogCustomize_QueryInterface(c, &my_IID_IFileDialog, (void **)&back) == S_OK && back == custom, "back to the dialog");
+        if (back) IFileDialog_Release(back);
+        IFileDialogCustomize_Release(c);
+    }
+    if (custom) CHECK(IFileDialog_Release(custom) == 0, "the dialog's last Release, after its customizing's");
     const IID nothing = { 1, 2, 3, { 4 } };
     void *v = (void *)1;
     CHECK(CoCreateInstance(&nothing, NULL, CLSCTX_ALL, &my_IID_IUnknown, &v) == REGDB_E_CLASSNOTREG && v == NULL, "an unknown class");

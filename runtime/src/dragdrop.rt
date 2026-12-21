@@ -1,0 +1,760 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! OLE drag and drop, both ways, on the Mac's own drags.
+//!
+//! A window that RegisterDragDrop gives an IDropTarget hears of the Mac's drags over it, EV_DRAG from the host: its
+//! DragEnter, DragOver, DragLeave and Drop, with an IDataObject of Mast's that has the drag's files as CF_HDROP and
+//! its text as CF_UNICODETEXT and CF_TEXT. A window that takes files with DragAcceptFiles and has no drop target
+//! gets WM_DROPFILES instead. DoDragDrop starts a Mac drag from the mouse's last press with the files and text of
+//! the program's IDataObject, which other apps and the Finder take; over the program's own windows its targets get
+//! the program's own IDataObject, with all of its formats, as Windows gives them. Its IDropSource hears GiveFeedback
+//! as the effect changes and QueryContinueDrag as the drag goes on; the Mac's drag decides when it ends, and Escape
+//! ends it with nothing dropped.
+//!
+//! Keys as drop targets see them: the Mac's Option is MK_CONTROL, which copies, and Command is MK_ALT.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, keep};
+use crate::state::*;
+use crate::window;
+use crate::com::{is_iid, new_object, add_ref, release_count, guest_copy, guest_free, IUNKNOWN};
+
+const S_OK: u64 = 0;
+const S_FALSE: u64 = 1;
+const E_NOTIMPL: u64 = 0x80004001;
+const E_NOINTERFACE: u64 = 0x80004002;
+const E_POINTER: u64 = 0x80004003;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const DV_E_FORMATETC: u64 = 0x80040064;
+const DV_E_TYMED: u64 = 0x80040069;
+const DV_E_DVASPECT: u64 = 0x8004006B;
+const OLE_E_ADVISENOTSUPPORTED: u64 = 0x80040003;
+const DATA_S_SAMEFORMATETC: u64 = 0x00040130;
+const DRAGDROP_E_NOTREGISTERED: u64 = 0x80040100;
+const DRAGDROP_E_ALREADYREGISTERED: u64 = 0x80040101;
+const DRAGDROP_E_INVALIDHWND: u64 = 0x80040102;
+const DRAGDROP_S_DROP: u64 = 0x00040100;
+const DRAGDROP_S_CANCEL: u64 = 0x00040101;
+const CO_E_CLASSSTRING: u64 = 0x800401F3;
+
+const IDATAOBJECT: (u64, u64) = (0x000000000000010E, 0x46000000000000C0);
+const IENUMFORMATETC: (u64, u64) = (0x0000000000000103, 0x46000000000000C0);
+
+const CF_TEXT: u64 = 1;
+const CF_UNICODETEXT: u64 = 13;
+const CF_HDROP: u64 = 15;
+const TYMED_HGLOBAL: u64 = 1;
+
+/// The classes' places in the shell's block, see `com`.
+pub const DATA_OBJECT: u64 = 8;
+pub const ENUM_FORMATS: u64 = 9;
+pub const DATA_METHODS: [&[u8]; 12] = [
+    b"MastDataObject_QueryInterface", b"MastDataObject_AddRef", b"MastDataObject_Release", b"MastDataObject_GetData",
+    b"MastDataObject_GetDataHere", b"MastDataObject_QueryGetData", b"MastDataObject_GetCanonicalFormatEtc",
+    b"MastDataObject_SetData", b"MastDataObject_EnumFormatEtc", b"MastDataObject_DAdvise", b"MastDataObject_DUnadvise",
+    b"MastDataObject_EnumDAdvise",
+];
+pub const ENUM_METHODS: [&[u8]; 7] = [
+    b"MastEnumFormats_QueryInterface", b"MastEnumFormats_AddRef", b"MastEnumFormats_Release", b"MastEnumFormats_Next",
+    b"MastEnumFormats_Skip", b"MastEnumFormats_Reset", b"MastEnumFormats_Clone",
+];
+
+// The process's state: its drop targets, and the drag that is over its windows or that it started.
+const T_COUNT: u64 = 0;
+/// The IDataObject that targets get, with a reference of ours.
+const D_DATA: u64 = 8;
+/// The window whose target the drag entered, and that target.
+const D_WINDOW: u64 = 16;
+const D_TARGET: u64 = 24;
+const D_EFFECT: u64 = 32;
+/// While DoDragDrop runs: 1, the program's IDataObject and IDropSource, whether the drag ended and with what, and
+/// the effect of a drop on the program's own window.
+const D_OUTGOING: u64 = 40;
+const D_SOURCE_DATA: u64 = 48;
+const D_SOURCE: u64 = 56;
+const D_ENDED: u64 = 64;
+const D_END_EFFECT: u64 = 72;
+const D_DROPPED: u64 = 80;
+const D_DROP_EFFECT: u64 = 88;
+const D_ALLOWED: u64 = 96;
+const D_KEYS: u64 = 104;
+const D_FEEDBACK: u64 = 112;
+const TARGETS: u64 = 128;
+const MOST: u64 = 256;
+const STATE_SIZE: u64 = TARGETS + 16 * MOST;
+
+fn state<S: Sys>(s: &S) -> u64 {
+    let d = s.p(DROP_TARGETS);
+    if d != 0 { return d; }
+    let d = keep(STATE_SIZE);
+    crate::own::fill(d, 0, STATE_SIZE);
+    s.set_p(DROP_TARGETS, d);
+    d
+}
+/// A method of a guest object's vtable.
+fn method<S: Sys>(s: &S, o: u64, i: u64) -> Result<u64, Fault> { s.r64(s.r64(o)? + 8 * i) }
+fn guest_add_ref<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> { if o == 0 { return Ok(0); } s.call(method(s, o, 1)?, &[o]) }
+fn guest_release<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> { if o == 0 { return Ok(0); } s.call(method(s, o, 2)?, &[o]) }
+
+fn index_of(d: u64, h: u64) -> Option<u64> {
+    let n = peek(d + T_COUNT);
+    let mut i = 0u64;
+    while i < n { if peek(d + TARGETS + 16 * i) == h { return Some(i); } i += 1; }
+    None
+}
+
+pub fn OleInitialize<S: Sys>(_s: &S, _reserved: u64) -> Answer { Ok(S_OK) }
+pub fn OleUninitialize<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+pub fn RegisterDragDrop<S: Sys>(s: &S, h: u64, target: u64) -> Answer {
+    if h == 0 || window::record(s, h) == 0 { return Ok(DRAGDROP_E_INVALIDHWND); }
+    if target == 0 { return Ok(E_INVALIDARG); }
+    let d = state(s);
+    let h = window::handle(window::record(s, h));
+    if index_of(d, h).is_some() { return Ok(DRAGDROP_E_ALREADYREGISTERED); }
+    let n = peek(d + T_COUNT);
+    if n >= MOST { return Ok(E_OUTOFMEMORY); }
+    guest_add_ref(s, target)?;
+    poke(d + TARGETS + 16 * n, h);
+    poke(d + TARGETS + 16 * n + 8, target);
+    poke(d + T_COUNT, n + 1);
+    Ok(S_OK)
+}
+pub fn RevokeDragDrop<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 || window::record(s, h) == 0 { return Ok(DRAGDROP_E_INVALIDHWND); }
+    let d = state(s);
+    let h = window::handle(window::record(s, h));
+    let Some(i) = index_of(d, h) else { return Ok(DRAGDROP_E_NOTREGISTERED); };
+    let target = peek(d + TARGETS + 16 * i + 8);
+    let n = peek(d + T_COUNT) - 1;
+    poke(d + TARGETS + 16 * i, peek(d + TARGETS + 16 * n));
+    poke(d + TARGETS + 16 * i + 8, peek(d + TARGETS + 16 * n + 8));
+    poke(d + T_COUNT, n);
+    if peek(d + D_WINDOW) == h { poke(d + D_WINDOW, 0); poke(d + D_TARGET, 0); }
+    guest_release(s, target)?;
+    Ok(S_OK)
+}
+/// The window at a point of the screen that has a drop target, or the nearest of its parents that has: the window
+/// and the target, or 0s.
+fn target_at<S: Sys>(s: &S, d: u64, x: i64, y: i64) -> (u64, u64) {
+    let point = (x as u64 & 0xFFFFFFFF) | ((y as u64 & 0xFFFFFFFF) << 32);
+    let mut h = window::WindowFromPoint(s, point).unwrap_or(0);
+    while h != 0 {
+        if let Some(i) = index_of(d, h) { return (h, peek(d + TARGETS + 16 * i + 8)); }
+        h = window::GetParent(s, h).unwrap_or(0);
+    }
+    (0, 0)
+}
+/// Whether a window at the point, or one of its parents, takes files with DragAcceptFiles.
+fn takes_files<S: Sys>(s: &S, x: i64, y: i64) -> bool {
+    let point = (x as u64 & 0xFFFFFFFF) | ((y as u64 & 0xFFFFFFFF) << 32);
+    let mut h = window::WindowFromPoint(s, point).unwrap_or(0);
+    while h != 0 {
+        if window::GetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFEC).unwrap_or(0) & crate::shellapi::ACCEPTS != 0 { return true; }
+        h = window::GetParent(s, h).unwrap_or(0);
+    }
+    false
+}
+/// The host's modifiers as MK_ keys: MK_LBUTTON 1, MK_RBUTTON 2, MK_SHIFT 4, MK_CONTROL 8, MK_MBUTTON 0x10, MK_ALT 0x20.
+fn keys_of(m: u64) -> u64 {
+    (if m & 32 != 0 { 1 } else { 0 }) | (if m & 64 != 0 { 2 } else { 0 }) | (if m & 128 != 0 { 0x10 } else { 0 })
+        | (if m & 1 != 0 { 4 } else { 0 }) | (if m & 4 != 0 { 8 } else { 0 }) | (if m & 8 != 0 { 0x20 } else { 0 })
+}
+
+// What the host's drags carry: files' paths, each ended by a zero and the list by another, then text; all UTF-8.
+
+/// A data object of Mast's with a drag's files and text. 0 if it can't be made.
+fn data_from_payload<S: Sys>(s: &S, payload: u64) -> u64 {
+    let o = new_object(s, DATA_OBJECT, O_SIZE);
+    if o == 0 { return 0; }
+    let mut files = Buffer::new(s);
+    let mut p = payload;
+    while peek8(p) != 0 {
+        let mut n = 0u64;
+        while peek8(p + n) != 0 { n += 1; }
+        if let Some(w) = crate::grants::windows_of(s, p, false) { files.wide(w); files.unit(0); }
+        p += n + 1;
+    }
+    p += 1;
+    if files.size != 0 {
+        files.unit(0);
+        let _ = s.w64(o + O_FILES, guest_copy(s, files.at, files.size));
+        let _ = s.w64(o + O_FILES_SIZE, files.size);
+    }
+    let mut n = 0u64;
+    while peek8(p + n) != 0 { n += 1; }
+    if n != 0 {
+        let (w, _) = crate::text::widen(s, crate::text::UTF8, p, n);
+        // Windows' text has CR LF where the Mac's has LF.
+        let mut t = Buffer::new(s);
+        let mut i = 0u64;
+        while i < w.count {
+            let c = w.get(i);
+            if c == 10 && (i == 0 || w.get(i - 1) != 13) { t.unit(13); }
+            t.unit(c);
+            i += 1;
+        }
+        let units = t.size / 2;
+        t.unit(0);
+        let _ = s.w64(o + O_TEXT, guest_copy(s, t.at, t.size));
+        let _ = s.w64(o + O_TEXT_UNITS, units);
+    }
+    o
+}
+
+// Mast's IDataObject: vtable 0, references 8, the files as DROPFILES' list (wide paths, each with a zero, and a
+// zero) 16 and its bytes 24, the text with a zero 32 and its units 40.
+const O_FILES: u64 = 16;
+const O_FILES_SIZE: u64 = 24;
+const O_TEXT: u64 = 32;
+const O_TEXT_UNITS: u64 = 40;
+const O_SIZE: u64 = 48;
+
+pub fn MastDataObject_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, IDATAOBJECT)? { s.w64(to, o)?; add_ref(s, o)?; return Ok(S_OK); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastDataObject_AddRef<S: Sys>(s: &S, o: u64) -> Answer { add_ref(s, o) }
+pub fn MastDataObject_Release<S: Sys>(s: &S, o: u64) -> Answer {
+    let n = release_count(s, o)?;
+    if n == 0 {
+        let f = s.r64(o + O_FILES)?;
+        if f != 0 { guest_free(s, f); }
+        let t = s.r64(o + O_TEXT)?;
+        if t != 0 { guest_free(s, t); }
+        guest_free(s, o);
+    }
+    Ok(n)
+}
+/// Whether the object has a format: CF_HDROP with files, the texts with text.
+fn has<S: Sys>(s: &S, o: u64, format: u64) -> Result<bool, Fault> {
+    Ok(match format {
+        CF_HDROP => s.r64(o + O_FILES)? != 0,
+        CF_UNICODETEXT | CF_TEXT => s.r64(o + O_TEXT)? != 0,
+        _ => false,
+    })
+}
+/// FORMATETC: cfFormat 0, ptd 8, dwAspect 16, lindex 20, tymed 24. DVASPECT_CONTENT 1, in an HGLOBAL.
+fn check<S: Sys>(s: &S, o: u64, f: u64) -> Answer {
+    if f == 0 { return Ok(E_INVALIDARG); }
+    if !has(s, o, s.r16(f)? as u64)? { return Ok(DV_E_FORMATETC); }
+    if s.r32(f + 16)? as u64 != 1 { return Ok(DV_E_DVASPECT); }
+    if s.r32(f + 24)? as u64 & TYMED_HGLOBAL == 0 { return Ok(DV_E_TYMED); }
+    Ok(S_OK)
+}
+/// GetData: a new HGLOBAL that the caller frees with ReleaseStgMedium. STGMEDIUM: tymed 0, hGlobal 8, pUnkForRelease 16.
+pub fn MastDataObject_GetData<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Answer {
+    let r = check(s, o, f)?;
+    if r != S_OK { return Ok(r); }
+    if medium == 0 { return Ok(E_INVALIDARG); }
+    let format = s.r16(f)? as u64;
+    let h = match format {
+        CF_HDROP => {
+            let size = s.r64(o + O_FILES_SIZE)?;
+            let h = crate::k_base::LocalAlloc(s, 0x40, 20 + size)?;
+            if h == 0 { return Ok(E_OUTOFMEMORY); }
+            // DROPFILES: pFiles 20, at 0, 0, not in the non-client area, wide.
+            s.w32(h, 20)?;
+            s.w32(h + 16, 1)?;
+            let from = s.span(s.r64(o + O_FILES)?, size, READ)?;
+            s.give(h + 20, from, size)?;
+            h
+        }
+        CF_UNICODETEXT => {
+            let size = 2 * s.r64(o + O_TEXT_UNITS)? + 2;
+            let h = crate::k_base::LocalAlloc(s, 0x40, size)?;
+            if h == 0 { return Ok(E_OUTOFMEMORY); }
+            let from = s.span(s.r64(o + O_TEXT)?, size, READ)?;
+            s.give(h, from, size)?;
+            h
+        }
+        _ => {
+            let w = Wide { at: s.span(s.r64(o + O_TEXT)?, 2 * s.r64(o + O_TEXT_UNITS)?, READ)?, count: s.r64(o + O_TEXT_UNITS)? };
+            let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
+            let h = crate::k_base::LocalAlloc(s, 0x40, n + 1)?;
+            if h == 0 { return Ok(E_OUTOFMEMORY); }
+            s.give(h, at, n)?;
+            h
+        }
+    };
+    s.w32(medium, TYMED_HGLOBAL)?;
+    s.w64(medium + 8, h)?;
+    s.w64(medium + 16, 0)?;
+    Ok(S_OK)
+}
+pub fn MastDataObject_GetDataHere<S: Sys>(_s: &S, _o: u64, _f: u64, _medium: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastDataObject_QueryGetData<S: Sys>(s: &S, o: u64, f: u64) -> Answer { check(s, o, f) }
+pub fn MastDataObject_GetCanonicalFormatEtc<S: Sys>(s: &S, _o: u64, f: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    if f != 0 { let b = s.span(f, 32, READ)?; s.give(to, b, 32)?; }
+    s.w64(to + 8, 0)?;
+    Ok(DATA_S_SAMEFORMATETC)
+}
+pub fn MastDataObject_SetData<S: Sys>(_s: &S, _o: u64, _f: u64, _medium: u64, _release: u64) -> Answer { Ok(E_NOTIMPL) }
+/// EnumFormatEtc for DATADIR_GET 1: an enumerator of the formats there are.
+pub fn MastDataObject_EnumFormatEtc<S: Sys>(s: &S, o: u64, direction: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if direction & 0xFFFFFFFF != 1 { return Ok(E_NOTIMPL); }
+    let e = new_object(s, ENUM_FORMATS, E_SIZE);
+    if e == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, o)?;
+    s.w64(e + E_DATA, o)?;
+    s.w64(to, e)?;
+    Ok(S_OK)
+}
+pub fn MastDataObject_DAdvise<S: Sys>(_s: &S, _o: u64, _f: u64, _flags: u64, _sink: u64, _id: u64) -> Answer { Ok(OLE_E_ADVISENOTSUPPORTED) }
+pub fn MastDataObject_DUnadvise<S: Sys>(_s: &S, _o: u64, _id: u64) -> Answer { Ok(OLE_E_ADVISENOTSUPPORTED) }
+pub fn MastDataObject_EnumDAdvise<S: Sys>(_s: &S, _o: u64, _to: u64) -> Answer { Ok(OLE_E_ADVISENOTSUPPORTED) }
+
+// IEnumFORMATETC: vtable 0, references 8, the data object 16, the next format's place 24.
+const E_DATA: u64 = 16;
+const E_NEXT: u64 = 24;
+const E_SIZE: u64 = 32;
+
+/// The data object's formats, in order: CF_HDROP, CF_UNICODETEXT, CF_TEXT, those it has.
+fn nth_format<S: Sys>(s: &S, o: u64, n: u64) -> Result<u64, Fault> {
+    let all = [CF_HDROP, CF_UNICODETEXT, CF_TEXT];
+    let mut seen = 0u64;
+    let mut i = 0usize;
+    while i < all.len() {
+        if has(s, o, all[i])? { if seen == n { return Ok(all[i]); } seen += 1; }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn MastEnumFormats_QueryInterface<S: Sys>(s: &S, e: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, IENUMFORMATETC)? { s.w64(to, e)?; add_ref(s, e)?; return Ok(S_OK); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastEnumFormats_AddRef<S: Sys>(s: &S, e: u64) -> Answer { add_ref(s, e) }
+pub fn MastEnumFormats_Release<S: Sys>(s: &S, e: u64) -> Answer {
+    let n = release_count(s, e)?;
+    if n == 0 { MastDataObject_Release(s, s.r64(e + E_DATA)?)?; guest_free(s, e); }
+    Ok(n)
+}
+pub fn MastEnumFormats_Next<S: Sys>(s: &S, e: u64, count: u64, to: u64, fetched: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if to == 0 || (count > 1 && fetched == 0) { return Ok(E_INVALIDARG); }
+    let o = s.r64(e + E_DATA)?;
+    let mut n = 0u64;
+    while n < count {
+        let format = nth_format(s, o, s.r64(e + E_NEXT)?)?;
+        if format == 0 { break; }
+        let f = to + 32 * n;
+        s.clear(f, 32)?;
+        s.w16(f, format)?;
+        s.w32(f + 16, 1)?;
+        s.w32(f + 20, 0xFFFFFFFF)?;
+        s.w32(f + 24, TYMED_HGLOBAL)?;
+        s.w64(e + E_NEXT, s.r64(e + E_NEXT)? + 1)?;
+        n += 1;
+    }
+    if fetched != 0 { s.w32(fetched, n)?; }
+    Ok(if n == count { S_OK } else { S_FALSE })
+}
+pub fn MastEnumFormats_Skip<S: Sys>(s: &S, e: u64, count: u64) -> Answer {
+    let o = s.r64(e + E_DATA)?;
+    let mut n = 0u64;
+    while n < count & 0xFFFFFFFF {
+        if nth_format(s, o, s.r64(e + E_NEXT)?)? == 0 { return Ok(S_FALSE); }
+        s.w64(e + E_NEXT, s.r64(e + E_NEXT)? + 1)?;
+        n += 1;
+    }
+    Ok(S_OK)
+}
+pub fn MastEnumFormats_Reset<S: Sys>(s: &S, e: u64) -> Answer { s.w64(e + E_NEXT, 0)?; Ok(S_OK) }
+pub fn MastEnumFormats_Clone<S: Sys>(s: &S, e: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = s.r64(e + E_DATA)?;
+    let c = new_object(s, ENUM_FORMATS, E_SIZE);
+    if c == 0 { s.w64(to, 0)?; return Ok(E_OUTOFMEMORY); }
+    add_ref(s, o)?;
+    s.w64(c + E_DATA, o)?;
+    s.w64(c + E_NEXT, s.r64(e + E_NEXT)?)?;
+    s.w64(to, c)?;
+    Ok(S_OK)
+}
+
+// The drags over the program's windows.
+
+/// A drop target's method with the drag's point and an effect in and out: DragEnter 3 (with the data), DragOver 4,
+/// Drop 6 (with the data). The effect it gave, within what the source allows.
+fn target_call<S: Sys>(s: &S, d: u64, target: u64, which: u64, x: i64, y: i64) -> Result<u64, Fault> {
+    let pt = (x as u64 & 0xFFFFFFFF) | ((y as u64 & 0xFFFFFFFF) << 32);
+    let allowed = peek(d + D_ALLOWED);
+    let effect = crate::shellapi::guest_alloc(s, 8);
+    if effect == 0 { return Ok(0); }
+    s.w32(effect, allowed)?;
+    let keys = peek(d + D_KEYS);
+    let f = method(s, target, which)?;
+    if which == 4 { s.call(f, &[target, keys, pt, effect])?; } else { s.call(f, &[target, peek(d + D_DATA), keys, pt, effect])?; }
+    let got = s.r32(effect)? as u64 & allowed;
+    crate::shellapi::guest_free(s, effect);
+    Ok(got)
+}
+fn leave_target<S: Sys>(s: &S, d: u64) -> Result<(), Fault> {
+    let target = peek(d + D_TARGET);
+    poke(d + D_WINDOW, 0);
+    poke(d + D_TARGET, 0);
+    if target != 0 { s.call(method(s, target, 5)?, &[target])?; }
+    Ok(())
+}
+fn drop_data<S: Sys>(s: &S, d: u64) -> Result<(), Fault> {
+    let data = peek(d + D_DATA);
+    poke(d + D_DATA, 0);
+    guest_release(s, data)?;
+    Ok(())
+}
+/// The drag at a point: into the target there, leaving the one it was in, or over it. The effect.
+fn over<S: Sys>(s: &S, d: u64, x: i64, y: i64) -> Result<u64, Fault> {
+    let (h, target) = target_at(s, d, x, y);
+    if h != peek(d + D_WINDOW) {
+        leave_target(s, d)?;
+        if h == 0 { return Ok(if takes_files(s, x, y) && peek(d + D_ALLOWED) & 1 != 0 { 1 } else { 0 }); }
+        poke(d + D_WINDOW, h);
+        poke(d + D_TARGET, target);
+        return target_call(s, d, target, 3, x, y);
+    }
+    if h == 0 { return Ok(if takes_files(s, x, y) && peek(d + D_ALLOWED) & 1 != 0 { 1 } else { 0 }); }
+    target_call(s, d, target, 4, x, y)
+}
+fn feedback<S: Sys>(s: &S, d: u64, effect: u64) -> Result<(), Fault> {
+    poke(d + D_EFFECT, effect);
+    let source = peek(d + D_SOURCE);
+    if peek(d + D_OUTGOING) != 0 && source != 0 && peek(d + D_FEEDBACK) != effect + 1 {
+        poke(d + D_FEEDBACK, effect + 1);
+        s.call(method(s, source, 4)?, &[source, effect])?;
+    }
+    Ok(())
+}
+/// EV_DRAG for a window of the program's: see the host's MastView. `x` and `y` are the screen's.
+pub fn event<S: Sys>(s: &S, slot: u64, payload: u64, x: i64, y: i64, how: u64) {
+    let _ = event_now(s, slot, payload, x, y, how);
+    if payload != 0 { crate::host::free(payload); }
+}
+fn event_now<S: Sys>(s: &S, slot: u64, payload: u64, x: i64, y: i64, how: u64) -> Result<(), Fault> {
+    let d = state(s);
+    let phase = how & 0xFF;
+    if phase == 4 {
+        // The drag that DoDragDrop started ended: `x` is the Mac's effect, unless it dropped on a window of ours.
+        poke(d + D_END_EFFECT, if peek(d + D_DROPPED) != 0 { peek(d + D_DROP_EFFECT) } else { x as u64 & 7 });
+        poke(d + D_ENDED, 1);
+        return Ok(());
+    }
+    poke(d + D_KEYS, keys_of((how >> 8) & 0xFF));
+    poke(d + D_ALLOWED, (how >> 16) & 7);
+    let outside = (how >> 24) & 1 != 0;
+    if phase == 0 || (phase == 3 && peek(d + D_DATA) == 0) {
+        drop_data(s, d)?;
+        let data = if !outside && peek(d + D_OUTGOING) != 0 {
+            let o = peek(d + D_SOURCE_DATA);
+            guest_add_ref(s, o)?;
+            o
+        } else if payload != 0 { data_from_payload(s, payload) } else { 0 };
+        poke(d + D_DATA, data);
+        poke(d + D_WINDOW, 0);
+        poke(d + D_TARGET, 0);
+        poke(d + D_FEEDBACK, 0);
+    }
+    match phase {
+        0 | 1 => {
+            let effect = over(s, d, x, y)?;
+            s.ui(window::UI_DRAG_EFFECT, slot, effect, 0, 0, 0, 0);
+            feedback(s, d, effect)?;
+        }
+        2 => {
+            leave_target(s, d)?;
+            drop_data(s, d)?;
+            s.ui(window::UI_DRAG_EFFECT, slot, 0, 0, 0, 0, 0);
+            feedback(s, d, 0)?;
+        }
+        _ => {
+            let (h, target) = target_at(s, d, x, y);
+            let mut effect = 0u64;
+            if h != 0 {
+                if h != peek(d + D_WINDOW) {
+                    leave_target(s, d)?;
+                    poke(d + D_WINDOW, h);
+                    poke(d + D_TARGET, target);
+                    let _ = target_call(s, d, target, 3, x, y)?;
+                }
+                effect = target_call(s, d, target, 6, x, y)?;
+                poke(d + D_WINDOW, 0);
+                poke(d + D_TARGET, 0);
+            } else {
+                leave_target(s, d)?;
+                if payload != 0 && peek8(payload) != 0 && takes_files(s, x, y) {
+                    crate::shellapi::dropped(s, payload, x, y);
+                    effect = 1;
+                }
+            }
+            if peek(d + D_OUTGOING) != 0 { poke(d + D_DROPPED, 1); poke(d + D_DROP_EFFECT, effect); }
+            drop_data(s, d)?;
+            s.ui(window::UI_DRAG_EFFECT, slot, effect, 0, 0, 0, 0);
+        }
+    }
+    Ok(())
+}
+
+// DoDragDrop.
+
+/// What a data object has that the Mac's drag can carry: its files of CF_HDROP and its text of CF_UNICODETEXT, as
+/// the host's drags have them. A host allocation; 0 with neither.
+fn payload_of<S: Sys>(s: &S, data: u64) -> Result<u64, Fault> {
+    let f = crate::shellapi::guest_alloc(s, 32 + 24);
+    if f == 0 { return Ok(0); }
+    let medium = f + 32;
+    let mut out = Buffer::new(s);
+    let mut any = false;
+    // FORMATETC of CF_HDROP, then of CF_UNICODETEXT, in an HGLOBAL.
+    s.clear(f, 56)?;
+    s.w16(f, CF_HDROP)?;
+    s.w32(f + 16, 1)?;
+    s.w32(f + 20, 0xFFFFFFFF)?;
+    s.w32(f + 24, TYMED_HGLOBAL)?;
+    if s.call(method(s, data, 3)?, &[data, f, medium])? & 0xFFFFFFFF == 0 && s.r32(medium)? as u64 == TYMED_HGLOBAL {
+        let h = s.r64(medium + 8)?;
+        let drop = crate::k_base::LocalLock(s, h)?;
+        if drop != 0 {
+            let first = s.r32(drop)? as u64;
+            let wide = s.r32(drop + 16)? != 0;
+            let mut p = drop + first;
+            loop {
+                let w = if wide { s.wide(p)? } else { crate::k_base::narrow_in(s, p)? };
+                if w.count == 0 { break; }
+                if let Some(mac) = crate::grants::mac_of(s, w) {
+                    let mut n = 0u64;
+                    while peek8(mac + n) != 0 { n += 1; }
+                    out.bytes(mac, n);
+                    out.byte(0);
+                    any = true;
+                }
+                p += if wide { 2 * (w.count + 1) } else { s.length(p, 1)? + 1 };
+            }
+            let _ = crate::k_base::LocalUnlock(s, h);
+        }
+        ReleaseStgMedium(s, medium)?;
+    }
+    out.byte(0);
+    s.clear(f, 56)?;
+    s.w16(f, CF_UNICODETEXT)?;
+    s.w32(f + 16, 1)?;
+    s.w32(f + 20, 0xFFFFFFFF)?;
+    s.w32(f + 24, TYMED_HGLOBAL)?;
+    if s.call(method(s, data, 3)?, &[data, f, medium])? & 0xFFFFFFFF == 0 && s.r32(medium)? as u64 == TYMED_HGLOBAL {
+        let h = s.r64(medium + 8)?;
+        let at = crate::k_base::LocalLock(s, h)?;
+        if at != 0 {
+            let w = s.wide(at)?;
+            // The Mac's text has LF where Windows' has CR LF.
+            let mut kept = Buffer::new(s);
+            let mut i = 0u64;
+            while i < w.count { let c = w.get(i); if !(c == 13 && i + 1 < w.count && w.get(i + 1) == 10) { kept.unit(c); } i += 1; }
+            let (u, n, _) = crate::text::narrow(s, crate::text::UTF8, Wide { at: kept.at, count: kept.size / 2 }, 63);
+            out.bytes(u, n);
+            if n != 0 { any = true; }
+            let _ = crate::k_base::LocalUnlock(s, h);
+        }
+        ReleaseStgMedium(s, medium)?;
+    }
+    out.byte(0);
+    crate::shellapi::guest_free(s, f);
+    if !any { return Ok(0); }
+    let p = crate::host::malloc(out.size);
+    if p == 0 { return Ok(0); }
+    crate::own::copy(p, out.at, out.size);
+    Ok(p)
+}
+/// The slot of the window a drag starts in: the one with the mouse's capture, the focus or the active one, and the
+/// top-level window it is in.
+fn source_slot<S: Sys>(s: &S) -> u64 {
+    let mut h = window::GetCapture(s).unwrap_or(0);
+    if h == 0 { h = window::GetFocus(s).unwrap_or(0); }
+    if h == 0 { h = window::GetActiveWindow(s).unwrap_or(0); }
+    if h == 0 { return 0; }
+    let top = window::GetAncestor(s, h, 2).unwrap_or(0);
+    let w = window::record(s, if top != 0 { top } else { h });
+    if w == 0 { 0 } else { peek(w + window::W_SLOT) }
+}
+pub fn DoDragDrop<S: Sys>(s: &S, data: u64, source: u64, allowed: u64, effect_out: u64) -> Answer {
+    if data == 0 || source == 0 || effect_out == 0 { return Ok(E_INVALIDARG); }
+    let d = state(s);
+    if peek(d + D_OUTGOING) != 0 { return Ok(E_UNEXPECTED_DRAG); }
+    s.w32(effect_out, 0)?;
+    let slot = source_slot(s);
+    let payload = payload_of(s, data)?;
+    if slot == 0 || payload == 0 {
+        if payload != 0 { crate::host::free(payload); }
+        return Ok(DRAGDROP_S_CANCEL);
+    }
+    guest_add_ref(s, data)?;
+    guest_add_ref(s, source)?;
+    poke(d + D_OUTGOING, 1);
+    poke(d + D_SOURCE_DATA, data);
+    poke(d + D_SOURCE, source);
+    poke(d + D_ENDED, 0);
+    poke(d + D_DROPPED, 0);
+    poke(d + D_DROP_EFFECT, 0);
+    poke(d + D_FEEDBACK, 0);
+    let begun = s.ui(window::UI_DRAG_START, slot, payload, allowed & 7, 0, 0, 0) != 0;
+    crate::host::free(payload);
+    let mut cancelled = false;
+    if begun {
+        // The drag's events come as messages are looked for: as Windows' own loop does, the thread's messages go
+        // on meanwhile, and the source is asked whether to go on.
+        let msg = crate::shellapi::guest_alloc(s, 48);
+        while peek(d + D_ENDED) == 0 {
+            while msg != 0 && crate::user::PeekMessageW(s, msg, 0, 0, 0, 1)? != 0 {
+                if s.r32(msg + 8)? as u64 == 0x12 { let _ = crate::user::PostQuitMessage(s, s.r64(msg + 16)?); break; }
+                crate::user::TranslateMessage(s, msg)?;
+                crate::user::DispatchMessageW(s, msg)?;
+            }
+            if peek(d + D_ENDED) != 0 { break; }
+            let escape = crate::window::GetAsyncKeyState(s, 0x1B)? & 0x8000 != 0;
+            let r = s.call(method(s, source, 3)?, &[source, if escape { 1 } else { 0 }, peek(d + D_KEYS)])? & 0xFFFFFFFF;
+            if r == DRAGDROP_S_CANCEL && escape { cancelled = true; }
+            let _ = crate::user::MsgWaitForMultipleObjects(s, 0, 0, 0, 20, 0x4FF)?;
+        }
+        if msg != 0 { crate::shellapi::guest_free(s, msg); }
+    }
+    let effect = if begun && !cancelled { peek(d + D_END_EFFECT) & allowed } else { 0 };
+    poke(d + D_OUTGOING, 0);
+    poke(d + D_SOURCE_DATA, 0);
+    poke(d + D_SOURCE, 0);
+    guest_release(s, source)?;
+    guest_release(s, data)?;
+    s.w32(effect_out, effect)?;
+    Ok(if effect != 0 { DRAGDROP_S_DROP } else { DRAGDROP_S_CANCEL })
+}
+const E_UNEXPECTED_DRAG: u64 = 0x8000FFFF;
+
+/// ReleaseStgMedium: STGMEDIUM's tymed 0, its handle or pointer 8, pUnkForRelease 16. With pUnkForRelease, that
+/// object is released instead. TYMED_HGLOBAL 1, FILE 2 (the file is deleted), ISTREAM 4, ISTORAGE 8, GDI 16,
+/// MFPICT 32 and ENHMF 64, which Mast's GDI hasn't, are left.
+pub fn ReleaseStgMedium<S: Sys>(s: &S, medium: u64) -> Answer {
+    if medium == 0 { return Ok(0); }
+    let kind = s.r32(medium)? as u64;
+    let h = s.r64(medium + 8)?;
+    let owner = s.r64(medium + 16)?;
+    if owner != 0 {
+        guest_release(s, owner)?;
+    } else if h != 0 {
+        match kind {
+            1 => { let _ = crate::k_base::LocalFree(s, h)?; }
+            2 => { let _ = crate::k_files::DeleteFileW(s, h)?; crate::ole::CoTaskMemFree(s, h)?; }
+            4 | 8 => { guest_release(s, h)?; }
+            16 => { let _ = crate::gdi::DeleteObject(s, h)?; }
+            _ => {}
+        }
+    }
+    s.clear(medium, 24)?;
+    Ok(0)
+}
+
+// GUIDs as text: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}.
+
+fn hex(v: u64) -> u64 { if v < 10 { 48 + v } else { 55 + v } }
+/// The GUID's 38 characters, upper case, into `to` as wide text with a zero.
+fn guid_text<S: Sys>(s: &S, guid: u64, to: u64) -> Result<(), Fault> {
+    let g = s.span(guid, 16, READ)?;
+    let b = crate::own::scratch(s, 80);
+    let mut n = 0u64;
+    poke16(b, 123); n += 1;
+    // Data1 (4 bytes), Data2 and Data3 (2 each), little-endian; then Data4's 8 bytes in order.
+    let mut i = 0u64;
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { poke16(b + 2 * n, 45); n += 1; }
+        let byte = if i < 4 { peek8(g + 3 - i) } else if i < 6 { peek8(g + 4 + 5 - i) } else if i < 8 { peek8(g + 6 + 7 - i) } else { peek8(g + i) };
+        poke16(b + 2 * n, hex(byte >> 4)); n += 1;
+        poke16(b + 2 * n, hex(byte & 15)); n += 1;
+        i += 1;
+    }
+    poke16(b + 2 * n, 125); n += 1;
+    poke16(b + 2 * n, 0);
+    s.give(to, b, 2 * n + 2)
+}
+pub fn StringFromGUID2<S: Sys>(s: &S, guid: u64, to: u64, room: u64) -> Answer {
+    if guid == 0 || to == 0 || room & 0xFFFFFFFF < 39 { return Ok(0); }
+    guid_text(s, guid, to)?;
+    Ok(39)
+}
+pub fn StringFromCLSID<S: Sys>(s: &S, guid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let t = crate::ole::CoTaskMemAlloc(s, 78)?;
+    if t == 0 { s.w64(to, 0)?; return Ok(E_OUTOFMEMORY); }
+    guid_text(s, guid, t)?;
+    s.w64(to, t)?;
+    Ok(S_OK)
+}
+pub fn StringFromIID<S: Sys>(s: &S, guid: u64, to: u64) -> Answer { StringFromCLSID(s, guid, to) }
+fn digit(c: u64) -> Option<u64> {
+    if c >= 48 && c <= 57 { Some(c - 48) } else if c >= 65 && c <= 70 { Some(c - 55) } else if c >= 97 && c <= 102 { Some(c - 87) } else { None }
+}
+/// A GUID's text, with its braces, into 16 bytes.
+fn parse_guid<S: Sys>(s: &S, w: Wide, to: u64) -> Result<bool, Fault> {
+    if w.count != 38 || w.get(0) != 123 || w.get(37) != 125 { return Ok(false); }
+    let b = crate::own::scratch(s, 16);
+    let mut at = 1u64;
+    let mut i = 0u64;
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { if w.get(at) != 45 { return Ok(false); } at += 1; }
+        let Some(hi) = digit(w.get(at)) else { return Ok(false); };
+        let Some(lo) = digit(w.get(at + 1)) else { return Ok(false); };
+        let byte = hi * 16 + lo;
+        let place = if i < 4 { 3 - i } else if i < 6 { 4 + 5 - i } else if i < 8 { 6 + 7 - i } else { i };
+        poke8(b + place, byte);
+        at += 2;
+        i += 1;
+    }
+    s.give(to, b, 16)?;
+    Ok(true)
+}
+pub fn IIDFromString<S: Sys>(s: &S, text: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    if text == 0 { s.clear(to, 16)?; return Ok(S_OK); }
+    Ok(if parse_guid(s, s.wide(text)?, to)? { S_OK } else { E_INVALIDARG })
+}
+pub fn CLSIDFromString<S: Sys>(s: &S, text: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    if text == 0 { s.clear(to, 16)?; return Ok(S_OK); }
+    let w = s.wide(text)?;
+    if w.count != 0 && w.get(0) == 123 { return Ok(if parse_guid(s, w, to)? { S_OK } else { CO_E_CLASSSTRING }); }
+    CLSIDFromProgID(s, text, to)
+}
+/// The registry's class of a ProgID: `<ProgID>\CLSID`'s text, the user's classes before the machine's.
+pub fn CLSIDFromProgID<S: Sys>(s: &S, text: u64, to: u64) -> Answer {
+    if text == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let name = s.wide(text)?;
+    let mut b = Buffer::new(s);
+    b.wide(name);
+    b.ascii(b"\\CLSID");
+    let path = Wide { at: b.at, count: b.size / 2 };
+    let mut r = 0usize;
+    while r < crate::bundles::CLASSES.len() {
+        if let Ok(classes) = crate::registry::open(s, 0, crate::own::ascii(s, crate::bundles::CLASSES[r])) {
+            if let Ok(key) = crate::registry::open(s, classes, path) {
+                let v = crate::bundles::text_value(key, Wide { at: 0, count: 0 });
+                if parse_guid(s, v, to)? { return Ok(S_OK); }
+            }
+        }
+        r += 1;
+    }
+    s.clear(to, 16)?;
+    Ok(CO_E_CLASSSTRING)
+}
+/// CoCreateGuid: a random GUID of version 4, of RFC 4122's variant.
+pub fn CoCreateGuid<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let b = s.span(to, 16, WRITE)?;
+    s.random(b, 16);
+    poke8(b + 7, (peek8(b + 7) & 0x0F) | 0x40);
+    poke8(b + 8, (peek8(b + 8) & 0x3F) | 0x80);
+    Ok(S_OK)
+}

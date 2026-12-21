@@ -598,8 +598,8 @@ fn pipe(s: &Mac) -> Result<(u64, u64), u64> {
 
 /// Starts mast-host with these arguments after its name, which are addresses of texts, up to a 0. The text at
 /// `report` in them gets the number of the descriptor for the exit code.
-/// `events`, plus 1, becomes the program's descriptor 5, for `MAST_EVENTS`.
-fn spawn(s: &Mac, root: u64, arguments: u64, environment: u64, stdio: u64, events: u64) -> Result<u64, u64> {
+/// `events`, plus 1, becomes the program's descriptor 5, for `MAST_EVENTS`; `embed`, plus 1, its 6, for `MAST_EMBED`.
+fn spawn(s: &Mac, root: u64, arguments: u64, environment: u64, stdio: u64, events: u64, embed: u64) -> Result<u64, u64> {
     let program = joined(s, root, b"/Helpers/mast-host.app/Contents/MacOS/mast-host");
     let (report, report_in) = pipe(s)?;
     let p = keep(P_SIZE);
@@ -638,6 +638,7 @@ fn spawn(s: &Mac, root: u64, arguments: u64, environment: u64, stdio: u64, event
     }
     host::posix_spawn_file_actions_adddup2(actions, report_in, 3);
     if events != 0 { host::posix_spawn_file_actions_adddup2(actions, events - 1, 5); }
+    if embed != 0 { host::posix_spawn_file_actions_adddup2(actions, embed - 1, 6); }
     if r == OK {
         let id = scratch(s, 4);
         let e = host::posix_spawn(id, program, actions, attributes, arguments, environment) & 0xFFFFFFFF;
@@ -675,7 +676,6 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
     // mast_window_host at 40, on_event at 56 and its ctx at 64.
     let windows = option(o, 40, false);
     if windows > 1 || (windows == 1 && option(o, 48, true) == 0) { return Err(INVALID_ARGUMENT); }
-    if windows == 1 { return Err(UNSUPPORTED); }
     let (on_event, ctx) = (option(o, 56, true), option(o, 64, true));
     let work = option(o, 8, true);
     let work = if work != 0 { real(s, work)? } else { words(s, b"") };
@@ -708,12 +708,21 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
         more += 8;
     }
     if flags & 1 != 0 { e.u64(words(s, b"MAST_TRACE=1")); }
-    if on_event == 0 { e.u64(0); return spawn(s, root, a.at, e.at, stdio, 0); }
+    // MAST_WINDOWS_EMBED: a socket between the program's UI and a view of Mast's in the caller's, see host/ui.m.
+    let (view_end, program_end) = if windows == 1 { socket_pair(s)? } else { (0, 0) };
+    if windows == 1 { e.u64(words(s, b"MAST_EMBED=6")); }
+    let embed = if windows == 1 { program_end + 1 } else { 0 };
+    if on_event == 0 {
+        e.u64(0);
+        let r = spawn(s, root, a.at, e.at, stdio, 0, embed);
+        return embedded(r, windows, view_end, program_end, option(o, 48, true));
+    }
     e.u64(words(s, b"MAST_EVENTS=5"));
     e.u64(0);
-    let (from, into) = pipe(s)?;
-    let r = spawn(s, root, a.at, e.at, stdio, into + 1);
+    let (from, into) = match pipe(s) { Ok(x) => x, Err(e) => { if windows == 1 { host::close(view_end); host::close(program_end); } return Err(e); } };
+    let r = spawn(s, root, a.at, e.at, stdio, into + 1, embed);
     host::close(into);
+    let r = embedded(r, windows, view_end, program_end, option(o, 48, true));
     let p = match r { Ok(p) => p, Err(e) => { host::close(from); return Err(e); } };
     // The reader holds the process until it has given the exit.
     lock(p + GATE);
@@ -731,6 +740,26 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
     }
     Ok(p)
 }
+/// A socket pair whose ends close when a program is started, as `pipe`'s do.
+fn socket_pair(s: &Mac) -> Result<(u64, u64), u64> {
+    let b = scratch(s, 8);
+    ok(host::socketpair(1, 1, 0, b))?;
+    host::fcntl(peek32(b), 2, 1);
+    host::fcntl(peek32(b + 4), 2, 1);
+    Ok((peek32(b), peek32(b + 4)))
+}
+/// After a launch with MAST_WINDOWS_EMBED: the program's end closes here, and the view starts with the other.
+fn embedded(r: Result<u64, u64>, windows: u64, view_end: u64, program_end: u64, view: u64) -> Result<u64, u64> {
+    if windows != 1 { return r; }
+    host::close(program_end);
+    match r {
+        Ok(p) => {
+            if host::mast_embed_start(view_end, view) & 0xFFFFFFFF != 0 { host::close(view_end); }
+            Ok(p)
+        }
+        Err(e) => { host::close(view_end); Err(e) }
+    }
+}
 pub fn launch(path: u64, arguments: u64, options: u64, to: u64) -> u64 {
     if path == 0 || to == 0 { return INVALID_ARGUMENT; }
     poke(to, 0);
@@ -746,7 +775,7 @@ fn probe(s: &Mac) -> Result<u64, u64> {
     a.u64(words(s, b"mast-host"));
     a.u64(words(s, b"-probe"));
     a.u64(0);
-    let p = spawn(s, root, a.at, peek(host::_NSGetEnviron()), 0, 0)?;
+    let p = spawn(s, root, a.at, peek(host::_NSGetEnviron()), 0, 0, 0)?;
     let code = await_end(p);
     let_go(p);
     Ok(if code & 0xFFFFFF00 == 0x50524F00 { code & 0xFF } else { 0 })

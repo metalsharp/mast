@@ -1,0 +1,123 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! sensapi.dll, whether there is a network, and of wininet.dll what needs no connection: taking a URL apart.
+
+use crate::effects::*;
+use crate::own::Wide;
+
+/// IsNetworkAlive: NETWORK_ALIVE_LAN 1. The Mac's own network decides whether a connection then works.
+pub fn IsNetworkAlive<S: Sys>(s: &S, flags: u64) -> Answer { if flags != 0 { s.w32(flags, 1)?; } Ok(1) }
+pub fn IsDestinationReachableW<S: Sys>(s: &S, destination: u64, quality: u64) -> Answer {
+    if destination == 0 { crate::rtl::set_last_error(s, 87); return Ok(0); }
+    // QOCINFO: dwSize, dwFlags, dwInSpeed, dwOutSpeed: LAN, at 100 Mbit/s both ways.
+    if quality != 0 && s.r32(quality)? >= 16 { s.w32(quality + 4, 1)?; s.w32(quality + 8, 100000000)?; s.w32(quality + 12, 100000000)?; }
+    Ok(1)
+}
+pub fn IsDestinationReachableA<S: Sys>(s: &S, destination: u64, quality: u64) -> Answer { IsDestinationReachableW(s, destination, quality) }
+
+// InternetCrackUrl. URL_COMPONENTS: dwStructSize 0; lpszScheme 8, dwSchemeLength 16, nScheme 20; lpszHostName 24,
+// dwHostNameLength 32, nPort 36; lpszUserName 40, dwUserNameLength 48; lpszPassword 56, dwPasswordLength 64;
+// lpszUrlPath 72, dwUrlPathLength 80; lpszExtraInfo 88, dwExtraInfoLength 96. 104 bytes.
+
+const SCHEMES: [(&[u8], u64, u64); 11] = [
+    (b"ftp", 1, 21), (b"gopher", 2, 70), (b"http", 3, 80), (b"https", 4, 443), (b"file", 5, 0), (b"news", 6, 0),
+    (b"mailto", 7, 0), (b"socks", 8, 1080), (b"javascript", 9, 0), (b"vbscript", 10, 0), (b"res", 11, 0),
+];
+fn lower(c: u64) -> u64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+fn scheme_of(w: Wide, n: u64) -> (u64, u64) {
+    let mut i = 0usize;
+    while i < SCHEMES.len() {
+        let (name, number, port) = SCHEMES[i];
+        if name.len() as u64 == n {
+            let mut j = 0u64;
+            while j < n && lower(w.get(j)) == name[j as usize] as u64 { j += 1; }
+            if j == n { return (number, port); }
+        }
+        i += 1;
+    }
+    (0xFFFFFFFF, 0)
+}
+/// One component: into the caller's buffer, or as a place in the URL, as the caller's fields ask.
+fn give<S: Sys>(s: &S, parts: u64, field: u64, url: u64, unit: u64, start: u64, n: u64) -> Result<bool, Fault> {
+    let to = s.r64(parts + field)?;
+    let room = s.r32(parts + field + 8)? as u64;
+    if to == 0 && room == 0 { return Ok(true); }
+    if to == 0 {
+        s.w64(parts + field, if n == 0 { 0 } else { url + unit * start })?;
+        s.w32(parts + field + 8, n)?;
+        return Ok(true);
+    }
+    if room <= n { s.w32(parts + field + 8, n + 1)?; return Ok(false); }
+    let mut i = 0u64;
+    while i < n {
+        let c = if unit == 2 { s.r16(url + 2 * (start + i))? } else { s.r8(url + start + i)? };
+        if unit == 2 { s.w16(to + 2 * i, c)?; } else { s.w8(to + i, c)?; }
+        i += 1;
+    }
+    if unit == 2 { s.w16(to + 2 * n, 0)?; } else { s.w8(to + n, 0)?; }
+    s.w32(parts + field + 8, n)?;
+    Ok(true)
+}
+fn crack<S: Sys>(s: &S, url: u64, length: u64, _flags: u64, parts: u64, unit: u64) -> Answer {
+    if url == 0 || parts == 0 || s.r32(parts)? as u64 != 104 { crate::rtl::set_last_error(s, 87); return Ok(0); }
+    let w = if unit == 2 { s.wide(url)? } else { crate::k_base::narrow_in(s, url)? };
+    let n = if length & 0xFFFFFFFF != 0 && length & 0xFFFFFFFF < w.count { length & 0xFFFFFFFF } else { w.count };
+    // The scheme, up to its colon.
+    let mut colon = 0u64;
+    while colon < n && w.get(colon) != 58 { colon += 1; }
+    if colon == 0 || colon == n { crate::rtl::set_last_error(s, 12006); return Ok(0); }
+    let (scheme, default_port) = scheme_of(w, colon);
+    let mut ok = give(s, parts, 8, url, unit, 0, colon)?;
+    s.w32(parts + 20, scheme)?;
+    let mut at = colon + 1;
+    let (mut user, mut user_n, mut pass, mut pass_n, mut host, mut host_n) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut port = default_port;
+    if at + 1 < n && w.get(at) == 47 && w.get(at + 1) == 47 {
+        at += 2;
+        let start = at;
+        while at < n && w.get(at) != 47 && w.get(at) != 63 && w.get(at) != 35 { at += 1; }
+        let end = at;
+        // user:password@ before the host.
+        let mut h = start;
+        let mut k = start;
+        while k < end { if w.get(k) == 64 { h = k + 1; } k += 1; }
+        if h > start {
+            let mut c = start;
+            while c < h - 1 && w.get(c) != 58 { c += 1; }
+            user = start; user_n = c - start;
+            if c < h - 1 { pass = c + 1; pass_n = h - 1 - (c + 1); }
+        }
+        // host:port, and [v6]:port.
+        let mut p = end;
+        let mut k = end;
+        while k > h { k -= 1; if w.get(k) == 93 { break; } if w.get(k) == 58 { p = k; break; } }
+        host = h; host_n = p - h;
+        if p < end {
+            let mut v = 0u64;
+            let mut d = p + 1;
+            if d == end { crate::rtl::set_last_error(s, 12005); return Ok(0); }
+            while d < end {
+                let c = w.get(d);
+                if c < 48 || c > 57 { crate::rtl::set_last_error(s, 12005); return Ok(0); }
+                v = v * 10 + c - 48;
+                if v > 65535 { crate::rtl::set_last_error(s, 12005); return Ok(0); }
+                d += 1;
+            }
+            port = v;
+        }
+    }
+    let path = at;
+    while at < n && w.get(at) != 63 && w.get(at) != 35 { at += 1; }
+    let path_n = at - path;
+    ok = give(s, parts, 24, url, unit, host, host_n)? && ok;
+    s.w16(parts + 36, port)?;
+    ok = give(s, parts, 40, url, unit, user, user_n)? && ok;
+    ok = give(s, parts, 56, url, unit, pass, pass_n)? && ok;
+    ok = give(s, parts, 72, url, unit, path, path_n)? && ok;
+    ok = give(s, parts, 88, url, unit, at, n - at)? && ok;
+    if !ok { crate::rtl::set_last_error(s, 122); return Ok(0); }
+    Ok(1)
+}
+pub fn InternetCrackUrlW<S: Sys>(s: &S, url: u64, length: u64, flags: u64, parts: u64) -> Answer { crack(s, url, length, flags, parts, 2) }
+pub fn InternetCrackUrlA<S: Sys>(s: &S, url: u64, length: u64, flags: u64, parts: u64) -> Answer { crack(s, url, length, flags, parts, 1) }

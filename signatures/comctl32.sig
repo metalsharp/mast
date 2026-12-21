@@ -3,7 +3,7 @@
 dll comctl32.dll 0x183500000
 
 module common commctrl
-InitCommonControls void() implemented
+InitCommonControls void() @17 implemented
 InitCommonControlsEx bool(ptr) implemented
 DllGetVersion i32(ptr) implemented
 InitMUILanguage void(u16) implemented
@@ -156,10 +156,10 @@ DestroyPropertySheetPage bool(ptr) implemented
 MastPropSheetProc i64(handle,u32,u64,i64) implemented
 
 module taskdialog commctrl
-TaskDialogIndirect i32(ptr,ptr,ptr,ptr) implemented
+TaskDialogIndirect i32(ptr,ptr,ptr,ptr) @345 implemented
 TaskDialog i32(handle,handle,ptr,ptr,ptr,u32,ptr,ptr) implemented
 MastTaskDialogProc i64(handle,u32,u64,i64) implemented
 
 module icons commctrl
 LoadIconMetric i32(handle,ptr,i32,ptr) implemented
-LoadIconWithScaleDown i32(handle,ptr,i32,i32,ptr) implemented
+LoadIconWithScaleDown i32(handle,ptr,i32,i32,ptr) @381 implemented

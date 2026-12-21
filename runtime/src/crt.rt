@@ -73,6 +73,8 @@ const NAME: u64 = 0x480; // what setlocale returns, 64 bytes, and wide
 const EMPTY: u64 = 0x580;
 const KINDS: u64 = 0x600; // 384 words for characters from -128 on
 pub const TEMP_NAME: u64 = 0x900; // 260 units
+/// The stream buffer that msvcp's files see, always empty: its pointer, base and count, see `cxxrt`.
+const STREAM_BUFFER: u64 = 0xB80;
 const SIZE: u64 = 0xC00;
 
 pub const EBADF: u64 = 9;
@@ -113,6 +115,7 @@ pub fn mine<S: Sys>(s: &S) -> u64 {
 }
 const MINE_SIZE: u64 = 0x700;
 pub fn guest<S: Sys>(s: &S, size: u64) -> u64 { process::guest_keep(s, size) }
+pub fn empty_buffer<S: Sys>(s: &S) -> u64 { shared(s) + STREAM_BUFFER }
 pub fn guest_free<S: Sys>(s: &S, at: u64) { if at != 0 { heap::free(s, s.p(HEAP), at); } }
 
 // Errors.
@@ -476,8 +479,30 @@ pub fn __p___initenv<S: Sys>(s: &S) -> Answer { __p__environ(s) }
 pub fn __p___winitenv<S: Sys>(s: &S) -> Answer { __p__wenviron(s) }
 /// A function to run at exit, as `_crt_atexit`; it gives the function, or 0.
 pub fn _onexit<S: Sys>(s: &S, f: u64) -> Answer { Ok(if _crt_atexit(s, f)? == 0 { f } else { 0 }) }
-/// Partial: a DLL's functions run when the process exits, and not when the DLL is unloaded.
-pub fn __dllonexit<S: Sys>(s: &S, f: u64, _begin: u64, _end: u64) -> Answer { _onexit(s, f) }
+/// __dllonexit: adds a function to a DLL's own table, from `*begin` to `*end`, which the DLL keeps and runs itself
+/// when it is unloaded. The table is memory of this runtime's heap, which grows when it is full. The function is
+/// kept as it comes; the DLLs of the Visual C++ runtimes give it encoded, and decode it when they run it.
+pub fn __dllonexit<S: Sys>(s: &S, f: u64, begin_at: u64, end_at: u64) -> Answer {
+    if begin_at == 0 || end_at == 0 { return Ok(0); }
+    let (mut begin, mut end) = (s.r64(begin_at)?, s.r64(end_at)?);
+    if begin == 0 || end < begin {
+        begin = calloc(s, 32, 8)?;
+        if begin == 0 { return Ok(0); }
+        end = begin;
+    }
+    let room = match heap::size(s, s.p(HEAP), begin) { Some(n) => n, None => end - begin };
+    if end + 8 > begin + room {
+        let used = end - begin;
+        let new = realloc(s, begin, if room < 256 { 512 } else { room * 2 })?;
+        if new == 0 { return Ok(0); }
+        begin = new;
+        end = new + used;
+    }
+    s.w64(end, f)?;
+    s.w64(begin_at, begin)?;
+    s.w64(end_at, end + 8)?;
+    Ok(f)
+}
 /// Partial: the runtime's own locks. No thread of the guest runs beside another before threads come.
 pub fn _lock<S: Sys>(_s: &S, _which: u64) -> Answer { Ok(0) }
 pub fn _unlock<S: Sys>(_s: &S, _which: u64) -> Answer { Ok(0) }
@@ -782,3 +807,17 @@ pub fn _beginthread<S: Sys>(s: &S, start: u64, size: u64, argument: u64) -> Answ
 const FAILED: u64 = 0xFFFFFFFFFFFFFFFF;
 pub fn _endthreadex<S: Sys>(s: &S, code: u64) -> Answer { crate::threads::end(s, code & 0xFFFFFFFF) }
 pub fn _endthread<S: Sys>(s: &S) -> Answer { crate::threads::end(s, 0) }
+
+/// An old runtime's data that programs read themselves: its command line and its first environment, filled as
+/// the DLL starts.
+pub fn prepare<S: Sys>(s: &S, m: u64) {
+    let at = crate::module::own(s, m, b"_acmdln");
+    if at == 0 { return; }
+    if let Ok(p) = __p__acmdln(s) { poke(at, peek(p)); }
+    let at = crate::module::own(s, m, b"_wcmdln");
+    if at != 0 { if let Ok(p) = __p__wcmdln(s) { poke(at, peek(p)); } }
+    let at = crate::module::own(s, m, b"__initenv");
+    if at != 0 { if let Ok(p) = __p__environ(s) { poke(at, peek(p)); } }
+    let at = crate::module::own(s, m, b"__winitenv");
+    if at != 0 { if let Ok(p) = __p__wenviron(s) { poke(at, peek(p)); } }
+}

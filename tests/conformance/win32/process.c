@@ -46,6 +46,21 @@ static void times(void) {
     FOR(CompareFileTime); CASE("earlier"); f.high = 1; g.high = 2; g.low = 0; IS("result", CompareFileTime(&f, &g), -1); CASE("the same"); IS("result", CompareFileTime(&f, &f), 0);
     FOR(QueryPerformanceFrequency); CASE("never 0"); IS("result", QueryPerformanceFrequency(&x), 1); TRUE_("frequency", x); FOR(QueryPerformanceCounter); CASE("goes on"); QueryPerformanceCounter(&x); FOR(Sleep); CASE("20 ms"); u64 tick = GetTickCount64(); Sleep(20); QueryPerformanceCounter(&y); u64 hz; QueryPerformanceFrequency(&hz); TRUE_("took as long", (y - x) * 1000 / hz >= 19); TRUE_("ticks too", GetTickCount64() - tick >= 10);
     FOR(GetSystemTimeAsFileTime); CASE("as GetSystemTime"); GetSystemTimeAsFileTime(&f); GetSystemTime(&u); SystemTimeToFileTime(&u, &g); x = (u64)f.high << 32 | f.low; y = (u64)g.high << 32 | g.low; TRUE_("within a second", x - y + 10000000 < 20000000); FOR(LocalFileTimeToFileTime); CASE("undoes FileTimeToLocalFileTime"); FileTimeToLocalFileTime(&f, &g); LocalFileTimeToFileTime(&g, &g); IS("low", g.low, f.low); IS("high", g.high, f.high);
+    FOR(SetLocalTime); CASE("a process without SeSystemtimePrivilege enabled"); GetLocalTime(&u); LAST(SetLocalTime(&u), 0, 1314);
+    FOR(SetSystemTime); CASE("a process without SeSystemtimePrivilege enabled"); GetSystemTime(&u); LAST(SetSystemTime(&u), 0, 1314);
+    { u32 node = 7; FOR(GetNumaHighestNodeNumber); CASE("one node"); LAST(GetNumaHighestNodeNumber(&node), 1, ANY); IS("the highest", node, 0); }
+    { unsigned char n[4] = {9, 9, 9, 9}; FOR(GetCurrentProcessorNumberEx); CASE("group 0"); GetCurrentProcessorNumberEx(n); IS("Group", n[0] | n[1] << 8, 0); IS("Reserved", n[3], 0); }
+    { u32 length = 0; FOR(GetCurrentPackageId); CASE("a desktop program"); IS("result", GetCurrentPackageId(&length, 0), 15700); }
+    { FOR(GetActiveProcessorGroupCount); CASE("one group"); IS("result", GetActiveProcessorGroupCount(), 1);
+      FOR(GetMaximumProcessorCount); CASE("group 0"); IS("result", GetMaximumProcessorCount(0), GetActiveProcessorCount(0)); CASE("group 1"); LAST(GetMaximumProcessorCount(1), 0, ERROR_INVALID_PARAMETER);
+      u64 mask = 0; FOR(GetNumaNodeProcessorMask); CASE("node 0"); LAST(GetNumaNodeProcessorMask(0, &mask), 1, ANY); IS("every processor", mask, (u64)((1ull << GetActiveProcessorCount(0)) - 1)); CASE("node 1"); LAST(GetNumaNodeProcessorMask(1, &mask), 0, ERROR_INVALID_PARAMETER);
+      unsigned char node = 7; FOR(GetNumaProcessorNode); CASE("processor 0"); LAST(GetNumaProcessorNode(0, &node), 1, ANY); IS("node", node, 0); CASE("processor 200"); LAST(GetNumaProcessorNode(200, &node), 0, ERROR_INVALID_PARAMETER); IS("node", node, 0xFF);
+      void *list = 0; FOR(CreateUmsCompletionList); CASE("Windows 11 hasn't user-mode scheduling"); LAST(CreateUmsCompletionList(&list), 0, 50);
+      FOR(RoInitialize); CASE("RO_INIT_MULTITHREADED"); IS("result", RoInitialize(1), 0); RoUninitialize();
+      { u64 header[6] = {48}; FOR(TraceEvent); CASE("no session enabled"); IS("result", TraceEvent(0, header), 6);
+        FOR(GetTraceEnableLevel); CASE("no session enabled"); LAST(GetTraceEnableLevel(0), 0, 6); }
+      FOR(GetCurrentUmsThread); CASE("no UMS thread"); LAST(GetCurrentUmsThread(), 0, ANY);
+      unsigned char ideal[4] = {9, 9, 9, 9}; FOR(GetThreadIdealProcessorEx); CASE("this thread"); LAST(GetThreadIdealProcessorEx(GetCurrentThread(), (void *)ideal), 1, ANY); IS("Group", ideal[0] | ideal[1] << 8, 0); }
 }
 
 static i32 once(void *o, void *parameter, void **context) { called++; *context = parameter; return 1; }

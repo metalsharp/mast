@@ -35,6 +35,10 @@ PathIsRootW i32(ptr) implemented
 PathIsRootA i32(ptr) implemented
 PathIsUNCW i32(ptr) implemented
 PathIsUNCA i32(ptr) implemented
+PathGetDriveNumberW i32(ptr) implemented
+PathGetDriveNumberA i32(ptr) implemented
+PathIsNetworkPathW i32(ptr) partial
+PathIsNetworkPathA i32(ptr) partial
 PathIsFileSpecW i32(ptr) implemented
 PathIsFileSpecA i32(ptr) implemented
 PathIsURLW i32(ptr) implemented

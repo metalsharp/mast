@@ -19,6 +19,8 @@ __set_app_type = ucrtbase._set_app_type
 atexit = ucrtbase._crt_atexit
 data __initenv 8
 data __winitenv 8
+data _acmdln 8
+data _wcmdln 8
 data _commode 4
 data _fmode 4
 data _iob 144
@@ -44,6 +46,10 @@ wprintf i32(wstr) partial
 sprintf i32(ptr,str) partial
 _snprintf i32(ptr,u64,str) partial
 _snwprintf i32(ptr,u64,wstr) partial
+sprintf_s i32(ptr,u64,str) partial
+vsprintf_s i32(ptr,u64,str,ptr) partial
+swprintf_s i32(ptr,u64,wstr) partial
+vswprintf_s i32(ptr,u64,wstr,ptr) partial
 
 module oldcrt crt
 _encoded_null ptr() implemented
@@ -66,6 +72,7 @@ module cxxlib -
 MastCxxDropThrown ptr(ptr) implemented -
 exception_new ptr(ptr) implemented -
 exception_from ptr(ptr,ptr) implemented -
+exception_from_text ptr(ptr,ptr) implemented -
 exception_kept ptr(ptr,ptr,i32) implemented -
 exception_copy ptr(ptr,ptr) implemented -
 exception_end void(ptr) implemented -

@@ -1,0 +1,103 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows hooks: SetWindowsHookEx keeps a chain for each kind, newest first, and CallNextHookEx goes down it.
+//! The process's own hooks are called: WH_GETMESSAGE as GetMessage and PeekMessage take a message, and WH_KEYBOARD
+//! as they take a key's message, which it may keep from the program. The others are kept and not yet called:
+//! no other process's messages pass through this one, and the low-level hooks would see no other program's input.
+
+use crate::effects::*;
+use crate::own::keep;
+use crate::state::*;
+
+const MOST: u64 = 64;
+// A hook: its kind, procedure, thread (0: all), and whether it is still set.
+const H_KIND: u64 = 0;
+const H_PROC: u64 = 8;
+const H_THREAD: u64 = 16;
+const H_LIVE: u64 = 24;
+const ENTRY: u64 = 32;
+const BASE: u64 = 0x484B0000;
+
+pub const WH_KEYBOARD: u64 = 2;
+pub const WH_GETMESSAGE: u64 = 3;
+
+fn list<S: Sys>(s: &S) -> u64 {
+    let l = s.p(HOOKS);
+    if l != 0 { return l; }
+    let l = keep(8 + ENTRY * MOST);
+    poke(l, 0);
+    s.set_p(HOOKS, l);
+    l
+}
+fn entry(l: u64, i: u64) -> u64 { l + 8 + ENTRY * i }
+
+pub fn SetWindowsHookExW<S: Sys>(s: &S, kind: u64, proc: u64, _module: u64, thread: u64) -> Answer {
+    let kind = kind & 0xFFFFFFFF;
+    let k = kind as u32 as i32;
+    if proc == 0 || k < -1 || k > 14 { crate::rtl::set_last_error(s, 1426); return Ok(0); }
+    let l = list(s);
+    let n = peek(l);
+    if n >= MOST { crate::rtl::set_last_error(s, 8); return Ok(0); }
+    let e = entry(l, n);
+    poke(e + H_KIND, kind);
+    poke(e + H_PROC, proc);
+    poke(e + H_THREAD, thread & 0xFFFFFFFF);
+    poke(e + H_LIVE, 1);
+    poke(l, n + 1);
+    Ok(BASE + n + 1)
+}
+pub fn SetWindowsHookExA<S: Sys>(s: &S, kind: u64, proc: u64, module: u64, thread: u64) -> Answer { SetWindowsHookExW(s, kind, proc, module, thread) }
+pub fn SetWindowsHookW<S: Sys>(s: &S, kind: u64, proc: u64) -> Answer { SetWindowsHookExW(s, kind, proc, 0, 0) }
+
+fn index_of<S: Sys>(s: &S, h: u64) -> Option<u64> {
+    let l = list(s);
+    if h <= BASE || h > BASE + peek(l) { return None; }
+    let i = h - BASE - 1;
+    if peek(entry(l, i) + H_LIVE) == 0 { None } else { Some(i) }
+}
+pub fn UnhookWindowsHookEx<S: Sys>(s: &S, h: u64) -> Answer {
+    match index_of(s, h) {
+        Some(i) => { poke(entry(list(s), i) + H_LIVE, 0); Ok(1) }
+        None => { crate::rtl::set_last_error(s, 1404); Ok(0) }
+    }
+}
+fn applies<S: Sys>(s: &S, e: u64, kind: u64) -> bool {
+    peek(e + H_LIVE) != 0 && peek(e + H_KIND) == kind && (peek(e + H_THREAD) == 0 || peek(e + H_THREAD) == s.t(THREAD_ID))
+}
+/// The next hook of the kind below `from` (an index plus 1; the newest when it is past the end), or none.
+fn below<S: Sys>(s: &S, kind: u64, from: u64) -> Option<u64> {
+    let l = list(s);
+    let mut i = from;
+    while i > 0 {
+        i -= 1;
+        if applies(s, entry(l, i), kind) { return Some(i); }
+    }
+    None
+}
+fn call_from<S: Sys>(s: &S, kind: u64, from: u64, code: u64, wp: u64, lp: u64) -> Result<u64, Fault> {
+    match below(s, kind, from) {
+        Some(i) => s.call(peek(entry(list(s), i) + H_PROC), &[code, wp, lp]),
+        None => Ok(0),
+    }
+}
+pub fn CallNextHookEx<S: Sys>(s: &S, h: u64, code: u64, wp: u64, lp: u64) -> Answer {
+    let l = list(s);
+    if h <= BASE || h > BASE + peek(l) { return Ok(0); }
+    let i = h - BASE - 1;
+    call_from(s, peek(entry(l, i) + H_KIND), i, code & 0xFFFFFFFF, wp, lp)
+}
+pub fn CallNextHookExA<S: Sys>(s: &S, h: u64, code: u64, wp: u64, lp: u64) -> Answer { CallNextHookEx(s, h, code, wp, lp) }
+
+/// Calls the chain of a kind with HC_ACTION, newest first; its answer, or 0 with no hook.
+pub fn run<S: Sys>(s: &S, kind: u64, wp: u64, lp: u64) -> Result<u64, Fault> { run_code(s, kind, 0, wp, lp) }
+pub fn run_code<S: Sys>(s: &S, kind: u64, code: u64, wp: u64, lp: u64) -> Result<u64, Fault> {
+    if s.p(HOOKS) == 0 { return Ok(0); }
+    let n = peek(list(s));
+    call_from(s, kind, n, code, wp, lp)
+}
+/// Whether any hook of the kind is set for this thread: callers skip their work when none is.
+pub fn any<S: Sys>(s: &S, kind: u64) -> bool {
+    if s.p(HOOKS) == 0 { return false; }
+    below(s, kind, peek(list(s))).is_some()
+}

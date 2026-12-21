@@ -31,3 +31,6 @@ CryptStringToBinaryA bool(str,u32,u32,ptr,ptr,ptr,ptr) partial
 CryptStringToBinaryW bool(wstr,u32,u32,ptr,ptr,ptr,ptr) partial
 CertEnumCRLsInStore ptr(handle,ptr) implemented
 CertFreeCRLContext bool(ptr) implemented
+CryptQueryObject bool(u32,ptr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr,ptr) partial
+CryptMsgGetParam bool(handle,u32,u32,ptr,ptr) partial
+CryptMsgClose bool(handle) implemented

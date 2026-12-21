@@ -1,0 +1,305 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What Microsoft's own C++ libraries, the msvcp DLLs that programs ship or install, call in the C runtime under
+//! them, which is Mast's: a base class's address from a PMD; exception_ptr for msvcr100 to msvcr120; the
+//! Concurrency Runtime's locks, events and tasks that msvcp110 and msvcp120 build on; and the names of days and
+//! months and the stream buffers that their locales and files use.
+//!
+//! Concurrency's objects live in the caller's memory, at sizes its headers give. Mast keeps the state of each in a
+//! block of its own and only a pointer to it in the object, so that any size of at least 8 bytes holds it.
+//! exception_ptr is two pointers; Mast's uses the first for a block that counts its holders and keeps a copy of
+//! the thrown object, and keeps the second 0.
+
+use crate::crt::{self, invalid, EINVAL};
+use crate::effects::*;
+use crate::exception;
+use crate::own::Buffer;
+use crate::state::*;
+use crate::sync;
+
+const CPP: u64 = 0xE06D7363;
+/// The value of Concurrency::COOPERATIVE_WAIT_TIMEOUT: SIZE_MAX.
+const WAIT_TIMEOUT: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn signed(v: u64) -> i64 { (v as u32 as i32) as i64 }
+
+/// __AdjustPointer: the address of the part a PMD (member, vbtable and in-vbtable displacements) names.
+pub fn __AdjustPointer<S: Sys>(s: &S, p: u64, pmd: u64) -> Answer {
+    let member = signed(s.r32(pmd)?);
+    let table = signed(s.r32(pmd + 4)?);
+    let entry = signed(s.r32(pmd + 8)?);
+    let mut r = (p as i64).wrapping_add(member);
+    if table >= 0 {
+        let vbtable = s.r64((p as i64 + table) as u64)?;
+        r = r.wrapping_add(signed(s.r32((vbtable as i64 + entry) as u64)?)).wrapping_add(table);
+    }
+    Ok(r as u64)
+}
+
+// exception_ptr. The block: holders, the throw's magic number, the copy of the object, its ThrowInfo and the image
+// that ThrowInfo's offsets are from.
+const E_HOLDERS: u64 = 0;
+const E_MAGIC: u64 = 8;
+const E_OBJECT: u64 = 16;
+const E_INFO: u64 = 24;
+const E_BASE: u64 = 32;
+const E_SIZE: u64 = 40;
+
+/// A copy of a thrown object, in memory of its own, made as a catch by value makes it: the exact type's
+/// CatchableType, first in ThrowInfo's array, has its size and copy constructor.
+fn copy_object<S: Sys>(s: &S, object: u64, info: u64, base: u64) -> Result<u64, Fault> {
+    let array = base + s.r32(info + 12)?;
+    if s.r32(array)? == 0 { return Ok(0); }
+    let ct = base + s.r32(array + 4)?;
+    let properties = s.r32(ct)?;
+    let size = s.r32(ct + 20)?;
+    let to = crate::shellapi::guest_alloc(s, if size == 0 { 8 } else { size });
+    if to == 0 { return Ok(0); }
+    let copy = s.r32(ct + 24)?;
+    if properties & 1 != 0 || copy == 0 { crate::crt_text::memmove(s, to, object, size)?; }
+    else if properties & 4 != 0 { s.call(base + copy, &[to, object, 1])?; }
+    else { s.call(base + copy, &[to, object])?; }
+    Ok(to)
+}
+fn destroy_object<S: Sys>(s: &S, object: u64, info: u64, base: u64) -> Result<(), Fault> {
+    if object == 0 { return Ok(()); }
+    let destructor = s.r32(info + 4)?;
+    if destructor != 0 { s.call(base + destructor, &[object])?; }
+    crate::shellapi::guest_free(s, object);
+    Ok(())
+}
+fn held_block<S: Sys>(s: &S, object: u64, info: u64, base: u64, magic: u64) -> Result<u64, Fault> {
+    let copy = copy_object(s, object, info, base)?;
+    if copy == 0 { return Ok(0); }
+    let b = crate::shellapi::guest_alloc(s, E_SIZE);
+    if b == 0 { crate::shellapi::guest_free(s, copy); return Ok(0); }
+    s.w64(b + E_HOLDERS, 1)?;
+    s.w64(b + E_MAGIC, magic)?;
+    s.w64(b + E_OBJECT, copy)?;
+    s.w64(b + E_INFO, info)?;
+    s.w64(b + E_BASE, base)?;
+    Ok(b)
+}
+fn let_go<S: Sys>(s: &S, b: u64) -> Result<(), Fault> {
+    if b == 0 { return Ok(()); }
+    let n = s.r64(b + E_HOLDERS)?;
+    if n > 1 { s.w64(b + E_HOLDERS, n - 1)?; return Ok(()); }
+    destroy_object(s, s.r64(b + E_OBJECT)?, s.r64(b + E_INFO)?, s.r64(b + E_BASE)?)?;
+    crate::shellapi::guest_free(s, b);
+    Ok(())
+}
+fn hold<S: Sys>(s: &S, b: u64) -> Result<(), Fault> { if b != 0 { s.w64(b + E_HOLDERS, s.r64(b + E_HOLDERS)? + 1)?; } Ok(()) }
+fn set_ptr<S: Sys>(s: &S, p: u64, b: u64) -> Result<(), Fault> { s.w64(p, b)?; s.w64(p + 8, 0) }
+
+pub fn eptr_create<S: Sys>(s: &S, p: u64) -> Answer { set_ptr(s, p, 0)?; Ok(0) }
+pub fn eptr_destroy<S: Sys>(s: &S, p: u64) -> Answer { let b = s.r64(p)?; set_ptr(s, p, 0)?; let_go(s, b)?; Ok(0) }
+pub fn eptr_copy<S: Sys>(s: &S, to: u64, from: u64) -> Answer { let b = s.r64(from)?; hold(s, b)?; set_ptr(s, to, b)?; Ok(0) }
+pub fn eptr_assign<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    let (old, new) = (s.r64(to)?, s.r64(from)?);
+    if old == new { return Ok(0); }
+    hold(s, new)?;
+    set_ptr(s, to, new)?;
+    let_go(s, old)?;
+    Ok(0)
+}
+pub fn eptr_compare<S: Sys>(s: &S, a: u64, b: u64) -> Answer { Ok(if s.r64(a)? == s.r64(b)? { 1 } else { 0 }) }
+pub fn eptr_to_bool<S: Sys>(s: &S, p: u64) -> Answer { Ok(if s.r64(p)? != 0 { 1 } else { 0 }) }
+pub fn eptr_swap<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    let (x, y) = (s.r64(a)?, s.r64(b)?);
+    s.w64(a, y)?;
+    s.w64(b, x)?;
+    Ok(0)
+}
+/// std::current_exception: the exception that the running catch has, copied; none outside a catch, or for an
+/// exception that isn't C++'s.
+pub fn eptr_current<S: Sys>(s: &S, p: u64) -> Answer {
+    set_ptr(s, p, 0)?;
+    let record = peek(crt::mine(s) + 0x1A0);
+    if record == 0 || s.r32(record)? != CPP || s.r32(record + 24)? < 4 { return Ok(0); }
+    let (magic, object, info, base) = (s.r64(record + 32)?, s.r64(record + 40)?, s.r64(record + 48)?, s.r64(record + 56)?);
+    if object == 0 || info == 0 { return Ok(0); }
+    let b = held_block(s, object, info, base, magic)?;
+    set_ptr(s, p, b)?;
+    Ok(0)
+}
+/// std::make_exception_ptr: a copy of an object and its ThrowInfo.
+pub fn eptr_copy_exception<S: Sys>(s: &S, p: u64, object: u64, info: u64) -> Answer {
+    set_ptr(s, p, 0)?;
+    if object == 0 || info == 0 { return Ok(0); }
+    let base = match crate::module::containing(s, info) { Some(m) => peek(m + crate::module::BASE), None => 0 };
+    let b = held_block(s, object, info, base, 0x19930520)?;
+    set_ptr(s, p, b)?;
+    Ok(0)
+}
+/// std::rethrow_exception: throws a copy of the object again; an empty exception_ptr ends the program, as
+/// std::terminate does.
+pub fn eptr_rethrow<S: Sys>(s: &S, p: u64) -> Answer {
+    let b = s.r64(p)?;
+    if b == 0 { return crt::terminate(s); }
+    let (info, base) = (s.r64(b + E_INFO)?, s.r64(b + E_BASE)?);
+    let copy = copy_object(s, s.r64(b + E_OBJECT)?, info, base)?;
+    if copy == 0 { return crt::terminate(s); }
+    let mine = crt::mine(s);
+    poke32(mine + crt::UNCAUGHT, peek32(mine + crt::UNCAUGHT) + 1);
+    exception::raise(s, CPP, 1, &[s.r64(b + E_MAGIC)?, copy, info, base])
+}
+
+// Concurrency. Each object's first 8 bytes point to its state: a CRITICAL_SECTION for the locks, a
+// CONDITION_VARIABLE, an event's handle, or, for a _SpinLock and a _Scoped_lock, what they hold.
+fn section_of<S: Sys>(s: &S, this: u64) -> Result<u64, Fault> { s.r64(this) }
+/// critical_section, _NonReentrantPPLLock and _ReentrantPPLLock.
+pub fn cs_new<S: Sys>(s: &S, this: u64) -> Answer {
+    let cs = crate::shellapi::guest_alloc(s, 40);
+    if cs == 0 { return Err(Fault::Raise(0xC0000017)); }
+    sync::section_new(s, cs, 0)?;
+    s.w64(this, cs)?;
+    Ok(this)
+}
+pub fn cs_end<S: Sys>(s: &S, this: u64) -> Answer { let cs = s.r64(this)?; s.w64(this, 0)?; crate::shellapi::guest_free(s, cs); Ok(0) }
+pub fn cs_lock<S: Sys>(s: &S, this: u64) -> Answer { sync::section_enter(s, section_of(s, this)?, false)?; Ok(0) }
+pub fn cs_try_lock<S: Sys>(s: &S, this: u64) -> Answer { Ok(if sync::section_enter(s, section_of(s, this)?, true)? { 1 } else { 0 }) }
+pub fn cs_try_lock_for<S: Sys>(s: &S, this: u64, ms: u64) -> Answer {
+    let cs = section_of(s, this)?;
+    let end = sync::deadline(s, sync::milliseconds(ms));
+    loop {
+        if sync::section_enter(s, cs, true)? { return Ok(1); }
+        if sync::left(s, end) == 0 { return Ok(0); }
+        sync::pause(s, 10000, false)?;
+    }
+}
+pub fn cs_unlock<S: Sys>(s: &S, this: u64) -> Answer { sync::section_leave(s, section_of(s, this)?)?; Ok(0) }
+/// _Scoped_lock of either PPL lock: holds the lock until it ends.
+pub fn scoped_new<S: Sys>(s: &S, this: u64, lock: u64) -> Answer { s.w64(this, lock)?; cs_lock(s, lock)?; Ok(this) }
+pub fn scoped_end<S: Sys>(s: &S, this: u64) -> Answer { let lock = s.r64(this)?; cs_unlock(s, lock) }
+/// _SpinLock: takes a flag of the caller's, 0 when free, until it ends.
+pub fn spin_new<S: Sys>(s: &S, this: u64, flag: u64) -> Answer {
+    s.w64(this, flag)?;
+    loop {
+        if s.r32(flag)? == 0 { s.w32(flag, 1)?; return Ok(this); }
+        sync::wait_address(s, flag, 1, 4, 10000)?;
+    }
+}
+pub fn spin_end<S: Sys>(s: &S, this: u64) -> Answer { let flag = s.r64(this)?; s.w32(flag, 0)?; sync::wake_address(s, flag, false); Ok(0) }
+/// _SpinWait::_SpinOnce: gives the processor away once; spinning goes on.
+pub fn spin_once<S: Sys>(s: &S, _this: u64) -> Answer { s.give_way(); Ok(1) }
+pub fn yield_now<S: Sys>(s: &S) -> Answer { s.give_way(); Ok(0) }
+/// _Condition_variable.
+pub fn cv_new<S: Sys>(s: &S, this: u64) -> Answer {
+    let cv = crate::shellapi::guest_alloc(s, 8);
+    if cv == 0 { return Err(Fault::Raise(0xC0000017)); }
+    s.w64(this, cv)?;
+    Ok(this)
+}
+pub fn cv_end<S: Sys>(s: &S, this: u64) -> Answer { let cv = s.r64(this)?; s.w64(this, 0)?; crate::shellapi::guest_free(s, cv); Ok(0) }
+pub fn cv_wait<S: Sys>(s: &S, this: u64, cs: u64) -> Answer {
+    sync::sleep_status(s, s.r64(this)?, section_of(s, cs)?, sync::FOREVER, false, false)?;
+    Ok(0)
+}
+/// Whether the condition was signalled before the time, in milliseconds, was up.
+pub fn cv_wait_for<S: Sys>(s: &S, this: u64, cs: u64, ms: u64) -> Answer {
+    let r = sync::sleep_status(s, s.r64(this)?, section_of(s, cs)?, sync::milliseconds(ms), false, false)?;
+    Ok(if r == 0 { 1 } else { 0 })
+}
+pub fn cv_notify_one<S: Sys>(s: &S, this: u64) -> Answer { sync::wake_condition(s, s.r64(this)?, false)?; Ok(0) }
+pub fn cv_notify_all<S: Sys>(s: &S, this: u64) -> Answer { sync::wake_condition(s, s.r64(this)?, true)?; Ok(0) }
+/// event: one that stays set until it is reset, made unset.
+pub fn event_new<S: Sys>(s: &S, this: u64) -> Answer {
+    let h = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?;
+    s.w64(this, h)?;
+    Ok(this)
+}
+pub fn event_end<S: Sys>(s: &S, this: u64) -> Answer { let h = s.r64(this)?; if h != 0 { crate::k_files::CloseHandle(s, h)?; } Ok(0) }
+pub fn event_set<S: Sys>(s: &S, this: u64) -> Answer { crate::k_base::SetEvent(s, s.r64(this)?)?; Ok(0) }
+pub fn event_reset<S: Sys>(s: &S, this: u64) -> Answer { crate::k_base::ResetEvent(s, s.r64(this)?)?; Ok(0) }
+pub fn event_wait<S: Sys>(s: &S, this: u64, ms: u64) -> Answer {
+    let r = crate::k_base::WaitForSingleObject(s, s.r64(this)?, ms)?;
+    Ok(if r & 0xFFFFFFFF == 0 { 0 } else { WAIT_TIMEOUT })
+}
+/// Alloc and Free: the C runtime's heap.
+pub fn concrt_alloc<S: Sys>(s: &S, size: u64) -> Answer {
+    let p = crt::malloc(s, size)?;
+    if p == 0 { return Err(Fault::Raise(0xC0000017)); }
+    Ok(p)
+}
+pub fn concrt_free<S: Sys>(s: &S, p: u64) -> Answer { crt::free(s, p) }
+pub fn virtual_processors<S: Sys>(s: &S) -> Answer { Ok(s.processors()) }
+pub fn not_canceling<S: Sys>(_s: &S) -> Answer { Ok(0) }
+/// details::Log2: the place of the highest bit that is set.
+pub fn concrt_log2<S: Sys>(_s: &S, n: u64) -> Answer {
+    let mut r = 0u64;
+    let mut v = n >> 1;
+    while v != 0 { r += 1; v >>= 1; }
+    Ok(r)
+}
+/// CurrentScheduler::ScheduleTask: the function runs with its argument on a thread of the pool.
+pub fn schedule<S: Sys>(s: &S, function: u64, argument: u64) -> Answer { crate::pool::QueueUserWorkItem(s, function, argument, 0)?; Ok(0) }
+pub fn trace_agents<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn nothing<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+// The C runtime's helpers for C++'s locales: the names of days and months, ':' before each short name and each
+// long one; a time's text by a locale's data, for which Mast has one locale; and the locale's lock.
+const DAYS: [&[u8]; 7] = [b"Sun:Sunday", b"Mon:Monday", b"Tue:Tuesday", b"Wed:Wednesday", b"Thu:Thursday", b"Fri:Friday", b"Sat:Saturday"];
+const MONTHS: [&[u8]; 12] = [
+    b"Jan:January", b"Feb:February", b"Mar:March", b"Apr:April", b"May:May", b"Jun:June", b"Jul:July", b"Aug:August",
+    b"Sep:September", b"Oct:October", b"Nov:November", b"Dec:December",
+];
+fn names<S: Sys>(s: &S, list: &[&[u8]], wide: bool) -> Answer {
+    let mut b = Buffer::new(s);
+    for name in list.iter() { b.byte(58); b.text(name); }
+    let size = b.size;
+    let unit = if wide { 2 } else { 1 };
+    let to = crt::malloc(s, (size + 1) * unit)?;
+    if to == 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < size {
+        let c = peek8(b.at + i);
+        if wide { s.w16(to + 2 * i, c)?; } else { s.w8(to + i, c)?; }
+        i += 1;
+    }
+    if wide { s.w16(to + 2 * size, 0)?; } else { s.w8(to + size, 0)?; }
+    Ok(to)
+}
+pub fn _Getdays<S: Sys>(s: &S) -> Answer { names(s, &DAYS, false) }
+pub fn _Getmonths<S: Sys>(s: &S) -> Answer { names(s, &MONTHS, false) }
+pub fn _W_Getdays<S: Sys>(s: &S) -> Answer { names(s, &DAYS, true) }
+pub fn _W_Getmonths<S: Sys>(s: &S) -> Answer { names(s, &MONTHS, true) }
+/// The locale's time data, which only _Strftime and _Wcsftime read and Mast's don't: a block that free takes back.
+pub fn _Gettnames<S: Sys>(s: &S) -> Answer { crt::calloc(s, 1, 0x400) }
+pub fn _W_Gettnames<S: Sys>(s: &S) -> Answer { crt::calloc(s, 1, 0x400) }
+pub fn _Strftime<S: Sys>(s: &S, to: u64, room: u64, f: u64, at: u64, _data: u64) -> Answer { crate::crt_time::strftime(s, to, room, f, at) }
+pub fn _Wcsftime<S: Sys>(s: &S, to: u64, room: u64, f: u64, at: u64, _data: u64) -> Answer { crate::crt_time::wcsftime(s, to, room, f, at) }
+pub fn _lock_locales<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn _unlock_locales<S: Sys>(_s: &S) -> Answer { Ok(0) }
+/// __strncnt: the characters of a text, up to a number.
+pub fn __strncnt<S: Sys>(s: &S, at: u64, most: u64) -> Answer {
+    let mut n = 0u64;
+    while n < most && s.r8(at + n)? != 0 { n += 1; }
+    Ok(n)
+}
+/// _get_stream_buffer_pointers: where a stream's buffer is, for msvcp's files to read and write in it directly.
+/// Mast's streams keep their buffers to themselves, so the buffer that it shows is always empty, which sends the
+/// library to fgetc, fputc and the rest.
+pub fn _get_stream_buffer_pointers<S: Sys>(s: &S, stream: u64, base: u64, ptr: u64, count: u64) -> Answer {
+    if stream == 0 { return invalid(s, EINVAL, EINVAL); }
+    let empty = crt::empty_buffer(s);
+    s.w64(empty, 0)?;
+    s.w64(empty + 8, 0)?;
+    s.w64(empty + 16, 0)?;
+    if base != 0 { s.w64(base, empty + 8)?; }
+    if ptr != 0 { s.w64(ptr, empty)?; }
+    if count != 0 { s.w64(count, empty + 16)?; }
+    Ok(0)
+}
+pub fn _ismbblead<S: Sys>(s: &S, c: u64) -> Answer { crate::k_text::IsDBCSLeadByte(s, c & 0xFF) }
+pub fn crt_debugger_hook<S: Sys>(_s: &S, _code: u64) -> Answer { Ok(0) }
+pub fn clean_type_names<S: Sys>(_s: &S, _list: u64) -> Answer { Ok(0) }
+/// __crtLCMapStringA and __crtCompareStringA: a C runtime's locale, its name, then LCMapStringA's and
+/// CompareStringA's own arguments and the code page. (The wide forms are LCMapStringW's and CompareStringW's, by
+/// name instead of number, which Mast's ignore alike.)
+pub fn crt_lcmap_a<S: Sys>(s: &S, _locale: u64, _name: u64, flags: u64, from: u64, count: u64, to: u64, room: u64, _page: u64, _error: u64) -> Answer {
+    crate::k_text::LCMapStringA(s, 0x400, flags, from, count, to, room)
+}
+pub fn crt_compare_a<S: Sys>(s: &S, _locale: u64, _name: u64, flags: u64, a: u64, m: u64, b: u64, n: u64, _page: u64) -> Answer {
+    crate::k_text::CompareStringA(s, 0x400, flags, a, m, b, n)
+}

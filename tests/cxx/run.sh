@@ -52,4 +52,58 @@ for test in eh rtti; do
             || failed=$((failed + 1))
     done
 done
+# Microsoft's own C++ library shipped beside the program, when the redistributables are in build/downloads, which
+# are never in the repository: msvcp140 and vcruntime140_1 on Mast's vcruntime140; the same with Microsoft's
+# vcruntime140 too, which then takes Mast's place; and msvcp120, on Mast's msvcr120 and on Microsoft's.
+redist=build/downloads/vcredist
+if [ -f "$redist/2015-2022/files/msvcp140.dll_amd64" ] && [ -f "$redist/2013/files/F_CENTRAL_msvcp120_x64" ]; then
+    for setup in 140 140-all 120 120-all; do
+        dir="$out/program/msvcp-$setup"
+        mkdir -p "$dir"
+        case $setup in
+            140*) flags=(-DV140); runtime=vcruntime140; cpp=msvcp140.dll ;;
+            *) flags=(-DV120); runtime=msvcr120; cpp=msvcp120.dll ;;
+        esac
+        "$clang" --target=x86_64-pc-windows-msvc -O2 -fexceptions -fcxx-exceptions -fms-extensions "${flags[@]}" \
+            -c "$here/msvcp.cpp" -o "$out/msvcp-$setup.o"
+        names=($(needs "$out/msvcp-$setup.o"))
+        mine=() theirs=()
+        for name in "${names[@]}"; do
+            # exception_ptr's functions are msvcp140's from Visual Studio 2015 on, and the C runtime's before.
+            case $name in
+                '?_X'*|'?uncaught'*|'?_Random'*|_Xtime*|_Query*|_Thrd*) mine+=("$name") ;;
+                '?__ExceptionPtr'*) case $setup in 120*) theirs+=("$name") ;; *) mine+=("$name") ;; esac ;;
+                *) theirs+=("$name") ;;
+            esac
+        done
+        library $cpp "${mine[@]}"
+        libs=("$out/lib/lib$cpp.a")
+        if [ $runtime = vcruntime140 ]; then
+            own=()
+            for name in "${theirs[@]}"; do case $name in puts|exit) ;; *) own+=("$name") ;; esac; done
+            library vcruntime140.dll "${own[@]}"
+            library api-ms-win-crt-stdio-l1-1-0.dll puts
+            library api-ms-win-crt-runtime-l1-1-0.dll exit
+            libs+=("$out/lib/libvcruntime140.dll.a" "$out/lib/libapi-ms-win-crt-stdio-l1-1-0.dll.a" "$out/lib/libapi-ms-win-crt-runtime-l1-1-0.dll.a")
+        else
+            library msvcr120.dll "${theirs[@]}"
+            libs+=("$out/lib/libmsvcr120.dll.a")
+        fi
+        x86_64-w64-mingw32-ld -o "$dir/msvcp.exe" -e entry --subsystem console "$out/msvcp-$setup.o" "${libs[@]}" -L"$mingw_lib" -lkernel32
+        case $setup in
+            140) cp "$redist/2015-2022/files/msvcp140.dll_amd64" "$dir/msvcp140.dll"
+                 cp "$redist/2015-2022/files/vcruntime140_1.dll_amd64" "$dir/vcruntime140_1.dll" ;;
+            140-all) cp "$redist/2015-2022/files/msvcp140.dll_amd64" "$dir/msvcp140.dll"
+                 cp "$redist/2015-2022/files/vcruntime140_1.dll_amd64" "$dir/vcruntime140_1.dll"
+                 cp "$redist/2015-2022/files/vcruntime140.dll_amd64" "$dir/vcruntime140.dll" ;;
+            120) cp "$redist/2013/files/F_CENTRAL_msvcp120_x64" "$dir/msvcp120.dll" ;;
+            120-all) cp "$redist/2013/files/F_CENTRAL_msvcp120_x64" "$dir/msvcp120.dll"
+                 cp "$redist/2013/files/F_CENTRAL_msvcr120_x64" "$dir/msvcr120.dll" ;;
+        esac
+        echo "== msvcp, $setup"
+        MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run "$dir/msvcp.exe" || failed=$((failed + 1))
+    done
+else
+    echo "msvcp: skipped, without Microsoft's redistributables in $redist"
+fi
 exit $failed

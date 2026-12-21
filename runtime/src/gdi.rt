@@ -2760,3 +2760,151 @@ pub fn GetObjectAndName<S: Sys>(_s: &S) -> Answer { Ok(0) }
 /// The DC's font's face as Core Text names it.
 pub fn font_face<S: Sys>(s: &S, font: u64, to: u64, room: u64) -> u64 { let f = host_font(s, font); s.gdi(G_FONT_NAME, f, to, room, 0, 0, 0) }
 pub fn keep_text(w: Wide) -> Wide { keep_wide(w) }
+
+// Widths as floats, the placement of characters, the charsets, and printing.
+
+fn float_bits(v: i64) -> u64 { (v as f32).to_bits() as u64 }
+/// ABCFLOAT: the advance as B, with A and C 0.
+fn abc_floats<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: bool) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 || to == 0 { return Ok(0); }
+    let mask = if narrow { 0xFF } else { 0xFFFF };
+    let (first, last) = (first & mask, last & mask);
+    if last < first { return Ok(0); }
+    let b = scratch(s, 2);
+    let mut c = first;
+    while c <= last {
+        poke16(b, if narrow { crate::window::wide_char(s, c) } else { c });
+        let at = to + 12 * (c - first);
+        s.w32(at, 0)?;
+        s.w32(at + 4, float_bits(text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0)))?;
+        s.w32(at + 8, 0)?;
+        c += 1;
+    }
+    Ok(1)
+}
+pub fn GetCharABCWidthsFloatW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { abc_floats(s, h, first, last, to, false) }
+pub fn GetCharABCWidthsFloatA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { abc_floats(s, h, first, last, to, true) }
+fn width_floats<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: bool) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 || to == 0 { return Ok(0); }
+    let mask = if narrow { 0xFF } else { 0xFFFF };
+    let (first, last) = (first & mask, last & mask);
+    if last < first { return Ok(0); }
+    let b = scratch(s, 2);
+    let mut c = first;
+    while c <= last {
+        poke16(b, if narrow { crate::window::wide_char(s, c) } else { c });
+        s.w32(to + 4 * (c - first), float_bits(text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0)))?;
+        c += 1;
+    }
+    Ok(1)
+}
+pub fn GetCharWidthFloatW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { width_floats(s, h, first, last, to, false) }
+pub fn GetCharWidthFloatA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { width_floats(s, h, first, last, to, true) }
+/// OUTLINETEXTMETRICA: as the W one, 232 bytes, with TEXTMETRICA at 4.
+pub fn GetOutlineTextMetricsA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(232); }
+    if size & 0xFFFFFFFF < 232 { return Ok(0); }
+    s.clear(to, 232)?;
+    s.w32(to, 232)?;
+    GetTextMetricsA(s, h, to + 4)?;
+    Ok(232)
+}
+
+/// GetCharacterPlacement: left to right, a glyph for each character, which is the character. GCP_RESULTS:
+/// lStructSize 0, lpOutString 8, lpOrder 16, lpDx 24, lpCaretPos 32, lpClass 40, lpGlyphs 48, nGlyphs 56,
+/// nMaxFit 60. GCP_MAXEXTENT 0x100000 stops at the width `most`. The answer: the height above, the width below.
+fn placement<S: Sys>(s: &S, h: u64, t: Wide, most: u64, results: u64, flags: u64, narrow: bool) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    let ends = scratch(s, 8 * t.count + 8);
+    let mut width = text_extent_of(s, d, t, ends);
+    let mut fit = t.count;
+    if flags & 0x100000 != 0 {
+        let most = signed32(most) as i64;
+        fit = 0;
+        while fit < t.count && peek(ends + 8 * fit) as i64 <= most { fit += 1; }
+        width = if fit == 0 { 0 } else { peek(ends + 8 * (fit - 1)) as i64 };
+    }
+    if results != 0 {
+        let glyphs_room = s.r32(results + 56)? as u64;
+        let n = if glyphs_room < fit { glyphs_room } else { fit };
+        let out = s.r64(results + 8)?;
+        let order = s.r64(results + 16)?;
+        let dx = s.r64(results + 24)?;
+        let caret = s.r64(results + 32)?;
+        let class = s.r64(results + 40)?;
+        let glyphs = s.r64(results + 48)?;
+        let mut i = 0u64;
+        let mut last = 0i64;
+        while i < n {
+            let e = peek(ends + 8 * i) as i64;
+            let c = t.get(i);
+            if out != 0 { if narrow { s.w8(out + i, crate::window::narrow_char(s, c))?; } else { s.w16(out + 2 * i, c)?; } }
+            if order != 0 { s.w32(order + 4 * i, i)?; }
+            if dx != 0 { s.w32(dx + 4 * i, (e - last) as u64)?; }
+            if caret != 0 { s.w32(caret + 4 * i, last as u64)?; }
+            // GCPCLASS_LATIN 1.
+            if class != 0 { s.w8(class + i, 1)?; }
+            if glyphs != 0 { s.w16(glyphs + 2 * i, c)?; }
+            last = e;
+            i += 1;
+        }
+        s.w32(results + 56, n)?;
+        s.w32(results + 60, fit)?;
+    }
+    let (height, _, _) = font_height(s, peek(d + D_FONT));
+    Ok(((height as u64 & 0xFFFF) << 16) | (width as u64 & 0xFFFF))
+}
+pub fn GetCharacterPlacementW<S: Sys>(s: &S, h: u64, at: u64, count: u64, most: u64, results: u64, flags: u64) -> Answer {
+    let t = wide_of(s, at, count, false)?; placement(s, h, t, most, results, flags & 0xFFFFFFFF, false)
+}
+pub fn GetCharacterPlacementA<S: Sys>(s: &S, h: u64, at: u64, count: u64, most: u64, results: u64, flags: u64) -> Answer {
+    let t = wide_of(s, at, count, true)?; placement(s, h, t, most, results, flags & 0xFFFFFFFF, true)
+}
+
+/// Each charset with its ANSI code page and its bit in a font signature's fsCsb[0], as Microsoft's
+/// documentation of code page bit fields lists them.
+const CHARSETS: [(u16, u16, u8); 16] = [
+    (0, 1252, 0), (238, 1250, 1), (204, 1251, 2), (161, 1253, 3), (162, 1254, 4), (177, 1255, 5), (178, 1256, 6),
+    (186, 1257, 7), (163, 1258, 8), (222, 874, 16), (128, 932, 17), (134, 936, 18), (129, 949, 19), (136, 950, 20),
+    (130, 1361, 21), (2, 42, 31),
+];
+/// TranslateCharsetInfo: TCI_SRCCHARSET 1 and TCI_SRCCODEPAGE 2 take the value itself in place of the pointer;
+/// TCI_SRCFONTSIG 3 points at fsCsb. CHARSETINFO: ciCharset 0, ciACP 4, fs 8 (fsUsb 16 bytes, fsCsb 8).
+pub fn TranslateCharsetInfo<S: Sys>(s: &S, src: u64, to: u64, flags: u64) -> Answer {
+    if to == 0 { return Ok(0); }
+    let how = flags & 0xFFFFFFFF;
+    let bits = if how == 3 { if src == 0 { return Ok(0); } s.r32(src)? as u64 } else { 0 };
+    let mut i = 0usize;
+    while i < CHARSETS.len() {
+        let (set, page, bit) = CHARSETS[i];
+        let found = match how {
+            1 => src & 0xFFFF == set as u64,
+            2 => src & 0xFFFF == page as u64,
+            3 => bits & (1u64 << bit) != 0,
+            _ => false,
+        };
+        if found {
+            s.clear(to, 32)?;
+            s.w32(to, set as u64)?;
+            s.w32(to + 4, page as u64)?;
+            s.w32(to + 24, 1u64 << bit)?;
+            return Ok(1);
+        }
+        i += 1;
+    }
+    Ok(0)
+}
+/// A palette's colours already are the screen's.
+pub fn UpdateColors<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
+
+// Printing: no printer is offered (PrintDlg says there is no default one), so a document is never started.
+pub fn StartDocW<S: Sys>(s: &S, _h: u64, _doc: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
+pub fn StartDocA<S: Sys>(s: &S, h: u64, doc: u64) -> Answer { StartDocW(s, h, doc) }
+pub fn EndDoc<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
+pub fn StartPage<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
+pub fn EndPage<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
+pub fn AbortDoc<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
+pub fn SetAbortProc<S: Sys>(_s: &S, _h: u64, _proc: u64) -> Answer { Ok(1) }

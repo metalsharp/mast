@@ -43,6 +43,15 @@ CryptEnumProvidersA bool(u32,ptr,u32,ptr,ptr,ptr) implemented
 CryptGetProvParam bool(u64,u32,ptr,ptr,u32) implemented
 CryptGetDefaultProviderW bool(u32,ptr,u32,ptr,ptr) implemented
 
+module advapi evntrace
+RegisterTraceGuidsW u32(ptr,ptr,ptr,u32,ptr,wstr,wstr,ptr) implemented
+RegisterTraceGuidsA u32(ptr,ptr,ptr,u32,ptr,str,str,ptr) implemented
+UnregisterTraceGuids u32(u64) implemented
+TraceEvent u32(u64,ptr) implemented
+GetTraceLoggerHandle u64(ptr) implemented
+GetTraceEnableLevel u8(u64) implemented
+GetTraceEnableFlags u32(u64) implemented
+
 module advapi evntprov
 EventRegister u32(ptr,ptr,ptr,ptr) implemented
 EventUnregister u32(u64) implemented
@@ -157,3 +166,8 @@ SetNamedSecurityInfoW u32(wstr,u32,u32,ptr,ptr,ptr,ptr) partial
 SetNamedSecurityInfoA u32(str,u32,u32,ptr,ptr,ptr,ptr) partial
 SetEntriesInAclW u32(u32,ptr,ptr,ptr) implemented
 SetEntriesInAclA u32(u32,ptr,ptr,ptr) implemented
+module k_reg winreg
+RegEnumKeyW i32(handle,u32,ptr,u32) implemented
+RegEnumKeyA i32(handle,u32,ptr,u32) implemented
+module advapi winbase
+IsTextUnicode bool(ptr,i32,ptr) partial

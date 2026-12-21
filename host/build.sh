@@ -51,6 +51,18 @@ cp resources/Info.plist LICENSE "$version/Resources/"
 cp -R build/resources/system build/resources/system.hive build/resources/signatures.db "$version/Resources/"
 cp -R resources/files/. "$version/Resources/system/"
 grep -v '^#' resources/folders | while IFS= read -r folder; do mkdir -p "$version/Resources/system/$folder"; done
+# Mast's icon, drawn from assets/Mast.icon (an Icon Composer document) by tools/icon.m: Mast.app's, and the one a
+# program without an icon of its own shows, see UI_IDENTITY in host/ui.m.
+compile -fobjc-arc -Wall -Werror tools/icon.m -o build/host/icon -framework Foundation -framework CoreGraphics -framework ImageIO
+build/host/icon assets/Mast.icon build/host/mast-icon.png
+rm -rf build/host/Mast.iconset && mkdir build/host/Mast.iconset
+for size in 16 32 128 256 512; do
+  sips -z $size $size build/host/mast-icon.png --out "build/host/Mast.iconset/icon_${size}x${size}.png" > /dev/null
+  sips -z $((size * 2)) $((size * 2)) build/host/mast-icon.png --out "build/host/Mast.iconset/icon_${size}x${size}@2x.png" > /dev/null
+done
+iconutil -c icns build/host/Mast.iconset -o "$version/Resources/Mast.icns"
+# mast-host.app's own, which the Dock shows from the start, before a program's is known.
+mkdir -p "$app/Contents/Resources" && cp "$version/Resources/Mast.icns" "$app/Contents/Resources/Mast.icns"
 ln -s A "$framework/Versions/Current"
 for name in mast Headers Libraries Helpers Resources; do ln -s "Versions/Current/$name" "$framework/$name"; done
 
@@ -76,14 +88,10 @@ codesign --verify --strict --deep "$framework"
 # Mast.app, beside the framework: what Finder opens .exe files with. It holds no runtime code; it calls mast_launch.
 mastapp=build/Mast.app
 rm -rf "$mastapp"
-mkdir -p "$mastapp/Contents/MacOS" "$mastapp/Contents/Resources" "$work/Mast.iconset"
+mkdir -p "$mastapp/Contents/MacOS" "$mastapp/Contents/Resources"
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include host/app.m -o "$mastapp/Contents/MacOS/Mast" \
   -framework AppKit -framework UniformTypeIdentifiers
-for size in 16 32 128 256 512; do
-  sips -z $size $size assets/mast-icon.png --out "$work/Mast.iconset/icon_${size}x${size}.png" > /dev/null
-  sips -z $((size * 2)) $((size * 2)) assets/mast-icon.png --out "$work/Mast.iconset/icon_${size}x${size}@2x.png" > /dev/null
-done
-iconutil -c icns "$work/Mast.iconset" -o "$mastapp/Contents/Resources/Mast.icns"
+cp "$version/Resources/Mast.icns" "$mastapp/Contents/Resources/Mast.icns"
 cp host/MastApp.plist "$mastapp/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "${identifier#*.}.app" "$mastapp/Contents/Info.plist"
 xattr -cr "$mastapp"

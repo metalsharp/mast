@@ -84,6 +84,19 @@ static void heaps(void) {
     FOR(HeapCreate); CASE("a heap that grows"); HANDLE own = HeapCreate(0, 0, 0); TRUE_("result", own);
     void *many[100]; int bad = 0; for (int i = 0; i < 100; i++) { many[i] = HeapAlloc(own, 0, 10000); if (!many[i]) bad++; else *(int *)many[i] = i; }
     for (int i = 0; i < 100; i++) if (*(int *)many[i] != i) bad++; IS("a hundred blocks", bad, 0);
+    FOR(HeapFree); CASE("a block of a private heap"); IS("result", HeapFree(own, 0, many[50]), 1);
+    {
+        /* PROCESS_HEAP_ENTRY: lpData, cbData, cbOverhead, iRegionIndex, wFlags, then 24 bytes. */
+        struct { void *data; u32 size; u8 overhead, region; u16 flags; u8 rest[24]; } e = { 0 };
+        int busy = 0, freed = 0, seen5 = 0, sized = 1;
+        FOR(HeapWalk); CASE("every block of a private heap");
+        while (HeapWalk(own, &e)) {
+            if (e.flags & 4) { busy++; if (e.size != 10000) sized = 0; if (e.data == many[5]) seen5 = 1; }
+            else if (!(e.flags & 3)) freed++;
+        }
+        IS("the last call's error", GetLastError(), 259);
+        IS("blocks in use", busy, 99); IS("their size", sized, 1); IS("a block it has", seen5, 1); TRUE_("the freed block", freed >= 1);
+    }
     FOR(HeapDestroy); CASE("a private heap"); LAST(HeapDestroy(own), 1, ANY);
     FOR(HeapCreate); CASE("a largest size"); own = HeapCreate(0, 0x1000, 0x10000); TRUE_("result", own); IS("more than it holds", HeapAlloc(own, 0, 0x20000), 0);
     FOR(HeapAlloc); CASE("HEAP_GENERATE_EXCEPTIONS without memory"); IS("exception", CATCH(HeapAlloc(own, 4, 0x20000)), 0xC0000017); HeapDestroy(own);

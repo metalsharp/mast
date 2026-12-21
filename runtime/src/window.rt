@@ -48,6 +48,9 @@ pub const UI_OPEN: u64 = 25;
 pub const UI_TRASH: u64 = 26;
 pub const UI_IDENTITY: u64 = 27;
 pub const UI_BUNDLES: u64 = 28;
+pub const UI_ALPHA: u64 = 29;
+pub const UI_DRAG_EFFECT: u64 = 30;
+pub const UI_DRAG_START: u64 = 31;
 // AppKit's events.
 const EV_MOUSE: u64 = 1;
 const EV_KEY: u64 = 2;
@@ -60,6 +63,9 @@ const EV_QUIT: u64 = 8;
 const EV_EXPOSE: u64 = 9;
 const EV_MINIMIZE: u64 = 10;
 const EV_DROP: u64 = 11;
+const EV_DRAG: u64 = 12;
+/// A drag over a window, from the host to the window's thread: wParam has its event, see `dispatch`.
+pub const DRAG_MESSAGE: u64 = 0x7FFF0002;
 
 // A window's record.
 pub const W_HANDLE: u64 = 0;
@@ -551,6 +557,7 @@ fn find_class<S: Sys>(s: &S, name: Wide) -> u64 {
     if c != 0 { return c; }
     // comctl32's classes are there once it is loaded.
     if crate::common::register_if_loaded(s) { return find_class_once(s, name); }
+    if name.count != 0xFFFFFFFF && crate::common::load_for(s, name) { return find_class_once(s, name); }
     0
 }
 fn find_class_once<S: Sys>(s: &S, name: Wide) -> u64 {
@@ -608,8 +615,10 @@ fn export_of<S: Sys>(s: &S, dll: &[u8], name: &[u8]) -> u64 {
 /// WNDCLASSEX(W/A): cbSize 0, style 4, lpfnWndProc 8, cbClsExtra 16, cbWndExtra 20, hInstance 24, hIcon 32,
 /// hCursor 40, hbrBackground 48, lpszMenuName 56, lpszClassName 64, hIconSm 72. WNDCLASS lacks cbSize and hIconSm.
 fn register<S: Sys>(s: &S, at: u64, ex: bool, narrow: bool) -> Answer {
-    let base = if ex { at } else { at - 4 };
-    let style = s.r32(base + 4)?;
+    // WNDCLASSEX has its size and then the style in its first 8 bytes, WNDCLASS the style and padding; the rest
+    // is at the same places in both.
+    let base = at;
+    let style = s.r32(if ex { at + 4 } else { at })?;
     let proc = s.r64(base + 8)?;
     let name_at = s.r64(base + 64)?;
     let name = class_name(s, name_at, narrow)?;
@@ -661,8 +670,9 @@ fn class_info<S: Sys>(s: &S, at: u64, to: u64, ex: bool, narrow: bool) -> Answer
     let name = class_name(s, at, narrow)?;
     let c = find_class(s, name);
     if c == 0 { return crate::k_base::fail(s, 1411); }
-    let base = if ex { to } else { to - 4 };
-    s.w32(base + 4, peek(c + C_STYLE))?;
+    // See register: only the style's place differs. WNDCLASS's padding after it is cleared.
+    let base = to;
+    if ex { s.w32(base + 4, peek(c + C_STYLE))?; } else { s.w64(base, peek(c + C_STYLE))?; }
     s.w64(base + 8, peek(c + C_PROC))?;
     s.w32(base + 16, peek(c + C_CLS_EXTRA))?;
     s.w32(base + 20, peek(c + C_WND_EXTRA))?;
@@ -871,6 +881,9 @@ pub fn wide_char<S: Sys>(s: &S, c: u64) -> u64 {
 /// SendMessage of the runtime's own, as Unicode: to the window's procedure on its thread.
 pub fn send<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) -> Answer { send_as(s, w, message, wp, lp, true) }
 pub fn send_as<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    // A window's record is the host's memory, above 4 GB like all of it; a handle is below. One given a handle by
+    // mistake goes to its window, or nowhere, and doesn't read the handle as memory.
+    let w = if w < 0x100000000 { record(s, w) } else { w };
     if w == 0 || peek(w + W_FLAGS) & F_DESTROYED != 0 { return Ok(0); }
     let t = peek(w + W_THREAD);
     if t != 0 && t != s.thread() { return send_across(s, w, message, wp, lp, unicode); }
@@ -2070,9 +2083,14 @@ pub fn SetWindowPlacement<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
     if w == 0 { return crate::k_base::fail(s, 1400); }
     let how = s.r32(at + 8)?;
     let r = read_rect(s, at + 28)?;
+    // A hidden window shown in its normal state is shown before it is placed, so that its WM_SIZE finds it and its
+    // children visible: Notepad++ lays out its toolbar there, and a hidden rebar measures 0 high. Minimized and
+    // maximized states are placed first, as their own sizes come after.
+    let early = how != 0 && how != 2 && how != 3 && how != 6 && how != 7 && how != 11 && peek(w + W_STYLE) & WS_VISIBLE == 0;
+    if early { let _ = show(s, w, how)?; }
     set_pos(s, w, 0, r.l, r.t, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE, false)?;
     save_normal(w);
-    let _ = show(s, w, how)?;
+    if !early { let _ = show(s, w, how)?; }
     Ok(1)
 }
 /// WINDOWINFO: cbSize 0, rcWindow 4, rcClient 20, dwStyle 36, dwExStyle 40, dwWindowStatus 44, cxWindowBorders 48,
@@ -2383,6 +2401,12 @@ pub fn dispatch<S: Sys>(s: &S, at: u64, unicode: bool) -> Answer {
     let (h, message, wp, lp, time) = (peek(p), peek32(p + 8), peek(p + 16), peek(p + 24), peek32(p + 32));
     if message == WM_TIMER && lp != 0 { return s.call(lp, &[h, message, wp, time]); }
     if message == 0x7FFF0001 { let w = record(s, h); if w != 0 { let _ = show(s, w, wp)?; } return Ok(0); }
+    if message == DRAG_MESSAGE {
+        let (slot, payload, x, y, how) = (peek(wp), peek(wp + 8), peek(wp + 16) as i64, peek(wp + 24) as i64, peek(wp + 32));
+        give_back(wp);
+        crate::dragdrop::event(s, slot, payload, x, y, how);
+        return Ok(0);
+    }
     let w = record(s, h);
     if w == 0 { return Ok(0); }
     let r = send_as(s, w, message, wp, lp, unicode)?;
@@ -2455,6 +2479,18 @@ fn on_event<S: Sys>(s: &S, kind: u64, id: u64, a: u64, b: u64, c: u64, d: u64) {
             let (sx, sy) = (signed32(b) as i64 + peek(w + W_X) as i64, signed32(c) as i64 + peek(w + W_Y) as i64 + t);
             crate::shellapi::dropped(s, a, sx, sy);
             crate::host::free(a);
+        }
+        EV_DRAG => {
+            // a: what the drag carries, which the host allocated, or 0; b, c: the surface's point; d: the phase and
+            // the rest, see dragdrop. Phase 4, the end of the program's own drag, has its effect in b.
+            // The program's drop targets are its own code, called on the window's thread: a message of Mast's.
+            let (sx, sy) = if d & 0xFF == 4 { (b as i64, 0) } else {
+                let t = title_of(s, w);
+                (signed32(b) as i64 + peek(w + W_X) as i64, signed32(c) as i64 + peek(w + W_Y) as i64 + t)
+            };
+            let e = keep(40);
+            poke(e, peek(w + W_SLOT)); poke(e + 8, a); poke(e + 16, sx as u64); poke(e + 24, sy as u64); poke(e + 32, d);
+            post_raw(s, w, DRAG_MESSAGE, e, 0);
         }
         EV_RESIZE => {
             poke(w + W_HOST_W, a); poke(w + W_HOST_H, b);
@@ -2792,4 +2828,16 @@ pub fn PrintWindow<S: Sys>(s: &S, h: u64, dc: u64, flags: u64) -> Answer {
     let r = crate::gdi::BitBlt(s, dc, 0, 0, (cw as u64) & 0xFFFFFFFF, (ch as u64) & 0xFFFFFFFF, from, 0, 0, 0xCC0020)?;
     let _ = crate::paint::ReleaseDC(s, h, from)?;
     Ok(r)
+}
+
+/// A layered window's opacity, LWA_ALPHA, as the Mac's window's alpha. LWA_COLORKEY, a colour that is drawn
+/// transparent, isn't made: the window is drawn as it is.
+pub fn SetLayeredWindowAttributes<S: Sys>(s: &S, h: u64, _key: u64, alpha: u64, flags: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { crate::rtl::set_last_error(s, 1400); return Ok(0); }
+    if flags & 2 != 0 {
+        let slot = peek(w + W_SLOT);
+        if slot != 0 { s.ui(UI_ALPHA, slot, alpha & 0xFF, 0, 0, 0, 0); }
+    }
+    Ok(1)
 }

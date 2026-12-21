@@ -60,3 +60,5 @@ BufferedPaintStopAllAnimations i32(ptr) implemented
 GetBufferedPaintBits i32(ptr,ptr,ptr) implemented
 GetBufferedPaintDC handle(ptr) implemented
 GetBufferedPaintTargetDC handle(ptr) implemented
+BeginBufferedAnimation handle(handle,handle,ptr,u32,ptr,ptr,ptr,ptr) partial
+EndBufferedAnimation i32(handle,bool) partial

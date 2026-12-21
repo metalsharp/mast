@@ -17,13 +17,21 @@ x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/comctl.c" -lcomctl32 -o "$
 printf 'int main(void) { return 5; }\n' > "$out/quiet.c"
 x86_64-w64-mingw32-gcc -O1 "$out/quiet.c" -o "$out/program/quiet.exe"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/shell.c" -lshell32 -lshlwapi -lole32 -luuid -lcomdlg32 -lcomctl32 -luxtheme -ldwmapi -limm32 -o "$out/program/shell.exe"
+x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/embedded.c" -o "$out/program/embedded.exe"
+x86_64-w64-mingw32-gcc -O1 "$here/classes.c" -lgdi32 -o "$out/program/classes.exe"
+clang -fno-objc-arc -Wall -F build -framework mast -framework AppKit -framework QuartzCore -Wl,-rpath,"$PWD/build" "$here/embed.m" -o "$out/embed"
+x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/m4.c" -lole32 -luuid -lshell32 -lshlwapi -lbcrypt -lwininet -lsensapi -lgdi32 -o "$out/program/m4.exe"
 # A pasteboard of its own, so the test doesn't touch the user's.
 code=0
 MAST_IDENTITY_LOG="$PWD/$out/identity.log" MAST_PASTEBOARD=mast.test.$$ MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run --env MAST_PASTEBOARD=mast.test.$$ "$out/program/gui.exe" || code=$?
 # The Dock shows the program's own name and icon.
 grep -q "^name=Mast GUI Test icon=32x32" "$out/identity.log" || { echo "FAIL: the program's name and icon: $(cat "$out/identity.log" 2>/dev/null)"; code=$((code + 1)); }
 # comctl32's controls, property sheets and task dialogs.
-MAST_PASTEBOARD=mast.test.$$ MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run --env MAST_PASTEBOARD=mast.test.$$ "$out/program/comctl.exe" || code=$((code + $?))
+MAST_IDENTITY_LOG="$PWD/$out/identity-bare.log" MAST_PASTEBOARD=mast.test.$$ MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run --env MAST_PASTEBOARD=mast.test.$$ "$out/program/comctl.exe" || code=$((code + $?))
+# comctl32's classes for a program that doesn't load it.
+MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run "$out/program/classes.exe" || code=$((code + $?))
+# A program without an icon, which `mast run` starts bare, shows Mast's.
+grep -q "^name=comctl icon=0x0 mast" "$out/identity-bare.log" || { echo "FAIL: Mast's icon for a program without one: $(cat "$out/identity-bare.log" 2>/dev/null)"; code=$((code + 1)); }
 # shell32, shlwapi, comdlg32 and the shell's COM dialogs, with panels answered in turn from files outside the
 # container, which become grants.
 o="$PWD/$out/outside"
@@ -45,6 +53,22 @@ check "$out/opened.log" "file .*/Documents/readme.txt"
 [ "$(cat "$o/saved.txt" 2>/dev/null)" = "saved here" ] || { echo "FAIL: the saved file isn't on the Mac"; shell_fail=1; }
 [ -f "$o/.mast.grants" ] || ls "$out/containers"/*/.mast.grants > /dev/null 2>&1 || true
 code=$((code + shell_fail))
+# OLE drag and drop, a drag of the program's own and one from another app, which MAST_DRAG_TEST makes without a
+# mouse; then hooks, monitors, message boxes (answered by MAST_ALERT_LOG), hashes and the rest of M4's imports.
+rm -f "$out/alerts.log" "$out/m4-opened.log"
+for how in own outside; do
+    MAST_DRAG_TEST=$how MAST_ALERT_LOG="$PWD/$out/alerts.log" MAST_OPEN_LOG="$PWD/$out/m4-opened.log" MAST_PASTEBOARD=mast.test.$$ \
+        MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run "$out/program/m4.exe" $how || code=$((code + 1))
+done
+# MAST_WINDOWS_EMBED: a program's main window in a view of a Mac program's own, see embed.m.
+mkdir -p "$out/embedded"
+MAST_CONTAINERS="$PWD/$out/containers" "$out/embed" "$PWD/$out/program/embedded.exe" "$PWD/$out/embedded" || code=$((code + 1))
+m4_fail=0
+check() { if ! grep -q -- "$2" "$1"; then echo "FAIL: $1 lacks $2"; m4_fail=1; fi; }
+check "$out/alerts.log" "^Indirect caption|Indirect text|104$"
+check "$out/alerts.log" "^Error|Narrow text|0$"
+[ "$(grep -c "^reveal .*/shown.txt$" "$out/m4-opened.log" 2>/dev/null)" = 2 ] || { echo "FAIL: the Finder didn't show the file twice: $(cat "$out/m4-opened.log" 2>/dev/null)"; m4_fail=1; }
+code=$((code + m4_fail))
 
 # Shortcuts become apps of the Mac as the process ends, in MAST_BUNDLES here, and go with the shortcut.
 apps="$PWD/$out/apps" log="$PWD/$out/app.log" run_env=(MAST_BUNDLES="$apps" MAST_PASTEBOARD=mast.test.$$ MAST_CONTAINERS="$PWD/$out/containers")
