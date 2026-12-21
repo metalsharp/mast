@@ -24,6 +24,32 @@ _mast_runtime_unlock:
     add x0, x0, Lruntime@PAGEOFF
     b _os_unfair_lock_unlock
 
+// mast_try_lock(word, value): sets the 64-bit word in memory that processes share from 0 to value, and gives 1, or
+// gives 0 if it wasn't 0. It acquires, so what the holder reads comes after.
+.globl _mast_try_lock
+_mast_try_lock:
+    mov x2, #0
+    casa x2, x1, [x0]
+    cmp x2, #0
+    cset x0, eq
+    ret
+
+// mast_unlock(word): sets the word to 0, after all that the holder wrote.
+.globl _mast_unlock
+_mast_unlock:
+    stlr xzr, [x0]
+    mov x0, #0
+    ret
+
+// mast_steal_lock(word, old, value): sets the word from old to value, for a holder whose process ended. 1 if it did.
+.globl _mast_steal_lock
+_mast_steal_lock:
+    mov x3, x1
+    casa x3, x2, [x0]
+    cmp x3, x1
+    cset x0, eq
+    ret
+
 // x86_host_clock_page(state, page): the interpreter, which runs without the lock, is about to read the page of
 // the clocks.
 .globl _x86_host_clock_page

@@ -1,0 +1,446 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The other processes of the container's session, which this one didn't start. Each process keeps a record of
+//! itself in a file of the session folder that it and every process that opens it maps: its numbers, its program,
+//! and once it ends, its exit code. OpenProcess on one maps its record; a wait for it looks at the record in a
+//! while, as no process can wake another's threads, and a host process that went without a record ended by a fault.
+//! CreateToolhelp32Snapshot lists the records.
+
+use crate::effects::*;
+use crate::object::{self, CODE, ENDED, NUMBER, PROCESS_OBJECT, SIGNAL, SNAPSHOT, TYPE};
+use crate::own::{Wide, give_back, keep, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+
+// A record.
+const R_MAGIC: u64 = 0;
+const R_HOST: u64 = 8;
+const R_NUMBER: u64 = 16;
+const R_PARENT: u64 = 24;
+const R_ENDED: u64 = 32;
+const R_CODE: u64 = 40;
+const R_BORN: u64 = 48;
+const R_PATH_COUNT: u64 = 56;
+const R_PATH: u64 = 64;
+const MOST_PATH: u64 = 1000;
+const RECORD_MAGIC: u64 = 0x4352505453414D; // "MASTPRC"
+const RECORD_SIZE: u64 = 4096;
+
+// The fields of a process object of a process of the session, past those of `child`.
+/// Where its record is mapped.
+pub const PEER_RECORD: u64 = 176;
+const PEER_FD: u64 = 184;
+const PEER_NAME: u64 = 192;
+/// 1 for one that OpenProcess opened; a process that this one started has a record too, and is a child.
+const PEER_OPENED: u64 = 200;
+
+// This process's own record, in the process's fields.
+fn own_record<S: Sys>(s: &S) -> u64 { s.p(OWN_RECORD) }
+
+fn record_name<S: Sys>(s: &S, host: u64) -> u64 {
+    let b = scratch(s, 16);
+    poke8(b, 114);
+    for k in 0..8u64 { let d = (host >> (28 - 4 * k)) & 15; poke8(b + 1 + k, if d < 10 { 48 + d } else { 87 + d }); }
+    poke8(b + 9, 0);
+    b
+}
+
+/// Puts this process's record in the session folder, with the path of its program.
+pub fn publish<S: Sys>(s: &S, path: Wide) {
+    let host = s.host_id();
+    // The process that started it made it, and it holds it from its start.
+    let given = crate::child::record_fd(s);
+    if given != 0 {
+        if let Ok(r) = s.map_shared(given, RECORD_SIZE) {
+            poke(r + R_HOST, host);
+            poke(r + R_NUMBER, s.id() & !3);
+            s.set_p(OWN_RECORD, r);
+            s.set_p(OWN_RECORD_FD, given + 1);
+            return;
+        }
+    }
+    let name = record_name(s, host);
+    let Ok((fd, _, size)) = s.share(name, RECORD_SIZE) else { return; };
+    if size < RECORD_SIZE && s.resize(fd, RECORD_SIZE).is_err() { s.unshare(name, fd); return; }
+    let Ok(r) = s.map_shared(fd, RECORD_SIZE) else { s.unshare(name, fd); return; };
+    // Its descriptor stays open, and its lock with it, until the process ends.
+    s.set_p(OWN_RECORD, r);
+    s.set_p(OWN_RECORD_FD, fd + 1);
+    fill(s, r, host, s.id() & !3, crate::child::parent(s), path);
+}
+fn fill<S: Sys>(s: &S, r: u64, host: u64, number: u64, parent: u64, path: Wide) {
+    poke(r + R_MAGIC, 0);
+    poke(r + R_HOST, host);
+    poke(r + R_NUMBER, number);
+    poke(r + R_PARENT, parent);
+    poke(r + R_ENDED, 0);
+    poke(r + R_CODE, 0);
+    poke(r + R_BORN, s.now());
+    let count = if path.count > MOST_PATH { MOST_PATH } else { path.count };
+    crate::own::copy(r + R_PATH, path.at, 2 * count);
+    poke(r + R_PATH_COUNT, count);
+    poke(r + R_MAGIC, RECORD_MAGIC);
+}
+
+/// CreateProcess is about to start a process: its record, under a name of its own until the process has a number.
+/// The descriptor, where it is mapped, and the name.
+pub fn prepare<S: Sys>(s: &S, image: Wide) -> Option<(u64, u64, u64)> {
+    let n = s.p(RECORDS_MADE);
+    s.set_p(RECORDS_MADE, n + 1);
+    let name = scratch(s, 24);
+    poke8(name, 110);
+    let value = (s.host_id() << 32) | (n & 0xFFFFFFFF);
+    for k in 0..16u64 { let d = (value >> (60 - 4 * k)) & 15; poke8(name + 1 + k, if d < 10 { 48 + d } else { 87 + d }); }
+    poke8(name + 17, 0);
+    let Ok((fd, _, size)) = s.share(name, RECORD_SIZE) else { return None; };
+    if size < RECORD_SIZE && s.resize(fd, RECORD_SIZE).is_err() { s.unshare(name, fd); return None; }
+    let Ok(r) = s.map_shared(fd, RECORD_SIZE) else { s.unshare(name, fd); return None; };
+    fill(s, r, 0, 0, s.id() & !3, image);
+    let kept = keep(24);
+    crate::own::copy(kept, name, 18);
+    Some((fd, r, kept))
+}
+pub fn unprepare<S: Sys>(s: &S, record: Option<(u64, u64, u64)>) {
+    let Some((fd, r, name)) = record else { return; };
+    s.unmap_shared(r, RECORD_SIZE);
+    s.unshare(name, fd);
+    give_back(name);
+}
+/// The process started: its record gets its name, and the object of the process holds it.
+pub fn created<S: Sys>(s: &S, p: u64, host: u64, number: u64, record: Option<(u64, u64, u64)>) {
+    let Some((fd, r, made)) = record else { return; };
+    poke(r + R_HOST, host);
+    poke(r + R_NUMBER, number);
+    let name = record_name(s, host);
+    if let Ok(folder) = s.session() { let _ = s.rename(folder, made, folder, name); }
+    give_back(made);
+    hold(p, r, fd, name);
+}
+fn hold(o: u64, r: u64, fd: u64, name: u64) {
+    let kept = keep(16);
+    crate::own::copy(kept, name, 10);
+    poke(o + PEER_RECORD, r);
+    poke(o + PEER_FD, fd);
+    poke(o + PEER_NAME, kept);
+}
+
+/// The process ends with this code: what the records of those that opened it say.
+pub fn ending<S: Sys>(s: &S, code: u64) {
+    let r = own_record(s);
+    if r == 0 { return; }
+    if peek(r + R_ENDED) == 0 { poke(r + R_CODE, code & 0xFFFFFFFF); }
+    poke(r + R_ENDED, 1);
+    // Gone with this process unless another holds it. One that its parent made shares its parent's lock, which
+    // tells nothing, and goes when the last process that has it ends or closes it.
+    if crate::child::record_fd(s) == 0 { s.unshare(record_name(s, s.host_id()), s.p(OWN_RECORD_FD) - 1); }
+    s.set_p(OWN_RECORD, 0);
+}
+
+/// OpenProcess on a process of the session that this one didn't start: a new object for it.
+pub fn open<S: Sys>(s: &S, number: u64) -> Option<u64> {
+    let number = number & 0xFFFFFFFF;
+    if number & 0xFFF != 0 || number == 0 { return None; }
+    let host = number >> 12;
+    let name = record_name(s, host);
+    let Ok((fd, size)) = s.open_shared(name) else { return None; };
+    if size < RECORD_SIZE { s.unshare(name, fd); return None; }
+    let Ok(r) = s.map_shared(fd, RECORD_SIZE) else { s.unshare(name, fd); return None; };
+    if peek(r + R_MAGIC) != RECORD_MAGIC || peek(r + R_NUMBER) != number {
+        s.unmap_shared(r, RECORD_SIZE);
+        s.unshare(name, fd);
+        return None;
+    }
+    let o = object::new(PROCESS_OBJECT);
+    hold(o, r, fd, name);
+    poke(o + PEER_OPENED, 1);
+    poke(o + crate::child::HOST_ID, host);
+    poke(o + NUMBER, number);
+    poke(o + object::BORN, peek(r + R_BORN));
+    poke(o + CODE, crate::nt::STILL_ACTIVE);
+    refresh(s, o);
+    Some(o)
+}
+
+pub fn peer(o: u64) -> bool { peek(o + TYPE) == PROCESS_OBJECT && peek(o + PEER_RECORD) != 0 && peek(o + PEER_OPENED) != 0 }
+
+/// What the record says of the process now: whether it ended, and its code.
+pub fn refresh<S: Sys>(s: &S, o: u64) {
+    if !peer(o) || peek(o + SIGNAL) != 0 { return; }
+    let r = peek(o + PEER_RECORD);
+    // Ended once the host's process is gone, as a wait on Windows ends when nothing of the process runs.
+    let gone = !s.alive(peek(o + crate::child::HOST_ID));
+    if !gone { return; }
+    // One that ended without saying so was ended by a fault of its own.
+    let code = if peek(r + R_ENDED) != 0 { peek(r + R_CODE) } else { ACCESS_VIOLATION };
+    poke(o + CODE, code & 0xFFFFFFFF);
+    poke(o + ENDED, s.now());
+    poke(o + SIGNAL, 1);
+}
+
+/// TerminateProcess on it: its record has the code first, as the host's kill gives none.
+pub fn terminate<S: Sys>(s: &S, o: u64, code: u64) {
+    refresh(s, o);
+    if peek(o + SIGNAL) != 0 { return; }
+    let r = peek(o + PEER_RECORD);
+    poke(r + R_CODE, code & 0xFFFFFFFF);
+    poke(r + R_ENDED, 1);
+    s.kill(peek(o + crate::child::HOST_ID));
+}
+
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    if peek(o + PEER_RECORD) == 0 { return; }
+    s.unmap_shared(peek(o + PEER_RECORD), RECORD_SIZE);
+    s.unshare(peek(o + PEER_NAME), peek(o + PEER_FD));
+    give_back(peek(o + PEER_NAME));
+    poke(o + PEER_RECORD, 0);
+}
+
+// Snapshots.
+
+/// What a snapshot keeps: entries of processes, threads and modules, each of these fields.
+const E_KIND: u64 = 0;
+const E_NUMBER: u64 = 8;
+const E_OWNER: u64 = 16;
+const E_PARENT: u64 = 24;
+const E_THREADS: u64 = 32;
+const E_BASE: u64 = 40;
+const E_SIZE: u64 = 48;
+/// A kept Wide: the program's path, or the module's.
+const E_PATH: u64 = 56;
+const E_PATH_COUNT: u64 = 64;
+const ENTRY_SIZE: u64 = 72;
+const KIND_PROCESS: u64 = 2;
+const KIND_THREAD: u64 = 4;
+const KIND_MODULE: u64 = 8;
+
+// The fields of a snapshot's object.
+const S_ENTRIES: u64 = 128;
+const S_COUNT: u64 = 136;
+/// Where Process32Next, Thread32Next and Module32Next are.
+const S_PROCESS_AT: u64 = 144;
+const S_THREAD_AT: u64 = 152;
+const S_MODULE_AT: u64 = 160;
+
+fn add(list: u64, n: u64, kind: u64, number: u64, owner: u64, parent: u64, threads: u64, base: u64, size: u64, path: Wide) {
+    let e = list + ENTRY_SIZE * n;
+    let kept = crate::own::keep_wide(path);
+    poke(e + E_KIND, kind);
+    poke(e + E_NUMBER, number);
+    poke(e + E_OWNER, owner);
+    poke(e + E_PARENT, parent);
+    poke(e + E_THREADS, threads);
+    poke(e + E_BASE, base);
+    poke(e + E_SIZE, size);
+    poke(e + E_PATH, kept.at);
+    poke(e + E_PATH_COUNT, kept.count);
+}
+
+/// CreateToolhelp32Snapshot: TH32CS_SNAPPROCESS 2, TH32CS_SNAPTHREAD 4, TH32CS_SNAPMODULE 8 and 32 bits' 16. Modules
+/// are only this process's, as no process reads another's memory.
+pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answer {
+    let me = s.id() & !3;
+    let wanted = process & 0xFFFFFFFF;
+    if flags & 0x18 != 0 && wanted != 0 && wanted != me { set_last_error(s, 5); return Ok(0xFFFFFFFFFFFFFFFF); }
+    // The session's records, by name.
+    let (names, size) = match s.session() { Ok(folder) => s.list(folder).unwrap_or((0, 0)), Err(_) => (0, 0) };
+    let mut most = 4 + s.p(THREAD_COUNT) + s.p(MODULE_COUNT);
+    let mut i = 0u64;
+    while i < size { if peek8(names + i + 1) == 114 { most += 2; } i += 1 + crate::host::strlen(names + i + 1) + 1; }
+    let list = keep(ENTRY_SIZE * most);
+    let mut n = 0u64;
+    if flags & 2 != 0 {
+        add(list, n, KIND_PROCESS, 0, 0, 0, 1, 0, 0, crate::own::ascii(s, b"[System Process]"));
+        add(list, n + 1, KIND_PROCESS, 4, 0, 0, 1, 0, 0, crate::own::ascii(s, b"System"));
+        n += 2;
+    }
+    let mut i = 0u64;
+    while i < size && n + 2 <= most {
+        let at = names + i + 1;
+        let length = crate::host::strlen(at);
+        if peek8(at) == 114 && length == 9 {
+            let host = hex_of(at + 1, 8);
+            let o = if host == s.host_id() { 0 } else { match open(s, host << 12) { Some(o) => o, None => 1 } };
+            if o != 1 {
+                let r = if o == 0 { own_record(s) } else { peek(o + PEER_RECORD) };
+                let alive = o == 0 || peek(o + SIGNAL) == 0;
+                if r != 0 && alive {
+                    let path = Wide { at: r + R_PATH, count: peek(r + R_PATH_COUNT) };
+                    let number = peek(r + R_NUMBER);
+                    let threads = if o == 0 { s.p(THREAD_COUNT) } else { 1 };
+                    if flags & 2 != 0 { add(list, n, KIND_PROCESS, number, 0, peek(r + R_PARENT), threads, 0, 0, path); n += 1; }
+                    // Another process's first thread, whose number follows from its own.
+                    if flags & 4 != 0 && o != 0 { add(list, n, KIND_THREAD, number + 4, number, 0, 0, 0, 0, Wide { at: 0, count: 0 }); n += 1; }
+                }
+                if o > 1 { object::release(s, o); }
+            }
+        }
+        i += 1 + length + 1;
+    }
+    if flags & 4 != 0 {
+        let mut t = s.p(THREADS);
+        while t != 0 && n < most {
+            add(list, n, KIND_THREAD, peek(t + THREAD_ID), me, 0, 0, 0, 0, Wide { at: 0, count: 0 });
+            n += 1;
+            t = peek(t + NEXT_THREAD);
+        }
+    }
+    if flags & 0x18 != 0 {
+        let mut k = 0u64;
+        while k < s.p(MODULE_COUNT) && n < most {
+            let m = crate::module::nth(s, k);
+            add(list, n, KIND_MODULE, k + 1, me, 0, 0, peek(m + crate::module::BASE), peek(m + crate::module::SIZE),
+                Wide { at: peek(m + crate::module::PATH), count: peek(m + crate::module::PATH + 8) });
+            n += 1;
+            k += 1;
+        }
+    }
+    let o = object::new(SNAPSHOT);
+    poke(o + S_ENTRIES, list);
+    poke(o + S_COUNT, n);
+    match object::open(s, o) { Ok(h) => Ok(h), Err(_) => { snapshot_closed(s, o); give_back(o); set_last_error(s, 8); Ok(0xFFFFFFFFFFFFFFFF) } }
+}
+fn hex_of(at: u64, digits: u64) -> u64 {
+    let mut v = 0u64;
+    let mut k = 0u64;
+    while k < digits { let c = peek8(at + k); v = (v << 4) | if c >= 97 { c - 87 } else { c - 48 }; k += 1; }
+    v
+}
+pub fn snapshot_closed<S: Sys>(_s: &S, o: u64) {
+    let list = peek(o + S_ENTRIES);
+    let mut i = 0u64;
+    while i < peek(o + S_COUNT) { let p = peek(list + ENTRY_SIZE * i + E_PATH); if p != 0 { give_back(p); } i += 1; }
+    give_back(list);
+}
+
+/// The next entry of this kind from `at`, which moves past it.
+fn next<S: Sys>(s: &S, h: u64, kind: u64, field: u64, first: bool) -> Result<Option<u64>, u64> {
+    let o = object::get(s, h, SNAPSHOT)?;
+    if first { poke(o + field, 0); }
+    let list = peek(o + S_ENTRIES);
+    let mut i = peek(o + field);
+    while i < peek(o + S_COUNT) && peek(list + ENTRY_SIZE * i + E_KIND) != kind { i += 1; }
+    if i >= peek(o + S_COUNT) { poke(o + field, i); return Ok(None); }
+    poke(o + field, i + 1);
+    Ok(Some(list + ENTRY_SIZE * i))
+}
+const ERROR_NO_MORE_FILES: u64 = 18;
+fn no_more<S: Sys>(s: &S) -> Answer { set_last_error(s, ERROR_NO_MORE_FILES); Ok(0) }
+/// The part of a path after its last \.
+fn base_name(path: Wide) -> Wide { path.from(path.after_last(92)) }
+/// Puts a text with its zero in `room` units or bytes at `to`, cut to fit.
+fn put_text<S: Sys>(s: &S, to: u64, text: Wide, room: u64, wide: bool) -> Result<(), Fault> {
+    if wide {
+        let n = if text.count < room { text.count } else { room - 1 };
+        s.give(to, text.at, 2 * n)?;
+        s.w16(to + 2 * n, 0)?;
+    } else {
+        let (at, size, _) = crate::text::narrow(s, crate::text::ANSI, text, 63);
+        let n = if size < room { size } else { room - 1 };
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)?;
+    }
+    Ok(())
+}
+
+// PROCESSENTRY32W is 568 bytes and PROCESSENTRY32 304: dwSize, cntUsage, th32ProcessID, th32DefaultHeapID at 16,
+// th32ModuleID, cntThreads, th32ParentProcessID, pcPriClassBase, dwFlags, and szExeFile at 44.
+fn process_entry<S: Sys>(s: &S, h: u64, to: u64, first: bool, wide: bool) -> Answer {
+    let size = s.r32(to)?;
+    if size < if wide { 568 } else { 304 } { set_last_error(s, 24); return Ok(0); }
+    let e = match next(s, h, KIND_PROCESS, S_PROCESS_AT, first) { Ok(Some(e)) => e, Ok(None) => return no_more(s), Err(e) => return crate::k_base::refuse(s, e) };
+    s.w32(to + 4, 0)?;
+    s.w32(to + 8, peek(e + E_NUMBER))?;
+    s.w64(to + 16, 0)?;
+    s.w32(to + 24, 0)?;
+    s.w32(to + 28, peek(e + E_THREADS))?;
+    s.w32(to + 32, peek(e + E_PARENT))?;
+    s.w32(to + 36, 8)?;
+    s.w32(to + 40, 0)?;
+    put_text(s, to + 44, base_name(Wide { at: peek(e + E_PATH), count: peek(e + E_PATH_COUNT) }), 260, wide)?;
+    Ok(1)
+}
+pub fn Process32FirstW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { process_entry(s, h, to, true, true) }
+pub fn Process32NextW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { process_entry(s, h, to, false, true) }
+pub fn Process32First<S: Sys>(s: &S, h: u64, to: u64) -> Answer { process_entry(s, h, to, true, false) }
+pub fn Process32Next<S: Sys>(s: &S, h: u64, to: u64) -> Answer { process_entry(s, h, to, false, false) }
+
+// THREADENTRY32 is 28 bytes: dwSize, cntUsage, th32ThreadID, th32OwnerProcessID, tpBasePri, tpDeltaPri, dwFlags.
+fn thread_entry<S: Sys>(s: &S, h: u64, to: u64, first: bool) -> Answer {
+    if s.r32(to)? < 28 { set_last_error(s, 24); return Ok(0); }
+    let e = match next(s, h, KIND_THREAD, S_THREAD_AT, first) { Ok(Some(e)) => e, Ok(None) => return no_more(s), Err(e) => return crate::k_base::refuse(s, e) };
+    s.w32(to + 4, 0)?;
+    s.w32(to + 8, peek(e + E_NUMBER))?;
+    s.w32(to + 12, peek(e + E_OWNER))?;
+    s.w32(to + 16, 8)?;
+    s.w32(to + 20, 0)?;
+    s.w32(to + 24, 0)?;
+    Ok(1)
+}
+pub fn Thread32First<S: Sys>(s: &S, h: u64, to: u64) -> Answer { thread_entry(s, h, to, true) }
+pub fn Thread32Next<S: Sys>(s: &S, h: u64, to: u64) -> Answer { thread_entry(s, h, to, false) }
+
+// MODULEENTRY32W is 1080 bytes and MODULEENTRY32 568: dwSize, th32ModuleID, th32ProcessID, GlblcntUsage,
+// ProccntUsage, modBaseAddr at 24, modBaseSize at 32, hModule at 40, szModule[256] at 48 and szExePath[260] after.
+fn module_entry<S: Sys>(s: &S, h: u64, to: u64, first: bool, wide: bool) -> Answer {
+    if s.r32(to)? < if wide { 1080 } else { 568 } { set_last_error(s, 24); return Ok(0); }
+    let e = match next(s, h, KIND_MODULE, S_MODULE_AT, first) { Ok(Some(e)) => e, Ok(None) => return no_more(s), Err(e) => return crate::k_base::refuse(s, e) };
+    s.w32(to + 4, 1)?;
+    s.w32(to + 8, peek(e + E_OWNER))?;
+    s.w32(to + 12, 0xFFFF)?;
+    s.w32(to + 16, 0xFFFF)?;
+    s.w64(to + 24, peek(e + E_BASE))?;
+    s.w32(to + 32, peek(e + E_SIZE))?;
+    s.w64(to + 40, peek(e + E_BASE))?;
+    let path = Wide { at: peek(e + E_PATH), count: peek(e + E_PATH_COUNT) };
+    put_text(s, to + 48, base_name(path), 256, wide)?;
+    put_text(s, to + 48 + if wide { 512 } else { 256 }, path, 260, wide)?;
+    Ok(1)
+}
+pub fn Module32FirstW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { module_entry(s, h, to, true, true) }
+pub fn Module32NextW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { module_entry(s, h, to, false, true) }
+pub fn Module32First<S: Sys>(s: &S, h: u64, to: u64) -> Answer { module_entry(s, h, to, true, false) }
+pub fn Module32Next<S: Sys>(s: &S, h: u64, to: u64) -> Answer { module_entry(s, h, to, false, false) }
+
+/// K32EnumProcesses: the numbers of the session's processes.
+pub fn K32EnumProcesses<S: Sys>(s: &S, to: u64, room: u64, got: u64) -> Answer {
+    let h = CreateToolhelp32Snapshot(s, 2, 0)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(0); }
+    let o = object::get(s, h, SNAPSHOT).unwrap_or(0);
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < peek(o + S_COUNT) && 4 * (n + 1) <= room {
+        let e = peek(o + S_ENTRIES) + ENTRY_SIZE * i;
+        if peek(e + E_KIND) == KIND_PROCESS { s.w32(to + 4 * n, peek(e + E_NUMBER))?; n += 1; }
+        i += 1;
+    }
+    let _ = object::close(s, h);
+    s.w32(got, 4 * n)?;
+    Ok(1)
+}
+/// QueryFullProcessImageNameW and A: a path of Windows, as flags 0 asks.
+fn image_of<S: Sys>(s: &S, h: u64) -> Option<Wide> {
+    let Ok(o) = object::get(s, h, PROCESS_OBJECT) else { return None; };
+    if peer(o) { let r = peek(o + PEER_RECORD); return Some(Wide { at: r + R_PATH, count: peek(r + R_PATH_COUNT) }); }
+    if !crate::child::other(o) {
+        // The ImagePathName of the process's parameters.
+        let p = s.p(PARAMETERS);
+        return Some(Wide { at: peek(p + 0x68), count: peek16(p + 0x60) / 2 });
+    }
+    // A child's record, which its object holds.
+    let r = peek(o + PEER_RECORD);
+    if r == 0 { return None; }
+    Some(Wide { at: r + R_PATH, count: peek(r + R_PATH_COUNT) })
+}
+fn full_image<S: Sys>(s: &S, h: u64, to: u64, size: u64, wide: bool) -> Answer {
+    let Some(path) = image_of(s, h) else { set_last_error(s, 6); return Ok(0); };
+    let room = s.r32(size)?;
+    let n = if wide { path.count } else { crate::text::narrow(s, crate::text::ANSI, path, 63).1 };
+    if room <= n { set_last_error(s, 122); return Ok(0); }
+    put_text(s, to, path, room, wide)?;
+    s.w32(size, n)?;
+    Ok(1)
+}
+pub fn QueryFullProcessImageNameW<S: Sys>(s: &S, h: u64, _flags: u64, to: u64, size: u64) -> Answer { full_image(s, h, to, size, true) }
+pub fn QueryFullProcessImageNameA<S: Sys>(s: &S, h: u64, _flags: u64, to: u64, size: u64) -> Answer { full_image(s, h, to, size, false) }

@@ -184,27 +184,55 @@ def instruction(r):
     return [0xF0] + rex(True, reg, 0) + [0x01] + at_data(reg, r.randrange(0, 0x78) & ~7)
 
 
+CODE = 0x800001000
+
+
+def addressing(r):
+    """An instruction whose bytes depend on where it is: RIP-relative memory and lea, a 64-bit address, or a call
+    to the next instruction, which pushes its address. A function of its place, of a length that doesn't change."""
+    reg = r.choice(FREE)
+    target = DATA + (r.randrange(0, 0xE00) & ~7)
+    kind = r.randrange(5)
+
+    def at(pos, sites=None):
+        if kind == 3 and sites is not None:
+            sites.append(pos + len(rex(True, 0, reg)) + 1)
+        if kind == 4:
+            return [0xE8, 0, 0, 0, 0]
+        if kind == 3:
+            return rex(True, 0, reg) + [0xB8 + (reg & 7)] + list(target.to_bytes(8, "little"))
+        opcode = [0x8B, 0x89, 0x8D][kind]
+        head = rex(True, reg, 0) + [opcode, (reg & 7) << 3 | 5]
+        disp = target - (CODE + pos + len(head) + 4)
+        return head + list((disp & 0xFFFFFFFF).to_bytes(4, "little"))
+    return at
+
+
 def run(r):
-    parts = [instruction(r) for _ in range(r.randrange(4, 40))]
+    parts = [addressing(r) if r.random() < 0.1 else instruction(r) for _ in range(r.randrange(4, 40))]
+    size = lambda part: len(part(0)) if callable(part) else len(part)
     code = []
+    sites = []
     for i, part in enumerate(parts):
-        code += part
+        code += part(len(code), sites) if callable(part) else part
         # Now and then a jump over the next part.
-        if i + 1 < len(parts) and r.random() < 0.15 and len(parts[i + 1]) < 120:
-            code += [0x70 + r.randrange(16), len(parts[i + 1])]
-    return code + [0xCC]
+        if i + 1 < len(parts) and r.random() < 0.15 and size(parts[i + 1]) < 120:
+            code += [0x70 + r.randrange(16), size(parts[i + 1])]
+    return code + [0xCC], sites
 
 
 def main():
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
     for _ in range(count):
-        code = run(r)
+        code, sites = run(r)
         regs = [r.choice([r.getrandbits(64), r.getrandbits(8), r.getrandbits(32), 0, 1, (1 << 63), (1 << 64) - 1]) for _ in range(16)]
         regs[3] = DATA
         regs[4] = DATA + 0xF00
         flags = 0x202 | (r.getrandbits(12) & 0x8D5)
-        print("".join("%02x" % b for b in code), " ".join("%x" % v for v in regs), "%x" % flags)
+        # The places of addresses of 64 bits, which a loader would move with the image.
+        moves = " r" + ",".join("%x" % s for s in sites) if sites else ""
+        print("".join("%02x" % b for b in code), " ".join("%x" % v for v in regs), "%x" % flags + moves)
 
 
 main()

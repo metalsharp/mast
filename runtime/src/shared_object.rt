@@ -1,0 +1,185 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Named events, mutexes and semaphores that the processes of a container share. Each keeps its state on a page of
+//! a file in the session folder, which every process that has it maps, as Windows keeps one object for all of them.
+//! A process changes it only while it holds the file's lock: it reads the page into the object's own fields, does
+//! what it would do to an object of its own, and writes them back. Its own threads that wait are woken at once; a
+//! thread of another process looks again within a few milliseconds, as it can't be woken from here. A mutex whose
+//! owner's process ended is abandoned, as Windows says.
+
+use crate::effects::*;
+use crate::object::{self, EVENT, LIMIT, MUTANT, ORPHANED, OWNER, SEMAPHORE, SIGNAL, TYPE};
+use crate::own::{Wide, give_back, keep, scratch};
+use crate::state::*;
+use crate::status::*;
+
+// The fields of an object that other processes share, past those of an event, a mutant or a semaphore.
+/// Where its page is mapped, or 0 for one of this process alone.
+const O_PAGE: u64 = 128;
+const O_FD: u64 = 136;
+/// The name of its file in the session folder, a kept C string.
+const O_HOST_NAME: u64 = 144;
+/// Whether this process holds the page's lock now.
+const O_HELD: u64 = 152;
+
+// The page.
+/// The lock: the host's process id of its holder, or 0.
+const P_LOCK: u64 = 56;
+const P_MAGIC: u64 = 0;
+const P_KIND: u64 = 8;
+const P_SIGNAL: u64 = 16;
+const P_LIMIT: u64 = 24;
+const P_OWNER: u64 = 32;
+/// The host's process id of the mutex's owner.
+const P_OWNER_PROCESS: u64 = 40;
+const P_ORPHANED: u64 = 48;
+const OBJECT_MAGIC: u64 = 0x4A424F5453414D; // "MASTOBJ"
+const SHARED_SIZE: u64 = 4096;
+
+/// How long a thread that waits for an object of another process sleeps before it looks again, at most.
+pub const POLL: u64 = 20000;
+
+pub fn shared(o: u64) -> bool { kind_shares(peek(o + TYPE)) && peek(o + O_PAGE) != 0 }
+fn kind_shares(kind: u64) -> bool { kind == EVENT || kind == MUTANT || kind == SEMAPHORE }
+
+/// The name of an object's file in the session folder: a hash of its name, in which case matters as it does on
+/// Windows.
+fn host_name<S: Sys>(s: &S, name: Wide) -> u64 {
+    let mut h = 0xCBF29CE484222325u64;
+    let mut i = 0u64;
+    while i < name.count {
+        let c = name.get(i);
+        h = (h ^ (c & 0xFF)).wrapping_mul(0x100000001B3);
+        h = (h ^ (c >> 8)).wrapping_mul(0x100000001B3);
+        i += 1;
+    }
+    let b = scratch(s, 24);
+    poke8(b, 107);
+    for k in 0..16u64 { let d = (h >> (60 - 4 * k)) & 15; poke8(b + 1 + k, if d < 10 { 48 + d } else { 87 + d }); }
+    poke8(b + 17, 0);
+    b
+}
+fn attach<S: Sys>(s: &S, o: u64, fd: u64, host: u64) -> bool {
+    let Ok(page) = s.map_shared(fd, SHARED_SIZE) else { return false; };
+    let kept = keep(24);
+    crate::own::copy(kept, host, 18);
+    poke(o + O_PAGE, page);
+    poke(o + O_FD, fd);
+    poke(o + O_HOST_NAME, kept);
+    true
+}
+
+/// A new named object of this process: shares it with the session. Tells whether another process had it, whose
+/// state it takes; Err for one of another kind by that name.
+pub fn adopt<S: Sys>(s: &S, o: u64, name: Wide) -> Result<bool, u64> {
+    let kind = peek(o + TYPE);
+    if !kind_shares(kind) || name.count == 0 { return Ok(false); }
+    let host = host_name(s, name);
+    let Ok((fd, _, size)) = s.share(host, SHARED_SIZE) else { return Ok(false); };
+    if size < SHARED_SIZE { let _ = s.resize(fd, SHARED_SIZE); }
+    if !attach(s, o, fd, host) { s.unshare(host, fd); return Ok(false); }
+    let page = peek(o + O_PAGE);
+    s.lock_word(page + P_LOCK, true);
+    let existed = peek(page + P_MAGIC) == OBJECT_MAGIC;
+    if existed && peek(page + P_KIND) != kind {
+        s.unlock_word(page + P_LOCK);
+        detach(s, o);
+        return Err(OBJECT_TYPE_MISMATCH);
+    }
+    if existed {
+        poke(o + O_HELD, 1);
+        load(s, o);
+    } else {
+        poke(page + P_KIND, kind);
+        store(s, o);
+        poke(page + P_MAGIC, OBJECT_MAGIC);
+    }
+    poke(o + O_HELD, 0);
+    s.unlock_word(page + P_LOCK);
+    Ok(existed)
+}
+
+/// Opens an object of this kind that another process of the session has, by its name.
+pub fn open<S: Sys>(s: &S, kind: u64, name: Wide) -> Result<u64, u64> {
+    if !kind_shares(kind) { return Err(OBJECT_NAME_NOT_FOUND); }
+    let host = host_name(s, name);
+    let Ok((fd, _)) = s.open_shared(host) else { return Err(OBJECT_NAME_NOT_FOUND); };
+    let o = object::new(kind);
+    object::set_name(o, name);
+    if !attach(s, o, fd, host) { s.unshare(host, fd); give_back(o); return Err(OBJECT_NAME_NOT_FOUND); }
+    let page = peek(o + O_PAGE);
+    s.lock_word(page + P_LOCK, true);
+    let fits = peek(page + P_MAGIC) == OBJECT_MAGIC && peek(page + P_KIND) == kind;
+    if fits { poke(o + O_HELD, 1); load(s, o); poke(o + O_HELD, 0); }
+    s.unlock_word(page + P_LOCK);
+    if !fits {
+        detach(s, o);
+        give_back(o);
+        return Err(if peek(page + P_MAGIC) == OBJECT_MAGIC { OBJECT_TYPE_MISMATCH } else { OBJECT_NAME_NOT_FOUND });
+    }
+    crate::nt::open_handle(s, o)
+}
+
+/// Takes the page's lock and its state, before the object is looked at or changed. Nothing for an object of this
+/// process alone. With `wait` false it only tries, and tells whether it could.
+pub fn begin<S: Sys>(s: &S, o: u64, wait: bool) -> bool {
+    if !shared(o) || peek(o + O_HELD) != 0 { return true; }
+    if !s.lock_word(peek(o + O_PAGE) + P_LOCK, wait) { return false; }
+    poke(o + O_HELD, 1);
+    load(s, o);
+    true
+}
+/// Puts its state back and lets go of the lock.
+pub fn end<S: Sys>(s: &S, o: u64) {
+    if !shared(o) || peek(o + O_HELD) == 0 { return; }
+    store(s, o);
+    poke(o + O_HELD, 0);
+    s.unlock_word(peek(o + O_PAGE) + P_LOCK);
+}
+
+fn load<S: Sys>(s: &S, o: u64) {
+    let page = peek(o + O_PAGE);
+    poke(o + SIGNAL, peek(page + P_SIGNAL));
+    poke(o + LIMIT, peek(page + P_LIMIT));
+    poke(o + OWNER, peek(page + P_OWNER));
+    poke(o + ORPHANED, peek(page + P_ORPHANED));
+    // A mutex whose owner's process ended is the next waiter's, which is told it was abandoned.
+    if peek(o + TYPE) == MUTANT && peek(o + SIGNAL) != 0 {
+        let process = peek(page + P_OWNER_PROCESS);
+        if process != 0 && process != s.host_id() && !s.alive(process) {
+            poke(o + SIGNAL, 0);
+            poke(o + OWNER, 0);
+            poke(o + ORPHANED, 1);
+        }
+    }
+}
+fn store<S: Sys>(s: &S, o: u64) {
+    let page = peek(o + O_PAGE);
+    poke(page + P_SIGNAL, peek(o + SIGNAL));
+    poke(page + P_LIMIT, peek(o + LIMIT));
+    let owner = peek(o + OWNER);
+    // Thread ids of this process have its number above their low 12 bits.
+    if owner == 0 { poke(page + P_OWNER_PROCESS, 0); }
+    else if owner & !0xFFF == crate::child::number_of(s.host_id()) { poke(page + P_OWNER_PROCESS, s.host_id()); }
+    poke(page + P_OWNER, owner);
+    poke(page + P_ORPHANED, peek(o + ORPHANED));
+}
+
+/// When its last reference goes.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    if shared(o) { detach(s, o); }
+}
+fn detach<S: Sys>(s: &S, o: u64) {
+    s.unmap_shared(peek(o + O_PAGE), SHARED_SIZE);
+    s.unshare(peek(o + O_HOST_NAME), peek(o + O_FD));
+    give_back(peek(o + O_HOST_NAME));
+    poke(o + O_PAGE, 0);
+}
+
+/// Whether a wait for these objects has one that another process may change, so that it looks again in a while.
+pub fn any_shared(list: u64, count: u64) -> bool {
+    let mut i = 0u64;
+    while i < count { let o = peek(list + 8 * i); if shared(o) || crate::peers::peer(o) { return true; } i += 1; }
+    false
+}

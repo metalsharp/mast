@@ -5,7 +5,7 @@
 
 use crate::effects::*;
 use crate::host;
-use crate::own::{Buffer, fill, keep, scratch};
+use crate::own::{Buffer, fill, give_back, keep, scratch};
 use crate::state::*;
 use crate::vm;
 
@@ -42,6 +42,7 @@ impl Vm for Mac {
     fn commit(&self, at: u64, size: u64) -> bool { host::mprotect(at, size, READ_WRITE) & 0xFFFFFFFF == 0 }
     fn decommit(&self, at: u64, size: u64) { reserve(at, size); }
     fn forget_code(&self, at: u64, size: u64) { host::x86_forget(self.thread, at, size); }
+    fn loaded_images(&self, from: u64) { crate::translations::loaded_later(self, from); }
     fn map_file(&self, at: u64, size: u64, file: u64, offset: u64, shared: bool) -> bool {
         // MAP_SHARED.
         host::mmap(at, size, READ_WRITE, if shared { 1 } else { PRIVATE } | FIXED, file, offset) == at
@@ -457,8 +458,264 @@ impl Children for Mac {
         if apart { host::mast_runtime_lock(); }
         r & 0xFFFFFFFF != 0 && r & 0xFFFFFFFF != 0xFFFFFFFF
     }
+    fn session(&self) -> Done {
+        if self.p(SESSION) == 0 {
+            // The container is its C:, whose folder's path the hash is of.
+            let container = self.path_of(self.p(ROOT_OVERLAY))?;
+            let mut h = 0xCBF29CE484222325u64;
+            let mut i = 0u64;
+            while peek8(container + i) != 0 { h = (h ^ peek8(container + i)).wrapping_mul(0x100000001B3); i += 1; }
+            let mut b = Buffer::new(self);
+            let n = scratch(self, 16);
+            zero_ended(b"TMPDIR", n);
+            let place = host::getenv(n);
+            let size = if place == 0 { 0 } else { host::strlen(place) };
+            // Room for the folder and a name of 22 in a sockaddr_un's 104 bytes.
+            if place != 0 && size < 56 { b.bytes(place, size); if peek8(place + size - 1) != 47 { b.byte(47); } } else { b.text(b"/tmp/"); }
+            b.text(b"mast-");
+            for k in 0..16u64 { let d = (h >> (60 - 4 * k)) & 15; b.byte(if d < 10 { 48 + d } else { 87 + d }); }
+            let path = b.ended();
+            host::mkdir(path, 0x1C0);
+            // O_RDONLY, O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC: a folder of this user's that no one else can use.
+            let fd = done32(host::open(path, 0x1100100, 0))?;
+            let st = scratch(self, 160);
+            if host::fstat(fd, st) & 0xFFFFFFFF != 0 || peek32(st + 16) != host::getuid() & 0xFFFFFFFF || peek16(st + 4) & 0x3F != 0 {
+                host::close(fd);
+                return Err(13);
+            }
+            let kept = keep(b.size + 1);
+            host::memmove(kept, path, b.size + 1);
+            self.set_p(SESSION_PATH, kept);
+            self.set_p(SESSION, fd + 1);
+        }
+        Ok(self.p(SESSION) - 1)
+    }
+    fn serve(&self, name: u64, message: bool) -> Result<(u64, u64), u64> {
+        let folder = self.session()?;
+        let lock_name = with_suffix(self, name, b".lock");
+        // O_RDWR, O_CREAT and O_CLOEXEC.
+        let lock = done32(host::openat(folder, lock_name, 0x1000202, 0x180))?;
+        // LOCK_EX and LOCK_NB: whoever holds it serves the pipe, and a socket without it is left from a process
+        // that ended.
+        if host::flock(lock, 6) & 0xFFFFFFFF != 0 { host::close(lock); return Err(48); }
+        host::unlinkat(folder, name, 0);
+        let fd = match socket_of(self) { Ok(fd) => fd, Err(e) => { host::close(lock); return Err(e); } };
+        let address = address_of(self, name);
+        let r = done32(host::bind(fd, address, 106)).and_then(|_| done32(host::listen(fd, 128)));
+        if let Err(e) = r { host::close(fd); host::close(lock); return Err(e); }
+        // Its mode tells the kind of pipe to those that connect: group bits for messages.
+        host::fchmodat(folder, name, if message { 0x1F8 } else { 0x1C0 }, 0);
+        Ok((fd, lock))
+    }
+    fn unserve(&self, name: u64, socket: u64, lock: u64) {
+        if let Ok(folder) = self.session() {
+            host::unlinkat(folder, name, 0);
+            host::unlinkat(folder, with_suffix(self, name, b".lock"), 0);
+        }
+        host::close(socket);
+        host::close(lock);
+    }
+    fn reach(&self, name: u64) -> Result<(u64, bool), u64> {
+        let folder = self.session()?;
+        let st = scratch(self, 160);
+        done32(host::fstatat(folder, name, st, 0))?;
+        let message = peek16(st + 4) & 0x38 != 0;
+        let fd = socket_of(self)?;
+        let address = address_of(self, name);
+        let _ = folder;
+        loop {
+            let r = done32(host::connect(fd, address, 106));
+            match r {
+                Ok(_) => break,
+                Err(4) => continue,
+                Err(e) => { host::close(fd); return Err(e); }
+            }
+        }
+        Ok((fd, message))
+    }
+    fn served(&self, name: u64) -> bool {
+        let Ok(folder) = self.session() else { return false; };
+        let lock = host::openat(folder, with_suffix(self, name, b".lock"), 0x1000002, 0);
+        if lock & 0xFFFFFFFF >= 0x80000000 { return false; }
+        // Served while another holds the lock.
+        let free = host::flock(lock, 6) & 0xFFFFFFFF == 0;
+        host::close(lock);
+        !free
+    }
+    fn take(&self, socket: u64) -> Done {
+        let apart = self.t(LOCKS) != 0;
+        if apart { host::mast_runtime_unlock(); }
+        let r = loop {
+            let r = done32(host::accept(socket, 0, 0));
+            if r != Err(4) { break r; }
+        };
+        if apart { host::mast_runtime_lock(); }
+        let fd = r?;
+        prepare_socket(fd);
+        Ok(fd)
+    }
+    fn peer(&self, file: u64) -> u64 {
+        let b = scratch(self, 8);
+        poke(b, 0);
+        poke32(b + 4, 4);
+        // SOL_LOCAL and LOCAL_PEERPID.
+        if host::getsockopt(file, 0, 2, b, b + 4) & 0xFFFFFFFF != 0 { return 0; }
+        peek32(b)
+    }
+    fn shut(&self, file: u64) { host::shutdown(file, 2); }
+    fn share(&self, name: u64, size: u64) -> Result<(u64, bool, u64), u64> {
+        let folder = self.session()?;
+        let guard = guard_of(self, folder)?;
+        let r = shared_file(self, folder, name, size);
+        host::close(guard);
+        r
+    }
+    fn open_shared(&self, name: u64) -> Result<(u64, u64), u64> {
+        let folder = self.session()?;
+        let guard = guard_of(self, folder)?;
+        // O_RDWR and O_CLOEXEC.
+        let r = done32(host::openat(folder, name, 0x1000002, 0));
+        let answer = match r {
+            Err(e) => Err(e),
+            // Alone with it: only processes that ended had it.
+            Ok(fd) => if host::flock(fd, 6) & 0xFFFFFFFF == 0 { host::unlinkat(folder, name, 0); host::close(fd); Err(2) }
+                else { host::flock(fd, 1); Ok((fd, size_of(self, fd))) },
+        };
+        host::close(guard);
+        answer
+    }
+    fn unshare(&self, name: u64, file: u64) {
+        if let Ok(folder) = self.session() {
+            if let Ok(guard) = guard_of(self, folder) {
+                if host::flock(file, 6) & 0xFFFFFFFF == 0 { host::unlinkat(folder, name, 0); }
+                host::close(file);
+                host::close(guard);
+                return;
+            }
+        }
+        host::close(file);
+    }
+    fn anonymous(&self, size: u64) -> Done {
+        let folder = self.session()?;
+        let name = scratch(self, 40);
+        let random = scratch(self, 8);
+        loop {
+            host::arc4random_buf(random, 8);
+            let v = peek(random);
+            poke8(name, 97);
+            for k in 0..16u64 { let d = (v >> (60 - 4 * k)) & 15; poke8(name + 1 + k, if d < 10 { 48 + d } else { 87 + d }); }
+            poke8(name + 17, 0);
+            // O_RDWR, O_CREAT, O_EXCL and O_CLOEXEC.
+            match done32(host::openat(folder, name, 0x1000A02, 0x180)) {
+                Ok(fd) => {
+                    host::unlinkat(folder, name, 0);
+                    if host::ftruncate(fd, size) & 0xFFFFFFFF != 0 { let e = number(); host::close(fd); return Err(e); }
+                    return Ok(fd);
+                }
+                Err(17) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn map_shared(&self, file: u64, size: u64) -> Done {
+        // PROT_READ and PROT_WRITE, MAP_SHARED.
+        done(host::mmap(0, size, 3, 1, file, 0))
+    }
+    fn unmap_shared(&self, at: u64, size: u64) { host::munmap(at, size); }
+    fn lock_word(&self, word: u64, wait: bool) -> bool {
+        let me = host::getpid() & 0xFFFFFFFF;
+        let mut tries = 0u64;
+        loop {
+            if host::mast_try_lock(word, me) != 0 { return true; }
+            if !wait { return false; }
+            tries += 1;
+            // Others hold it for a moment; one whose process ended never lets go.
+            if tries % 64 == 0 {
+                let holder = peek(word);
+                if holder != 0 && host::kill(holder, 0) & 0xFFFFFFFF != 0 && number() == 3 && host::mast_steal_lock(word, holder, me) != 0 { return true; }
+            }
+            host::sched_yield();
+        }
+    }
+    fn unlock_word(&self, word: u64) { host::mast_unlock(word); }
+    fn alive(&self, id: u64) -> bool { host::kill(id, 0) & 0xFFFFFFFF == 0 || number() == 1 }
+    fn host_id(&self) -> u64 { host::getpid() & 0xFFFFFFFF }
 }
 impl Sys for Mac {}
+
+/// The lock that each process of the session holds while it decides whether shared memory is new or whether it
+/// is the last to have it.
+fn guard_of(s: &Mac, folder: u64) -> Done {
+    let name = scratch(s, 16);
+    zero_ended(b"sections.lock", name);
+    let fd = done32(host::openat(folder, name, 0x1000202, 0x180))?;
+    // LOCK_EX.
+    while host::flock(fd, 2) & 0xFFFFFFFF != 0 { if number() != 4 { host::close(fd); return Err(number()); } }
+    Ok(fd)
+}
+fn shared_file(s: &Mac, folder: u64, name: u64, size: u64) -> Result<(u64, bool, u64), u64> {
+    // O_RDWR, O_CREAT and O_CLOEXEC.
+    let fd = done32(host::openat(folder, name, 0x1000202, 0x180))?;
+    // LOCK_EX and LOCK_NB: alone with it, it is new or left from processes that ended.
+    if host::flock(fd, 6) & 0xFFFFFFFF != 0 {
+        host::flock(fd, 1);
+        return Ok((fd, true, size_of(s, fd)));
+    }
+    if host::ftruncate(fd, 0) & 0xFFFFFFFF != 0 || host::ftruncate(fd, size) & 0xFFFFFFFF != 0 {
+        let e = number();
+        host::close(fd);
+        return Err(e);
+    }
+    // LOCK_SH: the guard keeps others from deciding while it changes.
+    host::flock(fd, 1);
+    Ok((fd, false, size))
+}
+fn size_of(s: &Mac, fd: u64) -> u64 {
+    let st = scratch(s, 160);
+    if host::fstat(fd, st) & 0xFFFFFFFF != 0 { return 0; }
+    peek(st + 96)
+}
+/// A socket of the host's for a named pipe.
+fn socket_of(s: &Mac) -> Done {
+    let _ = s;
+    // AF_UNIX and SOCK_STREAM.
+    let fd = done32(host::socket(1, 1, 0))?;
+    prepare_socket(fd);
+    Ok(fd)
+}
+/// Not to be passed on, no SIGPIPE, and room for 64 KB each way, as Windows gives a pipe.
+fn prepare_socket(fd: u64) {
+    host::fcntl(fd, 2, 1);
+    let v = keep(8);
+    poke32(v, 1);
+    host::setsockopt(fd, 0xFFFF, 0x1022, v, 4);
+    poke32(v, 0x10000);
+    // SO_SNDBUF and SO_RCVBUF.
+    host::setsockopt(fd, 0xFFFF, 0x1001, v, 4);
+    host::setsockopt(fd, 0xFFFF, 0x1002, v, 4);
+    give_back(v);
+}
+/// A sockaddr_un for a name of the session folder.
+fn address_of(s: &Mac, name: u64) -> u64 {
+    let a = scratch(s, 106);
+    host::memset(a, 0, 106);
+    poke8(a, 106);
+    poke8(a + 1, 1);
+    let folder = s.p(SESSION_PATH);
+    let n = host::strlen(folder);
+    host::memmove(a + 2, folder, n);
+    poke8(a + 2 + n, 47);
+    host::memmove(a + 3 + n, name, least(host::strlen(name), 100 - n));
+    a
+}
+fn with_suffix(s: &Mac, name: u64, suffix: &[u8]) -> u64 {
+    let n = host::strlen(name);
+    let b = scratch(s, n + suffix.len() as u64 + 1);
+    host::memmove(b, name, n);
+    for i in 0..suffix.len() { poke8(b + n + i as u64, suffix[i] as u64); }
+    poke8(b + n + suffix.len() as u64, 0);
+    b
+}
 
 impl Mac {
     fn write_all(&self, file: u64, from: u64, size: u64, offset: Option<u64>) -> Done {

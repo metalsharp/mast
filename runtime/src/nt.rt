@@ -69,26 +69,44 @@ pub fn NtOpenFile<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, io: u64
     NtCreateFile(s, out, access, attributes, io, 0, 0, share, file::OPEN, options, 0, 0)
 }
 
-fn done_event<S: Sys>(s: &S, event: u64) { if event != 0 { match object::get(s, event, EVENT) { Ok(o) => poke(o + object::SIGNAL, 1), Err(_) => {} } } }
+fn done_event<S: Sys>(s: &S, event: u64) { if event != 0 { let _ = set_event(s, event, 1, 0); } }
 fn offset_of<S: Sys>(s: &S, at: u64) -> Result<Option<u64>, Fault> { if at == 0 { Ok(None) } else { Ok(Some(s.r64(at)?)) } }
 
-pub fn NtReadFile<S: Sys>(s: &S, handle: u64, event: u64, _apc: u64, _context: u64, io: u64, to: u64, size: u64, offset: u64, _key: u64) -> Answer {
+/// What ends an NtReadFile or NtWriteFile: the IO_STATUS_BLOCK, the event, the packet for the file's completion port
+/// with `context` as its OVERLAPPED, and the APC `routine(context, io, 0)`. A failure at once does none but the
+/// first, as on Windows.
+fn io_done<S: Sys>(s: &S, o: u64, event: u64, routine: u64, context: u64, io: u64, status: u64, n: u64) -> Answer {
+    let r = io_status(s, io, status, n)?;
+    if status == SUCCESS || status == END_OF_FILE || status == BUFFER_OVERFLOW {
+        let set = crate::port::finished(s, o, context, status, n, 0);
+        if set { done_event(s, event); }
+        if routine != 0 { crate::sync::queue_apc(s, s.thread(), routine, context, io, 0); }
+    }
+    Ok(r)
+}
+pub fn NtReadFile<S: Sys>(s: &S, handle: u64, event: u64, routine: u64, context: u64, io: u64, to: u64, size: u64, offset: u64, _key: u64) -> Answer {
     let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
     let place = s.span(to, size, WRITE)?;
     let at = offset_of(s, offset)?;
     s.span(io, 16, WRITE)?;
-    let r = file::read(s, o, place, size, at);
-    done_event(s, event);
-    match r { Ok(n) => io_status(s, io, SUCCESS, n), Err(e) => io_status(s, io, e, 0) }
+    // A message longer than the buffer gives what fits, and says there is more.
+    let r = if peek(o + file::DEVICE) == crate::path::PIPE_DEVICE { crate::named_pipe::receive(s, o, place, size) } else {
+        match file::read(s, o, place, size, at) { Ok(n) => Ok((n, false)), Err(e) => Err(e) }
+    };
+    match r {
+        Ok((n, more)) => io_done(s, o, event, routine, context, io, if more { BUFFER_OVERFLOW } else { SUCCESS }, n),
+        Err(e) => io_done(s, o, event, routine, context, io, e, 0),
+    }
 }
-pub fn NtWriteFile<S: Sys>(s: &S, handle: u64, event: u64, _apc: u64, _context: u64, io: u64, from: u64, size: u64, offset: u64, _key: u64) -> Answer {
+pub fn NtWriteFile<S: Sys>(s: &S, handle: u64, event: u64, routine: u64, context: u64, io: u64, from: u64, size: u64, offset: u64, _key: u64) -> Answer {
     let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
     let place = s.span(from, size, READ)?;
     let at = offset_of(s, offset)?;
     s.span(io, 16, WRITE)?;
-    let r = file::write(s, o, place, size, at);
-    done_event(s, event);
-    match r { Ok(n) => io_status(s, io, SUCCESS, n), Err(e) => io_status(s, io, e, 0) }
+    match file::write(s, o, place, size, at) {
+        Ok(n) => io_done(s, o, event, routine, context, io, SUCCESS, n),
+        Err(e) => io_done(s, o, event, routine, context, io, e, 0),
+    }
 }
 
 /// The parts of the FILE_INFORMATION_CLASS structures.
@@ -379,7 +397,12 @@ pub fn create_object<S: Sys>(s: &S, kind: u64, name: Wide, signal: u64, limit: u
     poke(o + object::SIGNAL, signal);
     poke(o + object::LIMIT, limit);
     poke(o + object::OWNER, owner);
-    Ok((open_handle(s, o)?, false))
+    // One that another process of the session made is the same object, whose state it takes.
+    let existed = match crate::shared_object::adopt(s, o, name) {
+        Ok(e) => e,
+        Err(e) => { if peek(o + object::NAME) != 0 { crate::own::give_back(peek(o + object::NAME)); } crate::own::give_back(o); return Err(e); }
+    };
+    Ok((open_handle(s, o)?, existed))
 }
 pub fn open_handle<S: Sys>(s: &S, o: u64) -> Result<u64, u64> { match object::open(s, o) { Ok(h) => Ok(h), Err(_) => Err(NO_MEMORY) } }
 
@@ -394,14 +417,28 @@ pub fn NtCreateEvent<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, kin
 }
 pub fn set_event<S: Sys>(s: &S, handle: u64, value: u64, old: u64) -> Answer {
     let o = match object::get(s, handle, EVENT) { Ok(o) => o, Err(e) => return Ok(e) };
-    s.want32(old, peek(o + object::SIGNAL))?;
+    crate::shared_object::begin(s, o, true);
+    let was = peek(o + object::SIGNAL);
     poke(o + object::SIGNAL, value);
+    crate::shared_object::end(s, o);
+    s.want32(old, was)?;
     if value != 0 { sync::signal(s, o); }
     Ok(SUCCESS)
 }
 pub fn NtSetEvent<S: Sys>(s: &S, handle: u64, old: u64) -> Answer { set_event(s, handle, 1, old) }
 pub fn NtResetEvent<S: Sys>(s: &S, handle: u64, old: u64) -> Answer { set_event(s, handle, 0, old) }
 pub fn NtClearEvent<S: Sys>(s: &S, handle: u64) -> Answer { set_event(s, handle, 0, 0) }
+/// Sets the event long enough for the threads that wait for it now to see it, then resets it. As Microsoft's page
+/// warns, a thread that is about to wait may miss it.
+pub fn NtPulseEvent<S: Sys>(s: &S, handle: u64, old: u64) -> Answer {
+    let r = set_event(s, handle, 1, old)?;
+    if r != SUCCESS { return Ok(r); }
+    let o = object::get(s, handle, EVENT).unwrap_or(0);
+    // The waiters run once each before it resets, as they hold the runtime's lock when they look.
+    let mut tries = 0u64;
+    while peek(o + object::WAITERS) != 0 && tries < 64 { s.give_way(); tries += 1; }
+    set_event(s, handle, 0, 0)
+}
 pub fn NtCreateMutant<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, owned: u64) -> Answer {
     s.span(out, 8, WRITE)?;
     let (name, _) = object_name(s, attributes)?;
@@ -410,11 +447,14 @@ pub fn NtCreateMutant<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, ow
 }
 pub fn NtReleaseMutant<S: Sys>(s: &S, handle: u64, old: u64) -> Answer {
     let o = match object::get(s, handle, MUTANT) { Ok(o) => o, Err(e) => return Ok(e) };
+    crate::shared_object::begin(s, o, true);
     let count = peek(o + object::SIGNAL);
-    if count == 0 || peek(o + object::OWNER) != s.t(THREAD_ID) { return Ok(MUTANT_NOT_OWNED); }
-    s.want32(old, 1u64.wrapping_sub(count))?;
+    if count == 0 || peek(o + object::OWNER) != s.t(THREAD_ID) { crate::shared_object::end(s, o); return Ok(MUTANT_NOT_OWNED); }
     poke(o + object::SIGNAL, count - 1);
-    if count == 1 { poke(o + object::OWNER, 0); sync::signal(s, o); }
+    if count == 1 { poke(o + object::OWNER, 0); }
+    crate::shared_object::end(s, o);
+    s.want32(old, 1u64.wrapping_sub(count))?;
+    if count == 1 { sync::signal(s, o); }
     Ok(SUCCESS)
 }
 pub fn NtCreateSemaphore<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, count: u64, limit: u64) -> Answer {
@@ -425,11 +465,13 @@ pub fn NtCreateSemaphore<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64,
 }
 pub fn NtReleaseSemaphore<S: Sys>(s: &S, handle: u64, by: u64, old: u64) -> Answer {
     let o = match object::get(s, handle, SEMAPHORE) { Ok(o) => o, Err(e) => return Ok(e) };
-    let count = peek(o + object::SIGNAL);
     if by == 0 || by > 0x7FFFFFFF { return Ok(INVALID_PARAMETER); }
-    if count + by > peek(o + object::LIMIT) { return Ok(SEMAPHORE_LIMIT_EXCEEDED); }
-    s.want32(old, count)?;
+    crate::shared_object::begin(s, o, true);
+    let count = peek(o + object::SIGNAL);
+    if count + by > peek(o + object::LIMIT) { crate::shared_object::end(s, o); return Ok(SEMAPHORE_LIMIT_EXCEEDED); }
     poke(o + object::SIGNAL, count + by);
+    crate::shared_object::end(s, o);
+    s.want32(old, count)?;
     sync::signal(s, o);
     Ok(SUCCESS)
 }
@@ -586,6 +628,7 @@ fn whole<S: Sys>(s: &S, b: &Buffer<S>, to: u64, size: u64, got: u64) -> Answer {
 pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
     let o = match object::get(s, handle, object::PROCESS_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let mut b = Buffer::new(s);
+    crate::peers::refresh(s, o);
     if crate::child::other(o) {
         // Of another process only what its object knows.
         if class != 0 { return Ok(ACCESS_DENIED); }
@@ -653,7 +696,8 @@ pub fn NtQueryPerformanceCounter<S: Sys>(s: &S, to: u64, frequency: u64) -> Answ
 
 pub fn NtOpenProcess<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, client: u64) -> Answer {
     let id = s.r64(client)?;
-    let o = if id == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
+    let mut o = if id == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
+    if o == 0 { o = crate::peers::open(s, id).unwrap_or(0); }
     if o == 0 { return Ok(0xC000000B); }
     match open_handle(s, o) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
 }
@@ -661,7 +705,7 @@ pub fn NtTerminateProcess<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
     // No handle means every other thread, of which there is none.
     if handle == 0 { return Ok(SUCCESS); }
     match object::get(s, handle, object::PROCESS_OBJECT) {
-        Ok(o) => if crate::child::other(o) { crate::child::terminate(s, o, code); Ok(SUCCESS) } else { process::leave(s, code) },
+        Ok(o) => if crate::peers::peer(o) { crate::peers::terminate(s, o, code); Ok(SUCCESS) } else if crate::child::other(o) { crate::child::terminate(s, o, code); Ok(SUCCESS) } else { process::leave(s, code) },
         Err(e) => Ok(e),
     }
 }

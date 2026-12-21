@@ -9,7 +9,7 @@ use crate::heap;
 use crate::module;
 use crate::nt;
 use crate::object::{self, EVENT, MUTANT, SECTION, SEMAPHORE};
-use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
 use crate::path;
 use crate::pe;
 use crate::process;
@@ -202,7 +202,9 @@ pub fn GetCurrentThreadId<S: Sys>(s: &S) -> Answer { Ok(s.t(THREAD_ID)) }
 pub fn GetProcessId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => Ok(if crate::child::other(o) { peek(o + object::NUMBER) } else { s.id() & !3 }), Err(e) => refuse(s, e) } }
 pub fn GetThreadId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(peek(o + object::NUMBER)), Err(e) => refuse(s, e) } }
 pub fn OpenProcess<S: Sys>(s: &S, _access: u64, inherit: u64, id: u64) -> Answer {
-    let o = if id & 0xFFFFFFFF == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
+    let mut o = if id & 0xFFFFFFFF == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
+    // One of the session that this one didn't start.
+    if o == 0 { o = crate::peers::open(s, id).unwrap_or(0); }
     if o == 0 { return fail(s, ERROR_BAD_PARAMETER); }
     let h = match object::open(s, o) { Ok(h) => h, Err(_) => return fail(s, ERROR_NOT_ENOUGH_MEMORY) };
     if inherit & 0xFF != 0 { let _ = object::set_flags(s, h, 1, 1); }
@@ -213,13 +215,13 @@ pub fn ExitProcess<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) 
 pub fn ExitThread<S: Sys>(s: &S, code: u64) -> Answer { threads::end(s, code & 0xFFFFFFFF) }
 pub fn TerminateProcess<S: Sys>(s: &S, h: u64, code: u64) -> Answer {
     match object::get(s, h, object::PROCESS_OBJECT) {
-        Ok(o) => if crate::child::other(o) { crate::child::terminate(s, o, code); Ok(1) } else { process::leave(s, code) },
+        Ok(o) => if crate::peers::peer(o) { crate::peers::terminate(s, o, code); Ok(1) } else if crate::child::other(o) { crate::child::terminate(s, o, code); Ok(1) } else { process::leave(s, code) },
         Err(e) => refuse(s, e),
     }
 }
 pub fn GetExitCodeProcess<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     match object::get(s, h, object::PROCESS_OBJECT) {
-        Ok(o) => { s.w32(to, if crate::child::other(o) { peek(o + object::CODE) } else { nt::STILL_ACTIVE })?; Ok(1) }
+        Ok(o) => { crate::peers::refresh(s, o); s.w32(to, if crate::child::other(o) { peek(o + object::CODE) } else { nt::STILL_ACTIVE })?; Ok(1) }
         Err(e) => refuse(s, e),
     }
 }
@@ -715,19 +717,28 @@ pub fn object_text<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> 
 pub fn made<S: Sys>(s: &S, r: Result<(u64, bool), u64>) -> Answer { match r { Ok((h, old)) => { set_last_error(s, if old { ERROR_ALREADY_EXISTS } else { 0 }); Ok(h) } Err(e) => refuse(s, e) } }
 pub fn opened<S: Sys>(s: &S, kind: u64, name: Wide) -> Answer {
     let name = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) } else { name };
-    match object::named(s, name) { Some(o) => if peek(o + object::TYPE) == kind { object::open(s, o) } else { fail(s, ERROR_BAD_HANDLE) }, None => fail(s, ERROR_FILE_NOT_FOUND) }
+    match object::named(s, name) {
+        Some(o) => if peek(o + object::TYPE) == kind { object::open(s, o) } else { fail(s, ERROR_BAD_HANDLE) },
+        // One that another process of the session has.
+        None => match crate::shared_object::open(s, kind, name) { Ok(h) => Ok(h), Err(OBJECT_TYPE_MISMATCH) => fail(s, ERROR_BAD_HANDLE), Err(_) => fail(s, ERROR_FILE_NOT_FOUND) },
+    }
 }
 pub fn CreateEventW<S: Sys>(s: &S, _security: u64, manual: u64, signal: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0)) }
 pub fn CreateEventA<S: Sys>(s: &S, _security: u64, manual: u64, signal: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0)) }
 pub fn CreateEventExW<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; made(s, nt::create_object(s, EVENT, w, (flags >> 1) & 1, flags & 1, 0)) }
+pub fn CreateEventExA<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, true)?; made(s, nt::create_object(s, EVENT, w, (flags >> 1) & 1, flags & 1, 0)) }
 pub fn OpenEventW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, EVENT, w) }
+pub fn OpenEventA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; opened(s, EVENT, w) }
 pub fn SetEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::set_event(s, h, 1, 0)?; truth(s, r) }
 pub fn ResetEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::set_event(s, h, 0, 0)?; truth(s, r) }
+pub fn PulseEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::NtPulseEvent(s, h, 0)?; truth(s, r) }
 fn mutex<S: Sys>(s: &S, name: Wide, owned: bool) -> Answer { made(s, nt::create_object(s, MUTANT, name, bool_of(owned), 0, if owned { s.t(THREAD_ID) } else { 0 })) }
 pub fn CreateMutexW<S: Sys>(s: &S, _security: u64, owned: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; mutex(s, w, owned != 0) }
 pub fn CreateMutexA<S: Sys>(s: &S, _security: u64, owned: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; mutex(s, w, owned != 0) }
 pub fn CreateMutexExW<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; mutex(s, w, flags & 1 != 0) }
+pub fn CreateMutexExA<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, true)?; mutex(s, w, flags & 1 != 0) }
 pub fn OpenMutexW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, MUTANT, w) }
+pub fn OpenMutexA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; opened(s, MUTANT, w) }
 pub fn ReleaseMutex<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::NtReleaseMutant(s, h, 0)?; truth(s, r) }
 fn semaphore<S: Sys>(s: &S, first: u64, limit: u64, name: Wide) -> Answer {
     if negative(signed32(limit)) || limit == 0 || negative(signed32(first)) || first > limit { return fail(s, ERROR_BAD_PARAMETER); }
@@ -899,6 +910,10 @@ pub fn FlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i == 0 || i
 const SECTION_FILE: u64 = 64; // the file object, which the section holds a reference to, or 0 for memory
 const SECTION_SIZE: u64 = 72;
 const SECTION_PROTECT: u64 = 80;
+/// The host's file of a section of memory and 1, which its views share, or 0.
+const SECTION_MEMORY: u64 = 88;
+/// The name of that file in the session folder, a kept C string, when other processes may open it.
+const SECTION_SHARED: u64 = 96;
 const FILE_MAP_COPY: u64 = 1;
 const FILE_MAP_WRITE: u64 = 2;
 const FILE_MAP_EXECUTE: u64 = 0x20;
@@ -934,14 +949,78 @@ fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Re
     if old { return Ok((handle, true)); }
     let o = object::get(s, handle, SECTION)?;
     if file != 0 { poke(file + object::COUNT, peek(file + object::COUNT) + 1); }
+    let mut existed = false;
+    if memory {
+        // Memory that its views share: by its name in the session, which other processes may open, or by none.
+        let shared = if name.count != 0 { Some(shared_name(s, name)) } else { None };
+        let made = match shared {
+            Some(n) => s.share(n, whole),
+            None => match s.anonymous(whole) { Ok(fd) => Ok((fd, false, whole)), Err(e) => Err(e) },
+        };
+        match made {
+            Ok((fd, there, size)) => {
+                poke(o + SECTION_MEMORY, fd + 1);
+                if let Some(n) = shared { poke(o + SECTION_SHARED, keep_c(n)); }
+                existed = there;
+                whole = size;
+            }
+            // Without the session's folder, each view has its own pages.
+            Err(_) => {}
+        }
+    }
     poke(o + SECTION_FILE, file);
     poke(o + SECTION_SIZE, whole);
     poke(o + SECTION_PROTECT, p);
-    Ok((handle, false))
+    Ok((handle, existed))
 }
-pub fn section_closed<S: Sys>(s: &S, o: u64) { let file = peek(o + SECTION_FILE); if file != 0 { object::release(s, file); } }
+/// The name of a section's file in the session folder: a hash of its name, in which case matters as it does on
+/// Windows.
+fn shared_name<S: Sys>(s: &S, name: Wide) -> u64 {
+    let name = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) } else { name };
+    let mut h = 0xCBF29CE484222325u64;
+    let mut i = 0u64;
+    while i < name.count {
+        let c = name.get(i);
+        h = (h ^ (c & 0xFF)).wrapping_mul(0x100000001B3);
+        h = (h ^ (c >> 8)).wrapping_mul(0x100000001B3);
+        i += 1;
+    }
+    let b = crate::own::scratch(s, 24);
+    poke8(b, 109);
+    for k in 0..16u64 { let d = (h >> (60 - 4 * k)) & 15; poke8(b + 1 + k, if d < 10 { 48 + d } else { 87 + d }); }
+    poke8(b + 17, 0);
+    b
+}
+fn keep_c(c: u64) -> u64 { let k = keep(24); crate::own::copy(k, c, 18); k }
+pub fn section_closed<S: Sys>(s: &S, o: u64) {
+    let file = peek(o + SECTION_FILE);
+    if file != 0 { object::release(s, file); }
+    let memory = peek(o + SECTION_MEMORY);
+    if memory != 0 {
+        let shared = peek(o + SECTION_SHARED);
+        if shared != 0 { s.unshare(shared, memory - 1); give_back(shared); } else { s.close(memory - 1); }
+    }
+}
+/// A section that another process of the session made, by its name.
+fn shared_section<S: Sys>(s: &S, name: Wide) -> Answer {
+    let host = shared_name(s, name);
+    let Ok((fd, size)) = s.open_shared(host) else { return fail(s, ERROR_FILE_NOT_FOUND); };
+    let (handle, _) = match nt::create_object(s, SECTION, name, 0, 0, 0) { Ok(x) => x, Err(e) => { s.unshare(host, fd); return refuse(s, e); } };
+    let o = object::get(s, handle, SECTION).unwrap_or(0);
+    poke(o + SECTION_MEMORY, fd + 1);
+    poke(o + SECTION_SHARED, keep_c(host));
+    poke(o + SECTION_SIZE, size);
+    poke(o + SECTION_PROTECT, 0x04);
+    Ok(handle)
+}
+fn open_section<S: Sys>(s: &S, name: Wide) -> Answer {
+    let bare = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) } else { name };
+    if object::named(s, bare).is_some() { return opened(s, SECTION, name); }
+    shared_section(s, bare)
+}
 
-/// Partial: the security attributes are ignored, and views of a section of memory don't share their pages.
+/// Partial: the security attributes are ignored. A section of a file that has a name is one other processes
+/// can't open.
 pub fn CreateFileMappingW<S: Sys>(s: &S, h: u64, _security: u64, protect: u64, high: u64, low: u64, name: u64) -> Answer {
     let w = object_text(s, name, false)?;
     made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))
@@ -950,8 +1029,8 @@ pub fn CreateFileMappingA<S: Sys>(s: &S, h: u64, _security: u64, protect: u64, h
     let w = object_text(s, name, true)?;
     made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))
 }
-pub fn OpenFileMappingW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, SECTION, w) }
-pub fn OpenFileMappingA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; opened(s, SECTION, w) }
+pub fn OpenFileMappingW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; open_section(s, w) }
+pub fn OpenFileMappingA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; open_section(s, w) }
 
 fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
     let o = object::get(s, h, SECTION)?;
@@ -970,6 +1049,9 @@ fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64)
     let Some(base) = vm::view(s, at, length, protect) else { return Err(if at != 0 { CONFLICTING_ADDRESSES } else { NO_MEMORY }); };
     let whole = (length + 0xFFF) & !0xFFF;
     if file != 0 && !s.map_file(base, whole, peek(file + crate::file::FD), offset, writes) { vm::drop_view(s, base); return Err(NO_MEMORY); }
+    // Every view of a section of memory has its pages, unless it copies what it writes.
+    let memory = peek(o + SECTION_MEMORY);
+    if memory != 0 && !s.map_file(base, whole, memory - 1, offset, !copies) { vm::drop_view(s, base); return Err(NO_MEMORY); }
     if !vm::view_pages(s, base, whole, protect) { vm::drop_view(s, base); return Err(NO_MEMORY); }
     Ok(base)
 }

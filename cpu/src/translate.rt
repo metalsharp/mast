@@ -68,12 +68,21 @@ pub struct T {
     pub fail: bool,
     /// The operation of the instruction that ended the block, or 0 if none did.
     pub ended: u64,
+    /// For the translation cache: guest addresses go in four words each, at places kept in `relocations`, so that
+    /// code made for an image at one base can be moved to another.
+    pub fixed: bool,
+    relocations: [u64; 64],
+    relocation_count: u64,
 }
 
 impl T {
     pub fn new(at: u64, end: u64, exits: u64) -> T {
-        T { c: Code { at: at, end: end }, exits: exits, sites: [0u64; 160], rips: [0u64; 160], kinds: [0u64; 160], stubs: 0, fail: false, ended: 0 }
+        T { c: Code { at: at, end: end }, exits: exits, sites: [0u64; 160], rips: [0u64; 160], kinds: [0u64; 160], stubs: 0, fail: false, ended: 0,
+            fixed: false, relocations: [0u64; 64], relocation_count: 0 }
     }
+    /// The places of guest addresses in four words, for `jit::ahead`.
+    pub fn relocation_count(&self) -> u64 { self.relocation_count }
+    pub fn relocation(&self, i: u64) -> u64 { self.relocations[i as usize] }
     fn put(&mut self, word: u64) { self.c.put(word); }
     fn exit(&self, kind: u64) -> u64 {
         // The record has the first four together, and EXIT_STOP after HERE and others, see `jit`.
@@ -142,6 +151,20 @@ impl T {
         }
     }
 
+    /// A guest's address in register `d`: in four words that can be moved to another base, if `fixed` and it may be
+    /// one in an image.
+    fn guest_constant(&mut self, d: u64, value: u64) {
+        if !self.fixed || value <= 0xFFFFFFFF || value >= 0x800000000000 { self.constant(d, value); return; }
+        if self.relocation_count >= 64 { self.fail = true; return; }
+        self.relocations[self.relocation_count as usize] = self.c.here();
+        self.relocation_count = self.relocation_count.wrapping_add(1);
+        let mut part = 0u64;
+        while part < 4 {
+            self.put(movz(true, part != 0, d, (value >> ((part << 4) as u32)) & 0xFFFF, part));
+            part = part.wrapping_add(1);
+        }
+    }
+
     /// `d` = `n` + `value`, with `t` free for a large one.
     fn add_constant(&mut self, d: u64, n: u64, value: u64, t: u64) {
         let minus = 0u64.wrapping_sub(value);
@@ -153,7 +176,7 @@ impl T {
     /// The address of the operand in memory, in AT.
     fn address(&mut self, insn: &Insn, segment: bool) {
         if insn.base == RIP_BASE {
-            self.constant(AT, insn.displacement);
+            self.guest_constant(AT, insn.displacement);
         } else if insn.base != NO_REGISTER {
             if insn.index != NO_REGISTER { self.put(add_sub(true, false, false, AT, host(insn.base), host(insn.index), LSL, insn.scale)); }
             else { self.put(mov(true, AT, host(insn.base))); }
@@ -377,7 +400,7 @@ fn move_(t: &mut T, insn: &Insn) -> bool {
     }
     let d = host(register_of(insn, insn.a));
     if size >= 2 {
-        if insn.b == IMM { t.constant(d, if size == 3 { insn.imm } else { insn.imm & 0xFFFFFFFF }); return true; }
+        if insn.b == IMM { if size == 3 { t.guest_constant(d, insn.imm); } else { t.constant(d, insn.imm & 0xFFFFFFFF); } return true; }
         if in_memory(insn, insn.b) {
             t.address(insn, true);
             t.check(insn, size, READ);
@@ -825,7 +848,7 @@ pub fn ending(t: &mut T, insn: &Insn) -> bool {
             let r = if insn.a == IMM { 32 } else { let r = indirect_target(t, insn); t.canonical(r, insn.at); t.put(mov(true, T3, r)); T3 };
             t.put(add_sub_imm(true, true, false, AT, 27, 8, false));
             t.check(insn, 3, WRITE);
-            t.constant(T4, next);
+            t.guest_constant(T4, next);
             t.put(memory(3, STORE, T4, AT, 0));
             t.put(mov(true, 27, AT));
             if r == 32 { t.leave(next.wrapping_add(insn.imm), EXIT_BRANCH); return true; }

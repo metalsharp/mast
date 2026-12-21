@@ -401,10 +401,14 @@ pub fn translated(state: u64, count: u64) -> u64 {
 // in the code as they are, so the blocks serve an image at the base it had when they were made.
 
 /// The version of what `ahead` writes. Blocks of another version are not loaded.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 /// "MASTBLK1".
 const MAGIC: u64 = 0x314B4C4254534D4D;
-const HEADER: u64 = 48;
+const HEADER: u64 = 64;
+/// Guest addresses in the code that are in the image, which move with it.
+const MOST_RELOCATIONS: u64 = 1 << 22;
+/// A relocation that is a guest's address of eight bytes after a `bl` to an exit, not four `movz` and `movk`.
+const QUAD: u64 = 1 << 31;
 const AHEAD_CODE: u64 = 64 << 20;
 const MOST_AHEAD: u64 = 1 << 18;
 const MOST_FIXUPS: u64 = 1 << 24;
@@ -453,7 +457,9 @@ pub fn ahead(state: u64, starts: u64, count: u64, low: u64, high: u64, out: u64,
     let seen = host::memory(SEEN << 3);
     let work = host::memory(MOST_AHEAD << 3);
     let blocks = host::memory(MOST_AHEAD << 5);
-    if failed(scratch) || failed(seen) || failed(work) || failed(blocks) { return 0; }
+    let moves = host::memory(MOST_RELOCATIONS << 3);
+    if failed(scratch) || failed(seen) || failed(work) || failed(blocks) || failed(moves) { return 0; }
+    let mut moved = 0u64;
     // T reads the exits from a table: here each kind's exit is a word of its own at the start.
     let table = scratch.wrapping_add(FAKE_EXITS);
     let mut kind = 0u64;
@@ -470,8 +476,11 @@ pub fn ahead(state: u64, starts: u64, count: u64, low: u64, high: u64, out: u64,
         let rip = get(work.wrapping_add(next << 3));
         next = next.wrapping_add(1);
         let mut t = T::new(at, at.wrapping_add(MOST_BLOCK), table);
+        t.fixed = true;
         let stop = translate::block(cpu, &mut t, rip, translate::MOST_INSTRUCTIONS);
-        if stop == 0 { continue; }
+        if stop == 0 || moved.wrapping_add(t.relocation_count()) > MOST_RELOCATIONS { continue; }
+        let mut m = 0u64;
+        while m < t.relocation_count() { set(moves.wrapping_add(moved << 3), t.relocation(m)); moved = moved.wrapping_add(1); m = m.wrapping_add(1); }
         let b = blocks.wrapping_add(done << 5);
         set(b, rip);
         set(b.wrapping_add(8), stop);
@@ -498,7 +507,8 @@ pub fn ahead(state: u64, starts: u64, count: u64, low: u64, high: u64, out: u64,
             }
         }
     }
-    let written = write_out(scratch, blocks, done, low, out, size);
+    let written = write_out(scratch, blocks, done, moves, moved, low, high, out, size);
+    host::release(moves, MOST_RELOCATIONS << 3);
     host::release(scratch, AHEAD_CODE);
     host::release(seen, SEEN << 3);
     host::release(work, MOST_AHEAD << 3);
@@ -506,14 +516,49 @@ pub fn ahead(state: u64, starts: u64, count: u64, low: u64, high: u64, out: u64,
     written
 }
 
-/// Header, blocks, the places of branches to exits, and code. 0 if it doesn't fit.
-fn write_out(scratch: u64, blocks: u64, count: u64, low: u64, out: u64, size: u64) -> u64 {
+/// The value of four words of `movz` and `movk` at `at`.
+fn moved_value(at: u64) -> u64 {
+    let mut v = 0u64;
+    let mut part = 0u64;
+    while part < 4 { v |= ((word_at(at.wrapping_add(part << 2)) >> 5) & 0xFFFF) << ((part << 4) as u32); part = part.wrapping_add(1); }
+    v
+}
+/// Puts `value` in the four words at `at`, which keep their register.
+fn move_value(at: u64, value: u64) {
+    let d = word_at(at) & 31;
+    let mut part = 0u64;
+    while part < 4 { put_word(at.wrapping_add(part << 2), movz(true, part != 0, d, (value >> ((part << 4) as u32)) & 0xFFFF, part)); part = part.wrapping_add(1); }
+}
+/// Whether four words at `at` are `movz` and three `movk` of one register, as `T` makes them.
+fn moves_one(at: u64) -> bool {
+    let d = word_at(at) & 31;
+    let mut part = 0u64;
+    while part < 4 {
+        let w = word_at(at.wrapping_add(part << 2));
+        if w & 0xFF800000 != if part == 0 { 0xD2800000 } else { 0xF2800000 } || (w >> 21) & 3 != part || w & 31 != d { return false; }
+        part = part.wrapping_add(1);
+    }
+    true
+}
+
+/// Header, blocks, the places of branches to exits, the code, and the places of guest addresses in the image. 0 if
+/// it doesn't fit.
+fn write_out(scratch: u64, blocks: u64, count: u64, moves: u64, moved: u64, low: u64, high: u64, out: u64, size: u64) -> u64 {
     if count == 0 { return 0; }
+    let relocations = host::memory(MOST_RELOCATIONS << 2);
+    if failed(relocations) { return 0; }
+    let written = write_parts(scratch, blocks, count, moves, moved, low, high, out, size, relocations);
+    host::release(relocations, MOST_RELOCATIONS << 2);
+    written
+}
+fn write_parts(scratch: u64, blocks: u64, count: u64, moves: u64, moved: u64, low: u64, high: u64, out: u64, size: u64, relocations: u64) -> u64 {
     // First the fixups, after the table of blocks; then, once their number is known, the code.
     let table = out.wrapping_add(HEADER);
     let fixups = table.wrapping_add(count << 5);
     if fixups > out.wrapping_add(size) { return 0; }
     let mut fixed = 0u64;
+    let mut relocated = 0u64;
+    let mut next_move = 0u64;
     let mut code = 0u64;
     let mut i = 0u64;
     while i < count {
@@ -523,6 +568,18 @@ fn write_out(scratch: u64, blocks: u64, count: u64, low: u64, out: u64, size: u6
         set(table.wrapping_add((i << 5) + 8), get(b.wrapping_add(8)).wrapping_sub(low));
         set(table.wrapping_add((i << 5) + 16), code);
         set(table.wrapping_add((i << 5) + 24), length);
+        // The block's guest addresses in four words: those in the image move with it.
+        while next_move < moved && get(moves.wrapping_add(next_move << 3)) < from.wrapping_add(length) {
+            let place = get(moves.wrapping_add(next_move << 3));
+            next_move = next_move.wrapping_add(1);
+            if place < from { continue; }
+            let v = moved_value(place);
+            if v >= low && v < high {
+                if relocated >= MOST_RELOCATIONS { return 0; }
+                unsafe { store(relocations.wrapping_add(relocated << 2) as usize as *mut u32, code.wrapping_add(place.wrapping_sub(from)) as u32) }
+                relocated = relocated.wrapping_add(1);
+            }
+        }
         let mut k = 0u64;
         while k < length {
             let w = word_at(from.wrapping_add(k));
@@ -539,7 +596,20 @@ fn write_out(scratch: u64, blocks: u64, count: u64, low: u64, out: u64, size: u6
                     unsafe { store(f as usize as *mut u32, code.wrapping_add(k) as u32) }
                     unsafe { store(f.wrapping_add(4) as usize as *mut u32, (kind | (link << 8)) as u32) }
                     fixed = fixed.wrapping_add(1);
-                    // After a `bl` the guest's address follows, and for EXIT_STOP the stop too.
+                    if link == 1 {
+                        // The guest's address after it, and for EXIT_STOP the stop too, move if they are in the image.
+                        let mut q = 0u64;
+                        while q < if kind == EXIT_STOP { 2 } else { 1 } {
+                            let place = from.wrapping_add(k).wrapping_add(4).wrapping_add(q << 3);
+                            let v = word_at(place) | (word_at(place.wrapping_add(4)) << 32);
+                            if v >= low && v < high {
+                                if relocated >= MOST_RELOCATIONS { return 0; }
+                                unsafe { store(relocations.wrapping_add(relocated << 2) as usize as *mut u32, (code.wrapping_add(place.wrapping_sub(from)) | QUAD) as u32) }
+                                relocated = relocated.wrapping_add(1);
+                            }
+                            q = q.wrapping_add(1);
+                        }
+                    }
                     k = k.wrapping_add(if link == 0 { 4 } else if kind == EXIT_STOP { 20 } else { 12 });
                     continue;
                 }
@@ -550,7 +620,9 @@ fn write_out(scratch: u64, blocks: u64, count: u64, low: u64, out: u64, size: u6
         i = i.wrapping_add(1);
     }
     let start = fixups.wrapping_add(fixed << 3);
-    if start.wrapping_add(code) > out.wrapping_add(size) { return 0; }
+    let places = start.wrapping_add(code);
+    let total = places.wrapping_add((relocated << 2).wrapping_add(7) & !7);
+    if total > out.wrapping_add(size) { return 0; }
     i = 0;
     while i < count {
         let b = blocks.wrapping_add(i << 5);
@@ -558,28 +630,41 @@ fn write_out(scratch: u64, blocks: u64, count: u64, low: u64, out: u64, size: u6
         byte_copy(to, get(b.wrapping_add(16)), get(b.wrapping_add(24)).wrapping_add(15) & !15);
         i = i.wrapping_add(1);
     }
+    i = 0;
+    while i < relocated {
+        let w = word_at(relocations.wrapping_add(i << 2));
+        unsafe { store(places.wrapping_add(i << 2) as usize as *mut u32, w as u32) }
+        i = i.wrapping_add(1);
+    }
+    if relocated & 1 != 0 { unsafe { store(places.wrapping_add(relocated << 2) as usize as *mut u32, 0u32) } }
     set(out, MAGIC);
     set(out.wrapping_add(8), VERSION);
     set(out.wrapping_add(16), low);
     set(out.wrapping_add(24), count);
     set(out.wrapping_add(32), fixed);
     set(out.wrapping_add(40), code);
-    start.wrapping_add(code).wrapping_sub(out)
+    set(out.wrapping_add(48), relocated);
+    set(out.wrapping_add(56), high.wrapping_sub(low));
+    total.wrapping_sub(out)
 }
 
-/// x86_load(state, at, size, low): copies the blocks that `x86_ahead` wrote for an image at `low` into the code
-/// cache. It gives how many it took. Anything out of bounds and the rest is not taken; a block already there is
-/// kept.
+/// x86_load(state, at, size, low): copies the blocks that `x86_ahead` wrote into the code cache, for the image now
+/// at `low`: the guest addresses in the image that the code has move by as much as the image did. It gives how many
+/// it took. Anything out of bounds and the rest is not taken; a block already there is kept.
 pub fn load_ahead(state: u64, at: u64, size: u64, low: u64) -> u64 {
     let r = translator();
     if r == 0 || get(r.wrapping_add(OFF)) != 0 || size < HEADER { return 0; }
-    if get(at) != MAGIC || get(at.wrapping_add(8)) != VERSION || get(at.wrapping_add(16)) != low { return 0; }
+    if get(at) != MAGIC || get(at.wrapping_add(8)) != VERSION { return 0; }
     let (count, fixed, code) = (get(at.wrapping_add(24)), get(at.wrapping_add(32)), get(at.wrapping_add(40)));
-    if count > MOST_AHEAD || fixed > MOST_FIXUPS || code > AHEAD_CODE { return 0; }
+    let (relocated, extent) = (get(at.wrapping_add(48)), get(at.wrapping_add(56)));
+    if count > MOST_AHEAD || fixed > MOST_FIXUPS || code > AHEAD_CODE || relocated > MOST_RELOCATIONS || extent > 1 << 40 { return 0; }
+    let by = low.wrapping_sub(get(at.wrapping_add(16)));
     let table = at.wrapping_add(HEADER);
     let fixups = table.wrapping_add(count << 5);
     let start = fixups.wrapping_add(fixed << 3);
-    if start.wrapping_add(code) != at.wrapping_add(size) { return 0; }
+    let places = start.wrapping_add(code);
+    if places.wrapping_add((relocated << 2).wrapping_add(7) & !7) != at.wrapping_add(size) { return 0; }
+    let mut p = 0u64;
     let cpu = Cpu { at: state };
     host::lock();
     host::writable(1);
@@ -611,6 +696,25 @@ pub fn load_ahead(state: u64, at: u64, size: u64, low: u64) -> u64 {
             if !reaches(from, to) { good = false; break; }
             put_word(from, branch(from, to, link == 1));
             f = f.wrapping_add(1);
+        }
+        // Its guest addresses, moved.
+        while good && p < relocated {
+            let w = word_at(places.wrapping_add(p << 2));
+            let site = w & !QUAD;
+            if site >= offset.wrapping_add(length) { break; }
+            p = p.wrapping_add(1);
+            if site < offset || site & 3 != 0 { good = false; break; }
+            let there = block.wrapping_add(site.wrapping_sub(offset));
+            if w & QUAD != 0 {
+                if site.wrapping_add(8) > offset.wrapping_add(length) { good = false; break; }
+                let v = word_at(there) | (word_at(there.wrapping_add(4)) << 32);
+                let n = v.wrapping_add(by);
+                put_word(there, n & 0xFFFFFFFF);
+                put_word(there.wrapping_add(4), n >> 32);
+            } else {
+                if site.wrapping_add(16) > offset.wrapping_add(length) || !moves_one(there) { good = false; break; }
+                move_value(there, moved_value(there).wrapping_add(by));
+            }
         }
         if !good { break; }
         if lookup(r, rip) == 0 {

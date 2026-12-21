@@ -111,12 +111,17 @@ CreateEventW handle(ptr,bool,bool,wstr) partial
 CreateEventA handle(ptr,bool,bool,str) partial
 CreateEventExW handle(ptr,wstr,u32,u32) partial
 OpenEventW handle(u32,bool,wstr) partial
+OpenEventA handle(u32,bool,str) partial
+CreateEventExA handle(ptr,str,u32,u32) partial
+PulseEvent bool(handle) implemented
 SetEvent bool(handle) implemented
 ResetEvent bool(handle) implemented
 CreateMutexW handle(ptr,bool,wstr) partial
 CreateMutexA handle(ptr,bool,str) partial
 CreateMutexExW handle(ptr,wstr,u32,u32) partial
 OpenMutexW handle(u32,bool,wstr) partial
+OpenMutexA handle(u32,bool,str) partial
+CreateMutexExA handle(ptr,str,u32,u32) partial
 ReleaseMutex bool(handle) implemented
 CreateSemaphoreW handle(ptr,i32,i32,wstr) partial
 CreateSemaphoreExW handle(ptr,i32,i32,wstr,u32,u32) partial
@@ -204,6 +209,8 @@ CreateFileA handle(str,u32,u32,ptr,u32,u32,handle) implemented
 CreateFile2 handle(wstr,u32,u32,u32,ptr) implemented
 ReadFile bool(handle,ptr,u32,ptr,ptr) implemented
 WriteFile bool(handle,ptr,u32,ptr,ptr) implemented
+ReadFileEx bool(handle,ptr,u32,ptr,ptr) implemented
+WriteFileEx bool(handle,ptr,u32,ptr,ptr) implemented
 FlushFileBuffers bool(handle) implemented
 SetFilePointerEx bool(handle,u64,ptr,u32) implemented
 SetFilePointer u32(handle,u32,ptr,u32) implemented
@@ -534,6 +541,23 @@ GetThreadGroupAffinity bool(handle,ptr) stub 0 1
 SetThreadGroupAffinity bool(handle,ptr,ptr) stub 0 1
 module k_base sysinfoapi
 GetLogicalProcessorInformationEx bool(u32,ptr,ptr) stub 0 1
+module peers tlhelp32
+CreateToolhelp32Snapshot handle(u32,u32) implemented
+Process32FirstW bool(handle,ptr) implemented
+Process32NextW bool(handle,ptr) implemented
+Process32First bool(handle,ptr) implemented
+Process32Next bool(handle,ptr) implemented
+Thread32First bool(handle,ptr) implemented
+Thread32Next bool(handle,ptr) implemented
+Module32FirstW bool(handle,ptr) implemented
+Module32NextW bool(handle,ptr) implemented
+Module32First bool(handle,ptr) implemented
+Module32Next bool(handle,ptr) implemented
+module peers psapi
+K32EnumProcesses bool(ptr,u32,ptr) implemented
+module peers winbase
+QueryFullProcessImageNameW bool(handle,u32,ptr,ptr) implemented
+QueryFullProcessImageNameA bool(handle,u32,ptr,ptr) implemented
 module k_base psapi
 K32EnumProcessModulesEx bool(handle,ptr,u32,ptr,u32) stub 0 1
 K32GetProcessMemoryInfo bool(handle,ptr,u32) stub 0 1
@@ -652,4 +676,26 @@ SetHandleInformation bool(handle,u32,u32) implemented
 
 module child namedpipeapi
 CreatePipe bool(ptr,ptr,ptr,u32) implemented
+
+module named_pipe namedpipeapi
 PeekNamedPipe bool(handle,ptr,u32,ptr,ptr,ptr) implemented
+CreateNamedPipeW handle(ptr,u32,u32,u32,u32,u32,u32,ptr) implemented
+ConnectNamedPipe bool(handle,ptr) implemented
+DisconnectNamedPipe bool(handle) implemented
+WaitNamedPipeW bool(ptr,u32) implemented
+GetNamedPipeInfo bool(handle,ptr,ptr,ptr,ptr) implemented
+GetNamedPipeHandleStateW bool(handle,ptr,ptr,ptr,ptr,ptr,u32) implemented
+SetNamedPipeHandleState bool(handle,ptr,ptr,ptr) implemented
+TransactNamedPipe bool(handle,ptr,u32,ptr,u32,ptr,ptr) implemented
+CallNamedPipeW bool(ptr,ptr,u32,ptr,u32,ptr,u32) implemented
+ImpersonateNamedPipeClient bool(handle) implemented
+GetNamedPipeClientProcessId bool(handle,ptr) implemented winbase
+GetNamedPipeServerProcessId bool(handle,ptr) implemented winbase
+GetNamedPipeClientSessionId bool(handle,ptr) implemented winbase
+GetNamedPipeServerSessionId bool(handle,ptr) implemented winbase
+
+module named_pipe winbase
+CreateNamedPipeA handle(ptr,u32,u32,u32,u32,u32,u32,ptr) implemented
+WaitNamedPipeA bool(ptr,u32) implemented
+GetNamedPipeHandleStateA bool(handle,ptr,ptr,ptr,ptr,ptr,u32) implemented
+CallNamedPipeA bool(ptr,ptr,u32,ptr,u32,ptr,u32) implemented

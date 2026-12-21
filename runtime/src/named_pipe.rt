@@ -1,0 +1,585 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Named pipes. A pipe that a process serves is a socket of the host by a name in the container's session folder,
+//! which every process of the container shares, with a lock file beside it that the serving process holds; each
+//! instance that CreateNamedPipe makes takes the next one that connects to it. A pipe of messages puts the size of
+//! each message before it on the stream, and its reader takes them one at a time, as Windows' pages on named
+//! pipes describe. A request with an OVERLAPPED that can't be done at once goes to a thread of the host, which
+//! finishes it as Windows would: its status, its event and the completion port.
+
+use crate::effects::*;
+use crate::file::{ACCESS, DEVICE, FD, STATE};
+use crate::k_base::{fail, refuse};
+use crate::k_files;
+use crate::mac::Mac;
+use crate::object::{self, COUNT, FILE};
+use crate::own::{Wide, give_back, keep, scratch};
+use crate::path::PIPE_DEVICE;
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+// The fields of a pipe's object, past those of a file and of `port`.
+const P_STATE: u64 = 216;
+/// The record of the pipe that a server's instance serves.
+const P_SERVER: u64 = 224;
+/// What is left to read of the message that a read began.
+const P_LEFT: u64 = 232;
+/// The sizes the server asked for, the one to write in its low half.
+const P_SIZES: u64 = 240;
+/// Requests on threads of the host that haven't finished.
+const P_PENDING: u64 = 248;
+
+// The bits of P_STATE.
+const SERVER: u64 = 1;
+const MESSAGES: u64 = 2;
+const READ_MESSAGES: u64 = 4;
+const NOWAIT: u64 = 8;
+const CONNECTED: u64 = 16;
+const OVERLAPPED: u64 = 32;
+
+// A served pipe's record, which its instances in this process share.
+const R_NAME: u64 = 0; // a kept C string
+const R_SOCKET: u64 = 8;
+const R_LOCK: u64 = 16;
+const R_INSTANCES: u64 = 24;
+const R_MOST: u64 = 32;
+const R_NEXT: u64 = 40;
+const R_SIZE: u64 = 48;
+
+const NONE_FD: u64 = 0xFFFFFFFFFFFFFFFF;
+const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFF;
+const ERROR_INVALID_NAME: u64 = 123;
+const ERROR_BAD_PIPE: u64 = 230;
+const ERROR_PIPE_BUSY: u64 = 231;
+const ERROR_NO_DATA: u64 = 232;
+const ERROR_PIPE_CONNECTED: u64 = 535;
+const ERROR_PIPE_LISTENING: u64 = 536;
+const ERROR_IO_INCOMPLETE: u64 = 996;
+const ERROR_IO_PENDING: u64 = 997;
+const ERROR_SEM_TIMEOUT: u64 = 121;
+
+// What a thread of the host does for a request.
+const DO_ACCEPT: u64 = 1;
+const DO_READ: u64 = 2;
+/// A record for `child::watch` of this kind is a request on a pipe.
+pub const PIPE_WORK: u64 = 1;
+
+/// The name of a pipe without `\\.\pipe\`, or None for a name that isn't one.
+pub fn pipe_name(name: Wide) -> Option<Wide> {
+    if name.starts(b"\\\\.\\pipe\\") || name.starts(b"\\??\\pipe\\") { return Some(name.from(9)); }
+    if name.starts(b"\\Device\\NamedPipe\\") { return Some(name.from(18)); }
+    None
+}
+/// The name of its socket in the session folder: a hash of the name in capitals, as Windows' names of pipes
+/// differ in no case, as a C string.
+fn host_name<S: Sys>(s: &S, rest: Wide) -> u64 {
+    let mut h = 0xCBF29CE484222325u64;
+    let mut i = 0u64;
+    while i < rest.count {
+        let c = text::upper(rest.get(i));
+        h = (h ^ (c & 0xFF)).wrapping_mul(0x100000001B3);
+        h = (h ^ (c >> 8)).wrapping_mul(0x100000001B3);
+        i += 1;
+    }
+    let b = scratch(s, 24);
+    poke8(b, 112);
+    for k in 0..16u64 {
+        let d = (h >> (60 - 4 * k)) & 15;
+        poke8(b + 1 + k, if d < 10 { 48 + d } else { 87 + d });
+    }
+    poke8(b + 17, 0);
+    b
+}
+fn same_c(a: u64, b: u64) -> bool {
+    let mut i = 0u64;
+    loop {
+        if peek8(a + i) != peek8(b + i) { return false; }
+        if peek8(a + i) == 0 { return true; }
+        i += 1;
+    }
+}
+
+fn pipe_of<S: Sys>(s: &S, h: u64) -> Result<u64, u64> {
+    let o = object::get(s, h, FILE)?;
+    if peek(o + DEVICE) != PIPE_DEVICE { return Err(INVALID_HANDLE); }
+    Ok(o)
+}
+fn is_pipe(o: u64) -> bool { peek(o + DEVICE) == PIPE_DEVICE }
+fn new_pipe(fd: u64, state: u64, readable: bool, writable: bool) -> u64 {
+    let o = object::new(FILE);
+    poke(o + DEVICE, PIPE_DEVICE);
+    poke(o + FD, fd);
+    poke(o + ACCESS, 0x100000 | if readable { 0x120089 } else { 0 } | if writable { 0x120116 } else { 0 });
+    poke(o + crate::file::SHARE, 3);
+    poke(o + P_STATE, state);
+    o
+}
+
+// Making and opening them.
+
+pub fn create<S: Sys>(s: &S, name: Wide, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64) -> Result<u64, u64> {
+    let Some(rest) = pipe_name(name) else { return Err(ERROR_INVALID_NAME); };
+    if rest.count == 0 || rest.count > 256 { return Err(ERROR_INVALID_NAME); }
+    let message = pipe_mode & 4 != 0;
+    if (pipe_mode & 2 != 0 && !message) || most == 0 || most > 255 || open_mode & 3 == 0 { return Err(87); }
+    let host = host_name(s, rest);
+    // Another instance of a pipe that this process serves.
+    let mut r = s.p(NAMED_PIPES);
+    while r != 0 && !same_c(peek(r + R_NAME), host) { r = peek(r + R_NEXT); }
+    if r != 0 {
+        // FILE_FLAG_FIRST_PIPE_INSTANCE.
+        if open_mode & 0x80000 != 0 { return Err(5); }
+        if peek(r + R_MOST) != 255 && peek(r + R_INSTANCES) >= peek(r + R_MOST) { return Err(ERROR_PIPE_BUSY); }
+    } else {
+        let (socket, lock) = match s.serve(host, message) {
+            Ok(x) => x,
+            Err(48) => return Err(if open_mode & 0x80000 != 0 { 5 } else { ERROR_PIPE_BUSY }),
+            Err(e) => return Err(win32(from_host(e))),
+        };
+        r = keep(R_SIZE);
+        let kept = keep(24);
+        crate::own::copy(kept, host, 18);
+        poke(r + R_NAME, kept);
+        poke(r + R_SOCKET, socket);
+        poke(r + R_LOCK, lock);
+        poke(r + R_MOST, most);
+        poke(r + R_NEXT, s.p(NAMED_PIPES));
+        s.set_p(NAMED_PIPES, r);
+    }
+    poke(r + R_INSTANCES, peek(r + R_INSTANCES) + 1);
+    let mut state = SERVER;
+    if message { state |= MESSAGES; }
+    if pipe_mode & 2 != 0 { state |= READ_MESSAGES; }
+    if pipe_mode & 1 != 0 { state |= NOWAIT; }
+    if open_mode & 0x40000000 != 0 { state |= OVERLAPPED; }
+    let o = new_pipe(NONE_FD, state, open_mode & 1 != 0, open_mode & 2 != 0);
+    poke(o + P_SERVER, r);
+    poke(o + P_SIZES, (out_size & 0xFFFFFFFF) | (in_size << 32));
+    object::open(s, o).map_err(|_| 8)
+}
+fn create_named<S: Sys>(s: &S, name: Wide, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64, security: u64) -> Answer {
+    match create(s, name, open_mode, pipe_mode, most, out_size, in_size) {
+        Ok(h) => { set_last_error(s, 0); k_files::inheritable(s, h, security) }
+        Err(e) => { fail(s, e)?; Ok(INVALID_HANDLE_VALUE) }
+    }
+}
+pub fn CreateNamedPipeW<S: Sys>(s: &S, name: u64, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64, _timeout: u64, security: u64) -> Answer {
+    let w = s.wide(name)?;
+    create_named(s, w, open_mode, pipe_mode, most, out_size, in_size, security)
+}
+pub fn CreateNamedPipeA<S: Sys>(s: &S, name: u64, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64, _timeout: u64, security: u64) -> Answer {
+    let w = crate::k_base::narrow_in(s, name)?;
+    create_named(s, w, open_mode, pipe_mode, most, out_size, in_size, security)
+}
+
+/// CreateFile on a pipe's name: the client's end. Its handle, or an error of Win32.
+pub fn open<S: Sys>(s: &S, rest: Wide, access: u64, flags: u64) -> Result<u64, u64> {
+    let host = host_name(s, rest);
+    let (fd, message) = match s.reach(host) {
+        Ok(x) => x,
+        // No such socket, or one left from a process that ended.
+        Err(2) => return Err(2),
+        Err(61) => return Err(2),
+        Err(e) => return Err(win32(from_host(e))),
+    };
+    let mut state = CONNECTED;
+    if message { state |= MESSAGES; }
+    if flags & 0x40000000 != 0 { state |= OVERLAPPED; }
+    // GENERIC_READ and GENERIC_WRITE, or FILE_READ_DATA and FILE_WRITE_DATA.
+    let readable = access & 0x80000001 != 0 || access & 0x10000000 != 0;
+    let writable = access & 0x40000002 != 0 || access & 0x10000000 != 0;
+    let o = new_pipe(fd, state, readable, writable);
+    object::open(s, o).map_err(|_| 8)
+}
+
+// Reading and writing.
+
+/// Reads from a pipe: what it read, and whether more of its message is left.
+pub fn receive<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Result<(u64, bool), u64> {
+    let fd = peek(o + FD);
+    let state = peek(o + P_STATE);
+    if state & CONNECTED == 0 { return Err(if fd == NONE_FD && state & SERVER != 0 { PIPE_LISTENING } else { PIPE_BROKEN }); }
+    if state & MESSAGES == 0 {
+        let n = s.read(fd, to, size, None).map_err(from_host)?;
+        if n == 0 && size != 0 { return Err(PIPE_BROKEN); }
+        return Ok((n, false));
+    }
+    if peek(o + P_LEFT) == 0 {
+        let header = scratch(s, 8);
+        poke(header, 0);
+        if !fill(s, fd, header, 4)? { return Err(PIPE_BROKEN); }
+        let length = peek32(header);
+        if length == 0 { return Ok((0, false)); }
+        poke(o + P_LEFT, length);
+    }
+    let left = peek(o + P_LEFT);
+    let want = if size < left { size } else { left };
+    if want != 0 && !fill(s, fd, to, want)? { return Err(PIPE_BROKEN); }
+    poke(o + P_LEFT, left - want);
+    Ok((want, left > want && state & READ_MESSAGES != 0))
+}
+/// Reads so many bytes, or tells that the stream ended first.
+fn fill<S: Sys>(s: &S, fd: u64, to: u64, size: u64) -> Result<bool, u64> {
+    let mut got = 0u64;
+    while got < size {
+        let n = s.read(fd, to + got, size - got, None).map_err(from_host)?;
+        if n == 0 { return Ok(false); }
+        got += n;
+    }
+    Ok(true)
+}
+fn send<S: Sys>(s: &S, o: u64, from: u64, size: u64) -> Result<u64, u64> {
+    let fd = peek(o + FD);
+    let state = peek(o + P_STATE);
+    if state & CONNECTED == 0 { return Err(if state & SERVER != 0 && fd == NONE_FD { PIPE_LISTENING } else { PIPE_CLOSING }); }
+    let broken = |e: u64| if e == 32 || e == 57 { PIPE_CLOSING } else { from_host(e) };
+    if state & MESSAGES != 0 {
+        let header = scratch(s, 8);
+        poke32(header, size);
+        s.write(fd, header, 4, None).map_err(broken)?;
+    }
+    if size != 0 { s.write(fd, from, size, None).map_err(broken)?; }
+    Ok(size)
+}
+/// What file::read does with a pipe.
+pub fn read<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Result<u64, u64> { receive(s, o, to, size).map(|(n, _)| n) }
+pub fn write<S: Sys>(s: &S, o: u64, from: u64, size: u64) -> Result<u64, u64> {
+    if peek(o + ACCESS) & 2 == 0 { return Err(ACCESS_DENIED); }
+    send(s, o, from, size)
+}
+
+/// ReadFile on a pipe.
+pub fn read_file<S: Sys>(s: &S, o: u64, place: u64, size: u64, got: u64, overlapped: u64) -> Answer {
+    if peek(o + ACCESS) & 1 == 0 { return refuse(s, ACCESS_DENIED); }
+    let state = peek(o + P_STATE);
+    let fd = peek(o + FD);
+    let ready = state & CONNECTED == 0 || peek(o + P_LEFT) != 0 || s.readable(fd, 0);
+    if !ready {
+        if overlapped != 0 && state & OVERLAPPED != 0 { return begin(s, o, DO_READ, place, size, overlapped); }
+        if state & NOWAIT != 0 { return fail(s, ERROR_NO_DATA); }
+    }
+    let r = receive(s, o, place, size);
+    let (status, n) = match r { Ok((n, more)) => (if more { BUFFER_OVERFLOW } else { SUCCESS }, n), Err(e) => (e, 0) };
+    k_files::finished(s, o, overlapped, status, n)?;
+    s.want32(got, n)?;
+    if status == SUCCESS { Ok(1) } else { refuse(s, status) }
+}
+/// WriteFile on a pipe: done at once.
+pub fn write_file<S: Sys>(s: &S, o: u64, place: u64, size: u64, got: u64, overlapped: u64) -> Answer {
+    let r = write(s, o, place, size);
+    let (status, n) = match r { Ok(n) => (SUCCESS, n), Err(e) => (e, 0) };
+    k_files::finished(s, o, overlapped, status, n)?;
+    s.want32(got, n)?;
+    if status == SUCCESS { Ok(1) } else { refuse(s, status) }
+}
+
+// Requests on threads of the host.
+
+// A request's record: what child::watch reads first, and then its own.
+const W_OBJECT: u64 = 0;
+const W_THREAD: u64 = 24;
+const W_KIND: u64 = 32;
+const W_DO: u64 = 40;
+const W_PLACE: u64 = 48;
+const W_SIZE: u64 = 56;
+const W_OVERLAPPED: u64 = 64;
+const W_FD: u64 = 72;
+/// ReadFileEx's completion routine, and the thread whose APC it is.
+const W_ROUTINE: u64 = 80;
+const W_REQUESTER: u64 = 88;
+const W_SIZE_OF: u64 = 96;
+
+/// Starts a request that will finish later: the OVERLAPPED says it is pending, its event isn't set, and ReadFile
+/// or ConnectNamedPipe gives ERROR_IO_PENDING.
+fn begin<S: Sys>(s: &S, o: u64, what: u64, place: u64, size: u64, overlapped: u64) -> Answer {
+    s.w64(overlapped, PENDING)?;
+    s.w64(overlapped + 8, 0)?;
+    let event = s.r64(overlapped + 24)? & !1;
+    if event != 0 { crate::nt::set_event(s, event, 0, 0)?; }
+    let w = s.new_thread();
+    if w == 0 { return refuse(s, NO_MEMORY); }
+    // It never holds the runtime's lock while it waits, so it doesn't let go of it.
+    poke(w + LOCKS, 0);
+    let record = keep(W_SIZE_OF);
+    poke(record + W_OBJECT, o);
+    poke(record + W_THREAD, w);
+    poke(record + W_KIND, PIPE_WORK);
+    poke(record + W_DO, what);
+    poke(record + W_PLACE, place);
+    poke(record + W_SIZE, size);
+    poke(record + W_OVERLAPPED, overlapped);
+    poke(record + W_ROUTINE, s.t(IO_ROUTINE));
+    poke(record + W_REQUESTER, s.thread());
+    poke(record + W_FD, if what == DO_ACCEPT { peek(peek(o + P_SERVER) + R_SOCKET) } else { peek(o + FD) });
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    poke(o + P_PENDING, peek(o + P_PENDING) + 1);
+    if !s.watch(record) {
+        poke(o + COUNT, peek(o + COUNT) - 1);
+        poke(o + P_PENDING, peek(o + P_PENDING) - 1);
+        give_back(record);
+        return refuse(s, NO_MEMORY);
+    }
+    fail(s, ERROR_IO_PENDING)
+}
+
+/// What a thread of the host does for a request, from `child::watch`.
+pub fn work(record: u64) -> u64 {
+    let s = Mac { thread: peek(record + W_THREAD) };
+    let o = peek(record + W_OBJECT);
+    let (what, place, size, overlapped, fd) = (peek(record + W_DO), peek(record + W_PLACE), peek(record + W_SIZE), peek(record + W_OVERLAPPED), peek(record + W_FD));
+    let (mut status, mut n, mut taken) = (SUCCESS, 0u64, NONE_FD);
+    if what == DO_ACCEPT {
+        match s.take(fd) { Ok(f) => taken = f, Err(e) => status = from_host(e) }
+    } else {
+        match receive(&s, o, place, size) { Ok((got, more)) => { n = got; if more { status = BUFFER_OVERFLOW; } } Err(e) => status = e }
+    }
+    crate::host::mast_runtime_lock();
+    if what == DO_ACCEPT && taken != NONE_FD {
+        // Unless the handle was closed or the pipe disconnected meanwhile.
+        if peek(o + COUNT) > 1 && peek(o + FD) == NONE_FD { connected(o, taken); } else { s.close(taken); status = PIPE_BROKEN; }
+    }
+    if what == DO_READ && peek(o + FD) != fd { s.close(fd); }
+    let _ = k_files::finished(&s, o, overlapped, status, n);
+    if peek(record + W_ROUTINE) != 0 {
+        crate::sync::queue_apc(&s, peek(record + W_REQUESTER), peek(record + W_ROUTINE), win32(status), n, overlapped);
+    }
+    poke(o + P_PENDING, peek(o + P_PENDING) - 1);
+    object::release(&s, o);
+    crate::host::mast_runtime_unlock();
+    crate::host::munmap(s.t(crate::own::SCRATCH_END) - crate::own::SCRATCH_SIZE, crate::own::SCRATCH_SIZE);
+    give_back(s.thread);
+    give_back(record);
+    0
+}
+fn connected(o: u64, fd: u64) {
+    poke(o + FD, fd);
+    poke(o + P_LEFT, 0);
+    poke(o + P_STATE, peek(o + P_STATE) | CONNECTED);
+}
+
+// The server's side.
+
+pub fn ConnectNamedPipe<S: Sys>(s: &S, h: u64, overlapped: u64) -> Answer {
+    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let state = peek(o + P_STATE);
+    if state & SERVER == 0 { return fail(s, 1); }
+    if state & CONNECTED != 0 { return fail(s, ERROR_PIPE_CONNECTED); }
+    // Disconnected by the client, and not yet by the server.
+    if peek(o + FD) != NONE_FD { return fail(s, ERROR_NO_DATA); }
+    let socket = peek(peek(o + P_SERVER) + R_SOCKET);
+    if s.readable(socket, 0) {
+        // A client came before: Windows says so with an error.
+        let fd = match s.take(socket) { Ok(fd) => fd, Err(e) => return refuse(s, from_host(e)) };
+        connected(o, fd);
+        k_files::finished(s, o, overlapped, SUCCESS, 0)?;
+        return fail(s, ERROR_PIPE_CONNECTED);
+    }
+    if overlapped != 0 && state & OVERLAPPED != 0 { return begin(s, o, DO_ACCEPT, 0, 0, overlapped); }
+    if state & NOWAIT != 0 { return fail(s, ERROR_PIPE_LISTENING); }
+    let fd = match s.take(socket) { Ok(fd) => fd, Err(e) => return refuse(s, from_host(e)) };
+    if peek(o + FD) != NONE_FD { s.close(fd); return refuse(s, PIPE_BROKEN); }
+    connected(o, fd);
+    k_files::finished(s, o, overlapped, SUCCESS, 0)?;
+    Ok(1)
+}
+pub fn DisconnectNamedPipe<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if peek(o + P_STATE) & SERVER == 0 { return fail(s, 1); }
+    let fd = peek(o + FD);
+    if fd != NONE_FD {
+        s.shut(fd);
+        // A thread that reads it closes it when it wakes.
+        if peek(o + P_PENDING) == 0 { s.close(fd); }
+        poke(o + FD, NONE_FD);
+    }
+    poke(o + P_LEFT, 0);
+    poke(o + P_STATE, peek(o + P_STATE) & !CONNECTED);
+    Ok(1)
+}
+
+/// When a pipe's object goes.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    let fd = peek(o + FD);
+    if fd != NONE_FD { s.close(fd); }
+    let r = peek(o + P_SERVER);
+    if r == 0 { return; }
+    let left = peek(r + R_INSTANCES) - 1;
+    poke(r + R_INSTANCES, left);
+    if left != 0 { return; }
+    // The last instance: no one serves the pipe now.
+    s.unserve(peek(r + R_NAME), peek(r + R_SOCKET), peek(r + R_LOCK));
+    let mut at = s.p(NAMED_PIPES);
+    if at == r { s.set_p(NAMED_PIPES, peek(r + R_NEXT)); } else {
+        while at != 0 && peek(at + R_NEXT) != r { at = peek(at + R_NEXT); }
+        if at != 0 { poke(at + R_NEXT, peek(r + R_NEXT)); }
+    }
+    give_back(peek(r + R_NAME));
+    give_back(r);
+}
+
+// The client's side and both.
+
+fn wait_named<S: Sys>(s: &S, name: Wide, _timeout: u64) -> Answer {
+    let Some(rest) = pipe_name(name) else { return fail(s, ERROR_INVALID_NAME); };
+    // Without a server it fails at once, whatever the time-out; an instance that is busy is one that takes its
+    // client later here.
+    if s.served(host_name(s, rest)) { Ok(1) } else { fail(s, 2) }
+}
+pub fn WaitNamedPipeW<S: Sys>(s: &S, name: u64, timeout: u64) -> Answer { let w = s.wide(name)?; wait_named(s, w, timeout) }
+pub fn WaitNamedPipeA<S: Sys>(s: &S, name: u64, timeout: u64) -> Answer { let w = crate::k_base::narrow_in(s, name)?; wait_named(s, w, timeout) }
+
+pub fn GetNamedPipeInfo<S: Sys>(s: &S, h: u64, flags: u64, out_size: u64, in_size: u64, most: u64) -> Answer {
+    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let state = peek(o + P_STATE);
+    s.want32(flags, (if state & SERVER != 0 { 1 } else { 0 }) | (if state & MESSAGES != 0 { 4 } else { 0 }))?;
+    let sizes = peek(o + P_SIZES);
+    s.want32(out_size, if sizes == 0 { 0x10000 } else { sizes & 0xFFFFFFFF })?;
+    s.want32(in_size, if sizes == 0 { 0x10000 } else { sizes >> 32 })?;
+    let r = peek(o + P_SERVER);
+    s.want32(most, if r == 0 { 255 } else { peek(r + R_MOST) })?;
+    Ok(1)
+}
+fn handle_state<S: Sys>(s: &S, h: u64, mode: u64, instances: u64, user: u64, room: u64) -> Answer {
+    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let state = peek(o + P_STATE);
+    s.want32(mode, (if state & NOWAIT != 0 { 1 } else { 0 }) | (if state & READ_MESSAGES != 0 { 2 } else { 0 }))?;
+    let r = peek(o + P_SERVER);
+    s.want32(instances, if r == 0 { 1 } else { peek(r + R_INSTANCES) })?;
+    if user != 0 && room != 0 { s.w8(user, 0)?; }
+    Ok(1)
+}
+pub fn GetNamedPipeHandleStateW<S: Sys>(s: &S, h: u64, mode: u64, instances: u64, _count: u64, _timeout: u64, user: u64, room: u64) -> Answer {
+    let r = handle_state(s, h, mode, instances, user, 0)?;
+    if user != 0 && room != 0 { s.w16(user, 0)?; }
+    Ok(r)
+}
+pub fn GetNamedPipeHandleStateA<S: Sys>(s: &S, h: u64, mode: u64, instances: u64, _count: u64, _timeout: u64, user: u64, room: u64) -> Answer {
+    handle_state(s, h, mode, instances, user, room)
+}
+pub fn SetNamedPipeHandleState<S: Sys>(s: &S, h: u64, mode: u64, _count: u64, _timeout: u64) -> Answer {
+    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if mode == 0 { return Ok(1); }
+    let m = s.r32(mode)?;
+    let state = peek(o + P_STATE);
+    if m & 2 != 0 && state & MESSAGES == 0 { return fail(s, 87); }
+    let state = (state & !(READ_MESSAGES | NOWAIT)) | (if m & 2 != 0 { READ_MESSAGES } else { 0 }) | (if m & 1 != 0 { NOWAIT } else { 0 });
+    poke(o + P_STATE, state);
+    Ok(1)
+}
+pub fn PeekNamedPipe<S: Sys>(s: &S, h: u64, to: u64, size: u64, read: u64, available: u64, left: u64) -> Answer {
+    let o = match object::get(s, h, FILE) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if !is_pipe(o) { return crate::child::PeekNamedPipe(s, h, to, size, read, available, left); }
+    let state = peek(o + P_STATE);
+    if state & CONNECTED == 0 { return refuse(s, if state & SERVER != 0 && peek(o + FD) == NONE_FD { PIPE_LISTENING } else { PIPE_BROKEN }); }
+    if state & MESSAGES == 0 {
+        if to != 0 { s.span(to, size & 0xFFFFFFFF, WRITE)?; }
+        return match crate::child::peek_pipe(s, o, to, size) {
+            Ok((got, n)) => { s.want32(read, got)?; s.want32(available, n)?; s.want32(left, 0)?; Ok(1) }
+            Err(e) => refuse(s, e),
+        };
+    }
+    // Of a pipe of messages: what the stream has, past the sizes before each message; the buffer gets what is
+    // left of the first.
+    let fd = peek(o + FD);
+    let n = match s.waiting(fd) { Ok(n) => n, Err(e) => return refuse(s, from_host(e)) };
+    if n == 0 {
+        let probe = scratch(s, 8);
+        if let Ok(0) = s.peek_stream(fd, probe, 1) { return refuse(s, PIPE_BROKEN); }
+    }
+    let all = scratch(s, n + 8);
+    let got = if n == 0 { 0 } else { s.peek_stream(fd, all, n).unwrap_or(0) };
+    let mut at = 0u64;
+    let mut current = peek(o + P_LEFT);
+    if current == 0 && got >= 4 { current = peek32(all); at = 4; }
+    let room = if to == 0 { 0 } else { size & 0xFFFFFFFF };
+    let here = least(current, got - at);
+    let copied = least(room, here);
+    if copied != 0 {
+        let Ok(place) = s.span(to, copied, WRITE) else { return fail(s, 998); };
+        crate::own::copy(place, all + at, copied);
+    }
+    let mut data = here;
+    at += current;
+    while at + 4 <= got {
+        let length = peek32(all + at);
+        at += 4;
+        data += least(length, got - least(at, got));
+        at += length;
+    }
+    s.want32(read, copied)?;
+    s.want32(available, data)?;
+    s.want32(left, current - copied)?;
+    Ok(1)
+}
+pub fn TransactNamedPipe<S: Sys>(s: &S, h: u64, from: u64, size: u64, to: u64, room: u64, got: u64, overlapped: u64) -> Answer {
+    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if peek(o + P_STATE) & READ_MESSAGES == 0 { return fail(s, ERROR_BAD_PIPE); }
+    let Ok(source) = s.span(from, size, READ) else { return fail(s, 998); };
+    let Ok(place) = s.span(to, room, WRITE) else { return fail(s, 998); };
+    if let Err(e) = send(s, o, source, size) { return refuse(s, e); }
+    s.want32(got, 0)?;
+    let r = receive(s, o, place, room);
+    let (status, n) = match r { Ok((n, more)) => (if more { BUFFER_OVERFLOW } else { SUCCESS }, n), Err(e) => (e, 0) };
+    k_files::finished(s, o, overlapped, status, n)?;
+    s.want32(got, n)?;
+    if status == SUCCESS { Ok(1) } else { refuse(s, status) }
+}
+fn call_named<S: Sys>(s: &S, name: Wide, from: u64, size: u64, to: u64, room: u64, got: u64, timeout: u64) -> Answer {
+    let Some(rest) = pipe_name(name) else { return fail(s, ERROR_INVALID_NAME); };
+    // NMPWAIT_WAIT_FOREVER waits for a server; otherwise one has to be there within the time-out.
+    let start = s.ticks();
+    let h = loop {
+        match open(s, rest, 0xC0000000, 0) {
+            Ok(h) => break h,
+            Err(e) => {
+                let waited = (s.ticks() - start) / 10000;
+                if e != 2 || (timeout != 0xFFFFFFFF && waited >= if timeout == 0 { 50 } else { timeout }) { return fail(s, if e == 2 && waited != 0 { ERROR_SEM_TIMEOUT } else { e }); }
+                s.sleep(10000);
+            }
+        }
+    };
+    let o = pipe_of(s, h).unwrap_or(0);
+    poke(o + P_STATE, peek(o + P_STATE) | READ_MESSAGES);
+    let r = TransactNamedPipe(s, h, from, size, to, room, got, 0);
+    let error = peek32(s.t(TEB) + 0x68);
+    object::close(s, h);
+    set_last_error(s, error);
+    r
+}
+pub fn CallNamedPipeW<S: Sys>(s: &S, name: u64, from: u64, size: u64, to: u64, room: u64, got: u64, timeout: u64) -> Answer { let w = s.wide(name)?; call_named(s, w, from, size, to, room, got, timeout) }
+pub fn CallNamedPipeA<S: Sys>(s: &S, name: u64, from: u64, size: u64, to: u64, room: u64, got: u64, timeout: u64) -> Answer { let w = crate::k_base::narrow_in(s, name)?; call_named(s, w, from, size, to, room, got, timeout) }
+/// A process here runs as one user, which the client is too.
+pub fn ImpersonateNamedPipeClient<S: Sys>(s: &S, h: u64) -> Answer { match pipe_of(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
+fn process_at<S: Sys>(s: &S, h: u64, to: u64, other: bool) -> Answer {
+    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let server = peek(o + P_STATE) & SERVER != 0;
+    let id = if server == other {
+        if peek(o + P_STATE) & CONNECTED == 0 { return fail(s, ERROR_PIPE_LISTENING); }
+        let pid = s.peer(peek(o + FD));
+        if pid == 0 { return fail(s, 1); }
+        crate::child::number_of(pid)
+    } else { s.id() };
+    s.w32(to, id)?;
+    Ok(1)
+}
+pub fn GetNamedPipeClientProcessId<S: Sys>(s: &S, h: u64, to: u64) -> Answer { process_at(s, h, to, true) }
+pub fn GetNamedPipeServerProcessId<S: Sys>(s: &S, h: u64, to: u64) -> Answer { process_at(s, h, to, false) }
+pub fn GetNamedPipeClientSessionId<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match pipe_of(s, h) { Ok(_) => { s.w32(to, 1)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetNamedPipeServerSessionId<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match pipe_of(s, h) { Ok(_) => { s.w32(to, 1)?; Ok(1) } Err(e) => refuse(s, e) } }
+
+/// GetOverlappedResult of a request that may not have finished: waits for it if asked.
+pub fn wait_for<S: Sys>(s: &S, overlapped: u64, wait: bool) -> Result<bool, Fault> {
+    loop {
+        if s.r64(overlapped)? != PENDING { return Ok(true); }
+        if !wait { set_last_error(s, ERROR_IO_INCOMPLETE); return Ok(false); }
+        let event = s.r64(overlapped + 24)? & !1;
+        match object::get(s, event, object::EVENT) {
+            Ok(e) => { let _ = crate::sync::wait(s, crate::sync::one(s, e), 1, false, crate::sync::FOREVER, false); }
+            // Without an event it looks again in a while.
+            Err(_) => s.sleep(10000),
+        }
+    }
+}

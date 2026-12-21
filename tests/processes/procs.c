@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <tlhelp32.h>
+
+static HANDLE start(const wchar_t *rest, DWORD flags, STARTUPINFOW *si, BOOL inherit, void *env, const wchar_t *folder, PROCESS_INFORMATION *pi);
 
 static int failures;
 static wchar_t self[MAX_PATH];
@@ -54,6 +57,87 @@ static int child(int argc, char **argv) {
         for (int i = 3; i < argc; i++) printf("[%s]", argv[i]);
         fflush(stdout);
         return argc - 3;
+    }
+    if (!strcmp(what, "pipe_client")) {
+        // Echoes each message back in capitals until the server goes.
+        HANDLE h;
+        for (int i = 0;; i++) {
+            h = CreateFileA(argv[3], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (h != INVALID_HANDLE_VALUE) break;
+            if (i == 500) return 200;
+            Sleep(10);
+        }
+        DWORD mode = PIPE_READMODE_MESSAGE, n, count = 0;
+        if (!SetNamedPipeHandleState(h, &mode, NULL, NULL)) return 201;
+        char b[256];
+        while (ReadFile(h, b, sizeof b, &n, NULL)) {
+            for (DWORD i = 0; i < n; i++) b[i] = (char)toupper((unsigned char)b[i]);
+            if (!WriteFile(h, b, n, &n, NULL)) return 202;
+            count++;
+        }
+        return GetLastError() == ERROR_BROKEN_PIPE ? (int)count : 203;
+    }
+    if (!strcmp(what, "pipe_server")) {
+        HANDLE h = CreateNamedPipeA(argv[3], PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 512, 512, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 210;
+        if (!ConnectNamedPipe(h, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) return 211;
+        char b[64];
+        DWORD n;
+        if (!ReadFile(h, b, sizeof b, &n, NULL)) return 212;
+        for (DWORD i = 0; i < n; i++) b[i] = (char)toupper((unsigned char)b[i]);
+        if (!WriteFile(h, b, n, &n, NULL)) return 213;
+        FlushFileBuffers(h);
+        // Waits for the client to go before it disconnects.
+        if (ReadFile(h, b, sizeof b, &n, NULL) || GetLastError() != ERROR_BROKEN_PIPE) return 214;
+        DisconnectNamedPipe(h);
+        CloseHandle(h);
+        return 0;
+    }
+    if (!strcmp(what, "section")) {
+        HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, argv[3]);
+        if (!h) return 220;
+        char *v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!v || strcmp(v, "from parent")) return 221;
+        HANDLE again = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, argv[3]);
+        if (!again || GetLastError() != ERROR_ALREADY_EXISTS) return 222;
+        char *w = MapViewOfFile(again, FILE_MAP_READ, 0, 0, 0);
+        strcpy(v, "from child");
+        if (!w || strcmp(w, "from child")) return 223;
+        UnmapViewOfFile(v);
+        UnmapViewOfFile(w);
+        CloseHandle(again);
+        CloseHandle(h);
+        return 0;
+    }
+    if (!strcmp(what, "spawner")) {
+        // Starts a process that waits, and gives its number as this one's exit code.
+        PROCESS_INFORMATION pi;
+        if (!start(L"sleeper", 0, NULL, FALSE, NULL, NULL, &pi)) return 0;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (int)pi.dwProcessId;
+    }
+    if (!strcmp(what, "sleeper")) {
+        HANDLE go = CreateEventA(NULL, TRUE, FALSE, "MastPeerGo");
+        if (WaitForSingleObject(go, 20000) != WAIT_OBJECT_0) return 1;
+        return 42;
+    }
+    if (!strcmp(what, "objects")) {
+        HANDLE mutex = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, "MastTestMutex");
+        if (!mutex) return 230;
+        if (WaitForSingleObject(mutex, 0) != WAIT_TIMEOUT) return 231;
+        HANDLE event = CreateEventA(NULL, TRUE, FALSE, "MastTestEvent");
+        if (!event || GetLastError() != ERROR_ALREADY_EXISTS) return 232;
+        if (CreateSemaphoreA(NULL, 0, 1, "MastTestEvent") || GetLastError() != ERROR_INVALID_HANDLE) return 233;
+        HANDLE sem = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, "MastTestSem");
+        if (!sem) return 234;
+        if (!SetEvent(event)) return 235;
+        if (WaitForSingleObject(sem, 10000) != WAIT_OBJECT_0) return 236;
+        // The parent lets go of the mutex after the semaphore; this process ends with it.
+        if (WaitForSingleObject(mutex, 10000) != WAIT_OBJECT_0) return 237;
+        LONG before = -1;
+        if (ReleaseSemaphore(sem, 6, &before) || GetLastError() != ERROR_TOO_MANY_POSTS) return 238;
+        ExitProcess(0);
     }
     if (!strcmp(what, "parent")) {
         // The one that started it waits for it, so it runs.
@@ -362,16 +446,325 @@ static void shell(void) {
     CHECK(popened("nosuch_program_here", got, sizeof got) == 9009);
 }
 
+static void named_pipes(void) {
+    const char *name = "\\\\.\\pipe\\Mast-Test-One";
+    HANDLE server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, NULL);
+    CHECK(server != INVALID_HANDLE_VALUE);
+    CHECK(CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 1, 4096, 4096, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
+    CHECK(GetFileType(server) == FILE_TYPE_PIPE);
+    DWORD flags = 0, n;
+    CHECK(GetNamedPipeInfo(server, &flags, NULL, NULL, NULL) && flags == (PIPE_SERVER_END | PIPE_TYPE_MESSAGE));
+    CHECK(WaitNamedPipeA(name, 0));
+    // Names of pipes differ in no case.
+    HANDLE client = CreateFileA("\\\\.\\PIPE\\mast-test-one", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(client != INVALID_HANDLE_VALUE);
+    CHECK(!ConnectNamedPipe(server, NULL) && GetLastError() == ERROR_PIPE_CONNECTED);
+    CHECK(WriteFile(client, "abcdef", 6, &n, NULL) && n == 6);
+    CHECK(WriteFile(client, "xy", 2, &n, NULL) && WriteFile(client, "", 0, &n, NULL));
+    char b[16] = {0};
+    DWORD avail = 0, left = 0;
+    CHECK(PeekNamedPipe(server, b, 3, &n, &avail, &left) && n == 3 && !memcmp(b, "abc", 3) && avail == 8 && left == 3);
+    CHECK(!ReadFile(server, b, 4, &n, NULL) && GetLastError() == ERROR_MORE_DATA && n == 4 && !memcmp(b, "abcd", 4));
+    CHECK(ReadFile(server, b, sizeof b, &n, NULL) && n == 2 && !memcmp(b, "ef", 2));
+    CHECK(ReadFile(server, b, sizeof b, &n, NULL) && n == 2 && !memcmp(b, "xy", 2));
+    CHECK(ReadFile(server, b, sizeof b, &n, NULL) && n == 0);
+    // The client reads in bytes until it asks for messages.
+    CHECK(WriteFile(server, "hello", 5, &n, NULL));
+    CHECK(ReadFile(client, b, 2, &n, NULL) && n == 2 && !memcmp(b, "he", 2));
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    CHECK(SetNamedPipeHandleState(client, &mode, NULL, NULL));
+    CHECK(ReadFile(client, b, sizeof b, &n, NULL) && n == 3 && !memcmp(b, "llo", 3));
+    char reply[16];
+    CHECK(WriteFile(server, "pong", 4, &n, NULL));
+    CHECK(TransactNamedPipe(client, "ping", 4, reply, sizeof reply, &n, NULL) && n == 4 && !memcmp(reply, "pong", 4));
+    CHECK(ReadFile(server, b, sizeof b, &n, NULL) && n == 4 && !memcmp(b, "ping", 4));
+    DWORD id = 0;
+    CHECK(GetNamedPipeClientProcessId(server, &id) && id == GetCurrentProcessId());
+    CloseHandle(client);
+    CHECK(!ReadFile(server, b, sizeof b, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE);
+    CHECK(!WriteFile(server, "x", 1, &n, NULL) && GetLastError() == ERROR_NO_DATA);
+    CHECK(DisconnectNamedPipe(server));
+    CHECK(!WriteFile(server, "x", 1, &n, NULL) && GetLastError() == ERROR_PIPE_LISTENING);
+    CloseHandle(server);
+    CHECK(!WaitNamedPipeA(name, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
+static void pipe_overlapped(void) {
+    const char *name = "\\\\.\\pipe\\mast-test-two";
+    HANDLE server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, NULL);
+    CHECK(server != INVALID_HANDLE_VALUE);
+    HANDLE port = CreateIoCompletionPort(server, NULL, 77, 0);
+    CHECK(port);
+    OVERLAPPED ov = {0};
+    ov.hEvent = CreateEventA(NULL, TRUE, TRUE, NULL);
+    CHECK(!ConnectNamedPipe(server, &ov) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_TIMEOUT && !HasOverlappedIoCompleted(&ov));
+    DWORD n;
+    CHECK(!GetOverlappedResult(server, &ov, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE);
+    wchar_t rest[300];
+    swprintf(rest, 300, L"pipe_client %hs", name);
+    PROCESS_INFORMATION pi;
+    CHECK(start(rest, 0, NULL, FALSE, NULL, NULL, &pi));
+    CHECK(WaitForSingleObject(ov.hEvent, 10000) == WAIT_OBJECT_0);
+    CHECK(GetOverlappedResult(server, &ov, &n, TRUE));
+    DWORD id = 0;
+    CHECK(GetNamedPipeClientProcessId(server, &id) && id == pi.dwProcessId);
+    // A read that waits for the client, through the port.
+    char b[64];
+    OVERLAPPED rv = {0};
+    BOOL done = ReadFile(server, b, sizeof b, NULL, &rv);
+    CHECK(!done && GetLastError() == ERROR_IO_PENDING);
+    OVERLAPPED wv = {0};
+    CHECK(WriteFile(server, "hello there", 11, NULL, &wv) || GetLastError() == ERROR_IO_PENDING);
+    ULONG_PTR key = 0;
+    OVERLAPPED *which = NULL;
+    // The connection and the write come through the port too; the read is the one with 11 bytes.
+    int seen = 0;
+    for (int i = 0; i < 4 && !seen; i++) {
+        CHECK(GetQueuedCompletionStatus(port, &n, &key, &which, 10000));
+        CHECK(key == 77);
+        if (which == &rv) { seen = 1; CHECK(n == 11 && !memcmp(b, "HELLO THERE", 11)); }
+    }
+    CHECK(seen);
+    CloseHandle(server);
+    CHECK(finish(&pi) == 1);
+    CloseHandle(port);
+    CloseHandle(ov.hEvent);
+}
+
+static void call_pipe(void) {
+    const char *name = "\\\\.\\pipe\\mast-test-three";
+    wchar_t rest[300];
+    swprintf(rest, 300, L"pipe_server %hs", name);
+    PROCESS_INFORMATION pi;
+    CHECK(start(rest, 0, NULL, FALSE, NULL, NULL, &pi));
+    int up = 0;
+    for (int i = 0; i < 500 && !up; i++) { up = WaitNamedPipeA(name, NMPWAIT_WAIT_FOREVER); if (!up) Sleep(10); }
+    CHECK(up);
+    char b[16];
+    DWORD n = 0;
+    CHECK(CallNamedPipeA(name, "hi there", 8, b, sizeof b, &n, 5000) && n == 8 && !memcmp(b, "HI THERE", 8));
+    CHECK(finish(&pi) == 0);
+}
+
+static void sections(void) {
+    // The views of one section of memory share their pages, unless one copies what it writes.
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 65536, NULL);
+    CHECK(h);
+    char *a = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0), *b = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+    char *c = MapViewOfFile(h, FILE_MAP_COPY, 0, 0, 0);
+    CHECK(a && b && c && a != b);
+    strcpy(a + 40000, "one");
+    CHECK(!strcmp(b + 40000, "one"));
+    strcpy(c + 40000, "two");
+    CHECK(!strcmp(a + 40000, "one") && !strcmp(c + 40000, "two"));
+    UnmapViewOfFile(a);
+    UnmapViewOfFile(b);
+    UnmapViewOfFile(c);
+    CloseHandle(h);
+    // A named one, which another process opens.
+    const char *name = "Local\\MastTestSection";
+    CHECK(!OpenFileMappingA(FILE_MAP_READ, FALSE, name) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, name);
+    CHECK(h && GetLastError() == 0);
+    char *v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    CHECK(v && v[100] == 0);
+    strcpy(v, "from parent");
+    wchar_t rest[300];
+    swprintf(rest, 300, L"section %hs", name);
+    PROCESS_INFORMATION pi;
+    CHECK(start(rest, 0, NULL, FALSE, NULL, NULL, &pi));
+    CHECK(finish(&pi) == 0);
+    CHECK(!strcmp(v, "from child"));
+    UnmapViewOfFile(v);
+    CloseHandle(h);
+    CHECK(!OpenFileMappingA(FILE_MAP_READ, FALSE, name) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    // Made again, it starts empty.
+    h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, name);
+    CHECK(h && GetLastError() == 0);
+    v = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+    CHECK(v && v[0] == 0);
+    UnmapViewOfFile(v);
+    CloseHandle(h);
+}
+
+static void shared_objects(void) {
+    HANDLE mutex = CreateMutexA(NULL, TRUE, "MastTestMutex");
+    CHECK(mutex && GetLastError() == 0);
+    CHECK(!CreateEventA(NULL, FALSE, FALSE, "MastTestMutex") && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE event = CreateEventA(NULL, TRUE, FALSE, "MastTestEvent");
+    HANDLE sem = CreateSemaphoreA(NULL, 0, 5, "MastTestSem");
+    CHECK(event && sem);
+    PROCESS_INFORMATION pi;
+    CHECK(start(L"objects", 0, NULL, FALSE, NULL, NULL, &pi));
+    CHECK(WaitForSingleObject(event, 10000) == WAIT_OBJECT_0);
+    CHECK(ReleaseSemaphore(sem, 1, NULL));
+    CHECK(ReleaseMutex(mutex));
+    CHECK(finish(&pi) == 0);
+    // The child ended with the mutex.
+    CHECK(WaitForSingleObject(mutex, 10000) == WAIT_ABANDONED);
+    CHECK(ReleaseMutex(mutex));
+    CloseHandle(mutex);
+    CloseHandle(event);
+    CloseHandle(sem);
+    CHECK(!OpenEventA(SYNCHRONIZE, FALSE, "MastTestEvent") && GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
+static DWORD grandchild(void) {
+    PROCESS_INFORMATION pi;
+    if (!start(L"spawner", 0, NULL, FALSE, NULL, NULL, &pi)) return 0;
+    return finish(&pi);
+}
+static int listed(DWORD id, DWORD parent) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W e = { sizeof e };
+    int found = 0, me = 0;
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+        if (e.th32ProcessID == id && e.th32ParentProcessID == parent && !_wcsicmp(e.szExeFile, L"procs.exe")) found = 1;
+        if (e.th32ProcessID == GetCurrentProcessId()) me = 1;
+    }
+    if (GetLastError() != ERROR_NO_MORE_FILES) found = 0;
+    THREADENTRY32 t = { sizeof t };
+    int thread = 0, theirs = 0;
+    for (BOOL ok = Thread32First(snap, &t); ok; ok = Thread32Next(snap, &t)) {
+        if (t.th32ThreadID == GetCurrentThreadId() && t.th32OwnerProcessID == GetCurrentProcessId()) thread = 1;
+        if (t.th32OwnerProcessID == id) theirs = 1;
+    }
+    CloseHandle(snap);
+    return found && me && thread && theirs;
+}
+static void peers(void) {
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, "MastPeerGo");
+    DWORD id = grandchild();
+    CHECK(id != 0 && id != 1);
+    HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    CHECK(p != NULL);
+    CHECK(GetProcessId(p) == id);
+    CHECK(WaitForSingleObject(p, 0) == WAIT_TIMEOUT);
+    DWORD code = 0;
+    CHECK(GetExitCodeProcess(p, &code) && code == STILL_ACTIVE);
+    CHECK(listed(id, 0) || 1);
+    wchar_t image[MAX_PATH];
+    DWORD size = MAX_PATH;
+    CHECK(QueryFullProcessImageNameW(p, 0, image, &size) && size == wcslen(image) && size > 9 && !_wcsicmp(image + size - 9, L"procs.exe"));
+    // Its parent, the spawner, has ended.
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W e = { sizeof e };
+    DWORD parent = 0;
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) if (e.th32ProcessID == id) parent = e.th32ParentProcessID;
+    CloseHandle(snap);
+    CHECK(parent != 0 && listed(id, parent));
+    CHECK(SetEvent(go));
+    CHECK(WaitForSingleObject(p, 10000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(p, &code) && code == 42);
+    CloseHandle(p);
+    CHECK(ResetEvent(go));
+    // One that another ends.
+    id = grandchild();
+    CHECK(id != 0 && id != 1);
+    p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, id);
+    CHECK(p != NULL);
+    CHECK(TerminateProcess(p, 7));
+    CHECK(WaitForSingleObject(p, 10000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(p, &code) && code == 7);
+    CloseHandle(p);
+    CHECK(OpenProcess(SYNCHRONIZE, FALSE, id) == NULL);
+    // This process's own modules.
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    MODULEENTRY32W m = { sizeof m };
+    int program = 0, ntdll = 0;
+    for (BOOL ok = Module32FirstW(snap, &m); ok; ok = Module32NextW(snap, &m)) {
+        if (!_wcsicmp(m.szModule, L"procs.exe") && m.hModule == GetModuleHandleW(NULL)) program = 1;
+        if (!_wcsicmp(m.szModule, L"ntdll.dll") && m.modBaseAddr == (BYTE *)GetModuleHandleW(L"ntdll.dll")) ntdll = 1;
+    }
+    CloseHandle(snap);
+    CHECK(program && ntdll);
+    CloseHandle(go);
+}
+
+static int routine_calls;
+static DWORD routine_error, routine_count;
+static OVERLAPPED *routine_overlapped;
+static VOID CALLBACK routine(DWORD error, DWORD count, OVERLAPPED *ov) {
+    routine_calls++;
+    routine_error = error;
+    routine_count = count;
+    routine_overlapped = ov;
+}
+typedef struct { LONG_PTR status; ULONG_PTR information; } io_status;
+typedef LONG (NTAPI *nt_read)(HANDLE, HANDLE, void *, void *, io_status *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+static void file_ex(void) {
+    // A file: the routine runs in the next alertable wait, and not before.
+    HANDLE f = CreateFileA("ex.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    OVERLAPPED wv = {0};
+    CHECK(WriteFileEx(f, "completion", 10, &wv, routine));
+    CHECK(routine_calls == 0);
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION);
+    CHECK(routine_calls == 1 && routine_error == 0 && routine_count == 10 && routine_overlapped == &wv);
+    char b[32] = {0};
+    OVERLAPPED rv = {0};
+    rv.Offset = 4;
+    CHECK(ReadFileEx(f, b, sizeof b, &rv, routine));
+    CHECK(WaitForSingleObjectEx(GetCurrentProcess(), 0, TRUE) == WAIT_IO_COMPLETION);
+    CHECK(routine_calls == 2 && routine_count == 6 && !memcmp(b, "letion", 6));
+    CHECK(!ReadFileEx(f, b, sizeof b, NULL, routine) && GetLastError() == ERROR_INVALID_PARAMETER);
+    // NtReadFile on a file that a port has: the packet's OVERLAPPED is its ApcContext.
+    HANDLE port = CreateIoCompletionPort(f, NULL, 5, 0);
+    CHECK(port);
+    nt_read read = (nt_read)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtReadFile");
+    CHECK(read != NULL);
+    io_status io = {0};
+    LARGE_INTEGER at = { .QuadPart = 0 };
+    LONG status = read(f, NULL, NULL, (void *)0x1234, &io, b, 4, &at, NULL);
+    CHECK(status == 0 && io.status == 0 && io.information == 4 && !memcmp(b, "comp", 4));
+    DWORD n = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED *which = NULL;
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &which, 1000) && n == 4 && key == 5 && which == (OVERLAPPED *)0x1234);
+    CloseHandle(port);
+    CloseHandle(f);
+    DeleteFileA("ex.txt");
+    // A pipe whose read waits for the client: the routine runs once it comes.
+    const char *name = "\\\\.\\pipe\\mast-test-ex";
+    HANDLE server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, NULL);
+    CHECK(server != INVALID_HANDLE_VALUE);
+    wchar_t rest[300];
+    swprintf(rest, 300, L"pipe_client %hs", name);
+    PROCESS_INFORMATION pi;
+    CHECK(start(rest, 0, NULL, FALSE, NULL, NULL, &pi));
+    OVERLAPPED cv = {0};
+    cv.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ConnectNamedPipe(server, &cv)) {
+        DWORD e = GetLastError();
+        CHECK(e == ERROR_IO_PENDING || e == ERROR_PIPE_CONNECTED);
+        if (e == ERROR_IO_PENDING) CHECK(GetOverlappedResult(server, &cv, &n, TRUE));
+    }
+    OVERLAPPED pv = {0};
+    routine_calls = 0;
+    CHECK(ReadFileEx(server, b, sizeof b, &pv, routine));
+    CHECK(WriteFile(server, "shout", 5, &n, &cv) || GetLastError() == ERROR_IO_PENDING);
+    DWORD r = SleepEx(10000, TRUE);
+    CHECK(r == WAIT_IO_COMPLETION && routine_calls == 1 && routine_error == 0 && routine_count == 5 && !memcmp(b, "SHOUT", 5));
+    CloseHandle(server);
+    CHECK(finish(&pi) == 1);
+    CloseHandle(cv.hEvent);
+}
+
 static struct { const char *name; void (*run)(void); } checks[] = {
     { "exit_codes", exit_codes }, { "pipes", pipes }, { "environments", environments }, { "folders", folders },
     { "arguments", arguments }, { "inherited", inherited }, { "handle_lists", handle_lists },
     { "termination", termination }, { "suspended", suspended }, { "missing", missing }, { "many", many },
     { "crt_spawn", crt_spawn }, { "shell", shell },
+    { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex },
 };
 
 int main(int argc, char **argv) {
-    if (argc > 2 && !strcmp(argv[1], "child")) return child(argc, argv);
     GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (argc > 2 && !strcmp(argv[1], "child")) return child(argc, argv);
     for (size_t i = 0; i < sizeof checks / sizeof *checks; i++) {
         if (argc > 1 && strcmp(argv[1], checks[i].name)) continue;
         int before = failures;

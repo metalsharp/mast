@@ -56,7 +56,9 @@ const B_SHOW: u64 = 40;
 const B_PLACE: u64 = 48;
 const B_STANDARD: u64 = 104;
 const B_COUNT: u64 = 128;
-const B_TEXTS: u64 = 136;
+/// The descriptor of its record for the session, see `peers`, or 0.
+const B_RECORD: u64 = 136;
+const B_TEXTS: u64 = 144;
 const MAGIC: u64 = 0x314854524942534D;
 /// Each handle it inherits: its value, the descriptor, the device, the access and whether it seeks.
 const INHERITED: u64 = 40;
@@ -176,6 +178,8 @@ fn descriptor<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
     let o = match object::get(s, h, FILE) { Ok(o) => o, Err(_) => return None };
     let device = peek(o + DEVICE);
     if device == NULL_DEVICE { return Some((0xFFFFFFFF, device, o)); }
+    // A connected end of a named pipe goes as a stream.
+    if device == crate::path::PIPE_DEVICE { return if peek(o + FD) != 0xFFFFFFFFFFFFFFFF { Some((peek(o + FD), 0, o)) } else { None }; }
     if device != 0 && device != CONSOLE_IN && device != CONSOLE_OUT { return None; }
     if peek(o + STATE) & file::IS_FOLDER != 0 { return None; }
     Some((peek(o + FD), device, o))
@@ -295,6 +299,9 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
         b.u64(h);
     }
     b.u64(count);
+    // Its record, which it holds from its start: a process that opens it can't miss it.
+    let record = crate::peers::prepare(s, image);
+    match record { Some((fd, _, _)) => { fds.u64(fd); fds.u64(FIRST_FD + count); b.u64(FIRST_FD + count); } None => b.u64(0) }
     let text = |b: &mut Buffer<S>, w: Wide| { b.u64(w.count); b.wide(w); };
     text(&mut b, image);
     text(&mut b, line);
@@ -322,7 +329,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     let id = spawn(s, fds.at, fds.size / 16);
     s.close(report_in);
     s.close(birth_out);
-    let id = match id { Ok(id) => id, Err(e) => { s.close(report); s.close(birth); return Err(e); } };
+    let id = match id { Ok(id) => id, Err(e) => { crate::peers::unprepare(s, record); s.close(report); s.close(birth); return Err(e); } };
     // The process reads it before anything else, so the pipe takes all of it.
     let _ = s.write(birth, b.at, b.size, None);
 
@@ -337,6 +344,8 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     poke(t + CODE, crate::nt::STILL_ACTIVE);
     poke(t + PROCESS_OF, p);
     poke(t + object::BORN, s.now());
+    // Its record is there as CreateProcess returns, before the process itself gets to it.
+    crate::peers::created(s, p, id, number, record);
     if start.flags & CREATE_SUSPENDED != 0 { poke(t + GO, birth + 1); } else { s.close(birth); }
     // The watcher holds both until the process ends.
     poke(p + COUNT, 1);
@@ -344,7 +353,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     poke(p + NEXT_CHILD, s.p(CHILDREN));
     s.set_p(CHILDREN, p);
     let w = s.new_thread();
-    let record = keep(32);
+    let record = keep(40);
     poke(record, p);
     poke(record + 8, report);
     poke(record + 16, id);
@@ -399,6 +408,7 @@ fn unlink<S: Sys>(s: &S, p: u64) {
 /// What a thread of the host runs for each process this one starts: it waits for its exit code, and then sets its
 /// objects. It runs without the runtime's lock until then.
 pub fn watch(record: u64) -> u64 {
+    if peek(record + 32) == crate::named_pipe::PIPE_WORK { return crate::named_pipe::work(record); }
     let s = Mac { thread: peek(record + 24) };
     let (p, report, id) = (peek(record), peek(record + 8), peek(record + 16));
     let b = scratch(&s, 8);
@@ -507,6 +517,9 @@ pub fn texts(b: u64) -> [Wide; 7] {
     all
 }
 fn handles_at(b: u64) -> u64 { let t = texts(b); t[6].at + t[6].count }
+
+/// The descriptor of the record that the process that started this one made for it, or 0.
+pub fn record_fd<S: Sys>(s: &S) -> u64 { if s.p(BIRTH) == 0 { 0 } else { peek(s.p(BIRTH) + B_RECORD) } }
 
 /// The program that this process runs, as the one that started it found it.
 pub fn image(s: &Mac) -> Option<Wide> { if s.p(BIRTH) == 0 { None } else { Some(texts(s.p(BIRTH))[0]) } }

@@ -21,7 +21,7 @@ use crate::host;
 use crate::launch::words;
 use crate::mac::{self, Mac};
 use crate::module;
-use crate::own::{Buffer, copy, same, scratch};
+use crate::own::{Buffer, Wide, copy, same, scratch};
 use crate::pe;
 use crate::state::*;
 
@@ -112,7 +112,9 @@ fn wanted(s: &Mac) -> bool {
 /// The modules that are the program's own, not Mast's.
 fn own_module(m: u64) -> bool { peek(m + module::STATE) & module::SYSTEM == 0 }
 
-/// The key of an image as mapped: a text of at most NAME_ROOM bytes, and its length. None if it isn't readable.
+/// The key of an image: a text of at most NAME_ROOM bytes, and its length. None if it isn't readable. It is the
+/// same wherever the image was mapped: its executable sections are taken as they would be at its preferred base,
+/// and the translations move with the image when they load, see `x86_load`.
 fn key(s: &Mac, m: u64) -> Option<(u64, u64)> {
     let (base, size) = (peek(m + module::BASE), peek(m + module::SIZE));
     let Ok(h) = pe::headers(base, size, size) else { return None; };
@@ -129,7 +131,16 @@ fn key(s: &Mac, m: u64) -> Option<(u64, u64)> {
         if flags & 0x20000000 != 0 && at < size && virtual_size != 0 {
             let n = if virtual_size > size - at { size - at } else { virtual_size };
             hashes.reserve(32);
-            host::CC_SHA256(base + at, n, hashes.at + hashes.size);
+            if base == h.base {
+                host::CC_SHA256(base + at, n, hashes.at + hashes.size);
+            } else {
+                let copy_at = mac::large(n);
+                copy(copy_at, base + at, n);
+                let good = pe::unrelocate(s, pe::Image { base, size }, h.base, at, n, copy_at);
+                if good { host::CC_SHA256(copy_at, n, hashes.at + hashes.size); }
+                host::munmap(copy_at, n);
+                if !good { return None; }
+            }
             hashes.size += 32;
         }
         i += 1;
@@ -138,8 +149,6 @@ fn key(s: &Mac, m: u64) -> Option<(u64, u64)> {
     host::CC_SHA256(hashes.at, hashes.size, digest);
     let mut b = Buffer::new(s);
     for k in 0..32u64 { b.hex(peek8(digest + k), 2, false); }
-    b.text(b"-");
-    b.hex(base, 16, false);
     b.text(b"-v");
     b.number(host::x86_version(), false);
     let at = b.ended();
@@ -168,17 +177,18 @@ pub fn use_cached(s: &Mac) -> bool {
         let m = module::nth(s, i);
         i += 1;
         if !own_module(m) { continue; }
-        let Some((name, length)) = key(s, m) else { continue; };
-        if secret == 0 || !take(s, fd, secret, name, length, peek(m + module::BASE)) { missing = true; }
+        let Some((name, length)) = key(s, m) else { let w = words(s, b"no key"); say(s, m, peek(m + module::BASE), w, 6, 0, 0); continue; };
+        if secret == 0 || !take(s, fd, secret, name, length, m) { missing = true; }
     }
     host::close(fd);
     missing
 }
 
 /// Reads, checks and loads one file. False if there is none or it isn't good, and then it is removed.
-fn take(s: &Mac, fd: u64, secret: u64, name: u64, length: u64, base: u64) -> bool {
+fn take(s: &Mac, fd: u64, secret: u64, name: u64, length: u64, m: u64) -> bool {
+    let base = peek(m + module::BASE);
     let file = host::openat(fd, name, O_READ | 0x1000000, 0) & 0xFFFFFFFF;
-    if file == 0xFFFFFFFF { return false; }
+    if file == 0xFFFFFFFF { let w = words(s, b"no translation in the cache, key "); say(s, m, base, w, crate::launch::length(w), name, length); return false; }
     let stat = scratch(s, 144);
     let size = if host::fstat(file, stat) & 0xFFFFFFFF == 0 { peek(stat + 96) } else { 0 };
     if size < PAYLOAD || size > MOST_FILE { host::close(file); host::unlinkat(fd, name, 0); return false; }
@@ -200,20 +210,75 @@ fn take(s: &Mac, fd: u64, secret: u64, name: u64, length: u64, base: u64) -> boo
     let blocks = if good { host::x86_load(s.thread, at + PAYLOAD, size - PAYLOAD, base) } else { 0 };
     host::munmap(at, size);
     if !good { host::unlinkat(fd, name, 0); }
-    // MAST_TRANSLATIONS_SAY tells what was taken and what was refused, for tests.
-    let say = host::getenv(words(s, b"MAST_TRANSLATIONS_SAY"));
-    if say != 0 && peek8(say) != 0 {
-        let mut b = Buffer::new(s);
-        if good { b.number(blocks, false); b.text(b" blocks from the translation cache"); } else { b.text(b"a translation that failed its check, removed"); }
-        s.tell(b.at, b.size);
-    }
+    let mut b = Buffer::new(s);
+    if good { b.number(blocks, false); b.text(b" blocks from the translation cache"); } else { b.text(b"a translation that failed its check, removed"); }
+    say(s, m, base, b.at, b.size, 0, 0);
     let taken = blocks != 0;
     taken
 }
 
-/// In mast-translate: translates each of the program's images that has no file, and writes its file.
+/// MAST_TRANSLATIONS_SAY tells what was taken, refused or missing, for tests: what, for which image, whether it
+/// is away from its preferred base, which the translation then moved to, and a key if there is one.
+fn say(s: &Mac, m: u64, base: u64, what: u64, what_size: u64, key: u64, length: u64) {
+    let said = host::getenv(words(s, b"MAST_TRANSLATIONS_SAY"));
+    if said == 0 || peek8(said) == 0 { return; }
+    let mut b = Buffer::new(s);
+    b.bytes(what, what_size);
+    if length != 0 { b.bytes(key, length); }
+    b.text(b" for ");
+    let n = Wide { at: peek(m + module::NAME), count: peek(m + module::NAME + 8) };
+    let mut k = 0u64;
+    while k < n.count { b.byte(n.get(k) & 0x7F); k += 1; }
+    if let Ok(h) = pe::headers(base, peek(m + module::SIZE), peek(m + module::SIZE)) { if h.base != base { b.text(b", moved"); } }
+    s.tell(b.at, b.size);
+}
+
+/// LoadLibrary brought images, from module number `from` on: those in the cache are loaded, and mast-translate is
+/// started for the others, which it loads as this process did, see MAST_TRANSLATE_ALSO.
+pub fn loaded_later(s: &Mac, from: u64) {
+    if !wanted(s) || s.p(GIVEN_ARGUMENTS) == 0 { return; }
+    let Some(fd) = folder(s) else { return; };
+    let secret = secret(s);
+    let mut also = Buffer::new(s);
+    also.text(b"MAST_TRANSLATE_ALSO=");
+    let mut missed = false;
+    let mut i = from;
+    while i < s.p(MODULE_COUNT) {
+        let m = module::nth(s, i);
+        i += 1;
+        if !own_module(m) { continue; }
+        let Some((name, length)) = key(s, m) else { continue; };
+        if secret != 0 && take(s, fd, secret, name, length, m) { continue; }
+        // The paths of those that missed, in UTF-8, apart by |, which no path of Windows has.
+        if missed { also.byte(124); }
+        let (at, n, _) = crate::text::narrow(s, crate::text::UTF8, module::full_path(m), 63);
+        also.bytes(at, n);
+        missed = true;
+    }
+    host::close(fd);
+    if missed { start_translating(s, s.p(GIVEN_ARGUMENTS), s.p(GIVEN_ENVIRONMENT), also.ended()); }
+}
+
+/// In mast-translate: translates each of the program's images that has no file, and writes its file. The images
+/// that MAST_TRANSLATE_ALSO names are loaded first.
 pub fn make(s: &Mac) -> u64 {
     if !wanted(s) { return 0; }
+    let also = host::getenv(words(s, b"MAST_TRANSLATE_ALSO"));
+    if also != 0 {
+        let size = crate::launch::length(also);
+        let mut start = 0u64;
+        let mut k = 0u64;
+        while k <= size {
+            if k == size || peek8(also + k) == 124 {
+                if k > start {
+                    let (path, _) = crate::text::widen(s, crate::text::UTF8, also + start, k - start);
+                    let _ = module::bring_only(s, path);
+                }
+                start = k + 1;
+            }
+            k += 1;
+        }
+    }
     let Some(fd) = folder(s) else { return 1; };
     let secret = secret(s);
     if secret == 0 { host::close(fd); return 1; }
@@ -295,7 +360,7 @@ fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
 
 /// Starts mast-host again to translate, at utility priority, with the arguments this one had. With
 /// MAST_TRANSLATE_WAIT set, waits for it.
-pub fn start_translating(s: &Mac, arguments: u64, environment: u64) {
+pub fn start_translating(s: &Mac, arguments: u64, environment: u64, also: u64) {
     let mut a = Buffer::new(s);
     for i in 0..5u64 { a.u64(peek(arguments + 8 * i)); }
     a.u64(words(s, b"-"));
@@ -304,6 +369,7 @@ pub fn start_translating(s: &Mac, arguments: u64, environment: u64) {
     let mut p = environment;
     while peek(p) != 0 { e.u64(peek(p)); p += 8; }
     e.u64(words(s, b"MAST_TRANSLATE=1"));
+    if also != 0 { e.u64(also); }
     e.u64(0);
     let attributes = scratch(s, 8);
     let id = scratch(s, 8);

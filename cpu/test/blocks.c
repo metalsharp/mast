@@ -13,6 +13,8 @@
 #define CODE 0x800001000ull
 #define DATA 0x800003000ull
 #define VECTORS 0x100
+// With MOVED, the image of the code and its data is translated 64 KB higher and loaded here.
+#define BY 0x10000ull
 
 uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
 
@@ -39,13 +41,18 @@ static void prepare(uint64_t *state, const uint8_t *code, size_t size, const uin
 int main(void) {
     static char line[1 << 16];
     static uint8_t saved[1 << 20];
-    int ahead = getenv("AHEAD") != NULL;
+    int ahead = getenv("AHEAD") != NULL, moved = getenv("MOVED") != NULL;
     long loaded = 0;
     uint8_t *memory = mmap((void *)(CODE & ~0x3FFFull), 0x4000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
     if (memory == MAP_FAILED) return perror("mmap"), 1;
     pages[CODE >> 32] = (uint64_t)part;
     part[(CODE >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
     part[(DATA >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE;
+    if (moved) {
+        if (mmap((void *)((CODE + BY) & ~0x3FFFull), 0x4000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) return perror("mmap"), 1;
+        part[((CODE + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
+        part[((DATA + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE;
+    }
     _Alignas(16) static uint64_t one[0x80], two[0x80];
     static uint8_t data[0x1000], after[0x1000], vectors[0x100];
     long alike = 0, differ = 0, n = 0;
@@ -58,6 +65,13 @@ int main(void) {
         uint64_t regs[16];
         for (int i = 0; i < 16; i++) regs[i] = strtoull(at, &at, 16);
         uint64_t flags = strtoull(at, &at, 16);
+        uint64_t sites[64];
+        int site_count = 0;
+        while (*at == ' ') at++;
+        if (*at == 'r') {
+            at++;
+            while (site_count < 64) { sites[site_count++] = strtoull(at, &at, 16); if (*at != ',') break; at++; }
+        }
         for (int i = 0; i < 0x1000; i++) data[i] = (uint8_t)rand();
         for (int i = 0; i < 0x100; i++) vectors[i] = (uint8_t)rand();
         n++;
@@ -69,8 +83,18 @@ int main(void) {
         x86_forget(two, CODE, 0x1000);
         if (ahead) {
             // Translated ahead, forgotten, and taken back from what was written, as a cached translation is.
-            uint64_t start = CODE;
-            uint64_t size = x86_ahead(two, &start, 1, CODE, CODE + 0x1000, saved, sizeof saved);
+            uint64_t low = CODE, high = CODE + 0x1000;
+            if (moved) {
+                // The same image higher, as a loader would put it there: its addresses of 64 bits move with it.
+                memcpy((void *)(CODE + BY), (void *)CODE, 0x1000);
+                for (int i = 0; i < site_count; i++) *(uint64_t *)(CODE + BY + sites[i]) += BY;
+                // Its data differs, so that code reading there and not here is seen.
+                for (int i = 0; i < 0x1000; i++) ((uint8_t *)(DATA + BY))[i] = (uint8_t)~data[i];
+                low = CODE + BY;
+                high = DATA + BY + 0x1000;
+            }
+            uint64_t start = low;
+            uint64_t size = x86_ahead(two, &start, 1, low, high, saved, sizeof saved);
             x86_forget(two, CODE, 0x1000);
             if (size != 0) loaded += x86_load(two, saved, size, CODE);
         }
@@ -92,7 +116,7 @@ int main(void) {
                 if (after[i] != ((uint8_t *)DATA)[i]) { printf("  memory at +%x: %02x and %02x\n", i, after[i], ((uint8_t *)DATA)[i]); break; }
         }
     }
-    if (ahead) printf("blocks: %ld blocks translated ahead and loaded\n", loaded);
+    if (ahead) printf("blocks: %ld blocks translated ahead%s and loaded\n", loaded, moved ? " at another base" : "");
     printf("blocks: %ld runs alike, %ld differ\n", alike, differ);
     return differ != 0;
 }

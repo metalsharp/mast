@@ -6,6 +6,7 @@
 # alone, and checks that they print the same. It says how long each took. SIZE is the log2 of work.exe's text, 20 if
 # not given; at 20 the interpreter takes about five minutes. Then it checks the translation cache: a program's second
 # run takes its blocks from the cache and prints the same, and a file that was changed is refused and removed.
+# Last, an image translated at its preferred base is loaded from the cache at another one.
 # `host/build.sh` comes first.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -48,3 +49,30 @@ MAST_TRANSLATE_WAIT=1 MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/changes.exe" > "
 grep -q "failed its check" "$out/said.txt" || { echo "a changed translation was not refused"; cat "$out/said.txt"; exit 1; }
 cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "changes.exe: the output after a refused file differs"; exit 1; }
 echo "translation cache: a changed file is refused, and the program runs the same"
+
+# An image moved from the base it was translated at: shift.dll, translated where it prefers to be when moved_a.exe
+# loads it, and taken from the cache by moved_b.exe, where blocker.dll has that base first.
+mkdir -p "$out/moved"
+x86_64-w64-mingw32-gcc -O2 -mcmodel=large -shared "$here/shift.c" -o "$out/moved/shift.dll" -Wl,--image-base,0x1e000000000 -Wl,--out-implib,"$out/moved/libshift.a"
+x86_64-w64-mingw32-gcc -O2 -shared "$here/blocker.c" -o "$out/moved/blocker.dll" -Wl,--image-base,0x1e000000000 -L"$out/moved" -lshift -Wl,--out-implib,"$out/moved/libblocker.a"
+x86_64-w64-mingw32-gcc -O2 "$here/moved.c" -o "$out/moved/moved_a.exe" -L"$out/moved" -lshift
+x86_64-w64-mingw32-gcc -O2 -DBLOCKED "$here/moved.c" -o "$out/moved/moved_b.exe" -L"$out/moved" -lblocker -lshift
+rm -rf "$MAST_TRANSLATIONS"
+MAST_INTERPRET=1 "$mast" run "$out/moved/moved_a.exe" > "$out/interpreted.txt" 2> "$out/where.txt"
+grep -q "its preferred base" "$out/where.txt" || { echo "moved_a.exe: shift.dll isn't at its preferred base"; exit 1; }
+MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/moved_a.exe" > /dev/null 2>&1
+MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/moved/moved_b.exe" > "$out/cached.txt" 2> "$out/said.txt"
+grep -q "another base" "$out/said.txt" || { echo "moved_b.exe: shift.dll wasn't moved"; cat "$out/said.txt"; exit 1; }
+grep -q "blocks from the translation cache for shift.dll, moved" "$out/said.txt" || { echo "moved_b.exe: shift.dll's translation wasn't taken"; cat "$out/said.txt"; exit 1; }
+cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "moved_b.exe: the output differs"; diff "$out/cached.txt" "$out/interpreted.txt"; exit 1; }
+echo "translation cache: $(grep -o '[0-9]* blocks from the translation cache for shift.dll, moved' "$out/said.txt"), the same output"
+
+# A DLL that LoadLibrary brings: looked up when it loads, and translated by a mast-translate that loads it too.
+x86_64-w64-mingw32-gcc -O2 -DSALT=7 -shared "$here/shift.c" -o "$out/moved/late.dll"
+x86_64-w64-mingw32-gcc -O2 "$here/late.c" -o "$out/moved/late.exe"
+MAST_INTERPRET=1 "$mast" run "$out/moved/late.exe" > "$out/interpreted.txt"
+MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/late.exe" > /dev/null
+MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/moved/late.exe" > "$out/cached.txt" 2> "$out/said.txt"
+grep -q "blocks from the translation cache for late.dll" "$out/said.txt" || { echo "late.exe: late.dll's translation wasn't taken"; cat "$out/said.txt"; exit 1; }
+cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "late.exe: the output differs"; exit 1; }
+echo "translation cache: $(grep -o '[0-9]* blocks from the translation cache for late.dll[a-z, ]*' "$out/said.txt"), loaded by LoadLibrary, the same output"

@@ -68,7 +68,8 @@ fn sleep<S: Sys>(s: &S, units: u64) {
 fn ready<S: Sys>(s: &S, o: u64) -> bool {
     match peek(o + TYPE) {
         // A port's SIGNAL counts its packets, which the waiter takes itself, see `port`.
-        EVENT | SEMAPHORE | THREAD_OBJECT | TIMER | PORT | PROCESS_OBJECT => peek(o + SIGNAL) != 0,
+        EVENT | SEMAPHORE | THREAD_OBJECT | TIMER | PORT => peek(o + SIGNAL) != 0,
+        PROCESS_OBJECT => { crate::peers::refresh(s, o); peek(o + SIGNAL) != 0 }
         MUTANT => peek(o + SIGNAL) == 0 || peek(o + OWNER) == s.t(THREAD_ID),
         FILE => true,
         _ => false,
@@ -94,20 +95,36 @@ fn take<S: Sys>(s: &S, o: u64) -> bool {
 /// owner ended.
 fn ended<S: Sys>(s: &S, list: u64, count: u64, all: bool) -> Option<u64> {
     crate::timer::fire(s);
-    let mut i = 0u64;
-    let mut n = 0u64;
-    while i < count {
-        let o = peek(list + 8 * i);
-        if ready(s, o) {
-            if !all { return Some(if take(s, o) { ABANDONED + i } else { i }); }
-            n += 1;
+    if !all {
+        let mut i = 0u64;
+        while i < count {
+            let o = peek(list + 8 * i);
+            // An object that other processes share is looked at under its lock, or next time if another has it.
+            if crate::shared_object::begin(s, o, false) {
+                let r = if ready(s, o) { Some(if take(s, o) { ABANDONED + i } else { i }) } else { None };
+                crate::shared_object::end(s, o);
+                if r.is_some() { return r; }
+            }
+            i += 1;
         }
-        i += 1;
+        return None;
     }
-    if !all || n != count { return None; }
+    // All at once: under all of their locks.
+    let mut held = 0u64;
+    while held < count { if !crate::shared_object::begin(s, peek(list + 8 * held), false) { break; } held += 1; }
+    let mut n = 0u64;
+    if held == count {
+        let mut i = 0u64;
+        while i < count { if ready(s, peek(list + 8 * i)) { n += 1; } i += 1; }
+    }
     let mut abandoned = false;
+    if held == count && n == count {
+        let mut i = 0u64;
+        while i < count { if take(s, peek(list + 8 * i)) { abandoned = true; } i += 1; }
+    }
     let mut i = 0u64;
-    while i < count { if take(s, peek(list + 8 * i)) { abandoned = true; } i += 1; }
+    while i < held { crate::shared_object::end(s, peek(list + 8 * i)); i += 1; }
+    if held != count || n != count { return None; }
     Some(if abandoned { ABANDONED } else { 0 })
 }
 
@@ -157,11 +174,14 @@ fn wait_in<S: Sys>(s: &S, list: u64, count: u64, all: bool, end: u64, alertable:
     // The objects stay while the thread waits for them, even if their handles close.
     let mut i = 0u64;
     while i < count { let o = peek(list + 8 * i); poke(o + COUNT, peek(o + COUNT) + 1); i += 1; }
+    let mut polled = 1000u64;
     let result = loop {
         if alertable && s.t(APCS) != 0 { break USER_APC; }
         if let Some(r) = ended(s, list, count, all) { break r; }
         if word != 0 && peek(word) != 0 { break CHANGED; }
-        let units = least(left(s, end), crate::timer::soonest(s));
+        let mut units = least(left(s, end), crate::timer::soonest(s));
+        // Another process can't wake it: it looks again in a while, sooner at first.
+        if crate::shared_object::any_shared(list, count) { units = least(units, polled); polled = least(2 * polled, crate::shared_object::POLL); }
         if units == 0 { if left(s, end) == 0 { break TIMEOUT; } continue; }
         poke32(s.thread() + WAKE, 0);
         enlist(s, list, count, true);

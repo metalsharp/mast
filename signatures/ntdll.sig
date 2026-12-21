@@ -39,6 +39,7 @@ NtDuplicateObject           status(handle,handle,handle,ptr,u32,u32,u32) service
 NtProtectVirtualMemory      status(handle,ptr,ptr,u32,ptr) service:0x50 implemented -
 NtResetEvent                status(handle,ptr) service:0x187 implemented -
 NtClearEvent                status(handle) service:0x3E implemented -
+NtPulseEvent                status(handle,ptr) implemented -
 NtCreateMutant              status(ptr,u32,ptr,u32) service:0xBA implemented -
 NtReleaseMutant             status(handle,ptr) service:0x20 implemented -
 NtCreateSemaphore           status(ptr,u32,ptr,u32,u32) service:0xC7 implemented -
