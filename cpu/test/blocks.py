@@ -118,8 +118,12 @@ def instruction(r):
             return operand(r, s, reg, [0x6B], immediate(r, 1), write=False)
         return operand(r, s, reg, [0x69], immediate(r, 4), write=False)
     if kind == 16:  # shifts and rotations
-        s = r.choice([2, 3])
+        s = r.choice([0, 1, 2, 2, 3, 3])
         op = r.choice([0, 1, 4, 5, 7])
+        if s < 2:
+            if r.random() < 0.3:
+                return operand(r, s, op, [0xD0 if s == 0 else 0xD1])
+            return operand(r, s, op, [0xC0 if s == 0 else 0xC1], [r.randrange(1, 8 << s)])
         if r.random() < 0.3:
             return operand(r, s, op, [0xD1])
         return operand(r, s, op, [0xC1], [r.randrange(64)])
@@ -141,13 +145,34 @@ def instruction(r):
         b = r.choice(FREE)
         first = [0x6A] + immediate(r, 1) if r.random() < 0.5 else [0xFF, 0x73, r.randrange(0, 0x78) & ~7]
         return first + rex(False, 0, b) + [0x58 + (b & 7)]
-    # Shifts by cl, and bsf and bsr; then what the translator leaves to the interpreter: mul, bt, xadd, adc of a
-    # byte, lock add.
-    c = r.randrange(7)
+    # Shifts by cl, bsf and bsr, mul and div, bt and the rest, xadd, adc and sbb of a byte or two, lock add, and
+    # pand and the rest.
+    c = r.randrange(10)
     if c == 0:
-        return operand(r, r.choice([2, 3]), 4, [0xF7], write=False)
+        return operand(r, r.choice([2, 3]), r.choice([4, 5]), [0xF7], write=False)
+    if c == 7:
+        # A divide, after rdx is made to fit; now and then it faults all the same.
+        s = r.choice([2, 3])
+        signed = r.random() < 0.5
+        first = ([0x48] if s == 3 else []) + ([0x99] if signed else [0x31, 0xD2])
+        if r.random() < 0.15:
+            first = []
+        return first + operand(r, s, 7 if signed else 6, [0xF7], write=False)
     if c == 1:
-        return operand(r, r.choice([2, 3]), reg, [0x0F, 0xA3], write=False)
+        if r.random() < 0.5:
+            return operand(r, r.choice([2, 3]), reg, [0x0F, r.choice([0xA3, 0xAB, 0xB3, 0xBB])])
+        return operand(r, r.choice([2, 3]), r.randrange(4, 8), [0x0F, 0xBA], [r.randrange(256)])
+    if c == 8:
+        s = r.choice([0, 1])
+        op = r.choice([0x10, 0x12, 0x18, 0x1A])
+        return operand(r, s, reg, [op + s], write=op in (0x10, 0x18))
+    if c == 9:
+        x, y = r.randrange(16), r.randrange(16)
+        op = r.choice([0xDB, 0xDF, 0xEB, 0xEF])
+        prefix = [0x66] + ([0x40 | (4 if x & 8 else 0) | (1 if y & 8 else 0)] if (x | y) & 8 else [])
+        if r.random() < 0.3:
+            return [0x66] + ([0x44] if x & 8 else []) + [0x0F, op, 0x43 | (x & 7) << 3, r.randrange(0, 0x70) & ~(15 if r.random() < 0.85 else 0)]
+        return prefix + [0x0F, op, 0xC0 | (x & 7) << 3 | (y & 7)]
     if c == 2:
         return operand(r, r.choice([2, 3]), r.choice([0, 1, 4, 5, 7]), [0xD3])
     if c == 3:

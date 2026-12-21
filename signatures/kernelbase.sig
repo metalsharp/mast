@@ -520,3 +520,27 @@ DeviceIoControl bool(handle,u32,ptr,u32,ptr,u32,ptr,ptr) stub 0 1
 module k_text winbase
 FileTimeToDosDateTime bool(ptr,ptr,ptr) implemented
 DosDateTimeToFileTime bool(u16,u16,ptr) implemented
+
+module k_base synchapi
+OpenSemaphoreW handle(u32,bool,wstr) implemented
+OpenSemaphoreA handle(u32,bool,str) implemented winbase
+
+# What programs ask for that Mast doesn't do yet, each failing as Windows does when it can't.
+module k_base jobapi2
+CreateJobObjectW handle(ptr,wstr) stub 0 120
+AssignProcessToJobObject bool(handle,handle) stub 0 120
+SetInformationJobObject bool(handle,u32,ptr,u32) stub 0 120
+module k_base processtopologyapi
+GetProcessGroupAffinity bool(handle,ptr,ptr) stub 0 1
+GetThreadGroupAffinity bool(handle,ptr) stub 0 1
+SetThreadGroupAffinity bool(handle,ptr,ptr) stub 0 1
+module k_base sysinfoapi
+GetLogicalProcessorInformationEx bool(u32,ptr,ptr) stub 0 1
+module k_base psapi
+K32EnumProcessModulesEx bool(handle,ptr,u32,ptr,u32) stub 0 1
+K32GetProcessMemoryInfo bool(handle,ptr,u32) stub 0 1
+module k_files winbase
+CreateSymbolicLinkW u8(wstr,wstr,u32) stub 0 1314
+ReadDirectoryChangesW bool(handle,ptr,u32,bool,u32,ptr,ptr,ptr) stub 0 1
+module k_files fileapi
+GetVolumePathNameW bool(wstr,ptr,u32) stub 0 1

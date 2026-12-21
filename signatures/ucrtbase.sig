@@ -807,3 +807,30 @@ _is_exception_typeof i32(ptr,ptr) partial
 
 # What the API set api-ms-win-crt-private has beside its own.
 __C_specific_handler = ntdll.__C_specific_handler
+
+module crt_text crt
+_iswalpha_l i32(u16,ptr) partial
+_iswcntrl_l i32(u16,ptr) partial
+_iswdigit_l i32(u16,ptr) partial
+_iswlower_l i32(u16,ptr) partial
+_iswprint_l i32(u16,ptr) partial
+_iswpunct_l i32(u16,ptr) partial
+_iswspace_l i32(u16,ptr) partial
+_iswupper_l i32(u16,ptr) partial
+_iswxdigit_l i32(u16,ptr) partial
+_tolower_l i32(i32,ptr) partial
+_toupper_l i32(i32,ptr) partial
+_towlower_l u16(u16,ptr) partial
+_towupper_l u16(u16,ptr) partial
+_mbtowc_l i32(ptr,ptr,u64,ptr) partial
+_strcoll_l i32(str,str,ptr) partial
+_wcscoll_l i32(wstr,wstr,ptr) partial
+_strxfrm_l u64(ptr,str,u64,ptr) partial
+_wcsxfrm_l u64(ptr,wstr,u64,ptr) partial
+_strtod_l f64(ptr,ptr,ptr) partial
+_create_locale ptr(i32,str) partial
+_free_locale void(ptr) implemented
+_heapwalk i32(ptr) stub 0xFFFFFFFFFFFFFFFB -
+
+module crt_time crt
+_strftime_l u64(ptr,u64,str,ptr,ptr) partial

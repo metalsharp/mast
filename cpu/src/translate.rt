@@ -305,6 +305,9 @@ pub fn instruction(t: &mut T, insn: &Insn) -> bool {
             true
         }
         ops::IMUL => imul(t, insn),
+        ops::MULDIV => multiply_divide(t, insn),
+        ops::BIT => bit_test(t, insn),
+        ops::PACKED => packed_logic(t, insn),
         ops::SHIFT => shift(t, insn),
         ops::SCAN => scan(t, insn),
         ops::VMOV | ops::VSTORE | ops::TO_GPR | ops::FROM_GPR => vector_move(t, insn),
@@ -393,7 +396,6 @@ fn move_(t: &mut T, insn: &Insn) -> bool {
 fn alu(t: &mut T, insn: &Insn) -> bool {
     let size = insn.size;
     let sub = insn.sub;
-    if size < 2 && (sub == 2 || sub == 3) { return false; }
     let wide = size == 3;
     let compare = sub == 7;
     // The first operand, which the result replaces unless this compares.
@@ -428,6 +430,12 @@ fn alu(t: &mut T, insn: &Insn) -> bool {
             t.parity_no_adjust(r);
         }
         if memory_a && !compare { t.put(memory(size, STORE, A, AT, 0)); }
+        return true;
+    }
+    if sub == 2 || sub == 3 {
+        small_carry(t, size, sub == 3, a, b);
+        if memory_a { t.put(memory(size, STORE, T1, AT, 0)); }
+        else { t.put(insert(true, a, T1, 0, bits(size))); }
         return true;
     }
     // A byte or two: at the top of 64 bits, so that the flags are theirs.
@@ -472,7 +480,6 @@ fn test(t: &mut T, insn: &Insn) -> bool {
 /// inc, dec, neg, not.
 fn unary_(t: &mut T, insn: &Insn) -> bool {
     let size = insn.size;
-    if size < 2 { return false; }
     let wide = size == 3;
     let memory_a = in_memory(insn, insn.a);
     let a = if memory_a {
@@ -481,6 +488,34 @@ fn unary_(t: &mut T, insn: &Insn) -> bool {
         t.put(memory(size, LOAD, A, AT, 0));
         A
     } else { host(register_of(insn, insn.a)) };
+    if size < 2 {
+        // A byte or two: at the top of 64 bits, so that the flags are theirs. The result in T1.
+        let shift = 64 - bits(size);
+        match insn.sub {
+            0 | 1 => {
+                t.put(cset(T2, CS));
+                t.put(movz(true, false, T3, 1, 0));
+                t.put(logic(true, EOR, false, AF, a, T3, LSL, 0));
+                t.put(lsl_imm(true, T1, a, shift));
+                t.put(add_sub(true, insn.sub == 1, true, T1, T1, T3, LSL, shift));
+                t.put(lsr_imm(true, T1, T1, shift));
+                t.parity_and_adjust(T1);
+                t.put(rmif(T2, 63, 2));
+            }
+            2 => {
+                t.put(mov(true, AF, a));
+                t.put(lsl_imm(true, T1, a, shift));
+                t.put(add_sub(true, true, true, T1, ZR, T1, LSL, 0));
+                t.put(CFINV);
+                t.put(lsr_imm(true, T1, T1, shift));
+                t.parity_and_adjust(T1);
+            }
+            _ => { t.put(logic(true, ORR, true, T1, ZR, a, LSL, 0)); }
+        }
+        if memory_a { t.put(memory(size, STORE, T1, AT, 0)); }
+        else { t.put(insert(true, a, T1, 0, bits(size))); }
+        return true;
+    }
     match insn.sub {
         0 | 1 => {
             // CF stays.
@@ -634,7 +669,8 @@ fn imul(t: &mut T, insn: &Insn) -> bool {
 fn shift(t: &mut T, insn: &Insn) -> bool {
     let size = insn.size;
     let sub = insn.sub;
-    if size < 2 || (sub == 2 || sub == 3) { return false; }
+    if sub == 2 || sub == 3 { return false; }
+    if size < 2 { return small_shift(t, insn); }
     if insn.b == CL { return shift_by_cl(t, insn); }
     if insn.b != IMM && insn.b != ONE { return false; }
     let wide = size == 3;
@@ -876,4 +912,195 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
     t.finish();
     if t.fail || !t.c.room(0) { t.c.at = start; return 0; }
     pc
+}
+
+/// adc or sbb of a byte or two, `a` and `b`, with the result in T1. Sign-extended, their sum gives N, Z and V by
+/// setf8 or setf16; zero-extended, its bit above them is the carry.
+fn small_carry(t: &mut T, size: u64, minus: bool, a: u64, b: u64) {
+    let n = bits(size);
+    t.put(cset(T3, CS));
+    t.put(logic(true, EOR, false, AF, a, b, LSL, 0));
+    t.put(extract(true, false, T1, a, 0, n));
+    t.put(extract(true, false, T2, b, 0, n));
+    t.put(add_sub(true, minus, false, T1, T1, T2, LSL, 0));
+    t.put(add_sub(true, minus, false, T1, T1, T3, LSL, 0));
+    t.put(extract(true, true, T2, a, 0, n));
+    t.put(extract(true, true, T4, b, 0, n));
+    t.put(add_sub(true, minus, false, T4, T2, T4, LSL, 0));
+    t.put(add_sub(true, minus, false, T4, T4, T3, LSL, 0));
+    t.put(set_flags_small(size == 1, T4));
+    t.put(rmif(T1, n - 1, 2));
+    t.put(extract(true, false, T1, T1, 0, n));
+    t.parity_and_adjust(T1);
+}
+
+/// shl, shr and sar of a byte or two by a constant from 1 to one less than its bits.
+fn small_shift(t: &mut T, insn: &Insn) -> bool {
+    let (size, sub) = (insn.size, insn.sub);
+    if sub < 4 || (insn.b != IMM && insn.b != ONE) { return false; }
+    let n = bits(size);
+    let k = if insn.b == ONE { 1 } else { insn.imm & 31 };
+    if k == 0 || k >= n { return false; }
+    let memory_a = in_memory(insn, insn.a);
+    let a = if memory_a {
+        t.address(insn, true);
+        t.check(insn, size, READ | WRITE);
+        t.put(memory(size, LOAD, A, AT, 0));
+        A
+    } else { host(register_of(insn, insn.a)) };
+    // The result in T4, the carry in bit 0 of T2, and OF in bit 0 of T3.
+    if sub == 4 {
+        t.put(extract(true, false, T2, a, n - k, 1));
+        t.put(lsl_imm(true, T4, a, k));
+    } else {
+        t.put(extract(true, false, T2, a, k - 1, 1));
+        t.put(extract(true, sub != 5, T4, a, k, n - k));
+    }
+    t.put(logic(true, EOR, false, T3, a, T4, LSL, 0));
+    t.put(extract(true, false, T3, T3, n - 1, 1));
+    t.put(lsl_imm(true, T1, T4, 64 - n));
+    t.put(logic(true, ANDS, false, ZR, T1, T1, LSL, 0));
+    t.parity_no_adjust(T4);
+    t.put(rmif(T2, 63, 2));
+    t.put(rmif(T3, 0, 1));
+    if memory_a { t.put(memory(size, STORE, T4, AT, 0)); }
+    else { t.put(insert(true, a, T4, 0, n)); }
+    true
+}
+
+/// bt, bts, btr and btc of 32 or 64 bits. Only CF changes. A bit's number in a register reaches past the operand
+/// in memory, by whole operands, as far as it says.
+fn bit_test(t: &mut T, insn: &Insn) -> bool {
+    let size = insn.size;
+    if size < 2 { return false; }
+    let wide = size == 3;
+    let n = bits(size);
+    let sub = insn.sub;
+    let constant = insn.b == IMM;
+    let i = insn.imm & (n - 1);
+    let memory_a = in_memory(insn, insn.a);
+    let a = if memory_a {
+        t.address(insn, true);
+        if !constant {
+            let b = host(register_of(insn, insn.b));
+            t.put(extract(true, true, T3, b, 3 + size, n - 3 - size));
+            t.put(add_sub(true, false, false, AT, AT, T3, LSL, size));
+        }
+        t.check(insn, size, if sub == 0 { READ } else { READ | WRITE });
+        t.put(memory(size, LOAD, A, AT, 0));
+        A
+    } else { host(register_of(insn, insn.a)) };
+    // The bit in bit 0 of T2, and its number in T3 if it isn't a constant.
+    if constant {
+        t.put(extract(true, false, T2, a, i, 1));
+    } else {
+        t.put(extract(true, false, T3, host(register_of(insn, insn.b)), 0, if wide { 6 } else { 5 }));
+        t.put(shift_by(true, LSRV, T2, a, T3));
+        t.put(extract(true, false, T2, T2, 0, 1));
+    }
+    if sub != 0 {
+        t.put(movz(true, false, T4, 1, 0));
+        if !constant { t.put(shift_by(true, LSLV, T4, T4, T3)); }
+        let (op, invert) = match sub { 1 => (ORR, false), 2 => (AND, true), _ => (EOR, false) };
+        t.put(logic(wide, op, invert, a, a, T4, LSL, if constant { i } else { 0 }));
+        if memory_a { t.put(memory(size, STORE, A, AT, 0)); }
+    }
+    t.put(rmif(T2, 63, 2));
+    true
+}
+
+/// mul, imul, div and idiv of rdx:rax, or edx:eax, by one operand. A divide that would fault, or whose dividend
+/// needs more than rax, goes to the interpreter before anything changes; dividing changes no flag.
+fn multiply_divide(t: &mut T, insn: &Insn) -> bool {
+    let size = insn.size;
+    if size < 2 { return false; }
+    let wide = size == 3;
+    let signed = insn.sub & 1 != 0;
+    let (rax, rdx) = (host(0), host(2));
+    let b = source(t, insn, insn.a, B);
+    if insn.sub < 2 {
+        // The low half in T3, the high in T4, and in T2 what isn't 0 if the product needs the high half.
+        if wide {
+            t.put(multiply(true, T3, rax, b, ZR));
+            t.put(if signed { smulh(T4, rax, b) } else { umulh(T4, rax, b) });
+            if signed { t.put(logic(true, EOR, false, T2, T4, T3, ASR, 63)); } else { t.put(mov(true, T2, T4)); }
+        } else {
+            t.put(if signed { smull(T3, rax, b) } else { umull(T3, rax, b) });
+            t.put(lsr_imm(true, T4, T3, 32));
+            if signed {
+                t.put(extract(true, true, T2, T3, 0, 32));
+                t.put(logic(true, EOR, false, T2, T2, T3, LSL, 0));
+            } else { t.put(mov(true, T2, T4)); }
+        }
+        // CF and OF: whether T2 isn't 0, as bit 0 of it.
+        t.put(unary(true, 4, T2, T2));
+        t.put(lsr_imm(true, T2, T2, 6));
+        t.put(logic(true, ORR, true, T2, ZR, T2, LSL, 0));
+        t.put(rmif(T2, 63, 2));
+        t.put(rmif(T2, 0, 1));
+        t.put(mov(wide, rax, T3));
+        t.put(mov(wide, rdx, T4));
+        return true;
+    }
+    let rip = insn.at;
+    if wide {
+        t.slow_zero(b, false, rip);
+        if signed {
+            t.put(logic(true, EOR, false, T2, rdx, rax, ASR, 63));
+            t.slow_zero(T2, true, rip);
+            t.put(add_sub_imm(true, false, false, T2, b, 1, false));
+            t.slow_zero(T2, false, rip);
+        } else { t.slow_zero(rdx, true, rip); }
+        t.put(divide(true, signed, T3, rax, b));
+        t.put(multiply_subtract(true, T4, T3, b, rax));
+        t.put(mov(true, rax, T3));
+        t.put(mov(true, rdx, T4));
+        return true;
+    }
+    // The dividend of 64 bits in T3 and the divisor in T4; the quotient, which must fit in 32 bits, in T1.
+    t.put(extract(true, false, T3, rax, 0, 32));
+    t.put(insert(true, T3, rdx, 32, 32));
+    t.put(extract(true, signed, T4, b, 0, 32));
+    t.slow_zero(T4, false, rip);
+    t.put(divide(true, signed, T1, T3, T4));
+    if signed {
+        t.put(extract(true, true, T2, T1, 0, 32));
+        t.put(logic(true, EOR, false, T2, T2, T1, LSL, 0));
+    } else { t.put(lsr_imm(true, T2, T1, 32)); }
+    t.slow_zero(T2, true, rip);
+    t.put(multiply_subtract(true, T2, T1, T4, T3));
+    t.put(mov(false, rax, T1));
+    t.put(mov(false, rdx, T2));
+    true
+}
+
+/// pand, pandn, por and pxor, a half at a time.
+fn packed_logic(t: &mut T, insn: &Insn) -> bool {
+    let sub = insn.sub;
+    if sub < ops::PAND || sub > ops::PXOR || insn.reg > 15 || (insn.direct && insn.rm > 15) { return false; }
+    let place = |n: u64| -> u64 { VECTORS + (n << 4) };
+    if insn.direct {
+        t.put(memory(3, LOAD, A, STATE, place(insn.rm)));
+        t.put(memory(3, LOAD, B, STATE, place(insn.rm) + 8));
+    } else {
+        t.address(insn, true);
+        t.put(extract(true, false, T2, AT, 0, 4));
+        t.slow_zero(T2, true, insn.at);
+        t.check(insn, 4, READ);
+        t.put(memory(3, LOAD, A, AT, 0));
+        t.put(memory(3, LOAD, B, AT, 8));
+    }
+    t.put(memory(3, LOAD, T3, STATE, place(insn.reg)));
+    t.put(memory(3, LOAD, T4, STATE, place(insn.reg) + 8));
+    if sub == ops::PANDN {
+        t.put(logic(true, AND, true, T3, A, T3, LSL, 0));
+        t.put(logic(true, AND, true, T4, B, T4, LSL, 0));
+    } else {
+        let op = if sub == ops::PAND { AND } else if sub == ops::POR { ORR } else { EOR };
+        t.put(logic(true, op, false, T3, T3, A, LSL, 0));
+        t.put(logic(true, op, false, T4, T4, B, LSL, 0));
+    }
+    t.put(memory(3, STORE, T3, STATE, place(insn.reg)));
+    t.put(memory(3, STORE, T4, STATE, place(insn.reg) + 8));
+    true
 }
