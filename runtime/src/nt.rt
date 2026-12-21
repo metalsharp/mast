@@ -584,10 +584,16 @@ fn whole<S: Sys>(s: &S, b: &Buffer<S>, to: u64, size: u64, got: u64) -> Answer {
     Ok(SUCCESS)
 }
 pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
-    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let o = match object::get(s, handle, object::PROCESS_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let mut b = Buffer::new(s);
+    if crate::child::other(o) {
+        // Of another process only what its object knows.
+        if class != 0 { return Ok(ACCESS_DENIED); }
+        b.u64(peek(o + object::CODE)); b.u64(0); b.u64((1 << s.processors()) - 1); b.u64(8); b.u64(peek(o + object::NUMBER)); b.u64(s.id() & !3);
+        return whole(s, &b, to, size, got);
+    }
     match class {
-        0 => { b.u64(STILL_ACTIVE); b.u64(s.p(PEB)); b.u64((1 << s.processors()) - 1); b.u64(8); b.u64(s.id() & !3); b.u64(0); }
+        0 => { b.u64(STILL_ACTIVE); b.u64(s.p(PEB)); b.u64((1 << s.processors()) - 1); b.u64(8); b.u64(s.id() & !3); b.u64(crate::child::parent(s)); }
         7 | 26 | 30 => { if class == 30 { s.want32(got, 8)?; return Ok(0xC0000353); } b.u64(0); }
         31 => b.u32(1),
         27 | 43 => {
@@ -647,14 +653,17 @@ pub fn NtQueryPerformanceCounter<S: Sys>(s: &S, to: u64, frequency: u64) -> Answ
 
 pub fn NtOpenProcess<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, client: u64) -> Answer {
     let id = s.r64(client)?;
-    if id != s.id() & !3 { return Ok(0xC000000B); }
-    let o = match object::any(s, object::THIS_PROCESS) { Ok(o) => o, Err(e) => return Ok(e) };
+    let o = if id == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
+    if o == 0 { return Ok(0xC000000B); }
     match open_handle(s, o) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
 }
 pub fn NtTerminateProcess<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
     // No handle means every other thread, of which there is none.
     if handle == 0 { return Ok(SUCCESS); }
-    match own_process(s, handle) { Ok(()) => process::leave(s, code), Err(e) => Ok(e) }
+    match object::get(s, handle, object::PROCESS_OBJECT) {
+        Ok(o) => if crate::child::other(o) { crate::child::terminate(s, o, code); Ok(SUCCESS) } else { process::leave(s, code) },
+        Err(e) => Ok(e),
+    }
 }
 /// A null handle is the calling thread, as is the pseudo-handle.
 pub fn NtTerminateThread<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
@@ -663,13 +672,17 @@ pub fn NtTerminateThread<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
     crate::threads::terminate(s, o, code);
     Ok(SUCCESS)
 }
-pub fn NtDuplicateObject<S: Sys>(s: &S, from: u64, handle: u64, to: u64, out: u64, _access: u64, _attributes: u64, options: u64) -> Answer {
+pub fn NtDuplicateObject<S: Sys>(s: &S, from: u64, handle: u64, to: u64, out: u64, _access: u64, attributes: u64, options: u64) -> Answer {
     match own_process(s, from) { Ok(()) => {}, Err(e) => return Ok(e) }
     let r = object::any(s, handle);
     if options & 1 != 0 && r.is_ok() && to == 0 { return Ok(object::close(s, handle)); }
     match own_process(s, to) { Ok(()) => {}, Err(e) => return Ok(e) }
     let o = match r { Ok(o) => o, Err(e) => return Ok(e) };
-    match open_handle(s, o) { Ok(h) => s.want64(out, h)?, Err(e) => return Ok(e) }
+    match open_handle(s, o) {
+        // OBJ_INHERIT.
+        Ok(h) => { if attributes & 2 != 0 { let _ = object::set_flags(s, h, 1, 1); } s.want64(out, h)? }
+        Err(e) => return Ok(e),
+    }
     if options & 1 != 0 { object::close(s, handle); }
     Ok(SUCCESS)
 }

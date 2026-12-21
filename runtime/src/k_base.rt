@@ -199,17 +199,30 @@ pub fn GetCurrentProcess<S: Sys>(_s: &S) -> Answer { Ok(object::THIS_PROCESS) }
 pub fn GetCurrentThread<S: Sys>(_s: &S) -> Answer { Ok(object::THIS_THREAD) }
 pub fn GetCurrentProcessId<S: Sys>(s: &S) -> Answer { Ok(s.id() & !3) }
 pub fn GetCurrentThreadId<S: Sys>(s: &S) -> Answer { Ok(s.t(THREAD_ID)) }
-pub fn GetProcessId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => Ok(s.id() & !3), Err(e) => refuse(s, e) } }
+pub fn GetProcessId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => Ok(if crate::child::other(o) { peek(o + object::NUMBER) } else { s.id() & !3 }), Err(e) => refuse(s, e) } }
 pub fn GetThreadId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(peek(o + object::NUMBER)), Err(e) => refuse(s, e) } }
-pub fn OpenProcess<S: Sys>(s: &S, _access: u64, _inherit: u64, id: u64) -> Answer {
-    if id != s.id() & !3 { return fail(s, ERROR_BAD_PARAMETER); }
-    object::open(s, peek(s.p(HANDLES)))
+pub fn OpenProcess<S: Sys>(s: &S, _access: u64, inherit: u64, id: u64) -> Answer {
+    let o = if id & 0xFFFFFFFF == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
+    if o == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let h = match object::open(s, o) { Ok(h) => h, Err(_) => return fail(s, ERROR_NOT_ENOUGH_MEMORY) };
+    if inherit & 0xFF != 0 { let _ = object::set_flags(s, h, 1, 1); }
+    Ok(h)
 }
 pub fn ExitProcess<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
 /// The last thread's end is the process's.
 pub fn ExitThread<S: Sys>(s: &S, code: u64) -> Answer { threads::end(s, code & 0xFFFFFFFF) }
-pub fn TerminateProcess<S: Sys>(s: &S, h: u64, code: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => process::leave(s, code), Err(e) => refuse(s, e) } }
-pub fn GetExitCodeProcess<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, nt::STILL_ACTIVE)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn TerminateProcess<S: Sys>(s: &S, h: u64, code: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) {
+        Ok(o) => if crate::child::other(o) { crate::child::terminate(s, o, code); Ok(1) } else { process::leave(s, code) },
+        Err(e) => refuse(s, e),
+    }
+}
+pub fn GetExitCodeProcess<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) {
+        Ok(o) => { s.w32(to, if crate::child::other(o) { peek(o + object::CODE) } else { nt::STILL_ACTIVE })?; Ok(1) }
+        Err(e) => refuse(s, e),
+    }
+}
 pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => { s.w32(to, peek(o + object::CODE))?; Ok(1) } Err(e) => refuse(s, e) } }
 
 // Threads.
@@ -275,11 +288,13 @@ pub fn GetStartupInfoW<S: Sys>(s: &S, to: u64) -> Answer {
     poke(b + 24, peek(p + 0xB8));
     poke32(b + 60, 0x100); // STARTF_USESTDHANDLES
     for i in 0..3 { poke(b + 80 + 8 * i as u64, s.p(STANDARD + 8 * i as u64)); }
+    crate::child::startup_info(s, b);
     Ok(0)
 }
 pub fn GetStartupInfoA<S: Sys>(s: &S, to: u64) -> Answer {
     GetStartupInfoW(s, to)?;
     s.w64(to + 16, 0)?;
+
     s.w64(to + 24, 0)?;
     Ok(0)
 }

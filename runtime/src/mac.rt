@@ -88,25 +88,22 @@ impl Fs for Mac {
     fn open(&self, root: u64, path: u64, flags: u64) -> Done { done32(host::openat(root, path, flags | BENEATH, 0o644)) }
     fn close(&self, file: u64) { host::close(file); }
     fn read(&self, file: u64, to: u64, size: u64, offset: Option<u64>) -> Done {
-        loop {
+        // A pipe or a terminal may make a thread wait long, and the others go on meanwhile.
+        let apart = offset == None && self.t(LOCKS) != 0;
+        if apart { host::mast_runtime_unlock(); }
+        let r = loop {
             let r = done(match offset { Some(o) => host::pread(file, to, size, o), None => host::read(file, to, size) });
-            if r != Err(4) { return r; }
-        }
+            if r != Err(4) { break r; }
+        };
+        if apart { host::mast_runtime_lock(); }
+        r
     }
     fn write(&self, file: u64, from: u64, size: u64, offset: Option<u64>) -> Done {
-        let mut sent = 0u64;
-        loop {
-            let left = size - sent;
-            let r = done(match offset {
-                Some(o) => host::pwrite(file, from + sent, left, o + sent),
-                None => host::write(file, from + sent, left),
-            });
-            match r {
-                Ok(n) => { sent += n; if sent >= size || n == 0 { return Ok(sent); } }
-                Err(4) => {}
-                Err(e) => return if sent != 0 { Ok(sent) } else { Err(e) },
-            }
-        }
+        let apart = offset == None && self.t(LOCKS) != 0;
+        if apart { host::mast_runtime_unlock(); }
+        let r = self.write_all(file, from, size, offset);
+        if apart { host::mast_runtime_lock(); }
+        r
     }
     fn seek(&self, file: u64, offset: u64, whence: u64) -> Done { done(host::lseek(file, offset, whence)) }
     fn stat(&self, root: u64, path: u64) -> Result<Stat, u64> {
@@ -271,7 +268,7 @@ impl Machine for Mac {
         b.byte(10);
         host::write(2, b.at, b.size);
     }
-    fn id(&self) -> u64 { host::getpid() & 0xFFFFFFFF }
+    fn id(&self) -> u64 { crate::child::number_of(host::getpid() & 0xFFFFFFFF) }
     fn processors(&self) -> u64 { system(self, b"hw.logicalcpu") & 0xFFFFFFFF }
     fn memory(&self) -> u64 { system(self, b"hw.memsize") }
     fn digits(&self, to: u64, room: u64, kind: u64, precision: u64, bits: u64) -> u64 {
@@ -345,6 +342,7 @@ impl Threads for Mac {
         let scratch_at = large(crate::own::SCRATCH_SIZE);
         if scratch_at == FAILED { return 0; }
         poke(t + PROCESS, self.t(PROCESS));
+        poke(t + LOCKS, 1);
         poke(t + crate::own::SCRATCH, scratch_at);
         poke(t + crate::own::SCRATCH_END, scratch_at + crate::own::SCRATCH_SIZE);
         // One table of pages and of instructions serves every thread.
@@ -373,4 +371,109 @@ impl Threads for Mac {
     }
 }
 
+impl Children for Mac {
+    fn spawn(&self, program: u64, arguments: u64, environment: u64, fds: u64, count: u64) -> Done {
+        let (attributes, actions) = (scratch(self, 8), scratch(self, 8));
+        host::posix_spawnattr_init(attributes);
+        host::posix_spawn_file_actions_init(actions);
+        // POSIX_SPAWN_SETSIGDEF, SETSIGMASK and CLOEXEC_DEFAULT: nothing of this process's signals, and of its
+        // descriptors only those named.
+        host::posix_spawnattr_setflags(attributes, 0x400C);
+        let (all, none) = (scratch(self, 4), scratch(self, 4));
+        poke32(all, 0xFFFFFFFF);
+        poke32(none, 0);
+        host::posix_spawnattr_setsigdefault(attributes, all);
+        host::posix_spawnattr_setsigmask(attributes, none);
+        host::posix_spawnattr_set_4k_page_size_np(attributes);
+        // Each descriptor first gets a number above all that the other takes, so that no dup2 overwrites one that
+        // a later one needs.
+        let moved = scratch(self, 8 * most(count, 1));
+        let mut i = 0u64;
+        while i < count {
+            // F_DUPFD_CLOEXEC from 256.
+            let copy = host::fcntl(peek(fds + 16 * i), 67, 256) & 0xFFFFFFFF;
+            poke(moved + 8 * i, copy);
+            if copy != 0xFFFFFFFF { host::posix_spawn_file_actions_adddup2(actions, copy, peek(fds + 16 * i + 8)); }
+            i += 1;
+        }
+        let id = scratch(self, 4);
+        let e = host::posix_spawn(id, program, actions, attributes, arguments, environment) & 0xFFFFFFFF;
+        host::posix_spawnattr_destroy(attributes);
+        host::posix_spawn_file_actions_destroy(actions);
+        let mut i = 0u64;
+        while i < count { if peek(moved + 8 * i) != 0xFFFFFFFF { host::close(peek(moved + 8 * i)); } i += 1; }
+        if e != 0 { Err(e) } else { Ok(peek32(id)) }
+    }
+    fn pipe(&self) -> Result<(u64, u64), u64> {
+        let b = scratch(self, 8);
+        if host::pipe(b) & 0xFFFFFFFF != 0 { return Err(number()); }
+        for end in [peek32(b), peek32(b + 4)].iter() {
+            host::fcntl(*end, 2, 1); // F_SETFD, FD_CLOEXEC
+            host::fcntl(*end, 73, 1); // F_SETNOSIGPIPE: a write to a pipe without a reader fails with EPIPE.
+        }
+        Ok((peek32(b), peek32(b + 4)))
+    }
+    fn watch(&self, record: u64) -> bool { host::mast_start_watcher(record) & 0xFFFFFFFF == 0 }
+    fn kill(&self, id: u64) { host::kill(id, 9); }
+    fn waiting(&self, file: u64) -> Done {
+        let n = scratch(self, 8);
+        poke(n, 0);
+        // FIONREAD.
+        done32(host::ioctl(file, 0x4004667F, n)).map(|_| peek32(n))
+    }
+    fn path_of(&self, file: u64) -> Done {
+        let to = scratch(self, 1024);
+        // F_GETPATH.
+        done32(host::fcntl(file, 50, to)).map(|_| to)
+    }
+    fn stream_pair(&self) -> Result<(u64, u64), u64> {
+        let b = scratch(self, 8);
+        // AF_UNIX, SOCK_STREAM.
+        done32(host::socketpair(1, 1, 0, b))?;
+        let one = scratch(self, 4);
+        poke32(one, 1);
+        for end in [peek32(b), peek32(b + 4)].iter() {
+            host::fcntl(*end, 2, 1);
+            // SOL_SOCKET, SO_NOSIGPIPE.
+            host::setsockopt(*end, 0xFFFF, 0x1022, one, 4);
+        }
+        // Each end goes one way, as with a pipe of Windows.
+        host::shutdown(peek32(b), 1);
+        host::shutdown(peek32(b + 4), 0);
+        Ok((peek32(b), peek32(b + 4)))
+    }
+    fn peek_stream(&self, file: u64, to: u64, size: u64) -> Done {
+        // MSG_PEEK and MSG_DONTWAIT.
+        done(host::recv(file, to, size, 0x82))
+    }
+    fn readable(&self, file: u64, units: u64) -> bool {
+        let p = scratch(self, 8);
+        poke32(p, file);
+        poke32(p + 4, 1); // POLLIN
+        let ms = if units == crate::sync::FOREVER { 0xFFFFFFFF } else { (units + 9999) / 10000 };
+        let apart = self.t(LOCKS) != 0;
+        if apart { host::mast_runtime_unlock(); }
+        let r = host::poll(p, 1, ms);
+        if apart { host::mast_runtime_lock(); }
+        r & 0xFFFFFFFF != 0 && r & 0xFFFFFFFF != 0xFFFFFFFF
+    }
+}
 impl Sys for Mac {}
+
+impl Mac {
+    fn write_all(&self, file: u64, from: u64, size: u64, offset: Option<u64>) -> Done {
+        let mut sent = 0u64;
+        loop {
+            let left = size - sent;
+            let r = done(match offset {
+                Some(o) => host::pwrite(file, from + sent, left, o + sent),
+                None => host::write(file, from + sent, left),
+            });
+            match r {
+                Ok(n) => { sent += n; if sent >= size || n == 0 { return Ok(sent); } }
+                Err(4) => {}
+                Err(e) => return if sent != 0 { Ok(sent) } else { Err(e) },
+            }
+        }
+    }
+}

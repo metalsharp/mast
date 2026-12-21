@@ -93,6 +93,43 @@ Lunordered:
     mov w0, #126
     bl __exit
 
+// mast_start_watcher(record): a detached thread of the host that runs mast_watch(record), which waits for another
+// process to end. It runs no guest code and takes the lock itself. It gives 0, or the error of pthread_create.
+.globl _mast_start_watcher
+_mast_start_watcher:
+    stp x29, x30, [sp, #-112]!
+    mov x29, sp
+    str x19, [sp, #16]
+    str x0, [sp, #24]
+    add x0, sp, #40
+    bl _pthread_attr_init
+    add x0, sp, #40
+    mov x1, #0x800000
+    bl _pthread_attr_setstacksize
+    add x0, sp, #40
+    mov w1, #2
+    bl _pthread_attr_setdetachstate
+    add x0, sp, #32
+    add x1, sp, #40
+    adr x2, Lwatch
+    ldr x3, [sp, #24]
+    bl _pthread_create
+    mov w19, w0
+    add x0, sp, #40
+    bl _pthread_attr_destroy
+    mov w0, w19
+    ldr x19, [sp, #16]
+    ldp x29, x30, [sp], #112
+    ret
+
+Lwatch:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl _mast_watch
+    mov x0, #0
+    ldp x29, x30, [sp], #16
+    ret
+
 // mast_end_thread(): lets go of the lock and ends the thread of the host. Its stacks stay with the process.
 .globl _mast_end_thread
 _mast_end_thread:

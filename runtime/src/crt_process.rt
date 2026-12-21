@@ -1,0 +1,267 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C runtime's processes: the _spawn and _exec families, _cwait, system, _popen and _pipe, over `child`.
+
+use crate::child::{self, Start};
+use crate::crt::{EINVAL, EMFILE, bad, from_windows};
+use crate::crt_io;
+use crate::effects::*;
+use crate::k_base::narrow_in;
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, give_back, keep};
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+
+// The modes of _spawn.
+const P_WAIT: u64 = 0;
+const P_OVERLAY: u64 = 2;
+const P_DETACH: u64 = 4;
+const ENOENT: u64 = 2;
+const ECHILD: u64 = 10;
+const END: u64 = 0xFFFFFFFFFFFFFFFF;
+/// _O_NOINHERIT and _O_BINARY of _pipe.
+const NO_INHERIT: u64 = 0x80;
+
+const NONE: Wide = Wide { at: 0, count: 0 };
+
+fn text<S: Sys>(s: &S, at: u64, wide: bool) -> Result<Wide, Fault> { if wide { s.wide(at) } else { narrow_in(s, at) } }
+
+/// The arguments of a function with `...` from the one at `from` up to a null one: where their values are, how many,
+/// and the value after the null one, which the `e` functions take as the environment.
+fn variable<S: Sys>(s: &S, given: &[u64; 4], from: u64) -> Result<(u64, u64, u64), Fault> {
+    let mut b = Buffer::new(s);
+    let value = |i: u64| -> Result<u64, Fault> { if i < 4 { Ok(given[i as usize]) } else { s.r64(s.t(RSP) + 8 + 8 * i) } };
+    let mut i = from;
+    loop {
+        let v = value(i)?;
+        if v == 0 || i > from + 1024 { break; }
+        b.u64(v);
+        i += 1;
+    }
+    let after = value(i + 1)?;
+    Ok((b.at, b.size / 8, after))
+}
+/// The same for an array of the guest's.
+fn array<S: Sys>(s: &S, list: u64) -> Result<(u64, u64), Fault> {
+    let mut b = Buffer::new(s);
+    if list == 0 { return Ok((b.at, 0)); }
+    let mut i = 0u64;
+    loop {
+        let v = s.r64(list + 8 * i)?;
+        if v == 0 || i > 1024 { break; }
+        b.u64(v);
+        i += 1;
+    }
+    Ok((b.at, b.size / 8))
+}
+/// The command line of arguments: their texts with spaces between them. Windows' C runtime adds no quotes.
+fn joined<S: Sys>(s: &S, list: u64, count: u64, wide: bool) -> Result<Wide, Fault> {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < count {
+        if i != 0 { b.unit(32); }
+        b.wide(text(s, peek(list + 8 * i), wide)?);
+        i += 1;
+    }
+    Ok(b.done())
+}
+/// An environment block of `NAME=value` texts.
+fn block<S: Sys>(s: &S, list: u64, count: u64, wide: bool) -> Result<Wide, Fault> {
+    if list == 0 { return Ok(NONE); }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < count { b.wide(text(s, peek(list + 8 * i), wide)?); b.unit(0); i += 1; }
+    if count == 0 { b.unit(0); }
+    b.unit(0);
+    Ok(b.done())
+}
+
+fn wait_for<S: Sys>(s: &S, o: u64) -> u64 {
+    let _ = sync::wait(s, sync::one(s, o), 1, false, sync::FOREVER, false);
+    peek(o + object::CODE) & 0xFFFFFFFF
+}
+
+/// Starts a program as the _spawn functions do, and gives what they give.
+fn spawn<S: Sys>(s: &S, mode: u64, path: Wide, line: Wide, environment: Wide, search: bool) -> Answer {
+    let mode = mode & 0xFFFFFFFF;
+    if mode > P_DETACH || path.count == 0 { return bad(s, EINVAL, END); }
+    let Some(image) = child::look(s, path, search) else { return bad(s, ENOENT, END); };
+    crt_io::flush_all(s);
+    // DETACHED_PROCESS, and CREATE_UNICODE_ENVIRONMENT.
+    let flags = (if mode == P_DETACH { 8 } else { 0 }) | if environment.count != 0 { 0x400 } else { 0 };
+    let start = Start { image, line, environment, folder: NONE, flags, startup: 0, inherit: true };
+    let r = match child::create(s, &start) { Ok(r) => r, Err(e) => { from_windows(s, win32(e)); return Ok(END); } };
+    object::close(s, r.thread);
+    let o = match object::get(s, r.process, object::PROCESS_OBJECT) { Ok(o) => o, Err(_) => return Ok(END) };
+    match mode {
+        P_WAIT => { let code = wait_for(s, o); object::close(s, r.process); Ok(code) }
+        // The new program takes this one's place: this one ends.
+        P_OVERLAY => { object::close(s, r.process); crate::process::exit(s, 0) }
+        P_DETACH => { object::close(s, r.process); Ok(0) }
+        _ => Ok(r.process),
+    }
+}
+fn spawn_v<S: Sys>(s: &S, mode: u64, path: u64, argv: u64, envp: u64, search: bool, wide: bool) -> Answer {
+    if path == 0 || argv == 0 { return bad(s, EINVAL, END); }
+    let p = text(s, path, wide)?;
+    let (list, count) = array(s, argv)?;
+    let line = joined(s, list, count, wide)?;
+    let (e, n) = array(s, envp)?;
+    let env = if envp == 0 { NONE } else { block(s, e, n, wide)? };
+    spawn(s, mode, p, line, env, search)
+}
+fn spawn_l<S: Sys>(s: &S, mode: u64, given: &[u64; 4], first: u64, with_env: bool, search: bool, wide: bool) -> Answer {
+    let path = given[(first - 1) as usize];
+    if path == 0 || given[first as usize] == 0 { return bad(s, EINVAL, END); }
+    let p = text(s, path, wide)?;
+    let (list, count, after) = variable(s, given, first)?;
+    let line = joined(s, list, count, wide)?;
+    let env = if with_env && after != 0 { let (e, n) = array(s, after)?; block(s, e, n, wide)? } else { NONE };
+    spawn(s, mode, p, line, env, search)
+}
+
+pub fn _spawnv<S: Sys>(s: &S, mode: u64, path: u64, argv: u64) -> Answer { spawn_v(s, mode, path, argv, 0, false, false) }
+pub fn _spawnve<S: Sys>(s: &S, mode: u64, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, mode, path, argv, envp, false, false) }
+pub fn _spawnvp<S: Sys>(s: &S, mode: u64, path: u64, argv: u64) -> Answer { spawn_v(s, mode, path, argv, 0, true, false) }
+pub fn _spawnvpe<S: Sys>(s: &S, mode: u64, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, mode, path, argv, envp, true, false) }
+pub fn _wspawnv<S: Sys>(s: &S, mode: u64, path: u64, argv: u64) -> Answer { spawn_v(s, mode, path, argv, 0, false, true) }
+pub fn _wspawnve<S: Sys>(s: &S, mode: u64, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, mode, path, argv, envp, false, true) }
+pub fn _wspawnvp<S: Sys>(s: &S, mode: u64, path: u64, argv: u64) -> Answer { spawn_v(s, mode, path, argv, 0, true, true) }
+pub fn _wspawnvpe<S: Sys>(s: &S, mode: u64, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, mode, path, argv, envp, true, true) }
+pub fn _spawnl<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, false, false, false) }
+pub fn _spawnle<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, true, false, false) }
+pub fn _spawnlp<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, false, true, false) }
+pub fn _spawnlpe<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, true, true, false) }
+pub fn _wspawnl<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, false, false, true) }
+pub fn _wspawnle<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, true, false, true) }
+pub fn _wspawnlp<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, false, true, true) }
+pub fn _wspawnlpe<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, a, &[a, b, c, d], 2, true, true, true) }
+
+pub fn _execv<S: Sys>(s: &S, path: u64, argv: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, 0, false, false) }
+pub fn _execve<S: Sys>(s: &S, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, envp, false, false) }
+pub fn _execvp<S: Sys>(s: &S, path: u64, argv: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, 0, true, false) }
+pub fn _execvpe<S: Sys>(s: &S, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, envp, true, false) }
+pub fn _wexecv<S: Sys>(s: &S, path: u64, argv: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, 0, false, true) }
+pub fn _wexecve<S: Sys>(s: &S, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, envp, false, true) }
+pub fn _wexecvp<S: Sys>(s: &S, path: u64, argv: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, 0, true, true) }
+pub fn _wexecvpe<S: Sys>(s: &S, path: u64, argv: u64, envp: u64) -> Answer { spawn_v(s, P_OVERLAY, path, argv, envp, true, true) }
+pub fn _execl<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, false, false, false) }
+pub fn _execle<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, true, false, false) }
+pub fn _execlp<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, false, true, false) }
+pub fn _execlpe<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, true, true, false) }
+pub fn _wexecl<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, false, false, true) }
+pub fn _wexecle<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, true, false, true) }
+pub fn _wexeclp<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, false, true, true) }
+pub fn _wexeclpe<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer { spawn_l(s, P_OVERLAY, &[a, b, c, d], 1, true, true, true) }
+
+/// Waits for a process that _spawn started with _P_NOWAIT, and gives its handle; its exit code goes to `status`.
+pub fn _cwait<S: Sys>(s: &S, status: u64, h: u64, _action: u64) -> Answer {
+    let o = match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => o, Err(_) => return bad(s, ECHILD, END) };
+    if !child::other(o) { return bad(s, ECHILD, END); }
+    let code = wait_for(s, o);
+    if status != 0 { s.w32(status, code)?; }
+    object::close(s, h);
+    Ok(h)
+}
+
+// The command interpreter.
+
+/// The command interpreter's full path: COMSPEC, or Windows' own.
+fn interpreter<S: Sys>(s: &S) -> Option<Wide> {
+    let name = match crate::process::variable(s, ascii(s, b"COMSPEC")) { Some(v) => v, None => ascii(s, b"C:\\Windows\\System32\\cmd.exe") };
+    child::look(s, name, false)
+}
+/// `cmd.exe /c COMMAND`, as system and _popen run a command.
+fn command_line<S: Sys>(s: &S, shell: Wide, command: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.unit(34);
+    b.wide(shell);
+    b.unit(34);
+    b.ascii(b" /c ");
+    b.wide(command);
+    b.done()
+}
+fn system_of<S: Sys>(s: &S, command: Option<Wide>) -> Answer {
+    let shell = interpreter(s);
+    let Some(command) = command else { return Ok(if shell.is_some() { 1 } else { 0 }); };
+    let Some(shell) = shell else { return bad(s, ENOENT, END); };
+    let line = command_line(s, shell, command);
+    spawn(s, P_WAIT, shell, line, NONE, false)
+}
+pub fn system<S: Sys>(s: &S, at: u64) -> Answer { let w = if at == 0 { None } else { Some(narrow_in(s, at)?) }; system_of(s, w) }
+pub fn _wsystem<S: Sys>(s: &S, at: u64) -> Answer { let w = if at == 0 { None } else { Some(s.wide(at)?) }; system_of(s, w) }
+
+/// _pipe: two descriptors of the ends of a pipe.
+pub fn _pipe<S: Sys>(s: &S, to: u64, _size: u64, mode: u64) -> Answer {
+    s.span(to, 8, WRITE)?;
+    let (r, w) = match child::make_pipe(s, mode & NO_INHERIT == 0) { Ok(p) => p, Err(e) => { from_windows(s, win32(e)); return Ok(END); } };
+    let flags = mode & 0x7C000;
+    let a = crt_io::_open_osfhandle(s, r, flags)?;
+    let b = crt_io::_open_osfhandle(s, w, flags)?;
+    if a == END || b == END { object::close(s, r); object::close(s, w); return bad(s, EMFILE, END); }
+    s.w32(to, a)?;
+    s.w32(to + 4, b)?;
+    Ok(0)
+}
+
+/// _popen: a stream to or from a command, whose process _pclose waits for. Each is a record of three words in
+/// POPENED: the stream, the process's handle and the next.
+fn popen_of<S: Sys>(s: &S, command: Wide, mode: Wide) -> Answer {
+    let reads = mode.get(0) == 114;
+    if !reads && mode.get(0) != 119 { return bad(s, EINVAL, 0); }
+    let Some(shell) = interpreter(s) else { return bad(s, ENOENT, 0); };
+    let (r, w) = match child::make_pipe(s, false) { Ok(p) => p, Err(e) => { from_windows(s, win32(e)); return Ok(0); } };
+    let (mine, theirs) = if reads { (r, w) } else { (w, r) };
+    // Only the other end goes to the command, in the place of its output or input.
+    let _ = object::set_flags(s, theirs, 1, 1);
+    let startup = crate::process::guest_keep(s, 0x68);
+    poke32(startup, 0x68);
+    poke32(startup + 0x3C, 0x100);
+    for i in 0..3u64 { poke(startup + 0x50 + 8 * i, s.p(STANDARD + 8 * i)); }
+    poke(startup + if reads { 0x58 } else { 0x50 }, theirs);
+    crt_io::flush_all(s);
+    let start = Start { image: shell, line: command_line(s, shell, command), environment: NONE, folder: NONE, flags: 0, startup, inherit: true };
+    let r2 = child::create(s, &start);
+    crate::heap::free(s, s.p(HEAP), startup);
+    object::close(s, theirs);
+    let started = match r2 { Ok(st) => st, Err(e) => { object::close(s, mine); from_windows(s, win32(e)); return Ok(0); } };
+    object::close(s, started.thread);
+    let text_mode = if mode.find(98) < mode.count { 0x8000 } else { 0x4000 };
+    let fd = crt_io::_open_osfhandle(s, mine, text_mode)?;
+    let stream = crt_io::with_fd(s, fd, mode)?;
+    if stream == 0 { object::close(s, started.process); return Ok(0); }
+    let record = keep(24);
+    poke(record, stream);
+    poke(record + 8, started.process);
+    poke(record + 16, s.p(POPENED));
+    s.set_p(POPENED, record);
+    Ok(stream)
+}
+pub fn _popen<S: Sys>(s: &S, command: u64, mode: u64) -> Answer {
+    if command == 0 || mode == 0 { return bad(s, EINVAL, 0); }
+    let c = narrow_in(s, command)?;
+    let m = narrow_in(s, mode)?;
+    popen_of(s, c, m)
+}
+pub fn _wpopen<S: Sys>(s: &S, command: u64, mode: u64) -> Answer {
+    if command == 0 || mode == 0 { return bad(s, EINVAL, 0); }
+    let c = s.wide(command)?;
+    let m = s.wide(mode)?;
+    popen_of(s, c, m)
+}
+pub fn _pclose<S: Sys>(s: &S, stream: u64) -> Answer {
+    let mut at = s.t(PROCESS) + POPENED;
+    while peek(at) != 0 && peek(peek(at)) != stream { at = peek(at) + 16; }
+    let record = peek(at);
+    if record == 0 { return bad(s, EINVAL, END); }
+    poke(at, peek(record + 16));
+    crt_io::fclose(s, stream)?;
+    let h = peek(record + 8);
+    give_back(record);
+    let o = match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => o, Err(_) => return bad(s, ECHILD, END) };
+    let code = wait_for(s, o);
+    object::close(s, h);
+    Ok(code)
+}

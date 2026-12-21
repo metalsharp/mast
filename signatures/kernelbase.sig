@@ -71,8 +71,6 @@ ResumeThread u32(handle) implemented
 SuspendThread u32(handle) implemented
 TerminateThread bool(handle,u32) implemented
 OpenThread handle(u32,bool,u32) partial
-CreateProcessW bool(wstr,wstr,ptr,ptr,bool,u32,ptr,wstr,ptr,ptr) stub 0 120
-CreateProcessA bool(str,str,ptr,ptr,bool,u32,ptr,str,ptr,ptr) stub 0 120
 QueueUserAPC u32(ptr,handle,u64) implemented
 
 module k_base processenv
@@ -262,8 +260,6 @@ GetVolumeInformationW bool(wstr,ptr,u32,ptr,ptr,ptr,ptr,u32) partial
 module k_files handleapi
 CloseHandle bool(handle) implemented
 DuplicateHandle bool(handle,handle,handle,ptr,u32,bool,u32) partial
-GetHandleInformation bool(handle,ptr) partial
-SetHandleInformation bool(handle,u32,u32) partial
 CompareObjectHandles bool(handle,handle) implemented
 
 module k_files ioapiset
@@ -321,8 +317,6 @@ PeekConsoleInputW bool(handle,ptr,u32,ptr) stub 0 120
 GetNumberOfConsoleInputEvents bool(handle,ptr) stub 0 120
 FillConsoleOutputCharacterW bool(handle,u16,u32,u32,ptr) stub 0 120
 FillConsoleOutputAttribute bool(handle,u16,u32,u32,ptr) stub 0 120
-CreatePipe bool(ptr,ptr,ptr,u32) stub 0 120 namedpipeapi
-PeekNamedPipe bool(handle,ptr,u32,ptr,ptr,ptr) stub 0 120 namedpipeapi
 
 module k_text stringapiset
 MultiByteToWideChar i32(u32,u32,ptr,i32,ptr,i32) implemented
@@ -643,3 +637,19 @@ DeleteFiber void(ptr) implemented
 
 module fiber fibersapi
 IsThreadAFiber bool() implemented
+
+module child processthreadsapi
+CreateProcessW bool(wstr,wstr,ptr,ptr,bool,u32,ptr,wstr,ptr,ptr) partial
+CreateProcessA bool(str,str,ptr,ptr,bool,u32,ptr,str,ptr,ptr) partial
+CreateProcessAsUserW bool(handle,wstr,wstr,ptr,ptr,bool,u32,ptr,wstr,ptr,ptr) partial
+InitializeProcThreadAttributeList bool(ptr,u32,u32,ptr) implemented
+UpdateProcThreadAttribute bool(ptr,u32,u64,ptr,u64,ptr,ptr) partial
+DeleteProcThreadAttributeList void(ptr) implemented
+
+module child handleapi
+GetHandleInformation bool(handle,ptr) implemented
+SetHandleInformation bool(handle,u32,u32) implemented
+
+module child namedpipeapi
+CreatePipe bool(ptr,ptr,ptr,u32) implemented
+PeekNamedPipe bool(handle,ptr,u32,ptr,ptr,ptr) implemented

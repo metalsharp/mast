@@ -86,7 +86,6 @@ __p__fmode ptr() implemented
 _get_fmode i32(ptr) implemented
 _set_fmode i32(i32) implemented
 _getpid i32() implemented
-system i32(str) partial
 _resetstkoflw i32() partial
 malloc ptr(u64) implemented
 calloc ptr(u64,u64) implemented
@@ -141,20 +140,6 @@ _beginthread u64(ptr,u32,ptr) implemented
 _beginthreadex u64(ptr,u32,ptr,ptr,u32,ptr) implemented
 _endthread void() implemented
 _endthreadex void(u32) implemented
-_popen ptr(ptr,ptr) stub 0 -
-_wpopen ptr(ptr,ptr) stub 0 -
-_pclose i32(ptr) stub 0xFFFFFFFF -
-_pipe i32(ptr,u32,i32) stub 0xFFFFFFFF -
-_spawnv i64(i32,ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_spawnvp i64(i32,ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_spawnve i64(i32,ptr,ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_spawnvpe i64(i32,ptr,ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_execv i64(ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_execvp i64(ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_execve i64(ptr,ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_execvpe i64(ptr,ptr,ptr) stub 0xFFFFFFFFFFFFFFFF -
-_cwait i64(ptr,i64,i32) stub 0xFFFFFFFFFFFFFFFF -
-_wsystem i32(wstr) stub 0xFFFFFFFF -
 _getch i32() stub 0 -
 _getche i32() stub 0 -
 _kbhit i32() stub 0 -
@@ -163,6 +148,48 @@ _set_se_translator ptr(ptr) stub 0 -
 __CxxFrameHandler i32(ptr,ptr,ptr,ptr) stub 1 -
 __CxxFrameHandler2 i32(ptr,ptr,ptr,ptr) stub 1 -
 __CxxFrameHandler3 i32(ptr,ptr,ptr,ptr) stub 1 -
+
+
+module crt_process crt
+_spawnv i64(i32,ptr,ptr) implemented
+_spawnve i64(i32,ptr,ptr,ptr) implemented
+_spawnvp i64(i32,ptr,ptr) implemented
+_spawnvpe i64(i32,ptr,ptr,ptr) implemented
+_spawnl i64(i32,ptr,ptr,ptr) implemented
+_spawnle i64(i32,ptr,ptr,ptr) implemented
+_spawnlp i64(i32,ptr,ptr,ptr) implemented
+_spawnlpe i64(i32,ptr,ptr,ptr) implemented
+_execv i64(ptr,ptr) implemented
+_execve i64(ptr,ptr,ptr) implemented
+_execvp i64(ptr,ptr) implemented
+_execvpe i64(ptr,ptr,ptr) implemented
+_execl i64(ptr,ptr,ptr,ptr) implemented
+_execle i64(ptr,ptr,ptr,ptr) implemented
+_execlp i64(ptr,ptr,ptr,ptr) implemented
+_execlpe i64(ptr,ptr,ptr,ptr) implemented
+_wspawnv i64(i32,ptr,ptr) implemented
+_wspawnve i64(i32,ptr,ptr,ptr) implemented
+_wspawnvp i64(i32,ptr,ptr) implemented
+_wspawnvpe i64(i32,ptr,ptr,ptr) implemented
+_wspawnl i64(i32,ptr,ptr,ptr) implemented
+_wspawnle i64(i32,ptr,ptr,ptr) implemented
+_wspawnlp i64(i32,ptr,ptr,ptr) implemented
+_wspawnlpe i64(i32,ptr,ptr,ptr) implemented
+_wexecv i64(ptr,ptr) implemented
+_wexecve i64(ptr,ptr,ptr) implemented
+_wexecvp i64(ptr,ptr) implemented
+_wexecvpe i64(ptr,ptr,ptr) implemented
+_wexecl i64(ptr,ptr,ptr,ptr) implemented
+_wexecle i64(ptr,ptr,ptr,ptr) implemented
+_wexeclp i64(ptr,ptr,ptr,ptr) implemented
+_wexeclpe i64(ptr,ptr,ptr,ptr) implemented
+_cwait i64(ptr,i64,i32) implemented
+system i32(str) implemented
+_wsystem i32(wstr) implemented
+_pipe i32(ptr,u32,i32) implemented
+_popen ptr(str,str) implemented
+_wpopen ptr(wstr,wstr) implemented
+_pclose i32(ptr) implemented
 
 module crt_text crt
 memcpy ptr(ptr,ptr,u64) implemented

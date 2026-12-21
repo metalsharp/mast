@@ -70,17 +70,53 @@ pub fn open<S: Sys>(s: &S, object: u64) -> Answer {
     let limit = s.p(HANDLE_LIMIT);
     let mut i = 0u64;
     while i < limit && peek(s.p(HANDLES) + 8 * i) != 0 { i += 1; }
-    if i == limit {
-        let more = if limit == 0 { 256 } else { limit * 2 };
-        let table = keep(8 * more);
-        copy(table, s.p(HANDLES), 8 * limit);
-        if limit != 0 { give_back(s.p(HANDLES)); }
-        s.set_p(HANDLES, table);
-        s.set_p(HANDLE_LIMIT, more);
-    }
-    poke(s.p(HANDLES) + 8 * i, object);
-    poke(object + COUNT, peek(object + COUNT) + 1);
+    if i == limit { grow(s, limit + 1); }
+    put(s, i, object);
     Ok(4 * (i + 1))
+}
+/// A handle with this value, which another process gave, see `child::born`. It fails if the value is taken.
+pub fn open_at<S: Sys>(s: &S, object: u64, handle: u64) -> Result<u64, u64> {
+    let i = (handle >> 2).wrapping_sub(1);
+    if handle & 3 != 0 || i >= 0x1000000 { return Err(INVALID_HANDLE); }
+    if i >= s.p(HANDLE_LIMIT) { grow(s, i + 1); }
+    if peek(s.p(HANDLES) + 8 * i) != 0 { return Err(INVALID_HANDLE); }
+    put(s, i, object);
+    Ok(handle)
+}
+fn put<S: Sys>(s: &S, i: u64, object: u64) {
+    poke(s.p(HANDLES) + 8 * i, object);
+    poke(s.p(HANDLE_FLAGS) + 8 * i, 0);
+    poke(object + COUNT, peek(object + COUNT) + 1);
+}
+/// Makes the table hold at least so many handles.
+fn grow<S: Sys>(s: &S, least: u64) {
+    let limit = s.p(HANDLE_LIMIT);
+    let mut more = if limit == 0 { 256 } else { limit * 2 };
+    while more < least { more *= 2; }
+    for field in [HANDLES, HANDLE_FLAGS].iter() {
+        let table = keep(8 * more);
+        copy(table, s.p(*field), 8 * limit);
+        if limit != 0 { give_back(s.p(*field)); }
+        s.set_p(*field, table);
+    }
+    s.set_p(HANDLE_LIMIT, more);
+}
+/// A handle's flags: HANDLE_FLAG_INHERIT is 1, and HANDLE_FLAG_PROTECT_FROM_CLOSE 2.
+pub fn flags<S: Sys>(s: &S, handle: u64) -> Result<u64, u64> {
+    if signed32(handle) == THIS_PROCESS || signed32(handle) == THIS_THREAD { return Ok(0); }
+    match slot(s, handle) { Some(at) => Ok(peek(at - s.p(HANDLES) + s.p(HANDLE_FLAGS))), None => Err(INVALID_HANDLE) }
+}
+pub fn set_flags<S: Sys>(s: &S, handle: u64, mask: u64, value: u64) -> Result<(), u64> {
+    if signed32(handle) == THIS_PROCESS || signed32(handle) == THIS_THREAD { return Ok(()); }
+    match slot(s, handle) {
+        Some(at) => { let f = at - s.p(HANDLES) + s.p(HANDLE_FLAGS); poke(f, (peek(f) & !mask) | (value & mask & 3)); Ok(()) }
+        None => Err(INVALID_HANDLE),
+    }
+}
+/// Each handle and its object, for `child`: the handle, or 0 past the last.
+pub fn nth_handle<S: Sys>(s: &S, i: u64) -> (u64, u64) {
+    if i >= s.p(HANDLE_LIMIT) { return (0, 0); }
+    (4 * (i + 1), peek(s.p(HANDLES) + 8 * i))
 }
 
 fn slot<S: Sys>(s: &S, handle: u64) -> Option<u64> {
@@ -108,6 +144,8 @@ pub fn close<S: Sys>(s: &S, handle: u64) -> u64 {
     // The first two are the process and the thread themselves, and no program gets them.
     if handle >> 2 < 3 { return INVALID_HANDLE; }
     let Some(at) = slot(s, handle) else { return INVALID_HANDLE; };
+    // HANDLE_FLAG_PROTECT_FROM_CLOSE.
+    if peek(at - s.p(HANDLES) + s.p(HANDLE_FLAGS)) & 2 != 0 { return HANDLE_NOT_CLOSABLE; }
     let object = peek(at);
     poke(at, 0);
     release(s, object);
