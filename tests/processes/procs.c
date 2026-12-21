@@ -311,11 +311,62 @@ static void crt_spawn(void) {
     CHECK(_cwait(&code, h, 0) == h && code == 34);
 }
 
+// What _popen reads from a command, and the code _pclose gives.
+static int popened(const char *command, char *to, int room) {
+    FILE *f = _popen(command, "rb");
+    if (!f) return -1;
+    int n = (int)fread(to, 1, room - 1, f);
+    to[n < 0 ? 0 : n] = 0;
+    return _pclose(f);
+}
+
+static void shell(void) {
+    char me[MAX_PATH], line[600], got[512];
+    GetModuleFileNameA(NULL, me, sizeof me);
+    CHECK(system(NULL) != 0);
+    CHECK(system("exit 5") == 5);
+    CHECK(popened("echo abc& echo def", got, sizeof got) == 0 && !strcmp(got, "abc\r\ndef\r\n"));
+    CHECK(popened("if 3 GTR 20 (echo yes) else echo no", got, sizeof got) == 0 && !strcmp(got, "no\r\n"));
+    CHECK(popened("set A=1& set /a A+=4 >nul & call echo %A%", got, sizeof got) == 0);
+    CHECK(popened("for /f \"tokens=2 delims=,\" %a in (\"x,y,z\") do @echo %a", got, sizeof got) == 0 && !strcmp(got, "y\r\n"));
+    CHECK(popened("for /l %i in (5,-2,1) do @echo %i", got, sizeof got) == 0 && !strcmp(got, "5\r\n3\r\n1\r\n"));
+    // A program, its code, and a pipe between two.
+    // With more than two quotes, cmd /c takes away the first and the last, as on Windows: so a pair around all.
+    snprintf(line, sizeof line, "\"\"%s\" child args x \"y z\"\"", me);
+    CHECK(popened(line, got, sizeof got) == 2 && !strcmp(got, "[x][y z]"));
+    snprintf(line, sizeof line, "echo hello| \"%s\" child echo", me);
+    CHECK(popened(line, got, sizeof got) == 7 && !strcmp(got, "HELLO\r\n"));
+    // What _popen writes goes to the program's input.
+    snprintf(line, sizeof line, "\"%s\" child echo > shell.txt", me);
+    FILE *w = _popen(line, "wb");
+    CHECK(w && fwrite("abc", 1, 3, w) == 3);
+    CHECK(_pclose(w) == 3);
+    FILE *r = fopen("shell.txt", "rb");
+    CHECK(r);
+    int n = (int)fread(got, 1, sizeof got - 1, r);
+    fclose(r);
+    got[n] = 0;
+    CHECK(!strcmp(got, "ABC"));
+    CHECK(popened("del shell.txt & if exist shell.txt (echo still) else echo gone", got, sizeof got) == 0 && !strcmp(got, "gone\r\n"));
+    // A batch file with labels, goto, call, its arguments and exit /b.
+    FILE *b = fopen("shell.bat", "wb");
+    CHECK(b);
+    fputs("@echo off\r\nsetlocal\r\nset N=0\r\n:loop\r\nset /a N+=1\r\nif %N% LSS 3 goto loop\r\ncall :sub %N% \"two words\"\r\n"
+          "echo %~n0 %1\r\nexit /b %N%\r\n:sub\r\necho sub %1 %~2\r\ngoto :eof\r\n", b);
+    fclose(b);
+    CHECK(popened("shell.bat first", got, sizeof got) == 3 && !strcmp(got, "sub 3 two words\r\nshell first\r\n"));
+    // echo leaves ERRORLEVEL as the batch file's exit /b set it, and setlocal kept N inside it.
+    CHECK(popened("shell.bat & echo N=%N%", got, sizeof got) == 3);
+    CHECK(!strstr(got, "N=3"));
+    DeleteFileA("shell.bat");
+    CHECK(popened("nosuch_program_here", got, sizeof got) == 9009);
+}
+
 static struct { const char *name; void (*run)(void); } checks[] = {
     { "exit_codes", exit_codes }, { "pipes", pipes }, { "environments", environments }, { "folders", folders },
     { "arguments", arguments }, { "inherited", inherited }, { "handle_lists", handle_lists },
     { "termination", termination }, { "suspended", suspended }, { "missing", missing }, { "many", many },
-    { "crt_spawn", crt_spawn },
+    { "crt_spawn", crt_spawn }, { "shell", shell },
 };
 
 int main(int argc, char **argv) {

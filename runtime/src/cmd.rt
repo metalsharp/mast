@@ -1,0 +1,1552 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! cmd.exe, Windows' command interpreter, which the runtime is here: the image in the system layer has only an
+//! entry point, `CmdStart`. It runs what programs ask of it, as system and _popen do with `cmd /c`: commands with
+//! redirections, pipes and `&`, `&&` and `||`; its own commands that programs and scripts use most; and batch files
+//! with labels, `goto`, `call`, `if`, `for` and `setlocal`. The rules are those of Microsoft's pages on cmd and its
+//! commands.
+
+use crate::child::{self, Start};
+use crate::effects::*;
+use crate::file;
+use crate::k_files;
+use crate::object::{self, FILE};
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, keep_wide};
+use crate::process;
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+use crate::text;
+
+// The shell's record, which lasts as long as it.
+const LEVEL: u64 = 0;
+const ECHO: u64 = 8;
+/// 1 once `exit` asks to end, 2 for `exit /b` in a batch file, 3 for `goto :eof`.
+const LEAVE: u64 = 16;
+const CODE: u64 = 24;
+const BATCH: u64 = 32;
+/// What setlocal kept: a list of records of the environment block, the folder, and the next.
+const SAVED: u64 = 40;
+/// The folders of pushd: a list of records of a kept Wide and the next.
+const PUSHED: u64 = 48;
+/// A STARTUPINFO in the guest's memory, for the programs it starts.
+const STARTUP: u64 = 56;
+/// Whether `!NAME!` is expanded, after setlocal EnableDelayedExpansion.
+const DELAYED: u64 = 64;
+const SHELL_SIZE: u64 = 72;
+
+// A batch file's record: its text, where its next line is, its arguments and the file that called it.
+const B_TEXT: u64 = 0; // and its units at 8
+const B_AT: u64 = 16;
+const B_ARGS: u64 = 24; // kept pairs of a place and units
+const B_COUNT: u64 = 32;
+const B_SHIFT: u64 = 40;
+const B_PARENT: u64 = 48;
+/// The levels of setlocal when it began, which endlocal doesn't go past.
+const B_LOCALS: u64 = 56;
+const B_SIZE: u64 = 64;
+
+const NONE: Wide = Wide { at: 0, count: 0 };
+const NOT_FOUND_LEVEL: u64 = 9009;
+
+fn space(c: u64) -> bool { c == 32 || c == 9 }
+/// The delimiters of arguments to its own commands and to batch files.
+fn delimiter(c: u64) -> bool { c == 32 || c == 9 || c == 44 || c == 59 || c == 61 }
+fn trimmed(w: Wide) -> Wide {
+    let mut a = 0u64;
+    while a < w.count && (space(w.get(a)) || w.get(a) == 10 || w.get(a) == 13) { a += 1; }
+    let mut b = w.count;
+    while b > a && (space(w.get(b - 1)) || w.get(b - 1) == 10 || w.get(b - 1) == 13) { b -= 1; }
+    w.from(a).first(b - a)
+}
+fn joined<S: Sys>(s: &S, parts: &[Wide]) -> Wide {
+    let mut b = Buffer::new(s);
+    for p in parts.iter() { b.wide(*p); }
+    b.done()
+}
+fn same(a: Wide, b: Wide, fold: bool) -> bool {
+    if a.count != b.count { return false; }
+    let mut i = 0u64;
+    while i < a.count {
+        let (x, y) = (a.get(i), b.get(i));
+        if x != y && !(fold && text::upper(x) == text::upper(y)) { return false; }
+        i += 1;
+    }
+    true
+}
+/// Without the quotes at its ends.
+fn prefix(w: Wide, of: Wide) -> bool { w.count >= of.count && same(w.first(of.count), of, true) }
+fn unquoted(w: Wide) -> Wide {
+    let w = if w.get(0) == 34 { w.from(1) } else { w };
+    if w.count != 0 && w.get(w.count - 1) == 34 { w.first(w.count - 1) } else { w }
+}
+
+// Output.
+
+fn say<S: Sys>(s: &S, h: u64, w: Wide) {
+    let Ok(o) = object::get(s, h, FILE) else { return; };
+    let (at, n, _) = text::narrow(s, s.p(OUTPUT_PAGE), w, 63);
+    let _ = file::write(s, o, at, n, None);
+}
+fn say_ascii<S: Sys>(s: &S, h: u64, words: &[u8]) { say(s, h, ascii(s, words)); }
+fn line<S: Sys>(s: &S, h: u64, w: Wide) { say(s, h, w); say_ascii(s, h, b"\r\n"); }
+/// One line that the handle gives, without its end, or None at the end.
+fn read_line<S: Sys>(s: &S, h: u64) -> Option<Wide> {
+    let Ok(o) = object::get(s, h, FILE) else { return None; };
+    let mut b = Buffer::new(s);
+    let one = crate::own::scratch(s, 8);
+    let mut any = false;
+    loop {
+        match file::read(s, o, one, 1, None) {
+            Ok(1) => {
+                any = true;
+                let c = peek8(one);
+                if c == 10 { break; }
+                if c != 13 { b.byte(c); }
+            }
+            _ => { if !any { return None; } break; }
+        }
+    }
+    Some(text::widen(s, s.p(INPUT_PAGE), b.at, b.size).0)
+}
+
+// Words.
+
+/// The first word of a command, quotes and all, and what follows it.
+fn first_word(w: Wide) -> (Wide, Wide) {
+    let mut i = 0u64;
+    let mut quoted = false;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 34 { quoted = !quoted; } else if !quoted && (space(c) || (i != 0 && (c == 44 || c == 59 || c == 61 || c == 40 || c == 43 || c == 47))) { break; }
+        // `echo.` and `echo(` are the command and its text.
+        if !quoted && i != 0 && (c == 46 || c == 40 || c == 58 || c == 92) && is_echo(w.first(i)) { break; }
+        i += 1;
+    }
+    (w.first(i), w.from(i))
+}
+fn is_echo(w: Wide) -> bool { w.is(b"echo") || w.is(b"@echo") }
+/// The words of arguments, as batch files take them apart: quotes stay with them.
+fn words<S: Sys>(s: &S, w: Wide) -> Buffer<S> {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    loop {
+        while i < w.count && delimiter(w.get(i)) { i += 1; }
+        if i >= w.count { break; }
+        let start = i;
+        let mut quoted = false;
+        while i < w.count && (quoted || !delimiter(w.get(i))) { if w.get(i) == 34 { quoted = !quoted; } i += 1; }
+        b.u64(w.at + 2 * start);
+        b.u64(i - start);
+    }
+    b
+}
+fn nth<S: Place>(b: &Buffer<S>, i: u64) -> Wide {
+    if 16 * i >= b.size { return NONE; }
+    Wide { at: peek(b.at + 16 * i), count: peek(b.at + 16 * i + 8) }
+}
+
+// Variables.
+
+fn value_of<S: Sys>(s: &S, shell: u64, name: Wide) -> Option<Wide> {
+    match process::variable(s, name) {
+        Some(v) => Some(v),
+        None => {
+            let mut b = Buffer::new(s);
+            if name.is(b"errorlevel") { b.number(peek(shell + LEVEL) & 0xFFFFFFFF, true); return Some(b.done()); }
+            if name.is(b"cd") { return Some(k_files::current(s)); }
+            if name.is(b"random") { let r = crate::own::scratch(s, 8); s.random(r, 2); b.number(peek16(r) & 0x7FFF, true); return Some(b.done()); }
+            if name.is(b"cmdcmdline") { return Some(command_line(s)); }
+            None
+        }
+    }
+}
+/// `NAME:old=new` and `NAME:~start,length` after the name.
+fn edited<S: Sys>(s: &S, value: Wide, how: Wide) -> Wide {
+    if how.get(0) == 126 {
+        let rest = how.from(1);
+        let (start, used) = signed(rest);
+        let n = value.count as i64;
+        let mut a = if start < 0 { n + start } else { start };
+        if a < 0 { a = 0; }
+        if a > n { a = n; }
+        let mut b = n;
+        if rest.get(used) == 44 {
+            let (length, _) = signed(rest.from(used + 1));
+            b = if length < 0 { n + length } else { a + length };
+            if b > n { b = n; }
+            if b < a { b = a; }
+        }
+        return value.from(a as u64).first((b - a) as u64);
+    }
+    let eq = how.find(61);
+    let (old, new) = (how.first(eq), how.from(eq + 1));
+    let (star, old) = if old.get(0) == 42 { (true, old.from(1)) } else { (false, old) };
+    if old.count == 0 { return value; }
+    let mut out = Buffer::new(s);
+    let mut i = 0u64;
+    let mut replaced = false;
+    while i < value.count {
+        if i + old.count <= value.count && same(value.from(i).first(old.count), old, true) && !(star && replaced) {
+            if star { out = Buffer::new(s); }
+            out.wide(new);
+            i += old.count;
+            replaced = true;
+            if star { out.wide(value.from(i)); return out.done(); }
+        } else { out.unit(value.get(i)); i += 1; }
+    }
+    out.done()
+}
+fn signed(w: Wide) -> (i64, u64) {
+    let minus = w.get(0) == 45;
+    let start = if minus { 1 } else { 0 };
+    let mut i = start;
+    let mut n = 0i64;
+    while i < w.count && w.get(i) >= 48 && w.get(i) <= 57 { n = n * 10 + (w.get(i) - 48) as i64; i += 1; }
+    (if minus { -n } else { n }, i)
+}
+
+/// The text with `%NAME%`, and in a batch file its arguments, in place. `%%` is `%` in a batch file.
+fn expand<S: Sys>(s: &S, shell: u64, w: Wide) -> Wide {
+    let batch = peek(shell + BATCH);
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c != 37 { b.unit(c); i += 1; continue; }
+        let next = w.get(i + 1);
+        if batch != 0 {
+            if next == 37 { b.unit(37); i += 2; continue; }
+            if next == 42 { b.wide(all_arguments(batch)); i += 2; continue; }
+            if next >= 48 && next <= 57 { b.wide(argument(s, batch, next - 48, NONE)); i += 2; continue; }
+            if next == 126 {
+                // %~dp1: the modifiers and then the digit.
+                let mut k = i + 2;
+                while k < w.count && !(w.get(k) >= 48 && w.get(k) <= 57) && w.get(k) != 37 && !space(w.get(k)) { k += 1; }
+                if k < w.count && w.get(k) >= 48 && w.get(k) <= 57 {
+                    // The modifiers with the ~, which alone takes the quotes away.
+                    b.wide(argument(s, batch, w.get(k) - 48, w.from(i + 1).first(k - i - 1)));
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        let rest = w.from(i + 1);
+        let end = rest.find(37);
+        if end == rest.count || end == 0 {
+            // A lone %: a batch file drops it, the command line keeps it.
+            if batch == 0 { b.unit(37); }
+            i += 1;
+            continue;
+        }
+        let inner = rest.first(end);
+        let colon = inner.find(58);
+        let name = inner.first(colon);
+        match value_of(s, shell, name) {
+            Some(v) => { b.wide(if colon < inner.count { edited(s, v, inner.from(colon + 1)) } else { v }); i += end + 2; }
+            None => {
+                // An unknown name is nothing in a batch file and stays as it is on the command line.
+                if batch == 0 { b.wide(w.from(i).first(end + 2)); }
+                i += end + 2;
+            }
+        }
+    }
+    b.done()
+}
+/// `!NAME!` once setlocal EnableDelayedExpansion asked for it.
+fn expand_late<S: Sys>(s: &S, shell: u64, w: Wide) -> Wide {
+    if peek(shell + DELAYED) == 0 || w.find(33) == w.count { return w; }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 94 && i + 1 < w.count { b.unit(w.get(i + 1)); i += 2; continue; }
+        if c != 33 { b.unit(c); i += 1; continue; }
+        let rest = w.from(i + 1);
+        let end = rest.find(33);
+        if end == rest.count { i += 1; continue; }
+        let inner = rest.first(end);
+        let colon = inner.find(58);
+        match value_of(s, shell, inner.first(colon)) {
+            Some(v) => b.wide(if colon < inner.count { edited(s, v, inner.from(colon + 1)) } else { v }),
+            None => {}
+        }
+        i += end + 2;
+    }
+    b.done()
+}
+
+// Batch arguments.
+
+fn all_arguments(batch: u64) -> Wide {
+    let count = peek(batch + B_COUNT);
+    let first = peek(batch + B_SHIFT) + 1;
+    if first >= count { return NONE; }
+    let args = peek(batch + B_ARGS);
+    let start = peek(args + 16 * first);
+    let last = args + 16 * (count - 1);
+    Wide { at: start, count: (peek(last) + 2 * peek(last + 8) - start) / 2 }
+}
+fn argument<S: Sys>(s: &S, batch: u64, n: u64, how: Wide) -> Wide {
+    let i = if n == 0 { 0 } else { n + peek(batch + B_SHIFT) };
+    let w = if i < peek(batch + B_COUNT) { let at = peek(batch + B_ARGS) + 16 * i; Wide { at: peek(at), count: peek(at + 8) } } else { NONE };
+    if how.count == 0 { return w; }
+    let plain = unquoted(w);
+    let mut want_full = false;
+    let (mut d, mut p, mut nm, mut x) = (false, false, false, false);
+    let mut i = 0u64;
+    while i < how.count {
+        match text::upper(how.get(i)) { 70 => want_full = true, 68 => d = true, 80 => p = true, 78 => nm = true, 88 => x = true, _ => {} }
+        i += 1;
+    }
+    if !(want_full || d || p || nm || x) { return plain; }
+    if plain.count == 0 { return NONE; }
+    let full = crate::path::full(s, plain);
+    if want_full && !(d || p || nm || x) { return full; }
+    let slash = full.after_last(92);
+    let name = full.from(slash);
+    let dot = name.after_last(46);
+    let (stem, extension) = if dot == 0 { (name, NONE) } else { (name.first(dot - 1), name.from(dot - 1)) };
+    let mut b = Buffer::new(s);
+    if d || want_full { b.wide(full.first(2)); }
+    if p || want_full { b.wide(full.first(slash).from(2)); }
+    if nm || want_full { b.wide(stem); }
+    if x || want_full { b.wide(extension); }
+    b.done()
+}
+
+// The command line of cmd itself.
+
+fn command_line<S: Sys>(s: &S) -> Wide {
+    let p = s.p(PARAMETERS);
+    Wide { at: peek(p + 0x78), count: peek16(p + 0x70) / 2 }
+}
+
+/// cmd.exe's entry point.
+pub fn CmdStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let shell = keep(SHELL_SIZE);
+    poke(shell + ECHO, 1);
+    let startup = process::guest_keep(s, 0x68);
+    poke32(startup, 0x68);
+    poke32(startup + 0x3C, 0x100);
+    poke(shell + STARTUP, startup);
+    let std = [s.p(STANDARD), s.p(STANDARD + 8), s.p(STANDARD + 16)];
+    let whole = command_line(s);
+    let kept = keep_wide(whole);
+    // Past the program's own name.
+    let mut rest = if kept.get(0) == 34 { let r = kept.from(1); r.from(r.find(34) + 1) } else { let mut i = 0u64; while i < kept.count && !space(kept.get(i)) { i += 1; } kept.from(i) };
+    let mut run_once = false;
+    let mut keep_going = false;
+    let mut strip = false;
+    loop {
+        rest = trimmed(rest);
+        if rest.get(0) != 47 { break; }
+        let c = text::upper(rest.get(1));
+        if c == 67 || c == 75 {
+            run_once = c == 67;
+            keep_going = c == 75;
+            rest = rest.from(2);
+            break;
+        }
+        if c == 83 { strip = true; }
+        // /V:ON turns on !NAME!.
+        if c == 86 && rest.from(2).starts(b":on") { poke(shell + DELAYED, 1); }
+        let mut i = 0u64;
+        while i < rest.count && !space(rest.get(i)) { i += 1; }
+        rest = rest.from(i);
+    }
+    if run_once || keep_going {
+        let command = quotes_of(s, trimmed(rest), strip);
+        let mark = s.t(crate::own::SCRATCH);
+        run_text(s, shell, command, std);
+        s.set_t(crate::own::SCRATCH, mark);
+        if run_once || peek(shell + LEAVE) == 1 { return Ok(finished(shell)); }
+    }
+    interactive(s, shell, std)
+}
+fn finished(shell: u64) -> u64 {
+    let code = if peek(shell + LEAVE) == 1 { peek(shell + CODE) } else { peek(shell + LEVEL) };
+    code & 0xFFFFFFFF
+}
+/// The rule of `cmd /?` for the quotes around the command of /C: they stay only if there are exactly two, with no
+/// special character and some space between them, and they name a program.
+fn quotes_of<S: Sys>(s: &S, w: Wide, strip: bool) -> Wide {
+    if w.get(0) != 34 { return w; }
+    let mut quotes = 0u64;
+    let mut i = 0u64;
+    while i < w.count { if w.get(i) == 34 { quotes += 1; } i += 1; }
+    let inner = w.from(1).first(w.from(1).find(34));
+    let mut special = false;
+    let mut spaced = false;
+    let mut k = 0u64;
+    while k < inner.count {
+        let c = inner.get(k);
+        if c == 38 || c == 60 || c == 62 || c == 40 || c == 41 || c == 64 || c == 94 || c == 124 { special = true; }
+        if space(c) { spaced = true; }
+        k += 1;
+    }
+    if !strip && quotes == 2 && !special && spaced && find_program(s, inner).is_some() { return w; }
+    let last = w.after_last(34);
+    joined(s, &[w.from(1).first(last - 2), w.from(last)])
+}
+fn interactive<S: Sys>(s: &S, shell: u64, std: [u64; 3]) -> Answer {
+    let console = match object::get(s, std[0], FILE) { Ok(o) => peek(o + file::DEVICE) == crate::path::CONSOLE_IN, Err(_) => false };
+    loop {
+        let mark = s.t(crate::own::SCRATCH);
+        if console && peek(shell + ECHO) != 0 { prompt(s, std[1]); }
+        let Some(l) = read_line(s, std[0]) else { break; };
+        let l = keep_wide(l);
+        run_text(s, shell, l, std);
+        give_back(l.at);
+        s.set_t(crate::own::SCRATCH, mark);
+        if peek(shell + LEAVE) == 1 { break; }
+        poke(shell + LEAVE, 0);
+    }
+    Ok(finished(shell))
+}
+fn prompt<S: Sys>(s: &S, h: u64) {
+    say(s, h, k_files::current(s));
+    say_ascii(s, h, b">");
+}
+
+// Lines, pipelines and commands.
+
+/// Runs a line: commands joined by `&`, `&&`, `||` and new lines.
+fn run_text<S: Sys>(s: &S, shell: u64, w: Wide, std: [u64; 3]) {
+    let w = trimmed(w);
+    let w = if w.get(0) == 64 { trimmed(w.from(1)) } else { w };
+    if w.count == 0 { return; }
+    let w = expand(s, shell, w);
+    run_expanded(s, shell, w, std);
+}
+fn run_expanded<S: Sys>(s: &S, shell: u64, w: Wide, std: [u64; 3]) {
+    // 0: none before, 1: &, 2: &&, 3: ||.
+    let mut op = 0u64;
+    let mut good = true;
+    let mut start = 0u64;
+    let mut i = 0u64;
+    let mut quoted = false;
+    let mut depth = 0u64;
+    loop {
+        let end = i >= w.count;
+        let c = w.get(i);
+        let mut cut = 0u64;
+        let mut width = 0u64;
+        if !end {
+            if c == 94 && !quoted { i += 2; continue; }
+            if c == 34 { quoted = !quoted; }
+            else if !quoted && c == 40 && depth_opens(w, start, i) { depth += 1; }
+            else if !quoted && c == 41 && depth > 0 { depth -= 1; }
+            else if !quoted && depth == 0 {
+                if c == 38 { if w.get(i + 1) == 38 { cut = 2; width = 2; } else { cut = 1; width = 1; } }
+                else if c == 124 && w.get(i + 1) == 124 { cut = 3; width = 2; }
+                else if c == 10 { cut = 1; width = 1; }
+            }
+        }
+        if end || cut != 0 {
+            let part = trimmed(w.from(start).first(i - start));
+            let skip = (op == 2 && !good) || (op == 3 && good);
+            if part.count != 0 && !skip {
+                good = run_pipeline(s, shell, part, std);
+                if peek(shell + LEAVE) != 0 { return; }
+            }
+            if end { return; }
+            op = cut;
+            i += width;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+}
+/// Whether a `(` opens a block: at the start of a command, after `else` or `do`, or in the condition of `if`.
+fn depth_opens(w: Wide, start: u64, at: u64) -> bool {
+    let before = trimmed(w.from(start).first(at - start));
+    before.count == 0 || ends_word(before, b"else") || ends_word(before, b"do") || before.starts(b"if ") || before.starts(b"for ")
+        || before.get(before.count - 1) == 40
+}
+fn ends_word(w: Wide, word: &[u8]) -> bool {
+    let n = word.len() as u64;
+    w.count >= n && w.from(w.count - n).is(word) && (w.count == n || space(w.get(w.count - n - 1)) || w.get(w.count - n - 1) == 41)
+}
+
+/// A pipeline: commands joined by `|`, each with the next one's input from its output. It tells whether it
+/// succeeded, for `&&` and `||`: a program that gave 0, or its own command that didn't fail.
+fn run_pipeline<S: Sys>(s: &S, shell: u64, w: Wide, std: [u64; 3]) -> bool {
+    let mut parts = Buffer::new(s);
+    let (mut start, mut i, mut quoted, mut depth) = (0u64, 0u64, false, 0u64);
+    while i <= w.count {
+        let c = w.get(i);
+        if i < w.count && c == 94 && !quoted { i += 2; continue; }
+        if i < w.count && c == 34 { quoted = !quoted; }
+        if i < w.count && !quoted && c == 40 { depth += 1; }
+        if i < w.count && !quoted && c == 41 && depth > 0 { depth -= 1; }
+        if i == w.count || (!quoted && depth == 0 && c == 124) {
+            parts.u64(w.at + 2 * start);
+            parts.u64(least(i, w.count) - start);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let count = parts.size / 16;
+    if count <= 1 {
+        return match start_command(s, shell, w, std) {
+            Ok(Some(h)) => { let level = wait(s, h); object::close(s, h); set_level(shell, level); level == 0 }
+            Ok(None) => true,
+            Err(level) => { set_level(shell, level); false }
+        };
+    }
+    // The pipes between the commands, and which of them run on: programs, which this one waits for.
+    let mut ends = Buffer::new(s);
+    let mut running = Buffer::new(s);
+    let mut input = std[0];
+    let mut k = 0u64;
+    let mut level = 0u64;
+    while k < count {
+        let part = trimmed(nth(&parts, k));
+        let last = k + 1 == count;
+        let (r, out) = if last { (0, std[1]) } else {
+            match child::make_pipe(s, false) { Ok((r, w2)) => { ends.u64(r); ends.u64(w2); (r, w2) } Err(_) => (0, std[1]) }
+        };
+        match start_command(s, shell, part, [input, out, std[2]]) {
+            Ok(Some(h)) => running.u64(h),
+            Ok(None) => {}
+            Err(l) => level = l,
+        }
+        // This end belongs to the command now.
+        if !last { object::close(s, out); poke(ends.at + ends.size - 8, 0); }
+        input = r;
+        k += 1;
+    }
+    let mut e = 0u64;
+    while e < ends.size { if peek(ends.at + e) != 0 { object::close(s, peek(ends.at + e)); } e += 8; }
+    let mut j = 0u64;
+    while j < running.size {
+        level = wait(s, peek(running.at + j));
+        object::close(s, peek(running.at + j));
+        j += 8;
+    }
+    set_level(shell, level);
+    level == 0
+}
+fn set_level(shell: u64, level: u64) { poke(shell + LEVEL, level & 0xFFFFFFFF); }
+fn wait<S: Sys>(s: &S, h: u64) -> u64 {
+    let Ok(o) = object::get(s, h, object::PROCESS_OBJECT) else { return 1; };
+    let _ = sync::wait(s, sync::one(s, o), 1, false, sync::FOREVER, false);
+    peek(o + object::CODE) & 0xFFFFFFFF
+}
+
+/// Starts a command: a program, whose handle comes back to wait for, or its own command or a batch file, which
+/// run to their end first. Err is the level of one that failed.
+fn start_command<S: Sys>(s: &S, shell: u64, w: Wide, std: [u64; 3]) -> Result<Option<u64>, u64> {
+    let w = expand_late(s, shell, trimmed(w));
+    let w = if w.get(0) == 64 { trimmed(w.from(1)) } else { w };
+    if w.count == 0 { return Ok(None); }
+    // A block, and the redirections after it.
+    if w.get(0) == 40 {
+        let close = matching(w, 0);
+        let (inner, after) = (w.from(1).first(close - 1), w.from(close + 1));
+        let Some((_, std2, opened)) = redirections(s, after, std) else { return Err(1); };
+        run_expanded(s, shell, inner, std2);
+        close_all(s, &opened);
+        return Ok(None);
+    }
+    let (word, rest) = first_word(w);
+    if word.is(b"if") { return Ok(command_if(s, shell, rest, std)); }
+    if word.is(b"for") { return Ok(command_for(s, shell, rest, std)); }
+    if word.is(b"rem") || word.starts(b"::") { return Ok(None); }
+    let Some((text_of, std2, opened)) = redirections(s, w, std) else { return Err(1); };
+    let (word, rest) = first_word(text_of);
+    let r = if own(word) { own_command(s, shell, word, rest, std2).map(|_| None) } else { program(s, shell, unquoted(word), text_of, std2) };
+    close_all(s, &opened);
+    r
+}
+fn matching(w: Wide, open: u64) -> u64 {
+    let (mut depth, mut i, mut quoted) = (0u64, open, false);
+    while i < w.count {
+        let c = w.get(i);
+        if c == 34 { quoted = !quoted; }
+        if !quoted && c == 40 { depth += 1; }
+        if !quoted && c == 41 { depth -= 1; if depth == 0 { return i; } }
+        i += 1;
+    }
+    w.count
+}
+
+/// Takes `>`, `>>`, `<`, `2>` and `2>&1` out of a command: what is left, its three handles, and the handles opened
+/// for it, which close after it.
+fn redirections<S: Sys>(s: &S, w: Wide, std: [u64; 3]) -> Option<(Wide, [u64; 3], Buffer<S>)> {
+    let mut out = Buffer::new(s);
+    let mut opened = Buffer::new(s);
+    let mut handles = std;
+    let (mut i, mut quoted) = (0u64, false);
+    while i < w.count {
+        let c = w.get(i);
+        if c == 94 && !quoted && i + 1 < w.count { out.unit(w.get(i + 1)); i += 2; continue; }
+        if c == 34 { quoted = !quoted; }
+        if quoted || (c != 62 && c != 60) { out.unit(c); i += 1; continue; }
+        // The stream: a digit right before, or 1 for > and 0 for <.
+        let mut which = if c == 60 { 0 } else { 1 };
+        if out.size >= 2 {
+            let d = peek16(out.at + out.size - 2);
+            let before = if out.size >= 4 { peek16(out.at + out.size - 4) } else { 32 };
+            if d >= 48 && d <= 50 && (space(before) || out.size == 2) { which = d - 48; out.size -= 2; }
+        }
+        let append = c == 62 && w.get(i + 1) == 62;
+        i += if append { 2 } else { 1 };
+        if w.get(i) == 38 {
+            // >&2: a copy of another of the three.
+            let other = w.get(i + 1);
+            if other >= 48 && other <= 50 { handles[which as usize] = handles[(other - 48) as usize]; i += 2; continue; }
+        }
+        while i < w.count && space(w.get(i)) { i += 1; }
+        let start = i;
+        let mut q = false;
+        while i < w.count && (q || (!space(w.get(i)) && w.get(i) != 62 && w.get(i) != 60 && w.get(i) != 124 && w.get(i) != 38)) { if w.get(i) == 34 { q = !q; } i += 1; }
+        let name = unquoted(w.from(start).first(i - start));
+        let h = open_for(s, name, c == 60, append);
+        if h == 0 {
+            say_ascii(s, std[2], b"The system cannot find the file specified.\r\n");
+            close_all(s, &opened);
+            return None;
+        }
+        opened.u64(h);
+        handles[which as usize] = h;
+    }
+    Some((trimmed(out.done()), handles, opened))
+}
+fn open_for<S: Sys>(s: &S, name: Wide, read: bool, append: bool) -> u64 {
+    // GENERIC_READ or GENERIC_WRITE; OPEN_EXISTING, OPEN_ALWAYS or CREATE_ALWAYS.
+    let (access, how) = if read { (0x80000000, 3) } else if append { (0x40000000, 4) } else { (0x40000000, 2) };
+    let h = match k_files::create_file(s, name, access, 7, how, 0x80) { Ok(h) => h, Err(_) => return 0 };
+    if h == 0 || h == 0xFFFFFFFFFFFFFFFF { return 0; }
+    if append {
+        match object::get(s, h, FILE) {
+            Ok(o) => { let size = match k_files::stat_of(s, h) { Ok((_, st)) => st.size, Err(_) => 0 }; file::set_position(s, o, size); }
+            Err(_) => {}
+        }
+    }
+    h
+}
+fn close_all<S: Sys>(s: &S, opened: &Buffer<S>) {
+    let mut i = 0u64;
+    while i < opened.size { object::close(s, peek(opened.at + i)); i += 8; }
+}
+
+// Programs and batch files.
+
+/// The full path of a program as cmd finds it: in the current folder and then on PATH, with each of PATHEXT.
+fn find_program<S: Sys>(s: &S, name: Wide) -> Option<Wide> {
+    if name.count == 0 { return None; }
+    let extensions = match process::variable(s, ascii(s, b"PATHEXT")) { Some(v) => v, None => ascii(s, b".COM;.EXE;.BAT;.CMD") };
+    let named = name.find(92) < name.count || name.find(47) < name.count || name.get(1) == 58;
+    let mut places = Buffer::new(s);
+    if named { places.u64(0); places.u64(0); } else {
+        let here = k_files::current(s);
+        places.u64(here.at);
+        places.u64(here.count);
+        let mut path = match process::variable(s, ascii(s, b"PATH")) { Some(v) => v, None => NONE };
+        while path.count != 0 {
+            let n = path.find(59);
+            if n != 0 { places.u64(path.at); places.u64(n); }
+            path = path.from(n + 1);
+        }
+    }
+    let last = name.from(name.after_last(92));
+    let has_extension = last.find(46) < last.count;
+    let mut p = 0u64;
+    while p < places.size {
+        let place = unquoted(Wide { at: peek(places.at + p), count: peek(places.at + p + 8) });
+        let mut base = Buffer::new(s);
+        if place.count != 0 { base.wide(place); if place.get(place.count - 1) != 92 { base.unit(92); } }
+        base.wide(name);
+        let base = base.done();
+        if has_extension { if let Some(f) = exists(s, base) { return Some(f); } }
+        let mut rest = extensions;
+        while rest.count != 0 {
+            let n = rest.find(59);
+            if n != 0 { if let Some(f) = exists(s, joined(s, &[base, rest.first(n)])) { return Some(f); } }
+            rest = rest.from(n + 1);
+        }
+        p += 16;
+    }
+    None
+}
+fn exists<S: Sys>(s: &S, w: Wide) -> Option<Wide> {
+    let full = crate::path::full(s, w);
+    match k_files::found(s, full) { Ok(f) => if f.stat.kind != FOLDER { Some(full) } else { None }, Err(_) => None }
+}
+fn is_batch(path: Wide) -> bool {
+    let n = path.count;
+    n > 4 && (path.from(n - 4).is(b".bat") || path.from(n - 4).is(b".cmd"))
+}
+
+fn program<S: Sys>(s: &S, shell: u64, name: Wide, whole: Wide, std: [u64; 3]) -> Result<Option<u64>, u64> {
+    // `C:` alone goes to that drive.
+    if name.count == 2 && name.get(1) == 58 {
+        let mut b = Buffer::new(s);
+        b.wide(name);
+        b.unit(92);
+        if k_files::set_current(s, b.done()).unwrap_or(0) == 0 { say_ascii(s, std[2], b"The system cannot find the drive specified.\r\n"); return Err(1); }
+        return Ok(None);
+    }
+    let Some(path) = find_program(s, name) else {
+        say_ascii(s, std[2], b"'");
+        say(s, std[2], name);
+        say_ascii(s, std[2], b"' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n");
+        return Err(NOT_FOUND_LEVEL);
+    };
+    if is_batch(path) {
+        let (_, args) = first_word(whole);
+        return Err(batch(s, shell, path, name, args, std, false));
+    }
+    start_program(s, shell, path, whole, std, false).map(Some)
+}
+fn start_program<S: Sys>(s: &S, shell: u64, path: Wide, line: Wide, std: [u64; 3], new_group: bool) -> Result<u64, u64> {
+    let startup = peek(shell + STARTUP);
+    for i in 0..3u64 { poke(startup + 0x50 + 8 * i, std[i as usize]); }
+    let start = Start { image: path, line, environment: NONE, folder: NONE, flags: if new_group { 0x200 } else { 0 }, startup, inherit: true };
+    match child::create(s, &start) {
+        Ok(r) => { object::close(s, r.thread); Ok(r.process) }
+        Err(e) => {
+            if e == INVALID_IMAGE_FORMAT { say_ascii(s, std[2], b"This version of the file is not compatible with the version of Windows you're running.\r\n"); }
+            else { say_ascii(s, std[2], b"The system cannot execute the specified program.\r\n"); }
+            Err(1)
+        }
+    }
+}
+
+/// Runs a batch file to its end, or a part of the one that runs from a label, for `call :label`.
+fn batch<S: Sys>(s: &S, shell: u64, path: Wide, typed: Wide, args: Wide, std: [u64; 3], label: bool) -> u64 {
+    let b = keep(B_SIZE);
+    let parent = peek(shell + BATCH);
+    if label {
+        poke(b + B_TEXT, peek(parent + B_TEXT));
+        poke(b + B_TEXT + 8, peek(parent + B_TEXT + 8));
+        poke(b + B_AT, 0);
+        if !goto(b, path) { give_back(b); say_ascii(s, std[2], b"The system cannot find the batch label specified - "); line(s, std[2], path); return 1; }
+    } else {
+        let Some(w) = read_all(s, path) else { give_back(b); say_ascii(s, std[2], b"The batch file cannot be found.\r\n"); return 1; };
+        poke(b + B_TEXT, w.at);
+        poke(b + B_TEXT + 8, w.count);
+    }
+    // %0 is the name as it was typed, and the rest the words after it.
+    let mut list = Buffer::new(s);
+    let typed = keep_wide(typed);
+    list.u64(typed.at);
+    list.u64(typed.count);
+    let rest = keep_wide(args);
+    let more = words(s, rest);
+    list.bytes(more.at, more.size);
+    let args_at = keep(list.size + 16);
+    copy(args_at, list.at, list.size);
+    poke(b + B_ARGS, args_at);
+    poke(b + B_COUNT, list.size / 16);
+    poke(b + B_PARENT, parent);
+    poke(b + B_LOCALS, depth_of(shell));
+    poke(shell + BATCH, b);
+    loop {
+        let Some(l) = next_line(b) else { break; };
+        let mark = s.t(crate::own::SCRATCH);
+        let shown = trimmed(l);
+        if peek(shell + ECHO) != 0 && shown.count != 0 && shown.get(0) != 64 && shown.get(0) != 58 {
+            say_ascii(s, std[1], b"\r\n");
+            prompt(s, std[1]);
+            line(s, std[1], shown);
+        }
+        if shown.get(0) != 58 { run_text(s, shell, shown, std); }
+        s.set_t(crate::own::SCRATCH, mark);
+        let leave = peek(shell + LEAVE);
+        if leave != 0 { if leave != 1 { poke(shell + LEAVE, 0); } break; }
+    }
+    // What setlocal kept in it ends with it.
+    while depth_of(shell) > peek(b + B_LOCALS) { end_local(s, shell); }
+    poke(shell + BATCH, parent);
+    if !label { give_back(peek(b + B_TEXT)); }
+    give_back(typed.at);
+    give_back(rest.at);
+    give_back(args_at);
+    give_back(b);
+    peek(shell + LEVEL)
+}
+fn read_all<S: Sys>(s: &S, path: Wide) -> Option<Wide> {
+    let h = open_for(s, path, true, false);
+    if h == 0 { return None; }
+    let o = object::get(s, h, FILE).ok()?;
+    let mut b = Buffer::new(s);
+    let chunk = crate::own::scratch(s, 4096);
+    loop {
+        match file::read(s, o, chunk, 4096, None) { Ok(n) if n != 0 => b.bytes(chunk, n), _ => break }
+    }
+    object::close(s, h);
+    let (w, _) = text::widen(s, s.p(OUTPUT_PAGE), b.at, b.size);
+    Some(keep_wide(w))
+}
+/// The next line of a batch file: one, or all of a block whose parentheses aren't closed yet.
+fn next_line(b: u64) -> Option<Wide> {
+    let all = Wide { at: peek(b + B_TEXT), count: peek(b + B_TEXT + 8) };
+    let at = peek(b + B_AT);
+    if at >= all.count { return None; }
+    let mut i = at;
+    let (mut depth, mut quoted) = (0i64, false);
+    while i < all.count {
+        let c = all.get(i);
+        if c == 34 { quoted = !quoted; }
+        if c == 10 { quoted = false; if depth <= 0 { break; } }
+        if !quoted && c == 40 { depth += 1; }
+        if !quoted && c == 41 { depth -= 1; }
+        i += 1;
+    }
+    poke(b + B_AT, i + 1);
+    Some(all.from(at).first(i - at))
+}
+/// Moves a batch file to the line after a label, and tells whether there is one.
+fn goto(b: u64, label: Wide) -> bool {
+    let label = trimmed(if label.get(0) == 58 { label.from(1) } else { label });
+    let mut end = 0u64;
+    while end < label.count && !delimiter(label.get(end)) { end += 1; }
+    let label = label.first(end);
+    let all = Wide { at: peek(b + B_TEXT), count: peek(b + B_TEXT + 8) };
+    let mut i = 0u64;
+    while i < all.count {
+        let mut k = i;
+        while k < all.count && all.get(k) != 10 { k += 1; }
+        let l = trimmed(all.from(i).first(k - i));
+        if l.get(0) == 58 {
+            let name = l.from(1);
+            let mut n = 0u64;
+            while n < name.count && !delimiter(name.get(n)) { n += 1; }
+            if same(name.first(n), label, true) { poke(b + B_AT, k + 1); return true; }
+        }
+        i = k + 1;
+    }
+    false
+}
+
+// Its own commands.
+
+const OWN: [&[u8]; 30] = [b"echo", b"set", b"cd", b"chdir", b"exit", b"type", b"goto", b"call", b"shift", b"setlocal",
+    b"endlocal", b"pause", b"title", b"cls", b"ver", b"pushd", b"popd", b"md", b"mkdir", b"rd", b"rmdir", b"del",
+    b"erase", b"copy", b"move", b"ren", b"rename", b"start", b"path", b"verify"];
+fn own(word: Wide) -> bool {
+    let w = if word.get(0) == 64 { word.from(1) } else { word };
+    for name in OWN.iter() { if w.is(name) { return true; } }
+    w.is(b"prompt") || w.is(b"color") || w.is(b"vol") || w.is(b"break") || w.is(b"dir")
+}
+/// Runs its own command; Err is a level that failed.
+fn own_command<S: Sys>(s: &S, shell: u64, word: Wide, rest: Wide, std: [u64; 3]) -> Result<(), u64> {
+    let word = if word.get(0) == 64 { word.from(1) } else { word };
+    let args = trimmed(rest);
+    let out = std[1];
+    if word.is(b"echo") {
+        let t = trimmed(rest);
+        if rest.count != 0 && !space(rest.get(0)) && rest.get(0) != 0 {
+            // echo. and echo( print what follows, or an empty line.
+            line(s, out, rest.from(1));
+        } else if t.count == 0 {
+            say_ascii(s, out, if peek(shell + ECHO) != 0 { b"ECHO is on.\r\n" } else { b"ECHO is off.\r\n" });
+        } else if t.is(b"on") { poke(shell + ECHO, 1); }
+        else if t.is(b"off") { poke(shell + ECHO, 0); }
+        else { line(s, out, rest.from(1)); }
+        return Ok(());
+    }
+    if word.is(b"set") { return command_set(s, shell, args, std); }
+    if word.is(b"cd") || word.is(b"chdir") {
+        let a = if args.starts(b"/d") { trimmed(args.from(2)) } else { args };
+        if a.count == 0 { line(s, out, k_files::current(s)); return Ok(()); }
+        if k_files::set_current(s, unquoted(a)).unwrap_or(0) == 0 { say_ascii(s, std[2], b"The system cannot find the path specified.\r\n"); return Err(1); }
+        return Ok(());
+    }
+    if word.is(b"exit") {
+        let (b, rest2) = if args.starts(b"/b") { (true, trimmed(args.from(2))) } else { (false, args) };
+        let code = if rest2.count != 0 { signed(rest2).0 as u64 } else { peek(shell + LEVEL) };
+        if b && peek(shell + BATCH) != 0 { poke(shell + LEAVE, 2); set_level(shell, code); return Ok(()); }
+        poke(shell + LEAVE, 1);
+        poke(shell + CODE, code & 0xFFFFFFFF);
+        set_level(shell, code);
+        return Ok(());
+    }
+    if word.is(b"type") {
+        let names = words(s, args);
+        let mut i = 0u64;
+        while 16 * i < names.size {
+            let name = unquoted(nth(&names, i));
+            let h = open_for(s, name, true, false);
+            if h == 0 { say_ascii(s, std[2], b"The system cannot find the file specified.\r\n"); return Err(1); }
+            if let (Ok(from), Ok(to)) = (object::get(s, h, FILE), object::get(s, out, FILE)) {
+                let chunk = crate::own::scratch(s, 4096);
+                loop { match file::read(s, from, chunk, 4096, None) { Ok(n) if n != 0 => { let _ = file::write(s, to, chunk, n, None); } _ => break } }
+            }
+            object::close(s, h);
+            i += 1;
+        }
+        return Ok(());
+    }
+    let batch_now = peek(shell + BATCH);
+    if word.is(b"goto") {
+        if batch_now == 0 { return Ok(()); }
+        if args.is(b":eof") { poke(shell + LEAVE, 3); return Ok(()); }
+        if !goto(batch_now, args) { say_ascii(s, std[2], b"The system cannot find the batch label specified - "); line(s, std[2], args); poke(shell + LEAVE, 3); return Err(1); }
+        return Ok(());
+    }
+    if word.is(b"call") {
+        if args.get(0) == 58 && batch_now != 0 {
+            let (label, rest2) = first_word(args);
+            let level = batch(s, shell, label, label, rest2, std, true);
+            set_level(shell, level);
+            return Ok(());
+        }
+        let level = match start_command(s, shell, args, std) {
+            Ok(Some(h)) => { let l = wait(s, h); object::close(s, h); l }
+            Ok(None) => peek(shell + LEVEL),
+            Err(l) => l,
+        };
+        set_level(shell, level);
+        return Ok(());
+    }
+    if word.is(b"shift") { if batch_now != 0 { poke(batch_now + B_SHIFT, peek(batch_now + B_SHIFT) + 1); } return Ok(()); }
+    if word.is(b"setlocal") {
+        save_local(s, shell);
+        let names = words(s, args);
+        let mut i = 0u64;
+        while 16 * i < names.size {
+            let a = nth(&names, i);
+            if a.is(b"enabledelayedexpansion") { poke(shell + DELAYED, 1); }
+            if a.is(b"disabledelayedexpansion") { poke(shell + DELAYED, 0); }
+            i += 1;
+        }
+        return Ok(());
+    }
+    if word.is(b"endlocal") {
+        let floor = if batch_now != 0 { peek(batch_now + B_LOCALS) } else { 0 };
+        if depth_of(shell) > floor { end_local(s, shell); }
+        return Ok(());
+    }
+    if word.is(b"pause") {
+        say_ascii(s, out, b"Press any key to continue . . . ");
+        let _ = read_line(s, std[0]);
+        say_ascii(s, out, b"\r\n");
+        return Ok(());
+    }
+    if word.is(b"title") { return Ok(()); }
+    if word.is(b"cls") { say_ascii(s, out, b"\x1b[2J\x1b[H"); return Ok(()); }
+    if word.is(b"ver") {
+        let mut b = Buffer::new(s);
+        b.ascii(b"\r\nMicrosoft Windows [Version 10.0.");
+        b.number(crate::process::BUILD, true);
+        b.ascii(b"]\r\n\r\n");
+        say(s, out, b.done());
+        return Ok(());
+    }
+    if word.is(b"pushd") {
+        let here = keep_wide(k_files::current(s));
+        if args.count != 0 && k_files::set_current(s, unquoted(args)).unwrap_or(0) == 0 {
+            give_back(here.at);
+            say_ascii(s, std[2], b"The system cannot find the path specified.\r\n");
+            return Err(1);
+        }
+        let r = keep(24);
+        poke(r, here.at);
+        poke(r + 8, here.count);
+        poke(r + 16, peek(shell + PUSHED));
+        poke(shell + PUSHED, r);
+        return Ok(());
+    }
+    if word.is(b"popd") {
+        let r = peek(shell + PUSHED);
+        if r == 0 { return Ok(()); }
+        let _ = k_files::set_current(s, Wide { at: peek(r), count: peek(r + 8) });
+        poke(shell + PUSHED, peek(r + 16));
+        give_back(peek(r));
+        give_back(r);
+        return Ok(());
+    }
+    if word.is(b"md") || word.is(b"mkdir") {
+        let names = words(s, args);
+        let mut i = 0u64;
+        while 16 * i < names.size {
+            if !make_folders(s, unquoted(nth(&names, i))) { say_ascii(s, std[2], b"A subdirectory or file already exists, or the path is wrong.\r\n"); return Err(1); }
+            i += 1;
+        }
+        return Ok(());
+    }
+    if word.is(b"rd") || word.is(b"rmdir") { return remove(s, args, std, true); }
+    if word.is(b"del") || word.is(b"erase") { return remove(s, args, std, false); }
+    if word.is(b"copy") || word.is(b"move") || word.is(b"ren") || word.is(b"rename") {
+        let names = words(s, args);
+        let mut plain = Buffer::new(s);
+        let mut i = 0u64;
+        while 16 * i < names.size { let a = nth(&names, i); if a.get(0) != 47 { plain.u64(a.at); plain.u64(a.count); } i += 1; }
+        if plain.size < 32 { say_ascii(s, std[2], b"The syntax of the command is incorrect.\r\n"); return Err(1); }
+        let (from, mut to) = (unquoted(nth(&plain, 0)), unquoted(nth(&plain, 1)));
+        if word.is(b"ren") || word.is(b"rename") {
+            let folder = from.first(from.after_last(92));
+            to = joined(s, &[folder, to]);
+        }
+        // Into a folder: under the same name.
+        if let Ok(f) = k_files::found(s, crate::path::full(s, to)) {
+            if f.stat.kind == FOLDER {
+                let name = from.from(from.after_last(92));
+                let sep = if to.get(to.count - 1) == 92 { NONE } else { ascii(s, b"\\") };
+                to = joined(s, &[to, sep, name]);
+            }
+        }
+        let ok = if word.is(b"copy") { k_files::copied(s, from, to, false).unwrap_or(0) } else { k_files::moved(s, from, to, 1).unwrap_or(0) };
+        if ok == 0 { say_ascii(s, std[2], b"The system cannot find the file specified.\r\n"); return Err(1); }
+        if word.is(b"copy") { say_ascii(s, out, b"        1 file(s) copied.\r\n"); }
+        return Ok(());
+    }
+    if word.is(b"start") { return command_start(s, shell, args, std); }
+    if word.is(b"path") {
+        if args.count == 0 {
+            say_ascii(s, out, b"PATH=");
+            line(s, out, match process::variable(s, ascii(s, b"PATH")) { Some(v) => v, None => NONE });
+        } else {
+            let v = if args.starts(b"=") { args.from(1) } else { args };
+            process::set_variable(s, ascii(s, b"PATH"), if v.is(b";") { None } else { Some(v) });
+        }
+        return Ok(());
+    }
+    if word.is(b"dir") { return command_dir(s, args, std); }
+    // prompt, color, vol, verify and break change nothing that a program sees.
+    Ok(())
+}
+
+fn make_folders<S: Sys>(s: &S, path: Wide) -> bool {
+    let full = crate::path::full(s, path);
+    if k_files::found(s, full).is_ok() { return false; }
+    let mut i = 3u64;
+    while i <= full.count {
+        if i == full.count || full.get(i) == 92 {
+            let part = full.first(i);
+            if k_files::found(s, part).is_err() && k_files::create_folder(s, part).unwrap_or(0) == 0 { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+fn remove<S: Sys>(s: &S, args: Wide, std: [u64; 3], folder: bool) -> Result<(), u64> {
+    let names = words(s, args);
+    let mut all = false;
+    let mut i = 0u64;
+    while 16 * i < names.size { if nth(&names, i).is(b"/s") { all = true; } i += 1; }
+    let mut i = 0u64;
+    while 16 * i < names.size {
+        let a = nth(&names, i);
+        i += 1;
+        if a.get(0) == 47 { continue; }
+        let name = crate::path::full(s, unquoted(a));
+        let ok = if folder { if all { remove_tree(s, name) } else { k_files::remove_folder(s, name).unwrap_or(0) != 0 } } else { k_files::delete_file(s, name).unwrap_or(0) != 0 };
+        if !ok {
+            if folder { say_ascii(s, std[2], b"The system cannot find the file specified.\r\n"); return Err(1); }
+            say_ascii(s, std[2], b"Could Not Find ");
+            line(s, std[2], name);
+        }
+    }
+    Ok(())
+}
+/// A folder and all in it.
+fn remove_tree<S: Sys>(s: &S, folder: Wide) -> bool {
+    let Ok(f) = k_files::found(s, folder) else { return false; };
+    if f.stat.kind != FOLDER { return k_files::delete_file(s, folder).unwrap_or(0) != 0; }
+    let spot = match crate::path::resolve(s, folder) { Ok(spot) => spot, Err(_) => return false };
+    let (at, size) = match file::names(s, spot.drive, spot.path) { Ok(n) => n, Err(_) => return false };
+    let list = keep(size + 1);
+    copy(list, at, size);
+    let mut i = 0u64;
+    while i < size {
+        let mut n = 0u64;
+        while peek8(list + i + 1 + n) != 0 { n += 1; }
+        let (name, _) = text::widen(s, text::UTF8, list + i + 1, n);
+        let sep = ascii(s, b"\\");
+        remove_tree(s, joined(s, &[folder, sep, name]));
+        i += n + 2;
+    }
+    give_back(list);
+    k_files::remove_folder(s, folder).unwrap_or(0) != 0
+}
+
+fn command_set<S: Sys>(s: &S, shell: u64, args: Wide, std: [u64; 3]) -> Result<(), u64> {
+    let out = std[1];
+    if args.starts(b"/a") { return arithmetic(s, shell, trimmed(args.from(2)), std); }
+    if args.starts(b"/p") {
+        let rest = unquoted(trimmed(args.from(2)));
+        let eq = rest.find(61);
+        say(s, out, rest.from(eq + 1));
+        let value = read_line(s, std[0]).unwrap_or(NONE);
+        if value.count == 0 { return Err(1); }
+        process::set_variable(s, rest.first(eq), Some(value));
+        return Ok(());
+    }
+    let a = if args.get(0) == 34 { unquoted(args) } else { args };
+    let eq = a.find(61);
+    if eq == a.count {
+        // The variables whose names start so.
+        let mut at = process::environment(s);
+        let mut any = false;
+        loop {
+            let e = match s.wide(at) { Ok(e) => e, Err(_) => break };
+            if e.count == 0 { break; }
+            if e.get(0) != 61 && prefix(e, a) { line(s, out, e); any = true; }
+            at += 2 * e.count + 2;
+        }
+        if !any && a.count != 0 { say_ascii(s, std[2], b"Environment variable "); say(s, std[2], a); say_ascii(s, std[2], b" not defined\r\n"); return Err(1); }
+        return Ok(());
+    }
+    let value = a.from(eq + 1);
+    process::set_variable(s, a.first(eq), if value.count == 0 { None } else { Some(value) });
+    Ok(())
+}
+
+/// set /a: integers with + - * / % & | ^ << >>, parentheses, and NAME=, NAME+= and the like.
+fn arithmetic<S: Sys>(s: &S, shell: u64, w: Wide, std: [u64; 3]) -> Result<(), u64> {
+    let w = unquoted(w);
+    let mut last = 0i64;
+    let mut rest = w;
+    loop {
+        let comma = top_comma(rest);
+        let one = trimmed(rest.first(comma));
+        if one.count != 0 {
+            match assignment(s, shell, one) { Some(v) => last = v, None => { say_ascii(s, std[2], b"Missing operand.\r\n"); return Err(1); } }
+        }
+        if comma >= rest.count { break; }
+        rest = rest.from(comma + 1);
+    }
+    // At the command line it shows its value.
+    if peek(shell + BATCH) == 0 {
+        let mut b = Buffer::new(s);
+        if last < 0 { b.unit(45); }
+        b.number(if last < 0 { (-last) as u64 } else { last as u64 }, true);
+        say(s, std[1], b.done());
+    }
+    Ok(())
+}
+fn top_comma(w: Wide) -> u64 { let (mut i, mut d) = (0u64, 0i64); while i < w.count { let c = w.get(i); if c == 40 { d += 1; } if c == 41 { d -= 1; } if c == 44 && d == 0 { return i; } i += 1; } w.count }
+fn assignment<S: Sys>(s: &S, shell: u64, w: Wide) -> Option<i64> {
+    // NAME op= expression.
+    let mut i = 0u64;
+    while i < w.count && (is_name(w.get(i))) { i += 1; }
+    let name = trimmed(w.first(i));
+    let mut k = i;
+    while k < w.count && space(w.get(k)) { k += 1; }
+    let ops: [&[u8]; 11] = [b"=", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=", b"<<=", b">>="];
+    if name.count != 0 {
+        let mut n = 0usize;
+        while n < ops.len() {
+            let op = ops[n];
+            n += 1;
+            let n = n - 1;
+            if w.from(k).starts(op) && !(n == 0 && w.get(k + 1) == 61) {
+                let (v, _) = expression(s, shell, w.from(k + op.len() as u64), 0)?;
+                let old = number_of(s, shell, name);
+                let v = match n { 0 => v, 1 => old + v, 2 => old - v, 3 => old * v, 4 => if v == 0 { return None } else { old / v }, 5 => if v == 0 { return None } else { old % v }, 6 => old & v, 7 => old | v, 8 => old ^ v, 9 => old << (v & 63), _ => old >> (v & 63) };
+                let mut b = Buffer::new(s);
+                if v < 0 { b.unit(45); }
+                b.number(if v < 0 { (-v) as u64 } else { v as u64 }, true);
+                process::set_variable(s, name, Some(b.done()));
+                return Some(v);
+            }
+        }
+    }
+    let (v, _) = expression(s, shell, w, 0)?;
+    Some(v)
+}
+fn is_name(c: u64) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c == 46 }
+fn number_of<S: Sys>(s: &S, shell: u64, name: Wide) -> i64 { match value_of(s, shell, name) { Some(v) => literal(trimmed(v)).0, None => 0 } }
+fn literal(w: Wide) -> (i64, u64) {
+    let (minus, start) = if w.get(0) == 45 { (true, 1u64) } else { (false, 0u64) };
+    let (base, skip) = if w.get(start) == 48 && (w.get(start + 1) == 120 || w.get(start + 1) == 88) { (16, 2) } else if w.get(start) == 48 && w.count > start + 1 { (8, 1) } else { (10, 0) };
+    let (v, n) = text::number(w.from(start + skip), base);
+    let v = v as i64;
+    (if minus { -v } else { v }, start + skip + n)
+}
+/// An expression of operators of at least this precedence: its value and the units it took.
+fn expression<S: Sys>(s: &S, shell: u64, w: Wide, least_level: u64) -> Option<(i64, u64)> {
+    let (mut left, mut i) = unary(s, shell, w)?;
+    loop {
+        while i < w.count && space(w.get(i)) { i += 1; }
+        let c = w.get(i);
+        let two = w.get(i + 1);
+        let (level, width) = match c {
+            124 => (1, 1), 94 => (2, 1), 38 => (3, 1),
+            60 if two == 60 => (4, 2), 62 if two == 62 => (4, 2),
+            43 | 45 => (5, 1), 42 | 47 | 37 => (6, 1),
+            _ => return Some((left, i)),
+        };
+        if level < least_level { return Some((left, i)); }
+        let (right, used) = expression(s, shell, w.from(i + width), level + 1)?;
+        left = match c { 124 => left | right, 94 => left ^ right, 38 => left & right, 60 => left << (right & 63), 62 => left >> (right & 63),
+            43 => left + right, 45 => left - right, 42 => left * right, 47 => if right == 0 { return None } else { left / right }, _ => if right == 0 { return None } else { left % right } };
+        i += width + used;
+    }
+}
+fn unary<S: Sys>(s: &S, shell: u64, w: Wide) -> Option<(i64, u64)> {
+    let mut i = 0u64;
+    while i < w.count && space(w.get(i)) { i += 1; }
+    let c = w.get(i);
+    if c == 45 || c == 33 || c == 126 {
+        let (v, n) = unary(s, shell, w.from(i + 1))?;
+        return Some((match c { 45 => -v, 33 => if v == 0 { 1 } else { 0 }, _ => !v }, i + 1 + n));
+    }
+    if c == 40 {
+        let (v, n) = expression(s, shell, w.from(i + 1), 0)?;
+        let mut k = i + 1 + n;
+        while k < w.count && space(w.get(k)) { k += 1; }
+        if w.get(k) != 41 { return None; }
+        return Some((v, k + 1));
+    }
+    if c >= 48 && c <= 57 { let (v, n) = literal(w.from(i)); return Some((v, i + n)); }
+    let mut k = i;
+    while k < w.count && is_name(w.get(k)) { k += 1; }
+    if k == i { return None; }
+    Some((number_of(s, shell, w.from(i).first(k - i)), k))
+}
+
+fn save_local<S: Sys>(s: &S, shell: u64) {
+    let env = process::environment(s);
+    let units = child::block_units(env);
+    let kept = keep(2 * units);
+    copy(kept, env, 2 * units);
+    let here = keep_wide(k_files::current(s));
+    let r = keep(48);
+    poke(r, kept);
+    poke(r + 8, units);
+    poke(r + 16, here.at);
+    poke(r + 24, here.count);
+    poke(r + 32, peek(shell + SAVED));
+    poke(r + 40, peek(shell + DELAYED));
+    poke(shell + SAVED, r);
+}
+fn end_local<S: Sys>(s: &S, shell: u64) {
+    let r = peek(shell + SAVED);
+    if r == 0 { return; }
+    process::replace_environment(s, Wide { at: peek(r), count: peek(r + 8) });
+    let _ = k_files::set_current(s, Wide { at: peek(r + 16), count: peek(r + 24) });
+    poke(shell + DELAYED, peek(r + 40));
+    poke(shell + SAVED, peek(r + 32));
+    give_back(peek(r));
+    give_back(peek(r + 16));
+    give_back(r);
+}
+fn depth_of(shell: u64) -> u64 { let (mut n, mut r) = (0u64, peek(shell + SAVED)); while r != 0 { n += 1; r = peek(r + 32); } n }
+
+fn command_start<S: Sys>(s: &S, shell: u64, args: Wide, std: [u64; 3]) -> Result<(), u64> {
+    let mut rest = args;
+    // A title in quotes comes first, and the switches.
+    if rest.get(0) == 34 { let (_, after) = first_word(rest); rest = trimmed(after); }
+    let mut wait_for = false;
+    while rest.get(0) == 47 {
+        let (sw, after) = first_word(rest);
+        if sw.is(b"/wait") { wait_for = true; }
+        if sw.is(b"/d") { let (_, after2) = first_word(trimmed(after)); rest = trimmed(after2); continue; }
+        rest = trimmed(after);
+    }
+    if rest.count == 0 { return Ok(()); }
+    let (name, _) = first_word(rest);
+    let Some(path) = find_program(s, unquoted(name)) else {
+        say_ascii(s, std[2], b"The system cannot find the file ");
+        say(s, std[2], name);
+        say_ascii(s, std[2], b".\r\n");
+        return Err(1);
+    };
+    let h = start_program(s, shell, path, rest, std, true)?;
+    if wait_for { let level = wait(s, h); set_level(shell, level); }
+    object::close(s, h);
+    Ok(())
+}
+
+fn command_dir<S: Sys>(s: &S, args: Wide, std: [u64; 3]) -> Result<(), u64> {
+    let bare = args.find(47) < args.count && (args.from(args.find(47)).starts(b"/b"));
+    let names = words(s, args);
+    let mut target = NONE;
+    let mut i = 0u64;
+    while 16 * i < names.size { let a = nth(&names, i); if a.get(0) != 47 { target = unquoted(a); } i += 1; }
+    let folder = crate::path::full(s, if target.count == 0 { k_files::current(s) } else { target });
+    let spot = match crate::path::resolve(s, folder) { Ok(spot) => spot, Err(_) => { say_ascii(s, std[2], b"File Not Found\r\n"); return Err(1); } };
+    let (at, size) = match file::names(s, spot.drive, spot.path) { Ok(n) => n, Err(_) => { say_ascii(s, std[2], b"File Not Found\r\n"); return Err(1); } };
+    if !bare { say_ascii(s, std[1], b"\r\n Directory of "); line(s, std[1], folder); say_ascii(s, std[1], b"\r\n"); }
+    let mut i = 0u64;
+    while i < size {
+        let mut n = 0u64;
+        while peek8(at + i + 1 + n) != 0 { n += 1; }
+        let (name, _) = text::widen(s, text::UTF8, at + i + 1, n);
+        if !bare { say_ascii(s, std[1], if peek8(at + i) == 4 { b"<DIR>          " } else { b"               " }); }
+        line(s, std[1], name);
+        i += n + 2;
+    }
+    Ok(())
+}
+
+// if and for.
+
+fn command_if<S: Sys>(s: &S, shell: u64, w: Wide, std: [u64; 3]) -> Option<u64> {
+    let mut rest = trimmed(w);
+    let mut fold = false;
+    let mut negate = false;
+    if rest.starts(b"/i ") { fold = true; rest = trimmed(rest.from(3)); }
+    if rest.starts(b"not ") { negate = true; rest = trimmed(rest.from(4)); }
+    let (first, after) = first_word(rest);
+    let truth;
+    let body;
+    if first.is(b"errorlevel") {
+        let (n, after2) = first_word(trimmed(after));
+        truth = peek(shell + LEVEL) as i64 >= signed(n).0 && (peek(shell + LEVEL) as i32) >= 0;
+        body = after2;
+    } else if first.is(b"exist") {
+        let (n, after2) = first_word(trimmed(after));
+        truth = k_files::found(s, crate::path::full(s, unquoted(n))).is_ok();
+        body = after2;
+    } else if first.is(b"defined") {
+        let (n, after2) = first_word(trimmed(after));
+        truth = value_of(s, shell, n).is_some();
+        body = after2;
+    } else {
+        // a==b, or a OP b with EQU, NEQ, LSS, LEQ, GTR or GEQ.
+        let (left, after1) = operand(rest);
+        let after1 = trimmed(after1);
+        let (op, after2) = if after1.starts(b"==") { (ascii(s, b"=="), after1.from(2)) } else { first_word(after1) };
+        let (right, after3) = operand(trimmed(after2));
+        let (l, r) = (unquoted(left), unquoted(right));
+        let numbers = is_number(l) && is_number(r);
+        let order: i64 = if numbers { let (a, b) = (literal(l).0, literal(r).0); if a < b { -1 } else if a > b { 1 } else { 0 } } else { compare(l, r, fold) };
+        truth = if op.is(b"==") { same(left, right, fold) } else if op.is(b"equ") { order == 0 } else if op.is(b"neq") { order != 0 }
+            else if op.is(b"lss") { order < 0 } else if op.is(b"leq") { order <= 0 } else if op.is(b"gtr") { order > 0 } else if op.is(b"geq") { order >= 0 }
+            else { say_ascii(s, std[2], b"The syntax of the command is incorrect.\r\n"); return Some(1); };
+        body = after3;
+    }
+    let body = trimmed(body);
+    let take = truth != negate;
+    // ( block ) else ( block ), or a command.
+    let (then_part, else_part) = if body.get(0) == 40 {
+        let close = matching(body, 0);
+        let after = trimmed(body.from(close + 1));
+        if after.starts(b"else") { (body.first(close + 1), trimmed(after.from(4))) } else { (body, NONE) }
+    } else { (body, NONE) };
+    let chosen = if take { then_part } else { else_part };
+    if chosen.count != 0 && !run_pipeline(s, shell, chosen, std) { return Some(peek(shell + LEVEL)); }
+    None
+}
+fn operand(w: Wide) -> (Wide, Wide) {
+    let mut i = 0u64;
+    let mut quoted = false;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 34 { quoted = !quoted; } else if !quoted && (space(c) || (c == 61 && w.get(i + 1) == 61)) { break; }
+        i += 1;
+    }
+    (w.first(i), w.from(i))
+}
+fn is_number(w: Wide) -> bool { w.count != 0 && literal(w).1 == w.count }
+fn compare(a: Wide, b: Wide, fold: bool) -> i64 {
+    let mut i = 0u64;
+    while i < a.count && i < b.count {
+        let (x, y) = if fold { (text::upper(a.get(i)), text::upper(b.get(i))) } else { (a.get(i), b.get(i)) };
+        if x != y { return if x < y { -1 } else { 1 }; }
+        i += 1;
+    }
+    if a.count < b.count { -1 } else if a.count > b.count { 1 } else { 0 }
+}
+
+/// for %v in (set) do command, for /l %v in (start,step,end) do command, and for /f over lines.
+fn command_for<S: Sys>(s: &S, shell: u64, w: Wide, std: [u64; 3]) -> Option<u64> {
+    let mut rest = trimmed(w);
+    let mut kind = 0u64;
+    let mut options = NONE;
+    if rest.starts(b"/l ") { kind = 1; rest = trimmed(rest.from(3)); }
+    else if rest.starts(b"/f ") {
+        kind = 2;
+        rest = trimmed(rest.from(3));
+        if rest.get(0) == 34 { let (o, after) = first_word(rest); options = unquoted(o); rest = trimmed(after); }
+    } else if rest.starts(b"/d ") || rest.starts(b"/r ") { rest = trimmed(rest.from(3)); }
+    let (var, after) = first_word(rest);
+    let var = if var.get(0) == 37 { var.from(1) } else { var };
+    let after = trimmed(after);
+    if !after.starts(b"in") { say_ascii(s, std[2], b"The syntax of the command is incorrect.\r\n"); return Some(1); }
+    let after = trimmed(after.from(2));
+    if after.get(0) != 40 { say_ascii(s, std[2], b"The syntax of the command is incorrect.\r\n"); return Some(1); }
+    let close = matching(after, 0);
+    let set = after.from(1).first(close - 1);
+    let tail = trimmed(after.from(close + 1));
+    if !tail.starts(b"do") { say_ascii(s, std[2], b"The syntax of the command is incorrect.\r\n"); return Some(1); }
+    let command = keep_wide(trimmed(tail.from(2)));
+    let name = var.get(0);
+    if kind == 1 {
+        let parts = words(s, set);
+        let (a, b, c) = (literal(nth(&parts, 0)).0, literal(nth(&parts, 1)).0, literal(nth(&parts, 2)).0);
+        let mut v = a;
+        while (b > 0 && v <= c) || (b < 0 && v >= c) {
+            let mut t = Buffer::new(s);
+            if v < 0 { t.unit(45); }
+            t.number(if v < 0 { (-v) as u64 } else { v as u64 }, true);
+            let mut one = [NONE; 8];
+            one[0] = t.done();
+            each(s, shell, command, name, &one, 1, std);
+            if peek(shell + LEAVE) != 0 { break; }
+            if b == 0 { break; }
+            v += b;
+        }
+    } else if kind == 2 {
+        for_lines(s, shell, command, name, options, set, std);
+    } else {
+        let items = words(s, set);
+        let mut i = 0u64;
+        while 16 * i < items.size {
+            let mut one = [NONE; 8];
+            one[0] = nth(&items, i);
+            each(s, shell, command, name, &one, 1, std);
+            if peek(shell + LEAVE) != 0 { break; }
+            i += 1;
+        }
+    }
+    give_back(command.at);
+    None
+}
+/// Runs the command of a for with its variables: `%v` for the first value, and the letters after it for more.
+fn each<S: Sys>(s: &S, shell: u64, command: Wide, name: u64, values: &[Wide; 8], count: u64, std: [u64; 3]) {
+    let mark = s.t(crate::own::SCRATCH);
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < command.count {
+        let c = command.get(i);
+        if c == 37 {
+            // %~nxv and the like, or %v.
+            let mut k = i + 1;
+            let mut how = NONE;
+            if command.get(k) == 126 {
+                let start = k;
+                while k + 1 < command.count && !(command.get(k + 1) >= name && command.get(k + 1) < name + count && (k + 2 >= command.count || !is_name(command.get(k + 2)) || command.get(k + 1) == name)) { k += 1; }
+                how = command.from(start).first(k + 1 - start);
+                k += 1;
+            }
+            let v = command.get(k);
+            if v >= name && v < name + count {
+                let value = values[(v - name) as usize];
+                if how.count == 0 { b.wide(value); } else {
+                    let mut one = Buffer::new(s);
+                    one.u64(value.at);
+                    one.u64(value.count);
+                    let fake = keep(B_SIZE);
+                    poke(fake + B_ARGS, one.at);
+                    poke(fake + B_COUNT, 1);
+                    b.wide(argument(s, fake, 0, how));
+                    give_back(fake);
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        b.unit(c);
+        i += 1;
+    }
+    let line = b.done();
+    run_expanded(s, shell, expand_late(s, shell, line), std);
+    s.set_t(crate::own::SCRATCH, mark);
+}
+/// for /f: each line of files, of a text in quotes, or of what a command in single quotes writes.
+fn for_lines<S: Sys>(s: &S, shell: u64, command: Wide, name: u64, options: Wide, set: Wide, std: [u64; 3]) {
+    // tokens=, delims=, skip=, eol= and usebackq.
+    let mut delims = ascii(s, b" \t");
+    let mut tokens = Buffer::new(s);
+    let mut rest_token = 0u64;
+    let mut skip = 0u64;
+    let mut eol = 59u64;
+    let mut backq = false;
+    let mut o = options;
+    while o.count != 0 {
+        let mut i = 0u64;
+        let is_delims = o.starts(b"delims=");
+        if is_delims {
+            o = o.from(7);
+            // delims= runs to the end, or to a space before another option.
+            let mut k = 0u64;
+            while k < o.count && !(space(o.get(k)) && k + 1 < o.count && (o.from(k + 1).starts(b"tokens=") || o.from(k + 1).starts(b"skip=") || o.from(k + 1).starts(b"eol=") || o.from(k + 1).starts(b"usebackq"))) { k += 1; }
+            delims = o.first(k);
+            o = o.from(k);
+        } else {
+            while i < o.count && !space(o.get(i)) { i += 1; }
+            let one = o.first(i);
+            if one.starts(b"tokens=") {
+                let mut t = one.from(7);
+                while t.count != 0 {
+                    if t.get(0) == 42 { rest_token = 1; break; }
+                    let (n, used) = text::number(t, 10);
+                    if used == 0 { break; }
+                    let mut upto = n;
+                    let mut u = used;
+                    if t.get(u) == 45 { let (m, used2) = text::number(t.from(u + 1), 10); upto = m; u += 1 + used2; }
+                    let mut k = n;
+                    while k <= upto { tokens.u64(k); k += 1; }
+                    if t.get(u) == 42 { rest_token = 1; break; }
+                    t = t.from(u + if t.get(u) == 44 { 1 } else { 0 });
+                }
+            } else if one.starts(b"skip=") { skip = text::number(one.from(5), 10).0; }
+            else if one.starts(b"eol=") { eol = one.get(4); }
+            else if one.is(b"usebackq") { backq = true; }
+            o = o.from(i);
+        }
+        while o.count != 0 && space(o.get(0)) { o = o.from(1); }
+    }
+    if tokens.size == 0 { tokens.u64(1); }
+    let set = trimmed(set);
+    let (quote_text, quote_command) = if backq { (39, 96) } else { (34, 39) };
+    let source;
+    if set.get(0) == quote_command {
+        // What the command writes, by way of a file in the temporary folder.
+        let inner = unquote_with(set, quote_command);
+        let temp = joined(s, &[k_files::temporary(s), ascii(s, b"\\mast-for.tmp")]);
+        let h = open_for(s, temp, false, false);
+        if h == 0 { return; }
+        let level = peek(shell + LEVEL);
+        let leave = peek(shell + LEAVE);
+        run_expanded(s, shell, inner, [std[0], h, std[2]]);
+        poke(shell + LEAVE, leave);
+        set_level(shell, level);
+        object::close(s, h);
+        source = read_all(s, temp);
+        let _ = k_files::delete_file(s, temp);
+    } else if set.get(0) == quote_text {
+        source = Some(keep_wide(unquote_with(set, quote_text)));
+    } else {
+        source = read_all(s, unquoted(set));
+    }
+    let Some(all) = source else { return; };
+    let mut at = 0u64;
+    let mut number = 0u64;
+    while at < all.count {
+        let mut end = at;
+        while end < all.count && all.get(end) != 10 { end += 1; }
+        let mut l = all.from(at).first(end - at);
+        if l.count != 0 && l.get(l.count - 1) == 13 { l = l.first(l.count - 1); }
+        at = end + 1;
+        number += 1;
+        if number <= skip || l.count == 0 || l.get(0) == eol { continue; }
+        // The line's tokens.
+        let mut found = Buffer::new(s);
+        let mut i = 0u64;
+        let mut index = 0u64;
+        let last_wanted = peek(tokens.at + tokens.size - 8);
+        loop {
+            while i < l.count && delims.find(l.get(i)) < delims.count { i += 1; }
+            if i >= l.count { break; }
+            index += 1;
+            let start = i;
+            if rest_token != 0 && index == last_wanted + 1 { found.u64(l.at + 2 * start); found.u64(l.count - start); break; }
+            while i < l.count && delims.find(l.get(i)) == delims.count { i += 1; }
+            let mut t = 0u64;
+            while t < tokens.size { if peek(tokens.at + t) == index { found.u64(l.at + 2 * start); found.u64(i - start); } t += 8; }
+        }
+        let mut values = [NONE; 8];
+        let mut k = 0u64;
+        while 16 * k < found.size && k < 8 { values[k as usize] = nth(&found, k); k += 1; }
+        let wanted = least(tokens.size / 8 + rest_token, 8);
+        each(s, shell, command, name, &values, wanted, std);
+        if peek(shell + LEAVE) != 0 { break; }
+    }
+    give_back(all.at);
+}
+fn unquote_with(w: Wide, q: u64) -> Wide {
+    let w = if w.get(0) == q { w.from(1) } else { w };
+    let last = w.after_last(q);
+    if last != 0 { w.first(last - 1) } else { w }
+}

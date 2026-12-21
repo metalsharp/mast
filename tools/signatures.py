@@ -224,7 +224,7 @@ def version_resource(library):
 
 
 def image(library, code):
-    """The stub image: a PE32+ DLL with the exports, and nothing that runs when it is loaded."""
+    """The stub image: a PE32+ DLL with the exports, and nothing that runs when it is loaded, or a program."""
     text, data, places = bytearray(), bytearray(), {}
     for row in library.exports.values():
         if isinstance(row, Function) and row.key not in places:
@@ -287,8 +287,11 @@ def image(library, code):
     size = end + aligned(len(resources), 4096)
     directories = [(exports_at, exports_size), (0, 0), (end, len(resources)), pdata] + [(0, 0)] * 12
     head = b'MZ' + b'\0' * 58 + struct.pack('<I', 64) + b'PE\0\0'
-    head += struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0x2022)
-    head += struct.pack('<HBBIIIII', 0x20B, 14, 0, aligned(len(text), 512), 0, 0, 0, 0x1000)
+    # A program of the system, such as cmd.exe, starts at its function CmdStart; a DLL runs nothing when it is loaded.
+    program = library.name.endswith('.exe')
+    entry = places[library.exports['CmdStart'].key] if program else 0
+    head += struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0x0022 if program else 0x2022)
+    head += struct.pack('<HBBIIIII', 0x20B, 14, 0, aligned(len(text), 512), 0, 0, entry, 0x1000)
     # Windows' own DLLs say that they move: DYNAMIC_BASE, NX_COMPAT and HIGH_ENTROPY_VA.
     head += struct.pack('<QIIHHHHHHIIIIHHQQQQII', library.base, 4096, 512, 10, 0, 10, 0, 10, 0, 0, size, 1024, 0, 3, 0x160,
                         0x40000, 0x1000, 0x100000, 0x1000, 0, 16)
