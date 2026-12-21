@@ -457,8 +457,9 @@ static HRESULT CALLBACK task_callback(HWND w, UINT n, WPARAM wp, LPARAM lp, LONG
 }
 static void CALLBACK task_timer(HWND w, UINT m, UINT_PTR id, DWORD t) {
     (void)w; (void)m; (void)t;
-    HWND a = GetActiveWindow();
-    if (a && a != main_window) { KillTimer(NULL, id); PostMessageW(a, WM_COMMAND, IDYES, 0); }
+    // By its title: which window is active follows the Mac's, and another app may be in front.
+    HWND a = FindWindowW(NULL, L"Question");
+    if (a) { KillTimer(NULL, id); PostMessageW(a, WM_COMMAND, IDYES, 0); }
 }
 static void test_tasks(void) {
     TASKDIALOG_BUTTON buttons[2] = { { 101, L"Save\nKeep the changes" }, { 102, L"Discard" } };

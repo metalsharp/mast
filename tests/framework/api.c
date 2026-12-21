@@ -23,6 +23,31 @@ static void copy(const char *from, const char *to) {
     while ((n = fread(buffer, 1, sizeof buffer, a)) > 0) fwrite(buffer, 1, n, b);
     fclose(a); fclose(b);
 }
+// What on_event heard, one line for each.
+struct heard { char lines[2048]; dispatch_semaphore_t ended; mast_process *process; int wrong_process; };
+static void hear(mast_process *p, const mast_event *e, void *ctx) {
+    struct heard *h = ctx;
+    if (p != h->process || e->struct_size != sizeof *e) h->wrong_process = 1;
+    char line[512];
+    if (e->kind == MAST_EVENT_EXIT) snprintf(line, sizeof line, "exit %08x\n", (unsigned)e->exit_code);
+    else snprintf(line, sizeof line, "%s %s\n", e->kind == MAST_EVENT_CRASH ? "crash" : e->kind == MAST_EVENT_MISSING_EXPORT ? "missing" : "?", e->detail ? e->detail : "");
+    strlcat(h->lines, line, sizeof h->lines);
+    if (e->kind == MAST_EVENT_EXIT) dispatch_semaphore_signal(h->ended);
+}
+static const char *events_of(const char *program, const char *what) {
+    static struct heard h;
+    memset(&h, 0, sizeof h);
+    h.ended = dispatch_semaphore_create(0);
+    mast_options o = {sizeof o, .stdio = MAST_STDIO_NULL, .on_event = hear, .ctx = &h};
+    mast_process *p;
+    if (mast_launch(program, (const char *[]){what, NULL}, &o, &h.process) != MAST_OK) return "not launched";
+    p = h.process;
+    mast_release(p);
+    if (dispatch_semaphore_wait(h.ended, dispatch_time(0, 30e9)) != 0) return "no exit event";
+    if (h.wrong_process) return "wrong process or size";
+    return h.lines;
+}
+
 // Runs a program and gives its exit code and what it wrote.
 static int run(const char *program, const char *const argv[], mast_options *o, char *text, size_t room) {
     mast_options plain = {sizeof plain};
@@ -147,6 +172,40 @@ int main(int argc, char **argv) {
     }
     CHECK(worst < 50);
     printf("a new container takes %.2f ms on average and %.2f ms at worst, of 100\n", sum / 100, worst);
+
+    // Events: an exit alone, a crash, a missing function. The caller may let go of the process at once.
+    const char *heard = events_of(exits, "3");
+    CHECK(!strcmp(heard, "exit 00000003\n"));
+    heard = events_of(exits, "crash");
+    CHECK(!strncmp(heard, "crash c0000005 at ", 18) && strstr(heard, " in exits.exe+") && strstr(heard, "\nexit c0000005\n"));
+    if (failures) printf("%s", heard);
+    heard = events_of(in(programs, "missing.exe"), "missing");
+    CHECK(!strcmp(heard, "missing USER32.dll!UserHandleGrantAccess\nexit c0000139\n"));
+    if (failures) printf("%s", heard);
+    // An embedded window needs a view.
+    mast_options embed = {sizeof embed, .window_host = {MAST_WINDOWS_EMBED, 0, NULL}};
+    CHECK(mast_launch(exits, NULL, &embed, &p) == MAST_INVALID_ARGUMENT);
+
+    // Grants: a folder of the Mac's on a drive of its own, read-only or not, for one container.
+    char *outside = in(folder, "outside"), *writable = in(folder, "writable");
+    mkdir(outside, 0755); mkdir(writable, 0755);
+    FILE *g = fopen(in(outside, "a.txt"), "w"); fputs("granted", g); fclose(g);
+    g = fopen(in(writable, "a.txt"), "w"); fputs("yours", g); fclose(g);
+    mast_container *mine;
+    CHECK(mast_container_for(exits, &mine) == MAST_OK);
+    CHECK(mast_container_grant(mine, outside, 2, NULL, 0) == MAST_INVALID_ARGUMENT);
+    CHECK(mast_container_grant(mine, in(folder, "nowhere"), MAST_ACCESS_READ, NULL, 0) == MAST_NOT_FOUND);
+    char seen_as[64];
+    CHECK(mast_container_grant(mine, outside, MAST_ACCESS_READ, seen_as, sizeof seen_as) == MAST_OK && !strcmp(seen_as, "F:\\"));
+    CHECK(mast_container_grant(mine, outside, MAST_ACCESS_READ, NULL, 0) == MAST_OK);
+    CHECK(mast_container_grant(mine, in(writable, "a.txt"), MAST_ACCESS_READ_WRITE, seen_as, sizeof seen_as) == MAST_OK && !strcmp(seen_as, "G:\\a.txt"));
+    CHECK(mast_container_grant(mine, in(writable, "a.txt"), MAST_ACCESS_READ_WRITE, seen_as, 4) == MAST_INVALID_ARGUMENT);
+    CHECK(run(exits, (const char *[]){"file", "F:\\a.txt", NULL}, NULL, text, sizeof text) == 0 && !strcmp(text, "granted\nwrite: no 5\n"));
+    if (failures) printf("%s", text);
+    CHECK(run(exits, (const char *[]){"file", "G:\\a.txt", NULL}, NULL, text, sizeof text) == 0 && !strcmp(text, "yours\nwrite: yes\n"));
+    CHECK(access(in(writable, "written.txt"), F_OK) == 0 && access(in(outside, "written.txt"), F_OK) != 0);
+    CHECK(run(exits, (const char *[]){"file", "H:\\a.txt", NULL}, NULL, text, sizeof text) == 0 && !strncmp(text, "read: no\n", 9));
+    mast_container_free(mine);
 
     mast_caps caps = {sizeof caps};
     CHECK(mast_capabilities(&caps) == MAST_OK && caps.pages_4k && caps.x86_ordering && caps.address_space);

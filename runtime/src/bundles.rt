@@ -1,0 +1,308 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Launchers on the Mac for what installers leave: as a process that Mast.framework started ends, the shortcuts in
+//! its container's Start menu folders and on its desktops are read, and each that starts a program in the
+//! container becomes an app in ~/Applications/Mast. The host makes those apps, and takes away the ones whose
+//! shortcuts are gone, as after an uninstaller, see `UI_BUNDLES` in host/ui.m and host/bundles.m.
+//!
+//! Each app has the shortcut's name, the program's icon, its arguments, and whether it is a game: a program that
+//! imports Direct3D, DirectDraw, OpenGL, Vulkan, XInput or DirectInput 8. The extensions whose files the
+//! registry opens with the program become the app's document types. A program that an installer registered for
+//! uninstalling, with an icon of its own (`DisplayIcon`) but no shortcut, gets an app by its `DisplayName`.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::*;
+use crate::text;
+
+const FOLDERS: [&[u8]; 4] = [
+    b"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs",
+    b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
+    b"C:\\Users\\Public\\Desktop",
+    b"C:\\Users\\User\\Desktop",
+];
+const GAME_LIBRARIES: [&[u8]; 15] = [
+    b"d3d8.dll", b"d3d9.dll", b"d3d10.dll", b"d3d10_1.dll", b"d3d11.dll", b"d3d12.dll", b"dxgi.dll", b"ddraw.dll",
+    b"opengl32.dll", b"vulkan-1.dll", b"xinput1_3.dll", b"xinput1_4.dll", b"xinput9_1_0.dll", b"dinput8.dll", b"dinput.dll",
+];
+
+// The list for the host: a count, then for each 64 bytes: the name, the program's Mac path and the key, in UTF-8;
+// the arguments, a list of UTF-8 texts up to a 0; the icon's pixels, its width and height; flags, 1 for a game;
+// the document types, extensions without their dot, a list as the arguments are.
+const MOST: u64 = 256;
+const E_NAME: u64 = 0;
+const E_PROGRAM: u64 = 8;
+const E_ARGUMENTS: u64 = 16;
+const E_PIXELS: u64 = 24;
+const E_WIDTH: u64 = 32;
+const E_HEIGHT: u64 = 40;
+const E_FLAGS: u64 = 48;
+const E_KEY: u64 = 56;
+const E_TYPES: u64 = 64;
+const ENTRY: u64 = 72;
+pub const GAME: u64 = 1;
+
+fn utf8<S: Sys>(s: &S, w: Wide) -> u64 {
+    let (at, n, _) = text::narrow(s, text::UTF8, w, 63);
+    let k = keep(n + 1);
+    copy(k, at, n);
+    poke8(k + n, 0);
+    k
+}
+fn lower(c: u64) -> u64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+fn ends_with(w: Wide, tail: &[u8]) -> bool {
+    let n = tail.len() as u64;
+    if w.count < n { return false; }
+    let mut i = 0u64;
+    while i < n { if lower(w.get(w.count - n + i)) != tail[i as usize] as u64 { return false; } i += 1; }
+    true
+}
+fn has(w: Wide, part: &[u8]) -> bool {
+    let n = part.len() as u64;
+    let mut i = 0u64;
+    while i + n <= w.count {
+        let mut j = 0u64;
+        while j < n && lower(w.get(i + j)) == part[j as usize] as u64 { j += 1; }
+        if j == n { return true; }
+        i += 1;
+    }
+    false
+}
+
+/// The shortcuts' programs, as the process ends: once, by the first process of the launch only.
+pub fn ending<S: Sys>(s: &S) {
+    if s.p(BIRTH) != 0 { return; }
+    let list = keep(8 + ENTRY * MOST);
+    poke(list, 0);
+    let mut i = 0usize;
+    while i < FOLDERS.len() {
+        let folder = ascii(s, FOLDERS[i]);
+        let _ = walk(s, folder, 0, list);
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < UNINSTALL.len() {
+        let _ = uninstall_entries(s, ascii(s, UNINSTALL[j]), list);
+        j += 1;
+    }
+    let container = s.p(ROOT_OVERLAY);
+    let place = match s.path_of(container) { Ok(p) => p, Err(_) => { give_back(list); return; } };
+    s.ui(crate::window::UI_BUNDLES, place, list + 8, peek(list), 0, 0, 0);
+    give_back(list);
+}
+
+fn walk<S: Sys>(s: &S, folder: Wide, depth: u64, list: u64) -> Result<(), Fault> {
+    let (names, n) = crate::shellapi::names(s, folder, ascii(s, b"*"))?;
+    let mut i = 0u64;
+    while i < n {
+        let name = Wide { at: peek(names + 24 * i), count: peek(names + 24 * i + 8) };
+        let attributes = peek(names + 24 * i + 16);
+        let path = keep_wide(crate::shellapi::join(s, folder, name));
+        if attributes & 0x10 != 0 {
+            if depth < 3 { walk(s, path, depth + 1, list)?; }
+        } else if ends_with(name, b".lnk") {
+            add_link(s, path, folder, name.first(name.count - 4), list)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn add_link<S: Sys>(s: &S, path: Wide, folder: Wide, title: Wide, list: u64) -> Result<(), Fault> {
+    let count = peek(list);
+    if count >= MOST { return Ok(()); }
+    let (at, size) = match crate::shelllink::read_whole(s, path)? { Some(r) => r, None => return Ok(()) };
+    let link = match crate::shelllink::decode(s, at, size, folder) { Some(l) => l, None => return Ok(()) };
+    add_program(s, list, title, link.path, link.arguments, link.icon, link.icon_index, path)
+}
+
+/// An app for a program, unless the list has it already with the same arguments.
+fn add_program<S: Sys>(s: &S, list: u64, title: Wide, target: Wide, arguments: Wide, icon: Wide, icon_index: u64, key: Wide) -> Result<(), Fault> {
+    let count = peek(list);
+    if count >= MOST { return Ok(()); }
+    // Programs only: not documents, pages or uninstallers.
+    if !ends_with(target, b".exe") || has(target, b"uninst") || has(title, b"uninst") || has(target, b"unins0") { return Ok(()); }
+    let Some(mac) = crate::grants::mac_of(s, target) else { return Ok(()); };
+    let file = match s.open_granted(mac, O_READ) { Ok(f) => f, Err(_) => return Ok(()) };
+    let mac_kept = keep_text(mac);
+    // The same program with the same arguments from two places is one app.
+    let mut k = 0u64;
+    while k < count {
+        let e = list + 8 + ENTRY * k;
+        if same_text(peek(e + E_PROGRAM), mac_kept) && same_arguments(s, peek(e + E_ARGUMENTS), arguments) {
+            s.close(file);
+            return Ok(());
+        }
+        k += 1;
+    }
+    let e = list + 8 + ENTRY * count;
+    poke(e + E_NAME, utf8(s, title));
+    poke(e + E_PROGRAM, mac_kept);
+    poke(e + E_ARGUMENTS, argument_list(s, arguments));
+    poke(e + E_KEY, utf8(s, key));
+    poke(e + E_TYPES, document_types(s, target));
+    // The icon: the shortcut's own file if it names one, else the program's.
+    let icon_file = if icon.count != 0 && !has(icon, b"%") && icon_index == 0 {
+        match crate::grants::mac_of(s, icon) { Some(m) => match s.open_granted(m, O_READ) { Ok(f) => f, Err(_) => 0 }, None => 0 }
+    } else { 0 };
+    let (data, data_size) = crate::image::icon_bytes(s, if icon_file != 0 { icon_file } else { file });
+    let (data, data_size) = if data_size == 0 && icon_file != 0 { crate::image::icon_bytes(s, file) } else { (data, data_size) };
+    if icon_file != 0 { s.close(icon_file); }
+    match crate::icons::pixels_from_image(s, data, data_size) {
+        Some((px, w, h)) => {
+            let n = 4 * (w * h) as u64;
+            let kept_px = keep(n);
+            copy(kept_px, px, n);
+            poke(e + E_PIXELS, kept_px);
+            poke(e + E_WIDTH, w as u64);
+            poke(e + E_HEIGHT, h as u64);
+        }
+        None => { poke(e + E_PIXELS, 0); poke(e + E_WIDTH, 0); poke(e + E_HEIGHT, 0); }
+    }
+    poke(e + E_FLAGS, if crate::image::imports_any(s, file, &GAME_LIBRARIES) { GAME } else { 0 });
+    s.close(file);
+    poke(list, count + 1);
+    Ok(())
+}
+
+fn keep_text(at: u64) -> u64 { let n = crate::launch::length(at); let k = keep(n + 1); copy(k, at, n + 1); k }
+fn same_text(a: u64, b: u64) -> bool {
+    let (n, m) = (crate::launch::length(a), crate::launch::length(b));
+    n == m && same(a, b, n)
+}
+/// The arguments as the program will get them, split as its C runtime would.
+fn argument_list<S: Sys>(s: &S, line: Wide) -> u64 {
+    if line.count == 0 { let k = keep(8); poke(k, 0); return k; }
+    let mut whole = Buffer::new(s);
+    whole.ascii(b"x ");
+    whole.wide(line);
+    let (pairs, n) = crate::crt::split(s, whole.done());
+    let k = keep(8 * n);
+    let mut i = 1u64;
+    while i < n {
+        poke(k + 8 * (i - 1), utf8(s, Wide { at: peek(pairs + 16 * i), count: peek(pairs + 16 * i + 8) }));
+        i += 1;
+    }
+    poke(k + 8 * (n - 1), 0);
+    k
+}
+fn same_arguments<S: Sys>(s: &S, list: u64, line: Wide) -> bool {
+    let other = argument_list(s, line);
+    let mut i = 0u64;
+    loop {
+        let (a, b) = (peek(list + 8 * i), peek(other + 8 * i));
+        if a == 0 || b == 0 { return a == 0 && b == 0; }
+        if !same_text(a, b) { return false; }
+        i += 1;
+    }
+}
+
+// Document types: under each Classes key, an extension's key names a class (its default value), whose
+// shell\open\command starts the program, or the extension's own key has that command.
+
+const CLASSES: [&[u8]; 2] = [
+    b"\\Registry\\User\\S-1-5-21-1000-1000-1000-1001\\Software\\Classes",
+    b"\\Registry\\Machine\\Software\\Classes",
+];
+const COMMAND: &[u8] = b"shell\\open\\command";
+const MOST_TYPES: u64 = 64;
+
+/// A text value's text, without the zeros at its end, or empty.
+fn text_value(key: u64, name: Wide) -> Wide {
+    match crate::registry::get(key, name) {
+        Ok(v) => {
+            let kind = peek(v + crate::registry::KIND);
+            if kind != 1 && kind != 2 { return Wide { at: 0, count: 0 }; }
+            Wide { at: peek(v + crate::registry::DATA), count: peek(v + crate::registry::SIZE) / 2 }.trim()
+        }
+        Err(_) => Wide { at: 0, count: 0 },
+    }
+}
+fn contains(hay: Wide, needle: Wide) -> bool {
+    if needle.count == 0 { return false; }
+    let mut i = 0u64;
+    while i + needle.count <= hay.count {
+        let mut j = 0u64;
+        while j < needle.count && lower(hay.get(i + j)) == lower(needle.get(j)) { j += 1; }
+        if j == needle.count { return true; }
+        i += 1;
+    }
+    false
+}
+/// Whether a key's open command starts the program.
+fn opens_with<S: Sys>(s: &S, key: u64, program: Wide) -> bool {
+    match crate::registry::open(s, key, ascii(s, COMMAND)) {
+        Ok(command) => contains(text_value(command, Wide { at: 0, count: 0 }), program),
+        Err(_) => false,
+    }
+}
+
+/// The extensions that the registry opens with the program, as a list of UTF-8 texts up to a 0.
+fn document_types<S: Sys>(s: &S, program: Wide) -> u64 {
+    let list = keep(8 * (MOST_TYPES + 1));
+    let mut n = 0u64;
+    let mut r = 0usize;
+    while r < CLASSES.len() {
+        if let Ok(classes) = crate::registry::open(s, 0, ascii(s, CLASSES[r])) {
+            let mut k = 0u64;
+            while n < MOST_TYPES {
+                let key = match crate::registry::nth_key(classes, k) { Ok(key) => key, Err(_) => break };
+                k += 1;
+                let name = crate::registry::name_of(key);
+                if name.count < 2 || name.get(0) != 46 || name.count > 16 { continue; }
+                let class = text_value(key, Wide { at: 0, count: 0 });
+                let by_class = class.count != 0 && match crate::registry::open(s, classes, class) {
+                    Ok(c) => opens_with(s, c, program),
+                    Err(_) => false,
+                };
+                if !(by_class || opens_with(s, key, program)) { continue; }
+                let extension = utf8(s, name.from(1));
+                let mut seen = false;
+                let mut i = 0u64;
+                while i < n { if same_text(peek(list + 8 * i), extension) { seen = true; } i += 1; }
+                if !seen { poke(list + 8 * n, extension); n += 1; }
+            }
+        }
+        r += 1;
+    }
+    poke(list + 8 * n, 0);
+    list
+}
+
+// Uninstall entries, in both views of the registry.
+const UNINSTALL: [&[u8]; 3] = [
+    b"\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    b"\\Registry\\Machine\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    b"\\Registry\\User\\S-1-5-21-1000-1000-1000-1001\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+];
+
+fn uninstall_entries<S: Sys>(s: &S, path: Wide, list: u64) -> Result<(), Fault> {
+    let Ok(all) = crate::registry::open(s, 0, path) else { return Ok(()); };
+    let mut k = 0u64;
+    loop {
+        let entry = match crate::registry::nth_key(all, k) { Ok(e) => e, Err(_) => return Ok(()) };
+        k += 1;
+        let name = text_value(entry, ascii(s, b"DisplayName"));
+        // DisplayIcon is a file, perhaps quoted, perhaps with a comma and an icon's index after it.
+        let mut icon = text_value(entry, ascii(s, b"DisplayIcon"));
+        if icon.count >= 2 && icon.get(0) == 34 { icon = icon.from(1); }
+        let comma = icon.after_last(44);
+        if comma != 0 && comma <= icon.count { icon = icon.first(comma - 1); }
+        if icon.count >= 1 && icon.get(icon.count - 1) == 34 { icon = icon.first(icon.count - 1); }
+        if name.count == 0 || !ends_with(icon, b".exe") { continue; }
+        if has_program(s, list, icon) { continue; }
+        let key = crate::registry::path_of(s, entry);
+        add_program(s, list, name, icon, Wide { at: 0, count: 0 }, Wide { at: 0, count: 0 }, 0, key)?;
+    }
+}
+/// Whether the list has an app for the program already, with any arguments.
+fn has_program<S: Sys>(s: &S, list: u64, target: Wide) -> bool {
+    let Some(mac) = crate::grants::mac_of(s, target) else { return true; };
+    let mut i = 0u64;
+    while i < peek(list) {
+        if same_text(peek(list + 8 + ENTRY * i + E_PROGRAM), mac) { return true; }
+        i += 1;
+    }
+    false
+}

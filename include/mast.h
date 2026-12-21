@@ -52,13 +52,45 @@ enum {
     MAST_FLAG_TRACE = 1,         /* the program's calls to Windows go to standard error */
 };
 
+/* Where the program's windows go. */
+typedef enum mast_window_kind {
+    MAST_WINDOWS_OWN = 0,        /* windows of the program's own, in the Dock as the program: the default */
+    MAST_WINDOWS_EMBED = 1       /* the program's main window drawn in the caller's view, which gets its input */
+} mast_window_kind;
+typedef struct mast_window_host {
+    uint32_t kind;               /* a mast_window_kind */
+    uint32_t reserved;
+    void *view;                  /* MAST_WINDOWS_EMBED: an NSView of the caller's, used on the main thread only */
+} mast_window_host;
+
+/* What happens to a program, for the caller that asked to hear it. */
+typedef enum mast_event_kind {
+    MAST_EVENT_EXIT = 1,         /* it ended: exit_code, as mast_wait gives it. Always the last event. */
+    MAST_EVENT_CRASH = 2,        /* an exception that nothing caught ended it: detail has the code, the address and
+                                    the module; EXIT follows */
+    MAST_EVENT_MISSING_EXPORT = 3 /* it called a function that this version hasn't got, which failed: detail is
+                                    dll!name, once for each */
+} mast_event_kind;
+typedef struct mast_event {
+    uint32_t struct_size;        /* sizeof(mast_event) */
+    uint32_t kind;               /* a mast_event_kind */
+    int32_t exit_code;
+    uint32_t reserved;
+    const char *detail;          /* UTF-8, or NULL; it lasts until the callback returns */
+} mast_event;
+/* Called on a thread of Mast's own, one event at a time, in order. The process stays valid during the call. */
+typedef void (*mast_event_cb)(mast_process *process, const mast_event *event, void *ctx);
+
 typedef struct mast_options {
-    uint32_t struct_size;        /* sizeof(mast_options) */
+    uint32_t struct_size;        /* sizeof(mast_options); one of an older version's size leaves the rest out */
     const char *working_dir;     /* a folder that the program sees as E: and starts in; NULL: the program's own, D: */
     const char *const *env;      /* NAME=value, up to a NULL: additions to the guest's environment */
     mast_container *container;   /* NULL: the one that belongs to the program */
     uint32_t stdio;              /* a mast_stdio */
     uint32_t flags;
+    mast_window_host window_host;
+    mast_event_cb on_event;      /* NULL: no events */
+    void *ctx;                   /* given to on_event */
 } mast_options;
 
 /* Starts a program. `argv` has its arguments without its name, up to a NULL, and may be NULL, as may `options`. */
@@ -139,6 +171,17 @@ const char *mast_container_path(const mast_container *container);
 mast_status mast_container_delete(mast_container *container);
 void mast_container_free(mast_container *container);
 void mast_container_list_free(mast_container **list, size_t count);
+
+typedef enum mast_access {
+    MAST_ACCESS_READ = 0,
+    MAST_ACCESS_READ_WRITE = 1,
+} mast_access;
+
+/* Lets the container's programs see a folder of the Mac's, or a file's folder, on a drive letter of its own from F:,
+   as a file the user picks in a file panel does. It holds from each program's next start, until the container is
+   deleted. MAST_UNSUPPORTED when all of F: to Y: are taken. `windows_path`, which may be NULL, gets the path that
+   the programs see, such as F:\notes.txt, in UTF-8, in `size` bytes. */
+mast_status mast_container_grant(mast_container *container, const char *host_path, mast_access access, char *windows_path, size_t size);
 
 typedef struct mast_caps {
     uint32_t struct_size;        /* sizeof(mast_caps), from the caller */

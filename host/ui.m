@@ -30,11 +30,11 @@ extern uint64_t mast_ui_event(uint64_t record, uint64_t kind, uint64_t id, uint6
 enum {
     UI_START = 1, UI_WINDOW_NEW, UI_WINDOW_SHOW, UI_WINDOW_FRAME, UI_WINDOW_TITLE, UI_WINDOW_DESTROY, UI_UNUSED,
     UI_PRESENT, UI_CURSOR, UI_SCREEN, UI_ACTIVATE, UI_ALERT, UI_PANEL, UI_CLIP_GET, UI_CLIP_SET, UI_CLIP_COUNT,
-    UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT
+    UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT, UI_OPEN, UI_TRASH, UI_IDENTITY, UI_BUNDLES
 };
 // The events that go to mast_ui_event.
 enum {
-    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE
+    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE, EV_DROP
 };
 // Window flags of UI_WINDOW_NEW.
 enum { W_TITLED = 1, W_RESIZABLE = 2, W_CLOSABLE = 4, W_MINIMIZABLE = 8, W_TOOL = 16, W_TOPMOST = 32, W_POPUP = 64 };
@@ -124,6 +124,27 @@ static uint64_t modifiers(NSEventModifierFlags f) {
     if (kind >= 1 && kind <= 3 && [e clickCount] == 2) what = kind + 6;
     to_runtime(EV_MOUSE, slots[slot].id, what, (uint64_t)x, (uint64_t)y, modifiers([e modifierFlags]));
 }
+// Files dropped on a window: their paths, UTF-8, each ended by a zero and the list by another, in memory that the
+// runtime frees; and the point, as a mouse's.
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return NSDragOperationCopy; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return NSDragOperationCopy; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    NSArray *urls = [[info draggingPasteboard] readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (![urls count]) return NO;
+    size_t total = 1;
+    for (NSURL *u in urls) total += strlen([[u path] fileSystemRepresentation]) + 1;
+    char *list = malloc(total), *p = list;
+    for (NSURL *u in urls) {
+        const char *one = [[u path] fileSystemRepresentation];
+        size_t n = strlen(one) + 1;
+        memcpy(p, one, n);
+        p += n;
+    }
+    *p = 0;
+    NSPoint at = [self convertPoint:[info draggingLocation] fromView:nil];
+    to_runtime(EV_DROP, slots[slot].id, (uint64_t)list, (uint64_t)(int64_t)floor(at.x), (uint64_t)(int64_t)floor(at.y), 0);
+    return YES;
+}
 - (void)mouseMoved:(NSEvent *)e { [self mouse:e kind:0]; }
 - (void)mouseDragged:(NSEvent *)e { [self mouse:e kind:0]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self mouse:e kind:0]; }
@@ -190,6 +211,7 @@ static uint64_t modifiers(NSEventModifierFlags f) {
 
 @interface MastDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate> @end
 @implementation MastDelegate
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }
 static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return i; return -1; }
 - (BOOL)windowShouldClose:(NSWindow *)w { int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
 - (void)windowDidResize:(NSNotification *)n {
@@ -246,6 +268,9 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 void mast_ui_main(void) {
     dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
     @autoreleasepool {
+        // No saved state: a Windows program puts its windows back itself, and macOS would otherwise offer to reopen
+        // the windows of a process that quit, which it can't.
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"NSQuitAlwaysKeepsWindows": @NO}];
         [NSApplication sharedApplication];
         delegate = [[MastDelegate alloc] init];
         [NSApp setDelegate:delegate];
@@ -357,6 +382,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             NSWindow *win = [[NSWindow alloc] initWithContentRect:mac_rect(x, y, w > 0 ? w : 1, h > 0 ? h : 1)
                 styleMask:mask backing:NSBackingStoreBuffered defer:NO];
             [win setReleasedWhenClosed:NO];
+            [win setRestorable:NO];
             [win setDelegate:delegate];
             [win setAcceptsMouseMovedEvents:YES];
             if (flags & W_TOPMOST) [win setLevel:NSFloatingWindowLevel];
@@ -367,6 +393,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             [[v layer] setContentsScale:1.0];
             [[v layer] setMagnificationFilter:kCAFilterNearest];
             [[v layer] setBackgroundColor:[[NSColor windowBackgroundColor] CGColor]];
+            [v registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
             [win setContentView:v];
             [win makeFirstResponder:v];
             s->window = win;
@@ -565,9 +592,23 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     }
     case UI_PANEL: {
         Panel *pn = (Panel *)a;
-        // For tests: MAST_PANEL_ANSWER has the paths chosen, separated by ';', or is empty for Cancel, and
-        // MAST_PANEL_LOG, if it is set, gets a line of what each panel asked.
+        // For tests: MAST_PANEL_ANSWER has the paths chosen, separated by ';', or is empty for Cancel; with '|'
+        // between them, an answer for each panel in turn, and Cancel after the last. MAST_PANEL_LOG, if it is set,
+        // gets a line of what each panel asked.
         const char *scripted = getenv("MAST_PANEL_ANSWER");
+        static int panels_asked;
+        char one[4096];
+        if (scripted) {
+            int k = panels_asked++;
+            const char *p = scripted;
+            while (k > 0 && p) { p = strchr(p, '|'); if (p) p++; k--; }
+            size_t n = 0;
+            if (p) { const char *end = strchr(p, '|'); n = end ? (size_t)(end - p) : strlen(p); }
+            if (n >= sizeof one) n = sizeof one - 1;
+            if (p) memcpy(one, p, n);
+            one[n] = 0;
+            scripted = one;
+        }
         if (scripted) {
             const char *log = getenv("MAST_PANEL_LOG");
             if (log && *log) {
@@ -767,6 +808,65 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         }
         [picked release];
         return ok;
+    }
+    case UI_BUNDLES: {
+        // a: the container's folder; b: the runtime's list of shortcuts' programs, c of them. See host/bundles.m.
+        extern int64_t mast_bundles_update(const char *, const void *, uint64_t);
+        return mast_bundles_update((const char *)a, (const void *)b, c);
+    }
+    case UI_IDENTITY: {
+        // The program's icon (a: premultiplied BGRA pixels, b by c, or none) and name (d: UTF-16, e units), for
+        // the Dock, the app switcher and the menu bar. MAST_IDENTITY_LOG, for tests, gets the name and the size.
+        NSString *name = ns_wide(d, e);
+        NSImage *icon = nil;
+        if (a && b && c) {
+            CFDataRef data = CFDataCreate(NULL, (const uint8_t *)a, 4 * b * c);
+            CGDataProviderRef p = CGDataProviderCreateWithCFData(data);
+            CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGImageRef image = CGImageCreate(b, c, 8, 32, 4 * b, space, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                p, NULL, false, kCGRenderingIntentDefault);
+            CGColorSpaceRelease(space); CGDataProviderRelease(p); CFRelease(data);
+            if (image) { icon = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(b, c)]; CGImageRelease(image); }
+        }
+        const char *log = getenv("MAST_IDENTITY_LOG");
+        if (log && *log) {
+            FILE *f = fopen(log, "a");
+            if (f) { fprintf(f, "name=%s icon=%llux%llu\n", [name UTF8String], (unsigned long long)b, (unsigned long long)c); fclose(f); }
+        }
+        [name retain];
+        on_main(^{
+            if (icon) [NSApp setApplicationIconImage:icon];
+            [[NSProcessInfo processInfo] setProcessName:name];
+            NSMenuItem *first = [[NSApp mainMenu] itemAtIndex:0];
+            if (first) { [[first submenu] setTitle:name]; [first setTitle:name]; }
+            [icon release];
+            [name release];
+        });
+        return 1;
+    }
+    case UI_OPEN: {
+        // ShellExecute on what has no Windows program: a: UTF-8, b: 1 for a file's path, 0 for a URL. To the Mac's
+        // own app for it. MAST_OPEN_LOG, for tests, gets a line instead.
+        const char *what = (const char *)a;
+        const char *log = getenv("MAST_OPEN_LOG");
+        if (log && *log) {
+            FILE *f = fopen(log, "a");
+            if (!f) return 0;
+            fprintf(f, "%s %s\n", b ? "file" : "url", what);
+            fclose(f);
+            return 1;
+        }
+        NSString *text = [NSString stringWithUTF8String:what];
+        NSURL *u = b ? [NSURL fileURLWithPath:text] : [NSURL URLWithString:text];
+        if (!u) return 0;
+        return [[NSWorkspace sharedWorkspace] openURL:u] ? 1 : 0;
+    }
+    case UI_TRASH: {
+        // A file or folder to the Trash, as a delete that can be undone is: a, its path, UTF-8. 0 if it can't be,
+        // or with MAST_NO_TRASH set, for tests, which then delete it.
+        if (getenv("MAST_NO_TRASH")) return 0;
+        NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(const char *)a]];
+        return [[NSFileManager defaultManager] trashItemAtURL:u resultingItemURL:nil error:nil] ? 1 : 0;
     }
     case UI_CLIP_SET: {
         // a: UTF-16 text and b: its length; or a = 0 to empty the clipboard.

@@ -1,0 +1,795 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The shell's COM objects of Mast's own: the file dialogs that CoCreateInstance makes for CLSID_FileOpenDialog
+//! and CLSID_FileSaveDialog, shell items and their arrays, and the shell's IMalloc.
+//!
+//! Each method is a function that shell32.dll exports; as shell32 starts, `prepare` fills each class's vtable in
+//! its block `MastComTables` with them, and keeps where the block is in the process. An object is guest memory:
+//! its vtable, its count of references and what it holds. A dialog shows the Mac's panel, as GetOpenFileName does,
+//! and what the user picks becomes a grant if it must.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::*;
+use crate::text;
+use crate::window;
+
+const S_OK: u64 = 0;
+const S_FALSE: u64 = 1;
+const E_NOTIMPL: u64 = 0x80004001;
+const E_NOINTERFACE: u64 = 0x80004002;
+const E_POINTER: u64 = 0x80004003;
+const E_FAIL: u64 = 0x80004005;
+const E_UNEXPECTED: u64 = 0x8000FFFF;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const CLASS_NOT_REGISTERED: u64 = 0x80040154;
+/// HRESULT_FROM_WIN32(ERROR_CANCELLED) and of ERROR_FILE_NOT_FOUND.
+const CANCELLED: u64 = 0x800704C7;
+const NOT_FOUND: u64 = 0x80070002;
+const NO_OBJECT: u64 = 0x800401E5;
+
+pub const IUNKNOWN: (u64, u64) = (0x0000000000000000, 0x46000000000000C0);
+const IMALLOC: (u64, u64) = (0x0000000000000002, 0x46000000000000C0);
+const IMODALWINDOW: (u64, u64) = (0x485E70D7B4DB1657, 0x02185C5ACB6F3E8E);
+const IFILEDIALOG: (u64, u64) = (0x439CDB7E42F85136, 0xC85F135D07E4F185);
+const IFILEOPENDIALOG: (u64, u64) = (0x4768D4ADD57C7288, 0x60D93295969D02BE);
+const IFILESAVEDIALOG: (u64, u64) = (0x4CDB5FDE84BCCD23, 0xAB783DB864AFA4AE);
+const ISHELLITEM: (u64, u64) = (0x42EEE71843826D1E, 0xFE7BC361E2A155BC);
+const ISHELLITEMARRAY: (u64, u64) = (0x456F1F85B63EA76D, 0x8B85FA9E15489CA1);
+const CLSID_FILEOPENDIALOG: (u64, u64) = (0x4DDEE88ADC1C5A9C, 0xF7AE202AF860A1A5);
+const CLSID_FILESAVEDIALOG: (u64, u64) = (0x4773BA21C0B4E2F3, 0x8BEB46C95E33BA8D);
+
+/// The classes, each with room for 40 methods in the block, and after them the shell's IMalloc object.
+const OPEN_DIALOG: u64 = 0;
+const SAVE_DIALOG: u64 = 1;
+const ITEM: u64 = 2;
+const ITEMS: u64 = 3;
+const MALLOC: u64 = 4;
+/// A shell link's three interfaces, see `shelllink`.
+pub const LINK_W: u64 = 5;
+pub const LINK_A: u64 = 6;
+pub const LINK_PERSIST: u64 = 7;
+pub const PART: u64 = 0x140;
+const MALLOC_OBJECT: u64 = 8 * PART;
+pub const TABLES_SIZE: u64 = 8 * PART + 8;
+
+const DIALOG_METHODS: [&[u8]; 27] = [
+    b"MastFileDialog_QueryInterface", b"MastFileDialog_AddRef", b"MastFileDialog_Release", b"MastFileDialog_Show",
+    b"MastFileDialog_SetFileTypes", b"MastFileDialog_SetFileTypeIndex", b"MastFileDialog_GetFileTypeIndex",
+    b"MastFileDialog_Advise", b"MastFileDialog_Unadvise", b"MastFileDialog_SetOptions", b"MastFileDialog_GetOptions",
+    b"MastFileDialog_SetDefaultFolder", b"MastFileDialog_SetFolder", b"MastFileDialog_GetFolder",
+    b"MastFileDialog_GetCurrentSelection", b"MastFileDialog_SetFileName", b"MastFileDialog_GetFileName",
+    b"MastFileDialog_SetTitle", b"MastFileDialog_SetOkButtonLabel", b"MastFileDialog_SetFileNameLabel",
+    b"MastFileDialog_GetResult", b"MastFileDialog_AddPlace", b"MastFileDialog_SetDefaultExtension",
+    b"MastFileDialog_Close", b"MastFileDialog_SetClientGuid", b"MastFileDialog_ClearClientData",
+    b"MastFileDialog_SetFilter",
+];
+const OPEN_METHODS: [&[u8]; 2] = [b"MastFileDialog_GetResults", b"MastFileDialog_GetSelectedItems"];
+const SAVE_METHODS: [&[u8]; 5] = [
+    b"MastFileDialog_SetSaveAsItem", b"MastFileDialog_SetProperties", b"MastFileDialog_SetCollectedProperties",
+    b"MastFileDialog_GetProperties", b"MastFileDialog_ApplyProperties",
+];
+const ITEM_METHODS: [&[u8]; 8] = [
+    b"MastShellItem_QueryInterface", b"MastShellItem_AddRef", b"MastShellItem_Release", b"MastShellItem_BindToHandler",
+    b"MastShellItem_GetParent", b"MastShellItem_GetDisplayName", b"MastShellItem_GetAttributes", b"MastShellItem_Compare",
+];
+const ITEMS_METHODS: [&[u8]; 10] = [
+    b"MastShellItems_QueryInterface", b"MastShellItems_AddRef", b"MastShellItems_Release", b"MastShellItems_BindToHandler",
+    b"MastShellItems_GetPropertyStore", b"MastShellItems_GetPropertyDescriptionList", b"MastShellItems_GetAttributes",
+    b"MastShellItems_GetCount", b"MastShellItems_GetItemAt", b"MastShellItems_EnumItems",
+];
+const MALLOC_METHODS: [&[u8]; 9] = [
+    b"MastMalloc_QueryInterface", b"MastMalloc_AddRef", b"MastMalloc_Release", b"MastMalloc_Alloc", b"MastMalloc_Realloc",
+    b"MastMalloc_Free", b"MastMalloc_GetSize", b"MastMalloc_DidAlloc", b"MastMalloc_HeapMinimize",
+];
+
+pub fn fill_table<S: Sys>(s: &S, m: u64, at: u64, names: &[&[u8]]) -> u64 {
+    let mut i = 0usize;
+    while i < names.len() { poke(at + 8 * i as u64, crate::module::own(s, m, names[i])); i += 1; }
+    at + 8 * names.len() as u64
+}
+/// Fills the vtables of a module that has the block, shell32.
+pub fn prepare<S: Sys>(s: &S, m: u64) {
+    let block = crate::module::own(s, m, b"MastComTables");
+    if block == 0 { return; }
+    let after = fill_table(s, m, block + PART * OPEN_DIALOG, &DIALOG_METHODS);
+    fill_table(s, m, after, &OPEN_METHODS);
+    let after = fill_table(s, m, block + PART * SAVE_DIALOG, &DIALOG_METHODS);
+    fill_table(s, m, after, &SAVE_METHODS);
+    fill_table(s, m, block + PART * ITEM, &ITEM_METHODS);
+    fill_table(s, m, block + PART * ITEMS, &ITEMS_METHODS);
+    fill_table(s, m, block + PART * MALLOC, &MALLOC_METHODS);
+    crate::shelllink::prepare(s, m, block);
+    poke(block + MALLOC_OBJECT, block + PART * MALLOC);
+    s.set_p(COM_TABLES, block);
+}
+/// The block, with shell32 loaded for it if no one has.
+pub fn tables<S: Sys>(s: &S) -> u64 {
+    let t = s.p(COM_TABLES);
+    if t != 0 { return t; }
+    let mut b = Buffer::new(s);
+    b.ascii(b"shell32.dll");
+    b.unit(0);
+    let name = guest_copy(s, b.at, b.size);
+    let _ = crate::k_base::LoadLibraryW(s, name);
+    guest_free(s, name);
+    s.p(COM_TABLES)
+}
+
+pub fn guest_copy<S: Sys>(s: &S, from: u64, n: u64) -> u64 {
+    let at = crate::ole::CoTaskMemAlloc(s, n).unwrap_or(0);
+    if at != 0 && n != 0 { let _ = s.give(at, from, n); }
+    at
+}
+pub fn guest_free<S: Sys>(s: &S, at: u64) { let _ = crate::ole::CoTaskMemFree(s, at); }
+pub fn is_iid<S: Sys>(s: &S, at: u64, iid: (u64, u64)) -> Result<bool, Fault> { Ok(s.r64(at)? == iid.0 && s.r64(at + 8)? == iid.1) }
+/// A new object of a class: its size, zeroed, with its vtable and one reference.
+pub fn new_object<S: Sys>(s: &S, class: u64, size: u64) -> u64 {
+    let t = tables(s);
+    if t == 0 { return 0; }
+    let o = crate::ole::CoTaskMemAlloc(s, size).unwrap_or(0);
+    if o == 0 { return 0; }
+    let z = scratch(s, size);
+    fill(z, 0, size);
+    let _ = s.give(o, z, size);
+    let _ = s.w64(o, t + PART * class);
+    let _ = s.w64(o + 8, 1);
+    o
+}
+pub fn add_ref<S: Sys>(s: &S, o: u64) -> Answer { let n = s.r64(o + 8)? + 1; s.w64(o + 8, n)?; Ok(n) }
+pub fn release_count<S: Sys>(s: &S, o: u64) -> Answer { let n = s.r64(o + 8)?; let n = if n == 0 { 0 } else { n - 1 }; s.w64(o + 8, n)?; Ok(n) }
+fn put_out<S: Sys>(s: &S, to: u64, o: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// Wide text that a method gives, in CoTaskMemAlloc's memory.
+fn task_text<S: Sys>(s: &S, w: Wide) -> u64 {
+    let at = crate::ole::CoTaskMemAlloc(s, 2 * w.count + 2).unwrap_or(0);
+    if at == 0 { return 0; }
+    if w.count != 0 { let _ = s.give(at, w.at, 2 * w.count); }
+    let _ = s.w16(at + 2 * w.count, 0);
+    at
+}
+pub fn kept(at: u64, count: u64) -> Wide { Wide { at, count } }
+pub fn drop_kept(at: u64) { if at != 0 { give_back(at); } }
+
+// Shell items: vtable 0, references 8, the path kept 16 and its units 24.
+
+const ITEM_SIZE: u64 = 32;
+pub fn new_item<S: Sys>(s: &S, path: Wide) -> u64 {
+    let o = new_object(s, ITEM, ITEM_SIZE);
+    if o == 0 { return 0; }
+    let k = keep_wide(path);
+    let _ = s.w64(o + 16, k.at);
+    let _ = s.w64(o + 24, k.count);
+    o
+}
+fn item_path<S: Sys>(s: &S, o: u64) -> Result<Wide, Fault> { Ok(kept(s.r64(o + 16)?, s.r64(o + 24)?)) }
+/// The path of a shell item of any kind: Mast's own read directly, any other asked for SIGDN_FILESYSPATH.
+pub fn path_of_item<S: Sys>(s: &S, o: u64) -> Result<Option<Wide>, Fault> {
+    if o == 0 { return Ok(None); }
+    let t = tables(s);
+    if t != 0 && s.r64(o)? == t + PART * ITEM { return Ok(Some(item_path(s, o)?)); }
+    let room = crate::ole::CoTaskMemAlloc(s, 8)?;
+    s.w64(room, 0)?;
+    let get_name = s.r64(s.r64(o)? + 40)?;
+    let r = s.call(get_name, &[o, 0x80058000, room])?;
+    let at = s.r64(room)?;
+    guest_free(s, room);
+    if r & 0xFFFFFFFF != 0 || at == 0 { return Ok(None); }
+    let w = keep_wide(s.wide(at)?);
+    guest_free(s, at);
+    Ok(Some(w))
+}
+fn same_item(a: Wide, b: Wide) -> bool {
+    if a.count != b.count { return false; }
+    let mut i = 0u64;
+    while i < a.count { if text::upper(a.get(i)) != text::upper(b.get(i)) { return false; } i += 1; }
+    true
+}
+fn attributes_of<S: Sys>(s: &S, w: Wide) -> Result<u64, Fault> {
+    let g = guest_copy(s, w.at, 2 * w.count + 2);
+    if g == 0 { return Ok(0xFFFFFFFF); }
+    s.w16(g + 2 * w.count, 0)?;
+    let a = crate::k_files::GetFileAttributesW(s, g)? & 0xFFFFFFFF;
+    guest_free(s, g);
+    Ok(a)
+}
+
+pub fn MastShellItem_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, ISHELLITEM)? { add_ref(s, o)?; s.w64(to, o)?; return Ok(S_OK); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastShellItem_AddRef<S: Sys>(s: &S, o: u64) -> Answer { add_ref(s, o) }
+pub fn MastShellItem_Release<S: Sys>(s: &S, o: u64) -> Answer {
+    let n = release_count(s, o)?;
+    if n == 0 { drop_kept(s.r64(o + 16)?); guest_free(s, o); }
+    Ok(n)
+}
+/// Partial: no handlers; programs that ask for a stream or a folder's contents get E_NOTIMPL.
+pub fn MastShellItem_BindToHandler<S: Sys>(s: &S, _o: u64, _bind: u64, _handler: u64, _iid: u64, to: u64) -> Answer {
+    if to != 0 { s.w64(to, 0)?; }
+    Ok(E_NOTIMPL)
+}
+pub fn MastShellItem_GetParent<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let p = item_path(s, o)?;
+    let slash = p.after_last(92);
+    if p.count <= 3 || slash == 0 { return Ok(NO_OBJECT); }
+    let parent = if slash <= 3 { p.first(3) } else { p.first(slash - 1) };
+    put_out(s, to, new_item(s, parent))
+}
+/// SIGDN_NORMALDISPLAY 0 and the parent-relative forms give the name; the absolute forms the path; SIGDN_URL a
+/// file URL.
+pub fn MastShellItem_GetDisplayName<S: Sys>(s: &S, o: u64, kind: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let p = item_path(s, o)?;
+    let kind = kind & 0xFFFFFFFF;
+    let name = p.from(p.after_last(92));
+    let shown = if kind == 0x80058000 || kind == 0x80028000 || kind == 0x8004C000 || kind == 0x8004A000 { p }
+        else if kind == 0x80068000 {
+            let mut b = Buffer::new(s);
+            b.ascii(b"file:///");
+            let mut i = 0u64;
+            while i < p.count { let c = p.get(i); b.unit(if c == 92 { 47 } else { c }); i += 1; }
+            b.done()
+        } else if name.count == 0 { p } else { name };
+    let at = task_text(s, shown);
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, at)?;
+    Ok(S_OK)
+}
+/// SFGAO_ bits: those the item has of those asked; S_FALSE when it lacks some.
+fn sfgao<S: Sys>(s: &S, p: Wide) -> Result<u64, Fault> {
+    let a = attributes_of(s, p)?;
+    if a == 0xFFFFFFFF { return Ok(0); }
+    let mut bits = 0x40000000u64 | 0x1 | 0x2 | 0x10 | 0x20 | 0x4;
+    if a & 0x10 != 0 { bits |= 0x20000000 | 0x10000000 | 0x80000000; } else { bits |= 0x400000; }
+    if a & 0x1 != 0 { bits |= 0x40000; }
+    if a & 0x2 != 0 { bits |= 0x80000; }
+    Ok(bits)
+}
+pub fn MastShellItem_GetAttributes<S: Sys>(s: &S, o: u64, mask: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let bits = sfgao(s, item_path(s, o)?)? & mask & 0xFFFFFFFF;
+    s.w32(to, bits)?;
+    Ok(if bits == mask & 0xFFFFFFFF { S_OK } else { S_FALSE })
+}
+pub fn MastShellItem_Compare<S: Sys>(s: &S, o: u64, other: u64, _hint: u64, to: u64) -> Answer {
+    if to == 0 || other == 0 { return Ok(E_INVALIDARG); }
+    let a = item_path(s, o)?;
+    let same = match path_of_item(s, other)? { Some(b) => same_item(a, b), None => false };
+    s.w32(to, if same { 0 } else { 1 })?;
+    Ok(if same { S_OK } else { S_FALSE })
+}
+
+// Arrays of shell items: vtable 0, references 8, how many 16, the list of items 24 (host memory).
+
+const ITEMS_SIZE: u64 = 32;
+fn new_items<S: Sys>(s: &S, list: u64, n: u64) -> u64 {
+    let o = new_object(s, ITEMS, ITEMS_SIZE);
+    if o == 0 { return 0; }
+    let k = keep(8 * n + 8);
+    copy(k, list, 8 * n);
+    let _ = s.w64(o + 16, n);
+    let _ = s.w64(o + 24, k);
+    o
+}
+pub fn MastShellItems_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, ISHELLITEMARRAY)? { add_ref(s, o)?; s.w64(to, o)?; return Ok(S_OK); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastShellItems_AddRef<S: Sys>(s: &S, o: u64) -> Answer { add_ref(s, o) }
+pub fn MastShellItems_Release<S: Sys>(s: &S, o: u64) -> Answer {
+    let n = release_count(s, o)?;
+    if n == 0 {
+        let (count, list) = (s.r64(o + 16)?, s.r64(o + 24)?);
+        let mut i = 0u64;
+        while i < count { let _ = MastShellItem_Release(s, peek(list + 8 * i))?; i += 1; }
+        give_back(list);
+        guest_free(s, o);
+    }
+    Ok(n)
+}
+pub fn MastShellItems_BindToHandler<S: Sys>(s: &S, _o: u64, _bind: u64, _handler: u64, _iid: u64, to: u64) -> Answer {
+    if to != 0 { s.w64(to, 0)?; }
+    Ok(E_NOTIMPL)
+}
+pub fn MastShellItems_GetPropertyStore<S: Sys>(s: &S, _o: u64, _flags: u64, _iid: u64, to: u64) -> Answer {
+    if to != 0 { s.w64(to, 0)?; }
+    Ok(E_NOTIMPL)
+}
+pub fn MastShellItems_GetPropertyDescriptionList<S: Sys>(s: &S, _o: u64, _key: u64, _iid: u64, to: u64) -> Answer {
+    if to != 0 { s.w64(to, 0)?; }
+    Ok(E_NOTIMPL)
+}
+/// SIATTRIBFLAGS_AND 1, OR 2.
+pub fn MastShellItems_GetAttributes<S: Sys>(s: &S, o: u64, how: u64, mask: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (count, list) = (s.r64(o + 16)?, s.r64(o + 24)?);
+    let mut all = if how & 3 == 2 { 0 } else { 0xFFFFFFFFu64 };
+    let mut i = 0u64;
+    while i < count {
+        let bits = sfgao(s, item_path(s, peek(list + 8 * i))?)? & mask & 0xFFFFFFFF;
+        all = if how & 3 == 2 { all | bits } else { all & bits };
+        i += 1;
+    }
+    if count == 0 { all = 0; }
+    s.w32(to, all)?;
+    Ok(if all == mask & 0xFFFFFFFF { S_OK } else { S_FALSE })
+}
+pub fn MastShellItems_GetCount<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w32(to, s.r64(o + 16)?)?;
+    Ok(S_OK)
+}
+pub fn MastShellItems_GetItemAt<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let (count, list) = (s.r64(o + 16)?, s.r64(o + 24)?);
+    let i = i & 0xFFFFFFFF;
+    if i >= count { return Ok(E_INVALIDARG); }
+    let item = peek(list + 8 * i);
+    add_ref(s, item)?;
+    s.w64(to, item)?;
+    Ok(S_OK)
+}
+/// Partial: no enumerator; programs count and index the array instead.
+pub fn MastShellItems_EnumItems<S: Sys>(s: &S, _o: u64, to: u64) -> Answer {
+    if to != 0 { s.w64(to, 0)?; }
+    Ok(E_NOTIMPL)
+}
+
+// The shell's IMalloc: CoTaskMemAlloc's memory, one object for the process.
+
+pub fn MastMalloc_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, IMALLOC)? { s.w64(to, o)?; return Ok(S_OK); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastMalloc_AddRef<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(1) }
+pub fn MastMalloc_Release<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(1) }
+pub fn MastMalloc_Alloc<S: Sys>(s: &S, _o: u64, n: u64) -> Answer { crate::ole::CoTaskMemAlloc(s, n) }
+pub fn MastMalloc_Realloc<S: Sys>(s: &S, _o: u64, at: u64, n: u64) -> Answer {
+    if at == 0 { return crate::ole::CoTaskMemAlloc(s, n); }
+    if n == 0 { guest_free(s, at); return Ok(0); }
+    let heap = crate::k_base::GetProcessHeap(s)?;
+    crate::rtl::RtlReAllocateHeap(s, heap, 0, at, n)
+}
+pub fn MastMalloc_Free<S: Sys>(s: &S, _o: u64, at: u64) -> Answer { guest_free(s, at); Ok(0) }
+pub fn MastMalloc_GetSize<S: Sys>(s: &S, _o: u64, at: u64) -> Answer {
+    if at == 0 { return Ok(0xFFFFFFFFFFFFFFFF); }
+    let heap = crate::k_base::GetProcessHeap(s)?;
+    crate::rtl::RtlSizeHeap(s, heap, 0, at)
+}
+pub fn MastMalloc_DidAlloc<S: Sys>(_s: &S, _o: u64, at: u64) -> Answer { Ok(if at == 0 { 0xFFFFFFFF } else { 1 }) }
+pub fn MastMalloc_HeapMinimize<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(0) }
+pub fn malloc_object<S: Sys>(s: &S) -> u64 { let t = tables(s); if t == 0 { 0 } else { t + MALLOC_OBJECT } }
+
+// File dialogs: vtable 0, references 8, save 16, options 24, title 32 and 40, folder 48 and 56, name 64 and 72,
+// the types 80 (host memory: the filters' names and specs as pairs of kept texts) and how many 88, the type
+// chosen 96, the default extension 104 and 112, the results 120 (host memory: items) and how many 128, events 136,
+// the default folder 144 and 152.
+
+const DIALOG_SIZE: u64 = 160;
+const FOS_OVERWRITEPROMPT: u64 = 0x2;
+const FOS_NOCHANGEDIR: u64 = 0x8;
+const FOS_PICKFOLDERS: u64 = 0x20;
+const FOS_FORCEFILESYSTEM: u64 = 0x40;
+const FOS_ALLOWMULTISELECT: u64 = 0x200;
+const FOS_PATHMUSTEXIST: u64 = 0x800;
+const FOS_FILEMUSTEXIST: u64 = 0x1000;
+const FOS_NOREADONLYRETURN: u64 = 0x8000;
+
+fn new_dialog<S: Sys>(s: &S, save: bool) -> u64 {
+    let o = new_object(s, if save { SAVE_DIALOG } else { OPEN_DIALOG }, DIALOG_SIZE);
+    if o == 0 { return 0; }
+    let _ = s.w64(o + 16, if save { 1 } else { 0 });
+    let options = if save { FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR }
+        else { FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR };
+    let _ = s.w64(o + 24, options | FOS_FORCEFILESYSTEM);
+    let _ = s.w64(o + 96, 1);
+    o
+}
+/// Replaces kept text at a field and its count after it.
+pub fn set_text_field<S: Sys>(s: &S, o: u64, field: u64, w: Wide) -> Result<(), Fault> {
+    drop_kept(s.r64(o + field)?);
+    if w.count == 0 { s.w64(o + field, 0)?; s.w64(o + field + 8, 0)?; return Ok(()); }
+    let k = keep_wide(w);
+    s.w64(o + field, k.at)?;
+    s.w64(o + field + 8, k.count)?;
+    Ok(())
+}
+pub fn text_field<S: Sys>(s: &S, o: u64, field: u64) -> Result<Wide, Fault> { Ok(kept(s.r64(o + field)?, s.r64(o + field + 8)?)) }
+fn drop_results<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let (list, n) = (s.r64(o + 120)?, s.r64(o + 128)?);
+    if list != 0 {
+        let mut i = 0u64;
+        while i < n { let _ = MastShellItem_Release(s, peek(list + 8 * i))?; i += 1; }
+        give_back(list);
+    }
+    s.w64(o + 120, 0)?;
+    s.w64(o + 128, 0)?;
+    Ok(())
+}
+fn drop_types<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let (list, n) = (s.r64(o + 80)?, s.r64(o + 88)?);
+    if list != 0 {
+        let mut i = 0u64;
+        while i < 2 * n { drop_kept(peek(list + 16 * i)); i += 1; }
+        give_back(list);
+    }
+    s.w64(o + 80, 0)?;
+    s.w64(o + 88, 0)?;
+    Ok(())
+}
+
+pub fn MastFileDialog_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let save = s.r64(o + 16)? != 0;
+    if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, IMODALWINDOW)? || is_iid(s, iid, IFILEDIALOG)?
+        || (!save && is_iid(s, iid, IFILEOPENDIALOG)?) || (save && is_iid(s, iid, IFILESAVEDIALOG)?) {
+        add_ref(s, o)?;
+        s.w64(to, o)?;
+        return Ok(S_OK);
+    }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastFileDialog_AddRef<S: Sys>(s: &S, o: u64) -> Answer { add_ref(s, o) }
+pub fn MastFileDialog_Release<S: Sys>(s: &S, o: u64) -> Answer {
+    let n = release_count(s, o)?;
+    if n == 0 {
+        drop_results(s, o)?;
+        drop_types(s, o)?;
+        drop_kept(s.r64(o + 32)?);
+        drop_kept(s.r64(o + 48)?);
+        drop_kept(s.r64(o + 64)?);
+        drop_kept(s.r64(o + 104)?);
+        drop_kept(s.r64(o + 144)?);
+        let events = s.r64(o + 136)?;
+        if events != 0 { let _ = s.call(s.r64(s.r64(events)? + 16)?, &[events])?; }
+        guest_free(s, o);
+    }
+    Ok(n)
+}
+/// The panel, as GetOpenFileName shows it: S_OK with results, or HRESULT_FROM_WIN32(ERROR_CANCELLED).
+pub fn MastFileDialog_Show<S: Sys>(s: &S, o: u64, _owner: u64) -> Answer {
+    let save = s.r64(o + 16)? != 0;
+    let options = s.r64(o + 24)?;
+    let folders = options & FOS_PICKFOLDERS != 0;
+    drop_results(s, o)?;
+    // The types: the chosen filter's extensions, as Windows shows only its files; none if it allows all.
+    let (list, n) = (s.r64(o + 80)?, s.r64(o + 88)?);
+    let chosen = s.r64(o + 96)?;
+    let mut types_c = scratch(s, 8);
+    poke8(types_c, 0);
+    let mut types_n = 0u64;
+    let mut any = n == 0;
+    let chosen = if chosen == 0 { 1 } else { chosen };
+    if n != 0 && chosen <= n {
+        let spec = kept(peek(list + 32 * (chosen - 1) + 16), peek(list + 32 * (chosen - 1) + 24));
+        let (t, m, ok) = add_extensions(s, types_c, types_n, spec);
+        types_c = t; types_n = m;
+        if !ok { any = true; }
+    }
+    let types_at = if any || folders || types_n == 0 { 0 } else { keep_c(types_c) };
+    // Where it starts: the folder set, else the default.
+    let mut folder = text_field(s, o, 48)?;
+    if folder.count == 0 { folder = text_field(s, o, 144)?; }
+    let folder_mac = if folder.count != 0 { match crate::grants::mac_of(s, folder) { Some(p) => keep_c(p), None => 0 } } else { 0 };
+    let name_w = text_field(s, o, 64)?;
+    let name = if save && name_w.count != 0 { let (at, k, _) = text::narrow(s, text::UTF8, name_w, 63); let c = keep(k + 1); copy(c, at, k); poke8(c + k, 0); c } else { 0 };
+    let title = text_field(s, o, 32)?;
+    let many = !save && options & FOS_ALLOWMULTISELECT != 0;
+    let out_room = 65536u64;
+    let out = keep(out_room);
+    let record = keep(80);
+    poke(record, if folders { 2 } else if save { 1 } else { 0 });
+    poke(record + 8, title.at); poke(record + 16, title.count);
+    poke(record + 24, folder_mac); poke(record + 32, name); poke(record + 40, types_at);
+    poke(record + 48, if many { 1 } else { 0 });
+    poke(record + 56, out); poke(record + 64, out_room); poke(record + 72, 0);
+    window::ready(s);
+    window::present(s);
+    let answer = s.ui(window::UI_PANEL, record, 0, 0, 0, 0, 0);
+    let mut results = Buffer::new(s);
+    let mut count = 0u64;
+    if answer != 0 {
+        let default_ext = text_field(s, o, 104)?;
+        let mut p = out;
+        while peek8(p) != 0 {
+            let mut k = 0u64;
+            while peek8(p + k) != 0 { k += 1; }
+            match crate::grants::windows_of(s, p, folders) {
+                Some(w) => {
+                    // The default extension when the name has none.
+                    let name = w.from(w.after_last(92));
+                    let path = if save && default_ext.count != 0 && name.after_last(46) == 0 {
+                        let mut b = Buffer::new(s);
+                        b.wide(w); b.unit(46); b.wide(default_ext);
+                        b.done()
+                    } else { w };
+                    let item = new_item(s, path);
+                    if item != 0 { results.u64(item); count += 1; }
+                }
+                None => {}
+            }
+            p += k + 1;
+        }
+    }
+    give_back(record);
+    give_back(out);
+    if folder_mac != 0 { give_back(folder_mac); }
+    if name != 0 { give_back(name); }
+    if types_at != 0 { give_back(types_at); }
+    if count == 0 { return Ok(CANCELLED); }
+    let k = keep(8 * count);
+    copy(k, results.at, 8 * count);
+    s.w64(o + 120, k)?;
+    s.w64(o + 128, count)?;
+    Ok(S_OK)
+}
+fn keep_c(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } let k = keep(n + 1); copy(k, at, n + 1); k }
+/// The extensions of a filter's patterns, `*.txt;*.log` → `txt;log`, into `b`; false for one that allows all.
+fn extensions<S: Place>(s: &S, patterns: Wide, after: bool) -> (u64, u64, bool) {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < patterns.count {
+        let mut end = i;
+        while end < patterns.count && patterns.get(end) != 59 { end += 1; }
+        let one = patterns.from(i).first(end - i);
+        let mut a = 0u64;
+        while a < one.count && one.get(a) == 32 { a += 1; }
+        let one = one.from(a);
+        if one.is(b"*") || one.is(b"*.*") || one.count == 0 { return (0, 0, false); }
+        if one.count > 2 && one.get(0) == 42 && one.get(1) == 46 {
+            if b.size != 0 || after { b.byte(59); }
+            let mut k = 2u64;
+            while k < one.count { let c = one.get(k); if c < 128 && c != 42 && c != 63 { b.byte(c); } k += 1; }
+        }
+        i = end + 1;
+    }
+    (b.at, b.size, true)
+}
+/// Adds a filter's extensions to the list; false for one that allows all.
+fn add_extensions<S: Place>(s: &S, types: u64, size: u64, patterns: Wide) -> (u64, u64, bool) {
+    let (at, n, ok) = extensions(s, patterns, size != 0);
+    if !ok { return (types, size, false); }
+    let to = scratch(s, size + n + 1);
+    copy(to, types, size);
+    copy(to + size, at, n);
+    poke8(to + size + n, 0);
+    (to, size + n, true)
+}
+/// COMDLG_FILTERSPEC: pszName 0, pszSpec 8.
+pub fn MastFileDialog_SetFileTypes<S: Sys>(s: &S, o: u64, n: u64, specs: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    if specs == 0 || n == 0 { return Ok(E_INVALIDARG); }
+    if s.r64(o + 88)? != 0 { return Ok(E_UNEXPECTED); }
+    let list = keep(32 * n);
+    let mut i = 0u64;
+    while i < n {
+        let name = s.r64(specs + 16 * i)?;
+        let spec = s.r64(specs + 16 * i + 8)?;
+        let a = if name == 0 { Wide { at: 0, count: 0 } } else { keep_wide(s.wide(name)?) };
+        let b = if spec == 0 { Wide { at: 0, count: 0 } } else { keep_wide(s.wide(spec)?) };
+        poke(list + 32 * i, a.at); poke(list + 32 * i + 8, a.count);
+        poke(list + 32 * i + 16, b.at); poke(list + 32 * i + 24, b.count);
+        i += 1;
+    }
+    s.w64(o + 80, list)?;
+    s.w64(o + 88, n)?;
+    Ok(S_OK)
+}
+pub fn MastFileDialog_SetFileTypeIndex<S: Sys>(s: &S, o: u64, i: u64) -> Answer { s.w64(o + 96, if i & 0xFFFFFFFF == 0 { 1 } else { i & 0xFFFFFFFF })?; Ok(S_OK) }
+pub fn MastFileDialog_GetFileTypeIndex<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w32(to, s.r64(o + 96)?)?;
+    Ok(S_OK)
+}
+/// Partial: the events object is kept, and told nothing; the panel is the Mac's.
+pub fn MastFileDialog_Advise<S: Sys>(s: &S, o: u64, events: u64, cookie: u64) -> Answer {
+    if events == 0 || cookie == 0 { return Ok(E_INVALIDARG); }
+    let old = s.r64(o + 136)?;
+    if old != 0 { let _ = s.call(s.r64(s.r64(old)? + 16)?, &[old])?; }
+    let _ = s.call(s.r64(s.r64(events)? + 8)?, &[events])?;
+    s.w64(o + 136, events)?;
+    s.w32(cookie, 1)?;
+    Ok(S_OK)
+}
+pub fn MastFileDialog_Unadvise<S: Sys>(s: &S, o: u64, cookie: u64) -> Answer {
+    let old = s.r64(o + 136)?;
+    if cookie & 0xFFFFFFFF != 1 || old == 0 { return Ok(E_INVALIDARG); }
+    let _ = s.call(s.r64(s.r64(old)? + 16)?, &[old])?;
+    s.w64(o + 136, 0)?;
+    Ok(S_OK)
+}
+pub fn MastFileDialog_SetOptions<S: Sys>(s: &S, o: u64, options: u64) -> Answer { s.w64(o + 24, options & 0xFFFFFFFF)?; Ok(S_OK) }
+pub fn MastFileDialog_GetOptions<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w32(to, s.r64(o + 24)?)?;
+    Ok(S_OK)
+}
+fn set_folder_field<S: Sys>(s: &S, o: u64, field: u64, item: u64) -> Answer {
+    match path_of_item(s, item)? {
+        Some(p) => { set_text_field(s, o, field, p)?; Ok(S_OK) }
+        None => Ok(E_INVALIDARG),
+    }
+}
+pub fn MastFileDialog_SetDefaultFolder<S: Sys>(s: &S, o: u64, item: u64) -> Answer { set_folder_field(s, o, 144, item) }
+pub fn MastFileDialog_SetFolder<S: Sys>(s: &S, o: u64, item: u64) -> Answer { set_folder_field(s, o, 48, item) }
+/// The folder it will start in, or the documents folder.
+pub fn MastFileDialog_GetFolder<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let mut f = text_field(s, o, 48)?;
+    if f.count == 0 { f = text_field(s, o, 144)?; }
+    if f.count == 0 { f = ascii(s, b"C:\\Users\\User\\Documents"); }
+    put_out(s, to, new_item(s, f))
+}
+pub fn MastFileDialog_GetCurrentSelection<S: Sys>(s: &S, o: u64, to: u64) -> Answer { MastFileDialog_GetResult(s, o, to) }
+pub fn MastFileDialog_SetFileName<S: Sys>(s: &S, o: u64, name: u64) -> Answer {
+    let w = if name == 0 { Wide { at: 0, count: 0 } } else { s.wide(name)? };
+    set_text_field(s, o, 64, w)?;
+    Ok(S_OK)
+}
+pub fn MastFileDialog_GetFileName<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (list, n) = (s.r64(o + 120)?, s.r64(o + 128)?);
+    let w = if n != 0 { let p = item_path(s, peek(list))?; p.from(p.after_last(92)) } else { text_field(s, o, 64)? };
+    let at = task_text(s, w);
+    s.w64(to, at)?;
+    Ok(if at == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastFileDialog_SetTitle<S: Sys>(s: &S, o: u64, title: u64) -> Answer {
+    let w = if title == 0 { Wide { at: 0, count: 0 } } else { s.wide(title)? };
+    set_text_field(s, o, 32, w)?;
+    Ok(S_OK)
+}
+/// The Mac's panel keeps its own button and label.
+pub fn MastFileDialog_SetOkButtonLabel<S: Sys>(_s: &S, _o: u64, _text: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_SetFileNameLabel<S: Sys>(_s: &S, _o: u64, _text: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_GetResult<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let (list, n) = (s.r64(o + 120)?, s.r64(o + 128)?);
+    if n == 0 { return Ok(E_UNEXPECTED); }
+    let item = peek(list);
+    add_ref(s, item)?;
+    s.w64(to, item)?;
+    Ok(S_OK)
+}
+pub fn MastFileDialog_AddPlace<S: Sys>(_s: &S, _o: u64, _item: u64, _where: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_SetDefaultExtension<S: Sys>(s: &S, o: u64, ext: u64) -> Answer {
+    let mut w = if ext == 0 { Wide { at: 0, count: 0 } } else { s.wide(ext)? };
+    if w.count != 0 && w.get(0) == 46 { w = w.from(1); }
+    set_text_field(s, o, 104, w)?;
+    Ok(S_OK)
+}
+pub fn MastFileDialog_Close<S: Sys>(_s: &S, _o: u64, _result: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_SetClientGuid<S: Sys>(_s: &S, _o: u64, _guid: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_ClearClientData<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_SetFilter<S: Sys>(_s: &S, _o: u64, _filter: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_GetResults<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let (list, n) = (s.r64(o + 120)?, s.r64(o + 128)?);
+    if n == 0 { return Ok(E_UNEXPECTED); }
+    let mut i = 0u64;
+    while i < n { add_ref(s, peek(list + 8 * i))?; i += 1; }
+    put_out(s, to, new_items(s, list, n))
+}
+pub fn MastFileDialog_GetSelectedItems<S: Sys>(s: &S, o: u64, to: u64) -> Answer { MastFileDialog_GetResults(s, o, to) }
+/// The save dialog's file to start with: its folder and its name.
+pub fn MastFileDialog_SetSaveAsItem<S: Sys>(s: &S, o: u64, item: u64) -> Answer {
+    match path_of_item(s, item)? {
+        Some(p) => {
+            let slash = p.after_last(92);
+            if slash > 0 { set_text_field(s, o, 48, p.first(if slash <= 3 { 3 } else { slash - 1 }))?; }
+            set_text_field(s, o, 64, p.from(slash))?;
+            Ok(S_OK)
+        }
+        None => Ok(E_INVALIDARG),
+    }
+}
+pub fn MastFileDialog_SetProperties<S: Sys>(_s: &S, _o: u64, _store: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_SetCollectedProperties<S: Sys>(_s: &S, _o: u64, _list: u64, _all: u64) -> Answer { Ok(S_OK) }
+pub fn MastFileDialog_GetProperties<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to != 0 { s.w64(to, 0)?; } Ok(E_UNEXPECTED) }
+pub fn MastFileDialog_ApplyProperties<S: Sys>(_s: &S, _o: u64, _item: u64, _store: u64, _owner: u64, _sink: u64) -> Answer { Ok(E_NOTIMPL) }
+
+/// A new object for CoCreateInstance, asked for an interface: S_OK, or why not.
+pub fn create<S: Sys>(s: &S, class: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || iid == 0 || class == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if is_iid(s, class, crate::shelllink::CLSID_SHELL_LINK)? {
+        if outer != 0 { return Ok(0x80040110); }
+        return crate::shelllink::create(s, iid, to);
+    }
+    let save = is_iid(s, class, CLSID_FILESAVEDIALOG)?;
+    if !save && !is_iid(s, class, CLSID_FILEOPENDIALOG)? { return Ok(CLASS_NOT_REGISTERED); }
+    // CLASS_E_NOAGGREGATION.
+    if outer != 0 { return Ok(0x80040110); }
+    let o = new_dialog(s, save);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = MastFileDialog_QueryInterface(s, o, iid, to)?;
+    let _ = MastFileDialog_Release(s, o)?;
+    Ok(r)
+}
+
+// shell32's functions that make items.
+
+fn item_as<S: Sys>(s: &S, item: u64, iid: u64, to: u64) -> Answer {
+    if item == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = MastShellItem_QueryInterface(s, item, iid, to)?;
+    let _ = MastShellItem_Release(s, item)?;
+    Ok(r)
+}
+pub fn SHCreateItemFromParsingName<S: Sys>(s: &S, name: u64, _bind: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if name == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(name)?;
+    let full = crate::path::full(s, w);
+    if attributes_of(s, full)? == 0xFFFFFFFF { return Ok(NOT_FOUND); }
+    item_as(s, new_item(s, full), iid, to)
+}
+pub fn SHCreateItemFromIDList<S: Sys>(s: &S, list: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    match crate::shellapi::path_of_list(s, list)? {
+        Some(p) => item_as(s, new_item(s, p), iid, to),
+        None => Ok(E_INVALIDARG),
+    }
+}
+/// SHCreateShellItem(parent list, parent folder, child list, item): the child's list is a full path here.
+pub fn SHCreateShellItem<S: Sys>(s: &S, parent: u64, _folder: u64, child: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let list = if child != 0 { child } else { parent };
+    match crate::shellapi::path_of_list(s, list)? {
+        Some(p) => { let item = new_item(s, p); s.w64(to, item)?; Ok(if item == 0 { E_OUTOFMEMORY } else { S_OK }) }
+        None => Ok(E_INVALIDARG),
+    }
+}
+pub fn SHGetIDListFromObject<S: Sys>(s: &S, object: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    match path_of_item(s, object)? {
+        Some(p) => { let l = crate::shellapi::list_of(s, p)?; s.w64(to, l)?; Ok(if l == 0 { E_OUTOFMEMORY } else { S_OK }) }
+        None => Ok(E_FAIL),
+    }
+}
+pub fn SHCreateShellItemArrayFromShellItem<S: Sys>(s: &S, item: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let p = match path_of_item(s, item)? { Some(p) => p, None => return Ok(E_INVALIDARG) };
+    let one = new_item(s, p);
+    if one == 0 { return Ok(E_OUTOFMEMORY); }
+    let list = scratch(s, 8);
+    poke(list, one);
+    let a = new_items(s, list, 1);
+    if a == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = MastShellItems_QueryInterface(s, a, iid, to)?;
+    let _ = MastShellItems_Release(s, a)?;
+    Ok(r)
+}
+pub fn SHGetMalloc<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let m = malloc_object(s);
+    s.w64(to, m)?;
+    Ok(if m == 0 { E_FAIL } else { S_OK })
+}
+pub fn CoGetMalloc<S: Sys>(s: &S, context: u64, to: u64) -> Answer {
+    if context & 0xFFFFFFFF != 1 { return Ok(E_INVALIDARG); }
+    SHGetMalloc(s, to)
+}

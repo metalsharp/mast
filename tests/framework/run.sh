@@ -12,6 +12,7 @@ x86_64-w64-mingw32-windres "$here/named.rc" -o "$out/named.o"
 x86_64-w64-mingw32-gcc -O1 -municode "$here/exits.c" -o "$out/programs/exits.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/layers.c" -o "$out/programs/layers.exe"
 x86_64-w64-mingw32-gcc -O1 -municode "$here/exits.c" "$out/named.o" -o "$out/programs/named.exe"
+x86_64-w64-mingw32-gcc -O1 -municode -DMISSING "$here/exits.c" -luser32 -o "$out/programs/missing.exe"
 clang -fblocks -F build -framework mast -Wl,-rpath,@executable_path/../.. "$here/api.c" -o "$out/api"
 MAST_CONTAINERS="$PWD/$out/containers" "$out/api" "$out/programs"
 

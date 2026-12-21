@@ -465,3 +465,8 @@ module timers winuser
 SetTimer u64(handle,u64,u32,ptr) implemented
 SetCoalescableTimer u64(handle,u64,u32,ptr,u32) implemented
 KillTimer bool(handle,u64) implemented
+module shlwapi winuser
+wvsprintfW i32(ptr,wstr,ptr) implemented
+wvsprintfA i32(ptr,str,ptr) implemented
+wsprintfW i32(ptr,wstr) implemented
+wsprintfA i32(ptr,str) implemented

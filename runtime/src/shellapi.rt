@@ -1,0 +1,828 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shell32's functions for programs with windows: the command line as arguments, item ID lists, choosing a
+//! folder, opening things, files dropped on a window, what a file looks like, and copying, moving and deleting
+//! files as the shell does.
+//!
+//! ShellExecute starts a Windows program in the container; a document or a URL it hands to macOS, which opens it
+//! in the Mac's own app, as the specification has it. A folder chosen in the folder panel, and files dropped on a
+//! window, become grants (see `grants`). An item ID list here is one item: a marker and the full path, which is
+//! all the shell's own lists that a program looks inside are for it. A delete that can be undone puts the file
+//! in the Mac's Trash.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::*;
+use crate::text;
+use crate::window;
+
+const S_OK: u64 = 0;
+const E_FAIL: u64 = 0x80004005;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const SE_ERR_FNF: u64 = 2;
+const SE_ERR_NOASSOC: u64 = 31;
+const SE_ERR_ACCESSDENIED: u64 = 5;
+const OPENED: u64 = 42;
+
+pub fn guest_alloc<S: Sys>(s: &S, n: u64) -> u64 {
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    crate::rtl::RtlAllocateHeap(s, heap, 8, n).unwrap_or(0)
+}
+pub fn guest_free<S: Sys>(s: &S, at: u64) {
+    if at == 0 { return; }
+    let heap = crate::k_base::GetProcessHeap(s).unwrap_or(0);
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, at);
+}
+/// Wide text in the guest's memory with a zero after it, for the API's own functions; guest_free takes it back.
+fn guest_text<S: Sys>(s: &S, w: Wide) -> u64 {
+    let at = guest_alloc(s, 2 * w.count + 2);
+    if at == 0 { return 0; }
+    if w.count > 0 { let _ = s.give(at, w.at, 2 * w.count); }
+    let _ = s.w16(at + 2 * w.count, 0);
+    at
+}
+fn read_text<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if narrow { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+fn write_text<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Result<(), Fault> {
+    if to == 0 || room == 0 { return Ok(()); }
+    if narrow {
+        let (at, size, _) = text::narrow(s, text::ANSI, w, 63);
+        let n = if size + 1 > room { room - 1 } else { size };
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)?;
+    } else {
+        let n = if w.count + 1 > room { room - 1 } else { w.count };
+        if n > 0 { s.give(to, w.at, 2 * n)?; }
+        s.w16(to + 2 * n, 0)?;
+    }
+    Ok(())
+}
+fn lower_is(w: Wide, words: &[u8]) -> bool {
+    if w.count != words.len() as u64 { return false; }
+    let mut i = 0u64;
+    while i < w.count { if lower(w.get(i)) != words[i as usize] as u64 { return false; } i += 1; }
+    true
+}
+fn same_path(a: Wide, b: Wide) -> bool {
+    if a.count != b.count { return false; }
+    let mut i = 0u64;
+    while i < a.count { if text::upper(a.get(i)) != text::upper(b.get(i)) { return false; } i += 1; }
+    true
+}
+fn extension(w: Wide) -> Wide {
+    let name = w.from(w.after_last(92));
+    let dot = name.after_last(46);
+    if dot == 0 { Wide { at: 0, count: 0 } } else { name.from(dot) }
+}
+
+// The command line.
+
+/// CommandLineToArgvW: the arguments, by the rules that programs' own startup code uses, in one block of
+/// LocalAlloc's that LocalFree frees: the pointers, a null, then the texts.
+pub fn CommandLineToArgvW<S: Sys>(s: &S, line: u64, count: u64) -> Answer {
+    if count == 0 { return crate::k_base::fail(s, 87); }
+    let w = if line == 0 { Wide { at: 0, count: 0 } } else { s.wide(line)? };
+    let (list, n) = if w.count == 0 {
+        // No command line: the program's own path.
+        let room = guest_alloc(s, 2 * 1024);
+        let got = crate::k_base::GetModuleFileNameW(s, 0, room, 1024)?;
+        let mut b = Buffer::new(s);
+        let p = scratch(s, 2 * got + 2);
+        copy(p, s.span(room, 2 * got + 2, READ)?, 2 * got);
+        guest_free(s, room);
+        b.u64(p);
+        b.u64(got);
+        (b.at, 1u64)
+    } else { crate::crt::split(s, w) };
+    let mut size = 8 * (n + 1);
+    let mut i = 0u64;
+    while i < n { size += 2 * (peek(list + 16 * i + 8) + 1); i += 1; }
+    let block = crate::k_base::LocalAlloc(s, 0, size)?;
+    if block == 0 { return Ok(0); }
+    let mut text_at = block + 8 * (n + 1);
+    let mut i = 0u64;
+    while i < n {
+        let (at, units) = (peek(list + 16 * i), peek(list + 16 * i + 8));
+        s.w64(block + 8 * i, text_at)?;
+        if units > 0 { s.give(text_at, at, 2 * units)?; }
+        s.w16(text_at + 2 * units, 0)?;
+        text_at += 2 * (units + 1);
+        i += 1;
+    }
+    s.w64(block + 8 * n, 0)?;
+    s.w32(count, n)?;
+    Ok(block)
+}
+
+// Item ID lists: one SHITEMID of the size, a marker and the path with a zero, then a size of 0. The desktop's is
+// the empty list.
+
+const MARK: u64 = 0x5453414D;
+pub fn list_of<S: Sys>(s: &S, path: Wide) -> Result<u64, Fault> {
+    let one = 2 + 4 + 2 * (path.count + 1);
+    let p = crate::ole::CoTaskMemAlloc(s, one + 2)?;
+    if p == 0 { return Ok(0); }
+    s.w16(p, one)?;
+    s.w32(p + 2, MARK)?;
+    if path.count > 0 { s.give(p + 6, path.at, 2 * path.count)?; }
+    s.w16(p + 6 + 2 * path.count, 0)?;
+    s.w16(p + one, 0)?;
+    Ok(p)
+}
+/// The path an item ID list is; the desktop's folder for the empty one; None for one that isn't Mast's.
+pub fn path_of_list<S: Sys>(s: &S, list: u64) -> Result<Option<Wide>, Fault> {
+    if list == 0 { return Ok(None); }
+    let size = s.r16(list)?;
+    if size == 0 { return Ok(Some(ascii(s, b"C:\\Users\\User\\Desktop"))); }
+    if size < 8 || s.r32(list + 2)? != MARK { return Ok(None); }
+    let w = s.wide(list + 6)?;
+    Ok(Some(keep_wide(w)))
+}
+fn list_size<S: Sys>(s: &S, list: u64) -> Result<u64, Fault> {
+    let mut n = 0u64;
+    loop { let one = s.r16(list + n)?; if one == 0 { break; } n += one; }
+    Ok(n + 2)
+}
+pub fn ILCreateFromPathW<S: Sys>(s: &S, path: u64) -> Answer {
+    if path == 0 { return Ok(0); }
+    let w = s.wide(path)?;
+    let full = crate::path::full(s, w);
+    list_of(s, full)
+}
+pub fn ILCreateFromPathA<S: Sys>(s: &S, path: u64) -> Answer {
+    if path == 0 { return Ok(0); }
+    let w = crate::k_base::narrow_in(s, path)?;
+    let full = crate::path::full(s, w);
+    list_of(s, full)
+}
+pub fn ILFree<S: Sys>(s: &S, list: u64) -> Answer { crate::ole::CoTaskMemFree(s, list) }
+pub fn ILGetSize<S: Sys>(s: &S, list: u64) -> Answer { if list == 0 { Ok(0) } else { list_size(s, list) } }
+pub fn ILClone<S: Sys>(s: &S, list: u64) -> Answer {
+    if list == 0 { return Ok(0); }
+    let n = list_size(s, list)?;
+    let p = crate::ole::CoTaskMemAlloc(s, n)?;
+    if p != 0 { let from = s.span(list, n, READ)?; s.give(p, from, n)?; }
+    Ok(p)
+}
+pub fn ILFindLastID<S: Sys>(s: &S, list: u64) -> Answer {
+    if list == 0 { return Ok(0); }
+    let mut at = list;
+    loop {
+        let one = s.r16(at)?;
+        if one == 0 || s.r16(at + one)? == 0 { return Ok(at); }
+        at += one;
+    }
+}
+/// The folder of the list's item, in place: its path loses its last name.
+pub fn ILRemoveLastID<S: Sys>(s: &S, list: u64) -> Answer {
+    let path = match path_of_list(s, list)? { Some(p) => p, None => return Ok(0) };
+    if s.r16(list)? == 0 { return Ok(0); }
+    let slash = path.after_last(92);
+    if slash <= 3 {
+        // A drive's root becomes the desktop.
+        if path.count <= 3 { s.w16(list, 0)?; return Ok(1); }
+    }
+    let keep_units = if slash <= 3 { 3 } else { slash - 1 };
+    let one = 2 + 4 + 2 * (keep_units + 1);
+    s.w16(list, one)?;
+    s.w16(list + 6 + 2 * keep_units, 0)?;
+    s.w16(list + one, 0)?;
+    Ok(1)
+}
+/// A folder's list and one relative to it; Mast's are full paths, so the second, unless it is empty.
+pub fn ILCombine<S: Sys>(s: &S, folder: u64, item: u64) -> Answer {
+    if item == 0 || s.r16(item)? == 0 { return ILClone(s, folder); }
+    ILClone(s, item)
+}
+pub fn ILIsEqual<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    let (x, y) = (path_of_list(s, a)?, path_of_list(s, b)?);
+    match (x, y) {
+        (Some(p), Some(q)) => Ok(if same_path(p, q) { 1 } else { 0 }),
+        _ => Ok(0),
+    }
+}
+fn path_from_list<S: Sys>(s: &S, list: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    if to == 0 { return Ok(0); }
+    match path_of_list(s, list)? {
+        Some(p) => { write_text(s, to, room, p, narrow)?; Ok(1) }
+        None => { if narrow { s.w8(to, 0)?; } else { s.w16(to, 0)?; } Ok(0) }
+    }
+}
+pub fn SHGetPathFromIDListW<S: Sys>(s: &S, list: u64, to: u64) -> Answer { path_from_list(s, list, to, 260, false) }
+pub fn SHGetPathFromIDListA<S: Sys>(s: &S, list: u64, to: u64) -> Answer { path_from_list(s, list, to, 260, true) }
+pub fn SHGetPathFromIDListEx<S: Sys>(s: &S, list: u64, to: u64, room: u64, _flags: u64) -> Answer { path_from_list(s, list, to, room & 0xFFFFFFFF, false) }
+/// A CSIDL's folder as a list.
+pub fn SHGetFolderLocation<S: Sys>(s: &S, owner: u64, csidl: u64, token: u64, _reserved: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let room = guest_alloc(s, 2 * 260);
+    let r = crate::shell::SHGetFolderPathW(s, owner, csidl & 0xFF, token, 0, room)?;
+    if r & 0xFFFFFFFF != 0 { guest_free(s, room); return Ok(r); }
+    let w = keep_wide(s.wide(room)?);
+    guest_free(s, room);
+    let list = list_of(s, w)?;
+    give_back(w.at);
+    if list == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, list)?;
+    Ok(S_OK)
+}
+pub fn SHGetSpecialFolderLocation<S: Sys>(s: &S, owner: u64, csidl: u64, to: u64) -> Answer { SHGetFolderLocation(s, owner, csidl, 0, 0, to) }
+/// SHParseDisplayName: a path's list, with no attributes asked of it.
+pub fn SHParseDisplayName<S: Sys>(s: &S, name: u64, _bind: u64, to: u64, _want: u64, got: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if got != 0 { s.w32(got, 0)?; }
+    let w = s.wide(name)?;
+    let full = crate::path::full(s, w);
+    let g = guest_text(s, full);
+    let attributes = crate::k_files::GetFileAttributesW(s, g)?;
+    guest_free(s, g);
+    if attributes & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(0x80070002); }
+    let list = list_of(s, full)?;
+    if list == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, list)?;
+    Ok(S_OK)
+}
+
+/// SHBrowseForFolder: the Mac's panel for a folder, which becomes a grant if it must. BROWSEINFO: hwndOwner 0,
+/// pidlRoot 8, pszDisplayName 16, lpszTitle 24, ulFlags 32, lpfn 40, lParam 48, iImage 56.
+fn browse<S: Sys>(s: &S, info: u64, narrow: bool) -> Answer {
+    if info == 0 { return Ok(0); }
+    let title = read_text(s, s.r64(info + 24)?, narrow)?;
+    let title_k = if title.count != 0 { keep_wide(title) } else { Wide { at: 0, count: 0 } };
+    let out_room = 4096u64;
+    let out = keep(out_room);
+    let record = keep(80);
+    poke(record, 2);
+    poke(record + 8, title_k.at); poke(record + 16, title_k.count);
+    poke(record + 24, 0); poke(record + 32, 0); poke(record + 40, 0); poke(record + 48, 0);
+    poke(record + 56, out); poke(record + 64, out_room); poke(record + 72, 0);
+    window::ready(s);
+    window::present(s);
+    let answer = s.ui(window::UI_PANEL, record, 0, 0, 0, 0, 0);
+    let mut result = 0u64;
+    if answer != 0 {
+        match crate::grants::windows_of(s, out, true) {
+            Some(w) => {
+                result = list_of(s, w)?;
+                let shown = s.r64(info + 16)?;
+                let name = w.from(w.after_last(92));
+                if shown != 0 { write_text(s, shown, 260, if name.count == 0 { w } else { name }, narrow)?; }
+                s.w32(info + 56, 1)?;
+            }
+            None => {}
+        }
+    }
+    give_back(record);
+    give_back(out);
+    if title_k.at != 0 { give_back(title_k.at); }
+    Ok(result)
+}
+pub fn SHBrowseForFolderW<S: Sys>(s: &S, info: u64) -> Answer { browse(s, info, false) }
+pub fn SHBrowseForFolderA<S: Sys>(s: &S, info: u64) -> Answer { browse(s, info, true) }
+
+// Opening things.
+
+/// What ShellExecute does: SE_ERR_ codes, or 42 with the process it started, if any.
+fn open<S: Sys>(s: &S, verb: Wide, file: Wide, parameters: Wide, folder: Wide, show: u64) -> Result<(u64, u64), Fault> {
+    if verb.count != 0 && !lower_is(verb, b"open") && !lower_is(verb, b"runas") && !lower_is(verb, b"explore") && !lower_is(verb, b"edit") {
+        return Ok((SE_ERR_NOASSOC, 0));
+    }
+    if file.count == 0 { return Ok((SE_ERR_FNF, 0)); }
+    // A URL: a scheme, then a colon.
+    let colon = file.find(58);
+    if colon > 1 && colon < file.count && (file.from(colon).starts(b"://") || lower_is(file.first(colon), b"mailto")) {
+        let (at, n, _) = text::narrow(s, text::UTF8, file, 63);
+        let c = scratch(s, n + 1);
+        copy(c, at, n);
+        poke8(c + n, 0);
+        return Ok((if s.ui(window::UI_OPEN, c, 0, 0, 0, 0, 0) != 0 { OPENED } else { SE_ERR_NOASSOC }, 0));
+    }
+    // A path: relative to the folder given.
+    let path = if folder.count != 0 && !(file.count > 1 && file.get(1) == 58) && file.get(0) != 92 {
+        let mut b = Buffer::new(s);
+        b.wide(folder);
+        if folder.get(folder.count - 1) != 92 { b.unit(92); }
+        b.wide(file);
+        crate::path::full(s, b.done())
+    } else { crate::path::full(s, file) };
+    let g = guest_text(s, path);
+    let attributes = crate::k_files::GetFileAttributesW(s, g)? & 0xFFFFFFFF;
+    guest_free(s, g);
+    if attributes == 0xFFFFFFFF { return Ok((SE_ERR_FNF, 0)); }
+    let ext = extension(path);
+    if attributes & 0x10 == 0 && (lower_is(ext, b"exe") || lower_is(ext, b"com") || lower_is(ext, b"scr") || lower_is(ext, b"bat") || lower_is(ext, b"cmd")) {
+        let batch = lower_is(ext, b"bat") || lower_is(ext, b"cmd");
+        let mut line = Buffer::new(s);
+        if batch { line.ascii(b"cmd.exe /c "); }
+        line.unit(34); line.wide(path); line.unit(34);
+        if parameters.count != 0 { line.unit(32); line.wide(parameters); }
+        let line_g = guest_text(s, line.done());
+        let image_g = if batch { 0 } else { guest_text(s, path) };
+        let folder_g = if folder.count != 0 { guest_text(s, folder) } else { 0 };
+        let startup = guest_alloc(s, 104);
+        let info = guest_alloc(s, 24);
+        s.w32(startup, 104)?;
+        // STARTF_USESHOWWINDOW and the window's showing.
+        s.w32(startup + 60, 1)?;
+        s.w16(startup + 64, show & 0xFFFF)?;
+        let ok = crate::child::CreateProcessW(s, image_g, line_g, 0, 0, 0, 0, 0, folder_g, startup, info)?;
+        let process = if ok != 0 { s.r64(info)? } else { 0 };
+        if ok != 0 { let _ = crate::k_files::CloseHandle(s, s.r64(info + 8)?)?; }
+        guest_free(s, line_g); guest_free(s, image_g); guest_free(s, folder_g); guest_free(s, startup); guest_free(s, info);
+        return Ok(if ok != 0 { (OPENED, process) } else { (SE_ERR_ACCESSDENIED, 0) });
+    }
+    // A document or a folder: the Mac's app for it, or the Finder.
+    match crate::grants::mac_of(s, path) {
+        Some(mac) => Ok((if s.ui(window::UI_OPEN, mac, 1, 0, 0, 0, 0) != 0 { OPENED } else { SE_ERR_NOASSOC }, 0)),
+        None => Ok((SE_ERR_NOASSOC, 0)),
+    }
+}
+fn shell_execute<S: Sys>(s: &S, verb: u64, file: u64, parameters: u64, folder: u64, show: u64, narrow: bool) -> Answer {
+    let (code, process) = open(s, read_text(s, verb, narrow)?, read_text(s, file, narrow)?, read_text(s, parameters, narrow)?, read_text(s, folder, narrow)?, show)?;
+    if process != 0 { let _ = crate::k_files::CloseHandle(s, process)?; }
+    Ok(code)
+}
+pub fn ShellExecuteW<S: Sys>(s: &S, _owner: u64, verb: u64, file: u64, parameters: u64, folder: u64, show: u64) -> Answer { shell_execute(s, verb, file, parameters, folder, show, false) }
+pub fn ShellExecuteA<S: Sys>(s: &S, _owner: u64, verb: u64, file: u64, parameters: u64, folder: u64, show: u64) -> Answer { shell_execute(s, verb, file, parameters, folder, show, true) }
+/// SHELLEXECUTEINFO: cbSize 0, fMask 4, hwnd 8, lpVerb 16, lpFile 24, lpParameters 32, lpDirectory 40, nShow 48,
+/// hInstApp 56, lpIDList 64, ..., hProcess 104; 112 bytes.
+fn shell_execute_ex<S: Sys>(s: &S, info: u64, narrow: bool) -> Answer {
+    if info == 0 || s.r32(info)? != 112 { return crate::k_base::fail(s, 87); }
+    let mask = s.r32(info + 4)?;
+    let mut file = read_text(s, s.r64(info + 24)?, narrow)?;
+    // SEE_MASK_IDLIST: the item instead of a file.
+    if mask & 4 != 0 && file.count == 0 {
+        match path_of_list(s, s.r64(info + 64)?)? { Some(p) => file = p, None => {} }
+    }
+    let (code, process) = open(s, read_text(s, s.r64(info + 16)?, narrow)?, file, read_text(s, s.r64(info + 32)?, narrow)?,
+        read_text(s, s.r64(info + 40)?, narrow)?, s.r32(info + 48)?)?;
+    s.w64(info + 56, code)?;
+    // SEE_MASK_NOCLOSEPROCESS: the program keeps the process.
+    if mask & 0x40 != 0 { s.w64(info + 104, process)?; } else if process != 0 { let _ = crate::k_files::CloseHandle(s, process)?; }
+    if code <= 32 { return crate::k_base::fail(s, if code == SE_ERR_FNF { 2 } else if code == SE_ERR_NOASSOC { 1155 } else { 5 }); }
+    Ok(1)
+}
+pub fn ShellExecuteExW<S: Sys>(s: &S, info: u64) -> Answer { shell_execute_ex(s, info, false) }
+pub fn ShellExecuteExA<S: Sys>(s: &S, info: u64) -> Answer { shell_execute_ex(s, info, true) }
+/// FindExecutable: a program itself; there are no associations to other Windows programs.
+fn find_executable<S: Sys>(s: &S, file: u64, to: u64, narrow: bool) -> Answer {
+    let w = read_text(s, file, narrow)?;
+    if to != 0 { write_text(s, to, 260, Wide { at: 0, count: 0 }, narrow)?; }
+    let ext = extension(w);
+    if lower_is(ext, b"exe") || lower_is(ext, b"com") {
+        if to != 0 { write_text(s, to, 260, crate::path::full(s, w), narrow)?; }
+        return Ok(OPENED);
+    }
+    Ok(SE_ERR_NOASSOC)
+}
+pub fn FindExecutableW<S: Sys>(s: &S, file: u64, _folder: u64, to: u64) -> Answer { find_executable(s, file, to, false) }
+pub fn FindExecutableA<S: Sys>(s: &S, file: u64, _folder: u64, to: u64) -> Answer { find_executable(s, file, to, true) }
+
+// Files dropped on a window: WM_DROPFILES with an HDROP, a DROPFILES of pFiles 0, pt 4, fNC 12, fWide 16, then
+// the paths, each with a zero, and another zero.
+
+/// WS_EX_ACCEPTFILES.
+const ACCEPTS: u64 = 0x10;
+pub fn DragAcceptFiles<S: Sys>(s: &S, h: u64, accept: u64) -> Answer {
+    let ex = window::GetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFEC)?;
+    let new = if accept & 0xFFFFFFFF != 0 { ex | ACCEPTS } else { ex & !ACCEPTS };
+    let _ = window::SetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFEC, new)?;
+    Ok(0)
+}
+/// Files the host says were dropped at a point of the screen: to the window there that accepts files, or the
+/// nearest of its parents that does. `list` is the host's.
+pub fn dropped<S: Sys>(s: &S, list: u64, x: i64, y: i64) {
+    let point = (x as u64 & 0xFFFFFFFF) | ((y as u64 & 0xFFFFFFFF) << 32);
+    let mut h = window::WindowFromPoint(s, point).unwrap_or(0);
+    while h != 0 && window::GetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFEC).unwrap_or(0) & ACCEPTS == 0 { h = window::GetParent(s, h).unwrap_or(0); }
+    if h == 0 { return; }
+    let mut all = Buffer::new(s);
+    let mut p = list;
+    while peek8(p) != 0 {
+        let mut n = 0u64;
+        while peek8(p + n) != 0 { n += 1; }
+        match crate::grants::windows_of(s, p, false) { Some(w) => { all.wide(w); all.unit(0); } None => {} }
+        p += n + 1;
+    }
+    if all.size == 0 { return; }
+    all.unit(0);
+    let size = 20 + all.size;
+    let drop = match crate::k_base::LocalAlloc(s, 0x40, size) { Ok(d) => d, Err(_) => return };
+    if drop == 0 { return; }
+    let mark = window::room_mark(s);
+    let pt = window::room(s, 8);
+    poke32(pt, x as u64 & 0xFFFFFFFF);
+    poke32(pt + 4, y as u64 & 0xFFFFFFFF);
+    let _ = window::ScreenToClient(s, h, pt);
+    let (cx, cy) = (peek32(pt), peek32(pt + 4));
+    window::room_back(s, mark);
+    let _ = s.w32(drop, 20);
+    let _ = s.w32(drop + 4, cx);
+    let _ = s.w32(drop + 8, cy);
+    let _ = s.w32(drop + 12, 0);
+    let _ = s.w32(drop + 16, 1);
+    let _ = s.give(drop + 20, all.at, all.size);
+    let _ = window::PostMessageW(s, h, 0x233, drop, 0);
+}
+/// The paths of an HDROP: where each starts and its units, wide.
+fn drop_paths<S: Sys>(s: &S, drop: u64) -> Result<(u64, u64), Fault> {
+    let first = s.r32(drop)?;
+    let wide = s.r32(drop + 16)? != 0;
+    let mut list = Buffer::new(s);
+    let mut n = 0u64;
+    let mut p = drop + first;
+    loop {
+        let w = if wide { s.wide(p)? } else { crate::k_base::narrow_in(s, p)? };
+        if w.count == 0 { break; }
+        list.u64(w.at); list.u64(w.count);
+        n += 1;
+        p += if wide { 2 * (w.count + 1) } else { s.length(p, 1)? + 1 };
+    }
+    Ok((list.at, n))
+}
+fn drag_query<S: Sys>(s: &S, drop: u64, i: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    if drop == 0 { return Ok(0); }
+    let (list, n) = drop_paths(s, drop)?;
+    let i = i & 0xFFFFFFFF;
+    if i == 0xFFFFFFFF { return Ok(n); }
+    if i >= n { return Ok(0); }
+    let w = Wide { at: peek(list + 16 * i), count: peek(list + 16 * i + 8) };
+    let units = if narrow { text::narrow(s, text::ANSI, w, 63).1 } else { w.count };
+    if to == 0 { return Ok(units); }
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return Ok(0); }
+    write_text(s, to, room, w, narrow)?;
+    Ok(if units + 1 > room { room - 1 } else { units })
+}
+pub fn DragQueryFileW<S: Sys>(s: &S, drop: u64, i: u64, to: u64, room: u64) -> Answer { drag_query(s, drop, i, to, room, false) }
+pub fn DragQueryFileA<S: Sys>(s: &S, drop: u64, i: u64, to: u64, room: u64) -> Answer { drag_query(s, drop, i, to, room, true) }
+pub fn DragQueryPoint<S: Sys>(s: &S, drop: u64, to: u64) -> Answer {
+    if drop == 0 || to == 0 { return Ok(0); }
+    s.w32(to, s.r32(drop + 4)?)?;
+    s.w32(to + 4, s.r32(drop + 8)?)?;
+    Ok(if s.r32(drop + 12)? == 0 { 1 } else { 0 })
+}
+pub fn DragFinish<S: Sys>(s: &S, drop: u64) -> Answer { let _ = crate::k_base::LocalFree(s, drop)?; Ok(0) }
+
+// What a file looks like: the shell's own icons for a document, a folder, an open folder and a program, in a
+// system image list of each size.
+
+const ICON_DOCUMENT: u64 = 0;
+const ICON_FOLDER: u64 = 1;
+const ICON_OPEN_FOLDER: u64 = 2;
+const ICON_PROGRAM: u64 = 3;
+/// The process's two system image lists, small then large, kept in the grants' slot's neighbour.
+fn image_lists<S: Sys>(s: &S) -> (u64, u64) {
+    let t = s.p(SHELL_IMAGES);
+    if t != 0 { return (peek(t), peek(t + 8)); }
+    let t = keep(16);
+    s.set_p(SHELL_IMAGES, t);
+    let mut k = 0u64;
+    while k < 2 {
+        let size = if k == 0 { 16 } else { 32 };
+        // ILC_COLOR32 | ILC_MASK.
+        let list = crate::imagelist::ImageList_Create(s, size, size, 0x21, 4, 4).unwrap_or(0);
+        let mut i = 0u64;
+        while i < 4 {
+            let icon = shell_icon(s, i, size as i64);
+            let _ = crate::imagelist::ImageList_ReplaceIcon(s, list, 0xFFFFFFFFFFFFFFFF, icon);
+            let _ = crate::icons::DestroyIcon(s, icon);
+            i += 1;
+        }
+        poke(t + 8 * k, list);
+        k += 1;
+    }
+    (peek(t), peek(t + 8))
+}
+fn px(p: u64, size: i64, x: i64, y: i64, c: u64) { if x >= 0 && y >= 0 && x < size && y < size { poke32(p + 4 * (size * y + x) as u64, c); } }
+fn rect_fill(p: u64, size: i64, x0: i64, y0: i64, x1: i64, y1: i64, c: u64) {
+    let mut y = y0;
+    while y < y1 { let mut x = x0; while x < x1 { px(p, size, x, y, c); x += 1; } y += 1; }
+}
+/// One of the shell's icons, drawn at a size: a page with a corner turned down, a folder, or a window.
+fn shell_icon<S: Sys>(s: &S, kind: u64, size: i64) -> u64 {
+    let p = scratch(s, 4 * (size * size) as u64);
+    fill(p, 0, 4 * (size * size) as u64);
+    let u = size / 16;
+    if kind == ICON_DOCUMENT {
+        let (x0, y0, x1, y1) = (3 * u, u, 13 * u, 15 * u);
+        rect_fill(p, size, x0, y0, x1, y1, 0xFF8A8A8A);
+        rect_fill(p, size, x0 + 1, y0 + 1, x1 - 1, y1 - 1, 0xFFFFFFFF);
+        // The corner.
+        let c = 3 * u;
+        let mut i = 0i64;
+        while i < c { rect_fill(p, size, x1 - c + i, y0, x1, y0 + i + 1, 0); i += 1; }
+        let mut i = 0i64;
+        while i < c { px(p, size, x1 - c + i, y0 + i, 0xFF8A8A8A); px(p, size, x1 - c, y0 + i, 0xFF8A8A8A); px(p, size, x1 - c + i, y0 + c, 0xFF8A8A8A); i += 1; }
+        let mut line = 0i64;
+        while line < 4 { rect_fill(p, size, x0 + 2 * u, y0 + (5 + 2 * line) * u, x1 - 2 * u, y0 + (5 + 2 * line) * u + if u > 1 { u / 2 } else { 1 }, 0xFFB8B8B8); line += 1; }
+    } else if kind == ICON_FOLDER || kind == ICON_OPEN_FOLDER {
+        let back = 0xFFE0A830u64;
+        let front = if kind == ICON_OPEN_FOLDER { 0xFFF8D468u64 } else { 0xFFF4C443 };
+        rect_fill(p, size, u, 3 * u, 7 * u, 5 * u, back);
+        rect_fill(p, size, u, 4 * u, 15 * u, 13 * u, back);
+        if kind == ICON_OPEN_FOLDER { rect_fill(p, size, 2 * u, 7 * u, 16 * u, 13 * u, front); }
+        else { rect_fill(p, size, u, 6 * u, 15 * u, 13 * u, front); }
+    } else {
+        rect_fill(p, size, u, 2 * u, 15 * u, 14 * u, 0xFF6E6E6E);
+        rect_fill(p, size, u + 1, 2 * u + 1, 15 * u - 1, 14 * u - 1, 0xFFFFFFFF);
+        rect_fill(p, size, u + 1, 2 * u + 1, 15 * u - 1, 5 * u, 0xFFD77A0A);
+    }
+    crate::icons::icon_from_pixels(s, p, size, size)
+}
+/// Partial: the icons are the shell's own four, not those in a program's resources or the Mac's for a type,
+/// and there are no overlays or links.
+///
+/// SHFILEINFO, W: hIcon 0, iIcon 8, dwAttributes 12, szDisplayName 16 (260 units), szTypeName 536 (80); 696
+/// bytes. A: the names at 16 and 276; 360 bytes.
+fn file_info<S: Sys>(s: &S, path_at: u64, given: u64, info: u64, size: u64, flags: u64, narrow: bool) -> Answer {
+    let flags = flags & 0xFFFFFFFF;
+    let path = if flags & 0x8 != 0 { match path_of_list(s, path_at)? { Some(p) => p, None => return Ok(0) } } else { read_text(s, path_at, narrow)? };
+    let attributes = if flags & 0x10 != 0 { given & 0xFFFFFFFF } else {
+        let g = guest_text(s, crate::path::full(s, path));
+        let a = crate::k_files::GetFileAttributesW(s, g)? & 0xFFFFFFFF;
+        guest_free(s, g);
+        if a == 0xFFFFFFFF { return Ok(0); }
+        a
+    };
+    let folder = attributes & 0x10 != 0;
+    let ext = extension(path);
+    let program = !folder && (lower_is(ext, b"exe") || lower_is(ext, b"com") || lower_is(ext, b"scr"));
+    // SHGFI_EXETYPE: "PE" and Windows 6.0 for a program with windows.
+    if flags & 0x2000 != 0 { return Ok(if program { 0x06004550 } else { 0 }); }
+    let index = if folder { if flags & 2 != 0 { ICON_OPEN_FOLDER } else { ICON_FOLDER } } else if program { ICON_PROGRAM } else { ICON_DOCUMENT };
+    let small = flags & 1 != 0;
+    let mut result = 1u64;
+    if info != 0 && size != 0 {
+        if flags & 0x4000 != 0 {
+            let (a, b) = image_lists(s);
+            s.w32(info + 8, index)?;
+            result = if small { a } else { b };
+        }
+        if flags & 0x100 != 0 {
+            s.w64(info, shell_icon(s, index, if small { 16 } else { 32 }))?;
+            s.w32(info + 8, index)?;
+        }
+        if flags & 0x200 != 0 {
+            let name = path.from(path.after_last(92));
+            write_text(s, info + 16, 260, if name.count == 0 { path } else { name }, narrow)?;
+        }
+        if flags & 0x400 != 0 {
+            let mut b = Buffer::new(s);
+            if folder { b.ascii(b"File folder"); }
+            else if program { b.ascii(b"Application"); }
+            else if ext.count == 0 { b.ascii(b"File"); }
+            else { let mut i = 0u64; while i < ext.count { b.unit(text::upper(ext.get(i))); i += 1; } b.ascii(b" File"); }
+            write_text(s, info + if narrow { 276 } else { 536 }, 80, b.done(), narrow)?;
+        }
+        if flags & 0x800 != 0 {
+            // SFGAO_FILESYSTEM, and for a folder SFGAO_FOLDER and SFGAO_FILESYSANCESTOR; copy, move, rename, delete.
+            let a = 0x40000000 | 0x1 | 0x2 | 0x10 | 0x20 | if folder { 0x20000000 | 0x10000000 } else { 0 };
+            s.w32(info + 12, a)?;
+        }
+    } else if flags & 0x4000 != 0 {
+        let (a, b) = image_lists(s);
+        result = if small { a } else { b };
+    }
+    Ok(result)
+}
+pub fn SHGetFileInfoW<S: Sys>(s: &S, path: u64, attributes: u64, info: u64, size: u64, flags: u64) -> Answer { file_info(s, path, attributes, info, size, flags, false) }
+pub fn SHGetFileInfoA<S: Sys>(s: &S, path: u64, attributes: u64, info: u64, size: u64, flags: u64) -> Answer { file_info(s, path, attributes, info, size, flags, true) }
+/// Shell_GetImageLists: the system image lists.
+pub fn Shell_GetImageLists<S: Sys>(s: &S, large: u64, small: u64) -> Answer {
+    let (a, b) = image_lists(s);
+    if large != 0 { s.w64(large, b)?; }
+    if small != 0 { s.w64(small, a)?; }
+    Ok(1)
+}
+
+// Copying, moving, renaming and deleting, as the shell does. Partial: there is no progress window and no question
+// when a name is taken, which it replaces; hNameMappings stays empty.
+// SHFILEOPSTRUCT, hwnd 0, wFunc 8, pFrom 16, pTo 24,
+// fFlags 32, fAnyOperationsAborted 36, hNameMappings 40, lpszProgressTitle 48.
+
+const FO_MOVE: u64 = 1;
+const FO_COPY: u64 = 2;
+const FO_DELETE: u64 = 3;
+const FO_RENAME: u64 = 4;
+const FOF_MULTIDESTFILES: u64 = 0x1;
+const FOF_ALLOWUNDO: u64 = 0x40;
+const FOF_FILESONLY: u64 = 0x80;
+
+fn attributes_of<S: Sys>(s: &S, w: Wide) -> Result<u64, Fault> {
+    let g = guest_text(s, w);
+    let a = crate::k_files::GetFileAttributesW(s, g)? & 0xFFFFFFFF;
+    guest_free(s, g);
+    Ok(a)
+}
+pub fn join<S: Place>(s: &S, folder: Wide, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(folder);
+    if folder.count == 0 || folder.get(folder.count - 1) != 92 { b.unit(92); }
+    b.wide(name);
+    b.done()
+}
+/// The names in a folder, without . and .., as a list of kept texts and the attributes of each.
+pub fn names<S: Sys>(s: &S, folder: Wide, pattern: Wide) -> Result<(u64, u64), Fault> {
+    let find = guest_alloc(s, 600);
+    let g = guest_text(s, join(s, folder, pattern));
+    let h = crate::k_files::FindFirstFileW(s, g, find)?;
+    guest_free(s, g);
+    let mut list = Buffer::new(s);
+    let mut n = 0u64;
+    if h != 0xFFFFFFFFFFFFFFFF {
+        loop {
+            let name = s.wide(find + 44)?;
+            if !(name.is(b".") || name.is(b"..")) {
+                let k = keep_wide(name);
+                list.u64(k.at); list.u64(k.count); list.u64(s.r32(find)?);
+                n += 1;
+            }
+            if crate::k_files::FindNextFileW(s, h, find)? == 0 { break; }
+        }
+        let _ = crate::k_files::FindClose(s, h)?;
+    }
+    guest_free(s, find);
+    Ok((list.at, n))
+}
+fn remove_all<S: Sys>(s: &S, path: Wide) -> Result<bool, Fault> {
+    let a = attributes_of(s, path)?;
+    if a == 0xFFFFFFFF { return Ok(false); }
+    let g = guest_text(s, path);
+    if a & 0x10 != 0 {
+        let (list, n) = names(s, path, ascii(s, b"*"))?;
+        let mut i = 0u64;
+        while i < n {
+            let name = Wide { at: peek(list + 24 * i), count: peek(list + 24 * i + 8) };
+            let _ = remove_all(s, join(s, path, name))?;
+            give_back(name.at);
+            i += 1;
+        }
+        let ok = crate::k_files::RemoveDirectoryW(s, g)? != 0;
+        guest_free(s, g);
+        return Ok(ok);
+    }
+    // Read-only files go too, as the shell deletes them.
+    let _ = crate::k_files::SetFileAttributesW(s, g, 0x80)?;
+    let ok = crate::k_files::DeleteFileW(s, g)? != 0;
+    guest_free(s, g);
+    Ok(ok)
+}
+fn copy_all<S: Sys>(s: &S, from: Wide, to: Wide) -> Result<bool, Fault> {
+    let a = attributes_of(s, from)?;
+    if a == 0xFFFFFFFF { return Ok(false); }
+    let (gf, gt) = (guest_text(s, from), guest_text(s, to));
+    if a & 0x10 != 0 {
+        let _ = crate::k_files::CreateDirectoryW(s, gt, 0)?;
+        guest_free(s, gf); guest_free(s, gt);
+        let (list, n) = names(s, from, ascii(s, b"*"))?;
+        let mut all = true;
+        let mut i = 0u64;
+        while i < n {
+            let name = Wide { at: peek(list + 24 * i), count: peek(list + 24 * i + 8) };
+            if !copy_all(s, join(s, from, name), join(s, to, name))? { all = false; }
+            give_back(name.at);
+            i += 1;
+        }
+        return Ok(all);
+    }
+    let ok = crate::k_files::CopyFileW(s, gf, gt, 0)? != 0;
+    guest_free(s, gf); guest_free(s, gt);
+    Ok(ok)
+}
+fn list_of_texts<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<(u64, u64), Fault> {
+    let mut list = Buffer::new(s);
+    let mut n = 0u64;
+    if at == 0 { return Ok((list.at, 0)); }
+    let mut p = at;
+    loop {
+        let w = read_text(s, p, narrow)?;
+        if w.count == 0 { break; }
+        let k = keep_wide(w);
+        list.u64(k.at); list.u64(k.count);
+        n += 1;
+        p += if narrow { s.length(p, 1)? + 1 } else { 2 * (w.count + 1) };
+    }
+    Ok((list.at, n))
+}
+fn file_operation<S: Sys>(s: &S, op: u64, narrow: bool) -> Answer {
+    if op == 0 { return Ok(E_INVALIDARG); }
+    let what = s.r32(op + 8)?;
+    let flags = s.r16(op + 32)?;
+    s.w32(op + 36, 0)?;
+    let (sources, n) = list_of_texts(s, s.r64(op + 16)?, narrow)?;
+    let (targets, m) = list_of_texts(s, s.r64(op + 24)?, narrow)?;
+    if n == 0 { return Ok(0x7C); }
+    let mut failed = 0u64;
+    let mut i = 0u64;
+    while i < n {
+        let source = crate::path::full(s, Wide { at: peek(sources + 16 * i), count: peek(sources + 16 * i + 8) });
+        // A pattern in the last name: each that fits it.
+        let last = source.from(source.after_last(92));
+        let folder = source.first(if source.after_last(92) > 0 { source.after_last(92) - 1 } else { 0 });
+        let pattern = last.find(42) < last.count || last.find(63) < last.count;
+        let mut items = 0u64;
+        let mut k = 1u64;
+        if pattern {
+            let (found, count) = names(s, folder, last)?;
+            items = found;
+            k = count;
+        } else {
+            let kk = keep_wide(last);
+            let attrs = attributes_of(s, source)?;
+            items = scratch(s, 24);
+            poke(items, kk.at); poke(items + 8, kk.count); poke(items + 16, attrs);
+        }
+        let mut j = 0u64;
+        while j < k {
+            let name = Wide { at: peek(items + 24 * j), count: peek(items + 24 * j + 8) };
+            let attrs = peek(items + 24 * j + 16) & 0xFFFFFFFF;
+            let item = join(s, folder, name);
+            if attrs == 0xFFFFFFFF { failed = 2; j += 1; continue; }
+            if flags & FOF_FILESONLY != 0 && attrs & 0x10 != 0 && k > 1 { j += 1; continue; }
+            let ok = if what == FO_DELETE {
+                let trashed = if flags & FOF_ALLOWUNDO != 0 { trash(s, item) } else { false };
+                if trashed { true } else { remove_all(s, item)? }
+            } else {
+                let target_raw = if m == 0 { Wide { at: 0, count: 0 } } else if flags & FOF_MULTIDESTFILES != 0 && i < m {
+                    Wide { at: peek(targets + 16 * i), count: peek(targets + 16 * i + 8) }
+                } else { Wide { at: peek(targets), count: peek(targets + 8) } };
+                if target_raw.count == 0 { failed = 0x7C; j += 1; continue; }
+                let target_full = crate::path::full(s, target_raw);
+                // Into a folder that is there, or as the name given.
+                let into = what != FO_RENAME && (k > 1 || (attributes_of(s, target_full)? != 0xFFFFFFFF && attributes_of(s, target_full)? & 0x10 != 0 && flags & FOF_MULTIDESTFILES == 0));
+                let target = if into { join(s, target_full, name) } else { target_full };
+                if into { let gt = guest_text(s, target_full); let _ = crate::k_files::CreateDirectoryW(s, gt, 0)?; guest_free(s, gt); }
+                if what == FO_COPY { copy_all(s, item, target)? } else {
+                    let gf = guest_text(s, item);
+                    let gt = guest_text(s, target);
+                    // MOVEFILE_COPY_ALLOWED, and REPLACE_EXISTING for a move.
+                    let ok = crate::k_files::MoveFileExW(s, gf, gt, if what == FO_MOVE { 3 } else { 0 })? != 0;
+                    guest_free(s, gf); guest_free(s, gt);
+                    ok
+                }
+            };
+            if !ok && failed == 0 { failed = crate::k_base::GetLastError(s)?; if failed == 0 { failed = 5; } }
+            give_back(name.at);
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(failed)
+}
+/// Into the Mac's Trash, as the Recycle Bin.
+fn trash<S: Sys>(s: &S, item: Wide) -> bool {
+    match crate::grants::mac_of(s, item) { Some(mac) => s.ui(window::UI_TRASH, mac, 0, 0, 0, 0, 0) != 0, None => false }
+}
+pub fn SHFileOperationW<S: Sys>(s: &S, op: u64) -> Answer { file_operation(s, op, false) }
+pub fn SHFileOperationA<S: Sys>(s: &S, op: u64) -> Answer { file_operation(s, op, true) }
+
+// The rest that programs call for their windows.
+
+/// The notification area: Mast has none of its own yet, and says that the icon is there.
+pub fn Shell_NotifyIconW<S: Sys>(_s: &S, _what: u64, _data: u64) -> Answer { Ok(1) }
+pub fn Shell_NotifyIconA<S: Sys>(_s: &S, _what: u64, _data: u64) -> Answer { Ok(1) }
+pub fn SHAddToRecentDocs<S: Sys>(_s: &S, _kind: u64, _what: u64) -> Answer { Ok(0) }
+pub fn SHChangeNotify<S: Sys>(_s: &S, _event: u64, _flags: u64, _a: u64, _b: u64) -> Answer { Ok(0) }
+/// Programs run as the Mac's user, who is no administrator of Windows.
+pub fn IsUserAnAdmin<S: Sys>(_s: &S) -> Answer { Ok(0) }
+/// The first icon of a program's file, as a new icon, or 0.
+fn first_icon<S: Sys>(s: &S, path: Wide) -> u64 {
+    let Some(mac) = crate::grants::mac_of(s, crate::path::full(s, path)) else { return 0; };
+    let file = match s.open_granted(mac, O_READ) { Ok(f) => f, Err(_) => return 0 };
+    let (data, size) = crate::image::icon_bytes(s, file);
+    s.close(file);
+    match crate::icons::pixels_from_image(s, data, size) { Some((px, w, h)) => crate::icons::icon_from_pixels(s, px, w, h), None => 0 }
+}
+/// Partial: the icons in a file, of which only the first is read; -1 asks how many there are, 1 or 0.
+fn extract<S: Sys>(s: &S, path: Wide, index: u64) -> u64 {
+    let icon = first_icon(s, path);
+    if index & 0xFFFFFFFF == 0xFFFFFFFF { if icon != 0 { let _ = crate::icons::DestroyIcon(s, icon); return 1; } return 0; }
+    if index & 0xFFFFFFFF != 0 { if icon != 0 { let _ = crate::icons::DestroyIcon(s, icon); } return 0; }
+    icon
+}
+pub fn ExtractIconW<S: Sys>(s: &S, _instance: u64, file: u64, index: u64) -> Answer { if file == 0 { return Ok(0); } let w = s.wide(file)?; Ok(extract(s, w, index)) }
+pub fn ExtractIconA<S: Sys>(s: &S, _instance: u64, file: u64, index: u64) -> Answer { if file == 0 { return Ok(0); } let w = crate::k_base::narrow_in(s, file)?; Ok(extract(s, w, index)) }
+fn extract_ex<S: Sys>(s: &S, path: Wide, index: u64, large: u64, small: u64) -> Answer {
+    if index & 0xFFFFFFFF == 0xFFFFFFFF && large == 0 && small == 0 { return Ok(extract(s, path, index)); }
+    let mut n = 0u64;
+    if large != 0 { let i = extract(s, path, index); s.w64(large, i)?; if i != 0 { n = 1; } }
+    if small != 0 { let i = extract(s, path, index); s.w64(small, i)?; if i != 0 { n = 1; } }
+    Ok(n)
+}
+pub fn ExtractIconExW<S: Sys>(s: &S, file: u64, index: u64, large: u64, small: u64, _n: u64) -> Answer { if file == 0 { return Ok(0); } let w = s.wide(file)?; extract_ex(s, w, index, large, small) }
+pub fn ExtractIconExA<S: Sys>(s: &S, file: u64, index: u64, large: u64, small: u64, _n: u64) -> Answer { if file == 0 { return Ok(0); } let w = crate::k_base::narrow_in(s, file)?; extract_ex(s, w, index, large, small) }
+/// Partial: the Recycle Bin is the Mac's Trash, which Mast doesn't count or empty.
+pub fn SHQueryRecycleBinW<S: Sys>(s: &S, _root: u64, info: u64) -> Answer {
+    if info == 0 { return Ok(E_INVALIDARG); }
+    s.w64(info + 8, 0)?;
+    s.w64(info + 16, 0)?;
+    Ok(S_OK)
+}
+pub fn SHEmptyRecycleBinW<S: Sys>(_s: &S, _owner: u64, _root: u64, _flags: u64) -> Answer { Ok(S_OK) }
+pub fn unused_codes() -> u64 { E_FAIL }

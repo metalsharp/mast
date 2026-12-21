@@ -585,7 +585,8 @@ static void draw_text(Target *tg, Text *tx) {
             CGGlyph g[2];
             if (s[i] >= 32 && s[i] != 0x7F) {
                 CTFontRef f = glyph_of(ft, s + i, n, g);
-                CGPoint p = CGPointMake(x, baseline);
+                // Glyphs' positions are in text space, which the text matrix flips back upright: y goes up there.
+                CGPoint p = CGPointMake(x, -baseline);
                 if (g[0]) CTFontDrawGlyphs(f, g, &p, 1, c);
                 CFRelease(f);
             }

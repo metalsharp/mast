@@ -1,0 +1,250 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// Mast.app and mast-stub: what Finder opens Windows programs with. Neither holds runtime code: each loads
+// mast.framework and starts programs with mast_launch, and quits when the last of them has ended.
+//
+// - Mast.app (built without MAST_APP_STUB) opens .exe files that it is given, each in its own container, and asks for
+//   one if it is opened on its own. Its framework is in its Contents/Frameworks, or beside it in a build.
+// - mast-stub is the program of each app in ~/Applications/Mast, see host/bundles.m: its Info.plist names the
+//   program (MastProgram), its arguments, its container and the framework. Documents dropped on the app become
+//   grants of the container, and the program gets them as the paths it sees. The stub stays in the background,
+//   so that the Dock shows the program itself; macOS's privacy prompts name the app, which started it.
+//
+// Both ask once, for an app of ~/Applications/Mast that is now in the Trash, whether to delete its container too.
+//
+// MAST_APP_LOG, for tests, names a file that gets a line for each program started, each that ended and each
+// failure, and turns the alerts off; MAST_TRASH_ANSWER answers the question about the Trash.
+
+#import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <dlfcn.h>
+#include <sys/sysctl.h>
+#include <mast.h>
+
+static struct {
+    mast_status (*launch)(const char *, const char *const[], const mast_options *, mast_process **);
+    mast_status (*wait_async)(mast_process *, dispatch_queue_t, void (^)(int));
+    void (*release)(mast_process *);
+    const char *(*strerror)(mast_status);
+    mast_status (*container_open)(const char *, mast_container **);
+    mast_status (*container_delete)(mast_container *);
+    void (*container_free)(mast_container *);
+    mast_status (*container_grant)(mast_container *, const char *, mast_access, char *, size_t);
+    const char *(*container_path)(mast_container *);
+} mast;
+
+static void note(const char *what, const char *path, int code) {
+    const char *log = getenv("MAST_APP_LOG");
+    if (!log || !*log) return;
+    FILE *f = fopen(log, "a");
+    if (!f) return;
+    fprintf(f, "%s %d %s\n", what, code, path);
+    fclose(f);
+}
+static BOOL quiet(void) { return getenv("MAST_APP_LOG") != NULL; }
+
+// Loads the framework from where it is: the stub's Info.plist says; Mast.app has it inside or beside it.
+static BOOL load_framework(void) {
+    NSBundle *me = [NSBundle mainBundle];
+    NSMutableArray *places = [NSMutableArray array];
+    NSString *named = [me objectForInfoDictionaryKey:@"MastFramework"];
+    if (named) [places addObject:[named stringByAppendingPathComponent:@"mast"]];
+    [places addObject:[[me privateFrameworksPath] stringByAppendingPathComponent:@"mast.framework/mast"]];
+    [places addObject:[[[me bundlePath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"mast.framework/mast"]];
+    [places addObject:@"/Library/Frameworks/mast.framework/mast"];
+    void *h = NULL;
+    for (NSString *p in places) if ((h = dlopen([p fileSystemRepresentation], RTLD_NOW | RTLD_LOCAL))) break;
+    if (!h) return NO;
+    mast.launch = dlsym(h, "mast_launch");
+    mast.wait_async = dlsym(h, "mast_wait_async");
+    mast.release = dlsym(h, "mast_release");
+    mast.strerror = dlsym(h, "mast_strerror");
+    mast.container_open = dlsym(h, "mast_container_open");
+    mast.container_delete = dlsym(h, "mast_container_delete");
+    mast.container_free = dlsym(h, "mast_container_free");
+    mast.container_grant = dlsym(h, "mast_container_grant");
+    mast.container_path = dlsym(h, "mast_container_path");
+    return mast.launch && mast.wait_async && mast.release && mast.strerror && mast.container_open && mast.container_delete
+        && mast.container_free && mast.container_grant && mast.container_path;
+}
+
+@interface MastAppDelegate : NSObject <NSApplicationDelegate> {
+    NSUInteger running;
+    BOOL opened_something;
+}
+@end
+
+@implementation MastAppDelegate
+
+- (void)complain:(NSString *)title about:(NSString *)path because:(NSString *)why {
+    note("failed", [path fileSystemRepresentation], 0);
+    if (quiet()) return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setMessageText:title];
+    [alert setInformativeText:[NSString stringWithFormat:@"%@\n\n%@", [path lastPathComponent], why]];
+    [NSApp activateIgnoringOtherApps:YES];
+    [alert runModal];
+    [alert release];
+}
+
+- (void)quitIfIdle { if (running == 0) [NSApp terminate:nil]; }
+
+// Starts a program with arguments, in a container if one is given.
+- (void)start:(NSString *)path arguments:(NSArray *)arguments container:(mast_container *)container {
+    opened_something = YES;
+    if ([[[path pathExtension] lowercaseString] isEqualToString:@"msi"]) {
+        [self complain:@"Windows Installer packages can't be opened yet." about:path
+               because:@"Mast runs Windows programs and their own installers; .msi packages need Windows Installer, which a later version brings."];
+        [self quitIfIdle];
+        return;
+    }
+    const char **argv = calloc(arguments.count + 1, sizeof *argv);
+    for (NSUInteger i = 0; i < arguments.count; i++) argv[i] = [arguments[i] UTF8String];
+    mast_options o = {sizeof o, .container = container};
+    mast_process *process = NULL;
+    mast_status status = mast.launch([path fileSystemRepresentation], argv, &o, &process);
+    free(argv);
+    if (status != MAST_OK) {
+        [self complain:@"The program can't be opened." about:path because:[NSString stringWithUTF8String:mast.strerror(status)]];
+        [self quitIfIdle];
+        return;
+    }
+    running++;
+    note("started", [path fileSystemRepresentation], 0);
+    for (NSString *a in arguments) note("argument", [a UTF8String], 0);
+    NSString *kept = [path copy];
+    mast.wait_async(process, dispatch_get_main_queue(), ^(int code) {
+        note("ended", [kept fileSystemRepresentation], code);
+        [kept release];
+        mast.release(process);
+        self->running--;
+        [self quitIfIdle];
+    });
+}
+
+#ifdef MAST_APP_STUB
+// The app's program, with the documents given to it as grants of its container.
+- (void)startWithDocuments:(NSArray<NSURL *> *)documents {
+    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+    NSString *program = info[@"MastProgram"];
+    mast_container *container = NULL;
+    if (!program || mast.container_open([info[@"MastContainer"] UTF8String], &container) != MAST_OK) {
+        opened_something = YES;
+        [self complain:@"The program's files are gone." about:program ?: @"" because:@"Its container was deleted. Install the program again to use it."];
+        [self quitIfIdle];
+        return;
+    }
+    NSMutableArray *arguments = [NSMutableArray arrayWithArray:info[@"MastArguments"] ?: @[]];
+    for (NSURL *u in documents) {
+        if (![u isFileURL]) { [arguments addObject:[u absoluteString]]; continue; }
+        char seen[4096];
+        if (mast.container_grant(container, [[u path] fileSystemRepresentation], MAST_ACCESS_READ_WRITE, seen, sizeof seen) == MAST_OK)
+            [arguments addObject:[NSString stringWithUTF8String:seen]];
+    }
+    [self start:program arguments:arguments container:container];
+    mast.container_free(container);
+}
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls { [self startWithDocuments:urls]; }
+- (void)chooseOrStart { if (!opened_something) [self startWithDocuments:@[]]; }
+
+// Clicking the app while its program runs brings the program's windows forward.
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    pid_t me = getpid();
+    for (NSRunningApplication *r in [[NSWorkspace sharedWorkspace] runningApplications]) {
+        struct kinfo_proc k; size_t size = sizeof k;
+        int name[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, r.processIdentifier};
+        if (sysctl(name, 4, &k, &size, NULL, 0) == 0 && size && k.kp_eproc.e_ppid == me)
+            [r activateWithOptions:NSApplicationActivateAllWindows];
+    }
+    return NO;
+}
+#else
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+    for (NSURL *u in urls) if ([u isFileURL]) [self start:[u path] arguments:@[] container:NULL];
+}
+- (void)choose {
+    [NSApp activateIgnoringOtherApps:YES];
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    [panel setMessage:@"Choose a Windows program to open."];
+    [panel setAllowedContentTypes:@[[UTType typeWithIdentifier:@"com.microsoft.windows-executable"]]];
+    if ([panel runModal] == NSModalResponseOK) { for (NSURL *u in [panel URLs]) [self start:[u path] arguments:@[] container:NULL]; }
+    else [self quitIfIdle];
+}
+- (void)chooseOrStart { if (!opened_something) [self choose]; }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible { [self choose]; return NO; }
+#endif
+
+// Apps of ~/Applications/Mast in the Trash: asked once each whether their container goes too, unless another of
+// the container's apps is still in place.
+- (void)askAboutTrash {
+    NSFileManager *files = [NSFileManager defaultManager];
+    const char *trash_given = getenv("MAST_TRASH");
+    NSString *trash = trash_given ? [NSString stringWithUTF8String:trash_given] : [NSHomeDirectory() stringByAppendingPathComponent:@".Trash"];
+    for (NSString *name in [files contentsOfDirectoryAtPath:trash error:nil]) {
+        if (![name hasSuffix:@".app"]) continue;
+        NSString *app = [trash stringByAppendingPathComponent:name];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Contents/Info.plist"]];
+        NSString *id = info[@"MastContainer"];
+        if (!id || !info[@"MastProgram"]) continue;
+        mast_container *c = NULL;
+        if (mast.container_open([id UTF8String], &c) != MAST_OK) continue;
+        NSString *manifest = [[NSString stringWithUTF8String:mast.container_path(c)] stringByAppendingPathComponent:@".mast.bundles"];
+        NSString *list = [NSString stringWithContentsOfFile:manifest encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        NSString *mark = [NSString stringWithFormat:@"asked\t%@", info[@"CFBundleIdentifier"]];
+        if ([list containsString:mark]) { mast.container_free(c); continue; }
+        BOOL others = NO;
+        for (NSString *line in [list componentsSeparatedByString:@"\n"])
+            if ([line hasPrefix:@"app\t"] && [files fileExistsAtPath:[line substringFromIndex:4]]) others = YES;
+        [[NSString stringWithFormat:@"%@%@\n", list, mark] writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (others) { note("kept", [id UTF8String], 1); mast.container_free(c); continue; }
+        NSInteger answer = NSAlertSecondButtonReturn;
+        const char *given = getenv("MAST_TRASH_ANSWER");
+        if (given) answer = !strcmp(given, "delete") ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn;
+        else {
+            NSAlert *alert = [[NSAlert alloc] init];
+            [alert setMessageText:[NSString stringWithFormat:@"Delete the files of “%@” too?", info[@"CFBundleName"]]];
+            [alert setInformativeText:@"Its app is in the Trash. Its Windows files and settings, and documents saved inside them, are still on this Mac. Deleting them can't be undone."];
+            [alert addButtonWithTitle:@"Delete"];
+            [alert addButtonWithTitle:@"Keep"];
+            [NSApp activateIgnoringOtherApps:YES];
+            answer = [alert runModal];
+            [alert release];
+        }
+        if (answer == NSAlertFirstButtonReturn) note(mast.container_delete(c) == MAST_OK ? "deleted" : "kept", [id UTF8String], 0);
+        else note("kept", [id UTF8String], 0);
+        mast.container_free(c);
+    }
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+    if (!load_framework()) {
+        [self complain:@"Mast isn't installed." about:[[NSBundle mainBundle] bundlePath] because:@"mast.framework can't be found."];
+        [NSApp terminate:nil];
+        return;
+    }
+    [self askAboutTrash];
+    // Documents given at the launch arrive before this goes on; with none, the program starts, or Mast asks for one.
+    const char *given = getenv("MAST_APP_OPEN");
+#ifdef MAST_APP_STUB
+    if (given && *given) { [self startWithDocuments:@[[NSURL fileURLWithPath:[NSString stringWithUTF8String:given]]]]; return; }
+#else
+    if (given && *given) { [self start:[NSString stringWithUTF8String:given] arguments:@[] container:NULL]; return; }
+#endif
+    dispatch_async(dispatch_get_main_queue(), ^{ [self chooseOrStart]; });
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return NO; }
+
+@end
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        MastAppDelegate *delegate = [[MastAppDelegate alloc] init];
+        [app setDelegate:delegate];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [app run];
+    }
+    return 0;
+}

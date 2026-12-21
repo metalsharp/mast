@@ -303,6 +303,31 @@ static void test_gdi(void) {
     TEXTMETRICW tm;
     CHECK(GetTextMetricsW(dc, &tm) && tm.tmHeight > 8 && tm.tmAveCharWidth > 3, "GetTextMetrics");
     SelectObject(dc, of);
+    // Characters drawn upright in their cell: ink between the cell's top and the baseline, none outside the cell.
+    for (int bottom_up = 0; bottom_up < 2; bottom_up++) {
+        BITMAPINFO di = { 0 };
+        di.bmiHeader.biSize = sizeof di.bmiHeader;
+        di.bmiHeader.biWidth = 80; di.bmiHeader.biHeight = bottom_up ? 40 : -40; di.bmiHeader.biPlanes = 1; di.bmiHeader.biBitCount = 32;
+        void *bits = NULL;
+        HBITMAP section = CreateDIBSection(dc, &di, DIB_RGB_COLORS, &bits, NULL, 0);
+        HDC tdc = CreateCompatibleDC(screen);
+        HGDIOBJ was = SelectObject(tdc, bottom_up ? (HGDIOBJ)section : (HGDIOBJ)CreateCompatibleBitmap(screen, 80, 40));
+        RECT cell = { 0, 0, 80, 40 };
+        FillRect(tdc, &cell, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        SelectObject(tdc, GetStockObject(DEFAULT_GUI_FONT));
+        GetTextMetricsW(tdc, &tm);
+        TextOutW(tdc, 4, 10, L"HMH", 3);
+        int above = 0, below = 0, outside = 0;
+        for (int y = 0; y < 40; y++) for (int x = 0; x < 80; x++) {
+            if (GetRValue(GetPixel(tdc, x, y)) >= 128) continue;
+            if (y < 10 || y >= 10 + tm.tmHeight) outside++;
+            else if (y < 10 + tm.tmAscent) above++; else below++;
+        }
+        CHECK(above > 20 && below == 0 && outside == 0, "TextOut's ink, %s: %d above the baseline, %d below, %d outside", bottom_up ? "bottom-up DIB" : "bitmap", above, below, outside);
+        DeleteObject(SelectObject(tdc, was));
+        DeleteDC(tdc);
+        DeleteObject(section);
+    }
     // GetDIBits of the bitmap.
     BITMAPINFO bi = { 0 };
     bi.bmiHeader.biSize = sizeof bi.bmiHeader;

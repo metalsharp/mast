@@ -1,0 +1,484 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Shell links: the object that CoCreateInstance makes for CLSID_ShellLink, with IShellLinkW, IShellLinkA and
+//! IPersistFile, which installers make shortcuts with and programs read them with.
+//!
+//! A link is saved as Microsoft's Shell Link Binary File Format ([MS-SHLLINK]) says: the header, LinkInfo with
+//! the target's local path, in both ANSI and Unicode, then the strings, and no list of item IDs. Loading reads
+//! what that format allows for the target: LinkInfo's local path and suffix, an ID list of Mast's own kind, or the
+//! relative path from the link's folder. The shortcuts that installers make become the Mac's launchers, see
+//! `bundles`.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::*;
+use crate::text;
+use crate::com::{IUNKNOWN, LINK_A, LINK_PERSIST, LINK_W, PART, add_ref, drop_kept, fill_table, guest_free, is_iid,
+    new_object, release_count, set_text_field, text_field};
+
+const S_OK: u64 = 0;
+const S_FALSE: u64 = 1;
+const E_NOINTERFACE: u64 = 0x80004002;
+const E_POINTER: u64 = 0x80004003;
+const E_FAIL: u64 = 0x80004005;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+/// HRESULT_FROM_WIN32 of a file's error.
+fn from_win32(e: u64) -> u64 { if e == 0 { E_FAIL } else { 0x80070000 | (e & 0xFFFF) } }
+
+pub const CLSID_SHELL_LINK: (u64, u64) = (0x0000000000021401, 0x46000000000000C0);
+const ISHELLLINKW: (u64, u64) = (0x00000000000214F9, 0x46000000000000C0);
+const ISHELLLINKA: (u64, u64) = (0x00000000000214EE, 0x46000000000000C0);
+const IPERSISTFILE: (u64, u64) = (0x000000000000010B, 0x46000000000000C0);
+const IPERSIST: (u64, u64) = (0x000000000000010C, 0x46000000000000C0);
+
+const LINK_METHODS_W: [&[u8]; 21] = [
+    b"MastLinkW_QueryInterface", b"MastLinkW_AddRef", b"MastLinkW_Release", b"MastLinkW_GetPath", b"MastLinkW_GetIDList",
+    b"MastLinkW_SetIDList", b"MastLinkW_GetDescription", b"MastLinkW_SetDescription", b"MastLinkW_GetWorkingDirectory",
+    b"MastLinkW_SetWorkingDirectory", b"MastLinkW_GetArguments", b"MastLinkW_SetArguments", b"MastLinkW_GetHotkey",
+    b"MastLinkW_SetHotkey", b"MastLinkW_GetShowCmd", b"MastLinkW_SetShowCmd", b"MastLinkW_GetIconLocation",
+    b"MastLinkW_SetIconLocation", b"MastLinkW_SetRelativePath", b"MastLinkW_Resolve", b"MastLinkW_SetPath",
+];
+const LINK_METHODS_A: [&[u8]; 21] = [
+    b"MastLinkA_QueryInterface", b"MastLinkA_AddRef", b"MastLinkA_Release", b"MastLinkA_GetPath", b"MastLinkA_GetIDList",
+    b"MastLinkA_SetIDList", b"MastLinkA_GetDescription", b"MastLinkA_SetDescription", b"MastLinkA_GetWorkingDirectory",
+    b"MastLinkA_SetWorkingDirectory", b"MastLinkA_GetArguments", b"MastLinkA_SetArguments", b"MastLinkA_GetHotkey",
+    b"MastLinkA_SetHotkey", b"MastLinkA_GetShowCmd", b"MastLinkA_SetShowCmd", b"MastLinkA_GetIconLocation",
+    b"MastLinkA_SetIconLocation", b"MastLinkA_SetRelativePath", b"MastLinkA_Resolve", b"MastLinkA_SetPath",
+];
+const PERSIST_METHODS: [&[u8]; 9] = [
+    b"MastLinkFile_QueryInterface", b"MastLinkFile_AddRef", b"MastLinkFile_Release", b"MastLinkFile_GetClassID",
+    b"MastLinkFile_IsDirty", b"MastLinkFile_Load", b"MastLinkFile_Save", b"MastLinkFile_SaveCompleted",
+    b"MastLinkFile_GetCurFile",
+];
+
+pub fn prepare<S: Sys>(s: &S, m: u64, block: u64) {
+    fill_table(s, m, block + PART * LINK_W, &LINK_METHODS_W);
+    fill_table(s, m, block + PART * LINK_A, &LINK_METHODS_A);
+    fill_table(s, m, block + PART * LINK_PERSIST, &PERSIST_METHODS);
+}
+
+// The object: IShellLinkW's vtable 0, references 8, IPersistFile's vtable 16, IShellLinkA's 24; then kept texts
+// with their units: the target 32, arguments 48, working folder 64, description 80, icon's file 96; the icon's
+// index 112, the show command 120, the hot key 128, the file it was loaded from or saved to 136, dirty 152.
+const PERSIST_AT: u64 = 16;
+const A_AT: u64 = 24;
+const F_PATH: u64 = 32;
+const F_ARGUMENTS: u64 = 48;
+const F_FOLDER: u64 = 64;
+const F_DESCRIPTION: u64 = 80;
+const F_ICON: u64 = 96;
+const F_ICON_INDEX: u64 = 112;
+const F_SHOW: u64 = 120;
+const F_HOTKEY: u64 = 128;
+const F_FILE: u64 = 136;
+const F_DIRTY: u64 = 152;
+const SIZE: u64 = 160;
+
+pub fn create<S: Sys>(s: &S, iid: u64, to: u64) -> Answer {
+    let o = new_object(s, LINK_W, SIZE);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let t = crate::com::tables(s);
+    s.w64(o + PERSIST_AT, t + PART * LINK_PERSIST)?;
+    s.w64(o + A_AT, t + PART * LINK_A)?;
+    s.w64(o + F_SHOW, 1)?;
+    let r = query(s, o, iid, to)?;
+    let _ = release(s, o)?;
+    Ok(r)
+}
+
+fn query<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let at = if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, ISHELLLINKW)? { o }
+        else if is_iid(s, iid, ISHELLLINKA)? { o + A_AT }
+        else if is_iid(s, iid, IPERSISTFILE)? || is_iid(s, iid, IPERSIST)? { o + PERSIST_AT }
+        else { 0 };
+    s.w64(to, at)?;
+    if at == 0 { return Ok(E_NOINTERFACE); }
+    add_ref(s, o)?;
+    Ok(S_OK)
+}
+fn release<S: Sys>(s: &S, o: u64) -> Answer {
+    let n = release_count(s, o)?;
+    if n == 0 {
+        let mut f = F_PATH;
+        while f <= F_ICON { drop_kept(s.r64(o + f)?); f += 16; }
+        drop_kept(s.r64(o + F_FILE)?);
+        guest_free(s, o);
+    }
+    Ok(n)
+}
+
+/// Text that a method was given: wide, or ANSI made wide.
+fn given<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if narrow { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+/// Gives text into the caller's room of `room` units, cut short if it must, with a zero after it.
+fn give_text<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Result<(), Fault> {
+    if to == 0 || room == 0 { return Ok(()); }
+    if narrow {
+        let (at, size, _) = text::narrow(s, text::ANSI, w, 63);
+        let n = if size < room { size } else { room - 1 };
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)
+    } else {
+        let n = if w.count < room { w.count } else { room - 1 };
+        s.give(to, w.at, 2 * n)?;
+        s.w16(to + 2 * n, 0)
+    }
+}
+fn set_field<S: Sys>(s: &S, o: u64, field: u64, at: u64, narrow: bool) -> Answer {
+    let w = given(s, at, narrow)?;
+    set_text_field(s, o, field, w)?;
+    s.w64(o + F_DIRTY, 1)?;
+    Ok(S_OK)
+}
+fn get_field<S: Sys>(s: &S, o: u64, field: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    give_text(s, to, room, text_field(s, o, field)?, narrow)?;
+    Ok(S_OK)
+}
+
+fn get_path<S: Sys>(s: &S, o: u64, to: u64, room: u64, found: u64, narrow: bool) -> Answer {
+    let path = text_field(s, o, F_PATH)?;
+    if to != 0 && room != 0 { give_text(s, to, room, path, narrow)?; }
+    if found != 0 {
+        // WIN32_FIND_DATA: the attributes 0 and the name 44, of 592 bytes wide and 320 narrow.
+        s.clear(found, if narrow { 320 } else { 592 })?;
+        let name = path.from(path.after_last(92));
+        s.w32(found, 0x80)?;
+        give_text(s, found + 44, 260, name, narrow)?;
+    }
+    Ok(if path.count == 0 { S_FALSE } else { S_OK })
+}
+fn set_path<S: Sys>(s: &S, o: u64, at: u64, narrow: bool) -> Answer {
+    let mut w = given(s, at, narrow)?;
+    if w.count >= 2 && w.get(0) == 34 && w.get(w.count - 1) == 34 { w = w.from(1).first(w.count - 2); }
+    let full = if w.count == 0 { w } else { crate::path::full(s, w) };
+    set_text_field(s, o, F_PATH, full)?;
+    s.w64(o + F_DIRTY, 1)?;
+    Ok(S_OK)
+}
+fn get_icon<S: Sys>(s: &S, o: u64, to: u64, room: u64, index: u64, narrow: bool) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    give_text(s, to, room, text_field(s, o, F_ICON)?, narrow)?;
+    if index != 0 { s.w32(index, s.r64(o + F_ICON_INDEX)?)?; }
+    Ok(S_OK)
+}
+fn set_icon<S: Sys>(s: &S, o: u64, at: u64, index: u64, narrow: bool) -> Answer {
+    set_field(s, o, F_ICON, at, narrow)?;
+    s.w64(o + F_ICON_INDEX, index & 0xFFFFFFFF)?;
+    Ok(S_OK)
+}
+fn get_list<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let path = text_field(s, o, F_PATH)?;
+    if path.count == 0 { s.w64(to, 0)?; return Ok(S_FALSE); }
+    let list = crate::shellapi::list_of(s, path)?;
+    s.w64(to, list)?;
+    Ok(if list == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+fn set_list<S: Sys>(s: &S, o: u64, list: u64) -> Answer {
+    match crate::shellapi::path_of_list(s, list)? {
+        Some(w) => { set_text_field(s, o, F_PATH, w)?; s.w64(o + F_DIRTY, 1)?; Ok(S_OK) }
+        None => Ok(E_INVALIDARG),
+    }
+}
+
+// IShellLinkW.
+pub fn MastLinkW_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer { query(s, o, iid, to) }
+pub fn MastLinkW_AddRef<S: Sys>(s: &S, o: u64) -> Answer { add_ref(s, o) }
+pub fn MastLinkW_Release<S: Sys>(s: &S, o: u64) -> Answer { release(s, o) }
+pub fn MastLinkW_GetPath<S: Sys>(s: &S, o: u64, to: u64, room: u64, found: u64, _flags: u64) -> Answer { get_path(s, o, to, room & 0xFFFFFFFF, found, false) }
+pub fn MastLinkW_GetIDList<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get_list(s, o, to) }
+pub fn MastLinkW_SetIDList<S: Sys>(s: &S, o: u64, list: u64) -> Answer { set_list(s, o, list) }
+pub fn MastLinkW_GetDescription<S: Sys>(s: &S, o: u64, to: u64, room: u64) -> Answer { get_field(s, o, F_DESCRIPTION, to, room & 0xFFFFFFFF, false) }
+pub fn MastLinkW_SetDescription<S: Sys>(s: &S, o: u64, at: u64) -> Answer { set_field(s, o, F_DESCRIPTION, at, false) }
+pub fn MastLinkW_GetWorkingDirectory<S: Sys>(s: &S, o: u64, to: u64, room: u64) -> Answer { get_field(s, o, F_FOLDER, to, room & 0xFFFFFFFF, false) }
+pub fn MastLinkW_SetWorkingDirectory<S: Sys>(s: &S, o: u64, at: u64) -> Answer { set_field(s, o, F_FOLDER, at, false) }
+pub fn MastLinkW_GetArguments<S: Sys>(s: &S, o: u64, to: u64, room: u64) -> Answer { get_field(s, o, F_ARGUMENTS, to, room & 0xFFFFFFFF, false) }
+pub fn MastLinkW_SetArguments<S: Sys>(s: &S, o: u64, at: u64) -> Answer { set_field(s, o, F_ARGUMENTS, at, false) }
+pub fn MastLinkW_GetHotkey<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w16(to, s.r64(o + F_HOTKEY)?)?; Ok(S_OK) }
+pub fn MastLinkW_SetHotkey<S: Sys>(s: &S, o: u64, key: u64) -> Answer { s.w64(o + F_HOTKEY, key & 0xFFFF)?; s.w64(o + F_DIRTY, 1)?; Ok(S_OK) }
+pub fn MastLinkW_GetShowCmd<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, s.r64(o + F_SHOW)?)?; Ok(S_OK) }
+pub fn MastLinkW_SetShowCmd<S: Sys>(s: &S, o: u64, show: u64) -> Answer { s.w64(o + F_SHOW, show & 0xFFFFFFFF)?; s.w64(o + F_DIRTY, 1)?; Ok(S_OK) }
+pub fn MastLinkW_GetIconLocation<S: Sys>(s: &S, o: u64, to: u64, room: u64, index: u64) -> Answer { get_icon(s, o, to, room & 0xFFFFFFFF, index, false) }
+pub fn MastLinkW_SetIconLocation<S: Sys>(s: &S, o: u64, at: u64, index: u64) -> Answer { set_icon(s, o, at, index, false) }
+pub fn MastLinkW_SetRelativePath<S: Sys>(_s: &S, _o: u64, _at: u64, _reserved: u64) -> Answer { Ok(S_OK) }
+pub fn MastLinkW_Resolve<S: Sys>(_s: &S, _o: u64, _window: u64, _flags: u64) -> Answer { Ok(S_OK) }
+pub fn MastLinkW_SetPath<S: Sys>(s: &S, o: u64, at: u64) -> Answer { set_path(s, o, at, false) }
+
+// IShellLinkA, whose `this` is 24 past the object.
+pub fn MastLinkA_QueryInterface<S: Sys>(s: &S, a: u64, iid: u64, to: u64) -> Answer { query(s, a - A_AT, iid, to) }
+pub fn MastLinkA_AddRef<S: Sys>(s: &S, a: u64) -> Answer { add_ref(s, a - A_AT) }
+pub fn MastLinkA_Release<S: Sys>(s: &S, a: u64) -> Answer { release(s, a - A_AT) }
+pub fn MastLinkA_GetPath<S: Sys>(s: &S, a: u64, to: u64, room: u64, found: u64, _flags: u64) -> Answer { get_path(s, a - A_AT, to, room & 0xFFFFFFFF, found, true) }
+pub fn MastLinkA_GetIDList<S: Sys>(s: &S, a: u64, to: u64) -> Answer { get_list(s, a - A_AT, to) }
+pub fn MastLinkA_SetIDList<S: Sys>(s: &S, a: u64, list: u64) -> Answer { set_list(s, a - A_AT, list) }
+pub fn MastLinkA_GetDescription<S: Sys>(s: &S, a: u64, to: u64, room: u64) -> Answer { get_field(s, a - A_AT, F_DESCRIPTION, to, room & 0xFFFFFFFF, true) }
+pub fn MastLinkA_SetDescription<S: Sys>(s: &S, a: u64, at: u64) -> Answer { set_field(s, a - A_AT, F_DESCRIPTION, at, true) }
+pub fn MastLinkA_GetWorkingDirectory<S: Sys>(s: &S, a: u64, to: u64, room: u64) -> Answer { get_field(s, a - A_AT, F_FOLDER, to, room & 0xFFFFFFFF, true) }
+pub fn MastLinkA_SetWorkingDirectory<S: Sys>(s: &S, a: u64, at: u64) -> Answer { set_field(s, a - A_AT, F_FOLDER, at, true) }
+pub fn MastLinkA_GetArguments<S: Sys>(s: &S, a: u64, to: u64, room: u64) -> Answer { get_field(s, a - A_AT, F_ARGUMENTS, to, room & 0xFFFFFFFF, true) }
+pub fn MastLinkA_SetArguments<S: Sys>(s: &S, a: u64, at: u64) -> Answer { set_field(s, a - A_AT, F_ARGUMENTS, at, true) }
+pub fn MastLinkA_GetHotkey<S: Sys>(s: &S, a: u64, to: u64) -> Answer { MastLinkW_GetHotkey(s, a - A_AT, to) }
+pub fn MastLinkA_SetHotkey<S: Sys>(s: &S, a: u64, key: u64) -> Answer { MastLinkW_SetHotkey(s, a - A_AT, key) }
+pub fn MastLinkA_GetShowCmd<S: Sys>(s: &S, a: u64, to: u64) -> Answer { MastLinkW_GetShowCmd(s, a - A_AT, to) }
+pub fn MastLinkA_SetShowCmd<S: Sys>(s: &S, a: u64, show: u64) -> Answer { MastLinkW_SetShowCmd(s, a - A_AT, show) }
+pub fn MastLinkA_GetIconLocation<S: Sys>(s: &S, a: u64, to: u64, room: u64, index: u64) -> Answer { get_icon(s, a - A_AT, to, room & 0xFFFFFFFF, index, true) }
+pub fn MastLinkA_SetIconLocation<S: Sys>(s: &S, a: u64, at: u64, index: u64) -> Answer { set_icon(s, a - A_AT, at, index, true) }
+pub fn MastLinkA_SetRelativePath<S: Sys>(_s: &S, _a: u64, _at: u64, _reserved: u64) -> Answer { Ok(S_OK) }
+pub fn MastLinkA_Resolve<S: Sys>(_s: &S, _a: u64, _window: u64, _flags: u64) -> Answer { Ok(S_OK) }
+pub fn MastLinkA_SetPath<S: Sys>(s: &S, a: u64, at: u64) -> Answer { set_path(s, a - A_AT, at, true) }
+
+// IPersistFile, whose `this` is 16 past the object.
+pub fn MastLinkFile_QueryInterface<S: Sys>(s: &S, p: u64, iid: u64, to: u64) -> Answer { query(s, p - PERSIST_AT, iid, to) }
+pub fn MastLinkFile_AddRef<S: Sys>(s: &S, p: u64) -> Answer { add_ref(s, p - PERSIST_AT) }
+pub fn MastLinkFile_Release<S: Sys>(s: &S, p: u64) -> Answer { release(s, p - PERSIST_AT) }
+pub fn MastLinkFile_GetClassID<S: Sys>(s: &S, _p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, CLSID_SHELL_LINK.0)?;
+    s.w64(to + 8, CLSID_SHELL_LINK.1)?;
+    Ok(S_OK)
+}
+pub fn MastLinkFile_IsDirty<S: Sys>(s: &S, p: u64) -> Answer { Ok(if s.r64(p - PERSIST_AT + F_DIRTY)? != 0 { S_OK } else { S_FALSE }) }
+pub fn MastLinkFile_Load<S: Sys>(s: &S, p: u64, name: u64, _mode: u64) -> Answer {
+    let o = p - PERSIST_AT;
+    if name == 0 { return Ok(E_INVALIDARG); }
+    let file = crate::path::full(s, s.wide(name)?);
+    let r = load(s, o, file)?;
+    if r == S_OK { set_text_field(s, o, F_FILE, file)?; s.w64(o + F_DIRTY, 0)?; }
+    Ok(r)
+}
+pub fn MastLinkFile_Save<S: Sys>(s: &S, p: u64, name: u64, remember: u64) -> Answer {
+    let o = p - PERSIST_AT;
+    let file = if name != 0 { crate::path::full(s, s.wide(name)?) } else { text_field(s, o, F_FILE)? };
+    if file.count == 0 { return Ok(E_INVALIDARG); }
+    let r = save(s, o, file)?;
+    if r == S_OK {
+        if name == 0 || remember & 0xFFFFFFFF != 0 { set_text_field(s, o, F_FILE, file)?; }
+        s.w64(o + F_DIRTY, 0)?;
+    }
+    Ok(r)
+}
+pub fn MastLinkFile_SaveCompleted<S: Sys>(_s: &S, _p: u64, _name: u64) -> Answer { Ok(S_OK) }
+pub fn MastLinkFile_GetCurFile<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let file = text_field(s, p - PERSIST_AT, F_FILE)?;
+    let at = crate::ole::CoTaskMemAlloc(s, 2 * file.count + 2)?;
+    if at == 0 { s.w64(to, 0)?; return Ok(E_OUTOFMEMORY); }
+    s.give(at, file.at, 2 * file.count)?;
+    s.w16(at + 2 * file.count, 0)?;
+    s.w64(to, at)?;
+    Ok(if file.count == 0 { S_FALSE } else { S_OK })
+}
+
+// The file format.
+
+const HAS_ID_LIST: u64 = 0x1;
+const HAS_LINK_INFO: u64 = 0x2;
+const HAS_NAME: u64 = 0x4;
+const HAS_RELATIVE_PATH: u64 = 0x8;
+const HAS_WORKING_DIR: u64 = 0x10;
+const HAS_ARGUMENTS: u64 = 0x20;
+const HAS_ICON_LOCATION: u64 = 0x40;
+const IS_UNICODE: u64 = 0x80;
+const HEADER_SIZE: u64 = 0x4C;
+
+/// A link's bytes, see [MS-SHLLINK] 2.1 to 2.4.
+pub fn encode<S: Sys>(s: &S, path: Wide, arguments: Wide, folder: Wide, description: Wide, icon: Wide, icon_index: u64, show: u64, hotkey: u64) -> (u64, u64) {
+    let mut flags = IS_UNICODE;
+    if path.count != 0 { flags |= HAS_LINK_INFO; }
+    if description.count != 0 { flags |= HAS_NAME; }
+    if folder.count != 0 { flags |= HAS_WORKING_DIR; }
+    if arguments.count != 0 { flags |= HAS_ARGUMENTS; }
+    if icon.count != 0 { flags |= HAS_ICON_LOCATION; }
+    let mut b = Buffer::new(s);
+    b.u32(HEADER_SIZE);
+    b.u64(CLSID_SHELL_LINK.0);
+    b.u64(CLSID_SHELL_LINK.1);
+    b.u32(flags);
+    // The target's attributes, its times and size: unknown, as a link made without looking has them.
+    b.u32(0);
+    b.u64(0); b.u64(0); b.u64(0);
+    b.u32(0);
+    b.u32(icon_index & 0xFFFFFFFF);
+    b.u32(if show == 0 { 1 } else { show });
+    b.unit(hotkey & 0xFFFF);
+    b.unit(0); b.u32(0); b.u32(0);
+    if path.count != 0 {
+        // LinkInfo with VolumeIDAndLocalBasePath, a header of 0x24 bytes so that the Unicode path is in it too.
+        let (narrow_at, narrow_size, _) = text::narrow(s, text::ANSI, path, 63);
+        let volume = 16 + 1;
+        let header = 0x24u64;
+        let local = header + volume;
+        let suffix = local + narrow_size + 1;
+        let local_wide = suffix + 1;
+        let suffix_wide = local_wide + 2 * path.count + 2;
+        let size = suffix_wide + 2;
+        b.u32(size);
+        b.u32(header);
+        b.u32(1);
+        b.u32(header);
+        b.u32(local);
+        b.u32(0);
+        b.u32(suffix);
+        b.u32(local_wide);
+        b.u32(suffix_wide);
+        // VolumeID: its size, a fixed drive, a serial number and an empty label.
+        b.u32(volume);
+        b.u32(3);
+        b.u32(0x4D415354);
+        b.u32(16);
+        b.byte(0);
+        b.bytes(narrow_at, narrow_size);
+        b.byte(0);
+        b.byte(0);
+        b.wide(path);
+        b.unit(0);
+        b.unit(0);
+    }
+    if description.count != 0 { b.unit(description.count); b.wide(description); }
+    if folder.count != 0 { b.unit(folder.count); b.wide(folder); }
+    if arguments.count != 0 { b.unit(arguments.count); b.wide(arguments); }
+    if icon.count != 0 { b.unit(icon.count); b.wide(icon); }
+    b.u32(0);
+    (b.at, b.size)
+}
+
+/// What a link's bytes say, or None if they aren't a link: the target, arguments, working folder, description,
+/// icon's file, the icon's index, the show command and the hot key. `folder_of_link` makes a relative path whole.
+pub struct Link { pub path: Wide, pub arguments: Wide, pub folder: Wide, pub description: Wide, pub icon: Wide, pub icon_index: u64, pub show: u64, pub hotkey: u64 }
+
+fn units_at(at: u64, end: u64, unicode: bool) -> (Wide, u64) {
+    if at + 2 > end { return (Wide { at: 0, count: 0 }, end); }
+    let n = peek16(at);
+    let size = if unicode { 2 * n } else { n };
+    if at + 2 + size > end { return (Wide { at: 0, count: 0 }, end); }
+    (Wide { at: at + 2, count: if unicode { n } else { 0 } }, at + 2 + size)
+}
+/// An ANSI text with a zero after it, within the bytes, as wide text.
+fn ansi_at<S: Sys>(s: &S, at: u64, end: u64) -> Wide {
+    let mut n = 0u64;
+    while at + n < end && peek8(at + n) != 0 { n += 1; }
+    text::widen(s, text::ANSI, at, n).0
+}
+fn wide_at(at: u64, end: u64) -> Wide {
+    let mut n = 0u64;
+    while at + 2 * n + 1 < end && peek16(at + 2 * n) != 0 { n += 1; }
+    Wide { at, count: n }
+}
+fn joined_wide<S: Sys>(s: &S, a: Wide, b: Wide) -> Wide {
+    let mut x = Buffer::new(s);
+    x.wide(a);
+    x.wide(b);
+    x.done()
+}
+
+pub fn decode<S: Sys>(s: &S, at: u64, size: u64, folder_of_link: Wide) -> Option<Link> {
+    let end = at + size;
+    let nothing = Wide { at: 0, count: 0 };
+    if size < HEADER_SIZE || peek32(at) != HEADER_SIZE || peek(at + 4) != CLSID_SHELL_LINK.0 || peek(at + 12) != CLSID_SHELL_LINK.1 { return None; }
+    let flags = peek32(at + 0x14);
+    let mut link = Link { path: nothing, arguments: nothing, folder: nothing, description: nothing, icon: nothing,
+        icon_index: peek32(at + 0x38), show: peek32(at + 0x3C), hotkey: peek16(at + 0x40) };
+    let mut p = at + HEADER_SIZE;
+    if flags & HAS_ID_LIST != 0 {
+        if p + 2 > end { return None; }
+        let n = peek16(p);
+        // Mast's own kind of item: its size, the mark and the path.
+        if n >= 8 && p + 2 + n <= end && peek32(p + 4) == 0x5453414D { link.path = wide_at(p + 8, p + 2 + n); }
+        p += 2 + n;
+    }
+    if flags & HAS_LINK_INFO != 0 {
+        if p + 28 > end { return None; }
+        let info_size = peek32(p);
+        let header = peek32(p + 4);
+        let info_flags = peek32(p + 8);
+        let info_end = if p + info_size < end { p + info_size } else { end };
+        if info_flags & 1 != 0 {
+            if header >= 0x24 && peek32(p + 28) != 0 {
+                let base = wide_at(p + peek32(p + 28), info_end);
+                let suffix = if peek32(p + 32) != 0 { wide_at(p + peek32(p + 32), info_end) } else { nothing };
+                link.path = joined_wide(s, base, suffix);
+            } else {
+                let base = ansi_at(s, p + peek32(p + 16), info_end);
+                let suffix = ansi_at(s, p + peek32(p + 24), info_end);
+                link.path = joined_wide(s, base, suffix);
+            }
+        }
+        p += info_size;
+    }
+    let unicode = flags & IS_UNICODE != 0;
+    if flags & HAS_NAME != 0 { let (w, next) = units_at(p, end, unicode); link.description = w; p = next; }
+    if flags & HAS_RELATIVE_PATH != 0 {
+        let (w, next) = units_at(p, end, unicode);
+        if link.path.count == 0 && w.count != 0 { link.path = crate::path::full(s, joined_wide(s, folder_of_link, w)); }
+        p = next;
+    }
+    if flags & HAS_WORKING_DIR != 0 { let (w, next) = units_at(p, end, unicode); link.folder = w; p = next; }
+    if flags & HAS_ARGUMENTS != 0 { let (w, next) = units_at(p, end, unicode); link.arguments = w; p = next; }
+    if flags & HAS_ICON_LOCATION != 0 { let (w, _) = units_at(p, end, unicode); link.icon = w; }
+    Some(link)
+}
+
+/// A whole file of the guest's, in the runtime's memory, or None.
+pub fn read_whole<S: Sys>(s: &S, path: Wide) -> Result<Option<(u64, u64)>, Fault> {
+    let g = crate::com::guest_copy(s, path.at, 2 * path.count + 2);
+    if g == 0 { return Ok(None); }
+    s.w16(g + 2 * path.count, 0)?;
+    // GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING.
+    let h = crate::k_files::CreateFileW(s, g, 0x80000000, 1, 0, 3, 0, 0)?;
+    guest_free(s, g);
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(None); }
+    let size = crate::k_files::GetFileSize(s, h, 0)? & 0xFFFFFFFF;
+    if size == 0xFFFFFFFF || size > 0x1000000 { let _ = crate::k_files::CloseHandle(s, h)?; return Ok(None); }
+    let room = crate::ole::CoTaskMemAlloc(s, size + 8)?;
+    let got = crate::ole::CoTaskMemAlloc(s, 8)?;
+    s.w64(got, 0)?;
+    let ok = room != 0 && crate::k_files::ReadFile(s, h, room, size, got, 0)? != 0;
+    let _ = crate::k_files::CloseHandle(s, h)?;
+    let n = s.r32(got)?;
+    guest_free(s, got);
+    if !ok { if room != 0 { guest_free(s, room); } return Ok(None); }
+    let at = scratch(s, n + 8);
+    copy(at, s.span(room, n + 1, READ)?, n);
+    guest_free(s, room);
+    Ok(Some((at, n)))
+}
+
+fn error_of<S: Sys>(s: &S) -> u64 { crate::k_base::GetLastError(s).unwrap_or(0) }
+fn load<S: Sys>(s: &S, o: u64, file: Wide) -> Answer {
+    let (at, size) = match read_whole(s, file)? { Some(r) => r, None => return Ok(from_win32(error_of(s))) };
+    let folder = file.first(file.after_last(92));
+    let Some(link) = decode(s, at, size, folder) else { return Ok(E_FAIL); };
+    set_text_field(s, o, F_PATH, link.path)?;
+    set_text_field(s, o, F_ARGUMENTS, link.arguments)?;
+    set_text_field(s, o, F_FOLDER, link.folder)?;
+    set_text_field(s, o, F_DESCRIPTION, link.description)?;
+    set_text_field(s, o, F_ICON, link.icon)?;
+    s.w64(o + F_ICON_INDEX, link.icon_index)?;
+    s.w64(o + F_SHOW, link.show)?;
+    s.w64(o + F_HOTKEY, link.hotkey)?;
+    Ok(S_OK)
+}
+fn save<S: Sys>(s: &S, o: u64, file: Wide) -> Answer {
+    let (at, size) = encode(s, text_field(s, o, F_PATH)?, text_field(s, o, F_ARGUMENTS)?, text_field(s, o, F_FOLDER)?,
+        text_field(s, o, F_DESCRIPTION)?, text_field(s, o, F_ICON)?, s.r64(o + F_ICON_INDEX)?, s.r64(o + F_SHOW)?, s.r64(o + F_HOTKEY)?);
+    let g = crate::com::guest_copy(s, file.at, 2 * file.count + 2);
+    if g == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w16(g + 2 * file.count, 0)?;
+    // GENERIC_WRITE, CREATE_ALWAYS.
+    let h = crate::k_files::CreateFileW(s, g, 0x40000000, 0, 0, 2, 0x80, 0)?;
+    guest_free(s, g);
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(from_win32(error_of(s))); }
+    let data = crate::com::guest_copy(s, at, size);
+    let got = crate::ole::CoTaskMemAlloc(s, 8)?;
+    let ok = data != 0 && got != 0 && crate::k_files::WriteFile(s, h, data, size, got, 0)? != 0;
+    let _ = crate::k_files::CloseHandle(s, h)?;
+    if data != 0 { guest_free(s, data); }
+    if got != 0 { guest_free(s, got); }
+    Ok(if ok { S_OK } else { E_FAIL })
+}

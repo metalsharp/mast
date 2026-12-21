@@ -1,0 +1,950 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shlwapi.dll: paths and strings as Windows programs take them apart, its printf, its registry shortcuts, and
+//! user32's wsprintf. Each function takes the text's unit, 1 for the A forms and 2 for the W, so that one body
+//! serves both. Paths here are text alone, as on Windows; only PathFileExists and PathIsDirectory look at files.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::own::*;
+use crate::text;
+
+const MAX_PATH: u64 = 260;
+
+fn ch(at: u64, i: u64, u: u64) -> u64 { if u == 1 { peek8(at + i) } else { peek16(at + 2 * i) } }
+fn put(at: u64, i: u64, u: u64, c: u64) { if u == 1 { poke8(at + i, c) } else { poke16(at + 2 * i, c) } }
+fn len<S: Sys>(s: &S, at: u64, u: u64) -> Result<u64, Fault> { s.length(at, u) }
+fn sep(c: u64) -> bool { c == 92 || c == 47 }
+fn up(c: u64) -> u64 { text::upper(c) }
+/// The text's units into scratch space, to work on.
+fn take<S: Sys>(s: &S, at: u64, u: u64) -> Result<(u64, u64), Fault> {
+    let n = len(s, at, u)?;
+    let w = scratch(s, u * (n + 1));
+    copy(w, s.span(at, u * (n + 1), READ)?, u * (n + 1));
+    Ok((w, n))
+}
+/// Units back to the program, with a zero after them.
+fn give<S: Sys>(s: &S, to: u64, from: u64, n: u64, u: u64) -> Result<(), Fault> {
+    if n != 0 { s.give(to, from, u * n)?; }
+    if u == 1 { s.w8(to + n, 0) } else { s.w16(to + 2 * n, 0) }
+}
+fn wide_of(at: u64, n: u64, u: u64) -> Wide {
+    if u == 2 { return Wide { at, count: n }; }
+    let w = keep(2 * n + 2);
+    let mut i = 0u64;
+    while i < n { poke16(w + 2 * i, peek8(at + i)); i += 1; }
+    Wide { at: w, count: n }
+}
+/// Where the root of a path ends: `C:\` 3, `C:` 2, `\` 1, `\\server\share\` after the share, else 0.
+fn root_end(at: u64, n: u64, u: u64) -> u64 {
+    if n >= 2 && ch(at, 1, u) == 58 { return if n >= 3 && sep(ch(at, 2, u)) { 3 } else { 2 }; }
+    if n >= 2 && sep(ch(at, 0, u)) && sep(ch(at, 1, u)) {
+        let mut i = 2u64;
+        let mut parts = 0u64;
+        while i < n {
+            if sep(ch(at, i, u)) { parts += 1; if parts == 2 { return i + 1; } }
+            i += 1;
+        }
+        return n;
+    }
+    if n >= 1 && sep(ch(at, 0, u)) { return 1; }
+    0
+}
+/// Where the last name starts: after the last separator or colon that something follows.
+fn name_start(at: u64, n: u64, u: u64) -> u64 {
+    let mut start = 0u64;
+    let mut i = 0u64;
+    while i < n {
+        let c = ch(at, i, u);
+        if (sep(c) || c == 58) && i + 1 < n && !sep(ch(at, i + 1, u)) { start = i + 1; }
+        i += 1;
+    }
+    start
+}
+/// Where the extension's dot is in the last name, or n.
+fn extension_at(at: u64, n: u64, u: u64) -> u64 {
+    let mut dot = n;
+    let mut i = 0u64;
+    while i < n {
+        let c = ch(at, i, u);
+        if sep(c) || c == 32 { dot = n; } else if c == 46 { dot = i; }
+        i += 1;
+    }
+    dot
+}
+
+fn find_file_name<S: Sys>(s: &S, at: u64, u: u64) -> Answer { if at == 0 { return Ok(0); } let n = len(s, at, u)?; Ok(at + u * name_start(at, n, u)) }
+pub fn PathFindFileNameW<S: Sys>(s: &S, at: u64) -> Answer { find_file_name(s, at, 2) }
+pub fn PathFindFileNameA<S: Sys>(s: &S, at: u64) -> Answer { find_file_name(s, at, 1) }
+fn find_extension<S: Sys>(s: &S, at: u64, u: u64) -> Answer { if at == 0 { return Ok(0); } let n = len(s, at, u)?; Ok(at + u * extension_at(at, n, u)) }
+pub fn PathFindExtensionW<S: Sys>(s: &S, at: u64) -> Answer { find_extension(s, at, 2) }
+pub fn PathFindExtensionA<S: Sys>(s: &S, at: u64) -> Answer { find_extension(s, at, 1) }
+
+fn remove_file_spec<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let root = root_end(at, n, u);
+    if n <= root { return Ok(0); }
+    let mut last = n;
+    let mut i = root;
+    while i < n { if sep(ch(at, i, u)) { last = i; } i += 1; }
+    let cut = if last == n { root } else if last < root { root } else { last };
+    if cut >= n { return Ok(0); }
+    put(at, cut, u, 0);
+    Ok(1)
+}
+pub fn PathRemoveFileSpecW<S: Sys>(s: &S, at: u64) -> Answer { remove_file_spec(s, at, 2) }
+pub fn PathRemoveFileSpecA<S: Sys>(s: &S, at: u64) -> Answer { remove_file_spec(s, at, 1) }
+fn remove_extension<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let dot = extension_at(at, n, u);
+    if dot < n { put(at, dot, u, 0); }
+    Ok(0)
+}
+pub fn PathRemoveExtensionW<S: Sys>(s: &S, at: u64) -> Answer { remove_extension(s, at, 2) }
+pub fn PathRemoveExtensionA<S: Sys>(s: &S, at: u64) -> Answer { remove_extension(s, at, 1) }
+/// The extension replaced, or added: FALSE if it wouldn't fit MAX_PATH.
+fn rename_extension<S: Sys>(s: &S, at: u64, ext: u64, u: u64, only_add: bool) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let dot = extension_at(at, n, u);
+    if only_add && dot < n { return Ok(0); }
+    let (e, m) = if ext == 0 { (scratch(s, 8), 0u64) } else { take(s, ext, u)? };
+    let (e, m) = if m == 0 && only_add { (crate::own::ascii(s, b".exe").at, 4u64) } else { (e, m) };
+    let e_units = if only_add && ext == 0 { 2 } else { u };
+    if dot + m + 1 > MAX_PATH { return Ok(0); }
+    let mut i = 0u64;
+    while i < m { put(at, dot + i, u, ch(e, i, e_units)); i += 1; }
+    put(at, dot + m, u, 0);
+    Ok(1)
+}
+pub fn PathRenameExtensionW<S: Sys>(s: &S, at: u64, ext: u64) -> Answer { rename_extension(s, at, ext, 2, false) }
+pub fn PathRenameExtensionA<S: Sys>(s: &S, at: u64, ext: u64) -> Answer { rename_extension(s, at, ext, 1, false) }
+pub fn PathAddExtensionW<S: Sys>(s: &S, at: u64, ext: u64) -> Answer { rename_extension(s, at, ext, 2, true) }
+pub fn PathAddExtensionA<S: Sys>(s: &S, at: u64, ext: u64) -> Answer { rename_extension(s, at, ext, 1, true) }
+fn add_backslash<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    if n != 0 && !sep(ch(at, n - 1, u)) {
+        if n + 2 > MAX_PATH { return Ok(0); }
+        put(at, n, u, 92);
+        put(at, n + 1, u, 0);
+        return Ok(at + u * (n + 1));
+    }
+    Ok(at + u * n)
+}
+pub fn PathAddBackslashW<S: Sys>(s: &S, at: u64) -> Answer { add_backslash(s, at, 2) }
+pub fn PathAddBackslashA<S: Sys>(s: &S, at: u64) -> Answer { add_backslash(s, at, 1) }
+fn remove_backslash<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    if n == 0 { return Ok(at); }
+    if sep(ch(at, n - 1, u)) && n > root_end(at, n, u) { put(at, n - 1, u, 0); return Ok(at + u * (n - 1)); }
+    Ok(at + u * (n - 1))
+}
+pub fn PathRemoveBackslashW<S: Sys>(s: &S, at: u64) -> Answer { remove_backslash(s, at, 2) }
+pub fn PathRemoveBackslashA<S: Sys>(s: &S, at: u64) -> Answer { remove_backslash(s, at, 1) }
+
+/// `.` and `..` taken out of a path in scratch space, into `to`; its length.
+fn canonical(from: u64, n: u64, u: u64, to: u64) -> u64 {
+    let root = root_end(from, n, u);
+    let mut out = 0u64;
+    let mut i = 0u64;
+    while i < root { put(to, out, u, if ch(from, i, u) == 47 { 92 } else { ch(from, i, u) }); out += 1; i += 1; }
+    let base = out;
+    while i < n {
+        let mut end = i;
+        while end < n && !sep(ch(from, end, u)) { end += 1; }
+        let k = end - i;
+        if k == 1 && ch(from, i, u) == 46 {
+        } else if k == 2 && ch(from, i, u) == 46 && ch(from, i + 1, u) == 46 {
+            // Back over the last name, not past the root.
+            if out > base {
+                let mut back = out;
+                if back > base && ch(to, back - 1, u) == 92 { back -= 1; }
+                while back > base && ch(to, back - 1, u) != 92 { back -= 1; }
+                out = back;
+            }
+        } else if k != 0 {
+            let mut j = 0u64;
+            while j < k { put(to, out, u, ch(from, i + j, u)); out += 1; j += 1; }
+            if end < n { put(to, out, u, 92); out += 1; }
+        }
+        i = end + 1;
+    }
+    // A trailing separator that a dropped name left, unless it is the root's.
+    if out > base && ch(to, out - 1, u) == 92 && !(n > 0 && sep(ch(from, n - 1, u))) { out -= 1; }
+    if out == 0 && n != 0 { put(to, 0, u, 92); out = 1; }
+    put(to, out, u, 0);
+    out
+}
+fn canonicalize<S: Sys>(s: &S, to: u64, from: u64, u: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(0); }
+    let (w, n) = take(s, from, u)?;
+    let o = scratch(s, u * (n + 2));
+    let m = canonical(w, n, u, o);
+    if m + 1 > MAX_PATH { give(s, to, o, 0, u)?; return Ok(0); }
+    give(s, to, o, m, u)?;
+    Ok(1)
+}
+pub fn PathCanonicalizeW<S: Sys>(s: &S, to: u64, from: u64) -> Answer { canonicalize(s, to, from, 2) }
+pub fn PathCanonicalizeA<S: Sys>(s: &S, to: u64, from: u64) -> Answer { canonicalize(s, to, from, 1) }
+/// A folder and a file joined: the file alone if it has its own root, as PathCombine does.
+fn combine<S: Sys>(s: &S, to: u64, folder: u64, file: u64, u: u64) -> Answer {
+    if to == 0 || (folder == 0 && file == 0) { return Ok(0); }
+    let (a, n) = if folder == 0 { (scratch(s, 8), 0u64) } else { take(s, folder, u)? };
+    let (b, m) = if file == 0 { (scratch(s, 8), 0u64) } else { take(s, file, u)? };
+    combine_taken(s, to, a, n, b, m, u)
+}
+/// Joins a folder and a file the runtime holds, `n` and `m` units, into the program's `to`.
+fn combine_taken<S: Sys>(s: &S, to: u64, a: u64, n: u64, b: u64, m: u64, u: u64) -> Answer {
+    let joined = scratch(s, u * (n + m + 4));
+    let mut k = 0u64;
+    let file_root = root_end(b, m, u);
+    if m != 0 && file_root >= 2 {
+        while k < m { put(joined, k, u, ch(b, k, u)); k += 1; }
+    } else if m != 0 && file_root == 1 {
+        // A file from the root: the folder's drive and it.
+        let r = root_end(a, n, u);
+        let drive = if r >= 2 { 2 } else { 0 };
+        while k < drive { put(joined, k, u, ch(a, k, u)); k += 1; }
+        let mut j = 0u64;
+        while j < m { put(joined, k, u, ch(b, j, u)); k += 1; j += 1; }
+    } else {
+        while k < n { put(joined, k, u, ch(a, k, u)); k += 1; }
+        if n != 0 && m != 0 && !sep(ch(a, n - 1, u)) { put(joined, k, u, 92); k += 1; }
+        let mut j = 0u64;
+        while j < m { put(joined, k, u, ch(b, j, u)); k += 1; j += 1; }
+    }
+    let o = scratch(s, u * (k + 2));
+    let out = canonical(joined, k, u, o);
+    if out + 1 > MAX_PATH { give(s, to, o, 0, u)?; return Ok(0); }
+    give(s, to, o, out, u)?;
+    Ok(to)
+}
+pub fn PathCombineW<S: Sys>(s: &S, to: u64, folder: u64, file: u64) -> Answer { combine(s, to, folder, file, 2) }
+pub fn PathCombineA<S: Sys>(s: &S, to: u64, folder: u64, file: u64) -> Answer { combine(s, to, folder, file, 1) }
+fn append<S: Sys>(s: &S, path: u64, more: u64, u: u64) -> Answer {
+    if path == 0 || more == 0 { return Ok(0); }
+    let (b, m) = take(s, more, u)?;
+    let mut skip = 0u64;
+    if !(m >= 2 && sep(ch(b, 0, u)) && sep(ch(b, 1, u))) { while skip < m && sep(ch(b, skip, u)) { skip += 1; } }
+    let (a, n) = take(s, path, u)?;
+    let r = combine_taken(s, path, a, n, b + u * skip, m - skip, u)?;
+    Ok(if r == 0 { 0 } else { 1 })
+}
+pub fn PathAppendW<S: Sys>(s: &S, path: u64, more: u64) -> Answer { append(s, path, more, 2) }
+pub fn PathAppendA<S: Sys>(s: &S, path: u64, more: u64) -> Answer { append(s, path, more, 1) }
+fn strip_path<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    let start = name_start(w, n, u);
+    if start != 0 { give(s, at, w + u * start, n - start, u)?; }
+    Ok(0)
+}
+pub fn PathStripPathW<S: Sys>(s: &S, at: u64) -> Answer { strip_path(s, at, 2) }
+pub fn PathStripPathA<S: Sys>(s: &S, at: u64) -> Answer { strip_path(s, at, 1) }
+fn strip_to_root<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let r = root_end(at, n, u);
+    if r == 0 { return Ok(0); }
+    if r < n { put(at, r, u, 0); }
+    Ok(1)
+}
+pub fn PathStripToRootW<S: Sys>(s: &S, at: u64) -> Answer { strip_to_root(s, at, 2) }
+pub fn PathStripToRootA<S: Sys>(s: &S, at: u64) -> Answer { strip_to_root(s, at, 1) }
+fn is_relative<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(1); }
+    let n = len(s, at, u)?;
+    Ok(if n == 0 { 1 } else if sep(ch(at, 0, u)) || (n >= 2 && ch(at, 1, u) == 58) { 0 } else { 1 })
+}
+pub fn PathIsRelativeW<S: Sys>(s: &S, at: u64) -> Answer { is_relative(s, at, 2) }
+pub fn PathIsRelativeA<S: Sys>(s: &S, at: u64) -> Answer { is_relative(s, at, 1) }
+fn is_root<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    if n == 0 { return Ok(0); }
+    let r = root_end(at, n, u);
+    if r == 2 { return Ok(0); }
+    if r == n { return Ok(1); }
+    // \\server\share without the last separator.
+    if n >= 2 && sep(ch(at, 0, u)) && sep(ch(at, 1, u)) {
+        let mut i = 2u64;
+        let mut parts = 0u64;
+        while i < n { if sep(ch(at, i, u)) { parts += 1; } i += 1; }
+        return Ok(if parts <= 1 { 1 } else { 0 });
+    }
+    Ok(0)
+}
+pub fn PathIsRootW<S: Sys>(s: &S, at: u64) -> Answer { is_root(s, at, 2) }
+pub fn PathIsRootA<S: Sys>(s: &S, at: u64) -> Answer { is_root(s, at, 1) }
+fn is_unc<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    Ok(if n >= 2 && ch(at, 0, u) == 92 && ch(at, 1, u) == 92 { 1 } else { 0 })
+}
+pub fn PathIsUNCW<S: Sys>(s: &S, at: u64) -> Answer { is_unc(s, at, 2) }
+pub fn PathIsUNCA<S: Sys>(s: &S, at: u64) -> Answer { is_unc(s, at, 1) }
+fn is_file_spec<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let mut i = 0u64;
+    while i < n { let c = ch(at, i, u); if sep(c) || c == 58 { return Ok(0); } i += 1; }
+    Ok(1)
+}
+pub fn PathIsFileSpecW<S: Sys>(s: &S, at: u64) -> Answer { is_file_spec(s, at, 2) }
+pub fn PathIsFileSpecA<S: Sys>(s: &S, at: u64) -> Answer { is_file_spec(s, at, 1) }
+/// A scheme of two letters or more, a colon, and something after it.
+fn is_url<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let mut i = 0u64;
+    while i < n {
+        let c = ch(at, i, u);
+        if c == 58 { return Ok(if i >= 2 && i + 1 < n { 1 } else { 0 }); }
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46;
+        if !ok { return Ok(0); }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn PathIsURLW<S: Sys>(s: &S, at: u64) -> Answer { is_url(s, at, 2) }
+pub fn PathIsURLA<S: Sys>(s: &S, at: u64) -> Answer { is_url(s, at, 1) }
+fn attributes<S: Sys>(s: &S, at: u64, u: u64) -> Result<u64, Fault> {
+    if at == 0 { return Ok(0xFFFFFFFF); }
+    let r = if u == 2 { crate::k_files::GetFileAttributesW(s, at)? } else { crate::k_files::GetFileAttributesA(s, at)? };
+    Ok(r & 0xFFFFFFFF)
+}
+pub fn PathFileExistsW<S: Sys>(s: &S, at: u64) -> Answer { Ok(if attributes(s, at, 2)? == 0xFFFFFFFF { 0 } else { 1 }) }
+pub fn PathFileExistsA<S: Sys>(s: &S, at: u64) -> Answer { Ok(if attributes(s, at, 1)? == 0xFFFFFFFF { 0 } else { 1 }) }
+fn is_directory<S: Sys>(s: &S, at: u64, u: u64) -> Answer { let a = attributes(s, at, u)?; Ok(if a != 0xFFFFFFFF && a & 0x10 != 0 { 0x10 } else { 0 }) }
+pub fn PathIsDirectoryW<S: Sys>(s: &S, at: u64) -> Answer { is_directory(s, at, 2) }
+pub fn PathIsDirectoryA<S: Sys>(s: &S, at: u64) -> Answer { is_directory(s, at, 1) }
+pub fn PathIsDirectoryEmptyW<S: Sys>(s: &S, at: u64) -> Answer {
+    if is_directory(s, at, 2)? == 0 { return Ok(0); }
+    let (w, n) = take(s, at, 2)?;
+    let pattern = scratch(s, 2 * (n + 4));
+    copy(pattern, w, 2 * n);
+    let mut k = n;
+    if n != 0 && !sep(ch(w, n - 1, 2)) { put(pattern, k, 2, 92); k += 1; }
+    put(pattern, k, 2, 42);
+    put(pattern, k + 1, 2, 0);
+    let heap = crate::k_base::GetProcessHeap(s)?;
+    let g = crate::rtl::RtlAllocateHeap(s, heap, 0, 2 * (k + 2) + 600)?;
+    s.give(g, pattern, 2 * (k + 2))?;
+    let find = g + 2 * (k + 2);
+    let h = crate::k_files::FindFirstFileW(s, g, find)?;
+    let mut empty = true;
+    if h != 0xFFFFFFFFFFFFFFFF {
+        loop {
+            let name = s.wide(find + 44)?;
+            if !(name.is(b".") || name.is(b"..")) { empty = false; break; }
+            if crate::k_files::FindNextFileW(s, h, find)? == 0 { break; }
+        }
+        let _ = crate::k_files::FindClose(s, h)?;
+    }
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, g)?;
+    Ok(if empty { 1 } else { 0 })
+}
+fn quote_spaces<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    let mut space = false;
+    let mut i = 0u64;
+    while i < n { if ch(w, i, u) == 32 { space = true; } i += 1; }
+    if !space || n + 3 > MAX_PATH { return Ok(0); }
+    let o = scratch(s, u * (n + 3));
+    put(o, 0, u, 34);
+    copy(o + u, w, u * n);
+    put(o, n + 1, u, 34);
+    give(s, at, o, n + 2, u)?;
+    Ok(1)
+}
+pub fn PathQuoteSpacesW<S: Sys>(s: &S, at: u64) -> Answer { quote_spaces(s, at, 2) }
+pub fn PathQuoteSpacesA<S: Sys>(s: &S, at: u64) -> Answer { quote_spaces(s, at, 1) }
+fn unquote_spaces<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    if n >= 2 && ch(w, 0, u) == 34 && ch(w, n - 1, u) == 34 { give(s, at, w + u, n - 2, u)?; return Ok(1); }
+    Ok(0)
+}
+pub fn PathUnquoteSpacesW<S: Sys>(s: &S, at: u64) -> Answer { unquote_spaces(s, at, 2) }
+pub fn PathUnquoteSpacesA<S: Sys>(s: &S, at: u64) -> Answer { unquote_spaces(s, at, 1) }
+/// Where the arguments start: after the first space outside quotes.
+fn args_at(at: u64, n: u64, u: u64) -> u64 {
+    let mut quoted = false;
+    let mut i = 0u64;
+    while i < n {
+        let c = ch(at, i, u);
+        if c == 34 { quoted = !quoted; } else if c == 32 && !quoted { return i; }
+        i += 1;
+    }
+    n
+}
+fn get_args<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let a = args_at(at, n, u);
+    Ok(at + u * if a < n { a + 1 } else { n })
+}
+pub fn PathGetArgsW<S: Sys>(s: &S, at: u64) -> Answer { get_args(s, at, 2) }
+pub fn PathGetArgsA<S: Sys>(s: &S, at: u64) -> Answer { get_args(s, at, 1) }
+fn remove_args<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let mut a = args_at(at, n, u);
+    while a > 0 && ch(at, a - 1, u) == 32 { a -= 1; }
+    if a < n { put(at, a, u, 0); }
+    Ok(0)
+}
+pub fn PathRemoveArgsW<S: Sys>(s: &S, at: u64) -> Answer { remove_args(s, at, 2) }
+pub fn PathRemoveArgsA<S: Sys>(s: &S, at: u64) -> Answer { remove_args(s, at, 1) }
+fn remove_blanks<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    let mut a = 0u64;
+    while a < n && ch(w, a, u) == 32 { a += 1; }
+    let mut b = n;
+    while b > a && ch(w, b - 1, u) == 32 { b -= 1; }
+    give(s, at, w + u * a, b - a, u)?;
+    Ok(0)
+}
+pub fn PathRemoveBlanksW<S: Sys>(s: &S, at: u64) -> Answer { remove_blanks(s, at, 2) }
+pub fn PathRemoveBlanksA<S: Sys>(s: &S, at: u64) -> Answer { remove_blanks(s, at, 1) }
+fn next_component<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    if n == 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < n && !sep(ch(at, i, u)) { i += 1; }
+    if i < n { i += 1; }
+    Ok(at + u * i)
+}
+pub fn PathFindNextComponentW<S: Sys>(s: &S, at: u64) -> Answer { next_component(s, at, 2) }
+pub fn PathFindNextComponentA<S: Sys>(s: &S, at: u64) -> Answer { next_component(s, at, 1) }
+fn skip_root<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let r = root_end(at, n, u);
+    if r == 0 || r == 2 { return Ok(0); }
+    Ok(at + u * r)
+}
+pub fn PathSkipRootW<S: Sys>(s: &S, at: u64) -> Answer { skip_root(s, at, 2) }
+pub fn PathSkipRootA<S: Sys>(s: &S, at: u64) -> Answer { skip_root(s, at, 1) }
+/// `*` and `?` against a name, either case.
+fn matches(name: u64, n: u64, pattern: u64, m: u64, u: u64) -> bool {
+    let (mut i, mut j) = (0u64, 0u64);
+    let (mut star, mut back) = (m + 1, 0u64);
+    while i < n {
+        if j < m && (ch(pattern, j, u) == 63 || up(ch(pattern, j, u)) == up(ch(name, i, u))) { i += 1; j += 1; }
+        else if j < m && ch(pattern, j, u) == 42 { star = j; j += 1; back = i; }
+        else if star <= m { j = star + 1; back += 1; i = back; }
+        else { return false; }
+    }
+    while j < m && ch(pattern, j, u) == 42 { j += 1; }
+    j == m
+}
+fn match_spec<S: Sys>(s: &S, file: u64, spec: u64, u: u64) -> Answer {
+    if file == 0 || spec == 0 { return Ok(0); }
+    let (f, n) = take(s, file, u)?;
+    let (p, m) = take(s, spec, u)?;
+    let mut i = 0u64;
+    while i < m {
+        while i < m && ch(p, i, u) == 32 { i += 1; }
+        let mut end = i;
+        while end < m && ch(p, end, u) != 59 { end += 1; }
+        let mut e = end;
+        while e > i && ch(p, e - 1, u) == 32 { e -= 1; }
+        if e > i && matches(f, n, p + u * i, e - i, u) { return Ok(1); }
+        i = end + 1;
+    }
+    Ok(0)
+}
+pub fn PathMatchSpecW<S: Sys>(s: &S, file: u64, spec: u64) -> Answer { match_spec(s, file, spec, 2) }
+pub fn PathMatchSpecA<S: Sys>(s: &S, file: u64, spec: u64) -> Answer { match_spec(s, file, spec, 1) }
+/// What fits of a path in `most` units with its zero: its start, `...\`, and its name's end.
+fn compact<S: Sys>(s: &S, to: u64, from: u64, most: u64, u: u64) -> Answer {
+    if to == 0 || from == 0 || most == 0 { return Ok(0); }
+    let (w, n) = take(s, from, u)?;
+    let most = most & 0xFFFFFFFF;
+    if n + 1 <= most { give(s, to, w, n, u)?; return Ok(1); }
+    if most < 4 { give(s, to, w, most - 1, u)?; return Ok(1); }
+    let start = name_start(w, n, u);
+    let name_n = n - start;
+    let o = scratch(s, u * (most + 1));
+    let mut k = 0u64;
+    // Room for the head after "...\" and the name.
+    if name_n + 4 < most {
+        let head = most - 1 - name_n - 4;
+        let mut i = 0u64;
+        while i < head && i < start { put(o, k, u, ch(w, i, u)); k += 1; i += 1; }
+        put(o, k, u, 46); put(o, k + 1, u, 46); put(o, k + 2, u, 46); put(o, k + 3, u, 92);
+        k += 4;
+        let mut i = 0u64;
+        while i < name_n { put(o, k, u, ch(w, start + i, u)); k += 1; i += 1; }
+    } else {
+        let keep_n = most - 4;
+        let mut i = 0u64;
+        while i < keep_n { put(o, k, u, ch(w, start + i, u)); k += 1; i += 1; }
+        put(o, k, u, 46); put(o, k + 1, u, 46); put(o, k + 2, u, 46);
+        k += 3;
+    }
+    give(s, to, o, k, u)?;
+    Ok(1)
+}
+pub fn PathCompactPathExW<S: Sys>(s: &S, to: u64, from: u64, most: u64, _flags: u64) -> Answer { compact(s, to, from, most, 2) }
+pub fn PathCompactPathExA<S: Sys>(s: &S, to: u64, from: u64, most: u64, _flags: u64) -> Answer { compact(s, to, from, most, 1) }
+/// `file:///C:/a%20b` → `C:\a b`.
+pub fn PathCreateFromUrlW<S: Sys>(s: &S, url: u64, to: u64, room: u64, _reserved: u64) -> Answer {
+    if url == 0 || to == 0 || room == 0 { return Ok(0x80070057); }
+    let (w, n) = take(s, url, 2)?;
+    let head = Wide { at: w, count: n };
+    if !head.starts(b"file:") { return Ok(0x80070057); }
+    let mut i = 5u64;
+    while i < n && ch(w, i, 2) == 47 && i < 8 { i += 1; }
+    let o = scratch(s, 2 * (n + 1));
+    let mut k = 0u64;
+    while i < n {
+        let c = ch(w, i, 2);
+        if c == 37 && i + 2 < n {
+            let h = hex(ch(w, i + 1, 2)) * 16 + hex(ch(w, i + 2, 2));
+            put(o, k, 2, h); k += 1; i += 3; continue;
+        }
+        put(o, k, 2, if c == 47 { 92 } else { c });
+        k += 1;
+        i += 1;
+    }
+    let room = s.r32(room)?;
+    if k + 1 > room { s.w32(room, k + 1)?; return Ok(0x80004003); }
+    give(s, to, o, k, 2)?;
+    Ok(0)
+}
+fn hex(c: u64) -> u64 { if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { 0 } }
+
+// Strings.
+
+fn find_char<S: Sys>(s: &S, at: u64, c: u64, u: u64, last: bool, fold: bool) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let want = if fold { up(c & 0xFFFF) } else { c & if u == 1 { 0xFF } else { 0xFFFF } };
+    let mut found = 0u64;
+    let mut i = 0u64;
+    while i < n {
+        let x = if fold { up(ch(at, i, u)) } else { ch(at, i, u) };
+        if x == want { found = at + u * i; if !last { return Ok(found); } }
+        i += 1;
+    }
+    Ok(found)
+}
+pub fn StrChrW<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find_char(s, at, c, 2, false, false) }
+pub fn StrChrA<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find_char(s, at, c, 1, false, false) }
+pub fn StrChrIW<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find_char(s, at, c, 2, false, true) }
+pub fn StrChrIA<S: Sys>(s: &S, at: u64, c: u64) -> Answer { find_char(s, at, c, 1, false, true) }
+/// StrRChr: the last before `end`, or before the zero when it is null.
+fn find_last<S: Sys>(s: &S, at: u64, end: u64, c: u64, u: u64, fold: bool) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = if end == 0 { len(s, at, u)? } else { if end < at { 0 } else { (end - at) / u } };
+    let want = if fold { up(c & 0xFFFF) } else { c & if u == 1 { 0xFF } else { 0xFFFF } };
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = if fold { up(ch(at, i, u)) } else { ch(at, i, u) };
+        if x == want { return Ok(at + u * i); }
+    }
+    Ok(0)
+}
+pub fn StrRChrW<S: Sys>(s: &S, at: u64, end: u64, c: u64) -> Answer { find_last(s, at, end, c, 2, false) }
+pub fn StrRChrA<S: Sys>(s: &S, at: u64, end: u64, c: u64) -> Answer { find_last(s, at, end, c, 1, false) }
+pub fn StrRChrIW<S: Sys>(s: &S, at: u64, end: u64, c: u64) -> Answer { find_last(s, at, end, c, 2, true) }
+fn find_text<S: Sys>(s: &S, at: u64, what: u64, u: u64, fold: bool) -> Answer {
+    if at == 0 || what == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let m = len(s, what, u)?;
+    if m == 0 { return Ok(at); }
+    let mut i = 0u64;
+    while i + m <= n {
+        let mut j = 0u64;
+        while j < m {
+            let (a, b) = (ch(at, i + j, u), ch(what, j, u));
+            if if fold { up(a) != up(b) } else { a != b } { break; }
+            j += 1;
+        }
+        if j == m { return Ok(at + u * i); }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn StrStrW<S: Sys>(s: &S, at: u64, what: u64) -> Answer { find_text(s, at, what, 2, false) }
+pub fn StrStrA<S: Sys>(s: &S, at: u64, what: u64) -> Answer { find_text(s, at, what, 1, false) }
+pub fn StrStrIW<S: Sys>(s: &S, at: u64, what: u64) -> Answer { find_text(s, at, what, 2, true) }
+pub fn StrStrIA<S: Sys>(s: &S, at: u64, what: u64) -> Answer { find_text(s, at, what, 1, true) }
+/// -1, 0 or 1, over at most `most` units.
+fn compare<S: Sys>(s: &S, a: u64, b: u64, most: u64, u: u64, fold: bool) -> Answer {
+    if a == 0 || b == 0 { return Ok(if a == b { 0 } else if a == 0 { 0xFFFFFFFF } else { 1 }); }
+    let mut i = 0u64;
+    while i < most {
+        let (x, y) = (ch(a, i, u), ch(b, i, u));
+        let (x2, y2) = if fold { (up(x), up(y)) } else { (x, y) };
+        if x2 != y2 { return Ok(if x2 < y2 { 0xFFFFFFFF } else { 1 }); }
+        if x == 0 { return Ok(0); }
+        i += 1;
+    }
+    Ok(0)
+}
+const ALL: u64 = 0x7FFFFFFF;
+pub fn StrCmpW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { compare(s, a, b, ALL, 2, false) }
+pub fn StrCmpIW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { compare(s, a, b, ALL, 2, true) }
+pub fn StrCmpNW<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { compare(s, a, b, signed_count(n), 2, false) }
+pub fn StrCmpNIW<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { compare(s, a, b, signed_count(n), 2, true) }
+pub fn StrCmpNA<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { compare(s, a, b, signed_count(n), 1, false) }
+pub fn StrCmpNIA<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { compare(s, a, b, signed_count(n), 1, true) }
+fn signed_count(n: u64) -> u64 { if n & 0x80000000 != 0 { 0 } else { n & 0xFFFFFFFF } }
+/// Numbers in the names compared as numbers, the rest without case, as Explorer sorts.
+pub fn StrCmpLogicalW<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    if a == 0 || b == 0 { return compare(s, a, b, ALL, 2, true); }
+    let (n, m) = (len(s, a, 2)?, len(s, b, 2)?);
+    let (mut i, mut j) = (0u64, 0u64);
+    while i < n && j < m {
+        let (x, y) = (ch(a, i, 2), ch(b, j, 2));
+        let digits = x >= 48 && x <= 57 && y >= 48 && y <= 57;
+        if digits {
+            let mut p = i; while p < n && ch(a, p, 2) == 48 { p += 1; }
+            let mut q = j; while q < m && ch(b, q, 2) == 48 { q += 1; }
+            let mut pe = p; while pe < n && ch(a, pe, 2) >= 48 && ch(a, pe, 2) <= 57 { pe += 1; }
+            let mut qe = q; while qe < m && ch(b, qe, 2) >= 48 && ch(b, qe, 2) <= 57 { qe += 1; }
+            if pe - p != qe - q { return Ok(if pe - p < qe - q { 0xFFFFFFFF } else { 1 }); }
+            let mut k = 0u64;
+            while k < pe - p {
+                let (dx, dy) = (ch(a, p + k, 2), ch(b, q + k, 2));
+                if dx != dy { return Ok(if dx < dy { 0xFFFFFFFF } else { 1 }); }
+                k += 1;
+            }
+            i = pe; j = qe;
+            continue;
+        }
+        let (ux, uy) = (up(x), up(y));
+        if ux != uy { return Ok(if ux < uy { 0xFFFFFFFF } else { 1 }); }
+        i += 1; j += 1;
+    }
+    Ok(if n - i == m - j { 0 } else if n - i < m - j { 0xFFFFFFFF } else { 1 })
+}
+pub fn StrCpyW<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(to); }
+    let (w, n) = take(s, from, 2)?;
+    give(s, to, w, n, 2)?;
+    Ok(to)
+}
+/// StrCpyN: at most n units with the zero.
+pub fn StrCpyNW<S: Sys>(s: &S, to: u64, from: u64, n: u64) -> Answer {
+    let n = signed_count(n);
+    if to == 0 || n == 0 { return Ok(to); }
+    if from == 0 { s.w16(to, 0)?; return Ok(to); }
+    let (w, m) = take(s, from, 2)?;
+    give(s, to, w, if m + 1 > n { n - 1 } else { m }, 2)?;
+    Ok(to)
+}
+pub fn StrCatW<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(to); }
+    let n = len(s, to, 2)?;
+    let (w, m) = take(s, from, 2)?;
+    give(s, to + 2 * n, w, m, 2)?;
+    Ok(to)
+}
+fn cat_buff<S: Sys>(s: &S, to: u64, from: u64, room: u64, u: u64) -> Answer {
+    let room = signed_count(room);
+    if to == 0 || from == 0 || room == 0 { return Ok(to); }
+    let n = len(s, to, u)?;
+    if n + 1 >= room { return Ok(to); }
+    let (w, m) = take(s, from, u)?;
+    let fits = room - 1 - n;
+    give(s, to + u * n, w, if m > fits { fits } else { m }, u)?;
+    Ok(to)
+}
+pub fn StrCatBuffW<S: Sys>(s: &S, to: u64, from: u64, room: u64) -> Answer { cat_buff(s, to, from, room, 2) }
+pub fn StrCatBuffA<S: Sys>(s: &S, to: u64, from: u64, room: u64) -> Answer { cat_buff(s, to, from, room, 1) }
+pub fn StrNCatW<S: Sys>(s: &S, to: u64, from: u64, most: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(to); }
+    let n = len(s, to, 2)?;
+    let (w, m) = take(s, from, 2)?;
+    let most = signed_count(most);
+    give(s, to + 2 * n, w, if m > most { most } else { m }, 2)?;
+    Ok(to)
+}
+/// StrDup: a copy in LocalAlloc's memory.
+fn dup<S: Sys>(s: &S, from: u64, u: u64) -> Answer {
+    let (w, n) = if from == 0 { (scratch(s, 8), 0u64) } else { take(s, from, u)? };
+    let at = crate::k_base::LocalAlloc(s, 0, u * (n + 1))?;
+    if at != 0 { give(s, at, w, n, u)?; }
+    Ok(at)
+}
+pub fn StrDupW<S: Sys>(s: &S, from: u64) -> Answer { dup(s, from, 2) }
+pub fn StrDupA<S: Sys>(s: &S, from: u64) -> Answer { dup(s, from, 1) }
+/// SHStrDup: a wide copy in CoTaskMemAlloc's memory.
+fn sh_dup<S: Sys>(s: &S, from: u64, to: u64, u: u64) -> Answer {
+    if to == 0 { return Ok(0x80070057); }
+    s.w64(to, 0)?;
+    if from == 0 { return Ok(0x80070057); }
+    let (w, n) = take(s, from, u)?;
+    let wide = wide_of(w, n, u);
+    let at = crate::ole::CoTaskMemAlloc(s, 2 * n + 2)?;
+    if at == 0 { return Ok(0x8007000E); }
+    give(s, at, wide.at, n, 2)?;
+    if u == 1 { give_back(wide.at); }
+    s.w64(to, at)?;
+    Ok(0)
+}
+pub fn SHStrDupW<S: Sys>(s: &S, from: u64, to: u64) -> Answer { sh_dup(s, from, to, 2) }
+pub fn SHStrDupA<S: Sys>(s: &S, from: u64, to: u64) -> Answer { sh_dup(s, from, to, 1) }
+/// A number at the start: decimal, or with STIF_SUPPORT_HEX `0x` and hexadecimal; after blanks, with a sign.
+fn to_int(at: u64, n: u64, u: u64, hex_ok: bool) -> (bool, u64) {
+    let mut i = 0u64;
+    while i < n && (ch(at, i, u) == 32 || ch(at, i, u) == 9) { i += 1; }
+    let mut minus = false;
+    if i < n && (ch(at, i, u) == 45 || ch(at, i, u) == 43) { minus = ch(at, i, u) == 45; i += 1; }
+    let mut v = 0u64;
+    let mut any = false;
+    if hex_ok && i + 1 < n && ch(at, i, u) == 48 && (ch(at, i + 1, u) == 120 || ch(at, i + 1, u) == 88) {
+        i += 2;
+        while i < n {
+            let c = ch(at, i, u);
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+            if !ok { break; }
+            v = v.wrapping_mul(16).wrapping_add(hex(c));
+            any = true;
+            i += 1;
+        }
+    } else {
+        while i < n && ch(at, i, u) >= 48 && ch(at, i, u) <= 57 { v = v.wrapping_mul(10).wrapping_add(ch(at, i, u) - 48); any = true; i += 1; }
+    }
+    (any, if minus { 0u64.wrapping_sub(v) } else { v })
+}
+fn str_to_int<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    Ok(to_int(at, n, u, false).1 & 0xFFFFFFFF)
+}
+pub fn StrToIntW<S: Sys>(s: &S, at: u64) -> Answer { str_to_int(s, at, 2) }
+pub fn StrToIntA<S: Sys>(s: &S, at: u64) -> Answer { str_to_int(s, at, 1) }
+fn str_to_int_ex<S: Sys>(s: &S, at: u64, flags: u64, to: u64, u: u64, wide64: bool) -> Answer {
+    if at == 0 || to == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let (ok, v) = to_int(at, n, u, flags & 1 != 0);
+    if wide64 { s.w64(to, if ok { v } else { 0 })?; } else { s.w32(to, if ok { v & 0xFFFFFFFF } else { 0 })?; }
+    Ok(if ok { 1 } else { 0 })
+}
+pub fn StrToIntExW<S: Sys>(s: &S, at: u64, flags: u64, to: u64) -> Answer { str_to_int_ex(s, at, flags, to, 2, false) }
+pub fn StrToIntExA<S: Sys>(s: &S, at: u64, flags: u64, to: u64) -> Answer { str_to_int_ex(s, at, flags, to, 1, false) }
+pub fn StrToInt64ExW<S: Sys>(s: &S, at: u64, flags: u64, to: u64) -> Answer { str_to_int_ex(s, at, flags, to, 2, true) }
+fn one_of(set: u64, m: u64, u: u64, c: u64) -> bool { let mut k = 0u64; while k < m { if ch(set, k, u) == c { return true; } k += 1; } false }
+/// StrTrim: the units of `which` taken off both ends; TRUE if any were.
+fn trim<S: Sys>(s: &S, at: u64, which: u64, u: u64) -> Answer {
+    if at == 0 || which == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    let (t, m) = take(s, which, u)?;
+    let mut a = 0u64;
+    while a < n && one_of(t, m, u, ch(w, a, u)) { a += 1; }
+    let mut b = n;
+    while b > a && one_of(t, m, u, ch(w, b - 1, u)) { b -= 1; }
+    if a == 0 && b == n { return Ok(0); }
+    give(s, at, w + u * a, b - a, u)?;
+    Ok(1)
+}
+pub fn StrTrimW<S: Sys>(s: &S, at: u64, which: u64) -> Answer { trim(s, at, which, 2) }
+pub fn StrTrimA<S: Sys>(s: &S, at: u64, which: u64) -> Answer { trim(s, at, which, 1) }
+/// The first of a set of units, or the zero.
+fn pbrk<S: Sys>(s: &S, at: u64, set: u64, u: u64, inside: bool) -> Result<u64, Fault> {
+    let n = len(s, at, u)?;
+    let m = len(s, set, u)?;
+    let mut i = 0u64;
+    while i < n {
+        let c = ch(at, i, u);
+        let mut k = 0u64;
+        let mut hit = false;
+        while k < m { if ch(set, k, u) == c { hit = true; break; } k += 1; }
+        if hit == inside { return Ok(i); }
+        i += 1;
+    }
+    Ok(n)
+}
+pub fn StrPBrkW<S: Sys>(s: &S, at: u64, set: u64) -> Answer {
+    if at == 0 || set == 0 { return Ok(0); }
+    let n = len(s, at, 2)?;
+    let i = pbrk(s, at, set, 2, true)?;
+    Ok(if i < n { at + 2 * i } else { 0 })
+}
+pub fn StrSpnW<S: Sys>(s: &S, at: u64, set: u64) -> Answer { if at == 0 || set == 0 { return Ok(0); } pbrk(s, at, set, 2, false) }
+pub fn StrCSpnW<S: Sys>(s: &S, at: u64, set: u64) -> Answer { if at == 0 || set == 0 { return Ok(0); } pbrk(s, at, set, 2, true) }
+/// "123 bytes", "1.20 KB", "15.3 MB": three digits at most, as Explorer shows sizes.
+fn byte_size<S: Sys>(s: &S, size: u64, to: u64, room: u64, u: u64, kb: bool) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if to == 0 || room == 0 { return Ok(0); }
+    let mut b = Buffer::new(s);
+    if kb {
+        let k = (size + 1023) / 1024;
+        number_grouped(&mut b, k);
+        b.ascii(b" KB");
+    } else if size < 1024 {
+        b.number(size, true);
+        b.ascii(b" bytes");
+    } else {
+        let units: [&[u8]; 6] = [b" KB", b" MB", b" GB", b" TB", b" PB", b" EB"];
+        let mut i = 0usize;
+        let mut whole = size;
+        let mut div = 1024u64;
+        while whole >= 1024 * 1024 && i < 5 { whole /= 1024; div *= 1024; i += 1; }
+        let _ = div;
+        // Hundredths of the unit, cut, not rounded.
+        let hundredths = whole * 100 / 1024;
+        let int = hundredths / 100;
+        let frac = hundredths % 100;
+        b.number(int, true);
+        if int < 10 { b.unit(46); b.unit(48 + frac / 10); b.unit(48 + frac % 10); }
+        else if int < 100 { b.unit(46); b.unit(48 + frac / 10); }
+        b.ascii(units[i]);
+    }
+    let w = b.done();
+    if u == 2 {
+        let n = if w.count + 1 > room { room - 1 } else { w.count };
+        give(s, to, w.at, n, 2)?;
+    } else {
+        let c = scratch(s, w.count + 1);
+        let mut i = 0u64;
+        while i < w.count { poke8(c + i, w.get(i)); i += 1; }
+        let n = if w.count + 1 > room { room - 1 } else { w.count };
+        give(s, to, c, n, 1)?;
+    }
+    Ok(to)
+}
+fn number_grouped<S: Place>(b: &mut Buffer<S>, v: u64) {
+    if v >= 1000 { number_grouped(b, v / 1000); b.unit(44); let r = v % 1000; b.unit(48 + r / 100); b.unit(48 + (r / 10) % 10); b.unit(48 + r % 10); }
+    else { b.number(v, true); }
+}
+pub fn StrFormatByteSizeW<S: Sys>(s: &S, size: u64, to: u64, room: u64) -> Answer { byte_size(s, size, to, room, 2, false) }
+pub fn StrFormatByteSize64A<S: Sys>(s: &S, size: u64, to: u64, room: u64) -> Answer { byte_size(s, size, to, room, 1, false) }
+pub fn StrFormatByteSizeA<S: Sys>(s: &S, size: u64, to: u64, room: u64) -> Answer { byte_size(s, size & 0xFFFFFFFF, to, room, 1, false) }
+pub fn StrFormatKBSizeW<S: Sys>(s: &S, size: u64, to: u64, room: u64) -> Answer { byte_size(s, size, to, room, 2, true) }
+pub fn StrFormatKBSizeA<S: Sys>(s: &S, size: u64, to: u64, room: u64) -> Answer { byte_size(s, size, to, room, 1, true) }
+
+// printf.
+
+pub fn wvnsprintfW<S: Sys>(s: &S, to: u64, room: u64, f: u64, list: u64) -> Answer { crate::crt_io::user_print(s, to, signed_count(room), f, list, 2) }
+pub fn wvnsprintfA<S: Sys>(s: &S, to: u64, room: u64, f: u64, list: u64) -> Answer { crate::crt_io::user_print(s, to, signed_count(room), f, list, 1) }
+pub fn wnsprintfW<S: Sys>(s: &S, to: u64, room: u64, f: u64) -> Answer { let list = crate::crt_io::listed(s, 3)?; wvnsprintfW(s, to, room, f, list) }
+pub fn wnsprintfA<S: Sys>(s: &S, to: u64, room: u64, f: u64) -> Answer { let list = crate::crt_io::listed(s, 3)?; wvnsprintfA(s, to, room, f, list) }
+/// user32's: at most 1024 units and the zero.
+pub fn wvsprintfW<S: Sys>(s: &S, to: u64, f: u64, list: u64) -> Answer { crate::crt_io::user_print(s, to, 1025, f, list, 2) }
+pub fn wvsprintfA<S: Sys>(s: &S, to: u64, f: u64, list: u64) -> Answer { crate::crt_io::user_print(s, to, 1025, f, list, 1) }
+pub fn wsprintfW<S: Sys>(s: &S, to: u64, f: u64) -> Answer { let list = crate::crt_io::listed(s, 2)?; wvsprintfW(s, to, f, list) }
+pub fn wsprintfA<S: Sys>(s: &S, to: u64, f: u64) -> Answer { let list = crate::crt_io::listed(s, 2)?; wvsprintfA(s, to, f, list) }
+
+// The registry, shortly.
+
+/// SHGetValue: a value of a subkey, as RegGetValue gives it with no type restricted.
+pub fn SHGetValueW<S: Sys>(s: &S, key: u64, sub: u64, name: u64, kind: u64, to: u64, size: u64) -> Answer {
+    // RRF_RT_ANY | RRF_NOEXPAND.
+    crate::k_reg::RegGetValueW(s, key, sub, name, 0xFFFF | 0x10000000, kind, to, size)
+}
+pub fn SHGetValueA<S: Sys>(s: &S, key: u64, sub: u64, name: u64, kind: u64, to: u64, size: u64) -> Answer {
+    crate::k_reg::RegGetValueA(s, key, sub, name, 0xFFFF | 0x10000000, kind, to, size)
+}
+pub fn SHRegGetValueW<S: Sys>(s: &S, key: u64, sub: u64, name: u64, flags: u64, kind: u64, to: u64, size: u64) -> Answer {
+    crate::k_reg::RegGetValueW(s, key, sub, name, flags, kind, to, size)
+}
+pub fn SHSetValueW<S: Sys>(s: &S, key: u64, sub: u64, name: u64, kind: u64, from: u64, size: u64) -> Answer {
+    let heap = crate::k_base::GetProcessHeap(s)?;
+    let h = crate::rtl::RtlAllocateHeap(s, heap, 8, 8)?;
+    let r = crate::k_reg::RegCreateKeyExW(s, key, if sub == 0 { empty_wide(s)? } else { sub }, 0, 0, 0, 0x20006, 0, h, 0)?;
+    if r & 0xFFFFFFFF != 0 { let _ = crate::rtl::RtlFreeHeap(s, heap, 0, h)?; return Ok(r); }
+    let k = s.r64(h)?;
+    let r = crate::k_reg::RegSetValueExW(s, k, name, 0, kind, from, size)?;
+    let _ = crate::k_reg::RegCloseKey(s, k)?;
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, h)?;
+    Ok(r)
+}
+fn empty_wide<S: Sys>(s: &S) -> Answer {
+    let heap = crate::k_base::GetProcessHeap(s)?;
+    crate::rtl::RtlAllocateHeap(s, heap, 8, 2)
+}
+pub fn SHDeleteKeyW<S: Sys>(s: &S, key: u64, sub: u64) -> Answer {
+    let r = crate::k_reg::RegDeleteTreeW(s, key, sub)?;
+    if r & 0xFFFFFFFF != 0 { return Ok(r); }
+    crate::k_reg::RegDeleteKeyW(s, key, sub)
+}
+pub fn SHDeleteValueW<S: Sys>(s: &S, key: u64, sub: u64, name: u64) -> Answer {
+    let heap = crate::k_base::GetProcessHeap(s)?;
+    let h = crate::rtl::RtlAllocateHeap(s, heap, 8, 8)?;
+    let r = crate::k_reg::RegOpenKeyExW(s, key, sub, 0, 0x20006, h)?;
+    if r & 0xFFFFFFFF != 0 { let _ = crate::rtl::RtlFreeHeap(s, heap, 0, h)?; return Ok(r); }
+    let k = s.r64(h)?;
+    let r = crate::k_reg::RegDeleteValueW(s, k, name)?;
+    let _ = crate::k_reg::RegCloseKey(s, k)?;
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, h)?;
+    Ok(r)
+}
+
+// The rest.
+
+/// Partial: autocompletion in edit fields isn't offered; the field works without it.
+pub fn SHAutoComplete<S: Sys>(_s: &S, _edit: u64, _flags: u64) -> Answer { Ok(0) }
+/// IsOS: an NT of Windows 10's line, a workstation, 64-bit and not under WOW64.
+pub fn IsOS<S: Sys>(_s: &S, what: u64) -> Answer {
+    Ok(match what & 0xFFFFFFFF {
+        1 | 7 | 8 | 18 | 19 | 22 => 1,
+        _ => 0,
+    })
+}
+/// No Windows program is associated with any type: HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION).
+pub fn AssocQueryStringW<S: Sys>(_s: &S, _flags: u64, _what: u64, _assoc: u64, _extra: u64, _out: u64, _size: u64) -> Answer { Ok(0x80070483) }
+pub fn AssocQueryStringA<S: Sys>(_s: &S, _flags: u64, _what: u64, _assoc: u64, _extra: u64, _out: u64, _size: u64) -> Answer { Ok(0x80070483) }
+/// The colours of the HLS model that Windows' colour dialog uses, with each part from 0 to 240.
+pub fn ColorRGBToHLS<S: Sys>(s: &S, rgb: u64, h: u64, l: u64, sat: u64) -> Answer {
+    let (r, g, b) = ((rgb & 0xFF) as i64, ((rgb >> 8) & 0xFF) as i64, ((rgb >> 16) & 0xFF) as i64);
+    let most = if r > g { if r > b { r } else { b } } else if g > b { g } else { b };
+    let least = if r < g { if r < b { r } else { b } } else if g < b { g } else { b };
+    let lum = ((most + least) * 240 + 255) / 510;
+    let (mut hue, mut st) = (160i64, 0i64);
+    if most != least {
+        let d = most - least;
+        st = if lum <= 120 { (d * 240 + (most + least) / 2) / (most + least) } else { (d * 240 + (510 - most - least) / 2) / (510 - most - least) };
+        let rd = ((most - r) * 40 + d / 2) / d;
+        let gd = ((most - g) * 40 + d / 2) / d;
+        let bd = ((most - b) * 40 + d / 2) / d;
+        hue = if r == most { bd - gd } else if g == most { 80 + rd - bd } else { 160 + gd - rd };
+        if hue < 0 { hue += 240; }
+        if hue >= 240 { hue -= 240; }
+    }
+    if h != 0 { s.w16(h, hue as u64)?; }
+    if l != 0 { s.w16(l, lum as u64)?; }
+    if sat != 0 { s.w16(sat, st as u64)?; }
+    Ok(0)
+}
+fn hue_part(n1: i64, n2: i64, hue: i64) -> i64 {
+    let h = if hue < 0 { hue + 240 } else if hue > 240 { hue - 240 } else { hue };
+    if h < 40 { n1 + ((n2 - n1) * h + 20) / 40 } else if h < 120 { n2 } else if h < 160 { n1 + ((n2 - n1) * (160 - h) + 20) / 40 } else { n1 }
+}
+fn clamp(v: i64) -> u64 { if v < 0 { 0 } else if v > 255 { 255 } else { v as u64 } }
+pub fn ColorHLSToRGB<S: Sys>(_s: &S, hue: u64, lum: u64, sat: u64) -> Answer {
+    let (h, l, st) = ((hue & 0xFFFF) as i64, (lum & 0xFFFF) as i64, (sat & 0xFFFF) as i64);
+    if st == 0 { let v = (l * 255 / 240) as u64; return Ok(v | (v << 8) | (v << 16)); }
+    let m2 = if l <= 120 { (l * (240 + st) + 120) / 240 } else { l + st - (l * st + 120) / 240 };
+    let m1 = 2 * l - m2;
+    let r = (hue_part(m1, m2, h + 80) * 255 + 120) / 240;
+    let g = (hue_part(m1, m2, h) * 255 + 120) / 240;
+    let b = (hue_part(m1, m2, h - 80) * 255 + 120) / 240;
+    Ok(clamp(r) | (clamp(g) << 8) | (clamp(b) << 16))
+}
+/// Lighter or darker by `n` thousandths of the scale, as themes shade a colour.
+pub fn ColorAdjustLuma<S: Sys>(s: &S, rgb: u64, n: u64, scale: u64) -> Answer {
+    let heap = crate::k_base::GetProcessHeap(s)?;
+    let p = crate::rtl::RtlAllocateHeap(s, heap, 8, 8)?;
+    ColorRGBToHLS(s, rgb, p, p + 2, p + 4)?;
+    let (h, l, st) = (s.r16(p)?, s.r16(p + 2)? as i64, s.r16(p + 4)?);
+    let _ = crate::rtl::RtlFreeHeap(s, heap, 0, p)?;
+    let n = (n & 0xFFFFFFFF) as u32 as i32 as i64;
+    let l2 = if scale & 0xFFFFFFFF != 0 { l + l * n / 1000 } else { l + n * 240 / 1000 };
+    let l2 = if l2 < 0 { 0 } else if l2 > 240 { 240 } else { l2 };
+    ColorHLSToRGB(s, h, l2 as u64, st)
+}

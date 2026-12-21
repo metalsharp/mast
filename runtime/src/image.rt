@@ -63,6 +63,76 @@ pub fn read<S: Sys>(s: &S, file: u64) -> Result<Facts, u64> {
     Ok(facts)
 }
 
+/// A directory of the image's headers: its address and size.
+fn directory_of(h: &Headers, start: Bytes, i: u64) -> (u64, u64) {
+    let wide = start.u16(h.at + 24) == 0x20B;
+    let at = h.at + 24 + if wide { 112 } else { 96 } + 8 * i;
+    if i < h.directories { (start.u32(at), start.u32(at + 4)) } else { (0, 0) }
+}
+/// The bytes of a resource of this kind whose name is a number, or the first if None, in its first language.
+fn resource_bytes<S: Sys>(s: &S, file: u64, h: &Headers, start: Bytes, kind: u64, name: Option<u64>) -> Bytes {
+    let (resources, size) = directory_of(h, start, pe::RESOURCES);
+    if resources == 0 || size < 16 { return NONE; }
+    let Some(root) = place(h, start, resources) else { return NONE; };
+    let mut at = root;
+    for number in [Some(kind), name, None].iter() {
+        match entry(s, file, at, *number) { Some(e) => at = root + (e & 0x7FFFFFFF), None => return NONE }
+    }
+    let data = fetch(s, file, at, 16);
+    match place(h, start, data.u32(0)) { Some(from) => fetch(s, file, from, least(data.u32(4), 0x400000)), None => NONE }
+}
+/// The program's icon for the Mac: the bytes of the image (PNG, or a DIB as in a .ico) of its first icon group
+/// nearest 256 pixels wide, with the largest depth, in the runtime's memory; or (0, 0).
+pub fn icon_bytes<S: Sys>(s: &S, file: u64) -> (u64, u64) {
+    let (h, b) = match pe::read_headers(s, file) { Ok(r) => r, Err(_) => return (0, 0) };
+    let start = Bytes { at: b, size: h.headers };
+    let group = resource_bytes(s, file, &h, start, 14, None);
+    let count = group.u16(4);
+    if count == 0 { return (0, 0); }
+    let mut best = 0u64;
+    let mut score = 0u64;
+    let mut i = 0u64;
+    while i < count {
+        let e = 6 + 14 * i;
+        let w = if group.u8(e) == 0 { 256 } else { group.u8(e) };
+        let mine = (if w > 256 { 0 } else { w }) * 64 + least(group.u16(e + 6), 63);
+        if mine > score { score = mine; best = i; }
+        i += 1;
+    }
+    let id = group.u16(6 + 14 * best + 12);
+    let image = resource_bytes(s, file, &h, start, 3, Some(id));
+    (image.at, image.size)
+}
+/// Whether the program imports any of these DLLs, whose names are in small letters.
+pub fn imports_any<S: Sys>(s: &S, file: u64, names: &[&[u8]]) -> bool {
+    let (h, b) = match pe::read_headers(s, file) { Ok(r) => r, Err(_) => return false };
+    let start = Bytes { at: b, size: h.headers };
+    let (imports, size) = directory_of(&h, start, 1);
+    if imports == 0 || size < 20 { return false; }
+    let Some(from) = place(&h, start, imports) else { return false; };
+    let table = fetch(s, file, from, least(size, 0x10000));
+    let mut i = 0u64;
+    while 20 * i + 20 <= table.size && table.u32(20 * i + 12) != 0 {
+        match place(&h, start, table.u32(20 * i + 12)) {
+            Some(at) => {
+                let name = fetch(s, file, at, 64);
+                let mut k = 0usize;
+                while k < names.len() {
+                    let want = names[k];
+                    let mut j = 0usize;
+                    let mut same = name.size > want.len() as u64;
+                    while same && j < want.len() { let c = name.u8(j as u64); let c = if c >= 65 && c <= 90 { c + 32 } else { c }; same = c == want[j] as u64; j += 1; }
+                    if same && name.u8(want.len() as u64) == 0 { return true; }
+                    k += 1;
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Where an address in the image is in the file.
 fn place(h: &Headers, start: Bytes, address: u64) -> Option<u64> {
     let mut i = 0u64;
@@ -120,6 +190,8 @@ fn inside(b: Bytes, name: &[u8]) -> Bytes {
     }
     NONE
 }
+/// A text of a version resource in memory, such as `FileDescription`.
+pub fn version_text(at: u64, size: u64, name: &[u8]) -> Wide { text_of(Bytes { at, size }, name) }
 fn text_of(version: Bytes, name: &[u8]) -> Wide {
     let b = inside(inside(inside(version, b"StringFileInfo"), b""), name);
     if b.size == 0 { return Wide { at: 0, count: 0 }; }

@@ -354,6 +354,85 @@ fn delete(s: &Mac, c: u64) -> Result<(), u64> {
     r?;
     ok(host::rmdir(peek(c + C_PATH)))
 }
+/// mast_container_grant: a folder of the Mac's that the container's programs see from their next start, on a
+/// drive letter of its own from F:, as a file chosen in a panel is. A file grants its folder. Read-only grants are
+/// kept with the letter in small letters.
+///
+/// `to`, if it isn't NULL, gets the path that the program sees, such as `F:\notes.txt`, in UTF-8 with a zero after it,
+/// in `room` bytes.
+pub fn grant(c: u64, path: u64, access: u64, to: u64, room: u64) -> u64 {
+    if c == 0 || path == 0 || access > 1 || (to != 0 && room < 4) { return INVALID_ARGUMENT; }
+    let s = enter();
+    let r = add_grant(&s, c, path, access == 1);
+    let r = match r {
+        Ok((letter, full, n)) => {
+            let total = length(full);
+            // A file's name after the folder that was granted.
+            let rest = if total > n { total - n - 1 } else { 0 };
+            if to == 0 { Ok(()) } else if 3 + rest + 1 > room { Err(INVALID_ARGUMENT) } else {
+                poke8(to, letter); poke8(to + 1, 58); poke8(to + 2, 92);
+                copy(to + 3, full + n + 1, rest);
+                poke8(to + 3 + rest, 0);
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    };
+    finish(s, r)
+}
+/// The letter, the whole path and how much of it is the folder granted.
+fn add_grant(s: &Mac, c: u64, path: u64, writable: bool) -> Result<(u64, u64, u64), u64> {
+    let full = real(s, path)?;
+    let mut n = length(full);
+    let folder_ok = match mac::open_path(full, O_FOLDER) { Ok(f) => { s.close(f); true } Err(_) => false };
+    // Only what the caller may read itself: in the App Sandbox, what the sandbox gives the app.
+    if !folder_ok { let f = mac::open_path(full, O_READ).map_err(host_error)?; s.close(f); }
+    if !folder_ok { while n > 1 && peek8(full + n - 1) != 47 { n -= 1; } if n > 1 { n -= 1; } }
+    let whole = keep_text(full, length(full));
+    let full = scratch(s, n + 1);
+    copy(full, whole, n);
+    poke8(full + n, 0);
+    let container_folder = mac::open_path(peek(c + C_PATH), O_FOLDER).map_err(host_error)?;
+    let mut name = Buffer::new(s);
+    name.text(b".mast.grants");
+    let file_name = name.ended();
+    let mut used = 0u64;
+    match s.open(container_folder, file_name, O_READ) {
+        Ok(file) => {
+            let room = 16384u64;
+            let at = scratch(s, room + 1);
+            let got = match s.read(file, at, room, Some(0)) { Ok(k) => k, Err(_) => 0 };
+            s.close(file);
+            let mut i = 0u64;
+            while i < got {
+                let mut end = i;
+                while end < got && peek8(at + end) != 10 { end += 1; }
+                if end > i + 2 && peek8(at + i + 1) == 9 {
+                    let letter = peek8(at + i) & !0x20;
+                    if letter >= 70 && letter <= 89 { used |= 1 << (letter - 65); }
+                    // The same folder again: its grant stands.
+                    if end - i - 2 == n && same(at + i + 2, full, n) { s.close(container_folder); return Ok((letter, whole, n)); }
+                }
+                i = end + 1;
+            }
+        }
+        Err(_) => {}
+    }
+    let mut letter = 70u64;
+    while letter <= 89 && used & (1 << (letter - 65)) != 0 { letter += 1; }
+    if letter > 89 { s.close(container_folder); return Err(UNSUPPORTED); }
+    let mut line = Buffer::new(s);
+    line.byte(if writable { letter } else { letter + 32 });
+    line.byte(9);
+    line.bytes(full, n);
+    line.byte(10);
+    let r = match s.open(container_folder, file_name, O_WRITE | O_APPEND | O_CREATE) {
+        Ok(file) => { let w = s.write(file, line.at, line.size, None); s.close(file); match w { Ok(_) => Ok((letter, whole, n)), Err(e) => Err(host_error(e)) } }
+        Err(e) => Err(host_error(e)),
+    };
+    s.close(container_folder);
+    r
+}
 pub fn delete_container(c: u64) -> u64 {
     if c == 0 { return INVALID_ARGUMENT; }
     let s = enter();
@@ -519,7 +598,8 @@ fn pipe(s: &Mac) -> Result<(u64, u64), u64> {
 
 /// Starts mast-host with these arguments after its name, which are addresses of texts, up to a 0. The text at
 /// `report` in them gets the number of the descriptor for the exit code.
-fn spawn(s: &Mac, root: u64, arguments: u64, environment: u64, stdio: u64) -> Result<u64, u64> {
+/// `events`, plus 1, becomes the program's descriptor 5, for `MAST_EVENTS`.
+fn spawn(s: &Mac, root: u64, arguments: u64, environment: u64, stdio: u64, events: u64) -> Result<u64, u64> {
     let program = joined(s, root, b"/Helpers/mast-host.app/Contents/MacOS/mast-host");
     let (report, report_in) = pipe(s)?;
     let p = keep(P_SIZE);
@@ -557,6 +637,7 @@ fn spawn(s: &Mac, root: u64, arguments: u64, environment: u64, stdio: u64) -> Re
         }
     }
     host::posix_spawn_file_actions_adddup2(actions, report_in, 3);
+    if events != 0 { host::posix_spawn_file_actions_adddup2(actions, events - 1, 5); }
     if r == OK {
         let id = scratch(s, 4);
         let e = host::posix_spawn(id, program, actions, attributes, arguments, environment) & 0xFFFFFFFF;
@@ -591,6 +672,11 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
     let chosen = option(o, 24, true);
     let (stdio, flags) = (option(o, 32, false), option(o, 36, false));
     if stdio > 2 { return Err(INVALID_ARGUMENT); }
+    // mast_window_host at 40, on_event at 56 and its ctx at 64.
+    let windows = option(o, 40, false);
+    if windows > 1 || (windows == 1 && option(o, 48, true) == 0) { return Err(INVALID_ARGUMENT); }
+    if windows == 1 { return Err(UNSUPPORTED); }
+    let (on_event, ctx) = (option(o, 56, true), option(o, 64, true));
     let work = option(o, 8, true);
     let work = if work != 0 { real(s, work)? } else { words(s, b"") };
     let place = if chosen != 0 { peek(chosen + C_PATH) } else {
@@ -622,8 +708,28 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
         more += 8;
     }
     if flags & 1 != 0 { e.u64(words(s, b"MAST_TRACE=1")); }
+    if on_event == 0 { e.u64(0); return spawn(s, root, a.at, e.at, stdio, 0); }
+    e.u64(words(s, b"MAST_EVENTS=5"));
     e.u64(0);
-    spawn(s, root, a.at, e.at, stdio)
+    let (from, into) = pipe(s)?;
+    let r = spawn(s, root, a.at, e.at, stdio, into + 1);
+    host::close(into);
+    let p = match r { Ok(p) => p, Err(e) => { host::close(from); return Err(e); } };
+    // The reader holds the process until it has given the exit.
+    lock(p + GATE);
+    poke(p + P_HOLDERS, peek(p + P_HOLDERS) + 1);
+    unlock(p + GATE);
+    let record = host::malloc(32);
+    poke(record, p);
+    poke(record + 8, from);
+    poke(record + 16, on_event);
+    poke(record + 24, ctx);
+    if host::mast_events_start(record) & 0xFFFFFFFF != 0 {
+        host::free(record);
+        host::close(from);
+        let_go(p);
+    }
+    Ok(p)
 }
 pub fn launch(path: u64, arguments: u64, options: u64, to: u64) -> u64 {
     if path == 0 || to == 0 { return INVALID_ARGUMENT; }
@@ -640,7 +746,7 @@ fn probe(s: &Mac) -> Result<u64, u64> {
     a.u64(words(s, b"mast-host"));
     a.u64(words(s, b"-probe"));
     a.u64(0);
-    let p = spawn(s, root, a.at, peek(host::_NSGetEnviron()), 0)?;
+    let p = spawn(s, root, a.at, peek(host::_NSGetEnviron()), 0, 0)?;
     let code = await_end(p);
     let_go(p);
     Ok(if code & 0xFFFFFF00 == 0x50524F00 { code & 0xFF } else { 0 })

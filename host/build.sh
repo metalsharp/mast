@@ -17,14 +17,16 @@ app=$version/Helpers/mast-host.app
 compile() { clang -target arm64-apple-macos27.0 "$@"; }
 
 rm -rf build/host "$framework"
-mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources}
+mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources,Helpers}
 for part in dispatch shims entry threads launch keychain; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
 compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
 compile -c cpu/host.s -o build/host/cpu-host.o
 compile -c build/tables.s -o build/host/tables.o
 compile -c build/text.s -o build/host/text.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/ui.m -o build/host/ui.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/bundles.m -o build/host/bundles.o
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
+compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 
 # All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.
 sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > build/host/visible
@@ -32,7 +34,7 @@ printf '_mast_host_main\n_mast_command\n' >> build/host/visible
 compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/runtime.o build/cpu.o \
   -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip \
   -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
-  -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers
+  -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework CoreServices
 compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
   -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
 # The kernel sets the __GUEST segment aside before anything else gets memory, so that programs find their usual
@@ -40,6 +42,9 @@ compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.
 compile -o "$app/Contents/MacOS/mast-host" host/guest-space.s "$version/Libraries/libmast.dylib" \
   -Wl,-segaddr,__GUEST,0x13a000000 -Wl,-segprot,__GUEST,-,- -Wl,-rpath,@executable_path/../../../../Libraries
 compile -o "$version/Helpers/mast" host/mast.s "$version/Libraries/libmast.dylib" -Wl,-rpath,@executable_path/../Libraries
+# Each app in ~/Applications/Mast is a copy of this, see host/bundles.m. It loads the framework that its Info.plist names.
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include -DMAST_APP_STUB host/app.m -o "$version/Helpers/mast-stub" \
+  -framework AppKit -framework UniformTypeIdentifiers
 
 cp include/mast.h "$version/Headers/"
 cp resources/Info.plist LICENSE "$version/Resources/"
@@ -64,5 +69,23 @@ sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENT
 sign "$version/Libraries/libmast.dylib"
 sign --entitlements "$work/entitlements.plist" "$app"
 sign --identifier framework.mast.command "$version/Helpers/mast"
+sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
 sign "$framework"
 codesign --verify --strict --deep "$framework"
+
+# Mast.app, beside the framework: what Finder opens .exe files with. It holds no runtime code; it calls mast_launch.
+mastapp=build/Mast.app
+rm -rf "$mastapp"
+mkdir -p "$mastapp/Contents/MacOS" "$mastapp/Contents/Resources" "$work/Mast.iconset"
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include host/app.m -o "$mastapp/Contents/MacOS/Mast" \
+  -framework AppKit -framework UniformTypeIdentifiers
+for size in 16 32 128 256 512; do
+  sips -z $size $size assets/mast-icon.png --out "$work/Mast.iconset/icon_${size}x${size}.png" > /dev/null
+  sips -z $((size * 2)) $((size * 2)) assets/mast-icon.png --out "$work/Mast.iconset/icon_${size}x${size}@2x.png" > /dev/null
+done
+iconutil -c icns "$work/Mast.iconset" -o "$mastapp/Contents/Resources/Mast.icns"
+cp host/MastApp.plist "$mastapp/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string "${identifier#*.}.app" "$mastapp/Contents/Info.plist"
+xattr -cr "$mastapp"
+sign "$mastapp"
+codesign --verify --strict "$mastapp"

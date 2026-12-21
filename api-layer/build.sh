@@ -18,6 +18,11 @@ export ANTT="$root/build/cargo/release/antt" JOBS="${JOBS:-4}" WORK="$root/build
 # The guest's code calls the runtime, which calls the guest's window procedures, which call the runtime again: each
 # entry from C may use 4 MB of a guest thread's stack (32 or 64 MB), not Rattle's default 128 KB.
 export RATTLE_STACK_PAGES="${RATTLE_STACK_PAGES:-1024}"
+# Each run of antt that writes arm64 code loads the whole program first, about 1.6 s and 1 GB, and then takes about
+# 4 ms an item: 120 items a run make that step about five times faster than 24, at about 1.3 GB a run.
+export RATTLE_ARM64_BATCH="${RATTLE_ARM64_BATCH:-120}"
+# A build in which an item of the crate's own was skipped stops before its code is made.
+export RATTLE_STOP_ON_SKIP="${RATTLE_STOP_ON_SKIP-$name::}"
 core="$root/build/stage0-core"
 
 rm -rf "$WORK"
