@@ -78,30 +78,41 @@ impl Unit {
         }
         if self.control & (UNDERFLOW << 7) == 0 && (what == MULTIPLY || what == DIVIDE)
             && magnitude(result, double) <= quiet_bit(double) << 1 && self.cpu.get(RAISED) & INEXACT != 0 {
-            // The same for an underflow, with a greater exponent.
+            // The same for an underflow: x86 rounds it as if its exponent were far greater, so it is inexact only if
+            // the operands' fractions make it so.
             let flags = self.cpu.get(RAISED);
-            let much = if double { 0x5FE0000000000000 } else { 0x5F800000 };
-            let (small, other) = if what == MULTIPLY && magnitude(y, double) < magnitude(x, double) { (y, x) } else { (x, y) };
-            let larger = host::float((MULTIPLY << 1) | double as u64, small, much, 0, self.cpu.at);
-            host::float((what << 1) | double as u64, larger, other, self.mode(), self.cpu.at);
+            let (p, q) = (self.fraction(x, double), self.fraction(y, double));
+            host::float((what << 1) | double as u64, p, q, self.mode(), self.cpu.at);
             self.cpu.set(RAISED, (flags & !INEXACT) | (self.cpu.get(RAISED) & INEXACT));
         }
         self.finish(result, if is_denormal(x, double) || is_denormal(y, double) { DENORMAL } else { 0 }, double)
     }
 
     /// Where an overflow isn't masked, the result is only inexact if it would be with a wider exponent. The host
-    /// always says it is. The same on operands with smaller exponents tells.
+    /// always says it is. The same on operands with smaller exponents tells: for a sum, both less by the same; for a
+    /// product or quotient, both between 1 and 2, since then only their fractions decide whether it rounds.
     fn exact_overflow(&self, what: u64, x: u64, y: u64, double: bool) {
         let unit = quiet_bit(double) << 1;
         let less = |v: u64, by: u64| if magnitude(v, double) > by.wrapping_mul(unit) { v.wrapping_sub(by.wrapping_mul(unit)) } else { v };
-        let far = if double { 512 } else { 64 };
         let (p, q) = match what {
             ADD | SUBTRACT => (less(x, 2), less(y, 2)),
-            MULTIPLY => if magnitude(x, double) > magnitude(y, double) { (less(x, far), y) } else { (x, less(y, far)) },
-            _ => (less(x, far), y),
+            _ => (self.fraction(x, double), self.fraction(y, double)),
         };
         host::float((what << 1) | double as u64, p, q, self.mode(), self.cpu.at);
         self.cpu.set(RAISED, OVERFLOW | (self.cpu.get(RAISED) & INEXACT));
+    }
+
+    /// A finite number that isn't 0 with its exponent made 0, so between 1 and 2, keeping its sign. A denormal one is
+    /// first made normal, exactly.
+    fn fraction(&self, v: u64, double: bool) -> u64 {
+        let size = magnitude(v, double);
+        if size == 0 || size >= infinity(double) { return v; }
+        let unit = quiet_bit(double) << 1;
+        let v = if size < unit {
+            host::float((MULTIPLY << 1) | double as u64, v, if double { 0x4340000000000000 } else { 0x4B800000 }, 0, self.cpu.at)
+        } else { v };
+        let one = if double { 0x3FF0000000000000 } else { 0x3F800000 };
+        (v & sign(double)) | one | (v & unit.wrapping_sub(1))
     }
 
     /// The result of rounding, with the exceptions of its operands.
