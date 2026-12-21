@@ -5,8 +5,10 @@ their x86-64 code to arm64, and answers their Windows API calls with arm64 code 
 and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code and never Rosetta.
 
 The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestones
-M0 and M1 of it: the foundations, and console programs for x86-64 run in containers, through an interpreter.
-[What M0 showed](docs/m0.md), [what M1 has and lacks](docs/m1.md).
+M0 to M2 of it: the foundations; console programs for x86-64 run in containers; and a translator, ahead of time and
+just in time, with a simulation theorem for its register templates, that runs a Windows build of Clang, 7-Zip's
+command line and zstd. [What M0 showed](docs/m0.md), [what M1 has and lacks](docs/m1.md),
+[what M2 has and lacks](docs/m2.md).
 
 ```sh
 build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
@@ -15,12 +17,12 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, con
 | Folder | What it has |
 | --- | --- |
 | `runtime/` | The loader, the NT layer and the Windows API of Tier 0, in Rattle, and its tests under fake effects |
-| `cpu/` | The interpreter of x86-64 code, in Rattle, its decode tables from Rattle's x86 model, and its test |
+| `cpu/` | The interpreter of x86-64 code and the translator to arm64, in Rattle, the decode tables from Rattle's x86 model, the tests, and the simulation theorem in Lean (`cpu/proof`) |
 | `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; and how the framework is put together |
 | `include/` | `mast.h`, the framework's C API |
 | `signatures/` | The signature table: one row for each export of each DLL. See its [README](signatures/README.md) |
 | `resources/` | The system layer's registry and files |
-| `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, and M1's exit test |
+| `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, the translator's programs, and the exit tests of M1 and M2 (`tests/corpus`, with programs downloaded to `build/corpus`) |
 | `api-layer/` | How Rattle code is compiled, and M0's test of it |
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
 | `tools/` | Scripts to set up |
