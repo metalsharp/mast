@@ -151,8 +151,13 @@ static void keys() {
     NCryptFreeObject(prov);
 }
 
-// A request by TLS to a server on this Mac. `manual` leaves the certificate, which nobody trusts, to this program.
-static void request(int port, bool manual, bool good_name) {
+// SCH_CREDENTIALS, the structure of programs that know of TLS 1.3, which not every version of the headers has.
+struct Parameters { DWORD ids; void *names; DWORD disabled, suites; void *list; DWORD flags; };
+struct Newer { DWORD version, format, certificates; PCCERT_CONTEXT *own; HCERTSTORE root; DWORD mappers; void **mapper; DWORD life, flags, count; Parameters *parameters; };
+
+// A request by TLS to a server on this Mac. `manual` leaves the certificate, which nobody trusts, to this program, and `newest`
+// asks for TLS 1.3.
+static void request(int port, bool manual, bool good_name, bool newest) {
     static SecurityFunctionTableW *f;
     f = InitSecurityInterfaceW();
     CHECK(f && f->InitializeSecurityContextW && f->EncryptMessage && f->DecryptMessage);
@@ -163,7 +168,10 @@ static void request(int port, bool manual, bool good_name) {
     c.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | (manual ? SCH_CRED_MANUAL_CRED_VALIDATION : SCH_CRED_AUTO_CRED_VALIDATION);
     CredHandle cred;
     TimeStamp ts;
-    IS(f->AcquireCredentialsHandleW(NULL, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &c, NULL, NULL, &cred, &ts), SEC_E_OK);
+    Newer n = {};
+    n.version = 5;
+    n.flags = c.dwFlags;
+    IS(f->AcquireCredentialsHandleW(NULL, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, newest ? (void *)&n : &c, NULL, NULL, &cred, &ts), SEC_E_OK);
     SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a = {};
     a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -199,7 +207,7 @@ static void request(int port, bool manual, bool good_name) {
     IS(z.cbMaximumMessage, 16384);
     SecPkgContext_ConnectionInfo about;
     IS(f->QueryContextAttributesW(&ctx, SECPKG_ATTR_CONNECTION_INFO, &about), SEC_E_OK);
-    IS(about.dwProtocol, SP_PROT_TLS1_2_CLIENT);
+    IS(about.dwProtocol, newest ? 0x2000 : SP_PROT_TLS1_2_CLIENT);
     CHECK(about.dwCipherStrength >= 128);
 
     PCCERT_CONTEXT cert = NULL;
@@ -252,7 +260,7 @@ static void request(int port, bool manual, bool good_name) {
         in = rest;
     }
     CHECK(r == SEC_I_CONTEXT_EXPIRED || r == SEC_E_OK || r == SEC_E_INCOMPLETE_MESSAGE);
-    CHECK(text.find("200 ok") != std::string::npos && text.find("TLSv1.2") != std::string::npos);
+    CHECK(text.find("200 ok") != std::string::npos && text.find(newest ? "TLSv1.3" : "TLSv1.2") != std::string::npos);
     DWORD shut = SCHANNEL_SHUTDOWN;
     SecBuffer t = { sizeof shut, SECBUFFER_TOKEN, &shut };
     SecBufferDesc td = { SECBUFFER_VERSION, 1, &t };
@@ -268,9 +276,11 @@ static void request(int port, bool manual, bool good_name) {
 static void tls(int port) {
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
-    request(port, true, true);
-    request(port, true, false);
-    request(port, false, true);
+    for (bool newest : { false, true }) {
+        request(port, true, true, newest);
+        request(port, true, false, newest);
+        request(port, false, true, newest);
+    }
     CredHandle c;
     TimeStamp t;
     IS(AcquireCredentialsHandleA(NULL, (LPSTR)"NTLM", SECPKG_CRED_OUTBOUND, NULL, NULL, NULL, NULL, &c, &t), SEC_E_SECPKG_NOT_FOUND);

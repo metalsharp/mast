@@ -14,6 +14,8 @@ cd "$root"
 framework=build/mast.framework
 version=$framework/Versions/A
 app=$version/Helpers/mast-host.app
+# What third_party/build.sh made: GnuTLS, SDL, FFmpeg and the others, see third_party_licensing.md.
+third=${MAST_THIRD_PARTY:-$root/build/third_party}
 compile() { clang -target arm64-apple-macos27.0 "$@"; }
 
 rm -rf build/host "$framework"
@@ -29,6 +31,7 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/bundles.m -o build
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
 compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
+compile -Wall -Werror -O2 -I "$third/native/include" -c host/tls.c -o build/host/tls.o
 compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
 compile -Wall -Werror -O2 -c host/sockets.c -o build/host/sockets.o
 compile -Wall -Werror -O2 -c host/share.c -o build/host/share.o
@@ -63,6 +66,8 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include -DMAST_APP_STUB
 # folder that has a folder for each, as this one has.
 bash bridges/build.sh "$version/Bridges"
 [ -z "${MAST_MORE_BRIDGES:-}" ] || cp -R "$MAST_MORE_BRIDGES"/. "$version/Bridges/"
+
+bash third_party/bundle.sh "$third" "$version"
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist LICENSE "$version/Resources/"
@@ -100,6 +105,7 @@ cp "$MAST_PROFILE" "$app/Contents/embedded.provisionprofile"
 xattr -cr "$framework"
 sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$@" 2>&1 | grep -v 'replacing existing signature' || true; }
 sign "$version/Libraries/libmast.dylib"
+for library in "$version"/Libraries/Bundled/*.dylib; do sign "$library"; done
 for library in "$version"/Bridges/*/*.dylib; do sign "$library"; done
 sign --entitlements "$work/entitlements.plist" "$app"
 # The same again for games: Game Mode is for the process that owns the window, by what its own app says of itself.

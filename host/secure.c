@@ -1,14 +1,13 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// The Mac's Security for the runtime: TLS connections whose bytes the program carries itself, as with Schannel, the
-// trust in chains of certificates, keys of two parts, and AES-GCM. One call for all, by the numbers of runtime/src/secure.rt.
+// The Mac's Security for the runtime: the trust in chains of certificates, keys of two parts, and AES-GCM; and TLS,
+// which host/tls.c does. One call for all, by the numbers of runtime/src/secure.rt.
 // Nothing here waits for a socket or the main thread. Asking for trust can take as long as the network does, so the
 // runtime lets its lock go around it.
 
 #include <CommonCrypto/CommonCrypto.h>
 #include <Security/Security.h>
-#include <Security/SecureTransport.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,104 +22,10 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "tls.h"
 
 #define P(x) ((void *)(uintptr_t)(x))
 #define N(x) ((uint64_t)(uintptr_t)(x))
-
-// TLS.
-
-typedef struct {
-    SSLContextRef ssl;
-    const uint8_t *in;       // what the peer sent and the connection hasn't read, only during a call
-    size_t in_size;
-    uint8_t *out;            // what the peer shall get
-    size_t out_size, out_room;
-    SecTrustRef trust;
-    int asked;               // whether the server wants a certificate of the client's
-} session;
-
-static OSStatus take(SSLConnectionRef c, void *to, size_t *size) {
-    session *s = (session *)c;
-    size_t n = *size < s->in_size ? *size : s->in_size;
-    memcpy(to, s->in, n);
-    s->in += n;
-    s->in_size -= n;
-    OSStatus r = n == *size ? noErr : errSSLWouldBlock;
-    *size = n;
-    return r;
-}
-static OSStatus hand(SSLConnectionRef c, const void *from, size_t *size) {
-    session *s = (session *)c;
-    if (s->out_size + *size > s->out_room) {
-        size_t room = 2 * (s->out_size + *size);
-        uint8_t *more = realloc(s->out, room);
-        if (!more) return errSecAllocate;
-        s->out = more;
-        s->out_room = room;
-    }
-    memcpy(s->out + s->out_size, from, *size);
-    s->out_size += *size;
-    return noErr;
-}
-static void end(session *s) {
-    if (s->ssl) CFRelease(s->ssl);
-    if (s->trust) CFRelease(s->trust);
-    free(s->out);
-    free(s);
-}
-// A client's connection to the host of that name, with versions from SSLProtocol's numbers.
-static session *begin(const char *host, size_t size, uint64_t least, uint64_t most) {
-    session *s = calloc(1, sizeof *s);
-    if (!s) return NULL;
-    s->ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
-    if (!s->ssl || SSLSetIOFuncs(s->ssl, take, hand) || SSLSetConnection(s->ssl, s)
-        || SSLSetProtocolVersionMin(s->ssl, (SSLProtocol)least) || SSLSetProtocolVersionMax(s->ssl, (SSLProtocol)most)
-        || SSLSetSessionOption(s->ssl, kSSLSessionOptionBreakOnServerAuth, true)
-        || SSLSetSessionOption(s->ssl, kSSLSessionOptionBreakOnCertRequested, true)
-        || (size && SSLSetPeerDomainName(s->ssl, host, size))) { end(s); return NULL; }
-    // One record for each write, as EncryptMessage makes.
-    SSLSetSessionOption(s->ssl, kSSLSessionOptionSendOneByteRecord, false);
-    return s;
-}
-// Goes on with the handshake: 0 when it is done, 1 when more must come from the server, 2 when the server's certificates
-// are there to be looked at, after which the next call goes on, or the error as 32 bits. `used` gets what was read.
-static uint64_t step(session *s, const uint8_t *in, size_t size, uint64_t *used) {
-    s->in = in;
-    s->in_size = size;
-    OSStatus r;
-    do {
-        r = SSLHandshake(s->ssl);
-        // Without a certificate the client says that it has none, and the server decides.
-        if (r == errSSLClientCertRequested) s->asked = 1;
-    } while (r == errSSLClientCertRequested);
-    *used = size - s->in_size;
-    s->in = NULL;
-    s->in_size = 0;
-    if (r == errSSLServerAuthCompleted) {
-        if (s->trust) CFRelease(s->trust);
-        s->trust = NULL;
-        SSLCopyPeerTrust(s->ssl, &s->trust);
-        return 2;
-    }
-    return r == noErr ? 0 : r == errSSLWouldBlock ? 1 : (uint32_t)r;
-}
-// The text in one record. The status: 0, 1 if it had none, 2 if the peer closed, or the error.
-static uint64_t open_record(session *s, const uint8_t *in, size_t size, uint8_t *to, size_t room, uint64_t *status) {
-    s->in = in;
-    s->in_size = size;
-    size_t whole = 0;
-    OSStatus r = noErr;
-    while (whole < room) {
-        size_t n = 0;
-        r = SSLRead(s->ssl, to + whole, room - whole, &n);
-        whole += n;
-        if (r != noErr || n == 0) break;
-    }
-    s->in = NULL;
-    s->in_size = 0;
-    *status = whole || r == noErr ? 0 : r == errSSLWouldBlock ? 1 : r == errSSLClosedGraceful ? 2 : (uint32_t)r;
-    return whole;
-}
 
 // Trust.
 
@@ -641,53 +546,10 @@ static uint64_t gcm(const gcm_call *c) {
 typedef struct { uint64_t password, password_size, salt, salt_size, hash, rounds, to, size; } derive_call;
 
 uint64_t mast_secure(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
-    session *s = P(a);
+    if (what < 12) return mast_tls(what, a, b, c, d, e, f);
     verdict *v = P(a);
     SecKeyRef key = P(a);
     switch (what) {
-    case 1: return N(begin(P(a), b, c, d));
-    case 2: end(s); return 0;
-    case 3: return step(s, P(b), c, P(d));
-    case 4: {
-        uint64_t size = s->out_size;
-        if (b && size <= c) { memcpy(P(b), s->out, size); s->out_size = 0; }
-        return size;
-    }
-    case 5: return open_record(s, P(b), c, P(d), e, P(f));
-    case 6: { size_t done = 0; OSStatus r = SSLWrite(s->ssl, P(b), c, &done); return r ? (uint32_t)r : done == c ? 0 : (uint32_t)errSSLInternal; }
-    case 7: return (uint32_t)SSLClose(s->ssl);
-    case 8: {
-        SSLProtocol p = kSSLProtocolUnknown;
-        SSLCipherSuite suite = 0;
-        if (b == 0) { SSLGetNegotiatedProtocolVersion(s->ssl, &p); return (uint64_t)p; }
-        if (b == 1) { SSLGetNegotiatedCipher(s->ssl, &suite); return suite; }
-        return (uint64_t)s->asked;
-    }
-    case 9: return certificate(s->trust, b, P(c), d);
-    // The protocols above TLS that the client speaks, each with its length before it, as the extension has them.
-    case 10: {
-        CFMutableArrayRef names = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-        const uint8_t *p = P(b);
-        for (uint64_t i = 0; i < c && i + 1 + p[i] <= c; i += 1 + p[i]) {
-            CFStringRef n = CFStringCreateWithBytes(NULL, p + i + 1, p[i], kCFStringEncodingASCII, false);
-            if (n) { CFArrayAppendValue(names, n); CFRelease(n); }
-        }
-        OSStatus r = SSLSetALPNProtocols(s->ssl, names);
-        CFRelease(names);
-        return (uint32_t)r;
-    }
-    case 11: {
-        CFArrayRef names = NULL;
-        char text[256];
-        uint64_t size = 0;
-        if (SSLCopyALPNProtocols(s->ssl, &names) || !names) return 0;
-        if (CFArrayGetCount(names) && CFStringGetCString(CFArrayGetValueAtIndex(names, 0), text, sizeof text, kCFStringEncodingASCII)) {
-            size = strlen(text);
-            if (size <= c) memcpy(P(b), text, size);
-        }
-        CFRelease(names);
-        return size;
-    }
     case 20: return N(judge(P(a), b, P(c), d, P(e), f));
     case 21: return v->error;
     case 22: return certificate(v->trust, b, P(c), d);

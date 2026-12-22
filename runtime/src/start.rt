@@ -90,6 +90,8 @@ pub fn start(count: u64, arguments: u64, environment: u64) -> u64 {
     };
     if registry::load(&s, hive, own).is_err() { give_up(&s, b"the registry of the container at ", container, b" isn't one", CANNOT_START); }
     s.close(hive);
+    // The lock says that a program runs in the container. One that only translates for later is no reason to keep it: LOCK_UN.
+    if crate::translations::translating(environment) { host::flock(s.p(HIVE) - 1, 8); }
     crate::machine::describe(&s);
 
     // A program in the container is on C:, and any other is on D:.
@@ -185,10 +187,11 @@ fn run(s: &Mac, path: Wide, program: u64, work: bool, arguments: u64, count: u64
     let found = match crate::file::find(s, spot.drive, spot.path) { Ok(f) => f, Err(_) => give_up(s, b"there is no program at ", program, b"", OBJECT_NAME_NOT_FOUND) };
     let file = match s.open(found.root, found.path, O_READ) { Ok(f) => f, Err(_) => give_up(s, b"the program can't be read: ", program, b"", ACCESS_DENIED) };
     let read = pe::read_headers(s, file);
+    let narrow = match read { Ok((h, b)) => pe::is_narrow(s, file, &h, b), Err(_) => false };
     s.close(file);
     let Ok((h, _)) = read else { give_up(s, b"this is no Windows program: ", program, b"", INVALID_IMAGE_FORMAT) };
     if h.library { give_up(s, b"this is a DLL, and not a program: ", program, b"", INVALID_IMAGE_FORMAT); }
-    if h.machine == 0x14C && !h.managed { crate::narrow_process::begin(s, if h.large { 0xFFFF0000 } else { 0x7FFE0000 }); }
+    if narrow { crate::narrow_process::begin(s, if h.large { 0xFFFF0000 } else { 0x7FFE0000 }); }
     process::set_up(s)?;
     process::set_up_thread(s, h.stack, h.stack_commit, (s.id() & !3) + 4)?;
     s.set_p(STACK_RESERVE, h.stack);
@@ -221,7 +224,12 @@ fn go(s: &Mac, m: u64) -> Answer {
     let status = module::begin(s, m)?;
     crate::loader_lock::leave(s)?;
     if status != 0 { return Ok(status); }
-    let entry = peek(m + module::ENTRY);
+    let mut entry = peek(m + module::ENTRY);
+    // What a program of .NET's own code has as its entry point is a jump to this, for processors that need one.
+    if peek(m + module::STATE) & module::ONLY_IL != 0 {
+        let base = crate::k_base::load_library(s, ascii(s, b"mscoree.dll"), 0)?;
+        entry = match module::at_base(s, base) { Some(core) => module::own(s, core, b"_CorExeMain"), None => 0 };
+    }
     if entry == 0 { return Ok(INVALID_IMAGE_FORMAT); }
     // The first function of a thread gets the PEB, and what it returns ends the process.
     let first = if s.narrow() { crate::narrow_process::peb(s) } else { s.p(PEB) };

@@ -86,6 +86,43 @@ static void xinput() {
     IS(XInputGetState(0, &s), ERROR_DEVICE_NOT_CONNECTED);
 }
 
+static BOOL CALLBACK count_devices(const DIDEVICEINSTANCEW *i, void *p) { if (i->guidProduct.Data1 == 0x028E045E) ++*(int *)p; return DIENUM_CONTINUE; }
+// The controllers that the Mac's own framework leaves out: a Steam Controller, an Xbox 360 one with a cable, and an 8BitDo.
+static void controllers() {
+    XINPUT_STATE s;
+    IS(XInputGetState(0, &s), 0);
+    IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_DPAD_LEFT);
+    CHECK(s.Gamepad.sThumbLX == 32767 && s.Gamepad.sThumbLY == 32767 && s.Gamepad.sThumbRX == -5000 && s.Gamepad.sThumbRY == -5001);
+    CHECK(s.Gamepad.bLeftTrigger == 255 && s.Gamepad.bRightTrigger == 0);
+    IS(XInputGetState(1, &s), 0);
+    IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
+    CHECK(s.Gamepad.bRightTrigger == 127 && !s.Gamepad.sThumbLX && !s.Gamepad.sThumbLY && !s.Gamepad.sThumbRX && !s.Gamepad.sThumbRY);
+    IS(XInputGetState(2, &s), 0);
+    IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_RIGHT_SHOULDER);
+    IS(XInputGetState(3, &s), ERROR_DEVICE_NOT_CONNECTED);
+    XINPUT_CAPABILITIES c;
+    for (DWORD i = 0; i < 3; i++) { IS(XInputGetCapabilities(i, 0, &c), 0); CHECK(c.Vibration.wLeftMotorSpeed); }
+    IDirectInput8W *d;
+    OK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void **)&d, NULL));
+    int count = 0;
+    OK(d->EnumDevices(DI8DEVCLASS_GAMECTRL, count_devices, &count, DIEDFL_ATTACHEDONLY));
+    IS(count, 3);
+    d->Release();
+    XINPUT_VIBRATION v = { 40000, 2000 };
+    IS(XInputSetState(1, &v), 0);
+    Sleep(50);
+    v = { 0, 0 };
+    IS(XInputSetState(1, &v), 0);
+    Sleep(50);
+    CHECK(get(pads + "-sdl.motors") == "045e:028e 40000 2000\n045e:028e 0 0\n");
+    // One goes, and the others keep their places.
+    put(pads + "-sdl", "28de 1102 0 0 0 0 0 0 0\n2dc8 6001 1 0 0 0 0 0 0\n");
+    Sleep(600);
+    IS(XInputGetState(1, &s), ERROR_DEVICE_NOT_CONNECTED);
+    IS(XInputGetState(0, &s), 0); IS(s.Gamepad.wButtons, 0);
+    IS(XInputGetState(2, &s), 0); IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_A);
+}
+
 static LRESULT CALLBACK plain(HWND w, UINT m, WPARAM a, LPARAM l) { return DefWindowProcW(w, m, a, l); }
 static HWND window(WNDPROC p, bool shown = true) {
     WNDCLASSW c = {}; c.lpfnWndProc = p; c.hInstance = GetModuleHandleW(NULL); c.lpszClassName = L"input"; c.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
@@ -236,6 +273,15 @@ static void rawinput() {
 static const char stick[] = "05 01 09 04 a1 01 85 03 09 01 a1 00 09 30 09 31 16 00 fe 26 ff 01 75 0a 95 02 81 02 c0 09 36 15 00 26 ff 00 75 08 95 01 81 02 "
     "09 39 15 00 25 07 35 00 46 3b 01 65 14 75 04 95 01 81 42 05 09 19 01 29 06 15 00 25 01 75 01 95 06 81 02 95 02 81 03 "
     "85 04 06 00 ff 09 20 15 00 26 ff 00 75 08 95 02 91 02 85 05 09 21 95 04 b1 02 c0";
+// Another process opens the device while the first one has it.
+static bool opens(const WCHAR *path) {
+    GUID g;
+    HidD_GetHidGuid(&g);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+    HIDD_ATTRIBUTES a = { sizeof a };
+    if (h == INVALID_HANDLE_VALUE) printf("hid: the second process has error %lu\n", GetLastError());
+    return h != INVALID_HANDLE_VALUE && HidD_GetAttributes(h, &a) && a.VendorID == 0x1234;
+}
 static void hid_device() {
     // X -512, Y 511, throttle 200, hat 2, buttons 1 and 6.
     auto text = [](int x, int y, int t, int hat, int buttons) {
@@ -337,6 +383,16 @@ static void hid_device() {
     pump(100);
     CHECK(raw_hid >= 1 && raw_report[0] == 3 && raw_report[5] == 2);
     HidD_FreePreparsedData(p);
+    WCHAR me[MAX_PATH];
+    GetModuleFileNameW(NULL, me, MAX_PATH);
+    std::wstring line = L"\"" + std::wstring(me) + L"\" opens \"" + path + L"\"";
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    CHECK(CreateProcessW(me, &line[0], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    DWORD code = 9;
+    WaitForSingleObject(pi.hProcess, 20000);
+    GetExitCodeProcess(pi.hProcess, &code); IS(code, 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     CloseHandle(h);
     put(hid, "");
     // Unplugged.
@@ -451,8 +507,9 @@ static void olddinput() {
 }
 
 int main(int count, char **a) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device }, { "devices", devices }, { "olddinput", olddinput } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "controllers", controllers }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device }, { "devices", devices }, { "olddinput", olddinput } };
     if (count < 3) return 2;
+    if (!strcmp(a[1], "opens")) return !opens(std::wstring(a[2], a[2] + strlen(a[2])).c_str());
     pads = std::string(a[2]) + "\\pads";
     hid = std::string(a[2]) + "\\hid";
     for (auto &t : all) if (!strcmp(a[1], t.name)) { t.run(); printf("%s: done, %d failed\n", t.name, failures); }

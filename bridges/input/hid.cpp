@@ -20,6 +20,7 @@
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 #include "hid.hpp"
+#include "sdl.hpp"
 #include "sources.hpp"
 
 namespace hid {
@@ -564,7 +565,7 @@ BYTE HidD_FlushQueue(HANDLE h) {
 
 std::vector<std::shared_ptr<Source>> hid_sources() {
     std::vector<std::shared_ptr<Source>> v;
-    for (auto &d : hid::devices()) if (d->source && !d->source->controls.empty()) v.push_back(d->source);
+    for (auto &d : hid::devices()) if (d->source && !d->source->controls.empty() && !sdl::serves(d->vendor, d->model)) v.push_back(d->source);
     return v;
 }
 #define D(name) MBI_EXPORT(name, hid::name)

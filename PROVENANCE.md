@@ -210,6 +210,10 @@ Besides the pages:
 | `_controlfp_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/controlfp-s) | 2 fields | Waits | Waits |
 | `_copysign` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/copysign-copysignf-copysignl-copysign-copysignf-copysignl) | – | Waits | Waits |
 | `_copysignf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/copysign-copysignf-copysignl-copysign-copysignf-copysignl) | – | Waits | Waits |
+| `_CorDllMain` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/cordllmain-function) | – | Waits | Waits |
+| `_CorExeMain` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corexemain-function) | – | Waits | Waits |
+| `_CorImageUnloading` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corimageunloading-function) | – | Waits | Waits |
+| `_CorValidateImage` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corvalidateimage-function) | – | Waits | Waits |
 | `_cprintf` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `_cprintf_l` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `_cprintf_p` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
@@ -1157,6 +1161,7 @@ Besides the pages:
 | `c32rtomb` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/c16rtomb-c32rtomb1) | 4 fields | Waits | Waits |
 | `CalculatePopupWindowPosition` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-calculatepopupwindowposition) | – | Waits | Waits |
 | `CallbackMayRunLong` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pool.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-callbackmayrunlong) | – | Waits | Waits |
+| `CallFunctionShim` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/callfunctionshim-function) | – | Waits | Waits |
 | `CallMsgFilterA` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-callmsgfiltera) | – | Waits | Waits |
 | `CallMsgFilterW` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-callmsgfilterw) | – | Waits | Waits |
 | `CallNamedPipeA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/named_pipe.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-callnamedpipea) | – | Waits | Waits |
@@ -1405,6 +1410,8 @@ Besides the pages:
 | `CloseTrace` | advapi32.dll | implemented | `runtime/src/advapi_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-closetrace) | – | Waits | Waits |
 | `CloseWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-closewindow) | – | Waits | Waits |
 | `CloseWindowStation` | user32.dll | implemented | `runtime/src/desktops.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-closewindowstation) | – | Waits | Waits |
+| `CLRCreateInstance` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/clrcreateinstance-function) | – | Waits | Waits |
+| `ClrCreateManagedInstance` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/clrcreatemanagedinstance-function) | – | Waits | Waits |
 | `CLSIDFromProgID` | ole32.dll | implemented | `runtime/src/dragdrop.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-clsidfromprogid) | – | Waits | Waits |
 | `CLSIDFromProgIDEx` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-clsidfromprogidex) | – | Waits | Waits |
 | `CLSIDFromString` | ole32.dll | implemented | `runtime/src/dragdrop.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-clsidfromstring) | – | Waits | Waits |
@@ -1427,6 +1434,7 @@ Besides the pages:
 | `CoDisconnectContext` | ole32.dll | implemented | `runtime/src/marshal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-codisconnectcontext) | – | Waits | Waits |
 | `CoDisconnectObject` | ole32.dll | implemented | `runtime/src/marshal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-codisconnectobject) | – | Waits | Waits |
 | `CoDosDateTimeToFileTime` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-codosdatetimetofiletime) | – | Waits | Waits |
+| `CoEEShutDownCOM` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/coeeshutdowncom-function) | – | Waits | Waits |
 | `CoEnableCallCancellation` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coenablecallcancellation) | – | Waits | Waits |
 | `CoFileTimeNow` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-cofiletimenow) | – | Waits | Waits |
 | `CoFileTimeToDosDateTime` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-cofiletimetodosdatetime) | – | Waits | Waits |
@@ -1463,6 +1471,8 @@ Besides the pages:
 | `CoImpersonateClient` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coimpersonateclient) | – | Waits | Waits |
 | `CoIncrementMTAUsage` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage) | – | Waits | Waits |
 | `CoInitialize` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitialize) | – | Waits | Waits |
+| `CoInitializeCor` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/coinitializecor-function) | – | Waits | Waits |
+| `CoInitializeEE` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/coinitializeee-function) | – | Waits | Waits |
 | `CoInitializeEx` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex) | – | Waits | Waits |
 | `CoInitializeSecurity` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializesecurity) | – | Waits | Waits |
 | `CoInstall` | ole32.dll | partial | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-coinstall) | – | Waits | Waits |
@@ -1563,6 +1573,11 @@ Besides the pages:
 | `CoQueryAuthenticationServices` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coqueryauthenticationservices) | – | Waits | Waits |
 | `CoQueryClientBlanket` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coqueryclientblanket) | – | Waits | Waits |
 | `CoQueryProxyBlanket` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coqueryproxyblanket) | – | Waits | Waits |
+| `CorBindToCurrentRuntime` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corbindtocurrentruntime-function) | – | Waits | Waits |
+| `CorBindToRuntime` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corbindtoruntime-function) | – | Waits | Waits |
+| `CorBindToRuntimeByCfg` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corbindtoruntimebycfg-function) | – | Waits | Waits |
+| `CorBindToRuntimeEx` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corbindtoruntimeex-function) | – | Waits | Waits |
+| `CorBindToRuntimeHost` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corbindtoruntimehost-function) | – | Waits | Waits |
 | `CoRegisterActivationFilter` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-coregisteractivationfilter) | – | Waits | Waits |
 | `CoRegisterChannelHook` | ole32.dll | partial | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-coregisterchannelhook) | – | Waits | Waits |
 | `CoRegisterClassObject` | ole32.dll | partial | `runtime/src/classes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coregisterclassobject) | – | Waits | Waits |
@@ -1578,6 +1593,9 @@ Besides the pages:
 | `CoRevokeClassObject` | ole32.dll | implemented | `runtime/src/classes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-corevokeclassobject) | – | Waits | Waits |
 | `CoRevokeInitializeSpy` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-corevokeinitializespy) | – | Waits | Waits |
 | `CoRevokeMallocSpy` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-corevokemallocspy) | – | Waits | Waits |
+| `CorExitProcess` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/corexitprocess-function) | – | Waits | Waits |
+| `CorIsLatestSvc` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `CorMarkThreadInThreadPool` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/cormarkthreadinthreadpool-function) | – | Waits | Waits |
 | `cos` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/cos-cosf-cosl) | 2 fields | Waits | Waits |
 | `CoSetCancelObject` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cosetcancelobject) | – | Waits | Waits |
 | `CoSetMessageDispatcher` | ole32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/messagedispatcherapi/nf-messagedispatcherapi-cosetmessagedispatcher) | – | Waits | Waits |
@@ -1593,6 +1611,8 @@ Besides the pages:
 | `CoTestCancel` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cotestcancel) | – | Waits | Waits |
 | `CoTreatAsClass` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-cotreatasclass) | – | Waits | Waits |
 | `CoUninitialize` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-couninitialize) | – | Waits | Waits |
+| `CoUninitializeCor` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/couninitializecor-function) | – | Waits | Waits |
+| `CoUninitializeEE` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/couninitializeee-function) | – | Waits | Waits |
 | `CoUnmarshalHresult` | ole32.dll | implemented | `runtime/src/marshal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-counmarshalhresult) | – | Waits | Waits |
 | `CoUnmarshalInterface` | ole32.dll | implemented | `runtime/src/marshal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-counmarshalinterface) | – | Waits | Waits |
 | `CountClipboardFormats` | user32.dll | implemented | `runtime/src/clipboard.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-countclipboardformats) | – | Waits | Waits |
@@ -2287,10 +2307,12 @@ Besides the pages:
 | `DlgDirSelectExA` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dlgdirselectexa) | – | Waits | Waits |
 | `DlgDirSelectExW` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dlgdirselectexw) | – | Waits | Waits |
 | `DllCanUnloadNow` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
+| `DllCanUnloadNow` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
 | `DllCanUnloadNow` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
 | `DllCanUnloadNow` | netprofm.dll | implemented | `runtime/src/netlist.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
 | `DllCanUnloadNow` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllcanunloadnow) | – | Waits | Waits |
 | `DllGetClassObject` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
+| `DllGetClassObject` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
 | `DllGetClassObject` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
 | `DllGetClassObject` | netprofm.dll | implemented | `runtime/src/netlist.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
 | `DllGetClassObject` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllgetclassobject) | – | Waits | Waits |
@@ -3059,6 +3081,9 @@ Besides the pages:
 | `GetConsoleTitleW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `GetConsoleWindow` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `GetConvertStg` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-getconvertstg) | – | Waits | Waits |
+| `GetCORRequiredVersion` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getcorrequiredversion-function) | – | Waits | Waits |
+| `GetCORSystemDirectory` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getcorsystemdirectory-function) | – | Waits | Waits |
+| `GetCORVersion` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getcorversion-function) | – | Waits | Waits |
 | `GetCPInfo` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getcpinfo) | 8 fields | Waits | Waits |
 | `GetCPInfoExA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getcpinfoexa) | – | Waits | Waits |
 | `GetCPInfoExW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getcpinfoexw) | – | Waits | Waits |
@@ -3204,6 +3229,7 @@ Besides the pages:
 | `GetFileTitleA` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getfiletitlea) | – | Waits | Waits |
 | `GetFileTitleW` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getfiletitlew) | – | Waits | Waits |
 | `GetFileType` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfiletype) | 2 fields | Waits | Waits |
+| `GetFileVersion` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getfileversion-function) | – | Waits | Waits |
 | `GetFileVersionInfoA` | kernelbase.dll, kernel32.dll, version.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-getfileversioninfoa) | 1 fields | Waits | Waits |
 | `GetFileVersionInfoExA` | kernelbase.dll, kernel32.dll, version.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-getfileversioninfoexa) | – | Waits | Waits |
 | `GetFileVersionInfoExW` | kernelbase.dll, kernel32.dll, version.dll | partial | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-getfileversioninfoexw) | – | Waits | Waits |
@@ -3496,6 +3522,7 @@ Besides the pages:
 | `GetProcessDefaultLayout` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getprocessdefaultlayout) | – | Waits | Waits |
 | `GetProcessDEPPolicy` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getprocessdeppolicy) | – | Waits | Waits |
 | `GetProcessDpiAwareness` | shcore.dll | partial | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellscalingapi/nf-shellscalingapi-getprocessdpiawareness) | – | Waits | Waits |
+| `GetProcessExecutableHeap` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `GetProcessGroupAffinity` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessgroupaffinity) | – | Waits | Waits |
 | `GetProcessHandleCount` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_power.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesshandlecount) | – | Waits | Waits |
 | `GetProcessHeap` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-getprocessheap) | – | Waits | Waits |
@@ -3541,10 +3568,14 @@ Besides the pages:
 | `GetRawInputDeviceInfoW` | user32.dll | implemented | `runtime/src/rawinput.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdeviceinfow) | – | Waits | Waits |
 | `GetRawInputDeviceList` | user32.dll | implemented | `runtime/src/rawinput.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdevicelist) | – | Waits | Waits |
 | `GetRawPointerDeviceData` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawpointerdevicedata) | – | Waits | Waits |
+| `GetRealProcAddress` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getrealprocaddress-function) | – | Waits | Waits |
 | `GetRecordInfoFromGuids` | oleaut32.dll | partial | `runtime/src/recordinfo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-getrecordinfofromguids) | – | Waits | Waits |
 | `GetRecordInfoFromTypeInfo` | oleaut32.dll | partial | `runtime/src/recordinfo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-getrecordinfofromtypeinfo) | – | Waits | Waits |
 | `GetRegionData` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getregiondata) | – | Waits | Waits |
 | `GetRegisteredRawInputDevices` | user32.dll | implemented | `runtime/src/rawinput.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getregisteredrawinputdevices) | – | Waits | Waits |
+| `GetRequestedRuntimeInfo` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getrequestedruntimeinfo-function) | – | Waits | Waits |
+| `GetRequestedRuntimeVersion` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getrequestedruntimeversion-function) | – | Waits | Waits |
+| `GetRequestedRuntimeVersionForCLSID` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getrequestedruntimeversionforclsid-function) | – | Waits | Waits |
 | `GetRestrictedErrorInfo` | combase.dll | implemented | `runtime/src/errorinfo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/roerrorapi/nf-roerrorapi-getrestrictederrorinfo) | – | Waits | Waits |
 | `GetRgnBox` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getrgnbox) | – | Waits | Waits |
 | `GetRoleTextA` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-getroletexta) | – | Waits | Waits |
@@ -3784,6 +3815,7 @@ Besides the pages:
 | `GetVersion` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getversion) | – | Waits | Waits |
 | `GetVersionExA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getversionexa) | – | Waits | Waits |
 | `GetVersionExW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getversionexw) | – | Waits | Waits |
+| `GetVersionFromProcess` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getversionfromprocess-function) | – | Waits | Waits |
 | `GetViewportExtEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getviewportextex) | – | Waits | Waits |
 | `GetViewportOrgEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getviewportorgex) | – | Waits | Waits |
 | `GetVolumeInformationA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolumeinformationa) | 2 fields | Waits | Waits |
@@ -4432,6 +4464,7 @@ Besides the pages:
 | `LoadLibraryA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibrarya) | 5 fields | Waits | Waits |
 | `LoadLibraryExA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexa) | – | Waits | Waits |
 | `LoadLibraryExW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw) | – | Waits | Waits |
+| `LoadLibraryShim` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/loadlibraryshim-function) | – | Waits | Waits |
 | `LoadLibraryW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryw) | – | Waits | Waits |
 | `LoadMenuA` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-loadmenua) | – | Waits | Waits |
 | `LoadMenuIndirectA` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-loadmenuindirecta) | – | Waits | Waits |
@@ -4442,6 +4475,8 @@ Besides the pages:
 | `LoadRegTypeLib` | oleaut32.dll | partial | `runtime/src/typelib.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-loadregtypelib) | – | Waits | Waits |
 | `LoadResource` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadresource) | – | Waits | Waits |
 | `LoadStringA` | kernelbase.dll, user32.dll | implemented | `runtime/src/icons.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi2/nf-libloaderapi2-loadstringa) | – | Waits | Waits |
+| `LoadStringRC` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/loadstringrc-function) | – | Waits | Waits |
+| `LoadStringRCEx` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/loadstringrcex-function) | – | Waits | Waits |
 | `LoadStringW` | kernelbase.dll, user32.dll | implemented | `runtime/src/icons.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi2/nf-libloaderapi2-loadstringw) | – | Waits | Waits |
 | `LoadTypeLib` | oleaut32.dll | partial | `runtime/src/typelib.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-loadtypelib) | – | Waits | Waits |
 | `LoadTypeLibEx` | oleaut32.dll | partial | `runtime/src/typelib.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-loadtypelibex) | – | Waits | Waits |
@@ -4465,6 +4500,7 @@ Besides the pages:
 | `LocateExtendedFeature` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | no page of its own | – | Waits | Waits |
 | `LocateLegacyContext` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | no page of its own | – | Waits | Waits |
 | `LocateXStateFeature` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-locatexstatefeature) | – | Waits | Waits |
+| `LockClrVersion` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/lockclrversion-function) | – | Waits | Waits |
 | `LockFile` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfile) | – | Waits | Waits |
 | `LockFileEx` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) | – | Waits | Waits |
 | `LockResource` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-lockresource) | – | Waits | Waits |
@@ -4667,6 +4703,8 @@ Besides the pages:
 | `MastClipData_GetDataHere` | ole32.dll | implemented | `runtime/src/oleclip.rt` | no page of its own | – | Waits | Waits |
 | `MastClipData_QueryGetData` | ole32.dll | implemented | `runtime/src/oleclip.rt` | no page of its own | – | Waits | Waits |
 | `MastClipData_SetData` | ole32.dll | implemented | `runtime/src/oleclip.rt` | no page of its own | – | Waits | Waits |
+| `MastClr_CreateInstance` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastClr_LockServer` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastComboBoxProc` | user32.dll | implemented | `runtime/src/controls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mastcomboboxproc) | – | Waits | Waits |
 | `MastComboExEditProc` | comctl32.dll | implemented | `runtime/src/comboex.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastcomboexeditproc) | – | Waits | Waits |
 | `MastComboExProc` | comctl32.dll | partial | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastcomboexproc) | – | Waits | Waits |
@@ -4682,6 +4720,8 @@ Besides the pages:
 | `MastContext_Reserved` | ole32.dll | implemented | `runtime/src/apartment.rt` | no page of its own | – | Waits | Waits |
 | `MastContext_SetCurrentLogicalThreadId` | ole32.dll | implemented | `runtime/src/apartment.rt` | no page of its own | – | Waits | Waits |
 | `MastContext_SetProperty` | ole32.dll | implemented | `runtime/src/apartment.rt` | no page of its own | – | Waits | Waits |
+| `MastControl_GetCLRManager` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastControl_SetAppDomainManagerType` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastCustomize_AddCheckButton` | shell32.dll | partial | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
 | `MastCustomize_AddComboBox` | shell32.dll | partial | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
 | `MastCustomize_AddControlItem` | shell32.dll | partial | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
@@ -4979,6 +5019,15 @@ Besides the pages:
 | `MastGlobals_RegisterInterfaceInGlobal` | ole32.dll | implemented | `runtime/src/marshal.rt` | no page of its own | – | Waits | Waits |
 | `MastGlobals_RevokeInterfaceFromGlobal` | ole32.dll | implemented | `runtime/src/marshal.rt` | no page of its own | – | Waits | Waits |
 | `MastHeaderProc` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastheaderproc) | – | Waits | Waits |
+| `MastHost_ExecuteApplication` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_ExecuteInAppDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_ExecuteInDefaultAppDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_GetCLRControl` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_GetCurrentAppDomainId` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_SetHostControl` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_Start` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_Stop` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastHost_UnloadAppDomain` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastHotkeyProc` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-masthotkeyproc) | – | Waits | Waits |
 | `MastInfoMaker_AddFuncDesc` | oleaut32.dll | implemented | `runtime/src/typelib.rt` | no page of its own | – | Waits | Waits |
 | `MastInfoMaker_AddImplType` | oleaut32.dll | implemented | `runtime/src/typelib.rt` | no page of its own | – | Waits | Waits |
@@ -5113,6 +5162,13 @@ Besides the pages:
 | `MastMdiClientProc` | user32.dll | implemented | `runtime/src/mdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mastmdiclientproc) | – | Waits | Waits |
 | `MastMenuProc` | user32.dll | implemented | `runtime/src/controls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mastmenuproc) | – | Waits | Waits |
 | `MastMessageProc` | user32.dll | implemented | `runtime/src/controls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mastmessageproc) | – | Waits | Waits |
+| `MastMeta_EnumerateInstalledRuntimes` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastMeta_EnumerateLoadedRuntimes` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastMeta_ExitProcess` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastMeta_GetRuntime` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastMeta_GetVersionFromFile` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastMeta_QueryLegacyV2RuntimeBinding` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastMeta_RequestRuntimeLoadedNotification` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastMf_Compare` | mfplat.dll | implemented | `runtime/src/mfattributes.rt` | no page of its own | – | Waits | Waits |
 | `MastMf_CompareItem` | mfplat.dll | implemented | `runtime/src/mfattributes.rt` | no page of its own | – | Waits | Waits |
 | `MastMf_CopyAllItems` | mfplat.dll | implemented | `runtime/src/mfattributes.rt` | no page of its own | – | Waits | Waits |
@@ -5283,9 +5339,18 @@ Besides the pages:
 | `MastNetPoint_GetConnectionPointContainer` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNetPoint_Unadvise` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNotifyStart` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifystart) | – | Waits | Waits |
-| `MastObject_AddRef` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_QueryInterface` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_Release` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_AddRef` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_QueryInterface` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_Release` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_Close` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_Count` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_CreateDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_CreateDomainEx` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_GetDefaultDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_MapFile` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_NextDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_Refuse` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_Thread` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastPagerProc` | comctl32.dll | partial | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastpagerproc) | – | Waits | Waits |
 | `MastPicture_get_Attributes` | oleaut32.dll | implemented | `runtime/src/picture.rt` | no page of its own | – | Waits | Waits |
 | `MastPicture_get_CurDC` | oleaut32.dll | implemented | `runtime/src/picture.rt` | no page of its own | – | Waits | Waits |
@@ -5308,6 +5373,7 @@ Besides the pages:
 | `MastPictureStream_IsDirty` | oleaut32.dll | implemented | `runtime/src/picture.rt` | no page of its own | – | Waits | Waits |
 | `MastPictureStream_Load` | oleaut32.dll | implemented | `runtime/src/picture.rt` | no page of its own | – | Waits | Waits |
 | `MastPictureStream_Save` | oleaut32.dll | partial | `runtime/src/picture.rt` | no page of its own | – | Waits | Waits |
+| `MastPolicy_GetRequestedRuntime` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastProgressProc` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastprogressproc) | – | Waits | Waits |
 | `MastPropSheetProc` | comctl32.dll | implemented | `runtime/src/propsheet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/prsht/nf-prsht-mastpropsheetproc) | – | Waits | Waits |
 | `MastPsFactory_CreateProxy` | rpcrt4.dll | implemented | `runtime/src/proxy.rt` | no page of its own | – | Waits | Waits |
@@ -5360,6 +5426,18 @@ Besides the pages:
 | `MastRunning_NoteChangeTime` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastRunning_Register` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastRunning_Revoke` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_BindAsLegacyV2Runtime` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_GetDefaultStartupFlags` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_GetInterface` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_GetProcAddress` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_GetRuntimeDirectory` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_GetVersionString` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_IsLoadable` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_IsLoaded` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_IsStarted` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_LoadErrorString` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_LoadLibrary` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastRuntime_SetDefaultStartupFlags` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastScrollBarProc` | user32.dll | implemented | `runtime/src/controls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mastscrollbarproc) | – | Waits | Waits |
 | `MastSet_Commit` | ole32.dll | implemented | `runtime/src/propset.rt` | no page of its own | – | Waits | Waits |
 | `MastSet_DeleteMultiple` | ole32.dll | implemented | `runtime/src/propset.rt` | no page of its own | – | Waits | Waits |

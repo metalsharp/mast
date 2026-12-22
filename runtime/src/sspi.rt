@@ -1,9 +1,10 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! SSPI, secur32's part with Schannel for clients: TLS by the Mac's Secure Transport, see `host/secure.c`. A program carries
+//! SSPI, secur32's part with Schannel for clients: TLS by GnuTLS, see `host/tls.c`. A program carries
 //! the bytes itself: InitializeSecurityContext makes and takes those of the handshake, EncryptMessage makes a record
-//! and DecryptMessage opens one. The most is TLS 1.2, and a program that asks what was agreed on is told so. The packages
+//! and DecryptMessage opens one. A program gets TLS 1.3 as on Windows, if its credentials are
+//! SCH_CREDENTIALS or name it; its tickets and new keys are records without text here, where Windows asks for a call. The packages
 //! that log on, NTLM, Kerberos and Negotiate, aren't there, and nobody can be a server.
 
 use crate::chains;
@@ -156,12 +157,12 @@ fn acquire<S: Sys>(s: &S, name: Wide, usage: u64, data: u64, out: u64, expiry: u
             _ => return Ok(SEC_E_UNSUPPORTED_FUNCTION),
         }
     }
-    // SP_PROT_TLS1_0_CLIENT 0x80, 1_1 0x200, 1_2 0x800, 1_3 0x2000. Left to the system it is TLS 1.2 alone, the only one
-    // of its own choice that Windows and Secure Transport have in common.
-    if enabled == 0 { enabled = 0x800; }
-    if enabled & 0xA80 == 0 { return Ok(SEC_E_ALGORITHM_MISMATCH); }
-    let least = if enabled & 0x80 != 0 { secure::TLS_1_0 } else if enabled & 0x200 != 0 { secure::TLS_1_1 } else { secure::TLS_1_2 };
-    let most = if enabled & 0x800 != 0 { secure::TLS_1_2 } else if enabled & 0x200 != 0 { secure::TLS_1_1 } else { secure::TLS_1_0 };
+    // SP_PROT_TLS1_0_CLIENT 0x80, 1_1 0x200, 1_2 0x800, 1_3 0x2000. Left to the system it is TLS 1.2, and 1.3 too for those
+    // who know of it, by the newer structure. The old ones are for who names them.
+    if enabled == 0 { enabled = if data != 0 && s.r32(data)? == 5 { 0x2800 } else { 0x800 }; }
+    if enabled & 0x2A80 == 0 { return Ok(SEC_E_ALGORITHM_MISMATCH); }
+    let least = if enabled & 0x80 != 0 { secure::TLS_1_0 } else if enabled & 0x200 != 0 { secure::TLS_1_1 } else if enabled & 0x800 != 0 { secure::TLS_1_2 } else { secure::TLS_1_3 };
+    let most = if enabled & 0x2000 != 0 { secure::TLS_1_3 } else if enabled & 0x800 != 0 { secure::TLS_1_2 } else if enabled & 0x200 != 0 { secure::TLS_1_1 } else { secure::TLS_1_0 };
     s.span(out, 2 * s.word(out), WRITE)?;
     if expiry != 0 { s.w64(expiry, 0x7FFFFFFFFFFFFFFF)?; }
     let c = add(s, CREDENTIAL);
@@ -215,7 +216,7 @@ fn whole(at: u64, size: u64) -> Option<(u64, u64)> {
 
 // Connections.
 
-/// The result for an error of Secure Transport's.
+/// The result for an error of `host/tls.c`'s, which has Secure Transport's numbers.
 fn refusal(status: u64) -> u64 {
     match status.wrapping_sub(0xFFFF0000) & 0xFFFF {
         // errSSLNegotiation -9801, errSSLPeerHandshakeFail -9824 and errSSLPeerInsufficientSecurity -9837
@@ -420,25 +421,29 @@ pub fn CompleteAuthToken<S: Sys>(_s: &S, _handle: u64, _token: u64) -> Answer { 
 struct Suite { cipher: u64, bits: u64, hash: u64, exchange: u64, curve: bool, seal: u64 }
 fn suite(number: u64) -> Suite {
     let (cipher, bits) = match number {
+        0x1301 | 0x1304 => (0x660E, 128),
+        0x1303 => (0, 256),
         0xC02B | 0xC02F | 0x9C | 0x9E | 0xC023 | 0xC027 | 0x3C | 0x67 | 0xC009 | 0xC013 | 0x2F | 0x33 => (0x660E, 128),
         0xC008 | 0xC012 | 0x0A | 0x16 => (0x6603, 168),
         0xCCA8 | 0xCCA9 | 0xCCAA => (0, 256),
         _ => (0x6610, 256),
     };
     let hash = match number {
-        0xC02C | 0xC030 | 0x9D | 0x9F | 0xC024 | 0xC028 => 0x800D,
+        0xC02C | 0xC030 | 0x9D | 0x9F | 0xC024 | 0xC028 | 0x1302 => 0x800D,
         0xC009 | 0xC013 | 0x2F | 0x33 | 0xC00A | 0xC014 | 0x35 | 0x39 | 0xC008 | 0xC012 | 0x0A | 0x16 => 0x8004,
         _ => 0x800C,
     };
     // CALG_ECDH_EPHEM, CALG_DH_EPHEM and CALG_RSA_KEYX
-    let exchange = match number { 0x9E | 0x9F | 0x67 | 0x6B | 0x33 | 0x39 | 0x16 | 0xCCAA => 0xAA02, _ => if number > 0xC000 { 0xAE06 } else { 0xA400 } };
+    let exchange = match number { 0x9E | 0x9F | 0x67 | 0x6B | 0x33 | 0x39 | 0x16 | 0xCCAA => 0xAA02, _ => if number > 0xC000 || number >> 8 == 0x13 { 0xAE06 } else { 0xA400 } };
     let curve = match number { 0xC02B | 0xC02C | 0xC023 | 0xC024 | 0xC009 | 0xC00A | 0xC008 | 0xCCA9 => true, _ => false };
-    let seal = match number { 0xC02B | 0xC02F | 0x9C | 0x9E | 0xC02C | 0xC030 | 0x9D | 0x9F => 1, 0xCCA8 | 0xCCA9 | 0xCCAA => 2, _ => 0 };
+    let seal = match number { 0xC02B | 0xC02F | 0x9C | 0x9E | 0xC02C | 0xC030 | 0x9D | 0x9F | 0x1301 | 0x1302 | 0x1304 => 1, 0xCCA8 | 0xCCA9 | 0xCCAA | 0x1303 => 2, _ => 0 };
     Suite { cipher, bits, hash, exchange, curve, seal }
 }
 fn fact<S: Sys>(s: &S, c: u64, which: u64) -> u64 { s.secure(secure::TLS_FACT, peek(c + SESSION), which, 0, 0, 0, 0) }
 /// How many bytes a record has before its text and at most after it. A record of CBC in TLS 1.0 goes without a vector of its own.
 fn around<S: Sys>(s: &S, c: u64) -> (u64, u64) {
+    // TLS 1.3 has the record's kind after the text, and no number before it.
+    if fact(s, c, 0) == secure::TLS_1_3 { return (5, 17); }
     let t = suite(fact(s, c, 1));
     match t.seal { 1 => (13, 16), 2 => (5, 16), _ => {
         let block = if t.cipher == 0x6603 { 8 } else { 16 };
@@ -511,7 +516,7 @@ const SEC_E_DECRYPT_FAILURE: u64 = 0x80090330;
 // What a program can ask of a connection.
 
 /// The protocol's bit of a client's: SP_PROT_TLS1_0_CLIENT and on.
-fn protocol<S: Sys>(s: &S, c: u64) -> u64 { match fact(s, c, 0) { 4 => 0x80, 7 => 0x200, _ => 0x800 } }
+fn protocol<S: Sys>(s: &S, c: u64) -> u64 { match fact(s, c, 0) { 4 => 0x80, 7 => 0x200, 10 => 0x2000, _ => 0x800 } }
 fn attributes<S: Sys>(s: &S, handle: u64, which: u64, to: u64, narrow: bool) -> Answer {
     let Some(c) = find(s, handle, CONNECTION)? else { return Ok(SEC_E_INVALID_HANDLE); };
     let which = which & 0xFFFFFFFF;
@@ -566,7 +571,7 @@ fn cipher_info<S: Sys>(s: &S, c: u64, to: u64) -> Answer {
     let b = scratch(s, 680);
     fill(b, 0, 680);
     poke32(b, 1);
-    poke32(b + 4, match fact(s, c, 0) { 4 => 0x301, 7 => 0x302, _ => 0x303 });
+    poke32(b + 4, match fact(s, c, 0) { 4 => 0x301, 7 => 0x302, 10 => 0x304, _ => 0x303 });
     poke32(b + 8, number);
     poke32(b + 12, number);
     let exchange: &[u8] = match t.exchange { 0xAE06 => b"ECDHE", 0xAA02 => b"DHE", _ => b"RSA" };
@@ -574,9 +579,12 @@ fn cipher_info<S: Sys>(s: &S, c: u64, to: u64) -> Answer {
     let hash: &[u8] = match t.hash { 0x8004 => b"SHA1", 0x800C => b"SHA256", _ => b"SHA384" };
     let mut w = Buffer::new(s);
     w.ascii(b"TLS_");
-    w.ascii(exchange);
-    if t.exchange != 0xA400 { w.ascii(b"_"); w.ascii(signer); }
-    w.ascii(b"_WITH_");
+    // TLS 1.3's suites say nothing of keys.
+    if number >> 8 != 0x13 {
+        w.ascii(exchange);
+        if t.exchange != 0xA400 { w.ascii(b"_"); w.ascii(signer); }
+        w.ascii(b"_WITH_");
+    }
     w.ascii(match t.cipher { 0x660E => b"AES_128", 0x6610 => b"AES_256", 0x6603 => b"3DES_EDE", _ => b"CHACHA20" });
     w.ascii(match t.seal { 0 => b"_CBC_", 1 => b"_GCM_", _ => b"_POLY1305_" });
     w.ascii(if t.hash == 0x8004 { b"SHA" } else { hash });

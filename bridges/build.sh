@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 out=${1:?where the bridges go}
 work=build/bridges
 mkdir -p "$out" "$work"
+# The headers of what third_party/build.sh made. The bridges open the libraries themselves, from Libraries/Bundled.
+third=${MAST_THIRD_PARTY:-$PWD/build/third_party}
 # Those whose types say which way each pointer goes, as 32-bit programs need it, see include/mbi.hpp.
 strict="input audio net gdiplus drawing"
 build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/common
@@ -18,7 +20,7 @@ build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/
     [ -e "$f" ] || continue
     o="$work/$name-$(basename "$f").o"
     if [ ! -e "$o" ] || [ -n "$(find include bridges/common "bridges/$name" -newer "$o" \( -name '*.h*' -o -path "$f" \) | head -1)" ]; then
-      clang++ -target arm64-apple-macos27.0 -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fvisibility=hidden $([[ " $strict " != *" $name "* ]] || echo -DMBI_STRICT) $([[ $f != *.mm ]] || echo -fobjc-arc) -c "$f" -o "$o"
+      clang++ -target arm64-apple-macos27.0 -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fvisibility=hidden -isystem "$third/native/include" $([[ " $strict " != *" $name "* ]] || echo -DMBI_STRICT) $([[ $f != *.mm ]] || echo -fobjc-arc) -c "$f" -o "$o"
     fi
     objects+=("$o")
   done

@@ -38,6 +38,7 @@ const PINNED: u64 = 4;
 const QUIET: u64 = 8;
 const NO_CODE: u64 = 32; // a program that another loaded, or a file loaded as data
 const DATA: u64 = 64; // which no name leads to
+pub const ONLY_IL: u64 = 128; // a program or a DLL of .NET's code alone, which Mono runs
 pub const SYSTEM: u64 = 16;
 
 pub const ATTACH: u64 = 1;
@@ -194,13 +195,16 @@ fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
     let spot = path::resolve(s, at)?;
     let found = file::find(s, spot.drive, spot.path)?;
     let file = s.open(found.root, found.path, O_READ).map_err(from_host)?;
+    let mut il = false;
     match pe::read_headers(s, file) {
-        Ok((h, _)) => {
+        Ok((h, b)) => {
+            il = pe::only_il(s, file, &h, b);
             let why: &[u8] = match h.machine {
+                0x8664 | 0x14C if il => b"",
                 0x8664 if s.narrow() => b" is for 64-bit programs, and this process is a 32-bit one",
                 0x14C if s.narrow() => b"",
-                0x14C if s.p(MODULE_COUNT) != 0 => b" is for 32-bit programs, and this process is a 64-bit one",
-                0x8664 => if h.managed { b" is a .NET program, which Mast runs from M7 on" } else { b"" },
+                0x14C => b" is for 32-bit programs, and this process is a 64-bit one",
+                0x8664 => b"",
                 0xAA64 => b" is for ARM64, which Mast runs from M6 on",
                 _ => b" is for a processor that Mast doesn't run",
             };
@@ -213,8 +217,12 @@ fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
         Err(_) => {}
     }
     let m = enter_file(s, at, file)?;
+    // Its import and its entry point are for loaders that don't know .NET, and in the way of a process of the other kind.
+    if il { poke(m + STATE, peek(m + STATE) | ONLY_IL); poke(m + ENTRY, 0); }
     // One of Mast's own, also when it is named by its whole path.
-    if system || found.root == s.p(ROOT_SYSTEM) { poke(m + STATE, peek(m + STATE) | SYSTEM); }
+    // Mono is in the system layer too, and is x86 code like any program's.
+    let mono = at.count > 16 && text::same(at.first(16), ascii(s, b"C:\\Windows\\Mono\\"));
+    if system || (found.root == s.p(ROOT_SYSTEM) && !mono) { poke(m + STATE, peek(m + STATE) | SYSTEM); }
     Ok(m)
 }
 
@@ -352,6 +360,7 @@ fn companions<S: Sys>(s: &S, m: u64, depth: u64) {
 /// Leads every import of a module to its function.
 fn bind<S: Sys>(s: &S, m: u64, depth: u64) -> Result<(), u64> {
     if peek(m + STATE) & SYSTEM != 0 { companions(s, m, depth); }
+    if peek(m + STATE) & ONLY_IL != 0 { return Ok(()); }
     let i = image(m);
     let (start, size) = i.directory(s, pe::IMPORTS);
     if start == 0 || size == 0 { return Ok(()); }
@@ -562,7 +571,7 @@ fn start<S: Sys>(s: &S, m: u64, fixed: bool) -> Result<bool, Fault> {
 pub fn program<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
     let m = enter(s, at, false)?;
     poke(m + REFERENCES, 1);
-    poke(m + STATE, PINNED);
+    poke(m + STATE, peek(m + STATE) & ONLY_IL | PINNED);
     poke(s.p(PEB) + 0x10, peek(m + BASE));
     if s.narrow() { crate::narrow_process::image(s, peek(m + BASE)); }
     // ntdll and kernel32 are in every process, also one that imports neither.

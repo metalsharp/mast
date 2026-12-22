@@ -1,0 +1,646 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! mscoree.dll, which starts programs for .NET Framework and gives native programs its runtime, from Microsoft's pages on
+//! the unmanaged hosting API. The runtime itself is Wine Mono, x86 code that is part of the system layer, in C:\Windows\Mono:
+//! what is here loads it as any DLL and calls the functions that Mono documents for programs that embed it.
+//!
+//! Partial: one runtime for versions 2.0 and 4.0, as its own compatibility is; a program's own host control isn't asked
+//! anything; there are no debugging, profiling, metadata or strong-name interfaces.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::enumerate::{POINTER, new_enum};
+use crate::k_base::{fail, load_library, narrow_in};
+use crate::module;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, scratch};
+use crate::pe;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const CLASS_NOT_AVAILABLE: u64 = 0x80040111;
+const NO_AGGREGATION: u64 = 0x80040110;
+const NO_ENTRY: u64 = 0x8002802B;
+const TOO_SMALL: u64 = 0x8007007A;
+const BAD_FORMAT: u64 = 0x8007000B;
+const FILE_MISSING: u64 = 0x80070002;
+/// CLR_E_SHIM_RUNTIMELOAD, and HOST_E_CLRNOTAVAILABLE.
+const NO_RUNTIME: u64 = 0x80131700;
+const NOT_STARTED: u64 = 0x80131020;
+/// COR_E_EXCEPTION, COR_E_TYPELOAD, COR_E_MISSINGMETHOD.
+const EXCEPTION: u64 = 0x80131500;
+const NO_TYPE: u64 = 0x80131522;
+const NO_METHOD: u64 = 0x80131513;
+
+const FOUR: &[u8] = b"v4.0.30319";
+const TWO: &[u8] = b"v2.0.50727";
+
+// The interfaces' and classes' GUIDs of Microsoft's metahost.h and mscoree.h, as two numbers.
+const fn g(a: u64, b: u64, c: u64) -> u64 { a | b << 32 | c << 48 }
+const IID_META: (u64, u64) = (g(0xD332DB9E, 0xB9B3, 0x4125), 0x1632F584A4140782);
+const CLSID_META: (u64, u64) = (g(0x9280188D, 0x0E8E, 0x4867), 0xDEE8843FA87F0CB3);
+const IID_POLICY: (u64, u64) = (g(0xE2190695, 0x77B2, 0x492E), 0x93D5FDA7B3C4148E);
+const CLSID_POLICY: (u64, u64) = (g(0x2EBCD49A, 0x1B47, 0x4A61), 0x4B5901374A033AB1);
+const IID_INFO: (u64, u64) = (g(0xBD39D1D2, 0xBA2F, 0x486A), 0x916846CBB0B4B089);
+const HOST_REST: u64 = 0x02DB6BBA5E7AB586;
+const IID_HOST: (u64, u64) = (g(0x90F1A06C, 0x7712, 0x4762), HOST_REST);
+const CLSID_HOST: (u64, u64) = (g(0x90F1A06E, 0x7712, 0x4762), HOST_REST);
+const OLD_REST: u64 = 0x3E0AA34FC000409C;
+const IID_OLD_HOST: (u64, u64) = (g(0xCB2F6722, 0xAB3A, 0x11D2), OLD_REST);
+const CLSID_OLD_HOST: (u64, u64) = (g(0xCB2F6723, 0xAB3A, 0x11D2), OLD_REST);
+const IID_CONTROL: (u64, u64) = (g(0x9065597E, 0xD1A1, 0x4FB2), 0xF06CE415FFC57EB6);
+const IENUM_UNKNOWN: (u64, u64) = (0x100, C0);
+
+/// An ICLRRuntimeInfo: the version, 2 or 4.
+const I_VERSION: u64 = 16;
+/// A class object of a class of .NET's: its CLSID.
+const F_CLASS: u64 = 16;
+const WITH_ONE: u64 = 32;
+
+// The process's record of the runtime, in the runtime's memory: the module, who starts it, and its domain.
+const R_MODULE: u64 = 0;
+const R_OWNER: u64 = 8;
+const R_DOMAIN: u64 = 16;
+fn record<S: Sys>(s: &S) -> u64 { if s.p(CLR) == 0 { s.set_p(CLR, crate::own::keep(24)); } s.p(CLR) }
+
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    let is = match class {
+        CLR_META => IID_META, CLR_POLICY => IID_POLICY, CLR_INFO => IID_INFO, CLR_HOST => IID_HOST, CLR_OLD_HOST => IID_OLD_HOST, CLR_CONTROL => IID_CONTROL,
+        _ => (1, C0),
+    };
+    if iid == is { class } else { NO_CLASS }
+}
+
+// Mono.
+
+const LIBRARY: &[u8] = b"C:\\Windows\\Mono\\bin\\libmono-2.0-x86_64.dll";
+const LIBRARY_32: &[u8] = b"C:\\Windows\\Mono\\bin\\libmono-2.0-x86.dll";
+
+/// Loads Mono's DLL, once: whether it is there.
+fn library<S: Sys>(s: &S) -> Result<bool, Fault> {
+    let r = record(s);
+    if peek(r + R_MODULE) != 0 { return Ok(true); }
+    let base = load_library(s, ascii(s, if s.narrow() { LIBRARY_32 } else { LIBRARY }), 8)?;
+    let m = match module::at_base(s, base) { Some(m) => if base == 0 { 0 } else { m }, None => 0 };
+    if m == 0 { let mut b = Buffer::new(s); b.text(b"Mono, which runs programs for .NET Framework, isn't in this copy of Mast."); s.tell(b.at, b.size); return Ok(false); }
+    poke(r + R_MODULE, m);
+    Ok(true)
+}
+/// Calls one of its functions, by name; 0 if it has none of that name.
+fn mono<S: Sys>(s: &S, name: &[u8], arguments: &[u64]) -> Answer {
+    let f = module::own(s, peek(record(s) + R_MODULE), name);
+    if f == 0 { return Ok(0); }
+    let v = s.call(f, arguments)?;
+    Ok(if s.narrow() { v & 0xFFFFFFFF } else { v })
+}
+/// Text in UTF-8 in the guest's memory, which `free` takes back.
+fn lend<S: Sys>(s: &S, w: Wide) -> u64 {
+    let (at, n, _) = text::narrow(s, text::UTF8, w, 63);
+    let to = room(s, n + 1);
+    if to != 0 { copy(to, at, n); crate::state::poke8(to + n, 0); }
+    to
+}
+fn lend_text<S: Sys>(s: &S, t: &[u8]) -> u64 { lend(s, ascii(s, t)) }
+fn program<S: Sys>(s: &S) -> Wide { module::full_path(module::nth(s, 0)) }
+
+/// The runtime, started if it isn't, with this thread known to it: its domain, or 0.
+fn domain<S: Sys>(s: &S) -> Answer {
+    if !library(s)? { return Ok(0); }
+    let r = record(s);
+    // Another thread may be starting it.
+    while peek(r + R_OWNER) != 0 && peek(r + R_OWNER) != s.thread() { crate::sync::pause(s, 100000, false)?; }
+    let mut d = mono(s, b"mono_get_root_domain", &[])?;
+    if d == 0 && peek(r + R_OWNER) == 0 {
+        poke(r + R_OWNER, s.thread());
+        let (name, version) = (lend(s, program(s)), lend_text(s, FOUR));
+        mono(s, b"mono_config_parse", &[0])?;
+        d = mono(s, b"mono_jit_init_version", &[name, version])?;
+        if d != 0 {
+            let path = program(s);
+            let mut b = Buffer::new(s);
+            b.wide(path);
+            b.ascii(b".config");
+            let (folder, config) = (lend(s, path.first(path.after_last(92))), lend(s, b.done()));
+            mono(s, b"mono_domain_set_config", &[d, folder, config])?;
+            free(s, folder);
+            free(s, config);
+        }
+        free(s, name);
+        free(s, version);
+        poke(r + R_OWNER, 0);
+    }
+    poke(r + R_DOMAIN, d);
+    if d != 0 { mono(s, b"mono_thread_attach", &[d])?; }
+    Ok(d)
+}
+fn started<S: Sys>(s: &S) -> bool { s.p(CLR) != 0 && peek(s.p(CLR) + R_DOMAIN) != 0 }
+
+/// Calls a method with up to three arguments, which are objects or the addresses of values: its result, or an HRESULT of
+/// what it threw.
+fn run<S: Sys>(s: &S, method: u64, object: u64, arguments: &[u64]) -> Result<Result<u64, u64>, Fault> {
+    if method == 0 { return Ok(Err(NO_METHOD)); }
+    let list = room(s, 64);
+    if list == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    s.clear(list, 64)?;
+    let word = word_size(s, list);
+    let mut i = 0usize;
+    while i < arguments.len() && i < 3 { s.wp(list + 16 + word * i as u64, arguments[i])?; i += 1; }
+    let result = mono(s, b"mono_runtime_invoke", &[method, object, list + 16, list])?;
+    let thrown = s.rp(list)?;
+    free(s, list);
+    if thrown == 0 { return Ok(Ok(result)); }
+    // Exception.HResult.
+    let class = mono(s, b"mono_get_exception_class", &[])?;
+    let get = find_method(s, class, b"get_HResult", 0)?;
+    if s.p(TRACE) != 0 { mono(s, b"mono_print_unhandled_exception", &[thrown])?; }
+    if get == 0 { return Ok(Err(EXCEPTION)); }
+    let list = room(s, 16);
+    if list == 0 { return Ok(Err(EXCEPTION)); }
+    s.clear(list, 16)?;
+    let boxed = mono(s, b"mono_runtime_invoke", &[get, thrown, 0, list])?;
+    free(s, list);
+    let code = if boxed == 0 { 0 } else { let at = mono(s, b"mono_object_unbox", &[boxed])?; s.r32(at)? };
+    Ok(Err(if failed(code) { code } else { EXCEPTION }))
+}
+fn find_method<S: Sys>(s: &S, class: u64, name: &[u8], count: u64) -> Answer {
+    if class == 0 { return Ok(0); }
+    let n = lend_text(s, name);
+    let m = mono(s, b"mono_class_get_method_from_name", &[class, n, count])?;
+    free(s, n);
+    Ok(m)
+}
+/// A class of an image by its whole name, which has its namespace before the last dot.
+fn find_class<S: Sys>(s: &S, image: u64, name: Wide) -> Answer {
+    if image == 0 { return Ok(0); }
+    let dot = name.after_last(46);
+    let (space, own) = (lend(s, name.first(if dot == 0 { 0 } else { dot - 1 })), lend(s, name.from(dot)));
+    let c = mono(s, b"mono_class_from_name", &[image, space, own])?;
+    free(s, space);
+    free(s, own);
+    Ok(c)
+}
+/// The IUnknown that native code gets for an object, by Marshal.GetIUnknownForObject.
+fn unknown_of<S: Sys>(s: &S, object: u64) -> Result<Result<u64, u64>, Fault> {
+    // The collector may move an object that only Mast knows of.
+    let pin = mono(s, b"mono_gchandle_new", &[object, 1])? & 0xFFFFFFFF;
+    let core = mono(s, b"mono_get_corlib", &[])?;
+    let marshal = find_class(s, core, ascii(s, b"System.Runtime.InteropServices.Marshal"))?;
+    let method = find_method(s, marshal, b"GetIUnknownForObject", 1)?;
+    let r = run(s, method, 0, &[object])?;
+    mono(s, b"mono_gchandle_free", &[pin])?;
+    match r {
+        Ok(boxed) => { if boxed == 0 { return Ok(Err(E_FAIL)); } let at = mono(s, b"mono_object_unbox", &[boxed])?; Ok(Ok(s.rp(at)?)) }
+        Err(e) => Ok(Err(e)),
+    }
+}
+/// The assembly of a file, or 0.
+fn assembly_of<S: Sys>(s: &S, d: u64, path: Wide) -> Answer {
+    let p = lend(s, path);
+    let a = mono(s, b"mono_domain_assembly_open", &[d, p])?;
+    free(s, p);
+    Ok(a)
+}
+/// A new object of a class, made by its constructor without arguments, for native code to have by an interface.
+fn make<S: Sys>(s: &S, d: u64, class: u64, iid: u64, to: u64) -> Answer {
+    if class == 0 { return Ok(NO_TYPE); }
+    let object = mono(s, b"mono_object_new", &[d, class])?;
+    if object == 0 { return Ok(E_OUTOFMEMORY); }
+    let pin = mono(s, b"mono_gchandle_new", &[object, 1])? & 0xFFFFFFFF;
+    let constructor = find_method(s, class, b".ctor", 0)?;
+    let r = match run(s, constructor, object, &[])? {
+        Err(e) => e,
+        Ok(_) => match unknown_of(s, object)? {
+            Err(e) => e,
+            Ok(u) => { let r = query_at(s, u, iid, to)?; release(s, u)?; r }
+        },
+    };
+    mono(s, b"mono_gchandle_free", &[pin])?;
+    Ok(r)
+}
+
+// Programs.
+
+/// What a program for .NET starts at: Mono runs its Main, and what that gives ends the process.
+pub fn _CorExeMain<S: Sys>(s: &S) -> Answer {
+    if !library(s)? { return crate::process::exit(s, NO_RUNTIME); }
+    let p = s.p(PARAMETERS);
+    let (list, n) = crate::crt::split(s, Wide { at: peek(p + 0x78), count: peek16(p + 0x70) / 2 });
+    let word = if s.narrow() { 4u64 } else { 8 };
+    let argv = room(s, word * (n + 3));
+    if argv == 0 { return crate::process::exit(s, NO_RUNTIME); }
+    s.wp(argv, lend_text(s, b"mono"))?;
+    s.wp(argv + word, lend(s, program(s)))?;
+    let mut i = 1u64;
+    while i < n { let a = lend(s, Wide { at: peek(list + 16 * i), count: peek(list + 16 * i + 8) }); s.wp(argv + word * (i + 1), a)?; i += 1; }
+    s.wp(argv + word * (n + 1), 0)?;
+    let code = mono(s, b"mono_main", &[n + 1, argv])?;
+    crate::process::exit(s, code & 0xFFFFFFFF)
+}
+/// The entry point of a DLL that has both kinds of code: Mono's own function of the name does what there is to do.
+pub fn _CorDllMain<S: Sys>(s: &S, base: u64, reason: u64, reserved: u64) -> Answer {
+    // As the process ends or a thread of it begins, there is nothing to do unless Mono is there.
+    if reason & 0xFFFFFFFF != 1 && !started(s) { return Ok(1); }
+    if domain(s)? == 0 { return Ok(0); }
+    let f = module::own(s, peek(record(s) + R_MODULE), b"_CorDllMain");
+    if f == 0 { return Ok(1); }
+    Ok(s.call(f, &[base, reason, reserved])? & 0xFFFFFFFF)
+}
+pub fn _CorImageUnloading<S: Sys>(_s: &S, _base: u64) -> Answer { Ok(0) }
+/// _CorValidateImage: the loader has done what it is for.
+pub fn _CorValidateImage<S: Sys>(s: &S, base: u64, _name: u64) -> Answer {
+    let at = s.rp(base)?;
+    match module::at_base(s, at) { Some(m) => { let (d, _) = module::image(m).directory(s, 14); Ok(if d == 0 { INVALID_IMAGE_FORMAT } else { SUCCESS }) } None => Ok(INVALID_IMAGE_FORMAT) }
+}
+pub fn CorExitProcess<S: Sys>(s: &S, code: u64) -> Answer { crate::process::exit(s, code & 0xFFFFFFFF) }
+
+// Versions.
+
+/// Gives text by the rule that these functions share: how many units it needs with its zero always, and the text if it fits.
+fn give<S: Sys>(s: &S, w: Wide, to: u64, room: u64, size: u64) -> Answer {
+    s.want32(size, w.count + 1)?;
+    if to == 0 { return Ok(if size == 0 { E_POINTER } else if room & 0xFFFFFFFF == 0 { TOO_SMALL } else { S_OK }); }
+    if room & 0xFFFFFFFF <= w.count { return Ok(TOO_SMALL); }
+    s.give_wide(to, w)?;
+    Ok(S_OK)
+}
+/// The same where the room is in what the size goes to.
+fn give_in<S: Sys>(s: &S, w: Wide, to: u64, size: u64) -> Answer {
+    if size == 0 { return Ok(E_POINTER); }
+    let room = if to == 0 { 0 } else { s.r32(size)? };
+    s.w32(size, w.count + 1)?;
+    if to == 0 { return Ok(S_OK); }
+    if room <= w.count { return Ok(TOO_SMALL); }
+    s.give_wide(to, w)?;
+    Ok(S_OK)
+}
+fn version<S: Sys>(s: &S, v: u64) -> Wide { ascii(s, if v == 2 { TWO } else { FOUR }) }
+/// Which of the two a version's text names: any that begins with v2 or v4, and v3's programs run with 2.0's.
+fn known<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> {
+    if at == 0 { return Ok(4); }
+    let w = s.wide(at)?;
+    Ok(if w.starts(b"v4") { 4 } else if w.starts(b"v2") { 2 } else { 0 })
+}
+fn folder<S: Sys>(s: &S, v: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(if s.narrow() { b"C:\\Windows\\Microsoft.NET\\Framework\\" } else { b"C:\\Windows\\Microsoft.NET\\Framework64\\" });
+    b.wide(version(s, v));
+    b.unit(92);
+    b.done()
+}
+/// The version of the runtime that a file was made for, from the start of its metadata.
+fn version_of<S: Sys>(s: &S, path: Wide) -> Result<Wide, u64> {
+    let spot = crate::path::resolve(s, path).map_err(|_| FILE_MISSING)?;
+    let Ok(found) = crate::file::find(s, spot.drive, spot.path) else { return Err(FILE_MISSING); };
+    let Ok(file) = s.open(found.root, found.path, O_READ) else { return Err(FILE_MISSING); };
+    let mut r = Err(BAD_FORMAT);
+    if let Ok((h, b)) = pe::read_headers(s, file) {
+        if let Some((_, meta)) = pe::runtime(s, file, &h, b) {
+            let t = scratch(s, 272);
+            if meta != 0 && s.read(file, t, 271, Some(meta)).unwrap_or(0) > 16 && peek32(t) == 0x424A5342 {
+                let mut n = 0u64;
+                while n < 255 && n < peek32(t + 12) && peek8(t + 16 + n) != 0 { n += 1; }
+                r = Ok(text::widen(s, text::UTF8, t + 16, n).0);
+            }
+        }
+    }
+    s.close(file);
+    r
+}
+pub fn GetFileVersion<S: Sys>(s: &S, path: u64, to: u64, room: u64, size: u64) -> Answer {
+    if path == 0 { return Ok(E_POINTER); }
+    let w = s.wide(path)?;
+    match version_of(s, w) { Ok(v) => give(s, v, to, room, size), Err(e) => Ok(e) }
+}
+pub fn GetCORVersion<S: Sys>(s: &S, to: u64, room: u64, size: u64) -> Answer { give(s, version(s, 4), to, room, size) }
+pub fn GetCORRequiredVersion<S: Sys>(s: &S, to: u64, room: u64, size: u64) -> Answer {
+    let w = match version_of(s, program(s)) { Ok(v) => v, Err(_) => version(s, 4) };
+    give(s, w, to, room, size)
+}
+pub fn GetCORSystemDirectory<S: Sys>(s: &S, to: u64, room: u64, size: u64) -> Answer { give(s, folder(s, 4), to, room, size) }
+pub fn GetVersionFromProcess<S: Sys>(s: &S, _process: u64, to: u64, room: u64, size: u64) -> Answer { if started(s) { give(s, version(s, 4), to, room, size) } else { Ok(E_INVALIDARG) } }
+pub fn GetRequestedRuntimeVersion<S: Sys>(s: &S, exe: u64, to: u64, room: u64, size: u64) -> Answer {
+    let w = if exe == 0 { program(s) } else { s.wide(exe)? };
+    match version_of(s, w) { Ok(v) => give(s, v, to, room, size), Err(e) => Ok(e) }
+}
+/// Partial: the class's own version in the registry isn't looked for.
+pub fn GetRequestedRuntimeVersionForCLSID<S: Sys>(s: &S, _class: u64, to: u64, room: u64, size: u64, _flags: u64) -> Answer { give(s, version(s, 4), to, room, size) }
+/// Partial: a configuration file isn't read.
+pub fn GetRequestedRuntimeInfo<S: Sys>(s: &S, exe: u64, wanted: u64, _config: u64, _startup: u64, _flags: u64, to: u64, room: u64, size: u64, named: u64, named_room: u64, named_size: u64) -> Answer {
+    let mut v = 4u64;
+    if exe != 0 { let w = s.wide(exe)?; match version_of(s, w) { Ok(t) => if t.starts(b"v2") { v = 2; } else { v = 4; }, Err(_) => {} } }
+    if wanted != 0 { v = known(s, wanted)?; if v == 0 { return Ok(NO_RUNTIME); } }
+    let r = give(s, folder(s, v), to, room, size)?;
+    let q = give(s, version(s, v), named, named_room, named_size)?;
+    Ok(if failed(r) && (to != 0 || size != 0) { r } else if failed(q) && (named != 0 || named_size != 0) { q } else { S_OK })
+}
+
+// Objects.
+
+pub const META_METHODS: [&[u8]; 7] = [b"MastMeta_GetRuntime", b"MastMeta_GetVersionFromFile", b"MastMeta_EnumerateInstalledRuntimes", b"MastMeta_EnumerateLoadedRuntimes",
+    b"MastMeta_RequestRuntimeLoadedNotification", b"MastMeta_QueryLegacyV2RuntimeBinding", b"MastMeta_ExitProcess"];
+pub const POLICY_METHODS: [&[u8]; 1] = [b"MastPolicy_GetRequestedRuntime"];
+pub const INFO_METHODS: [&[u8]; 12] = [b"MastRuntime_GetVersionString", b"MastRuntime_GetRuntimeDirectory", b"MastRuntime_IsLoaded", b"MastRuntime_LoadErrorString",
+    b"MastRuntime_LoadLibrary", b"MastRuntime_GetProcAddress", b"MastRuntime_GetInterface", b"MastRuntime_IsLoadable", b"MastRuntime_SetDefaultStartupFlags",
+    b"MastRuntime_GetDefaultStartupFlags", b"MastRuntime_BindAsLegacyV2Runtime", b"MastRuntime_IsStarted"];
+pub const HOST_METHODS: [&[u8]; 9] = [b"MastHost_Start", b"MastHost_Stop", b"MastHost_SetHostControl", b"MastHost_GetCLRControl", b"MastHost_UnloadAppDomain",
+    b"MastHost_ExecuteInAppDomain", b"MastHost_GetCurrentAppDomainId", b"MastHost_ExecuteApplication", b"MastHost_ExecuteInDefaultAppDomain"];
+pub const OLD_HOST_METHODS: [&[u8]; 19] = [b"MastOldHost_Thread", b"MastOldHost_Thread", b"MastOldHost_Count", b"MastOldHost_Count", b"MastOldHost_Count", b"MastOldHost_MapFile",
+    b"MastOldHost_Refuse", b"MastHost_Start", b"MastHost_Stop", b"MastOldHost_CreateDomain", b"MastOldHost_GetDefaultDomain", b"MastOldHost_Refuse", b"MastOldHost_NextDomain",
+    b"MastOldHost_Close", b"MastOldHost_CreateDomainEx", b"MastOldHost_Refuse", b"MastOldHost_Refuse", b"MastOldHost_Close", b"MastOldHost_GetDefaultDomain"];
+pub const CONTROL_METHODS: [&[u8]; 2] = [b"MastControl_GetCLRManager", b"MastControl_SetAppDomainManagerType"];
+pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastClr_CreateInstance", b"MastClr_LockServer"];
+
+/// A new object's interface for the caller, and the object's own reference given back.
+fn given<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = query_at(s, o, iid, to)?;
+    MastObject_Release(s, o)?;
+    Ok(r)
+}
+fn info<S: Sys>(s: &S, v: u64) -> u64 { let o = new(s, CLR_INFO, WITH_ONE); if o != 0 { poke(o + I_VERSION, v); } o }
+fn host<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || class == 0 || iid == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let c = guid(s, class)?;
+    let kind = if c == CLSID_HOST { CLR_HOST } else if c == CLSID_OLD_HOST { CLR_OLD_HOST } else { return Ok(CLASS_NOT_AVAILABLE) };
+    if !library(s)? { return Ok(NO_RUNTIME); }
+    given(s, new(s, kind, WITH_ONE), iid, to)
+}
+pub fn CLRCreateInstance<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || class == 0 || iid == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let c = guid(s, class)?;
+    let kind = if c == CLSID_META { CLR_META } else if c == CLSID_POLICY { CLR_POLICY } else { return Ok(CLASS_NOT_AVAILABLE) };
+    given(s, new(s, kind, WITH_ONE), iid, to)
+}
+pub fn CorBindToRuntimeEx<S: Sys>(s: &S, wanted: u64, _flavor: u64, _flags: u64, class: u64, iid: u64, to: u64) -> Answer {
+    if known(s, wanted)? == 0 { return Ok(NO_RUNTIME); }
+    host(s, class, iid, to)
+}
+pub fn CorBindToRuntime<S: Sys>(s: &S, wanted: u64, flavor: u64, class: u64, iid: u64, to: u64) -> Answer { CorBindToRuntimeEx(s, wanted, flavor, 0, class, iid, to) }
+pub fn CorBindToCurrentRuntime<S: Sys>(s: &S, _config: u64, class: u64, iid: u64, to: u64) -> Answer { host(s, class, iid, to) }
+pub fn CorBindToRuntimeHost<S: Sys>(s: &S, wanted: u64, flavor: u64, _config: u64, _reserved: u64, flags: u64, class: u64, iid: u64, to: u64) -> Answer {
+    CorBindToRuntimeEx(s, wanted, flavor, flags, class, iid, to)
+}
+pub fn CorBindToRuntimeByCfg<S: Sys>(s: &S, _config: u64, _reserved: u64, _flags: u64, class: u64, iid: u64, to: u64) -> Answer { host(s, class, iid, to) }
+
+pub fn MastMeta_GetRuntime<S: Sys>(s: &S, _o: u64, wanted: u64, iid: u64, to: u64) -> Answer {
+    if wanted == 0 || iid == 0 || to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let v = known(s, wanted)?;
+    if v == 0 { return Ok(NO_RUNTIME); }
+    given(s, info(s, v), iid, to)
+}
+pub fn MastMeta_GetVersionFromFile<S: Sys>(s: &S, _o: u64, path: u64, to: u64, size: u64) -> Answer {
+    if path == 0 { return Ok(E_POINTER); }
+    let w = s.wide(path)?;
+    match version_of(s, w) { Ok(v) => give_in(s, v, to, size), Err(e) => Ok(e) }
+}
+fn runtimes<S: Sys>(s: &S, list: &[u64], to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let items = scratch(s, 16);
+    let mut n = 0u64;
+    for v in list.iter() { let o = info(s, *v); if o != 0 { poke(items + 8 * n, o); n += 1; } }
+    let e = new_enum(s, IENUM_UNKNOWN, POINTER, 8, n, items);
+    s.wp(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastMeta_EnumerateInstalledRuntimes<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { runtimes(s, &[2, 4], to) }
+pub fn MastMeta_EnumerateLoadedRuntimes<S: Sys>(s: &S, _o: u64, _process: u64, to: u64) -> Answer { if started(s) { runtimes(s, &[4], to) } else { runtimes(s, &[], to) } }
+/// Partial: the function isn't called.
+pub fn MastMeta_RequestRuntimeLoadedNotification<S: Sys>(_s: &S, _o: u64, function: u64) -> Answer { Ok(if function == 0 { E_POINTER } else { S_OK }) }
+pub fn MastMeta_QueryLegacyV2RuntimeBinding<S: Sys>(s: &S, _o: u64, iid: u64, to: u64) -> Answer { if to == 0 || iid == 0 { return Ok(E_POINTER); } s.wp(to, 0)?; Ok(S_FALSE) }
+pub fn MastMeta_ExitProcess<S: Sys>(s: &S, _o: u64, code: u64) -> Answer { crate::process::exit(s, code & 0xFFFFFFFF) }
+
+pub fn MastPolicy_GetRequestedRuntime<S: Sys>(s: &S, _o: u64, _flags: u64, binary: u64, _config: u64, named: u64, size: u64, made: u64, made_size: u64, flags: u64, iid: u64, to: u64) -> Answer {
+    if to != 0 { s.wp(to, 0)?; }
+    let mut v = 4u64;
+    let mut own = version(s, 4);
+    if binary != 0 { let w = s.wide(binary)?; match version_of(s, w) { Ok(t) => { own = t; if t.starts(b"v2") { v = 2; } } Err(e) => return Ok(e) } }
+    if size != 0 { let r = give_in(s, version(s, v), named, size)?; if failed(r) { return Ok(r); } }
+    if made_size != 0 { let r = give_in(s, own, made, made_size)?; if failed(r) { return Ok(r); } }
+    s.want32(flags, 0)?;
+    if to == 0 { return Ok(S_OK); }
+    given(s, info(s, v), iid, to)
+}
+
+pub fn MastRuntime_GetVersionString<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Answer { give_in(s, version(s, peek(o + I_VERSION)), to, size) }
+pub fn MastRuntime_GetRuntimeDirectory<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Answer { give_in(s, folder(s, peek(o + I_VERSION)), to, size) }
+pub fn MastRuntime_IsLoaded<S: Sys>(s: &S, _o: u64, _process: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, if started(s) { 1 } else { 0 })?; Ok(S_OK) }
+fn error_text<S: Sys>(s: &S, id: u64) -> Wide { let mut b = Buffer::new(s); b.ascii(b"Common language runtime error 0x"); b.hex(id & 0xFFFFFFFF, 8, true); b.done() }
+pub fn MastRuntime_LoadErrorString<S: Sys>(s: &S, _o: u64, id: u64, to: u64, size: u64, _language: u64) -> Answer { give_in(s, error_text(s, id), to, size) }
+pub fn MastRuntime_LoadLibrary<S: Sys>(s: &S, _o: u64, name: u64, to: u64) -> Answer { LoadLibraryShim(s, name, 0, 0, to) }
+pub fn MastRuntime_GetProcAddress<S: Sys>(s: &S, _o: u64, name: u64, to: u64) -> Answer { GetRealProcAddress(s, name, to) }
+pub fn MastRuntime_GetInterface<S: Sys>(s: &S, _o: u64, class: u64, iid: u64, to: u64) -> Answer { host(s, class, iid, to) }
+pub fn MastRuntime_IsLoadable<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, 1)?; Ok(S_OK) }
+pub fn MastRuntime_SetDefaultStartupFlags<S: Sys>(_s: &S, _o: u64, _flags: u64, _config: u64) -> Answer { Ok(S_OK) }
+pub fn MastRuntime_GetDefaultStartupFlags<S: Sys>(s: &S, _o: u64, flags: u64, config: u64, size: u64) -> Answer {
+    // STARTUP_CONCURRENT_GC.
+    s.want32(flags, 1)?;
+    if size != 0 { give_in(s, ascii(s, b""), config, size) } else { Ok(S_OK) }
+}
+pub fn MastRuntime_BindAsLegacyV2Runtime<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastRuntime_IsStarted<S: Sys>(s: &S, _o: u64, to: u64, flags: u64) -> Answer { s.want32(to, if started(s) { 1 } else { 0 })?; s.want32(flags, 1)?; Ok(S_OK) }
+
+pub fn MastHost_Start<S: Sys>(s: &S, _o: u64) -> Answer {
+    let was = started(s);
+    Ok(if domain(s)? == 0 { NO_RUNTIME } else if was { S_FALSE } else { S_OK })
+}
+/// Stop: the runtime stays, as Windows' does until the process ends.
+pub fn MastHost_Stop<S: Sys>(s: &S, _o: u64) -> Answer { Ok(if started(s) { S_OK } else { NOT_STARTED }) }
+/// Partial: the program's control is taken and never asked for its managers.
+pub fn MastHost_SetHostControl<S: Sys>(s: &S, _o: u64, control: u64) -> Answer { Ok(if started(s) { E_ACCESSDENIED } else if control == 0 { E_INVALIDARG } else { S_OK }) }
+pub fn MastHost_GetCLRControl<S: Sys>(s: &S, _o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let o = new(s, CLR_CONTROL, WITH_ONE);
+    s.wp(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastHost_UnloadAppDomain<S: Sys>(_s: &S, _o: u64, _id: u64, _wait: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastHost_ExecuteInAppDomain<S: Sys>(s: &S, _o: u64, id: u64, function: u64, cookie: u64) -> Answer {
+    if function == 0 { return Ok(E_POINTER); }
+    if !started(s) { return Ok(NOT_STARTED); }
+    if id & 0xFFFFFFFF != 1 { return Ok(E_INVALIDARG); }
+    Ok(s.call(function, &[cookie])? & 0xFFFFFFFF)
+}
+pub fn MastHost_GetCurrentAppDomainId<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } if !started(s) { return Ok(NOT_STARTED); } s.w32(to, 1)?; Ok(S_OK) }
+pub fn MastHost_ExecuteApplication<S: Sys>(_s: &S, _o: u64, _name: u64, _paths: u64, _path: u64, _data: u64, _one: u64, _to: u64) -> Answer { Ok(E_NOTIMPL) }
+/// ExecuteInDefaultAppDomain: a method `static int name(string)`.
+pub fn MastHost_ExecuteInDefaultAppDomain<S: Sys>(s: &S, _o: u64, path: u64, class: u64, method: u64, argument: u64, to: u64) -> Answer {
+    if path == 0 || class == 0 || method == 0 { return Ok(E_POINTER); }
+    if !started(s) { return Ok(NOT_STARTED); }
+    let d = domain(s)?;
+    let (path, class, method) = (s.wide(path)?, s.wide(class)?, s.wide(method)?);
+    let a = assembly_of(s, d, path)?;
+    if a == 0 { return Ok(FILE_MISSING); }
+    let i = mono(s, b"mono_assembly_get_image", &[a])?;
+    let c = find_class(s, i, class)?;
+    if c == 0 { return Ok(NO_TYPE); }
+    let n = lend(s, method);
+    let m = mono(s, b"mono_class_get_method_from_name", &[c, n, 1])?;
+    free(s, n);
+    let t = if argument == 0 { 0 } else { let l = s.length(argument, 2)?; mono(s, b"mono_string_new_utf16", &[d, argument, l])? };
+    match run(s, m, 0, &[t])? {
+        Err(e) => Ok(e),
+        Ok(boxed) => {
+            if boxed != 0 && to != 0 { let at = mono(s, b"mono_object_unbox", &[boxed])?; let v = s.r32(at)?; s.w32(to, v)?; }
+            Ok(S_OK)
+        }
+    }
+}
+
+pub fn MastOldHost_Thread<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastOldHost_Count<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { s.want32(to, 0)?; Ok(S_OK) }
+pub fn MastOldHost_MapFile<S: Sys>(_s: &S, _o: u64, _file: u64, _to: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastOldHost_Refuse<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to != 0 { s.wp(to, 0)?; } Ok(E_NOTIMPL) }
+/// A static property of System.AppDomain's, or its CreateDomain, as an IUnknown.
+fn domain_object<S: Sys>(s: &S, name: &[u8], text_at: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let d = domain(s)?;
+    if d == 0 { return Ok(NO_RUNTIME); }
+    let core = mono(s, b"mono_get_corlib", &[])?;
+    let class = find_class(s, core, ascii(s, b"System.AppDomain"))?;
+    let method = find_method(s, class, name, if text_at == 0 { 0 } else { 1 })?;
+    let r = if text_at == 0 { run(s, method, 0, &[])? } else {
+        let l = s.length(text_at, 2)?;
+        let t = mono(s, b"mono_string_new_utf16", &[d, text_at, l])?;
+        run(s, method, 0, &[t])?
+    };
+    match r {
+        Err(e) => Ok(e),
+        Ok(object) => { if object == 0 { return Ok(E_FAIL); } match unknown_of(s, object)? { Ok(u) => { s.wp(to, u)?; Ok(S_OK) } Err(e) => Ok(e) } }
+    }
+}
+pub fn MastOldHost_GetDefaultDomain<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { domain_object(s, b"get_CurrentDomain", 0, to) }
+pub fn MastOldHost_CreateDomain<S: Sys>(s: &S, _o: u64, name: u64, _evidence: u64, to: u64) -> Answer { if name == 0 { return Ok(E_POINTER); } domain_object(s, b"CreateDomain", name, to) }
+/// Partial: the set-up and the evidence aren't used.
+pub fn MastOldHost_CreateDomainEx<S: Sys>(s: &S, o: u64, name: u64, _setup: u64, evidence: u64, to: u64) -> Answer { MastOldHost_CreateDomain(s, o, name, evidence, to) }
+pub fn MastOldHost_NextDomain<S: Sys>(s: &S, _o: u64, _list: u64, to: u64) -> Answer { if to != 0 { s.wp(to, 0)?; } Ok(S_FALSE) }
+pub fn MastOldHost_Close<S: Sys>(_s: &S, _o: u64, _what: u64) -> Answer { Ok(S_OK) }
+
+pub fn MastControl_GetCLRManager<S: Sys>(s: &S, _o: u64, _iid: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.wp(to, 0)?; Ok(E_NOINTERFACE) }
+pub fn MastControl_SetAppDomainManagerType<S: Sys>(_s: &S, _o: u64, _assembly: u64, _class: u64) -> Answer { Ok(E_NOTIMPL) }
+
+// Classes of .NET's that native programs make by COM: their server in the registry is mscoree.dll, with the class's name and
+// where its assembly is beside it.
+
+/// A value of the class's server key: the name of a value there.
+fn registered<S: Sys>(s: &S, class: (u64, u64), name: &[u8]) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"CLSID\\");
+    guid_text(&mut b, class);
+    b.ascii(b"\\InprocServer32");
+    let path = b.done();
+    for root in crate::bundles::CLASSES.iter() {
+        let Ok(classes) = crate::registry::open(s, 0, ascii(s, *root)) else { continue; };
+        let Ok(key) = crate::registry::open(s, classes, path) else { continue; };
+        let v = crate::bundles::text_value(key, ascii(s, name));
+        if v.count != 0 { return v; }
+    }
+    ascii(s, b"")
+}
+pub fn DllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || class == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let c = guid(s, class)?;
+    if c != CLSID_HOST && c != CLSID_OLD_HOST && registered(s, c, b"Class").count == 0 { return Ok(CLASS_NOT_AVAILABLE); }
+    let o = new(s, CLR_FACTORY, WITH_ONE);
+    if o != 0 { poke(o + F_CLASS, c.0); poke(o + F_CLASS + 8, c.1); }
+    given(s, o, iid, to)
+}
+/// DllCanUnloadNow: S_FALSE, it stays.
+pub fn DllCanUnloadNow<S: Sys>(_s: &S) -> Answer { Ok(S_FALSE) }
+pub fn MastClr_CreateInstance<S: Sys>(s: &S, o: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || iid == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    if outer != 0 { return Ok(NO_AGGREGATION); }
+    let c = (peek(o + F_CLASS), peek(o + F_CLASS + 8));
+    if c == CLSID_HOST || c == CLSID_OLD_HOST { return given(s, new(s, if c == CLSID_HOST { CLR_HOST } else { CLR_OLD_HOST }, WITH_ONE), iid, to); }
+    let d = domain(s)?;
+    if d == 0 { return Ok(NO_RUNTIME); }
+    let (name, assembly, base) = (registered(s, c, b"Class"), registered(s, c, b"Assembly"), registered(s, c, b"CodeBase"));
+    let class = class_named(s, d, name, assembly, base)?;
+    make(s, d, class, iid, to)
+}
+/// A class by its name in an assembly, which a file has or else the name leads to.
+fn class_named<S: Sys>(s: &S, d: u64, name: Wide, assembly: Wide, base: Wide) -> Answer {
+    if base.count != 0 {
+        // file:///C:/folder/name.dll.
+        let path = if base.starts(b"file:///") { base.from(8) } else { base };
+        let a = assembly_of(s, d, path)?;
+        if a != 0 {
+            let i = mono(s, b"mono_assembly_get_image", &[a])?;
+            let c = find_class(s, i, name)?;
+            if c != 0 { return Ok(c); }
+        }
+    }
+    let mut b = Buffer::new(s);
+    b.wide(name);
+    if assembly.count != 0 { b.ascii(b", "); b.wide(assembly); }
+    let whole = lend(s, b.done());
+    let core = mono(s, b"mono_get_corlib", &[])?;
+    let t = mono(s, b"mono_reflection_type_from_name", &[whole, core])?;
+    free(s, whole);
+    if t == 0 { return Ok(0); }
+    mono(s, b"mono_class_from_mono_type", &[t])
+}
+pub fn MastClr_LockServer<S: Sys>(_s: &S, _o: u64, _lock: u64) -> Answer { Ok(S_OK) }
+/// ClrCreateManagedInstance: a class by its name with its assembly's after a comma.
+pub fn ClrCreateManagedInstance<S: Sys>(s: &S, name: u64, iid: u64, to: u64) -> Answer {
+    if name == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let d = domain(s)?;
+    if d == 0 { return Ok(NO_RUNTIME); }
+    let w = s.wide(name)?;
+    let none = ascii(s, b"");
+    let class = class_named(s, d, w, none, none)?;
+    make(s, d, class, iid, to)
+}
+
+// The rest.
+
+pub fn LoadLibraryShim<S: Sys>(s: &S, name: u64, _version: u64, _reserved: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let w = s.wide(name)?;
+    let base = load_library(s, w, 0)?;
+    if base == 0 { return Ok(0x8007007E); }
+    s.wp(to, base)?;
+    Ok(S_OK)
+}
+pub fn GetRealProcAddress<S: Sys>(s: &S, name: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_POINTER); }
+    let n = s.length(name, 1)?;
+    let at = s.span(name, n + 1, READ)?;
+    let own = match module::loaded(s, ascii(s, b"mscoree.dll")) { Some(m) => module::by_name(s, m, at, n, 0).unwrap_or(0), None => 0 };
+    s.wp(to, own)?;
+    Ok(if own == 0 { NO_ENTRY } else { S_OK })
+}
+pub fn CallFunctionShim<S: Sys>(s: &S, library: u64, name: u64, one: u64, two: u64, _version: u64, _reserved: u64) -> Answer {
+    if library == 0 || name == 0 { return Ok(E_POINTER); }
+    let w = s.wide(library)?;
+    let base = load_library(s, w, 0)?;
+    let Some(m) = module::at_base(s, base) else { return Ok(0x8007007E); };
+    let n = s.length(name, 1)?;
+    let at = s.span(name, n + 1, READ)?;
+    match module::by_name(s, m, at, n, 0) { Ok(f) => Ok(s.call(f, &[one, two])? & 0xFFFFFFFF), Err(_) => Ok(0x8007007F) }
+}
+pub fn LoadStringRC<S: Sys>(s: &S, id: u64, to: u64, room: u64, _quiet: u64) -> Answer { give(s, error_text(s, id), to, room, 0) }
+pub fn LoadStringRCEx<S: Sys>(s: &S, _language: u64, id: u64, to: u64, room: u64, _quiet: u64, size: u64) -> Answer { give(s, error_text(s, id), to, room, size) }
+pub fn CoInitializeCor<S: Sys>(_s: &S, _flags: u64) -> Answer { Ok(S_OK) }
+pub fn CoInitializeEE<S: Sys>(s: &S, _flags: u64) -> Answer { Ok(if domain(s)? == 0 { NO_RUNTIME } else { S_OK }) }
+pub fn CoUninitializeCor<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn CoUninitializeEE<S: Sys>(_s: &S, _whole: u64) -> Answer { Ok(0) }
+pub fn CoEEShutDownCOM<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn CorMarkThreadInThreadPool<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn CorIsLatestSvc<S: Sys>(s: &S, one: u64, two: u64) -> Answer { s.want32(one, 1)?; s.want32(two, 1)?; Ok(S_OK) }
+/// LockClrVersion: the program's function is there to start the runtime itself, which Mast doesn't ask for.
+pub fn LockClrVersion<S: Sys>(_s: &S, function: u64, begin: u64, end: u64) -> Answer { Ok(if function == 0 || begin == 0 || end == 0 { E_POINTER } else { S_OK }) }
+/// GetProcessExecutableHeap: a heap whose memory may run, made once.
+pub fn GetProcessExecutableHeap<S: Sys>(s: &S) -> Answer {
+    let k = crate::k_process::kept(s, 1640);
+    if peek(k) == 0 { poke(k, crate::k_base::HeapCreate(s, 0x40000, 0, 0)?); }
+    Ok(peek(k))
+}
