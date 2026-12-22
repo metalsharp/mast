@@ -1,0 +1,168 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2: memory at an alignment and between two addresses, and
+//! placeholders, which are reserved places that a program splits, joins, and puts memory or views of files in, with no
+//! moment in which another thread could take the place. JIT compilers and ring buffers use them.
+//!
+//! Partial: another process's memory takes no extended parameters and no placeholders. NUMA nodes and attributes are
+//! read and mean nothing here. A view in a placeholder begins at a multiple of 16 KB, the size of the Mac's pages.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::status::*;
+use crate::vm;
+use crate::object;
+use crate::k_base;
+use crate::door;
+
+const RESERVE_PLACEHOLDER: u64 = 0x40000;
+const REPLACE_PLACEHOLDER: u64 = 0x4000;
+/// MEM_PRESERVE_PLACEHOLDER, of VirtualFree and UnmapViewOfFile2.
+const PRESERVE: u64 = 2;
+
+/// Of MEM_EXTENDED_PARAMETERs, the lowest and highest address and the alignment that they ask for: 0 for none.
+fn limits<S: Sys>(s: &S, at: u64, count: u64) -> Result<Result<(u64, u64, u64), u64>, Fault> {
+    let mut found = (0u64, 0u64, 0u64);
+    let mut seen = 0u64;
+    let mut i = 0u64;
+    while i < count & 0xFFFFFFFF {
+        let p = at + 16 * i;
+        // The type is the low byte. Each may be there once.
+        let kind = s.r64(p)? & 0xFF;
+        if kind == 0 || kind > 6 || seen & (1 << kind) != 0 { return Ok(Err(INVALID_PARAMETER)); }
+        seen |= 1 << kind;
+        if kind == 1 {
+            // MEM_ADDRESS_REQUIREMENTS.
+            let r = s.rp(p + 8)?;
+            let (low, high, align) = (s.rp(r)?, s.rp(s.part(r, 8, 4))?, s.rp(s.part(r, 16, 8))?);
+            if low & 0xFFFF != 0 || (high != 0 && (high & 0xFFF != 0xFFF || high <= low || high > vm::HIGHEST)) { return Ok(Err(INVALID_PARAMETER)); }
+            if align != 0 && (align < 0x10000 || align & (align - 1) != 0) { return Ok(Err(INVALID_PARAMETER)); }
+            found = (low, high, align);
+        }
+        i += 1;
+    }
+    Ok(Ok(found))
+}
+
+fn allocate<S: Sys>(s: &S, process: u64, at: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    let p = match door::process(s, process) { Ok(p) => p, Err(e) => return Ok(Err(e)) };
+    let (low, high, align) = match limits(s, more, count)? { Ok(l) => l, Err(e) => return Ok(Err(e)) };
+    let bound = low | high | align != 0;
+    if bound && at != 0 { return Ok(Err(INVALID_PARAMETER)); }
+    let (kind, protect) = (kind & 0xFFFFFFFF, protect & 0xFFFFFFFF);
+    let special = kind & (RESERVE_PLACEHOLDER | REPLACE_PLACEHOLDER);
+    if p != 0 {
+        if bound || special != 0 { return Ok(Err(NOT_SUPPORTED)); }
+        return Ok(door::allocate(s, p, at, size, kind, protect, 0));
+    }
+    if size == 0 { return Ok(Err(INVALID_PARAMETER)); }
+    if special == REPLACE_PLACEHOLDER {
+        if at & 0xFFF != 0 || size & 0xFFF != 0 || kind & vm::MEM_RESERVE == 0 { return Ok(Err(INVALID_PARAMETER)); }
+        return Ok(vm::fill_placeholder(s, at, size, kind & !special, protect));
+    }
+    if special != 0 && (special != RESERVE_PLACEHOLDER || kind & !(RESERVE_PLACEHOLDER | vm::MEM_TOP_DOWN) != vm::MEM_RESERVE || protect != 1 || size & 0xFFF != 0) { return Ok(Err(INVALID_PARAMETER)); }
+    let at = if bound {
+        match vm::place_between(s, size, low, if high == 0 { vm::HIGHEST } else { high }, if align == 0 { 0x10000 } else { align }, kind & vm::MEM_TOP_DOWN != 0) {
+            Some(at) => at,
+            None => return Ok(Err(NO_MEMORY)),
+        }
+    } else { at };
+    let made = vm::allocate(s, at, size, kind & !special, protect, 0);
+    if let Ok((at, _)) = made { if special != 0 { vm::mark_placeholder(s, at); } }
+    Ok(made)
+}
+pub fn VirtualAlloc2<S: Sys>(s: &S, process: u64, at: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Answer {
+    // No process is this one.
+    match allocate(s, if process == 0 { CURRENT } else { process }, at, size, kind, protect, more, count)? {
+        Ok((at, whole)) => { if kind & 0x200000 != 0 { crate::k_memory::watch(s, at, whole); } Ok(at) }
+        Err(e) => k_base::refuse(s, e),
+    }
+}
+/// The pseudo handle of the process that asks.
+const CURRENT: u64 = 0xFFFFFFFFFFFFFFFF;
+/// VirtualAlloc2FromApp: it gives no memory that a program can both write and run, and else is the same.
+pub fn VirtualAlloc2FromApp<S: Sys>(s: &S, process: u64, at: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Answer {
+    if protect & 0xF0 != 0 { return k_base::refuse(s, INVALID_PARAMETER); }
+    VirtualAlloc2(s, process, at, size, kind, protect, more, count)
+}
+pub fn NtAllocateVirtualMemoryEx<S: Sys>(s: &S, process: u64, base: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Answer {
+    let (at, length) = (s.r64(base)?, s.r64(size)?);
+    match allocate(s, process, at, length, kind, protect, more, count)? {
+        Ok((at, whole)) => { s.w64(base, at)?; s.w64(size, whole)?; Ok(SUCCESS) }
+        Err(e) => Ok(e),
+    }
+}
+
+/// FILE_MAP_'s bits for a page protection: COPY 1, WRITE 2, READ 4, EXECUTE 0x20.
+fn access_of(protect: u64) -> Option<u64> {
+    match protect & 0xFF { 0x01 | 0x02 => Some(4), 0x04 => Some(6), 0x08 => Some(1), 0x10 | 0x20 => Some(0x24), 0x40 => Some(0x26), 0x80 => Some(0x21), _ => None }
+}
+fn map<S: Sys>(s: &S, section: u64, process: u64, at: u64, offset: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    let p = match door::process(s, process) { Ok(p) => p, Err(e) => return Ok(Err(e)) };
+    let (low, high, align) = match limits(s, more, count)? { Ok(l) => l, Err(e) => return Ok(Err(e)) };
+    let bound = low | high | align != 0;
+    if bound && at != 0 { return Ok(Err(INVALID_PARAMETER)); }
+    let Some(access) = access_of(protect) else { return Ok(Err(INVALID_PAGE_PROTECTION)); };
+    let kind = kind & 0xFFFFFFFF;
+    if kind & !(vm::MEM_RESERVE | REPLACE_PLACEHOLDER | vm::MEM_TOP_DOWN | 0x20000000) != 0 { return Ok(Err(INVALID_PARAMETER)); }
+    let o = match object::get(s, section, object::SECTION) { Ok(o) => o, Err(e) => return Ok(Err(e)) };
+    if p != 0 {
+        if bound || kind & REPLACE_PLACEHOLDER != 0 { return Ok(Err(NOT_SUPPORTED)); }
+        if !k_base::may_view(s, section, access) { return Ok(Err(ACCESS_DENIED)); }
+        return Ok(door::map(s, p, o, at, offset, size, access));
+    }
+    let total = peek(o + k_base::SECTION_SIZE);
+    if offset >= total { return Ok(Err(INVALID_VIEW_SIZE)); }
+    let whole = ((if size == 0 { total - offset } else { size }) + 0xFFF) & !0xFFF;
+    if kind & REPLACE_PLACEHOLDER != 0 {
+        // The whole placeholder, and nothing but it.
+        if size == 0 || size & 0xFFF != 0 { return Ok(Err(INVALID_PARAMETER)); }
+        if (at | offset) & 0x3FFF != 0 { return Ok(Err(MAPPED_ALIGNMENT)); }
+        if !vm::take_placeholder(s, at, size) { return Ok(Err(CONFLICTING_ADDRESSES)); }
+        let r = k_base::new_view_in(s, section, access, offset, least(size, total - offset), at, 0x3FFF);
+        if r.is_err() { vm::put_placeholder(s, at, size); }
+        return Ok(r.map(|at| (at, whole)));
+    }
+    let at = if bound {
+        match vm::place_between(s, whole, low, if high == 0 { vm::HIGHEST } else { high }, if align == 0 { 0x10000 } else { align }, kind & vm::MEM_TOP_DOWN != 0) {
+            Some(at) => at,
+            None => return Ok(Err(NO_MEMORY)),
+        }
+    } else { at };
+    Ok(k_base::new_view(s, section, access, offset, size, at).map(|at| (at, whole)))
+}
+pub fn MapViewOfFile3<S: Sys>(s: &S, section: u64, process: u64, at: u64, offset: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Answer {
+    match map(s, section, if process == 0 { CURRENT } else { process }, at, offset, size, kind, protect, more, count)? { Ok((at, _)) => Ok(at), Err(e) => k_base::refuse(s, e) }
+}
+pub fn MapViewOfFile3FromApp<S: Sys>(s: &S, section: u64, process: u64, at: u64, offset: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Answer {
+    MapViewOfFile3(s, section, process, at, offset, size, kind, protect, more, count)
+}
+pub fn NtMapViewOfSectionEx<S: Sys>(s: &S, section: u64, process: u64, base: u64, offset: u64, size: u64, kind: u64, protect: u64, more: u64, count: u64) -> Answer {
+    let (at, from, length) = (s.r64(base)?, if offset == 0 { 0 } else { s.r64(offset)? }, s.r64(size)?);
+    match map(s, section, process, at, from, length, kind, protect, more, count)? {
+        Ok((at, whole)) => { s.w64(base, at)?; s.w64(size, whole)?; Ok(SUCCESS) }
+        Err(e) => Ok(e),
+    }
+}
+
+/// MEM_UNMAP_WITH_TRANSIENT_BOOST 1 says that the pages will soon be used again, and changes nothing.
+fn unmap<S: Sys>(s: &S, process: u64, at: u64, flags: u64) -> u64 {
+    if flags & 0xFFFFFFFC != 0 { return INVALID_PARAMETER; }
+    match door::process(s, process) {
+        Ok(0) => {}
+        Ok(p) => return if flags & PRESERVE != 0 { NOT_SUPPORTED } else { match door::unmap(s, p, at) { Ok(()) => SUCCESS, Err(e) => e } },
+        Err(e) => return e,
+    }
+    let Some((base, whole)) = vm::view_of(s, at) else { return NOT_MAPPED_VIEW; };
+    // Only a view that took a placeholder's place can leave one.
+    if flags & PRESERVE != 0 && !vm::was_placeholder(s, base) { return CONFLICTING_ADDRESSES; }
+    if !vm::drop_view(s, at) { return NOT_MAPPED_VIEW; }
+    if flags & PRESERVE != 0 { vm::put_placeholder(s, base, whole); }
+    SUCCESS
+}
+pub fn UnmapViewOfFile2<S: Sys>(s: &S, process: u64, at: u64, flags: u64) -> Answer {
+    match unmap(s, if process == 0 { CURRENT } else { process }, at, flags) { SUCCESS => Ok(1), e => k_base::refuse(s, e) }
+}
+pub fn UnmapViewOfFileEx<S: Sys>(s: &S, at: u64, flags: u64) -> Answer { UnmapViewOfFile2(s, CURRENT, at, flags) }
+pub fn NtUnmapViewOfSectionEx<S: Sys>(s: &S, process: u64, at: u64, flags: u64) -> Answer { Ok(unmap(s, process, at, flags)) }

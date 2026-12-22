@@ -35,6 +35,10 @@ pub const MEM_MAPPED: u64 = 0x40000;
 const MEM_WRITE_WATCH: u64 = 0x200000;
 const MEM_RESET_UNDO: u64 = 0x1000000;
 const MEM_LARGE_PAGES: u64 = 0x20000000;
+/// A region's kind has this too while it is a placeholder, and WAS once a view or memory has taken a placeholder's place.
+const PLACEHOLDER: u64 = 1;
+const WAS: u64 = 2;
+const KIND: u64 = !3;
 
 /// Where the guest may have memory. `host/host.s` reserves these before the guest starts.
 pub const PLACES: [(u64, u64); 5] = [
@@ -219,7 +223,7 @@ pub fn allocate<S: Vm>(s: &S, at: u64, size: u64, kind: u64, protect: u64, below
         let base = at & !0xFFF;
         let whole = round_up(at + size, 4096) - base;
         let Some(r) = find(s, base) else { return Err(CONFLICTING_ADDRESSES); };
-        if base + whole > peek(r) + peek(r + 8) || peek(r + 24) != MEM_PRIVATE { return Err(CONFLICTING_ADDRESSES); }
+        if base + whole > peek(r) + peek(r + 8) || peek(r + 24) & !WAS != MEM_PRIVATE { return Err(CONFLICTING_ADDRESSES); }
         return if commit(s, base, whole, value) { Ok((base, whole)) } else { Err(NO_MEMORY) };
     }
     let (base, whole) = if at != 0 {
@@ -247,9 +251,12 @@ pub fn allocate<S: Vm>(s: &S, at: u64, size: u64, kind: u64, protect: u64, below
 
 /// NtFreeVirtualMemory.
 pub fn release<S: Vm>(s: &S, at: u64, size: u64, kind: u64) -> Result<(u64, u64), u64> {
+    // MEM_COALESCE_PLACEHOLDERS 1 and MEM_PRESERVE_PLACEHOLDER 2.
+    if kind == MEM_RELEASE | 1 { return join(s, at, size); }
+    if kind == MEM_RELEASE | 2 { return split(s, at, size); }
     if kind != MEM_RELEASE && kind != MEM_DECOMMIT { return Err(INVALID_PARAMETER_4); }
     let Some(r) = find(s, at) else { return Err(MEMORY_NOT_ALLOCATED); };
-    if peek(r + 24) != MEM_PRIVATE { return Err(UNABLE_TO_DELETE_SECTION); }
+    if peek(r + 24) & KIND != MEM_PRIVATE { return Err(UNABLE_TO_DELETE_SECTION); }
     let (start, whole) = (peek(r), peek(r + 8));
     let (base, length) = if size == 0 {
         if at & !0xFFF != start { return Err(FREE_VM_NOT_AT_BASE); }
@@ -261,12 +268,102 @@ pub fn release<S: Vm>(s: &S, at: u64, size: u64, kind: u64) -> Result<(u64, u64)
         return Ok((base, length));
     }
     drop_pages(s, base, length);
-    let protect = peek(r + 16);
+    let (protect, sort) = (peek(r + 16), peek(r + 24));
     remove(s, r);
     // Windows lets a part go, and the rest stays as regions of their own.
-    if base > start { add(s, start, base - start, protect, MEM_PRIVATE); }
-    if base + length < start + whole { add(s, base + length, start + whole - base - length, protect, MEM_PRIVATE); }
+    if base > start { add(s, start, base - start, protect, sort); }
+    if base + length < start + whole { add(s, base + length, start + whole - base - length, protect, sort); }
     Ok((base, length))
+}
+
+// Placeholders, see `placeholders`.
+
+/// A part of a placeholder, or of memory that took the place of one, becomes a placeholder of its own.
+fn split<S: Vm>(s: &S, at: u64, size: u64) -> Result<(u64, u64), u64> {
+    if (at | size) & 0xFFF != 0 || size == 0 { return Err(INVALID_PARAMETER); }
+    let Some(r) = find(s, at) else { return Err(MEMORY_NOT_ALLOCATED); };
+    let (start, whole, protect, sort) = (peek(r), peek(r + 8), peek(r + 16), peek(r + 24));
+    if sort & KIND != MEM_PRIVATE || sort & (PLACEHOLDER | WAS) == 0 || at + size > start + whole { return Err(CONFLICTING_ADDRESSES); }
+    // A placeholder that is split has to have a part left over.
+    if sort & PLACEHOLDER != 0 && size == whole { return Err(CONFLICTING_ADDRESSES); }
+    drop_pages(s, at, size);
+    remove(s, r);
+    if at > start { add(s, start, at - start, protect, sort); }
+    add(s, at, size, 1, MEM_PRIVATE | PLACEHOLDER);
+    if at + size < start + whole { add(s, at + size, start + whole - at - size, protect, sort); }
+    Ok((at, size))
+}
+/// Placeholders side by side, which these bounds hold exactly, become one.
+fn join<S: Vm>(s: &S, at: u64, size: u64) -> Result<(u64, u64), u64> {
+    if (at | size) & 0xFFF != 0 || size == 0 { return Err(INVALID_PARAMETER); }
+    let mut here = at;
+    let mut parts = 0u64;
+    while here < at + size {
+        let Some(r) = find(s, here) else { return Err(CONFLICTING_ADDRESSES); };
+        if peek(r) != here || peek(r + 24) != MEM_PRIVATE | PLACEHOLDER { return Err(CONFLICTING_ADDRESSES); }
+        here += peek(r + 8);
+        parts += 1;
+    }
+    if here != at + size || parts < 2 { return Err(CONFLICTING_ADDRESSES); }
+    while parts > 0 {
+        if let Some(r) = find(s, at) { remove(s, r); }
+        else { // The first is gone, and those after it follow.
+            let i = after(s, at);
+            remove(s, region(s, i));
+        }
+        parts -= 1;
+    }
+    put_placeholder(s, at, size);
+    Ok((at, size))
+}
+/// A region just made is a placeholder.
+pub fn mark_placeholder<S: Vm>(s: &S, at: u64) { if let Some(r) = find(s, at) { poke(r + 24, MEM_PRIVATE | PLACEHOLDER); } }
+/// Takes away the placeholder that is exactly there, if one is.
+pub fn take_placeholder<S: Vm>(s: &S, at: u64, size: u64) -> bool {
+    let Some(r) = find(s, at) else { return false; };
+    if peek(r) != at || peek(r + 8) != size || peek(r + 24) != MEM_PRIVATE | PLACEHOLDER { return false; }
+    remove(s, r);
+    true
+}
+pub fn put_placeholder<S: Vm>(s: &S, at: u64, size: u64) { add(s, at, size, 1, MEM_PRIVATE | PLACEHOLDER); }
+pub fn was_placeholder<S: Vm>(s: &S, at: u64) -> bool { match find(s, at) { Some(r) => peek(r + 24) & WAS != 0, None => false } }
+pub fn mark_replaced<S: Vm>(s: &S, at: u64) { if let Some(r) = find(s, at) { poke(r + 24, peek(r + 24) | WAS); } }
+/// Memory in the place of a placeholder.
+pub fn fill_placeholder<S: Vm>(s: &S, at: u64, size: u64, kind: u64, protect: u64) -> Result<(u64, u64), u64> {
+    let Some(value) = bits(protect) else { return Err(INVALID_PAGE_PROTECTION); };
+    if protect & 0x88 != 0 { return Err(INVALID_PAGE_PROTECTION); }
+    if !take_placeholder(s, at, size) { return Err(CONFLICTING_ADDRESSES); }
+    add(s, at, size, protect, MEM_PRIVATE | WAS);
+    if kind & MEM_COMMIT != 0 && !commit(s, at, size, value) { let _ = split(s, at, size); return Err(NO_MEMORY); }
+    Ok((at, size))
+}
+/// A free place of this size and alignment with its first and last byte between two addresses.
+pub fn place_between<S: Vm>(s: &S, size: u64, lowest: u64, highest: u64, align: u64, down: bool) -> Option<u64> {
+    let order: [usize; 5] = if s.narrow() { [0, 1, 1, 1, 1] } else { [3, 1, 0, 2, 4] };
+    for place in order.iter() {
+        let (low, high) = PLACES[*place];
+        let low = most(low, lowest);
+        let end = least(high, if s.narrow() { least(highest + 1, s.p(NARROW)) } else { highest + 1 });
+        if end <= low || size > end - low { continue; }
+        if down {
+            let mut at = (end - size) & !(align - 1);
+            while at >= low {
+                let i = after(s, at);
+                if i >= s.p(REGION_COUNT) || peek(region(s, i)) >= at + size { return Some(at); }
+                let base = peek(region(s, i));
+                if base < size { break; }
+                at = (base - size) & !(align - 1);
+            }
+        } else {
+            let mut at = round_up(low, align);
+            while at + size <= end {
+                let i = after(s, at);
+                if i >= s.p(REGION_COUNT) || peek(region(s, i)) >= at + size { return Some(at); }
+                at = round_up(peek(region(s, i)) + peek(region(s, i) + 8), align);
+            }
+        }
+    }
+    None
 }
 
 fn drop_pages<S: Vm>(s: &S, at: u64, size: u64) {
@@ -326,9 +423,9 @@ pub fn query<S: Place>(s: &S, at: u64) -> Option<(u64, u64, u64, u64, u64, u64, 
     let mut here = base + 4096;
     while here < end && page(s.t(PAGES), here) == first { here += 4096; }
     if first & COMMITTED_PAGE == 0 {
-        return Some((base, start, peek(r + 16), least(here, end) - base, MEM_RESERVE, 0, peek(r + 24)));
+        return Some((base, start, peek(r + 16), least(here, end) - base, MEM_RESERVE, 0, peek(r + 24) & KIND));
     }
-    Some((base, start, peek(r + 16), least(here, end) - base, MEM_COMMIT, constant(first), peek(r + 24)))
+    Some((base, start, peek(r + 16), least(here, end) - base, MEM_COMMIT, constant(first), peek(r + 24) & KIND))
 }
 
 /// Room for an image: at `wanted` if that is free, and else where Windows would put one.
@@ -349,11 +446,13 @@ pub fn image_pages<S: Vm>(s: &S, at: u64, size: u64, protect: u64) -> bool {
 }
 
 /// Room for a view of a section, a region of its own: at `at` if it isn't 0, and else where an allocation would go.
-pub fn view<S: Vm>(s: &S, at: u64, size: u64, protect: u64) -> Option<u64> {
+pub fn view<S: Vm>(s: &S, at: u64, size: u64, protect: u64) -> Option<u64> { view_at(s, at, size, protect, 0xFFFF) }
+/// The same, for an address that is a multiple of `grain` + 1.
+pub fn view_at<S: Vm>(s: &S, at: u64, size: u64, protect: u64, grain: u64) -> Option<u64> {
     let whole = round_up(size, 4096);
     let mut found = None;
     if at != 0 {
-        if at & 0xFFFF == 0 && inside(s, at, whole) && free(s, at, round_up(whole, 0x10000)) { found = Some(at); }
+        if at & grain == 0 && inside(s, at, whole) && free(s, at, round_up(whole, grain + 1)) { found = Some(at); }
     } else {
         let more = if s.p(NARROW) > 0x80000000 { 1usize } else { 0 };
         let order: [usize; 3] = if s.narrow() { [0, more, more] } else { [3, 1, 0] };
@@ -380,14 +479,14 @@ pub fn view_pages<S: Vm>(s: &S, at: u64, size: u64, protect: u64) -> bool {
 
 /// The view that has this address: its base and size.
 pub fn view_of<S: Place>(s: &S, at: u64) -> Option<(u64, u64)> {
-    match find(s, at) { Some(r) => if peek(r + 24) == MEM_MAPPED { Some((peek(r), peek(r + 8))) } else { None }, None => None }
+    match find(s, at) { Some(r) => if peek(r + 24) & KIND == MEM_MAPPED { Some((peek(r), peek(r + 8))) } else { None }, None => None }
 }
 
 /// Takes away the view that has this address, and gives whether there was one.
 pub fn drop_view<S: Vm>(s: &S, at: u64) -> bool {
     match find(s, at) {
         Some(r) => {
-            if peek(r + 24) != MEM_MAPPED { return false; }
+            if peek(r + 24) & KIND != MEM_MAPPED { return false; }
             drop_pages(s, peek(r), peek(r + 8));
             remove(s, r);
             true

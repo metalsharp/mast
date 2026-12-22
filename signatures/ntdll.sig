@@ -259,6 +259,11 @@ NtOpenSection status(ptr,u32,ptr) implemented wdm
 NtSetInformationProcess status(handle,u32,ptr,u32) partial -
 NtRaiseHardError status(u32,u32,u32,ptr,u32,ptr) partial -
 
+module placeholders ntifs
+NtAllocateVirtualMemoryEx status(handle,ptr,ptr,u32,u32,ptr,u32) partial
+NtMapViewOfSectionEx status(handle,handle,ptr,ptr,ptr,u32,u32,ptr,u32) partial -
+NtUnmapViewOfSectionEx status(handle,ptr,u32) partial -
+
 module loader_lock ntdef
 LdrRegisterDllNotification status(u32,ptr,ptr,ptr) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrregisterdllnotification
 LdrUnregisterDllNotification status(handle) implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrunregisterdllnotification

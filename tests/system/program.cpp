@@ -228,7 +228,81 @@ static void volumes() {
     FAILS(QueryDosDeviceA("M:", t, sizeof t), ERROR_FILE_NOT_FOUND);
 }
 
+// VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2, which mingw-w64's libraries lack.
+static void placeholders() {
+    HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    struct Limits { void *low, *high; SIZE_T align; };
+    struct Extra { ULONG64 type; union { ULONG64 number; void *pointer; }; };
+    auto alloc = (void *(WINAPI *)(HANDLE, void *, SIZE_T, ULONG, ULONG, void *, ULONG))GetProcAddress(kb, "VirtualAlloc2");
+    auto map = (void *(WINAPI *)(HANDLE, HANDLE, void *, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG))GetProcAddress(kb, "MapViewOfFile3");
+    auto unmap = (BOOL (WINAPI *)(HANDLE, void *, ULONG))GetProcAddress(kb, "UnmapViewOfFile2");
+    CHECK(alloc && map && unmap);
+    if (!alloc || !map || !unmap) return;
+    HANDLE me = GetCurrentProcess();
+    const SIZE_T part = 0x10000;
+    const ULONG placeholder = 0x40000, replace = 0x4000, preserve = 2, coalesce = 1;
+    // An alignment, and two bounds.
+    Limits l = { (void *)0x20000000, (void *)0x5FFFFFFF, 0x400000 };
+    Extra e = { 1, { 0 } };
+    e.pointer = &l;
+    char *p = (char *)alloc(NULL, NULL, part, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &e, 1);
+    CHECK(p && !((ULONG_PTR)p & 0x3FFFFF) && (ULONG_PTR)p >= 0x20000000 && (ULONG_PTR)p + part <= 0x60000000);
+    char *top = (char *)alloc(me, NULL, part, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE, &e, 1);
+    CHECK(top > p && !((ULONG_PTR)top & 0x3FFFFF));
+    if (p) { p[part - 1] = 1; CHECK(VirtualFree(p, 0, MEM_RELEASE)); }
+    if (top) CHECK(VirtualFree(top, 0, MEM_RELEASE));
+    CHECK(!alloc(NULL, (void *)0x30000000, part, MEM_RESERVE, PAGE_READWRITE, &e, 1)); IS(GetLastError(), ERROR_INVALID_PARAMETER);
+    l.align = 0x30000;
+    CHECK(!alloc(NULL, NULL, part, MEM_RESERVE, PAGE_READWRITE, &e, 1)); IS(GetLastError(), ERROR_INVALID_PARAMETER);
+    // A ring: two views of the same memory, one after the other.
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)part, NULL);
+    // The compiler takes the two views for different memory, hence volatile.
+    char *ring = (char *)alloc(NULL, NULL, 3 * part, MEM_RESERVE | placeholder, PAGE_NOACCESS, NULL, 0);
+    CHECK(ring);
+    MEMORY_BASIC_INFORMATION m = {};
+    VirtualQuery(ring, &m, sizeof m);
+    CHECK(m.State == MEM_RESERVE && m.Type == MEM_PRIVATE && m.RegionSize == 3 * part);
+    CHECK(!VirtualAlloc(ring, part, MEM_COMMIT, PAGE_READWRITE));
+    CHECK(!map(section, NULL, ring, 0, part, replace, PAGE_READWRITE, NULL, 0));       // it isn't the whole placeholder
+    CHECK(VirtualFree(ring, part, MEM_RELEASE | preserve));
+    CHECK(VirtualFree(ring + part, part, MEM_RELEASE | preserve));
+    CHECK(map(section, NULL, ring, 0, part, replace, PAGE_READWRITE, NULL, 0) == ring);
+    CHECK(map(section, me, ring + part, 0, part, replace, PAGE_READWRITE, NULL, 0) == ring + part);
+    volatile char *r = ring;
+    r[7] = 'a';
+    IS(r[part + 7], 'a');
+    r[part - 1] = 'x'; r[part] = 'y';
+    IS(r[0], 'y'); IS(r[2 * part - 1], 'x');
+    // Memory in the third.
+    CHECK(alloc(NULL, ring + 2 * part, part, MEM_RESERVE | MEM_COMMIT | replace, PAGE_READWRITE, NULL, 0) == ring + 2 * part);
+    r[2 * part] = 'z';
+    IS(r[0], 'y');
+    // Back to placeholders, joined, and away.
+    CHECK(unmap(me, ring, preserve));
+    CHECK(unmap(NULL, ring + part, preserve));
+    CHECK(VirtualFree(ring + 2 * part, part, MEM_RELEASE | preserve));
+    VirtualQuery(ring, &m, sizeof m);
+    CHECK(m.State == MEM_RESERVE && m.RegionSize == part);
+    CHECK(!VirtualFree(ring, 2 * part + 0x1000, MEM_RELEASE | coalesce));
+    CHECK(VirtualFree(ring, 3 * part, MEM_RELEASE | coalesce));
+    VirtualQuery(ring, &m, sizeof m);
+    CHECK(m.State == MEM_RESERVE && m.RegionSize == 3 * part);
+    CHECK(alloc(NULL, ring, 3 * part, MEM_RESERVE | MEM_COMMIT | replace, PAGE_READWRITE, NULL, 0) == ring);
+    IS(r[0], 0);
+    CHECK(VirtualFree(ring, 0, MEM_RELEASE));
+    VirtualQuery(ring, &m, sizeof m);
+    IS(m.State, MEM_FREE);
+    // An ordinary view leaves none.
+    char *v = (char *)map(section, NULL, NULL, 0, 0, 0, PAGE_READONLY, NULL, 0);
+    CHECK(v && v[0] == 'y');
+    CHECK(!unmap(me, v, preserve));
+    CHECK(unmap(me, v, 0));
+    CHECK(!unmap(me, v, 0));
+    CloseHandle(section);
+}
+
 static void memory() {
+    placeholders();
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     DWORD page = si.dwPageSize;

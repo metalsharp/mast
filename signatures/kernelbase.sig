@@ -1448,7 +1448,6 @@ SetEnvironmentStringsA bool(ptr) implemented -
 BuildCommDCBAndTimeoutsW bool(wstr,ptr,ptr) partial
 BuildCommDCBAndTimeoutsA bool(str,ptr,ptr) partial
 QueueUserAPC2 bool(ptr,handle,u64,u32) partial processthreadsapi
-UnmapViewOfFileEx bool(ptr,u32) implemented memoryapi
 MapViewOfFileExNuma ptr(handle,u32,u32,u32,u64,ptr,u32) implemented
 MapViewOfFileFromApp ptr(handle,u32,u64,u64) implemented memoryapi
 CreateFileMappingFromApp handle(handle,ptr,u32,u64,wstr) implemented memoryapi
@@ -1648,3 +1647,11 @@ module odds winbase
 GlobalCompact u64(u32) stub 0 -
 LocalCompact u64(u32) stub 0 -
 LocalShrink u64(handle,u32) stub 0 -
+
+module placeholders memoryapi
+UnmapViewOfFileEx bool(ptr,u32) implemented
+VirtualAlloc2 ptr(handle,ptr,u64,u32,u32,ptr,u32) partial
+VirtualAlloc2FromApp ptr(handle,ptr,u64,u32,u32,ptr,u32) partial
+MapViewOfFile3 ptr(handle,handle,ptr,u64,u64,u32,u32,ptr,u32) partial
+MapViewOfFile3FromApp ptr(handle,handle,ptr,u64,u64,u32,u32,ptr,u32) partial
+UnmapViewOfFile2 bool(handle,ptr,u32) partial

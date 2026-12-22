@@ -4591,6 +4591,8 @@ Besides the pages:
 | `MapUserPhysicalPages` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapuserphysicalpages) | – | Waits | Waits |
 | `MapUserPhysicalPagesScatter` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-mapuserphysicalpagesscatter) | – | Waits | Waits |
 | `MapViewOfFile` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile) | – | Waits | Waits |
+| `MapViewOfFile3` | kernelbase.dll, kernel32.dll | partial | `runtime/src/placeholders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3) | – | Waits | Waits |
+| `MapViewOfFile3FromApp` | kernelbase.dll, kernel32.dll | partial | `runtime/src/placeholders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3fromapp) | – | Waits | Waits |
 | `MapViewOfFileEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-mapviewoffileex) | – | Waits | Waits |
 | `MapViewOfFileExNuma` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-mapviewoffileexnuma) | – | Waits | Waits |
 | `MapViewOfFileFromApp` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffilefromapp) | – | Waits | Waits |
@@ -6271,6 +6273,7 @@ Besides the pages:
 | `NtAdjustPrivilegesToken` | ntdll.dll, ntdll.dll | implemented | `runtime/src/token.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntadjustprivilegestoken) | – | Waits | Waits |
 | `NtAlertThreadByThreadId` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtAllocateVirtualMemory` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemory) | 3 fields | Waits | Waits |
+| `NtAllocateVirtualMemoryEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/placeholders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemoryex) | – | Waits | Waits |
 | `NtCancelTimer` | ntdll.dll, ntdll.dll | implemented | `runtime/src/timer.rt` | no page of its own | – | Waits | Waits |
 | `NtClearEvent` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtClose` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntclose) | 2 fields | Waits | Waits |
@@ -6303,6 +6306,7 @@ Besides the pages:
 | `NtGetNextThread` | ntdll.dll, ntdll.dll | partial | `runtime/src/k_spaces.rt` | no page of its own | – | Waits | Waits |
 | `NtImpersonateAnonymousToken` | ntdll.dll, ntdll.dll | partial | `runtime/src/token.rt` | no page of its own | – | Waits | Waits |
 | `NtMapViewOfSection` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntmapviewofsection) | – | Waits | Waits |
+| `NtMapViewOfSectionEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/placeholders.rt` | no page of its own | – | Waits | Waits |
 | `ntohl` | ws2_32.dll | conformant | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-ntohl) | 1 fields | Waits | Waits |
 | `ntohs` | ws2_32.dll | conformant | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-ntohs) | 1 fields | Waits | Waits |
 | `NtOpenFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntopenfile) | – | Waits | Waits |
@@ -6363,6 +6367,7 @@ Besides the pages:
 | `NtTerminateThread` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtTestAlert` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtUnmapViewOfSection` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntunmapviewofsection) | – | Waits | Waits |
+| `NtUnmapViewOfSectionEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/placeholders.rt` | no page of its own | – | Waits | Waits |
 | `NtWaitForAlertByThreadId` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtWaitForMultipleObjects` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtWaitForSingleObject` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntwaitforsingleobject) | 2 fields | Waits | Waits |
@@ -8970,7 +8975,8 @@ Besides the pages:
 | `UnlockUrlCacheEntryFileW` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-unlockurlcacheentryfilew) | – | Waits | Waits |
 | `UnmapDebugInformation` | dbghelp.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-unmapdebuginformation) | – | Waits | Waits |
 | `UnmapViewOfFile` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffile) | – | Waits | Waits |
-| `UnmapViewOfFileEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffileex) | – | Waits | Waits |
+| `UnmapViewOfFile2` | kernelbase.dll, kernel32.dll | partial | `runtime/src/placeholders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffile2) | – | Waits | Waits |
+| `UnmapViewOfFileEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/placeholders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffileex) | – | Waits | Waits |
 | `UnpackDDElParam` | user32.dll | implemented | `runtime/src/dde.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dde/nf-dde-unpackddelparam) | – | Waits | Waits |
 | `UnrealizeObject` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-unrealizeobject) | – | Waits | Waits |
 | `UnregisterApplicationRecoveryCallback` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-unregisterapplicationrecoverycallback) | – | Waits | Waits |
@@ -9416,6 +9422,8 @@ Besides the pages:
 | `vfwscanf_s` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `virtual_processors` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `VirtualAlloc` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) | 19 fields | Waits | Waits |
+| `VirtualAlloc2` | kernelbase.dll, kernel32.dll | partial | `runtime/src/placeholders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc2) | – | Waits | Waits |
+| `VirtualAlloc2FromApp` | kernelbase.dll, kernel32.dll | partial | `runtime/src/placeholders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc2fromapp) | – | Waits | Waits |
 | `VirtualAllocEx` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualallocex) | – | Waits | Waits |
 | `VirtualAllocExNuma` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualallocexnuma) | – | Waits | Waits |
 | `VirtualFree` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree) | 12 fields | Waits | Waits |
