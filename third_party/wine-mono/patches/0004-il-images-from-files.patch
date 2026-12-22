@@ -1,0 +1,77 @@
+With MONO_IL_IMAGES=file, images of IL alone are read from their files instead of through LoadLibrary, which must take .NET images, those for 32 bits in a 64-bit process too. Without the variable nothing changes. It lets the runtime work on a system whose loader doesn't take such images yet.
+
+--- a/mono/mono/metadata/image.c
++++ b/mono/mono/metadata/image.c
+@@ -2152,6 +2152,63 @@
+ 	return mono_image_open_a_lot (alc, fname, status, refonly, FALSE);
+ }
+ 
++#ifdef HOST_WIN32
++/*
++ * With MONO_IL_IMAGES=file in the environment, images that hold nothing but IL are read from their files, as on other
++ * systems, instead of being loaded as modules. For systems whose loader doesn't take managed images.
++ */
++static gboolean
++mono_image_is_il_file (const char *fname)
++{
++	static int wanted = -1;
++	gboolean result = FALSE;
++	guint8 head [4096];
++	guint32 pe, sections, rva, dir, i;
++	gunichar2 *wide;
++	FILE *file;
++	size_t size;
++
++	if (wanted < 0) {
++		char value [8];
++		DWORD length = GetEnvironmentVariableA ("MONO_IL_IMAGES", value, sizeof (value));
++		wanted = length == 4 && !memcmp (value, "file", 4);
++	}
++	if (!wanted)
++		return FALSE;
++
++	wide = g_utf8_to_utf16 (fname, -1, NULL, NULL, NULL);
++	file = wide ? _wfopen (wide, L"rb") : NULL;
++	g_free (wide);
++	if (!file)
++		return FALSE;
++	size = fread (head, 1, sizeof (head), file);
++	if (size < 512 || head [0] != 'M' || head [1] != 'Z')
++		goto done;
++	pe = read32 (head + 0x3c);
++	if (pe > size - 0x108 || read32 (head + pe) != 0x4550)
++		goto done;
++	/* the CLI header is directory 14, which starts later in a 64-bit image */
++	dir = pe + 24 + (read16 (head + pe + 24) == 0x20b ? 112 : 96) + 14 * 8;
++	sections = pe + 24 + read16 (head + pe + 20);
++	if (dir + 4 > size)
++		goto done;
++	rva = read32 (head + dir);
++	for (i = 0; rva && i < read16 (head + pe + 6) && sections + 40 * (i + 1) <= size; ++i) {
++		const guint8 *section = head + sections + 40 * i;
++		guint32 start = read32 (section + 12), length = read32 (section + 16);
++		guint8 flags [4];
++		if (rva < start || rva >= start + length)
++			continue;
++		if (!fseek (file, read32 (section + 20) + rva - start + 16, SEEK_SET) && fread (flags, 1, 4, file) == 4)
++			result = flags [0] & CLI_FLAGS_ILONLY;
++		break;
++	}
++done:
++	fclose (file);
++	return result;
++}
++#endif
++
+ /**
+  * mono_image_open_a_lot_parameterized
+  * this API is not culture aware, so if we load a satellite assembly for one culture by name
+@@ -2168,7 +2225,7 @@
+ 	
+ #ifdef HOST_WIN32
+ 	/* Load modules using LoadLibrary. */
+-	if (!refonly) {
++	if (!refonly && !mono_image_is_il_file (fname)) {
+ 		HMODULE module_handle;
+ 		gunichar2 *fname_utf16;
+ 		DWORD last_error;

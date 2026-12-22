@@ -292,3 +292,26 @@ RtlIpv6AddressToStringA ptr(ptr,ptr) implemented
 RtlIpv6AddressToStringExA status(ptr,u32,u16,ptr,ptr) implemented
 RtlEthernetAddressToStringA ptr(ptr,ptr) implemented
 RtlEthernetStringToAddressA status(str,ptr,ptr) implemented
+
+module rtl ntifs
+RtlInitializeBitMap void(ptr,ptr,u32) implemented
+RtlSetBits void(ptr,u32,u32) implemented
+RtlClearBits void(ptr,u32,u32) implemented
+RtlSetBit void(ptr,u32) implemented
+RtlClearBit void(ptr,u32) implemented
+RtlSetAllBits void(ptr) implemented
+RtlClearAllBits void(ptr) implemented
+RtlTestBit u8(ptr,u32) implemented
+RtlFindClearBits u32(ptr,u32,u32) implemented
+RtlFindSetBits u32(ptr,u32,u32) implemented
+RtlFindClearBitsAndSet u32(ptr,u32,u32) implemented
+RtlFindSetBitsAndClear u32(ptr,u32,u32) implemented
+RtlAreBitsClear u8(ptr,u32,u32) implemented
+RtlAreBitsSet u8(ptr,u32,u32) implemented
+RtlNumberOfSetBits u32(ptr) implemented
+RtlNumberOfClearBits u32(ptr) implemented
+module rtl wdm
+DbgPrint status(str) implemented
+DbgPrintEx status(u32,u32,str) implemented
+vDbgPrintEx status(u32,u32,str,ptr) implemented
+DbgPrompt u32(str,ptr,u32) implemented

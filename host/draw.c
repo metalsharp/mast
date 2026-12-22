@@ -5,6 +5,7 @@
 // shapes and text, into a target of 32-bit pixels with clip rectangles. Shapes and text use Core Graphics and Core
 // Text; the rest is plain loops. Plain C, so that the runtime's tests use it too.
 
+#include "fonts.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
@@ -397,12 +398,14 @@ typedef struct {
     int16_t *widths;
 } Font;
 
-// Faces of Windows that the Mac lacks, and what stands in for them.
+// Faces of Windows that the Mac lacks, and what stands in for them: Selawik, Carlito, Caladea and Inconsolata, which Mast
+// brings, have the widths of the ones that they are for.
 static const char *substitutes[][2] = {
-    { "MS Shell Dlg", "Helvetica" }, { "MS Shell Dlg 2", "Helvetica" }, { "Segoe UI", "Helvetica Neue" },
-    { "MS Sans Serif", "Helvetica" }, { "System", "Helvetica" }, { "Calibri", "Helvetica Neue" },
-    { "Consolas", "Menlo" }, { "Lucida Console", "Menlo" }, { "Courier", "Courier New" }, { "Fixedsys", "Menlo" },
-    { "Terminal", "Menlo" }, { "Cambria", "Georgia" }, { "Segoe UI Symbol", "Apple Symbols" },
+    { "MS Shell Dlg", "Helvetica" }, { "MS Shell Dlg 2", "Helvetica" }, { "Segoe UI", "Selawik" },
+    { "Segoe UI Light", "Selawik Light" }, { "Segoe UI Semilight", "Selawik Semilight" }, { "Segoe UI Semibold", "Selawik Semibold" },
+    { "MS Sans Serif", "Helvetica" }, { "System", "Helvetica" }, { "Calibri", "Carlito" },
+    { "Consolas", "Inconsolata" }, { "Lucida Console", "Menlo" }, { "Courier", "Courier New" }, { "Fixedsys", "Menlo" },
+    { "Terminal", "Menlo" }, { "Cambria", "Caladea" }, { "Segoe UI Symbol", "Apple Symbols" },
     { "MS Gothic", "Hiragino Sans" }, { "MS UI Gothic", "Hiragino Sans" }, { "Meiryo", "Hiragino Sans" },
     { "MS Mincho", "Hiragino Mincho ProN" }, { "SimSun", "STSong" }, { "Microsoft YaHei", "PingFang SC" },
     { "Malgun Gothic", "Apple SD Gothic Neo" }, { "Gulim", "Apple SD Gothic Neo" }, { "Courier New", "Courier New" },
@@ -420,11 +423,41 @@ static CTFontRef make_font(CFStringRef face, CGFloat size, int64_t weight, uint6
     if (!base) return NULL;
     if (!traits) return base;
     CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(base, size, NULL, traits, traits);
-    if (styled) { CFRelease(base); return styled; }
+    if (!styled && (traits & kCTFontBoldTrait) && italic) styled = CTFontCreateCopyWithSymbolicTraits(base, size, NULL, kCTFontBoldTrait, kCTFontBoldTrait);
+    if (styled) { CFRelease(base); base = styled; }
+    if (italic && !(CTFontGetSymbolicTraits(base) & kCTFontItalicTrait)) {
+        // A family without italics is slanted, as GDI does it: by a fifth.
+        CGAffineTransform slant = { 1, 0, 0.2, 1, 0, 0 };
+        CTFontRef slanted = CTFontCreateCopyWithAttributes(base, size, &slant, NULL);
+        if (slanted) { CFRelease(base); base = slanted; }
+    }
     return base;
+}
+// Whether a font is one of the Mac's interface's own, such as Helvetica, which Windows never had.
+static int is_of_mac(CTFontRef f) {
+    char path[4096] = "";
+    CFURLRef url = CTFontCopyAttribute(f, kCTFontURLAttribute);
+    if (url) { CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof path); CFRelease(url); }
+    return !strncmp(path, "/System/", 8) && !strstr(path, "/Supplemental/");
+}
+// The height above and below the line, by the numbers that a font has for Windows, as GDI takes them. In the Mac's own fonts
+// these mean little, so that those have Core Text's.
+static void line_of(CTFontRef f, CGFloat *up, CGFloat *down) {
+    *up = CTFontGetAscent(f);
+    *down = CTFontGetDescent(f);
+    if (is_of_mac(f)) return;
+    CFDataRef d = CTFontCopyTable(f, kCTFontTableOS2, kCTFontTableOptionNoOptions);
+    if (d && CFDataGetLength(d) >= 78) {
+        const UInt8 *p = CFDataGetBytePtr(d) + 74;
+        unsigned above = (unsigned)(p[0] << 8 | p[1]), below = (unsigned)(p[2] << 8 | p[3]);
+        CGFloat unit = CTFontGetSize(f) / CTFontGetUnitsPerEm(f);
+        if (above && above + below) { *up = above * unit; *down = below * unit; }
+    }
+    if (d) CFRelease(d);
 }
 
 static uint64_t font_new(FontAsk *ask) {
+    mast_fonts();
     CFStringRef face = ask->face_count ? CFStringCreateWithCharacters(NULL, (const UniChar *)ask->face, (CFIndex)ask->face_count)
         : CFStringCreateWithCString(NULL, (ask->pitch & 3) == 1 ? "Courier New" : "Helvetica", kCFStringEncodingUTF8);
     for (size_t i = 0; i < sizeof substitutes / sizeof *substitutes; i++) {
@@ -451,7 +484,9 @@ static uint64_t font_new(FontAsk *ask) {
     CGFloat size = 16;
     CTFontRef f = make_font(face, 100, ask->weight, ask->italic);
     if (!f) { CFRelease(face); return 0; }
-    CGFloat cell = CTFontGetAscent(f) + CTFontGetDescent(f);
+    CGFloat up, down;
+    line_of(f, &up, &down);
+    CGFloat cell = up + down;
     // Negative: the characters' height, without the internal leading, which is the em. Positive: the cell's.
     if (h < 0) size = (CGFloat)-h;
     else if (h > 0) size = h * 100 / cell;
@@ -462,8 +497,13 @@ static uint64_t font_new(FontAsk *ask) {
     if (!f) return 0;
     Font *ft = calloc(1, sizeof(Font));
     ft->font = f;
-    ft->ascent = (int64_t)ceil(CTFontGetAscent(f));
-    ft->descent = (int64_t)ceil(CTFontGetDescent(f));
+    line_of(f, &up, &down);
+    ft->ascent = (int64_t)ceil(up);
+    ft->descent = (int64_t)ceil(down);
+    // Segoe UI's line is its height without the fraction: 15 pixels at 9 points, by which dialogs are laid out.
+    CFStringRef name = CTFontCopyFamilyName(f);
+    if (name && CFStringCompare(name, CFSTR("Selawik"), 0) == kCFCompareEqualTo) { ft->ascent = llround(up); ft->descent = (int64_t)(up + down) - ft->ascent; }
+    if (name) CFRelease(name);
     ft->height = ft->ascent + ft->descent;
     if (h > 0 && ft->height != h) { ft->descent += h - ft->height; ft->height = h; }
     int64_t em = (int64_t)lround(size);
@@ -705,8 +745,11 @@ static const struct { const char *name, *file; } windows_names[] = {
     { "georgiab.ttf", "Georgia Bold.ttf" }, { "georgiai.ttf", "Georgia Italic.ttf" }, { "georgiaz.ttf", "Georgia Bold Italic.ttf" },
     { "trebuc.ttf", "Trebuchet MS.ttf" }, { "trebucbd.ttf", "Trebuchet MS Bold.ttf" }, { "trebucit.ttf", "Trebuchet MS Italic.ttf" }, { "trebucbi.ttf", "Trebuchet MS Bold Italic.ttf" },
     { "comic.ttf", "Comic Sans MS.ttf" }, { "comicbd.ttf", "Comic Sans MS Bold.ttf" }, { "micross.ttf", "Microsoft Sans Serif.ttf" }, { "wingding.ttf", "Wingdings.ttf" },
-    { "segoeui.ttf", "HelveticaNeue.ttc" }, { "calibri.ttf", "HelveticaNeue.ttc" }, { "consola.ttf", "Menlo.ttc" }, { "lucon.ttf", "Menlo.ttc" },
-    { "seguisym.ttf", "Apple Symbols.ttf" }, { "seguiemj.ttf", "Apple Color Emoji.ttc" }, { "cambria.ttc", "Georgia.ttf" },
+    { "segoeui.ttf", "selawk.ttf" }, { "segoeuib.ttf", "selawkb.ttf" }, { "segoeuil.ttf", "selawkl.ttf" }, { "segoeuisl.ttf", "selawksl.ttf" }, { "seguisb.ttf", "selawksb.ttf" },
+    { "calibri.ttf", "Carlito-Regular.ttf" }, { "calibrib.ttf", "Carlito-Bold.ttf" }, { "calibrii.ttf", "Carlito-Italic.ttf" }, { "calibriz.ttf", "Carlito-BoldItalic.ttf" },
+    { "cambriab.ttf", "Caladea-Bold.ttf" }, { "cambriai.ttf", "Caladea-Italic.ttf" }, { "cambriaz.ttf", "Caladea-BoldItalic.ttf" },
+    { "consola.ttf", "Inconsolata-SemiExpanded.ttf" }, { "consolab.ttf", "Inconsolata-SemiExpandedBold.ttf" }, { "lucon.ttf", "Menlo.ttc" },
+    { "seguisym.ttf", "Apple Symbols.ttf" }, { "seguiemj.ttf", "Apple Color Emoji.ttc" }, { "cambria.ttc", "Caladea-Regular.ttf" },
 };
 typedef struct { char *name, *path; } FontPath;
 static FontPath *font_paths;
@@ -714,6 +757,7 @@ static size_t font_path_count;
 static int by_name(const void *a, const void *b) { return strcasecmp(((const FontPath *)a)->name, ((const FontPath *)b)->name); }
 static void find_font_paths(void *unused) {
     (void)unused;
+    mast_fonts();
     CFArrayRef urls = CTFontManagerCopyAvailableFontURLs();
     CFIndex n = urls ? CFArrayGetCount(urls) : 0;
     size_t more = sizeof windows_names / sizeof *windows_names;

@@ -2149,6 +2149,9 @@ Besides the pages:
 | `DbgBreakPoint` | ntdll.dll | implemented | x86 code | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgbreakpoint) | – | Waits | Waits |
 | `dbghelp` | dbghelp.dll | stub | `runtime/src/symbols.rt` | no page of its own | – | Waits | Waits |
 | `DbgHelpCreateUserDump` | dbghelp.dll | stub | `runtime/src/symbols.rt` | no page of its own | – | Waits | Waits |
+| `DbgPrint` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprint) | – | Waits | Waits |
+| `DbgPrintEx` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprintex) | – | Waits | Waits |
+| `DbgPrompt` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprompt) | – | Waits | Waits |
 | `DceErrorInqTextA` | rpcrt4.dll | implemented | `runtime/src/uuid.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-dceerrorinqtexta) | – | Waits | Waits |
 | `DceErrorInqTextW` | rpcrt4.dll | implemented | `runtime/src/uuid.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-dceerrorinqtextw) | – | Waits | Waits |
 | `DdeAbandonTransaction` | user32.dll | partial | `runtime/src/dde.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddeml/nf-ddeml-ddeabandontransaction) | – | Waits | Waits |
@@ -7669,8 +7672,13 @@ Besides the pages:
 | `RtlAnsiStringToUnicodeString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlansistringtounicodestring) | 4 fields | Waits | Waits |
 | `RtlAppendUnicodeStringToString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlappendunicodestringtostring) | – | Waits | Waits |
 | `RtlAppendUnicodeToString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlappendunicodetostring) | 3 fields | Waits | Waits |
+| `RtlAreBitsClear` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlarebitsclear) | – | Waits | Waits |
+| `RtlAreBitsSet` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlarebitsset) | – | Waits | Waits |
 | `RtlCaptureContext` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlcapturecontext) | 2 fields | Waits | Waits |
 | `RtlCaptureStackBackTrace` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlcapturestackbacktrace) | 2 fields | Waits | Waits |
+| `RtlClearAllBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlclearallbits) | – | Waits | Waits |
+| `RtlClearBit` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlclearbit) | – | Waits | Waits |
+| `RtlClearBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlclearbits) | – | Waits | Waits |
 | `RtlCompareMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcomparememory) | 1 fields | Waits | Waits |
 | `RtlCompareUnicodeString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcompareunicodestring) | – | Waits | Waits |
 | `RtlCopyMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcopymemory) | – | Waits | Waits |
@@ -7695,6 +7703,10 @@ Besides the pages:
 | `RtlExitUserProcess` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlExitUserThread` | ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `RtlFillMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfillmemory) | 1 fields | Waits | Waits |
+| `RtlFindClearBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindclearbits) | – | Waits | Waits |
+| `RtlFindClearBitsAndSet` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindclearbitsandset) | – | Waits | Waits |
+| `RtlFindSetBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindsetbits) | – | Waits | Waits |
+| `RtlFindSetBitsAndClear` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindsetbitsandclear) | – | Waits | Waits |
 | `RtlFirstEntrySList` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlFormatCurrentUserKeyPath` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `RtlFreeAnsiString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlfreeansistring) | – | Waits | Waits |
@@ -7711,6 +7723,7 @@ Besides the pages:
 | `RtlGetVersion` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetversion) | 6 fields | Waits | Waits |
 | `RtlGrowFunctionTable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlgrowfunctiontable) | – | Waits | Waits |
 | `RtlInitAnsiString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlinitansistring) | – | Waits | Waits |
+| `RtlInitializeBitMap` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializebitmap) | – | Waits | Waits |
 | `RtlInitializeConditionVariable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlInitializeCriticalSection` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlInitializeCriticalSectionAndSpinCount` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -7745,6 +7758,8 @@ Besides the pages:
 | `RtlLookupFunctionEntry` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtllookupfunctionentry) | 3 fields | Waits | Waits |
 | `RtlMoveMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlmovememory) | – | Waits | Waits |
 | `RtlNtStatusToDosError` | ntdll.dll | partial | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror) | 16 fields | Waits | Waits |
+| `RtlNumberOfClearBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlnumberofclearbits) | – | Waits | Waits |
+| `RtlNumberOfSetBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlnumberofsetbits) | – | Waits | Waits |
 | `RtlPcToFileHeader` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlpctofileheader) | 2 fields | Waits | Waits |
 | `RtlQueryDepthSList` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlQueryElevationFlags` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -7762,6 +7777,9 @@ Besides the pages:
 | `RtlRestoreContext` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlrestorecontext) | 1 fields | Waits | Waits |
 | `RtlRunOnceExecuteOnce` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunonceexecuteonce) | – | Waits | Waits |
 | `RtlRunOnceInitialize` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunonceinitialize) | – | Waits | Waits |
+| `RtlSetAllBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsetallbits) | – | Waits | Waits |
+| `RtlSetBit` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsetbit) | – | Waits | Waits |
+| `RtlSetBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsetbits) | – | Waits | Waits |
 | `RtlSetCriticalSectionSpinCount` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlSetLastWin32Error` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlSetLastWin32ErrorAndNtStatusFromNtStatus` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -7769,6 +7787,7 @@ Besides the pages:
 | `RtlSleepConditionVariableCS` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlSleepConditionVariableSRW` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlSubscribeWnfStateChangeNotification` | ntdll.dll | stub | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
+| `RtlTestBit` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtltestbit) | – | Waits | Waits |
 | `RtlTimeToSecondsSince1970` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtltimetosecondssince1970) | 2 fields | Waits | Waits |
 | `RtlTryAcquireSRWLockExclusive` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlTryAcquireSRWLockShared` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -9477,6 +9496,7 @@ Besides the pages:
 | `VarUI8FromUI4` | oleaut32.dll | implemented | `runtime/src/varconv.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-varui8fromui4) | – | Waits | Waits |
 | `VarWeekdayName` | oleaut32.dll | implemented | `runtime/src/varformat.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-varweekdayname) | – | Waits | Waits |
 | `VarXor` | oleaut32.dll | implemented | `runtime/src/varmath.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-varxor) | – | Waits | Waits |
+| `vDbgPrintEx` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-vdbgprintex) | – | Waits | Waits |
 | `VectorFromBstr` | oleaut32.dll | implemented | `runtime/src/safearray.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-vectorfrombstr) | – | Waits | Waits |
 | `VerFindFileA` | kernelbase.dll, kernel32.dll, version.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-verfindfilea) | – | Waits | Waits |
 | `VerFindFileW` | kernelbase.dll, kernel32.dll, version.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-verfindfilew) | – | Waits | Waits |

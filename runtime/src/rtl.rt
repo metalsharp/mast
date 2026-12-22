@@ -448,3 +448,102 @@ pub fn LdrGetProcedureAddress<S: Sys>(s: &S, base: u64, name: u64, number: u64, 
 }
 pub fn LdrUnloadDll<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { crate::loader_lock::unload(s, m)?; Ok(SUCCESS) } None => Ok(DLL_NOT_FOUND) } }
 pub fn __C_specific_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64) -> Answer { exception::c_handler(s, record, frame, context, own) }
+
+// Bitmaps. RTL_BITMAP: how many bits there are, and the address of the 32-bit words that hold them.
+
+const NO_BIT: u64 = 0xFFFFFFFF;
+pub fn RtlInitializeBitMap<S: Sys>(s: &S, map: u64, words: u64, count: u64) -> Answer {
+    s.w32(map, count & 0xFFFFFFFF)?;
+    s.wp(map + crate::comobj::word_size(s, map), words)?;
+    Ok(0)
+}
+fn bits_of<S: Sys>(s: &S, map: u64) -> Result<(u64, u64), Fault> { Ok((s.r32(map)?, s.rp(map + crate::comobj::word_size(s, map))?)) }
+fn bit<S: Sys>(s: &S, words: u64, i: u64) -> Result<u64, Fault> { Ok(s.r32(words + 4 * (i / 32))? >> (i % 32) & 1) }
+/// Sets bits from one on to 1 or 0, as many of them as the map has.
+fn change_bits<S: Sys>(s: &S, map: u64, start: u64, count: u64, value: u64) -> Result<(), Fault> {
+    let (all, words) = bits_of(s, map)?;
+    let (mut i, end) = (start & 0xFFFFFFFF, crate::state::least(all, (start & 0xFFFFFFFF) + (count & 0xFFFFFFFF)));
+    while i < end {
+        let (at, first) = (words + 4 * (i / 32), i % 32);
+        let n = crate::state::least(32 - first, end - i);
+        let mask = ((1u64 << n) - 1) << first;
+        let old = s.r32(at)?;
+        s.w32(at, if value != 0 { old | mask } else { old & !mask & 0xFFFFFFFF })?;
+        i += n;
+    }
+    Ok(())
+}
+/// The first run of `count` bits that all are `value`, from the hint on and then from the start.
+fn find_bits<S: Sys>(s: &S, map: u64, count: u64, hint: u64, value: u64) -> Answer {
+    let (all, words) = bits_of(s, map)?;
+    let (count, hint) = (count & 0xFFFFFFFF, hint & 0xFFFFFFFF);
+    let hint = if hint >= all { 0 } else { hint & !7 };
+    if count == 0 { return Ok(hint); }
+    let mut from = hint;
+    loop {
+        let (mut i, mut run) = (from, 0u64);
+        while i < all {
+            run = if bit(s, words, i)? == value { run + 1 } else { 0 };
+            i += 1;
+            if run == count { return Ok(i - count); }
+        }
+        if from == 0 { return Ok(NO_BIT); }
+        from = 0;
+    }
+}
+fn all_are<S: Sys>(s: &S, map: u64, start: u64, count: u64, value: u64) -> Answer {
+    let (all, words) = bits_of(s, map)?;
+    let (start, count) = (start & 0xFFFFFFFF, count & 0xFFFFFFFF);
+    if count == 0 || start + count > all { return Ok(0); }
+    let mut i = start;
+    while i < start + count { if bit(s, words, i)? != value { return Ok(0); } i += 1; }
+    Ok(1)
+}
+fn count_bits<S: Sys>(s: &S, map: u64) -> Answer {
+    let (all, words) = bits_of(s, map)?;
+    let (mut i, mut n) = (0u64, 0u64);
+    while i < all { n += bit(s, words, i)?; i += 1; }
+    Ok(n)
+}
+pub fn RtlSetBits<S: Sys>(s: &S, map: u64, start: u64, count: u64) -> Answer { change_bits(s, map, start, count, 1)?; Ok(0) }
+pub fn RtlClearBits<S: Sys>(s: &S, map: u64, start: u64, count: u64) -> Answer { change_bits(s, map, start, count, 0)?; Ok(0) }
+pub fn RtlSetBit<S: Sys>(s: &S, map: u64, i: u64) -> Answer { change_bits(s, map, i, 1, 1)?; Ok(0) }
+pub fn RtlClearBit<S: Sys>(s: &S, map: u64, i: u64) -> Answer { change_bits(s, map, i, 1, 0)?; Ok(0) }
+pub fn RtlSetAllBits<S: Sys>(s: &S, map: u64) -> Answer { change_bits(s, map, 0, NO_BIT, 1)?; Ok(0) }
+pub fn RtlClearAllBits<S: Sys>(s: &S, map: u64) -> Answer { change_bits(s, map, 0, NO_BIT, 0)?; Ok(0) }
+pub fn RtlTestBit<S: Sys>(s: &S, map: u64, i: u64) -> Answer { let (_, words) = bits_of(s, map)?; bit(s, words, i & 0xFFFFFFFF) }
+pub fn RtlFindClearBits<S: Sys>(s: &S, map: u64, count: u64, hint: u64) -> Answer { find_bits(s, map, count, hint, 0) }
+pub fn RtlFindSetBits<S: Sys>(s: &S, map: u64, count: u64, hint: u64) -> Answer { find_bits(s, map, count, hint, 1) }
+pub fn RtlFindClearBitsAndSet<S: Sys>(s: &S, map: u64, count: u64, hint: u64) -> Answer {
+    let at = find_bits(s, map, count, hint, 0)?;
+    if at != NO_BIT { change_bits(s, map, at, count, 1)?; }
+    Ok(at)
+}
+pub fn RtlFindSetBitsAndClear<S: Sys>(s: &S, map: u64, count: u64, hint: u64) -> Answer {
+    let at = find_bits(s, map, count, hint, 1)?;
+    if at != NO_BIT { change_bits(s, map, at, count, 0)?; }
+    Ok(at)
+}
+pub fn RtlAreBitsClear<S: Sys>(s: &S, map: u64, start: u64, count: u64) -> Answer { all_are(s, map, start, count, 0) }
+pub fn RtlAreBitsSet<S: Sys>(s: &S, map: u64, start: u64, count: u64) -> Answer { all_are(s, map, start, count, 1) }
+pub fn RtlNumberOfSetBits<S: Sys>(s: &S, map: u64) -> Answer { count_bits(s, map) }
+pub fn RtlNumberOfClearBits<S: Sys>(s: &S, map: u64) -> Answer { let (all, _) = bits_of(s, map)?; Ok(all - count_bits(s, map)?) }
+
+// What a program tells a debugger. There is none, so that the text goes to Mast's own trace, where one is wanted.
+
+/// The most that Windows gives a debugger at once, with its zero.
+const DEBUG_TEXT: u64 = 512;
+fn debug_print<S: Sys>(s: &S, format: u64, list: u64) -> Answer {
+    if s.p(TRACE) == 0 { return Ok(0); }
+    let to = crate::process::guest_keep(s, DEBUG_TEXT);
+    if to == 0 { return Ok(0); }
+    crate::crt_io::user_print(s, to, DEBUG_TEXT, format, list, 1)?;
+    crate::k_base::OutputDebugStringA(s, to)?;
+    crate::k_memory::free_guest(s, to);
+    Ok(0)
+}
+pub fn DbgPrint<S: Sys>(s: &S, format: u64) -> Answer { let list = crate::crt_io::listed(s, 1)?; debug_print(s, format, list) }
+pub fn DbgPrintEx<S: Sys>(s: &S, _component: u64, _level: u64, format: u64) -> Answer { let list = crate::crt_io::listed(s, 3)?; debug_print(s, format, list) }
+pub fn vDbgPrintEx<S: Sys>(s: &S, _component: u64, _level: u64, format: u64, list: u64) -> Answer { debug_print(s, format, list) }
+/// DbgPrompt: no one answers.
+pub fn DbgPrompt<S: Sys>(s: &S, _prompt: u64, to: u64, room: u64) -> Answer { if to != 0 && room & 0xFFFFFFFF != 0 { s.w8(to, 0)?; } Ok(0) }

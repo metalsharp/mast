@@ -3,6 +3,7 @@
 //
 // dwrite.dll's families, collections, sets and references of fonts: the Mac's, and those that programs bring.
 #include "dwfont.hpp"
+#include "../../host/fonts.h"
 #include <algorithm>
 #include <cmath>
 
@@ -11,9 +12,9 @@ namespace dw {
 // Families of Windows that the Mac lacks, and what stands in for them: the same that GDI's text has, see host/draw.c.
 // Those marked are GDI's names alone, which no collection lists.
 static const struct { const char *asked, *mac; bool gdi; } substitutes[] = {
-    { "MS Shell Dlg", "Helvetica", true }, { "MS Shell Dlg 2", "Helvetica", true }, { "Segoe UI", "Helvetica Neue", false }, { "MS Sans Serif", "Helvetica", true }, { "System", "Helvetica", true },
-    { "Calibri", "Helvetica Neue", false }, { "Consolas", "Menlo", false }, { "Lucida Console", "Menlo", false }, { "Courier", "Courier New", true }, { "Fixedsys", "Menlo", true }, { "Terminal", "Menlo", true },
-    { "Cambria", "Georgia", false }, { "Segoe UI Symbol", "Apple Symbols", false }, { "MS Gothic", "Hiragino Sans", false }, { "MS UI Gothic", "Hiragino Sans", false }, { "Meiryo", "Hiragino Sans", false },
+    { "MS Shell Dlg", "Helvetica", true }, { "MS Shell Dlg 2", "Helvetica", true }, { "Segoe UI", "Selawik", false }, { "MS Sans Serif", "Helvetica", true }, { "System", "Helvetica", true },
+    { "Calibri", "Carlito", false }, { "Consolas", "Inconsolata", false }, { "Lucida Console", "Menlo", false }, { "Courier", "Courier New", true }, { "Fixedsys", "Menlo", true }, { "Terminal", "Menlo", true },
+    { "Cambria", "Caladea", false }, { "Segoe UI Symbol", "Apple Symbols", false }, { "MS Gothic", "Hiragino Sans", false }, { "MS UI Gothic", "Hiragino Sans", false }, { "Meiryo", "Hiragino Sans", false },
     { "MS Mincho", "Hiragino Mincho ProN", false }, { "SimSun", "STSong", false }, { "Microsoft YaHei", "PingFang SC", false }, { "Malgun Gothic", "Apple SD Gothic Neo", false }, { "Gulim", "Apple SD Gothic Neo", false },
     // GDI has no other choice for these; here the glyphs that programs want them for would be missing.
     { "Segoe UI Emoji", "Apple Color Emoji", false }, { "Microsoft JhengHei", "PingFang TC", false }, { "Yu Gothic", "Hiragino Sans", false },
@@ -222,6 +223,7 @@ FamiliesPtr Families::system() {
     static FamiliesPtr one = [] {
         auto all = std::make_shared<Families>();
         std::map<std::u16string, FamilyPtr> sorted;
+        mast_fonts();
         CF<CFArrayRef> names = CTFontManagerCopyAvailableFontFamilyNames();
         for (CFIndex i = 0; names && i < CFArrayGetCount(names); i++) {
             auto n = static_cast<CFStringRef>(CFArrayGetValueAtIndex(names, i));

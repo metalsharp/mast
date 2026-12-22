@@ -301,7 +301,49 @@ static void placeholders() {
     CloseHandle(section);
 }
 
+// ntdll's bitmaps, and what a program says to a debugger.
+struct Bits { ULONG count; ULONG *words; };
+static void bitmaps() {
+    HMODULE n = GetModuleHandleA("ntdll.dll");
+#define NT(result, name, ...) auto name = (result (NTAPI *)(__VA_ARGS__))GetProcAddress(n, #name); CHECK(name)
+    NT(void, RtlInitializeBitMap, Bits *, ULONG *, ULONG);
+    NT(void, RtlSetBits, Bits *, ULONG, ULONG);
+    NT(void, RtlClearBits, Bits *, ULONG, ULONG);
+    NT(void, RtlClearAllBits, Bits *);
+    NT(ULONG, RtlFindClearBits, Bits *, ULONG, ULONG);
+    NT(ULONG, RtlFindClearBitsAndSet, Bits *, ULONG, ULONG);
+    NT(ULONG, RtlFindSetBits, Bits *, ULONG, ULONG);
+    NT(ULONG, RtlNumberOfSetBits, Bits *);
+    NT(BOOLEAN, RtlAreBitsSet, Bits *, ULONG, ULONG);
+    NT(BOOLEAN, RtlAreBitsClear, Bits *, ULONG, ULONG);
+    ULONG words[3] = { 0xFFFFFFFF, 0xFFFFFFFF, 0x5A5A5A5A };
+    Bits b;
+    RtlInitializeBitMap(&b, words, 64);
+    RtlClearAllBits(&b);
+    CHECK(words[0] == 0 && words[1] == 0 && words[2] == 0x5A5A5A5A);
+    RtlSetBits(&b, 30, 5);
+    CHECK(words[0] == 0xC0000000 && words[1] == 7 && RtlNumberOfSetBits(&b) == 5);
+    CHECK(RtlAreBitsSet(&b, 30, 5) && !RtlAreBitsSet(&b, 29, 2) && RtlAreBitsClear(&b, 35, 29) && !RtlAreBitsClear(&b, 60, 5));
+    CHECK(RtlFindSetBits(&b, 5, 0) == 30 && RtlFindSetBits(&b, 6, 0) == 0xFFFFFFFF);
+    CHECK(RtlFindClearBits(&b, 30, 0) == 0 && RtlFindClearBits(&b, 31, 0) == 0xFFFFFFFF);
+    CHECK(RtlFindClearBitsAndSet(&b, 8, 40) == 40 && words[1] == 0xFF07);
+    RtlClearBits(&b, 31, 2);
+    CHECK(words[0] == 0x40000000 && words[1] == 0xFF06);
+    auto print = (ULONG (__cdecl *)(ULONG, ULONG, PCSTR, ...))GetProcAddress(n, "DbgPrintEx");
+    CHECK(print && print(0, 0, "bits %d %s\n", 5, "set") == 0);
+}
+
 static void memory() {
+    bitmaps();
+    // Code runs from a heap made for it: mov eax, 77; ret.
+    HANDLE code = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
+    static const unsigned char give[] = { 0xB8, 77, 0, 0, 0, 0xC3 };
+    void *small = HeapAlloc(code, 0, sizeof give), *large = HeapAlloc(code, 0, 0x90000);
+    CHECK(small && large);
+    memcpy(small, give, sizeof give);
+    memcpy(large, give, sizeof give);
+    CHECK(((int (*)())small)() == 77 && ((int (*)())large)() == 77);
+    CHECK(HeapDestroy(code));
     placeholders();
     SYSTEM_INFO si;
     GetSystemInfo(&si);

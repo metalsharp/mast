@@ -105,7 +105,7 @@ cp "$MAST_PROFILE" "$app/Contents/embedded.provisionprofile"
 xattr -cr "$framework"
 sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$@" 2>&1 | grep -v 'replacing existing signature' || true; }
 sign "$version/Libraries/libmast.dylib"
-for library in "$version"/Libraries/Bundled/*.dylib; do sign "$library"; done
+for library in "$version"/Libraries/Bundled/*.dylib "$version"/Libraries/Bundled/gstreamer-1.0/*.dylib; do sign "$library"; done
 for library in "$version"/Bridges/*/*.dylib; do sign "$library"; done
 sign --entitlements "$work/entitlements.plist" "$app"
 # The same again for games: Game Mode is for the process that owns the window, by what its own app says of itself.

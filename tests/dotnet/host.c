@@ -86,8 +86,8 @@ int main(int argc, char **argv) {
     IS(CALL(host, 11, (void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, DWORD *), host, dll, L"Mast.Hosted", L"Length", L"four\x20AC", &out), S_OK);
     IS(out, 5);
     IS(CALL(host, 11, (void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, DWORD *), host, dll, L"Mast.Hosted", L"Throw", L"", &out), E_INVALIDARG);
-    IS(CALL(host, 11, (void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, DWORD *), host, dll, L"Mast.Nothing", L"Length", L"", &out), 0x80131522);
-    IS(CALL(host, 11, (void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, DWORD *), host, dll, L"Mast.Hosted", L"Nothing", L"", &out), 0x80131513);
+    IS(CALL(host, 11, (void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, DWORD *), host, dll, L"Mast.Nothing", L"Length", L"", &out), (HRESULT)0x80131522);
+    IS(CALL(host, 11, (void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, DWORD *), host, dll, L"Mast.Hosted", L"Nothing", L"", &out), (HRESULT)0x80131513);
     IS(CALL(info, 14, (void *, BOOL *, DWORD *), info, &is, &n), S_OK); IS(is, 1);
 
     // The older host, and the domain as an object.
