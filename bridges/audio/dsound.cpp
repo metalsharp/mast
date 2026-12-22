@@ -33,6 +33,9 @@ struct DSBPOSITIONNOTIFY { DWORD dwOffset; HANDLE hEventNotify; };
 struct DSCCAPS { DWORD dwSize, dwFlags, dwFormats, dwChannels; };
 struct DSCBUFFERDESC { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; const WAVEFORMATEX *lpwfxFormat; DWORD dwFXCount; void *lpDSCFXDesc; };
 struct DSCBCAPS { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; };
+MBI_STRUCTURE(DSBUFFERDESC, "dwSize:self dwFlags:u32 dwBufferBytes:u32 dwReserved:u32 lpwfxFormat:ptr guid3DAlgorithm:bytes*16")
+MBI_STRUCTURE(DSBPOSITIONNOTIFY, "dwOffset:u32 hEventNotify:handle")
+MBI_STRUCTURE(DSCBUFFERDESC, "dwSize:self dwFlags:u32 dwBufferBytes:u32 dwReserved:u32 lpwfxFormat:ptr dwFXCount:u32 lpDSCFXDesc:ptr")
 static_assert(sizeof(DSBUFFERDESC) == 40 && sizeof(DS3DLISTENER) == 64 && sizeof(DS3DBUFFER) == 64 && sizeof(DSBPOSITIONNOTIFY) == 16);
 
 struct IDirectSound : IUnknown {
@@ -55,7 +58,7 @@ struct IDirectSoundBuffer : IUnknown {
     virtual HRESULT GetFrequency(DWORD *hz) = 0;
     virtual HRESULT GetStatus(DWORD *status) = 0;
     virtual HRESULT Initialize(IDirectSound *sound, const DSBUFFERDESC *desc) = 0;
-    virtual HRESULT Lock(DWORD offset, DWORD bytes, void **a, DWORD *an, void **b, DWORD *bn, DWORD flags) = 0;
+    virtual HRESULT Lock(DWORD offset, DWORD bytes, mbi::out<void *> a, DWORD *an, mbi::out<void *> b, DWORD *bn, DWORD flags) = 0;
     virtual HRESULT Play(DWORD reserved, DWORD priority, DWORD flags) = 0;
     virtual HRESULT SetCurrentPosition(DWORD at) = 0;
     virtual HRESULT SetFormat(const WAVEFORMATEX *format) = 0;
@@ -108,7 +111,7 @@ struct IDirectSound3DBuffer : IUnknown {
     virtual HRESULT SetPosition(float x, float y, float z, DWORD apply) = 0;
     virtual HRESULT SetVelocity(float x, float y, float z, DWORD apply) = 0;
 };
-struct IDirectSoundNotify : IUnknown { virtual HRESULT SetNotificationPositions(DWORD count, const DSBPOSITIONNOTIFY *at) = 0; };
+struct IDirectSoundNotify : IUnknown { virtual HRESULT SetNotificationPositions(DWORD count, mbi::in<DSBPOSITIONNOTIFY, mbi::times(1)> at) = 0; };
 struct IDirectSoundCapture : IUnknown {
     virtual HRESULT CreateCaptureBuffer(const DSCBUFFERDESC *desc, IDirectSoundCaptureBuffer **out, IUnknown *outer) = 0;
     virtual HRESULT GetCaps(DSCCAPS *caps) = 0;
@@ -120,7 +123,7 @@ struct IDirectSoundCaptureBuffer : IUnknown {
     virtual HRESULT GetFormat(WAVEFORMATEX *format, DWORD size, DWORD *written) = 0;
     virtual HRESULT GetStatus(DWORD *status) = 0;
     virtual HRESULT Initialize(IDirectSoundCapture *capture, const DSCBUFFERDESC *desc) = 0;
-    virtual HRESULT Lock(DWORD offset, DWORD bytes, void **a, DWORD *an, void **b, DWORD *bn, DWORD flags) = 0;
+    virtual HRESULT Lock(DWORD offset, DWORD bytes, mbi::out<void *> a, DWORD *an, mbi::out<void *> b, DWORD *bn, DWORD flags) = 0;
     virtual HRESULT Start(DWORD flags) = 0;
     virtual HRESULT Stop() = 0;
     virtual HRESULT Unlock(void *a, DWORD an, void *b, DWORD bn) = 0;
@@ -190,7 +193,7 @@ std::vector<uint8_t> bytes_of_format(const WAVEFORMATEX *w) {
     return v;
 }
 // Lock's two parts of a ring.
-HRESULT lock_ring(std::vector<uint8_t> &ring, DWORD at, DWORD bytes, void **a, DWORD *an, void **b, DWORD *bn) {
+HRESULT lock_ring(Reachable &ring, DWORD at, DWORD bytes, mbi::out<void *> a, DWORD *an, mbi::out<void *> b, DWORD *bn) {
     auto size = static_cast<DWORD>(ring.size());
     if (!a || !an || at >= size || !bytes || bytes > size) return E_INVALIDARG;
     DWORD first = std::min(bytes, size - at);
@@ -276,7 +279,7 @@ public:
     void turn();
 };
 
-struct Shared { std::vector<uint8_t> bytes; };
+struct Shared { Reachable bytes; };
 
 class Buffer final : public Object<IDirectSoundBuffer8, IDirectSound3DBuffer, IDirectSound3DListener, IDirectSoundNotify, IKsPropertySet> {
 public:
@@ -447,7 +450,7 @@ public:
         return S_OK;
     }
     HRESULT Initialize(IDirectSound *, const DSBUFFERDESC *) override { return DSERR_ALREADYINITIALIZED; }
-    HRESULT Lock(DWORD at, DWORD bytes, void **a, DWORD *an, void **b, DWORD *bn, DWORD f) override {
+    HRESULT Lock(DWORD at, DWORD bytes, mbi::out<void *> a, DWORD *an, mbi::out<void *> b, DWORD *bn, DWORD f) override {
         if (flags & PRIMARY && mixer->level != 4) return DSERR_PRIOLEVELNEEDED;
         if (f & 1) GetCurrentPosition(nullptr, &at);        // DSBLOCK_FROMWRITECURSOR
         if (f & 2) bytes = static_cast<DWORD>(sound->bytes.size());
@@ -520,7 +523,7 @@ public:
     HRESULT AcquireResources(DWORD, DWORD, DWORD *) override { return S_OK; }
     HRESULT GetObjectInPath(const GUID &, DWORD, const GUID &, mbi::any out) override { if (out) *out = nullptr; return DSERR_OBJECTNOTFOUND; }
 
-    HRESULT SetNotificationPositions(DWORD n, const DSBPOSITIONNOTIFY *p) override {
+    HRESULT SetNotificationPositions(DWORD n, mbi::in<DSBPOSITIONNOTIFY, mbi::times(1)> p) override {
         if (n && !p) return E_INVALIDARG;
         for (DWORD i = 0; i < n; i++) if (p[i].dwOffset != AT_STOP && p[i].dwOffset >= sound->bytes.size()) return E_INVALIDARG;
         std::vector<Mark> made;
@@ -628,7 +631,7 @@ public:
             if (d.dwBufferBytes || d.lpwfxFormat) return E_INVALIDARG;
             auto f = audio::read(reinterpret_cast<const WAVEFORMATEX *>(mixer->primary_format.data()));
             auto s = std::make_shared<Shared>();
-            s->bytes.resize(static_cast<size_t>(f.rate / 10) * f.frame());
+            if (!s->bytes.resize(static_cast<size_t>(f.rate / 10) * f.frame())) return E_OUTOFMEMORY;
             *out = new Buffer(mixer, s, d, f, mixer->primary_format);
             return S_OK;
         }
@@ -638,8 +641,10 @@ public:
         if (f.sample == Sample::none || f.rate < 100 || f.rate > 200000) return DSERR_BADFORMAT;
         if (eight && d.dwFlags & CTRL3D && f.channels != 1) return E_INVALIDARG;
         auto s = std::make_shared<Shared>();
-        s->bytes.assign(d.dwBufferBytes / f.frame() * f.frame(), f.sample == Sample::u8 ? 0x80 : 0);
-        if (s->bytes.empty()) return E_INVALIDARG;
+        size_t size = d.dwBufferBytes / f.frame() * f.frame();
+        if (!size) return E_INVALIDARG;
+        if (!s->bytes.resize(size)) return E_OUTOFMEMORY;
+        if (f.sample == Sample::u8) memset(s->bytes.data(), 0x80, size);
         *out = new Buffer(mixer, s, d, f, bytes_of_format(d.lpwfxFormat));
         return S_OK;
     }
@@ -690,7 +695,8 @@ public:
 class CaptureBuffer final : public Object<IDirectSoundCaptureBuffer8, IDirectSoundNotify> {
     std::mutex lock;
     std::unique_ptr<audio::Stream> stream;
-    std::vector<uint8_t> bytes, format_bytes;
+    Reachable bytes;
+    std::vector<uint8_t> format_bytes;
     audio::Format format;
     DWORD flags;
     uint64_t taken = 0;                 // bytes, not wrapped
@@ -714,18 +720,19 @@ class CaptureBuffer final : public Object<IDirectSoundCaptureBuffer8, IDirectSou
 public:
     CaptureBuffer(std::unique_ptr<audio::Stream> s, const audio::Format &f, const DSCBUFFERDESC &d) : stream(std::move(s)), bytes(d.dwBufferBytes / f.frame() * f.frame()), format_bytes(bytes_of_format(d.lpwfxFormat)), format(f), flags(d.dwFlags) { stream->on_turn([this] { turn(); }); }
     ~CaptureBuffer() override { stream.reset(); }
+    bool there() const { return !bytes.empty(); }
     HRESULT GetCaps(DSCBCAPS *c) override { if (!c || c->dwSize < sizeof *c) return E_INVALIDARG; c->dwFlags = flags; c->dwBufferBytes = static_cast<DWORD>(bytes.size()); c->dwReserved = 0; return S_OK; }
     HRESULT GetCurrentPosition(DWORD *capture, DWORD *read) override { Hold h(lock); auto at = static_cast<DWORD>(taken % bytes.size()); if (capture) *capture = at; if (read) *read = at; return S_OK; }
     HRESULT GetFormat(WAVEFORMATEX *out, DWORD size, DWORD *written) override { return give_format(format_bytes, out, size, written); }
     HRESULT GetStatus(DWORD *v) override { if (!v) return E_INVALIDARG; Hold h(lock); *v = running ? looping ? 3 : 1 : 0; return S_OK; }
     HRESULT Initialize(IDirectSoundCapture *, const DSCBUFFERDESC *) override { return DSERR_ALREADYINITIALIZED; }
-    HRESULT Lock(DWORD at, DWORD n, void **a, DWORD *an, void **b, DWORD *bn, DWORD f) override { return lock_ring(bytes, at, f & 2 ? static_cast<DWORD>(bytes.size()) : n, a, an, b, bn); }
+    HRESULT Lock(DWORD at, DWORD n, mbi::out<void *> a, DWORD *an, mbi::out<void *> b, DWORD *bn, DWORD f) override { return lock_ring(bytes, at, f & 2 ? static_cast<DWORD>(bytes.size()) : n, a, an, b, bn); }
     HRESULT Start(DWORD f) override { Hold h(lock); looping = (f & 1) != 0; if (running) return S_OK; if (!looping || taken >= bytes.size()) taken = looping ? taken % bytes.size() : 0; stream->reset(); running = true; return stream->start() ? S_OK : E_FAIL; }
     HRESULT Stop() override { Hold h(lock); finish(); return S_OK; }
     HRESULT Unlock(void *, DWORD, void *, DWORD) override { return S_OK; }
     HRESULT GetObjectInPath(const GUID &, DWORD, const GUID &, mbi::any out) override { if (out) *out = nullptr; return DSERR_OBJECTNOTFOUND; }
     HRESULT GetFXStatus(DWORD, DWORD *) override { return DSERR_OBJECTNOTFOUND; }
-    HRESULT SetNotificationPositions(DWORD n, const DSBPOSITIONNOTIFY *p) override {
+    HRESULT SetNotificationPositions(DWORD n, mbi::in<DSBPOSITIONNOTIFY, mbi::times(1)> p) override {
         if (n && !p) return E_INVALIDARG;
         for (DWORD i = 0; i < n; i++) if (p[i].dwOffset != AT_STOP && p[i].dwOffset >= bytes.size()) return E_INVALIDARG;
         std::vector<Mark> made;
@@ -752,7 +759,9 @@ public:
         if (f.sample == Sample::none || d->dwBufferBytes < f.frame()) return DSERR_BADFORMAT;
         auto s = audio::open(device, f, f.rate / 5, 0);
         if (!s) return DSERR_ALLOCATED;
-        *out = new CaptureBuffer(std::move(s), f, *d);
+        auto *b = new CaptureBuffer(std::move(s), f, *d);
+        if (!b->there()) { b->Release(); return E_OUTOFMEMORY; }
+        *out = b;
         return S_OK;
     }
 };
@@ -781,25 +790,29 @@ HRESULT DirectSoundCaptureCreate(const GUID *g, IDirectSoundCapture **out, IUnkn
     *out = c;
     return S_OK;
 }
+// The callback, whose text and GUID a 32-bit program gets on its stack.
+template <class Text> struct TextOf { using type = mbi::string; };
+template <> struct TextOf<WCHAR> { using type = mbi::wide; };
+template <class Text> using Listener = BOOL (*)(mbi::in<uint32_t, mbi::fixed(4)>, typename TextOf<Text>::type, typename TextOf<Text>::type, void *);
 // The default first, by no GUID, then each device. The callback gives FALSE to stop.
-template <class Text> HRESULT enumerate(bool input, BOOL (*callback)(GUID *, const Text *, const Text *, void *), void *context) {
+template <class Text> HRESULT enumerate(bool input, Listener<Text> callback, void *context) {
     if (!callback) return E_INVALIDARG;
     auto text = [](const std::string &s) { if constexpr (sizeof(Text) == 2) return widen(s); else return s; };
     auto all = audio::devices(input);
     if (all.empty()) return S_OK;
     auto main = text(input ? "Primary Sound Capture Driver" : "Primary Sound Driver"), none = text("");
-    if (!callback(nullptr, reinterpret_cast<const Text *>(main.c_str()), reinterpret_cast<const Text *>(none.c_str()), context)) return S_OK;
+    if (!callback({ nullptr }, { main.c_str() }, { none.c_str() }, context)) return S_OK;
     for (auto &d : all) {
         GUID g = guid_of_device(d);
         auto name = text((input ? "Microphone (" : "Speakers (") + d.name + ")"), module = text("{0.0." + std::string(input ? "1" : "0") + ".00000000}");
-        if (!callback(&g, reinterpret_cast<const Text *>(name.c_str()), reinterpret_cast<const Text *>(module.c_str()), context)) break;
+        if (!callback({ &g.a }, { name.c_str() }, { module.c_str() }, context)) break;
     }
     return S_OK;
 }
-HRESULT DirectSoundEnumerateA(BOOL (*c)(GUID *, const char *, const char *, void *), void *x) { return enumerate<char>(false, c, x); }
-HRESULT DirectSoundEnumerateW(BOOL (*c)(GUID *, const WCHAR *, const WCHAR *, void *), void *x) { return enumerate<WCHAR>(false, c, x); }
-HRESULT DirectSoundCaptureEnumerateA(BOOL (*c)(GUID *, const char *, const char *, void *), void *x) { return enumerate<char>(true, c, x); }
-HRESULT DirectSoundCaptureEnumerateW(BOOL (*c)(GUID *, const WCHAR *, const WCHAR *, void *), void *x) { return enumerate<WCHAR>(true, c, x); }
+HRESULT DirectSoundEnumerateA(Listener<char> c, void *x) { return enumerate<char>(false, c, x); }
+HRESULT DirectSoundEnumerateW(Listener<WCHAR> c, void *x) { return enumerate<WCHAR>(false, c, x); }
+HRESULT DirectSoundCaptureEnumerateA(Listener<char> c, void *x) { return enumerate<char>(true, c, x); }
+HRESULT DirectSoundCaptureEnumerateW(Listener<WCHAR> c, void *x) { return enumerate<WCHAR>(true, c, x); }
 HRESULT GetDeviceID(const GUID *of, GUID *out) {
     if (!of || !out) return E_INVALIDARG;
     bool in = *of == DEFAULT_CAPTURE || *of == DEFAULT_VOICE_CAPTURE;
@@ -834,3 +847,4 @@ std::vector<mbi_interface> dsound_interfaces() {
     return { mbi::interface<IDirectSound>, mbi::interface<IDirectSound8>, mbi::interface<IDirectSoundBuffer>, mbi::interface<IDirectSoundBuffer8>, mbi::interface<IDirectSound3DListener>, mbi::interface<IDirectSound3DBuffer>,
         mbi::interface<IDirectSoundNotify>, mbi::interface<IDirectSoundCapture>, mbi::interface<IDirectSoundCaptureBuffer>, mbi::interface<IDirectSoundCaptureBuffer8>, mbi::interface<IKsPropertySet> };
 }
+std::vector<mbi_structure> dsound_structures() { return { mbi::structure<DSBUFFERDESC>, mbi::structure<DSBPOSITIONNOTIFY>, mbi::structure<DSCBUFFERDESC> }; }

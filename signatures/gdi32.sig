@@ -176,6 +176,7 @@ EnumFontFamiliesA i32(handle,str,ptr,i64) implemented
 EnumFontsW i32(handle,wstr,ptr,i64) implemented
 EnumFontsA i32(handle,str,ptr,i64) implemented
 AddFontResourceExW i32(wstr,u32,ptr) partial
+AddFontResourceExA i32(str,u32,ptr) partial
 AddFontResourceW i32(wstr) partial
 AddFontResourceA i32(str) partial
 RemoveFontResourceExW bool(wstr,u32,ptr) partial

@@ -1,0 +1,100 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! uiautomationcore.dll, the side of UI Automation that programs give their providers to. No client of UI Automation
+//! runs on Mast, and so nobody listens: events are taken and go nowhere, and a provider that a window gives as its
+//! answer to WM_GETOBJECT is only kept until the window is gone.
+//!
+//! What a program may keep and compare is real: the two reserved values, and the provider of a window itself, which
+//! knows its window's handle and nothing else.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::keep;
+use crate::state::*;
+
+pub const HOST_METHODS: [&[u8]; 4] = [
+    b"MastUia_get_ProviderOptions", b"MastUia_GetPatternProvider", b"MastUia_GetPropertyValue", b"MastUia_get_HostRawElementProvider",
+];
+pub const IPROVIDER: (u64, u64) = (0x433286FDD6DD68D1, 0x4CD2A2DEBE9A6686);
+
+const O_WINDOW: u64 = 16;
+const O_SIZE: u64 = 24;
+
+const NATIVE_WINDOW_HANDLE: u64 = 30020;
+const PROVIDER_DESCRIPTION: u64 = 30107;
+/// UiaRootObjectId, -25.
+const ROOT_OBJECT: u64 = 0xFFFFFFE7;
+
+pub fn UiaHostProviderFromHwnd<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    if crate::window::record(s, h) == 0 { return Ok(E_INVALIDARG); }
+    let o = new(s, UIA_HOST, O_SIZE);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(o + O_WINDOW, h);
+    put_word(s, to, o)?;
+    Ok(S_OK)
+}
+/// It says that it is a provider of the server's side.
+pub fn MastUia_get_ProviderOptions<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, 2)?; Ok(S_OK) }
+pub fn MastUia_GetPatternProvider<S: Sys>(s: &S, _o: u64, _pattern: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } put_word(s, to, 0)?; Ok(S_OK) }
+pub fn MastUia_GetPropertyValue<S: Sys>(s: &S, o: u64, property: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, variant_size(s))?;
+    let property = property & 0xFFFFFFFF;
+    if property == NATIVE_WINDOW_HANDLE { s.w32(to + 8, s.r64(o + O_WINDOW)?)?; s.w16(to, 3)?; }
+    if property == PROVIDER_DESCRIPTION {
+        let w = crate::own::ascii(s, b"Mast: the window itself");
+        let b = crate::ole::SysAllocStringLen(s, 0, w.count)?;
+        if b == 0 { return Ok(E_OUTOFMEMORY); }
+        crate::own::copy(s.span(b, 2 * w.count, WRITE)?, w.at, 2 * w.count);
+        put_word(s, to + 8, b)?;
+        s.w16(to, 8)?;
+    }
+    Ok(S_OK)
+}
+pub fn MastUia_get_HostRawElementProvider<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } put_word(s, to, 0)?; Ok(S_OK) }
+
+/// The process's one object for a reserved value, which programs compare by its address.
+fn reserved<S: Sys>(s: &S, which: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    if s.p(UIA_RECORD) == 0 { s.set_p(UIA_RECORD, keep(16)); }
+    let at = s.p(UIA_RECORD) + 8 * which;
+    if peek(at) == 0 { let o = new(s, UIA_RESERVED, 16); poke(at, o); }
+    let o = peek(at);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(o + 8, s.r64(o + 8)? + 1)?;
+    put_word(s, to, o)?;
+    Ok(S_OK)
+}
+pub fn UiaGetReservedNotSupportedValue<S: Sys>(s: &S, to: u64) -> Answer { reserved(s, 0, to) }
+pub fn UiaGetReservedMixedAttributeValue<S: Sys>(s: &S, to: u64) -> Answer { reserved(s, 1, to) }
+
+/// A window's answer to WM_GETOBJECT. Only a request for UiaRootObjectId is for a provider; one of Active Accessibility's
+/// gets 0, and so the standard object. Partial: no IAccessible is made of a provider.
+pub fn UiaReturnRawElementProvider<S: Sys>(s: &S, h: u64, wp: u64, lp: u64, provider: u64) -> Answer {
+    if provider == 0 { if wp == 0 && lp == 0 { crate::oleacc::forget_window(s, h)?; } return Ok(0); }
+    if lp & 0xFFFFFFFF != ROOT_OBJECT { return Ok(0); }
+    let p = query(s, provider, IPROVIDER)?;
+    if p == 0 { return Ok(0); }
+    // The one that the window gave before goes.
+    crate::oleacc::forget_window(s, h)?;
+    Ok(crate::oleacc::reference(s, p, h))
+}
+pub fn UiaClientsAreListening<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+// Events, which nobody listens to.
+
+fn raise(provider: u64) -> Answer { Ok(if provider == 0 { E_INVALIDARG } else { S_OK }) }
+pub fn UiaRaiseAutomationEvent<S: Sys>(_s: &S, provider: u64, _id: u64) -> Answer { raise(provider) }
+pub fn UiaRaiseAutomationPropertyChangedEvent<S: Sys>(_s: &S, provider: u64, _id: u64, _old: u64, _new: u64) -> Answer { raise(provider) }
+pub fn UiaRaiseStructureChangedEvent<S: Sys>(_s: &S, provider: u64, _kind: u64, _id: u64, _length: u64) -> Answer { raise(provider) }
+pub fn UiaRaiseNotificationEvent<S: Sys>(_s: &S, provider: u64, _kind: u64, _processing: u64, _text: u64, _activity: u64) -> Answer { raise(provider) }
+pub fn UiaRaiseActiveTextPositionChangedEvent<S: Sys>(_s: &S, provider: u64, _range: u64) -> Answer { raise(provider) }
+pub fn UiaRaiseTextEditTextChangedEvent<S: Sys>(_s: &S, provider: u64, _kind: u64, _changed: u64) -> Answer { raise(provider) }
+pub fn UiaRaiseAsyncContentLoadedEvent<S: Sys>(_s: &S, provider: u64, _state: u64, _done: u64) -> Answer { raise(provider) }
+/// No client holds a provider, and so there is nothing to take back.
+pub fn UiaDisconnectProvider<S: Sys>(_s: &S, provider: u64) -> Answer { raise(provider) }
+pub fn UiaDisconnectAllProviders<S: Sys>(_s: &S) -> Answer { Ok(S_OK) }

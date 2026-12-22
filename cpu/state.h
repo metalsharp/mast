@@ -16,6 +16,9 @@
 #define CPU_PAGES 0xC0
 #define CPU_OPCODES 0xC8
 #define CPU_FORMS 0xD0
+// 1 for a 32-bit program, 0 for a 64-bit one, in every thread as x86_mode was told. The upper halves of the registers
+// and of RIP have to be 0 then.
+#define CPU_NARROW 0xE0
 #define CPU_VECTORS 0x100
 #define CPU_X87_CONTROL 0x200
 #define CPU_X87_STATUS 0x208
@@ -24,6 +27,7 @@
 #define CPU_SHADOW_EPOCH 0x2C0
 #define CPU_DIRECT 0x2C8
 #define CPU_DIRECT_FRAME 0x2D0
+// 0x2D8 is the translator's own.
 #define CPU_SIZE 0x300
 
 #define STOP_SYSCALL 1
@@ -51,6 +55,9 @@
 #ifndef __ASSEMBLER__
 #include <stdint.h>
 
+// Says once, before any other function here, whether the process is a 32-bit program's, 1, or a 64-bit one's, 0, which
+// it is without this call.
+uint64_t x86_mode(uint64_t narrow);
 // Runs the processor of this state until an instruction stops it, or until `count` have run if it isn't 0.
 uint64_t x86_run(uint64_t *state, uint64_t count);
 // For tests: translates at most `count` instructions from RIP and runs them once. It gives the stop, STOP_ENOUGH if

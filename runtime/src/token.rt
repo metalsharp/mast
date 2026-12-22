@@ -1,0 +1,587 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Access tokens: what a program took away from one, its integrity level, its default list and its kind are kept with it,
+//! told by GetTokenInformation, and go on to the processes that are started with it. Partial: all of them are the user's,
+//! and Mast holds no program to its token: a restricted process opens what any other can.
+
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in, refuse};
+use crate::k_process::kept;
+use crate::layout::add_word;
+use crate::object::{self, COUNT, THREAD_OBJECT, TOKEN};
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, lower, scratch};
+use crate::rtl::set_last_error;
+use crate::security::{self, make_sid, same_sid, sid_in, sid_length, user_sid};
+use crate::state::*;
+use crate::status::{INVALID_HANDLE, INVALID_PARAMETER, SUCCESS};
+
+const ERROR_BAD_HANDLE: u64 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
+const ERROR_BAD_LENGTH: u64 = 24;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
+const ERROR_NO_TOKEN: u64 = 1008;
+const ERROR_NOT_ALL_ASSIGNED: u64 = 1300;
+const ERROR_NO_SUCH_LOGON_SESSION: u64 = 1312;
+const ERROR_NO_SUCH_PRIVILEGE: u64 = 1313;
+const ERROR_PRIVILEGE_NOT_HELD: u64 = 1314;
+const ERROR_INVALID_SID: u64 = 1337;
+const ERROR_INVALID_ACL: u64 = 1336;
+
+// A token's object. At 32 is a level of `trustee`'s.
+/// 0 for a primary token, else the level of impersonation and 1.
+const LEVEL: u64 = 40;
+/// How far the integrity level is below medium, 0x2000.
+const LOWER: u64 = 48;
+/// Bits by the privileges below: those that are gone, and those that aren't as they are by default.
+const GONE: u64 = 56;
+const TURNED: u64 = 64;
+/// Bits by the user's groups: those that are for denying only. The user's is 63.
+const DENIED: u64 = 72;
+/// 2 for SANDBOX_INERT, and 8 for WRITE_RESTRICTED.
+const FLAGS: u64 = 80;
+/// The restricting SIDs, kept: how many, and 68 bytes for each. The default list, kept: its size, and the list.
+const LIMITS: u64 = 88;
+const LIST: u64 = 96;
+const FIELDS: [u64; 6] = [LEVEL, LOWER, GONE, TURNED, DENIED, FLAGS];
+const USER: u64 = 1 << 63;
+const SID_ROOM: u64 = 68;
+
+/// Among the settings of `k_process`: this process's token.
+const OWN: u64 = 1544;
+
+/// The privileges of a standard user: their LUIDs, and the attributes that each has by default.
+const HELD: [(u64, u64); 5] = [(19, 0), (23, 3), (25, 0), (33, 0), (34, 0)];
+/// All of them by their LUIDs, from 2 on, as [MS-LSAD] 3.1.1.2.1 has them.
+const NAMES: [&[u8]; 35] = [b"SeCreateToken", b"SeAssignPrimaryToken", b"SeLockMemory", b"SeIncreaseQuota", b"SeMachineAccount", b"SeTcb",
+    b"SeSecurity", b"SeTakeOwnership", b"SeLoadDriver", b"SeSystemProfile", b"SeSystemtime", b"SeProfileSingleProcess",
+    b"SeIncreaseBasePriority", b"SeCreatePagefile", b"SeCreatePermanent", b"SeBackup", b"SeRestore", b"SeShutdown", b"SeDebug", b"SeAudit",
+    b"SeSystemEnvironment", b"SeChangeNotify", b"SeRemoteShutdown", b"SeUndock", b"SeSyncAgent", b"SeEnableDelegation", b"SeManageVolume",
+    b"SeImpersonate", b"SeCreateGlobal", b"SeTrustedCredManAccess", b"SeRelabel", b"SeIncreaseWorkingSet", b"SeTimeZone",
+    b"SeCreateSymbolicLink", b"SeDelegateSessionUserImpersonate"];
+
+/// The process's token.
+pub fn own<S: Sys>(s: &S) -> u64 {
+    let place = kept(s, OWN);
+    if peek(place) == 0 { let o = object::new(TOKEN); poke(o + COUNT, 1); poke(place, o); }
+    peek(place)
+}
+/// The process that started this one gave it this token.
+pub fn begin<S: Sys>(s: &S, o: u64) {
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    poke(o + LEVEL, 0);
+    poke(kept(s, OWN), o);
+}
+/// The token of a handle: -4 is the process's, -5 the one that the thread impersonates with, and -6 whichever holds.
+pub fn of<S: Sys>(s: &S, h: u64) -> Option<u64> {
+    let mine = s.t(IMPERSONATED);
+    match h {
+        0xFFFFFFFFFFFFFFFC => Some(own(s)),
+        0xFFFFFFFFFFFFFFFB => if mine != 0 { Some(mine) } else { None },
+        0xFFFFFFFFFFFFFFFA => Some(if mine != 0 { mine } else { own(s) }),
+        _ => match object::get(s, h, TOKEN) { Ok(o) => Some(o), Err(_) => None },
+    }
+}
+fn copy_kept(at: u64, n: u64) -> u64 { let to = keep(n); copy(to, at, n); to }
+fn limits_size(at: u64) -> u64 { 8 + SID_ROOM * peek(at) }
+/// Another token like this one, of a level and 1, or 0 for a primary one.
+fn like(o: u64, level: u64) -> u64 {
+    let n = object::new(TOKEN);
+    for f in FIELDS.iter() { poke(n + *f, peek(o + *f)); }
+    if peek(o + LIMITS) != 0 { poke(n + LIMITS, copy_kept(peek(o + LIMITS), limits_size(peek(o + LIMITS)))); }
+    if peek(o + LIST) != 0 { poke(n + LIST, copy_kept(peek(o + LIST), 8 + peek(peek(o + LIST)))); }
+    poke(n + LEVEL, level);
+    n
+}
+/// The last handle closed.
+pub fn closed(o: u64) {
+    if peek(o + LIMITS) != 0 { give_back(peek(o + LIMITS)); }
+    if peek(o + LIST) != 0 { give_back(peek(o + LIST)); }
+}
+fn hand<S: Sys>(s: &S, o: u64, out: u64) -> Answer {
+    match object::open(s, o) { Ok(h) => { s.w64(out, h)?; Ok(1) } Err(_) => fail(s, ERROR_NOT_ENOUGH_MEMORY) }
+}
+
+// A token as another process gets it, see `door`: the fields, the size of the SIDs and of the list, and both.
+
+pub fn pack<S: Sys>(o: u64, b: &mut Buffer<S>) {
+    for f in FIELDS.iter() { b.u64(peek(o + *f)); }
+    let limits = if peek(o + LIMITS) != 0 { limits_size(peek(o + LIMITS)) } else { 0 };
+    let list = if peek(o + LIST) != 0 { 8 + peek(peek(o + LIST)) } else { 0 };
+    b.u64(limits);
+    b.u64(list);
+    b.bytes(peek(o + LIMITS), limits);
+    b.bytes(peek(o + LIST), list);
+    while b.size & 7 != 0 { b.byte(0); }
+}
+pub fn unpack(at: u64, size: u64) -> u64 {
+    let o = object::new(TOKEN);
+    if size < 64 { return o; }
+    let (limits, list) = (peek(at + 48), peek(at + 56));
+    if limits > size || list > size || 64 + limits + list > size { return o; }
+    let mut i = 0u64;
+    for f in FIELDS.iter() { poke(o + *f, peek(at + 8 * i)); i += 1; }
+    if limits >= 8 && limits_size(at + 64) == limits { poke(o + LIMITS, copy_kept(at + 64, limits)); }
+    if list >= 8 && peek(at + 64 + limits) + 8 == list { poke(o + LIST, copy_kept(at + 64 + limits, list)); }
+    o
+}
+
+// Privileges.
+
+fn held_at(luid: u64) -> Option<u64> { let mut i = 0u64; while i < 5 { if HELD[i as usize].0 == luid { return Some(i); } i += 1; } None }
+/// Whether a token has a privilege, and its attributes.
+fn attributes(o: u64, i: u64) -> Option<u64> {
+    if peek(o + GONE) >> i & 1 != 0 { return None; }
+    Some(HELD[i as usize].1 ^ if peek(o + TURNED) >> i & 1 != 0 { 2 } else { 0 })
+}
+fn on(attributes: u64) -> bool { attributes & 2 != 0 }
+/// Whether a token has this privilege enabled.
+pub fn enabled(o: u64, luid: u64) -> bool {
+    match held_at(luid) { Some(i) => match attributes(o, i) { Some(a) => on(a), None => false }, None => false }
+}
+fn looked_up<S: Sys>(s: &S, name: Wide, to: u64) -> Answer {
+    let ending = b"Privilege";
+    let mut i = 0usize;
+    while i < NAMES.len() {
+        let n = NAMES[i].len() as u64;
+        if name.count == n + 9 {
+            let mut k = 0u64;
+            while k < name.count && lower(name.get(k)) == lower(if k < n { NAMES[i][k as usize] } else { ending[(k - n) as usize] } as u64) { k += 1; }
+            if k == name.count { s.w64(to, i as u64 + 2)?; return Ok(1); }
+        }
+        i += 1;
+    }
+    fail(s, ERROR_NO_SUCH_PRIVILEGE)
+}
+pub fn LookupPrivilegeValueW<S: Sys>(s: &S, _system: u64, name: u64, to: u64) -> Answer { let w = s.wide(name)?; looked_up(s, w, to) }
+pub fn LookupPrivilegeValueA<S: Sys>(s: &S, _system: u64, name: u64, to: u64) -> Answer { let w = narrow_in(s, name)?; looked_up(s, w, to) }
+
+/// AdjustTokenPrivileges: TOKEN_PRIVILEGES is a count, and then a LUID and attributes of each, 12 bytes. It gives those that
+/// changed as they were. One that the token hasn't is ERROR_NOT_ALL_ASSIGNED, and the others change.
+pub fn AdjustTokenPrivileges<S: Sys>(s: &S, token: u64, all: u64, new: u64, room: u64, old: u64, length: u64) -> Answer {
+    let Some(o) = of(s, token) else { return fail(s, ERROR_BAD_HANDLE); };
+    let room = room & 0xFFFFFFFF;
+    let mut was = Buffer::new(s);
+    was.u32(0);
+    let (mut gone, mut turned) = (peek(o + GONE), peek(o + TURNED));
+    let (mut missing, mut changed) = (false, 0u64);
+    let mut i = 0u64;
+    let mut count = 5u64;
+    let mut p = 0u64;
+    if all & 0xFF == 0 {
+        count = if new == 0 { 0 } else { s.r32(new)? };
+        if count > 1024 { return fail(s, ERROR_BAD_PARAMETER); }
+        if count != 0 { p = s.span(new + 4, 12 * count, READ)?; }
+    }
+    while i < count {
+        // All of them are turned off, or each of the list gets its attributes.
+        let which = if p == 0 { Some(i) } else { held_at(peek(p + 12 * i)) };
+        let want = if p == 0 { 0 } else { peek32(p + 12 * i + 8) };
+        i += 1;
+        let Some(k) = which else { missing = true; continue; };
+        let Some(a) = attributes(o, k) else { if p != 0 { missing = true; } continue; };
+        if want & 4 != 0 { gone |= 1 << k; } else if on(want) != on(a) { turned ^= 1 << k; } else { continue; }
+        was.u64(HELD[k as usize].0);
+        was.u32(a);
+        changed += 1;
+    }
+    poke32(was.at, changed);
+    if old != 0 {
+        s.want32(length, was.size)?;
+        if room < was.size { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+        s.give(old, was.at, was.size)?;
+    }
+    poke(o + GONE, gone);
+    poke(o + TURNED, turned);
+    set_last_error(s, if missing { ERROR_NOT_ALL_ASSIGNED } else { 0 });
+    Ok(1)
+}
+
+/// RtlAcquirePrivilege: enables privileges, each by its number of 4 bytes, for the thread or the process, until
+/// RtlReleasePrivilege gets what this gives: it says which were off.
+pub fn RtlAcquirePrivilege<S: Sys>(s: &S, privileges: u64, count: u64, _flags: u64, out: u64) -> Answer {
+    let o = of(s, 0xFFFFFFFFFFFFFFFA).unwrap_or(0);
+    let count = count & 0xFFFFFFFF;
+    if count > 64 { return Ok(INVALID_PARAMETER); }
+    let p = s.span(privileges, 4 * count, READ)?;
+    s.span(out, s.word(out), WRITE)?;
+    let mut turn = 0u64;
+    for k in 0..count {
+        // STATUS_PRIVILEGE_NOT_HELD
+        let Some(i) = held_at(peek32(p + 4 * k)) else { return Ok(0xC0000061); };
+        match attributes(o, i) { None => return Ok(0xC0000061), Some(a) => if !on(a) { turn |= 1 << i; } }
+    }
+    let state = crate::process::guest_keep(s, 16);
+    if state == 0 { return Ok(0xC0000017); }
+    poke(o + TURNED, peek(o + TURNED) ^ turn);
+    s.w64(state, turn)?;
+    s.wp(out, state)?;
+    Ok(SUCCESS)
+}
+pub fn RtlReleasePrivilege<S: Sys>(s: &S, state: u64) -> Answer {
+    if state == 0 { return Ok(0); }
+    let turn = s.r64(state)?;
+    let o = of(s, 0xFFFFFFFFFFFFFFFA).unwrap_or(0);
+    for i in 0..5u64 { if turn >> i & 1 != 0 { if let Some(a) = attributes(o, i) { if on(a) { poke(o + TURNED, peek(o + TURNED) ^ 1 << i); } } } }
+    crate::k_memory::free_guest(s, state);
+    Ok(0)
+}
+
+// What a token tells.
+
+fn integrity(o: u64) -> u64 { 8192 - peek(o + LOWER) }
+fn group_attributes(o: u64, i: u64, a: u64) -> u64 { if peek(o + DENIED) >> i & 1 != 0 { a & 0xC0000000 | 0x10 } else { a } }
+/// The groups of a token: each a SID and its attributes.
+pub fn groups<S: Sys>(s: &S, o: u64) -> [(u64, u64); 10] {
+    let mut g = security::groups(s);
+    for i in 0..9usize { g[i].1 = group_attributes(o, i as u64, g[i].1); }
+    g[9].0 = make_sid(s, 16, &[integrity(o)]);
+    g
+}
+/// The same as pairs of words, in scratch memory.
+fn groups_in<S: Sys>(s: &S, o: u64) -> u64 {
+    let g = groups(s, o);
+    let at = scratch(s, 160);
+    for i in 0..10usize { poke(at + 16 * i as u64, g[i].0); poke(at + 16 * i as u64 + 8, g[i].1); }
+    at
+}
+/// TOKEN_GROUPS at the program's address `to`, with `count` SIDs and attributes that are in pairs at `pairs`.
+fn add_groups<S: Sys>(b: &mut Buffer<S>, word: u64, to: u64, count: u64, pairs: u64) {
+    let base = b.size;
+    add_word(b, word, count);
+    let mut off = base + word + 2 * word * count;
+    for i in 0..count { add_word(b, word, to + off); add_word(b, word, peek(pairs + 16 * i + 8)); off += sid_length(peek(pairs + 16 * i)); }
+    for i in 0..count { let sid = peek(pairs + 16 * i); b.bytes(sid, sid_length(sid)); }
+}
+fn add_privileges<S: Sys>(o: u64, b: &mut Buffer<S>) {
+    let place = b.size;
+    b.u32(0);
+    let mut n = 0u64;
+    for i in 0..5u64 { if let Some(a) = attributes(o, i) { b.u64(HELD[i as usize].0); b.u32(a); n += 1; } }
+    poke32(b.at + place, n);
+}
+/// One class of what a token tells, for the program's address `to`: the error if there is none.
+fn tell<S: Sys>(s: &S, o: u64, class: u64, to: u64, word: u64, b: &mut Buffer<S>) -> u64 {
+    let limits = peek(o + LIMITS);
+    match class {
+        // TokenUser, TokenOwner, TokenPrimaryGroup: a pointer (and attributes), then the SID.
+        1 | 4 | 5 => {
+            let sid = user_sid(s);
+            add_word(b, word, to + if class == 1 { 2 * word } else { word });
+            if class == 1 { add_word(b, word, if peek(o + DENIED) & USER != 0 { 0x10 } else { 0 }); }
+            b.bytes(sid, sid_length(sid));
+        }
+        // TokenGroups.
+        2 => { let g = groups_in(s, o); add_groups(b, word, to, 10, g); }
+        3 => add_privileges(o, b),
+        // TokenDefaultDacl.
+        6 => {
+            add_word(b, word, to + word);
+            if peek(o + LIST) != 0 { b.bytes(peek(o + LIST) + 8, peek(peek(o + LIST))); } else {
+                let acl = security::default_list(s);
+                b.bytes(acl, security::acl_size(acl));
+            }
+        }
+        // TokenSource: "User32  " and a LUID.
+        7 => { b.text(b"User32  "); b.u64(0x3E7); }
+        // TokenType: TokenPrimary or TokenImpersonation; TokenImpersonationLevel, which only the latter has.
+        8 => b.u32(if peek(o + LEVEL) == 0 { 1 } else { 2 }),
+        9 => { if peek(o + LEVEL) == 0 { return ERROR_BAD_PARAMETER; } b.u32(peek(o + LEVEL) - 1); }
+        // TokenStatistics.
+        10 => {
+            let mut n = 0u64;
+            for i in 0..5u64 { if attributes(o, i).is_some() { n += 1; } }
+            b.u64(0x1001);
+            b.u64(0x1000);
+            b.u64(0x7FFFFFFFFFFFFFFF);
+            b.u32(if peek(o + LEVEL) == 0 { 1 } else { 2 });
+            b.u32(if peek(o + LEVEL) == 0 { 0 } else { peek(o + LEVEL) - 1 });
+            b.u32(4096);
+            b.u32(4096);
+            b.u32(10);
+            b.u32(n);
+            b.u64(0x1002);
+        }
+        // TokenRestrictedSids: mandatory, enabled by default and enabled, 7.
+        11 => {
+            let n = if limits == 0 { 0 } else { peek(limits) };
+            let pairs = scratch(s, 16 * n + 8);
+            for i in 0..n { poke(pairs + 16 * i, limits + 8 + SID_ROOM * i); poke(pairs + 16 * i + 8, 7); }
+            add_groups(b, word, to, n, pairs);
+        }
+        // TokenSessionId.
+        12 => b.u32(1),
+        // TokenSandBoxInert.
+        15 => b.u32(if peek(o + FLAGS) & 2 != 0 { 1 } else { 0 }),
+        // TokenElevationType: TokenElevationTypeDefault.
+        18 => b.u32(1),
+        19 => return ERROR_NO_SUCH_LOGON_SESSION,
+        // TokenElevation: not elevated. TokenVirtualizationAllowed, TokenVirtualizationEnabled, TokenUIAccess.
+        20 | 23 | 24 | 26 => b.u32(0),
+        // TokenHasRestrictions: whether it was filtered. TokenIsRestricted: whether it has restricting SIDs.
+        21 => b.u32(if limits != 0 || peek(o + GONE) != 0 || peek(o + DENIED) != 0 { 1 } else { 0 }),
+        40 => b.u32(if limits != 0 { 1 } else { 0 }),
+        // TokenIntegrityLevel.
+        25 => {
+            let sid = make_sid(s, 16, &[integrity(o)]);
+            add_word(b, word, to + 2 * word);
+            add_word(b, word, 0x60);
+            b.bytes(sid, sid_length(sid));
+        }
+        // TokenMandatoryPolicy: TOKEN_MANDATORY_POLICY_NO_WRITE_UP and NEW_PROCESS_MIN.
+        27 => b.u32(3),
+        // TokenLogonSid: the one group.
+        28 => { let g = groups_in(s, o); add_groups(b, word, to, 1, g + 16 * 8); }
+        // TokenIsAppContainer, TokenAppContainerNumber, TokenIsLessPrivilegedAppContainer, TokenIsSandboxed, TokenIsAppSilo.
+        29 | 32 | 46 | 47 | 48 => b.u32(0),
+        // TokenCapabilities: none.
+        30 => add_groups(b, word, to, 0, 0),
+        // TokenAppContainerSid: none.
+        31 => add_word(b, word, 0),
+        _ => return ERROR_BAD_PARAMETER,
+    }
+    0
+}
+fn information<S: Sys>(s: &S, token: u64, class: u64, to: u64, room: u64, got: u64) -> Answer {
+    let Some(o) = of(s, token) else { return Ok(ERROR_BAD_HANDLE); };
+    let mut b = Buffer::new(s);
+    let class = class & 0xFFFFFFFF;
+    let e = tell(s, o, class, to, s.word(to), &mut b);
+    if e != 0 { return Ok(e); }
+    s.w32(got, b.size)?;
+    // Those of one size tell a wrong length, the others a small buffer.
+    if room & 0xFFFFFFFF < b.size || to == 0 { return Ok(if class <= 6 || class == 11 || class == 25 || class == 28 || class == 30 || class == 31 { ERROR_INSUFFICIENT_BUFFER } else { ERROR_BAD_LENGTH }); }
+    s.give(to, b.at, b.size)?;
+    Ok(0)
+}
+/// GetTokenInformation. Partial: the claims, trust labels and what services have aren't known.
+pub fn GetTokenInformation<S: Sys>(s: &S, token: u64, class: u64, to: u64, room: u64, got: u64) -> Answer {
+    match information(s, token, class, to, room, got)? { 0 => Ok(1), e => fail(s, e) }
+}
+
+fn set<S: Sys>(s: &S, token: u64, class: u64, from: u64, size: u64) -> Answer {
+    let Some(o) = of(s, token) else { return Ok(ERROR_BAD_HANDLE); };
+    let word = s.word(from);
+    let size = size & 0xFFFFFFFF;
+    let class = class & 0xFFFFFFFF;
+    let need = match class { 25 => 2 * word, 4 | 5 | 6 => word, 12 | 15 | 16 | 17 | 19 | 24 | 26 | 27 => 4, _ => return Ok(ERROR_BAD_PARAMETER) };
+    if size < need { return Ok(ERROR_BAD_LENGTH); }
+    s.span(from, need, READ)?;
+    match class {
+        // The owner and the primary group, which only the user can be.
+        4 | 5 => if sid_in(s, s.rp(from)?)?.is_none() { return Ok(ERROR_INVALID_SID); },
+        6 => {
+            let acl = s.rp(from)?;
+            let mut new = 0u64;
+            if acl != 0 {
+                if security::IsValidAcl(s, acl)? == 0 { return Ok(ERROR_INVALID_ACL); }
+                let n = s.r16(acl + 2)?;
+                let at = s.span(acl, n, READ)?;
+                new = keep(8 + n);
+                poke(new, n);
+                copy(new + 8, at, n);
+            }
+            if peek(o + LIST) != 0 { give_back(peek(o + LIST)); }
+            poke(o + LIST, new);
+        }
+        // It can only get lower.
+        25 => {
+            let Some(sid) = sid_in(s, s.rp(from)?)? else { return Ok(ERROR_INVALID_SID); };
+            if peek8(sid + 1) != 1 || peek8(sid + 7) != 16 { return Ok(ERROR_INVALID_SID); }
+            let level = peek32(sid + 8);
+            if level > integrity(o) { return Ok(ERROR_PRIVILEGE_NOT_HELD); }
+            poke(o + LOWER, 8192 - level);
+        }
+        27 => {}
+        _ => return Ok(ERROR_PRIVILEGE_NOT_HELD),
+    }
+    Ok(0)
+}
+/// SetTokenInformation: the integrity level and the default list are kept. Partial: the owner, the primary group and the policy
+/// are taken and not kept; the rest needs a privilege that the user hasn't.
+pub fn SetTokenInformation<S: Sys>(s: &S, token: u64, class: u64, from: u64, size: u64) -> Answer { match set(s, token, class, from, size)? { 0 => Ok(1), e => fail(s, e) } }
+
+/// CheckTokenMembership: whether a SID is one of the token's enabled groups or its user, and one of the restricting SIDs if it
+/// has some.
+pub fn CheckTokenMembership<S: Sys>(s: &S, token: u64, sid: u64, out: u64) -> Answer {
+    let Some(o) = of(s, if token == 0 { 0xFFFFFFFFFFFFFFFA } else { token }) else { return fail(s, ERROR_BAD_HANDLE); };
+    let Some(x) = sid_in(s, sid)? else { return fail(s, ERROR_INVALID_SID); };
+    let mut member = same_sid(x, user_sid(s)) && peek(o + DENIED) & USER == 0;
+    let g = groups(s, o);
+    for i in 0..10usize { if g[i].1 & 4 != 0 && same_sid(x, g[i].0) { member = true; } }
+    let limits = peek(o + LIMITS);
+    if limits != 0 {
+        let mut one = false;
+        for i in 0..peek(limits) { if same_sid(x, limits + 8 + SID_ROOM * i) { one = true; } }
+        member = member && one;
+    }
+    s.w32(out, if member { 1 } else { 0 })?;
+    Ok(1)
+}
+/// Whether the token has restricting SIDs.
+pub fn IsTokenRestricted<S: Sys>(s: &S, token: u64) -> Answer {
+    match of(s, token) { Some(o) => { set_last_error(s, 0); Ok(if peek(o + LIMITS) != 0 { 1 } else { 0 }) } None => fail(s, ERROR_BAD_HANDLE) }
+}
+
+// Tokens from others.
+
+pub fn DuplicateTokenEx<S: Sys>(s: &S, token: u64, _access: u64, _attributes: u64, level: u64, kind: u64, out: u64) -> Answer {
+    let Some(o) = of(s, token) else { return fail(s, ERROR_BAD_HANDLE); };
+    let (level, kind) = (level & 0xFFFFFFFF, kind & 0xFFFFFFFF);
+    if kind == 0 || kind > 2 || (kind == 2 && level > 3) { return fail(s, ERROR_BAD_PARAMETER); }
+    // An impersonation token gives none of a higher level, and a primary one only from SecurityImpersonation, 2, on.
+    let has = peek(o + LEVEL);
+    if has != 0 && ((kind == 2 && level + 1 > has) || (kind == 1 && has < 3)) { return fail(s, 1346); }
+    s.span(out, 8, WRITE)?;
+    hand(s, like(o, if kind == 1 { 0 } else { level + 1 }), out)
+}
+pub fn DuplicateToken<S: Sys>(s: &S, token: u64, level: u64, out: u64) -> Answer { DuplicateTokenEx(s, token, 0, 0, level, 2, out) }
+
+/// CreateRestrictedToken: DISABLE_MAX_PRIVILEGE 1 leaves SeChangeNotifyPrivilege alone, SANDBOX_INERT is 2, LUA_TOKEN 4 and
+/// WRITE_RESTRICTED 8. A SID to disable is only denied with from then on, and one that isn't in the token is passed over.
+/// Restricting SIDs of a token that has some are those in both lists.
+pub fn CreateRestrictedToken<S: Sys>(s: &S, token: u64, flags: u64, disabled: u64, disable: u64, privileges: u64, privilege: u64, restricted: u64, restrict: u64, out: u64) -> Answer {
+    let Some(o) = of(s, token) else { return fail(s, ERROR_BAD_HANDLE); };
+    let (disabled, privileges, restricted) = (disabled & 0xFFFFFFFF, privileges & 0xFFFFFFFF, restricted & 0xFFFFFFFF);
+    if flags & 0xFFFFFFF0 != 0 || disabled > 1024 || privileges > 1024 || restricted > 1024 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.span(out, 8, WRITE)?;
+    let word = s.word(if disabled != 0 { disable } else { restrict });
+    let g = security::groups(s);
+    let (mut denied, mut gone) = (peek(o + DENIED), peek(o + GONE));
+    for i in 0..disabled {
+        let Some(sid) = sid_in(s, s.rp(disable + 2 * word * i)?)? else { return fail(s, ERROR_INVALID_SID); };
+        if same_sid(sid, user_sid(s)) { denied |= USER; }
+        for k in 0..9usize { if same_sid(sid, g[k].0) { denied |= 1 << k as u64; } }
+    }
+    for i in 0..privileges { if let Some(k) = held_at(s.r64(privilege + 12 * i)?) { gone |= 1 << k; } }
+    if flags & 1 != 0 { for i in 0..5u64 { if HELD[i as usize].0 != 23 { gone |= 1 << i; } } }
+    let old = peek(o + LIMITS);
+    let mut limits = 0u64;
+    if restricted != 0 {
+        limits = keep(8 + SID_ROOM * restricted);
+        fill(limits, 0, 8 + SID_ROOM * restricted);
+        for i in 0..restricted {
+            let r = match s.rp(restrict + 2 * word * i) { Ok(at) => sid_in(s, at), Err(e) => Err(e) };
+            let sid = match r { Ok(Some(x)) => x, Ok(None) => { give_back(limits); return fail(s, ERROR_INVALID_SID); } Err(e) => { give_back(limits); return Err(e); } };
+            let mut both = old == 0;
+            if old != 0 { for k in 0..peek(old) { if same_sid(sid, old + 8 + SID_ROOM * k) { both = true; } } }
+            if both { copy(limits + 8 + SID_ROOM * peek(limits), sid, sid_length(sid)); poke(limits, peek(limits) + 1); }
+        }
+    }
+    let n = like(o, peek(o + LEVEL));
+    poke(n + DENIED, denied);
+    poke(n + GONE, gone);
+    poke(n + FLAGS, peek(o + FLAGS) | flags & 10);
+    if limits != 0 { if peek(n + LIMITS) != 0 { give_back(peek(n + LIMITS)); } poke(n + LIMITS, limits); }
+    hand(s, n, out)
+}
+
+// The tokens of processes and threads.
+
+/// The token of a process: of another one it is known if this process started it with one, and the user's own if not.
+fn open_process<S: Sys>(s: &S, process: u64, out: u64) -> Answer {
+    let p = match object::get(s, process, object::PROCESS_OBJECT) { Ok(p) => p, Err(e) => return refuse(s, e) };
+    s.span(out, 8, WRITE)?;
+    let o = if !crate::child::other(p) { own(s) } else if peek(p + crate::child::TOKEN_OF) != 0 { peek(p + crate::child::TOKEN_OF) } else { object::new(TOKEN) };
+    hand(s, o, out)
+}
+pub fn OpenProcessToken<S: Sys>(s: &S, process: u64, _access: u64, out: u64) -> Answer { open_process(s, process, out) }
+/// OpenThreadToken: a thread has a token of its own while it impersonates.
+pub fn OpenThreadToken<S: Sys>(s: &S, h: u64, _access: u64, _self: u64, out: u64) -> Answer {
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(_) => return fail(s, ERROR_BAD_HANDLE) };
+    let r = crate::threads::records_of(o);
+    s.w64(out, 0)?;
+    // Of a thread of another process it is known what this one gave it.
+    let token = if r != 0 { peek(r + IMPERSONATED) } else if peek(o + crate::child::PROCESS_OF) != 0 { peek(o + crate::child::TOKEN_OF) } else { 0 };
+    if token == 0 { return fail(s, ERROR_NO_TOKEN); }
+    hand(s, token, out)
+}
+/// A thread impersonates with this token from now on, or with none.
+pub fn impersonate<S: Sys>(s: &S, record: u64, o: u64) {
+    let old = peek(record + IMPERSONATED);
+    if o != 0 { poke(o + COUNT, peek(o + COUNT) + 1); }
+    poke(record + IMPERSONATED, o);
+    if old != 0 { object::release(s, old); }
+}
+/// The thread impersonates with a token like this one, or its process's.
+pub fn as_user<S: Sys>(s: &S, o: u64) -> Answer { let n = like(if o == 0 { own(s) } else { o }, 3); impersonate(s, s.thread(), n); Ok(1) }
+pub fn ImpersonateSelf<S: Sys>(s: &S, level: u64) -> Answer {
+    if level & 0xFFFFFFFF > 3 { return fail(s, ERROR_BAD_PARAMETER); }
+    let n = like(own(s), (level & 0xFFFFFFFF) + 1);
+    impersonate(s, s.thread(), n);
+    Ok(1)
+}
+pub fn RevertToSelf<S: Sys>(s: &S) -> Answer { impersonate(s, s.thread(), 0); Ok(1) }
+pub fn ImpersonateLoggedOnUser<S: Sys>(s: &S, token: u64) -> Answer {
+    let Some(o) = of(s, token) else { return fail(s, ERROR_BAD_HANDLE); };
+    as_user(s, o)
+}
+/// SetThreadToken: of the thread whose handle is at `thread`, or this one; a token of 0 ends it. The first thread of a process
+/// that this one started gets it there, too.
+pub fn SetThreadToken<S: Sys>(s: &S, thread: u64, token: u64) -> Answer {
+    let mut o = 0u64;
+    if token != 0 {
+        let Some(x) = of(s, token) else { return fail(s, ERROR_BAD_HANDLE); };
+        // A primary token can't be a thread's.
+        if peek(x + LEVEL) == 0 { return fail(s, 1349); }
+        o = x;
+    }
+    let mut r = s.thread();
+    if thread != 0 {
+        let t = match object::get(s, s.r64(thread)?, THREAD_OBJECT) { Ok(t) => t, Err(_) => return fail(s, ERROR_BAD_HANDLE) };
+        r = crate::threads::records_of(t);
+        if r == 0 {
+            let p = peek(t + crate::child::PROCESS_OF);
+            if p == 0 { return fail(s, ERROR_BAD_HANDLE); }
+            if let Err(e) = crate::door::impersonate(s, p, o) { return refuse(s, e); }
+            // It is kept here, too, for OpenThreadToken.
+            let place = t + crate::child::TOKEN_OF;
+            let old = peek(place);
+            if o != 0 { poke(o + COUNT, peek(o + COUNT) + 1); }
+            poke(place, o);
+            if old != 0 { object::release(s, old); }
+            return Ok(1);
+        }
+    }
+    impersonate(s, r, o);
+    Ok(1)
+}
+
+// ntdll's names for these, with their statuses.
+
+fn status(e: u64) -> u64 {
+    match e {
+        0 => SUCCESS,
+        ERROR_BAD_HANDLE => INVALID_HANDLE,
+        ERROR_NO_TOKEN => 0xC000007C,
+        ERROR_BAD_PARAMETER => 0xC0000003,
+        ERROR_BAD_LENGTH => 0xC0000004,
+        ERROR_INSUFFICIENT_BUFFER => 0xC0000023,
+        ERROR_PRIVILEGE_NOT_HELD => 0xC0000061,
+        ERROR_NO_SUCH_LOGON_SESSION => 0xC000005F,
+        ERROR_INVALID_SID => 0xC0000078,
+        ERROR_INVALID_ACL => 0xC0000077,
+        ERROR_NOT_ALL_ASSIGNED => 0x106,
+        1346 => 0xC00000A5,
+        ERROR_NOT_ENOUGH_MEMORY => 0xC0000017,
+        5 => 0xC0000022,
+        _ => INVALID_PARAMETER,
+    }
+}
+/// The status of a call that sets the last error: that stays as it was before.
+fn as_status<S: Sys>(s: &S, before: u64, r: Answer) -> Answer {
+    let r = r?;
+    let e = crate::rtl::last_error(s);
+    set_last_error(s, before);
+    Ok(if r != 0 && e != ERROR_NOT_ALL_ASSIGNED { SUCCESS } else { status(e) })
+}
+fn clean<S: Sys>(s: &S) -> u64 { let e = crate::rtl::last_error(s); set_last_error(s, 0); e }
+pub fn NtOpenProcessToken<S: Sys>(s: &S, process: u64, access: u64, out: u64) -> Answer { let e = clean(s); let r = OpenProcessToken(s, process, access, out); as_status(s, e, r) }
+pub fn NtOpenProcessTokenEx<S: Sys>(s: &S, process: u64, access: u64, _attributes: u64, out: u64) -> Answer { NtOpenProcessToken(s, process, access, out) }
+pub fn NtOpenThreadToken<S: Sys>(s: &S, thread: u64, access: u64, by_self: u64, out: u64) -> Answer { let e = clean(s); let r = OpenThreadToken(s, thread, access, by_self, out); as_status(s, e, r) }
+pub fn NtOpenThreadTokenEx<S: Sys>(s: &S, thread: u64, access: u64, by_self: u64, _attributes: u64, out: u64) -> Answer { NtOpenThreadToken(s, thread, access, by_self, out) }
+pub fn NtQueryInformationToken<S: Sys>(s: &S, token: u64, class: u64, to: u64, room: u64, got: u64) -> Answer { Ok(status(information(s, token, class, to, room, got)?)) }
+pub fn NtSetInformationToken<S: Sys>(s: &S, token: u64, class: u64, from: u64, size: u64) -> Answer { Ok(status(set(s, token, class, from, size)?)) }
+pub fn NtAdjustPrivilegesToken<S: Sys>(s: &S, token: u64, all: u64, new: u64, room: u64, old: u64, length: u64) -> Answer { let e = clean(s); let r = AdjustTokenPrivileges(s, token, all, new, room, old, length); as_status(s, e, r) }
+pub fn NtImpersonateAnonymousToken<S: Sys>(s: &S, thread: u64) -> Answer { let e = clean(s); let r = crate::trustee::ImpersonateAnonymousToken(s, thread); as_status(s, e, r) }

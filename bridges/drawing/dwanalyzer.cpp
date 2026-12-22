@@ -18,13 +18,13 @@ struct SourceText {
         while (text.size() < length) {
             const WCHAR *t = nullptr;
             UINT n = 0;
-            if (HRESULT r = s->GetTextAtPosition(at + UINT(text.size()), &t, &n); r < 0) return r;
+            if (HRESULT r = s->GetTextAtPosition(at + UINT(text.size()), { &t }, &n); r < 0) return r;
             if (!t || !n) return E_INVALIDARG;
             text.append(t, std::min<size_t>(n, length - text.size()));
         }
         const WCHAR *l = nullptr;
         UINT n = 0;
-        if (length && s->GetLocaleName(at, &n, &l) >= 0 && l) locale = l;
+        if (length && s->GetLocaleName(at, &n, { &l }) >= 0 && l) locale = l;
         return S_OK;
     }
 };
@@ -39,7 +39,7 @@ template <class T, class F> static HRESULT runs(const std::vector<T> &v, UINT at
 }
 
 class Analyzer final : public Object<IDWriteTextAnalyzer2> {
-    static ShapeAsk ask(FontFace *face, const WCHAR *text, UINT length, BOOL sideways, BOOL left, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *lengths, UINT ranges) {
+    static ShapeAsk ask(FontFace *face, const WCHAR *text, UINT length, BOOL sideways, BOOL left, const WCHAR *locale, const void *const *features, const UINT *lengths, UINT ranges) {
         ShapeAsk a;
         a.face = face;
         a.text = text;
@@ -49,7 +49,8 @@ class Analyzer final : public Object<IDWriteTextAnalyzer2> {
         if (locale) a.locale = locale;
         if (features && lengths) for (UINT i = 0; i < ranges; i++) {
             FeatureRange r = { lengths[i], {} };
-            if (features[i] && features[i]->features) r.list.assign(features[i]->features, features[i]->features + features[i]->featureCount);
+            Given<DWRITE_TYPOGRAPHIC_FEATURES> f(const_cast<void *>(features[i]));
+            if (f && f->features) r.list.assign(f->features, f->features + f->featureCount);
             a.features.push_back(std::move(r));
         }
         return a;
@@ -95,7 +96,7 @@ public:
         auto b = breaks_of(t.text.data(), t.text.size(), t.locale);
         return sink->SetLineBreakpoints(at, length, b.data());
     }
-    HRESULT GetGlyphs(const WCHAR *text, UINT length, IDWriteFontFace *face, BOOL sideways, BOOL left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, IDWriteNumberSubstitution *numbers, const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *lengths, UINT ranges,
+    HRESULT GetGlyphs(const WCHAR *text, UINT length, IDWriteFontFace *face, BOOL sideways, BOOL left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, IDWriteNumberSubstitution *numbers, mbi::in<const void *, mbi::times(11)> features, const UINT *lengths, UINT ranges,
         UINT room, uint16_t *clusters, uint16_t *text_properties, uint16_t *glyphs, uint16_t *glyph_properties, UINT *actual) override {
         if (!text || !length || !clusters || !glyphs || !actual) return E_INVALIDARG;
         *actual = 0;
@@ -117,7 +118,7 @@ public:
     }
     // The places of the same glyphs, or each one's own width if the program has changed them.
     HRESULT place(const WCHAR *text, const uint16_t *clusters, UINT length, const uint16_t *glyphs, const uint16_t *glyph_properties, UINT count, IDWriteFontFace *face, BOOL sideways, BOOL left, const WCHAR *locale,
-        const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *lengths, UINT ranges, double scale, double pixel, float *advances, DWRITE_GLYPH_OFFSET *offsets) {
+        const void *const *features, const UINT *lengths, UINT ranges, double scale, double pixel, float *advances, DWRITE_GLYPH_OFFSET *offsets) {
         if (!text || !clusters || !glyphs || !advances || !offsets) return E_INVALIDARG;
         Ref<FontFace> f = own<FontFace>(face);
         if (!f) return E_INVALIDARG;
@@ -137,13 +138,13 @@ public:
         return S_OK;
     }
     HRESULT GetGlyphPlacements(const WCHAR *text, const uint16_t *clusters, uint16_t *, UINT length, const uint16_t *glyphs, const uint16_t *glyph_properties, UINT count, IDWriteFontFace *face, float em, BOOL sideways, BOOL left, const DWRITE_SCRIPT_ANALYSIS *, const WCHAR *locale,
-        const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *lengths, UINT ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) override {
+        mbi::in<const void *, mbi::times(16)> features, const UINT *lengths, UINT ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) override {
         Ref<FontFace> f = own<FontFace>(face);
         if (!f || !(em >= 0)) return E_INVALIDARG;
         return place(text, clusters, length, glyphs, glyph_properties, count, face, sideways, left, locale, features, lengths, ranges, double(em) / f->font->units, 0, advances, offsets);
     }
     HRESULT GetGdiCompatibleGlyphPlacements(const WCHAR *text, const uint16_t *clusters, uint16_t *, UINT length, const uint16_t *glyphs, const uint16_t *glyph_properties, UINT count, IDWriteFontFace *face, float em, float pixels, const DWRITE_MATRIX *m, BOOL, BOOL sideways, BOOL left,
-        const DWRITE_SCRIPT_ANALYSIS *, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *lengths, UINT ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) override {
+        const DWRITE_SCRIPT_ANALYSIS *, const WCHAR *locale, mbi::in<const void *, mbi::times(19)> features, const UINT *lengths, UINT ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) override {
         Ref<FontFace> f = own<FontFace>(face);
         if (!f || !(em >= 0) || !(pixels > 0)) return E_INVALIDARG;
         double pixel = 1 / (double(pixels) * (m && m->m11 != 0 ? fabs(double(m->m11)) : 1));
@@ -466,7 +467,7 @@ class FallbackBuilder final : public Object<IDWriteFontFallbackBuilder> {
     std::vector<FallbackRule> rules;
     bool system = false;
 public:
-    HRESULT AddMapping(const DWRITE_UNICODE_RANGE *ranges, UINT range_count, const WCHAR *const *families, UINT family_count, IDWriteFontCollection *collection, const WCHAR *locale, const WCHAR *base, float scale) override {
+    HRESULT AddMapping(const DWRITE_UNICODE_RANGE *ranges, UINT range_count, mbi::in<const WCHAR *, mbi::times(4)> families, UINT family_count, IDWriteFontCollection *collection, const WCHAR *locale, const WCHAR *base, float scale) override {
         if (!ranges || !range_count || !families || !family_count) return E_INVALIDARG;
         FallbackRule r;
         r.ranges.assign(ranges, ranges + range_count);

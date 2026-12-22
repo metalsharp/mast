@@ -14,6 +14,8 @@
 // - Native code's call to a guest address is a fault of the Mac's, since those pages can't be run: the handler sends
 //   it to mast_from_native, which runs the guest's code on the thread, with records made for it if it had none.
 //
+// - In a 32-bit program all this is different: host/bridge-narrow.c has it.
+//
 // Locks: the runtime's comes before `tables`, and nothing of a bridge's is called with either held.
 
 #include <dirent.h>
@@ -32,9 +34,7 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 
-#include "host/bridge.h"
-#include "host/state.h"
-#include "include/mbi.h"
+#include "host/bridge-parts.h"
 
 extern void mast_runtime_lock(void);
 extern void mast_runtime_unlock(void);
@@ -46,8 +46,6 @@ void mast_from_native(uint64_t function, uint64_t *registers);
 // host/bridge-ui.m
 extern void mast_bridge_ui(mbi_host *host);
 
-#define FIELD(t, offset) (*(uint64_t *)((t) + (offset)))
-#define RCX 0x08
 #define R8 0x40
 #define R9 0x48
 
@@ -59,6 +57,10 @@ typedef struct Bridge {
     char **dlls;
     With *with;                     // DLLs that it only gives when it is also the one that gives another
     int dll_count, order, shipped;
+    int narrow;                     // whether 32-bit programs can use all of its DLLs
+    char **narrow_dlls;             // or these
+    int narrow_count;
+    Scope scope;
     int state;                      // 0 not loaded, 1 in use, 2 it can't be used, 3 being loaded
     const mbi_bridge *table;
     void *image;                    // where its library is
@@ -70,15 +72,14 @@ static pthread_once_t scanned = PTHREAD_ONCE_INIT;
 static pthread_mutex_t loading = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t service;            // records for calls to the runtime from threads that have none, used with its lock held
-static uint8_t **pages;             // the guest's page table
+uint8_t **bridge_pages;             // the guest's page table
 static mbi_host services;
-static int level = MBI_LOG_WARNING;
-static __thread uint64_t current;   // the records of this thread
+int bridge_level = MBI_LOG_WARNING, bridge_narrow;
+__thread uint64_t bridge_current;   // the records of this thread
 static __thread Bridge *attaching;
 static pthread_key_t attached_key;
 
-static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
-static void say(const char *format, ...) {
+void bridge_say(const char *format, ...) {
     char line[1024];
     va_list list;
     va_start(list, format);
@@ -112,6 +113,11 @@ static void read_bridge(const char *folder, const char *name) {
             if (!strcmp(word, "library") && !strchr(value, '/')) snprintf(b->library, sizeof b->library, "%s", value);
             else if (!strcmp(word, "order")) b->order = atoi(value);
             else if (!strcmp(word, "shipped")) b->shipped = !strcmp(value, "yes");
+            else if (!strcmp(word, "narrow") && !strcmp(value, "yes")) b->narrow = 1;
+            else if (!strcmp(word, "narrow")) {
+                b->narrow_dlls = realloc(b->narrow_dlls, (b->narrow_count + 1) * sizeof *b->narrow_dlls);
+                b->narrow_dlls[b->narrow_count++] = strdup(value);
+            }
             else if (!strcmp(word, "with")) {
                 if (!leader) { leader = strdup(value); continue; }
                 With *w = calloc(1, sizeof *w);
@@ -166,54 +172,30 @@ static void scan(void) {
 
 static int bridge_has(Bridge *b, const char *dll) {
     if (b->state == 2) return 0;
+    for (int i = 0; bridge_narrow && i < b->narrow_count; i++) if (same_name(b->narrow_dlls[i], dll)) return 1;
+    if (bridge_narrow && !b->narrow) return 0;
     for (int i = 0; i < b->dll_count; i++) if (same_name(b->dlls[i], dll)) return 1;
     return 0;
 }
 
 // Functions and their types.
 
-#define MOST_ARGUMENTS 40
-typedef struct {
-    char kind;
-    uint8_t where;                  // 0 in x, 1 in d, 2 on the stack, 3 two of x
-    uint16_t at;                    // the register, or the place on the stack
-    uint16_t size;                  // of a structure, or how many reals it has
-    const void *ref;
-} Argument;
-typedef struct Types {
-    const char *text;
-    const void *const *refs;
-    char result;
-    uint8_t count, plain;           // plain: only integers and pointers, with nothing to look at before or after
-    uint8_t before, after;          // whether arguments or results have interfaces to look at
-    uint16_t stack;                 // bytes of arguments on the Mac's stack, a multiple of 16
-    const void *result_ref;
-    struct Types *next;
-    Argument a[];
-} Types;
-typedef struct {
-    void *function;
-    const Types *types;
-    const char *name, *module;
-    uint64_t stub;                  // the guest's stub, or 0 until it is wanted
-} Native;
-
 static os_unfair_lock tables = OS_UNFAIR_LOCK_INIT;
+void bridge_lock(void) { os_unfair_lock_lock(&tables); }
+void bridge_unlock(void) { os_unfair_lock_unlock(&tables); }
 
 #define CHUNK 4096
 #define CHUNKS 1024
 static Native *natives[CHUNKS];
 static uint32_t native_count;
 
-// A table from addresses to numbers, whose keys are never 0 and never go.
-typedef struct { uint64_t *at; size_t room, count; } Table;
-static uint64_t *table_find(Table *t, uint64_t key) {
+uint64_t *table_find(const Table *t, uint64_t key) {
     if (!t->room) return NULL;
     size_t i = (key * 0x9E3779B97F4A7C15ull) >> 20 & (t->room - 1);
     while (t->at[2 * i]) { if (t->at[2 * i] == key) return &t->at[2 * i + 1]; i = (i + 1) & (t->room - 1); }
     return NULL;
 }
-static void table_put(Table *t, uint64_t key, uint64_t value) {
+void table_put(Table *t, uint64_t key, uint64_t value) {
     uint64_t *there = table_find(t, key);
     if (there) { *there = value; return; }
     if (2 * (t->count + 1) > t->room) {
@@ -234,8 +216,46 @@ static Table by_function;           // a native function's address: its number, 
 static Table by_vtable;             // a native vtable, by its address and interface: 1
 static Table by_guest;              // a function of the guest's: its Types
 
+// Reads {in:NAME*COUNT} at `c`, and gives where it ends, or NULL if it is wrong.
+static const char *described(Types *t, Argument *a, const char *c) {
+    const char *colon = strchr(c, ':'), *end = c;
+    for (int depth = 0; *end; end++) { if (*end == '{') depth++; else if (*end == '}' && !--depth) break; }
+    if (!*end || !colon || colon > end) return NULL;
+    size_t way = colon - c - 1;
+    const char *star = colon + 1;
+    a->name = star;
+    while (star < end && *star != '*') star++;
+    a->length = (uint32_t)(star - a->name);
+    if (star < end) {
+        a->counted = star[1] == '@' || star[1] == '=' ? star[1] : '*';
+        char *stop;
+        a->number = (uint32_t)strtoul(star + (a->counted == '*' ? 1 : 2), &stop, 0);
+        if (stop != end || (a->counted != '=' && a->number >= MOST_ARGUMENTS)) return NULL;
+    }
+    if (way == 2 && !memcmp(c + 1, "by", 2) && (a->ref = scope_interface(t->scope, a->name, a->length))) {
+        a->kind = 'O';
+        t->before = 1;
+        return a->counted ? NULL : end;
+    }
+    // What isn't described is passed as it is, which a 64-bit program doesn't notice.
+    if (bridge_narrow && !(a->structure = structure_named(t->scope, a->name, a->length)))
+        bridge_say("a bridge has a function with a structure that it doesn't describe: %.*s", (int)a->length, a->name);
+    if (way == 2 && !memcmp(c + 1, "by", 2)) {
+        a->kind = 's';
+        a->size = (uint16_t)scope_size(t->scope, a->name, a->length);
+        return a->size && !a->counted ? end : NULL;
+    }
+    if (way == 2 && !memcmp(c + 1, "in", 2)) a->way = 'i';
+    else if (way == 2 && !memcmp(c + 1, "io", 2)) a->way = 'b';
+    else if (way == 3 && !memcmp(c + 1, "out", 3)) a->way = 'o';
+    else return NULL;
+    a->ref = scope_interface(t->scope, a->name, a->length);
+    if (a->ref && a->way != 'i') t->after = 1;
+    return end;
+}
+
 // The types of a function from their text. `tables` is held. NULL if the text is wrong.
-static const Types *types_of(const char *text, const void *const *refs) {
+static const Types *types_of(const char *text, const void *const *refs, Scope *scope) {
     if (!text) return NULL;
     // Few functions share both, but a method is asked for once for each class that has it.
     static Table known;
@@ -245,11 +265,13 @@ static const Types *types_of(const char *text, const void *const *refs) {
     Types *t = calloc(1, sizeof *t + MOST_ARGUMENTS * sizeof(Argument));
     t->text = text;
     t->refs = refs;
+    t->scope = scope;
     int x = 0, d = 0, stack = 0, ref = 0;
     const char *c = text;
+    if (*c == '_') { t->cdecl = 1; c++; }
     t->result = *c;
     t->plain = 1;
-    if (!strchr("vbBhHiIlLfdpO", *c) || !*c) goto wrong;
+    if (!strchr("vbBhHiIlLfdpOzZkSW", *c) || !*c) goto wrong;
     if (*c == 'O') { t->result_ref = refs ? refs[ref++] : NULL; t->after = 1; }
     if (*c == 'f' || *c == 'd') t->plain = 0;
     for (c++; *c; c++) {
@@ -261,7 +283,7 @@ static const Types *types_of(const char *text, const void *const *refs) {
         case 'b': case 'B': size = align = 1; break;
         case 'h': case 'H': size = align = 2; break;
         case 'i': case 'I': size = align = 4; break;
-        case 'l': case 'L': case 'p': case 'q': break;
+        case 'l': case 'L': case 'p': case 'q': case 'z': case 'Z': case 'k': case 'S': case 'W': break;
         case 'f': size = align = 4; reals = 1; break;
         case 'd': reals = 1; break;
         case 'Q': t->after = 1; break;
@@ -278,6 +300,13 @@ static const Types *types_of(const char *text, const void *const *refs) {
             size = 8 * words;
             break;
         }
+        case '{': {
+            const char *end = described(t, a, c);
+            if (!end) goto wrong;
+            c = end;
+            if (a->kind == 's' && a->size <= 16) { words = a->size > 8 ? 2 : 1; size = 8 * words; }
+            break;
+        }
         case 'F': case 'D':
             a->size = reals = c[1] - '0';
             if (reals < 1 || reals > 4) goto wrong;
@@ -287,7 +316,11 @@ static const Types *types_of(const char *text, const void *const *refs) {
             break;
         default: goto wrong;
         }
+        if (bridge_narrow && (a->kind == 'O' || a->kind == 'o') && !a->ref && bridge_level >= MBI_LOG_WARNING)
+            bridge_say("argument %d of a function has an object of an unnamed interface: %s", t->count - 1, text);
         if (reals || a->kind == 's') t->plain = 0;
+        t->slots += a->kind == 's' ? (a->structure ? (structure_size(a->structure, 0) + 3) / 4 : (a->size + 3) / 4)
+            : a->kind == 'l' || a->kind == 'L' ? 2 : reals && align == 8 ? 2 * reals : reals ? reals : 1;
         if (reals ? d + reals <= 8 : x + words <= 8) {
             a->where = reals ? 1 : words == 2 ? 3 : 0;
             a->at = reals ? d : x;
@@ -301,12 +334,14 @@ static const Types *types_of(const char *text, const void *const *refs) {
         a->at = stack;
         stack += size;
     }
+    // The frame of a call of the program's has room for so many.
+    if (bridge_narrow && t->slots > 250) goto wrong;
     t->stack = (stack + 15) & ~15;
     t->next = there ? (Types *)*there : NULL;
     table_put(&known, key, (uint64_t)t);
     return t;
 wrong:
-    say("a bridge has a function with types that Mast doesn't know: %s", text);
+    bridge_say("a bridge has a function with types that Mast doesn't know: %s", text);
     free(t);
     return NULL;
 }
@@ -314,29 +349,30 @@ wrong:
 static Native *native(uint32_t number) { return number < native_count ? &natives[number / CHUNK][number % CHUNK] : NULL; }
 
 // A native function's number, plus 1, or 0. `tables` is held.
-static uint32_t add_native(void *function, const char *text, const void *const *refs, const char *module, const char *name) {
-    const Types *types = types_of(text, refs);
-    if (!types || !function || native_count == CHUNK * CHUNKS) return 0;
+uint32_t bridge_native(void *function, const Types *types, const char *module, const char *name, uint32_t slot) {
+    if (!types || native_count == CHUNK * CHUNKS) return 0;
     if (!natives[native_count / CHUNK]) natives[native_count / CHUNK] = calloc(CHUNK, sizeof(Native));
     Native *n = &natives[native_count / CHUNK][native_count % CHUNK];
     n->function = function;
     n->types = types;
     n->module = module;
     n->name = name;
+    n->slot = slot;
     return __atomic_add_fetch(&native_count, 1, __ATOMIC_RELEASE);
 }
+const Types *bridge_types(const char *text, const void *const *refs, Scope *scope) { return types_of(text, refs, scope); }
 
 // The same for a method or a function that the guest reaches by its own address.
-static uint32_t add_reached(void *function, const char *text, const void *const *refs, const char *module, const char *name) {
+static uint32_t add_reached(void *function, const char *text, const void *const *refs, Scope *scope, const char *module, const char *name) {
     uint64_t *there = table_find(&by_function, (uint64_t)function);
     if (there) {
         Native *n = native((uint32_t)*there - 1);
         if (strcmp(n->types->text, text ? text : ""))
-            say("%s of %s and %s of %s are one function with two types: link the bridge with -Wl,-no_deduplicate",
+            bridge_say("%s of %s and %s of %s are one function with two types: link the bridge with -Wl,-no_deduplicate",
                 name ? name : "?", module ? module : "?", n->name ? n->name : "?", n->module ? n->module : "?");
         return (uint32_t)*there;
     }
-    uint32_t number = add_native(function, text, refs, module, name);
+    uint32_t number = function ? bridge_native(function, types_of(text, refs, scope), module, name, 0) : 0;
     if (number) table_put(&by_function, (uint64_t)function, number);
     return number;
 }
@@ -351,6 +387,12 @@ static const mbi_interface *interface_of(const uint8_t *iid) {
     for (size_t i = iid_hash(iid) & (interface_room - 1); interfaces[i]; i = (i + 1) & (interface_room - 1))
         if (!memcmp(interfaces[i]->iid, iid, 16)) return interfaces[i];
     return NULL;
+}
+const mbi_interface *bridge_interface(const uint8_t *iid) {
+    bridge_lock();
+    const mbi_interface *of = interface_of(iid);
+    bridge_unlock();
+    return of;
 }
 static void add_interface(const mbi_interface *of) {
     if (interface_of(of->iid)) return;
@@ -376,14 +418,14 @@ static int guests(uint64_t at) {
         || (at >= 0x7FF600000000 && at < 0x7FFF00000000);
 }
 static uint8_t page_of(uint64_t at) {
-    if (at >> 47 || !pages) return 0;
-    uint8_t *part = pages[at >> 32];
+    if (at >> 47 || !bridge_pages) return 0;
+    uint8_t *part = bridge_pages[at >> 32];
     return part ? part[at >> 12 & 0xFFFFF] : 0;
 }
 
 // The object that a function gave has this interface: its methods can be called from now on. A guest's object that
 // comes back has a vtable of the guest's, which needs nothing.
-static void see_object(uint64_t object, const mbi_interface *of) {
+static void see_object(uint64_t object, const mbi_interface *of, Scope *scope) {
     if (!object || object & 7 || !of || guests(object)) return;
     uint64_t vtable = *(uint64_t *)object;
     if (guests(vtable)) return;
@@ -392,14 +434,14 @@ static void see_object(uint64_t object, const mbi_interface *of) {
     if (!table_find(&by_vtable, key)) {
         for (uint32_t i = 0; i < of->method_count; i++) {
             const mbi_function *m = &of->methods[i];
-            add_reached(((void **)vtable)[i], m->types, m->refs, of->name, m->name);
+            add_reached(((void **)vtable)[i], m->types, m->refs, scope, of->name, m->name);
         }
         table_put(&by_vtable, key, 1);
     }
     os_unfair_lock_unlock(&tables);
 }
 // An object of the guest's goes to native code: its methods' types are known when native code calls them.
-static void see_guest_object(uint64_t object, const mbi_interface *of) {
+static void see_guest_object(uint64_t object, const mbi_interface *of, Scope *scope) {
     if (!object || object & 7 || !of || !guests(object) || !(page_of(object) & PAGE_READ)) return;
     uint64_t vtable = *(uint64_t *)object;
     if (vtable & 7 || !guests(vtable) || !(page_of(vtable) & PAGE_READ) || !(page_of(vtable + 8 * of->method_count - 1) & PAGE_READ)) return;
@@ -407,7 +449,7 @@ static void see_guest_object(uint64_t object, const mbi_interface *of) {
     os_unfair_lock_lock(&tables);
     if (!table_find(&by_vtable, key)) {
         for (uint32_t i = 0; i < of->method_count; i++) {
-            const Types *types = types_of(of->methods[i].types, of->methods[i].refs);
+            const Types *types = types_of(of->methods[i].types, of->methods[i].refs, scope);
             uint64_t function = ((uint64_t *)vtable)[i];
             if (types && function) table_put(&by_guest, function, (uint64_t)types);
         }
@@ -415,11 +457,11 @@ static void see_guest_object(uint64_t object, const mbi_interface *of) {
     }
     os_unfair_lock_unlock(&tables);
 }
-static void see_guest_function(uint64_t function, const char *text) {
+void bridge_see_function(uint64_t function, const char *text, const void *const *refs, Scope *scope) {
     if (!function || !text || !guests(function)) return;
     os_unfair_lock_lock(&tables);
     if (!table_find(&by_guest, function)) {
-        const Types *types = types_of(text, NULL);
+        const Types *types = types_of(text, refs, scope);
         if (types) table_put(&by_guest, function, (uint64_t)types);
     }
     os_unfair_lock_unlock(&tables);
@@ -442,6 +484,7 @@ static uint64_t slot_of(uint64_t t, const uint64_t *stack, int i) {
 uint64_t mast_native(uint64_t t, uint32_t number) {
     Native *n = native(number);
     if (!n) { FIELD(t, RAX) = 0; return 0; }
+    if (__builtin_expect(bridge_narrow, 0)) return mast_native_narrow(t, n);
     const Types *types = n->types;
     const uint64_t *stack = (const uint64_t *)(FIELD(t, RSP) + 0x28);
     if (types->count > 4) {
@@ -512,27 +555,35 @@ uint64_t mast_native(uint64_t t, uint32_t number) {
         }
     }
     mast_runtime_unlock();
-    current = t;
+    bridge_current = t;
     if (types->before)
         for (int i = 0; i < types->count; i++) {
-            if (types->a[i].kind == 'O') see_guest_object(slot_of(t, stack, i), types->a[i].ref);
-            else if (types->a[i].kind == 'c') see_guest_function(slot_of(t, stack, i), types->a[i].ref);
+            if (types->a[i].kind == 'O') see_guest_object(slot_of(t, stack, i), types->a[i].ref, types->scope);
+            else if (types->a[i].kind == 'c') bridge_see_function(slot_of(t, stack, i), types->a[i].ref, NULL, types->scope);
         }
     // What the function gives in memory, and its address, before the guest's stack can change.
-    uint64_t gives[4], iid[4];
-    int count = 0;
+    uint64_t gives[4], iid[4], arrays[4], lengths[4];
+    const mbi_interface *of[4];
+    int count = 0, array_count = 0;
     if (types->after) {
         uint64_t last = 0;
         for (int i = 0; i < types->count; i++) {
             char kind = types->a[i].kind;
             uint64_t v = kind == 'q' || kind == 'o' || kind == 'Q' ? slot_of(t, stack, i) : 0;
             if (kind == 'q') last = v;
+            else if (kind == '{' && types->a[i].ref && types->a[i].way != 'i' && array_count < 4) {
+                const Argument *a = &types->a[i];
+                uint64_t by = a->counted == '*' || a->counted == '@' ? slot_of(t, stack, a->number) : 0;
+                arrays[array_count] = slot_of(t, stack, i);
+                of[array_count] = a->ref;
+                lengths[array_count++] = a->counted == '*' ? (uint32_t)by : a->counted == '=' ? a->number : a->counted == '@' ? (by ? *(uint32_t *)by : 0) : 1;
+            }
             else if ((kind == 'o' || kind == 'Q') && v && count < 4) {
                 gives[count] = v;
                 iid[count++] = (kind == 'o' ? (uint64_t)types->a[i].ref : (uint64_t)(last ? interface_of((const uint8_t *)last) : NULL));
-                if (kind == 'Q' && last && !iid[count - 1] && level >= MBI_LOG_INFO) {
+                if (kind == 'Q' && last && !iid[count - 1] && bridge_level >= MBI_LOG_INFO) {
                     const uint32_t *g = (const uint32_t *)last;
-                    say("%s of %s was asked for an interface that the bridge doesn't describe: %08x-%04x-%04x-%08x%08x",
+                    bridge_say("%s of %s was asked for an interface that the bridge doesn't describe: %08x-%04x-%04x-%08x%08x",
                         n->name, n->module, g[0], g[1] & 0xFFFF, g[1] >> 16, __builtin_bswap32(g[2]), __builtin_bswap32(g[3]));
                 }
             }
@@ -548,10 +599,13 @@ uint64_t mast_native(uint64_t t, uint32_t number) {
     case 'i': case 'I': result = (uint32_t)result; break;
     }
     if (types->after) {
-        if (types->result == 'O') see_object(result, types->result_ref);
+        if (types->result == 'O') see_object(result, types->result_ref, types->scope);
         // An HRESULT that is a failure says that nothing was given.
-        if (types->result != 'i' || (int32_t)result >= 0)
-            for (int i = 0; i < count; i++) if (iid[i]) see_object(*(uint64_t *)gives[i], (const mbi_interface *)iid[i]);
+        if (types->result != 'i' || (int32_t)result >= 0) {
+            for (int i = 0; i < count; i++) if (iid[i]) see_object(*(uint64_t *)gives[i], (const mbi_interface *)iid[i], types->scope);
+            for (int i = 0; i < array_count; i++)
+                for (uint64_t k = 0; arrays[i] && k < lengths[i]; k++) see_object(((uint64_t *)arrays[i])[k], of[i], types->scope);
+        }
     }
     mast_runtime_lock();
     if (types->result == 'f') { FIELD(t, XMM0) = (uint32_t)registers[8]; FIELD(t, XMM0 + 8) = 0; }
@@ -590,7 +644,7 @@ static uint64_t fetch(uint64_t t, uint64_t at) {
     if (number) return stub_of(t, number - 1);
     Dl_info info;
     if (dladdr((void *)at, &info) && info.dli_fname)
-        say("the program calls a function that its bridge doesn't describe: %s of %s", info.dli_sname ? info.dli_sname : "one without a name", info.dli_fname);
+        bridge_say("the program calls a function that its bridge doesn't describe: %s of %s", info.dli_sname ? info.dli_sname : "one without a name", info.dli_fname);
     return 0;
 }
 
@@ -598,8 +652,8 @@ static const void *own_image, *main_image;
 static void mark(uint64_t at, uint64_t end, uint8_t rights) {
     for (at &= ~0xFFFull; at < end; at += 4096) {
         if (guests(at) || at >> 47) continue;
-        if (!pages[at >> 32]) pages[at >> 32] = calloc(1, 0x100000);
-        uint8_t *p = &pages[at >> 32][at >> 12 & 0xFFFFF];
+        if (!bridge_pages[at >> 32]) bridge_pages[at >> 32] = calloc(1, 0x100000);
+        uint8_t *p = &bridge_pages[at >> 32][at >> 12 & 0xFFFFF];
         *p = rights ? *p | rights : 0;
     }
 }
@@ -607,7 +661,7 @@ static void mark(uint64_t at, uint64_t end, uint8_t rights) {
 // Whether the guest may use memory of the Mac's: what malloc and Metal gave, stacks, and what images hold. Mast's own
 // images aren't it.
 static uint64_t touch(uint64_t at, uint64_t write) {
-    if (!pages || guests(at) || at < 0x100000000 || at >> 47) return 0;
+    if (!bridge_pages || guests(at) || at < 0x100000000 || at >> 47) return 0;
     mach_vm_address_t start = at;
     mach_vm_size_t size = 0;
     vm_region_extended_info_data_t what;
@@ -637,18 +691,10 @@ static uint64_t attach(void);
 
 // Takes a call of the Mac's convention to a guest function, and puts what it gives into registers[0] and [8].
 // registers[16] is where the caller's arguments on the stack are.
-static void from_native(uint64_t function, uint64_t *registers) {
-    uint64_t t = current;
-    os_unfair_lock_lock(&tables);
-    uint64_t *there = table_find(&by_guest, function);
-    const Types *types = there ? (const Types *)*there : NULL;
-    os_unfair_lock_unlock(&tables);
-    uint64_t values[MOST_ARGUMENTS], reals[4];
-    void *copies[MOST_ARGUMENTS];
-    int count = types ? types->count : 8, copied = 0;
+void bridge_values(const Types *types, const uint64_t *registers, uint64_t *values, uint64_t (*wholes)[4]) {
     const uint8_t *stack = (const uint8_t *)registers[16];
     if (!types) memcpy(values, registers, 64);
-    for (int i = 0; types && i < count; i++) {
+    for (int i = 0; types && i < types->count; i++) {
         const Argument *a = &types->a[i];
         const uint8_t *from = a->where == 2 ? stack + a->at : (const uint8_t *)&registers[a->where == 1 ? 8 + a->at : a->at];
         uint64_t v = 0;
@@ -657,39 +703,52 @@ static void from_native(uint64_t function, uint64_t *registers) {
         case 'h': case 'H': memcpy(&v, from, 2); break;
         case 'i': case 'I': case 'f': memcpy(&v, from, 4); break;
         case 's': case 'F': case 'D': {
-            uint64_t whole[4] = {0};
+            uint64_t *whole = memset(wholes[i], 0, 32);
             int each = a->kind == 'F' ? 4 : 8, size = a->kind == 's' ? a->size : each * a->size;
             if (a->kind == 's' && size > 16) { memcpy(&v, from, 8); break; }
             if (a->kind == 's' || a->where == 2) memcpy(whole, from, size);
             else for (int k = 0; k < a->size; k++) memcpy((char *)whole + each * k, &registers[8 + a->at + k], each);
-            if (size == 1 || size == 2 || size == 4 || size == 8) { v = whole[0]; break; }
-            void *copy = malloc(32);
-            memcpy(copy, whole, 32);
-            copies[copied++] = copy;
-            v = (uint64_t)copy;
+            v = size == 1 || size == 2 || size == 4 || size == 8 ? whole[0] : (uint64_t)whole;
             break;
         }
         default: memcpy(&v, from, 8);
         }
-        if (a->kind == 'O') see_object(v, a->ref);
         values[i] = v;
     }
+}
+static void from_native(uint64_t function, uint64_t *registers) {
+    uint64_t t = bridge_current;
+    os_unfair_lock_lock(&tables);
+    uint64_t *there = table_find(&by_guest, function);
+    const Types *types = there ? (const Types *)*there : NULL;
+    os_unfair_lock_unlock(&tables);
+    uint64_t values[MOST_ARGUMENTS], wholes[MOST_ARGUMENTS][4], reals[4];
+    int count = types ? types->count : 8;
+    bridge_values(types, registers, values, wholes);
+    if (bridge_narrow) {
+        if (!types) bridge_say("a bridge called a function of the program's without types, at 0x%llx", function);
+        Result r = narrow_call((uint32_t)function, types, values);
+        registers[0] = r.whole;
+        registers[8] = r.real;
+        return;
+    }
+    for (int i = 0; types && i < count; i++) if (types->a[i].kind == 'O') see_object(values[i], types->a[i].ref, types->scope);
+    if (count > 16) bridge_say("a bridge called a function of the program's with more than 16 arguments");
     for (int i = 0; i < 4 && i < count; i++) reals[i] = values[i];
     mast_runtime_lock();
     for (int i = 0; types && i < 4 && i < count; i++) { FIELD(t, XMM0 + 16 * i) = reals[i]; FIELD(t, XMM0 + 16 * i + 8) = 0; }
     uint64_t result = mast_bridge_ask(t, ASK_CALL, function, (uint64_t)values, count, 0);
     uint64_t real = FIELD(t, XMM0);
     mast_runtime_unlock();
-    current = t;
-    while (copied) free(copies[--copied]);
+    bridge_current = t;
     // Objects of its own that it gave: native code calls their methods next.
     if (types && types->after && (types->result != 'i' || (int32_t)result >= 0)) {
         uint64_t last = 0;
         for (int i = 0; i < count; i++) {
             char kind = types->a[i].kind;
             if (kind == 'q') last = values[i];
-            else if (kind == 'o' && values[i]) see_guest_object(*(uint64_t *)values[i], types->a[i].ref);
-            else if (kind == 'Q' && values[i] && last) see_guest_object(*(uint64_t *)values[i], interface_of((const uint8_t *)last));
+            else if (kind == 'o' && values[i]) see_guest_object(*(uint64_t *)values[i], types->a[i].ref, types->scope);
+            else if (kind == 'Q' && values[i] && last) see_guest_object(*(uint64_t *)values[i], interface_of((const uint8_t *)last), types->scope);
         }
     }
     if (types)
@@ -698,7 +757,7 @@ static void from_native(uint64_t function, uint64_t *registers) {
         case 'B': result = (uint8_t)result; break;
         case 'h': result = (uint32_t)(int32_t)(int16_t)result; break;
         case 'H': result = (uint16_t)result; break;
-        case 'O': see_guest_object(result, types->result_ref); break;
+        case 'O': see_guest_object(result, types->result_ref, types->scope); break;
         }
     registers[0] = result;
     registers[8] = real;
@@ -712,9 +771,8 @@ static void entered(void *at) { Entering *e = at; from_native(e->function, e->re
 
 // From mast_guest_entry. A thread of Mast's has a stack that is large enough for the runtime, and any other gets one.
 void mast_from_native(uint64_t function, uint64_t *registers) {
-    if (!attach()) { registers[0] = 0; return; }
     Entering e = { function, registers };
-    on_big_stack(entered, &e);
+    if (!bridge_enter(entered, &e)) registers[0] = 0;
 }
 // On a guest's thread, or when this is that stack already, it is a plain call.
 static void on_big_stack(void (*function)(void *), void *argument) {
@@ -723,16 +781,22 @@ static void on_big_stack(void (*function)(void *), void *argument) {
     else mast_on_stack((char *)big_stack + BIG_STACK - 64, function, argument);
 }
 
+int bridge_enter(void (*function)(void *), void *argument) {
+    if (!attach()) return 0;
+    on_big_stack(function, argument);
+    return 1;
+}
+
 static void begin_thread(void *unused) {
     (void)unused;
     mast_runtime_lock();
-    mast_bridge_ask(current, ASK_THREAD_BEGIN, 0, 0, 0, 0);
+    mast_bridge_ask(bridge_current, ASK_THREAD_BEGIN, 0, 0, 0, 0);
     mast_runtime_unlock();
 }
 static void end_thread(void *unused) {
     (void)unused;
     mast_runtime_lock();
-    mast_bridge_ask(current, ASK_THREAD_END, 0, 0, 0, 0);
+    mast_bridge_ask(bridge_current, ASK_THREAD_END, 0, 0, 0, 0);
     mast_runtime_unlock();
 }
 // The key's value has both, since the thread's own variables may be gone as the thread ends.
@@ -741,7 +805,7 @@ static void detached(void *value) {
     Attached *a = value;
     if (!a) return;
     pthread_setspecific(attached_key, NULL);
-    current = a->t;
+    bridge_current = a->t;
     big_stack = a->stack;
     // The runtime ends the threads that still wait as the process ends, with pthread_exit from their large stack. That
     // is the stack that this runs on then, and it stays.
@@ -751,20 +815,20 @@ static void detached(void *value) {
     munmap(a->stack, BIG_STACK);
     free(a);
     big_stack = NULL;
-    current = 0;
+    bridge_current = 0;
 }
 // The records of this thread. A native thread gets some, a stack for the runtime, and x86's memory ordering.
 static uint64_t attach(void) {
-    if (current) return current;
+    if (bridge_current) return bridge_current;
     void *stack = mmap(NULL, BIG_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (stack == MAP_FAILED) return 0;
-    if (thread_set_x86_64_compat(1)) { munmap(stack, BIG_STACK); say("a native thread can't have the memory ordering of x86"); return 0; }
+    if (thread_set_x86_64_compat(1)) { munmap(stack, BIG_STACK); bridge_say("a native thread can't have the memory ordering of x86"); return 0; }
     mast_runtime_lock();
     uint64_t t = mast_bridge_ask(service, ASK_THREAD, 0, 0, 0, 0);
     mast_runtime_unlock();
     if (!t) { munmap(stack, BIG_STACK); return 0; }
     big_stack = stack;
-    current = t;
+    bridge_current = t;
     Attached *a = malloc(sizeof *a);
     *a = (Attached){ t, stack };
     pthread_setspecific(attached_key, a);
@@ -811,8 +875,8 @@ static int small_stack(void) {
 static uint64_t ask(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     static pthread_mutex_t borrowed = PTHREAD_MUTEX_INITIALIZER;
     static char *stack;
-    Asking q = { current ? current : service, what, a, b, c, d, 0 };
-    if (current) { on_big_stack(asked, &q); return q.result; }
+    Asking q = { bridge_current ? bridge_current : service, what, a, b, c, d, 0 };
+    if (bridge_current) { on_big_stack(asked, &q); return q.result; }
     if (!small_stack()) { asked(&q); return q.result; }
     uint64_t here = (uint64_t)__builtin_frame_address(0);
     if (stack && here >= (uint64_t)stack && here < (uint64_t)stack + BIG_STACK) { asked(&q); return q.result; }
@@ -854,30 +918,47 @@ static void host_conceal(const void *at, size_t size) {
 static mbi_status host_allocate(size_t size, void **out) { *out = (void *)ask(ASK_ALLOCATE, size, 0, 0, 0); return *out ? MBI_OK : MBI_NO_MEMORY; }
 static void host_release(void *at) { ask(ASK_FREE, (uint64_t)at, 0, 0, 0); }
 
+// The bridge whose code called one of the services, by where it returns to.
+static Bridge *caller(void *back) {
+    Dl_info info;
+    if (attaching) return attaching;
+    if (!dladdr(back, &info)) return NULL;
+    for (Bridge *b = bridges; b; b = b->next) if (b->image == info.dli_fbase) return b;
+    return NULL;
+}
+#define CALLERS_SCOPE() scope_of(caller(__builtin_return_address(0)))
+static Scope *scope_of(Bridge *b) {
+    static Scope none;
+    return b ? &b->scope : &none;
+}
 static mbi_status host_add_interfaces(const mbi_interface *of, size_t count) {
+    Scope *scope = CALLERS_SCOPE();
     os_unfair_lock_lock(&tables);
+    scope_interfaces(scope, of, count);
     for (size_t i = 0; i < count; i++) add_interface(&of[i]);
     os_unfair_lock_unlock(&tables);
     return MBI_OK;
 }
 static mbi_status host_expose_object(void *object, const mbi_interface *of) {
     if (!object || !of) return MBI_BAD_ARGUMENT;
-    see_object((uint64_t)object, of);
+    if (!bridge_narrow) see_object((uint64_t)object, of, CALLERS_SCOPE());
     return MBI_OK;
 }
-static mbi_addr host_function_for_program(void *function, const char *types, const void *const *refs) {
+static mbi_addr for_program(void *function, const char *types, const void *const *refs, Scope *scope) {
     if (!function) return 0;
     if (guests((uint64_t)function)) return (uint64_t)function;
+    if (bridge_narrow) return narrow_function_out((uint64_t)function, types, refs, scope);
     Dl_info info = {0};
     dladdr(function, &info);
     mast_runtime_lock();
     os_unfair_lock_lock(&tables);
-    uint32_t number = add_reached(function, types, refs, info.dli_fname ? strrchr(info.dli_fname, '/') + 1 : NULL, info.dli_sname);
+    uint32_t number = add_reached(function, types, refs, scope, info.dli_fname ? strrchr(info.dli_fname, '/') + 1 : NULL, info.dli_sname);
     os_unfair_lock_unlock(&tables);
-    uint64_t at = number ? stub_of(current ? current : service, number - 1) : 0;
+    uint64_t at = number ? stub_of(bridge_current ? bridge_current : service, number - 1) : 0;
     mast_runtime_unlock();
     return at;
 }
+static mbi_addr host_function_for_program(void *function, const char *types, const void *const *refs) { return for_program(function, types, refs, CALLERS_SCOPE()); }
 static const mbi_module *module_of(const Bridge *b, const char *name) {
     for (size_t i = 0; b->table && i < b->table->module_count; i++) if (same_name(b->table->modules[i].name, name)) return &b->table->modules[i];
     return NULL;
@@ -886,26 +967,51 @@ static mbi_addr host_export_for_program(const char *module, const char *name) {
     for (Bridge *b = bridges; b; b = b->next) {
         const mbi_module *m = module_of(b, module);
         for (size_t i = 0; m && i < m->export_count; i++)
-            if (m->exports[i].name && !strcmp(m->exports[i].name, name)) return host_function_for_program(m->exports[i].function, m->exports[i].types, m->exports[i].refs);
+            if (m->exports[i].name && !strcmp(m->exports[i].name, name)) return for_program(m->exports[i].function, m->exports[i].types, m->exports[i].refs, &b->scope);
     }
     return 0;
 }
 static mbi_status host_describe_program_function(mbi_addr function, const char *text, const void *const *refs) {
     if (!guests(function)) return MBI_BAD_ARGUMENT;
+    Scope *scope = CALLERS_SCOPE();
     os_unfair_lock_lock(&tables);
-    const Types *types = types_of(text, refs);
+    const Types *types = types_of(text, refs, scope);
     if (types) table_put(&by_guest, function, (uint64_t)types);
     os_unfair_lock_unlock(&tables);
     return types ? MBI_OK : MBI_BAD_ARGUMENT;
 }
-typedef struct { uint64_t function; const char *types; const uint64_t *arguments; uint64_t result; } Calling;
+typedef struct { uint64_t function; const char *types; const uint64_t *arguments; uint64_t result; Scope *scope; } Calling;
+// The types of a text that need not stay, for calls that name it each time.
+static const Types *types_of_copy(const char *text, Scope *scope) {
+    static Table known;
+    uint64_t hash = pair((uint64_t)scope, 14695981039346656037ull);
+    for (const char *c = text; *c; c++) hash = (hash ^ (uint8_t)*c) * 1099511628211ull;
+    const Types *types;
+    os_unfair_lock_lock(&tables);
+    for (hash |= 1;; hash += 2) {
+        uint64_t *there = table_find(&known, hash);
+        types = there ? (const Types *)*there : types_of(strdup(text), NULL, scope);
+        if (!there && types) table_put(&known, hash, (uint64_t)types);
+        if (!types || (types->scope == scope && !strcmp(types->text, text))) break;
+    }
+    os_unfair_lock_unlock(&tables);
+    return types;
+}
 static void called(void *at) {
     Calling *c = at;
-    uint64_t t = current, count = 0;
+    if (bridge_narrow) {
+        const Types *types = c->types ? types_of_copy(c->types, c->scope) : NULL;
+        uint64_t none[8] = {0};
+        Result r = narrow_call((uint32_t)c->function, types, types ? c->arguments : none);
+        c->result = types && (types->result == 'f' || types->result == 'd') ? r.real : r.whole;
+        return;
+    }
+    uint64_t t = bridge_current, count = 0;
     const char *k = c->types;
     if (k && *k)
         for (k++; *k; k++, count++) {
             if (*k == 's') { while (*k != ';') k++; }
+            else if (*k == '{') { while (*k != '}') k++; }
             else if (*k == 'F' || *k == 'D') k++;
         }
     mast_runtime_lock();
@@ -913,18 +1019,56 @@ static void called(void *at) {
     c->result = mast_bridge_ask(t, ASK_CALL, c->function, (uint64_t)c->arguments, count, 0);
     if (c->types && (*c->types == 'f' || *c->types == 'd')) c->result = FIELD(t, XMM0);
     mast_runtime_unlock();
-    current = t;
+    bridge_current = t;
 }
 static uint64_t host_call_program(mbi_addr function, const char *types, const uint64_t *arguments) {
-    if (!attach()) return 0;
-    Calling c = { function, types, arguments, 0 };
-    on_big_stack(called, &c);
-    return c.result;
+    Calling c = { function, types, arguments, 0, bridge_narrow ? CALLERS_SCOPE() : NULL };
+    return bridge_enter(called, &c) ? c.result : 0;
 }
+// For 32-bit programs, where in a 64-bit process nothing has to be done.
+static void *host_low(const void *at, size_t size) { return bridge_narrow ? narrow_low(at, size) : (void *)at; }
+static mbi_status host_add_structures(const mbi_structure *of, size_t count) {
+    Scope *scope = CALLERS_SCOPE();
+    os_unfair_lock_lock(&tables);
+    scope_structures(scope, of, count);
+    os_unfair_lock_unlock(&tables);
+    return MBI_OK;
+}
+static mbi_addr host_object_for_program(void *object, const mbi_interface *of) {
+    if (bridge_narrow) return narrow_object_out((uint64_t)object, of, CALLERS_SCOPE());
+    see_object((uint64_t)object, of, CALLERS_SCOPE());
+    return (uint64_t)object;
+}
+static void *host_object_from_program(mbi_addr object, const mbi_interface *of) {
+    if (bridge_narrow) return (void *)narrow_object_in((uint32_t)object, of, CALLERS_SCOPE());
+    see_guest_object(object, of, CALLERS_SCOPE());
+    return (void *)object;
+}
+static uint64_t host_handle_for_program(uint64_t handle) { return bridge_narrow ? narrow_handle_out(handle) : handle; }
+static uint64_t host_handle_from_program(uint64_t handle) { return bridge_narrow ? narrow_handle_in((uint32_t)handle) : handle; }
+static const Structure *structure_for(const char *name, Scope *scope) {
+    os_unfair_lock_lock(&tables);
+    const Structure *s = structure_named(scope, name, strlen(name));
+    os_unfair_lock_unlock(&tables);
+    return s;
+}
+static void *host_structures_from_program(const char *name, mbi_addr at, uint32_t count) {
+    if (!bridge_narrow) return (void *)at;
+    const Structure *s = structure_for(name, CALLERS_SCOPE());
+    return s ? narrow_structures_in(s, at, count) : NULL;
+}
+static mbi_status host_structures_to_program(const char *name, const void *from, mbi_addr to, uint32_t count) {
+    const Structure *s = structure_for(name, CALLERS_SCOPE());
+    if (!s) return MBI_NOT_FOUND;
+    if (bridge_narrow) narrow_structures_out(s, from, to, count);
+    else memmove((void *)to, from, count * structure_size(s, 1));
+    return MBI_OK;
+}
+
 static mbi_status host_thread_attach(void) { return attach() ? MBI_OK : MBI_FAILED; }
 static void host_thread_detach(void) { if (big_stack) detached(pthread_getspecific(attached_key)); }
-static uint32_t host_get_last_error(void) { return current ? (uint32_t)ask(ASK_ERROR, 0, 0, 0, 0) : 0; }
-static void host_set_last_error(uint32_t error) { if (current) ask(ASK_ERROR, 1, error, 0, 0); }
+static uint32_t host_get_last_error(void) { return bridge_current ? (uint32_t)ask(ASK_ERROR, 0, 0, 0, 0) : 0; }
+static void host_set_last_error(uint32_t error) { if (bridge_current) ask(ASK_ERROR, 1, error, 0, 0); }
 
 static mbi_status host_object_open(mbi_handle handle, mbi_object **out) {
     *out = (mbi_object *)ask(ASK_OBJECT_OPEN, handle, 0, 0, 0);
@@ -970,14 +1114,6 @@ static size_t host_program_name(char *to, size_t room) {
     const char *slash = strrchr(path, '/');
     return strlcpy(to, slash ? slash + 1 : path, room) + 1;
 }
-// The bridge whose code called one of the services, by where it returns to.
-static Bridge *caller(void *back) {
-    Dl_info info;
-    if (attaching) return attaching;
-    if (!dladdr(back, &info)) return NULL;
-    for (Bridge *b = bridges; b; b = b->next) if (b->image == info.dli_fbase) return b;
-    return NULL;
-}
 static size_t host_setting(const char *name, char *to, size_t room) {
     Bridge *b = caller(__builtin_return_address(0));
     return b ? ask(ASK_SETTING, (uint64_t)b->name, (uint64_t)name, (uint64_t)to, room) : 0;
@@ -997,11 +1133,11 @@ static size_t host_cache_folder(char *to, size_t room) {
     mkdir(path, 0755);
     return strlcpy(to, path, room) + 1;
 }
-static int host_log_wanted(mbi_log_level at) { return (int)at <= level; }
+static int host_log_wanted(mbi_log_level at) { return (int)at <= bridge_level; }
 static void host_log(mbi_log_level at, const char *message) {
     if (!host_log_wanted(at)) return;
     Bridge *b = caller(__builtin_return_address(0));
-    say("%s: %s", b ? b->name : "a bridge", message);
+    bridge_say("%s: %s", b ? b->name : "a bridge", message);
 }
 
 static void start(void) {
@@ -1011,7 +1147,7 @@ static void start(void) {
     void *main = dlsym(RTLD_MAIN_ONLY, "_mh_execute_header");
     main_image = main;
     const char *wanted = getenv("MAST_BRIDGE_LOG");
-    if (wanted && *wanted) level = atoi(wanted);
+    if (wanted && *wanted) bridge_level = atoi(wanted);
     struct sigaction act = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK };
     sigemptyset(&act.sa_mask);
     sigaction(SIGSEGV, &act, NULL);
@@ -1025,6 +1161,10 @@ static void start(void) {
         .cache_folder = host_cache_folder, .program_path = host_program_path, .program_name = host_program_name,
         .setting = host_setting, .mac_path = host_mac_path, .program_export = host_program_export, .log = host_log, .log_wanted = host_log_wanted,
         .object_handle = host_object_handle, .input_device = host_input_device, .input_device_gone = host_input_device_gone, .input_report = host_input_report,
+        .narrow = (uint32_t)bridge_narrow, .low = host_low, .add_structures = host_add_structures,
+        .object_for_program = host_object_for_program, .object_from_program = host_object_from_program,
+        .handle_for_program = host_handle_for_program, .handle_from_program = host_handle_from_program,
+        .structures_from_program = host_structures_from_program, .structures_to_program = host_structures_to_program,
     };
     mast_bridge_ui(&services);
 }
@@ -1048,16 +1188,17 @@ static int load(Bridge *b) {
         b->table = entry();
         if (!b->table || b->table->abi_version != MBI_ABI_VERSION) why = "it is for another version of Mast's bridge interface";
         else {
-            host_add_interfaces(b->table->interfaces, b->table->interface_count);
             attaching = b;
+            host_add_interfaces(b->table->interfaces, b->table->interface_count);
+            if (b->table->size >= offsetof(mbi_bridge, structure_count) + sizeof b->table->structure_count) host_add_structures(b->table->structures, b->table->structure_count);
             mbi_status s = b->table->process_attach ? b->table->process_attach(&services) : MBI_OK;
             attaching = NULL;
             if (s != MBI_OK) why = "it says that it can't work here";
         }
     }
     b->state = why ? 2 : 1;
-    if (why) { say("the bridge %s isn't used: %s", b->name, why); b->table = NULL; }
-    else if (level >= MBI_LOG_INFO) say("bridge %s %s", b->name, b->table->version ? b->table->version : "");
+    if (why) { bridge_say("the bridge %s isn't used: %s", b->name, why); b->table = NULL; }
+    else if (bridge_level >= MBI_LOG_INFO) bridge_say("bridge %s %s", b->name, b->table->version ? b->table->version : "");
     return !why;
 }
 
@@ -1087,8 +1228,8 @@ static int exports(const char *dll, const char *name) {
     return 0;
 }
 
-// The image of a bridge's DLL: PE32+ with the exports, a stub of 16 bytes for each, and nothing that runs when it is
-// loaded.
+// The image of a bridge's DLL: PE32+, or PE32 for a 32-bit program, with the exports, a stub of 16 bytes for each, and
+// nothing that runs when it is loaded.
 static size_t aligned(size_t n, size_t unit) { return (n + unit - 1) & ~(unit - 1); }
 static void put16(uint8_t *at, uint16_t v) { memcpy(at, &v, 2); }
 static void put32(uint8_t *at, uint32_t v) { memcpy(at, &v, 4); }
@@ -1129,7 +1270,7 @@ static size_t version_resource(uint8_t *out, uint32_t rva, const mbi_module *m) 
     put32(out + 76, size);
     return 88 + size;
 }
-static uint8_t *image(const mbi_module *m, size_t *size) {
+static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
     size_t n = m->export_count, names = 0, letters = strlen(m->name) + 1;
     Row *rows = calloc(n + 1, sizeof *rows);
     uint32_t most = 0;
@@ -1153,21 +1294,28 @@ static uint8_t *image(const mbi_module *m, size_t *size) {
     put32(b + 60, 64);
     memcpy(b + 64, "PE\0\0", 4);
     uint8_t *h = b + 68;
-    put16(h, 0x8664); put16(h + 2, 3); put16(h + 16, 240); put16(h + 18, 0x2022);
-    uint8_t *o = h + 20;
-    put16(o, 0x20B); o[2] = 14; put32(o + 4, text); put32(o + 20, 0x1000);
+    // What both kinds have is at the same places up to the stack's sizes, but for the base.
+    size_t optional = bridge_narrow ? 224 : 240;
+    put16(h, bridge_narrow ? 0x14C : 0x8664); put16(h + 2, 3); put16(h + 16, optional); put16(h + 18, bridge_narrow ? 0x2102 : 0x2022);
+    uint8_t *o = h + 20, *directories = o + optional - 128;
+    put16(o, bridge_narrow ? 0x10B : 0x20B); o[2] = 14; put32(o + 4, text); put32(o + 20, 0x1000);
     // A place of its own for each image is found when it is loaded.
-    put64(o + 24, 0x180000000); put32(o + 32, 4096); put32(o + 36, 512);
-    put16(o + 40, 10); put16(o + 44, 10); put16(o + 48, 10);
-    put32(o + 56, whole); put32(o + 60, 1024); put16(o + 68, 3); put16(o + 70, 0x160);
-    put64(o + 72, 0x40000); put64(o + 80, 0x1000); put64(o + 88, 0x100000); put64(o + 96, 0x1000); put32(o + 108, 16);
-    put32(o + 112, at); put32(o + 116, exports);
+    if (bridge_narrow) put32(o + 28, 0x10000000); else put64(o + 24, 0x180000000);
+    put32(o + 32, 4096); put32(o + 36, 512);
+    put16(o + 40, 10); put16(o + 44, 10); put16(o + 48, bridge_narrow ? 6 : 10);
+    put32(o + 56, whole); put32(o + 60, 1024); put16(o + 68, 3); put16(o + 70, bridge_narrow ? 0x140 : 0x160);
+    static const uint32_t stacks[4] = { 0x40000, 0x1000, 0x100000, 0x1000 };
+    for (int i = 0; i < 4; i++) { if (bridge_narrow) put32(o + 72 + 4 * i, stacks[i]); else put64(o + 72 + 8 * i, stacks[i]); }
+    put32(directories - 4, 16);
+    put32(directories, at); put32(directories + 4, exports);
     uint8_t *e = b + at;
     os_unfair_lock_lock(&tables);
     for (size_t i = 0; i < n; i++) {
         const mbi_export *x = &m->exports[i];
-        uint32_t number = add_native(x->function, x->types, x->refs, m->name, x->name);
+        const Types *types = types_of(x->types, x->refs, scope);
+        uint32_t number = x->function ? bridge_native(x->function, types, m->name, x->name, 0) : 0;
         uint8_t *stub = b + 0x1000 + 16 * i;
+        if (bridge_narrow) { narrow_stub(stub, number ? number - 1 : 0x3FFFFFFF, types); continue; }
         uint32_t value = (number ? number - 1 : 0x3FFFFFFF) | NATIVE_BIT;
         memcpy(stub, "\x4c\x8b\xd1\xb8", 4);
         memcpy(stub + 4, &value, 4);
@@ -1189,11 +1337,11 @@ static uint8_t *image(const mbi_module *m, size_t *size) {
         s += strlen(rows[i].of->name) + 1;
     }
     size_t rsrc = version_resource(b + resources, resources, m);
-    put32(o + 112 + 16, resources); put32(o + 112 + 20, rsrc);
+    put32(directories + 16, resources); put32(directories + 20, rsrc);
     // The file has each section where the image has it.
     struct { const char *name; uint32_t size, rva, flags; } sections[3] = {
         { ".text", 16 * n, 0x1000, 0x60000020 }, { ".rdata", exports, at, 0x40000040 }, { ".rsrc", rsrc, resources, 0x40000040 } };
-    uint8_t *q = o + 240;
+    uint8_t *q = o + optional;
     for (int i = 0; i < 3; i++, q += 40) {
         memcpy(q, sections[i].name, strlen(sections[i].name));
         put32(q + 8, sections[i].size ? sections[i].size : 1); put32(q + 12, sections[i].rva);
@@ -1223,9 +1371,9 @@ static int image_file(const char *dll) {
     for (Bridge *b = bridges; b && file < 0; b = b->next) {
         if (!bridge_has(b, dll) || !allowed(b, dll) || !load(b)) continue;
         const mbi_module *m = module_of(b, dll);
-        if (!m) { say("the bridge %s says that it has %s, and hasn't", b->name, dll); continue; }
+        if (!m) { bridge_say("the bridge %s says that it has %s, and hasn't", b->name, dll); continue; }
         size_t size;
-        uint8_t *bytes = image(m, &size);
+        uint8_t *bytes = image(m, &b->scope, &size);
         char path[1100];
         const char *folder = getenv("TMPDIR");
         snprintf(path, sizeof path, "%s/mast-bridge-XXXXXX", folder ? folder : "/tmp");
@@ -1234,7 +1382,7 @@ static int image_file(const char *dll) {
             unlink(path);
             if (write(file, bytes, size) != (ssize_t)size) { close(file); file = -1; }
         }
-        if (file < 0) say("the image of %s can't be written: %s", dll, strerror(errno));
+        if (file < 0) bridge_say("the image of %s can't be written: %s", dll, strerror(errno));
         free(bytes);
     }
     pthread_mutex_unlock(&loading);
@@ -1244,22 +1392,24 @@ static int image_file(const char *dll) {
 extern uint64_t mast_bridge_window_event(uint64_t thread, uint64_t window, uint64_t event);
 uint64_t mast_bridge(uint64_t t, uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     (void)c; (void)d; (void)e; (void)f;
+    // The records of bridges' own threads don't have it.
+    if (FIELD(t, CPU_NARROW)) bridge_narrow = 1;
     switch (what) {
     case BRIDGE_HAS:
         pthread_once(&scanned, scan);
         for (Bridge *x = bridges; x; x = x->next) if (bridge_has(x, (const char *)a)) return x->shipped ? 1 : 2;
         return 0;
     case BRIDGE_IMAGE: {
-        if (!pages) {
-            pages = (uint8_t **)FIELD(t, CPU_PAGES);
+        if (!bridge_pages) {
+            bridge_pages = (uint8_t **)FIELD(t, CPU_PAGES);
             service = mast_bridge_ask(t, ASK_THREAD, 1, 0, 0, 0);
         }
         char *name = strdup((const char *)a);
-        uint64_t before = current;
+        uint64_t before = bridge_current;
         mast_runtime_unlock();
-        current = t;
+        bridge_current = t;
         int file = image_file(name);
-        current = before;
+        bridge_current = before;
         mast_runtime_lock();
         free(name);
         return (uint64_t)(file + 1);

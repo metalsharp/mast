@@ -1,0 +1,554 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! More of crypt32: its memory, names' values, what is known of an OID, public keys that go into and come out of ncrypt, bcrypt and
+//! the CryptoAPI, certificates that a program signs, signed messages, certificates with their properties as bytes, and
+//! PFXExportCertStoreEx by RFC 7292.
+
+use crate::asn;
+use crate::chains;
+use crate::chains::{P_BYTES, P_SIZE, set_property, way_of};
+use crate::cng;
+use crate::cng::{put_number, put_part};
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::k_process::kept;
+use crate::layout::set_handle;
+use crate::own::{Buffer, Wide, copy, fill, scratch};
+use crate::pfx;
+use crate::process::guest_keep;
+use crate::secure;
+use crate::signed;
+use crate::state::*;
+use crate::text;
+
+const ERROR_PARAMETER: u64 = 87;
+const NOT_FOUND: u64 = 2;
+const BAD_ENCODE: u64 = 0x80092002;
+const BAD_TAG: u64 = 0x8009310B;
+const BAD_ALGORITHM: u64 = 0x80090008;
+const NO_KEY: u64 = 0x8009000D;
+const NOT_EXPORTABLE: u64 = 0x8009000B;
+/// CRYPT_E_NO_SIGNER, CRYPT_E_SIGNER_NOT_FOUND, CRYPT_E_UNEXPECTED_MSG_TYPE.
+const NO_SIGNER: u64 = 0x8009200E;
+const SIGNER_NOT_FOUND: u64 = 0x8009100E;
+const OTHER_MESSAGE: u64 = 0x8009200A;
+/// NTE_BAD_SIGNATURE, CRYPT_E_HASH_VALUE.
+const BAD_SIGNATURE: u64 = 0x80090006;
+const BAD_HASH: u64 = 0x80091007;
+/// Among the settings of `k_process`: the table that CryptFindOIDInfo gives places of.
+const TABLE: u64 = 1584;
+
+// Memory.
+
+pub fn CryptMemAlloc<S: Sys>(s: &S, size: u64) -> Answer { crate::k_base::LocalAlloc(s, 0, size & 0xFFFFFFFF) }
+pub fn CryptMemRealloc<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    if at == 0 { return CryptMemAlloc(s, size); }
+    // LMEM_MOVEABLE 2: it may go elsewhere.
+    crate::k_base::LocalReAlloc(s, at, size & 0xFFFFFFFF, 2)
+}
+pub fn CryptMemFree<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { crate::k_base::LocalFree(s, at)?; } Ok(0) }
+
+/// CertCreateContext. Partial: CERT_STORE_CERTIFICATE_CONTEXT 1 only, no revocation or trust lists; always with a copy of the bytes.
+pub fn CertCreateContext<S: Sys>(s: &S, kind: u64, encoding: u64, from: u64, size: u64, _flags: u64, _parameters: u64) -> Answer {
+    if kind & 0xFFFFFFFF != 1 { return fail(s, ERROR_PARAMETER); }
+    CertCreateCertificateContext(s, encoding, from, size)
+}
+
+// A name's value.
+
+fn value_to_str<S: Sys>(s: &S, kind: u64, blob: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let (at, n) = blob_at(s, blob)?;
+    let w = match kind & 0xFF {
+        // CERT_RDN_UNIVERSAL_STRING 11, _UNICODE_STRING 12 and _UTF8_STRING 13 are in the program's memory as numbers of 32 and 16 bits.
+        12 | 13 => Wide { at, count: n / 2 },
+        11 => { let mut b = Buffer::new(s); for i in 0..n / 4 { text::put_utf16(&mut b, peek32(at + 4 * i)); } b.done() }
+        1 | 2 => { let mut b = Buffer::new(s); b.unit(35); for i in 0..n { crate::comobj::hex_upper(&mut b, peek8(at + i), 2); } b.done() }
+        _ => value_text(s, 0x14, at, n),
+    };
+    put_name_out(s, w, to, room, narrow)
+}
+pub fn CertRDNValueToStrW<S: Sys>(s: &S, kind: u64, blob: u64, to: u64, room: u64) -> Answer { value_to_str(s, kind, blob, to, room, false) }
+pub fn CertRDNValueToStrA<S: Sys>(s: &S, kind: u64, blob: u64, to: u64, room: u64) -> Answer { value_to_str(s, kind, blob, to, room, true) }
+
+// OIDs.
+
+/// What CRYPT_OID_INFO tells of each: the OID, the name, the group, the CryptoAPI's number, CNG's name; and for a signature the
+/// number and name of its key's algorithm.
+const KNOWN: [(&[u8], &[u8], u64, u64, &[u8], u64, &[u8]); 39] = [
+    (b"1.3.14.3.2.26", b"sha1", 1, 0x8004, b"SHA1", 0x0, b""),
+    (b"1.2.840.113549.2.5", b"md5", 1, 0x8003, b"MD5", 0x0, b""),
+    (b"2.16.840.1.101.3.4.2.1", b"sha256", 1, 0x800C, b"SHA256", 0x0, b""),
+    (b"2.16.840.1.101.3.4.2.2", b"sha384", 1, 0x800D, b"SHA384", 0x0, b""),
+    (b"2.16.840.1.101.3.4.2.3", b"sha512", 1, 0x800E, b"SHA512", 0x0, b""),
+    (b"1.2.840.113549.3.7", b"3des", 2, 0x6603, b"3DES", 0x0, b""),
+    (b"2.16.840.1.101.3.4.1.2", b"aes128", 2, 0x660E, b"AES", 0x0, b""),
+    (b"2.16.840.1.101.3.4.1.22", b"aes192", 2, 0x660F, b"AES", 0x0, b""),
+    (b"2.16.840.1.101.3.4.1.42", b"aes256", 2, 0x6610, b"AES", 0x0, b""),
+    (b"1.2.840.113549.1.1.1", b"RSA", 3, 0xA400, b"RSA", 0x0, b""),
+    (b"1.2.840.10045.2.1", b"ECC", 3, 0x2203, b"ECDSA", 0x0, b""),
+    (b"1.2.840.113549.1.1.5", b"sha1RSA", 4, 0x8004, b"SHA1", 0x2400, b"RSA"),
+    (b"1.2.840.113549.1.1.4", b"md5RSA", 4, 0x8003, b"MD5", 0x2400, b"RSA"),
+    (b"1.2.840.113549.1.1.11", b"sha256RSA", 4, 0x800C, b"SHA256", 0x2400, b"RSA"),
+    (b"1.2.840.113549.1.1.12", b"sha384RSA", 4, 0x800D, b"SHA384", 0x2400, b"RSA"),
+    (b"1.2.840.113549.1.1.13", b"sha512RSA", 4, 0x800E, b"SHA512", 0x2400, b"RSA"),
+    (b"1.2.840.10045.4.1", b"sha1ECDSA", 4, 0x8004, b"SHA1", 0x2203, b"ECDSA"),
+    (b"1.2.840.10045.4.3.2", b"sha256ECDSA", 4, 0x800C, b"SHA256", 0x2203, b"ECDSA"),
+    (b"1.2.840.10045.4.3.3", b"sha384ECDSA", 4, 0x800D, b"SHA384", 0x2203, b"ECDSA"),
+    (b"1.2.840.10045.4.3.4", b"sha512ECDSA", 4, 0x800E, b"SHA512", 0x2203, b"ECDSA"),
+    (b"2.5.4.3", b"CN", 5, 0x0, b"", 0x0, b""),
+    (b"2.5.4.7", b"L", 5, 0x0, b"", 0x0, b""),
+    (b"2.5.4.10", b"O", 5, 0x0, b"", 0x0, b""),
+    (b"2.5.4.11", b"OU", 5, 0x0, b"", 0x0, b""),
+    (b"1.2.840.113549.1.9.1", b"E", 5, 0x0, b"", 0x0, b""),
+    (b"2.5.4.6", b"C", 5, 0x0, b"", 0x0, b""),
+    (b"2.5.4.8", b"S", 5, 0x0, b"", 0x0, b""),
+    (b"2.5.29.17", b"Subject Alternative Name", 6, 0x0, b"", 0x0, b""),
+    (b"2.5.29.15", b"Key Usage", 6, 0x0, b"", 0x0, b""),
+    (b"2.5.29.19", b"Basic Constraints", 6, 0x0, b"", 0x0, b""),
+    (b"2.5.29.37", b"Enhanced Key Usage", 6, 0x0, b"", 0x0, b""),
+    (b"2.5.29.14", b"Subject Key Identifier", 6, 0x0, b"", 0x0, b""),
+    (b"2.5.29.35", b"Authority Key Identifier", 6, 0x0, b"", 0x0, b""),
+    (b"2.5.29.31", b"CRL Distribution Points", 6, 0x0, b"", 0x0, b""),
+    (b"1.3.6.1.5.5.7.3.1", b"Server Authentication", 7, 0x0, b"", 0x0, b""),
+    (b"1.3.6.1.5.5.7.3.2", b"Client Authentication", 7, 0x0, b"", 0x0, b""),
+    (b"1.3.6.1.5.5.7.3.3", b"Code Signing", 7, 0x0, b"", 0x0, b""),
+    (b"1.3.6.1.5.5.7.3.4", b"Secure Email", 7, 0x0, b"", 0x0, b""),
+    (b"1.3.6.1.5.5.7.3.8", b"Time Stamping", 7, 0x0, b"", 0x0, b""),
+];
+/// The table in the program's memory, made when it is first asked for: CRYPT_OID_INFOs, each with 8 bytes of extra information.
+fn table<S: Sys>(s: &S) -> (u64, u64, u64) {
+    let (word, whole) = if s.narrow() { (4u64, 36u64) } else { (8, 64) };
+    let each = whole + 8;
+    let place = kept(s, TABLE);
+    if peek(place) != 0 { return (peek(place), each, word); }
+    let count = KNOWN.len() as u64;
+    let at = guest_keep(s, each * count + 128 * count);
+    if at == 0 { return (0, each, word); }
+    let mut t = at + each * count;
+    let mut i = 0usize;
+    while i < KNOWN.len() {
+        let (oid, name, group, number, cng, extra, more) = KNOWN[i];
+        let o = at + each * i as u64;
+        poke32(o, whole);
+        let mut put = |field: u64, v: u64| { if word == 4 { poke32(o + field, v); } else { poke(o + field, v); } };
+        put(word, t);
+        let mut j = 0usize;
+        while j < oid.len() { poke8(t + j as u64, oid[j] as u64); j += 1; }
+        t += (oid.len() as u64 + 2) & !1;
+        for (field, w) in [(2 * word, name), (whole - 2 * word, cng), (whole - word, more)].iter() {
+            put(*field, t);
+            let mut j = 0usize;
+            while j < w.len() { poke16(t + 2 * j as u64, w[j] as u64); j += 1; }
+            t += 2 * w.len() as u64 + 2;
+        }
+        poke32(o + 3 * word, group);
+        poke32(o + 3 * word + 4, number);
+        if extra != 0 { poke32(o + 3 * word + 8, 4); put(if word == 4 { 24 } else { 40 }, o + whole); poke32(o + whole, extra); }
+        i += 1;
+    }
+    poke(place, at);
+    (at, each, word)
+}
+/// CryptFindOIDInfo: by CRYPT_OID_INFO_OID_KEY 1, _NAME_KEY 2, _ALGID_KEY 3, _SIGN_KEY 4, _CNG_ALGID_KEY 5 or _CNG_SIGN_KEY 6, in a group
+/// or in all. Partial: the common algorithms, attributes, extensions and usages, with English names; none that a program registered.
+pub fn CryptFindOIDInfo<S: Sys>(s: &S, kind: u64, wanted: u64, group: u64) -> Answer {
+    if wanted == 0 { return Ok(0); }
+    let (kind, group) = (kind & 0xFFFF, group & 0xFFFF);
+    let word = s.word(wanted);
+    let none = Wide { at: 0, count: 0 };
+    let (name, second) = match kind { 1 => (narrow_in(s, wanted)?, none), 2 | 5 => (s.wide(wanted)?, none), 6 => (s.wide(s.rp(wanted)?)?, s.wide(s.rp(wanted + word)?)?), _ => (none, none) };
+    let (number, other) = match kind { 3 => (s.r32(wanted)?, 0), 4 => (s.r32(wanted)?, s.r32(wanted + 4)?), _ => (0, 0) };
+    let (at, each, _) = table(s);
+    if at == 0 { return Ok(0); }
+    let mut i = 0usize;
+    while i < KNOWN.len() {
+        let (oid, called, g, n, cng, extra, more) = KNOWN[i];
+        let good = match kind {
+            1 => name.is(oid),
+            2 => text::same(name, crate::own::ascii(s, called)),
+            3 => n != 0 && extra == 0 && n == number,
+            4 => extra != 0 && n == number && extra == other,
+            5 => cng.len() != 0 && more.len() == 0 && text::same(name, crate::own::ascii(s, cng)),
+            6 => more.len() != 0 && text::same(name, crate::own::ascii(s, cng)) && text::same(second, crate::own::ascii(s, more)),
+            _ => false,
+        };
+        if good && (group == 0 || group == g) { return Ok(at + each * i as u64); }
+        i += 1;
+    }
+    Ok(0)
+}
+/// CryptInstallOIDFunctionAddress. Not there: Mast's functions never ask the program's, so it says so rather than take them.
+pub fn CryptInstallOIDFunctionAddress<S: Sys>(s: &S, _module: u64, _encoding: u64, _name: u64, _count: u64, _list: u64, _flags: u64) -> Answer { fail(s, 120) }
+
+// Public keys.
+
+/// The key that a program names by a handle of ncrypt's, or 0.
+fn named_key<S: Sys>(s: &S, h: u64) -> u64 { if h != 0 && cng::knows(s, h) { h } else { 0 } }
+/// CryptExportPublicKeyInfoEx: CERT_PUBLIC_KEY_INFO of a key of ncrypt's. Partial: no other OID for it than its own, and not from a
+/// provider of the CryptoAPI, which keeps no keys in Mast.
+pub fn CryptExportPublicKeyInfoEx<S: Sys>(s: &S, h: u64, _which: u64, encoding: u64, _oid: u64, _flags: u64, _more: u64, to: u64, size: u64) -> Answer {
+    if size == 0 { return fail(s, ERROR_PARAMETER); }
+    let k = named_key(s, h);
+    if k == 0 { return fail(s, NO_KEY); }
+    let Some((rsa, bits, at, n)) = cng::public_of(s, k) else { return fail(s, NO_KEY); };
+    let mut b = Buffer::new(s);
+    pfx::put_public(s, &mut b, rsa, bits, at, n);
+    let g = guest_keep(s, b.size);
+    if g == 0 { return fail(s, 14); }
+    copy(g, b.at, b.size);
+    // X509_PUBLIC_KEY_INFO
+    let done = asn::CryptDecodeObject(s, encoding, 8, g, b.size, 0, to, size);
+    crate::heap::free(s, s.p(HEAP), g);
+    done
+}
+pub fn CryptExportPublicKeyInfo<S: Sys>(s: &S, h: u64, which: u64, encoding: u64, to: u64, size: u64) -> Answer { CryptExportPublicKeyInfoEx(s, h, which, encoding, 0, 0, 0, to, size) }
+/// CryptImportPublicKeyInfoEx2: a key of bcrypt's; with CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG 0x40000000 a curve's is ECDH's.
+pub fn CryptImportPublicKeyInfoEx2<S: Sys>(s: &S, _encoding: u64, info: u64, flags: u64, _more: u64, out: u64) -> Answer {
+    if info == 0 || out == 0 { return fail(s, ERROR_PARAMETER); }
+    let word = s.word(info);
+    let name = narrow_in(s, s.rp(info)?)?;
+    let (p, n) = blob_at(s, info + 3 * word)?;
+    s.span(out, s.word(out), WRITE)?;
+    let made = if name.is(b"1.2.840.113549.1.1.1") {
+        let bits = match tlv(p, p + n) { Some((0x30, c, l, _)) => match cng::number(c, c + l) { Some((_, size, _)) => 8 * size, None => 0 }, _ => 0 };
+        if bits == 0 { None } else { cng::public(s, true, false, bits, p, n) }
+    } else if name.is(b"1.2.840.10045.2.1") {
+        if n < 65 || peek8(p) != 4 { None } else { cng::public(s, false, flags & 0x40000000 != 0, chains::curve_bits(n), p, n) }
+    } else { return fail(s, NOT_FOUND); };
+    let Some(k) = made else { return fail(s, BAD_TAG); };
+    set_handle(s, out, k)?;
+    Ok(1)
+}
+/// CryptImportPublicKeyInfoEx: into a provider of the CryptoAPI, as CryptImportKey takes a PUBLICKEYBLOB, so with RSA only. Partial as that.
+pub fn CryptImportPublicKeyInfoEx<S: Sys>(s: &S, provider: u64, encoding: u64, info: u64, algorithm: u64, _flags: u64, _more: u64, out: u64) -> Answer {
+    if info == 0 || out == 0 { return fail(s, ERROR_PARAMETER); }
+    let word = s.word(info);
+    if !narrow_in(s, s.rp(info)?)?.is(b"1.2.840.113549.1.1.1") { return fail(s, NOT_FOUND); }
+    s.span(out, s.word(out), WRITE)?;
+    let (at, n) = (s.rp(info + 4 * word)?, s.r32(info + 3 * word)?);
+    let g = guest_keep(s, 16 + n + 64);
+    if g == 0 { return fail(s, 14); }
+    poke32(g, n + 64);
+    // RSA_CSP_PUBLICKEYBLOB
+    let mut done = asn::CryptDecodeObject(s, encoding, 19, at, n, 0, g + 16, g)?;
+    if done != 0 {
+        if algorithm & 0xFFFFFFFF != 0 { poke32(g + 20, algorithm); }
+        done = crate::keys::CryptImportKey(s, provider, g + 16, peek32(g), 0, 0, g + 8)?;
+        if done != 0 { set_handle(s, out, peek(g + 8))?; }
+    }
+    crate::heap::free(s, s.p(HEAP), g);
+    Ok(done)
+}
+pub fn CryptImportPublicKeyInfo<S: Sys>(s: &S, provider: u64, encoding: u64, info: u64, out: u64) -> Answer { CryptImportPublicKeyInfoEx(s, provider, encoding, info, 0, 0, 0, out) }
+
+// Certificates that a program signs.
+
+/// A CERT_INFO as a TBSCertificate.
+fn put_info<S: Sys>(s: &S, b: &mut Buffer<S>, info: u64) -> Result<bool, Fault> {
+    let word = s.word(info);
+    let mut c = Buffer::new(s);
+    let version = s.r32(info)?;
+    if version > 2 { return Ok(false); }
+    if version != 0 { for v in [0xA0u64, 3, 2, 1, version].iter() { c.byte(*v); } }
+    let (p, n) = blob_at(s, info + word)?;
+    asn::put_signed(s, &mut c, 2, p, n);
+    if !asn::put_algorithm(s, &mut c, info + 3 * word)? { return Ok(false); }
+    let (p, n) = blob_at(s, info + 6 * word)?;
+    c.bytes(p, n);
+    let times = info + 8 * word;
+    let mut t = Buffer::new(s);
+    asn::put_time(&mut t, s.r32(times)? | s.r32(times + 4)? << 32);
+    asn::put_time(&mut t, s.r32(times + 8)? | s.r32(times + 12)? << 32);
+    put_part(&mut c, 0x30, t.at, t.size);
+    let after = times + 16;
+    let (p, n) = blob_at(s, after)?;
+    c.bytes(p, n);
+    // X509_PUBLIC_KEY_INFO
+    if !asn::encode(s, &mut c, 8, after + 2 * word)? { return Ok(false); }
+    let mut at = after + 8 * word;
+    for tag in [0x81u64, 0x82].iter() {
+        let (p, n) = blob_at(s, at)?;
+        if n != 0 { cng::put_head(&mut c, *tag, n + 1); c.byte(s.r32(at + 2 * word)? & 7); c.bytes(p, n); }
+        at += 3 * word;
+    }
+    let count = s.r32(at)?;
+    if count != 0 {
+        let (mut e, mut x) = (Buffer::new(s), Buffer::new(s));
+        if !asn::extensions_in(s, &mut e, count, s.rp(at + word)?)? { return Ok(false); }
+        put_part(&mut x, 0x30, e.at, e.size);
+        put_part(&mut c, 0xA3, x.at, x.size);
+    }
+    put_part(b, 0x30, c.at, c.size);
+    Ok(true)
+}
+/// CryptSignAndEncodeCertificate, with a key of ncrypt's. Partial: X509_CERT_TO_BE_SIGNED 2, a CERT_INFO, and
+/// nothing else, no requests or revocation lists; not with a provider of the CryptoAPI.
+pub fn CryptSignAndEncodeCertificate<S: Sys>(s: &S, h: u64, _which: u64, _encoding: u64, kind: u64, from: u64, algorithm: u64, _more: u64, to: u64, size: u64) -> Answer {
+    if from == 0 || algorithm == 0 || size == 0 { return fail(s, ERROR_PARAMETER); }
+    if kind != 2 { return fail(s, NOT_FOUND); }
+    let k = named_key(s, h);
+    if k == 0 { return fail(s, NO_KEY); }
+    let (mut c, mut a) = (Buffer::new(s), Buffer::new(s));
+    if !put_info(s, &mut c, from)? || !asn::put_algorithm(s, &mut a, algorithm)? { return fail(s, BAD_ENCODE); }
+    let Some((0x30, x, xl, _)) = tlv(a.at, a.at + a.size) else { return fail(s, BAD_ENCODE); };
+    let Some((6, o, ol, _)) = tlv(x, x + xl) else { return fail(s, BAD_ENCODE); };
+    let Some((way, hash)) = way_of(o, ol) else { return fail(s, BAD_ALGORITHM); };
+    let Some((rsa, _, _, _)) = cng::public_of(s, k) else { return fail(s, NO_KEY); };
+    if (way == secure::IN_DER) == rsa { return fail(s, BAD_ALGORITHM); }
+    let (d, sign) = (scratch(s, 64), scratch(s, 1024));
+    let n = s.digest(hash, 0, 0, c.at, c.size, d);
+    let m = s.secure(secure::SIGN, cng::mac_of(k), way, d, n, sign, 1024);
+    if m == 0 || m > 1024 { return fail(s, NO_KEY); }
+    c.bytes(a.at, a.size);
+    asn::put_bits(&mut c, sign, m, 0);
+    let mut whole = Buffer::new(s);
+    put_part(&mut whole, 0x30, c.at, c.size);
+    give_bytes(s, whole.at, whole.size, to, size)
+}
+
+// Signed messages.
+
+/// CryptVerifyMessageSignature: the signature of a PKCS #7 message by the certificate that is in it. Partial: the program's own function
+/// that finds the signer's certificate isn't called; whether the certificate is trusted is for the caller, as on Windows.
+pub fn CryptVerifyMessageSignature<S: Sys>(s: &S, _parameters: u64, index: u64, from: u64, n: u64, to: u64, size: u64, context: u64) -> Answer {
+    s.wantp(context, 0)?;
+    let n = n & 0xFFFFFFFF;
+    let p = s.span(from, n, READ)?;
+    let c = scratch(s, n + 8);
+    copy(c, p, n);
+    let Some(m) = signed::read(c, n) else { return fail(s, OTHER_MESSAGE); };
+    let (mut q, end, mut i) = (m.signers, m.signers + m.signers_size, index & 0xFFFFFFFF);
+    if q == end { return fail(s, NO_SIGNER); }
+    loop {
+        let Some((0x30, v, vl, next)) = tlv(q, end) else { return fail(s, NO_SIGNER); };
+        if i != 0 { i -= 1; q = next; continue; }
+        let Some(r) = signed::signer(v, vl) else { return fail(s, BAD_TAG); };
+        let store = new_store(s, false);
+        signed::add_certificates(s, &m, store);
+        let b = signed::certificate_of(s, store, &r);
+        let wrong = if b == 0 { SIGNER_NOT_FOUND } else { match signed::signed_right(s, &r, b, m.content, m.content_size) { 0 => 0, 0x80096010 => BAD_HASH, _ => BAD_SIGNATURE } };
+        if wrong != 0 { CertCloseStore(s, store, 0)?; return fail(s, wrong); }
+        let mut done = 1u64;
+        if size != 0 { done = give_bytes(s, m.content, m.content_size, to, size)?; }
+        if context != 0 && done != 0 {
+            let (der, dl) = der_of(b);
+            if let Some(own) = make_block(s, der, dl, 0) { s.wp(context, context_of(own))?; }
+        }
+        CertCloseStore(s, store, 0)?;
+        return if done == 0 { fail(s, 234) } else { Ok(1) };
+    }
+}
+
+// A certificate with its properties as bytes: for each a number, 1, the size and the bytes, and last the certificate itself as 32.
+
+/// CertSerializeCertificateStoreElement: its SHA-1 hash, what a program set, and the certificate. A key's handle means nothing elsewhere, so
+/// it is left out.
+pub fn CertSerializeCertificateStoreElement<S: Sys>(s: &S, context: u64, _flags: u64, to: u64, size: u64) -> Answer {
+    let Some(b) = block_of(s, context) else { return fail(s, ERROR_PARAMETER); };
+    if size == 0 { return fail(s, ERROR_PARAMETER); }
+    let mut o = Buffer::new(s);
+    let mut put = |id: u64, at: u64, n: u64| { o.u32(id); o.u32(1); o.u32(n); o.bytes(at, n); };
+    let (h, n) = hash_of(s, b, 2);
+    put(3, h, n);
+    let mut p = peek(kept(s, crate::k_process::PROPERTIES));
+    while p != 0 {
+        let id = peek(p + 16);
+        if peek(p + 8) == b && id < 0x10000 && id != 1 && id != 2 && id != 5 && id != 78 && id != 3 && id != 32 { put(id, p + P_BYTES, peek(p + P_SIZE)); }
+        p = peek(p);
+    }
+    let (der, n) = der_of(b);
+    put(32, der, n);
+    give_bytes(s, o.at, o.size, to, size)
+}
+/// CertAddSerializedElementToStore. Partial: certificates only; store 0 gives the context alone.
+pub fn CertAddSerializedElementToStore<S: Sys>(s: &S, h: u64, from: u64, n: u64, how: u64, _flags: u64, kinds: u64, kind: u64, context: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let st = if h == 0 { 0 } else { match store_of(s, h) { Some(st) => st, None => return fail(s, ERROR_PARAMETER) } };
+    if kinds & 2 == 0 { return fail(s, ERROR_PARAMETER); }
+    let p = s.span(from, n, READ)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    s.want32(kind, 0)?;
+    s.wantp(context, 0)?;
+    // The certificate first, for the properties are its.
+    let (mut at, mut der, mut size) = (0u64, 0u64, 0u64);
+    while at + 12 <= n && der == 0 {
+        let m = peek32(c + at + 8);
+        if m > n - at - 12 { return fail(s, NOT_FOUND); }
+        if peek32(c + at) == 32 { der = c + at + 12; size = m; }
+        at += 12 + m;
+    }
+    if der == 0 { return fail(s, NOT_FOUND); }
+    let Some(b) = make_block(s, der, size, st) else { return fail(s, BAD_TAG); };
+    at = 0;
+    while c + at + 12 < der {
+        let (id, m) = (peek32(c + at), peek32(c + at + 8));
+        // Hashes are counted again, not believed.
+        if id != 3 && id != 4 && id != 107 && id != 20 && id < 0x10000 { set_property(s, b, id, c + at + 12, m); }
+        at += 12 + m;
+    }
+    s.want32(kind, 1)?;
+    if st == 0 { if context != 0 { s.wp(context, context_of(b))?; } else { let_go(s, b); } return Ok(1); }
+    add_to(s, st, b, how & 0xFFFFFFFF, context)
+}
+
+// PFX.
+
+const ROUNDS: u64 = 2000;
+/// The content of an EncryptedPrivateKeyInfo's or EncryptedContentInfo's algorithm, pbeWithSHAAnd3-KeyTripleDES-CBC, and the text that it made.
+fn seal<S: Sys>(s: &S, password: (u64, u64), from: u64, n: u64) -> Option<(Buffer<S>, u64, u64)> {
+    let (salt, key, vector) = (scratch(s, 8), scratch(s, 32), scratch(s, 16));
+    s.random(salt, 8);
+    pfx::derive(s, 2, 1, password, (salt, 8), ROUNDS, key, 24);
+    pfx::derive(s, 2, 2, password, (salt, 8), ROUNDS, vector, 8);
+    let all = n + 8 - n % 8;
+    let (whole, to) = (scratch(s, all), scratch(s, all));
+    copy(whole, from, n);
+    fill(whole + n, all - n, all - n);
+    // CommonCrypto's 3DES.
+    if !s.cipher(2, key, 24, vector, whole, all, to) { return None; }
+    let (mut a, mut c) = (Buffer::new(s), Buffer::new(s));
+    put_part(&mut c, 4, salt, 8);
+    put_rounds(s, &mut c);
+    asn::put_known(s, &mut a, b"1.2.840.113549.1.12.1.3");
+    put_part(&mut a, 0x30, c.at, c.size);
+    Some((a, to, all))
+}
+fn put_rounds<S: Sys>(s: &S, b: &mut Buffer<S>) { let v = scratch(s, 8); poke8(v, ROUNDS >> 8); poke8(v + 1, ROUNDS & 0xFF); put_number(b, v, 2); }
+/// Puts a value with its OID in a sequence: a ContentInfo, or a bag without what follows. The value goes in [0].
+fn put_kind<S: Sys>(s: &S, b: &mut Buffer<S>, oid: &[u8], value: &Buffer<S>, more: &Buffer<S>) {
+    let mut c = Buffer::new(s);
+    asn::put_known(s, &mut c, oid);
+    put_part(&mut c, 0xA0, value.at, value.size);
+    if more.size != 0 { put_part(&mut c, 0x31, more.at, more.size); }
+    put_part(b, 0x30, c.at, c.size);
+}
+/// A PrivateKeyInfo of a key that may leave.
+fn put_private<S: Sys>(s: &S, k: u64) -> Option<Buffer<S>> {
+    let (rsa, bits, at, n) = cng::private_of(s, k)?;
+    let (mut c, mut a, mut b) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    let v = scratch(s, 8);
+    put_number(&mut c, v, 1);
+    if rsa {
+        asn::put_known(s, &mut a, b"1.2.840.113549.1.1.1");
+        a.byte(5);
+        a.byte(0);
+        put_part(&mut c, 0x30, a.at, a.size);
+        put_part(&mut c, 4, at, n);
+    } else {
+        // 4, x, y and d, each as long as the others; RFC 5915's ECPrivateKey has d and then the point.
+        let each = (n - 1) / 3;
+        asn::put_known(s, &mut a, b"1.2.840.10045.2.1");
+        asn::put_known(s, &mut a, match bits { 256 => b"1.2.840.10045.3.1.7", 384 => b"1.3.132.0.34", _ => b"1.3.132.0.35" });
+        put_part(&mut c, 0x30, a.at, a.size);
+        let (mut e, mut q, mut whole) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+        poke8(v, 1);
+        put_number(&mut e, v, 1);
+        put_part(&mut e, 4, at + 1 + 2 * each, each);
+        asn::put_bits(&mut q, at, 1 + 2 * each, 0);
+        put_part(&mut e, 0xA1, q.at, q.size);
+        put_part(&mut whole, 0x30, e.at, e.size);
+        put_part(&mut c, 4, whole.at, whole.size);
+    }
+    put_part(&mut b, 0x30, c.at, c.size);
+    Some(b)
+}
+/// PFXExportCertStoreEx: the certificates of a store, and with EXPORT_PRIVATE_KEYS 4 their keys, under a password with 3DES and SHA-1, which
+/// every reader knows. REPORT_NO_PRIVATE_KEY 1 and REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY 2 are heeded. Partial: PKCS12_PROTECT_TO_DOMAIN_SIDS
+/// and the newer ciphers aren't there.
+pub fn PFXExportCertStoreEx<S: Sys>(s: &S, h: u64, out: u64, password: u64, _more: u64, flags: u64) -> Answer {
+    let Some(st) = store_of(s, h) else { return fail(s, ERROR_PARAMETER); };
+    if out == 0 { return fail(s, ERROR_PARAMETER); }
+    if flags & 0x20 != 0 { return fail(s, 50); }
+    let room = s.r32(out)?;
+    let to = s.rp(out + s.word(out))?;
+    let w = if password == 0 { Wide { at: 0, count: 0 } } else { s.wide(password)? };
+    let mut big = Buffer::new(s);
+    for i in 0..w.count { big.byte(w.get(i) >> 8); big.byte(w.get(i) & 0xFF); }
+    big.byte(0);
+    big.byte(0);
+    let secret = (big.at, big.size);
+    let none = Buffer::new(s);
+    let (mut certificates, mut keys) = (Buffer::new(s), Buffer::new(s));
+    let mut b = first_of(s, st);
+    while b != 0 {
+        let mut more = Buffer::new(s);
+        let k = if flags & 4 != 0 { pfx::key_for(s, b) } else { 0 };
+        if flags & 4 != 0 && k == 0 && flags & 1 != 0 { return fail(s, NO_KEY); }
+        if k != 0 {
+            match put_private(s, k) {
+                Some(p) => {
+                    // localKeyId says which certificate a key is for: the certificate's SHA-1.
+                    let (d, n) = hash_of(s, b, 2);
+                    let (mut v, mut a) = (Buffer::new(s), Buffer::new(s));
+                    put_part(&mut v, 4, d, n);
+                    asn::put_known(s, &mut a, b"1.2.840.113549.1.9.21");
+                    put_part(&mut a, 0x31, v.at, v.size);
+                    put_part(&mut more, 0x30, a.at, a.size);
+                    let Some((a, sealed, size)) = seal(s, secret, p.at, p.size) else { return fail(s, BAD_ENCODE); };
+                    let (mut c, mut x) = (Buffer::new(s), Buffer::new(s));
+                    put_part(&mut c, 0x30, a.at, a.size);
+                    put_part(&mut c, 4, sealed, size);
+                    put_part(&mut x, 0x30, c.at, c.size);
+                    put_kind(s, &mut keys, b"1.2.840.113549.1.12.10.1.2", &x, &more);
+                }
+                None => if flags & 2 != 0 { return fail(s, NOT_EXPORTABLE); },
+            }
+        }
+        let (der, n) = der_of(b);
+        let (mut v, mut x) = (Buffer::new(s), Buffer::new(s));
+        put_part(&mut v, 4, der, n);
+        put_kind(s, &mut x, b"1.2.840.113549.1.9.22.1", &v, &none);
+        put_kind(s, &mut certificates, b"1.2.840.113549.1.12.10.1.3", &x, &more);
+        b = peek(b + B_NEXT);
+    }
+    let mut safe = Buffer::new(s);
+    if keys.size != 0 {
+        let (mut c, mut v) = (Buffer::new(s), Buffer::new(s));
+        put_part(&mut c, 0x30, keys.at, keys.size);
+        put_part(&mut v, 4, c.at, c.size);
+        put_kind(s, &mut safe, b"1.2.840.113549.1.7.1", &v, &none);
+    }
+    let mut c = Buffer::new(s);
+    put_part(&mut c, 0x30, certificates.at, certificates.size);
+    let Some((a, sealed, size)) = seal(s, secret, c.at, c.size) else { return fail(s, BAD_ENCODE); };
+    let (mut e, mut i, mut v) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    put_number(&mut e, scratch(s, 8), 1);
+    asn::put_known(s, &mut i, b"1.2.840.113549.1.7.1");
+    put_part(&mut i, 0x30, a.at, a.size);
+    put_part(&mut i, 0x80, sealed, size);
+    put_part(&mut e, 0x30, i.at, i.size);
+    put_part(&mut v, 0x30, e.at, e.size);
+    put_kind(s, &mut safe, b"1.2.840.113549.1.7.6", &v, &none);
+    let mut inside = Buffer::new(s);
+    put_part(&mut inside, 0x30, safe.at, safe.size);
+    // MacData: SHA-1 with a key of its own.
+    let (salt, key, d, three) = (scratch(s, 8), scratch(s, 32), scratch(s, 32), scratch(s, 8));
+    s.random(salt, 8);
+    pfx::derive(s, 2, 3, secret, (salt, 8), ROUNDS, key, 20);
+    let n = s.digest(2, key, 20, inside.at, inside.size, d);
+    let (mut a, mut g, mut m) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    asn::put_known(s, &mut a, b"1.3.14.3.2.26");
+    a.byte(5);
+    a.byte(0);
+    put_part(&mut g, 0x30, a.at, a.size);
+    put_part(&mut g, 4, d, n);
+    put_part(&mut m, 0x30, g.at, g.size);
+    put_part(&mut m, 4, salt, 8);
+    put_rounds(s, &mut m);
+    let (mut all, mut v, mut whole) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    poke8(three, 3);
+    put_number(&mut all, three, 1);
+    put_part(&mut v, 4, inside.at, inside.size);
+    put_kind(s, &mut all, b"1.2.840.113549.1.7.1", &v, &none);
+    put_part(&mut all, 0x30, m.at, m.size);
+    put_part(&mut whole, 0x30, all.at, all.size);
+    s.w32(out, whole.size)?;
+    if to == 0 { return Ok(1); }
+    if room < whole.size { return fail(s, 234); }
+    s.give(to, whole.at, whole.size)?;
+    Ok(1)
+}
+pub fn PFXExportCertStore<S: Sys>(s: &S, h: u64, out: u64, password: u64, flags: u64) -> Answer { PFXExportCertStoreEx(s, h, out, password, 0, flags) }

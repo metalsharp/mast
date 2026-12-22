@@ -130,7 +130,8 @@ fn free<S: Place>(s: &S, at: u64, size: u64) -> bool {
     i >= s.p(REGION_COUNT) || peek(region(s, i)) >= at + size
 }
 
-fn inside(at: u64, size: u64) -> bool {
+fn inside<S: Place>(s: &S, at: u64, size: u64) -> bool {
+    if s.narrow() && (at >= s.p(NARROW) || size > s.p(NARROW) - at) { return false; }
     for (low, high) in PLACES.iter() {
         if at >= *low && at < *high && size <= *high - at { return true; }
     }
@@ -224,11 +225,15 @@ pub fn allocate<S: Vm>(s: &S, at: u64, size: u64, kind: u64, protect: u64, below
     let (base, whole) = if at != 0 {
         let base = at & !0xFFFF;
         let whole = round_up(at + size, 4096) - base;
-        if !inside(base, whole) || !free(s, base, round_up(whole, 0x10000)) { return Err(CONFLICTING_ADDRESSES); }
+        if !inside(s, base, whole) || !free(s, base, round_up(whole, 0x10000)) { return Err(CONFLICTING_ADDRESSES); }
         (base, whole)
     } else {
         let whole = round_up(size, 4096);
-        let order: [usize; 3] = if below != 0 && below <= 0x80000000 { [0, 0, 0] } else if below != 0 && below <= 0x100000000 { [1, 0, 0] } else { [3, 1, 0] };
+        // A 32-bit program's memory is below its limit. What comes before its image goes to the top, since the image may
+        // want its own place and no other.
+        let narrow = s.narrow();
+        let kind = if narrow && s.p(MODULE_COUNT) == 0 { kind | MEM_TOP_DOWN } else { kind };
+        let order: [usize; 3] = if narrow { let more = if s.p(NARROW) > 0x80000000 && (below == 0 || below > 0x80000000) { 1usize } else { 0 }; [0, more, more] } else if below != 0 && below <= 0x80000000 { [0, 0, 0] } else if below != 0 && below <= 0x100000000 { [1, 0, 0] } else { [3, 1, 0] };
         let mut found = None;
         for place in order.iter() {
             if found == None { found = look(s, *place, whole, kind & MEM_TOP_DOWN != 0); }
@@ -329,10 +334,10 @@ pub fn query<S: Place>(s: &S, at: u64) -> Option<(u64, u64, u64, u64, u64, u64, 
 /// Room for an image: at `wanted` if that is free, and else where Windows would put one.
 pub fn image<S: Vm>(s: &S, wanted: u64, size: u64, library: bool) -> Option<u64> {
     let whole = round_up(size, 4096);
-    let place = if inside(wanted, whole) && wanted & 0xFFFF == 0 && free(s, wanted, whole) { Some(wanted) } else { None };
+    let place = if inside(s, wanted, whole) && wanted & 0xFFFF == 0 && free(s, wanted, whole) { Some(wanted) } else { None };
     let found = match place {
         Some(at) => Some(at),
-        None => match look(s, if library { 4 } else { 2 }, whole, true) { Some(at) => Some(at), None => look(s, 4, whole, true) },
+        None => if s.narrow() { look(s, 0, whole, true) } else { match look(s, if library { 4 } else { 2 }, whole, true) { Some(at) => Some(at), None => look(s, 4, whole, true) } },
     };
     let Some(at) = found else { return None; };
     if !add(s, at, whole, 0x80, MEM_IMAGE) { return None; }
@@ -348,15 +353,24 @@ pub fn view<S: Vm>(s: &S, at: u64, size: u64, protect: u64) -> Option<u64> {
     let whole = round_up(size, 4096);
     let mut found = None;
     if at != 0 {
-        if at & 0xFFFF == 0 && inside(at, whole) && free(s, at, round_up(whole, 0x10000)) { found = Some(at); }
+        if at & 0xFFFF == 0 && inside(s, at, whole) && free(s, at, round_up(whole, 0x10000)) { found = Some(at); }
     } else {
-        for place in [3usize, 1, 0].iter() {
+        let more = if s.p(NARROW) > 0x80000000 { 1usize } else { 0 };
+        let order: [usize; 3] = if s.narrow() { [0, more, more] } else { [3, 1, 0] };
+        for place in order.iter() {
             if found == None { found = look(s, *place, whole, false); }
         }
     }
     let Some(base) = found else { return None; };
     if !add(s, base, whole, protect, MEM_MAPPED) { return None; }
     Some(base)
+}
+
+/// Memory above 4 GB in a 32-bit process, where the runtime has structures for its functions, see `narrow`.
+pub fn window<S: Vm>(s: &S, size: u64) -> Option<u64> {
+    let Some(at) = look(s, 3, size, false) else { return None; };
+    if !add(s, at, size, 4, MEM_PRIVATE) || !commit(s, at, size, READ | WRITE | COMMITTED_PAGE) { return None; }
+    Some(at)
 }
 
 /// The pages of a view, once the file is behind them.

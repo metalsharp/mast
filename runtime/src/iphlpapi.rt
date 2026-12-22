@@ -7,6 +7,7 @@
 //! which servers of names and which gateways an interface has, so none are given.
 
 use crate::effects::*;
+use crate::layout::put_word;
 use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
 use crate::state::*;
 use crate::text;
@@ -103,6 +104,21 @@ fn same_name(a: u64, b: u64) -> bool {
 /// An interface's name in UTF-16.
 fn name_of<S: Sys>(s: &S, r: u64) -> Wide { let (w, _) = text::widen(s, text::UTF8, peek(r + I_NAME), c_length(peek(r + I_NAME))); w }
 fn is_up(r: u64) -> bool { peek(r + I_FLAGS) & (IFF_UP | IFF_RUNNING) == (IFF_UP | IFF_RUNNING) }
+/// The name of a network that the Mac is on: that of the first interface that runs, isn't the loopback one and has an IPv4
+/// address.
+pub fn network<S: Sys>(s: &S) -> Option<Wide> {
+    let i = gather(s)?;
+    let mut found = None;
+    let mut k = 0u64;
+    while k < i.count && found.is_none() {
+        let r = i.at + I_SIZE * k;
+        k += 1;
+        if !is_up(r) || peek(r + I_FLAGS) & IFF_LOOPBACK != 0 { continue; }
+        if addresses_of(&i, r, AF_INET, scratch(s, 8 * 64)) != 0 { found = Some(name_of(s, r)); }
+    }
+    release(s, &i);
+    found
+}
 fn luid(r: u64) -> u64 { (peek(r + I_INDEX) << 24) | (peek(r + I_TYPE) << 48) }
 
 /// The record of an interface by its index or its LUID, or 0.
@@ -201,10 +217,6 @@ fn index_of_guid(at: u64) -> Option<u64> {
 
 // GetAdaptersAddresses.
 
-const ADAPTER: u64 = 448;
-const UNICAST: u64 = 64;
-const PREFIX: u64 = 40;
-
 /// GetAdaptersAddresses. Partial: no servers of names, gateways, WINS servers, anycast or multicast addresses,
 /// and no DNS suffixes, since the host doesn't tell them for an interface.
 pub fn GetAdaptersAddresses<S: Sys>(s: &S, family: u64, flags: u64, _reserved: u64, to: u64, size_at: u64) -> Answer {
@@ -216,6 +228,10 @@ pub fn GetAdaptersAddresses<S: Sys>(s: &S, family: u64, flags: u64, _reserved: u
     r
 }
 fn adapters<S: Sys>(s: &S, i: &Interfaces, family: u64, flags: u64, to: u64, size_at: u64) -> Answer {
+    // The places in the structures with addresses of 8 bytes and of 4. The first three fields are the same in both.
+    let word = s.word(to);
+    let f = |wide: u64, narrow: u64| if word == 4 { narrow } else { wide };
+    let (whole, unicast, prefix) = if word == 4 { (376u64, 48u64, 24u64) } else { (448, 64, 40) };
     let skip_unicast = flags & 1 != 0;
     let with_prefixes = flags & 0x10 != 0;
     let skip_friendly = flags & 0x20 != 0;
@@ -229,9 +245,9 @@ fn adapters<S: Sys>(s: &S, i: &Interfaces, family: u64, flags: u64, to: u64, siz
         let n = addresses_of(i, r, family, each);
         if family == AF_UNSPEC || n != 0 {
             listed += 1;
-            need += ADAPTER;
-            if !skip_unicast { need += n * (UNICAST + 32); }
-            if with_prefixes { need += n * (PREFIX + 32); }
+            need += whole;
+            if !skip_unicast { need += n * (unicast + 32); }
+            if with_prefixes { need += n * (prefix + 32); }
             let name = name_of(s, r);
             // The adapter's GUID in ANSI, its empty DNS suffix, its description and its friendly name.
             need += 40 + 8 + 2 * (2 * name.count + 2) + 8;
@@ -244,7 +260,7 @@ fn adapters<S: Sys>(s: &S, i: &Interfaces, family: u64, flags: u64, to: u64, siz
     let base = s.span(to, need, WRITE)?;
     fill(base, 0, need);
     // Where the next of each kind goes, as offsets from `to`.
-    let mut next = ADAPTER * listed;
+    let mut next = whole * listed;
     let mut a = 0u64;
     let mut previous = 0u64;
     k = 0;
@@ -253,44 +269,44 @@ fn adapters<S: Sys>(s: &S, i: &Interfaces, family: u64, flags: u64, to: u64, siz
         let n = addresses_of(i, r, family, each);
         k += 1;
         if !(family == AF_UNSPEC || n != 0) { continue; }
-        let p = base + ADAPTER * a;
-        if previous != 0 { poke(previous + 8, to + ADAPTER * a); }
+        let p = base + whole * a;
+        if previous != 0 { put_word(previous + 8, word, to + whole * a); }
         previous = p;
         a += 1;
-        poke32(p, ADAPTER);
+        poke32(p, whole);
         poke32(p + 4, peek(r + I_INDEX));
         // The texts.
         guid_text(peek(r + I_INDEX), base + next);
-        poke(p + 16, to + next);
+        put_word(p + f(16, 12), word, to + next);
         next += 40;
-        poke(p + 56, to + next);
+        put_word(p + f(56, 32), word, to + next);
         next += 8;
         let name = name_of(s, r);
         copy(base + next, name.at, 2 * name.count);
-        poke(p + 64, to + next);
+        put_word(p + f(64, 36), word, to + next);
         next += 2 * name.count + 2;
         copy(base + next, name.at, 2 * name.count);
-        poke(p + 72, if skip_friendly { to + next - 2 * name.count - 2 } else { to + next });
+        put_word(p + f(72, 40), word, if skip_friendly { to + next - 2 * name.count - 2 } else { to + next });
         next += 2 * name.count + 2;
         next = (next + 7) & !7;
-        copy(p + 80, r + I_MAC, peek(r + I_MAC_LENGTH));
-        poke32(p + 88, peek(r + I_MAC_LENGTH));
-        poke32(p + 96, peek(r + I_MTU));
-        poke32(p + 100, peek(r + I_TYPE));
-        poke32(p + 104, if is_up(r) { 1 } else { 2 });
-        poke32(p + 108, peek(r + I_INDEX));
+        copy(p + f(80, 44), r + I_MAC, peek(r + I_MAC_LENGTH));
+        poke32(p + f(88, 52), peek(r + I_MAC_LENGTH));
+        poke32(p + f(96, 60), peek(r + I_MTU));
+        poke32(p + f(100, 64), peek(r + I_TYPE));
+        poke32(p + f(104, 68), if is_up(r) { 1 } else { 2 });
+        poke32(p + f(108, 72), peek(r + I_INDEX));
         // The zones: the interface's index for link and subnet, 1 for the others.
         let mut z = 0u64;
-        while z < 16 { poke32(p + 112 + 4 * z, if z == 1 || z == 2 { peek(r + I_INDEX) } else if z == 0 || z == 15 { 0 } else { 1 }); z += 1; }
-        poke(p + 184, peek(r + I_SPEED));
-        poke(p + 192, peek(r + I_SPEED));
-        poke32(p + 216, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 75 } else { 25 });
-        poke32(p + 220, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 75 } else { 25 });
-        poke(p + 224, luid(r));
-        poke32(p + 248, 1);
-        guid_of(peek(r + I_INDEX), p + 252);
+        while z < 16 { poke32(p + f(112, 76) + 4 * z, if z == 1 || z == 2 { peek(r + I_INDEX) } else if z == 0 || z == 15 { 0 } else { 1 }); z += 1; }
+        poke(p + f(184, 144), peek(r + I_SPEED));
+        poke(p + f(192, 152), peek(r + I_SPEED));
+        poke32(p + f(216, 168), if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 75 } else { 25 });
+        poke32(p + f(220, 172), if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { 75 } else { 25 });
+        poke(p + f(224, 176), luid(r));
+        poke32(p + f(248, 192), 1);
+        guid_of(peek(r + I_INDEX), p + f(252, 196));
         // NET_IF_CONNECTION_DEDICATED, and TUNNEL_TYPE_NONE.
-        poke32(p + 268, 1);
+        poke32(p + f(268, 212), 1);
         let mut has4 = false;
         let mut has6 = false;
         let mut first_unicast = 0u64;
@@ -304,31 +320,31 @@ fn adapters<S: Sys>(s: &S, i: &Interfaces, family: u64, flags: u64, to: u64, siz
             if peek8(h + 1) == AF_INET { has4 = true; } else { has6 = true; }
             if !skip_unicast {
                 let u = base + next;
-                poke32(u, UNICAST);
-                // IP_ADAPTER_ADDRESS_DNS_ELIGIBLE, unless it is a loopback's or a link's own.
+                poke32(u, unicast);
+                // IP_whole_ADDRESS_DNS_ELIGIBLE, unless it is a loopback's or a link's own.
                 poke32(u + 4, if peek(r + I_TYPE) == IF_TYPE_LOOPBACK || link_local(h) { 0 } else { 1 });
-                let sa = u + UNICAST;
+                let sa = u + unicast;
                 let size = convert(h, sa);
-                poke(u + 16, to + next + UNICAST);
-                poke32(u + 24, size);
+                put_word(u + f(16, 12), word, to + next + unicast);
+                poke32(u + f(24, 16), size);
                 let (prefix_origin, suffix_origin) = if peek(r + I_TYPE) == IF_TYPE_LOOPBACK { (2, 2) } else if link_local(h) { (2, 4) }
                     else if peek8(h + 1) == AF_INET { (3, 3) } else { (4, 5) };
-                poke32(u + 32, prefix_origin);
-                poke32(u + 36, suffix_origin);
+                poke32(u + f(32, 20), prefix_origin);
+                poke32(u + f(36, 24), suffix_origin);
                 // IpDadStatePreferred, and lifetimes without end.
-                poke32(u + 40, 4);
-                poke32(u + 44, 0xFFFFFFFF);
-                poke32(u + 48, 0xFFFFFFFF);
-                poke32(u + 52, 0xFFFFFFFF);
-                poke8(u + 56, prefix_length(peek(e + 32)));
-                if last_unicast != 0 { poke(last_unicast + 8, to + next); } else { first_unicast = to + next; }
+                poke32(u + f(40, 28), 4);
+                poke32(u + f(44, 32), 0xFFFFFFFF);
+                poke32(u + f(48, 36), 0xFFFFFFFF);
+                poke32(u + f(52, 40), 0xFFFFFFFF);
+                poke8(u + f(56, 44), prefix_length(peek(e + 32)));
+                if last_unicast != 0 { put_word(last_unicast + 8, word, to + next); } else { first_unicast = to + next; }
                 last_unicast = u;
-                next += UNICAST + 32;
+                next += unicast + 32;
             }
             if with_prefixes {
                 let q = base + next;
-                poke32(q, PREFIX);
-                let sa = q + PREFIX;
+                poke32(q, prefix);
+                let sa = q + prefix;
                 let size = convert(h, sa);
                 // The network: the address with the bits past the prefix cleared.
                 let bits = prefix_length(peek(e + 32));
@@ -341,19 +357,19 @@ fn adapters<S: Sys>(s: &S, i: &Interfaces, family: u64, flags: u64, to: u64, siz
                     b += 1;
                 }
                 if size == 28 { poke32(sa + 24, 0); }
-                poke(q + 16, to + next + PREFIX);
-                poke32(q + 24, size);
-                poke32(q + 32, bits);
-                if last_prefix != 0 { poke(last_prefix + 8, to + next); } else { first_prefix = to + next; }
+                put_word(q + f(16, 12), word, to + next + prefix);
+                poke32(q + f(24, 16), size);
+                poke32(q + f(32, 20), bits);
+                if last_prefix != 0 { put_word(last_prefix + 8, word, to + next); } else { first_prefix = to + next; }
                 last_prefix = q;
-                next += PREFIX + 32;
+                next += prefix + 32;
             }
             j += 1;
         }
-        poke(p + 24, first_unicast);
-        poke(p + 176, first_prefix);
-        // IP_ADAPTER_IPV4_ENABLED and IP_ADAPTER_IPV6_ENABLED.
-        poke32(p + 92, (if has4 { 0x80 } else { 0 }) | if has6 { 0x100 } else { 0 });
+        put_word(p + f(24, 16), word, first_unicast);
+        put_word(p + f(176, 140), word, first_prefix);
+        // IP_whole_IPV4_ENABLED and IP_whole_IPV6_ENABLED.
+        poke32(p + f(92, 56), (if has4 { 0x80 } else { 0 }) | if has6 { 0x100 } else { 0 });
     }
     s.w32(size_at, need)?;
     Ok(0)
@@ -368,7 +384,10 @@ pub fn GetAdaptersInfo<S: Sys>(s: &S, to: u64, size_at: u64) -> Answer {
     r
 }
 fn adapters_info<S: Sys>(s: &S, i: &Interfaces, to: u64, size_at: u64) -> Answer {
-    const INFO: u64 = 704;
+    // With addresses of 4 bytes the times of the leases have 4 as well, as the page on IP_ADAPTER_INFO says.
+    let word = s.word(to);
+    let f = |wide: u64, narrow: u64| if word == 4 { narrow } else { wide };
+    let (whole, string) = if word == 4 { (640u64, 40u64) } else { (704, 48) };
     let each = scratch(s, 8 * 64);
     let mut listed = 0u64;
     let mut extra = 0u64;
@@ -380,12 +399,12 @@ fn adapters_info<S: Sys>(s: &S, i: &Interfaces, to: u64, size_at: u64) -> Answer
         k += 1;
     }
     if listed == 0 { return Ok(ERROR_NO_DATA); }
-    let need = INFO * listed + 48 * extra;
+    let need = whole * listed + string * extra;
     let room = s.r32(size_at)?;
     if to == 0 || room < need { s.w32(size_at, need)?; return Ok(ERROR_BUFFER_OVERFLOW); }
     let base = s.span(to, need, WRITE)?;
     fill(base, 0, need);
-    let mut more = INFO * listed;
+    let mut more = whole * listed;
     let mut a = 0u64;
     k = 0;
     while k < i.count {
@@ -393,36 +412,36 @@ fn adapters_info<S: Sys>(s: &S, i: &Interfaces, to: u64, size_at: u64) -> Answer
         let n = addresses_of(i, r, AF_INET, each);
         k += 1;
         if n == 0 || peek(r + I_TYPE) == IF_TYPE_LOOPBACK { continue; }
-        let p = base + INFO * a;
-        if a + 1 < listed { poke(p, to + INFO * (a + 1)); }
-        poke32(p + 8, peek(r + I_INDEX));
-        guid_text(peek(r + I_INDEX), p + 12);
+        let p = base + whole * a;
+        if a + 1 < listed { put_word(p, word, to + whole * (a + 1)); }
+        poke32(p + word, peek(r + I_INDEX));
+        guid_text(peek(r + I_INDEX), p + f(12, 8));
         let name_length = c_length(peek(r + I_NAME));
-        copy(p + 272, peek(r + I_NAME), least(name_length, 131));
-        poke32(p + 404, peek(r + I_MAC_LENGTH));
-        copy(p + 408, r + I_MAC, peek(r + I_MAC_LENGTH));
-        poke32(p + 416, peek(r + I_INDEX));
+        copy(p + f(272, 268), peek(r + I_NAME), least(name_length, 131));
+        poke32(p + f(404, 400), peek(r + I_MAC_LENGTH));
+        copy(p + f(408, 404), r + I_MAC, peek(r + I_MAC_LENGTH));
+        poke32(p + f(416, 412), peek(r + I_INDEX));
         // MIB_IF_TYPE_ETHERNET 6, or MIB_IF_TYPE_OTHER 1.
-        poke32(p + 420, if peek(r + I_TYPE) == IF_TYPE_ETHERNET { 6 } else { 1 });
-        poke32(p + 424, 1);
+        poke32(p + f(420, 416), if peek(r + I_TYPE) == IF_TYPE_ETHERNET { 6 } else { 1 });
+        poke32(p + f(424, 420), 1);
         let mut j = 0u64;
         let mut last = 0u64;
         while j < n {
             let e = peek(each + 8 * j);
-            let item = if j == 0 { p + 440 } else { let x = base + more; more += 48; x };
-            if j == 0 { poke(p + 432, to + 440 + INFO * a); }
-            if last != 0 { poke(last, to + (item - base)); }
-            dotted(s, peek(e + 24) + 4, item + 8);
-            if peek(e + 32) != 0 { dotted(s, peek(e + 32) + 4, item + 24); }
-            poke32(item + 40, peek(r + I_INDEX));
+            let item = if j == 0 { p + f(440, 428) } else { let x = base + more; more += string; x };
+            if j == 0 { put_word(p + f(432, 424), word, to + f(440, 428) + whole * a); }
+            if last != 0 { put_word(last, word, to + (item - base)); }
+            dotted(s, peek(e + 24) + 4, item + word);
+            if peek(e + 32) != 0 { dotted(s, peek(e + 32) + 4, item + word + 16); }
+            poke32(item + word + 32, peek(r + I_INDEX));
             last = item;
             j += 1;
         }
         // No gateway, DHCP server or WINS server: their strings say none.
-        dotted_zero(p + 488 + 8);
-        dotted_zero(p + 488 + 24);
-        dotted_zero(p + 536 + 8);
-        dotted_zero(p + 536 + 24);
+        dotted_zero(p + f(488, 468) + word);
+        dotted_zero(p + f(488, 468) + word + 16);
+        dotted_zero(p + f(536, 508) + word);
+        dotted_zero(p + f(536, 508) + word + 16);
         a += 1;
     }
     s.w32(size_at, need)?;
@@ -504,7 +523,7 @@ pub fn GetIfTable2Ex<S: Sys>(s: &S, level: u64, out: u64) -> Answer {
     let mut k = 0u64;
     while k < i.count { row2(s, i.at + I_SIZE * k, p + 8 + ROW2 * k); k += 1; }
     release(s, &i);
-    s.w64(out, t)?;
+    s.wp(out, t)?;
     Ok(0)
 }
 /// GetIfEntry2: the row of the interface that its LUID, or with none its index, names.
@@ -625,18 +644,18 @@ pub fn GetUnicastIpAddressTable<S: Sys>(s: &S, family: u64, out: u64) -> Answer 
     if t == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
     s.w32(t, n)?;
     s.give(t + 8, rows, 80 * n)?;
-    s.w64(out, t)?;
+    s.wp(out, t)?;
     Ok(0)
 }
 
 /// GetNetworkParams: FIXED_INFO with the host's name. Partial: no servers of names.
 pub fn GetNetworkParams<S: Sys>(s: &S, to: u64, size_at: u64) -> Answer {
-    const FIXED: u64 = 600;
+    let fixed = if s.small(to) { 584 } else { 600 };
     if size_at == 0 { return Ok(ERROR_INVALID_PARAMETER); }
     let room = s.r32(size_at)?;
-    if to == 0 || room < FIXED { s.w32(size_at, FIXED)?; return Ok(ERROR_BUFFER_OVERFLOW); }
-    let p = s.span(to, FIXED, WRITE)?;
-    fill(p, 0, FIXED);
+    if to == 0 || room < fixed { s.w32(size_at, fixed)?; return Ok(ERROR_BUFFER_OVERFLOW); }
+    let p = s.span(to, fixed, WRITE)?;
+    fill(p, 0, fixed);
     let name = scratch(s, 256);
     fill(name, 0, 256);
     let _ = s.net(crate::winsock::NET_HOST_NAME, name, 255, 0, 0, 0, 0);
@@ -646,7 +665,7 @@ pub fn GetNetworkParams<S: Sys>(s: &S, to: u64, size_at: u64) -> Answer {
     while k < n { if peek8(name + k) == 46 { n = k; break; } k += 1; }
     copy(p, name, least(n, 131));
     // HYBRID_NODETYPE.
-    poke32(p + 320, 8);
+    poke32(p + if fixed == 584 { 308 } else { 320 }, 8);
     Ok(0)
 }
 
@@ -868,7 +887,7 @@ fn notify<S: Sys>(s: &S, family: u64, callback: u64, context: u64, initial: u64,
     s.w64(h + 8, context)?;
     s.w64(h + 16, kind)?;
     s.w64(h + 24, 0x4E4F5446)?;
-    s.w64(out, h)?;
+    s.wp(out, h)?;
     if initial & 0xFF != 0 {
         let library = crate::module::loaded(s, ascii(s, b"iphlpapi.dll"));
         let routine = match library { Some(m) => crate::module::own(s, m, b"MastNotifyStart"), None => 0 };

@@ -119,7 +119,8 @@ pub fn start(count: u64, arguments: u64, environment: u64) -> u64 {
         let text_at = peek(e);
         // A process that another started has that one's environment instead.
         if starts(text_at, b"MAST_SET_") && s.p(BIRTH) == 0 { extra.u64(text_at + 9); }
-        if starts(text_at, b"MAST_TRACE=") && peek8(text_at + 11) != 0 { s.set_p(TRACE, 1); }
+        if starts(text_at, b"MAST_TRACE=") && peek8(text_at + 11) != 0 { s.set_p(TRACE, 1); s.set_p(TELL_FAULTS, 1); }
+        if starts(text_at, b"MAST_FAULTS=") && peek8(text_at + 12) != 0 { s.set_p(TELL_FAULTS, 1); }
         // Only the process that Mast.framework started has the descriptor: one that it starts doesn't.
         if starts(text_at, b"MAST_EVENTS=") && s.p(BIRTH) == 0 {
             let (w, _) = text::widen(&s, text::UTF8, text_at + 12, length(text_at + 12));
@@ -152,8 +153,8 @@ fn dot() -> u64 { let p = keep(2); poke8(p, 46); p }
 struct Given { arguments: u64, environment: u64, translating: bool }
 
 fn run(s: &Mac, path: Wide, program: u64, work: bool, arguments: u64, count: u64, extra: u64, given: &Given) -> Result<(), u64> {
-    process::set_up(s)?;
-    // The program's headers say how large its stack is, so its image comes before its thread.
+    // The program's headers say whether it is a 32-bit one, before anything of the guest's is there, and how large its
+    // stack is.
     process::set_folder(s, if work { ascii(s, b"E:\\") } else { path.first(path.after_last(92)) });
     let spot = crate::path::resolve(s, path)?;
     let found = match crate::file::find(s, spot.drive, spot.path) { Ok(f) => f, Err(_) => give_up(s, b"there is no program at ", program, b"", OBJECT_NAME_NOT_FOUND) };
@@ -162,11 +163,14 @@ fn run(s: &Mac, path: Wide, program: u64, work: bool, arguments: u64, count: u64
     s.close(file);
     let Ok((h, _)) = read else { give_up(s, b"this is no Windows program: ", program, b"", INVALID_IMAGE_FORMAT) };
     if h.library { give_up(s, b"this is a DLL, and not a program: ", program, b"", INVALID_IMAGE_FORMAT); }
+    if h.machine == 0x14C && !h.managed { crate::narrow_process::begin(s, if h.large { 0xFFFF0000 } else { 0x7FFE0000 }); }
+    process::set_up(s)?;
     process::set_up_thread(s, h.stack, h.stack_commit, (s.id() & !3) + 4)?;
     s.set_p(STACK_RESERVE, h.stack);
     s.set_p(STACK_COMMIT, h.stack_commit);
     crate::threads::first(s);
     process::describe(s, path, Wide { at: s.p(CURRENT_FOLDER), count: s.p(CURRENT_FOLDER + 8) }, arguments, count, extra);
+    if s.narrow() { crate::narrow_process::describe(s); }
     let m = module::program(s, path)?;
     crate::peers::publish(s, Wide { at: peek(m + module::PATH), count: peek(m + module::PATH + 8) });
     let Some(nt) = module::loaded(s, ascii(s, b"ntdll.dll")) else { return Err(DLL_NOT_FOUND); };
@@ -187,11 +191,15 @@ fn run(s: &Mac, path: Wide, program: u64, work: bool, arguments: u64, count: u64
 
 /// Runs the DLLs' code and then the program. What comes back is a status that kept it from starting.
 fn go(s: &Mac, m: u64) -> Answer {
+    // A thread that a DLL starts from its DllMain waits until all of them have begun.
+    crate::loader_lock::enter(s, false)?;
     let status = module::begin(s, m)?;
+    crate::loader_lock::leave(s)?;
     if status != 0 { return Ok(status); }
     let entry = peek(m + module::ENTRY);
     if entry == 0 { return Ok(INVALID_IMAGE_FORMAT); }
     // The first function of a thread gets the PEB, and what it returns ends the process.
-    let code = s.call(entry, &[s.p(PEB)])?;
+    let first = if s.narrow() { crate::narrow_process::peb(s) } else { s.p(PEB) };
+    let code = s.call(entry, &[first])?;
     process::exit(s, code & 0xFFFFFFFF)
 }

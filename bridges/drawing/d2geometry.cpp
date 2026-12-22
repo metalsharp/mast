@@ -503,10 +503,10 @@ public:
     }
     UINT GetFillMode() override { return shape.even ? 0 : 1; }
     UINT GetSourceGeometryCount() override { return UINT(list.size()); }
-    void GetSourceGeometries(void **out, UINT count) override {
+    void GetSourceGeometries(mbi::out<ID2D1Geometry *, mbi::times(2)> out, UINT count) override {
         for (UINT i = 0; out && i < count; i++) {
-            out[i] = i < list.size() ? Ref<ID2D1Geometry>(list[i]).give() : nullptr;
-            if (out[i]) host->expose_object(out[i], &mbi::interface<ID2D1Geometry>);
+            out.to[i] = i < list.size() ? Ref<ID2D1Geometry>(list[i]).give() : nullptr;
+            if (out.to[i]) host->expose_object(out.to[i], &mbi::interface<ID2D1Geometry>);
         }
     }
 };
@@ -625,13 +625,13 @@ ID2D1RectangleGeometry *new_rectangle(Root *r, const D2D_RECT &v) { return new R
 ID2D1RoundedRectangleGeometry *new_rounded(Root *r, const D2D_ROUNDED_RECT &v) { return new Rounded(r, v); }
 ID2D1EllipseGeometry *new_ellipse(Root *r, const D2D_ELLIPSE &v) { return new Ellipse(r, v); }
 ID2D1PathGeometry1 *new_path(Root *r) { return new PathGeometry(r); }
-HRESULT new_group(Root *r, UINT mode, void *const *list, UINT count, ID2D1GeometryGroup **out) {
+HRESULT new_group(Root *r, UINT mode, ID2D1Geometry *const *list, UINT count, ID2D1GeometryGroup **out) {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (mode > 1 || (count && !list)) return E_INVALIDARG;
     std::vector<Ref<ID2D1Geometry>> all;
     for (UINT i = 0; i < count; i++) {
-        auto *g = static_cast<ID2D1Geometry *>(list[i]);
+        auto *g = list[i];
         if (!g || !Held<GeometryCore>(g)) return E_INVALIDARG;
         all.push_back(Ref<ID2D1Geometry>::share(g));
     }

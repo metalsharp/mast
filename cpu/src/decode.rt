@@ -8,6 +8,9 @@ use crate::memory::{EXECUTE, allowed, check, peek};
 use crate::ops::{INVALID, NOP};
 use crate::state::{Cpu, FORMS, FS, GS, ILLEGAL, OPCODES, PAGES, PROTECTION, RIP, Stop, signed};
 
+/// How many entries the table of 64-bit code has. That of 32-bit code follows it.
+const WIDE_ENTRIES: u64 = 1 << 18;
+
 /// Where an operand is, as in `tables.py`.
 pub const NOWHERE: u64 = 0;
 pub const REG: u64 = 1;
@@ -43,7 +46,12 @@ pub struct Insn {
     pub lock: bool,
     /// 0, 2 for F3 and 3 for F2.
     pub rep: u64,
+    /// Whether addresses have 32 bits: after 67 in 64-bit code, and always in 32-bit code.
     pub narrow: bool,
+    /// Whether they have 16, after 67 in 32-bit code. `narrow` is set too.
+    pub short: bool,
+    /// Whether it is 32-bit code, where the sum with a segment's base wraps as well.
+    pub low: bool,
     /// What FS or GS adds to an address, or 0.
     pub segment: u64,
     pub opcode: u64,
@@ -62,10 +70,21 @@ pub struct Insn {
     pub at: u64,
 }
 
+impl Insn {
+    /// The bits of an address before a segment's base is added, which are those of a counter in RCX too.
+    pub fn room(&self) -> u64 { if self.short { 0xFFFF } else if self.narrow { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF } }
+    /// The size of a register with such an address.
+    pub fn part(&self) -> u64 { if self.short { 1 } else if self.narrow { 2 } else { 3 } }
+    /// An address after arithmetic on it.
+    pub fn wrap(&self, address: u64) -> u64 { if self.low { address & 0xFFFFFFFF } else { address } }
+    /// Where `offset` is in memory, with the segment's base.
+    pub fn place(&self, offset: u64) -> u64 { self.wrap((offset & self.room()).wrapping_add(self.segment)) }
+}
+
 /// An instruction to be filled in, see `jit::known`.
 pub const BLANK: Insn = Insn {
     op: 0, sub: 0, x: 0, size: 0, a: 0, b: 0, imm: 0, reg: 0, rm: 0, own: 0, direct: false, address: 0, stacked: false, next: 0,
-    rex: false, lock: false, rep: 0, narrow: false, segment: 0, opcode: 0, modrm: 0, mmx: false, base: 0, index: 0, scale: 0,
+    rex: false, lock: false, rep: 0, narrow: false, short: false, low: false, segment: 0, opcode: 0, modrm: 0, mmx: false, base: 0, index: 0, scale: 0,
     displacement: 0, seg: 0, at: 0,
 };
 
@@ -131,10 +150,8 @@ pub fn point(cpu: Cpu, insn: &mut Insn) {
     let mut sum = insn.displacement;
     if insn.base < NO_REGISTER { sum = sum.wrapping_add(cpu.reg(insn.base)); }
     if insn.index != NO_REGISTER { sum = sum.wrapping_add(cpu.reg(insn.index) << (insn.scale as u32)); }
-    if insn.narrow { sum &= 0xFFFFFFFF; }
-    if insn.op != crate::ops::LEA { sum = sum.wrapping_add(segment); }
     insn.segment = segment;
-    insn.address = sum;
+    insn.address = if insn.op == crate::ops::LEA { sum & insn.room() } else { insn.place(sum) };
 }
 
 /// The instruction at `rip`. Its `address` is worked out with the registers as they are.
@@ -147,10 +164,11 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
     let mut lock = false;
     let mut rep = 0u64;
     let mut segment = 0u64;
+    let low = cpu.narrow();
     loop {
         bytes.need(cpu, i.wrapping_add(1))?;
         let byte = bytes.byte(i);
-        if byte & 0xF0 == 0x40 {
+        if byte & 0xF0 == 0x40 && !low {
             rex = byte;
         } else {
             match byte {
@@ -186,7 +204,8 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
     let modrm = if i < bytes.there && i < 16 { bytes.byte(i) } else { 0 };
     let prefix = if rep == 0 { small as u64 } else if small { rep.wrapping_add(2) } else { rep };
     let row = (((map << 8) | opcode) << 6) | (prefix << 3) | ((modrm >> 3) & 7);
-    let index = (row << 2) | (((modrm >> 6 == 3) as u64) << 1) | ((rex >> 3) & 1);
+    let direct = (modrm >> 6 == 3) as u64;
+    let index = if low { WIDE_ENTRIES | (row << 1) | direct } else { (row << 2) | (direct << 1) | ((rex >> 3) & 1) };
     let number = unsafe { load(cpu.get(OPCODES).wrapping_add(index << 1) as usize as *const u16) } as u64;
     let form = unsafe { load(cpu.get(FORMS).wrapping_add(number << 3) as usize as *const u64) };
     let mut op = form & 0xFF;
@@ -200,7 +219,7 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
         op: op, sub: (form >> 8) & 0xFF, x: (form >> 16) & 0xFF, size: (form >> 24) & 0xF,
         a: (form >> 28) & 0xF, b: (form >> 32) & 0xF, imm: 0, reg: 0, rm: 0,
         own: (opcode & 7) | ((rex & 1) << 3), direct: false, address: 0, stacked: false, next: 0, rex: rex != 0, lock: lock,
-        rep: rep, narrow: narrow, segment: if segment == 0 { 0 } else { cpu.get(segment) }, opcode: opcode,
+        rep: rep, narrow: narrow || low, short: narrow && low, low: low, segment: if segment == 0 { 0 } else { cpu.get(segment) }, opcode: opcode,
         modrm: modrm, mmx: (form >> 41) & 1 != 0,
         base: NO_REGISTER, index: NO_REGISTER, scale: 0, displacement: 0, seg: segment, at: rip,
     };
@@ -212,7 +231,21 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
         insn.rm = (modrm & 7) | ((rex & 1) << 3);
         let mode = modrm >> 6;
         insn.direct = mode == 3;
-        if mode != 3 {
+        if mode != 3 && insn.short {
+            // BX or BP and SI or DI, one of those, or in place of BP alone a constant.
+            let way = modrm & 7;
+            if way != 6 || mode != 0 { insn.base = match way { 0 | 1 | 7 => 3, 2 | 3 | 6 => 5, 4 => 6, _ => 7 }; }
+            if way < 4 { insn.index = 6 | (way & 1); }
+            let count = if mode == 1 { 1 } else if mode == 2 || way == 6 { 2 } else { 0 };
+            if count != 0 {
+                bytes.need(cpu, i.wrapping_add(count))?;
+                insn.displacement = signed(bytes.number(i, count >> 1), count >> 1);
+                i = i.wrapping_add(count);
+            }
+            insn.address = insn.displacement;
+            if insn.base != NO_REGISTER { insn.address = insn.address.wrapping_add(cpu.reg(insn.base)); }
+            if insn.index != NO_REGISTER { insn.address = insn.address.wrapping_add(cpu.reg(insn.index)); }
+        } else if mode != 3 {
             let mut base = modrm & 7;
             let mut sum = 0u64;
             if base == 4 {
@@ -227,7 +260,7 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
                 }
                 base = sib & 7;
                 insn.stacked = base == 4 && rex & 1 == 0;
-            } else if base == 5 && mode == 0 {
+            } else if base == 5 && mode == 0 && !low {
                 relative = true;
                 insn.base = RIP_BASE;
             }
@@ -251,11 +284,13 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
         }
     }
     let mut kind = (form >> 36) & 7;
-    if narrow && kind == 4 && (insn.a == ABSOLUTE || insn.b == ABSOLUTE) {
-        // With an address of 32 bits, a constant that is one has four bytes.
-        bytes.need(cpu, i.wrapping_add(4))?;
-        insn.imm = bytes.number(i, 2);
-        i = i.wrapping_add(4);
+    if insn.narrow && (insn.a == ABSOLUTE || insn.b == ABSOLUTE) {
+        // A constant that is an address has as many bytes.
+        let size = insn.part();
+        let end = i.wrapping_add(1u64 << (size as u32));
+        bytes.need(cpu, end)?;
+        insn.imm = bytes.number(i, size);
+        i = end;
         kind = 0;
     }
     if kind == 5 {
@@ -263,6 +298,11 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
         bytes.need(cpu, i.wrapping_add(3))?;
         insn.imm = bytes.number(i, 1) | (bytes.byte(i.wrapping_add(2)) << 16);
         i = i.wrapping_add(3);
+    } else if kind == 6 {
+        // An address of 32 bits and the selector after it.
+        bytes.need(cpu, i.wrapping_add(6))?;
+        insn.imm = bytes.number(i, 2) | (bytes.number(i.wrapping_add(4), 1) << 32);
+        i = i.wrapping_add(6);
     } else if kind != 0 {
         let size = kind.wrapping_sub(1);
         let end = i.wrapping_add(1u64 << (size as u32));
@@ -270,16 +310,11 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
         insn.imm = signed(bytes.number(i, size), size);
         i = end;
     }
-    insn.next = rip.wrapping_add(i);
+    insn.next = insn.wrap(rip.wrapping_add(i));
     if relative {
         insn.address = insn.address.wrapping_add(insn.next);
         insn.displacement = insn.displacement.wrapping_add(insn.next);
     }
-    if narrow {
-        insn.address &= 0xFFFFFFFF;
-    }
-    if insn.op != crate::ops::LEA {
-        insn.address = insn.address.wrapping_add(insn.segment);
-    }
+    insn.address = if insn.op == crate::ops::LEA { insn.address & insn.room() } else { insn.place(insn.address) };
     Ok(insn)
 }

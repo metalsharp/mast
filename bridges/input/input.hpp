@@ -59,5 +59,7 @@ DWORD tick_count();
 std::vector<mbi_module> xinput_modules();
 std::vector<mbi_module> dinput_modules();
 std::vector<mbi_interface> dinput_interfaces();
+std::vector<mbi_structure> dinput_structures();
 std::vector<mbi_module> hid_modules();
 std::vector<mbi_module> setup_modules();
+std::vector<mbi_structure> setup_structures();

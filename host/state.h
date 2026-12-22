@@ -6,6 +6,7 @@
 #include "cpu/state.h"
 
 #define RAX 0
+#define RCX 8
 #define RDX 0x10
 #define RSP 0x20
 #define R10 0x50

@@ -59,7 +59,7 @@ private:
         static const mbi_addr f = program_function("user32.dll", "GetKeyNameTextA");
         char text[64] = {};
         uint64_t a[] = { static_cast<uint64_t>((code & 0x7F) << 16 | (code & 0x80 ? 1 << 24 : 0)), reinterpret_cast<uint64_t>(text), sizeof text };
-        if (f && static_cast<int>(host->call_program(f, "iipi", a)) > 0) return text;
+        if (f && static_cast<int>(host->call_program(f, "ii{out:u8*2}i", a)) > 0) return text;
         snprintf(text, sizeof text, "Key %02X", code);
         return text;
     }

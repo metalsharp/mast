@@ -35,3 +35,4 @@ uint32_t bits(const uint8_t *report, size_t size, uint32_t at, uint32_t count);
 
 } // namespace hid
 std::vector<mbi_export> hidp_exports();
+std::vector<mbi_structure> hidp_structures();

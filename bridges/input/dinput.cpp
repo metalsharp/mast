@@ -20,6 +20,16 @@ template <class T> struct DIDEVICEINSTANCE { DWORD dwSize; GUID guidInstance, gu
 template <class T> struct DIDEVICEOBJECTINSTANCE { DWORD dwSize; GUID guidType; DWORD dwOfs, dwType, dwFlags; T tszName[260]; DWORD dwFFMaxForce, dwFFForceResolution; WORD wCollectionNumber, wDesignatorIndex, wUsagePage, wUsage; DWORD dwDimension; WORD wExponent, wReportId; };
 static_assert(sizeof(DIOBJECTDATAFORMAT) == 24 && sizeof(DIDATAFORMAT) == 32 && sizeof(DIDEVCAPS) == 44 && sizeof(DIDEVICEOBJECTDATA) == 24);
 static_assert(sizeof(DIDEVICEINSTANCE<char>) == 580 && sizeof(DIDEVICEINSTANCE<WCHAR>) == 1100 && sizeof(DIDEVICEOBJECTINSTANCE<char>) == 316 && sizeof(DIDEVICEOBJECTINSTANCE<WCHAR>) == 576);
+MBI_STRUCTURE(DIOBJECTDATAFORMAT, "pguid:ptr ofs:u32 type:u32 flags:u32")
+MBI_STRUCTURE(DIDATAFORMAT, "size:self object_size:u32 flags:u32 data_size:u32 count:u32 objects:ptr>DIOBJECTDATAFORMAT*count")
+// These are the same in both kinds of programs. They have names so that a callback gets a copy of the right size.
+#define SAME_IN_BOTH(type, name, rest) \
+    template <> inline constexpr const char *mbi::structure_name<type> = name; \
+    template <> constinit const mbi_structure mbi::structure<type> = { name, "size:u32 rest:bytes*" #rest, sizeof(type), 0 };
+SAME_IN_BOTH(DIDEVICEINSTANCE<char>, "DIDEVICEINSTANCEA", 576)
+SAME_IN_BOTH(DIDEVICEINSTANCE<WCHAR>, "DIDEVICEINSTANCEW", 1096)
+SAME_IN_BOTH(DIDEVICEOBJECTINSTANCE<char>, "DIDEVICEOBJECTINSTANCEA", 312)
+SAME_IN_BOTH(DIDEVICEOBJECTINSTANCE<WCHAR>, "DIDEVICEOBJECTINSTANCEW", 572)
 template <class T> using EnumDevicesCallback = BOOL (*)(const DIDEVICEINSTANCE<T> *, void *);
 template <class T> using EnumObjectsCallback = BOOL (*)(const DIDEVICEOBJECTINSTANCE<T> *, void *);
 
@@ -33,8 +43,8 @@ FORWARD_BOTH(IDirectInput) FORWARD_BOTH(IDirectInput2) FORWARD_BOTH(IDirectInput
 struct IDirectInputDevice##S : IUnknown { \
     virtual HRESULT GetCapabilities(DIDEVCAPS *caps) = 0; \
     virtual HRESULT EnumObjects(EnumObjectsCallback<T> callback, void *context, DWORD flags) = 0; \
-    virtual HRESULT GetProperty(uint64_t property, DIPROPHEADER *header) = 0; \
-    virtual HRESULT SetProperty(uint64_t property, const DIPROPHEADER *header) = 0; \
+    virtual HRESULT GetProperty(uintptr_t property, DIPROPHEADER *header) = 0; \
+    virtual HRESULT SetProperty(uintptr_t property, const DIPROPHEADER *header) = 0; \
     virtual HRESULT Acquire() = 0; \
     virtual HRESULT Unacquire() = 0; \
     virtual HRESULT GetDeviceState(DWORD size, void *data) = 0; \
@@ -42,14 +52,14 @@ struct IDirectInputDevice##S : IUnknown { \
     virtual HRESULT SetDataFormat(const DIDATAFORMAT *format) = 0; \
     virtual HRESULT SetEventNotification(HANDLE event) = 0; \
     virtual HRESULT SetCooperativeLevel(HWND window, DWORD flags) = 0; \
-    virtual HRESULT GetObjectInfo(DIDEVICEOBJECTINSTANCE<T> *out, DWORD object, DWORD how) = 0; \
-    virtual HRESULT GetDeviceInfo(DIDEVICEINSTANCE<T> *out) = 0; \
+    virtual HRESULT GetObjectInfo(mbi::io<DIDEVICEOBJECTINSTANCE<T>> out, DWORD object, DWORD how) = 0; \
+    virtual HRESULT GetDeviceInfo(mbi::io<DIDEVICEINSTANCE<T>> out) = 0; \
     virtual HRESULT RunControlPanel(HWND owner, DWORD flags) = 0; \
-    virtual HRESULT Initialize(uint64_t module, DWORD version, const GUID &device) = 0; \
+    virtual HRESULT Initialize(HANDLE module, DWORD version, const GUID &device) = 0; \
 }; \
 MBI_INTERFACE(IDirectInputDevice##S, IUnknown, device1, GetCapabilities, EnumObjects, GetProperty, SetProperty, Acquire, Unacquire, GetDeviceState, GetDeviceData, SetDataFormat, SetEventNotification, SetCooperativeLevel, GetObjectInfo, GetDeviceInfo, RunControlPanel, Initialize) \
 struct IDirectInputDevice2##S : IDirectInputDevice##S { \
-    virtual HRESULT CreateEffect(const GUID &kind, const void *effect, void **out, IUnknown *outer) = 0; \
+    virtual HRESULT CreateEffect(const GUID &kind, const void *effect, mbi::out<void *> out, IUnknown *outer) = 0; \
     virtual HRESULT EnumEffects(void *callback, void *context, DWORD kind) = 0; \
     virtual HRESULT GetEffectInfo(void *out, const GUID &kind) = 0; \
     virtual HRESULT GetForceFeedbackState(DWORD *out) = 0; \
@@ -76,7 +86,7 @@ struct IDirectInput##S : IUnknown { \
     virtual HRESULT EnumDevices(DWORD kind, EnumDevicesCallback<T> callback, void *context, DWORD flags) = 0; \
     virtual HRESULT GetDeviceStatus(const GUID &device) = 0; \
     virtual HRESULT RunControlPanel(HWND owner, DWORD flags) = 0; \
-    virtual HRESULT Initialize(uint64_t module, DWORD version) = 0; \
+    virtual HRESULT Initialize(HANDLE module, DWORD version) = 0; \
 }; \
 MBI_INTERFACE(IDirectInput##S, IUnknown, input1, CreateDevice, EnumDevices, GetDeviceStatus, RunControlPanel, Initialize) \
 struct IDirectInput2##S : IDirectInput##S { virtual HRESULT FindDevice(const GUID &kind, const T *name, GUID *instance) = 0; }; \
@@ -263,9 +273,9 @@ class Device final : public Object<IDirectInputDevice8A, IDirectInputDevice8W> {
         if (source->kind != Source::mouse || on == taken || (on && !(level & EXCLUSIVE))) return;
         taken = on;
         int32_t r[4] = {};
-        if (on) program("GetWindowRect", "ilp", { window, reinterpret_cast<uint64_t>(r) });
+        if (on) program("GetWindowRect", "ik{out:i32*=4}", { window, reinterpret_cast<uint64_t>(r) });
         program("ShowCursor", "ii", { on ? 0ull : 1ull });
-        program("ClipCursor", "ip", { on && r[2] > r[0] ? reinterpret_cast<uint64_t>(r) : 0 });
+        program("ClipCursor", "i{in:i32*=4}", { on && r[2] > r[0] ? reinterpret_cast<uint64_t>(r) : 0 });
     }
 
 public:
@@ -322,13 +332,14 @@ public:
     HRESULT EnumObjects(EnumObjectsCallback<WCHAR> c, void *x, DWORD f) override { return objects<WCHAR>(c, x, f); }
 
     // The properties, by number, as MAKEDIPROP makes them.
-    HRESULT GetProperty(uint64_t property, DIPROPHEADER *h) override {
+    HRESULT GetProperty(uintptr_t property, DIPROPHEADER *h) override {
         if (!h || h->dwHeaderSize != sizeof *h || h->dwSize < 20) return E_INVALIDARG;
         std::lock_guard g(lock);
         bool all;
         uint32_t c = which(h, all);
         auto *d = reinterpret_cast<LONG *>(h + 1);
         bool one = !all && c != ~0u;
+        const size_t word = host->narrow ? 4 : 8;        // of uAppData, a UINT_PTR
         auto wide = [&](const std::string &s) { if (h->dwSize < 16 + 520) return E_INVALIDARG; text(reinterpret_cast<WCHAR *>(d), 260, s); return S_OK; };
         switch (property) {
         case 1: if (!all) return E_INVALIDARG; *d = static_cast<LONG>(room); return S_OK;
@@ -359,19 +370,20 @@ public:
         case 13: case 14: return wide(source->name);
         case 15: if (source->number < 0) return E_NOTIMPL; *d = source->number; return S_OK;
         case 20: return one ? wide(source->controls[c].name) : DIERR_OBJECTNOTFOUND;
-        case 22: { if (!one) return DIERR_OBJECTNOTFOUND; if (h->dwSize < 24) return E_INVALIDARG; memcpy(d, &ranges[c].data, 8); return S_OK; }
+        case 22: { if (!one) return DIERR_OBJECTNOTFOUND; if (h->dwSize < 16 + word) return E_INVALIDARG; memcpy(d, &ranges[c].data, word); return S_OK; }
         case 23: if (!one || source->kind != Source::keyboard) return E_NOTIMPL; *d = source->controls[c].instance & 0x80 ? 0xE000 | (source->controls[c].instance & 0x7F) : source->controls[c].instance; return S_OK;
         case 24: if (!source->vendor) return E_NOTIMPL; *d = static_cast<LONG>(static_cast<DWORD>(source->model) << 16 | source->vendor); return S_OK;
         }
         return E_NOTIMPL;
     }
-    HRESULT SetProperty(uint64_t property, const DIPROPHEADER *h) override {
+    HRESULT SetProperty(uintptr_t property, const DIPROPHEADER *h) override {
         if (!h || h->dwHeaderSize != sizeof *h || h->dwSize < 20) return E_INVALIDARG;
         std::lock_guard g(lock);
         bool all;
         uint32_t c = which(h, all);
         auto *d = reinterpret_cast<const LONG *>(h + 1);
         if (!all && c == ~0u) return DIERR_OBJECTNOTFOUND;
+        const size_t word = host->narrow ? 4 : 8;
         auto each = [&](auto what) { for (uint32_t i = 0; i < ranges.size(); i++) if ((all || i == c) && source->controls[i].kind == Control::axis && !source->controls[i].relative) what(ranges[i]); return S_OK; };
         switch (property) {
         case 1:
@@ -390,7 +402,7 @@ public:
         case 9: return E_NOTIMPL;
         case 10: case 11: case 21: return S_OK;     // calibration: these controls come calibrated
         case 13: case 14: return S_OK;
-        case 22: { if (h->dwSize < 24) return E_INVALIDARG; uint64_t v; memcpy(&v, d, 8); for (uint32_t i = 0; i < ranges.size(); i++) if (all || i == c) ranges[i].data = v; return S_OK; }
+        case 22: { if (h->dwSize < 16 + word) return E_INVALIDARG; uint64_t v = 0; memcpy(&v, d, word); for (uint32_t i = 0; i < ranges.size(); i++) if (all || i == c) ranges[i].data = v; return S_OK; }
         }
         return E_NOTIMPL;
     }
@@ -449,8 +461,8 @@ public:
         return r;
     }
     HRESULT GetDeviceData(DWORD n, DIDEVICEOBJECTDATA *out, DWORD *many, DWORD flags) override {
-        // The structure of version 3 has no uAppData.
-        if (!many || (n != sizeof(DIDEVICEOBJECTDATA) && n != 16)) return E_INVALIDARG;
+        // The structure of version 3 has no uAppData, and in a 32-bit program that has 4 bytes, the low ones here.
+        if (!many || (n != (host->narrow ? 20 : sizeof(DIDEVICEOBJECTDATA)) && n != 16)) return E_INVALIDARG;
         std::lock_guard g(lock);
         if (!room) return DIERR_NOTBUFFERED;
         if (HRESULT r = readable()) return r;
@@ -462,7 +474,7 @@ public:
         return r;
     }
     HRESULT SetDataFormat(const DIDATAFORMAT *f) override {
-        if (!f || f->dwSize != sizeof *f || f->dwObjSize != sizeof(DIOBJECTDATAFORMAT) || f->dwDataSize & 3 || !f->dwDataSize || (f->dwNumObjs && !f->rgodf)) return E_INVALIDARG;
+        if (!f || f->dwSize != sizeof *f || f->dwObjSize != (host->narrow ? 16 : sizeof(DIOBJECTDATAFORMAT)) || f->dwDataSize & 3 || !f->dwDataSize || (f->dwNumObjs && !f->rgodf)) return E_INVALIDARG;
         std::lock_guard g(lock);
         if (acquired) return DIERR_ACQUIRED;
         auto &c = source->controls;
@@ -501,7 +513,7 @@ public:
         if (f & EXCLUSIVE && f & BACKGROUND && (source->kind == Source::mouse || source->kind == Source::keyboard)) return E_NOTIMPL;
         if (!w && !(f & BACKGROUND && f & NONEXCLUSIVE)) return hr(0x80070006);         // E_HANDLE
         // Only the top-level window is made active.
-        HWND top = w ? program("GetAncestor", "lli", { w, 2 }) : 0;
+        HWND top = w ? program("GetAncestor", "kkI", { w, 2 }) : 0;
         if (w && !top) return hr(0x80070006);
         { std::lock_guard g(lock); if (acquired) return DIERR_ACQUIRED; level = f; }
         if (top != window) {
@@ -516,14 +528,14 @@ public:
         if (i == ~0u) return DIERR_OBJECTNOTFOUND;
         return object_info(i, out) ? S_OK : E_INVALIDARG;
     }
-    HRESULT GetObjectInfo(DIDEVICEOBJECTINSTANCE<char> *out, DWORD what, DWORD how) override { return object_of(out, what, how); }
-    HRESULT GetObjectInfo(DIDEVICEOBJECTINSTANCE<WCHAR> *out, DWORD what, DWORD how) override { return object_of(out, what, how); }
-    HRESULT GetDeviceInfo(DIDEVICEINSTANCE<char> *out) override { return instance_info(*source, old, out) ? S_OK : E_INVALIDARG; }
-    HRESULT GetDeviceInfo(DIDEVICEINSTANCE<WCHAR> *out) override { return instance_info(*source, old, out) ? S_OK : E_INVALIDARG; }
+    HRESULT GetObjectInfo(mbi::io<DIDEVICEOBJECTINSTANCE<char>> out, DWORD what, DWORD how) override { return object_of(out.to, what, how); }
+    HRESULT GetObjectInfo(mbi::io<DIDEVICEOBJECTINSTANCE<WCHAR>> out, DWORD what, DWORD how) override { return object_of(out.to, what, how); }
+    HRESULT GetDeviceInfo(mbi::io<DIDEVICEINSTANCE<char>> out) override { return instance_info(*source, old, out.to) ? S_OK : E_INVALIDARG; }
+    HRESULT GetDeviceInfo(mbi::io<DIDEVICEINSTANCE<WCHAR>> out) override { return instance_info(*source, old, out.to) ? S_OK : E_INVALIDARG; }
     HRESULT RunControlPanel(HWND, DWORD) override { return S_OK; }
-    HRESULT Initialize(uint64_t, DWORD, const GUID &) override { return S_OK; }
+    HRESULT Initialize(HANDLE, DWORD, const GUID &) override { return S_OK; }
 
-    HRESULT CreateEffect(const GUID &, const void *, void **out, IUnknown *) override { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+    HRESULT CreateEffect(const GUID &, const void *, mbi::out<void *> out, IUnknown *) override { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
     HRESULT EnumEffects(void *callback, void *, DWORD) override { return callback ? S_OK : E_INVALIDARG; }
     HRESULT GetEffectInfo(void *, const GUID &) override { return DIERR_DEVICENOTREG; }
     HRESULT GetForceFeedbackState(DWORD *out) override { if (!out) return E_INVALIDARG; *out = 0; return E_NOTIMPL; }
@@ -591,7 +603,7 @@ template <class T> HRESULT list_devices(DWORD kind, EnumDevicesCallback<T> callb
     HRESULT EnumDevices(DWORD k, EnumDevicesCallback<WCHAR> c, void *x, DWORD f) override { return list_devices<WCHAR>(k, c, x, f, OLD); } \
     HRESULT GetDeviceStatus(const GUID &g) override { return find(g) ? S_OK : DI_NOEFFECT; } \
     HRESULT RunControlPanel(HWND, DWORD) override { return S_OK; } \
-    HRESULT Initialize(uint64_t, DWORD) override { return S_OK; } \
+    HRESULT Initialize(HANDLE, DWORD) override { return S_OK; } \
     HRESULT FindDevice(const GUID &, const char *n, GUID *out) override { return named(n ? n : "", out); } \
     HRESULT FindDevice(const GUID &, const WCHAR *n, GUID *out) override { return named(n ? narrow(n) : "", out); } \
     static HRESULT named(const std::string &n, GUID *out) { \
@@ -620,7 +632,7 @@ public:
     }
 };
 
-HRESULT DirectInput8Create(uint64_t module, DWORD version, const GUID &iid, mbi::any out, IUnknown *outer) {
+HRESULT DirectInput8Create(HANDLE module, DWORD version, const GUID &iid, mbi::any out, IUnknown *outer) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!module) return E_INVALIDARG;
@@ -628,7 +640,7 @@ HRESULT DirectInput8Create(uint64_t module, DWORD version, const GUID &iid, mbi:
     if (version != 0x800) return version < 0x800 ? DIERR_OLDVERSION : DIERR_BETAVERSION;
     return answer(new Input8, iid, out);
 }
-template <class I> HRESULT create_old(uint64_t module, DWORD version, I **out, IUnknown *outer) {
+template <class I> HRESULT create_old(HANDLE module, DWORD version, I **out, IUnknown *outer) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!module) return E_INVALIDARG;
@@ -637,9 +649,9 @@ template <class I> HRESULT create_old(uint64_t module, DWORD version, I **out, I
     *out = new Input7;
     return S_OK;
 }
-HRESULT DirectInputCreateA(uint64_t m, DWORD v, IDirectInput7A **out, IUnknown *outer) { return create_old(m, v, out, outer); }
-HRESULT DirectInputCreateW(uint64_t m, DWORD v, IDirectInput7W **out, IUnknown *outer) { return create_old(m, v, out, outer); }
-HRESULT DirectInputCreateEx(uint64_t module, DWORD version, const GUID &iid, mbi::any out, IUnknown *outer) {
+HRESULT DirectInputCreateA(HANDLE m, DWORD v, IDirectInput7A **out, IUnknown *outer) { return create_old(m, v, out, outer); }
+HRESULT DirectInputCreateW(HANDLE m, DWORD v, IDirectInput7W **out, IUnknown *outer) { return create_old(m, v, out, outer); }
+HRESULT DirectInputCreateEx(HANDLE module, DWORD version, const GUID &iid, mbi::any out, IUnknown *outer) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!module) return E_INVALIDARG;
@@ -664,6 +676,10 @@ const mbi_export v7[] = { at(1, MBI_EXPORT(DirectInputCreateA, DirectInputCreate
 
 std::vector<mbi_module> dinput_modules() { return { { "dinput8.dll", v8, std::size(v8), "10.0.19041.1" }, { "dinput.dll", v7, std::size(v7), "10.0.19041.1" } }; }
 #define BOTH(name) mbi::interface<name##A>, mbi::interface<name##W>
+std::vector<mbi_structure> dinput_structures() {
+    return { mbi::structure<DIOBJECTDATAFORMAT>, mbi::structure<DIDATAFORMAT>, mbi::structure<DIDEVICEINSTANCE<char>>, mbi::structure<DIDEVICEINSTANCE<WCHAR>>, mbi::structure<DIDEVICEOBJECTINSTANCE<char>>,
+        mbi::structure<DIDEVICEOBJECTINSTANCE<WCHAR>> };
+}
 std::vector<mbi_interface> dinput_interfaces() {
     return { BOTH(IDirectInputDevice), BOTH(IDirectInputDevice2), BOTH(IDirectInputDevice7), BOTH(IDirectInputDevice8), BOTH(IDirectInput), BOTH(IDirectInput2), BOTH(IDirectInput7), BOTH(IDirectInput8) };
 }

@@ -9,13 +9,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace {
-
 #pragma pack(push, 1)
-struct MMIOINFO { DWORD dwFlags, fccIOProc; uint64_t pIOProc; UINT wErrorRet; uint64_t htask; LONG cchBuffer; BYTE *pchBuffer, *pchNext, *pchEndRead, *pchEndWrite; LONG lBufOffset, lDiskOffset; DWORD adwInfo[3], dwReserved1, dwReserved2; HANDLE_MM hmmio; };
+struct MMIOINFO { DWORD dwFlags, fccIOProc; uintptr_t pIOProc; UINT wErrorRet; HANDLE htask; LONG cchBuffer; BYTE *pchBuffer, *pchNext, *pchEndRead, *pchEndWrite; LONG lBufOffset, lDiskOffset; DWORD adwInfo[3], dwReserved1, dwReserved2; HANDLE_MM hmmio; };
 struct MMCKINFO { DWORD ckid, cksize, fccType, dwDataOffset, dwFlags; };
 #pragma pack(pop)
+MBI_STRUCTURE(MMIOINFO, "pack=1 dwFlags:u32 fccIOProc:u32 pIOProc:size wErrorRet:u32 htask:handle cchBuffer:i32 pchBuffer:ptr pchNext:ptr pchEndRead:ptr pchEndWrite:ptr lBufOffset:i32 lDiskOffset:i32 adwInfo:u32*3 dwReserved1:u32 dwReserved2:u32 hmmio:handle")
 static_assert(sizeof(MMIOINFO) == 100 && sizeof(MMCKINFO) == 20);
+std::vector<mbi_structure> mmio_structures() { return { mbi::structure<MMIOINFO> }; }
+
+namespace {
 
 constexpr DWORD FOURCC_DOS = 0x20534F44, FOURCC_MEM = 0x204D454D, FOURCC_RIFF = 0x46464952, FOURCC_LIST = 0x5453494C;
 constexpr DWORD MMIO_WRITE = 1, MMIO_READWRITE = 2, MMIO_CREATE = 0x1000, MMIO_PARSE = 0x100, MMIO_DELETE = 0x200, MMIO_EXIST = 0x4000, MMIO_ALLOCBUF = 0x10000, MMIO_DIRTY = 0x10000000;
@@ -25,15 +27,34 @@ constexpr UINT IOM_READ = 0, IOM_WRITE = 1, IOM_SEEK = 2, IOM_OPEN = 3, IOM_CLOS
 struct Mmio {
     MMIOINFO i = {};
     int file = -1;
-    std::vector<BYTE> own;              // the buffer that this made
+    Reachable own;              // the buffer that this made
     ~Mmio() { if (file >= 0) ::close(file); }
     bool memory() const { return i.fccIOProc == FOURCC_MEM; }
     LONG program(UINT message, uint64_t a, uint64_t b) {
         uint64_t v[] = { reinterpret_cast<uint64_t>(&i), message, a, b };
-        return static_cast<LONG>(host->call_program(i.pIOProc, "lpIll", v));
+        return static_cast<LONG>(host->call_program(i.pIOProc, "z{io:MMIOINFO}Izz", v));
     }
-    LONG read_raw(BYTE *to, LONG n) { if (i.pIOProc) { LONG r = program(IOM_READ, reinterpret_cast<uint64_t>(to), static_cast<uint64_t>(n)); return r; } auto r = ::pread(file, to, static_cast<size_t>(n), i.lDiskOffset); if (r > 0) i.lDiskOffset += static_cast<LONG>(r); return static_cast<LONG>(r); }
-    LONG write_raw(const BYTE *from, LONG n) { if (i.pIOProc) return program(IOM_WRITE, reinterpret_cast<uint64_t>(from), static_cast<uint64_t>(n)); auto r = ::pwrite(file, from, static_cast<size_t>(n), i.lDiskOffset); if (r > 0) i.lDiskOffset += static_cast<LONG>(r); return static_cast<LONG>(r); }
+    // The program's procedure gets the address of memory as a number, so it has to be memory that it reaches.
+    static bool far(const void *p) { return host->narrow && reinterpret_cast<uintptr_t>(p) >> 32; }
+    LONG read_raw(BYTE *to, LONG n) {
+        if (i.pIOProc) {
+            if (!far(to)) return program(IOM_READ, reinterpret_cast<uint64_t>(to), static_cast<uint64_t>(n));
+            Reachable near(static_cast<size_t>(n));
+            if (!near.data()) return -1;
+            LONG r = program(IOM_READ, reinterpret_cast<uint64_t>(near.data()), static_cast<uint64_t>(n));
+            if (r > 0) memcpy(to, near.data(), static_cast<size_t>(std::min(r, n)));
+            return r;
+        }
+        auto r = ::pread(file, to, static_cast<size_t>(n), i.lDiskOffset); if (r > 0) i.lDiskOffset += static_cast<LONG>(r); return static_cast<LONG>(r); }
+    LONG write_raw(const BYTE *from, LONG n) {
+        if (i.pIOProc) {
+            if (!far(from)) return program(IOM_WRITE, reinterpret_cast<uint64_t>(from), static_cast<uint64_t>(n));
+            Reachable near(static_cast<size_t>(n));
+            if (!near.data()) return -1;
+            memcpy(near.data(), from, static_cast<size_t>(n));
+            return program(IOM_WRITE, reinterpret_cast<uint64_t>(near.data()), static_cast<uint64_t>(n));
+        }
+        auto r = ::pwrite(file, from, static_cast<size_t>(n), i.lDiskOffset); if (r > 0) i.lDiskOffset += static_cast<LONG>(r); return static_cast<LONG>(r); }
     LONG seek_raw(LONG to, int from) {
         if (i.pIOProc) return program(IOM_SEEK, static_cast<uint64_t>(static_cast<int64_t>(to)), static_cast<uint64_t>(from));
         struct stat s = {};
@@ -90,7 +111,7 @@ struct Mmio {
     bool grow() {
         if (own.empty() || i.adwInfo[0] == 0) return false;
         auto next = i.pchNext - i.pchBuffer, end = i.pchEndRead - i.pchBuffer;
-        own.resize(own.size() + i.adwInfo[0]);
+        if (!own.resize(own.size() + i.adwInfo[0])) return false;
         i.pchBuffer = own.data();
         i.pchNext = i.pchBuffer + next;
         i.pchEndRead = i.pchBuffer + end;
@@ -113,7 +134,7 @@ struct Mmio {
 };
 Handles<Mmio> files(0x30000);
 std::mutex procs_lock;
-std::map<DWORD, uint64_t> procs;
+std::map<DWORD, uintptr_t> procs;
 
 template <class Text> HANDLE_MM open(Text *name, MMIOINFO *info, DWORD flags) {
     auto m = std::make_shared<Mmio>();
@@ -150,15 +171,15 @@ template <class Text> HANDLE_MM open(Text *name, MMIOINFO *info, DWORD flags) {
     return m->i.hmmio = files.add(m);
 }
 #define FILE_OF(h) auto m = files.get(h); if (!m) return static_cast<decltype(ret)>(MMSYSERR_INVALHANDLE)
-HANDLE_MM mmioOpenA(char *n, MMIOINFO *i, DWORD f) { return open(n, i, f); }
-HANDLE_MM mmioOpenW(WCHAR *n, MMIOINFO *i, DWORD f) { return open(n, i, f); }
+HANDLE_MM mmioOpenA(char *n, mbi::io<MMIOINFO> i, DWORD f) { return open(n, i.to, f); }
+HANDLE_MM mmioOpenW(WCHAR *n, mbi::io<MMIOINFO> i, DWORD f) { return open(n, i.to, f); }
 MMRESULT mmioClose(HANDLE_MM h, UINT f) { MMRESULT ret; FILE_OF(h); ret = m->flush(); if (m->i.pIOProc) { LONG r = m->program(IOM_CLOSE, f, 0); if (r) ret = static_cast<MMRESULT>(r); } files.remove(h); return ret; }
 LONG mmioRead(HANDLE_MM h, BYTE *to, LONG n) { auto m = files.get(h); return !m || !to || n < 0 ? -1 : m->read(to, n); }
 LONG mmioWrite(HANDLE_MM h, const BYTE *from, LONG n) { auto m = files.get(h); return !m || !from || n < 0 ? -1 : m->write(from, n); }
 LONG mmioSeek(HANDLE_MM h, LONG to, int32_t from) { auto m = files.get(h); return m ? m->seek(to, from) : -1; }
-MMRESULT mmioGetInfo(HANDLE_MM h, MMIOINFO *i, UINT) { MMRESULT ret; FILE_OF(h); if (!i) return MMSYSERR_INVALPARAM; *i = m->i; return ret = NOERROR; }
+MMRESULT mmioGetInfo(HANDLE_MM h, mbi::out<MMIOINFO> i, UINT) { MMRESULT ret; FILE_OF(h); if (!i) return MMSYSERR_INVALPARAM; *i = m->i; return ret = NOERROR; }
 MMRESULT mmioSetInfo(HANDLE_MM h, const MMIOINFO *i, UINT) { MMRESULT ret; FILE_OF(h); if (!i) return MMSYSERR_INVALPARAM; m->i.pchNext = i->pchNext; m->i.pchEndRead = i->pchEndRead; m->i.pchEndWrite = i->pchEndWrite; m->i.dwFlags |= i->dwFlags & MMIO_DIRTY; return ret = NOERROR; }
-MMRESULT mmioAdvance(HANDLE_MM h, MMIOINFO *i, UINT f) {
+MMRESULT mmioAdvance(HANDLE_MM h, mbi::io<MMIOINFO> i, UINT f) {
     MMRESULT ret;
     FILE_OF(h);
     if (!m->i.pchBuffer) return UNBUFFERED;
@@ -229,15 +250,15 @@ MMRESULT mmioCreateChunk(HANDLE_MM h, MMCKINFO *c, UINT f) {
     return ret = m->write(reinterpret_cast<BYTE *>(k), n) == n ? NOERROR : CANNOTWRITE;
 }
 template <class Text> DWORD fourcc(const Text *s, UINT f) { DWORD c = 0x20202020; for (int i = 0; s && i < 4 && s[i]; i++) reinterpret_cast<char *>(&c)[i] = static_cast<char>(f & 0x10 ? toupper(static_cast<int>(s[i]) & 0xFF) : s[i]); return c; }
-uint64_t mmioInstallIOProc(DWORD c, uint64_t p, DWORD f) {
+uintptr_t mmioInstallIOProc(DWORD c, uintptr_t p, DWORD f) {
     std::lock_guard g(procs_lock);
     if (f & 0x10000) { procs[c] = p; return p; }                    // MMIO_INSTALLPROC
     auto i = procs.find(c);
-    uint64_t was = i == procs.end() ? 0 : i->second;
+    uintptr_t was = i == procs.end() ? 0 : i->second;
     if (f & 0x20000 && was) procs.erase(i);                         // MMIO_REMOVEPROC
     return was;
 }
-int64_t mmioSendMessage(HANDLE_MM h, UINT msg, int64_t a, int64_t b) { auto m = files.get(h); return m && m->i.pIOProc ? m->program(msg, static_cast<uint64_t>(a), static_cast<uint64_t>(b)) : 0; }
+intptr_t mmioSendMessage(HANDLE_MM h, UINT msg, intptr_t a, intptr_t b) { auto m = files.get(h); return m && m->i.pIOProc ? m->program(msg, static_cast<uint64_t>(a), static_cast<uint64_t>(b)) : 0; }
 template <class Text> MMRESULT rename_file(const Text *a, const Text *b, const MMIOINFO *, DWORD) { return a && b && !::rename(mac_path(text_of(a)).c_str(), mac_path(text_of(b)).c_str()) ? NOERROR : CANNOTOPEN; }
 
 } // namespace

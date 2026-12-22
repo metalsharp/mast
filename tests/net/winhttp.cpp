@@ -368,12 +368,12 @@ static void options() {
     IS(n, sizeof AGENT);
     CHECK(WinHttpQueryOption(session, WINHTTP_OPTION_USER_AGENT, b, &n));
     SAYS(narrow(b), narrow(AGENT));
-    DWORD_PTR context = 0x1122334455667788;
+    DWORD_PTR context = (DWORD_PTR)0x1122334455667788;
     CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context));
     context = 0;
     n = sizeof context;
     CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_CONTEXT_VALUE, &context, &n));
-    CHECK(context == 0x1122334455667788);
+    CHECK(context == (DWORD_PTR)0x1122334455667788);
     CHECK(go(r));
     struct { DWORD cbSize; alignas(8) unsigned char LocalAddress[128], RemoteAddress[128]; } i = {};      // WINHTTP_CONNECTION_INFO
     i.cbSize = n = sizeof i;

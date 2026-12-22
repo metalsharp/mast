@@ -9,15 +9,30 @@ import X86.Chip.Standing
 registers, RFLAGS, MXCSR, the sixteen vector registers, 64 bytes of memory, and of x87 the control word, the status
 word, a bit for each register in use, and the eight registers. The answer has why it stopped,
 RIP, and the same again, with 192 bytes of memory. It comes twice: the undefined results are all zeros in the
-first and all ones in the second, so what differs is undefined. -/
+first and all ones in the second, so what differs is undefined.
+
+With the argument 32 the instructions are those of a 32-bit program, below 4 GB, with a table of the segments that
+Windows has for one. -/
 
 open X86 X86.Insn X86.Decode
 
-def codeAt : Nat := 0x800001000
-def dataAt : Nat := 0x800003000
-/-- The 64 bytes that a test gives, and the 192 that its answer shows. -/
-def givenAt : Nat := dataAt + 0x800
-def shownAt : Nat := givenAt - 64
+/-- Where the code and the data are. -/
+def codeAt (narrow : Bool) : Nat := if narrow then 0x40001000 else 0x800001000
+def dataAt (narrow : Bool) : Nat := if narrow then 0x40003000 else 0x800003000
+/-- The 192 bytes that an answer shows, of which the test gives the 64 in the middle. -/
+def shownAt (narrow : Bool) : Nat := dataAt narrow + 0x800 - 64
+
+/-- The table of segments of a 32-bit program, eight bytes each: its code at 20, data at 28, 64-bit code at 30, and
+at 50 the data that FS has. -/
+def segmentsAt : Nat := 0xFFFE0000
+def segments (a : Nat) : Nat :=
+  let entry := match (a - segmentsAt) / 8 with
+    | 4 => 0xCFFB000000FFFF
+    | 5 => 0xCFF3000000FFFF
+    | 6 => 0xAFFB000000FFFF
+    | 10 => 0x40CFF3003000FFFF
+    | _ => 0
+  entry / 256 ^ (a % 8) % 256
 
 /-- As the interpreter estimates: the exact quotient to 12 bits. -/
 def estimated (root : Bool) (x : Nat) : Nat :=
@@ -46,9 +61,9 @@ def processor (ones : Bool) : CpuModel where
 
 def profile : Profile := Vendor.intel.profile
 
-def system : SystemRegs :=
+def system (narrow : Bool) : SystemRegs :=
   { ldtr := .empty (.null ring0), tr := ⟨.empty (.null ring0), .b32⟩
-    gdtr := ⟨0#64, 0x37#16⟩, idtr := ⟨0#64, 0xFFF#16⟩, cpl := ring3
+    gdtr := ⟨Bits.ofNat 64 (if narrow then segmentsAt else 0), 0x57#16⟩, idtr := ⟨0#64, 0xFFF#16⟩, cpl := ring3
     cr0 := .ofBits 0x80050033#64, cr2 := 0#64, cr3 := ⟨0#12, .ofNat 40 0, false, false⟩
     cr4 := Cr4.ofBits 0x620#64, cr8 := 0#4, xcr0 := (Xcr0.ofBits 1#64).get rfl
     xss := 0#64, xfd := 0#64, xfdErr := 0#64, efer := .known 0xD01#64, debug := .initial
@@ -59,14 +74,19 @@ def system : SystemRegs :=
 
 structure Memory where
   bytes : Array UInt8
+  narrow : Bool
 
-def inData (a : Nat) : Bool := dataAt ≤ a && a < dataAt + 0x1000
+def Memory.has (m : Memory) (a : Nat) : Bool :=
+  dataAt m.narrow ≤ a && a < dataAt m.narrow + 0x1000 || m.narrow && segmentsAt ≤ a && a < segmentsAt + 0x58
 
 def Memory.get (m : Memory) (a : Nat) : Nat :=
-  if shownAt ≤ a && a < shownAt + 192 then (m.bytes[a - shownAt]!).toNat else 0
+  let shown := shownAt m.narrow
+  if shown ≤ a && a < shown + 192 then (m.bytes[a - shown]!).toNat
+  else if m.narrow && segmentsAt ≤ a && a < segmentsAt + 0x58 then segments a else 0
 
 def Memory.set (m : Memory) (a v : Nat) : Memory :=
-  if shownAt ≤ a && a < shownAt + 192 then ⟨m.bytes.set! (a - shownAt) (UInt8.ofNat v)⟩ else m
+  let shown := shownAt m.narrow
+  if shown ≤ a && a < shown + 192 then { m with bytes := m.bytes.set! (a - shown) (UInt8.ofNat v) } else m
 
 def Memory.read (m : Memory) (loc : Loc) : Nat := loc.foldr (fun a n => n * 256 + m.get a) 0
 def Memory.write (m : Memory) (bytes : Bytes) : Memory := bytes.foldl (fun m b => m.set b.1 b.2.toNat) m
@@ -90,7 +110,7 @@ partial def finish [Inhabited Situation] (s : Situation) : Prog Regs → Ending 
   | .ask (.any _) k => finish s (k 0)
   | .ask (.choice d) k => finish s (k ((profile d).pick false))
   | .ask (.translate la _) k =>
-    finish s (k (if inData la.toNat then .ok la.toNat else .pageFault .notPresent))
+    finish s (k (if s.memory.has la.toNat then .ok la.toNat else .pageFault .notPresent))
   | .ask (.load loc) k => finish s (k (Bits.ofNat _ (s.memory.read loc)))
   | .ask (.store _ bytes) k => finish { s with memory := s.memory.write bytes } (k ())
   | .ask (.rmw _ loc f) k =>
@@ -106,7 +126,7 @@ partial def execute [Inhabited Situation] (cpu : CpuModel) (i : Instr) (length :
   let entered := { s.regs with rip := s.regs.rip + Bits.ofNat 64 length }
   match finish s ((i.dispatch ⟨cpu, s.regs⟩ entered).bind fun x => .ret x.2) with
   | (.done, t) =>
-    if t.regs.rip.toNat == codeAt && i matches .string _ && turns < 5000 then execute cpu i length t (turns + 1)
+    if t.regs.rip.toNat == codeAt s.memory.narrow && i matches .string _ && turns < 5000 then execute cpu i length t (turns + 1)
     else (.done, t)
   | x => x
 
@@ -123,7 +143,7 @@ def parseBytes (s : String) : List Nat :=
     | _ => []
   go s.toList
 
-def situation (fields : Array String) : Situation :=
+def situation (fields : Array String) (narrow : Bool) : Situation :=
   let number := fun i => parseHex fields[i]!
   let gpr := (List.range 16).foldl (fun (t : Table Gpr (Bits 64)) i => t.set (Gpr.ofNumber i) (Bits.ofNat 64 (number (1 + i)))) (Table.const 0)
   let vec := (List.range 16).foldl (fun (t : Table VReg (Bits 512)) i => t.set (Bits.ofNat 5 i) (Bits.ofNat 512 (number (19 + i)))) (Table.const 0)
@@ -136,13 +156,17 @@ def situation (fields : Array String) : Situation :=
       inUse := Table.ofFn fun r => (number 38).testBit r.toNat
       control := X87Control.ofBits (Bits.ofNat 16 (number 36)), status := X87Status.ofBits (Bits.ofNat 16 (number 37)) }
   let user : UserRegs :=
-    { gpr := gpr, rip := Bits.ofNat 64 codeAt, flags := .ofBits (Bits.ofNat 64 (number 17))
+    { gpr := gpr, rip := Bits.ofNat 64 (codeAt narrow), flags := .ofBits (Bits.ofNat 64 (number 17))
       systemFlags := .ofBits (Bits.ofNat 64 (number 17))
-      cs := .flatCode64 (.ofBits 0x33#16) ring3, ss := data, ds := data, es := data
-      fs := { data with base := Bits.ofNat 64 0x40 }, gs := { data with base := Bits.ofNat 64 0x20 }
+      cs := if narrow then .flatCode32 (.ofBits 0x23#16) ring3 else .flatCode64 (.ofBits 0x33#16) ring3
+      ss := data, ds := data, es := data
+      fs := { data with
+        selector := .ofBits (if narrow then 0x53#16 else 0x2B#16)
+        base := Bits.ofNat 64 (if narrow then dataAt true else 0x40) }
+      gs := { data with base := Bits.ofNat 64 0x20 }
       vec := vec, mask := .const 0#64, x87 := x87, mxcsr := .ofBits (Bits.ofNat 32 (number 18))
       tiles := .initial, pkru := 0#32, ssp := 0#64 }
-  ⟨⟨user, system, .initial⟩, ⟨(zeros ++ given ++ zeros).toArray⟩⟩
+  ⟨⟨user, system narrow, .initial⟩, ⟨(zeros ++ given ++ zeros).toArray, narrow⟩⟩
 
 def shown (x : Ending × Situation) : String :=
   let why := match x.1 with
@@ -158,25 +182,25 @@ def shown (x : Ending × Situation) : String :=
     ++ [hexDigits r.x87.control.toBits.toNat 4, hexDigits r.x87.statusWord.toNat 4, hexDigits r.x87.shortTags.toNat 2]
     ++ (List.range 8).map (fun i => hexDigits (r.x87.reg.get (Bits.ofNat 3 i)).toNat 20)
 
-instance : Inhabited Situation := ⟨situation (Array.replicate 47 "0")⟩
+instance : Inhabited Situation := ⟨situation (Array.replicate 47 "0") false⟩
 
-def answer (line : String) : String :=
+def answer (narrow : Bool) (line : String) : String :=
   let fields := (line.splitOn " ").toArray
   let bytes := (parseBytes fields[0]!).map (Bits.ofNat 8)
-  match decoded bytes with
+  match decoded bytes narrow with
   | .error e => s!"undecoded {e}"
   | .ok (i, n) =>
-    let s := situation fields
+    let s := situation fields narrow
     let a := shown (execute (processor false) i n s)
     let b := shown (execute (processor true) i n s)
     if a == b then a else a ++ "|" ++ b
 
-partial def main : IO Unit := do
+partial def main (arguments : List String) : IO Unit := do
   let input ← IO.getStdin
   let output ← IO.getStdout
   let rec go : IO Unit := do
     let line ← input.getLine
     unless line.isEmpty do
-      output.putStrLn (answer line.trimAsciiEnd.toString)
+      output.putStrLn (answer (arguments == ["32"]) line.trimAsciiEnd.toString)
       go
   go

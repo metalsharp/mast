@@ -496,7 +496,8 @@ GDIP(GdipMeasureString, Graphics *g, const WCHAR *text, INT n, const Font *font,
     else *out = { REAL(l.reversed ? layout->X + layout->Width - l.v - l.h : layout->X + l.v), REAL(layout->Y + l.u), REAL(l.h), REAL(l.w) };
     return Ok;
 }
-GDIP(GdipMeasureCharacterRanges, Graphics *g, const WCHAR *text, INT n, const Font *font, const RectF *layout, const StringFormat *format, INT count, Region **out) {
+GDIP(GdipMeasureCharacterRanges, Graphics *g, const WCHAR *text, INT n, const Font *font, const RectF *layout, const StringFormat *format, INT count, mbi::in<Region *, mbi::times(6)> regions) {
+    Region *const *out = regions;
     NEED(good(g) && text && n >= -1 && good(font) && layout && good(format) && out && size_t(count) >= format->ranges.size());
     if (g->busy) return ObjectBusy;
     Layout l = lay_out(text, n, font->face(), font->pixels(g->dpi_y, g->s.page.d), *layout, *format);

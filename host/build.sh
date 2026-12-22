@@ -18,7 +18,7 @@ compile() { clang -target arm64-apple-macos27.0 "$@"; }
 
 rm -rf build/host "$framework"
 mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources,Helpers}
-for part in dispatch shims entry threads launch keychain native; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
+for part in dispatch shims entry threads launch keychain native narrow; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
 compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
 compile -c cpu/host.s -o build/host/cpu-host.o
 compile -c build/tables.s -o build/host/tables.o
@@ -28,8 +28,13 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I . -c host/input.m -o bu
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/bundles.m -o build/host/bundles.o
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
 compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
+compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
+compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
+compile -Wall -Werror -O2 -c host/sockets.c -o build/host/sockets.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o
+compile -Wall -Werror -O2 -I . -c host/bridge-narrow.c -o build/host/bridge-narrow.o
+compile -Wall -Werror -O2 -I . -c host/bridge-structures.c -o build/host/bridge-structures.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/bridge-ui.m -o build/host/bridge-ui.o
 
 # All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.

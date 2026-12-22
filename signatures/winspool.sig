@@ -9,8 +9,8 @@ OpenPrinterA bool(str,ptr,ptr) implemented
 ClosePrinter bool(handle) implemented
 GetPrinterW bool(handle,u32,ptr,u32,ptr) implemented
 GetPrinterDriverW bool(handle,wstr,u32,ptr,u32,ptr) implemented
-GetDefaultPrinterW bool(ptr,ptr) implemented
-GetDefaultPrinterA bool(ptr,ptr) implemented
+GetDefaultPrinterW bool(ptr,ptr) @203 implemented
+GetDefaultPrinterA bool(ptr,ptr) @201 implemented
 DeviceCapabilitiesW i32(wstr,wstr,u16,ptr,ptr) stub -1 1801
 DeviceCapabilitiesA i32(str,str,u16,ptr,ptr) stub -1 1801
 DocumentPropertiesW i32(handle,handle,wstr,ptr,ptr,u32) stub -1 6

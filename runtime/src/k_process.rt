@@ -20,7 +20,7 @@ const APPMODEL_ERROR_NO_PACKAGE: u64 = 15700;
 const APPMODEL_ERROR_NO_APPLICATION: u64 = 15703;
 
 /// The record of settings that a program makes and may ask for again, and nothing else follows from.
-fn settings<S: Sys>(s: &S) -> u64 { if s.p(SETTINGS) == 0 { s.set_p(SETTINGS, keep(1024)); } s.p(SETTINGS) }
+fn settings<S: Sys>(s: &S) -> u64 { if s.p(SETTINGS) == 0 { s.set_p(SETTINGS, keep(2048)); } s.p(SETTINGS) }
 /// Where a setting of another file's is: the session's services, see `services`, and its credentials, see `credentials`.
 pub fn kept<S: Sys>(s: &S, at: u64) -> u64 { settings(s) + at }
 pub const SERVICES: u64 = 960;
@@ -37,6 +37,17 @@ pub const MDI: u64 = 920;
 pub const RECORDINGS: u64 = 904;
 pub const PLAYING: u64 = 912;
 pub const HOT_KEYS: u64 = 936;
+/// The connections and credentials of `sspi`, and the properties of certificates, see `chains`.
+pub const SECURITY: u64 = 1024;
+pub const PROPERTIES: u64 = 1032;
+/// The key for memory that a program protects, 32 bytes, once it is made, see `dpapi`.
+pub const MEMORY_KEY: u64 = 1040;
+/// The algorithms that bcrypt has ready, 52 places, see `bcrypt`, and the named keys, see `cng`.
+pub const ALGORITHMS: u64 = 1072;
+pub const KEYS: u64 = 1488;
+// At 1496 is the list of change notifications, see `changes`, at 1504 and 1512 how far the hive is read, see `registry`, and
+// at 1520 and 1528 the process's door, see `door`, and at 1536 the container's key, see `dpapi`, and
+// at 1544 the process's token, see `token`.
 // Where each is: SetProcessShutdownParameters' level and flags, and 1 << 32 once they are set; whether priority isn't
 // boosted; the information of processes by class, 16 bytes each; that of threads; the mitigation policies, 8 bytes
 // each; the languages of the process.
@@ -100,15 +111,39 @@ pub fn QueryProcessCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     s.w64(to, ran)?;
     Ok(1)
 }
-/// IsWow64Process2: no process here is of another kind than x64, which is what the machine is.
+/// IsWow64Process2: 0x14C for a 32-bit program's process, and the machine is x64.
 pub fn IsWow64Process2<S: Sys>(s: &S, h: u64, own: u64, machine: u64) -> Answer {
     if let Err(e) = process_of(s, h) { return refuse(s, e); }
-    s.w16(own, 0)?;
+    s.w16(own, if is_narrow(s, h) { 0x14C } else { 0 })?;
     if machine != 0 { s.w16(machine, 0x8664)?; }
     Ok(1)
 }
-/// IsWow64GuestMachineSupported: an HRESULT, and whether programs of this machine run under WOW64: none do.
-pub fn IsWow64GuestMachineSupported<S: Sys>(s: &S, _machine: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(0) }
+/// Whether the process of a handle runs a 32-bit program.
+pub fn is_narrow<S: Sys>(s: &S, h: u64) -> bool {
+    match process_of(s, h) { Ok(o) => if crate::child::other(o) { crate::child::is_narrow(s, o) } else { s.narrow() }, Err(_) => false }
+}
+/// IsWow64GuestMachineSupported: an HRESULT, and whether programs of this machine run under WOW64: those of 32-bit x86 do.
+pub fn IsWow64GuestMachineSupported<S: Sys>(s: &S, machine: u64, to: u64) -> Answer { s.w32(to, if machine & 0xFFFF == 0x14C { 1 } else { 0 })?; Ok(0) }
+pub fn Wow64DisableWow64FsRedirection<S: Sys>(s: &S, old: u64) -> Answer {
+    if !s.narrow() { return fail(s, ERROR_INVALID_FUNCTION); }
+    if s.narrow() { s.w32(old, s.t(PLAIN_FILES))?; } else { s.w64(old, s.t(PLAIN_FILES))?; }
+    s.set_t(PLAIN_FILES, 1);
+    Ok(1)
+}
+pub fn Wow64RevertWow64FsRedirection<S: Sys>(s: &S, old: u64) -> Answer {
+    if !s.narrow() { return fail(s, ERROR_INVALID_FUNCTION); }
+    s.set_t(PLAIN_FILES, old & 1);
+    Ok(1)
+}
+/// The older form: whether it is on, and what it was.
+pub fn Wow64EnableWow64FsRedirection<S: Sys>(s: &S, on: u64) -> Answer {
+    if !s.narrow() { return fail(s, ERROR_INVALID_FUNCTION); }
+    let was = s.t(PLAIN_FILES);
+    s.set_t(PLAIN_FILES, if on & 0xFF != 0 { 0 } else { 1 });
+    Ok(if was == 0 { 1 } else { 0 })
+}
+pub fn GetSystemWow64DirectoryW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { crate::k_base::put_wide(s, to, room, ascii(s, b"C:\\Windows\\SysWOW64")) }
+pub fn GetSystemWow64DirectoryA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { crate::k_base::put_narrow(s, to, room, ascii(s, b"C:\\Windows\\SysWOW64")) }
 /// The threads of a 64-bit process have no context of WOW64 and no selectors to ask for.
 pub fn Wow64GetThreadContext<S: Sys>(s: &S, h: u64, _to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => fail(s, ERROR_BAD_PARAMETER), Err(e) => refuse(s, e) } }
 pub fn Wow64SetThreadContext<S: Sys>(s: &S, h: u64, from: u64) -> Answer { Wow64GetThreadContext(s, h, from) }
@@ -161,7 +196,7 @@ pub fn GetProcessInformation<S: Sys>(s: &S, h: u64, class: u64, to: u64, size: u
         // ProcessProtectionLevelInfo: PROTECTION_LEVEL_NONE.
         7 => { if size & 0xFFFFFFFF != 4 { return fail(s, 24); } s.w32(to, 0xFFFFFFFE)?; Ok(1) }
         // PROCESS_MACHINE_INFORMATION: x64, and UserEnabled with KernelEnabled.
-        9 => { if size & 0xFFFFFFFF != 8 { return fail(s, 24); } s.w32(to, 0x8664)?; s.w32(to + 4, 3)?; Ok(1) }
+        9 => { if size & 0xFFFFFFFF != 8 { return fail(s, 24); } s.w32(to, if s.narrow() { 0x14C } else { 0x8664 })?; s.w32(to + 4, 3)?; Ok(1) }
         c => get_class(s, settings(s) + PROCESS_CLASSES, c, process_class(c), to, size),
     }
 }
@@ -529,87 +564,103 @@ pub fn CreateSemaphoreExA<S: Sys>(s: &S, security: u64, first: u64, limit: u64, 
 // the extended state: a header of 64 bytes, whose first word is the mask of features, and the upper halves of the ymm
 // registers, 256 bytes.
 
+// A 32-bit program's CONTEXT has 716 bytes, its flags first, and the xmm registers in its last part.
+
 const CONTEXT_SIZE: u64 = 1232;
-const CONTEXT_XSTATE: u64 = 0x100040;
 const EXTENDED: u64 = 64 + 256;
+/// CONTEXT_XSTATE without the processor's own flag.
+const XSTATE: u64 = 0x40;
+
+/// Of the CONTEXT of this program: its size, where its flags are, and the flag that says which processor's it is.
+fn shape<S: Sys>(s: &S) -> (u64, u64, u64) { if s.narrow() { (crate::narrow_exception::CONTEXT_SIZE, 0, 0x10000) } else { (CONTEXT_SIZE, 0x30, 0x100000) } }
 
 /// The features that the processor has: x87 1, SSE 2, and AVX 4 if programs may use it.
 fn features<S: Sys>(s: &S) -> u64 { if crate::k_base::IsProcessorFeaturePresent(s, 39).unwrap_or(0) != 0 { 7 } else { 3 } }
 pub fn GetEnabledXStateFeatures<S: Sys>(s: &S) -> Answer { Ok(features(s)) }
 /// Where a context's extended state is, or 0.
 fn extended<S: Sys>(s: &S, context: u64) -> Answer {
-    if s.r32(context + 0x30)? & CONTEXT_XSTATE != CONTEXT_XSTATE { return Ok(0); }
-    Ok((context + CONTEXT_SIZE).wrapping_add(signed32(s.r32(context + CONTEXT_SIZE + 16)?)))
+    let (size, at, own) = shape(s);
+    if s.r32(context + at)? & (own | XSTATE) != own | XSTATE { return Ok(0); }
+    Ok((context + size).wrapping_add(signed32(s.r32(context + size + 16)?)))
 }
 pub fn InitializeContext2<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size: u64, _features: u64) -> Answer {
-    let wide = flags & CONTEXT_XSTATE == CONTEXT_XSTATE;
-    let need = CONTEXT_SIZE + 16 + if wide { 32 + 64 + EXTENDED } else { 0 };
+    let (whole, at, own) = shape(s);
+    let more = flags & (own | XSTATE) == own | XSTATE;
+    let need = whole + 16 + if more { 32 + 64 + EXTENDED } else { 0 };
     let room = s.r32(size)?;
     s.w32(size, need)?;
     if buffer == 0 || room < need { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
     let context = round_up(buffer, 16);
     let p = s.span(buffer, need, WRITE)?;
     fill(p, 0, need);
-    s.w32(context + 0x30, flags)?;
-    if wide {
-        let ex = context + CONTEXT_SIZE;
+    s.w32(context + at, flags)?;
+    if more {
+        let ex = context + whole;
         let state = round_up(ex + 24, 64);
-        s.w32(ex, minus(CONTEXT_SIZE))?;
+        s.w32(ex, minus(whole))?;
         s.w32(ex + 4, state + EXTENDED - context)?;
-        s.w32(ex + 8, minus(CONTEXT_SIZE))?;
-        s.w32(ex + 12, CONTEXT_SIZE)?;
+        s.w32(ex + 8, minus(whole))?;
+        s.w32(ex + 12, whole)?;
         s.w32(ex + 16, state - ex)?;
         s.w32(ex + 20, EXTENDED)?;
     }
-    s.w64(out, context)?;
+    s.wp(out, context)?;
     Ok(1)
 }
 pub fn InitializeContext<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size: u64) -> Answer { InitializeContext2(s, buffer, flags, out, size, 0xFFFFFFFFFFFFFFFF) }
-/// LocateXStateFeature: where a feature's registers are in a context, and their size: 0 is the x87's, 1 xmm0 to xmm15
-/// in the CONTEXT itself, and 2 the upper halves of ymm0 to ymm15.
+/// LocateXStateFeature: where a feature's registers are in a context, and their size: 0 is the x87's, 1 the xmm registers
+/// in the CONTEXT itself, and 2 the upper halves of the ymm registers. A 32-bit program has 8 of each and not 16.
 pub fn LocateXStateFeature<S: Sys>(s: &S, context: u64, feature: u64, size: u64) -> Answer {
-    let flags = s.r32(context + 0x30)?;
-    if flags & 0x100000 == 0 { return Ok(0); }
+    let (_, at, own) = shape(s);
+    if s.r32(context + at)? & own == 0 { return Ok(0); }
+    let (area, vectors) = if s.narrow() { (context + 0xCC, 128) } else { (context + 0x100, 256) };
     match feature & 0xFFFFFFFF {
-        0 => { s.want32(size, 0xA0)?; Ok(context + 0x100) }
-        1 => { s.want32(size, 0x100)?; Ok(context + 0x1A0) }
-        2 => { let e = extended(s, context)?; if e == 0 || features(s) & 4 == 0 { return Ok(0); } s.want32(size, 256)?; Ok(e + 64) }
+        0 => { s.want32(size, 0xA0)?; Ok(area) }
+        1 => { s.want32(size, vectors)?; Ok(area + 0xA0) }
+        2 => { let e = extended(s, context)?; if e == 0 || features(s) & 4 == 0 { return Ok(0); } s.want32(size, vectors)?; Ok(e + 64) }
         _ => Ok(0),
     }
 }
 pub fn SetXStateFeaturesMask<S: Sys>(s: &S, context: u64, mask: u64) -> Answer {
     let e = extended(s, context)?;
+    let (_, at, own) = shape(s);
     // The first two features are the CONTEXT's own.
-    if mask & 3 != 0 { s.w32(context + 0x30, s.r32(context + 0x30)? | 0x100008)?; }
+    if mask & 3 != 0 { s.w32(context + at, s.r32(context + at)? | own | if s.narrow() { 0x28 } else { 8 })?; }
     if mask & !3 == 0 { if e != 0 { s.w64(e, 0)?; } return Ok(1); }
     if e == 0 || mask & !features(s) != 0 { return Ok(0); }
     s.w64(e, mask & !3)?;
     Ok(1)
 }
 pub fn GetXStateFeaturesMask<S: Sys>(s: &S, context: u64, mask: u64) -> Answer {
-    let flags = s.r32(context + 0x30)?;
-    if flags & 0x100000 == 0 { return Ok(0); }
+    let (_, at, own) = shape(s);
+    let flags = s.r32(context + at)?;
+    if flags & own == 0 { return Ok(0); }
     let e = extended(s, context)?;
     s.w64(mask, if flags & 8 != 0 { 3 } else { 0 } | if e != 0 { s.r64(e)? } else { 0 })?;
     Ok(1)
 }
+/// The parts of a CONTEXT by their flags: from where, and how many bytes.
+const PARTS: [(u64, u64, u64); 9] = [(1, 0x38, 2), (1, 0x42, 6), (1, 0x98, 8), (1, 0xF8, 8), (2, 0x78, 0x20), (2, 0xA0, 0x58), (4, 0x3A, 8), (8, 0x100, 0x200), (0x10, 0x48, 0x30)];
+const NARROW_PARTS: [(u64, u64, u64); 6] = [(1, 0xB4, 0x18), (2, 0x9C, 0x18), (4, 0x8C, 0x10), (8, 0x1C, 0x70), (0x10, 4, 0x18), (0x20, 0xCC, 0x200)];
 /// CopyContext: the parts that `flags` names, which both must be of a kind to have.
 pub fn CopyContext<S: Sys>(s: &S, to: u64, flags: u64, from: u64) -> Answer {
-    let (a, b) = (s.span(to, CONTEXT_SIZE, WRITE)?, s.span(from, CONTEXT_SIZE, READ)?);
-    if flags & 0x100000 == 0 || peek32(b + 0x30) & 0x100000 == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (size, at, own) = shape(s);
+    let (a, b) = (s.span(to, size, WRITE)?, s.span(from, size, READ)?);
+    if flags & own == 0 || peek32(b + at) & own == 0 { return fail(s, ERROR_BAD_PARAMETER); }
     // What the source has none of can't be copied.
-    let part = flags & 0xFF & peek32(b + 0x30);
-    if part & 1 != 0 { copy(a + 0x38, b + 0x38, 2); copy(a + 0x42, b + 0x42, 6); copy(a + 0x98, b + 0x98, 8); copy(a + 0xF8, b + 0xF8, 8); }
-    if part & 2 != 0 { copy(a + 0x78, b + 0x78, 0x20); copy(a + 0xA0, b + 0xA0, 0x58); }
-    if part & 4 != 0 { copy(a + 0x3A, b + 0x3A, 8); }
-    if part & 8 != 0 { copy(a + 0x34, b + 0x34, 4); copy(a + 0x100, b + 0x100, 0x200); }
-    if part & 0x10 != 0 { copy(a + 0x48, b + 0x48, 0x30); }
-    if flags & CONTEXT_XSTATE == CONTEXT_XSTATE {
+    let part = flags & 0xFF & peek32(b + at);
+    if s.narrow() {
+        for p in NARROW_PARTS.iter() { if part & p.0 != 0 { copy(a + p.1, b + p.1, p.2); } }
+    } else {
+        for p in PARTS.iter() { if part & p.0 != 0 { copy(a + p.1, b + p.1, p.2); } }
+        if part & 8 != 0 { copy(a + 0x34, b + 0x34, 4); }
+    }
+    if flags & (own | XSTATE) == own | XSTATE {
         let (x, y) = (extended(s, to)?, extended(s, from)?);
         if x == 0 || y == 0 { return fail(s, ERROR_BAD_PARAMETER); }
         s.give(x, s.span(y, EXTENDED, READ)?, EXTENDED)?;
     }
-    poke32(a + 0x30, peek32(a + 0x30) | 0x100000 | part);
+    poke32(a + at, peek32(a + at) | own | part);
     set_last_error(s, 0);
     Ok(1)
 }

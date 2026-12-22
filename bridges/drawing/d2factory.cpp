@@ -25,7 +25,7 @@ public:
     HRESULT CreateRectangleGeometry(const D2D_RECT *r, ID2D1RectangleGeometry **out) override { if (!r || !out) return E_INVALIDARG; return made(new_rectangle(this, *r), out); }
     HRESULT CreateRoundedRectangleGeometry(const D2D_ROUNDED_RECT *r, ID2D1RoundedRectangleGeometry **out) override { if (!r || !out) return E_INVALIDARG; return made(new_rounded(this, *r), out); }
     HRESULT CreateEllipseGeometry(const D2D_ELLIPSE *e, ID2D1EllipseGeometry **out) override { if (!e || !out) return E_INVALIDARG; return made(new_ellipse(this, *e), out); }
-    HRESULT CreateGeometryGroup(UINT mode, void *const *list, UINT count, ID2D1GeometryGroup **out) override { return new_group(this, mode, list, count, out); }
+    HRESULT CreateGeometryGroup(UINT mode, mbi::in<ID2D1Geometry *, mbi::times(3)> list, UINT count, ID2D1GeometryGroup **out) override { return new_group(this, mode, list, count, out); }
     HRESULT CreateTransformedGeometry(ID2D1Geometry *g, const D2D_MATRIX *by, ID2D1TransformedGeometry **out) override { if (!by) return E_INVALIDARG; return new_transformed(this, g, *by, out); }
     HRESULT CreatePathGeometry(ID2D1PathGeometry **out) override { if (!out) return E_INVALIDARG; *out = new_path(this); return S_OK; }
     HRESULT CreatePathGeometry_1(ID2D1PathGeometry1 **out) override { if (!out) return E_INVALIDARG; *out = new_path(this); return S_OK; }
@@ -103,7 +103,7 @@ public:
     UINT GetRenderingPriority() override { return priority; }
     void SetRenderingPriority(UINT v) override { priority = v; }
     void FlushDeviceContexts(ID2D1Bitmap *) override {}
-    HRESULT GetDxgiDevice(void **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return dxgi ? dxgi->QueryInterface(mbi::iid<IDXGIDevice>, { out }) : S_OK; }
+    HRESULT GetDxgiDevice(mbi::out<IUnknown *> out) override { if (!out) return E_INVALIDARG; *out = nullptr; return dxgi ? dxgi->QueryInterface(mbi::iid<IDXGIDevice>, { reinterpret_cast<void **>(out.to) }) : S_OK; }
     void SetMaximumColorGlyphCacheMemory(uint64_t v) override { glyphs = v; }
     uint64_t GetMaximumColorGlyphCacheMemory() override { return glyphs; }
 };
@@ -226,7 +226,7 @@ class ImageEncoder final : public Object<IWICImageEncoder> {
         UINT stride = 0, size = 0;
         BYTE *at = nullptr;
         l->GetStride(&stride);
-        l->GetDataPointer(&size, &at);
+        l->GetDataPointer(&size, { &at });
         to.width = p.PixelWidth; to.height = p.PixelHeight; to.format = full ? 2 : half ? 10 : 87; to.alpha = solid ? 3 : 1; to.stride = stride; to.at = at;
         for (UINT v = 0; v < p.PixelHeight; v++) to.put(0, int(v), p.PixelWidth, picture.row(y + int(v)));
         *out = made.give();

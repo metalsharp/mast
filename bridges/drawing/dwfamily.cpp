@@ -751,9 +751,9 @@ public:
         FamilyPtr f = Families::of(list)->find(family);
         return part(f ? f->matches(weight, stretch, style) : std::vector<EntryPtr>(), out);
     }
-    HRESULT GetMatchingFonts(const DWRITE_FONT_PROPERTY *p, UINT count, IDWriteFontSet **out) override {
+    HRESULT GetMatchingFonts(mbi::in<DWRITE_FONT_PROPERTY, mbi::times(2)> p, UINT count, IDWriteFontSet **out) override {
         if (!out || (count && !p)) return E_INVALIDARG;
-        return part(these(choose(p, count, false)), out);
+        return part(these(choose(p.to, count, false)), out);
     }
     HRESULT GetMatchingFonts_2(const DWRITE_FONT_PROPERTY *p, const DWRITE_FONT_AXIS_VALUE *axes, UINT count, IDWriteFontSet1 **out) override {
         if (!out || (count && !axes)) return E_INVALIDARG;
@@ -784,9 +784,9 @@ public:
         if (!out || (count && !r)) return E_INVALIDARG;
         return part(these(choose(r, count, any)), out);
     }
-    HRESULT GetFilteredFonts(const DWRITE_FONT_PROPERTY *p, UINT count, BOOL any, IDWriteFontSet1 **out) override {
+    HRESULT GetFilteredFonts(mbi::in<DWRITE_FONT_PROPERTY, mbi::times(2)> p, UINT count, BOOL any, IDWriteFontSet1 **out) override {
         if (!out || (count && !p)) return E_INVALIDARG;
-        return part(these(choose(p, count, any)), out);
+        return part(these(choose(p.to, count, any)), out);
     }
     template <class T> static HRESULT give(const std::vector<T> &from, T *to, UINT room, UINT *actual) {
         if (!actual || (room && !to)) return E_INVALIDARG;
@@ -796,7 +796,7 @@ public:
         return S_OK;
     }
     HRESULT GetFilteredFontIndices_1(const DWRITE_FONT_AXIS_RANGE *r, UINT count, BOOL any, UINT *indices, UINT room, UINT *actual) override { return count && !r ? E_INVALIDARG : give(choose(r, count, any), indices, room, actual); }
-    HRESULT GetFilteredFontIndices(const DWRITE_FONT_PROPERTY *p, UINT count, BOOL any, UINT *indices, UINT room, UINT *actual) override { return count && !p ? E_INVALIDARG : give(choose(p, count, any), indices, room, actual); }
+    HRESULT GetFilteredFontIndices(mbi::in<DWRITE_FONT_PROPERTY, mbi::times(2)> p, UINT count, BOOL any, UINT *indices, UINT room, UINT *actual) override { return count && !p ? E_INVALIDARG : give(choose(p.to, count, any), indices, room, actual); }
     static std::vector<DWRITE_FONT_AXIS_RANGE> spans(EntryPtr &e) {
         if (e->font()->varies) return axes_of(*e->font());
         FontFace f(e);
@@ -882,11 +882,11 @@ class SetBuilder final : public Object<IDWriteFontSetBuilder2> {
         return S_OK;
     }
 public:
-    HRESULT AddFontFaceReference_1(IDWriteFontFaceReference *r, const DWRITE_FONT_PROPERTY *p, UINT count) override {
+    HRESULT AddFontFaceReference_1(IDWriteFontFaceReference *r, mbi::in<DWRITE_FONT_PROPERTY, mbi::times(3)> p, UINT count) override {
         Ref<Reference> mine = own<Reference>(r);
         return mine ? add(mine->e, p, count) : E_INVALIDARG;
     }
-    HRESULT AddFontFaceReference(IDWriteFontFaceReference *r) override { return AddFontFaceReference_1(r, nullptr, 0); }
+    HRESULT AddFontFaceReference(IDWriteFontFaceReference *r) override { return AddFontFaceReference_1(r, { nullptr }, 0); }
     HRESULT AddFontSet(IDWriteFontSet *s) override {
         Ref<FontSet> mine = own<FontSet>(s);
         if (!mine) return E_INVALIDARG;
@@ -898,7 +898,7 @@ public:
         Ref<FontFile> mine = own_file(f);
         return mine ? entries_of_file(mine, list) : E_INVALIDARG;
     }
-    HRESULT AddFont(IDWriteFontFile *f, UINT index, UINT simulations, const DWRITE_FONT_AXIS_VALUE *values, UINT count, const DWRITE_FONT_AXIS_RANGE *, UINT, const DWRITE_FONT_PROPERTY *p, UINT properties) override {
+    HRESULT AddFont(IDWriteFontFile *f, UINT index, UINT simulations, const DWRITE_FONT_AXIS_VALUE *values, UINT count, const DWRITE_FONT_AXIS_RANGE *, UINT, mbi::in<DWRITE_FONT_PROPERTY, mbi::times(9)> p, UINT properties) override {
         Ref<FontFile> mine = own_file(f);
         if (!mine || (count && !values)) return E_INVALIDARG;
         FilePtr d;

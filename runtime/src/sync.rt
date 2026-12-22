@@ -300,74 +300,96 @@ pub fn limit_of<S: Sys>(s: &S, at: u64) -> Answer {
 pub fn milliseconds(value: u64) -> u64 { if value & 0xFFFFFFFF == 0xFFFFFFFF { FOREVER } else { (value & 0xFFFFFFFF) * 10000 } }
 
 // RTL_CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount. LockCount is
-// -1 while no thread has it and -2 while one does, and LockSemaphore counts the threads that wait.
+// -1 while no thread has it and -2 while one does, and LockSemaphore counts the threads that wait. A 32-bit program's
+// has 24 bytes, and the four that aren't numbers of 32 bits take 4 each.
+struct Section { p: u64, small: bool }
+impl Section {
+    fn at<S: Sys>(s: &S, at: u64) -> Result<Section, Fault> {
+        let small = s.small(at);
+        Ok(Section { p: s.span(at, if small { 24 } else { 40 }, WRITE)?, small })
+    }
+    fn get(&self, wide: u64, narrow: u64) -> u64 { if self.small { peek32(self.p + narrow) } else { peek(self.p + wide) } }
+    fn set(&self, wide: u64, narrow: u64, value: u64) { if self.small { poke32(self.p + narrow, value); } else { poke(self.p + wide, value); } }
+    fn set_locks(&self, value: u64) { poke32(self.p + if self.small { 4 } else { 8 }, value); }
+    fn depth(&self) -> u64 { peek32(self.p + if self.small { 8 } else { 12 }) }
+    fn set_depth(&self, value: u64) { poke32(self.p + if self.small { 8 } else { 12 }, value); }
+    fn owner(&self) -> u64 { self.get(16, 12) }
+    fn set_owner(&self, value: u64) { self.set(16, 12, value); }
+    fn waiters(&self) -> u64 { self.get(24, 16) }
+    fn set_waiters(&self, value: u64) { self.set(24, 16, value); }
+}
 pub fn section_new<S: Sys>(s: &S, at: u64, spin: u64) -> Result<(), Fault> {
-    let p = s.span(at, 40, WRITE)?;
-    poke(p, 0xFFFFFFFFFFFFFFFF);
-    poke32(p + 8, 0xFFFFFFFF);
-    poke32(p + 12, 0);
-    poke(p + 16, 0);
-    poke(p + 24, 0);
-    poke(p + 32, spin & 0xFFFFFF);
+    let c = Section::at(s, at)?;
+    c.set(0, 0, 0xFFFFFFFFFFFFFFFF);
+    c.set_locks(0xFFFFFFFF);
+    c.set_depth(0);
+    c.set_owner(0);
+    c.set_waiters(0);
+    c.set(32, 20, spin & 0xFFFFFF);
     Ok(())
 }
+/// What the section says of itself: the thread that has it, or 0, and its spin count, which this changes.
+pub fn section_owner<S: Sys>(s: &S, at: u64) -> Answer { let c = Section::at(s, at)?; Ok(if c.depth() == 0 { 0 } else { c.owner() }) }
+pub fn section_spins<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { let c = Section::at(s, at)?; let old = c.get(32, 20); c.set(32, 20, spin); Ok(old & 0xFFFFFF) }
+pub fn section_end<S: Sys>(s: &S, at: u64) -> Result<(), Fault> { s.clear(at, if s.small(at) { 24 } else { 40 }) }
 pub fn section_enter<S: Sys>(s: &S, at: u64, only_try: bool) -> Result<bool, Fault> {
     let me = s.t(THREAD_ID);
     loop {
-        let p = s.span(at, 40, WRITE)?;
-        let depth = peek32(p + 12);
-        if depth == 0 || peek(p + 16) == me {
-            if depth == 0 { poke32(p + 8, 0xFFFFFFFE); poke(p + 16, me); }
-            poke32(p + 12, depth + 1);
+        let c = Section::at(s, at)?;
+        let depth = c.depth();
+        if depth == 0 || c.owner() == me {
+            if depth == 0 { c.set_locks(0xFFFFFFFE); c.set_owner(me); }
+            c.set_depth(depth + 1);
             return Ok(true);
         }
         if only_try { return Ok(false); }
-        poke(p + 24, peek(p + 24) + 1);
+        c.set_waiters(c.waiters() + 1);
         wait_key(s, SECTION_KEY | at, FOREVER);
-        let p = s.span(at, 40, WRITE)?;
-        poke(p + 24, peek(p + 24).wrapping_sub(1));
+        let c = Section::at(s, at)?;
+        c.set_waiters(c.waiters().wrapping_sub(1));
     }
 }
 pub fn section_leave<S: Sys>(s: &S, at: u64) -> Result<(), Fault> {
-    let p = s.span(at, 40, WRITE)?;
-    let depth = peek32(p + 12);
+    let c = Section::at(s, at)?;
+    let depth = c.depth();
     // Leaving one that the thread doesn't have is the program's error, and does nothing.
-    if depth == 0 || peek(p + 16) != s.t(THREAD_ID) { return Ok(()); }
-    poke32(p + 12, depth - 1);
+    if depth == 0 || c.owner() != s.t(THREAD_ID) { return Ok(()); }
+    c.set_depth(depth - 1);
     if depth == 1 {
-        poke(p + 16, 0);
-        poke32(p + 8, 0xFFFFFFFF);
-        if peek(p + 24) != 0 { wake_key(s, SECTION_KEY | at, false); }
+        c.set_owner(0);
+        c.set_locks(0xFFFFFFFF);
+        if c.waiters() != 0 { wake_key(s, SECTION_KEY | at, false); }
     }
     Ok(())
 }
 
 // SRWLOCK: bit 0 is set while it is held, bit 1 while threads wait, and the bits from 4 on count the threads that
-// share it. Held with a count of 0 is held by one thread alone.
+// share it. Held with a count of 0 is held by one thread alone. It is as long as a pointer, as the words of the kinds
+// below are.
 const HELD: u64 = 1;
 const WAITING: u64 = 2;
 const ONE_SHARED: u64 = 16;
 pub fn srw_take<S: Sys>(s: &S, at: u64, alone: bool, only_try: bool) -> Result<bool, Fault> {
     loop {
-        let v = s.r64(at)?;
+        let v = s.rp(at)?;
         if v & HELD == 0 {
-            s.w64(at, v | HELD | if alone { 0 } else { ONE_SHARED })?;
+            s.wp(at, v | HELD | if alone { 0 } else { ONE_SHARED })?;
             return Ok(true);
         }
         // Readers join readers, unless a writer waits: then they wait too, so that writers don't starve.
-        if !alone && v >= ONE_SHARED && v & WAITING == 0 { s.w64(at, v + ONE_SHARED)?; return Ok(true); }
+        if !alone && v >= ONE_SHARED && v & WAITING == 0 { s.wp(at, v + ONE_SHARED)?; return Ok(true); }
         if only_try { return Ok(false); }
-        s.w64(at, v | WAITING)?;
+        s.wp(at, v | WAITING)?;
         wait_key(s, SRW_KEY | at, FOREVER);
     }
 }
 pub fn srw_give<S: Sys>(s: &S, at: u64, alone: bool) -> Result<(), Fault> {
-    let v = s.r64(at)?;
+    let v = s.rp(at)?;
     if v & HELD == 0 { return Ok(()); }
     let readers = v >> 4;
     let left = if alone || readers <= 1 { 0 } else { v - ONE_SHARED };
-    if left != 0 { return s.w64(at, left); }
-    s.w64(at, 0)?;
+    if left != 0 { return s.wp(at, left); }
+    s.wp(at, 0)?;
     // Each thread that waited looks again, and marks the lock again if it still has to wait.
     if v & WAITING != 0 { wake_key(s, SRW_KEY | at, true); }
     Ok(())
@@ -380,7 +402,7 @@ fn condition_end<S: Sys>(s: &S, woken: bool) -> Answer {
     Ok(0)
 }
 pub fn sleep_on_section<S: Sys>(s: &S, at: u64, section: u64, limit: u64) -> Answer {
-    s.r64(at)?;
+    s.rp(at)?;
     let end = deadline(s, limit);
     section_leave(s, section)?;
     let woken = wait_key(s, CONDITION_KEY | at, end);
@@ -388,7 +410,7 @@ pub fn sleep_on_section<S: Sys>(s: &S, at: u64, section: u64, limit: u64) -> Ans
     condition_end(s, woken)
 }
 pub fn sleep_on_srw<S: Sys>(s: &S, at: u64, lock: u64, limit: u64, shared: bool) -> Answer {
-    s.r64(at)?;
+    s.rp(at)?;
     let end = deadline(s, limit);
     srw_give(s, lock, !shared)?;
     let woken = wait_key(s, CONDITION_KEY | at, end);
@@ -397,26 +419,26 @@ pub fn sleep_on_srw<S: Sys>(s: &S, at: u64, lock: u64, limit: u64, shared: bool)
 }
 /// The NT forms: a status.
 pub fn sleep_status<S: Sys>(s: &S, at: u64, lock: u64, limit: u64, srw: bool, shared: bool) -> Answer {
-    s.r64(at)?;
+    s.rp(at)?;
     let end = deadline(s, limit);
     if srw { srw_give(s, lock, !shared)?; } else { section_leave(s, lock)?; }
     let woken = wait_key(s, CONDITION_KEY | at, end);
     if srw { srw_take(s, lock, !shared, false)?; } else { section_enter(s, lock, false)?; }
     Ok(if woken { SUCCESS } else { TIMEOUT })
 }
-pub fn wake_condition<S: Sys>(s: &S, at: u64, all: bool) -> Result<(), Fault> { s.r64(at)?; wake_key(s, CONDITION_KEY | at, all); Ok(()) }
+pub fn wake_condition<S: Sys>(s: &S, at: u64, all: bool) -> Result<(), Fault> { s.rp(at)?; wake_key(s, CONDITION_KEY | at, all); Ok(()) }
 
 // INIT_ONCE: the low two bits are 0 before, 1 while it runs and 2 once it is done, and the rest is the context.
 /// Waits while another thread runs the initialisation, and gives the state when it isn't running.
 pub fn once_state<S: Sys>(s: &S, at: u64) -> Answer {
     loop {
-        let v = s.r64(at)?;
+        let v = s.rp(at)?;
         if v & 3 != 1 { return Ok(v); }
         wait_key(s, ONCE_KEY | at, FOREVER);
     }
 }
 pub fn once_done<S: Sys>(s: &S, at: u64, value: u64) -> Result<(), Fault> {
-    s.w64(at, value)?;
+    s.wp(at, value)?;
     wake_key(s, ONCE_KEY | at, true);
     Ok(())
 }

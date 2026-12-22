@@ -15,6 +15,7 @@
 //! as an APC. Nothing wakes the waiter while nothing waits. WSAEventSelect uses the same waiter.
 
 use crate::effects::*;
+use crate::layout::put_word;
 use crate::file::{ACCESS, DEVICE, FD};
 use crate::object::{self, COUNT, FILE};
 use crate::own::{give_back, keep, scratch, copy, fill, Buffer, Wide};
@@ -62,6 +63,9 @@ pub const NET_PROTOCOL_BY_NUMBER: u64 = 30;
 /// inet_pton(family, text, to) of the host's families, and inet_ntop(family, address, to, size).
 pub const NET_TEXT_TO_ADDRESS: u64 = 31;
 pub const NET_ADDRESS_TO_TEXT: u64 = 32;
+/// The sockets that a process of the host's has open: its number, whether UDP's, where they go and how many at most, see
+/// host/sockets.c.
+pub const NET_SOCKETS_OF: u64 = 33;
 
 // Errors of Windows Sockets.
 pub const WSAEINTR: u64 = 10004;
@@ -153,7 +157,9 @@ const SR_CONNECTED_AT: u64 = 144;
 const SR_ERROR: u64 = 152;
 /// What the waiter watches the descriptor for now: POLLIN and POLLOUT.
 const SR_WATCHED: u64 = 160;
-const SR_SIZE: u64 = 168;
+/// SO_SNDBUF and SO_RCVBUF as the program set them, and 1, or 0.
+const SR_BUFFERS: u64 = 168; // and 176
+const SR_SIZE: u64 = 184;
 
 // SR_FLAGS.
 const NONBLOCKING: u64 = 1;
@@ -491,12 +497,15 @@ fn free_request(q: u64) {
     give_back(q);
 }
 
-/// Copies `count` WSABUFs of the guest's.
+/// Copies `count` WSABUFs of the guest's: a length and a pointer, of 8 bytes in all in the 32-bit layout.
 fn copy_buffers<S: Sys>(s: &S, at: u64, count: u64) -> Result<u64, u64> {
     if count == 0 || count > 1024 { return Err(WSAEINVAL); }
-    let Ok(p) = s.span(at, count * 16, READ) else { return Err(WSAEFAULT); };
+    let Ok(p) = s.span(at, count * 2 * s.word(at), READ) else { return Err(WSAEFAULT); };
     let b = keep(count * 16);
-    copy(b, p, count * 16);
+    if s.small(at) {
+        let mut i = 0u64;
+        while i < count { poke(b + 16 * i, peek32(p + 8 * i)); poke(b + 16 * i + 8, peek32(p + 8 * i + 4)); i += 1; }
+    } else { copy(b, p, count * 16); }
     Ok(b)
 }
 
@@ -511,8 +520,7 @@ fn enqueue<S: Sys>(s: &S, o: u64, queue: u64, q: u64) -> bool {
     }
     // A request that waits says so in its OVERLAPPED.
     let ov = peek(q + Q_OVERLAPPED);
-    let _ = s.w64(ov, PENDING);
-    let _ = s.w64(ov + 8, 0);
+    let _ = crate::layout::set_result(s, ov, PENDING, 0);
     true
 }
 
@@ -526,11 +534,10 @@ fn dequeue(o: u64, queue: u64) -> u64 {
 /// A request that finished, at once or later, as Windows tells it: the OVERLAPPED, the port, the event and the
 /// routine. `later` for one that waited, which posts to the port whatever its status and the file's modes.
 fn finish_request<S: Sys>(s: &S, o: u64, overlapped: u64, routine: u64, thread: u64, status: u64, count: u64, flags: u64, later: bool) {
-    let _ = s.w64(overlapped, status);
-    let _ = s.w64(overlapped + 8, count);
     // The flags that WSAGetOverlappedResult gives, where sockets don't use the offset.
-    let _ = s.w32(overlapped + 16, flags);
-    let event = s.r64(overlapped + 24).unwrap_or(0);
+    let _ = crate::layout::set_flags(s, overlapped, flags);
+    let _ = crate::layout::set_result(s, overlapped, status, count);
+    let event = crate::layout::event(s, overlapped).unwrap_or(0);
     let set = if later { crate::port::completed(s, o, overlapped, status, count, event); true }
         else { crate::port::finished(s, o, overlapped, status, count, event) };
     // The event of a request with a routine is the program's own, which Windows leaves alone.
@@ -1282,7 +1289,7 @@ fn receive_request<S: Sys>(s: &S, o: u64, b: u64, count: u64, got: u64, flags_at
             Err(EAGAIN) => {}
             Err(e) => {
                 give_back(b);
-                let _ = s.w64(overlapped, status_of(e));
+                let _ = s.wp(overlapped, status_of(e));
                 return wsa_fail(s, wsa_error(e));
             }
         }
@@ -1339,7 +1346,7 @@ fn send_request<S: Sys>(s: &S, o: u64, b: u64, count: u64, sent: u64, flags: u64
             Err(EAGAIN) => {}
             Err(e) => {
                 give_back(b);
-                let _ = s.w64(overlapped, status_of(e));
+                let _ = s.wp(overlapped, status_of(e));
                 return wsa_fail(s, wsa_error(e));
             }
         }
@@ -1369,9 +1376,9 @@ pub fn WSASendTo<S: Sys>(s: &S, h: u64, buffers: u64, count: u64, sent: u64, fla
 pub fn WSAGetOverlappedResult<S: Sys>(s: &S, h: u64, overlapped: u64, count: u64, wait: u64, flags: u64) -> Answer {
     if let Err(e) = socket_of(s, h) { set_last_error(s, e); return Ok(0); }
     if !crate::named_pipe::wait_for(s, overlapped, wait & 0xFF != 0)? { set_last_error(s, WSA_IO_INCOMPLETE); return Ok(0); }
-    let status = s.r64(overlapped)?;
-    s.want32(count, s.r64(overlapped + 8)?)?;
-    s.want32(flags, s.r32(overlapped + 16)?)?;
+    let status = crate::layout::status(s, overlapped)?;
+    s.want32(count, crate::layout::count(s, overlapped)?)?;
+    s.want32(flags, crate::layout::flags(s, overlapped)?)?;
     let error = wsa_of_status(status);
     if error == 0 { set_last_error(s, 0); Ok(1) } else { set_last_error(s, error); Ok(0) }
 }
@@ -1438,6 +1445,14 @@ pub fn setsockopt<S: Sys>(s: &S, h: u64, level: u64, name: u64, value: u64, size
             // SO_RCVTIMEO and SO_SNDTIMEO, in milliseconds, which the runtime keeps.
             0x1006 => { if size < 4 { return wsa_fail(s, WSAEFAULT); } poke(r + SR_RECEIVE_TIME, int); return wsa_ok(s, 0); }
             0x1005 => { if size < 4 { return wsa_fail(s, WSAEFAULT); } poke(r + SR_SEND_TIME, int); return wsa_ok(s, 0); }
+            // SO_SNDBUF and SO_RCVBUF: Windows takes every size. 0 there means that nothing is buffered, for which the host
+            // keeps its own size, as it does everything through a buffer, and one that is tiny would only be slow.
+            0x1001 | 0x1002 => {
+                if size < 4 { return wsa_fail(s, WSAEFAULT); }
+                poke(r + SR_BUFFERS + 8 * (name - 0x1001), int + 1);
+                if int != 0 { let _ = set_int(s, fd(o), SOL_SOCKET, name, if int < 4096 { 4096 } else if int > 0x800000 { 0x800000 } else { int }); }
+                return wsa_ok(s, 0);
+            }
             // SO_LINGER: two shorts on Windows, two ints on the host.
             0x80 => {
                 if size < 4 { return wsa_fail(s, WSAEFAULT); }
@@ -1497,6 +1512,7 @@ pub fn getsockopt<S: Sys>(s: &S, h: u64, level: u64, name: u64, value: u64, size
         match name {
             0x1006 => return give_int(s, value, size_at, room, peek(r + SR_RECEIVE_TIME)),
             0x1005 => return give_int(s, value, size_at, room, peek(r + SR_SEND_TIME)),
+            0x1001 | 0x1002 if peek(r + SR_BUFFERS + 8 * (name - 0x1001)) != 0 => return give_int(s, value, size_at, room, peek(r + SR_BUFFERS + 8 * (name - 0x1001)) - 1),
             // SO_TYPE and SO_ACCEPTCONN, which the runtime knows.
             0x1008 => return give_int(s, value, size_at, room, peek(r + SR_TYPE)),
             2 => return give_int(s, value, size_at, room, if state_of(o) & LISTENING != 0 { 1 } else { 0 }),
@@ -1652,7 +1668,7 @@ const EXTENSIONS: [(u64, u64, &[u8]); 7] = [
     (0x11CFCBACB5367DF1, 0x92A1485F8000CA95, b"AcceptEx"),
     (0x4660DDF325A207B9, 0x3E06748CE576E98E, b"ConnectEx"),
     (0x11CFCBACB5367DF2, 0x92A1485F8000CA95, b"GetAcceptExSockaddrs"),
-    (0x436F86307FDA2E11, 0xC5EFEEA636F531A0, b"DisconnectEx"),
+    (0x436F86307FDA2E11, 0x57C1EEA636F531A0, b"DisconnectEx"),
     (0x436B6F1FF689D7C8, 0x22C351E34FE5538A, b"WSARecvMsg"),
     (0x43CA754FA441E712, 0x6D60CF44EE0DA784, b"WSASendMsg"),
     (0x11CFCBACB5367DF0, 0x92A1485F8000CA95, b"TransmitFile"),
@@ -1665,7 +1681,7 @@ pub fn WSAIoctl<S: Sys>(s: &S, h: u64, code: u64, input: u64, in_size: u64, outp
     match code {
         // SIO_GET_EXTENSION_FUNCTION_POINTER.
         0xC8000006 => {
-            if in_size < 16 || out_size < 8 { return wsa_fail(s, WSAEFAULT); }
+            if in_size < 16 || out_size < s.word(output) { return wsa_fail(s, WSAEFAULT); }
             let (Ok(low), Ok(high)) = (s.r64(input), s.r64(input + 8)) else { return wsa_fail(s, WSAEFAULT); };
             let mut found = 0u64;
             let mut i = 0usize;
@@ -1674,14 +1690,14 @@ pub fn WSAIoctl<S: Sys>(s: &S, h: u64, code: u64, input: u64, in_size: u64, outp
                 i += 1;
             }
             if found == 0 { return wsa_fail(s, WSAEINVAL); }
-            if s.w64(output, found).is_err() { return wsa_fail(s, WSAEFAULT); }
-            written = 8;
+            if s.wp(output, found).is_err() { return wsa_fail(s, WSAEFAULT); }
+            written = s.word(output);
         }
         // SIO_BASE_HANDLE and the BSP handles: there are no layered providers, so the socket is its own base.
         0x48000022 | 0x4800001B | 0x4800001C | 0x4800001D => {
-            if out_size < 8 { return wsa_fail(s, WSAEFAULT); }
-            if s.w64(output, h).is_err() { return wsa_fail(s, WSAEFAULT); }
-            written = 8;
+            if out_size < s.word(output) { return wsa_fail(s, WSAEFAULT); }
+            if crate::layout::set_handle(s, output, h).is_err() { return wsa_fail(s, WSAEFAULT); }
+            written = s.word(output);
         }
         FIONBIO | FIONREAD | SIOCATMARK => {
             let v = if code == FIONBIO { if in_size < 4 { return wsa_fail(s, WSAEFAULT); } s.r32(input).unwrap_or(0) } else { 0 };
@@ -2224,7 +2240,7 @@ fn host_hints<S: Sys>(s: &S, hints: u64) -> Result<(u64, bool), u64> {
     let h = scratch(s, 48);
     fill(h, 0, 48);
     if hints == 0 { return Ok((h, true)); }
-    let Ok(p) = s.span(hints, 48, READ) else { return Err(WSAEFAULT); };
+    let Ok(p) = s.span(hints, 16 + 4 * s.word(hints), READ) else { return Err(WSAEFAULT); };
     let given = peek32(p);
     // AI_PASSIVE, AI_CANONNAME, AI_NUMERICHOST, AI_ALL, AI_ADDRCONFIG and AI_V4MAPPED are alike; AI_NUMERICSERV
     // differs; the rest the host has no use for.
@@ -2248,11 +2264,13 @@ fn local_name<S: Sys>(s: &S) -> u64 {
 }
 
 /// getaddrinfo and GetAddrInfoW: the host's answers as Windows' ADDRINFO, each in one block of the guest's heap
-/// with its address and, for the first, its canonical name. Gives the error, 0 if none.
+/// with its address and, for the first, its canonical name. Gives the error, 0 if none. Behind the four numbers are the
+/// address's size, the name, the address and the next, each of a pointer's size.
 fn lookup<S: Sys>(s: &S, node: u64, service: u64, hints: u64, out: u64, wide: bool) -> u64 {
     if s.p(WSA_STARTED) == 0 { return WSANOTINITIALISED; }
     if out == 0 { return WSAEINVAL; }
-    let _ = s.w64(out, 0);
+    let _ = s.wp(out, 0);
+    let word = if s.narrow() { 4u64 } else { 8 };
     let (h, any_kind) = match host_hints(s, hints) { Ok(x) => x, Err(e) => return e };
     if node == 0 && service == 0 { return WSAHOST_NOT_FOUND; }
     // Windows looks up the local host's addresses for an empty name.
@@ -2279,17 +2297,17 @@ fn lookup<S: Sys>(s: &S, node: u64, service: u64, hints: u64, out: u64, wide: bo
             poke32(block + 8, if any_kind { 0 } else { peek32(at + 8) });
             poke32(block + 12, if any_kind { 0 } else { peek32(at + 12) });
             let _ = put_address(s, address, block + 48, 28);
-            poke(block + 16, windows_size(address));
-            poke(block + 32, block + 48);
+            put_word(block + 16, word, windows_size(address));
+            put_word(block + 16 + 2 * word, word, block + 48);
             if canon != 0 {
                 let c = block + 80;
                 if wide {
                     let (w, _) = crate::text::widen(s, crate::text::UTF8, canon, c_length(canon));
                     copy(c, w.at, 2 * w.count);
                 } else { copy(c, canon, c_length(canon)); }
-                poke(block + 24, c);
+                put_word(block + 16 + word, word, c);
             }
-            if previous == 0 { let _ = s.w64(out, block); } else { poke(previous + 40, block); }
+            if previous == 0 { let _ = s.wp(out, block); } else { put_word(previous + 16 + 3 * word, word, block); }
             previous = block;
             first = false;
         }
@@ -2327,7 +2345,7 @@ pub fn GetAddrInfoW<S: Sys>(s: &S, node: u64, service: u64, hints: u64, out: u64
 pub fn freeaddrinfo<S: Sys>(s: &S, list: u64) -> Answer {
     let mut at = list;
     while at != 0 {
-        let next = s.r64(at + 40)?;
+        let next = s.rp(at + 16 + 3 * s.word(at))?;
         crate::heap::free(s, s.p(HEAP), at);
         at = next;
     }
@@ -2415,7 +2433,7 @@ fn put_bytes<S: Sys>(s: &S, at: &mut u64, end: u64, from: u64, size: u64) -> u64
 }
 
 /// A HOSTENT of a name and IPv4 or IPv6 addresses, the host's kind, from a list of the host's addrinfo or one
-/// address, in the thread's results.
+/// address, in the thread's results: the name, the aliases, two numbers of 2 bytes and the addresses.
 fn host_entry<S: Sys>(s: &S, name: u64, addresses: u64, count: u64, size: u64, family: u64) -> u64 {
     let r = results(s);
     if r == 0 { return 0; }
@@ -2424,27 +2442,28 @@ fn host_entry<S: Sys>(s: &S, name: u64, addresses: u64, count: u64, size: u64, f
     let end = r + R_HOST_END;
     let zero = scratch(s, 8);
     poke(zero, 0);
+    let word = if s.narrow() { 4u64 } else { 8 };
     let aliases = put_bytes(s, &mut at, end, zero, 8);
     let list = scratch(s, 8 * count + 8);
     let mut i = 0u64;
     let mut kept = 0u64;
     while i < count {
         let a = put_bytes(s, &mut at, end, addresses + size * i, size);
-        if a != 0 { poke(list + 8 * kept, a); kept += 1; }
+        if a != 0 { put_word(list + word * kept, word, a); kept += 1; }
         i += 1;
     }
-    poke(list + 8 * kept, 0);
-    let addresses_at = put_bytes(s, &mut at, end, list, 8 * kept + 8);
+    put_word(list + word * kept, word, 0);
+    let addresses_at = put_bytes(s, &mut at, end, list, word * kept + word);
     let n = c_length(name);
     let name_at = put_bytes(s, &mut at, end, name, n + 1);
     let e = scratch(s, 32);
     fill(e, 0, 32);
-    poke(e, name_at);
-    poke(e + 8, aliases);
-    poke16(e + 16, family);
-    poke16(e + 18, size);
-    poke(e + 24, addresses_at);
-    if s.give(h, e, 32).is_err() { return 0; }
+    put_word(e, word, name_at);
+    put_word(e + word, word, aliases);
+    poke16(e + 2 * word, family);
+    poke16(e + 2 * word + 2, size);
+    put_word(e + 3 * word, word, addresses_at);
+    if s.give(h, e, 4 * word).is_err() { return 0; }
     h
 }
 
@@ -2502,18 +2521,20 @@ pub fn gethostbyaddr<S: Sys>(s: &S, address: u64, size: u64, family: u64) -> Ans
 fn put_list<S: Sys>(s: &S, at: &mut u64, end: u64, list: u64) -> u64 {
     let mut n = 0u64;
     while list != 0 && n < 16 && peek(list + 8 * n) != 0 { n += 1; }
+    let word = if s.narrow() { 4u64 } else { 8 };
     let pointers = scratch(s, 8 * n + 8);
     let mut i = 0u64;
     while i < n {
         let text = peek(list + 8 * i);
-        poke(pointers + 8 * i, put_bytes(s, at, end, text, c_length(text) + 1));
+        put_word(pointers + word * i, word, put_bytes(s, at, end, text, c_length(text) + 1));
         i += 1;
     }
-    poke(pointers + 8 * n, 0);
-    put_bytes(s, at, end, pointers, 8 * n + 8)
+    put_word(pointers + word * n, word, 0);
+    put_bytes(s, at, end, pointers, word * n + word)
 }
 
-/// A SERVENT of the host's servent, in the thread's results: Windows' of 64 bits puts the protocol before the port.
+/// A SERVENT of the host's servent, in the thread's results: Windows' of 64 bits puts the protocol before the port,
+/// and that of 32 bits behind it.
 fn service_entry<S: Sys>(s: &S, found: u64) -> Answer {
     if found == 0 { set_last_error(s, WSANO_DATA); return Ok(0); }
     let r = results(s);
@@ -2524,11 +2545,12 @@ fn service_entry<S: Sys>(s: &S, found: u64) -> Answer {
     let protocol = peek(found + 24);
     let e = scratch(s, 32);
     fill(e, 0, 32);
-    poke(e, put_bytes(s, &mut at, end, name, c_length(name) + 1));
-    poke(e + 8, put_list(s, &mut at, end, peek(found + 8)));
-    poke(e + 16, if protocol == 0 { 0 } else { put_bytes(s, &mut at, end, protocol, c_length(protocol) + 1) });
-    poke16(e + 24, peek32(found + 16));
-    s.give(r + R_SERVICE, e, 32)?;
+    let word = if s.narrow() { 4u64 } else { 8 };
+    put_word(e, word, put_bytes(s, &mut at, end, name, c_length(name) + 1));
+    put_word(e + word, word, put_list(s, &mut at, end, peek(found + 8)));
+    put_word(e + if word == 4 { 12 } else { 16 }, word, if protocol == 0 { 0 } else { put_bytes(s, &mut at, end, protocol, c_length(protocol) + 1) });
+    poke16(e + if word == 4 { 8 } else { 24 }, peek32(found + 16));
+    s.give(r + R_SERVICE, e, 4 * word)?;
     set_last_error(s, 0);
     Ok(r + R_SERVICE)
 }
@@ -2541,10 +2563,11 @@ fn protocol_entry<S: Sys>(s: &S, found: u64) -> Answer {
     let name = peek(found);
     let e = scratch(s, 24);
     fill(e, 0, 24);
-    poke(e, put_bytes(s, &mut at, end, name, c_length(name) + 1));
-    poke(e + 8, put_list(s, &mut at, end, peek(found + 8)));
-    poke16(e + 16, peek32(found + 16));
-    s.give(r + R_PROTOCOL, e, 24)?;
+    let word = if s.narrow() { 4u64 } else { 8 };
+    put_word(e, word, put_bytes(s, &mut at, end, name, c_length(name) + 1));
+    put_word(e + word, word, put_list(s, &mut at, end, peek(found + 8)));
+    poke16(e + 2 * word, peek32(found + 16));
+    s.give(r + R_PROTOCOL, e, 3 * word)?;
     set_last_error(s, 0);
     Ok(r + R_PROTOCOL)
 }
@@ -2638,9 +2661,9 @@ pub fn GetAcceptExSockaddrs<S: Sys>(s: &S, buffer: u64, data: u64, local: u64, _
     let theirs = mine + local;
     let mine_size = if s.r16(mine)? == AF_INET6 { 28 } else { 16 };
     let theirs_size = if s.r16(theirs)? == AF_INET6 { 28 } else { 16 };
-    s.want64(local_at, mine)?;
+    s.wantp(local_at, mine)?;
     s.want32(local_size, mine_size)?;
-    s.want64(remote_at, theirs)?;
+    s.wantp(remote_at, theirs)?;
     s.want32(remote_size, theirs_size)?;
     Ok(0)
 }
@@ -2720,7 +2743,9 @@ pub fn address_list<S: Sys>(s: &S, family: u64, to: u64, room: u64) -> Result<u6
         if a != 0 && peek8(a + 1) == host && peek32(at + 16) & 9 == 1 { n += 1; }
         at = peek(at);
     }
-    let need = 8 + 16 * n + size * n;
+    // The count, then a pointer and a length for each: 16 bytes, or 8 in the 32-bit layout.
+    let word = s.word(to);
+    let need = word + 2 * word * n + size * n;
     if room < need || to == 0 { let _ = s.net(NET_FREE_INTERFACES, peek(list), 0, 0, 0, 0, 0); return Err((WSAEFAULT, need)); }
     let Ok(p) = s.span(to, need, WRITE) else { let _ = s.net(NET_FREE_INTERFACES, peek(list), 0, 0, 0, 0, 0); return Err((WSAEFAULT, need)); };
     fill(p, 0, need);
@@ -2730,10 +2755,10 @@ pub fn address_list<S: Sys>(s: &S, family: u64, to: u64, room: u64) -> Result<u6
     while at != 0 && i < n {
         let a = peek(at + 24);
         if a != 0 && peek8(a + 1) == host && peek32(at + 16) & 9 == 1 {
-            let place = to + 8 + 16 * n + size * i;
+            let place = to + word + 2 * word * n + size * i;
             let _ = put_address(s, a, place, size);
-            poke(p + 8 + 16 * i, place);
-            poke32(p + 16 + 16 * i, size);
+            let _ = s.wp(to + word + 2 * word * i, place);
+            poke32(p + 2 * word + 2 * word * i, size);
             i += 1;
         }
         at = peek(at);

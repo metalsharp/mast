@@ -1,0 +1,897 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Templates for x87, in 32-bit code alone: 64-bit code hardly has any, and has no free registers.
+//!
+//! The registers of x87 have 80 bits, but most of the numbers in them are doubles, or floats, and with the precision
+//! set to 53 or 24 bits, as Windows and Direct3D set it, what comes of those are doubles again. So a register of the
+//! state can hold a double, with FORM in its upper half: a zero, or one whose exponent is in the middle half of
+//! what a double has (`fits`). `x87.rt` reads both kinds, and writes this one where it can; outside `x86_run` there is
+//! only the 80-bit one. The templates have only doubles, and leave every other number to the interpreter.
+//!
+//! Arithmetic on two such doubles that rounds to the nearest double gives what x87 does with 53 bits: x87's exponent
+//! has more room, which matters only for results that aren't in the middle half, and those are left too. With 24 bits,
+//! the double is rounded once more, which gives the same but where the double is halfway between two floats: left.
+//! With 64 bits only exact results are doubles. What was raised is the program's to see: a result that is inexact is
+//! left until the status word says that there was one, which stays. Two things differ from a processor and from the
+//! interpreter: C1 doesn't tell that a result was rounded up, and a register that is empty again keeps what it had
+//! before the block.
+//!
+//! The registers that a block uses are in v16 to v23 until it ends, and FXCH only gives them other names. TOP isn't
+//! known when a block is translated: all is counted from where it is as the block starts. Which registers are
+//! in use is found once for each. A stub that leaves the block has the code that brings the state up to date, see
+//! `flush`.
+
+use crate::decode::Insn;
+use crate::emit::*;
+use crate::memory::{READ, WRITE};
+use crate::ops;
+use crate::state::*;
+use crate::translate::{A, AF, AT, B, PF, Q2, QR, QS, STATE, T, T1, T2, T3, T4, host, packed, packed_fits, patch, rearrange};
+
+/// In the upper half of a register of the state: the lower half is a double.
+pub const FORM: u64 = 0x8000000000000000;
+
+// Where 64-bit code has r8 to r12. The control word, whether inexact results needn't be looked for, the status word,
+// TOP and the tags from there on, all as the block started but for what the templates say.
+const CONTROL: u64 = 10;
+const SURE: u64 = 11;
+const STATUS: u64 = 2;
+const BASE: u64 = 3;
+const TAGS: u64 = 23;
+/// The first of the registers of the SIMD unit that have x87's.
+const FIRST: u64 = 16;
+const E1: u64 = 27;
+const E2: u64 = 28;
+const E3: u64 = 30;
+
+/// What is known of x87 in the block so far. Registers are counted from the one that was the top as it started, and
+/// each has a bit in `held` to `moved`.
+#[derive(Clone, Copy)]
+pub struct Stack {
+    on: bool,
+    /// How far the top is from where it was.
+    depth: u64,
+    /// Three bits for each register: which of v16 to v23 it has.
+    places: u64,
+    held: u64,
+    /// Those that the state doesn't have yet.
+    dirty: u64,
+    valid: u64,
+    empty: u64,
+    /// Those whose tag may have changed.
+    moved: u64,
+    /// Whether the status word may have changed, and whether C1 is 0.
+    status: bool,
+    cleared: bool,
+    /// Whether the control word is one that arithmetic can have, whether it rounds to the nearest, and whether what the
+    /// host's arithmetic raises is x87's, see `claim`.
+    fit: bool,
+    nearest: bool,
+    pub claimed: bool,
+    /// The last instruction on numbers: its address, and its opcode from bit 32. Bit 63 says that there was one.
+    last: u64,
+}
+
+pub fn nothing() -> Stack {
+    Stack { on: false, depth: 0, places: 0o76543210, held: 0, dirty: 0, valid: 0, empty: 0, moved: 0, status: false, cleared: false,
+        fit: false, nearest: false, claimed: false, last: 0 }
+}
+
+impl Stack {
+    /// All that `flush` needs, 0 if there is nothing for it to do.
+    pub fn packed(&self) -> u64 {
+        let dirty = self.dirty & !self.empty;
+        if dirty == 0 && self.moved == 0 && self.depth == 0 && !self.status { return 0; }
+        self.places | (dirty << 24) | ((self.valid & self.moved) << 32) | ((self.empty & self.moved) << 40) | (self.moved << 48)
+            | (self.depth << 56) | ((self.status as u64) << 59)
+    }
+    pub fn last(&self) -> u64 { self.last }
+    /// The register that is `i` from the top.
+    fn slot(&self, i: u64) -> u64 { self.depth.wrapping_add(i) & 7 }
+    fn place(&self, k: u64) -> u64 { FIRST + ((self.places >> ((k * 3) as u32)) & 7) }
+    fn set(&mut self, k: u64) {
+        let bit = 1u64 << (k as u32);
+        self.held |= bit;
+        self.dirty |= bit;
+        if self.valid & bit == 0 { self.moved |= bit; }
+        self.valid |= bit;
+        self.empty &= !bit;
+    }
+    fn push(&mut self) { self.depth = self.depth.wrapping_sub(1) & 7; let k = self.depth; self.set(k); }
+    fn pop(&mut self) {
+        let bit = 1u64 << (self.depth as u32);
+        self.held &= !bit;
+        self.dirty &= !bit;
+        self.valid &= !bit;
+        self.empty |= bit;
+        self.moved |= bit;
+        self.depth = self.depth.wrapping_add(1) & 7;
+    }
+    fn exchange(&mut self, k: u64, j: u64) {
+        let (a, b) = ((self.places >> ((k * 3) as u32)) & 7, (self.places >> ((j * 3) as u32)) & 7);
+        self.places &= !((7u64 << ((k * 3) as u32)) | (7u64 << ((j * 3) as u32)));
+        self.places |= (b << ((k * 3) as u32)) | (a << ((j * 3) as u32));
+    }
+}
+
+/// The address of the register `k` from where the top was, less X87, in T1.
+fn slot_address(t: &mut T, k: u64) {
+    if k == 0 { t.put(bitfield(true, UBFM, T1, BASE, 60, 2)); }
+    else { t.put(add_sub_imm(true, false, false, T1, BASE, k, false)); t.put(bitfield(true, UBFM, T1, T1, 60, 2)); }
+    t.put(add_sub(true, false, false, T1, STATE, T1, LSL, 0));
+}
+
+/// Brings the state up to date with what the block did, as `Stack::packed` and `Stack::last` have it. The flags stay.
+pub fn flush(t: &mut T, packed: u64, last: u64) {
+    if packed != 0 {
+        let field = |at: u32| (packed >> at) & 0xFF;
+        let (dirty, valid, empty, moved, depth) = (field(24), field(32), field(40), field(48), field(56) & 7);
+        if dirty != 0 {
+            t.put(movz(true, false, T2, 0x8000, 3));
+            let mut k = 0u64;
+            while k < 8 {
+                if (dirty >> (k as u32)) & 1 != 0 {
+                    slot_address(t, k);
+                    t.put(fp_memory(3, false, FIRST + ((packed >> ((k * 3) as u32)) & 7), T1, X87));
+                    t.put(memory(3, STORE, T2, T1, X87 + 8));
+                }
+                k += 1;
+            }
+        }
+        if moved != 0 {
+            let mut from = TAGS;
+            if valid != 0 { t.put(movz(true, false, T4, valid, 0)); t.put(logic(true, ORR, false, T3, from, T4, LSL, 0)); from = T3; }
+            if empty != 0 { t.put(movz(true, false, T4, empty, 0)); t.put(logic(true, AND, true, T3, from, T4, LSL, 0)); from = T3; }
+            t.put(extract(true, false, T3, from, 0, 8));
+            t.put(shift_by(true, LSLV, T3, T3, BASE));
+            t.put(logic(true, ORR, false, T3, T3, T3, LSR, 8));
+            t.put(extract(true, false, T3, T3, 0, 8));
+            t.put(memory(3, STORE, T3, STATE, X87_TAGS));
+        }
+        if depth != 0 {
+            t.put(add_sub_imm(true, false, false, T1, BASE, depth, false));
+            t.put(insert(true, STATUS, T1, 11, 3));
+        }
+        t.put(memory(3, STORE, STATUS, STATE, X87_STATUS));
+    }
+    if last != 0 {
+        t.constant(T1, last & 0xFFFFFFFF);
+        t.put(memory(3, STORE, T1, STATE, X87_IP));
+        t.constant(T1, (last >> 32) & 0x7FF);
+        t.put(memory(3, STORE, T1, STATE, X87_OPCODE));
+    }
+}
+
+/// Once a block: the words of x87 in registers. With every exception masked none waits to be reported.
+fn start(t: &mut T, insn: &Insn) {
+    if t.stack.on { return; }
+    t.put(memory(3, LOAD, CONTROL, STATE, X87_CONTROL));
+    t.put(movz(true, false, T1, 0x3F, 0));
+    t.put(logic(true, AND, true, T1, T1, CONTROL, LSL, 0));
+    t.slow_zero(T1, true, insn.at);
+    t.put(memory(3, LOAD, STATUS, STATE, X87_STATUS));
+    t.put(memory(3, LOAD, TAGS, STATE, X87_TAGS));
+    t.put(extract(true, false, BASE, STATUS, 11, 3));
+    t.put(logic(true, ORR, false, TAGS, TAGS, TAGS, LSL, 8));
+    t.put(shift_by(true, LSRV, TAGS, TAGS, BASE));
+    sure(t);
+    t.stack.on = true;
+}
+/// Bit 0 of SURE says that the status word has an inexact result already and the precision isn't 64 bits.
+fn sure(t: &mut T) {
+    t.put(lsr_imm(true, SURE, STATUS, 5));
+    t.put(logic(true, AND, true, SURE, SURE, CONTROL, LSR, 8));
+}
+/// Goes to the interpreter unless arithmetic rounds to the nearest, with 24, 53 or 64 bits.
+fn fit(t: &mut T, insn: &Insn) {
+    if t.stack.fit { return; }
+    nearest(t, insn);
+    t.put(extract(true, false, T1, CONTROL, 8, 2));
+    t.put(add_sub_imm(true, true, false, T1, T1, 1, false));
+    t.slow_zero(T1, false, insn.at);
+    t.stack.fit = true;
+}
+fn nearest(t: &mut T, insn: &Insn) {
+    if t.stack.nearest { return; }
+    t.put(extract(true, false, T1, CONTROL, 10, 2));
+    t.slow_zero(T1, true, insn.at);
+    t.stack.nearest = true;
+}
+
+/// From here on what the host's arithmetic raises is x87's, which looks at its results instead: X87_RAISES says so to
+/// `SPILL` in `host.s`. What SSE's raised before goes to MXCSR. The host rounds as MXCSR says, so that has to be to the
+/// nearest.
+fn claim(t: &mut T, insn: &Insn) {
+    if t.stack.claimed { return; }
+    t.put(memory(3, LOAD, T1, STATE, X87_RAISES));
+    let at = t.c.here();
+    t.put(0);
+    t.put(memory(3, LOAD, T1, STATE, MXCSR));
+    t.put(extract(true, false, T2, T1, 13, 2));
+    t.slow_zero(T2, true, insn.at);
+    t.put(read_raised(T2));
+    let clear = t.c.here();
+    t.put(0);
+    t.put(extract(true, false, T3, T2, 0, 1));
+    t.put(logic(true, ORR, false, T1, T1, T3, LSL, 0));
+    t.put(extract(true, false, T3, T2, 1, 4));
+    t.put(logic(true, ORR, false, T1, T1, T3, LSL, 2));
+    t.put(extract(true, false, T3, T2, 7, 1));
+    t.put(logic(true, ORR, false, T1, T1, T3, LSL, 1));
+    t.put(memory(3, STORE, T1, STATE, MXCSR));
+    t.put(write_raised(ZR));
+    patch(clear, branch_zero(clear, t.c.here(), T2, false));
+    t.put(movz(true, false, T1, 1, 0));
+    t.put(memory(3, STORE, T1, STATE, X87_RAISES));
+    patch(at, branch_zero(at, t.c.here(), T1, true));
+    t.stack.claimed = true;
+    t.mxcsr_plain = false;
+}
+/// The other way round, before SSE's arithmetic, or a call that leaves the block.
+pub fn disclaim(t: &mut T) {
+    t.put(memory(3, LOAD, T1, STATE, X87_RAISES));
+    let at = t.c.here();
+    t.put(0);
+    t.put(write_raised(ZR));
+    t.put(memory(3, STORE, ZR, STATE, X87_RAISES));
+    patch(at, branch_zero(at, t.c.here(), T1, false));
+    t.stack.claimed = false;
+}
+
+/// The register `i` from the top in one of the SIMD unit's, or 64 if it is known to be empty.
+fn at_top(t: &mut T, insn: &Insn, i: u64) -> u64 {
+    let k = t.stack.slot(i);
+    let bit = 1u64 << (k as u32);
+    if t.stack.empty & bit != 0 { return 64; }
+    if t.stack.valid & bit == 0 {
+        t.put(extract(true, false, T1, TAGS, k, 1));
+        t.slow_zero(T1, false, insn.at);
+        t.stack.valid |= bit;
+    }
+    let r = t.stack.place(k);
+    if t.stack.held & bit == 0 {
+        slot_address(t, k);
+        t.put(fp_memory(3, true, r, T1, X87));
+        t.put(memory(3, LOAD, T2, T1, X87 + 8));
+        t.put(lsr_imm(true, T2, T2, 63));
+        t.slow_zero(T2, false, insn.at);
+        t.stack.held |= bit;
+    }
+    r
+}
+/// The register that a push goes to, or 64 if it is known to be in use.
+fn above(t: &mut T, insn: &Insn) -> u64 {
+    let k = t.stack.slot(7);
+    let bit = 1u64 << (k as u32);
+    if t.stack.valid & bit != 0 { return 64; }
+    if t.stack.empty & bit == 0 {
+        t.put(extract(true, false, T1, TAGS, k, 1));
+        t.slow_zero(T1, true, insn.at);
+        t.stack.empty |= bit;
+    }
+    t.stack.place(k)
+}
+
+/// Goes to the interpreter unless the double in `d` is a zero or has an exponent from 0x200 to 0x5FF: one whose upper
+/// two bits differ. Its bits stay in T3.
+fn fits(t: &mut T, d: u64, insn: &Insn) {
+    t.put(fp_to(true, T3, d));
+    t.put(logic(true, EOR, false, T1, T3, T3, LSL, 1));
+    let at = t.c.here();
+    t.put(branch_bit(at, at + 12, T1, 62, true));
+    t.put(lsl_imm(true, T1, T3, 1));
+    t.slow_zero(T1, true, insn.at);
+}
+
+/// The operand in memory as a double in QS. It may be a float or a double, of `size` 2 or 3, or a whole number.
+fn fetch(t: &mut T, insn: &Insn, size: u64, whole: bool) {
+    t.address(insn, true);
+    t.check(insn, size, READ);
+    if whole {
+        t.put(memory(size, LOAD, T3, AT, 0));
+        if size == 3 {
+            // One that a double has exactly.
+            t.put(movz(true, false, T1, 0x20, 3));
+            t.put(add_sub(true, false, false, T1, T1, T3, LSL, 0));
+            t.put(lsr_imm(true, T1, T1, 54));
+            t.slow_zero(T1, true, insn.at);
+        } else { t.put(extract(true, true, T3, T3, 0, 8u64 << (size as u32))); }
+        t.put(fp_from_int(true, true, QS, T3));
+        return;
+    }
+    if size == 3 { t.put(fp_memory(3, true, QS, AT, 0)); fits(t, QS, insn); return; }
+    t.put(memory(2, LOAD, T3, AT, 0));
+    // Not a denormal, an infinity or a NaN: with one added, the exponent has a bit above its lowest.
+    t.put(add_sub_imm(false, false, false, T1, T3, 0x800, true));
+    t.put(extract(true, false, T1, T1, 24, 7));
+    let at = t.c.here();
+    t.put(branch_zero(at, at + 12, T1, true));
+    t.put(lsl_imm(false, T1, T3, 1));
+    t.slow_zero(T1, true, insn.at);
+    t.put(fp_from(false, QS, T3));
+    t.put(fp_convert(true, QS, QS));
+}
+
+/// fmsub: `d` = `a` - `n` * `m`, rounded once.
+fn multiply_less(d: u64, n: u64, m: u64, a: u64) -> u64 { 0x1F408000 | (m << 16) | (a << 10) | (n << 5) | d }
+
+/// Goes to the interpreter unless the double in `d` is 0.
+fn is_zero(t: &mut T, d: u64, insn: &Insn) {
+    t.put(fp_to(true, T1, d));
+    t.put(lsl_imm(true, T1, T1, 1));
+    t.slow_zero(T1, true, insn.at);
+}
+
+/// `op` of `x` and `y` in QR, rounded as the control word says: 0 add, 1 multiply, 4 subtract, 6 divide, and 8 for the
+/// square root of `x`.
+fn compute(t: &mut T, insn: &Insn, op: u64, x: u64, y: u64) {
+    fit(t, insn);
+    claim(t, insn);
+    t.put(match op {
+        0 => fp_arith(true, FADD, QR, x, y),
+        1 => fp_arith(true, FMUL, QR, x, y),
+        4 => fp_arith(true, FSUB, QR, x, y),
+        6 => fp_arith(true, FDIV, QR, x, y),
+        _ => fp_sqrt(true, QR, x),
+    });
+    // 24 bits: bit 9 of the control word is 0. Then the lower 29 of the fraction go.
+    let long = t.c.here();
+    t.put(0);
+    t.put(fp_to(true, T3, QR));
+    t.put(lsl_imm(true, T3, T3, 35));
+    t.put(movz(true, false, T2, 0x8000, 3));
+    t.put(logic(true, EOR, false, T2, T2, T3, LSL, 0));
+    t.slow_zero(T2, false, insn.at);
+    let at = t.c.here();
+    t.put(branch_bit(at, at + 8, SURE, 0, true));
+    t.slow_zero(T3, true, insn.at);
+    // urshr and shl.
+    t.put(0x7F632400 | (QR << 5) | QR);
+    t.put(0x5F5D5400 | (QR << 5) | QR);
+    patch(long, branch_bit(long, t.c.here(), CONTROL, 9, true));
+    fits(t, QR, insn);
+    let sure = t.c.here();
+    t.put(0);
+    // What the rounding left out is a double itself, as nothing here comes near the least or the largest one.
+    match op {
+        0 | 4 => {
+            t.put(fp_arith(true, FSUB, E1, QR, x));
+            t.put(fp_arith(true, FSUB, E2, QR, E1));
+            t.put(fp_arith(true, FSUB, E2, x, E2));
+            t.put(fp_arith(true, if op == 0 { FSUB } else { FADD }, E3, y, E1));
+            t.put(fp_arith(true, if op == 0 { FADD } else { FSUB }, E1, E2, E3));
+        }
+        1 => t.put(multiply_less(E1, x, y, QR)),
+        6 => t.put(multiply_less(E1, QR, y, x)),
+        _ => t.put(multiply_less(E1, QR, QR, x)),
+    }
+    is_zero(t, E1, insn);
+    patch(sure, branch_bit(sure, t.c.here(), SURE, 0, true));
+}
+
+/// What all instructions on numbers do at their end, after the last way out: C1 is cleared but by a few, and the
+/// program can ask which was the last and where its operand was.
+fn done(t: &mut T, insn: &Insn, clears: bool) -> bool {
+    if clears && !t.stack.cleared {
+        t.put(insert(true, STATUS, ZR, 9, 1));
+        t.stack.cleared = true;
+        t.stack.status = true;
+    }
+    if !insn.direct { t.put(memory(3, STORE, AT, STATE, X87_DATA)); }
+    t.stack.last = (1u64 << 63) | ((((insn.opcode & 7) << 8) | insn.modrm) << 32) | insn.at;
+    true
+}
+
+/// Compares `x` and `y`, which aren't NaNs: C0 for less and C3 for equal in the status word, or CF and ZF.
+fn compare(t: &mut T, x: u64, y: u64, flags: bool) {
+    t.put(fp_mask(true, FCMGT, E1, y, x));
+    t.put(fp_mask(true, FCMEQ, E2, x, y));
+    t.put(fp_to(true, T1, E1));
+    t.put(fp_to(true, T2, E2));
+    if flags {
+        // Bits 3 to 0 are N, Z, C and V.
+        t.put(movz(true, false, T3, 0, 0));
+        t.put(insert(true, T3, T1, 1, 1));
+        t.put(insert(true, T3, T2, 2, 1));
+        t.put(rmif(T3, 0, 15));
+        t.put(movz(true, false, PF, 1, 0));
+        t.put(movz(true, false, AF, 0, 0));
+        return;
+    }
+    t.put(insert(true, STATUS, T1, 8, 1));
+    t.put(insert(true, STATUS, ZR, 10, 1));
+    t.put(insert(true, STATUS, T2, 14, 1));
+    t.stack.status = true;
+}
+
+/// Loads `d`, a register of the SIMD unit's, as the new top.
+fn push(t: &mut T, insn: &Insn, d: u64) -> bool {
+    let r = above(t, insn);
+    if r == 64 { return false; }
+    t.put(fp_move(r, d));
+    t.stack.push();
+    done(t, insn, true)
+}
+
+/// fst and fstp to memory, as a double or a float.
+fn store(t: &mut T, insn: &Insn, size: u64, pops: bool) -> bool {
+    let v = at_top(t, insn, 0);
+    if v == 64 { return false; }
+    let mut from = v;
+    if size == 2 {
+        nearest(t, insn);
+        claim(t, insn);
+        // An exponent with which it is a float with nothing special: from 898 to 1149, or a zero.
+        t.put(fp_to(true, T3, v));
+        t.put(extract(true, false, T1, T3, 52, 11));
+        t.put(add_sub_imm(true, true, false, T2, T1, 898, false));
+        t.put(add_sub_imm(true, true, false, T1, T1, 1150, false));
+        t.put(logic(true, AND, true, T1, T1, T2, LSL, 0));
+        let at = t.c.here();
+        t.put(branch_bit(at, at + 12, T1, 63, true));
+        t.put(lsl_imm(true, T1, T3, 1));
+        t.slow_zero(T1, true, insn.at);
+        t.put(fp_convert(false, QR, v));
+        from = QR;
+        // Inexact, for the first time.
+        let at = t.c.here();
+        t.put(0);
+        t.put(fp_convert(true, QS, QR));
+        t.put(fp_to(true, T1, QS));
+        t.put(logic(true, EOR, false, T1, T1, T3, LSL, 0));
+        t.slow_zero(T1, true, insn.at);
+        patch(at, branch_bit(at, t.c.here(), STATUS, 5, true));
+    }
+    t.address(insn, true);
+    t.check(insn, size, WRITE);
+    t.put(fp_memory(size, false, from, AT, 0));
+    done(t, insn, true);
+    if pops { t.stack.pop(); }
+    true
+}
+
+/// fist, fistp and fisttp, which cuts off.
+fn store_whole(t: &mut T, insn: &Insn, size: u64, cuts: bool, pops: bool) -> bool {
+    let v = at_top(t, insn, 0);
+    if v == 64 { return false; }
+    claim(t, insn);
+    if !cuts {
+        t.put(extract(true, false, T1, CONTROL, 10, 2));
+        let at = t.c.here();
+        t.put(0);
+        // Up or down is the interpreter's.
+        t.put(add_sub_imm(true, true, false, T1, T1, 3, false));
+        t.slow_zero(T1, true, insn.at);
+        t.put(fp_to_int(true, true, true, T3, v));
+        let over = t.c.here();
+        t.put(0);
+        patch(at, branch_zero(at, t.c.here(), T1, false));
+        t.put(fp_to_int(true, true, false, T3, v));
+        patch(over, branch(over, t.c.here(), false));
+    } else { t.put(fp_to_int(true, true, true, T3, v)); }
+    if size == 3 {
+        // Below 2^62, so that it is no end of what fits.
+        t.put(logic(true, EOR, false, T1, T3, T3, LSL, 1));
+        t.put(lsr_imm(true, T1, T1, 63));
+    } else {
+        t.put(extract(true, true, T1, T3, 0, 8u64 << (size as u32)));
+        t.put(logic(true, EOR, false, T1, T1, T3, LSL, 0));
+    }
+    t.slow_zero(T1, true, insn.at);
+    let at = t.c.here();
+    t.put(0);
+    t.put(fp_from_int(true, true, QS, T3));
+    t.put(fp_arith(true, FSUB, QS, QS, v));
+    is_zero(t, QS, insn);
+    patch(at, branch_bit(at, t.c.here(), STATUS, 5, true));
+    t.address(insn, true);
+    t.check(insn, size, WRITE);
+    t.put(memory(size, STORE, T3, AT, 0));
+    done(t, insn, true);
+    if pops { t.stack.pop(); }
+    true
+}
+
+/// frndint: to a whole number, in the direction that the control word says.
+fn round(t: &mut T, insn: &Insn, v: u64) {
+    let low = t.c.here();
+    t.put(0);
+    let up = t.c.here();
+    t.put(0);
+    t.put(fp_round(true, FRINTN, QR, v));
+    let a = t.c.here();
+    t.put(0);
+    patch(up, branch_bit(up, t.c.here(), CONTROL, 11, true));
+    t.put(fp_round(true, FRINTP, QR, v));
+    let b = t.c.here();
+    t.put(0);
+    patch(low, branch_bit(low, t.c.here(), CONTROL, 10, true));
+    let zero = t.c.here();
+    t.put(0);
+    t.put(fp_round(true, FRINTM, QR, v));
+    let c = t.c.here();
+    t.put(0);
+    patch(zero, branch_bit(zero, t.c.here(), CONTROL, 11, true));
+    t.put(fp_round(true, FRINTZ, QR, v));
+    let end = t.c.here();
+    patch(a, branch(a, end, false));
+    patch(b, branch(b, end, false));
+    patch(c, branch(c, end, false));
+    let sure = t.c.here();
+    t.put(0);
+    t.put(fp_to(true, T1, QR));
+    t.put(fp_to(true, T2, v));
+    t.put(logic(true, EOR, false, T1, T1, T2, LSL, 0));
+    t.slow_zero(T1, true, insn.at);
+    patch(sure, branch_bit(sure, t.c.here(), STATUS, 5, true));
+}
+
+/// The status word as a program reads it, in T3.
+fn status_word(t: &mut T) {
+    let depth = t.stack.depth;
+    let mut top = BASE;
+    if depth != 0 { t.put(add_sub_imm(true, false, false, T1, BASE, depth, false)); top = T1; }
+    t.put(movz(true, false, T3, 0x7F7F, 0));
+    t.put(logic(true, AND, false, T3, STATUS, T3, LSL, 0));
+    t.put(insert(true, T3, top, 11, 3));
+}
+
+/// Arithmetic with the register `to` from the top as its first operand, and the result's place: `digit` is add,
+/// multiply, 4 subtract, 5 subtract from, 6 divide and 7 divide into.
+fn arithmetic(t: &mut T, insn: &Insn, to: u64, digit: u64, x: u64, y: u64) {
+    let (x, y) = if digit == 5 || digit == 7 { (y, x) } else { (x, y) };
+    compute(t, insn, if digit > 1 { digit & 6 } else { digit }, x, y);
+    let k = t.stack.slot(to);
+    let r = t.stack.place(k);
+    t.put(fp_move(r, QR));
+    t.stack.set(k);
+}
+
+/// Translates an instruction of x87. False if it is one for the interpreter.
+pub fn translate(t: &mut T, insn: &Insn) -> bool {
+    let (op, m) = (insn.opcode, insn.modrm);
+    let (digit, i) = ((m >> 3) & 7, m & 7);
+    if op == 0x9B { start(t, insn); return true; }
+    if !insn.direct { return insn.seg == 0 && from_memory(t, insn, op, digit); }
+    start(t, insn);
+    let clears = !(((op == 0xDA || op == 0xDB) && m < 0xE0) || ((op == 0xDB || op == 0xDF) && m >= 0xE8));
+    match (op, digit) {
+        (0xDF, 4) => {
+            if m != 0xE0 { return false; }
+            status_word(t);
+            t.put(insert(true, crate::translate::host(0), T3, 0, 16));
+            return true;
+        }
+        (0xDB, 4) => {
+            if m != 0xE2 { return false; }
+            t.put(insert(true, STATUS, ZR, 0, 7));
+            t.stack.status = true;
+            sure(t);
+            return true;
+        }
+        (0xD9, 0) => { let d = at_top(t, insn, i); return d != 64 && push(t, insn, d); }
+        (0xD9, 1) | (0xDD, 1) | (0xDF, 1) => {
+            if at_top(t, insn, 0) == 64 || at_top(t, insn, i) == 64 { return false; }
+            let (k, j) = (t.stack.slot(0), t.stack.slot(i));
+            t.stack.exchange(k, j);
+            t.stack.set(k);
+            t.stack.set(j);
+        }
+        (0xD9, 4..=7) => return function(t, insn, m),
+        (0xDD, 2) | (0xDD, 3) => {
+            let v = at_top(t, insn, 0);
+            if v == 64 { return false; }
+            let (k, j) = (t.stack.slot(0), t.stack.slot(i));
+            if digit == 2 { if i != 0 { let r = t.stack.place(j); t.put(fp_move(r, v)); } }
+            else if i != 0 { t.stack.exchange(k, j); }
+            t.stack.set(j);
+            if digit == 3 { t.stack.pop(); }
+        }
+        (0xD8, 2) | (0xD8, 3) | (0xDC, 2) | (0xDC, 3) | (0xDE, 2) | (0xDE, 3) | (0xDA, 5) | (0xDD, 4) | (0xDD, 5) | (0xDB, 5) | (0xDB, 6)
+            | (0xDF, 5) | (0xDF, 6) => {
+            let both = (op == 0xDE && digit == 3) || op == 0xDA;
+            if both && i != 1 { return false; }
+            let (x, y) = (at_top(t, insn, 0), at_top(t, insn, i));
+            if x == 64 || y == 64 { return false; }
+            compare(t, x, y, op == 0xDB || op == 0xDF);
+            done(t, insn, clears);
+            let popping = if op == 0xDD { 5u64 } else { 3 };
+            if both || op == 0xDE || op == 0xDF || digit == popping { t.stack.pop(); }
+            if both { t.stack.pop(); }
+            return true;
+        }
+        (0xD8, _) => {
+            let (x, y) = (at_top(t, insn, 0), at_top(t, insn, i));
+            if x == 64 || y == 64 { return false; }
+            arithmetic(t, insn, 0, digit, x, y);
+        }
+        (0xDC, _) | (0xDE, _) => {
+            let (y, x) = (at_top(t, insn, 0), at_top(t, insn, i));
+            if x == 64 || y == 64 { return false; }
+            arithmetic(t, insn, i, if digit >= 4 { digit ^ 1 } else { digit }, x, y);
+            done(t, insn, clears);
+            if op == 0xDE { t.stack.pop(); }
+            return true;
+        }
+        (0xDA, 0..=3) | (0xDB, 0..=3) => {
+            let (x, y) = (at_top(t, insn, 0), at_top(t, insn, i));
+            if x == 64 || y == 64 { return false; }
+            t.holds(match digit { 0 => 2, 1 => 4, 2 => 6, _ => 10 } | (op & 1));
+            t.put(add_sub(true, true, false, T2, ZR, T2, LSL, 0));
+            t.put(fp_from(true, Q2, T2));
+            t.put(vlogic(VBSL, Q2, y, x));
+            t.put(fp_move(x, Q2));
+            let k = t.stack.slot(0);
+            t.stack.set(k);
+        }
+        _ => return false,
+    }
+    done(t, insn, clears)
+}
+
+/// D9 E0 to D9 FF.
+fn function(t: &mut T, insn: &Insn, m: u64) -> bool {
+    match m {
+        // fmov of 1.
+        0xE8 => { t.put(0x1E6E1000 | QS); return push(t, insn, QS); }
+        0xEE => { t.put(v_zero(QS)); return push(t, insn, QS); }
+        0xE0 | 0xE1 | 0xE4 | 0xFA | 0xFC => {}
+        _ => return false,
+    }
+    let v = at_top(t, insn, 0);
+    if v == 64 { return false; }
+    match m {
+        0xE4 => { t.put(v_zero(QS)); compare(t, v, QS, false); return done(t, insn, true); }
+        // fneg and fabs.
+        0xE0 => t.put(0x1E614000 | (v << 5) | v),
+        0xE1 => t.put(0x1E60C000 | (v << 5) | v),
+        0xFA => { compute(t, insn, 8, v, v); t.put(fp_move(v, QR)); }
+        _ => { round(t, insn, v); t.put(fp_move(v, QR)); }
+    }
+    let k = t.stack.slot(0);
+    t.stack.set(k);
+    done(t, insn, true)
+}
+
+fn from_memory(t: &mut T, insn: &Insn, op: u64, digit: u64) -> bool {
+    match (op, digit) {
+        // fldcw: with an exception that isn't masked it is the interpreter's.
+        (0xD9, 5) => {
+            start(t, insn);
+            t.address(insn, true);
+            t.check(insn, 1, READ);
+            t.put(memory(1, LOAD, T3, AT, 0));
+            t.put(movz(true, false, T1, 0x3F, 0));
+            t.put(logic(true, AND, true, T1, T1, T3, LSL, 0));
+            t.slow_zero(T1, true, insn.at);
+            t.put(movz(true, false, T1, 0x1F3F, 0));
+            t.put(logic(true, AND, false, CONTROL, T3, T1, LSL, 0));
+            t.put(movz(true, false, T1, 0x40, 0));
+            t.put(logic(true, ORR, false, CONTROL, CONTROL, T1, LSL, 0));
+            t.put(memory(3, STORE, CONTROL, STATE, X87_CONTROL));
+            sure(t);
+            t.stack.fit = false;
+            t.stack.nearest = false;
+            return true;
+        }
+        (0xD9, 7) | (0xDD, 7) => {
+            start(t, insn);
+            t.address(insn, true);
+            t.check(insn, 1, WRITE);
+            if op == 0xDD { status_word(t); t.put(memory(1, STORE, T3, AT, 0)); } else { t.put(memory(1, STORE, CONTROL, AT, 0)); }
+            return true;
+        }
+        (0xD9, 1) | (0xD9, 4) | (0xD9, 6) | (0xDB, 4..=7) | (0xDD, 4..=6) | (0xDF, 4) | (0xDF, 6) => return false,
+        _ => {}
+    }
+    start(t, insn);
+    if op & 1 == 0 {
+        let x = at_top(t, insn, 0);
+        if x == 64 { return false; }
+        fetch(t, insn, match op { 0xDC => 3, 0xDE => 1, _ => 2 }, op == 0xDA || op == 0xDE);
+        if digit == 2 || digit == 3 { compare(t, x, QS, false); } else { arithmetic(t, insn, 0, digit, x, QS); }
+        done(t, insn, true);
+        if digit == 3 { t.stack.pop(); }
+        return true;
+    }
+    match (op, digit) {
+        (0xD9, 0) => { fetch(t, insn, 2, false); push(t, insn, QS) }
+        (0xDD, 0) => { fetch(t, insn, 3, false); push(t, insn, QS) }
+        (0xDB, 0) => { fetch(t, insn, 2, true); push(t, insn, QS) }
+        (0xDF, 0) => { fetch(t, insn, 1, true); push(t, insn, QS) }
+        (0xDF, 5) => { fetch(t, insn, 3, true); push(t, insn, QS) }
+        (0xD9, 2) | (0xD9, 3) => store(t, insn, 2, digit == 3),
+        (0xDD, 2) | (0xDD, 3) => store(t, insn, 3, digit == 3),
+        (0xDB, 1..=3) => store_whole(t, insn, 2, digit == 1, digit != 2),
+        (0xDF, 1..=3) => store_whole(t, insn, 1, digit == 1, digit != 2),
+        (0xDD, 1) => store_whole(t, insn, 3, true, true),
+        (0xDF, 7) => store_whole(t, insn, 3, false, true),
+        _ => false,
+    }
+}
+
+// MMX in 32-bit code. Its registers stay in the state, where x87's are: each template loads what it takes into v16 and
+// v17, does what SSE's does to those, and stores the low half. x87's own are out of the way first.
+
+/// The registers that a template loads the operands into.
+const M: u64 = 16;
+const N: u64 = 17;
+/// Of `T::mmx`: x87 is as MMX has it, all registers in use and the top at 0. The bits below are of the registers that
+/// have no double of this file's.
+const ENTERED: u64 = 1 << 8;
+
+/// Goes to the interpreter if an exception of x87 waits to be reported.
+fn none_waits(t: &mut T, insn: &Insn) {
+    t.put(memory(3, LOAD, T1, STATE, X87_STATUS));
+    t.put(memory(3, LOAD, T2, STATE, X87_CONTROL));
+    t.put(logic(true, AND, true, T2, T1, T2, LSL, 0));
+    t.put(extract(true, false, T2, T2, 0, 6));
+    t.slow_zero(T2, true, insn.at);
+}
+/// The first of a block's sees that x87 is as MMX has it. The interpreter does the one that makes it so.
+fn enter(t: &mut T, insn: &Insn) {
+    t.settle();
+    if t.mmx & ENTERED != 0 { return; }
+    none_waits(t, insn);
+    t.put(extract(true, false, T1, T1, 11, 3));
+    t.slow_zero(T1, true, insn.at);
+    t.put(memory(3, LOAD, T1, STATE, X87_TAGS));
+    t.put(add_sub_imm(true, true, false, T1, T1, 0xFF, false));
+    t.slow_zero(T1, true, insn.at);
+    t.mmx |= ENTERED;
+}
+/// The register `i` in `v`.
+fn load(t: &mut T, insn: &Insn, i: u64, v: u64) {
+    let (i, at) = (i & 7, X87 + ((i & 7) << 4));
+    if (t.mmx >> (i as u32)) & 1 == 0 {
+        t.put(memory(3, LOAD, T1, STATE, at + 8));
+        t.put(lsr_imm(true, T1, T1, 63));
+        t.slow_zero(T1, true, insn.at);
+        t.mmx |= 1u64 << (i as u32);
+    }
+    t.put(fp_memory(3, true, v, STATE, at));
+}
+/// And back. Writing one sets its exponent and sign to ones.
+fn keep(t: &mut T, i: u64, v: u64) {
+    let (i, at) = (i & 7, X87 + ((i & 7) << 4));
+    t.put(fp_memory(3, false, v, STATE, at));
+    t.put(movz(true, false, T1, 0xFFFF, 0));
+    t.put(memory(3, STORE, T1, STATE, at + 8));
+    t.mmx |= 1u64 << (i as u32);
+}
+
+pub fn emms(t: &mut T, insn: &Insn) -> bool {
+    t.settle();
+    none_waits(t, insn);
+    t.put(insert(true, T1, ZR, 11, 3));
+    t.put(memory(3, STORE, T1, STATE, X87_STATUS));
+    t.put(memory(3, STORE, ZR, STATE, X87_TAGS));
+    t.mmx = 0;
+    true
+}
+
+/// The MMX forms, but for those with floats and maskmovq.
+pub fn mmx(t: &mut T, insn: &Insn) -> bool {
+    let how = insn.imm & 0xFF;
+    match insn.op {
+        ops::MOVQ => {
+            enter(t, insn);
+            let (from, to) = if insn.x != 0 { (insn.reg, insn.rm) } else { (insn.rm, insn.reg) };
+            if insn.direct { load(t, insn, from, M); keep(t, to, M); return true; }
+            return moved(t, insn, 3, insn.x != 0);
+        }
+        ops::MOVNTQ => { if insn.direct { return false; } enter(t, insn); return moved(t, insn, 3, true); }
+        ops::FROM_GPR | ops::TO_GPR => {
+            if insn.size != 2 { return false; }
+            enter(t, insn);
+            let out = insn.op == ops::TO_GPR;
+            if !insn.direct { return moved(t, insn, 2, out); }
+            if out { load(t, insn, insn.reg, M); t.put(fp_to(false, host(insn.rm), M)); }
+            else { t.put(fp_from(false, M, host(insn.rm))); keep(t, insn.reg, M); }
+            return true;
+        }
+        // Between the low halves of an xmm register and of one of these.
+        ops::MOVQ2DQ => {
+            if !insn.direct || insn.reg > 15 { return false; }
+            enter(t, insn);
+            load(t, insn, insn.rm, insn.reg);
+            return true;
+        }
+        ops::MOVDQ2Q => {
+            if !insn.direct || insn.rm > 15 { return false; }
+            enter(t, insn);
+            keep(t, insn.reg, insn.rm);
+            return true;
+        }
+        ops::INSERT => {
+            enter(t, insn);
+            load(t, insn, insn.reg, M);
+            let mut from = host(insn.rm & 15);
+            if !insn.direct {
+                t.address(insn, true);
+                t.check(insn, 1, READ);
+                t.put(memory(1, LOAD, T3, AT, 0));
+                from = T3;
+            }
+            t.put(v_insert_general(1, M, how & 3, from));
+            keep(t, insn.reg, M);
+            return true;
+        }
+        ops::EXTRACT => {
+            if !insn.direct { return false; }
+            enter(t, insn);
+            load(t, insn, insn.rm, M);
+            t.put(v_lane_to(1, host(insn.reg), M, how & 3));
+            return true;
+        }
+        _ => {}
+    }
+    // As the form of SSE with v16 and v17, which it takes for xmm registers.
+    let mut same = *insn;
+    same.mmx = false;
+    same.direct = true;
+    same.reg = M;
+    same.rm = N;
+    let wide = insn.op == ops::PAIRWISE || insn.op == ops::PMADDUBSW;
+    match insn.op {
+        ops::PMOVMSKB => {
+            if !insn.direct { return false; }
+            enter(t, insn);
+            load(t, insn, insn.rm, N);
+            same.reg = insn.reg;
+            return packed(t, &same);
+        }
+        ops::VSHIFT => {
+            // By a constant: the register is in ModRM's lower bits.
+            if insn.x != 0 {
+                if !insn.direct || !packed_fits(&same) { return false; }
+                enter(t, insn);
+                load(t, insn, insn.rm, N);
+                if !packed(t, &same) { return false; }
+                keep(t, insn.rm, N);
+                return true;
+            }
+        }
+        ops::PSHUF => same.sub = 1,
+        ops::PACKED | ops::PMADDWD | ops::PSADBW | ops::PACK | ops::UNPCK | ops::PSHUFB | ops::PALIGNR | ops::PAIRWISE | ops::PMADDUBSW => {}
+        _ => return false,
+    }
+    // punpckh takes the upper half of what punpckl makes of all eight bytes.
+    let high = insn.op == ops::UNPCK && insn.sub != 0;
+    if high { same.sub = 0; }
+    if !wide && !packed_fits(&same) { return false; }
+    enter(t, insn);
+    load(t, insn, insn.reg, M);
+    if insn.direct { load(t, insn, insn.rm, N); }
+    else {
+        t.address(insn, true);
+        t.check(insn, 3, READ);
+        t.put(fp_memory(3, true, N, AT, 0));
+    }
+    match insn.op {
+        // Both operands' 16 bytes in one register.
+        ops::PACK | ops::PAIRWISE => t.put(v_insert_lane(3, M, 1, N, 0)),
+        ops::PALIGNR => {
+            if how >= 32 { same.imm = 32; }
+            t.put(v_insert_lane(3, N, 1, M, 0));
+            t.put(v_zero(M));
+        }
+        ops::PSHUFB => { t.put(v_bytes(E1, 0x87)); t.put(v_logic(VAND, N, N, E1)); }
+        _ => {}
+    }
+    let done = if wide { rearrange(t, &same) } else { packed(t, &same) };
+    if !done { return false; }
+    if high { t.put(v_extract(M, M, M, 8)); }
+    keep(t, insn.reg, M);
+    true
+}
+/// Between a register and `1 << size` bytes of memory.
+fn moved(t: &mut T, insn: &Insn, size: u64, out: bool) -> bool {
+    if out { load(t, insn, insn.reg, M); }
+    t.address(insn, true);
+    t.check(insn, size, if out { WRITE } else { READ });
+    t.put(fp_memory(size, !out, M, AT, 0));
+    if !out { keep(t, insn.reg, M); }
+    true
+}

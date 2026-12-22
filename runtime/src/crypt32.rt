@@ -10,6 +10,7 @@
 //! and its store, then CERT_CONTEXT, CERT_INFO, the DER, the extensions and the texts they point to.
 
 use crate::effects::*;
+use crate::layout::{put_word, set_handle};
 use crate::k_base::{fail, narrow_in};
 use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
 use crate::rtl::set_last_error;
@@ -25,28 +26,35 @@ const CRYPT_E_ASN1_BADTAG: u64 = 0x8009310B;
 const E_INVALIDARG: u64 = 0x80070057;
 const ERROR_INVALID_DATA: u64 = 13;
 
-const MAGIC: u64 = 0x5452454354534D;
-const B_MAGIC: u64 = 0;
-const B_REFS: u64 = 8;
-const B_NEXT: u64 = 16;
-const B_STORE: u64 = 24;
-const CONTEXT: u64 = 32;
-const INFO: u64 = 72;
-const FIXED: u64 = 280;
+pub const MAGIC: u64 = 0x5452454354534D;
+pub const B_MAGIC: u64 = 0;
+pub const B_REFS: u64 = 8;
+pub const B_NEXT: u64 = 16;
+pub const B_STORE: u64 = 24;
+const B_TWIN: u64 = 32;
+pub const CONTEXT: u64 = 40;
+pub const INFO: u64 = 80;
+const FIXED: u64 = 288;
+
+// A 32-bit program gets a twin of the block's CERT_CONTEXT, in its own memory and layout: a mark and the block's place, the
+// context of 20 bytes, its CERT_INFO of 112, the extensions of 16 each, and the bytes that all of them lead to. The block is
+// the runtime's own then, above 4 GB.
+const TWIN_MAGIC: u64 = 0x4E4957544D;
+const TWIN: u64 = 16;
 
 // A store, in the runtime's memory.
 const S_NEXT: u64 = 0;
 const S_MAGIC: u64 = 8;
-const S_FIRST: u64 = 16;
+pub const S_FIRST: u64 = 16;
 const S_OPENS: u64 = 24;
-const S_ROOTS: u64 = 32;
+pub const S_ROOTS: u64 = 32;
 const S_SIZE: u64 = 48;
 const STORE_MAGIC: u64 = 0x45524F5453;
 
 // DER.
 
 /// A value: its tag, where its content starts, how long it is, and where the next begins.
-fn tlv(at: u64, end: u64) -> Option<(u64, u64, u64, u64)> {
+pub fn tlv(at: u64, end: u64) -> Option<(u64, u64, u64, u64)> {
     if at + 2 > end { return None; }
     let tag = peek8(at);
     let mut length = peek8(at + 1);
@@ -63,7 +71,7 @@ fn tlv(at: u64, end: u64) -> Option<(u64, u64, u64, u64)> {
     Some((tag, p, length, p + length))
 }
 /// An OBJECT IDENTIFIER's content as dotted text, at a place, with a zero; how many bytes it took.
-fn put_oid(content: u64, length: u64, to: u64) -> u64 {
+pub fn put_oid(content: u64, length: u64, to: u64) -> u64 {
     let mut b = to;
     let mut value = 0u64;
     let mut first = true;
@@ -92,7 +100,7 @@ fn put_oid(content: u64, length: u64, to: u64) -> u64 {
     b + 1 - to
 }
 /// Writes a number's digits; where they end.
-fn put_decimal(to: u64, value: u64) -> u64 {
+pub fn put_decimal(to: u64, value: u64) -> u64 {
     let mut n = 1u64;
     let mut v = value / 10;
     while v != 0 { n += 1; v /= 10; }
@@ -114,7 +122,7 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
 }
 fn digits_of(at: u64, n: u64) -> u64 { let mut v = 0u64; let mut i = 0u64; while i < n { v = v * 10 + (peek8(at + i) - 48); i += 1; } v }
 /// A UTCTime or GeneralizedTime as a FILETIME.
-fn time_of(tag: u64, at: u64, length: u64) -> u64 {
+pub fn time_of(tag: u64, at: u64, length: u64) -> u64 {
     let (year, rest) = if tag == 0x17 {
         if length < 11 { return 0; }
         let y = digits_of(at, 2);
@@ -131,7 +139,7 @@ fn time_of(tag: u64, at: u64, length: u64) -> u64 {
 }
 
 /// Builds a certificate's block from DER in the runtime's memory, in the guest's memory: its place, or None.
-fn make_block<S: Sys>(s: &S, der: u64, n: u64, store: u64) -> Option<u64> {
+pub fn make_block<S: Sys>(s: &S, der: u64, n: u64, store: u64) -> Option<u64> {
     let (tag, c, cl, _) = tlv(der, der + n)?;
     if tag != 0x30 { return None; }
     let (tag, tbs, tl, _) = tlv(c, c + cl)?;
@@ -260,12 +268,46 @@ fn make_block<S: Sys>(s: &S, der: u64, n: u64, store: u64) -> Option<u64> {
         if fixed > 250 { return None; }
     }
     // The block in the guest's memory, its offsets made places.
-    let place = crate::process::guest_keep(s, top);
+    let place = if s.narrow() { keep(top) } else { crate::process::guest_keep(s, top) };
     if place == 0 { return None; }
     let mut f = 0u64;
     while f < fixed { let at = b + peek(fixes + 8 * f); poke(at, peek(at) + place); f += 1; }
-    if s.give(place, b, top).is_err() { return None; }
+    if s.narrow() { copy(place, b, top); if !twin(s, place, top) { give_back(place); return None; } } else if s.give(place, b, top).is_err() { return None; }
     Some(place)
+}
+/// Makes the twin of a block for a 32-bit program. Whether there was memory for it.
+fn twin<S: Sys>(s: &S, block: u64, size: u64) -> bool {
+    let count = peek32(block + INFO + 192);
+    let head = TWIN + 20 + 112 + 16 * count;
+    let g = crate::process::guest_keep(s, head + size - FIXED);
+    if g == 0 { return false; }
+    let t = scratch(s, head + size - FIXED);
+    fill(t, 0, head);
+    copy(t + head, block + FIXED, size - FIXED);
+    let there = |p: u64| if p == 0 { 0 } else { p - block - FIXED + g + head };
+    poke(t, TWIN_MAGIC);
+    poke(t + 8, block);
+    let (x, from) = (t + TWIN, block + CONTEXT);
+    poke32(x, peek32(from)); poke32(x + 4, there(peek(from + 8))); poke32(x + 8, peek32(from + 16)); poke32(x + 12, g + TWIN + 20);
+    // The parts of CERT_INFO: a number, sizes with a place, two times.
+    let (x, from) = (x + 20, block + INFO);
+    poke32(x, peek32(from));
+    for (to, at) in [(4u64, 8u64), (24, 48), (48, 80), (68, 120), (80, 144), (92, 168)].iter() { poke32(x + *to, peek32(from + *at)); poke32(x + *to + 4, there(peek(from + *at + 8))); }
+    // An algorithm: the place of its name, and its parameters' size and place.
+    for (to, at) in [(12u64, 24u64), (56, 96)].iter() { poke32(x + *to, there(peek(from + *at))); poke32(x + *to + 4, peek32(from + *at + 8)); poke32(x + *to + 8, there(peek(from + *at + 16))); }
+    // How many bits aren't used, of the three that are bits.
+    for (to, at) in [(76u64, 136u64), (88, 160), (100, 184)].iter() { poke32(x + *to, peek32(from + *at)); }
+    copy(x + 32, from + 64, 16);
+    poke32(x + 104, count);
+    if count != 0 { poke32(x + 108, g + TWIN + 132); }
+    let (array, mut i) = (peek(from + 200), 0u64);
+    while i < count {
+        let (to, at) = (x + 112 + 16 * i, array + 32 * i);
+        poke32(to, there(peek(at))); poke32(to + 4, peek32(at + 8)); poke32(to + 8, peek32(at + 16)); poke32(to + 12, there(peek(at + 24)));
+        i += 1;
+    }
+    poke(block + B_TWIN, g + TWIN);
+    s.give(g, t, head + size - FIXED).is_ok()
 }
 /// CRYPT_ALGORITHM_IDENTIFIER at `field` (`field_offset` in the block) from an AlgorithmIdentifier's content.
 fn put_algorithm(b: u64, top: u64, field: u64, field_offset: u64, v: u64, vl: u64, off: u64, fixes: u64, fixed: &mut u64) -> Option<u64> {
@@ -286,23 +328,50 @@ fn put_algorithm(b: u64, top: u64, field: u64, field_offset: u64, v: u64, vl: u6
 
 // Blocks and contexts.
 
-fn block_of<S: Sys>(s: &S, context: u64) -> Option<u64> {
+pub fn block_of<S: Sys>(s: &S, context: u64) -> Option<u64> {
     if context < CONTEXT { return None; }
+    if s.narrow() {
+        let Ok(p) = s.span(context - TWIN, TWIN, READ) else { return None; };
+        return if peek(p) == TWIN_MAGIC { Some(peek(p + 8)) } else { None };
+    }
     let b = context - CONTEXT;
     match s.span(b, CONTEXT, READ) { Ok(p) => if peek(p + B_MAGIC) == MAGIC { Some(b) } else { None }, Err(_) => None }
 }
-fn hold(block: u64) { poke(block + B_REFS, peek(block + B_REFS) + 1); }
-fn let_go<S: Sys>(s: &S, block: u64) {
+/// The CERT_CONTEXT of a block that the program sees, and its CERT_INFO.
+pub fn context_of(block: u64) -> u64 { if peek(block + B_TWIN) != 0 { peek(block + B_TWIN) } else { block + CONTEXT } }
+pub fn info_of(block: u64) -> u64 { if peek(block + B_TWIN) != 0 { peek(block + B_TWIN) + 20 } else { block + INFO } }
+/// The CERT_PUBLIC_KEY_INFO in one of these.
+pub fn key_in<S: Sys>(s: &S, info: u64) -> u64 { s.part(info, 96, 56) }
+/// Says in a context which store it was found in.
+fn set_store<S: Sys>(s: &S, block: u64, store: u64) -> Result<(), Fault> {
+    poke(block + CONTEXT + 32, store);
+    if peek(block + B_TWIN) != 0 { set_handle(s, peek(block + B_TWIN) + 16, store)?; }
+    Ok(())
+}
+/// A CRYPT_DATA_BLOB, or what has a size and a place like one: where its bytes are, and how many.
+pub fn blob_at<S: Sys>(s: &S, at: u64) -> Result<(u64, u64), Fault> {
+    let n = s.r32(at)?;
+    Ok((s.span(s.rp(at + s.word(at))?, n, READ)?, n))
+}
+pub fn hold(block: u64) { poke(block + B_REFS, peek(block + B_REFS) + 1); }
+pub fn let_go<S: Sys>(s: &S, block: u64) {
     let left = peek(block + B_REFS) - 1;
     poke(block + B_REFS, left);
-    if left == 0 { poke(block + B_MAGIC, 0); crate::heap::free(s, s.p(HEAP), block); }
+    if left != 0 { return; }
+    poke(block + B_MAGIC, 0);
+    crate::chains::dropped(s, block, 0);
+    let seen = peek(block + B_TWIN);
+    if seen == 0 { crate::heap::free(s, s.p(HEAP), block); return; }
+    let _ = s.w64(seen - TWIN, 0);
+    crate::heap::free(s, s.p(HEAP), seen - TWIN);
+    give_back(block);
 }
 /// The DER of a certificate: where it is and how long.
-fn der_of(block: u64) -> (u64, u64) { (peek(block + CONTEXT + 8), peek32(block + CONTEXT + 16)) }
+pub fn der_of(block: u64) -> (u64, u64) { (peek(block + CONTEXT + 8), peek32(block + CONTEXT + 16)) }
 
 // Stores.
 
-fn new_store<S: Sys>(s: &S, roots: bool) -> u64 {
+pub fn new_store<S: Sys>(s: &S, roots: bool) -> u64 {
     let st = keep(S_SIZE);
     poke(st + S_MAGIC, STORE_MAGIC);
     poke(st + S_OPENS, 1);
@@ -311,13 +380,13 @@ fn new_store<S: Sys>(s: &S, roots: bool) -> u64 {
     s.set_p(CERT_STORES, st);
     st
 }
-fn store_of<S: Sys>(s: &S, h: u64) -> Option<u64> {
+pub fn store_of<S: Sys>(s: &S, h: u64) -> Option<u64> {
     let mut st = s.p(CERT_STORES);
     while st != 0 { if st == h && peek(st + S_MAGIC) == STORE_MAGIC { return Some(st); } st = peek(st + S_NEXT); }
     None
 }
 /// The first certificate of a store: the Mac's roots for ROOT, read once.
-fn first_of<S: Sys>(s: &S, st: u64) -> u64 {
+pub fn first_of<S: Sys>(s: &S, st: u64) -> u64 {
     if peek(st + S_ROOTS) == 0 { return peek(st + S_FIRST); }
     if s.p(ROOTS_READ) == 0 {
         s.set_p(ROOTS_READ, 1);
@@ -403,8 +472,8 @@ pub fn CertEnumCertificatesInStore<S: Sys>(s: &S, h: u64, previous: u64) -> Answ
     };
     if next == 0 { return fail(s, CRYPT_E_NOT_FOUND); }
     hold(next);
-    s.w64(next + CONTEXT + 32, h)?;
-    Ok(next + CONTEXT)
+    set_store(s, next, h)?;
+    Ok(context_of(next))
 }
 pub fn CertDuplicateCertificateContext<S: Sys>(s: &S, context: u64) -> Answer {
     match block_of(s, context) { Some(b) => { hold(b); Ok(context) } None => Ok(0) }
@@ -419,11 +488,11 @@ pub fn CertCreateCertificateContext<S: Sys>(s: &S, _encoding: u64, from: u64, si
     let p = s.span(from, size, READ)?;
     let c = scratch(s, size);
     copy(c, p, size);
-    match make_block(s, c, size, 0) { Some(b) => Ok(b + CONTEXT), None => fail(s, CRYPT_E_ASN1_BADTAG) }
+    match make_block(s, c, size, 0) { Some(b) => Ok(context_of(b)), None => fail(s, CRYPT_E_ASN1_BADTAG) }
 }
 /// Adds a block to a store as the disposition says: CERT_STORE_ADD_NEW 1, USE_EXISTING 2, REPLACE_EXISTING 3,
 /// ALWAYS 4, REPLACE_EXISTING_INHERIT_PROPERTIES 5, NEWER 6.
-fn add_to<S: Sys>(s: &S, st: u64, b: u64, how: u64, out: u64) -> Answer {
+pub fn add_to<S: Sys>(s: &S, st: u64, b: u64, how: u64, out: u64) -> Answer {
     if peek(st + S_ROOTS) != 0 { let_go(s, b); return fail(s, 5); }
     let (der, n) = der_of(b);
     let mut x = peek(st + S_FIRST);
@@ -433,7 +502,7 @@ fn add_to<S: Sys>(s: &S, st: u64, b: u64, how: u64, out: u64) -> Answer {
         if m == n && crate::own::same(d, der, n) {
             match how {
                 1 | 6 => { let_go(s, b); return fail(s, CRYPT_E_EXISTS); }
-                2 => { let_go(s, b); if out != 0 { hold(x); s.w64(out, x + CONTEXT)?; } return Ok(1); }
+                2 => { let_go(s, b); if out != 0 { hold(x); s.wp(out, context_of(x))?; } return Ok(1); }
                 _ => {
                     // The new one replaces the old.
                     poke(b + B_NEXT, peek(x + B_NEXT));
@@ -441,8 +510,8 @@ fn add_to<S: Sys>(s: &S, st: u64, b: u64, how: u64, out: u64) -> Answer {
                     poke(x + B_NEXT, 0);
                     let_go(s, x);
                     poke(b + B_STORE, st);
-                    poke(b + CONTEXT + 32, st);
-                    if out != 0 { hold(b); s.w64(out, b + CONTEXT)?; }
+                    set_store(s, b, st)?;
+                    if out != 0 { hold(b); s.wp(out, context_of(b))?; }
                     return Ok(1);
                 }
             }
@@ -451,14 +520,14 @@ fn add_to<S: Sys>(s: &S, st: u64, b: u64, how: u64, out: u64) -> Answer {
         x = peek(x + B_NEXT);
     }
     poke(b + B_STORE, st);
-    poke(b + CONTEXT + 32, st);
+    set_store(s, b, st)?;
     poke(b + B_NEXT, 0);
     if link == 0 && peek(st + S_FIRST) == 0 { poke(st + S_FIRST, b); } else {
         let mut last = peek(st + S_FIRST);
         while peek(last + B_NEXT) != 0 { last = peek(last + B_NEXT); }
         poke(last + B_NEXT, b);
     }
-    if out != 0 { hold(b); s.w64(out, b + CONTEXT)?; }
+    if out != 0 { hold(b); s.wp(out, context_of(b))?; }
     Ok(1)
 }
 pub fn CertAddEncodedCertificateToStore<S: Sys>(s: &S, h: u64, _encoding: u64, from: u64, size: u64, how: u64, out: u64) -> Answer {
@@ -472,12 +541,13 @@ pub fn CertAddEncodedCertificateToStore<S: Sys>(s: &S, h: u64, _encoding: u64, f
 }
 pub fn CertAddCertificateContextToStore<S: Sys>(s: &S, h: u64, context: u64, how: u64, out: u64) -> Answer {
     let Some(old) = block_of(s, context) else { return fail(s, ERROR_INVALID_PARAMETER); };
-    if h == 0 { if out != 0 { hold(old); s.w64(out, context)?; } return Ok(1); }
+    if h == 0 { if out != 0 { hold(old); s.wp(out, context)?; } return Ok(1); }
     let Some(st) = store_of(s, h) else { return fail(s, ERROR_INVALID_PARAMETER); };
     let (der, n) = der_of(old);
     let c = scratch(s, n);
     copy(c, der, n);
     let Some(b) = make_block(s, c, n, st) else { return fail(s, CRYPT_E_ASN1_BADTAG); };
+    crate::pfx::inherit(s, old, b);
     add_to(s, st, b, how & 0xFFFFFFFF, out)
 }
 /// CertDeleteCertificateFromStore: takes it out of its store and lets go of the context, as Windows does.
@@ -505,14 +575,14 @@ pub fn CertDeleteCertificateFromStore<S: Sys>(s: &S, context: u64) -> Answer {
 // Finding and properties.
 
 /// The digest of a certificate's DER: MD5 1, SHA-1 2, SHA-256 3; where it is and its size.
-fn hash_of<S: Sys>(s: &S, b: u64, kind: u64) -> (u64, u64) {
+pub fn hash_of<S: Sys>(s: &S, b: u64, kind: u64) -> (u64, u64) {
     let (der, n) = der_of(b);
     let to = scratch(s, 64);
     let size = s.digest(kind, 0, 0, der, n, to);
     (to, size)
 }
 /// An extension of a certificate by its dotted OID: its value, where and how long.
-fn extension(b: u64, oid: &[u8]) -> Option<(u64, u64, bool)> {
+pub fn extension(b: u64, oid: &[u8]) -> Option<(u64, u64, bool)> {
     let info = b + INFO;
     let count = peek32(info + 192);
     let array = peek(info + 200);
@@ -528,7 +598,7 @@ fn extension(b: u64, oid: &[u8]) -> Option<(u64, u64, bool)> {
     None
 }
 /// The subject key identifier: the extension's, or the SHA-1 of the public key's bits.
-fn key_identifier<S: Sys>(s: &S, b: u64) -> (u64, u64) {
+pub fn key_identifier<S: Sys>(s: &S, b: u64) -> (u64, u64) {
     if let Some((v, n, _)) = extension(b, b"2.5.29.14") { if let Some((t, c, l, _)) = tlv(v, v + n) { if t == 4 { return (c, l); } } }
     let info = b + INFO;
     let to = scratch(s, 20);
@@ -536,10 +606,8 @@ fn key_identifier<S: Sys>(s: &S, b: u64) -> (u64, u64) {
     (to, 20)
 }
 fn blob_equal<S: Sys>(s: &S, blob: u64, at: u64, n: u64) -> Result<bool, Fault> {
-    let m = s.r32(blob)?;
-    if m != n { return Ok(false); }
-    let p = s.r64(blob + 8)?;
-    let q = s.span(p, m, READ)?;
+    if s.r32(blob)? != n { return Ok(false); }
+    let (q, _) = blob_at(s, blob)?;
     Ok(crate::own::same(q, at, n))
 }
 /// Whether a certificate is one that a search asks for.
@@ -559,21 +627,16 @@ fn matches<S: Sys>(s: &S, b: u64, kind: u64, parameter: u64) -> Result<bool, Fau
         }
         0xD0000 => { let Some(o) = block_of(s, parameter) else { return Ok(false); }; let (a, n) = der_of(o); let (c, m) = der_of(b); Ok(n == m && crate::own::same(a, c, n)) }
         0xB0000 => {
-            let p = s.span(parameter, 208, READ)?;
-            Ok(peek32(p + 48) == peek32(info + 48) && peek32(p + 8) == peek32(info + 8)
-                && crate::own::same(s.span(peek(p + 56), peek32(p + 48), READ)?, peek(info + 56), peek32(info + 48))
-                && crate::own::same(s.span(peek(p + 16), peek32(p + 8), READ)?, peek(info + 16), peek32(info + 8)))
+            // The issuer, and then the number.
+            if !blob_equal(s, s.part(parameter, 48, 24), peek(info + 56), peek32(info + 48))? { return Ok(false); }
+            blob_equal(s, s.part(parameter, 8, 4), peek(info + 16), peek32(info + 8))
         }
         0xC0000 => {
             let Some(o) = block_of(s, parameter) else { return Ok(false); };
             let oi = o + INFO;
             Ok(peek32(oi + 48) == peek32(info + 80) && crate::own::same(peek(oi + 56), peek(info + 88), peek32(info + 80)))
         }
-        0x60000 => {
-            let p = s.span(parameter, 48, READ)?;
-            let n = peek32(p + 24);
-            Ok(n == peek32(info + 120) && crate::own::same(s.span(peek(p + 32), n, READ)?, peek(info + 128), n))
-        }
+        0x60000 => blob_equal(s, s.part(parameter, 24, 12), peek(info + 128), peek32(info + 120)),
         0xF0000 => { let (k, n) = key_identifier(s, b); blob_equal(s, parameter, k, n) }
         _ => Ok(false),
     }
@@ -601,13 +664,13 @@ pub fn CertFindCertificateInStore<S: Sys>(s: &S, h: u64, _encoding: u64, _flags:
     };
     let kind = kind & 0xFFFFFFFF;
     while b != 0 {
-        if matches(s, b, kind, parameter)? { hold(b); s.w64(b + CONTEXT + 32, h)?; return Ok(b + CONTEXT); }
+        if matches(s, b, kind, parameter)? { hold(b); set_store(s, b, h)?; return Ok(context_of(b)); }
         b = peek(b + B_NEXT);
     }
     fail(s, CRYPT_E_NOT_FOUND)
 }
 /// Gives bytes as crypt32's Get functions do: the size always, the bytes if they fit.
-fn give_bytes<S: Sys>(s: &S, at: u64, n: u64, to: u64, size_at: u64) -> Answer {
+pub fn give_bytes<S: Sys>(s: &S, at: u64, n: u64, to: u64, size_at: u64) -> Answer {
     let room = s.r32(size_at)?;
     s.w32(size_at, n)?;
     if to == 0 { return Ok(1); }
@@ -615,8 +678,7 @@ fn give_bytes<S: Sys>(s: &S, at: u64, n: u64, to: u64, size_at: u64) -> Answer {
     s.give(to, at, n)?;
     Ok(1)
 }
-/// CertGetCertificateContextProperty: the hashes, the key identifier, and the access state; certificates have
-/// no other properties until one is set.
+/// CertGetCertificateContextProperty: the hashes, the key identifier, and the access state, and what a program set.
 pub fn CertGetCertificateContextProperty<S: Sys>(s: &S, context: u64, id: u64, to: u64, size: u64) -> Answer {
     let Some(b) = block_of(s, context) else { return fail(s, ERROR_INVALID_PARAMETER); };
     let info = b + INFO;
@@ -631,7 +693,11 @@ pub fn CertGetCertificateContextProperty<S: Sys>(s: &S, context: u64, id: u64, t
         29 => { let h = scratch(s, 16); s.digest(1, 0, 0, peek(info + 88), peek32(info + 80), h); give_bytes(s, h, 16, to, size) }
         // CERT_ACCESS_STATE_PROP_ID: CERT_ACCESS_STATE_SYSTEM_STORE_FLAG for a system store's.
         14 => { let v = scratch(s, 4); let st = peek(b + B_STORE); poke32(v, if st == 0 || peek(st + S_ROOTS) != 0 { 2 } else { 1 }); give_bytes(s, v, 4, to, size) }
-        _ => fail(s, CRYPT_E_NOT_FOUND),
+        id => {
+            let p = crate::chains::property(s, b, id);
+            if p == 0 { return fail(s, CRYPT_E_NOT_FOUND); }
+            give_bytes(s, p + crate::chains::P_BYTES, peek(p + crate::chains::P_SIZE), to, size)
+        }
     }
 }
 /// CertGetEnhancedKeyUsage: the usages that the extension names; none, with CRYPT_E_NOT_FOUND, if it has none,
@@ -650,7 +716,9 @@ pub fn CertGetEnhancedKeyUsage<S: Sys>(s: &S, context: u64, flags: u64, to: u64,
             }
         }
     }
-    let total = 16 + 8 * count + strings;
+    // CERT_ENHKEY_USAGE: the count, and the place of a list of places.
+    let word = s.word(to);
+    let total = 2 * word + word * count + strings;
     let room = s.r32(size)?;
     s.w32(size, total)?;
     if to == 0 { if count == 0 { set_last_error(s, CRYPT_E_NOT_FOUND); } return Ok(1); }
@@ -658,15 +726,15 @@ pub fn CertGetEnhancedKeyUsage<S: Sys>(s: &S, context: u64, flags: u64, to: u64,
     let w = scratch(s, total);
     fill(w, 0, total);
     poke32(w, count);
-    poke(w + 8, if count != 0 { to + 16 } else { 0 });
+    put_word(w + word, word, if count != 0 { to + 2 * word } else { 0 });
     if let Some((v, n, _)) = found {
         if let Some((_, c, l, _)) = tlv(v, v + n) {
             let mut q = c;
             let mut i = 0u64;
-            let mut top = 16 + 8 * count;
+            let mut top = 2 * word + word * count;
             while i < count {
                 let Some((_, ov, ol, nq)) = tlv(q, c + l) else { break; };
-                poke(w + 16 + 8 * i, to + top);
+                put_word(w + 2 * word + word * i, word, to + top);
                 top += put_oid(ov, ol, w + top);
                 q = nq;
                 i += 1;
@@ -679,26 +747,25 @@ pub fn CertGetEnhancedKeyUsage<S: Sys>(s: &S, context: u64, flags: u64, to: u64,
 }
 pub fn CertVerifyTimeValidity<S: Sys>(s: &S, time: u64, info: u64) -> Answer {
     let now = if time != 0 { s.r64(time)? } else { s.now() };
-    let p = s.span(info, 208, READ)?;
-    Ok(if now < peek(p + 64) { 0xFFFFFFFF } else if now > peek(p + 72) { 1 } else { 0 })
+    let p = s.span(s.part(info, 64, 32), 16, READ)?;
+    Ok(if now < peek(p) { 0xFFFFFFFF } else if now > peek(p + 8) { 1 } else { 0 })
 }
 pub fn CertCompareCertificateName<S: Sys>(s: &S, _encoding: u64, a: u64, b: u64) -> Answer {
-    let (n, m) = (s.r32(a)?, s.r32(b)?);
-    if n != m { return Ok(0); }
-    Ok(if crate::own::same(s.span(s.r64(a + 8)?, n, READ)?, s.span(s.r64(b + 8)?, n, READ)?, n) { 1 } else { 0 })
+    let ((p, n), (q, m)) = (blob_at(s, a)?, blob_at(s, b)?);
+    Ok(if n == m && crate::own::same(p, q, n) { 1 } else { 0 })
 }
 pub fn CertCompareCertificate<S: Sys>(s: &S, encoding: u64, a: u64, b: u64) -> Answer {
-    let (pa, pb) = (s.span(a, 208, READ)?, s.span(b, 208, READ)?);
-    if peek32(pa + 8) != peek32(pb + 8) || !crate::own::same(s.span(peek(pa + 16), peek32(pa + 8), READ)?, s.span(peek(pb + 16), peek32(pb + 8), READ)?, peek32(pa + 8)) { return Ok(0); }
-    CertCompareCertificateName(s, encoding, a + 48, b + 48)
+    // The numbers, and then the issuers.
+    if CertCompareCertificateName(s, encoding, s.part(a, 8, 4), s.part(b, 8, 4))? == 0 { return Ok(0); }
+    CertCompareCertificateName(s, encoding, s.part(a, 48, 24), s.part(b, 48, 24))
 }
 /// CertFindExtension: an extension by its OID in an array of them.
 pub fn CertFindExtension<S: Sys>(s: &S, oid: u64, count: u64, array: u64) -> Answer {
     let wanted = narrow_in(s, oid)?;
     let mut i = 0u64;
     while i < (count & 0xFFFFFFFF) {
-        let e = array + 32 * i;
-        let name = narrow_in(s, s.r64(e)?)?;
+        let e = array + 4 * s.word(array) * i;
+        let name = narrow_in(s, s.rp(e)?)?;
         if text::same(name, wanted) { return Ok(e); }
         i += 1;
     }
@@ -708,13 +775,13 @@ pub fn CertFindExtension<S: Sys>(s: &S, oid: u64, count: u64, array: u64) -> Ans
 // Names.
 
 /// The X.500 keys of attributes by their OIDs.
-const KEYS: [(&[u8], &[u8]); 13] = [
+pub const KEYS: [(&[u8], &[u8]); 13] = [
     (b"2.5.4.3", b"CN"), (b"2.5.4.7", b"L"), (b"2.5.4.10", b"O"), (b"2.5.4.11", b"OU"), (b"1.2.840.113549.1.9.1", b"E"), (b"2.5.4.6", b"C"),
     (b"2.5.4.8", b"S"), (b"2.5.4.9", b"STREET"), (b"2.5.4.12", b"T"), (b"2.5.4.42", b"G"), (b"2.5.4.4", b"SN"), (b"2.5.4.5", b"SERIALNUMBER"),
     (b"0.9.2342.19200300.100.1.25", b"DC"),
 ];
 /// An attribute's value as text.
-fn value_text<S: Sys>(s: &S, tag: u64, at: u64, n: u64) -> Wide {
+pub fn value_text<S: Sys>(s: &S, tag: u64, at: u64, n: u64) -> Wide {
     match tag {
         // BMPString
         0x1E => { let mut b = Buffer::new(s); let mut i = 0u64; while i + 1 < n { b.unit((peek8(at + i) << 8) | peek8(at + i + 1)); i += 2; } b.done() }
@@ -728,7 +795,7 @@ fn value_text<S: Sys>(s: &S, tag: u64, at: u64, n: u64) -> Wide {
 /// A Name as text, in the order it is encoded: CERT_SIMPLE_NAME_STR 1 gives values, CERT_OID_NAME_STR 2 OIDs and
 /// values, CERT_X500_NAME_STR 3 keys and values. CERT_NAME_STR_SEMICOLON_FLAG separates with "; ", and
 /// CERT_NAME_STR_REVERSE_FLAG takes them from the last.
-fn name_text<S: Sys>(s: &S, at: u64, n: u64, kind: u64, quote: bool) -> Wide {
+pub fn name_text<S: Sys>(s: &S, at: u64, n: u64, kind: u64, quote: bool) -> Wide {
     let mut b = Buffer::new(s);
     let Some((t, c, l, _)) = tlv(at, at + n) else { return b.done(); };
     if t != 0x30 { return b.done(); }
@@ -797,7 +864,7 @@ fn has_special(v: Wide) -> bool {
     false
 }
 /// The first value of an attribute in a Name, by its dotted OID.
-fn attribute<S: Sys>(s: &S, at: u64, n: u64, wanted: &[u8]) -> Option<Wide> {
+pub fn attribute<S: Sys>(s: &S, at: u64, n: u64, wanted: &[u8]) -> Option<Wide> {
     let w = scratch(s, wanted.len() as u64 + 1);
     let mut i = 0usize;
     while i < wanted.len() { poke8(w + i as u64, wanted[i] as u64); i += 1; }
@@ -825,7 +892,7 @@ fn attribute_at<S: Sys>(s: &S, at: u64, n: u64, wanted: u64, wanted_length: u64)
     }
     None
 }
-fn put_name_out<S: Sys>(s: &S, w: Wide, to: u64, room: u64, narrow: bool) -> Answer {
+pub fn put_name_out<S: Sys>(s: &S, w: Wide, to: u64, room: u64, narrow: bool) -> Answer {
     let room = room & 0xFFFFFFFF;
     if narrow {
         let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
@@ -842,8 +909,7 @@ fn put_name_out<S: Sys>(s: &S, w: Wide, to: u64, room: u64, narrow: bool) -> Ans
     Ok(m + 1)
 }
 fn name_to_str<S: Sys>(s: &S, blob: u64, kind: u64, to: u64, room: u64, narrow: bool) -> Answer {
-    let n = s.r32(blob)?;
-    let at = s.span(s.r64(blob + 8)?, n, READ)?;
+    let (at, n) = blob_at(s, blob)?;
     let w = name_text(s, at, n, kind & 0xFFFFFFFF, kind & 0x10000000 == 0);
     put_name_out(s, w, to, room, narrow)
 }
@@ -899,7 +965,7 @@ const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 
 /// The text of bytes: CRYPT_STRING_BASE64HEADER 0, BASE64 1, BINARY 2, BASE64REQUESTHEADER 3, HEX 4,
 /// BASE64X509CRLHEADER 9, HEXRAW 12; CRYPT_STRING_NOCRLF and NOCR change the line ends.
-fn binary_text<S: Sys>(s: &S, from: u64, n: u64, flags: u64) -> Option<Buffer<S>> {
+pub fn binary_text<S: Sys>(s: &S, from: u64, n: u64, flags: u64) -> Option<Buffer<S>> {
     let mut b = Buffer::new(s);
     let kind = flags & 0xFFFF;
     let (crlf, cr) = (flags & 0x40000000 == 0, flags & 0x80000000 == 0);
@@ -1079,20 +1145,3 @@ pub fn CertEnumCRLsInStore<S: Sys>(s: &S, h: u64, _previous: u64) -> Answer {
     fail(s, CRYPT_E_NOT_FOUND)
 }
 pub fn CertFreeCRLContext<S: Sys>(_s: &S, _context: u64) -> Answer { Ok(1) }
-
-// Signed messages and Authenticode: Mast doesn't read Windows signatures yet. A file has no signature that it finds,
-// as an unsigned one hasn't, so a program goes on as it does with those.
-
-/// CryptQueryObject: CRYPT_E_NO_MATCH, nothing of the asked kinds found.
-pub fn CryptQueryObject<S: Sys>(s: &S, _kind: u64, _object: u64, _content: u64, _format: u64, _flags: u64, _encoding: u64, _content_type: u64, _format_type: u64, store: u64, message: u64, _context: u64) -> Answer {
-    if store != 0 { s.w64(store, 0)?; }
-    if message != 0 { s.w64(message, 0)?; }
-    crate::rtl::set_last_error(s, 0x80092009);
-    Ok(0)
-}
-/// CryptMsgGetParam on no message: CRYPT_E_INVALID_MSG_TYPE.
-pub fn CryptMsgGetParam<S: Sys>(s: &S, _message: u64, _which: u64, _index: u64, _to: u64, _size: u64) -> Answer { crate::rtl::set_last_error(s, 0x80091004); Ok(0) }
-pub fn CryptMsgClose<S: Sys>(_s: &S, _message: u64) -> Answer { Ok(1) }
-/// WinVerifyTrust: TRUST_E_NOSIGNATURE.
-pub fn WinVerifyTrust<S: Sys>(_s: &S, _window: u64, _action: u64, _data: u64) -> Answer { Ok(0x800B0100) }
-pub fn WinVerifyTrustEx<S: Sys>(_s: &S, _window: u64, _action: u64, _data: u64) -> Answer { Ok(0x800B0100) }

@@ -15,8 +15,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 wine=${METALSHARP_WINE:-/Volumes/AverySSD/MetalSharp-Wine}
-# The folder in src/, the branch of its repository, and the name of its bridge.
-engines="mullion:metalsharp-2.1-main:Mullion metalvulkan:main:MetalVulkan metalcl:main:MetalCL winemetalgl:source/winemetalgl:WineMetalGL d3dmetal-native:source/d3dmetal-native:D3DMetal"
+# The folder in src/, the branch of its repository, and the names of its bridges.
+engines="mullion:metalsharp-2.1-main:Mullion metalvulkan:main:MetalVulkan,DXVK metalcl:main:MetalCL winemetalgl:source/winemetalgl:WineMetalGL d3dmetal-native:source/d3dmetal-native:D3DMetal"
 
 # The engine's newest commit, fetched: MetalSharp-Wine's if there is a checkout with this engine.
 newest() { # NAME BRANCH
@@ -27,7 +27,7 @@ newest() { # NAME BRANCH
 }
 what=${1:-status} only=${2:-}
 for engine in $engines; do
-  IFS=: read -r name branch bridge <<< "$engine"
+  IFS=: read -r name branch bridges <<< "$engine"
   [ -d "src/$name/.git" ] || { [ "$what" != status ] || echo "$name: not here"; continue; }
   case $what in
   status)
@@ -39,9 +39,11 @@ for engine in $engines; do
     git -C "src/$name" merge --no-edit "$(newest "$name" "$branch")"
     echo "$name: now build it with its tools/build-mast-bridge.sh" ;;
   collect)
-    folder=src/$name/bridge-out/$bridge
-    [ -d "$folder" ] || { echo "$name: not built"; continue; }
-    rm -rf "${only:?}/$bridge" && mkdir -p "$only" && cp -R "$folder" "$only/" ;;
+    for bridge in ${bridges//,/ }; do
+      folder=src/$name/bridge-out/$bridge
+      [ -d "$folder" ] || { echo "$bridge: not built"; continue; }
+      rm -rf "${only:?}/$bridge" && mkdir -p "$only" && cp -R "$folder" "$only/"
+    done ;;
   *) sed -n '9,11s/^#   //p' "$0"; exit 1 ;;
   esac
 done

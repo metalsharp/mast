@@ -104,7 +104,8 @@ fn message<S: Sys>(s: &S, flags: u64, source: u64, id: u64, arguments: u64, narr
     let mut b = Buffer::new(s);
     let mut i = 0u64;
     // The place of the n-th argument: in an array, or in the list that a va_list points to.
-    let list = if arguments == 0 { 0 } else if flags & ARGUMENT_ARRAY != 0 { arguments } else { s.r64(arguments)? };
+    let list = if arguments == 0 { 0 } else if flags & ARGUMENT_ARRAY != 0 { arguments } else if s.narrow() { s.r32(arguments)? } else { s.r64(arguments)? };
+    let step = if crate::format::thin(s, list) { 4 } else { 8 };
     while i < pattern.count {
         let c = pattern.get(i);
         let d = pattern.get(i + 1);
@@ -128,7 +129,7 @@ fn message<S: Sys>(s: &S, flags: u64, source: u64, id: u64, arguments: u64, narr
                         while i < pattern.count && pattern.get(i) != 33 { format.unit(pattern.get(i)); i += 1; }
                         i += 1;
                     } else { format.unit(115); }
-                    let one = list + 8 * (n - 1);
+                    let one = list + step * (n - 1);
                     let how = if narrow { crate::format::NARROW_STRINGS | crate::format::DECODE } else { 0 };
                     match crate::format::print(s, format.done(), one, how, 0)? { Some(w) => b.wide(w), None => return Ok(Err(ERROR_BAD_PARAMETER)) }
                 }
@@ -361,22 +362,23 @@ pub fn ExpandEnvironmentStringsA<S: Sys>(s: &S, from: u64, to: u64, room: u64) -
     Ok(n + 1)
 }
 
-pub fn GetSystemInfo<S: Sys>(s: &S, to: u64) -> Answer {
+pub fn GetSystemInfo<S: Sys>(s: &S, to: u64) -> Answer { system_info(s, to, false) }
+fn system_info<S: Sys>(s: &S, to: u64, native: bool) -> Answer {
     let b = s.span(to, 48, WRITE)?;
     fill(b, 0, 48);
-    poke16(b, 9);
+    poke16(b, if native || !s.narrow() { 9 } else { 0 });
     poke32(b + 4, 4096);
     poke(b + 8, 0x10000);
-    poke(b + 16, vm::HIGHEST);
+    poke(b + 16, if s.narrow() { s.p(NARROW) - 1 } else { vm::HIGHEST });
     poke(b + 24, (1 << s.processors()) - 1);
     poke32(b + 32, s.processors());
-    poke32(b + 36, 8664);
+    poke32(b + 36, if native || !s.narrow() { 8664 } else { 586 });
     poke32(b + 40, 0x10000);
     poke16(b + 44, 6);
     poke16(b + 46, 0x1A05);
     Ok(0)
 }
-pub fn GetNativeSystemInfo<S: Sys>(s: &S, to: u64) -> Answer { GetSystemInfo(s, to) }
+pub fn GetNativeSystemInfo<S: Sys>(s: &S, to: u64) -> Answer { system_info(s, to, true) }
 pub fn GetActiveProcessorCount<S: Sys>(s: &S, group: u64) -> Answer { if group != 0 && group != 0xFFFF { return fail(s, ERROR_BAD_PARAMETER); } Ok(s.processors()) }
 pub fn GetCurrentProcessorNumber<S: Sys>(_s: &S) -> Answer { Ok(0) }
 /// PROCESSOR_NUMBER: Group 0, Number 2, Reserved 3. Partial, as GetCurrentProcessorNumber: group 0, processor 0.
@@ -489,8 +491,9 @@ pub fn GlobalMemoryStatusEx<S: Sys>(s: &S, to: u64) -> Answer {
     poke(b + 16, all / 2);
     poke(b + 24, all * 2);
     poke(b + 32, all + all / 2);
-    poke(b + 40, 0x7FFFFFFE0000);
-    poke(b + 48, 0x7FFFFFFE0000 - s.p(COMMITTED));
+    let room = if s.narrow() { s.p(NARROW) } else { 0x7FFFFFFE0000 };
+    poke(b + 40, room);
+    poke(b + 48, room - s.p(COMMITTED));
     poke(b + 56, 0);
     Ok(1)
 }
@@ -525,7 +528,7 @@ pub fn GetComputerNameExW<S: Sys>(s: &S, kind: u64, to: u64, size: u64) -> Answe
     s.w32(size, w.count)?;
     Ok(1)
 }
-pub fn IsWow64Process<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn IsWow64Process<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, if crate::k_process::is_narrow(s, h) { 1 } else { 0 })?; Ok(1) } Err(e) => refuse(s, e) } }
 /// Drops what was translated of the range, so that every thread runs the code that is there now. Translating takes
 /// the translator's lock, so a translation of the old code that another thread was making when the code was written
 /// is done before this, and goes with the rest. A null address is all of the process's code.
@@ -612,9 +615,8 @@ pub fn GetProcAddress<S: Sys>(s: &S, base: u64, name: u64) -> Answer {
 }
 pub fn load_library<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
     if name.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    // Loading as data has no effect of its own yet: the image is mapped and its code isn't run for a file of data.
-    let _ = flags;
-    match module::load(s, name)? {
+    // DONT_RESOLVE_DLL_REFERENCES 1, LOAD_LIBRARY_AS_DATAFILE 2, _AS_IMAGE_RESOURCE 0x20 and _AS_DATAFILE_EXCLUSIVE 0x40.
+    match if flags & 0x63 != 0 { module::load_data(s, name) } else { crate::loader_lock::load(s, name)? } {
         Ok(m) => Ok(peek(m + module::BASE)),
         Err(e) => {
             // With MAST_TRACE set, the DLL that couldn't be loaded is told, as GetProcAddress tells a name.
@@ -633,7 +635,7 @@ pub fn LoadLibraryW<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return 
 pub fn LoadLibraryA<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = narrow_in(s, name)?; load_library(s, w, 0) }
 pub fn LoadLibraryExW<S: Sys>(s: &S, name: u64, file: u64, flags: u64) -> Answer { if name == 0 || file != 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = s.wide(name)?; load_library(s, w, flags) }
 pub fn LoadLibraryExA<S: Sys>(s: &S, name: u64, file: u64, flags: u64) -> Answer { if name == 0 || file != 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = narrow_in(s, name)?; load_library(s, w, flags) }
-pub fn FreeLibrary<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { module::unload(s, m)?; Ok(1) } None => fail(s, ERROR_MOD_NOT_FOUND) } }
+pub fn FreeLibrary<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { crate::loader_lock::unload(s, m)?; Ok(1) } None => fail(s, ERROR_MOD_NOT_FOUND) } }
 pub fn DisableThreadLibraryCalls<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { module::quiet(m); Ok(1) } None => fail(s, ERROR_MOD_NOT_FOUND) } }
 
 /// A resource's type or name: a number below 65536, a text, or `#` and a number in text.
@@ -667,17 +669,41 @@ pub fn VirtualAlloc<S: Sys>(s: &S, at: u64, size: u64, kind: u64, protect: u64) 
         Err(e) => refuse(s, e),
     }
 }
-pub fn VirtualAllocEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64, protect: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualAlloc(s, at, size, kind, protect), Err(e) => refuse(s, e) } }
+pub fn VirtualAllocEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64, protect: u64) -> Answer {
+    match crate::door::process(s, h) {
+        Ok(0) => VirtualAlloc(s, at, size, kind, protect),
+        Ok(p) => match crate::door::allocate(s, p, at, size, kind, protect, 0) { Ok((at, _)) => Ok(at), Err(e) => refuse(s, e) },
+        Err(e) => refuse(s, e),
+    }
+}
 pub fn VirtualFree<S: Sys>(s: &S, at: u64, size: u64, kind: u64) -> Answer {
     if kind == vm::MEM_RELEASE && size != 0 { return fail(s, ERROR_BAD_PARAMETER); }
     match vm::release(s, at, size, kind) { Ok((base, _)) => { if kind == vm::MEM_RELEASE { crate::k_memory::unwatch(s, base); } Ok(1) } Err(e) => refuse(s, e) }
 }
-pub fn VirtualFreeEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualFree(s, at, size, kind), Err(e) => refuse(s, e) } }
+pub fn VirtualFreeEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64) -> Answer {
+    match crate::door::process(s, h) {
+        Ok(0) => VirtualFree(s, at, size, kind),
+        Ok(p) => {
+            if kind == vm::MEM_RELEASE && size != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+            match crate::door::release(s, p, at, size, kind) { Ok(_) => Ok(1), Err(e) => refuse(s, e) }
+        }
+        Err(e) => refuse(s, e),
+    }
+}
 pub fn VirtualProtect<S: Sys>(s: &S, at: u64, size: u64, protect: u64, old: u64) -> Answer {
     if s.span(old, 4, WRITE).is_err() { return fail(s, 998); }
     match vm::protect(s, at, size, protect) { Ok((_, _, was)) => { s.w32(old, was)?; Ok(1) } Err(e) => refuse(s, e) }
 }
-pub fn VirtualProtectEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, protect: u64, old: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualProtect(s, at, size, protect, old), Err(e) => refuse(s, e) } }
+pub fn VirtualProtectEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, protect: u64, old: u64) -> Answer {
+    match crate::door::process(s, h) {
+        Ok(0) => VirtualProtect(s, at, size, protect, old),
+        Ok(p) => {
+            if s.span(old, 4, WRITE).is_err() { return fail(s, 998); }
+            match crate::door::protect(s, p, at, size, protect) { Ok((_, _, was)) => { s.w32(old, was)?; Ok(1) } Err(e) => refuse(s, e) }
+        }
+        Err(e) => refuse(s, e),
+    }
+}
 pub fn VirtualQuery<S: Sys>(s: &S, at: u64, to: u64, size: u64) -> Answer { let r = nt::NtQueryVirtualMemory(s, object::THIS_PROCESS, at, 0, to, size, 0)?; if r == SUCCESS { Ok(48) } else { refuse(s, r) } }
 pub fn VirtualQueryEx<S: Sys>(s: &S, h: u64, at: u64, to: u64, size: u64) -> Answer { let r = nt::NtQueryVirtualMemory(s, h, at, 0, to, size, 0)?; if r == SUCCESS { Ok(48) } else { refuse(s, r) } }
 pub fn VirtualLock<S: Sys>(s: &S, at: u64, size: u64) -> Answer { if vm::check(s.t(PAGES), at, size, READ).is_ok() { Ok(1) } else { fail(s, 998) } }
@@ -787,6 +813,13 @@ pub fn LocalFlags<S: Sys>(s: &S, h: u64) -> Answer { if movable(h) { s.r64(h + 8
 
 pub fn object_text<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
 pub fn made<S: Sys>(s: &S, r: Result<(u64, bool), u64>) -> Answer { match r { Ok((h, old)) => { set_last_error(s, if old { ERROR_ALREADY_EXISTS } else { 0 }); Ok(h) } Err(e) => refuse(s, e) } }
+/// The bInheritHandle of a SECURITY_ATTRIBUTES, read before anything is made.
+fn passes<S: Sys>(s: &S, security: u64) -> Answer { if security == 0 { Ok(0) } else { s.r32(s.part(security, 16, 8)) } }
+/// The handle, which processes that this one starts inherit if `inherit` says so.
+fn heritable<S: Sys>(s: &S, inherit: u64, h: u64) -> Answer {
+    if h != 0 && inherit & 0xFFFFFFFF != 0 { let _ = object::set_flags(s, h, 1, 1); }
+    Ok(h)
+}
 pub fn opened<S: Sys>(s: &S, kind: u64, name: Wide) -> Answer {
     let name = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) } else { name };
     match object::named(s, name) {
@@ -795,30 +828,30 @@ pub fn opened<S: Sys>(s: &S, kind: u64, name: Wide) -> Answer {
         None => match crate::shared_object::open(s, kind, name) { Ok(h) => Ok(h), Err(OBJECT_TYPE_MISMATCH) => fail(s, ERROR_BAD_HANDLE), Err(_) => fail(s, ERROR_FILE_NOT_FOUND) },
     }
 }
-pub fn CreateEventW<S: Sys>(s: &S, _security: u64, manual: u64, signal: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0)) }
-pub fn CreateEventA<S: Sys>(s: &S, _security: u64, manual: u64, signal: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0)) }
-pub fn CreateEventExW<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; made(s, nt::create_object(s, EVENT, w, (flags >> 1) & 1, flags & 1, 0)) }
-pub fn CreateEventExA<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, true)?; made(s, nt::create_object(s, EVENT, w, (flags >> 1) & 1, flags & 1, 0)) }
-pub fn OpenEventW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, EVENT, w) }
-pub fn OpenEventA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; opened(s, EVENT, w) }
+pub fn CreateEventW<S: Sys>(s: &S, security: u64, manual: u64, signal: u64, name: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, false)?; let h = made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0))?; heritable(s, on, h) }
+pub fn CreateEventA<S: Sys>(s: &S, security: u64, manual: u64, signal: u64, name: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, true)?; let h = made(s, nt::create_object(s, EVENT, w, bool_of(signal != 0), bool_of(manual != 0), 0))?; heritable(s, on, h) }
+pub fn CreateEventExW<S: Sys>(s: &S, security: u64, name: u64, flags: u64, _access: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, false)?; let h = made(s, nt::create_object(s, EVENT, w, (flags >> 1) & 1, flags & 1, 0))?; heritable(s, on, h) }
+pub fn CreateEventExA<S: Sys>(s: &S, security: u64, name: u64, flags: u64, _access: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, true)?; let h = made(s, nt::create_object(s, EVENT, w, (flags >> 1) & 1, flags & 1, 0))?; heritable(s, on, h) }
+pub fn OpenEventW<S: Sys>(s: &S, _access: u64, inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; let h = opened(s, EVENT, w)?; heritable(s, inherit, h) }
+pub fn OpenEventA<S: Sys>(s: &S, _access: u64, inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; let h = opened(s, EVENT, w)?; heritable(s, inherit, h) }
 pub fn SetEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::set_event(s, h, 1, 0)?; truth(s, r) }
 pub fn ResetEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::set_event(s, h, 0, 0)?; truth(s, r) }
 pub fn PulseEvent<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::NtPulseEvent(s, h, 0)?; truth(s, r) }
 fn mutex<S: Sys>(s: &S, name: Wide, owned: bool) -> Answer { made(s, nt::create_object(s, MUTANT, name, bool_of(owned), 0, if owned { s.t(THREAD_ID) } else { 0 })) }
-pub fn CreateMutexW<S: Sys>(s: &S, _security: u64, owned: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; mutex(s, w, owned != 0) }
-pub fn CreateMutexA<S: Sys>(s: &S, _security: u64, owned: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; mutex(s, w, owned != 0) }
-pub fn CreateMutexExW<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; mutex(s, w, flags & 1 != 0) }
-pub fn CreateMutexExA<S: Sys>(s: &S, _security: u64, name: u64, flags: u64, _access: u64) -> Answer { let w = object_text(s, name, true)?; mutex(s, w, flags & 1 != 0) }
-pub fn OpenMutexW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; opened(s, MUTANT, w) }
-pub fn OpenMutexA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; opened(s, MUTANT, w) }
+pub fn CreateMutexW<S: Sys>(s: &S, security: u64, owned: u64, name: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, false)?; let h = mutex(s, w, owned != 0)?; heritable(s, on, h) }
+pub fn CreateMutexA<S: Sys>(s: &S, security: u64, owned: u64, name: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, true)?; let h = mutex(s, w, owned != 0)?; heritable(s, on, h) }
+pub fn CreateMutexExW<S: Sys>(s: &S, security: u64, name: u64, flags: u64, _access: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, false)?; let h = mutex(s, w, flags & 1 != 0)?; heritable(s, on, h) }
+pub fn CreateMutexExA<S: Sys>(s: &S, security: u64, name: u64, flags: u64, _access: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, true)?; let h = mutex(s, w, flags & 1 != 0)?; heritable(s, on, h) }
+pub fn OpenMutexW<S: Sys>(s: &S, _access: u64, inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; let h = opened(s, MUTANT, w)?; heritable(s, inherit, h) }
+pub fn OpenMutexA<S: Sys>(s: &S, _access: u64, inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; let h = opened(s, MUTANT, w)?; heritable(s, inherit, h) }
 pub fn ReleaseMutex<S: Sys>(s: &S, h: u64) -> Answer { let r = nt::NtReleaseMutant(s, h, 0)?; truth(s, r) }
 fn semaphore<S: Sys>(s: &S, first: u64, limit: u64, name: Wide) -> Answer {
     if negative(signed32(limit)) || limit == 0 || negative(signed32(first)) || first > limit { return fail(s, ERROR_BAD_PARAMETER); }
     made(s, nt::create_object(s, SEMAPHORE, name, first, limit, 0))
 }
-pub fn CreateSemaphoreW<S: Sys>(s: &S, _security: u64, first: u64, limit: u64, name: u64) -> Answer { let w = object_text(s, name, false)?; semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w) }
-pub fn CreateSemaphoreA<S: Sys>(s: &S, _security: u64, first: u64, limit: u64, name: u64) -> Answer { let w = object_text(s, name, true)?; semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w) }
-pub fn CreateSemaphoreExW<S: Sys>(s: &S, _security: u64, first: u64, limit: u64, name: u64, _flags: u64, _access: u64) -> Answer { let w = object_text(s, name, false)?; semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w) }
+pub fn CreateSemaphoreW<S: Sys>(s: &S, security: u64, first: u64, limit: u64, name: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, false)?; let h = semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w)?; heritable(s, on, h) }
+pub fn CreateSemaphoreA<S: Sys>(s: &S, security: u64, first: u64, limit: u64, name: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, true)?; let h = semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w)?; heritable(s, on, h) }
+pub fn CreateSemaphoreExW<S: Sys>(s: &S, security: u64, first: u64, limit: u64, name: u64, _flags: u64, _access: u64) -> Answer { let on = passes(s, security)?; let w = object_text(s, name, false)?; let h = semaphore(s, first & 0xFFFFFFFF, limit & 0xFFFFFFFF, w)?; heritable(s, on, h) }
 pub fn ReleaseSemaphore<S: Sys>(s: &S, h: u64, by: u64, old: u64) -> Answer { let r = nt::NtReleaseSemaphore(s, h, by & 0xFFFFFFFF, old)?; truth(s, r) }
 const WAIT_FAILED: u64 = 0xFFFFFFFF;
 fn waited<S: Sys>(s: &S, r: u64) -> Answer { if r & 0x80000000 != 0 { refuse(s, r)?; Ok(WAIT_FAILED) } else { Ok(r) } }
@@ -854,20 +887,20 @@ pub fn WakeByAddressAll<S: Sys>(s: &S, at: u64) -> Answer { sync::wake_address(s
 /// in one thread at a time like the others.
 pub fn InitOnceBeginInitialize<S: Sys>(s: &S, at: u64, flags: u64, pending: u64, context: u64) -> Answer {
     if flags & 1 != 0 {
-        let v = s.r64(at)?;
+        let v = s.rp(at)?;
         if v & 3 != 2 { return fail(s, 31); }
         s.w32(pending, 0)?;
-        s.want64(context, v & !3)?;
+        s.wantp(context, v & !3)?;
         return Ok(1);
     }
     let v = sync::once_state(s, at)?;
-    if v & 3 == 2 { s.w32(pending, 0)?; s.want64(context, v & !3)?; return Ok(1); }
-    s.w64(at, 1)?;
+    if v & 3 == 2 { s.w32(pending, 0)?; s.wantp(context, v & !3)?; return Ok(1); }
+    s.wp(at, 1)?;
     s.w32(pending, 1)?;
     Ok(1)
 }
 pub fn InitOnceComplete<S: Sys>(s: &S, at: u64, flags: u64, context: u64) -> Answer {
-    if s.r64(at)? & 3 != 1 { return fail(s, 31); }
+    if s.rp(at)? & 3 != 1 { return fail(s, 31); }
     if flags & 4 != 0 { if context != 0 { return fail(s, ERROR_BAD_PARAMETER); } sync::once_done(s, at, 0)?; return Ok(1); }
     if context & 3 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
     sync::once_done(s, at, context | 2)?;
@@ -875,13 +908,13 @@ pub fn InitOnceComplete<S: Sys>(s: &S, at: u64, flags: u64, context: u64) -> Ans
 }
 pub fn InitOnceExecuteOnce<S: Sys>(s: &S, at: u64, function: u64, parameter: u64, context: u64) -> Answer {
     let v = sync::once_state(s, at)?;
-    if v & 3 == 2 { s.want64(context, v & !3)?; return Ok(1); }
-    s.w64(at, 1)?;
+    if v & 3 == 2 { s.wantp(context, v & !3)?; return Ok(1); }
+    s.wp(at, 1)?;
     // The function may give a context through its third argument.
     let place = if context != 0 { context } else { let b = process::guest_keep(s, 16); b };
-    if context != 0 { s.w64(context, 0)?; }
+    s.wp(place, 0)?;
     let good = s.call(function, &[at, parameter, place])? & 0xFFFFFFFF != 0;
-    let given = s.r64(place)?;
+    let given = s.rp(place)?;
     if context == 0 { heap::free(s, s.p(HEAP), place); }
     sync::once_done(s, at, if good { (given & !3) | 2 } else { 0 })?;
     Ok(bool_of(good))
@@ -902,6 +935,10 @@ fn tls_place<S: Sys>(s: &S, i: u64) -> u64 { tls_place_of(s, s.t(TEB), i) }
 /// Clears an index in every thread, as a new or a freed one is.
 fn tls_clear<S: Sys>(s: &S, i: u64) {
     let mut t = s.p(THREADS);
+    if s.narrow() {
+        while t != 0 { poke32(crate::narrow_process::tls_place(s, t, i), 0); t = peek(t + NEXT_THREAD); }
+        return;
+    }
     if t == 0 { poke(tls_place(s, i), 0); return; }
     while t != 0 { poke(tls_place_of(s, peek(t + TEB), i), 0); t = peek(t + NEXT_THREAD); }
 }
@@ -913,8 +950,8 @@ pub fn TlsAlloc<S: Sys>(s: &S) -> Answer {
     Ok(0xFFFFFFFF)
 }
 pub fn TlsFree<S: Sys>(s: &S, i: u64) -> Answer { let t = tls_taken(s); if i >= TLS_COUNT || peek8(t + i) == 0 { return fail(s, ERROR_BAD_PARAMETER); } poke8(t + i, 0); tls_clear(s, i); Ok(1) }
-pub fn TlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(peek(tls_place(s, i))) }
-pub fn TlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } poke(tls_place(s, i), value); Ok(1) }
+pub fn TlsGetValue<S: Sys>(s: &S, i: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } set_last_error(s, 0); Ok(if s.narrow() { peek32(crate::narrow_process::tls_place(s, s.thread(), i)) } else { peek(tls_place(s, i)) }) }
+pub fn TlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i >= TLS_COUNT { return fail(s, ERROR_BAD_PARAMETER); } if s.narrow() { poke32(crate::narrow_process::tls_place(s, s.thread(), i), value); } else { poke(tls_place(s, i), value); } Ok(1) }
 // Fiber-local storage: for each index whether it is taken and its callback, and each thread's values. Partial:
 // fibers share their thread's values.
 const FLS_COUNT: u64 = 4080;
@@ -986,6 +1023,8 @@ const SECTION_PROTECT: u64 = 80;
 const SECTION_MEMORY: u64 = 88;
 /// The name of that file in the session folder, a kept C string, when other processes may open it.
 const SECTION_SHARED: u64 = 96;
+/// Whether its creator gave it a DACL of its own: no handle then gets more access than the one it is made from.
+const SECTION_SEALED: u64 = 104;
 const FILE_MAP_COPY: u64 = 1;
 const FILE_MAP_WRITE: u64 = 2;
 const FILE_MAP_EXECUTE: u64 = 0x20;
@@ -993,6 +1032,49 @@ const SEC_IMAGE: u64 = 0x1000000;
 /// In a section's protection: the section is an image's, which its views lay out as the loader does.
 const IMAGE_SECTION: u64 = 0x100;
 
+pub fn section_sealed(o: u64) -> u64 { peek(o + SECTION_SEALED) }
+pub fn seal_section(o: u64) { poke(o + SECTION_SEALED, 1); }
+/// Seals a new section if its security descriptor has a DACL that isn't null. Partial: what the DACL allows isn't looked at.
+pub fn seal_by<S: Sys>(s: &S, h: u64, descriptor: u64) -> Result<(), Fault> {
+    if h == 0 || descriptor == 0 { return Ok(()); }
+    if crate::security::has_dacl(s, descriptor)? { if let Ok(o) = object::get(s, h, SECTION) { seal_section(o); } }
+    Ok(())
+}
+/// The access to a section that a handle has, from the access asked for: 0 for all that there is. GENERIC_ rights are
+/// those of sections, and FILE_MAP_COPY, which is SECTION_QUERY, reads.
+pub fn section_grant(asked: u64) -> u64 {
+    let a = asked & 0xFFFFFFFF;
+    if a & 0x02000000 != 0 { return 0; }
+    let mut g = a & 0x0FFFFFFF;
+    if a & 0x80000000 != 0 { g |= 0x20005; }
+    if a & 0x40000000 != 0 { g |= 0x20002; }
+    if a & 0x20000000 != 0 { g |= 0x20008; }
+    if a & 0x10000000 != 0 { g |= 0xF001F; }
+    if a == FILE_MAP_COPY { g |= 4; }
+    object::GRANTED | g
+}
+/// The access that a second handle gets: the first one's with DUPLICATE_SAME_ACCESS 2, or what is asked for.
+pub fn second_grant<S: Sys>(s: &S, h: u64, o: u64, asked: u64, options: u64) -> Result<u64, u64> {
+    let own = object::grant(s, h);
+    if options & 2 != 0 || peek(o + object::TYPE) != SECTION { return Ok(own); }
+    let g = section_grant(asked);
+    if own != 0 && section_sealed(o) != 0 {
+        if g == 0 { return Ok(own); }
+        if g & !own != 0 { return Err(ACCESS_DENIED); }
+    }
+    Ok(g)
+}
+/// Whether a handle's access allows a view.
+pub fn may_view<S: Sys>(s: &S, h: u64, access: u64) -> bool {
+    let g = object::grant(s, h);
+    let copies = access & FILE_MAP_COPY != 0 && access & FILE_MAP_WRITE == 0;
+    g == 0 || (if access & FILE_MAP_WRITE != 0 && !copies { g & 2 != 0 } else { g & 6 != 0 })
+}
+/// A section's attributes, as NtQuerySection tells them: SEC_IMAGE 0x1000000 with SEC_FILE 0x800000, SEC_FILE of another
+/// file, or SEC_COMMIT 0x8000000 of memory.
+pub fn section_attributes(o: u64) -> u64 {
+    if peek(o + SECTION_PROTECT) & IMAGE_SECTION != 0 { SEC_IMAGE | 0x800000 } else if peek(o + SECTION_FILE) != 0 { 0x800000 } else { 0x8000000 }
+}
 pub fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Result<(u64, bool), u64> {
     let p = protect & 0xFF;
     if p != 0x02 && p != 0x04 && p != 0x08 && p != 0x20 && p != 0x40 && p != 0x80 { return Err(INVALID_PAGE_PROTECTION); }
@@ -1077,6 +1159,34 @@ pub fn section_closed<S: Sys>(s: &S, o: u64) {
         if shared != 0 { s.unshare(shared, memory - 1); give_back(shared); } else { s.close(memory - 1); }
     }
 }
+/// What another process needs to have a section too: the host's file, its name in the session folder or 0, the size, the
+/// protection, and for a section of a file 1 and the rights of the file's handle.
+pub fn section_given(o: u64) -> Option<(u64, u64, u64, u64, u64)> {
+    let (file, memory) = (peek(o + SECTION_FILE), peek(o + SECTION_MEMORY));
+    if file != 0 { return Some((peek(file + crate::file::FD), 0, peek(o + SECTION_SIZE), peek(o + SECTION_PROTECT), 1 + peek(file + crate::file::ACCESS))); }
+    if memory == 0 { return None; }
+    Some((memory - 1, peek(o + SECTION_SHARED), peek(o + SECTION_SIZE), peek(o + SECTION_PROTECT), 0))
+}
+/// The section of a file that came from another process.
+pub fn section_taken<S: Sys>(s: &S, fd: u64, host: u64, size: u64, protect: u64, access: u64) -> u64 {
+    let o = object::new(SECTION);
+    if access != 0 {
+        let file = object::new(object::FILE);
+        poke(file + crate::file::FD, fd);
+        poke(file + crate::file::ACCESS, access - 1);
+        poke(file + crate::file::SHARE, 7);
+        poke(file + object::COUNT, 1);
+        poke(o + SECTION_FILE, file);
+    } else {
+        // By its name it has a lock of its own on the file, which tells that this process has it.
+        let mut file = fd;
+        if host != 0 { if let Ok((own, _)) = s.open_shared(host) { s.close(fd); file = own; poke(o + SECTION_SHARED, keep_c(host)); } }
+        poke(o + SECTION_MEMORY, file + 1);
+    }
+    poke(o + SECTION_SIZE, size);
+    poke(o + SECTION_PROTECT, protect);
+    o
+}
 /// A section that another process of the session made, by its name.
 fn shared_section<S: Sys>(s: &S, name: Wide) -> Answer {
     let host = shared_name(s, name);
@@ -1089,27 +1199,34 @@ fn shared_section<S: Sys>(s: &S, name: Wide) -> Answer {
     poke(o + SECTION_PROTECT, 0x04);
     Ok(handle)
 }
-fn open_section<S: Sys>(s: &S, name: Wide) -> Answer {
+pub fn open_section<S: Sys>(s: &S, name: Wide) -> Answer {
     let bare = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) } else { name };
     if object::named(s, bare).is_some() { return opened(s, SECTION, name); }
     shared_section(s, bare)
 }
 
-/// Partial: the security attributes are ignored. A section of a file that has a name is one other processes
+/// Partial: of the security attributes' descriptor only whether there is a DACL counts. A section of a file that has a name is one other processes
 /// can't open.
-pub fn CreateFileMappingW<S: Sys>(s: &S, h: u64, _security: u64, protect: u64, high: u64, low: u64, name: u64) -> Answer {
+pub fn CreateFileMappingW<S: Sys>(s: &S, h: u64, security: u64, protect: u64, high: u64, low: u64, name: u64) -> Answer {
     let w = object_text(s, name, false)?;
-    made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))
+    let on = passes(s, security)?;
+    let h = made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))?;
+    if security != 0 { seal_by(s, h, s.rp(s.part(security, 8, 4))?)?; }
+    heritable(s, on, h)
 }
-pub fn CreateFileMappingA<S: Sys>(s: &S, h: u64, _security: u64, protect: u64, high: u64, low: u64, name: u64) -> Answer {
+pub fn CreateFileMappingA<S: Sys>(s: &S, h: u64, security: u64, protect: u64, high: u64, low: u64, name: u64) -> Answer {
     let w = object_text(s, name, true)?;
-    made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))
+    let on = passes(s, security)?;
+    let h = made(s, new_section(s, h, protect, (high << 32) | (low & 0xFFFFFFFF), w))?;
+    if security != 0 { seal_by(s, h, s.rp(s.part(security, 8, 4))?)?; }
+    heritable(s, on, h)
 }
-pub fn OpenFileMappingW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; open_section(s, w) }
-pub fn OpenFileMappingA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; open_section(s, w) }
+pub fn OpenFileMappingW<S: Sys>(s: &S, access: u64, inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; let h = open_section(s, w)?; if h != 0 { object::set_grant(s, h, section_grant(access)); } heritable(s, inherit, h) }
+pub fn OpenFileMappingA<S: Sys>(s: &S, access: u64, inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; let h = open_section(s, w)?; if h != 0 { object::set_grant(s, h, section_grant(access)); } heritable(s, inherit, h) }
 
 pub fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
     let o = object::get(s, h, SECTION)?;
+    if !may_view(s, h, access) { return Err(ACCESS_DENIED); }
     let (total, p, file) = (peek(o + SECTION_SIZE), peek(o + SECTION_PROTECT), peek(o + SECTION_FILE));
     if p & IMAGE_SECTION != 0 { return image_view(s, file, offset, size, at); }
     if offset & 0xFFFF != 0 { return Err(MAPPED_ALIGNMENT); }
@@ -1158,64 +1275,6 @@ pub fn FlushViewOfFile<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
     if s.flush_view(start, end - start) { Ok(1) } else { refuse(s, ACCESS_DENIED) }
 }
 
-// Access tokens and privileges. A token here holds no privilege that a program can enable: asking for one is told
-// ERROR_NOT_ALL_ASSIGNED, as Windows tells a process that lacks it. Each name has a LUID of Mast's own, which a
-// program only hands back.
-
-const PRIVILEGES: [&[u8]; 12] = [b"SeChangeNotifyPrivilege", b"SeBackupPrivilege", b"SeRestorePrivilege", b"SeSecurityPrivilege",
-    b"SeTakeOwnershipPrivilege", b"SeCreateSymbolicLinkPrivilege", b"SeLockMemoryPrivilege", b"SeDebugPrivilege",
-    b"SeShutdownPrivilege", b"SeIncreaseWorkingSetPrivilege", b"SeManageVolumePrivilege", b"SeSystemtimePrivilege"];
-const ERROR_NOT_ALL_ASSIGNED: u64 = 1300;
-const ERROR_NO_SUCH_PRIVILEGE: u64 = 1313;
-const FIRST_PRIVILEGE: u64 = 0x100;
-
-/// Partial: the token has no groups or privileges to ask about.
-pub fn OpenProcessToken<S: Sys>(s: &S, _process: u64, _access: u64, to: u64) -> Answer {
-    let o = object::new(object::TOKEN);
-    let h = match object::open(s, o) { Ok(h) => h, Err(_) => return fail(s, ERROR_NOT_ENOUGH_MEMORY) };
-    s.w64(to, h)?;
-    Ok(1)
-}
-fn privilege_of(name: Wide) -> u64 {
-    let mut i = 0u64;
-    while i < 12 {
-        let p = PRIVILEGES[i as usize];
-        if name.count == p.len() as u64 {
-            let mut k = 0u64;
-            while k < name.count && crate::own::lower(name.get(k)) == crate::own::lower(p[k as usize] as u64) { k += 1; }
-            if k == name.count { return FIRST_PRIVILEGE + i; }
-        }
-        i += 1;
-    }
-    0
-}
-fn looked_up<S: Sys>(s: &S, name: Wide, to: u64) -> Answer {
-    let n = privilege_of(name);
-    if n == 0 { return fail(s, ERROR_NO_SUCH_PRIVILEGE); }
-    s.w64(to, n)?;
-    Ok(1)
-}
-/// Partial: only the privileges that programs ask for most are known.
-pub fn LookupPrivilegeValueW<S: Sys>(s: &S, _system: u64, name: u64, to: u64) -> Answer { let w = s.wide(name)?; looked_up(s, w, to) }
-pub fn LookupPrivilegeValueA<S: Sys>(s: &S, _system: u64, name: u64, to: u64) -> Answer { let w = narrow_in(s, name)?; looked_up(s, w, to) }
-/// Partial: no privilege is held, so none changes; SeChangeNotifyPrivilege, which every process has, is no error.
-pub fn AdjustTokenPrivileges<S: Sys>(s: &S, token: u64, all: u64, new: u64, room: u64, old: u64, length: u64) -> Answer {
-    match object::get(s, token, object::TOKEN) { Ok(_) => {} Err(_) => return fail(s, ERROR_BAD_HANDLE) }
-    if old != 0 && room >= 4 { s.w32(old, 0)?; }
-    if length != 0 { s.w32(length, 4)?; }
-    let mut missing = false;
-    if all & 0xFF == 0 && new != 0 {
-        let count = s.r32(new)?;
-        let mut i = 0u64;
-        while i < count && i < 64 {
-            let (luid, attributes) = (s.r64(new + 4 + 12 * i)?, s.r32(new + 12 + 12 * i)?);
-            if attributes & 2 != 0 && luid != FIRST_PRIVILEGE { missing = true; }
-            i += 1;
-        }
-    }
-    set_last_error(s, if missing { ERROR_NOT_ALL_ASSIGNED } else { 0 });
-    Ok(1)
-}
 /// Large pages aren't to be had: Windows gives 0 then.
 pub fn GetLargePageMinimum<S: Sys>(_s: &S) -> Answer { Ok(0) }
 
@@ -1248,16 +1307,18 @@ pub fn UnregisterApplicationRestart<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn GetApplicationRestartSettings<S: Sys>(_s: &S, _process: u64, _line: u64, _size: u64, _flags: u64) -> Answer { Ok(0x80070490) }
 /// MEMORYSTATUS, from MEMORYSTATUSEX: the same numbers.
 pub fn GlobalMemoryStatus<S: Sys>(s: &S, to: u64) -> Answer {
-    let all = s.memory();
+    // A 32-bit program sees 2 GB at most, as its page says.
+    let all = if s.narrow() { least(s.memory(), 0x7FFFFFFF) } else { s.memory() };
     let b = s.span(to, 56, WRITE)?;
     poke32(b, 56);
     poke32(b + 4, 50);
     poke(b + 8, all);
     poke(b + 16, all / 2);
-    poke(b + 24, all * 2);
-    poke(b + 32, all + all / 2);
-    poke(b + 40, 0x7FFFFFFE0000);
-    poke(b + 48, 0x7FFFFFFE0000 - s.p(COMMITTED));
+    poke(b + 24, if s.narrow() { 0xFFFFFFFF } else { all * 2 });
+    poke(b + 32, if s.narrow() { 0xFFFFFFFF } else { all + all / 2 });
+    let room = if s.narrow() { s.p(NARROW) } else { 0x7FFFFFFE0000 };
+    poke(b + 40, room);
+    poke(b + 48, room - s.p(COMMITTED));
     Ok(0)
 }
 /// The Mac's alert sound; Beep waits as long as the tone would have lasted.

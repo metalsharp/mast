@@ -42,5 +42,5 @@ __WSAFDIsSet = ws2_32.__WSAFDIsSet @151
 WSAAsyncSelect = ws2_32.WSAAsyncSelect @101
 WSAAsyncGetHostByName = ws2_32.WSAAsyncGetHostByName @103
 WSACancelAsyncRequest = ws2_32.WSACancelAsyncRequest @108
-AcceptEx = ws2_32.AcceptEx
-GetAcceptExSockaddrs = ws2_32.GetAcceptExSockaddrs
+AcceptEx = ws2_32.AcceptEx @1141
+GetAcceptExSockaddrs = ws2_32.GetAcceptExSockaddrs @1142

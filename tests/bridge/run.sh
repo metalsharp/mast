@@ -30,6 +30,9 @@ for name in mbiecho mbiother; do x86_64-w64-mingw32-dlltool -d "$out/$name.def" 
 x86_64-w64-mingw32-gcc -O2 -Wall -static "$here/program.c" -L"$out" -lmbiecho -o "$out/program/program.exe"
 x86_64-w64-mingw32-gcc -O2 -Wall "$here/shipped.c" -L"$out" -lmbiother -o "$out/program/shipped.exe"
 cp "$out/program/shipped.exe" "$out/own/"
+# What differs between the two kinds of programs, for both.
+x86_64-w64-mingw32-gcc -O2 -Wall -Wno-format -static "$here/narrow.c" -o "$out/program/narrow64.exe"
+i686-w64-mingw32-gcc -O2 -Wall -Wno-format -static "$here/narrow.c" -o "$out/program/narrow32.exe"
 printf '__declspec(dllexport) long long Added(long long a, long long b) { return a - b; }\n' > "$out/own.c"
 x86_64-w64-mingw32-gcc -O2 -shared "$out/own.c" -o "$out/own/mbiother.dll"
 
@@ -39,6 +42,14 @@ check() { local what=$1; shift; if "$@"; then echo "  ok: $what"; else echo "  F
 in_folder() { (cd "$1" && shift && "$@"); }
 check "translated" in_folder "$out/program" "$mast" run program.exe
 check "interpreted" in_folder "$out/program" env MAST_INTERPRET=1 "$mast" run program.exe
+check "structures, arrays and memory, 64 bits" in_folder "$out/program" "$mast" run narrow64.exe
+check "32 bits, translated" in_folder "$out/program" "$mast" run narrow32.exe
+check "32 bits, interpreted" in_folder "$out/program" env MAST_INTERPRET=1 "$mast" run narrow32.exe
+sed -i '' '/^narrow/d' "$out/bridges/echo/bridge.conf"
+not_narrow() { in_folder "$out/program" "$mast" run narrow32.exe > /dev/null 2>&1; [ $? = 2 ]; }
+check "no 32-bit program without the bridge's word" not_narrow
+echo 'narrow mbiecho.dll' >> "$out/bridges/echo/bridge.conf"
+check "with it for one DLL" in_folder "$out/program" "$mast" run narrow32.exe
 check "the bridge's DLL" in_folder "$out/program" "$mast" run shipped.exe 7
 check "the program's own DLL first" in_folder "$out/own" "$mast" run shipped.exe 3
 sed -i '' '/^shipped/d' "$out/bridges/echo/bridge.conf"

@@ -137,26 +137,36 @@ pub fn CreateIoCompletionPort<S: Sys>(s: &S, file: u64, existing: u64, key: u64,
 pub fn GetQueuedCompletionStatus<S: Sys>(s: &S, h: u64, count: u64, key: u64, overlapped: u64, time: u64) -> Answer {
     let o = match object::get(s, h, PORT) { Ok(o) => o, Err(e) => return refuse(s, e) };
     s.span(count, 4, WRITE)?;
-    s.span(key, 8, WRITE)?;
-    s.span(overlapped, 8, WRITE)?;
+    s.span(key, s.word(key), WRITE)?;
+    s.span(overlapped, s.word(overlapped), WRITE)?;
     let r = await_packet(s, o, sync::milliseconds(time), false)?;
     let Some((k, ov, status, n)) = (if r == 0 { take(o) } else { None }) else {
-        s.w64(overlapped, 0)?;
+        s.wp(overlapped, 0)?;
         return fail(s, if r == TIMEOUT { 258 } else { 735 });
     };
     s.w32(count, n)?;
-    s.w64(key, k)?;
-    s.w64(overlapped, ov)?;
+    s.wp(key, k)?;
+    s.wp(overlapped, ov)?;
     if status != SUCCESS { return refuse(s, status); }
     Ok(1)
 }
 
-/// GetQueuedCompletionStatusEx: up to `most` packets, as OVERLAPPED_ENTRY records of 32 bytes.
+/// An OVERLAPPED_ENTRY, and as FILE_IO_COMPLETION_INFORMATION the same: the key, the OVERLAPPED, the status, and the count
+/// of bytes, each in a word, or in 16 bytes of the 32-bit layout.
+fn put_entry<S: Sys>(s: &S, entries: u64, n: u64, packet: (u64, u64, u64, u64)) -> Result<(), Fault> {
+    let word = s.word(entries);
+    let e = entries + 4 * word * n;
+    s.wp(e, packet.0)?;
+    s.wp(e + word, packet.1)?;
+    s.wp(e + 2 * word, packet.2)?;
+    s.wp(e + 3 * word, packet.3)
+}
+/// GetQueuedCompletionStatusEx: up to `most` packets, as OVERLAPPED_ENTRY records.
 pub fn GetQueuedCompletionStatusEx<S: Sys>(s: &S, h: u64, entries: u64, most: u64, removed: u64, time: u64, alertable: u64) -> Answer {
     let o = match object::get(s, h, PORT) { Ok(o) => o, Err(e) => return refuse(s, e) };
     let most = most & 0xFFFFFFFF;
     if most == 0 { return fail(s, 87); }
-    s.span(entries, 32 * most, WRITE)?;
+    s.span(entries, 4 * s.word(entries) * most, WRITE)?;
     s.span(removed, 4, WRITE)?;
     let r = await_packet(s, o, sync::milliseconds(time), alertable & 0xFF != 0)?;
     s.w32(removed, 0)?;
@@ -165,11 +175,7 @@ pub fn GetQueuedCompletionStatusEx<S: Sys>(s: &S, h: u64, entries: u64, most: u6
     let mut n = 0u64;
     while n < most {
         let Some((k, ov, status, count)) = take(o) else { break };
-        let e = entries + 32 * n;
-        s.w64(e, k)?;
-        s.w64(e + 8, ov)?;
-        s.w64(e + 16, status)?;
-        s.w64(e + 24, count & 0xFFFFFFFF)?;
+        put_entry(s, entries, n, (k, ov, status, count & 0xFFFFFFFF))?;
         n += 1;
     }
     s.w32(removed, n)?;
@@ -194,8 +200,8 @@ pub fn SetFileCompletionNotificationModes<S: Sys>(s: &S, h: u64, modes: u64) -> 
 
 /// NtCreateIoCompletion. Partial: how many threads may run at once is taken and not kept.
 pub fn NtCreateIoCompletion<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, _threads: u64) -> Answer {
-    s.span(out, 8, WRITE)?;
-    match create(s) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+    s.span(out, s.word(out), WRITE)?;
+    match create(s) { Ok(h) => { crate::layout::set_handle(s, out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
 }
 pub fn NtSetIoCompletion<S: Sys>(s: &S, h: u64, key: u64, context: u64, status: u64, information: u64) -> Answer {
     match object::get(s, h, PORT) { Ok(o) => { post(s, o, key, context, status & 0xFFFFFFFF, information); Ok(SUCCESS) } Err(e) => Ok(e) }
@@ -207,13 +213,12 @@ pub fn NtRemoveIoCompletion<S: Sys>(s: &S, h: u64, key: u64, context: u64, block
     let r = await_packet(s, o, limit, false)?;
     if r != 0 { return Ok(r); }
     let Some((k, ov, status, n)) = take(o) else { return Ok(TIMEOUT) };
-    s.w64(key, k)?;
-    s.w64(context, ov)?;
-    s.w64(block, status)?;
-    s.w64(block + 8, n)?;
+    s.wp(key, k)?;
+    s.wp(context, ov)?;
+    crate::layout::set_result(s, block, status, n)?;
     Ok(SUCCESS)
 }
-/// NtRemoveIoCompletionEx: FILE_IO_COMPLETION_INFORMATION records of 32 bytes.
+/// NtRemoveIoCompletionEx: FILE_IO_COMPLETION_INFORMATION records.
 pub fn NtRemoveIoCompletionEx<S: Sys>(s: &S, h: u64, entries: u64, most: u64, removed: u64, limit: u64, alertable: u64) -> Answer {
     let o = match object::get(s, h, PORT) { Ok(o) => o, Err(e) => return Ok(e) };
     let most = most & 0xFFFFFFFF;
@@ -225,11 +230,7 @@ pub fn NtRemoveIoCompletionEx<S: Sys>(s: &S, h: u64, entries: u64, most: u64, re
     let mut n = 0u64;
     while n < most {
         let Some((k, ov, status, count)) = take(o) else { break };
-        let e = entries + 32 * n;
-        s.w64(e, k)?;
-        s.w64(e + 8, ov)?;
-        s.w64(e + 16, status)?;
-        s.w64(e + 24, count)?;
+        put_entry(s, entries, n, (k, ov, status, count))?;
         n += 1;
     }
     s.w32(removed, n)?;

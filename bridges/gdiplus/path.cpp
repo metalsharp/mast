@@ -4,8 +4,8 @@
 // The flat API's matrices, paths and path iterators.
 #include "gdiplus.hpp"
 
-GDIP(GdipCreateMatrix, Matrix **out) { NEED(out); *out = new Matrix; return Ok; }
-GDIP(GdipCreateMatrix2, REAL a, REAL b, REAL c, REAL d, REAL e, REAL f, Matrix **out) { NEED(out); *out = new Matrix; (*out)->m = { a, b, c, d, e, f }; return Ok; }
+GDIP(GdipCreateMatrix, mbi::out<Matrix *> out) { NEED(out); *out = new Matrix; return Ok; }
+GDIP(GdipCreateMatrix2, REAL a, REAL b, REAL c, REAL d, REAL e, REAL f, mbi::out<Matrix *> out) { NEED(out); *out = new Matrix; (*out)->m = { a, b, c, d, e, f }; return Ok; }
 static Status matrix_to(const RectF &r, const PointF *p, Matrix **out) {
     NEED(p && out && r.Width != 0 && r.Height != 0);
     double a = (double(p[1].X) - p[0].X) / r.Width, b = (double(p[1].Y) - p[0].Y) / r.Width, c = (double(p[2].X) - p[0].X) / r.Height, d = (double(p[2].Y) - p[0].Y) / r.Height;
@@ -13,9 +13,9 @@ static Status matrix_to(const RectF &r, const PointF *p, Matrix **out) {
     (*out)->m = { a, b, c, d, p[0].X - a * r.X - c * r.Y, p[0].Y - b * r.X - d * r.Y };
     return Ok;
 }
-GDIP(GdipCreateMatrix3, const RectF *r, const PointF *p, Matrix **out) { NEED(r); return matrix_to(*r, p, out); }
-GDIP(GdipCreateMatrix3I, const RectI *r, const PointI *p, Matrix **out) { NEED(r && p); return matrix_to(real(*r), real(p, 3).data(), out); }
-GDIP(GdipCloneMatrix, Matrix *m, Matrix **out) { NEED(good(m) && out); *out = new Matrix(*m); return Ok; }
+GDIP(GdipCreateMatrix3, const RectF *r, const PointF *p, mbi::out<Matrix *> out) { NEED(r); return matrix_to(*r, p, out); }
+GDIP(GdipCreateMatrix3I, const RectI *r, const PointI *p, mbi::out<Matrix *> out) { NEED(r && p); return matrix_to(real(*r), real(p, 3).data(), out); }
+GDIP(GdipCloneMatrix, Matrix *m, mbi::out<Matrix *> out) { NEED(good(m) && out); *out = new Matrix(*m); return Ok; }
 GDIP(GdipDeleteMatrix, Matrix *m) { NEED(good(m)); m->tag = 0; delete m; return Ok; }
 GDIP(GdipSetMatrixElements, Matrix *m, REAL a, REAL b, REAL c, REAL d, REAL e, REAL f) { NEED(good(m)); m->m = { a, b, c, d, e, f }; return Ok; }
 GDIP(GdipMultiplyMatrix, Matrix *m, Matrix *o, INT order) { NEED(good(m) && good(o)); put(m->m, Xform(o->m), order); return Ok; }
@@ -44,7 +44,7 @@ static bool same(const Xform &a, const Xform &b) { return REAL(a.a) == REAL(b.a)
 GDIP(GdipIsMatrixIdentity, Matrix *m, BOOL *out) { NEED(good(m) && out); *out = same(m->m, {}); return Ok; }
 GDIP(GdipIsMatrixEqual, Matrix *m, Matrix *o, BOOL *out) { NEED(good(m) && good(o) && out); *out = same(m->m, o->m); return Ok; }
 
-GDIP(GdipCreatePath, INT mode, Path **out) { NEED(out && (mode == 0 || mode == 1)); *out = new Path; (*out)->fill = mode; return Ok; }
+GDIP(GdipCreatePath, INT mode, mbi::out<Path *> out) { NEED(out && (mode == 0 || mode == 1)); *out = new Path; (*out)->fill = mode; return Ok; }
 static Status path_from(const PointF *p, const BYTE *types, INT n, INT mode, Path **out) {
     NEED(p && types && out && n >= 0 && (mode == 0 || mode == 1));
     auto made = std::make_unique<Path>();
@@ -63,17 +63,16 @@ static Status path_from(const PointF *p, const BYTE *types, INT n, INT mode, Pat
     *out = made.release();
     return Ok;
 }
-GDIP(GdipCreatePath2, const PointF *p, const BYTE *types, INT n, INT mode, Path **out) { return path_from(p, types, n, mode, out); }
-GDIP(GdipCreatePath2I, const PointI *p, const BYTE *types, INT n, INT mode, Path **out) { NEED(p); return path_from(real(p, n).data(), types, n, mode, out); }
-GDIP(GdipClonePath, Path *p, Path **out) { NEED(good(p) && out); *out = new Path(*p); return Ok; }
+GDIP(GdipCreatePath2, const PointF *p, const BYTE *types, INT n, INT mode, mbi::out<Path *> out) { return path_from(p, types, n, mode, out); }
+GDIP(GdipCreatePath2I, const PointI *p, const BYTE *types, INT n, INT mode, mbi::out<Path *> out) { NEED(p); return path_from(real(p, n).data(), types, n, mode, out); }
+GDIP(GdipClonePath, Path *p, mbi::out<Path *> out) { NEED(good(p) && out); *out = new Path(*p); return Ok; }
 GDIP(GdipDeletePath, Path *p) { NEED(good(p)); p->tag = 0; delete p; return Ok; }
 GDIP(GdipResetPath, Path *p) { NEED(good(p)); *p = Path{}; return Ok; }
 GDIP(GdipGetPointCount, Path *p, INT *out) { NEED(good(p) && out); *out = INT(p->points.size()); return Ok; }
 GDIP(GdipGetPathTypes, Path *p, BYTE *to, INT n) { NEED(good(p) && to && n > 0); if (size_t(n) < p->types.size()) return InsufficientBuffer; std::copy(p->types.begin(), p->types.end(), to); return Ok; }
 GDIP(GdipGetPathPoints, Path *p, PointF *to, INT n) { NEED(good(p) && to && n > 0); if (size_t(n) < p->points.size()) return InsufficientBuffer; std::copy(p->points.begin(), p->points.end(), to); return Ok; }
 GDIP(GdipGetPathPointsI, Path *p, PointI *to, INT n) { NEED(good(p) && to && n > 0); if (size_t(n) < p->points.size()) return InsufficientBuffer; for (auto q : p->points) *to++ = { whole(q.X), whole(q.Y) }; return Ok; }
-struct PathData { INT Count; PointF *Points; BYTE *Types; };
-GDIP(GdipGetPathData, Path *p, PathData *d) {
+GDIP(GdipGetPathData, Path *p, mbi::io<PathData> d) {
     NEED(good(p) && d && d->Points && d->Types);
     if (size_t(d->Count) < p->points.size()) return InsufficientBuffer;
     std::copy(p->points.begin(), p->points.end(), d->Points);
@@ -241,7 +240,7 @@ struct PathIterator {
     bool given = false;
 };
 static bool good(const PathIterator *i) { return good(i, 0x49746572); }
-GDIP(GdipCreatePathIter, PathIterator **out, Path *p) { NEED(out && (!p || good(p))); auto *i = new PathIterator; if (p) { i->points = p->points; i->types = p->types; } *out = i; return Ok; }
+GDIP(GdipCreatePathIter, mbi::out<PathIterator *> out, Path *p) { NEED(out && (!p || good(p))); auto *i = new PathIterator; if (p) { i->points = p->points; i->types = p->types; } *out = i; return Ok; }
 GDIP(GdipDeletePathIter, PathIterator *i) { NEED(good(i)); i->tag = 0; delete i; return Ok; }
 static bool next_subpath(PathIterator *i, INT &from, INT &to, bool &closed) {
     size_t n = i->types.size();

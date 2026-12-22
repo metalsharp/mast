@@ -50,7 +50,7 @@ HRESULT all_pixels(IWICBitmapSource *source, const WICRect *part, Bytes &out, UI
     if (all > 0xFFFFFFFF) return INTSAFE_E_ARITHMETIC_OVERFLOW;
     stride = static_cast<UINT>(row);
     out.assign(all, 0);
-    return all ? source->CopyPixels(part, stride, static_cast<UINT>(all), out.data()) : S_OK;
+    return all ? source->CopyPixels(part, stride, static_cast<UINT>(all), { out.data() }) : S_OK;
 }
 static std::vector<uint32_t> colors_from(IWICBitmapSource *source) {
     Ref<IWICPalette> p(new_palette({}));
@@ -101,7 +101,7 @@ public:
         if (!p) return E_INVALIDARG;
         return source ? palette(p) : WINCODEC_ERR_NOTINITIALIZED;
     }
-    HRESULT CopyPixels(const WICRect *part, UINT stride, UINT size, BYTE *to) override {
+    HRESULT CopyPixels(const WICRect *part, UINT stride, UINT size, mbi::out<BYTE, mbi::times(3)> to) override {
         std::lock_guard hold(lock);
         if (!source) return WINCODEC_ERR_NOTINITIALIZED;
         WICRect r;
@@ -115,7 +115,7 @@ class Converter final : public Derived<IWICFormatConverter> {
     Conversion c{};
     Bytes whole;
     HRESULT rows(const WICRect &r, UINT stride, UINT size, BYTE *to) override {
-        if (from == format && (from->kind != Indexed || in_colors == out_colors)) return source->CopyPixels(&r, stride, size, to);
+        if (from == format && (from->kind != Indexed || in_colors == out_colors)) return source->CopyPixels(&r, stride, size, { to });
         // Diffusion goes over the whole image.
         if (format->depth && format->depth <= 8 && c.dither == 8 && (format->kind == Indexed || format->depth < 8)) {
             size_t row = stride_of(*format, width);
@@ -135,7 +135,7 @@ class Converter final : public Derived<IWICFormatConverter> {
         Bytes b(row * static_cast<size_t>(step));
         for (int y = 0; y < r.Height; y += step) {
             WICRect part = { r.X, r.Y + y, r.Width, std::min(step, r.Height - y) };
-            if (HRESULT e = source->CopyPixels(&part, static_cast<UINT>(row), static_cast<UINT>(b.size()), b.data()); e < 0) return e;
+            if (HRESULT e = source->CopyPixels(&part, static_cast<UINT>(row), static_cast<UINT>(b.size()), { b.data() }); e < 0) return e;
             convert(c, b.data(), row, to + static_cast<size_t>(y) * stride, stride, static_cast<size_t>(r.Width), static_cast<size_t>(part.Height), static_cast<size_t>(part.Y));
         }
         return S_OK;
@@ -311,7 +311,7 @@ class Clipper final : public Derived<IWICBitmapClipper> {
     WICRect clip{};
     HRESULT rows(const WICRect &r, UINT stride, UINT size, BYTE *to) override {
         WICRect part = { r.X + clip.X, r.Y + clip.Y, r.Width, r.Height };
-        return source->CopyPixels(&part, stride, size, to);
+        return source->CopyPixels(&part, stride, size, { to });
     }
 public:
     HRESULT Initialize(IWICBitmapSource *s, const WICRect *part) override {
@@ -342,7 +342,7 @@ class Rotator final : public Derived<IWICBitmapFlipRotator> {
         place(r.X, r.Y, ax, ay);
         place(r.X + r.Width - 1, r.Y + r.Height - 1, bx, by);
         WICRect part = { std::min(ax, bx), std::min(ay, by), std::abs(ax - bx) + 1, std::abs(ay - by) + 1 };
-        if (!options) return source->CopyPixels(&r, stride, size, to);
+        if (!options) return source->CopyPixels(&r, stride, size, { to });
         Bytes b;
         UINT s, pw, ph;
         if (HRESULT e = all_pixels(source.get(), &part, b, s, pw, ph); e < 0) return e;
@@ -399,7 +399,7 @@ public:
         hold.unlock();
         return p->InitializeCustom(c.data(), static_cast<UINT>(c.size()));
     }
-    HRESULT CopyPixels(const WICRect *part, UINT to_stride, UINT size, BYTE *to) override {
+    HRESULT CopyPixels(const WICRect *part, UINT to_stride, UINT size, mbi::out<BYTE, mbi::times(3)> to) override {
         WICRect r;
         if (HRESULT e = checked(part, width, height, format, to_stride, size, to, r); e < 0) return e;
         for (size_t i = 0; i < static_cast<size_t>(r.Height); i++) copy_row(pixels + (static_cast<size_t>(r.Y) + i) * stride, static_cast<size_t>(r.X), to + i * to_stride, static_cast<size_t>(r.Width), format.bits);
@@ -424,10 +424,10 @@ public:
     ~BitmapLock() override { std::lock_guard hold(of->lock); if (writes) of->readers = 0; else of->readers--; }
     HRESULT GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; *w = static_cast<UINT>(part.Width); *h = static_cast<UINT>(part.Height); return S_OK; }
     HRESULT GetStride(UINT *s) override { if (!s) return E_INVALIDARG; *s = of->stride; return S_OK; }
-    HRESULT GetDataPointer(UINT *size, BYTE **at) override {
+    HRESULT GetDataPointer(UINT *size, mbi::out<BYTE *> at) override {
         if (!size || !at) return E_INVALIDARG;
         *size = static_cast<UINT>(of->stride * static_cast<size_t>(part.Height - 1) + stride_of(of->format, static_cast<size_t>(part.Width)));
-        *at = of->pixels + static_cast<size_t>(part.Y) * of->stride + static_cast<size_t>(part.X) * of->format.bits / 8;
+        *at = shown(of->pixels + static_cast<size_t>(part.Y) * of->stride + static_cast<size_t>(part.X) * of->format.bits / 8, *size);
         return S_OK;
     }
     HRESULT GetPixelFormat(GUID *f) override { return of->GetPixelFormat(f); }
@@ -508,7 +508,7 @@ public:
         kind = Other;
         return S_OK;
     }
-    HRESULT Read(void *to, ULONG n, ULONG *read) override {
+    HRESULT Read(mbi::out<BYTE, mbi::times(2)> to, ULONG n, mbi::out<ULONG> read) override {
         std::lock_guard hold(lock);
         ULONG got = 0;
         HRESULT r = S_OK;
@@ -524,14 +524,14 @@ public:
             if (got) memcpy(to, memory + at, got);
             at += got;
         } else if (part) {
-            r = inner->Seek(static_cast<int64_t>(start + at), 0, nullptr);
-            if (r >= 0 && at < size) r = inner->Read(to, static_cast<ULONG>(std::min<uint64_t>(n, size - at)), &got);
+            r = inner->Seek(static_cast<int64_t>(start + at), 0, { nullptr });
+            if (r >= 0 && at < size) r = inner->Read(to, static_cast<ULONG>(std::min<uint64_t>(n, size - at)), { &got });
             at += got;
-        } else r = inner->Read(to, n, &got);
+        } else r = inner->Read(to, n, { &got });
         if (read) *read = got;
         return r < 0 ? r : S_OK;
     }
-    HRESULT Write(const void *from, ULONG n, ULONG *written) override {
+    HRESULT Write(mbi::in<BYTE, mbi::times(2)> from, ULONG n, mbi::out<ULONG> written) override {
         std::lock_guard hold(lock);
         ULONG done = 0;
         HRESULT r = S_OK;
@@ -549,14 +549,14 @@ public:
             at += done = n;
         } else if (part) {
             if (at + n > size) return hr(0x80030070);
-            r = inner->Seek(static_cast<int64_t>(start + at), 0, nullptr);
-            if (r >= 0) r = inner->Write(from, n, &done);
+            r = inner->Seek(static_cast<int64_t>(start + at), 0, { nullptr });
+            if (r >= 0) r = inner->Write(from, n, { &done });
             at += done;
-        } else r = inner->Write(from, n, &done);
+        } else r = inner->Write(from, n, { &done });
         if (written) *written = done;
         return r;
     }
-    HRESULT Seek(int64_t by, DWORD from, uint64_t *now) override {
+    HRESULT Seek(int64_t by, DWORD from, mbi::out<uint64_t> now) override {
         std::lock_guard hold(lock);
         if (kind == Nothing) return WINCODEC_ERR_NOTINITIALIZED;
         if (from > 2) return E_INVALIDARG;
@@ -578,17 +578,17 @@ public:
         if (kind == File) return ftruncate(file, static_cast<off_t>(n)) ? E_ACCESSDENIED : S_OK;
         return kind == Other && !part ? inner->SetSize(n) : kind ? E_NOTIMPL : WINCODEC_ERR_NOTINITIALIZED;
     }
-    HRESULT CopyTo(IStream *to, uint64_t n, uint64_t *read, uint64_t *written) override {
+    HRESULT CopyTo(IStream *to, uint64_t n, mbi::out<uint64_t> read, mbi::out<uint64_t> written) override {
         if (!to) return E_INVALIDARG;
         Bytes b(0x10000);
         uint64_t in = 0, out = 0;
         HRESULT r = S_OK;
         while (r >= 0 && in < n) {
             ULONG got = 0, put = 0;
-            r = Read(b.data(), static_cast<ULONG>(std::min<uint64_t>(b.size(), n - in)), &got);
+            r = Read({ b.data() }, static_cast<ULONG>(std::min<uint64_t>(b.size(), n - in)), { &got });
             if (r < 0 || !got) break;
             in += got;
-            r = to->Write(b.data(), got, &put);
+            r = to->Write({ b.data() }, got, { &put });
             out += put;
             if (put != got) break;
         }
@@ -600,7 +600,7 @@ public:
     HRESULT Revert() override { std::lock_guard hold(lock); return kind == Other ? inner->Revert() : kind ? E_NOTIMPL : WINCODEC_ERR_NOTINITIALIZED; }
     HRESULT LockRegion(uint64_t a, uint64_t n, DWORD type) override { return kind == Other && !part ? inner->LockRegion(a, n, type) : E_NOTIMPL; }
     HRESULT UnlockRegion(uint64_t a, uint64_t n, DWORD type) override { return kind == Other && !part ? inner->UnlockRegion(a, n, type) : E_NOTIMPL; }
-    HRESULT Stat(STATSTG *out, DWORD flags) override {
+    HRESULT Stat(mbi::out<STATSTG> out, DWORD flags) override {
         std::lock_guard hold(lock);
         if (!out) return E_INVALIDARG;
         if (kind == Nothing) return WINCODEC_ERR_NOTINITIALIZED;

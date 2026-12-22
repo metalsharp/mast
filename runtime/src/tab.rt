@@ -85,11 +85,12 @@ const ARROW_W: i64 = 17;
 const PANEL_LINE: u64 = 0xC4C4C4;
 const TAB_FACE: u64 = 0xE6E6E6;
 
-fn make(w: u64) -> u64 {
+fn make<S: Sys>(s: &S, w: u64) -> u64 {
     let t = common::state(w, T_SIZE);
     if peek(t + T_INIT) == 0 {
         poke(t + T_INIT, 1);
-        poke(t + T_EXTRA, 8);
+        // An lParam.
+        poke(t + T_EXTRA, if s.narrow() { 4 } else { 8 });
         poke(t + T_SEL, NONE);
         poke(t + T_FOCUS, NONE);
         poke(t + T_HOT, NONE);
@@ -393,9 +394,9 @@ fn paint_tab<S: Sys>(s: &S, w: u64, t: u64, dc: u64, i: u64) -> Result<(), Fault
         }
     }
     if st(w) & TCS_OWNERDRAWFIXED != 0 {
-        // WM_DRAWITEM: ODT_TAB 101, ODS_SELECTED 1, ODS_FOCUS 0x10; itemData the item's first 8 bytes.
+        // WM_DRAWITEM: ODT_TAB 101, ODS_SELECTED 1, ODS_FOCUS 0x10; itemData the item's first 8 bytes, or 4 for a 32-bit program.
         let ods = (if selected { 1 } else { 0 }) | (if selected && focused(t) { 0x10 } else { 0 });
-        let data = if peek(t + T_EXTRA) >= 8 { peek(o + I_DATA) } else { 0 };
+        let data = if peek(t + T_EXTRA) == 0 { 0 } else if s.narrow() { peek32(o + I_DATA) } else { peek(o + I_DATA) };
         crate::controls::draw_item(s, w, 101, i, 1, ods, dc, rect_of(o), data)?;
         return Ok(());
     }
@@ -427,15 +428,16 @@ fn grow(t: u64, n: u64) {
     poke(t + T_ITEMS, a);
     poke(t + T_ROOM, room);
 }
-/// TCITEM: mask 0, dwState 4, dwStateMask 8, pszText 16, cchTextMax 24, iImage 28; the program's bytes at 32.
+/// TCITEM: mask 0, dwState 4, dwStateMask 8, pszText 16, cchTextMax 24, iImage 28; the program's bytes at 32. A 32-bit program's has them
+/// at 12, 16, 20 and 24. How many bytes there are only the control knows, so it reads the program's own structure.
 fn set_item<S: Sys>(s: &S, t: u64, o: u64, at: u64, ansi: bool) -> Result<(), Fault> {
     let mask = s.r32(at)?;
-    if mask & TCIF_TEXT != 0 { drop_text(peek(o + I_TEXT)); let (p, n) = keep_text(s, s.r64(at + 16)?, ansi)?; poke(o + I_TEXT, p); poke(o + I_COUNT, n); }
-    if mask & TCIF_IMAGE != 0 { poke(o + I_IMAGE, s.r32(at + 28)?); }
+    if mask & TCIF_TEXT != 0 { drop_text(peek(o + I_TEXT)); let (p, n) = keep_text(s, s.rp(s.part(at, 16, 12))?, ansi)?; poke(o + I_TEXT, p); poke(o + I_COUNT, n); }
+    if mask & TCIF_IMAGE != 0 { poke(o + I_IMAGE, s.r32(s.part(at, 28, 20))?); }
     if mask & TCIF_STATE != 0 { let m = s.r32(at + 8)?; poke(o + I_STATE, (peek(o + I_STATE) & !m) | (s.r32(at + 4)? & m)); }
     if mask & TCIF_PARAM != 0 {
         let n = peek(t + T_EXTRA);
-        if n > 0 { copy(o + I_DATA, s.span(at + 32, n, READ)?, n); }
+        if n > 0 { copy(o + I_DATA, s.span(s.part(at, 32, 24), n, READ)?, n); }
     }
     Ok(())
 }
@@ -444,15 +446,15 @@ fn get_item<S: Sys>(s: &S, t: u64, i: u64, at: u64, ansi: bool) -> Result<bool, 
     let o = item(t, i);
     let mask = s.r32(at)?;
     if mask & TCIF_TEXT != 0 {
-        let to = s.r64(at + 16)?;
-        let room = s.r32(at + 24)?;
+        let to = s.rp(s.part(at, 16, 12))?;
+        let room = s.r32(s.part(at, 24, 16))?;
         if to != 0 && room > 0 { let _ = common::give_text(s, to, room, wide(peek(o + I_TEXT), peek(o + I_COUNT)), ansi)?; }
     }
-    if mask & TCIF_IMAGE != 0 { s.w32(at + 28, peek(o + I_IMAGE) & 0xFFFFFFFF)?; }
+    if mask & TCIF_IMAGE != 0 { s.w32(s.part(at, 28, 20), peek(o + I_IMAGE) & 0xFFFFFFFF)?; }
     if mask & TCIF_STATE != 0 { let m = s.r32(at + 8)?; s.w32(at + 4, peek(o + I_STATE) & m)?; }
     if mask & TCIF_PARAM != 0 {
         let n = peek(t + T_EXTRA);
-        if n > 0 { copy(s.span(at + 32, n, WRITE)?, o + I_DATA, n); }
+        if n > 0 { copy(s.span(s.part(at, 32, 24), n, WRITE)?, o + I_DATA, n); }
     }
     Ok(true)
 }
@@ -618,7 +620,7 @@ fn adjust<S: Sys>(s: &S, w: u64, t: u64, larger: bool, at: u64) -> Result<(), Fa
 pub fn proc<S: Sys>(s: &S, hw: u64, m: u64, wp: u64, lp: u64) -> Answer {
     let w = record(s, hw);
     if w == 0 { return Ok(0); }
-    let t = make(w);
+    let t = make(s, w);
     if let Some(r) = common::common_message(s, w, m, wp, lp) { return Ok(r); }
     match m {
         0x01 => { common::created(s, w); make_tips(s, w, t); layout(s, w, t); Ok(0) }

@@ -18,6 +18,8 @@
 //     with dxgi.dll nvapi64.dll      the DLLs after the first come from this bridge only if the first one does too, for
 //                                    DLLs that belong together where several bridges have them
 //     shipped yes                    a DLL of the name beside the program is used before the bridge's
+//     narrow yes                     32-bit programs can use the bridge too, see "32-bit programs" below
+//     narrow d3d9.dll nvapi.dll      they can use these DLLs of it. One that no `dll` line has is only for them
 //
 // Nothing of a bridge is loaded until a program loads one of its DLLs. If process_attach fails, the next bridge that
 // has the DLL is tried.
@@ -43,6 +45,20 @@
 // on the program's own. A thread that the bridge makes may call the program without preparation: Mast makes it a thread
 // of the program's at its first call, with a stack of the same size for its calls, until it ends.
 //
+// 32-bit programs. A process is 32-bit or 64-bit for its whole life, and `narrow` of mbi_host says which. The bridge is
+// the same library for both: its code, its objects and its structures always have the 64-bit layout, and Mast converts at
+// the crossing, by the types. In a 32-bit process everything that the program can reach lies below 4 GB and everything
+// of the bridge's above, so the program never sees an address of the bridge's:
+//
+//   - An object of the bridge's is a small object below 4 GB to the program, which stands for it: the same one each time.
+//     An object of the program's is an object with a 64-bit vtable to the bridge.
+//   - A pointer to data goes to the bridge as it is. What it leads to must be the same in both layouts, so a structure
+//     with a pointer, a handle, an object or a SIZE_T in it needs a description: see mbi_structure and `{` below.
+//   - An address of the bridge's memory that the program gets, as the result of a function or in a structure, becomes a
+//     second one below 4 GB for the same memory. The program must not use it after the memory is gone. That costs address
+//     space, of which there is little: `low` does it for just the part that the program may use.
+//   - A SIZE_T is 'Z' and not 'L', a HANDLE 'k' or 'p'.
+//
 // The structures here only ever grow at their end. `size` says how much of a structure its maker knew.
 #pragma once
 #include <stddef.h>
@@ -53,6 +69,13 @@ extern "C" {
 #endif
 
 #define MBI_ABI_VERSION 1
+
+// What was added to a structure that a bridge fills: a bridge from before it needn't name it.
+#ifdef __cplusplus
+#define MBI_ELSE(value) = value
+#else
+#define MBI_ELSE(value)
+#endif
 
 typedef int32_t mbi_status;
 enum {
@@ -79,6 +102,26 @@ enum {
 //     q                a pointer to an IID
 //     Q                a pointer to where the function puts an interface of the last `q`'s IID
 //     c                a function of the program's; `refs` has its types as text, or NULL
+//     z Z              integers of a pointer's size, signed and not: LPARAM, SSIZE_T; SIZE_T, UINT_PTR
+//     k                a handle: one of the program's, or an address of the bridge's own that the program only keeps and
+//                      gives back, such as a GpImage *
+//     S W              text that ends with a zero, of 8 or 16 bits for each character
+//     {in:NAME}        a pointer to a structure that the bridge describes, which the function reads,
+//     {out:NAME}       fills,
+//     {io:NAME}        or both. NAME may also be an interface's name, for a pointer to a pointer to an object, or a kind
+//                      of mbi_structure's: {out:ptr} is a void **, {in:handle} a const HANDLE *
+//     {in:NAME*2}      an array, with as many as the argument number 2 says. The first is 0, for a method its object
+//     {out:NAME*@2}    with as many as the 32-bit number that argument 2 points to says. After the call it says how many
+//                      there are
+//     {in:NAME*=4}     with 4
+//     {by:NAME}        a structure that the bridge describes, by value; with an interface's name an 'O' of it, for the
+//                      types of callbacks, which are text and have no `refs`: {out:NAME} is their 'o'
+//
+// A `_` before all of them says that the function has C's calling convention, __cdecl, in a 32-bit program. Without it
+// it is __stdcall, which nearly everything is.
+//
+// In a 64-bit process z and Z are as l and L, and k, S, W and {…} as p, but for {out:NAME*…} of an interface: Mast
+// learns of the objects there as from an 'o'. A version of Mast whose mbi_host ends before `narrow` doesn't know these.
 //
 // `refs` has one entry for each o, O and c, in their order, what the function gives first. An entry may be NULL.
 typedef struct mbi_function {
@@ -108,6 +151,38 @@ typedef struct mbi_module {
     size_t export_count;
     const char *version;            // such as "10.0.19041.1", or NULL
 } mbi_module;
+
+// A structure that isn't the same in 32-bit and 64-bit programs. `fields` has them all in order, with spaces between:
+//
+//     NAME:KIND            and the kinds are
+//     u8 u16 u32 i8 i16 i32 u64 i64 f32 f64
+//     size long            integers of a pointer's size: SIZE_T, UINT_PTR; LPARAM
+//     ptr                  a pointer to data that is the same in both. One to the bridge's memory is as described above
+//     str wstr             a pointer to text that ends with a zero
+//     handle               as 'k' above
+//     object:INTERFACE     a pointer to an object
+//     call:TYPES           a function of the program's, with its types as above
+//     OTHER                another structure that is described, itself
+//     ptr>OTHER            a pointer to one. `ptr>OTHER*FIELD` to as many as the field of that name says, and
+//                          `ptr>OTHER*=4` to 4. OTHER may also be a kind, or `object:INTERFACE`: for arrays of them
+//     chain                a pointer to a structure whose first field, a u32, is the `tag` of its description, as in
+//                          Vulkan. One that no description has the tag of is left out: its second field is a chain too
+//     self                 a u32 that holds the structure's own size. `self:size` a SIZE_T that does
+//     bytes*16             anything else that is the same in both: so many bytes, not aligned
+//     KIND*4               four of any of these
+//     union:A@FIELD=1,2|B@FIELD=3|C
+//                          a union, whose member is of kind A if the field FIELD, which must come before or after it in
+//                          the same structure, is 1 or 2, and so on. `&4` instead of `=4`: if it has that bit. The last
+//                          may have no condition
+//     pack=4               as #pragma pack does
+//
+// Fields are aligned as compilers for Windows do it.
+typedef struct mbi_structure {
+    const char *name;
+    const char *fields;
+    uint32_t size;                  // sizeof, in the bridge. If the fields come to another, Mast says so and doesn't use it
+    uint32_t tag;                   // for `chain`
+} mbi_structure;
 
 typedef uint64_t mbi_addr;          // an address in the program; every one is also an address in the process
 typedef uint64_t mbi_handle;        // a HANDLE
@@ -315,6 +390,25 @@ typedef struct mbi_host {
     // What the program has for itself alone, as DirectInput's exclusive devices: 1 the mouse, 2 the keyboard. Its windows
     // get no messages of those until this is called with 0.
     void (*input_exclusive)(uint32_t devices);
+
+    // 32-bit programs, see above. All of this works in a 64-bit process too, where nothing is converted.
+    uint32_t narrow;                // 1 in a 32-bit process, before process_attach already
+    // The address by which the program can use `size` bytes of the bridge's memory, at `at`: `at` itself if the program
+    // reaches that. Else the same memory below 4 GB, found again at each call, and there for as long as the bridge has the
+    // memory. NULL if there is no room. `allocate` gives memory that is below 4 GB from the start, at a multiple of
+    // 64 KB, which Metal can make buffers of without a copy.
+    void *(*low)(const void *at, size_t size);
+    // Descriptions beyond those that the bridge's table has.
+    mbi_status (*add_structures)(const mbi_structure *structures, size_t count);
+    // For what no types can say. What the program gets for an object of either side, and the other way.
+    mbi_addr (*object_for_program)(void *object, const mbi_interface *of);
+    void *(*object_from_program)(mbi_addr object, const mbi_interface *of);
+    uint64_t (*handle_for_program)(uint64_t handle);
+    uint64_t (*handle_from_program)(uint64_t handle);
+    // `count` structures of the program's as the bridge has them, until the function that the program called returns, and
+    // NULL outside of one. In a 64-bit process that is `at` itself.
+    void *(*structures_from_program)(const char *name, mbi_addr at, uint32_t count);
+    mbi_status (*structures_to_program)(const char *name, const void *from, mbi_addr to, uint32_t count);
 } mbi_host;
 
 // What the bridge provides.
@@ -330,6 +424,8 @@ typedef struct mbi_bridge {
     mbi_status (*process_attach)(const mbi_host *host);
     // Called as the process ends, when no more code of the program's runs; may be NULL.
     void (*process_detach)(void);
+    const mbi_structure *structures MBI_ELSE(nullptr);
+    size_t structure_count MBI_ELSE(0);
 } mbi_bridge;
 
 // The one function that a bridge's library exports for Mast.

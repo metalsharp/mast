@@ -58,11 +58,11 @@ class FileStream final : public Object<IDWriteFontFileStream> {
     FilePtr data;
 public:
     explicit FileStream(FilePtr d) : data(std::move(d)) {}
-    HRESULT ReadFileFragment(const void **start, uint64_t offset, uint64_t size, void **context) override {
+    HRESULT ReadFileFragment(mbi::out<const void *> start, uint64_t offset, uint64_t size, mbi::out<void *> context) override {
         if (!start || !context) return E_INVALIDARG;
         *start = *context = nullptr;
         if (offset > data->size || size > data->size - offset) return E_FAIL;
-        *start = data->at + offset;
+        *start = shown(data->at + offset, size);
         return S_OK;
     }
     void ReleaseFileFragment(void *) override {}
@@ -154,7 +154,7 @@ HRESULT FontFile::load(FilePtr &out) {
     if (!size || size > 0x40000000) return DWRITE_E_FILEFORMAT;
     const void *at = nullptr;
     void *context = nullptr;
-    if (r = stream->ReadFileFragment(&at, 0, size, &context); r < 0) return r;
+    if (r = stream->ReadFileFragment({ &at }, 0, size, { &context }); r < 0) return r;
     if (!at) return DWRITE_E_FILEACCESS;
     auto d = std::make_shared<FileData>();
     d->own.assign(static_cast<const uint8_t *>(at), static_cast<const uint8_t *>(at) + size);
@@ -165,7 +165,7 @@ HRESULT FontFile::load(FilePtr &out) {
     out = data = std::move(d);
     return S_OK;
 }
-HRESULT FontFile::GetReferenceKey(const void **k, UINT *size) {
+HRESULT FontFile::GetReferenceKey(mbi::out<const void *> k, UINT *size) {
     if (!k || !size) return E_INVALIDARG;
     *k = key.data();
     *size = UINT(key.size());
@@ -195,7 +195,7 @@ Ref<FontFile> own_file(IDWriteFontFile *f) {
     const void *key = nullptr;
     UINT size = 0;
     IDWriteFontFileLoader *l = nullptr;
-    if (!f || f->GetReferenceKey(&key, &size) < 0 || f->GetLoader(&l) < 0 || !l) return {};
+    if (!f || f->GetReferenceKey({ &key }, &size) < 0 || f->GetLoader(&l) < 0 || !l) return {};
     return new FontFile(l, Bytes(static_cast<const uint8_t *>(key), static_cast<const uint8_t *>(key) + size));
 }
 
@@ -781,7 +781,7 @@ void each_glyph(const DWRITE_GLYPH_RUN &run, FontFace &face, const std::function
     }
 }
 
-HRESULT FontFace::GetFiles(UINT *count, IDWriteFontFile **files) {
+HRESULT FontFace::GetFiles(UINT *count, mbi::out<IDWriteFontFile *, mbi::at(1)> files) {
     if (!count) return E_INVALIDARG;
     if (!files) { *count = 1; return S_OK; }
     if (*count < 1) return DWRITE_E_INSUFFICIENT_BUFFER;
@@ -805,10 +805,10 @@ HRESULT FontFace::GetGlyphIndices(const UINT *codes, UINT count, uint16_t *g) {
     font->glyphs_of(codes, count, g);
     return S_OK;
 }
-HRESULT FontFace::TryGetFontTable(UINT t, const void **data, UINT *size, void **context, BOOL *exists) {
+HRESULT FontFace::TryGetFontTable(UINT t, mbi::out<const void *> data, UINT *size, mbi::out<void *> context, BOOL *exists) {
     if (!data || !size || !context || !exists) return E_INVALIDARG;
     Table found = font->table(CFSwapInt32(t));
-    *data = found.at;
+    *data = shown(found.at, found.size);
     *size = UINT(found.size);
     *context = nullptr;
     *exists = found.at != nullptr;
@@ -990,10 +990,10 @@ HRESULT FontFace::GetGlyphImageFormats_1(uint16_t g, UINT first, UINT last, UINT
     return S_OK;
 }
 UINT FontFace::GetGlyphImageFormats() { return (font->cff ? 2u : 1u) | (font->layers ? 4u : 0u) | (font->pictures ? 0x10u : 0u); }
-HRESULT FontFace::GetGlyphImageData(uint16_t g, UINT pixels, UINT format, DWRITE_GLYPH_IMAGE_DATA *out, void **context) {
+HRESULT FontFace::GetGlyphImageData(uint16_t g, UINT pixels, UINT format, mbi::out<DWRITE_GLYPH_IMAGE_DATA> out, mbi::out<HANDLE> context) {
     if (!out || !context) return E_INVALIDARG;
     *out = {};
-    *context = nullptr;
+    *context = 0;
     if (g >= font->glyphs || !(format == 0x10 || format == 0x20 || format == 0x40 || format == 0x80)) return E_INVALIDARG;
     if (!font->pictures) return DWRITE_E_NOCOLOR;
     size_t at = 0, size = 0;
@@ -1032,7 +1032,7 @@ HRESULT FontFace::GetGlyphImageData(uint16_t g, UINT pixels, UINT format, DWRITE
             kept->assign(CFDataGetBytePtr(d), CFDataGetBytePtr(d) + CFDataGetLength(d));
         }
     }
-    out->imageData = kept->data();
+    out->imageData = shown(kept->data(), kept->size());
     out->imageDataSize = UINT(kept->size());
     out->uniqueDataId = UINT(per_em) << 16 | g;
     out->pixelsPerEm = per_em;
@@ -1043,7 +1043,7 @@ HRESULT FontFace::GetGlyphImageData(uint16_t g, UINT pixels, UINT format, DWRITE
     out->right[0] = out->left[0] + wide; out->right[1] = base;
     out->top[0] = out->left[0] + wide / 2; out->top[1] = 0;
     out->bottom[0] = out->top[0]; out->bottom[1] = int32_t(per_em);
-    *context = kept;
+    *context = reinterpret_cast<uint64_t>(kept);
     return S_OK;
 }
 

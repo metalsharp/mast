@@ -159,21 +159,21 @@ public:
     }
     void GetColorContext(ID2D1ColorContext **out) override { if (out) *out = Ref<ID2D1ColorContext>(color).give(); }
     UINT GetOptions() override { return options; }
-    HRESULT GetSurface(void **out) override {
+    HRESULT GetSurface(mbi::out<IUnknown *> out) override {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (IDXGISurface *s = backing ? backing->surface() : nullptr) { s->AddRef(); *out = s; return S_OK; }
         MISSING("ID2D1Bitmap1::GetSurface of a bitmap that wasn't made from one");
         return D2DERR_UNSUPPORTED_OPERATION;
     }
-    HRESULT Map(UINT how, D2D_MAPPED_RECT *out) override {
+    HRESULT Map(UINT how, mbi::out<D2D_MAPPED_RECT> out) override {
         if (!out || !how || how & ~7u) return E_INVALIDARG;
         *out = { 0, nullptr };
         if (!(options & 4)) return E_INVALIDARG;
         if (mapped.exchange(true)) return D2DERR_WRONG_STATE;
         Hold hold(root.get());
         if (HRESULT r = ready(); r < 0) { mapped = false; return r; }
-        *out = { UINT(raster->stride), raster->at };
+        *out = { UINT(raster->stride), ::shown(raster->at, raster->stride * row_count(raster->format, raster->height)) };
         return S_OK;
     }
     HRESULT Unmap() override { if (!mapped.exchange(false)) return D2DERR_WRONG_STATE; return store(); }
@@ -233,7 +233,7 @@ HRESULT bitmap_of_wic(Root *r, IWICBitmapSource *source, const Properties &asked
     if (HRESULT e = source->GetSize(&w, &h); e < 0) return e;
     if (w > 16384 || h > 16384) return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
     auto pixels = std::make_shared<Raster>(w, h, how.format, settled(how.format, how.alpha));
-    if (HRESULT e = source->CopyPixels(nullptr, UINT(pixels->stride), UINT(pixels->stride * h), pixels->at); e < 0) return e;
+    if (HRESULT e = source->CopyPixels(nullptr, UINT(pixels->stride), UINT(pixels->stride * h), { pixels->at }); e < 0) return e;
     *out = new Bitmap(r, pixels, how, nullptr);
     return S_OK;
 }
@@ -243,7 +243,7 @@ class WicBacking final : public Backing {
     Ref<IWICBitmap> b;
 public:
     explicit WicBacking(IWICBitmap *b) : b(Ref<IWICBitmap>::share(b)) {}
-    HRESULT load(Raster &r) override { return b->CopyPixels(nullptr, UINT(r.stride), UINT(r.stride * r.height), r.at); }
+    HRESULT load(Raster &r) override { return b->CopyPixels(nullptr, UINT(r.stride), UINT(r.stride * r.height), { r.at }); }
     HRESULT store(Raster &r) override {
         IWICBitmapLock *l = nullptr;
         if (HRESULT e = b->Lock(nullptr, 2, &l); e < 0) return e;
@@ -251,7 +251,7 @@ public:
         UINT stride = 0, size = 0;
         BYTE *at = nullptr;
         if (HRESULT e = l->GetStride(&stride); e < 0) return e;
-        if (HRESULT e = l->GetDataPointer(&size, &at); e < 0) return e;
+        if (HRESULT e = l->GetDataPointer(&size, { &at }); e < 0) return e;
         for (UINT y = 0; y < r.height; y++) memcpy(at + size_t(y) * stride, r.at + size_t(y) * r.stride, row_bytes(r.format, r.width));
         return S_OK;
     }
@@ -309,7 +309,7 @@ public:
             return S_OK;
         }
         DXGI_MAPPED_RECT m{};
-        if (HRESULT e = s->Map(&m, 1); e < 0) return e;
+        if (HRESULT e = s->Map({ &m }, 1); e < 0) return e;
         for (UINT y = 0; y < r.height; y++) memcpy(r.at + size_t(y) * r.stride, m.pBits + ptrdiff_t(y) * m.Pitch, bytes);
         return s->Unmap();
     }
@@ -319,7 +319,7 @@ public:
             return S_OK;
         }
         DXGI_MAPPED_RECT m{};
-        if (HRESULT e = s->Map(&m, 2); e < 0) return e;
+        if (HRESULT e = s->Map({ &m }, 2); e < 0) return e;
         for (UINT y = 0; y < r.height; y++) memcpy(m.pBits + ptrdiff_t(y) * m.Pitch, r.at + size_t(y) * r.stride, row_bytes(r.format, r.width));
         return s->Unmap();
     }
@@ -354,7 +354,7 @@ HRESULT bitmap_of_surface(Root *r, IDXGISurface *s, const Properties &asked, ID2
     *out = new Bitmap(r, std::make_shared<Raster>(d.Width, d.Height, how.format, settled(how.format, how.alpha)), how, std::make_unique<SurfaceBacking>(s));
     return S_OK;
 }
-HRESULT shared_bitmap(Root *r, const GUID &iid, void *data, const Properties *given, ID2D1Bitmap **out) {
+HRESULT shared_bitmap(Root *r, const GUID &iid, IUnknown *data, const Properties *given, ID2D1Bitmap **out) {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!data) return E_INVALIDARG;
@@ -362,7 +362,7 @@ HRESULT shared_bitmap(Root *r, const GUID &iid, void *data, const Properties *gi
     ID2D1Bitmap1 *made = nullptr;
     HRESULT e = S_OK;
     if (iid == mbi::iid<ID2D1Bitmap> || iid == mbi::iid<ID2D1Bitmap1>) {
-        Held<BitmapCore> b(static_cast<IUnknown *>(data));
+        Held<BitmapCore> b(data);
         if (!b) return E_INVALIDARG;
         if (HRESULT x = b->ready(); x < 0) return x;
         if (!given) { how.dpi_x = b->dpi_x; how.dpi_y = b->dpi_y; }
@@ -376,16 +376,23 @@ HRESULT shared_bitmap(Root *r, const GUID &iid, void *data, const Properties *gi
         auto *n = new Bitmap(r, std::shared_ptr<Raster>(s, &s->r), how, nullptr);
         n->shown = b->shown;
         made = n;
-    } else if (iid == mbi::iid<IDXGISurface>) e = bitmap_of_surface(r, static_cast<IDXGISurface *>(data), how, &made);
-    else if (iid == mbi::iid<IWICBitmapLock>) {
-        auto *l = static_cast<IWICBitmapLock *>(data);
+    } else if (iid == mbi::iid<IDXGISurface>) {
+        void *p = nullptr;
+        if ((e = data->QueryInterface(iid, { &p })) < 0) return e;
+        Ref<IDXGISurface> s(static_cast<IDXGISurface *>(p));
+        e = bitmap_of_surface(r, s.get(), how, &made);
+    } else if (iid == mbi::iid<IWICBitmapLock>) {
+        void *p = nullptr;
+        if ((e = data->QueryInterface(iid, { &p })) < 0) return e;
+        Ref<IWICBitmapLock> hold(static_cast<IWICBitmapLock *>(p));
+        auto *l = hold.get();
         struct Shared { Raster r; Ref<IWICBitmapLock> lock; };
         auto s = std::make_shared<Shared>();
         s->lock = Ref<IWICBitmapLock>::share(l);
         GUID g;
         UINT stride = 0, size = 0;
         BYTE *at = nullptr;
-        if ((e = l->GetSize(&s->r.width, &s->r.height)) < 0 || (e = l->GetStride(&stride)) < 0 || (e = l->GetDataPointer(&size, &at)) < 0 || (e = l->GetPixelFormat(&g)) < 0) return e;
+        if ((e = l->GetSize(&s->r.width, &s->r.height)) < 0 || (e = l->GetStride(&stride)) < 0 || (e = l->GetDataPointer(&size, { &at })) < 0 || (e = l->GetPixelFormat(&g)) < 0) return e;
         for (auto &p : pairs) if (wic::format_of(p.wic)->id == g && (!how.format || how.format == p.format)) { if (!how.format) how.format = p.format; if (!how.alpha) how.alpha = p.alpha; break; }
         if (!loadable(how.format)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
         s->r.format = how.format; s->r.alpha = settled(how.format, how.alpha); s->r.stride = stride; s->r.at = at;

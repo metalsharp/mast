@@ -180,6 +180,11 @@ static void options(void) {
     DWORD got = 0;
     int size = sizeof got;
     CHECK(!getsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&got, &size) && got == 100);
+    // Every size of a buffer is taken, and told again.
+    for (int i = 0; i < 4; i++) {
+        int room = (int[]){ 0, 1000, 1 << 20, 1 << 30 }[i], now = -1, n = sizeof now;
+        CHECK(!setsockopt(c, SOL_SOCKET, SO_SNDBUF, (char *)&room, sizeof room) && !getsockopt(c, SOL_SOCKET, SO_SNDBUF, (char *)&now, &n) && now == room);
+    }
     char b[4];
     DWORD before = GetTickCount();
     CHECK(recv(c, b, sizeof b, 0) == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT);

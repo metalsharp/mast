@@ -19,6 +19,7 @@ use crate::threads;
 const ALERTED_STATUS: u64 = 0x101;
 /// STATUS_INVALID_CID.
 const INVALID_CID: u64 = 0xC000000B;
+const NARROW_CONTEXT: u64 = crate::narrow_exception::CONTEXT_SIZE;
 const WAIT_FAILED: u64 = 0xFFFFFFFF;
 /// The tag of a key that a thread waits for in NtWaitForAlertByThreadId.
 const ALERT_KEY: u64 = 8 << 56;
@@ -41,6 +42,20 @@ fn get_context<S: Sys>(s: &S, h: u64, to: u64) -> Result<u64, Fault> {
     let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let t = threads::records_of(o);
     if t == 0 { return Ok(ACCESS_DENIED); }
+    if s.narrow() {
+        // The 32-bit CONTEXT, whose last part, the 512 bytes of the extended registers, old programs don't have.
+        let flags = s.r32(to)?;
+        let place = s.span(to, if flags & 0x20 != 0 { NARROW_CONTEXT } else { NARROW_CONTEXT - 512 }, WRITE)?;
+        stopped(s, t);
+        crate::narrow_exception::capture_at(t, place, flags);
+        if t == s.thread() && flags & 1 != 0 {
+            // Where the call returns to, and the stack without its two arguments.
+            let sp = s.t(RSP);
+            poke32(place + 0xB8, s.r32(sp)?);
+            poke32(place + 0xC4, sp + 12);
+        }
+        return Ok(SUCCESS);
+    }
     let place = s.span(to, CONTEXT_SIZE, WRITE)?;
     let flags = peek32(place + 0x30);
     if t == s.thread() {
@@ -61,6 +76,13 @@ fn set_context<S: Sys>(s: &S, h: u64, from: u64) -> Result<u64, Fault> {
     let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let t = threads::records_of(o);
     if t == 0 { return Ok(ACCESS_DENIED); }
+    if s.narrow() {
+        let place = s.span(from, if s.r32(from)? & 0x20 != 0 { NARROW_CONTEXT } else { NARROW_CONTEXT - 512 }, READ)?;
+        stopped(s, t);
+        crate::narrow_exception::restore_at(t, place);
+        if t == s.thread() { s.resume(); }
+        return Ok(SUCCESS);
+    }
     let place = s.span(from, CONTEXT_SIZE, READ)?;
     if t == s.thread() {
         exception::restore(s, place);
@@ -219,10 +241,10 @@ pub fn RtlCreateUserThread<S: Sys>(s: &S, process: u64, _security: u64, suspende
 }
 /// NtCreateThreadEx: THREAD_CREATE_FLAGS_CREATE_SUSPENDED is 1. Partial: the attribute list is taken and not read.
 pub fn NtCreateThreadEx<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, process: u64, start: u64, argument: u64, flags: u64, _zero: u64, size: u64, _reserve: u64, _list: u64) -> Answer {
-    s.span(out, 8, WRITE)?;
+    s.span(out, s.word(out), WRITE)?;
     if other_process(s, process) { return Ok(ACCESS_DENIED); }
     match threads::create(s, size, if flags & 1 != 0 { threads::CREATE_SUSPENDED } else { 0 }, start, argument, threads::PLAIN) {
-        Ok((h, _)) => { s.w64(out, h)?; Ok(SUCCESS) }
+        Ok((h, _)) => { crate::layout::set_handle(s, out, h)?; Ok(SUCCESS) }
         Err(e) => Ok(e),
     }
 }

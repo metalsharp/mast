@@ -1,0 +1,115 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The loader's lock: one thread at a time loads and unloads DLLs and runs their DllMain, as Microsoft's "Dynamic-Link Library
+//! Best Practices" describes it. A thread that begins while another runs a DLL's start waits for it, so no DLL hears of a
+//! thread before it has started itself. It is a critical section, so the thread that has it may load more from a DllMain.
+
+use crate::effects::*;
+use crate::k_process::kept;
+use crate::module;
+use crate::own::{Wide, give_back, keep};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+
+/// Among the settings of `k_process`: where the section is.
+const SECTION: u64 = 1552;
+/// And the functions that hear of DLLs: the next, the function, and its context.
+const HEARERS: u64 = 1560;
+const H_CALL: u64 = 8;
+const H_CONTEXT: u64 = 16;
+
+fn section<S: Sys>(s: &S) -> Answer {
+    let place = kept(s, SECTION);
+    if peek(place) == 0 {
+        let at = guest_keep(s, 40);
+        if at == 0 { return Ok(0); }
+        sync::section_new(s, at, 0)?;
+        poke(place, at);
+    }
+    Ok(peek(place))
+}
+/// Whether the lock was got: always without `only_try`. A process that ends has one thread left, which needs none.
+pub fn enter<S: Sys>(s: &S, only_try: bool) -> Result<bool, Fault> {
+    if s.p(EXITING) != 0 { return Ok(true); }
+    let at = section(s)?;
+    if at == 0 { return Ok(true); }
+    sync::section_enter(s, at, only_try)
+}
+pub fn leave<S: Sys>(s: &S) -> Result<(), Fault> { let at = section(s)?; if at == 0 { Ok(()) } else { sync::section_leave(s, at) } }
+/// A thread that ends lets go of it, also if it ends in a DllMain.
+pub fn leave_all<S: Sys>(s: &S) -> Result<(), Fault> {
+    let at = section(s)?;
+    if at == 0 { return Ok(()); }
+    while sync::section_owner(s, at)? == s.t(THREAD_ID) { sync::section_leave(s, at)?; }
+    Ok(())
+}
+
+/// What `module` does for LoadLibrary, FreeLibrary and a thread's beginning and end, with the lock.
+pub fn load<S: Sys>(s: &S, name: Wide) -> Result<Result<u64, u64>, Fault> {
+    enter(s, false)?;
+    let r = module::load(s, name);
+    leave(s)?;
+    r
+}
+pub fn unload<S: Sys>(s: &S, m: u64) -> Result<(), Fault> { enter(s, false)?; let r = crate::module::unload(s, m); leave(s)?; r }
+pub fn thread_calls<S: Sys>(s: &S, reason: u64) -> Result<(), Fault> {
+    enter(s, false)?;
+    let r = crate::module::thread_calls(s, reason);
+    if reason == crate::module::THREAD_ATTACH { leave(s)?; } else { leave_all(s)?; }
+    r
+}
+
+/// Whether anyone wants to hear of DLLs.
+pub fn heard<S: Sys>(s: &S) -> bool { peek(kept(s, HEARERS)) != 0 }
+
+/// Tells of a DLL that came, LDR_DLL_NOTIFICATION_REASON_LOADED 1, or that goes, 2. The record has flags of 0, the addresses of the full and the
+/// own name as UNICODE_STRINGs, which are those of the loader's entry, and where the image is and its size.
+pub fn tell<S: Sys>(s: &S, reason: u64, m: u64) -> Result<(), Fault> {
+    let small = s.narrow();
+    let entry = peek(m + if small { module::LINKS32 } else { module::LINKS });
+    let record = guest_keep(s, 40);
+    if entry == 0 || record == 0 { return Ok(()); }
+    let word = if small { 4 } else { 8 };
+    s.clear(record, 40)?;
+    s.wp(record + word, entry + if small { 0x24 } else { 0x48 })?;
+    s.wp(record + 2 * word, entry + if small { 0x2C } else { 0x58 })?;
+    s.wp(record + 3 * word, peek(m + module::BASE))?;
+    s.w32(record + 4 * word, peek(m + module::SIZE))?;
+    let mut h = peek(kept(s, HEARERS));
+    let mut r = Ok(());
+    while h != 0 && r.is_ok() {
+        // One may take itself off the list.
+        let next = peek(h);
+        if let Err(e) = s.call(peek(h + H_CALL), &[reason, record, peek(h + H_CONTEXT)]) { r = Err(e); }
+        h = next;
+    }
+    crate::k_memory::free_guest(s, record);
+    r
+}
+/// LdrRegisterDllNotification. Partial: of DLLs that come it is called when they have started already, not before, and it
+/// isn't called for those that go.
+pub fn LdrRegisterDllNotification<S: Sys>(s: &S, flags: u64, function: u64, context: u64, cookie: u64) -> Answer {
+    if flags & 0xFFFFFFFF != 0 || function == 0 || cookie == 0 { return Ok(INVALID_PARAMETER); }
+    s.span(cookie, s.word(cookie), WRITE)?;
+    let h = keep(24);
+    poke(h + H_CALL, function);
+    poke(h + H_CONTEXT, context);
+    // They are called in the order they came.
+    let mut link = kept(s, HEARERS);
+    while peek(link) != 0 { link = peek(link); }
+    poke(link, h);
+    crate::layout::set_handle(s, cookie, h)?;
+    Ok(SUCCESS)
+}
+pub fn LdrUnregisterDllNotification<S: Sys>(s: &S, cookie: u64) -> Answer {
+    let mut link = kept(s, HEARERS);
+    while peek(link) != 0 {
+        let h = peek(link);
+        if h == cookie { poke(link, peek(h)); give_back(h); return Ok(SUCCESS); }
+        link = h;
+    }
+    Ok(DLL_NOT_FOUND)
+}

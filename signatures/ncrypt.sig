@@ -1,0 +1,55 @@
+# ncrypt.dll: keys that Windows would keep. Mast keeps them for the time of the process.
+dll ncrypt.dll 0x18A600000
+
+module cng ncrypt
+NCryptOpenStorageProvider i32(ptr,wstr,u32) partial
+NCryptIsAlgSupported i32(handle,wstr,u32) implemented
+NCryptCreatePersistedKey i32(handle,ptr,wstr,wstr,u32,u32) partial
+NCryptFinalizeKey i32(handle,u32) partial
+NCryptOpenKey i32(handle,ptr,wstr,u32,u32) partial
+NCryptDeleteKey i32(handle,u32) implemented
+NCryptFreeObject i32(handle) implemented
+NCryptFreeBuffer i32(ptr) implemented
+NCryptImportKey i32(handle,handle,wstr,ptr,ptr,ptr,u32,u32) partial
+NCryptExportKey i32(handle,handle,wstr,ptr,ptr,u32,ptr,u32) partial
+NCryptGetProperty i32(handle,wstr,ptr,u32,ptr,u32) partial
+NCryptSetProperty i32(handle,wstr,ptr,u32,u32) partial
+NCryptSignHash i32(handle,ptr,ptr,u32,ptr,u32,ptr,u32) partial
+NCryptVerifySignature i32(handle,ptr,ptr,u32,ptr,u32,u32) partial
+NCryptEncrypt i32(handle,ptr,u32,ptr,ptr,u32,ptr,u32) partial
+NCryptDecrypt i32(handle,ptr,u32,ptr,ptr,u32,ptr,u32) partial
+BCryptGenRandom = bcrypt.BCryptGenRandom
+BCryptOpenAlgorithmProvider = bcrypt.BCryptOpenAlgorithmProvider
+BCryptCloseAlgorithmProvider = bcrypt.BCryptCloseAlgorithmProvider
+
+# bcrypt.dll's functions, which this DLL gives too.
+BCryptCloseAlgorithmProvider = bcrypt.BCryptCloseAlgorithmProvider
+BCryptCreateHash = bcrypt.BCryptCreateHash
+BCryptDecrypt = bcrypt.BCryptDecrypt
+BCryptDeriveKey = bcrypt.BCryptDeriveKey
+BCryptDeriveKeyPBKDF2 = bcrypt.BCryptDeriveKeyPBKDF2
+BCryptDestroyHash = bcrypt.BCryptDestroyHash
+BCryptDestroyKey = bcrypt.BCryptDestroyKey
+BCryptDestroySecret = bcrypt.BCryptDestroySecret
+BCryptDuplicateHash = bcrypt.BCryptDuplicateHash
+BCryptDuplicateKey = bcrypt.BCryptDuplicateKey
+BCryptEncrypt = bcrypt.BCryptEncrypt
+BCryptEnumAlgorithms = bcrypt.BCryptEnumAlgorithms
+BCryptExportKey = bcrypt.BCryptExportKey
+BCryptFinalizeKeyPair = bcrypt.BCryptFinalizeKeyPair
+BCryptFinishHash = bcrypt.BCryptFinishHash
+BCryptFreeBuffer = bcrypt.BCryptFreeBuffer
+BCryptGenRandom = bcrypt.BCryptGenRandom
+BCryptGenerateKeyPair = bcrypt.BCryptGenerateKeyPair
+BCryptGenerateSymmetricKey = bcrypt.BCryptGenerateSymmetricKey
+BCryptGetFipsAlgorithmMode = bcrypt.BCryptGetFipsAlgorithmMode
+BCryptGetProperty = bcrypt.BCryptGetProperty
+BCryptHash = bcrypt.BCryptHash
+BCryptHashData = bcrypt.BCryptHashData
+BCryptImportKey = bcrypt.BCryptImportKey
+BCryptImportKeyPair = bcrypt.BCryptImportKeyPair
+BCryptOpenAlgorithmProvider = bcrypt.BCryptOpenAlgorithmProvider
+BCryptSecretAgreement = bcrypt.BCryptSecretAgreement
+BCryptSetProperty = bcrypt.BCryptSetProperty
+BCryptSignHash = bcrypt.BCryptSignHash
+BCryptVerifySignature = bcrypt.BCryptVerifySignature

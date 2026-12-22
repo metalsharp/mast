@@ -1,7 +1,7 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Objects and the handles to them. All are the process's own: sharing needs mast-session.
+//! Objects and the handles to them. Each process has its own; `door` has how another gets one too.
 
 use crate::effects::*;
 use crate::own::{copy, give_back, keep};
@@ -23,7 +23,7 @@ pub const THREAD_OBJECT: u64 = 7;
 pub const FIND: u64 = 8;
 /// A file mapping, see `k_base::CreateFileMappingW`.
 pub const SECTION: u64 = 9;
-/// An access token, see `k_base::OpenProcessToken`.
+/// An access token, see `token`.
 pub const TOKEN: u64 = 10;
 /// A waitable timer, see `timer`.
 pub const TIMER: u64 = 11;
@@ -51,6 +51,8 @@ pub const HELD_QUERY: u64 = 9;
 pub const HELD_TRANSACTION: u64 = 10;
 /// What a file with a thread pool's I/O has as its port, see `pool`.
 pub const HELD_POOL_IO: u64 = 11;
+/// A lookup of a name space, see `net_more`.
+pub const HELD_LOOKUP: u64 = 12;
 
 // Of those that threads wait for.
 /// An event's state, a semaphore's count, or how often a mutant's owner has it.
@@ -133,7 +135,7 @@ fn grow<S: Sys>(s: &S, least: u64) {
 /// A handle's flags: HANDLE_FLAG_INHERIT is 1, and HANDLE_FLAG_PROTECT_FROM_CLOSE 2.
 pub fn flags<S: Sys>(s: &S, handle: u64) -> Result<u64, u64> {
     if signed32(handle) == THIS_PROCESS || signed32(handle) == THIS_THREAD { return Ok(0); }
-    match slot(s, handle) { Some(at) => Ok(peek(at - s.p(HANDLES) + s.p(HANDLE_FLAGS))), None => Err(INVALID_HANDLE) }
+    match slot(s, handle) { Some(at) => Ok(peek(at - s.p(HANDLES) + s.p(HANDLE_FLAGS)) & 3), None => Err(INVALID_HANDLE) }
 }
 pub fn set_flags<S: Sys>(s: &S, handle: u64, mask: u64, value: u64) -> Result<(), u64> {
     if signed32(handle) == THIS_PROCESS || signed32(handle) == THIS_THREAD { return Ok(()); }
@@ -141,6 +143,17 @@ pub fn set_flags<S: Sys>(s: &S, handle: u64, mask: u64, value: u64) -> Result<()
         Some(at) => { let f = at - s.p(HANDLES) + s.p(HANDLE_FLAGS); poke(f, (peek(f) & !mask) | (value & mask & 3)); Ok(()) }
         None => Err(INVALID_HANDLE),
     }
+}
+/// The access that a handle was given, above its flags: 0 for all, or GRANTED and the bits of the object's type. Only the
+/// handles of sections have one.
+pub const GRANTED: u64 = 0x80000000;
+pub fn grant<S: Sys>(s: &S, handle: u64) -> u64 {
+    if signed32(handle) == THIS_PROCESS || signed32(handle) == THIS_THREAD { return 0; }
+    match slot(s, handle) { Some(at) => peek(at - s.p(HANDLES) + s.p(HANDLE_FLAGS)) >> 32, None => 0 }
+}
+pub fn set_grant<S: Sys>(s: &S, handle: u64, grant: u64) {
+    if signed32(handle) == THIS_PROCESS || signed32(handle) == THIS_THREAD { return; }
+    if let Some(at) = slot(s, handle) { let f = at - s.p(HANDLES) + s.p(HANDLE_FLAGS); poke(f, (peek(f) & 0xFFFFFFFF) | (grant << 32)); }
 }
 /// Each handle and its object, for `child`: the handle, or 0 past the last.
 pub fn nth_handle<S: Sys>(s: &S, i: u64) -> (u64, u64) {
@@ -188,7 +201,9 @@ pub fn release<S: Sys>(s: &S, object: u64) {
     let left = peek(object + COUNT) - 1;
     poke(object + COUNT, left);
     if left == 0 {
-        if peek(object + TYPE) == FILE { crate::port::file_closed(s, object); crate::file::closed(s, object); }
+        if peek(object + TYPE) == FILE { crate::changes::closed(s, object); crate::port::file_closed(s, object); crate::file::closed(s, object); }
+        if peek(object + TYPE) == THREAD_OBJECT && peek(object + crate::child::TOKEN_OF) != 0 { release(s, peek(object + crate::child::TOKEN_OF)); }
+        if peek(object + TYPE) == TOKEN { crate::token::closed(object); }
         if peek(object + TYPE) == KEY { crate::registry::closed(s, object); }
         if peek(object + TYPE) == SECTION { crate::k_base::section_closed(s, object); }
         if peek(object + TYPE) == TIMER { crate::timer::closed(s, object); }
@@ -196,7 +211,10 @@ pub fn release<S: Sys>(s: &S, object: u64) {
         if peek(object + TYPE) == SNAPSHOT { crate::peers::snapshot_closed(s, object); }
         if peek(object + TYPE) == HELD { crate::k_power::held_closed(s, object); }
         if peek(object + TYPE) == crate::job::JOB { crate::job::closed(s, object); }
-        if peek(object + TYPE) == PROCESS_OBJECT { crate::peers::closed(s, object); }
+        if peek(object + TYPE) == PROCESS_OBJECT {
+            crate::peers::closed(s, object);
+            if peek(object + crate::child::TOKEN_OF) != 0 { release(s, peek(object + crate::child::TOKEN_OF)); }
+        }
         if peek(object + TYPE) == EVENT || peek(object + TYPE) == MUTANT || peek(object + TYPE) == SEMAPHORE { crate::shared_object::closed(s, object); }
         if peek(object + NAME) != 0 { give_back(peek(object + NAME)); }
         give_back(object);

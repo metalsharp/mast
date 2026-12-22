@@ -23,9 +23,13 @@ struct DWRITE_GLYPH_OFFSET { float advanceOffset, ascenderOffset; };
 struct DWRITE_MATRIX { float m11, m12, m21, m22, dx, dy; };
 struct IDWriteFontFace;
 struct DWRITE_GLYPH_RUN { IDWriteFontFace *fontFace; float fontEmSize; UINT glyphCount; const uint16_t *glyphIndices; const float *glyphAdvances; const DWRITE_GLYPH_OFFSET *glyphOffsets; BOOL isSideways; UINT bidiLevel; };
+MBI_STRUCTURE(DWRITE_GLYPH_RUN, "face:object:IDWriteFontFace em:f32 count:u32 glyphs:ptr advances:ptr offsets:ptr sideways:i32 level:u32")
 struct DWRITE_GLYPH_RUN_DESCRIPTION { const WCHAR *localeName, *string; UINT stringLength; const uint16_t *clusterMap; UINT textPosition; };
+MBI_STRUCTURE(DWRITE_GLYPH_RUN_DESCRIPTION, "locale:ptr string:ptr length:u32 clusters:ptr position:u32")
 struct DWRITE_UNDERLINE { float width, thickness, offset, runHeight; UINT readingDirection, flowDirection; const WCHAR *localeName; UINT measuringMode; };
+MBI_STRUCTURE(DWRITE_UNDERLINE, "numbers:f32*4 reading:u32 flow:u32 locale:ptr mode:u32")
 struct DWRITE_STRIKETHROUGH { float width, thickness, offset; UINT readingDirection, flowDirection; const WCHAR *localeName; UINT measuringMode; };
+MBI_STRUCTURE(DWRITE_STRIKETHROUGH, "numbers:f32*3 reading:u32 flow:u32 locale:ptr mode:u32")
 struct DWRITE_LINE_METRICS { UINT length, trailingWhitespaceLength, newlineLength; float height, baseline; BOOL isTrimmed; };
 struct DWRITE_LINE_METRICS1 : DWRITE_LINE_METRICS { float leadingBefore, leadingAfter; };
 struct DWRITE_CLUSTER_METRICS { float width; uint16_t length, flags; };        // 1 wrap after, 2 white space, 4 new line, 8 soft hyphen, 16 right to left
@@ -37,15 +41,20 @@ struct DWRITE_HIT_TEST_METRICS { UINT textPosition, length; float left, top, wid
 struct DWRITE_TRIMMING { UINT granularity, delimiter, delimiterCount; };
 struct DWRITE_LINE_SPACING { UINT method; float height, baseline, leadingBefore; UINT fontLineGapUsage; };
 struct DWRITE_TYPOGRAPHIC_FEATURES { DWRITE_FONT_FEATURE *features; UINT featureCount; };
+MBI_STRUCTURE(DWRITE_TYPOGRAPHIC_FEATURES, "features:ptr count:u32")
 struct DWRITE_SCRIPT_PROPERTIES { UINT isoScriptCode, isoScriptNumber, clusterLookahead, justificationCharacter, flags; };
 struct DWRITE_JUSTIFICATION_OPPORTUNITY { float expansionMinimum, expansionMaximum, compressionMaximum; UINT flags; };
 struct DWRITE_COLOR { float r, g, b, a; };
 struct DWRITE_COLOR_GLYPH_RUN { DWRITE_GLYPH_RUN glyphRun; DWRITE_GLYPH_RUN_DESCRIPTION *glyphRunDescription; float baselineOriginX, baselineOriginY; DWRITE_COLOR runColor; uint16_t paletteIndex; };
+MBI_STRUCTURE(DWRITE_COLOR_GLYPH_RUN, "run:DWRITE_GLYPH_RUN description:ptr>DWRITE_GLYPH_RUN_DESCRIPTION x:f32 y:f32 color:f32*4 palette:u16")
 struct DWRITE_COLOR_GLYPH_RUN1 : DWRITE_COLOR_GLYPH_RUN { UINT glyphImageFormat, measuringMode; };
+MBI_STRUCTURE(DWRITE_COLOR_GLYPH_RUN1, "base:DWRITE_COLOR_GLYPH_RUN format:u32 measuring:u32")
 struct DWRITE_FONT_PROPERTY { UINT propertyId; const WCHAR *propertyValue, *localeName; };
+MBI_STRUCTURE(DWRITE_FONT_PROPERTY, "id:u32 value:ptr locale:ptr")
 struct DWRITE_FONT_AXIS_VALUE { UINT axisTag; float value; };
 struct DWRITE_FONT_AXIS_RANGE { UINT axisTag; float minValue, maxValue; };
 struct DWRITE_GLYPH_IMAGE_DATA { const void *imageData; UINT imageDataSize, uniqueDataId, pixelsPerEm, width, height; int32_t left[2], right[2], top[2], bottom[2]; };
+MBI_STRUCTURE(DWRITE_GLYPH_IMAGE_DATA, "data:ptr numbers:u32*5 places:i32*8")
 struct RECT { int32_t left, top, right, bottom; };
 struct SIZE { int32_t cx, cy; };
 struct LOGFONTW { int32_t lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; uint8_t lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
@@ -94,13 +103,13 @@ struct IDWriteInMemoryFontFileLoader : IDWriteFontFileLoader {
     virtual UINT GetFileCount() = 0;
 };
 struct IDWriteFontFileStream : IUnknown {
-    virtual HRESULT ReadFileFragment(const void **start, uint64_t offset, uint64_t size, void **context) = 0;
+    virtual HRESULT ReadFileFragment(mbi::out<const void *> start, uint64_t offset, uint64_t size, mbi::out<void *> context) = 0;
     virtual void ReleaseFileFragment(void *context) = 0;
     virtual HRESULT GetFileSize(uint64_t *size) = 0;
     virtual HRESULT GetLastWriteTime(uint64_t *time) = 0;
 };
 struct IDWriteFontFile : IUnknown {
-    virtual HRESULT GetReferenceKey(const void **key, UINT *size) = 0;
+    virtual HRESULT GetReferenceKey(mbi::out<const void *> key, UINT *size) = 0;
     virtual HRESULT GetLoader(IDWriteFontFileLoader **out) = 0;
     virtual HRESULT Analyze(BOOL *supported, UINT *type, UINT *face_type, UINT *faces) = 0;
 };
@@ -116,7 +125,7 @@ struct IDWriteRenderingParams2 : IDWriteRenderingParams1 { virtual UINT GetGridF
 struct IDWriteRenderingParams3 : IDWriteRenderingParams2 { virtual UINT GetRenderingMode1() = 0; };
 struct IDWriteFontFace : IUnknown {
     virtual UINT GetType() = 0;
-    virtual HRESULT GetFiles(UINT *count, IDWriteFontFile **files) = 0;
+    virtual HRESULT GetFiles(UINT *count, mbi::out<IDWriteFontFile *, mbi::at(1)> files) = 0;
     virtual UINT GetIndex() = 0;
     virtual UINT GetSimulations() = 0;
     virtual BOOL IsSymbolFont() = 0;
@@ -124,7 +133,7 @@ struct IDWriteFontFace : IUnknown {
     virtual uint16_t GetGlyphCount() = 0;
     virtual HRESULT GetDesignGlyphMetrics(const uint16_t *glyphs, UINT count, DWRITE_GLYPH_METRICS *out, BOOL sideways) = 0;
     virtual HRESULT GetGlyphIndices(const UINT *codes, UINT count, uint16_t *glyphs) = 0;
-    virtual HRESULT TryGetFontTable(UINT tag, const void **data, UINT *size, void **context, BOOL *exists) = 0;
+    virtual HRESULT TryGetFontTable(UINT tag, mbi::out<const void *> data, UINT *size, mbi::out<void *> context, BOOL *exists) = 0;
     virtual void ReleaseFontTable(void *context) = 0;
     virtual HRESULT GetGlyphRunOutline(float em, const uint16_t *glyphs, const float *advances, const DWRITE_GLYPH_OFFSET *offsets, UINT count, BOOL sideways, BOOL right_to_left, ID2D1SimplifiedGeometrySink *sink) = 0;
     virtual HRESULT GetRecommendedRenderingMode(float em, float pixels, UINT measuring, IDWriteRenderingParams *params, UINT *mode) = 0;
@@ -171,8 +180,8 @@ struct IDWriteFontFace3 : IDWriteFontFace2 {
 struct IDWriteFontFace4 : IDWriteFontFace3 {
     virtual HRESULT GetGlyphImageFormats_1(uint16_t glyph, UINT first, UINT last, UINT *formats) = 0;
     virtual UINT GetGlyphImageFormats() = 0;
-    virtual HRESULT GetGlyphImageData(uint16_t glyph, UINT pixels, UINT format, DWRITE_GLYPH_IMAGE_DATA *out, void **context) = 0;
-    virtual void ReleaseGlyphImageData(void *context) = 0;
+    virtual HRESULT GetGlyphImageData(uint16_t glyph, UINT pixels, UINT format, mbi::out<DWRITE_GLYPH_IMAGE_DATA> out, mbi::out<HANDLE> context) = 0;
+    virtual void ReleaseGlyphImageData(HANDLE context) = 0;
 };
 struct IDWriteFontFace5 : IDWriteFontFace4 {
     virtual UINT GetFontAxisValueCount() = 0;
@@ -317,16 +326,16 @@ struct IDWriteFontSet : IUnknown {
     virtual HRESULT GetPropertyValues_2(UINT index, UINT id, BOOL *exists, IDWriteLocalizedStrings **out) = 0;
     virtual HRESULT GetPropertyOccurrenceCount(const DWRITE_FONT_PROPERTY *property, UINT *count) = 0;
     virtual HRESULT GetMatchingFonts_1(const WCHAR *family, UINT weight, UINT stretch, UINT style, IDWriteFontSet **out) = 0;
-    virtual HRESULT GetMatchingFonts(const DWRITE_FONT_PROPERTY *properties, UINT count, IDWriteFontSet **out) = 0;
+    virtual HRESULT GetMatchingFonts(mbi::in<DWRITE_FONT_PROPERTY, mbi::times(2)> properties, UINT count, IDWriteFontSet **out) = 0;
 };
 struct IDWriteFontSet1 : IDWriteFontSet {
     virtual HRESULT GetMatchingFonts_2(const DWRITE_FONT_PROPERTY *property, const DWRITE_FONT_AXIS_VALUE *axes, UINT count, IDWriteFontSet1 **out) = 0;
     virtual HRESULT GetFirstFontResources(IDWriteFontSet1 **out) = 0;
     virtual HRESULT GetFilteredFonts_2(const UINT *indices, UINT count, IDWriteFontSet1 **out) = 0;
     virtual HRESULT GetFilteredFonts_1(const DWRITE_FONT_AXIS_RANGE *ranges, UINT count, BOOL any, IDWriteFontSet1 **out) = 0;
-    virtual HRESULT GetFilteredFonts(const DWRITE_FONT_PROPERTY *properties, UINT count, BOOL any, IDWriteFontSet1 **out) = 0;
+    virtual HRESULT GetFilteredFonts(mbi::in<DWRITE_FONT_PROPERTY, mbi::times(2)> properties, UINT count, BOOL any, IDWriteFontSet1 **out) = 0;
     virtual HRESULT GetFilteredFontIndices_1(const DWRITE_FONT_AXIS_RANGE *ranges, UINT count, BOOL any, UINT *indices, UINT room, UINT *actual) = 0;
-    virtual HRESULT GetFilteredFontIndices(const DWRITE_FONT_PROPERTY *properties, UINT count, BOOL any, UINT *indices, UINT room, UINT *actual) = 0;
+    virtual HRESULT GetFilteredFontIndices(mbi::in<DWRITE_FONT_PROPERTY, mbi::times(2)> properties, UINT count, BOOL any, UINT *indices, UINT room, UINT *actual) = 0;
     virtual HRESULT GetFontAxisRanges_1(UINT index, DWRITE_FONT_AXIS_RANGE *ranges, UINT room, UINT *actual) = 0;
     virtual HRESULT GetFontAxisRanges(DWRITE_FONT_AXIS_RANGE *ranges, UINT room, UINT *actual) = 0;
     virtual HRESULT GetFontFaceReference_1(UINT index, IDWriteFontFaceReference1 **out) = 0;
@@ -341,14 +350,14 @@ struct IDWriteFontSet3 : IDWriteFontSet2 {
     virtual HRESULT GetFontSourceName(UINT index, WCHAR *to, UINT room) = 0;
 };
 struct IDWriteFontSetBuilder : IUnknown {
-    virtual HRESULT AddFontFaceReference_1(IDWriteFontFaceReference *reference, const DWRITE_FONT_PROPERTY *properties, UINT count) = 0;
+    virtual HRESULT AddFontFaceReference_1(IDWriteFontFaceReference *reference, mbi::in<DWRITE_FONT_PROPERTY, mbi::times(3)> properties, UINT count) = 0;
     virtual HRESULT AddFontFaceReference(IDWriteFontFaceReference *reference) = 0;
     virtual HRESULT AddFontSet(IDWriteFontSet *set) = 0;
     virtual HRESULT CreateFontSet(IDWriteFontSet **out) = 0;
 };
 struct IDWriteFontSetBuilder1 : IDWriteFontSetBuilder { virtual HRESULT AddFontFile(IDWriteFontFile *file) = 0; };
 struct IDWriteFontSetBuilder2 : IDWriteFontSetBuilder1 {
-    virtual HRESULT AddFont(IDWriteFontFile *file, UINT index, UINT simulations, const DWRITE_FONT_AXIS_VALUE *values, UINT value_count, const DWRITE_FONT_AXIS_RANGE *ranges, UINT range_count, const DWRITE_FONT_PROPERTY *properties, UINT property_count) = 0;
+    virtual HRESULT AddFont(IDWriteFontFile *file, UINT index, UINT simulations, const DWRITE_FONT_AXIS_VALUE *values, UINT value_count, const DWRITE_FONT_AXIS_RANGE *ranges, UINT range_count, mbi::in<DWRITE_FONT_PROPERTY, mbi::times(9)> properties, UINT property_count) = 0;
     virtual HRESULT AddFontFile_1(const WCHAR *path) = 0;
 };
 struct IDWriteFontDownloadListener : IUnknown { virtual void DownloadCompleted(IDWriteFontDownloadQueue *queue, IUnknown *context, HRESULT result) = 0; };
@@ -369,10 +378,10 @@ struct IDWriteTypography : IUnknown {
 };
 struct IDWriteNumberSubstitution : IUnknown {};
 struct IDWriteTextAnalysisSource : IUnknown {
-    virtual HRESULT GetTextAtPosition(UINT at, const WCHAR **text, UINT *length) = 0;
-    virtual HRESULT GetTextBeforePosition(UINT at, const WCHAR **text, UINT *length) = 0;
+    virtual HRESULT GetTextAtPosition(UINT at, mbi::out<const WCHAR *> text, UINT *length) = 0;
+    virtual HRESULT GetTextBeforePosition(UINT at, mbi::out<const WCHAR *> text, UINT *length) = 0;
     virtual UINT GetParagraphReadingDirection() = 0;
-    virtual HRESULT GetLocaleName(UINT at, UINT *length, const WCHAR **locale) = 0;
+    virtual HRESULT GetLocaleName(UINT at, UINT *length, mbi::out<const WCHAR *> locale) = 0;
     virtual HRESULT GetNumberSubstitution(UINT at, UINT *length, IDWriteNumberSubstitution **out) = 0;
 };
 struct IDWriteTextAnalysisSource1 : IDWriteTextAnalysisSource { virtual HRESULT GetVerticalGlyphOrientation(UINT at, UINT *length, UINT *orientation, uint8_t *level) = 0; };
@@ -388,9 +397,9 @@ struct IDWriteTextAnalyzer : IUnknown {
     virtual HRESULT AnalyzeBidi(IDWriteTextAnalysisSource *source, UINT at, UINT length, IDWriteTextAnalysisSink *sink) = 0;
     virtual HRESULT AnalyzeNumberSubstitution(IDWriteTextAnalysisSource *source, UINT at, UINT length, IDWriteTextAnalysisSink *sink) = 0;
     virtual HRESULT AnalyzeLineBreakpoints(IDWriteTextAnalysisSource *source, UINT at, UINT length, IDWriteTextAnalysisSink *sink) = 0;
-    virtual HRESULT GetGlyphs(const WCHAR *text, UINT length, IDWriteFontFace *face, BOOL sideways, BOOL right_to_left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, IDWriteNumberSubstitution *numbers, const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *feature_lengths, UINT feature_ranges, UINT room, uint16_t *clusters, uint16_t *text_properties, uint16_t *glyphs, uint16_t *glyph_properties, UINT *actual) = 0;
-    virtual HRESULT GetGlyphPlacements(const WCHAR *text, const uint16_t *clusters, uint16_t *text_properties, UINT length, const uint16_t *glyphs, const uint16_t *glyph_properties, UINT count, IDWriteFontFace *face, float em, BOOL sideways, BOOL right_to_left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *feature_lengths, UINT feature_ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) = 0;
-    virtual HRESULT GetGdiCompatibleGlyphPlacements(const WCHAR *text, const uint16_t *clusters, uint16_t *text_properties, UINT length, const uint16_t *glyphs, const uint16_t *glyph_properties, UINT count, IDWriteFontFace *face, float em, float pixels, const DWRITE_MATRIX *transform, BOOL natural, BOOL sideways, BOOL right_to_left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES *const *features, const UINT *feature_lengths, UINT feature_ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) = 0;
+    virtual HRESULT GetGlyphs(const WCHAR *text, UINT length, IDWriteFontFace *face, BOOL sideways, BOOL right_to_left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, IDWriteNumberSubstitution *numbers, mbi::in<const void *, mbi::times(11)> features, const UINT *feature_lengths, UINT feature_ranges, UINT room, uint16_t *clusters, uint16_t *text_properties, uint16_t *glyphs, uint16_t *glyph_properties, UINT *actual) = 0;
+    virtual HRESULT GetGlyphPlacements(const WCHAR *text, const uint16_t *clusters, uint16_t *text_properties, UINT length, const uint16_t *glyphs, const uint16_t *glyph_properties, UINT count, IDWriteFontFace *face, float em, BOOL sideways, BOOL right_to_left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, mbi::in<const void *, mbi::times(16)> features, const UINT *feature_lengths, UINT feature_ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) = 0;
+    virtual HRESULT GetGdiCompatibleGlyphPlacements(const WCHAR *text, const uint16_t *clusters, uint16_t *text_properties, UINT length, const uint16_t *glyphs, const uint16_t *glyph_properties, UINT count, IDWriteFontFace *face, float em, float pixels, const DWRITE_MATRIX *transform, BOOL natural, BOOL sideways, BOOL right_to_left, const DWRITE_SCRIPT_ANALYSIS *script, const WCHAR *locale, mbi::in<const void *, mbi::times(19)> features, const UINT *feature_lengths, UINT feature_ranges, float *advances, DWRITE_GLYPH_OFFSET *offsets) = 0;
 };
 struct IDWriteTextAnalyzer1 : IDWriteTextAnalyzer {
     virtual HRESULT ApplyCharacterSpacing(float leading, float trailing, float least, UINT length, UINT count, const uint16_t *clusters, const float *advances, const DWRITE_GLYPH_OFFSET *offsets, const uint16_t *glyph_properties, float *new_advances, DWRITE_GLYPH_OFFSET *new_offsets) = 0;
@@ -553,7 +562,7 @@ struct IDWriteTextLayout4 : IDWriteTextLayout3 {
 struct IDWriteFontFallback : IUnknown { virtual HRESULT MapCharacters(IDWriteTextAnalysisSource *source, UINT at, UINT length, IDWriteFontCollection *base, const WCHAR *family, UINT weight, UINT style, UINT stretch, UINT *mapped, IDWriteFont **out, float *scale) = 0; };
 struct IDWriteFontFallback1 : IDWriteFontFallback { virtual HRESULT MapCharacters_1(IDWriteTextAnalysisSource *source, UINT at, UINT length, IDWriteFontCollection *base, const WCHAR *family, const DWRITE_FONT_AXIS_VALUE *axes, UINT count, UINT *mapped, float *scale, IDWriteFontFace5 **out) = 0; };
 struct IDWriteFontFallbackBuilder : IUnknown {
-    virtual HRESULT AddMapping(const DWRITE_UNICODE_RANGE *ranges, UINT range_count, const WCHAR *const *families, UINT family_count, IDWriteFontCollection *collection, const WCHAR *locale, const WCHAR *base, float scale) = 0;
+    virtual HRESULT AddMapping(const DWRITE_UNICODE_RANGE *ranges, UINT range_count, mbi::in<const WCHAR *, mbi::times(4)> families, UINT family_count, IDWriteFontCollection *collection, const WCHAR *locale, const WCHAR *base, float scale) = 0;
     virtual HRESULT AddMappings(IDWriteFontFallback *other) = 0;
     virtual HRESULT CreateFontFallback(IDWriteFontFallback **out) = 0;
 };
@@ -593,9 +602,9 @@ struct IDWriteGlyphRunAnalysis : IUnknown {
 };
 struct IDWriteColorGlyphRunEnumerator : IUnknown {
     virtual HRESULT MoveNext(BOOL *has) = 0;
-    virtual HRESULT GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN **out) = 0;
+    virtual HRESULT GetCurrentRun(mbi::out<const DWRITE_COLOR_GLYPH_RUN *> out) = 0;
 };
-struct IDWriteColorGlyphRunEnumerator1 : IDWriteColorGlyphRunEnumerator { virtual HRESULT GetCurrentRun_1(const DWRITE_COLOR_GLYPH_RUN1 **out) = 0; };
+struct IDWriteColorGlyphRunEnumerator1 : IDWriteColorGlyphRunEnumerator { virtual HRESULT GetCurrentRun_1(mbi::out<const DWRITE_COLOR_GLYPH_RUN1 *> out) = 0; };
 
 struct IDWriteFactory : IUnknown {
     virtual HRESULT GetSystemFontCollection(IDWriteFontCollection **out, BOOL check) = 0;
@@ -604,7 +613,7 @@ struct IDWriteFactory : IUnknown {
     virtual HRESULT UnregisterFontCollectionLoader(IDWriteFontCollectionLoader *loader) = 0;
     virtual HRESULT CreateFontFileReference(const WCHAR *path, const uint64_t *time, IDWriteFontFile **out) = 0;
     virtual HRESULT CreateCustomFontFileReference(const void *key, UINT size, IDWriteFontFileLoader *loader, IDWriteFontFile **out) = 0;
-    virtual HRESULT CreateFontFace(UINT type, UINT count, void *const *files, UINT index, UINT simulations, IDWriteFontFace **out) = 0;
+    virtual HRESULT CreateFontFace(UINT type, UINT count, mbi::in<IDWriteFontFile *, mbi::times(2)> files, UINT index, UINT simulations, IDWriteFontFace **out) = 0;
     virtual HRESULT CreateRenderingParams(IDWriteRenderingParams **out) = 0;
     virtual HRESULT CreateMonitorRenderingParams(HANDLE monitor, IDWriteRenderingParams **out) = 0;
     virtual HRESULT CreateCustomRenderingParams(float gamma, float contrast, float level, UINT geometry, UINT mode, IDWriteRenderingParams **out) = 0;
@@ -650,7 +659,7 @@ struct IDWriteFactory4 : IDWriteFactory3 {
 struct IDWriteFactory5 : IDWriteFactory4 {
     virtual HRESULT CreateFontSetBuilder_1(IDWriteFontSetBuilder1 **out) = 0;
     virtual HRESULT CreateInMemoryFontFileLoader(IDWriteInMemoryFontFileLoader **out) = 0;
-    virtual HRESULT CreateHttpFontFileLoader(const WCHAR *referrer, const WCHAR *headers, void **out) = 0;
+    virtual HRESULT CreateHttpFontFileLoader(const WCHAR *referrer, const WCHAR *headers, mbi::out<void *> out) = 0;
     virtual UINT AnalyzeContainerType(const void *data, UINT size) = 0;
     virtual HRESULT UnpackFontFile(UINT type, const void *data, UINT size, IDWriteFontFileStream **out) = 0;
 };

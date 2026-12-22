@@ -38,6 +38,8 @@ pub struct Headers {
     pub heap: u64,
     pub directories: u64,
     pub managed: bool,
+    /// Whether addresses above 2 GB are fine for it.
+    pub large: bool,
 }
 
 const LARGEST: u64 = 0x7FFF0000;
@@ -54,7 +56,7 @@ pub fn headers(b: u64, size: u64, whole: u64) -> Result<Headers, u64> {
     let mut h = Headers {
         at, machine, sections, section_table: at + 24 + optional, library: flags & 0x2000 != 0, stripped: flags & 1 != 0, entry: peek32(o + 16),
         base: 0, alignment: peek32(o + 32), size: peek32(o + 56), headers: peek32(o + 60), subsystem: peek16(o + 68),
-        stack: 0, stack_commit: 0, heap: 0, directories: 0, managed: false,
+        stack: 0, stack_commit: 0, heap: 0, directories: 0, managed: false, large: flags & 0x20 != 0,
     };
     let wide = peek16(o) == 0x20B;
     if flags & 2 == 0 || (!wide && peek16(o) != 0x10B) { return Err(INVALID_IMAGE_FORMAT); }
@@ -68,7 +70,12 @@ pub fn headers(b: u64, size: u64, whole: u64) -> Result<Headers, u64> {
         h.stack = peek(o + 72);
         h.stack_commit = peek(o + 80);
         h.heap = peek(o + 88);
-    } else { h.base = peek32(o + 28); }
+    } else {
+        h.base = peek32(o + 28);
+        h.stack = peek32(o + 72);
+        h.stack_commit = peek32(o + 76);
+        h.heap = peek32(o + 80);
+    }
     let file_alignment = peek32(o + 36);
     if h.alignment == 0 || h.alignment & (h.alignment - 1) != 0 || file_alignment == 0 || file_alignment & (file_alignment - 1) != 0
         || file_alignment > h.alignment || h.size == 0 || h.size > LARGEST || h.headers == 0 || h.headers > h.size || h.headers > whole
@@ -163,9 +170,26 @@ impl Image {
     pub fn directory<S: Sys>(self, s: &S, number: u64) -> (u64, u64) {
         let Ok(dos) = self.at(s, 0, 64) else { return (0, 0); };
         let nt = peek32(dos + 60);
-        let Ok(o) = self.at(s, nt, 264) else { return (0, 0); };
-        if peek16(o + 24) != 0x20B || peek32(o + 24 + 108) <= number { return (0, 0); }
-        (peek32(o + 24 + 112 + 8 * number), peek32(o + 24 + 116 + 8 * number))
+        let Ok(o) = self.at(s, nt, 248) else { return (0, 0); };
+        let first = match peek16(o + 24) { 0x20B => 136u64, 0x10B => 120, _ => return (0, 0) };
+        if peek32(o + first - 4) <= number { return (0, 0); }
+        let Ok(d) = self.at(s, nt + first + 8 * number, 8) else { return (0, 0); };
+        (peek32(d), peek32(d + 4))
+    }
+    /// How many bytes an address has in it: 4 in an image for 32-bit x86.
+    pub fn word<S: Sys>(self, s: &S) -> u64 {
+        let Ok(dos) = self.at(s, 0, 64) else { return 8; };
+        match self.at(s, peek32(dos + 60), 26) { Ok(o) => if peek16(o + 24) == 0x10B { 4 } else { 8 }, Err(_) => 8 }
+    }
+    /// The directory of thread-local storage: where the first copy is and ends, where the number goes, the callbacks, and
+    /// how many zeros follow the copy.
+    pub fn storage<S: Sys>(self, s: &S) -> Option<(u64, u64, u64, u64, u64)> {
+        let (start, size) = self.directory(s, TLS);
+        let word = self.word(s);
+        if start == 0 || size < 4 * word + 8 { return None; }
+        let Ok(d) = self.at(s, start, 4 * word + 8) else { return None; };
+        let get = |i: u64| -> u64 { if word == 4 { peek32(d + 4 * i) } else { peek(d + 8 * i) } };
+        Some((get(0), get(1), get(2), get(3), peek32(d + 4 * word)))
     }
     pub fn field<S: Sys>(self, s: &S, offset: u64) -> Result<u64, u64> { Ok(peek32(self.at(s, offset, 4)?)) }
     /// How long the text with a zero at this offset is.

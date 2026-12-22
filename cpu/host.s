@@ -182,6 +182,7 @@ _x86_host_counter:
     cbz x9, 1f
     msr fpsr, xzr
 1:
+    str xzr, [x28, #0x2D8]
     // NZCV from RFLAGS: N is SF, Z is ZF, C is CF and V is OF.
     ldr x9, [x28, #0x88]
     ubfx x10, x9, #0, #1
@@ -209,6 +210,15 @@ _x86_host_counter:
     ldp x10, x11, [x28, #0x50]
     ldp x23, x24, [x28, #0x60]
     ldp x25, x26, [x28, #0x70]
+    // 32-bit code has no r13 to r15. There the translator keeps the bits that a page must have or lack to be written
+    // and to be read, and the table of the pages below 4 GB, see `check` in `src/translate.rt`.
+    ldr x9, [x28, #0xE0]
+    cbz x9, 2f
+    ldr x26, [x28, #0xC0]
+    ldr x26, [x26]
+    mov x24, #0x9B
+    mov x25, #0x19
+2:
     ldp q0, q1, [x28, #0x100]
     ldp q2, q3, [x28, #0x120]
     ldp q4, q5, [x28, #0x140]
@@ -264,7 +274,11 @@ _x86_host_counter:
     str x15, [x28, #0x88]
     // MXCSR gets what the translated SSE arithmetic raised, whose templates allow only what x86 raises as well.
     // Arm: invalid 0, divide by zero 1, overflow 2, underflow 3, inexact 4, denormal operand 7.
+    // What x87's templates raised is nobody's, see `src/float_stack.rt`: then 2D8 isn't 0.
     mrs x14, fpsr
+    ldr x15, [x28, #0x2D8]
+    cmp x15, #0
+    csel x14, x14, xzr, eq
     and x15, x14, #1
     ubfx x16, x14, #1, #4
     orr x15, x15, x16, lsl #2

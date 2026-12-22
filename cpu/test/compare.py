@@ -5,10 +5,16 @@
 """compare.py CASES MODEL MINE: compares the interpreter's answers with the model's, where the model has one."""
 
 import collections
+import os
 import sys
 
 NAMES = (["stop", "rip"] + "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15 flags mxcsr".split()
          + [f"xmm{i}" for i in range(16)] + ["memory", "control", "status", "tags"] + [f"r{i}" for i in range(8)])
+
+
+# Translated x87, which only 32-bit code has, doesn't say in C1 that it rounded up, and leaves what an empty register
+# has as it was, see `src/float_stack.rt`.
+ROUNDED = "NARROW" in os.environ and "TRANSLATE" in os.environ
 
 
 def main():
@@ -40,6 +46,10 @@ def main():
                 undefined |= 0x10000  # RF, which no program sees
             if name == "status" and op[4:] in ("d9_f0", "d9_f1", "d9_f2", "d9_f3", "d9_f9", "d9_fb", "d9_fe", "d9_ff"):
                 undefined |= 0x200  # the processor picks the last bit, and C1 is about that
+            if name == "status" and ROUNDED and op.startswith("X87") and int(mine[i], 16) & 0x200 == 0:
+                undefined |= 0x200
+            if name in NAMES[-8:] and ROUNDED and op.startswith("X87") and not int(mine[NAMES.index("tags")], 16) >> int(name[1:]) & 1:
+                continue
             if (int(mine[i], 16) ^ values[0]) & ~undefined:
                 wrong.append(f"{name} {mine[i]}, model {answers[0][i]}" + (f" but for {undefined:x}" if undefined else ""))
         if wrong:

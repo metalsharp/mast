@@ -8,6 +8,14 @@
 #include <winstring.h>
 #include <shlobj.h>
 
+static DWORD WINAPI free_threaded(void *) {
+    APTTYPE t; APTTYPEQUALIFIER q;
+    IS(CoInitializeEx(NULL, COINIT_MULTITHREADED), S_OK);
+    IS(CoGetApartmentType(&t, &q), S_OK); IS(t, APTTYPE_MTA);
+    ULONG_PTR token = 0; IS(CoGetContextToken(&token), S_OK); CHECK(token);
+    CoUninitialize();
+    return 0;
+}
 static void apartments() {
     APTTYPE t; APTTYPEQUALIFIER q;
     IS(CoGetApartmentType(&t, &q), CO_E_NOTINITIALIZED);
@@ -15,14 +23,7 @@ static void apartments() {
     IS(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), S_FALSE);
     IS(CoInitializeEx(NULL, COINIT_MULTITHREADED), RPC_E_CHANGED_MODE);
     IS(CoGetApartmentType(&t, &q), S_OK); IS(t, APTTYPE_MAINSTA); IS(q, APTTYPEQUALIFIER_NONE);
-    HANDLE h = CreateThread(NULL, 0, [](void *) -> DWORD {
-        APTTYPE t; APTTYPEQUALIFIER q;
-        IS(CoInitializeEx(NULL, COINIT_MULTITHREADED), S_OK);
-        IS(CoGetApartmentType(&t, &q), S_OK); IS(t, APTTYPE_MTA);
-        ULONG_PTR token = 0; IS(CoGetContextToken(&token), S_OK); CHECK(token);
-        CoUninitialize();
-        return 0;
-    }, NULL, 0, NULL);
+    HANDLE h = CreateThread(NULL, 0, free_threaded, NULL, 0, NULL);
     DWORD i = 9;
     IS(CoWaitForMultipleHandles(0, 5000, 1, &h, &i), S_OK); IS(i, 0);
     CloseHandle(h);
@@ -51,19 +52,20 @@ static void streams() {
     c->Release(); IS(s->Release(), 0);
 }
 
+static DWORD WINAPI unmarshaling(void *stream) {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IUnknown *p = NULL;
+    IS(CoGetInterfaceAndReleaseStream((IStream *)stream, IID_IUnknown, (void **)&p), S_OK); CHECK(p);
+    if (p) p->Release();
+    CoUninitialize();
+    return 0;
+}
 static void marshaling() {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     static Counted o;
-    static IStream *s;
+    IStream *s;
     IS(CoMarshalInterThreadInterfaceInStream(IID_IUnknown, &o, &s), S_OK); CHECK(o.count > 1);
-    HANDLE h = CreateThread(NULL, 0, [](void *) -> DWORD {
-        CoInitializeEx(NULL, COINIT_MULTITHREADED);
-        IUnknown *p = NULL;
-        IS(CoGetInterfaceAndReleaseStream(s, IID_IUnknown, (void **)&p), S_OK); CHECK(p);
-        if (p) p->Release();
-        CoUninitialize();
-        return 0;
-    }, NULL, 0, NULL);
+    HANDLE h = CreateThread(NULL, 0, unmarshaling, s, 0, NULL);
     DWORD i; CoWaitForMultipleHandles(0, 5000, 1, &h, &i); CloseHandle(h);
     IS(o.count, 1);
     IGlobalInterfaceTable *t = NULL; DWORD cookie = 0; IUnknown *p = NULL;

@@ -1,0 +1,170 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's data protection: CryptProtectData and CryptProtectMemory with their other halves. Data is sealed with
+//! AES-256 in Galois/Counter Mode, so that a change to it is found, under a key that belongs to the container: 32 random bytes
+//! in its file `.mast.key`, which only the Mac's user can read, made when it is first needed. Every program of the container can
+//! open what another sealed, as programs of one user can on Windows; another container can't. Unlike on Windows no
+//! password protects the key itself. What comes out is Mast's own form, not Windows': Microsoft documents none.
+
+use crate::crypt32::blob_at;
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_process::{kept, MEMORY_KEY};
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, scratch};
+use crate::secure;
+use crate::state::*;
+
+const ERROR_INVALID_DATA: u64 = 13;
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
+/// NTE_BAD_KEY_STATE: the container's key can't be read or made.
+const BAD_KEY_STATE: u64 = 0x8009000B;
+/// Among the settings of `k_process`: where the container's key is kept once it was read.
+const CONTAINER_KEY: u64 = 1536;
+
+fn name<S: Sys>(s: &S, more: u64) -> u64 {
+    let mut b = Buffer::new(s);
+    b.text(b".mast.key");
+    if more != 0 { b.byte(46); b.hex(more, 16, false); }
+    b.ended()
+}
+/// The container's key, or 0.
+fn key<S: Sys>(s: &S) -> u64 {
+    let place = kept(s, CONTAINER_KEY);
+    if peek(place) != 0 { return peek(place); }
+    let k = keep(32);
+    if !read_key(s, k) {
+        // It is written whole under another name first: whoever is first gives it its own.
+        let random = scratch(s, 8);
+        s.random(random, 8);
+        let other = name(s, peek(random) | 1);
+        s.random(k, 32);
+        let root = s.p(ROOT_OVERLAY);
+        if let Ok(file) = s.open(root, other, O_BOTH | O_CREATE) {
+            if s.secure(secure::OWN_FILE, file, 0, 0, 0, 0, 0) != 0 && s.write(file, k, 32, Some(0)) == Ok(32) { let _ = s.link(root, other, root, name(s, 0)); }
+            s.close(file);
+            let _ = s.remove(root, other, false);
+        }
+        if !read_key(s, k) { fill(k, 0, 32); give_back(k); return 0; }
+    }
+    poke(place, k);
+    k
+}
+fn read_key<S: Sys>(s: &S, to: u64) -> bool {
+    let Ok(file) = s.open(s.p(ROOT_OVERLAY), name(s, 0), O_READ) else { return false; };
+    let r = s.read(file, to, 32, Some(0));
+    s.close(file);
+    r == Ok(32)
+}
+
+// What is sealed: these 16 bytes, the flags and the size of the description, the description with its zero, 12 bytes that no
+// other has, the tag's 16, and the data. All before the 12 bytes, and the program's own secret, count for the tag too.
+const MARK: &[u8] = b"\x01\0\0\0Mast.sealed\0";
+const FIXED: u64 = 24;
+const AROUND: u64 = 28;
+
+/// One call of AES-GCM: whether it went well, and for opening whether the tag is right.
+fn seal<S: Sys>(s: &S, head: u64, head_size: u64, secret: (u64, u64), nonce: u64, tag: u64, from: u64, n: u64, to: u64, open: bool) -> bool {
+    let k = key(s);
+    let mut extra = Buffer::new(s);
+    extra.u64(head_size);
+    extra.bytes(head, head_size);
+    extra.bytes(secret.0, secret.1);
+    let c = scratch(s, 96);
+    let none = scratch(s, 16);
+    for (i, v) in [(0u64, k), (1, 32), (2, nonce), (3, 12), (4, extra.at), (5, extra.size), (6, if n == 0 { none } else { from }), (7, n),
+        (8, if n == 0 { none } else { to }), (9, tag), (10, 16), (11, if open { 1 } else { 0 })].iter() { poke(c + 8 * *i, *v); }
+    s.secure(secure::GCM, c, 0, 0, 0, 0, 0) == 0
+}
+/// Fills a DATA_BLOB with a copy of bytes that LocalFree frees.
+fn give<S: Sys>(s: &S, blob: u64, at: u64, n: u64) -> Answer {
+    let place = crate::k_base::LocalAlloc(s, 0, if n == 0 { 1 } else { n })?;
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.give(place, at, n)?;
+    s.w32(blob, n)?;
+    s.wp(blob + s.word(blob), place)?;
+    Ok(1)
+}
+fn entropy<S: Sys>(s: &S, blob: u64) -> Result<(u64, u64), Fault> { if blob == 0 { Ok((0, 0)) } else { blob_at(s, blob) } }
+
+/// CryptProtectData. Partial: a prompt that is asked for isn't shown, and what is sealed for the machine is so for the container
+/// as all else.
+pub fn CryptProtectData<S: Sys>(s: &S, from: u64, description: u64, secret: u64, zero: u64, _prompt: u64, flags: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 || zero != 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let (at, n) = blob_at(s, from)?;
+    let secret = entropy(s, secret)?;
+    let text = if description == 0 { Wide { at: 0, count: 0 } } else { s.wide(description)? };
+    s.span(to, 2 * s.word(to), WRITE)?;
+    if key(s) == 0 { return fail(s, BAD_KEY_STATE); }
+    let mut b = Buffer::new(s);
+    b.text(MARK);
+    b.u32(flags);
+    b.u32(2 * text.count + 2);
+    b.wide(text);
+    b.unit(0);
+    let head = b.size;
+    b.reserve(AROUND + n);
+    s.random(b.at + head, 12);
+    if !seal(s, b.at, head, secret, b.at + head, b.at + head + 12, at, n, b.at + head + AROUND, false) { return fail(s, BAD_KEY_STATE); }
+    give(s, to, b.at, head + AROUND + n)
+}
+/// CryptUnprotectData: ERROR_INVALID_DATA for what this container didn't seal, or with another secret, or changed. Partial as the
+/// other.
+pub fn CryptUnprotectData<S: Sys>(s: &S, from: u64, description: u64, secret: u64, zero: u64, _prompt: u64, _flags: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 || zero != 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let (at, n) = blob_at(s, from)?;
+    let secret = entropy(s, secret)?;
+    s.span(to, 2 * s.word(to), WRITE)?;
+    if description != 0 { s.span(description, s.word(description), WRITE)?; }
+    if n < FIXED + 2 + AROUND { return fail(s, ERROR_INVALID_DATA); }
+    for i in 0..16usize { if peek8(at + i as u64) != MARK[i] as u64 { return fail(s, ERROR_INVALID_DATA); } }
+    let text = peek32(at + 20);
+    if text < 2 || text & 1 != 0 || text > n - FIXED - AROUND { return fail(s, ERROR_INVALID_DATA); }
+    let head = FIXED + text;
+    let size = n - head - AROUND;
+    if key(s) == 0 { return fail(s, BAD_KEY_STATE); }
+    let open = scratch(s, size + 16);
+    if !seal(s, at, head, secret, at + head, at + head + 12, at + head + AROUND, size, open, true) { return fail(s, ERROR_INVALID_DATA); }
+    let mut told = 0u64;
+    if description != 0 {
+        told = crate::k_base::LocalAlloc(s, 0, text)?;
+        if told == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+        s.give(told, at + FIXED, text)?;
+    }
+    let r = give(s, to, open, size)?;
+    fill(open, 0, size);
+    if r != 0 && description != 0 { s.wp(description, told)?; }
+    Ok(r)
+}
+
+/// Memory in place, in whole blocks of 16 bytes: with a key of this process alone, or for flags 1 and 2, other processes and
+/// the same logon, with one that comes from the container's.
+fn memory<S: Sys>(s: &S, at: u64, n: u64, flags: u64, open: bool) -> Answer {
+    if n & 15 != 0 || flags > 2 { return fail(s, ERROR_INVALID_PARAMETER); }
+    if n == 0 { return Ok(1); }
+    let place = s.span(at, n, WRITE)?;
+    let k = scratch(s, 32);
+    if flags == 0 {
+        let own = kept(s, MEMORY_KEY);
+        if peek(own) == 0 { let new = keep(32); s.random(new, 32); poke(own, new); }
+        copy(k, peek(own), 32);
+    } else {
+        let whole = key(s);
+        if whole == 0 { return fail(s, BAD_KEY_STATE); }
+        // HMAC-SHA-256 of a word for each use.
+        let word = scratch(s, 8);
+        poke(word, 0x79726F6D656D | flags << 56);
+        s.digest(3, whole, 32, word, 8, k);
+    }
+    let vector = scratch(s, 16);
+    fill(vector, 0, 16);
+    let out = scratch(s, n);
+    if !s.cipher(if open { 16 } else { 0 }, k, 32, vector, place, n, out) { return fail(s, BAD_KEY_STATE); }
+    copy(place, out, n);
+    fill(out, 0, n);
+    fill(k, 0, 32);
+    Ok(1)
+}
+pub fn CryptProtectMemory<S: Sys>(s: &S, at: u64, n: u64, flags: u64) -> Answer { memory(s, at, n, flags, false) }
+pub fn CryptUnprotectMemory<S: Sys>(s: &S, at: u64, n: u64, flags: u64) -> Answer { memory(s, at, n, flags, true) }

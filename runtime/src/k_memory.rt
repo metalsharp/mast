@@ -78,17 +78,20 @@ fn block_protection(protect: u64) -> u64 {
 /// committed page counts as one that is in memory.
 pub fn K32QueryWorkingSet<S: Sys>(s: &S, h: u64, to: u64, size: u64) -> Answer {
     if let Err(e) = own(s, h) { return refuse(s, e); }
-    let size = size & 0xFFFFFFFF;
-    if size < 8 { return fail(s, 24); }
-    let room = size / 8 - 1;
-    let p = s.span(to, 8 * (room + 1), WRITE)?;
+    let (size, word) = (size & 0xFFFFFFFF, s.word(to));
+    if size < word { return fail(s, 24); }
+    let room = size / word - 1;
+    let p = s.span(to, word * (room + 1), WRITE)?;
     let (mut n, mut at) = (0u64, 0u64);
+    // What a 32-bit program can't have an address of isn't told.
+    let end = if s.narrow() { s.p(NARROW) } else { 0xFFFFFFFFFFFFFFFF };
     loop {
         let Some((base, _, _, length, state, protect, kind)) = vm::query(s, at) else { break; };
+        if base >= end { break; }
         if state == vm::MEM_COMMIT {
             let mut k = 0u64;
             while k < length {
-                if n < room { poke(p + 8 + 8 * n, (base + k) | block_protection(protect) | if kind == vm::MEM_PRIVATE { 0 } else { 0x120 }); }
+                if n < room { s.wp(p + word + word * n, (base + k) | block_protection(protect) | if kind == vm::MEM_PRIVATE { 0 } else { 0x120 })?; }
                 n += 1;
                 k += PAGE;
             }
@@ -96,26 +99,27 @@ pub fn K32QueryWorkingSet<S: Sys>(s: &S, h: u64, to: u64, size: u64) -> Answer {
         if length == 0 { break; }
         at = base + length;
     }
-    poke(p, n);
+    s.wp(p, n)?;
     if n > room { fail(s, 24) } else { Ok(1) }
 }
 /// K32QueryWorkingSetEx: for each address the attributes of its page: valid, bits 1 to 3 how many share it, 4 to 14
 /// its protection, 15 shared.
 pub fn K32QueryWorkingSetEx<S: Sys>(s: &S, h: u64, list: u64, size: u64) -> Answer {
     if let Err(e) = own(s, h) { return refuse(s, e); }
-    let count = (size & 0xFFFFFFFF) / 16;
+    let word = s.word(list);
+    let count = (size & 0xFFFFFFFF) / (2 * word);
     if count == 0 { return fail(s, 24); }
-    let p = s.span(list, 16 * count, WRITE)?;
+    let p = s.span(list, 2 * word * count, WRITE)?;
     let mut i = 0u64;
     while i < count {
-        let value = match vm::query(s, peek(p + 16 * i)) {
+        let value = match vm::query(s, s.rp(p + 2 * word * i)?) {
             Some((_, _, _, _, state, protect, kind)) => if state != vm::MEM_COMMIT { 0 } else {
                 let shared = kind != vm::MEM_PRIVATE;
                 1 | (protect & 0x7FF) << 4 | if shared { 1 << 1 | 1 << 15 } else { 0 }
             },
             None => 0,
         };
-        poke(p + 16 * i + 8, value);
+        s.wp(p + 2 * word * i + word, value)?;
         i += 1;
     }
     Ok(1)
@@ -147,16 +151,20 @@ pub fn K32GetMappedFileNameA<S: Sys>(s: &S, h: u64, at: u64, to: u64, room: u64)
 fn page_files<S: Sys>(s: &S, function: u64, context: u64, narrow: bool) -> Answer {
     let place = process::guest_keep(s, 128);
     if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    // The structure is in the room, from which a 32-bit program gets it in its own layout.
+    let mark = crate::window::room_mark(s);
+    let record = crate::window::room(s, 32);
     let (free, _) = crate::k_power::free_memory(s);
     let used = s.memory() - least(free, s.memory());
-    let b = s.span(place, 128, WRITE)?;
+    let b = s.span(record, 32, WRITE)?;
     poke32(b, 32);
     poke(b + 8, s.memory() / PAGE);
     poke(b + 16, used / 8 / PAGE);
     poke(b + 24, used / 8 / PAGE);
     let name = ascii(s, b"\\Device\\HarddiskVolume3\\pagefile.sys");
     if narrow { crate::k_base::put_narrow(s, place + 32, 96, name)?; } else { s.give_wide(place + 32, name)?; }
-    let r = s.call(function, &[context, place, place + 32]);
+    let r = s.call(function, &[context, record, place + 32]);
+    crate::window::room_back(s, mark);
     heap::free(s, s.p(HEAP), place);
     r?;
     Ok(1)
@@ -293,11 +301,12 @@ pub fn GlobalHandle<S: Sys>(s: &S, at: u64) -> Answer {
 fn scattered<S: Sys>(s: &S, h: u64, list: u64, size: u64, overlapped: u64, reads: bool) -> Answer {
     let o = match crate::k_files::file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
     if overlapped == 0 || peek(o + file::DEVICE) != 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    let (size, start) = (size & 0xFFFFFFFF, s.r64(overlapped + 16)?);
+    let (size, start) = (size & 0xFFFFFFFF, crate::layout::place(s, overlapped)?);
     let mut done = 0u64;
     while done < size {
         let part = least(size - done, PAGE);
-        let page = s.r64(list + 8 * (done / PAGE))?;
+        // A FILE_SEGMENT_ELEMENT has 8 bytes in both layouts.
+        let page = s.r64(list + 8 * (done / PAGE))? & if s.small(list) { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF };
         let Ok(p) = s.span(page, part, if reads { WRITE } else { READ }) else { return fail(s, 998); };
         let r = if reads { file::read(s, o, p, part, Some(start + done)) } else { file::write(s, o, p, part, Some(start + done)) };
         match r {

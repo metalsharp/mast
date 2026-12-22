@@ -258,7 +258,7 @@ VarDiv i32(ptr,ptr,ptr) @143 implemented
 VarIdiv i32(ptr,ptr,ptr) @153 implemented
 VarMod i32(ptr,ptr,ptr) @155 implemented
 VarPow i32(ptr,ptr,ptr) @158 implemented
-VarR8Pow i32(ptr,ptr,ptr) @315 implemented
+VarR8Pow i32(f64,f64,ptr) @315 implemented
 VarAnd i32(ptr,ptr,ptr) @142 implemented
 VarOr i32(ptr,ptr,ptr) @157 implemented
 VarXor i32(ptr,ptr,ptr) @167 implemented
@@ -269,13 +269,13 @@ VarNeg i32(ptr,ptr) @173 implemented
 VarAbs i32(ptr,ptr) @168 implemented
 VarFix i32(ptr,ptr) @169 implemented
 VarInt i32(ptr,ptr) @172 implemented
-VarRound i32(ptr,ptr,ptr) @175 implemented
-VarR8Round i32(ptr,ptr,ptr) @317 implemented
+VarRound i32(ptr,i32,ptr) @175 implemented
+VarR8Round i32(f64,i32,ptr) @317 implemented
 VarCat i32(ptr,ptr,ptr) @318 implemented
 VarBstrCat i32(ptr,ptr,ptr) @313 implemented
 VarBstrCmp i32(ptr,ptr,ptr,u32) @314 implemented
 VarCmp i32(ptr,ptr,ptr,u32) @176 implemented
-VarR4CmpR8 i32(ptr,ptr) @316 implemented
+VarR4CmpR8 i32(f32,f64) @316 implemented
 VarDecAdd i32(ptr,ptr,ptr) @177 implemented
 VarDecSub i32(ptr,ptr,ptr) @181 implemented
 VarDecMul i32(ptr,ptr,ptr) @179 implemented
@@ -284,21 +284,21 @@ VarDecNeg i32(ptr,ptr) @189 implemented
 VarDecAbs i32(ptr,ptr) @182 implemented
 VarDecFix i32(ptr,ptr) @187 implemented
 VarDecInt i32(ptr,ptr) @188 implemented
-VarDecRound i32(ptr,ptr,ptr) @203 implemented
+VarDecRound i32(ptr,i32,ptr) @203 implemented
 VarDecCmp i32(ptr,ptr) @204 implemented
-VarDecCmpR8 i32(ptr,ptr) @298 implemented
-VarCyAdd i32(ptr,ptr,ptr) @299 implemented
-VarCySub i32(ptr,ptr,ptr) @305 implemented
-VarCyMul i32(ptr,ptr,ptr) @303 implemented
-VarCyMulI4 i32(ptr,ptr,ptr) @304 implemented
-VarCyMulI8 i32(ptr,ptr,ptr) @329 implemented
-VarCyNeg i32(ptr,ptr) @309 implemented
-VarCyAbs i32(ptr,ptr) @306 implemented
-VarCyFix i32(ptr,ptr) @307 implemented
-VarCyInt i32(ptr,ptr) @308 implemented
-VarCyRound i32(ptr,ptr,ptr) @310 implemented
-VarCyCmp i32(ptr,ptr) @311 implemented
-VarCyCmpR8 i32(ptr,ptr) @312 implemented
+VarDecCmpR8 i32(ptr,f64) @298 implemented
+VarCyAdd i32(i64,i64,ptr) @299 implemented
+VarCySub i32(i64,i64,ptr) @305 implemented
+VarCyMul i32(i64,i64,ptr) @303 implemented
+VarCyMulI4 i32(i64,i32,ptr) @304 implemented
+VarCyMulI8 i32(i64,i64,ptr) @329 implemented
+VarCyNeg i32(i64,ptr) @309 implemented
+VarCyAbs i32(i64,ptr) @306 implemented
+VarCyFix i32(i64,ptr) @307 implemented
+VarCyInt i32(i64,ptr) @308 implemented
+VarCyRound i32(i64,i32,ptr) @310 implemented
+VarCyCmp i32(i64,i64) @311 implemented
+VarCyCmpR8 i32(i64,f64) @312 implemented
 
 module vardate oleauto
 SystemTimeToVariantTime i32(ptr,ptr) @184 implemented
@@ -366,7 +366,7 @@ DispGetParam i32(ptr,u32,u16,ptr,ptr) @28 implemented
 DispGetIDsOfNames i32(ptr,ptr,u32,ptr) @29 implemented
 DispInvoke i32(ptr,ptr,i32,u16,ptr,ptr,ptr,ptr) @30 implemented
 DispCallFunc i32(ptr,u64,u32,u16,u32,ptr,ptr,ptr) @146 partial
-CreateDispTypeInfo i32(ptr,u32,ptr) @31 implemented
+CreateDispTypeInfo i32(ptr,u32,ptr) @31 partial
 CreateStdDispatch i32(ptr,ptr,ptr,ptr) @32 implemented
 RegisterActiveObject i32(ptr,ptr,u32,ptr) @33 partial
 RevokeActiveObject i32(u32,ptr) @34 implemented
@@ -390,6 +390,7 @@ LoadTypeLibEx i32(wstr,u32,ptr) @183 partial
 LoadTypeLib i32(wstr,ptr) @161 partial
 QueryPathOfRegTypeLib i32(ptr,u16,u16,u32,ptr) @164 implemented
 LoadRegTypeLib i32(ptr,u16,u16,u32,ptr) @162 partial
+OaEnablePerUserTLibRegistration void() implemented
 RegisterTypeLib i32(ptr,wstr,ptr) @163 partial
 RegisterTypeLibForUser i32(ptr,wstr,ptr) @442 partial
 UnRegisterTypeLib i32(ptr,u16,u16,u32,u32) @186 implemented

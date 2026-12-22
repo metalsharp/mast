@@ -24,6 +24,8 @@ SymFunctionTableAccess64 ptr(handle,u64) implemented
 SymLoadModuleExW u64(handle,handle,wstr,wstr,u64,u32,ptr,u32) implemented
 SymLoadModuleEx u64(handle,handle,str,str,u64,u32,ptr,u32) implemented
 SymLoadModule64 u64(handle,handle,str,str,u64,u32) implemented
+SymLoadModule u32(handle,handle,str,str,u32,u32) implemented
+SymGetSymFromAddr bool(handle,u32,ptr,ptr) implemented
 SymUnloadModule64 bool(handle,u64) implemented
 SymGetModuleInfoW64 bool(handle,u64,ptr) implemented
 SymGetModuleInfo64 bool(handle,u64,ptr) implemented

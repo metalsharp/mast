@@ -183,14 +183,14 @@ NtRemoveIoCompletionEx      status(handle,ptr,u32,ptr,ptr,bool) implemented -
 module thread_api ntifs
 NtGetContextThread          status(handle,ptr) implemented -
 NtSetContextThread          status(handle,ptr) implemented -
-NtSignalAndWaitForSingleObject status(handle,handle,bool,ptr) implemented -
+NtSignalAndWaitForSingleObject status(handle,handle,bool,ptr) service:0x1CE implemented -
 NtQueueApcThread            status(handle,ptr,ptr,ptr,ptr) implemented -
 NtAlertThreadByThreadId     status(u64) implemented -
 NtWaitForAlertByThreadId    status(ptr,ptr) implemented -
-NtCreateThreadEx            status(ptr,u32,ptr,handle,ptr,ptr,u32,u64,u64,u64,ptr) partial -
+NtCreateThreadEx            status(ptr,u32,ptr,handle,ptr,ptr,u32,u64,u64,u64,ptr) service:0xC9 partial -
 NtSuspendThread             status(handle,ptr) implemented -
 NtResumeThread              status(handle,ptr) implemented -
-NtOpenThread                status(ptr,u32,ptr,ptr) partial -
+NtOpenThread                status(ptr,u32,ptr,ptr) service:0x136 partial -
 RtlCreateUserThread         status(handle,ptr,bool,u32,u64,u64,ptr,ptr,ptr,ptr) implemented -
 RtlExitUserThread           void(u32) implemented -
 
@@ -205,10 +205,11 @@ RtlIsCriticalSectionLockedByThread u8(ptr) implemented -
 RtlIsCriticalSectionLocked u8(ptr) implemented -
 LdrLockLoaderLock status(u32,ptr,ptr) implemented -
 LdrUnlockLoaderLock status(u32,u64) implemented -
+RtlGetUnloadEventTraceEx void(ptr,ptr,ptr) implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/rtlgetunloadeventtraceex
 NtCreateTransaction status(ptr,u32,ptr,ptr,handle,u32,u32,u32,ptr,ptr) partial https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatetransaction
 NtCommitTransaction status(handle,bool) partial https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcommittransaction
 NtRollbackTransaction status(handle,bool) partial https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntrollbacktransaction
-NtQueryObject status(handle,u32,ptr,u32,ptr) implemented winternl
+NtQueryObject status(handle,u32,ptr,u32,ptr) service:0x10 implemented winternl
 NtOpenKeyEx status(ptr,u32,ptr,u32) implemented wdm
 RtlFormatCurrentUserKeyPath status(ptr) implemented -
 RtlRunOnceExecuteOnce status(ptr,ptr,ptr,ptr) implemented ntddk
@@ -216,9 +217,10 @@ RtlGetProcessHeaps u32(u32,ptr) implemented -
 RtlUTF8ToUnicodeN status(ptr,u32,ptr,str,u32) implemented ntifs
 RtlUnicodeToUTF8N status(ptr,u32,ptr,ptr,u32) implemented ntifs
 RtlQueryEnvironmentVariable status(ptr,ptr,u64,ptr,u64,ptr) implemented -
-NtCreateSection status(ptr,u32,ptr,ptr,u32,u32,handle) partial ntifs
-NtMapViewOfSection status(handle,handle,ptr,u64,u64,ptr,ptr,u32,u32,u32) partial wdm
-NtUnmapViewOfSection status(handle,ptr) implemented wdm
+NtCreateSection status(ptr,u32,ptr,ptr,u32,u32,handle) service:0x4A partial ntifs
+NtMapViewOfSection status(handle,handle,ptr,u64,u64,ptr,ptr,u32,u32,u32) service:0x28 partial wdm
+NtUnmapViewOfSection status(handle,ptr) service:0x2A implemented wdm
+NtQuerySection status(handle,u32,ptr,u32,ptr) service:0x51 partial -
 NtSetTimerResolution status(u32,u8,ptr) implemented -
 NtQueryTimerResolution status(ptr,ptr,ptr) implemented -
 # Of these no document says more than the name: they fail as what isn't there does.
@@ -226,3 +228,25 @@ LdrFindEntryForAddress status(ptr,ptr) stub 0xC0000135 - -
 RtlQueryWnfStateData status(ptr,ptr,ptr,ptr,ptr) stub 0xC0000002 - -
 RtlSubscribeWnfStateChangeNotification status(ptr,ptr,u32,ptr,ptr,ptr,u32,u32) stub 0xC0000002 - -
 RtlUnsubscribeWnfNotificationWaitForCompletion status(ptr) stub 0xC0000002 - -
+
+module token ntifs
+NtOpenProcessToken status(handle,u32,ptr) service:0x131 partial
+NtOpenProcessTokenEx status(handle,u32,u32,ptr) service:0x30 partial
+NtOpenThreadToken status(handle,u32,bool,ptr) service:0x24 implemented
+NtOpenThreadTokenEx status(handle,u32,bool,u32,ptr) service:0x2F implemented
+NtQueryInformationToken status(handle,u32,ptr,u32,ptr) service:0x21 partial
+NtSetInformationToken status(handle,u32,ptr,u32) service:0x1A2 partial
+NtAdjustPrivilegesToken status(handle,bool,ptr,u32,ptr,ptr) service:0x41 implemented
+RtlAcquirePrivilege status(ptr,u32,u32,ptr) implemented -
+RtlReleasePrivilege void(ptr) implemented -
+NtImpersonateAnonymousToken status(handle) service:0x10B partial -
+
+module nt ntifs
+NtQueryFullAttributesFile status(ptr,ptr) service:0x151 implemented wdm
+
+module nt_more ntifs
+NtOpenSection status(ptr,u32,ptr) service:0x37 implemented wdm
+
+module loader_lock ntdef
+LdrRegisterDllNotification status(u32,ptr,ptr,ptr) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrregisterdllnotification
+LdrUnregisterDllNotification status(handle) implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrunregisterdllnotification

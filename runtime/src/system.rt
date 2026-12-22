@@ -49,12 +49,14 @@ fn caches<S: Sys>(s: &S) -> [(u64, u64, u64); 3] {
 }
 
 /// GetLogicalProcessorInformation: a core for each processor, a cache of each kind for each core and a second
-/// level for all, one NUMA node and one package. Each entry is 32 bytes.
+/// level for all, one NUMA node and one package. Each entry is 32 bytes, and 24 in a 32-bit program, whose masks have 4.
 pub fn GetLogicalProcessorInformation<S: Sys>(s: &S, to: u64, size_at: u64) -> Answer {
-    let n = s.processors();
+    let n = masked(s);
     let all = if n >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << n) - 1 };
     let count = n + 2 * n + 1 + 1 + 1;
-    let need = 32 * count;
+    // Where the kind is behind the mask, and what it tells.
+    let (kind, told, each) = if s.narrow() { (4u64, 8u64, 24u64) } else { (8, 16, 32) };
+    let need = each * count;
     let room = s.r32(size_at)?;
     s.w32(size_at, need)?;
     if room < need || to == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
@@ -66,31 +68,33 @@ pub fn GetLogicalProcessorInformation<S: Sys>(s: &S, to: u64, size_at: u64) -> A
     while i < n {
         // RelationProcessorCore, without SMT.
         poke(at, 1 << i);
-        poke32(at + 8, 0);
-        at += 32;
+        poke32(at + kind, 0);
+        at += each;
         let mut k = 0usize;
         while k < 2 {
             poke(at, 1 << i);
-            poke32(at + 8, 2);
-            cache_descriptor(at + 16, 1, c[k].0, c[k].1, c[k].2);
-            at += 32;
+            poke32(at + kind, 2);
+            cache_descriptor(at + told, 1, c[k].0, c[k].1, c[k].2);
+            at += each;
             k += 1;
         }
         i += 1;
     }
     poke(at, all);
-    poke32(at + 8, 2);
-    cache_descriptor(at + 16, 2, c[2].0, c[2].1, c[2].2);
-    at += 32;
+    poke32(at + kind, 2);
+    cache_descriptor(at + told, 2, c[2].0, c[2].1, c[2].2);
+    at += each;
     // RelationNumaNode 0, and RelationProcessorPackage.
     poke(at, all);
-    poke32(at + 8, 1);
-    at += 32;
+    poke32(at + kind, 1);
+    at += each;
     poke(at, all);
-    poke32(at + 8, 3);
+    poke32(at + kind, 3);
     set_last_error(s, 0);
     Ok(1)
 }
+/// How many processors the program's masks have room for.
+fn masked<S: Sys>(s: &S) -> u64 { least(s.processors(), if s.narrow() { 32 } else { 64 }) }
 /// CACHE_DESCRIPTOR: level, associativity, line, size and type; 8-way, as Windows reports for these.
 fn cache_descriptor(at: u64, level: u64, size: u64, line: u64, kind: u64) {
     poke8(at, level);
@@ -104,14 +108,16 @@ fn cache_descriptor(at: u64, level: u64, size: u64, line: u64, kind: u64) {
 /// efficiency class of each core: 1 for the fast processors, 0 for the others.
 pub fn GetLogicalProcessorInformationEx<S: Sys>(s: &S, relation: u64, to: u64, size_at: u64) -> Answer {
     let relation = relation & 0xFFFFFFFF;
-    let n = s.processors();
+    let n = masked(s);
+    // The mask at an entry's end has 4 bytes in a 32-bit program, and so has what is behind it.
+    let less = if s.narrow() { 4u64 } else { 0 };
     let (fast, _) = kinds(s);
     let all = if n >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << n) - 1 };
     let mut b = Buffer::new(s);
     if wanted(relation, 0) {
         let mut i = 0u64;
         while i < n {
-            let e = entry(&mut b, 0, 48);
+            let e = entry(&mut b, 0, 48 - less);
             poke8(e + 8, 0);
             poke8(e + 9, if i < fast { 1 } else { 0 });
             poke16(e + 30, 1);
@@ -120,7 +126,7 @@ pub fn GetLogicalProcessorInformationEx<S: Sys>(s: &S, relation: u64, to: u64, s
         }
     }
     if wanted(relation, 1) {
-        let e = entry(&mut b, 1, 48);
+        let e = entry(&mut b, 1, 48 - less);
         poke16(e + 30, 1);
         poke(e + 32, all);
     }
@@ -130,23 +136,23 @@ pub fn GetLogicalProcessorInformationEx<S: Sys>(s: &S, relation: u64, to: u64, s
         while i < n {
             let mut k = 0usize;
             while k < 2 {
-                let e = entry(&mut b, 2, 56);
+                let e = entry(&mut b, 2, 56 - less);
                 cache_relation(e, 1, c[k].0, c[k].1, c[k].2, 1 << i);
                 k += 1;
             }
             i += 1;
         }
-        let e = entry(&mut b, 2, 56);
+        let e = entry(&mut b, 2, 56 - less);
         cache_relation(e, 2, c[2].0, c[2].1, c[2].2, all);
     }
     if wanted(relation, 3) {
-        let e = entry(&mut b, 3, 48);
+        let e = entry(&mut b, 3, 48 - less);
         poke16(e + 30, 1);
         poke(e + 32, all);
     }
     if wanted(relation, 4) {
         // RelationGroup: one group with every processor.
-        let e = entry(&mut b, 4, 80);
+        let e = entry(&mut b, 4, 80 - less);
         poke16(e + 8, 1);
         poke16(e + 10, 1);
         poke8(e + 32, n);
@@ -211,10 +217,30 @@ pub fn GetProcessIoCounters<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     Ok(1)
 }
 
+/// The same for a 32-bit program, whose sizes have 4 bytes: 40 bytes, and 44 of the EX form.
+fn small_counters<S: Sys>(s: &S, to: u64, size: u64) -> Answer {
+    if size < 40 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let n = if size >= 44 { 44 } else { 40 };
+    let p = s.span(to, n, WRITE)?;
+    fill(p, 0, n);
+    poke32(p, n);
+    if let Some(u) = used(s) {
+        let top = |v: u64| -> u64 { least(v, 0xFFFFFFFF) };
+        let (resident, footprint) = (peek(u + 64), peek(u + 72));
+        poke32(p + 4, peek(u + 168));
+        poke32(p + 8, top(most(peek(u + 160), resident)));
+        poke32(p + 12, top(resident));
+        poke32(p + 32, top(footprint));
+        poke32(p + 36, top(most(footprint, resident)));
+        if n == 44 { poke32(p + 40, top(footprint)); }
+    }
+    Ok(1)
+}
 /// K32GetProcessMemoryInfo: PROCESS_MEMORY_COUNTERS or its EX form, from what is resident and the footprint.
 pub fn K32GetProcessMemoryInfo<S: Sys>(s: &S, h: u64, to: u64, size: u64) -> Answer {
     if let Err(e) = this_process(s, h) { return refuse(s, e); }
     let size = size & 0xFFFFFFFF;
+    if s.small(to) { return small_counters(s, to, size); }
     if size < 72 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
     let n = if size >= 80 { 80 } else { 72 };
     let p = s.span(to, n, WRITE)?;
@@ -253,10 +279,11 @@ pub fn QueryThreadCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
 pub fn K32EnumProcessModules<S: Sys>(s: &S, h: u64, to: u64, room: u64, got: u64) -> Answer {
     if let Err(e) = this_process(s, h) { return refuse(s, e); }
     let count = s.p(MODULE_COUNT);
-    s.w32(got, 8 * count)?;
+    let word = s.word(to);
+    s.w32(got, word * count)?;
     let mut i = 0u64;
-    while i < count && 8 * (i + 1) <= (room & 0xFFFFFFFF) {
-        s.w64(to + 8 * i, peek(module::nth(s, i) + module::BASE))?;
+    while i < count && word * (i + 1) <= (room & 0xFFFFFFFF) {
+        s.wp(to + word * i, peek(module::nth(s, i) + module::BASE))?;
         i += 1;
     }
     Ok(1)

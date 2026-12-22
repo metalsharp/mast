@@ -39,6 +39,15 @@ static void arithmetic() {
     n.vt = VT_NULL; IS(VarAdd(&a, &n, &r), S_OK); IS(r.vt, VT_NULL); IS(VarCmp(&a, &n, 0x409, 0), VARCMP_NULL);
     IS(VarCmp(&a, &b, 0x409, 0), VARCMP_GT);
     Var x(L"Hello"), y(L"hello"); IS(VarCmp(&x, &y, 0x409, NORM_IGNORECASE), VARCMP_EQ);
+    // Functions that take real numbers and currencies by value.
+    double d = 0; CY c, e; DECIMAL m;
+    IS(VarR8Pow(2.0, 10.0, &d), S_OK); CHECK(d == 1024); IS(VarR8Round(2.345678, 2, &d), S_OK); CHECK(fabs(d - 2.35) < 1e-12);
+    IS(VarR4CmpR8(1.5f, 2.5), VARCMP_LT); IS(VarR4CmpR8(2.5f, 2.5), VARCMP_EQ);
+    IS(VarDecFromR8(12.5, &m), S_OK); IS(VarDecCmpR8(&m, 12.25), VARCMP_GT); IS(VarR8FromDec(&m, &d), S_OK); CHECK(d == 12.5);
+    IS(VarCyFromR8(3.25, &c), S_OK); CHECK(c.int64 == 32500); IS(VarCyCmpR8(c, 3.5), VARCMP_LT); IS(VarCyAdd(c, c, &e), S_OK); CHECK(e.int64 == 65000);
+    IS(VarCyMul(c, c, &e), S_OK); CHECK(e.int64 == 105625); IS(VarCyMulI4(c, -3, &e), S_OK); CHECK(e.int64 == -97500); IS(VarCyNeg(c, &e), S_OK); IS(VarCyCmp(c, e), VARCMP_GT);
+    IS(VarCyFromI4(-7, &c), S_OK); IS(VarR8FromCy(c, &d), S_OK); CHECK(d == -7); IS(VarI4FromR4(41.6f, &r.lVal), S_OK); IS(r.lVal, 42);
+    float f = 0; IS(VarR4FromR8(0.5, &f), S_OK); CHECK(f == 0.5f); IS(VarR8FromI8(-5000000000LL, &d), S_OK); CHECK(d == -5e9);
 }
 static void dates() {
     SYSTEMTIME t = { 2024, 2, 4, 29, 18, 30, 0, 0 }, u; double d = 0; UDATE q; BSTR b = NULL; WORD date, time;

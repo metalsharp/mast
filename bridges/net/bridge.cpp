@@ -18,6 +18,7 @@ extern "C" __attribute__((visibility("default"))) const mbi_bridge *mbi_bridge_e
         { "wininet.dll", wininet.data(), wininet.size(), "11.0.19041.1" },
         { "winhttp.dll", winhttp.data(), winhttp.size(), "10.0.19041.1" },
     };
-    static const mbi_bridge bridge = { MBI_ABI_VERSION, sizeof(mbi_bridge), "net", "1.0", "AGPL-3.0-only", modules, 2, nullptr, 0, attach, detach };
+    static const std::vector<mbi_structure> structures = [] { auto all = net::wininet_structures(); auto more = net::winhttp_structures(); all.insert(all.end(), more.begin(), more.end()); return all; }();
+    static const mbi_bridge bridge = { MBI_ABI_VERSION, sizeof(mbi_bridge), "net", "1.0", "AGPL-3.0-only", modules, 2, nullptr, 0, attach, detach, structures.data(), structures.size() };
     return &bridge;
 }

@@ -37,8 +37,8 @@ std::u16string endpoint_id(const Device &d) {
              (static_cast<uint32_t>(h[0] >> 48) & 0x0FFF) | 0x4000, (static_cast<uint32_t>(h[1]) & 0x3FFF) | 0x8000, static_cast<unsigned long long>(h[1] >> 16));
     return widen(t);
 }
-static HRESULT give_text(WCHAR **out, const std::u16string &t) { if (!out) return E_POINTER; *out = task_text(t); return *out ? S_OK : E_OUTOFMEMORY; }
-static HRESULT give_format(WAVEFORMATEX **out, const audio::Format &f) {
+static HRESULT give_text(mbi::out<WCHAR *> out, const std::u16string &t) { if (!out) return E_POINTER; *out = task_text(t); return *out ? S_OK : E_OUTOFMEMORY; }
+static HRESULT give_format(mbi::out<WAVEFORMATEX *> out, const audio::Format &f) {
     auto w = audio::write(f);
     auto *at = static_cast<WAVEFORMATEX *>(task_memory(sizeof w));
     if (!at) return E_OUTOFMEMORY;
@@ -99,14 +99,14 @@ class SessionControl final : public Object<IAudioSessionControl2, ISimpleAudioVo
 public:
     explicit SessionControl(std::shared_ptr<Session> s) : s(std::move(s)) {}
     HRESULT GetState(int32_t *out) override { if (!out) return E_POINTER; std::lock_guard g(state); *out = s->running > 0 ? 1 : 0; return S_OK; }
-    HRESULT GetDisplayName(WCHAR **out) override { std::lock_guard g(state); return give_text(out, s->name); }
+    HRESULT GetDisplayName(mbi::out<WCHAR *> out) override { std::lock_guard g(state); return give_text(out, s->name); }
     HRESULT SetDisplayName(const WCHAR *name, const GUID *context) override {
         if (!name) return E_POINTER;
         { std::lock_guard g(state); s->name = name; }
         tell(s->events, [&](IAudioSessionEvents *e) { e->OnDisplayNameChanged(name, context); });
         return S_OK;
     }
-    HRESULT GetIconPath(WCHAR **out) override { std::lock_guard g(state); return give_text(out, s->icon); }
+    HRESULT GetIconPath(mbi::out<WCHAR *> out) override { std::lock_guard g(state); return give_text(out, s->icon); }
     HRESULT SetIconPath(const WCHAR *path, const GUID *context) override {
         if (!path) return E_POINTER;
         { std::lock_guard g(state); s->icon = path; }
@@ -128,8 +128,8 @@ public:
         for (auto i = s->events.begin(); i != s->events.end(); ++i) if (i->get() == e) { gone = *i; s->events.erase(i); return S_OK; }
         return E_NOTFOUND;
     }
-    HRESULT GetSessionIdentifier(WCHAR **out) override { char n[300] = ""; host->program_name(n, sizeof n); return give_text(out, widen(std::string("mast|") + n)); }
-    HRESULT GetSessionInstanceIdentifier(WCHAR **out) override { char n[300] = ""; host->program_name(n, sizeof n); return give_text(out, widen(std::string("mast|") + n + "|1")); }
+    HRESULT GetSessionIdentifier(mbi::out<WCHAR *> out) override { char n[300] = ""; host->program_name(n, sizeof n); return give_text(out, widen(std::string("mast|") + n)); }
+    HRESULT GetSessionInstanceIdentifier(mbi::out<WCHAR *> out) override { char n[300] = ""; host->program_name(n, sizeof n); return give_text(out, widen(std::string("mast|") + n + "|1")); }
     HRESULT GetProcessId(DWORD *out) override {
         if (!out) return E_POINTER;
         static mbi_addr f = program_function("kernel32.dll", "GetCurrentProcessId");
@@ -158,7 +158,7 @@ public:
         std::vector<float> now;
         { std::lock_guard g(state); if (c >= s->channels.size() || !(level >= 0 && level <= 1)) return E_INVALIDARG; s->channels[c] = level; now = s->channels; }
         set_volumes();
-        tell(s->events, [&](IAudioSessionEvents *e) { e->OnChannelVolumeChanged(static_cast<DWORD>(now.size()), now.data(), c, context); });
+        tell(s->events, [&](IAudioSessionEvents *e) { e->OnChannelVolumeChanged(static_cast<DWORD>(now.size()), { now.data() }, c, context); });
         return S_OK;
     }
     HRESULT GetChannelVolume(UINT c, float *out) override { if (!out) return E_POINTER; std::lock_guard g(state); if (c >= s->channels.size()) return E_INVALIDARG; *out = s->channels[c]; return S_OK; }
@@ -167,7 +167,7 @@ public:
         std::vector<float> now;
         { std::lock_guard g(state); if (n != s->channels.size()) return E_INVALIDARG; for (UINT i = 0; i < n; i++) if (!(levels[i] >= 0 && levels[i] <= 1)) return E_INVALIDARG; s->channels.assign(levels, levels + n); now = s->channels; }
         set_volumes();
-        tell(s->events, [&](IAudioSessionEvents *e) { e->OnChannelVolumeChanged(n, now.data(), n, context); });
+        tell(s->events, [&](IAudioSessionEvents *e) { e->OnChannelVolumeChanged(n, { now.data() }, n, context); });
         return S_OK;
     }
     HRESULT GetAllVolumes(UINT n, float *out) override { if (!out) return E_POINTER; std::lock_guard g(state); if (n != s->channels.size()) return E_INVALIDARG; std::copy(s->channels.begin(), s->channels.end(), out); return S_OK; }
@@ -186,7 +186,7 @@ public:
     uint32_t frames = 0;                // the buffer that the program knows of
     Waitable event;
     std::mutex lock;                    // of the buffer that the program has
-    std::vector<uint8_t> staging;
+    Reachable staging;
     uint32_t lent = 0;                  // frames that the program has to write or read
     uint64_t taken = 0;                 // frames recorded and read
     bool fresh = true, started = false;
@@ -226,7 +226,7 @@ public:
         session = session_of(id);
         if (session->channels.size() < f.channels) session->channels.resize(f.channels, 1);
         levels.assign(f.channels, 1);
-        staging.resize(static_cast<size_t>(ring) * f.frame());
+        if (!staging.resize(static_cast<size_t>(ring) * f.frame())) { stream.reset(); return E_OUTOFMEMORY; }
         set_levels();
         // The stream calls only while it is there, and it goes before what this uses does.
         if (with & EVENTCALLBACK) stream->on_turn([this] { event.set(); });
@@ -274,7 +274,7 @@ public:
         *out = mode == EXCLUSIVE && flags & EVENTCALLBACK && !device.input ? std::min(stream->waiting(), frames) : stream->waiting();
         return S_OK;
     }
-    HRESULT IsFormatSupported(int32_t how, const WAVEFORMATEX *w, WAVEFORMATEX **closest) override {
+    HRESULT IsFormatSupported(int32_t how, const WAVEFORMATEX *w, mbi::out<WAVEFORMATEX *> closest) override {
         if (!w || (how == SHARED && !closest)) return E_POINTER;
         if (closest) *closest = nullptr;
         if (how != SHARED && how != EXCLUSIVE) return E_INVALIDARG;
@@ -284,7 +284,7 @@ public:
         HRESULT r = give_format(closest, device.mix());
         return r == S_OK ? S_FALSE : r;
     }
-    HRESULT GetMixFormat(WAVEFORMATEX **out) override { return out ? give_format(out, device.mix()) : E_POINTER; }
+    HRESULT GetMixFormat(mbi::out<WAVEFORMATEX *> out) override { return out ? give_format(out, device.mix()) : E_POINTER; }
     HRESULT GetDevicePeriod(REFERENCE_TIME *usual, REFERENCE_TIME *least) override {
         if (!usual && !least) return E_POINTER;
         if (usual) *usual = 100000;
@@ -344,7 +344,7 @@ public:
         *fundamental = a;
         return S_OK;
     }
-    HRESULT GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **w, UINT *period) override {
+    HRESULT GetCurrentSharedModeEnginePeriod(mbi::out<WAVEFORMATEX *> w, UINT *period) override {
         if (!w || !period) return E_POINTER;
         *period = stream ? stream->turn() : turn();
         return give_format(w, device.mix());
@@ -365,7 +365,7 @@ class Render final : public Object<IAudioRenderClient> {
     Ref<Client> c;
 public:
     explicit Render(Client *k) : c(Ref<Client>::share(k)) {}
-    HRESULT GetBuffer(UINT count, BYTE **out) override {
+    HRESULT GetBuffer(UINT count, mbi::out<BYTE *> out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
         std::lock_guard g(c->lock);
@@ -397,7 +397,7 @@ class Capture final : public Object<IAudioCaptureClient> {
     bool out = false;
 public:
     explicit Capture(Client *k) : c(Ref<Client>::share(k)) {}
-    HRESULT GetBuffer(BYTE **data, UINT *count, DWORD *flags, uint64_t *position, uint64_t *time) override {
+    HRESULT GetBuffer(mbi::out<BYTE *> data, UINT *count, DWORD *flags, uint64_t *position, uint64_t *time) override {
         if (!data || !count || !flags) return E_POINTER;
         *data = nullptr;
         *count = 0;
@@ -526,11 +526,11 @@ class EndpointVolume final : public Object<IAudioEndpointVolume> {
     std::shared_ptr<Volume> v;
     HRESULT changed(const GUID *context) {
         set_volumes();
-        std::vector<uint8_t> b;
+        Reachable b;
         {
             std::lock_guard g(state);
             size_t n = v->channels.size();
-            b.resize(sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + n * 4);
+            if (!b.resize(sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + n * 4)) return E_OUTOFMEMORY;
             auto *d = reinterpret_cast<AUDIO_VOLUME_NOTIFICATION_DATA *>(b.data());
             d->guidEventContext = context ? *context : GUID_NULL;
             d->bMuted = v->mute;
@@ -595,7 +595,7 @@ public:
     explicit Properties(const Device &d) : d(d) {}
     HRESULT GetCount(DWORD *out) override { if (!out) return E_POINTER; *out = std::size(keys); return S_OK; }
     HRESULT GetAt(DWORD i, PROPERTYKEY *out) override { if (!out) return E_POINTER; if (i >= std::size(keys)) return E_INVALIDARG; *out = keys[i]; return S_OK; }
-    HRESULT GetValue(const PROPERTYKEY *k, PROPVARIANT *out) override {
+    HRESULT GetValue(const PROPERTYKEY *k, mbi::out<PROPVARIANT> out) override {
         if (!k || !out) return E_POINTER;
         *out = {};
         auto words = [&](const std::u16string &t) { out->p = task_text(t); if (!out->p) return E_OUTOFMEMORY; out->vt = VT_LPWSTR; return S_OK; };
@@ -631,7 +631,7 @@ class AudioDevice final : public Object<IMMDevice, IMMEndpoint> {
     Device d;
 public:
     explicit AudioDevice(const Device &d) : d(d) {}
-    HRESULT Activate(const GUID &iid, DWORD, PROPVARIANT *, mbi::any out) override {
+    HRESULT Activate(const GUID &iid, DWORD, mbi::in<PROPVARIANT>, mbi::any out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
         Device now;
@@ -643,7 +643,7 @@ public:
         return E_NOINTERFACE;
     }
     HRESULT OpenPropertyStore(DWORD access, IPropertyStore **out) override { if (!out) return E_POINTER; *out = nullptr; if (access > 2) return E_INVALIDARG; if (access) return E_ACCESSDENIED; *out = new Properties(d); return S_OK; }
-    HRESULT GetId(WCHAR **out) override { return give_text(out, endpoint_id(d)); }
+    HRESULT GetId(mbi::out<WCHAR *> out) override { return give_text(out, endpoint_id(d)); }
     HRESULT GetState(DWORD *out) override { if (!out) return E_POINTER; Device now; *out = audio::find_device(d.id, d.input, now) ? DEVICE_ACTIVE : DEVICE_NOTPRESENT; return S_OK; }
     HRESULT GetDataFlow(int32_t *out) override { if (!out) return E_POINTER; *out = d.input ? 1 : 0; return S_OK; }
 };
@@ -663,7 +663,7 @@ bool device_of(const WCHAR *id, Device &out) {
 static std::vector<Ref<IMMNotificationClient>> device_watchers;
 static void device_changed(audio::Change what, const Device &d) {
     auto id = endpoint_id(d);
-    const WCHAR *name = d.id.empty() ? nullptr : id.c_str();
+    const mbi::wide name = { d.id.empty() ? nullptr : id.c_str() };
     tell(device_watchers, [&](IMMNotificationClient *c) {
         switch (what) {
             case audio::Change::added: c->OnDeviceAdded(name); c->OnDeviceStateChanged(name, DEVICE_ACTIVE); break;
@@ -734,7 +734,7 @@ public:
     Ref<IUnknown> made;
     HRESULT GetActivateResult(HRESULT *r, IUnknown **out) override { if (!r || !out) return E_POINTER; *r = result; *out = Ref<IUnknown>(made).give(); return S_OK; }
 };
-static HRESULT ActivateAudioInterfaceAsync(const WCHAR *path, const GUID &iid, PROPVARIANT *parameters, IActivateAudioInterfaceCompletionHandler *handler, IActivateAudioInterfaceAsyncOperation **out) {
+static HRESULT ActivateAudioInterfaceAsync(const WCHAR *path, const GUID &iid, mbi::in<PROPVARIANT> parameters, IActivateAudioInterfaceCompletionHandler *handler, IActivateAudioInterfaceAsyncOperation **out) {
     if (!path || !handler || !out) return E_POINTER;
     Device d;
     std::string name = narrow(path);
@@ -766,3 +766,4 @@ std::vector<mbi_interface> wasapi_interfaces() {
         IAudioSessionManager, IAudioSessionManager2, IAudioSessionEnumerator, IAudioSessionNotification, IAudioVolumeDuckNotification, IAudioEndpointVolumeCallback, IAudioEndpointVolume, IAudioMeterInformation,
         IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler>();
 }
+std::vector<mbi_structure> wasapi_structures() { return { mbi::structure<BLOB>, mbi::structure<PROPVARIANT> }; }
