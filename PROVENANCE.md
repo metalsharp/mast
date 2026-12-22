@@ -5338,6 +5338,7 @@ Besides the pages:
 | `MastNetPoint_GetConnectionInterface` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNetPoint_GetConnectionPointContainer` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNetPoint_Unadvise` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNotifyNews` | iphlpapi.dll | implemented | `runtime/src/netwatch.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifynews) | – | Waits | Waits |
 | `MastNotifyStart` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifystart) | – | Waits | Waits |
 | `MastObject_AddRef` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
 | `MastObject_QueryInterface` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
@@ -6333,20 +6334,20 @@ Besides the pages:
 | `NormalizeString` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_normal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-normalizestring) | – | Waits | Waits |
 | `not_canceling` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `nothing` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
-| `NotifyAddrChange` | iphlpapi.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-notifyaddrchange) | – | Waits | Waits |
+| `NotifyAddrChange` | iphlpapi.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-notifyaddrchange) | – | Waits | Waits |
 | `NotifyBootConfigStatus` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-notifybootconfigstatus) | – | Waits | Waits |
 | `NotifyChangeEventLog` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-notifychangeeventlog) | – | Waits | Waits |
-| `NotifyIpInterfaceChange` | iphlpapi.dll | partial | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyipinterfacechange) | – | Waits | Waits |
+| `NotifyIpInterfaceChange` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyipinterfacechange) | – | Waits | Waits |
 | `NotifyNetworkConnectivityHintChange` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifynetworkconnectivityhintchange) | – | Waits | Waits |
-| `NotifyRouteChange` | iphlpapi.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-notifyroutechange) | – | Waits | Waits |
-| `NotifyRouteChange2` | iphlpapi.dll | partial | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyroutechange2) | – | Waits | Waits |
+| `NotifyRouteChange` | iphlpapi.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-notifyroutechange) | – | Waits | Waits |
+| `NotifyRouteChange2` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyroutechange2) | – | Waits | Waits |
 | `NotifySecurityHealthChange` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | no page of its own | – | Waits | Waits |
 | `NotifyServiceStatusChangeA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-notifyservicestatuschangea) | – | Waits | Waits |
 | `NotifyServiceStatusChangeW` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-notifyservicestatuschangew) | – | Waits | Waits |
 | `NotifyStableUnicastIpAddressTable` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifystableunicastipaddresstable) | – | Waits | Waits |
 | `NotifyTeredoPortChange` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyteredoportchange) | – | Waits | Waits |
 | `NotifyUILanguageChange` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_formats.rt` | no page of its own | – | Waits | Waits |
-| `NotifyUnicastIpAddressChange` | iphlpapi.dll | partial | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyunicastipaddresschange) | – | Waits | Waits |
+| `NotifyUnicastIpAddressChange` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyunicastipaddresschange) | – | Waits | Waits |
 | `NotifyWinEvent` | user32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-notifywinevent) | – | Waits | Waits |
 | `NtAdjustPrivilegesToken` | ntdll.dll, ntdll.dll | implemented | `runtime/src/token.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntadjustprivilegestoken) | – | Waits | Waits |
 | `NtAlertThreadByThreadId` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
@@ -7391,7 +7392,7 @@ Besides the pages:
 | `RegLoadKeyW` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadkeyw) | – | Waits | Waits |
 | `RegLoadMUIStringA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadmuistringa) | – | Waits | Waits |
 | `RegLoadMUIStringW` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadmuistringw) | – | Waits | Waits |
-| `RegNotifyChangeKeyValue` | advapi32.dll | partial | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regnotifychangekeyvalue) | 3 fields | Waits | Waits |
+| `RegNotifyChangeKeyValue` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regnotifychangekeyvalue) | 3 fields | Waits | Waits |
 | `RegOpenCurrentUser` | kernelbase.dll, kernel32.dll, advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopencurrentuser) | – | Waits | Waits |
 | `RegOpenKeyA` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopenkeya) | – | Waits | Waits |
 | `RegOpenKeyExA` | kernelbase.dll, kernel32.dll, advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopenkeyexa) | 1 fields | Waits | Waits |

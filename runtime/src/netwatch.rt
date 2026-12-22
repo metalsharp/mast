@@ -1,0 +1,246 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The IP helper's notifications: a program is told when the Mac's addresses, interfaces and routes change, as when it
+//! goes from one Wi-Fi network to another. A thread of the host reads what the Mac's routing socket says. The callbacks
+//! run on a thread of the program's, all of what came together one after the other.
+//!
+//! MAST_ROUTES names a FIFO that takes the routing socket's place, for tests.
+
+use crate::effects::*;
+use crate::iphlpapi::luid_of_index;
+use crate::mac::Mac;
+use crate::object;
+use crate::own::{SCRATCH, ascii, fill, give_back, keep, scratch};
+use crate::state::*;
+
+/// Of `child::watch`'s records.
+pub const ROUTE_WATCHER: u64 = 10;
+/// Among the settings of `k_process`: whether the thread runs, and the list of those who wait.
+const STARTED: u64 = 1656;
+const WAITERS: u64 = 1664;
+
+pub const INTERFACES: u64 = 0;
+pub const ADDRESSES: u64 = 1;
+pub const ROUTES: u64 = 2;
+
+/// One who waits: the next, what for, and one of three: a notification's record in the program's memory with its family,
+/// an OVERLAPPED, or an event of the runtime's own, which a thread waits for.
+const N_NEXT: u64 = 0;
+const N_KIND: u64 = 8;
+const N_CALL: u64 = 16;
+const N_FAMILY: u64 = 24;
+const N_OVERLAPPED: u64 = 32;
+const N_EVENT: u64 = 40;
+const N_SIZE: u64 = 48;
+
+/// The mark of a notification that hasn't been cancelled, at 24 in its record.
+const LIVE: u64 = 0x4E4F5446;
+
+fn wait<S: Sys>(s: &S, kind: u64) -> u64 {
+    let n = keep(N_SIZE);
+    fill(n, 0, N_SIZE);
+    let list = crate::k_process::kept(s, WAITERS);
+    poke(n + N_KIND, kind);
+    poke(n + N_NEXT, peek(list));
+    poke(list, n);
+    start(s);
+    n
+}
+/// A callback for changes of a kind, or of both families if `family` is 0.
+pub fn call_for<S: Sys>(s: &S, kind: u64, family: u64, record: u64) {
+    let n = wait(s, kind);
+    poke(n + N_FAMILY, family);
+    poke(n + N_CALL, record);
+}
+/// An OVERLAPPED that ends with the next change.
+pub fn end_with<S: Sys>(s: &S, kind: u64, overlapped: u64) { let n = wait(s, kind); poke(n + N_OVERLAPPED, overlapped); }
+/// Waits for the next change here.
+pub fn sleep_until<S: Sys>(s: &S, kind: u64) -> Result<(), Fault> {
+    let nothing = crate::own::Wide { at: 0, count: 0 };
+    let Ok((h, _)) = crate::nt::create_object(s, object::EVENT, nothing, 0, 1, 0) else { return Ok(()); };
+    let Ok(o) = object::get(s, h, object::EVENT) else { return Ok(()); };
+    poke(o + object::COUNT, peek(o + object::COUNT) + 1);
+    let n = wait(s, kind);
+    poke(n + N_EVENT, o);
+    crate::k_base::WaitForSingleObject(s, h, 0xFFFFFFFF)?;
+    object::close(s, h);
+    Ok(())
+}
+/// Forgets a callback or an OVERLAPPED; whether it was there.
+pub fn forget<S: Sys>(s: &S, which: u64) -> bool {
+    let mut at = crate::k_process::kept(s, WAITERS);
+    while peek(at) != 0 {
+        let n = peek(at);
+        if which != 0 && (peek(n + N_CALL) == which || peek(n + N_OVERLAPPED) == which) { poke(at, peek(n + N_NEXT)); give_back(n); return true; }
+        at = n + N_NEXT;
+    }
+    false
+}
+
+fn start<S: Sys>(s: &S) {
+    let slot = crate::k_process::kept(s, STARTED);
+    if peek(slot) != 0 { return; }
+    let w = s.new_thread();
+    if w == 0 { return; }
+    // It holds no lock of the runtime's while it reads.
+    poke(w + LOCKS, 0);
+    let r = keep(48);
+    poke(r + 24, w);
+    poke(r + 32, ROUTE_WATCHER);
+    poke(r + 40, s.t(PROCESS));
+    if s.watch(r) { poke(slot, 1); } else { give_back(r); }
+}
+
+/// A change: its kind, how (MIB_NOTIFICATION_TYPE: MibParameterNotification 0, MibAddInstance 1, MibDeleteInstance 2), the
+/// interface, and the address as Windows has it, or a family of 0.
+const E_KIND: u64 = 0;
+const E_HOW: u64 = 8;
+const E_INDEX: u64 = 16;
+const E_ADDRESS: u64 = 24;
+const E_SIZE: u64 = 56;
+const MOST: u64 = 32;
+
+/// The thread: the Mac's `route.h` describes the messages. Each begins with its length, a version, and its type.
+pub fn work(r: u64) -> u64 {
+    let s = Mac { thread: peek(r + 24) };
+    s.set_t(PROCESS, peek(r + 40));
+    let Some(fd) = source(&s) else { return 0; };
+    let (b, events) = (keep(4096), keep(E_SIZE * MOST));
+    loop {
+        let got = match s.read(fd, b, 4096, None) { Ok(0) => return 0, Ok(n) => n, Err(4) => continue, Err(_) => return 0 };
+        let mut count = 0u64;
+        let mut at = b;
+        while at + 16 <= b + got && count < MOST {
+            let size = peek16(at);
+            if size < 16 || at + size > b + got { break; }
+            if peek8(at + 2) == 5 && read(at, size, events + E_SIZE * count) { count += 1; }
+            at += size;
+        }
+        if count == 0 { continue; }
+        s.take_lock();
+        let mark = s.t(SCRATCH);
+        let _ = tell(&s, events, count);
+        s.set_t(SCRATCH, mark);
+        s.let_lock_go();
+    }
+}
+fn source(s: &Mac) -> Option<u64> {
+    let n = scratch(s, 16);
+    for i in 0..12 { poke8(n + i as u64, b"MAST_ROUTES\0"[i] as u64); }
+    let place = crate::host::getenv(n);
+    // PF_ROUTE and SOCK_RAW; a FIFO is opened for both ways, so that it has no end.
+    let fd = if place != 0 { crate::host::open(place, 2, 0) } else { crate::host::socket(17, 3, 0) };
+    if fd & 0x80000000 != 0 { None } else { Some(fd & 0xFFFFFFFF) }
+}
+/// What a message says, if it is one that programs are told of.
+fn read(m: u64, size: u64, e: u64) -> bool {
+    fill(e, 0, E_SIZE);
+    let kind = peek8(m + 3);
+    match kind {
+        // RTM_NEWADDR and RTM_DELADDR, an ifa_msghdr: the addresses that follow by a bit each at 4, and the interface at 12.
+        0xC | 0xD => {
+            poke(e + E_KIND, ADDRESSES);
+            poke(e + E_HOW, if kind == 0xC { 1 } else { 2 });
+            poke(e + E_INDEX, peek16(m + 12));
+            let (bits, mut at) = (peek32(m + 4), m + 20);
+            for i in 0..8u64 {
+                if bits & (1 << i) == 0 || at + 2 > m + size { continue; }
+                let n = peek8(at);
+                if at + n > m + size { return true; }
+                // RTA_IFA, the interface's own address, is bit 5.
+                if i == 5 && n >= 8 && (peek8(at + 1) == 2 || (peek8(at + 1) == 30 && n >= 28)) { crate::iphlpapi::convert(at, e + E_ADDRESS); }
+                at += if n == 0 { 4 } else { (n + 3) & !3 };
+            }
+            true
+        }
+        // RTM_IFINFO, an if_msghdr: the interface is at 12.
+        0xE => { poke(e + E_KIND, INTERFACES); poke(e + E_INDEX, peek16(m + 12)); true }
+        // RTM_ADD, RTM_DELETE and RTM_CHANGE, an rt_msghdr: the interface at 4 and the flags at 8. Only those by a gateway and
+        // not made from another one, for the Mac also tells of each neighbour.
+        1 | 2 | 3 => {
+            poke(e + E_KIND, ROUTES);
+            poke(e + E_HOW, if kind == 1 { 1 } else if kind == 2 { 2 } else { 0 });
+            poke(e + E_INDEX, peek16(m + 4));
+            peek32(m + 8) & 2 != 0 && peek32(m + 8) & 0x20000 == 0
+        }
+        _ => false,
+    }
+}
+fn is_for(n: u64, e: u64) -> bool {
+    let kind = peek(e + E_KIND);
+    // An interface has new settings with a new address too.
+    if peek(n + N_KIND) != kind && !(peek(n + N_KIND) == INTERFACES && kind == ADDRESSES) { return false; }
+    let (wanted, family) = (peek(n + N_FAMILY), peek16(e + E_ADDRESS));
+    wanted == 0 || family == 0 || wanted == family
+}
+/// Ends what waits for one change, and starts a thread of the program's for the callbacks.
+fn tell<S: Sys>(s: &S, events: u64, count: u64) -> Result<(), Fault> {
+    let mut calls = 0u64;
+    let mut at = crate::k_process::kept(s, WAITERS);
+    while peek(at) != 0 {
+        let n = peek(at);
+        let (mut hits, mut i) = (0u64, 0u64);
+        while i < count { if is_for(n, events + E_SIZE * i) { hits += 1; } i += 1; }
+        if hits == 0 || peek(n + N_CALL) != 0 { calls += hits; at = n + N_NEXT; continue; }
+        poke(at, peek(n + N_NEXT));
+        let (overlapped, o) = (peek(n + N_OVERLAPPED), peek(n + N_EVENT));
+        give_back(n);
+        if o != 0 { poke(o + object::SIGNAL, 1); crate::sync::signal(s, o); object::release(s, o); }
+        if overlapped != 0 && crate::layout::status(s, overlapped) == Ok(0x103) {
+            crate::layout::set_result(s, overlapped, 0, 0)?;
+            let event = crate::layout::event(s, overlapped)?;
+            if event != 0 { crate::k_base::SetEvent(s, event)?; }
+        }
+    }
+    if calls == 0 { return Ok(()); }
+    // The calls for the thread: how many, and for each the notification's record and the change.
+    let g = crate::process::guest_keep(s, 8 + (8 + E_SIZE) * calls);
+    if g == 0 { return Ok(()); }
+    s.w64(g, calls)?;
+    let mut to = g + 8;
+    let mut n = peek(crate::k_process::kept(s, WAITERS));
+    while n != 0 {
+        let mut i = 0u64;
+        while i < count && peek(n + N_CALL) != 0 {
+            let e = events + E_SIZE * i;
+            if is_for(n, e) { s.w64(to, peek(n + N_CALL))?; s.give(to + 8, e, E_SIZE)?; to += 8 + E_SIZE; }
+            i += 1;
+        }
+        n = peek(n + N_NEXT);
+    }
+    let routine = match crate::module::loaded(s, ascii(s, b"iphlpapi.dll")) { Some(m) => crate::module::own(s, m, b"MastNotifyNews"), None => 0 };
+    let started = routine != 0 && match crate::threads::create(s, 0, 0, routine, g, 0) { Ok((t, _)) => { let _ = object::close(s, t); true } Err(_) => false };
+    if !started { crate::k_memory::free_guest(s, g); }
+    Ok(())
+}
+/// The start of the thread that calls the callbacks. A row has what its page says for a notification: the interface, and the
+/// address or the family.
+pub fn MastNotifyNews<S: Sys>(s: &S, g: u64) -> Answer {
+    let count = s.r64(g)?;
+    let row = crate::process::guest_keep(s, 168);
+    let mut at = g + 8;
+    let mut i = 0u64;
+    while i < count && row != 0 {
+        let h = s.r64(at)?;
+        // It may have been cancelled meanwhile.
+        if s.r64(h + 24)? == LIVE {
+            let (callback, context, kind) = (s.r64(h)?, s.r64(h + 8)?, s.r64(h + 16)?);
+            let e = at + 8;
+            let index = s.r32(e + E_INDEX)?;
+            let (family, long) = (s.r16(e + E_ADDRESS)?, luid_of_index(s, index));
+            s.clear(row, 168)?;
+            // MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW and MIB_IPFORWARD_ROW2.
+            if kind == INTERFACES { s.w16(row, if family == 0 { 2 } else { family })?; s.w64(row + 8, long)?; s.w32(row + 16, index)?; }
+            else if kind == ADDRESSES { for k in 0..7u64 { let v = s.r32(e + E_ADDRESS + 4 * k)?; s.w32(row + 4 * k, v)?; } s.w64(row + 32, long)?; s.w32(row + 40, index)?; }
+            else { s.w64(row, long)?; s.w32(row + 8, index)?; s.w16(row + 12, 2)?; s.w16(row + 44, 2)?; }
+            let how = if kind == INTERFACES { 0 } else { s.r64(e + E_HOW)? };
+            s.call(callback, &[context, row, how])?;
+        }
+        at += 8 + E_SIZE;
+        i += 1;
+    }
+    if row != 0 { crate::k_memory::free_guest(s, row); }
+    crate::k_memory::free_guest(s, g);
+    Ok(0)
+}

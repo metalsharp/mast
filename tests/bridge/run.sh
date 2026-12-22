@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=tests/bridge out=$PWD/build/tests/bridge
 rm -rf "$out" && mkdir -p "$out"/{bridges/echo,bridges/broken,program,own}
-mast=$PWD/build/mast.framework/Helpers/mast
+mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 
 # The bridges, signed as Mast is: the hardened runtime loads no others.
 # By the certificate's hash, as two may have the same name.

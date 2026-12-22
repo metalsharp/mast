@@ -10,7 +10,7 @@ out=$PWD/build/tests/processes
 rm -rf "$out" && mkdir -p "$out"
 x86_64-w64-mingw32-gcc -O2 -Wall -static tests/processes/procs.c -o "$out/procs.exe"
 export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations"
-mast=$PWD/build/mast.framework/Helpers/mast
+mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 failed=0
 echo "translated:"
 (cd "$out" && "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))

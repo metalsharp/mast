@@ -80,7 +80,7 @@ ReportEventW bool(handle,u16,u16,u32,ptr,u16,u32,ptr,ptr) implemented
 ReportEventA bool(handle,u16,u16,u32,ptr,u16,u32,ptr,ptr) implemented
 
 module k_reg winreg
-RegNotifyChangeKeyValue i32(handle,bool,u32,handle,bool) partial
+RegNotifyChangeKeyValue i32(handle,bool,u32,handle,bool) implemented
 RegQueryValueW i32(handle,wstr,ptr,ptr) implemented
 RegQueryValueA i32(handle,str,ptr,ptr) implemented
 RegSetValueW i32(handle,wstr,u32,wstr,u32) implemented

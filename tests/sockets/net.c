@@ -10,6 +10,8 @@
 #include <ws2tcpip.h>
 #include <mswsock.h>
 #include <mstcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -478,6 +480,42 @@ static void children(void) {
     closesocket(l);
 }
 
+// The IP helper's notifications, with what tests/sockets/run.sh writes in the routing socket's place: that the first interface
+// has a new address, 10.1.2.3, and a message for a route.
+static volatile LONG address_news, interface_news, route_news, cancelled_news, address_right;
+static void WINAPI on_address(void *context, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE how) {
+    if (context == (void *)7 && how == MibAddInstance && row && row->InterfaceIndex == 1 && row->Address.Ipv4.sin_addr.s_addr == inet_addr("10.1.2.3")) address_right++;
+    InterlockedIncrement(&address_news);
+}
+static void WINAPI on_six(void *context, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE how) { (void)context; (void)row; (void)how; InterlockedIncrement(&cancelled_news); }
+static void WINAPI on_interface(void *context, MIB_IPINTERFACE_ROW *row, MIB_NOTIFICATION_TYPE how) { (void)context; if (how == MibParameterNotification && row && row->InterfaceIndex == 1) InterlockedIncrement(&interface_news); }
+static void WINAPI on_route(void *context, MIB_IPFORWARD_ROW2 *row, MIB_NOTIFICATION_TYPE how) { (void)context; if (how == MibDeleteInstance && row) InterlockedIncrement(&route_news); }
+static DWORD WINAPI blocked(void *unused) { (void)unused; return NotifyAddrChange(NULL, NULL); }
+static void news(void) {
+    HANDLE a, six, i, r, none, other, t = CreateThread(NULL, 0, blocked, NULL, 0, NULL);
+    CHECK(NotifyUnicastIpAddressChange(AF_INET, on_address, (void *)7, FALSE, &a) == NO_ERROR);
+    CHECK(NotifyUnicastIpAddressChange(AF_INET6, on_six, NULL, FALSE, &six) == NO_ERROR);
+    CHECK(NotifyIpInterfaceChange(AF_UNSPEC, on_interface, NULL, FALSE, &i) == NO_ERROR);
+    CHECK(NotifyRouteChange2(AF_UNSPEC, on_route, NULL, FALSE, &r) == NO_ERROR);
+    OVERLAPPED one = { 0 }, two = { 0 };
+    one.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    two.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(NotifyAddrChange(&none, &one) == ERROR_IO_PENDING);
+    CHECK(NotifyAddrChange(&other, &two) == ERROR_IO_PENDING);
+    CHECK(CancelIPChangeNotify(&two));
+    Sleep(200);
+    printf("listening\n");
+    CHECK(WaitForSingleObject(one.hEvent, 10000) == WAIT_OBJECT_0);
+    CHECK(one.Internal == 0);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    for (int n = 0; n < 100 && !(address_news && interface_news && route_news); n++) Sleep(20);
+    CHECK(address_news == 1 && address_right == 1);
+    CHECK(interface_news == 1);
+    CHECK(route_news == 1);
+    CHECK(cancelled_news == 0);
+    CHECK(CancelMibChangeNotify2(a) == NO_ERROR && CancelMibChangeNotify2(i) == NO_ERROR);
+}
+
 static int child(char **argv) {
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
@@ -503,10 +541,10 @@ int main(int argc, char **argv) {
     struct { const char *name; void (*run)(void); } checks[] = {
         {"streams", streams}, {"ipv6", ipv6}, {"nonblocking", nonblocking}, {"datagrams", datagrams},
         {"options", options}, {"overlapped", overlapped_port}, {"routines", routines_and_events},
-        {"extensions", extensions}, {"names", names}, {"children", children},
+        {"extensions", extensions}, {"names", names}, {"children", children}, {"news", news},
     };
     for (unsigned i = 0; i < sizeof checks / sizeof *checks; i++) {
-        if (argc > 1 && strcmp(argv[1], checks[i].name)) continue;
+        if (argc > 1 ? strcmp(argv[1], checks[i].name) : checks[i].run == news) continue;
         int before = failures;
         checks[i].run();
         printf("%-12s %s\n", checks[i].name, failures == before ? "ok" : "FAILED");

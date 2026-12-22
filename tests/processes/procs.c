@@ -47,6 +47,14 @@ static int child(int argc, char **argv) {
         fflush(stdout);
         return 0;
     }
+    if (!strcmp(what, "registry")) {
+        HKEY k;
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, argv[3], 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return 1;
+        LONG r = !strcmp(argv[4], "set") ? RegSetValueExA(k, "news", 0, REG_SZ, (const BYTE *)argv[5], (DWORD)strlen(argv[5]) + 1)
+            : !strcmp(argv[4], "unset") ? RegDeleteValueA(k, "news") : !strcmp(argv[4], "delete") ? RegDeleteKeyA(k, argv[5]) : ERROR_SUCCESS;
+        RegCloseKey(k);
+        return (int)r;
+    }
     if (!strcmp(what, "handle")) {
         HANDLE h = (HANDLE)(ULONG_PTR)strtoull(argv[3], NULL, 10);
         DWORD n;
@@ -850,12 +858,49 @@ static void file_ex(void) {
     CloseHandle(cv.hEvent);
 }
 
+// A key's watch hears of what other processes change, and not a second time of what this one does.
+static void registry_news(void) {
+    HKEY k;
+    PROCESS_INFORMATION pi;
+    HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
+    const DWORD kinds = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+    CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\MastNews", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    static const struct { const wchar_t *what; DWORD filter; int hit; } steps[] = {
+        { L"child registry Software\\MastNews set one", REG_NOTIFY_CHANGE_LAST_SET, 1 },
+        { L"child registry Software\\MastNews set two", REG_NOTIFY_CHANGE_NAME, 0 },
+        { L"child registry Software\\MastNews\\Below create x", REG_NOTIFY_CHANGE_NAME, 1 },
+        { L"child registry Software\\MastNews unset x", REG_NOTIFY_CHANGE_LAST_SET, 1 },
+        { L"child registry Software\\MastNews delete Below", REG_NOTIFY_CHANGE_NAME, 1 },
+        { L"child registry Software\\MastOther set three", REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, 0 },
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        HANDLE one = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(!RegNotifyChangeKeyValue(k, TRUE, steps[i].filter, one, TRUE));
+        CHECK(start(steps[i].what + 6, 0, NULL, FALSE, NULL, NULL, &pi));
+        CHECK(finish(&pi) == 0);
+        DWORD r = WaitForSingleObject(one, steps[i].hit ? 5000 : 200);
+        if (r != (steps[i].hit ? WAIT_OBJECT_0 : WAIT_TIMEOUT)) { printf("  step %d: %lu\n", (int)i, r); failures++; }
+        CloseHandle(one);
+    }
+    char v[16];
+    DWORD n = sizeof v;
+    CHECK(RegQueryValueExA(k, "news", NULL, NULL, (BYTE *)v, &n) == ERROR_FILE_NOT_FOUND);
+    // This process's own change is told of once: what it wrote is read from the file again later.
+    CHECK(!RegNotifyChangeKeyValue(k, TRUE, kinds, e, TRUE));
+    CHECK(!RegSetValueExA(k, "own", 0, REG_SZ, (const BYTE *)"1", 2));
+    CHECK(WaitForSingleObject(e, 2000) == WAIT_OBJECT_0);
+    CHECK(!RegNotifyChangeKeyValue(k, TRUE, kinds, e, TRUE));
+    CHECK(WaitForSingleObject(e, 300) == WAIT_TIMEOUT);
+    CloseHandle(e);
+    RegCloseKey(k);
+}
+
 static struct { const char *name; void (*run)(void); } checks[] = {
     { "exit_codes", exit_codes }, { "pipes", pipes }, { "environments", environments }, { "folders", folders },
     { "arguments", arguments }, { "inherited", inherited }, { "handle_lists", handle_lists },
     { "termination", termination }, { "suspended", suspended }, { "temporary", temporary }, { "missing", missing }, { "many", many },
     { "crt_spawn", crt_spawn }, { "shell", shell },
-    { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex }, { "writes", writes },
+    { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex }, { "writes", writes }, { "registry_news", registry_news },
 };
 
 int main(int argc, char **argv) {

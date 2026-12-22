@@ -13,7 +13,7 @@
 
 use crate::effects::*;
 use crate::object::{self, KEY};
-use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide, scratch};
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, keep_wide, scratch};
 use crate::state::*;
 use crate::status::*;
 use crate::text;
@@ -220,15 +220,33 @@ fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64, from: u64) -> Result<
             if next.count == 0 { break; }
             levels += 1;
             if levels > DEPTH_LIMIT || next.count > NAME_LIMIT { key = 0; break; }
+            let parent = key;
+            let new = from != 0 && peek32(r + 8) < 3 && !there(child(key, next));
             key = if peek32(r + 8) >= 3 { child(key, next) } else { make(key, next, layer, time) };
             if key == 0 { break; }
+            if new { crate::k_reg::changed(s, parent, 1); }
             rest = more;
         }
         if key != 0 {
             match peek32(r + 8) {
-                2 => { put_value(key, name, peek32(r + 20), name.at + names, data, layer, from != 0); poke(key + TIME, time); }
-                3 => { let v = value(key, name); if v != 0 { poke(v + FLAGS, peek(v + FLAGS) | GONE | layer); } }
-                4 => forget_key(key, layer),
+                2 => {
+                    // A change that this process made itself comes again here, but its key isn't older than the record.
+                    let news = from != 0 && time > peek(key + TIME);
+                    put_value(key, name, peek32(r + 20), name.at + names, data, layer, from != 0);
+                    poke(key + TIME, time);
+                    if news { crate::k_reg::changed(s, key, 4); }
+                }
+                3 => {
+                    let v = value(key, name);
+                    let news = from != 0 && there(v);
+                    if v != 0 { poke(v + FLAGS, peek(v + FLAGS) | GONE | layer); }
+                    if news { crate::k_reg::changed(s, key, 4); }
+                }
+                4 => {
+                    let news = from != 0 && there(key) && peek(key + PARENT) != 0;
+                    forget_key(key, layer);
+                    if news { crate::k_reg::changed(s, peek(key + PARENT), 1); }
+                }
                 _ => {}
             }
         }
@@ -253,6 +271,52 @@ fn catch_up<S: Sys>(s: &S) {
     if size == peek(seen) || peek(read) == 0 { return; }
     if let Ok((all, done)) = replay(s, file, s.p(REGISTRY), CONTAINER, peek(read)) { poke(read, done); poke(seen, all); }
 }
+
+// The watcher: a thread of the host that hears when the container's hive grows, for the watches of RegNotifyChangeKeyValue. What
+// this process writes wakes it too, and is no news then.
+
+pub const HIVE_WATCHER: u64 = 9;
+const WATCHED: u64 = 1648;
+/// Starts it, once a process.
+pub fn watch<S: Sys>(s: &S) {
+    let slot = crate::k_process::kept(s, WATCHED);
+    if peek(slot) != 0 || s.p(HIVE) == 0 { return; }
+    let kq = match s.net(crate::winsock::NET_KQUEUE, 0, 0, 0, 0, 0, 0) { Ok(kq) => kq, Err(_) => return };
+    // struct kevent: EVFILT_VNODE, EV_ADD and EV_CLEAR, NOTE_WRITE and NOTE_EXTEND.
+    let c = scratch(s, 32);
+    fill(c, 0, 32);
+    poke(c, s.p(HIVE) - 1);
+    poke16(c + 8, 0xFFFC);
+    poke16(c + 10, 0x21);
+    poke32(c + 12, 6);
+    let w = if s.net(crate::winsock::NET_KEVENT, kq, c, 1, 0, 0, 0).is_err() { 0 } else { s.new_thread() };
+    if w == 0 { let _ = s.net(crate::winsock::NET_CLOSE, kq, 0, 0, 0, 0, 0); return; }
+    poke(w + LOCKS, 0);
+    let r = keep(48);
+    poke(r + 16, kq);
+    poke(r + 24, w);
+    poke(r + 32, HIVE_WATCHER);
+    poke(r + 40, s.t(PROCESS));
+    if !s.watch(r) { give_back(r); let _ = s.net(crate::winsock::NET_CLOSE, kq, 0, 0, 0, 0, 0); return; }
+    poke(slot, 1);
+    // What was written just before it began.
+    catch_up(s);
+}
+/// What it runs.
+pub fn work(r: u64) -> u64 {
+    let s = crate::mac::Mac { thread: peek(r + 24) };
+    s.set_t(PROCESS, peek(r + 40));
+    let event = keep(32);
+    loop {
+        if s.net(crate::winsock::NET_KEVENT, peek(r + 16), 0, 0, event, 1, 1).is_err() { continue; }
+        s.take_lock();
+        let mark = s.t(crate::own::SCRATCH);
+        if s.p(REGISTRY_WATCHES) != 0 { catch_up(&s); }
+        s.set_t(crate::own::SCRATCH, mark);
+        s.let_lock_go();
+    }
+}
+
 /// The container's hive with a lock on it that others can have too. A process that ended may have put a new file in the place of
 /// the one that was opened, just before the lock was there: then it is the new one.
 fn current<S: Sys>(s: &S, container: u64) -> u64 {
