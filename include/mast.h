@@ -60,7 +60,8 @@ typedef enum mast_window_kind {
 typedef struct mast_window_host {
     uint32_t kind;               /* a mast_window_kind */
     uint32_t reserved;
-    void *view;                  /* MAST_WINDOWS_EMBED: an NSView of the caller's, used on the main thread only */
+    void *view;                  /* MAST_WINDOWS_EMBED: an NSView of the caller's, used on the main thread only,
+                                    whose run loop has to run: it shows the pictures and sends the input */
 } mast_window_host;
 
 /* What happens to a program, for the caller that asked to hear it. */

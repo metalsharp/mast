@@ -15,6 +15,12 @@ static int failed;
    tab bar has one. */
 static int asked, asked_id;
 static LRESULT CALLBACK owner(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NOTIFY && ((NMHDR *)l)->code == LVN_GETDISPINFOW) {
+        LVITEMW *it = &((NMLVDISPINFOW *)l)->item;
+        static wchar_t text[32];
+        if (it->mask & LVIF_TEXT) { wsprintfW(text, L"item %d column %d", it->iItem, it->iSubItem); it->pszText = text; }
+        return 0;
+    }
     if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_GETDISPINFOW) {
         NMTTDISPINFOW *d = (NMTTDISPINFOW *)l;
         asked++; asked_id = (int)d->hdr.idFrom;
@@ -129,6 +135,31 @@ static void placement(void) {
     DestroyWindow(h);
 }
 
+/* A list item whose text is LPSTR_TEXTCALLBACK, and whose other columns were never given text: they are asked for
+   with LVN_GETDISPINFO too, as 7-Zip's File Manager has them. One given text keeps it. */
+static void callback_columns(void) {
+    HWND parent = CreateWindowExW(0, L"owner", L"owner", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HWND list = CreateWindowExW(0, L"SysListView32", L"", WS_CHILD | WS_VISIBLE | LVS_REPORT, 0, 0, 280, 150, parent, NULL, NULL, NULL);
+    LVCOLUMNW c = { LVCF_TEXT | LVCF_WIDTH }; c.cx = 80; c.pszText = L"a";
+    for (int k = 0; k < 3; k++) SendMessageW(list, LVM_INSERTCOLUMNW, k, (LPARAM)&c);
+    LVITEMW it = { LVIF_TEXT }; it.pszText = LPSTR_TEXTCALLBACKW;
+    SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+    LVITEMW plain = { LVIF_TEXT }; plain.iItem = 1; plain.pszText = L"plain";
+    SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&plain);
+    wchar_t got[64];
+    LVITEMW get = { 0 }; get.pszText = got; get.cchTextMax = 64;
+    get.iSubItem = 0; got[0] = 0; SendMessageW(list, LVM_GETITEMTEXTW, 0, (LPARAM)&get);
+    CHECK(!lstrcmpW(got, L"item 0 column 0"), "the item's own text from its owner");
+    get.iSubItem = 2; got[0] = 0; SendMessageW(list, LVM_GETITEMTEXTW, 0, (LPARAM)&get);
+    CHECK(!lstrcmpW(got, L"item 0 column 2"), "a column never given text, from its owner");
+    get.iSubItem = 1; get.pszText = L"set"; SendMessageW(list, LVM_SETITEMTEXTW, 0, (LPARAM)&get);
+    get.pszText = got; got[0] = 0; SendMessageW(list, LVM_GETITEMTEXTW, 0, (LPARAM)&get);
+    CHECK(!lstrcmpW(got, L"set"), "a column given text keeps it");
+    get.iSubItem = 1; got[0] = 'x'; got[1] = 0; SendMessageW(list, LVM_GETITEMTEXTW, 1, (LPARAM)&get);
+    CHECK(got[0] == 0, "a plain item's column, never given text, is empty");
+    DestroyWindow(parent);
+}
+
 int main(void) {
     CHECK(GetModuleHandleW(L"comctl32.dll") == NULL, "comctl32 before a class of its");
     HWND bar = CreateWindowExW(0, L"msctls_progress32", L"", WS_POPUP, 0, 0, 100, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -149,6 +180,7 @@ int main(void) {
     placement();
     rectangles();
     group_box();
+    callback_columns();
     printf("classes: %d failed\n", failed);
     return failed;
 }

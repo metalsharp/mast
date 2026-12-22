@@ -140,7 +140,6 @@ _beginthread u64(ptr,u32,ptr) implemented
 _beginthreadex u64(ptr,u32,ptr,ptr,u32,ptr) implemented
 _endthread void() implemented
 _endthreadex void(u32) implemented
-_set_se_translator ptr(ptr) stub 0 -
 
 
 module crt_process crt
@@ -888,6 +887,7 @@ __current_exception_context ptr() implemented
 __processing_throw ptr() partial
 __uncaught_exception bool() implemented
 __uncaught_exceptions i32() implemented
+_set_se_translator ptr(ptr) implemented
 _is_exception_typeof i32(ptr,ptr) partial
 
 # What the API set api-ms-win-crt-private has beside its own.

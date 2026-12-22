@@ -12,5 +12,5 @@ SysStringLen u32(ptr) @7 implemented
 VariantInit void(ptr) @8 implemented
 VariantClear i32(ptr) @9 partial
 VariantCopy i32(ptr,ptr) @10 partial
-SysStringByteLen u32(ptr) implemented
-SysAllocStringByteLen ptr(ptr,u32) implemented
+SysStringByteLen u32(ptr) @149 implemented
+SysAllocStringByteLen ptr(ptr,u32) @150 implemented

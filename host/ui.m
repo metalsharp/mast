@@ -230,6 +230,39 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
     // a: virtual key and scan code, b: 1 for down, 0 for up, 2 for a repeat; c: the character; d: modifiers.
     *out_a = vk | (scan << 16); *out_b = down ? ([e isARepeat] ? 2 : 1) : 0; *out_c = ch; *out_d = m;
 }
+// A run with MAST_INPUT_SCRIPT is the script's alone: the real keyboard and mouse don't reach the program, its windows
+// don't take the Mac's focus from whoever is at it, and which of them is active is kept here, as AppKit would: the
+// one shown or activated last, and the next one when that goes.
+static int scripted;
+static int script_key_slot = -1;
+static uint64_t script_ignored;
+static void script_make_key(int i) {
+    if (i == script_key_slot) return;
+    int old = script_key_slot;
+    script_key_slot = i;
+    if (old >= 0 && slots[old].used) to_runtime(EV_ACTIVATE, slots[old].id, 0, 0, 0, 0);
+    if (i >= 0 && slots[i].used) to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0);
+}
+// The active window has gone from the screen: the frontmost one left that can have the keys.
+static void script_key_gone(int i) {
+    if (!scripted || i != script_key_slot) return;
+    int next = -1;
+    for (NSWindow *w in [NSApp orderedWindows]) {
+        if (![w isVisible] || ![w canBecomeKeyWindow]) continue;
+        for (int k = 0; k < SLOTS && next < 0; k++) if (k != i && slots[k].used && slots[k].window == w) next = k;
+        if (next >= 0) break;
+    }
+    script_make_key(next);
+}
+// Shows a window in front, with the keys.
+static void take_key(int i) {
+    NSWindow *w = slots[i].window;
+    if (scripted) { [w orderFront:nil]; if ([w canBecomeKeyWindow]) script_make_key(i); return; }
+    [w makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+// Whether an event of the real keyboard or mouse is to be ignored; presses are counted, for the script's log.
+static BOOL not_the_script(BOOL press) { if (scripted && press) script_ignored++; return scripted != 0; }
 @interface MastView : NSView { @public int slot; NSEventModifierFlags last; } @end
 @implementation MastView
 - (BOOL)isFlipped { return YES; }
@@ -238,6 +271,7 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)updateLayer { to_runtime(EV_EXPOSE, slots[slot].id, 0, 0, 0, 0); }
 - (void)mouse:(NSEvent *)e kind:(uint64_t)kind {
+    if (not_the_script(kind >= 1 && kind <= 3)) return;
     NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
     int64_t x = (int64_t)floor(p.x), y = (int64_t)floor(p.y);
     // a: what happened (0 move, 1 to 3 a button down, 4 to 6 up, 7 to 9 a double click), b: x, c: y, d: modifiers.
@@ -278,6 +312,7 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
 - (void)rightMouseUp:(NSEvent *)e { [self mouse:e kind:5]; }
 - (void)otherMouseUp:(NSEvent *)e { [self mouse:e kind:6]; }
 - (void)scrollWheel:(NSEvent *)e {
+    if (not_the_script(NO)) return;
     NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
     // Windows' units: 120 a notch. Precise deltas are points.
     double dy = [e scrollingDeltaY], dx = [e scrollingDeltaX];
@@ -287,6 +322,7 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
     to_runtime(EV_WHEEL, slots[slot].id, xy, d, modifiers([e modifierFlags]), 0);
 }
 - (void)key:(NSEvent *)e down:(BOOL)down {
+    if (not_the_script(down)) return;
     uint64_t a, b, c, d;
     key_arguments(e, down, &a, &b, &c, &d);
     to_runtime(EV_KEY, slots[slot].id, a, b, c, d);
@@ -296,6 +332,7 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
 - (void)flagsChanged:(NSEvent *)e {
     NSEventModifierFlags f = [e modifierFlags], changed = f ^ last;
     last = f;
+    if (not_the_script(NO)) return;
     struct { NSEventModifierFlags flag; uint64_t vk, scan; } keys[] = {
         { NSEventModifierFlagShift, 0x10, 0x2A }, { NSEventModifierFlagControl, 0x11, 0x1D },
         { NSEventModifierFlagOption, 0x12, 0x38 }, { NSEventModifierFlagCapsLock, 0x14, 0x3A },
@@ -327,7 +364,7 @@ static void show_icon(void) {
 - (void)applicationDidBecomeActive:(NSNotification *)n { show_icon(); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }
 static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return i; return -1; }
-- (BOOL)windowShouldClose:(NSWindow *)w { int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
+- (BOOL)windowShouldClose:(NSWindow *)w { if (not_the_script(YES)) return NO; int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
 - (void)windowDidResize:(NSNotification *)n {
     NSWindow *w = [n object]; int i = slot_of(w); if (i < 0) return;
     NSRect r = [[w contentView] frame];
@@ -339,8 +376,8 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     int64_t x = (int64_t)r.origin.x, y = (int64_t)(screen_height - (r.origin.y + r.size.height));
     to_runtime(EV_MOVE, slots[i].id, (uint64_t)x, (uint64_t)y, 0, 0);
 }
-- (void)windowDidBecomeKey:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0); }
-- (void)windowDidResignKey:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 0, 0, 0, 0); }
+- (void)windowDidBecomeKey:(NSNotification *)n { if (scripted) return; int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0); }
+- (void)windowDidResignKey:(NSNotification *)n { if (scripted) return; int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 0, 0, 0, 0); }
 - (void)windowDidMiniaturize:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_MINIMIZE, slots[i].id, 1, 0, 0, 0); }
 - (void)windowDidDeminiaturize:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_MINIMIZE, slots[i].id, 0, 0, 0, 0); }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { to_runtime(EV_QUIT, 0, 0, 0, 0, 0); return NSTerminateCancel; }
@@ -382,15 +419,22 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 // MAST_INPUT_SCRIPT, for tests of whole programs: a file of steps that type into the program's front window as a
 // person would, one a line:
 //   wait MS            waits
-//   window TITLE       waits up to 20 s for a window whose title has TITLE, and makes it the one keys go to
+//   window TITLE       waits up to 20 s for a window whose title has TITLE (any, without one), brings it to the front
+//                      and makes it the one keys and clicks go to
 //   type TEXT          types the text, US keyboard keys, with shift where it needs it; \n is Return, \t is Tab
 //   key NAME           a key with modifiers, as ctrl+s, alt+f4, shift+tab, enter, escape, tab, f1 to f12,
 //                      up, down, left, right, home, end, delete, backspace, or a letter or digit
+//   away, back         the person goes to another program, and comes back to the window
 //   snap PATH          the window's picture as a PNG
 //   click X Y          a left click at a point of the window's content, in points from its top left; dclick X Y
 //                      a double click there, rclick X Y a right one
 //   log TEXT           a line in MAST_INPUT_LOG, with the front window's title
-// Each step waits 60 ms after it, for the program to take it. A step that fails ends the script with a line.
+// MAST_INPUT_SCRIPT may name several files with '|' between them, for a program and the programs it starts, which
+// have its environment: a file whose first step is `program NAME` is for the process whose name (its FileDescription,
+// else its file's name, as the Dock shows it) has NAME, and a file without one is for every process. Each process
+// runs the first file that is for it.
+// Each step waits 60 ms after it, for the program to take it. A step that fails ends the script with a line. The real
+// keyboard and mouse are ignored meanwhile, see `scripted`; a line `ignored N` has how many presses there were.
 static int script_slot = -1;
 static FILE *script_log;
 static int find_window(const char *title) {
@@ -512,6 +556,58 @@ static void say_script(const char *what, const char *detail) {
     fflush(script_log);
     [title release];
 }
+// The program's name, from UI_IDENTITY, for the scripts' `program` step.
+static char identity_name[256];
+static volatile int identity_known;
+// The first word and the rest of a script's first step.
+static int first_step(const char *path, char *word, size_t room, char *rest, size_t rest_room) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[1024];
+    int found = 0;
+    while (!found && fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (!n || line[0] == '#') continue;
+        char *r = strchr(line, ' ');
+        if (r) *r++ = 0; else r = line + n;
+        snprintf(word, room, "%s", line);
+        snprintf(rest, rest_room, "%s", r);
+        found = 1;
+    }
+    fclose(f);
+    return found;
+}
+static void *run_script(void *arg);
+static void *run_scripts(void *arg) {
+    char *list = (char *)arg, *next;
+    for (char *path = list; path; path = next) {
+        next = strchr(path, '|');
+        if (next) *next++ = 0;
+        char word[64], rest[512];
+        if (!first_step(path, word, sizeof word, rest, sizeof rest)) continue;
+        if (!strcmp(word, "program")) {
+            // The name comes when the program starts; one that never comes is no match.
+            for (int tries = 0; tries < 200 && !identity_known; tries++) usleep(100000);
+            if (!identity_known || !strcasestr(identity_name, rest)) continue;
+        }
+        run_script(strdup(path));
+        break;
+    }
+    free(list);
+    return NULL;
+}
+// The keys to a window of the program's, or, with -1, to another program.
+static void script_activate(int i) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    on_main(^{
+        if (i < 0) script_make_key(-1);
+        else if (slots[i].used && slots[i].window) take_key(i);
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
+}
 static void *run_script(void *arg) {
     FILE *f = fopen((const char *)arg, "r");
     if (!f) return NULL;
@@ -525,11 +621,16 @@ static void *run_script(void *arg) {
         char *rest = strchr(line, ' ');
         if (rest) *rest++ = 0; else rest = line + n;
         int ok = 1;
-        if (!strcmp(line, "wait")) usleep((useconds_t)atoi(rest) * 1000);
+        if (!strcmp(line, "program")) {}
+        else if (!strcmp(line, "wait")) usleep((useconds_t)atoi(rest) * 1000);
         else if (!strcmp(line, "window")) {
             ok = 0;
             for (int tries = 0; tries < 200 && !ok; tries++) { int i = find_window(rest); if (i >= 0) { script_slot = i; ok = 1; } else usleep(100000); }
-        } else if (!strcmp(line, "type")) {
+            // It comes to the front of the program's windows and gets the keys, as a person's click would make it.
+            if (ok) { script_activate(script_slot); usleep(200000); }
+        } else if (!strcmp(line, "away")) { script_activate(-1); usleep(200000); }
+        else if (!strcmp(line, "back")) { ok = script_slot >= 0; if (ok) { script_activate(script_slot); usleep(200000); } }
+        else if (!strcmp(line, "type")) {
             for (char *p = rest; *p && ok; p++) {
                 unsigned c = (unsigned char)*p;
                 if (c == '\\' && p[1] == 'n') { c = '\n'; p++; }
@@ -566,6 +667,7 @@ static void *run_script(void *arg) {
         usleep(60000);
     }
     fclose(f);
+    if (script_ignored) { char n[64]; snprintf(n, sizeof n, "%llu", (unsigned long long)script_ignored); say_script("ignored", n); }
     say_script("done", "");
     if (script_log) fclose(script_log);
     return NULL;
@@ -610,7 +712,7 @@ void mast_ui_main(void) {
         pthread_detach(t);
     }
     const char *script = getenv("MAST_INPUT_SCRIPT");
-    if (script && *script) { pthread_t t; pthread_create(&t, NULL, run_script, strdup(script)); pthread_detach(t); }
+    if (script && *script) { scripted = 1; pthread_t t; pthread_create(&t, NULL, run_scripts, strdup(script)); pthread_detach(t); }
     @autoreleasepool {
         // No saved state: a Windows program puts its windows back itself, and macOS would otherwise offer to reopen
         // the windows of a process that quit, which it can't.
@@ -624,7 +726,7 @@ void mast_ui_main(void) {
         work_top = f.size.height - (v.origin.y + v.size.height);
         work_bottom = v.origin.y;
         [NSApp finishLaunching];
-        [NSApp activateIgnoringOtherApps:YES];
+        if (!scripted) [NSApp activateIgnoringOtherApps:YES];
     }
     for (;;) @autoreleasepool { [NSApp run]; }
 }
@@ -770,11 +872,11 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             NSWindow *w = slots[i].window;
             if (!w) return;
             switch (how) {
-            case 0: [w orderOut:nil]; break;
-            case 1: [w makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; break;
+            case 0: [w orderOut:nil]; script_key_gone(i); break;
+            case 1: take_key(i); break;
             case 2: [w orderFront:nil]; break;
             case 3: [w miniaturize:nil]; break;
-            case 4: if (![w isZoomed]) [w zoom:nil]; [w makeKeyAndOrderFront:nil]; break;
+            case 4: if (![w isZoomed]) [w zoom:nil]; take_key(i); break;
             case 5: if ([w isMiniaturized]) [w deminiaturize:nil]; else if ([w isZoomed]) [w zoom:nil]; break;
             }
         });
@@ -821,7 +923,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         if (i == embedded_slot) { embed_send(4, NULL, 0, 0, 0); embedded_slot = -1; }
         on_main(^{
             Slot *s = &slots[i];
-            if (s->window) { [s->window setDelegate:nil]; [s->window orderOut:nil]; [s->window close]; [s->window release]; }
+            if (s->window) { [s->window setDelegate:nil]; [s->window orderOut:nil]; script_key_gone(i); [s->window close]; [s->window release]; }
             if (s->view) [s->view release];
             [s->last_press release];
             s->last_press = nil;
@@ -845,7 +947,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         int i = (int)a - 1;
         if (i < 0 || i >= SLOTS || !slots[i].used) return 0;
         on_main(^{
-            if (slots[i].window && [slots[i].window isVisible]) { [slots[i].window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; }
+            if (slots[i].window && [slots[i].window isVisible]) take_key(i);
         });
         return 1;
     }
@@ -1283,6 +1385,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         // The program's icon (a: premultiplied BGRA pixels, b by c, or none) and name (d: UTF-16, e units), for
         // the Dock, the app switcher and the menu bar. MAST_IDENTITY_LOG, for tests, gets the name and the size.
         NSString *name = ns_wide(d, e);
+        if (name) { snprintf(identity_name, sizeof identity_name, "%s", [name UTF8String]); identity_known = 1; }
         NSImage *icon = nil;
         if (a && b && c) {
             CFDataRef data = CFDataCreate(NULL, (const uint8_t *)a, 4 * b * c);

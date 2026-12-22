@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # tests/cxx/run.sh: C++ of Microsoft's ABI with every Visual C++ runtime that Mast has, from Visual Studio 2005's
-# msvcr80.dll to vcruntime140.dll: exceptions (eh.cpp), and run-time type information with the runtime's classes
-# (rtti.cpp). Each is built by Clang for x86_64-pc-windows-msvc, then linked by mingw-w64's ld to import libraries
-# of each runtime, which dlltool makes from the names the object needs.
+# msvcr80.dll to vcruntime140.dll: exceptions (eh.cpp), run-time type information with the runtime's classes
+# (rtti.cpp), and Windows' exceptions as C++ ones (seh.cpp). Each is built by Clang for x86_64-pc-windows-msvc,
+# then linked by mingw-w64's ld to import libraries of each runtime, which dlltool makes from the names the object
+# needs.
 # `host/build.sh` comes first. The exit code is the number of runtimes that failed.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -25,10 +26,11 @@ kernel=" ExitProcess GetProcessHeap HeapAlloc HeapFree "
 needs() { "$nm" -u "$1" | awk '{print $NF}' | sed 's/^__imp_//' | sort -u | while read -r name; do
     case "$kernel" in *" $name "*) ;; *) echo "$name" ;; esac; done; }
 failed=0
-for test in eh rtti; do
+for test in eh rtti seh; do
     for runtime in msvcr80 msvcr90 msvcr100 msvcr110 msvcr120 vcruntime140; do
         flags=(-DMAST)
         [ $runtime = vcruntime140 ] && flags=(-DLOCAL_NEW)
+        [ $test = seh ] && flags+=(-fasync-exceptions)
         "$clang" --target=x86_64-pc-windows-msvc -O2 -fexceptions -fcxx-exceptions -fms-extensions "${flags[@]}" \
             -c "$here/$test.cpp" -o "$out/$test-$runtime.o"
         names=($(needs "$out/$test-$runtime.o"))

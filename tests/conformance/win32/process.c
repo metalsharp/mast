@@ -59,6 +59,11 @@ static void times(void) {
       FOR(RoInitialize); CASE("RO_INIT_MULTITHREADED"); IS("result", RoInitialize(1), 0); RoUninitialize();
       { u64 header[6] = {48}; FOR(TraceEvent); CASE("no session enabled"); IS("result", TraceEvent(0, header), 6);
         FOR(GetTraceEnableLevel); CASE("no session enabled"); LAST(GetTraceEnableLevel(0), 0, 6); }
+      { u32 high = 7; FOR(GetCompressedFileSizeW); CASE("a file that isn't there"); LAST(GetCompressedFileSizeW(L"no such file.txt", &high), INVALID_SIZE, ERROR_FILE_NOT_FOUND);
+        FOR(FindFirstChangeNotificationW); CASE("the current folder"); HANDLE c = FindFirstChangeNotificationW(L".", 0, 1); TRUE_("a handle", c != INVALID && c != 0);
+        CASE("no filter"); LAST(FindFirstChangeNotificationW(L".", 0, 0), INVALID, ERROR_INVALID_PARAMETER);
+        FOR(FindCloseChangeNotification); CASE("its handle"); LAST(FindCloseChangeNotification(c), 1, ANY);
+        FOR(LsaNtStatusToWinError); CASE("STATUS_ACCESS_DENIED"); IS("result", LsaNtStatusToWinError(0xC0000022), 5); }
       FOR(GetCurrentUmsThread); CASE("no UMS thread"); LAST(GetCurrentUmsThread(), 0, ANY);
       unsigned char ideal[4] = {9, 9, 9, 9}; FOR(GetThreadIdealProcessorEx); CASE("this thread"); LAST(GetThreadIdealProcessorEx(GetCurrentThread(), (void *)ideal), 1, ANY); IS("Group", ideal[0] | ideal[1] << 8, 0); }
 }

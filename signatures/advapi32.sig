@@ -43,6 +43,13 @@ CryptEnumProvidersA bool(u32,ptr,u32,ptr,ptr,ptr) implemented
 CryptGetProvParam bool(u64,u32,ptr,ptr,u32) implemented
 CryptGetDefaultProviderW bool(u32,ptr,u32,ptr,ptr) implemented
 
+module advapi ntsecapi
+LsaOpenPolicy u32(ptr,ptr,u32,ptr) partial
+LsaClose u32(ptr) implemented
+LsaAddAccountRights u32(ptr,ptr,ptr,u32) partial
+LsaRemoveAccountRights u32(ptr,ptr,bool,ptr,u32) partial
+LsaNtStatusToWinError u32(u32) partial
+
 module advapi evntrace
 RegisterTraceGuidsW u32(ptr,ptr,ptr,u32,ptr,wstr,wstr,ptr) implemented
 RegisterTraceGuidsA u32(ptr,ptr,ptr,u32,ptr,str,str,ptr) implemented

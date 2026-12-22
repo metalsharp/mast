@@ -253,6 +253,39 @@ pub fn set_attributes<S: Sys>(s: &S, name: Wide, bits: u64) -> Answer {
     object::close(s, h);
     settle(s, r)
 }
+/// GetCompressedFileSize: a Mac's files aren't compressed as NTFS's can be, so a file's size on disk is told as its
+/// size. INVALID_FILE_SIZE with an error for one that isn't there.
+fn compressed_size<S: Sys>(s: &S, name: Wide, high: u64) -> Answer {
+    match found(s, name) {
+        Ok(f) => {
+            if high != 0 { s.w32(high, f.stat.size >> 32)?; }
+            if f.stat.size & 0xFFFFFFFF == 0xFFFFFFFF { set_last_error(s, 0); }
+            Ok(f.stat.size & 0xFFFFFFFF)
+        }
+        Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) }
+    }
+}
+pub fn GetCompressedFileSizeW<S: Sys>(s: &S, name: u64, high: u64) -> Answer { let w = name_of(s, name, false)?; compressed_size(s, w, high) }
+pub fn GetCompressedFileSizeA<S: Sys>(s: &S, name: u64, high: u64) -> Answer { let w = name_of(s, name, true)?; compressed_size(s, w, high) }
+/// FindFirstChangeNotification. Partial: the folder is checked and the handle is an event that nothing sets, so a
+/// program waiting on it hears of no change, and sees changes when it looks at the folder again.
+fn change_notification<S: Sys>(s: &S, name: Wide, filter: u64) -> Answer {
+    if filter & 0xFFFFFFFF == 0 || filter & !0x17F & 0xFFFFFFFF != 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    match found(s, name) {
+        Ok(f) => if file::attributes(s, f.root, &f.stat) & 0x10 == 0 { fail(s, 267)?; return Ok(0xFFFFFFFFFFFFFFFF); },
+        Err(e) => { refuse(s, e)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    }
+    let h = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?;
+    Ok(if h == 0 { 0xFFFFFFFFFFFFFFFF } else { h })
+}
+pub fn FindFirstChangeNotificationW<S: Sys>(s: &S, name: u64, _subtree: u64, filter: u64) -> Answer { let w = name_of(s, name, false)?; change_notification(s, w, filter) }
+pub fn FindFirstChangeNotificationA<S: Sys>(s: &S, name: u64, _subtree: u64, filter: u64) -> Answer { let w = name_of(s, name, true)?; change_notification(s, w, filter) }
+pub fn FindNextChangeNotification<S: Sys>(s: &S, h: u64) -> Answer {
+    match object::get(s, h, object::EVENT) { Ok(_) => Ok(1), Err(e) => refuse(s, e) }
+}
+pub fn FindCloseChangeNotification<S: Sys>(s: &S, h: u64) -> Answer {
+    match object::get(s, h, object::EVENT) { Ok(_) => CloseHandle(s, h), Err(e) => refuse(s, e) }
+}
 pub fn SetFileAttributesW<S: Sys>(s: &S, name: u64, bits: u64) -> Answer { let w = name_of(s, name, false)?; set_attributes(s, w, bits) }
 pub fn SetFileAttributesA<S: Sys>(s: &S, name: u64, bits: u64) -> Answer { let w = name_of(s, name, true)?; set_attributes(s, w, bits) }
 
@@ -395,6 +428,29 @@ pub fn FindNextFileW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h,
 pub fn FindNextFileA<S: Sys>(s: &S, h: u64, to: u64) -> Answer { find_next(s, h, to, true) }
 pub fn FindClose<S: Sys>(s: &S, h: u64) -> Answer {
     match object::get(s, h, FIND) { Ok(f) => { object::close(s, peek(f + OPEN_FOLDER)); object::close(s, h); Ok(1) } Err(_) => refuse(s, INVALID_HANDLE) }
+}
+/// FindFirstStreamW, whose handle FindClose closes. A file has its data and no other stream, `::$DATA`, and a folder
+/// has none, which is ERROR_HANDLE_EOF. The search's object has no folder open, so the FindNextFile calls refuse it.
+pub fn FindFirstStreamW<S: Sys>(s: &S, name: u64, level: u64, to: u64, flags: u64) -> Answer {
+    const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+    if level & 0xFFFFFFFF != 0 || flags & 0xFFFFFFFF != 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(NONE); }
+    let w = name_of(s, name, false)?;
+    let f = match found(s, w) { Ok(f) => f, Err(e) => { refuse(s, e)?; return Ok(NONE); } };
+    if file::attributes(s, f.root, &f.stat) & 0x10 != 0 { fail(s, 38)?; return Ok(NONE); }
+    // WIN32_FIND_STREAM_DATA: the size, then 296 units of name.
+    let p = s.span(to, 600, WRITE)?;
+    fill(p, 0, 600);
+    poke(p, f.stat.size);
+    let mut b = Buffer::new(s);
+    b.text(b"::$DATA");
+    let text = b.ended();
+    for i in 0..7u64 { poke16(p + 8 + 2 * i, peek8(text + i)); }
+    let find = object::new(FIND);
+    poke(find + OPEN_FOLDER, 0);
+    object::open(s, find)
+}
+pub fn FindNextStreamW<S: Sys>(s: &S, h: u64, _to: u64) -> Answer {
+    match object::get(s, h, FIND) { Ok(_) => fail(s, 38), Err(_) => refuse(s, INVALID_HANDLE) }
 }
 
 pub fn GetFileInformationByHandle<S: Sys>(s: &S, h: u64, to: u64) -> Answer {

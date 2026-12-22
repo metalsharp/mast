@@ -18,6 +18,7 @@ SHGetPathFromIDListA bool(ptr,ptr) implemented
 SHGetPathFromIDListEx bool(ptr,ptr,u32,u32) implemented
 SHGetFolderLocation i32(handle,i32,handle,u32,ptr) implemented
 SHGetSpecialFolderLocation i32(handle,i32,ptr) implemented
+SHGetDesktopFolder i32(ptr) partial
 SHParseDisplayName i32(wstr,ptr,ptr,u32,ptr) implemented
 SHBrowseForFolderW ptr(ptr) implemented
 SHBrowseForFolderA ptr(ptr) implemented

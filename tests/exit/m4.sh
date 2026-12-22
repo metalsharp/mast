@@ -19,6 +19,7 @@ fail() { echo "FAIL: $*"; failed=$((failed + 1)); }
 for need in "$downloads/notepadpp/portable/notepad++.exe" "$downloads/putty/putty.exe" "$downloads/7zip/7z-x64.exe"; do
     [ -f "$need" ] || { echo "m4 exit test: $need is missing"; exit 1; }
 done
+command -v 7zz > /dev/null || { echo "m4 exit test: the Mac's 7-Zip (7zz) checks the archive, and it isn't installed"; exit 1; }
 # Each program in a container of its own, its windows' keys from a script, and its panels answered in turn.
 run_app() { # name, script, panel answers, then the .exe, as Finder gives it to Mast.app
     local name=$1 script=$2 answers=$3 exe=$4
@@ -49,7 +50,11 @@ key ctrl+o
 wait 2500
 window notes.txt
 key ctrl+end
-type Added in Notepad++ under Mast\n
+type Added in Notepad++
+away
+wait 500
+back
+type  under Mast\n
 key ctrl+s
 wait 1500
 snap SNAP/npp-edited.png
@@ -73,7 +78,11 @@ cat > "$out/scripts/putty.txt" <<'EOF'
 window PuTTY Configuration
 wait 2500
 log started
-type mast.example
+type mast.ex
+away
+wait 500
+back
+type ample
 key alt+e
 type mast session
 key alt+v
@@ -85,11 +94,20 @@ EOF
 sed -i '' "s|SNAP|$PWD/$out|" "$out/scripts/putty.txt"
 cp "$downloads/putty/putty.exe" "$out/putty.exe"
 run_app putty "$PWD/$out/scripts/putty.txt" "" "$PWD/$out/putty.exe"
-container=$(ls -d "$out/containers"/*/ 2>/dev/null | while read -r c; do grep -rl "mast session" "$c" 2>/dev/null | head -1; done | head -1)
-[ -n "$container" ] || fail "PuTTY didn't save its session: no container has it"
+# PuTTY keeps sessions under HKCU\Software\SimonTatham\PuTTY\Sessions, a space in the name as %20; the container's
+# registry holds names and texts in UTF-16.
+saved=$(for r in "$out/containers"/*/.mast.registry; do
+    [ -f "$r" ] && python3 -I -c 'import sys; t = open(sys.argv[1], "rb").read().decode("utf-16-le", "replace")
+k = t.find("PuTTY\\Sessions\\mast%20session"); print("yes" if k >= 0 and "mast.example" in t[k:k + 400] else "")' "$r"
+done)
+case "$saved" in *yes*) ;; *) fail "PuTTY didn't save its session: no container's registry has it" ;; esac
 cat > "$out/scripts/putty2.txt" <<'EOF'
 window PuTTY Configuration
 wait 2500
+key alt+e
+type mast session
+key alt+l
+wait 1000
 snap SNAP/putty-loaded.png
 log loaded
 key escape
@@ -118,19 +136,58 @@ run_app 7z-setup "$PWD/$out/scripts/7z-setup.txt" "" "$PWD/$out/7z-setup.exe"
 fm=$(ls -d "$out/apps"/*"7-Zip File Manager"*.app 2>/dev/null | head -1)
 [ -n "$fm" ] || fail "7-Zip's installer made no app of its File Manager: $(ls "$out/apps")"
 if [ -n "$fm" ]; then
-    printf 'packed by 7-Zip under Mast\n' > "$out/mac/pack me.txt"
+    # The File Manager, from the Mac app the installer made: it opens Documents, selects a file and presses Add, which
+    # starts 7zG.exe with its Add to Archive dialog, which the second script, for 7zG's process alone, accepts. The
+    # Mac's 7-Zip then tests the archive and reads the file back from it.
+    container=$(dirname "$(dirname "$(ls "$out/containers"/*/"Program Files/7-Zip/7zFM.exe" | head -1)")")
+    container=$(dirname "$container")
+    docs="$container/Users/User/Documents"
+    mkdir -p "$docs"
+    rm -f "$docs/pack me.7z"
+    printf 'packed by 7-Zip under Mast\n' > "$docs/pack me.txt"
     cat > "$out/scripts/7z.txt" <<'EOF'
-window 7-Zip
+program File Manager
+window
 wait 3000
 log started
+key home
+key down
+key enter
+wait 2000
+key home
+wait 800
 snap SNAP/7zfm.png
+click 22 45
+wait 8000
+log added
 key alt+f4
 wait 2000
 EOF
-    sed -i '' "s|SNAP|$PWD/$out|" "$out/scripts/7z.txt"
-    MAST_INPUT_SCRIPT="$PWD/$out/scripts/7z.txt" MAST_INPUT_LOG="$PWD/$out/7z.log" MAST_CONTAINERS="$PWD/$out/containers" \
-        MAST_BUNDLES="$PWD/$out/apps" MAST_APP_LOG="$PWD/$out/7z-app.log" timeout 240 "$fm/Contents/MacOS/$(defaults read "$PWD/$fm/Contents/Info" CFBundleExecutable)"
-    grep -q "^done " "$out/7z.log" 2>/dev/null || fail "7-Zip: the script didn't finish: $(cat "$out/7z.log" 2>/dev/null)"
+    cat > "$out/scripts/7zg.txt" <<'EOF'
+program 7-Zip GUI
+window Add to Archive
+wait 1500
+snap SNAP/7z-add.png
+log adding
+key enter
+wait 5000
+EOF
+    sed -i '' "s|SNAP|$PWD/$out|" "$out/scripts/7z.txt" "$out/scripts/7zg.txt"
+    rm -f "$out/7z.log"
+    MAST_INPUT_SCRIPT="$PWD/$out/scripts/7z.txt|$PWD/$out/scripts/7zg.txt" MAST_INPUT_LOG="$PWD/$out/7z.log" \
+        MAST_ALERT_LOG="$PWD/$out/7z-alerts.log" MAST_CONTAINERS="$PWD/$out/containers" MAST_BUNDLES="$PWD/$out/apps" \
+        MAST_APP_LOG="$PWD/$out/7z-app.log" timeout 240 "$fm/Contents/MacOS/$(defaults read "$PWD/$fm/Contents/Info" CFBundleExecutable)"
+    for step in started adding added; do
+        grep -q "^log $step " "$out/7z.log" 2>/dev/null || fail "7-Zip: the script didn't reach $step: $(cat "$out/7z.log" 2>/dev/null)"
+    done
+    ! grep -q "^failed " "$out/7z.log" 2>/dev/null || fail "7-Zip: a step failed: $(grep "^failed " "$out/7z.log")"
+    [ -s "$out/7z-alerts.log" ] && fail "7-Zip: it showed a message: $(head -c 400 "$out/7z-alerts.log")"
+    if [ -f "$docs/pack me.7z" ]; then
+        7zz t "$docs/pack me.7z" > /dev/null 2>&1 || fail "7-Zip: the Mac's 7-Zip finds the archive broken"
+        [ "$(7zz e -so "$docs/pack me.7z" "pack me.txt" 2>/dev/null)" = "packed by 7-Zip under Mast" ] || fail "7-Zip: the archive doesn't hold the file"
+    else
+        fail "7-Zip: no archive in Documents: $(ls "$docs")"
+    fi
 fi
 echo "m4 exit test: $failed failed"
 exit $failed

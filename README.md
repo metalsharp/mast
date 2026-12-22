@@ -5,11 +5,13 @@ their x86-64 code to arm64, and answers their Windows API calls with arm64 code 
 and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code and never Rosetta.
 
 The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestones
-M0 to M2 of it, and M3 waiting for the owner's word: the foundations; console programs for x86-64 run in containers;
+M0 to M2 of it, and M3 and M4 waiting for the owner's word: the foundations; console programs for x86-64 run in containers;
 a translator, ahead of time and just in time, with a simulation theorem for its register templates, that runs a
 Windows build of Clang, 7-Zip's command line and zstd; and threads, processes, pipes, sockets and guest JIT engines,
-which run Node.js with worker threads, LuaJIT and PyPy. [What M0 showed](docs/m0.md),
-[what M1 has and lacks](docs/m1.md), [what M2 has and lacks](docs/m2.md), [what M3 has and lacks](docs/m3.md).
+which run Node.js with worker threads, LuaJIT and PyPy; and windows, dialogs, the shell and Mac apps for installed
+programs, with which Notepad++, PuTTY and 7-Zip open, edit and save. [What M0 showed](docs/m0.md),
+[what M1 has and lacks](docs/m1.md), [what M2 has and lacks](docs/m2.md), [what M3 has and lacks](docs/m3.md),
+[what M4 has and lacks](docs/m4.md), [where windows differ](docs/deviations.md).
 
 ```sh
 build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
@@ -17,7 +19,7 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, con
 
 | Folder | What it has |
 | --- | --- |
-| `runtime/` | The loader, the NT layer and the Windows API of Tier 0, in Rattle, and its tests under fake effects |
+| `runtime/` | The loader, the NT layer and the Windows API of Tiers 0 and 1, in Rattle, and its tests under fake effects |
 | `cpu/` | The interpreter of x86-64 code and the translator to arm64, in Rattle, the decode tables from Rattle's x86 model, the tests, and the simulation theorem in Lean (`cpu/proof`) |
 | `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; and how the framework is put together |
 | `include/` | `mast.h`, the framework's C API |
@@ -61,6 +63,10 @@ tests/threads/run.sh 1            # threads, waits, pools, fibers, and the code 
 tests/processes/run.sh            # child processes, pipes, cmd.exe
 tests/sockets/run.sh              # Windows Sockets
 tests/stress/run.sh 3             # M3's exit test: Node.js, LuaJIT and PyPy, three rounds
+tests/gui/run.sh                  # windows, controls, dialogs, the shell, embedding, Mac apps for programs
+tests/cxx/run.sh                  # C++ of every Visual C++ runtime from 2005 on
+tests/sandbox/run.sh              # an app in the App Sandbox that runs a program
+tests/exit/m4.sh                  # M4's exit test: Notepad++, PuTTY and 7-Zip through Mast.app
 tests/speed/budgets.sh            # the speed budgets, measured
 api-layer/build.sh api-layer/m0   # a Windows API function in Rattle, to build/m0.o
 api-layer/build.sh api-layer/numbers

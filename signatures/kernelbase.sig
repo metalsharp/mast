@@ -230,6 +230,12 @@ SetFileTime bool(handle,ptr,ptr,ptr) partial
 GetFileAttributesW u32(wstr) implemented
 GetFileAttributesA u32(str) implemented
 GetFileAttributesExW bool(wstr,u32,ptr) implemented
+GetCompressedFileSizeW u32(wstr,ptr) implemented
+GetCompressedFileSizeA u32(str,ptr) implemented
+FindFirstChangeNotificationW handle(wstr,bool,u32) partial
+FindFirstChangeNotificationA handle(str,bool,u32) partial
+FindNextChangeNotification bool(handle) partial
+FindCloseChangeNotification bool(handle) implemented
 GetFileAttributesExA bool(str,u32,ptr) implemented
 SetFileAttributesW bool(wstr,u32) partial
 SetFileAttributesA bool(str,u32) partial
@@ -516,8 +522,8 @@ SetFileApisToOEM void() partial
 SetFileApisToANSI void() implemented
 AreFileApisANSI bool() partial
 MoveFileWithProgressW bool(wstr,wstr,ptr,ptr,u32) partial winbase
-FindFirstStreamW handle(wstr,u32,ptr,u32) stub 0xFFFFFFFFFFFFFFFF 1
-FindNextStreamW bool(handle,ptr) stub 0 38
+FindFirstStreamW handle(wstr,u32,ptr,u32) implemented
+FindNextStreamW bool(handle,ptr) implemented
 
 module k_files ioapiset
 DeviceIoControl bool(handle,u32,ptr,u32,ptr,u32,ptr,ptr) partial
