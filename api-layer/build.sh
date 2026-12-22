@@ -21,6 +21,11 @@ export RATTLE_STACK_PAGES="${RATTLE_STACK_PAGES:-1024}"
 # Each run of antt that writes arm64 code loads the whole program first, about 1.6 s and 1 GB, and then takes about
 # 4 ms an item: 120 items a run make that step about five times faster than 24, at about 1.3 GB a run.
 export RATTLE_ARM64_BATCH="${RATTLE_ARM64_BATCH:-120}"
+# Each process that translates a batch of the runtime loads all of its names, at up to 7.5 GB, and antt's own limit of
+# its memory works on Linux only. So as many run at once as the Mac's memory holds beside everything else: with 8 on
+# a Mac of 16 GB, its window server stopped answering and macOS restarted it.
+export MIR_JOBS="${MIR_JOBS:-$((($(sysctl -n hw.memsize) >> 30) / 12))}"
+[ "$MIR_JOBS" -gt 0 ] || MIR_JOBS=1
 # A build in which an item of the crate's own was skipped stops before its code is made.
 export RATTLE_STOP_ON_SKIP="${RATTLE_STOP_ON_SKIP-$name::}"
 core="$root/build/stage0-core"
