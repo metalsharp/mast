@@ -123,25 +123,32 @@ const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 0x102;
 const INVALID: u64 = 0xFFFFFFFFFFFFFFFF;
 
-fn new_pool() -> u64 {
-    let p = keep(POOL_SIZE);
+/// The memory of what the program has an address of: a pool, an item, a group, a queue, a callback's record. A 32-bit
+/// program's addresses have 4 bytes, so there it is the guest's.
+fn record<S: Sys>(s: &S, size: u64) -> u64 { if s.narrow() { crate::process::guest_keep(s, size) } else { keep(size) } }
+fn drop_record<S: Sys>(s: &S, at: u64) { if s.small(at) { crate::heap::free(s, s.p(HEAP), at); } else { give_back(at); } }
+
+fn new_pool<S: Sys>(s: &S) -> u64 {
+    let p = record(s, POOL_SIZE);
+    if p == 0 { return 0; }
     poke(p + MOST, 512);
     p
 }
 fn default_pool<S: Sys>(s: &S) -> u64 {
-    if s.p(POOL) == 0 { s.set_p(POOL, new_pool()); }
+    if s.p(POOL) == 0 { s.set_p(POOL, new_pool(s)); }
     s.p(POOL)
 }
 
 /// The pool and cleanup group of a TP_CALLBACK_ENVIRON, and its callback for callbacks that a group cancels.
 fn environment<S: Sys>(s: &S, at: u64) -> Result<(u64, u64, u64), Fault> {
     if at == 0 { return Ok((default_pool(s), 0, 0)); }
-    let pool = s.r64(at + 8)?;
-    Ok((if pool == 0 { default_pool(s) } else { pool }, s.r64(at + 16)?, s.r64(at + 24)?))
+    let word = s.word(at);
+    let pool = s.rp(at + word)?;
+    Ok((if pool == 0 { default_pool(s) } else { pool }, s.rp(at + 2 * word)?, s.rp(at + 3 * word)?))
 }
 
 fn new_item<S: Sys>(s: &S, kind: u64, function: u64, context: u64, pool: u64, group: u64, cancel: u64) -> u64 {
-    let item = keep(ITEM_SIZE);
+    let item = record(s, ITEM_SIZE);
     poke(item + KIND, kind);
     poke(item + FUNCTION, function);
     poke(item + CONTEXT, context);
@@ -154,7 +161,6 @@ fn new_item<S: Sys>(s: &S, kind: u64, function: u64, context: u64, pool: u64, gr
         poke(item + GROUP_NEXT, peek(group));
         poke(group, item);
     }
-    let _ = s.t(PROCESS);
     item
 }
 
@@ -236,7 +242,7 @@ pub fn work<S: Sys>(s: &S) -> Answer {
 /// Runs a callback of the item in this thread.
 fn run<S: Sys>(s: &S, item: u64, result: u64) -> Result<(), Fault> {
     poke(item + RUNNING, peek(item + RUNNING) + 1);
-    let n = keep(INSTANCE_SIZE);
+    let n = record(s, INSTANCE_SIZE);
     poke(n + N_ITEM, item);
     let before = s.t(CALLBACK);
     s.set_t(CALLBACK, n);
@@ -264,7 +270,7 @@ fn returned<S: Sys>(s: &S, n: u64) -> Result<(), Fault> {
     if peek(n + N_EVENT) != 0 { crate::nt::set_event(s, peek(n + N_EVENT), 1, 0)?; }
     if peek(n + N_LIBRARY) != 0 { crate::k_base::FreeLibrary(s, peek(n + N_LIBRARY))?; }
     if peek(n + N_LOOSE) == 0 { poke(item + RUNNING, peek(item + RUNNING) - 1); }
-    give_back(n);
+    drop_record(s, n);
     finished(s, item);
     Ok(())
 }
@@ -294,7 +300,7 @@ fn finished<S: Sys>(s: &S, item: u64) {
         while peek(at) != 0 && peek(at) != item { at = peek(at) + QUEUE_NEXT; }
         if peek(at) == item { poke(at, peek(item + QUEUE_NEXT)); }
     }
-    give_back(item);
+    drop_record(s, item);
 }
 
 /// Waits until no callback of the item is queued or runs, after taking those that are queued out if `cancel`.
@@ -437,7 +443,7 @@ fn units_of<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> {
 
 // What kernelbase exports: the pools of Vista.
 
-pub fn CreateThreadpool<S: Sys>(_s: &S, _reserved: u64) -> Answer { Ok(new_pool()) }
+pub fn CreateThreadpool<S: Sys>(s: &S, _reserved: u64) -> Answer { let p = new_pool(s); if p == 0 { fail(s, 8) } else { Ok(p) } }
 /// CloseThreadpool: its workers end once they have nothing to do.
 pub fn CloseThreadpool<S: Sys>(s: &S, pool: u64) -> Answer {
     if pool == 0 || pool == s.p(POOL) { return Ok(0); }
@@ -562,7 +568,7 @@ pub fn CloseThreadpoolIo<S: Sys>(s: &S, io: u64) -> Answer {
     Ok(0)
 }
 
-pub fn CreateThreadpoolCleanupGroup<S: Sys>(_s: &S) -> Answer { Ok(keep(8)) }
+pub fn CreateThreadpoolCleanupGroup<S: Sys>(s: &S) -> Answer { let g = record(s, 8); if g == 0 { fail(s, 8) } else { Ok(g) } }
 /// CloseThreadpoolCleanupGroupMembers: each member stops, its callbacks run or, if `cancel`, those that are queued
 /// don't, and it closes. The group's callback hears of each member whose callbacks it cancelled.
 pub fn CloseThreadpoolCleanupGroupMembers<S: Sys>(s: &S, group: u64, cancel: u64, context: u64) -> Answer {
@@ -579,7 +585,7 @@ pub fn CloseThreadpoolCleanupGroupMembers<S: Sys>(s: &S, group: u64, cancel: u64
     }
     Ok(0)
 }
-pub fn CloseThreadpoolCleanupGroup<S: Sys>(_s: &S, group: u64) -> Answer { give_back(group); Ok(0) }
+pub fn CloseThreadpoolCleanupGroup<S: Sys>(s: &S, group: u64) -> Answer { drop_record(s, group); Ok(0) }
 
 // What a callback asks to have done when it returns.
 pub fn SetEventWhenCallbackReturns<S: Sys>(_s: &S, n: u64, event: u64) -> Answer { poke(n + N_EVENT, event); Ok(0) }
@@ -618,7 +624,7 @@ pub fn QueueUserWorkItem<S: Sys>(s: &S, function: u64, context: u64, flags: u64)
 
 /// RegisterWaitForSingleObject: the wait's handle goes to `out`.
 pub fn RegisterWaitForSingleObject<S: Sys>(s: &S, out: u64, h: u64, function: u64, context: u64, time: u64, flags: u64) -> Answer {
-    s.span(out, 8, WRITE)?;
+    s.span(out, s.word(out), WRITE)?;
     let o = match object::any(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
     if !object::listed(o) { return fail(s, 6); }
     let item = new_item(s, OLD_WAIT, function, context, default_pool(s), 0, 0);
@@ -628,7 +634,7 @@ pub fn RegisterWaitForSingleObject<S: Sys>(s: &S, out: u64, h: u64, function: u6
     poke(item + TIMEOUT, sync::milliseconds(time));
     poke(item + WAIT_END, sync::deadline(s, sync::milliseconds(time)));
     arm(s, item, true);
-    s.w64(out, item)?;
+    s.wp(out, item)?;
     Ok(1)
 }
 pub fn UnregisterWait<S: Sys>(s: &S, item: u64) -> Answer { UnregisterWaitEx(s, item, 0) }
@@ -649,10 +655,10 @@ pub fn UnregisterWaitEx<S: Sys>(s: &S, item: u64, event: u64) -> Answer {
 }
 
 /// A timer queue: its first timer.
-pub fn CreateTimerQueue<S: Sys>(_s: &S) -> Answer { Ok(keep(8)) }
+pub fn CreateTimerQueue<S: Sys>(s: &S) -> Answer { let q = record(s, 8); if q == 0 { fail(s, 8) } else { Ok(q) } }
 fn queue_of<S: Sys>(s: &S, queue: u64) -> u64 {
     if queue != 0 { return queue; }
-    if s.p(TIMER_QUEUE) == 0 { s.set_p(TIMER_QUEUE, keep(8)); }
+    if s.p(TIMER_QUEUE) == 0 { s.set_p(TIMER_QUEUE, record(s, 8)); }
     s.p(TIMER_QUEUE)
 }
 fn set_old_timer<S: Sys>(s: &S, item: u64, due: u64, period: u64) {
@@ -661,7 +667,7 @@ fn set_old_timer<S: Sys>(s: &S, item: u64, due: u64, period: u64) {
     arm(s, item, false);
 }
 pub fn CreateTimerQueueTimer<S: Sys>(s: &S, out: u64, queue: u64, function: u64, context: u64, due: u64, period: u64, flags: u64) -> Answer {
-    s.span(out, 8, WRITE)?;
+    s.span(out, s.word(out), WRITE)?;
     let queue = queue_of(s, queue);
     let item = new_item(s, OLD_TIMER, function, context, default_pool(s), 0, 0);
     poke(item + FLAGS, flags & 0xFFFFFFFF);
@@ -669,7 +675,7 @@ pub fn CreateTimerQueueTimer<S: Sys>(s: &S, out: u64, queue: u64, function: u64,
     poke(item + QUEUE_NEXT, peek(queue));
     poke(queue, item);
     set_old_timer(s, item, due, if flags & ONLY_ONCE != 0 { 0 } else { period });
-    s.w64(out, item)?;
+    s.wp(out, item)?;
     Ok(1)
 }
 pub fn ChangeTimerQueueTimer<S: Sys>(s: &S, _queue: u64, item: u64, due: u64, period: u64) -> Answer {
@@ -690,7 +696,7 @@ pub fn DeleteTimerQueueEx<S: Sys>(s: &S, queue: u64, event: u64) -> Answer {
         if peek(item + RUNNING) != 0 || peek(item + PENDING) != 0 { busy = true; }
         UnregisterWaitEx(s, item, event)?;
     }
-    if queue != s.p(TIMER_QUEUE) { give_back(queue); }
+    if queue != s.p(TIMER_QUEUE) { drop_record(s, queue); }
     if event != 0 && event != INVALID && !busy { crate::nt::set_event(s, event, 1, 0)?; }
     if busy && event == 0 { return fail(s, 997); }
     Ok(1)

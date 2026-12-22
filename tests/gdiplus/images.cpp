@@ -157,7 +157,19 @@ static void effects() {
     // The picture for check.py has the ways to interpolate too.
     Canvas tiny(6, 6, 0xFFFFFF00); GdipFillRectangle(tiny.g, w, 0, 0, 3, 3); GpBrush *k = solid(0xFF004080); GdipFillRectangle(tiny.g, k, 3, 3, 3, 3); GdipDeleteBrush(k); static const InterpolationMode ways[] = { InterpolationModeNearestNeighbor, InterpolationModeBilinear, InterpolationModeBicubic, InterpolationModeHighQualityBilinear, InterpolationModeHighQualityBicubic }; for (int i = 0; i < 5; i++) { GdipSetInterpolationMode(sheet.g, ways[i]); OK(GdipDrawImageRectI(sheet.g, tiny.b, 5 + (3 + i) * 69, 74, 64, 64)); } save(sheet.b, L"images.png"); GdipDeleteBrush(w);
 }
+// Large bitmaps one after the other: a 32-bit program reaches the last pixel too, and what was locked goes away again.
+static void large() {
+    for (int i = 0; i < 40; i++) {
+        GpBitmap *b = nullptr; OK(GdipCreateBitmapFromScan0(4096, 2304, 0, PixelFormat32bppARGB, nullptr, &b)); if (!b) return;
+        for (PixelFormat f : { PixelFormat32bppARGB, PixelFormat24bppRGB }) {
+            BitmapData d = {}; OK(GdipBitmapLockBits(b, nullptr, ImageLockModeRead | ImageLockModeWrite, f, &d)); if (!d.Scan0) { GdipDisposeImage(b); return; }
+            BYTE *last = (BYTE *)d.Scan0 + 2303 * d.Stride + 4095 * (f == PixelFormat32bppARGB ? 4 : 3); last[0] = BYTE(i); last[1] = 2; last[2] = 3; if (f == PixelFormat32bppARGB) last[3] = 255;
+            OK(GdipBitmapUnlockBits(b, &d)); ARGB c = 0; OK(GdipBitmapGetPixel(b, 4095, 2303, &c)); SAME(c, 0xFF030200u | ARGB(i));
+        }
+        GdipDisposeImage(b);
+    }
+}
 int main() {
-    { Started s; formats(); converting(); files(); frames(); properties(); drawn(); attributes(); effects(); }
+    { Started s; large(); formats(); converting(); files(); frames(); properties(); drawn(); attributes(); effects(); }
     return done("images");
 }

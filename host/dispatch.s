@@ -66,6 +66,8 @@ Lcall:
     and w22, w22, #0x7FFFFFFF
     cbz w22, Ldone
 Lexport:
+    ldr x9, [x19, #CPU_NARROW]
+    cbnz x9, Lnarrow
     adrp x9, _mast_export_limit@PAGE
     ldr x9, [x9, _mast_export_limit@PAGEOFF]
     cmp x22, x9
@@ -93,6 +95,28 @@ _mast_returned:
 1:  ldr x9, [x19, #CPU_DIRECT_FRAME]
     cbz x9, Lrun
     b Ldirect_back
+
+// A 32-bit program's call: its arguments are on its stack, and all that it gets is in its registers afterwards.
+Lnarrow:
+    // 32-bit code leaves a function that Mast called by itself, with an exception or a longjmp: such runs are over when a
+    // call comes from above where they began, further than a function's own arguments reach.
+    ldr x9, [x19, #THREAD_FRAME]
+    ldr w12, [x19, #RSP]
+    mov x13, x9
+1:  ldp x10, x11, [x9, #RECORD_OUTER]
+    cbz x10, 2f
+    add x11, x11, #64
+    cmp x12, x11
+    b.ls 2f
+    mov x9, x10
+    b 1b
+2:  cmp x9, x13
+    b.eq 3f
+    bl Lover
+3:  mov x0, x19
+    mov x1, x22
+    bl _mast_enter_narrow
+    b _mast_returned
 
 // A function of a bridge's: the number has bit 30. mast_native lets the lock go while it runs.
 Lnative:
@@ -135,8 +159,40 @@ Lstopped:
     bl _mast_stopped
     b Lrun
 
+Lover:
+    // Goes back to the run whose record is in x9.
+    str x9, [x19, #THREAD_FRAME]
+    ldr x10, [x9, #RECORD_SCRATCH]
+    str x10, [x19, #THREAD_SCRATCH]
+    str xzr, [x19, #CPU_DIRECT_FRAME]
+    sub x29, x9, #64
+    mov sp, x29
+    ret
+
 Ldone:
+    // In a 32-bit program the function that returned may be that of an outer run, if the inner ones were left.
+    ldr x10, [x19, #CPU_NARROW]
+    cbz x10, 3f
+    ldr x9, [x19, #THREAD_FRAME]
+    ldr w12, [x19, #RSP]
+    mov x13, x9
+1:  ldr x10, [x9, #RECORD_OUTER]
+    cbz x10, 2f
+    ldr x11, [x10, #RECORD_RSP]
+    cmp x12, x11
+    b.ls 2f
+    mov x9, x10
+    b 1b
+2:  cmp x9, x13
+    b.eq 3f
+    bl Lover
+3:
+    // The result is in r10, or in ecx of a 32-bit program, whose edx is as the function left it.
+    ldr x10, [x19, #CPU_NARROW]
     ldr x9, [x19, #R10]
+    ldr x11, [x19, #RCX]
+    cmp x10, #0
+    csel x9, x9, x11, eq
     str x9, [x19, #RAX]
     ldp x9, x10, [sp, #64]
     str x9, [x19, #THREAD_FRAME]
@@ -266,11 +322,14 @@ _mast_direct:
     stp x10, x0, [sp, #DIRECT_OUTER]
     mov x9, sp
     str x9, [x19, #CPU_DIRECT_FRAME]
-    // As the syscall instruction does: RCX gets the next RIP and R11 RFLAGS.
+    // As the syscall instruction does: RCX gets the next RIP and R11 RFLAGS. In a 32-bit program neither changes.
+    ldr x9, [x19, #CPU_NARROW]
+    cbnz x9, 2f
     ldr x9, [sp, #DIRECT_NEXT]
-    str x9, [x19, #8]
+    str x9, [x19, #RCX]
     ldr x10, [x19, #CPU_FLAGS]
     str x10, [x19, #0x58]
+2:
     bl _mast_runtime_lock
     str xzr, [x19, #THREAD_IN_GUEST]
     ldr w22, [x19, #RAX]

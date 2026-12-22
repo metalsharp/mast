@@ -19,11 +19,11 @@ class MemoryLoader final : public Object<IDWriteInMemoryFontFileLoader> {
         Ref<IUnknown> owner;
     public:
         explicit Stream(const Kept &k) : data(k.data), owner(k.owner) {}
-        HRESULT ReadFileFragment(const void **start, uint64_t offset, uint64_t size, void **context) override {
+        HRESULT ReadFileFragment(mbi::out<const void *> start, uint64_t offset, uint64_t size, mbi::out<void *> context) override {
             if (!start || !context) return E_INVALIDARG;
             *start = *context = nullptr;
             if (offset > data->size || size > data->size - offset) return E_FAIL;
-            *start = data->at + offset;
+            *start = shown(data->at + offset, size);
             return S_OK;
         }
         void ReleaseFileFragment(void *) override {}
@@ -163,11 +163,11 @@ public:
         *out = new FontFile(Ref<IDWriteFontFileLoader>::share(loader), Bytes(static_cast<const uint8_t *>(key), static_cast<const uint8_t *>(key) + size));
         return S_OK;
     }
-    HRESULT CreateFontFace(UINT type, UINT count, void *const *files, UINT index, UINT simulations, IDWriteFontFace **out) override {
+    HRESULT CreateFontFace(UINT type, UINT count, mbi::in<IDWriteFontFile *, mbi::times(2)> files, UINT index, UINT simulations, IDWriteFontFace **out) override {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
-        if (!files || !count || !files[0] || simulations > 3 || type > 7) return E_INVALIDARG;
-        Ref<FontFile> f = own_file(static_cast<IDWriteFontFile *>(files[0]));
+        if (!files || !count || !files.to[0] || simulations > 3 || type > 7) return E_INVALIDARG;
+        Ref<FontFile> f = own_file(files.to[0]);
         FilePtr d;
         if (!f) return E_INVALIDARG;
         if (HRESULT r = f->load(d); r < 0) return r;
@@ -319,7 +319,7 @@ public:
 
     HRESULT CreateFontSetBuilder_1(IDWriteFontSetBuilder1 **out) override { return builder(out); }
     HRESULT CreateInMemoryFontFileLoader(IDWriteInMemoryFontFileLoader **out) override { if (!out) return E_INVALIDARG; *out = new MemoryLoader; return S_OK; }
-    HRESULT CreateHttpFontFileLoader(const WCHAR *, const WCHAR *, void **out) override { if (out) *out = nullptr; MISSING("IDWriteFactory5::CreateHttpFontFileLoader"); return E_NOTIMPL; }
+    HRESULT CreateHttpFontFileLoader(const WCHAR *, const WCHAR *, mbi::out<void *> out) override { if (out) *out = nullptr; MISSING("IDWriteFactory5::CreateHttpFontFileLoader"); return E_NOTIMPL; }
     UINT AnalyzeContainerType(const void *data, UINT size) override { return !data || size < 4 ? 0 : !memcmp(data, "wOFF", 4) ? 1 : !memcmp(data, "wOF2", 4) ? 2 : 0; }
     HRESULT UnpackFontFile(UINT type, const void *data, UINT size, IDWriteFontFileStream **out) override {
         if (!out) return E_INVALIDARG;

@@ -12,7 +12,7 @@ extern "C" int puts(const char *);
 extern "C" __declspec(dllimport) void exit(int);
 void *type_info_table[2] __asm__("??_7type_info@@6B@") = {0, 0};
 extern "C" int _fltused = 0;
-void operator delete(void *, unsigned long long) noexcept {}
+void operator delete(void *, decltype(sizeof 0)) noexcept {}
 
 // The standard's classes, as catch clauses name them: the order of their virtual functions is the standard's.
 namespace std {

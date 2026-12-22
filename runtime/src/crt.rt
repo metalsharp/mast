@@ -39,6 +39,10 @@ pub const OLD_IOB: u64 = 0x170;
 /// What _ungetch, or the second half of a console key, left for the next _getch and _getwch, with bit 32 set.
 pub const CONSOLE_BACK: u64 = 0x178;
 pub const CONSOLE_WIDE_BACK: u64 = 0x180;
+/// Where an old runtime's `_fmode` is.
+const OLD_FILE_MODE: u64 = 0x188;
+/// _set_output_format's.
+pub const OUTPUT_FORMAT: u64 = 0x190;
 
 // The guest's block.
 pub const ERRNO: u64 = 0x00;
@@ -115,7 +119,11 @@ pub fn mine<S: Sys>(s: &S) -> u64 {
     if s.t(CRT_OWN) == 0 { s.set_t(CRT_OWN, process::guest_keep(s, MINE_SIZE)); }
     s.t(CRT_OWN)
 }
-const MINE_SIZE: u64 = 0x700;
+const MINE_SIZE: u64 = 0x900;
+/// The digits of _ecvt and _fcvt, in the thread's block: a double's 309 before its point, and some more.
+const DIGITS: u64 = 0x700;
+pub const DIGITS_SIZE: u64 = 0x200;
+pub fn digits_buffer<S: Sys>(s: &S) -> u64 { mine(s) + DIGITS }
 pub fn guest<S: Sys>(s: &S, size: u64) -> u64 { process::guest_keep(s, size) }
 pub fn empty_buffer<S: Sys>(s: &S) -> u64 { shared(s) + STREAM_BUFFER }
 pub fn guest_free<S: Sys>(s: &S, at: u64) { if at != 0 { heap::free(s, s.p(HEAP), at); } }
@@ -193,13 +201,18 @@ pub fn perror<S: Sys>(s: &S, prefix: u64) -> Answer {
     crt_io::put_error(s, b.at, b.size);
     Ok(0)
 }
+/// How long a pointer of the program's is, and one of them in the runtime's own guest blocks.
+pub fn word<S: Sys>(s: &S) -> u64 { if s.narrow() { 4 } else { 8 } }
+pub fn peek_word<S: Sys>(s: &S, at: u64) -> u64 { if s.narrow() { peek32(at) } else { peek(at) } }
+pub fn poke_word<S: Sys>(s: &S, at: u64, value: u64) { if s.narrow() { poke32(at, value); } else { poke(at, value); } }
 pub fn __sys_nerr<S: Sys>(s: &S) -> Answer { poke32(shared(s) + NUMBERS, 43); Ok(shared(s) + NUMBERS) }
 pub fn __sys_errlist<S: Sys>(s: &S) -> Answer {
     let g = shared(s);
     if peek(g + NUMBERS + 8) == 0 {
         let list = guest(s, 8 * 44);
+        let w = word(s);
         let mut i = 0u64;
-        while i < 44 { let m = message(i); let at = guest(s, m.len() as u64 + 1); for k in 0..m.len() { poke8(at + k as u64, m[k] as u64); } poke(list + 8 * i, at); i += 1; }
+        while i < 44 { let m = message(i); let at = guest(s, m.len() as u64 + 1); for k in 0..m.len() { poke8(at + k as u64, m[k] as u64); } poke_word(s, list + w * i, at); i += 1; }
         poke(g + NUMBERS + 8, list);
     }
     Ok(peek(g + NUMBERS + 8))
@@ -215,10 +228,11 @@ pub fn _set_error_mode<S: Sys>(s: &S, way: u64) -> Answer { let old = c(s, ERROR
 
 // Functions for the end, in tables that the program or the runtime has: first, last and end.
 
-pub fn _initialize_onexit_table<S: Sys>(s: &S, t: u64) -> Answer { if t == 0 { return Ok(minus(1)); } if s.r64(t)? == s.r64(t + 16)? { s.clear(t, 24)?; } Ok(0) }
+pub fn _initialize_onexit_table<S: Sys>(s: &S, t: u64) -> Answer { if t == 0 { return Ok(minus(1)); } let w = s.word(t); if s.rp(t)? == s.rp(t + 2 * w)? { s.clear(t, 3 * w)?; } Ok(0) }
 pub fn _register_onexit_function<S: Sys>(s: &S, t: u64, f: u64) -> Answer {
     if t == 0 { return Ok(minus(1)); }
-    let (mut first, mut last, end) = (s.r64(t)?, s.r64(t + 8)?, s.r64(t + 16)?);
+    let w = s.word(t);
+    let (mut first, mut last, end) = (s.rp(t)?, s.rp(t + w)?, s.rp(t + 2 * w)?);
     if last == end {
         let n = last - first;
         let new = guest(s, 2 * n + 256);
@@ -226,32 +240,33 @@ pub fn _register_onexit_function<S: Sys>(s: &S, t: u64, f: u64) -> Answer {
         if n != 0 { copy(new, s.span(first, n, READ)?, n); guest_free(s, first); }
         first = new;
         last = new + n;
-        s.w64(t, first)?;
-        s.w64(t + 16, new + 2 * n + 256)?;
+        s.wp(t, first)?;
+        s.wp(t + 2 * w, new + 2 * n + 256)?;
     }
-    s.w64(last, f)?;
-    s.w64(t + 8, last + 8)?;
+    s.wp(last, f)?;
+    s.wp(t + w, last + w)?;
     Ok(0)
 }
 /// The last function runs first, and those that it adds run after it.
 pub fn _execute_onexit_table<S: Sys>(s: &S, t: u64) -> Answer {
     if t == 0 { return Ok(minus(1)); }
+    let w = s.word(t);
     loop {
-        let (first, last) = (s.r64(t)?, s.r64(t + 8)?);
+        let (first, last) = (s.rp(t)?, s.rp(t + w)?);
         if first == last { break; }
-        s.w64(t + 8, last - 8)?;
-        let f = s.r64(last - 8)?;
+        s.wp(t + w, last - w)?;
+        let f = s.rp(last - w)?;
         if f != 0 { s.call(f, &[])?; }
     }
-    guest_free(s, s.r64(t)?);
-    s.clear(t, 24)?;
+    guest_free(s, s.rp(t)?);
+    s.clear(t, 3 * w)?;
     Ok(0)
 }
 pub fn _crt_atexit<S: Sys>(s: &S, f: u64) -> Answer { _register_onexit_function(s, shared(s) + AT_EXIT, f) }
 pub fn _crt_at_quick_exit<S: Sys>(s: &S, f: u64) -> Answer { _register_onexit_function(s, shared(s) + AT_QUICK_EXIT, f) }
 pub fn _register_thread_local_exe_atexit_callback<S: Sys>(s: &S, f: u64) -> Answer { set_c(s, THREAD_EXIT, f); Ok(0) }
-pub fn _initterm<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let mut at = from; while at < to { let f = s.r64(at)?; if f != 0 { s.call(f, &[])?; } at += 8; } Ok(0) }
-pub fn _initterm_e<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let mut at = from; while at < to { let f = s.r64(at)?; if f != 0 { let r = s.call(f, &[])?; if r & 0xFFFFFFFF != 0 { return Ok(r); } } at += 8; } Ok(0) }
+pub fn _initterm<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let w = word(s); let mut at = from; while at < to { let f = s.rp(at)?; if f != 0 { s.call(f, &[])?; } at += w; } Ok(0) }
+pub fn _initterm_e<S: Sys>(s: &S, from: u64, to: u64) -> Answer { let w = word(s); let mut at = from; while at < to { let f = s.rp(at)?; if f != 0 { let r = s.call(f, &[])?; if r & 0xFFFFFFFF != 0 { return Ok(r); } } at += w; } Ok(0) }
 pub fn _cexit<S: Sys>(s: &S) -> Answer {
     let f = c(s, THREAD_EXIT);
     if f != 0 { set_c(s, THREAD_EXIT, 0); s.call(f, &[0, 0, 0])?; }
@@ -398,9 +413,10 @@ fn arguments<S: Sys>(s: &S, narrow: bool) -> Answer {
     let table = guest(s, 8 * n + 8);
     if table == 0 { return Ok(ENOMEM); }
     let mut i = 0u64;
-    while i < n { poke(table + 8 * i, lasting(s, Wide { at: peek(list + 16 * i), count: peek(list + 16 * i + 8) }, narrow)); i += 1; }
+    while i < n { poke_word(s, table + word(s) * i, lasting(s, Wide { at: peek(list + 16 * i), count: peek(list + 16 * i + 8) }, narrow)); i += 1; }
     poke32(g + ARGC, n);
     poke(place, table);
+    publish(s);
     Ok(0)
 }
 pub fn _configure_narrow_argv<S: Sys>(s: &S, _mode: u64) -> Answer { arguments(s, true) }
@@ -423,13 +439,14 @@ pub fn _get_wide_winmain_command_line<S: Sys>(s: &S) -> Answer { let at = peek(_
 fn program<S: Sys>(s: &S) -> Wide { let p = s.p(PARAMETERS); Wide { at: peek(p + 0x68), count: peek16(p + 0x60) / 2 } }
 pub fn __p__pgmptr<S: Sys>(s: &S) -> Answer { let at = shared(s) + PROGRAM; if peek(at) == 0 { poke(at, lasting(s, program(s), true)); } Ok(at) }
 pub fn __p__wpgmptr<S: Sys>(s: &S) -> Answer { let at = shared(s) + WPROGRAM; if peek(at) == 0 { poke(at, lasting(s, program(s), false)); } Ok(at) }
-pub fn _get_pgmptr<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let at = peek(__p__pgmptr(s)?); s.w64(to, at)?; Ok(0) }
-pub fn _get_wpgmptr<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let at = peek(__p__wpgmptr(s)?); s.w64(to, at)?; Ok(0) }
+pub fn _get_pgmptr<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let at = peek(__p__pgmptr(s)?); s.wp(to, at)?; Ok(0) }
+pub fn _get_wpgmptr<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return invalid(s, EINVAL, EINVAL); } let at = peek(__p__wpgmptr(s)?); s.wp(to, at)?; Ok(0) }
 
 /// Makes the table of one kind, or makes it again after a change. A text that is still the same stays where it is.
 fn table<S: Sys>(s: &S, narrow: bool) -> Result<u64, Fault> {
     let place = shared(s) + if narrow { ENVIRON } else { WENVIRON };
     let old = peek(place);
+    let unit = word(s);
     let mut list = Buffer::new(s);
     let mut at = process::environment(s);
     loop {
@@ -440,13 +457,14 @@ fn table<S: Sys>(s: &S, narrow: bool) -> Result<u64, Fault> {
         if w.get(0) == 61 { continue; }
         let mut found = 0u64;
         let mut i = old;
-        while found == 0 && old != 0 && s.r64(i)? != 0 {
-            let p = s.r64(i)?;
+        while found == 0 && old != 0 && s.rp(i)? != 0 {
+            let p = s.rp(i)?;
             let same = if narrow { let v = k_base::narrow_in(s, p)?; v.count == w.count && crate::own::same(v.at, w.at, 2 * w.count) } else { let v = s.wide(p)?; v.count == w.count && crate::own::same(v.at, w.at, 2 * w.count) };
             if same { found = p; }
-            i += 8;
+            i += unit;
         }
-        list.u64(if found != 0 { found } else { lasting(s, w, narrow) });
+        let one = if found != 0 { found } else { lasting(s, w, narrow) };
+        if unit == 4 { list.u32(one); } else { list.u64(one); }
     }
     list.u64(0);
     let new = guest(s, list.size);
@@ -470,8 +488,8 @@ fn main_arguments<S: Sys>(s: &S, count: u64, list: u64, environment: u64, narrow
     let g = shared(s);
     let e = if narrow { _get_initial_narrow_environment(s)? } else { _get_initial_wide_environment(s)? };
     s.w32(count, peek32(g + ARGC))?;
-    s.w64(list, peek(g + if narrow { ARGV } else { WARGV }))?;
-    s.w64(environment, e)?;
+    s.wp(list, peek(g + if narrow { ARGV } else { WARGV }))?;
+    s.wp(environment, e)?;
     Ok(0)
 }
 pub fn __getmainargs<S: Sys>(s: &S, count: u64, list: u64, environment: u64, _wild: u64, _info: u64) -> Answer { main_arguments(s, count, list, environment, true) }
@@ -486,23 +504,24 @@ pub fn _onexit<S: Sys>(s: &S, f: u64) -> Answer { Ok(if _crt_atexit(s, f)? == 0 
 /// kept as it comes; the DLLs of the Visual C++ runtimes give it encoded, and decode it when they run it.
 pub fn __dllonexit<S: Sys>(s: &S, f: u64, begin_at: u64, end_at: u64) -> Answer {
     if begin_at == 0 || end_at == 0 { return Ok(0); }
-    let (mut begin, mut end) = (s.r64(begin_at)?, s.r64(end_at)?);
+    let w = s.word(begin_at);
+    let (mut begin, mut end) = (s.rp(begin_at)?, s.rp(end_at)?);
     if begin == 0 || end < begin {
-        begin = calloc(s, 32, 8)?;
+        begin = calloc(s, 32, w)?;
         if begin == 0 { return Ok(0); }
         end = begin;
     }
     let room = match heap::size(s, s.p(HEAP), begin) { Some(n) => n, None => end - begin };
-    if end + 8 > begin + room {
+    if end + w > begin + room {
         let used = end - begin;
         let new = realloc(s, begin, if room < 256 { 512 } else { room * 2 })?;
         if new == 0 { return Ok(0); }
         begin = new;
         end = new + used;
     }
-    s.w64(end, f)?;
-    s.w64(begin_at, begin)?;
-    s.w64(end_at, end + 8)?;
+    s.wp(end, f)?;
+    s.wp(begin_at, begin)?;
+    s.wp(end_at, end + w)?;
     Ok(f)
 }
 /// Partial: the runtime's own locks. No thread of the guest runs beside another before threads come.
@@ -524,12 +543,13 @@ pub fn __p__wenviron<S: Sys>(s: &S) -> Answer { _get_initial_wide_environment(s)
 fn find<S: Sys>(s: &S, name: u64, narrow: bool) -> Answer {
     let wanted = if narrow { k_base::narrow_in(s, name)? } else { s.wide(name)? };
     let mut i = if narrow { _get_initial_narrow_environment(s)? } else { _get_initial_wide_environment(s)? };
-    while s.r64(i)? != 0 {
-        let p = s.r64(i)?;
+    let unit = word(s);
+    while s.rp(i)? != 0 {
+        let p = s.rp(i)?;
         let w = if narrow { k_base::narrow_in(s, p)? } else { s.wide(p)? };
         let n = process::name_end(w);
         if text::same(w.first(n), wanted) { return Ok(if narrow { let mut k = p; while s.r8(k)? != 61 { k += 1; } k + 1 } else { p + 2 * (n + 1) }); }
-        i += 8;
+        i += unit;
     }
     Ok(0)
 }
@@ -537,12 +557,12 @@ pub fn getenv<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return invali
 pub fn _wgetenv<S: Sys>(s: &S, name: u64) -> Answer { if name == 0 { return invalid(s, EINVAL, 0); } find(s, name, false) }
 fn getenv_to<S: Sys>(s: &S, needed: u64, to: u64, room: u64, name: u64, unit: u64) -> Answer {
     if needed == 0 || (to == 0) != (room == 0) || name == 0 { return invalid(s, EINVAL, EINVAL); }
-    s.w64(needed, 0)?;
+    s.wp(needed, 0)?;
     if room != 0 { s.clear(to, unit)?; }
     let at = find(s, name, unit == 1)?;
     if at == 0 { return Ok(0); }
     let n = s.length(at, unit)? + 1;
-    s.w64(needed, n)?;
+    s.wp(needed, n)?;
     if n > room { return Ok(ERANGE); }
     s.give(to, at, n * unit)?;
     Ok(0)
@@ -551,15 +571,15 @@ pub fn getenv_s<S: Sys>(s: &S, needed: u64, to: u64, room: u64, name: u64) -> An
 pub fn _wgetenv_s<S: Sys>(s: &S, needed: u64, to: u64, room: u64, name: u64) -> Answer { getenv_to(s, needed, to, room, name, 2) }
 fn dupenv<S: Sys>(s: &S, out: u64, count: u64, name: u64, unit: u64) -> Answer {
     if out == 0 || name == 0 { return invalid(s, EINVAL, EINVAL); }
-    s.w64(out, 0)?;
-    s.want64(count, 0)?;
+    s.wp(out, 0)?;
+    s.wantp(count, 0)?;
     let at = find(s, name, unit == 1)?;
     if at == 0 { return Ok(0); }
     let n = s.length(at, unit)? + 1;
     let to = guest(s, n * unit);
     s.give(to, at, n * unit)?;
-    s.w64(out, to)?;
-    s.want64(count, n)?;
+    s.wp(out, to)?;
+    s.wantp(count, n)?;
     Ok(0)
 }
 pub fn _dupenv_s<S: Sys>(s: &S, out: u64, count: u64, name: u64) -> Answer { dupenv(s, out, count, name, 1) }
@@ -569,6 +589,7 @@ fn put<S: Sys>(s: &S, name: Wide, value: Wide) -> Answer {
     process::set_variable(s, name, if value.count == 0 { None } else { Some(value) });
     if peek(shared(s) + ENVIRON) != 0 { table(s, true)?; }
     if peek(shared(s) + WENVIRON) != 0 { table(s, false)?; }
+    publish(s);
     Ok(0)
 }
 fn put_whole<S: Sys>(s: &S, w: Wide) -> Answer { let n = w.find(61); if n == 0 || n == w.count { return bad(s, EINVAL, minus(1)); } put(s, w.first(n), w.from(n + 1)) }
@@ -589,10 +610,11 @@ pub fn _resetstkoflw<S: Sys>(_s: &S) -> Answer { Ok(1) }
 
 // Memory.
 
-fn most_memory(n: u64) -> bool { n > 0xFFFFFFFFFFFFFFE0 }
+/// More than there can be: a size of a 32-bit program's has 32 bits, and a product of two may have more.
+fn most_memory<S: Sys>(s: &S, n: u64) -> bool { n > 0xFFFFFFE0 && (n > 0xFFFFFFFFFFFFFFE0 || s.narrow()) }
 pub fn get<S: Sys>(s: &S, size: u64, zero: bool) -> Answer {
     loop {
-        if !most_memory(size) { let at = heap::allocate(s, s.p(HEAP), size, zero); if at != 0 { return Ok(at); } }
+        if !most_memory(s, size) { let at = heap::allocate(s, s.p(HEAP), size, zero); if at != 0 { return Ok(at); } }
         if c(s, NEW_MODE) == 0 || _callnewh(s, size)? == 0 { return bad(s, ENOMEM, 0); }
     }
 }
@@ -603,14 +625,14 @@ pub fn realloc<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
     if at == 0 { return get(s, size, false); }
     if size == 0 { free(s, at)?; return Ok(0); }
     if heap::size(s, s.p(HEAP), at) == None { return Err(Fault::Raise(HEAP_CORRUPTION)); }
-    let new = if most_memory(size) { 0 } else { heap::resize(s, s.p(HEAP), at, size, false, false) };
+    let new = if most_memory(s, size) { 0 } else { heap::resize(s, s.p(HEAP), at, size, false, false) };
     if new == 0 { bad(s, ENOMEM, 0) } else { Ok(new) }
 }
 pub fn _recalloc<S: Sys>(s: &S, at: u64, count: u64, size: u64) -> Answer {
     if size != 0 && count > 0xFFFFFFFFFFFFFFE0 / size { return bad(s, ENOMEM, 0); }
     if at == 0 { return get(s, count * size, true); }
     if count * size == 0 { free(s, at)?; return Ok(0); }
-    let new = heap::resize(s, s.p(HEAP), at, count * size, true, false);
+    let new = if most_memory(s, count * size) { 0 } else { heap::resize(s, s.p(HEAP), at, count * size, true, false) };
     if new == 0 { bad(s, ENOMEM, 0) } else { Ok(new) }
 }
 pub fn _expand<S: Sys>(s: &S, at: u64, size: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, 0); } let new = heap::resize(s, s.p(HEAP), at, size, false, true); if new == 0 { bad(s, ENOMEM, 0) } else { Ok(new) } }
@@ -670,29 +692,32 @@ fn set_locale<S: Sys>(s: &S, page: u64) {
     while i <= name.count { poke8(g + NAME + i, name.get(i)); poke16(g + NAME + 0x40 + 2 * i, name.get(i)); i += 1; }
     // lconv: ten texts, eight numbers, and eight wide texts.
     let l = g + LCONV;
+    let w = word(s);
+    // Where text `i` is: the wide ones come behind the numbers.
+    let text = |i: u64, at: u64| { let to = l + w * i + if i < 10 { 0 } else { 8 }; if w == 4 { poke32(to, at); } else { poke(to, at); } };
     let put = |at: u64, c: u64| -> u64 { poke16(empty + at, c); empty + at };
     poke16(empty, 0);
     let (dot, comma, dollar) = (put(4, 46), put(8, 44), put(12, 36));
     // The narrow and the wide text of one ASCII sign are the same bytes.
-    poke(l, dot);
+    text(0, dot);
     let more = [if page == 0 { empty } else { comma }, if page == 0 { empty } else { put(16, 0x03) }];
-    poke(l + 0x08, more[0]);
-    poke(l + 0x10, more[1]);
-    for at in [0x18u64, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48].iter() { poke(l + *at, empty); }
-    fill(l + 0x50, 0x7F, 8);
+    text(1, more[0]);
+    text(2, more[1]);
+    for i in [3u64, 4, 5, 6, 7, 8, 9].iter() { text(*i, empty); }
+    fill(l + 10 * w, 0x7F, 8);
     if page != 0 {
-        poke(l + 0x18, usd(empty));
-        poke(l + 0x20, dollar);
-        poke(l + 0x28, dot);
-        poke(l + 0x30, comma);
-        poke(l + 0x38, more[1]);
-        poke(l + 0x48, put(20, 45));
-        poke(l + 0x50, 0x0000000100010202);
+        text(3, usd(empty));
+        text(4, dollar);
+        text(5, dot);
+        text(6, comma);
+        text(7, more[1]);
+        text(9, put(20, 45));
+        poke(l + 10 * w, 0x0000000100010202);
     }
-    poke(l + 0x58, dot);
-    poke(l + 0x60, more[0]);
-    for at in [0x68u64, 0x70, 0x78, 0x80, 0x88, 0x90].iter() { poke(l + *at, empty); }
-    if page != 0 { poke(l + 0x70, dollar); poke(l + 0x78, dot); poke(l + 0x80, comma); poke(l + 0x90, empty + 20); }
+    text(10, dot);
+    text(11, more[0]);
+    for i in [12u64, 13, 14, 15, 16, 17].iter() { text(*i, empty); }
+    if page != 0 { text(13, dollar); text(14, dot); text(15, comma); text(17, empty + 20); }
     // What each character is, for the macros that look it up.
     i = 0;
     while i < 384 { poke16(g + KINDS + 2 * i, kind_in(s, page, i.wrapping_sub(128))); i += 1; }
@@ -725,7 +750,7 @@ fn choose<S: Sys>(s: &S, category: u64, name: Option<Wide>, wide: bool) -> Answe
                 else if dot == 0 || w.first(dot).is(b"en-US") || w.first(dot).is(b"en_US") || w.first(dot).is(b"English_United States") || w.first(dot).is(b"English") || w.first(dot).is(b"en") || w.first(dot).is(b"American") || w.first(dot).is(b"english-us") { text::ANSI }
                 else { return Ok(0); };
             // LC_ALL is 0 and LC_CTYPE 2. The other categories differ from "C" in nothing that depends on the page.
-            if category == 0 || category == 2 { set_locale(s, page); }
+            if category == 0 || category == 2 { set_locale(s, page); publish(s); }
         }
         None => {}
     }
@@ -743,7 +768,7 @@ pub fn __pctype_func<S: Sys>(s: &S) -> Answer { Ok(shared(s) + KINDS + 256) }
 pub fn ___lc_locale_name_func<S: Sys>(s: &S) -> Answer {
     // A name for each of the six categories, or null for "C".
     let at = guest(s, 48);
-    if page(s) != 0 { let w = ascii(s, b"en-US"); let name = guest(s, 12); copy(name, w.at, 12); let mut i = 0u64; while i < 6 { poke(at + 8 * i, name); i += 1; } }
+    if page(s) != 0 { let w = ascii(s, b"en-US"); let name = guest(s, 12); copy(name, w.at, 12); let mut i = 0u64; while i < 6 { poke_word(s, at + word(s) * i, name); i += 1; } }
     Ok(at)
 }
 
@@ -761,16 +786,31 @@ fn set_control<S: Sys>(s: &S, v: u64) {
     let bit = |value: u64, at: u64| -> u64 { if v & value != 0 { 1 << (at as u32) } else { 0 } };
     let m = bit(0x10, 7) | bit(0x80000, 8) | bit(8, 9) | bit(4, 10) | bit(2, 11) | bit(1, 12) | ((v >> 8) & 3) << 13 | if v & 0x3000000 != 0 { 0x8040 } else { 0 };
     s.set_t(MXCSR, (s.t(MXCSR) & 0x3F) | m);
+    if s.narrow() {
+        // The older unit's word: the same masks from bit 0, the precision, and the rounding from bit 10.
+        let precision = match (v >> 16) & 3 { 0 => 0x300, 1 => 0x200, _ => 0 };
+        s.set_t(X87_CONTROL, 0x40 | ((m >> 7) & 0x3F) | precision | ((v >> 8) & 3) << 10 | if v & 0x40000 != 0 { 0x1000 } else { 0 });
+    }
 }
-pub fn _control87<S: Sys>(s: &S, new: u64, mask: u64) -> Answer { let old = control(s.t(MXCSR)); let v = (old & !mask) | (new & mask); if mask != 0 { set_control(s, v); } Ok(control(s.t(MXCSR))) }
+/// The state of both units in the terms of `_controlfp`. A 32-bit program computes in the older one, which has
+/// a precision too.
+fn control_now<S: Sys>(s: &S) -> u64 {
+    let v = control(s.t(MXCSR));
+    if !s.narrow() { return v; }
+    let w = s.t(X87_CONTROL);
+    let bit = |at: u64, value: u64| -> u64 { if w & (1 << (at as u32)) != 0 { value } else { 0 } };
+    bit(0, 0x10) | bit(1, 0x80000) | bit(2, 8) | bit(3, 4) | bit(4, 2) | bit(5, 1) | ((w >> 10) & 3) << 8 | (match (w >> 8) & 3 { 3 => 0, 2 => 0x10000, _ => 0x20000 }) | bit(12, 0x40000) | (v & 0x3000000)
+}
+fn status_now<S: Sys>(s: &S) -> u64 { status(if s.narrow() { s.t(MXCSR) | (s.t(X87_STATUS) & 0x3F) } else { s.t(MXCSR) }) }
+pub fn _control87<S: Sys>(s: &S, new: u64, mask: u64) -> Answer { let old = control_now(s); let v = (old & !mask) | (new & mask); if mask != 0 { set_control(s, v); } Ok(control_now(s)) }
 /// It leaves the mask for denormals alone.
 pub fn _controlfp<S: Sys>(s: &S, new: u64, mask: u64) -> Answer { _control87(s, new, mask & !0x80000) }
 pub fn _controlfp_s<S: Sys>(s: &S, to: u64, new: u64, mask: u64) -> Answer { let v = _control87(s, new, mask & !0x80000)?; s.want32(to, v)?; Ok(0) }
-pub fn _statusfp<S: Sys>(s: &S) -> Answer { Ok(status(s.t(MXCSR))) }
-pub fn _clearfp<S: Sys>(s: &S) -> Answer { let old = status(s.t(MXCSR)); s.set_t(MXCSR, s.t(MXCSR) & !0x3F); s.set_t(X87_STATUS, s.t(X87_STATUS) & !0x7F); Ok(old) }
+pub fn _statusfp<S: Sys>(s: &S) -> Answer { Ok(status_now(s)) }
+pub fn _clearfp<S: Sys>(s: &S) -> Answer { let old = status_now(s); s.set_t(MXCSR, s.t(MXCSR) & !0x3F); s.set_t(X87_STATUS, s.t(X87_STATUS) & !0x7F); Ok(old) }
 pub fn _fpreset<S: Sys>(s: &S) -> Answer { s.set_t(MXCSR, 0x1F80); s.set_t(X87_CONTROL, 0x27F); s.set_t(X87_STATUS, 0); s.set_t(X87_TAGS, 0); Ok(0) }
 pub fn fegetround<S: Sys>(s: &S) -> Answer { Ok(((s.t(MXCSR) >> 13) & 3) << 8) }
-pub fn fesetround<S: Sys>(s: &S, way: u64) -> Answer { if way & 0xFFFFFCFF != 0 { return Ok(1); } s.set_t(MXCSR, (s.t(MXCSR) & !0x6000) | ((way >> 8) & 3) << 13); Ok(0) }
+pub fn fesetround<S: Sys>(s: &S, way: u64) -> Answer { if way & 0xFFFFFCFF != 0 { return Ok(1); } s.set_t(MXCSR, (s.t(MXCSR) & !0x6000) | ((way >> 8) & 3) << 13); if s.narrow() { s.set_t(X87_CONTROL, (s.t(X87_CONTROL) & !0xC00) | ((way >> 8) & 3) << 10); } Ok(0) }
 pub fn fegetenv<S: Sys>(s: &S, to: u64) -> Answer { let m = s.t(MXCSR); s.w32(to, control(m))?; s.w32(to + 4, status(m))?; Ok(0) }
 pub fn fesetenv<S: Sys>(s: &S, from: u64) -> Answer {
     let (v, st) = (s.r32(from)?, s.r32(from + 4)?);
@@ -810,17 +850,89 @@ const FAILED: u64 = 0xFFFFFFFFFFFFFFFF;
 pub fn _endthreadex<S: Sys>(s: &S, code: u64) -> Answer { crate::threads::end(s, code & 0xFFFFFFFF) }
 pub fn _endthread<S: Sys>(s: &S) -> Answer { crate::threads::end(s, 0) }
 
-/// An old runtime's data that programs read themselves: its command line and its first environment, filled as
+/// The runtimes before the Universal one, whose data programs read themselves.
+const OLD_RUNTIMES: [&[u8]; 6] = [b"msvcrt.dll", b"msvcr120.dll", b"msvcr110.dll", b"msvcr100.dll", b"msvcr90.dll", b"msvcr80.dll"];
+/// Writes a pointer into a runtime's data export, if it has it.
+/// Where the first old runtime that is loaded has its variable of this name, as `__p__iob` and its like give it.
+pub fn variable<S: Sys>(s: &S, name: &[u8]) -> u64 {
+    let mut i = 0usize;
+    while i < OLD_RUNTIMES.len() {
+        match crate::module::loaded(s, ascii(s, OLD_RUNTIMES[i])) { Some(m) => { let at = crate::module::own(s, m, name); if at != 0 { return at; } } None => {} }
+        i += 1;
+    }
+    0
+}
+fn point<S: Sys>(s: &S, m: u64, name: &[u8], value: u64) { let at = crate::module::own(s, m, name); if at != 0 { poke_word(s, at, value); } }
+fn number<S: Sys>(s: &S, m: u64, name: &[u8], value: u64) { let at = crate::module::own(s, m, name); if at != 0 { poke32(at, value); } }
+/// The arguments and the environment, which change after the start.
+fn publish_to<S: Sys>(s: &S, m: u64) {
+    let g = shared(s);
+    number(s, m, b"__argc", peek32(g + ARGC));
+    point(s, m, b"__argv", peek(g + ARGV));
+    point(s, m, b"__wargv", peek(g + WARGV));
+    point(s, m, b"_environ", peek(g + ENVIRON));
+    point(s, m, b"_wenviron", peek(g + WENVIRON));
+    let code = page(s);
+    number(s, m, b"__lc_codepage", code);
+    number(s, m, b"__lc_collate_cp", code);
+    number(s, m, b"__mb_cur_max", if code == text::UTF8 { 4 } else { 1 });
+}
+fn publish<S: Sys>(s: &S) {
+    let mut i = 0usize;
+    while i < OLD_RUNTIMES.len() {
+        match crate::module::loaded(s, ascii(s, OLD_RUNTIMES[i])) { Some(m) => publish_to(s, m), None => {} }
+        i += 1;
+    }
+}
+/// The mode of files whose opening doesn't say it: _set_fmode's, or what the program wrote in an old runtime's `_fmode`.
+pub fn file_mode<S: Sys>(s: &S) -> u64 {
+    let old = c(s, OLD_FILE_MODE);
+    if old != 0 && peek32(old) != 0 { return peek32(old); }
+    peek32(shared(s) + FILE_MODE)
+}
+
+/// An old runtime's data that programs read themselves, such as its command line and its first environment, filled as
 /// the DLL starts.
 pub fn prepare<S: Sys>(s: &S, m: u64) {
-    let at = crate::module::own(s, m, b"_acmdln");
-    if at == 0 { return; }
-    if let Ok(p) = __p__acmdln(s) { poke(at, peek(p)); }
+    if crate::module::own(s, m, b"_acmdln") == 0 { return; }
     crate::crt_more::prepare(s, m);
-    let at = crate::module::own(s, m, b"_wcmdln");
-    if at != 0 { if let Ok(p) = __p__wcmdln(s) { poke(at, peek(p)); } }
-    let at = crate::module::own(s, m, b"__initenv");
-    if at != 0 { if let Ok(p) = __p__environ(s) { poke(at, peek(p)); } }
-    let at = crate::module::own(s, m, b"__winitenv");
-    if at != 0 { if let Ok(p) = __p__wenviron(s) { poke(at, peek(p)); } }
+    if let Ok(p) = __p__acmdln(s) { point(s, m, b"_acmdln", peek(p)); }
+    if let Ok(p) = __p__wcmdln(s) { point(s, m, b"_wcmdln", peek(p)); }
+    if let Ok(p) = __p__environ(s) { point(s, m, b"__initenv", peek(p)); }
+    if let Ok(p) = __p__wenviron(s) { point(s, m, b"__winitenv", peek(p)); }
+    if let Ok(p) = __p__pgmptr(s) { point(s, m, b"_pgmptr", peek(p)); }
+    if let Ok(p) = __p__wpgmptr(s) { point(s, m, b"_wpgmptr", peek(p)); }
+    publish_to(s, m);
+    if c(s, OLD_FILE_MODE) == 0 { set_c(s, OLD_FILE_MODE, crate::module::own(s, m, b"_fmode")); }
+    // Windows 10.0 and its build.
+    number(s, m, b"_osplatform", 2);
+    number(s, m, b"_osver", process::BUILD);
+    number(s, m, b"_winver", 0xA00);
+    number(s, m, b"_winmajor", 10);
+    number(s, m, b"_winminor", 0);
+    number(s, m, b"_amblksiz", 16);
+    let at = crate::module::own(s, m, b"_HUGE");
+    if at != 0 { poke(at, 0x7FF0000000000000); }
+    // The errors' messages, which are a list here and not a pointer to one.
+    if let Ok(list) = __sys_errlist(s) { let at = crate::module::own(s, m, b"_sys_errlist"); if at != 0 { copy(at, list, 44 * word(s)); } }
+    number(s, m, b"_sys_nerr", 43);
+    // The time zone.
+    if let Ok(zone) = crate::crt_time::__timezone(s) {
+        number(s, m, b"_timezone", peek32(zone));
+        number(s, m, b"_daylight", peek32(zone + 4));
+        number(s, m, b"_dstbias", peek32(zone + 8));
+        let at = crate::module::own(s, m, b"_tzname");
+        if at != 0 { copy(at, shared(s) + ZONE_NAMES, 2 * word(s)); }
+    }
+    // What each character is: a pointer to character 0, and a table from -1 on.
+    let kinds = shared(s) + KINDS;
+    point(s, m, b"_pctype", kinds + 256);
+    point(s, m, b"_pwctype", kinds + 256);
+    let at = crate::module::own(s, m, b"_ctype");
+    if at != 0 { copy(at, kinds + 254, 514); }
+    let at = crate::module::own(s, m, b"_mbctype");
+    if at != 0 {
+        let mut i = 0u64;
+        while i < 128 { let k = text::kind(i); poke8(at + 1 + i, if k & 1 != 0 { 0x10 } else if k & 2 != 0 { 0x20 } else { 0 }); i += 1; }
+    }
 }

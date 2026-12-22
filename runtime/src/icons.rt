@@ -419,7 +419,7 @@ pub fn LoadIconMetric<S: Sys>(s: &S, instance: u64, name: u64, metric: u64, to: 
 
 /// LoadImage: IMAGE_BITMAP 0, IMAGE_ICON 1, IMAGE_CURSOR 2; LR_LOADFROMFILE 0x10, LR_DEFAULTSIZE 0x40,
 /// LR_CREATEDIBSECTION 0x2000, LR_SHARED 0x8000.
-fn load_image<S: Sys>(s: &S, instance: u64, name: u64, kind: u64, cx: u64, _cy: u64, flags: u64, narrow: bool) -> Answer {
+fn load_image<S: Sys>(s: &S, instance: u64, name: u64, kind: u64, cx: u64, cy: u64, flags: u64, narrow: bool) -> Answer {
     let kind = kind & 0xFFFFFFFF;
     let want = if cx & 0xFFFFFFFF != 0 { cx & 0xFFFFFFFF } else if flags & 0x40 != 0 { 32 } else { 0 };
     if flags & 0x10 != 0 {
@@ -430,13 +430,21 @@ fn load_image<S: Sys>(s: &S, instance: u64, name: u64, kind: u64, cx: u64, _cy: 
         let h = from_file(s, data, size, kind, want);
         give_back(data);
         if h == 0 { return crate::k_base::fail(s, 1813); }
-        return Ok(h);
+        return sized(s, h, kind, cx, cy, flags);
     }
     match kind {
-        0 => load_bitmap(s, instance, name, narrow),
+        0 => { let h = load_bitmap(s, instance, name, narrow)?; if h == 0 { Ok(0) } else { sized(s, h, kind, cx, cy, flags) } }
         1 | 2 => load_icon(s, instance, name, narrow, kind == 2, want),
         _ => crate::k_base::fail(s, 87),
     }
+}
+/// A bitmap in the size that LoadImage is asked for; without one it stays as it is.
+fn sized<S: Sys>(s: &S, h: u64, kind: u64, cx: u64, cy: u64, flags: u64) -> Answer {
+    if kind != 0 { return Ok(h); }
+    let Some((_, _, w, t)) = gdi::bitmap_info(s, h) else { return Ok(h); };
+    let (a, b) = (cx & 0xFFFFFFFF, cy & 0xFFFFFFFF);
+    if (a == 0 || a == w) && (b == 0 || b == t) { return Ok(h); }
+    CopyImage(s, h, 0, a, b, 8 | flags & 0x2000)
 }
 pub fn LoadImageW<S: Sys>(s: &S, instance: u64, name: u64, kind: u64, cx: u64, cy: u64, flags: u64) -> Answer { load_image(s, instance, name, kind, cx, cy, flags, false) }
 pub fn LoadImageA<S: Sys>(s: &S, instance: u64, name: u64, kind: u64, cx: u64, cy: u64, flags: u64) -> Answer { load_image(s, instance, name, kind, cx, cy, flags, true) }
@@ -474,8 +482,16 @@ fn from_file<S: Sys>(s: &S, data: u64, size: u64, kind: u64, want: u64) -> u64 {
     if kind != 0 { return 0; }
     // A .bmp file: its BITMAPFILEHEADER, then a packed DIB.
     if size > 14 && peek16(data) == 0x4D42 {
-        let bits = data + peek32(data + 10);
-        return dib_bitmap(s, data + 14, bits);
+        // The drawing reads a DIB from the guest's memory.
+        let offset = peek32(data + 10);
+        if offset >= size { return 0; }
+        let at = crate::k_base::VirtualAlloc(s, 0, size + 8, 0x3000, 4).unwrap_or(0);
+        if at == 0 { return 0; }
+        // The headers on a boundary of 4 bytes.
+        copy(at + 2, data, size);
+        let b = dib_bitmap(s, at + 16, at + 2 + offset);
+        let _ = crate::k_base::VirtualFree(s, at, 0, 0x8000);
+        return b;
     }
     let out = scratch(s, 24);
     if s.gdi(12, data, size, out, 0, 0, 0) == 0 { return 0; }

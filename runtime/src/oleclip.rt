@@ -14,6 +14,7 @@ use crate::clipboard::*;
 use crate::comobj::*;
 use crate::effects::*;
 use crate::k_base::{LocalAlloc, LocalFree, LocalSize, block};
+use crate::narrow_tables::{CALL_DATA_GET, CALL_DATA_QUERY, CALL_FORMAT_NEXT, CALL_STREAM_COPY, CALL_STREAM_SEEK};
 use crate::own::{fill, keep, scratch};
 use crate::state::*;
 
@@ -53,9 +54,7 @@ fn open<S: Sys>(s: &S, h: u64) -> Result<bool, Fault> {
 fn formats_of<S: Sys>(s: &S, object: u64) -> Result<(u64, u64), Fault> {
     let most_of = 64u64;
     let list = scratch(s, FORMAT_SIZE * most_of);
-    let r = room(s, FORMAT_SIZE + 16);
-    if r == 0 { return Ok((list, 0)); }
-    s.w64(r + FORMAT_SIZE, 0)?;
+    let (r, mark) = structure(s, FORMAT_SIZE + 16);
     // DATADIR_GET.
     let done = invoke(s, object, 8, &[1, r + FORMAT_SIZE])?;
     let e = s.r64(r + FORMAT_SIZE)?;
@@ -63,7 +62,7 @@ fn formats_of<S: Sys>(s: &S, object: u64) -> Result<(u64, u64), Fault> {
     if !failed(done) && e != 0 {
         while n < most_of {
             s.w32(r + FORMAT_SIZE + 8, 0)?;
-            if invoke(s, e, 3, &[1, r, r + FORMAT_SIZE + 8])? != S_OK { break; }
+            if invoke_as(s, e, 3, &[1, r, r + FORMAT_SIZE + 8], CALL_FORMAT_NEXT)? != S_OK { break; }
             crate::own::copy(list + FORMAT_SIZE * n, s.span(r, FORMAT_SIZE, READ)?, FORMAT_SIZE);
             let device = s.r64(r + 8)?;
             free(s, device);
@@ -72,7 +71,7 @@ fn formats_of<S: Sys>(s: &S, object: u64) -> Result<(u64, u64), Fault> {
         }
         release(s, e)?;
     }
-    free(s, r);
+    structure_back(s, mark);
     Ok((list, n))
 }
 
@@ -120,16 +119,15 @@ pub fn render<S: Sys>(s: &S, format: u64) -> Result<(), Fault> {
     let o = peek(record(s) + C_CLIP);
     if o == 0 { return Ok(()); }
     let format = format & 0xFFFF;
-    let r = room(s, FORMAT_SIZE + MEDIUM_SIZE);
-    if r == 0 { return Ok(()); }
+    let (r, mark) = structure(s, FORMAT_SIZE + MEDIUM_SIZE);
     let m = r + FORMAT_SIZE;
     put_format(s, r, format, natural(format))?;
     s.clear(m, MEDIUM_SIZE)?;
-    let mut done = invoke(s, o, 3, &[r, m])?;
+    let mut done = invoke_as(s, o, 3, &[r, m], CALL_DATA_GET)?;
     if failed(done) && natural(format) == MEMORY {
         put_format(s, r, format, STREAMED)?;
         s.clear(m, MEDIUM_SIZE)?;
-        done = invoke(s, o, 3, &[r, m])?;
+        done = invoke_as(s, o, 3, &[r, m], CALL_DATA_GET)?;
     }
     if !failed(done) {
         let (kind, h, owner) = (s.r32(m)?, s.r64(m + 8)?, s.r64(m + 16)?);
@@ -140,7 +138,7 @@ pub fn render<S: Sys>(s: &S, format: u64) -> Result<(), Fault> {
         if taken != 0 { SetClipboardData(s, format, taken)?; }
         crate::dragdrop::ReleaseStgMedium(s, m)?;
     }
-    free(s, r);
+    structure_back(s, mark);
     Ok(())
 }
 /// A FORMATETC of a format's content, whole.
@@ -155,8 +153,8 @@ fn put_format<S: Sys>(s: &S, at: u64, format: u64, tymed: u64) -> Result<(), Fau
 fn memory_of<S: Sys>(s: &S, stream: u64) -> Answer {
     let o = crate::stream::with_bytes(s, 0, 0)?;
     if o == 0 { return Ok(0); }
-    invoke(s, stream, 5, &[0, 0, 0])?;
-    let done = invoke(s, stream, 7, &[o, 0xFFFFFFFFFFFFFFFF, 0, 0])?;
+    invoke_as(s, stream, 5, &[0, 0, 0], CALL_STREAM_SEEK)?;
+    let done = invoke_as(s, stream, 7, &[o, 0xFFFFFFFFFFFFFFFF, 0, 0], CALL_STREAM_COPY)?;
     let r = room(s, 8);
     crate::stream::GetHGlobalFromStream(s, o, r)?;
     let h = if failed(done) { 0 } else { copy_memory(s, s.r64(r)?, 2)? };
@@ -242,7 +240,7 @@ fn fetch<S: Sys>(s: &S, format: u64) -> Result<Result<u64, u64>, Fault> {
 pub fn MastClipData_GetData<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Answer {
     if f == 0 || medium == 0 { return Ok(E_INVALIDARG); }
     let own = s.r64(o + D_OBJECT)?;
-    if own != 0 { return invoke(s, own, 3, &[f, medium]); }
+    if own != 0 { return invoke_as(s, own, 3, &[f, medium], CALL_DATA_GET); }
     s.clear(medium, MEDIUM_SIZE)?;
     let kind = match check(s, f)? { Ok(k) => k, Err(e) => return Ok(e) };
     let h = match fetch(s, s.r16(f)?)? { Ok(h) => h, Err(e) => return Ok(e) };
@@ -261,7 +259,7 @@ pub fn MastClipData_GetData<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Answe
 pub fn MastClipData_GetDataHere<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Answer {
     if f == 0 || medium == 0 { return Ok(E_INVALIDARG); }
     let own = s.r64(o + D_OBJECT)?;
-    if own != 0 { return invoke(s, own, 4, &[f, medium]); }
+    if own != 0 { return invoke_as(s, own, 4, &[f, medium], CALL_DATA_GET); }
     let (kind, to) = (s.r32(medium)?, s.r64(medium + 8)?);
     if kind == STORED || (kind != MEMORY && kind != STREAMED) || natural(s.r16(f)?) != MEMORY || to == 0 { return Ok(BAD_TYMED); }
     let h = match fetch(s, s.r16(f)?)? { Ok(h) => h, Err(e) => return Ok(e) };
@@ -275,7 +273,7 @@ pub fn MastClipData_GetDataHere<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> A
 pub fn MastClipData_QueryGetData<S: Sys>(s: &S, o: u64, f: u64) -> Answer {
     if f == 0 { return Ok(E_INVALIDARG); }
     let own = s.r64(o + D_OBJECT)?;
-    if own != 0 { return invoke(s, own, 5, &[f]); }
+    if own != 0 { return invoke_as(s, own, 5, &[f], CALL_DATA_QUERY); }
     Ok(match check(s, f)? { Ok(_) => S_OK, Err(e) => e })
 }
 pub fn MastClipData_GetCanonicalFormatEtc<S: Sys>(s: &S, _o: u64, f: u64, to: u64) -> Answer {
@@ -318,10 +316,10 @@ pub fn MastClipData_EnumDAdvise<S: Sys>(_s: &S, _o: u64, _to: u64) -> Answer { O
 pub fn OleQueryCreateFromData<S: Sys>(s: &S, object: u64) -> Answer {
     if object == 0 { return Ok(E_INVALIDARG); }
     if has(s, object, &[b"Embed Source", b"Embedded Object", b"FileName"])? { return Ok(S_OK); }
-    let r = room(s, FORMAT_SIZE);
+    let (r, mark) = structure(s, FORMAT_SIZE);
     let mut found = false;
-    for f in [3u64, 8, 14, 2].iter() { put_format(s, r, *f, natural(*f))?; if invoke(s, object, 5, &[r])? == S_OK { found = true; } }
-    free(s, r);
+    for f in [3u64, 8, 14, 2].iter() { put_format(s, r, *f, natural(*f))?; if invoke_as(s, object, 5, &[r], CALL_DATA_QUERY)? == S_OK { found = true; } }
+    structure_back(s, mark);
     Ok(if found { 0x00040001 } else { S_FALSE })
 }
 pub fn OleQueryLinkFromData<S: Sys>(s: &S, object: u64) -> Answer {

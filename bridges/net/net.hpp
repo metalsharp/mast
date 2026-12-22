@@ -67,6 +67,14 @@ template <class C> struct Components {
     C *path; DWORD path_n;
     C *extra; DWORD extra_n;
 };
+using ComponentsA = Components<char>;
+using ComponentsW = Components<WCHAR>;
+#define PARTS_OF_A_URL "size:self scheme:ptr scheme_n:u32 number:i32 host:ptr host_n:u32 port:u16 user:ptr user_n:u32 pass:ptr pass_n:u32 path:ptr path_n:u32 extra:ptr extra_n:u32"
+} // namespace net
+using net::ComponentsA; using net::ComponentsW;
+MBI_STRUCTURE(ComponentsA, PARTS_OF_A_URL)
+MBI_STRUCTURE(ComponentsW, PARTS_OF_A_URL)
+namespace net {
 static_assert(sizeof(Components<char>) == 104);
 enum : DWORD { ICU_ESCAPE = 0x80000000, ICU_BROWSER = 0x02000000, ICU_NO_ENCODE = 0x20000000, ICU_DECODE = 0x10000000, ICU_NO_META = 0x08000000, ICU_ENCODE_SPACES_ONLY = 0x04000000, ICU_ENCODE_PERCENT = 0x1000, ICU_REJECT_USERPWD = 0x4000 };
 template <class C> DWORD crack(const C *url, DWORD n, DWORD flags, Components<C> *out, bool winhttp);

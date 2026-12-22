@@ -1,0 +1,742 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's encoder and decoder of ASN.1: CryptEncodeObjectEx and CryptDecodeObjectEx for the structures of certificates
+//! and keys that wincrypt's documentation describes, in DER (X.690) with the forms of RFC 5280, 5208, 5915, 3279 and 8017.
+//! A structure that is decoded is made in scratch space first, with places counted from its start; they are made the
+//! guest's when it is known where it goes. Partial: whole certificates, requests, lists and messages aren't here, and an
+//! allocator of the program's own isn't called.
+
+use crate::cng::{number, put_head, put_number, put_part};
+use crate::crypt32::{blob_at, give_bytes, put_oid, time_of, tlv, value_text};
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::layout::put_word;
+use crate::own::{Buffer, Wide, copy, fill, scratch};
+use crate::state::*;
+use crate::text;
+
+const NOT_FOUND: u64 = 2;
+const NOT_ENOUGH_MEMORY: u64 = 8;
+const BAD_ARGUMENT: u64 = 0x80070057;
+const BAD_ENCODE: u64 = 0x80092002;
+const BAD_TAG: u64 = 0x8009310B;
+const BAD_STRING: u64 = 0x80092020;
+/// CRYPT_ENCODE_ALLOC_FLAG and CRYPT_DECODE_ALLOC_FLAG.
+const ALLOCATE: u64 = 0x8000;
+
+// The kinds, as wincrypt numbers them; those that are named by an OID are given the number of the same structure.
+const EXTENSIONS: u64 = 5;
+const NAME: u64 = 7;
+const PUBLIC_KEY_INFO: u64 = 8;
+const ALTERNATE_NAME: u64 = 12;
+const KEY_USAGE: u64 = 14;
+const BASIC_CONSTRAINTS2: u64 = 15;
+const RSA_CSP_PUBLIC: u64 = 19;
+const UNICODE_NAME: u64 = 20;
+const OCTET_STRING: u64 = 25;
+const BITS: u64 = 26;
+const INTEGER: u64 = 27;
+const MULTI_BYTE_INTEGER: u64 = 28;
+const ENUMERATED: u64 = 29;
+const CHOICE_OF_TIME: u64 = 30;
+const ENHANCED_KEY_USAGE: u64 = 36;
+const RSA_CSP_PRIVATE: u64 = 43;
+const PRIVATE_KEY_INFO: u64 = 44;
+const ECC_SIGNATURE: u64 = 47;
+const RSA_CNG_PUBLIC: u64 = 72;
+const OBJECT_IDENTIFIER: u64 = 73;
+const ECC_PRIVATE: u64 = 82;
+
+const BY_OID: [(&[u8], u64); 6] = [
+    (b"2.5.29.14", OCTET_STRING), (b"2.5.29.15", KEY_USAGE), (b"2.5.29.17", ALTERNATE_NAME), (b"2.5.29.18", ALTERNATE_NAME),
+    (b"2.5.29.19", BASIC_CONSTRAINTS2), (b"2.5.29.37", ENHANCED_KEY_USAGE),
+];
+/// The number of a kind: one below 0x10000 is it, and else it is a text with an OID. 0 for one that isn't known.
+fn kind_of<S: Sys>(s: &S, kind: u64) -> Answer {
+    if kind < 0x10000 { return Ok(kind); }
+    let w = narrow_in(s, kind)?;
+    let mut i = 0usize;
+    while i < BY_OID.len() { if w.is(BY_OID[i].0) { return Ok(BY_OID[i].1); } i += 1; }
+    Ok(0)
+}
+
+// Encoding.
+
+/// An OID's dotted text as an OBJECT IDENTIFIER; whether it is one.
+pub fn add_oid<S: Sys>(s: &S, b: &mut Buffer<S>, w: Wide) -> bool {
+    let mut c = Buffer::new(s);
+    let (mut i, mut part, mut first) = (0u64, 0u64, 0u64);
+    while i < w.count {
+        let (mut v, start) = (0u64, i);
+        while i < w.count && w.get(i) >= 48 && w.get(i) <= 57 && i - start < 18 { v = v * 10 + w.get(i) - 48; i += 1; }
+        if i == start || i < w.count && w.get(i) != 46 { return false; }
+        i += 1;
+        if part == 0 { first = v; } else {
+            if part == 1 { v += 40 * first; }
+            let mut shift = 63u32;
+            while shift != 0 { if v >> shift != 0 { c.byte(0x80 | v >> shift & 0x7F); } shift -= 7; }
+            c.byte(v & 0x7F);
+        }
+        part += 1;
+    }
+    if part < 2 || first > 2 || w.get(w.count - 1) == 46 { return false; }
+    put_part(b, 6, c.at, c.size);
+    true
+}
+/// The same for a text in the runtime.
+pub fn put_known<S: Sys>(s: &S, b: &mut Buffer<S>, name: &[u8]) { let w = crate::own::ascii(s, name); add_oid(s, b, w); }
+/// Bytes the other way round, as Windows' numbers have the lowest first.
+pub fn reversed<S: Sys>(s: &S, at: u64, n: u64) -> u64 {
+    let r = scratch(s, n + 8);
+    let mut i = 0u64;
+    while i < n { poke8(r + i, peek8(at + n - 1 - i)); i += 1; }
+    r
+}
+/// An INTEGER from a number with a sign, the lowest byte first.
+pub fn put_signed<S: Sys>(s: &S, b: &mut Buffer<S>, tag: u64, at: u64, n: u64) {
+    if n == 0 { b.byte(tag); b.byte(1); b.byte(0); return; }
+    let mut n = n;
+    while n > 1 && (peek8(at + n - 1) == 0 && peek8(at + n - 2) & 0x80 == 0 || peek8(at + n - 1) == 0xFF && peek8(at + n - 2) & 0x80 != 0) { n -= 1; }
+    let r = reversed(s, at, n);
+    put_part(b, tag, r, n);
+}
+/// A BIT STRING of bytes, of which the last has bits that don't count.
+pub fn put_bits<S: Sys>(b: &mut Buffer<S>, at: u64, n: u64, unused: u64) { put_head(b, 3, n + 1); b.byte(if n == 0 { 0 } else { unused & 7 }); b.bytes(at, n); }
+/// A CRYPT_ALGORITHM_IDENTIFIER in a sequence. Without parameters it gets a NULL, as Windows does, but for the curves.
+pub fn put_algorithm<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64) -> Result<bool, Fault> {
+    let word = s.word(at);
+    let name = narrow_in(s, s.rp(at)?)?;
+    let (p, n) = blob_at(s, at + word)?;
+    let mut c = Buffer::new(s);
+    if !add_oid(s, &mut c, name) { return Ok(false); }
+    if n != 0 { c.bytes(p, n); } else if !name.starts(b"1.2.840.10045.4") { c.byte(5); c.byte(0); }
+    put_part(b, 0x30, c.at, c.size);
+    Ok(true)
+}
+/// FILETIME as a UTCTime in 1950 to 2049, and else a GeneralizedTime, as RFC 5280 has it.
+pub fn put_time<S: Sys>(b: &mut Buffer<S>, time: u64) {
+    let seconds = time / 10000000;
+    let (year, month, day, _) = crate::k_text::date(seconds / 86400);
+    let rest = seconds % 86400;
+    let short = year >= 1950 && year < 2050;
+    b.byte(if short { 0x17 } else { 0x18 });
+    b.byte(if short { 13 } else { 15 });
+    if !short { b.byte(48 + year / 1000 % 10); b.byte(48 + year / 100 % 10); }
+    for v in [year % 100, month, day, rest / 3600, rest / 60 % 60, rest % 60].iter() { b.byte(48 + *v / 10); b.byte(48 + *v % 10); }
+    b.byte(0x5A);
+}
+/// The tag of a CERT_RDN value's kind, and 0 for one that isn't a text.
+fn tag_of(kind: u64) -> u64 {
+    match kind { 2 => 4, 3 => 0x12, 4 => 0x13, 5 => 0x14, 6 => 0x15, 7 => 0x16, 8 => 0x19, 9 => 0x1A, 10 => 0x1B, 11 => 0x1C, 12 => 0x1E, 13 => 0x0C, _ => 0 }
+}
+fn kind_of_tag(tag: u64) -> u64 {
+    match tag { 4 => 2, 0x12 => 3, 0x13 => 4, 0x14 => 5, 0x15 => 6, 0x16 => 7, 0x19 => 8, 0x1A => 9, 0x1B => 10, 0x1C => 11, 0x1E => 12, 0x0C => 13, _ => 1 }
+}
+/// Whether PrintableString can have a text.
+pub fn printable(w: Wide) -> bool {
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        let good = c >= 48 && c <= 58 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 32 || c == 39 || c == 40 || c == 41 || c >= 43 && c <= 47 || c == 61 || c == 63;
+        if !good { return false; }
+        i += 1;
+    }
+    true
+}
+/// A text with its tag, in the form that the tag has.
+pub fn put_text<S: Sys>(s: &S, b: &mut Buffer<S>, tag: u64, w: Wide) {
+    let mut c = Buffer::new(s);
+    let mut i = 0u64;
+    if tag == 0x1E { while i < w.count { c.byte(w.get(i) >> 8); c.byte(w.get(i) & 0xFF); i += 1; } }
+    else if tag == 0x0C { let (p, n, _) = text::narrow(s, text::UTF8, w, 63); c.bytes(p, n); }
+    else { while i < w.count { c.byte(w.get(i) & 0xFF); i += 1; } }
+    put_part(b, tag, c.at, c.size);
+}
+/// A set's parts in the order that DER wants: by their bytes.
+pub fn put_set<S: Sys>(b: &mut Buffer<S>, parts: &Buffer<S>, count: u64) {
+    put_head(b, 0x31, parts.size);
+    // The parts that are written have their first byte, a sequence's tag, cleared.
+    let end = parts.at + parts.size;
+    let mut left = count;
+    while left != 0 {
+        let (mut p, mut best, mut most) = (parts.at, 0u64, 0u64);
+        while p < end {
+            let tag = peek8(p);
+            poke8(p, 0x30);
+            let Some((_, _, _, next)) = tlv(p, end) else { return; };
+            poke8(p, tag);
+            if tag != 0 {
+                let mut i = 0u64;
+                let n = next - p;
+                while best != 0 && i < n && i < most && peek8(best + i) == peek8(p + i) { i += 1; }
+                if best == 0 || i == n || i < most && peek8(p + i) < peek8(best + i) { best = p; most = n; }
+            }
+            p = next;
+        }
+        if best == 0 { return; }
+        b.bytes(best, most);
+        poke8(best, 0);
+        left -= 1;
+    }
+}
+fn name_in<S: Sys>(s: &S, b: &mut Buffer<S>, from: u64, unicode: bool) -> Result<bool, Fault> {
+    let word = s.word(from);
+    let (count, list) = (s.r32(from)?, s.rp(from + word)?);
+    let mut all = Buffer::new(s);
+    for i in 0..count {
+        let rdn = list + 2 * word * i;
+        let (attributes, at) = (s.r32(rdn)?, s.rp(rdn + word)?);
+        let mut parts = Buffer::new(s);
+        for j in 0..attributes {
+            let a = at + 4 * word * j;
+            let mut one = Buffer::new(s);
+            if !add_oid(s, &mut one, narrow_in(s, s.rp(a)?)?) { return Ok(false); }
+            let kind = s.r32(a + word)? & 0xFF;
+            let blob = a + 2 * word;
+            if kind == 1 { let (p, n) = blob_at(s, blob)?; one.bytes(p, n); }
+            else if unicode || kind == 12 || kind == 13 {
+                // The size may be 0 for a text that ends with a zero.
+                let (p, n) = (s.rp(blob + word)?, s.r32(blob)?);
+                let w = if n == 0 { if p == 0 { Wide { at: 0, count: 0 } } else { s.wide(p)? } } else { Wide { at: s.span(p, n, READ)?, count: n / 2 } };
+                let tag = if kind == 0 { if printable(w) { 0x13 } else { 0x1E } } else { tag_of(kind) };
+                if tag == 0 || tag == 4 || tag == 0x13 && !printable(w) { return Ok(false); }
+                put_text(s, &mut one, tag, w);
+            } else {
+                let tag = tag_of(kind);
+                if tag == 0 { return Ok(false); }
+                let (p, n) = blob_at(s, blob)?;
+                put_part(&mut one, tag, p, n);
+            }
+            put_part(&mut parts, 0x30, one.at, one.size);
+        }
+        put_set(&mut all, &parts, attributes);
+    }
+    put_part(b, 0x30, all.at, all.size);
+    Ok(true)
+}
+/// GeneralNames from a CERT_ALT_NAME_INFO.
+fn others_in<S: Sys>(s: &S, b: &mut Buffer<S>, from: u64) -> Result<bool, Fault> {
+    let word = s.word(from);
+    let (count, list) = (s.r32(from)?, s.rp(from + word)?);
+    let mut all = Buffer::new(s);
+    for i in 0..count {
+        let e = list + 3 * word * i;
+        let (choice, value) = (s.r32(e)?, e + word);
+        match choice {
+            1 => {
+                let other = s.rp(value)?;
+                let mut c = Buffer::new(s);
+                if !add_oid(s, &mut c, narrow_in(s, s.rp(other)?)?) { return Ok(false); }
+                let (p, n) = blob_at(s, other + word)?;
+                put_part(&mut c, 0xA0, p, n);
+                put_part(&mut all, 0xA0, c.at, c.size);
+            }
+            2 | 3 | 7 => {
+                let w = s.wide(s.rp(value)?)?;
+                let mut j = 0u64;
+                while j < w.count { if w.get(j) > 127 { return Ok(false); } j += 1; }
+                put_text(s, &mut all, 0x80 + choice - 1, w);
+            }
+            5 => { let (p, n) = blob_at(s, value)?; put_part(&mut all, 0xA4, p, n); }
+            8 => { let (p, n) = blob_at(s, value)?; put_part(&mut all, 0x87, p, n); }
+            9 => { let start = all.size; if !add_oid(s, &mut all, narrow_in(s, s.rp(value)?)?) { return Ok(false); } poke8(all.at + start, 0x88); }
+            _ => return Ok(false),
+        }
+    }
+    put_part(b, 0x30, all.at, all.size);
+    Ok(true)
+}
+/// An INTEGER from a number without a sign, the lowest byte first.
+fn put_reversed<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64, n: u64) { let r = reversed(s, at, n); put_number(b, r, n); }
+/// The two numbers of an RSA key of `bits` from where its modulus starts, and for a private one the rest: RFC 8017's order.
+fn rsa_in<S: Sys>(s: &S, b: &mut Buffer<S>, from: u64, private: bool) -> Result<bool, Fault> {
+    // PUBLICKEYSTRUC, whose first byte is PUBLICKEYBLOB 6 or PRIVATEKEYBLOB 7, and RSAPUBKEY.
+    if s.r8(from)? != if private { 7 } else { 6 } || s.r32(from + 8)? != if private { 0x32415352 } else { 0x31415352 } { return Ok(false); }
+    let (bits, exponent) = (s.r32(from + 12)?, s.r32(from + 16)?);
+    if bits == 0 || bits > 16384 || bits & 15 != 0 { return Ok(false); }
+    let (full, half) = (bits / 8, bits / 16);
+    let p = s.span(from + 20, if private { 2 * full + 5 * half } else { full }, READ)?;
+    let e = scratch(s, 8);
+    poke32(e, exponent);
+    let mut c = Buffer::new(s);
+    if private { c.byte(2); c.byte(1); c.byte(0); }
+    put_reversed(s, &mut c, p, full);
+    put_reversed(s, &mut c, e, 4);
+    if private {
+        put_reversed(s, &mut c, p + full + 5 * half, full);
+        for i in 0..5u64 { put_reversed(s, &mut c, p + full + i * half, half); }
+    }
+    put_part(b, 0x30, c.at, c.size);
+    Ok(true)
+}
+pub fn encode<S: Sys>(s: &S, b: &mut Buffer<S>, kind: u64, from: u64) -> Result<bool, Fault> {
+    let word = s.word(from);
+    let mut c = Buffer::new(s);
+    match kind {
+        NAME => return name_in(s, b, from, false),
+        UNICODE_NAME => return name_in(s, b, from, true),
+        ALTERNATE_NAME => return others_in(s, b, from),
+        RSA_CSP_PUBLIC => return rsa_in(s, b, from, false),
+        RSA_CSP_PRIVATE => return rsa_in(s, b, from, true),
+        RSA_CNG_PUBLIC => {
+            let (e, m) = (s.r32(from + 8)?, s.r32(from + 12)?);
+            if s.r32(from)? != 0x31415352 || e > 0x1000 || m > 0x1000 { return Ok(false); }
+            let p = s.span(from + 24, e + m, READ)?;
+            put_number(&mut c, p + e, m);
+            put_number(&mut c, p, e);
+        }
+        PUBLIC_KEY_INFO => {
+            if !put_algorithm(s, &mut c, from)? { return Ok(false); }
+            let (p, n) = blob_at(s, from + 3 * word)?;
+            put_bits(&mut c, p, n, s.r32(from + 5 * word)?);
+        }
+        PRIVATE_KEY_INFO => {
+            let v = scratch(s, 8);
+            poke(v, s.r32(from)?);
+            put_signed(s, &mut c, 2, v, 5);
+            if !put_algorithm(s, &mut c, from + word)? { return Ok(false); }
+            let (p, n) = blob_at(s, from + 4 * word)?;
+            put_part(&mut c, 4, p, n);
+            let list = s.rp(from + 6 * word)?;
+            if list != 0 {
+                // CRYPT_ATTRIBUTES, each with an OID and a set of encoded values.
+                let (count, first) = (s.r32(list)?, s.rp(list + word)?);
+                let mut all = Buffer::new(s);
+                for i in 0..count {
+                    let a = first + 3 * word * i;
+                    let (mut one, mut values) = (Buffer::new(s), Buffer::new(s));
+                    if !add_oid(s, &mut one, narrow_in(s, s.rp(a)?)?) { return Ok(false); }
+                    let (m, at) = (s.r32(a + word)?, s.rp(a + 2 * word)?);
+                    for j in 0..m { let (p, n) = blob_at(s, at + 2 * word * j)?; values.bytes(p, n); }
+                    put_part(&mut one, 0x31, values.at, values.size);
+                    put_part(&mut all, 0x30, one.at, one.size);
+                }
+                put_part(&mut c, 0xA0, all.at, all.size);
+            }
+        }
+        ECC_PRIVATE => {
+            // CRYPT_ECC_PRIVATE_KEY_INFO as RFC 5915's ECPrivateKey.
+            let v = scratch(s, 8);
+            poke(v, s.r32(from)?);
+            put_signed(s, &mut c, 2, v, 5);
+            let (p, n) = blob_at(s, from + word)?;
+            put_part(&mut c, 4, p, n);
+            let curve = s.rp(from + 3 * word)?;
+            if curve != 0 { let mut o = Buffer::new(s); if !add_oid(s, &mut o, narrow_in(s, curve)?) { return Ok(false); } put_part(&mut c, 0xA0, o.at, o.size); }
+            let (p, n) = blob_at(s, from + 4 * word)?;
+            if n != 0 { let mut o = Buffer::new(s); put_bits(&mut o, p, n, s.r32(from + 6 * word)?); put_part(&mut c, 0xA1, o.at, o.size); }
+        }
+        ECC_SIGNATURE => {
+            for i in 0..2u64 { let (p, n) = blob_at(s, from + 2 * word * i)?; let r = reversed(s, p, n); put_number(&mut c, r, n); }
+        }
+        EXTENSIONS => {
+            let (count, list) = (s.r32(from)?, s.rp(from + word)?);
+            if !extensions_in(s, &mut c, count, list)? { return Ok(false); }
+        }
+        BASIC_CONSTRAINTS2 => {
+            if s.r32(from)? != 0 { c.byte(1); c.byte(1); c.byte(0xFF); }
+            if s.r32(from + 4)? != 0 { let v = scratch(s, 8); poke(v, s.r32(from + 8)?); put_signed(s, &mut c, 2, v, 5); }
+        }
+        ENHANCED_KEY_USAGE => {
+            let (count, list) = (s.r32(from)?, s.rp(from + word)?);
+            for i in 0..count { if !add_oid(s, &mut c, narrow_in(s, s.rp(list + word * i)?)?) { return Ok(false); } }
+        }
+        OCTET_STRING => { let (p, n) = blob_at(s, from)?; put_part(b, 4, p, n); return Ok(true); }
+        BITS | KEY_USAGE => {
+            let (p, n) = blob_at(s, from)?;
+            let (mut n, mut unused) = (n, s.r32(from + 2 * word)? & 7);
+            if kind == KEY_USAGE {
+                // A list of named bits has no zeros at its end.
+                while n != 0 && peek8(p + n - 1) == 0 { n -= 1; }
+                unused = 0;
+                while n != 0 && peek8(p + n - 1) >> unused & 1 == 0 { unused += 1; }
+            }
+            put_bits(b, p, n, unused);
+            return Ok(true);
+        }
+        INTEGER | ENUMERATED => {
+            let v = scratch(s, 8);
+            poke32(v, s.r32(from)?);
+            put_signed(s, b, if kind == INTEGER { 2 } else { 10 }, v, 4);
+            return Ok(true);
+        }
+        MULTI_BYTE_INTEGER => { let (p, n) = blob_at(s, from)?; put_signed(s, b, 2, p, n); return Ok(true); }
+        CHOICE_OF_TIME => { put_time(b, s.r32(from)? | s.r32(from + 4)? << 32); return Ok(true); }
+        OBJECT_IDENTIFIER => return Ok(add_oid(s, b, narrow_in(s, s.rp(from)?)?)),
+        _ => return Ok(false),
+    }
+    put_part(b, 0x30, c.at, c.size);
+    Ok(true)
+}
+/// CERT_EXTENSIONs one after the other.
+pub fn extensions_in<S: Sys>(s: &S, b: &mut Buffer<S>, count: u64, list: u64) -> Result<bool, Fault> {
+    let word = s.word(list);
+    for i in 0..count {
+        let e = list + 4 * word * i;
+        let mut one = Buffer::new(s);
+        if !add_oid(s, &mut one, narrow_in(s, s.rp(e)?)?) { return Ok(false); }
+        if s.r32(e + word)? != 0 { one.byte(1); one.byte(1); one.byte(0xFF); }
+        let (p, n) = blob_at(s, e + 2 * word)?;
+        put_part(&mut one, 4, p, n);
+        put_part(b, 0x30, one.at, one.size);
+    }
+    Ok(true)
+}
+fn known(kind: u64) -> bool {
+    match kind {
+        EXTENSIONS | NAME | PUBLIC_KEY_INFO | ALTERNATE_NAME | KEY_USAGE | BASIC_CONSTRAINTS2 | RSA_CSP_PUBLIC | UNICODE_NAME | OCTET_STRING | BITS | INTEGER
+        | MULTI_BYTE_INTEGER | ENUMERATED | CHOICE_OF_TIME | ENHANCED_KEY_USAGE | RSA_CSP_PRIVATE | PRIVATE_KEY_INFO | ECC_SIGNATURE | RSA_CNG_PUBLIC
+        | OBJECT_IDENTIFIER | ECC_PRIVATE => true,
+        _ => false,
+    }
+}
+/// Whether the program wants memory from a function of its own: the second field of CRYPT_ENCODE_PARA and CRYPT_DECODE_PARA.
+fn own_memory<S: Sys>(s: &S, parameters: u64) -> Result<bool, Fault> { Ok(parameters != 0 && s.rp(parameters + s.word(parameters))? != 0) }
+
+/// CryptEncodeObjectEx. A kind that isn't known fails with ERROR_FILE_NOT_FOUND, as the page says of one without a function.
+pub fn CryptEncodeObjectEx<S: Sys>(s: &S, _encoding: u64, kind: u64, from: u64, flags: u64, parameters: u64, to: u64, size: u64) -> Answer {
+    let kind = kind_of(s, kind)?;
+    if !known(kind) { return fail(s, NOT_FOUND); }
+    if from == 0 || size == 0 || flags & ALLOCATE != 0 && (to == 0 || own_memory(s, parameters)?) { return fail(s, BAD_ARGUMENT); }
+    s.span(size, 4, WRITE)?;
+    let mut b = Buffer::new(s);
+    if !encode(s, &mut b, kind, from)? { return fail(s, if kind == NAME || kind == UNICODE_NAME { BAD_STRING } else { BAD_ENCODE }); }
+    if flags & ALLOCATE == 0 { return give_bytes(s, b.at, b.size, to, size); }
+    s.span(to, s.word(to), WRITE)?;
+    let g = crate::k_base::LocalAlloc(s, 0, b.size)?;
+    if g == 0 { return fail(s, NOT_ENOUGH_MEMORY); }
+    s.give(g, b.at, b.size)?;
+    s.wp(to, g)?;
+    s.w32(size, b.size)?;
+    Ok(1)
+}
+pub fn CryptEncodeObject<S: Sys>(s: &S, encoding: u64, kind: u64, from: u64, to: u64, size: u64) -> Answer { CryptEncodeObjectEx(s, encoding, kind, from, 0, 0, to, size) }
+
+// Decoding.
+
+/// A structure that is being made: its bytes, the size of its places, and where in it they are.
+struct Image<'a, S> { s: &'a S, b: Buffer<'a, S>, places: Buffer<'a, S>, word: u64 }
+impl<'a, S: Sys> Image<'a, S> {
+    /// Room for a structure; where it starts.
+    fn room(&mut self, n: u64) -> u64 {
+        while self.b.size & 7 != 0 { self.b.byte(0); }
+        let at = self.b.size;
+        self.b.reserve(n);
+        fill(self.b.at + at, 0, n);
+        self.b.size += n;
+        at
+    }
+    fn number(&mut self, field: u64, value: u64) { poke32(self.b.at + field, value); }
+    fn point(&mut self, field: u64, to: u64) { put_word(self.b.at + field, self.word, to); self.places.u64(field); }
+    fn bytes(&mut self, field: u64, at: u64, n: u64) { let to = self.b.size; self.b.bytes(at, n); self.point(field, to); }
+    fn blob(&mut self, field: u64, at: u64, n: u64) { self.number(field, n); let w = self.word; if n != 0 { self.bytes(field + w, at, n); } }
+    fn oid(&mut self, field: u64, at: u64, n: u64) {
+        let r = scratch(self.s, 24 * n + 48);
+        let m = put_oid(at, n, r);
+        self.bytes(field, r, m);
+    }
+    /// A text with a zero after it.
+    fn wide(&mut self, field: u64, w: Wide) {
+        if self.b.size & 1 != 0 { self.b.byte(0); }
+        let to = self.b.size;
+        self.b.wide(w);
+        self.b.unit(0);
+        self.point(field, to);
+    }
+    fn algorithm(&mut self, field: u64, at: u64, n: u64) -> bool {
+        let Some((6, o, m, next)) = tlv(at, at + n) else { return false; };
+        self.oid(field, o, m);
+        let w = self.word;
+        self.blob(field + w, next, at + n - next);
+        true
+    }
+    /// The bytes of a number, the lowest first, in a field as large as Windows has it.
+    fn reversed(&mut self, field: u64, at: u64, n: u64) { let r = reversed(self.s, at, n); self.blob(field, r, n); }
+    fn bits(&mut self, field: u64, at: u64, n: u64) { let w = self.word; self.blob(field, at + 1, n - 1); self.number(field + 2 * w, peek8(at)); }
+}
+fn count_of(at: u64, end: u64) -> Option<u64> {
+    let (mut p, mut n) = (at, 0u64);
+    while p < end { let (_, _, _, next) = tlv(p, end)?; p = next; n += 1; }
+    Some(n)
+}
+fn name_out<S: Sys>(m: &mut Image<S>, c: u64, l: u64, unicode: bool) -> Option<()> {
+    let (w, end) = (m.word, c + l);
+    let count = count_of(c, end)?;
+    let list = m.room(2 * w * count);
+    m.number(0, count);
+    m.point(w, list);
+    let (mut p, mut i) = (c, 0u64);
+    while p < end {
+        let (0x31, sc, sl, next) = tlv(p, end)? else { return None; };
+        let n = count_of(sc, sc + sl)?;
+        let attributes = m.room(4 * w * n);
+        m.number(list + 2 * w * i, n);
+        m.point(list + 2 * w * i + w, attributes);
+        let (mut q, mut j) = (sc, 0u64);
+        while q < sc + sl {
+            let (0x30, ac, al, after) = tlv(q, sc + sl)? else { return None; };
+            let (6, o, ol, value) = tlv(ac, ac + al)? else { return None; };
+            let (tag, v, vl, _) = tlv(value, ac + al)?;
+            let a = attributes + 4 * w * j;
+            m.oid(a, o, ol);
+            let kind = kind_of_tag(tag);
+            m.number(a + w, kind);
+            if kind == 1 { m.blob(a + 2 * w, value, ac + al - value); }
+            else if tag != 4 && (unicode || tag == 0x1E || tag == 0x0C) {
+                let t = value_text(m.s, tag, v, vl);
+                m.number(a + 2 * w, 2 * t.count);
+                m.wide(a + 3 * w, t);
+            } else { m.blob(a + 2 * w, v, vl); }
+            q = after;
+            j += 1;
+        }
+        p = next;
+        i += 1;
+    }
+    Some(())
+}
+fn others_out<S: Sys>(m: &mut Image<S>, c: u64, l: u64) -> Option<()> {
+    let (w, end) = (m.word, c + l);
+    let count = count_of(c, end)?;
+    let list = m.room(3 * w * count);
+    m.number(0, count);
+    m.point(w, list);
+    let (mut p, mut i) = (c, 0u64);
+    while p < end {
+        let (tag, v, vl, next) = tlv(p, end)?;
+        let e = list + 3 * w * i;
+        let choice = (tag & 0x1F) + 1;
+        m.number(e, choice);
+        match choice {
+            1 => {
+                let (6, o, ol, value) = tlv(v, v + vl)? else { return None; };
+                let (0xA0, x, xl, _) = tlv(value, v + vl)? else { return None; };
+                let other = m.room(3 * w);
+                m.point(e + w, other);
+                m.oid(other, o, ol);
+                m.blob(other + w, x, xl);
+            }
+            2 | 3 | 7 => { let t = value_text(m.s, 0x16, v, vl); m.wide(e + w, t); }
+            9 => m.oid(e + w, v, vl),
+            _ => m.blob(e + w, v, vl),
+        }
+        p = next;
+        i += 1;
+    }
+    Some(())
+}
+/// An RSA key as the CryptoAPI's blob, or for `cng` as BCRYPT_RSAKEY_BLOB with the exponent first.
+fn rsa_out<S: Sys>(m: &mut Image<S>, c: u64, l: u64, private: bool, cng: bool) -> Option<()> {
+    let end = c + l;
+    let mut p = c;
+    if private { let (_, _, next) = number(p, end)?; p = next; }
+    let (n, nl, next) = number(p, end)?;
+    let (e, el, next) = number(next, end)?;
+    if cng {
+        let at = m.room(24);
+        for (o, v) in [(0u64, 0x31415352u64), (4, 8 * nl - lead(n)), (8, el), (12, nl)].iter() { m.number(at + *o, *v); }
+        m.b.bytes(e, el);
+        m.b.bytes(n, nl);
+        return Some(());
+    }
+    if el > 4 { return None; }
+    let bits = nl + 7 & !7;
+    let (full, half) = (bits, bits / 2);
+    let at = m.room(20 + if private { 2 * full + 5 * half } else { full });
+    // CALG_RSA_KEYX 0xA400
+    poke8(m.b.at + at, if private { 7 } else { 6 });
+    poke8(m.b.at + at + 1, 2);
+    m.number(at + 4, 0xA400);
+    m.number(at + 8, if private { 0x32415352 } else { 0x31415352 });
+    m.number(at + 12, 8 * full);
+    put(m, at + 16, e, el, 4);
+    put(m, at + 20, n, nl, full);
+    if private {
+        let (d, dl, next) = number(next, end)?;
+        if !put(m, at + 20 + full + 5 * half, d, dl, full) { return None; }
+        let mut p = next;
+        for i in 0..5u64 {
+            let (v, vl, next) = number(p, end)?;
+            if !put(m, at + 20 + full + i * half, v, vl, half) { return None; }
+            p = next;
+        }
+    }
+    Some(())
+}
+/// A number in a field of an image, the lowest byte first; whether it fits.
+fn put<S: Sys>(m: &mut Image<S>, to: u64, from: u64, size: u64, room: u64) -> bool {
+    if size > room { return false; }
+    let r = reversed(m.s, from, size);
+    copy(m.b.at + to, r, size);
+    true
+}
+/// The zero bits before a number.
+fn lead(at: u64) -> u64 { let mut n = 0u64; while n < 8 && peek8(at) << n & 0x80 == 0 { n += 1; } n }
+fn decode<S: Sys>(m: &mut Image<S>, kind: u64, at: u64, n: u64) -> Option<()> {
+    let w = m.word;
+    let (tag, c, l, _) = tlv(at, at + n)?;
+    let end = c + l;
+    let wanted = match kind { OCTET_STRING => 4, BITS | KEY_USAGE => 3, INTEGER | MULTI_BYTE_INTEGER => 2, ENUMERATED => 10, OBJECT_IDENTIFIER => 6, CHOICE_OF_TIME => tag, _ => 0x30 };
+    if tag != wanted { return None; }
+    match kind {
+        NAME | UNICODE_NAME => { m.room(2 * w); name_out(m, c, l, kind == UNICODE_NAME)?; }
+        ALTERNATE_NAME => { m.room(2 * w); others_out(m, c, l)?; }
+        RSA_CSP_PUBLIC => rsa_out(m, c, l, false, false)?,
+        RSA_CSP_PRIVATE => rsa_out(m, c, l, true, false)?,
+        RSA_CNG_PUBLIC => rsa_out(m, c, l, false, true)?,
+        PUBLIC_KEY_INFO => {
+            m.room(6 * w);
+            let (0x30, a, al, next) = tlv(c, end)? else { return None; };
+            let (3, b, bl, _) = tlv(next, end)? else { return None; };
+            if bl == 0 || !m.algorithm(0, a, al) { return None; }
+            m.bits(3 * w, b, bl);
+        }
+        PRIVATE_KEY_INFO => {
+            m.room(7 * w);
+            let (v, vl, next) = number(c, end)?;
+            m.number(0, if vl == 0 { 0 } else { peek8(v + vl - 1) });
+            let (0x30, a, al, next) = tlv(next, end)? else { return None; };
+            let (4, k, kl, next) = tlv(next, end)? else { return None; };
+            if !m.algorithm(w, a, al) { return None; }
+            m.blob(4 * w, k, kl);
+            if next < end {
+                let (0xA0, a, al, _) = tlv(next, end)? else { return None; };
+                let count = count_of(a, a + al)?;
+                let list = m.room(2 * w);
+                m.point(6 * w, list);
+                let first = m.room(3 * w * count);
+                m.number(list, count);
+                m.point(list + w, first);
+                let (mut p, mut i) = (a, 0u64);
+                while p < a + al {
+                    let (0x30, x, xl, after) = tlv(p, a + al)? else { return None; };
+                    let (6, o, ol, set) = tlv(x, x + xl)? else { return None; };
+                    let (0x31, y, yl, _) = tlv(set, x + xl)? else { return None; };
+                    let one = first + 3 * w * i;
+                    m.oid(one, o, ol);
+                    let values = count_of(y, y + yl)?;
+                    let place = m.room(2 * w * values);
+                    m.number(one + w, values);
+                    m.point(one + 2 * w, place);
+                    let (mut q, mut j) = (y, 0u64);
+                    while q < y + yl { let (_, _, _, z) = tlv(q, y + yl)?; m.blob(place + 2 * w * j, q, z - q); q = z; j += 1; }
+                    p = after;
+                    i += 1;
+                }
+            }
+        }
+        ECC_PRIVATE => {
+            m.room(7 * w);
+            let (v, vl, next) = number(c, end)?;
+            m.number(0, if vl == 0 { 0 } else { peek8(v + vl - 1) });
+            let (4, k, kl, next) = tlv(next, end)? else { return None; };
+            m.blob(w, k, kl);
+            let mut p = next;
+            while p < end {
+                let (tag, x, xl, next) = tlv(p, end)?;
+                let (inner, o, ol, _) = tlv(x, x + xl)?;
+                if tag == 0xA0 && inner == 6 { m.oid(3 * w, o, ol); }
+                if tag == 0xA1 && inner == 3 && ol != 0 { m.bits(4 * w, o, ol); }
+                p = next;
+            }
+        }
+        ECC_SIGNATURE => {
+            m.room(4 * w);
+            let (r, rl, next) = number(c, end)?;
+            let (q, ql, _) = number(next, end)?;
+            m.reversed(0, r, rl);
+            m.reversed(2 * w, q, ql);
+        }
+        EXTENSIONS => {
+            m.room(2 * w);
+            let count = count_of(c, end)?;
+            let list = m.room(4 * w * count);
+            m.number(0, count);
+            m.point(w, list);
+            let (mut p, mut i) = (c, 0u64);
+            while p < end {
+                let (0x30, x, xl, after) = tlv(p, end)? else { return None; };
+                let (6, o, ol, next) = tlv(x, x + xl)? else { return None; };
+                let e = list + 4 * w * i;
+                m.oid(e, o, ol);
+                let (mut tag, mut v, mut vl, next) = tlv(next, x + xl)?;
+                if tag == 1 { m.number(e + w, if vl != 0 && peek8(v) != 0 { 1 } else { 0 }); let (a, b, d, _) = tlv(next, x + xl)?; tag = a; v = b; vl = d; }
+                if tag != 4 { return None; }
+                m.blob(e + 2 * w, v, vl);
+                p = after;
+                i += 1;
+            }
+        }
+        BASIC_CONSTRAINTS2 => {
+            m.room(12);
+            let mut p = c;
+            while p < end {
+                let (tag, v, vl, next) = tlv(p, end)?;
+                if tag == 1 && vl != 0 && peek8(v) != 0 { m.number(0, 1); }
+                if tag == 2 { m.number(4, 1); m.number(8, value_of(v, vl)); }
+                p = next;
+            }
+        }
+        ENHANCED_KEY_USAGE => {
+            m.room(2 * w);
+            let count = count_of(c, end)?;
+            let list = m.room(w * count);
+            m.number(0, count);
+            m.point(w, list);
+            let (mut p, mut i) = (c, 0u64);
+            while p < end { let (6, o, ol, next) = tlv(p, end)? else { return None; }; m.oid(list + w * i, o, ol); p = next; i += 1; }
+        }
+        OCTET_STRING => { m.room(2 * w); m.blob(0, c, l); }
+        BITS | KEY_USAGE => { if l == 0 { return None; } m.room(3 * w); m.bits(0, c, l); }
+        INTEGER | ENUMERATED => { if l == 0 || l > 4 { return None; } m.room(4); m.number(0, value_of(c, l)); }
+        MULTI_BYTE_INTEGER => { m.room(2 * w); m.reversed(0, c, l); }
+        CHOICE_OF_TIME => { if tag != 0x17 && tag != 0x18 { return None; } m.room(8); let t = time_of(tag, c, l); m.number(0, t); m.number(4, t >> 32); }
+        OBJECT_IDENTIFIER => { m.room(w); m.oid(0, c, l); }
+        _ => return None,
+    }
+    Some(())
+}
+/// A small INTEGER with its sign.
+fn value_of(at: u64, n: u64) -> u64 {
+    let mut v = if n != 0 && peek8(at) & 0x80 != 0 { !0u64 } else { 0 };
+    let mut i = 0u64;
+    while i < n { v = v << 8 | peek8(at + i); i += 1; }
+    v & 0xFFFFFFFF
+}
+/// CryptDecodeObjectEx. CRYPT_DECODE_NOCOPY_FLAG 1 changes nothing: what is decoded never leads into what was encoded.
+pub fn CryptDecodeObjectEx<S: Sys>(s: &S, _encoding: u64, kind: u64, from: u64, n: u64, flags: u64, parameters: u64, to: u64, size: u64) -> Answer {
+    let kind = kind_of(s, kind)?;
+    let n = n & 0xFFFFFFFF;
+    if !known(kind) { return fail(s, NOT_FOUND); }
+    if size == 0 || flags & ALLOCATE != 0 && (to == 0 || own_memory(s, parameters)?) { return fail(s, BAD_ARGUMENT); }
+    let p = s.span(from, n, READ)?;
+    let room = s.r32(size)?;
+    s.span(size, 4, WRITE)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    let mut m = Image { s, b: Buffer::new(s), places: Buffer::new(s), word: if s.narrow() { 4 } else { 8 } };
+    if decode(&mut m, kind, c, n).is_none() { return fail(s, BAD_TAG); }
+    let whole = m.b.size;
+    let mut g = to;
+    if flags & ALLOCATE != 0 {
+        s.span(to, s.word(to), WRITE)?;
+        g = crate::k_base::LocalAlloc(s, 0, whole)?;
+        if g == 0 { return fail(s, NOT_ENOUGH_MEMORY); }
+    } else {
+        s.w32(size, whole)?;
+        if to == 0 { return Ok(1); }
+        if room < whole { return fail(s, 234); }
+    }
+    let mut i = 0u64;
+    while i < m.places.size {
+        let field = m.b.at + peek(m.places.at + i);
+        let offset = if m.word == 4 { peek32(field) } else { peek(field) };
+        put_word(field, m.word, g + offset);
+        i += 8;
+    }
+    s.give(g, m.b.at, whole)?;
+    if flags & ALLOCATE != 0 { s.wp(to, g)?; s.w32(size, whole)?; }
+    Ok(1)
+}
+pub fn CryptDecodeObject<S: Sys>(s: &S, encoding: u64, kind: u64, from: u64, n: u64, flags: u64, to: u64, size: u64) -> Answer { CryptDecodeObjectEx(s, encoding, kind, from, n, flags & 1, 0, to, size) }

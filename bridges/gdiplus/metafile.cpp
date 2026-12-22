@@ -163,9 +163,12 @@ Status play(Graphics &g, Metafile &f, const PointF (&to)[3], const RectF &from, 
         if (f.wmf) p.gdi.window(f.bounds);
         else p.gdi.device(f.header.emf.device[0], f.header.emf.device[1], f.dpi_x / 25.4, f.dpi_y / 25.4);
         { std::lock_guard l(playing_lock); playing.push_back(&p); }
+        Reachable low;
         each_record(f, [&](const Record &r) {
             if (!each) { play_record(p, r.type, r.flags, r.data, r.size); return true; }
-            if (each(r.type, r.flags, r.size, r.size ? r.data : nullptr, context)) return true;
+            // The program gets the record's bytes where it reaches them.
+            if (host->narrow && r.size) { if (!low.resize(r.size)) throw std::bad_alloc(); memcpy(low.data(), r.data, r.size); }
+            if (each(r.type, r.flags, r.size, !r.size ? nullptr : host->narrow ? low.data() : r.data, context)) return true;
             s = Aborted;
             return false;
         });
@@ -231,9 +234,11 @@ ENUMERATE(I, PointI, RectI)
 // Opening. gdi32's own metafiles are asked for their bits.
 static bool gdi_bits(const char *function, uint64_t handle, Bytes &out) {
     if (!found_function("gdi32.dll", function)) return false;
-    UINT n = program<UINT>("gdi32.dll", function, "ILIp", handle, 0, 0);
-    out.resize(n);
-    return n && program<UINT>("gdi32.dll", function, "ILIp", handle, n, out.data()) == n;
+    UINT n = program<UINT>("gdi32.dll", function, "IkIp", handle, 0, 0);
+    Reachable b(n);
+    if (!n || b.empty() || program<UINT>("gdi32.dll", function, "IkIp", handle, n, b.data()) != n) return false;
+    out.assign(b.data(), b.data() + n);
+    return true;
 }
 static Status open(Bytes b, const PlaceableHeader *p, Metafile **out, Status bad) {
     MetafileHeader h;
@@ -242,34 +247,34 @@ static Status open(Bytes b, const PlaceableHeader *p, Metafile **out, Status bad
     *out = f;
     return Ok;
 }
-GDIP(GdipCreateMetafileFromFile, const WCHAR *file, Metafile **out) { NEED(file && out); *out = nullptr; Bytes b; if (read_file(file, b)) return GenericError; return open(std::move(b), nullptr, out, GenericError); }
-GDIP(GdipCreateMetafileFromWmfFile, const WCHAR *file, const PlaceableHeader *p, Metafile **out) { NEED(file && out); *out = nullptr; Bytes b; if (read_file(file, b)) return GenericError; return open(std::move(b), p, out, GenericError); }
-GDIP(GdipCreateMetafileFromStream, IStream *s, Metafile **out) { NEED(s && out); *out = nullptr; Bytes b; if (!read_stream(s, b)) return GenericError; return open(std::move(b), nullptr, out, GenericError); }
-GDIP(GdipCreateMetafileFromEmf, uint64_t emf, BOOL own, Metafile **out) {
+GDIP(GdipCreateMetafileFromFile, const WCHAR *file, mbi::out<Metafile *> out) { NEED(file && out); *out = nullptr; Bytes b; if (read_file(file, b)) return GenericError; return open(std::move(b), nullptr, out, GenericError); }
+GDIP(GdipCreateMetafileFromWmfFile, const WCHAR *file, const PlaceableHeader *p, mbi::out<Metafile *> out) { NEED(file && out); *out = nullptr; Bytes b; if (read_file(file, b)) return GenericError; return open(std::move(b), p, out, GenericError); }
+GDIP(GdipCreateMetafileFromStream, IStream *s, mbi::out<Metafile *> out) { NEED(s && out); *out = nullptr; Bytes b; if (!read_stream(s, b)) return GenericError; return open(std::move(b), nullptr, out, GenericError); }
+GDIP(GdipCreateMetafileFromEmf, HANDLE emf, BOOL own, mbi::out<Metafile *> out) {
     NEED(emf && out);
     *out = nullptr;
     Bytes b;
     if (!gdi_bits("GetEnhMetaFileBits", emf, b)) return found_function("gdi32.dll", "GetEnhMetaFileBits") ? GenericError : not_done("GdipCreateMetafileFromEmf without gdi32's GetEnhMetaFileBits");
     Status s = open(std::move(b), nullptr, out, GenericError);
-    if (!s && own) program("gdi32.dll", "DeleteEnhMetaFile", "iL", emf);
+    if (!s && own) program("gdi32.dll", "DeleteEnhMetaFile", "ik", emf);
     return s;
 }
-GDIP(GdipCreateMetafileFromWmf, uint64_t wmf, BOOL own, const PlaceableHeader *p, Metafile **out) {
+GDIP(GdipCreateMetafileFromWmf, HANDLE wmf, BOOL own, const PlaceableHeader *p, mbi::out<Metafile *> out) {
     NEED(wmf && out);
     *out = nullptr;
     Bytes b;
     if (!gdi_bits("GetMetaFileBitsEx", wmf, b)) return found_function("gdi32.dll", "GetMetaFileBitsEx") ? GenericError : not_done("GdipCreateMetafileFromWmf without gdi32's GetMetaFileBitsEx");
     Status s = open(std::move(b), p, out, GenericError);
-    if (!s && own) program("gdi32.dll", "DeleteMetaFile", "iL", wmf);
+    if (!s && own) program("gdi32.dll", "DeleteMetaFile", "ik", wmf);
     return s;
 }
-GDIP(GdipGetHemfFromMetafile, Metafile *f, uint64_t *out) {
+GDIP(GdipGetHemfFromMetafile, Metafile *f, mbi::out<HANDLE> out) {
     NEED(metafile_of(f) && out);
     *out = 0;
     if (f->recorder) return ObjectBusy;
     if (f->wmf || f->bytes.empty()) return InvalidParameter;
     if (!found_function("gdi32.dll", "SetEnhMetaFileBits")) return not_done("GdipGetHemfFromMetafile without gdi32's SetEnhMetaFileBits");
-    *out = program("gdi32.dll", "SetEnhMetaFileBits", "LIp", UINT(f->bytes.size()), f->bytes.data());
+    *out = program("gdi32.dll", "SetEnhMetaFileBits", "kIp", UINT(f->bytes.size()), Shown(f->bytes.data(), f->bytes.size()).at);
     if (!*out) return Win32Error;
     // The metafile is the caller's from now on, and this one has nothing left.
     f->bytes.clear();
@@ -286,8 +291,8 @@ GDIP(GdipGetMetafileHeaderFromMetafile, Metafile *f, MetafileHeader *out) {
 }
 GDIP(GdipGetMetafileHeaderFromFile, const WCHAR *file, MetafileHeader *out) { NEED(file && out); Bytes b; if (read_file(file, b)) return GenericError; return header_of(std::move(b), nullptr, out); }
 GDIP(GdipGetMetafileHeaderFromStream, IStream *s, MetafileHeader *out) { NEED(s && out); Bytes b; if (!read_stream(s, b)) return GenericError; return header_of(std::move(b), nullptr, out); }
-GDIP(GdipGetMetafileHeaderFromEmf, uint64_t emf, MetafileHeader *out) { NEED(emf && out); Bytes b; if (!gdi_bits("GetEnhMetaFileBits", emf, b)) return found_function("gdi32.dll", "GetEnhMetaFileBits") ? GenericError : not_done("GdipGetMetafileHeaderFromEmf without gdi32's GetEnhMetaFileBits"); return header_of(std::move(b), nullptr, out); }
-GDIP(GdipGetMetafileHeaderFromWmf, uint64_t wmf, const PlaceableHeader *p, MetafileHeader *out) { NEED(wmf && p && out); Bytes b; if (!gdi_bits("GetMetaFileBitsEx", wmf, b)) return found_function("gdi32.dll", "GetMetaFileBitsEx") ? GenericError : not_done("GdipGetMetafileHeaderFromWmf without gdi32's GetMetaFileBitsEx"); return header_of(std::move(b), p, out); }
+GDIP(GdipGetMetafileHeaderFromEmf, HANDLE emf, MetafileHeader *out) { NEED(emf && out); Bytes b; if (!gdi_bits("GetEnhMetaFileBits", emf, b)) return found_function("gdi32.dll", "GetEnhMetaFileBits") ? GenericError : not_done("GdipGetMetafileHeaderFromEmf without gdi32's GetEnhMetaFileBits"); return header_of(std::move(b), nullptr, out); }
+GDIP(GdipGetMetafileHeaderFromWmf, HANDLE wmf, const PlaceableHeader *p, MetafileHeader *out) { NEED(wmf && p && out); Bytes b; if (!gdi_bits("GetMetaFileBitsEx", wmf, b)) return found_function("gdi32.dll", "GetMetaFileBitsEx") ? GenericError : not_done("GdipGetMetafileHeaderFromWmf without gdi32's GetMetaFileBitsEx"); return header_of(std::move(b), p, out); }
 GDIP(GdipSetMetafileDownLevelRasterizationLimit, Metafile *f, UINT dpi) { NEED(metafile_of(f) && (!dpi || dpi >= 10)); if (!f->recorder) return WrongState; f->limit = dpi ? dpi : 96; return Ok; }
 GDIP(GdipGetMetafileDownLevelRasterizationLimit, const Metafile *f, UINT *out) { NEED(good(f) && f->kind == ImageMetafile && out); if (!f->recorder) return WrongState; *out = f->limit; return Ok; }
 
@@ -304,7 +309,7 @@ static Metafile *begin(INT type, double dpi_x, double dpi_y, const INT (&device)
 }
 static Status record(uint64_t hdc, INT type, const RectF *frame, INT unit, const WCHAR *description, Metafile **out) {
     NEED(hdc && out && type >= TypeEmf && type <= TypeDual && unit >= UnitPixel && unit <= 7);
-    auto cap = [&](INT k) { return INT(program("gdi32.dll", "GetDeviceCaps", "iLi", hdc, k)); };
+    auto cap = [&](INT k) { return INT(program("gdi32.dll", "GetDeviceCaps", "iki", hdc, k)); };
     double x = cap(88), y = cap(90);
     if (x <= 0 || y <= 0) x = y = 96;
     INT device[2] = { std::max(1, cap(8)), std::max(1, cap(10)) }, micrometers[2] = { as_int(std::lround(device[0] * 25400 / x)), as_int(std::lround(device[1] * 25400 / y)) };
@@ -320,9 +325,9 @@ static Status record(uint64_t hdc, INT type, const RectF *frame, INT unit, const
 }
 static Status with_file(Metafile *f, const WCHAR *file) { f->file = file; return Ok; }
 #define RECORD(I, R) \
-    GDIP(GdipRecordMetafile##I, uint64_t hdc, INT type, const R *frame, INT unit, const WCHAR *d, Metafile **out) { RectF r; if (frame) r = f_of(*frame); return record(hdc, type, frame ? &r : nullptr, unit, d, out); } \
-    GDIP(GdipRecordMetafileFileName##I, const WCHAR *file, uint64_t hdc, INT type, const R *frame, INT unit, const WCHAR *d, Metafile **out) { NEED(file); RectF r; if (frame) r = f_of(*frame); Status s = record(hdc, type, frame ? &r : nullptr, unit, d, out); return s ? s : with_file(*out, file); } \
-    GDIP(GdipRecordMetafileStream##I, IStream *stream, uint64_t hdc, INT type, const R *frame, INT unit, const WCHAR *d, Metafile **out) { NEED(stream); RectF r; if (frame) r = f_of(*frame); Status s = record(hdc, type, frame ? &r : nullptr, unit, d, out); if (!s) (*out)->stream = Ref<IStream>::share(stream); return s; }
+    GDIP(GdipRecordMetafile##I, HANDLE hdc, INT type, const R *frame, INT unit, const WCHAR *d, mbi::out<Metafile *> out) { RectF r; if (frame) r = f_of(*frame); return record(hdc, type, frame ? &r : nullptr, unit, d, out); } \
+    GDIP(GdipRecordMetafileFileName##I, const WCHAR *file, HANDLE hdc, INT type, const R *frame, INT unit, const WCHAR *d, mbi::out<Metafile *> out) { NEED(file); RectF r; if (frame) r = f_of(*frame); Status s = record(hdc, type, frame ? &r : nullptr, unit, d, out); return s ? s : with_file(*out, file); } \
+    GDIP(GdipRecordMetafileStream##I, IStream *stream, HANDLE hdc, INT type, const R *frame, INT unit, const WCHAR *d, mbi::out<Metafile *> out) { NEED(stream); RectF r; if (frame) r = f_of(*frame); Status s = record(hdc, type, frame ? &r : nullptr, unit, d, out); if (!s) (*out)->stream = Ref<IStream>::share(stream); return s; }
 RECORD(, RectF)
 RECORD(I, RectI)
 
@@ -351,15 +356,15 @@ static Status convert(const Graphics *ref, Metafile *f, BOOL *converted, INT typ
     *out = n.release();
     return Ok;
 }
-GDIP(GdipConvertToEmfPlus, const Graphics *g, Metafile *f, BOOL *done, INT type, const WCHAR *d, Metafile **out) { return convert(g, f, done, type, d, nullptr, nullptr, out); }
-GDIP(GdipConvertToEmfPlusToFile, const Graphics *g, Metafile *f, BOOL *done, const WCHAR *file, INT type, const WCHAR *d, Metafile **out) { NEED(file); return convert(g, f, done, type, d, file, nullptr, out); }
-GDIP(GdipConvertToEmfPlusToStream, const Graphics *g, Metafile *f, BOOL *done, IStream *stream, INT type, const WCHAR *d, Metafile **out) { NEED(stream); return convert(g, f, done, type, d, nullptr, stream, out); }
-static UINT to_wmf(uint64_t emf, UINT size, BYTE *data, INT map, INT) {
+GDIP(GdipConvertToEmfPlus, const Graphics *g, Metafile *f, BOOL *done, INT type, const WCHAR *d, mbi::out<Metafile *> out) { return convert(g, f, done, type, d, nullptr, nullptr, out); }
+GDIP(GdipConvertToEmfPlusToFile, const Graphics *g, Metafile *f, BOOL *done, const WCHAR *file, INT type, const WCHAR *d, mbi::out<Metafile *> out) { NEED(file); return convert(g, f, done, type, d, file, nullptr, out); }
+GDIP(GdipConvertToEmfPlusToStream, const Graphics *g, Metafile *f, BOOL *done, IStream *stream, INT type, const WCHAR *d, mbi::out<Metafile *> out) { NEED(stream); return convert(g, f, done, type, d, nullptr, stream, out); }
+static UINT to_wmf(HANDLE emf, UINT size, BYTE *data, INT map, INT) {
     // gdi32 makes the same of it.
     if (!found_function("gdi32.dll", "GetWinMetaFileBits")) { not_done("GdipEmfToWmfBits without gdi32's GetWinMetaFileBits"); return 0; }
-    uint64_t dc = program("user32.dll", "GetDC", "LL", 0);
-    UINT n = program<UINT>("gdi32.dll", "GetWinMetaFileBits", "ILIpiL", emf, size, data, map, dc);
-    program("user32.dll", "ReleaseDC", "iLL", 0, dc);
+    uint64_t dc = program("user32.dll", "GetDC", "kk", 0);
+    UINT n = program<UINT>("gdi32.dll", "GetWinMetaFileBits", "IkIpik", emf, size, data, map, dc);
+    program("user32.dll", "ReleaseDC", "ikk", 0, dc);
     return n;
 }
 static const Exported to_wmf_row(mbi::row("GdipEmfToWmfBits", &to_wmf));

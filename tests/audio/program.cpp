@@ -13,6 +13,9 @@
 #include <xaudio2.h>
 #include <xaudio2fx.h>
 #include <x3daudio.h>
+#include <xapo.h>
+#include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -387,8 +390,248 @@ static void files() {
     CHECK(mciSendStringA("play t", NULL, 0, NULL) == MCIERR_INVALID_DEVICE_NAME);
 }
 
+// An effect of the program's own, which halves the sound where it is.
+struct Half : IXAPO {
+    LONG references = 1; int locked = 0, passes = 0; UINT32 channels = 0;
+    STDMETHODIMP QueryInterface(REFIID iid, void **out) override { if (iid == __uuidof(IXAPO) || iid == IID_IUnknown) { *out = this; AddRef(); return S_OK; } *out = NULL; return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&references); }
+    STDMETHODIMP_(ULONG) Release() override { return InterlockedDecrement(&references); }
+    STDMETHODIMP GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override {
+        auto *p = (XAPO_REGISTRATION_PROPERTIES *)CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
+        memset(p, 0, sizeof *p);
+        p->MajorVersion = 1;
+        p->Flags = XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_BITSPERSAMPLE_MUST_MATCH | XAPO_FLAG_BUFFERCOUNT_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED;
+        p->MinInputBufferCount = p->MaxInputBufferCount = p->MinOutputBufferCount = p->MaxOutputBufferCount = 1;
+        *out = p;
+        return S_OK;
+    }
+    STDMETHODIMP IsInputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *, WAVEFORMATEX **) override { return S_OK; }
+    STDMETHODIMP IsOutputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *, WAVEFORMATEX **) override { return S_OK; }
+    STDMETHODIMP Initialize(const void *, UINT32) override { return S_OK; }
+    STDMETHODIMP_(void) Reset() override {}
+    STDMETHODIMP LockForProcess(UINT32 ins, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 outs, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) override {
+        CHECK(ins == 1 && outs == 1 && in->MaxFrameCount == out->MaxFrameCount && in->MaxFrameCount && in->pFormat->nSamplesPerSec == 48000);
+        channels = in->pFormat->nChannels; locked++;
+        return S_OK;
+    }
+    STDMETHODIMP_(void) UnlockForProcess() override { locked--; }
+    STDMETHODIMP_(void) Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, WINBOOL on) override {
+        const float *from = (const float *)in->pBuffer; float *to = (float *)out->pBuffer;
+        for (UINT32 i = 0; i < in->ValidFrameCount * channels; i++) to[i] = on ? from[i] / 2 : from[i];
+        out->ValidFrameCount = in->ValidFrameCount;
+        out->BufferFlags = in->BufferFlags;
+        passes++;
+    }
+    STDMETHODIMP_(UINT32) CalcInputFrames(UINT32 n) override { return n; }
+    STDMETHODIMP_(UINT32) CalcOutputFrames(UINT32 n) override { return n; }
+};
+#pragma pack(push, 1)
+struct Levels { float *peak, *rms; UINT32 channels; };      // XAUDIO2FX_VOLUMEMETER_LEVELS
+#pragma pack(pop)
+// A tone at a half, through a submix voice with the program's own effect and a volume meter.
+static void effects() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IXAudio2 *x; IXAudio2MasteringVoice *master; IXAudio2SubmixVoice *mix; IXAudio2SourceVoice *voice; IUnknown *meter;
+    OK(XAudio2Create(&x, 0, XAUDIO2_DEFAULT_PROCESSOR));
+    OK(x->CreateMasteringVoice(&master, 2, 48000));
+    static Half half;
+    OK(CreateAudioVolumeMeter(&meter));
+    XAUDIO2_EFFECT_DESCRIPTOR each[2] = { { &half, TRUE, 2 }, { meter, TRUE, 2 } };
+    XAUDIO2_EFFECT_CHAIN chain = { 2, each };
+    OK(x->CreateSubmixVoice(&mix, 2, 48000, 0, 0, NULL, &chain));
+    XAUDIO2_SEND_DESCRIPTOR send = { 0, mix };
+    XAUDIO2_VOICE_SENDS sends = { 1, &send };
+    WAVEFORMATEX f = pcm(2, 48000, 16);
+    OK(x->CreateSourceVoice(&voice, &f, 0, 2, NULL, &sends));
+    XAUDIO2_BUFFER b = {};
+    b.Flags = XAUDIO2_END_OF_STREAM;
+    b.AudioBytes = 24000 * 4;
+    b.pAudioData = (const BYTE *)tone(48000, 1000, 0.5, 24000, 2);
+    b.pContext = &b;
+    OK(voice->SubmitSourceBuffer(&b));
+    OK(voice->Start());
+    Sleep(250);
+    XAUDIO2_VOICE_STATE state;
+    voice->GetState(&state);
+    CHECK(state.pCurrentBufferContext == &b && state.BuffersQueued == 1 && state.SamplesPlayed > 0);
+    float peak[2] = {}, rms[2] = {};
+    Levels levels = { peak, rms, 2 };
+    OK(mix->GetEffectParameters(1, &levels, sizeof levels));
+    printf("effects: peak %.3f %.3f, rms %.3f, %d passes\n", peak[0], peak[1], rms[0], half.passes);
+    CHECK(fabs(peak[0] - 0.25) < 0.01 && fabs(peak[1] - 0.25) < 0.01 && fabs(rms[0] - 0.177) < 0.01 && half.locked == 1);
+    WINBOOL on = FALSE;
+    mix->GetEffectState(0, &on);
+    CHECK(on);
+    Sleep(400);
+    voice->DestroyVoice(); mix->DestroyVoice(); master->DestroyVoice(); x->Release(); meter->Release();
+    CHECK(half.locked == 0 && half.references == 1);
+}
+
+static int listed;
+static BOOL CALLBACK list_a(GUID *g, const char *name, const char *module, void *context) { if (context == &listed && name[0] && module && (listed || !g)) listed++; return TRUE; }
+static BOOL CALLBACK list_w(GUID *g, const WCHAR *name, const WCHAR *module, void *context) { if (context == &listed && name[0] && module && (listed || !g)) listed++; return TRUE; }
+struct Volume : IAudioEndpointVolumeCallback {
+    int calls = 0; float level = 0; UINT channels = 0;
+    STDMETHODIMP QueryInterface(REFIID, void **out) override { *out = this; return S_OK; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP OnNotify(AUDIO_VOLUME_NOTIFICATION_DATA *d) override { calls++; level = d->fMasterVolume; channels = d->nChannels; return S_OK; }
+};
+// An I/O procedure of the program's: its file is memory.
+static char file[1000]; static LONG file_at, file_size; static int file_calls;
+static LRESULT CALLBACK io(LPSTR p, UINT m, LPARAM a, LPARAM b) {
+    MMIOINFO *i = (MMIOINFO *)p;
+    file_calls++;
+    if (i->adwInfo[0] != 0x1234) return -1;
+    if (m == MMIOM_READ) { LONG n = (LONG)b < file_size - file_at ? (LONG)b : file_size - file_at; memcpy((void *)a, file + file_at, n); file_at += n; i->lDiskOffset += n; return n; }
+    if (m == MMIOM_WRITE || m == MMIOM_WRITEFLUSH) { memcpy(file + file_at, (void *)a, b); file_at += (LONG)b; if (file_at > file_size) file_size = file_at; i->lDiskOffset += (LONG)b; return b; }
+    if (m == MMIOM_SEEK) { file_at = (LONG)(b == SEEK_SET ? a : b == SEEK_CUR ? file_at + a : file_size + a); i->lDiskOffset = file_at; return file_at; }
+    return 0;
+}
+// What the parts before this one leave out.
+static void more() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *e; IMMDevice *d; IPropertyStore *store;
+    OK(CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&e));
+    OK(e->GetDefaultAudioEndpoint(eRender, eConsole, &d));
+    WCHAR *id = NULL;
+    OK(d->GetId(&id));
+    CHECK(id && id[0]);
+    CoTaskMemFree(id);
+    OK(d->OpenPropertyStore(STGM_READ, &store));
+    PROPVARIANT v;
+    memset(&v, 0, sizeof v);
+    OK(store->GetValue(PKEY_Device_FriendlyName, &v));
+    CHECK(v.vt == VT_LPWSTR && v.pwszVal[0]);
+    PropVariantClear(&v);
+    OK(store->GetValue(PKEY_AudioEngine_DeviceFormat, &v));
+    CHECK(v.vt == VT_BLOB && v.blob.cbSize >= 18 && ((WAVEFORMATEX *)v.blob.pBlobData)->nChannels >= 1);
+    PropVariantClear(&v);
+    IAudioEndpointVolume *volume;
+    static Volume heard;
+    OK(d->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, NULL, (void **)&volume));
+    float was;
+    OK(volume->GetMasterVolumeLevelScalar(&was));
+    OK(volume->RegisterControlChangeNotify(&heard));
+    OK(volume->SetMasterVolumeLevelScalar(0.5f, NULL));
+    Sleep(100);
+    OK(volume->SetMasterVolumeLevelScalar(was, NULL));
+    OK(volume->UnregisterControlChangeNotify(&heard));
+    printf("more: %d volume changes, %u channels\n", heard.calls, heard.channels);
+    CHECK(heard.calls >= 1 && heard.channels >= 1);
+
+    OK(DirectSoundEnumerateA(list_a, &listed)); CHECK(listed >= 2); listed = 0;
+    OK(DirectSoundEnumerateW(list_w, &listed)); CHECK(listed >= 2); listed = 0;
+    OK(DirectSoundCaptureEnumerateA(list_a, &listed)); CHECK(listed >= 2);
+    IDirectSoundCapture *capture; IDirectSoundCaptureBuffer *ring; void *at, *other; DWORD n, rest;
+    WAVEFORMATEX f = pcm(1, 48000, 16);
+    DSCBUFFERDESC cd = { sizeof cd, 0, 48000, 0, &f, 0, NULL };
+    OK(DirectSoundCaptureCreate(NULL, &capture, NULL));
+    OK(capture->CreateCaptureBuffer(&cd, &ring, NULL));
+    OK(ring->Start(DSCBSTART_LOOPING));
+    Sleep(300);
+    OK(ring->Stop());
+    OK(ring->Lock(0, 9600, &at, &n, &other, &rest, 0));
+    int loud = 0;
+    for (DWORD i = 0; i < n / 2; i++) loud += abs(((short *)at)[i]) > 100;
+    CHECK(n == 9600 && !other && loud > 100);
+    OK(ring->Unlock(at, n, other, rest));
+    ring->Release(); capture->Release();
+
+    HWAVEIN in; static short sound[4800]; WAVEHDR h = {};
+    ZERO(waveInOpen(&in, WAVE_MAPPER, &f, 0, 5, CALLBACK_NULL));
+    h.lpData = (char *)sound; h.dwBufferLength = sizeof sound; h.dwUser = 9;
+    ZERO(waveInPrepareHeader(in, &h, sizeof h));
+    ZERO(waveInAddBuffer(in, &h, sizeof h));
+    ZERO(waveInStart(in));
+    for (int i = 0; i < 100 && !(h.dwFlags & WHDR_DONE); i++) Sleep(10);
+    CHECK(h.dwFlags & WHDR_DONE && h.dwBytesRecorded == sizeof sound && h.dwUser == 9);
+    ZERO(waveInReset(in));
+    ZERO(waveInUnprepareHeader(in, &h, sizeof h));
+    ZERO(waveInClose(in));
+
+    HMIXER mixer; MIXERLINEA line = {}; MIXERCONTROLA controls[8]; MIXERLINECONTROLSA lc = {}; MIXERCONTROLDETAILS md = {}; MIXERCONTROLDETAILS_UNSIGNED level[2] = {};
+    ZERO(mixerOpen(&mixer, 0, 0, 0, 0));
+    line.cbStruct = sizeof line; line.dwComponentType = MIXERLINE_COMPONENTTYPE_DST_SPEAKERS;
+    ZERO(mixerGetLineInfoA((HMIXEROBJ)mixer, &line, MIXER_GETLINEINFOF_COMPONENTTYPE));
+    CHECK(line.szName[0] && line.cChannels >= 1 && line.Target.szPname[0]);
+    lc.cbStruct = sizeof lc; lc.dwLineID = line.dwLineID; lc.dwControlType = MIXERCONTROL_CONTROLTYPE_VOLUME; lc.cControls = 1; lc.cbmxctrl = sizeof controls[0]; lc.pamxctrl = controls;
+    ZERO(mixerGetLineControlsA((HMIXEROBJ)mixer, &lc, MIXER_GETLINECONTROLSF_ONEBYTYPE));
+    CHECK(controls[0].Bounds.dwMaximum == 65535);
+    md.cbStruct = sizeof md; md.dwControlID = controls[0].dwControlID; md.cChannels = 1; md.cbDetails = sizeof level[0]; md.paDetails = level;
+    ZERO(mixerGetControlDetailsA((HMIXEROBJ)mixer, &md, MIXER_GETCONTROLDETAILSF_VALUE));
+    CHECK(level[0].dwValue <= 65535);
+    ZERO(mixerClose(mixer));
+
+    MMIOINFO info = {};
+    info.pIOProc = io; info.adwInfo[0] = 0x1234;
+    HMMIO m = mmioOpenA(NULL, &info, MMIO_CREATE | MMIO_READWRITE | MMIO_ALLOCBUF);
+    CHECK(m != NULL);
+    if (m) {
+        MMCKINFO riff = {}; char back[12];
+        riff.fccType = mmioFOURCC('T', 'E', 'S', 'T');
+        ZERO(mmioCreateChunk(m, &riff, MMIO_CREATERIFF));
+        CHECK(mmioWrite(m, "twelve chars", 12) == 12);
+        ZERO(mmioAscend(m, &riff, 0));
+        ZERO(mmioFlush(m, 0));
+        CHECK(file_size == 24 && !memcmp(file, "RIFF\x10\0\0\0TESTtwelve chars", 24));
+        CHECK(mmioSeek(m, 12, SEEK_SET) == 12 && mmioRead(m, back, 12) == 12 && !memcmp(back, "twelve chars", 12));
+        ZERO(mmioClose(m, 0));
+        CHECK(file_calls > 2);
+    }
+
+    HMIDIOUT out; MIDIHDR mh = {}; char reset[] = "\xF0\x7E\x7F\x09\x01\xF7";
+    ZERO(midiOutOpen(&out, MIDI_MAPPER, 0, 0, CALLBACK_NULL));
+    mh.lpData = reset; mh.dwBufferLength = 6;
+    ZERO(midiOutPrepareHeader(out, &mh, sizeof mh));
+    ZERO(midiOutLongMsg(out, &mh, sizeof mh));
+    for (int i = 0; i < 100 && !(mh.dwFlags & MHDR_DONE); i++) Sleep(10);
+    CHECK(mh.dwFlags & MHDR_DONE);
+    ZERO(midiOutUnprepareHeader(out, &mh, sizeof mh));
+    ZERO(midiOutClose(out));
+    HMIDISTRM stream; UINT which = 0; DWORD notes[] = { 0, 0, 0x403C90, 48, 0, 0x003C80 }; MIDIHDR sh = {};
+    ZERO(midiStreamOpen(&stream, &which, 1, 0, 0, CALLBACK_NULL));
+    sh.lpData = (char *)notes; sh.dwBufferLength = sh.dwBytesRecorded = sizeof notes;
+    ZERO(midiOutPrepareHeader((HMIDIOUT)stream, &sh, sizeof sh));
+    ZERO(midiStreamOut(stream, &sh, sizeof sh));
+    ZERO(midiStreamRestart(stream));
+    for (int i = 0; i < 200 && !(sh.dwFlags & MHDR_DONE); i++) Sleep(10);
+    CHECK(sh.dwFlags & MHDR_DONE);
+    ZERO(midiOutUnprepareHeader((HMIDIOUT)stream, &sh, sizeof sh));
+    ZERO(midiStreamClose(stream));
+
+    // The commands of MCI as messages, with a file that this makes.
+    HMMIO w = mmioOpenA((char *)"more.wav", NULL, MMIO_CREATE | MMIO_WRITE);
+    MMCKINFO riff = {}, c = {};
+    WAVEFORMATEX wf = pcm(1, 22050, 16);
+    riff.fccType = mmioFOURCC('W', 'A', 'V', 'E'); mmioCreateChunk(w, &riff, MMIO_CREATERIFF);
+    c.ckid = mmioFOURCC('f', 'm', 't', ' '); mmioCreateChunk(w, &c, 0); mmioWrite(w, (char *)&wf, 16); mmioAscend(w, &c, 0);
+    c.ckid = mmioFOURCC('d', 'a', 't', 'a'); mmioCreateChunk(w, &c, 0); mmioWrite(w, (char *)tone(22050, 500, 0.1, 4410, 1), 8820); mmioAscend(w, &c, 0);
+    mmioAscend(w, &riff, 0); mmioClose(w, 0);
+    MCI_OPEN_PARMSA open = {}; MCI_STATUS_PARMS status = {}; MCI_PLAY_PARMS play = {}; MCI_SET_PARMS set = {}; MCI_GETDEVCAPS_PARMS caps = {};
+    open.lpstrDeviceType = "waveaudio"; open.lpstrElementName = "more.wav";
+    ZERO(mciSendCommandA(0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_ELEMENT, (DWORD_PTR)&open));
+    CHECK(open.wDeviceID != 0);
+    set.dwTimeFormat = MCI_FORMAT_MILLISECONDS;
+    ZERO(mciSendCommandA(open.wDeviceID, MCI_SET, MCI_SET_TIME_FORMAT, (DWORD_PTR)&set));
+    status.dwItem = MCI_STATUS_LENGTH;
+    ZERO(mciSendCommandA(open.wDeviceID, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)&status));
+    CHECK(status.dwReturn == 200);
+    caps.dwItem = MCI_GETDEVCAPS_CAN_PLAY;
+    ZERO(mciSendCommandA(open.wDeviceID, MCI_GETDEVCAPS, MCI_GETDEVCAPS_ITEM, (DWORD_PTR)&caps));
+    CHECK(caps.dwReturn);
+    HWND window = CreateWindowA("STATIC", "", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    play.dwCallback = (DWORD_PTR)window; play.dwFrom = 100;
+    ZERO(mciSendCommandA(open.wDeviceID, MCI_PLAY, MCI_NOTIFY | MCI_FROM, (DWORD_PTR)&play));
+    MSG msg = {};
+    for (int i = 0; i < 100 && msg.message != MM_MCINOTIFY; i++) if (!PeekMessageA(&msg, window, MM_MCINOTIFY, MM_MCINOTIFY, PM_REMOVE)) Sleep(10);
+    CHECK(msg.message == MM_MCINOTIFY && msg.wParam == MCI_NOTIFY_SUCCESSFUL && (MCIDEVICEID)msg.lParam == open.wDeviceID);
+    ZERO(mciSendCommandA(open.wDeviceID, MCI_CLOSE, 0, 0));
+    store->Release(); volume->Release(); d->Release(); e->Release();
+}
+
 int main(int count, char **names) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "dsound", dsound }, { "waveout", waveout }, { "timers", timers }, { "midi", midi }, { "files", files } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "dsound", dsound }, { "waveout", waveout }, { "timers", timers }, { "midi", midi }, { "files", files }, { "effects", effects }, { "more", more } };
     for (int i = 1; i < count; i++) for (auto &t : all) if (!strcmp(names[i], t.name)) { t.run(); printf("%s: done\n", t.name); }
     return failures != 0;
 }

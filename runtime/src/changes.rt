@@ -1,0 +1,313 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What changes in a folder: ReadDirectoryChangesW, and FindFirstChangeNotification. `host/changes.c` hears of it from the Mac
+//! and keeps the changes that no one asked for yet, from the first request on, as Windows does. What waits for them is a
+//! thread of the host for each folder that is watched, which ends requests as `named_pipe` does its own: the status, the
+//! event, the completion port or the routine.
+
+use crate::effects::*;
+use crate::file;
+use crate::k_base::*;
+use crate::k_files::{self, file_of};
+use crate::k_process::kept;
+use crate::layout;
+use crate::mac::Mac;
+use crate::object;
+use crate::own::{give_back, keep, scratch, Wide};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+// The calls of `host/changes.c`.
+pub const WATCH: u64 = 1;
+pub const WAIT: u64 = 2;
+const WAKE: u64 = 3;
+const NEXT: u64 = 4;
+const DROP: u64 = 5;
+const CLEAR: u64 = 6;
+const STOP: u64 = 7;
+/// What NEXT says when there was more than could be kept.
+const LOST: u64 = 0xFF;
+
+/// The record in a folder's object, in a field that a pipe has for itself.
+const WATCHED: u64 = 216;
+/// A record for `child::watch` of this kind is a folder that is watched.
+pub const FOLDER_WATCHER: u64 = 5;
+/// The list of the change notifications, among the settings of `k_process`.
+const NOTICES: u64 = 1496;
+
+// The record: the folder's object, or the event's of a notification; the host's part; whether it is closed; what
+// `child::watch` reads; the requests that wait, oldest first; how many use the record, the object, the thread of the host and
+// calls that wait themselves; whether there is a thread. Of a notification its handle, whether a change is to be told, and
+// the next one.
+const R_OBJECT: u64 = 0;
+const R_HOST: u64 = 8;
+const R_CLOSED: u64 = 16;
+const R_THREAD: u64 = 24;
+const R_KIND: u64 = 32;
+const R_REQUESTS: u64 = 40;
+const R_USERS: u64 = 48;
+const R_WORKS: u64 = 56;
+const R_EVENT: u64 = 64;
+const R_ARMED: u64 = 72;
+const R_NEXT: u64 = 80;
+const R_SIZE: u64 = 88;
+
+// A request.
+const Q_NEXT: u64 = 0;
+const Q_TO: u64 = 8;
+const Q_ROOM: u64 = 16;
+const Q_OVERLAPPED: u64 = 24;
+const Q_ROUTINE: u64 = 32;
+const Q_REQUESTER: u64 = 40;
+const Q_SIZE: u64 = 48;
+
+const NAME_ROOM: u64 = 4096;
+const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// Begins to watch a folder. 0 if the Mac refuses.
+fn begin<S: Sys>(s: &S, drive: u64, path: u64, subtree: u64, filter: u64) -> u64 {
+    let (root, here) = file::home_of(s, drive, path);
+    let lower = if drive == 67 && root == s.p(ROOT_OVERLAY) { s.p(ROOT_SYSTEM) } else { 0xFFFFFFFFFFFFFFFF };
+    let h = s.changes(WATCH, root, here, lower, path, if subtree & 0xFFFFFFFF != 0 { 1 } else { 0 } | (filter & 0xFFFFFFFF) << 1);
+    if h == 0 { return 0; }
+    let r = keep(R_SIZE);
+    poke(r + R_HOST, h);
+    poke(r + R_KIND, FOLDER_WATCHER);
+    poke(r + R_USERS, 1);
+    r
+}
+/// One user less, and the record goes with its last.
+fn leave<S: Sys>(s: &S, r: u64) {
+    let left = peek(r + R_USERS) - 1;
+    poke(r + R_USERS, left);
+    if left == 0 { s.changes(STOP, peek(r + R_HOST), 0, 0, 0, 0); give_back(r); }
+}
+/// Starts the thread that waits for changes, if there is none.
+fn works<S: Sys>(s: &S, r: u64) -> bool {
+    if peek(r + R_WORKS) != 0 { return true; }
+    let w = s.new_thread();
+    if w == 0 { return false; }
+    // It never holds the runtime's lock while it waits, so it doesn't let go of it.
+    poke(w + LOCKS, 0);
+    poke(r + R_THREAD, w);
+    poke(r + R_WORKS, 1);
+    poke(r + R_USERS, peek(r + R_USERS) + 1);
+    if s.watch(r) { return true; }
+    poke(r + R_WORKS, 0);
+    poke(r + R_USERS, peek(r + R_USERS) - 1);
+    give_back(w);
+    false
+}
+
+/// Puts the changes that there are into a program's buffer, as FILE_NOTIFY_INFORMATION: where the next one is, the action, the
+/// name's size and the name. How many bytes, or None if there was no change. No bytes say that there were more changes than
+/// fit, and the program has to look at the folder.
+fn collect<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Result<Option<u64>, Fault> {
+    let name = scratch(s, NAME_ROOM);
+    let (mut total, mut last, mut any) = (0u64, 0u64, false);
+    loop {
+        let v = s.changes(NEXT, h, name, NAME_ROOM, 0, 0);
+        if v == 0 { break; }
+        any = true;
+        let n = v >> 8;
+        if v == LOST || n > NAME_ROOM { s.changes(CLEAR, h, 0, 0, 0, 0); return Ok(Some(0)); }
+        let (w, _) = text::widen(s, text::UTF8, name, n);
+        let at = round_up(total, 4);
+        let size = 12 + 2 * w.count;
+        if at + size > room {
+            // The rest is for the next request, unless there is nothing yet.
+            if total == 0 { s.changes(CLEAR, h, 0, 0, 0, 0); return Ok(Some(0)); }
+            break;
+        }
+        let p = s.span(to + at, size, WRITE)?;
+        poke32(p, 0);
+        poke32(p + 4, v & 0xFF);
+        poke32(p + 8, 2 * w.count);
+        let mut i = 0u64;
+        while i < w.count { let c = w.get(i); poke16(p + 12 + 2 * i, if c == 47 { 92 } else { c }); i += 1; }
+        if total != 0 { s.w32(to + last, at - last)?; }
+        last = at;
+        total = at + size;
+        s.changes(DROP, h, 0, 0, 0, 0);
+    }
+    Ok(if any { Some(total) } else { None })
+}
+
+fn ended<S: Sys>(s: &S, o: u64, q: u64, status: u64, n: u64) {
+    let overlapped = peek(q + Q_OVERLAPPED);
+    if peek(q + Q_ROUTINE) != 0 {
+        // The event's place is the program's own then.
+        let _ = layout::set_result(s, overlapped, status, n);
+        crate::sync::queue_apc(s, peek(q + Q_REQUESTER), peek(q + Q_ROUTINE), if status == SUCCESS { 0 } else { win32(status) }, n, overlapped);
+    } else { let _ = k_files::completed(s, o, overlapped, status, n); }
+    give_back(q);
+}
+/// Ends the requests that there are changes for, or tells a notification of them.
+fn serve<S: Sys>(s: &S, r: u64) {
+    if peek(r + R_EVENT) != 0 {
+        if peek(r + R_ARMED) != 0 && s.changes(CLEAR, peek(r + R_HOST), 0, 0, 0, 0) != 0 {
+            poke(r + R_ARMED, 0);
+            let _ = crate::nt::set_event(s, peek(r + R_EVENT), 1, 0);
+        }
+        return;
+    }
+    while peek(r + R_REQUESTS) != 0 {
+        let q = peek(r + R_REQUESTS);
+        let (status, n) = match collect(s, peek(r + R_HOST), peek(q + Q_TO), peek(q + Q_ROOM)) {
+            Ok(Some(n)) => (SUCCESS, n),
+            Ok(None) => return,
+            Err(_) => (ACCESS_VIOLATION, 0),
+        };
+        poke(r + R_REQUESTS, peek(q + Q_NEXT));
+        ended(s, peek(r + R_OBJECT), q, status, n);
+    }
+}
+/// What the thread of the host does, from `child::watch`.
+pub fn work(r: u64) -> u64 {
+    let s = Mac { thread: peek(r + R_THREAD) };
+    let mut ticket = 0u64;
+    loop {
+        ticket = s.changes(WAIT, peek(r + R_HOST), ticket, 0, 0, 0);
+        s.take_lock();
+        if peek(r + R_CLOSED) != 0 { break; }
+        let mark = s.t(crate::own::SCRATCH);
+        serve(&s, r);
+        s.set_t(crate::own::SCRATCH, mark);
+        s.let_lock_go();
+    }
+    leave(&s, r);
+    s.let_lock_go();
+    s.drop_scratch();
+    give_back(s.thread);
+    0
+}
+
+fn watched(o: u64) -> u64 { if peek(o + file::STATE) & file::IS_FOLDER != 0 && peek(o + file::DEVICE) == 0 { peek(o + WATCHED) } else { 0 } }
+/// Cancels requests that wait: all of a folder, one OVERLAPPED's, or this thread's. Whether there were any.
+pub fn cancel<S: Sys>(s: &S, o: u64, overlapped: u64, mine: bool) -> bool {
+    let r = watched(o);
+    if r == 0 { return false; }
+    let (mut any, mut link) = (false, r + R_REQUESTS);
+    while peek(link) != 0 {
+        let q = peek(link);
+        if (overlapped == 0 || peek(q + Q_OVERLAPPED) == overlapped) && (!mine || peek(q + Q_REQUESTER) == s.thread()) {
+            poke(link, peek(q + Q_NEXT));
+            ended(s, o, q, CANCELLED, 0);
+            any = true;
+        } else { link = q + Q_NEXT; }
+    }
+    any
+}
+/// When a folder's object goes: its requests end, and the thread that waits for changes too.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    let r = watched(o);
+    if r == 0 { return; }
+    cancel(s, o, 0, false);
+    poke(o + WATCHED, 0);
+    finish(s, r);
+}
+fn finish<S: Sys>(s: &S, r: u64) {
+    poke(r + R_CLOSED, 1);
+    s.changes(WAKE, peek(r + R_HOST), 0, 0, 0, 0);
+    leave(s, r);
+}
+
+/// ReadDirectoryChangesW. The first call says which changes are kept from then on, as Microsoft's page has it. Partial: that a
+/// file was written, got another date or other attributes is one kind of change, told if any of these is asked for; a folder
+/// in the folder isn't told of as changed when something in it is.
+pub fn ReadDirectoryChangesW<S: Sys>(s: &S, h: u64, to: u64, size: u64, subtree: u64, filter: u64, got: u64, overlapped: u64, routine: u64) -> Answer {
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let (size, filter) = (size & 0xFFFFFFFF, filter & 0xFFFFFFFF);
+    if peek(o + file::STATE) & file::IS_FOLDER == 0 || peek(o + file::DEVICE) != 0 || filter == 0 || filter & !0x17F != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if peek(o + file::ACCESS) & file::READ_DATA == 0 { return refuse(s, ACCESS_DENIED); }
+    // ERROR_NOACCESS: the buffer has to lie on a multiple of 4.
+    if to & 3 != 0 || s.span(to, size, WRITE).is_err() { return fail(s, 998); }
+    s.want32(got, 0)?;
+    if overlapped != 0 { layout::set_result(s, overlapped, PENDING, 0)?; }
+    let mut r = peek(o + WATCHED);
+    if r == 0 {
+        r = begin(s, peek(o + file::DRIVE), peek(o + file::PATH), subtree, filter);
+        // ERROR_INVALID_FUNCTION: what is said where a volume can't do it.
+        if r == 0 { return fail(s, 1); }
+        // Another thread may have begun meanwhile.
+        if peek(o + WATCHED) != 0 { leave(s, r); r = peek(o + WATCHED); } else { poke(r + R_OBJECT, o); poke(o + WATCHED, r); }
+    }
+    if overlapped == 0 {
+        poke(r + R_USERS, peek(r + R_USERS) + 1);
+        let mut ticket = 0u64;
+        let result = loop {
+            if peek(r + R_CLOSED) != 0 { break Ok(None); }
+            match collect(s, peek(r + R_HOST), to, size) { Ok(None) => {} other => break other }
+            ticket = s.changes(WAIT, peek(r + R_HOST), ticket, 0, 0, 0);
+        };
+        leave(s, r);
+        return match result? { Some(n) => { s.want32(got, n)?; Ok(1) } None => refuse(s, CANCELLED) };
+    }
+    if !works(s, r) { return refuse(s, NO_MEMORY); }
+    if routine == 0 {
+        let event = layout::event(s, overlapped)? & !1;
+        if event != 0 { crate::nt::set_event(s, event, 0, 0)?; }
+    }
+    let q = keep(Q_SIZE);
+    poke(q + Q_TO, to);
+    poke(q + Q_ROOM, size);
+    poke(q + Q_OVERLAPPED, overlapped);
+    poke(q + Q_ROUTINE, routine);
+    poke(q + Q_REQUESTER, s.thread());
+    let mut link = r + R_REQUESTS;
+    while peek(link) != 0 { link = peek(link) + Q_NEXT; }
+    poke(link, q);
+    // There may be changes already.
+    s.changes(WAKE, peek(r + R_HOST), 0, 0, 0, 0);
+    Ok(1)
+}
+
+/// FindFirstChangeNotification: an event of the program's, which is set at the first change.
+fn notification<S: Sys>(s: &S, name: Wide, subtree: u64, filter: u64) -> Answer {
+    let filter = filter & 0xFFFFFFFF;
+    if filter == 0 || filter & !0x17F != 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(INVALID_HANDLE_VALUE); }
+    match k_files::found(s, name) {
+        // ERROR_DIRECTORY
+        Ok(f) => if file::attributes(s, f.root, &f.stat) & 0x10 == 0 { fail(s, 267)?; return Ok(INVALID_HANDLE_VALUE); },
+        Err(e) => { refuse(s, e)?; return Ok(INVALID_HANDLE_VALUE); }
+    }
+    let spot = match crate::path::resolve(s, name) { Ok(spot) => spot, Err(e) => { refuse(s, e)?; return Ok(INVALID_HANDLE_VALUE); } };
+    let r = begin(s, spot.drive, spot.path, subtree, filter);
+    if r == 0 { fail(s, 1)?; return Ok(INVALID_HANDLE_VALUE); }
+    let h = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?;
+    if h == 0 { leave(s, r); return Ok(INVALID_HANDLE_VALUE); }
+    poke(r + R_EVENT, h);
+    poke(r + R_ARMED, 1);
+    if !works(s, r) { leave(s, r); k_files::CloseHandle(s, h)?; refuse(s, NO_MEMORY)?; return Ok(INVALID_HANDLE_VALUE); }
+    poke(r + R_NEXT, peek(kept(s, NOTICES)));
+    poke(kept(s, NOTICES), r);
+    Ok(h)
+}
+/// Where the list leads to the notification with this handle, or 0.
+fn link_of<S: Sys>(s: &S, h: u64) -> u64 {
+    let mut link = kept(s, NOTICES);
+    while peek(link) != 0 { if peek(peek(link) + R_EVENT) == h { return link; } link = peek(link) + R_NEXT; }
+    0
+}
+pub fn FindFirstChangeNotificationW<S: Sys>(s: &S, name: u64, subtree: u64, filter: u64) -> Answer { let w = s.wide(name)?; notification(s, w, subtree, filter) }
+pub fn FindFirstChangeNotificationA<S: Sys>(s: &S, name: u64, subtree: u64, filter: u64) -> Answer { let w = narrow_in(s, name)?; notification(s, w, subtree, filter) }
+/// FindNextChangeNotification: the handle isn't signaled until the next change, or at once if there was one since the last.
+pub fn FindNextChangeNotification<S: Sys>(s: &S, h: u64) -> Answer {
+    let link = link_of(s, h);
+    if link == 0 { return refuse(s, INVALID_HANDLE); }
+    let r = peek(link);
+    crate::nt::set_event(s, h, 0, 0)?;
+    poke(r + R_ARMED, 1);
+    s.changes(WAKE, peek(r + R_HOST), 0, 0, 0, 0);
+    Ok(1)
+}
+pub fn FindCloseChangeNotification<S: Sys>(s: &S, h: u64) -> Answer {
+    let link = link_of(s, h);
+    if link == 0 { return refuse(s, INVALID_HANDLE); }
+    let r = peek(link);
+    poke(link, peek(r + R_NEXT));
+    finish(s, r);
+    k_files::CloseHandle(s, h)
+}

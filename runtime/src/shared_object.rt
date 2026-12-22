@@ -1,7 +1,8 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Named events, mutexes and semaphores that the processes of a container share. Each keeps its state on a page of
+//! Events, mutexes and semaphores that processes of a container share: those with a name, and those without one that a
+//! process inherited or got by DuplicateHandle. Each keeps its state on a page of
 //! a file in the session folder, which every process that has it maps, as Windows keeps one object for all of them.
 //! A process changes it only while it holds the file's lock: it reads the page into the object's own fields, does
 //! what it would do to an object of its own, and writes them back. Its own threads that wait are woken at once; a
@@ -112,13 +113,50 @@ pub fn open<S: Sys>(s: &S, kind: u64, name: Wide) -> Result<u64, u64> {
     s.lock_word(page + P_LOCK, true);
     let fits = peek(page + P_MAGIC) == OBJECT_MAGIC && peek(page + P_KIND) == kind;
     if fits { poke(o + O_HELD, 1); load(s, o); poke(o + O_HELD, 0); }
+    let other = peek(page + P_MAGIC) == OBJECT_MAGIC;
     s.unlock_word(page + P_LOCK);
     if !fits {
         detach(s, o);
         give_back(o);
-        return Err(if peek(page + P_MAGIC) == OBJECT_MAGIC { OBJECT_TYPE_MISMATCH } else { OBJECT_NAME_NOT_FOUND });
+        return Err(if other { OBJECT_TYPE_MISMATCH } else { OBJECT_NAME_NOT_FOUND });
     }
     crate::nt::open_handle(s, o)
+}
+
+/// The file of an object that another process is to have too, and its name in the session folder or 0. One of this process
+/// alone gets a page now, and its waiting threads look at that from then on.
+pub fn given<S: Sys>(s: &S, o: u64) -> Option<(u64, u64)> {
+    if !shared(o) {
+        let Ok(fd) = s.anonymous(SHARED_SIZE) else { return None; };
+        let none = scratch(s, 24);
+        crate::own::fill(none, 0, 24);
+        if !attach(s, o, fd, none) { s.close(fd); return None; }
+        let page = peek(o + O_PAGE);
+        poke(page + P_KIND, peek(o + TYPE));
+        store(s, o);
+        poke(page + P_MAGIC, OBJECT_MAGIC);
+        crate::sync::signal(s, o);
+    }
+    let host = peek(o + O_HOST_NAME);
+    Some((peek(o + O_FD), if peek8(host) != 0 { host } else { 0 }))
+}
+/// The object of such a file that came from another process, with its name there or 0. 0 if it is none.
+pub fn taken<S: Sys>(s: &S, kind: u64, fd: u64, host: u64) -> u64 {
+    // By its name it has a lock of its own on the file, which tells that this process has it.
+    let mut file = fd;
+    let mut name = host;
+    if host != 0 { if let Ok((own, _)) = s.open_shared(host) { s.close(fd); file = own; } else { name = 0; } }
+    if name == 0 { name = scratch(s, 24); crate::own::fill(name, 0, 24); }
+    let o = object::new(kind);
+    if !attach(s, o, file, name) { s.close(file); give_back(o); return 0; }
+    let page = peek(o + O_PAGE);
+    if peek(page + P_MAGIC) != OBJECT_MAGIC || peek(page + P_KIND) != kind { detach(s, o); give_back(o); return 0; }
+    s.lock_word(page + P_LOCK, true);
+    poke(o + O_HELD, 1);
+    load(s, o);
+    poke(o + O_HELD, 0);
+    s.unlock_word(page + P_LOCK);
+    o
 }
 
 /// Takes the page's lock and its state, before the object is looked at or changed. Nothing for an object of this
@@ -172,7 +210,7 @@ pub fn closed<S: Sys>(s: &S, o: u64) {
 }
 fn detach<S: Sys>(s: &S, o: u64) {
     s.unmap_shared(peek(o + O_PAGE), SHARED_SIZE);
-    s.unshare(peek(o + O_HOST_NAME), peek(o + O_FD));
+    if peek8(peek(o + O_HOST_NAME)) != 0 { s.unshare(peek(o + O_HOST_NAME), peek(o + O_FD)); } else { s.close(peek(o + O_FD)); }
     give_back(peek(o + O_HOST_NAME));
     poke(o + O_PAGE, 0);
 }

@@ -27,23 +27,35 @@ const J_TOTAL: u64 = 168;
 const J_ENDED: u64 = 176;
 
 const LIMITS_SIZE: u64 = 144;
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION's members with the lengths and the affinity, whose first part is the basic one, and
+/// where a 32-bit program has them: there, here, and how long there. Its sizes are 48 and 112.
+const SMALL_LIMITS: [(u64, u64, u64); 19] = [
+    (0, 0, 8), (8, 8, 8), (16, 16, 4), (20, 24, 4), (24, 32, 4), (28, 40, 4), (32, 48, 4), (36, 56, 4), (40, 60, 4),
+    (48, 64, 8), (56, 72, 8), (64, 80, 8), (72, 88, 8), (80, 96, 8), (88, 104, 8), (96, 112, 4), (100, 120, 4), (104, 128, 4), (108, 136, 4),
+];
 const KILL_ON_JOB_CLOSE: u64 = 0x2000;
 const ERROR_INVALID_PARAMETER: u64 = 87;
 const ERROR_BAD_LENGTH: u64 = 24;
 const ERROR_MORE_DATA: u64 = 234;
 const ERROR_ACCESS_DENIED: u64 = 5;
 
+fn new() -> u64 {
+    let o = object::new(JOB);
+    let limits = keep(LIMITS_SIZE);
+    fill(limits, 0, LIMITS_SIZE);
+    poke(o + J_LIMITS, limits);
+    o
+}
+/// This process was started in a job of another's: it knows only that.
+pub fn inside<S: Sys>(s: &S) { let o = new(); poke(o + COUNT, 1); s.set_p(OWN_JOB, o); }
 fn create<S: Sys>(s: &S, name: Wide) -> Answer {
     let name = if name.starts(b"Global\\") { name.from(7) } else if name.starts(b"Local\\") { name.from(6) } else { name };
     match object::named(s, name) {
         Some(o) => return made(s, if peek(o + TYPE) == JOB { match object::open(s, o) { Ok(h) => Ok((h, true)), Err(_) => Err(NO_MEMORY) } } else { Err(OBJECT_TYPE_MISMATCH) }),
         None => {}
     }
-    let o = object::new(JOB);
+    let o = new();
     object::set_name(o, name);
-    let limits = keep(LIMITS_SIZE);
-    fill(limits, 0, LIMITS_SIZE);
-    poke(o + J_LIMITS, limits);
     made(s, match object::open(s, o) { Ok(h) => Ok((h, false)), Err(_) => Err(NO_MEMORY) })
 }
 pub fn CreateJobObjectW<S: Sys>(s: &S, _security: u64, name: u64) -> Answer { let w = maybe_wide(s, name)?; create(s, w) }
@@ -64,7 +76,13 @@ pub fn AssignProcessToJobObject<S: Sys>(s: &S, h: u64, process: u64) -> Answer {
     let job = match object::get(s, h, JOB) { Ok(o) => o, Err(e) => return refuse(s, e) };
     let p = match object::get(s, process, PROCESS_OBJECT) { Ok(o) => o, Err(e) => return refuse(s, e) };
     if peek(p + SIGNAL) != 0 { return fail(s, ERROR_ACCESS_DENIED); }
-    if member(job, p) { return Ok(1); }
+    put(s, job, p);
+    Ok(1)
+}
+/// Puts a new process in a job that a handle names, see `child::create`.
+pub fn add<S: Sys>(s: &S, h: u64, p: u64) { if let Ok(job) = object::get(s, h, JOB) { put(s, job, p); } }
+fn put<S: Sys>(s: &S, job: u64, p: u64) {
+    if member(job, p) { return; }
     let n = peek(job + J_COUNT);
     let list = keep(8 * (n + 1));
     if n != 0 { copy(list, peek(job + J_LIST), 8 * n); give_back(peek(job + J_LIST)); }
@@ -76,7 +94,6 @@ pub fn AssignProcessToJobObject<S: Sys>(s: &S, h: u64, process: u64) -> Answer {
     if is_self(p) { s.set_p(OWN_JOB, job); }
     // JOB_OBJECT_MSG_NEW_PROCESS, with the process's number.
     tell(s, job, 6, number_of(s, p));
-    Ok(1)
 }
 fn number_of<S: Sys>(s: &S, p: u64) -> u64 { if crate::child::other(p) { peek(p + NUMBER) } else { s.id() & !3 } }
 /// Posts a message of the job to its port, if it has one.
@@ -154,6 +171,24 @@ pub fn ending<S: Sys>(s: &S) {
     }
 }
 
+/// How long the basic limits and all of them are for this program.
+fn sizes<S: Sys>(s: &S, at: u64) -> (u64, u64) { if s.small(at) { (48, 112) } else { (64, LIMITS_SIZE) } }
+/// Takes the first `size` bytes of the limits from the program, or gives them.
+fn limits_in<S: Sys>(s: &S, from: u64, size: u64, limits: u64) -> Result<(), Fault> {
+    let p = s.span(from, size, READ)?;
+    if !s.small(from) { copy(limits, p, size); return Ok(()); }
+    // The sizes' upper halves are 0 here, and no other member of 4 bytes has one: those keep their neighbours.
+    for m in SMALL_LIMITS.iter() { if m.0 + m.2 <= size { copy(limits + m.1, p + m.0, m.2); } }
+    Ok(())
+}
+fn limits_out<S: Sys>(s: &S, limits: u64, to: u64, size: u64) -> Result<(), Fault> {
+    if !s.small(to) { return s.give(to, limits, size); }
+    let p = s.span(to, size, WRITE)?;
+    fill(p, 0, size);
+    for m in SMALL_LIMITS.iter() { if m.0 + m.2 <= size { copy(p + m.0, limits + m.1, m.2); } }
+    Ok(())
+}
+
 /// SetInformationJobObject. Partial: the limits are kept and reported, not enforced; the classes of the interface,
 /// the end of the job's time, the CPU rate and the network are taken and not kept.
 pub fn SetInformationJobObject<S: Sys>(s: &S, h: u64, class: u64, from: u64, size: u64) -> Answer {
@@ -161,12 +196,13 @@ pub fn SetInformationJobObject<S: Sys>(s: &S, h: u64, class: u64, from: u64, siz
     let size = size & 0xFFFFFFFF;
     match class & 0xFFFFFFFF {
         // JobObjectBasicLimitInformation and JobObjectExtendedLimitInformation.
-        2 => { if size != 64 { return fail(s, ERROR_BAD_LENGTH); } copy(peek(job + J_LIMITS), s.span(from, 64, READ)?, 64); }
-        9 => { if size != LIMITS_SIZE { return fail(s, ERROR_BAD_LENGTH); } copy(peek(job + J_LIMITS), s.span(from, LIMITS_SIZE, READ)?, LIMITS_SIZE); }
+        2 => { if size != sizes(s, from).0 { return fail(s, ERROR_BAD_LENGTH); } limits_in(s, from, size, peek(job + J_LIMITS))?; }
+        9 => { if size != sizes(s, from).1 { return fail(s, ERROR_BAD_LENGTH); } limits_in(s, from, size, peek(job + J_LIMITS))?; }
         // JobObjectAssociateCompletionPortInformation: the key and the port.
         7 => {
-            if size != 16 { return fail(s, ERROR_BAD_LENGTH); }
-            let (key, port) = (s.r64(from)?, s.r64(from + 8)?);
+            let word = s.word(from);
+            if size != 2 * word { return fail(s, ERROR_BAD_LENGTH); }
+            let (key, port) = (s.rp(from)?, crate::layout::handle(s, from + word)?);
             let o = match object::get(s, port, object::PORT) { Ok(o) => o, Err(e) => return refuse(s, e) };
             if peek(job + J_PORT) != 0 { return fail(s, ERROR_INVALID_PARAMETER); }
             poke(o + COUNT, peek(o + COUNT) + 1);
@@ -198,22 +234,23 @@ pub fn QueryInformationJobObject<S: Sys>(s: &S, h: u64, class: u64, to: u64, siz
             s.w32(to + 44, peek(job + J_ENDED))?;
             s.want32(got, 48)?;
         }
-        2 => { if size < 64 { return fail(s, ERROR_BAD_LENGTH); } s.give(to, peek(job + J_LIMITS), 64)?; s.want32(got, 64)?; }
-        9 => { if size < LIMITS_SIZE { return fail(s, ERROR_BAD_LENGTH); } s.give(to, peek(job + J_LIMITS), LIMITS_SIZE)?; s.want32(got, LIMITS_SIZE)?; }
+        2 => { let n = sizes(s, to).0; if size < n { return fail(s, ERROR_BAD_LENGTH); } limits_out(s, peek(job + J_LIMITS), to, n)?; s.want32(got, n)?; }
+        9 => { let n = sizes(s, to).1; if size < n { return fail(s, ERROR_BAD_LENGTH); } limits_out(s, peek(job + J_LIMITS), to, n)?; s.want32(got, n)?; }
         // JobObjectBasicProcessIdList: how many there are, how many fit, and their numbers.
         3 => {
-            if size < 16 { return fail(s, ERROR_BAD_LENGTH); }
-            let fit = (size - 8) / 8;
+            let word = s.word(to);
+            if size < 8 + word { return fail(s, ERROR_BAD_LENGTH); }
+            let fit = (size - 8) / word;
             let mut given = 0u64;
             let mut i = 0u64;
             while i < peek(job + J_COUNT) {
                 let p = peek(peek(job + J_LIST) + 8 * i);
-                if peek(p + SIGNAL) == 0 && given < fit { s.w64(to + 8 + 8 * given, number_of(s, p))?; given += 1; }
+                if peek(p + SIGNAL) == 0 && given < fit { s.wp(to + 8 + word * given, number_of(s, p))?; given += 1; }
                 i += 1;
             }
             s.w32(to, running)?;
             s.w32(to + 4, given)?;
-            s.want32(got, 8 + 8 * given)?;
+            s.want32(got, 8 + word * given)?;
             if given < running { return fail(s, ERROR_MORE_DATA); }
         }
         _ => return fail(s, ERROR_INVALID_PARAMETER),

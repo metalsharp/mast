@@ -1,0 +1,108 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Functions that 32-bit programs call and no description fits, see `narrow`: those with any number of arguments, with
+//! arguments in registers, or only there for them. Each gets the address of its arguments on the guest's stack, 4 bytes a slot.
+
+use crate::effects::*;
+use crate::exception;
+use crate::narrow_exception;
+use crate::own::{copy, fill, scratch};
+use crate::state::*;
+
+/// The argument in this slot.
+fn slot<S: Sys>(s: &S, at: u64, i: u64) -> Answer { s.r32(at + 4 * i) }
+
+pub fn RaiseException<S: Sys>(s: &S, at: u64) -> Answer {
+    let (code, flags, n, list) = (slot(s, at, 0)?, slot(s, at, 1)?, slot(s, at, 2)?, slot(s, at, 3)?);
+    let n = if list == 0 { 0 } else { least(n, 15) };
+    let wide = scratch(s, 8 * 16);
+    let mut i = 0u64;
+    while i < n { poke(wide + 8 * i, s.r32(list + 4 * i)?); i += 1; }
+    exception::raise_with(s, code & !0x10000000, flags & 1, wide, n)
+}
+pub fn RtlRaiseException<S: Sys>(s: &S, at: u64) -> Answer {
+    let r = scratch(s, exception::RECORD_SIZE);
+    narrow_exception::record_in(s, slot(s, at, 0)?, r)?;
+    poke(r + 16, s.r32(at - 4)?);
+    narrow_exception::dispatch(s, r)
+}
+pub fn RtlUnwind<S: Sys>(s: &S, at: u64) -> Answer {
+    let value = slot(s, at, 3)?;
+    narrow_exception::unwind(s, slot(s, at, 0)?, slot(s, at, 2)?)?;
+    Ok(value)
+}
+pub fn RtlCaptureContext<S: Sys>(s: &S, at: u64) -> Answer {
+    let to = s.span(slot(s, at, 0)?, narrow_exception::CONTEXT_SIZE, WRITE)?;
+    let (rip, rsp) = (s.t(RIP), s.t(RSP));
+    // The state after the call, as the caller has it.
+    s.set_t(RIP, s.r32(rsp)?);
+    s.set_t(RSP, rsp + 8);
+    narrow_exception::capture_at(s.thread(), to, 0x10007);
+    s.set_t(RIP, rip);
+    s.set_t(RSP, rsp);
+    Ok(0)
+}
+pub fn NtContinue<S: Sys>(s: &S, at: u64) -> Answer {
+    narrow_exception::restore_at(s.thread(), s.span(slot(s, at, 0)?, narrow_exception::CONTEXT_SIZE, READ)?);
+    s.resume()
+}
+pub fn NtRaiseException<S: Sys>(s: &S, at: u64) -> Answer {
+    let r = scratch(s, exception::RECORD_SIZE);
+    narrow_exception::record_in(s, slot(s, at, 0)?, r)?;
+    narrow_exception::restore_at(s.thread(), s.span(slot(s, at, 1)?, narrow_exception::CONTEXT_SIZE, READ)?);
+    narrow_exception::dispatch(s, r)
+}
+pub fn RaiseFailFastException<S: Sys>(s: &S, at: u64) -> Answer {
+    let r = scratch(s, exception::RECORD_SIZE);
+    fill(r, 0, exception::RECORD_SIZE);
+    let (record, flags, back) = (slot(s, at, 0)?, slot(s, at, 2)?, s.r32(at - 4)?);
+    if record != 0 { narrow_exception::record_in(s, record, r)?; } else { poke32(r, 0xC0000602); }
+    if record == 0 || flags & 1 != 0 { poke(r + 16, back); }
+    exception::fatal(s, r, 0)
+}
+/// The return addresses of the calls that led here, by the list of frames that EBP begins. Functions without a frame are
+/// left out, as on 32-bit Windows.
+pub fn RtlCaptureStackBackTrace<S: Sys>(s: &S, at: u64) -> Answer {
+    let (skip, count, to, hash) = (slot(s, at, 0)?, slot(s, at, 1)?, slot(s, at, 2)?, slot(s, at, 3)?);
+    let (mut pc, mut frame, mut below) = (s.r32(at - 4)?, s.t(8 * 5) & 0xFFFFFFFF, at);
+    let (mut i, mut n, mut sum) = (0u64, 0u64, 0u64);
+    while n < count && pc != 0 {
+        if i >= skip { s.w32(to + 4 * n, pc)?; n += 1; sum = sum.wrapping_add(pc); }
+        i += 1;
+        if frame & 3 != 0 || frame < below || frame < s.t(STACK_LOW) || frame >= s.t(STACK_HIGH) - 8 { break; }
+        pc = s.r32(frame + 4)?;
+        below = frame + 8;
+        frame = s.r32(frame)?;
+    }
+    if hash != 0 { s.w32(hash, sum)?; }
+    Ok(n)
+}
+pub fn RtlGetCurrentPeb<S: Sys>(s: &S, _at: u64) -> Answer { Ok(crate::narrow_process::peb(s)) }
+
+/// With FORMAT_MESSAGE_ALLOCATE_BUFFER the function stores an address of 8 bytes, which goes to the free stack first.
+fn format_message<S: Sys>(s: &S, at: u64, narrow: bool) -> Answer {
+    let (flags, source, id, language) = (slot(s, at, 0)?, slot(s, at, 1)?, slot(s, at, 2)?, slot(s, at, 3)?);
+    let (to, room, arguments) = (slot(s, at, 4)?, slot(s, at, 5)?, slot(s, at, 6)?);
+    let allocates = flags & 0x100 != 0 && to != 0;
+    let place = if allocates { s.span((s.t(RSP) - 64) & !15, 8, WRITE)? } else { to };
+    let n = if narrow { crate::k_base::FormatMessageA(s, flags, source, id, language, place, room, arguments)? } else { crate::k_base::FormatMessageW(s, flags, source, id, language, place, room, arguments)? };
+    if allocates && n != 0 { s.w32(to, peek32(place))?; }
+    Ok(n)
+}
+pub fn FormatMessageW<S: Sys>(s: &S, at: u64) -> Answer { format_message(s, at, false) }
+pub fn FormatMessageA<S: Sys>(s: &S, at: u64) -> Answer { format_message(s, at, true) }
+/// WSADATA has its texts before the numbers here, and after them in 64-bit programs.
+pub fn WSAStartup<S: Sys>(s: &S, at: u64) -> Answer {
+    let to = slot(s, at, 1)?;
+    if to == 0 { return crate::winsock::WSAStartup(s, slot(s, at, 0)?, 0); }
+    let wide = s.span((s.t(RSP) - 512) & !15, 408, WRITE)?;
+    let r = crate::winsock::WSAStartup(s, slot(s, at, 0)?, wide)?;
+    if r != 0 { return Ok(r); }
+    let Ok(p) = s.span(to, 400, WRITE) else { return Ok(10014); };
+    fill(p, 0, 400);
+    poke32(p, peek32(wide));
+    copy(p + 4, wide + 16, 257 + 129);
+    poke32(p + 390, peek32(wide + 4));
+    Ok(0)
+}

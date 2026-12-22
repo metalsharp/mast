@@ -1,7 +1,7 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# effects.py EFFECTS.cpp FOLDER: whether each effect of Direct2D's in the bridge has the CLSID that the compiler knows by
+# effects.py EFFECTS.cpp FOLDER COMPILER: whether each effect of Direct2D's in the bridge has the CLSID that the compiler knows by
 # its name. Those that its headers haven't are listed.
 import re, subprocess, sys
 table = re.findall(r'guid_of\("([0-9A-F-]{36})"\), "([^"]+)", "', open(sys.argv[1]).read())
@@ -15,7 +15,7 @@ def build(names):
     text += ''.join('wrong += !is("%s", CLSID_D2D1%s, "%s");\n' % (n, symbol(n), i) for i, n in names)
     text += 'printf("effects: %d compared, %%d wrong\\n", wrong); return wrong != 0; }\n' % len(names)
     open(sys.argv[2] + '/effects.cpp', 'w').write(text)
-    return subprocess.run(['x86_64-w64-mingw32-g++', '-std=c++20', '-static', '-fmax-errors=0', sys.argv[2] + '/effects.cpp', '-o', sys.argv[2] + '/effects.exe', '-luuid'], capture_output=True, text=True).stderr
+    return subprocess.run([sys.argv[3], '-std=c++20', '-static', '-fmax-errors=0', sys.argv[2] + '/effects.cpp', '-o', sys.argv[2] + '/effects.exe', '-luuid'], capture_output=True, text=True).stderr
 missing = set(re.findall(r"'CLSID_D2D1(\w+)' was not declared", build(table)))
 if missing: print('the headers have no CLSID for', ', '.join(sorted(missing)))
 left = build([(i, n) for i, n in table if symbol(n) not in missing])

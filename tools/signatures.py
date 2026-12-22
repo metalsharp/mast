@@ -16,6 +16,9 @@ import struct
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import narrow
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TABLES = os.path.join(ROOT, 'signatures')
 BUILD = os.path.join(ROOT, 'build')
@@ -34,6 +37,8 @@ class Function:
         self.name, self.module, self.result, self.arguments = name, module, result, arguments
         self.status, self.doc, self.service, self.id = None, None, None, None
         self.guest = self.host = False
+        # Whether only 32-bit programs have it, see tools/narrow.py.
+        self.only32 = False
         self.fail = None
 
     @property
@@ -67,7 +72,7 @@ def page(header, name):
 def read():
     """The libraries in the order of their files, and all functions."""
     libraries, functions = {}, []
-    order = ['ntdll.sig', 'kernelbase.sig', 'kernel32.sig', 'ucrtbase.sig', 'msvcrt.sig']
+    order = ['ntdll.sig', 'kernelbase.sig', 'kernel32.sig', 'ucrtbase.sig', 'msvcrt.sig', 'ole32.sig']
     names = sorted((f for f in os.listdir(TABLES) if f.endswith('.sig')), key=lambda f: (order.index(f) if f in order else 9, f))
     for file in names:
         library, module, header, rows = None, None, None, {}
@@ -161,10 +166,10 @@ def stub(f):
     return b'\x4c\x8b\xd1' + bytes.fromhex('660f1f440000') + b'\xb8' + struct.pack('<I', number) + b'\x0f\x05\xc3'
 
 
-def guest_code(clang):
-    """The functions of guest.s, each as its bytes."""
-    at = os.path.join(BUILD, 'guest.o')
-    subprocess.run([clang, '-target', 'x86_64-pc-windows-gnu', '-c', os.path.join(TABLES, 'guest.s'), '-o', at], check=True)
+def guest_code(clang, name='guest', target='x86_64'):
+    """The functions of guest.s, or of guest32.s, each as its bytes."""
+    at = os.path.join(BUILD, name + '.o')
+    subprocess.run([clang, '-target', target + '-pc-windows-gnu', '-c', os.path.join(TABLES, name + '.s'), '-o', at], check=True)
     b = open(at, 'rb').read()
     sections, symbols, count, optional = *struct.unpack_from('<2xH4xII', b), struct.unpack_from('<H', b, 16)[0]
     for i in range(sections):
@@ -172,7 +177,7 @@ def guest_code(clang):
         if b[s:s + 8].rstrip(b'\0') == b'.text':
             size, start = struct.unpack_from('<II', b, s + 16)
             if struct.unpack_from('<H', b, s + 32)[0]:
-                sys.exit('guest.s has relocations')
+                sys.exit(name + '.s has relocations')
             text, section = b[start:start + size], i + 1
     strings = symbols + 18 * count
     found, i = [], 0
@@ -244,13 +249,17 @@ def version_resource(library):
     return lambda rva: tree + struct.pack('<IIII', rva + 88, len(info), 0, 0) + info
 
 
-def image(library, code):
-    """The stub image: a PE32+ DLL with the exports, and nothing that runs when it is loaded, or a program."""
+def image(library, code, place=None, tables32=None):
+    """The stub image: a PE32+ DLL with the exports, and nothing that runs when it is loaded, or a program. With `place`
+    it is the one of 32-bit programs, PE32, whose number that is."""
+    if place is not None:
+        library = narrowed(library, code)
     text, data, places = bytearray(), bytearray(), {}
     for row in library.exports.values():
         if isinstance(row, Function) and row.key not in places:
             places[row.key] = 0x1000 + len(text)
-            body = code[row.name] if row.guest else stub(row)
+            body = (code[row.name] if row.guest else stub(row) if place is None else
+                    narrow.stub(0x80000000 | row.id, 0 if row.narrow is None else tables32.slots(row.narrow[1][1 if row.narrow_flags & narrow.THIS else 0:]), row.narrow_flags & narrow.CDECL, row.narrow_flags & narrow.EAX))
             text += body + b'\xcc' * (aligned(len(body), 32) - len(body))
     for name, size in library.data.items():
         data += b'\0' * (-len(data) % 16)
@@ -296,7 +305,7 @@ def image(library, code):
     if data:
         sections.append((b'.data', data_at, bytes(data), 0xC0000040))
         end = data_at + aligned(len(data), 4096)
-    unwound = [(places[row.key], len(code[name])) for name, row in library.exports.items() if name in UNWIND]
+    unwound = [(places[row.key], len(code[name])) for name, row in library.exports.items() if name in UNWIND and place is None]
     if unwound:
         infos = [UNWIND[name] for name, row in library.exports.items() if name in UNWIND]
         info, offsets = b'', []
@@ -316,12 +325,37 @@ def image(library, code):
     # A program of the system, such as cmd.exe, starts at its function CmdStart; a DLL runs nothing when it is loaded.
     program = library.name.endswith('.exe')
     entry = places[library.exports['CmdStart'].key] if program else 0
+    if place is not None:
+        return finished(narrow.headers(library, place, aligned(len(text), 512), sections, directories, size, entry, program), sections)
     head += struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0x0022 if program else 0x2022)
     head += struct.pack('<HBBIIIII', 0x20B, 14, 0, aligned(len(text), 512), 0, 0, entry, 0x1000)
     # Windows' own DLLs say that they move: DYNAMIC_BASE, NX_COMPAT and HIGH_ENTROPY_VA.
     head += struct.pack('<QIIHHHHHHIIIIHHQQQQII', library.base, 4096, 512, 10, 0, 10, 0, 10, 0, 0, size, 1024, 0, 3, 0x160,
                         0x40000, 0x1000, 0x100000, 0x1000, 0, 16)
     head += b''.join(struct.pack('<II', *d) for d in directories)
+    return finished(head, sections)
+
+
+def narrowed(library, code):
+    """The library as 32-bit programs see it: without what only x86-64 has, and with the names of theirs."""
+    to = Library(library.name, library.base)
+    to.data, to.lead = library.data, library.lead
+    for name, row in list(library.exports.items()) + [(new, old if isinstance(old, Function) else library.exports[old]) for new, old in library.narrow_names.items()]:
+        if name in library.narrow_without or (isinstance(row, Function) and row.guest and row.name not in code):
+            continue
+        to.exports[narrow.decorated(name)[0]] = row
+    if library.name == 'ntdll.dll':
+        # The runtime's own, and what x86 code alone needs.
+        for name in code:
+            if name not in to.exports:
+                to.exports[name] = Function(name, 'narrow', 'void', [])
+                to.exports[name].guest, to.exports[name].id = True, 0
+    to.ordinals = {n: o for n, o in library.ordinals.items() if n in to.exports}
+    return to
+
+
+def finished(head, sections):
+    """An image from its headers, without the table of sections, and its sections."""
     raw, body = 1024, b''
     for name, rva, content, flags in sections:
         padded = content + b'\0' * (-len(content) % 512)
@@ -392,12 +426,12 @@ def real(f):
 
 def assembly(functions):
     out = [HOLDER + '\n#include "host/state.h"\n#include "host/thunk.h"\n\n.text\n.p2align 2\n']
-    used = sorted({f.kinds for f in functions if real(f) and f.status != 'stub'})
+    used = sorted({f.kinds for f in functions if real(f) and f.status != 'stub' and not f.only32})
     out += [thunk(k) for k in used]
     # For each export its thunk, its function, its name, and what a missing one returns.
     out.append('\n.section __DATA,__const\n.p2align 3\n.globl _mast_exports\n_mast_exports:\n    .quad 0, 0, 0, 0\n')
     for f in functions:
-        if f.guest:
+        if f.guest or f.only32:
             out.append('    .quad 0, 0, Ln%d, 0\n' % f.id)
         elif f.status == 'stub':
             result, error = f.fail
@@ -414,18 +448,21 @@ def assembly(functions):
     return ''.join(out)
 
 
-def wrappers(functions):
+def wrappers(functions, owned):
     """A function for each export that gives back its scratch space and turns a fault into an exception."""
     out = [HOLDER + '\n//! The doors of the API: a thunk of `host/` calls each of these with the thread and the arguments.\n\n'
            'use crate::dispatch::finish;\nuse crate::effects::Place;\nuse crate::mac::Mac;\nuse crate::own::SCRATCH;\n\n']
     exports = []
     for f in functions:
-        if f.guest or f.host or f.status == 'stub':
+        if f.guest or f.host or f.status == 'stub' or f.only32:
             continue
         names = ['a%d' % i for i in range(len(f.arguments))]
         out.append('pub fn %s(t: u64%s) -> u64 { let s = Mac { thread: t }; let m = s.t(SCRATCH); let r = crate::%s::%s(&s%s); finish(&s, m, r) }\n' % (
             f.key, ''.join(', %s: u64' % n for n in names), f.module, f.name, ''.join(', ' + n for n in names)))
         exports.append('mast_%s runtime::api::%s %s>i\n' % (f.key, f.key, 'i' * (1 + len(names))))
+    for name in owned:
+        out.append('pub fn own_%s(t: u64, at: u64) -> u64 { let s = Mac { thread: t }; let m = s.t(SCRATCH); let r = crate::%s::%s(&s, at); finish(&s, m, r) }\n' % (name, owned[name], name))
+        exports.append('mast_own_%s runtime::api::own_%s ii>i\n' % (name, name))
     return ''.join(out), ''.join(exports)
 
 
@@ -455,7 +492,8 @@ def header(libraries):
                 where, other = f.rsplit('.', 1)
                 f = libraries[where + '.dll'].exports[other]
             # C++'s decorated names, such as `?terminate@@YAXXZ`, can't be declared in C.
-            if name in done or f.guest or not re.match(r'^[A-Za-z_]\w*$', name):
+            # Clang has _lrotl and _lrotr built in, with `unsigned long`, which the table has no type for.
+            if name in done or f.guest or name in ('_lrotl', '_lrotr') or not re.match(r'^[A-Za-z_]\w*$', name):
                 continue
             done.add(name)
             # A function with a list of arguments of any length isn't in the table, so all are plain.
@@ -473,11 +511,11 @@ def write(path, content):
 
 def agree(functions):
     """Stops if a row and its function in Rattle don't have the same arguments."""
-    for module in sorted({f.module for f in functions if not (f.guest or f.host or f.status == 'stub')}):
+    for module in sorted({f.module for f in functions if not (f.guest or f.host or f.status == 'stub' or f.only32)}):
         text = open(os.path.join(ROOT, 'runtime/src', module + '.rt')).read()
         there = {m.group(1): m.group(2).count(': u64') for m in re.finditer(r'^pub fn (\w+)<S: Sys>\(_?s: &S([^{;]*?)\)\s*-> Answer', text, re.M)}
         for f in functions:
-            if f.module == module and not (f.guest or f.host or f.status == 'stub') and there.get(f.name) != len(f.arguments):
+            if f.module == module and not (f.guest or f.host or f.status == 'stub' or f.only32) and there.get(f.name) != len(f.arguments):
                 sys.exit('%s::%s has %s arguments, and its row has %d' % (module, f.name, there.get(f.name), len(f.arguments)))
 
 
@@ -485,12 +523,29 @@ def build(clang):
     libraries, functions = read()
     agree(functions)
     code = guest_code(clang)
+    # The functions that 32-bit programs have of their own, and the module of each.
+    owned = {}
+    for module in ('narrow_own', 'narrow_cxx'):
+        path = os.path.join(ROOT, 'runtime/src', module + '.rt')
+        owned.update((name, module) for name in re.findall(r'^pub fn (\w+)<S: Sys>\(s: &S, _?at: u64\) -> Answer', open(path).read(), re.M))
+    owned = dict(sorted(owned.items()))
+    thin = narrow.Narrow()
+    thin.read()
+    thin.functions(libraries, functions, owned, Function)
+    messages = thin.messages()
+    code32 = guest_code(clang, 'guest32', 'i686')
+    code32.update(thin.code)
+    for place, library in enumerate(libraries.values()):
+        write(os.path.join(BUILD, 'resources/system/Windows/SysWOW64', library.name), image(library, code32, place, thin))
+    # Its files are the Mac's fonts, see runtime/src/file.rt.
+    os.makedirs(os.path.join(BUILD, 'resources/system/Windows/Fonts'), exist_ok=True)
+    write(os.path.join(ROOT, 'runtime/src/narrow_tables.rt'), HOLDER + '\n//! What messages carry, for 32-bit programs, from signatures/messages.\n\n' + messages)
     for library in libraries.values():
         write(os.path.join(BUILD, 'resources/system/Windows/System32', library.name), image(library, code))
         names = ''.join('%s%s\n' % (n, ' DATA' if n in library.data else '') for n in list(library.exports) + list(library.data))
         write(os.path.join(BUILD, 'imports', library.name.rsplit('.', 1)[0] + '.def'), 'LIBRARY "%s"\nEXPORTS\n%s' % (library.name, names))
-    write(os.path.join(BUILD, 'thunks.s'), assembly(functions))
-    api, exports = wrappers(functions)
+    write(os.path.join(BUILD, 'thunks.s'), assembly(functions) + thin.assembly(functions, owned))
+    api, exports = wrappers(functions, owned)
     write(os.path.join(ROOT, 'runtime/src/api.rt'), api)
     write(os.path.join(ROOT, 'runtime/exports'), open(os.path.join(ROOT, 'runtime/doors')).read() + exports)
     write(os.path.join(ROOT, 'runtime/src/sets.rt'), sets())

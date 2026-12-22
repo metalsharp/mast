@@ -35,6 +35,10 @@ const SAVED_X87: u64 = 0x98;
 const SAVED_VECTORS: u64 = 0xA0;
 /// Whether the stack is the fiber's own, which DeleteFiber frees.
 const OWN_STACK: u64 = 0x140;
+/// Of a 32-bit program: the list of its handlers, and the thread's room for structures, which has an order of its own on each
+/// stack, see `narrow`.
+const SAVED_LIST: u64 = 0x148;
+const SAVED_ROOM: u64 = 0x150;
 const RECORD: u64 = 0x1000;
 
 /// FIBER_FLAG_FLOAT_SWITCH: the fiber has its own MXCSR and x87 control word.
@@ -44,6 +48,22 @@ const ERROR_ALREADY_THREAD: u64 = 1281;
 
 /// The registers of the CPU's state that a call keeps: RBX, RBP, RSI, RDI, and R12 to R15.
 fn kept(i: u64) -> u64 { match i { 0 => RBX, 1 => RBP, 2 => RSI, 3 => RDI, _ => 0x60 + 8 * (i - 4) } }
+
+/// What the TEB says of the fiber that runs: which it is, or 0, and its stack.
+fn tell_teb<S: Sys>(s: &S, f: u64) {
+    let teb = s.t(TEB);
+    poke(teb + 0x20, f);
+    if s.narrow() { poke32(s.t(TEB32) + 0x10, f); }
+    if f == 0 { return; }
+    poke(teb + 0x08, peek(f + STACK_TOP));
+    poke(teb + 0x10, peek(f + STACK_LIMIT));
+    poke(teb + 0x1478, peek(f + STACK_BOTTOM));
+    if !s.narrow() { return; }
+    let e = s.t(TEB32);
+    poke32(e + 0x04, peek(f + STACK_TOP));
+    poke32(e + 0x08, peek(f + STACK_LIMIT));
+    poke32(e + 0xE0C, peek(f + STACK_BOTTOM));
+}
 
 fn new_record<S: Sys>(s: &S) -> Result<u64, u64> { Ok(vm::allocate(s, 0, RECORD, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0)?.0) }
 
@@ -57,7 +77,7 @@ pub fn ConvertThreadToFiberEx<S: Sys>(s: &S, data: u64, flags: u64) -> Answer {
     poke(f + STACK_TOP, peek(teb + 0x08));
     poke(f + STACK_LIMIT, peek(teb + 0x10));
     poke(f + STACK_BOTTOM, peek(teb + 0x1478));
-    poke(teb + 0x20, f);
+    tell_teb(s, f);
     s.set_t(FIBER, f);
     Ok(f)
 }
@@ -65,7 +85,7 @@ pub fn ConvertThreadToFiber<S: Sys>(s: &S, data: u64) -> Answer { ConvertThreadT
 pub fn ConvertFiberToThread<S: Sys>(s: &S) -> Answer {
     let f = s.t(FIBER);
     if f == 0 { return fail(s, ERROR_ALREADY_THREAD); }
-    poke(s.t(TEB) + 0x20, 0);
+    tell_teb(s, 0);
     s.set_t(FIBER, 0);
     let _ = vm::release(s, f, 0, vm::MEM_RELEASE);
     Ok(1)
@@ -96,6 +116,7 @@ pub fn CreateFiberEx<S: Sys>(s: &S, commit: u64, reserve: u64, flags: u64, start
     poke(f + SAVED_MXCSR, 0x1F80);
     poke(f + SAVED_X87, 0x27F);
     poke(f + OWN_STACK, 1);
+    poke(f + SAVED_LIST, 0xFFFFFFFF);
     Ok(f)
 }
 pub fn CreateFiber<S: Sys>(s: &S, size: u64, start: u64, data: u64) -> Answer { CreateFiberEx(s, size, 0, 0, start, data) }
@@ -106,9 +127,10 @@ pub fn SwitchToFiber<S: Sys>(s: &S, to: u64) -> Answer {
     if from == 0 || to == 0 || to == from { return Ok(0); }
     s.span(to, RECORD, READ)?;
     let teb = s.t(TEB);
-    // Where the call returns to, and the stack after the return.
+    // Where the call returns to, and the stack after the return: 8 bytes further too in a 32-bit program, where the return
+    // takes the argument away.
     let rsp = s.t(RSP);
-    poke(from + SAVED_RIP, s.r64(rsp)?);
+    poke(from + SAVED_RIP, s.rp(rsp)?);
     poke(from + SAVED_RSP, rsp + 8);
     let mut i = 0u64;
     while i < 8 { poke(from + SAVED + 8 * i, s.t(kept(i))); i += 1; }
@@ -118,6 +140,12 @@ pub fn SwitchToFiber<S: Sys>(s: &S, to: u64) -> Answer {
     poke(from + STACK_LIMIT, peek(teb + 0x10));
     poke(from + GUARANTEE, s.t(STACK_GUARANTEE));
     poke(from + FLS, s.t(FLS_VALUES));
+    if s.narrow() {
+        poke(from + SAVED_LIST, peek32(s.t(TEB32)));
+        poke32(s.t(TEB32), peek(to + SAVED_LIST));
+        let mut i = 0u64;
+        while i < 3 { poke(from + SAVED_ROOM + 8 * i, s.t(NARROW_ROOM + 8 * i)); s.set_t(NARROW_ROOM + 8 * i, peek(to + SAVED_ROOM + 8 * i)); i += 1; }
+    }
     // The other fiber's.
     let mut i = 0u64;
     while i < 8 { s.set_t(kept(i), peek(to + SAVED + 8 * i)); i += 1; }
@@ -126,10 +154,7 @@ pub fn SwitchToFiber<S: Sys>(s: &S, to: u64) -> Answer {
         s.set_t(X87_CONTROL, peek(to + SAVED_X87));
     }
     crate::own::copy(s.thread() + VECTORS + 16 * 6, to + SAVED_VECTORS, 160);
-    poke(teb + 0x20, to);
-    poke(teb + 0x08, peek(to + STACK_TOP));
-    poke(teb + 0x10, peek(to + STACK_LIMIT));
-    poke(teb + 0x1478, peek(to + STACK_BOTTOM));
+    tell_teb(s, to);
     s.set_t(STACK_HIGH, peek(to + STACK_TOP));
     s.set_t(STACK_LOW, peek(to + STACK_BOTTOM));
     s.set_t(STACK_GUARANTEE, peek(to + GUARANTEE));
@@ -137,7 +162,7 @@ pub fn SwitchToFiber<S: Sys>(s: &S, to: u64) -> Answer {
     s.set_t(FIBER, to);
     // The stub's `ret` takes the other fiber's place to go on from its stack.
     let top = peek(to + SAVED_RSP) - 8;
-    s.w64(top, peek(to + SAVED_RIP))?;
+    s.wp(top, peek(to + SAVED_RIP))?;
     s.set_t(RSP, top);
     Ok(0)
 }
@@ -155,6 +180,7 @@ pub fn DeleteFiber<S: Sys>(s: &S, f: u64) -> Answer {
         s.set_t(FLS_VALUES, mine);
         r?;
     }
+    if peek(f + SAVED_ROOM) != 0 { let _ = vm::release(s, peek(f + SAVED_ROOM), 0, vm::MEM_RELEASE); }
     if peek(f + OWN_STACK) != 0 { let _ = vm::release(s, peek(f + STACK_BOTTOM), 0, vm::MEM_RELEASE); }
     let _ = vm::release(s, f, 0, vm::MEM_RELEASE);
     Ok(0)

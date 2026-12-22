@@ -28,7 +28,7 @@ protected:
     virtual void run(const float *in, float *out, uint32_t frames, const P &p) = 0;
     Base(const GUID &id, const char16_t *name, const P &p) : parameters(p), id(id), name(name) {}
 public:
-    HRESULT GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override {
+    HRESULT GetRegistrationProperties(mbi::out<XAPO_REGISTRATION_PROPERTIES *> out) override {
         if (!out) return E_POINTER;
         auto *p = static_cast<XAPO_REGISTRATION_PROPERTIES *>(task_memory(sizeof(XAPO_REGISTRATION_PROPERTIES)));
         *out = p;
@@ -41,11 +41,11 @@ public:
         p->MinInputBufferCount = p->MaxInputBufferCount = p->MinOutputBufferCount = p->MaxOutputBufferCount = 1;
         return S_OK;
     }
-    HRESULT IsInputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *in, WAVEFORMATEX **near) override { if (near) *near = nullptr; return audio::read(in).sample == audio::Sample::f32 ? S_OK : hr(0x88970001); }
-    HRESULT IsOutputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *out, WAVEFORMATEX **near) override { if (near) *near = nullptr; return audio::read(out).sample == audio::Sample::f32 ? S_OK : hr(0x88970001); }
-    HRESULT Initialize(const void *p, UINT n) override { if (p && n >= size) SetParameters(p, n); return S_OK; }
+    HRESULT IsInputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *in, mbi::out<WAVEFORMATEX *> near) override { if (near) *near = nullptr; return audio::read(in).sample == audio::Sample::f32 ? S_OK : hr(0x88970001); }
+    HRESULT IsOutputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *out, mbi::out<WAVEFORMATEX *> near) override { if (near) *near = nullptr; return audio::read(out).sample == audio::Sample::f32 ? S_OK : hr(0x88970001); }
+    HRESULT Initialize(const void *p, UINT n) override { if (p && n >= size) SetParameters({ static_cast<const uint8_t *>(p) }, n); return S_OK; }
     void Reset() override { std::lock_guard g(lock); clear(); }
-    HRESULT LockForProcess(UINT ins, const XAPO_LOCKFORPROCESS_PARAMETERS *in, UINT outs, const XAPO_LOCKFORPROCESS_PARAMETERS *out) override {
+    HRESULT LockForProcess(UINT ins, mbi::in<XAPO_LOCKFORPROCESS_PARAMETERS, mbi::times(1)> in, UINT outs, mbi::in<XAPO_LOCKFORPROCESS_PARAMETERS, mbi::times(3)> out) override {
         if (ins != 1 || outs != 1 || !in || !out) return E_INVALIDARG;
         auto a = audio::read(in->pFormat), b = audio::read(out->pFormat);
         if (a.sample != audio::Sample::f32 || b.sample != audio::Sample::f32 || a.rate != b.rate || !fits(a.channels, b.channels)) return hr(0x88970001);    // XAPO_E_FORMAT_UNSUPPORTED
@@ -57,7 +57,7 @@ public:
         return S_OK;
     }
     void UnlockForProcess() override {}
-    void Process(UINT, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override {
+    void Process(UINT, mbi::in<XAPO_PROCESS_BUFFER_PARAMETERS, mbi::times(1)> in, UINT, mbi::io<XAPO_PROCESS_BUFFER_PARAMETERS, mbi::times(3)> out, BOOL enabled) override {
         std::lock_guard g(lock);
         uint32_t n = in->ValidFrameCount;
         auto *from = static_cast<float *>(in->pBuffer), *to = static_cast<float *>(out->pBuffer);
@@ -71,7 +71,7 @@ public:
     }
     UINT CalcInputFrames(UINT n) override { return n; }
     UINT CalcOutputFrames(UINT n) override { return n; }
-    void SetParameters(const void *p, UINT n) override { if (!p) return; std::lock_guard g(lock); memcpy(&parameters, p, std::min<size_t>(n, size)); }
+    void SetParameters(mbi::in<uint8_t, mbi::times(2)> p, UINT n) override { if (!p) return; std::lock_guard g(lock); memcpy(&parameters, p, std::min<size_t>(n, size)); }
     void GetParameters(void *p, UINT n) override { if (!p) return; std::lock_guard g(lock); memcpy(p, &parameters, std::min<size_t>(n, size)); }
 };
 
@@ -156,7 +156,7 @@ class Reverb final : public Base<ReverbParameters> {
     }
 public:
     explicit Reverb(int v) : Base(mbi::guid_of("6A93130E-1D53-41D1-A9CF-E758800BB179"), u"AudioReverb", {}), version(v) { size = v == 7 ? 52 : v == 8 ? 56 : 57; }
-    void SetParameters(const void *from, UINT n) override {
+    void SetParameters(mbi::in<uint8_t, mbi::times(2)> from, UINT n) override {
         if (!from || n < size) return;
         std::array<uint8_t, 57> b;
         pack(b.data());
@@ -195,10 +195,13 @@ class Meter final : public Base<Nothing> {
     }
 public:
     Meter() : Base(mbi::guid_of("CAC1105F-619B-4D04-831A-44E1CBF12D57"), u"AudioVolumeMeter", {}) {}
-    void SetParameters(const void *, UINT) override {}
+    void SetParameters(mbi::in<uint8_t, mbi::times(2)>, UINT) override {}
     void GetParameters(void *to, UINT n) override {
-        if (!to || n < sizeof(XAUDIO2FX_VOLUMEMETER_LEVELS)) return;
-        auto *l = static_cast<XAUDIO2FX_VOLUMEMETER_LEVELS *>(to);
+        // Its pointers are the program's: 12 bytes in a 32-bit one.
+        if (!to || n < (host->narrow ? 12 : sizeof(XAUDIO2FX_VOLUMEMETER_LEVELS))) return;
+        XAUDIO2FX_VOLUMEMETER_LEVELS k, *l = &k;
+        if (host->narrow) { UINT v[3]; memcpy(v, to, sizeof v); k = { reinterpret_cast<float *>(uintptr_t{v[0]}), reinterpret_cast<float *>(uintptr_t{v[1]}), v[2] }; }
+        else memcpy(&k, to, sizeof k);
         std::lock_guard g(lock);
         for (UINT c = 0; c < l->ChannelCount; c++) {
             if (l->pPeakLevels) l->pPeakLevels[c] = c < peak.size() ? peak[c] : 0;

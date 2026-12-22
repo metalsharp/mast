@@ -12,9 +12,9 @@ static Status pen_of(std::shared_ptr<Brush> b, REAL width, INT unit, Pen **out) 
     *out = p;
     return Ok;
 }
-GDIP(GdipCreatePen1, ARGB color, REAL width, INT unit, Pen **out) { return pen_of(std::make_shared<SolidBrush>(color), width, unit, out); }
-GDIP(GdipCreatePen2, Brush *b, REAL width, INT unit, Pen **out) { NEED(good(b)); return pen_of(std::shared_ptr<Brush>(b->clone()), width, unit, out); }
-GDIP(GdipClonePen, Pen *p, Pen **out) { NEED(good(p) && out); auto *n = new Pen(*p); n->brush.reset(p->brush->clone()); *out = n; return Ok; }
+GDIP(GdipCreatePen1, ARGB color, REAL width, INT unit, mbi::out<Pen *> out) { return pen_of(std::make_shared<SolidBrush>(color), width, unit, out); }
+GDIP(GdipCreatePen2, Brush *b, REAL width, INT unit, mbi::out<Pen *> out) { NEED(good(b)); return pen_of(std::shared_ptr<Brush>(b->clone()), width, unit, out); }
+GDIP(GdipClonePen, Pen *p, mbi::out<Pen *> out) { NEED(good(p) && out); auto *n = new Pen(*p); n->brush.reset(p->brush->clone()); *out = n; return Ok; }
 GDIP(GdipDeletePen, Pen *p) { NEED(good(p)); p->tag = 0; delete p; return Ok; }
 #define PEN_VALUE(Name, type, field, valid) \
     GDIP(GdipSetPen##Name, Pen *p, type v) { NEED(good(p) && (valid)); p->field = v; return Ok; } \
@@ -35,12 +35,12 @@ GDIP(GdipGetPenEndCap, Pen *p, INT *out) { NEED(good(p) && out); *out = p->end; 
 GDIP(GdipGetPenDashCap197819, Pen *p, INT *out) { NEED(good(p) && out); *out = p->dash_cap; return Ok; }
 GDIP(GdipSetPenCustomStartCap, Pen *p, CustomCap *c) { NEED(good(p) && good(c)); p->custom_start = std::make_shared<CustomCap>(*c); p->start = CapCustom; return Ok; }
 GDIP(GdipSetPenCustomEndCap, Pen *p, CustomCap *c) { NEED(good(p) && good(c)); p->custom_end = std::make_shared<CustomCap>(*c); p->end = CapCustom; return Ok; }
-GDIP(GdipGetPenCustomStartCap, Pen *p, CustomCap **out) { NEED(good(p) && out); *out = p->custom_start ? new CustomCap(*p->custom_start) : nullptr; return Ok; }
-GDIP(GdipGetPenCustomEndCap, Pen *p, CustomCap **out) { NEED(good(p) && out); *out = p->custom_end ? new CustomCap(*p->custom_end) : nullptr; return Ok; }
+GDIP(GdipGetPenCustomStartCap, Pen *p, mbi::out<CustomCap *> out) { NEED(good(p) && out); *out = p->custom_start ? new CustomCap(*p->custom_start) : nullptr; return Ok; }
+GDIP(GdipGetPenCustomEndCap, Pen *p, mbi::out<CustomCap *> out) { NEED(good(p) && out); *out = p->custom_end ? new CustomCap(*p->custom_end) : nullptr; return Ok; }
 GDIP(GdipSetPenColor, Pen *p, ARGB c) { NEED(good(p)); p->brush = std::make_shared<SolidBrush>(c); return Ok; }
 GDIP(GdipGetPenColor, Pen *p, ARGB *out) { NEED(good(p) && out && p->brush->kind == BrushSolid); *out = static_cast<SolidBrush &>(*p->brush).color; return Ok; }
 GDIP(GdipSetPenBrushFill, Pen *p, Brush *b) { NEED(good(p) && good(b)); p->brush.reset(b->clone()); return Ok; }
-GDIP(GdipGetPenBrushFill, Pen *p, Brush **out) { NEED(good(p) && out); *out = p->brush->clone(); return Ok; }
+GDIP(GdipGetPenBrushFill, Pen *p, mbi::out<Brush *> out) { NEED(good(p) && out); *out = p->brush->clone(); return Ok; }
 GDIP(GdipGetPenFillType, Pen *p, INT *out) { NEED(good(p) && out); *out = p->brush->kind; return Ok; }
 GDIP(GdipSetPenDashStyle, Pen *p, INT s) { NEED(good(p) && s >= 0 && s <= 5); p->dash = s; if (s == DashCustom && p->dashes.empty()) p->dashes = { 1 }; return Ok; }
 GDIP(GdipGetPenDashStyle, Pen *p, INT *out) { NEED(good(p) && out); *out = p->dash; return Ok; }
@@ -72,7 +72,7 @@ GDIP(GdipTranslatePenTransform, Pen *p, REAL x, REAL y, INT order) { NEED(good(p
 GDIP(GdipScalePenTransform, Pen *p, REAL x, REAL y, INT order) { NEED(good(p)); put(p->m, scaled(x, y), order); return Ok; }
 GDIP(GdipRotatePenTransform, Pen *p, REAL angle, INT order) { NEED(good(p)); put(p->m, turned(angle), order); return Ok; }
 
-GDIP(GdipCreateCustomLineCap, Path *fill, Path *line, INT base, REAL inset, CustomCap **out) {
+GDIP(GdipCreateCustomLineCap, Path *fill, Path *line, INT base, REAL inset, mbi::out<CustomCap *> out) {
     NEED(out && (good(fill) || good(line)));
     auto *c = new CustomCap;
     if (good(fill)) { c->fill = *fill; } 
@@ -83,7 +83,7 @@ GDIP(GdipCreateCustomLineCap, Path *fill, Path *line, INT base, REAL inset, Cust
     return Ok;
 }
 GDIP(GdipDeleteCustomLineCap, CustomCap *c) { NEED(good(c)); c->tag = 0; delete c; return Ok; }
-GDIP(GdipCloneCustomLineCap, CustomCap *c, CustomCap **out) { NEED(good(c) && out); *out = new CustomCap(*c); return Ok; }
+GDIP(GdipCloneCustomLineCap, CustomCap *c, mbi::out<CustomCap *> out) { NEED(good(c) && out); *out = new CustomCap(*c); return Ok; }
 GDIP(GdipGetCustomLineCapType, CustomCap *c, INT *out) { NEED(good(c) && out); *out = c->arrow; return Ok; }
 GDIP(GdipSetCustomLineCapStrokeCaps, CustomCap *c, INT start, INT end) { NEED(good(c) && start >= 0 && start <= 3 && end >= 0 && end <= 3); c->start = start; c->end = end; return Ok; }
 GDIP(GdipGetCustomLineCapStrokeCaps, CustomCap *c, INT *start, INT *end) { NEED(good(c) && start && end); *start = c->start; *end = c->end; return Ok; }
@@ -94,7 +94,7 @@ CAP_VALUE(StrokeJoin, INT, join, v >= 0 && v <= 3)
 CAP_VALUE(BaseCap, INT, base, v >= 0 && v <= 3)
 CAP_VALUE(BaseInset, REAL, inset, true)
 CAP_VALUE(WidthScale, REAL, scale, true)
-GDIP(GdipCreateAdjustableArrowCap, REAL height, REAL width, BOOL filled, CustomCap **out) {
+GDIP(GdipCreateAdjustableArrowCap, REAL height, REAL width, BOOL filled, mbi::out<CustomCap *> out) {
     NEED(out);
     auto *c = new CustomCap;
     c->arrow = true; c->height = height; c->width = width; c->filled = filled;
@@ -146,8 +146,8 @@ void ImageAttributes::apply(INT which, ARGB *pixels, size_t n) const {
         pixels[i] = was = c;
     }
 }
-GDIP(GdipCreateImageAttributes, ImageAttributes **out) { NEED(out); *out = new ImageAttributes; return Ok; }
-GDIP(GdipCloneImageAttributes, const ImageAttributes *a, ImageAttributes **out) { NEED(good(a) && out); *out = new ImageAttributes(*a); return Ok; }
+GDIP(GdipCreateImageAttributes, mbi::out<ImageAttributes *> out) { NEED(out); *out = new ImageAttributes; return Ok; }
+GDIP(GdipCloneImageAttributes, const ImageAttributes *a, mbi::out<ImageAttributes *> out) { NEED(good(a) && out); *out = new ImageAttributes(*a); return Ok; }
 GDIP(GdipDisposeImageAttributes, ImageAttributes *a) { NEED(good(a)); a->tag = 0; delete a; return Ok; }
 #define PART(a, which) NEED(good(a) && which >= 0 && which < 5); auto &p = a->parts[which]; p.set = true
 GDIP(GdipSetImageAttributesToIdentity, ImageAttributes *a, INT which) { PART(a, which); p = {}; p.set = true; return Ok; }

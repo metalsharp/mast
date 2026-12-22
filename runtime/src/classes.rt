@@ -5,6 +5,7 @@
 //! CoRegisterClassObject come first, then Mast's own, see `com`, and then the DLL that the registry names, the user's
 //! classes before the machine's: `CLSID\{...}\InprocServer32`. A server in a process of its own isn't started.
 
+use crate::comobj::{put_word, second, variant_size, word, word_size};
 use crate::effects::*;
 use crate::own::{Buffer, Wide, copy, give_back, keep};
 use crate::state::*;
@@ -31,7 +32,7 @@ const SIZE: u64 = 56;
 /// REGCLS_SUSPENDED of a registration's flags.
 const SUSPENDED: u64 = 4;
 
-fn method<S: Sys>(s: &S, o: u64, i: u64) -> Result<u64, Fault> { s.r64(s.r64(o)? + 8 * i) }
+fn method<S: Sys>(s: &S, o: u64, i: u64) -> Result<u64, Fault> { crate::com::method(s, o, i) }
 fn add_ref<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> { s.call(method(s, o, 1)?, &[o]) }
 fn release<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> { s.call(method(s, o, 2)?, &[o]) }
 fn failed(r: u64) -> bool { r & 0x80000000 != 0 }
@@ -64,7 +65,7 @@ fn class_object<S: Sys>(s: &S, class: u64, context: u64, iid: u64, to: u64) -> A
             let o = peek(r + OBJECT);
             // REGCLS_SINGLEUSE: it makes one object only.
             if peek(r + FLAGS) & 3 == 0 { poke(r + CLASS, 0); poke(r + CLASS + 8, 0); }
-            return s.call(method(s, o, 0)?, &[o, iid, to]);
+            return crate::comobj::query_at(s, o, iid, to);
         }
         r = peek(r + NEXT);
     }
@@ -77,7 +78,7 @@ fn class_object<S: Sys>(s: &S, class: u64, context: u64, iid: u64, to: u64) -> A
     let Some(m) = crate::module::at_base(s, base) else { return Ok(NO_DLL); };
     let name = { let mut n = Buffer::new(s); n.text(b"DllGetClassObject"); n.ended() };
     let Ok(get) = crate::module::by_name(s, m, name, 17, 0) else { return Ok(BAD_DLL); };
-    s.call(get, &[class, iid, to])
+    crate::comobj::call_as(s, get, &[class, iid, to], 3, 0)
 }
 
 // Classes of Mast's own, besides those of `com`.
@@ -153,7 +154,7 @@ fn make<S: Sys>(s: &S, class: u64, outer: u64, context: u64, iid: u64, to: u64) 
     let factory = s.r64(r)?;
     if !failed(answer) {
         if factory == 0 { answer = BAD_DLL; } else {
-            answer = s.call(method(s, factory, 3)?, &[factory, outer, iid, to])? & 0xFFFFFFFF;
+            answer = crate::comobj::invoke(s, factory, 3, &[outer, iid, to])?;
             release(s, factory)?;
         }
     }
@@ -179,7 +180,7 @@ pub fn CoCreateInstanceEx<S: Sys>(s: &S, class: u64, outer: u64, context: u64, _
     for i in 0..count {
         let q = list + 24 * i;
         s.w64(q + 8, 0)?;
-        let got = if failed(made) || o == 0 { made } else { s.call(method(s, o, 0)?, &[o, s.r64(q)?, q + 8])? };
+        let got = if failed(made) || o == 0 { made } else { crate::comobj::query_at(s, o, s.r64(q)?, q + 8)? };
         s.w32(q + 16, got)?;
         if !failed(got) { there += 1; }
     }
@@ -252,7 +253,8 @@ pub fn CoCreateInstanceFromApp<S: Sys>(s: &S, class: u64, outer: u64, context: u
 pub fn CoFreeUnusedLibraries<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn CoFreeUnusedLibrariesEx<S: Sys>(_s: &S, _delay: u64, _reserved: u64) -> Answer { Ok(0) }
 
-// PROPVARIANT: 24 bytes, its type in the first two and its value from byte 8.
+// PROPVARIANT: 24 bytes, its type in the first two and its value from byte 8. A 32-bit program's has 16, and all
+// pointers in it and in what it leads to have 4.
 
 const VT_VECTOR: u64 = 0x1000;
 const VT_ARRAY: u64 = 0x2000;
@@ -274,19 +276,24 @@ pub fn element(kind: u64) -> u64 {
 }
 /// VT_EMPTY and VT_NULL have no value.
 fn known(kind: u64) -> bool { kind < 2 || (element(kind) != 0 && kind != VT_VARIANT) }
+/// The same in the program's own memory, where a 32-bit one's pointers have 4 bytes.
+pub fn element_in<S: Sys>(s: &S, kind: u64) -> u64 {
+    if !s.narrow() { return element(kind); }
+    match kind { 8 | 30 | 31 | 9 | 13 | 66 | 67 | 68 | 69 | 73 | 71 => 4, 65 | 70 => 8, 12 => 16, _ => element(kind) }
+}
 /// Lets go of what a value at `at` of a type has. `alone` is one of a PROPVARIANT, where a CLSID is behind a pointer.
 fn clear_value<S: Sys>(s: &S, kind: u64, at: u64, alone: bool) -> Result<(), Fault> {
     match kind {
-        8 => { let b = s.r64(at)?; crate::ole::SysFreeString(s, b)?; }
-        30 | 31 => { let p = s.r64(at)?; give_room(s, p); }
-        72 => if alone { let p = s.r64(at)?; give_room(s, p); },
+        8 => { let b = word(s, at)?; crate::ole::SysFreeString(s, b)?; }
+        30 | 31 => { let p = word(s, at)?; give_room(s, p); }
+        72 => if alone { let p = word(s, at)?; give_room(s, p); },
         // A size and a pointer.
-        65 | 70 => { let p = s.r64(at + 8)?; give_room(s, p); }
-        9 | 13 | 66 | 67 | 68 | 69 => { let o = s.r64(at)?; if o != 0 { release(s, o)?; } }
+        65 | 70 => { let p = word(s, at + word_size(s, at))?; give_room(s, p); }
+        9 | 13 | 66 | 67 | 68 | 69 => { let o = word(s, at)?; if o != 0 { release(s, o)?; } }
         // CLIPDATA: its size, its format, and the data at 8.
-        71 => { let c = s.r64(at)?; if c != 0 { let d = s.r64(c + 8)?; give_room(s, d); give_room(s, c); } }
+        71 => { let c = word(s, at)?; if c != 0 { let d = word(s, c + 8)?; give_room(s, d); give_room(s, c); } }
         // VERSIONEDSTREAM: a GUID and the stream.
-        73 => { let c = s.r64(at)?; if c != 0 { let o = s.r64(c + 16)?; if o != 0 { release(s, o)?; } give_room(s, c); } }
+        73 => { let c = word(s, at)?; if c != 0 { let o = word(s, c + 16)?; if o != 0 { release(s, o)?; } give_room(s, c); } }
         12 => { PropVariantClear(s, at)?; }
         _ => {}
     }
@@ -294,21 +301,21 @@ fn clear_value<S: Sys>(s: &S, kind: u64, at: u64, alone: bool) -> Result<(), Fau
 }
 pub fn PropVariantClear<S: Sys>(s: &S, v: u64) -> Answer {
     if v == 0 { return Ok(0); }
-    s.span(v, 24, WRITE)?;
+    s.span(v, variant_size(s), WRITE)?;
     let kind = s.r16(v)?;
     let of = kind & 0xFFF;
-    if kind & VT_BYREF != 0 { s.clear(v, 24)?; return Ok(0); }
-    if kind & VT_ARRAY != 0 { let a = s.r64(v + 8)?; s.clear(v, 24)?; return crate::safearray::SafeArrayDestroy(s, a); }
+    if kind & VT_BYREF != 0 { s.clear(v, variant_size(s))?; return Ok(0); }
+    if kind & VT_ARRAY != 0 { let a = word(s, v + 8)?; s.clear(v, variant_size(s))?; return crate::safearray::SafeArrayDestroy(s, a); }
     if kind & VT_VECTOR != 0 {
-        let (count, list) = (s.r32(v + 8)?, s.r64(v + 16)?);
+        let (count, list) = (s.r32(v + 8)?, word(s, second(s, v))?);
         if element(of) == 0 { return Ok(STG_E_INVALIDPARAMETER); }
-        if list != 0 { for i in 0..count { clear_value(s, of, list + element(of) * i, false)?; } }
+        if list != 0 { for i in 0..count { clear_value(s, of, list + element_in(s, of) * i, false)?; } }
         give_room(s, list);
     } else {
         if !known(kind) { return Ok(STG_E_INVALIDPARAMETER); }
         clear_value(s, kind, v + 8, true)?;
     }
-    s.clear(v, 24)?;
+    s.clear(v, variant_size(s))?;
     Ok(0)
 }
 fn copy_of<S: Sys>(s: &S, from: u64, size: u64) -> Result<u64, Fault> {
@@ -319,8 +326,8 @@ fn copy_of<S: Sys>(s: &S, from: u64, size: u64) -> Result<u64, Fault> {
 }
 /// Makes a value that was copied bit by bit the copy's own. False without memory, and then nothing is owned.
 fn own_value<S: Sys>(s: &S, kind: u64, at: u64, alone: bool) -> Result<bool, Fault> {
-    let place = if kind == 65 || kind == 70 { at + 8 } else { at };
-    let p = if element(kind) >= 8 { s.r64(place)? } else { 0 };
+    let place = if kind == 65 || kind == 70 { at + word_size(s, at) } else { at };
+    let p = if element(kind) >= 8 { word(s, place)? } else { 0 };
     if p == 0 { return Ok(true); }
     let new = match kind {
         8 => crate::ole::SysAllocStringByteLen(s, p, crate::ole::SysStringByteLen(s, p)?)?,
@@ -330,52 +337,52 @@ fn own_value<S: Sys>(s: &S, kind: u64, at: u64, alone: bool) -> Result<bool, Fau
         65 | 70 => copy_of(s, p, s.r32(at)?)?,
         9 | 13 | 66 | 67 | 68 | 69 => { add_ref(s, p)?; p }
         71 => {
-            let c = copy_of(s, p, 16)?;
-            if c != 0 { let size = s.r32(p)?; let d = copy_of(s, s.r64(p + 8)?, if size > 4 { size - 4 } else { 0 })?; s.w64(c + 8, d)?; }
+            let c = copy_of(s, p, 8 + word_size(s, p))?;
+            if c != 0 { let size = s.r32(p)?; let d = copy_of(s, word(s, p + 8)?, if size > 4 { size - 4 } else { 0 })?; put_word(s, c + 8, d)?; }
             c
         }
-        73 => { let c = copy_of(s, p, 24)?; if c != 0 { let o = s.r64(p + 16)?; if o != 0 { add_ref(s, o)?; } } c }
+        73 => { let c = copy_of(s, p, 16 + word_size(s, p))?; if c != 0 { let o = word(s, p + 16)?; if o != 0 { add_ref(s, o)?; } } c }
         12 => {
-            let from = room(s, 24);
-            if from == 0 { s.clear(at, 24)?; return Ok(false); }
-            s.give(from, s.span(at, 24, READ)?, 24)?;
-            s.clear(at, 24)?;
+            let from = room(s, variant_size(s));
+            if from == 0 { s.clear(at, variant_size(s))?; return Ok(false); }
+            s.give(from, s.span(at, variant_size(s), READ)?, variant_size(s))?;
+            s.clear(at, variant_size(s))?;
             let r = PropVariantCopy(s, at, from)?;
             give_room(s, from);
             return Ok(!failed(r));
         }
         _ => return Ok(true),
     };
-    s.w64(place, new)?;
+    put_word(s, place, new)?;
     Ok(new != 0)
 }
 pub fn PropVariantCopy<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
     if to == 0 || from == 0 { return Ok(STG_E_INVALIDPARAMETER); }
-    s.span(to, 24, WRITE)?;
+    s.span(to, variant_size(s), WRITE)?;
     let kind = s.r16(from)?;
     let of = kind & 0xFFF;
     if kind & VT_BYREF == 0 && kind & VT_ARRAY == 0 && (if kind & VT_VECTOR != 0 { element(of) == 0 } else { !known(kind) }) { return Ok(STG_E_INVALIDPARAMETER); }
-    s.give(to, s.span(from, 24, READ)?, 24)?;
+    s.give(to, s.span(from, variant_size(s), READ)?, variant_size(s))?;
     if kind & VT_BYREF != 0 { return Ok(0); }
     if kind & VT_ARRAY != 0 {
-        s.w64(to + 8, 0)?;
-        let r = crate::safearray::SafeArrayCopy(s, s.r64(from + 8)?, to + 8)?;
-        if failed(r) { s.clear(to, 24)?; }
+        put_word(s, to + 8, 0)?;
+        let r = crate::safearray::SafeArrayCopy(s, word(s, from + 8)?, to + 8)?;
+        if failed(r) { s.clear(to, variant_size(s))?; }
         return Ok(r);
     }
     let mut whole = true;
     if kind & VT_VECTOR != 0 {
-        let (count, list, each) = (s.r32(from + 8)?, s.r64(from + 16)?, element(of));
+        let (count, list, each) = (s.r32(from + 8)?, word(s, second(s, from))?, element_in(s, of));
         let new = copy_of(s, list, each * count)?;
-        s.w64(to + 16, new)?;
+        put_word(s, second(s, to), new)?;
         whole = new != 0 || list == 0;
         if new != 0 { for i in 0..count { if !own_value(s, of, new + each * i, false)? { whole = false; } } }
     } else { whole = own_value(s, kind, to + 8, true)?; }
-    if !whole { s.clear(to, 24)?; return Ok(E_OUTOFMEMORY); }
+    if !whole { s.clear(to, variant_size(s))?; return Ok(E_OUTOFMEMORY); }
     Ok(0)
 }
 pub fn FreePropVariantArray<S: Sys>(s: &S, count: u64, list: u64) -> Answer {
     if list == 0 { return Ok(E_INVALIDARG); }
-    for i in 0..(count & 0xFFFFFFFF) { PropVariantClear(s, list + 24 * i)?; }
+    for i in 0..(count & 0xFFFFFFFF) { PropVariantClear(s, list + variant_size(s) * i)?; }
     Ok(0)
 }

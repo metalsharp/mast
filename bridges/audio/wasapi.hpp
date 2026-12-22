@@ -11,6 +11,10 @@ struct PROPVARIANT {
     WORD vt, reserved[3];
     union { uint32_t ulVal; int32_t boolVal; void *p; struct { ULONG cbSize; BYTE *pBlobData; } blob; uint64_t both[2]; };
 };
+struct BLOB { ULONG cbSize; BYTE *pBlobData; };
+MBI_STRUCTURE(BLOB, "cbSize:u32 pBlobData:ptr")
+// Of the kinds that a device's properties have.
+MBI_STRUCTURE(PROPVARIANT, "vt:u16 reserved:u16*3 value:union:ptr@vt=31|BLOB@vt=65|u64")
 static_assert(sizeof(PROPVARIANT) == 24 && sizeof(PROPERTYKEY) == 20);
 struct AUDIO_VOLUME_NOTIFICATION_DATA { GUID guidEventContext; BOOL bMuted; float fMasterVolume; UINT nChannels; float afChannelVolumes[1]; };
 struct AudioClientProperties { UINT cbSize; BOOL bIsOffload; int32_t eCategory; int32_t Options; };
@@ -27,21 +31,21 @@ MBI_FORWARD(IActivateAudioInterfaceAsyncOperation)
 struct IPropertyStore : IUnknown {
     virtual HRESULT GetCount(DWORD *count) = 0;
     virtual HRESULT GetAt(DWORD index, PROPERTYKEY *key) = 0;
-    virtual HRESULT GetValue(const PROPERTYKEY *key, PROPVARIANT *value) = 0;
+    virtual HRESULT GetValue(const PROPERTYKEY *key, mbi::out<PROPVARIANT> value) = 0;
     virtual HRESULT SetValue(const PROPERTYKEY *key, const PROPVARIANT *value) = 0;
     virtual HRESULT Commit() = 0;
 };
 struct IMMNotificationClient : IUnknown {
-    virtual HRESULT OnDeviceStateChanged(const WCHAR *id, DWORD state) = 0;
-    virtual HRESULT OnDeviceAdded(const WCHAR *id) = 0;
-    virtual HRESULT OnDeviceRemoved(const WCHAR *id) = 0;
-    virtual HRESULT OnDefaultDeviceChanged(int32_t flow, int32_t role, const WCHAR *id) = 0;
-    virtual HRESULT OnPropertyValueChanged(const WCHAR *id, PROPERTYKEY key) = 0;
+    virtual HRESULT OnDeviceStateChanged(mbi::wide id, DWORD state) = 0;
+    virtual HRESULT OnDeviceAdded(mbi::wide id) = 0;
+    virtual HRESULT OnDeviceRemoved(mbi::wide id) = 0;
+    virtual HRESULT OnDefaultDeviceChanged(int32_t flow, int32_t role, mbi::wide id) = 0;
+    virtual HRESULT OnPropertyValueChanged(mbi::wide id, PROPERTYKEY key) = 0;
 };
 struct IMMDevice : IUnknown {
-    virtual HRESULT Activate(const GUID &iid, DWORD context, PROPVARIANT *parameters, mbi::any out) = 0;
+    virtual HRESULT Activate(const GUID &iid, DWORD context, mbi::in<PROPVARIANT> parameters, mbi::any out) = 0;
     virtual HRESULT OpenPropertyStore(DWORD access, IPropertyStore **out) = 0;
-    virtual HRESULT GetId(WCHAR **id) = 0;
+    virtual HRESULT GetId(mbi::out<WCHAR *> id) = 0;
     virtual HRESULT GetState(DWORD *state) = 0;
 };
 struct IMMEndpoint : IUnknown { virtual HRESULT GetDataFlow(int32_t *flow) = 0; };
@@ -61,8 +65,8 @@ struct IAudioClient : IUnknown {
     virtual HRESULT GetBufferSize(UINT *frames) = 0;
     virtual HRESULT GetStreamLatency(REFERENCE_TIME *latency) = 0;
     virtual HRESULT GetCurrentPadding(UINT *frames) = 0;
-    virtual HRESULT IsFormatSupported(int32_t mode, const WAVEFORMATEX *format, WAVEFORMATEX **closest) = 0;
-    virtual HRESULT GetMixFormat(WAVEFORMATEX **format) = 0;
+    virtual HRESULT IsFormatSupported(int32_t mode, const WAVEFORMATEX *format, mbi::out<WAVEFORMATEX *> closest) = 0;
+    virtual HRESULT GetMixFormat(mbi::out<WAVEFORMATEX *> format) = 0;
     virtual HRESULT GetDevicePeriod(REFERENCE_TIME *usual, REFERENCE_TIME *least) = 0;
     virtual HRESULT Start() = 0;
     virtual HRESULT Stop() = 0;
@@ -77,15 +81,15 @@ struct IAudioClient2 : IAudioClient {
 };
 struct IAudioClient3 : IAudioClient2 {
     virtual HRESULT GetSharedModeEnginePeriod(const WAVEFORMATEX *format, UINT *usual, UINT *fundamental, UINT *least, UINT *most) = 0;
-    virtual HRESULT GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **format, UINT *period) = 0;
+    virtual HRESULT GetCurrentSharedModeEnginePeriod(mbi::out<WAVEFORMATEX *> format, UINT *period) = 0;
     virtual HRESULT InitializeSharedAudioStream(DWORD flags, UINT period, const WAVEFORMATEX *format, const GUID *session) = 0;
 };
 struct IAudioRenderClient : IUnknown {
-    virtual HRESULT GetBuffer(UINT frames, BYTE **data) = 0;
+    virtual HRESULT GetBuffer(UINT frames, mbi::out<BYTE *> data) = 0;
     virtual HRESULT ReleaseBuffer(UINT frames, DWORD flags) = 0;
 };
 struct IAudioCaptureClient : IUnknown {
-    virtual HRESULT GetBuffer(BYTE **data, UINT *frames, DWORD *flags, uint64_t *position, uint64_t *time) = 0;
+    virtual HRESULT GetBuffer(mbi::out<BYTE *> data, UINT *frames, DWORD *flags, uint64_t *position, uint64_t *time) = 0;
     virtual HRESULT ReleaseBuffer(UINT frames) = 0;
     virtual HRESULT GetNextPacketSize(UINT *frames) = 0;
 };
@@ -120,16 +124,16 @@ struct IAudioSessionEvents : IUnknown {
     virtual HRESULT OnDisplayNameChanged(const WCHAR *name, const GUID *context) = 0;
     virtual HRESULT OnIconPathChanged(const WCHAR *path, const GUID *context) = 0;
     virtual HRESULT OnSimpleVolumeChanged(float level, BOOL mute, const GUID *context) = 0;
-    virtual HRESULT OnChannelVolumeChanged(DWORD count, const float *levels, DWORD changed, const GUID *context) = 0;
+    virtual HRESULT OnChannelVolumeChanged(DWORD count, mbi::in<float, mbi::times(1)> levels, DWORD changed, const GUID *context) = 0;
     virtual HRESULT OnGroupingParamChanged(const GUID *grouping, const GUID *context) = 0;
     virtual HRESULT OnStateChanged(int32_t state) = 0;
     virtual HRESULT OnSessionDisconnected(int32_t reason) = 0;
 };
 struct IAudioSessionControl : IUnknown {
     virtual HRESULT GetState(int32_t *state) = 0;
-    virtual HRESULT GetDisplayName(WCHAR **name) = 0;
+    virtual HRESULT GetDisplayName(mbi::out<WCHAR *> name) = 0;
     virtual HRESULT SetDisplayName(const WCHAR *name, const GUID *context) = 0;
-    virtual HRESULT GetIconPath(WCHAR **path) = 0;
+    virtual HRESULT GetIconPath(mbi::out<WCHAR *> path) = 0;
     virtual HRESULT SetIconPath(const WCHAR *path, const GUID *context) = 0;
     virtual HRESULT GetGroupingParam(GUID *grouping) = 0;
     virtual HRESULT SetGroupingParam(const GUID *grouping, const GUID *context) = 0;
@@ -137,8 +141,8 @@ struct IAudioSessionControl : IUnknown {
     virtual HRESULT UnregisterAudioSessionNotification(IAudioSessionEvents *events) = 0;
 };
 struct IAudioSessionControl2 : IAudioSessionControl {
-    virtual HRESULT GetSessionIdentifier(WCHAR **id) = 0;
-    virtual HRESULT GetSessionInstanceIdentifier(WCHAR **id) = 0;
+    virtual HRESULT GetSessionIdentifier(mbi::out<WCHAR *> id) = 0;
+    virtual HRESULT GetSessionInstanceIdentifier(mbi::out<WCHAR *> id) = 0;
     virtual HRESULT GetProcessId(DWORD *id) = 0;
     virtual HRESULT IsSystemSoundsSession() = 0;
     virtual HRESULT SetDuckingPreference(BOOL out) = 0;

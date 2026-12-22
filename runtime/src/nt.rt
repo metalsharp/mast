@@ -3,6 +3,7 @@
 
 //! The services of NT that ntdll exports, which raw system calls reach too. Each gives an NTSTATUS.
 
+use crate::door;
 use crate::effects::*;
 use crate::exception;
 use crate::file;
@@ -50,8 +51,7 @@ fn file_spot<S: Sys>(s: &S, at: u64) -> Result<Result<path::Spot, u64>, Fault> {
 }
 
 fn io_status<S: Sys>(s: &S, at: u64, status: u64, information: u64) -> Answer {
-    s.w64(at, status)?;
-    s.w64(at + 8, information)?;
+    crate::layout::set_result(s, at, status, information)?;
     Ok(status)
 }
 
@@ -88,7 +88,7 @@ pub fn NtReadFile<S: Sys>(s: &S, handle: u64, event: u64, routine: u64, context:
     let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
     let place = s.span(to, size, WRITE)?;
     let at = offset_of(s, offset)?;
-    s.span(io, 16, WRITE)?;
+    s.span(io, 2 * s.word(io), WRITE)?;
     // A message longer than the buffer gives what fits, and says there is more.
     let r = if peek(o + file::DEVICE) == crate::path::PIPE_DEVICE { crate::named_pipe::receive(s, o, place, size) } else {
         match file::read(s, o, place, size, at) { Ok(n) => Ok((n, false)), Err(e) => Err(e) }
@@ -102,7 +102,7 @@ pub fn NtWriteFile<S: Sys>(s: &S, handle: u64, event: u64, routine: u64, context
     let o = match object::get(s, handle, FILE) { Ok(o) => o, Err(e) => return Ok(e) };
     let place = s.span(from, size, READ)?;
     let at = offset_of(s, offset)?;
-    s.span(io, 16, WRITE)?;
+    s.span(io, 2 * s.word(io), WRITE)?;
     match file::write(s, o, place, size, at) {
         Ok(n) => io_done(s, o, event, routine, context, io, SUCCESS, n),
         Err(e) => io_done(s, o, event, routine, context, io, e, 0),
@@ -188,11 +188,13 @@ pub fn set_file_information<S: Sys>(s: &S, o: u64, class: u64, at: u64, size: u6
             Ok(())
         }
         10 | 65 => {
-            needs(20)?;
-            let root = peek(at + 8);
-            let count = peek32(at + 16) / 2;
-            if size < 20 + 2 * count { return Err(INVALID_PARAMETER); }
-            let name = Wide { at: at + 20, count };
+            // The folder's handle, the name's length and the name: at 8, 16 and 20, or at 4, 8 and 12 in the 32-bit layout.
+            let start = if s.small(at) { 12 } else { 20 };
+            needs(start)?;
+            let root = if s.small(at) { crate::narrow::handle_in(s, peek32(at + 4)) } else { peek(at + 8) };
+            let count = peek32(at + start - 4) / 2;
+            if size < start + 2 * count { return Err(INVALID_PARAMETER); }
+            let name = Wide { at: at + start, count };
             let flags = if class == 10 { peek8(at) } else { peek32(at) };
             let spot = if name.starts(b"\\??\\") { path::locate(s, name)? } else {
                 let mut b = Buffer::new(s);
@@ -211,7 +213,7 @@ pub fn set_file_information<S: Sys>(s: &S, o: u64, class: u64, at: u64, size: u6
             let wanted = peek8(at) & 1 != 0;
             if wanted {
                 let found = file::find(s, peek(o + file::DRIVE), peek(o + file::PATH))?;
-                if !found.stat.writable && found.root != s.p(ROOT_SYSTEM) && !(class == 64 && peek32(at) & 0x10 != 0) { return Err(CANNOT_DELETE); }
+                if !found.stat.writable && !crate::file::lower_layer(s, found.root) && !(class == 64 && peek32(at) & 0x10 != 0) { return Err(CANNOT_DELETE); }
                 if peek(o + file::STATE) & file::IS_FOLDER != 0 && file::names(s, peek(o + file::DRIVE), peek(o + file::PATH))?.1 != 0 { return Err(DIRECTORY_NOT_EMPTY); }
             }
             poke(o + file::STATE, (peek(o + file::STATE) & !file::DELETE_LATER) | if wanted { file::DELETE_LATER } else { 0 });
@@ -321,40 +323,69 @@ pub fn NtQueryAttributesFile<S: Sys>(s: &S, attributes: u64, to: u64) -> Answer 
     }
 }
 
-/// Other processes need mast-session. Until then a handle can only be the process's own.
-fn own_process<S: Sys>(s: &S, handle: u64) -> Result<(), u64> { object::get(s, handle, object::PROCESS_OBJECT).map(|_| ()) }
+/// NtQueryFullAttributesFile: FILE_NETWORK_OPEN_INFORMATION, which has the sizes, too.
+pub fn NtQueryFullAttributesFile<S: Sys>(s: &S, attributes: u64, to: u64) -> Answer {
+    let spot = match file_spot(s, attributes)? { Ok(spot) => spot, Err(e) => return Ok(e) };
+    if spot.drive <= path::CONSOLE { return Ok(INVALID_DEVICE_REQUEST); }
+    let f = match file::find(s, spot.drive, spot.path) { Ok(f) => f, Err(e) => return Ok(e) };
+    let p = s.span(to, 56, WRITE)?;
+    let folder = f.stat.kind == FOLDER;
+    let all = [f.stat.created, f.stat.accessed, f.stat.written, f.stat.changed, if folder { 0 } else { f.stat.allocated }, if folder { 0 } else { f.stat.size },
+        file::attributes(s, f.root, &f.stat)];
+    for i in 0..7usize { poke(p + 8 * i as u64, all[i]); }
+    Ok(SUCCESS)
+}
+
+// Another process's memory and handles are its own to change: `door` asks it.
 
 pub fn NtAllocateVirtualMemory<S: Sys>(s: &S, handle: u64, base: u64, zero_bits: u64, size: u64, kind: u64, protect: u64) -> Answer {
-    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let p = match door::process(s, handle) { Ok(p) => p, Err(e) => return Ok(e) };
     let (at, length) = (s.r64(base)?, s.r64(size)?);
     if zero_bits > 21 && zero_bits < 32 { return Ok(INVALID_PARAMETER_3); }
     // Either the number of high bits that have to be zero, or a mask for the address.
     let below = if zero_bits == 0 { 0 } else if zero_bits < 32 { 0x100000000u64 >> (zero_bits as u32) } else { zero_bits + 1 };
-    match vm::allocate(s, at, length, kind, protect, below) {
+    match if p == 0 { vm::allocate(s, at, length, kind, protect, below) } else { door::allocate(s, p, at, length, kind, protect, below) } {
         Ok((at, length)) => { s.w64(base, at)?; s.w64(size, length)?; Ok(SUCCESS) }
         Err(e) => Ok(e),
     }
 }
 pub fn NtFreeVirtualMemory<S: Sys>(s: &S, handle: u64, base: u64, size: u64, kind: u64) -> Answer {
-    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
-    match vm::release(s, s.r64(base)?, s.r64(size)?, kind) {
+    let p = match door::process(s, handle) { Ok(p) => p, Err(e) => return Ok(e) };
+    let (at, length) = (s.r64(base)?, s.r64(size)?);
+    match if p == 0 { vm::release(s, at, length, kind) } else { door::release(s, p, at, length, kind) } {
         Ok((at, length)) => { s.w64(base, at)?; s.w64(size, length)?; Ok(SUCCESS) }
         Err(e) => Ok(e),
     }
 }
 pub fn NtProtectVirtualMemory<S: Sys>(s: &S, handle: u64, base: u64, size: u64, protect: u64, old: u64) -> Answer {
-    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let p = match door::process(s, handle) { Ok(p) => p, Err(e) => return Ok(e) };
     s.span(old, 4, WRITE)?;
-    match vm::protect(s, s.r64(base)?, s.r64(size)?, protect) {
+    let (at, length) = (s.r64(base)?, s.r64(size)?);
+    match if p == 0 { vm::protect(s, at, length, protect) } else { door::protect(s, p, at, length, protect) } {
         Ok((at, length, was)) => { s.w64(base, at)?; s.w64(size, length)?; s.w32(old, was)?; Ok(SUCCESS) }
         Err(e) => Ok(e),
     }
 }
 pub fn NtQueryVirtualMemory<S: Sys>(s: &S, handle: u64, at: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
-    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let p = match door::process(s, handle) { Ok(p) => p, Err(e) => return Ok(e) };
     if class != 0 { return Ok(INVALID_INFO_CLASS); }
-    if size < 48 { return Ok(INFO_LENGTH_MISMATCH); }
-    let Some((base, region, first, length, state, protect, kind)) = vm::query(s, at) else { return Ok(INVALID_PARAMETER); };
+    if size < if s.small(to) { 28 } else { 48 } { return Ok(INFO_LENGTH_MISMATCH); }
+    // A 32-bit program's memory ends where its addresses do.
+    if s.narrow() && at >= s.p(NARROW) { return Ok(INVALID_PARAMETER); }
+    let Some((base, region, first, length, state, protect, kind)) = (if p == 0 { vm::query(s, at) } else { door::query(s, p, at) }) else { return Ok(INVALID_PARAMETER); };
+    let length = if s.narrow() { least(length, s.p(NARROW) - base) } else { length };
+    if s.small(to) {
+        let p = s.span(to, 28, WRITE)?;
+        poke32(p, base);
+        poke32(p + 4, region);
+        poke32(p + 8, first);
+        poke32(p + 12, length);
+        poke32(p + 16, state);
+        poke32(p + 20, protect);
+        poke32(p + 24, kind);
+        s.wantp(got, 28)?;
+        return Ok(SUCCESS);
+    }
     let p = s.span(to, 48, WRITE)?;
     poke(p, base);
     poke(p + 8, region);
@@ -363,20 +394,22 @@ pub fn NtQueryVirtualMemory<S: Sys>(s: &S, handle: u64, at: u64, class: u64, to:
     poke32(p + 32, state);
     poke32(p + 36, protect);
     poke(p + 40, kind);
-    s.want64(got, 48)?;
+    s.wantp(got, 48)?;
     Ok(SUCCESS)
 }
 pub fn NtReadVirtualMemory<S: Sys>(s: &S, handle: u64, from: u64, to: u64, size: u64, got: u64) -> Answer {
-    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let p = match door::process(s, handle) { Ok(p) => p, Err(e) => return Ok(e) };
     let place = s.span(to, size, WRITE)?;
+    if p != 0 { let (n, status) = door::read(s, p, from, place, size); s.wantp(got, n)?; return Ok(status); }
     let Ok(source) = s.span(from, size, READ) else { s.want64(got, 0)?; return Ok(0x8000000D); };
     copy(place, source, size);
     s.want64(got, size)?;
     Ok(SUCCESS)
 }
 pub fn NtWriteVirtualMemory<S: Sys>(s: &S, handle: u64, to: u64, from: u64, size: u64, got: u64) -> Answer {
-    match own_process(s, handle) { Ok(()) => {}, Err(e) => return Ok(e) }
+    let p = match door::process(s, handle) { Ok(p) => p, Err(e) => return Ok(e) };
     let source = s.span(from, size, READ)?;
+    if p != 0 { let (n, status) = door::write(s, p, to, source, size); s.wantp(got, n)?; return Ok(status); }
     let Ok(place) = s.span(to, size, WRITE) else { s.want64(got, 0)?; return Ok(ACCESS_VIOLATION); };
     copy(place, source, size);
     s.want64(got, size)?;
@@ -519,7 +552,10 @@ fn key_place<S: Sys>(s: &S, attributes: u64) -> Result<Result<(u64, Wide), u64>,
 pub fn NtCreateKey<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, _title: u64, _class: u64, options: u64, did: u64) -> Answer {
     s.span(out, 8, WRITE)?;
     let (base, name) = match key_place(s, attributes)? { Ok(x) => x, Err(e) => return Ok(e) };
-    match registry::create(s, base, name, options & 1 != 0) {
+    s.set_t(KEY_VIEW, access & 0x300);
+    let made = registry::create(s, base, name, options & 1 != 0);
+    s.set_t(KEY_VIEW, 0);
+    match made {
         Ok((k, made)) => { s.w64(out, registry::handle(s, k, access)?)?; s.want32(did, if made { 1 } else { 2 })?; Ok(SUCCESS) }
         Err(e) => Ok(e),
     }
@@ -527,7 +563,10 @@ pub fn NtCreateKey<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, _title
 pub fn NtOpenKey<S: Sys>(s: &S, out: u64, access: u64, attributes: u64) -> Answer {
     s.span(out, 8, WRITE)?;
     let (base, name) = match key_place(s, attributes)? { Ok(x) => x, Err(e) => return Ok(e) };
-    match registry::open(s, base, name) { Ok(k) => { s.w64(out, registry::handle(s, k, access)?)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+    s.set_t(KEY_VIEW, access & 0x300);
+    let found = registry::open(s, base, name);
+    s.set_t(KEY_VIEW, 0);
+    match found { Ok(k) => { s.w64(out, registry::handle(s, k, access)?)?; Ok(SUCCESS) } Err(e) => Ok(e) }
 }
 
 pub fn NtSetValueKey<S: Sys>(s: &S, handle: u64, name: u64, _title: u64, kind: u64, data: u64, size: u64) -> Answer {
@@ -628,26 +667,46 @@ fn whole<S: Sys>(s: &S, b: &Buffer<S>, to: u64, size: u64, got: u64) -> Answer {
 pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
     let o = match object::get(s, handle, object::PROCESS_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let mut b = Buffer::new(s);
+    let small = s.small(to);
+    let word = |b: &mut Buffer<S>, v: u64| { if small { b.u32(v); } else { b.u64(v); } };
     crate::peers::refresh(s, o);
     if crate::child::other(o) {
         // Of another process only what its object knows.
         if class != 0 { return Ok(ACCESS_DENIED); }
-        b.u64(peek(o + object::CODE)); b.u64(0); b.u64((1 << s.processors()) - 1); b.u64(8); b.u64(peek(o + object::NUMBER)); b.u64(s.id() & !3);
+        let (peb, peb32) = door::peb(s, o);
+        for v in [peek(o + object::CODE), if small { peb32 } else { peb }, (1 << s.processors()) - 1, 8, peek(o + object::NUMBER), s.id() & !3].iter() { word(&mut b, *v); }
         return whole(s, &b, to, size, got);
     }
     match class {
-        0 => { b.u64(STILL_ACTIVE); b.u64(s.p(PEB)); b.u64((1 << s.processors()) - 1); b.u64(8); b.u64(s.id() & !3); b.u64(crate::child::parent(s)); }
-        7 | 26 | 30 => { if class == 30 { s.want32(got, 8)?; return Ok(0xC0000353); } b.u64(0); }
+        0 => {
+            let peb = if small { crate::narrow_process::peb(s) } else { s.p(PEB) };
+            for v in [STILL_ACTIVE, peb, (1 << s.processors()) - 1, 8, s.id() & !3, crate::child::parent(s)].iter() { word(&mut b, *v); }
+        }
+        7 => word(&mut b, 0),
+        // The PEB of a 32-bit program under 64-bit Windows, or 0.
+        26 => word(&mut b, if s.narrow() { crate::narrow_process::peb(s) } else { 0 }),
+        30 => { s.want32(got, s.word(to))?; return Ok(0xC0000353); }
         31 => b.u32(1),
         27 | 43 => {
             let path = module::full_path(module::nth(s, 0));
             b.u32(2 * path.count | ((2 * path.count + 2) << 16));
-            b.u32(0);
-            b.u64(to + 16);
+            if !small { b.u32(0); }
+            word(&mut b, to + if small { 8 } else { 16 });
             b.wide(path);
             b.unit(0);
         }
         36 => b.u32(crate::rtl::cookie(s)),
+        // ProcessHandleTable: the value of each handle, for a sandbox that closes those it doesn't want. The first two are the
+        // process and the thread themselves, which no program was given.
+        58 => {
+            let mut i = 2u64;
+            loop {
+                let (h, o) = object::nth_handle(s, i);
+                if h == 0 { break; }
+                if o != 0 { b.u32(h); }
+                i += 1;
+            }
+        }
         _ => return Ok(INVALID_INFO_CLASS),
     }
     whole(s, &b, to, size, got)
@@ -657,10 +716,17 @@ pub fn NtQueryInformationThread<S: Sys>(s: &S, handle: u64, class: u64, to: u64,
     let o = match object::get(s, handle, object::THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let t = crate::threads::records_of(o);
     let mut b = Buffer::new(s);
+    let small = s.small(to);
+    let word = |b: &mut Buffer<S>, v: u64| { if small { b.u32(v); } else { b.u64(v); } };
     match class {
         // THREAD_BASIC_INFORMATION: the exit status, the TEB, the client id, the affinity and the priorities.
-        0 => { b.u64(peek(o + object::CODE)); b.u64(if t == 0 { 0 } else { peek(t + TEB) }); b.u64(s.id() & !3); b.u64(peek(o + object::NUMBER)); b.u64((1 << s.processors()) - 1); b.u32(8); b.u32(8); }
-        9 => b.u64(peek(module::nth(s, 0) + module::ENTRY)),
+        0 => {
+            let teb = if t == 0 { 0 } else { peek(t + if small { TEB32 } else { TEB }) };
+            for v in [peek(o + object::CODE), teb, s.id() & !3, peek(o + object::NUMBER), (1 << s.processors()) - 1].iter() { word(&mut b, *v); }
+            b.u32(8);
+            b.u32(8);
+        }
+        9 => word(&mut b, peek(module::nth(s, 0) + module::ENTRY)),
         12 => b.u32(1),
         _ => return Ok(INVALID_INFO_CLASS),
     }
@@ -673,11 +739,16 @@ pub fn NtSetInformationThread<S: Sys>(s: &S, handle: u64, class: u64, _from: u64
 }
 pub fn NtQuerySystemInformation<S: Sys>(s: &S, class: u64, to: u64, size: u64, got: u64) -> Answer {
     let mut b = Buffer::new(s);
+    let small = s.small(to);
+    let word = |b: &mut Buffer<S>, v: u64| { if small { b.u32(v); } else { b.u64(v); } };
     match class {
         0 | 62 => {
             let pages = s.memory() / 4096;
-            b.u32(0); b.u32(156250); b.u32(4096); b.u32(least(pages, 0xFFFFFFFF)); b.u32(1); b.u32(least(pages, 0xFFFFFFFF)); b.u32(0x10000); b.u32(0);
-            b.u64(0x10000); b.u64(vm::HIGHEST); b.u64((1 << s.processors()) - 1); b.byte(s.processors()); b.byte(0); b.unit(0); b.u32(0);
+            b.u32(0); b.u32(156250); b.u32(4096); b.u32(least(pages, 0xFFFFFFFF)); b.u32(1); b.u32(least(pages, 0xFFFFFFFF)); b.u32(0x10000);
+            if !small { b.u32(0); }
+            for v in [0x10000, if s.narrow() { s.p(NARROW) - 1 } else { vm::HIGHEST }, (1 << s.processors()) - 1].iter() { word(&mut b, *v); }
+            b.byte(s.processors()); b.byte(0); b.unit(0);
+            if !small { b.u32(0); }
         }
         1 => { b.unit(9); b.unit(6); b.unit(0x1A05); b.unit(s.processors()); b.u32(0); }
         3 => { b.u64(s.now() - s.ticks()); b.u64(s.now()); let (ahead, _) = s.ahead(unix(s.now())); b.u64(minus(ahead).wrapping_mul(10000000)); b.u32(0); b.u32(0); b.u64(0); b.u64(0); }
@@ -716,15 +787,22 @@ pub fn NtTerminateThread<S: Sys>(s: &S, handle: u64, code: u64) -> Answer {
     crate::threads::terminate(s, o, code);
     Ok(SUCCESS)
 }
-pub fn NtDuplicateObject<S: Sys>(s: &S, from: u64, handle: u64, to: u64, out: u64, _access: u64, attributes: u64, options: u64) -> Answer {
-    match own_process(s, from) { Ok(()) => {}, Err(e) => return Ok(e) }
+pub fn NtDuplicateObject<S: Sys>(s: &S, from: u64, handle: u64, to: u64, out: u64, access: u64, attributes: u64, options: u64) -> Answer {
+    let source = match door::process(s, from) { Ok(p) => p, Err(e) => return Ok(e) };
+    let target = if to == 0 { 0 } else { match door::process(s, to) { Ok(p) => p, Err(e) => return Ok(e) } };
+    if source != 0 || target != 0 {
+        if to == 0 && options & 1 == 0 { return Ok(INVALID_HANDLE); }
+        if to != 0 { s.clear(out, s.word(out))?; }
+        return match door::duplicate(s, source, handle, target, to == 0, attributes & 2 != 0, access, options) { Ok(h) => { if to != 0 { s.wp(out, h)?; } Ok(SUCCESS) } Err(e) => Ok(e) };
+    }
     let r = object::any(s, handle);
     if options & 1 != 0 && r.is_ok() && to == 0 { return Ok(object::close(s, handle)); }
-    match own_process(s, to) { Ok(()) => {}, Err(e) => return Ok(e) }
+    if to == 0 { return Ok(INVALID_HANDLE); }
     let o = match r { Ok(o) => o, Err(e) => return Ok(e) };
+    let grant = match crate::k_base::second_grant(s, handle, o, access, options) { Ok(g) => g, Err(e) => { if options & 1 != 0 { object::close(s, handle); } return Ok(e); } };
     match open_handle(s, o) {
         // OBJ_INHERIT.
-        Ok(h) => { if attributes & 2 != 0 { let _ = object::set_flags(s, h, 1, 1); } s.want64(out, h)? }
+        Ok(h) => { object::set_grant(s, h, grant); if attributes & 2 != 0 { let _ = object::set_flags(s, h, 1, 1); } s.want64(out, h)? }
         Err(e) => return Ok(e),
     }
     if options & 1 != 0 { object::close(s, handle); }

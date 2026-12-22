@@ -1,0 +1,395 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the C and C++ runtimes of 32-bit programs do about exceptions: the handlers that Microsoft's compiler names for
+//! functions with `__try`, with `try` or with objects to destroy, setjmp and longjmp. Each gets the address of its arguments
+//! on the guest's stack, as those of `narrow_own`.
+//!
+//! Such a function links a record into the list at FS:0 with one of these handlers. It has the function's state behind it and
+//! the function's EBP a fixed way above it, so that filters, catch blocks and cleanups, which are parts of the function, can
+//! run from here on with that EBP. The layouts are those that the compiler's code shows, as Matt Pietrek's article on
+//! structured exceptions (Microsoft Systems Journal, January 1997) and Igor Skochinsky's on Visual C++ describe them.
+
+use crate::crt;
+use crate::cxx;
+use crate::effects::*;
+use crate::exception;
+use crate::narrow_exception as x86;
+use crate::state::*;
+
+const CPP: u64 = 0xE06D7363;
+const UNWINDING: u64 = 6;
+/// In the thread's block of the C runtime: the exception of the catch block that runs, and its context.
+const CURRENT: u64 = 0x1A0;
+
+fn slot<S: Sys>(s: &S, at: u64, i: u64) -> Answer { s.r32(at + 4 * i) }
+fn signed(v: u64) -> i64 { signed32(v) as i64 }
+
+/// Calls a part of a function, which finds the function's variables by EBP and keeps no register.
+fn part<S: Sys>(s: &S, f: u64, ebp: u64, arguments: &[u64]) -> Answer {
+    let (bx, bp, si, di) = (s.t(RBX), s.t(RBP), s.t(RSI), s.t(RDI));
+    s.set_t(RBP, ebp);
+    let r = s.call(f, arguments);
+    s.set_t(RBX, bx);
+    s.set_t(RBP, bp);
+    s.set_t(RSI, si);
+    s.set_t(RDI, di);
+    r
+}
+/// Goes on in a function's own code.
+fn enter<S: Sys>(s: &S, rip: u64, ebp: u64, esp: u64) -> ! {
+    s.set_t(RIP, rip);
+    s.set_t(RBP, ebp);
+    s.set_t(RSP, esp);
+    s.resume()
+}
+
+// __try, __except and __finally. The record is followed by the scope table and the level that the function is in, and
+// before it are the exception for its filters and the stack pointer of its body.
+
+/// A function's scope table: where its first entry is, and the level of the function outside every __try.
+struct Scopes { first: u64, top: u64 }
+fn scopes<S: Sys>(s: &S, frame: u64, cookie: Option<u64>) -> Result<Scopes, Fault> {
+    let table = s.r32(frame + 8)?;
+    Ok(match cookie {
+        None => Scopes { first: table, top: 0xFFFFFFFF },
+        // The table's address is mixed with the image's cookie, and four words about cookies come before the entries.
+        Some(c) => Scopes { first: (table ^ s.r32(c)?) + 16, top: 0xFFFFFFFE },
+    })
+}
+/// Runs the __finally blocks from the level that the function is in down to one of those around it.
+fn leave_scopes<S: Sys>(s: &S, frame: u64, t: &Scopes, to: u64) -> Result<(), Fault> {
+    let mut steps = 0u64;
+    loop {
+        let level = s.r32(frame + 12)?;
+        if level == t.top || level == to || steps > 100000 { return Ok(()); }
+        if to != t.top && level < to { return Ok(()); }
+        let e = t.first + 12 * level;
+        s.w32(frame + 12, s.r32(e)?)?;
+        if s.r32(e + 4)? == 0 { part(s, s.r32(e + 8)?, frame + 16, &[])?; }
+        steps += 1;
+    }
+}
+fn except<S: Sys>(s: &S, record: u64, frame: u64, context: u64, cookie: Option<u64>) -> Answer {
+    let t = scopes(s, frame, cookie)?;
+    if s.r32(record + 4)? & UNWINDING != 0 {
+        leave_scopes(s, frame, &t, t.top)?;
+        return Ok(1);
+    }
+    let sp = s.t(RSP);
+    let pointers = sp - 16;
+    s.w32(pointers, record)?;
+    s.w32(pointers + 4, context)?;
+    s.w32(frame - 4, pointers)?;
+    s.set_t(RSP, pointers);
+    let mut level = s.r32(frame + 12)?;
+    let mut steps = 0u64;
+    while level != t.top && steps < 100000 {
+        let e = t.first + 12 * level;
+        let (outer, filter, block) = (s.r32(e)?, s.r32(e + 4)?, s.r32(e + 8)?);
+        if filter != 0 {
+            let answer = signed(part(s, filter, frame + 16, &[])?);
+            if answer < 0 { s.set_t(RSP, sp); return Ok(0); }
+            if answer > 0 {
+                x86::unwind(s, frame, record)?;
+                leave_scopes(s, frame, &t, level)?;
+                s.w32(frame + 12, outer)?;
+                enter(s, block, frame + 16, s.r32(frame - 8)?);
+            }
+        }
+        level = outer;
+        steps += 1;
+    }
+    s.set_t(RSP, sp);
+    Ok(1)
+}
+pub fn _except_handler3<S: Sys>(s: &S, at: u64) -> Answer { except(s, slot(s, at, 0)?, slot(s, at, 1)?, slot(s, at, 2)?, None) }
+/// The program's own `_except_handler4` passes its image's cookie, and a function that checks it, before the rest.
+pub fn _except_handler4_common<S: Sys>(s: &S, at: u64) -> Answer {
+    let cookie = slot(s, at, 0)?;
+    except(s, slot(s, at, 2)?, slot(s, at, 3)?, slot(s, at, 4)?, Some(cookie))
+}
+pub fn _local_unwind2<S: Sys>(s: &S, at: u64) -> Answer {
+    let frame = slot(s, at, 0)?;
+    let t = scopes(s, frame, None)?;
+    leave_scopes(s, frame, &t, slot(s, at, 1)?)?;
+    Ok(0)
+}
+pub fn _local_unwind4<S: Sys>(s: &S, at: u64) -> Answer {
+    let frame = slot(s, at, 1)?;
+    let t = scopes(s, frame, Some(slot(s, at, 0)?))?;
+    leave_scopes(s, frame, &t, slot(s, at, 2)?)?;
+    Ok(0)
+}
+pub fn _global_unwind2<S: Sys>(s: &S, at: u64) -> Answer { x86::unwind(s, slot(s, at, 0)?, 0)?; Ok(0) }
+
+/// __control87_2: _controlfp for each of the two units, whose states go to the last two arguments where they aren't null.
+/// Partial: both units have one state, so a change of either is one of both.
+pub fn __control87_2<S: Sys>(s: &S, at: u64) -> Answer {
+    let (new, mask, old_unit, new_unit) = (slot(s, at, 0)?, slot(s, at, 1)?, slot(s, at, 2)?, slot(s, at, 3)?);
+    let v = crt::_control87(s, new, mask)?;
+    s.want32(old_unit, v)?;
+    s.want32(new_unit, v)?;
+    Ok(1)
+}
+
+// setjmp and longjmp. The buffer: EBP, EBX, EDI, ESI, ESP, EIP, the head of the list at FS:0, the level of its function,
+// "VC20", the function that unwinds that frame, and six words for it.
+
+fn set_jump<S: Sys>(s: &S, buffer: u64, count: u64, more: u64) -> Answer {
+    s.span(buffer, 64, WRITE)?;
+    let sp = s.t(RSP);
+    let head = s.r32(s.t(TEB32))?;
+    for (i, v) in [s.t(RBP), s.t(RBX), s.t(RDI), s.t(RSI), sp, s.r32(sp)?, head].iter().enumerate() { s.w32(buffer + 4 * i as u64, *v)?; }
+    s.w32(buffer + 32, 0x56433230)?;
+    s.w32(buffer + 36, 0)?;
+    let mut level = 0xFFFFFFFF;
+    if head != 0xFFFFFFFF {
+        if count > 0 { s.w32(buffer + 36, s.r32(more)?)?; }
+        level = if count > 1 { s.r32(more + 4)? } else { s.r32(head + 12)? };
+        let mut i = 2u64;
+        while i < count && i < 8 { s.w32(buffer + 32 + 4 * i, s.r32(more + 4 * i)?)?; i += 1; }
+    }
+    s.w32(buffer + 28, level)?;
+    Ok(0)
+}
+pub fn _setjmp3<S: Sys>(s: &S, at: u64) -> Answer { set_jump(s, slot(s, at, 0)?, slot(s, at, 1)?, at + 8) }
+pub fn _setjmp<S: Sys>(s: &S, at: u64) -> Answer { set_jump(s, slot(s, at, 0)?, 0, 0) }
+pub fn longjmp<S: Sys>(s: &S, at: u64) -> Answer {
+    let (buffer, value) = (slot(s, at, 0)?, slot(s, at, 1)?);
+    let frame = s.r32(buffer + 24)?;
+    if frame != s.r32(s.t(TEB32))? { x86::unwind(s, if frame == 0xFFFFFFFF { 0 } else { frame }, 0)?; s.w32(s.t(TEB32), frame)?; }
+    if frame != 0xFFFFFFFF {
+        let (new, f) = (s.r32(buffer + 32)? == 0x56433230, s.r32(buffer + 36)?);
+        if new && f != 0 { s.call(f, &[buffer])?; }
+        else { let t = scopes(s, frame, None)?; leave_scopes(s, frame, &t, s.r32(buffer + 28)?)?; }
+    }
+    s.set_t(RBX, s.r32(buffer + 4)?);
+    s.set_t(RDI, s.r32(buffer + 8)?);
+    s.set_t(RSI, s.r32(buffer + 12)?);
+    s.set_t(RAX, if value == 0 { 1 } else { value });
+    enter(s, s.r32(buffer + 20)?, s.r32(buffer)?, s.r32(buffer + 16)? + 4)
+}
+/// What setjmp's buffer names for a function with __try, and for one of C++.
+pub fn _seh_longjmp_unwind<S: Sys>(s: &S, at: u64) -> Answer {
+    let buffer = slot(s, at, 0)?;
+    let frame = s.r32(buffer + 24)?;
+    let t = scopes(s, frame, None)?;
+    leave_scopes(s, frame, &t, s.r32(buffer + 28)?)?;
+    Ok(0)
+}
+pub fn _seh_longjmp_unwind4<S: Sys>(s: &S, at: u64) -> Answer {
+    let buffer = slot(s, at, 0)?;
+    let frame = s.r32(buffer + 24)?;
+    let t = scopes(s, frame, Some(s.r32(buffer + 40)?))?;
+    leave_scopes(s, frame, &t, s.r32(buffer + 28)?)?;
+    Ok(0)
+}
+pub fn __CxxLongjmpUnwind<S: Sys>(s: &S, at: u64) -> Answer {
+    let buffer = slot(s, at, 0)?;
+    if let Some(f) = info(s, s.r32(buffer + 40)?)? { unwind_frame(s, &f, s.r32(buffer + 24)?, signed(s.r32(buffer + 28)?))?; }
+    Ok(0)
+}
+
+// C++. The record is followed by the function's state, and its EBP is 12 bytes above the record. The stack pointer of its
+// body is before it. The tables are those of x64, see `cxx`, with addresses where that has offsets, and no map of code
+// addresses: the function itself keeps its state.
+
+struct Info { states: u64, unwind_map: u64, tries: u64, try_map: u64, flags: u64 }
+fn info<S: Sys>(s: &S, at: u64) -> Result<Option<Info>, Fault> {
+    let magic = s.r32(at)? & 0x1FFFFFFF;
+    if magic < 0x19930520 || magic > 0x19930522 { return Ok(None); }
+    Ok(Some(Info {
+        states: s.r32(at + 4)?, unwind_map: s.r32(at + 8)?, tries: s.r32(at + 12)?, try_map: s.r32(at + 16)?,
+        flags: if magic == 0x19930522 { s.r32(at + 32)? } else { 0 },
+    }))
+}
+/// Destroys the function's objects from the state that it is in down to another.
+fn unwind_frame<S: Sys>(s: &S, f: &Info, frame: u64, to: i64) -> Result<(), Fault> {
+    let mut steps = 0u64;
+    loop {
+        let state = signed(s.r32(frame + 8)?);
+        if state <= to || state as u64 >= f.states || steps > 0x100000 { return Ok(()); }
+        let e = f.unwind_map + 8 * state as u64;
+        // An exception from a destructor finds the function past it.
+        s.w32(frame + 8, s.r32(e)?)?;
+        let action = s.r32(e + 4)?;
+        if action != 0 { part(s, action, frame + 12, &[])?; }
+        steps += 1;
+    }
+}
+/// The CatchableType of the thrown type that a handler takes, or 0.
+fn catchable<S: Sys>(s: &S, h: u64, thrown: u64) -> Result<u64, Fault> {
+    let (adjectives, want, attributes) = (s.r32(h)?, s.r32(h + 4)?, s.r32(thrown)?);
+    if attributes & 1 != 0 && adjectives & 1 == 0 { return Ok(0); }
+    if attributes & 2 != 0 && adjectives & 2 == 0 { return Ok(0); }
+    let array = s.r32(thrown + 12)?;
+    if array == 0 { return Ok(0); }
+    let n = s.r32(array)?;
+    let mut k = 0u64;
+    while k < n && k < 4096 {
+        let c = s.r32(array + 4 + 4 * k)?;
+        let is = s.r32(c + 4)?;
+        let same = is == want || crate::crt_text::strcmp(s, is + 8, want + 8)? == 0;
+        if same && !(s.r32(c)? & 2 != 0 && adjectives & 8 == 0) { return Ok(c); }
+        k += 1;
+    }
+    Ok(0)
+}
+/// The base class's part of an object, by the displacements that its CatchableType has.
+fn adjust<S: Sys>(s: &S, p: u64, c: u64) -> Result<u64, Fault> {
+    let (member, table, entry) = (signed(s.r32(c + 8)?), signed(s.r32(c + 12)?), signed(s.r32(c + 16)?));
+    let mut r = (p as i64).wrapping_add(member);
+    if table >= 0 {
+        let shifts = s.r32((p as i64 + table) as u64 & 0xFFFFFFFF)?;
+        r = r.wrapping_add(signed(s.r32((shifts as i64 + entry) as u64 & 0xFFFFFFFF)?)).wrapping_add(table);
+    }
+    Ok(r as u64 & 0xFFFFFFFF)
+}
+/// Makes the variable of a catch block.
+fn build<S: Sys>(s: &S, h: u64, c: u64, object: u64, ebp: u64) -> Result<(), Fault> {
+    let at = signed(s.r32(h + 8)?);
+    if at == 0 || c == 0 || object == 0 { return Ok(()); }
+    let to = (ebp as i64 + at) as u64 & 0xFFFFFFFF;
+    let (adjectives, properties, size, copy) = (s.r32(h)?, s.r32(c)?, s.r32(c + 20)?, s.r32(c + 24)?);
+    if adjectives & 8 != 0 {
+        s.w32(to, adjust(s, object, c)?)?;
+    } else if properties & 1 != 0 {
+        crate::crt_text::memmove(s, to, object, size)?;
+        if size == 4 { let p = s.r32(to)?; if p != 0 { s.w32(to, adjust(s, p, c)?)?; } }
+    } else {
+        let from = adjust(s, object, c)?;
+        if copy == 0 { crate::crt_text::memmove(s, to, from, size)?; }
+        else { s.set_t(RCX, to); if properties & 4 != 0 { s.call(copy, &[from, 1])?; } else { s.call(copy, &[from])?; } }
+    }
+    Ok(())
+}
+/// The thrown object of a C++ exception's record, and what describes it.
+fn thrown<S: Sys>(s: &S, record: u64) -> Result<Option<(u64, u64)>, Fault> {
+    if record == 0 || s.r32(record)? != CPP || s.r32(record + 16)? < 3 { return Ok(None); }
+    let magic = s.r32(record + 20)?;
+    if magic < 0x19930520 || magic > 0x19930522 { return Ok(None); }
+    Ok(Some((s.r32(record + 24)?, s.r32(record + 28)?)))
+}
+/// Destroys the object of an exception whose last catch block is over.
+pub fn destruct<S: Sys>(s: &S, record: u64) -> Result<(), Fault> {
+    let Some((object, what)) = thrown(s, record)? else { return Ok(()); };
+    if object == 0 || what == 0 { return Ok(()); }
+    let f = s.r32(what + 4)?;
+    if f != 0 { s.set_t(RCX, object); s.call(f, &[])?; }
+    Ok(())
+}
+pub fn __DestructExceptionObject<S: Sys>(s: &S, at: u64) -> Answer { destruct(s, slot(s, at, 0)?)?; Ok(0) }
+
+/// What a throw of Mast's own ends with, as a destructor gets its object.
+pub fn MastCxxDropThrown<S: Sys>(s: &S, _at: u64) -> Answer { crate::cxxlib::MastCxxDropThrown(s, s.t(RCX) & 0xFFFFFFFF) }
+
+pub fn _CxxThrowException<S: Sys>(s: &S, at: u64) -> Answer { throw(s, slot(s, at, 0)?, slot(s, at, 1)?) }
+/// Throws. `throw;` passes nothing: the exception of the catch block that runs is thrown again.
+pub fn throw<S: Sys>(s: &S, object: u64, what: u64) -> Answer {
+    let mine = crt::mine(s);
+    if object == 0 && what == 0 {
+        let current = peek(mine + CURRENT);
+        return match thrown(s, current)? {
+            Some((object, what)) => exception::raise(s, CPP, 1, &[0x19930520, object, what]),
+            None => crt::terminate(s),
+        };
+    }
+    poke32(mine + crt::UNCAUGHT, peek32(mine + crt::UNCAUGHT) + 1);
+    exception::raise(s, CPP, 1, &[0x19930520, object, what])
+}
+
+/// The function's FuncInfo is in EAX, which its stub kept in ECX.
+fn frame_handler<S: Sys>(s: &S, at: u64) -> Answer {
+    let (record, frame, context) = (slot(s, at, 0)?, slot(s, at, 1)?, slot(s, at, 2)?);
+    let Some(f) = info(s, s.t(RCX) & 0xFFFFFFFF)? else { return Ok(1); };
+    if s.r32(record + 4)? & UNWINDING != 0 { unwind_frame(s, &f, frame, -1)?; return Ok(1); }
+    let what = thrown(s, record)?;
+    let code = s.r32(record)?;
+    // With /EHs nothing but C++ exceptions is caught.
+    if what == None && f.flags & 1 != 0 { return Ok(1); }
+    let (object, ti) = what.unwrap_or((0, 0));
+    if what != None && ti == 0 { return crt::terminate(s); }
+    let state = signed(s.r32(frame + 8)?);
+    let mut translated = what != None;
+    let mut t = 0u64;
+    while t < f.tries {
+        let e = f.try_map + 20 * t;
+        t += 1;
+        let (low, high, count, handlers) = (signed(s.r32(e)?), signed(s.r32(e + 4)?), s.r32(e + 12)?, s.r32(e + 16)?);
+        if state < low || state > high { continue; }
+        if !translated {
+            translated = true;
+            let translator = peek(crt::mine(s) + crt::TRANSLATOR);
+            if translator != 0 {
+                let sp = s.t(RSP);
+                let pointers = sp - 16;
+                s.w32(pointers, record)?;
+                s.w32(pointers + 4, context)?;
+                s.set_t(RSP, pointers);
+                s.call(translator, &[code, pointers])?;
+                s.set_t(RSP, sp);
+            }
+        }
+        let mut k = 0u64;
+        while k < count {
+            let h = handlers + 16 * k;
+            k += 1;
+            let kind = s.r32(h + 4)?;
+            let everything = kind == 0 || s.r8(kind + 8)? == 0;
+            let c = if what == None || everything { 0 } else { catchable(s, h, ti)? };
+            if !everything && c == 0 { continue; }
+            if what != None { build(s, h, c, object, frame + 12)?; }
+            x86::unwind(s, frame, record)?;
+            unwind_frame(s, &f, frame, low)?;
+            s.w32(frame + 8, (high + 1) as u64 & 0xFFFFFFFF)?;
+            return catch(s, record, object, frame, s.r32(h + 12)?);
+        }
+    }
+    if what != None && f.flags & 4 != 0 { return crt::terminate(s); }
+    Ok(1)
+}
+pub fn __CxxFrameHandler3<S: Sys>(s: &S, at: u64) -> Answer { frame_handler(s, at) }
+pub fn __CxxFrameHandler2<S: Sys>(s: &S, at: u64) -> Answer { frame_handler(s, at) }
+pub fn __CxxFrameHandler<S: Sys>(s: &S, at: u64) -> Answer { frame_handler(s, at) }
+
+/// Runs a catch block and goes on where it says, in the function's frame. A record at the head of the list says that it runs,
+/// so that an exception out of it ends it: the next, `MastCatchGuard`, the exception's record, and the two that were current.
+fn catch<S: Sys>(s: &S, record: u64, object: u64, frame: u64, block: u64) -> Answer {
+    let head = s.t(TEB32);
+    let mine = crt::mine(s);
+    let guard = (s.t(RSP) - 32) & !15;
+    s.span(guard, 20, WRITE)?;
+    poke32(guard, peek32(head));
+    poke32(guard + 4, match crate::module::loaded(s, crate::own::ascii(s, b"ntdll.dll")) { Some(m) => crate::module::own(s, m, b"MastCatchGuard"), None => 0 });
+    poke32(guard + 8, record);
+    poke32(guard + 12, peek(mine + CURRENT));
+    poke32(guard + 16, peek(mine + CURRENT + 8));
+    s.set_t(RSP, guard);
+    poke32(head, guard);
+    cxx::begin_catch(s, guard, object, record);
+    poke(mine + CURRENT, record);
+    poke(mine + CURRENT + 8, 0);
+    let uncaught = peek32(mine + crt::UNCAUGHT);
+    if uncaught > 0 && object != 0 { poke32(mine + crt::UNCAUGHT, uncaught - 1); }
+    let next = part(s, block, frame + 12, &[])? & 0xFFFFFFFF;
+    poke32(head, frame);
+    end_catch(s, guard, 0)?;
+    enter(s, next, frame + 12, s.r32(frame - 4)?)
+}
+/// A catch block is over: its exception's object goes, unless another still has it or it is what goes on.
+fn end_catch<S: Sys>(s: &S, guard: u64, going: u64) -> Result<(), Fault> {
+    let mine = crt::mine(s);
+    let record = s.r32(guard + 8)?;
+    poke(mine + CURRENT, s.r32(guard + 12)?);
+    poke(mine + CURRENT + 8, s.r32(guard + 16)?);
+    let object = match thrown(s, record)? { Some((o, _)) => o, None => 0 };
+    let goes_on = match thrown(s, going)? { Some((o, _)) => o == object, None => false };
+    if cxx::end_catch(s, guard, object) && object != 0 && !goes_on { destruct(s, record)?; }
+    Ok(())
+}
+pub fn MastCatchGuard<S: Sys>(s: &S, at: u64) -> Answer {
+    let record = slot(s, at, 0)?;
+    if s.r32(record + 4)? & UNWINDING != 0 { end_catch(s, slot(s, at, 1)?, record)?; }
+    Ok(1)
+}

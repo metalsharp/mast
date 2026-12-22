@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! advapi32's trustees, tokens made from others, impersonation and software restriction levels. A container has one
-//! user, so every token is that user's: what a program takes away from a token isn't kept, and a thread that
-//! impersonates acts as the user it already is.
+//! user, so every token is that user's, see `token`, and a thread that impersonates acts as the user it already is.
 
 use crate::effects::*;
 use crate::k_base::fail;
@@ -29,10 +28,9 @@ pub fn AllocateLocallyUniqueId<S: Sys>(s: &S, to: u64) -> Answer {
     s.w64(to, peek(r) >> 2 | 0x10000)?;
     Ok(1)
 }
-/// PrivilegeCheck: PRIVILEGE_SET is its count, its control, whose bit 0 asks for all of them, and 12 bytes for each. The
-/// one that the user's token has enabled is SeChangeNotifyPrivilege, 23.
+/// PrivilegeCheck: PRIVILEGE_SET is its count, its control, whose bit 0 asks for all of them, and 12 bytes for each.
 pub fn PrivilegeCheck<S: Sys>(s: &S, token: u64, set: u64, result: u64) -> Answer {
-    if !security::is_token(s, token) { return fail(s, ERROR_BAD_HANDLE); }
+    let Some(o) = crate::token::of(s, token) else { return fail(s, ERROR_BAD_HANDLE); };
     let (count, all) = (s.r32(set)?, s.r32(set + 4)? & 1 != 0);
     if count > 1024 { return fail(s, ERROR_BAD_PARAMETER); }
     let p = s.span(set + 8, 12 * count, WRITE)?;
@@ -40,7 +38,7 @@ pub fn PrivilegeCheck<S: Sys>(s: &S, token: u64, set: u64, result: u64) -> Answe
     while i < count {
         let e = p + 12 * i;
         // SE_PRIVILEGE_USED_FOR_ACCESS
-        if peek(e) == 23 { poke32(e + 8, peek32(e + 8) | 0x80000000); had += 1; }
+        if crate::token::enabled(o, peek(e)) { poke32(e + 8, peek32(e + 8) | 0x80000000); had += 1; }
         i += 1;
     }
     s.w32(result, if (all && had == count) || (!all && had != 0) { 1 } else { 0 })?;
@@ -122,7 +120,7 @@ pub fn BuildSecurityDescriptorW<S: Sys>(s: &S, owner: u64, group: u64, count: u6
     let d = guest_keep(s, 256);
     if d == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
     let r = built(s, d, owner, group, count & 0xFFFFFFFF, entries, old, size, out);
-    free_guest(s, s.r64(d + 56).unwrap_or(0));
+    free_guest(s, s.rp(d + 56).unwrap_or(0));
     free_guest(s, d);
     r
 }
@@ -133,11 +131,11 @@ fn built<S: Sys>(s: &S, d: u64, owner: u64, group: u64, count: u64, entries: u64
     if old != 0 {
         if security::IsValidSecurityDescriptor(s, old)? == 0 { return Ok(1338); }
         security::GetSecurityDescriptorOwner(s, old, answer, answer + 16)?;
-        security::SetSecurityDescriptorOwner(s, d, s.r64(answer)?, 0)?;
+        security::SetSecurityDescriptorOwner(s, d, s.rp(answer)?, 0)?;
         security::GetSecurityDescriptorGroup(s, old, answer, answer + 16)?;
-        security::SetSecurityDescriptorGroup(s, d, s.r64(answer)?, 0)?;
+        security::SetSecurityDescriptorGroup(s, d, s.rp(answer)?, 0)?;
         security::GetSecurityDescriptorDacl(s, old, answer + 16, answer, answer + 20)?;
-        if s.r32(answer + 16)? != 0 { list = s.r64(answer)?; security::SetSecurityDescriptorDacl(s, d, 1, list, 0)?; }
+        if s.r32(answer + 16)? != 0 { list = s.rp(answer)?; security::SetSecurityDescriptorDacl(s, d, 1, list, 0)?; }
     }
     if owner != 0 {
         let Some(sid) = sid_of(s, owner)? else { return Ok(ERROR_NONE_MAPPED); };
@@ -152,7 +150,7 @@ fn built<S: Sys>(s: &S, d: u64, owner: u64, group: u64, count: u64, entries: u64
     if count != 0 {
         let e = security::SetEntriesInAclW(s, count, entries, list, d + 56)?;
         if e != 0 { return Ok(e); }
-        security::SetSecurityDescriptorDacl(s, d, 1, s.r64(d + 56)?, 0)?;
+        security::SetSecurityDescriptorDacl(s, d, 1, s.rp(d + 56)?, 0)?;
     }
     s.w32(answer, 0)?;
     security::MakeSelfRelativeSD(s, d, 0, answer)?;
@@ -161,33 +159,12 @@ fn built<S: Sys>(s: &S, d: u64, owner: u64, group: u64, count: u64, entries: u64
     if made == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
     if security::MakeSelfRelativeSD(s, d, made, answer)? == 0 { free_guest(s, made); return Ok(1338); }
     s.w32(size, n)?;
-    s.w64(out, made)?;
+    s.wp(out, made)?;
     Ok(0)
 }
 
 // Tokens.
 
-/// Another token of the user's.
-fn another<S: Sys>(s: &S, out: u64) -> Answer {
-    s.span(out, 8, WRITE)?;
-    match object::open(s, object::new(object::TOKEN)) { Ok(h) => { s.w64(out, h)?; Ok(1) } Err(_) => fail(s, ERROR_NOT_ENOUGH_MEMORY) }
-}
-/// CreateRestrictedToken: partial, a token like the one given: the SIDs and privileges to take away aren't.
-pub fn CreateRestrictedToken<S: Sys>(s: &S, token: u64, _flags: u64, _disabled: u64, _disable: u64, _privileges: u64, _privilege: u64, _restricted: u64, _restrict: u64, out: u64) -> Answer {
-    if !security::is_token(s, token) { return fail(s, ERROR_BAD_HANDLE); }
-    another(s, out)
-}
-/// SetTokenInformation: partial. The owner, the primary group, the default list, the integrity level and the policy are
-/// taken and not kept; the rest needs a privilege that the user hasn't.
-pub fn SetTokenInformation<S: Sys>(s: &S, token: u64, class: u64, from: u64, size: u64) -> Answer {
-    if !security::is_token(s, token) { return fail(s, ERROR_BAD_HANDLE); }
-    s.span(from, size & 0xFFFFFFFF, READ)?;
-    match class & 0xFFFFFFFF {
-        4 | 5 | 6 | 25 | 27 => Ok(1),
-        12 | 15 | 16 | 17 | 19 | 24 | 26 => fail(s, ERROR_NO_RIGHT),
-        _ => fail(s, ERROR_BAD_PARAMETER),
-    }
-}
 /// LogonUser: no account of a container has a password that is known, so no name and password are right.
 pub fn LogonUserW<S: Sys>(s: &S, _user: u64, _domain: u64, _password: u64, _kind: u64, _provider: u64, out: u64) -> Answer {
     s.w64(out, 0)?;
@@ -195,41 +172,17 @@ pub fn LogonUserW<S: Sys>(s: &S, _user: u64, _domain: u64, _password: u64, _kind
 }
 pub fn LogonUserA<S: Sys>(s: &S, user: u64, domain: u64, password: u64, kind: u64, provider: u64, out: u64) -> Answer { LogonUserW(s, user, domain, password, kind, provider, out) }
 pub fn CreateProcessWithLogonW<S: Sys>(s: &S, _user: u64, _domain: u64, _password: u64, _how: u64, _image: u64, _line: u64, _flags: u64, _environment: u64, _folder: u64, _startup: u64, _info: u64) -> Answer { fail(s, ERROR_LOGON_FAILURE) }
-/// CreateProcessWithTokenW: as CreateProcessW, as every token is the user's.
+/// CreateProcessWithTokenW: as CreateProcessW, with this token.
 pub fn CreateProcessWithTokenW<S: Sys>(s: &S, token: u64, _how: u64, image: u64, line: u64, flags: u64, environment: u64, folder: u64, startup: u64, info: u64) -> Answer {
-    if !security::is_token(s, token) { return fail(s, ERROR_BAD_HANDLE); }
-    crate::child::CreateProcessW(s, image, line, 0, 0, 0, flags, environment, folder, startup, info)
+    crate::child::CreateProcessAsUserW(s, token, image, line, 0, 0, 0, flags, environment, folder, startup, info)
 }
 
-// Impersonation: whether a thread does is all there is to know.
+// Impersonation.
 
-pub fn impersonate<S: Sys>(s: &S) -> Answer { s.set_t(IMPERSONATED, 1); Ok(1) }
-pub fn revert<S: Sys>(s: &S) -> Answer { s.set_t(IMPERSONATED, 0); Ok(1) }
-/// The token of a thread that impersonates; none is ERROR_NO_TOKEN.
-pub fn of_thread<S: Sys>(s: &S, thread: u64, out: u64) -> Answer {
-    let r = crate::threads::records_of(thread);
-    if r == 0 || peek(r + IMPERSONATED) == 0 { s.w64(out, 0)?; return fail(s, 1008); }
-    another(s, out)
-}
-pub fn ImpersonateLoggedOnUser<S: Sys>(s: &S, token: u64) -> Answer {
-    if !security::is_token(s, token) { return fail(s, ERROR_BAD_HANDLE); }
-    impersonate(s)
-}
-/// SetThreadToken: of the thread whose handle is at `thread`, or this one; a token of 0 ends it.
-pub fn SetThreadToken<S: Sys>(s: &S, thread: u64, token: u64) -> Answer {
-    if token != 0 && !security::is_token(s, token) { return fail(s, ERROR_BAD_HANDLE); }
-    let mut r = s.thread();
-    if thread != 0 {
-        r = match object::get(s, s.r64(thread)?, object::THREAD_OBJECT) { Ok(o) => crate::threads::records_of(o), Err(_) => return fail(s, ERROR_BAD_HANDLE) };
-        if r == 0 { return fail(s, ERROR_BAD_HANDLE); }
-    }
-    poke(r + IMPERSONATED, if token != 0 { 1 } else { 0 });
-    Ok(1)
-}
 /// ImpersonateAnonymousToken: partial, the thread keeps the user's rights.
 pub fn ImpersonateAnonymousToken<S: Sys>(s: &S, thread: u64) -> Answer {
     match object::get(s, thread, object::THREAD_OBJECT) {
-        Ok(o) => { let r = crate::threads::records_of(o); if r != 0 { poke(r + IMPERSONATED, 1); } Ok(1) }
+        Ok(o) => { let r = crate::threads::records_of(o); if r != 0 { crate::token::impersonate(s, r, object::new(object::TOKEN)); } Ok(1) }
         Err(_) => fail(s, ERROR_BAD_HANDLE),
     }
 }
@@ -237,7 +190,7 @@ pub fn ImpersonateAnonymousToken<S: Sys>(s: &S, thread: u64) -> Answer {
 pub fn ImpersonateNamedPipeClient<S: Sys>(s: &S, pipe: u64) -> Answer {
     let o = match object::get(s, pipe, object::FILE) { Ok(o) => o, Err(_) => return fail(s, ERROR_BAD_HANDLE) };
     if peek(o + crate::file::DEVICE) != crate::path::PIPE_DEVICE { return fail(s, ERROR_BAD_HANDLE); }
-    impersonate(s)
+    crate::token::as_user(s, 0)
 }
 
 // Software restriction levels.
@@ -263,14 +216,14 @@ pub fn SaferCloseLevel<S: Sys>(s: &S, level: u64) -> Answer {
 pub fn SaferComputeTokenFromLevel<S: Sys>(s: &S, level: u64, token: u64, out: u64, flags: u64, _reserved: u64) -> Answer {
     if object::get(s, level, object::TOKEN).is_err() || (token != 0 && !security::is_token(s, token)) { return fail(s, ERROR_BAD_HANDLE); }
     if flags & 1 != 0 { s.w64(out, 0)?; return Ok(1); }
-    another(s, out)
+    crate::token::DuplicateTokenEx(s, if token == 0 { 0xFFFFFFFFFFFFFFFC } else { token }, 0, 0, 0, 1, out)
 }
 
 /// GetExplicitEntriesFromAcl: an EXPLICIT_ACCESS for each entry of a list, with SIDs for trustees, which are in the same
 /// block after them, so that one LocalFree frees all. Partial: entries for objects are left out.
 pub fn GetExplicitEntriesFromAclW<S: Sys>(s: &S, acl: u64, count_at: u64, out: u64) -> Answer {
     s.span(count_at, 4, WRITE)?;
-    s.span(out, 8, WRITE)?;
+    s.span(out, s.word(out), WRITE)?;
     let size = if acl == 0 { 8 } else { peek16(s.span(acl, 8, READ)? + 2) };
     if size < 8 { return Ok(ERROR_INVALID_ACL); }
     let a = scratch(s, size);
@@ -289,25 +242,28 @@ pub fn GetExplicitEntriesFromAclW<S: Sys>(s: &S, acl: u64, count_at: u64, out: u
         at += long;
         i += 1;
     }
-    if n == 0 { s.w32(count_at, 0)?; s.w64(out, 0)?; return Ok(0); }
-    let made = guest_keep(s, 48 * n + sids);
+    if n == 0 { s.w32(count_at, 0)?; s.wp(out, 0)?; return Ok(0); }
+    // Three numbers, then the TRUSTEE at 16, or at 12 in 32-bit memory: its form is behind a pointer and a number, and its
+    // name the last.
+    let (one, form, name) = if s.narrow() { (32u64, 20u64, 28u64) } else { (48, 28, 40) };
+    let made = guest_keep(s, one * n + sids);
     if made == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
-    let p = s.span(made, 48 * n + sids, WRITE)?;
-    fill(p, 0, 48 * n);
-    let (mut k, mut free) = (0u64, 48 * n);
+    let p = s.span(made, one * n + sids, WRITE)?;
+    fill(p, 0, one * n);
+    let (mut k, mut free) = (0u64, one * n);
     at = 8;
     i = 0;
     while i < total {
         let (e, long) = (a + at, peek16(a + at + 2));
         let kind = peek8(e);
         if kind <= 2 {
-            let (to, length) = (p + 48 * k, security::sid_length(e + 8));
+            let (to, length) = (p + one * k, security::sid_length(e + 8));
             poke32(to, peek32(e + 4));
             // GRANT_ACCESS 1, DENY_ACCESS 3, SET_AUDIT_SUCCESS 5 and SET_AUDIT_FAILURE 6; SUCCESSFUL_ACCESS_ACE_FLAG is 0x40.
             poke32(to + 4, match kind { 0 => 1, 1 => 3, _ => if peek8(e + 1) & 0x40 != 0 { 5 } else { 6 } });
             poke32(to + 8, peek8(e + 1) & 0x1F);
-            poke32(to + 28, IS_SID);
-            poke(to + 40, made + free);
+            poke32(to + form, IS_SID);
+            s.wp(to + name, made + free)?;
             copy(p + free, e + 8, length);
             free += length;
             k += 1;
@@ -316,7 +272,7 @@ pub fn GetExplicitEntriesFromAclW<S: Sys>(s: &S, acl: u64, count_at: u64, out: u
         i += 1;
     }
     s.w32(count_at, n)?;
-    s.w64(out, made)?;
+    s.wp(out, made)?;
     Ok(0)
 }
 pub fn GetExplicitEntriesFromAclA<S: Sys>(s: &S, acl: u64, count_at: u64, out: u64) -> Answer { GetExplicitEntriesFromAclW(s, acl, count_at, out) }

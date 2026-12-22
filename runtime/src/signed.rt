@@ -1,0 +1,665 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Signed messages and Authenticode: PKCS #7 and CMS (RFC 2315, RFC 5652), the hash of a PE file from Microsoft's "Windows
+//! Authenticode Portable Executable Signature Format", time stamps (RFC 3161 and PKCS #9), and wintrust.dll on top.
+//!
+//! WinVerifyTrust says that a file is trusted only if its signature was checked, up to a root that is trusted. The DLLs that
+//! are Mast's own have none; they are part of the system, which Windows takes for signed by a catalog, so they pass.
+
+use crate::chains;
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::layout::{put_word, set_handle};
+use crate::file;
+use crate::k_base::fail;
+use crate::k_memory::free_guest;
+use crate::k_volumes::whole_file;
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, same, scratch};
+use crate::process::guest_keep;
+use crate::secure;
+use crate::state::*;
+
+const ERROR_BAD_PARAMETER: u64 = 87;
+const TRUST_E_PROVIDER_UNKNOWN: u64 = 0x800B0001;
+const TRUST_E_SUBJECT_NOT_TRUSTED: u64 = 0x800B0004;
+const TRUST_E_NOSIGNATURE: u64 = 0x800B0100;
+const TRUST_E_BAD_DIGEST: u64 = 0x80096010;
+const TRUST_E_CERT_SIGNATURE: u64 = 0x80096004;
+const CRYPT_E_NO_MATCH: u64 = 0x80092009;
+const CRYPT_E_FILE_ERROR: u64 = 0x80092003;
+const CRYPT_E_INVALID_MSG_TYPE: u64 = 0x80091004;
+const CRYPT_E_INVALID_INDEX: u64 = 0x80091008;
+const CRYPT_E_ATTRIBUTES_MISSING: u64 = 0x8009100F;
+
+/// Whether an encoded OID is this dotted text.
+pub fn oid(at: u64, n: u64, text: &[u8]) -> bool {
+    let mut t = [0u8; 48];
+    let mut i = 0usize;
+    while i < text.len() { t[i] = text[i]; i += 1; }
+    chains::same_oid(at, n, &t as *const u8 as u64)
+}
+/// The hash's number of a DigestAlgorithmIdentifier's content, 0 if it isn't known.
+pub fn hash_kind(at: u64, end: u64) -> u64 {
+    let Some((6, o, n, _)) = tlv(at, end) else { return 0; };
+    if oid(o, n, b"2.16.840.1.101.3.4.2.1") { 3 } else if oid(o, n, b"1.3.14.3.2.26") { 2 } else if oid(o, n, b"2.16.840.1.101.3.4.2.2") { 4 }
+    else if oid(o, n, b"2.16.840.1.101.3.4.2.3") { 5 } else if oid(o, n, b"1.2.840.113549.2.5") { 1 } else { 0 }
+}
+
+/// A signed message that was read: its content's type and the content without its head, its certificates, and its signers.
+#[derive(Clone, Copy)]
+pub struct Message { pub kind: u64, pub kind_size: u64, pub content: u64, pub content_size: u64, pub certificates: u64, pub certificates_size: u64, pub signers: u64, pub signers_size: u64 }
+
+pub fn read(at: u64, n: u64) -> Option<Message> {
+    let Some((0x30, c, l, _)) = tlv(at, at + n) else { return None; };
+    let Some((6, o, ol, next)) = tlv(c, c + l) else { return None; };
+    if !oid(o, ol, b"1.2.840.113549.1.7.2") { return None; }
+    let Some((0xA0, c, l, _)) = tlv(next, c + l) else { return None; };
+    let Some((0x30, c, l, _)) = tlv(c, c + l) else { return None; };
+    let end = c + l;
+    let Some((2, _, _, next)) = tlv(c, end) else { return None; };
+    let Some((0x31, _, _, next)) = tlv(next, end) else { return None; };
+    let Some((0x30, i, il, mut next)) = tlv(next, end) else { return None; };
+    let Some((6, kind, kind_size, inner)) = tlv(i, i + il) else { return None; };
+    let mut m = Message { kind, kind_size, content: 0, content_size: 0, certificates: 0, certificates_size: 0, signers: 0, signers_size: 0 };
+    if let Some((0xA0, x, xl, _)) = tlv(inner, i + il) { if let Some((_, v, vl, _)) = tlv(x, x + xl) { m.content = v; m.content_size = vl; } }
+    while next < end {
+        let Some((tag, v, vl, after)) = tlv(next, end) else { return None; };
+        if tag == 0xA0 { m.certificates = v; m.certificates_size = vl; }
+        if tag == 0x31 { m.signers = v; m.signers_size = vl; }
+        next = after;
+    }
+    Some(m)
+}
+/// Puts a message's certificates in a store.
+pub fn add_certificates<S: Sys>(s: &S, m: &Message, store: u64) {
+    let (mut p, end) = (m.certificates, m.certificates + m.certificates_size);
+    while p < end {
+        let Some((tag, _, _, next)) = tlv(p, end) else { return; };
+        if tag == 0x30 { if let Some(b) = make_block(s, p, next - p, store) { let _ = add_to(s, store, b, 4, 0); } }
+        p = next;
+    }
+}
+
+/// A SignerInfo's parts: the issuer's name and the number, or the key's identifier, which certificate it is; the content of
+/// the hash's algorithm; the signed attributes as they stand, with their head; the signature's algorithm; the signature; and
+/// the attributes that aren't signed.
+#[derive(Clone, Copy)]
+pub struct Signer {
+    version: u64, issuer: u64, issuer_size: u64, number: u64, number_size: u64, identifier: u64, identifier_size: u64, hash: u64, hash_size: u64,
+    signed: u64, signed_size: u64, signed_inside: u64, way: u64, way_size: u64, signature: u64, signature_size: u64, more: u64, more_size: u64,
+}
+pub fn signer(at: u64, n: u64) -> Option<Signer> {
+    let end = at + n;
+    let Some((2, v, vl, next)) = tlv(at, end) else { return None; };
+    let mut r = Signer {
+        version: if vl == 0 { 0 } else { peek8(v + vl - 1) }, issuer: 0, issuer_size: 0, number: 0, number_size: 0, identifier: 0, identifier_size: 0, hash: 0, hash_size: 0,
+        signed: 0, signed_size: 0, signed_inside: 0, way: 0, way_size: 0, signature: 0, signature_size: 0, more: 0, more_size: 0,
+    };
+    let (tag, c, l, next) = tlv(next, end)?;
+    if tag == 0x30 {
+        let (_, _, _, after) = tlv(c, c + l)?;
+        r.issuer = c;
+        r.issuer_size = after - c;
+        let Some((2, m, k, _)) = tlv(after, c + l) else { return None; };
+        r.number = m;
+        r.number_size = k;
+    } else if tag == 0x80 { r.identifier = c; r.identifier_size = l; } else { return None; }
+    let Some((0x30, h, hl, mut next)) = tlv(next, end) else { return None; };
+    r.hash = h;
+    r.hash_size = hl;
+    if let Some((0xA0, a, al, after)) = tlv(next, end) { r.signed = next; r.signed_size = after - next; r.signed_inside = a; next = after; let _ = al; }
+    let Some((0x30, w, wl, next)) = tlv(next, end) else { return None; };
+    r.way = w;
+    r.way_size = wl;
+    let Some((4, g, gl, next)) = tlv(next, end) else { return None; };
+    r.signature = g;
+    r.signature_size = gl;
+    if let Some((0xA1, u, ul, _)) = tlv(next, end) { r.more = u; r.more_size = ul; }
+    Some(r)
+}
+/// The first value of an attribute among those between two places, with its head, and how long it is.
+fn attribute_of(at: u64, end: u64, name: &[u8]) -> Option<(u64, u64)> {
+    let mut p = at;
+    while p < end {
+        let Some((0x30, c, l, next)) = tlv(p, end) else { return None; };
+        let Some((6, o, n, values)) = tlv(c, c + l) else { return None; };
+        if oid(o, n, name) {
+            let Some((0x31, v, vl, _)) = tlv(values, c + l) else { return None; };
+            let (_, _, _, after) = tlv(v, v + vl)?;
+            return Some((v, after - v));
+        }
+        p = next;
+    }
+    None
+}
+/// The certificate of a store that a signer names, or 0.
+pub fn certificate_of<S: Sys>(s: &S, store: u64, r: &Signer) -> u64 {
+    let mut b = first_of(s, store);
+    while b != 0 {
+        let info = b + INFO;
+        if r.issuer != 0 {
+            if peek32(info + 48) == r.issuer_size && same(peek(info + 56), r.issuer, r.issuer_size) && peek32(info + 8) == r.number_size {
+                // CERT_INFO's number has the lowest byte first.
+                let mut i = 0u64;
+                while i < r.number_size && peek8(peek(info + 16) + i) == peek8(r.number + r.number_size - 1 - i) { i += 1; }
+                if i == r.number_size { return b; }
+            }
+        } else { let (k, n) = key_identifier(s, b); if n == r.identifier_size && same(k, r.identifier, n) { return b; } }
+        b = peek(b + B_NEXT);
+    }
+    0
+}
+/// Whether a signer signed this content: the hash that its attributes say is the content's, and the signature is one of
+/// the certificate's key. 0, or what is wrong.
+pub fn signed_right<S: Sys>(s: &S, r: &Signer, block: u64, content: u64, size: u64) -> u64 {
+    let hash = hash_kind(r.hash, r.hash + r.hash_size);
+    if hash == 0 || block == 0 { return TRUST_E_CERT_SIGNATURE; }
+    let d = scratch(s, 64);
+    let mut n = s.digest(hash, 0, 0, content, size, d);
+    if r.signed != 0 {
+        let end = r.signed + r.signed_size;
+        let Some((v, vl)) = attribute_of(r.signed_inside, end, b"1.2.840.113549.1.9.4") else { return TRUST_E_BAD_DIGEST; };
+        let Some((4, c, l, _)) = tlv(v, v + vl) else { return TRUST_E_BAD_DIGEST; };
+        if l != n || !same(c, d, n) { return TRUST_E_BAD_DIGEST; }
+        // They are signed as a SET, not with the tag that they have in the message.
+        let a = scratch(s, r.signed_size);
+        copy(a, r.signed, r.signed_size);
+        poke8(a, 0x31);
+        n = s.digest(hash, 0, 0, a, r.signed_size, d);
+    }
+    let Some((6, o, ol, _)) = tlv(r.way, r.way + r.way_size) else { return TRUST_E_CERT_SIGNATURE; };
+    let way = if oid(o, ol, b"1.2.840.113549.1.1.1") { hash } else if oid(o, ol, b"1.2.840.10045.2.1") { secure::IN_DER }
+        else { match chains::way_of(o, ol) { Some((w, h)) => if h == hash { w } else { return TRUST_E_CERT_SIGNATURE }, None => return TRUST_E_CERT_SIGNATURE } };
+    let (der, m) = der_of(block);
+    let key = s.secure(secure::KEY_OF, der, m, 0, 0, 0, 0);
+    if key == 0 { return TRUST_E_CERT_SIGNATURE; }
+    let good = way != 1 && s.secure(secure::VERIFY, key, way, d, n, r.signature, r.signature_size) & 0xFF != 0;
+    s.secure(secure::NO_KEY, key, 0, 0, 0, 0, 0);
+    if good { 0 } else { TRUST_E_CERT_SIGNATURE }
+}
+
+/// Judges a certificate for a use at a time: what is wrong with it, and the chain, which is to be freed, or 0.
+fn judge<S: Sys>(s: &S, block: u64, store: u64, time: u64, use_: &[u8], flags: u64) -> Result<(u64, u64), Fault> {
+    let usage = chains::usage(s, use_)?;
+    if usage == 0 { return Ok((TRUST_E_SUBJECT_NOT_TRUSTED, 0)); }
+    let r = chains::build(s, 0, block, time, store, usage, flags);
+    free_guest(s, usage);
+    match r? { Some(c) => Ok((chains::server_error(s, c, Wide { at: 0, count: 0 }, 0), c)), None => Ok((TRUST_E_SUBJECT_NOT_TRUSTED, 0)) }
+}
+/// When a signature was made, by a time stamp that is right itself, or 0: a token of RFC 3161 or a countersignature of
+/// PKCS #9, both over the signature.
+fn stamped<S: Sys>(s: &S, r: &Signer, store: u64) -> Answer {
+    if r.more == 0 { return Ok(0); }
+    let end = r.more + r.more_size;
+    const STAMPING: &[u8] = b"1.3.6.1.5.5.7.3.8";
+    if let Some((v, n)) = attribute_of(r.more, end, b"1.3.6.1.4.1.311.3.3.1") {
+        let Some(m) = read(v, n) else { return Ok(0); };
+        // TSTInfo: the version, the policy, the imprint, the number, the time.
+        let Some((0x30, c, l, _)) = tlv(m.content, m.content + m.content_size) else { return Ok(0); };
+        let Some((2, _, _, next)) = tlv(c, c + l) else { return Ok(0); };
+        let Some((6, _, _, next)) = tlv(next, c + l) else { return Ok(0); };
+        let Some((0x30, i, il, next)) = tlv(next, c + l) else { return Ok(0); };
+        let Some((2, _, _, next)) = tlv(next, c + l) else { return Ok(0); };
+        let Some((0x18, t, tl, _)) = tlv(next, c + l) else { return Ok(0); };
+        let Some((0x30, h, hl, next)) = tlv(i, i + il) else { return Ok(0); };
+        let Some((4, p, pl, _)) = tlv(next, i + il) else { return Ok(0); };
+        let d = scratch(s, 64);
+        let hash = hash_kind(h, h + hl);
+        if hash == 0 || s.digest(hash, 0, 0, r.signature, r.signature_size, d) != pl || !same(d, p, pl) { return Ok(0); }
+        let Some((0x30, g, gl, _)) = tlv(m.signers, m.signers + m.signers_size) else { return Ok(0); };
+        let Some(by) = signer(g, gl) else { return Ok(0); };
+        let own = new_store(s, false);
+        add_certificates(s, &m, own);
+        let b = certificate_of(s, own, &by);
+        let time = time_of(0x18, t, tl);
+        let mut good = signed_right(s, &by, b, m.content, m.content_size) == 0;
+        if good { let (e, chain) = judge(s, b, own, time, STAMPING, 0)?; if chain != 0 { chains::CertFreeCertificateChain(s, chain)?; } good = e == 0; }
+        CertCloseStore(s, own, 0)?;
+        return Ok(if good { time } else { 0 });
+    }
+    let Some((v, n)) = attribute_of(r.more, end, b"1.2.840.113549.1.9.6") else { return Ok(0); };
+    let Some((0x30, g, gl, _)) = tlv(v, v + n) else { return Ok(0); };
+    let Some(by) = signer(g, gl) else { return Ok(0); };
+    if by.signed == 0 { return Ok(0); }
+    let Some((t, tn)) = attribute_of(by.signed_inside, by.signed + by.signed_size, b"1.2.840.113549.1.9.5") else { return Ok(0); };
+    let Some((tag, c, l, _)) = tlv(t, t + tn) else { return Ok(0); };
+    let time = time_of(tag, c, l);
+    let b = certificate_of(s, store, &by);
+    if signed_right(s, &by, b, r.signature, r.signature_size) != 0 { return Ok(0); }
+    let (e, chain) = judge(s, b, store, time, STAMPING, 0)?;
+    if chain != 0 { chains::CertFreeCertificateChain(s, chain)?; }
+    Ok(if e == 0 { time } else { 0 })
+}
+
+// PE files.
+
+/// Where the signature of a PE file is, in its place in memory, and how long; and where the checksum and the entry of the
+/// table of certificates are. None if the file has no signature.
+fn signature(b: u64, size: u64) -> Option<(u64, u64, u64, u64)> {
+    if size < 64 || peek16(b) != 0x5A4D { return None; }
+    let h = peek32(b + 60);
+    if h + 24 + 128 > size || peek32(b + h) != 0x4550 { return None; }
+    let o = h + 24;
+    let entry = o + match peek16(b + o) { 0x10B => 96, 0x20B => 112, _ => return None } + 32;
+    if entry + 8 > size || peek32(b + entry - 36) < 5 { return None; }
+    let (at, n) = (peek32(b + entry), peek32(b + entry + 4));
+    if at == 0 || n < 8 || at + n > size || at < entry + 8 { return None; }
+    // WIN_CERTIFICATE: the size, the revision, and 2 for PKCS #7.
+    let length = peek32(b + at);
+    if length < 8 || length > n || peek16(b + at + 6) != 2 { return None; }
+    Some((b + at + 8, length - 8, o + 64, entry))
+}
+/// The hash of a PE file for its signature: everything but the checksum, the entry of the table of certificates, and the
+/// table. The file in memory is changed by that, so it is the last thing to be done with it but for the table.
+fn file_hash<S: Sys>(s: &S, b: u64, table: u64, checksum: u64, entry: u64, kind: u64, to: u64) -> u64 {
+    let (end, between) = (table - 8 - b, entry - checksum - 4);
+    // The two gaps are closed from behind: what is before one moves up to what is after it.
+    copy(b + entry + 8 - between, b + checksum + 4, between);
+    let start = b + entry + 8 - between - checksum;
+    copy(start, b, checksum);
+    s.digest(kind, 0, 0, start, end - (start - b), to)
+}
+/// The hash that SpcIndirectDataContent says a file has: its kind, and where it is and how long.
+fn said(m: &Message) -> Option<(u64, u64, u64)> {
+    if !oid(m.kind, m.kind_size, b"1.3.6.1.4.1.311.2.1.4") || m.content == 0 { return None; }
+    let end = m.content + m.content_size;
+    let (_, _, _, next) = tlv(m.content, end)?;
+    let Some((0x30, c, l, _)) = tlv(next, end) else { return None; };
+    let Some((0x30, a, al, next)) = tlv(c, c + l) else { return None; };
+    let Some((4, d, n, _)) = tlv(next, c + l) else { return None; };
+    let kind = hash_kind(a, a + al);
+    if kind == 0 { None } else { Some((kind, d, n)) }
+}
+
+/// Whether a file is of the system layer, which only Mast's package has: C: shows it as nothing else is there.
+fn of_system<S: Sys>(s: &S, name: Wide) -> bool {
+    let Ok(spot) = crate::path::resolve(s, name) else { return false; };
+    if spot.drive != 67 || spot.path == 0 { return false; }
+    match file::find(s, spot.drive, spot.path) { Ok(f) => f.root == s.p(ROOT_SYSTEM) && f.root != 0, Err(_) => false }
+}
+
+/// What came of checking a file: the store of its certificates, the chain, when it was signed.
+struct Verdict { error: u64, store: u64, chain: u64, block: u64, time: u64 }
+fn check<S: Sys>(s: &S, name: Wide, flags: u64) -> Result<Verdict, Fault> {
+    let mut r = Verdict { error: TRUST_E_NOSIGNATURE, store: 0, chain: 0, block: 0, time: 0 };
+    if of_system(s, name) { r.error = 0; return Ok(r); }
+    let Ok((b, size)) = whole_file(s, name) else { r.error = CRYPT_E_FILE_ERROR; return Ok(r); };
+    let e = check_bytes(s, b, size, flags, &mut r);
+    give_back(b);
+    e?;
+    Ok(r)
+}
+fn check_bytes<S: Sys>(s: &S, b: u64, size: u64, flags: u64, r: &mut Verdict) -> Result<(), Fault> {
+    let Some((at, n, checksum, entry)) = signature(b, size) else { return Ok(()); };
+    let Some(m) = read(at, n) else { return Ok(()); };
+    let Some((kind, wanted, length)) = said(&m) else { return Ok(()); };
+    let Some((0x30, g, gl, _)) = tlv(m.signers, m.signers + m.signers_size) else { return Ok(()); };
+    let Some(by) = signer(g, gl) else { return Ok(()); };
+    r.store = new_store(s, false);
+    add_certificates(s, &m, r.store);
+    r.block = certificate_of(s, r.store, &by);
+    let d = scratch(s, 64);
+    if file_hash(s, b, at, checksum, entry, kind, d) != length || !same(d, wanted, length) { r.error = TRUST_E_BAD_DIGEST; return Ok(()); }
+    r.error = signed_right(s, &by, r.block, m.content, m.content_size);
+    if r.error != 0 { return Ok(()); }
+    // The certificate has to have been good when the file was signed, if that is known, or else now.
+    r.time = stamped(s, &by, r.store)?;
+    let (e, chain) = judge(s, r.block, r.store, r.time, b"1.3.6.1.5.5.7.3.3", flags)?;
+    r.error = e;
+    r.chain = chain;
+    Ok(())
+}
+
+// WinVerifyTrust.
+
+// Its state: a mark, the store, and CRYPT_PROVIDER_DATA of 240 bytes, CRYPT_PROVIDER_SGNR of 64 and the CRYPT_PROVIDER_CERTs
+// of 88 each, in the guest's memory. A 32-bit program gets them in 136, 44 and 60 bytes, in the same places.
+const STATE_MAGIC: u64 = 0x545255535400;
+const T_STORE: u64 = 8;
+const T_CHAIN: u64 = 16;
+const T_DATA: u64 = 32;
+const T_SIGNER: u64 = T_DATA + 240;
+const T_CERTIFICATES: u64 = T_SIGNER + 64;
+
+fn state<S: Sys>(s: &S, r: &Verdict, data: u64) -> Answer {
+    let chain = if r.chain == 0 { 0 } else { chains::chain_of(s, r.chain).unwrap_or(0) };
+    let count = if chain == 0 { if r.block == 0 { 0 } else { 1 } } else { chains::length(chain) };
+    let word = if s.narrow() { 4u64 } else { 8 };
+    let f = |wide: u64, narrow: u64| if word == 4 { narrow } else { wide };
+    let each = f(88, 60);
+    let size = T_CERTIFICATES + each * count;
+    let g = guest_keep(s, size);
+    if g == 0 { return Ok(0); }
+    let b = scratch(s, size);
+    fill(b, 0, size);
+    poke(b, STATE_MAGIC);
+    poke(b + T_STORE, r.store);
+    poke(b + T_CHAIN, r.chain);
+    let d = b + T_DATA;
+    poke32(d, f(240, 136));
+    // A 32-bit program's own WINTRUST_DATA isn't known here, as the call has a copy.
+    if word == 8 { poke(d + 8, data); }
+    poke32(d + f(48, 24), r.error);
+    poke32(d + f(104, 56), 0x10001);
+    poke32(d + f(204, 112), r.error);
+    let now = s.now();
+    poke32(d + f(180, 96), now & 0xFFFFFFFF);
+    poke32(d + f(184, 100), now >> 32);
+    if count != 0 {
+        poke32(d + f(120, 64), 1);
+        put_word(d + f(128, 68), word, g + T_SIGNER);
+        let w = b + T_SIGNER;
+        let as_of = if r.time != 0 { r.time } else { now };
+        poke32(w, f(64, 44));
+        poke32(w + 4, as_of & 0xFFFFFFFF);
+        poke32(w + 8, as_of >> 32);
+        poke32(w + 12, count);
+        put_word(w + 16, word, g + T_CERTIFICATES);
+        poke32(w + f(40, 28), r.error);
+        put_word(w + f(56, 40), word, r.chain);
+        let mut i = 0u64;
+        while i < count {
+            let c = b + T_CERTIFICATES + each * i;
+            let e = if chain == 0 { 0 } else { chains::element(chain, i) };
+            poke32(c, each);
+            put_word(c + word, word, context_of(if e == 0 { r.block } else { chains::block_at(chain, i) }));
+            // CERT_TRUST_IS_SELF_SIGNED 8; CERT_CONFIDENCE_HIGHEST is all of its parts.
+            let own = e != 0 && peek32(e + 20) & 8 != 0;
+            poke32(c + 2 * word + 4, if own && r.error == 0 { 1 } else { 0 });
+            poke32(c + 2 * word + 8, if own { 1 } else { 0 });
+            poke32(c + 2 * word + 20, if r.error == 0 { 0x11111000 } else { 0 });
+            if e != 0 { put_word(c + f(80, 56), word, chains::element_of(s, r.chain, chain, i)); }
+            i += 1;
+        }
+    }
+    s.give(g, b, size)?;
+    Ok(g)
+}
+fn free<S: Sys>(s: &S, store: u64, chain: u64) -> Result<(), Fault> {
+    if chain != 0 { chains::CertFreeCertificateChain(s, chain)?; }
+    if store != 0 { CertCloseStore(s, store, 0)?; }
+    Ok(())
+}
+/// WinVerifyTrust with WINTRUST_ACTION_GENERIC_VERIFY_V2 and DRIVER_ACTION_VERIFY for a file. Partial: catalogs, blobs and
+/// certificates aren't checked, which says that there is no signature, and nothing is shown to the user.
+pub fn WinVerifyTrust<S: Sys>(s: &S, _window: u64, action: u64, data: u64) -> Answer {
+    let first = s.r32(action)?;
+    if first != 0x00AAC56B && first != 0xF750E6C3 { return Ok(TRUST_E_PROVIDER_UNKNOWN); }
+    if data == 0 { return Ok(TRUST_E_SUBJECT_NOT_TRUSTED); }
+    let (checks, choice, what, step) = (s.r32(data + 28)?, s.r32(data + 32)?, s.r64(data + 40)?, s.r32(data + 48)?);
+    // WTD_STATEACTION_CLOSE 2
+    if step == 2 {
+        let g = s.r64(data + 56)?;
+        if g != 0 && s.r64(g)? == STATE_MAGIC {
+            free(s, s.r64(g + T_STORE)?, s.r64(g + T_CHAIN)?)?;
+            s.w64(g, 0)?;
+            free_guest(s, g);
+        }
+        s.w64(data + 56, 0)?;
+        return Ok(0);
+    }
+    // WTD_CHOICE_FILE 1
+    let name = if choice != 1 || what == 0 { 0 } else { s.rp(what + s.word(what))? };
+    if name == 0 { return Ok(TRUST_E_NOSIGNATURE); }
+    let name = s.wide(name)?;
+    let provided = s.r32(data + 72)?;
+    // WTD_REVOKE_WHOLECHAIN 1, WTD_REVOCATION_CHECK_END_CERT 0x20, _CHAIN 0x40, _CHAIN_EXCLUDE_ROOT 0x80, and
+    // WTD_CACHE_ONLY_URL_RETRIEVAL 0x1000
+    let flags = if checks == 1 || provided & 0xC0 != 0 { 0x40000000 } else if provided & 0x20 != 0 { 0x10000000 } else { 0 } | if provided & 0x1000 != 0 { 0x80000004 } else { 0 };
+    let r = check(s, name, flags)?;
+    // CERT_E_REVOCATION_FAILURE is what it is here that nobody could be asked.
+    let e = if r.error == 0x80092012 { 0x800B010E } else { r.error };
+    // WTD_STATEACTION_VERIFY 1
+    if step == 1 { let g = state(s, &r, data)?; if g != 0 { s.w64(data + 56, g)?; return Ok(e); } }
+    free(s, r.store, r.chain)?;
+    Ok(e)
+}
+pub fn WinVerifyTrustEx<S: Sys>(s: &S, window: u64, action: u64, data: u64) -> Answer { WinVerifyTrust(s, window, action, data) }
+
+pub fn WTHelperProvDataFromStateData<S: Sys>(s: &S, state: u64) -> Answer {
+    if state == 0 || s.r64(state)? != STATE_MAGIC { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(state + T_DATA)
+}
+/// WTHelperGetProvSignerFromChain. Partial: the signers of a time stamp aren't told.
+pub fn WTHelperGetProvSignerFromChain<S: Sys>(s: &S, data: u64, index: u64, counter: u64, _which: u64) -> Answer {
+    if data == 0 || counter & 0xFFFFFFFF != 0 || index & 0xFFFFFFFF >= s.r32(s.part(data, 120, 64))? { return Ok(0); }
+    s.rp(s.part(data, 128, 68))
+}
+pub fn WTHelperGetProvCertFromChain<S: Sys>(s: &S, signer: u64, index: u64) -> Answer {
+    let i = index & 0xFFFFFFFF;
+    if signer == 0 || i >= s.r32(signer + 12)? { return Ok(0); }
+    Ok(s.rp(signer + 16)? + if s.small(signer) { 60 * i } else { 88 * i })
+}
+
+// Catalogs: the database of them has none, so no file is found in one.
+
+const ADMIN_MAGIC: u64 = 0x4341544144;
+pub fn CryptCATAdminAcquireContext<S: Sys>(s: &S, out: u64, _subsystem: u64, _flags: u64) -> Answer {
+    s.span(out, s.word(out), WRITE)?;
+    let a = keep(16);
+    poke(a, ADMIN_MAGIC);
+    poke(a + 8, 2);
+    set_handle(s, out, a)?;
+    Ok(1)
+}
+/// CryptCATAdminAcquireContext2: with the name of the hash, SHA1 or SHA256.
+pub fn CryptCATAdminAcquireContext2<S: Sys>(s: &S, out: u64, subsystem: u64, hash: u64, _policy: u64, flags: u64) -> Answer {
+    let kind = if hash == 0 { 2 } else { let w = s.wide(hash)?; if w.is(b"SHA256") { 3 } else if w.is(b"SHA1") { 2 } else { return fail(s, ERROR_BAD_PARAMETER); } };
+    let r = CryptCATAdminAcquireContext(s, out, subsystem, flags)?;
+    poke(crate::layout::handle(s, out)? + 8, kind);
+    Ok(r)
+}
+fn admin(h: u64) -> bool { h > 0xFFFF && h & 7 == 0 && peek(h) == ADMIN_MAGIC }
+pub fn CryptCATAdminReleaseContext<S: Sys>(s: &S, h: u64, _flags: u64) -> Answer {
+    if !admin(h) { return fail(s, ERROR_BAD_PARAMETER); }
+    poke(h, 0);
+    give_back(h);
+    Ok(1)
+}
+fn hash_file<S: Sys>(s: &S, kind: u64, h: u64, size: u64, to: u64) -> Answer {
+    let o = match crate::object::get(s, h, crate::object::FILE) { Ok(o) => o, Err(e) => return crate::k_base::refuse(s, e) };
+    let (room, n) = (s.r32(size)?, if kind == 3 { 32 } else { 20 });
+    s.w32(size, n)?;
+    if to == 0 { return Ok(1); }
+    if room < n { return fail(s, 122); }
+    let fd = peek(o + file::FD);
+    let Ok(stat) = s.stat_open(fd) else { return fail(s, 5); };
+    let b = keep(stat.size + 16);
+    let d = scratch(s, 64);
+    let r = s.read(fd, b, stat.size, Some(0));
+    if let Ok(m) = r {
+        // One with a signature is hashed as that asks; one without as it is, up to a multiple of 8.
+        match signature(b, m) { Some((at, _, checksum, entry)) => { file_hash(s, b, at, checksum, entry, kind, d); } None => plain_hash(s, b, m, kind, d) }
+    }
+    give_back(b);
+    if r.is_err() { return fail(s, 5); }
+    s.give(to, d, n)?;
+    Ok(1)
+}
+/// The hash of a PE file without a signature, or of another file.
+fn plain_hash<S: Sys>(s: &S, b: u64, size: u64, kind: u64, to: u64) {
+    if size >= 64 && peek16(b) == 0x5A4D {
+        let h = peek32(b + 60);
+        if h + 24 + 160 <= size && peek32(b + h) == 0x4550 {
+            let o = h + 24;
+            let entry = o + if peek16(b + o) == 0x10B { 128 } else { 144 };
+            let whole = round_up(size, 8);
+            // `keep` left zeros after it.
+            file_hash(s, b, b + whole + 8, o + 64, entry, kind, to);
+            return;
+        }
+    }
+    s.digest(kind, 0, 0, b, size, to);
+}
+pub fn CryptCATAdminCalcHashFromFileHandle<S: Sys>(s: &S, h: u64, size: u64, to: u64, _flags: u64) -> Answer { hash_file(s, 2, h, size, to) }
+pub fn CryptCATAdminCalcHashFromFileHandle2<S: Sys>(s: &S, context: u64, h: u64, size: u64, to: u64, _flags: u64) -> Answer {
+    if !admin(context) { return fail(s, ERROR_BAD_PARAMETER); }
+    hash_file(s, peek(context + 8), h, size, to)
+}
+
+// CryptQueryObject and the messages that it opens: a record with a mark, and the message's own bytes.
+
+const MESSAGE_MAGIC: u64 = 0x4D455353414745;
+const M_SIZE: u64 = 8;
+const M_BYTES: u64 = 16;
+fn message(h: u64) -> Option<Message> { if h > 0xFFFF && h & 7 == 0 && peek(h) == MESSAGE_MAGIC { read(h + M_BYTES, peek(h + M_SIZE)) } else { None } }
+
+/// CryptQueryObject of a file, CERT_QUERY_OBJECT_FILE 1, or a CRYPT_DATA_BLOB 2. Partial: a certificate, a signed message and
+/// the one in a PE file, all in binary.
+pub fn CryptQueryObject<S: Sys>(s: &S, kind: u64, object: u64, content: u64, _format: u64, _flags: u64, encoding: u64, content_type: u64, format_type: u64, store: u64, message: u64, context: u64) -> Answer {
+    for to in [store, message, context].iter() { s.wantp(*to, 0)?; }
+    let (b, size, own) = if kind & 0xFFFFFFFF == 1 {
+        let name = s.wide(object)?;
+        match whole_file(s, name) { Ok((b, n)) => (b, n, true), Err(e) => return crate::k_base::refuse(s, e) }
+    } else if kind & 0xFFFFFFFF == 2 { let (p, n) = blob_at(s, object)?; (p, n, false) } else { return fail(s, ERROR_BAD_PARAMETER); };
+    let r = query(s, b, size, content, encoding, content_type, format_type, store, message, context);
+    if own { give_back(b); }
+    r
+}
+fn query<S: Sys>(s: &S, b: u64, size: u64, content: u64, encoding: u64, content_type: u64, format_type: u64, store: u64, out: u64, context: u64) -> Answer {
+    // CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED 10, _PKCS7_SIGNED 8 and _CERT 1, each a bit of `content`.
+    let mut found = 0u64;
+    let (mut at, mut n) = (b, size);
+    if content & 0x400 != 0 { if let Some((p, m, _, _)) = signature(b, size) { at = p; n = m; found = 10; } }
+    if found == 0 && content & 0x100 != 0 { found = 8; }
+    let m = if found != 0 { read(at, n) } else { None };
+    let st = new_store(s, false);
+    let mut made = 0u64;
+    if let Some(m) = m {
+        add_certificates(s, &m, st);
+        if out != 0 {
+            made = keep(M_BYTES + n);
+            poke(made, MESSAGE_MAGIC);
+            poke(made + M_SIZE, n);
+            copy(made + M_BYTES, at, n);
+        }
+    } else {
+        found = 0;
+        if content & 2 != 0 { if let Some(c) = make_block(s, b, size, st) { found = 1; if context != 0 { hold(c); s.wp(context, context_of(c))?; } add_to(s, st, c, 4, 0)?; } }
+    }
+    if found == 0 { CertCloseStore(s, st, 0)?; return fail(s, CRYPT_E_NO_MATCH); }
+    if encoding != 0 { s.w32(encoding, 0x10001)?; }
+    if content_type != 0 { s.w32(content_type, found)?; }
+    if format_type != 0 { s.w32(format_type, 1)?; }
+    if out != 0 { set_handle(s, out, made)?; }
+    if store != 0 { set_handle(s, store, st)?; } else { CertCloseStore(s, st, 0)?; }
+    Ok(1)
+}
+pub fn CryptMsgClose<S: Sys>(_s: &S, h: u64) -> Answer {
+    if h > 0xFFFF && h & 7 == 0 && peek(h) == MESSAGE_MAGIC { poke(h, 0); give_back(h); }
+    Ok(1)
+}
+
+/// Something with places in itself that is put together for one place of the guest's: first the parts of fixed size, `top`
+/// is where the next text goes. A size and a place are each of a pointer's size, `word`.
+struct Parts { b: u64, to: u64, top: u64, word: u64 }
+impl Parts {
+    fn bytes(&mut self, field: u64, at: u64, n: u64) { put_word(self.b + field, self.word, if n == 0 { 0 } else { self.to + self.top }); copy(self.b + self.top, at, n); self.top = round_up(self.top + n, 8); }
+    fn name(&mut self, field: u64, at: u64, n: u64) { put_word(self.b + field, self.word, self.to + self.top); self.top = round_up(self.top + put_oid(at, n, self.b + self.top), 8); }
+    /// A CRYPT_ALGORITHM_IDENTIFIER from the content of one.
+    fn algorithm(&mut self, field: u64, at: u64, n: u64) {
+        if let Some((6, o, ol, next)) = tlv(at, at + n) {
+            self.name(field, o, ol);
+            poke32(self.b + field + self.word, at + n - next);
+            self.bytes(field + 2 * self.word, next, at + n - next);
+        }
+    }
+    /// CRYPT_ATTRIBUTES at a field from attributes one after the other.
+    fn attributes(&mut self, field: u64, at: u64, end: u64) {
+        let (mut count, mut p) = (0u64, at);
+        while p < end { let Some((_, _, _, next)) = tlv(p, end) else { break; }; count += 1; p = next; }
+        poke32(self.b + field, count);
+        let list = self.top;
+        let (word, each) = (self.word, 3 * self.word);
+        put_word(self.b + field + word, word, if count == 0 { 0 } else { self.to + list });
+        self.top += round_up(each * count, 8);
+        let mut i = 0u64;
+        p = at;
+        while i < count {
+            let Some((_, c, l, next)) = tlv(p, end) else { break; };
+            if let Some((6, o, ol, values)) = tlv(c, c + l) {
+                self.name(list + each * i, o, ol);
+                if let Some((0x31, v, vl, _)) = tlv(values, c + l) {
+                    let (mut n, mut q) = (0u64, v);
+                    while q < v + vl { let Some((_, _, _, after)) = tlv(q, v + vl) else { break; }; n += 1; q = after; }
+                    let blobs = self.top;
+                    poke32(self.b + list + each * i + word, n);
+                    put_word(self.b + list + each * i + 2 * word, word, self.to + blobs);
+                    self.top += 2 * word * n;
+                    q = v;
+                    let mut j = 0u64;
+                    while j < n { let Some((_, _, _, after)) = tlv(q, v + vl) else { break; }; poke32(self.b + blobs + 2 * word * j, after - q); self.bytes(blobs + 2 * word * j + word, q, after - q); q = after; j += 1; }
+                }
+            }
+            p = next;
+            i += 1;
+        }
+    }
+}
+/// CryptMsgGetParam: CMSG_TYPE_PARAM 1, _CONTENT 2, _INNER_CONTENT_TYPE 4, _SIGNER_COUNT 5, _SIGNER_INFO 6,
+/// _SIGNER_CERT_INFO 7, _SIGNER_HASH_ALGORITHM 8, _SIGNER_AUTH_ATTR 9, _SIGNER_UNAUTH_ATTR 10, _CERT_COUNT 11, _CERT 12,
+/// _ENCODED_SIGNER 28. Partial: the others not.
+pub fn CryptMsgGetParam<S: Sys>(s: &S, h: u64, which: u64, index: u64, to: u64, size: u64) -> Answer {
+    let Some(m) = message(h) else { return fail(s, CRYPT_E_INVALID_MSG_TYPE); };
+    let (which, index) = (which & 0xFFFFFFFF, index & 0xFFFFFFFF);
+    let v = scratch(s, 8);
+    match which {
+        1 => { poke(v, 2); return give_bytes(s, v, 4, to, size); }
+        2 => return give_bytes(s, m.content, m.content_size, to, size),
+        4 => { let t = scratch(s, 4 * m.kind_size + 16); let n = put_oid(m.kind, m.kind_size, t); return give_bytes(s, t, n, to, size); }
+        5 | 11 => {
+            let (mut p, end) = if which == 5 { (m.signers, m.signers + m.signers_size) } else { (m.certificates, m.certificates + m.certificates_size) };
+            let mut n = 0u64;
+            while p < end { let Some((_, _, _, next)) = tlv(p, end) else { break; }; n += 1; p = next; }
+            poke(v, n);
+            return give_bytes(s, v, 4, to, size);
+        }
+        _ => {}
+    }
+    // The one of the signers or certificates.
+    let (mut p, end) = if which == 12 { (m.certificates, m.certificates + m.certificates_size) } else { (m.signers, m.signers + m.signers_size) };
+    let mut i = 0u64;
+    let (content, inside, n) = loop {
+        let Some((_, c, l, next)) = tlv(p, end) else { return fail(s, CRYPT_E_INVALID_INDEX); };
+        if i == index { break (c, l, next - p); }
+        p = next;
+        i += 1;
+    };
+    if which == 12 || which == 28 { return give_bytes(s, p, n, to, size); }
+    let Some(r) = signer(content, inside) else { return fail(s, CRYPT_E_INVALID_MSG_TYPE); };
+    let room = 256 + 8 * n + 4096;
+    let b = scratch(s, room);
+    fill(b, 0, room);
+    let word = s.word(to);
+    let mut a = Parts { b, to, top: 0, word };
+    let number = scratch(s, r.number_size + 8);
+    let mut i = 0u64;
+    while i < r.number_size { poke8(number + i, peek8(r.number + r.number_size - 1 - i)); i += 1; }
+    match which {
+        // CMSG_SIGNER_INFO: the version, the issuer 8, the number 24, the two algorithms 40 and 64, the signature 88, the two
+        // lists of attributes 104 and 120, each half as far with addresses of 4 bytes.
+        6 => {
+            a.top = round_up(17 * word, 8);
+            poke32(b, r.version);
+            poke32(b + word, r.issuer_size); a.bytes(2 * word, r.issuer, r.issuer_size);
+            poke32(b + 3 * word, r.number_size); a.bytes(4 * word, number, r.number_size);
+            a.algorithm(5 * word, r.hash, r.hash_size);
+            a.algorithm(8 * word, r.way, r.way_size);
+            poke32(b + 11 * word, r.signature_size); a.bytes(12 * word, r.signature, r.signature_size);
+            if r.signed != 0 { a.attributes(13 * word, r.signed_inside, r.signed + r.signed_size); }
+            if r.more != 0 { a.attributes(15 * word, r.more, r.more + r.more_size); }
+        }
+        // A CERT_INFO with the issuer and the number alone.
+        7 => {
+            a.top = if word == 4 { 112 } else { 208 };
+            poke32(b + 6 * word, r.issuer_size); a.bytes(7 * word, r.issuer, r.issuer_size);
+            poke32(b + word, r.number_size); a.bytes(2 * word, number, r.number_size);
+        }
+        8 => { a.top = 24; a.algorithm(0, r.hash, r.hash_size); }
+        9 => { if r.signed == 0 { return fail(s, CRYPT_E_ATTRIBUTES_MISSING); } a.top = 16; a.attributes(0, r.signed_inside, r.signed + r.signed_size); }
+        10 => { if r.more == 0 { return fail(s, CRYPT_E_ATTRIBUTES_MISSING); } a.top = 16; a.attributes(0, r.more, r.more + r.more_size); }
+        _ => return fail(s, CRYPT_E_INVALID_MSG_TYPE),
+    }
+    give_bytes(s, b, a.top, to, size)
+}

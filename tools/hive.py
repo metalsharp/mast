@@ -7,6 +7,7 @@
 A line `[path]` starts a key. After it come values: `name = sz "text"`, `name = dword 0x10`, `name = expand "text"`,
 `name = multi "a" "b"` or `name = binary 01 02`. `@` is the value without a name. `#` starts a comment."""
 
+import os
 import re
 import struct
 import sys
@@ -34,8 +35,17 @@ def data_of(kind, text):
     return struct.pack("<I" if kind == "dword" else "<Q", int(text, 0))
 
 
+def keys_of(name):
+    """The keys that a table of runtime/src/registry.rt has: SHARED_KEYS, or OWN_CLASSES, those of Classes that aren't shared."""
+    source = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../runtime/src/registry.rt"), encoding="utf-8").read()
+    table = source[source.index("static " + name):]
+    table = table[table.index("= ["):]
+    return [k.replace("\\\\", "\\").lower() + "\\" for k in re.findall(r'b"([^"]*)"', table[:table.index("];")])]
+
+
 def main():
     out, key = [b"MASTHIVE" + struct.pack("<II", 1, 0)], None
+    shared, software, given, second = keys_of("SHARED_KEYS"), "Registry\\Machine\\Software\\", set(), []
     for number, line in enumerate(open(sys.argv[1], encoding="utf-8"), 1):
         line = line.strip()
         if not line or line[0] == "#":
@@ -43,12 +53,25 @@ def main():
         if line[0] == "[":
             key = line[1:-1]
             out.append(record(1, key))
+            # 32-bit programs have most keys of the machine's software for themselves, with the same in them here.
+            own = key.startswith(software) and not key.startswith(software + "Wow6432Node") and not any(
+                (key[len(software):] + "\\").lower().startswith(s) for s in shared)
+            thin = software + "Wow6432Node\\" + key[len(software):] if own else None
+            classes = software + "Classes\\"
+            if key.startswith(classes) and any((key[len(classes):] + "\\").lower().startswith(s) for s in keys_of("OWN_CLASSES")):
+                thin = classes + "Wow6432Node\\" + key[len(classes):]
+            if thin:
+                second.append((thin, None, record(1, thin)))
             continue
         match = re.fullmatch(r'(@|"[^"]*"|\S+) = (\w+) (.*)', line)
         if not match or match[2] not in KINDS:
             sys.exit(f"{sys.argv[1]}:{number}: this is no value: {line}")
         name = "" if match[1] == "@" else match[1].strip('"')
         out.append(record(2, key, name, KINDS[match[2]], data_of(match[2], match[3])))
+        given.add((key, name))
+        if thin:
+            second.append((thin, name, record(2, thin, name, KINDS[match[2]], data_of(match[2], match[3]))))
+    out += [data for path, name, data in second if (path, name) not in given]
     open(sys.argv[2], "wb").write(b"".join(out))
 
 

@@ -4,8 +4,8 @@
 //! The registry. A hive is a file that only grows: a header and a record for each change. The system layer's is
 //! read first and the container's after it, into one tree in memory, so whatever the container says of a key or a
 //! value wins and everything else comes from the system layer as it is today. Each change of the program's
-//! goes to the end of the container's file. When the process ends and no other has the file, the records
-//! that count for nothing any more are left out.
+//! goes to the end of the container's file, and what other processes wrote there meanwhile is read before a key is looked
+//! for. When the process ends and no other has the file, the records that count for nothing any more are left out.
 //!
 //! A record: its size, the CRC-32 of what follows, its kind (1 key, 2 value, 3 value deleted, 4 key deleted), the units of the
 //! path and of the name, the value's type, the size of its data, the time, then path, name and data. All but
@@ -41,17 +41,20 @@ const GONE: u64 = 8;
 /// Which key an object stands for.
 pub const NODE: u64 = 32;
 /// In a handle's object: what it may be used for.
-const RIGHTS: u64 = 40;
+pub const RIGHTS: u64 = 40;
 pub const ALL_RIGHTS: u64 = 0xF003F;
 pub const MAY_QUERY: u64 = 1;
 pub const MAY_SET: u64 = 2;
 pub const MAY_LIST: u64 = 8;
+pub const MAY_WATCH: u64 = 0x10;
 pub const MAY_DELETE: u64 = 0x10000;
 
 /// The key of a handle that has all these rights.
 pub fn behind<S: Sys>(s: &S, handle: u64, need: u64) -> Result<u64, u64> {
     let o = object::get(s, handle, KEY)?;
-    if peek(o + RIGHTS) & need == need { Ok(peek(o + NODE)) } else { Err(ACCESS_DENIED) }
+    if peek(o + RIGHTS) & need != need { return Err(ACCESS_DENIED); }
+    catch_up(s);
+    Ok(peek(o + NODE))
 }
 
 
@@ -121,12 +124,14 @@ fn walk(key: u64, path: Wide) -> u64 {
     }
 }
 
-fn put_value(key: u64, name: Wide, kind: u64, data: u64, size: u64, flags: u64) {
+fn put_value(key: u64, name: Wide, kind: u64, data: u64, size: u64, flags: u64, others: bool) {
     let mut v = value(key, name);
     if v == 0 {
         v = keep(VALUE_SIZE);
         insert(key + VALUES, v, name);
-    } else { give_back(peek(v + DATA)); }
+    } else if peek(v + FLAGS) & (GONE | flags) == flags && peek(v + KIND) == kind && peek(v + SIZE) == size && crate::own::same(peek(v + DATA), data, size) { return; }
+    // What was there may still be read by the caller who found it, if this comes from another process: it isn't given back then.
+    else if !others { give_back(peek(v + DATA)); }
     let kept = keep(size);
     copy(kept, data, size);
     poke(v + DATA, kept);
@@ -185,16 +190,20 @@ fn whole(r: u64, left: u64) -> u64 {
     if round_up(used, 8) != size || crc(r + 8, size - 8) != peek32(r + 4) { 0 } else { size }
 }
 
-/// Plays a hive into the tree, and gives how long it was. A program that was stopped while it wrote, or a full
+/// Plays a hive from a place on into the tree, and gives how long it was and where its last whole record ends. A program that was stopped while it wrote, or a full
 /// volume, can have left part of a record. What others wrote after it counts, so the next whole one is looked for.
-fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64) -> Result<u64, u64> {
-    let length = s.stat_open(file).map_err(from_host)?.size;
-    if length == 0 { return Ok(0); }
+fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64, from: u64) -> Result<(u64, u64), u64> {
+    let end = s.stat_open(file).map_err(from_host)?.size;
+    if end <= from { return Ok((end, from)); }
+    let length = end - from;
     let b = keep(length);
-    let got = match s.read(file, b, length, Some(0)) { Ok(n) => n, Err(e) => { give_back(b); return Err(from_host(e)); } };
-    if got < HEADER { give_back(b); return Ok(0); }
-    if peek(b) != MAGIC || peek32(b + 8) != 1 { give_back(b); return Err(CANNOT_LOAD_REGISTRY_FILE); }
-    let mut at = HEADER;
+    let got = match s.read(file, b, length, Some(from)) { Ok(n) => n, Err(e) => { give_back(b); return Err(from_host(e)); } };
+    if from == 0 {
+        if got < HEADER { give_back(b); return Ok((0, 0)); }
+        if peek(b) != MAGIC || peek32(b + 8) != 1 { give_back(b); return Err(CANNOT_LOAD_REGISTRY_FILE); }
+    }
+    let mut at = if from == 0 { HEADER } else { 0 };
+    let mut done = at;
     while at + FIXED <= got {
         let r = b + at;
         let size = whole(r, got - at);
@@ -217,25 +226,60 @@ fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64) -> Result<u64, u64> {
         }
         if key != 0 {
             match peek32(r + 8) {
-                2 => { put_value(key, name, peek32(r + 20), name.at + names, data, layer); poke(key + TIME, time); }
+                2 => { put_value(key, name, peek32(r + 20), name.at + names, data, layer, from != 0); poke(key + TIME, time); }
                 3 => { let v = value(key, name); if v != 0 { poke(v + FLAGS, peek(v + FLAGS) | GONE | layer); } }
                 4 => forget_key(key, layer),
                 _ => {}
             }
         }
         at += size;
+        done = at;
     }
     give_back(b);
-    Ok(got)
+    Ok((from + got, from + done))
+}
+
+// How far this process has read the container's hive, among the settings of `k_process`: the end of the last whole record, and
+// how long the file was then.
+const HIVE_READ: u64 = 1504;
+const HIVE_SIZE: u64 = 1512;
+/// Reads what was written to the container's hive since the last time, by other processes or this one. The order in the file
+/// is what counts.
+fn catch_up<S: Sys>(s: &S) {
+    if s.p(HIVE) == 0 { return; }
+    let file = s.p(HIVE) - 1;
+    let size = match s.stat_open(file) { Ok(stat) => stat.size, Err(_) => return };
+    let (read, seen) = (crate::k_process::kept(s, HIVE_READ), crate::k_process::kept(s, HIVE_SIZE));
+    if size == peek(seen) || peek(read) == 0 { return; }
+    if let Ok((all, done)) = replay(s, file, s.p(REGISTRY), CONTAINER, peek(read)) { poke(read, done); poke(seen, all); }
+}
+/// The container's hive with a lock on it that others can have too. A process that ended may have put a new file in the place of
+/// the one that was opened, just before the lock was there: then it is the new one.
+fn current<S: Sys>(s: &S, container: u64) -> u64 {
+    let mut file = container;
+    loop {
+        s.lock(file, false);
+        let name = hive_name(s);
+        let (Ok(here), Ok(there)) = (s.stat_open(file), s.stat(s.p(ROOT_OVERLAY), name)) else { return file; };
+        if here.id == there.id && here.volume == there.volume { return file; }
+        let Ok(next) = s.open(s.p(ROOT_OVERLAY), name, O_BOTH | O_APPEND) else { return file; };
+        s.close(file);
+        file = next;
+    }
+}
+fn hive_name<S: Sys>(s: &S) -> u64 {
+    let b = scratch(s, 32);
+    for i in 0..15 { poke8(b + i as u64, b".mast.registry\0"[i] as u64); }
+    b
 }
 
 /// Reads both hives. A container's that can't be read leaves the program without one, and is told of.
 pub fn load<S: Sys>(s: &S, system: u64, container: u64) -> Result<(), u64> {
     let root = keep(KEY_SIZE);
     s.set_p(REGISTRY, root);
-    replay(s, system, root, SYSTEM)?;
-    s.lock(container, false);
-    let size = replay(s, container, root, CONTAINER)?;
+    replay(s, system, root, SYSTEM, 0)?;
+    let container = current(s, container);
+    let (size, done) = replay(s, container, root, CONTAINER, 0)?;
     if size == 0 {
         // One program alone writes the start of a new hive, and the others wait for it.
         while s.stat_open(container).map_err(from_host)?.size < HEADER {
@@ -251,6 +295,8 @@ pub fn load<S: Sys>(s: &S, system: u64, container: u64) -> Result<(), u64> {
             s.lock(container, false);
         }
     }
+    poke(crate::k_process::kept(s, HIVE_READ), if size == 0 { HEADER } else { done });
+    poke(crate::k_process::kept(s, HIVE_SIZE), if size == 0 { HEADER } else { size });
     s.set_p(HIVE, container + 1);
     Ok(())
 }
@@ -314,14 +360,16 @@ pub fn compact<S: Sys>(s: &S) {
     let file = s.p(HIVE) - 1;
     let size = match s.stat_open(file) { Ok(stat) => stat.size, Err(_) => return };
     if size == HEADER || !s.lock(file, true) { return; }
+    // What others wrote belongs to it. Without it there is nothing to write.
+    catch_up(s);
+    if s.stat_open(file).map(|stat| stat.size) != Ok(peek(crate::k_process::kept(s, HIVE_SIZE))) { return; }
     let mut b = Buffer::new(s);
     b.u64(MAGIC);
     b.u64(1);
     live(s, &mut b, s.p(REGISTRY));
     if b.size >= size { return; }
-    let (new, old) = (scratch(s, 32), scratch(s, 32));
+    let (new, old) = (scratch(s, 32), hive_name(s));
     for i in 0..19 { poke8(new + i as u64, b".mast.registry.new\0"[i] as u64); }
-    for i in 0..15 { poke8(old + i as u64, b".mast.registry\0"[i] as u64); }
     let root = s.p(ROOT_OVERLAY);
     match s.open(root, new, O_WRITE | O_CREATE | 0x400) {
         Ok(next) => {
@@ -334,9 +382,79 @@ pub fn compact<S: Sys>(s: &S) {
     }
 }
 
+/// The keys below HKEY_LOCAL_MACHINE\Software that 32-bit and 64-bit programs share, from Microsoft's page "Registry Keys
+/// Affected by WOW64". Every other is kept for each, and that of 32-bit programs is in Wow6432Node.
+pub static SHARED_KEYS: [&[u8]; 30] = [
+    b"Classes", b"Clients", b"Microsoft\\COM3", b"Microsoft\\Cryptography\\Calais\\Current", b"Microsoft\\Cryptography\\Calais\\Readers",
+    b"Microsoft\\Cryptography\\Services", b"Microsoft\\CTF\\SystemShared", b"Microsoft\\CTF\\TIP", b"Microsoft\\DFS",
+    b"Microsoft\\Driver Signing", b"Microsoft\\EnterpriseCertificates", b"Microsoft\\EventSystem", b"Microsoft\\MSMQ",
+    b"Microsoft\\Non-Driver Signing", b"Microsoft\\OLE", b"Microsoft\\RAS", b"Microsoft\\RPC", b"Microsoft\\Shared Tools\\MSInfo",
+    b"Microsoft\\SystemCertificates", b"Microsoft\\TermServLicensing", b"Microsoft\\Transaction Server",
+    b"Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors\\Schemes", b"Microsoft\\Windows\\CurrentVersion\\Group Policy",
+    b"Microsoft\\Windows\\CurrentVersion\\Policies", b"Microsoft\\Windows\\CurrentVersion\\Setup",
+    b"Microsoft\\Windows\\CurrentVersion\\Telephony\\Locations", b"Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+    b"Microsoft\\Windows NT\\CurrentVersion\\Time Zones", b"Policies", b"RegisteredApplications",
+];
+/// And those of Classes that each has for itself.
+static OWN_CLASSES: [&[u8]; 5] = [b"CLSID", b"DirectShow", b"Interface", b"Media Type", b"MediaFoundation"];
+const WOW: &[u8] = b"Wow6432Node";
+
+/// The rest of a path after these names, if it starts with them.
+fn after(path: Wide, names: &[u8]) -> Option<Wide> {
+    let n = names.len() as u64;
+    if path.starts(names) && (path.count == n || path.get(n) == 92) { Some(path.from(n + 1)) } else { None }
+}
+/// Where a key is for a program of this kind: a 32-bit one's, or any that asks for that view with KEY_WOW64_32KEY.
+fn seen<S: Sys>(s: &S, base: u64, path: Wide) -> (u64, Wide) {
+    let wanted = s.t(KEY_VIEW);
+    if !(wanted & 0x200 != 0 || (s.narrow() && wanted & 0x100 == 0)) { return (base, path); }
+    let mut whole = Buffer::new(s);
+    if base != 0 { put_path(s, &mut whole, base); }
+    whole.unit(92);
+    whole.wide(path);
+    let mut names = Buffer::new(s);
+    let mut rest = whole.done();
+    loop {
+        let (name, more) = part(rest);
+        if name.count == 0 { break; }
+        if names.size != 0 { names.unit(92); }
+        names.wide(name);
+        rest = more;
+    }
+    let all = names.done();
+    let (machine, rest) = match after(all, b"Registry\\Machine\\Software") {
+        Some(rest) => (true, rest),
+        None => {
+            // A user's classes are kept twice too, and nothing else of the user's.
+            let Some(user) = after(all, b"Registry\\User") else { return (base, path); };
+            let Some(rest) = after(user.from(user.find(92) + 1), b"Software") else { return (base, path); };
+            (false, rest)
+        }
+    };
+    let start = all.first(if rest.count == 0 { all.count } else { all.count - rest.count - 1 });
+    let rest = match after(rest, WOW) { Some(more) if machine => more, _ => rest };
+    let mut b = Buffer::new(s);
+    b.wide(start);
+    if let Some(class) = after(rest, b"Classes") {
+        let class = after(class, WOW).unwrap_or(class);
+        b.ascii(b"\\Classes");
+        for own in OWN_CLASSES.iter() { if after(class, *own) != None { b.unit(92); b.ascii(WOW); break; } }
+        if class.count != 0 { b.unit(92); b.wide(class); }
+        return (0, b.done());
+    }
+    if !machine { return (base, path); }
+    let mut shared = false;
+    for key in SHARED_KEYS.iter() { if after(rest, *key) != None { shared = true; } }
+    if !shared { b.unit(92); b.ascii(WOW); }
+    if rest.count != 0 { b.unit(92); b.wide(rest); }
+    (0, b.done())
+}
+
 /// Opens a key below another. Both a missing key and a missing part before it are OBJECT_NAME_NOT_FOUND.
 pub fn open<S: Sys>(s: &S, base: u64, path: Wide) -> Result<u64, u64> {
     if base != 0 && peek(base + FLAGS) & GONE != 0 { return Err(KEY_DELETED); }
+    if base == 0 { catch_up(s); }
+    let (base, path) = seen(s, base, path);
     let k = walk(if base == 0 { s.p(REGISTRY) } else { base }, path);
     if k == 0 { Err(OBJECT_NAME_NOT_FOUND) } else { Ok(k) }
 }
@@ -357,6 +475,8 @@ pub fn closed<S: Sys>(_s: &S, _object: u64) {}
 /// Opens a key, or makes it with all that are missing before it. The flag tells whether it made it.
 pub fn create<S: Sys>(s: &S, base: u64, path: Wide, volatile: bool) -> Result<(u64, bool), u64> {
     if base != 0 && peek(base + FLAGS) & GONE != 0 { return Err(KEY_DELETED); }
+    if base == 0 { catch_up(s); }
+    let (base, path) = seen(s, base, path);
     let mut k = if base == 0 { s.p(REGISTRY) } else { base };
     let mut rest = path;
     let mut made = false;
@@ -392,7 +512,7 @@ pub fn set<S: Sys>(s: &S, key: u64, name: Wide, kind: u64, data: u64, size: u64)
     usable(key)?;
     if name.count > 16383 { return Err(INVALID_PARAMETER); }
     log(s, 2, key, name, kind, data, size)?;
-    put_value(key, name, kind, data, size, CONTAINER);
+    put_value(key, name, kind, data, size, CONTAINER, false);
     crate::k_reg::changed(s, key, 4);
     Ok(())
 }

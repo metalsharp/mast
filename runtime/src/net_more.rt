@@ -21,32 +21,73 @@ const SOCKET_ERROR: u64 = 0xFFFFFFFF;
 /// WSASendDisconnect: ends the sending; TCP has no data to go with it.
 pub fn WSASendDisconnect<S: Sys>(s: &S, h: u64, _data: u64) -> Answer { shutdown(s, h, 1) }
 /// WSASendMsg: WSAMSG is an address, its length 8, WSABUFs 16, their number 24, and control data 32, which isn't sent.
+/// In the 32-bit layout these are at 4, 8, 12 and 16.
 pub fn WSASendMsg<S: Sys>(s: &S, h: u64, message: u64, flags: u64, sent: u64, overlapped: u64, routine: u64) -> Answer {
-    let Ok(p) = s.span(message, 56, READ) else { return wsa_fail(s, 10014); };
-    let (name, size, buffers, count) = (peek(p), peek32(p + 8), peek(p + 16), peek32(p + 24));
+    let small = s.small(message);
+    let Ok(p) = s.span(message, if small { 28 } else { 56 }, READ) else { return wsa_fail(s, 10014); };
+    let (name, size, buffers, count) = if small { (peek32(p), peek32(p + 4), peek32(p + 8), peek32(p + 12)) }
+        else { (peek(p), peek32(p + 8), peek(p + 16), peek32(p + 24)) };
     if name != 0 { WSASendTo(s, h, buffers, count, sent, flags, name, size, overlapped, routine) } else { WSASend(s, h, buffers, count, sent, flags, overlapped, routine) }
 }
 
-/// Name spaces: only DNS, which getaddrinfo asks, so a query finds no service. 10108 is WSASERVICE_NOT_FOUND.
+// Name spaces. DNS is asked with getaddrinfo, so that a query of it finds no service here. Network Location Awareness, NS_NLA
+// 15, tells the network that the Mac is on, by the name of its interface. Partial: it gives no NLA_BLOBs.
+
+const L_TOLD: u64 = 48;
+const L_NAME: u64 = 56;
+const NS_NLA: u64 = 15;
+fn lookup<S: Sys>(s: &S, h: u64) -> u64 { match object::get_held(s, h, object::HELD_LOOKUP) { Ok(o) => o, Err(_) => 0 } }
+/// 10108 is WSASERVICE_NOT_FOUND.
 pub fn WSALookupServiceBeginW<S: Sys>(s: &S, query: u64, _flags: u64, handle: u64) -> Answer {
     if query == 0 || handle == 0 { return wsa_fail(s, 10014); }
-    wsa_fail(s, 10108)
+    if s.r32(s.part(query, 40, 20))? != NS_NLA { return wsa_fail(s, 10108); }
+    let o = object::held(s, object::HELD_LOOKUP);
+    match crate::iphlpapi::network(s) {
+        Some(w) => { let kept = crate::own::keep_wide(w); poke(o + L_NAME, kept.at); poke(o + L_NAME + 8, kept.count); }
+        None => poke(o + L_TOLD, 1),
+    }
+    let h = object::open(s, o)?;
+    s.wp(handle, h)?;
+    wsa_ok(s, 0)
 }
-pub fn WSALookupServiceNextW<S: Sys>(s: &S, _handle: u64, _flags: u64, _size: u64, _to: u64) -> Answer { wsa_fail(s, 6) }
-pub fn WSALookupServiceEnd<S: Sys>(s: &S, _handle: u64) -> Answer { wsa_fail(s, 6) }
+/// The next answer, a WSAQUERYSET of 120 bytes, or 60 in the 32-bit layout, with the name after it. 10110 is WSA_E_NO_MORE.
+pub fn WSALookupServiceNextW<S: Sys>(s: &S, handle: u64, _flags: u64, size: u64, to: u64) -> Answer {
+    let o = lookup(s, handle);
+    if o == 0 { return wsa_fail(s, 6); }
+    if peek(o + L_TOLD) != 0 { return wsa_fail(s, 10110); }
+    let name = crate::own::Wide { at: peek(o + L_NAME), count: peek(o + L_NAME + 8) };
+    let whole = if s.narrow() { 60 } else { 120 };
+    let needed = whole + 2 * name.count + 2;
+    if to == 0 || s.r32(size)? < needed { s.w32(size, needed)?; return wsa_fail(s, 10014); }
+    s.clear(to, whole)?;
+    s.w32(to, whole)?;
+    s.wp(s.part(to, 8, 4), to + whole)?;
+    s.w32(s.part(to, 40, 20), NS_NLA)?;
+    s.give_wide(to + whole, name)?;
+    poke(o + L_TOLD, 1);
+    wsa_ok(s, 0)
+}
+pub fn WSALookupServiceEnd<S: Sys>(s: &S, handle: u64) -> Answer {
+    let o = lookup(s, handle);
+    if o == 0 { return wsa_fail(s, 6); }
+    if peek(o + L_NAME) != 0 { crate::own::give_back(peek(o + L_NAME)); }
+    object::close(s, handle);
+    wsa_ok(s, 0)
+}
 /// WSASetService: nothing takes a service's announcement. 10043 is WSAEPROTONOSUPPORT.
 pub fn WSASetServiceW<S: Sys>(s: &S, _set: u64, _what: u64, _flags: u64) -> Answer { wsa_fail(s, 10043) }
 /// WSAEnumNameSpaceProviders: WSANAMESPACE_INFO is an id, the name space 16 (NS_DNS 12), active 20, a version 24 and
-/// a name 32.
+/// a name, at 32 or, with addresses of 4 bytes, at 28.
 pub fn WSAEnumNameSpaceProvidersW<S: Sys>(s: &S, size: u64, to: u64) -> Answer {
+    let (name, whole) = if s.small(to) { (28u64, 32u64) } else { (32, 40) };
     if s.r32(size)? < 48 || to == 0 { s.w32(size, 48)?; return wsa_fail(s, 10014); }
-    s.clear(to, 40)?;
+    s.clear(to, whole)?;
     // An id of Mast's own.
     s.w64(to, 0x4D617374444E5300)?;
     s.w32(to + 16, 12)?;
     s.w32(to + 20, 1)?;
-    s.w64(to + 32, to + 40)?;
-    s.give_wide(to + 40, crate::own::ascii(s, b"DNS"))?;
+    s.wp(to + name, to + whole)?;
+    s.give_wide(to + whole, crate::own::ascii(s, b"DNS"))?;
     wsa_ok(s, 1)
 }
 
@@ -90,7 +131,8 @@ pub fn WSCGetProviderPath<S: Sys>(s: &S, _provider: u64, to: u64, size: u64, err
     Ok(0)
 }
 
-/// GetAddrInfoEx: ADDRINFOEX is ADDRINFO with a blob 40, its length 48 and a provider 56 before the next one 64.
+/// GetAddrInfoEx: ADDRINFOEX is ADDRINFO with a blob, its length and a provider before the next one: seven words behind
+/// the four numbers.
 /// Partial: the answer is there at once, which the page allows, so no routine is called and an OVERLAPPED is done.
 pub fn GetAddrInfoExW<S: Sys>(s: &S, name: u64, service: u64, _space: u64, _provider: u64, hints: u64, to: u64, _time: u64, overlapped: u64, _routine: u64, handle: u64) -> Answer {
     let room = guest_keep(s, 64);
@@ -98,33 +140,34 @@ pub fn GetAddrInfoExW<S: Sys>(s: &S, name: u64, service: u64, _space: u64, _prov
     s.clear(room, 64)?;
     if hints != 0 { let from = s.span(hints, 16, READ)?; s.give(room + 8, from, 16)?; }
     let e = GetAddrInfoW(s, name, service, if hints != 0 { room + 8 } else { 0 }, room)?;
-    let list = s.r64(room)?;
+    let list = s.rp(room)?;
+    let word = if s.narrow() { 4u64 } else { 8 };
     crate::heap::free(s, s.p(HEAP), room);
-    if handle != 0 { s.w64(handle, 0)?; }
+    if handle != 0 { s.wp(handle, 0)?; }
     if e == 0 {
         let (mut from, mut last) = (list, to);
-        s.w64(to, 0)?;
+        s.wp(to, 0)?;
         while from != 0 {
             // The address and the canonical name go in the same block, as FreeAddrInfoEx frees one for each.
-            let (size, address, text) = (s.r64(from + 16)?, s.r64(from + 32)?, s.r64(from + 24)?);
+            let (size, address, text) = (s.rp(from + 16)?, s.rp(from + 16 + 2 * word)?, s.rp(from + 16 + word)?);
             let n = if text != 0 { s.length(text, 2)? + 1 } else { 0 };
             let start = 72 + round_up(size, 8);
             let o = guest_keep(s, start + 2 * n);
             if o == 0 { break; }
             s.clear(o, 72)?;
-            let head = s.span(from, 24, READ)?;
-            s.give(o, head, 24)?;
-            if size != 0 { let p = s.span(address, size, READ)?; s.give(o + 72, p, size)?; s.w64(o + 32, o + 72)?; }
-            if n != 0 { let p = s.span(text, 2 * n, READ)?; s.give(o + start, p, 2 * n)?; s.w64(o + 24, o + start)?; }
-            s.w64(last, o)?;
-            last = o + 64;
-            from = s.r64(from + 40)?;
+            let head = s.span(from, 16 + word, READ)?;
+            s.give(o, head, 16 + word)?;
+            if size != 0 { let p = s.span(address, size, READ)?; s.give(o + 72, p, size)?; s.wp(o + 16 + 2 * word, o + 72)?; }
+            if n != 0 { let p = s.span(text, 2 * n, READ)?; s.give(o + start, p, 2 * n)?; s.wp(o + 16 + word, o + start)?; }
+            s.wp(last, o)?;
+            last = o + 16 + 6 * word;
+            from = s.rp(from + 16 + 3 * word)?;
         }
         FreeAddrInfoW(s, list)?;
     }
     if overlapped != 0 {
-        s.w64(overlapped, e)?;
-        let event = s.r64(overlapped + 24)?;
+        s.wp(overlapped, e)?;
+        let event = crate::layout::event(s, overlapped)?;
         if event != 0 { crate::k_base::SetEvent(s, event)?; }
     }
     set_last_error(s, e);
@@ -132,12 +175,12 @@ pub fn GetAddrInfoExW<S: Sys>(s: &S, name: u64, service: u64, _space: u64, _prov
 }
 pub fn FreeAddrInfoExW<S: Sys>(s: &S, list: u64) -> Answer {
     let mut at = list;
-    while at != 0 { let next = s.r64(at + 64)?; crate::heap::free(s, s.p(HEAP), at); at = next; }
+    while at != 0 { let next = s.rp(at + 16 + 6 * s.word(at))?; crate::heap::free(s, s.p(HEAP), at); at = next; }
     Ok(0)
 }
 /// A query is never underway: WSA_INVALID_HANDLE.
 pub fn GetAddrInfoExCancel<S: Sys>(_s: &S, _handle: u64) -> Answer { Ok(6) }
-pub fn GetAddrInfoExOverlappedResult<S: Sys>(s: &S, overlapped: u64) -> Answer { if overlapped == 0 { return Ok(10022); } Ok(s.r64(overlapped)? & 0xFFFFFFFF) }
+pub fn GetAddrInfoExOverlappedResult<S: Sys>(s: &S, overlapped: u64) -> Answer { if overlapped == 0 { return Ok(10022); } Ok(crate::layout::status(s, overlapped)? & 0xFFFFFFFF) }
 
 // Windows Sockets 1.1's messages to a window.
 
@@ -186,33 +229,34 @@ pub fn MastAsyncSelect<S: Sys>(s: &S, at: u64) -> Answer {
     Ok(0)
 }
 /// WSAAsyncGetHostByName: partial, asked at once, and the message is posted before this returns. The HOSTENT is an
-/// address's name, aliases 8, family 16, length 18 and addresses 24.
+/// address's name, its aliases, two numbers of 2 bytes and the addresses, each of the four with a pointer's room.
 pub fn WSAAsyncGetHostByName<S: Sys>(s: &S, window: u64, message: u64, name: u64, to: u64, size: u64) -> Answer {
     if s.p(WSA_STARTED) == 0 { set_last_error(s, 10093); return Ok(0); }
     let size = size & 0xFFFFFFFF;
     let from = gethostbyname(s, name)?;
     let (mut error, mut need) = (0u64, 0u64);
     if from == 0 { error = last_error(s) & 0xFFFF; } else {
-        let text = s.r64(from)?;
+        let word = s.word(from);
+        let text = s.rp(from)?;
         let n = s.length(text, 1)? + 1;
-        let list = s.r64(from + 24)?;
+        let list = s.rp(from + 3 * word)?;
         let mut count = 0u64;
-        while s.r64(list + 8 * count)? != 0 { count += 1; }
+        while s.rp(list + word * count)? != 0 { count += 1; }
         // The structure, an empty list of aliases, the list of addresses, the addresses and the name.
-        need = 32 + 8 + 8 * (count + 1) + 4 * count + n;
+        need = 5 * word + word * (count + 1) + 4 * count + n;
         if need > size { error = 10055; } else {
             s.clear(to, need)?;
-            let addresses = to + 40;
-            let data = addresses + 8 * (count + 1);
+            let addresses = to + 5 * word;
+            let data = addresses + word * (count + 1);
             let mut i = 0u64;
-            while i < count { s.w64(addresses + 8 * i, data + 4 * i)?; s.w32(data + 4 * i, s.r32(s.r64(list + 8 * i)?)?)?; i += 1; }
+            while i < count { s.wp(addresses + word * i, data + 4 * i)?; s.w32(data + 4 * i, s.r32(s.rp(list + word * i)?)?)?; i += 1; }
             let p = s.span(text, n, READ)?;
             s.give(data + 4 * count, p, n)?;
-            s.w64(to, data + 4 * count)?;
-            s.w64(to + 8, to + 32)?;
-            s.w16(to + 16, 2)?;
-            s.w16(to + 18, 4)?;
-            s.w64(to + 24, addresses)?;
+            s.wp(to, data + 4 * count)?;
+            s.wp(to + word, to + 4 * word)?;
+            s.w16(to + 2 * word, 2)?;
+            s.w16(to + 2 * word + 2, 4)?;
+            s.wp(to + 3 * word, addresses)?;
         }
     }
     // Any number but 0 is a task's.
@@ -311,21 +355,23 @@ fn ping<S: Sys>(s: &S, address: u64, data: u64, size: u64, life: u64, time: u64)
 pub fn IcmpSendEcho<S: Sys>(s: &S, h: u64, address: u64, data: u64, size: u64, options: u64, to: u64, room: u64, time: u64) -> Answer {
     if object::get(s, h, EVENT).is_err() { return crate::k_base::fail(s, 6); }
     let (size, room) = (size & 0xFFFF, room & 0xFFFFFFFF);
-    if to == 0 || room < 40 + size { return crate::k_base::fail(s, if to == 0 { 87 } else { 122 }); }
+    // ICMP_ECHO_REPLY: the address of the data at 16, and behind it the options with an address of their own.
+    let whole = if s.small(to) { 28 } else { 40 };
+    if to == 0 || room < whole + size { return crate::k_base::fail(s, if to == 0 { 87 } else { 122 }); }
     s.span(to, room, WRITE)?;
     let from = if size == 0 { 0 } else { s.span(data, size, READ)? };
     let life = if options == 0 { 0 } else { s.r8(options)? };
     match ping(s, address & 0xFFFFFFFF, from, size, life, time & 0xFFFFFFFF) {
         Ok((who, status, passed, at, n, ttl)) => {
-            let n = least(n, least(room - 40, 0xFFFF));
-            s.clear(to, 40)?;
+            let n = least(n, least(room - whole, 0xFFFF));
+            s.clear(to, whole)?;
             s.w32(to, who)?;
             s.w32(to + 4, status)?;
             s.w32(to + 8, passed)?;
             s.w16(to + 12, n)?;
-            s.w64(to + 16, to + 40)?;
-            s.w8(to + 24, ttl)?;
-            if n != 0 { s.give(to + 40, at, n)?; }
+            s.wp(to + 16, to + whole)?;
+            s.w8(to + 16 + s.word(to), ttl)?;
+            if n != 0 { s.give(to + whole, at, n)?; }
             Ok(1)
         }
         Err(e) => crate::k_base::fail(s, e),
@@ -337,7 +383,7 @@ pub fn IcmpSendEcho2<S: Sys>(s: &S, h: u64, event: u64, _routine: u64, _context:
     Ok(n)
 }
 /// IcmpParseReplies: how many replies there are in the buffer: one, if it has one.
-pub fn IcmpParseReplies<S: Sys>(s: &S, to: u64, room: u64) -> Answer { if room & 0xFFFFFFFF < 40 { return Ok(0); } Ok(if s.r32(to)? != 0 { 1 } else { 0 }) }
+pub fn IcmpParseReplies<S: Sys>(s: &S, to: u64, room: u64) -> Answer { if room & 0xFFFFFFFF < s.part(0, 40, 28) { return Ok(0); } Ok(if s.r32(to)? != 0 { 1 } else { 0 }) }
 
 // The IP helper.
 
@@ -345,17 +391,17 @@ pub fn IcmpParseReplies<S: Sys>(s: &S, to: u64, room: u64) -> Answer { if room &
 /// waits for a change, which here never comes.
 pub fn NotifyAddrChange<S: Sys>(s: &S, handle: u64, overlapped: u64) -> Answer {
     if handle == 0 || overlapped == 0 { loop { crate::k_base::Sleep(s, 0x7FFFFFFF)?; } }
-    s.w64(overlapped, 0x103)?;
+    s.wp(overlapped, 0x103)?;
     // A handle that isn't to be closed, as the page says.
-    s.w64(handle, crate::k_process::kept(s, crate::k_process::MORE))?;
+    crate::layout::set_handle(s, handle, crate::k_process::kept(s, crate::k_process::MORE))?;
     Ok(997)
 }
 pub fn NotifyRouteChange<S: Sys>(s: &S, handle: u64, overlapped: u64) -> Answer { NotifyAddrChange(s, handle, overlapped) }
 /// CancelIPChangeNotify: the request ends with STATUS_CANCELLED.
 pub fn CancelIPChangeNotify<S: Sys>(s: &S, overlapped: u64) -> Answer {
-    if overlapped == 0 || s.r64(overlapped)? != 0x103 { return Ok(0); }
-    s.w64(overlapped, 0xC0000120)?;
-    let event = s.r64(overlapped + 24)?;
+    if overlapped == 0 || crate::layout::status(s, overlapped)? != 0x103 { return Ok(0); }
+    s.wp(overlapped, 0xC0000120)?;
+    let event = crate::layout::event(s, overlapped)?;
     if event != 0 { crate::k_base::SetEvent(s, event)?; }
     Ok(1)
 }
@@ -433,14 +479,123 @@ pub fn GetIfEntry<S: Sys>(s: &S, row: u64) -> Answer {
 /// The compartment of a thread: the first, the only one.
 pub fn GetCurrentThreadCompartmentId<S: Sys>(_s: &S) -> Answer { Ok(1) }
 pub fn SetCurrentThreadCompartmentId<S: Sys>(_s: &S, id: u64) -> Answer { Ok(if id & 0xFFFFFFFF == 1 { 0 } else { 87 }) }
-/// GetExtendedTcpTable and GetExtendedUdpTable: partial, tables without rows, as the Mac tells a program of others'
-/// connections only with privileges.
-pub fn GetExtendedTcpTable<S: Sys>(s: &S, to: u64, size: u64, _order: u64, family: u64, _class: u64, _reserved: u64) -> Answer {
-    if size == 0 || (family & 0xFFFFFFFF != 2 && family & 0xFFFFFFFF != 23) { return Ok(87); }
+
+// The tables of TCP connections and UDP sockets. Partial: those of the container's processes, as other programs of the Mac
+// aren't the program's business, without when each was made and by which module, and at most 1024 of them.
+
+// A row of host/sockets.c.
+const K_OWNER: u64 = 0;
+const K_FAMILY: u64 = 4;
+const K_STATE: u64 = 8;
+const K_PORT: u64 = 12;
+const K_OTHER_PORT: u64 = 16;
+const K_ADDRESS: u64 = 24;
+const K_OTHER: u64 = 40;
+const K_SIZE: u64 = 56;
+const MOST_ROWS: u64 = 1024;
+const MOST_OWNERS: u64 = 128;
+const LISTENS: u64 = 2;
+
+/// Every socket of this family that `which` takes: 0 those that listen, 1 the others, 2 all.
+fn sockets<S: Sys>(s: &S, udp: bool, family: u64, which: u64) -> (u64, u64) {
+    let owners = scratch(s, 16 * MOST_OWNERS);
+    let count = crate::peers::running(s, owners, MOST_OWNERS);
+    let rows = scratch(s, K_SIZE * MOST_ROWS);
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < count && n < MOST_ROWS {
+        let (host, number) = (peek(owners + 16 * i), peek(owners + 16 * i + 8));
+        i += 1;
+        let got = s.net(crate::winsock::NET_SOCKETS_OF, host, if udp { 1 } else { 0 }, rows + K_SIZE * n, MOST_ROWS - n, 0, 0).unwrap_or(0);
+        let (from, end) = (n, n + got);
+        let mut k = from;
+        while k < end {
+            let r = rows + K_SIZE * k;
+            k += 1;
+            if peek32(r + K_FAMILY) != family { continue; }
+            if !udp && which != 2 && (peek32(r + K_STATE) == LISTENS) != (which == 0) { continue; }
+            poke32(r + K_OWNER, number);
+            if r != rows + K_SIZE * n { copy(rows + K_SIZE * n, r, K_SIZE); }
+            n += 1;
+        }
+    }
+    (rows, n)
+}
+/// Whether a row comes after another in an ordered table: by address, port, and those of the other end.
+fn after(a: u64, b: u64) -> bool {
+    for (at, size) in [(K_ADDRESS, 16u64), (K_PORT, 2), (K_OTHER, 16), (K_OTHER_PORT, 2)].iter() {
+        let mut i = 0u64;
+        while i < *size {
+            let (x, y) = (peek8(a + *at + i), peek8(b + *at + i));
+            if x != y { return x > y; }
+            i += 1;
+        }
+    }
+    false
+}
+fn order_rows(rows: u64, n: u64, t: u64) {
+    let mut i = 1u64;
+    while i < n {
+        copy(t, rows + K_SIZE * i, K_SIZE);
+        let mut j = i;
+        while j > 0 && after(rows + K_SIZE * (j - 1), t) { copy(rows + K_SIZE * j, rows + K_SIZE * (j - 1), K_SIZE); j -= 1; }
+        copy(rows + K_SIZE * j, t, K_SIZE);
+        i += 1;
+    }
+}
+/// `kind` is 0 for the plain rows, 1 for those with the owner's number and 2 for those with its module.
+fn socket_table<S: Sys>(s: &S, to: u64, size: u64, order: u64, family: u64, udp: bool, which: u64, kind: u64) -> Answer {
+    let family = family & 0xFFFFFFFF;
+    if size == 0 || (family != 2 && family != 23) { return Ok(87); }
+    // The plain tables are IPv4's.
+    if family == 23 && kind == 0 { return Ok(50); }
+    let (rows, n) = sockets(s, udp, family, which);
+    if order & 0xFF != 0 { order_rows(rows, n, scratch(s, K_SIZE)); }
+    let v6 = family == 23;
+    // How long a row is, and where in it the owner is; the time and what the module is come after it.
+    let (each, owner) = match (udp, v6, kind) {
+        (false, false, 0) => (20, 0), (false, false, 1) => (24, 20), (false, false, _) => (160, 20),
+        (false, true, 1) => (56, 52), (false, true, _) => (192, 52),
+        (true, false, 0) => (8, 0), (true, false, 1) => (12, 8), (true, false, _) => (160, 8),
+        (true, true, 1) => (28, 24), (true, true, _) => (176, 24),
+    };
+    let first = if kind == 2 { 8 } else { 4 };
     let had = s.r32(size)?;
-    s.w32(size, 4)?;
-    if to == 0 || had < 4 { return Ok(122); }
-    s.w32(to, 0)?;
+    let needed = first + each * n;
+    s.w32(size, needed)?;
+    if to == 0 || had < needed { return Ok(122); }
+    let b = scratch(s, needed);
+    fill(b, 0, needed);
+    poke32(b, n);
+    let mut i = 0u64;
+    while i < n {
+        let (r, p) = (rows + K_SIZE * i, b + first + each * i);
+        i += 1;
+        let words: &[(u64, u64)] = match (udp, v6) {
+            (false, false) => &[(0, K_STATE), (4, K_ADDRESS), (8, K_PORT), (12, K_OTHER), (16, K_OTHER_PORT)],
+            (false, true) => &[(20, K_PORT), (44, K_OTHER_PORT), (48, K_STATE)],
+            (true, false) => &[(0, K_ADDRESS), (4, K_PORT)],
+            (true, true) => &[(20, K_PORT)],
+        };
+        for (at, from) in words.iter() { poke32(p + *at, peek32(r + *from)); }
+        if v6 { copy(p, r + K_ADDRESS, 16); if !udp { copy(p + 24, r + K_OTHER, 16); } }
+        // A socket that listens has no other end.
+        if !udp && peek32(r + K_STATE) == LISTENS && !v6 { poke32(p + 12, 0); poke32(p + 16, 0); }
+        if kind != 0 { poke32(p + owner, peek32(r + K_OWNER)); }
+    }
+    s.give(to, b, needed)?;
     Ok(0)
 }
-pub fn GetExtendedUdpTable<S: Sys>(s: &S, to: u64, size: u64, order: u64, family: u64, class: u64, reserved: u64) -> Answer { GetExtendedTcpTable(s, to, size, order, family, class, reserved) }
+/// The classes of TCP: listeners, connections and all, in plain rows 0 to 2, with the owner 3 to 5 and its module 6 to 8.
+pub fn GetExtendedTcpTable<S: Sys>(s: &S, to: u64, size: u64, order: u64, family: u64, class: u64, _reserved: u64) -> Answer {
+    let c = class & 0xFFFFFFFF;
+    if c > 8 { return Ok(87); }
+    socket_table(s, to, size, order, family, false, c % 3, c / 3)
+}
+pub fn GetExtendedUdpTable<S: Sys>(s: &S, to: u64, size: u64, order: u64, family: u64, class: u64, _reserved: u64) -> Answer {
+    let c = class & 0xFFFFFFFF;
+    if c > 2 { return Ok(87); }
+    socket_table(s, to, size, order, family, true, 2, c)
+}
+pub fn GetTcpTable<S: Sys>(s: &S, to: u64, size: u64, order: u64) -> Answer { socket_table(s, to, size, order, 2, false, 2, 0) }
+pub fn GetUdpTable<S: Sys>(s: &S, to: u64, size: u64, order: u64) -> Answer { socket_table(s, to, size, order, 2, true, 2, 0) }

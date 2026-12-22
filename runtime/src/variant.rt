@@ -66,6 +66,10 @@ pub fn size_of(kind: u64) -> u64 {
         _ => 0,
     }
 }
+/// Whether a type's value is a pointer.
+pub fn is_pointer(kind: u64) -> bool { kind == BSTR || kind == DISPATCH || kind == UNKNOWN || kind & (ARRAY | BYREF) != 0 }
+/// The size of a type's value where the program has it: a 32-bit one's pointers have 4 bytes, and a VARIANT 16.
+pub fn size_in<S: Sys>(s: &S, kind: u64) -> u64 { if s.narrow() && is_pointer(kind) { 4 } else if kind == VARIANT { variant_size(s) } else { size_of(kind) } }
 fn signed_to(v: u64, size: u64) -> u64 { match size { 1 => if v & 0x80 != 0 { v | 0xFFFFFFFFFFFFFF00 } else { v & 0xFF }, 2 => if v & 0x8000 != 0 { v | 0xFFFFFFFFFFFF0000 } else { v & 0xFFFF }, 4 => signed32(v), _ => v } }
 fn is_signed(kind: u64) -> bool { match kind { I1 | I2 | I4 | I8 | INT | BOOL | CY => true, _ => false } }
 /// The numbers of a type's bits as a register has them: extended by their sign, or by zeros.
@@ -343,7 +347,7 @@ pub fn load<S: Sys>(s: &S, kind: u64, at: u64) -> Result<Result<Value, u64>, Fau
         1 => s.r8(at)?,
         2 => s.r16(at)?,
         4 => s.r32(at)?,
-        8 => s.r64(at)?,
+        8 => if is_pointer(kind) { word(s, at)? } else { s.r64(at)? },
         16 => return Ok(match decimal::load(s.span(at, 16, READ)?) { Some(d) => Ok(dec_value(d)), None => Err(E_INVALIDARG) }),
         _ => return Ok(Err(BAD_TYPE)),
     };
@@ -355,7 +359,7 @@ pub fn save<S: Sys>(s: &S, v: Value, at: u64) -> Result<(), Fault> {
         1 => s.w8(at, v.bits),
         2 => s.w16(at, v.bits),
         4 => s.w32(at, v.bits),
-        8 => s.w64(at, v.bits),
+        8 => if is_pointer(v.kind) { put_word(s, at, v.bits) } else { s.w64(at, v.bits) },
         _ => { decimal::save(s.span(at, 16, WRITE)?, v.dec); Ok(()) }
     }
 }
@@ -369,13 +373,13 @@ pub fn put<S: Sys>(s: &S, to: u64, v: Value) -> Result<(), Fault> {
 pub fn inside<S: Sys>(s: &S, v: u64) -> Result<(u64, u64), Fault> {
     let kind = s.r16(v)?;
     if kind == (BYREF | VARIANT) {
-        let p = s.r64(v + 8)?;
+        let p = word(s, v + 8)?;
         let k = s.r16(p)?;
         // One of these leads no further.
         if k == (BYREF | VARIANT) { return Ok((k, p)); }
         return inside(s, p);
     }
-    if kind & BYREF != 0 { return Ok((kind & !BYREF, s.r64(v + 8)?)); }
+    if kind & BYREF != 0 { return Ok((kind & !BYREF, word(s, v + 8)?)); }
     Ok((kind, if kind == DECIMAL { v } else { v + 8 }))
 }
 /// IDispatch's value, its member DISPID_VALUE, into a VARIANT of the program's that is empty.
@@ -415,13 +419,13 @@ pub fn VariantClear<S: Sys>(s: &S, v: u64) -> Answer {
     s.span(v, 8, WRITE)?;
     if !allowed(kind) { return Ok(BAD_TYPE); }
     if kind & BYREF == 0 {
-        let p = if kind >= 2 { s.r64(v + 8)? } else { 0 };
+        let p = if kind >= 2 { word(s, v + 8)? } else { 0 };
         if kind & ARRAY != 0 {
             let done = crate::safearray::SafeArrayDestroy(s, p)?;
             if failed(done) { return Ok(done); }
         } else if kind == BSTR { SysFreeString(s, p)?; }
         else if kind == DISPATCH || kind == UNKNOWN { s.w16(v, 0)?; release(s, p)?; }
-        else if kind == RECORD { crate::safearray::clear_record(s, s.r64(v + 16)?, p)?; }
+        else if kind == RECORD { crate::safearray::clear_record(s, word(s, second(s, v))?, p)?; }
     }
     s.w16(v, 0)?;
     Ok(S_OK)
@@ -430,19 +434,19 @@ pub fn VariantClear<S: Sys>(s: &S, v: u64) -> Answer {
 fn copy_value<S: Sys>(s: &S, to: u64, kind: u64, at: u64, record: u64) -> Answer {
     if kind & ARRAY != 0 {
         s.w64(to + 8, 0)?;
-        let done = crate::safearray::SafeArrayCopy(s, s.r64(at)?, to + 8)?;
+        let done = crate::safearray::SafeArrayCopy(s, word(s, at)?, to + 8)?;
         if !failed(done) { s.w16(to, kind)?; }
         return Ok(done);
     }
     match kind {
         EMPTY | NULL => {}
         BSTR => {
-            let b = s.r64(at)?;
+            let b = word(s, at)?;
             let c = if b == 0 { 0 } else { SysAllocStringByteLen(s, b, SysStringByteLen(s, b)?)? };
             if b != 0 && c == 0 { return Ok(E_OUTOFMEMORY); }
-            s.w64(to + 8, c)?;
+            put_word(s, to + 8, c)?;
         }
-        DISPATCH | UNKNOWN => { let o = s.r64(at)?; add_ref(s, o)?; s.w64(to + 8, o)?; }
+        DISPATCH | UNKNOWN => { let o = word(s, at)?; add_ref(s, o)?; put_word(s, to + 8, o)?; }
         RECORD => {
             let done = crate::safearray::copy_record(s, record, at, to)?;
             if failed(done) { return Ok(done); }
@@ -462,11 +466,12 @@ pub fn VariantCopy<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
     if to == from { return Ok(S_OK); }
     let kind = s.r16(from)?;
     if !allowed(kind) { return Ok(BAD_TYPE); }
-    s.span(from, 24, READ)?;
+    let size = variant_size(s);
+    s.span(from, size, READ)?;
     let done = VariantClear(s, to)?;
     if failed(done) { return Ok(done); }
-    if kind & BYREF != 0 { let p = s.span(from, 24, READ)?; s.give(to, p, 24)?; return Ok(S_OK); }
-    copy_value(s, to, kind, if kind == DECIMAL { from } else { from + 8 }, s.r64(from + 16)?)
+    if kind & BYREF != 0 { let p = s.span(from, size, READ)?; s.give(to, p, size)?; return Ok(S_OK); }
+    copy_value(s, to, kind, if kind == DECIMAL { from } else { from + 8 }, word(s, second(s, from))?)
 }
 /// A copy with what VT_BYREF leads to.
 pub fn VariantCopyInd<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
@@ -480,10 +485,10 @@ pub fn VariantCopyInd<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
     let r = room(s, 24);
     if r == 0 { return Ok(E_OUTOFMEMORY); }
     s.w64(r, 0)?;
-    let owner = if of == RECORD { s.r64(from + 16)? } else { 0 };
+    let owner = if of == RECORD { word(s, second(s, from))? } else { 0 };
     let mut done = if of == VARIANT { VariantCopy(s, r, at)? } else { copy_value(s, r, of, if of == RECORD { from + 8 } else { at }, owner)? };
     if !failed(done) { done = VariantClear(s, to)?; }
-    if !failed(done) { let p = s.span(r, 24, READ)?; s.give(to, p, 24)?; } else { VariantClear(s, r)?; }
+    if !failed(done) { let p = s.span(r, variant_size(s), READ)?; s.give(to, p, variant_size(s))?; } else { VariantClear(s, r)?; }
     free(s, r);
     Ok(done)
 }
@@ -492,13 +497,13 @@ fn change<S: Sys>(s: &S, to: u64, kind: u64, at: u64, target: u64, flags: u64) -
     if kind == target { return copy_value(s, to, kind, at, 0); }
     if kind & ARRAY != 0 || target & ARRAY != 0 {
         // Bytes and a text of the same bytes.
-        if kind == (ARRAY | UI1) && target == BSTR { let done = crate::safearray::BstrFromVector(s, s.r64(at)?, to + 8)?; if !failed(done) { s.w16(to, BSTR)?; } return Ok(done); }
-        if kind == BSTR && target == (ARRAY | UI1) { let done = crate::safearray::VectorFromBstr(s, s.r64(at)?, to + 8)?; if !failed(done) { s.w16(to, target)?; } return Ok(done); }
+        if kind == (ARRAY | UI1) && target == BSTR { let done = crate::safearray::BstrFromVector(s, word(s, at)?, to + 8)?; if !failed(done) { s.w16(to, BSTR)?; } return Ok(done); }
+        if kind == BSTR && target == (ARRAY | UI1) { let done = crate::safearray::VectorFromBstr(s, word(s, at)?, to + 8)?; if !failed(done) { s.w16(to, target)?; } return Ok(done); }
         return Ok(MISMATCH);
     }
     if target == NULL || kind == NULL { return Ok(MISMATCH); }
     if target == EMPTY { s.w64(to, 0)?; return Ok(S_OK); }
-    if kind == DISPATCH || kind == UNKNOWN { return change_object(s, to, kind, s.r64(at)?, target, flags); }
+    if kind == DISPATCH || kind == UNKNOWN { return change_object(s, to, kind, word(s, at)?, target, flags); }
     if target == DISPATCH || target == UNKNOWN || target == VARIANT || target == ERROR { return Ok(MISMATCH); }
     if size_of(target) == 0 { return Ok(BAD_TYPE); }
     if kind == EMPTY {
@@ -509,7 +514,7 @@ fn change<S: Sys>(s: &S, to: u64, kind: u64, at: u64, target: u64, flags: u64) -
     }
     if kind == ERROR || kind == RECORD { return Ok(MISMATCH); }
     if kind == BSTR {
-        let w = bstr_text(s, s.r64(at)?)?;
+        let w = bstr_text(s, word(s, at)?)?;
         return Ok(match from_text(s, w, target) { Ok(v) => { put(s, to, v)?; S_OK } Err(e) => e });
     }
     let v = match load(s, kind, at)? { Ok(v) => v, Err(e) => return Ok(e) };
@@ -518,7 +523,7 @@ fn change<S: Sys>(s: &S, to: u64, kind: u64, at: u64, target: u64, flags: u64) -
         if let Err(e) = put_value(s, &mut b, v, flags & (ALPHA_BOOL | 0x10) != 0, 0) { return Ok(e); }
         let w = b.done();
         let t = new_bstr(s, w)?;
-        s.w64(to + 8, t)?;
+        put_word(s, to + 8, t)?;
         s.w16(to, BSTR)?;
         return Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK });
     }
@@ -528,7 +533,7 @@ fn change_object<S: Sys>(s: &S, to: u64, kind: u64, o: u64, target: u64, flags: 
     if target == UNKNOWN || target == DISPATCH {
         let p = query(s, o, if target == UNKNOWN { IUNKNOWN } else { (0x20400, C0) })?;
         if p == 0 && o != 0 { return Ok(if target == DISPATCH { E_NOINTERFACE } else { MISMATCH }); }
-        s.w64(to + 8, p)?;
+        put_word(s, to + 8, p)?;
         s.w16(to, target)?;
         return Ok(S_OK);
     }
@@ -557,7 +562,7 @@ pub fn VariantChangeTypeEx<S: Sys>(s: &S, to: u64, from: u64, _locale: u64, flag
     let mut done = change(s, r, kind, at, target, flags & 0xFFFF)?;
     // Only a conversion that went well touches the target.
     if !failed(done) { done = VariantClear(s, to)?; }
-    if !failed(done) { let p = s.span(r, 24, READ)?; s.give(to, p, 24)?; } else { VariantClear(s, r)?; }
+    if !failed(done) { let p = s.span(r, variant_size(s), READ)?; s.give(to, p, variant_size(s))?; } else { VariantClear(s, r)?; }
     free(s, r);
     Ok(done)
 }
@@ -588,7 +593,7 @@ pub fn give_object<S: Sys>(s: &S, o: u64, target: u64, to: u64) -> Answer {
     s.w64(r, 0)?;
     let done = change_object(s, r, DISPATCH, o, target, 0)?;
     if !failed(done) {
-        if target == BSTR { let b = s.r64(r + 8)?; s.w64(to, b)?; }
+        if target == BSTR { let b = word(s, r + 8)?; put_word(s, to, b)?; }
         else { let at = if target == DECIMAL { r } else { r + 8 }; if let Ok(v) = load(s, target, at)? { save(s, v, to)?; } }
     }
     free(s, r);
@@ -597,12 +602,12 @@ pub fn give_object<S: Sys>(s: &S, o: u64, target: u64, to: u64) -> Answer {
 /// A number's text as a new BSTR.
 pub fn give_bstr<S: Sys>(s: &S, v: Value, flags: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     let mut b = Buffer::new(s);
     if let Err(e) = put_value(s, &mut b, v, true, flags) { return Ok(e); }
     let w = b.done();
     let t = new_bstr(s, w)?;
-    s.w64(to, t)?;
+    put_word(s, to, t)?;
     Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
 }
 /// A DECIMAL behind a pointer.

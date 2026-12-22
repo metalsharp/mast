@@ -12,7 +12,7 @@
 namespace d2 {
 
 void desktop_dpi(float *x, float *y) {
-    uint64_t v = user("GetDpiForSystem");
+    uint64_t v = user("GetDpiForSystem", "I");
     if (v < 24 || v > 1000) v = 96;
     if (x) *x = float(v);
     if (y) *y = float(v);
@@ -79,8 +79,8 @@ class DcBacking final : public Backing {
     bool blit(bool in) {
         int w = box.right - box.left, h = box.bottom - box.top;
         if (!picture.pixels && !picture.make(w, h)) return false;
-        bool done = in ? gdi("BitBlt", picture.dc, 0, 0, w, h, dc, box.left, box.top, 0x00CC0020) : gdi("BitBlt", dc, box.left, box.top, w, h, picture.dc, 0, 0, 0x00CC0020);
-        gdi("GdiFlush");
+        bool done = in ? gdi("BitBlt", "ikiiiikiiI", picture.dc, 0, 0, w, h, dc, box.left, box.top, 0x00CC0020) : gdi("BitBlt", "ikiiiikiiI", dc, box.left, box.top, w, h, picture.dc, 0, 0, 0x00CC0020);
+        gdi("GdiFlush", "i");
         return done;
     }
 public:
@@ -301,7 +301,7 @@ public:
         return as(bitmap_of(root.get(), size, from_, pitch, from(p), &b), b, out);
     }
     HRESULT CreateBitmapFromWicBitmap(IWICBitmapSource *s, const D2D_BITMAP_PROPERTIES *p, ID2D1Bitmap **out) override { if (!out) return E_INVALIDARG; ID2D1Bitmap1 *b = nullptr; return as(bitmap_of_wic(root.get(), s, from(p), &b), b, out); }
-    HRESULT CreateSharedBitmap(const GUID &iid, void *data, const D2D_BITMAP_PROPERTIES *p, ID2D1Bitmap **out) override { Properties h = from(p); return shared_bitmap(root.get(), iid, data, p ? &h : nullptr, out); }
+    HRESULT CreateSharedBitmap(const GUID &iid, IUnknown *data, const D2D_BITMAP_PROPERTIES *p, ID2D1Bitmap **out) override { Properties h = from(p); return shared_bitmap(root.get(), iid, data, p ? &h : nullptr, out); }
     HRESULT CreateBitmapBrush(ID2D1Bitmap *b, const D2D_BITMAP_BRUSH_PROPERTIES *p, const D2D_BRUSH_PROPERTIES *q, ID2D1BitmapBrush **out) override { if (!out) return E_INVALIDARG; *out = new_bitmap_brush(root.get(), b, p, q); return S_OK; }
     HRESULT CreateSolidColorBrush(const D2D_COLOR *c, const D2D_BRUSH_PROPERTIES *p, ID2D1SolidColorBrush **out) override { if (!out) return E_INVALIDARG; *out = nullptr; if (!c) return E_INVALIDARG; *out = new_solid(root.get(), *c, p); return S_OK; }
     HRESULT CreateGradientStopCollection(const D2D_GRADIENT_STOP *s, UINT n, UINT gamma, UINT extend, ID2D1GradientStopCollection **out) override {
@@ -517,7 +517,7 @@ public:
     }
 
     // A DC for GDI, between BeginDraw and EndDraw.
-    HRESULT GetDC(UINT mode, HANDLE *out) override {
+    HRESULT GetDC(UINT mode, mbi::out<HANDLE> out) override {
         if (!out || mode > 1) return E_INVALIDARG;
         *out = 0;
         Hold h(root.get());
@@ -536,7 +536,7 @@ public:
     HRESULT ReleaseDC(const RECT *changed) override {
         Hold h(root.get());
         if (!lent) return D2DERR_WRONG_STATE;
-        gdi("GdiFlush");
+        gdi("GdiFlush", "i");
         auto &r = *bitmap->raster;
         int w = int(r.width), height = int(r.height);
         RECT c = changed ? RECT{ std::clamp(changed->left, 0, w), std::clamp(changed->top, 0, height), std::clamp(changed->right, 0, w), std::clamp(changed->bottom, 0, height) } : RECT{ 0, 0, w, height };
@@ -622,7 +622,7 @@ public:
     HRESULT InvalidateEffectInputRectangle(ID2D1Effect *e, UINT input, const D2D_RECT *r) override { return e && r && input < e->GetInputCount() ? S_OK : E_INVALIDARG; }
     HRESULT GetEffectInvalidRectangleCount(ID2D1Effect *e, UINT *n) override { if (!e || !n) return E_INVALIDARG; *n = 0; return S_OK; }
     HRESULT GetEffectInvalidRectangles(ID2D1Effect *e, D2D_RECT *out, UINT n) override { if (!e || (n && !out)) return E_INVALIDARG; for (UINT i = 0; i < n; i++) out[i] = {}; return S_OK; }
-    HRESULT GetEffectRequiredInputRectangles(ID2D1Effect *e, const D2D_RECT *of, const D2D_EFFECT_INPUT *inputs, D2D_RECT *out, UINT n) override {
+    HRESULT GetEffectRequiredInputRectangles(ID2D1Effect *e, const D2D_RECT *of, mbi::in<D2D_EFFECT_INPUT, mbi::times(5)> inputs, D2D_RECT *out, UINT n) override {
         if (!e || !inputs || !out) return E_INVALIDARG;            // `of` nothing is the whole of it
         for (UINT i = 0; i < n; i++) out[i] = d2(inputs[i].effect ? effect_input_bounds(inputs[i].effect, inputs[i].inputIndex, scale()) : CGRectNull);
         return S_OK;
@@ -653,7 +653,7 @@ public:
     HRESULT CreateGradientMesh(const void *, UINT, ID2D1GradientMesh **out) override { if (out) *out = nullptr; MISSING("ID2D1DeviceContext2::CreateGradientMesh"); return E_NOTIMPL; }
     HRESULT CreateImageSourceFromWic(IWICBitmapSource *s, UINT, UINT alpha, ID2D1ImageSourceFromWic **out) override { return new_image_source(root.get(), s, alpha, out); }
     HRESULT CreateLookupTable3D(UINT, const UINT *, const BYTE *, UINT, const UINT *, ID2D1LookupTable3D **out) override { if (out) *out = nullptr; MISSING("ID2D1DeviceContext2::CreateLookupTable3D"); return E_NOTIMPL; }
-    HRESULT CreateImageSourceFromDxgi(void *const *, UINT, UINT, UINT, ID2D1ImageSource **out) override { if (out) *out = nullptr; MISSING("ID2D1DeviceContext2::CreateImageSourceFromDxgi"); return E_NOTIMPL; }
+    HRESULT CreateImageSourceFromDxgi(mbi::in<IUnknown *, mbi::times(2)> , UINT, UINT, UINT, ID2D1ImageSource **out) override { if (out) *out = nullptr; MISSING("ID2D1DeviceContext2::CreateImageSourceFromDxgi"); return E_NOTIMPL; }
     HRESULT GetGradientMeshWorldBounds(ID2D1GradientMesh *, D2D_RECT *out) override { if (out) *out = {}; return E_INVALIDARG; }
     void DrawInk(ID2D1Ink *ink, ID2D1Brush *brush, ID2D1InkStyle *style) override {
         Hold h(root.get());
@@ -742,8 +742,8 @@ HRESULT TextDrawer::DrawGlyphRun(void *, float x, float y, UINT measuring, const
         Ref<IDWriteColorGlyphRunEnumerator1> hold_e(e);
         BOOL more = 0;
         while (e->MoveNext(&more) >= 0 && more) {
-            const DWRITE_COLOR_GLYPH_RUN1 *c = nullptr;
-            if (e->GetCurrentRun_1(&c) < 0) break;
+            const DWRITE_COLOR_GLYPH_RUN1 *c = dw::color_run(e);
+            if (!c) break;
             Ref<ID2D1SolidColorBrush> own;
             if (c->paletteIndex != 0xFFFF) own = new_solid(t.root.get(), c->runColor, nullptr);
             t.DrawGlyphRun_1({ c->baselineOriginX, c->baselineOriginY }, &c->glyphRun, nullptr, own ? own.get() : b, measuring);

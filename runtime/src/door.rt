@@ -1,0 +1,525 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What processes of a container do for each other. An object is described so that another process can have it too: a
+//! file goes as the host's descriptor, and an event, a mutex, a semaphore or a section as the memory that both map from
+//! then on. A new process gets the handles it inherits so, see `child`. For the rest each process has a door, a socket in the
+//! session folder with a thread that answers: it takes and gives handles for DuplicateHandle, and does for another process
+//! what ReadProcessMemory, WriteProcessMemory, VirtualAllocEx, NtMapViewOfSection and their kin ask. The door of a process
+//! opens when another started it, or when it starts one.
+
+use crate::effects::*;
+use crate::file::{self, ACCESS, DEVICE, FD, SEEKS, STATE};
+use crate::mac::Mac;
+use crate::object::{self, COUNT, EVENT, FILE, MUTANT, NUMBER, PROCESS_OBJECT, SECTION, SEMAPHORE, SIGNAL, TOKEN, TYPE};
+use crate::own::{Buffer, Wide, copy, fill, keep, scratch};
+use crate::path::{CONSOLE_IN, CONSOLE_OUT, NULL_DEVICE, PIPE_DEVICE, SOCKET_DEVICE};
+use crate::state::*;
+use crate::status::*;
+use crate::vm;
+use crate::winsock::{NET_FLAGS, NET_POLL, NET_RECEIVE_MESSAGE, NET_SEND_MESSAGE};
+
+/// No descriptor.
+pub const NO_FD: u64 = 0xFFFFFFFF;
+
+// A description: these words, and then the units of the object's name, or what a token is. The high half of the type is the
+// access of the handle it is of, see `object::grant`.
+const D_SIZE: u64 = 0;
+const D_TYPE: u64 = 8;
+const D_A: u64 = 16;
+const D_B: u64 = 24;
+const D_C: u64 = 32;
+const D_D: u64 = 40;
+const D_E: u64 = 48;
+/// The name of its file in the session folder, 24 bytes, or zeros.
+const D_HOST: u64 = 56;
+const D_COUNT: u64 = 80;
+const D_NAME: u64 = 88;
+
+/// Adds the description of an object to `b`, and gives the descriptor that goes with it, or NO_FD. None for one that only
+/// its own process can have: a thread, a folder, a completion port, a key of the registry, a timer or a job.
+pub fn describe<S: Sys>(s: &S, o: u64, b: &mut Buffer<S>) -> Option<u64> {
+    let kind = peek(o + TYPE);
+    let mut w = [0u64; 5];
+    let mut host = 0u64;
+    let mut name = Wide { at: 0, count: 0 };
+    let mut fd = NO_FD;
+    if kind == FILE {
+        let (device, state) = (peek(o + DEVICE), peek(o + STATE));
+        if state & file::IS_FOLDER != 0 { return None; }
+        if device != NULL_DEVICE {
+            if device != 0 && device != CONSOLE_IN && device != CONSOLE_OUT && device != PIPE_DEVICE && device != SOCKET_DEVICE { return None; }
+            if peek(o + FD) >= NO_FD { return None; }
+            fd = peek(o + FD);
+        }
+        if device == 0 { share_place(s, o); }
+        w = [device, peek(o + ACCESS), peek(o + STATE) & (SEEKS | file::STANDARD_STREAM), 0, 0];
+        if device == PIPE_DEVICE { let (how, left) = crate::named_pipe::given(o); w[3] = how; w[4] = left; }
+        if device == 0 || device == PIPE_DEVICE { name = Wide { at: peek(o + file::FULL), count: peek(o + file::FULL + 8) }; }
+    } else if kind == EVENT || kind == MUTANT || kind == SEMAPHORE {
+        let (file, own) = crate::shared_object::given(s, o)?;
+        fd = file;
+        host = own;
+        name = Wide { at: peek(o + object::NAME), count: peek(o + object::NAME + 8) };
+    } else if kind == SECTION {
+        let (file, own, size, protect, access) = crate::k_base::section_given(o)?;
+        fd = file;
+        host = own;
+        w = [size, protect, access, crate::k_base::section_sealed(o), 0];
+        name = Wide { at: peek(o + object::NAME), count: peek(o + object::NAME + 8) };
+    } else if kind == PROCESS_OBJECT {
+        w[0] = if crate::child::other(o) { peek(o + NUMBER) } else { s.id() & !3 };
+    } else if kind == TOKEN {
+        let mut more = Buffer::new(s);
+        crate::token::pack(o, &mut more);
+        name = Wide { at: more.at, count: more.size / 2 };
+    } else { return None; }
+    b.u64(D_NAME + 2 * name.count);
+    b.u64(kind);
+    for i in 0..5usize { b.u64(w[i]); }
+    if host != 0 { b.bytes(host, 24); } else { for _ in 0..3u64 { b.u64(0); } }
+    b.u64(name.count);
+    b.wide(name);
+    Some(fd)
+}
+/// Notes a handle's access in the description at `d`, and gives a new handle the one that is noted.
+pub fn note_grant(d: u64, grant: u64) { poke(d + D_TYPE, (peek(d + D_TYPE) & 0xFFFFFFFF) | (grant << 32)); }
+pub fn take_grant<S: Sys>(s: &S, d: u64, h: u64) { object::set_grant(s, h, peek(d + D_TYPE) >> 32); }
+/// A file that two processes have keeps its place in the host's descriptor, as they share it.
+pub fn share_place<S: Sys>(s: &S, o: u64) {
+    let state = peek(o + STATE);
+    if state & SEEKS != 0 && state & (file::STANDARD_STREAM | file::HOST_POSITION) == 0 {
+        let _ = s.seek(peek(o + FD), peek(o + file::POSITION), 0);
+        poke(o + STATE, state | file::HOST_POSITION);
+    }
+}
+
+/// Whether a description fits into the bytes that it came with.
+fn sound(d: u64, room: u64) -> bool { room >= D_NAME && peek(d + D_COUNT) < 0x10000 && peek(d + D_SIZE) == D_NAME + 2 * peek(d + D_COUNT) && peek(d + D_SIZE) <= room }
+
+/// The object of a description from another process, with the descriptor that came with it, which it takes over. It has no
+/// handle yet. 0 if it can't be.
+pub fn build<S: Sys>(s: &S, d: u64, fd: u64) -> u64 {
+    let kind = peek(d + D_TYPE) & 0xFFFFFFFF;
+    let name = Wide { at: d + D_NAME, count: peek(d + D_COUNT) };
+    // One by this name that the process has already is the same.
+    if name.count != 0 && kind != FILE && kind != TOKEN {
+        if let Some(o) = object::named(s, name) { if peek(o + TYPE) == kind { if fd != NO_FD { s.close(fd); } return o; } }
+    }
+    let own = if peek8(d + D_HOST) != 0 { d + D_HOST } else { 0 };
+    if kind == FILE {
+        let device = peek(d + D_A);
+        if device != NULL_DEVICE && fd == NO_FD { return 0; }
+        if device == SOCKET_DEVICE { return crate::winsock::adopted(s, fd, 2); }
+        let o = if device == PIPE_DEVICE { crate::named_pipe::taken(fd, peek(d + D_B), peek(d + D_D), peek(d + D_E)) } else {
+            let o = object::new(FILE);
+            poke(o + ACCESS, peek(d + D_B));
+            poke(o + file::SHARE, 7);
+            if device == NULL_DEVICE { poke(o + DEVICE, NULL_DEVICE); return o; }
+            poke(o + FD, fd);
+            if s.terminal(fd) { poke(o + DEVICE, if peek(d + D_B) & file::WRITE_DATA != 0 { CONSOLE_OUT } else { CONSOLE_IN }); }
+            let state = peek(d + D_C);
+            poke(o + STATE, state | if state & SEEKS != 0 { file::HOST_POSITION } else { 0 });
+            o
+        };
+        if name.count != 0 {
+            let kept = crate::own::keep_wide(name);
+            poke(o + file::FULL, kept.at);
+            poke(o + file::FULL + 8, kept.count);
+        }
+        return o;
+    }
+    if kind == EVENT || kind == MUTANT || kind == SEMAPHORE {
+        if fd == NO_FD { return 0; }
+        let o = crate::shared_object::taken(s, kind, fd, own);
+        if o != 0 { object::set_name(o, name); }
+        return o;
+    }
+    if kind == SECTION {
+        if fd == NO_FD { return 0; }
+        let o = crate::k_base::section_taken(s, fd, own, peek(d + D_A), peek(d + D_B), peek(d + D_C));
+        object::set_name(o, name);
+        if peek(d + D_D) != 0 { crate::k_base::seal_section(o); }
+        return o;
+    }
+    if kind == PROCESS_OBJECT {
+        let number = peek(d + D_A);
+        if number == s.id() & !3 { return peek(s.p(HANDLES)); }
+        let child = crate::child::by_number(s, number);
+        if child != 0 { return child; }
+        return match crate::peers::open(s, number) { Some(o) => o, None => 0 };
+    }
+    if kind == TOKEN { return crate::token::unpack(name.at, 2 * name.count); }
+    0
+}
+/// A handle for an object that `build` made, which goes if there can't be one.
+fn hold<S: Sys>(s: &S, o: u64, inherit: bool) -> Result<u64, u64> {
+    if o == 0 { return Err(ACCESS_DENIED); }
+    match crate::nt::open_handle(s, o) {
+        Ok(h) => { if inherit { let _ = object::set_flags(s, h, 1, 1); } Ok(h) }
+        Err(e) => { if peek(o + COUNT) == 0 { poke(o + COUNT, 1); object::release(s, o); } Err(e) }
+    }
+}
+
+// The door.
+
+/// A record for `child::watch` of this kind is the door's.
+pub const DOOR: u64 = 6;
+/// Among the settings of `k_process`: the door's socket and 1, and its lock.
+const SOCKET: u64 = 1520;
+const LOCK: u64 = 1528;
+
+// What is asked. A request is its size, the number of these, seven words and what more there is; an answer its size, a
+// status, four words and what more there is. Either may come with a descriptor.
+const TAKE: u64 = 1;
+const GIVE: u64 = 2;
+const CLOSE: u64 = 3;
+const LOOK: u64 = 4;
+const PUT: u64 = 5;
+const ALLOCATE: u64 = 6;
+const FREE: u64 = 7;
+const PROTECT: u64 = 8;
+const QUERY: u64 = 9;
+const MAP: u64 = 10;
+const UNMAP: u64 = 11;
+const TELL: u64 = 12;
+const AS: u64 = 13;
+const REQUEST: u64 = 72;
+const ANSWER: u64 = 48;
+/// The most that one request or answer has: longer memory goes in parts.
+const PART: u64 = 0x100000;
+/// How long the other end of a connection may be silent, in units of 100 ns.
+const PATIENCE: u64 = 300000000;
+
+fn door_name<S: Sys>(s: &S, host: u64) -> u64 {
+    let b = scratch(s, 16);
+    poke8(b, 100);
+    for k in 0..8u64 { let d = (host >> (28 - 4 * k)) & 15; poke8(b + 1 + k, if d < 10 { 48 + d } else { 87 + d }); }
+    poke8(b + 9, 0);
+    b
+}
+/// Opens this process's door, once.
+pub fn open<S: Sys>(s: &S) {
+    let socket = crate::k_process::kept(s, SOCKET);
+    if peek(socket) != 0 { return; }
+    let name = door_name(s, s.host_id());
+    let Ok((fd, lock)) = s.serve(name, false) else { return; };
+    let w = s.new_thread();
+    if w == 0 { s.unserve(name, fd, lock); return; }
+    // Its thread waits without the runtime's lock.
+    poke(w + LOCKS, 0);
+    let record = keep(40);
+    poke(record + 16, fd);
+    poke(record + 24, w);
+    poke(record + 32, DOOR);
+    if !s.watch(record) { s.unserve(name, fd, lock); return; }
+    poke(crate::k_process::kept(s, LOCK), lock);
+    poke(socket, fd + 1);
+}
+/// The process ends: its names in the session folder go.
+pub fn shut<S: Sys>(s: &S) {
+    let socket = crate::k_process::kept(s, SOCKET);
+    if peek(socket) == 0 { return; }
+    s.unserve(door_name(s, s.host_id()), peek(socket) - 1, peek(crate::k_process::kept(s, LOCK)));
+    poke(socket, 0);
+}
+/// What the door's thread does, from `child::watch`: it never ends before the process.
+pub fn work(record: u64) -> u64 {
+    let s = Mac { thread: peek(record + 24) };
+    let socket = peek(record + 16);
+    let start = s.t(crate::own::SCRATCH);
+    loop {
+        s.set_t(crate::own::SCRATCH, start);
+        match s.take(socket) {
+            Ok(c) => { serve(&s, c); s.close(c); }
+            // The process is ending.
+            Err(_) => { s.sleep(100000); }
+        }
+    }
+}
+
+/// Sends bytes, with a descriptor if `fd` is one.
+fn send<S: Sys>(s: &S, to: u64, at: u64, size: u64, fd: u64) -> Result<(), u64> {
+    let m = scratch(s, 80);
+    fill(m, 0, 80);
+    let (iov, control) = (m + 48, m + 64);
+    poke(iov, at);
+    // The first part goes at once: the socket has room for it.
+    let first = if size < 4096 { size } else { 4096 };
+    poke(iov + 8, first);
+    poke(m + 16, iov);
+    poke32(m + 24, 1);
+    if fd != NO_FD {
+        // cmsghdr: its length, SOL_SOCKET and SCM_RIGHTS, then the descriptor.
+        poke32(control, 16);
+        poke32(control + 4, 0xFFFF);
+        poke32(control + 8, 1);
+        poke32(control + 12, fd);
+        poke(m + 32, control);
+        poke32(m + 40, 16);
+    }
+    let sent = loop {
+        match s.net(NET_SEND_MESSAGE, to, m, 0, 0, 0, 0) { Ok(n) => break n, Err(4) => {} Err(e) => return Err(e) }
+    };
+    if sent < size { s.write(to, at + sent, size - sent, None)?; }
+    Ok(())
+}
+/// Receives what `send` sent: where it is, in scratch memory, its size, and the descriptor or NO_FD.
+fn receive<S: Sys>(s: &S, from: u64, least_size: u64) -> Result<(u64, u64, u64), u64> {
+    let m = scratch(s, 88);
+    fill(m, 0, 88);
+    let (iov, control, head) = (m + 48, m + 64, m + 80);
+    poke(iov, head);
+    poke(iov + 8, 8);
+    poke(m + 16, iov);
+    poke32(m + 24, 1);
+    poke(m + 32, control);
+    poke32(m + 40, 16);
+    if !s.readable(from, PATIENCE) { return Err(60); }
+    let got = loop {
+        match s.net(NET_RECEIVE_MESSAGE, from, m, 0, 0, 0, 0) { Ok(n) => break n, Err(4) => {} Err(e) => return Err(e) }
+    };
+    let fd = if got != 0 && peek32(m + 40) >= 16 && peek32(control + 8) == 1 { peek32(control + 12) } else { NO_FD };
+    if fd != NO_FD { let _ = s.net(NET_FLAGS, fd, 2, 1, 0, 0, 0); }
+    let r = more(s, from, head, got, least_size);
+    if r.is_err() && fd != NO_FD { s.close(fd); }
+    let (at, size) = r?;
+    Ok((at, size, fd))
+}
+fn more<S: Sys>(s: &S, from: u64, head: u64, got: u64, least_size: u64) -> Result<(u64, u64), u64> {
+    let mut have = got;
+    while have < 8 {
+        let n = if have != 0 && s.readable(from, PATIENCE) { s.read(from, head + have, 8 - have, None)? } else { 0 };
+        if n == 0 { return Err(54); }
+        have += n;
+    }
+    let size = peek(head);
+    if size < least_size || size > PART + 0x1000 { return Err(54); }
+    let at = scratch(s, size);
+    poke(at, size);
+    while have < size {
+        let n = if s.readable(from, PATIENCE) { s.read(from, at + have, size - have, None)? } else { 0 };
+        if n == 0 { return Err(54); }
+        have += n;
+    }
+    Ok((at, size))
+}
+
+/// One request.
+fn serve(s: &Mac, c: u64) {
+    let Ok((q, size, fd)) = receive(s, c, REQUEST) else { return; };
+    let mut b = Buffer::new(s);
+    for _ in 0..6u64 { b.u64(0); }
+    s.take_lock();
+    let r = answer(s, q, size - REQUEST, fd, &mut b);
+    s.let_lock_go();
+    let mut out = NO_FD;
+    match r { Ok(given) => out = given, Err(e) => poke(b.at + 8, e) }
+    poke(b.at, b.size);
+    let _ = send(s, c, b.at, b.size, out);
+    if out != NO_FD { s.close(out); }
+}
+/// Does what a request asks: the answer's words from 16 on, and more after them in `b`. It gives the descriptor that goes with
+/// the answer, which is the answer's own.
+fn answer<S: Sys>(s: &S, q: u64, extra: u64, fd: u64, b: &mut Buffer<S>) -> Result<u64, u64> {
+    let what = peek(q + 8);
+    let (one, two, three, four, five) = (peek(q + 16), peek(q + 24), peek(q + 32), peek(q + 40), peek(q + 48));
+    let given = q + REQUEST;
+    if what != TAKE && what != MAP && fd != NO_FD { s.close(fd); }
+    if what == TAKE || what == MAP {
+        if !sound(given, extra) { if fd != NO_FD { s.close(fd); } return Err(INVALID_PARAMETER); }
+        let h = hold(s, build(s, given, fd), what == TAKE && one != 0)?;
+        if what == TAKE { take_grant(s, given, h); poke(b.at + 16, h); return Ok(NO_FD); }
+        let r = crate::k_base::new_view(s, h, four, two, three, one);
+        let size = match object::get(s, h, SECTION) { Ok(o) => peek(o + crate::k_base::SECTION_SIZE), Err(_) => 0 };
+        object::close(s, h);
+        poke(b.at + 16, r?);
+        poke(b.at + 24, (if three == 0 { size - two } else { three } + 0xFFF) & !0xFFF);
+        return Ok(NO_FD);
+    }
+    match what {
+        GIVE => {
+            let o = object::any(s, one)?;
+            let grant = crate::k_base::second_grant(s, one, o, three, two)?;
+            let Some(of) = describe(s, o, b) else { return Err(ACCESS_DENIED); };
+            note_grant(b.at + ANSWER, grant);
+            // F_DUPFD_CLOEXEC: the handle may close before it is sent.
+            let out = if of == NO_FD { NO_FD } else { s.net(NET_FLAGS, of, 67, 256, 0, 0, 0).map_err(from_host)? };
+            if two & 1 != 0 { object::close(s, one); }
+            return Ok(out);
+        }
+        CLOSE => { let r = object::close(s, one); if r != SUCCESS { return Err(r); } }
+        LOOK => {
+            let Ok(at) = s.span(one, two, READ) else { return Err(PARTIAL_COPY); };
+            b.bytes(at, two);
+        }
+        PUT => put(s, one, given, extra)?,
+        ALLOCATE => { let (at, size) = vm::allocate(s, one, two, three, four, five)?; poke(b.at + 16, at); poke(b.at + 24, size); }
+        FREE => { let (at, size) = vm::release(s, one, two, three)?; poke(b.at + 16, at); poke(b.at + 24, size); }
+        PROTECT => { let (at, size, was) = vm::protect(s, one, two, three)?; poke(b.at + 16, at); poke(b.at + 24, size); poke(b.at + 32, was); }
+        QUERY => {
+            let Some((base, region, first, length, state, protect, kind)) = vm::query(s, one) else { return Err(INVALID_PARAMETER); };
+            for v in [base, region, first, length, state, protect, kind].iter() { b.u64(*v); }
+        }
+        UNMAP => if !vm::drop_view(s, one) { return Err(NOT_MAPPED_VIEW); },
+        TELL => {
+            poke(b.at + 16, s.p(PEB));
+            poke(b.at + 24, if s.narrow() { crate::narrow_process::peb(s) } else { 0 });
+            poke(b.at + 32, crate::child::parent(s));
+        }
+        AS => {
+            let o = if extra == 0 { 0 } else if sound(given, extra) && peek(given + D_TYPE) == TOKEN { build(s, given, NO_FD) } else { return Err(INVALID_PARAMETER); };
+            // Its first thread is the last of the list.
+            let mut t = s.p(THREADS);
+            while t != 0 && peek(t + THREAD_ID) != (s.id() & !3) + 4 { t = peek(t + NEXT_THREAD); }
+            if t == 0 { return Err(PROCESS_IS_TERMINATING); }
+            crate::token::impersonate(s, t, o);
+        }
+        _ => return Err(NOT_SUPPORTED),
+    }
+    Ok(NO_FD)
+}
+/// Writes to this process's memory for another. Pages that the program can only read get it too, as a debugger's writes do.
+fn put<S: Sys>(s: &S, to: u64, from: u64, size: u64) -> Result<(), u64> {
+    if size == 0 { return Ok(()); }
+    if let Ok(at) = s.span(to, size, WRITE) { copy(at, from, size); return Ok(()); }
+    let mut here = to;
+    while here < to + size {
+        let next = least((here & !0xFFF) + 4096, to + size);
+        let (at, whole, was) = vm::protect(s, here, next - here, 0x04).map_err(|_| ACCESS_VIOLATION)?;
+        let r = s.span(here, next - here, WRITE);
+        if let Ok(place) = r { copy(place, from + (here - to), next - here); }
+        let _ = vm::protect(s, at, whole, was);
+        if r.is_err() { return Err(ACCESS_VIOLATION); }
+        here = next;
+    }
+    Ok(())
+}
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+// The other side: what this process asks of another.
+
+struct Answered { at: u64, size: u64, fd: u64 }
+/// Asks the process of an object, and waits for the answer without the runtime's lock.
+fn ask<S: Sys>(s: &S, p: u64, what: u64, words: [u64; 5], from: u64, size: u64, fd: u64) -> Result<Answered, u64> {
+    let host = peek(p + crate::child::HOST_ID);
+    // It may still be starting. One that this process didn't start may have no door.
+    let mut tries = if peek(p + crate::child::MAIN_THREAD) != 0 { 20000u64 } else { 1000 };
+    let c = loop {
+        if peek(p + SIGNAL) != 0 || !s.alive(host) { return Err(PROCESS_IS_TERMINATING); }
+        let mark = s.t(crate::own::SCRATCH);
+        let r = s.reach(door_name(s, host));
+        s.set_t(crate::own::SCRATCH, mark);
+        match r { Ok((c, _)) => break c, Err(_) => if tries == 0 { return Err(ACCESS_DENIED); } }
+        tries -= 1;
+        // A millisecond, in which other threads go on.
+        let _ = s.net(NET_POLL, 0, 0, 1, 0, 0, 0);
+    };
+    let mut b = Buffer::new(s);
+    b.u64(REQUEST + size);
+    b.u64(what);
+    for i in 0..5usize { b.u64(words[i]); }
+    b.u64(0);
+    b.u64(0);
+    if size != 0 { b.bytes(from, size); }
+    let r = match send(s, c, b.at, b.size, fd) { Ok(()) => receive(s, c, ANSWER), Err(e) => Err(e) };
+    s.close(c);
+    let Ok((at, size, fd)) = r else { return Err(PROCESS_IS_TERMINATING); };
+    if peek(at + 8) != 0 { if fd != NO_FD { s.close(fd); } return Err(peek(at + 8)); }
+    Ok(Answered { at, size: size - ANSWER, fd })
+}
+
+/// The object of another process that a handle names, 0 for this one's.
+pub fn process<S: Sys>(s: &S, handle: u64) -> Result<u64, u64> {
+    let o = object::get(s, handle, PROCESS_OBJECT)?;
+    Ok(if crate::child::other(o) { o } else { 0 })
+}
+/// Copies from another process's memory to this one's, which was checked: how much came, and the status.
+pub fn read<S: Sys>(s: &S, p: u64, from: u64, to: u64, size: u64) -> (u64, u64) {
+    let mut done = 0u64;
+    let mark = s.t(crate::own::SCRATCH);
+    while done < size {
+        let n = least(size - done, PART);
+        let r = ask(s, p, LOOK, [from + done, n, 0, 0, 0], 0, 0, NO_FD);
+        match r {
+            Ok(a) => { if a.size != n { return (done, PARTIAL_COPY); } copy(to + done, a.at + ANSWER, n); }
+            Err(e) => return (done, e),
+        }
+        s.set_t(crate::own::SCRATCH, mark);
+        done += n;
+    }
+    (done, SUCCESS)
+}
+/// Copies from this process's memory, which was checked, to another's.
+pub fn write<S: Sys>(s: &S, p: u64, to: u64, from: u64, size: u64) -> (u64, u64) {
+    let mut done = 0u64;
+    let mark = s.t(crate::own::SCRATCH);
+    while done < size {
+        let n = least(size - done, PART);
+        if let Err(e) = ask(s, p, PUT, [to + done, 0, 0, 0, 0], from + done, n, NO_FD) { return (done, e); }
+        s.set_t(crate::own::SCRATCH, mark);
+        done += n;
+    }
+    (done, SUCCESS)
+}
+pub fn allocate<S: Sys>(s: &S, p: u64, at: u64, size: u64, kind: u64, protect: u64, below: u64) -> Result<(u64, u64), u64> {
+    let a = ask(s, p, ALLOCATE, [at, size, kind, protect, below], 0, 0, NO_FD)?;
+    Ok((peek(a.at + 16), peek(a.at + 24)))
+}
+pub fn release<S: Sys>(s: &S, p: u64, at: u64, size: u64, kind: u64) -> Result<(u64, u64), u64> {
+    let a = ask(s, p, FREE, [at, size, kind, 0, 0], 0, 0, NO_FD)?;
+    Ok((peek(a.at + 16), peek(a.at + 24)))
+}
+pub fn protect<S: Sys>(s: &S, p: u64, at: u64, size: u64, protect: u64) -> Result<(u64, u64, u64), u64> {
+    let a = ask(s, p, PROTECT, [at, size, protect, 0, 0], 0, 0, NO_FD)?;
+    Ok((peek(a.at + 16), peek(a.at + 24), peek(a.at + 32)))
+}
+pub fn query<S: Sys>(s: &S, p: u64, at: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    let Ok(a) = ask(s, p, QUERY, [at, 0, 0, 0, 0], 0, 0, NO_FD) else { return None; };
+    if a.size < 56 { return None; }
+    let w = a.at + ANSWER;
+    Some((peek(w), peek(w + 8), peek(w + 16), peek(w + 24), peek(w + 32), peek(w + 40), peek(w + 48)))
+}
+/// Maps a section of this process into another: where, and how much.
+pub fn map<S: Sys>(s: &S, p: u64, section: u64, at: u64, offset: u64, count: u64, access: u64) -> Result<(u64, u64), u64> {
+    let mut b = Buffer::new(s);
+    let Some(fd) = describe(s, section, &mut b) else { return Err(ACCESS_DENIED); };
+    let a = ask(s, p, MAP, [at, offset, count, access, 0], b.at, b.size, fd)?;
+    Ok((peek(a.at + 16), peek(a.at + 24)))
+}
+pub fn unmap<S: Sys>(s: &S, p: u64, at: u64) -> Result<(), u64> { ask(s, p, UNMAP, [at, 0, 0, 0, 0], 0, 0, NO_FD).map(|_| ()) }
+/// The first thread of another process impersonates with a token, or with none.
+pub fn impersonate<S: Sys>(s: &S, p: u64, token: u64) -> Result<(), u64> {
+    let mut b = Buffer::new(s);
+    if token != 0 { let _ = describe(s, token, &mut b); }
+    ask(s, p, AS, [0, 0, 0, 0, 0], b.at, b.size, NO_FD).map(|_| ())
+}
+/// Another process's PEB, and that which it has as a 32-bit program, or zeros. Only of one that this process started and that runs.
+pub fn peb<S: Sys>(s: &S, p: u64) -> (u64, u64) {
+    if peek(p + crate::child::MAIN_THREAD) == 0 { return (0, 0); }
+    match ask(s, p, TELL, [0, 0, 0, 0, 0], 0, 0, NO_FD) { Ok(a) => (peek(a.at + 16), peek(a.at + 24)), Err(_) => (0, 0) }
+}
+
+/// DuplicateHandle where one of the processes isn't this one, whose object is 0: the new handle, which counts in the process
+/// `to`. With `nowhere` the handle only closes.
+pub fn duplicate<S: Sys>(s: &S, from: u64, handle: u64, to: u64, nowhere: bool, inherit: bool, access: u64, options: u64) -> Result<u64, u64> {
+    if nowhere { return if from == 0 { let r = object::close(s, handle); if r == SUCCESS { Ok(0) } else { Err(r) } } else { ask(s, from, CLOSE, [handle, 0, 0, 0, 0], 0, 0, NO_FD).map(|_| 0) }; }
+    let mut b = Buffer::new(s);
+    let (at, size, fd, own) = if from == 0 {
+        let o = object::any(s, handle)?;
+        let grant = crate::k_base::second_grant(s, handle, o, access, options)?;
+        let Some(fd) = describe(s, o, &mut b) else { return Err(ACCESS_DENIED); };
+        note_grant(b.at, grant);
+        (b.at, b.size, fd, false)
+    } else {
+        let a = ask(s, from, GIVE, [handle, options, access, 0, 0], 0, 0, NO_FD)?;
+        if !sound(a.at + ANSWER, a.size) { if a.fd != NO_FD { s.close(a.fd); } return Err(ACCESS_DENIED); }
+        (a.at + ANSWER, a.size, a.fd, true)
+    };
+    if to == 0 { let h = hold(s, build(s, at, fd), inherit)?; take_grant(s, at, h); return Ok(h); }
+    let r = ask(s, to, TAKE, [if inherit { 1 } else { 0 }, 0, 0, 0, 0], at, size, fd);
+    if own && fd != NO_FD { s.close(fd); }
+    // DUPLICATE_CLOSE_SOURCE closes it whatever comes of the rest.
+    if from == 0 && options & 1 != 0 { object::close(s, handle); }
+    r.map(|a| peek(a.at + 16))
+}

@@ -1,0 +1,132 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! esent.dll, the Extensible Storage Engine: its instances and sessions, without the databases.
+//!
+//! An instance is a number from 1, and a session the instance's number and its own in one. Programs that read another
+//! program's database, as a browser does to import from another one, get as far as attaching it, and an error there.
+
+use crate::comobj::{put_word, word};
+use crate::effects::*;
+use crate::own::{Wide, give_back, keep, keep_wide, same};
+use crate::state::*;
+
+/// A JET_ERR below 0 as an `i32`.
+const fn error(n: u64) -> u64 { 0x100000000 - n }
+const FEATURE_NOT_AVAILABLE: u64 = error(1001);
+const INVALID_PARAMETER: u64 = error(1003);
+const NOT_INITIALIZED: u64 = error(1029);
+const ALREADY_INITIALIZED: u64 = error(1030);
+const INSTANCE_NAME_IN_USE: u64 = error(1086);
+const INVALID_SESID: u64 = error(1104);
+const INVALID_INSTANCE: u64 = error(1115);
+const DATABASE_NOT_FOUND: u64 = error(1203);
+const TOO_MANY_INSTANCES: u64 = error(1214);
+const DATABASE_INVALID_PATH: u64 = error(1217);
+const FILE_NOT_FOUND: u64 = error(1811);
+
+/// How many instances there can be, and what is kept of each: 1 for one that is made and 2 for one that has started,
+/// its name, which may be none, and how many sessions it had.
+const MOST: u64 = 16;
+const I_STATE: u64 = 0;
+const I_NAME: u64 = 8;
+const I_COUNT: u64 = 16;
+const I_SESSIONS: u64 = 24;
+const INSTANCE: u64 = 32;
+
+fn place<S: Sys>(s: &S, i: u64) -> u64 {
+    if s.p(JET_RECORD) == 0 { s.set_p(JET_RECORD, keep(INSTANCE * MOST)); }
+    s.p(JET_RECORD) + INSTANCE * i
+}
+/// The record of an instance, or 0.
+fn instance<S: Sys>(s: &S, i: u64) -> u64 {
+    if i == 0 || i > MOST { return 0; }
+    let at = place(s, i - 1);
+    if peek(at + I_STATE) == 0 { 0 } else { at }
+}
+fn session<S: Sys>(s: &S, id: u64) -> bool {
+    let at = instance(s, id >> 16);
+    at != 0 && peek(at + I_STATE) == 2 && id & 0xFFFF != 0 && id & 0xFFFF <= peek(at + I_SESSIONS)
+}
+/// Makes an instance with a name, which at 0 is none: its number, or the error.
+fn create<S: Sys>(s: &S, name: Wide) -> (u64, u64) {
+    let mut free = 0;
+    for i in 0..MOST {
+        let at = place(s, i);
+        if peek(at + I_STATE) == 0 { if free == 0 { free = i + 1; } continue; }
+        let alike = peek(at + I_COUNT) == name.count && (peek(at + I_NAME) == 0) == (name.at == 0);
+        if alike && same(peek(at + I_NAME), name.at, 2 * name.count) { return (0, INSTANCE_NAME_IN_USE); }
+    }
+    if free == 0 { return (0, TOO_MANY_INSTANCES); }
+    let at = place(s, free - 1);
+    poke(at + I_STATE, 1);
+    poke(at + I_NAME, if name.at == 0 { 0 } else { keep_wide(name).at });
+    poke(at + I_COUNT, name.count);
+    poke(at + I_SESSIONS, 0);
+    (free, 0)
+}
+pub fn JetCreateInstanceW<S: Sys>(s: &S, to: u64, name: u64) -> Answer {
+    if to == 0 { return Ok(INVALID_PARAMETER); }
+    put_word(s, to, 0)?;
+    let name = if name == 0 { Wide { at: 0, count: 0 } } else { s.wide(name)? };
+    let (i, e) = create(s, name);
+    put_word(s, to, i)?;
+    Ok(e)
+}
+/// Partial: parameters are taken and not kept, as nothing goes by them.
+pub fn JetSetSystemParameterW<S: Sys>(s: &S, of: u64, sesid: u64, _which: u64, _value: u64, _text: u64) -> Answer {
+    if sesid != 0 { return Ok(if session(s, sesid) { 0 } else { INVALID_SESID }); }
+    if of == 0 { return Ok(0); }
+    let i = word(s, of)?;
+    Ok(if i == 0 || instance(s, i) != 0 { 0 } else { INVALID_INSTANCE })
+}
+/// Partial: no log files, checkpoint or temporary database are made. Without an instance it makes one.
+pub fn JetInit<S: Sys>(s: &S, of: u64) -> Answer {
+    let mut i = if of == 0 { 0 } else { word(s, of)? };
+    if i == 0 {
+        let (new, e) = create(s, Wide { at: 0, count: 0 });
+        if e != 0 { return Ok(if e == INSTANCE_NAME_IN_USE { ALREADY_INITIALIZED } else { e }); }
+        i = new;
+        if of != 0 { put_word(s, of, i)?; }
+    }
+    let at = instance(s, i);
+    if at == 0 { return Ok(INVALID_INSTANCE); }
+    if peek(at + I_STATE) == 2 { return Ok(ALREADY_INITIALIZED); }
+    poke(at + I_STATE, 2);
+    Ok(0)
+}
+/// An instance goes whether it was started or not.
+pub fn JetTerm<S: Sys>(s: &S, i: u64) -> Answer {
+    let at = instance(s, i);
+    if at == 0 { return Ok(INVALID_INSTANCE); }
+    poke(at + I_STATE, 0);
+    if peek(at + I_NAME) != 0 { give_back(peek(at + I_NAME)); }
+    poke(at + I_NAME, 0);
+    Ok(0)
+}
+pub fn JetBeginSessionW<S: Sys>(s: &S, i: u64, to: u64, _user: u64, _password: u64) -> Answer {
+    if to == 0 { return Ok(INVALID_PARAMETER); }
+    put_word(s, to, 0)?;
+    let at = instance(s, i);
+    if at == 0 { return Ok(INVALID_INSTANCE); }
+    if peek(at + I_STATE) != 2 { return Ok(NOT_INITIALIZED); }
+    let n = peek(at + I_SESSIONS) + 1;
+    if n > 0xFFFF { return Ok(error(1101)); }
+    poke(at + I_SESSIONS, n);
+    put_word(s, to, i << 16 | n)?;
+    Ok(0)
+}
+/// Partial: a database file isn't read. One that is there gives JET_errFeatureNotAvailable, and one that isn't its own error.
+pub fn JetAttachDatabase2W<S: Sys>(s: &S, sesid: u64, name: u64, _pages: u64, _flags: u64) -> Answer {
+    if !session(s, sesid) { return Ok(INVALID_SESID); }
+    if name == 0 || s.r16(name)? == 0 { return Ok(DATABASE_INVALID_PATH); }
+    let found = crate::k_files::GetFileAttributesW(s, name)? & 0xFFFFFFFF;
+    Ok(if found == 0xFFFFFFFF { FILE_NOT_FOUND } else { FEATURE_NOT_AVAILABLE })
+}
+/// Partial: no database is ever attached.
+pub fn JetOpenDatabaseW<S: Sys>(s: &S, sesid: u64, name: u64, _connect: u64, to: u64, _flags: u64) -> Answer {
+    if !session(s, sesid) { return Ok(INVALID_SESID); }
+    if name == 0 { return Ok(DATABASE_INVALID_PATH); }
+    if to == 0 { return Ok(INVALID_PARAMETER); }
+    Ok(DATABASE_NOT_FOUND)
+}

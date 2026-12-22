@@ -1,0 +1,452 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! hnetcfg.dll's COM interface to Windows' firewall, INetFwPolicy2 and the older INetFwMgr, with what they lead to. The Mac's
+//! own firewall asks its user and takes no rules of a Windows program, so there is nothing to change here: the firewall is told as
+//! off, every port as allowed, and an installer's rules are taken and kept until the process ends, so that it finds them again.
+//! Partial: scripts can't call these by name, for the objects' IDispatch knows no names; lists have no enumerator and
+//! services, ports and ICMP settings aren't there; a rule's list of network adapters is dropped.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::k_process::kept;
+use crate::ole::SysFreeString;
+use crate::own::{Wide, give_back, keep};
+use crate::state::*;
+use crate::text;
+use crate::variant::{bstr_text, new_bstr};
+
+const NOT_FOUND: u64 = 0x80070002;
+const CLASS_NOT_AVAILABLE: u64 = 0x80040111;
+const NO_AGGREGATION: u64 = 0x80040110;
+/// Among the settings of `k_process`: the rules, and the programs, as lists of a next and an object.
+const RULES: u64 = 1568;
+const APPS: u64 = 1576;
+
+const IDISPATCH: (u64, u64) = (0x20400, C0);
+const POLICY2: (u64, u64) = (0x4174C67198325047, 0x8631F0D3FCDE818D);
+const RULE1: (u64, u64) = (0x4E42BABAAF230D27, 0xE2FC2CF224F5EDAC);
+const RULE2: (u64, u64) = (0x4DDE189B9C27C8DA, 0x2C7816A3398BF789);
+const RULE3: (u64, u64) = (0x4222D696B21563FF, 0x4AB33AB7894E46AB);
+const RULES_ID: (u64, u64) = (0x441E50279C4C6277, 0x09A02D541FCAAEAF);
+const MGR: (u64, u64) = (0x4632CAC4F7898AF5, 0xF21A11E506DAECA2);
+const POLICY: (u64, u64) = (0x40089AC9D46D2478, 0xCC3655CE6355C79D);
+const PROFILE: (u64, u64) = (0x449DE9F9174A0DDA, 0x56A47C66AB213B99);
+const APPS_ID: (u64, u64) = (0x486CCCF9644EFD52, 0x300B5752F339A297);
+const APP: (u64, u64) = (0x444EC2C5B5E64FFA, 0x508001005EFB01A3);
+const CLASS_POLICY2: (u64, u64) = (0x41AC6AE1E2B3C97F, 0xDDD76621F9F67A81);
+const CLASS_RULE: (u64, u64) = (0x4C3333692C5BC43E, 0xF47A676994BE0CAB);
+const CLASS_MGR: (u64, u64) = (0x40D86E39304CE942, 0xD49C0CC413B93A94);
+const CLASS_APP: (u64, u64) = (0x4A6B2762EC9846B3, 0xD2623460CB6A14A2);
+
+/// Which class an object of one gives for an IID.
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    let good = match class {
+        FW_POLICY2 => iid == POLICY2,
+        FW_RULES => iid == RULES_ID,
+        FW_RULE => iid == RULE1 || iid == RULE2 || iid == RULE3,
+        FW_MGR => iid == MGR,
+        FW_POLICY => iid == POLICY,
+        FW_PROFILE => iid == PROFILE,
+        FW_APPS => iid == APPS_ID,
+        FW_APP => iid == APP,
+        _ => return if iid == (1, C0) { class } else { NO_CLASS },
+    };
+    if good || iid == IDISPATCH { class } else { NO_CLASS }
+}
+
+// The class objects.
+
+/// A class object: its CLSID at 16.
+pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastFw_CreateInstance", b"MastFw_LockServer"];
+fn made_by(c: (u64, u64)) -> u64 {
+    if c == CLASS_POLICY2 { FW_POLICY2 } else if c == CLASS_RULE { FW_RULE } else if c == CLASS_MGR { FW_MGR } else if c == CLASS_APP { FW_APP } else { NO_CLASS }
+}
+pub fn DllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let c = guid(s, class)?;
+    if made_by(c) == NO_CLASS { return Ok(CLASS_NOT_AVAILABLE); }
+    let o = new(s, FW_FACTORY, 32);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    put_guid(s, o + 16, c)?;
+    given(s, o, iid, to)
+}
+/// DllCanUnloadNow: S_FALSE, it stays.
+pub fn DllCanUnloadNow<S: Sys>(_s: &S) -> Answer { Ok(S_FALSE) }
+/// An object's interface for the caller, and the object's own reference given back.
+fn given<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    let wanted = guid(s, iid)?;
+    let class = class_of(s, o)?;
+    if wanted != IUNKNOWN && offers(class, wanted) == NO_CLASS { MastObject_Release(s, o)?; return Ok(E_NOINTERFACE); }
+    s.wp(to, o)?;
+    Ok(S_OK)
+}
+pub fn MastFw_CreateInstance<S: Sys>(s: &S, o: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    if outer != 0 { return Ok(NO_AGGREGATION); }
+    let class = made_by(guid(s, o + 16)?);
+    let made = object_of(s, class)?;
+    if made == 0 { return Ok(E_OUTOFMEMORY); }
+    given(s, made, iid, to)
+}
+pub fn MastFw_LockServer<S: Sys>(_s: &S, _o: u64, _lock: u64) -> Answer { Ok(S_OK) }
+
+// What an object keeps: numbers and BSTRs, 8 bytes each, from DATA on. A program's fields have the numbers of a rule's.
+const NAME: u64 = 0;
+const DESCRIPTION: u64 = 1;
+const APPLICATION: u64 = 2;
+const SERVICE: u64 = 3;
+const PROTOCOL: u64 = 4;
+const LOCAL_PORTS: u64 = 5;
+const REMOTE_PORTS: u64 = 6;
+const LOCAL_ADDRESSES: u64 = 7;
+const REMOTE_ADDRESSES: u64 = 8;
+const ICMP: u64 = 9;
+const DIRECTION: u64 = 10;
+const INTERFACE_TYPES: u64 = 11;
+const ENABLED: u64 = 12;
+const GROUPING: u64 = 13;
+const PROFILES: u64 = 14;
+const EDGE: u64 = 15;
+const ACTION: u64 = 16;
+const EDGE_OPTIONS: u64 = 17;
+const PACKAGE: u64 = 18;
+const OWNER: u64 = 19;
+const LOCAL_USERS: u64 = 20;
+const REMOTE_USERS: u64 = 21;
+const REMOTE_MACHINES: u64 = 22;
+const SECURE: u64 = 23;
+const IP_VERSION: u64 = 24;
+const SCOPE: u64 = 25;
+const FIELDS: u64 = 26;
+const TRUE: u64 = 0xFFFF;
+fn is_text(i: u64) -> bool { match i { PROTOCOL | DIRECTION | ENABLED | PROFILES | EDGE | ACTION | EDGE_OPTIONS | SECURE | IP_VERSION | SCOPE => false, _ => true } }
+
+/// A new object, for a rule and a program with what the pages give as their first values.
+fn object_of<S: Sys>(s: &S, class: u64) -> Answer {
+    let whole = class == FW_RULE || class == FW_APP;
+    let o = new(s, class, DATA + if whole { 8 * FIELDS } else { 0 });
+    if o == 0 || !whole { return Ok(o); }
+    // NET_FW_IP_PROTOCOL_ANY, _RULE_DIR_IN, _ACTION_ALLOW, _PROFILE2_ALL, _IP_VERSION_ANY.
+    for (i, v) in [(PROTOCOL, 256u64), (DIRECTION, 1), (ACTION, 1), (PROFILES, 0x7FFFFFFF), (IP_VERSION, 2), (ENABLED, if class == FW_APP { TRUE } else { 0 })].iter() { poke(o + DATA + 8 * *i, *v); }
+    for (i, v) in [(LOCAL_ADDRESSES, b"*" as &[u8]), (REMOTE_ADDRESSES, b"*"), (INTERFACE_TYPES, b"All")].iter() {
+        let t = new_bstr(s, crate::own::ascii(s, *v))?;
+        poke(o + DATA + 8 * *i, t);
+    }
+    Ok(o)
+}
+/// What an object lets go of with its last reference.
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class != FW_RULE && class != FW_APP { return Ok(()); }
+    for i in 0..FIELDS { if is_text(i) { SysFreeString(s, peek(o + DATA + 8 * i))?; } }
+    Ok(())
+}
+/// Gives a field: a text as a new BSTR, NULL for none, and a truth value in 16 bits.
+fn get<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let v = s.r64(o + DATA + 8 * i)?;
+    if i == ENABLED || i == EDGE { s.w16(to, v)?; return Ok(S_OK); }
+    if !is_text(i) { s.w32(to, v)?; return Ok(S_OK); }
+    s.wp(to, 0)?;
+    if v == 0 { return Ok(S_OK); }
+    let t = new_bstr(s, bstr_text(s, v)?)?;
+    if t == 0 { return Ok(E_OUTOFMEMORY); }
+    s.wp(to, t)?;
+    Ok(S_OK)
+}
+fn put<S: Sys>(s: &S, o: u64, i: u64, v: u64) -> Answer {
+    let at = o + DATA + 8 * i;
+    if i == ENABLED || i == EDGE { s.w64(at, if v & 0xFFFF != 0 { TRUE } else { 0 })?; return Ok(S_OK); }
+    if !is_text(i) {
+        if i == DIRECTION && (v & 0xFFFFFFFF == 0 || v & 0xFFFFFFFF > 2) || i == ACTION && v & 0xFFFFFFFF > 1 { return Ok(E_INVALIDARG); }
+        s.w64(at, v & 0xFFFFFFFF)?;
+        return Ok(S_OK);
+    }
+    let t = if v == 0 { 0 } else { new_bstr(s, bstr_text(s, v)?)? };
+    let old = s.r64(at)?;
+    s.w64(at, t)?;
+    SysFreeString(s, old)?;
+    Ok(S_OK)
+}
+
+// IDispatch, of all of them.
+
+pub const DISPATCH: [&[u8]; 4] = [b"MastFw_GetTypeInfoCount", b"MastFw_GetTypeInfo", b"MastFw_GetIDsOfNames", b"MastFw_Invoke"];
+pub fn MastFw_GetTypeInfoCount<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, 0)?; Ok(S_OK) }
+pub fn MastFw_GetTypeInfo<S: Sys>(s: &S, _o: u64, _i: u64, _locale: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.wp(to, 0)?; Ok(0x8002000B) }
+/// DISP_E_UNKNOWNNAME, with DISPID_UNKNOWN for each.
+pub fn MastFw_GetIDsOfNames<S: Sys>(s: &S, _o: u64, _iid: u64, _names: u64, count: u64, _locale: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    for i in 0..count & 0xFFFFFFFF { s.w32(to + 4 * i, 0xFFFFFFFF)?; }
+    Ok(0x80020006)
+}
+pub fn MastFw_Invoke<S: Sys>(_s: &S, _o: u64, _id: u64, _iid: u64, _locale: u64, _flags: u64, _parameters: u64, _result: u64, _exception: u64, _argument: u64) -> Answer { Ok(0x80020003) }
+
+// Answers that several have.
+
+fn truth<S: Sys>(s: &S, to: u64, v: bool) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w16(to, if v { TRUE } else { 0 })?; Ok(S_OK) }
+fn number<S: Sys>(s: &S, to: u64, v: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, v)?; Ok(S_OK) }
+fn object<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let o = object_of(s, class)?;
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    s.wp(to, o)?;
+    Ok(S_OK)
+}
+fn none<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.wp(to, 0)?; Ok(E_NOTIMPL) }
+/// VT_EMPTY, or VT_BOOL 11 with a value.
+fn variant<S: Sys>(s: &S, to: u64, v: Option<bool>) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.clear(to, variant_size(s))?;
+    if let Some(v) = v { s.w16(to, 11)?; s.w16(to + 8, if v { TRUE } else { 0 })?; }
+    Ok(S_OK)
+}
+
+// The lists.
+
+fn count<S: Sys>(s: &S, list: u64, to: u64) -> Answer {
+    let (mut e, mut n) = (peek(kept(s, list)), 0u64);
+    while e != 0 { n += 1; e = peek(e); }
+    number(s, to, n)
+}
+/// Where in a list the first object is whose field is this text, in either case: the place of the link to it.
+fn find<S: Sys>(s: &S, list: u64, i: u64, name: Wide) -> Result<u64, Fault> {
+    let mut link = kept(s, list);
+    while peek(link) != 0 {
+        let o = peek(peek(link) + 8);
+        if text::same(bstr_text(s, peek(o + DATA + 8 * i))?, name) { return Ok(link); }
+        link = peek(link);
+    }
+    Ok(0)
+}
+/// The object of Mast's own that a program gives.
+fn mine<S: Sys>(s: &S, o: u64, class: u64) -> Result<bool, Fault> { Ok(o != 0 && class_of(s, o)? == class) }
+fn add<S: Sys>(s: &S, list: u64, o: u64) -> Result<(), Fault> {
+    MastObject_AddRef(s, o)?;
+    let e = keep(16);
+    poke(e + 8, o);
+    let mut link = kept(s, list);
+    while peek(link) != 0 { link = peek(link); }
+    poke(link, e);
+    Ok(())
+}
+fn remove<S: Sys>(s: &S, link: u64) -> Result<(), Fault> {
+    let e = peek(link);
+    poke(link, peek(e));
+    let o = peek(e + 8);
+    give_back(e);
+    MastObject_Release(s, o)?;
+    Ok(())
+}
+fn item<S: Sys>(s: &S, list: u64, i: u64, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let link = find(s, list, i, bstr_text(s, name)?)?;
+    if link == 0 { return Ok(NOT_FOUND); }
+    let o = peek(peek(link) + 8);
+    MastObject_AddRef(s, o)?;
+    s.wp(to, o)?;
+    Ok(S_OK)
+}
+
+// INetFwPolicy2: NET_FW_PROFILE2_PRIVATE 2 is the profile, both ways are allowed, and nothing changes it.
+
+pub const POLICY2_METHODS: [&[u8]; 22] = [
+    b"MastFwPolicy2_get_CurrentProfileTypes", b"MastFwPolicy2_get_FirewallEnabled", b"MastFwPolicy2_put_FirewallEnabled",
+    b"MastFwPolicy2_get_ExcludedInterfaces", b"MastFwPolicy2_put_ExcludedInterfaces",
+    b"MastFwPolicy2_get_BlockAllInboundTraffic", b"MastFwPolicy2_put_BlockAllInboundTraffic",
+    b"MastFwPolicy2_get_NotificationsDisabled", b"MastFwPolicy2_put_NotificationsDisabled",
+    b"MastFwPolicy2_get_UnicastResponsesToMulticastBroadcastDisabled",
+    b"MastFwPolicy2_put_UnicastResponsesToMulticastBroadcastDisabled", b"MastFwPolicy2_get_Rules",
+    b"MastFwPolicy2_get_ServiceRestriction", b"MastFwPolicy2_EnableRuleGroup", b"MastFwPolicy2_IsRuleGroupEnabled",
+    b"MastFwPolicy2_RestoreLocalFirewallDefaults", b"MastFwPolicy2_get_DefaultInboundAction",
+    b"MastFwPolicy2_put_DefaultInboundAction", b"MastFwPolicy2_get_DefaultOutboundAction",
+    b"MastFwPolicy2_put_DefaultOutboundAction", b"MastFwPolicy2_get_IsRuleGroupCurrentlyEnabled",
+    b"MastFwPolicy2_get_LocalPolicyModifyState",
+];
+pub fn MastFwPolicy2_get_CurrentProfileTypes<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { number(s, to, 2) }
+pub fn MastFwPolicy2_get_FirewallEnabled<S: Sys>(s: &S, _o: u64, _profile: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwPolicy2_put_FirewallEnabled<S: Sys>(_s: &S, _o: u64, _profile: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_ExcludedInterfaces<S: Sys>(s: &S, _o: u64, _profile: u64, to: u64) -> Answer { variant(s, to, None) }
+pub fn MastFwPolicy2_put_ExcludedInterfaces<S: Sys>(_s: &S, _o: u64, _profile: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_BlockAllInboundTraffic<S: Sys>(s: &S, _o: u64, _profile: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwPolicy2_put_BlockAllInboundTraffic<S: Sys>(_s: &S, _o: u64, _profile: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_NotificationsDisabled<S: Sys>(s: &S, _o: u64, _profile: u64, to: u64) -> Answer { truth(s, to, true) }
+pub fn MastFwPolicy2_put_NotificationsDisabled<S: Sys>(_s: &S, _o: u64, _profile: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_UnicastResponsesToMulticastBroadcastDisabled<S: Sys>(s: &S, _o: u64, _profile: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwPolicy2_put_UnicastResponsesToMulticastBroadcastDisabled<S: Sys>(_s: &S, _o: u64, _profile: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_Rules<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { object(s, FW_RULES, to) }
+pub fn MastFwPolicy2_get_ServiceRestriction<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { none(s, to) }
+pub fn MastFwPolicy2_EnableRuleGroup<S: Sys>(_s: &S, _o: u64, _profile: u64, _group: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_IsRuleGroupEnabled<S: Sys>(s: &S, _o: u64, _profile: u64, _group: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwPolicy2_RestoreLocalFirewallDefaults<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_DefaultInboundAction<S: Sys>(s: &S, _o: u64, _profile: u64, to: u64) -> Answer { number(s, to, 1) }
+pub fn MastFwPolicy2_put_DefaultInboundAction<S: Sys>(_s: &S, _o: u64, _profile: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_DefaultOutboundAction<S: Sys>(s: &S, _o: u64, _profile: u64, to: u64) -> Answer { number(s, to, 1) }
+pub fn MastFwPolicy2_put_DefaultOutboundAction<S: Sys>(_s: &S, _o: u64, _profile: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwPolicy2_get_IsRuleGroupCurrentlyEnabled<S: Sys>(s: &S, _o: u64, _group: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwPolicy2_get_LocalPolicyModifyState<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { number(s, to, 0) }
+
+// INetFwRules: rules that are added are one list for the process. Two may have the same name.
+
+pub const RULES_METHODS: [&[u8]; 5] = [
+    b"MastFwRules_get_Count", b"MastFwRules_Add", b"MastFwRules_Remove", b"MastFwRules_Item",
+    b"MastFwRules_get__NewEnum",
+];
+pub fn MastFwRules_get_Count<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { count(s, RULES, to) }
+pub fn MastFwRules_Add<S: Sys>(s: &S, _o: u64, rule: u64) -> Answer { if !mine(s, rule, FW_RULE)? { return Ok(E_INVALIDARG); } add(s, RULES, rule)?; Ok(S_OK) }
+pub fn MastFwRules_Remove<S: Sys>(s: &S, _o: u64, name: u64) -> Answer { let link = find(s, RULES, NAME, bstr_text(s, name)?)?; if link != 0 { remove(s, link)?; } Ok(S_OK) }
+pub fn MastFwRules_Item<S: Sys>(s: &S, _o: u64, name: u64, to: u64) -> Answer { item(s, RULES, NAME, name, to) }
+pub fn MastFwRules_get__NewEnum<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { none(s, to) }
+
+// INetFwRule, INetFwRule2 and INetFwRule3.
+
+pub const RULE_METHODS: [&[u8]; 50] = [
+    b"MastFwRule_get_Name", b"MastFwRule_put_Name", b"MastFwRule_get_Description", b"MastFwRule_put_Description",
+    b"MastFwRule_get_ApplicationName", b"MastFwRule_put_ApplicationName", b"MastFwRule_get_ServiceName",
+    b"MastFwRule_put_ServiceName", b"MastFwRule_get_Protocol", b"MastFwRule_put_Protocol", b"MastFwRule_get_LocalPorts",
+    b"MastFwRule_put_LocalPorts", b"MastFwRule_get_RemotePorts", b"MastFwRule_put_RemotePorts",
+    b"MastFwRule_get_LocalAddresses", b"MastFwRule_put_LocalAddresses", b"MastFwRule_get_RemoteAddresses",
+    b"MastFwRule_put_RemoteAddresses", b"MastFwRule_get_IcmpTypesAndCodes", b"MastFwRule_put_IcmpTypesAndCodes",
+    b"MastFwRule_get_Direction", b"MastFwRule_put_Direction", b"MastFwRule_get_Interfaces", b"MastFwRule_put_Interfaces",
+    b"MastFwRule_get_InterfaceTypes", b"MastFwRule_put_InterfaceTypes", b"MastFwRule_get_Enabled",
+    b"MastFwRule_put_Enabled", b"MastFwRule_get_Grouping", b"MastFwRule_put_Grouping", b"MastFwRule_get_Profiles",
+    b"MastFwRule_put_Profiles", b"MastFwRule_get_EdgeTraversal", b"MastFwRule_put_EdgeTraversal",
+    b"MastFwRule_get_Action", b"MastFwRule_put_Action", b"MastFwRule_get_EdgeTraversalOptions",
+    b"MastFwRule_put_EdgeTraversalOptions", b"MastFwRule_get_LocalAppPackageId", b"MastFwRule_put_LocalAppPackageId",
+    b"MastFwRule_get_LocalUserOwner", b"MastFwRule_put_LocalUserOwner", b"MastFwRule_get_LocalUserAuthorizedList",
+    b"MastFwRule_put_LocalUserAuthorizedList", b"MastFwRule_get_RemoteUserAuthorizedList",
+    b"MastFwRule_put_RemoteUserAuthorizedList", b"MastFwRule_get_RemoteMachineAuthorizedList",
+    b"MastFwRule_put_RemoteMachineAuthorizedList", b"MastFwRule_get_SecureFlags", b"MastFwRule_put_SecureFlags",
+];
+pub fn MastFwRule_get_Name<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, NAME, to) }
+pub fn MastFwRule_put_Name<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, NAME, v) }
+pub fn MastFwRule_get_Description<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, DESCRIPTION, to) }
+pub fn MastFwRule_put_Description<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, DESCRIPTION, v) }
+pub fn MastFwRule_get_ApplicationName<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, APPLICATION, to) }
+pub fn MastFwRule_put_ApplicationName<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, APPLICATION, v) }
+pub fn MastFwRule_get_ServiceName<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, SERVICE, to) }
+pub fn MastFwRule_put_ServiceName<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, SERVICE, v) }
+pub fn MastFwRule_get_Protocol<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, PROTOCOL, to) }
+pub fn MastFwRule_put_Protocol<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, PROTOCOL, v) }
+pub fn MastFwRule_get_LocalPorts<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, LOCAL_PORTS, to) }
+pub fn MastFwRule_put_LocalPorts<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, LOCAL_PORTS, v) }
+pub fn MastFwRule_get_RemotePorts<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, REMOTE_PORTS, to) }
+pub fn MastFwRule_put_RemotePorts<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, REMOTE_PORTS, v) }
+pub fn MastFwRule_get_LocalAddresses<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, LOCAL_ADDRESSES, to) }
+pub fn MastFwRule_put_LocalAddresses<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, LOCAL_ADDRESSES, v) }
+pub fn MastFwRule_get_RemoteAddresses<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, REMOTE_ADDRESSES, to) }
+pub fn MastFwRule_put_RemoteAddresses<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, REMOTE_ADDRESSES, v) }
+pub fn MastFwRule_get_IcmpTypesAndCodes<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, ICMP, to) }
+pub fn MastFwRule_put_IcmpTypesAndCodes<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, ICMP, v) }
+pub fn MastFwRule_get_Direction<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, DIRECTION, to) }
+pub fn MastFwRule_put_Direction<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, DIRECTION, v) }
+pub fn MastFwRule_get_Interfaces<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { variant(s, to, None) }
+pub fn MastFwRule_put_Interfaces<S: Sys>(_s: &S, _o: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwRule_get_InterfaceTypes<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, INTERFACE_TYPES, to) }
+pub fn MastFwRule_put_InterfaceTypes<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, INTERFACE_TYPES, v) }
+pub fn MastFwRule_get_Enabled<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, ENABLED, to) }
+pub fn MastFwRule_put_Enabled<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, ENABLED, v) }
+pub fn MastFwRule_get_Grouping<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, GROUPING, to) }
+pub fn MastFwRule_put_Grouping<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, GROUPING, v) }
+pub fn MastFwRule_get_Profiles<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, PROFILES, to) }
+pub fn MastFwRule_put_Profiles<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, PROFILES, v) }
+pub fn MastFwRule_get_EdgeTraversal<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, EDGE, to) }
+pub fn MastFwRule_put_EdgeTraversal<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, EDGE, v) }
+pub fn MastFwRule_get_Action<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, ACTION, to) }
+pub fn MastFwRule_put_Action<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, ACTION, v) }
+pub fn MastFwRule_get_EdgeTraversalOptions<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, EDGE_OPTIONS, to) }
+pub fn MastFwRule_put_EdgeTraversalOptions<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, EDGE_OPTIONS, v) }
+pub fn MastFwRule_get_LocalAppPackageId<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, PACKAGE, to) }
+pub fn MastFwRule_put_LocalAppPackageId<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, PACKAGE, v) }
+pub fn MastFwRule_get_LocalUserOwner<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, OWNER, to) }
+pub fn MastFwRule_put_LocalUserOwner<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, OWNER, v) }
+pub fn MastFwRule_get_LocalUserAuthorizedList<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, LOCAL_USERS, to) }
+pub fn MastFwRule_put_LocalUserAuthorizedList<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, LOCAL_USERS, v) }
+pub fn MastFwRule_get_RemoteUserAuthorizedList<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, REMOTE_USERS, to) }
+pub fn MastFwRule_put_RemoteUserAuthorizedList<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, REMOTE_USERS, v) }
+pub fn MastFwRule_get_RemoteMachineAuthorizedList<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, REMOTE_MACHINES, to) }
+pub fn MastFwRule_put_RemoteMachineAuthorizedList<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, REMOTE_MACHINES, v) }
+pub fn MastFwRule_get_SecureFlags<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, SECURE, to) }
+pub fn MastFwRule_put_SecureFlags<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, SECURE, v) }
+
+// INetFwMgr: NET_FW_PROFILE_STANDARD 1 is the profile.
+
+pub const MGR_METHODS: [&[u8]; 5] = [
+    b"MastFwMgr_get_LocalPolicy", b"MastFwMgr_get_CurrentProfileType", b"MastFwMgr_RestoreDefaults",
+    b"MastFwMgr_IsPortAllowed", b"MastFwMgr_IsIcmpTypeAllowed",
+];
+pub fn MastFwMgr_get_LocalPolicy<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { object(s, FW_POLICY, to) }
+pub fn MastFwMgr_get_CurrentProfileType<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { number(s, to, 1) }
+pub fn MastFwMgr_RestoreDefaults<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwMgr_IsPortAllowed<S: Sys>(s: &S, _o: u64, _image: u64, _version: u64, _port: u64, _address: u64, _protocol: u64, allowed: u64, restricted: u64) -> Answer { variant(s, restricted, Some(false))?; variant(s, allowed, Some(true)) }
+pub fn MastFwMgr_IsIcmpTypeAllowed<S: Sys>(s: &S, _o: u64, _version: u64, _address: u64, _kind: u64, allowed: u64, restricted: u64) -> Answer { variant(s, restricted, Some(false))?; variant(s, allowed, Some(true)) }
+
+// INetFwPolicy.
+
+pub const POLICY_METHODS: [&[u8]; 2] = [
+    b"MastFwPolicy_get_CurrentProfile", b"MastFwPolicy_GetProfileByType",
+];
+pub fn MastFwPolicy_get_CurrentProfile<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { object(s, FW_PROFILE, to) }
+pub fn MastFwPolicy_GetProfileByType<S: Sys>(s: &S, _o: u64, _kind: u64, to: u64) -> Answer { object(s, FW_PROFILE, to) }
+
+// INetFwProfile.
+
+pub const PROFILE_METHODS: [&[u8]; 14] = [
+    b"MastFwProfile_get_Type", b"MastFwProfile_get_FirewallEnabled", b"MastFwProfile_put_FirewallEnabled",
+    b"MastFwProfile_get_ExceptionsNotAllowed", b"MastFwProfile_put_ExceptionsNotAllowed",
+    b"MastFwProfile_get_NotificationsDisabled", b"MastFwProfile_put_NotificationsDisabled",
+    b"MastFwProfile_get_UnicastResponsesToMulticastBroadcastDisabled",
+    b"MastFwProfile_put_UnicastResponsesToMulticastBroadcastDisabled", b"MastFwProfile_get_RemoteAdminSettings",
+    b"MastFwProfile_get_IcmpSettings", b"MastFwProfile_get_GloballyOpenPorts", b"MastFwProfile_get_Services",
+    b"MastFwProfile_get_AuthorizedApplications",
+];
+pub fn MastFwProfile_get_Type<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { number(s, to, 1) }
+pub fn MastFwProfile_get_FirewallEnabled<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwProfile_put_FirewallEnabled<S: Sys>(_s: &S, _o: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwProfile_get_ExceptionsNotAllowed<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwProfile_put_ExceptionsNotAllowed<S: Sys>(_s: &S, _o: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwProfile_get_NotificationsDisabled<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { truth(s, to, true) }
+pub fn MastFwProfile_put_NotificationsDisabled<S: Sys>(_s: &S, _o: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwProfile_get_UnicastResponsesToMulticastBroadcastDisabled<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { truth(s, to, false) }
+pub fn MastFwProfile_put_UnicastResponsesToMulticastBroadcastDisabled<S: Sys>(_s: &S, _o: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastFwProfile_get_RemoteAdminSettings<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { none(s, to) }
+pub fn MastFwProfile_get_IcmpSettings<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { none(s, to) }
+pub fn MastFwProfile_get_GloballyOpenPorts<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { none(s, to) }
+pub fn MastFwProfile_get_Services<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { none(s, to) }
+pub fn MastFwProfile_get_AuthorizedApplications<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { object(s, FW_APPS, to) }
+
+// INetFwAuthorizedApplications, whose items go by the path of the program.
+
+pub const APPS_METHODS: [&[u8]; 5] = [
+    b"MastFwApps_get_Count", b"MastFwApps_Add", b"MastFwApps_Remove", b"MastFwApps_Item", b"MastFwApps_get__NewEnum",
+];
+pub fn MastFwApps_get_Count<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { count(s, APPS, to) }
+pub fn MastFwApps_Add<S: Sys>(s: &S, _o: u64, app: u64) -> Answer { if !mine(s, app, FW_APP)? { return Ok(E_INVALIDARG); } let link = find(s, APPS, APPLICATION, bstr_text(s, peek(app + DATA + 8 * APPLICATION))?)?; add(s, APPS, app)?; if link != 0 { remove(s, link)?; } Ok(S_OK) }
+pub fn MastFwApps_Remove<S: Sys>(s: &S, _o: u64, name: u64) -> Answer { let link = find(s, APPS, APPLICATION, bstr_text(s, name)?)?; if link != 0 { remove(s, link)?; } Ok(S_OK) }
+pub fn MastFwApps_Item<S: Sys>(s: &S, _o: u64, name: u64, to: u64) -> Answer { item(s, APPS, APPLICATION, name, to) }
+pub fn MastFwApps_get__NewEnum<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { none(s, to) }
+
+// INetFwAuthorizedApplication.
+
+pub const APP_METHODS: [&[u8]; 12] = [
+    b"MastFwApp_get_Name", b"MastFwApp_put_Name", b"MastFwApp_get_ProcessImageFileName",
+    b"MastFwApp_put_ProcessImageFileName", b"MastFwApp_get_IpVersion", b"MastFwApp_put_IpVersion",
+    b"MastFwApp_get_Scope", b"MastFwApp_put_Scope", b"MastFwApp_get_RemoteAddresses", b"MastFwApp_put_RemoteAddresses",
+    b"MastFwApp_get_Enabled", b"MastFwApp_put_Enabled",
+];
+pub fn MastFwApp_get_Name<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, NAME, to) }
+pub fn MastFwApp_put_Name<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, NAME, v) }
+pub fn MastFwApp_get_ProcessImageFileName<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, APPLICATION, to) }
+pub fn MastFwApp_put_ProcessImageFileName<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, APPLICATION, v) }
+pub fn MastFwApp_get_IpVersion<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, IP_VERSION, to) }
+pub fn MastFwApp_put_IpVersion<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, IP_VERSION, v) }
+pub fn MastFwApp_get_Scope<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, SCOPE, to) }
+pub fn MastFwApp_put_Scope<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, SCOPE, v) }
+pub fn MastFwApp_get_RemoteAddresses<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, REMOTE_ADDRESSES, to) }
+pub fn MastFwApp_put_RemoteAddresses<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, REMOTE_ADDRESSES, v) }
+pub fn MastFwApp_get_Enabled<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, ENABLED, to) }
+pub fn MastFwApp_put_Enabled<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, ENABLED, v) }

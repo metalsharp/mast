@@ -1,0 +1,272 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Structured exceptions of 32-bit programs. A program links a record of each handler into a list on its stack, whose head is
+//! at FS:0: the next record and the handler, a C function. After the vectored handlers each is asked, from the head on, and
+//! RtlUnwind calls them again, for their cleaning up, down to the one that takes the exception.
+
+use crate::effects::*;
+use crate::exception;
+use crate::own::{copy, fill, scratch};
+use crate::process;
+use crate::state::*;
+use crate::status::*;
+use crate::vm;
+
+// CONTEXT.
+pub const CONTEXT_SIZE: u64 = 0x2CC;
+const C_FLOAT: u64 = 0x1C;
+const C_EXTENDED: u64 = 0xCC;
+const ALL: u64 = 0x1003F;
+/// The general registers in it, by their numbers.
+const PLACES: [u64; 8] = [0xB0, 0xAC, 0xA8, 0xA4, 0xC4, 0xB4, 0xA0, 0x9C];
+const C_EIP: u64 = 0xB8;
+const C_EFLAGS: u64 = 0xC0;
+
+// EXCEPTION_RECORD.
+pub const RECORD_SIZE: u64 = 0x50;
+const NONCONTINUABLE: u64 = 1;
+const UNWINDING: u64 = 2;
+const EXIT_UNWIND: u64 = 4;
+const NESTED: u64 = 0x10;
+const END: u64 = 0xFFFFFFFF;
+
+/// Writes the state of the thread of these records, as far as the flags say, into memory that was checked.
+pub fn capture_at(t: u64, to: u64, flags: u64) {
+    poke32(to, flags);
+    if flags & 1 != 0 {
+        poke32(to + C_EIP, peek(t + RIP));
+        poke32(to + C_EFLAGS, peek(t + FLAGS));
+        poke32(to + 0xBC, 0x23);
+        poke32(to + 0xC8, 0x2B);
+        for i in [4usize, 5].iter() { poke32(to + PLACES[*i], peek(t + 8 * *i as u64)); }
+    }
+    if flags & 2 != 0 { for i in [0usize, 1, 2, 3, 6, 7].iter() { poke32(to + PLACES[*i], peek(t + 8 * *i as u64)); } }
+    if flags & 4 != 0 { poke32(to + 0x8C, 0x2B); poke32(to + 0x90, 0x53); poke32(to + 0x94, 0x2B); poke32(to + 0x98, 0x2B); }
+    if flags & 0x10 != 0 { fill(to + 4, 0, 24); }
+    let (status, control, tags) = (peek(t + X87_STATUS), peek(t + X87_CONTROL), peek(t + X87_TAGS));
+    let whole = status | if status & !control & 0x3F != 0 { 0x8080 } else { 0 };
+    if flags & 8 != 0 {
+        let f = to + C_FLOAT;
+        poke32(f, 0xFFFF0000 | control);
+        poke32(f + 4, 0xFFFF0000 | whole);
+        // Two bits a register here, where 3 says that it is empty.
+        let mut two = 0u64;
+        for i in 0..8u64 {
+            let (low, high) = (peek(t + X87 + 16 * i), peek(t + X87 + 16 * i + 8) & 0x7FFF);
+            let tag = if (tags >> (i as u32)) & 1 == 0 { 3u64 } else if low == 0 && high == 0 { 1 } else if high == 0 || high == 0x7FFF || low >> 63 == 0 { 2 } else { 0 };
+            two |= tag << ((2 * i) as u32);
+        }
+        poke32(f + 8, 0xFFFF0000 | two);
+        poke32(f + 12, peek(t + X87_IP));
+        poke32(f + 16, 0x23 | peek(t + X87_OPCODE) << 16);
+        poke32(f + 20, peek(t + X87_DATA));
+        poke32(f + 24, 0x2B);
+        for i in 0..8u64 {
+            let from = t + X87 + ((((status >> 11) + i) & 7) << 4);
+            poke(f + 28 + 10 * i, peek(from));
+            poke16(f + 36 + 10 * i, peek(from + 8));
+        }
+        poke32(f + 108, 0);
+    }
+    if flags & 0x20 != 0 {
+        let x = to + C_EXTENDED;
+        fill(x, 0, 512);
+        poke16(x, control);
+        poke16(x + 2, whole);
+        poke16(x + 4, tags);
+        poke16(x + 6, peek(t + X87_OPCODE));
+        poke32(x + 8, peek(t + X87_IP));
+        poke32(x + 12, 0x23);
+        poke32(x + 16, peek(t + X87_DATA));
+        poke32(x + 20, 0x2B);
+        poke32(x + 24, peek(t + MXCSR));
+        poke32(x + 28, 0xFFFF);
+        for i in 0..8u64 {
+            let from = t + X87 + ((((status >> 11) + i) & 7) << 4);
+            poke(x + 32 + 16 * i, peek(from));
+            poke(x + 40 + 16 * i, peek(from + 8));
+        }
+        copy(x + 0xA0, t + VECTORS, 128);
+    }
+}
+
+/// And takes it from there.
+pub fn restore_at(t: u64, from: u64) {
+    let flags = peek32(from);
+    if flags & 1 != 0 {
+        poke(t + RIP, peek32(from + C_EIP));
+        poke(t + FLAGS, (peek32(from + C_EFLAGS) & 0x244DD5) | 0x202);
+        for i in [4usize, 5].iter() { poke(t + 8 * *i as u64, peek32(from + PLACES[*i])); }
+    }
+    if flags & 2 != 0 { for i in [0usize, 1, 2, 3, 6, 7].iter() { poke(t + 8 * *i as u64, peek32(from + PLACES[*i])); } }
+    if flags & 0x20 != 0 {
+        poke(t + MXCSR, peek32(from + C_EXTENDED + 24) & 0xFFFF);
+        copy(t + VECTORS, from + C_EXTENDED + 0xA0, 128);
+    }
+    if flags & 8 != 0 {
+        let f = from + C_FLOAT;
+        let status = peek32(f + 4) & 0x7F7F;
+        poke(t + X87_CONTROL, (peek32(f) & 0x1F3F) | 0x40);
+        poke(t + X87_STATUS, status);
+        let two = peek32(f + 8);
+        let mut tags = 0u64;
+        for i in 0..8u64 { if (two >> ((2 * i) as u32)) & 3 != 3 { tags |= 1 << (i as u32); } }
+        poke(t + X87_TAGS, tags);
+        poke(t + X87_IP, peek32(f + 12));
+        poke(t + X87_OPCODE, (peek32(f + 16) >> 16) & 0x7FF);
+        poke(t + X87_DATA, peek32(f + 20));
+        for i in 0..8u64 {
+            let to = t + X87 + ((((status >> 11) + i) & 7) << 4);
+            poke(to, peek(f + 28 + 10 * i));
+            poke(to + 8, peek16(f + 36 + 10 * i));
+        }
+    }
+}
+
+/// Memory on the guest's stack below where it stands, which stands below that afterwards.
+fn stand<S: Sys>(s: &S, size: u64) -> Result<u64, Fault> {
+    let sp = s.t(RSP);
+    let at = (sp - size) & !15;
+    if at < s.t(STACK_LOW) + 0x3000 && sp >= s.t(STACK_LOW) && sp < s.t(STACK_HIGH) { return Err(Fault::Raise(STACK_OVERFLOW)); }
+    let mut page = sp & !0xFFF;
+    while page >= (at - 64) & !0xFFF { vm::grow(s, page); page -= 4096; }
+    s.span(at, size, WRITE)?;
+    s.set_t(RSP, at);
+    Ok(at)
+}
+
+/// Calls a handler with a frame of its own at the head of the list, so that an exception in it is known as nested.
+fn ask_one<S: Sys>(s: &S, record: u64, frame: u64, context: u64, room: u64, inner: u64) -> Answer {
+    let head = s.t(TEB32);
+    let handler = s.r32(frame + 4)?;
+    let first = peek32(head);
+    // Two words for the dispatcher's context, then the frame: the next, the handler, and whose handler runs.
+    poke32(room, 0);
+    poke32(room + 8, first);
+    poke32(room + 12, inner);
+    poke32(room + 16, frame);
+    poke32(head, room + 8);
+    let r = s.call(handler, &[record, frame, context, room]);
+    poke32(head, first);
+    Ok(r? & 0xFFFFFFFF)
+}
+fn on_stack<S: Sys>(s: &S, frame: u64) -> bool { frame & 3 == 0 && frame >= s.t(STACK_LOW) && frame < s.t(STACK_HIGH) - 8 }
+
+/// Raises an exception where the processor stands: `r` is its record in the 64-bit layout.
+pub fn dispatch<S: Sys>(s: &S, r: u64) -> ! {
+    match ask(s, r) {
+        Ok(context) => { restore_at(s.thread(), context); s.resume() }
+        Err(_) => exception::fatal(s, r, 0),
+    }
+}
+fn ask<S: Sys>(s: &S, r: u64) -> Answer {
+    let own = scratch(s, CONTEXT_SIZE);
+    capture_at(s.thread(), own, ALL);
+    let at = stand(s, CONTEXT_SIZE + RECORD_SIZE + 0x40)?;
+    let (pointers, room, record, context) = (at, at + 8, at + 0x30, at + 0x30 + RECORD_SIZE);
+    copy(context, own, CONTEXT_SIZE);
+    record_out(r, record);
+    poke32(pointers, record);
+    poke32(pointers + 4, context);
+    let code = peek32(record);
+
+    let mut v = s.p(VECTORED);
+    while v != 0 {
+        let next = peek(v);
+        if s.call(peek(v + 16), &[pointers])? & 0xFFFFFFFF == 0xFFFFFFFF { return go_on(s, record, context); }
+        v = next;
+    }
+
+    let inner = inner_handler(s, false);
+    let mut frame = s.r32(s.t(TEB32))?;
+    let (mut nested, mut steps) = (0u64, 0u64);
+    while frame != END && steps < 100000 {
+        steps += 1;
+        if !on_stack(s, frame) { poke32(record + 4, peek32(record + 4) | 8); break; }
+        let answer = ask_one(s, record, frame, context, room, inner)?;
+        if nested == frame { poke32(record + 4, peek32(record + 4) & !NESTED); nested = 0; }
+        match answer {
+            0 => return go_on(s, record, context),
+            1 => {}
+            2 => { poke32(record + 4, peek32(record + 4) | NESTED); nested = most(nested, peek32(room)); }
+            _ => exception::raise(s, INVALID_DISPOSITION, NONCONTINUABLE, &[]),
+        }
+        frame = s.r32(frame)?;
+    }
+
+    let filter = s.p(TOP_FILTER);
+    if filter != 0 && code != STACK_BUFFER_OVERRUN {
+        let answer = s.call(filter, &[pointers])? & 0xFFFFFFFF;
+        if answer == 0xFFFFFFFF { return go_on(s, record, context); }
+        if answer == 1 { process::leave(s, code); }
+    }
+    Err(Fault::Raise(code))
+}
+fn go_on<S: Sys>(s: &S, record: u64, context: u64) -> Answer {
+    if peek32(record + 4) & NONCONTINUABLE != 0 { exception::raise(s, NONCONTINUABLE_EXCEPTION, NONCONTINUABLE, &[]); }
+    Ok(context)
+}
+fn inner_handler<S: Sys>(s: &S, unwinding: bool) -> u64 {
+    let Some(nt) = crate::module::loaded(s, crate::own::ascii(s, b"ntdll.dll")) else { return 0; };
+    crate::module::own(s, nt, if unwinding { b"MastCollidedHandler" } else { b"MastNestedHandler" })
+}
+
+/// A record of the 64-bit layout in the runtime's memory, as one of the 32-bit layout, and back.
+fn record_out(from: u64, to: u64) {
+    fill(to, 0, RECORD_SIZE);
+    copy(to, from, 8);
+    poke32(to + 8, peek(from + 8));
+    poke32(to + 12, peek(from + 16));
+    let n = least(peek32(from + 24), 15);
+    poke32(to + 16, n);
+    let mut i = 0u64;
+    while i < n { poke32(to + 20 + 4 * i, peek(from + 32 + 8 * i)); i += 1; }
+}
+pub fn record_in<S: Sys>(s: &S, from: u64, to: u64) -> Result<(), Fault> {
+    let r = s.span(from, RECORD_SIZE, READ)?;
+    fill(to, 0, exception::RECORD_SIZE);
+    copy(to, r, 8);
+    poke(to + 8, peek32(r + 8));
+    poke(to + 16, peek32(r + 12));
+    let n = least(peek32(r + 16), 15);
+    poke32(to + 24, n);
+    let mut i = 0u64;
+    while i < n { poke(to + 32 + 8 * i, peek32(r + 20 + 4 * i)); i += 1; }
+    Ok(())
+}
+
+/// RtlUnwind: calls the handlers above the target's frame, or all if it is 0, and takes them out of the list.
+pub fn unwind<S: Sys>(s: &S, target: u64, given: u64) -> Result<(), Fault> {
+    let (rip, rsp) = (s.t(RIP), s.t(RSP));
+    let own = scratch(s, CONTEXT_SIZE);
+    capture_at(s.thread(), own, 0x10007);
+    let back = s.r32(rsp)?;
+    let at = stand(s, CONTEXT_SIZE + RECORD_SIZE + 0x40)?;
+    let (room, spare, context) = (at + 8, at + 0x30, at + 0x30 + RECORD_SIZE);
+    copy(context, own, CONTEXT_SIZE);
+    let record = if given != 0 { s.span(given, RECORD_SIZE, WRITE)? } else {
+        fill(spare, 0, RECORD_SIZE);
+        poke32(spare, UNWIND);
+        poke32(spare + 12, back);
+        spare
+    };
+    poke32(record + 4, peek32(record + 4) | UNWINDING | if target == 0 { EXIT_UNWIND } else { 0 });
+    let inner = inner_handler(s, true);
+    let head = s.t(TEB32);
+    let mut frame = peek32(head);
+    while frame != END && frame != target {
+        if target != 0 && frame > target { exception::raise(s, INVALID_UNWIND_TARGET, NONCONTINUABLE, &[]); }
+        if !on_stack(s, frame) { exception::raise(s, BAD_STACK, NONCONTINUABLE, &[]); }
+        match ask_one(s, record, frame, context, room, inner)? {
+            1 => {}
+            3 => { frame = peek32(room); }
+            _ => exception::raise(s, INVALID_DISPOSITION, NONCONTINUABLE, &[]),
+        }
+        frame = s.r32(frame)?;
+        poke32(head, frame);
+    }
+    s.set_t(RIP, rip);
+    s.set_t(RSP, rsp);
+    Ok(())
+}

@@ -31,6 +31,13 @@ uint32_t write_directory(Writer &w, const Image &i, int part);     // 1 Exif's o
 
 struct EncoderParameter { GUID what; ULONG count, type; const void *value; };
 struct EncoderParameters { UINT count; EncoderParameter at[1]; };
+// The program's list has 28 bytes for each and 4 before the first in a 32-bit one, and 32 and 8 in another.
+inline size_t parameters_size(size_t n) { return host->narrow ? 4 + 28 * n : 8 + 32 * n; }
+inline EncoderParameter parameter_at(const EncoderParameters *p, size_t i) {
+    EncoderParameter e{};
+    memcpy(&e, reinterpret_cast<const uint8_t *>(p) + parameters_size(i), host->narrow ? 28 : 32);
+    return e;
+}
 struct Options {
     int quality = 75, compression = 0, depth = 0, flag = 0;     // EncoderValue's numbers, 0 being none given
     std::vector<int> transforms;

@@ -22,6 +22,11 @@ extern "C" __attribute__((visibility("default"))) const mbi_bridge *mbi_bridge_e
         all.push_back(mbi::interface<IClassFactory>);
         return all;
     }();
-    static const mbi_bridge bridge = { MBI_ABI_VERSION, sizeof(mbi_bridge), "input", "1.0", "AGPL-3.0-only", modules.data(), modules.size(), interfaces.data(), interfaces.size(), attach, detach };
+    static const std::vector<mbi_structure> structures = [] {
+        std::vector<mbi_structure> all;
+        for (auto &part : { dinput_structures(), hidp_structures(), setup_structures() }) all.insert(all.end(), part.begin(), part.end());
+        return all;
+    }();
+    static const mbi_bridge bridge = { MBI_ABI_VERSION, sizeof(mbi_bridge), "input", "1.0", "AGPL-3.0-only", modules.data(), modules.size(), interfaces.data(), interfaces.size(), attach, detach, structures.data(), structures.size() };
     return &bridge;
 }

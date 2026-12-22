@@ -5,7 +5,7 @@
 //! records of what a file is, and what vcruntime140.dll and msvcrt.dll export beside the rest.
 
 use crate::crt::{self, EINVAL, ERANGE, invalid, mine};
-use crate::crt_io;
+use crate::crt_io::{self, COUNTED, OLD, OLD_WIDE};
 use crate::effects::*;
 use crate::k_memory::free_guest;
 use crate::own::{Wide, copy, fill, scratch};
@@ -14,7 +14,7 @@ use crate::state::*;
 use crate::text;
 
 const END: u64 = 0xFFFFFFFFFFFFFFFF;
-const TRUNCATE: u64 = 0xFFFFFFFFFFFFFFFF;
+pub const TRUNCATE: u64 = 0xFFFFFFFFFFFFFFFF;
 const STRUNCATE: u64 = 80;
 /// The thread's place for __pxcptinfoptrs, after what `crt` keeps in the same block.
 const EXCEPTION_POINTERS: u64 = 0x6B0;
@@ -48,9 +48,9 @@ pub fn wmemmove_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, count: u64) -> A
 /// mbsrtowcs_s and wcsrtombs_s: at most `limit` characters, or as many as fit for _TRUNCATE, and a zero, which the
 /// result counts.
 fn converted<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, limit: u64, unit: u64) -> Answer {
-    s.want64(got, 0)?;
+    s.wantp(got, 0)?;
     if (to == 0) != (room == 0) || at == 0 { return invalid(s, EINVAL, EINVAL); }
-    let from = s.r64(at)?;
+    let from = s.rp(at)?;
     if from == 0 { return invalid(s, EINVAL, EINVAL); }
     let page = crt::text_page(s);
     let mut whole = true;
@@ -74,9 +74,9 @@ fn converted<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, limit: u64, u
         s.give(to, p, unit * n)?;
         crate::crt_text::put(s, to + unit * n, unit, 0)?;
         // The source ends at 0 if all of it was taken. Partial: else it is told by the converted count.
-        s.w64(at, if whole { 0 } else { from + n * (3 - unit) })?;
+        s.wp(at, if whole { 0 } else { from + n * (3 - unit) })?;
     }
-    s.want64(got, n + 1)?;
+    s.wantp(got, n + 1)?;
     Ok(if to != 0 && !whole && limit == TRUNCATE { STRUNCATE } else { 0 })
 }
 pub fn mbsrtowcs_s<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, limit: u64, _state: u64) -> Answer { converted(s, got, to, room, at, limit, 2) }
@@ -123,6 +123,60 @@ pub fn _mktemp_s<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
     Ok(17)
 }
 
+/// The addresses of an old runtime's variables.
+pub fn __p__iob<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_iob")) }
+pub fn __p__timezone<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_timezone")) }
+pub fn __p__daylight<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_daylight")) }
+pub fn __p__dstbias<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_dstbias")) }
+pub fn __p__tzname<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_tzname")) }
+pub fn __p___mb_cur_max<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"__mb_cur_max")) }
+pub fn __p__mbctype<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_mbctype")) }
+pub fn __p__pctype<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_pctype")) }
+pub fn __p__pwctype<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_pwctype")) }
+pub fn __p__amblksiz<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_amblksiz")) }
+pub fn __p__osver<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_osver")) }
+pub fn __p__winver<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_winver")) }
+pub fn __p__winmajor<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_winmajor")) }
+pub fn __p__winminor<S: Sys>(s: &S) -> Answer { Ok(crt::variable(s, b"_winminor")) }
+
+/// _ecvt and _fcvt: the digits in the thread's buffer, which the next call uses again.
+pub fn _ecvt<S: Sys>(s: &S, value: u64, count: u64, point: u64, sign: u64) -> Answer { let to = crt::digits_buffer(s); Ok(if digits(s, to, crt::DIGITS_SIZE, value, most_digits(count, 400), point, sign, true)? == 0 { to } else { 0 }) }
+pub fn _fcvt<S: Sys>(s: &S, value: u64, count: u64, point: u64, sign: u64) -> Answer { let to = crt::digits_buffer(s); Ok(if digits(s, to, crt::DIGITS_SIZE, value, most_digits(count, 200), point, sign, false)? == 0 { to } else { 0 }) }
+fn most_digits(count: u64, most: u64) -> u64 { let count = count & 0xFFFFFFFF; if count >> 31 != 0 { 0 } else { least(count, most) } }
+/// _gcvt: a number as %g has it, with that many digits, and a point even if nothing is behind it.
+pub fn _gcvt<S: Sys>(s: &S, value: u64, count: u64, to: u64) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, 0); }
+    let room = 1024u64;
+    if gcvt(s, to, room, value, count)? == 0 { Ok(to) } else { Ok(0) }
+}
+pub fn _gcvt_s<S: Sys>(s: &S, to: u64, room: u64, value: u64, count: u64) -> Answer {
+    if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    gcvt(s, to, room, value, count)
+}
+fn gcvt<S: Sys>(s: &S, to: u64, room: u64, value: u64, count: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if count >> 31 != 0 || count >= room { s.w8(to, 0)?; return invalid(s, ERANGE, ERANGE); }
+    let b = scratch(s, 1500);
+    let count = if count == 0 { 1 } else { least(count, 700) };
+    let mut k = 0u64;
+    let size = value & 0x7FFFFFFFFFFFFFFF;
+    if value >> 63 != 0 { poke8(b, 45); k = 1; }
+    let n = k + s.digits(b + k, 1400, 103, count, size);
+    // The point goes behind the whole part, before an exponent.
+    let (mut i, mut end, mut seen, mut word) = (0u64, n, false, false);
+    while i < n {
+        let c = peek8(b + i);
+        if c == 46 { seen = true; } else if c | 32 == 101 && end == n { end = i; } else if c | 32 == 110 { word = true; }
+        i += 1;
+    }
+    let extra = if seen || word { 0 } else { 1 };
+    if n + extra >= room { s.w8(to, 0)?; return invalid(s, ERANGE, ERANGE); }
+    s.give(to, b, end)?;
+    if extra != 0 { s.w8(to + end, 46)?; }
+    s.give(to + end + extra, b + end, n - end)?;
+    s.w8(to + n + extra, 0)?;
+    Ok(0)
+}
 /// _ecvt_s: the digits of a number, rounded to `count`, where its point is among them, and its sign.
 pub fn _ecvt_s<S: Sys>(s: &S, to: u64, room: u64, value: u64, count: u64, point: u64, sign: u64) -> Answer { digits(s, to, room, value, count, point, sign, true) }
 pub fn _fcvt_s<S: Sys>(s: &S, to: u64, room: u64, value: u64, count: u64, point: u64, sign: u64) -> Answer { digits(s, to, room, value, count, point, sign, false) }
@@ -202,12 +256,12 @@ pub fn _wsopen_dispatch<S: Sys>(s: &S, name: u64, flags: u64, share: u64, mode: 
 }
 /// _stat32i64: times of 32 bits and a size of 64, made of _stat64's record: the size is at 24 in both, and the times
 /// follow it.
-fn stat_mixed<S: Sys>(s: &S, to: u64, get: u64, narrow: bool) -> Answer {
+fn stat_mixed<S: Sys, F: Fn(u64) -> Answer>(s: &S, to: u64, get: F) -> Answer {
     if to == 0 { return invalid(s, EINVAL, END); }
     s.span(to, 48, WRITE)?;
     let place = guest_keep(s, 56);
     if place == 0 { return Ok(END); }
-    let r = if narrow { crt_io::_stat64(s, get, place)? } else { crt_io::_wstat64(s, get, place)? };
+    let r = get(place)?;
     let p = s.span(place, 56, READ)?;
     let q = s.span(to, 48, WRITE)?;
     copy(q, p, 32);
@@ -216,8 +270,9 @@ fn stat_mixed<S: Sys>(s: &S, to: u64, get: u64, narrow: bool) -> Answer {
     free_guest(s, place);
     Ok(r)
 }
-pub fn _stat32i64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { stat_mixed(s, to, name, true) }
-pub fn _wstat32i64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { stat_mixed(s, to, name, false) }
+pub fn _stat32i64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { stat_mixed(s, to, |place| crt_io::_stat64(s, name, place)) }
+pub fn _wstat32i64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { stat_mixed(s, to, |place| crt_io::_wstat64(s, name, place)) }
+pub fn _fstat32i64<S: Sys>(s: &S, fd: u64, to: u64) -> Answer { stat_mixed(s, to, |place| crt_io::_fstat64(s, fd, place)) }
 
 /// _timespec32_get: the time, with TIME_UTC 1, in seconds of 32 bits and nanoseconds.
 pub fn _timespec32_get<S: Sys>(s: &S, to: u64, base: u64) -> Answer {
@@ -272,24 +327,246 @@ pub fn _SetWinRTOutOfMemoryExceptionCallback<S: Sys>(_s: &S, _callback: u64) -> 
 pub fn set_unexpected<S: Sys>(_s: &S, _function: u64) -> Answer { Ok(0) }
 pub fn unexpected<S: Sys>(s: &S) -> Answer { crt::terminate(s) }
 
+// The multibyte code page, which is one of one byte a character here, whatever is set. Partial for that.
+
+pub fn _ismbbkalnum<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbbkana<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbbkprint<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbbkpunct<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbbtrail<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbchira<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbckata<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbcl0<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbcl1<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbcl2<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbclegal<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbcsymbol<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _ismbslead<S: Sys>(_s: &S, _start: u64, _at: u64) -> Answer { Ok(0) }
+pub fn _ismbstrail<S: Sys>(_s: &S, _start: u64, _at: u64) -> Answer { Ok(0) }
+pub fn _mbcjistojms<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _mbcjmstojis<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn _mbctohira<S: Sys>(_s: &S, c: u64) -> Answer { Ok(c & 0xFFFFFFFF) }
+pub fn _mbctokata<S: Sys>(_s: &S, c: u64) -> Answer { Ok(c & 0xFFFFFFFF) }
+pub fn _mbbtombc<S: Sys>(_s: &S, c: u64) -> Answer { Ok(c & 0xFFFFFFFF) }
+pub fn _mbctombb<S: Sys>(_s: &S, c: u64) -> Answer { Ok(c & 0xFFFFFFFF) }
+pub fn _mbclen<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(1) }
+pub fn _getmbcp<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn _setmbcp<S: Sys>(_s: &S, _page: u64) -> Answer { Ok(0) }
+pub fn _mbbtype<S: Sys>(_s: &S, c: u64, _before: u64) -> Answer { Ok(if c & 0xFF == 0 { END } else { 0 }) }
+pub fn _mbsbtype<S: Sys>(s: &S, at: u64, n: u64) -> Answer { let size = crate::crt_text::strnlen(s, at, n + 1)?; Ok(if size <= n { END } else { 0 }) }
+pub fn _mbccpy<S: Sys>(s: &S, to: u64, from: u64) -> Answer { let c = s.r8(from)?; s.w8(to, c)?; Ok(0) }
+pub fn _mbccpy_s<S: Sys>(s: &S, to: u64, room: u64, copied: u64, from: u64) -> Answer { if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); } if from == 0 { s.w8(to, 0)?; return invalid(s, EINVAL, EINVAL); } let c = s.r8(from)?; s.w8(to, c)?; if copied != 0 { s.w32(copied, 1)?; } Ok(0) }
+pub fn _mbsdec<S: Sys>(_s: &S, start: u64, at: u64) -> Answer { Ok(if start >= at { 0 } else { at - 1 }) }
+pub fn _mbsinc<S: Sys>(_s: &S, at: u64) -> Answer { Ok(at + 1) }
+pub fn _mbsnextc<S: Sys>(s: &S, at: u64) -> Answer { s.r8(at) }
+pub fn _mbsninc<S: Sys>(s: &S, at: u64, n: u64) -> Answer { if at == 0 { return Ok(0); } Ok(at + crate::crt_text::strnlen(s, at, n)?) }
+pub fn _mbsnbcnt<S: Sys>(s: &S, at: u64, n: u64) -> Answer { crate::crt_text::strnlen(s, at, n) }
+pub fn _mbsnccnt<S: Sys>(s: &S, at: u64, n: u64) -> Answer { crate::crt_text::strnlen(s, at, n) }
+pub fn _mbsspnp<S: Sys>(s: &S, at: u64, set: u64) -> Answer { let p = at + crate::crt_text::strspn(s, at, set)?; Ok(if s.r8(p)? == 0 { 0 } else { p }) }
+
+/// Whether a text ends in its buffer, for the functions that write over it.
+fn whole<S: Sys>(s: &S, at: u64, room: u64, unit: u64) -> Result<bool, Fault> {
+    if at == 0 || room == 0 { return Ok(false); }
+    let n = if unit == 1 { crate::crt_text::strnlen(s, at, room)? } else { crate::crt_text::wcsnlen(s, at, room)? };
+    if n < room { return Ok(true); }
+    crate::crt_text::put(s, at, unit, 0)?;
+    Ok(false)
+}
+pub fn _strset_s<S: Sys>(s: &S, at: u64, room: u64, c: u64) -> Answer { if !whole(s, at, room, 1)? { return invalid(s, EINVAL, EINVAL); } crate::crt_text::_strset(s, at, c)?; Ok(0) }
+pub fn _strnset_s<S: Sys>(s: &S, at: u64, room: u64, c: u64, count: u64) -> Answer { if !whole(s, at, room, 1)? { return invalid(s, EINVAL, EINVAL); } crate::crt_text::_strnset(s, at, c, count)?; Ok(0) }
+pub fn _wcsset_s<S: Sys>(s: &S, at: u64, room: u64, c: u64) -> Answer { if !whole(s, at, room, 2)? { return invalid(s, EINVAL, EINVAL); } crate::crt_text::_wcsset(s, at, c)?; Ok(0) }
+pub fn _wcsnset_s<S: Sys>(s: &S, at: u64, room: u64, c: u64, count: u64) -> Answer { if !whole(s, at, room, 2)? { return invalid(s, EINVAL, EINVAL); } crate::crt_text::_wcsnset(s, at, c, count)?; Ok(0) }
+
+/// _get_current_locale: an object that stands for the current locale, as `_create_locale` gives one.
+pub fn _get_current_locale<S: Sys>(s: &S) -> Answer { crate::crt_text::_create_locale(s, 0, 0) }
+pub fn _wcreate_locale<S: Sys>(s: &S, category: u64, name: u64) -> Answer { crate::crt_text::_create_locale(s, category, name) }
+pub fn _get_printf_count_output<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn _set_printf_count_output<S: Sys>(_s: &S, _on: u64) -> Answer { Ok(0) }
+pub fn _get_unexpected<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn _sleep<S: Sys>(s: &S, ms: u64) -> Answer { crate::k_base::Sleep(s, if ms & 0xFFFFFFFF == 0 { 1 } else { ms }) }
+pub fn _lsearch<S: Sys>(s: &S, key: u64, base: u64, count: u64, size: u64, f: u64) -> Answer { let at = crate::crt_text::_lfind(s, key, base, count, size, f)?; if at != 0 { return Ok(at); } added(s, key, base, count, size & 0xFFFFFFFF) }
+pub fn _lsearch_s<S: Sys>(s: &S, key: u64, base: u64, count: u64, size: u64, f: u64, context: u64) -> Answer { if key == 0 || base == 0 || count == 0 || size == 0 || f == 0 { return invalid(s, EINVAL, 0); } let at = crate::crt_text::_lfind_s(s, key, base, count, size, f, context)?; if at != 0 { return Ok(at); } added(s, key, base, count, size) }
+/// The key at the end of the array that didn't have it.
+fn added<S: Sys>(s: &S, key: u64, base: u64, count: u64, size: u64) -> Answer {
+    let n = s.r32(count)?;
+    let to = base + n * size;
+    s.give(to, s.span(key, size, READ)?, size)?;
+    s.w32(count, n + 1)?;
+    Ok(to)
+}
+
+// Folders, drives and names.
+
+pub fn _chdrive<S: Sys>(s: &S, drive: u64) -> Answer { let d = drive & 0xFFFFFFFF; if d == 0 || d > 26 { return invalid(s, crt::EACCES, END); } let w = drive_folder(s, d); if crate::k_files::set_current(s, w)? == 0 { crt::from_windows(s, crate::rtl::last_error(s)); return Ok(END); } Ok(0) }
+/// Where a drive's current folder is, 1 for A. 0 is the current drive.
+fn drive_folder<S: Sys>(s: &S, drive: u64) -> Wide {
+    if drive == 0 { return crate::k_files::current(s); }
+    let mut b = crate::own::Buffer::new(s);
+    b.unit(64 + drive);
+    b.unit(58);
+    let w = b.done();
+    crate::path::full(s, w)
+}
+pub fn _getdcwd<S: Sys>(s: &S, drive: u64, to: u64, room: u64) -> Answer { let d = drive & 0xFFFFFFFF; if d > 26 { return invalid(s, crt::EACCES, 0); } let w = drive_folder(s, d); crt_io::give_path(s, w, to, room & 0xFFFFFFFF, 1) }
+pub fn _wgetdcwd<S: Sys>(s: &S, drive: u64, to: u64, room: u64) -> Answer { let d = drive & 0xFFFFFFFF; if d > 26 { return invalid(s, crt::EACCES, 0); } let w = drive_folder(s, d); crt_io::give_path(s, w, to, room & 0xFFFFFFFF, 2) }
+pub fn _getdrives<S: Sys>(s: &S) -> Answer { crate::k_files::GetLogicalDrives(s) }
+/// _getdiskfree: the clusters in all, those that are free, the sectors in each, and the bytes in each of those.
+pub fn _getdiskfree<S: Sys>(s: &S, drive: u64, to: u64) -> Answer { 
+    let d = drive & 0xFFFFFFFF;
+    if to == 0 || d > 26 { return invalid(s, EINVAL, EINVAL); }
+    let b = guest_keep(s, 32);
+    let letter = if d == 0 { crate::k_files::current(s).get(0) } else { 64 + d };
+    poke16(b, letter);
+    poke16(b + 2, 58);
+    poke16(b + 4, 92);
+    poke16(b + 6, 0);
+    let good = crate::k_files::GetDiskFreeSpaceW(s, b, b + 8, b + 12, b + 16, b + 20)?;
+    let (sectors, size, free, all) = (peek32(b + 8), peek32(b + 12), peek32(b + 16), peek32(b + 20));
+    free_guest(s, b);
+    if good == 0 { return Ok(crate::rtl::last_error(s)); }
+    s.w32(to, all)?;
+    s.w32(to + 4, free)?;
+    s.w32(to + 8, sectors)?;
+    s.w32(to + 12, size)?;
+    Ok(0)
+ }
+/// _searchenv: a file's whole name if it is in the current folder or in one that a variable such as PATH lists, or nothing.
+fn search_folders<S: Sys>(s: &S, name: Wide, list: Wide) -> Option<Wide> {
+    if name.count == 0 { return None; }
+    if crate::k_files::found(s, name).is_ok() { return Some(crate::path::full(s, name)); }
+    let Some(list) = crate::process::variable(s, list) else { return None; };
+    let mut i = 0u64;
+    while i < list.count {
+        let rest = list.from(i);
+        let n = least(rest.find(59), rest.count);
+        i += n + 1;
+        if n == 0 { continue; }
+        let mut b = crate::own::Buffer::new(s);
+        b.wide(rest.first(n));
+        if rest.get(n - 1) != 92 { b.unit(92); }
+        b.wide(name);
+        let w = b.done();
+        if crate::k_files::found(s, w).is_ok() { return Some(crate::path::full(s, w)); }
+    }
+    None
+}
+fn searched<S: Sys>(s: &S, name: Wide, list: Wide, to: u64, room: u64, unit: u64) -> Answer {
+    crate::crt_text::put(s, to, unit, 0)?;
+    let Some(w) = search_folders(s, name, list) else { crt::set_errno(s, 2); return Ok(2); };
+    Ok(if crt_io::give_path(s, w, to, room, unit)? == 0 { ERANGE } else { 0 })
+}
+pub fn _searchenv<S: Sys>(s: &S, name: u64, list: u64, to: u64) -> Answer { if name == 0 || list == 0 || to == 0 { return invalid(s, EINVAL, 0); } let (n, l) = (crt_io::narrow_name(s, name)?, crt_io::narrow_name(s, list)?); searched(s, n, l, to, 260, 1)?; Ok(0) }
+pub fn _wsearchenv<S: Sys>(s: &S, name: u64, list: u64, to: u64) -> Answer { if name == 0 || list == 0 || to == 0 { return invalid(s, EINVAL, 0); } let (n, l) = (s.wide(name)?, s.wide(list)?); searched(s, n, l, to, 260, 2)?; Ok(0) }
+pub fn _searchenv_s<S: Sys>(s: &S, name: u64, list: u64, to: u64, room: u64) -> Answer { if name == 0 || list == 0 || to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); } let (n, l) = (crt_io::narrow_name(s, name)?, crt_io::narrow_name(s, list)?); searched(s, n, l, to, room, 1) }
+pub fn _wsearchenv_s<S: Sys>(s: &S, name: u64, list: u64, to: u64, room: u64) -> Answer { if name == 0 || list == 0 || to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); } let (n, l) = (s.wide(name)?, s.wide(list)?); searched(s, n, l, to, room, 2) }
+pub fn _wmktemp_s<S: Sys>(s: &S, at: u64, size: u64) -> Answer { 
+    // The name is made of bytes, and given back: what changes are its last six characters.
+    if at == 0 || size == 0 { return invalid(s, EINVAL, EINVAL); }
+    let w = s.wide(at)?;
+    if w.count >= size || w.count < 6 { s.w16(at, 0)?; return invalid(s, EINVAL, EINVAL); }
+    let b = guest_keep(s, 8);
+    for i in 0..6u64 { poke8(b + i, if w.get(w.count - 6 + i) < 128 { w.get(w.count - 6 + i) } else { 63 }); }
+    let r = _mktemp_s(s, b, 8)?;
+    for i in 0..6u64 { s.w16(at + 2 * (w.count - 6 + i), peek8(b + i))?; }
+    free_guest(s, b);
+    if r != 0 { s.w16(at, 0)?; }
+    Ok(r)
+ }
+pub fn _mktemp<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, 0); } let n = s.length(at, 1)?; Ok(if _mktemp_s(s, at, n + 1)? == 0 { at } else { 0 }) }
+pub fn _wmktemp<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return invalid(s, EINVAL, 0); } let n = s.length(at, 2)?; Ok(if _wmktemp_s(s, at, n + 1)? == 0 { at } else { 0 }) }
+pub fn _wcreat<S: Sys>(s: &S, name: u64, mode: u64) -> Answer { crt_io::_wopen(s, name, 0x302, mode) }
+pub fn _rmtmp<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+// Messages and dates.
+
+pub fn _strerror<S: Sys>(s: &S, prefix: u64) -> Answer { 
+    let m = crt::strerror(s, crt::errno(s))?;
+    let to = crt::digits_buffer(s);
+    let mut n = 0u64;
+    if prefix != 0 { n = least(s.length(prefix, 1)?, 90); s.give(to, s.span(prefix, n, READ)?, n)?; poke8(to + n, 58); poke8(to + n + 1, 32); n += 2; }
+    let k = s.length(m, 1)?;
+    copy(to + n, m, k);
+    poke8(to + n + k, 10);
+    poke8(to + n + k + 1, 0);
+    Ok(to)
+ }
+pub fn _strerror_s<S: Sys>(s: &S, to: u64, room: u64, prefix: u64) -> Answer { if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); } let from = _strerror(s, prefix)?; let n = least(s.length(from, 1)?, room - 1); s.give(to, from, n)?; s.w8(to + n, 0)?; Ok(0) }
+pub fn _wperror<S: Sys>(s: &S, prefix: u64) -> Answer { 
+    if prefix == 0 { return crt::perror(s, 0); }
+    let w = s.wide(prefix)?;
+    let (at, n, _) = text::narrow(s, crt::text_page(s), w, 63);
+    let b = guest_keep(s, n + 1);
+    copy(b, at, n);
+    poke8(b + n, 0);
+    crt::perror(s, b)?;
+    free_guest(s, b);
+    Ok(0)
+ }
+/// _strdate_s and its like: 8 characters and the zero.
+fn dated<S: Sys>(s: &S, to: u64, room: u64, time: bool, unit: u64) -> Answer {
+    if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    if room < 9 { crate::crt_text::put(s, to, unit, 0)?; return invalid(s, ERANGE, ERANGE); }
+    let b = guest_keep(s, 16);
+    if time { crate::crt_time::_strtime(s, b)?; } else { crate::crt_time::_strdate(s, b)?; }
+    for i in 0..9u64 { crate::crt_text::put(s, to + i * unit, unit, peek8(b + i))?; }
+    free_guest(s, b);
+    Ok(0)
+}
+pub fn _strdate_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer { dated(s, to, room, false, 1) }
+pub fn _wstrdate_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer { dated(s, to, room, false, 2) }
+pub fn _wstrdate<S: Sys>(s: &S, to: u64) -> Answer { if dated(s, to, 9, false, 2)? == 0 { Ok(to) } else { Ok(0) } }
+pub fn _strtime_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer { dated(s, to, room, true, 1) }
+pub fn _wstrtime_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer { dated(s, to, room, true, 2) }
+pub fn _wstrtime<S: Sys>(s: &S, to: u64) -> Answer { if dated(s, to, 9, true, 2)? == 0 { Ok(to) } else { Ok(0) } }
+
+// Numbers from text: 0, or _OVERFLOW, 3, and _UNDERFLOW, 4.
+fn number_from<S: Sys>(s: &S, to: u64, at: u64, short: bool) -> Answer {
+    if to == 0 || at == 0 { return invalid(s, EINVAL, EINVAL); }
+    let v = if short { crate::crt_text::strtof(s, at, 0)? } else { crate::crt_text::strtod(s, at, 0)? };
+    if short { s.w32(to, v)?; } else { s.w64(to, v)?; }
+    let (rest, top) = if short { (v & 0x7FFFFFFF, 0x7F800000u64) } else { (v & 0x7FFFFFFFFFFFFFFF, 0x7FF0000000000000) };
+    Ok(if rest == top { 3 } else { 0 })
+}
+pub fn _atoflt<S: Sys>(s: &S, to: u64, at: u64) -> Answer { number_from(s, to, at, true) }
+pub fn _atodbl<S: Sys>(s: &S, to: u64, at: u64) -> Answer { number_from(s, to, at, false) }
+pub fn wctrans<S: Sys>(s: &S, name: u64) -> Answer { let n = s.length(name, 1)?; let p = s.span(name, n + 1, READ)?; Ok(if n == 7 && crate::own::same(p, b"tolower".as_ptr() as u64, 7) { 1 } else if n == 7 && crate::own::same(p, b"toupper".as_ptr() as u64, 7) { 2 } else { 0 }) }
+pub fn towctrans<S: Sys>(s: &S, c: u64, how: u64) -> Answer { if how & 0xFFFF == 1 { crate::crt_text::towlower(s, c) } else { crate::crt_text::towupper(s, c) } }
+pub fn __threadid<S: Sys>(s: &S) -> Answer { crate::k_base::GetCurrentThreadId(s) }
+pub fn __threadhandle<S: Sys>(_s: &S) -> Answer { Ok(minus(2)) }
+
+/// _heapwalk: the heap's blocks, one each call. _HEAPINFO: a block, a pointer's size after that its size, and whether it is in
+/// use. _HEAPOK is -2, _HEAPEND -5 and _HEAPBADPTR -6.
+pub fn _heapwalk<S: Sys>(s: &S, entry: u64) -> Answer {
+    if entry == 0 { return invalid(s, EINVAL, minus(6)); }
+    let w = crt::word(s);
+    let previous = s.rp(entry)?;
+    match crate::heap::walk(s, s.p(HEAP), previous) {
+        Some((at, size, used, _)) => {
+            s.wp(entry, at)?;
+            s.wp(entry + w, size)?;
+            s.w32(entry + 2 * w, if used { 1 } else { 0 })?;
+            Ok(minus(2))
+        }
+        None => Ok(minus(5)),
+    }
+}
+
 // msvcrt.dll's, whose lists of arguments are in the call itself.
 
 /// scanf's options: that sizes follow %s, %c and %[ is 1, and that %s of a wide format is wide text 2.
-const SECURE: u64 = 1;
-const WIDE_TEXT: u64 = 2;
+pub const SECURE: u64 = 1;
+pub const WIDE_TEXT: u64 = 2;
 pub fn sscanf<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vsscanf(s, 0, at, TRUNCATE, f, 0, list) }
 pub fn sscanf_s<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vsscanf(s, SECURE, at, TRUNCATE, f, 0, list) }
 pub fn swscanf<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vswscanf(s, WIDE_TEXT, at, TRUNCATE, f, 0, list) }
 pub fn swscanf_s<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vswscanf(s, SECURE | WIDE_TEXT, at, TRUNCATE, f, 0, list) }
 pub fn fscanf<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vfscanf(s, 0, at, f, 0, list) }
-/// Whether %s of a wide format is wide, as msvcrt.dll has it, is option 4 for printf, and that the count of what
-/// doesn't fit is told is 2.
-pub fn _vscprintf<S: Sys>(s: &S, f: u64, list: u64) -> Answer { crt_io::__stdio_common_vsprintf(s, 2, 0, 0, f, 0, list) }
-pub fn _vscwprintf<S: Sys>(s: &S, f: u64, list: u64) -> Answer { crt_io::__stdio_common_vswprintf(s, 6, 0, 0, f, 0, list) }
+pub fn _vscprintf<S: Sys>(s: &S, f: u64, list: u64) -> Answer { crt_io::print_text(s, OLD | COUNTED, 0, 0, f, list, 1) }
+pub fn _vscwprintf<S: Sys>(s: &S, f: u64, list: u64) -> Answer { crt_io::print_text(s, OLD_WIDE | COUNTED, 0, 0, f, list, 2) }
 pub fn _scprintf<S: Sys>(s: &S, f: u64) -> Answer { let list = crt_io::listed(s, 1)?; _vscprintf(s, f, list) }
 pub fn _scwprintf<S: Sys>(s: &S, f: u64) -> Answer { let list = crt_io::listed(s, 1)?; _vscwprintf(s, f, list) }
-pub fn _snwprintf_s<S: Sys>(s: &S, to: u64, room: u64, limit: u64, f: u64) -> Answer { let list = crt_io::listed(s, 4)?; crt_io::__stdio_common_vsnwprintf_s(s, 4, to, room, limit, f, 0, list) }
-pub fn _snprintf_s<S: Sys>(s: &S, to: u64, room: u64, limit: u64, f: u64) -> Answer { let list = crt_io::listed(s, 4)?; crt_io::__stdio_common_vsnprintf_s(s, 0, to, room, limit, f, 0, list) }
+pub fn _snwprintf_s<S: Sys>(s: &S, to: u64, room: u64, limit: u64, f: u64) -> Answer { let list = crt_io::listed(s, 4)?; crt_io::print_text_s(s, OLD_WIDE, to, room, limit, f, list, 2) }
+pub fn _snprintf_s<S: Sys>(s: &S, to: u64, room: u64, limit: u64, f: u64) -> Answer { let list = crt_io::listed(s, 4)?; crt_io::print_text_s(s, OLD, to, room, limit, f, list, 1) }
 /// _tempnam: a name for a file that isn't there, in the folder of TMP, or `folder`, or the temporary one, which the
 /// program frees.
 pub fn _tempnam<S: Sys>(s: &S, folder: u64, prefix: u64) -> Answer {
@@ -316,8 +593,6 @@ const LOCALE_IDS: u64 = 0x6C0;
 /// msvcrt.dll's data that older programs reach into: the most bytes of a character, and the table of descriptors,
 /// whose flags such programs set, filled as the DLL starts.
 pub fn prepare<S: Sys>(s: &S, m: u64) {
-    let at = crate::module::own(s, m, b"__mb_cur_max");
-    if at != 0 { poke32(at, 1); }
     let at = crate::module::own(s, m, b"__pioinfo");
     if at != 0 { poke(at, guest_keep(s, 32 * 0x60)); }
 }

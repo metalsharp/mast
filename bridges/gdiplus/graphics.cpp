@@ -27,12 +27,12 @@ const Scans &Graphics::clip() {
 }
 Box Graphics::bounds() { return clip().bounds(); }
 
-GDIP(GdipCreateFromHDC, uint64_t hdc, Graphics **out) { NEED(out); *out = nullptr; if (!hdc) return OutOfMemory; *out = graphics_of_dc(hdc).release(); return *out ? Ok : OutOfMemory; }
-GDIP(GdipCreateFromHDC2, uint64_t hdc, HANDLE, Graphics **out) { NEED(out); *out = nullptr; if (!hdc) return OutOfMemory; *out = graphics_of_dc(hdc).release(); return *out ? Ok : OutOfMemory; }
-GDIP(GdipCreateFromHWND, HWND w, Graphics **out) { NEED(out); *out = graphics_of_window(w).release(); return *out ? Ok : OutOfMemory; }
-GDIP(GdipCreateFromHWNDICM, HWND w, Graphics **out) { NEED(out); *out = graphics_of_window(w).release(); return *out ? Ok : OutOfMemory; }
+GDIP(GdipCreateFromHDC, HANDLE hdc, mbi::out<Graphics *> out) { NEED(out); *out = nullptr; if (!hdc) return OutOfMemory; *out = graphics_of_dc(hdc).release(); return *out ? Ok : OutOfMemory; }
+GDIP(GdipCreateFromHDC2, HANDLE hdc, HANDLE, mbi::out<Graphics *> out) { NEED(out); *out = nullptr; if (!hdc) return OutOfMemory; *out = graphics_of_dc(hdc).release(); return *out ? Ok : OutOfMemory; }
+GDIP(GdipCreateFromHWND, HWND w, mbi::out<Graphics *> out) { NEED(out); *out = graphics_of_window(w).release(); return *out ? Ok : OutOfMemory; }
+GDIP(GdipCreateFromHWNDICM, HWND w, mbi::out<Graphics *> out) { NEED(out); *out = graphics_of_window(w).release(); return *out ? Ok : OutOfMemory; }
 std::shared_ptr<Recorder> recording(Metafile &f, Graphics &g);
-GDIP(GdipGetImageGraphicsContext, Image *i, Graphics **out) {
+GDIP(GdipGetImageGraphicsContext, Image *i, mbi::out<Graphics *> out) {
     NEED(good(i) && out);
     *out = nullptr;
     auto g = std::make_unique<Graphics>();
@@ -55,8 +55,8 @@ GDIP(GdipDeleteGraphics, Graphics *g) {
     delete g;
     return Ok;
 }
-GDIP(GdipGetDC, Graphics *g, uint64_t *out) { NEED(good(g) && out); if (g->busy) return ObjectBusy; *out = get_dc(*g); return *out ? Ok : Win32Error; }
-GDIP(GdipReleaseDC, Graphics *g, uint64_t hdc) { NEED(good(g) && g->busy && hdc == g->given); release_dc(*g); g->clip_changed(); return Ok; }
+GDIP(GdipGetDC, Graphics *g, mbi::out<HANDLE> out) { NEED(good(g) && out); if (g->busy) return ObjectBusy; *out = get_dc(*g); return *out ? Ok : Win32Error; }
+GDIP(GdipReleaseDC, Graphics *g, HANDLE hdc) { NEED(good(g) && g->busy && hdc == g->given); release_dc(*g); g->clip_changed(); return Ok; }
 GDIP(GdipFlush, Graphics *g, INT) { NEED(good(g)); if (g->busy) return ObjectBusy; if (g->dc) program("gdi32.dll", "GdiFlush", "i", 0); return Ok; }
 GDIP(GdipGetDpiX, Graphics *g, REAL *out) { NEED(good(g) && out); if (g->busy) return ObjectBusy; *out = REAL(g->dpi_x); return Ok; }
 GDIP(GdipGetDpiY, Graphics *g, REAL *out) { NEED(good(g) && out); if (g->busy) return ObjectBusy; *out = REAL(g->dpi_y); return Ok; }

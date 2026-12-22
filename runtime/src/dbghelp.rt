@@ -359,10 +359,49 @@ fn unwind_once<S: Sys>(s: &S, c: u64) -> Result<bool, Fault> {
     }
     Ok(peek(c + C_RIP) != 0 && module::containing(s, peek(c + C_RIP)).is_some())
 }
+/// StackWalk64 for x86 (IMAGE_FILE_MACHINE_I386) in a 32-bit program: the first call gives the frame that the caller put in
+/// the structure, or the context's; each next one follows EBP. The context may be missing. Partial: a function that keeps
+/// no frame pointer is left out, since no frame data is read.
+fn walk_narrow<S: Sys>(s: &S, frame: u64, context: u64) -> Answer {
+    const EBP: u64 = 0xB4;
+    const EIP: u64 = 0xB8;
+    const ESP: u64 = 0xC4;
+    let f = s.span(frame, 256, WRITE)?;
+    let walked = peek(f + F_RESERVED);
+    let (mut pc, mut bp, mut sp) = (peek(f + F_PC) & 0xFFFFFFFF, peek(f + F_FRAME) & 0xFFFFFFFF, peek(f + F_STACK) & 0xFFFFFFFF);
+    if walked != 0 {
+        if bp == 0 || bp & 3 != 0 || s.span(bp, 8, READ).is_err() { return Ok(0); }
+        let next = s.r32(bp)?;
+        pc = s.r32(bp + 4)?;
+        sp = bp + 8;
+        // A frame that isn't further up is none.
+        bp = if next > bp { next } else { 0 };
+        if module::containing(s, pc).is_none() { return Ok(0); }
+    } else if context != 0 {
+        if pc == 0 { pc = s.r32(context + EIP)?; }
+        if bp == 0 { bp = s.r32(context + EBP)?; }
+        if sp == 0 { sp = s.r32(context + ESP)?; }
+    }
+    if pc == 0 { return Ok(0); }
+    if context != 0 && walked != 0 { s.w32(context + EIP, pc)?; s.w32(context + EBP, bp)?; s.w32(context + ESP, sp)?; }
+    let mut k = 0u64;
+    while k < 5 { let at = f + 16 * k; poke32(at + 12, FLAT); poke16(at + 8, 0); k += 1; }
+    poke(f + F_PC, pc);
+    poke(f + F_FRAME, bp);
+    poke(f + F_STACK, sp);
+    poke(f + F_RETURN, if bp != 0 { s.r32(bp + 4).unwrap_or(0) } else { 0 });
+    poke(f + F_TABLE, 0);
+    k = 0;
+    while k < 4 { poke(f + F_PARAMS + 8 * k, if bp != 0 { s.r32(bp + 8 + 4 * k).unwrap_or(0) } else { 0 }); k += 1; }
+    poke32(f + F_VIRTUAL, 1);
+    poke(f + F_RESERVED, walked + 1);
+    Ok(1)
+}
 /// StackWalk64 and StackWalkEx for x64 (IMAGE_FILE_MACHINE_AMD64): the first call gives the frame of the context,
 /// each next one unwinds it a frame. Partial: the memory, table and base callbacks are not called; the process's
 /// own memory and tables are read.
 pub fn StackWalk64<S: Sys>(s: &S, machine: u64, _process: u64, _thread: u64, frame: u64, context: u64, _read: u64, _table: u64, _base: u64, _translate: u64) -> Answer {
+    if machine & 0xFFFF == 0x14C && frame != 0 && s.narrow() { return walk_narrow(s, frame, context); }
     if machine & 0xFFFF != 0x8664 || frame == 0 || context == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
     let c = scratch(s, exception::CONTEXT_SIZE);
     copy(c, s.span(context, exception::CONTEXT_SIZE, READ)?, exception::CONTEXT_SIZE);
@@ -491,9 +530,34 @@ pub fn undecorate<S: Sys>(s: &S, w: Wide) -> Wide {
 
 /// MiniDumpWriteDump: a dump of the system's facts, the modules, the dumping thread with the context the
 /// exception gives, and the exception. Partial: other threads, memory and handles aren't dumped, whatever the
-/// type asks for, and the callbacks aren't called.
-pub fn MiniDumpWriteDump<S: Sys>(s: &S, _process: u64, _id: u64, file: u64, _kind: u64, exception_info: u64, _user: u64, _callback: u64) -> Answer {
+/// type asks for, and the callbacks aren't called; of another process only the exception, without its modules, and it has
+/// to be of the same kind as this one, 32-bit or 64-bit.
+pub fn MiniDumpWriteDump<S: Sys>(s: &S, process: u64, id: u64, file: u64, _kind: u64, exception_info: u64, _user: u64, _callback: u64) -> Answer {
     let f = match crate::k_files::file_of(s, file) { Ok(o) => o, Err(_) => return fail(s, 6) };
+    let other = id & 0xFFFFFFFF != crate::k_base::GetCurrentProcessId(s)?;
+    // The exception's thread, record and context, which with ClientPointers are in the other process: a copy, then.
+    let (mut its_thread, mut record, mut context) = (0u64, 0u64, 0u64);
+    let mut held = 0u64;
+    if exception_info != 0 {
+        let e = s.span(exception_info, 16, READ)?;
+        let pointers = peek(e + 4);
+        its_thread = peek32(e);
+        if other && peek32(e + 12) != 0 {
+            let word = if s.narrow() { 4 } else { 8 };
+            let (record_size, context_size) = if s.narrow() { (80, crate::narrow_exception::CONTEXT_SIZE) } else { (152, exception::CONTEXT_SIZE) };
+            held = crate::process::guest_keep(s, 192 + context_size);
+            if held == 0 { return fail(s, 14); }
+            let mut read = crate::k_base::ReadProcessMemory(s, process, pointers, held, 2 * word, 0)?;
+            if read != 0 { read = crate::k_base::ReadProcessMemory(s, process, s.rp(held)?, held + 32, record_size, 0)?; }
+            if read != 0 { read = crate::k_base::ReadProcessMemory(s, process, s.rp(held + word)?, held + 192, context_size, 0)?; }
+            if read == 0 { crate::heap::free(s, s.p(HEAP), held); return Ok(0); }
+            record = held + 32;
+            context = held + 192;
+        } else {
+            record = s.rp(pointers)?;
+            context = s.rp(pointers + s.word(pointers))?;
+        }
+    }
     let mut b = Buffer::new(s);
     // The header and the directory of four streams.
     let streams = 4u64;
@@ -507,11 +571,11 @@ pub fn MiniDumpWriteDump<S: Sys>(s: &S, _process: u64, _id: u64, file: u64, _kin
     let directory = b.size;
     let mut k = 0u64;
     while k < streams { b.u32(0); b.u32(0); b.u32(0); k += 1; }
-    // SystemInfoStream (7): x64, the processors, Windows 10.0.19045 for a workstation.
+    // SystemInfoStream (7): x64, or x86 for a 32-bit program, the processors, Windows 10.0.19045 for a workstation.
     let at = b.size;
     b.bytes(scratch_zero(s, 56), 56);
     let p = b.at + at;
-    poke16(p, 9);
+    poke16(p, if s.narrow() { 0 } else { 9 });
     poke16(p + 2, 6);
     poke16(p + 4, 0);
     poke8(p + 6, s.fact(b"hw.ncpu"));
@@ -527,7 +591,7 @@ pub fn MiniDumpWriteDump<S: Sys>(s: &S, _process: u64, _id: u64, file: u64, _kin
     b.byte(0);
     put_dir(&mut b, directory, 0, 7, at, 56);
     // ModuleListStream (4).
-    let count = s.p(MODULE_COUNT);
+    let count = if other { 0 } else { s.p(MODULE_COUNT) };
     let names = scratch(s, 8 * (count + 1));
     k = 0;
     while k < count {
@@ -559,35 +623,34 @@ pub fn MiniDumpWriteDump<S: Sys>(s: &S, _process: u64, _id: u64, file: u64, _kin
     }
     put_dir(&mut b, directory, 1, 4, list, b.size - list);
     // ExceptionStream (6) and ThreadListStream (3), from the exception's pointers: a record and a context.
-    let thread_id = peek32(s.thread() + THREAD_ID);
-    let mut context_at = 0u64;
+    let thread_id = if other { its_thread } else { peek32(s.thread() + THREAD_ID) };
+    let (mut context_at, mut size_of_context) = (0u64, 0u64);
     if exception_info != 0 {
-        let e = s.span(exception_info, 16, READ)?;
-        let (id, pointers) = (peek32(e), peek(e + 4));
-        let ptrs = s.span(pointers, 16, READ)?;
-        let (record, context) = (peek(ptrs), peek(ptrs + 8));
+        let context_size = if s.small(context) { crate::narrow_exception::CONTEXT_SIZE } else { exception::CONTEXT_SIZE };
         while b.size & 15 != 0 { b.byte(0); }
         context_at = b.size;
-        b.bytes(s.span(context, exception::CONTEXT_SIZE, READ)?, exception::CONTEXT_SIZE);
+        size_of_context = context_size;
+        b.bytes(s.span(context, context_size, READ)?, context_size);
+        while b.size & 7 != 0 { b.byte(0); }
         let at = b.size;
-        b.u32(id);
+        b.u32(its_thread);
         b.u32(0);
         // MINIDUMP_EXCEPTION: code, flags, record, address, parameters and their count.
-        let r = s.span(record, exception::RECORD_SIZE, READ)?;
-        b.u32(peek32(r));
-        b.u32(peek32(r + 4));
-        b.u64(peek(r + 8));
-        b.u64(peek(r + 16));
-        b.u32(peek32(r + 24));
+        b.u32(s.r32(record)?);
+        b.u32(s.r32(record + 4)?);
+        b.u64(s.rp(s.part(record, 8, 8))?);
+        b.u64(s.rp(s.part(record, 16, 12))?);
+        b.u32(s.r32(s.part(record, 24, 16))?);
         b.u32(0);
         let mut j = 0u64;
-        while j < 15 { b.u64(peek(r + 32 + 8 * j)); j += 1; }
-        b.u32(exception::CONTEXT_SIZE);
+        while j < 15 { b.u64(s.rp(s.part(record, 32, 20) + s.word(record) * j)?); j += 1; }
+        b.u32(context_size);
         b.u32(context_at);
         put_dir(&mut b, directory, 2, 6, at, b.size - at);
     } else {
         put_dir(&mut b, directory, 2, 0, 0, 0);
     }
+    if held != 0 { crate::heap::free(s, s.p(HEAP), held); }
     let at = b.size;
     b.u32(if context_at != 0 { 1 } else { 0 });
     if context_at != 0 {
@@ -595,11 +658,11 @@ pub fn MiniDumpWriteDump<S: Sys>(s: &S, _process: u64, _id: u64, file: u64, _kin
         b.u32(0);
         b.u32(0);
         b.u32(0);
-        b.u64(s.t(TEB));
+        b.u64(if other { 0 } else if s.narrow() { s.t(TEB32) } else { s.t(TEB) });
         b.u64(0);
         b.u32(0);
         b.u32(0);
-        b.u32(exception::CONTEXT_SIZE);
+        b.u32(size_of_context);
         b.u32(context_at);
     }
     put_dir(&mut b, directory, 3, 3, at, b.size - at);
@@ -615,4 +678,23 @@ fn put_dir<S: Sys>(b: &mut Buffer<S>, directory: u64, i: u64, kind: u64, at: u64
     poke32(d, kind);
     poke32(d + 4, size);
     poke32(d + 8, at);
+}
+/// The forms of old with addresses of 32 bits: IMAGEHLP_SYMBOL has its address at 4, its size at 8, its flags at 12, how
+/// long a name may be at 16 and the name at 20.
+pub fn SymLoadModule<S: Sys>(s: &S, process: u64, file: u64, image: u64, name: u64, base: u64, size: u64) -> Answer { SymLoadModule64(s, process, file, image, name, base & 0xFFFFFFFF, size) }
+pub fn SymGetSymFromAddr<S: Sys>(s: &S, _process: u64, address: u64, displacement: u64, info: u64) -> Answer {
+    let address = address & 0xFFFFFFFF;
+    let Some((at, name, _)) = symbol(s, address) else { return fail(s, ERROR_INVALID_ADDRESS); };
+    s.w32(info + 4, at)?;
+    s.w32(info + 8, 0)?;
+    s.w32(info + 12, FLAG_EXPORT)?;
+    let max = s.r32(info + 16)?;
+    if max != 0 {
+        let n = if name.count < max { name.count } else { max - 1 };
+        let (a, m, _) = text::narrow(s, text::ANSI, name.first(n), 63);
+        s.give(info + 20, a, m)?;
+        s.w8(info + 20 + m, 0)?;
+    }
+    s.want32(displacement, address - at)?;
+    Ok(1)
 }

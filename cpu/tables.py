@@ -2,14 +2,16 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""tables.py PROBE TABLES OPS: makes the interpreter's decode tables from the x86 model's answers.
+"""tables.py PROBE PROBE32 TABLES OPS: makes the interpreter's decode tables from the x86 model's answers.
 
-PROBE is what `model/Probe.lean` prints. TABLES gets an assembly file with two tables. The first has a
-number for each map, opcode, prefix, `reg` field, kind of operand and W. The second has the description with
-that number, 64 bits that `describe` puts together. OPS gets the numbers of the operations, for Rattle.
+PROBE is what `model/Probe.lean` prints, and PROBE32 what it prints with 32. TABLES gets an assembly file with two
+tables. The first has a number for each map, opcode, prefix, `reg` field, kind of operand and W, and after those one
+for each of the same but W in the code of 32-bit programs. The second has the description with that number, 64 bits
+that `describe` puts together. OPS gets the numbers of the operations, for Rattle.
 An instruction of the model that nothing here names is an error.
 """
 
+import itertools
 import re
 import sys
 
@@ -18,7 +20,7 @@ CONDITIONS = "overflow notOverflow below notBelow equal notEqual belowOrEqual ab
 
 OPS = """INVALID UNSUPPORTED ALU TEST UNARY MULDIV IMUL MOV EXTEND CWD BSWAP LEA CMOV SETCC XCHG XADD CMPXCHG
 CMPXCHG_PAIR PUSH POP ENTER LEAVE PUSHF POPF SHIFT DOUBLE_SHIFT BIT SCAN POPCNT CRC32 JCC JRCXZ LOOP JMP CALL RET
-FLAG STRING NOP CLFLUSH CPUID RDTSC SYSCALL INT3 INT INT1 PRIVILEGED XLAT SEG_STORE SEG_LOAD FXSAVE FXRSTOR
+FLAG STRING NOP CLFLUSH CPUID RDTSC SYSCALL INT3 INT INT1 PRIVILEGED XLAT SEG_STORE SEG_LOAD NARROW FXSAVE FXRSTOR
 LDMXCSR STMXCSR X87 EMMS
 PACKED PAIRWISE PMADDWD PMADDUBSW PSADBW PHMINPOSUW MPSADBW VSHIFT SHIFT_BYTES PACK UNPCK PSHUFB PALIGNR PSHUF
 SHUFP BLEND BLENDV PTEST PCMPSTR WIDEN INSERTPS EXTRACT INSERT PMOVMSKB MOVMSK VMOV VSTORE SCALAR_LOAD SCALAR_STORE
@@ -27,9 +29,17 @@ FARITH FSQRT FCMP FCOMI FPAIRWISE FADDSUB FDOT FESTIMATE FROUND INT_TO_FLOAT INT
 FLOATS_TO_INTS FLOAT_TO_FLOAT
 MOVQ2DQ MOVDQ2Q MOVNTQ MASKMOVQ FROM_MMX TO_MMX""".split()
 
+# What NARROW does, which only 32-bit programs have. CALL_FAR and the ones after it exist in 64-bit code too, where
+# the interpreter lacks them.
+NARROW = """DAA DAS AAA AAS AAM AAD SALC PUSHA POPA ARPL BOUND INTO PUSH_SEG POP_SEG LOAD_FAR CALL_FAR JMP_FAR RET_FAR
+IRET""".split()
+SEGMENTS = "es cs ss ds fs gs".split()
+# How the model names the second bytes of the first registers.
+HIGH = {"ah": "rsp", "ch": "rbp", "dh": "rsi", "bh": "rdi"}
+
 # Where an operand is. REG is the ModRM byte's `reg`, RM its other one, and OPCODE the opcode's low bits.
 NONE, REG, RM, OPCODE, ACC, IMM, CL, ONE, ABSOLUTE = range(9)
-IMMEDIATES = {0: 0, 1: 1, 2: 2, 4: 3, 8: 4, 3: 5}
+IMMEDIATES = {0: 0, 1: 1, 2: 2, 4: 3, 8: 4, 3: 5, 6: 6}
 
 LOG = {"b8": 0, "b16": 1, "b32": 2, "b64": 3, "int16": 1, "int32": 2, "single": 2, "double": 3}
 ALU = {"add": 0, "or": 1, "adc": 2, "sbb": 3, "and": 4, "sub": 5, "xor": 6, "cmp": 7}
@@ -42,19 +52,22 @@ class Unknown(Exception):
     pass
 
 
-def in_opcode(map, opcode):
+def in_opcode(map, opcode, narrow):
     """Whether the opcode's low bits are a register, so that no ModRM byte follows."""
-    return opcode & 0xF0 in (0x50, 0xB0) or opcode & 0xF8 == 0x90 if map == 0 else map == 1 and opcode & 0xF8 == 0xC8
+    return opcode & 0xF0 in ((0x40, 0x50, 0xB0) if narrow else (0x50, 0xB0)) or opcode & 0xF8 == 0x90 if map == 0 else map == 1 and opcode & 0xF8 == 0xC8
 
 
-def canonical(text, map, opcode, digit, register):
-    """The model's text, with each operand as the field that it came from."""
+def canonical(text, map, opcode, digit, register, narrow, named):
+    """The model's text, with each operand as the field that it came from. `named` says whether `reg` is an operand,
+    which 32-bit code with rax there doesn't show."""
     text = re.sub(r"X86\.(Insn\.)?", "", text)
-    if in_opcode(map, opcode):
+    if in_opcode(map, opcode, narrow):
         digit, register = opcode & 7, False
-    rm, reg = REGISTERS[11 if digit == 2 else 10], REGISTERS[8 + digit]
+    text = re.sub(r"Reg\.high \(HighByte\.(\w+)\)", lambda m: f"Reg.low (Gpr.{HIGH[m[1]]})", text)
+    first_reg, first_rm = (0, 2) if narrow else (8, 10)
+    rm, reg = REGISTERS[first_rm + (digit == 2)], REGISTERS[first_reg + digit]
     text = re.sub(r"\{ seg := Seg\.ds, origin := AddrOrigin\.regs \(some \(Gpr\.%s\)\) none, disp := 0x0+#64, "
-                  r"addressSize := Size16Up\.b64 \}" % rm, "MEM", text)
+                  r"addressSize := Size16Up\.%s \}" % (rm, "b32" if narrow else "b64"), "MEM", text)
     # An MMX register is a number of 3 bits: that of `reg`, or that of the register that the probe put in `rm`.
     mmx_rm = (11 if digit == 2 else 10) & 7
     def mmx(m):
@@ -64,8 +77,10 @@ def canonical(text, map, opcode, digit, register):
     text = re.sub(r"0x0*([0-9a-f]*)#(\d+)", lambda m: f"#{m[1] or '0'}:{m[2]}", text)
     if register:
         text = text.replace("Gpr." + rm, "RM")
-        text = text.replace(f"#{11 if digit == 2 else 10:x}:5", "XRM")
-    text = text.replace("Gpr." + reg, "REG").replace(f"#{8 + digit:x}:5", "XREG")
+        text = text.replace(f"#{first_rm + (digit == 2):x}:5", "XRM")
+    if named or reg != "rax":
+        text = text.replace("Gpr." + reg, "REG")
+    text = text.replace(f"#{first_reg + digit:x}:5", "XREG")
     return text.replace("Gpr.rax", "ACC").replace("Size16Up.", "").replace("Size32Up.", "").replace("Size32Down.", "")
 
 
@@ -98,13 +113,45 @@ def first(pattern, text):
     return found[1]
 
 
-def meaning(text, map, opcode):
+def meaning(text, map, opcode, narrow):
     """The operation, with its fields. An MMX form has the operation of its SSE form, and `mmx`."""
-    fields = operation(text, map, opcode)
+    fields = narrow_operation(text, opcode) if narrow else None
+    fields = fields or operation(text, map, opcode)
     # The model's `OrMmx.vec` is an SSE operand.
     if re.search(r"\.mmx\b|MmxMove|MmxMem|fromMmx|toMmx", text):
         fields["mmx"] = 1
     return fields
+
+
+def narrow_operation(text, opcode):
+    """The operation of an instruction that is another in 32-bit code, or None."""
+    name = (re.findall(r"^Instr\.\w+ \(\w+\.(\w+)", text) or [""])[0]
+    size = (sizes(text) or [0])[-1]
+    kinds = operands(text)
+    one = dict(op="NARROW", size=size)
+    if name in ("decimalAdjust", "asciiAdjust"):
+        which = ("DA" if name[0] == "d" else "AA") + ("A" if "sum" in text else "S")
+        return dict(op="NARROW", sub=NARROW.index(which))
+    if name in ("aam", "aad", "salc", "into"):
+        return dict(op="NARROW", sub=NARROW.index(name.upper()))
+    if name in ("pusha", "popa", "iret"):
+        return dict(one, sub=NARROW.index(name.upper()))
+    if name == "arpl":
+        return dict(op="NARROW", sub=NARROW.index("ARPL"), size=1, a=RM, b=REG)
+    if name == "bound":
+        return dict(one, sub=NARROW.index("BOUND"), size=sizes(text)[0], a=REG, b=RM)
+    if name in ("pushSeg", "popSeg", "loadFar"):
+        which = {"pushSeg": "PUSH_SEG", "popSeg": "POP_SEG", "loadFar": "LOAD_FAR"}[name]
+        it = dict(one, sub=NARROW.index(which), size=sizes(text)[0], x=SEGMENTS.index(first(r"Seg\.(\w+)\)", text)))
+        return dict(it, a=REG, b=RM) if name == "loadFar" else it
+    if name in ("callFar", "jmpFar", "retFar"):
+        return dict(one, sub=NARROW.index(name[:-3].upper() + "_FAR"), size=sizes(text)[0], a=RM if "MEM" in text else IMM)
+    if name in ("sysenter", "sysexit"):
+        return dict(op="INVALID")
+    # The size of an address of code. In 64-bit code it is always the same.
+    if name in ("jcc", "loop", "jrcxz", "jmp", "call", "ret", "jmpIndirect", "callIndirect"):
+        return dict(operation(text, 0, opcode), size=size)
+    return None
 
 
 def operation(text, map, opcode):
@@ -387,7 +434,8 @@ def describe(op, sub=0, x=0, size=0, a=0, b=0, imm=0, modrm=0, lock=0, mmx=0):
 class Entry:
     """One answer of the model: the key, the fields for `describe`, and how many bytes the constant has."""
 
-    def __init__(self, line):
+    def __init__(self, line, narrow=False, named=True):
+        self.narrow = narrow
         map, opcode, pfx, digit, register, w, lock, length, text = line.rstrip("\n").split(" ", 8)
         self.map, self.opcode, self.pfx, self.digit, self.register, self.w = (
             int(it) for it in (map, opcode, pfx, digit, register, w))
@@ -401,11 +449,11 @@ class Entry:
             return
         if not self.valid:
             return
-        self.lock, self.text = lock == "L", canonical(text, self.map, self.opcode, self.digit, self.register)
-        rest = int(length) - [0, 1, 1, 1, 2, 2][self.pfx] - 1 - [0, 1, 2, 2][self.map] - 1
+        self.lock, self.text = lock == "L", canonical(text, self.map, self.opcode, self.digit, self.register, narrow, named)
+        rest = int(length) - [0, 1, 1, 1, 2, 2][self.pfx] - (not narrow) - [0, 1, 2, 2][self.map] - 1
         self.modrm = self.has_modrm(rest)
         self.constant = rest - self.modrm
-        self.fields = meaning(self.text, self.map, self.opcode)
+        self.fields = meaning(self.text, self.map, self.opcode, narrow)
         if self.constant == 0 and self.fields.get("b") == IMM:
             self.fields["b"] = ONE
         if not self.modrm:
@@ -414,7 +462,7 @@ class Entry:
                     self.fields[it] = OPCODE
 
     def has_modrm(self, rest):
-        if in_opcode(self.map, self.opcode):
+        if in_opcode(self.map, self.opcode, self.narrow):
             return False
         if "MEM" in self.text or re.search(r"\b[XM]?RM\b", self.text):
             return True
@@ -428,25 +476,42 @@ class Entry:
         return not constants or int(constants[-1], 16) & 0xFF != byte
 
 
-def main():
-    table, descriptions, unknown, instructions = [0] * (4 * 256 * 8 * 8 * 4), {0: 0}, set(), set()
-    for line in open(sys.argv[1]):
+def entries(path, narrow):
+    """An `Entry` for each line of the model's answers, or the text of an instruction that nothing here names."""
+    lines = open(path).read().splitlines()
+    keys = {tuple(line.split(" ", 6)[:6]): line for line in lines} if narrow else {}
+    for line in lines:
+        # With the ModRM byte's `reg` 0, rax may be that operand or one that the opcode has. With 1 it shows.
+        map, opcode, pfx, digit, register, w = line.split(" ", 6)[:6]
+        own = in_opcode(int(map), int(opcode), narrow)
+        named = own or digit != "0" or not narrow or "Gpr.rcx" in keys[map, opcode, pfx, "1", register, w]
+        if narrow and (map, opcode) == ("1", "5"):
+            # `syscall` is no instruction of Intel's here, and is Mast's own way out.
+            line = f"{map} {opcode} {pfx} {digit} {register} {w} - {2 + [0, 1, 1, 1, 2, 2][int(pfx)]} X86.Instr.far (X86.Insn.FarInstr.syscall)"
         try:
-            it = Entry(line)
+            yield Entry(line, narrow, named)
         except (Unknown, ValueError, KeyError, IndexError):
-            unknown.add(line.split(" ", 8)[8].strip())
+            yield line.split(" ", 8)[8].strip()
+
+
+def main():
+    wide = 4 * 256 * 8 * 8 * 4
+    table, descriptions, unknown, instructions = [0] * (wide + wide // 2), {0: 0}, set(), set()
+    for it in itertools.chain(entries(sys.argv[1], False), entries(sys.argv[2], True)):
+        if isinstance(it, str):
+            unknown.add(it)
             continue
         if not it.valid:
             continue
         if it.constant not in IMMEDIATES:
-            sys.exit(f"error: {it.constant} bytes of a constant in {line}")
+            sys.exit(f"error: {it.constant} bytes of a constant in {it.line}")
         number = describe(**it.fields, imm=IMMEDIATES[it.constant], modrm=int(it.modrm), lock=int(it.lock))
         instructions.add(it.text)
-        index = ((((it.map * 256 + it.opcode) * 8 + it.pfx) * 8 + it.digit) * 2 + it.register) * 2 + it.w
-        table[index] = descriptions.setdefault(number, len(descriptions))
+        index = (((it.map * 256 + it.opcode) * 8 + it.pfx) * 8 + it.digit) * 2 + it.register
+        table[wide + index if it.narrow else index * 2 + it.w] = descriptions.setdefault(number, len(descriptions))
     if unknown:
         sys.exit("error: nothing says what these are:\n" + "\n".join(sorted(unknown)[:40]))
-    with open(sys.argv[2], "w") as out:
+    with open(sys.argv[3], "w") as out:
         out.write("// Made by cpu/tables.py from the decode tables of Rattle's x86 model, which are modified from the data\n"
                   "// files of Intel XED, Copyright (c) 2016-2024 Intel Corporation, under the Apache License, Version 2.0.\n"
                   ".section __TEXT,__const\n.globl _x86_opcodes\n.p2align 3\n_x86_opcodes:\n")
@@ -454,11 +519,13 @@ def main():
             out.write(".short " + ",".join(str(it) for it in table[i:i + 16]) + "\n")
         out.write(".globl _x86_forms\n.p2align 3\n_x86_forms:\n")
         out.write("".join(f".quad {it:#x}\n" for it in descriptions))
-    with open(sys.argv[3], "w") as out:
+    with open(sys.argv[4], "w") as out:
         out.write("// Made by cpu/tables.py.\n\n")
         out.write("".join(f"pub const {name}: u64 = {i};\n" for i, name in enumerate(OPS)))
         out.write("\n// The operations on lanes.\n")
         out.write("".join(f"pub const {name.upper().replace('.', '_')}: u64 = {i};\n" for i, name in enumerate(PACKED)))
+        out.write("\n// What NARROW does.\n")
+        out.write("".join(f"pub const {name}: u64 = {i};\n" for i, name in enumerate(NARROW)))
     print(f"{len(instructions)} forms of instructions in {len(descriptions)} descriptions")
 
 

@@ -225,7 +225,7 @@ pub const NM_KILLFOCUS: u64 = 0xFFFFFFF8;
 pub const NM_CUSTOMDRAW: u64 = 0xFFFFFFF4;
 pub const NM_HOVER: u64 = 0xFFFFFFF3;
 pub const NM_RELEASEDCAPTURE: u64 = 0xFFFFFFF0;
-pub const NM_TOOLTIPSCREATED: u64 = 0xFFFFFFEB;
+pub const NM_TOOLTIPSCREATED: u64 = 0xFFFFFFED;
 
 // Custom draw: NMCUSTOMDRAW is NMHDR, dwDrawStage 24, hdc 32, rc 40, dwItemSpec 56, uItemState 64, lItemlParam 72.
 
@@ -275,6 +275,18 @@ pub fn ansi_parent<S: Sys>(s: &S, w: u64) -> bool {
     if p == 0 { return false; }
     // NF_QUERY 3.
     window::send(s, p, 0x55, handle(w), 3).unwrap_or(2) == 1
+}
+
+/// The text of a control that keeps its own, as an edit does: it is asked, with WM_GETTEXTLENGTH and WM_GETTEXT.
+pub fn text_of<S: Sys>(s: &S, h: u64) -> Wide {
+    let n = least(window::SendMessageW(s, h, 0x0E, 0, 0).unwrap_or(0) & 0xFFFFFFFF, 0x1000);
+    let mark = window::room_mark(s);
+    let p = window::room_low(s, 2 * n + 2);
+    let got = least(window::SendMessageW(s, h, 0x0D, n + 1, p).unwrap_or(0) & 0xFFFFFFFF, n);
+    let t = crate::own::scratch(s, 2 * got + 2);
+    copy(t, p, 2 * got);
+    window::room_back(s, mark);
+    Wide { at: t, count: got }
 }
 
 // Window subclassing: SetWindowSubclass and the rest. The window's procedure becomes MastSubclassProc, which calls
@@ -371,7 +383,7 @@ fn call_from<S: Sys>(s: &S, w: u64, c: u64, below: u64, m: u64, wp: u64, lp: u64
     poke(c + SC_DEPTH, depth + 1);
     let e = entry(c, i);
     let h = handle(w);
-    let r = s.call(peek(e), &[h, m, wp, lp, peek(e + 8), peek(e + 16)]);
+    let r = s.call_subclass(peek(e), &[h, m, wp, lp, peek(e + 8), peek(e + 16)]);
     let c2 = chain(w);
     if c2 != 0 {
         poke(c2 + SC_DEPTH, peek(c2 + SC_DEPTH) - 1);
@@ -402,13 +414,21 @@ pub fn DefSubclassProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answe
 }
 
 // DPA: dynamic arrays of pointers. A handle is a record: count 0, pointers 8, heap 16, room 24, grow 32. The
-// layout is the documented one's start (cpItems, then the array), which some programs read directly.
+// layout is the documented one's start (cpItems, then the array), which some programs read directly: a 32-bit one has
+// the array at 4, and 4 bytes for each pointer.
 
 const DPA_COUNT: u64 = 0;
 const DPA_ITEMS: u64 = 8;
 const DPA_ROOM: u64 = 24;
 const DPA_GROW: u64 = 32;
 const DPA_SIZE: u64 = 40;
+fn dpa_items<S: Sys>(s: &S, d: u64) -> u64 { if s.small(d) { peek32(d + 4) } else { peek(d + DPA_ITEMS) } }
+fn set_dpa_items<S: Sys>(s: &S, d: u64, at: u64) { if s.small(d) { poke32(d + 4, at); } else { poke(d + DPA_ITEMS, at); } }
+fn dpa_count<S: Sys>(s: &S, d: u64) -> u64 { if s.small(d) { peek32(d) } else { peek(d + DPA_COUNT) } }
+fn set_dpa_count<S: Sys>(s: &S, d: u64, n: u64) { if s.small(d) { poke32(d, n); } else { poke(d + DPA_COUNT, n); } }
+/// The pointer number `i` of an array.
+fn dpa_at<S: Sys>(s: &S, items: u64, i: u64) -> u64 { if s.small(items) { peek32(items + 4 * i) } else { peek(items + 8 * i) } }
+fn set_dpa_at<S: Sys>(s: &S, items: u64, i: u64, p: u64) { if s.small(items) { poke32(items + 4 * i, p); } else { poke(items + 8 * i, p); } }
 fn dpa_make<S: Sys>(s: &S, grow: u64) -> u64 {
     let d = crate::heap::allocate(s, s.p(HEAP), DPA_SIZE, true);
     if d == 0 { return 0; }
@@ -422,9 +442,9 @@ fn dpa_room<S: Sys>(s: &S, d: u64, need: u64) -> bool {
     let room = ((need + grow - 1) / grow) * grow;
     let at = crate::heap::allocate(s, s.p(HEAP), 8 * room, true);
     if at == 0 { return false; }
-    let old = peek(d + DPA_ITEMS);
-    if old != 0 { copy(at, old, 8 * peek(d + DPA_COUNT)); crate::heap::free(s, s.p(HEAP), old); }
-    poke(d + DPA_ITEMS, at);
+    let old = dpa_items(s, d);
+    if old != 0 { copy(at, old, s.word(d) * dpa_count(s, d)); crate::heap::free(s, s.p(HEAP), old); }
+    set_dpa_items(s, d, at);
     poke(d + DPA_ROOM, room);
     true
 }
@@ -432,72 +452,73 @@ pub fn DPA_Create<S: Sys>(s: &S, grow: u64) -> Answer { Ok(dpa_make(s, grow & 0x
 pub fn DPA_CreateEx<S: Sys>(s: &S, grow: u64, _heap: u64) -> Answer { Ok(dpa_make(s, grow & 0xFFFFFFFF)) }
 pub fn DPA_Destroy<S: Sys>(s: &S, d: u64) -> Answer {
     if d == 0 { return Ok(1); }
-    if peek(d + DPA_ITEMS) != 0 { crate::heap::free(s, s.p(HEAP), peek(d + DPA_ITEMS)); }
+    if dpa_items(s, d) != 0 { crate::heap::free(s, s.p(HEAP), dpa_items(s, d)); }
     crate::heap::free(s, s.p(HEAP), d);
     Ok(1)
 }
-pub fn DPA_GetSize<S: Sys>(_s: &S, d: u64) -> Answer { Ok(if d == 0 { 0 } else { 8 * peek(d + DPA_ROOM) + DPA_SIZE }) }
+pub fn DPA_GetSize<S: Sys>(s: &S, d: u64) -> Answer { Ok(if d == 0 { 0 } else { s.word(d) * peek(d + DPA_ROOM) + DPA_SIZE }) }
 pub fn DPA_Grow<S: Sys>(s: &S, d: u64, n: u64) -> Answer { if d == 0 { return Ok(0); } Ok(if dpa_room(s, d, n & 0xFFFFFFFF) { 1 } else { 0 }) }
-pub fn DPA_GetPtr<S: Sys>(_s: &S, d: u64, i: u64) -> Answer {
-    if d == 0 || i >= peek(d + DPA_COUNT) { return Ok(0); }
-    Ok(peek(peek(d + DPA_ITEMS) + 8 * i))
+pub fn DPA_GetPtr<S: Sys>(s: &S, d: u64, i: u64) -> Answer {
+    if d == 0 || i >= dpa_count(s, d) { return Ok(0); }
+    Ok(dpa_at(s, dpa_items(s, d), i))
 }
-pub fn DPA_GetPtrIndex<S: Sys>(_s: &S, d: u64, p: u64) -> Answer {
+pub fn DPA_GetPtrIndex<S: Sys>(s: &S, d: u64, p: u64) -> Answer {
     if d == 0 { return Ok(NONE); }
     let mut i = 0u64;
-    while i < peek(d + DPA_COUNT) { if peek(peek(d + DPA_ITEMS) + 8 * i) == p { return Ok(i); } i += 1; }
+    while i < dpa_count(s, d) { if dpa_at(s, dpa_items(s, d), i) == p { return Ok(i); } i += 1; }
     Ok(NONE)
 }
 /// DPA_InsertPtr: at `i`, or at the end for DA_LAST 0x7FFFFFFF or beyond. Its index, or -1.
 pub fn DPA_InsertPtr<S: Sys>(s: &S, d: u64, i: u64, p: u64) -> Answer {
     if d == 0 { return Ok(NONE); }
-    let n = peek(d + DPA_COUNT);
+    let n = dpa_count(s, d);
     let i = if (i as i64) < 0 || i > n { n } else { i };
     if !dpa_room(s, d, n + 1) { return Ok(NONE); }
-    let items = peek(d + DPA_ITEMS);
+    let items = dpa_items(s, d);
     let mut k = n;
-    while k > i { poke(items + 8 * k, peek(items + 8 * (k - 1))); k -= 1; }
-    poke(items + 8 * i, p);
-    poke(d + DPA_COUNT, n + 1);
+    while k > i { set_dpa_at(s, items, k, dpa_at(s, items, k - 1)); k -= 1; }
+    set_dpa_at(s, items, i, p);
+    set_dpa_count(s, d, n + 1);
     Ok(i)
 }
 pub fn DPA_SetPtr<S: Sys>(s: &S, d: u64, i: u64, p: u64) -> Answer {
     if d == 0 || (i as i64) < 0 { return Ok(0); }
-    let n = peek(d + DPA_COUNT);
+    let n = dpa_count(s, d);
     if i >= n {
         if !dpa_room(s, d, i + 1) { return Ok(0); }
-        fill(peek(d + DPA_ITEMS) + 8 * n, 0, 8 * (i + 1 - n));
-        poke(d + DPA_COUNT, i + 1);
+        let w = s.word(dpa_items(s, d));
+        fill(dpa_items(s, d) + w * n, 0, w * (i + 1 - n));
+        set_dpa_count(s, d, i + 1);
     }
-    poke(peek(d + DPA_ITEMS) + 8 * i, p);
+    set_dpa_at(s, dpa_items(s, d), i, p);
     Ok(1)
 }
-pub fn DPA_DeletePtr<S: Sys>(_s: &S, d: u64, i: u64) -> Answer {
-    if d == 0 || i >= peek(d + DPA_COUNT) { return Ok(0); }
-    let items = peek(d + DPA_ITEMS);
-    let p = peek(items + 8 * i);
-    let n = peek(d + DPA_COUNT);
-    copy(items + 8 * i, items + 8 * (i + 1), 8 * (n - i - 1));
-    poke(d + DPA_COUNT, n - 1);
+pub fn DPA_DeletePtr<S: Sys>(s: &S, d: u64, i: u64) -> Answer {
+    if d == 0 || i >= dpa_count(s, d) { return Ok(0); }
+    let items = dpa_items(s, d);
+    let (p, w) = (dpa_at(s, items, i), s.word(items));
+    let n = dpa_count(s, d);
+    copy(items + w * i, items + w * (i + 1), w * (n - i - 1));
+    set_dpa_count(s, d, n - 1);
     Ok(p)
 }
-pub fn DPA_DeleteAllPtrs<S: Sys>(_s: &S, d: u64) -> Answer { if d == 0 { return Ok(0); } poke(d + DPA_COUNT, 0); Ok(1) }
+pub fn DPA_DeleteAllPtrs<S: Sys>(s: &S, d: u64) -> Answer { if d == 0 { return Ok(0); } set_dpa_count(s, d, 0); Ok(1) }
 pub fn DPA_Clone<S: Sys>(s: &S, d: u64, into: u64) -> Answer {
     if d == 0 { return Ok(0); }
     let to = if into != 0 { into } else { dpa_make(s, peek(d + DPA_GROW)) };
     if to == 0 { return Ok(0); }
-    let n = peek(d + DPA_COUNT);
+    let n = dpa_count(s, d);
     if !dpa_room(s, to, n) { return Ok(0); }
-    copy(peek(to + DPA_ITEMS), peek(d + DPA_ITEMS), 8 * n);
-    poke(to + DPA_COUNT, n);
+    copy(dpa_items(s, to), dpa_items(s, d), s.word(d) * n);
+    set_dpa_count(s, to, n);
     Ok(to)
 }
 /// DPA_EnumCallback: the function for each pointer, (p, data), until it answers 0.
 pub fn DPA_EnumCallback<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
     if d == 0 || f == 0 { return Ok(0); }
     let mut i = 0u64;
-    while i < peek(d + DPA_COUNT) {
-        if s.call(f, &[peek(peek(d + DPA_ITEMS) + 8 * i), data])? & 0xFFFFFFFF == 0 { break; }
+    while i < dpa_count(s, d) {
+        if s.call(f, &[dpa_at(s, dpa_items(s, d), i), data])? & 0xFFFFFFFF == 0 { break; }
         i += 1;
     }
     Ok(0)
@@ -506,8 +527,8 @@ pub fn DPA_DestroyCallback<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
 /// DPA_Sort: stable, by the program's comparison (a, b, data); an insertion sort into a merge's halves.
 pub fn DPA_Sort<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
     if d == 0 || f == 0 { return Ok(0); }
-    let n = peek(d + DPA_COUNT);
-    let items = peek(d + DPA_ITEMS);
+    let n = dpa_count(s, d);
+    let items = dpa_items(s, d);
     let tmp = keep(8 * n + 8);
     let mut width = 1u64;
     while width < n {
@@ -517,15 +538,16 @@ pub fn DPA_Sort<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
             let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
             let (mut a, mut b, mut k) = (lo, mid, lo);
             while a < mid && b < hi {
-                let c = signed32(s.call(f, &[peek(items + 8 * a), peek(items + 8 * b), data])? & 0xFFFFFFFF) as i64;
-                if c <= 0 { poke(tmp + 8 * k, peek(items + 8 * a)); a += 1; } else { poke(tmp + 8 * k, peek(items + 8 * b)); b += 1; }
+                let c = signed32(s.call(f, &[dpa_at(s, items, a), dpa_at(s, items, b), data])? & 0xFFFFFFFF) as i64;
+                if c <= 0 { poke(tmp + 8 * k, dpa_at(s, items, a)); a += 1; } else { poke(tmp + 8 * k, dpa_at(s, items, b)); b += 1; }
                 k += 1;
             }
-            while a < mid { poke(tmp + 8 * k, peek(items + 8 * a)); a += 1; k += 1; }
-            while b < hi { poke(tmp + 8 * k, peek(items + 8 * b)); b += 1; k += 1; }
+            while a < mid { poke(tmp + 8 * k, dpa_at(s, items, a)); a += 1; k += 1; }
+            while b < hi { poke(tmp + 8 * k, dpa_at(s, items, b)); b += 1; k += 1; }
             lo += 2 * width;
         }
-        copy(items, tmp, 8 * n);
+        let mut k = 0u64;
+        while k < n { set_dpa_at(s, items, k, peek(tmp + 8 * k)); k += 1; }
         width *= 2;
     }
     give_back(tmp);
@@ -534,17 +556,17 @@ pub fn DPA_Sort<S: Sys>(s: &S, d: u64, f: u64, data: u64) -> Answer {
 /// DPA_Search: DPAS_SORTED 1 searches by halves, DPAS_INSERTBEFORE 2 and DPAS_INSERTAFTER 4 give where it would go.
 pub fn DPA_Search<S: Sys>(s: &S, d: u64, find: u64, start: u64, f: u64, data: u64, options: u64) -> Answer {
     if d == 0 || f == 0 { return Ok(NONE); }
-    let n = peek(d + DPA_COUNT);
-    let items = peek(d + DPA_ITEMS);
+    let n = dpa_count(s, d);
+    let items = dpa_items(s, d);
     if options & 1 == 0 {
         let mut i = if (start as i64) < 0 { 0 } else { start };
-        while i < n { if s.call(f, &[find, peek(items + 8 * i), data])? & 0xFFFFFFFF == 0 { return Ok(i); } i += 1; }
+        while i < n { if s.call(f, &[find, dpa_at(s, items, i), data])? & 0xFFFFFFFF == 0 { return Ok(i); } i += 1; }
         return Ok(NONE);
     }
     let (mut lo, mut hi) = (0i64, n as i64 - 1);
     while lo <= hi {
         let mid = (lo + hi) / 2;
-        let c = signed32(s.call(f, &[find, peek(items + 8 * mid as u64), data])? & 0xFFFFFFFF) as i64;
+        let c = signed32(s.call(f, &[find, dpa_at(s, items, mid as u64), data])? & 0xFFFFFFFF) as i64;
         if c == 0 { return Ok(mid as u64); }
         if c < 0 { hi = mid - 1; } else { lo = mid + 1; }
     }
@@ -722,7 +744,7 @@ pub fn MenuHelp<S: Sys>(s: &S, message: u64, wp: u64, lp: u64, _menu: u64, insta
         }
     }
     let mark = window::room_mark(s);
-    let buf = window::room(s, 2 * 256);
+    let buf = window::room_low(s, 2 * 256);
     if text_id != 0 { let _ = crate::icons::LoadStringW(s, instance, text_id, buf, 256)?; }
     // SB_SIMPLE 0x409 on, then SB_SETTEXTW 0x40B of the simple part (255).
     let _ = window::SendMessageW(s, status, 0x409, 1, 0)?;

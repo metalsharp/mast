@@ -1,0 +1,267 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Window stations and desktops: objects with a name, a desktop in its station. A process begins on WinSta0 and Default,
+//! whose windows are the Mac's. Partial: the windows of a thread that is on another desktop aren't hidden, which desktop
+//! a thread is on is one setting of the process, another process doesn't see them, and STARTUPINFO's lpDesktop chooses
+//! none.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::object;
+use crate::object::COUNT;
+use crate::own::{Wide, ascii, copy, give_back, keep, keep_wide};
+use crate::state::*;
+use crate::text;
+
+// Of these objects: its name, a kept Wide, a desktop's station, and whether it is one that takes input.
+const D_NAME: u64 = 48;
+const D_STATION: u64 = 64;
+const D_INPUT: u64 = 72;
+// The process's record: the handles of the station and the desktop it is on, and how many stations had no name.
+const R_STATION: u64 = 0;
+const R_DESKTOP: u64 = 8;
+const R_UNNAMED: u64 = 16;
+const R_INPUT: u64 = 24;
+
+const WRONG_HANDLE: u64 = 6;
+const NOT_FOUND: u64 = 2;
+
+fn record<S: Sys>(s: &S) -> Result<u64, Fault> {
+    if s.p(DESKTOPS) != 0 { return Ok(s.p(DESKTOPS)); }
+    let r = keep(64);
+    s.set_p(DESKTOPS, r);
+    let station = make(s, object::HELD_STATION, ascii(s, b"WinSta0"), 0, true);
+    poke(r + R_STATION, object::open(s, station)?);
+    let desktop = make(s, object::HELD_DESKTOP, ascii(s, b"Default"), station, true);
+    poke(r + R_DESKTOP, object::open(s, desktop)?);
+    poke(r + R_INPUT, desktop);
+    // One more use of each, so that they stay whatever the program closes.
+    poke(station + COUNT, peek(station + COUNT) + 1);
+    poke(desktop + COUNT, peek(desktop + COUNT) + 1);
+    Ok(r)
+}
+fn make<S: Sys>(s: &S, kind: u64, name: Wide, station: u64, input: bool) -> u64 {
+    let o = object::held(s, kind);
+    let kept = keep_wide(name);
+    poke(o + D_NAME, kept.at);
+    poke(o + D_NAME + 8, kept.count);
+    // A desktop keeps its station.
+    poke(o + D_STATION, station);
+    if station != 0 { poke(station + COUNT, peek(station + COUNT) + 1); }
+    poke(o + D_INPUT, if input { 1 } else { 0 });
+    o
+}
+/// When the last handle of one closes, see `object::release`.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    if peek(o + D_NAME) != 0 { give_back(peek(o + D_NAME)); }
+    if peek(o + D_STATION) != 0 { object::release(s, peek(o + D_STATION)); }
+}
+fn name_of(o: u64) -> Wide { Wide { at: peek(o + D_NAME), count: peek(o + D_NAME + 8) } }
+/// The object of a kind that a handle opens, or 0.
+fn of<S: Sys>(s: &S, h: u64, kind: u64) -> u64 { match object::get_held(s, h, kind) { Ok(o) => o, Err(_) => 0 } }
+fn is_kind(o: u64, kind: u64) -> bool { o != 0 && peek(o + object::TYPE) == object::HELD && peek(o + object::HELD_KIND) == kind }
+/// The object that has this name, a desktop in this station: any that is open.
+fn find<S: Sys>(s: &S, kind: u64, station: u64, name: Wide) -> u64 {
+    let mut i = 0u64;
+    loop {
+        let (h, o) = object::nth_handle(s, i);
+        if h == 0 { return 0; }
+        if is_kind(o, kind) && peek(o + D_STATION) == station && text::same(name_of(o), name) { return o; }
+        i += 1;
+    }
+}
+fn text_at<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if narrow { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+fn give<S: Sys>(s: &S, o: u64, inherit: bool) -> Answer {
+    let h = object::open(s, o)?;
+    if inherit { let _ = object::set_flags(s, h, 1, 1); }
+    Ok(h)
+}
+/// Whether SECURITY_ATTRIBUTES ask for a handle that is inherited.
+fn inherits<S: Sys>(s: &S, at: u64) -> Result<bool, Fault> { if at == 0 { Ok(false) } else { Ok(s.r32(s.part(at, 16, 8))? != 0) } }
+
+pub fn GetProcessWindowStation<S: Sys>(s: &S) -> Answer { Ok(peek(record(s)? + R_STATION)) }
+pub fn GetThreadDesktop<S: Sys>(s: &S, _id: u64) -> Answer { Ok(peek(record(s)? + R_DESKTOP)) }
+fn create_station<S: Sys>(s: &S, name: u64, flags: u64, security: u64, narrow: bool) -> Answer {
+    let r = record(s)?;
+    let mut w = text_at(s, name, narrow)?;
+    if w.count == 0 {
+        // Without a name it is one of the logon session's.
+        poke(r + R_UNNAMED, peek(r + R_UNNAMED) + 1);
+        let mut b = crate::own::Buffer::new(s);
+        b.text(b"Service-0x0-");
+        b.number(0x10000 + peek(r + R_UNNAMED), true);
+        b.text(b"$");
+        w = ascii_of(s, b.at, b.size);
+    }
+    if w.find(92) < w.count { return fail(s, 123); }
+    let o = find(s, object::HELD_STATION, 0, w);
+    // CWF_CREATE_ONLY
+    if o != 0 && flags & 1 != 0 { return fail(s, 183); }
+    let o = if o != 0 { o } else { make(s, object::HELD_STATION, w, 0, false) };
+    give(s, o, inherits(s, security)?)
+}
+/// A Wide of host text.
+fn ascii_of<S: Sys>(s: &S, at: u64, size: u64) -> Wide { text::widen(s, text::UTF8, at, size).0 }
+pub fn CreateWindowStationW<S: Sys>(s: &S, name: u64, flags: u64, _access: u64, security: u64) -> Answer { create_station(s, name, flags, security, false) }
+pub fn CreateWindowStationA<S: Sys>(s: &S, name: u64, flags: u64, _access: u64, security: u64) -> Answer { create_station(s, name, flags, security, true) }
+fn open_station<S: Sys>(s: &S, name: u64, inherit: u64, narrow: bool) -> Answer {
+    record(s)?;
+    let w = text_at(s, name, narrow)?;
+    let o = find(s, object::HELD_STATION, 0, w);
+    if o == 0 { return fail(s, NOT_FOUND); }
+    give(s, o, inherit & 0xFFFFFFFF != 0)
+}
+pub fn OpenWindowStationW<S: Sys>(s: &S, name: u64, inherit: u64, _access: u64) -> Answer { open_station(s, name, inherit, false) }
+pub fn OpenWindowStationA<S: Sys>(s: &S, name: u64, inherit: u64, _access: u64) -> Answer { open_station(s, name, inherit, true) }
+pub fn SetProcessWindowStation<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s)?;
+    if of(s, h, object::HELD_STATION) == 0 { return fail(s, WRONG_HANDLE); }
+    poke(r + R_STATION, h);
+    Ok(1)
+}
+/// The station of the process can't be closed by it.
+pub fn CloseWindowStation<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s)?;
+    if of(s, h, object::HELD_STATION) == 0 || peek(r + R_STATION) == h { return fail(s, WRONG_HANDLE); }
+    object::close(s, h);
+    Ok(1)
+}
+fn create_desktop<S: Sys>(s: &S, name: u64, device: u64, mode: u64, security: u64, narrow: bool) -> Answer {
+    let r = record(s)?;
+    if name == 0 || device != 0 || mode != 0 { return fail(s, 87); }
+    let w = text_at(s, name, narrow)?;
+    if w.count == 0 || w.find(92) < w.count { return fail(s, 123); }
+    let station = of(s, peek(r + R_STATION), object::HELD_STATION);
+    let o = find(s, object::HELD_DESKTOP, station, w);
+    let o = if o != 0 { o } else { make(s, object::HELD_DESKTOP, w, station, false) };
+    give(s, o, inherits(s, security)?)
+}
+pub fn CreateDesktopW<S: Sys>(s: &S, name: u64, device: u64, mode: u64, _flags: u64, _access: u64, security: u64) -> Answer { create_desktop(s, name, device, mode, security, false) }
+pub fn CreateDesktopA<S: Sys>(s: &S, name: u64, device: u64, mode: u64, _flags: u64, _access: u64, security: u64) -> Answer { create_desktop(s, name, device, mode, security, true) }
+fn open_desktop<S: Sys>(s: &S, name: u64, inherit: u64, narrow: bool) -> Answer {
+    let r = record(s)?;
+    let w = text_at(s, name, narrow)?;
+    let o = find(s, object::HELD_DESKTOP, of(s, peek(r + R_STATION), object::HELD_STATION), w);
+    if o == 0 { return fail(s, NOT_FOUND); }
+    give(s, o, inherit & 0xFFFFFFFF != 0)
+}
+pub fn OpenDesktopW<S: Sys>(s: &S, name: u64, _flags: u64, inherit: u64, _access: u64) -> Answer { open_desktop(s, name, inherit, false) }
+pub fn OpenDesktopA<S: Sys>(s: &S, name: u64, _flags: u64, inherit: u64, _access: u64) -> Answer { open_desktop(s, name, inherit, true) }
+pub fn OpenInputDesktop<S: Sys>(s: &S, _flags: u64, inherit: u64, _access: u64) -> Answer { let r = record(s)?; give(s, peek(r + R_INPUT), inherit & 0xFFFFFFFF != 0) }
+pub fn SetThreadDesktop<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s)?;
+    if of(s, h, object::HELD_DESKTOP) == 0 { return fail(s, WRONG_HANDLE); }
+    poke(r + R_DESKTOP, h);
+    Ok(1)
+}
+/// SwitchDesktop: only the desktop with the Mac's windows can be the one on the screen.
+pub fn SwitchDesktop<S: Sys>(s: &S, h: u64) -> Answer {
+    record(s)?;
+    let o = of(s, h, object::HELD_DESKTOP);
+    if o == 0 { return fail(s, WRONG_HANDLE); }
+    if peek(o + D_INPUT) == 0 { return fail(s, 5); }
+    Ok(1)
+}
+/// The desktop that a thread is on can't be closed.
+pub fn CloseDesktop<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s)?;
+    if of(s, h, object::HELD_DESKTOP) == 0 { return fail(s, WRONG_HANDLE); }
+    if peek(r + R_DESKTOP) == h { return fail(s, 170); }
+    object::close(s, h);
+    Ok(1)
+}
+
+fn information<S: Sys>(s: &S, h: u64, which: u64, to: u64, size: u64, needed: u64, narrow: bool) -> Answer {
+    record(s)?;
+    let station = of(s, h, object::HELD_STATION);
+    let o = if station != 0 { station } else { of(s, h, object::HELD_DESKTOP) };
+    if o == 0 { return fail(s, WRONG_HANDLE); }
+    let mut b = crate::own::scratch(s, 64);
+    let n = match which & 0xFFFFFFFF {
+        // UOI_FLAGS, USEROBJECTFLAGS: whether it is inherited, and WSF_VISIBLE of the station that has the screen.
+        1 => {
+            poke32(b, object::flags(s, h).unwrap_or(0) & 1);
+            poke32(b + 4, 0);
+            poke32(b + 8, if station != 0 && peek(o + D_INPUT) != 0 { 1 } else { 0 });
+            12
+        }
+        // UOI_NAME, UOI_TYPE
+        2 | 3 => {
+            let w = if which & 0xFFFFFFFF == 2 { name_of(o) } else if station != 0 { ascii(s, b"WindowStation") } else { ascii(s, b"Desktop") };
+            if narrow {
+                let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+                b = crate::own::scratch(s, n + 1);
+                copy(b, at, n);
+                poke8(b + n, 0);
+                n + 1
+            } else {
+                b = crate::own::scratch(s, 2 * w.count + 2);
+                copy(b, w.at, 2 * w.count);
+                poke16(b + 2 * w.count, 0);
+                2 * w.count + 2
+            }
+        }
+        // UOI_USER_SID: none for these objects.
+        4 => 0,
+        // UOI_HEAPSIZE, in KB, and UOI_IO: whether it takes input. Both are of desktops.
+        5 if station == 0 => { poke32(b, 20480); 4 }
+        6 if station == 0 => { poke32(b, peek(o + D_INPUT)); 4 }
+        _ => return fail(s, 87),
+    };
+    s.want32(needed, n)?;
+    if size & 0xFFFFFFFF < n { return fail(s, 122); }
+    if n != 0 { s.give(to, b, n)?; }
+    Ok(1)
+}
+pub fn GetUserObjectInformationW<S: Sys>(s: &S, h: u64, which: u64, to: u64, size: u64, needed: u64) -> Answer { information(s, h, which, to, size, needed, false) }
+pub fn GetUserObjectInformationA<S: Sys>(s: &S, h: u64, which: u64, to: u64, size: u64, needed: u64) -> Answer { information(s, h, which, to, size, needed, true) }
+/// SetUserObjectInformation: UOI_FLAGS sets whether the handle is inherited.
+pub fn SetUserObjectInformationW<S: Sys>(s: &S, h: u64, which: u64, from: u64, size: u64) -> Answer {
+    if of(s, h, object::HELD_STATION) == 0 && of(s, h, object::HELD_DESKTOP) == 0 { return fail(s, WRONG_HANDLE); }
+    if which & 0xFFFFFFFF == 1 {
+        if size & 0xFFFFFFFF < 12 { return fail(s, 122); }
+        let _ = object::set_flags(s, h, 1, if s.r32(from)? != 0 { 1 } else { 0 });
+        return Ok(1);
+    }
+    // UOI_TIMERPROC_EXCEPTION_SUPPRESSION 7, of a process.
+    if which & 0xFFFFFFFF == 7 { return Ok(1); }
+    fail(s, 87)
+}
+pub fn SetUserObjectInformationA<S: Sys>(s: &S, h: u64, which: u64, from: u64, size: u64) -> Answer { SetUserObjectInformationW(s, h, which, from, size) }
+
+/// Tells a routine the name of each object of a kind, in the program's memory, until it returns 0.
+fn tell_all<S: Sys>(s: &S, kind: u64, station: u64, routine: u64, param: u64, narrow: bool) -> Answer {
+    record(s)?;
+    let mut i = 0u64;
+    let mut answer = 1u64;
+    loop {
+        let (h, o) = object::nth_handle(s, i);
+        if h == 0 { return Ok(answer); }
+        i += 1;
+        if !is_kind(o, kind) || peek(o + D_STATION) != station { continue; }
+        // Each object once, whatever handles it has.
+        let mut j = 0u64;
+        while j + 1 < i && object::nth_handle(s, j).1 != o { j += 1; }
+        if j + 1 < i { continue; }
+        let at = if narrow { crate::k_memory::guest_narrow(s, name_of(o))? } else { crate::k_memory::guest_wide(s, name_of(o))? };
+        if at == 0 { return fail(s, 8); }
+        answer = s.call(routine, &[at, param])? & 0xFFFFFFFF;
+        crate::k_memory::free_guest(s, at);
+        if answer == 0 { return Ok(0); }
+    }
+}
+pub fn EnumWindowStationsW<S: Sys>(s: &S, routine: u64, param: u64) -> Answer { tell_all(s, object::HELD_STATION, 0, routine, param, false) }
+pub fn EnumWindowStationsA<S: Sys>(s: &S, routine: u64, param: u64) -> Answer { tell_all(s, object::HELD_STATION, 0, routine, param, true) }
+fn desktops_of<S: Sys>(s: &S, station: u64, routine: u64, param: u64, narrow: bool) -> Answer {
+    let r = record(s)?;
+    // Without a station it is the process's.
+    let o = of(s, if station == 0 { peek(r + R_STATION) } else { station }, object::HELD_STATION);
+    if o == 0 { return fail(s, WRONG_HANDLE); }
+    tell_all(s, object::HELD_DESKTOP, o, routine, param, narrow)
+}
+pub fn EnumDesktopsW<S: Sys>(s: &S, station: u64, routine: u64, param: u64) -> Answer { desktops_of(s, station, routine, param, false) }
+pub fn EnumDesktopsA<S: Sys>(s: &S, station: u64, routine: u64, param: u64) -> Answer { desktops_of(s, station, routine, param, true) }

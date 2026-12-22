@@ -71,6 +71,7 @@ struct Effect {
     bool enabled, in_place;
     uint32_t in, out;
     std::vector<uint8_t> pending;       // parameters that wait for the engine's thread
+    Reachable from, to;                 // the sound that it works with
 };
 
 // What every voice has. The interface's class is beside it, see Voice below.
@@ -89,7 +90,7 @@ public:
     std::vector<Effect> effects;
     bool locked = false;
     std::vector<float> mix;             // the turn's sound, `frames` of it
-    std::vector<float> spare, history;
+    std::vector<float> history;
     uint32_t users = 0;                 // the voices that send to this one
     bool busy = false;                  // the thread is at it, perhaps calling the program
 
@@ -263,7 +264,7 @@ HRESULT VoiceBase::make_effects(const XAUDIO2_EFFECT_CHAIN *chain, std::vector<E
     for (UINT i = 0; i < chain->EffectCount; i++) {
         const auto &d = chain->pEffectDescriptors[i];
         if (!d.pEffect || !d.OutputChannels || d.OutputChannels > MOST_CHANNELS) return E_INVALIDARG;
-        host->expose_object(d.pEffect, &mbi::interface<IUnknown>);
+        if (!host->narrow) host->expose_object(d.pEffect, &mbi::interface<IUnknown>);
         Effect e{};
         void *at = nullptr;
         if (d.pEffect->QueryInterface(mbi::iid<IXAPO>, { &at }) < 0 || !at) return XAUDIO2_E_XAPO_CREATION_FAILED;
@@ -275,15 +276,19 @@ HRESULT VoiceBase::make_effects(const XAUDIO2_EFFECT_CHAIN *chain, std::vector<E
         e.out = d.OutputChannels;
         XAPO_REGISTRATION_PROPERTIES *p = nullptr;
         e.in_place = false;
-        if (e.apo->GetRegistrationProperties(&p) >= 0 && p) {
+        if (e.apo->GetRegistrationProperties({ &p }) >= 0 && p) {
             e.in_place = (p->Flags & 0x10) != 0 && e.in == e.out;       // XAPO_FLAG_INPLACE_SUPPORTED
             static const mbi_addr free_it = program_function("ole32.dll", "CoTaskMemFree");
             uint64_t a[] = { reinterpret_cast<uint64_t>(p) };
             if (free_it) host->call_program(free_it, "vp", a);
         }
         auto in = audio::write({ Sample::f32, e.in, hz, audio::default_mask(e.in) }), out = audio::write({ Sample::f32, e.out, hz, audio::default_mask(e.out) });
-        XAPO_LOCKFORPROCESS_PARAMETERS a = { &in.Format, hz / 100 }, b = { &out.Format, hz / 100 };
-        HRESULT r = e.apo->LockForProcess(1, &a, 1, &b);
+        Reachable formats(sizeof in + sizeof out);
+        if (formats.empty()) return E_OUTOFMEMORY;
+        memcpy(formats.data(), &in, sizeof in);
+        memcpy(formats.data() + sizeof in, &out, sizeof out);
+        XAPO_LOCKFORPROCESS_PARAMETERS a = { reinterpret_cast<WAVEFORMATEX *>(formats.data()), hz / 100 }, b = { reinterpret_cast<WAVEFORMATEX *>(formats.data() + sizeof in), hz / 100 };
+        HRESULT r = e.apo->LockForProcess(1, { &a }, 1, { &b });
         if (r < 0) { for (auto &k : made) k.apo->UnlockForProcess(); made.clear(); return r; }
         last = e.out;
         made.push_back(std::move(e));
@@ -299,10 +304,10 @@ void VoiceBase::finish(Lock &l) {
         // The effects may be the program's, which has its lock free then. They stay while `busy`.
         for (size_t i = 0; i < effects.size(); i++) {
             Effect &e = effects[i];
-            spare.assign(static_cast<size_t>(n) * std::max(e.out, 1u) + 8, 0);
-            auto aligned = [](std::vector<float> &v) { return reinterpret_cast<float *>((reinterpret_cast<uintptr_t>(v.data()) + 15) & ~uintptr_t{15}); };
-            std::vector<float> input(static_cast<size_t>(n) * e.in + 8);
-            float *from = aligned(input), *to = e.in_place ? from : aligned(spare);
+            // Both are at a multiple of 16, as effects expect. What the last turn left there goes.
+            e.to.clear();
+            if (!e.from.resize(static_cast<size_t>(n) * std::max(e.in, 1u) * 4) || !e.to.resize(static_cast<size_t>(n) * std::max(e.out, 1u) * 4)) return;
+            float *from = reinterpret_cast<float *>(e.from.data()), *to = e.in_place ? from : reinterpret_cast<float *>(e.to.data());
             memcpy(from, mix.data(), static_cast<size_t>(n) * e.in * 4);
             XAPO_PROCESS_BUFFER_PARAMETERS a = { from, 1, n }, b = { to, 1, n };
             auto pending = std::move(e.pending);
@@ -312,8 +317,8 @@ void VoiceBase::finish(Lock &l) {
             bool on = e.enabled;
             uint32_t out = e.out;
             engine.call(l, [&] {
-                if (!pending.empty() && p) p->SetParameters(pending.data(), static_cast<UINT>(pending.size()));
-                apo->Process(1, &a, 1, &b, on);
+                if (!pending.empty() && p) p->SetParameters({ pending.data() }, static_cast<UINT>(pending.size()));
+                apo->Process(1, { &a }, 1, { &b }, on);
             });
             mix.assign(static_cast<size_t>(n) * out, 0);
             if (b.BufferFlags & 1) memcpy(mix.data(), to, static_cast<size_t>(std::min(b.ValidFrameCount, n)) * out * 4);
@@ -572,7 +577,7 @@ public:
     std::vector<void *> flushed;
     HRESULT Discontinuity() override { Lock l(engine.lock); if (!queue.empty()) queue.back().b.Flags |= END_OF_STREAM; return S_OK; }
     HRESULT ExitLoop(UINT set) override { Lock l(engine.lock); engine.change(set, this, [this] { if (!queue.empty()) queue.front().loops = 0; }); return S_OK; }
-    void GetState(XAUDIO2_VOICE_STATE *out, UINT f) override {
+    void GetState(mbi::out<XAUDIO2_VOICE_STATE> out, UINT f) override {
         if (!out) return;
         Lock l(engine.lock);
         *out = { queue.empty() || !begun ? nullptr : queue.front().b.pContext, static_cast<UINT>(queue.size() + flushed.size()), engine.version != 7 && f & NOSAMPLESPLAYED ? 0 : played };
@@ -849,7 +854,7 @@ public:
     HRESULT Initialize(UINT, UINT) override { return c.start(); }
     HRESULT RegisterForCallbacks(IXAudio2EngineCallback *k) override { return c.add_callback(k); }
     void UnregisterForCallbacks(IXAudio2EngineCallback *k) override { c.remove_callback(k); }
-    HRESULT CreateSourceVoice(IXAudio2SourceVoice **o, const WAVEFORMATEX *w, UINT f, float r, IXAudio2VoiceCallback *k, const XAUDIO2_VOICE_SENDS *s, const XAUDIO2_EFFECT_CHAIN *e) override { return c.source(o, w, f, r, k, s, e); }
+    HRESULT CreateSourceVoice(IXAudio27SourceVoice **o, const WAVEFORMATEX *w, UINT f, float r, IXAudio2VoiceCallback *k, const XAUDIO2_VOICE_SENDS *s, const XAUDIO2_EFFECT_CHAIN *e) override { return c.source(reinterpret_cast<IXAudio2SourceVoice **>(o), w, f, r, k, s, e); }
     HRESULT CreateSubmixVoice(IXAudio2SubmixVoice **o, UINT n, UINT r, UINT f, UINT g, const XAUDIO2_VOICE_SENDS *s, const XAUDIO2_EFFECT_CHAIN *e) override { return c.submix(o, n, r, f, g, s, e); }
     HRESULT CreateMasteringVoice(IXAudio2MasteringVoice **o, UINT n, UINT r, UINT f, UINT device, const XAUDIO2_EFFECT_CHAIN *e) override {
         auto all = devices();
@@ -904,19 +909,13 @@ HRESULT CanUnload() { return S_FALSE; }
 
 } // namespace
 
-// x3daudio.cpp.
-struct X3DAUDIO_LISTENER; struct X3DAUDIO_EMITTER; struct X3DAUDIO_DSP_SETTINGS;
-HRESULT X3DAudioInitialize(UINT mask, float speed, BYTE *handle);
-void X3DAudioInitialize17(UINT mask, float speed, BYTE *handle);
-void X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *listener, const X3DAUDIO_EMITTER *emitter, UINT flags, X3DAUDIO_DSP_SETTINGS *out);
-
 static const mbi_export exports7[] = { MBI_EXPORT(DllCanUnloadNow, CanUnload), MBI_EXPORT(DllGetClassObject, GetClass27) };
-static const mbi_export exports8[] = { MBI_EXPORT(XAudio2Create, XAudio2Create<8>), MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<8>), MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter), MBI_EXPORT(CreateFX, CreateFX),
-    MBI_EXPORT(X3DAudioInitialize, X3DAudioInitialize), MBI_EXPORT(X3DAudioCalculate, X3DAudioCalculate), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
+static const mbi_export exports8[] = { MBI_EXPORT(XAudio2Create, XAudio2Create<8>), MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<8>), MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter), MBI_EXPORT_C(CreateFX, CreateFX),
+    x3daudio_initialize(true), x3daudio_calculate(), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
 static const mbi_export exports9[] = { MBI_EXPORT(XAudio2Create, XAudio2Create<9>), MBI_EXPORT(XAudio2CreateWithVersionInfo, XAudio2CreateWithVersionInfo), MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<9>),
-    MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter), MBI_EXPORT(CreateFX, CreateFX), MBI_EXPORT(X3DAudioInitialize, X3DAudioInitialize), MBI_EXPORT(X3DAudioCalculate, X3DAudioCalculate), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
-static const mbi_export exports_fx[] = { MBI_EXPORT(CreateFX, CreateFX15) };
-static const mbi_export exports_3d[] = { MBI_EXPORT(X3DAudioInitialize, X3DAudioInitialize17), MBI_EXPORT(X3DAudioCalculate, X3DAudioCalculate) };
+    MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter), MBI_EXPORT_C(CreateFX, CreateFX), x3daudio_initialize(true), x3daudio_calculate(), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
+static const mbi_export exports_fx[] = { MBI_EXPORT_C(CreateFX, CreateFX15) };
+static const mbi_export exports_3d[] = { x3daudio_initialize(false), x3daudio_calculate() };
 std::vector<mbi_module> xaudio2_modules() {
     std::vector<mbi_module> all = { { "xaudio2_7.dll", exports7, std::size(exports7), "9.29.1962.0" }, { "xaudio2_8.dll", exports8, std::size(exports8), "10.0.19041.1" }, { "xaudio2_9.dll", exports9, std::size(exports9), "10.0.19041.1" },
         { "xaudio2_9redist.dll", exports9, std::size(exports9), "1.2.11.0" } };
@@ -926,10 +925,14 @@ std::vector<mbi_module> xaudio2_modules() {
     return all;
 }
 std::vector<mbi_interface> xaudio2_interfaces() {
-    std::vector<mbi_interface> all = { mbi::interface<IXAudio2EngineCallback>, mbi::interface<IXAudio2VoiceCallback>, mbi::interface<IXAudio2Voice>, mbi::interface<IXAudio2SourceVoice>, mbi::interface<IXAudio2SubmixVoice>,
+    std::vector<mbi_interface> all = { mbi::interface<IXAudio2EngineCallback>, mbi::interface<IXAudio2VoiceCallback>, mbi::interface<IXAudio2Voice>, mbi::interface<IXAudio2SourceVoice>, mbi::interface<IXAudio27SourceVoice>, mbi::interface<IXAudio2SubmixVoice>,
         mbi::interface<IXAudio2MasteringVoice>, mbi::interface<IXAudio2>, mbi::interface<IXAudio2Extension>, mbi::interface<IXAudio27>, mbi::interface<IXAPO>, mbi::interface<IXAPOParameters> };
     mbi_interface eight = mbi::interface<IXAudio2>;
     memcpy(eight.iid, mbi::bytes_of("60D8DAC8-5AA1-4E8E-B597-2F5E2883D484").data(), 16);
     all.push_back(eight);
     return all;
+}
+std::vector<mbi_structure> xaudio2_structures() {
+    return { mbi::structure<XAUDIO2_BUFFER>, mbi::structure<XAUDIO2_BUFFER_WMA>, mbi::structure<XAUDIO2_VOICE_STATE>, mbi::structure<XAUDIO2_SEND_DESCRIPTOR>, mbi::structure<XAUDIO2_VOICE_SENDS>, mbi::structure<XAUDIO2_EFFECT_DESCRIPTOR>,
+        mbi::structure<XAUDIO2_EFFECT_CHAIN>, mbi::structure<XAPO_LOCKFORPROCESS_PARAMETERS>, mbi::structure<XAPO_PROCESS_BUFFER_PARAMETERS> };
 }

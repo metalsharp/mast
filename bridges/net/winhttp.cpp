@@ -11,6 +11,33 @@
 #include "socket.hpp"
 
 namespace net {
+struct AsyncResult { uint64_t function; DWORD error; };
+struct SocketResult { AsyncResult result; int32_t operation; };
+struct ExtendedHeader { const void *name, *value; };
+struct ProxyInfo { DWORD access; WCHAR *proxy, *bypass; };
+struct CertificateInfo { FILETIME until, from; WCHAR *subject, *issuer, *protocol, *signature, *cipher; DWORD bits; };
+struct AutoProxy { DWORD flags, detect; const WCHAR *script; void *reserved; DWORD reserved2; BOOL logon; };
+struct IeProxy { BOOL detect; WCHAR *script, *proxy, *bypass; };
+struct ResultEntry { BOOL proxy, bypass; int32_t scheme; WCHAR *name; WORD port; };
+struct ProxyResult { DWORD count; void *entries; };
+} // namespace net
+// Their names tell them from wininet.dll's.
+using WinHttpExtendedHeader = net::ExtendedHeader;
+using WinHttpProxyInfo = net::ProxyInfo;
+using WinHttpCertificateInfo = net::CertificateInfo;
+using WinHttpAutoProxy = net::AutoProxy;
+using WinHttpIeProxy = net::IeProxy;
+using WinHttpResultEntry = net::ResultEntry;
+using WinHttpProxyResult = net::ProxyResult;
+MBI_STRUCTURE(WinHttpExtendedHeader, "name:ptr value:ptr")
+MBI_STRUCTURE(WinHttpProxyInfo, "access:u32 proxy:ptr bypass:ptr")
+MBI_STRUCTURE(WinHttpCertificateInfo, "times:u32*4 subject:ptr issuer:ptr protocol:ptr signature:ptr cipher:ptr bits:u32")
+MBI_STRUCTURE(WinHttpAutoProxy, "flags:u32 detect:u32 script:ptr reserved:ptr reserved2:u32 logon:i32")
+MBI_STRUCTURE(WinHttpIeProxy, "detect:i32 script:ptr proxy:ptr bypass:ptr")
+MBI_STRUCTURE(WinHttpResultEntry, "proxy:i32 bypass:i32 scheme:i32 name:ptr port:u16")
+MBI_STRUCTURE(WinHttpProxyResult, "count:u32 entries:ptr")
+
+namespace net {
 namespace {
 
 constexpr DWORD FLAG_SECURE_DEFAULTS = 0x30000000, FLAG_SECURE = 0x00800000, FLAG_REFRESH = 0x00000100, FLAG_ESCAPE_PERCENT = 4, FLAG_ESCAPE_DISABLE = 0x40, FLAG_ESCAPE_DISABLE_QUERY = 0x80;
@@ -20,8 +47,6 @@ enum : DWORD { RESOLVING = 1, RESOLVED = 2, CONNECTING = 4, CONNECTED = 8, SENDI
 enum Function : uint64_t { API_RECEIVE = 1, API_QUERY = 2, API_READ = 3, API_WRITE = 4, API_SEND = 5, API_PROXY = 6 };
 enum : DWORD { ACCESS_DENIED = 5, AUTODETECTION_FAILED = 12180, NO_PROXY_FOUND = 12178 };
 enum : DWORD { SESSION = 1, CONNECT = 2, REQUEST = 3, RESOLVER = 4, WEBSOCKET = 5 };       // WINHTTP_HANDLE_TYPE_...
-struct AsyncResult { uint64_t function; DWORD error; };
-struct SocketResult { AsyncResult result; int32_t operation; };
 struct SocketStatus { DWORD n; int32_t kind; };
 static_assert(sizeof(AsyncResult) == 16 && sizeof(SocketResult) == 24);
 constexpr uint64_t INVALID_CALLBACK = ~0ull;
@@ -54,9 +79,21 @@ public:
         std::lock_guard g(p->lock);
         options = p->options;
     }
-    void tell(DWORD status, const void *info = nullptr, DWORD n = 0) { if (mask & status) call_status(callback, id, context, status, info, n); }
-    void tell_text(DWORD status, const std::string &t) { if (callback && mask & status) { auto w = as<WCHAR>(t); tell(status, w.c_str(), static_cast<DWORD>(status == REDIRECTED ? w.size() : (w.size() + 1) * 2)); } }
-    void gone() override { uint64_t h = id; tell(HANDLE_CLOSING, &h, sizeof h); }
+    void tell(DWORD status, const void *info = nullptr, DWORD n = 0) { tell(status, info, n, n); }
+    void tell(DWORD status, const void *info, DWORD n, DWORD size) { if (mask & status) call_status(callback, id, context, status, info, n, size); }
+    void tell_handle(DWORD status, uint64_t h) { tell(status, &h, pointer_size()); }
+    void tell_error(uint64_t function, DWORD error) {
+        AsyncResult r = { function, error };
+        DWORD v[] = { static_cast<DWORD>(function), error };
+        if (host->narrow) tell(REQUEST_ERROR, v, sizeof v); else tell(REQUEST_ERROR, &r, sizeof r);
+    }
+    void tell_error(uint64_t function, DWORD error, int32_t operation) {
+        SocketResult r = { { function, error }, operation };
+        DWORD v[] = { static_cast<DWORD>(function), error, static_cast<DWORD>(operation) };
+        if (host->narrow) tell(REQUEST_ERROR, v, sizeof v); else tell(REQUEST_ERROR, &r, sizeof r);
+    }
+    void tell_text(DWORD status, const std::string &t) { if (callback && mask & status) { auto w = as<WCHAR>(t); auto size = static_cast<DWORD>((w.size() + 1) * 2); tell(status, w.c_str(), status == REDIRECTED ? static_cast<DWORD>(w.size()) : size, size); } }
+    void gone() override { tell_handle(HANDLE_CLOSING, id); }
 };
 class Session final : public Object {};
 class Connection final : public Object {
@@ -167,19 +204,18 @@ BOOL perform(Use<Request> &r, Function function, std::function<DWORD(Request &)>
         { std::lock_guard g(q.working); e = what(q); }
         q.pending = false;
         if (!e) { done(q); return; }
-        AsyncResult result = { function, e };
-        q.tell(REQUEST_ERROR, &result, sizeof result);
+        q.tell_error(function, e);
     });
     host->set_last_error(OK);
     return 1;
 }
 uint64_t created(const std::shared_ptr<Object> &made) {
     uint64_t h = table.add(made);
-    made->tell(HANDLE_CREATED, &h, sizeof h);
+    made->tell_handle(HANDLE_CREATED, h);
     return h;
 }
 
-uint64_t WinHttpOpen(const WCHAR *agent, DWORD access, const WCHAR *proxy, const WCHAR *bypass, DWORD flags) {
+HANDLE WinHttpOpen(const WCHAR *agent, DWORD access, const WCHAR *proxy, const WCHAR *bypass, DWORD flags) {
     if (access == 2 || access > 4 || flags & ~FLAG_SECURE_DEFAULTS) { fail(BAD_PARAMETER); return 0; }
     if (access == 3 ? !proxy || !*proxy : proxy || bypass) { fail(BAD_PARAMETER); return 0; }
     auto s = std::make_shared<Session>();
@@ -194,7 +230,7 @@ uint64_t WinHttpOpen(const WCHAR *agent, DWORD access, const WCHAR *proxy, const
     if (!access) { std::lock_guard g(common_lock); o.proxy = default_proxy(); }
     return table.add(s);
 }
-uint64_t WinHttpConnect(uint64_t session, const WCHAR *server, WORD port, DWORD reserved) {
+HANDLE WinHttpConnect(HANDLE session, const WCHAR *server, WORD port, DWORD reserved) {
     auto s = find_handle<Session>(session);
     if (!s) return 0;
     if (!server || !*server || reserved) { fail(BAD_PARAMETER); return 0; }
@@ -207,7 +243,7 @@ uint64_t WinHttpConnect(uint64_t session, const WCHAR *server, WORD port, DWORD 
     c->port = port;
     return created(c);
 }
-uint64_t WinHttpOpenRequest(uint64_t connection, const WCHAR *verb, const WCHAR *object, const WCHAR *version, const WCHAR *referrer, const WCHAR *const *accept, DWORD flags) {
+HANDLE WinHttpOpenRequest(HANDLE connection, const WCHAR *verb, const WCHAR *object, const WCHAR *version, const WCHAR *referrer, const void *accept, DWORD flags) {
     auto c = find_handle<Connection>(connection);
     if (!c) return 0;
     if (flags & ~(FLAG_SECURE | FLAG_REFRESH | FLAG_ESCAPE_PERCENT | FLAG_ESCAPE_DISABLE | FLAG_ESCAPE_DISABLE_QUERY | 8)) { fail(BAD_PARAMETER); return 0; }
@@ -232,13 +268,13 @@ uint64_t WinHttpOpenRequest(uint64_t connection, const WCHAR *verb, const WCHAR 
     }
     r->url.path = path.empty() || path[0] != '/' ? "/" + path : path;
     std::string kinds;
-    if (accept) for (; *accept; accept++) kinds += (kinds.empty() ? "" : ", ") + bytes(*accept);
+    if (accept) for (size_t i = 0; auto *t = reinterpret_cast<const WCHAR *>(get_pointer(accept, i)); i++) kinds += (kinds.empty() ? "" : ", ") + bytes(t);
     if (!kinds.empty()) r->headers.push_back({ "Accept", kinds });
     if (referrer && *referrer) r->headers.push_back({ "Referer", bytes(referrer) });
     if (flags & FLAG_REFRESH) { r->headers.push_back({ "Pragma", "no-cache" }); r->headers.push_back({ "Cache-Control", "no-cache" }); }
     return created(r);
 }
-BOOL WinHttpCloseHandle(uint64_t h) {
+BOOL WinHttpCloseHandle(HANDLE h) {
     auto o = table.take(h);
     if (!o) return fail(BAD_HANDLE);
     o->close();
@@ -246,7 +282,7 @@ BOOL WinHttpCloseHandle(uint64_t h) {
     return 1;
 }
 
-BOOL WinHttpAddRequestHeaders(uint64_t request, const WCHAR *t, DWORD n, DWORD how) {
+BOOL WinHttpAddRequestHeaders(HANDLE request, const WCHAR *t, DWORD n, DWORD how) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     Headers more;
@@ -255,8 +291,8 @@ BOOL WinHttpAddRequestHeaders(uint64_t request, const WCHAR *t, DWORD n, DWORD h
     std::lock_guard g(r->lock);
     return answer(change(r->headers, more, how));
 }
-struct ExtendedHeader { const void *name, *value; };
-DWORD WinHttpAddRequestHeadersEx(uint64_t request, DWORD how, uint64_t flags, uint64_t extra, DWORD count, const ExtendedHeader *list) {
+DWORD WinHttpAddRequestHeadersEx(HANDLE request, DWORD how, uint64_t flags, uint64_t extra, DWORD count, mbi::in<ExtendedHeader, mbi::times(4)> given) {
+    const ExtendedHeader *list = given;
     DWORD e;
     auto r = table.use<Request>(request, e);
     if (!r) return e;
@@ -271,7 +307,7 @@ DWORD WinHttpAddRequestHeadersEx(uint64_t request, DWORD how, uint64_t flags, ui
     return change(r->headers, more, how);
 }
 
-BOOL WinHttpSendRequest(uint64_t request, const WCHAR *headers, DWORD headers_n, const void *data, DWORD n, DWORD total, uint64_t context) {
+BOOL WinHttpSendRequest(HANDLE request, const WCHAR *headers, DWORD headers_n, const void *data, DWORD n, DWORD total, uintptr_t context) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (r->pending) return fail(WRONG_STATE);
@@ -288,7 +324,7 @@ BOOL WinHttpSendRequest(uint64_t request, const WCHAR *headers, DWORD headers_n,
     if (!total || total == n) { std::lock_guard g(r->lock); if (find(r->headers, "Content-Length") || has_token(r->headers, "Transfer-Encoding", "chunked")) all = n ? all : Exchange::UNKNOWN; }
     return perform(r, API_SEND, [=](Request &q) { return q.send(data, n, all); }, [=](Request &q) { q.tell(SENDREQUEST_COMPLETE, data, n); });
 }
-BOOL WinHttpWriteData(uint64_t request, const void *data, DWORD n, DWORD *put) {
+BOOL WinHttpWriteData(HANDLE request, const void *data, DWORD n, DWORD *put) {
     if (put) *put = 0;
     auto r = find_handle<Request>(request);
     if (!r) return 0;
@@ -297,14 +333,14 @@ BOOL WinHttpWriteData(uint64_t request, const void *data, DWORD n, DWORD *put) {
     if (!r->sent_once || r->upgrade) return fail(WRONG_STATE);
     return perform(r, API_WRITE, [=](Request &q) { DWORD e = q.current()->write(data, n); if (!e && !q.async && put) *put = n; return e; }, [=](Request &q) { q.tell(WRITE_COMPLETE, &n, sizeof n); });
 }
-BOOL WinHttpReceiveResponse(uint64_t request, void *reserved) {
+BOOL WinHttpReceiveResponse(HANDLE request, void *reserved) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (reserved) return fail(BAD_PARAMETER);
     if (!r->sent_once || r->pending) return fail(WRONG_STATE);
     return perform(r, API_RECEIVE, [](Request &q) { return q.receive(); }, [](Request &q) { q.tell(HEADERS_AVAILABLE); });
 }
-BOOL WinHttpQueryDataAvailable(uint64_t request, DWORD *n) {
+BOOL WinHttpQueryDataAvailable(HANDLE request, DWORD *n) {
     if (n) *n = 0;
     auto r = find_handle<Request>(request);
     if (!r) return 0;
@@ -326,10 +362,10 @@ DWORD read_data(uint64_t request, void *to, DWORD n, DWORD *got, bool fill) {
     if (perform(r, API_READ, [=](Request &q) { DWORD x = q.current()->read(to, n, count.get(), fill); if (got && !async) *got = *count; return x; }, [=](Request &q) { q.tell(READ_COMPLETE, to, *count); })) return OK;
     return host->get_last_error();
 }
-BOOL WinHttpReadData(uint64_t request, void *to, DWORD n, DWORD *got) { return answer(read_data(request, to, n, got, true)); }
-DWORD WinHttpReadDataEx(uint64_t request, void *to, DWORD n, DWORD *got, uint64_t flags, DWORD reserved, void *more) { return flags & ~1ull || reserved || more ? static_cast<DWORD>(BAD_PARAMETER) : read_data(request, to, n, got, flags & 1); }
+BOOL WinHttpReadData(HANDLE request, void *to, DWORD n, DWORD *got) { return answer(read_data(request, to, n, got, true)); }
+DWORD WinHttpReadDataEx(HANDLE request, void *to, DWORD n, DWORD *got, uint64_t flags, DWORD reserved, void *more) { return flags & ~1ull || reserved || more ? static_cast<DWORD>(BAD_PARAMETER) : read_data(request, to, n, got, flags & 1); }
 
-BOOL WinHttpQueryHeaders(uint64_t request, DWORD level, const WCHAR *name, void *to, DWORD *size, DWORD *index) {
+BOOL WinHttpQueryHeaders(HANDLE request, DWORD level, const WCHAR *name, void *to, DWORD *size, DWORD *index) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (!size || ((level & 0xFFFF) == 0xFFFF && !name)) return fail(BAD_PARAMETER);
@@ -345,13 +381,13 @@ BOOL WinHttpQueryHeaders(uint64_t request, DWORD level, const WCHAR *name, void 
     std::lock_guard g(e->lock);
     return answer(query<WCHAR>(e->asked, e->response.get(), level, custom, to, size, index));
 }
-DWORD WinHttpQueryHeadersEx(uint64_t request, DWORD level, uint64_t flags, uint32_t, DWORD *index, const void **name, void *to, DWORD *size, ExtendedHeader **list, DWORD *count) {
+DWORD WinHttpQueryHeadersEx(HANDLE request, DWORD level, uint64_t flags, uint32_t, DWORD *index, const void *name, void *to, DWORD *size, mbi::out<void *> list, DWORD *count) {
     DWORD error;
     auto r = table.use<Request>(request, error);
     if (!r) return error;
     constexpr DWORD OF_REQUEST = 0x80000000, AS_CAME = 0x01000000, TRAILERS = 0x02000000;
     DWORD what = level & 0xFFFF;
-    if (flags || !size || !count || level & 0x68000000 || what == 18 || what == 19 || what == 20 || what == 22 || (what == 0xFFFF && (!name || !*name))) return BAD_PARAMETER;
+    if (flags || !size || !count || level & 0x68000000 || what == 18 || what == 19 || what == 20 || what == 22 || (what == 0xFFFF && (!name || !get_pointer(name)))) return BAD_PARAMETER;
     bool narrow = level & AS_CAME;
     auto e = r->current();
     if (!e) return WRONG_STATE;
@@ -363,7 +399,7 @@ DWORD WinHttpQueryHeadersEx(uint64_t request, DWORD level, uint64_t flags, uint3
         if (level & TRAILERS) return HEADER_NOT_FOUND;
         if (what == 21) found = all;
         else {
-            auto wanted = what == 0xFFFF ? narrow ? bytes(static_cast<const char *>(*name)) : bytes(static_cast<const WCHAR *>(*name)) : header_name(what);
+            auto wanted = what == 0xFFFF ? narrow ? bytes(reinterpret_cast<const char *>(get_pointer(name))) : bytes(reinterpret_cast<const WCHAR *>(get_pointer(name))) : header_name(what);
             if (wanted.empty()) return INVALID_QUERY;
             auto *v = find(all, wanted, index ? *index : 0);
             if (!v) return HEADER_NOT_FOUND;
@@ -379,21 +415,22 @@ DWORD WinHttpQueryHeadersEx(uint64_t request, DWORD level, uint64_t flags, uint3
     };
     std::vector<std::pair<size_t, size_t>> places;
     for (auto &h : found) { size_t a = add(h.name); places.push_back({ a, add(h.value) }); }
-    size_t head = found.size() * sizeof(ExtendedHeader);
+    size_t head = found.size() * size_in_program<ExtendedHeader>(8);
     auto need = static_cast<DWORD>(head + texts.size());
     if (!to || *size < need) { *size = need; return SMALL; }
-    auto *out = static_cast<ExtendedHeader *>(to);
+    std::vector<ExtendedHeader> out(found.size());
     auto *base = static_cast<char *>(to) + head;
     memcpy(base, texts.data(), texts.size());
     for (size_t i = 0; i < found.size(); i++) out[i] = { base + places[i].first, base + places[i].second };
+    put_structures(out.data(), to, out.size());
     *size = need;
     *count = static_cast<DWORD>(found.size());
-    if (list) *list = out;
+    if (list) *list = to;
     if (index && what != 21) ++*index;
     return OK;
 }
 
-uint64_t WinHttpSetStatusCallback(uint64_t handle, uint64_t f, DWORD mask, uint64_t) {
+uintptr_t WinHttpSetStatusCallback(HANDLE handle, uintptr_t f, DWORD mask, uintptr_t) {
     DWORD e;
     auto h = table.use<Object>(handle, e);
     if (!h) { fail(e); return INVALID_CALLBACK; }
@@ -401,7 +438,7 @@ uint64_t WinHttpSetStatusCallback(uint64_t handle, uint64_t f, DWORD mask, uint6
     host->set_last_error(OK);
     return h->callback.exchange(f);
 }
-BOOL WinHttpSetTimeouts(uint64_t handle, int32_t resolve, int32_t connect, int32_t send, int32_t receive) {
+BOOL WinHttpSetTimeouts(HANDLE handle, int32_t resolve, int32_t connect, int32_t send, int32_t receive) {
     auto h = find_handle<Object>(handle);
     if (!h) return 0;
     if (h->type != SESSION && h->type != REQUEST) return fail(WRONG_TYPE);
@@ -414,7 +451,7 @@ BOOL WinHttpSetTimeouts(uint64_t handle, int32_t resolve, int32_t connect, int32
     h->options.s.receive_timeout = ms(receive);
     return 1;
 }
-BOOL WinHttpSetCredentials(uint64_t request, DWORD target, DWORD scheme, const WCHAR *user, const WCHAR *pass, void *reserved) {
+BOOL WinHttpSetCredentials(HANDLE request, DWORD target, DWORD scheme, const WCHAR *user, const WCHAR *pass, void *reserved) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     bool one = scheme && !(scheme & (scheme - 1)) && scheme <= NEGOTIATE;
@@ -426,7 +463,7 @@ BOOL WinHttpSetCredentials(uint64_t request, DWORD target, DWORD scheme, const W
     else { s.user = bytes(user); s.pass = bytes(pass); s.has_user = true; s.scheme = scheme; r->once = true; }
     return 1;
 }
-BOOL WinHttpQueryAuthSchemes(uint64_t request, DWORD *supported, DWORD *first, DWORD *target) {
+BOOL WinHttpQueryAuthSchemes(HANDLE request, DWORD *supported, DWORD *first, DWORD *target) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (!supported || !first || !target) return fail(BAD_PARAMETER);
@@ -460,15 +497,25 @@ const std::map<DWORD, DWORD> PLAIN = { { O_CONNECT_RETRIES, 5 }, { O_READ_BUFFER
     { O_AUTOLOGON, 0 }, { O_THREADS, 0 }, { O_PASSPORT, 0 }, { O_TRACING, 0 }, { O_MOST_CONTINUES, 10 }, { O_MOST_DRAINED, 1 << 20 }, { O_SPN, 0 }, { O_REJECT_USERPWD, 0 }, { O_GLOBAL_CREDENTIALS, 0 }, { O_RECEIVE_CONNECT_RESPONSE, 0 },
     { O_UNSAFE_HEADERS, 0 }, { O_NON_BLOCKING, 0 }, { O_SOCKET_IN, 32768 }, { O_SOCKET_OUT, 32768 }, { O_ENABLE_PROTOCOL, 0 }, { O_ENCODE_EXTRA, 0 }, { O_DISABLE_STREAM_QUEUE, 0 }, { O_FAST_FALLBACK, 0 },
     { O_NO_FALLBACK, 0 }, { O_PROTOCOL_REQUIRED, 0 }, { O_FAST_OPEN, 0 }, { O_FALSE_START, 0 }, { O_REVOCATION_OFFLINE, 0 } };
-struct ProxyInfo { DWORD access; WCHAR *proxy, *bypass; };
-struct CertificateInfo { FILETIME until, from; WCHAR *subject, *issuer, *protocol, *signature, *cipher; DWORD bits; };
+// 32-bit programs have it with its addresses at 4 or at 8, as their compiler packs it.
 struct ConnectionInfo { DWORD size; alignas(8) uint8_t local[128], remote[128]; };
 static_assert(sizeof(ProxyInfo) == 24 && sizeof(CertificateInfo) == 64 && sizeof(ConnectionInfo) == 264);
 
 template <class T> DWORD put_value(const T &v, void *to, DWORD *size) {
-    if (!to || *size < sizeof v) { *size = sizeof v; return SMALL; }
-    memcpy(to, &v, sizeof v);
-    *size = sizeof v;
+    static_assert(!std::is_same_v<T, uint64_t>, "put_address knows how large one is");
+    // What has pointers in it is a described structure.
+    DWORD n = sizeof v;
+    if constexpr (std::is_same_v<T, ProxyInfo>) n = size_in_program<T>(12);
+    if constexpr (std::is_same_v<T, CertificateInfo>) n = size_in_program<T>(40);
+    if (!to || *size < n) { *size = n; return SMALL; }
+    if constexpr (mbi::structure_name<T> != nullptr) put_structures(&v, to); else memcpy(to, &v, n);
+    *size = n;
+    return OK;
+}
+DWORD put_address(uint64_t v, void *to, DWORD *size) {
+    if (!to || *size < pointer_size()) { *size = pointer_size(); return SMALL; }
+    put_pointer(v, to);
+    *size = pointer_size();
     return OK;
 }
 ProxyInfo proxy_info(const ProxyChoice &p) {
@@ -483,7 +530,7 @@ DWORD query_option(uint64_t handle, DWORD option, void *to, DWORD *size) {
     Use<Object> h;
     if (handle) { h = table.use<Object>(handle, error); if (!h) return error; }
     else if (option == O_PROXY) {
-        if (!to || *size < sizeof(ProxyInfo)) { *size = sizeof(ProxyInfo); return SMALL; }
+        if (!to || *size < size_in_program<ProxyInfo>(12)) { *size = size_in_program<ProxyInfo>(12); return SMALL; }
         ProxyChoice p;
         { std::lock_guard g(common_lock); p = default_proxy(); }
         return put_value(proxy_info(p), to, size);
@@ -497,22 +544,22 @@ DWORD query_option(uint64_t handle, DWORD option, void *to, DWORD *size) {
     auto number = [&](DWORD v) { return put_value(v, to, size); };
     auto text = [&](const std::string &t) { return give<WCHAR>(t, to, size); };
     switch (option) {
-        case O_CALLBACK: return put_value(h->callback.load(), to, size);
+        case O_CALLBACK: return put_address(h->callback.load(), to, size);
         case O_RESOLVE_TIMEOUT: return number(now.resolve_timeout);
         case O_CONNECT_TIMEOUT: return number(now.s.connect_timeout);
         case O_SEND_TIMEOUT: return number(now.s.send_timeout);
         case O_RECEIVE_TIMEOUT: return number(now.s.receive_timeout);
         case O_RESPONSE_TIMEOUT: return number(now.s.response_timeout);
         case O_HANDLE_TYPE: return number(h->type);
-        case O_PARENT: return put_value(h->parent ? h->parent->id : 0, to, size);
+        case O_PARENT: return put_address(h->parent ? h->parent->id : 0, to, size);
         case O_EXTENDED_ERROR: return number(extended_error);
-        case O_CONTEXT: return put_value(h->context.load(), to, size);
+        case O_CONTEXT: return put_address(h->context.load(), to, size);
         case O_USER_AGENT: return text(now.s.agent);
         case O_USERNAME: return r ? text(now.s.user) : static_cast<DWORD>(WRONG_TYPE);
         case O_PASSWORD: return r ? text(now.s.pass) : static_cast<DWORD>(WRONG_TYPE);
         case O_PROXY_USERNAME: return r ? text(now.s.proxy_user) : static_cast<DWORD>(WRONG_TYPE);
         case O_PROXY_PASSWORD: return r ? text(now.s.proxy_pass) : static_cast<DWORD>(WRONG_TYPE);
-        case O_PROXY: if (!to || *size < sizeof(ProxyInfo)) { *size = sizeof(ProxyInfo); return SMALL; } return put_value(proxy_info(now.s.proxy), to, size);
+        case O_PROXY: if (!to || *size < size_in_program<ProxyInfo>(12)) { *size = size_in_program<ProxyInfo>(12); return SMALL; } return put_value(proxy_info(now.s.proxy), to, size);
         case O_SECURITY_FLAGS: {
             if (!r) return WRONG_TYPE;
             DWORD v = now.s.ignore;
@@ -527,11 +574,11 @@ DWORD query_option(uint64_t handle, DWORD option, void *to, DWORD *size) {
             auto &c = s.certificate;
             if (c.der.empty()) return WRONG_STATE;
             if (option == O_CERTIFICATE_CONTEXT) {
-                if (!to || *size < 8) { *size = 8; return SMALL; }
+                if (!to || *size < pointer_size()) { *size = pointer_size(); return SMALL; }
                 uint64_t p = certificate_context(c.der);
-                return p ? put_value(p, to, size) : static_cast<DWORD>(INTERNAL);
+                return p ? put_address(p, to, size) : static_cast<DWORD>(INTERNAL);
             }
-            if (!to || *size < sizeof(CertificateInfo)) { *size = sizeof(CertificateInfo); return SMALL; }
+            if (!to || *size < size_in_program<CertificateInfo>(40)) { *size = size_in_program<CertificateInfo>(40); return SMALL; }
             return put_value(CertificateInfo{ file_time(c.until), file_time(c.from), program_text<WCHAR>(c.subject), program_text<WCHAR>(c.issuer), nullptr, nullptr, nullptr, static_cast<DWORD>(s.bits) }, to, size);
         }
         case O_URL: {
@@ -550,12 +597,14 @@ DWORD query_option(uint64_t handle, DWORD option, void *to, DWORD *size) {
         case O_CONNECTION_INFO: {
             if (!r) return WRONG_TYPE;
             if (!e || !r->answered) return WRONG_STATE;
-            if (!to || *size < sizeof(ConnectionInfo)) { *size = sizeof(ConnectionInfo); return SMALL; }
+            bool packed = host->narrow && *size == sizeof(ConnectionInfo) - 4;
+            if (!to || (*size < sizeof(ConnectionInfo) && !packed)) { *size = sizeof(ConnectionInfo); return SMALL; }
             ConnectionInfo i = {};
             i.size = sizeof i;
             std::lock_guard g(e->lock);
             socket_address(e->local, e->local_port, i.local);
             socket_address(e->remote, e->remote_port, i.remote);
+            if (packed) { i.size = *size; memcpy(to, &i.size, 4); memcpy(static_cast<uint8_t *>(to) + 4, i.local, sizeof i.local + sizeof i.remote); return OK; }
             return put_value(i, to, size);
         }
         case O_IS_CONNECT_RESPONSE: { if (!r) return WRONG_TYPE; if (!e) return number(0); std::lock_guard g(e->lock); return number(e->url.secure() && e->response && e->response->status == 407); }
@@ -572,7 +621,7 @@ DWORD query_option(uint64_t handle, DWORD option, void *to, DWORD *size) {
         }
     }
 }
-BOOL WinHttpQueryOption(uint64_t h, DWORD o, void *t, DWORD *n) { return answer(query_option(h, o, t, n)); }
+BOOL WinHttpQueryOption(HANDLE h, DWORD o, void *t, DWORD *n) { return answer(query_option(h, o, t, n)); }
 
 DWORD set_option(uint64_t handle, DWORD option, const void *from, DWORD size) {
     DWORD error = OK, v = 0;
@@ -592,8 +641,8 @@ DWORD set_option(uint64_t handle, DWORD option, const void *from, DWORD size) {
     std::lock_guard g(h ? h->lock : common_lock);
     auto *r = dynamic_cast<Request *>(h ? &*h : nullptr);
     auto choice = [&](ProxyChoice &to) -> DWORD {
-        if (!from || size < sizeof(ProxyInfo)) return BAD_PARAMETER;
-        auto *p = static_cast<const ProxyInfo *>(from);
+        if (!from || size < size_in_program<ProxyInfo>(12)) return BAD_PARAMETER;
+        Given<ProxyInfo> p(const_cast<void *>(from));
         if (p->access == 1) to = { ProxyChoice::direct, "", "" };
         else if (p->access == 3 && p->proxy) to = { ProxyChoice::named, bytes(p->proxy), bytes(p->bypass) };
         else if (!p->access || p->access == 4) to = {};
@@ -603,10 +652,8 @@ DWORD set_option(uint64_t handle, DWORD option, const void *from, DWORD size) {
     if (!h) return choice(default_proxy());
     auto &now = h->options;
     if (option == O_CONTEXT) {
-        uint64_t p;
-        if (!from || size < 8) return BAD_PARAMETER;
-        memcpy(&p, from, 8);
-        h->context = p;
+        if (!from || size < pointer_size()) return BAD_PARAMETER;
+        h->context = get_pointer(from);
         return OK;
     }
     if (h->type == CONNECT) return WRONG_TYPE;
@@ -655,10 +702,10 @@ DWORD set_option(uint64_t handle, DWORD option, const void *from, DWORD size) {
             return OK;
     }
 }
-BOOL WinHttpSetOption(uint64_t h, DWORD o, const void *t, DWORD n) { return answer(set_option(h, o, t, n)); }
+BOOL WinHttpSetOption(HANDLE h, DWORD o, const void *t, DWORD n) { return answer(set_option(h, o, t, n)); }
 
-BOOL WinHttpCrackUrl(const WCHAR *u, DWORD n, DWORD f, Components<WCHAR> *c) { return answer(crack(u, n, f, c, true)); }
-BOOL WinHttpCreateUrl(const Components<WCHAR> *c, DWORD f, WCHAR *t, DWORD *n) { return answer(create(c, f, t, n, true)); }
+BOOL WinHttpCrackUrl(const WCHAR *u, DWORD n, DWORD f, mbi::io<ComponentsW> c) { return answer(crack(u, n, f, c.to, true)); }
+BOOL WinHttpCreateUrl(const ComponentsW *c, DWORD f, WCHAR *t, DWORD *n) { return answer(create(c, f, t, n, true)); }
 BOOL WinHttpTimeFromSystemTime(const SYSTEMTIME *t, WCHAR *to) {
     if (!t || !to) return fail(BAD_PARAMETER);
     auto s = http_date(*t);
@@ -669,10 +716,6 @@ BOOL WinHttpTimeFromSystemTime(const SYSTEMTIME *t, WCHAR *to) {
 BOOL WinHttpTimeToSystemTime(const WCHAR *t, SYSTEMTIME *to) { return !t || !to || !parse_date(bytes(t), *to) ? fail(BAD_PARAMETER) : 1; }
 
 // Proxies.
-struct AutoProxy { DWORD flags, detect; const WCHAR *script; void *reserved; DWORD reserved2; BOOL logon; };
-struct IeProxy { BOOL detect; WCHAR *script, *proxy, *bypass; };
-struct ResultEntry { BOOL proxy, bypass; int32_t scheme; WCHAR *name; WORD port; };
-struct ProxyResult { DWORD count; ResultEntry *entries; };
 static_assert(sizeof(AutoProxy) == 32 && sizeof(IeProxy) == 32 && sizeof(ResultEntry) == 32 && sizeof(ProxyResult) == 16);
 DWORD proxy_of(const WCHAR *url, const AutoProxy *o, std::vector<Hop> &out) {
     Url u;
@@ -695,7 +738,7 @@ std::string proxy_text(const std::vector<Hop> &list) {
     for (auto &h : list) if (h.kind != Hop::direct) t += (t.empty() ? "" : ";") + std::string(h.kind == Hop::socks ? "socks=" : "") + h.host + ":" + std::to_string(h.port);
     return t;
 }
-BOOL WinHttpGetProxyForUrl(uint64_t session, const WCHAR *url, const AutoProxy *o, ProxyInfo *out) {
+BOOL WinHttpGetProxyForUrl(HANDLE session, const WCHAR *url, const AutoProxy *o, mbi::out<ProxyInfo> out) {
     auto s = find_handle<Session>(session);
     if (!s) return 0;
     if (!out) return fail(BAD_PARAMETER);
@@ -705,7 +748,7 @@ BOOL WinHttpGetProxyForUrl(uint64_t session, const WCHAR *url, const AutoProxy *
     *out = t.empty() ? ProxyInfo{ 1, nullptr, nullptr } : ProxyInfo{ 3, program_text<WCHAR>(t), nullptr };
     return 1;
 }
-DWORD WinHttpCreateProxyResolver(uint64_t session, uint64_t *out) {
+DWORD WinHttpCreateProxyResolver(HANDLE session, mbi::out<HANDLE> out) {
     DWORD e;
     auto s = table.use<Session>(session, e);
     if (!s) return e;
@@ -717,7 +760,7 @@ DWORD WinHttpCreateProxyResolver(uint64_t session, uint64_t *out) {
     *out = created(r);
     return OK;
 }
-DWORD WinHttpGetProxyForUrlEx(uint64_t resolver, const WCHAR *url, const AutoProxy *o, uint64_t context) {
+DWORD WinHttpGetProxyForUrlEx(HANDLE resolver, const WCHAR *url, const AutoProxy *o, uintptr_t context) {
     DWORD e;
     auto r = table.use<Resolver>(resolver, e);
     if (!r) return e;
@@ -737,12 +780,11 @@ DWORD WinHttpGetProxyForUrlEx(uint64_t resolver, const WCHAR *url, const AutoPro
         { std::lock_guard g(q.lock); q.found = found; q.done = !error; }
         q.pending = false;
         if (!error) { q.tell(PROXY_COMPLETE); return; }
-        AsyncResult result = { API_PROXY, error };
-        q.tell(REQUEST_ERROR, &result, sizeof result);
+        q.tell_error(API_PROXY, error);
     });
     return IO_PENDING;
 }
-DWORD WinHttpGetProxyResult(uint64_t resolver, ProxyResult *out) {
+DWORD WinHttpGetProxyResult(HANDLE resolver, mbi::out<ProxyResult> out) {
     DWORD e;
     auto r = table.use<Resolver>(resolver, e);
     if (!r) return e;
@@ -750,11 +792,12 @@ DWORD WinHttpGetProxyResult(uint64_t resolver, ProxyResult *out) {
     std::lock_guard g(r->lock);
     if (!r->done) return WRONG_STATE;
     // One block, that WinHttpFreeProxyResult frees.
-    size_t n = r->found.size() * sizeof(ResultEntry);
+    size_t head = r->found.size() * size_in_program<ResultEntry>(20), n = head;
     for (auto &h : r->found) n += (h.host.size() + 1) * 2;
-    auto *list = static_cast<ResultEntry *>(calloc(1, n + 1));
-    if (!list) return NO_MEMORY;
-    auto *text = reinterpret_cast<WCHAR *>(list + r->found.size());
+    auto *block = static_cast<uint8_t *>(program_memory(n + 1));
+    if (!block) return NO_MEMORY;
+    std::vector<ResultEntry> list(r->found.size());
+    auto *text = reinterpret_cast<WCHAR *>(block + head);
     for (size_t i = 0; i < r->found.size(); i++) {
         auto &h = r->found[i];
         if (h.kind == Hop::direct) continue;
@@ -763,12 +806,13 @@ DWORD WinHttpGetProxyResult(uint64_t resolver, ProxyResult *out) {
         list[i] = { 1, 0, h.kind == Hop::socks ? 4 : 1, text, h.port };
         text += w.size() + 1;
     }
-    *out = { static_cast<DWORD>(r->found.size()), list };
+    put_structures(list.data(), block, list.size());
+    *out = { static_cast<DWORD>(r->found.size()), block };
     return OK;
 }
-void WinHttpFreeProxyResult(ProxyResult *r) { if (r) { free(r->entries); *r = {}; } }
-DWORD WinHttpResetAutoProxy(uint64_t session, DWORD) { DWORD e; auto s = table.use<Session>(session, e); return s ? static_cast<DWORD>(OK) : e; }
-BOOL WinHttpDetectAutoProxyConfigUrl(DWORD flags, WCHAR **out) {
+void WinHttpFreeProxyResult(mbi::io<ProxyResult> r) { if (r) { free_program_memory(r->entries); *r = {}; } }
+DWORD WinHttpResetAutoProxy(HANDLE session, DWORD) { DWORD e; auto s = table.use<Session>(session, e); return s ? static_cast<DWORD>(OK) : e; }
+BOOL WinHttpDetectAutoProxyConfigUrl(DWORD flags, mbi::out<WCHAR *> out) {
     if (!out || !flags || flags & ~3u) return fail(BAD_PARAMETER);
     *out = nullptr;
     auto script = system_proxy().script;
@@ -776,14 +820,14 @@ BOOL WinHttpDetectAutoProxyConfigUrl(DWORD flags, WCHAR **out) {
     *out = program_text<WCHAR>(script);
     return 1;
 }
-BOOL WinHttpGetIEProxyConfigForCurrentUser(IeProxy *out) {
+BOOL WinHttpGetIEProxyConfigForCurrentUser(mbi::out<IeProxy> out) {
     if (!out) return fail(BAD_PARAMETER);
     auto p = system_proxy();
     auto text = [](const std::string &t) { return t.empty() ? nullptr : program_text<WCHAR>(t); };
     *out = { p.detect, text(p.script), text(p.servers), text(p.bypass) };
     return 1;
 }
-BOOL WinHttpGetDefaultProxyConfiguration(ProxyInfo *out) {
+BOOL WinHttpGetDefaultProxyConfiguration(mbi::out<ProxyInfo> out) {
     if (!out) return fail(BAD_PARAMETER);
     ProxyChoice p;
     { std::lock_guard g(common_lock); p = default_proxy(); }
@@ -792,11 +836,13 @@ BOOL WinHttpGetDefaultProxyConfiguration(ProxyInfo *out) {
 }
 BOOL WinHttpSetDefaultProxyConfiguration(const ProxyInfo *p) {
     if (!p || (p->access != 1 && p->access != 3) || (p->access == 3 && (!p->proxy || !*p->proxy)) || (p->access == 1 && (p->proxy || p->bypass))) return fail(BAD_PARAMETER);
-    return answer(set_option(0, O_PROXY, p, sizeof *p));
+    std::lock_guard g(common_lock);
+    default_proxy() = p->access == 1 ? ProxyChoice{ ProxyChoice::direct, "", "" } : ProxyChoice{ ProxyChoice::named, bytes(p->proxy), bytes(p->bypass) };
+    return 1;
 }
 
 // WebSockets. These functions give their error instead of setting it.
-uint64_t WinHttpWebSocketCompleteUpgrade(uint64_t request, uint64_t context) {
+HANDLE WinHttpWebSocketCompleteUpgrade(HANDLE request, uintptr_t context) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     std::shared_ptr<Socket> s;
@@ -826,19 +872,18 @@ DWORD perform(Use<SocketHandle> &w, std::atomic<bool> SocketHandle::*busy, Opera
         DWORD e = what(q, t);
         if (busy) q.*busy = false;
         if (!e) { q.tell(t.status, t.has_info ? &t.info : nullptr, t.has_info ? sizeof t.info : 0); return; }
-        SocketResult result = { { function, e }, operation };
-        q.tell(REQUEST_ERROR, &result, sizeof result);
+        q.tell_error(function, e, operation);
     });
     return OK;
 }
-DWORD WinHttpWebSocketSend(uint64_t socket, int32_t kind, const void *data, DWORD n) {
+DWORD WinHttpWebSocketSend(HANDLE socket, int32_t kind, const void *data, DWORD n) {
     DWORD e;
     auto w = table.use<SocketHandle>(socket, e);
     if (!w) return e;
     if (kind < 0 || kind > 3 || (!data && n)) return BAD_PARAMETER;
     return perform(w, &SocketHandle::sends, SEND_OPERATION, API_WRITE, [=](SocketHandle &q, Told &t) { t = { WRITE_COMPLETE, { n, kind }, true }; return q.socket->send(static_cast<Socket::Kind>(kind), data, n, q.options.s.send_timeout); });
 }
-DWORD WinHttpWebSocketReceive(uint64_t socket, void *to, DWORD n, DWORD *got, int32_t *kind) {
+DWORD WinHttpWebSocketReceive(HANDLE socket, void *to, DWORD n, DWORD *got, int32_t *kind) {
     if (got) *got = 0;
     DWORD e;
     auto w = table.use<SocketHandle>(socket, e);
@@ -854,7 +899,7 @@ DWORD WinHttpWebSocketReceive(uint64_t socket, void *to, DWORD n, DWORD *got, in
     });
 }
 bool status_may_be(WORD status, const void *reason, DWORD n) { return n <= 123 && (reason || !n) && status >= 1000 && status < 5000; }
-DWORD WinHttpWebSocketShutdown(uint64_t socket, WORD status, const void *reason, DWORD n) {
+DWORD WinHttpWebSocketShutdown(HANDLE socket, WORD status, const void *reason, DWORD n) {
     DWORD e;
     auto w = table.use<SocketHandle>(socket, e);
     if (!w) return e;
@@ -862,7 +907,7 @@ DWORD WinHttpWebSocketShutdown(uint64_t socket, WORD status, const void *reason,
     std::string why(static_cast<const char *>(reason), n);
     return perform(w, nullptr, SHUTDOWN_OPERATION, API_WRITE, [=](SocketHandle &q, Told &t) { t.status = SHUTDOWN_COMPLETE; return q.socket->shut(status, why); });
 }
-DWORD WinHttpWebSocketClose(uint64_t socket, WORD status, const void *reason, DWORD n) {
+DWORD WinHttpWebSocketClose(HANDLE socket, WORD status, const void *reason, DWORD n) {
     DWORD e;
     auto w = table.use<SocketHandle>(socket, e);
     if (!w) return e;
@@ -870,7 +915,7 @@ DWORD WinHttpWebSocketClose(uint64_t socket, WORD status, const void *reason, DW
     std::string why(static_cast<const char *>(reason), n);
     return perform(w, nullptr, CLOSE_OPERATION, API_WRITE, [=](SocketHandle &q, Told &t) { t.status = CLOSE_COMPLETE; return q.socket->close(status, why, q.options.close_timeout); });
 }
-DWORD WinHttpWebSocketQueryCloseStatus(uint64_t socket, WORD *status, void *reason, DWORD room, DWORD *used) {
+DWORD WinHttpWebSocketQueryCloseStatus(HANDLE socket, WORD *status, void *reason, DWORD room, DWORD *used) {
     DWORD e;
     auto w = table.use<SocketHandle>(socket, e);
     if (!w) return e;
@@ -886,15 +931,18 @@ DWORD WinHttpWebSocketQueryCloseStatus(uint64_t socket, WORD *status, void *reas
 }
 
 // What Mast has nothing for.
-DWORD nothing(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return NOT_SUPPORTED; }
+// With as many arguments as each function has, which 32-bit programs need.
+template <class... T> DWORD nothing(T...) { return NOT_SUPPORTED; }
 void free_nothing(void *) {}
+DWORD free_nothing_of(int32_t, void *) { return OK; }
 
 } // namespace
 
 std::vector<mbi_export> winhttp_exports() {
 #undef ONE
 #define ONE(name) MBI_EXPORT(name, name)
-#define NOTHING(name) MBI_EXPORT(name, nothing)
+#define NOTHING(name, ...) MBI_EXPORT(name, (nothing<__VA_ARGS__>))
+    using P = void *;
     return {
         ONE(WinHttpOpen), ONE(WinHttpConnect), ONE(WinHttpOpenRequest), ONE(WinHttpCloseHandle), ONE(WinHttpAddRequestHeaders), ONE(WinHttpAddRequestHeadersEx), ONE(WinHttpSendRequest), ONE(WinHttpWriteData),
         ONE(WinHttpReceiveResponse), ONE(WinHttpQueryHeaders), ONE(WinHttpQueryHeadersEx), ONE(WinHttpQueryDataAvailable), ONE(WinHttpReadData), ONE(WinHttpReadDataEx), ONE(WinHttpSetStatusCallback),
@@ -902,12 +950,16 @@ std::vector<mbi_export> winhttp_exports() {
         ONE(WinHttpTimeFromSystemTime), ONE(WinHttpTimeToSystemTime), ONE(WinHttpGetProxyForUrl), ONE(WinHttpCreateProxyResolver), ONE(WinHttpGetProxyForUrlEx), ONE(WinHttpGetProxyResult), ONE(WinHttpFreeProxyResult),
         ONE(WinHttpResetAutoProxy), ONE(WinHttpDetectAutoProxyConfigUrl), ONE(WinHttpGetIEProxyConfigForCurrentUser), ONE(WinHttpGetDefaultProxyConfiguration), ONE(WinHttpSetDefaultProxyConfiguration),
         ONE(WinHttpWebSocketCompleteUpgrade), ONE(WinHttpWebSocketSend), ONE(WinHttpWebSocketReceive), ONE(WinHttpWebSocketShutdown), ONE(WinHttpWebSocketClose), ONE(WinHttpWebSocketQueryCloseStatus),
-        NOTHING(WinHttpGetProxyForUrlEx2), NOTHING(WinHttpGetProxyResultEx), NOTHING(WinHttpGetProxySettingsEx), NOTHING(WinHttpGetProxySettingsResultEx), NOTHING(WinHttpGetProxySettingsVersion), NOTHING(WinHttpReadProxySettings),
-        NOTHING(WinHttpWriteProxySettings), NOTHING(WinHttpSetProxySettingsPerUser), NOTHING(WinHttpRegisterProxyChangeNotification), NOTHING(WinHttpUnregisterProxyChangeNotification), NOTHING(WinHttpQueryConnectionGroup),
-        NOTHING(WinHttpConnectionDeletePolicyEntries), NOTHING(WinHttpConnectionDeletePolicyEntriesByAppSid), NOTHING(WinHttpConnectionDeleteProxyInfo), NOTHING(WinHttpConnectionSetPolicyEntries),
-        NOTHING(WinHttpConnectionSetProxyInfo), NOTHING(WinHttpConnectionUpdateIfIndexTable),
-        MBI_EXPORT(WinHttpFreeProxyResultEx, free_nothing), MBI_EXPORT(WinHttpFreeProxySettings, free_nothing), MBI_EXPORT(WinHttpFreeProxySettingsEx, free_nothing), MBI_EXPORT(WinHttpFreeQueryConnectionGroupResult, free_nothing),
+        NOTHING(WinHttpGetProxyForUrlEx2, HANDLE, P, P, DWORD, P, uintptr_t), NOTHING(WinHttpGetProxyResultEx, HANDLE, P), NOTHING(WinHttpGetProxySettingsEx, HANDLE, int32_t, P, uintptr_t), NOTHING(WinHttpGetProxySettingsResultEx, HANDLE, P), NOTHING(WinHttpGetProxySettingsVersion, HANDLE, P), NOTHING(WinHttpReadProxySettings, HANDLE, P, BOOL, BOOL, P, P, P),
+        NOTHING(WinHttpWriteProxySettings, HANDLE, BOOL, P), NOTHING(WinHttpSetProxySettingsPerUser, BOOL), NOTHING(WinHttpRegisterProxyChangeNotification, uint64_t, P, P, P), NOTHING(WinHttpUnregisterProxyChangeNotification, P), NOTHING(WinHttpQueryConnectionGroup, HANDLE, P, uint64_t, P),
+        NOTHING(WinHttpConnectionDeletePolicyEntries, HANDLE, int32_t), NOTHING(WinHttpConnectionDeletePolicyEntriesByAppSid, HANDLE, DWORD, P), NOTHING(WinHttpConnectionDeleteProxyInfo, P, int32_t), NOTHING(WinHttpConnectionSetPolicyEntries, HANDLE, int32_t, P),
+        NOTHING(WinHttpConnectionSetProxyInfo, P, int32_t, P), NOTHING(WinHttpConnectionUpdateIfIndexTable, HANDLE, P),
+        MBI_EXPORT(WinHttpFreeProxyResultEx, free_nothing), MBI_EXPORT(WinHttpFreeProxySettings, free_nothing), MBI_EXPORT(WinHttpFreeProxySettingsEx, free_nothing_of), MBI_EXPORT(WinHttpFreeQueryConnectionGroupResult, free_nothing),
     };
+}
+
+std::vector<mbi_structure> winhttp_structures() {
+    return { mbi::structure<ExtendedHeader>, mbi::structure<ProxyInfo>, mbi::structure<CertificateInfo>, mbi::structure<AutoProxy>, mbi::structure<IeProxy>, mbi::structure<ResultEntry>, mbi::structure<ProxyResult> };
 }
 
 } // namespace net

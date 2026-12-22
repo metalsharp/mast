@@ -1,0 +1,832 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The keys of bcrypt.dll and ncrypt.dll: AES and 3DES by CommonCrypto, AES-GCM and PBKDF2, RSA, ECDSA and ECDH by the Mac's
+//! Security, see `host/secure.c`. The blobs are those of Microsoft's documentation; the Mac's own forms are PKCS #1 for RSA
+//! and ANSI X9.63 for curves.
+
+use crate::bcrypt::*;
+use crate::crypt32::tlv;
+use crate::effects::*;
+use crate::layout::set_handle;
+use crate::k_memory::free_guest;
+use crate::k_process::{KEYS, kept};
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, keep_wide, scratch};
+use crate::process::guest_keep;
+use crate::secure;
+use crate::state::*;
+use crate::status::*;
+
+const INVALID_BUFFER_SIZE: u64 = 0xC0000206;
+const INVALID_SIGNATURE: u64 = 0xC000A000;
+const AUTH_TAG_MISMATCH: u64 = 0xC000A002;
+const UNSUCCESSFUL: u64 = 0xC0000001;
+
+const KEY_MAGIC: u64 = 0x4D415354434B4559;
+const SECRET_MAGIC: u64 = 0x4D415354534543;
+// A key: its mark 0, its algorithm's kind 8, the mode of a cipher 16, the bytes of one that both sides have 24 and their
+// number 32, the Mac's key 40, whether it is private 48, its bits 56, whether BCryptFinalizeKeyPair made it 64. ncrypt's
+// too: the policy of its export 72, and its name, a kept Wide 80. Names are in a list, whose next is 96.
+const K_KIND: u64 = 8;
+const K_MODE: u64 = 16;
+const K_BYTES: u64 = 24;
+const K_SIZE: u64 = 32;
+const K_MAC: u64 = 40;
+const K_PRIVATE: u64 = 48;
+const K_BITS: u64 = 56;
+const K_READY: u64 = 64;
+const K_POLICY: u64 = 72;
+const K_NAME: u64 = 80;
+const K_NEXT: u64 = 96;
+const K_RECORD: u64 = 104;
+/// The size that BCRYPT_OBJECT_LENGTH says, which Mast doesn't need.
+const OBJECT: u64 = 64;
+
+fn key(h: u64) -> Option<u64> { if h > 0xFFFF && h & 7 == 0 && peek(h) == KEY_MAGIC { Some(h) } else { None } }
+/// Whether a handle is a key's, for BCryptGetProperty.
+pub fn knows<S: Sys>(_s: &S, h: u64) -> bool { key(h).is_some() }
+fn new_key(kind: u64, mode: u64) -> u64 {
+    let k = keep(K_RECORD);
+    poke(k, KEY_MAGIC);
+    poke(k + K_KIND, kind);
+    poke(k + K_MODE, mode);
+    k
+}
+fn drop_key<S: Sys>(s: &S, k: u64) {
+    if peek(k + K_BYTES) != 0 { fill(peek(k + K_BYTES), 0, peek(k + K_SIZE)); give_back(peek(k + K_BYTES)); }
+    if peek(k + K_MAC) != 0 { s.secure(secure::NO_KEY, peek(k + K_MAC), 0, 0, 0, 0, 0); }
+    if peek(k + K_NAME) != 0 { give_back(peek(k + K_NAME)); }
+    poke(k, 0);
+    give_back(k);
+}
+fn curve_of(kind: u64) -> u64 { match if kind >= ECDH { kind - ECDH } else { kind - ECDSA } { 0 => 256, 1 => 384, _ => 521 } }
+fn is_curve(kind: u64) -> bool { kind >= ECDSA && kind < PBKDF2 }
+fn block(kind: u64) -> u64 { if kind == TRIPLE_DES { 8 } else { 16 } }
+
+/// Gives bytes as the functions here do: their number always, and with room for them the bytes too.
+fn give_result<S: Sys>(s: &S, at: u64, n: u64, to: u64, room: u64, result: u64) -> Answer {
+    if result != 0 { s.w32(result, n)?; }
+    if to == 0 { return Ok(SUCCESS); }
+    if room & 0xFFFFFFFF < n { return Ok(BUFFER_TOO_SMALL); }
+    s.give(to, at, n)?;
+    Ok(SUCCESS)
+}
+
+// DER, as far as keys and signatures need it.
+
+/// The tag and the length of what follows.
+pub fn put_head<S: Sys>(b: &mut Buffer<S>, tag: u64, n: u64) {
+    b.byte(tag);
+    if n < 128 { b.byte(n); return; }
+    let mut size = 1u64;
+    while size < 4 && n >> ((8 * size) as u32) != 0 { size += 1; }
+    b.byte(0x80 | size);
+    while size != 0 { size -= 1; b.byte(n >> ((8 * size) as u32) & 0xFF); }
+}
+pub fn put_part<S: Sys>(b: &mut Buffer<S>, tag: u64, at: u64, n: u64) { put_head(b, tag, n); b.bytes(at, n); }
+/// An INTEGER from the bytes of a number, the highest first.
+pub fn put_number<S: Sys>(b: &mut Buffer<S>, at: u64, n: u64) {
+    let (mut at, mut n) = (at, n);
+    while n > 1 && peek8(at) == 0 { at += 1; n -= 1; }
+    let more = if n == 0 || peek8(at) & 0x80 != 0 { 1 } else { 0 };
+    put_head(b, 2, n + more);
+    if more != 0 { b.byte(0); }
+    b.bytes(at, n);
+}
+/// The next INTEGER without the zero before it: where, how long, and what follows.
+pub fn number(at: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let Some((2, c, n, next)) = tlv(at, end) else { return None; };
+    let (mut c, mut n) = (c, n);
+    while n > 1 && peek8(c) == 0 { c += 1; n -= 1; }
+    Some((c, n, next))
+}
+/// The bytes of a number at the end of a field of `size` bytes.
+fn put_field<S: Sys>(b: &mut Buffer<S>, at: u64, n: u64, size: u64) {
+    let mut i = n;
+    while i < size { b.byte(0); i += 1; }
+    b.bytes(at + if n > size { n - size } else { 0 }, least(n, size));
+}
+
+// Keys that both sides have.
+
+/// The size of an AES or 3DES key, or that it can't be one.
+fn cipher_key<S: Sys>(s: &S, a: u64, from: u64, n: u64) -> Result<u64, u64> {
+    let kind = peek(a + A_KIND);
+    if match kind { AES => n != 16 && n != 24 && n != 32, TRIPLE_DES => n != 24, PBKDF2 => n == 0, _ => true } { return Err(INVALID_PARAMETER); }
+    let Ok(p) = s.span(from, n, READ) else { return Err(INVALID_PARAMETER); };
+    let k = new_key(kind, peek(a + A_MODE));
+    let b = keep(n);
+    copy(b, p, n);
+    poke(k + K_BYTES, b);
+    poke(k + K_SIZE, n);
+    poke(k + K_BITS, 8 * n);
+    poke(k + K_READY, 1);
+    Ok(k)
+}
+pub fn BCryptGenerateSymmetricKey<S: Sys>(s: &S, h: u64, out: u64, _object: u64, _object_size: u64, secret: u64, size: u64, _flags: u64) -> Answer {
+    let Some(a) = algorithm(s, h) else { return Ok(INVALID_HANDLE); };
+    s.span(out, s.word(out), WRITE)?;
+    match cipher_key(s, a, secret, size & 0xFFFFFFFF) { Ok(k) => { set_handle(s, out, k)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+/// BCryptImportKey: "KeyDataBlob", KDBM, version 1, the size and the bytes.
+pub fn BCryptImportKey<S: Sys>(s: &S, h: u64, by: u64, form: u64, out: u64, _object: u64, _object_size: u64, from: u64, size: u64, _flags: u64) -> Answer {
+    let Some(a) = algorithm(s, h) else { return Ok(INVALID_HANDLE); };
+    if by != 0 || !same(s.wide(form)?, b"KeyDataBlob") { return Ok(NOT_SUPPORTED); }
+    let size = size & 0xFFFFFFFF;
+    if size < 12 || s.r32(from)? != 0x4D42444B || s.r32(from + 4)? != 1 || s.r32(from + 8)? > size - 12 { return Ok(INVALID_PARAMETER); }
+    s.span(out, s.word(out), WRITE)?;
+    match cipher_key(s, a, from + 12, s.r32(from + 8)?) { Ok(k) => { set_handle(s, out, k)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+pub fn BCryptDuplicateKey<S: Sys>(s: &S, h: u64, out: u64, _object: u64, _object_size: u64, _flags: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    if peek(k + K_BYTES) == 0 { return Ok(NOT_SUPPORTED); }
+    s.span(out, s.word(out), WRITE)?;
+    let n = new_key(peek(k + K_KIND), peek(k + K_MODE));
+    let size = peek(k + K_SIZE);
+    let b = keep(size);
+    copy(b, peek(k + K_BYTES), size);
+    poke(n + K_BYTES, b);
+    poke(n + K_SIZE, size);
+    poke(n + K_BITS, 8 * size);
+    poke(n + K_READY, 1);
+    set_handle(s, out, n)?;
+    Ok(SUCCESS)
+}
+pub fn BCryptDestroyKey<S: Sys>(s: &S, h: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    drop_key(s, k);
+    Ok(SUCCESS)
+}
+
+/// BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO: the size 0, the version 4, the nonce 8 and 16, what is only signed 24 and 32, the
+/// tag 40 and 48, the context of a chain of calls 56 and 64, the flags 80; with addresses of 4 bytes 8 and 12, 16 and 20,
+/// 24 and 28, 32 and 36, and 56. Partial: no chain of calls.
+fn galois<S: Sys>(s: &S, k: u64, from: u64, n: u64, info: u64, to: u64, room: u64, result: u64, open: bool) -> Answer {
+    if info == 0 || s.r32(info)? < if s.small(info) { 64 } else { 88 } { return Ok(INVALID_PARAMETER); }
+    if s.r32(s.part(info, 80, 56))? & 1 != 0 { return Ok(NOT_SUPPORTED); }
+    let (nonce, nonce_size, extra, extra_size) = (s.rp(info + 8)?, s.r32(s.part(info, 16, 12))?, s.rp(s.part(info, 24, 16))?, s.r32(s.part(info, 32, 20))?);
+    let (tag, tag_size) = (s.rp(s.part(info, 40, 24))?, s.r32(s.part(info, 48, 28))?);
+    if nonce_size != 12 || tag_size < 12 || tag_size > 16 { return Ok(INVALID_PARAMETER); }
+    if result != 0 { s.w32(result, n)?; }
+    if to == 0 && n != 0 { return Ok(SUCCESS); }
+    if room < n { return Ok(BUFFER_TOO_SMALL); }
+    let c = scratch(s, 96);
+    let none = scratch(s, 16);
+    poke(c, peek(k + K_BYTES)); poke(c + 8, peek(k + K_SIZE));
+    poke(c + 16, s.span(nonce, 12, READ)?); poke(c + 24, 12);
+    poke(c + 32, if extra_size == 0 { none } else { s.span(extra, extra_size, READ)? }); poke(c + 40, extra_size);
+    poke(c + 48, if n == 0 { none } else { s.span(from, n, READ)? }); poke(c + 56, n);
+    // The two texts may be the same place, and nothing of a text with a wrong tag is given.
+    let text = scratch(s, most(n, 16));
+    poke(c + 64, text);
+    poke(c + 72, s.span(tag, tag_size, if open { READ } else { WRITE })?); poke(c + 80, tag_size);
+    poke(c + 88, if open { 1 } else { 0 });
+    if n != 0 { s.span(to, n, WRITE)?; }
+    match s.secure(secure::GCM, c, 0, 0, 0, 0, 0) { 0 => {} 1 => return Ok(AUTH_TAG_MISMATCH), _ => return Ok(UNSUCCESSFUL) }
+    if n != 0 { s.give(to, text, n)?; }
+    Ok(SUCCESS)
+}
+/// The way of RSA for a padding: BCRYPT_PAD_NONE 1, _PKCS1 2, _OAEP 4 with BCRYPT_OAEP_PADDING_INFO's hash. None for a
+/// label, which the Mac doesn't take.
+fn rsa_way<S: Sys>(s: &S, flags: u64, info: u64) -> Result<Option<u64>, Fault> {
+    if flags & 2 != 0 { return Ok(Some(1)); }
+    if flags & 4 == 0 { return Ok(Some(0)); }
+    if info == 0 || s.r32(info + 2 * s.word(info))? != 0 { return Ok(None); }
+    let name = s.rp(info)?;
+    Ok(match kind_of(s.wide(name)?) { Some(h) => if h >= 2 && h <= 5 { Some(16 + h) } else { None }, None => None })
+}
+fn crypt<S: Sys>(s: &S, h: u64, from: u64, n: u64, info: u64, vector: u64, vector_size: u64, to: u64, room: u64, result: u64, flags: u64, open: bool) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    let (n, room, kind) = (n & 0xFFFFFFFF, room & 0xFFFFFFFF, peek(k + K_KIND));
+    if peek(k + K_READY) == 0 { return Ok(INVALID_HANDLE); }
+    if kind == RSA {
+        let Some(way) = rsa_way(s, flags, info)? else { return Ok(NOT_SUPPORTED); };
+        let size = peek(k + K_BITS) + 7 >> 3;
+        if open && peek(k + K_PRIVATE) == 0 { return Ok(INVALID_HANDLE); }
+        if to == 0 { if result != 0 { s.w32(result, size)?; } return Ok(SUCCESS); }
+        let b = scratch(s, size + 16);
+        let p = if n == 0 { b } else { s.span(from, n, READ)? };
+        // Only the public half encrypts.
+        let public = if !open && peek(k + K_PRIVATE) != 0 { s.secure(secure::PUBLIC, peek(k + K_MAC), 0, 0, 0, 0, 0) } else { 0 };
+        let m = s.secure(if open { secure::UNSEAL } else { secure::SEAL }, if public != 0 { public } else { peek(k + K_MAC) }, way, p, n, b, size + 16);
+        if public != 0 { s.secure(secure::NO_KEY, public, 0, 0, 0, 0, 0); }
+        if m == 0 && !(open && way == 0) { return Ok(if open { UNSUCCESSFUL } else { INVALID_PARAMETER }); }
+        return give_result(s, b, m, to, room, result);
+    }
+    if kind != AES && kind != TRIPLE_DES { return Ok(NOT_SUPPORTED); }
+    if peek(k + K_MODE) == 2 { return galois(s, k, from, n, info, to, room, result, open); }
+    let (unit, ecb) = (block(kind), peek(k + K_MODE) == 1);
+    // BCRYPT_BLOCK_PADDING 1: as many bytes as are missing, each with that number.
+    let pad = flags & 1 != 0;
+    if n % unit != 0 && (open || !pad) { return Ok(INVALID_BUFFER_SIZE); }
+    let whole = if pad && !open { (n / unit + 1) * unit } else { n };
+    if to == 0 { if result != 0 { s.w32(result, whole)?; } return Ok(SUCCESS); }
+    if !ecb && vector != 0 && vector_size & 0xFFFFFFFF != unit { return Ok(INVALID_PARAMETER); }
+    if room < whole && !(open && pad) { if result != 0 { s.w32(result, whole)?; } return Ok(BUFFER_TOO_SMALL); }
+    let b = scratch(s, whole + 16);
+    if n != 0 { copy(b, s.span(from, n, READ)?, n); }
+    if whole > n { fill(b + n, whole - n, whole - n); }
+    let v = scratch(s, 16);
+    fill(v, 0, 16);
+    if vector != 0 && !ecb { copy(v, s.span(vector, unit, WRITE)?, unit); }
+    let last = scratch(s, 16);
+    if open && n != 0 { copy(last, b + n - unit, unit); }
+    // CCAlgorithm: AES 0, 3DES 2.
+    let how = if kind == AES { 0 } else { 2 } | if open { 16 } else { 0 } | if ecb { 32 } else { 0 };
+    let c = scratch(s, whole + 16);
+    if whole != 0 && !s.cipher(how, peek(k + K_BYTES), peek(k + K_SIZE), v, b, whole, c) { return Ok(UNSUCCESSFUL); }
+    let mut size = whole;
+    if open && pad {
+        let last = if n == 0 { 0 } else { peek8(c + n - 1) };
+        if last == 0 || last > unit { return Ok(UNSUCCESSFUL); }
+        let mut i = 1u64;
+        while i <= last { if peek8(c + n - i) != last { return Ok(UNSUCCESSFUL); } i += 1; }
+        size = n - last;
+    }
+    let r = give_result(s, c, size, to, room, result)?;
+    // The next call goes on where this one ended.
+    if r == SUCCESS && vector != 0 && !ecb && whole != 0 { s.give(vector, if open { last } else { c + whole - unit }, unit)?; }
+    Ok(r)
+}
+/// BCryptEncrypt and BCryptDecrypt. Partial: AES with CBC, ECB and GCM, 3DES with CBC and ECB, RSA without OAEP's label.
+pub fn BCryptEncrypt<S: Sys>(s: &S, h: u64, from: u64, n: u64, info: u64, vector: u64, vector_size: u64, to: u64, room: u64, result: u64, flags: u64) -> Answer { crypt(s, h, from, n, info, vector, vector_size, to, room, result, flags, false) }
+pub fn BCryptDecrypt<S: Sys>(s: &S, h: u64, from: u64, n: u64, info: u64, vector: u64, vector_size: u64, to: u64, room: u64, result: u64, flags: u64) -> Answer { crypt(s, h, from, n, info, vector, vector_size, to, room, result, flags, true) }
+
+// Keys of two parts.
+
+pub fn BCryptGenerateKeyPair<S: Sys>(s: &S, h: u64, out: u64, bits: u64, _flags: u64) -> Answer {
+    let Some(a) = algorithm(s, h) else { return Ok(INVALID_HANDLE); };
+    let (kind, mut bits) = (peek(a + A_KIND), bits & 0xFFFFFFFF);
+    if is_curve(kind) { if bits != 0 && bits != curve_of(kind) { return Ok(INVALID_PARAMETER); } bits = curve_of(kind); }
+    else if kind == RSA { if bits == 0 { bits = 2048; } if bits < 1024 || bits > 16384 || bits & 63 != 0 { return Ok(INVALID_PARAMETER); } }
+    else { return Ok(NOT_SUPPORTED); }
+    s.span(out, s.word(out), WRITE)?;
+    let k = new_key(kind, 0);
+    poke(k + K_BITS, bits);
+    poke(k + K_PRIVATE, 1);
+    set_handle(s, out, k)?;
+    Ok(SUCCESS)
+}
+pub fn BCryptFinalizeKeyPair<S: Sys>(s: &S, h: u64, _flags: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    if peek(k + K_READY) != 0 { return Ok(INVALID_HANDLE); }
+    let m = s.secure(secure::NEW_KEY, if peek(k + K_KIND) == RSA { secure::RSA } else { secure::CURVE }, peek(k + K_BITS), 0, 0, 0, 0);
+    if m == 0 { return Ok(UNSUCCESSFUL); }
+    poke(k + K_MAC, m);
+    poke(k + K_READY, 1);
+    Ok(SUCCESS)
+}
+
+/// A key from a blob, or a status. Partial: of the private forms of RSA only "RSAFULLPRIVATEBLOB".
+fn from_blob<S: Sys>(s: &S, kind: u64, form: Wide, from: u64, size: u64) -> Result<Result<u64, u64>, Fault> {
+    let size = size & 0xFFFFFFFF;
+    if size < 8 { return Ok(Err(INVALID_PARAMETER)); }
+    let p = s.span(from, size, READ)?;
+    let magic = peek32(p);
+    let mut b = Buffer::new(s);
+    if kind == RSA {
+        let full = same(form, b"RSAFULLPRIVATEBLOB");
+        if same(form, b"RSAPRIVATEBLOB") || same(form, b"CAPIPRIVATEBLOB") || same(form, b"CAPIPUBLICBLOB") { return Ok(Err(NOT_SUPPORTED)); }
+        if !full && !same(form, b"RSAPUBLICBLOB") { return Ok(Err(NOT_SUPPORTED)); }
+        // BCRYPT_RSAKEY_BLOB: RSA1 or RSA3, the bits, the sizes of the exponent, the modulus and the two primes, then those,
+        // and the exponents of the primes, the coefficient and the private exponent.
+        if size < 24 || magic != if full { 0x33415352 } else { 0x31415352 } { return Ok(Err(INVALID_PARAMETER)); }
+        let (bits, e, m, q1, q2) = (peek32(p + 4), peek32(p + 8), peek32(p + 12), peek32(p + 16), peek32(p + 20));
+        let need = 24 + e + m + if full { 2 * (q1 + q2) + q1 + m } else { 0 };
+        if e > 0x10000 || m > 0x10000 || q1 > 0x10000 || q2 > 0x10000 || size < need || e == 0 || m == 0 { return Ok(Err(INVALID_PARAMETER)); }
+        let (exponent, modulus) = (p + 24, p + 24 + e);
+        if full {
+            let first = modulus + m;
+            let zero = scratch(s, 8);
+            poke(zero, 0);
+            put_number(&mut b, zero, 1);
+            put_number(&mut b, modulus, m);
+            put_number(&mut b, exponent, e);
+            put_number(&mut b, first + 2 * (q1 + q2) + q1, m);
+            put_number(&mut b, first, q1);
+            put_number(&mut b, first + q1, q2);
+            put_number(&mut b, first + q1 + q2, q1);
+            put_number(&mut b, first + 2 * q1 + q2, q2);
+            put_number(&mut b, first + 2 * (q1 + q2), q1);
+        } else {
+            put_number(&mut b, modulus, m);
+            put_number(&mut b, exponent, e);
+        }
+        let mut whole = Buffer::new(s);
+        put_part(&mut whole, 0x30, b.at, b.size);
+        return Ok(from_mac(s, kind, bits, if full { 1 } else { 0 }, whole.at, whole.size));
+    }
+    if !is_curve(kind) { return Ok(Err(NOT_SUPPORTED)); }
+    // BCRYPT_ECCKEY_BLOB: the mark, the size of a number, x, y and for a private one d.
+    let private = same(form, b"ECCPRIVATEBLOB");
+    if !private && !same(form, b"ECCPUBLICBLOB") { return Ok(Err(NOT_SUPPORTED)); }
+    let bits = curve_of(kind);
+    let n = bits + 7 >> 3;
+    if magic != curve_mark(kind, private) || peek32(p + 4) != n || size < 8 + n * if private { 3 } else { 2 } { return Ok(Err(INVALID_PARAMETER)); }
+    b.byte(4);
+    b.bytes(p + 8, n * if private { 3 } else { 2 });
+    Ok(from_mac(s, kind, bits, if private { 1 } else { 0 }, b.at, b.size))
+}
+/// ECS1 to ECS6 and ECK1 to ECK6: the curve's public one, then its private one.
+fn curve_mark(kind: u64, private: bool) -> u64 {
+    let (base, at) = if kind >= ECDH { (0x304B4345, kind - ECDH) } else { (0x30534345, kind - ECDSA) };
+    base + ((2 * at + if private { 2 } else { 1 }) << 24)
+}
+fn from_mac<S: Sys>(s: &S, kind: u64, bits: u64, private: u64, at: u64, n: u64) -> Result<u64, u64> {
+    let m = s.secure(secure::KEY, if kind == RSA { secure::RSA } else { secure::CURVE } | private, at, n, bits, 0, 0);
+    if m == 0 { return Err(INVALID_PARAMETER); }
+    let k = new_key(kind, 0);
+    poke(k + K_MAC, m);
+    poke(k + K_BITS, bits);
+    poke(k + K_PRIVATE, private);
+    poke(k + K_READY, 1);
+    Ok(k)
+}
+/// A key as cng's from one of the Mac's, which it then owns: of a PFX file, or a certificate's.
+pub fn adopt<S: Sys>(kind: u64, bits: u64, mac: u64, private: bool, _s: &S) -> u64 {
+    let k = new_key(kind, 0);
+    poke(k + K_MAC, mac);
+    poke(k + K_BITS, bits);
+    poke(k + K_PRIVATE, if private { 1 } else { 0 });
+    poke(k + K_READY, 1);
+    k
+}
+/// For certificates: a private key from the Mac's bytes; a new one of RSA; the one with a name, as a handle of its own; whether it
+/// may be exported; the Mac's key; and whether it is RSA's, its bits and the bytes of its public half.
+pub fn private<S: Sys>(s: &S, rsa: bool, bits: u64, at: u64, n: u64) -> Option<u64> {
+    let kind = if rsa { RSA } else { ECDSA + match bits { 256 => 0, 384 => 1, _ => 2 } };
+    match from_mac(s, kind, bits, 1, at, n) { Ok(k) => Some(k), Err(_) => None }
+}
+/// The same of a public half, for signatures or for agreeing on a secret; and the bytes of a private key that may be exported.
+pub fn public<S: Sys>(s: &S, rsa: bool, agree: bool, bits: u64, at: u64, n: u64) -> Option<u64> {
+    let kind = if rsa { RSA } else { (if agree { ECDH } else { ECDSA }) + match bits { 256 => 0, 384 => 1, _ => 2 } };
+    match from_mac(s, kind, bits, 0, at, n) { Ok(k) => Some(k), Err(_) => None }
+}
+pub fn private_of<S: Sys>(s: &S, h: u64) -> Option<(bool, u64, u64, u64)> {
+    let k = key(h)?;
+    if peek(k + K_PRIVATE) == 0 || peek(k + K_MAC) == 0 || peek(k + K_POLICY) & 3 == 0 { return None; }
+    let (at, n) = mac_bytes(s, k, true);
+    Some((peek(k + K_KIND) == RSA, peek(k + K_BITS), at, n))
+}
+pub fn fresh<S: Sys>(s: &S, bits: u64) -> u64 {
+    let m = s.secure(secure::NEW_KEY, secure::RSA, bits, 0, 0, 0, 0);
+    if m == 0 { 0 } else { adopt(RSA, bits, m, true, s) }
+}
+pub fn by_name<S: Sys>(s: &S, w: Wide) -> u64 { let (_, k) = named(s, w); if k == 0 { 0 } else { copy_of(s, k) } }
+pub fn allow(k: u64, export: bool) { poke(k + K_POLICY, if export { 3 } else { 0 }); }
+pub fn mac_of(k: u64) -> u64 { peek(k + K_MAC) }
+pub fn public_of<S: Sys>(s: &S, h: u64) -> Option<(bool, u64, u64, u64)> {
+    let k = key(h)?;
+    if peek(k + K_READY) == 0 || peek(k + K_MAC) == 0 { return None; }
+    let (at, n) = mac_bytes(s, k, false);
+    Some((peek(k + K_KIND) == RSA, peek(k + K_BITS), at, n))
+}
+pub fn BCryptImportKeyPair<S: Sys>(s: &S, h: u64, by: u64, form: u64, out: u64, from: u64, size: u64, _flags: u64) -> Answer {
+    let Some(a) = algorithm(s, h) else { return Ok(INVALID_HANDLE); };
+    if by != 0 { return Ok(NOT_SUPPORTED); }
+    s.span(out, s.word(out), WRITE)?;
+    let form = s.wide(form)?;
+    match from_blob(s, peek(a + A_KIND), form, from, size)? { Ok(k) => { set_handle(s, out, k)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+}
+/// The Mac's bytes of a key: PKCS #1, or 4, x, y and d.
+fn mac_bytes<S: Sys>(s: &S, k: u64, private: bool) -> (u64, u64) {
+    let public = if !private && peek(k + K_PRIVATE) != 0 { s.secure(secure::PUBLIC, peek(k + K_MAC), 0, 0, 0, 0, 0) } else { 0 };
+    let m = if public != 0 { public } else { peek(k + K_MAC) };
+    let n = s.secure(secure::BYTES, m, 0, 0, 0, 0, 0);
+    let b = scratch(s, n + 8);
+    s.secure(secure::BYTES, m, b, n, 0, 0, 0);
+    if public != 0 { s.secure(secure::NO_KEY, public, 0, 0, 0, 0, 0); }
+    (b, n)
+}
+fn to_blob<S: Sys>(s: &S, k: u64, form: Wide, to: u64, room: u64, result: u64) -> Answer {
+    let (kind, mut b) = (peek(k + K_KIND), Buffer::new(s));
+    if peek(k + K_READY) == 0 { return Ok(INVALID_HANDLE); }
+    if peek(k + K_BYTES) != 0 {
+        if !same(form, b"KeyDataBlob") { return Ok(NOT_SUPPORTED); }
+        b.u32(0x4D42444B);
+        b.u32(1);
+        b.u32(peek(k + K_SIZE));
+        b.bytes(peek(k + K_BYTES), peek(k + K_SIZE));
+        return give_result(s, b.at, b.size, to, room, result);
+    }
+    let private = !same(form, if kind == RSA { b"RSAPUBLICBLOB" } else { b"ECCPUBLICBLOB" });
+    if private && peek(k + K_PRIVATE) == 0 { return Ok(INVALID_PARAMETER); }
+    if kind == RSA {
+        let full = same(form, b"RSAFULLPRIVATEBLOB");
+        if private && !full && !same(form, b"RSAPRIVATEBLOB") { return Ok(NOT_SUPPORTED); }
+        let (at, n) = mac_bytes(s, k, private);
+        let Some((0x30, c, l, _)) = tlv(at, at + n) else { return Ok(UNSUCCESSFUL); };
+        // The version of a private one, the modulus, the exponent, then the private exponent, the primes, their exponents and
+        // the coefficient.
+        let parts = scratch(s, 16 * 9);
+        fill(parts, 0, 16 * 9);
+        let (mut p, mut i) = (c, if private { 0 } else { 1 });
+        while p < c + l && i < 9 { let Some((v, m, next)) = number(p, c + l) else { break; }; poke(parts + 16 * i, v); poke(parts + 16 * i + 8, m); p = next; i += 1; }
+        let part = |i: u64| -> (u64, u64) { (peek(parts + 16 * i), peek(parts + 16 * i + 8)) };
+        let (modulus, exponent, d, q1, q2, e1, e2, coefficient) = (part(1), part(2), part(3), part(4), part(5), part(6), part(7), part(8));
+        b.u32(if !private { 0x31415352 } else if full { 0x33415352 } else { 0x32415352 });
+        b.u32(peek(k + K_BITS));
+        b.u32(exponent.1);
+        b.u32(modulus.1);
+        b.u32(q1.1);
+        b.u32(q2.1);
+        b.bytes(exponent.0, exponent.1);
+        b.bytes(modulus.0, modulus.1);
+        if private { b.bytes(q1.0, q1.1); b.bytes(q2.0, q2.1); }
+        if full {
+            put_field(&mut b, e1.0, e1.1, q1.1);
+            put_field(&mut b, e2.0, e2.1, q2.1);
+            put_field(&mut b, coefficient.0, coefficient.1, q1.1);
+            put_field(&mut b, d.0, d.1, modulus.1);
+        }
+        return give_result(s, b.at, b.size, to, room, result);
+    }
+    if private && !same(form, b"ECCPRIVATEBLOB") { return Ok(NOT_SUPPORTED); }
+    let n = peek(k + K_BITS) + 7 >> 3;
+    let (at, size) = mac_bytes(s, k, private);
+    if size != 1 + n * if private { 3 } else { 2 } { return Ok(UNSUCCESSFUL); }
+    b.u32(curve_mark(kind, private));
+    b.u32(n);
+    b.bytes(at + 1, size - 1);
+    give_result(s, b.at, b.size, to, room, result)
+}
+pub fn BCryptExportKey<S: Sys>(s: &S, h: u64, by: u64, form: u64, to: u64, room: u64, result: u64, _flags: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    if by != 0 { return Ok(NOT_SUPPORTED); }
+    let form = s.wide(form)?;
+    to_blob(s, k, form, to, room, result)
+}
+
+/// How a key signs, for `host/secure.c`: BCRYPT_PAD_PKCS1 2 with BCRYPT_PKCS1_PADDING_INFO, whose hash may be left out, and
+/// BCRYPT_PAD_PSS 8 with BCRYPT_PSS_PADDING_INFO. Partial: PSS only with a salt as long as the hash, as the Mac has it.
+fn signs<S: Sys>(s: &S, kind: u64, flags: u64, info: u64, n: u64) -> Result<Option<u64>, Fault> {
+    if is_curve(kind) { return Ok(Some(secure::PLAIN)); }
+    if kind != RSA || info == 0 || flags & 10 == 0 { return Ok(None); }
+    let name = s.rp(info)?;
+    if name == 0 { return Ok(if flags & 2 != 0 { Some(0) } else { None }); }
+    let Some(hash) = kind_of(s.wide(name)?) else { return Ok(None); };
+    if hash < 2 || hash > 5 || digest_size(hash) != n { return Ok(None); }
+    if flags & 2 != 0 { return Ok(Some(hash)); }
+    Ok(if s.r32(info + s.word(info))? == n { Some(secure::PSS + hash) } else { None })
+}
+pub fn BCryptSignHash<S: Sys>(s: &S, h: u64, info: u64, from: u64, n: u64, to: u64, room: u64, result: u64, flags: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    let n = n & 0xFFFFFFFF;
+    if peek(k + K_READY) == 0 || peek(k + K_PRIVATE) == 0 { return Ok(INVALID_HANDLE); }
+    let Some(way) = signs(s, peek(k + K_KIND), flags, info, n)? else { return Ok(NOT_SUPPORTED); };
+    let size = (peek(k + K_BITS) + 7 >> 3) * if way == secure::PLAIN { 2 } else { 1 };
+    if to == 0 { if result != 0 { s.w32(result, size)?; } return Ok(SUCCESS); }
+    let b = scratch(s, size);
+    let p = s.span(from, n, READ)?;
+    if s.secure(secure::SIGN, peek(k + K_MAC), way, p, n, b, size) != size { return Ok(UNSUCCESSFUL); }
+    give_result(s, b, size, to, room, result)
+}
+pub fn BCryptVerifySignature<S: Sys>(s: &S, h: u64, info: u64, from: u64, n: u64, signature: u64, size: u64, flags: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    let (n, size) = (n & 0xFFFFFFFF, size & 0xFFFFFFFF);
+    if peek(k + K_READY) == 0 { return Ok(INVALID_HANDLE); }
+    let Some(way) = signs(s, peek(k + K_KIND), flags, info, n)? else { return Ok(NOT_SUPPORTED); };
+    let (p, q) = (s.span(from, n, READ)?, s.span(signature, size, READ)?);
+    let public = if peek(k + K_PRIVATE) != 0 { s.secure(secure::PUBLIC, peek(k + K_MAC), 0, 0, 0, 0, 0) } else { 0 };
+    let good = s.secure(secure::VERIFY, if public != 0 { public } else { peek(k + K_MAC) }, way, p, n, q, size) & 0xFF != 0;
+    if public != 0 { s.secure(secure::NO_KEY, public, 0, 0, 0, 0, 0); }
+    Ok(if good { SUCCESS } else { INVALID_SIGNATURE })
+}
+
+// A secret that two keys share: its mark 0, its size 8, its bytes 16, the highest first.
+
+fn secret(h: u64) -> Option<u64> { if h > 0xFFFF && h & 7 == 0 && peek(h) == SECRET_MAGIC { Some(h) } else { None } }
+pub fn BCryptSecretAgreement<S: Sys>(s: &S, own: u64, other: u64, out: u64, _flags: u64) -> Answer {
+    let (Some(a), Some(b)) = (key(own), key(other)) else { return Ok(INVALID_HANDLE); };
+    if peek(a + K_KIND) != peek(b + K_KIND) || peek(a + K_KIND) < ECDH || peek(a + K_KIND) >= PBKDF2 { return Ok(NOT_SUPPORTED); }
+    if peek(a + K_READY) == 0 || peek(b + K_READY) == 0 || peek(a + K_PRIVATE) == 0 { return Ok(INVALID_PARAMETER); }
+    s.span(out, s.word(out), WRITE)?;
+    let public = if peek(b + K_PRIVATE) != 0 { s.secure(secure::PUBLIC, peek(b + K_MAC), 0, 0, 0, 0, 0) } else { 0 };
+    let r = keep(16 + 80);
+    let n = s.secure(secure::AGREE, peek(a + K_MAC), if public != 0 { public } else { peek(b + K_MAC) }, r + 16, 80, 0, 0);
+    if public != 0 { s.secure(secure::NO_KEY, public, 0, 0, 0, 0, 0); }
+    if n == 0 || n > 80 { give_back(r); return Ok(UNSUCCESSFUL); }
+    poke(r, SECRET_MAGIC);
+    poke(r + 8, n);
+    set_handle(s, out, r)?;
+    Ok(SUCCESS)
+}
+pub fn BCryptDestroySecret<S: Sys>(_s: &S, h: u64) -> Answer {
+    let Some(r) = secret(h) else { return Ok(INVALID_HANDLE); };
+    fill(r, 0, 96);
+    give_back(r);
+    Ok(SUCCESS)
+}
+/// BCryptDeriveKey: "HASH", "HMAC" and "TRUNCATE", with the parameters KDF_HASH_ALGORITHM 0, KDF_SECRET_PREPEND 1, _APPEND 2
+/// and KDF_HMAC_KEY 3. Partial: not "TLS_PRF", "SP800_56A_CONCAT" and "HKDF".
+pub fn BCryptDeriveKey<S: Sys>(s: &S, h: u64, way: u64, list: u64, to: u64, room: u64, result: u64, flags: u64) -> Answer {
+    let Some(r) = secret(h) else { return Ok(INVALID_HANDLE); };
+    let (way, n) = (s.wide(way)?, peek(r + 8));
+    let mut b = Buffer::new(s);
+    if same(way, b"TRUNCATE") {
+        let mut i = n;
+        while i != 0 { i -= 1; b.byte(peek8(r + 16 + i)); }
+    } else if same(way, b"HASH") || same(way, b"HMAC") {
+        let (count, at) = if list == 0 { (0, 0) } else { (s.r32(list + 4)?, s.rp(list + 8)?) };
+        let each = 8 + s.word(at);
+        let (mut hash, mut by, mut by_size) = (2, 0, 0);
+        let (mut part, mut i) = (1u64, 0u64);
+        while part <= 2 {
+            i = 0;
+            while i < count {
+                let (size, kind, value) = (s.r32(at + each * i)?, s.r32(at + each * i + 4)?, s.rp(at + each * i + 8)?);
+                if kind == 0 { let Some(k) = kind_of(s.wide(value)?) else { return Ok(INVALID_PARAMETER); }; if k == 0 || k > 5 { return Ok(INVALID_PARAMETER); } hash = k; }
+                else if kind == 3 { by = s.span(value, size, READ)?; by_size = size; }
+                else if kind == part { let p = s.span(value, size, READ)?; b.bytes(p, size); }
+                i += 1;
+            }
+            if part == 1 { b.bytes(r + 16, n); }
+            part += 1;
+        }
+        let d = scratch(s, 64);
+        let mac = same(way, b"HMAC");
+        // KDF_USE_SECRET_AS_HMAC_KEY_FLAG
+        if mac && flags & 1 != 0 { by = r + 16; by_size = n; }
+        if mac && by == 0 { by = scratch(s, 8); }
+        let m = s.digest(hash, if mac { by } else { 0 }, if mac { by_size } else { 0 }, b.at, b.size, d);
+        b = Buffer::new(s);
+        b.bytes(d, m);
+    } else { return Ok(NOT_SUPPORTED); }
+    let size = if to == 0 { b.size } else { least(b.size, room & 0xFFFFFFFF) };
+    give_result(s, b.at, size, to, room, result)
+}
+/// BCryptDeriveKeyPBKDF2: `h` is a hash with a key. Partial: not with MD5.
+pub fn BCryptDeriveKeyPBKDF2<S: Sys>(s: &S, h: u64, password: u64, password_size: u64, salt: u64, salt_size: u64, rounds: u64, to: u64, size: u64, _flags: u64) -> Answer {
+    let Some(a) = algorithm(s, h) else { return Ok(INVALID_HANDLE); };
+    let (password_size, salt_size, size) = (password_size & 0xFFFFFFFF, salt_size & 0xFFFFFFFF, size & 0xFFFFFFFF);
+    if peek(a + A_KEYED) == 0 || rounds == 0 || size == 0 { return Ok(INVALID_PARAMETER); }
+    if peek(a + A_KIND) < 2 { return Ok(NOT_SUPPORTED); }
+    let c = scratch(s, 64);
+    let none = scratch(s, 16);
+    poke(c, if password_size == 0 { none } else { s.span(password, password_size, READ)? }); poke(c + 8, password_size);
+    poke(c + 16, if salt_size == 0 { none } else { s.span(salt, salt_size, READ)? }); poke(c + 24, salt_size);
+    poke(c + 32, peek(a + A_KIND)); poke(c + 40, rounds);
+    poke(c + 48, s.span(to, size, WRITE)?); poke(c + 56, size);
+    Ok(if s.secure(secure::DERIVE, c, 0, 0, 0, 0, 0) == 0 { SUCCESS } else { INVALID_PARAMETER })
+}
+
+// Properties.
+
+fn text_property<S: Sys>(s: &S, w: Wide, to: u64, room: u64, result: u64) -> Answer { let k = keep_wide(w); let r = give_result(s, k.at, 2 * k.count + 2, to, room, result); give_back(k.at); r }
+/// BCryptGetProperty of a key.
+pub fn property<S: Sys>(s: &S, h: u64, name: u64, to: u64, room: u64, result: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(INVALID_HANDLE); };
+    let (p, kind, bits) = (s.wide(name)?, peek(k + K_KIND), peek(k + K_BITS));
+    if same(p, b"AlgorithmName") || same(p, b"Algorithm Name") { return text_property(s, ascii(s, name_of(kind)), to, room, result); }
+    if same(p, b"Algorithm Group") { return text_property(s, ascii(s, if kind >= ECDH && kind < PBKDF2 { b"ECDH" } else if is_curve(kind) { b"ECDSA" } else { name_of(kind) }), to, room, result); }
+    if same(p, b"Name") || same(p, b"Unique Name") {
+        if peek(k + K_NAME) == 0 { return Ok(NOT_SUPPORTED); }
+        return text_property(s, Wide { at: peek(k + K_NAME), count: peek(k + K_NAME + 8) }, to, room, result);
+    }
+    if same(p, b"ChainingMode") && (kind == AES || kind == TRIPLE_DES) {
+        return text_property(s, ascii(s, mode_name(peek(k + K_MODE))), to, room, result);
+    }
+    let value = if same(p, b"KeyLength") || same(p, b"KeyStrength") || same(p, b"Length") { bits }
+        else if same(p, b"ObjectLength") { OBJECT }
+        else if same(p, b"Export Policy") { peek(k + K_POLICY) }
+        else if same(p, b"SignatureLength") && (kind == RSA || is_curve(kind)) { (bits + 7 >> 3) * if kind == RSA { 1 } else { 2 } }
+        else if same(p, b"BlockLength") || same(p, b"Block Length") { match kind { AES | TRIPLE_DES => block(kind), _ => bits + 7 >> 3 } }
+        else { return Ok(NOT_SUPPORTED); };
+    let v = scratch(s, 8);
+    poke(v, value);
+    give_result(s, v, 4, to, room, result)
+}
+fn mode_name(mode: u64) -> &'static [u8] { match mode { 1 => b"ChainingModeECB", 2 => b"ChainingModeGCM", _ => b"ChainingModeCBC" } }
+/// The properties of an algorithm with keys, for BCryptGetProperty: BlockLength, ChainingMode, KeyLengths, AuthTagLength and
+/// KeyDataBlob's sizes.
+pub fn of_algorithm<S: Sys>(s: &S, a: u64, p: Wide, to: u64, room: u64, result: u64) -> Answer {
+    let kind = peek(a + A_KIND);
+    let v = scratch(s, 16);
+    poke(v, 0);
+    poke(v + 8, 0);
+    let cipher = kind == AES || kind == TRIPLE_DES;
+    if same(p, b"ObjectLength") { poke32(v, OBJECT); return give_result(s, v, 4, to, room, result); }
+    if same(p, b"BlockLength") && cipher { poke32(v, block(kind)); return give_result(s, v, 4, to, room, result); }
+    if same(p, b"BlockSizeList") && cipher { poke32(v, block(kind)); return give_result(s, v, 4, to, room, result); }
+    if same(p, b"ChainingMode") && cipher { return text_property(s, ascii(s, mode_name(peek(a + A_MODE))), to, room, result); }
+    // BCRYPT_KEY_LENGTHS_STRUCT: the least, the most and the step.
+    if same(p, b"KeyLengths") {
+        let (low, high, step) = match kind { AES => (128, 256, 64), TRIPLE_DES => (192, 192, 0), RSA => (1024, 16384, 64), PBKDF2 => (0, 16384, 8), _ => (curve_of(kind), curve_of(kind), 0) };
+        poke32(v, low); poke32(v + 4, high); poke32(v + 8, step);
+        return give_result(s, v, 12, to, room, result);
+    }
+    if same(p, b"AuthTagLength") && kind == AES && peek(a + A_MODE) == 2 { poke32(v, 12); poke32(v + 4, 16); poke32(v + 8, 1); return give_result(s, v, 12, to, room, result); }
+    Ok(NOT_SUPPORTED)
+}
+/// BCryptSetProperty: the chaining mode of a cipher or of its key, and the length of a key pair that isn't made yet.
+/// Partial: the modes are CBC, ECB and GCM.
+pub fn BCryptSetProperty<S: Sys>(s: &S, h: u64, name: u64, from: u64, size: u64, _flags: u64) -> Answer {
+    // The algorithms that are always there are everybody's.
+    if h <= 0xFFFF && algorithm(s, h).is_some() { return Ok(ACCESS_DENIED); }
+    let (at, kind) = match key(h) { Some(k) => (k + K_MODE, peek(k + K_KIND)), None => match algorithm(s, h) { Some(a) => (a + A_MODE, peek(a + A_KIND)), None => return Ok(INVALID_HANDLE) } };
+    let p = s.wide(name)?;
+    if same(p, b"ChainingMode") && (kind == AES || kind == TRIPLE_DES) {
+        let w = s.wide(from)?;
+        let mode = if same(w, b"ChainingModeCBC") { 0 } else if same(w, b"ChainingModeECB") { 1 } else if same(w, b"ChainingModeGCM") && kind == AES { 2 } else { return Ok(NOT_SUPPORTED); };
+        poke(at, mode);
+        return Ok(SUCCESS);
+    }
+    if same(p, b"KeyLength") || same(p, b"Length") {
+        let Some(k) = key(h) else { return Ok(NOT_SUPPORTED); };
+        if peek(k + K_READY) != 0 { return Ok(INVALID_HANDLE); }
+        if size & 0xFFFFFFFF < 4 { return Ok(INVALID_PARAMETER); }
+        let bits = s.r32(from)?;
+        if is_curve(kind) && bits != curve_of(kind) { return Ok(INVALID_PARAMETER); }
+        if kind == RSA && (bits < 1024 || bits > 16384 || bits & 63 != 0) { return Ok(INVALID_PARAMETER); }
+        poke(k + K_BITS, bits);
+        return Ok(SUCCESS);
+    }
+    Ok(NOT_SUPPORTED)
+}
+/// BCryptEnumAlgorithms: BCRYPT_ALGORITHM_IDENTIFIER: the name's address, the class and flags.
+pub fn BCryptEnumAlgorithms<S: Sys>(s: &S, operations: u64, count: u64, out: u64, _flags: u64) -> Answer {
+    s.span(count, 4, WRITE)?;
+    s.span(out, s.word(out), WRITE)?;
+    let g = guest_keep(s, 16 * 16 + 16 * 24);
+    if g == 0 { return Ok(NO_MEMORY); }
+    let word = s.word(g);
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < 16 {
+        let (name, operation, class) = if i < 5 { (name_of(i + 1), 2, 2) } else if i == 5 { (name_of(0), 0x20, 6) } else { let k = WITH_KEYS[(i - 6) as usize]; (k.0, k.2, k.3) };
+        if operations & operation != 0 {
+            let w = ascii(s, name);
+            let at = g + 256 + 24 * n;
+            s.give_wide(at, w)?;
+            s.w16(at + 2 * w.count, 0)?;
+            let e = g + (8 + word) * n;
+            s.wp(e, at)?;
+            s.w32(e + word, class)?;
+            s.w32(e + word + 4, 0)?;
+            n += 1;
+        }
+        i += 1;
+    }
+    s.w32(count, n)?;
+    s.wp(out, g)?;
+    Ok(SUCCESS)
+}
+pub fn BCryptFreeBuffer<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+pub fn BCryptGetFipsAlgorithmMode<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(INVALID_PARAMETER); } s.w8(to, 0)?; Ok(SUCCESS) }
+
+// ncrypt: the same keys behind other names. Those that a program names last as long as the process.
+
+const PROVIDER_MAGIC: u64 = 0x4D41535450525644;
+const NTE_BAD_FLAGS: u64 = 0x80090009;
+const NTE_EXISTS: u64 = 0x8009000F;
+const NTE_BAD_KEYSET: u64 = 0x80090016;
+const NTE_NOT_SUPPORTED: u64 = 0x80090029;
+const NTE_INVALID_HANDLE: u64 = 0x80090026;
+const NTE_DEVICE_NOT_READY: u64 = 0x80090030;
+
+fn nte(status: u64) -> u64 {
+    match status {
+        SUCCESS => 0,
+        INVALID_HANDLE => NTE_INVALID_HANDLE,
+        INVALID_PARAMETER | INVALID_BUFFER_SIZE => 0x80090027,
+        BUFFER_TOO_SMALL => 0x80090028,
+        NOT_SUPPORTED => NTE_NOT_SUPPORTED,
+        INVALID_SIGNATURE => 0x80090006,
+        NO_MEMORY => 0x8009000E,
+        _ => 0x80090020,
+    }
+}
+fn is_provider(h: u64) -> bool { h > 0xFFFF && h & 7 == 0 && peek(h) == PROVIDER_MAGIC }
+/// NCryptOpenStorageProvider: the software's. A smart card's and the platform's, a TPM, aren't there.
+pub fn NCryptOpenStorageProvider<S: Sys>(s: &S, out: u64, name: u64, _flags: u64) -> Answer {
+    s.span(out, s.word(out), WRITE)?;
+    if name != 0 && !s.wide(name)?.is(b"Microsoft Software Key Storage Provider") { return Ok(NTE_DEVICE_NOT_READY); }
+    let p = keep(16);
+    poke(p, PROVIDER_MAGIC);
+    set_handle(s, out, p)?;
+    Ok(0)
+}
+pub fn NCryptIsAlgSupported<S: Sys>(s: &S, h: u64, name: u64, _flags: u64) -> Answer {
+    if !is_provider(h) { return Ok(NTE_INVALID_HANDLE); }
+    Ok(match kind_of(s.wide(name)?) { Some(k) => if k >= RSA && k < PBKDF2 { 0 } else { NTE_NOT_SUPPORTED }, None => NTE_NOT_SUPPORTED })
+}
+/// The named key of this name, whose link is the first of the two, or 0.
+fn named<S: Sys>(s: &S, w: Wide) -> (u64, u64) {
+    let mut link = kept(s, KEYS);
+    while peek(link) != 0 {
+        let k = peek(link);
+        if crate::text::same(Wide { at: peek(k + K_NAME), count: peek(k + K_NAME + 8) }, w) { return (link, k); }
+        link = k + K_NEXT;
+    }
+    (0, 0)
+}
+/// Another key with the same of the Mac's, for a handle of its own.
+pub fn copy_of<S: Sys>(s: &S, k: u64) -> u64 {
+    let (at, n) = mac_bytes(s, k, true);
+    match from_mac(s, peek(k + K_KIND), peek(k + K_BITS), 1, at, n) {
+        Ok(c) => { poke(c + K_POLICY, peek(k + K_POLICY)); let w = keep_wide(Wide { at: peek(k + K_NAME), count: peek(k + K_NAME + 8) }); poke(c + K_NAME, w.at); poke(c + K_NAME + 8, w.count); c }
+        Err(_) => 0,
+    }
+}
+/// NCryptCreatePersistedKey. Partial: a named key is gone when the process ends.
+pub fn NCryptCreatePersistedKey<S: Sys>(s: &S, h: u64, out: u64, algorithm: u64, name: u64, _legacy: u64, flags: u64) -> Answer {
+    if !is_provider(h) { return Ok(NTE_INVALID_HANDLE); }
+    s.span(out, s.word(out), WRITE)?;
+    let kind = match kind_of(s.wide(algorithm)?) { Some(k) => k, None => return Ok(NTE_NOT_SUPPORTED) };
+    if kind < RSA || kind >= PBKDF2 { return Ok(NTE_NOT_SUPPORTED); }
+    let mut w = Wide { at: 0, count: 0 };
+    if name != 0 {
+        w = s.wide(name)?;
+        // NCRYPT_OVERWRITE_KEY_FLAG 0x80
+        let (link, old) = named(s, w);
+        if old != 0 { if flags & 0x80 == 0 { return Ok(NTE_EXISTS); } poke(link, peek(old + K_NEXT)); drop_key(s, old); }
+    }
+    let k = new_key(kind, 0);
+    poke(k + K_BITS, if kind == RSA { 2048 } else { curve_of(kind) });
+    poke(k + K_PRIVATE, 1);
+    if name != 0 { let w = keep_wide(w); poke(k + K_NAME, w.at); poke(k + K_NAME + 8, w.count); }
+    set_handle(s, out, k)?;
+    Ok(0)
+}
+pub fn NCryptFinalizeKey<S: Sys>(s: &S, h: u64, flags: u64) -> Answer {
+    let r = BCryptFinalizeKeyPair(s, h, flags)?;
+    if r == SUCCESS && peek(h + K_NAME) != 0 { let c = copy_of(s, h); if c != 0 { poke(c + K_NEXT, peek(kept(s, KEYS))); poke(kept(s, KEYS), c); } }
+    Ok(nte(r))
+}
+pub fn NCryptOpenKey<S: Sys>(s: &S, h: u64, out: u64, name: u64, _legacy: u64, _flags: u64) -> Answer {
+    if !is_provider(h) { return Ok(NTE_INVALID_HANDLE); }
+    s.span(out, s.word(out), WRITE)?;
+    let (_, k) = named(s, s.wide(name)?);
+    if k == 0 { return Ok(NTE_BAD_KEYSET); }
+    let c = copy_of(s, k);
+    if c == 0 { return Ok(0x80090020); }
+    set_handle(s, out, c)?;
+    Ok(0)
+}
+/// NCryptDeleteKey: the key and its handle.
+pub fn NCryptDeleteKey<S: Sys>(s: &S, h: u64, _flags: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(NTE_INVALID_HANDLE); };
+    if peek(k + K_NAME) != 0 {
+        let (link, old) = named(s, Wide { at: peek(k + K_NAME), count: peek(k + K_NAME + 8) });
+        if old != 0 { poke(link, peek(old + K_NEXT)); drop_key(s, old); }
+    }
+    drop_key(s, k);
+    Ok(0)
+}
+pub fn NCryptFreeObject<S: Sys>(s: &S, h: u64) -> Answer {
+    if is_provider(h) { poke(h, 0); give_back(h); return Ok(0); }
+    let Some(k) = key(h) else { return Ok(NTE_INVALID_HANDLE); };
+    drop_key(s, k);
+    Ok(0)
+}
+pub fn NCryptFreeBuffer<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+/// The kind of a key by its blob's first word.
+fn kind_of_blob(magic: u64) -> u64 {
+    match magic {
+        0x31415352 | 0x33415352 => RSA,
+        0x31534345 | 0x32534345 => ECDSA, 0x33534345 | 0x34534345 => ECDSA + 1, 0x35534345 | 0x36534345 => ECDSA + 2,
+        0x314B4345 | 0x324B4345 => ECDH, 0x334B4345 | 0x344B4345 => ECDH + 1, 0x354B4345 | 0x364B4345 => ECDH + 2,
+        _ => 0,
+    }
+}
+pub fn NCryptImportKey<S: Sys>(s: &S, h: u64, by: u64, form: u64, _list: u64, out: u64, from: u64, size: u64, _flags: u64) -> Answer {
+    if !is_provider(h) { return Ok(NTE_INVALID_HANDLE); }
+    if by != 0 { return Ok(NTE_NOT_SUPPORTED); }
+    s.span(out, s.word(out), WRITE)?;
+    if size & 0xFFFFFFFF < 8 { return Ok(0x80090005); }
+    let form = s.wide(form)?;
+    match from_blob(s, kind_of_blob(s.r32(from)?), form, from, size)? { Ok(k) => { set_handle(s, out, k)?; Ok(0) } Err(e) => Ok(nte(e)) }
+}
+/// NCryptExportKey: a private key only if its policy lets it: NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG 2.
+pub fn NCryptExportKey<S: Sys>(s: &S, h: u64, by: u64, form: u64, _list: u64, to: u64, room: u64, result: u64, _flags: u64) -> Answer {
+    let Some(k) = key(h) else { return Ok(NTE_INVALID_HANDLE); };
+    if by != 0 { return Ok(NTE_NOT_SUPPORTED); }
+    let form = s.wide(form)?;
+    if !same(form, b"RSAPUBLICBLOB") && !same(form, b"ECCPUBLICBLOB") && peek(k + K_POLICY) & 2 == 0 { return Ok(NTE_NOT_SUPPORTED); }
+    Ok(nte(to_blob(s, k, form, to, room, result)?))
+}
+pub fn NCryptGetProperty<S: Sys>(s: &S, h: u64, name: u64, to: u64, room: u64, result: u64, _flags: u64) -> Answer {
+    let p = s.wide(name)?;
+    if is_provider(h) {
+        if same(p, b"Name") { return Ok(nte(text_property(s, ascii(s, b"Microsoft Software Key Storage Provider"), to, room, result)?)); }
+        // NCRYPT_IMPL_SOFTWARE_FLAG 2, version 1.0
+        let value = if same(p, b"Impl Type") { 2 } else if same(p, b"Version") { 0x10000 } else { return Ok(NTE_NOT_SUPPORTED); };
+        let v = scratch(s, 8);
+        poke(v, value);
+        return Ok(nte(give_result(s, v, 4, to, room, result)?));
+    }
+    Ok(nte(property(s, h, name, to, room & 0xFFFFFFFF, result)?))
+}
+pub fn NCryptSetProperty<S: Sys>(s: &S, h: u64, name: u64, from: u64, size: u64, flags: u64) -> Answer {
+    let p = s.wide(name)?;
+    let Some(k) = key(h) else { return Ok(if is_provider(h) { NTE_NOT_SUPPORTED } else { NTE_INVALID_HANDLE }); };
+    if same(p, b"Export Policy") { if size & 0xFFFFFFFF < 4 { return Ok(0x80090027); } poke(k + K_POLICY, s.r32(from)?); return Ok(0); }
+    // What the key is for: nothing here asks.
+    if same(p, b"Key Usage") || same(p, b"UI Policy") || same(p, b"HWND Handle") { return Ok(0); }
+    if flags & 0x40000000 != 0 { return Ok(NTE_BAD_FLAGS); }
+    Ok(nte(BCryptSetProperty(s, h, name, from, size, 0)?))
+}
+pub fn NCryptSignHash<S: Sys>(s: &S, h: u64, info: u64, from: u64, n: u64, to: u64, room: u64, result: u64, flags: u64) -> Answer { Ok(nte(BCryptSignHash(s, h, info, from, n, to, room, result, flags)?)) }
+pub fn NCryptVerifySignature<S: Sys>(s: &S, h: u64, info: u64, from: u64, n: u64, signature: u64, size: u64, flags: u64) -> Answer { Ok(nte(BCryptVerifySignature(s, h, info, from, n, signature, size, flags)?)) }
+pub fn NCryptEncrypt<S: Sys>(s: &S, h: u64, from: u64, n: u64, info: u64, to: u64, room: u64, result: u64, flags: u64) -> Answer { Ok(nte(crypt(s, h, from, n, info, 0, 0, to, room, result, flags, false)?)) }
+pub fn NCryptDecrypt<S: Sys>(s: &S, h: u64, from: u64, n: u64, info: u64, to: u64, room: u64, result: u64, flags: u64) -> Answer { Ok(nte(crypt(s, h, from, n, info, 0, 0, to, room, result, flags, true)?)) }

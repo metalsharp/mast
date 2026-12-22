@@ -17,7 +17,7 @@ using audio::Sample;
 void post(HWND window, UINT message, uint64_t a, uint64_t b) {
     static const mbi_addr f = program_function("user32.dll", "PostMessageW");
     uint64_t v[] = { window, message, a, b };
-    if (f) host->call_program(f, "iLIll", v);
+    if (f) host->call_program(f, "ikIZz", v);
 }
 void Teller::tell(UINT message, uint64_t a, uint64_t b) const {
     switch (how) {
@@ -25,12 +25,12 @@ void Teller::tell(UINT message, uint64_t a, uint64_t b) const {
         case CALLBACK_THREAD: {
             static const mbi_addr f = program_function("user32.dll", "PostThreadMessageW");
             uint64_t v[] = { to, message, device, a };
-            if (f) host->call_program(f, "iIIll", v);
+            if (f) host->call_program(f, "iIIZz", v);
             break;
         }
         case CALLBACK_FUNCTION: {
             uint64_t v[] = { device, message, instance, a, b };
-            if (to) host->call_program(to, "vLILLL", v);
+            if (to) host->call_program(to, "vkIZZZ", v);
             break;
         }
         case CALLBACK_EVENT: event.set(); break;
@@ -44,6 +44,20 @@ std::string mac_path(const std::string &windows) {
     s.resize(n && n <= s.size() ? n - 1 : 0);
     return s;
 }
+
+// The mixer's structures.
+#pragma pack(push, 1)
+template <class Text> struct MixerLine { DWORD size, destination, source, id, line; WORD_PTR user; DWORD type, channels, connections, controls; Text short_name[16], name[64]; DWORD target, device; WORD maker, product; UINT version; Text target_name[32]; };
+template <class Text> struct MixerControl { DWORD size, id, type, flags, items; Text short_name[16], name[64]; DWORD bounds[6], metrics[6]; };
+struct MixerControls { DWORD size, line, id, count, each; void *at; };
+struct MixerDetails { DWORD size, id, channels; WORD_PTR owner; DWORD each; DWORD *at; };
+#pragma pack(pop)
+using MixerLineA = MixerLine<char>;
+using MixerLineW = MixerLine<WCHAR>;
+MBI_STRUCTURE(MixerLineA, "pack=1 size:self destination:u32 source:u32 id:u32 line:u32 user:size type:u32 channels:u32 connections:u32 controls:u32 names:bytes*80 target:u32 device:u32 maker:u16 product:u16 version:u32 target_name:bytes*32")
+MBI_STRUCTURE(MixerLineW, "pack=1 size:self destination:u32 source:u32 id:u32 line:u32 user:size type:u32 channels:u32 connections:u32 controls:u32 names:bytes*160 target:u32 device:u32 maker:u16 product:u16 version:u32 target_name:bytes*64")
+MBI_STRUCTURE(MixerControls, "pack=1 size:self line:u32 id:u32 count:u32 each:u32 at:ptr")
+MBI_STRUCTURE(MixerDetails, "pack=1 size:self id:u32 channels:u32 owner:size each:u32 at:ptr")
 
 namespace {
 
@@ -73,7 +87,7 @@ public:
     UINT id = 0;
     bool input, started = false, closing = false;
     DWORD volume = 0xFFFFFFFF;
-    struct Block { WAVEHDR *h; uint64_t end; bool sent; };
+    struct Block { Header h; uint64_t end; bool sent; };
     std::list<Block> blocks;
     uint32_t offset = 0;                // what of the first unsent block is in the ring, in bytes
     uint64_t put = 0;                   // frames
@@ -84,36 +98,36 @@ public:
     explicit Wave(bool input) : input(input) {}
     ~Wave() { stream.reset(); }
     void turn() {
-        std::vector<WAVEHDR *> done;
+        std::vector<Header> done;
         {
             Hold h(lock);
             if (closing) return;
             if (input) take(done); else feed(done);
         }
-        for (auto *h : done) finish(h);
+        for (auto h : done) finish(h);
     }
     // The header's flags change before the program hears of it, from which on it may free the header.
-    void finish(WAVEHDR *h) {
-        std::atomic_ref<DWORD>(*reinterpret_cast<DWORD *>(reinterpret_cast<uint8_t *>(h) + 24)).fetch_and(~WHDR_INQUEUE);
-        std::atomic_ref<DWORD>(*reinterpret_cast<DWORD *>(reinterpret_cast<uint8_t *>(h) + 24)).fetch_or(WHDR_DONE);
-        teller.tell(input ? 0x3C0 : 0x3BD, reinterpret_cast<uint64_t>(h), 0);
+    void finish(Header h) {
+        std::atomic_ref<DWORD>(h.flags()).fetch_and(~WHDR_INQUEUE);
+        std::atomic_ref<DWORD>(h.flags()).fetch_or(WHDR_DONE);
+        teller.tell(input ? 0x3C0 : 0x3BD, reinterpret_cast<uint64_t>(h.at), 0);
     }
-    void feed(std::vector<WAVEHDR *> &done) {
+    void feed(std::vector<Header> &done) {
         auto i = blocks.begin();
         while (i != blocks.end() && i->sent) ++i;
         while (i != blocks.end()) {
-            WAVEHDR *h = i->h;
-            if (h->dwFlags & WHDR_BEGINLOOP && !in_loop && h->dwLoops > 1) { in_loop = true; loop = i; loops = h->dwLoops - 1; }
-            uint32_t n = (h->dwBufferLength - offset) / format.frame();
+            Header h = i->h;
+            if (h.flags() & WHDR_BEGINLOOP && !in_loop && h.loops() > 1) { in_loop = true; loop = i; loops = h.loops() - 1; }
+            uint32_t n = (h.length() - offset) / format.frame();
             if (n) {
-                uint32_t k = stream->write(h->lpData + offset, n);
+                uint32_t k = stream->write(h.data() + offset, n);
                 offset += k * format.frame();
                 put += k;
                 if (k < n) break;
             }
             offset = 0;
             i->end = put;
-            if (h->dwFlags & WHDR_ENDLOOP && in_loop) {
+            if (h.flags() & WHDR_ENDLOOP && in_loop) {
                 if (loops) { if (loops != 0xFFFFFFFF) loops--; i = loop; continue; }
                 in_loop = false;
             }
@@ -125,12 +139,12 @@ public:
         uint64_t heard = stream->position(nullptr);
         while (!blocks.empty() && blocks.front().sent && blocks.front().end <= heard) { done.push_back(blocks.front().h); blocks.pop_front(); }
     }
-    void take(std::vector<WAVEHDR *> &done) {
+    void take(std::vector<Header> &done) {
         if (!started) return;
         while (!blocks.empty()) {
-            WAVEHDR *h = blocks.front().h;
-            uint32_t n = (h->dwBufferLength - h->dwBytesRecorded) / format.frame(), k = n ? stream->read(h->lpData + h->dwBytesRecorded, n) : 0;
-            h->dwBytesRecorded += k * format.frame();
+            Header h = blocks.front().h;
+            uint32_t n = (h.length() - h.recorded()) / format.frame(), k = n ? stream->read(h.data() + h.recorded(), n) : 0;
+            h.recorded() += k * format.frame();
             if (k < n) break;
             done.push_back(h);
             blocks.pop_front();
@@ -138,7 +152,7 @@ public:
     }
     // Gives all blocks back, and begins at 0.
     void reset() {
-        std::vector<WAVEHDR *> done;
+        std::vector<Header> done;
         {
             Hold h(lock);
             stream->stop();
@@ -151,7 +165,7 @@ public:
             base = stream->position(nullptr);
             if (!input) { reopen(); stream->start(); started = true; } else started = false;
         }
-        for (auto *h : done) finish(h);
+        for (auto h : done) finish(h);
     }
     uint64_t base = 0;
     audio::Device device;
@@ -169,7 +183,7 @@ public:
 };
 Handles<Wave> waves(0x10000);
 
-MMRESULT wave_open(bool input, HANDLE_MM *out, UINT id, const WAVEFORMATEX *w, uint64_t callback, uint64_t instance, DWORD flags) {
+MMRESULT wave_open(bool input, mbi::out<HANDLE_MM> out, UINT id, const WAVEFORMATEX *w, uintptr_t callback, uintptr_t instance, DWORD flags) {
     bool query = (flags & 1) != 0;
     if (!w || (!out && !query)) return MMSYSERR_INVALPARAM;
     audio::Device d;
@@ -198,30 +212,30 @@ MMRESULT wave_close(bool input, HANDLE_MM h) {
     w->teller.tell(input ? 0x3BF : 0x3BC, 0, 0);
     return NOERROR;
 }
-MMRESULT prepare(HANDLE_MM h, WAVEHDR *p, UINT n) { if (!waves.get(h)) return MMSYSERR_INVALHANDLE; if (!p || n < 32) return MMSYSERR_INVALPARAM; p->dwFlags = (p->dwFlags | WHDR_PREPARED) & ~WHDR_DONE; return NOERROR; }
-MMRESULT unprepare(HANDLE_MM h, WAVEHDR *p, UINT n) {
+MMRESULT prepare(HANDLE_MM h, void *header, UINT n) { Header p{static_cast<uint8_t *>(header)}; if (!waves.get(h)) return MMSYSERR_INVALHANDLE; if (!p || n < 32) return MMSYSERR_INVALPARAM; p.flags() = (p.flags() | WHDR_PREPARED) & ~WHDR_DONE; return NOERROR; }
+MMRESULT unprepare(HANDLE_MM h, void *header, UINT n) { Header p{static_cast<uint8_t *>(header)};
     if (!waves.get(h)) return MMSYSERR_INVALHANDLE;
     if (!p || n < 32) return MMSYSERR_INVALPARAM;
-    if (p->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
-    p->dwFlags = (p->dwFlags & ~WHDR_PREPARED) | WHDR_DONE;
+    if (p.flags() & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
+    p.flags() = (p.flags() & ~WHDR_PREPARED) | WHDR_DONE;
     return NOERROR;
 }
-MMRESULT add_block(bool input, HANDLE_MM h, WAVEHDR *p, UINT n) {
+MMRESULT add_block(bool input, HANDLE_MM h, Header p, UINT n) {
     auto w = waves.get(h);
     if (!w || w->input != input) return MMSYSERR_INVALHANDLE;
     if (!p || n < 32) return MMSYSERR_INVALPARAM;
-    if (!(p->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
-    if (p->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
-    if (!p->lpData) return MMSYSERR_INVALPARAM;
-    std::vector<WAVEHDR *> done;
+    if (!(p.flags() & WHDR_PREPARED)) return WAVERR_UNPREPARED;
+    if (p.flags() & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
+    if (!p.data()) return MMSYSERR_INVALPARAM;
+    std::vector<Header> done;
     {
         Hold g(w->lock);
-        p->dwFlags = (p->dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
-        if (input) p->dwBytesRecorded = 0;
+        p.flags() = (p.flags() & ~WHDR_DONE) | WHDR_INQUEUE;
+        if (input) p.recorded() = 0;
         w->blocks.push_back({ p, 0, false });
         if (!input) w->feed(done);
     }
-    for (auto *d : done) w->finish(d);
+    for (auto d : done) w->finish(d);
     return NOERROR;
 }
 MMRESULT position(bool input, HANDLE_MM h, MMTIME *t, UINT n) {
@@ -252,23 +266,23 @@ template <class Text> MMRESULT wave_caps(bool input, uint64_t id, void *out, UIN
     c.maker = 1;
     c.product = 0xFFFF;
     c.version = 0x0A00;
-    put_text(c.name, 32, id == WAVE_MAPPER ? "Microsoft Sound Mapper" : (input ? "Microphone (" : "Speakers (") + d.name + ")");
+    put_text(c.name, 32, static_cast<UINT>(id) == WAVE_MAPPER ? "Microsoft Sound Mapper" : (input ? "Microphone (" : "Speakers (") + d.name + ")");
     c.formats = 0xFFFFF;                // 11 to 96 kHz, mono and stereo, 8 and 16 bits
     c.channels = static_cast<WORD>(d.channels);
     c.support = 0x2C;                   // volume, one for each side, and positions to the sample
     memcpy(out, &c, std::min<size_t>(size, input ? offsetof(Caps, support) : sizeof c));
     return NOERROR;
 }
-MMRESULT waveOutGetDevCapsA(uint64_t id, void *o, UINT n) { return wave_caps<char>(false, id, o, n); }
-MMRESULT waveOutGetDevCapsW(uint64_t id, void *o, UINT n) { return wave_caps<WCHAR>(false, id, o, n); }
-MMRESULT waveInGetDevCapsA(uint64_t id, void *o, UINT n) { return wave_caps<char>(true, id, o, n); }
-MMRESULT waveInGetDevCapsW(uint64_t id, void *o, UINT n) { return wave_caps<WCHAR>(true, id, o, n); }
-MMRESULT waveOutOpen(HANDLE_MM *o, UINT id, const WAVEFORMATEX *w, uint64_t c, uint64_t i, DWORD f) { return wave_open(false, o, id, w, c, i, f); }
-MMRESULT waveInOpen(HANDLE_MM *o, UINT id, const WAVEFORMATEX *w, uint64_t c, uint64_t i, DWORD f) { return wave_open(true, o, id, w, c, i, f); }
+MMRESULT waveOutGetDevCapsA(uintptr_t id, void *o, UINT n) { return wave_caps<char>(false, id, o, n); }
+MMRESULT waveOutGetDevCapsW(uintptr_t id, void *o, UINT n) { return wave_caps<WCHAR>(false, id, o, n); }
+MMRESULT waveInGetDevCapsA(uintptr_t id, void *o, UINT n) { return wave_caps<char>(true, id, o, n); }
+MMRESULT waveInGetDevCapsW(uintptr_t id, void *o, UINT n) { return wave_caps<WCHAR>(true, id, o, n); }
+MMRESULT waveOutOpen(mbi::out<HANDLE_MM> o, UINT id, const WAVEFORMATEX *w, uintptr_t c, uintptr_t i, DWORD f) { return wave_open(false, o, id, w, c, i, f); }
+MMRESULT waveInOpen(mbi::out<HANDLE_MM> o, UINT id, const WAVEFORMATEX *w, uintptr_t c, uintptr_t i, DWORD f) { return wave_open(true, o, id, w, c, i, f); }
 MMRESULT waveOutClose(HANDLE_MM h) { return wave_close(false, h); }
 MMRESULT waveInClose(HANDLE_MM h) { return wave_close(true, h); }
-MMRESULT waveOutWrite(HANDLE_MM h, WAVEHDR *p, UINT n) { return add_block(false, h, p, n); }
-MMRESULT waveInAddBuffer(HANDLE_MM h, WAVEHDR *p, UINT n) { return add_block(true, h, p, n); }
+MMRESULT waveOutWrite(HANDLE_MM h, void *p, UINT n) { return add_block(false, h, { static_cast<uint8_t *>(p) }, n); }
+MMRESULT waveInAddBuffer(HANDLE_MM h, void *p, UINT n) { return add_block(true, h, { static_cast<uint8_t *>(p) }, n); }
 MMRESULT waveOutPause(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->stream->stop(); return NOERROR; }
 MMRESULT waveOutRestart(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->stream->start(); return NOERROR; }
 MMRESULT waveOutReset(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->reset(); return NOERROR; }
@@ -280,8 +294,8 @@ MMRESULT waveInStop(HANDLE_MM h) {
     // The block that has something in it comes back with what it has.
     auto w = waves.get(h);
     if (!w || !w->input) return MMSYSERR_INVALHANDLE;
-    WAVEHDR *part = nullptr;
-    { Hold g(w->lock); w->started = false; w->stream->stop(); if (!w->blocks.empty() && w->blocks.front().h->dwBytesRecorded) { part = w->blocks.front().h; w->blocks.pop_front(); } }
+    Header part{nullptr};
+    { Hold g(w->lock); w->started = false; w->stream->stop(); if (!w->blocks.empty() && w->blocks.front().h.recorded()) { part = w->blocks.front().h; w->blocks.pop_front(); } }
     if (part) w->finish(part);
     return NOERROR;
 }
@@ -291,14 +305,15 @@ std::atomic<DWORD> wave_volume{0xFFFFFFFF};     // of streams that are opened by
 MMRESULT waveOutGetVolume(HANDLE_MM h, DWORD *out) { if (!out) return MMSYSERR_INVALPARAM; auto w = waves.get(h); *out = w ? w->volume : wave_volume.load(); return NOERROR; }
 MMRESULT waveOutSetVolume(HANDLE_MM h, DWORD v) {
     if (auto w = waves.get(h)) { Hold g(w->lock); w->volume = v; w->set_volume(); return NOERROR; }
-    if (h != WAVE_MAPPER && h >= waveOutGetNumDevs()) return MMSYSERR_INVALHANDLE;
+    // A number in place of a handle; WAVE_MAPPER is one that a 32-bit program's handles have as -1.
+    if (static_cast<UINT>(h) != WAVE_MAPPER && h >= waveOutGetNumDevs()) return MMSYSERR_INVALHANDLE;
     wave_volume = v;
     for (auto &w : waves.list()) { Hold g(w->lock); w->volume = v; w->set_volume(); }
     return NOERROR;
 }
 MMRESULT waveOutGetPitch(HANDLE_MM, DWORD *) { return MMSYSERR_NOTSUPPORTED; }
 MMRESULT waveOutSetPitch(HANDLE_MM, DWORD) { return MMSYSERR_NOTSUPPORTED; }
-MMRESULT wave_message(HANDLE_MM, UINT, uint64_t, uint64_t) { return MMSYSERR_NOTSUPPORTED; }
+MMRESULT wave_message(HANDLE_MM, UINT, uintptr_t, uintptr_t) { return MMSYSERR_NOTSUPPORTED; }
 const char *error_text(MMRESULT e) {
     switch (e) {
         case 0: return "The specified command was carried out.";
@@ -351,7 +366,7 @@ struct Timers {
             calling = id;
             h.unlock();
             if (o.flags & 0x30) { if (o.event) o.event->set(); }
-            else { uint64_t v[] = { id, 0, o.user, 0, 0 }; host->call_program(o.proc, "vIILLL", v); }
+            else { uint64_t v[] = { id, 0, o.user, 0, 0 }; host->call_program(o.proc, "vIIZZZ", v); }
             h.lock();
             calling = 0;
             over.notify_all();
@@ -359,7 +374,7 @@ struct Timers {
     }
 };
 Timers &timers() { static Timers *t = [] { auto *k = new Timers; std::thread th([k] { k->run(); }); k->me = th.get_id(); th.detach(); return k; }(); return *t; }
-MMRESULT timeSetEvent(UINT delay, UINT, uint64_t proc, uint64_t user, UINT flags) {
+MMRESULT timeSetEvent(UINT delay, UINT, uintptr_t proc, uintptr_t user, UINT flags) {
     if (delay < 1 || delay > 1000000 || !proc) return 0;
     auto &t = timers();
     Hold h(t.lock);
@@ -385,9 +400,9 @@ uint64_t program_call(const char *module, const char *name, const char *types, s
 bool resource(uint64_t module, const void *name, bool wide, Clip &out) {
     static const char16_t wave[] = u"WAVE";
     static const char wave_a[] = "WAVE";
-    uint64_t r = program_call("kernel32.dll", wide ? "FindResourceW" : "FindResourceA", "LLpp", { module, reinterpret_cast<uint64_t>(name), wide ? reinterpret_cast<uint64_t>(wave) : reinterpret_cast<uint64_t>(wave_a) });
+    uint64_t r = program_call("kernel32.dll", wide ? "FindResourceW" : "FindResourceA", wide ? "kkpW" : "kkpS", { module, reinterpret_cast<uint64_t>(name), wide ? reinterpret_cast<uint64_t>(wave) : reinterpret_cast<uint64_t>(wave_a) });
     if (!r) return false;
-    uint64_t data = program_call("kernel32.dll", "LoadResource", "LLL", { module, r }), size = static_cast<uint32_t>(program_call("kernel32.dll", "SizeofResource", "ILL", { module, r }));
+    uint64_t data = program_call("kernel32.dll", "LoadResource", "pkk", { module, r }), size = static_cast<uint32_t>(program_call("kernel32.dll", "SizeofResource", "Ikk", { module, r }));
     return data && size && clip_from_wave(reinterpret_cast<const uint8_t *>(data), size, out);
 }
 template <class Text> BOOL play_sound(const Text *what, uint64_t module, DWORD flags) {
@@ -425,25 +440,19 @@ template <class Text> BOOL play_sound(const Text *what, uint64_t module, DWORD f
     over->second.wait_for(h, std::chrono::milliseconds(p->length() + 2000), [&] { return *done; });
     return 1;
 }
-BOOL PlaySoundA(const char *w, uint64_t m, DWORD f) { return play_sound(w, m, f); }
-BOOL PlaySoundW(const WCHAR *w, uint64_t m, DWORD f) { return play_sound(w, m, f); }
+BOOL PlaySoundA(const char *w, HANDLE m, DWORD f) { return play_sound(w, m, f); }
+BOOL PlaySoundW(const WCHAR *w, HANDLE m, DWORD f) { return play_sound(w, m, f); }
 BOOL sndPlaySoundA(const char *w, UINT f) { return play_sound(w, 0, f); }
 BOOL sndPlaySoundW(const WCHAR *w, UINT f) { return play_sound(w, 0, f); }
 
 // The mixer: for each output one line, with a volume and a mute control that act on the program's own wave sound.
 
-#pragma pack(push, 1)
-template <class Text> struct MixerLine { DWORD size, destination, source, id, line, user_low, user_high, type, channels, connections, controls; Text short_name[16], name[64]; DWORD target, device; WORD maker, product; UINT version; Text target_name[32]; };
-template <class Text> struct MixerControl { DWORD size, id, type, flags, items; Text short_name[16], name[64]; DWORD bounds[6], metrics[6]; };
-struct MixerControls { DWORD size, line, id, count, each; void *at; };
-struct MixerDetails { DWORD size, id, channels; uint64_t owner; DWORD each; DWORD *at; };
-#pragma pack(pop)
 std::atomic<bool> muted{false};
 UINT mixerGetNumDevs() { return waveOutGetNumDevs(); }
-MMRESULT mixerOpen(HANDLE_MM *h, UINT id, uint64_t, uint64_t, DWORD) { if (id >= mixerGetNumDevs()) return MMSYSERR_BADDEVICEID; if (h) *h = 0x8000 + id; return NOERROR; }
+MMRESULT mixerOpen(mbi::out<HANDLE_MM> h, UINT id, uintptr_t, uintptr_t, DWORD) { if (id >= mixerGetNumDevs()) return MMSYSERR_BADDEVICEID; if (h) *h = 0x8000 + id; return NOERROR; }
 MMRESULT mixerClose(HANDLE_MM h) { return h >= 0x8000 && h < 0x8100 ? NOERROR : MMSYSERR_INVALHANDLE; }
 MMRESULT mixerGetID(HANDLE_MM h, UINT *id, DWORD) { if (!id) return MMSYSERR_INVALPARAM; *id = h >= 0x8000 && h < 0x8100 ? static_cast<UINT>(h - 0x8000) : 0; return NOERROR; }
-template <class Text> MMRESULT mixer_caps(uint64_t, void *out, UINT n) {
+template <class Text> MMRESULT mixer_caps(uintptr_t, void *out, UINT n) {
 #pragma pack(push, 1)
     struct { WORD maker, product; UINT version; Text name[32]; DWORD support, destinations; } c = {};
 #pragma pack(pop)
@@ -514,17 +523,17 @@ MMRESULT mixer_set(HANDLE_MM, MixerDetails *d, DWORD) {
     for (auto &w : waves.list()) { Hold g(w->lock); w->volume = muted ? 0 : v; w->set_volume(); }
     return NOERROR;
 }
-MMRESULT mixerGetDevCapsA(uint64_t i, void *o, UINT n) { return mixer_caps<char>(i, o, n); }
-MMRESULT mixerGetDevCapsW(uint64_t i, void *o, UINT n) { return mixer_caps<WCHAR>(i, o, n); }
-MMRESULT mixerGetLineInfoA(HANDLE_MM h, void *l, DWORD f) { return mixer_line(h, static_cast<MixerLine<char> *>(l), f); }
-MMRESULT mixerGetLineInfoW(HANDLE_MM h, void *l, DWORD f) { return mixer_line(h, static_cast<MixerLine<WCHAR> *>(l), f); }
-MMRESULT mixerGetLineControlsA(HANDLE_MM h, void *c, DWORD f) { return mixer_controls<char>(h, static_cast<MixerControls *>(c), f); }
-MMRESULT mixerGetLineControlsW(HANDLE_MM h, void *c, DWORD f) { return mixer_controls<WCHAR>(h, static_cast<MixerControls *>(c), f); }
-MMRESULT mixerGetControlDetails(HANDLE_MM h, void *d, DWORD f) { return mixer_get(h, static_cast<MixerDetails *>(d), f); }
-MMRESULT mixerSetControlDetails(HANDLE_MM h, void *d, DWORD f) { return mixer_set(h, static_cast<MixerDetails *>(d), f); }
+MMRESULT mixerGetDevCapsA(uintptr_t i, void *o, UINT n) { return mixer_caps<char>(i, o, n); }
+MMRESULT mixerGetDevCapsW(uintptr_t i, void *o, UINT n) { return mixer_caps<WCHAR>(i, o, n); }
+MMRESULT mixerGetLineInfoA(HANDLE_MM h, mbi::io<MixerLineA> l, DWORD f) { return mixer_line(h, l.to, f); }
+MMRESULT mixerGetLineInfoW(HANDLE_MM h, mbi::io<MixerLineW> l, DWORD f) { return mixer_line(h, l.to, f); }
+MMRESULT mixerGetLineControlsA(HANDLE_MM h, mbi::io<MixerControls> c, DWORD f) { return mixer_controls<char>(h, c, f); }
+MMRESULT mixerGetLineControlsW(HANDLE_MM h, mbi::io<MixerControls> c, DWORD f) { return mixer_controls<WCHAR>(h, c, f); }
+MMRESULT mixerGetControlDetails(HANDLE_MM h, mbi::io<MixerDetails> d, DWORD f) { return mixer_get(h, d, f); }
+MMRESULT mixerSetControlDetails(HANDLE_MM h, mbi::io<MixerDetails> d, DWORD f) { return mixer_set(h, d, f); }
 UINT none() { return 0; }
-MMRESULT aux_caps(uint64_t, void *, UINT) { return MMSYSERR_BADDEVICEID; }
-MMRESULT aux_volume(UINT, uint64_t) { return MMSYSERR_BADDEVICEID; }
+MMRESULT aux_caps(uintptr_t, void *, UINT) { return MMSYSERR_BADDEVICEID; }
+MMRESULT aux_volume(UINT, uintptr_t) { return MMSYSERR_BADDEVICEID; }
 
 // The joystick functions, on XInput's first four pads.
 
@@ -536,7 +545,7 @@ struct JOYINFOEX { DWORD dwSize, dwFlags, x, y, z, r, u, v, dwButtons, dwButtonN
 bool pad(UINT id, XState &s) {
     static const mbi_addr f = program_function("xinput1_4.dll", "XInputGetState");
     uint64_t a[] = { id, reinterpret_cast<uint64_t>(&s) };
-    return f && id < 4 && static_cast<uint32_t>(host->call_program(f, "IIp", a)) == 0;
+    return f && id < 4 && static_cast<uint32_t>(host->call_program(f, "II{out:u8*=16}", a)) == 0;
 }
 UINT joyGetNumDevs() { return 16; }
 MMRESULT joyGetPosEx(UINT id, JOYINFOEX *j) {
@@ -566,13 +575,13 @@ MMRESULT joyGetPos(UINT id, DWORD *p) {
     if (r == NOERROR) { p[0] = j.x; p[1] = j.y; p[2] = j.z; p[3] = j.dwButtons & 15; }
     return r;
 }
-template <class Text> MMRESULT joy_caps(uint64_t id, void *out, UINT n) {
+template <class Text> MMRESULT joy_caps(uintptr_t id, void *out, UINT n) {
 #pragma pack(push, 1)
     struct { WORD maker, product; Text name[32]; UINT x0, x1, y0, y1, z0, z1, buttons, fast, slow, r0, r1, u0, u1, v0, v1, caps, axes, used, most; Text key[32], driver[260]; } c = {};
 #pragma pack(pop)
     XState s;
     if (!out) return JOYERR_PARMS;
-    if (id > 15 && id != 0xFFFFFFFFFFFFFFFF) return JOYERR_PARMS;
+    if (id > 15 && id != UINTPTR_MAX && !(host->narrow && id == UINT32_MAX)) return JOYERR_PARMS;
     if (id < 16 && !pad(static_cast<UINT>(id), s)) return JOYERR_UNPLUGGED;
     c.maker = 0x045E; c.product = 0x028E;
     put_text(c.name, 32, "Microsoft PC-joystick driver");
@@ -582,8 +591,8 @@ template <class Text> MMRESULT joy_caps(uint64_t id, void *out, UINT n) {
     memcpy(out, &c, std::min<size_t>(n, sizeof c));
     return NOERROR;
 }
-MMRESULT joyGetDevCapsA(uint64_t i, void *o, UINT n) { return joy_caps<char>(i, o, n); }
-MMRESULT joyGetDevCapsW(uint64_t i, void *o, UINT n) { return joy_caps<WCHAR>(i, o, n); }
+MMRESULT joyGetDevCapsA(uintptr_t i, void *o, UINT n) { return joy_caps<char>(i, o, n); }
+MMRESULT joyGetDevCapsW(uintptr_t i, void *o, UINT n) { return joy_caps<WCHAR>(i, o, n); }
 std::atomic<UINT> threshold[16];
 MMRESULT joyGetThreshold(UINT id, UINT *t) { if (id >= 16 || !t) return JOYERR_PARMS; *t = threshold[id]; return NOERROR; }
 MMRESULT joySetThreshold(UINT id, UINT t) { if (id >= 16) return JOYERR_PARMS; threshold[id] = t; return NOERROR; }
@@ -651,4 +660,9 @@ std::vector<mbi_module> winmm_modules() {
         return v;
     }();
     return { { "winmm.dll", all.data(), all.size(), "10.0.19041.1" } };
+}
+std::vector<mbi_structure> winmm_structures() {
+    std::vector<mbi_structure> all = { mbi::structure<MixerLineA>, mbi::structure<MixerLineW>, mbi::structure<MixerControls>, mbi::structure<MixerDetails> };
+    for (auto &p : { mci_structures(), mmio_structures() }) all.insert(all.end(), p.begin(), p.end());
+    return all;
 }

@@ -87,11 +87,11 @@ static void xinput() {
 }
 
 static LRESULT CALLBACK plain(HWND w, UINT m, WPARAM a, LPARAM l) { return DefWindowProcW(w, m, a, l); }
-static HWND window(WNDPROC p) {
+static HWND window(WNDPROC p, bool shown = true) {
     WNDCLASSW c = {}; c.lpfnWndProc = p; c.hInstance = GetModuleHandleW(NULL); c.lpszClassName = L"input"; c.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&c);
-    HWND w = CreateWindowW(L"input", L"Input test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 640, 480, NULL, NULL, c.hInstance, NULL);
-    SetForegroundWindow(w);
+    HWND w = CreateWindowW(L"input", L"Input test", WS_OVERLAPPEDWINDOW | (shown ? WS_VISIBLE : 0), 100, 100, 640, 480, NULL, NULL, c.hInstance, NULL);
+    if (shown) SetForegroundWindow(w);
     return w;
 }
 static void pump(DWORD ms) { DWORD end = GetTickCount() + ms; MSG m; while ((int)(end - GetTickCount()) > 0) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(5); } }
@@ -281,6 +281,10 @@ static void hid_device() {
     IS(HidP_GetCaps(p, &c), HIDP_STATUS_SUCCESS);
     printf("hid: usage %x:%x, reports %u %u %u, %u button and %u value caps, %u collections\n", c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength, c.FeatureReportByteLength, c.NumberInputButtonCaps, c.NumberInputValueCaps, c.NumberLinkCollectionNodes);
     CHECK(c.UsagePage == 1 && c.Usage == 4 && c.InputReportByteLength == 6 && c.OutputReportByteLength == 3 && c.FeatureReportByteLength == 5 && c.NumberInputButtonCaps == 1 && c.NumberInputValueCaps == 4 && c.NumberLinkCollectionNodes == 2);
+    HIDP_LINK_COLLECTION_NODE nodes[3]; ULONG node_count = 3;
+    memset(nodes, 0x55, sizeof nodes);
+    IS(HidP_GetLinkCollectionNodes(nodes, &node_count, p), HIDP_STATUS_SUCCESS); IS(node_count, 2);
+    CHECK(nodes[0].LinkUsage == 4 && nodes[0].NumberOfChildren == 1 && nodes[1].LinkUsage == 1 && nodes[1].Parent == 0 && !nodes[1].UserContext && nodes[2].LinkUsage == 0x5555);
     HIDP_BUTTON_CAPS bc[4]; USHORT many = 4;
     IS(HidP_GetButtonCaps(HidP_Input, bc, &many, p), HIDP_STATUS_SUCCESS); CHECK(many == 1 && bc[0].IsRange && bc[0].Range.UsageMin == 1 && bc[0].Range.UsageMax == 6 && bc[0].ReportID == 3);
     HIDP_VALUE_CAPS vc[8]; many = 8;
@@ -311,7 +315,7 @@ static void hid_device() {
     Sleep(100);
     CHECK(get(hid + ".out") == "1 04 11 22\n2 05 07 a2 a3 a4\n");
     // The same device for raw input and for DirectInput.
-    HWND w = window(raw_proc);
+    HWND w = window(raw_proc, false);     // no window is needed on the screen
     pump(200);
     RAWINPUTDEVICE rd = { 1, 4, RIDEV_INPUTSINK, w };
     CHECK(RegisterRawInputDevices(&rd, 1, sizeof rd));
@@ -341,8 +345,113 @@ static void hid_device() {
     DestroyWindow(w);
 }
 
+// What setupapi.dll and cfgmgr32.dll say of the display adapter, and the keys that it has.
+static void devices() {
+    static const GUID display = { 0x4D36E968, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } };
+    const WCHAR *text = L"{4d36e968-e325-11ce-bfc1-08002be10318}";
+    const ULONG filter = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    ULONG size = 0, narrow = 0;
+    IS(CM_Get_Device_ID_List_SizeW(&size, text, filter), CR_SUCCESS); CHECK(size > 2);
+    std::vector<WCHAR> ids(size + 1, L'x');
+    IS(CM_Get_Device_ID_ListW(text, ids.data(), size, filter), CR_SUCCESS);
+    CHECK(wcslen(ids.data()) + 2 == size && !ids[size - 1] && ids[size] == L'x');
+    IS(CM_Get_Device_ID_ListW(text, ids.data(), size - 1, filter), CR_BUFFER_SMALL);
+    IS(CM_Get_Device_ID_List_SizeA(&narrow, "{4D36E968-E325-11CE-BFC1-08002BE10318}", filter), CR_SUCCESS); IS(narrow, size);
+    std::string idsa(narrow, 'x');
+    IS(CM_Get_Device_ID_ListA("PCI", &idsa[0], narrow, CM_GETIDLIST_FILTER_ENUMERATOR), CR_SUCCESS); CHECK(!strncmp(idsa.c_str(), "PCI\\VEN_", 8));
+    IS(CM_Get_Device_ID_List_SizeW(&narrow, L"{00000000-1111-2222-3333-444444444444}", filter), CR_SUCCESS); IS(narrow, 1);
+    IS(CM_Get_Device_ID_List_SizeW(NULL, NULL, 0), CR_INVALID_POINTER);
+    printf("devices: %ls\n", ids.data());
+    DEVINST d = 0;
+    IS(CM_Locate_DevNodeW(&d, ids.data(), CM_LOCATE_DEVNODE_NORMAL), CR_SUCCESS); CHECK(d);
+    ULONG status = 0, problem = 1;
+    IS(CM_Get_DevNode_Status(&status, &problem, d, 0), CR_SUCCESS); CHECK(status & DN_STARTED && !problem);
+    IS(CM_Enable_DevNode(d, 0), CR_SUCCESS); IS(CM_Disable_DevNode(d, 0), CR_NOT_DISABLEABLE); IS(CM_Disable_DevNode(0xFFFFFF, 0), CR_INVALID_DEVNODE);
+    HKEY key = NULL;
+    IS(CM_Open_DevNode_Key(d, KEY_QUERY_VALUE, 0, RegDisposition_OpenExisting, &key, CM_REGISTRY_SOFTWARE), CR_SUCCESS); CHECK(key);
+    char description[128] = ""; DWORD n = sizeof description, type = 0;
+    IS(RegQueryValueExA(key, "DriverDesc", NULL, &type, (BYTE *)description, &n), 0); IS(type, REG_SZ);
+    IS(RegCloseKey(key), 0);
+    IS(CM_Open_DevNode_Key(d, KEY_QUERY_VALUE, 0, RegDisposition_OpenExisting, &key, CM_REGISTRY_HARDWARE), CR_NO_SUCH_REGISTRY_KEY);
+
+    HDEVINFO set = SetupDiGetClassDevsA(&display, NULL, NULL, DIGCF_PRESENT);
+    CHECK(set != INVALID_HANDLE_VALUE);
+    struct { SP_DEVINFO_DATA i; DWORD after; } dev = { { sizeof dev.i }, 77 };
+    CHECK(SetupDiEnumDeviceInfo(set, 0, &dev.i)); IS(dev.i.cbSize, sizeof dev.i); IS(dev.after, 77); IS(dev.i.DevInst, d); CHECK(!memcmp(&dev.i.ClassGuid, &display, 16));
+    CHECK(!SetupDiEnumDeviceInfo(set, 1, &dev.i)); IS(GetLastError(), ERROR_NO_MORE_ITEMS);
+    SP_DEVINFO_DATA wrong = { 5 };
+    CHECK(!SetupDiEnumDeviceInfo(set, 0, &wrong)); IS(GetLastError(), ERROR_INVALID_USER_BUFFER);
+    WCHAR name[128] = L"";
+    CHECK(SetupDiGetDeviceRegistryPropertyW(set, &dev.i, SPDRP_DEVICEDESC, &type, (BYTE *)name, sizeof name, &n)); IS(type, REG_SZ); IS(n, 2 * wcslen(name) + 2);
+    char same[128]; snprintf(same, sizeof same, "%ls", name); CHECK(!strcmp(same, description));
+    key = SetupDiOpenDevRegKey(set, &dev.i, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
+    CHECK(key != INVALID_HANDLE_VALUE); IS(RegCloseKey(key), 0);
+    CHECK(SetupDiOpenDevRegKey(set, &dev.i, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ) == INVALID_HANDLE_VALUE);
+    CHECK(SetupDiDestroyDeviceInfoList(set));
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    SP_DEVINFO_DATA opened = { sizeof opened };
+    CHECK(SetupDiOpenDeviceInfoW(set, ids.data(), NULL, 0, &opened)); IS(opened.DevInst, d);
+    CHECK(SetupDiDestroyDeviceInfoList(set)); CHECK(!SetupDiDestroyDeviceInfoList(set)); IS(GetLastError(), ERROR_INVALID_HANDLE);
+
+    // An INF file, with a catalog.
+    char temp[MAX_PATH], inf[MAX_PATH + 16], cat[MAX_PATH + 16];
+    GetTempPathA(sizeof temp, temp);
+    snprintf(inf, sizeof inf, "%smasttest.inf", temp); snprintf(cat, sizeof cat, "%smasttest.cat", temp);
+    put(inf, "[Version]\r\nSignature=\"$Windows NT$\"\r\nCatalogFile = masttest.cat ; a catalog\r\n"); put(cat, "catalog");
+    WCHAR winf[MAX_PATH + 16], to[MAX_PATH] = L"", again[MAX_PATH] = L"", *part = NULL;
+    MultiByteToWideChar(CP_ACP, 0, inf, -1, winf, MAX_PATH);
+    CHECK(SetupCopyOEMInfW(winf, NULL, SPOST_NONE, 0, to, MAX_PATH, &n, &part));
+    printf("devices: the file is %ls\n", to);
+    CHECK(n == wcslen(to) + 1 && part && part > to && part < to + MAX_PATH && !wcsncmp(part, L"oem", 3));
+    char copied[MAX_PATH]; snprintf(copied, sizeof copied, "%ls", to); CHECK(get(copied) == get(inf));
+    strcpy(strrchr(copied, '.'), ".cat"); CHECK(get(copied) == "catalog");
+    CHECK(SetupCopyOEMInfW(winf, NULL, SPOST_NONE, 0, again, MAX_PATH, NULL, NULL)); CHECK(!wcscmp(to, again));
+    CHECK(!SetupCopyOEMInfW(winf, NULL, SPOST_NONE, SP_COPY_NOOVERWRITE, again, MAX_PATH, NULL, NULL)); IS(GetLastError(), ERROR_FILE_EXISTS);
+    CHECK(!SetupCopyOEMInfW(winf, NULL, SPOST_NONE, 0, again, 3, NULL, NULL)); IS(GetLastError(), ERROR_INSUFFICIENT_BUFFER);
+    CHECK(!SetupCopyOEMInfA("C:\\nothing.inf", NULL, SPOST_NONE, 0, NULL, 0, NULL, NULL)); IS(GetLastError(), ERROR_FILE_NOT_FOUND);
+}
+
+static BOOL CALLBACK old_device(const DIDEVICEINSTANCEA *i, void *p) { ((std::vector<DIDEVICEINSTANCEA> *)p)->push_back(*i); return DIENUM_CONTINUE; }
+static BOOL CALLBACK old_object(const DIDEVICEOBJECTINSTANCEA *o, void *p) { *(int *)p += o->dwSize == sizeof *o && o->tszName[0]; return DIENUM_CONTINUE; }
+// dinput.dll, with a pad: the versions before 8, their A forms, uAppData, and that the objects stay the same ones.
+static void olddinput() {
+    put(pads, "0 1001 0 0 0 0 0 0\n");
+    auto create = (HRESULT (WINAPI *)(HINSTANCE, DWORD, IDirectInputA **, IUnknown *))GetProcAddress(LoadLibraryA("dinput.dll"), "DirectInputCreateA");
+    CHECK(create); if (!create) return;
+    IDirectInputA *d = NULL; IDirectInput7A *d7 = NULL; IDirectInputDeviceA *j = NULL; IDirectInputDevice7A *j7 = NULL; IUnknown *u1 = NULL, *u2 = NULL;
+    OK(create(GetModuleHandleW(NULL), 0x0500, &d, NULL)); if (!d) return;
+    OK(d->QueryInterface(IID_IDirectInput7A, (void **)&d7));
+    std::vector<DIDEVICEINSTANCEA> all;
+    OK(d->EnumDevices(4, old_device, &all, DIEDFL_ATTACHEDONLY)); IS(all.size(), 1);       // DIDEVTYPE_JOYSTICK
+    if (all.empty() || !d7) return;
+    IS(all[0].dwSize, sizeof all[0]); CHECK(!strncmp(all[0].tszProductName, "Controller", 10));
+    OK(d->CreateDevice(all[0].guidInstance, &j, NULL));
+    OK(d7->CreateDeviceEx(all[0].guidInstance, IID_IDirectInputDevice7A, (void **)&j7, NULL));
+    if (!j || !j7) return;
+    OK(j7->QueryInterface(IID_IUnknown, (void **)&u1)); OK(j7->QueryInterface(IID_IUnknown, (void **)&u2)); CHECK(u1 == u2 && u1);
+    u1->Release(); u2->Release();
+    int named = 0;
+    OK(j->EnumObjects(old_object, &named, DIDFT_ALL)); IS(named, 16);
+    OK(j7->SetDataFormat(&c_dfDIJoystick));
+    DIPROPDWORD size = { { sizeof size, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 16 };
+    OK(j7->SetProperty(DIPROP_BUFFERSIZE, &size.diph));
+    struct { DIPROPHEADER h; UINT_PTR data; } app = { { sizeof app, sizeof(DIPROPHEADER), DIJOFS_BUTTON1, DIPH_BYOFFSET }, 0x12345678 };
+    OK(j7->SetProperty(MAKEDIPROP(22), &app.h)); app.data = 0;       // DIPROP_APPDATA
+    OK(j7->GetProperty(MAKEDIPROP(22), &app.h)); CHECK(app.data == 0x12345678);
+    OK(j7->SetCooperativeLevel(NULL, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
+    OK(j7->Acquire());
+    put(pads, "0 2000 0 0 0 0 0 0\n");
+    DIDEVICEOBJECTDATA data[8]; DWORD n = 8;
+    OK(j7->GetDeviceData(sizeof data[0], data, &n, 0));
+    bool found = false;
+    for (DWORD i = 0; i < n; i++) if (data[i].dwOfs == DIJOFS_BUTTON1) found = data[i].dwData == 0x80 && data[i].uAppData == 0x12345678;
+    CHECK(found);
+    j->Release(); j7->Release(); d7->Release(); IS(d->Release(), 0);
+    put(pads, "");
+}
+
 int main(int count, char **a) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device }, { "devices", devices }, { "olddinput", olddinput } };
     if (count < 3) return 2;
     pads = std::string(a[2]) + "\\pads";
     hid = std::string(a[2]) + "\\hid";

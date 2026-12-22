@@ -16,6 +16,12 @@ pub const DECODE: u64 = 2;
 /// `%s` is of bytes in a wide function too, as C's standard has it.
 pub const STANDARD: u64 = 4;
 
+/// Numbers as the C runtimes before the Universal one write them: exponents have three digits at least, and what isn't a
+/// number is 1.#INF, 1.#QNAN, 1.#SNAN or 1.#IND.
+pub const OLD_NUMBERS: u64 = 8;
+/// With OLD_NUMBERS: exponents have two digits all the same.
+pub const SHORT_EXPONENTS: u64 = 16;
+
 struct Spec { left: bool, sign: u64, zero: bool, form: bool, width: u64, precision: Option<u64>, size: u64 }
 
 fn pad<S: Place>(b: &mut Buffer<S>, unit: u64, count: u64) { let mut i = 0u64; while i < count { b.unit(unit); i += 1; } }
@@ -80,6 +86,45 @@ fn to_bytes<S: Sys>(s: &S, w: Wide, page: u64, limit: Option<u64>) -> Option<Wid
     Some(b.done())
 }
 
+/// A number's text with three digits at least behind its e.
+fn long_exponent<S: Sys>(s: &S, w: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        b.unit(c);
+        i += 1;
+        if c | 32 != 101 || i >= w.count { continue; }
+        b.unit(w.get(i));
+        i += 1;
+        let mut n = w.count - i;
+        while n < 3 { b.unit(48); n += 1; }
+    }
+    b.done()
+}
+/// What isn't a finite number, as the old runtimes had it: the text #INF and its like stand for the digits behind the point, so
+/// they get zeros behind them or are cut, and then the last sign is rounded up as a digit is.
+fn old_words<S: Sys>(s: &S, bits: u64, letter: u64, precision: u64, form: bool) -> Wide {
+    let rest = bits & 0x7FFFFFFFFFFFFFFF;
+    let words: &[u8] = if rest == 0x7FF0000000000000 { b"#INF" } else if bits == 0xFFF8000000000000 { b"#IND" } else if rest & 0x8000000000000 == 0 { b"#SNAN" } else { b"#QNAN" };
+    let size = words.len() as u64;
+    let kind = letter | 32;
+    // %g counts the digit before the point, and has no zeros at the end.
+    let general = kind == 103;
+    let n = if general { if precision == 0 { 0 } else { precision - 1 } } else { precision };
+    let mut b = Buffer::new(s);
+    b.unit(49);
+    if n != 0 || form { b.unit(46); }
+    let mut i = 0u64;
+    while i < n && (i < size || !general || form) {
+        let c = if i < size { words[i as usize] as u64 } else { 48 };
+        b.unit(if i + 1 == n && n < size && words[n as usize] >= 53 { c + 1 } else { c });
+        i += 1;
+    }
+    if kind == 101 { b.unit(letter); b.unit(43); b.unit(48); b.unit(48); b.unit(48); }
+    b.done()
+}
+
 fn integer<S: Sys>(s: &S, value: u64, base: u64, upper: bool) -> Wide {
     let end = scratch(s, 160) + 140;
     let (mut at, mut v) = (end, value);
@@ -95,11 +140,19 @@ fn integer<S: Sys>(s: &S, value: u64, base: u64, upper: bool) -> Wide {
 /// A number that text in a format has.
 fn count_at(f: Wide, i: &mut u64) -> u64 { let (n, used) = text::number(f.from(*i), 10); *i += used; n }
 
+/// Whether a list of arguments is one of a 32-bit program, whose slots have 4 bytes, and 8 for numbers of that size.
+pub fn thin<S: Sys>(s: &S, list: u64) -> bool { s.narrow() && list >> 32 == 0 }
+/// The next argument of a list, of 4 or 8 bytes.
+pub fn next<S: Sys>(s: &S, at: &mut u64, size: u64) -> Answer {
+    if thin(s, *at) && size != 8 { let v = s.r32(*at)?; *at += 4; Ok(v) } else { let v = s.r64(*at)?; *at += 8; Ok(v) }
+}
+
 /// The text, or `None` for a format that the functions refuse. `list` is the guest's: a slot of 8 bytes for each
-/// argument. `page` is the locale's code page, 0 for "C".
+/// argument, or those of a 32-bit program. `page` is the locale's code page, 0 for "C".
 pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result<Option<Wide>, Fault> {
     let mut b = Buffer::new(s);
     let mut at = list;
+    let word = if thin(s, list) { 4 } else { 8 };
     let mut i = 0u64;
     while i < f.count {
         let c = f.get(i);
@@ -120,16 +173,14 @@ pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result
             i += 1;
         }
         if f.get(i) == 42 {
-            let n = signed32(s.r32(at)?);
-            at += 8;
+            let n = signed32(next(s, &mut at, 4)?);
             i += 1;
             if negative(n) { spec.left = true; spec.width = minus(n); } else { spec.width = n; }
         } else { spec.width = count_at(f, &mut i); }
         if f.get(i) == 46 {
             i += 1;
             if f.get(i) == 42 {
-                let n = signed32(s.r32(at)?);
-                at += 8;
+                let n = signed32(next(s, &mut at, 4)?);
                 i += 1;
                 spec.precision = if negative(n) { None } else { Some(n) };
             } else { spec.precision = Some(count_at(f, &mut i)); }
@@ -141,12 +192,13 @@ pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result
             104 => { i += 1; short = true; if f.get(i) == 104 { i += 1; spec.size = 1; } else { spec.size = 2; } }
             108 => { i += 1; long = true; if f.get(i) == 108 { i += 1; spec.size = 8; } }
             119 => { i += 1; long = true; }
-            106 | 122 | 116 => { i += 1; spec.size = 8; }
+            106 => { i += 1; spec.size = 8; }
+            122 | 116 => { i += 1; spec.size = word; }
             76 => i += 1,
             73 => {
                 i += 1;
-                spec.size = 8;
-                if f.get(i) == 51 && f.get(i + 1) == 50 { i += 2; spec.size = 4; } else if f.get(i) == 54 && f.get(i + 1) == 52 { i += 2; }
+                spec.size = word;
+                if f.get(i) == 51 && f.get(i + 1) == 50 { i += 2; spec.size = 4; } else if f.get(i) == 54 && f.get(i + 1) == 52 { i += 2; spec.size = 8; }
             }
             _ => {}
         }
@@ -155,9 +207,8 @@ pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result
         let empty = Wide { at: 0, count: 0 };
         match letter {
             100 | 105 | 117 | 120 | 88 | 111 | 112 => {
-                let raw = s.r64(at)?;
-                at += 8;
-                let size = if letter == 112 { 8 } else { spec.size };
+                let size = if letter == 112 { word } else { spec.size };
+                let raw = next(s, &mut at, size)?;
                 let bits = (64 - 8 * size) as u32;
                 let mut value = (raw << bits) >> bits;
                 let mut prefix = Buffer::new(s);
@@ -167,19 +218,24 @@ pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result
                 }
                 let upper = letter == 88 || letter == 112;
                 let body = integer(s, value, match letter { 120 | 88 | 112 => 16, 111 => 8, _ => 10 }, upper);
-                let wanted = if letter == 112 { 16 } else { match spec.precision { Some(n) => n, None => 1 } };
+                let wanted = if letter == 112 { 2 * word } else { match spec.precision { Some(n) => n, None => 1 } };
                 let mut zeros = if wanted > body.count { wanted - body.count } else { 0 };
                 if spec.form && value != 0 && (letter == 120 || letter == 88) { prefix.unit(48); prefix.unit(letter); }
                 if spec.form && letter == 111 && zeros == 0 { zeros = 1; }
                 field(&mut b, &spec, prefix.done(), zeros, body, spec.precision == None);
             }
             101 | 69 | 102 | 70 | 103 | 71 | 97 | 65 => {
-                let bits = s.r64(at)?;
-                at += 8;
+                let bits = next(s, &mut at, 8)?;
                 let mut prefix = Buffer::new(s);
                 if negative(bits) { prefix.unit(45); } else if spec.sign != 0 { prefix.unit(spec.sign); }
                 let small = letter >= 97;
                 let rest = bits & 0x7FFFFFFFFFFFFFFF;
+                if rest >= 0x7FF0000000000000 && flags & OLD_NUMBERS != 0 {
+                    let mut body = old_words(s, bits, letter, match spec.precision { Some(n) => n, None => 6 }, spec.form);
+                    if flags & SHORT_EXPONENTS != 0 && letter | 32 == 101 { body = body.first(body.count - 1); }
+                    field(&mut b, &spec, prefix.done(), 0, body, true);
+                    continue;
+                }
                 if rest >= 0x7FF0000000000000 {
                     let words: &[u8] = if rest == 0x7FF0000000000000 { if small { b"inf" } else { b"INF" } }
                         else if bits == 0xFFF8000000000000 { if small { b"nan(ind)" } else { b"NAN(IND)" } }
@@ -196,11 +252,12 @@ pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result
                 if letter == 97 || letter == 65 { prefix.unit(48); prefix.unit(if small { 120 } else { 88 }); from = 2; }
                 let mut body = Buffer::new(s);
                 while from < n { body.unit(peek8(to + from)); from += 1; }
-                field(&mut b, &spec, prefix.done(), 0, body.done(), true);
+                let mut body = body.done();
+                if flags & (OLD_NUMBERS | SHORT_EXPONENTS) == OLD_NUMBERS && letter | 32 != 97 { body = long_exponent(s, body); }
+                field(&mut b, &spec, prefix.done(), 0, body, true);
             }
             99 | 67 => {
-                let value = s.r64(at)?;
-                at += 8;
+                let value = next(s, &mut at, word)?;
                 let narrow = flags & NARROW_STRINGS != 0;
                 let wide = if long { true } else if short { false } else if flags & STANDARD != 0 { letter == 67 } else { (letter == 99) != narrow };
                 let one = scratch(s, 8);
@@ -215,8 +272,7 @@ pub fn print<S: Sys>(s: &S, f: Wide, list: u64, flags: u64, page: u64) -> Result
                 field(&mut b, &spec, empty, 0, out, true);
             }
             115 | 83 => {
-                let place = s.r64(at)?;
-                at += 8;
+                let place = next(s, &mut at, word)?;
                 let narrow = flags & NARROW_STRINGS != 0;
                 let wide = if long { true } else if short { false } else if flags & STANDARD != 0 { letter == 83 } else { (letter == 115) != narrow };
                 let Some(w) = string(s, place, wide, flags, page, spec.precision)? else { return Ok(None); };

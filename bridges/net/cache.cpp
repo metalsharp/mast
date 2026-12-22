@@ -16,52 +16,52 @@ BOOL nothing(DWORD e) { return fail(e); }
 BOOL GetUrlCacheEntryInfo(ptr, void *, DWORD *) { return nothing(FILE_NOT_FOUND); }
 BOOL GetUrlCacheEntryInfoEx(ptr, void *, DWORD *, void *, DWORD *, void *, DWORD) { return nothing(FILE_NOT_FOUND); }
 BOOL SetUrlCacheEntryInfo(ptr, void *, DWORD) { return nothing(FILE_NOT_FOUND); }
-uint64_t FindFirstUrlCacheEntry(ptr, void *, DWORD *) { nothing(NO_MORE_ITEMS); return 0; }
-uint64_t FindFirstUrlCacheEntryEx(ptr, DWORD, DWORD, int64_t, void *, DWORD *, void *, DWORD *, void *) { nothing(NO_MORE_ITEMS); return 0; }
-BOOL FindNextUrlCacheEntry(uint64_t, void *, DWORD *) { return nothing(BAD_HANDLE); }
-BOOL FindNextUrlCacheEntryEx(uint64_t, void *, DWORD *, void *, DWORD *, void *) { return nothing(BAD_HANDLE); }
-BOOL FindCloseUrlCache(uint64_t) { return nothing(BAD_HANDLE); }
+HANDLE FindFirstUrlCacheEntry(ptr, void *, DWORD *) { nothing(NO_MORE_ITEMS); return 0; }
+HANDLE FindFirstUrlCacheEntryEx(ptr, DWORD, DWORD, int64_t, void *, DWORD *, void *, DWORD *, void *) { nothing(NO_MORE_ITEMS); return 0; }
+BOOL FindNextUrlCacheEntry(HANDLE, void *, DWORD *) { return nothing(BAD_HANDLE); }
+BOOL FindNextUrlCacheEntryEx(HANDLE, void *, DWORD *, void *, DWORD *, void *) { return nothing(BAD_HANDLE); }
+BOOL FindCloseUrlCache(HANDLE) { return nothing(BAD_HANDLE); }
 BOOL DeleteUrlCacheEntry(ptr) { return nothing(FILE_NOT_FOUND); }
 BOOL CreateUrlCacheEntry(ptr, DWORD, ptr, void *, DWORD) { return nothing(NOT_SUPPORTED); }
 BOOL CommitUrlCacheEntry(ptr, ptr, FILETIME, FILETIME, DWORD, void *, DWORD, ptr, ptr) { return nothing(FILE_NOT_FOUND); }
 BOOL RetrieveUrlCacheEntryFile(ptr, void *, DWORD *, DWORD) { return nothing(FILE_NOT_FOUND); }
-uint64_t RetrieveUrlCacheEntryStream(ptr, void *, DWORD *, BOOL, DWORD) { nothing(FILE_NOT_FOUND); return 0; }
-BOOL ReadUrlCacheEntryStream(uint64_t, DWORD, void *, DWORD *, DWORD) { return nothing(BAD_HANDLE); }
-BOOL UnlockUrlCacheEntryStream(uint64_t, DWORD) { return nothing(BAD_HANDLE); }
+HANDLE RetrieveUrlCacheEntryStream(ptr, void *, DWORD *, BOOL, DWORD) { nothing(FILE_NOT_FOUND); return 0; }
+BOOL ReadUrlCacheEntryStream(HANDLE, DWORD, void *, DWORD *, DWORD) { return nothing(BAD_HANDLE); }
+BOOL UnlockUrlCacheEntryStream(HANDLE, DWORD) { return nothing(BAD_HANDLE); }
 BOOL UnlockUrlCacheEntryFile(ptr, DWORD) { return nothing(FILE_NOT_FOUND); }
 int64_t CreateUrlCacheGroup(DWORD, void *) { nothing(NOT_SUPPORTED); return 0; }
 BOOL DeleteUrlCacheGroup(int64_t, DWORD, void *) { return nothing(FILE_NOT_FOUND); }
-uint64_t FindFirstUrlCacheGroup(DWORD, DWORD, void *, DWORD, int64_t *, void *) { nothing(NO_MORE_ITEMS); return 0; }
-BOOL FindNextUrlCacheGroup(uint64_t, int64_t *, void *) { return nothing(BAD_HANDLE); }
+HANDLE FindFirstUrlCacheGroup(DWORD, DWORD, void *, DWORD, int64_t *, void *) { nothing(NO_MORE_ITEMS); return 0; }
+BOOL FindNextUrlCacheGroup(HANDLE, int64_t *, void *) { return nothing(BAD_HANDLE); }
 BOOL GetUrlCacheGroupAttribute(int64_t, DWORD, DWORD, void *, DWORD *, void *) { return nothing(FILE_NOT_FOUND); }
 BOOL SetUrlCacheGroupAttribute(int64_t, DWORD, DWORD, void *, void *) { return nothing(FILE_NOT_FOUND); }
 BOOL SetUrlCacheEntryGroup(ptr, DWORD, int64_t, void *, DWORD, void *) { return nothing(FILE_NOT_FOUND); }
-BOOL InternetLockRequestFile(uint64_t h, uint64_t *lock) { if (lock) *lock = 0; return nothing(of_wininet(h) ? FILE_NOT_FOUND : BAD_HANDLE); }
-BOOL InternetUnlockRequestFile(uint64_t) { return nothing(BAD_HANDLE); }
+BOOL InternetLockRequestFile(HANDLE h, mbi::out<HANDLE> lock) { if (lock) *lock = 0; return nothing(of_wininet(h) ? FILE_NOT_FOUND : BAD_HANDLE); }
+BOOL InternetUnlockRequestFile(HANDLE) { return nothing(BAD_HANDLE); }
 
 // FTP and Gopher: InternetConnect gives no handle for them, so any that comes is of another kind.
-BOOL other_kind(uint64_t h) { return nothing(of_wininet(h) ? WRONG_TYPE : BAD_HANDLE); }
-BOOL FtpOne(uint64_t h, ptr) { return other_kind(h); }
-BOOL FtpTwo(uint64_t h, ptr, ptr) { return other_kind(h); }
-BOOL FtpGetCurrentDirectory(uint64_t h, void *, DWORD *) { return other_kind(h); }
-BOOL FtpGetFile(uint64_t h, ptr, ptr, BOOL, DWORD, DWORD, uint64_t) { return other_kind(h); }
-BOOL FtpPutFile(uint64_t h, ptr, ptr, DWORD, uint64_t) { return other_kind(h); }
-uint64_t FtpOpenFile(uint64_t h, ptr, DWORD, DWORD, uint64_t) { other_kind(h); return 0; }
-uint64_t FtpFindFirstFile(uint64_t h, ptr, void *, DWORD, uint64_t) { other_kind(h); return 0; }
-BOOL FtpCommand(uint64_t h, BOOL, DWORD, ptr, uint64_t, uint64_t *out) { if (out) *out = 0; return other_kind(h); }
-DWORD FtpGetFileSize(uint64_t h, DWORD *) { other_kind(h); return 0xFFFFFFFF; }
-BOOL InternetFindNextFile(uint64_t h, void *) { return other_kind(h); }
+BOOL other_kind(HANDLE h) { return nothing(of_wininet(h) ? WRONG_TYPE : BAD_HANDLE); }
+BOOL FtpOne(HANDLE h, ptr) { return other_kind(h); }
+BOOL FtpTwo(HANDLE h, ptr, ptr) { return other_kind(h); }
+BOOL FtpGetCurrentDirectory(HANDLE h, void *, DWORD *) { return other_kind(h); }
+BOOL FtpGetFile(HANDLE h, ptr, ptr, BOOL, DWORD, DWORD, uintptr_t) { return other_kind(h); }
+BOOL FtpPutFile(HANDLE h, ptr, ptr, DWORD, uintptr_t) { return other_kind(h); }
+HANDLE FtpOpenFile(HANDLE h, ptr, DWORD, DWORD, uintptr_t) { other_kind(h); return 0; }
+HANDLE FtpFindFirstFile(HANDLE h, ptr, void *, DWORD, uintptr_t) { other_kind(h); return 0; }
+BOOL FtpCommand(HANDLE h, BOOL, DWORD, ptr, uintptr_t, mbi::out<HANDLE> out) { if (out) *out = 0; return other_kind(h); }
+DWORD FtpGetFileSize(HANDLE h, DWORD *) { other_kind(h); return 0xFFFFFFFF; }
+BOOL InternetFindNextFile(HANDLE h, void *) { return other_kind(h); }
 BOOL GopherCreateLocator(ptr, WORD, ptr, ptr, DWORD, void *, DWORD *) { return nothing(NOT_SUPPORTED); }
 BOOL GopherGetLocatorType(ptr, DWORD *) { return nothing(12134); }              // ERROR_GOPHER_INVALID_LOCATOR
-uint64_t GopherFindFirstFile(uint64_t h, ptr, ptr, void *, DWORD, uint64_t) { other_kind(h); return 0; }
-uint64_t GopherOpenFile(uint64_t h, ptr, ptr, DWORD, uint64_t) { other_kind(h); return 0; }
-BOOL GopherGetAttribute(uint64_t h, ptr, ptr, void *, DWORD, DWORD *, uint64_t, uint64_t) { return other_kind(h); }
+HANDLE GopherFindFirstFile(HANDLE h, ptr, ptr, void *, DWORD, uintptr_t) { other_kind(h); return 0; }
+HANDLE GopherOpenFile(HANDLE h, ptr, ptr, DWORD, uintptr_t) { other_kind(h); return 0; }
+BOOL GopherGetAttribute(HANDLE h, ptr, ptr, void *, DWORD, DWORD *, uintptr_t, uintptr_t) { return other_kind(h); }
 
 // Modems. Nothing has to be dialled for a network that is there.
 BOOL InternetAutodial(DWORD, HWND) { return connected() ? 1 : nothing(DISCONNECTED); }
 BOOL InternetAutodialHangup(DWORD) { return 1; }
-DWORD InternetDial(HWND, ptr, DWORD, uint64_t *connection, DWORD) { if (connection) *connection = 0; return 623; }  // ERROR_CANNOT_FIND_PHONEBOOK_ENTRY
-DWORD InternetHangUp(uint64_t, DWORD) { return BAD_HANDLE; }
+DWORD InternetDial(HWND, ptr, DWORD, mbi::out<uintptr_t> connection, DWORD) { if (connection) *connection = 0; return 623; }  // ERROR_CANNOT_FIND_PHONEBOOK_ENTRY
+DWORD InternetHangUp(uintptr_t, DWORD) { return BAD_HANDLE; }
 BOOL InternetGoOnline(ptr, HWND, DWORD) { return connected() ? 1 : nothing(DISCONNECTED); }
 BOOL InternetSetDialState(ptr, DWORD, DWORD) { return nothing(NOT_SUPPORTED); }
 
@@ -70,7 +70,7 @@ BOOL DetectAutoProxyUrl(char *to, DWORD n, DWORD) {
     auto script = system_proxy().script;
     return script.empty() ? nothing(12180) : answer(give<char>(script, to, &n));
 }
-BOOL InternetInitializeAutoProxyDll(DWORD, char *, char *, void *, void *) { return nothing(NOT_SUPPORTED); }
+BOOL InternetInitializeAutoProxyDll(DWORD) { return nothing(NOT_SUPPORTED); }
 
 // Decisions that a person made about sites. None is kept.
 BOOL InternetClearAllPerSiteCookieDecisions() { return 1; }
@@ -81,7 +81,7 @@ DWORD InternetConfirmZoneCrossing(HWND, ptr, ptr, BOOL) { return OK; }          
 DWORD PrivacyGetZonePreferenceW(DWORD, DWORD, DWORD *, void *, DWORD *) { return FILE_NOT_FOUND; }
 DWORD PrivacySetZonePreferenceW(DWORD, DWORD, DWORD, ptr) { return NOT_SUPPORTED; }
 BOOL CreateMD5SSOHash(ptr, ptr, ptr, void *) { return nothing(NOT_SUPPORTED); }
-DWORD ResumeSuspendedDownload(uint64_t h, DWORD) { return of_wininet(h) ? WRONG_STATE : BAD_HANDLE; }
+DWORD ResumeSuspendedDownload(HANDLE h, DWORD) { return of_wininet(h) ? WRONG_STATE : BAD_HANDLE; }
 
 } // namespace
 

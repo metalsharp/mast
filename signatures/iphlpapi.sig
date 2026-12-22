@@ -53,6 +53,8 @@ GetInterfaceInfo u32(ptr,ptr) implemented
 GetIfEntry u32(ptr) implemented
 GetExtendedTcpTable u32(ptr,ptr,bool,u32,i32,u32) partial
 GetExtendedUdpTable u32(ptr,ptr,bool,u32,i32,u32) partial
+GetTcpTable u32(ptr,ptr,bool) partial
+GetUdpTable u32(ptr,ptr,bool) partial
 # The leases of addresses are the Mac's to ask for: ERROR_NOT_SUPPORTED.
 IpReleaseAddress u32(ptr) stub 50 -
 IpRenewAddress u32(ptr) stub 50 -

@@ -4,20 +4,26 @@
 // setupapi.dll and cfgmgr32.dll, as far as programs look for devices with them, from Microsoft's documentation: the HID
 // devices of hid.hpp and the display adapter. Other classes of devices are empty.
 //
-// Partial: nothing that installs drivers or reads INF files, and CM_Register_Notification never calls back.
+// Partial: nothing that installs drivers or reads INF files (SetupCopyOEMInf only copies one), no device can be disabled, and
+// CM_Register_Notification never calls back.
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include "hid.hpp"
 #include "sources.hpp"
+
+struct DEVINFO { DWORD size; GUID kind; DWORD instance; uint64_t reserved; };
+struct INTERFACE { DWORD size; GUID kind; DWORD flags; uint64_t reserved; };
+struct PROPKEY { GUID set; DWORD id; };
+static_assert(sizeof(DEVINFO) == 32 && sizeof(INTERFACE) == 32 && sizeof(PROPKEY) == 20);
+MBI_STRUCTURE(DEVINFO, "size:self kind:bytes*16 instance:u32 reserved:size")
+MBI_STRUCTURE(INTERFACE, "size:self kind:bytes*16 flags:u32 reserved:size")
 
 namespace {
 
 constexpr GUID HID_INTERFACE = mbi::guid_of("4D1E55B2-F16F-11CF-88CB-001111000030"), HID_CLASS = mbi::guid_of("745A17A0-74D3-11D0-B6FE-00A0C90F57DA"), DISPLAY_CLASS = mbi::guid_of("4D36E968-E325-11CE-BFC1-08002BE10318"),
     DISPLAY_INTERFACE = mbi::guid_of("5B45201D-F2F2-4F3B-85BB-30FF1F953599"), PCI_BUS = mbi::guid_of("C8EBDFB0-B510-11D0-80E5-00A0C92542E3"), USB_BUS = mbi::guid_of("9D7DEBBC-C85D-11D1-9EB4-006008C3A19A");
 constexpr DWORD BAD_HANDLE = 6, BAD_DATA = 13, BAD_PARAMETER = 87, SMALL = 122, NO_MORE = 259, NO_SUCH = 1168, NO_SUCH_DEVINST = 0xE000020B, INVALID_CLASS = 0xE0000206;
-struct DEVINFO { DWORD size; GUID kind; DWORD instance; uint64_t reserved; };
-struct INTERFACE { DWORD size; GUID kind; DWORD flags; uint64_t reserved; };
-struct PROPKEY { GUID set; DWORD id; };
-static_assert(sizeof(DEVINFO) == 32 && sizeof(INTERFACE) == 32 && sizeof(PROPKEY) == 20);
 
 // A device node, by its number, which stays: 1 is the root, and what goes away keeps its number.
 struct Node {
@@ -40,10 +46,9 @@ std::vector<Node> update() {
     std::lock_guard g(lock);
     if (nodes.empty()) {
         nodes.push_back({ 1, "HTREE\\ROOT\\0", GUID_NULL, GUID_NULL, GUID_NULL, "", "", "", "", "", "", {}, {}, true });
-        // The adapter as the graphics bridges name it: Metal's device, with Apple's PCI vendor.
-        std::string name = pads::gpu();
-        nodes.push_back({ 2, "PCI\\VEN_106B&DEV_0001&SUBSYS_0001106B&REV_01\\3&11583659&0&00", DISPLAY_CLASS, DISPLAY_INTERFACE, PCI_BUS, "\\\\?\\pci#ven_106b&dev_0001&subsys_0001106b&rev_01#3&11583659&0&00#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", name, "Apple", "Display", "PCI", "mast",
-            { "PCI\\VEN_106B&DEV_0001&SUBSYS_0001106B&REV_01", "PCI\\VEN_106B&DEV_0001" }, { "PCI\\VEN_106B&CC_0300" }, true });
+        // The adapter as the graphics bridges name it, and as resources/registry.txt and user32's EnumDisplayDevices have it.
+        nodes.push_back({ 2, "PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE&REV_A1\\4&1a2b3c4&0&0008", DISPLAY_CLASS, DISPLAY_INTERFACE, PCI_BUS, "\\\\?\\pci#ven_10de&dev_2704&subsys_16eb10de&rev_a1#4&1a2b3c4&0&0008#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", "NVIDIA GeForce RTX 4080", "NVIDIA", "Display", "PCI", "nvlddmkm",
+            { "PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE&REV_A1", "PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE" }, { "PCI\\VEN_10DE&DEV_2704", "PCI\\VEN_10DE&CC_030000", "PCI\\VEN_10DE&CC_0300", "PCI\\VEN_10DE" }, true });
     }
     for (auto &n : nodes) if (n.kind == HID_CLASS) n.there = false;
     for (auto &d : devices) {
@@ -75,7 +80,7 @@ uint64_t next_set = 0x5E70000;
 BOOL no(DWORD e) { host->set_last_error(e); return 0; }
 constexpr uint64_t NO_HANDLE = ~0ull;
 
-uint64_t class_devices(const GUID *kind, const std::string &enumerator, DWORD flags) {
+HANDLE class_devices(const GUID *kind, const std::string &enumerator, DWORD flags) {
     constexpr DWORD ALL = 4, INTERFACES = 0x10;
     if (!kind && !(flags & ALL) && enumerator.empty()) { host->set_last_error(BAD_PARAMETER); return NO_HANDLE; }
     Set s = { {}, kind ? *kind : GUID_NULL, (flags & INTERFACES) != 0 };
@@ -90,15 +95,15 @@ uint64_t class_devices(const GUID *kind, const std::string &enumerator, DWORD fl
     sets[++next_set] = std::move(s);
     return next_set;
 }
-uint64_t SetupDiGetClassDevsA(const GUID *k, const char *e, HWND, DWORD f) { return class_devices(k, e ? e : "", f); }
-uint64_t SetupDiGetClassDevsW(const GUID *k, const WCHAR *e, HWND, DWORD f) { return class_devices(k, e ? narrow(e) : "", f); }
-uint64_t SetupDiGetClassDevsExA(const GUID *k, const char *e, HWND, DWORD f, uint64_t, const char *, void *) { return class_devices(k, e ? e : "", f); }
-uint64_t SetupDiGetClassDevsExW(const GUID *k, const WCHAR *e, HWND, DWORD f, uint64_t, const WCHAR *, void *) { return class_devices(k, e ? narrow(e) : "", f); }
-uint64_t SetupDiCreateDeviceInfoList(const GUID *k, HWND) { std::lock_guard g(lock); sets[++next_set] = { {}, k ? *k : GUID_NULL, false }; return next_set; }
-BOOL SetupDiDestroyDeviceInfoList(uint64_t h) { std::lock_guard g(lock); return sets.erase(h) ? 1 : no(BAD_HANDLE); }
-bool set_of(uint64_t h, Set &out) { std::lock_guard g(lock); auto i = sets.find(h); if (i == sets.end()) return false; out = i->second; return true; }
-void describe(const Node &n, DEVINFO *out) { out->kind = n.kind; out->instance = n.number; out->reserved = 0; }
-BOOL SetupDiEnumDeviceInfo(uint64_t h, DWORD index, DEVINFO *out) {
+HANDLE SetupDiGetClassDevsA(const GUID *k, const char *e, HWND, DWORD f) { return class_devices(k, e ? e : "", f); }
+HANDLE SetupDiGetClassDevsW(const GUID *k, const WCHAR *e, HWND, DWORD f) { return class_devices(k, e ? narrow(e) : "", f); }
+HANDLE SetupDiGetClassDevsExA(const GUID *k, const char *e, HWND, DWORD f, HANDLE, const char *, void *) { return class_devices(k, e ? e : "", f); }
+HANDLE SetupDiGetClassDevsExW(const GUID *k, const WCHAR *e, HWND, DWORD f, HANDLE, const WCHAR *, void *) { return class_devices(k, e ? narrow(e) : "", f); }
+HANDLE SetupDiCreateDeviceInfoList(const GUID *k, HWND) { std::lock_guard g(lock); sets[++next_set] = { {}, k ? *k : GUID_NULL, false }; return next_set; }
+BOOL SetupDiDestroyDeviceInfoList(HANDLE h) { std::lock_guard g(lock); return sets.erase(h) ? 1 : no(BAD_HANDLE); }
+bool set_of(HANDLE h, Set &out) { std::lock_guard g(lock); auto i = sets.find(h); if (i == sets.end()) return false; out = i->second; return true; }
+void describe(const Node &n, mbi::io<DEVINFO> out) { out->kind = n.kind; out->instance = n.number; out->reserved = 0; }
+BOOL SetupDiEnumDeviceInfo(HANDLE h, DWORD index, mbi::io<DEVINFO> out) {
     Set s;
     if (!set_of(h, s)) return no(BAD_HANDLE);
     if (!out || out->size != sizeof *out) return no(1784);      // ERROR_INVALID_USER_BUFFER
@@ -106,7 +111,7 @@ BOOL SetupDiEnumDeviceInfo(uint64_t h, DWORD index, DEVINFO *out) {
     describe(s.devices[index], out);
     return 1;
 }
-BOOL SetupDiEnumDeviceInterfaces(uint64_t h, const DEVINFO *of, const GUID *kind, DWORD index, INTERFACE *out) {
+BOOL SetupDiEnumDeviceInterfaces(HANDLE h, const DEVINFO *of, const GUID *kind, DWORD index, mbi::io<INTERFACE> out) {
     Set s;
     if (!set_of(h, s)) return no(BAD_HANDLE);
     if (!kind) return no(BAD_PARAMETER);
@@ -122,10 +127,12 @@ BOOL SetupDiEnumDeviceInterfaces(uint64_t h, const DEVINFO *of, const GUID *kind
     return no(NO_MORE);
 }
 template <class T> std::basic_string<T> text_as(const std::string &s) { if constexpr (sizeof(T) == 2) return widen(s); else return s; }
-template <class T> BOOL detail(uint64_t h, const INTERFACE *i, DWORD *out, DWORD room, DWORD *need, DEVINFO *device) {
+template <class T> BOOL detail(HANDLE h, const INTERFACE *i, DWORD *out, DWORD room, DWORD *need, mbi::io<DEVINFO> device) {
     Node n;
     if (!i || i->size != sizeof *i || !node(static_cast<DWORD>(i->reserved), n)) return no(BAD_PARAMETER);
-    if (out && (*out != 8 || room < 8)) return no(1784);
+    // Its size is that of a DWORD and one character, which 32-bit programs have without padding.
+    const DWORD fixed = host->narrow ? 4 + sizeof(T) : 8;
+    if (out && (*out != fixed || room < fixed)) return no(1784);
     auto path = text_as<T>(n.path);
     auto bytes = static_cast<DWORD>(4 + (path.size() + 1) * sizeof(T));
     if (need) *need = bytes;
@@ -134,8 +141,8 @@ template <class T> BOOL detail(uint64_t h, const INTERFACE *i, DWORD *out, DWORD
     memcpy(out + 1, path.c_str(), bytes - 4);
     return 1;
 }
-BOOL SetupDiGetDeviceInterfaceDetailA(uint64_t h, const INTERFACE *i, DWORD *o, DWORD n, DWORD *need, DEVINFO *d) { return detail<char>(h, i, o, n, need, d); }
-BOOL SetupDiGetDeviceInterfaceDetailW(uint64_t h, const INTERFACE *i, DWORD *o, DWORD n, DWORD *need, DEVINFO *d) { return detail<WCHAR>(h, i, o, n, need, d); }
+BOOL SetupDiGetDeviceInterfaceDetailA(HANDLE h, const INTERFACE *i, DWORD *o, DWORD n, DWORD *need, mbi::io<DEVINFO> d) { return detail<char>(h, i, o, n, need, d); }
+BOOL SetupDiGetDeviceInterfaceDetailW(HANDLE h, const INTERFACE *i, DWORD *o, DWORD n, DWORD *need, mbi::io<DEVINFO> d) { return detail<WCHAR>(h, i, o, n, need, d); }
 
 // A property's value: text, a list of text, or bytes, with its registry type.
 struct Value { std::vector<std::string> text; std::vector<uint8_t> bytes; DWORD type = 0; };      // 1 a text, 7 a list, 4 a number, 3 bytes
@@ -186,8 +193,8 @@ template <class T> BOOL registry_property(const DEVINFO *d, DWORD which, DWORD *
     memcpy(out, b.data(), b.size());
     return 1;
 }
-BOOL SetupDiGetDeviceRegistryPropertyA(uint64_t, const DEVINFO *d, DWORD w, DWORD *t, uint8_t *o, DWORD n, DWORD *need) { return registry_property<char>(d, w, t, o, n, need); }
-BOOL SetupDiGetDeviceRegistryPropertyW(uint64_t, const DEVINFO *d, DWORD w, DWORD *t, uint8_t *o, DWORD n, DWORD *need) { return registry_property<WCHAR>(d, w, t, o, n, need); }
+BOOL SetupDiGetDeviceRegistryPropertyA(HANDLE, const DEVINFO *d, DWORD w, DWORD *t, uint8_t *o, DWORD n, DWORD *need) { return registry_property<char>(d, w, t, o, n, need); }
+BOOL SetupDiGetDeviceRegistryPropertyW(HANDLE, const DEVINFO *d, DWORD w, DWORD *t, uint8_t *o, DWORD n, DWORD *need) { return registry_property<WCHAR>(d, w, t, o, n, need); }
 
 // By a DEVPROPKEY. The type is a DEVPROPTYPE.
 bool property(const Node &n, const PROPKEY &k, Value &v, DWORD &type) {
@@ -232,8 +239,8 @@ BOOL property_of(DWORD number, const PROPKEY *k, DWORD *type, uint8_t *out, DWOR
     memcpy(out, b.data(), b.size());
     return 1;
 }
-BOOL SetupDiGetDevicePropertyW(uint64_t, const DEVINFO *d, const PROPKEY *k, DWORD *t, uint8_t *o, DWORD n, DWORD *need, DWORD) { return d ? property_of(d->instance, k, t, o, n, need) : no(BAD_PARAMETER); }
-BOOL SetupDiGetDeviceInterfacePropertyW(uint64_t, const INTERFACE *i, const PROPKEY *k, DWORD *t, uint8_t *o, DWORD n, DWORD *need, DWORD) { return i ? property_of(static_cast<DWORD>(i->reserved), k, t, o, n, need) : no(BAD_PARAMETER); }
+BOOL SetupDiGetDevicePropertyW(HANDLE, const DEVINFO *d, const PROPKEY *k, DWORD *t, uint8_t *o, DWORD n, DWORD *need, DWORD) { return d ? property_of(d->instance, k, t, o, n, need) : no(BAD_PARAMETER); }
+BOOL SetupDiGetDeviceInterfacePropertyW(HANDLE, const INTERFACE *i, const PROPKEY *k, DWORD *t, uint8_t *o, DWORD n, DWORD *need, DWORD) { return i ? property_of(static_cast<DWORD>(i->reserved), k, t, o, n, need) : no(BAD_PARAMETER); }
 template <class T> BOOL instance_id(const DEVINFO *d, T *out, DWORD room, DWORD *need) {
     Node n;
     if (!d || !node(d->instance, n)) return no(BAD_PARAMETER);
@@ -243,11 +250,31 @@ template <class T> BOOL instance_id(const DEVINFO *d, T *out, DWORD room, DWORD 
     memcpy(out, t.c_str(), (t.size() + 1) * sizeof(T));
     return 1;
 }
-BOOL SetupDiGetDeviceInstanceIdA(uint64_t, const DEVINFO *d, char *o, DWORD n, DWORD *need) { return instance_id(d, o, n, need); }
-BOOL SetupDiGetDeviceInstanceIdW(uint64_t, const DEVINFO *d, WCHAR *o, DWORD n, DWORD *need) { return instance_id(d, o, n, need); }
-uint64_t SetupDiOpenDevRegKey(uint64_t, const DEVINFO *, DWORD, DWORD, DWORD, DWORD) { host->set_last_error(2); return NO_HANDLE; }
-uint64_t SetupDiOpenDeviceInterfaceRegKey(uint64_t, const INTERFACE *, DWORD, DWORD) { host->set_last_error(2); return NO_HANDLE; }
-BOOL add_interface(uint64_t h, const std::string &path, INTERFACE *out) {
+BOOL SetupDiGetDeviceInstanceIdA(HANDLE, const DEVINFO *d, char *o, DWORD n, DWORD *need) { return instance_id(d, o, n, need); }
+BOOL SetupDiGetDeviceInstanceIdW(HANDLE, const DEVINFO *d, WCHAR *o, DWORD n, DWORD *need) { return instance_id(d, o, n, need); }
+// The key that a device's driver has for it (`software`), or the device's own.
+DWORD open_key(const Node &n, bool software, DWORD access, bool make, HANDLE &out) {
+    std::string of = software ? "Control\\Class\\" + guid_text(n.kind) + "\\0000" : "Enum\\" + n.id + "\\Device Parameters";
+    if (software && n.kind != DISPLAY_CLASS) return 2;      // only the display adapter's driver has one
+    auto path = widen("SYSTEM\\CurrentControlSet\\" + of);
+    constexpr uint64_t MACHINE = 0xFFFFFFFF80000002;        // HKEY_LOCAL_MACHINE
+    mbi_addr f = program_function("advapi32.dll", make ? "RegCreateKeyExW" : "RegOpenKeyExW");
+    if (!f) return 2;
+    out = 0;
+    uint64_t open[] = { MACHINE, reinterpret_cast<uint64_t>(path.c_str()), 0, access, reinterpret_cast<uint64_t>(&out) };
+    uint64_t create[] = { MACHINE, reinterpret_cast<uint64_t>(path.c_str()), 0, 0, 0, access, 0, reinterpret_cast<uint64_t>(&out), 0 };
+    return static_cast<DWORD>(host->call_program(f, make ? "IkWIpIIp{out:handle}p" : "IkWII{out:handle}", make ? create : open));
+}
+HANDLE SetupDiOpenDevRegKey(HANDLE, const DEVINFO *d, DWORD, DWORD, DWORD type, DWORD access) {
+    Node n;
+    HANDLE key = 0;
+    DWORD e = !d ? BAD_PARAMETER : !node(d->instance, n) ? NO_SUCH_DEVINST : type != 1 && type != 2 ? 1004u : open_key(n, type == 2, access, false, key);     // ERROR_INVALID_FLAGS
+    if (!e) return key;
+    host->set_last_error(e == 2 ? 0xE0000204u : e);         // ERROR_KEY_DOES_NOT_EXIST
+    return NO_HANDLE;
+}
+HANDLE SetupDiOpenDeviceInterfaceRegKey(HANDLE, const INTERFACE *, DWORD, DWORD) { host->set_last_error(2); return NO_HANDLE; }
+BOOL add_interface(HANDLE h, const std::string &path, mbi::io<INTERFACE> out) {
     for (auto &n : update()) if (!strcasecmp(n.path.c_str(), path.c_str())) {
         std::lock_guard g(lock);
         auto i = sets.find(h);
@@ -259,8 +286,116 @@ BOOL add_interface(uint64_t h, const std::string &path, INTERFACE *out) {
     }
     return no(2);
 }
-BOOL SetupDiOpenDeviceInterfaceA(uint64_t h, const char *p, DWORD, INTERFACE *o) { return p ? add_interface(h, p, o) : no(BAD_PARAMETER); }
-BOOL SetupDiOpenDeviceInterfaceW(uint64_t h, const WCHAR *p, DWORD, INTERFACE *o) { return p ? add_interface(h, narrow(p), o) : no(BAD_PARAMETER); }
+BOOL SetupDiOpenDeviceInterfaceA(HANDLE h, const char *p, DWORD, mbi::io<INTERFACE> o) { return p ? add_interface(h, p, o) : no(BAD_PARAMETER); }
+BOOL SetupDiOpenDeviceInterfaceW(HANDLE h, const WCHAR *p, DWORD, mbi::io<INTERFACE> o) { return p ? add_interface(h, narrow(p), o) : no(BAD_PARAMETER); }
+// Adds a device that is there to a set, by its instance's name.
+BOOL add_device(HANDLE h, const std::string &id, mbi::io<DEVINFO> out) {
+    if (out && out->size != sizeof(DEVINFO)) return no(1784);
+    for (auto &n : update()) if (!strcasecmp(n.id.c_str(), id.c_str())) {
+        std::lock_guard g(lock);
+        auto i = sets.find(h);
+        if (i == sets.end()) return no(BAD_HANDLE);
+        auto &all = i->second.devices;
+        if (std::none_of(all.begin(), all.end(), [&](const Node &o) { return o.number == n.number; })) all.push_back(n);
+        if (out) describe(n, out);
+        return 1;
+    }
+    return no(NO_SUCH_DEVINST);
+}
+BOOL SetupDiOpenDeviceInfoA(HANDLE h, const char *id, HWND, DWORD, mbi::io<DEVINFO> o) { return id ? add_device(h, id, o) : no(BAD_PARAMETER); }
+BOOL SetupDiOpenDeviceInfoW(HANDLE h, const WCHAR *id, HWND, DWORD, mbi::io<DEVINFO> o) { return id ? add_device(h, narrow(id), o) : no(BAD_PARAMETER); }
+
+// SetupCopyOEMInf: a copy of an INF file, and of its catalog, in Windows' Inf folder under a name such as oem3.inf, or the name
+// that it has there already. Nothing reads them, and no signature is checked.
+bool contents(const std::string &path, std::string &out) {
+    char mac[1024];
+    size_t n = host->mac_path(reinterpret_cast<const uint16_t *>(widen(path).c_str()), mac, sizeof mac);
+    if (!n || n > sizeof mac) return false;
+    std::ifstream f(mac, std::ios::binary);
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), {});
+    return true;
+}
+// What the [Version] section names as CatalogFile, or nothing. The file has UTF-16 or 8-bit text.
+std::string catalog_of(const std::string &inf) {
+    std::string t;
+    if (inf.size() > 1 && inf[0] == '\xFF' && inf[1] == '\xFE') t = narrow(std::u16string(reinterpret_cast<const char16_t *>(inf.data() + 2), inf.size() / 2 - 1).c_str());
+    else t = inf;
+    bool version = false;
+    for (size_t at = 0; at < t.size();) {
+        size_t end = std::min(t.find_first_of("\r\n", at), t.size());
+        std::string line, wide = t.substr(at, end - at);
+        at = end + 1;
+        for (char c : wide.substr(0, wide.find(';'))) if (!isspace(static_cast<uint8_t>(c))) line += c;
+        if (!line.empty() && line[0] == '[') { version = !strcasecmp(line.c_str(), "[Version]"); continue; }
+        // CatalogFile, or one for a platform, such as CatalogFile.NTx86.
+        size_t is = line.find('=');
+        if (version && is != std::string::npos && !strncasecmp(line.c_str(), "CatalogFile", 11) && (is == 11 || line[11] == '.')) {
+            auto name = line.substr(is + 1);
+            name.erase(std::remove(name.begin(), name.end(), '"'), name.end());
+            if (!name.empty()) return name;
+        }
+    }
+    return "";
+}
+template <class... A> bool file_call(const char *name, const char *types, A... a) {
+    mbi_addr f = program_function("kernel32.dll", name);
+    uint64_t v[] = { a... };
+    return f && host->call_program(f, types, v) & 0xFFFFFFFF;
+}
+template <class T> BOOL copy_inf(const std::string &source, DWORD style, T *out, DWORD room, DWORD *need, mbi::out<T *> component) {
+    constexpr DWORD DELETE_SOURCE = 1, REPLACE_ONLY = 2, NO_OVERWRITE = 8, CATALOG_ONLY = 0x40000;
+    std::string inf, catalog, other;
+    if (need) *need = 0;
+    if (out && room) *out = 0;
+    if (component) *component = nullptr;
+    if (!contents(source, inf)) return no(2);
+    size_t slash = source.find_last_of("\\/");
+    auto folder = slash == std::string::npos ? "" : source.substr(0, slash + 1), own = source.substr(folder.size());
+    auto named = catalog_of(inf);
+    bool signed_ = !named.empty() && contents(folder + named, catalog);
+    const std::string place = "C:\\Windows\\Inf\\";
+    auto same = [&](const std::string &name) {
+        if (!contents(place + name + ".inf", other) || other != inf) return false;
+        return !signed_ || !contents(place + name + ".cat", other) || other == catalog;
+    };
+    std::string found, spare;
+    int gap = 0;
+    // Names are given in order, so a long row without one is the end.
+    for (int i = 0; gap < 64 && found.empty(); i++) {
+        auto name = "oem" + std::to_string(i);
+        if (!contents(place + name + ".inf", other)) { gap++; if (spare.empty()) spare = name; continue; }
+        gap = 0;
+        if (same(name)) found = name;
+    }
+    if (auto bare = own.substr(0, own.rfind('.')); found.empty() && same(bare)) found = bare;
+    bool existed = !found.empty();
+    if (!existed && style & CATALOG_ONLY) return 1;
+    if (!existed && style & REPLACE_ONLY) return no(2);
+    if (!existed) found = spare;
+    auto full = text_as<T>(place + found + ".inf");
+    if (need) *need = static_cast<DWORD>(full.size() + 1);
+    if (out && room < full.size() + 1) return no(SMALL);
+    auto copy = [&](const std::string &from, const std::string &to) {
+        auto a = widen(from), b = widen(to);
+        return file_call("CopyFileW", "iWWi", reinterpret_cast<uint64_t>(a.c_str()), reinterpret_cast<uint64_t>(b.c_str()), uint64_t(0));
+    };
+    if (!existed) {
+        auto where = widen(place.substr(0, place.size() - 1));
+        file_call("CreateDirectoryW", "iWp", reinterpret_cast<uint64_t>(where.c_str()), uint64_t(0));
+        // The error is CopyFile's.
+        if ((signed_ && !copy(folder + named, place + found + ".cat")) || !copy(source, place + found + ".inf")) return 0;
+    }
+    if (out) {
+        memcpy(out, full.c_str(), (full.size() + 1) * sizeof(T));
+        if (component) *component = out + place.size();
+    }
+    if (existed && style & NO_OVERWRITE) return no(80);     // ERROR_FILE_EXISTS
+    if (style & DELETE_SOURCE) { auto a = widen(source); file_call("DeleteFileW", "iW", reinterpret_cast<uint64_t>(a.c_str())); }
+    return 1;
+}
+BOOL SetupCopyOEMInfA(const char *from, const char *, DWORD, DWORD style, char *o, DWORD n, DWORD *need, mbi::out<char *> part) { return from ? copy_inf<char>(from, style, o, n, need, part) : no(BAD_PARAMETER); }
+BOOL SetupCopyOEMInfW(const WCHAR *from, const WCHAR *, DWORD, DWORD style, WCHAR *o, DWORD n, DWORD *need, mbi::out<WCHAR *> part) { return from ? copy_inf<WCHAR>(narrow(from), style, o, n, need, part) : no(BAD_PARAMETER); }
 struct Kind { const char *name; GUID guid; };
 constexpr Kind KINDS[] = { { "HIDClass", HID_CLASS }, { "Display", DISPLAY_CLASS } };
 template <class T> BOOL class_name(const GUID *g, T *out, DWORD room, DWORD *need) {
@@ -279,7 +414,7 @@ BOOL SetupDiClassGuidsFromNameA(const char *n, GUID *o, DWORD r, DWORD *need) { 
 BOOL SetupDiClassGuidsFromNameW(const WCHAR *n, GUID *o, DWORD r, DWORD *need) { return class_guids(n ? narrow(n) : "", o, r, need); }
 
 // cfgmgr32. Its answers are CONFIGRETs.
-constexpr DWORD CR_SUCCESS = 0, CR_INVALID_POINTER = 3, CR_INVALID_DEVNODE = 5, CR_NO_SUCH_DEVNODE = 13, CR_BUFFER_SMALL = 26, CR_NO_SUCH_VALUE = 37, CR_NO_SUCH_DEVICE_INTERFACE = 55;
+constexpr DWORD CR_SUCCESS = 0, CR_INVALID_POINTER = 3, CR_INVALID_FLAG = 4, CR_NOT_DISABLEABLE = 40, CR_NO_SUCH_REGISTRY_KEY = 46, CR_INVALID_DEVNODE = 5, CR_NO_SUCH_DEVNODE = 13, CR_BUFFER_SMALL = 26, CR_NO_SUCH_VALUE = 37, CR_NO_SUCH_DEVICE_INTERFACE = 55;
 template <class T> DWORD give_text(const std::basic_string<T> &t, T *out, ULONG room) { if (!out) return CR_INVALID_POINTER; if (room < t.size() + 1) return CR_BUFFER_SMALL; memcpy(out, t.c_str(), (t.size() + 1) * sizeof(T)); return CR_SUCCESS; }
 DWORD CM_Get_Device_ID_Size(ULONG *out, DWORD d, ULONG) { Node n; if (!out) return CR_INVALID_POINTER; if (!node(d, n)) return CR_INVALID_DEVNODE; *out = static_cast<ULONG>(n.id.size()); return CR_SUCCESS; }
 DWORD CM_Get_Device_IDA(DWORD d, char *o, ULONG r, ULONG) { Node n; return node(d, n) ? give_text(n.id, o, r) : CR_INVALID_DEVNODE; }
@@ -320,18 +455,57 @@ DWORD CM_Get_Device_Interface_PropertyW(const WCHAR *path, const PROPKEY *k, DWO
     for (auto &n : update()) if (!strcasecmp(n.path.c_str(), p.c_str())) return answer_of(property_of(n.number, k, type, o, o ? *size : 0, size));
     return CR_NO_SUCH_DEVICE_INTERFACE;
 }
-DWORD CM_Register_Notification(const void *filter, void *, void *callback, uint64_t *out) { if (!filter || !callback || !out) return CR_INVALID_POINTER; static std::atomic<uint64_t> next{0xC0F0000}; *out = ++next; return CR_SUCCESS; }
-DWORD CM_Unregister_Notification(uint64_t h) { return h ? CR_SUCCESS : CR_INVALID_POINTER; }
+// The names of devices, by the filters of CM_GETIDLIST_FILTER_. No device here has relations to others.
+template <class T> DWORD ids(const std::string &filter, ULONG flags, std::basic_string<T> &all) {
+    constexpr ULONG ENUMERATOR = 1, SERVICE = 2, PRESENT = 0x100, CLASS = 0x200, NEEDED = ~PRESENT;
+    if (flags & NEEDED && filter.empty()) return CR_INVALID_POINTER;
+    auto now = update();
+    if (!(flags & PRESENT)) { std::lock_guard g(lock); now.assign(nodes.begin() + 1, nodes.end()); }
+    for (auto &n : now) {
+        bool in = !(flags & NEEDED);
+        if (flags & ENUMERATOR) in = !strcasecmp(n.enumerator.c_str(), filter.c_str()) || (upper(n.id).compare(0, filter.size(), upper(filter)) == 0 && n.id[filter.size()] == '\\');
+        if (flags & SERVICE) in = !strcasecmp(n.service.c_str(), filter.c_str());
+        if (flags & CLASS) in = !strcasecmp(guid_text(n.kind).c_str(), filter.c_str());
+        if (in) { all += text_as<T>(n.id); all += T(0); }
+    }
+    all += T(0);
+    return CR_SUCCESS;
+}
+template <class T> DWORD ids_size(ULONG *out, const std::string &filter, ULONG flags) { std::basic_string<T> all; if (!out) return CR_INVALID_POINTER; *out = 0; DWORD e = ids(filter, flags, all); if (!e) *out = static_cast<ULONG>(all.size()); return e; }
+template <class T> DWORD ids_list(const std::string &filter, T *out, ULONG room, ULONG flags) { std::basic_string<T> all; DWORD e = ids(filter, flags, all); return e ? e : list(all, out, room); }
+DWORD CM_Get_Device_ID_List_SizeA(ULONG *o, const char *filter, ULONG f) { return ids_size<char>(o, filter ? filter : "", f); }
+DWORD CM_Get_Device_ID_List_SizeW(ULONG *o, const WCHAR *filter, ULONG f) { return ids_size<WCHAR>(o, filter ? narrow(filter) : "", f); }
+DWORD CM_Get_Device_ID_ListA(const char *filter, char *o, ULONG n, ULONG f) { return ids_list(filter ? filter : "", o, n, f); }
+DWORD CM_Get_Device_ID_ListW(const WCHAR *filter, WCHAR *o, ULONG n, ULONG f) { return ids_list(filter ? narrow(filter) : "", o, n, f); }
+DWORD CM_Open_DevNode_Key(DWORD d, DWORD access, ULONG, DWORD disposition, mbi::out<HANDLE> out, ULONG flags) {
+    constexpr ULONG SOFTWARE = 1, USER = 0x100, CONFIG = 0x200;
+    Node n;
+    if (!out) return CR_INVALID_POINTER;
+    if (flags & ~(SOFTWARE | USER | CONFIG) || (flags & USER && flags & CONFIG)) return CR_INVALID_FLAG;
+    if (!node(d, n)) return CR_INVALID_DEVNODE;
+    HANDLE key = 0;
+    // Nothing is kept for one person or one hardware profile.
+    if (flags & (USER | CONFIG) || open_key(n, flags & SOFTWARE, access, disposition == 0, key)) return CR_NO_SUCH_REGISTRY_KEY;
+    *out = key;
+    return CR_SUCCESS;
+}
+// The devices are the Mac's, and always on.
+DWORD CM_Enable_DevNode(DWORD d, ULONG) { Node n; return !node(d, n) ? CR_INVALID_DEVNODE : n.there ? CR_SUCCESS : CR_NO_SUCH_DEVNODE; }
+DWORD CM_Disable_DevNode(DWORD d, ULONG) { Node n; return !node(d, n) ? CR_INVALID_DEVNODE : n.there ? CR_NOT_DISABLEABLE : CR_NO_SUCH_DEVNODE; }
+DWORD CM_Register_Notification(const void *filter, void *, void *callback, mbi::out<HANDLE> out) { if (!filter || !callback || !out) return CR_INVALID_POINTER; static std::atomic<uint64_t> next{0xC0F0000}; *out = ++next; return CR_SUCCESS; }
+DWORD CM_Unregister_Notification(HANDLE h) { return h ? CR_SUCCESS : CR_INVALID_POINTER; }
 
 #define E(name) MBI_EXPORT(name, name)
 #define CONFIG E(CM_Get_Device_ID_Size), E(CM_Get_Device_IDA), E(CM_Get_Device_IDW), E(CM_Get_Parent), E(CM_Get_Child), E(CM_Get_Sibling), E(CM_Locate_DevNodeA), E(CM_Locate_DevNodeW), E(CM_Get_DevNode_Status), \
-    E(CM_Get_DevNode_Registry_PropertyA), E(CM_Get_DevNode_Registry_PropertyW), E(CM_Get_Device_Interface_List_SizeA), E(CM_Get_Device_Interface_List_SizeW), E(CM_Get_Device_Interface_ListA), E(CM_Get_Device_Interface_ListW)
+    E(CM_Get_DevNode_Registry_PropertyA), E(CM_Get_DevNode_Registry_PropertyW), E(CM_Get_Device_Interface_List_SizeA), E(CM_Get_Device_Interface_List_SizeW), E(CM_Get_Device_Interface_ListA), E(CM_Get_Device_Interface_ListW), \
+    E(CM_Get_Device_ID_List_SizeA), E(CM_Get_Device_ID_List_SizeW), E(CM_Get_Device_ID_ListA), E(CM_Get_Device_ID_ListW), E(CM_Open_DevNode_Key), E(CM_Enable_DevNode), E(CM_Disable_DevNode)
 const mbi_export setupapi[] = { E(SetupDiGetClassDevsA), E(SetupDiGetClassDevsW), E(SetupDiGetClassDevsExA), E(SetupDiGetClassDevsExW), E(SetupDiCreateDeviceInfoList), E(SetupDiDestroyDeviceInfoList), E(SetupDiEnumDeviceInfo), E(SetupDiEnumDeviceInterfaces),
     E(SetupDiGetDeviceInterfaceDetailA), E(SetupDiGetDeviceInterfaceDetailW), E(SetupDiGetDeviceRegistryPropertyA), E(SetupDiGetDeviceRegistryPropertyW), E(SetupDiGetDevicePropertyW), E(SetupDiGetDeviceInterfacePropertyW), E(SetupDiGetDeviceInstanceIdA),
     E(SetupDiGetDeviceInstanceIdW), E(SetupDiOpenDevRegKey), E(SetupDiOpenDeviceInterfaceRegKey), E(SetupDiOpenDeviceInterfaceA), E(SetupDiOpenDeviceInterfaceW), E(SetupDiClassNameFromGuidA), E(SetupDiClassNameFromGuidW), E(SetupDiClassGuidsFromNameA),
-    E(SetupDiClassGuidsFromNameW), CONFIG };
+    E(SetupDiClassGuidsFromNameW), E(SetupDiOpenDeviceInfoA), E(SetupDiOpenDeviceInfoW), E(SetupCopyOEMInfA), E(SetupCopyOEMInfW), CONFIG };
 const mbi_export cfgmgr32[] = { CONFIG, E(CM_Get_DevNode_PropertyW), E(CM_Get_Device_Interface_PropertyW), E(CM_Register_Notification), E(CM_Unregister_Notification) };
 
 } // namespace
 
 std::vector<mbi_module> setup_modules() { return { { "setupapi.dll", setupapi, std::size(setupapi), "10.0.19041.1" }, { "cfgmgr32.dll", cfgmgr32, std::size(cfgmgr32), "10.0.19041.1" } }; }
+std::vector<mbi_structure> setup_structures() { return { mbi::structure<DEVINFO>, mbi::structure<INTERFACE> }; }

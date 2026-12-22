@@ -32,31 +32,31 @@ DceErrorInqTextA i32(u32,ptr) implemented
 module rpc rpcdce
 RpcBindingFromStringBindingW i32(wstr,ptr) implemented
 RpcBindingFromStringBindingA i32(str,ptr) implemented
-RpcBindingToStringBindingW i32(ptr,ptr) implemented
-RpcBindingToStringBindingA i32(ptr,ptr) implemented
+RpcBindingToStringBindingW i32(handle,ptr) implemented
+RpcBindingToStringBindingA i32(handle,ptr) implemented
 RpcBindingFree i32(ptr) implemented
-RpcBindingCopy i32(ptr,ptr) implemented
-RpcBindingReset i32(ptr) implemented
-RpcBindingSetObject i32(ptr,ptr) implemented
-RpcBindingInqObject i32(ptr,ptr) implemented
-RpcBindingServerFromClient i32(ptr,ptr) implemented
+RpcBindingCopy i32(handle,ptr) implemented
+RpcBindingReset i32(handle) implemented
+RpcBindingSetObject i32(handle,ptr) implemented
+RpcBindingInqObject i32(handle,ptr) implemented
+RpcBindingServerFromClient i32(handle,ptr) implemented
 RpcBindingVectorFree i32(ptr) implemented
-RpcMgmtSetComTimeout i32(ptr,u32) partial
-RpcMgmtInqComTimeout i32(ptr,ptr) implemented
-RpcBindingSetOption i32(ptr,u32,ptr) partial
-RpcBindingInqOption i32(ptr,u32,ptr) partial
-RpcBindingSetAuthInfoW i32(ptr,ptr,u32,u32,ptr,u32) partial
-RpcBindingSetAuthInfoA i32(ptr,ptr,u32,u32,ptr,u32) partial
-RpcBindingSetAuthInfoExW i32(ptr,ptr,u32,u32,ptr,u32,ptr) partial
-RpcBindingSetAuthInfoExA i32(ptr,ptr,u32,u32,ptr,u32,ptr) partial
-RpcBindingInqAuthInfoW i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
-RpcBindingInqAuthInfoA i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
-RpcBindingInqAuthClientW i32(ptr,ptr,ptr,ptr,ptr,ptr) implemented
-RpcBindingInqAuthClientA i32(ptr,ptr,ptr,ptr,ptr,ptr) implemented
-RpcImpersonateClient i32(ptr) implemented
+RpcMgmtSetComTimeout i32(handle,u32) partial
+RpcMgmtInqComTimeout i32(handle,ptr) implemented
+RpcBindingSetOption i32(handle,u32,ptr) partial
+RpcBindingInqOption i32(handle,u32,ptr) partial
+RpcBindingSetAuthInfoW i32(handle,ptr,u32,u32,ptr,u32) partial
+RpcBindingSetAuthInfoA i32(handle,ptr,u32,u32,ptr,u32) partial
+RpcBindingSetAuthInfoExW i32(handle,ptr,u32,u32,ptr,u32,ptr) partial
+RpcBindingSetAuthInfoExA i32(handle,ptr,u32,u32,ptr,u32,ptr) partial
+RpcBindingInqAuthInfoW i32(handle,ptr,ptr,ptr,ptr,ptr) partial
+RpcBindingInqAuthInfoA i32(handle,ptr,ptr,ptr,ptr,ptr) partial
+RpcBindingInqAuthClientW i32(handle,ptr,ptr,ptr,ptr,ptr) implemented
+RpcBindingInqAuthClientA i32(handle,ptr,ptr,ptr,ptr,ptr) implemented
+RpcImpersonateClient i32(handle) implemented
 RpcRevertToSelf i32() implemented
-RpcRevertToSelfEx i32(ptr) implemented
-I_RpcBindingInqTransportType i32(ptr,ptr) implemented
+RpcRevertToSelfEx i32(handle) implemented
+I_RpcBindingInqTransportType i32(handle,ptr) implemented
 RpcIfInqId i32(ptr,ptr) implemented
 RpcRaiseException void(u32) implemented
 RpcExceptionFilter i32(u32) implemented
@@ -80,8 +80,8 @@ RpcServerUseProtseqIfA i32(str,u32,ptr,ptr) implemented
 RpcServerUseAllProtseqsIf i32(u32,ptr,ptr) partial
 RpcServerListen i32(u32,u32,u32) implemented
 RpcMgmtWaitServerListen i32() implemented
-RpcMgmtStopServerListening i32(ptr) partial
-RpcMgmtIsServerListening i32(ptr) implemented
+RpcMgmtStopServerListening i32(handle) partial
+RpcMgmtIsServerListening i32(handle) implemented
 RpcMgmtEnableIdleCleanup i32() implemented
 RpcMgmtSetServerStackSize i32(u32) partial
 RpcServerInqBindings i32(ptr) implemented
@@ -90,16 +90,16 @@ RpcEpRegisterA i32(ptr,ptr,ptr,ptr) partial
 RpcEpRegisterNoReplaceW i32(ptr,ptr,ptr,ptr) partial
 RpcEpRegisterNoReplaceA i32(ptr,ptr,ptr,ptr) partial
 RpcEpUnregister i32(ptr,ptr,ptr) partial
-RpcEpResolveBinding i32(ptr,ptr) implemented
+RpcEpResolveBinding i32(handle,ptr) implemented
 RpcServerRegisterAuthInfoW i32(ptr,u32,ptr,ptr) partial
 RpcServerRegisterAuthInfoA i32(ptr,u32,ptr,ptr) partial
-RpcServerInqCallAttributesW i32(ptr,ptr) partial
-RpcServerInqCallAttributesA i32(ptr,ptr) partial
+RpcServerInqCallAttributesW i32(handle,ptr) partial
+RpcServerInqCallAttributesA i32(handle,ptr) partial
 RpcCancelThread i32(handle) partial
 RpcCancelThreadEx i32(handle,i32) partial
 RpcMgmtSetCancelTimeout i32(i32) implemented
 RpcTestCancel i32() implemented
-RpcServerTestCancel i32(ptr) implemented
+RpcServerTestCancel i32(handle) implemented
 I_RpcGetBuffer i32(ptr) implemented
 I_RpcFreeBuffer i32(ptr) implemented
 I_RpcSendReceive i32(ptr) implemented
@@ -113,14 +113,14 @@ RpcSmEnableAllocate i32() implemented
 RpcSmDisableAllocate i32() implemented
 RpcSmDestroyClientContext i32(ptr) implemented
 RpcSsDestroyClientContext void(ptr) implemented
-RpcSsGetContextBinding i32(ptr,ptr) implemented
+RpcSsGetContextBinding i32(handle,ptr) implemented
 RpcSsDontSerializeContext void() implemented
-RpcSsContextLockExclusive i32(ptr,ptr) implemented
-RpcSsContextLockShared i32(ptr,ptr) implemented
+RpcSsContextLockExclusive i32(handle,handle) implemented
+RpcSsContextLockShared i32(handle,handle) implemented
 RpcServerYield void() implemented
 I_RpcAllocate ptr(u32) implemented
 I_RpcFree void(ptr) implemented
-I_RpcGetCurrentCallHandle ptr() implemented
+I_RpcGetCurrentCallHandle handle() implemented
 RpcServerInqBindingHandle i32(ptr) implemented
 RpcServerInqDefaultPrincNameW i32(u32,ptr) implemented
 RpcServerInqDefaultPrincNameA i32(u32,ptr) implemented
@@ -233,8 +233,8 @@ NdrProxyForwardingFunction32 i32(ptr,ptr,ptr,ptr) stub 0x800706E4 - -
 same ole32.dll MastObject_QueryInterface MastObject_AddRef MastObject_Release
 
 module rpc
-MastRpc_Listen i32(ptr) implemented -
-MastRpc_Serve i32(ptr) implemented -
+MastRpc_Listen i32(handle) implemented -
+MastRpc_Serve i32(handle) implemented -
 
 module proxy
 MastPsFactory_CreateProxy i32(ptr,ptr,ptr,ptr,ptr) implemented -

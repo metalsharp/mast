@@ -5,15 +5,28 @@
 # sixteen registers and RFLAGS. rbx points at the data and rsp into it, and neither changes but as a stack. Short
 # jumps skip ahead within a run, and some instructions are ones that the translator leaves to the interpreter. With
 # `each`, every line has one instruction and its name, COUNT for each form that FORMS and WHOLE have, and now and then
-# others after it that show what it did.
+# others after it that show what it did. `frames` instead of it, for 32-bit code, makes functions' prologues, accesses at
+# small offsets from registers that move, and epilogues, near the ends of pages. With NARROW set in the environment the code is 32-bit code.
+import os
 import random
 import sys
 
-DATA = 0x800003000
-FREE = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+NARROW = "NARROW" in os.environ
+CODE = 0x40001000 if NARROW else 0x800001000
+DATA = CODE + 0x2000
+FREE = [0, 1, 2, 5, 6, 7] if NARROW else [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+# The prefix of 64 bits, which 32-bit code hasn't: there the same instruction has 32.
+W = [] if NARROW else [0x48]
+
+
+def not_bh(number, size):
+    """In 32-bit code registers 4 to 7 are ah to bh for a byte, and bh is a part of ebx, which stays."""
+    return 1 if NARROW and size == 0 and number & 7 == 7 else number
 
 
 def rex(w, reg, rm, need=False):
+    if NARROW:
+        return []
     r = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (1 if rm & 8 else 0)
     return [r] if r != 0x40 or need else []
 
@@ -37,11 +50,12 @@ def pick_size(r):
 def operand(r, size, reg, opcode, imm=None, write=True):
     """An instruction with ModRM: register `reg` and either a register or memory at rbx plus a byte."""
     w = size == 3
+    reg = not_bh(reg, size) if len(opcode) > 1 or opcode[0] < 0x80 or opcode[0] in (0x84, 0x88, 0x8A) else reg
     if r.random() < 0.35:
         disp = r.randrange(0, 0x78) & ~((1 << size) - 1 if r.random() < 0.8 else 0)
         code = size_prefix(size) + rex(w, reg, 0, size == 0 and 4 <= (reg & 15) <= 7) + opcode + at_data(reg, disp)
     else:
-        rm = r.choice(FREE) if write else r.randrange(16)
+        rm = not_bh(r.choice(FREE), size) if write else r.randrange(16)
         need = size == 0 and (4 <= (reg & 15) <= 7 or 4 <= rm <= 7) and r.random() < 0.7
         code = size_prefix(size) + rex(w, reg, rm, need) + opcode + direct(reg, rm)
     return code + (imm or [])
@@ -63,7 +77,7 @@ def sse(r, prefix, opcode, reg, gpr_rm=False, w=False, imm=None, memory_ok=True,
         rm = r.choice(FREE) if gpr_rm else r.randrange(16)
         tail = direct(reg, rm)
     x = 0x40 | (8 if w else 0) | (4 if reg & 8 else 0) | (1 if (not use_memory and rm & 8) else 0)
-    return ([prefix] if prefix else []) + ([x] if x != 0x40 else []) + [0x0F] + opcode + tail + (imm or [])
+    return ([prefix] if prefix else []) + ([x] if x != 0x40 and not NARROW else []) + [0x0F] + opcode + tail + (imm or [])
 
 
 def scalar_float(r):
@@ -178,14 +192,15 @@ def place(r, size, regs):
     is at the end of the page, past which there is none, or in one that can't be written."""
     k = r.random()
     if regs is not None and k < 0.06:
-        regs[3] = r.choice([CODE + 0x100, DATA + 0xF90, 0x900000000])
+        regs[3] = r.choice([CODE + 0x100, DATA + 0xF90, 0x90000000 if NARROW else 0x900000000])
     return r.randrange(0, 0x70) & ~((1 << size) - 1 if r.random() < 0.6 else 0)
 
 
 def modrm(r, size, reg, opcode, imm=(), memory=None, regs=None, prefix=()):
     """`operand` with a choice of memory (True), registers (False) or either, and prefixes ahead of REX."""
     memory = r.random() < 0.5 if memory is None else memory
-    rm = 3 if memory else r.choice(FREE)
+    rm = 3 if memory else not_bh(r.choice(FREE), size)
+    reg = not_bh(reg, size) if opcode[0] not in (0x80, 0xF6, 0xFE, 0xC0, 0xD0, 0xD2) else reg
     need = size == 0 and (4 <= reg <= 7 or (not memory and 4 <= rm <= 7))
     tail = at_memory(reg, place(r, size, regs)) if memory else direct(reg, rm)
     return list(prefix) + size_prefix(size) + rex(size == 3, reg, rm, need) + opcode + tail + list(imm)
@@ -247,7 +262,7 @@ def strings(opcode, repeated, sizes=(0, 1, 2, 3)):
     def make(r, regs):
         size = r.choice(sizes)
         code = size_prefix(size) + ([] if not repeated else [r.choice([0xF3, 0xF3, 0xF3, 0xF2])] if repeated is True else [repeated]) + (
-            [0x48] if size == 3 else []) + [opcode + (1 if size else 0)]
+            W if size == 3 else []) + [opcode + (1 if size else 0)]
         count = r.choice([0, 1, 2, 3, 7, r.randrange(40), r.randrange(300), r.randrange(0x1200) >> size])
         rsi = DATA - 0x1000 + r.randrange(0, 0x1F00)
         rdi = r.choice([DATA - 0x1000 + r.randrange(0, 0x1F00), rsi + r.randrange(-40, 70), DATA - 0x800 + r.randrange(16)])
@@ -255,7 +270,7 @@ def strings(opcode, repeated, sizes=(0, 1, 2, 3)):
             rsi, rdi = rsi & ~7, rdi & ~7
         rdi = max(DATA - 0x1000, rdi)
         if regs is None:
-            whole = lambda g, v: rex(True, 0, g) + [0xB8 + g] + list(v.to_bytes(8, "little"))
+            whole = lambda g, v: rex(True, 0, g) + [0xB8 + g] + list(v.to_bytes(4 if NARROW else 8, "little"))
             return whole(6, rsi) + whole(7, rdi) + [0xB9] + list(count.to_bytes(4, "little")) + code
         regs[1], regs[6], regs[7] = count, rsi, rdi
         if r.random() < 0.05:
@@ -270,7 +285,7 @@ def branch(opcode):
     def make(r, regs):
         if regs is not None:
             regs[1] = r.choice([0, 1, 2, 1 << 32, r.getrandbits(64)])
-        return [opcode, 3, 0x41, 0xFF, 0xC0]
+        return [opcode, 2, 0xFF, 0xC0] if NARROW else [opcode, 3, 0x41, 0xFF, 0xC0]
     return make
 
 
@@ -333,7 +348,7 @@ def texts(opcode):
             if explicit and regs is not None:
                 regs[g] = n & (1 << 64) - 1
             elif explicit:
-                lengths += [0x48, 0xC7, 0xC0 + g] + list((n & 0xFF if n < 1 << 31 else 0x80000000).to_bytes(4, "little"))
+                lengths += W + [0xC7, 0xC0 + g] + list((n & 0xFF if n < 1 << 31 else 0x80000000).to_bytes(4, "little"))
         return lengths + sse(r, 0x66, [0x3A, opcode], r.randrange(16), w=wide, imm=[r.randrange(128) if r.random() < 0.9 else r.randrange(256)])
     return make
 
@@ -345,7 +360,7 @@ def small_exchange(r, regs):
 
 def leave(r, regs):
     if regs is None:
-        return [0x55, 0x48, 0x89, 0xE5, 0xC9]
+        return [0x55] + W + [0x89, 0xE5, 0xC9]
     regs[5] = DATA + r.choice([0xE00, 0xFF8, 0xFFC, 0xFFF, 0x1000]) - r.choice([0, 0, 8])
     return [0xC9]
 
@@ -399,7 +414,7 @@ for i, n in enumerate("clc stc cmc cld std lahf sahf".split()):
 def instruction(r):
     if r.random() < 0.12:
         # Those that stop, or that make every later one stop or go downward, are rare.
-        name = r.choice(list(WHOLE))
+        name = r.choice([n for n in WHOLE if n[:3] != "mm_"])
         if name not in ("popf", "std") or r.random() < 0.02:
             return WHOLE[name](r, None)
     if r.random() < 0.15:
@@ -438,9 +453,9 @@ def instruction(r):
         if choice == 2:
             n = 1 if size == 0 else 2 if size == 1 else 4
             return operand(r, size, 0, [0xC6 + wide_op], immediate(r, n))
-        target = r.choice(FREE)
+        target = not_bh(r.choice(FREE), size)
         if size == 3 and r.random() < 0.5:
-            return rex(True, 0, target) + [0xB8 + (target & 7)] + immediate(r, 8)
+            return rex(True, 0, target) + [0xB8 + (target & 7)] + immediate(r, 4 if NARROW else 8)
         n = 1 if size == 0 else 2 if size == 1 else 4
         return size_prefix(size) + rex(False, 0, target, size == 0) + [(0xB0 if size == 0 else 0xB8) + (target & 7)] + immediate(r, n)
     if kind == 10:  # lea with base, index, scale and four bytes
@@ -449,7 +464,7 @@ def instruction(r):
         if index == 4:
             index = 5
         prefix = 0x40 | (8 if s == 3 else 0) | (4 if reg & 8 else 0) | (2 if index & 8 else 0) | (1 if base & 8 else 0)
-        return [prefix, 0x8D, 0x84 | (reg & 7) << 3, r.randrange(4) << 6 | (index & 7) << 3 | (base & 7)] + immediate(r, 4)
+        return ([] if NARROW else [prefix]) + [0x8D, 0x84 | (reg & 7) << 3, r.randrange(4) << 6 | (index & 7) << 3 | (base & 7)] + immediate(r, 4)
     if kind == 11:  # movzx, movsx
         dest = r.choice([2, 3])
         source = r.choice([0, 1])
@@ -457,7 +472,7 @@ def instruction(r):
         code = operand(r, source, reg, [0x0F, op], write=False)
         # The size prefix belongs to the source here; use REX.W for a destination of 64 bits.
         code = code[1:] if code[0] == 0x66 else code
-        if dest == 3:
+        if dest == 3 and not NARROW:
             code = ([code[0] | 8] + code[1:]) if code[0] & 0xF0 == 0x40 else [0x48] + code
         return code
     if kind == 12:  # movsxd
@@ -487,7 +502,7 @@ def instruction(r):
         return operand(r, s, op, [0xC1], [r.randrange(64)])
     if kind == 17:  # cbw, cwd and wider
         s = r.choice([1, 2, 3])
-        return size_prefix(s) + ([0x48] if s == 3 else []) + [r.choice([0x98, 0x99])]
+        return size_prefix(s) + (W if s == 3 else []) + [r.choice([0x98, 0x99])]
     if kind == 18:  # bswap, xchg
         if r.random() < 0.5:
             target = r.choice(FREE)
@@ -512,7 +527,7 @@ def instruction(r):
         # A divide, after rdx is made to fit; now and then it faults all the same.
         s = r.choice([2, 3])
         signed = r.random() < 0.5
-        first = ([0x48] if s == 3 else []) + ([0x99] if signed else [0x31, 0xD2])
+        first = (W if s == 3 else []) + ([0x99] if signed else [0x31, 0xD2])
         if r.random() < 0.15:
             first = []
         return first + operand(r, s, 7 if signed else 6, [0xF7], write=False)
@@ -527,9 +542,9 @@ def instruction(r):
     if c == 9:
         x, y = r.randrange(16), r.randrange(16)
         op = r.choice([0xDB, 0xDF, 0xEB, 0xEF])
-        prefix = [0x66] + ([0x40 | (4 if x & 8 else 0) | (1 if y & 8 else 0)] if (x | y) & 8 else [])
+        prefix = [0x66] + ([0x40 | (4 if x & 8 else 0) | (1 if y & 8 else 0)] if (x | y) & 8 and not NARROW else [])
         if r.random() < 0.3:
-            return [0x66] + ([0x44] if x & 8 else []) + [0x0F, op, 0x43 | (x & 7) << 3, r.randrange(0, 0x70) & ~(15 if r.random() < 0.85 else 0)]
+            return [0x66] + ([0x44] if x & 8 and not NARROW else []) + [0x0F, op, 0x43 | (x & 7) << 3, r.randrange(0, 0x70) & ~(15 if r.random() < 0.85 else 0)]
         return prefix + [0x0F, op, 0xC0 | (x & 7) << 3 | (y & 7)]
     if c == 2:
         return operand(r, r.choice([2, 3]), r.choice([0, 1, 2, 3, 4, 5, 7]), [0xD3])
@@ -542,7 +557,126 @@ def instruction(r):
     return [0xF0] + rex(True, reg, 0) + [0x01] + at_data(reg, r.randrange(0, 0x78) & ~7)
 
 
-CODE = 0x800001000
+def narrow_only(r):
+    """What only 32-bit code has: inc and dec of one byte, addresses in the code, FS (which is at DATA), calls and
+    returns, pusha, decimal arithmetic, and pushes of segment registers."""
+    g = r.choice(FREE)
+    there = (r.randrange(0, 0xE00) & ~3).to_bytes(4, "little")
+    here = (DATA + r.randrange(0, 0xE00)).to_bytes(4, "little")
+    pushed = [0x68] + immediate(r, 4)
+    return r.choice([
+        lambda: [0x40 + g], lambda: [0x48 + g], lambda: [0x40 + g, 0x48 + r.choice(FREE)],
+        lambda: r.choice([[], [0x66]]) + [r.choice([0xA0, 0xA1, 0xA2, 0xA3])] + list(here),
+        lambda: [0x64, r.choice([0xA1, 0xA3])] + list(there), lambda: [0x64, r.choice([0x8B, 0x89, 0x03]), g << 3 | 5] + list(there),
+        lambda: [r.choice([0x8B, 0x89, 0x03, 0x8D]), g << 3 | 5] + list(here), lambda: [0xC7, 5] + list(here) + immediate(r, 4),
+        lambda: [0xFF, 0x35] + list(here) + [0x58 + g], lambda: pushed + [0x58 + g],
+        # call past a jump to a ret, which comes back to the jump over it; the second takes its argument along.
+        lambda: [0xE8, 2, 0, 0, 0, 0xEB, 1, 0xC3], lambda: pushed + [0xE8, 2, 0, 0, 0, 0xEB, 3, 0xC2, 4, 0],
+        lambda: [0x60, 0x61], lambda: [r.choice([0x27, 0x2F, 0x37, 0x3F])], lambda: [0xD4, 10], lambda: [0xD5, 10], lambda: [0xD6],
+        lambda: [r.choice([0x06, 0x0E, 0x16, 0x1E]), 0x58 + g], lambda: [0x9C, 0x58 + g], lambda: [0x55, 0x89, 0xE5, 0xC9],
+    ])()
+
+
+# x87 by name: the opcode, then ModRM's middle three bits for an operand in memory of so many bytes, or its whole byte, to
+# which `i` adds the number of a register, and how many more registers are in use after it.
+X87 = {name: (int(op, 16), kind, int(number, 16), int(size), int(change)) for name, op, kind, number, size, change in (line.split() for line in """
+fld_m32 D9 m 0 4 1;fld_m64 DD m 0 8 1;fild_m16 DF m 0 2 1;fild_m32 DB m 0 4 1;fild_m64 DF m 5 8 1
+fst_m32 D9 m 2 4 0;fstp_m32 D9 m 3 4 -1;fst_m64 DD m 2 8 0;fstp_m64 DD m 3 8 -1
+fist_m16 DF m 2 2 0;fistp_m16 DF m 3 2 -1;fist_m32 DB m 2 4 0;fistp_m32 DB m 3 4 -1;fistp_m64 DF m 7 8 -1
+fisttp_m16 DF m 1 2 -1;fisttp_m32 DB m 1 4 -1;fisttp_m64 DD m 1 8 -1
+fnstcw D9 m 7 2 0;fnstsw_m16 DD m 7 2 0
+fld D9 i C0 0 1;fxch D9 i C8 0 0;fst DD i D0 0 0;fstp DD i D8 0 -1
+fchs D9 r E0 0 0;fabs D9 r E1 0 0;ftst D9 r E4 0 0;fld1 D9 r E8 0 1;fldz D9 r EE 0 1;fsqrt D9 r FA 0 0;frndint D9 r FC 0 0
+fcom D8 i D0 0 0;fcomp D8 i D8 0 -1;fcompp DE r D9 0 -2;fucom DD i E0 0 0;fucomp DD i E8 0 -1;fucompp DA r E9 0 -2
+fucomi DB i E8 0 0;fcomi DB i F0 0 0;fucomip DF i E8 0 -1;fcomip DF i F0 0 -1
+fcmovb DA i C0 0 0;fcmove DA i C8 0 0;fcmovbe DA i D0 0 0;fcmovu DA i D8 0 0;fcmovnb DB i C0 0 0;fcmovne DB i C8 0 0;fcmovnbe DB i D0 0 0;fcmovnu DB i D8 0 0
+fnstsw_ax DF r E0 0 0;fnclex DB r E2 0 0
+""".strip().replace("\n", ";").split(";"))}
+for digit, name in enumerate("fadd fmul fcom fcomp fsub fsubr fdiv fdivr".split()):
+    for op, kind, size in ((0xD8, "m32", 4), (0xDC, "m64", 8), (0xDA, "i32", 4), (0xDE, "i16", 2)):
+        X87[name + "_" + kind] = (op, "m", digit, size, -(digit == 3))
+    if digit not in (2, 3):
+        X87[name] = (0xD8, "i", 0xC0 + 8 * digit, 0, 0)
+        X87[name + "_to"] = (0xDC, "i", 0xC0 + 8 * digit, 0, 0)
+        X87[name + "p"] = (0xDE, "i", 0xC0 + 8 * digit, 0, -1)
+# Those that have no template: with 80 bits, of angles, and some that only move the top.
+X87_LEFT = {"fld_m80": (0xDB, "m", 5, 10, 1), "fstp_m80": (0xDB, "m", 7, 10, -1), "fldpi": (0xD9, "r", 0xEB, 0, 1), "fsin": (0xD9, "r", 0xFE, 0, 0),
+            "fxam": (0xD9, "r", 0xE5, 0, 0), "ffree": (0xDD, "i", 0xC0, 0, 0), "fincstp": (0xD9, "r", 0xF7, 0, 0), "fninit": (0xDB, "r", 0xE3, 0, 0)}
+
+
+def x87(r, name, used=8):
+    op, kind, number, size, _ = X87.get(name) or X87_LEFT[name]
+    if kind == "m":
+        disp = r.randrange(0, 0x70) & ~((size - 1 if size != 10 else 1) if r.random() < 0.9 else 0)
+        # C1, bit 9 of the status word, isn't kept: and byte [ebx + disp + 1], FD.
+        return [op] + at_data(number, disp) + ([0x80] + at_data(4, disp + 1) + [0xFD] if name == "fnstsw_m16" else [])
+    if name == "fnstsw_ax":
+        return [op, number, 0x80, 0xE4, 0xFD]
+    return [op, number + (r.randrange(max(1, min(8, used))) if kind == "i" else 0)]
+
+
+# MMX without a prefix: the opcode, and whether it has a constant.
+MMX = {"mm_%s" % line.split()[0]: ([int(line.split()[1][i:i + 2], 16) for i in range(0, len(line.split()[1]), 2)], "i" in line.split()[2:]) for line in """
+paddb FC;paddw FD;paddd FE;paddq D4;psubb F8;psubw F9;psubd FA;psubq FB;paddsb EC;paddsw ED;paddusb DC;paddusw DD;psubsb E8;psubsw E9
+psubusb D8;psubusw D9;pand DB;pandn DF;por EB;pxor EF;pcmpeqb 74;pcmpeqw 75;pcmpeqd 76;pcmpgtb 64;pcmpgtw 65;pcmpgtd 66;pmullw D5;pmulhw E5
+pmulhuw E4;pmuludq F4;pmaddwd F5;psadbw F6;pavgb E0;pavgw E3;pmaxsw EE;pmaxub DE;pminsw EA;pminub DA;packsswb 63;packssdw 6B;packuswb 67
+punpcklbw 60;punpcklwd 61;punpckldq 62;punpckhbw 68;punpckhwd 69;punpckhdq 6A;psllw F1;pslld F2;psllq F3;psrlw D1;psrld D2;psrlq D3;psraw E1;psrad E2
+pshufw 70 i;pshufb 3800;palignr 3A0F i;phaddw 3801;phaddd 3802;phaddsw 3803;phsubw 3805;phsubd 3806;phsubsw 3807;pmaddubsw 3804;pmulhrsw 380B
+psignb 3808;psignw 3809;psignd 380A;pabsb 381C;pabsw 381D;pabsd 381E;movq 6F;movq_to 7F;movd 6E;movd_to 7E
+""".strip().replace("\n", ";").split(";")}
+MMX_SHIFTS = {"mm_%s_i" % n: (op, digit) for n, op, digit in [("psrlw", 0x71, 2), ("psraw", 0x71, 4), ("psllw", 0x71, 6), ("psrld", 0x72, 2), ("psrad", 0x72, 4),
+              ("pslld", 0x72, 6), ("psrlq", 0x73, 2), ("psllq", 0x73, 6)]}
+MMX_OTHERS = ["mm_emms", "mm_pmovmskb", "mm_movntq", "mm_movq2dq", "mm_movdq2q", "mm_pextrw", "mm_pinsrw"]
+
+
+def mmx(r, name):
+    count = [r.choice([0, 1, 4, 7, 8, 15, 16, 31, 32, 63, 64, 200, r.randrange(256)])]
+    if name == "mm_emms":
+        return [0x0F, 0x77]
+    if name == "mm_pmovmskb":
+        return [0x0F, 0xD7] + direct(r.choice([0, 1, 2, 5, 6, 7]), r.randrange(8))
+    if name in ("mm_movq2dq", "mm_movdq2q"):
+        return [0xF3 if name == "mm_movq2dq" else 0xF2, 0x0F, 0xD6] + direct(r.randrange(8), r.randrange(8))
+    if name == "mm_pextrw":
+        return [0x0F, 0xC5] + direct(r.choice([0, 1, 2, 5, 6, 7]), r.randrange(8)) + count
+    if name == "mm_pinsrw":
+        return [0x0F, 0xC4] + (at_data(r.randrange(8), r.randrange(0x70)) if r.random() < 0.4 else direct(r.randrange(8), r.choice([0, 1, 2, 5, 6, 7]))) + count
+    if name == "mm_movntq":
+        return [0x0F, 0xE7] + at_data(r.randrange(8), r.randrange(0x70))
+    if name in MMX_SHIFTS:
+        return [0x0F, MMX_SHIFTS[name][0]] + direct(MMX_SHIFTS[name][1], r.randrange(8)) + count
+    opcode, constant = MMX[name]
+    general = name.startswith("mm_movd")
+    memory = r.random() < 0.35
+    tail = at_data(r.randrange(8), r.randrange(0x70)) if memory else direct(r.randrange(8), r.choice([0, 1, 2, 5, 6, 7]) if general else r.randrange(8))
+    return [0x0F] + opcode + tail + (count if constant else [])
+
+
+def mmx_run(r):
+    """MMX makes registers that x87 had emptied visible, and what those have isn't kept: so all are written first."""
+    fill = [b for i in range(8) for b in [0x0F, 0x6E] + direct(i, r.choice([0, 1, 2, 3, 5, 6, 7]))]
+    code = list(fill)
+    for _ in range(r.randrange(2, 14)):
+        k = r.random()
+        code += mmx(r, "mm_emms") + fill if k < 0.05 else x87(r, r.choice(list(X87)), 8) + fill if k < 0.1 else mmx(r, r.choice(list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS[1:]))
+    return code + (mmx(r, "mm_emms") if r.random() < 0.6 else [])
+
+
+def x87_run(r):
+    """A few of them, with as many registers in use as each needs, but for one now and then."""
+    code, used = [], 2
+    for _ in range(r.randrange(1, 14)):
+        if r.random() < 0.04:
+            # fldcw of one of the words that blocks.c has there, and fwait.
+            code += [0xD9] + at_memory(5, 0x140 + 2 * r.randrange(16)) + [0x9B][:r.randrange(2)]
+            continue
+        name = r.choice(list(X87)) if r.random() < 0.98 else r.choice(list(X87_LEFT))
+        change = (X87.get(name) or X87_LEFT[name])[4]
+        if (not 0 <= used + change <= 7 or used < 1 and change < 1) and r.random() < 0.95:
+            continue
+        code += x87(r, name, used)
+        used += change
+    return code
 
 
 def addressing(r):
@@ -566,8 +700,53 @@ def addressing(r):
     return at
 
 
+def frames(r, regs):
+    """32-bit code that uses memory as compilers do, around registers that are near the end of a page: what the translator
+    remembers of its checks has to be right for each access, for reads and for writes."""
+    edges = [DATA - 0x1000, DATA, DATA + 0x1000]
+    base = lambda: (r.choice(edges) + r.randrange(-0x60, 0x60)) & ~(3 if r.random() < 0.8 else 0)
+    for b in (3, 4, 5, 6, 7):
+        regs[b] = base() if r.random() < 0.9 else r.choice([CODE + 0x200, 0, 0xFFFFFFFC, DATA - 0x100000000 & 0xFFFFFFFF])
+    near = lambda: r.choice([0, 4, 8, 12, -4, -8, -12, r.randrange(-128, 128)])
+
+    def memory(reg, b, disp):
+        k = r.random()
+        if k < 0.08:
+            return [reg << 3 | 5] + list(base().to_bytes(4, "little"))
+        sib = [0x24] if b == 4 else []
+        if k < 0.16:
+            # With an index, of which nothing is remembered.
+            return [0x44 | reg << 3, r.randrange(4) << 6 | r.choice([0, 1, 2]) << 3 | (b if b != 4 else 3), disp & 0xFF]
+        if k < 0.3:
+            return [0x80 | reg << 3 | b] + sib + list((disp & 0xFFFFFFFF).to_bytes(4, "little"))
+        return [0x40 | reg << 3 | b] + sib + [disp & 0xFF]
+
+    code = []
+    for _ in range(r.randrange(3, 40)):
+        b, d, disp = r.choice([3, 4, 4, 5, 5, 5, 6, 7]), r.randrange(3), near()
+        code += r.choice([
+            lambda: [0x8B] + memory(d, b, disp), lambda: [0x8B] + memory(d, b, disp), lambda: [0x89] + memory(d, b, disp),
+            lambda: [0x89] + memory(d, b, disp), lambda: [0x01] + memory(d, b, disp), lambda: [0x3B] + memory(d, b, disp),
+            lambda: [0x0F, r.choice([0xB6, 0xB7, 0xBE, 0xBF])] + memory(d, b, disp), lambda: [0x88] + memory(d, b, disp),
+            lambda: [0x66, 0x89] + memory(d, b, disp), lambda: [0xC7] + memory(0, b, disp) + [1, 2, 3, 4],
+            lambda: [0xDD] + memory(0, b, disp) + [0xDD] + memory(3, b, near()),
+            lambda: [0xF3, 0x0F, 0x7F] + memory(d, b, disp), lambda: [0xF3, 0x0F, 0x6F] + memory(d, b, disp),
+            # What moves a register: all ways that a template may, and others.
+            lambda: [0x83, r.choice([0xC0, 0xE8]) | b, r.choice([4, 8, 0xFC, 1, 0x40])], lambda: [r.choice([0x40, 0x48]) | b],
+            lambda: [0x8D] + memory(r.choice([3, 5, 6, 7]), b, disp), lambda: [0x8B, 0xC0 | r.choice([3, 5, 6, 7]) << 3 | b], lambda: [0x8B, 0xEC],
+            lambda: [0x81, r.choice([0xC0, 0xE8]) | b] + list(r.choice([0x10, 0x1000, 0xFFFFFFF0]).to_bytes(4, "little")),
+            lambda: [0x87, 0xC0 | b << 3 | d], lambda: [0x8B] + memory(b, b, disp), lambda: [0x0F, 0x44, 0xC0 | b << 3 | 5], lambda: [0xC1, 0xE0 | b, 1],
+            lambda: [0x66, 0x83, 0xC0 | b, 4], lambda: [0xA5], lambda: [0xAB], lambda: [0x0F, 0xC1, 0xC0 | d << 3 | b], lambda: [0xF7, 0xD0 | b],
+            # Runs of pushes and pops, enter's code and leave.
+            lambda: [0x50 | r.randrange(8) for _ in range(r.randrange(1, 10))], lambda: [0x58 | r.choice([0, 1, 2, 3, 6, 7]) for _ in range(r.randrange(1, 10))],
+            lambda: [0xFF] + memory(6, b, disp), lambda: [0x6A, 5, 0x68, 1, 2, 3, 4], lambda: [0x55, 0x8B, 0xEC, 0x83, 0xEC, r.randrange(0, 0x40, 4)],
+            lambda: [0xC9], lambda: [0xE8, 0, 0, 0, 0], lambda: [0x9C, 0x9D], lambda: [0x90],
+        ])()
+    return code, []
+
+
 def run(r):
-    parts = [addressing(r) if r.random() < 0.1 else instruction(r) for _ in range(r.randrange(4, 40))]
+    parts = [x87_run(r) if NARROW and r.random() < 0.2 else mmx_run(r) if NARROW and r.random() < 0.1 else (narrow_only(r) if NARROW else addressing(r)) if r.random() < (0.3 if NARROW else 0.1) else instruction(r) for _ in range(r.randrange(4, 40))]
     size = lambda part: len(part(0)) if callable(part) else len(part)
     code = []
     sites = []
@@ -580,18 +759,26 @@ def run(r):
 
 
 def main():
+    if NARROW:
+        WHOLE.update({n: lambda r, regs, n=n: x87(r, n) for n in X87})
+        WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
-    each = [None] * count if len(sys.argv) < 4 else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
+    each = [None] * count if len(sys.argv) < 4 else [["frames"]] * count if sys.argv[3] == "frames" else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
     for name in each:
         regs = [r.choice([r.getrandbits(64), r.getrandbits(8), r.getrandbits(32), 0, 1, (1 << 63), (1 << 64) - 1]) for _ in range(16)]
         regs[3] = DATA
         regs[4] = DATA + 0xF00
         if name is None:
             code, sites = run(r)
+        elif name[0] == "frames":
+            code, sites = frames(r, regs)
+            code, name = code + [0xCC], None
         else:
             code, sites = (WHOLE[name[0]](r, regs) if name[0] in WHOLE else form(r, *name[1:])) + [0xCC], []
         flags = 0x202 | (r.getrandbits(12) & 0x8D5) | (0x400 if r.random() < 0.02 else 0)
+        if NARROW:
+            regs = [v & 0xFFFFFFFF if i < 8 else 0 for i, v in enumerate(regs)]
         # The places of addresses of 64 bits, which a loader would move with the image.
         moves = " r" + ",".join("%x" % s for s in sites) if sites else "" if name is None else " =" + name[0]
         print("".join("%02x" % b for b in code), " ".join("%x" % v for v in regs), "%x" % flags + moves)

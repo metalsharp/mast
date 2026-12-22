@@ -9,7 +9,12 @@ extern "C" __declspec(dllimport) void exit(int);
 void *type_info_table[2] __asm__("??_7type_info@@6B@") = {0, 0};
 extern "C" int _fltused = 0;
 
-struct _EXCEPTION_RECORD { unsigned code, flags; _EXCEPTION_RECORD *inner; void *address; unsigned count; unsigned long long info[15]; };
+#ifdef _M_IX86
+typedef unsigned Word;
+#else
+typedef unsigned long long Word;
+#endif
+struct _EXCEPTION_RECORD { unsigned code, flags; _EXCEPTION_RECORD *inner; void *address; unsigned count; Word info[15]; };
 struct _EXCEPTION_POINTERS { _EXCEPTION_RECORD *record; void *context; };
 typedef void (*Translator)(unsigned, _EXCEPTION_POINTERS *);
 #ifdef LOCAL_NEW
@@ -21,7 +26,7 @@ __declspec(dllimport) Translator _set_se_translator(Translator);
 static int checks, failures;
 #define CHECK(c, what) do { checks++; if (!(c)) { failures++; puts("FAIL " what); } } while (0)
 
-struct Fault { unsigned code; unsigned long long at; };
+struct Fault { unsigned code; Word at; };
 struct Guard { int *n; Guard(int *p) : n(p) {} ~Guard() { (*n)++; } };
 static int calls;
 static void translate(unsigned code, _EXCEPTION_POINTERS *p) {
@@ -33,6 +38,13 @@ static void looks(unsigned, _EXCEPTION_POINTERS *) { calls++; }
 
 __declspec(noinline) static int load(volatile int *p) { return *p; }
 __declspec(noinline) static int divide(volatile int *a, volatile int *b) { return *a / *b; }
+#ifdef _M_IX86
+// Clang notes for x86 which `try` it is in only before calls that may throw: these are, by pointers that it can't follow.
+static int (*volatile load_at)(volatile int *) = load;
+static int (*volatile divide_at)(volatile int *, volatile int *) = divide;
+#define load load_at
+#define divide divide_at
+#endif
 __declspec(noinline) static int guarded(int *guards) { Guard g(guards); return load((volatile int *)0x18); }
 
 extern "C" void entry() {

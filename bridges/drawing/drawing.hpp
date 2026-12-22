@@ -63,20 +63,21 @@ void in_parts(size_t count, size_t least, const std::function<void(size_t from, 
 // The COM interfaces that more than one of the DLLs takes.
 MBI_FORWARD(ISequentialStream) MBI_FORWARD(IStream)
 struct STATSTG { WCHAR *pwcsName; DWORD type; uint64_t cbSize, mtime, ctime, atime; DWORD grfMode, grfLocksSupported; GUID clsid; DWORD grfStateBits, reserved; };
+MBI_STRUCTURE(STATSTG, "name:ptr type:u32 size:u64 times:u64*3 mode:u32 locks:u32 clsid:u32*4 state:u32 reserved:u32")
 static_assert(sizeof(STATSTG) == 80);
 struct ISequentialStream : IUnknown {
-    virtual HRESULT Read(void *to, ULONG size, ULONG *read) = 0;
-    virtual HRESULT Write(const void *from, ULONG size, ULONG *written) = 0;
+    virtual HRESULT Read(mbi::out<BYTE, mbi::times(2)> to, ULONG size, mbi::out<ULONG> read) = 0;
+    virtual HRESULT Write(mbi::in<BYTE, mbi::times(2)> from, ULONG size, mbi::out<ULONG> written) = 0;
 };
 struct IStream : ISequentialStream {
-    virtual HRESULT Seek(int64_t by, DWORD from, uint64_t *now) = 0;
+    virtual HRESULT Seek(int64_t by, DWORD from, mbi::out<uint64_t> now) = 0;
     virtual HRESULT SetSize(uint64_t size) = 0;
-    virtual HRESULT CopyTo(IStream *to, uint64_t size, uint64_t *read, uint64_t *written) = 0;
+    virtual HRESULT CopyTo(IStream *to, uint64_t size, mbi::out<uint64_t> read, mbi::out<uint64_t> written) = 0;
     virtual HRESULT Commit(DWORD flags) = 0;
     virtual HRESULT Revert() = 0;
     virtual HRESULT LockRegion(uint64_t at, uint64_t size, DWORD type) = 0;
     virtual HRESULT UnlockRegion(uint64_t at, uint64_t size, DWORD type) = 0;
-    virtual HRESULT Stat(STATSTG *out, DWORD flags) = 0;
+    virtual HRESULT Stat(mbi::out<STATSTG> out, DWORD flags) = 0;
     virtual HRESULT Clone(IStream **out) = 0;
 };
 MBI_INTERFACE(ISequentialStream, IUnknown, "0C733A30-2A1C-11CE-ADE5-00AA0044773D", Read, Write)
@@ -88,10 +89,15 @@ CF<CFDataRef> cf_data(Bytes &&bytes);
 HRESULT read_all(IStream *stream, Bytes &out);
 HRESULT write_all(IStream *stream, const void *from, size_t size);
 
-// Functions of gdi32 and user32, for what a program draws with GDI. Each has integers alone.
-uint64_t call_module(const char *module, const char *name, const uint64_t *arguments, size_t count);
-template <class... A> uint64_t gdi(const char *name, A... a) { uint64_t list[] = { static_cast<uint64_t>(a)... }; return call_module("gdi32.dll", name, list, sizeof...(A)); }
-template <class... A> uint64_t user(const char *name, A... a) { uint64_t list[] = { static_cast<uint64_t>(a)... }; return call_module("user32.dll", name, list, sizeof...(A)); }
+// A function of gdi32's, user32's or kernel32's, for what a program draws with GDI. `types` are mbi_function's, by which a
+// 32-bit program's function gets its arguments.
+uint64_t call_module(const char *module, const char *name, const char *types, const uint64_t *arguments);
+template <class T> uint64_t argument(T v) { if constexpr (std::is_pointer_v<T>) return reinterpret_cast<uint64_t>(v); else return static_cast<uint64_t>(v); }
+template <class... A> uint64_t gdi(const char *name, const char *types, A... a) { uint64_t list[] = { argument(a)..., 0 }; return call_module("gdi32.dll", name, types, list); }
+template <class... A> uint64_t user(const char *name, const char *types, A... a) { uint64_t list[] = { argument(a)..., 0 }; return call_module("user32.dll", name, types, list); }
+template <class... A> uint64_t kernel(const char *name, const char *types, A... a) { uint64_t list[] = { argument(a)..., 0 }; return call_module("kernel32.dll", name, types, list); }
+// The bridge's memory for the program, which gets it by a pointer: where a 32-bit program reaches all of it.
+template <class T> T *shown(T *at, size_t size) { return host->narrow && at && size ? static_cast<T *>(host->low(at, size)) : at; }
 // A picture of 32 bits for each pixel, blue first and the top row first, that GDI and native code both draw in.
 struct GdiPicture {
     uint64_t dc = 0, bitmap = 0, before = 0;

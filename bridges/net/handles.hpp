@@ -3,6 +3,7 @@
 //
 // HINTERNETs, and the threads on which asynchronous functions run.
 #pragma once
+#include <cstring>
 #include "net.hpp"
 
 namespace net {
@@ -70,10 +71,22 @@ public:
 void run(std::function<void()> what);
 // Ends all calls into the program, as the process ends.
 void leave_program();
-void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n);
+// `n` is what the program is told of the size of `info`, which is so many bytes.
+void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n, DWORD size);
+inline void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n) { call_status(callback, id, context, status, info, n, n); }
+
+// What a program has with pointers in it, where only its size says what it is: options, and what a callback is told.
+constexpr DWORD POINTER = 8;
+inline DWORD pointer_size() { return host->narrow ? 4 : POINTER; }
+inline uint64_t get_pointer(const void *from, size_t index = 0) { uint64_t v = 0; memcpy(&v, static_cast<const uint8_t *>(from) + index * pointer_size(), pointer_size()); return v; }
+inline void put_pointer(uint64_t v, void *to) { memcpy(to, &v, pointer_size()); }
+// The structure's size in this program; `narrow` is that in a 32-bit one.
+template <class T> DWORD size_in_program(DWORD narrow) { return host->narrow ? narrow : static_cast<DWORD>(sizeof(T)); }
+template <class T> void put_structures(const T *from, void *to, size_t n = 1) { if (host->narrow) host->structures_to_program(mbi::structure_name<T>, from, reinterpret_cast<mbi_addr>(to), n); else memcpy(to, from, n * sizeof(T)); }
 
 // Memory that the program frees with GlobalFree or LocalFree, which are one.
 void *program_memory(size_t n);
+void free_program_memory(void *p);
 template <class C> C *program_text(const std::string &t) {
     auto w = as<C>(t);
     auto *p = static_cast<C *>(program_memory((w.size() + 1) * sizeof(C)));
@@ -85,6 +98,8 @@ uint64_t certificate_context(const std::string &der);           // a PCCERT_CONT
 std::vector<mbi_export> wininet_exports();
 std::vector<mbi_export> cache_exports();
 std::vector<mbi_export> winhttp_exports();
+std::vector<mbi_structure> wininet_structures();
+std::vector<mbi_structure> winhttp_structures();
 bool of_wininet(uint64_t handle);
 
 } // namespace net

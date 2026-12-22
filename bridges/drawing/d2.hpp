@@ -98,7 +98,7 @@ struct MeshCore { static constexpr GUID id = mbi::guid_of("6B0B2C1E-83B0-4C0E-9D
 ID2D1RectangleGeometry *new_rectangle(Root *r, const D2D_RECT &v);
 ID2D1RoundedRectangleGeometry *new_rounded(Root *r, const D2D_ROUNDED_RECT &v);
 ID2D1EllipseGeometry *new_ellipse(Root *r, const D2D_ELLIPSE &v);
-HRESULT new_group(Root *r, UINT mode, void *const *list, UINT count, ID2D1GeometryGroup **out);
+HRESULT new_group(Root *r, UINT mode, ID2D1Geometry *const *list, UINT count, ID2D1GeometryGroup **out);
 HRESULT new_transformed(Root *r, ID2D1Geometry *g, const D2D_MATRIX &by, ID2D1TransformedGeometry **out);
 ID2D1PathGeometry1 *new_path(Root *r);
 HRESULT new_stroke(Root *r, const D2D_STROKE_STYLE_PROPERTIES1 &how, const float *dashes, UINT count, ID2D1StrokeStyle1 **out);
@@ -225,7 +225,7 @@ HRESULT bitmap_of_wic(Root *r, IWICBitmapSource *source, const Properties &how, 
 HRESULT bitmap_of_surface(Root *r, IDXGISurface *surface, const Properties &how, ID2D1Bitmap1 **out);
 UINT surface_options(IDXGISurface *surface);           // what it is good for by its own making
 HRESULT bitmap_of_lock(Root *r, IWICBitmap *b, const Properties &how, ID2D1Bitmap1 **out);
-HRESULT shared_bitmap(Root *r, const GUID &iid, void *data, const Properties *how, ID2D1Bitmap **out);
+HRESULT shared_bitmap(Root *r, const GUID &iid, IUnknown *data, const Properties *how, ID2D1Bitmap **out);
 ID2D1ColorContext *new_color_context(Root *r, UINT space, const BYTE *profile, UINT size);
 HRESULT new_image_source(Root *r, IWICBitmapSource *source, UINT alpha, ID2D1ImageSourceFromWic **out);
 HRESULT new_transformed_source(Root *r, ID2D1ImageSource *s, const D2D_TRANSFORMED_IMAGE_SOURCE &how, ID2D1TransformedImageSource **out);

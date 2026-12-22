@@ -20,6 +20,8 @@ struct Params { float gamma = 1.8f, contrast = 0.5f, gray_contrast = 1, level = 
 IDWriteRenderingParams3 *new_params(const Params &p);
 HRESULT new_analysis(const DWRITE_GLYPH_RUN *run, const CGAffineTransform &to, UINT mode, UINT measuring, UINT antialias, IDWriteGlyphRunAnalysis **out);
 IDWriteGdiInterop1 *new_interop(IDWriteFactory *factory);
+// The present run of one of ours, for the bridge itself.
+const DWRITE_COLOR_GLYPH_RUN1 *color_run(IDWriteColorGlyphRunEnumerator1 *runs);
 HRESULT new_color_runs(float x, float y, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *about, UINT formats, UINT measuring, UINT palette, IDWriteColorGlyphRunEnumerator1 **out);
 
 } // namespace dw

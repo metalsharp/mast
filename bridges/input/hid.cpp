@@ -93,6 +93,28 @@ public:
     }
 };
 
+constexpr uint64_t NO_HANDLE = ~0ull;
+constexpr DWORD PENDING = 997, FOREVER = 0xFFFFFFFF;
+// Memory that the program's own functions work with while they are away, so it is where a 32-bit program reaches it: two
+// OVERLAPPEDs in the program's layout, a number for each, and two reports.
+class Shared {
+    uint8_t *at = nullptr;
+    size_t size;
+public:
+    explicit Shared(size_t report) : size(report) { void *p = nullptr; if (host->allocate(256 + 2 * size, &p) == MBI_OK) at = static_cast<uint8_t *>(p); }
+    ~Shared() { if (at) host->release(at); }
+    Shared(const Shared &) = delete;
+    explicit operator bool() const { return at != nullptr; }
+    uint64_t overlapped(int i) const { return reinterpret_cast<uint64_t>(at + 64 * i); }
+    void event(int i, HANDLE h) const {
+        // Where OVERLAPPED has hEvent.
+        if (host->narrow) { auto v = static_cast<uint32_t>(host->handle_for_program(h)); memcpy(at + 64 * i + 16, &v, 4); }
+        else memcpy(at + 64 * i + 24, &h, 8);
+    }
+    DWORD *number(int i) const { return reinterpret_cast<DWORD *>(at + 128 + 8 * i); }
+    uint8_t *report(int i) const { return at + 256 + size * static_cast<size_t>(i); }
+};
+
 // One opening of a device by the program: the other end of its pipe.
 struct Client {
     std::shared_ptr<Device> device;
@@ -103,47 +125,64 @@ struct Client {
     std::deque<std::vector<uint8_t>> reports;       // those that the program hasn't read: 32, as Windows keeps
     uint64_t hears = 0;
 };
-constexpr uint64_t NO_HANDLE = ~0ull;
-constexpr DWORD PENDING = 997, FOREVER = 0xFFFFFFFF;
-struct OVERLAPPED { uint64_t internal, high, offset, event; };
+// On Windows a write to a device ends when the device has the report. Here it ends when the report is in the pipe, and the
+// client's thread sends it a moment later. So what else a program does with the device first sends a mark after what it wrote,
+// through the same pipe, which is longer than the device's reports, and waits until that thread has come to it.
+struct Mark { char magic[16]; uint64_t number; uint8_t more[]; };
+constexpr char MARK[16] = { 'M', 'a', 's', 't', ' ', 'h', 'i', 'd', ' ', 'm', 'a', 'r', 'k', 1, 2, 3 };
+std::mutex marks_lock;
+std::map<uint64_t, dispatch_semaphore_t> marks;
+uint64_t last_mark = 0;
+// The size of the mark for a device, and of the memory that a report or a mark needs.
+size_t mark_size(const Preparsed &p) { return std::max<size_t>(p.length[OUTPUT] + 1u, sizeof(Mark)); }
+bool is_mark(const uint8_t *r, size_t n, const Preparsed &p) {
+    if (n != mark_size(p) || memcmp(r, MARK, sizeof MARK)) return false;
+    uint64_t number;
+    memcpy(&number, r + offsetof(Mark, number), 8);
+    std::lock_guard g(marks_lock);
+    if (auto m = marks.find(number); m != marks.end()) dispatch_semaphore_signal(m->second);
+    return true;
+}
+bool yes(uint64_t r) { return (r & 0xFFFFFFFF) != 0; }
 void serve(std::unique_ptr<Client> c) {
     auto *p = c->device->info();
-    struct Way { OVERLAPPED o = {}; bool on = false; std::vector<uint8_t> data; DWORD n = 0; } in, out;
-    in.o.event = kernel("CreateEventW", "lpiip", { 0, 1, 0, 0 });
-    out.o.event = kernel("CreateEventW", "lpiip", { 0, 1, 1, 0 });
-    in.data.resize(std::max<size_t>(p->length[OUTPUT], 64));
-    auto done = [&](Way &w) { return kernel("GetOverlappedResult", "ilppi", { c->pipe, reinterpret_cast<uint64_t>(&w.o), reinterpret_cast<uint64_t>(&w.n), 0 }) & 0xFFFFFFFF; };
-    bool on = true;
+    const size_t room = std::max<size_t>({ mark_size(*p), p->length[INPUT], 64 });
+    Shared m(room);
+    // 0 is what the program writes and is read here, 1 what it reads.
+    HANDLE events[2] = { kernel("CreateEventW", "kpiip", { 0, 1, 0, 0 }), kernel("CreateEventW", "kpiip", { 0, 1, 1, 0 }) };
+    bool under_way[2] = {}, on = static_cast<bool>(m);
+    for (int i = 0; on && i < 2; i++) m.event(i, events[i]);
+    auto done = [&](int i) { under_way[i] = false; return yes(kernel("GetOverlappedResult", "ikppi", { c->pipe, m.overlapped(i), reinterpret_cast<uint64_t>(m.number(i)), 0 })); };
     while (on) {
-        if (!in.on) {
-            uint64_t r = kernel("ReadFile", "ilpIpp", { c->pipe, reinterpret_cast<uint64_t>(in.data.data()), in.data.size(), 0, reinterpret_cast<uint64_t>(&in.o) });
-            if (!(r & 0xFFFFFFFF) && host->get_last_error() != PENDING) break;
-            in.on = true;
+        if (!under_way[0]) {
+            if (!yes(kernel("ReadFile", "ikpIpp", { c->pipe, reinterpret_cast<uint64_t>(m.report(0)), room, 0, m.overlapped(0) })) && host->get_last_error() != PENDING) break;
+            under_way[0] = true;
         }
-        if (!out.on) {
+        if (!under_way[1]) {
             std::unique_lock g(c->lock);
             if (!c->reports.empty()) {
-                out.data = std::move(c->reports.front());
+                auto r = std::move(c->reports.front());
                 c->reports.pop_front();
                 g.unlock();
-                uint64_t r = kernel("WriteFile", "ilpIpp", { c->pipe, reinterpret_cast<uint64_t>(out.data.data()), out.data.size(), 0, reinterpret_cast<uint64_t>(&out.o) });
-                if (!(r & 0xFFFFFFFF) && host->get_last_error() != PENDING) break;
-                out.on = true;
+                memcpy(m.report(1), r.data(), std::min(room, r.size()));
+                if (!yes(kernel("WriteFile", "ikpIpp", { c->pipe, reinterpret_cast<uint64_t>(m.report(1)), std::min(room, r.size()), 0, m.overlapped(1) })) && host->get_last_error() != PENDING) break;
+                under_way[1] = true;
             }
         }
-        HANDLE waits[3] = { in.o.event, out.on ? out.o.event : c->ready, c->ready };
-        auto which = static_cast<DWORD>(kernel("WaitForMultipleObjects", "IIpiI", { 2, reinterpret_cast<uint64_t>(waits), 0, c->device->there ? FOREVER : 100 }));
+        HANDLE waits[2] = { events[0], under_way[1] ? events[1] : c->ready };
+        auto which = static_cast<DWORD>(kernel("WaitForMultipleObjects", "II{in:handle*0}iI", { 2, reinterpret_cast<uint64_t>(waits), 0, c->device->there ? FOREVER : 100 }));
         if (which == 0) {
-            if (!done(in)) break;
-            c->device->send(OUTPUT, in.data.data(), in.n);
-            in.on = false;
-        } else if (which == 1 && out.on) { on = done(out); out.on = false; }
-        else if (which == 0x102 && !c->device->there) on = false;
-        else if (which > 1) on = false;
+            if (!done(0)) break;
+            if (!is_mark(m.report(0), *m.number(0), *p)) c->device->send(OUTPUT, m.report(0), *m.number(0));
+        } else if (which == 1) { if (under_way[1]) on = done(1); }
+        else if (which != 0x102 || !c->device->there) on = false;
     }
     unlisten(c->hears);
-    kernel("DisconnectNamedPipe", "il", { c->pipe });
-    for (HANDLE h : { c->pipe, c->ready, in.o.event, out.o.event }) kernel("CloseHandle", "il", { h });
+    // What is still under way ends before its memory goes.
+    kernel("CancelIoEx", "ikp", { c->pipe, 0 });
+    kernel("DisconnectNamedPipe", "ik", { c->pipe });
+    for (int i = 0; m && i < 2; i++) if (under_way[i]) kernel("GetOverlappedResult", "ikppi", { c->pipe, m.overlapped(i), reinterpret_cast<uint64_t>(m.number(i)), 1 });
+    for (HANDLE h : { c->pipe, c->ready, events[0], events[1] }) kernel("CloseHandle", "ik", { h });
 }
 template <class F> void thread(F f) {
     auto *run = new std::function<void()>(std::move(f));
@@ -160,26 +199,48 @@ template <class F> void thread(F f) {
         return nullptr;
     }, run);
 }
+// Waits until the device has what the program wrote to it before with this handle.
+void settle(HANDLE h, const Device &d) {
+    const size_t n = mark_size(*d.info());
+    Shared m(n);
+    if (!m) return;
+    HANDLE event = kernel("CreateEventW", "kpiip", { 0, 1, 0, 0 });
+    // The lowest bit says that a completion port of the program's hears nothing of it.
+    m.event(0, event | 1);
+    auto done = dispatch_semaphore_create(0);
+    uint64_t number;
+    { std::lock_guard g(marks_lock); marks[number = ++last_mark] = done; }
+    memcpy(m.report(0), MARK, sizeof MARK);
+    memcpy(m.report(0) + offsetof(Mark, number), &number, 8);
+    // A handle that can't write has written nothing.
+    if (yes(kernel("WriteFile", "ikpIpp", { h, reinterpret_cast<uint64_t>(m.report(0)), n, 0, m.overlapped(0) })) || (host->get_last_error() == PENDING
+        && yes(kernel("GetOverlappedResult", "ikppi", { h, m.overlapped(0), reinterpret_cast<uint64_t>(m.number(0)), 1 }))))
+        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    { std::lock_guard g(marks_lock); marks.erase(number); }
+    dispatch_release(done);
+    kernel("CloseHandle", "ik", { event });
+}
 HANDLE new_pipe(const Device &d) {
     auto name = widen("\\\\.\\pipe\\" + d.path.substr(4));
     auto *p = d.info();
     // Both ways, overlapped; messages; as many as are wanted.
-    return kernel("CreateNamedPipeW", "lpIIIIIIp", { reinterpret_cast<uint64_t>(name.c_str()), 3 | 0x40000000, 4, 255, 32u * std::max<WORD>(p->length[INPUT], 1), 4096, 0, 0 });
+    return kernel("CreateNamedPipeW", "kWIIIIIIp", { reinterpret_cast<uint64_t>(name.c_str()), 3 | 0x40000000, 4, 255, 32u * std::max<WORD>(p->length[INPUT], 1), 4096, 0, 0 });
 }
 void accept(std::shared_ptr<Device> d, HANDLE pipe) {
     thread([d, first = pipe] {
         HANDLE pipe = first;
-        OVERLAPPED o = {};
-        o.event = kernel("CreateEventW", "lpiip", { 0, 1, 0, 0 });
-        while (pipe != NO_HANDLE && d->there) {
-            bool on = (kernel("ConnectNamedPipe", "ilp", { pipe, reinterpret_cast<uint64_t>(&o) }) & 0xFFFFFFFF) != 0;
+        Shared m(0);
+        HANDLE event = kernel("CreateEventW", "kpiip", { 0, 1, 0, 0 });
+        if (m) m.event(0, event);
+        while (m && pipe != NO_HANDLE && d->there) {
+            bool on = yes(kernel("ConnectNamedPipe", "ikp", { pipe, m.overlapped(0) }));
             if (!on) {
                 uint32_t e = host->get_last_error();
                 if (e == PENDING) {
                     // Until the device goes: nobody can open it any more then.
-                    while (d->there && (kernel("WaitForSingleObject", "IlI", { o.event, 100 }) & 0xFFFFFFFF) == 0x102) {}
-                    DWORD n;
-                    on = d->there && (kernel("GetOverlappedResult", "ilppi", { pipe, reinterpret_cast<uint64_t>(&o), reinterpret_cast<uint64_t>(&n), 1 }) & 0xFFFFFFFF) != 0;
+                    while (d->there && (kernel("WaitForSingleObject", "IkI", { event, 100 }) & 0xFFFFFFFF) == 0x102) {}
+                    if (!d->there) kernel("CancelIoEx", "ikp", { pipe, 0 });
+                    on = yes(kernel("GetOverlappedResult", "ikppi", { pipe, m.overlapped(0), reinterpret_cast<uint64_t>(m.number(0)), 1 })) && d->there;
                 } else on = e == 535;     // ERROR_PIPE_CONNECTED: it came first
             }
             if (!on) break;
@@ -187,7 +248,7 @@ void accept(std::shared_ptr<Device> d, HANDLE pipe) {
             auto c = std::make_unique<Client>();
             c->device = d;
             c->pipe = pipe;
-            c->ready = kernel("CreateEventW", "lpiip", { 0, 0, 0, 0 });
+            c->ready = kernel("CreateEventW", "kpiip", { 0, 0, 0, 0 });
             c->bell = Waitable(c->ready);
             Client *raw = c.get();
             c->hears = listen([raw, d](Device &from, const uint8_t *r, size_t n) {
@@ -198,13 +259,13 @@ void accept(std::shared_ptr<Device> d, HANDLE pipe) {
             thread([p = std::make_shared<std::unique_ptr<Client>>(std::move(c))] { serve(std::move(*p)); });
             pipe = next;
         }
-        if (pipe != NO_HANDLE) kernel("CloseHandle", "il", { pipe });
-        kernel("CloseHandle", "il", { o.event });
+        if (pipe != NO_HANDLE) kernel("CloseHandle", "ik", { pipe });
+        kernel("CloseHandle", "ik", { event });
     });
 }
 
 // Tells windows that the devices changed: WM_DEVICECHANGE with DBT_DEVNODES_CHANGED.
-void announce() { if (mbi_addr f = program_function("user32.dll", "PostMessageW")) { uint64_t a[] = { 0xFFFF, 0x219, 7, 0 }; host->call_program(f, "ilIll", a); } }
+void announce() { if (mbi_addr f = program_function("user32.dll", "PostMessageW")) { uint64_t a[] = { 0xFFFF, 0x219, 7, 0 }; host->call_program(f, "ikIZz", a); } }
 std::atomic<bool> started{false};
 
 void add(std::shared_ptr<Device> d) {
@@ -444,25 +505,25 @@ namespace {
 // hid.dll. A handle's device is found by the name of its pipe.
 std::shared_ptr<Device> of(HANDLE h) {
     struct { DWORD size; WCHAR name[300]; } n = {};
-    if (!(kernel("GetFileInformationByHandleEx", "ilipI", { h, 2, reinterpret_cast<uint64_t>(&n), sizeof n - 2 }) & 0xFFFFFFFF)) return nullptr;
+    if (!(kernel("GetFileInformationByHandleEx", "iki{out:u8*3}I", { h, 2, reinterpret_cast<uint64_t>(&n), sizeof n - 2 }) & 0xFFFFFFFF)) return nullptr;
     return by_path(narrow(n.name));
 }
 struct ATTRIBUTES { DWORD size; WORD vendor, product, version; };
 BYTE no(DWORD e) { host->set_last_error(e); return 0; }
 void HidD_GetHidGuid(GUID *out) { start(); if (out) *out = mbi::guid_of("4D1E55B2-F16F-11CF-88CB-001111000030"); }
 BYTE HidD_GetAttributes(HANDLE h, ATTRIBUTES *out) { auto d = of(h); if (!d || !out) return no(6); *out = { sizeof *out, d->vendor, d->model, d->version }; return 1; }
-BYTE HidD_GetPreparsedData(HANDLE h, void **out) {
+BYTE HidD_GetPreparsedData(HANDLE h, mbi::out<void *> out) {
     auto d = of(h);
     if (!d || !out) return no(6);
     static const mbi_addr heap = program_function("kernel32.dll", "LocalAlloc");
     uint64_t a[] = { 0, d->preparsed.size() };
-    auto *p = reinterpret_cast<void *>(host->call_program(heap, "lIl", a));
+    auto *p = reinterpret_cast<void *>(host->call_program(heap, "pIZ", a));
     if (!p) return no(8);
     memcpy(p, d->preparsed.data(), d->preparsed.size());
     *out = p;
     return 1;
 }
-BYTE HidD_FreePreparsedData(void *p) { if (!check(p)) return no(87); kernel("LocalFree", "ll", { reinterpret_cast<uint64_t>(p) }); return 1; }
+BYTE HidD_FreePreparsedData(void *p) { if (!check(p)) return no(87); kernel("LocalFree", "pp", { reinterpret_cast<uint64_t>(p) }); return 1; }
 BYTE string(HANDLE h, std::string Device::*which, void *out, ULONG size) {
     auto d = of(h);
     if (!d) return no(6);
@@ -478,8 +539,8 @@ BYTE HidD_GetProductString(HANDLE h, void *o, ULONG n) { return string(h, &Devic
 BYTE HidD_GetSerialNumberString(HANDLE h, void *o, ULONG n) { return string(h, &Device::serial, o, n); }
 BYTE HidD_GetIndexedString(HANDLE h, ULONG i, void *o, ULONG n) { return i == 1 ? HidD_GetManufacturerString(h, o, n) : i == 2 ? HidD_GetProductString(h, o, n) : i == 3 ? HidD_GetSerialNumberString(h, o, n) : no(87); }
 BYTE HidD_GetPhysicalDescriptor(HANDLE, void *, ULONG) { return no(1); }
-BYTE give(HANDLE h, int type, const uint8_t *r, ULONG n) { auto d = of(h); return !d ? no(6) : !r || !n ? no(87) : d->send(type, r, n) ? 1 : no(31); }
-BYTE take(HANDLE h, int type, uint8_t *r, ULONG n) { auto d = of(h); return !d ? no(6) : !r || !n ? no(87) : d->get(type, r, n) ? 1 : no(31); }
+BYTE give(HANDLE h, int type, const uint8_t *r, ULONG n) { auto d = of(h); if (d) settle(h, *d); return !d ? no(6) : !r || !n ? no(87) : d->send(type, r, n) ? 1 : no(31); }
+BYTE take(HANDLE h, int type, uint8_t *r, ULONG n) { auto d = of(h); if (d) settle(h, *d); return !d ? no(6) : !r || !n ? no(87) : d->get(type, r, n) ? 1 : no(31); }
 BYTE HidD_GetFeature(HANDLE h, uint8_t *r, ULONG n) { return take(h, FEATURE, r, n); }
 BYTE HidD_SetFeature(HANDLE h, const uint8_t *r, ULONG n) { return give(h, FEATURE, r, n); }
 BYTE HidD_GetInputReport(HANDLE h, uint8_t *r, ULONG n) { return take(h, INPUT, r, n); }
@@ -491,9 +552,9 @@ BYTE HidD_FlushQueue(HANDLE h) {
     char gone[256];
     DWORD left = 0, got = 0;
     // What waits in the pipe is read and forgotten.
-    while (kernel("PeekNamedPipe", "ilpIppp", { h, 0, 0, 0, reinterpret_cast<uint64_t>(&left), 0 }) & 0xFFFFFFFF && left) {
+    while (kernel("PeekNamedPipe", "ikpIp{out:u32}p", { h, 0, 0, 0, reinterpret_cast<uint64_t>(&left), 0 }) & 0xFFFFFFFF && left) {
         auto d = of(h);
-        if (!(kernel("ReadFile", "ilpIpp", { h, reinterpret_cast<uint64_t>(gone), std::min<size_t>(sizeof gone, d->info()->length[INPUT]), reinterpret_cast<uint64_t>(&got), 0 }) & 0xFFFFFFFF) || !got) break;
+        if (!(kernel("ReadFile", "ik{out:u8*2}I{out:u32}p", { h, reinterpret_cast<uint64_t>(gone), std::min<size_t>(sizeof gone, d->info()->length[INPUT]), reinterpret_cast<uint64_t>(&got), 0 }) & 0xFFFFFFFF) || !got) break;
     }
     return 1;
 }

@@ -16,12 +16,12 @@ class Unknowns final : public Object<IEnumUnknown> {
     size_t at = 0;
 public:
     explicit Unknowns(std::vector<Ref<IUnknown>> a, size_t at = 0) : all(std::move(a)), at(at) {}
-    HRESULT Next(ULONG n, IUnknown **out, ULONG *fetched) override {
+    HRESULT Next(ULONG n, mbi::out<IUnknown *, mbi::times(1)> out, ULONG *fetched) override {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         ULONG i = 0;
         for (; i < n && at < all.size(); i++, at++) {
-            out[i] = Ref<IUnknown>(all[at]).give();
-            host->expose_object(out[i], &mbi::interface<IUnknown>);
+            out.to[i] = Ref<IUnknown>(all[at]).give();
+            host->expose_object(out.to[i], &mbi::interface<IUnknown>);
         }
         if (fetched) *fetched = i;
         return i == n ? S_OK : S_FALSE;
@@ -33,15 +33,15 @@ public:
 
 // All of an open file of the program's.
 static HRESULT read_file(HANDLE file, Bytes &out) {
-    auto kernel = [](const char *name, std::initializer_list<uint64_t> a) { return static_cast<uint32_t>(call_module("kernel32.dll", name, a.begin(), a.size())); };
-    if (!kernel("SetFilePointerEx", { file, 0, 0, 0 })) return hr(0x80070006);
+    if (!static_cast<uint32_t>(kernel("SetFilePointerEx", "ikLpI", file, 0, 0, 0))) return hr(0x80070006);
+    // The program's function reads into memory that it reaches.
+    Reachable part(0x100000);
+    if (part.empty()) return E_OUTOFMEMORY;
     for (;;) {
-        size_t had = out.size();
-        out.resize(had + 0x100000);
         uint32_t got = 0;
-        if (!kernel("ReadFile", { file, reinterpret_cast<uint64_t>(out.data() + had), 0x100000, reinterpret_cast<uint64_t>(&got), 0 })) return hr(0x80070005);
-        out.resize(had + std::min(got, 0x100000u));
+        if (!static_cast<uint32_t>(kernel("ReadFile", "ikpI{out:u32}p", file, part.data(), 0x100000, &got, 0))) return hr(0x80070005);
         if (!got) return S_OK;
+        out.insert(out.end(), part.data(), part.data() + std::min(got, 0x100000u));
     }
 }
 static HRESULT too_large(UINT w, UINT h, const Format &f) { return static_cast<uint64_t>(stride_of(f, w) + 3) * h > 0xFFFFFFFF ? INTSAFE_E_ARITHMETIC_OVERFLOW : S_OK; }
@@ -50,12 +50,12 @@ class ImagingFactory final : public Object<IWICImagingFactory2> {
     void *other(const GUID &iid) override { no_interface("IWICImagingFactory", iid); return nullptr; }
     static HRESULT open(IStream *s, UINT cache, IWICBitmapDecoder **out) {
         uint64_t was = 0;
-        s->Seek(0, 1, &was);
-        s->Seek(0, 0, nullptr);
+        s->Seek(0, 1, { &was });
+        s->Seek(0, 0, { nullptr });
         uint8_t head[32] = {};
         ULONG n = 0;
-        HRESULT r = s->Read(head, sizeof head, &n);
-        s->Seek(static_cast<int64_t>(was), 0, nullptr);
+        HRESULT r = s->Read({ head }, sizeof head, { &n });
+        s->Seek(static_cast<int64_t>(was), 0, { nullptr });
         if (r < 0) return r;
         const Codec *c = codec_for(head, n);
         if (!c) { say(MBI_LOG_INFO, "no decoder for a file that begins with %02x %02x %02x %02x", head[0], head[1], head[2], head[3]); return WINCODEC_ERR_COMPONENTNOTFOUND; }
@@ -136,8 +136,8 @@ public:
             UINT size = 0, stride = 0;
             BYTE *at = nullptr;
             l->GetStride(&stride);
-            l->GetDataPointer(&size, &at);
-            if (HRESULT r = source->CopyPixels(part, stride, size, at); r < 0) return r;
+            l->GetDataPointer(&size, { &at });
+            if (HRESULT r = source->CopyPixels(part, stride, size, { at }); r < 0) return r;
         }
         if (f->kind == Indexed) { Ref<IWICPalette> p(new_palette({})); if (source->CopyPalette(p.get()) >= 0) b->SetPalette(p.get()); }
         *out = b.give();
@@ -178,22 +178,24 @@ public:
         UINT own = 0, n = 0;
         BYTE *at = nullptr;
         l->GetStride(&own);
-        l->GetDataPointer(&n, &at);
+        l->GetDataPointer(&n, { &at });
         for (size_t y = 0; y < h; y++) memcpy(at + y * own, from + y * stride, row);
         l->Release();
         return give(out, b);
     }
     // GDI's bitmaps, as their 32 bits.
     static HRESULT gdi_pixels(uint64_t bitmap, UINT &w, UINT &h, uint16_t &bits, Bytes &out) {
-        struct { int32_t type, width, height, stride; uint16_t planes, bits; void *at; } info = {};
-        if (!gdi("GetObjectW", bitmap, 32, reinterpret_cast<uint64_t>(&info)) || info.width <= 0 || !info.height) return hr(0x80070006);
+        GdiBitmap info = {};
+        if (!static_cast<uint32_t>(gdi("GetObjectW", "iki{out:GdiBitmap}", bitmap, host->narrow ? 24 : 32, &info)) || info.width <= 0 || !info.height) return hr(0x80070006);
         w = static_cast<UINT>(info.width);
         h = static_cast<UINT>(std::abs(info.height));
         bits = info.bits;
-        out.resize(static_cast<size_t>(w) * h * 4);
+        Reachable pixels(static_cast<size_t>(w) * h * 4);
+        if (pixels.empty()) return E_OUTOFMEMORY;
         struct { uint32_t size; int32_t width, height; uint16_t planes, bits; uint32_t compression, image, x, y, used, important, colors[256]; } head = { 40, info.width, -static_cast<int32_t>(h), 1, 32, 0, 0, 0, 0, 0, 0, {} };
-        uint64_t dc = gdi("CreateCompatibleDC", 0), got = gdi("GetDIBits", dc, bitmap, 0, h, reinterpret_cast<uint64_t>(out.data()), reinterpret_cast<uint64_t>(&head), 0);
-        gdi("DeleteDC", dc);
+        uint64_t dc = gdi("CreateCompatibleDC", "kk", 0), got = gdi("GetDIBits", "ikkIIp{io:u32*=266}I", dc, bitmap, 0, h, pixels.data(), &head, 0);
+        gdi("DeleteDC", "ik", dc);
+        out.assign(pixels.data(), pixels.data() + pixels.size());
         return static_cast<uint32_t>(got) ? S_OK : E_FAIL;
     }
     HRESULT CreateBitmapFromHBITMAP(HANDLE bitmap, HANDLE, UINT alpha, IWICBitmap **out) override {
@@ -209,15 +211,15 @@ public:
     HRESULT CreateBitmapFromHICON(HANDLE icon, IWICBitmap **out) override {
         if (!out || !icon) return E_INVALIDARG;
         *out = nullptr;
-        struct { int32_t icon; uint32_t x, y; uint64_t mask, color; } info = {};
-        if (!static_cast<uint32_t>(user("GetIconInfo", icon, reinterpret_cast<uint64_t>(&info)))) return hr(0x8007057A);
+        GdiIcon info = {};
+        if (!static_cast<uint32_t>(user("GetIconInfo", "ik{out:GdiIcon}", icon, &info))) return hr(0x8007057A);
         UINT w = 0, h = 0, mw = 0, mh = 0;
         uint16_t bits = 0;
         Bytes b, mask;
         HRESULT r = info.color ? gdi_pixels(info.color, w, h, bits, b) : E_FAIL;
         gdi_pixels(info.mask, mw, mh, bits, mask);
-        gdi("DeleteObject", info.mask);
-        if (info.color) gdi("DeleteObject", info.color);
+        gdi("DeleteObject", "ik", info.mask);
+        if (info.color) gdi("DeleteObject", "ik", info.color);
         if (r < 0) return r;
         bool alpha = false;
         for (size_t i = 3; i < b.size(); i += 4) alpha |= b[i] != 0;
@@ -293,13 +295,12 @@ static HRESULT bitmap_from_section_ex(UINT w, UINT h, const GUID &format, HANDLE
     const Format *f = format_of(format);
     if (!f) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     // A copy: what the program writes into the section later doesn't show.
-    uint64_t size = static_cast<uint64_t>(stride) * h, a[] = { section, 4, 0, 0, 0 };
-    auto *view = reinterpret_cast<const uint8_t *>(call_module("kernel32.dll", "MapViewOfFile", a, 5));
+    uint64_t size = static_cast<uint64_t>(stride) * h;
+    auto *view = reinterpret_cast<const uint8_t *>(kernel("MapViewOfFile", "pkIIIZ", section, 4, 0, 0, 0));
     if (!view) return hr(0x80070006);
     Ref<ImagingFactory> factory(new ImagingFactory);
     HRESULT r = size > 0xFFFFFFFF ? INTSAFE_E_ARITHMETIC_OVERFLOW : factory->CreateBitmapFromMemory(w, h, format, stride, static_cast<UINT>(size), view + at, out);
-    uint64_t b[] = { reinterpret_cast<uint64_t>(view) };
-    call_module("kernel32.dll", "UnmapViewOfFile", b, 1);
+    kernel("UnmapViewOfFile", "ip", view);
     return r;
 }
 static HRESULT bitmap_from_section(UINT w, UINT h, const GUID &format, HANDLE section, UINT stride, UINT at, IWICBitmap **out) { return bitmap_from_section_ex(w, h, format, section, stride, at, 0, out); }
@@ -342,7 +343,7 @@ static HRESULT content_size(const GUID &, IUnknown *, uint64_t *) { MISSING("WIC
 // A method as a function.
 template <auto M> struct Method;
 template <class C, class R, class... A, R (C::*M)(A...)> struct Method<M> { static R call(C *self, A... a) { return (self->*M)(a...); } };
-static HRESULT lock_pointer(IWICBitmapLock *l, UINT *size, BYTE **at) { return l->GetDataPointer(size, at); }
+static HRESULT lock_pointer(IWICBitmapLock *l, UINT *size, mbi::out<BYTE *> at) { return l->GetDataPointer(size, at); }
 static HRESULT create_color_context(IWICImagingFactory *f, IWICColorContext **out) { return f->CreateColorContext(out); }
 static HRESULT create_color_transform(IWICColorTransform **out) { if (!out) return E_INVALIDARG; *out = new_color_transform(); return S_OK; }
 static HRESULT set_encoder_format(IWICBitmapSource *source, IWICPalette *palette, IWICBitmapFrameEncode *frame, IWICBitmapSource **out) {
