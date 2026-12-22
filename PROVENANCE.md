@@ -2334,6 +2334,7 @@ Besides the pages:
 | `GetTabbedTextExtentW` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-gettabbedtextextentw) | – | Waits | Waits |
 | `GetTempFileNameA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettempfilenamea) | 5 fields | Waits | Waits |
 | `GetTempFileNameW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettempfilenamew) | – | Waits | Waits |
+| `GetTempPath2A` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppath2a) | – | Waits | Waits |
 | `GetTempPath2W` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppath2w) | – | Waits | Waits |
 | `GetTempPathA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppatha) | 2 fields | Waits | Waits |
 | `GetTempPathW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppathw) | – | Waits | Waits |

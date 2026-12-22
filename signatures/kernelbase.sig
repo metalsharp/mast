@@ -263,6 +263,7 @@ GetShortPathNameW u32(wstr,ptr,u32) partial
 GetTempPathW u32(u32,ptr) implemented
 GetTempPathA u32(u32,ptr) implemented
 GetTempPath2W u32(u32,ptr) implemented
+GetTempPath2A u32(u32,ptr) implemented
 GetTempFileNameW u32(wstr,wstr,u32,ptr) implemented
 GetTempFileNameA u32(str,str,u32,ptr) implemented
 GetDriveTypeW u32(wstr) implemented
