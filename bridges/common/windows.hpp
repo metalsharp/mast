@@ -5,6 +5,7 @@
 // From Microsoft's public documentation of each type.
 #pragma once
 #include <atomic>
+#include <cstdlib>
 #include <string>
 #include "../../include/mbi.hpp"
 
@@ -16,8 +17,16 @@ using UINT = uint32_t;
 using LONG = int32_t;
 using ULONG = uint32_t;
 using BYTE = uint8_t;
-using HANDLE = uint64_t;
-using HWND = uint64_t;
+// A HANDLE, an HWND, an HMODULE and their like: a number for the bridge, and a handle in the types of functions, for 32-bit
+// programs.
+struct HANDLE {
+    uint64_t value;
+    HANDLE() = default;
+    constexpr HANDLE(uint64_t value) : value(value) {}
+    constexpr operator uint64_t() const { return value; }
+};
+template <> inline constexpr bool mbi::is_handle<HANDLE> = true;
+using HWND = HANDLE;
 using WCHAR = char16_t;
 using GUID = mbi::guid;
 using REFERENCE_TIME = int64_t;        // units of 100 ns
@@ -132,6 +141,48 @@ public:
     ~Waitable() { if (o) host->object_close(o); }
     explicit operator bool() const { return o != nullptr; }
     void set() const { if (o) host->event_set(o); }
+};
+
+// Memory that the program works with by a pointer that a function gave it: where a 32-bit program reaches it. What it grows
+// by is zero.
+class Reachable {
+    uint8_t *at = nullptr;
+    size_t used = 0, room = 0;
+    void let_go() { if (host->narrow) { if (at) host->release(at); } else free(at); }
+public:
+    Reachable() = default;
+    explicit Reachable(size_t size) { resize(size); }
+    Reachable(Reachable &&r) noexcept : at(std::exchange(r.at, nullptr)), used(std::exchange(r.used, 0)), room(std::exchange(r.room, 0)) {}
+    Reachable &operator=(Reachable r) noexcept { std::swap(at, r.at); std::swap(used, r.used); std::swap(room, r.room); return *this; }
+    ~Reachable() { let_go(); }
+    // What is there stays, though not always at the same place. Whether there was memory for it.
+    bool resize(size_t size) {
+        if (size > room) {
+            void *now = nullptr;
+            if (host->narrow) host->allocate(size, &now); else now = calloc(1, size);
+            if (!now) return false;
+            if (used) memcpy(now, at, used);
+            let_go();
+            at = static_cast<uint8_t *>(now);
+            room = size;
+        } else if (size > used) memset(at + used, 0, size - used);
+        used = size;
+        return true;
+    }
+    void clear() { used = 0; }
+    uint8_t *data() const { return at; }
+    size_t size() const { return used; }
+    bool empty() const { return !used; }
+};
+// A described structure of the program's, where a function's types can't say that it is one. `give` writes it back.
+template <class T> class Given {
+    T *p;
+    mbi_addr at;
+public:
+    explicit Given(void *program) : p(static_cast<T *>(program)), at(reinterpret_cast<mbi_addr>(program)) { if (host->narrow && p) p = static_cast<T *>(host->structures_from_program(mbi::structure_name<T>, at, 1)); }
+    explicit operator bool() const { return p != nullptr; }
+    T *operator->() const { return p; }
+    void give() const { if (host->narrow && p) host->structures_to_program(mbi::structure_name<T>, p, at, 1); }
 };
 
 // Memory that the program frees with CoTaskMemFree.

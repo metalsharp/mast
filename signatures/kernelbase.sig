@@ -232,10 +232,6 @@ GetFileAttributesA u32(str) implemented
 GetFileAttributesExW bool(wstr,u32,ptr) implemented
 GetCompressedFileSizeW u32(wstr,ptr) implemented
 GetCompressedFileSizeA u32(str,ptr) implemented
-FindFirstChangeNotificationW handle(wstr,bool,u32) partial
-FindFirstChangeNotificationA handle(str,bool,u32) partial
-FindNextChangeNotification bool(handle) partial
-FindCloseChangeNotification bool(handle) implemented
 GetFileAttributesExA bool(str,u32,ptr) implemented
 SetFileAttributesW bool(wstr,u32) partial
 SetFileAttributesA bool(str,u32) partial
@@ -510,10 +506,6 @@ RtlCompareMemory = ntdll.RtlCompareMemory
 DebugBreak = ntdll.DbgBreakPoint
 
 module k_base securitybaseapi
-OpenProcessToken bool(handle,u32,ptr) partial processthreadsapi
-AdjustTokenPrivileges bool(handle,bool,ptr,u32,ptr,ptr) partial
-LookupPrivilegeValueW bool(wstr,wstr,ptr) partial winbase
-LookupPrivilegeValueA bool(str,str,ptr) partial winbase
 GetLargePageMinimum u64() implemented memoryapi
 
 module k_files fileapi
@@ -523,6 +515,8 @@ SetFileApisToOEM void() partial
 SetFileApisToANSI void() implemented
 AreFileApisANSI bool() partial
 MoveFileWithProgressW bool(wstr,wstr,ptr,ptr,u32) partial winbase
+MoveFileTransactedW bool(wstr,wstr,ptr,ptr,u32,handle) partial winbase
+DeleteFileTransactedW bool(wstr,handle) partial winbase
 FindFirstStreamW handle(wstr,u32,ptr,u32) implemented
 FindNextStreamW bool(handle,ptr) implemented
 
@@ -563,7 +557,6 @@ QueryFullProcessImageNameA bool(handle,u32,ptr,ptr) implemented
 module k_base psapi
 module k_files winbase
 CreateSymbolicLinkW u8(wstr,wstr,u32) stub 0 1314
-ReadDirectoryChangesW bool(handle,ptr,u32,bool,u32,ptr,ptr,ptr) stub 0 1
 module k_files fileapi
 
 module thread_api processthreadsapi
@@ -971,6 +964,11 @@ GetProcessPriorityBoost bool(handle,ptr) implemented
 QueryProcessCycleTime bool(handle,ptr) partial realtimeapiset
 IsWow64Process2 bool(handle,ptr,ptr) implemented wow64apiset
 IsWow64GuestMachineSupported u32(u16,ptr) implemented wow64apiset
+Wow64DisableWow64FsRedirection bool(ptr) implemented wow64apiset
+Wow64RevertWow64FsRedirection bool(ptr) implemented wow64apiset
+Wow64EnableWow64FsRedirection u8(u8) implemented winbase
+GetSystemWow64DirectoryW u32(ptr,u32) implemented wow64apiset
+GetSystemWow64DirectoryA u32(ptr,u32) implemented wow64apiset
 Wow64GetThreadContext bool(handle,ptr) partial wow64apiset
 Wow64SetThreadContext bool(handle,ptr) partial wow64apiset
 Wow64SuspendThread u32(handle) implemented wow64apiset
@@ -1166,3 +1164,20 @@ module k_volumes winbase
 FindFirstVolumeA handle(ptr,u32) implemented
 FindNextVolumeA bool(handle,ptr,u32) implemented
 GetVolumePathNamesForVolumeNameA bool(str,ptr,u32,ptr) implemented
+
+module changes fileapi
+FindFirstChangeNotificationW handle(wstr,bool,u32) implemented
+FindFirstChangeNotificationA handle(str,bool,u32) implemented
+FindNextChangeNotification bool(handle) implemented
+FindCloseChangeNotification bool(handle) implemented
+ReadDirectoryChangesW bool(handle,ptr,u32,bool,u32,ptr,ptr,ptr) partial
+
+module k_misc appmodel
+AppPolicyGetProcessTerminationMethod i32(handle,ptr) implemented
+AppPolicyGetThreadInitializationType i32(handle,ptr) implemented
+
+module token securitybaseapi
+OpenProcessToken bool(handle,u32,ptr) partial processthreadsapi
+AdjustTokenPrivileges bool(handle,bool,ptr,u32,ptr,ptr) implemented
+LookupPrivilegeValueW bool(wstr,wstr,ptr) implemented winbase
+LookupPrivilegeValueA bool(str,str,ptr) implemented winbase

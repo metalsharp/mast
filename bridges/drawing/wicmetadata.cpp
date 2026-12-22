@@ -152,10 +152,10 @@ class Strings final : public Object<IEnumString> {
     size_t at = 0;
 public:
     explicit Strings(std::vector<std::u16string> a, size_t at = 0) : all(std::move(a)), at(at) {}
-    HRESULT Next(ULONG n, WCHAR **out, ULONG *fetched) override {
+    HRESULT Next(ULONG n, mbi::out<WCHAR *, mbi::times(1)> out, ULONG *fetched) override {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         ULONG i = 0;
-        for (; i < n && at < all.size(); i++) out[i] = task_text(all[at++]);
+        for (; i < n && at < all.size(); i++) out.to[i] = task_text(all[at++]);
         if (fetched) *fetched = i;
         return i == n ? S_OK : S_FALSE;
     }
@@ -185,7 +185,7 @@ public:
         if (!actual) return E_INVALIDARG;
         return give_text(at.empty() ? u"/" : at, room, to, actual);
     }
-    HRESULT GetMetadataByName(const WCHAR *name, PROPVARIANT *value) override {
+    HRESULT GetMetadataByName(const WCHAR *name, mbi::io<PROPVARIANT> value) override {
         if (!name) return E_INVALIDARG;
         std::lock_guard hold(tree);
         std::u16string q = path_of(*m, name);

@@ -1,7 +1,7 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# tables.py TABLES OUT.cpp: a Windows program that compares the interfaces of the bridge, as tables.cpp wrote them, with
+# tables.py TABLES OUT.cpp [NAMES [BITS]]: a Windows program that compares the interfaces of the bridge, as tables.cpp wrote them, with
 # what the headers of the compiler say of each: its IID, and of each method its place in the vtable and its arguments.
 # The headers are only compiled against. An interface that they don't have is counted, and named.
 #
@@ -13,12 +13,19 @@ interfaces = []
 for line in open(sys.argv[1]):
     word = line.split()
     if word[0] == 'interface': interfaces.append((word[1], word[2], []))
-    if word[0] == 'method': interfaces[-1][2].append((word[1], int(word[2]), word[3]))
+    # This handle is a number in the headers.
+    if word[0] == 'method': interfaces[-1][2].append((word[1], int(word[2]), word[3].replace('k', 'Z') if word[1] == 'CreateDecoderFromFileHandle' else word[3]))
 
+bits = int(sys.argv[4]) if len(sys.argv) > 4 else 64
 # Mast's types as a list of arguments, without the object, and as the text that the program makes of the headers' types.
-def parts(types): return re.findall(r's\d+;|[FD]\d|.', types)
+# Whatever is described in braces goes by a pointer.
+def parts(types): return re.findall(r's\d+;|[FD]\d|.', re.sub(r'\{[^}]*\}|[SW]', 'p', types))
 # Whatever has 64 bits without being a double goes the same way.
-def plain(p): return {'o': 'p', 'O': 'p', 'Q': 'p', 'q': 'p', 'c': 'p', 'i': 'I', 'h': 'H', 'b': 'B', 'l': 'p', 'L': 'p', 'F2': 'p', 's8;': 'p'}.get(p, p)
+def plain(p):
+    alike = {'o': 'p', 'O': 'p', 'Q': 'p', 'q': 'p', 'c': 'p', 'k': 'p', 'i': 'I', 'h': 'H', 'b': 'B'}
+    # In 32-bit programs a structure's words and a number of 64 bits are apart from pointers.
+    if bits == 32: return (alike | {'z': 'I', 'Z': 'I', 'l': 'L', 'F2': 's8;'}).get(p, p)
+    return (alike | {'z': 'p', 'Z': 'p', 'l': 'p', 'L': 'p', 'F2': 'p', 's8;': 'p'}).get(p, p)
 # Names that the headers spell in another way than the documentation.
 spelled = {'DoesSupportChromakey': 'DoesSupportChromaKey'}
 
@@ -41,8 +48,9 @@ template <class T> std::string letter() {
     else if constexpr (std::is_enum_v<U>) return "I";
     else if constexpr (std::is_same_v<U, float>) return "f";
     else if constexpr (std::is_same_v<U, double>) return "d";
-    else if constexpr (std::is_integral_v<U>) return sizeof(U) == 1 ? "B" : sizeof(U) == 2 ? "H" : sizeof(U) == 4 ? "I" : "p";
-    else if constexpr (sizeof(U) == 8) return "p";
+    else if constexpr (std::is_same_v<U, LARGE_INTEGER> || std::is_same_v<U, ULARGE_INTEGER>) return sizeof(void *) == 4 ? "L" : "p";
+    else if constexpr (std::is_integral_v<U>) return sizeof(U) == 1 ? "B" : sizeof(U) == 2 ? "H" : sizeof(U) == 4 ? "I" : sizeof(void *) == 4 ? "L" : "p";
+    else if constexpr (sizeof(U) == 8 && sizeof(void *) == 8) return "p";
     else return "s" + std::to_string(sizeof(U)) + ";";
 }
 struct Found { long slot; std::string types; };
@@ -50,7 +58,7 @@ template <class M, class R, class... A> Found found(M m) {
     long long bits[2] = {};
     memcpy(bits, &m, sizeof m);
     Found f;
-    f.slot = bits[0] & 1 ? (long)(bits[0] / 8) : -1;
+    f.slot = bits[0] & 1 ? (long)((size_t)bits[0] / sizeof(void *)) : -1;
     f.types = letter<R>() + "p";
     ((f.types += letter<A>()), ...);
     return f;
@@ -112,8 +120,8 @@ for name, iid, methods in interfaces:
         result, arguments = p[0], p[2:]
         text = ''.join(plain(x) for x in p)
         # The arguments as a pattern, which picks one of several methods with a name.
-        def pattern(args): return ', '.join('A%d' % i + (' *' if a in 'poOQc' else ' &' if a == 'q' else '') for i, a in enumerate(args))
-        def names(args): return ', '.join('A%d' % i + (' *' if a in 'poOQc' else ' &' if a == 'q' else '') for i, a in enumerate(args))
+        def pattern(args): return ', '.join('A%d' % i + (' *' if a in 'poOQck' else ' &' if a == 'q' else '') for i, a in enumerate(args))
+        def names(args): return ', '.join('A%d' % i + (' *' if a in 'poOQck' else ' &' if a == 'q' else '') for i, a in enumerate(args))
         k = 'm%d' % slot
         given = exact.get((name, base), '')
         for tail in ('', ' const'):

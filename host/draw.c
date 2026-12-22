@@ -9,12 +9,13 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
 #include <ImageIO/ImageIO.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
-enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE, G_OUTLINE = 13 };
+enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE, G_OUTLINE = 13, G_FONT_FILE, G_FONT_FILES, G_FONT_ROOT };
 
 // Where drawing goes: 32-bit pixels (B, G, R, then a byte GDI leaves 0), clipped to rectangles of device
 // coordinates, each left, top, right and bottom.
@@ -694,6 +695,59 @@ static void outline_part(void *info, const CGPathElement *e) {
     for (int i = 0; i < count; i++) { o->to[o->n++] = llround(e->points[i].x * 65536); o->to[o->n++] = llround(e->points[i].y * 65536); }
 }
 
+// The Mac's font files, as C:\Windows\Fonts has them: by their own names, and those that programs open by the names of
+// Windows' own by these too.
+static const struct { const char *name, *file; } windows_names[] = {
+    { "arialbd.ttf", "Arial Bold.ttf" }, { "ariali.ttf", "Arial Italic.ttf" }, { "arialbi.ttf", "Arial Bold Italic.ttf" }, { "ariblk.ttf", "Arial Black.ttf" },
+    { "cour.ttf", "Courier New.ttf" }, { "courbd.ttf", "Courier New Bold.ttf" }, { "couri.ttf", "Courier New Italic.ttf" }, { "courbi.ttf", "Courier New Bold Italic.ttf" },
+    { "times.ttf", "Times New Roman.ttf" }, { "timesbd.ttf", "Times New Roman Bold.ttf" }, { "timesi.ttf", "Times New Roman Italic.ttf" }, { "timesbi.ttf", "Times New Roman Bold Italic.ttf" },
+    { "verdanab.ttf", "Verdana Bold.ttf" }, { "verdanai.ttf", "Verdana Italic.ttf" }, { "verdanaz.ttf", "Verdana Bold Italic.ttf" }, { "tahomabd.ttf", "Tahoma Bold.ttf" },
+    { "georgiab.ttf", "Georgia Bold.ttf" }, { "georgiai.ttf", "Georgia Italic.ttf" }, { "georgiaz.ttf", "Georgia Bold Italic.ttf" },
+    { "trebuc.ttf", "Trebuchet MS.ttf" }, { "trebucbd.ttf", "Trebuchet MS Bold.ttf" }, { "trebucit.ttf", "Trebuchet MS Italic.ttf" }, { "trebucbi.ttf", "Trebuchet MS Bold Italic.ttf" },
+    { "comic.ttf", "Comic Sans MS.ttf" }, { "comicbd.ttf", "Comic Sans MS Bold.ttf" }, { "micross.ttf", "Microsoft Sans Serif.ttf" }, { "wingding.ttf", "Wingdings.ttf" },
+    { "segoeui.ttf", "HelveticaNeue.ttc" }, { "calibri.ttf", "HelveticaNeue.ttc" }, { "consola.ttf", "Menlo.ttc" }, { "lucon.ttf", "Menlo.ttc" },
+    { "seguisym.ttf", "Apple Symbols.ttf" }, { "seguiemj.ttf", "Apple Color Emoji.ttc" }, { "cambria.ttc", "Georgia.ttf" },
+};
+typedef struct { char *name, *path; } FontPath;
+static FontPath *font_paths;
+static size_t font_path_count;
+static int by_name(const void *a, const void *b) { return strcasecmp(((const FontPath *)a)->name, ((const FontPath *)b)->name); }
+static void find_font_paths(void *unused) {
+    (void)unused;
+    CFArrayRef urls = CTFontManagerCopyAvailableFontURLs();
+    CFIndex n = urls ? CFArrayGetCount(urls) : 0;
+    size_t more = sizeof windows_names / sizeof *windows_names;
+    FontPath *list = calloc((size_t)n + more, sizeof *list);
+    size_t count = 0;
+    for (CFIndex i = 0; list && i < n; i++) {
+        char path[4096];
+        if (!CFURLGetFileSystemRepresentation(CFArrayGetValueAtIndex(urls, i), true, (UInt8 *)path, sizeof path) || path[0] != '/') continue;
+        const char *name = strrchr(path, '/') + 1;
+        if (!*name || *name == '.') continue;
+        list[count].path = strdup(path + 1);
+        list[count].name = strdup(name);
+        if (list[count].path && list[count].name) count++;
+    }
+    if (urls) CFRelease(urls);
+    if (count) qsort(list, count, sizeof *list, by_name);
+    // A collection of fonts has a URL for each of them.
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) if (!kept || by_name(&list[kept - 1], &list[i])) list[kept++] = list[i];
+    count = kept;
+    for (size_t i = 0; i < more && kept; i++) {
+        FontPath wanted = { (char *)windows_names[i].file, NULL }, known = { (char *)windows_names[i].name, NULL };
+        FontPath *real = bsearch(&wanted, list, kept, sizeof *list, by_name);
+        if (real && !bsearch(&known, list, kept, sizeof *list, by_name)) list[count++] = (FontPath){ known.name, real->path };
+    }
+    if (count) qsort(list, count, sizeof *list, by_name);
+    font_paths = list;
+    font_path_count = count;
+}
+static void know_font_paths(void) {
+    static dispatch_once_t once;
+    dispatch_once_f(&once, NULL, find_font_paths);
+}
+
 uint64_t mast_gdi(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     switch (what) {
     case G_FILL: {
@@ -766,6 +820,26 @@ uint64_t mast_gdi(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
         return (uint64_t)extent(ft, (const UniChar *)b, c, (int64_t *)d);
     }
     case G_TEXT: draw_text((Target *)a, (Text *)b); return 1;
+    // Where the font file of a name is, from the root of the Mac's volume, or 0; the text stays.
+    case G_FONT_FILE: {
+        know_font_paths();
+        FontPath wanted = { (char *)a, NULL };
+        FontPath *found = font_path_count ? bsearch(&wanted, font_paths, font_path_count, sizeof *font_paths, by_name) : NULL;
+        return found ? (uint64_t)found->path : 0;
+    }
+    // The names of all, each with an end, into room for b bytes at a, and how many bytes that takes.
+    case G_FONT_FILES: {
+        know_font_paths();
+        uint64_t size = 0;
+        for (size_t i = 0; i < font_path_count; i++) {
+            size_t n = strlen(font_paths[i].name) + 1;
+            if (size + n <= b) memcpy((char *)a + size, font_paths[i].name, n);
+            size += n;
+        }
+        return size;
+    }
+    // The folder that those paths are from, one more than its descriptor.
+    case G_FONT_ROOT: return (uint64_t)(open("/", O_SEARCH | O_DIRECTORY | O_CLOEXEC) + 1);
     case G_CONVERT: convert((Layout *)a, (Layout *)b); return 1;
     }
     return 0;

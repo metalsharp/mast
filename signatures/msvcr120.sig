@@ -4,6 +4,42 @@
 dll msvcr120.dll 0x183E00000
 
 data _iob 144
+# What programs read of the runtime themselves, see `crt::prepare`.
+data __initenv 8
+data __winitenv 8
+data _acmdln 8
+data _wcmdln 8
+data _commode 4
+data _fmode 4
+data __badioinfo 96
+data __pioinfo 512
+data __mb_cur_max 4
+data __argc 4
+data __argv 8
+data __wargv 8
+data _environ 8
+data _wenviron 8
+data _pgmptr 8
+data _wpgmptr 8
+data _osplatform 4
+data _osver 4
+data _winver 4
+data _winmajor 4
+data _winminor 4
+data _amblksiz 4
+data _HUGE 8
+data _sys_errlist 352
+data _sys_nerr 4
+data _timezone 4
+data _daylight 4
+data _dstbias 4
+data _tzname 16
+data _pctype 8
+data _pwctype 8
+data _ctype 514
+data _mbctype 257
+# Only the 32-bit one has it: whether the processor divides wrongly, as the first Pentiums did. It is 0.
+data _adjust_fdiv 4
 data ??_7type_info@@6B@ 8 8
 data ??_7exception@std@@6B@ 16 8
 data ??_7bad_cast@std@@6B@ 16 8

@@ -32,6 +32,12 @@ using ARGB = uint32_t;
 using REAL = float;
 using INT = int32_t;
 
+// The program has GDI+'s objects as addresses that only the bridge looks behind, which makes them handles in 32-bit programs.
+#define GDIP_OBJECT(type) struct type; template <> inline constexpr bool mbi::is_handle<type *> = true; template <> inline constexpr bool mbi::is_handle<const type *> = true;
+GDIP_OBJECT(Path) GDIP_OBJECT(PathIterator) GDIP_OBJECT(Region) GDIP_OBJECT(Matrix) GDIP_OBJECT(Image) GDIP_OBJECT(Bitmap) GDIP_OBJECT(Metafile) GDIP_OBJECT(CachedBitmap)
+GDIP_OBJECT(ImageAttributes) GDIP_OBJECT(Brush) GDIP_OBJECT(Pen) GDIP_OBJECT(CustomCap) GDIP_OBJECT(Graphics) GDIP_OBJECT(Effect)
+GDIP_OBJECT(Font) GDIP_OBJECT(FamilyHandle) GDIP_OBJECT(Collection) GDIP_OBJECT(StringFormat)
+
 enum : INT { UnitWorld, UnitDisplay, UnitPixel, UnitPoint, UnitInch, UnitDocument, UnitMillimeter };
 enum : INT { FillAlternate, FillWinding };
 enum : INT { WrapTile, WrapTileFlipX, WrapTileFlipY, WrapTileFlipXY, WrapClamp };
@@ -231,7 +237,42 @@ struct Image {
     virtual ~Image() { tag = 0; }
 };
 struct ColorPalette { UINT Flags, Count; ARGB Entries[1]; };
-struct BitmapData { UINT Width, Height; INT Stride, PixelFormat; BYTE *Scan0; uint64_t Reserved; };
+struct BitmapData { UINT Width, Height; INT Stride, PixelFormat; BYTE *Scan0; uintptr_t Reserved; };
+MBI_STRUCTURE(BitmapData, "Width:u32 Height:u32 Stride:i32 PixelFormat:i32 Scan0:ptr Reserved:size")
+struct PathData { INT Count; PointF *Points; BYTE *Types; };
+MBI_STRUCTURE(PathData, "Count:i32 Points:ptr Types:ptr")
+struct PropertyItem { ULONG id, length; WORD type; void *value; };
+MBI_STRUCTURE(PropertyItem, "id:u32 length:u32 type:u16 value:ptr")
+static_assert(sizeof(PropertyItem) == 24);
+struct CodecInfo { GUID codec, format; const WCHAR *name, *dll, *description, *extensions, *mime; DWORD flags, version, count, size; const BYTE *pattern, *mask; };
+MBI_STRUCTURE(CodecInfo, "ids:u32*8 name:ptr dll:ptr description:ptr extensions:ptr mime:ptr flags:u32 version:u32 count:u32 size:u32 pattern:ptr mask:ptr")
+static_assert(sizeof(CodecInfo) == 104);
+struct StartupInput { UINT version; void *debug; BOOL no_thread, no_codecs; INT parameters; };
+MBI_STRUCTURE(StartupInput, "version:u32 debug:ptr no_thread:i32 no_codecs:i32 parameters:i32")
+struct StartupOutput { void *hook, *unhook; };
+MBI_STRUCTURE(StartupOutput, "hook:ptr unhook:ptr")
+// GDI's DIBSECTION, whose first fields are BITMAP's, and ICONINFO.
+struct InfoHeader { DWORD size; INT width, height; WORD planes, depth; DWORD compression, bytes; INT x, y; DWORD used, important; };
+struct Section { DWORD type; INT width, height, stride; WORD planes, depth; void *bits; InfoHeader info; DWORD masks[3]; HANDLE section; DWORD offset; };
+MBI_STRUCTURE(Section, "type:u32 width:i32 height:i32 stride:i32 planes:u16 depth:u16 bits:ptr info:u32*10 masks:u32*3 section:handle offset:u32")
+static_assert(sizeof(Section) == 104);
+struct IconInfo { BOOL icon; DWORD x, y; HANDLE mask, color; };
+MBI_STRUCTURE(IconInfo, "icon:i32 x:u32 y:u32 mask:handle color:handle")
+static_assert(sizeof(IconInfo) == 32);
+// STATSTG.
+struct StreamState { WCHAR *name; DWORD type; uint64_t size; DWORD times[6], mode, locks; GUID id; DWORD state, more; };
+MBI_STRUCTURE(StreamState, "name:ptr type:u32 size:u64 times:u32*6 mode:u32 locks:u32 id:u32*4 state:u32 more:u32")
+static_assert(sizeof(StreamState) == 80);
+// How large one is in the program, and writing it there.
+template <class T> size_t size_in_program(size_t narrow) { return host->narrow ? narrow : sizeof(T); }
+template <class T> void put_structure(const T &from, void *to) { if (host->narrow) host->structures_to_program(mbi::structure_name<T>, &from, reinterpret_cast<mbi_addr>(to), 1); else memcpy(to, &from, sizeof from); }
+// The bridge's bytes for a function of the program's, which reads them at `at` while this lives.
+class Shown {
+    Reachable copy;
+public:
+    const void *at;
+    Shown(const void *from, size_t size) : at(from) { if (host->narrow && size) { if (!copy.resize(size)) throw std::bad_alloc(); memcpy(copy.data(), from, size); at = copy.data(); } }
+};
 struct Bitmap : Image {
     int w, h;
     INT format;
@@ -245,7 +286,7 @@ struct Bitmap : Image {
     std::shared_ptr<Encoding> saving;   // what SaveAdd adds to
     std::recursive_mutex lock;
     bool busy = false;                  // LockBits, or a Graphics that has given its DC out
-    struct { RectI r; UINT mode; INT format; bool direct, buffer; } locked{};
+    struct { RectI r; UINT mode; INT format; bool direct, buffer; BYTE *made; } locked{};
     int drawn_on = 0;
 
     Bitmap(int w, int h, INT format, bool clear = true);
@@ -462,20 +503,20 @@ Shape glyph_shape(const Font &font, CGGlyph g);
 // Images in files.
 MBI_FORWARD(ISequentialStream)
 struct ISequentialStream : IUnknown {
-    virtual HRESULT Read(void *to, ULONG size, ULONG *done) = 0;
-    virtual HRESULT Write(const void *from, ULONG size, ULONG *done) = 0;
+    virtual HRESULT Read(void *to, ULONG size, mbi::out<ULONG> done) = 0;
+    virtual HRESULT Write(const void *from, ULONG size, mbi::out<ULONG> done) = 0;
 };
 MBI_INTERFACE(ISequentialStream, IUnknown, "0C733A30-2A1C-11CE-ADE5-00AA0044773D", Read, Write)
 MBI_FORWARD(IStream)
 struct IStream : ISequentialStream {
-    virtual HRESULT Seek(int64_t move, DWORD origin, uint64_t *place) = 0;
+    virtual HRESULT Seek(int64_t move, DWORD origin, mbi::out<uint64_t> place) = 0;
     virtual HRESULT SetSize(uint64_t size) = 0;
-    virtual HRESULT CopyTo(IStream *to, uint64_t size, uint64_t *read, uint64_t *written) = 0;
+    virtual HRESULT CopyTo(IStream *to, uint64_t size, mbi::out<uint64_t> read, mbi::out<uint64_t> written) = 0;
     virtual HRESULT Commit(DWORD flags) = 0;
     virtual HRESULT Revert() = 0;
     virtual HRESULT LockRegion(uint64_t at, uint64_t size, DWORD kind) = 0;
     virtual HRESULT UnlockRegion(uint64_t at, uint64_t size, DWORD kind) = 0;
-    virtual HRESULT Stat(void *out, DWORD flags) = 0;
+    virtual HRESULT Stat(mbi::out<StreamState> out, DWORD flags) = 0;
     virtual HRESULT Clone(IStream **out) = 0;
 };
 MBI_INTERFACE(IStream, ISequentialStream, "0000000C-0000-0000-C000-000000000046", Seek, SetSize, CopyTo, Commit, Revert, LockRegion, UnlockRegion, Stat, Clone)

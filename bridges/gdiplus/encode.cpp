@@ -357,7 +357,7 @@ Options::Options(const EncoderParameters *p) {
     static constexpr GUID QUALITY = mbi::guid_of("1D5BE4B5-FA4A-452D-9CDD-5DB35105E7EB"), COMPRESSION = mbi::guid_of("E09D739D-CCD4-44EE-8EBA-3FBF8BE4FC58"), DEPTH = mbi::guid_of("66087055-AD66-4C7C-9A18-38A2310B8337"),
         FLAG = mbi::guid_of("292266FC-AC40-47BF-8CFC-A85B89A655DE"), TRANSFORM = mbi::guid_of("8D0EB2D1-A58E-4EA8-AA14-108074B7B6F9");
     for (UINT i = 0; i < p->count && i < 64; i++) {
-        auto &e = p->at[i];
+        const EncoderParameter e = parameter_at(p, i);
         if (!e.value || !e.count) continue;
         auto number = [&](ULONG k) { return e.type == 1 ? static_cast<const uint8_t *>(e.value)[k] : e.type == 3 ? static_cast<const uint16_t *>(e.value)[k] : int(static_cast<const uint32_t *>(e.value)[k]); };
         if (e.what == QUALITY) quality = number(0);

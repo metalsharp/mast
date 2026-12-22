@@ -1,0 +1,665 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's chains of certificates: built and judged by the Mac's trust, with its roots and those that the user added,
+//! and told as Windows tells them: a CERT_CHAIN_CONTEXT with one simple chain. Whether a certificate was revoked is asked of
+//! its authority. Then the policies on them, signatures of certificates, their usages and their properties.
+
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::layout::set_handle;
+use crate::k_base::{fail, narrow_in};
+use crate::k_process::{PROPERTIES, kept};
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, same, scratch};
+use crate::process::guest_keep;
+use crate::secure;
+use crate::state::*;
+
+const ERROR_BAD_PARAMETER: u64 = 87;
+const CRYPT_E_NOT_FOUND: u64 = 0x80092004;
+const CRYPT_E_REVOKED: u64 = 0x80092010;
+const CRYPT_E_NO_REVOCATION_CHECK: u64 = 0x80092012;
+const TRUST_E_CERT_SIGNATURE: u64 = 0x80096004;
+const CERT_E_EXPIRED: u64 = 0x800B0101;
+const CERT_E_UNTRUSTEDROOT: u64 = 0x800B0109;
+const CERT_E_CHAINING: u64 = 0x800B010A;
+const CERT_E_CN_NO_MATCH: u64 = 0x800B010F;
+const CERT_E_WRONG_USAGE: u64 = 0x800B0110;
+
+// CERT_TRUST_STATUS's errors.
+const NOT_TIME_VALID: u64 = 1;
+const IS_REVOKED: u64 = 4;
+const NOT_SIGNATURE_VALID: u64 = 8;
+const NOT_VALID_FOR_USAGE: u64 = 0x10;
+const UNTRUSTED_ROOT: u64 = 0x20;
+const REVOCATION_UNKNOWN: u64 = 0x40;
+const PARTIAL_CHAIN: u64 = 0x10000;
+const OFFLINE_REVOCATION: u64 = 0x1000000;
+
+/// Adds a certificate to a list as `host/secure.c` takes it: its size, its DER, and room up to the next 8 bytes.
+pub fn add_der<S: Sys>(b: &mut Buffer<S>, at: u64, n: u64) {
+    b.u64(n);
+    b.bytes(at, n);
+    while b.size & 7 != 0 { b.byte(0); }
+}
+fn add_store<S: Sys>(s: &S, b: &mut Buffer<S>, h: u64) -> u64 {
+    let mut count = 0u64;
+    // The Mac's roots needn't be told to it.
+    if let Some(st) = store_of(s, h) {
+        if peek(st + S_ROOTS) != 0 { return 0; }
+        let mut c = first_of(s, st);
+        while c != 0 && count < 200 { let (at, n) = der_of(c); add_der(b, at, n); count += 1; c = peek(c + B_NEXT); }
+    }
+    count
+}
+
+// A chain's block in the guest's memory: a mark and its references, then CERT_CHAIN_CONTEXT of 72 bytes, the one place of
+// a CERT_SIMPLE_CHAIN, that, 40 bytes, the places of the elements, and the CERT_CHAIN_ELEMENTs, 56 bytes each. As with a
+// certificate, a 32-bit program gets a twin of it in its own layout: a mark and the block's place, 56 bytes, one place of 4,
+// 32 bytes, the places of 4 each, and elements of 32.
+const TWIN_MAGIC: u64 = 0x43544D;
+const K_TWIN: u64 = 16;
+const CHAIN_MAGIC: u64 = 0x4E49414843;
+const K_REFS: u64 = 8;
+const K_CONTEXT: u64 = 16;
+const K_PLACE: u64 = 88;
+const K_SIMPLE: u64 = 96;
+const K_PLACES: u64 = 136;
+const MOST: u64 = 16;
+
+/// An engine of the program's own: its mark and the store of the only roots that it trusts.
+const ENGINE_MAGIC: u64 = 0x454E49474E45;
+
+/// Whether a certificate names itself as its issuer.
+fn own_issuer(b: u64) -> bool {
+    let i = b + INFO;
+    peek32(i + 48) == peek32(i + 80) && same(peek(i + 56), peek(i + 88), peek32(i + 48))
+}
+/// Whether a certificate is good for a use, by its dotted OID in memory. One that names no uses is good for all.
+fn usable(b: u64, oid: u64) -> bool {
+    let Some((v, n, _)) = extension(b, b"2.5.29.37") else { return true; };
+    let Some((0x30, c, l, _)) = tlv(v, v + n) else { return false; };
+    let mut at = c;
+    while at < c + l {
+        let Some((tag, ov, ol, next)) = tlv(at, c + l) else { return false; };
+        if tag == 6 && (same_oid(ov, ol, oid) || is_any(ov, ol)) { return true; }
+        at = next;
+    }
+    false
+}
+/// anyExtendedKeyUsage, 2.5.29.37.0.
+fn is_any(at: u64, n: u64) -> bool { n == 4 && peek32(at) == 0x00251D55 }
+/// Whether an encoded OID is this dotted text.
+pub fn same_oid(at: u64, n: u64, text: u64) -> bool {
+    // The text's numbers, one after the other, against those encoded.
+    let mut t = text;
+    let (mut i, mut value, mut part) = (0u64, 0u64, 0u64);
+    while i < n {
+        let c = peek8(at + i);
+        value = value << 7 | c & 0x7F;
+        i += 1;
+        if c & 0x80 != 0 { continue; }
+        let mut twice = if part == 0 { 2 } else { 1 };
+        let top = if value < 40 { 0 } else if value < 80 { 1 } else { 2 };
+        while twice != 0 {
+            let want = if part != 0 { value } else if twice == 2 { top } else { value - 40 * top };
+            if part != 0 || twice == 1 { if peek8(t) != 46 { return false; } t += 1; }
+            let (mut got, mut digits) = (0u64, 0u64);
+            while peek8(t) >= 48 && peek8(t) <= 57 && digits < 19 { got = got * 10 + peek8(t) - 48; t += 1; digits += 1; }
+            if digits == 0 || got != want { return false; }
+            twice -= 1;
+        }
+        part += 1;
+        value = 0;
+    }
+    n != 0 && peek8(t) == 0
+}
+
+/// A CERT_USAGE_MATCH with one usage, in the guest's memory, which free_guest gives back. 0 if there is no more.
+pub fn usage<S: Sys>(s: &S, oid: &[u8]) -> Answer {
+    let g = guest_keep(s, 96);
+    if g == 0 { return Ok(0); }
+    s.clear(g, 96)?;
+    let word = s.word(g);
+    s.w32(g + word, 1)?;
+    s.wp(g + 2 * word, g + 24)?;
+    s.wp(g + 24, g + 32)?;
+    let mut b = Buffer::new(s);
+    b.text(oid);
+    s.give(g + 32, b.at, b.size)?;
+    Ok(g)
+}
+
+/// How many certificates the chain of a judgement has.
+fn lengths<S: Sys>(s: &S, v: u64) -> u64 { let mut n = 0u64; while n < MOST && s.secure(secure::CHAIN, v, n, 0, 0, 0, 0) != 0 { n += 1; } n }
+/// The SHA-1 of the roots that Windows can't go without, by Microsoft's page "Required trusted root certificates": Microsoft
+/// Root Certificate Authority, and those of 2010 and 2011.
+static MICROSOFT: [[u32; 5]; 3] = [
+    [0xCDD4EEAE, 0x6000AC7F, 0x40C3802C, 0x171E3014, 0x8030C072], [0x3B1EFD3A, 0x66EA28B1, 0x66973947, 0x03A72CA3, 0x40A05BD5],
+    [0x8F43288A, 0xD272F310, 0x3B6FB142, 0x8485EA30, 0x14C0BCFE],
+];
+fn is_microsoft<S: Sys>(s: &S, at: u64, n: u64) -> bool {
+    let d = scratch(s, 64);
+    s.digest(2, 0, 0, at, n, d);
+    for root in MICROSOFT.iter() {
+        let mut i = 0usize;
+        while i < 5 && peek8(d + 4 * i as u64) << 24 | peek8(d + 4 * i as u64 + 1) << 16 | peek8(d + 4 * i as u64 + 2) << 8 | peek8(d + 4 * i as u64 + 3) == root[i] as u64 { i += 1; }
+        if i == 5 { return true; }
+    }
+    false
+}
+
+/// Builds and judges the chain of a certificate: the place of its CERT_CHAIN_CONTEXT, or None. `usage` is a
+/// CERT_USAGE_MATCH in the guest's memory or 0, and `time` a FILETIME or 0 for now.
+pub fn build<S: Sys>(s: &S, engine: u64, block: u64, time: u64, more: u64, usage: u64, flags: u64) -> Result<Option<u64>, Fault> {
+    let mut list = Buffer::new(s);
+    let (der, size) = der_of(block);
+    add_der(&mut list, der, size);
+    let mut count = 1 + add_store(s, &mut list, more);
+    if peek(block + B_STORE) != more { count += add_store(s, &mut list, peek(block + B_STORE)); }
+    let mut roots = Buffer::new(s);
+    let only = engine > 0xFFFF && engine & 7 == 0 && peek(engine) == ENGINE_MAGIC && peek(engine + 8) != 0;
+    let root_count = if only { add_store(s, &mut roots, peek(engine + 8)) } else { 0 };
+    let now = if time == 0 { s.now() } else { time };
+    let seconds = now / 10000000;
+    let when = if time != 0 && seconds > 11644473600 { (seconds - 11644473600) << 32 } else { 0 };
+    // CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL 4
+    let how = if flags & 4 == 0 { secure::ASK_NETWORK } else { 0 } | if only { secure::THESE_ROOTS } else { 0 } | when;
+    // The lists are kept while the lock is let go.
+    let mut v = s.secure(secure::JUDGE, list.at, count, 0, how, roots.at, root_count);
+    if v == 0 { return Ok(None); }
+    let mut error = s.secure(secure::JUDGED, v, 0, 0, 0, 0, 0);
+    let mut n = lengths(s, v);
+    // Windows trusts Microsoft's own roots, which the Mac doesn't know: one of those is told to it as the only one.
+    if error != 0 && n != 0 && !only {
+        let m = s.secure(secure::CHAIN, v, n - 1, 0, 0, 0, 0);
+        let d = scratch(s, m);
+        s.secure(secure::CHAIN, v, n - 1, d, m, 0, 0);
+        if is_microsoft(s, d, m) {
+            let mut one = Buffer::new(s);
+            add_der(&mut one, d, m);
+            let again = s.secure(secure::JUDGE, list.at, count, 0, how | secure::THESE_ROOTS, one.at, 1);
+            if again != 0 { s.secure(secure::UNJUDGE, v, 0, 0, 0, 0, 0); v = again; error = s.secure(secure::JUDGED, v, 0, 0, 0, 0, 0); n = lengths(s, v); }
+        }
+    }
+    if n == 0 { s.secure(secure::UNJUDGE, v, 0, 0, 0, 0, 0); return Ok(None); }
+    let whole = K_PLACES + 64 * n;
+    // Where the elements begin. It stays, also if the chain gets shorter below.
+    let first = K_PLACES + 8 * n;
+    let b = scratch(s, whole);
+    fill(b, 0, whole);
+    let g = if s.narrow() { keep(whole) } else { guest_keep(s, whole) };
+    if g == 0 { s.secure(secure::UNJUDGE, v, 0, 0, 0, 0, 0); return Ok(None); }
+    let (mut all, mut i, mut last) = (0u64, 0u64, block);
+    while i < n {
+        let mut c = block;
+        if i == 0 { hold(block); } else {
+            let m = s.secure(secure::CHAIN, v, i, 0, 0, 0, 0);
+            let d = scratch(s, m);
+            s.secure(secure::CHAIN, v, i, d, m, 0, 0);
+            match make_block(s, d, m, 0) { Some(made) => { c = made; } None => { n = i; break; } }
+        }
+        last = c;
+        let own = own_issuer(c);
+        let (mut bad, info) = (0u64, c + INFO);
+        if now < peek(info + 64) || now > peek(info + 72) { bad |= NOT_TIME_VALID; }
+        if usage != 0 && !own {
+            // USAGE_MATCH_TYPE_AND 0 asks for each of them, _OR 1 for one.
+            let (any, wanted, names) = (s.r32(usage)? == 1, s.r32(usage + s.word(usage))?, s.rp(usage + 2 * s.word(usage))?);
+            let (mut k, mut fits) = (0u64, 0u64);
+            while k < wanted { let at = crate::layout::word_of(s, names, k)?; let size = s.length(at, 1)?; if usable(c, s.span(at, size + 1, READ)?) { fits += 1; } k += 1; }
+            if wanted != 0 && (fits == 0 || (!any && fits != wanted)) { bad |= NOT_VALID_FOR_USAGE; }
+        }
+        // CERT_CHAIN_REVOCATION_CHECK_END_CERT 0x10000000, _CHAIN 0x20000000, _CHAIN_EXCLUDE_ROOT 0x40000000, and
+        // _CACHE_ONLY 0x80000000, which asks nobody.
+        if (flags & 0x10000000 != 0 && i == 0) || flags & 0x60000000 != 0 {
+            match if flags & 0x80000000 != 0 && !own { 2 } else { s.secure(secure::REVOKED, v, i, 0, 0, 0, 0) } {
+                1 => { bad |= IS_REVOKED; }
+                2 => { bad |= REVOCATION_UNKNOWN | OFFLINE_REVOCATION; }
+                _ => {}
+            }
+        }
+        if error == 0xFFFEF6EC && i == 0 { bad |= IS_REVOKED; }
+        let e = b + first + 56 * i;
+        let there = g + first + 56 * i;
+        poke(b + K_PLACES + 8 * i, there);
+        poke32(e, 56);
+        poke(e + 8, c + CONTEXT);
+        poke32(e + 16, bad);
+        // CERT_TRUST_HAS_NAME_MATCH_ISSUER 4, or CERT_TRUST_IS_SELF_SIGNED 8, and CERT_TRUST_HAS_PREFERRED_ISSUER 0x100.
+        poke32(e + 20, if own { 0x10C } else { 0x104 });
+        all |= bad;
+        i += 1;
+    }
+    s.secure(secure::UNJUDGE, v, 0, 0, 0, 0, 0);
+    // What the Mac found that isn't an element's: errSecInvalidSignature, or else a root that isn't trusted. Without a root
+    // at the end the chain is a part of one.
+    let e = b + first + 56 * (n - 1);
+    if error != 0 && all & (NOT_TIME_VALID | IS_REVOKED) == 0 {
+        if error == 0xFFFEF798 { all |= NOT_SIGNATURE_VALID; poke32(b + first + 16, peek32(b + first + 16) | NOT_SIGNATURE_VALID); }
+        else if own_issuer(last) { all |= UNTRUSTED_ROOT; poke32(e + 16, peek32(e + 16) | UNTRUSTED_ROOT); }
+        else { all |= PARTIAL_CHAIN; }
+    }
+    poke(b, CHAIN_MAGIC);
+    poke(b + K_REFS, 1);
+    let x = b + K_CONTEXT;
+    poke32(x, 72); poke32(x + 4, all); poke32(x + 8, 0x100); poke32(x + 12, 1);
+    poke(x + 16, g + K_PLACE);
+    poke(b + K_PLACE, g + K_SIMPLE);
+    let p = b + K_SIMPLE;
+    poke32(p, 40); poke32(p + 4, all); poke32(p + 8, 0x100); poke32(p + 12, n);
+    poke(p + 16, g + K_PLACES);
+    if s.narrow() { copy(g, b, whole); return twin(s, g); }
+    s.give(g, b, whole)?;
+    Ok(Some(g + K_CONTEXT))
+}
+/// Gives a 32-bit program its CERT_CHAIN_CONTEXT of a chain.
+fn twin<S: Sys>(s: &S, chain: u64) -> Result<Option<u64>, Fault> {
+    let n = length(chain);
+    let (simple, places, elements) = (K_TWIN + 60, K_TWIN + 92, K_TWIN + 92 + 4 * n);
+    let size = elements + 32 * n;
+    let g = guest_keep(s, size);
+    if g == 0 { return Ok(None); }
+    let t = scratch(s, size);
+    fill(t, 0, size);
+    poke(t, TWIN_MAGIC);
+    poke(t + 8, chain);
+    // Both begin with the size, the status, a count and a place.
+    copy(t + K_TWIN, chain + K_CONTEXT, 16);
+    poke32(t + K_TWIN, 56); poke32(t + K_TWIN + 16, g + K_TWIN + 56); poke32(t + K_TWIN + 56, g + simple);
+    copy(t + simple, chain + K_SIMPLE, 16);
+    poke32(t + simple, 32); poke32(t + simple + 16, g + places);
+    let mut i = 0u64;
+    while i < n {
+        let (to, from) = (t + elements + 32 * i, element(chain, i));
+        poke32(t + places + 4 * i, g + elements + 32 * i);
+        poke32(to, 32); poke32(to + 4, context_of(block_at(chain, i))); poke32(to + 8, peek32(from + 16)); poke32(to + 12, peek32(from + 20));
+        i += 1;
+    }
+    s.give(g, t, size)?;
+    Ok(Some(g + K_TWIN))
+}
+pub fn chain_of<S: Sys>(s: &S, context: u64) -> Option<u64> {
+    if context < 0x10000 { return None; }
+    if s.narrow() {
+        let Ok(p) = s.span(context - K_TWIN, K_TWIN, READ) else { return None; };
+        return if peek(p) == TWIN_MAGIC { Some(peek(p + 8)) } else { None };
+    }
+    let g = context - K_CONTEXT;
+    match s.span(g, K_PLACES, READ) { Ok(p) => if peek(p) == CHAIN_MAGIC { Some(p) } else { None }, Err(_) => None }
+}
+/// How many certificates a chain has, and the block of one of them.
+pub fn length(chain: u64) -> u64 { peek32(chain + K_SIMPLE + 12) }
+pub fn element(chain: u64, i: u64) -> u64 { peek(chain + K_PLACES + 8 * i) }
+pub fn block_at(chain: u64, i: u64) -> u64 { peek(element(chain, i) + 8) - CONTEXT }
+/// The CERT_CHAIN_ELEMENT that the program sees, of the chain with this context.
+pub fn element_of<S: Sys>(s: &S, context: u64, chain: u64, i: u64) -> u64 { if s.narrow() { context + 92 + 4 * length(chain) + 32 * i } else { element(chain, i) } }
+
+/// CertGetCertificateChain. Partial: one chain, the best that the Mac finds; of the parameters only the usage asked for is
+/// looked at.
+pub fn CertGetCertificateChain<S: Sys>(s: &S, engine: u64, context: u64, time: u64, more: u64, parameters: u64, flags: u64, _reserved: u64, out: u64) -> Answer {
+    let Some(b) = block_of(s, context) else { return fail(s, ERROR_BAD_PARAMETER); };
+    s.span(out, s.word(out), WRITE)?;
+    let usage = if parameters != 0 && s.r32(parameters)? >= 4 * s.word(parameters) { parameters + s.word(parameters) } else { 0 };
+    let time = if time == 0 { 0 } else { s.r64(time)? };
+    match build(s, engine, b, time, more, usage, flags & 0xFFFFFFFF)? { Some(c) => { s.wp(out, c)?; Ok(1) } None => fail(s, 0x80092009) }
+}
+pub fn CertDuplicateCertificateChain<S: Sys>(s: &S, chain: u64) -> Answer {
+    if let Some(c) = chain_of(s, chain) { poke(c + K_REFS, peek(c + K_REFS) + 1); return Ok(chain); }
+    Ok(0)
+}
+pub fn CertFreeCertificateChain<S: Sys>(s: &S, chain: u64) -> Answer {
+    let Some(c) = chain_of(s, chain) else { return Ok(0); };
+    poke(c + K_REFS, peek(c + K_REFS) - 1);
+    if peek(c + K_REFS) != 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < length(c) { let_go(s, block_at(c, i)); i += 1; }
+    poke(c, 0);
+    if s.narrow() { s.w64(chain - K_TWIN, 0)?; crate::k_memory::free_guest(s, chain - K_TWIN); give_back(c); } else { crate::k_memory::free_guest(s, c); }
+    Ok(0)
+}
+/// CertCreateCertificateChainEngine: CERT_CHAIN_ENGINE_CONFIG's hExclusiveRoot, at 64 or 40, is kept: only those roots count then.
+/// Partial: the restricted stores and the more stores aren't.
+pub fn CertCreateCertificateChainEngine<S: Sys>(s: &S, config: u64, out: u64) -> Answer {
+    let size = s.r32(config)?;
+    let roots = if size >= if s.small(config) { 44 } else { 72 } { crate::layout::handle(s, s.part(config, 64, 40))? } else { 0 };
+    s.span(out, s.word(out), WRITE)?;
+    let e = keep(16);
+    poke(e, ENGINE_MAGIC);
+    poke(e + 8, if roots != 0 { crate::crypt32::CertDuplicateStore(s, roots)? } else { 0 });
+    set_handle(s, out, e)?;
+    Ok(1)
+}
+pub fn CertFreeCertificateChainEngine<S: Sys>(s: &S, engine: u64) -> Answer {
+    // HCCE_CURRENT_USER 0 and HCCE_LOCAL_MACHINE 1 are always there.
+    if engine > 0xFFFF && engine & 7 == 0 && peek(engine) == ENGINE_MAGIC {
+        poke(engine, 0);
+        if peek(engine + 8) != 0 { crate::crypt32::CertCloseStore(s, peek(engine + 8), 0)?; }
+        give_back(engine);
+    }
+    Ok(0)
+}
+
+// The names of servers.
+
+/// Whether a name of a certificate, ASCII in memory, is this host's: `*` stands for the whole first label.
+fn fits(at: u64, n: u64, host: Wide) -> bool {
+    let (mut at, mut n, mut h) = (at, n, host);
+    if n > 2 && peek8(at) == 42 && peek8(at + 1) == 46 {
+        let dot = h.find(46);
+        if dot == 0 || dot == h.count { return false; }
+        h = h.from(dot);
+        at += 1;
+        n -= 1;
+        // "*.com" is for nobody.
+        let mut i = 1u64;
+        while i < n && peek8(at + i) != 46 { i += 1; }
+        if i == n { return false; }
+    }
+    if n != h.count { return false; }
+    let mut i = 0u64;
+    while i < n { if crate::own::lower(peek8(at + i)) != crate::own::lower(h.get(i)) { return false; } i += 1; }
+    true
+}
+/// The four bytes of an address such as 192.0.2.1, or None.
+fn numbers(host: Wide) -> Option<u64> {
+    let (mut v, mut part, mut digits, mut dots, mut i) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    while i <= host.count {
+        let c = if i == host.count { 46 } else { host.get(i) };
+        if c == 46 { if digits == 0 || part > 255 { return None; } v |= part << (8 * dots); dots += 1; part = 0; digits = 0; }
+        else if c >= 48 && c <= 57 { part = part * 10 + c - 48; digits += 1; } else { return None; }
+        if dots > 4 || part > 999 { return None; }
+        i += 1;
+    }
+    if dots == 4 { Some(v) } else { None }
+}
+/// Whether a certificate is for this host: by the alternative names of its subject, or without any by its common name.
+pub fn is_for<S: Sys>(s: &S, b: u64, host: Wide) -> bool {
+    let host = if host.count != 0 && host.get(host.count - 1) == 46 { Wide { at: host.at, count: host.count - 1 } } else { host };
+    let address = numbers(host);
+    if let Some((v, n, _)) = extension(b, b"2.5.29.17") {
+        let Some((_, c, l, _)) = tlv(v, v + n) else { return false; };
+        let (mut at, mut names) = (c, false);
+        while at < c + l {
+            let Some((tag, w, m, next)) = tlv(at, c + l) else { return false; };
+            if tag == 0x82 { names = true; if address.is_none() && fits(w, m, host) { return true; } }
+            if tag == 0x87 && m == 4 { if let Some(a) = address { if peek32(w) == a { return true; } } }
+            at = next;
+        }
+        if names || address.is_some() { return false; }
+    }
+    let info = b + INFO;
+    match attribute(s, peek(info + 88), peek32(info + 80), b"2.5.4.3") {
+        Some(w) => { let mut a = Buffer::new(s); let mut i = 0u64; while i < w.count { a.byte(least(w.get(i), 255)); i += 1; } fits(a.at, a.size, host) }
+        None => false,
+    }
+}
+
+/// The error of a trust status as the policies give it, after what the flags of CERT_CHAIN_POLICY_ let pass.
+fn first_error(bad: u64, flags: u64) -> u64 {
+    if bad & NOT_SIGNATURE_VALID != 0 { return TRUST_E_CERT_SIGNATURE; }
+    if bad & IS_REVOKED != 0 { return CRYPT_E_REVOKED; }
+    if bad & UNTRUSTED_ROOT != 0 && flags & 0x10 == 0 { return CERT_E_UNTRUSTEDROOT; }
+    if bad & PARTIAL_CHAIN != 0 && flags & 0x10 == 0 { return CERT_E_CHAINING; }
+    if bad & NOT_TIME_VALID != 0 && flags & 1 == 0 { return CERT_E_EXPIRED; }
+    if bad & NOT_VALID_FOR_USAGE != 0 && flags & 0x20 == 0 { return CERT_E_WRONG_USAGE; }
+    // The end's, the authorities' and the root's revocation 0x100, 0x400 and 0x800.
+    if bad & REVOCATION_UNKNOWN != 0 && flags & 0xD00 == 0 { return CRYPT_E_NO_REVOCATION_CHECK; }
+    0
+}
+/// What is wrong with a chain for the server `host`, 0 for nothing, see first_error.
+pub fn server_error<S: Sys>(s: &S, context: u64, host: Wide, flags: u64) -> u64 {
+    let Some(c) = chain_of(s, context) else { return CERT_E_CHAINING; };
+    let e = first_error(peek32(c + K_CONTEXT + 4), flags);
+    if e != 0 { return e; }
+    let b = block_at(c, 0);
+    if host.count != 0 && flags & 0x40 == 0 && !is_for(s, b, host) { return CERT_E_CN_NO_MATCH; }
+    0
+}
+/// CertVerifyCertificateChainPolicy: CERT_CHAIN_POLICY_BASE 1, _AUTHENTICODE 2, _AUTHENTICODE_TS 3, _SSL 4,
+/// _BASIC_CONSTRAINTS 5, _NT_AUTH 6, _MICROSOFT_ROOT 7. Partial: no chain ends at Microsoft's root or is for logging on.
+pub fn CertVerifyCertificateChainPolicy<S: Sys>(s: &S, policy: u64, chain: u64, parameters: u64, status: u64) -> Answer {
+    let Some(c) = chain_of(s, chain) else { return fail(s, ERROR_BAD_PARAMETER); };
+    if policy == 0 || policy > 7 { return fail(s, 2); }
+    let (mut flags, extra) = if parameters == 0 { (0, 0) } else { (s.r32(parameters + 4)?, s.rp(parameters + 8)?) };
+    let mut host = Wide { at: 0, count: 0 };
+    if policy == 4 && extra != 0 {
+        // HTTPSPolicyCallbackData: AUTHTYPE_SERVER 2 at 4, what is let pass 8, the server's name 16 or 12.
+        let checks = s.r32(extra + 8)?;
+        if checks & 0x80 != 0 { flags |= 0xD00; }
+        if checks & 0x100 != 0 { flags |= 0x10; }
+        if checks & 0x200 != 0 { flags |= 0x20; }
+        if checks & 0x1000 != 0 { flags |= 0x40; }
+        if checks & 0x2000 != 0 { flags |= 1; }
+        let name = s.rp(s.part(extra, 16, 12))?;
+        if s.r32(extra + 4)? == 2 && name != 0 { host = s.wide(name)?; }
+    }
+    let all = peek32(c + K_CONTEXT + 4);
+    let mut e = if policy == 5 { 0 } else if policy == 4 { server_error(s, chain, host, flags) } else { first_error(all, flags) };
+    if e == 0 && policy >= 6 { e = CERT_E_UNTRUSTEDROOT; }
+    s.w32(status + 4, e)?;
+    // Which element it is of; -1 for the chain's.
+    let (mut i, mut which) = (0u64, 0xFFFFFFFF);
+    while i < length(c) && e != 0 && which == 0xFFFFFFFF { if first_error(peek32(element(c, i) + 16), flags) == e { which = i; } i += 1; }
+    if e == CERT_E_CN_NO_MATCH { which = 0; }
+    s.w32(status + 8, if e == 0 || which == 0xFFFFFFFF { 0xFFFFFFFF } else { 0 })?;
+    s.w32(status + 12, which)?;
+    Ok(1)
+}
+
+// Signatures of certificates.
+
+/// The Mac's key of a CERT_PUBLIC_KEY_INFO in the program's memory: the algorithm's OID 0, its parameters 8 and 16, and the bits
+/// 24 and 32, each half as far with addresses of 4 bytes.
+pub fn key_of<S: Sys>(s: &S, info: u64) -> Result<u64, Fault> {
+    let oid = narrow_in(s, s.rp(info)?)?;
+    let (p, n) = blob_at(s, s.part(info, 24, 12))?;
+    if oid.is(b"1.2.840.113549.1.1.1") { return Ok(s.secure(secure::KEY, secure::RSA, p, n, 2048, 0, 0)); }
+    if oid.is(b"1.2.840.10045.2.1") { return Ok(s.secure(secure::KEY, secure::CURVE, p, n, curve_bits(n), 0, 0)); }
+    Ok(0)
+}
+/// A curve's size from that of a point: 4, and two numbers.
+pub fn curve_bits(n: u64) -> u64 { match n { 65 => 256, 97 => 384, _ => 521 } }
+/// How a signature's algorithm signs: its way for `host/secure.c`, and the hash. None for one that isn't known.
+pub fn way_of(at: u64, n: u64) -> Option<(u64, u64)> {
+    // sha1WithRSAEncryption and those of SHA-2, 1.2.840.113549.1.1, then 1.2.840.10045.4 for the curves.
+    if n == 9 && peek32(at) == 0x8648862A && peek32(at + 4) == 0x01010DF7 {
+        return match peek8(at + 8) { 5 => Some((2, 2)), 11 => Some((3, 3)), 12 => Some((4, 4)), 13 => Some((5, 5)), _ => None };
+    }
+    if n == 7 && peek32(at) == 0xCE48862A && peek16(at + 4) == 0x043D && peek8(at + 6) == 1 { return Some((secure::IN_DER, 2)); }
+    if n == 8 && peek32(at) == 0xCE48862A && peek32(at + 4) & 0xFFFFFF == 0x03043D {
+        return match peek8(at + 7) { 2 => Some((secure::IN_DER, 3)), 3 => Some((secure::IN_DER, 4)), 4 => Some((secure::IN_DER, 5)), _ => None };
+    }
+    None
+}
+/// Whether something signed, a sequence of the text, the algorithm and the bits, was signed with this key.
+pub fn signed_by<S: Sys>(s: &S, at: u64, n: u64, key: u64) -> bool {
+    let Some((0x30, c, l, _)) = tlv(at, at + n) else { return false; };
+    let Some((_, _, _, after)) = tlv(c, c + l) else { return false; };
+    let Some((0x30, a, al, bits)) = tlv(after, c + l) else { return false; };
+    let Some((6, o, ol, _)) = tlv(a, a + al) else { return false; };
+    let Some((3, v, m, _)) = tlv(bits, c + l) else { return false; };
+    let Some((way, hash)) = way_of(o, ol) else { return false; };
+    if m < 2 { return false; }
+    let d = scratch(s, 64);
+    let size = s.digest(hash, 0, 0, c, after - c, d);
+    s.secure(secure::VERIFY, key, way, d, size, v + 1, m - 1) & 0xFF != 0
+}
+/// CryptVerifyCertificateSignatureEx: of a CRYPT_VERIFY_CERT_SIGN_SUBJECT_BLOB 1, a certificate 2 or a list 3, by an
+/// issuer's public key 1, its certificate 2, its chain 3, or its own for none 4. NTE_BAD_SIGNATURE says that it isn't right.
+pub fn CryptVerifyCertificateSignatureEx<S: Sys>(s: &S, _provider: u64, _encoding: u64, what: u64, subject: u64, by: u64, issuer: u64, _flags: u64, _extra: u64) -> Answer {
+    let word = s.word(subject);
+    let (at, n, own) = match what & 0xFFFFFFFF {
+        1 => (s.rp(subject + word)?, s.r32(subject)?, 0),
+        2 | 3 => (s.rp(subject + word)?, s.r32(subject + 2 * word)?, s.rp(subject + 3 * word)?),
+        _ => return fail(s, ERROR_BAD_PARAMETER),
+    };
+    let p = s.span(at, n, READ)?;
+    let info = match by & 0xFFFFFFFF {
+        1 => issuer,
+        2 => key_in(s, s.rp(issuer + 3 * s.word(issuer))?),
+        3 => { let Some(c) = chain_of(s, issuer) else { return fail(s, ERROR_BAD_PARAMETER); }; key_in(s, info_of(block_at(c, 0))) }
+        4 if what & 0xFFFFFFFF == 2 => key_in(s, own),
+        _ => return fail(s, ERROR_BAD_PARAMETER),
+    };
+    let key = key_of(s, info)?;
+    if key == 0 { return fail(s, 0x80090008); }
+    let good = signed_by(s, p, n, key);
+    s.secure(secure::NO_KEY, key, 0, 0, 0, 0, 0);
+    if good { Ok(1) } else { fail(s, 0x80090006) }
+}
+pub fn CryptVerifyCertificateSignature<S: Sys>(s: &S, provider: u64, encoding: u64, at: u64, size: u64, key: u64) -> Answer {
+    let g = guest_keep(s, 16);
+    if g == 0 { return fail(s, 8); }
+    s.w32(g, size)?;
+    s.wp(g + s.word(g), at)?;
+    let r = CryptVerifyCertificateSignatureEx(s, provider, encoding, 1, g, 1, key, 0, 0);
+    crate::k_memory::free_guest(s, g);
+    r
+}
+
+// What a certificate may be used for.
+
+/// CertGetIntendedKeyUsage: the bytes of the extension keyUsage of a CERT_INFO, zeros after them.
+pub fn CertGetIntendedKeyUsage<S: Sys>(s: &S, _encoding: u64, info: u64, to: u64, size: u64) -> Answer {
+    let (count, array, size) = (s.r32(s.part(info, 192, 104))?, s.rp(s.part(info, 200, 108))?, size & 0xFFFFFFFF);
+    s.span(to, size, WRITE)?;
+    let mut i = 0u64;
+    while i < count {
+        let e = array + 4 * s.word(array) * i;
+        if narrow_in(s, s.rp(e)?)?.is(b"2.5.29.15") {
+            let (v, n) = blob_at(s, e + 2 * s.word(e))?;
+            let Some((3, c, l, _)) = tlv(v, v + n) else { break; };
+            if l < 2 { break; }
+            s.clear(to, size)?;
+            s.give(to, c + 1, least(l - 1, size))?;
+            return Ok(1);
+        }
+        i += 1;
+    }
+    s.clear(to, size)?;
+    fail(s, 0)
+}
+/// CertGetPublicKeyLength: the bits of a CERT_PUBLIC_KEY_INFO's key.
+pub fn CertGetPublicKeyLength<S: Sys>(s: &S, _encoding: u64, info: u64) -> Answer {
+    let oid = narrow_in(s, s.rp(info)?)?;
+    let (p, n) = blob_at(s, s.part(info, 24, 12))?;
+    if oid.is(b"1.2.840.10045.2.1") { return Ok(curve_bits(n)); }
+    if let Some((0x30, c, l, _)) = tlv(p, p + n) { if let Some((2, m, k, _)) = tlv(c, c + l) { return Ok(8 * if k > 1 && peek8(m) == 0 { k - 1 } else { k }); } }
+    fail(s, 0x80092004)?;
+    Ok(0)
+}
+
+// Properties that a program sets: records with the next, the certificate's block, the number, the size and the bytes.
+
+/// A property of a certificate: where its record is, or 0.
+pub fn property<S: Sys>(s: &S, block: u64, id: u64) -> u64 {
+    let mut p = peek(kept(s, PROPERTIES));
+    while p != 0 && (peek(p + 8) != block || peek(p + 16) != id) { p = peek(p); }
+    p
+}
+pub const P_SIZE: u64 = 24;
+pub const P_BYTES: u64 = 32;
+/// A certificate that is let go of for good takes its properties along; `id` 0 for all of them.
+pub fn dropped<S: Sys>(s: &S, block: u64, id: u64) {
+    let mut link = kept(s, PROPERTIES);
+    while peek(link) != 0 {
+        let p = peek(link);
+        if peek(p + 8) == block && (id == 0 || id == peek(p + 16)) {
+            poke(link, peek(p));
+            // The Mac's identity of a certificate with its key, see `pfx`.
+            fill(p + P_BYTES, 0, peek(p + P_SIZE));
+            give_back(p);
+        } else { link = p; }
+    }
+}
+pub fn set_property<S: Sys>(s: &S, block: u64, id: u64, at: u64, n: u64) {
+    dropped(s, block, id);
+    let p = keep(P_BYTES + n);
+    poke(p, peek(kept(s, PROPERTIES)));
+    poke(p + 8, block);
+    poke(p + 16, id);
+    poke(p + P_SIZE, n);
+    copy(p + P_BYTES, at, n);
+    poke(kept(s, PROPERTIES), p);
+}
+/// CertSetCertificateContextProperty: a CRYPT_DATA_BLOB, or for the keys' handles, CERT_KEY_CONTEXT_PROP_ID 5,
+/// CERT_KEY_PROV_HANDLE_PROP_ID 1 and CERT_NCRYPT_KEY_HANDLE_PROP_ID 78, what the page says. Partial: CERT_KEY_PROV_INFO's
+/// texts aren't copied, so it isn't kept.
+pub fn CertSetCertificateContextProperty<S: Sys>(s: &S, context: u64, id: u64, _flags: u64, data: u64) -> Answer {
+    let Some(b) = block_of(s, context) else { return fail(s, ERROR_BAD_PARAMETER); };
+    let id = id & 0xFFFFFFFF;
+    if data == 0 { dropped(s, b, id); return Ok(1); }
+    match id {
+        2 => crate::pfx::told(s, b, id, data)?,
+        1 | 78 => { crate::pfx::told(s, b, id, data)?; let h = scratch(s, 8); poke(h, data); set_property(s, b, id, h, if s.narrow() { 4 } else { 8 }); }
+        5 => { crate::pfx::told(s, b, id, data)?; let n = least(s.r32(data)?, 24); let p = s.span(data, n, READ)?; set_property(s, b, id, p, n); }
+        _ => { let (p, n) = blob_at(s, data)?; set_property(s, b, id, p, n); }
+    }
+    Ok(1)
+}
+
+// Stores.
+
+/// CertAddStoreToCollection. Partial: the collection gets the certificates that the store has now, and not later ones.
+pub fn CertAddStoreToCollection<S: Sys>(s: &S, collection: u64, sibling: u64, _flags: u64, _priority: u64) -> Answer {
+    if store_of(s, collection).is_none() { return fail(s, ERROR_BAD_PARAMETER); }
+    if sibling == 0 { return Ok(1); }
+    let Some(st) = store_of(s, sibling) else { return fail(s, ERROR_BAD_PARAMETER); };
+    let mut b = first_of(s, st);
+    while b != 0 {
+        // CERT_STORE_ADD_USE_EXISTING 2
+        CertAddCertificateContextToStore(s, collection, context_of(b), 2, 0)?;
+        b = peek(b + B_NEXT);
+    }
+    Ok(1)
+}
+pub fn CertRemoveStoreFromCollection<S: Sys>(_s: &S, _collection: u64, _sibling: u64) -> Answer { Ok(0) }
+/// CertControlStore: a store is as it is in memory, so there is nothing to read again or to write.
+pub fn CertControlStore<S: Sys>(s: &S, h: u64, _flags: u64, what: u64, _parameter: u64) -> Answer {
+    if store_of(s, h).is_none() { return fail(s, ERROR_BAD_PARAMETER); }
+    // CERT_STORE_CTRL_RESYNC 1 to _CANCEL_NOTIFY 5
+    if what & 0xFFFFFFFF == 0 || what & 0xFFFFFFFF > 5 { return fail(s, 50); }
+    Ok(1)
+}
+/// CertFindChainInStore: chains whose first certificate has a private key: those imported from a PFX file. Partial:
+/// CERT_CHAIN_FIND_BY_ISSUER 1 without asking for certain issuers.
+pub fn CertFindChainInStore<S: Sys>(s: &S, h: u64, _encoding: u64, _flags: u64, _kind: u64, _parameters: u64, previous: u64) -> Answer {
+    let Some(st) = store_of(s, h) else { return fail(s, ERROR_BAD_PARAMETER); };
+    let mut b = first_of(s, st);
+    if previous != 0 {
+        if let Some(c) = chain_of(s, previous) {
+            let before = block_at(c, 0);
+            while b != 0 && b != before { b = peek(b + B_NEXT); }
+            if b != 0 { b = peek(b + B_NEXT); }
+        }
+        CertFreeCertificateChain(s, previous)?;
+    }
+    while b != 0 {
+        if property(s, b, 78) != 0 || property(s, b, 5) != 0 {
+            if let Some(c) = build(s, 0, b, 0, h, 0, 0)? { return Ok(c); }
+        }
+        b = peek(b + B_NEXT);
+    }
+    fail(s, CRYPT_E_NOT_FOUND)
+}
+/// CertGetIssuerCertificateFromStore: the next certificate of the store that has the subject's issuer as its subject. The
+/// flags are CERT_STORE_SIGNATURE_FLAG 1 and CERT_STORE_TIME_VALIDITY_FLAG 2; those that are found wrong stay set.
+pub fn CertGetIssuerCertificateFromStore<S: Sys>(s: &S, h: u64, subject: u64, previous: u64, flags: u64) -> Answer {
+    let Some(b) = block_of(s, subject) else { return fail(s, ERROR_BAD_PARAMETER); };
+    // CRYPT_E_SELF_SIGNED
+    if own_issuer(b) { return fail(s, 0x80092007); }
+    let c = CertFindCertificateInStore(s, h, 1, 0, 0xC0000, subject, previous)?;
+    if c == 0 { return Ok(0); }
+    let asked = s.r32(flags)?;
+    let Some(i) = block_of(s, c) else { return Ok(c); };
+    let mut left = asked & 3;
+    if left & 1 != 0 {
+        let key = key_of(s, key_in(s, info_of(i)))?;
+        let (at, n) = der_of(b);
+        if key != 0 { if signed_by(s, at, n, key) { left &= 2; } s.secure(secure::NO_KEY, key, 0, 0, 0, 0, 0); }
+    }
+    if left & 2 != 0 && CertVerifyTimeValidity(s, 0, info_of(b))? == 0 { left &= 1; }
+    s.w32(flags, left)?;
+    Ok(c)
+}

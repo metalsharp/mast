@@ -15,22 +15,41 @@ use crate::status::*;
 use crate::text;
 use crate::vm;
 
-/// RtlIsCriticalSectionLockedByThread: whether the section's owner, at 16, is this thread, and it entered it, at 12.
+/// RtlIsCriticalSectionLockedByThread: whether the section's owner is this thread, and it entered it.
 pub fn RtlIsCriticalSectionLockedByThread<S: Sys>(s: &S, at: u64) -> Answer {
-    Ok(if s.r64(at + 16)? == s.t(THREAD_ID) && s.r32(at + 12)? != 0 { 1 } else { 0 })
+    Ok(if crate::sync::section_owner(s, at)? == s.t(THREAD_ID) { 1 } else { 0 })
 }
-pub fn RtlIsCriticalSectionLocked<S: Sys>(s: &S, at: u64) -> Answer { Ok(if s.r32(at + 12)? != 0 { 1 } else { 0 }) }
-/// The loader's lock: Mast's loader doesn't let two threads in at once whatever these do, so they only say that the
-/// lock was got.
+pub fn RtlIsCriticalSectionLocked<S: Sys>(s: &S, at: u64) -> Answer { Ok(if crate::sync::section_owner(s, at)? != 0 { 1 } else { 0 }) }
+/// LdrLockLoaderLock: LDR_LOCK_LOADER_LOCK_FLAG_TRY_ONLY 2 says in `state` whether it was got, 1, or not, 2.
 pub fn LdrLockLoaderLock<S: Sys>(s: &S, flags: u64, state: u64, cookie: u64) -> Answer {
-    if flags & 0xFFFFFFFC != 0 || cookie == 0 { return Ok(INVALID_PARAMETER); }
+    if flags & 0xFFFFFFFC != 0 || cookie == 0 || flags & 2 != 0 && state == 0 { return Ok(INVALID_PARAMETER); }
+    s.want32(state, 0)?;
+    s.wp(cookie, 0)?;
+    if !crate::loader_lock::enter(s, flags & 2 != 0)? { s.want32(state, 2)?; return Ok(SUCCESS); }
     s.want32(state, 1)?;
-    s.w64(cookie, s.t(THREAD_ID) << 16 | 1)?;
+    s.wp(cookie, (s.t(THREAD_ID) & 0xFFFF) << 16 | 1)?;
     Ok(SUCCESS)
 }
-pub fn LdrUnlockLoaderLock<S: Sys>(s: &S, _flags: u64, cookie: u64) -> Answer { Ok(if cookie == 0 || cookie >> 16 == s.t(THREAD_ID) { SUCCESS } else { INVALID_PARAMETER }) }
+pub fn LdrUnlockLoaderLock<S: Sys>(s: &S, _flags: u64, cookie: u64) -> Answer {
+    if cookie == 0 { return Ok(SUCCESS); }
+    if cookie >> 16 & 0xFFFF != s.t(THREAD_ID) & 0xFFFF { return Ok(INVALID_PARAMETER); }
+    crate::loader_lock::leave(s)?;
+    Ok(SUCCESS)
+}
 
 /// Transactions: partial, a handle that says yes; what is done in one is done at once.
+pub fn RtlGetUnloadEventTraceEx<S: Sys>(s: &S, size: u64, count: u64, events: u64) -> Answer {
+    // Where a size, a count and the array of DLLs unloaded are, for a debugger: 64 empty records.
+    let at = crate::process::guest_keep(s, 64 + 64 * 112);
+    if at == 0 { return Ok(0); }
+    s.w32(at, s.part(at, 112, 100))?;
+    s.w32(at + 4, 64)?;
+    s.wp(at + 8, at + 64)?;
+    if size != 0 { s.wp(size, at)?; }
+    if count != 0 { s.wp(count, at + 4)?; }
+    if events != 0 { s.wp(events, at + 8)?; }
+    Ok(0)
+}
 pub fn NtCreateTransaction<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, _unit: u64, _manager: u64, _options: u64, _isolation: u64, _isolated: u64, _limit: u64, _text: u64) -> Answer {
     s.span(out, 8, WRITE)?;
     match nt::open_handle(s, object::held(s, object::HELD_TRANSACTION)) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
@@ -39,15 +58,17 @@ pub fn NtCommitTransaction<S: Sys>(s: &S, h: u64, _wait: u64) -> Answer { Ok(mat
 /// Nothing can be undone: STATUS_TRANSACTION_NOT_ACTIVE.
 pub fn NtRollbackTransaction<S: Sys>(s: &S, h: u64, _wait: u64) -> Answer { Ok(match object::get_held(s, h, object::HELD_TRANSACTION) { Ok(_) => 0xC0190003, Err(e) => e }) }
 
-/// A UNICODE_STRING, `head` bytes in all with what follows it, and its text after that.
+/// A UNICODE_STRING, `head` bytes in all with what follows it, and its text after that. In the 32-bit layout its pointer
+/// is at 4, and it is 8 bytes shorter with all that Windows has there.
 fn give_text<S: Sys>(s: &S, w: Wide, head: u64, to: u64, room: u64, got: u64) -> Answer {
+    let head = if s.small(to) { head - 8 } else { head };
     let need = head + 2 * w.count + 2;
     s.want32(got, need)?;
     if room & 0xFFFFFFFF < need { return Ok(INFO_LENGTH_MISMATCH); }
     s.clear(to, head)?;
     s.w16(to, 2 * w.count)?;
     s.w16(to + 2, 2 * w.count + 2)?;
-    s.w64(to + 8, to + head)?;
+    s.wp(s.part(to, 8, 4), to + head)?;
     s.give_wide(to + head, w)?;
     Ok(SUCCESS)
 }
@@ -59,6 +80,19 @@ fn type_name(kind: u64) -> &'static [u8] {
     }
 }
 /// NtQueryObject: ObjectBasicInformation 0, ObjectNameInformation 1 and ObjectTypeInformation 2.
+/// The access that a handle has: a file's and a key's own, a section's by handle, and all that there is of the others.
+fn access_of<S: Sys>(s: &S, h: u64, o: u64) -> u64 {
+    match peek(o + object::TYPE) {
+        object::FILE => peek(o + crate::file::ACCESS) & 0x1FFFFF,
+        object::KEY => peek(o + crate::registry::RIGHTS) & 0x1F003F,
+        object::SECTION => { let g = object::grant(s, h); if g == 0 { 0xF001F } else { g & 0x1FFFFF } }
+        object::EVENT | object::SEMAPHORE | object::TIMER | object::PORT => 0x1F0003,
+        object::MUTANT => 0x1F0001,
+        object::PROCESS_OBJECT | object::THREAD_OBJECT => 0x1FFFFF,
+        object::TOKEN => 0xF01FF,
+        _ => 0x1F0000,
+    }
+}
 pub fn NtQueryObject<S: Sys>(s: &S, h: u64, class: u64, to: u64, room: u64, got: u64) -> Answer {
     let o = match object::any(s, h) { Ok(o) => o, Err(e) => return Ok(e) };
     match class & 0xFFFFFFFF {
@@ -66,7 +100,8 @@ pub fn NtQueryObject<S: Sys>(s: &S, h: u64, class: u64, to: u64, room: u64, got:
             if room & 0xFFFFFFFF != 56 { return Ok(INFO_LENGTH_MISMATCH); }
             s.clear(to, 56)?;
             // The attributes, the access that was given, the handles and the references.
-            s.w32(to + 4, 0x1F0000)?;
+            s.w32(to, object::flags(s, h).unwrap_or(0) << 1 & 2)?;
+            s.w32(to + 4, access_of(s, h, o))?;
             s.w32(to + 8, 1)?;
             s.w32(to + 12, peek(o + object::COUNT) + 1)?;
             s.want32(got, 56)?;
@@ -165,7 +200,7 @@ pub fn RtlQueryEnvironmentVariable<S: Sys>(s: &S, block: u64, name: u64, name_co
 // Sections.
 
 /// NtCreateSection: as CreateFileMapping. Partial: SEC_RESERVE's pages are there from the start.
-pub fn NtCreateSection<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, limit: u64, protect: u64, kind: u64, file: u64) -> Answer {
+pub fn NtCreateSection<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, limit: u64, protect: u64, kind: u64, file: u64) -> Answer {
     s.span(out, 8, WRITE)?;
     let size = if limit == 0 { 0 } else { s.r64(limit)? };
     let (name, _) = nt::object_name(s, attributes)?;
@@ -173,17 +208,40 @@ pub fn NtCreateSection<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, l
     let name = name.from(name.after_last(92));
     let h = if file == 0 { 0xFFFFFFFFFFFFFFFF } else { file };
     match k_base::new_section(s, h, (protect & 0xFF) | (kind & 0xFFFFFF00), size, name) {
-        Ok((h, _)) => { s.w64(out, h)?; Ok(SUCCESS) }
+        Ok((h, _)) => {
+            object::set_grant(s, h, k_base::section_grant(access));
+            if attributes != 0 { k_base::seal_by(s, h, s.r64(attributes + 32)?)?; }
+            s.w64(out, h)?;
+            Ok(SUCCESS)
+        }
         Err(e) => Ok(e),
     }
 }
-/// NtMapViewOfSection: into this process only.
+/// NtOpenSection: as OpenFileMapping.
+pub fn NtOpenSection<S: Sys>(s: &S, out: u64, access: u64, attributes: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (name, _) = nt::object_name(s, attributes)?;
+    let name = name.from(name.after_last(92));
+    if name.count == 0 { return Ok(OBJECT_NAME_INVALID); }
+    let before = crate::rtl::last_error(s);
+    let h = k_base::open_section(s, name)?;
+    crate::rtl::set_last_error(s, before);
+    if h == 0 { return Ok(OBJECT_NAME_NOT_FOUND); }
+    object::set_grant(s, h, k_base::section_grant(access));
+    s.w64(out, h)?;
+    Ok(SUCCESS)
+}
+/// NtMapViewOfSection: into this process or another.
 pub fn NtMapViewOfSection<S: Sys>(s: &S, section: u64, process: u64, base: u64, _zeros: u64, _commit: u64, offset: u64, size: u64, _inherit: u64, _kind: u64, protect: u64) -> Answer {
-    match object::get(s, process, object::PROCESS_OBJECT) { Ok(o) => if crate::child::other(o) { return Ok(ACCESS_DENIED); }, Err(e) => return Ok(e) }
+    let p = match crate::door::process(s, process) { Ok(p) => p, Err(e) => return Ok(e) };
     let (at, from, count) = (s.r64(base)?, if offset == 0 { 0 } else { s.r64(offset)? }, s.r64(size)?);
     // FILE_MAP_: COPY 1, WRITE 2, READ 4, EXECUTE 0x20.
     let access = match protect & 0xFF { 0x02 => 4, 0x04 => 6, 0x08 => 1, 0x10 | 0x20 => 0x24, 0x40 => 0x26, 0x80 => 0x21, 0x01 => 4, _ => return Ok(INVALID_PAGE_PROTECTION) };
     let o = match object::get(s, section, object::SECTION) { Ok(o) => o, Err(e) => return Ok(e) };
+    if !k_base::may_view(s, section, access) { return Ok(ACCESS_DENIED); }
+    if p != 0 {
+        return match crate::door::map(s, p, o, at, from, count, access) { Ok((place, whole)) => { s.w64(base, place)?; s.w64(size, whole)?; Ok(SUCCESS) } Err(e) => Ok(e) };
+    }
     match k_base::new_view(s, section, access, from, count, at) {
         Ok(place) => {
             s.w64(base, place)?;
@@ -193,8 +251,21 @@ pub fn NtMapViewOfSection<S: Sys>(s: &S, section: u64, process: u64, base: u64, 
         Err(e) => Ok(e),
     }
 }
+/// NtQuerySection: SectionBasicInformation 0, which is where a based section is, 0 here, its SEC_ attributes and its size.
+/// Partial: SectionImageInformation isn't told.
+pub fn NtQuerySection<S: Sys>(s: &S, section: u64, class: u64, to: u64, room: u64, used: u64) -> Answer {
+    if class & 0xFFFFFFFF != 0 { return Ok(INVALID_INFO_CLASS); }
+    let o = match object::get(s, section, object::SECTION) { Ok(o) => o, Err(e) => return Ok(e) };
+    let n = if s.small(to) { 16 } else { 24 };
+    if room & 0xFFFFFFFF != n { return Ok(INFO_LENGTH_MISMATCH); }
+    s.wp(to, 0)?;
+    s.w32(s.part(to, 8, 4), k_base::section_attributes(o))?;
+    s.w64(s.part(to, 16, 8), peek(o + k_base::SECTION_SIZE))?;
+    s.want32(used, n)?;
+    Ok(SUCCESS)
+}
 pub fn NtUnmapViewOfSection<S: Sys>(s: &S, process: u64, at: u64) -> Answer {
-    match object::get(s, process, object::PROCESS_OBJECT) { Ok(o) => if crate::child::other(o) { return Ok(ACCESS_DENIED); }, Err(e) => return Ok(e) }
+    match crate::door::process(s, process) { Ok(0) => {} Ok(p) => return Ok(match crate::door::unmap(s, p, at) { Ok(()) => SUCCESS, Err(e) => e }), Err(e) => return Ok(e) }
     Ok(if vm::drop_view(s, at) { SUCCESS } else { NOT_MAPPED_VIEW })
 }
 

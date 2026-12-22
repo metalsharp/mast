@@ -9,7 +9,7 @@
 extern "C" __declspec(dllimport) int puts(const char *);
 extern "C" __declspec(dllimport) void exit(int);
 extern "C" __declspec(dllimport) void *__stdcall GetProcessHeap();
-extern "C" __declspec(dllimport) void *__stdcall HeapAlloc(void *, unsigned, unsigned long long);
+extern "C" __declspec(dllimport) void *__stdcall HeapAlloc(void *, unsigned, decltype(sizeof 0));
 extern "C" __declspec(dllimport) int __stdcall HeapFree(void *, unsigned, void *);
 extern "C" int _fltused = 0;
 // The type descriptors that the compiler writes point to this; the program has its own.
@@ -56,12 +56,12 @@ public:
 
 #ifdef LOCAL_NEW
 // vcruntime140.dll has no operators new and delete: a program links its own.
-void *operator new(unsigned long long n) { return HeapAlloc(GetProcessHeap(), 0, n); }
-void *operator new[](unsigned long long n) { return HeapAlloc(GetProcessHeap(), 0, n); }
+void *operator new(decltype(sizeof 0) n) { return HeapAlloc(GetProcessHeap(), 0, n); }
+void *operator new[](decltype(sizeof 0) n) { return HeapAlloc(GetProcessHeap(), 0, n); }
 void operator delete(void *p) noexcept { HeapFree(GetProcessHeap(), 0, p); }
 void operator delete[](void *p) noexcept { HeapFree(GetProcessHeap(), 0, p); }
-void operator delete(void *p, unsigned long long) noexcept { HeapFree(GetProcessHeap(), 0, p); }
-void operator delete[](void *p, unsigned long long) noexcept { HeapFree(GetProcessHeap(), 0, p); }
+void operator delete(void *p, decltype(sizeof 0)) noexcept { HeapFree(GetProcessHeap(), 0, p); }
+void operator delete[](void *p, decltype(sizeof 0)) noexcept { HeapFree(GetProcessHeap(), 0, p); }
 #endif
 
 static int failures, checks;

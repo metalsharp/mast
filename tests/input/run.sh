@@ -2,15 +2,17 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# tests/input/run.sh: controllers, the keyboard, the mouse and HID devices, without any: see program.cpp.
-# `host/build.sh` comes first.
+# tests/input/run.sh [PART...]: controllers, the keyboard, the mouse, HID devices and the lists of devices, without any of
+# them: see program.cpp. `host/build.sh` comes first; MAST is the package's command, if it is another one. BITS=32 builds the
+# program for 32-bit Windows. The parts are xinput, dinput, rawinput, hid, devices and olddinput.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-here=$PWD/tests/input out=$PWD/build/tests/input
+here=$PWD/tests/input out=${OUT:-$PWD/build/tests/input${BITS:-}}
 rm -rf "$out" && mkdir -p "$out"
-mast=$PWD/build/mast.framework/Helpers/mast
-x86_64-w64-mingw32-g++ -O2 -Wall -Wno-missing-field-initializers -static "$here/program.cpp" -o "$out/program.exe" -ldinput8 -ldxguid -lxinput -lhid -lsetupapi -lcfgmgr32 -luuid
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null
+mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
+[ "${BITS:-64}" = 32 ] && compiler=i686-w64-mingw32-g++ || compiler=x86_64-w64-mingw32-g++
+$compiler -O2 -Wall -Wno-missing-field-initializers -static "$here/program.cpp" -o "$out/program.exe" -ldinput8 -ldxguid -lxinput -lhid -lsetupapi -lcfgmgr32 -luuid
+export MAST_CONTAINERS="$out/containers" MAST_BUNDLES="$out/bundles" MAST_PASTEBOARD="mast.test.input$$" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null
 cat > "$out/script" <<'S'
 window Input ready
 wait 100
@@ -27,8 +29,12 @@ one() { # NAME ENVIRONMENT...
   if env "$@" timeout 60 "$mast" run "$out/program.exe" "$name" . | tee "$out/$name.txt" && grep -q "^$name: done, 0 failed" "$out/$name.txt"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
 }
 : > "$out/pads"
-one xinput MAST_PADS="$out/pads"
-one dinput MAST_PADS="$out/pads" MAST_INPUT_SCRIPT="$out/script"
-one rawinput MAST_PADS="$out/pads" MAST_INPUT_SCRIPT="$out/script"
-one hid MAST_HID="$out/hid" MAST_PADS="$out/pads"
+[ $# != 0 ] || set -- xinput dinput rawinput hid devices olddinput
+for part in "$@"; do
+  case $part in
+    dinput|rawinput) one $part MAST_PADS="$out/pads" MAST_INPUT_SCRIPT="$out/script" ;;
+    hid) rm -f "$out/hid" "$out/hid.out"; one hid MAST_HID="$out/hid" MAST_PADS="$out/pads" ;;
+    *) one $part MAST_PADS="$out/pads" ;;
+  esac
+done
 [ "$failed" = 0 ] && echo "input: passed" || { echo "input: $failed failed"; exit 1; }

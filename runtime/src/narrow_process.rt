@@ -1,0 +1,164 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a 32-bit program finds in its memory of the process: the TEB at FS:0, the PEB, the parameters and the list of
+//! modules, in the 32-bit layout. The runtime works with its own in the 64-bit layout, see `process`, which the program
+//! never sees; what it changes in these is taken where a function needs it.
+
+use crate::effects::*;
+use crate::host;
+use crate::module;
+use crate::own::{ascii, copy};
+use crate::process::guest_keep;
+use crate::state::*;
+
+/// Where they are in the pages of the 64-bit ones.
+const TEB_AT: u64 = 0x2000;
+const PEB_AT: u64 = 0x3000;
+const LOADER_AT: u64 = 0x3800;
+pub const TLS_SLOTS: u64 = 0xE10;
+pub const TLS_MORE: u64 = 0xF94;
+
+pub fn peb<S: Place>(s: &S) -> u64 { s.p(PEB) + PEB_AT }
+
+/// The process is a 32-bit program's, whose addresses end at `limit`. Nothing of the guest's is there yet.
+pub fn begin<S: Sys>(s: &S, limit: u64) {
+    s.set_p(NARROW, limit);
+    s.set_t(NARROW_CPU, 1);
+    host::x86_mode(1);
+}
+
+/// After `process::set_up` made the PEB of the runtime's.
+pub fn set_up<S: Sys>(s: &S) {
+    let (from, p) = (s.p(PEB), peb(s));
+    poke32(p + 0x18, peek(from + 0x30));
+    let loader = from + LOADER_AT;
+    poke32(loader, 0x30);
+    poke8(loader + 4, 1);
+    for list in [0x0Cu64, 0x14, 0x1C].iter() { poke32(loader + *list, loader + *list); poke32(loader + *list + 4, loader + *list); }
+    poke32(p + 0x0C, loader);
+    // A critical section that nobody has.
+    let lock = from + LOADER_AT + 0x100;
+    poke32(lock + 4, 0xFFFFFFFF);
+    poke32(p + 0x1C, lock);
+    poke32(p + 0x64, peek32(from + 0xB8));
+    poke32(p + 0x88, 1);
+    poke32(p + 0x8C, 16);
+    poke32(p + 0xA4, 10);
+    poke16(p + 0xAC, crate::process::BUILD);
+    poke32(p + 0xB0, 2);
+    poke32(p + 0xB4, 3);
+    poke32(p + 0xB8, 10);
+    poke32(p + 0x1D4, 1);
+}
+
+/// A UNICODE_STRING of the 64-bit layout as one of the 32-bit layout. The text is the same memory.
+fn text(to: u64, from: u64) { poke32(to, peek32(from)); poke32(to + 4, peek(from + 8)); }
+
+/// The variables that differ between 32-bit and 64-bit programs, in the process's environment.
+pub fn environment<S: Sys>(s: &S) {
+    let set = |name: &[u8], value: Option<&[u8]>| {
+        let value = match value { Some(v) => Some(ascii(s, v)), None => None };
+        crate::process::set_variable(s, ascii(s, name), value);
+    };
+    let other = crate::process::variable(s, ascii(s, b"PROCESSOR_ARCHITEW6432")) != None;
+    if s.narrow() == other { return; }
+    if s.narrow() {
+        set(b"PROCESSOR_ARCHITECTURE", Some(b"x86"));
+        set(b"PROCESSOR_ARCHITEW6432", Some(b"AMD64"));
+        set(b"ProgramFiles", Some(b"C:\\Program Files (x86)"));
+        set(b"CommonProgramFiles", Some(b"C:\\Program Files (x86)\\Common Files"));
+    } else {
+        set(b"PROCESSOR_ARCHITECTURE", Some(b"AMD64"));
+        set(b"PROCESSOR_ARCHITEW6432", None);
+        set(b"ProgramFiles", Some(b"C:\\Program Files"));
+        set(b"CommonProgramFiles", Some(b"C:\\Program Files\\Common Files"));
+    }
+}
+
+/// After `process::describe`.
+pub fn describe<S: Sys>(s: &S) {
+    let from = s.p(PARAMETERS);
+    let to = guest_keep(s, 0x2A8);
+    if to == 0 { return; }
+    poke32(to, 0x2A8);
+    poke32(to + 4, 0x2A8);
+    poke32(to + 8, 1);
+    for i in 0..3u64 { poke32(to + 0x18 + 4 * i, crate::narrow::handle_out(s, peek(from + 0x20 + 8 * i))); }
+    for (near, far) in [(0x24u64, 0x38u64), (0x30, 0x50), (0x38, 0x60), (0x40, 0x70), (0x70, 0xB0), (0x78, 0xC0), (0x80, 0xD0), (0x88, 0xE0)].iter() { text(to + *near, from + *far); }
+    poke32(to + 0x48, peek(from + 0x80));
+    for i in 0..9u64 { poke32(to + 0x4C + 4 * i, peek32(from + 0x88 + 4 * i)); }
+    poke32(peb(s) + 0x10, to);
+}
+/// After the program's image is there.
+pub fn image<S: Sys>(s: &S, base: u64) { poke32(peb(s) + 0x08, base); }
+
+/// The TEB of the thread of these records, after `process::set_up_thread_of` made the runtime's.
+pub fn set_up_thread<S: Sys>(s: &S, t: u64) {
+    let from = peek(t + TEB);
+    let e = from + TEB_AT;
+    poke32(e, 0xFFFFFFFF);
+    poke32(e + 0x04, peek(from + 0x08));
+    poke32(e + 0x08, peek(from + 0x10));
+    poke32(e + 0x18, e);
+    poke32(e + 0x20, peek(from + 0x40));
+    poke32(e + 0x24, peek(from + 0x48));
+    poke32(e + 0x30, peb(s));
+    poke32(e + 0xC4, 0x409);
+    // On Windows this is where a system call is made, `call fs:[0xC0]`. No program has a number to make one with.
+    poke16(e + 0xBF8 + 2, 522);
+    poke32(e + 0xBFC, e + 0xC00);
+    poke32(e + 0xE0C, peek(from + 0x1478));
+    poke(t + TEB32, e);
+    poke(t + FS, e);
+    poke(t + GS, 0);
+    poke(t + NARROW_CPU, 1);
+}
+
+/// A module's entry in the lists of the PEB: its address, in memory of the heap.
+pub fn link<S: Sys>(s: &S, m: u64) {
+    let whole = module::full_path(m);
+    let e = guest_keep(s, 0xA8 + 2 * whole.count + 2);
+    if e == 0 { return; }
+    poke(m + module::LINKS32, e);
+    let loader = s.p(PEB) + LOADER_AT;
+    append(loader + 0x0C, e);
+    append(loader + 0x14, e + 8);
+    poke32(e + 0x18, peek(m + module::BASE));
+    poke32(e + 0x1C, peek(m + module::ENTRY));
+    poke32(e + 0x20, peek(m + module::SIZE));
+    let at = e + 0xA8;
+    copy(at, whole.at, 2 * whole.count);
+    let own = module::name(m).count;
+    unicode(e + 0x24, at, whole.count);
+    unicode(e + 0x2C, at + 2 * (whole.count - own), own);
+    poke32(e + 0x34, if s.p(MODULE_COUNT) == 1 { 0x4000 } else { 0x4004 });
+    poke16(e + 0x38, 1);
+}
+/// Its code runs from now on: the third list has the order.
+pub fn started<S: Sys>(s: &S, m: u64) { let e = peek(m + module::LINKS32); if e != 0 { append(s.p(PEB) + LOADER_AT + 0x1C, e + 0x10); } }
+pub fn unlink<S: Sys>(s: &S, m: u64) {
+    let e = peek(m + module::LINKS32);
+    if e == 0 { return; }
+    for part in [e, e + 8, e + 0x10].iter() {
+        let (next, last) = (peek32(*part), peek32(*part + 4));
+        if next != 0 && last != 0 && s.span(next, 8, WRITE).is_ok() && s.span(last, 8, WRITE).is_ok() { poke32(last, next); poke32(next + 4, last); }
+    }
+    crate::heap::free(s, s.p(HEAP), e);
+}
+fn unicode(at: u64, text: u64, count: u64) { poke16(at, 2 * count); poke16(at + 2, 2 * count + 2); poke32(at + 4, text); }
+fn append(list: u64, entry: u64) {
+    let last = peek32(list + 4);
+    poke32(entry, list);
+    poke32(entry + 4, last);
+    poke32(last, entry);
+    poke32(list + 4, entry);
+}
+
+/// The value of thread-local storage at `index`, of the thread of these records: where its 4 bytes are.
+pub fn tls_place<S: Sys>(s: &S, t: u64, index: u64) -> u64 {
+    let e = peek(t + TEB32);
+    if index < 64 { return e + TLS_SLOTS + 4 * index; }
+    if peek32(e + TLS_MORE) == 0 { poke32(e + TLS_MORE, guest_keep(s, 4 * 1024)); }
+    peek32(e + TLS_MORE) + 4 * (index - 64)
+}

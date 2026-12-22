@@ -7,6 +7,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 export ELAN_HOME="${ELAN_HOME:-$root/build/elan}" PATH="$root/build/elan/bin:$PATH"
-(cd "$root/cpu/model" && lake build probe oracle && .lake/build/bin/probe > "$root/build/probe.txt")
-python3 "$root/cpu/tables.py" "$root/build/probe.txt" "$root/build/tables.s" "$root/cpu/src/ops.rt"
+(cd "$root/cpu/model" && lake build probe oracle && .lake/build/bin/probe > "$root/build/probe.txt" &&
+  .lake/build/bin/probe 32 > "$root/build/probe32.txt")
+python3 "$root/cpu/tables.py" "$root/build/probe.txt" "$root/build/probe32.txt" "$root/build/tables.s" "$root/cpu/src/ops.rt"
 "$root/api-layer/build.sh" "$root/cpu"

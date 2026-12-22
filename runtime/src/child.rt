@@ -33,6 +33,10 @@ pub const MAIN_THREAD: u64 = 152;
 pub const GO: u64 = 160;
 /// Its process's object.
 pub const PROCESS_OF: u64 = 168;
+/// Of the process's object: 1 if it runs a 32-bit program.
+const THIN: u64 = GO;
+/// Of the process's object: the token that it was started with, or 0. Of its thread's: the one that it was given.
+pub const TOKEN_OF: u64 = 208;
 
 /// How a thread's number follows from its process's. The host's numbers go up to 99999, and each of its processes
 /// gets 1024 numbers of threads, so that no two threads or processes of a container have the same.
@@ -45,6 +49,10 @@ const EXTENDED_STARTUPINFO_PRESENT: u64 = 0x80000;
 const STARTF_USESTDHANDLES: u64 = 0x100;
 /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
 const HANDLE_LIST: u64 = 0x20002;
+/// PROC_THREAD_ATTRIBUTE_JOB_LIST.
+const JOB_LIST: u64 = 0x2000D;
+/// With the flags, for a process that starts in a job.
+const IN_JOB: u64 = 1 << 40;
 
 // What a new process gets through its pipe: these fields of 8 bytes, then texts and the handles it inherits.
 const B_MAGIC: u64 = 8;
@@ -60,8 +68,7 @@ const B_COUNT: u64 = 128;
 const B_RECORD: u64 = 136;
 const B_TEXTS: u64 = 144;
 const MAGIC: u64 = 0x314854524942534D;
-/// Each handle it inherits: its value, the descriptor, the device, the access and whether it seeks.
-const INHERITED: u64 = 40;
+// Then each handle it inherits: its value, the descriptor or `door::NO_FD`, and the object's description, see `door`.
 /// The first descriptor of a new process that is a handle it inherits. 3 is for its exit code and 4 its pipe.
 const FIRST_FD: u64 = 5;
 
@@ -76,10 +83,14 @@ pub struct Start {
     /// The program's STARTUPINFO, or 0.
     pub startup: u64,
     pub inherit: bool,
+    /// Its token's object, or 0 for one like this process's.
+    pub token: u64,
 }
 pub struct Started { pub process: u64, pub thread: u64, pub id: u64, pub thread_id: u64 }
 
 /// Whether a process object is another process's.
+/// Whether another process runs a 32-bit program. It is known of those that this one started.
+pub fn is_narrow<S: Sys>(_s: &S, o: u64) -> bool { peek(o + THIN) != 0 }
 pub fn other(o: u64) -> bool { peek(o + HOST_ID) != 0 }
 
 // Finding the program.
@@ -150,15 +161,15 @@ fn image_of<S: Sys>(s: &S, line: Wide) -> Option<Wide> {
 }
 
 /// Whether a program is one that mast-host runs: an x64 program of Windows.
-/// It says whether that is a game too.
-fn runnable<S: Sys>(s: &S, image: Wide) -> Result<bool, u64> {
+/// It says whether that is a game and whether it is a 32-bit one too.
+fn runnable<S: Sys>(s: &S, image: Wide) -> Result<(bool, bool), u64> {
     let f = found(s, image)?;
     let fd = s.open(f.root, f.path, O_READ).map_err(from_host)?;
     let r = crate::pe::read_headers(s, fd);
     let game = r.is_ok() && crate::image::is_game(s, fd);
     s.close(fd);
     match r {
-        Ok((h, _)) => if h.machine == 0x8664 && !h.library { Ok(game) } else { Err(INVALID_IMAGE_FORMAT) },
+        Ok((h, _)) => if (h.machine == 0x8664 || h.machine == 0x14C) && !h.library { Ok((game, h.machine == 0x14C)) } else { Err(INVALID_IMAGE_FORMAT) },
         Err(_) => Err(INVALID_IMAGE_FORMAT),
     }
 }
@@ -188,17 +199,9 @@ fn descriptor<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
     if peek(o + STATE) & file::IS_FOLDER != 0 { return None; }
     Some((peek(o + FD), device, o))
 }
-/// A file that another process shares keeps its place in the host's descriptor, as the two share it.
-fn share_place<S: Sys>(s: &S, o: u64) {
-    let st = peek(o + STATE);
-    if st & SEEKS != 0 && st & (file::STANDARD_STREAM | file::HOST_POSITION) == 0 {
-        let _ = s.seek(peek(o + FD), peek(o + file::POSITION), 0);
-        poke(o + STATE, st | file::HOST_POSITION);
-    }
-}
 
-/// The handles that a STARTUPINFOEX's attribute list names, if it names some: where, and how many.
-fn handle_list<S: Sys>(s: &S, start: &Start) -> Result<Option<(u64, u64)>, Fault> {
+/// The handles of an attribute of a STARTUPINFOEX, if it has that: where, and how many.
+fn handle_list<S: Sys>(s: &S, start: &Start, wanted: u64) -> Result<Option<(u64, u64)>, Fault> {
     if start.flags & EXTENDED_STARTUPINFO_PRESENT == 0 || start.startup == 0 { return Ok(None); }
     let list = s.r64(start.startup + 0x68)?;
     if list == 0 { return Ok(None); }
@@ -206,7 +209,7 @@ fn handle_list<S: Sys>(s: &S, start: &Start) -> Result<Option<(u64, u64)>, Fault
     let mut i = 0u64;
     while i < used {
         let entry = list + 8 + 24 * i;
-        if s.r64(entry)? == HANDLE_LIST { return Ok(Some((s.r64(entry + 16)?, s.r64(entry + 8)? / 8))); }
+        if s.r64(entry)? == wanted { let at = s.r64(entry + 16)?; return Ok(Some((at, s.r64(entry + 8)? / s.word(at)))); }
         i += 1;
     }
     Ok(None)
@@ -216,7 +219,7 @@ fn listed<S: Sys>(s: &S, list: Option<(u64, u64)>, h: u64) -> Result<bool, Fault
         None => Ok(true),
         Some((at, count)) => {
             let mut i = 0u64;
-            while i < count { if s.r64(at + 8 * i)? & 0xFFFFFFFF == h { return Ok(true); } i += 1; }
+            while i < count { if crate::layout::handle_of(s, at, i)? & 0xFFFFFFFF == h { return Ok(true); } i += 1; }
             Ok(false)
         }
     }
@@ -231,7 +234,8 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     } else {
         match image_of(s, start.line) { Some(w) => w, None => return Err(OBJECT_NAME_NOT_FOUND) }
     };
-    let game = runnable(s, image)?;
+    let (game, narrow) = runnable(s, image)?;
+    crate::door::open(s);
     let line = if start.line.count != 0 { start.line } else {
         let mut b = Buffer::new(s);
         b.unit(34);
@@ -258,42 +262,54 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     let mut fds = Buffer::new(s);
     let mut handed = Buffer::new(s);
     let mut count = 0u64;
+    let mut nothing = crate::door::NO_FD;
     for i in 0..3u64 {
         let h = if use_std { read64(0x50 + 8 * i)? } else { s.p(STANDARD + 8 * i) };
         match descriptor(s, h) {
-            Some((fd, device, o)) => if device != NULL_DEVICE { share_place(s, o); fds.u64(fd); fds.u64(i); }
-            None => if !use_std { fds.u64(i); fds.u64(i); },
+            Some((fd, device, o)) => if device != NULL_DEVICE { crate::door::share_place(s, o); fds.u64(fd); fds.u64(i); }
+            None => if !use_std { fds.u64(i); fds.u64(i); } else {
+                // One without them has the host's descriptors all the same: what it opens first must not get their numbers.
+                // What Mast itself says goes where it does here.
+                if nothing == crate::door::NO_FD && i != 2 { nothing = s.open_granted({ let mut w = Buffer::new(s); w.text(b"/dev/null"); w.ended() }, O_BOTH).unwrap_or(crate::door::NO_FD); }
+                let from = if i == 2 { 2 } else { nothing };
+                if from != crate::door::NO_FD { fds.u64(from); fds.u64(i); }
+            },
         }
     }
     if start.inherit {
-        let list = handle_list(s, start).map_err(|_| ACCESS_VIOLATION)?;
+        let list = handle_list(s, start, HANDLE_LIST).map_err(|_| ACCESS_VIOLATION)?;
         let mut i = 0u64;
         loop {
             let (h, o) = object::nth_handle(s, i);
             i += 1;
             if h == 0 { break; }
             if o == 0 || object::flags(s, h).unwrap_or(0) & 1 == 0 || !listed(s, list, h).map_err(|_| ACCESS_VIOLATION)? { continue; }
-            let Some((fd, device, f)) = descriptor(s, h) else { continue; };
-            let there = if device == NULL_DEVICE { 0xFFFFFFFF } else {
-                share_place(s, f);
+            let start_of = handed.size;
+            handed.u64(h);
+            handed.u64(crate::door::NO_FD);
+            let Some(fd) = crate::door::describe(s, o, &mut handed) else { handed.size = start_of; continue; };
+            crate::door::note_grant(handed.at + start_of + 16, object::grant(s, h));
+            if fd != crate::door::NO_FD {
                 fds.u64(fd);
                 fds.u64(FIRST_FD + count);
-                FIRST_FD + count
-            };
-            handed.u64(h);
-            handed.u64(there);
-            handed.u64(device);
-            handed.u64(peek(f + ACCESS));
-            handed.u64(peek(f + STATE) & SEEKS);
+                poke(handed.at + start_of + 8, FIRST_FD + count);
+            }
             count += 1;
         }
     }
+    // Its token goes as the first of the handles, with the value 0.
+    let token = if start.token != 0 { start.token } else { crate::token::own(s) };
+    let mut given = Buffer::new(s);
+    given.u64(0);
+    given.u64(crate::door::NO_FD);
+    let _ = crate::door::describe(s, token, &mut given);
 
     // What it gets through its pipe.
     let mut b = Buffer::new(s);
     b.u64(0);
     b.u64(MAGIC);
-    b.u64(start.flags);
+    let jobs = match handle_list(s, start, JOB_LIST) { Ok(Some((at, count))) => (at, count), _ => (0, 0) };
+    b.u64(start.flags | if jobs.1 != 0 { IN_JOB } else { 0 });
     b.u64(s.id() & !3);
     b.u64(start_flags);
     b.u64(read(0x40)? & 0xFFFF);
@@ -302,7 +318,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
         let h = if use_std { read64(0x50 + 8 * k)? & 0xFFFFFFFF } else { 0 };
         b.u64(h);
     }
-    b.u64(count);
+    b.u64(count + 1);
     // Its record, which it holds from its start: a process that opens it can't miss it.
     let record = crate::peers::prepare(s, image);
     match record { Some((fd, _, _)) => { fds.u64(fd); fds.u64(FIRST_FD + count); b.u64(FIRST_FD + count); } None => b.u64(0) }
@@ -317,10 +333,12 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     text(&mut b, if desktop == 0 { Wide { at: 0, count: 0 } } else { s.wide(desktop).map_err(|_| ACCESS_VIOLATION)? });
     // lpReserved2, which C runtimes use for their descriptors.
     let (reserved, reserved_size) = (read64(0x48)?, if u == 0 { 0 } else { s.r16(u + 0x42).map_err(|_| ACCESS_VIOLATION)? });
-    if reserved != 0 && reserved_size != 0 {
+    // It has handles of the size that this kind of program has.
+    if reserved != 0 && reserved_size != 0 && narrow == s.narrow() {
         b.u64(reserved_size);
         b.bytes(s.span(reserved, reserved_size, READ).map_err(|_| ACCESS_VIOLATION)?, reserved_size);
     } else { b.u64(0); }
+    b.bytes(given.at, given.size);
     b.bytes(handed.at, handed.size);
     poke(b.at, b.size);
 
@@ -331,6 +349,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     fds.u64(birth_out);
     fds.u64(4);
     let id = spawn(s, fds.at, fds.size / 16, game);
+    if nothing != crate::door::NO_FD { s.close(nothing); }
     s.close(report_in);
     s.close(birth_out);
     let id = match id { Ok(id) => id, Err(e) => { crate::peers::unprepare(s, record); s.close(report); s.close(birth); return Err(e); } };
@@ -342,12 +361,14 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     let number = number_of(id);
     poke(p + NUMBER, number);
     poke(p + HOST_ID, id);
+    poke(p + THIN, if narrow { 1 } else { 0 });
     poke(p + CODE, crate::nt::STILL_ACTIVE);
     poke(p + MAIN_THREAD, t);
     poke(t + NUMBER, number + 4);
     poke(t + CODE, crate::nt::STILL_ACTIVE);
     poke(t + PROCESS_OF, p);
     poke(t + object::BORN, s.now());
+    if start.token != 0 { poke(p + TOKEN_OF, start.token); poke(start.token + COUNT, peek(start.token + COUNT) + 1); }
     // Its record is there as CreateProcess returns, before the process itself gets to it.
     crate::peers::created(s, p, id, number, record);
     if start.flags & CREATE_SUSPENDED != 0 { poke(t + GO, birth + 1); } else { s.close(birth); }
@@ -373,6 +394,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
         give_back(record);
         return Err(NO_MEMORY);
     }
+    for i in 0..jobs.1 { if let Ok(h) = crate::layout::handle_of(s, jobs.0, i) { crate::job::add(s, h, p); } }
     let process = object::open(s, p).map_err(|_| NO_MEMORY)?;
     let thread = object::open(s, t).map_err(|_| NO_MEMORY)?;
     Ok(Started { process, thread, id: number, thread_id: number + 4 })
@@ -422,6 +444,8 @@ fn unlink<S: Sys>(s: &S, p: u64) {
 /// objects. It runs without the runtime's lock until then.
 pub fn watch(record: u64) -> u64 {
     if peek(record + 32) == crate::named_pipe::PIPE_WORK { return crate::named_pipe::work(record); }
+    if peek(record + 32) == crate::door::DOOR { return crate::door::work(record); }
+    if peek(record + 32) == crate::changes::FOLDER_WATCHER { return crate::changes::work(record); }
     if peek(record + 32) == crate::winsock::SOCKET_WAITER { return crate::winsock::waiter(record); }
     if peek(record + 32) == crate::winsock::SOCKET_GIVER { return crate::winsock::giver(record); }
     if peek(record + 32) == crate::console::SIGNAL_WATCHER { return crate::console::signals(record); }
@@ -537,36 +561,29 @@ pub fn image(s: &Mac) -> Option<Wide> { if s.p(BIRTH) == 0 { None } else { Some(
 /// Its handles: those it inherits at their values, and its input, output and errors.
 pub fn give_handles<S: Sys>(s: &S, p: u64) {
     let b = s.p(BIRTH);
+    if peek(b + B_FLAGS) & IN_JOB != 0 { crate::job::inside(s); }
     let mut at = handles_at(b);
     let mut i = 0u64;
     while i < peek(b + B_COUNT) {
-        let (h, fd, device, access, seeks) = (peek(at), peek(at + 8), peek(at + 16), peek(at + 24), peek(at + 32));
-        let o = adopt(s, fd, device, access, seeks);
-        match object::open_at(s, o, h) {
-            Ok(_) => { let _ = object::set_flags(s, h, 1, 1); }
-            Err(_) => { poke(o + COUNT, 1); object::release(s, o); }
+        let h = peek(at);
+        let o = crate::door::build(s, at + 16, peek(at + 8));
+        if o != 0 && h == 0 { crate::token::begin(s, o); }
+        else if o != 0 {
+            match object::open_at(s, o, h) {
+                Ok(_) => { let _ = object::set_flags(s, h, 1, 1); crate::door::take_grant(s, at + 16, h); }
+                Err(_) => if peek(o + COUNT) == 0 { poke(o + COUNT, 1); object::release(s, o); },
+            }
         }
-        at += INHERITED;
+        at += 16 + peek(at + 16);
         i += 1;
     }
     for k in 0..3u64 {
         let given = peek(b + B_STANDARD + 8 * k);
-        let h = if given != 0 && object::any(s, given).is_ok() { given } else { match file::standard(s, k) { Ok(h) => h, Err(_) => 0 } };
+        let none = given == 0 && peek(b + B_START_FLAGS) & STARTF_USESTDHANDLES != 0;
+        let h = if none || (given != 0 && object::any(s, given).is_ok()) { given } else { match file::standard(s, k) { Ok(h) => h, Err(_) => 0 } };
         poke(p + 0x20 + 8 * k, h);
         s.set_p(STANDARD + 8 * k, h);
     }
-}
-/// The object of a descriptor that this process got from another.
-fn adopt<S: Sys>(s: &S, fd: u64, device: u64, access: u64, seeks: u64) -> u64 {
-    let o = object::new(FILE);
-    poke(o + ACCESS, access);
-    poke(o + file::SHARE, 7);
-    if device == NULL_DEVICE { poke(o + DEVICE, NULL_DEVICE); return o; }
-    if device == crate::path::SOCKET_DEVICE { give_back(o); return crate::winsock::adopted(s, fd, 2); }
-    poke(o + FD, fd);
-    if s.terminal(fd) { poke(o + DEVICE, if access & file::WRITE_DATA != 0 { CONSOLE_OUT } else { CONSOLE_IN }); }
-    poke(o + STATE, if seeks != 0 { SEEKS | file::HOST_POSITION } else { 0 });
-    o
 }
 /// The object of an end of a new pipe.
 pub fn pipe_end<S: Sys>(s: &S, fd: u64, write: bool) -> u64 {
@@ -599,6 +616,7 @@ pub fn parent<S: Sys>(s: &S) -> u64 { if s.p(BIRTH) == 0 { 0 } else { peek(s.p(B
 /// A process that was started suspended waits here, before its DLLs run, until ResumeThread lets it go on.
 pub fn wait_to_go(s: &Mac) {
     let b = s.p(BIRTH);
+    if b != 0 { crate::door::open(s); }
     if b == 0 || peek(b) == 0 || peek(b) > 0xFFFFFFFF { return; }
     let from = peek(b) - 1;
     let one = scratch(s, 8);
@@ -643,9 +661,15 @@ fn environment_of<S: Sys>(s: &S, at: u64, flags: u64) -> Result<Wide, Fault> {
     let p = s.span(at, n, READ)?;
     Ok(text::widen(s, text::ANSI, p, n).0)
 }
-pub fn CreateProcessW<S: Sys>(s: &S, image: u64, line: u64, _process_security: u64, _thread_security: u64, inherit: u64, flags: u64, environment: u64, folder: u64, startup: u64, info: u64) -> Answer {
+/// CreateProcessAsUserW, and with a token of 0 CreateProcessW.
+pub fn CreateProcessAsUserW<S: Sys>(s: &S, token: u64, image: u64, line: u64, _process_security: u64, _thread_security: u64, inherit: u64, flags: u64, environment: u64, folder: u64, startup: u64, info: u64) -> Answer {
     if image == 0 && line == 0 { return fail(s, ERROR_BAD_PARAMETER); }
     s.span(info, 24, WRITE)?;
+    let mut of = 0u64;
+    if token != 0 {
+        let Some(o) = crate::token::of(s, token) else { return fail(s, 6); };
+        of = o;
+    }
     let start = Start {
         image: maybe_wide(s, image)?,
         line: maybe_wide(s, line)?,
@@ -654,6 +678,7 @@ pub fn CreateProcessW<S: Sys>(s: &S, image: u64, line: u64, _process_security: u
         flags,
         startup,
         inherit: inherit & 0xFF != 0,
+        token: of,
     };
     let r = create(s, &start);
     put_started(s, info, r)
@@ -669,12 +694,13 @@ pub fn CreateProcessA<S: Sys>(s: &S, image: u64, line: u64, _process_security: u
         flags,
         startup,
         inherit: inherit & 0xFF != 0,
+        token: 0,
     };
     let r = create(s, &start);
     put_started(s, info, r)
 }
-pub fn CreateProcessAsUserW<S: Sys>(s: &S, _token: u64, image: u64, line: u64, a: u64, b: u64, inherit: u64, flags: u64, environment: u64, folder: u64, startup: u64, info: u64) -> Answer {
-    CreateProcessW(s, image, line, a, b, inherit, flags, environment, folder, startup, info)
+pub fn CreateProcessW<S: Sys>(s: &S, image: u64, line: u64, a: u64, b: u64, inherit: u64, flags: u64, environment: u64, folder: u64, startup: u64, info: u64) -> Answer {
+    CreateProcessAsUserW(s, 0, image, line, a, b, inherit, flags, environment, folder, startup, info)
 }
 
 /// The attribute lists of STARTUPINFOEX: the room, how many are used, and each attribute, its size and value.

@@ -433,7 +433,8 @@ pub fn window_gone<S: Sys>(s: &S, w: u64) {
         i += 1;
     }
 }
-pub fn window_of_dc<S: Sys>(s: &S, h: u64) -> u64 { let d = dc_of(s, h); if d == 0 { 0 } else { peek(d + D_WINDOW) } }
+/// The window of a DC: the desktop's for one of the whole screen.
+pub fn window_of_dc<S: Sys>(s: &S, h: u64) -> u64 { let d = dc_of(s, h); if d == 0 { 0 } else if peek(d + D_KIND) == DC_SCREEN { window::desktop(s) } else { peek(d + D_WINDOW) } }
 
 // Drawing's targets.
 
@@ -810,10 +811,13 @@ fn get_object<S: Sys>(s: &S, h: u64, size: u64, to: u64, narrow: bool) -> Answer
     let size = size & 0xFFFFFFFF;
     let b = scratch(s, 128);
     fill(b, 0, 128);
+    // Words have 4 bytes in a 32-bit program's structures.
+    let word = s.word(to);
+    let thin = word == 4;
     let n = match peek(o + O_TYPE) {
         OBJ_PEN => { poke32(b, peek(o + P_STYLE)); poke32(b + 4, peek(o + P_WIDTH)); poke32(b + 12, peek(o + P_COLOR)); 16 }
-        OBJ_EXTPEN => { poke32(b, peek(o + P_EXT_STYLE)); poke32(b + 4, peek(o + P_WIDTH)); poke32(b + 12, peek(o + P_COLOR)); 32 }
-        OBJ_BRUSH => { poke32(b, peek(o + B_STYLE)); poke32(b + 4, peek(o + B_COLOR)); poke(b + 8, if peek(o + B_STYLE) == 3 { peek(o + B_BITMAP) } else { peek(o + B_HATCH) }); 16 }
+        OBJ_EXTPEN => { poke32(b, peek(o + P_EXT_STYLE)); poke32(b + 4, peek(o + P_WIDTH)); poke32(b + 12, peek(o + P_COLOR)); if thin { 28 } else { 32 } }
+        OBJ_BRUSH => { poke32(b, peek(o + B_STYLE)); poke32(b + 4, peek(o + B_COLOR)); crate::layout::put_word(b + 8, word, if peek(o + B_STYLE) == 3 { peek(o + B_BITMAP) } else { peek(o + B_HATCH) }); if thin { 12 } else { 16 } }
         OBJ_FONT => {
             if narrow {
                 copy(b, o + F_LOG, 28);
@@ -831,12 +835,14 @@ fn get_object<S: Sys>(s: &S, h: u64, size: u64, to: u64, narrow: bool) -> Answer
             poke16(b + 16, 1); poke16(b + 18, depth);
             if peek(o + M_DIB) != 0 {
                 poke32(b + 12, peek(o + M_DIB_STRIDE));
-                poke(b + 24, peek(o + M_DIB));
-                copy(b + 32, peek(o + M_HEADER), 40);
-                poke32(b + 72, peek(o + M_RED)); poke32(b + 76, peek(o + M_GREEN)); poke32(b + 80, peek(o + M_BLUE));
-                poke(b + 88, peek(o + M_SECTION));
-                if size >= 104 { 104 } else { 32 }
-            } else { 32 }
+                // The bits, then the header, the masks and the section, which follow the BITMAP in a DIBSECTION.
+                let (bits, head) = if thin { (20u64, 24u64) } else { (24, 32) };
+                crate::layout::put_word(b + bits, word, peek(o + M_DIB));
+                copy(b + head, peek(o + M_HEADER), 40);
+                poke32(b + head + 40, peek(o + M_RED)); poke32(b + head + 44, peek(o + M_GREEN)); poke32(b + head + 48, peek(o + M_BLUE));
+                if thin { poke32(b + 76, crate::narrow::handle_out(s, peek(o + M_SECTION))); if size >= 84 { 84 } else { 24 } }
+                else { poke(b + 88, peek(o + M_SECTION)); if size >= 104 { 104 } else { 32 } }
+            } else if thin { 24 } else { 32 }
         }
         OBJ_PAL => { poke16(b, peek(o + L_COUNT)); 2 }
         _ => 0,
@@ -2151,12 +2157,14 @@ pub fn GetKerningPairsW<S: Sys>(_s: &S, _h: u64, _n: u64, _to: u64) -> Answer { 
 pub fn GetFontLanguageInfo<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(0) }
 /// GetOutlineTextMetricsW. Partial: its TEXTMETRIC and a few of its sizes, without the faces' names.
 pub fn GetOutlineTextMetricsW<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
-    if to == 0 { return Ok(232); }
-    if size & 0xFFFFFFFF < 232 { return Ok(0); }
-    s.clear(to, 232)?;
-    s.w32(to, 232)?;
+    // Four pointers at the end, of 4 bytes each in a 32-bit program.
+    let whole = 200 + 4 * s.word(to);
+    if to == 0 { return Ok(whole); }
+    if size & 0xFFFFFFFF < whole { return Ok(0); }
+    s.clear(to, whole)?;
+    s.w32(to, whole)?;
     GetTextMetricsW(s, h, to + 4)?;
-    Ok(232)
+    Ok(whole)
 }
 
 /// TextOut and ExtTextOut: by the text's alignment, its background, ETO_OPAQUE 2 and ETO_CLIPPED 4, and lpDx's
@@ -2259,8 +2267,9 @@ fn enum_fonts<S: Sys>(s: &S, h: u64, want: u64, proc: u64, lp: u64, narrow: bool
         let name = crate::own::ascii(s, FAMILIES[i]);
         if want_name.count != 0 && !crate::text::same(name, want_name) { continue; }
         let mark = window::room_mark(s);
-        let lf = window::room(s, 92);
-        let tm = window::room(s, 80);
+        // Neither has a pointer in it, so a 32-bit program gets them as they are.
+        let lf = window::room_low(s, 92);
+        let tm = window::room_low(s, 80);
         poke32(lf, 0xFFFFFFF3);
         poke32(lf + 16, 400);
         poke8(lf + 27, if i == 1 || i == 6 || i == 7 { 0x31 } else { 0x22 });
@@ -2286,6 +2295,7 @@ pub fn EnumFontsA<S: Sys>(s: &S, h: u64, _face: u64, proc: u64, lp: u64) -> Answ
 /// Fonts that programs add for themselves. Partial: the Mac can't use their files through Core Text's names yet,
 /// so they count as added and draw in the substitutes.
 pub fn AddFontResourceExW<S: Sys>(_s: &S, _path: u64, _flags: u64, _reserved: u64) -> Answer { Ok(1) }
+pub fn AddFontResourceExA<S: Sys>(_s: &S, _path: u64, _flags: u64, _reserved: u64) -> Answer { Ok(1) }
 pub fn AddFontResourceW<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
 pub fn AddFontResourceA<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
 pub fn RemoveFontResourceExW<S: Sys>(_s: &S, _path: u64, _flags: u64, _reserved: u64) -> Answer { Ok(1) }
@@ -2804,12 +2814,14 @@ pub fn GetCharWidthFloatW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64)
 pub fn GetCharWidthFloatA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { width_floats(s, h, first, last, to, true) }
 /// OUTLINETEXTMETRICA: as the W one, 232 bytes, with TEXTMETRICA at 4.
 pub fn GetOutlineTextMetricsA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
-    if to == 0 { return Ok(232); }
-    if size & 0xFFFFFFFF < 232 { return Ok(0); }
-    s.clear(to, 232)?;
-    s.w32(to, 232)?;
+    // The numbers end at 196, and the four pointers follow, at a multiple of their size.
+    let whole = if s.small(to) { 212 } else { 232 };
+    if to == 0 { return Ok(whole); }
+    if size & 0xFFFFFFFF < whole { return Ok(0); }
+    s.clear(to, whole)?;
+    s.w32(to, whole)?;
     GetTextMetricsA(s, h, to + 4)?;
-    Ok(232)
+    Ok(whole)
 }
 
 /// GetCharacterPlacement: left to right, a glyph for each character, which is the character. GCP_RESULTS:

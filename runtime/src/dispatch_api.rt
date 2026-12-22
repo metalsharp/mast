@@ -6,7 +6,7 @@
 
 use crate::comobj::*;
 use crate::effects::*;
-use crate::own::{Buffer, Wide};
+use crate::own::{Buffer, Wide, scratch};
 use crate::state::*;
 use crate::typelib::*;
 use crate::variant::VariantChangeTypeEx;
@@ -26,15 +26,17 @@ const BAD_INDEX: u64 = 0x8002000B;
 /// An argument by its place, or by its name, as a type.
 pub fn DispGetParam<S: Sys>(s: &S, parameters: u64, position: u64, target: u64, result: u64, argument: u64) -> Answer {
     if parameters == 0 || result == 0 { return Ok(E_INVALIDARG); }
-    let (list, names, count, named) = (s.r64(parameters)?, s.r64(parameters + 8)?, s.r32(parameters + 16)?, s.r32(parameters + 20)?);
+    // DISPPARAMS: the arguments, the names' numbers, and how many each.
+    let step = word_size(s, parameters);
+    let (list, names, count, named) = (word(s, parameters)?, word(s, parameters + step)?, s.r32(parameters + 2 * step)?, s.r32(parameters + 2 * step + 4)?);
     let position = position & 0xFFFFFFFF;
     if named > count { return Ok(E_INVALIDARG); }
     let mut found = 0u64;
     if position < count - named { found = count - position; }
     else { for k in 0..named { if s.r32(names + 4 * k)? == position { found = k + 1; } } }
     if found == 0 { return Ok(NO_PARAMETER); }
-    s.clear(result, 24)?;
-    let e = VariantChangeTypeEx(s, result, list + 24 * (found - 1), 0x400, 0, target & 0xFFFF)?;
+    s.clear(result, variant_size(s))?;
+    let e = VariantChangeTypeEx(s, result, list + variant_size(s) * (found - 1), 0x400, 0, target & 0xFFFF)?;
     if failed(e) { s.want32(argument, found - 1)?; }
     Ok(e)
 }
@@ -53,7 +55,8 @@ fn comes_back(kind: u64, method: bool) -> u64 {
 pub fn DispCallFunc<S: Sys>(s: &S, instance: u64, entry: u64, convention: u64, back: u64, count: u64, types: u64, values: u64, result: u64) -> Answer {
     let (count, back) = (count & 0xFFFFFFFF, back & 0xFFFF);
     if count > 60 || convention & 0xFFFFFFFF > 9 || (count != 0 && (types == 0 || values == 0)) || back == 36 { return Ok(E_INVALIDARG); }
-    let function = if instance == 0 { entry } else { s.r64(s.r64(instance)? + entry)? };
+    let function = if instance == 0 { entry } else { word(s, crate::com::table_of(s, instance)? + entry)? };
+    if s.narrow() { return call_narrow(s, instance, function, back, count, types, values, result); }
     let way = comes_back(back, instance != 0);
     // Copies of what goes by a pointer, and the result's room.
     let copies = room(s, 24 * (count + 1));
@@ -65,21 +68,21 @@ pub fn DispCallFunc<S: Sys>(s: &S, instance: u64, entry: u64, convention: u64, b
     if instance != 0 { a[0] = instance; n = 1; }
     if way == 3 { a[n as usize] = copies; n += 1; }
     for i in 0..count {
-        let (kind, v) = (s.r16(types + 2 * i)?, s.r64(values + 8 * i)?);
-        let mut word = 0u64;
-        if kind & 0x6000 != 0 { word = s.r64(v + 8)?; }
+        let (kind, v) = (s.r16(types + 2 * i)?, word(s, values + 8 * i)?);
+        let mut value = 0u64;
+        if kind & 0x6000 != 0 { value = s.r64(v + 8)?; }
         else if kind == 12 || kind == 14 {
-            word = copies + 24 * (i + 1);
-            s.give(word, s.span(v, 24, READ)?, if kind == 12 { 24 } else { 16 })?;
+            value = copies + 24 * (i + 1);
+            s.give(value, s.span(v, 24, READ)?, if kind == 12 { 24 } else { 16 })?;
             // A DECIMAL's first word isn't its own.
-            if kind == 14 { s.w16(word, 0)?; }
+            if kind == 14 { s.w16(value, 0)?; }
         } else {
-            word = match crate::variant::size_of(kind) { 1 => s.r8(v + 8)?, 2 => s.r16(v + 8)?, 4 => s.r32(v + 8)?, _ => s.r64(v + 8)? };
-            if kind != 4 { word = crate::variant::tidy(kind, word); }
+            value = match crate::variant::size_of(kind) { 1 => s.r8(v + 8)?, 2 => s.r16(v + 8)?, 4 => s.r32(v + 8)?, _ => s.r64(v + 8)? };
+            if kind != 4 { value = crate::variant::tidy(kind, value); }
         }
         // The first four are in the registers for reals too.
-        if n < 4 { s.set_t(VECTORS + 16 * n, word); s.set_t(VECTORS + 16 * n + 8, 0); }
-        a[n as usize] = word;
+        if n < 4 { s.set_t(VECTORS + 16 * n, value); s.set_t(VECTORS + 16 * n + 8, 0); }
+        a[n as usize] = value;
         n += 1;
     }
     let mut got = 0u64;
@@ -111,11 +114,78 @@ pub fn DispCallFunc<S: Sys>(s: &S, instance: u64, entry: u64, convention: u64, b
     Ok(S_OK)
 }
 
+/// DispCallFunc in a 32-bit program, where the convention matters only for who takes the arguments off the stack, and
+/// that is put right after any call. They are words there, two for 8 bytes and four for a VARIANT or a DECIMAL.
+fn call_narrow<S: Sys>(s: &S, instance: u64, function: u64, back: u64, count: u64, types: u64, values: u64, result: u64) -> Answer {
+    let way = comes_back(back, instance != 0);
+    let copies = room(s, 24);
+    if copies == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(copies, 24)?;
+    let mut a = [0u64; 244];
+    let mut n = 0u64;
+    if instance != 0 { a[0] = instance; n = 1; }
+    if way == 3 { a[n as usize] = copies; n += 1; }
+    for i in 0..count {
+        let (kind, v) = (s.r16(types + 2 * i)?, s.r32(values + 4 * i)?);
+        if kind == 12 || kind == 14 {
+            for k in 0..4u64 { a[(n + k) as usize] = s.r32(v + 4 * k)?; }
+            if kind == 14 { a[n as usize] = a[n as usize] & 0xFFFF0000; }
+            n += 4;
+            continue;
+        }
+        let size = if crate::variant::is_pointer(kind) { 4 } else { crate::variant::size_of(kind) };
+        a[n as usize] = crate::variant::tidy(if size == 4 { 19 } else { kind }, match size { 1 => s.r8(v + 8)?, 2 => s.r16(v + 8)?, _ => s.r32(v + 8)? }) & 0xFFFFFFFF;
+        n += 1;
+        if size == 8 { a[n as usize] = s.r32(v + 12)?; n += 1; }
+    }
+    let mut got = call_words(s, function, &a, n)?;
+    if way == 1 || way == 2 { got = take_real(s); }
+    if way == 1 { got = (f64::from_bits(got) as f32).to_bits() as u64; }
+    if result != 0 {
+        if back == 12 || back == 14 { s.give(result, s.span(copies, 16, READ)?, 16)?; if back == 14 { s.w16(result, 14)?; } }
+        else {
+            s.clear(result, 16)?;
+            s.w16(result, back)?;
+            if way == 3 { got = s.r64(copies)?; }
+            if crate::variant::is_pointer(back) || back == 25 { s.w32(result + 8, got)?; }
+            else { match crate::variant::size_of(back) { 1 => s.w8(result + 8, got)?, 2 => s.w16(result + 8, got)?, 4 => s.w32(result + 8, got)?, 8 => s.w64(result + 8, got)?, _ => {} } }
+        }
+    }
+    free(s, copies);
+    Ok(S_OK)
+}
+/// Calls a function of a 32-bit program with the first `n` of `a`, up to 255 numbers of 32 bits: its result of 64.
+pub fn call_words<S: Sys>(s: &S, function: u64, a: &[u64], n: u64) -> Answer {
+    let d = scratch(s, 8 + 4 * n);
+    poke32(d, n << 8 | n << 16);
+    poke32(d + 4, crate::narrow::U64);
+    for i in 0..n { poke32(d + 8 + 4 * i, crate::narrow::U32); }
+    s.call_as(function, a, d)
+}
+/// Takes the number off the x87's stack that a function returned there: the bits of the double nearest.
+pub fn take_real<S: Sys>(s: &S) -> u64 {
+    let status = s.t(X87_STATUS);
+    let top = (status >> 11) & 7;
+    let (low, high) = (s.t(X87 + 16 * top), s.t(X87 + 16 * top + 8) & 0xFFFF);
+    s.set_t(X87_STATUS, status & !0x3800 | ((top + 1) & 7) << 11);
+    s.set_t(X87_TAGS, s.t(X87_TAGS) & !(1 << (top as u32)));
+    let (sign, exponent) = (high >> 15 << 63, high & 0x7FFF);
+    if exponent == 0x7FFF { return sign | 0x7FF << 52 | (low << 1) >> 12; }
+    // Below a double's least with all its bits it is 0 here.
+    if low == 0 || exponent < 15361 { return sign; }
+    let rest = low & 0x7FF;
+    let half = rest > 0x400 || (rest == 0x400 && low >> 11 & 1 == 1);
+    let v = ((exponent - 15360) << 52 | (low << 1) >> 12) + if half { 1 } else { 0 };
+    if v >= 0x7FF << 52 { sign | 0x7FF << 52 } else { sign | v }
+}
+
 /// A type for an INTERFACEDATA: METHODDATAs of 40 bytes, each with its name, PARAMDATAs, number, place in the vtable,
-/// convention, how many parameters, what kind of call, and what it gives.
+/// convention, how many parameters, what kind of call, and what it gives. Partial: not for 32-bit programs, see
+/// `CreateTypeLib2`.
 pub fn CreateDispTypeInfo<S: Sys>(s: &S, data: u64, locale: u64, to: u64) -> Answer {
     if data == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
+    if s.narrow() { return Ok(E_NOTIMPL); }
     let (list, count) = (s.r64(data)?, s.r32(data + 8)?);
     let lib = new_library(s, 3);
     if lib == 0 { return Ok(E_OUTOFMEMORY); }
@@ -157,7 +227,7 @@ pub fn CreateDispTypeInfo<S: Sys>(s: &S, data: u64, locale: u64, to: u64) -> Ans
     let info = info_for(s, lib, t)?;
     // The type holds its library.
     release(s, lib)?;
-    s.w64(to, info)?;
+    put_word(s, to, info)?;
     Ok(if info == 0 { E_OUTOFMEMORY } else { S_OK })
 }
 /// A VARTYPE as a TYPEDESC: one with VT_BYREF or VT_ARRAY stays a word, which `flat` gives as it is.
@@ -167,7 +237,7 @@ fn put_kind<S: Sys>(s: &S, e: u64, kind: u64) -> Result<(), Fault> { s.w16(e + 8
 /// it is its own.
 pub fn CreateStdDispatch<S: Sys>(s: &S, outer: u64, this: u64, info: u64, to: u64) -> Answer {
     if this == 0 || info == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     let o = new(s, STD_DISPATCH_INNER, 48);
     if o == 0 { return Ok(E_OUTOFMEMORY); }
     give_part(s, o, STD_DISPATCH);
@@ -175,18 +245,18 @@ pub fn CreateStdDispatch<S: Sys>(s: &S, outer: u64, this: u64, info: u64, to: u6
     poke(o + OUTER, if outer == 0 { o } else { outer });
     poke(o + THIS, this);
     poke(o + INFO, info);
-    s.w64(to, o)?;
+    put_word(s, to, o)?;
     Ok(S_OK)
 }
 pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let i = s.r64(o + INFO)?; release(s, i)?; Ok(()) }
 pub fn MastDispatch_GetTypeInfoCount<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, 1)?; Ok(S_OK) }
 pub fn MastDispatch_GetTypeInfo<S: Sys>(s: &S, p: u64, number: u64, _locale: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     if number & 0xFFFFFFFF != 0 { return Ok(BAD_INDEX); }
     let i = s.r64(p - DISPATCH_PART + INFO)?;
     add_ref(s, i)?;
-    s.w64(to, i)?;
+    put_word(s, to, i)?;
     Ok(S_OK)
 }
 pub fn MastDispatch_GetIDsOfNames<S: Sys>(s: &S, p: u64, _iid: u64, names: u64, count: u64, _locale: u64, ids: u64) -> Answer { DispGetIDsOfNames(s, s.r64(p - DISPATCH_PART + INFO)?, names, count, ids) }
@@ -216,7 +286,7 @@ pub fn RegisterActiveObject<S: Sys>(s: &S, o: u64, class: u64, flags: u64, to: u
     let r = room(s, 16);
     let mut e = active_name(s, class, r)?;
     if !failed(e) {
-        let (name, table) = (s.r64(r)?, s.r64(r + 8)?);
+        let (name, table) = (word(s, r)?, word(s, r + 8)?);
         // ACTIVEOBJECT_WEAK is 1, and ROTFLAGS_REGISTRATIONKEEPSALIVE too, for the other.
         e = invoke(s, table, 3, &[if flags & 1 != 0 { 0 } else { 1 }, o, name, to])?;
         release(s, name)?;
@@ -229,7 +299,7 @@ pub fn RevokeActiveObject<S: Sys>(s: &S, number: u64, reserved: u64) -> Answer {
     if reserved != 0 { return Ok(E_INVALIDARG); }
     let r = room(s, 8);
     crate::moniker::GetRunningObjectTable(s, 0, r)?;
-    let table = s.r64(r)?;
+    let table = word(s, r)?;
     free(s, r);
     let e = invoke(s, table, 4, &[number])?;
     release(s, table)?;
@@ -238,11 +308,11 @@ pub fn RevokeActiveObject<S: Sys>(s: &S, number: u64, reserved: u64) -> Answer {
 /// Partial: as RegisterActiveObject.
 pub fn GetActiveObject<S: Sys>(s: &S, class: u64, reserved: u64, to: u64) -> Answer {
     if class == 0 || to == 0 || reserved != 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     let r = room(s, 16);
     let mut e = active_name(s, class, r)?;
     if !failed(e) {
-        let (name, table) = (s.r64(r)?, s.r64(r + 8)?);
+        let (name, table) = (word(s, r)?, word(s, r + 8)?);
         e = invoke(s, table, 6, &[name, to])?;
         release(s, name)?;
         release(s, table)?;
@@ -273,7 +343,7 @@ pub fn GetVarConversionLocaleSetting<S: Sys>(s: &S, to: u64) -> Answer { if to =
 /// The class object of an OLE font or picture. ole32 leads here too.
 pub fn DllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
     if class == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     crate::classes::own_class_object(s, class, iid, to)
 }
 /// S_FALSE: it stays.

@@ -445,6 +445,47 @@ static void services() {
     CHECK(ControlService(s, SERVICE_CONTROL_STOP, &st));
     IS(wait_for(s, SERVICE_STOPPED), SERVICE_STOPPED);
     FAILS(ControlService(s, SERVICE_CONTROL_STOP, &st), ERROR_SERVICE_NOT_ACTIVE);
+    // Its settings again: what isn't given stays.
+    CHECK(ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, L"RpcSs\0EventLog\0", NULL, NULL, L"Changed name"));
+    {
+        std::vector<BYTE> room(4096);
+        QUERY_SERVICE_CONFIGW *c = (QUERY_SERVICE_CONFIGW *)room.data();
+        DWORD need = 0;
+        CHECK(QueryServiceConfigW(s, c, room.size(), &need));
+        IS(c->dwStartType, SERVICE_DISABLED);
+        CHECK(c->dwServiceType == SERVICE_WIN32_OWN_PROCESS && c->lpBinaryPathName[0]);
+        CHECK(!lstrcmpW(c->lpDisplayName, L"Changed name") && !lstrcmpW(c->lpDependencies, L"RpcSs") && !lstrcmpW(c->lpDependencies + 6, L"EventLog"));
+        CHECK(ChangeServiceConfigA(s, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, "", NULL, NULL, "Narrow name"));
+        CHECK(QueryServiceConfigW(s, c, room.size(), &need));
+        CHECK(c->dwStartType == SERVICE_DEMAND_START && !lstrcmpW(c->lpDisplayName, L"Narrow name") && !c->lpDependencies[0]);
+        CHECK(!ChangeServiceConfigW(s, SERVICE_NO_CHANGE, 9, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        // Its security: asked for by size, changed as an absolute descriptor, and read back.
+        need = 0;
+        CHECK(!QueryServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, room.data(), 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need >= 20);
+        CHECK(QueryServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, room.data(), need, &need));
+        BOOL present = FALSE, usual = FALSE;
+        PACL list = NULL;
+        CHECK(GetSecurityDescriptorDacl(room.data(), &present, &list, &usual) && present && list);
+        SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY;
+        PSID everyone = NULL;
+        CHECK(AllocateAndInitializeSid(&world, 1, 0, 0, 0, 0, 0, 0, 0, 0, &everyone));
+        BYTE acl[256];
+        InitializeAcl((PACL)acl, sizeof acl, ACL_REVISION);
+        CHECK(AddAccessAllowedAce((PACL)acl, ACL_REVISION, SERVICE_START | SERVICE_QUERY_STATUS, everyone));
+        SECURITY_DESCRIPTOR d;
+        InitializeSecurityDescriptor(&d, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorDacl(&d, TRUE, (PACL)acl, FALSE);
+        CHECK(SetServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, &d));
+        CHECK(QueryServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, room.data(), room.size(), &need));
+        list = NULL;
+        CHECK(GetSecurityDescriptorDacl(room.data(), &present, &list, &usual) && present && list && list->AceCount == 1);
+        ACCESS_ALLOWED_ACE *ace = NULL;
+        CHECK(list && GetAce(list, 0, (void **)&ace) && ace->Mask == (SERVICE_START | SERVICE_QUERY_STATUS) && EqualSid(&ace->SidStart, everyone));
+        PSID owner = NULL;
+        CHECK(QueryServiceObjectSecurity(s, OWNER_SECURITY_INFORMATION, room.data(), room.size(), &need) && GetSecurityDescriptorOwner(room.data(), &owner, &usual) && owner);
+        CHECK(!SetServiceObjectSecurity(NULL, DACL_SECURITY_INFORMATION, &d) && GetLastError() == ERROR_INVALID_HANDLE);
+        FreeSid(everyone);
+    }
     CHECK(DeleteService(s));
     CloseServiceHandle(s);
     FAILS(OpenServiceA(m, "MastTest", SERVICE_QUERY_STATUS), ERROR_SERVICE_DOES_NOT_EXIST);
@@ -958,10 +999,10 @@ static void dde() {
     CHECK(DdeDisconnect(v));
     IS(ended, 1);
     CHECK(DdeUninitialize(c)); CHECK(DdeUninitialize(s));
-    LPARAM l = PackDDElParam(WM_DDE_ACK, 0x123456789, 0x42);
+    LPARAM l = PackDDElParam(WM_DDE_ACK, (UINT_PTR)0x123456789, 0x42);
     UINT_PTR lo = 0, hi = 0;
     CHECK(UnpackDDElParam(WM_DDE_ACK, l, &lo, &hi));
-    CHECK(lo == 0x123456789 && hi == 0x42);
+    CHECK(lo == (UINT_PTR)0x123456789 && hi == 0x42);
     CHECK(FreeDDElParam(WM_DDE_ACK, l));
 }
 
@@ -1040,9 +1081,10 @@ static void small() {
     { FROM("msdmo.dll", HRESULT, MoInitMediaType, (void *, DWORD)) {
         BYTE b[88];
         IS(pMoInitMediaType(b, 18), S_OK);
-        IS(*(DWORD *)(b + 72), 18);
-        CHECK(*(void **)(b + 80));
-        FROM("msdmo.dll", HRESULT, MoFreeMediaType, (void *)) { IS(pMoFreeMediaType(b), S_OK); CHECK(!*(void **)(b + 80)); }
+        const int size = sizeof(void *) == 8 ? 72 : 64, place = sizeof(void *) == 8 ? 80 : 68;
+        IS(*(DWORD *)(b + size), 18);
+        CHECK(*(void **)(b + place));
+        FROM("msdmo.dll", HRESULT, MoFreeMediaType, (void *)) { IS(pMoFreeMediaType(b), S_OK); CHECK(!*(void **)(b + place)); }
     } }
     { FROM("usp10.dll", HRESULT, ScriptItemize, (const WCHAR *, int, int, void *, void *, void *, int *)) {
         // Latin, then Hebrew, which runs from right to left.
@@ -1085,7 +1127,8 @@ static void small() {
             IS((DWORD)pPdhCollectQueryData(q), 0x800007D5);
             IS(pPdhAddEnglishCounterW(q, L"\\Processor(_Total)\\% Processor Time", 0, &c), 0);
             IS(pPdhAddEnglishCounterW(q, L"\\Memory\\Available MBytes", 0, &d), 0);
-            CHECK(pPdhAddEnglishCounterW(q, L"nothing", 0, &d) != 0);
+            HANDLE none;
+            CHECK(pPdhAddEnglishCounterW(q, L"nothing", 0, &none) != 0);
             IS(pPdhCollectQueryData(q), 0);
             IS((DWORD)pPdhGetFormattedCounterValue(c, 0x200, NULL, &r), 0xC0000BC6);
             Sleep(300);
@@ -1114,8 +1157,9 @@ static void small() {
         BYTE *r = NULL;
         IS(pDnsQuery_W(L"localhost", 1, 0, NULL, (void **)&r, NULL), 0);
         if (r) {
-            CHECK(!_wcsicmp(*(LPWSTR *)(r + 8), L"localhost"));
-            IS(*(WORD *)(r + 16), 1); IS(*(WORD *)(r + 18), 4); IS(*(DWORD *)(r + 32), 0x0100007F);
+            BYTE *type = r + 2 * sizeof(void *);
+            CHECK(!_wcsicmp(((LPWSTR *)r)[1], L"localhost"));
+            IS(*(WORD *)type, 1); IS(*(WORD *)(type + 2), 4); IS(*(DWORD *)(type + 16), 0x0100007F);
             FROM("dnsapi.dll", void, DnsFree, (void *, int)) pDnsFree(r, 1);
         }
     } }

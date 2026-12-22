@@ -25,7 +25,7 @@ void *task_memory(size_t size) {
     std::call_once(once, [] { allocate = program_function("ole32.dll", "CoTaskMemAlloc"); });
     if (!allocate) return nullptr;
     uint64_t arguments[] = { size };
-    return reinterpret_cast<void *>(host->call_program(allocate, "LL", arguments));
+    return reinterpret_cast<void *>(host->call_program(allocate, "pZ", arguments));
 }
 WCHAR *task_text(const std::u16string &text) {
     size_t size = (text.size() + 1) * 2;

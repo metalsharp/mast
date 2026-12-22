@@ -1,0 +1,367 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Media Foundation's and DXVA's side of a Direct3D device: the device managers of mfplat.dll and dxva2.dll, which
+//! share a device between threads and are the same but for the order of their methods, the media buffer of a DXGI
+//! surface, and what finds decoders, cameras and readers. There are no decoders on Mast yet, and no cameras are shown,
+//! so nothing of these is found.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::mfattributes::{MF_E_ATTRIBUTENOTFOUND, OWN};
+use crate::mfobjects::{IMFMEDIABUFFER, R_LOCKS, R_MANAGER, hand, own_record, share};
+use crate::own::{copy, give_back, keep};
+use crate::state::*;
+
+pub const DXGI_METHODS: [&[u8]; 7] = [
+    b"MastMfDevice_CloseDeviceHandle", b"MastMfDevice_GetVideoService", b"MastMfDevice_LockDevice", b"MastMfDevice_OpenDeviceHandle",
+    b"MastMfDevice_ResetDevice", b"MastMfDevice_TestDevice", b"MastMfDevice_UnlockDevice",
+];
+pub const D3D9_METHODS: [&[u8]; 7] = [
+    b"MastDxva_ResetDevice", b"MastDxva_OpenDeviceHandle", b"MastDxva_CloseDeviceHandle", b"MastDxva_TestDevice",
+    b"MastDxva_LockDevice", b"MastDxva_UnlockDevice", b"MastDxva_GetVideoService",
+];
+pub const SURFACE_METHODS: [&[u8]; 5] = [
+    b"MastMfSurface_Lock", b"MastMfSurface_Unlock", b"MastMfSurface_GetCurrentLength", b"MastMfSurface_SetCurrentLength", b"MastMfSurface_GetMaxLength",
+];
+pub const PLANE_METHODS: [&[u8]; 9] = [
+    b"MastMfSurface_Lock2D", b"MastMfSurface_Unlock2D", b"MastMfSurface_GetScanline0AndPitch", b"MastMfSurface_IsContiguousFormat",
+    b"MastMfSurface_GetContiguousLength", b"MastMfSurface_ContiguousCopyTo", b"MastMfSurface_ContiguousCopyFrom",
+    b"MastMfSurface_Lock2DSize", b"MastMfSurface_Copy2DTo",
+];
+pub const DXGI_BUFFER_METHODS: [&[u8]; 4] = [
+    b"MastMfSurface_GetResource", b"MastMfSurface_GetSubresourceIndex", b"MastMfSurface_GetUnknown", b"MastMfSurface_SetUnknown",
+];
+
+const IMFDXGIDEVICEMANAGER: (u64, u64) = (0x40F82DB6EB533D5D, 0x074F01924649A997);
+pub const ID3D9MANAGER: (u64, u64) = (0x4CF406D5A0CADE0F, 0x75AA25D7CDF3C7A1);
+const IMF2DBUFFER: (u64, u64) = (0x44EC9ED97DC9D5F9, 0xBB9F58BB0006BF9B);
+const IMF2DBUFFER2: (u64, u64) = (0x436F431633AE5EA6, 0xEC29F8223DD7DD8D);
+const IMFDXGIBUFFER: (u64, u64) = (0x48B11C9EE7174CFA, 0x58C2BF2662626688);
+const IMFGETSERVICE: (u64, u64) = (0x415A4383FA993888, 0xF7F68C2A47DD30A9);
+const ID3D11TEXTURE2D: (u64, u64) = (0x4E89D2086F15AAF2, 0x9C4FD3359548B49A);
+const ID3D12RESOURCE: (u64, u64) = (0x4059A72E696442BE, 0xAD0F04985C5B79BC);
+const SOURCE_TYPE: (u64, u64) = (0x478F252AC60AC5FE, 0xD3CAF7A58FBCEFA0);
+
+const NOT_INITIALIZED: u64 = 0x80041000;
+const NEW_VIDEO_DEVICE: u64 = 0x80041001;
+const VIDEO_DEVICE_LOCKED: u64 = 0x80041002;
+const E_HANDLE: u64 = 0x80070006;
+const ALREADY_EXISTS: u64 = 0x80071392; // ERROR_OBJECT_ALREADY_EXISTS
+const MF_E_UNSUPPORTED_SERVICE: u64 = 0xC00D36BA;
+const MF_E_NOT_FOUND: u64 = 0xC00D36D5;
+const MF_E_TOPO_CODEC_NOT_FOUND: u64 = 0xC00D5212;
+
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    if class == MF_MANAGER && iid == IMFDXGIDEVICEMANAGER { return class; }
+    if class == DXVA_MANAGER && iid == ID3D9MANAGER { return class; }
+    if class != MF_SURFACE { return NO_CLASS; }
+    if iid == IMFMEDIABUFFER { MF_SURFACE } else if iid == IMF2DBUFFER || iid == IMF2DBUFFER2 { MF_SURFACE_PLANE } else if iid == IMFDXGIBUFFER { MF_SURFACE_DXGI } else { NO_CLASS }
+}
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class == MF_SURFACE { release(s, peek(o + F_STORE))?; release(s, peek(o + F_RESOURCE))?; return Ok(()); }
+    release(s, peek(o + V_DEVICE))?;
+    if peek(o + V_ROOM) != 0 { give_back(peek(o + V_LIST)); }
+    Ok(())
+}
+
+// The device managers. A handle is a number from 1, and what is kept of it the device that it was opened for: how often
+// ResetDevice had been called.
+
+const V_DEVICE: u64 = 16;
+const V_TOKEN: u64 = 24;
+const V_RESETS: u64 = 32;
+const V_HANDLES: u64 = 40;
+const V_ROOM: u64 = 48;
+const V_LIST: u64 = 56;
+/// The handle that has the device locked, or 0.
+const V_LOCKED: u64 = 64;
+/// Set as the device is unlocked.
+const V_FREE: u64 = 72;
+const V_SIZE: u64 = 80;
+
+fn new_manager<S: Sys>(s: &S, class: u64) -> u64 {
+    let o = new(s, class, V_SIZE);
+    if o != 0 { poke(o + V_TOKEN, ((o >> 4) ^ s.ticks()) & 0x7FFFFFFF | 1); }
+    o
+}
+fn create<S: Sys>(s: &S, class: u64, token: u64, to: u64) -> Answer {
+    if token == 0 || to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let o = new_manager(s, class);
+    if o != 0 { s.w32(token, peek(o + V_TOKEN))?; }
+    hand(s, to, o)
+}
+pub fn MFCreateDXGIDeviceManager<S: Sys>(s: &S, token: u64, to: u64) -> Answer { create(s, MF_MANAGER, token, to) }
+pub fn DXVA2CreateDirect3DDeviceManager9<S: Sys>(s: &S, token: u64, to: u64) -> Answer { create(s, DXVA_MANAGER, token, to) }
+
+/// S_OK for a handle of the device that there is now, or the error.
+fn check(o: u64, h: u64) -> u64 {
+    if !is_open(o, h) { return E_HANDLE; }
+    if peek(o + V_DEVICE) == 0 { return NOT_INITIALIZED; }
+    if peek(peek(o + V_LIST) + 8 * (h - 1)) != peek(o + V_RESETS) { NEW_VIDEO_DEVICE } else { S_OK }
+}
+fn is_open(o: u64, h: u64) -> bool { h != 0 && h <= peek(o + V_HANDLES) && peek(peek(o + V_LIST) + 8 * (h - 1)) != 0 }
+
+pub fn MastMfDevice_ResetDevice<S: Sys>(s: &S, o: u64, device: u64, token: u64) -> Answer {
+    if device == 0 { return Ok(E_POINTER); }
+    if token & 0xFFFFFFFF != peek(o + V_TOKEN) { return Ok(E_INVALIDARG); }
+    add_ref(s, device)?;
+    let old = peek(o + V_DEVICE);
+    poke(o + V_DEVICE, device);
+    poke(o + V_RESETS, peek(o + V_RESETS) + 1);
+    release(s, old)?;
+    Ok(S_OK)
+}
+pub fn MastMfDevice_OpenDeviceHandle<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    if peek(o + V_DEVICE) == 0 { return Ok(NOT_INITIALIZED); }
+    let (n, mut i) = (peek(o + V_HANDLES), 0);
+    while i < n && peek(peek(o + V_LIST) + 8 * i) != 0 { i += 1; }
+    if i == peek(o + V_ROOM) {
+        let list = keep(8 * (2 * n + 8));
+        copy(list, peek(o + V_LIST), 8 * n);
+        if n != 0 { give_back(peek(o + V_LIST)); }
+        poke(o + V_LIST, list);
+        poke(o + V_ROOM, 2 * n + 8);
+    }
+    poke(peek(o + V_LIST) + 8 * i, peek(o + V_RESETS));
+    if i == n { poke(o + V_HANDLES, n + 1); }
+    put_word(s, to, i + 1)?;
+    Ok(S_OK)
+}
+pub fn MastMfDevice_CloseDeviceHandle<S: Sys>(s: &S, o: u64, h: u64) -> Answer {
+    if !is_open(o, h) { return Ok(E_HANDLE); }
+    if peek(o + V_LOCKED) == h { unlock(s, o); }
+    poke(peek(o + V_LIST) + 8 * (h - 1), 0);
+    Ok(S_OK)
+}
+pub fn MastMfDevice_TestDevice<S: Sys>(_s: &S, o: u64, h: u64) -> Answer { Ok(check(o, h)) }
+fn unlock<S: Sys>(s: &S, o: u64) { poke(o + V_LOCKED, 0); poke32(o + V_FREE, 1); s.wake(o + V_FREE); }
+/// Waits for the device if it must; S_OK with the device locked for a handle.
+fn lock<S: Sys>(s: &S, o: u64, h: u64, wait: bool) -> u64 {
+    loop {
+        let e = check(o, h);
+        if e != S_OK { return e; }
+        if peek(o + V_LOCKED) == 0 { poke(o + V_LOCKED, h); return S_OK; }
+        if !wait { return VIDEO_DEVICE_LOCKED; }
+        poke32(o + V_FREE, 0);
+        s.block(o + V_FREE, 500000);
+    }
+}
+/// As the documentation says, a thread that locks the device twice waits for itself.
+pub fn MastMfDevice_LockDevice<S: Sys>(s: &S, o: u64, h: u64, iid: u64, to: u64, wait: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    add_ref(s, o)?;
+    let mut e = lock(s, o, h, wait & 0xFFFFFFFF != 0);
+    if e == S_OK {
+        let device = peek(o + V_DEVICE);
+        e = if iid == 0 { share(s, to, device)? } else { query_at(s, device, iid, to)? };
+        if failed(e) { unlock(s, o); }
+    }
+    release(s, o)?;
+    Ok(e)
+}
+pub fn MastMfDevice_UnlockDevice<S: Sys>(s: &S, o: u64, h: u64, _save: u64) -> Answer {
+    if !is_open(o, h) { return Ok(E_HANDLE); }
+    if peek(o + V_LOCKED) != h { return Ok(E_INVALIDARG); }
+    unlock(s, o);
+    Ok(S_OK)
+}
+/// Whatever the device itself has of video.
+pub fn MastMfDevice_GetVideoService<S: Sys>(s: &S, o: u64, h: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let e = check(o, h);
+    if e != S_OK { return Ok(e); }
+    query_at(s, peek(o + V_DEVICE), iid, to)
+}
+// The same for Direct3D 9.
+pub fn MastDxva_ResetDevice<S: Sys>(s: &S, o: u64, device: u64, token: u64) -> Answer { MastMfDevice_ResetDevice(s, o, device, token) }
+pub fn MastDxva_OpenDeviceHandle<S: Sys>(s: &S, o: u64, to: u64) -> Answer { MastMfDevice_OpenDeviceHandle(s, o, to) }
+pub fn MastDxva_CloseDeviceHandle<S: Sys>(s: &S, o: u64, h: u64) -> Answer { MastMfDevice_CloseDeviceHandle(s, o, h) }
+pub fn MastDxva_TestDevice<S: Sys>(_s: &S, o: u64, h: u64) -> Answer { Ok(check(o, h)) }
+pub fn MastDxva_LockDevice<S: Sys>(s: &S, o: u64, h: u64, to: u64, wait: u64) -> Answer { MastMfDevice_LockDevice(s, o, h, 0, to, wait) }
+pub fn MastDxva_UnlockDevice<S: Sys>(s: &S, o: u64, h: u64, save: u64) -> Answer { MastMfDevice_UnlockDevice(s, o, h, save) }
+/// Partial: there are no services of DXVA, as for DXVA2CreateVideoService.
+pub fn MastDxva_GetVideoService<S: Sys>(s: &S, o: u64, h: u64, _iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let e = check(o, h);
+    Ok(if e == S_OK { E_NOINTERFACE } else { e })
+}
+
+/// The platform's one shared manager, which stays once it is made.
+pub fn MFLockDXGIDeviceManager<S: Sys>(s: &S, token: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let r = own_record(s);
+    if peek(r + R_MANAGER) == 0 { let o = new_manager(s, MF_MANAGER); poke(r + R_MANAGER, o); }
+    let o = peek(r + R_MANAGER);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    s.want32(token, peek(o + V_TOKEN))?;
+    poke(r + R_LOCKS, peek(r + R_LOCKS) + 1);
+    share(s, to, o)
+}
+pub fn MFUnlockDXGIDeviceManager<S: Sys>(s: &S) -> Answer {
+    let r = own_record(s);
+    if peek(r + R_LOCKS) == 0 { return Ok(E_UNEXPECTED); }
+    poke(r + R_LOCKS, peek(r + R_LOCKS) - 1);
+    Ok(S_OK)
+}
+
+// The buffer of a surface.
+
+const F_RESOURCE: u64 = 16;
+const F_INDEX: u64 = 24;
+const F_LENGTH: u64 = 32;
+const F_MOST: u64 = 40;
+pub const PLANE_PART: u64 = 48;
+pub const DXGI_PART: u64 = 56;
+/// The objects of SetUnknown, in an attribute store.
+const F_STORE: u64 = 64;
+const F_SIZE: u64 = 72;
+
+/// How many bytes two pixels of a DXGI format have, or 0 for one that video doesn't use.
+fn bytes_of_two(format: u64) -> u64 {
+    match format {
+        10 => 16,
+        24 | 28 | 29 | 87 | 88 | 91 | 93 => 8,
+        107 => 4,
+        103 => 3,
+        104 | 105 => 6,
+        61 => 2,
+        _ => 0,
+    }
+}
+/// The size of a texture's picture without gaps, by ID3D11Texture2D's GetDesc.
+fn picture_size<S: Sys>(s: &S, texture: u64) -> Answer {
+    let at = room(s, 48);
+    if at == 0 { return Ok(0); }
+    s.clear(at, 48)?;
+    invoke(s, texture, 10, &[at])?;
+    let size = s.r32(at)? * s.r32(at + 4)? * bytes_of_two(s.r32(at + 16)?) / 2;
+    free(s, at);
+    Ok(size & 0xFFFFFFFF)
+}
+pub fn MFCreateDXGISurfaceBuffer<S: Sys>(s: &S, iid: u64, surface: u64, index: u64, _bottom_up: u64, to: u64) -> Answer {
+    if surface == 0 || to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let id = guid(s, iid)?;
+    if id != ID3D11TEXTURE2D && id != ID3D12RESOURCE { return Ok(E_INVALIDARG); }
+    let p = query(s, surface, id)?;
+    if p == 0 { return Ok(E_NOINTERFACE); }
+    let size = if id == ID3D11TEXTURE2D { picture_size(s, p)? } else { 0 };
+    let (o, store) = (new(s, MF_SURFACE, F_SIZE), new(s, MF_ATTRIBUTES, OWN));
+    if o == 0 || store == 0 { release(s, o)?; release(s, store)?; release(s, p)?; return Ok(E_OUTOFMEMORY); }
+    give_part(s, o, MF_SURFACE_PLANE);
+    give_part(s, o, MF_SURFACE_DXGI);
+    poke(o + F_RESOURCE, p);
+    poke(o + F_INDEX, index & 0xFFFFFFFF);
+    poke(o + F_MOST, size);
+    poke(o + F_STORE, store);
+    hand(s, to, o)
+}
+/// Partial, as all that reads or writes the picture: a surface isn't copied to memory or from it.
+pub fn MastMfSurface_Lock<S: Sys>(s: &S, _o: u64, to: u64, _most: u64, _length: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } put_word(s, to, 0)?; Ok(E_NOTIMPL) }
+/// Partial: nothing is ever locked.
+pub fn MastMfSurface_Unlock<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastMfSurface_GetCurrentLength<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + F_LENGTH))?; Ok(S_OK) }
+pub fn MastMfSurface_SetCurrentLength<S: Sys>(_s: &S, o: u64, n: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    if n > peek(o + F_MOST) { return Ok(E_INVALIDARG); }
+    poke(o + F_LENGTH, n);
+    Ok(S_OK)
+}
+/// Partial: 0 for a resource of Direct3D 12, and for formats that video doesn't use.
+pub fn MastMfSurface_GetMaxLength<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + F_MOST))?; Ok(S_OK) }
+/// Partial, see Lock.
+pub fn MastMfSurface_Lock2D<S: Sys>(s: &S, _p: u64, to: u64, _pitch: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } put_word(s, to, 0)?; Ok(E_NOTIMPL) }
+/// Partial, see Unlock.
+pub fn MastMfSurface_Unlock2D<S: Sys>(_s: &S, _p: u64) -> Answer { Ok(E_NOTIMPL) }
+/// Partial, see Lock.
+pub fn MastMfSurface_GetScanline0AndPitch<S: Sys>(s: &S, _p: u64, to: u64, _pitch: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } put_word(s, to, 0)?; Ok(E_NOTIMPL) }
+pub fn MastMfSurface_IsContiguousFormat<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, 0)?; Ok(S_OK) }
+/// Partial, see GetMaxLength.
+pub fn MastMfSurface_GetContiguousLength<S: Sys>(s: &S, p: u64, to: u64) -> Answer { MastMfSurface_GetMaxLength(s, p - PLANE_PART, to) }
+/// Partial, see Lock.
+pub fn MastMfSurface_ContiguousCopyTo<S: Sys>(_s: &S, _p: u64, _to: u64, _size: u64) -> Answer { Ok(E_NOTIMPL) }
+/// Partial, see Lock.
+pub fn MastMfSurface_ContiguousCopyFrom<S: Sys>(_s: &S, _p: u64, _from: u64, _size: u64) -> Answer { Ok(E_NOTIMPL) }
+/// Partial, see Lock.
+pub fn MastMfSurface_Lock2DSize<S: Sys>(_s: &S, _p: u64, _flags: u64, _line: u64, _pitch: u64, _start: u64, _length: u64) -> Answer { Ok(E_NOTIMPL) }
+/// Partial, see Lock.
+pub fn MastMfSurface_Copy2DTo<S: Sys>(_s: &S, _p: u64, _to: u64) -> Answer { Ok(E_NOTIMPL) }
+
+pub fn MastMfSurface_GetResource<S: Sys>(s: &S, p: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    query_at(s, peek(p - DXGI_PART + F_RESOURCE), iid, to)
+}
+pub fn MastMfSurface_GetSubresourceIndex<S: Sys>(s: &S, p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(p - DXGI_PART + F_INDEX))?; Ok(S_OK) }
+pub fn MastMfSurface_GetUnknown<S: Sys>(s: &S, p: u64, key: u64, iid: u64, to: u64) -> Answer {
+    let r = crate::mfattributes::MastMf_GetUnknown(s, peek(p - DXGI_PART + F_STORE), key, iid, to)?;
+    Ok(if r == MF_E_ATTRIBUTENOTFOUND { MF_E_NOT_FOUND } else { r })
+}
+/// NULL takes the object of a key away; another one is only put where there is none.
+pub fn MastMfSurface_SetUnknown<S: Sys>(s: &S, p: u64, key: u64, object: u64) -> Answer {
+    let store = peek(p - DXGI_PART + F_STORE);
+    if object == 0 { return crate::mfattributes::MastMf_DeleteItem(s, store, key); }
+    if crate::mfattributes::MastMf_GetItem(s, store, key, 0)? == S_OK { return Ok(ALREADY_EXISTS); }
+    crate::mfattributes::MastMf_SetUnknown(s, store, key, object)
+}
+
+// What finds nothing.
+
+/// Partial: no transforms are registered, so none is found, which is a success.
+pub fn MFTEnumEx<S: Sys>(s: &S, _category: u64, _flags: u64, _input: u64, _output: u64, to: u64, count: u64) -> Answer {
+    if to == 0 || count == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    s.w32(count, 0)?;
+    Ok(S_OK)
+}
+/// Whether an attribute store says which kind of device it asks for, by its own GetGUID; the error if it doesn't.
+fn source_type<S: Sys>(s: &S, attributes: u64) -> Answer {
+    let r = room(s, 32);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    put_guid(s, r, SOURCE_TYPE)?;
+    let e = invoke(s, attributes, 10, &[r, r + 16])?;
+    free(s, r);
+    Ok(e)
+}
+/// Partial: cameras and microphones aren't shown here.
+pub fn MFEnumDeviceSources<S: Sys>(s: &S, attributes: u64, to: u64, count: u64) -> Answer {
+    if attributes == 0 || to == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    s.w32(count, 0)?;
+    source_type(s, attributes)
+}
+/// Partial: as MFEnumDeviceSources shows none, the device of any link isn't there.
+pub fn MFCreateDeviceSource<S: Sys>(s: &S, attributes: u64, to: u64) -> Answer {
+    if attributes == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let e = source_type(s, attributes)?;
+    Ok(if failed(e) { e } else { MF_E_NOT_FOUND })
+}
+pub fn MFGetService<S: Sys>(s: &S, object: u64, service: u64, iid: u64, to: u64) -> Answer {
+    if object == 0 || to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let p = query(s, object, IMFGETSERVICE)?;
+    if p == 0 { return Ok(MF_E_UNSUPPORTED_SERVICE); }
+    let r = invoke(s, p, 3, &[service, iid, to])?;
+    release(s, p)?;
+    Ok(r)
+}
+/// Partial: there is no source reader, which would need decoders; the error is the one for a stream without a decoder.
+pub fn MFCreateSourceReaderFromMediaSource<S: Sys>(s: &S, source: u64, _attributes: u64, to: u64) -> Answer {
+    if source == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    Ok(MF_E_TOPO_CODEC_NOT_FOUND)
+}
+/// Partial: Direct3D 9's devices have no video acceleration.
+pub fn DXVA2CreateVideoService<S: Sys>(s: &S, device: u64, _iid: u64, to: u64) -> Answer {
+    if device == 0 || to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    Ok(E_NOINTERFACE)
+}

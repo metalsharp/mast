@@ -211,19 +211,19 @@ pub fn RtlValidateHeap<S: Sys>(s: &S, handle: u64, _flags: u64, at: u64) -> Answ
 pub fn RtlInitializeCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_new(s, at, 2000)?; Ok(SUCCESS) }
 pub fn RtlInitializeCriticalSectionAndSpinCount<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(SUCCESS) }
 pub fn RtlInitializeCriticalSectionEx<S: Sys>(s: &S, at: u64, spin: u64, _flags: u64) -> Answer { sync::section_new(s, at, spin)?; Ok(SUCCESS) }
-pub fn RtlSetCriticalSectionSpinCount<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { let old = s.r64(at + 32)?; s.w64(at + 32, spin)?; Ok(old & 0xFFFFFF) }
+pub fn RtlSetCriticalSectionSpinCount<S: Sys>(s: &S, at: u64, spin: u64) -> Answer { sync::section_spins(s, at, spin) }
 pub fn RtlEnterCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_enter(s, at, false)?; Ok(SUCCESS) }
 pub fn RtlTryEnterCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { Ok(if sync::section_enter(s, at, true)? { 1 } else { 0 }) }
 pub fn RtlLeaveCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_leave(s, at)?; Ok(SUCCESS) }
-pub fn RtlDeleteCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { s.clear(at, 40)?; Ok(SUCCESS) }
-pub fn RtlInitializeSRWLock<S: Sys>(s: &S, at: u64) -> Answer { s.w64(at, 0)?; Ok(0) }
+pub fn RtlDeleteCriticalSection<S: Sys>(s: &S, at: u64) -> Answer { sync::section_end(s, at)?; Ok(SUCCESS) }
+pub fn RtlInitializeSRWLock<S: Sys>(s: &S, at: u64) -> Answer { s.wp(at, 0)?; Ok(0) }
 pub fn RtlAcquireSRWLockExclusive<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_take(s, at, true, false)?; Ok(0) }
 pub fn RtlAcquireSRWLockShared<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_take(s, at, false, false)?; Ok(0) }
 pub fn RtlReleaseSRWLockExclusive<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_give(s, at, true)?; Ok(0) }
 pub fn RtlReleaseSRWLockShared<S: Sys>(s: &S, at: u64) -> Answer { sync::srw_give(s, at, false)?; Ok(0) }
 pub fn RtlTryAcquireSRWLockExclusive<S: Sys>(s: &S, at: u64) -> Answer { Ok(if sync::srw_take(s, at, true, true)? { 1 } else { 0 }) }
 pub fn RtlTryAcquireSRWLockShared<S: Sys>(s: &S, at: u64) -> Answer { Ok(if sync::srw_take(s, at, false, true)? { 1 } else { 0 }) }
-pub fn RtlInitializeConditionVariable<S: Sys>(s: &S, at: u64) -> Answer { s.w64(at, 0)?; Ok(0) }
+pub fn RtlInitializeConditionVariable<S: Sys>(s: &S, at: u64) -> Answer { s.wp(at, 0)?; Ok(0) }
 // Nothing waits while this thread runs, so there is nothing to wake.
 pub fn RtlWakeConditionVariable<S: Sys>(s: &S, at: u64) -> Answer { sync::wake_condition(s, at, false)?; Ok(0) }
 pub fn RtlWakeAllConditionVariable<S: Sys>(s: &S, at: u64) -> Answer { sync::wake_condition(s, at, true)?; Ok(0) }
@@ -235,31 +235,49 @@ pub fn RtlWaitOnAddress<S: Sys>(s: &S, at: u64, compare: u64, size: u64, limit: 
 }
 pub fn RtlWakeAddressSingle<S: Sys>(s: &S, at: u64) -> Answer { sync::wake_address(s, at, false); Ok(0) }
 pub fn RtlWakeAddressAll<S: Sys>(s: &S, at: u64) -> Answer { sync::wake_address(s, at, true); Ok(0) }
-pub fn RtlRunOnceInitialize<S: Sys>(s: &S, at: u64) -> Answer { s.w64(at, 0)?; Ok(0) }
+pub fn RtlRunOnceInitialize<S: Sys>(s: &S, at: u64) -> Answer { s.wp(at, 0)?; Ok(0) }
 
-// SLIST_HEADER: the depth in the low 16 bits and a count of changes above it, then the first entry.
+// SLIST_HEADER: the depth in the low 16 bits and a count of changes above it, then the first entry. A 32-bit
+// program's has 8 bytes: the first entry, the depth in 16 bits and the count in 16.
 fn list_head<S: Sys>(s: &S, at: u64) -> Answer {
+    if s.small(at) { return s.span(at, 8, WRITE); }
     if at & 15 != 0 { return Err(Fault::Raise(DATATYPE_MISALIGNMENT)); }
     s.span(at, 16, WRITE)
 }
-pub fn RtlInitializeSListHead<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; poke(h, 0); poke(h + 8, 0); Ok(0) }
+fn list_first<S: Sys>(s: &S, h: u64) -> u64 { if s.small(h) { peek32(h) } else { peek(h + 8) & !15 } }
+/// The new first entry of a list that is `by` longer now, or shorter.
+fn list_change<S: Sys>(s: &S, h: u64, first: u64, by: u64) {
+    if s.small(h) {
+        poke32(h, first);
+        poke16(h + 4, peek16(h + 4).wrapping_add(by) & 0xFFFF);
+        poke16(h + 6, (peek16(h + 6) + 1) & 0xFFFF);
+        return;
+    }
+    poke(h + 8, first);
+    poke(h, (peek(h) & !0xFFFF).wrapping_add(0x10000) | (peek(h).wrapping_add(by) & 0xFFFF));
+}
+pub fn RtlInitializeSListHead<S: Sys>(s: &S, at: u64) -> Answer {
+    let h = list_head(s, at)?;
+    poke(h, 0);
+    if !s.small(h) { poke(h + 8, 0); }
+    Ok(0)
+}
 pub fn RtlInterlockedPushEntrySList<S: Sys>(s: &S, at: u64, entry: u64) -> Answer {
     let h = list_head(s, at)?;
-    let old = peek(h + 8) & !15;
-    s.w64(entry, old)?;
-    poke(h + 8, entry);
-    poke(h, (peek(h) & !0xFFFF).wrapping_add(0x10000) | ((peek(h) + 1) & 0xFFFF));
+    let old = list_first(s, h);
+    s.wp(entry, old)?;
+    list_change(s, h, entry, 1);
     Ok(old)
 }
 pub fn RtlInterlockedPopEntrySList<S: Sys>(s: &S, at: u64) -> Answer {
     let h = list_head(s, at)?;
-    let first = peek(h + 8) & !15;
-    if first != 0 { poke(h + 8, s.r64(first)?); poke(h, peek(h) - 1); }
+    let first = list_first(s, h);
+    if first != 0 { let next = s.rp(first)?; list_change(s, h, next, 0xFFFFFFFFFFFFFFFF); }
     Ok(first)
 }
-pub fn RtlInterlockedFlushSList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; let first = peek(h + 8) & !15; poke(h, 0); poke(h + 8, 0); Ok(first) }
-pub fn RtlQueryDepthSList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; Ok(peek16(h)) }
-pub fn RtlFirstEntrySList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; Ok(peek(h + 8) & !15) }
+pub fn RtlInterlockedFlushSList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; let first = list_first(s, h); RtlInitializeSListHead(s, at)?; Ok(first) }
+pub fn RtlQueryDepthSList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; Ok(peek16(if s.small(h) { h + 4 } else { h })) }
+pub fn RtlFirstEntrySList<S: Sys>(s: &S, at: u64) -> Answer { let h = list_head(s, at)?; Ok(list_first(s, h)) }
 
 /// The caller's state: the stack pointer and the place as they are after the call.
 pub fn caller<S: Sys>(s: &S) -> Answer {
@@ -356,8 +374,16 @@ pub fn RtlRemoveVectoredExceptionHandler<S: Sys>(s: &S, handle: u64) -> Answer {
 /// The process's cookie, in KUSER_SHARED_DATA, which is made when the page is first needed: a pointer encoded
 /// before that must not have used a cookie of 0.
 pub fn cookie<S: Sys>(s: &S) -> u64 { if s.p(CLOCKS_READY) == 0 { process::clocks(s); } peek32(crate::vm::SHARED + 0x330) }
-pub fn RtlEncodePointer<S: Sys>(s: &S, p: u64) -> Answer { let c = cookie(s); Ok((p ^ c).rotate_right((c & 63) as u32)) }
-pub fn RtlDecodePointer<S: Sys>(s: &S, p: u64) -> Answer { let c = cookie(s); Ok(p.rotate_left((c & 63) as u32) ^ c) }
+pub fn RtlEncodePointer<S: Sys>(s: &S, p: u64) -> Answer {
+    let c = cookie(s);
+    if s.narrow() { return Ok(((p ^ c) as u32).rotate_right((c & 31) as u32) as u64); }
+    Ok((p ^ c).rotate_right((c & 63) as u32))
+}
+pub fn RtlDecodePointer<S: Sys>(s: &S, p: u64) -> Answer {
+    let c = cookie(s);
+    if s.narrow() { return Ok(((p as u32).rotate_left((c & 31) as u32) as u64) ^ c); }
+    Ok(p.rotate_left((c & 63) as u32) ^ c)
+}
 pub fn RtlExitUserProcess<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
 
 pub fn RtlMoveMemory<S: Sys>(s: &S, to: u64, from: u64, size: u64) -> Answer { if size != 0 { let f = s.span(from, size, READ)?; s.give(to, f, size)?; } Ok(to) }
@@ -400,7 +426,7 @@ pub fn RtlDosPathNameToNtPathName_U<S: Sys>(s: &S, name: u64, to: u64, part: u64
 pub fn RtlGetCurrentPeb<S: Sys>(s: &S) -> Answer { Ok(s.p(PEB)) }
 pub fn LdrLoadDll<S: Sys>(s: &S, _path: u64, _flags: u64, name: u64, out: u64) -> Answer {
     let w = s.unicode(name)?;
-    match module::load(s, w)? { Ok(m) => { s.w64(out, peek(m + module::BASE))?; Ok(SUCCESS) } Err(e) => Ok(e) }
+    match crate::loader_lock::load(s, w)? { Ok(m) => { s.w64(out, peek(m + module::BASE))?; Ok(SUCCESS) } Err(e) => Ok(e) }
 }
 pub fn LdrGetDllHandle<S: Sys>(s: &S, _path: u64, _flags: u64, name: u64, out: u64) -> Answer {
     match module::loaded(s, s.unicode(name)?) { Some(m) => { s.w64(out, peek(m + module::BASE))?; Ok(SUCCESS) } None => Ok(DLL_NOT_FOUND) }
@@ -410,5 +436,5 @@ pub fn LdrGetProcedureAddress<S: Sys>(s: &S, base: u64, name: u64, number: u64, 
     let r = if name != 0 { let size = s.r16(name)?; module::by_name(s, m, s.span(s.r64(name + 8)?, size, READ)?, size, 0) } else { module::by_number(s, m, number, 0) };
     match r { Ok(at) => { s.w64(out, at)?; Ok(SUCCESS) } Err(e) => Ok(e) }
 }
-pub fn LdrUnloadDll<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { module::unload(s, m)?; Ok(SUCCESS) } None => Ok(DLL_NOT_FOUND) } }
+pub fn LdrUnloadDll<S: Sys>(s: &S, base: u64) -> Answer { match module::at_base(s, base) { Some(m) => { crate::loader_lock::unload(s, m)?; Ok(SUCCESS) } None => Ok(DLL_NOT_FOUND) } }
 pub fn __C_specific_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64) -> Answer { exception::c_handler(s, record, frame, context, own) }

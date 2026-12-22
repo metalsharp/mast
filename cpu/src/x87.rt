@@ -6,6 +6,7 @@
 //! may approximate, it gives the result that is right to more bits than the format has.
 
 use crate::decode::Insn;
+use crate::float_stack::FORM;
 use crate::memory::{READ, WRITE, check, peek, poke, read};
 use crate::state::*;
 
@@ -511,16 +512,56 @@ pub fn pending(cpu: Cpu) -> bool { status(cpu) & !cpu.get(X87_CONTROL) & 0x3F !=
 pub fn status_word(cpu: Cpu) -> u64 { (status(cpu) & 0x7F7F) | if pending(cpu) { 0x8080 } else { 0 } }
 fn physical(cpu: Cpu, i: u64) -> u64 { ((status(cpu) >> 11).wrapping_add(i)) & 7 }
 fn holds(cpu: Cpu, i: u64) -> bool { (cpu.get(X87_TAGS) >> (physical(cpu, i) as u32)) & 1 == 1 }
-fn raw(cpu: Cpu, i: u64) -> Bits80 { let at = X87.wrapping_add(physical(cpu, i) << 4); Bits80 { high: cpu.get(at.wrapping_add(8)) & 0xFFFF, low: cpu.get(at) } }
+fn raw(cpu: Cpu, i: u64) -> Bits80 { register(cpu, physical(cpu, i)) }
+/// What a physical register has, which may be in the form of a double, see `float_stack`.
+fn register(cpu: Cpu, r: u64) -> Bits80 {
+    let at = X87.wrapping_add(r << 4);
+    let (low, high) = (cpu.get(at), cpu.get(at.wrapping_add(8)));
+    if high & FORM == 0 { return Bits80 { high: high & 0xFFFF, low: low }; }
+    let sign = (low >> 63) << 15;
+    if low << 1 == 0 { return Bits80 { high: sign, low: 0 }; }
+    Bits80 { high: sign | ((low >> 52) & 0x7FF).wrapping_add(16383 - 1023), low: NEGATIVE | (low << 11) }
+}
+/// Puts `x` in a physical register, as a double if a program of 32 bits has one there that the templates take.
+fn place(cpu: Cpu, r: u64, x: Bits80) {
+    let at = X87.wrapping_add(r << 4);
+    let e = x.high & 0x7FFF;
+    let zero = e == 0 && x.low == 0;
+    let double = zero || (x.low & 0x7FF == 0 && x.low >> 63 == 1 && e.wrapping_sub(16383 - 511) < 1024);
+    if double && cpu.narrow() {
+        let fraction = (x.low >> 11) & 0xFFFFFFFFFFFFF;
+        cpu.set(at, ((x.high >> 15) << 63) | if zero { 0 } else { (e.wrapping_sub(16383 - 1023) << 52) | fraction });
+        cpu.set(at.wrapping_add(8), FORM);
+        return;
+    }
+    cpu.set(at, x.low);
+    cpu.set(at.wrapping_add(8), x.high);
+}
+/// As `x86_run` starts: doubles where they can be. As it ends, or for what looks at all the bits: none.
+pub fn gather(cpu: Cpu) {
+    let (tags, mut r) = (cpu.get(X87_TAGS), 0u64);
+    if tags == 0 { return; }
+    while r < 8 { if (tags >> (r as u32)) & 1 != 0 { place(cpu, r, register(cpu, r)); } r = r.wrapping_add(1); }
+}
+pub fn spread(cpu: Cpu) {
+    let mut r = 0u64;
+    while r < 8 {
+        let at = X87.wrapping_add(r << 4);
+        if cpu.get(at.wrapping_add(8)) & FORM != 0 {
+            let x = register(cpu, r);
+            cpu.set(at, x.low);
+            cpu.set(at.wrapping_add(8), x.high);
+        }
+        r = r.wrapping_add(1);
+    }
+}
 fn stack_fault(cpu: Cpu, over: bool) { raise(cpu, INVALID | STACK_FAULT); set_status(cpu, C1, if over { C1 } else { 0 }); }
 /// A register's bits. An empty one counts as the indefinite number.
 fn take(cpu: Cpu, i: u64) -> Bits80 { if holds(cpu, i) { raw(cpu, i) } else { stack_fault(cpu, false); INDEFINITE } }
 fn value(cpu: Cpu, i: u64) -> Number { if holds(cpu, i) { unpack(raw(cpu, i)) } else { stack_fault(cpu, false); NOTHING } }
 fn put(cpu: Cpu, i: u64, x: Bits80) {
     let r = physical(cpu, i);
-    let at = X87.wrapping_add(r << 4);
-    cpu.set(at, x.low);
-    cpu.set(at.wrapping_add(8), x.high);
+    place(cpu, r, x);
     cpu.set(X87_TAGS, cpu.get(X87_TAGS) | (1u64 << (r as u32)));
 }
 fn free(cpu: Cpu, i: u64) { cpu.set(X87_TAGS, cpu.get(X87_TAGS) & !(1u64 << (physical(cpu, i) as u32))); }
@@ -554,9 +595,9 @@ fn before(cpu: Cpu) -> Before {
     let mut b = Before { status: status(cpu), tags: cpu.get(X87_TAGS), low: [0; 8], high: [0; 8] };
     let mut i = 0usize;
     while i < 8 {
-        let at = X87.wrapping_add((i as u64) << 4);
-        b.low[i] = cpu.get(at);
-        b.high[i] = cpu.get(at.wrapping_add(8));
+        let at = cpu.at.wrapping_add(X87).wrapping_add((i as u64) << 4);
+        b.low[i] = unsafe { core::operations::load(at as usize as *const u64) };
+        b.high[i] = unsafe { core::operations::load(at.wrapping_add(8) as usize as *const u64) };
         i = i.wrapping_add(1);
     }
     b
@@ -982,12 +1023,13 @@ fn run(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
     // It sees only the exceptions that it raises itself.
     set_status(cpu, 0x3F | if moves { 0 } else { C1 }, 0);
     if insn.direct && op == 0xD9 && (m == 0xF2 || m == 0xF5 || m == 0xF8 || m == 0xFB || m >= 0xFE) { set_status(cpu, C2, 0); }
-    let start = before(cpu);
+    let cleared = status(cpu);
     let flags = cpu.flags();
     let end = match numeric(cpu, insn) { Ok(end) => end, Err(stop) => { undo(cpu, &first); cpu.set(FLAGS, flags); return Err(stop); } };
     if stopped(cpu, end.stops) {
         let after = status(cpu);
-        undo(cpu, &start);
+        undo(cpu, &first);
+        cpu.set(X87_STATUS, cleared);
         raise(cpu, after & end.stops);
         if stopped(cpu, INVALID) { set_status(cpu, STACK_FAULT | C1, after); }
     }
@@ -1002,7 +1044,7 @@ fn run(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
     raise(cpu, first.status & 0x3F);
     cpu.set(X87_IP, cpu.get(RIP));
     cpu.set(X87_OPCODE, ((op & 7) << 8) | m);
-    if !insn.direct { cpu.set(X87_DATA, insn.address.wrapping_sub(insn.segment)); }
+    if !insn.direct { cpu.set(X87_DATA, insn.wrap(insn.address.wrapping_sub(insn.segment))); }
     Ok(())
 }
 
@@ -1010,8 +1052,8 @@ fn run(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
 fn tag_word(cpu: Cpu) -> u64 {
     let (mut word, mut r) = (0u64, 0u64);
     while r < 8 {
-        let at = X87.wrapping_add(r << 4);
-        let (low, high) = (cpu.get(at), cpu.get(at.wrapping_add(8)) & 0x7FFF);
+        let x = register(cpu, r);
+        let (low, high) = (x.low, x.high & 0x7FFF);
         let tag = if (cpu.get(X87_TAGS) >> (r as u32)) & 1 == 0 { 3u64 } else if low == 0 && high == 0 { 1 }
             else if low >> 63 == 1 && high != 0 && high != 0x7FFF { 0 } else { 2 };
         word |= tag << ((r << 1) as u32);

@@ -9,6 +9,23 @@
 #include <condition_variable>
 #include <optional>
 
+// What the messages come with: structures that each begin with the window to notify.
+#pragma pack(push, 1)
+struct MciOpen { WORD_PTR callback; UINT id; void *type, *name, *alias; };
+struct MciPlay { WORD_PTR callback; DWORD from, to; };
+struct MciStatus { WORD_PTR callback, value; DWORD item, track; };
+struct MciCaps { WORD_PTR callback; DWORD value, item; };
+struct MciSet { WORD_PTR callback; DWORD format, audio; };
+struct MciInfo { WORD_PTR callback; void *to; DWORD room; };
+#pragma pack(pop)
+MBI_STRUCTURE(MciOpen, "pack=1 callback:size id:u32 type:ptr name:ptr alias:ptr")
+MBI_STRUCTURE(MciPlay, "pack=1 callback:size from:u32 to:u32")
+MBI_STRUCTURE(MciStatus, "pack=1 callback:size value:size item:u32 track:u32")
+MBI_STRUCTURE(MciCaps, "pack=1 callback:size value:u32 item:u32")
+MBI_STRUCTURE(MciSet, "pack=1 callback:size format:u32 audio:u32")
+MBI_STRUCTURE(MciInfo, "pack=1 callback:size to:ptr room:u32")
+std::vector<mbi_structure> mci_structures() { return { mbi::structure<MciOpen>, mbi::structure<MciPlay>, mbi::structure<MciStatus>, mbi::structure<MciCaps>, mbi::structure<MciSet>, mbi::structure<MciInfo> }; }
+
 namespace {
 
 constexpr DWORD ERR_DEVICE = 257, ERR_KEYWORD = 259, ERR_COMMAND = 261, ERR_HARDWARE = 262, ERR_NAME = 263, ERR_OVERFLOW = 265, ERR_UNSUPPORTED = 274, ERR_FILE_NOT_FOUND = 275, ERR_NOT_READY = 276, ERR_INVALID_FILE = 296,
@@ -101,32 +118,27 @@ DWORD status(Device &d, DWORD item, uint64_t &out) {
 }
 DWORD seek(Device &d, uint64_t to) { if (!d.sound) return ERR_NOT_READY; if (to > d.sound->length()) return ERR_RANGE; d.sound->play(to, to, false, nullptr); d.sound->stop(); return 0; }
 
-// The messages. Each has a structure that begins with the window to notify.
-#pragma pack(push, 1)
-template <class Text> struct Open { uint64_t callback; UINT id; uint64_t type; const Text *name, *alias; };
-struct Play { uint64_t callback; DWORD from, to; };
-struct Status { uint64_t callback, value; DWORD item, track; };
-struct Set { uint64_t callback; DWORD format, audio; };
-template <class Text> struct Info { uint64_t callback; Text *to; DWORD room; };
-#pragma pack(pop)
-template <class Text> std::string type_of(uint64_t t, DWORD flags) {
+// The messages.
+template <class Text> std::string type_of(uintptr_t t, DWORD flags) {
     if (!(flags & 0x2000)) return "";                                       // MCI_OPEN_TYPE
     if (!(flags & 0x1000)) return text_of(reinterpret_cast<const Text *>(t));
     static const char *names[] = { "avivideo", "", "", "cdaudio", "", "", "", "", "", "", "sequencer", "waveaudio" };     // from MCI_DEVTYPE_VCR, 513
     size_t i = (t & 0xFFFF) - 513;
     return i < std::size(names) ? names[i] : "";
 }
-template <class Text> DWORD command(UINT id, UINT message, uint64_t flags64, uint64_t parameters) {
+template <class Text> DWORD command(UINT id, UINT message, uintptr_t flags64, uintptr_t parameters) {
     auto flags = static_cast<DWORD>(flags64);
     auto *p = reinterpret_cast<void *>(parameters);
-    HWND notify = flags & NOTIFY && p ? *static_cast<uint64_t *>(p) : 0;
+    HWND notify = 0;
+    if (flags & NOTIFY && p) memcpy(&notify, p, host->narrow ? 4 : 8);
     if (message == OPEN) {
-        auto *o = static_cast<Open<Text> *>(p);
+        Given<MciOpen> o(p);
         if (!o) return ERR_MISSING;
         std::shared_ptr<Device> d;
-        DWORD r = open(flags & 0x200 ? text_of(o->name) : "", type_of<Text>(o->type, flags), flags & 0x400 ? text_of(o->alias) : "", d);
+        DWORD r = open(flags & 0x200 ? text_of(static_cast<const Text *>(o->name)) : "", type_of<Text>(reinterpret_cast<uintptr_t>(o->type), flags), flags & 0x400 ? text_of(static_cast<const Text *>(o->alias)) : "", d);
         if (r) return r;
         o->id = d->id;
+        o.give();
         if (notify) post(notify, 0x3B9, 1, d->id);
         return 0;
     }
@@ -142,17 +154,17 @@ template <class Text> DWORD command(UINT id, UINT message, uint64_t flags64, uin
     switch (message) {
         case CLOSE: return close(d);
         case PLAY: {
-            auto *k = static_cast<Play *>(p);
+            Given<MciPlay> k(p);
             return play(d, flags & FROM && k ? std::optional(k->from) : std::nullopt, flags & TO && k ? std::optional(k->to) : std::nullopt, (flags & 0x10000) != 0, (flags & WAIT) != 0, notify);
         }
         case STOP: if (d->sound) d->sound->stop(); tell(*d, 4); break;
         case PAUSE: if (d->sound) d->sound->pause(true); break;
         case RESUME: if (d->sound) d->sound->pause(false); break;
-        case SEEK: r = seek(*d, flags & 0x100 ? 0 : flags & 0x200 ? (d->sound ? d->sound->length() : 0) : p ? static_cast<Play *>(p)->from : 0); break;     // MCI_SEEK_PARMS has only `to`
-        case STATUS: { auto *s = static_cast<Status *>(p); if (!s) return ERR_MISSING; uint64_t v = 0; r = status(*d, s->item, v); if (!r) s->value = v; break; }
-        case SET: if (p && flags & 0x400) { DWORD f = static_cast<Set *>(p)->format; if (f) r = ERR_UNSUPPORTED; else d->format = f; } break;
-        case CAPS: { auto *s = static_cast<Status *>(p); if (!s) return ERR_MISSING; DWORD item = *reinterpret_cast<DWORD *>(reinterpret_cast<uint8_t *>(s) + 12); *reinterpret_cast<DWORD *>(reinterpret_cast<uint8_t *>(s) + 8) = item == 4 ? d->type == "waveaudio" ? 522 : d->type == "sequencer" ? 523 : 519 : item == 2 || item == 5 || item == 7 || item == 8; break; }
-        case INFO: { auto *i = static_cast<Info<Text> *>(p); if (!i) return ERR_MISSING; put_text(i->to, i->room, flags & 0x200 ? d->file : "Mast MCI " + d->type); break; }
+        case SEEK: r = seek(*d, flags & 0x100 ? 0 : flags & 0x200 ? (d->sound ? d->sound->length() : 0) : p ? Given<MciPlay>(p)->from : 0); break;     // MCI_SEEK_PARMS has only `to`
+        case STATUS: { Given<MciStatus> s(p); if (!s) return ERR_MISSING; uint64_t v = 0; r = status(*d, s->item, v); if (!r) { s->value = v; s.give(); } break; }
+        case SET: if (p && flags & 0x400) { DWORD f = Given<MciSet>(p)->format; if (f) r = ERR_UNSUPPORTED; else d->format = f; } break;
+        case CAPS: { Given<MciCaps> s(p); if (!s) return ERR_MISSING; DWORD item = s->item; s->value = item == 4 ? d->type == "waveaudio" ? 522 : d->type == "sequencer" ? 523 : 519 : item == 2 || item == 5 || item == 7 || item == 8; s.give(); break; }
+        case INFO: { Given<MciInfo> i(p); if (!i) return ERR_MISSING; put_text(static_cast<Text *>(i->to), i->room, flags & 0x200 ? d->file : "Mast MCI " + d->type); break; }
         case SETAUDIO: break;
         default: return ERR_COMMAND;
     }
@@ -182,7 +194,7 @@ DWORD run(const std::string &text, std::string &answer, HWND window) {
     if (c.w.size() < 2) return c.w.empty() ? ERR_MISSING : ERR_COMMAND;
     std::string verb = lower(c.w[0]), name = c.w[1];
     bool wait = c.has("wait");
-    HWND notify = c.has("notify") ? window : 0;
+    HWND notify = c.has("notify") ? window : HWND(0);
     if (verb == "sysinfo") {
         auto &a = all();
         std::lock_guard g(a.lock);
@@ -261,8 +273,8 @@ template <class Text> BOOL error_string(DWORD e, Text *to, UINT room) {
     return 1;
 }
 template <class Text> UINT device_id(const Text *name) { auto d = by_name(text_of(name)); return d ? d->id : 0; }
-uint64_t creator(UINT) { return 0; }
-BOOL yield(UINT, uint64_t, DWORD) { return 1; }
+HANDLE creator(UINT) { return 0; }
+BOOL yield(UINT, uintptr_t, DWORD) { return 1; }
 
 } // namespace
 

@@ -9,6 +9,7 @@ use crate::file;
 use crate::k_base::{bool_of, fail, maybe_narrow, maybe_wide, narrow_in, put_narrow, put_wide, refuse, settle, truth};
 use crate::nt;
 use crate::object::{self, FILE, FIND};
+use crate::layout;
 use crate::own::{Buffer, Wide, ascii, copy, fill, keep_wide, scratch};
 use crate::path;
 use crate::process;
@@ -60,14 +61,13 @@ pub fn DuplicateHandle<S: Sys>(s: &S, from: u64, h: u64, to: u64, out: u64, acce
 pub fn CompareObjectHandles<S: Sys>(s: &S, a: u64, b: u64) -> Answer { match (object::any(s, a), object::any(s, b)) { (Ok(x), Ok(y)) => Ok(bool_of(x == y)), _ => Ok(0) } }
 
 /// The place that an OVERLAPPED says, if there is one.
-fn place_of<S: Sys>(s: &S, overlapped: u64) -> Result<Option<u64>, Fault> { if overlapped == 0 { Ok(None) } else { Ok(Some(s.r64(overlapped + 16)?)) } }
+fn place_of<S: Sys>(s: &S, overlapped: u64) -> Result<Option<u64>, Fault> { if overlapped == 0 { Ok(None) } else { Ok(Some(layout::place(s, overlapped)?)) } }
 /// Every operation ends before ReadFile or WriteFile returns: the OVERLAPPED says how, its event is set, and the
 /// file's completion port gets a packet, see `port::finished`.
 pub fn finished<S: Sys>(s: &S, o: u64, overlapped: u64, status: u64, count: u64) -> Result<(), Fault> {
     if overlapped == 0 { return Ok(()); }
-    s.w64(overlapped, status)?;
-    s.w64(overlapped + 8, count)?;
-    let handle = s.r64(overlapped + 24)?;
+    layout::set_result(s, overlapped, status, count)?;
+    let handle = layout::event(s, overlapped)?;
     let set = crate::port::finished(s, o, overlapped, status, count, handle);
     if handle & !1 != 0 && set { nt::set_event(s, handle & !1, 1, 0)?; }
     Ok(())
@@ -75,9 +75,8 @@ pub fn finished<S: Sys>(s: &S, o: u64, overlapped: u64, status: u64, count: u64)
 /// The same for an operation that was pending and ended later, which its port always hears of.
 pub fn completed<S: Sys>(s: &S, o: u64, overlapped: u64, status: u64, count: u64) -> Result<(), Fault> {
     if overlapped == 0 { return Ok(()); }
-    s.w64(overlapped, status)?;
-    s.w64(overlapped + 8, count)?;
-    let handle = s.r64(overlapped + 24)?;
+    layout::set_result(s, overlapped, status, count)?;
+    let handle = layout::event(s, overlapped)?;
     crate::port::completed(s, o, overlapped, status, count, handle);
     if handle & !1 != 0 { nt::set_event(s, handle & !1, 1, 0)?; }
     Ok(())
@@ -112,22 +111,22 @@ pub fn WriteFile<S: Sys>(s: &S, h: u64, from: u64, size: u64, got: u64, overlapp
 /// next alertable wait. The OVERLAPPED's event isn't used.
 fn with_routine<S: Sys>(s: &S, overlapped: u64, routine: u64, read: bool, h: u64, at: u64, size: u64) -> Answer {
     if overlapped == 0 || routine == 0 { return fail(s, 87); }
-    let event = s.r64(overlapped + 24)?;
-    s.w64(overlapped + 24, 0)?;
+    let event = layout::event(s, overlapped)?;
+    layout::set_event(s, overlapped, 0)?;
     s.set_t(IO_ROUTINE, routine);
     let r = if read { ReadFile(s, h, at, size, 0, overlapped) } else { WriteFile(s, h, at, size, 0, overlapped) };
     s.set_t(IO_ROUTINE, 0);
-    s.w64(overlapped + 24, event)?;
+    layout::set_event(s, overlapped, event)?;
     let r = r?;
     if r != 0 {
-        crate::sync::queue_apc(s, s.thread(), routine, 0, s.r64(overlapped + 8)?, overlapped);
+        crate::sync::queue_apc(s, s.thread(), routine, 0, layout::count(s, overlapped)?, overlapped);
         return Ok(1);
     }
     // A request that finishes later queues it then; one that failed, never.
     let error = crate::rtl::last_error(s);
     if error == 997 { set_last_error(s, 0); return Ok(1); }
     // A message longer than the buffer: the routine is told, with what was read.
-    if error == 234 { crate::sync::queue_apc(s, s.thread(), routine, 234, s.r64(overlapped + 8)?, overlapped); return Ok(1); }
+    if error == 234 { crate::sync::queue_apc(s, s.thread(), routine, 234, layout::count(s, overlapped)?, overlapped); return Ok(1); }
     Ok(0)
 }
 pub fn ReadFileEx<S: Sys>(s: &S, h: u64, to: u64, size: u64, overlapped: u64, routine: u64) -> Answer { with_routine(s, overlapped, routine, true, h, to, size) }
@@ -135,23 +134,23 @@ pub fn WriteFileEx<S: Sys>(s: &S, h: u64, from: u64, size: u64, overlapped: u64,
 pub fn GetOverlappedResult<S: Sys>(s: &S, _h: u64, overlapped: u64, got: u64, wait: u64) -> Answer {
     // A request on a file is done when ReadFile or WriteFile returns; one on a pipe may finish later.
     if !crate::named_pipe::wait_for(s, overlapped, wait != 0)? { return Ok(0); }
-    s.w32(got, s.r64(overlapped + 8)?)?;
-    let status = s.r64(overlapped)?;
+    s.w32(got, layout::count(s, overlapped)?)?;
+    let status = layout::status(s, overlapped)?;
     truth(s, status)
 }
 pub fn GetOverlappedResultEx<S: Sys>(s: &S, h: u64, overlapped: u64, got: u64, time: u64, _alertable: u64) -> Answer { GetOverlappedResult(s, h, overlapped, got, if time == 0 { 0 } else { 1 }) }
 pub fn CancelIo<S: Sys>(s: &S, h: u64) -> Answer {
     match file_of(s, h) {
-        Ok(o) => { if crate::winsock::is_socket(o) { crate::winsock::cancel(s, o, 0, false); } else if is_pipe(o) { crate::named_pipe::cancel(s, o, 0, true); } Ok(1) }
+        Ok(o) => { if crate::winsock::is_socket(o) { crate::winsock::cancel(s, o, 0, false); } else if is_pipe(o) { crate::named_pipe::cancel(s, o, 0, true); } else { crate::changes::cancel(s, o, 0, true); } Ok(1) }
         Err(e) => refuse(s, e),
     }
 }
 fn is_pipe(o: u64) -> bool { peek(o + file::DEVICE) == path::PIPE_DEVICE }
-/// CancelIoEx: a socket's or a pipe's requests, all or one; those of files end at once, so none are there to cancel.
+/// CancelIoEx: a socket's, a pipe's or a folder's requests, all or one; those of files end at once, so none are there to cancel.
 pub fn CancelIoEx<S: Sys>(s: &S, h: u64, overlapped: u64) -> Answer {
     match file_of(s, h) {
         Ok(o) => {
-            let any = if crate::winsock::is_socket(o) { crate::winsock::cancel(s, o, overlapped, true) } else { is_pipe(o) && crate::named_pipe::cancel(s, o, overlapped, false) };
+            let any = if crate::winsock::is_socket(o) { crate::winsock::cancel(s, o, overlapped, true) } else if is_pipe(o) { crate::named_pipe::cancel(s, o, overlapped, false) } else { crate::changes::cancel(s, o, overlapped, false) };
             if any { Ok(1) } else { fail(s, 1168) }
         }
         Err(e) => refuse(s, e),
@@ -271,25 +270,6 @@ fn compressed_size<S: Sys>(s: &S, name: Wide, high: u64) -> Answer {
 }
 pub fn GetCompressedFileSizeW<S: Sys>(s: &S, name: u64, high: u64) -> Answer { let w = name_of(s, name, false)?; compressed_size(s, w, high) }
 pub fn GetCompressedFileSizeA<S: Sys>(s: &S, name: u64, high: u64) -> Answer { let w = name_of(s, name, true)?; compressed_size(s, w, high) }
-/// FindFirstChangeNotification. Partial: the folder is checked and the handle is an event that nothing sets, so a
-/// program waiting on it hears of no change, and sees changes when it looks at the folder again.
-fn change_notification<S: Sys>(s: &S, name: Wide, filter: u64) -> Answer {
-    if filter & 0xFFFFFFFF == 0 || filter & !0x17F & 0xFFFFFFFF != 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(0xFFFFFFFFFFFFFFFF); }
-    match found(s, name) {
-        Ok(f) => if file::attributes(s, f.root, &f.stat) & 0x10 == 0 { fail(s, 267)?; return Ok(0xFFFFFFFFFFFFFFFF); },
-        Err(e) => { refuse(s, e)?; return Ok(0xFFFFFFFFFFFFFFFF); }
-    }
-    let h = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?;
-    Ok(if h == 0 { 0xFFFFFFFFFFFFFFFF } else { h })
-}
-pub fn FindFirstChangeNotificationW<S: Sys>(s: &S, name: u64, _subtree: u64, filter: u64) -> Answer { let w = name_of(s, name, false)?; change_notification(s, w, filter) }
-pub fn FindFirstChangeNotificationA<S: Sys>(s: &S, name: u64, _subtree: u64, filter: u64) -> Answer { let w = name_of(s, name, true)?; change_notification(s, w, filter) }
-pub fn FindNextChangeNotification<S: Sys>(s: &S, h: u64) -> Answer {
-    match object::get(s, h, object::EVENT) { Ok(_) => Ok(1), Err(e) => refuse(s, e) }
-}
-pub fn FindCloseChangeNotification<S: Sys>(s: &S, h: u64) -> Answer {
-    match object::get(s, h, object::EVENT) { Ok(_) => CloseHandle(s, h), Err(e) => refuse(s, e) }
-}
 pub fn SetFileAttributesW<S: Sys>(s: &S, name: u64, bits: u64) -> Answer { let w = name_of(s, name, false)?; set_attributes(s, w, bits) }
 pub fn SetFileAttributesA<S: Sys>(s: &S, name: u64, bits: u64) -> Answer { let w = name_of(s, name, true)?; set_attributes(s, w, bits) }
 
@@ -632,7 +612,14 @@ pub fn SearchPathA<S: Sys>(s: &S, places: u64, name: u64, extension: u64, room: 
 // Drives.
 
 fn drive_root<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<u64, Fault> {
-    let letter = if at == 0 { peek16(s.p(CURRENT_FOLDER)) } else { let w = name_of(s, at, narrow)?; if w.count < 2 || w.get(1) != 58 { return Ok(0); } text::upper(w.get(0)) };
+    let mut letter = peek16(s.p(CURRENT_FOLDER));
+    if at != 0 {
+        let mut w = name_of(s, at, narrow)?;
+        // \\?\C:\ and \\.\C:\ too; a name without a drive is on the current one, and \\server\share on none.
+        if w.count >= 6 && w.get(0) == 92 && (w.get(1) == 92 || w.get(1) == 63) && (w.get(2) == 63 || w.get(2) == 46) && w.get(3) == 92 { w = w.from(4); if w.get(1) != 58 { return Ok(0); } }
+        if w.count >= 2 && w.get(1) == 58 { letter = text::upper(w.get(0)); }
+        else if w.count == 0 || w.count >= 2 && w.get(0) == 92 && w.get(1) == 92 { return Ok(0); }
+    }
     Ok(path::root(s, letter))
 }
 pub fn GetDriveTypeW<S: Sys>(s: &S, at: u64) -> Answer { Ok(if drive_root(s, at, false)? == 0 { 1 } else { 3 }) }
@@ -810,6 +797,9 @@ pub fn GetLogicalDriveStringsW<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
 }
 /// Partial: the progress routine isn't called; a move within a volume has nothing to tell.
 pub fn MoveFileWithProgressW<S: Sys>(s: &S, from: u64, to: u64, _progress: u64, _data: u64, flags: u64) -> Answer { MoveFileExW(s, from, to, flags) }
+/// The transacted functions: partial, what they do is done at once, and isn't undone with the transaction.
+pub fn MoveFileTransactedW<S: Sys>(s: &S, from: u64, to: u64, _progress: u64, _data: u64, flags: u64, _transaction: u64) -> Answer { MoveFileExW(s, from, to, flags) }
+pub fn DeleteFileTransactedW<S: Sys>(s: &S, name: u64, _transaction: u64) -> Answer { DeleteFileW(s, name) }
 /// Partial: names stay in the ANSI code page.
 pub fn SetFileApisToOEM<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn SetFileApisToANSI<S: Sys>(_s: &S) -> Answer { Ok(0) }
@@ -818,10 +808,7 @@ pub fn AreFileApisANSI<S: Sys>(_s: &S) -> Answer { Ok(1) }
 /// DeviceIoControl: the codes that `nt::control` answers. Partial: as it.
 pub fn DeviceIoControl<S: Sys>(s: &S, h: u64, code: u64, input: u64, input_size: u64, output: u64, output_size: u64, returned: u64, overlapped: u64) -> Answer {
     let (status, n) = crate::nt::control(s, h, code, input, input_size & 0xFFFFFFFF, output, output_size & 0xFFFFFFFF)?;
-    if overlapped != 0 {
-        s.w64(overlapped, status)?;
-        s.w64(overlapped + 8, n)?;
-    }
+    if overlapped != 0 { layout::set_result(s, overlapped, status, n)?; }
     s.want32(returned, n)?;
     if status & 0xC0000000 == 0xC0000000 { return refuse(s, status); }
     Ok(1)

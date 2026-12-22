@@ -1,0 +1,679 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! mfplat.dll's objects without a device: samples and media buffers, events and their queue, results of asynchronous
+//! calls, and the descriptors of streams and presentations. Those that are attribute stores too begin as
+//! `mfattributes` has them.
+//!
+//! A queue calls the program's IMFAsyncCallback on a thread of the process's thread pool, never inside of the call that
+//! queued the event.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::mfattributes::{self, M_MAJOR_TYPE, MF_E_INVALIDMEDIATYPE, OWN};
+use crate::own::{copy, give_back, keep};
+use crate::state::*;
+
+pub const SAMPLE_METHODS: [&[u8]; 14] = [
+    b"MastMfSample_GetSampleFlags", b"MastMfSample_SetSampleFlags", b"MastMfSample_GetSampleTime", b"MastMfSample_SetSampleTime",
+    b"MastMfSample_GetSampleDuration", b"MastMfSample_SetSampleDuration", b"MastMfSample_GetBufferCount",
+    b"MastMfSample_GetBufferByIndex", b"MastMfSample_ConvertToContiguousBuffer", b"MastMfSample_AddBuffer",
+    b"MastMfSample_RemoveBufferByIndex", b"MastMfSample_RemoveAllBuffers", b"MastMfSample_GetTotalLength",
+    b"MastMfSample_CopyToBuffer",
+];
+pub const EVENT_METHODS: [&[u8]; 4] = [b"MastMfEvent_GetType", b"MastMfEvent_GetExtendedType", b"MastMfEvent_GetStatus", b"MastMfEvent_GetValue"];
+pub const STREAM_METHODS: [&[u8]; 2] = [b"MastMfStream_GetStreamIdentifier", b"MastMfStream_GetMediaTypeHandler"];
+pub const PRESENTATION_METHODS: [&[u8]; 5] = [
+    b"MastMfPresentation_GetStreamDescriptorCount", b"MastMfPresentation_GetStreamDescriptorByIndex", b"MastMfPresentation_SelectStream",
+    b"MastMfPresentation_DeselectStream", b"MastMfPresentation_Clone",
+];
+pub const BUFFER_METHODS: [&[u8]; 5] = [
+    b"MastMfBuffer_Lock", b"MastMfBuffer_Unlock", b"MastMfBuffer_GetCurrentLength", b"MastMfBuffer_SetCurrentLength", b"MastMfBuffer_GetMaxLength",
+];
+pub const QUEUE_METHODS: [&[u8]; 7] = [
+    b"MastMfQueue_GetEvent", b"MastMfQueue_BeginGetEvent", b"MastMfQueue_EndGetEvent", b"MastMfQueue_QueueEvent",
+    b"MastMfQueue_QueueEventParamVar", b"MastMfQueue_QueueEventParamUnk", b"MastMfQueue_Shutdown",
+];
+pub const RESULT_METHODS: [&[u8]; 5] = [
+    b"MastMfResult_GetState", b"MastMfResult_GetStatus", b"MastMfResult_SetStatus", b"MastMfResult_GetObject", b"MastMfResult_GetStateNoAddRef",
+];
+pub const HANDLER_METHODS: [&[u8]; 6] = [
+    b"MastMfTypes_IsMediaTypeSupported", b"MastMfTypes_GetMediaTypeCount", b"MastMfTypes_GetMediaTypeByIndex",
+    b"MastMfTypes_SetCurrentMediaType", b"MastMfTypes_GetCurrentMediaType", b"MastMfTypes_GetMajorType",
+];
+
+const IMFATTRIBUTES: (u64, u64) = (0x44A7C4472CD2D921, 0xE347C2BFDA4A3CA1);
+const IMFMEDIATYPE: (u64, u64) = (0x4109EA3144AE0FA8, 0x55C59749AE4C2E8D);
+const IMFSAMPLE: (u64, u64) = (0x4D80B93AC40A00F2, 0xE4584F631C5A8CAE);
+const IMFMEDIAEVENT: (u64, u64) = (0x4E39F10CDF598932, 0xA3DA01F108C3A2BB);
+const IMFSTREAMDESCRIPTOR: (u64, u64) = (0x45F59DBB56C03D9C, 0x3859C0470FD84BAB);
+const IMFPRESENTATIONDESCRIPTOR: (u64, u64) = (0x4DB624D703CB2711, 0x36A579A4A7F37FA1);
+pub const IMFMEDIABUFFER: (u64, u64) = (0x42B88799045FA593, 0x073545C668898DBC);
+const IMFMEDIAEVENTQUEUE: (u64, u64) = (0x48B6225636F846FC, 0x81653138B6E28EB5);
+const IMFASYNCRESULT: (u64, u64) = (0x4D510740AC6B7889, 0xC65CA59459901986);
+const IMFMEDIATYPEHANDLER: (u64, u64) = (0x4E1E4B07E93DCF6C, 0xF5AD6EED16AA2381);
+
+const MF_E_PLATFORM_NOT_INITIALIZED: u64 = 0xC00D36B0;
+const MF_E_BUFFERTOOSMALL: u64 = 0xC00D36B1;
+const MF_E_NOT_INITIALIZED: u64 = 0xC00D36B6;
+const MF_E_NO_MORE_TYPES: u64 = 0xC00D36B9;
+const MF_E_INVALIDINDEX: u64 = 0xC00D36BF;
+const MF_E_NO_SAMPLE_TIMESTAMP: u64 = 0xC00D36C8;
+const MF_E_NO_SAMPLE_DURATION: u64 = 0xC00D36C9;
+const MF_S_MULTIPLE_BEGIN: u64 = 0x000D36D8;
+const MF_E_MULTIPLE_BEGIN: u64 = 0xC00D36D9;
+const MF_E_MULTIPLE_SUBSCRIBERS: u64 = 0xC00D36DA;
+const MF_E_BAD_STARTUP_VERSION: u64 = 0xC00D36E3;
+const MF_E_NO_EVENTS_AVAILABLE: u64 = 0xC00D3E80;
+const MF_E_SHUTDOWN: u64 = 0xC00D3E85;
+
+/// The process's record: how often MFStartup was called, the shared device manager and how often it is locked.
+pub const R_STARTED: u64 = 0;
+pub const R_MANAGER: u64 = 8;
+pub const R_LOCKS: u64 = 16;
+pub fn own_record<S: Sys>(s: &S) -> u64 {
+    if s.p(MF_RECORD) == 0 { s.set_p(MF_RECORD, keep(24)); }
+    s.p(MF_RECORD)
+}
+/// Where the address of MastMf_Deliver is in the block of vtables.
+pub const DELIVER: u64 = ROOM * 14;
+
+/// The interface that an IID asks a class of mfplat's for.
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    if mfattributes::has_store(class) && iid == IMFATTRIBUTES { return class; }
+    let own = match class {
+        MF_TYPE => IMFMEDIATYPE,
+        MF_SAMPLE => IMFSAMPLE,
+        MF_EVENT => IMFMEDIAEVENT,
+        MF_STREAM => IMFSTREAMDESCRIPTOR,
+        MF_PRESENTATION => IMFPRESENTATIONDESCRIPTOR,
+        MF_BUFFER => IMFMEDIABUFFER,
+        MF_QUEUE => IMFMEDIAEVENTQUEUE,
+        MF_RESULT => IMFASYNCRESULT,
+        MF_HANDLER => IMFMEDIATYPEHANDLER,
+        _ => return crate::mfdevice::offers(class, iid),
+    };
+    if iid == own { class } else { NO_CLASS }
+}
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    match class {
+        MF_SAMPLE => drop_list(s, o + S_BUFFERS)?,
+        MF_EVENT => { crate::classes::PropVariantClear(s, o + E_VALUE)?; }
+        MF_STREAM => { release(s, peek(o + D_HANDLER))?; }
+        MF_PRESENTATION => { drop_list(s, o + P_STREAMS)?; give_back(peek(o + P_CHOSEN)); }
+        MF_BUFFER => { release(s, peek(o + B_OUTER))?; free(s, peek(o + B_BASE)); }
+        MF_QUEUE => { drop_list(s, o + Q_EVENTS)?; release(s, peek(o + Q_RESULT))?; }
+        MF_RESULT => { release(s, peek(o + A_OBJECT))?; release(s, peek(o + A_CALLBACK))?; release(s, peek(o + A_STATE))?; }
+        MF_HANDLER => { drop_list(s, o + H_TYPES)?; release(s, peek(o + H_CURRENT))?; }
+        MF_ATTRIBUTES | MF_TYPE => {}
+        _ => return crate::mfdevice::gone(s, class, o),
+    }
+    if mfattributes::has_store(class) { mfattributes::gone(s, o)?; }
+    Ok(())
+}
+/// Gives the program a new object, whose reference is the program's.
+pub fn hand<S: Sys>(s: &S, to: u64, o: u64) -> Answer {
+    put_word(s, to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// Gives it one that stays the giver's too.
+pub fn share<S: Sys>(s: &S, to: u64, o: u64) -> Answer { add_ref(s, o)?; put_word(s, to, o)?; Ok(S_OK) }
+
+// A list of objects in three words of an object: how many, room for how many, and where.
+
+fn list_add<S: Sys>(s: &S, at: u64, o: u64) -> Result<(), Fault> {
+    add_ref(s, o)?;
+    let n = peek(at);
+    if n == peek(at + 8) {
+        let new = keep(8 * (2 * n + 4));
+        copy(new, peek(at + 16), 8 * n);
+        if n != 0 { give_back(peek(at + 16)); }
+        poke(at + 16, new);
+        poke(at + 8, 2 * n + 4);
+    }
+    poke(peek(at + 16) + 8 * n, o);
+    poke(at, n + 1);
+    Ok(())
+}
+fn item(at: u64, i: u64) -> u64 { peek(peek(at + 16) + 8 * i) }
+/// Takes one out, whose reference is the caller's then.
+fn list_take(at: u64, i: u64) -> u64 {
+    let (o, n, list) = (item(at, i), peek(at), peek(at + 16));
+    copy(list + 8 * i, list + 8 * i + 8, 8 * (n - i - 1));
+    poke(at, n - 1);
+    o
+}
+fn empty_list<S: Sys>(s: &S, at: u64) -> Result<(), Fault> {
+    while peek(at) != 0 { let o = list_take(at, peek(at) - 1); release(s, o)?; }
+    Ok(())
+}
+fn drop_list<S: Sys>(s: &S, at: u64) -> Result<(), Fault> {
+    empty_list(s, at)?;
+    if peek(at + 8) != 0 { give_back(peek(at + 16)); }
+    poke(at + 8, 0);
+    Ok(())
+}
+
+// The platform.
+
+/// Versions up to 2 are here, whatever their second number is.
+pub fn MFStartup<S: Sys>(s: &S, version: u64, _flags: u64) -> Answer {
+    if (version & 0xFFFFFFFF) >> 16 > 2 { return Ok(MF_E_BAD_STARTUP_VERSION); }
+    let r = own_record(s);
+    poke(r + R_STARTED, peek(r + R_STARTED) + 1);
+    Ok(S_OK)
+}
+pub fn MFShutdown<S: Sys>(s: &S) -> Answer {
+    let r = own_record(s);
+    if peek(r + R_STARTED) == 0 { return Ok(MF_E_PLATFORM_NOT_INITIALIZED); }
+    poke(r + R_STARTED, peek(r + R_STARTED) - 1);
+    Ok(S_OK)
+}
+pub fn MFGetSystemTime<S: Sys>(s: &S) -> Answer { Ok(s.ticks()) }
+/// The rates that the documentation has a table of, and a rounded division for the others.
+pub fn MFFrameRateToAverageTimePerFrame<S: Sys>(s: &S, frames: u64, seconds: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (n, d) = (frames & 0xFFFFFFFF, seconds & 0xFFFFFFFF);
+    let mut time = if n == 0 { 0 } else { (d * 10000000 + n / 2) / n };
+    if d == 1001 && n == 60000 { time = 166833; }
+    if d == 1001 && n == 24000 { time = 417188; }
+    s.w64(to, time)?;
+    Ok(S_OK)
+}
+
+// Media buffers. One that wraps another has that one's memory, by its Lock.
+
+const B_DATA: u64 = 16;
+const B_MOST: u64 = 24;
+const B_LENGTH: u64 = 32;
+const B_BASE: u64 = 40;
+const B_OUTER: u64 = 48;
+const B_OFFSET: u64 = 56;
+const B_SIZE: u64 = 64;
+
+/// A buffer whose memory is at a multiple of `mask + 1`, or 0.
+fn new_buffer<S: Sys>(s: &S, size: u64, mask: u64) -> u64 {
+    let base = room(s, size + mask + 1);
+    if base == 0 { return 0; }
+    let o = new(s, MF_BUFFER, B_SIZE);
+    if o == 0 { free(s, base); return 0; }
+    poke(o + B_BASE, base);
+    poke(o + B_DATA, round_up(base, mask + 1));
+    poke(o + B_MOST, size);
+    o
+}
+pub fn MFCreateMemoryBuffer<S: Sys>(s: &S, size: u64, to: u64) -> Answer { MFCreateAlignedMemoryBuffer(s, size, 15, to) }
+pub fn MFCreateAlignedMemoryBuffer<S: Sys>(s: &S, size: u64, alignment: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let mask = alignment & 0xFFFFFFFF;
+    if mask > 0xFFFF || mask & (mask + 1) != 0 { return Ok(E_INVALIDARG); }
+    hand(s, to, new_buffer(s, size & 0xFFFFFFFF, mask))
+}
+/// The part must be of what the buffer has in it. The new one has as much in it as it can have.
+pub fn MFCreateMediaBufferWrapper<S: Sys>(s: &S, of: u64, offset: u64, length: u64, to: u64) -> Answer {
+    if of == 0 || to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let (offset, length) = (offset & 0xFFFFFFFF, length & 0xFFFFFFFF);
+    let (e, has) = length_of(s, of)?;
+    if failed(e) { return Ok(e); }
+    if offset + length > has { return Ok(E_INVALIDARG); }
+    let o = new(s, MF_BUFFER, B_SIZE);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, of)?;
+    poke(o + B_OUTER, of);
+    poke(o + B_OFFSET, offset);
+    poke(o + B_MOST, length);
+    poke(o + B_LENGTH, length);
+    hand(s, to, o)
+}
+pub fn MastMfBuffer_Lock<S: Sys>(s: &S, o: u64, to: u64, most: u64, length: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let mut at = peek(o + B_DATA);
+    let outer = peek(o + B_OUTER);
+    if outer != 0 {
+        let r = room(s, 24);
+        if r == 0 { return Ok(E_OUTOFMEMORY); }
+        let e = invoke(s, outer, 3, &[r, r + 8, r + 16])?;
+        at = word(s, r)? + peek(o + B_OFFSET);
+        free(s, r);
+        if failed(e) { return Ok(e); }
+    }
+    s.want32(most, peek(o + B_MOST))?;
+    s.want32(length, peek(o + B_LENGTH))?;
+    put_word(s, to, at)?;
+    Ok(S_OK)
+}
+pub fn MastMfBuffer_Unlock<S: Sys>(s: &S, o: u64) -> Answer { if peek(o + B_OUTER) == 0 { Ok(S_OK) } else { invoke(s, peek(o + B_OUTER), 4, &[]) } }
+pub fn MastMfBuffer_GetCurrentLength<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + B_LENGTH))?; Ok(S_OK) }
+pub fn MastMfBuffer_SetCurrentLength<S: Sys>(_s: &S, o: u64, n: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    if n > peek(o + B_MOST) { return Ok(E_INVALIDARG); }
+    poke(o + B_LENGTH, n);
+    Ok(S_OK)
+}
+pub fn MastMfBuffer_GetMaxLength<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + B_MOST))?; Ok(S_OK) }
+
+/// How much is in a buffer, which may be the program's own.
+fn length_of<S: Sys>(s: &S, b: u64) -> Result<(u64, u64), Fault> {
+    let r = room(s, 8);
+    if r == 0 { return Ok((E_OUTOFMEMORY, 0)); }
+    let e = invoke(s, b, 5, &[r])?;
+    let n = if failed(e) { 0 } else { s.r32(r)? };
+    free(s, r);
+    Ok((e, n))
+}
+fn total<S: Sys>(s: &S, o: u64) -> Result<(u64, u64), Fault> {
+    let (mut all, mut i) = (0, 0);
+    while i < peek(o + S_BUFFERS) {
+        let (e, n) = length_of(s, item(o + S_BUFFERS, i))?;
+        if failed(e) { return Ok((e, 0)); }
+        all += n;
+        i += 1;
+    }
+    Ok((S_OK, all))
+}
+/// Locks a buffer: its error, where its memory is, and how much of it there is and is used.
+fn locked<S: Sys>(s: &S, b: u64) -> Result<(u64, u64, u64, u64), Fault> {
+    let r = room(s, 24);
+    if r == 0 { return Ok((E_OUTOFMEMORY, 0, 0, 0)); }
+    s.clear(r, 24)?;
+    let e = invoke(s, b, 3, &[r, r + 8, r + 16])?;
+    let got = (e, word(s, r)?, s.r32(r + 8)?, s.r32(r + 16)?);
+    free(s, r);
+    Ok(got)
+}
+/// Copies what a sample's buffers have into another buffer, and says so there.
+fn gather<S: Sys>(s: &S, o: u64, b: u64) -> Answer {
+    let (e, to, most, _) = locked(s, b)?;
+    if failed(e) { return Ok(e); }
+    let (mut r, mut done, mut i) = (S_OK, 0, 0);
+    while !failed(r) && i < peek(o + S_BUFFERS) {
+        let from = item(o + S_BUFFERS, i);
+        let (e, at, _, n) = locked(s, from)?;
+        r = e;
+        if !failed(e) {
+            if done + n > most { r = MF_E_BUFFERTOOSMALL; } else if n != 0 { s.give(to + done, s.span(at, n, READ)?, n)?; }
+            invoke(s, from, 4, &[])?;
+            done += n;
+        }
+        i += 1;
+    }
+    invoke(s, b, 4, &[])?;
+    if failed(r) { return Ok(r); }
+    invoke(s, b, 6, &[done])
+}
+
+// Samples.
+
+const S_FLAGS: u64 = OWN;
+const S_TIME: u64 = OWN + 8;
+const S_DURATION: u64 = OWN + 16;
+/// 1 with a time, and 2 with a duration.
+const S_HAS: u64 = OWN + 24;
+const S_BUFFERS: u64 = OWN + 32;
+
+pub fn MFCreateSample<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } hand(s, to, new(s, MF_SAMPLE, OWN + 56)) }
+pub fn MastMfSample_GetSampleFlags<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + S_FLAGS))?; Ok(S_OK) }
+pub fn MastMfSample_SetSampleFlags<S: Sys>(_s: &S, o: u64, v: u64) -> Answer { poke(o + S_FLAGS, v & 0xFFFFFFFF); Ok(S_OK) }
+pub fn MastMfSample_GetSampleTime<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if peek(o + S_HAS) & 1 == 0 { return Ok(MF_E_NO_SAMPLE_TIMESTAMP); }
+    s.w64(to, peek(o + S_TIME))?;
+    Ok(S_OK)
+}
+pub fn MastMfSample_SetSampleTime<S: Sys>(_s: &S, o: u64, v: u64) -> Answer { poke(o + S_TIME, v); poke(o + S_HAS, peek(o + S_HAS) | 1); Ok(S_OK) }
+pub fn MastMfSample_GetSampleDuration<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if peek(o + S_HAS) & 2 == 0 { return Ok(MF_E_NO_SAMPLE_DURATION); }
+    s.w64(to, peek(o + S_DURATION))?;
+    Ok(S_OK)
+}
+pub fn MastMfSample_SetSampleDuration<S: Sys>(_s: &S, o: u64, v: u64) -> Answer { poke(o + S_DURATION, v); poke(o + S_HAS, peek(o + S_HAS) | 2); Ok(S_OK) }
+pub fn MastMfSample_GetBufferCount<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + S_BUFFERS))?; Ok(S_OK) }
+pub fn MastMfSample_GetBufferByIndex<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if to == 0 { return Ok(E_POINTER); }
+    if i >= peek(o + S_BUFFERS) { return Ok(E_INVALIDARG); }
+    share(s, to, item(o + S_BUFFERS, i))
+}
+pub fn MastMfSample_ConvertToContiguousBuffer<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = peek(o + S_BUFFERS);
+    if n == 0 { return Ok(E_UNEXPECTED); }
+    if n > 1 {
+        let (e, size) = total(s, o)?;
+        if failed(e) { return Ok(e); }
+        let b = new_buffer(s, size, 15);
+        if b == 0 { return Ok(E_OUTOFMEMORY); }
+        let e = gather(s, o, b)?;
+        if failed(e) { release(s, b)?; return Ok(e); }
+        empty_list(s, o + S_BUFFERS)?;
+        list_add(s, o + S_BUFFERS, b)?;
+        release(s, b)?;
+    }
+    if to == 0 { Ok(S_OK) } else { share(s, to, item(o + S_BUFFERS, 0)) }
+}
+pub fn MastMfSample_AddBuffer<S: Sys>(s: &S, o: u64, b: u64) -> Answer { if b == 0 { return Ok(E_INVALIDARG); } list_add(s, o + S_BUFFERS, b)?; Ok(S_OK) }
+pub fn MastMfSample_RemoveBufferByIndex<S: Sys>(s: &S, o: u64, i: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if i >= peek(o + S_BUFFERS) { return Ok(E_INVALIDARG); }
+    let b = list_take(o + S_BUFFERS, i);
+    release(s, b)?;
+    Ok(S_OK)
+}
+pub fn MastMfSample_RemoveAllBuffers<S: Sys>(s: &S, o: u64) -> Answer { empty_list(s, o + S_BUFFERS)?; Ok(S_OK) }
+pub fn MastMfSample_GetTotalLength<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (e, n) = total(s, o)?;
+    if !failed(e) { s.w32(to, n)?; }
+    Ok(e)
+}
+pub fn MastMfSample_CopyToBuffer<S: Sys>(s: &S, o: u64, b: u64) -> Answer { if b == 0 { Ok(E_INVALIDARG) } else { gather(s, o, b) } }
+
+// Events.
+
+const E_TYPE: u64 = OWN;
+const E_STATUS: u64 = OWN + 8;
+const E_EXTENDED: u64 = OWN + 16;
+const E_VALUE: u64 = OWN + 32;
+
+/// An event with a copy of its value, or 0.
+fn new_event<S: Sys>(s: &S, kind: u64, extended: u64, status: u64, v: u64) -> Answer {
+    let g = if extended == 0 { (0, 0) } else { guid(s, extended)? };
+    let o = new(s, MF_EVENT, OWN + 56);
+    if o == 0 { return Ok(0); }
+    poke(o + E_TYPE, kind & 0xFFFFFFFF);
+    poke(o + E_STATUS, status & 0xFFFFFFFF);
+    poke(o + E_EXTENDED, g.0);
+    poke(o + E_EXTENDED + 8, g.1);
+    if v != 0 && failed(crate::classes::PropVariantCopy(s, o + E_VALUE, v)?) { release(s, o)?; return Ok(0); }
+    Ok(o)
+}
+pub fn MFCreateMediaEvent<S: Sys>(s: &S, kind: u64, extended: u64, status: u64, v: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let o = new_event(s, kind, extended, status, v)?;
+    hand(s, to, o)
+}
+pub fn MastMfEvent_GetType<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + E_TYPE))?; Ok(S_OK) }
+pub fn MastMfEvent_GetExtendedType<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } put_guid(s, to, (peek(o + E_EXTENDED), peek(o + E_EXTENDED + 8)))?; Ok(S_OK) }
+pub fn MastMfEvent_GetStatus<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + E_STATUS))?; Ok(S_OK) }
+pub fn MastMfEvent_GetValue<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } crate::classes::PropVariantCopy(s, to, o + E_VALUE) }
+
+// Results of asynchronous calls.
+
+const A_OBJECT: u64 = 16;
+const A_CALLBACK: u64 = 24;
+const A_STATE: u64 = 32;
+const A_STATUS: u64 = 40;
+
+fn new_result<S: Sys>(s: &S, object: u64, callback: u64, state: u64) -> Answer {
+    let o = new(s, MF_RESULT, 48);
+    if o == 0 { return Ok(0); }
+    add_ref(s, object)?;
+    add_ref(s, callback)?;
+    add_ref(s, state)?;
+    poke(o + A_OBJECT, object);
+    poke(o + A_CALLBACK, callback);
+    poke(o + A_STATE, state);
+    Ok(o)
+}
+/// Partial: the object isn't an MFASYNCRESULT, whose OVERLAPPED a program could give to a file.
+pub fn MFCreateAsyncResult<S: Sys>(s: &S, object: u64, callback: u64, state: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let o = new_result(s, object, callback, state)?;
+    hand(s, to, o)
+}
+fn held<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if p == 0 { put_word(s, to, 0)?; return Ok(E_POINTER); }
+    share(s, to, p)
+}
+pub fn MastMfResult_GetState<S: Sys>(s: &S, o: u64, to: u64) -> Answer { held(s, peek(o + A_STATE), to) }
+pub fn MastMfResult_GetStatus<S: Sys>(_s: &S, o: u64) -> Answer { Ok(peek(o + A_STATUS)) }
+pub fn MastMfResult_SetStatus<S: Sys>(_s: &S, o: u64, v: u64) -> Answer { poke(o + A_STATUS, v & 0xFFFFFFFF); Ok(S_OK) }
+pub fn MastMfResult_GetObject<S: Sys>(s: &S, o: u64, to: u64) -> Answer { held(s, peek(o + A_OBJECT), to) }
+pub fn MastMfResult_GetStateNoAddRef<S: Sys>(_s: &S, o: u64) -> Answer { Ok(peek(o + A_STATE)) }
+
+/// On a thread of the pool: gives a result to its callback. The result has a reference for this.
+pub fn MastMf_Deliver<S: Sys>(s: &S, _instance: u64, result: u64) -> Answer {
+    invoke(s, peek(result + A_CALLBACK), 4, &[result])?;
+    release(s, result)?;
+    Ok(0)
+}
+fn deliver<S: Sys>(s: &S, result: u64) -> Result<(), Fault> {
+    add_ref(s, result)?;
+    crate::pool::TrySubmitThreadpoolCallback(s, peek(s.p(MF_TABLES) + DELIVER), result, 0)?;
+    Ok(())
+}
+
+// The queue of events.
+
+const Q_EVENTS: u64 = 16;
+const Q_SHUT: u64 = 40;
+/// The result of the BeginGetEvent that EndGetEvent hasn't ended, and whether its callback was called.
+const Q_RESULT: u64 = 48;
+const Q_SENT: u64 = 56;
+/// Set as an event comes, for GetEvent.
+const Q_WAKE: u64 = 64;
+const Q_SIZE: u64 = 72;
+
+pub fn MFCreateEventQueue<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } hand(s, to, new(s, MF_QUEUE, Q_SIZE)) }
+pub fn MastMfQueue_GetEvent<S: Sys>(s: &S, o: u64, flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    add_ref(s, o)?;
+    let r = next_event(s, o, flags & 1 != 0);
+    let e = if r.0 == 0 { put_word(s, to, r.1)?; S_OK } else { r.0 };
+    release(s, o)?;
+    Ok(e)
+}
+/// Waits for the queue's first event and takes it.
+fn next_event<S: Sys>(s: &S, o: u64, at_once: bool) -> (u64, u64) {
+    loop {
+        if peek(o + Q_SHUT) != 0 { return (MF_E_SHUTDOWN, 0); }
+        if peek(o + Q_RESULT) != 0 { return (MF_E_MULTIPLE_SUBSCRIBERS, 0); }
+        if peek(o + Q_EVENTS) != 0 { return (0, list_take(o + Q_EVENTS, 0)); }
+        if at_once { return (MF_E_NO_EVENTS_AVAILABLE, 0); }
+        poke32(o + Q_WAKE, 0);
+        s.block(o + Q_WAKE, 500000);
+    }
+}
+pub fn MastMfQueue_BeginGetEvent<S: Sys>(s: &S, o: u64, callback: u64, state: u64) -> Answer {
+    if callback == 0 { return Ok(E_INVALIDARG); }
+    if peek(o + Q_SHUT) != 0 { return Ok(MF_E_SHUTDOWN); }
+    let old = peek(o + Q_RESULT);
+    if old != 0 {
+        if peek(old + A_CALLBACK) != callback { return Ok(MF_E_MULTIPLE_SUBSCRIBERS); }
+        return Ok(if peek(old + A_STATE) == state { MF_S_MULTIPLE_BEGIN } else { MF_E_MULTIPLE_BEGIN });
+    }
+    let r = new_result(s, 0, callback, state)?;
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(o + Q_RESULT, r);
+    poke(o + Q_SENT, 0);
+    tell(s, o)?;
+    Ok(S_OK)
+}
+/// Calls the callback that waits, if there is something for it.
+fn tell<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    if peek(o + Q_RESULT) == 0 || peek(o + Q_SENT) != 0 { return Ok(()); }
+    if peek(o + Q_EVENTS) == 0 && peek(o + Q_SHUT) == 0 { return Ok(()); }
+    poke(o + Q_SENT, 1);
+    deliver(s, peek(o + Q_RESULT))
+}
+pub fn MastMfQueue_EndGetEvent<S: Sys>(s: &S, o: u64, result: u64, to: u64) -> Answer {
+    if result == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    if peek(o + Q_SHUT) != 0 { return Ok(MF_E_SHUTDOWN); }
+    if result != peek(o + Q_RESULT) { return Ok(E_INVALIDARG); }
+    if peek(o + Q_EVENTS) == 0 { return Ok(E_UNEXPECTED); }
+    put_word(s, to, list_take(o + Q_EVENTS, 0))?;
+    poke(o + Q_RESULT, 0);
+    release(s, result)?;
+    Ok(S_OK)
+}
+pub fn MastMfQueue_QueueEvent<S: Sys>(s: &S, o: u64, event: u64) -> Answer {
+    if event == 0 { return Ok(E_INVALIDARG); }
+    if peek(o + Q_SHUT) != 0 { return Ok(MF_E_SHUTDOWN); }
+    list_add(s, o + Q_EVENTS, event)?;
+    poke32(o + Q_WAKE, 1);
+    s.wake(o + Q_WAKE);
+    tell(s, o)?;
+    Ok(S_OK)
+}
+pub fn MastMfQueue_QueueEventParamVar<S: Sys>(s: &S, o: u64, kind: u64, extended: u64, status: u64, v: u64) -> Answer {
+    if peek(o + Q_SHUT) != 0 { return Ok(MF_E_SHUTDOWN); }
+    let e = new_event(s, kind, extended, status, v)?;
+    if e == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = MastMfQueue_QueueEvent(s, o, e)?;
+    release(s, e)?;
+    Ok(r)
+}
+pub fn MastMfQueue_QueueEventParamUnk<S: Sys>(s: &S, o: u64, kind: u64, extended: u64, status: u64, p: u64) -> Answer {
+    if p == 0 { return MastMfQueue_QueueEventParamVar(s, o, kind, extended, status, 0); }
+    let v = room(s, 24);
+    if v == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(v, 24)?;
+    s.w16(v, 13)?;
+    put_word(s, v + 8, p)?;
+    let r = MastMfQueue_QueueEventParamVar(s, o, kind, extended, status, v)?;
+    free(s, v);
+    Ok(r)
+}
+/// A callback that waits is called, and its EndGetEvent says that the queue is shut down.
+pub fn MastMfQueue_Shutdown<S: Sys>(s: &S, o: u64) -> Answer {
+    if peek(o + Q_SHUT) != 0 { return Ok(MF_E_SHUTDOWN); }
+    poke(o + Q_SHUT, 1);
+    poke32(o + Q_WAKE, 1);
+    s.wake(o + Q_WAKE);
+    let r = peek(o + Q_RESULT);
+    if r != 0 { poke(r + A_STATUS, MF_E_SHUTDOWN); }
+    tell(s, o)?;
+    empty_list(s, o + Q_EVENTS)?;
+    Ok(S_OK)
+}
+
+// The media types of a stream.
+
+const H_TYPES: u64 = 16;
+const H_CURRENT: u64 = 40;
+
+/// A type is one that the stream was made with, whatever user data it has. A stream without types takes every one.
+pub fn MastMfTypes_IsMediaTypeSupported<S: Sys>(s: &S, o: u64, t: u64, closest: u64) -> Answer {
+    if t == 0 { return Ok(E_POINTER); }
+    if closest != 0 { put_word(s, closest, 0)?; }
+    if peek(o + H_TYPES) == 0 { return Ok(S_OK); }
+    let mut i = 0;
+    while i < peek(o + H_TYPES) {
+        if mfattributes::types_alike(s, item(o + H_TYPES, i), t)? & 7 == 7 { return Ok(S_OK); }
+        i += 1;
+    }
+    Ok(MF_E_INVALIDMEDIATYPE)
+}
+pub fn MastMfTypes_GetMediaTypeCount<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + H_TYPES))?; Ok(S_OK) }
+pub fn MastMfTypes_GetMediaTypeByIndex<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if to == 0 { return Ok(E_POINTER); }
+    if i >= peek(o + H_TYPES) { return Ok(MF_E_NO_MORE_TYPES); }
+    share(s, to, item(o + H_TYPES, i))
+}
+pub fn MastMfTypes_SetCurrentMediaType<S: Sys>(s: &S, o: u64, t: u64) -> Answer {
+    if t == 0 { return Ok(E_POINTER); }
+    add_ref(s, t)?;
+    let old = peek(o + H_CURRENT);
+    poke(o + H_CURRENT, t);
+    release(s, old)?;
+    Ok(S_OK)
+}
+pub fn MastMfTypes_GetCurrentMediaType<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if peek(o + H_CURRENT) == 0 { return Ok(MF_E_NOT_INITIALIZED); }
+    share(s, to, peek(o + H_CURRENT))
+}
+/// The current type's, and before there is one the first type's.
+pub fn MastMfTypes_GetMajorType<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let mut t = peek(o + H_CURRENT);
+    if t == 0 && peek(o + H_TYPES) != 0 { t = item(o + H_TYPES, 0); }
+    if t == 0 { return Ok(MF_E_NOT_INITIALIZED); }
+    invoke(s, t, M_MAJOR_TYPE, &[to])
+}
+
+// Descriptors.
+
+const D_ID: u64 = OWN;
+const D_HANDLER: u64 = OWN + 8;
+/// Adds the objects of an array of the program's to a list; false if one of them is NULL.
+fn add_all<S: Sys>(s: &S, list: u64, count: u64, from: u64) -> Result<bool, Fault> {
+    let size = word_size(s, from);
+    for i in 0..count {
+        let p = word(s, from + size * i)?;
+        if p == 0 { return Ok(false); }
+        list_add(s, list, p)?;
+    }
+    Ok(true)
+}
+pub fn MFCreateStreamDescriptor<S: Sys>(s: &S, id: u64, count: u64, types: u64, to: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if to == 0 || (types == 0 && count != 0) { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    if count == 0 { return Ok(E_INVALIDARG); }
+    s.span(types, word_size(s, types) * count, READ)?;
+    let h = new(s, MF_HANDLER, 48);
+    if h == 0 { return Ok(E_OUTOFMEMORY); }
+    if !add_all(s, h + H_TYPES, count, types)? { release(s, h)?; return Ok(E_INVALIDARG); }
+    let o = new(s, MF_STREAM, OWN + 16);
+    if o == 0 { release(s, h)?; return Ok(E_OUTOFMEMORY); }
+    poke(o + D_ID, id & 0xFFFFFFFF);
+    poke(o + D_HANDLER, h);
+    hand(s, to, o)
+}
+pub fn MastMfStream_GetStreamIdentifier<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + D_ID))?; Ok(S_OK) }
+pub fn MastMfStream_GetMediaTypeHandler<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } share(s, to, peek(o + D_HANDLER)) }
+
+const P_STREAMS: u64 = OWN;
+/// A word for each stream: whether it is selected.
+const P_CHOSEN: u64 = OWN + 24;
+
+pub fn MFCreatePresentationDescriptor<S: Sys>(s: &S, count: u64, streams: u64, to: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if to == 0 || (streams == 0 && count != 0) { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    if count == 0 { return Ok(E_INVALIDARG); }
+    s.span(streams, word_size(s, streams) * count, READ)?;
+    let o = new(s, MF_PRESENTATION, OWN + 32);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(o + P_CHOSEN, keep(8 * count));
+    if !add_all(s, o + P_STREAMS, count, streams)? { release(s, o)?; return Ok(E_INVALIDARG); }
+    hand(s, to, o)
+}
+pub fn MastMfPresentation_GetStreamDescriptorCount<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + P_STREAMS))?; Ok(S_OK) }
+pub fn MastMfPresentation_GetStreamDescriptorByIndex<S: Sys>(s: &S, o: u64, i: u64, chosen: u64, to: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if chosen == 0 || to == 0 { return Ok(E_POINTER); }
+    if i >= peek(o + P_STREAMS) { return Ok(MF_E_INVALIDINDEX); }
+    s.w32(chosen, peek(peek(o + P_CHOSEN) + 8 * i))?;
+    share(s, to, item(o + P_STREAMS, i))
+}
+fn choose(o: u64, i: u64, is: u64) -> u64 {
+    let i = i & 0xFFFFFFFF;
+    if i >= peek(o + P_STREAMS) { return MF_E_INVALIDINDEX; }
+    poke(peek(o + P_CHOSEN) + 8 * i, is);
+    S_OK
+}
+pub fn MastMfPresentation_SelectStream<S: Sys>(_s: &S, o: u64, i: u64) -> Answer { Ok(choose(o, i, 1)) }
+pub fn MastMfPresentation_DeselectStream<S: Sys>(_s: &S, o: u64, i: u64) -> Answer { Ok(choose(o, i, 0)) }
+/// The copy has the same stream descriptors, not copies of them.
+pub fn MastMfPresentation_Clone<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let n = peek(o + P_STREAMS);
+    let p = new(s, MF_PRESENTATION, OWN + 32);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(p + P_CHOSEN, keep(8 * n));
+    copy(peek(p + P_CHOSEN), peek(o + P_CHOSEN), 8 * n);
+    for i in 0..n { list_add(s, p + P_STREAMS, item(o + P_STREAMS, i))?; }
+    mfattributes::copy_store(s, o, p)?;
+    hand(s, to, p)
+}

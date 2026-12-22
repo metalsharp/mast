@@ -174,6 +174,8 @@ pub const F_TRACK_LEAVE: u64 = 131072;
 pub const F_LAYER: u64 = 262144;
 /// A bridge made it fill the screen.
 pub const F_FILLS: u64 = 524288;
+/// A dialog, whose procedure and values are at other places in a 32-bit program's eyes.
+pub const F_DIALOG: u64 = 1 << 24;
 pub const F_PENDING: u64 = F_SIZE | F_MOVE | F_ACTIVATE | F_DEACTIVATE | F_MINIMIZE | F_RESTORE;
 
 // A class's record.
@@ -391,6 +393,8 @@ pub const S_MENU_TRACK: u64 = 192;
 pub const S_UI_BOLD: u64 = 200;
 /// comctl32's classes registered in the process.
 pub const S_COMMON: u64 = 208;
+/// How many windows are gone.
+const S_GONE: u64 = 248;
 const S_SIZE: u64 = 256;
 
 // The input's record: each virtual key's state (a byte: 0x80 down, 1 toggled), then the character that each key
@@ -454,17 +458,20 @@ pub fn input<S: Sys>(s: &S) -> u64 {
 pub fn record<S: Sys>(s: &S, h: u64) -> u64 {
     let h = h & 0xFFFFFFFF;
     if h < HWND_BASE || h & 1 != 0 { return 0; }
-    let i = (h - HWND_BASE) / 2;
+    let i = (h & 0xFFFF) / 2;
     if i >= s.p(WINDOW_ROOM) { return 0; }
     let w = peek(s.p(WINDOWS) + 8 * i);
-    if w == 0 || peek(w + W_FLAGS) & F_DESTROYED != 0 { 0 } else { w }
+    if w == 0 || peek(w + W_HANDLE) != h || peek(w + W_FLAGS) & F_DESTROYED != 0 { 0 } else { w }
 }
 pub fn handle(w: u64) -> u64 { if w == 0 { 0 } else { peek(w + W_HANDLE) } }
+/// A window's handle: twice its place in the table, and above that how many windows are gone, so that the handle of a
+/// window that is gone isn't a new one's. Programs destroy a window twice.
 fn new_handle<S: Sys>(s: &S, w: u64) -> u64 {
     let mut room = s.p(WINDOW_ROOM);
     let mut table = s.p(WINDOWS);
     let mut i = 1u64;
     while i < room && peek(table + 8 * i) != 0 { i += 1; }
+    if i >= 0x8000 { return 0; }
     if i >= room {
         let more = if room == 0 { 256 } else { 2 * room };
         let t = keep(8 * more);
@@ -475,10 +482,11 @@ fn new_handle<S: Sys>(s: &S, w: u64) -> u64 {
         s.set_p(WINDOW_ROOM, room);
     }
     poke(table + 8 * i, w);
-    HWND_BASE + 2 * i
+    HWND_BASE + (peek(screen(s) + S_GONE) % 0x7FF0 << 16) + 2 * i
 }
 fn free_handle<S: Sys>(s: &S, h: u64) {
-    let i = ((h & 0xFFFFFFFF) - HWND_BASE) / 2;
+    let i = (h & 0xFFFF) / 2;
+    poke(screen(s) + S_GONE, peek(screen(s) + S_GONE) + 1);
     if i < s.p(WINDOW_ROOM) { poke(s.p(WINDOWS) + 8 * i, 0); }
 }
 pub fn desktop<S: Sys>(s: &S) -> u64 { ready(s); peek(screen(s) + S_DESKTOP) }
@@ -531,7 +539,8 @@ pub fn room<S: Sys>(s: &S, size: u64) -> u64 {
     let mut base = s.t(UI_ROOM);
     const ROOM_SIZE: u64 = 0x40000;
     if base == 0 {
-        base = crate::heap::allocate(s, s.p(HEAP), ROOM_SIZE, true);
+        // Structures of a 32-bit program's messages have the 64-bit layout until they get to it, see `narrow`.
+        base = if s.narrow() { crate::vm::window(s, ROOM_SIZE).unwrap_or(0) } else { crate::heap::allocate(s, s.p(HEAP), ROOM_SIZE, true) };
         s.set_t(UI_ROOM, base);
         s.set_t(UI_ROOM_USED, 0);
     }
@@ -543,18 +552,30 @@ pub fn room<S: Sys>(s: &S, size: u64) -> u64 {
     fill(base + used, 0, size);
     base + used
 }
-pub fn room_mark<S: Sys>(s: &S) -> u64 { s.t(UI_ROOM_USED) }
-pub fn room_back<S: Sys>(s: &S, mark: u64) { s.set_t(UI_ROOM_USED, mark); }
+/// The same for a text or a buffer that a program gets itself: in a 32-bit one it is where the program can read it.
+pub fn room_low<S: Sys>(s: &S, size: u64) -> u64 {
+    if !s.narrow() { return room(s, size); }
+    const LOW_SIZE: u64 = 0x20000;
+    if s.t(LOW_ROOM) == 0 { s.set_t(LOW_ROOM, crate::heap::allocate(s, s.p(HEAP), LOW_SIZE, true)); }
+    let used = s.t(LOW_ROOM_USED);
+    let size = (size + 15) & !15;
+    if used + size > LOW_SIZE { return crate::heap::allocate(s, s.p(HEAP), size, true); }
+    s.set_t(LOW_ROOM_USED, used + size);
+    fill(s.t(LOW_ROOM) + used, 0, size);
+    s.t(LOW_ROOM) + used
+}
+pub fn room_mark<S: Sys>(s: &S) -> u64 { s.t(UI_ROOM_USED) | s.t(LOW_ROOM_USED) << 32 }
+pub fn room_back<S: Sys>(s: &S, mark: u64) { s.set_t(UI_ROOM_USED, mark & 0xFFFFFFFF); s.set_t(LOW_ROOM_USED, mark >> 32); }
 /// Text into the guest's memory, ended by a zero: UTF-16, or the ANSI code page's if `narrow`.
 pub fn room_text<S: Sys>(s: &S, w: Wide, narrow: bool) -> u64 {
     if narrow {
         let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
-        let to = room(s, n + 1);
+        let to = room_low(s, n + 1);
         copy(to, at, n);
         poke8(to + n, 0);
         to
     } else {
-        let to = room(s, 2 * w.count + 2);
+        let to = room_low(s, 2 * w.count + 2);
         copy(to, w.at, 2 * w.count);
         poke16(to + 2 * w.count, 0);
         to
@@ -716,8 +737,8 @@ fn class_long<S: Sys>(s: &S, h: u64, index: u64, value: u64, set: bool) -> Answe
         _ => {
             if index >= 0 && (index as u64) + 8 <= peek(c + C_CLS_EXTRA) + 8 {
                 let at = peek(c + C_EXTRA) + index as u64;
-                let old = peek(at);
-                if set { poke(at, value); }
+                let old = if s.narrow() { peek32(at) } else { peek(at) };
+                if set { if s.narrow() { poke32(at, value); } else { poke(at, value); } }
                 return Ok(old);
             }
             return crate::k_base::fail(s, 1413);
@@ -812,11 +833,22 @@ fn call_direct<S: Sys>(s: &S, w: u64, h: u64, proc: u64, message: u64, wp: u64, 
     if proc == 0 { return Ok(0); }
     poke(w + W_BUSY, peek(w + W_BUSY) + 1);
     let kind = builtin_proc(s, proc);
-    let r = if kind != 0 { crate::controls::dispatch(s, kind, h, message, wp, lp) } else { s.call(proc, &[h, message & 0xFFFFFFFF, wp, lp]) };
+    let r = if kind != 0 { own_proc(s, w, kind, h, message, wp, lp) } else { s.call_window(proc, h, message & 0xFFFFFFFF, wp, lp) };
     poke(w + W_BUSY, peek(w + W_BUSY) - 1);
     if peek(w + W_BUSY) == 0 && peek(w + W_FLAGS) & F_DESTROYED != 0 { give_back(w); }
     r
 }
+/// A procedure of Mast's. A 32-bit program's message leads to structures in its layout, which a DLL or window of the program made.
+fn own_proc<S: Sys>(s: &S, w: u64, kind: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    if !s.narrow() { return crate::controls::dispatch(s, kind, h, message, wp, lp); }
+    let g = crate::narrow::receive(s, narrow_class_of(w), message, wp, lp)?;
+    let r = crate::controls::dispatch(s, kind, h, message, g.wp, g.lp);
+    crate::narrow::done(s, g)?;
+    r
+}
+/// The number that `narrow` has for a window's class, whose messages it knows.
+fn narrow_class_of(w: u64) -> u64 { let c = class_of_window(w); if c == 0 { 0 } else { crate::narrow::class_number(Wide { at: peek(c + C_NAME), count: peek(c + C_NAME_COUNT) }) } }
+pub fn narrow_class<S: Sys>(s: &S, h: u64) -> u64 { let w = record(s, h); if w == 0 { 0 } else { narrow_class_of(w) } }
 fn converts(message: u64) -> bool {
     let m = message & 0xFFFFFFFF;
     m == WM_SETTEXT || m == WM_GETTEXT || m == WM_CHAR || m == WM_SYSCHAR || m == WM_DEADCHAR || m == WM_NCCREATE || m == WM_CREATE
@@ -853,7 +885,7 @@ fn convert_call<S: Sys>(s: &S, w: u64, h: u64, proc: u64, message: u64, wp: u64,
         };
         if m != WM_GETTEXT && !items_are_text(w, m) { return call_direct(s, w, h, proc, message, wp, lp); }
         let size = if unicode { 2 * units + 2 } else { 2 * units + 2 };
-        let b = room(s, size + 2);
+        let b = room_low(s, size + 2);
         let n = call_direct(s, w, h, proc, message, if m == WM_GETTEXT { if unicode { 2 * units } else { units } } else { wp }, b)?;
         if n == 0xFFFFFFFF || (n as i64) < 0 { return Ok(n); }
         let text = if unicode {
@@ -1054,12 +1086,12 @@ pub fn PostMessageA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> An
 
 pub fn CallWindowProcW<S: Sys>(s: &S, proc: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
     let w = record(s, h);
-    if w == 0 { return if proc != 0 { s.call(proc, &[h, message & 0xFFFFFFFF, wp, lp]) } else { Ok(0) }; }
+    if w == 0 { return if proc != 0 { s.call_window(proc, h, message & 0xFFFFFFFF, wp, lp) } else { Ok(0) }; }
     call_proc(s, w, proc, proc_unicode(s, proc, true), message, wp, lp, true)
 }
 pub fn CallWindowProcA<S: Sys>(s: &S, proc: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
     let w = record(s, h);
-    if w == 0 { return if proc != 0 { s.call(proc, &[h, message & 0xFFFFFFFF, wp, lp]) } else { Ok(0) }; }
+    if w == 0 { return if proc != 0 { s.call_window(proc, h, message & 0xFFFFFFFF, wp, lp) } else { Ok(0) }; }
     call_proc(s, w, proc, proc_unicode(s, proc, false), message, wp, lp, false)
 }
 
@@ -1160,6 +1192,7 @@ fn create<S: Sys>(s: &S, exstyle: u64, class_at: u64, name_at: u64, style: u64, 
     if exstyle & WS_EX_DLGMODALFRAME != 0 || (!child && style & (WS_DLGFRAME | WS_THICKFRAME) != 0) { exstyle |= WS_EX_WINDOWEDGE; }
     let w = keep(W_SIZE);
     let h = new_handle(s, w);
+    if h == 0 { give_back(w); return crate::k_base::fail(s, 1158); }
     poke(w + W_HANDLE, h);
     poke(w + W_CLASS, c);
     poke(w + W_STYLE, style & !WS_VISIBLE);
@@ -2023,7 +2056,15 @@ fn window_long<S: Sys>(s: &S, h: u64, index: u64, value: u64, set: bool, size: u
     if w == 0 { return crate::k_base::fail(s, 1400); }
     let index = signed32(index) as i64;
     if index >= 0 {
+        // A 32-bit program's values have 4 bytes, and its dialogs have DWL_DLGPROC at 4 and DWL_USER at 8.
+        if s.narrow() && peek(w + W_FLAGS) & F_DIALOG != 0 && (index == 4 || index == 8) {
+            let at = peek(w + W_EXTRA) + 2 * index as u64;
+            let old = peek(at);
+            if set { poke(at, value); if index == 4 { remember_proc(s, value, unicode); } }
+            return Ok(old);
+        }
         let i = index as u64;
+        let size = if s.narrow() && !(peek(w + W_FLAGS) & F_DIALOG != 0 && (i == 0 || i == 16)) { 4 } else { size };
         if i + size > peek(w + W_EXTRA_SIZE) { return crate::k_base::fail(s, 1413); }
         let at = peek(w + W_EXTRA) + i;
         let old = if size == 8 { peek(at) } else { peek32(at) };

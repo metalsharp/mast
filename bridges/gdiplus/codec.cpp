@@ -699,17 +699,34 @@ Status write_file(const WCHAR *path, const Bytes &b) {
 }
 bool read_stream(IStream *s, Bytes &out) {
     out.clear();
+    if (host->narrow) {
+        // The program's stream writes where the program reaches.
+        Reachable part(1 << 18);
+        if (part.empty()) return false;
+        for (;;) {
+            ULONG n = 0;
+            HRESULT r = s->Read(part.data(), ULONG(part.size()), { &n });
+            if (r < 0) return false;
+            if (!n) return true;
+            out.insert(out.end(), part.data(), part.data() + std::min<size_t>(n, part.size()));
+        }
+    }
     for (size_t step = 65536;; step = std::min<size_t>(step * 2, 1 << 24)) {
         size_t at = out.size();
         out.resize(at + step);
         ULONG n = 0;
-        HRESULT r = s->Read(out.data() + at, ULONG(step), &n);
+        HRESULT r = s->Read(out.data() + at, ULONG(step), { &n });
         out.resize(at + std::min<size_t>(n, step));
         if (r < 0) return false;
         if (!n) return true;
     }
 }
 bool write_stream(IStream *s, const Bytes &b) {
-    for (size_t at = 0; at < b.size();) { ULONG n = 0, want = ULONG(std::min<size_t>(b.size() - at, 1 << 24)); if (s->Write(b.data() + at, want, &n) < 0 || !n) return false; at += n; }
+    for (size_t at = 0; at < b.size();) {
+        ULONG n = 0, want = ULONG(std::min<size_t>(b.size() - at, host->narrow ? 1 << 20 : 1 << 24));
+        Shown part(b.data() + at, want);
+        if (s->Write(part.at, want, { &n }) < 0 || !n) return false;
+        at += n;
+    }
     return true;
 }

@@ -134,13 +134,6 @@ GetSecurityDescriptorGroup bool(ptr,ptr,ptr) implemented
 GetSecurityDescriptorDacl bool(ptr,ptr,ptr,ptr) implemented
 GetSecurityDescriptorSacl bool(ptr,ptr,ptr,ptr) implemented
 MakeSelfRelativeSD bool(ptr,ptr,ptr) implemented
-GetTokenInformation bool(handle,u32,ptr,u32,ptr) implemented
-CheckTokenMembership bool(handle,ptr,ptr) implemented
-OpenThreadToken bool(handle,u32,bool,ptr) implemented processthreadsapi
-DuplicateTokenEx bool(handle,u32,ptr,u32,u32,ptr) implemented
-DuplicateToken bool(handle,u32,ptr) implemented
-ImpersonateSelf bool(u32) implemented
-RevertToSelf bool() implemented
 AccessCheck bool(ptr,handle,u32,ptr,ptr,ptr,ptr,ptr) implemented
 MapGenericMask void(ptr,ptr) implemented
 GetFileSecurityA bool(str,u32,ptr,u32,ptr) implemented winbase
@@ -183,11 +176,7 @@ CreateProcessAsUserW = kernelbase.CreateProcessAsUserW
 module trustee securitybaseapi
 AllocateLocallyUniqueId bool(ptr) implemented
 PrivilegeCheck bool(handle,ptr,ptr) implemented
-CreateRestrictedToken bool(handle,u32,u32,ptr,u32,ptr,u32,ptr,ptr) partial
-SetTokenInformation bool(handle,u32,ptr,u32) partial
-ImpersonateLoggedOnUser bool(handle) implemented
 ImpersonateAnonymousToken bool(handle) partial
-SetThreadToken bool(ptr,handle) implemented processthreadsapi
 ImpersonateNamedPipeClient bool(handle) implemented namedpipeapi
 
 module trustee aclapi
@@ -286,6 +275,8 @@ ProcessTrace u32(ptr,u32,ptr,ptr) implemented
 CloseTrace u32(u64) implemented
 TraceMessage u32(u64,u32,ptr,u16) implemented
 EnumerateTraceGuidsEx u32(u32,ptr,u32,ptr,u32,ptr) implemented
+StopTraceA u32(u64,str,ptr) implemented
+EnableTrace u32(u32,u32,u32,ptr,u64) implemented
 
 module advapi_more wincrypt
 CryptSetProvParam bool(u64,u32,ptr,u32) partial
@@ -301,7 +292,36 @@ module advapi_more winreg
 RegDeleteKeyValueA i32(handle,str,str) implemented
 RegQueryMultipleValuesA i32(handle,ptr,u32,ptr,ptr) implemented
 RegSetKeyValueA i32(handle,str,str,u32,ptr,u32) implemented
+RegDisableReflectionKey i32(handle) implemented
+RegEnableReflectionKey i32(handle) implemented
+RegQueryReflectionKey i32(handle,ptr) implemented
+
+module advapi_more winbase
+OpenEventLogW handle(wstr,wstr) implemented
+OpenEventLogA handle(str,str) implemented
+CloseEventLog bool(handle) implemented
+ReadEventLogW bool(handle,u32,u32,ptr,u32,ptr,ptr) implemented
+ReadEventLogA bool(handle,u32,u32,ptr,u32,ptr,ptr) implemented
+GetNumberOfEventLogRecords bool(handle,ptr) implemented
 
 module services winsvc
+ChangeServiceConfigW bool(handle,u32,u32,u32,wstr,wstr,ptr,ptr,wstr,wstr,wstr) partial
+ChangeServiceConfigA bool(handle,u32,u32,u32,str,str,ptr,ptr,str,str,str) partial
+QueryServiceObjectSecurity bool(handle,u32,ptr,u32,ptr) implemented
+SetServiceObjectSecurity bool(handle,u32,ptr) partial
 ChangeServiceConfig2W bool(handle,u32,ptr) partial
 QueryServiceConfig2W bool(handle,u32,ptr,u32,ptr) partial
+
+module token securitybaseapi
+GetTokenInformation bool(handle,u32,ptr,u32,ptr) implemented
+CheckTokenMembership bool(handle,ptr,ptr) implemented
+OpenThreadToken bool(handle,u32,bool,ptr) implemented processthreadsapi
+DuplicateTokenEx bool(handle,u32,ptr,u32,u32,ptr) implemented
+DuplicateToken bool(handle,u32,ptr) implemented
+ImpersonateSelf bool(u32) implemented
+RevertToSelf bool() implemented
+CreateRestrictedToken bool(handle,u32,u32,ptr,u32,ptr,u32,ptr,ptr) partial
+SetTokenInformation bool(handle,u32,ptr,u32) partial
+ImpersonateLoggedOnUser bool(handle) implemented
+SetThreadToken bool(ptr,handle) implemented processthreadsapi
+IsTokenRestricted bool(handle) implemented

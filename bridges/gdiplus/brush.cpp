@@ -252,13 +252,13 @@ std::unique_ptr<Paint> paint_of(const Brush &b, const Graphics &g, const Box &) 
 // The flat API.
 template <class T> static T *as(Brush *b, INT kind) { return good(b) && b->kind == kind ? static_cast<T *>(b) : nullptr; }
 #define TAKE(type, kind) auto *b = as<type>(brush, kind); NEED(b)
-GDIP(GdipCloneBrush, Brush *b, Brush **out) { NEED(good(b) && out); *out = b->clone(); return Ok; }
+GDIP(GdipCloneBrush, Brush *b, mbi::out<Brush *> out) { NEED(good(b) && out); *out = b->clone(); return Ok; }
 GDIP(GdipDeleteBrush, Brush *b) { NEED(good(b)); delete b; return Ok; }
 GDIP(GdipGetBrushType, Brush *b, INT *out) { NEED(good(b) && out); *out = b->kind; return Ok; }
-GDIP(GdipCreateSolidFill, ARGB color, Brush **out) { NEED(out); *out = new SolidBrush(color); return Ok; }
+GDIP(GdipCreateSolidFill, ARGB color, mbi::out<Brush *> out) { NEED(out); *out = new SolidBrush(color); return Ok; }
 GDIP(GdipSetSolidFillColor, Brush *brush, ARGB color) { TAKE(SolidBrush, BrushSolid); b->color = color; return Ok; }
 GDIP(GdipGetSolidFillColor, Brush *brush, ARGB *out) { TAKE(SolidBrush, BrushSolid); NEED(out); *out = b->color; return Ok; }
-GDIP(GdipCreateHatchBrush, INT style, ARGB fore, ARGB back, Brush **out) { NEED(out && style >= 0 && style < 53); *out = new HatchBrush(style, fore, back); return Ok; }
+GDIP(GdipCreateHatchBrush, INT style, ARGB fore, ARGB back, mbi::out<Brush *> out) { NEED(out && style >= 0 && style < 53); *out = new HatchBrush(style, fore, back); return Ok; }
 GDIP(GdipGetHatchStyle, Brush *brush, INT *out) { TAKE(HatchBrush, BrushHatch); NEED(out); *out = b->style; return Ok; }
 GDIP(GdipGetHatchForegroundColor, Brush *brush, ARGB *out) { TAKE(HatchBrush, BrushHatch); NEED(out); *out = b->fore; return Ok; }
 GDIP(GdipGetHatchBackgroundColor, Brush *brush, ARGB *out) { TAKE(HatchBrush, BrushHatch); NEED(out); *out = b->back; return Ok; }
@@ -292,14 +292,14 @@ static Status texture(Image *image, INT wrap, const RectF *part, const ImageAttr
     *out = made.release();
     return Ok;
 }
-GDIP(GdipCreateTexture, Image *i, INT wrap, Brush **out) { return texture(i, wrap, nullptr, nullptr, out); }
-GDIP(GdipCreateTexture2, Image *i, INT wrap, REAL x, REAL y, REAL w, REAL h, Brush **out) { RectF r{ x, y, w, h }; return texture(i, wrap, &r, nullptr, out); }
-GDIP(GdipCreateTexture2I, Image *i, INT wrap, INT x, INT y, INT w, INT h, Brush **out) { RectF r{ REAL(x), REAL(y), REAL(w), REAL(h) }; return texture(i, wrap, &r, nullptr, out); }
-GDIP(GdipCreateTextureIA, Image *i, const ImageAttributes *a, REAL x, REAL y, REAL w, REAL h, Brush **out) { NEED(!a || good(a)); RectF r{ x, y, w, h }; return texture(i, a ? a->wrap : INT(WrapTile), &r, a, out); }
-GDIP(GdipCreateTextureIAI, Image *i, const ImageAttributes *a, INT x, INT y, INT w, INT h, Brush **out) { NEED(!a || good(a)); RectF r{ REAL(x), REAL(y), REAL(w), REAL(h) }; return texture(i, a ? a->wrap : INT(WrapTile), &r, a, out); }
+GDIP(GdipCreateTexture, Image *i, INT wrap, mbi::out<Brush *> out) { return texture(i, wrap, nullptr, nullptr, out); }
+GDIP(GdipCreateTexture2, Image *i, INT wrap, REAL x, REAL y, REAL w, REAL h, mbi::out<Brush *> out) { RectF r{ x, y, w, h }; return texture(i, wrap, &r, nullptr, out); }
+GDIP(GdipCreateTexture2I, Image *i, INT wrap, INT x, INT y, INT w, INT h, mbi::out<Brush *> out) { RectF r{ REAL(x), REAL(y), REAL(w), REAL(h) }; return texture(i, wrap, &r, nullptr, out); }
+GDIP(GdipCreateTextureIA, Image *i, const ImageAttributes *a, REAL x, REAL y, REAL w, REAL h, mbi::out<Brush *> out) { NEED(!a || good(a)); RectF r{ x, y, w, h }; return texture(i, a ? a->wrap : INT(WrapTile), &r, a, out); }
+GDIP(GdipCreateTextureIAI, Image *i, const ImageAttributes *a, INT x, INT y, INT w, INT h, mbi::out<Brush *> out) { NEED(!a || good(a)); RectF r{ REAL(x), REAL(y), REAL(w), REAL(h) }; return texture(i, a ? a->wrap : INT(WrapTile), &r, a, out); }
 GDIP(GdipSetTextureWrapMode, Brush *brush, INT wrap) { TAKE(TextureBrush, BrushTexture); NEED(wrap >= 0 && wrap <= 4); b->wrap = wrap; return Ok; }
 GDIP(GdipGetTextureWrapMode, Brush *brush, INT *out) { TAKE(TextureBrush, BrushTexture); NEED(out); *out = b->wrap; return Ok; }
-GDIP(GdipGetTextureImage, Brush *brush, Image **out) {
+GDIP(GdipGetTextureImage, Brush *brush, mbi::out<Image *> out) {
     TAKE(TextureBrush, BrushTexture); NEED(out);
     auto *copy = new Bitmap(b->image->w, b->image->h, b->image->format, false);
     copy->dpi_x = b->image->dpi_x; copy->dpi_y = b->image->dpi_y;
@@ -353,12 +353,12 @@ static Status line_brush(const RectF &r, ARGB from, ARGB to, double angle, bool 
     return Ok;
 }
 static constexpr double MODES[] = { 0, 90, 45, 135 };
-GDIP(GdipCreateLineBrush, const PointF *p, const PointF *q, ARGB from, ARGB to, INT wrap, Brush **out) { NEED(p && q); return line_brush(*p, *q, from, to, wrap, out); }
-GDIP(GdipCreateLineBrushI, const PointI *p, const PointI *q, ARGB from, ARGB to, INT wrap, Brush **out) { NEED(p && q); return line_brush(PointF{ REAL(p->X), REAL(p->Y) }, PointF{ REAL(q->X), REAL(q->Y) }, from, to, wrap, out); }
-GDIP(GdipCreateLineBrushFromRect, const RectF *r, ARGB from, ARGB to, INT mode, INT wrap, Brush **out) { NEED(r && mode >= 0 && mode < 4); return line_brush(*r, from, to, MODES[mode], true, wrap, out); }
-GDIP(GdipCreateLineBrushFromRectI, const RectI *r, ARGB from, ARGB to, INT mode, INT wrap, Brush **out) { NEED(r && mode >= 0 && mode < 4); return line_brush(real(*r), from, to, MODES[mode], true, wrap, out); }
-GDIP(GdipCreateLineBrushFromRectWithAngle, const RectF *r, ARGB from, ARGB to, REAL angle, BOOL scalable, INT wrap, Brush **out) { NEED(r); return line_brush(*r, from, to, angle, scalable, wrap, out); }
-GDIP(GdipCreateLineBrushFromRectWithAngleI, const RectI *r, ARGB from, ARGB to, REAL angle, BOOL scalable, INT wrap, Brush **out) { NEED(r); return line_brush(real(*r), from, to, angle, scalable, wrap, out); }
+GDIP(GdipCreateLineBrush, const PointF *p, const PointF *q, ARGB from, ARGB to, INT wrap, mbi::out<Brush *> out) { NEED(p && q); return line_brush(*p, *q, from, to, wrap, out); }
+GDIP(GdipCreateLineBrushI, const PointI *p, const PointI *q, ARGB from, ARGB to, INT wrap, mbi::out<Brush *> out) { NEED(p && q); return line_brush(PointF{ REAL(p->X), REAL(p->Y) }, PointF{ REAL(q->X), REAL(q->Y) }, from, to, wrap, out); }
+GDIP(GdipCreateLineBrushFromRect, const RectF *r, ARGB from, ARGB to, INT mode, INT wrap, mbi::out<Brush *> out) { NEED(r && mode >= 0 && mode < 4); return line_brush(*r, from, to, MODES[mode], true, wrap, out); }
+GDIP(GdipCreateLineBrushFromRectI, const RectI *r, ARGB from, ARGB to, INT mode, INT wrap, mbi::out<Brush *> out) { NEED(r && mode >= 0 && mode < 4); return line_brush(real(*r), from, to, MODES[mode], true, wrap, out); }
+GDIP(GdipCreateLineBrushFromRectWithAngle, const RectF *r, ARGB from, ARGB to, REAL angle, BOOL scalable, INT wrap, mbi::out<Brush *> out) { NEED(r); return line_brush(*r, from, to, angle, scalable, wrap, out); }
+GDIP(GdipCreateLineBrushFromRectWithAngleI, const RectI *r, ARGB from, ARGB to, REAL angle, BOOL scalable, INT wrap, mbi::out<Brush *> out) { NEED(r); return line_brush(real(*r), from, to, angle, scalable, wrap, out); }
 GDIP(GdipSetLineColors, Brush *brush, ARGB from, ARGB to) { TAKE(LineBrush, BrushLinearGradient); b->from = from; b->to = to; return Ok; }
 GDIP(GdipGetLineColors, Brush *brush, ARGB *out) { TAKE(LineBrush, BrushLinearGradient); NEED(out); out[0] = b->from; out[1] = b->to; return Ok; }
 GDIP(GdipGetLineRect, Brush *brush, RectF *out) { TAKE(LineBrush, BrushLinearGradient); NEED(out); *out = b->rect; return Ok; }
@@ -449,9 +449,9 @@ static Status path_brush(const PointF *p, INT n, INT wrap, Brush **out) {
     path.polygon(p, size_t(n));
     return path_brush(path, wrap, out);
 }
-GDIP(GdipCreatePathGradient, const PointF *p, INT n, INT wrap, Brush **out) { return path_brush(p, n, wrap, out); }
-GDIP(GdipCreatePathGradientI, const PointI *p, INT n, INT wrap, Brush **out) { NEED(p); return path_brush(real(p, n).data(), n, wrap, out); }
-GDIP(GdipCreatePathGradientFromPath, const Path *p, Brush **out) { NEED(good(p) && out); if (p->points.size() < 2) return OutOfMemory; return path_brush(*p, WrapClamp, out); }
+GDIP(GdipCreatePathGradient, const PointF *p, INT n, INT wrap, mbi::out<Brush *> out) { return path_brush(p, n, wrap, out); }
+GDIP(GdipCreatePathGradientI, const PointI *p, INT n, INT wrap, mbi::out<Brush *> out) { NEED(p); return path_brush(real(p, n).data(), n, wrap, out); }
+GDIP(GdipCreatePathGradientFromPath, const Path *p, mbi::out<Brush *> out) { NEED(good(p) && out); if (p->points.size() < 2) return OutOfMemory; return path_brush(*p, WrapClamp, out); }
 GDIP(GdipGetPathGradientCenterColor, Brush *brush, ARGB *out) { TAKE(PathBrush, BrushPathGradient); NEED(out); *out = b->middle; return Ok; }
 GDIP(GdipSetPathGradientCenterColor, Brush *brush, ARGB color) { TAKE(PathBrush, BrushPathGradient); b->middle = color; return Ok; }
 GDIP(GdipGetPathGradientSurroundColorsWithCount, Brush *brush, ARGB *out, INT *n) {

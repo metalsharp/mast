@@ -4,7 +4,8 @@
 //! Safe arrays ([MS-OAUT] 2.2.30). A SAFEARRAY has its number of dimensions at 0, its features at 2, the size of an
 //! element at 4, its locks at 8, its data at 16 and from 24 the bounds, a count and a lowest index each, the last
 //! dimension's first. The first dimension's index changes fastest in the data. The 16 bytes before it are Mast's
-//! too: the type of the elements at -4, or their IRecordInfo at -8, or their IID at -16, by the features.
+//! too: the type of the elements at -4, or their IRecordInfo at -8, or their IID at -16, by the features. A 32-bit
+//! program's has its data at 12, its bounds from 16 and the IRecordInfo at -4.
 
 use crate::comobj::*;
 use crate::effects::*;
@@ -17,8 +18,11 @@ const HEAD: u64 = 16;
 const FEATURES: u64 = 2;
 const SIZE: u64 = 4;
 const LOCKS: u64 = 8;
-const AT: u64 = 16;
-const BOUNDS: u64 = 24;
+/// Where its data are, and its bounds: behind the numbers, and a pointer.
+fn data_at<S: Sys>(s: &S, a: u64) -> u64 { a + if s.narrow() { 12 } else { 16 } }
+fn bounds_at<S: Sys>(s: &S, a: u64) -> u64 { a + if s.narrow() { 16 } else { 24 } }
+/// Where the IRecordInfo of an array of records is.
+fn info_at<S: Sys>(s: &S, a: u64) -> u64 { a - word_size(s, a) }
 
 const AUTO: u64 = 1;
 const STATIC: u64 = 2;
@@ -37,7 +41,7 @@ const LOCKED: u64 = 0x8002000D;
 
 fn dims<S: Sys>(s: &S, a: u64) -> Answer { s.r16(a) }
 /// The bounds of a dimension counted from 0: how many and the lowest.
-fn bound<S: Sys>(s: &S, a: u64, i: u64) -> Result<(u64, u64), Fault> { let at = a + BOUNDS + 8 * (dims(s, a)? - 1 - i); Ok((s.r32(at)?, signed32(s.r32(at + 4)?))) }
+fn bound<S: Sys>(s: &S, a: u64, i: u64) -> Result<(u64, u64), Fault> { let at = bounds_at(s, a) + 8 * (dims(s, a)? - 1 - i); Ok((s.r32(at)?, signed32(s.r32(at + 4)?))) }
 /// How many elements it has, or None for more than memory has.
 fn many<S: Sys>(s: &S, a: u64) -> Result<Option<u64>, Fault> {
     let mut n = 1u64;
@@ -50,11 +54,11 @@ fn allocate<S: Sys>(s: &S, size: u64) -> u64 { let p = room(s, size + HEAD); if 
 pub fn SafeArrayAllocDescriptor<S: Sys>(s: &S, count: u64, to: u64) -> Answer {
     let count = count & 0xFFFFFFFF;
     if to == 0 || count == 0 || count > 0xFFFF { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
-    let a = allocate(s, BOUNDS + 8 * count);
+    put_word(s, to, 0)?;
+    let a = allocate(s, 24 + 8 * count);
     if a == 0 { return Ok(E_OUTOFMEMORY); }
     s.w16(a, count)?;
-    s.w64(to, a)?;
+    put_word(s, to, a)?;
     Ok(S_OK)
 }
 fn features_of(kind: u64) -> u64 { match kind { 8 => STRINGS, 13 => UNKNOWNS, 9 => DISPATCHES, 12 => VARIANTS, 36 => RECORDS, _ => 0 } }
@@ -62,7 +66,7 @@ fn descriptor<S: Sys>(s: &S, kind: u64, count: u64) -> Result<Result<u64, u64>, 
     let r = room(s, 8);
     if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
     let done = SafeArrayAllocDescriptor(s, count, r)?;
-    let a = s.r64(r)?;
+    let a = word(s, r)?;
     free(s, r);
     if failed(done) { return Ok(Err(done)); }
     let mut f = features_of(kind);
@@ -70,13 +74,13 @@ fn descriptor<S: Sys>(s: &S, kind: u64, count: u64) -> Result<Result<u64, u64>, 
     else if kind == 9 || kind == 13 { f |= HAS_IID; put_guid(s, a - 16, if kind == 9 { (0x20400, C0) } else { IUNKNOWN })?; }
     else { f |= HAS_TYPE; s.w32(a - 4, kind)?; }
     s.w16(a + FEATURES, f)?;
-    s.w32(a + SIZE, variant::size_of(kind))?;
+    s.w32(a + SIZE, variant::size_in(s, kind))?;
     Ok(Ok(a))
 }
 pub fn SafeArrayAllocDescriptorEx<S: Sys>(s: &S, kind: u64, count: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
-    Ok(match descriptor(s, kind & 0xFFFF, count)? { Ok(a) => { s.w64(to, a)?; S_OK } Err(e) => e })
+    put_word(s, to, 0)?;
+    Ok(match descriptor(s, kind & 0xFFFF, count)? { Ok(a) => { put_word(s, to, a)?; S_OK } Err(e) => e })
 }
 pub fn SafeArrayAllocData<S: Sys>(s: &S, a: u64) -> Answer {
     if a == 0 { return Ok(E_INVALIDARG); }
@@ -84,7 +88,7 @@ pub fn SafeArrayAllocData<S: Sys>(s: &S, a: u64) -> Answer {
     let size = n * s.r32(a + SIZE)?;
     let p = room(s, most(size, 1));
     if p == 0 { return Ok(E_OUTOFMEMORY); }
-    s.w64(a + AT, p)?;
+    put_word(s, data_at(s, a), p)?;
     Ok(S_OK)
 }
 /// An array of a type, or 0. `bounds` are the program's, the first dimension first, or a count and a lowest index.
@@ -98,7 +102,7 @@ fn make<S: Sys>(s: &S, kind: u64, count: u64, bounds: Option<u64>, vector: (u64,
     let Ok(a) = descriptor(s, kind, count)? else { return Ok(0); };
     for i in 0..count {
         let (n, low) = match bounds { Some(b) => (s.r32(b + 8 * i)?, s.r32(b + 8 * i + 4)?), None => vector };
-        let to = a + BOUNDS + 8 * (count - 1 - i);
+        let to = bounds_at(s, a) + 8 * (count - 1 - i);
         s.w32(to, n)?;
         s.w32(to + 4, low)?;
     }
@@ -108,7 +112,7 @@ fn make<S: Sys>(s: &S, kind: u64, count: u64, bounds: Option<u64>, vector: (u64,
         s.w32(a + SIZE, s.r32(r)?)?;
         free(s, r);
         add_ref(s, extra)?;
-        s.w64(a - 8, extra)?;
+        put_word(s, info_at(s, a), extra)?;
     } else if (kind == 9 || kind == 13) && extra != 0 { put_guid(s, a - 16, guid(s, extra)?)?; }
     if failed(SafeArrayAllocData(s, a)?) { free_descriptor(s, a)?; return Ok(0); }
     Ok(a)
@@ -120,13 +124,13 @@ pub fn SafeArrayCreateVectorEx<S: Sys>(s: &S, kind: u64, low: u64, count: u64, e
 
 /// Lets go of what elements own, and leaves them empty.
 fn clear_elements<S: Sys>(s: &S, a: u64, from: u64, count: u64) -> Result<(), Fault> {
-    let (f, size, data) = (s.r16(a + FEATURES)?, s.r32(a + SIZE)?, s.r64(a + AT)?);
+    let (f, size, data) = (s.r16(a + FEATURES)?, s.r32(a + SIZE)?, word(s, data_at(s, a))?);
     if data == 0 { return Ok(()); }
-    let info = if f & RECORDS != 0 { s.r64(a - 8)? } else { 0 };
+    let info = if f & RECORDS != 0 { word(s, info_at(s, a))? } else { 0 };
     for i in from..from + count {
         let e = data + size * i;
-        if f & STRINGS != 0 { let b = s.r64(e)?; s.w64(e, 0)?; SysFreeString(s, b)?; }
-        else if f & (UNKNOWNS | DISPATCHES) != 0 { let o = s.r64(e)?; s.w64(e, 0)?; release(s, o)?; }
+        if f & STRINGS != 0 { let b = word(s, e)?; put_word(s, e, 0)?; SysFreeString(s, b)?; }
+        else if f & (UNKNOWNS | DISPATCHES) != 0 { let o = word(s, e)?; put_word(s, e, 0)?; release(s, o)?; }
         else if f & VARIANTS != 0 { variant::VariantClear(s, e)?; }
         else if info != 0 { invoke(s, info, 4, &[e])?; }
     }
@@ -134,7 +138,7 @@ fn clear_elements<S: Sys>(s: &S, a: u64, from: u64, count: u64) -> Result<(), Fa
 }
 fn free_descriptor<S: Sys>(s: &S, a: u64) -> Result<(), Fault> {
     let f = s.r16(a + FEATURES)?;
-    if f & RECORDS != 0 { let o = s.r64(a - 8)?; release(s, o)?; }
+    if f & RECORDS != 0 { let o = word(s, info_at(s, a))?; release(s, o)?; }
     if f & (AUTO | STATIC | EMBEDDED) == 0 { free(s, a - HEAD); }
     Ok(())
 }
@@ -150,8 +154,8 @@ pub fn SafeArrayDestroyData<S: Sys>(s: &S, a: u64) -> Answer {
     let n = match many(s, a)? { Some(n) => n, None => 0 };
     clear_elements(s, a, 0, n)?;
     if s.r16(a + FEATURES)? & (AUTO | STATIC | EMBEDDED) == 0 {
-        let p = s.r64(a + AT)?;
-        s.w64(a + AT, 0)?;
+        let p = word(s, data_at(s, a))?;
+        put_word(s, data_at(s, a), 0)?;
         free(s, p);
     }
     Ok(S_OK)
@@ -190,7 +194,7 @@ pub fn SafeArrayUnlock<S: Sys>(s: &S, a: u64) -> Answer {
 }
 pub fn SafeArrayAccessData<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
     if a == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, s.r64(a + AT)?)?;
+    put_word(s, to, word(s, data_at(s, a))?)?;
     SafeArrayLock(s, a)
 }
 pub fn SafeArrayUnaccessData<S: Sys>(s: &S, a: u64) -> Answer { SafeArrayUnlock(s, a) }
@@ -204,26 +208,26 @@ fn element<S: Sys>(s: &S, a: u64, indices: u64) -> Result<Option<u64>, Fault> {
         at += k * step;
         step *= n;
     }
-    Ok(Some(s.r64(a + AT)? + at * s.r32(a + SIZE)?))
+    Ok(Some(word(s, data_at(s, a))? + at * s.r32(a + SIZE)?))
 }
 pub fn SafeArrayPtrOfIndex<S: Sys>(s: &S, a: u64, indices: u64, to: u64) -> Answer {
     if a == 0 || indices == 0 || to == 0 { return Ok(E_INVALIDARG); }
     let Some(e) = element(s, a, indices)? else { return Ok(BAD_INDEX); };
-    s.w64(to, e)?;
+    put_word(s, to, e)?;
     Ok(S_OK)
 }
 /// Copies an element's value into a place that has none.
 fn copy_element<S: Sys>(s: &S, a: u64, from: u64, to: u64) -> Answer {
     let (f, size) = (s.r16(a + FEATURES)?, s.r32(a + SIZE)?);
     if f & STRINGS != 0 {
-        let b = s.r64(from)?;
+        let b = word(s, from)?;
         let c = if b == 0 { 0 } else { SysAllocStringByteLen(s, b, SysStringByteLen(s, b)?)? };
-        s.w64(to, c)?;
+        put_word(s, to, c)?;
         return Ok(if b != 0 && c == 0 { E_OUTOFMEMORY } else { S_OK });
     }
-    if f & (UNKNOWNS | DISPATCHES) != 0 { let o = s.r64(from)?; add_ref(s, o)?; s.w64(to, o)?; return Ok(S_OK); }
-    if f & VARIANTS != 0 { s.w64(to, 0)?; return variant::VariantCopy(s, to, from); }
-    if f & RECORDS != 0 { let info = s.r64(a - 8)?; if info != 0 { return invoke(s, info, 5, &[from, to]); } }
+    if f & (UNKNOWNS | DISPATCHES) != 0 { let o = word(s, from)?; add_ref(s, o)?; put_word(s, to, o)?; return Ok(S_OK); }
+    if f & VARIANTS != 0 { put_word(s, to, 0)?; return variant::VariantCopy(s, to, from); }
+    if f & RECORDS != 0 { let info = word(s, info_at(s, a))?; if info != 0 { return invoke(s, info, 5, &[from, to]); } }
     let p = s.span(from, size, READ)?;
     s.give(to, p, size)?;
     Ok(S_OK)
@@ -241,21 +245,21 @@ pub fn SafeArrayPutElement<S: Sys>(s: &S, a: u64, indices: u64, from: u64) -> An
     if f & STRINGS != 0 {
         let c = if from == 0 { 0 } else { SysAllocStringByteLen(s, from, SysStringByteLen(s, from)?)? };
         if from != 0 && c == 0 { return Ok(E_OUTOFMEMORY); }
-        let old = s.r64(e)?;
-        s.w64(e, c)?;
+        let old = word(s, e)?;
+        put_word(s, e, c)?;
         SysFreeString(s, old)?;
         return Ok(S_OK);
     }
     if f & (UNKNOWNS | DISPATCHES) != 0 {
         add_ref(s, from)?;
-        let old = s.r64(e)?;
-        s.w64(e, from)?;
+        let old = word(s, e)?;
+        put_word(s, e, from)?;
         release(s, old)?;
         return Ok(S_OK);
     }
     if from == 0 { return Ok(E_INVALIDARG); }
     if f & VARIANTS != 0 { return variant::VariantCopy(s, e, from); }
-    if f & RECORDS != 0 { let info = s.r64(a - 8)?; if info != 0 { invoke(s, info, 4, &[e])?; } }
+    if f & RECORDS != 0 { let info = word(s, info_at(s, a))?; if info != 0 { invoke(s, info, 4, &[e])?; } }
     copy_element(s, a, from, e)
 }
 /// The elements of one array copied into another of the same shape, over what that has.
@@ -265,7 +269,7 @@ pub fn SafeArrayCopyData<S: Sys>(s: &S, from: u64, to: u64) -> Answer {
     if dims(s, from)? != dims(s, to)? || size != s.r32(to + SIZE)? || count != many(s, to)? { return Ok(E_INVALIDARG); }
     let n = match count { Some(n) => n, None => return Ok(E_INVALIDARG) };
     clear_elements(s, to, 0, n)?;
-    let (a, b) = (s.r64(from + AT)?, s.r64(to + AT)?);
+    let (a, b) = (word(s, data_at(s, from))?, word(s, data_at(s, to))?);
     if s.r16(from + FEATURES)? & (STRINGS | UNKNOWNS | DISPATCHES | VARIANTS | RECORDS) == 0 {
         if n != 0 { let p = s.span(a, n * size, READ)?; s.give(b, p, n * size)?; }
         return Ok(S_OK);
@@ -275,25 +279,25 @@ pub fn SafeArrayCopyData<S: Sys>(s: &S, from: u64, to: u64) -> Answer {
 }
 pub fn SafeArrayCopy<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     if a == 0 { return Ok(S_OK); }
     let count = dims(s, a)?;
     let r = room(s, 8);
     let mut done = SafeArrayAllocDescriptor(s, count, r)?;
-    let c = s.r64(r)?;
+    let c = word(s, r)?;
     free(s, r);
     if failed(done) { return Ok(done); }
     let f = s.r16(a + FEATURES)? & (RECORDS | HAS_IID | HAS_TYPE | STRINGS | UNKNOWNS | DISPATCHES | VARIANTS);
-    let p = s.span(a + BOUNDS, 8 * count, READ)?;
-    s.give(c + BOUNDS, p, 8 * count)?;
+    let p = s.span(bounds_at(s, a), 8 * count, READ)?;
+    s.give(bounds_at(s, c), p, 8 * count)?;
     s.w32(c + SIZE, s.r32(a + SIZE)?)?;
     if f & (HAS_IID | HAS_TYPE | RECORDS) != 0 { put_guid(s, c - 16, guid(s, a - 16)?)?; }
-    if f & RECORDS != 0 { let o = s.r64(c - 8)?; add_ref(s, o)?; }
+    if f & RECORDS != 0 { let o = word(s, info_at(s, c))?; add_ref(s, o)?; }
     s.w16(c + FEATURES, f)?;
     done = SafeArrayAllocData(s, c)?;
     if !failed(done) { done = SafeArrayCopyData(s, a, c)?; }
     if failed(done) { SafeArrayDestroy(s, c)?; return Ok(done); }
-    s.w64(to, c)?;
+    put_word(s, to, c)?;
     Ok(S_OK)
 }
 /// Changes the last dimension's bounds: elements that go are let go of, and new ones are zero.
@@ -304,9 +308,9 @@ pub fn SafeArrayRedim<S: Sys>(s: &S, a: u64, wanted: u64) -> Answer {
     if f & (FIXED | STATIC | AUTO | EMBEDDED) != 0 { return Ok(E_INVALIDARG); }
     let Some(old) = many(s, a)? else { return Ok(E_INVALIDARG); };
     let (n, low) = (s.r32(wanted)?, s.r32(wanted + 4)?);
-    let was = s.r32(a + BOUNDS)?;
+    let was = s.r32(bounds_at(s, a))?;
     let mut rest = 1u64;
-    for i in 1..dims(s, a)? { rest *= s.r32(a + BOUNDS + 8 * i)?; }
+    for i in 1..dims(s, a)? { rest *= s.r32(bounds_at(s, a) + 8 * i)?; }
     let new = rest * n;
     if new > 0x7FFFFFFF { return Ok(E_OUTOFMEMORY); }
     let size = s.r32(a + SIZE)?;
@@ -314,14 +318,14 @@ pub fn SafeArrayRedim<S: Sys>(s: &S, a: u64, wanted: u64) -> Answer {
         let p = room(s, most(new * size, 1));
         if p == 0 { return Ok(E_OUTOFMEMORY); }
         if new < old { clear_elements(s, a, new, old - new)?; }
-        let data = s.r64(a + AT)?;
+        let data = word(s, data_at(s, a))?;
         let kept = least(old, new) * size;
         if kept != 0 { copy(p, s.span(data, kept, READ)?, kept); }
-        s.w64(a + AT, p)?;
+        put_word(s, data_at(s, a), p)?;
         free(s, data);
     }
-    s.w32(a + BOUNDS, n)?;
-    s.w32(a + BOUNDS + 4, low)?;
+    s.w32(bounds_at(s, a), n)?;
+    s.w32(bounds_at(s, a) + 4, low)?;
     Ok(S_OK)
 }
 pub fn SafeArrayGetVartype<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
@@ -344,22 +348,22 @@ pub fn SafeArrayGetIID<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
 pub fn SafeArraySetRecordInfo<S: Sys>(s: &S, a: u64, info: u64) -> Answer {
     if a == 0 || s.r16(a + FEATURES)? & RECORDS == 0 { return Ok(E_INVALIDARG); }
     add_ref(s, info)?;
-    let old = s.r64(a - 8)?;
-    s.w64(a - 8, info)?;
+    let old = word(s, info_at(s, a))?;
+    put_word(s, info_at(s, a), info)?;
     release(s, old)?;
     Ok(S_OK)
 }
 pub fn SafeArrayGetRecordInfo<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
     if a == 0 || to == 0 || s.r16(a + FEATURES)? & RECORDS == 0 { return Ok(E_INVALIDARG); }
-    let o = s.r64(a - 8)?;
+    let o = word(s, info_at(s, a))?;
     add_ref(s, o)?;
-    s.w64(to, o)?;
+    put_word(s, to, o)?;
     Ok(S_OK)
 }
 /// A reference to the data that keeps the array from changing. The array's own lock is what holds it.
 pub fn SafeArrayAddRef<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
     if a == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     Ok(E_NOTIMPL)
 }
 /// A BSTR's bytes as an array of VT_UI1.
@@ -368,15 +372,15 @@ pub fn VectorFromBstr<S: Sys>(s: &S, b: u64, to: u64) -> Answer {
     let n = SysStringByteLen(s, b)?;
     let a = SafeArrayCreateVector(s, 17, 0, n)?;
     if a == 0 { return Ok(E_OUTOFMEMORY); }
-    if n != 0 { let p = s.span(b, n, READ)?; s.give(s.r64(a + AT)?, p, n)?; }
-    s.w64(to, a)?;
+    if n != 0 { let p = s.span(b, n, READ)?; s.give(word(s, data_at(s, a))?, p, n)?; }
+    put_word(s, to, a)?;
     Ok(S_OK)
 }
 pub fn BstrFromVector<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
     if a == 0 || to == 0 { return Ok(E_INVALIDARG); }
     if dims(s, a)? != 1 || s.r32(a + SIZE)? != 1 { return Ok(variant::MISMATCH); }
-    let b = SysAllocStringByteLen(s, s.r64(a + AT)?, s.r32(a + BOUNDS)?)?;
-    s.w64(to, b)?;
+    let b = SysAllocStringByteLen(s, word(s, data_at(s, a))?, s.r32(bounds_at(s, a))?)?;
+    put_word(s, to, b)?;
     Ok(if b == 0 { E_OUTOFMEMORY } else { S_OK })
 }
 
@@ -391,12 +395,12 @@ pub fn clear_record<S: Sys>(s: &S, info: u64, data: u64) -> Result<(), Fault> {
 }
 pub fn copy_record<S: Sys>(s: &S, info: u64, at: u64, to: u64) -> Answer {
     if info == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to + 8, 0)?;
-    let from = s.r64(at)?;
+    put_word(s, to + 8, 0)?;
+    let from = word(s, at)?;
     if from != 0 { let done = invoke(s, info, 17, &[from, to + 8])?; if failed(done) { return Ok(done); } }
     add_ref(s, info)?;
-    s.w64(to + 16, info)?;
+    put_word(s, second(s, to), info)?;
     Ok(S_OK)
 }
 /// The data of an array of one dimension and how many elements it has.
-pub fn vector<S: Sys>(s: &S, a: u64) -> Result<(u64, u64), Fault> { if a == 0 || dims(s, a)? != 1 { return Ok((0, 0)); } Ok((s.r64(a + AT)?, s.r32(a + BOUNDS)?)) }
+pub fn vector<S: Sys>(s: &S, a: u64) -> Result<(u64, u64), Fault> { if a == 0 || dims(s, a)? != 1 { return Ok((0, 0)); } Ok((word(s, data_at(s, a))?, s.r32(bounds_at(s, a))?)) }

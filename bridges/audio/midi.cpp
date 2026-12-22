@@ -103,22 +103,22 @@ public:
     Teller teller;
     bool stream = false, paused = true;
     // The stream's part: blocks of MIDIEVENTs.
-    struct Block { MIDIHDR *h; DWORD at; };
+    struct Block { Header h; DWORD at; };
     std::deque<Block> blocks;
     DWORD division = 96, tempo = 500000;
     double wait = 0, ticks = 0, ms = 0; // to the next event in microseconds; and where the stream is
     bool counted = false;               // the next event's delta is in `wait`
     void turn(uint32_t us) {
-        std::vector<std::pair<MIDIHDR *, DWORD>> tell;      // finished blocks, and callbacks at a place of one
+        std::vector<std::pair<Header, DWORD>> tell;      // finished blocks, and callbacks at a place of one
         {
             Hold h(lock);
             if (!stream || paused || blocks.empty()) return;
             double left = us;
             while (!blocks.empty()) {
                 auto &b = blocks.front();
-                if (b.at + 12 > b.h->dwBytesRecorded) { tell.push_back({ b.h, 0xFFFFFFFF }); blocks.pop_front(); counted = false; continue; }
+                if (b.at + 12 > b.h.recorded()) { tell.push_back({ b.h, 0xFFFFFFFF }); blocks.pop_front(); counted = false; continue; }
                 DWORD e[3];
-                memcpy(e, b.h->lpData + b.at, 12);
+                memcpy(e, b.h.data() + b.at, 12);
                 double tick = division & 0x8000 ? 1e6 / ((256 - (division >> 8 & 0xFF)) * std::max(division & 0xFF, 1u)) : static_cast<double>(tempo) / std::max(division, 1u);
                 if (!counted) { wait += e[0] * tick; counted = true; }
                 if (wait > left) { wait -= left; ticks += left / tick; ms += left / 1000; left = 0; break; }
@@ -131,26 +131,26 @@ public:
                 if (kind & 0x80) {      // MEVT_F_LONG: its data follows
                     DWORD n = e[2] & 0xFFFFFF;
                     size += (n + 3) & ~3u;
-                    if ((kind & 0x3F) == 0 && b.at + 12 + n <= b.h->dwBytesRecorded) synth.play(b.h->lpData + b.at + 12, n);
+                    if ((kind & 0x3F) == 0 && b.at + 12 + n <= b.h.recorded()) synth.play(b.h.data() + b.at + 12, n);
                 }
                 else if ((kind & 0x3F) == 0) synth.play(e[2] & 0xFFFFFF);
                 else if ((kind & 0x3F) == 1) tempo = std::max(e[2] & 0xFFFFFF, 1u);
-                if (kind & 0x40) { b.h->dwOffset = b.at; tell.push_back({ b.h, b.at }); }
+                if (kind & 0x40) { b.h.offset() = b.at; tell.push_back({ b.h, b.at }); }
                 b.at += size;
             }
         }
         for (auto &[h, at] : tell) {
-            if (at == 0xFFFFFFFF) done(h); else teller.tell(0x3CA, reinterpret_cast<uint64_t>(h), 0);       // MOM_POSITIONCB
+            if (at == 0xFFFFFFFF) done(h); else teller.tell(0x3CA, reinterpret_cast<uint64_t>(h.at), 0);       // MOM_POSITIONCB
         }
     }
-    void done(MIDIHDR *h) { h->dwFlags = (h->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE; teller.tell(0x3C9, reinterpret_cast<uint64_t>(h), 0); }
-    std::vector<MIDIHDR *> clear() { Hold h(lock); std::vector<MIDIHDR *> v; for (auto &b : blocks) v.push_back(b.h); blocks.clear(); wait = 0; counted = false; return v; }
+    void done(Header h) { h.flags() = (h.flags() & ~WHDR_INQUEUE) | WHDR_DONE; teller.tell(0x3C9, reinterpret_cast<uint64_t>(h.at), 0); }
+    std::vector<Header> clear() { Hold h(lock); std::vector<Header> v; for (auto &b : blocks) v.push_back(b.h); blocks.clear(); wait = 0; counted = false; return v; }
 };
 Handles<MidiOut> outs(0x20000);
 std::atomic<DWORD> midi_volume{0xFFFFFFFF};
 
 UINT midiOutGetNumDevs() { return audio::devices(false).empty() ? 0 : 1; }
-template <class Text> MMRESULT caps(uint64_t id, void *out, UINT n) {
+template <class Text> MMRESULT caps(uintptr_t id, void *out, UINT n) {
 #pragma pack(push, 1)
     struct { WORD maker, product; UINT version; Text name[32]; WORD technology, voices, notes, mask; DWORD support; } c = {};
 #pragma pack(pop)
@@ -165,7 +165,7 @@ template <class Text> MMRESULT caps(uint64_t id, void *out, UINT n) {
     memcpy(out, &c, std::min<size_t>(n, sizeof c));
     return NOERROR;
 }
-MMRESULT open(HANDLE_MM *out, UINT id, uint64_t callback, uint64_t instance, DWORD flags, bool stream) {
+MMRESULT open(mbi::out<HANDLE_MM> out, UINT id, uintptr_t callback, uintptr_t instance, DWORD flags, bool stream) {
     if (!out) return MMSYSERR_INVALPARAM;
     if (id && id != 0xFFFFFFFF) return MMSYSERR_BADDEVICEID;
     auto m = std::make_shared<MidiOut>();
@@ -181,8 +181,8 @@ MMRESULT open(HANDLE_MM *out, UINT id, uint64_t callback, uint64_t instance, DWO
     m->teller.tell(0x3C7, 0, 0);
     return NOERROR;
 }
-MMRESULT midiOutOpen(HANDLE_MM *o, UINT id, uint64_t c, uint64_t i, DWORD f) { return open(o, id, c, i, f, false); }
-MMRESULT midiStreamOpen(HANDLE_MM *o, UINT *id, DWORD count, uint64_t c, uint64_t i, DWORD f) { return !id || count != 1 ? MMSYSERR_INVALPARAM : open(o, *id, c, i, f, true); }
+MMRESULT midiOutOpen(mbi::out<HANDLE_MM> o, UINT id, uintptr_t c, uintptr_t i, DWORD f) { return open(o, id, c, i, f, false); }
+MMRESULT midiStreamOpen(mbi::out<HANDLE_MM> o, UINT *id, DWORD count, uintptr_t c, uintptr_t i, DWORD f) { return !id || count != 1 ? MMSYSERR_INVALPARAM : open(o, *id, c, i, f, true); }
 MMRESULT midiOutClose(HANDLE_MM h) {
     auto m = outs.get(h);
     if (!m) return MMSYSERR_INVALHANDLE;
@@ -192,30 +192,38 @@ MMRESULT midiOutClose(HANDLE_MM h) {
     return NOERROR;
 }
 MMRESULT midiOutShortMsg(HANDLE_MM h, DWORD v) { auto m = outs.get(h); if (!m) return MMSYSERR_INVALHANDLE; m->synth.play(v); return NOERROR; }
-MMRESULT prepare(HANDLE_MM h, MIDIHDR *p, UINT) { if (!outs.get(h)) return MMSYSERR_INVALHANDLE; if (!p) return MMSYSERR_INVALPARAM; p->dwFlags = (p->dwFlags | WHDR_PREPARED) & ~WHDR_DONE; return NOERROR; }
-MMRESULT unprepare(HANDLE_MM h, MIDIHDR *p, UINT) { if (!outs.get(h)) return MMSYSERR_INVALHANDLE; if (!p) return MMSYSERR_INVALPARAM; if (p->dwFlags & WHDR_INQUEUE) return MIDIERR_STILLPLAYING; p->dwFlags &= ~WHDR_PREPARED; return NOERROR; }
-MMRESULT midiOutLongMsg(HANDLE_MM h, MIDIHDR *p, UINT) {
+MMRESULT prepare(HANDLE_MM h, void *header, UINT) {
+    Header p{static_cast<uint8_t *>(header)};
+    if (!outs.get(h)) return MMSYSERR_INVALHANDLE; if (!p) return MMSYSERR_INVALPARAM; p.flags() = (p.flags() | WHDR_PREPARED) & ~WHDR_DONE; return NOERROR; }
+MMRESULT unprepare(HANDLE_MM h, void *header, UINT) {
+    Header p{static_cast<uint8_t *>(header)};
+    if (!outs.get(h)) return MMSYSERR_INVALHANDLE; if (!p) return MMSYSERR_INVALPARAM; if (p.flags() & WHDR_INQUEUE) return MIDIERR_STILLPLAYING; p.flags() &= ~WHDR_PREPARED; return NOERROR; }
+MMRESULT midiOutLongMsg(HANDLE_MM h, void *header, UINT) {
+    Header p{static_cast<uint8_t *>(header)};
+   
     auto m = outs.get(h);
     if (!m) return MMSYSERR_INVALHANDLE;
-    if (!p || !p->lpData) return MMSYSERR_INVALPARAM;
-    if (!(p->dwFlags & WHDR_PREPARED)) return MIDIERR_UNPREPARED;
-    m->synth.play(p->lpData, p->dwBufferLength);
+    if (!p || !p.data()) return MMSYSERR_INVALPARAM;
+    if (!(p.flags() & WHDR_PREPARED)) return MIDIERR_UNPREPARED;
+    m->synth.play(p.data(), p.length());
     m->done(p);
     return NOERROR;
 }
-MMRESULT midiOutReset(HANDLE_MM h) { auto m = outs.get(h); if (!m) return MMSYSERR_INVALHANDLE; auto v = m->clear(); m->synth.quiet(); for (auto *p : v) m->done(p); return NOERROR; }
+MMRESULT midiOutReset(HANDLE_MM h) { auto m = outs.get(h); if (!m) return MMSYSERR_INVALHANDLE; auto v = m->clear(); m->synth.quiet(); for (auto p : v) m->done(p); return NOERROR; }
 MMRESULT midiOutGetVolume(HANDLE_MM, DWORD *v) { if (!v) return MMSYSERR_INVALPARAM; *v = midi_volume; return NOERROR; }
 MMRESULT midiOutSetVolume(HANDLE_MM, DWORD v) { midi_volume = v; for (auto &m : outs.list()) m->synth.volume(static_cast<float>(v & 0xFFFF) / 65535, static_cast<float>(v >> 16) / 65535); return NOERROR; }
 MMRESULT midiOutGetID(HANDLE_MM h, UINT *id) { if (!outs.get(h)) return MMSYSERR_INVALHANDLE; if (!id) return MMSYSERR_INVALPARAM; *id = 0; return NOERROR; }
 MMRESULT midiOutCachePatches(HANDLE_MM, UINT, WORD *, UINT) { return NOERROR; }
-MMRESULT midiStreamOut(HANDLE_MM h, MIDIHDR *p, UINT) {
+MMRESULT midiStreamOut(HANDLE_MM h, void *header, UINT) {
+    Header p{static_cast<uint8_t *>(header)};
+   
     auto m = outs.get(h);
     if (!m || !m->stream) return MMSYSERR_INVALHANDLE;
-    if (!p || !p->lpData || p->dwBytesRecorded > 65536) return MMSYSERR_INVALPARAM;
-    if (!(p->dwFlags & WHDR_PREPARED)) return MIDIERR_UNPREPARED;
-    if (p->dwFlags & WHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+    if (!p || !p.data() || p.recorded() > 65536) return MMSYSERR_INVALPARAM;
+    if (!(p.flags() & WHDR_PREPARED)) return MIDIERR_UNPREPARED;
+    if (p.flags() & WHDR_INQUEUE) return MIDIERR_STILLPLAYING;
     Hold g(m->lock);
-    p->dwFlags = (p->dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
+    p.flags() = (p.flags() & ~WHDR_DONE) | WHDR_INQUEUE;
     m->blocks.push_back({ p, 0 });
     return NOERROR;
 }
@@ -240,9 +248,10 @@ MMRESULT midiStreamProperty(HANDLE_MM h, DWORD *p, DWORD what) {
     return NOERROR;
 }
 UINT none() { return 0; }
-MMRESULT no_device(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return MMSYSERR_BADDEVICEID; }
-MMRESULT no_handle(HANDLE_MM, uint64_t, uint64_t) { return MMSYSERR_INVALHANDLE; }
-MMRESULT unsupported(HANDLE_MM, uint64_t, uint64_t, uint64_t) { return MMSYSERR_NOTSUPPORTED; }
+// With as many arguments as the functions have, which 32-bit programs need. All of them are of a pointer's size or less.
+template <class... T> MMRESULT no_device(T...) { return MMSYSERR_BADDEVICEID; }
+template <class... T> MMRESULT no_handle(T...) { return MMSYSERR_INVALHANDLE; }
+MMRESULT unsupported(HANDLE_MM, UINT, uintptr_t, uintptr_t) { return MMSYSERR_NOTSUPPORTED; }
 
 // A .mid file: its events with their times, from the published Standard MIDI File format.
 struct Event { double ms; DWORD message; std::vector<BYTE> data; };
@@ -474,8 +483,8 @@ std::vector<mbi_export> midi_exports() {
         MBI_EXPORT(midiOutGetVolume, midiOutGetVolume), MBI_EXPORT(midiOutSetVolume, midiOutSetVolume), MBI_EXPORT(midiOutGetID, midiOutGetID), MBI_EXPORT(midiOutCachePatches, midiOutCachePatches),
         MBI_EXPORT(midiOutCacheDrumPatches, midiOutCachePatches), MBI_EXPORT(midiOutMessage, unsupported), MBI_EXPORT(midiStreamOpen, midiStreamOpen), MBI_EXPORT(midiStreamClose, midiOutClose), MBI_EXPORT(midiStreamOut, midiStreamOut),
         MBI_EXPORT(midiStreamPause, midiStreamPause), MBI_EXPORT(midiStreamRestart, midiStreamRestart), MBI_EXPORT(midiStreamStop, midiStreamStop), MBI_EXPORT(midiStreamPosition, midiStreamPosition), MBI_EXPORT(midiStreamProperty, midiStreamProperty),
-        MBI_EXPORT(midiInGetNumDevs, none), MBI_EXPORT(midiInGetDevCapsA, no_device), MBI_EXPORT(midiInGetDevCapsW, no_device), MBI_EXPORT(midiInOpen, no_device), MBI_EXPORT(midiInClose, no_handle), MBI_EXPORT(midiInStart, no_handle),
-        MBI_EXPORT(midiInStop, no_handle), MBI_EXPORT(midiInReset, no_handle), MBI_EXPORT(midiInPrepareHeader, no_handle), MBI_EXPORT(midiInUnprepareHeader, no_handle), MBI_EXPORT(midiInAddBuffer, no_handle), MBI_EXPORT(midiInGetID, no_handle),
-        MBI_EXPORT(midiInMessage, unsupported), MBI_EXPORT(midiConnect, no_handle), MBI_EXPORT(midiDisconnect, no_handle),
+        MBI_EXPORT(midiInGetNumDevs, none), MBI_EXPORT(midiInGetDevCapsA, (no_device<uintptr_t, uintptr_t, UINT>)), MBI_EXPORT(midiInGetDevCapsW, (no_device<uintptr_t, uintptr_t, UINT>)), MBI_EXPORT(midiInOpen, (no_device<uintptr_t, UINT, uintptr_t, uintptr_t, DWORD>)), MBI_EXPORT(midiInClose, (no_handle<HANDLE_MM>)), MBI_EXPORT(midiInStart, (no_handle<HANDLE_MM>)),
+        MBI_EXPORT(midiInStop, (no_handle<HANDLE_MM>)), MBI_EXPORT(midiInReset, (no_handle<HANDLE_MM>)), MBI_EXPORT(midiInPrepareHeader, (no_handle<HANDLE_MM, uintptr_t, UINT>)), MBI_EXPORT(midiInUnprepareHeader, (no_handle<HANDLE_MM, uintptr_t, UINT>)), MBI_EXPORT(midiInAddBuffer, (no_handle<HANDLE_MM, uintptr_t, UINT>)), MBI_EXPORT(midiInGetID, (no_handle<HANDLE_MM, uintptr_t>)),
+        MBI_EXPORT(midiInMessage, unsupported), MBI_EXPORT(midiConnect, (no_handle<HANDLE_MM, HANDLE_MM, uintptr_t>)), MBI_EXPORT(midiDisconnect, (no_handle<HANDLE_MM, HANDLE_MM, uintptr_t>)),
     };
 }

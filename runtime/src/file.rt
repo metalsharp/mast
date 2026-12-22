@@ -150,10 +150,41 @@ fn spelled<S: Sys>(s: &S, root: u64, path: u64) -> Result<u64, u64> {
 /// What `look` found, or nothing. Any other error than that there is nothing stays one: a file that can't be looked
 /// at isn't one that is missing.
 fn there(found: Result<Found, u64>) -> Result<Option<Found>, u64> { match found { Ok(f) => Ok(Some(f)), Err(2) | Err(20) => Ok(None), Err(e) => Err(from_host(e)) } }
-/// Whether the system layer has a path of C: that shows if the container has nothing there.
+// C:\Windows\Fonts has the Mac's fonts below what the container has there, as if they were in the system layer: a program
+// that writes to one gets its own copy. Only paths from the host's list of fonts are ever looked for below their root.
+const FONTS: &[u8] = b"windows/fonts";
+const G_FONT_FILE: u64 = 14;
+const G_FONT_FILES: u64 = 15;
+const G_FONT_ROOT: u64 = 16;
+
+/// Whether a path of C: is the folder of fonts, 1, or a file right in it, 2.
+fn in_fonts(path: u64) -> u64 {
+    for i in 0..FONTS.len() { if text::lower(peek8(path + i as u64)) != FONTS[i] as u64 { return 0; } }
+    let rest = path + FONTS.len() as u64;
+    if peek8(rest) == 0 { return 1; }
+    if peek8(rest) != 47 || peek8(rest + 1) == 0 { return 0; }
+    let mut i = 1u64;
+    while peek8(rest + i) != 0 { if peek8(rest + i) == 47 { return 0; } i += 1; }
+    2
+}
+fn font<S: Sys>(s: &S, drive: u64, path: u64) -> Option<Found> {
+    if drive != 67 || in_fonts(path) != 2 { return None; }
+    let at = s.gdi(G_FONT_FILE, path + FONTS.len() as u64 + 1, 0, 0, 0, 0, 0);
+    if at == 0 { return None; }
+    if s.p(ROOT_FONTS) == 0 {
+        let fd = s.gdi(G_FONT_ROOT, 0, 0, 0, 0, 0, 0);
+        if fd == 0 { return None; }
+        s.set_p(ROOT_FONTS, fd - 1);
+    }
+    look(s, s.p(ROOT_FONTS), at).ok()
+}
+/// Whether this is the root of a layer below the container, which no program changes.
+pub fn lower_layer<S: Sys>(s: &S, root: u64) -> bool { root != 0 && (root == s.p(ROOT_SYSTEM) || root == s.p(ROOT_FONTS)) }
+
+/// Whether a layer below has a path of C: that shows if the container has nothing there.
 fn below<S: Sys>(s: &S, drive: u64, path: u64, root: u64) -> Result<bool, u64> {
     if drive != 67 || (root == s.p(ROOT_TEMP) && root != 0) || hidden(s, path)? { return Ok(false); }
-    Ok(there(look(s, s.p(ROOT_SYSTEM), path))?.is_some())
+    Ok(there(look(s, s.p(ROOT_SYSTEM), path))?.is_some() || font(s, drive, path).is_some())
 }
 fn hide<S: Sys>(s: &S, path: u64) -> Result<(), u64> {
     let (root, to) = place(s, 67, path);
@@ -187,6 +218,7 @@ pub fn find<S: Sys>(s: &S, drive: u64, path: u64) -> Result<Found, u64> {
     match look(s, root, path) { Ok(f) => return Ok(f), Err(e) => if e != 2 && e != 20 { return Err(from_host(e)); } }
     if below != 0 && !hidden(s, path)? {
         match there(look(s, below, path))? { Some(f) => return Ok(f), None => {} }
+        match font(s, drive, path) { Some(f) => return Ok(f), None => {} }
     }
     let last = name_at(path);
     if last == 0 { return Err(OBJECT_NAME_NOT_FOUND); }
@@ -228,10 +260,21 @@ fn place<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
     (root, path)
 }
 
-/// Copies a file or folder of the system layer into the container, as the program is about to change it.
-fn copy_up<S: Sys>(s: &S, found: Found) -> Result<Found, u64> {
+/// Where a folder's new names go, as the host's folder and the path there: a folder that only the system layer has is made in
+/// the container for it.
+pub fn home_of<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
+    let inside = scratch(s, 8);
+    poke(inside, 0x782F);
+    let (root, there) = if size(path) == 0 { place(s, drive, inside + 1) } else { place(s, drive, bytes(s, &[(path, size(path)), (inside, 2)])) };
+    let n = size(there);
+    (root, bytes(s, &[(there, if n < 2 { 0 } else { n - 2 })]))
+}
+
+/// Copies a file or folder of a layer below into the container, as the program is about to change it. The path is the one
+/// that the program gave.
+fn copy_up<S: Sys>(s: &S, found: Found, given: u64) -> Result<Found, u64> {
     // By the name that it has, which may differ in case from the one that the program gave.
-    let (root, to) = place(s, 67, spelled(s, found.root, found.path).map_err(from_host)?);
+    let (root, to) = place(s, 67, if found.root == s.p(ROOT_SYSTEM) { spelled(s, found.root, found.path).map_err(from_host)? } else { given });
     if found.stat.kind == FOLDER {
         s.make_folder(root, to).map_err(from_host)?;
     } else {
@@ -332,11 +375,11 @@ pub fn create<S: Sys>(s: &S, spot: Spot, wanted: u64, attributes: u64, share: u6
             if ended && !folder { return Err(OBJECT_NAME_INVALID); }
             let replaces = how == SUPERSEDE || how == OVERWRITE || how == OVERWRITE_IF;
             if replaces && folder { return Err(OBJECT_NAME_COLLISION); }
-            if !folder && f.root != s.p(ROOT_SYSTEM) && !f.stat.writable && (writes || replaces || options & DELETE_ON_CLOSE != 0) {
+            if !folder && !lower_layer(s, f.root) && !f.stat.writable && (writes || replaces || options & DELETE_ON_CLOSE != 0) {
                 return Err(ACCESS_DENIED);
             }
             if !shared(s, &f.stat, if replaces { access | WRITE_DATA } else { access }, share) { return Err(SHARING_VIOLATION); }
-            let up = if (writes || replaces || access & 0x110 != 0) && f.root == s.p(ROOT_SYSTEM) && (!folder || access & 0x110 != 0) { copy_up(s, f)? } else { f };
+            let up = if (writes || replaces || access & 0x110 != 0) && lower_layer(s, f.root) && (!folder || access & 0x110 != 0) { copy_up(s, f, spot.path)? } else { f };
             if replaces { did = if how == SUPERSEDE { 0 } else { 3 }; }
             up
         }
@@ -417,6 +460,18 @@ pub fn names<S: Sys>(s: &S, drive: u64, path: u64) -> Result<(u64, u64), u64> {
             None => {}
         }
     }
+    if layered && in_fonts(path) == 1 && !hidden(s, path)? {
+        let room = s.gdi(G_FONT_FILES, 0, 0, 0, 0, 0, 0);
+        let list = scratch(s, room + 1);
+        let count = least(s.gdi(G_FONT_FILES, list, room, 0, 0, 0, 0), room);
+        let mut k = 0u64;
+        while k < count {
+            let n = size(list + k);
+            // A file is 8, as the host has it.
+            if !has(s, at, length, list + k, n) { b.byte(8); b.bytes(list + k, n + 1); }
+            k += n + 1;
+        }
+    }
     Ok((b.at, b.size))
 }
 fn list_of<S: Sys>(s: &S, root: u64, path: u64) -> Result<(u64, u64), u64> {
@@ -452,7 +507,7 @@ pub fn remove<S: Sys>(s: &S, drive: u64, path: u64, folder: bool) -> Result<(), 
     }
     // The mark comes first. Without it, an error after the container's own file is gone would show the system's.
     if below(s, drive, path, found.root)? { hide(s, path)?; }
-    if found.root == s.p(ROOT_SYSTEM) { return Ok(()); }
+    if lower_layer(s, found.root) { return Ok(()); }
     if folder && drive == 67 {
         // Only marks are left in it.
         let (at, length) = list_of(s, found.root, found.path)?;
@@ -480,7 +535,7 @@ pub fn rename<S: Sys>(s: &S, o: u64, to: Spot, over: bool) -> Result<(), u64> {
         Ok(f) => if f.stat.id != from.stat.id || f.stat.volume != from.stat.volume {
             if !over { return Err(OBJECT_NAME_COLLISION); }
             if f.stat.kind == FOLDER || folder { return Err(ACCESS_DENIED); }
-            if !f.stat.writable { return Err(ACCESS_DENIED); }
+            if !f.stat.writable && !lower_layer(s, f.root) { return Err(ACCESS_DENIED); }
             replaced = Some(f);
         },
         Err(OBJECT_NAME_NOT_FOUND) => {}
@@ -490,7 +545,7 @@ pub fn rename<S: Sys>(s: &S, o: u64, to: Spot, over: bool) -> Result<(), u64> {
     // A folder with a part in the system layer would have to be copied whole.
     if below && folder { return Err(ACCESS_DENIED); }
     let (root, target) = place(s, to.drive, to.path);
-    if from.root == s.p(ROOT_SYSTEM) { from = copy_up(s, from)?; }
+    if lower_layer(s, from.root) { from = copy_up(s, from, path)?; }
     // The mark comes before the change, as in `remove`. The host puts the file where another was in one step.
     if below { hide(s, path)?; }
     s.rename(from.root, from.path, root, target).map_err(from_host)?;
@@ -519,7 +574,7 @@ pub fn link<S: Sys>(s: &S, of: Spot, to: Spot) -> Result<(), u64> {
     if from.stat.kind == FOLDER { return Err(ACCESS_DENIED); }
     match find(s, to.drive, to.path) { Ok(_) => return Err(OBJECT_NAME_COLLISION), Err(OBJECT_NAME_NOT_FOUND) => {} Err(e) => return Err(e) }
     if of.drive != to.drive { return Err(NOT_SAME_DEVICE); }
-    if from.root == s.p(ROOT_SYSTEM) { from = copy_up(s, from)?; }
+    if lower_layer(s, from.root) { from = copy_up(s, from, of.path)?; }
     let (root, target) = place(s, to.drive, to.path);
     s.link(from.root, from.path, root, target).map_err(from_host)?;
     Ok(())
@@ -529,7 +584,7 @@ pub fn link<S: Sys>(s: &S, of: Spot, to: Spot) -> Result<(), u64> {
 pub fn attributes<S: Sys>(s: &S, root: u64, stat: &Stat) -> u64 {
     let hidden = if stat.flags & 0x8000 != 0 { 2 } else { 0 };
     if stat.kind == FOLDER { return 0x10 | hidden; }
-    0x20 | hidden | if stat.writable || root == s.p(ROOT_SYSTEM) { 0 } else { 1 }
+    0x20 | hidden | if stat.writable || lower_layer(s, root) { 0 } else { 1 }
 }
 
 pub fn set_attributes<S: Sys>(s: &S, o: u64, bits: u64) -> Result<(), u64> {

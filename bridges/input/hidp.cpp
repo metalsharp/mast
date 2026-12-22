@@ -8,6 +8,10 @@
 #include <cmath>
 #include "hidp.hpp"
 
+// HIDP_LINK_COLLECTION_NODE. The last is the program's own pointer.
+struct HIDP_NODE { WORD usage, page, parent, children, next, first; DWORD kind; uint64_t context; };
+MBI_STRUCTURE(HIDP_NODE, "usage:u16 page:u16 parent:u16 children:u16 next:u16 first:u16 kind:u32 context:ptr")
+
 namespace hid {
 
 const Preparsed *check(const void *data) { auto *p = static_cast<const Preparsed *>(data); return p && !memcmp(p->magic, "MastHID", 8) ? p : nullptr; }
@@ -169,10 +173,9 @@ constexpr NTSTATUS SUCCESS = st(0x00110000), IS_NULL = st(0x80110001), BAD_DATA 
 struct CAPS { WORD usage, page, length[3], reserved[17], nodes, counts[3][3]; };
 struct BUTTON_CAPS { WORD page; BYTE id, alias; WORD bits, collection, link_usage, link_page; BYTE range, strings, designators, absolute; WORD count, reserved2; DWORD reserved[9]; WORD usage_min, usage_max, string_min, string_max, designator_min, designator_max, index_min, index_max; };
 struct VALUE_CAPS { WORD page; BYTE id, alias; WORD bits, collection, link_usage, link_page; BYTE range, strings, designators, absolute, null, reserved; WORD size, count, reserved2[5]; DWORD exponent, units; LONG low, high, physical_low, physical_high; WORD usage_min, usage_max, string_min, string_max, designator_min, designator_max, index_min, index_max; };
-struct LINK_NODE { WORD usage, page, parent, children, next, first; DWORD kind; uint64_t context; };
 struct DATA { WORD index, reserved; DWORD value; };
 struct USAGE_AND_PAGE { WORD usage, page; };
-static_assert(sizeof(CAPS) == 64 && sizeof(BUTTON_CAPS) == 72 && sizeof(VALUE_CAPS) == 72 && sizeof(LINK_NODE) == 24 && sizeof(DATA) == 8);
+static_assert(sizeof(CAPS) == 64 && sizeof(BUTTON_CAPS) == 72 && sizeof(VALUE_CAPS) == 72 && sizeof(HIDP_NODE) == 24 && sizeof(DATA) == 8);
 
 bool has(const Item &i, WORD usage) { return usage >= i.usage_min && usage <= i.usage_max; }
 int32_t extended(uint32_t v, const Item &i) { return i.low < 0 && i.size < 32 && v >> (i.size - 1) & 1 ? static_cast<int32_t>(v | ~0u << i.size) : static_cast<int32_t>(v); }
@@ -404,7 +407,7 @@ ULONG MaxDataListLength(int t, const void *data) {
     if (p) for (WORD k = 0; k < p->items; k++) { auto &i = p->item()[k]; if (i.report == t) n += i.button ? i.count : 1; }
     return n;
 }
-NTSTATUS GetLinkCollectionNodes(LINK_NODE *out, ULONG *count, const void *data) {
+NTSTATUS GetLinkCollectionNodes(mbi::out<HIDP_NODE, mbi::at(1)> out, ULONG *count, const void *data) {
     auto *p = check(data);
     if (!p) return BAD_DATA;
     ULONG room = *count;
@@ -443,6 +446,7 @@ NTSTATUS UsageListDifference(const WORD *before, const WORD *now, WORD *broke, W
 } // namespace hid
 
 #define P(name) MBI_EXPORT(HidP_##name, hid::name)
+std::vector<mbi_structure> hidp_structures() { return { mbi::structure<HIDP_NODE> }; }
 std::vector<mbi_export> hidp_exports() {
     return { P(GetCaps), P(GetButtonCaps), P(GetValueCaps), P(GetSpecificButtonCaps), P(GetSpecificValueCaps), P(GetUsages), P(GetUsagesEx), P(GetUsageValue), P(GetScaledUsageValue), P(GetUsageValueArray), P(SetUsages), P(UnsetUsages), P(SetUsageValue),
         P(SetScaledUsageValue), P(SetUsageValueArray), P(GetData), P(SetData), P(MaxUsageListLength), P(MaxDataListLength), P(GetLinkCollectionNodes), P(InitializeReportForID), P(UsageListDifference) };

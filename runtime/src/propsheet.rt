@@ -22,7 +22,9 @@ const G_TEMPLATE: u64 = 32;
 const G_CX: u64 = 40;
 const G_CY: u64 = 48;
 const G_ANSI: u64 = 56;
-const G_SIZE: u64 = 64;
+/// In a 32-bit program: the PROPSHEETPAGE that the page's dialog gets, in the program's own layout.
+const G_OUT: u64 = 64;
+const G_SIZE: u64 = 72;
 const MAGIC: u64 = 0x4547415054534D; // "MSTPAGE"
 
 // The sheet.
@@ -122,7 +124,7 @@ fn text_of<S: Sys>(s: &S, at: u64, instance: u64, ansi: bool) -> Wide {
     if at < 0x10000 {
         let room = crate::own::scratch(s, 2 * 256);
         let mark = window::room_mark(s);
-        let to = window::room(s, 2 * 256);
+        let to = window::room_low(s, 2 * 256);
         let n = crate::icons::LoadStringW(s, instance, at, to, 256).unwrap_or(0);
         if n > 0 { if let Ok(p) = s.span(to, 2 * n, READ) { copy(room, p, 2 * n); } }
         window::room_back(s, mark);
@@ -213,11 +215,26 @@ fn page_title<S: Sys>(s: &S, g: u64) -> Wide {
 
 // Pages made and given back.
 
+/// The page's PROPSHEETPAGE where the runtime and callbacks have it: a 32-bit program's is above 4 GB, see `narrow`.
+fn page_room<S: Sys>(s: &S, n: u64) -> u64 { if s.narrow() { crate::vm::window(s, n).unwrap_or(0) } else { guest_alloc(s, n) } }
+/// The PROPSHEETPAGE that WM_INITDIALOG of a page has: 56 bytes in a 32-bit program, from the 104 of the other.
+fn page_told<S: Sys>(s: &S, g: u64) -> Result<u64, Fault> {
+    let c = peek(g + G_PSP);
+    if !s.narrow() { return Ok(c); }
+    if peek(g + G_OUT) == 0 { poke(g + G_OUT, guest_alloc(s, 56)); }
+    let to = peek(g + G_OUT);
+    if to == 0 { return Ok(0); }
+    s.w32(to, 56)?;
+    s.w32(to + 4, s.r32(c + 4)?)?;
+    let mut i = 0u64;
+    while i < 12 { crate::layout::set_handle(s, to + 8 + 4 * i, psp_field(s, g, 8 + 8 * i))?; i += 1; }
+    Ok(to)
+}
 fn new_page<S: Sys>(s: &S, at: u64, ansi: bool) -> Result<u64, Fault> {
     let size = s.r32(at)?;
     if size < 64 { return Ok(0); }
     let n = if size > 104 { size } else { 104 };
-    let c = guest_alloc(s, n);
+    let c = page_room(s, n);
     if c == 0 { return Ok(0); }
     copy(s.span(c, size, WRITE)?, s.span(at, size, READ)?, size);
     let g = keep(G_SIZE);
@@ -239,7 +256,8 @@ fn release<S: Sys>(s: &S, g: u64) {
     let h = peek(g + G_HWND);
     if h != 0 && record(s, h) != 0 { let _ = window::DestroyWindow(s, h); }
     guest_free(s, peek(g + G_TEMPLATE));
-    guest_free(s, c);
+    guest_free(s, peek(g + G_OUT));
+    if s.narrow() { let _ = crate::vm::release(s, c, 0, crate::vm::MEM_RELEASE); } else { guest_free(s, c); }
     poke(g + G_MAGIC, 0);
     give_back(g);
 }
@@ -295,6 +313,7 @@ fn make_page<S: Sys>(s: &S, p: u64, g: u64) -> Result<u64, Fault> {
     let proc = psp_field(s, g, 40);
     let instance = psp_field(s, g, 8);
     let sheet = peek(p + P_HWND);
+    let c = page_told(s, g)?;
     let h = if peek(g + G_ANSI) != 0 { crate::dialog::CreateDialogIndirectParamA(s, instance, t, sheet, proc, c)? } else { crate::dialog::CreateDialogIndirectParamW(s, instance, t, sheet, proc, c)? };
     if h == 0 { return Ok(0); }
     poke(g + G_HWND, h);
@@ -702,7 +721,7 @@ fn add_page<S: Sys>(s: &S, p: u64, g: u64, at: u64) -> bool {
 /// The sheet's dialog procedure.
 pub fn MastPropSheetProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
     let m = m & 0xFFFFFFFF;
-    if m == 0x110 { setup(s, h, lp)?; return Ok(0); }
+    if m == 0x110 { setup(s, h, crate::narrow::own_parameter(s, lp))?; return Ok(0); }
     let p = window::GetWindowLongPtrW(s, h, DWLP_USER).unwrap_or(0);
     if p == 0 { return Ok(0); }
     match m {

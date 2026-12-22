@@ -1,0 +1,547 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's certificates that are made and those with a private key: CertStrToName, CryptHashCertificate2,
+//! CertCreateSelfSignCertificate, PFXImportCertStore by RFC 7292 with the ciphers of RFC 2898 and 8018, and
+//! CryptAcquireCertificatePrivateKey. The private keys are `cng`'s and last as long as the process.
+
+use crate::asn;
+use crate::chains::{P_BYTES, P_SIZE, property, set_property, way_of};
+use crate::cng;
+use crate::cng::{number, put_number, put_part};
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::layout::{handle, set_handle};
+use crate::own::{Buffer, Wide, copy, fill, same, scratch};
+use crate::secure;
+use crate::signed::oid;
+use crate::state::*;
+use crate::text;
+
+const ERROR_PARAMETER: u64 = 87;
+const INVALID_PASSWORD: u64 = 86;
+const NOT_SUPPORTED: u64 = 50;
+const BAD_STRING: u64 = 0x80092023;
+const BAD_ENCODE: u64 = 0x80092002;
+const NO_KEY_PROPERTY: u64 = 0x8009200B;
+/// NTE_BAD_ALGID, NTE_NO_KEY.
+const BAD_ALGORITHM: u64 = 0x80090008;
+const NO_KEY: u64 = 0x8009000D;
+/// Properties of Mast's own: the whole handle of a certificate's key, and the name of its key.
+pub const OWN_KEY: u64 = 0x1_0000_0001;
+pub const KEY_NAME: u64 = 0x1_0000_0002;
+
+// Names.
+
+fn blank(c: u64) -> bool { c == 32 || c == 9 || c == 13 || c == 10 }
+fn part_of(w: Wide, from: u64, to: u64) -> Wide {
+    let (mut a, mut b) = (from, to);
+    while a < b && blank(w.get(a)) { a += 1; }
+    while b > a && blank(w.get(b - 1)) { b -= 1; }
+    Wide { at: w.at + 2 * a, count: b - a }
+}
+/// The OID that a key of a name stands for, as text; the keys are those of the page of CertStrToName.
+fn oid_of_key<S: Sys>(s: &S, key: Wide) -> Option<Wide> {
+    let mut i = 0usize;
+    while i < KEYS.len() { if key.is(KEYS[i].1) { return Some(crate::own::ascii(s, KEYS[i].0)); } i += 1; }
+    let more: [(&[u8], &[u8]); 6] = [(b"ST", b"2.5.4.8"), (b"Email", b"1.2.840.113549.1.9.1"), (b"Title", b"2.5.4.12"), (b"GivenName", b"2.5.4.42"),
+        (b"I", b"2.5.4.43"), (b"Initials", b"2.5.4.43")];
+    let mut i = 0usize;
+    while i < more.len() { if key.is(more[i].0) { return Some(crate::own::ascii(s, more[i].1)); } i += 1; }
+    if key.starts(b"OID.") { return Some(Wide { at: key.at + 8, count: key.count - 4 }); }
+    if key.count != 0 && key.get(0) >= 48 && key.get(0) <= 57 { Some(key) } else { None }
+}
+/// A Name from its text; or where the text is wrong.
+fn name_from<S: Sys>(s: &S, w: Wide, kind: u64, b: &mut Buffer<S>) -> Result<(), u64> {
+    // CERT_NAME_STR_COMMA_FLAG 0x04000000, _SEMICOLON 0x40000000, _CRLF 0x08000000, _NO_PLUS 0x20000000, _NO_QUOTING
+    // 0x10000000, _REVERSE 0x02000000, _ENABLE_UTF8_UNICODE 0x00040000 and _FORCE_UTF8_DIR_STR 0x00080000.
+    let only = kind & 0x4C000000;
+    let ends = |c: u64| -> bool {
+        if only & 0x04000000 != 0 { c == 44 } else if only & 0x40000000 != 0 { c == 59 } else if only & 0x08000000 != 0 { c == 13 || c == 10 } else { c == 44 || c == 59 }
+    };
+    let (mut sets, mut places) = (Buffer::new(s), Buffer::new(s));
+    let mut parts = Buffer::new(s);
+    let (mut count, mut i) = (0u64, 0u64);
+    loop {
+        while i < w.count && (blank(w.get(i)) || count == 0 && ends(w.get(i))) { i += 1; }
+        if i == w.count { if count != 0 { return Err(i); } break; }
+        let start = i;
+        while i < w.count && w.get(i) != 61 { i += 1; }
+        if i == w.count { return Err(start); }
+        let Some(name) = oid_of_key(s, part_of(w, start, i)) else { return Err(start); };
+        i += 1;
+        while i < w.count && w.get(i) == 32 { i += 1; }
+        let from = i;
+        let mut value = Buffer::new(s);
+        let mut v = Wide { at: 0, count: 0 };
+        if i < w.count && w.get(i) == 34 && kind & 0x10000000 == 0 {
+            // In quotation marks, where two stand for one.
+            i += 1;
+            loop {
+                if i >= w.count { return Err(from); }
+                if w.get(i) == 34 { if w.get(i + 1) == 34 { i += 1; } else { i += 1; break; } }
+                value.unit(w.get(i));
+                i += 1;
+            }
+            while i < w.count && blank(w.get(i)) && !ends(w.get(i)) { i += 1; }
+            v = Wide { at: value.at, count: value.size / 2 };
+            if i < w.count && !ends(w.get(i)) && (w.get(i) != 43 || kind & 0x20000000 != 0) { return Err(i); }
+        } else {
+            while i < w.count && !ends(w.get(i)) && (w.get(i) != 43 || kind & 0x20000000 != 0) { i += 1; }
+            v = part_of(w, from, i);
+        }
+        if v.count == 0 { return Err(from); }
+        let mut one = Buffer::new(s);
+        if !asn::add_oid(s, &mut one, name) { return Err(start); }
+        // The e-mail address and the domain's parts are IA5String.
+        let ia5 = name.is(b"1.2.840.113549.1.9.1") || name.is(b"0.9.2342.19200300.100.1.25");
+        let tag = if ia5 { 0x16 } else if kind & 0x80000 != 0 { 0x0C } else if asn::printable(v) { 0x13 } else if kind & 0x40000 != 0 { 0x0C } else { 0x1E };
+        if name.is(b"2.5.4.6") && (v.count != 2 || !asn::printable(v)) { return Err(from); }
+        asn::put_text(s, &mut one, tag, v);
+        put_part(&mut parts, 0x30, one.at, one.size);
+        count += 1;
+        let more = i < w.count && w.get(i) == 43 && kind & 0x20000000 == 0;
+        if i < w.count { i += 1; }
+        if more { continue; }
+        places.u64(sets.size);
+        asn::put_set(&mut sets, &parts, count);
+        parts.size = 0;
+        count = 0;
+    }
+    if kind & 0x02000000 != 0 {
+        let mut turned = Buffer::new(s);
+        let (mut k, mut end) = (places.size / 8, sets.size);
+        while k != 0 { k -= 1; let p = peek(places.at + 8 * k); turned.bytes(sets.at + p, end - p); end = p; }
+        put_part(b, 0x30, turned.at, turned.size);
+    } else { put_part(b, 0x30, sets.at, sets.size); }
+    Ok(())
+}
+/// CertStrToName; the place of an error is told in the program's own text.
+fn str_to_name<S: Sys>(s: &S, from: u64, w: Wide, kind: u64, to: u64, size: u64, error: u64, unit: u64) -> Answer {
+    if error != 0 { s.wp(error, 0)?; }
+    let mut b = Buffer::new(s);
+    if let Err(i) = name_from(s, w, kind, &mut b) {
+        if error != 0 { s.wp(error, from + unit * i)?; }
+        return fail(s, BAD_STRING);
+    }
+    give_bytes(s, b.at, b.size, to, size)
+}
+pub fn CertStrToNameA<S: Sys>(s: &S, _encoding: u64, from: u64, kind: u64, _reserved: u64, to: u64, size: u64, error: u64) -> Answer { let w = narrow_in(s, from)?; str_to_name(s, from, w, kind, to, size, error, 1) }
+pub fn CertStrToNameW<S: Sys>(s: &S, _encoding: u64, from: u64, kind: u64, _reserved: u64, to: u64, size: u64, error: u64) -> Answer { let w = s.wide(from)?; str_to_name(s, from, w, kind, to, size, error, 2) }
+
+/// CryptHashCertificate2: by the name of a hash of CNG's.
+pub fn CryptHashCertificate2<S: Sys>(s: &S, name: u64, _flags: u64, _reserved: u64, from: u64, n: u64, to: u64, size: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let Some(kind) = crate::bcrypt::kind_of(s.wide(name)?) else { return fail(s, 2); };
+    if kind == 0 || kind > 5 { return fail(s, 2); }
+    let p = if n == 0 { scratch(s, 8) } else { s.span(from, n, READ)? };
+    let h = scratch(s, 64);
+    let m = s.digest(kind, 0, 0, p, n, h);
+    give_bytes(s, h, m, to, size)
+}
+
+// Self-signed certificates.
+
+/// SubjectPublicKeyInfo of one of cng's keys.
+pub fn put_public<S: Sys>(s: &S, b: &mut Buffer<S>, rsa: bool, bits: u64, at: u64, n: u64) {
+    let (mut c, mut a) = (Buffer::new(s), Buffer::new(s));
+    if rsa { asn::put_known(s, &mut a, b"1.2.840.113549.1.1.1"); a.byte(5); a.byte(0); } else {
+        asn::put_known(s, &mut a, b"1.2.840.10045.2.1");
+        asn::put_known(s, &mut a, match bits { 256 => b"1.2.840.10045.3.1.7", 384 => b"1.3.132.0.34", _ => b"1.3.132.0.35" });
+    }
+    put_part(&mut c, 0x30, a.at, a.size);
+    asn::put_bits(&mut c, at, n, 0);
+    put_part(b, 0x30, c.at, c.size);
+}
+/// A SYSTEMTIME as FILETIME, or this many days from now.
+fn time_at<S: Sys>(s: &S, at: u64, days: u64) -> Answer {
+    if at == 0 { return Ok(s.now() + days * 864000000000); }
+    let t = scratch(s, 8);
+    let p = s.span(at, 16, READ)?;
+    let v = |i: u64| -> u64 { peek16(p + 2 * i) };
+    if v(0) < 1601 || v(1) == 0 || v(1) > 12 || v(3) == 0 || v(3) > 31 { return Ok(0); }
+    poke(t, (crate::k_text::days(v(0), v(1), v(3)) * 86400 + v(4) * 3600 + v(5) * 60 + v(6)) * 10000000);
+    Ok(peek(t))
+}
+/// CertCreateSelfSignCertificate: with a key of ncrypt's, by its handle or by the name in CRYPT_KEY_PROV_INFO, or a new
+/// one of RSA with 2048 bits. Partial: the CryptoAPI's own providers keep no keys in Mast, so theirs is a new one too.
+pub fn CertCreateSelfSignCertificate<S: Sys>(s: &S, provider: u64, subject: u64, flags: u64, info: u64, algorithm: u64, start: u64, end: u64, extensions: u64) -> Answer {
+    if subject == 0 { return fail(s, ERROR_PARAMETER); }
+    let (name, name_size) = blob_at(s, subject)?;
+    let mut held = Wide { at: 0, count: 0 };
+    if info != 0 { let c = s.rp(info)?; if c != 0 { held = s.wide(c)?; } }
+    let mut k = if provider != 0 && cng::knows(s, provider) { provider } else { 0 };
+    let theirs = k != 0;
+    if k == 0 && held.count != 0 { k = cng::by_name(s, held); }
+    // Everything of the program's is read before a key is made.
+    let mut e = Buffer::new(s);
+    if extensions != 0 && !asn::extensions_in(s, &mut e, s.r32(extensions)?, s.rp(extensions + s.word(extensions))?)? { return fail(s, BAD_ENCODE); }
+    let wanted = if algorithm == 0 { Wide { at: 0, count: 0 } } else { narrow_in(s, s.rp(algorithm)?)? };
+    let (from, until) = (time_at(s, start, 0)?, time_at(s, end, 365)?);
+    if from == 0 || until == 0 { return fail(s, ERROR_PARAMETER); }
+    if k == 0 { k = cng::fresh(s, 2048); }
+    if k == 0 { return fail(s, NO_KEY); }
+    let Some((rsa, bits, public, public_size)) = cng::public_of(s, k) else { return fail(s, NO_KEY); };
+    // The page's default is SHA1RSA; a curve's key signs with SHA-256.
+    let mut a = Buffer::new(s);
+    if wanted.count == 0 { asn::put_known(s, &mut a, if rsa { b"1.2.840.113549.1.1.5" } else { b"1.2.840.10045.4.3.2" }); }
+    else if !asn::add_oid(s, &mut a, wanted) { return fail(s, BAD_ALGORITHM); }
+    let way = way_of(a.at + 2, a.size - 2);
+    let Some((way, hash)) = way else { return fail(s, BAD_ALGORITHM); };
+    if (way == secure::IN_DER) == rsa { return fail(s, BAD_ALGORITHM); }
+    if rsa { a.byte(5); a.byte(0); }
+    let mut t = Buffer::new(s);
+    for v in [0xA0u64, 3, 2, 1, 2].iter() { t.byte(*v); }
+    let serial = scratch(s, 16);
+    s.random(serial, 16);
+    poke8(serial, peek8(serial) & 0x7F | 0x40);
+    put_number(&mut t, serial, 16);
+    put_part(&mut t, 0x30, a.at, a.size);
+    t.bytes(name, name_size);
+    let mut times = Buffer::new(s);
+    asn::put_time(&mut times, from);
+    asn::put_time(&mut times, until);
+    put_part(&mut t, 0x30, times.at, times.size);
+    t.bytes(name, name_size);
+    put_public(s, &mut t, rsa, bits, public, public_size);
+    if e.size != 0 { let mut x = Buffer::new(s); put_part(&mut x, 0x30, e.at, e.size); put_part(&mut t, 0xA3, x.at, x.size); }
+    let mut c = Buffer::new(s);
+    put_part(&mut c, 0x30, t.at, t.size);
+    // CERT_CREATE_SELFSIGN_NO_SIGN 1 leaves the signature out, and _NO_KEY_INFO 2 the key's property.
+    let (sign, mut signature_size) = (scratch(s, 1024), 0u64);
+    if flags & 1 == 0 {
+        let d = scratch(s, 64);
+        let n = s.digest(hash, 0, 0, c.at, c.size, d);
+        signature_size = s.secure(secure::SIGN, cng::mac_of(k), way, d, n, sign, 1024);
+        if signature_size == 0 || signature_size > 1024 { return fail(s, NO_KEY); }
+    }
+    put_part(&mut c, 0x30, a.at, a.size);
+    asn::put_bits(&mut c, sign, signature_size, 0);
+    let mut whole = Buffer::new(s);
+    put_part(&mut whole, 0x30, c.at, c.size);
+    let Some(b) = make_block(s, whole.at, whole.size, 0) else { return fail(s, BAD_ENCODE); };
+    if flags & 2 == 0 {
+        // The program may let go of its handle, so the certificate has a key of its own.
+        let own = if theirs { cng::copy_of(s, k) } else { k };
+        if own != 0 { give_key(s, b, own); }
+        if held.count != 0 { set_property(s, b, KEY_NAME, held.at, 2 * held.count); }
+    }
+    Ok(context_of(b))
+}
+/// Tells a certificate its private key.
+pub fn give_key<S: Sys>(s: &S, block: u64, key: u64) { let p = scratch(s, 8); poke(p, key); set_property(s, block, OWN_KEY, p, 8); }
+/// The handle of a certificate's private key, 0 for none.
+pub fn key_for<S: Sys>(s: &S, block: u64) -> u64 {
+    let p = property(s, block, OWN_KEY);
+    if p != 0 { let k = peek(p + P_BYTES); return if cng::knows(s, k) { k } else { 0 }; }
+    let p = property(s, block, KEY_NAME);
+    if p == 0 { return 0; }
+    let k = cng::by_name(s, Wide { at: p + P_BYTES, count: peek(p + P_SIZE) / 2 });
+    if k != 0 { give_key(s, block, k); }
+    k
+}
+/// CryptAcquireCertificatePrivateKey: a key of ncrypt's, which stays the certificate's, so the program doesn't free it.
+/// Partial: not without CRYPT_ACQUIRE_ALLOW_, _PREFER_ or _ONLY_NCRYPT_KEY_FLAG, for there is no CryptoAPI provider for it.
+pub fn CryptAcquireCertificatePrivateKey<S: Sys>(s: &S, context: u64, flags: u64, _parameters: u64, key: u64, kind: u64, mine: u64) -> Answer {
+    let Some(b) = block_of(s, context) else { return fail(s, ERROR_PARAMETER); };
+    if key == 0 { return fail(s, ERROR_PARAMETER); }
+    s.clear(key, s.word(key))?;
+    s.want32(kind, 0)?;
+    s.want32(mine, 0)?;
+    let k = key_for(s, b);
+    if k == 0 || flags & 0x70000 == 0 { return fail(s, NO_KEY_PROPERTY); }
+    // CRYPT_ACQUIRE_COMPARE_KEY_FLAG 4
+    if flags & 4 != 0 && !belongs(s, b, k) { return fail(s, 0x80090003); }
+    set_handle(s, key, k)?;
+    // CERT_NCRYPT_KEY_SPEC
+    s.want32(kind, 0xFFFFFFFF)?;
+    Ok(1)
+}
+/// Whether a key is the one whose public half a certificate has.
+fn belongs<S: Sys>(s: &S, block: u64, k: u64) -> bool {
+    let Some((_, _, at, n)) = cng::public_of(s, k) else { return false; };
+    let info = block + INFO;
+    let (have, size) = (peek(info + 128), peek32(info + 120));
+    size == n && same(have, at, n)
+}
+/// What CertSetCertificateContextProperty is given of a key: its handle, or CRYPT_KEY_PROV_INFO, of which the name is kept.
+pub fn told<S: Sys>(s: &S, block: u64, id: u64, data: u64) -> Result<(), Fault> {
+    if id == 2 {
+        let c = s.rp(data)?;
+        if c != 0 { let w = s.wide(c)?; set_property(s, block, KEY_NAME, w.at, 2 * w.count); }
+        return Ok(());
+    }
+    let h = if id == 5 { handle(s, data + s.word(data))? } else if s.narrow() { crate::narrow::handle_in(s, data) } else { data };
+    if cng::knows(s, h) { let k = cng::copy_of(s, h); if k != 0 { give_key(s, block, k); } }
+    Ok(())
+}
+/// A copy of a certificate for a store has the key of the other.
+pub fn inherit<S: Sys>(s: &S, from: u64, to: u64) {
+    for id in [OWN_KEY, KEY_NAME].iter() {
+        let p = property(s, from, *id);
+        if p == 0 { continue; }
+        let n = peek(p + P_SIZE);
+        let c = scratch(s, n);
+        copy(c, p + P_BYTES, n);
+        set_property(s, to, *id, c, n);
+    }
+}
+
+// PFX.
+
+/// RFC 7292's derivation, B.2: `want` bytes for `id` (1 a key, 2 a vector, 3 the key of a hash).
+pub fn derive<S: Sys>(s: &S, hash: u64, id: u64, password: (u64, u64), salt: (u64, u64), rounds: u64, to: u64, want: u64) {
+    let block = if hash >= 4 { 128 } else { 64 };
+    let (salt_size, password_size) = ((salt.1 + block - 1) / block * block, (password.1 + block - 1) / block * block);
+    let all = block + salt_size + password_size;
+    let d = scratch(s, all);
+    fill(d, id, block);
+    let mut i = 0u64;
+    while i < salt_size { poke8(d + block + i, peek8(salt.0 + i % salt.1)); i += 1; }
+    i = 0;
+    while i < password_size { poke8(d + block + salt_size + i, peek8(password.0 + i % password.1)); i += 1; }
+    let (a, b) = (scratch(s, 64), scratch(s, 128));
+    let mut done = 0u64;
+    while done < want {
+        let n = s.digest(hash, 0, 0, d, all, a);
+        let mut r = 1u64;
+        while r < rounds { s.digest(hash, 0, 0, a, n, a); r += 1; }
+        copy(to + done, a, least(n, want - done));
+        done += n;
+        i = 0;
+        while i < block { poke8(b + i, peek8(a + i % n)); i += 1; }
+        // Each block of what is hashed becomes itself with this and one more.
+        let mut j = block;
+        while j < all {
+            let mut carry = 1u64;
+            i = block;
+            while i != 0 { i -= 1; carry += peek8(d + j + i) + peek8(b + i); poke8(d + j + i, carry & 0xFF); carry >>= 8; }
+            j += block;
+        }
+    }
+}
+/// A number of a few bytes.
+fn small(at: u64, end: u64) -> Option<(u64, u64)> {
+    let (p, n, next) = number(at, end)?;
+    if n > 4 { return None; }
+    let (mut v, mut i) = (0u64, 0u64);
+    while i < n { v = v << 8 | peek8(p + i); i += 1; }
+    Some((v, next))
+}
+/// The password in both forms: as UTF-16 with the highest byte first and a zero after it, and as UTF-8.
+struct Password { big: (u64, u64), plain: (u64, u64) }
+/// Opens what was encrypted by an AlgorithmIdentifier's content: the text's place and size. None if it can't be.
+fn open<S: Sys>(s: &S, algorithm: u64, end: u64, w: &Password, from: u64, n: u64) -> Option<(u64, u64)> {
+    let (6, o, ol, next) = tlv(algorithm, end)? else { return None; };
+    let (0x30, c, l, _) = tlv(next, end)? else { return None; };
+    let (key, vector) = (scratch(s, 32), scratch(s, 16));
+    fill(vector, 0, 16);
+    // How CommonCrypto calls the cipher, the size of its key and of its block.
+    let (mut how, mut size, mut block) = (0u64, 0u64, 0u64);
+    if oid(o, ol, b"1.2.840.113549.1.5.13") {
+        let (0x30, k, kl, scheme) = tlv(c, c + l)? else { return None; };
+        let (6, ko, kol, p) = tlv(k, k + kl)? else { return None; };
+        if !oid(ko, kol, b"1.2.840.113549.1.5.12") { return None; }
+        let (0x30, p, pl, _) = tlv(p, k + kl)? else { return None; };
+        let (4, salt, salt_size, p2) = tlv(p, p + pl)? else { return None; };
+        let (rounds, mut rest) = small(p2, p + pl)?;
+        let mut hash = 2u64;
+        while rest < p + pl {
+            let (tag, x, xl, next) = tlv(rest, p + pl)?;
+            if tag == 0x30 {
+                let (6, h, hl, _) = tlv(x, x + xl)? else { return None; };
+                hash = if oid(h, hl, b"1.2.840.113549.2.7") { 2 } else if oid(h, hl, b"1.2.840.113549.2.9") { 3 } else if oid(h, hl, b"1.2.840.113549.2.10") { 4 }
+                    else if oid(h, hl, b"1.2.840.113549.2.11") { 5 } else { return None; };
+            }
+            rest = next;
+        }
+        let (0x30, e, el, _) = tlv(scheme, c + l)? else { return None; };
+        let (6, eo, eol, v) = tlv(e, e + el)? else { return None; };
+        let (4, iv, ivl, _) = tlv(v, e + el)? else { return None; };
+        if oid(eo, eol, b"2.16.840.1.101.3.4.1.2") { how = 0x10; size = 16; block = 16; }
+        else if oid(eo, eol, b"2.16.840.1.101.3.4.1.22") { how = 0x10; size = 24; block = 16; }
+        else if oid(eo, eol, b"2.16.840.1.101.3.4.1.42") { how = 0x10; size = 32; block = 16; }
+        else if oid(eo, eol, b"1.2.840.113549.3.7") { how = 0x12; size = 24; block = 8; }
+        else { return None; }
+        if ivl != block || rounds == 0 || rounds > 10000000 { return None; }
+        copy(vector, iv, ivl);
+        let r = scratch(s, 64);
+        let mut i = 0u64;
+        for v in [w.plain.0, w.plain.1, salt, salt_size, hash, rounds, key, size].iter() { poke(r + 8 * i, *v); i += 1; }
+        if s.secure(secure::DERIVE, r, 0, 0, 0, 0, 0) != 0 { return None; }
+    } else {
+        let (4, salt, salt_size, p) = tlv(c, c + l)? else { return None; };
+        let (rounds, _) = small(p, c + l)?;
+        // With SHA-1: 3DES with three keys and with two, and RC2 with 128 and 40 bits.
+        let mut two = false;
+        if oid(o, ol, b"1.2.840.113549.1.12.1.3") { how = 0x12; size = 24; }
+        else if oid(o, ol, b"1.2.840.113549.1.12.1.4") { how = 0x12; size = 24; two = true; }
+        else if oid(o, ol, b"1.2.840.113549.1.12.1.5") { how = 0x15; size = 16; }
+        else if oid(o, ol, b"1.2.840.113549.1.12.1.6") { how = 0x15; size = 5; }
+        else { return None; }
+        block = 8;
+        if salt_size == 0 || rounds == 0 || rounds > 10000000 { return None; }
+        derive(s, 2, 1, w.big, (salt, salt_size), rounds, key, if two { 16 } else { size });
+        if two { copy(key + 16, key, 8); }
+        derive(s, 2, 2, w.big, (salt, salt_size), rounds, vector, 8);
+    }
+    if n == 0 || n % block != 0 { return None; }
+    let to = scratch(s, n);
+    if !s.cipher(how, key, size, vector, from, n, to) { return None; }
+    let pad = peek8(to + n - 1);
+    if pad == 0 || pad > block { return None; }
+    let mut i = 1u64;
+    while i <= pad { if peek8(to + n - i) != pad { return None; } i += 1; }
+    Some((to, n - pad))
+}
+/// A private key of cng's from a PrivateKeyInfo.
+fn key_from<S: Sys>(s: &S, at: u64, n: u64) -> Option<u64> {
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let (_, next) = small(c, c + l)?;
+    let (0x30, a, al, next) = tlv(next, c + l)? else { return None; };
+    let (4, k, kl, _) = tlv(next, c + l)? else { return None; };
+    let (6, o, ol, _) = tlv(a, a + al)? else { return None; };
+    if oid(o, ol, b"1.2.840.113549.1.1.1") {
+        let (0x30, r, rl, _) = tlv(k, k + kl)? else { return None; };
+        let (_, next) = small(r, r + rl)?;
+        let (_, size, _) = number(next, r + rl)?;
+        return cng::private(s, true, 8 * size, k, kl);
+    }
+    if !oid(o, ol, b"1.2.840.10045.2.1") { return None; }
+    let (0x30, e, el, _) = tlv(k, k + kl)? else { return None; };
+    let (_, next) = small(e, e + el)?;
+    let (4, d, dl, mut p) = tlv(next, e + el)? else { return None; };
+    while p < e + el {
+        let (tag, x, xl, next) = tlv(p, e + el)?;
+        if tag == 0xA1 {
+            // The point as a BIT STRING: its unused bits, then 4, x and y.
+            let (3, q, ql, _) = tlv(x, x + xl)? else { return None; };
+            if ql != 2 * dl + 2 || peek8(q + 1) != 4 { return None; }
+            let mut b = Buffer::new(s);
+            b.bytes(q + 1, ql - 1);
+            b.bytes(d, dl);
+            return cng::private(s, false, crate::chains::curve_bits(ql - 1), b.at, b.size);
+        }
+        p = next;
+    }
+    None
+}
+/// The bags of one SafeContents: certificates go into the store, keys on a list.
+fn bags<S: Sys>(s: &S, at: u64, n: u64, w: &Password, store: u64, keys: &mut Buffer<S>) -> Option<()> {
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let mut p = c;
+    while p < c + l {
+        let (0x30, x, xl, next) = tlv(p, c + l)? else { return None; };
+        let (6, o, ol, v) = tlv(x, x + xl)? else { return None; };
+        let (0xA0, v, vl, _) = tlv(v, x + xl)? else { return None; };
+        if oid(o, ol, b"1.2.840.113549.1.12.10.1.1") { if let Some(k) = key_from(s, v, vl) { keys.u64(k); } }
+        if oid(o, ol, b"1.2.840.113549.1.12.10.1.2") {
+            let (0x30, e, el, _) = tlv(v, v + vl)? else { return None; };
+            let (0x30, a, al, data) = tlv(e, e + el)? else { return None; };
+            let (4, d, dl, _) = tlv(data, e + el)? else { return None; };
+            let (t, tl) = open(s, a, a + al, w, d, dl)?;
+            if let Some(k) = key_from(s, t, tl) { keys.u64(k); }
+        }
+        if oid(o, ol, b"1.2.840.113549.1.12.10.1.3") {
+            let (0x30, e, el, _) = tlv(v, v + vl)? else { return None; };
+            let (6, _, _, data) = tlv(e, e + el)? else { return None; };
+            let (0xA0, d, dl, _) = tlv(data, e + el)? else { return None; };
+            let (4, d, dl, _) = tlv(d, d + dl)? else { return None; };
+            if let Some(b) = make_block(s, d, dl, store) { let _ = add_to(s, store, b, 4, 0); }
+        }
+        if oid(o, ol, b"1.2.840.113549.1.12.10.1.6") { bags(s, v, vl, w, store, keys)?; }
+        p = next;
+    }
+    Some(())
+}
+/// Whether the file's MacData is right with a password. Without one there is nothing to be wrong.
+fn sealed<S: Sys>(s: &S, at: u64, end: u64, data: u64, n: u64, w: &Password) -> Option<bool> {
+    let (0x30, m, ml, _) = tlv(at, end)? else { return None; };
+    let (0x30, d, dl, next) = tlv(m, m + ml)? else { return None; };
+    let (0x30, a, al, value) = tlv(d, d + dl)? else { return None; };
+    let (4, v, vl, _) = tlv(value, d + dl)? else { return None; };
+    let (4, salt, salt_size, next) = tlv(next, m + ml)? else { return None; };
+    let rounds = if next < m + ml { small(next, m + ml)?.0 } else { 1 };
+    let hash = crate::signed::hash_kind(a, a + al);
+    if hash == 0 || salt_size == 0 || rounds == 0 || rounds > 10000000 { return None; }
+    let (key, h) = (scratch(s, 64), scratch(s, 64));
+    let size = match hash { 1 => 16, 2 => 20, 3 => 32, 4 => 48, _ => 64 };
+    derive(s, hash, 3, w.big, (salt, salt_size), rounds, key, size);
+    let got = s.digest(hash, key, size, data, n, h);
+    Some(got == vl && same(h, v, vl))
+}
+/// What is in a file: Err with what is wrong.
+fn read<S: Sys>(s: &S, at: u64, n: u64, store: u64, w: &Password, bare: &Password, keys: &mut Buffer<S>) -> Option<Result<(), u64>> {
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let (version, next) = small(c, c + l)?;
+    if version != 3 { return None; }
+    let (0x30, a, al, mac) = tlv(next, c + l)? else { return None; };
+    let (6, o, ol, v) = tlv(a, a + al)? else { return None; };
+    // Partial: only files that a password protects, not those signed with a key.
+    if !oid(o, ol, b"1.2.840.113549.1.7.1") { return None; }
+    let (0xA0, v, vl, _) = tlv(v, a + al)? else { return None; };
+    let (4, d, dl, _) = tlv(v, v + vl)? else { return None; };
+    let mut w = w;
+    if mac < c + l && !sealed(s, mac, c + l, d, dl, w)? {
+        // No password may also be one of no bytes at all.
+        if w.plain.1 != 0 || !sealed(s, mac, c + l, d, dl, bare)? { return Some(Err(INVALID_PASSWORD)); }
+        w = bare;
+    }
+    let (0x30, x, xl, _) = tlv(d, d + dl)? else { return None; };
+    let mut p = x;
+    while p < x + xl {
+        let (0x30, i, il, next) = tlv(p, x + xl)? else { return None; };
+        let (6, o, ol, v) = tlv(i, i + il)? else { return None; };
+        let (0xA0, v, vl, _) = tlv(v, i + il)? else { return None; };
+        if oid(o, ol, b"1.2.840.113549.1.7.1") {
+            let (4, t, tl, _) = tlv(v, v + vl)? else { return None; };
+            bags(s, t, tl, w, store, keys)?;
+        } else if oid(o, ol, b"1.2.840.113549.1.7.6") {
+            let (0x30, e, el, _) = tlv(v, v + vl)? else { return None; };
+            let (_, info) = small(e, e + el)?;
+            let (0x30, f, fl, _) = tlv(info, e + el)? else { return None; };
+            let (6, _, _, g) = tlv(f, f + fl)? else { return None; };
+            let (0x30, g, gl, h) = tlv(g, f + fl)? else { return None; };
+            let (0x80, h, hl, _) = tlv(h, f + fl)? else { return None; };
+            let Some((t, tl)) = open(s, g, g + gl, w, h, hl) else { return Some(Err(INVALID_PASSWORD)); };
+            bags(s, t, tl, w, store, keys)?;
+        } else { return Some(Err(NOT_SUPPORTED)); }
+        p = next;
+    }
+    Some(Ok(()))
+}
+/// PFXImportCertStore: the certificates of a file in a store in memory, each with its key. The keys can be exported as with
+/// CRYPT_EXPORTABLE 1, and are gone with the process.
+pub fn PFXImportCertStore<S: Sys>(s: &S, file: u64, password: u64, flags: u64) -> Answer {
+    let (p, n) = blob_at(s, file)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    let w = if password == 0 { Wide { at: 0, count: 0 } } else { s.wide(password)? };
+    let mut big = Buffer::new(s);
+    for i in 0..w.count { big.byte(w.get(i) >> 8); big.byte(w.get(i) & 0xFF); }
+    big.byte(0);
+    big.byte(0);
+    let (plain, plain_size, _) = text::narrow(s, text::UTF8, w, 63);
+    let plain = if plain_size == 0 { scratch(s, 8) } else { plain };
+    let with = Password { big: (big.at, big.size), plain: (plain, plain_size) };
+    let bare = Password { big: (big.at, 0), plain: (plain, plain_size) };
+    let mut keys = Buffer::new(s);
+    let store = new_store(s, false);
+    let error = match read(s, c, n, store, &with, &bare, &mut keys) { Some(Ok(())) => 0, Some(Err(e)) => e, None => 0x8009310B };
+    if error != 0 {
+        for i in 0..keys.size / 8 { cng::BCryptDestroyKey(s, peek(keys.at + 8 * i))?; }
+        CertCloseStore(s, store, 0)?;
+        return fail(s, error);
+    }
+    let mut b = peek(store + S_FIRST);
+    while b != 0 {
+        for i in 0..keys.size / 8 {
+            let k = peek(keys.at + 8 * i);
+            if belongs(s, b, k) { cng::allow(k, flags & 1 != 0); let own = cng::copy_of(s, k); if own != 0 { give_key(s, b, own); } }
+        }
+        b = peek(b + B_NEXT);
+    }
+    for i in 0..keys.size / 8 { cng::BCryptDestroyKey(s, peek(keys.at + 8 * i))?; }
+    Ok(store)
+}

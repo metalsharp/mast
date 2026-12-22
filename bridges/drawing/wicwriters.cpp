@@ -32,38 +32,38 @@ public:
         else if (n == "BMP") all = { { "EnableV5Header32bppBGRA", VT_BOOL, 0, false } };
         else if (n == "HEIF") all = { { "ImageQuality", VT_R4, 0x3F666666, false }, { "CompressionQuality", VT_R4, 0, false }, { "Lossless", VT_BOOL, 0, false }, { "HeifCompressionMethod", VT_UI1, 0, false }, { "EnableHeifHdr", VT_BOOL, 0, false } };
     }
-    HRESULT Read(ULONG count, const PROPBAG2 *which, void *, PROPVARIANT *values, HRESULT *results) override {
+    HRESULT Read(ULONG count, mbi::in<PROPBAG2, mbi::times(1)> which, void *, mbi::out<PROPVARIANT, mbi::times(1)> values, HRESULT *results) override {
         if (!which || !values) return E_INVALIDARG;
         std::lock_guard hold(lock);
         HRESULT r = S_OK;
         for (ULONG i = 0; i < count; i++) {
-            Option *o = find(which[i]);
+            Option *o = find(which.to[i]);
             if (results) results[i] = o ? S_OK : E_FAIL;
-            values[i] = {};
+            values.to[i] = {};
             if (!o) { r = E_FAIL; continue; }
-            values[i].vt = o->type;
-            values[i].uhVal = o->value;
+            values.to[i].vt = o->type;
+            values.to[i].uhVal = o->value;
         }
         return r;
     }
-    HRESULT Write(ULONG count, const PROPBAG2 *which, const PROPVARIANT *values) override {
+    HRESULT Write(ULONG count, mbi::in<PROPBAG2, mbi::times(1)> which, mbi::in<PROPVARIANT, mbi::times(1)> values) override {
         if (!which || !values) return E_INVALIDARG;
         std::lock_guard hold(lock);
         for (ULONG i = 0; i < count; i++) {
-            Option *o = find(which[i]);
+            Option *o = find(which.to[i]);
             if (!o) return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
-            if (o->type != values[i].vt) return WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE;
-            o->value = o->type & VT_ARRAY ? 0 : values[i].uhVal;
+            if (o->type != values.to[i].vt) return WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE;
+            o->value = o->type & VT_ARRAY ? 0 : values.to[i].uhVal;
             o->set = true;
         }
         return S_OK;
     }
     HRESULT CountProperties(ULONG *n) override { if (!n) return E_INVALIDARG; *n = static_cast<ULONG>(all.size()); return S_OK; }
-    HRESULT GetPropertyInfo(ULONG first, ULONG count, PROPBAG2 *out, ULONG *actual) override {
+    HRESULT GetPropertyInfo(ULONG first, ULONG count, mbi::out<PROPBAG2, mbi::times(2)> out, ULONG *actual) override {
         if (!out || !actual) return E_INVALIDARG;
         *actual = 0;
         if (first > all.size()) return WINCODEC_ERR_VALUEOUTOFRANGE;
-        for (size_t i = first; i < all.size() && *actual < count; i++) out[(*actual)++] = { 1, all[i].type, 0, static_cast<DWORD>(i + 1), task_text(widen(all[i].name)), GUID_NULL };
+        for (size_t i = first; i < all.size() && *actual < count; i++) out.to[(*actual)++] = { 1, all[i].type, 0, static_cast<DWORD>(i + 1), task_text(widen(all[i].name)), GUID_NULL };
         return S_OK;
     }
     HRESULT LoadObject(const WCHAR *, DWORD, IUnknown *, void *) override { return E_NOTIMPL; }
@@ -75,7 +75,7 @@ static bool option(IPropertyBag2 *bag, const char *name, uint16_t type, uint64_t
     PROPBAG2 p = { 0, type, 0, 0, n.data(), GUID_NULL };
     PROPVARIANT v = {};
     HRESULT r = S_OK;
-    if (bag->Read(1, &p, nullptr, &v, &r) < 0 || r < 0 || v.vt != type) return false;
+    if (bag->Read(1, { &p }, nullptr, { &v }, &r) < 0 || r < 0 || v.vt != type) return false;
     value = v.uhVal;
     return true;
 }
@@ -392,11 +392,11 @@ public:
         *f = p->format->id;
         return S_OK;
     }
-    HRESULT SetColorContexts(UINT count, void *const *contexts) override {
+    HRESULT SetColorContexts(UINT count, mbi::in<IWICColorContext *, mbi::times(1)> contexts) override {
         std::lock_guard hold(lock);
         if (state != 1) return state ? WINCODEC_ERR_WRONGSTATE : WINCODEC_ERR_NOTINITIALIZED;
         for (UINT i = 0; i < count; i++) {
-            auto *c = contexts ? static_cast<IWICColorContext *>(contexts[i]) : nullptr;
+            auto *c = contexts ? contexts.to[i] : nullptr;
             if (!c) return E_INVALIDARG;
             UINT type = 0, n = 0;
             if (c->GetType(&type) < 0 || type != 1 || c->GetProfileBytes(0, nullptr, &n) < 0) continue;
@@ -459,7 +459,7 @@ public:
         }
         if (HRESULT r = ready(); r < 0) return r;
         size_t size = p->stride * static_cast<size_t>(all.Height);
-        if (HRESULT r = from->CopyPixels(&all, static_cast<UINT>(p->stride), static_cast<UINT>(size), &p->pixels[written * p->stride]); r < 0) return r;
+        if (HRESULT r = from->CopyPixels(&all, static_cast<UINT>(p->stride), static_cast<UINT>(size), { &p->pixels[written * p->stride] }); r < 0) return r;
         written += static_cast<UINT>(all.Height);
         return S_OK;
     }
@@ -527,7 +527,7 @@ public:
         *out = static_cast<IWICBitmapEncoderInfo *>(i);
         return r;
     }
-    HRESULT SetColorContexts(UINT, void *const *) override { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+    HRESULT SetColorContexts(UINT, mbi::in<IWICColorContext *, mbi::times(1)> ) override { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT SetPalette(IWICPalette *p) override {
         if (!p) return E_INVALIDARG;
         std::lock_guard hold(lock);

@@ -64,12 +64,12 @@ CF<CFDataRef> cf_data(Bytes &&bytes) {
 
 HRESULT read_all(IStream *stream, Bytes &out) {
     out.clear();
-    if (HRESULT r = stream->Seek(0, 0, nullptr); r < 0) return r;
+    if (HRESULT r = stream->Seek(0, 0, { nullptr }); r < 0) return r;
     for (size_t step = 0x10000;; step = std::min<size_t>(2 * step, 0x1000000)) {
         size_t had = out.size();
         out.resize(had + step);
         ULONG got = 0;
-        HRESULT r = stream->Read(out.data() + had, static_cast<ULONG>(step), &got);
+        HRESULT r = stream->Read({ out.data() + had }, static_cast<ULONG>(step), { &got });
         out.resize(had + std::min<size_t>(got, step));
         if (r < 0) return r;
         if (!got) return S_OK;
@@ -79,7 +79,7 @@ HRESULT write_all(IStream *stream, const void *from, size_t size) {
     auto *at = static_cast<const uint8_t *>(from);
     while (size) {
         ULONG written = 0;
-        HRESULT r = stream->Write(at, static_cast<ULONG>(std::min<size_t>(size, 0x1000000)), &written);
+        HRESULT r = stream->Write({ at }, static_cast<ULONG>(std::min<size_t>(size, 0x1000000)), { &written });
         if (r < 0) return r;
         if (!written) return hr(0x88982F71);                // WINCODEC_ERR_STREAMWRITE
         at += written;
@@ -88,10 +88,7 @@ HRESULT write_all(IStream *stream, const void *from, size_t size) {
     return S_OK;
 }
 
-uint64_t call_module(const char *module, const char *name, const uint64_t *arguments, size_t count) {
-    static constexpr const char *all = "LLLLLLLLLLLLLLLLL";
-    // Each count has a text of its own, which the host keeps by its address.
-    static constexpr const char *types[] = { "L", "LL", "LLL", "LLLL", "LLLLL", "LLLLLL", "LLLLLLL", "LLLLLLLL", "LLLLLLLLL", "LLLLLLLLLL", "LLLLLLLLLLL", "LLLLLLLLLLLL", "LLLLLLLLLLLLL", "LLLLLLLLLLLLLL", "LLLLLLLLLLLLLLL", "LLLLLLLLLLLLLLLL", all };
+uint64_t call_module(const char *module, const char *name, const char *types, const uint64_t *arguments) {
     static std::mutex lock;
     static std::map<std::string, mbi_addr> known;
     mbi_addr f;
@@ -105,8 +102,7 @@ uint64_t call_module(const char *module, const char *name, const uint64_t *argum
         std::lock_guard hold(lock);
         known[name] = f;
     }
-    if (!f || count > 16) return 0;
-    return host->call_program(f, types[count], arguments);
+    return f ? host->call_program(f, types, arguments) : 0;
 }
 
 bool GdiPicture::make(int w, int h) {
@@ -114,20 +110,20 @@ bool GdiPicture::make(int w, int h) {
     drop();
     if (w <= 0 || h <= 0) return false;
     struct { uint32_t size; int32_t width, height; uint16_t planes, bits; uint32_t compression, image, x, y, used, important, colors[4]; } info = { 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0, {} };
-    dc = gdi("CreateCompatibleDC", 0);
+    dc = gdi("CreateCompatibleDC", "kk", 0);
     void *at = nullptr;
-    bitmap = dc ? gdi("CreateDIBSection", dc, reinterpret_cast<uint64_t>(&info), 0, reinterpret_cast<uint64_t>(&at), 0, 0) : 0;
+    bitmap = dc ? gdi("CreateDIBSection", "kk{in:u32*=14}I{out:ptr}kI", dc, &info, 0, &at, 0, 0) : 0;
     if (!bitmap || !at) { drop(); return false; }
-    before = gdi("SelectObject", dc, bitmap);
+    before = gdi("SelectObject", "kkk", dc, bitmap);
     pixels = static_cast<uint8_t *>(at);
     width = w;
     height = h;
     return true;
 }
 void GdiPicture::drop() {
-    if (before) gdi("SelectObject", dc, before);
-    if (bitmap) gdi("DeleteObject", bitmap);
-    if (dc) gdi("DeleteDC", dc);
+    if (before) gdi("SelectObject", "kkk", dc, before);
+    if (bitmap) gdi("DeleteObject", "ik", bitmap);
+    if (dc) gdi("DeleteDC", "ik", dc);
     dc = bitmap = before = 0;
     pixels = nullptr;
     width = height = 0;

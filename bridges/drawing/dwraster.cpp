@@ -169,6 +169,13 @@ class ColorRuns final : public Object<IDWriteColorGlyphRunEnumerator1> {
     std::vector<std::unique_ptr<One>> list;
     Ref<FontFace> face;
     size_t next = 0;
+    Reachable copy;                                     // the present one as a 32-bit program has it, until the next
+    const DWRITE_COLOR_GLYPH_RUN1 *given() {
+        const DWRITE_COLOR_GLYPH_RUN1 *run = now();
+        if (!host->narrow || !run) return run;
+        if (!copy.resize(sizeof *run) || host->structures_to_program(mbi::structure_name<DWRITE_COLOR_GLYPH_RUN1>, run, reinterpret_cast<mbi_addr>(copy.data()), 1) != MBI_OK) return nullptr;
+        return reinterpret_cast<const DWRITE_COLOR_GLYPH_RUN1 *>(copy.data());
+    }
 public:
     ColorRuns(Ref<FontFace> f, float x, float y, const DWRITE_GLYPH_RUN &run, UINT formats, UINT measuring, UINT palette) : face(std::move(f)) {
         UINT plain = face->font->cff ? 2 : 1;
@@ -196,9 +203,12 @@ public:
         });
     }
     HRESULT MoveNext(BOOL *has) override { if (!has) return E_INVALIDARG; *has = next < list.size(); if (*has) next++; return S_OK; }
-    HRESULT GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN **out) override { if (!out) return E_INVALIDARG; *out = next ? &list[next - 1]->run : nullptr; return next ? S_OK : E_FAIL; }
-    HRESULT GetCurrentRun_1(const DWRITE_COLOR_GLYPH_RUN1 **out) override { if (!out) return E_INVALIDARG; *out = next ? &list[next - 1]->run : nullptr; return next ? S_OK : E_FAIL; }
+    // For the bridge itself.
+    const DWRITE_COLOR_GLYPH_RUN1 *now() const { return next ? &list[next - 1]->run : nullptr; }
+    HRESULT GetCurrentRun(mbi::out<const DWRITE_COLOR_GLYPH_RUN *> out) override { if (!out) return E_INVALIDARG; *out = given(); return next ? S_OK : E_FAIL; }
+    HRESULT GetCurrentRun_1(mbi::out<const DWRITE_COLOR_GLYPH_RUN1 *> out) override { if (!out) return E_INVALIDARG; *out = given(); return next ? S_OK : E_FAIL; }
 };
+const DWRITE_COLOR_GLYPH_RUN1 *color_run(IDWriteColorGlyphRunEnumerator1 *runs) { return static_cast<ColorRuns *>(runs)->now(); }
 HRESULT new_color_runs(float x, float y, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *, UINT formats, UINT measuring, UINT palette, IDWriteColorGlyphRunEnumerator1 **out) {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
@@ -235,7 +245,7 @@ public:
         Edges e = mode == 1 ? Edges::Hard : antialias == 1 || params->GetPixelGeometry() == 0 || params->GetClearTypeLevel() == 0 ? Edges::Gray : Edges::Third;
         Mask m = glyph_mask(*run, *f.get(), to, e);
         if (!m.width) return S_OK;
-        gdi("GdiFlush");
+        gdi("GdiFlush", "i");
         int64_t x0 = std::max(0, m.left), x1 = std::min<int64_t>(picture.width, m.left + int64_t(m.width)), y0 = std::max(0, m.top), y1 = std::min<int64_t>(picture.height, m.top + int64_t(m.height));
         UINT ink[3] = { color >> 16 & 255, color >> 8 & 255, color & 255 };     // as in memory: blue first
         bool bgr = params->GetPixelGeometry() == 2;
@@ -320,8 +330,8 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         LOGFONTW l{};
-        uint64_t font = dc ? gdi("GetCurrentObject", dc, 6) : 0;        // OBJ_FONT
-        if (!font || !(gdi("GetObjectW", font, sizeof l, reinterpret_cast<uint64_t>(&l)) & 0xFFFFFFFF)) return E_INVALIDARG;
+        uint64_t font = dc ? gdi("GetCurrentObject", "kkI", dc, 6) : 0;        // OBJ_FONT
+        if (!font || !(gdi("GetObjectW", "iki{out:u32*=23}", font, sizeof l, &l) & 0xFFFFFFFF)) return E_INVALIDARG;
         FamiliesPtr all;
         FamilyPtr f;
         EntryPtr e = find(l, Families::system(), all, f);

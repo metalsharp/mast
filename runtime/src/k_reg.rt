@@ -50,7 +50,10 @@ fn open_key<S: Sys>(s: &S, h: u64, path: Wide, access: u64, to: u64) -> Answer {
     if to == 0 { return Ok(ERROR_BAD_PARAMETER); }
     if path.get(0) == 92 { return Ok(161); }
     if path.count == 0 && h & 0xFFFFFFF0 == 0x80000000 { s.w64(to, signed32(h))?; return Ok(0); }
-    match node(s, h, path, 0) { Ok(base) => match registry::open(s, base, path) { Ok(k) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; Ok(0) } Err(e) => Ok(code(e)) }, Err(e) => Ok(code(e)) }
+    s.set_t(KEY_VIEW, access & 0x300);
+    let found = match node(s, h, path, 0) { Ok(base) => registry::open(s, base, path), Err(e) => Err(e) };
+    s.set_t(KEY_VIEW, 0);
+    match found { Ok(k) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; Ok(0) } Err(e) => Ok(code(e)) }
 }
 pub fn RegOpenKeyExW<S: Sys>(s: &S, h: u64, path: u64, _options: u64, access: u64, to: u64) -> Answer { let w = name_of(s, path, false)?; open_key(s, h, w, access, to) }
 pub fn RegOpenKeyExA<S: Sys>(s: &S, h: u64, path: u64, _options: u64, access: u64, to: u64) -> Answer { let w = name_of(s, path, true)?; open_key(s, h, w, access, to) }
@@ -61,7 +64,10 @@ fn create_key<S: Sys>(s: &S, h: u64, path: Wide, options: u64, access: u64, to: 
     if to == 0 { return Ok(ERROR_BAD_PARAMETER); }
     if path.get(0) == 92 { return Ok(161); }
     let base = match node(s, h, path, 0) { Ok(k) => k, Err(e) => return Ok(code(e)) };
-    match registry::create(s, base, path, options & 1 != 0) { Ok((k, made)) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; s.want32(did, if made { 1 } else { 2 })?; Ok(0) } Err(e) => Ok(code(e)) }
+    s.set_t(KEY_VIEW, access & 0x300);
+    let made = registry::create(s, base, path, options & 1 != 0);
+    s.set_t(KEY_VIEW, 0);
+    match made { Ok((k, made)) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; s.want32(did, if made { 1 } else { 2 })?; Ok(0) } Err(e) => Ok(code(e)) }
 }
 pub fn RegCreateKeyExW<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64, options: u64, access: u64, _security: u64, to: u64, did: u64) -> Answer { if path == 0 || zero != 0 { return Ok(ERROR_BAD_PARAMETER); } let w = name_of(s, path, false)?; create_key(s, h, w, options, access, to, did) }
 pub fn RegCreateKeyExA<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64, options: u64, access: u64, _security: u64, to: u64, did: u64) -> Answer { if path == 0 || zero != 0 { return Ok(ERROR_BAD_PARAMETER); } let w = name_of(s, path, true)?; create_key(s, h, w, options, access, to, did) }
@@ -254,30 +260,77 @@ pub fn SystemFunction036<S: Sys>(s: &S, to: u64, size: u64) -> Answer { if size 
 
 // Versions. A file's version resource is the block that VerQueryValue walks.
 
-/// Maps a file as data and finds its version: where it is and how big, with the module to let go of.
-fn version<S: Sys>(s: &S, name: Wide) -> Result<Result<(u64, u64, u64), u64>, Fault> {
-    let kept = crate::process::guest_keep(s, 2 * name.count + 2);
-    if kept == 0 { return Ok(Err(8)); }
-    s.give_wide(kept, name)?;
-    // LOAD_LIBRARY_AS_DATAFILE
-    let base = crate::k_base::LoadLibraryExW(s, kept, 0, 2)?;
-    crate::heap::free(s, s.p(HEAP), kept);
-    if base == 0 { return Ok(Err(crate::rtl::last_error(s))); }
-    let found = FindResourceExW(s, base, 16, 1, 0)?;
-    if found == 0 { crate::k_base::FreeLibrary(s, base)?; return Ok(Err(1812)); }
-    let at = crate::k_base::LoadResource(s, base, found)?;
-    Ok(Ok((s.span(at, s.r32(found + 4)?, READ)?, s.r32(found + 4)?, base)))
+/// Finds a file's version: where it is and how big, with the memory to let go of. The file is only read, whatever processor
+/// it is for: its headers and the section with its resources come to where they would be in the image, and none of its code
+/// runs. A name without a folder is looked for in the system's folder, the program's and the current one.
+fn version<S: Sys>(s: &S, name: Wide) -> Result<(u64, u64, u64), u64> {
+    if name.count == 0 { return Err(87); }
+    let mut last = 2u64;
+    let bare = name.find(92) == name.count && name.find(47) == name.count && name.find(58) == name.count;
+    let exe = crate::module::full_path(crate::module::nth(s, 0));
+    for folder in [crate::path::system_folder(s), exe.first(exe.after_last(92)), NOTHING].iter() {
+        if !bare && folder.count != 0 { continue; }
+        let mut b = Buffer::new(s);
+        if folder.count != 0 {
+            b.wide(*folder);
+            if folder.get(folder.count - 1) != 92 { b.unit(92); }
+        }
+        b.wide(name);
+        let whole = b.done();
+        match version_at(s, crate::path::full(s, whole)) { Ok(found) => return Ok(found), Err(e) => { last = e; } }
+        if last != 2 && last != 3 { break; }
+    }
+    Err(last)
 }
+fn version_at<S: Sys>(s: &S, at: Wide) -> Result<(u64, u64, u64), u64> {
+    let spot = crate::path::resolve(s, at).map_err(win32)?;
+    let found = crate::file::find(s, spot.drive, spot.path).map_err(win32)?;
+    let file = s.open(found.root, found.path, O_READ).map_err(|e| win32(from_host(e)))?;
+    let r = version_in(s, file);
+    s.close(file);
+    r
+}
+fn version_in<S: Sys>(s: &S, file: u64) -> Result<(u64, u64, u64), u64> {
+    // Not an image: ERROR_RESOURCE_DATA_NOT_FOUND, as for one without a version.
+    let Ok((h, b)) = crate::pe::read_headers(s, file) else { return Err(1812); };
+    let (base, _) = crate::vm::allocate(s, 0, h.size, 0x3000, 4, 0).map_err(win32)?;
+    let r = version_of(s, file, b, &h, crate::pe::Image { base, size: h.size });
+    if r.is_err() { version_done(s, base); }
+    r
+}
+fn version_of<S: Sys>(s: &S, file: u64, b: u64, h: &crate::pe::Headers, image: crate::pe::Image) -> Result<(u64, u64, u64), u64> {
+    let to = image.at(s, 0, h.headers).map_err(|_| 1812u64)?;
+    if s.read(file, to, h.headers, Some(0)) != Ok(h.headers) { return Err(1812); }
+    let (start, _) = image.directory(s, crate::pe::RESOURCES);
+    if start == 0 { return Err(1812); }
+    let mut i = 0u64;
+    while i < h.sections {
+        let x = b + h.section_table + 40 * i;
+        i += 1;
+        let (size, at, raw, from) = (peek32(x + 8), peek32(x + 12), peek32(x + 16), peek32(x + 20) & !0x1FF);
+        let size = if size == 0 { raw } else { size };
+        if at >= h.size || start < at || start - at >= size { continue; }
+        let count = least(raw, h.size - at);
+        let to = image.at(s, at, count).map_err(|_| 1812u64)?;
+        if s.read(file, to, count, Some(from)) != Ok(count) { return Err(1812); }
+    }
+    let entry = crate::pe::resource(s, image, (16, NOTHING), (1, NOTHING), 0).map_err(|_| 1812u64)? - image.base;
+    let offset = image.field(s, entry).map_err(|_| 1812u64)?;
+    let size = image.field(s, entry + 4).map_err(|_| 1812u64)?;
+    let at = image.at(s, offset, size).map_err(|_| 1812u64)?;
+    Ok((at, size, image.base))
+}
+fn version_done<S: Sys>(s: &S, base: u64) { let _ = crate::vm::release(s, base, 0, crate::vm::MEM_RELEASE); }
 fn version_size<S: Sys>(s: &S, name: Wide, zero: u64) -> Answer {
     s.want32(zero, 0)?;
-    match version(s, name)? { Ok((_, n, base)) => { crate::k_base::FreeLibrary(s, base)?; crate::rtl::set_last_error(s, 0); Ok(n) } Err(e) => fail(s, e) }
+    match version(s, name) { Ok((_, n, base)) => { version_done(s, base); crate::rtl::set_last_error(s, 0); Ok(n) } Err(e) => fail(s, e) }
 }
 pub fn GetFileVersionInfoSizeW<S: Sys>(s: &S, name: u64, zero: u64) -> Answer { let w = maybe_wide(s, name)?; version_size(s, w, zero) }
 pub fn GetFileVersionInfoSizeA<S: Sys>(s: &S, name: u64, zero: u64) -> Answer { let w = maybe_narrow(s, name)?; version_size(s, w, zero) }
 pub fn GetFileVersionInfoSizeExW<S: Sys>(s: &S, _flags: u64, name: u64, zero: u64) -> Answer { GetFileVersionInfoSizeW(s, name, zero) }
 fn version_info<S: Sys>(s: &S, name: Wide, size: u64, to: u64) -> Answer {
-    match version(s, name)? {
-        Ok((at, n, base)) => { let r = s.give(to, at, least(n, size)); crate::k_base::FreeLibrary(s, base)?; r?; Ok(1) }
+    match version(s, name) {
+        Ok((at, n, base)) => { let r = s.give(to, at, least(n, size)); version_done(s, base); r?; Ok(1) }
         Err(e) => fail(s, e),
     }
 }
@@ -350,7 +403,7 @@ const W_EVENT: u64 = 32;
 pub fn RegNotifyChangeKeyValue<S: Sys>(s: &S, h: u64, tree: u64, filter: u64, event: u64, asynchronous: u64) -> Answer {
     let filter = filter & 0xFFFFFFFF;
     if filter & !0x1000000F != 0 || filter & 0xF == 0 { return Ok(ERROR_BAD_PARAMETER); }
-    let key = match node(s, h, NOTHING, MAY_LIST) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let key = match node(s, h, NOTHING, registry::MAY_WATCH) { Ok(k) => k, Err(e) => return Ok(code(e)) };
     let asynchronous = asynchronous & 0xFF != 0;
     if asynchronous && event == 0 { return Ok(ERROR_BAD_PARAMETER); }
     // The event to set: the caller's, or one of the runtime's own to wait for here.

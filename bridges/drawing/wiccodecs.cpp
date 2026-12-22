@@ -528,7 +528,7 @@ public:
         if (!p) return E_INVALIDARG;
         return h.format->kind != Indexed || h.colors.empty() ? WINCODEC_ERR_PALETTEUNAVAILABLE : p->InitializeCustom(h.colors.data(), static_cast<UINT>(h.colors.size()));
     }
-    HRESULT CopyPixels(const WICRect *part, UINT to_stride, UINT size, BYTE *to) override {
+    HRESULT CopyPixels(const WICRect *part, UINT to_stride, UINT size, mbi::out<BYTE, mbi::times(3)> to) override {
         WICRect r;
         if (HRESULT e = checked(part, h.width, h.height, *h.format, to_stride, size, to, r); e < 0) return e;
         if (HRESULT e = decode(); e < 0) return e;
@@ -549,7 +549,7 @@ public:
         *out = new_query_reader(h.data, u"");
         return S_OK;
     }
-    HRESULT GetColorContexts(UINT count, void *const *contexts, UINT *actual) override {
+    HRESULT GetColorContexts(UINT count, mbi::in<IWICColorContext *, mbi::times(1)> contexts, UINT *actual) override {
         if (!actual) return E_INVALIDARG;
         *actual = 0;
         if (h.profile && file->source) {
@@ -559,12 +559,12 @@ public:
             CGColorSpaceRef space = image ? CGImageGetColorSpace(image) : nullptr;
             if (space && CGColorSpaceGetModel(space) == kCGColorSpaceModelIndexed) space = CGColorSpaceGetBaseColorSpace(space);
             CF<CFDataRef> icc = space ? CGColorSpaceCopyICCData(space) : nullptr;
-            if (!icc || !contexts[0]) return icc ? E_INVALIDARG : WINCODEC_ERR_BADIMAGE;
-            return static_cast<IWICColorContext *>(contexts[0])->InitializeFromMemory(CFDataGetBytePtr(icc), static_cast<UINT>(CFDataGetLength(icc)));
+            if (!icc || !contexts.to[0]) return icc ? E_INVALIDARG : WINCODEC_ERR_BADIMAGE;
+            return contexts.to[0]->InitializeFromMemory(CFDataGetBytePtr(icc), static_cast<UINT>(CFDataGetLength(icc)));
         }
         if (h.exif_space) {
             *actual = 1;
-            if (contexts && count) return contexts[0] ? static_cast<IWICColorContext *>(contexts[0])->InitializeFromExifColorSpace(static_cast<UINT>(h.exif_space)) : E_INVALIDARG;
+            if (contexts && count) return contexts.to[0] ? contexts.to[0]->InitializeFromExifColorSpace(static_cast<UINT>(h.exif_space)) : E_INVALIDARG;
         }
         return S_OK;
     }
@@ -574,7 +574,7 @@ public:
         return h.thumbnail.empty() || bitmap_from(h.thumbnail, out) < 0 ? WINCODEC_ERR_CODECNOTHUMBNAIL : S_OK;
     }
     // IWICBitmapSourceTransform: the same through the objects that do each.
-    HRESULT CopyPixels(const WICRect *part, UINT w, UINT e, const GUID *format, UINT transform, UINT to_stride, UINT size, BYTE *to) override {
+    HRESULT CopyPixels(const WICRect *part, UINT w, UINT e, const GUID *format, UINT transform, UINT to_stride, UINT size, mbi::out<BYTE, mbi::times(7)> to) override {
         if (!to || !w || !e) return E_INVALIDARG;
         Ref<IWICBitmapSource> at = Ref<IWICBitmapSource>::share(static_cast<IWICBitmapFrameDecode *>(this));
         if (w != h.width || e != h.height) {
@@ -592,7 +592,7 @@ public:
             if (HRESULT r = s->Initialize(at.get(), transform); r < 0) return r;
             at = Ref<IWICBitmapSource>(s.give());
         }
-        return at->CopyPixels(part, to_stride, size, to);
+        return at->CopyPixels(part, to_stride, size, { to.to });
     }
     HRESULT GetClosestSize(UINT *w, UINT *e) override {
         if (!w || !e) return E_INVALIDARG;
@@ -613,11 +613,11 @@ public:
     HRESULT QueryCapability(IStream *s, DWORD *what) override {
         if (!s || !what) return E_INVALIDARG;
         uint64_t was = 0;
-        s->Seek(0, 1, &was);
+        s->Seek(0, 1, { &was });
         uint8_t head[32];
         ULONG n = 0;
-        s->Read(head, sizeof head, &n);
-        s->Seek(static_cast<int64_t>(was), 0, nullptr);
+        s->Read({ head }, sizeof head, { &n });
+        s->Seek(static_cast<int64_t>(was), 0, { nullptr });
         if (codec_for(head, n) != &codec) return WINCODEC_ERR_BADIMAGE;
         *what = 2 | (strcmp(codec.name, "BMP") && strcmp(codec.name, "ICO") ? 8u : 0u);       // all of its images, and metadata
         return S_OK;
@@ -686,7 +686,7 @@ public:
         return S_OK;
     }
     HRESULT GetPreview(IWICBitmapSource **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
-    HRESULT GetColorContexts(UINT, void *const *, UINT *actual) override { if (!actual) return E_INVALIDARG; *actual = 0; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+    HRESULT GetColorContexts(UINT, mbi::in<IWICColorContext *, mbi::times(1)> , UINT *actual) override { if (!actual) return E_INVALIDARG; *actual = 0; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT GetThumbnail(IWICBitmapSource **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return WINCODEC_ERR_CODECNOTHUMBNAIL; }
     HRESULT GetFrameCount(UINT *n) override { if (!n) return E_INVALIDARG; if (!file) { *n = 0; return WINCODEC_ERR_NOTINITIALIZED; } *n = static_cast<UINT>(file->frames); return S_OK; }
     HRESULT GetFrame(UINT index, IWICBitmapFrameDecode **out) override {
@@ -771,21 +771,24 @@ public:
 class DecoderInfo final : public CodecInfo<IWICBitmapDecoderInfo> {
 public:
     explicit DecoderInfo(const Codec &c) : CodecInfo(c, false) {}
-    HRESULT GetPatterns(UINT size, WICBitmapPattern *to, UINT *count, UINT *actual) override {
+    HRESULT GetPatterns(UINT size, void *to, UINT *count, UINT *actual) override {
         if (!count || !actual) return E_INVALIDARG;
         size_t n = 0, bytes = 0;
         for (auto &p : c.patterns) if (p.size) { n++; bytes += 2 * static_cast<size_t>(p.size); }
-        size_t need = n * sizeof(WICBitmapPattern) + bytes;
+        size_t each = host->narrow ? 32 : sizeof(WICBitmapPattern), need = n * each + bytes;
         *count = static_cast<UINT>(n);
         *actual = static_cast<UINT>(need);
         if (!to) return S_OK;
         if (size < need) return WINCODEC_ERR_INSUFFICIENTBUFFER;
         // The bytes come after all of the structures, in the same memory.
-        auto *at = reinterpret_cast<uint8_t *>(to + n);
+        auto *place = static_cast<uint8_t *>(to), *at = place + n * each;
         for (auto &p : c.patterns) if (p.size) {
             memcpy(at, p.bytes, p.size);
             memcpy(at + p.size, p.mask, p.size);
-            *to++ = { p.at, p.size, at, at + p.size, 0 };
+            WICBitmapPattern one = { p.at, p.size, at, at + p.size, 0 };
+            if (host->narrow) host->structures_to_program(mbi::structure_name<WICBitmapPattern>, &one, reinterpret_cast<mbi_addr>(place), 1);
+            else memcpy(place, &one, sizeof one);
+            place += each;
             at += 2 * p.size;
         }
         return S_OK;
@@ -793,11 +796,11 @@ public:
     HRESULT MatchesPattern(IStream *s, BOOL *matches) override {
         if (!s || !matches) return E_INVALIDARG;
         uint64_t was = 0;
-        if (HRESULT r = s->Seek(0, 1, &was); r < 0) return r;
+        if (HRESULT r = s->Seek(0, 1, { &was }); r < 0) return r;
         uint8_t head[32];
         ULONG n = 0;
-        HRESULT r = s->Read(head, sizeof head, &n);
-        s->Seek(static_cast<int64_t>(was), 0, nullptr);
+        HRESULT r = s->Read({ head }, sizeof head, { &n });
+        s->Seek(static_cast<int64_t>(was), 0, { nullptr });
         if (r < 0) return r;
         *matches = codec_for(head, n) == &c;
         return S_OK;

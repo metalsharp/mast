@@ -1,0 +1,600 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! mfplat.dll's attribute stores: IMFAttributes, which media types, samples, events and descriptors have too, and
+//! IMFMediaType with what goes between it and WAVEFORMATEX.
+//!
+//! A store is a list of items in the order in which they were set: a key, a type, and a value, which is a number, a
+//! GUID, a text or bytes in the runtime's memory, or an object with a reference. Every class that has one begins with
+//! the same fields and the same methods, and so shares these functions. Another store may be the program's own: it is
+//! copied into one of Mast's through its CopyAllItems before it is looked at.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{copy, give_back, keep, same};
+use crate::state::*;
+
+pub const METHODS: [&[u8]; 30] = [
+    b"MastMf_GetItem", b"MastMf_GetItemType", b"MastMf_CompareItem", b"MastMf_Compare", b"MastMf_GetUINT32",
+    b"MastMf_GetUINT64", b"MastMf_GetDouble", b"MastMf_GetGUID", b"MastMf_GetStringLength", b"MastMf_GetString",
+    b"MastMf_GetAllocatedString", b"MastMf_GetBlobSize", b"MastMf_GetBlob", b"MastMf_GetAllocatedBlob", b"MastMf_GetUnknown",
+    b"MastMf_SetItem", b"MastMf_DeleteItem", b"MastMf_DeleteAllItems", b"MastMf_SetUINT32", b"MastMf_SetUINT64",
+    b"MastMf_SetDouble", b"MastMf_SetGUID", b"MastMf_SetString", b"MastMf_SetBlob", b"MastMf_SetUnknown",
+    b"MastMf_LockStore", b"MastMf_UnlockStore", b"MastMf_GetCount", b"MastMf_GetItemByIndex", b"MastMf_CopyAllItems",
+];
+pub const TYPE_METHODS: [&[u8]; 5] = [
+    b"MastMfType_GetMajorType", b"MastMfType_IsCompressedFormat", b"MastMfType_IsEqual", b"MastMfType_GetRepresentation",
+    b"MastMfType_FreeRepresentation",
+];
+// Methods of any store by their places.
+pub const M_DELETE_ALL: u64 = 20;
+const M_SET_ITEM: u64 = 18;
+const M_SET_UINT32: u64 = 21;
+const M_SET_GUID: u64 = 24;
+const M_SET_BLOB: u64 = 26;
+const M_COPY_ALL: u64 = 32;
+pub const M_MAJOR_TYPE: u64 = 33;
+
+// A store's fields: its list, and the thread that holds it with LockStore.
+const COUNT: u64 = 16;
+const ROOM_FOR: u64 = 24;
+const LIST: u64 = 32;
+const OWNER: u64 = 40;
+const DEPTH: u64 = 48;
+const REST: u64 = 56;
+/// Where the fields of a class with a store begin.
+pub const OWN: u64 = 64;
+
+// An item's.
+const K_TYPE: u64 = 16;
+const K_VALUE: u64 = 24;
+/// How many bytes a text or a blob has, or the second half of a GUID.
+const K_SIZE: u64 = 32;
+const ITEM: u64 = 40;
+
+// The types, which are those of a PROPVARIANT.
+const T_UINT32: u64 = 19;
+const T_UINT64: u64 = 21;
+const T_DOUBLE: u64 = 5;
+const T_GUID: u64 = 72;
+const T_STRING: u64 = 31;
+const T_BLOB: u64 = 0x1011;
+const T_UNKNOWN: u64 = 13;
+
+pub const MF_E_INVALIDMEDIATYPE: u64 = 0xC00D36B4;
+const MF_E_UNSUPPORTED_REPRESENTATION: u64 = 0xC00D36B7;
+const MF_E_INVALIDTYPE: u64 = 0xC00D36BD;
+pub const MF_E_ATTRIBUTENOTFOUND: u64 = 0xC00D36E6;
+const TOO_SMALL: u64 = 0x8007007A;
+
+const MT_MAJOR_TYPE: (u64, u64) = (0x4687F8C948EBA18E, 0x8F6AF9C9740A11BF);
+const MT_SUBTYPE: (u64, u64) = (0x471442E8F7E34C9A, 0xE5352CD729CB4BB7);
+const MT_USER_DATA: (u64, u64) = (0x40A44C3BB6BC765F, 0x9DE06FB6352551BD);
+const MT_INDEPENDENT: (u64, u64) = (0x461C5E56C9173739, 0x5FB95C99FB4613B7);
+const MT_RATE_MIN: (u64, u64) = (0x403FDC1FD2E7558C, 0x5E3BEBB18BD2729A);
+const MT_RATE_MAX: (u64, u64) = (0x4A05B4CFE3371D41, 0xD6C4B28BB8204EBD);
+const MT_CHANNELS: (u64, u64) = (0x4C5B645E37E48BF5, 0x6A699BE2A9ADDE89);
+const MT_RATE: (u64, u64) = (0x4C3102905FAEEAE7, 0xBA9D8DF634C58A9E);
+const MT_BYTES_PER_SECOND: (u64, u64) = (0x451CCFEF1AAB75C8, 0x31178E4B03AC95AB);
+const MT_BLOCK: (u64, u64) = (0x43BD9EEB322DE230, 0x1D54512241FF7AAB);
+const MT_BITS: (u64, u64) = (0x476440FAF2DEB57F, 0x69F61F2D4FED33AA);
+const MT_VALID_BITS: (u64, u64) = (0x4B7C9530D9BF8D6A, 0x06BD8BD56FFFDF9D);
+const MT_MASK: (u64, u64) = (0x4CAF644A55FB5765, 0x8815BB8389937984);
+const MT_PREFER_PLAIN: (u64, u64) = (0x458AE037A901AABA, 0x424007E25B54F6BD);
+const TYPE_AUDIO: (u64, u64) = (0x0010000073647561, 0x719B3800AA000080);
+/// What the GUID of a format that is a number, a FOURCC or a wave format, has beside the number.
+const NUMBERED: (u64, u64) = (0x00100000, 0x719B3800AA000080);
+
+/// Whether a class has a store.
+pub fn has_store(class: u64) -> bool { class >= MF_ATTRIBUTES && class <= MF_PRESENTATION }
+
+fn find(o: u64, key: (u64, u64)) -> u64 {
+    let (n, list) = (peek(o + COUNT), peek(o + LIST));
+    for i in 0..n { let at = list + ITEM * i; if peek(at) == key.0 && peek(at + 8) == key.1 { return at; } }
+    0
+}
+fn let_go<S: Sys>(s: &S, kind: u64, value: u64) -> Result<(), Fault> {
+    if kind == T_STRING || kind == T_BLOB { give_back(value); }
+    if kind == T_UNKNOWN { release(s, value)?; }
+    Ok(())
+}
+/// Sets an item, whose value is the store's from now on.
+fn set<S: Sys>(s: &S, o: u64, key: (u64, u64), kind: u64, value: u64, size: u64) -> Answer {
+    let mut at = find(o, key);
+    let old = if at == 0 { (0, 0) } else { (peek(at + K_TYPE), peek(at + K_VALUE)) };
+    if at == 0 {
+        let n = peek(o + COUNT);
+        if n == peek(o + ROOM_FOR) {
+            let list = keep(ITEM * (2 * n + 8));
+            copy(list, peek(o + LIST), ITEM * n);
+            if n != 0 { give_back(peek(o + LIST)); }
+            poke(o + LIST, list);
+            poke(o + ROOM_FOR, 2 * n + 8);
+        }
+        at = peek(o + LIST) + ITEM * n;
+        poke(o + COUNT, n + 1);
+        poke(at, key.0);
+        poke(at + 8, key.1);
+    }
+    poke(at + K_TYPE, kind);
+    poke(at + K_VALUE, value);
+    poke(at + K_SIZE, size);
+    // The old value goes last, as an object's Release may come back here.
+    let_go(s, old.0, old.1)?;
+    Ok(S_OK)
+}
+fn remove<S: Sys>(s: &S, o: u64, at: u64) -> Result<(), Fault> {
+    let (kind, value, n) = (peek(at + K_TYPE), peek(at + K_VALUE), peek(o + COUNT));
+    copy(at, at + ITEM, peek(o + LIST) + ITEM * n - at - ITEM);
+    poke(o + COUNT, n - 1);
+    let_go(s, kind, value)
+}
+fn clear_all<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    while peek(o + COUNT) != 0 { remove(s, o, peek(o + LIST) + ITEM * (peek(o + COUNT) - 1))?; }
+    Ok(())
+}
+/// What goes with an object that has a store.
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    clear_all(s, o)?;
+    if peek(o + ROOM_FOR) != 0 { give_back(peek(o + LIST)); }
+    poke(o + ROOM_FOR, 0);
+    Ok(())
+}
+fn kept<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    let from = if size == 0 { 0 } else { s.span(at, size, READ)? };
+    let to = keep(size + 2);
+    copy(to, from, size);
+    Ok(to)
+}
+/// An item's value as a store keeps it: type, value and size; type 0 for what no store takes.
+fn from_variant<S: Sys>(s: &S, v: u64) -> Result<(u64, u64, u64), Fault> {
+    let (kind, at) = (s.r16(v)?, v + 8);
+    if kind == T_UINT32 { return Ok((kind, s.r32(at)?, 0)); }
+    if kind == T_UINT64 || kind == T_DOUBLE { return Ok((kind, s.r64(at)?, 0)); }
+    if kind == T_BLOB { let n = s.r32(at)?; return Ok((kind, kept(s, word(s, second(s, v))?, n)?, n)); }
+    if kind != T_GUID && kind != T_STRING && kind != T_UNKNOWN { return Ok((0, 0, 0)); }
+    let p = word(s, at)?;
+    if kind == T_UNKNOWN { add_ref(s, p)?; return Ok((kind, p, 0)); }
+    if p == 0 { return Ok((0, 0, 0)); }
+    if kind == T_GUID { let g = guid(s, p)?; return Ok((kind, g.0, g.1)); }
+    let n = 2 * s.length(p, 2)?;
+    Ok((kind, kept(s, p, n)?, n))
+}
+/// An item's value in a PROPVARIANT, which is the program's to clear.
+fn to_variant<S: Sys>(s: &S, at: u64, v: u64) -> Answer {
+    s.clear(v, variant_size(s))?;
+    let (kind, value, size) = (peek(at + K_TYPE), peek(at + K_VALUE), peek(at + K_SIZE));
+    if kind == T_UINT32 { s.w32(v + 8, value)?; }
+    else if kind == T_UINT64 || kind == T_DOUBLE { s.w64(v + 8, value)?; }
+    else if kind == T_UNKNOWN { add_ref(s, value)?; put_word(s, v + 8, value)?; }
+    else {
+        let p = allocated(s, at);
+        if p == 0 { return Ok(E_OUTOFMEMORY); }
+        if kind == T_BLOB { s.w32(v + 8, size)?; put_word(s, second(s, v), p)?; } else { put_word(s, v + 8, p)?; }
+    }
+    s.w16(v, kind)?;
+    Ok(S_OK)
+}
+/// A text with its zero, a blob or a GUID in memory that the program frees.
+fn allocated<S: Sys>(s: &S, at: u64) -> u64 {
+    let (kind, value, size) = (peek(at + K_TYPE), peek(at + K_VALUE), peek(at + K_SIZE));
+    let p = room(s, if kind == T_GUID { 16 } else { size + 2 });
+    if p == 0 { return 0; }
+    if kind == T_GUID { poke(p, value); poke(p + 8, size); return p; }
+    copy(p, value, size);
+    poke16(p + size, 0);
+    p
+}
+fn equal(at: u64, kind: u64, value: u64, size: u64) -> bool {
+    if peek(at + K_TYPE) != kind { return false; }
+    if kind == T_STRING || kind == T_BLOB { return peek(at + K_SIZE) == size && same(peek(at + K_VALUE), value, size); }
+    peek(at + K_VALUE) == value && (kind != T_GUID || peek(at + K_SIZE) == size)
+}
+/// Any store as one of Mast's, with a reference.
+fn store_of<S: Sys>(s: &S, p: u64) -> Answer {
+    let class = class_of(s, p)?;
+    if has_store(class) { add_ref(s, p)?; return Ok(p); }
+    let o = new(s, MF_ATTRIBUTES, OWN);
+    if o != 0 && failed(invoke(s, p, M_COPY_ALL, &[o])?) { release(s, o)?; return Ok(0); }
+    Ok(o)
+}
+
+pub fn MFCreateAttributes<S: Sys>(s: &S, to: u64, _count: u64) -> Answer { make(s, MF_ATTRIBUTES, to) }
+pub fn MFCreateMediaType<S: Sys>(s: &S, to: u64) -> Answer { make(s, MF_TYPE, to) }
+fn make<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    let o = new(s, class, OWN);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    put_word(s, to, o)?;
+    Ok(S_OK)
+}
+
+// IMFAttributes.
+
+pub fn MastMf_GetItem<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer {
+    let at = find(o, guid(s, key)?);
+    if at == 0 { return Ok(MF_E_ATTRIBUTENOTFOUND); }
+    if to == 0 { return Ok(S_OK); }
+    to_variant(s, at, to)
+}
+pub fn MastMf_GetItemType<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let at = find(o, guid(s, key)?);
+    if at == 0 { return Ok(MF_E_ATTRIBUTENOTFOUND); }
+    s.w32(to, peek(at + K_TYPE))?;
+    Ok(S_OK)
+}
+pub fn MastMf_CompareItem<S: Sys>(s: &S, o: u64, key: u64, v: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w32(to, 0)?;
+    let key = guid(s, key)?;
+    let (kind, value, size) = from_variant(s, v)?;
+    if kind == 0 { return Ok(S_OK); }
+    let at = find(o, key);
+    let is = at != 0 && equal(at, kind, value, size);
+    let_go(s, kind, value)?;
+    s.w32(to, if is { 1 } else { 0 })?;
+    Ok(S_OK)
+}
+/// Whether every item of `a` is in `b`; of those that only `a` has, with `common`, nothing is asked.
+fn within(a: u64, b: u64, common: bool) -> bool {
+    for i in 0..peek(a + COUNT) {
+        let x = peek(a + LIST) + ITEM * i;
+        let y = find(b, (peek(x), peek(x + 8)));
+        if y == 0 { if common { continue; } return false; }
+        if !equal(x, peek(y + K_TYPE), peek(y + K_VALUE), peek(y + K_SIZE)) { return false; }
+    }
+    true
+}
+pub fn MastMf_Compare<S: Sys>(s: &S, o: u64, theirs: u64, how: u64, to: u64) -> Answer {
+    if theirs == 0 || to == 0 { return Ok(E_POINTER); }
+    let how = how & 0xFFFFFFFF;
+    if how > 4 { return Ok(E_INVALIDARG); }
+    let t = store_of(s, theirs)?;
+    if t == 0 { return Ok(E_FAIL); }
+    let (n, m) = (peek(o + COUNT), peek(t + COUNT));
+    let is = match how {
+        0 => within(o, t, false),
+        1 => within(t, o, false),
+        2 => n == m && within(o, t, false),
+        3 => within(o, t, true),
+        _ => if n <= m { within(o, t, false) } else { within(t, o, false) },
+    };
+    release(s, t)?;
+    s.w32(to, if is { 1 } else { 0 })?;
+    Ok(S_OK)
+}
+/// The item of a key if it has a type, or the error.
+fn typed<S: Sys>(s: &S, o: u64, key: u64, kind: u64) -> Result<(u64, u64), Fault> {
+    let at = find(o, guid(s, key)?);
+    if at == 0 { return Ok((0, MF_E_ATTRIBUTENOTFOUND)); }
+    if peek(at + K_TYPE) != kind { return Ok((0, MF_E_INVALIDTYPE)); }
+    Ok((at, S_OK))
+}
+pub fn MastMf_GetUINT32<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, T_UINT32)?;
+    if at != 0 { s.w32(to, peek(at + K_VALUE))?; }
+    Ok(r)
+}
+fn get64<S: Sys>(s: &S, o: u64, key: u64, kind: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, kind)?;
+    if at != 0 { s.w64(to, peek(at + K_VALUE))?; }
+    Ok(r)
+}
+pub fn MastMf_GetUINT64<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer { get64(s, o, key, T_UINT64, to) }
+pub fn MastMf_GetDouble<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer { get64(s, o, key, T_DOUBLE, to) }
+pub fn MastMf_GetGUID<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, T_GUID)?;
+    if at != 0 { put_guid(s, to, (peek(at + K_VALUE), peek(at + K_SIZE)))?; }
+    Ok(r)
+}
+pub fn MastMf_GetStringLength<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, T_STRING)?;
+    if at != 0 { s.w32(to, peek(at + K_SIZE) / 2)?; }
+    Ok(r)
+}
+pub fn MastMf_GetString<S: Sys>(s: &S, o: u64, key: u64, to: u64, units: u64, length: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, T_STRING)?;
+    if at == 0 { return Ok(r); }
+    let n = peek(at + K_SIZE);
+    if units & 0xFFFFFFFF <= n / 2 { return Ok(TOO_SMALL); }
+    s.want32(length, n / 2)?;
+    s.give(to, peek(at + K_VALUE), n)?;
+    s.w16(to + n, 0)?;
+    Ok(S_OK)
+}
+fn get_allocated<S: Sys>(s: &S, o: u64, key: u64, kind: u64, to: u64, size: u64, unit: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, kind)?;
+    if at == 0 { return Ok(r); }
+    s.span(to, word_size(s, to), WRITE)?;
+    s.want32(size, peek(at + K_SIZE) / unit)?;
+    let p = allocated(s, at);
+    put_word(s, to, p)?;
+    Ok(if p == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastMf_GetAllocatedString<S: Sys>(s: &S, o: u64, key: u64, to: u64, length: u64) -> Answer { get_allocated(s, o, key, T_STRING, to, length, 2) }
+pub fn MastMf_GetAllocatedBlob<S: Sys>(s: &S, o: u64, key: u64, to: u64, size: u64) -> Answer { get_allocated(s, o, key, T_BLOB, to, size, 1) }
+pub fn MastMf_GetBlobSize<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, T_BLOB)?;
+    if at != 0 { s.w32(to, peek(at + K_SIZE))?; }
+    Ok(r)
+}
+pub fn MastMf_GetBlob<S: Sys>(s: &S, o: u64, key: u64, to: u64, size: u64, got: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, T_BLOB)?;
+    if at == 0 { return Ok(r); }
+    let n = peek(at + K_SIZE);
+    if size & 0xFFFFFFFF < n { return Ok(TOO_SMALL); }
+    s.want32(got, n)?;
+    if n != 0 { s.give(to, peek(at + K_VALUE), n)?; }
+    Ok(S_OK)
+}
+pub fn MastMf_GetUnknown<S: Sys>(s: &S, o: u64, key: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (at, r) = typed(s, o, key, T_UNKNOWN)?;
+    if at == 0 { return Ok(r); }
+    let p = peek(at + K_VALUE);
+    if p == 0 { put_word(s, to, 0)?; return Ok(E_NOINTERFACE); }
+    query_at(s, p, iid, to)
+}
+pub fn MastMf_SetItem<S: Sys>(s: &S, o: u64, key: u64, v: u64) -> Answer {
+    if v == 0 { return Ok(E_POINTER); }
+    let key = guid(s, key)?;
+    let (kind, value, size) = from_variant(s, v)?;
+    if kind == 0 { return Ok(MF_E_INVALIDTYPE); }
+    set(s, o, key, kind, value, size)
+}
+/// A key that isn't there is no error.
+pub fn MastMf_DeleteItem<S: Sys>(s: &S, o: u64, key: u64) -> Answer {
+    let at = find(o, guid(s, key)?);
+    if at != 0 { remove(s, o, at)?; }
+    Ok(S_OK)
+}
+pub fn MastMf_DeleteAllItems<S: Sys>(s: &S, o: u64) -> Answer { clear_all(s, o)?; Ok(S_OK) }
+pub fn MastMf_SetUINT32<S: Sys>(s: &S, o: u64, key: u64, v: u64) -> Answer { set(s, o, guid(s, key)?, T_UINT32, v & 0xFFFFFFFF, 0) }
+pub fn MastMf_SetUINT64<S: Sys>(s: &S, o: u64, key: u64, v: u64) -> Answer { set(s, o, guid(s, key)?, T_UINT64, v, 0) }
+pub fn MastMf_SetDouble<S: Sys>(s: &S, o: u64, key: u64, v: u64) -> Answer { set(s, o, guid(s, key)?, T_DOUBLE, v, 0) }
+pub fn MastMf_SetGUID<S: Sys>(s: &S, o: u64, key: u64, v: u64) -> Answer {
+    let (key, v) = (guid(s, key)?, guid(s, v)?);
+    set(s, o, key, T_GUID, v.0, v.1)
+}
+pub fn MastMf_SetString<S: Sys>(s: &S, o: u64, key: u64, text: u64) -> Answer {
+    if text == 0 { return Ok(E_INVALIDARG); }
+    let key = guid(s, key)?;
+    let n = 2 * s.length(text, 2)?;
+    set(s, o, key, T_STRING, kept(s, text, n)?, n)
+}
+pub fn MastMf_SetBlob<S: Sys>(s: &S, o: u64, key: u64, from: u64, size: u64) -> Answer {
+    let (key, size) = (guid(s, key)?, size & 0xFFFFFFFF);
+    if from == 0 && size != 0 { return Ok(E_INVALIDARG); }
+    set(s, o, key, T_BLOB, kept(s, from, size)?, size)
+}
+pub fn MastMf_SetUnknown<S: Sys>(s: &S, o: u64, key: u64, p: u64) -> Answer {
+    let key = guid(s, key)?;
+    add_ref(s, p)?;
+    set(s, o, key, T_UNKNOWN, p, 0)
+}
+/// Partial: another thread's LockStore waits, and its other calls don't, though each of them is whole by itself.
+pub fn MastMf_LockStore<S: Sys>(s: &S, o: u64) -> Answer {
+    while peek(o + OWNER) != 0 && peek(o + OWNER) != s.thread() { s.block(o + REST, 10000); }
+    poke(o + OWNER, s.thread());
+    poke(o + DEPTH, peek(o + DEPTH) + 1);
+    Ok(S_OK)
+}
+pub fn MastMf_UnlockStore<S: Sys>(s: &S, o: u64) -> Answer {
+    if peek(o + OWNER) != s.thread() { return Ok(E_UNEXPECTED); }
+    poke(o + DEPTH, peek(o + DEPTH) - 1);
+    if peek(o + DEPTH) == 0 { poke(o + OWNER, 0); }
+    Ok(S_OK)
+}
+pub fn MastMf_GetCount<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, peek(o + COUNT))?; Ok(S_OK) }
+pub fn MastMf_GetItemByIndex<S: Sys>(s: &S, o: u64, i: u64, key: u64, v: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if key == 0 { return Ok(E_POINTER); }
+    if i >= peek(o + COUNT) { return Ok(E_INVALIDARG); }
+    let at = peek(o + LIST) + ITEM * i;
+    put_guid(s, key, (peek(at), peek(at + 8)))?;
+    if v == 0 { Ok(S_OK) } else { to_variant(s, at, v) }
+}
+/// Copies `o`'s items into a store of Mast's.
+fn copy_items<S: Sys>(s: &S, o: u64, to: u64) -> Result<(), Fault> {
+    let mut i = 0;
+    while i < peek(o + COUNT) {
+        let at = peek(o + LIST) + ITEM * i;
+        let (key, kind, size) = ((peek(at), peek(at + 8)), peek(at + K_TYPE), peek(at + K_SIZE));
+        let mut value = peek(at + K_VALUE);
+        if kind == T_UNKNOWN { add_ref(s, value)?; }
+        if kind == T_STRING || kind == T_BLOB { let new = keep(size + 2); copy(new, value, size); value = new; }
+        set(s, to, key, kind, value, size)?;
+        i += 1;
+    }
+    Ok(())
+}
+pub fn copy_store<S: Sys>(s: &S, o: u64, to: u64) -> Result<(), Fault> { clear_all(s, to)?; copy_items(s, o, to) }
+pub fn MastMf_CopyAllItems<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if to == o { return Ok(S_OK); }
+    if has_store(class_of(s, to)?) { copy_store(s, o, to)?; return Ok(S_OK); }
+    let r = invoke(s, to, M_DELETE_ALL, &[])?;
+    if failed(r) { return Ok(r); }
+    let at = room(s, 40);
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    let (mut i, mut r) = (0, S_OK);
+    while !failed(r) && i < peek(o + COUNT) {
+        r = MastMf_GetItemByIndex(s, o, i, at, at + 16)?;
+        if !failed(r) { r = invoke(s, to, M_SET_ITEM, &[at, at + 16])?; crate::classes::PropVariantClear(s, at + 16)?; }
+        i += 1;
+    }
+    free(s, at);
+    Ok(r)
+}
+
+// IMFMediaType.
+
+pub fn MastMfType_GetMajorType<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let at = find(o, MT_MAJOR_TYPE);
+    if at == 0 { return Ok(MF_E_ATTRIBUTENOTFOUND); }
+    if peek(at + K_TYPE) != T_GUID { return Ok(MF_E_INVALIDTYPE); }
+    put_guid(s, to, (peek(at + K_VALUE), peek(at + K_SIZE)))?;
+    Ok(S_OK)
+}
+pub fn MastMfType_IsCompressedFormat<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w32(to, if number(o, MT_INDEPENDENT) == 0 { 1 } else { 0 })?;
+    Ok(S_OK)
+}
+/// Whether two stores have the same of one item, or both nothing.
+fn alike(a: u64, b: u64, key: (u64, u64)) -> bool {
+    let (x, y) = (find(a, key), find(b, key));
+    if x == 0 || y == 0 { return x == y; }
+    equal(x, peek(y + K_TYPE), peek(y + K_VALUE), peek(y + K_SIZE))
+}
+/// Which of the four parts that IsEqual looks at two types have in common.
+fn parts_alike(a: u64, b: u64) -> u64 {
+    let mut flags = 0;
+    if alike(a, b, MT_MAJOR_TYPE) { flags |= 1; }
+    if alike(a, b, MT_SUBTYPE) { flags |= 2; }
+    if alike(a, b, MT_USER_DATA) { flags |= 8; }
+    let (small, large) = if peek(a + COUNT) <= peek(b + COUNT) { (a, b) } else { (b, a) };
+    for i in 0..peek(small + COUNT) {
+        let at = peek(small + LIST) + ITEM * i;
+        let key = (peek(at), peek(at + 8));
+        if key != MT_USER_DATA && key != MT_RATE_MIN && key != MT_RATE_MAX && !alike(small, large, key) { return flags; }
+    }
+    flags | 4
+}
+/// The same of any two objects with IMFMediaType; 0 if one doesn't tell of itself.
+pub fn types_alike<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    let (x, y) = (store_of(s, a)?, store_of(s, b)?);
+    let flags = if x == 0 || y == 0 { 0 } else { parts_alike(x, y) };
+    release(s, x)?;
+    release(s, y)?;
+    Ok(flags)
+}
+pub fn MastMfType_IsEqual<S: Sys>(s: &S, o: u64, theirs: u64, to: u64) -> Answer {
+    if theirs == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w32(to, 0)?;
+    let t = store_of(s, theirs)?;
+    if t == 0 { return Ok(E_FAIL); }
+    let none = find(o, MT_MAJOR_TYPE) == 0 || find(t, MT_MAJOR_TYPE) == 0;
+    let flags = if none { 0 } else { parts_alike(o, t) };
+    release(s, t)?;
+    if none { return Ok(E_INVALIDARG); }
+    s.w32(to, flags)?;
+    Ok(if flags == 15 { S_OK } else { S_FALSE })
+}
+/// Partial: no type is given as one of DirectShow's structures.
+pub fn MastMfType_GetRepresentation<S: Sys>(s: &S, _o: u64, _which: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    Ok(MF_E_UNSUPPORTED_REPRESENTATION)
+}
+pub fn MastMfType_FreeRepresentation<S: Sys>(_s: &S, _o: u64, _which: u64, _at: u64) -> Answer { Ok(MF_E_UNSUPPORTED_REPRESENTATION) }
+
+// WAVEFORMATEX.
+
+/// A UINT32 of a store, 0 without.
+fn number(o: u64, key: (u64, u64)) -> u64 { let at = find(o, key); if at == 0 || peek(at + K_TYPE) != T_UINT32 { 0 } else { peek(at + K_VALUE) } }
+fn put_number<S: Sys>(s: &S, t: u64, r: u64, key: (u64, u64), v: u64) -> Answer { put_guid(s, r, key)?; invoke(s, t, M_SET_UINT32, &[r, v]) }
+fn put_id<S: Sys>(s: &S, t: u64, r: u64, key: (u64, u64), v: (u64, u64)) -> Answer { put_guid(s, r, key)?; put_guid(s, r + 16, v)?; invoke(s, t, M_SET_GUID, &[r, r + 16]) }
+
+const EXTENSIBLE: u64 = 0xFFFE;
+pub fn MFInitMediaTypeFromWaveFormatEx<S: Sys>(s: &S, t: u64, wave: u64, size: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    if t == 0 || wave == 0 { return Ok(E_POINTER); }
+    if size < 18 { return Ok(E_INVALIDARG); }
+    s.span(wave, size, READ)?;
+    if s.r16(wave + 16)? + 18 > size { return Ok(E_INVALIDARG); }
+    let r = room(s, 32);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut e = invoke(s, t, M_DELETE_ALL, &[])?;
+    if !failed(e) { e = wave_in(s, t, wave, r)?; }
+    free(s, r);
+    Ok(e)
+}
+fn wave_in<S: Sys>(s: &S, t: u64, wave: u64, r: u64) -> Answer {
+    let (tag, extra) = (s.r16(wave)?, s.r16(wave + 16)?);
+    let long = tag == EXTENSIBLE && extra >= 22;
+    let sub = if long { guid(s, wave + 24)? } else { (NUMBERED.0 << 32 | tag, NUMBERED.1) };
+    let mut e = put_id(s, t, r, MT_MAJOR_TYPE, TYPE_AUDIO)?;
+    if !failed(e) { e = put_id(s, t, r, MT_SUBTYPE, sub)?; }
+    if failed(e) { return Ok(e); }
+    put_number(s, t, r, MT_CHANNELS, s.r16(wave + 2)?)?;
+    put_number(s, t, r, MT_RATE, s.r32(wave + 4)?)?;
+    put_number(s, t, r, MT_BYTES_PER_SECOND, s.r32(wave + 8)?)?;
+    put_number(s, t, r, MT_BLOCK, s.r16(wave + 12)?)?;
+    put_number(s, t, r, MT_BITS, s.r16(wave + 14)?)?;
+    let plain = sub.1 == NUMBERED.1 && sub.0 >> 32 == NUMBERED.0 && (sub.0 & 0xFFFFFFFF == 1 || sub.0 & 0xFFFFFFFF == 3);
+    if plain { put_number(s, t, r, MT_INDEPENDENT, 1)?; }
+    if long {
+        let valid = s.r16(wave + 18)?;
+        if valid != 0 { put_number(s, t, r, MT_VALID_BITS, valid)?; }
+        put_number(s, t, r, MT_MASK, s.r32(wave + 20)?)?;
+    }
+    let head = if long { 40 } else { 18 };
+    let rest = 18 + extra - head;
+    if rest == 0 { return Ok(S_OK); }
+    put_guid(s, r, MT_USER_DATA)?;
+    invoke(s, t, M_SET_BLOB, &[r, wave + head, rest])
+}
+pub fn MFCreateWaveFormatExFromMFMediaType<S: Sys>(s: &S, t: u64, to: u64, size: u64, flags: u64) -> Answer {
+    if t == 0 || to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    s.want32(size, 0)?;
+    let o = store_of(s, t)?;
+    if o == 0 { return Ok(E_FAIL); }
+    let (major, sub) = (find(o, MT_MAJOR_TYPE), find(o, MT_SUBTYPE));
+    let audio = major != 0 && equal(major, T_GUID, TYPE_AUDIO.0, TYPE_AUDIO.1) && sub != 0 && peek(sub + K_TYPE) == T_GUID;
+    let (at, n) = if audio { wave_out(s, o, (peek(sub + K_VALUE), peek(sub + K_SIZE)), flags & 0xFFFFFFFF == 1) } else { (0, 0) };
+    release(s, o)?;
+    if !audio { return Ok(MF_E_INVALIDMEDIATYPE); }
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    put_word(s, to, at)?;
+    s.want32(size, n)?;
+    Ok(S_OK)
+}
+/// Whether a type needs the longer structure: its format has no number, or it says what the short one can't.
+fn needs_long(o: u64, sub: (u64, u64)) -> bool {
+    if sub.1 != NUMBERED.1 || sub.0 >> 32 != NUMBERED.0 || sub.0 & 0xFFFF0000 != 0 { return true; }
+    let valid = number(o, MT_VALID_BITS);
+    if valid != 0 && valid != number(o, MT_BITS) { return true; }
+    find(o, MT_MASK) != 0 && number(o, MT_PREFER_PLAIN) == 0
+}
+fn wave_out<S: Sys>(s: &S, o: u64, sub: (u64, u64), force: bool) -> (u64, u64) {
+    let long = force || needs_long(o, sub);
+    let user = find(o, MT_USER_DATA);
+    let extra = if user != 0 && peek(user + K_TYPE) == T_BLOB { peek(user + K_SIZE) & 0xFFFF } else { 0 };
+    let head = if long { 40 } else { 18 };
+    let (at, n) = (room(s, head + extra), head + extra);
+    if at == 0 { return (0, 0); }
+    let (channels, rate, bits) = (number(o, MT_CHANNELS), number(o, MT_RATE), number(o, MT_BITS));
+    let mut block = number(o, MT_BLOCK);
+    if block == 0 { block = channels * bits / 8; }
+    let mut each = number(o, MT_BYTES_PER_SECOND);
+    if each == 0 { each = block * rate; }
+    poke16(at, if long { EXTENSIBLE } else { sub.0 & 0xFFFF });
+    poke16(at + 2, channels);
+    poke32(at + 4, rate);
+    poke32(at + 8, each);
+    poke16(at + 12, block);
+    poke16(at + 14, bits);
+    poke16(at + 16, n - 18);
+    if long {
+        let valid = number(o, MT_VALID_BITS);
+        poke16(at + 18, if valid == 0 { bits } else { valid });
+        poke32(at + 20, number(o, MT_MASK));
+        poke(at + 24, sub.0);
+        poke(at + 32, sub.1);
+    }
+    if extra != 0 { copy(at + head, peek(user + K_VALUE), extra); }
+    (at, n)
+}

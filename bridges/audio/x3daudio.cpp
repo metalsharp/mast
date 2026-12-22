@@ -27,6 +27,10 @@ struct X3DAUDIO_EMITTER {
 struct X3DAUDIO_DSP_SETTINGS { float *matrix, *delays; UINT sources, speakers; float lpf_direct, lpf_reverb, reverb, doppler, angle, distance, emitter_velocity, listener_velocity; };
 struct Setup { UINT mask, speakers, center; float speed, unused; };
 #pragma pack(pop)
+MBI_STRUCTURE(Curve, "pack=1 points:ptr count:u32")
+MBI_STRUCTURE(X3DAUDIO_LISTENER, "pack=1 vectors:f32*12 cone:ptr")
+MBI_STRUCTURE(X3DAUDIO_EMITTER, "pack=1 cone:ptr vectors:f32*12 inner_radius:f32 inner_angle:f32 channels:u32 channel_radius:f32 azimuths:ptr volume:ptr>Curve lfe:ptr>Curve lpf_direct:ptr>Curve lpf_reverb:ptr>Curve reverb:ptr>Curve distance_scale:f32 doppler_scale:f32")
+MBI_STRUCTURE(X3DAUDIO_DSP_SETTINGS, "pack=1 matrix:ptr delays:ptr sources:u32 speakers:u32 lpf_direct:f32 lpf_reverb:f32 reverb:f32 doppler:f32 angle:f32 distance:f32 emitter_velocity:f32 listener_velocity:f32")
 static_assert(sizeof(Setup) == 20 && sizeof(X3DAUDIO_EMITTER) == 128 && sizeof(X3DAUDIO_LISTENER) == 56 && sizeof(X3DAUDIO_DSP_SETTINGS) == 56);
 
 constexpr UINT MATRIX = 1, DELAY = 2, LPF_DIRECT = 4, LPF_REVERB = 8, REVERB = 16, DOPPLER = 32, ZEROCENTER = 0x10000, REDIRECT_TO_LFE = 0x20000;
@@ -112,16 +116,16 @@ static void pan(UINT layout, UINT used, UINT channels, float x, float z, float s
 }
 void audio_pan(uint32_t mask, uint32_t channels, float x, float z, float spread, float *levels) { pan(mask, mask, channels, x, z, spread, levels); }
 
-HRESULT X3DAudioInitialize(UINT mask, float speed, BYTE *out) {
+static HRESULT X3DAudioInitialize(UINT mask, float speed, BYTE *out) {
     if (!out || !mask || !(speed >= 1.17549435e-38f)) return E_INVALIDARG;
     Setup h = { mask, static_cast<UINT>(__builtin_popcount(mask)), NO_CHANNEL, speed, 0 };
     if (mask & 0x4) h.center = static_cast<UINT>(__builtin_popcount(mask & 0x3));
     memcpy(out, &h, sizeof h);
     return S_OK;
 }
-void X3DAudioInitialize17(UINT mask, float speed, BYTE *out) { X3DAudioInitialize(mask, speed, out); }
+static void X3DAudioInitialize17(UINT mask, float speed, BYTE *out) { X3DAudioInitialize(mask, speed, out); }
 
-void X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT flags, X3DAUDIO_DSP_SETTINGS *out) {
+static void X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT flags, mbi::io<X3DAUDIO_DSP_SETTINGS> out) {
     if (!handle || !l || !e || !out) return;
     Setup h;
     memcpy(&h, handle, sizeof h);
@@ -186,3 +190,7 @@ void X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3D
         out->doppler = e->doppler_scale > 0 ? (h.speed + vl) / (h.speed + ve) : 1;
     }
 }
+
+mbi_export x3daudio_initialize(bool gives) { return gives ? MBI_EXPORT_C(X3DAudioInitialize, X3DAudioInitialize) : MBI_EXPORT_C(X3DAudioInitialize, X3DAudioInitialize17); }
+mbi_export x3daudio_calculate() { return MBI_EXPORT_C(X3DAudioCalculate, X3DAudioCalculate); }
+std::vector<mbi_structure> x3daudio_structures() { return { mbi::structure<Curve>, mbi::structure<X3DAUDIO_LISTENER>, mbi::structure<X3DAUDIO_EMITTER>, mbi::structure<X3DAUDIO_DSP_SETTINGS> }; }

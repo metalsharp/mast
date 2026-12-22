@@ -27,6 +27,8 @@ pub const LINKS: u64 = 72;
 pub const TLS_NUMBER: u64 = 80;
 /// Which modules it imports from: a kept list that ends with a zero.
 pub const NEEDS: u64 = 88;
+/// Its entry in the lists of a 32-bit program's PEB, see `narrow_process`.
+pub const LINKS32: u64 = 96;
 const RECORD: u64 = 128;
 const MOST: u64 = 1024;
 
@@ -34,6 +36,8 @@ const STARTED: u64 = 1;
 const STARTING: u64 = 2;
 const PINNED: u64 = 4;
 const QUIET: u64 = 8;
+const NO_CODE: u64 = 32; // a program that another loaded, or a file loaded as data
+const DATA: u64 = 64; // which no name leads to
 pub const SYSTEM: u64 = 16;
 
 pub const ATTACH: u64 = 1;
@@ -86,7 +90,7 @@ pub fn loaded<S: Sys>(s: &S, wanted: Wide) -> Option<u64> {
     let mut i = 0u64;
     while i < s.p(MODULE_COUNT) {
         let m = nth(s, i);
-        if text::same(if whole { full_path(m) } else { name(m) }, compared) { return Some(m); }
+        if peek(m + STATE) & DATA == 0 && text::same(if whole { full_path(m) } else { name(m) }, compared) { return Some(m); }
         i += 1;
     }
     None
@@ -193,8 +197,10 @@ fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
     match pe::read_headers(s, file) {
         Ok((h, _)) => {
             let why: &[u8] = match h.machine {
+                0x8664 if s.narrow() => b" is for 64-bit programs, and this process is a 32-bit one",
+                0x14C if s.narrow() => b"",
+                0x14C if s.p(MODULE_COUNT) != 0 => b" is for 32-bit programs, and this process is a 64-bit one",
                 0x8664 => if h.managed { b" is a .NET program, which Mast runs from M7 on" } else { b"" },
-                0x14C => b" is for 32-bit x86, which Mast runs from M6 on",
                 0xAA64 => b" is for ARM64, which Mast runs from M6 on",
                 _ => b" is for a processor that Mast doesn't run",
             };
@@ -207,7 +213,8 @@ fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
         Err(_) => {}
     }
     let m = enter_file(s, at, file)?;
-    poke(m + STATE, if system { SYSTEM } else { 0 });
+    // One of Mast's own, also when it is named by its whole path.
+    if system || found.root == s.p(ROOT_SYSTEM) { poke(m + STATE, peek(m + STATE) | SYSTEM); }
     Ok(m)
 }
 
@@ -221,7 +228,10 @@ fn enter_file<S: Sys>(s: &S, at: Wide, file: u64) -> Result<u64, u64> {
     let m = keep(RECORD);
     poke(m + BASE, base);
     poke(m + SIZE, round_up(h.size, 4096));
-    poke(m + ENTRY, if h.entry == 0 { 0 } else { base + h.entry });
+    // A program that another one loads is there for its resources and exports: none of its code runs.
+    let other = s.p(MODULE_COUNT) != 0 && !h.library;
+    poke(m + ENTRY, if h.entry == 0 || other { 0 } else { base + h.entry });
+    if other { poke(m + STATE, NO_CODE); }
     let kept = keep_wide(at);
     poke(m + PATH, kept.at);
     poke(m + PATH + 8, kept.count);
@@ -252,6 +262,7 @@ fn link<S: Sys>(s: &S, m: u64) {
     unicode(e + 0x58, text_at + 2 * (full_path(m).count - name(m).count), name(m).count);
     poke32(e + 0x68, if s.p(MODULE_COUNT) == 1 { 0x4000 } else { 0x4004 });
     poke16(e + 0x6C, 1);
+    if s.narrow() { crate::narrow_process::link(s, m); }
 }
 fn append(list: u64, entry: u64) {
     let last = peek(list + 8);
@@ -275,6 +286,14 @@ pub fn unicode(at: u64, text: u64, count: u64) {
 
 /// Loads a DLL and what it needs, without running any of its code.
 fn bring<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, u64> {
+    // The system's DLLs of a 32-bit program are those of SysWOW64 whatever it does with its files.
+    let plain = s.t(PLAIN_FILES);
+    s.set_t(PLAIN_FILES, 0);
+    let r = bring_in(s, wanted, from, depth);
+    s.set_t(PLAIN_FILES, plain);
+    r
+}
+fn bring_in<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, u64> {
     match loaded(s, wanted) { Some(m) => { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
     if depth > 64 { return Err(DLL_NOT_FOUND); }
     let wanted = with_extension(s, api_set(s, wanted));
@@ -318,6 +337,8 @@ fn bind<S: Sys>(s: &S, m: u64, depth: u64) -> Result<(), u64> {
     let (start, size) = i.directory(s, pe::IMPORTS);
     if start == 0 || size == 0 { return Ok(()); }
     let mut needs = Buffer::new(s);
+    let word = i.word(s);
+    let top = 8 * word - 1;
     let folder = if peek(m + STATE) & SYSTEM != 0 { NONE } else { let p = full_path(m); p.first(p.after_last(92)) };
     let mut at = start;
     loop {
@@ -336,9 +357,10 @@ fn bind<S: Sys>(s: &S, m: u64, depth: u64) -> Result<(), u64> {
         needs.u64(other);
         let mut k = 0u64;
         loop {
-            let entry = peek(i.at(s, (if lookup != 0 { lookup } else { table }) + 8 * k, 8)?);
+            let from = i.at(s, (if lookup != 0 { lookup } else { table }) + word * k, word)?;
+            let entry = if word == 4 { peek32(from) } else { peek(from) };
             if entry == 0 { break; }
-            let target = if entry >> 63 != 0 { by_number(s, other, entry & 0xFFFF, depth) } else {
+            let target = if entry >> (top as u32) != 0 { by_number(s, other, entry & 0xFFFF, depth) } else {
                 let (name_at, count) = i.text(s, (entry & 0x7FFFFFFF) + 2)?;
                 by_name(s, other, name_at, count, depth)
             };
@@ -346,7 +368,7 @@ fn bind<S: Sys>(s: &S, m: u64, depth: u64) -> Result<(), u64> {
                 Ok(address) => address,
                 Err(e) => {
                     let mut missing = Buffer::new(s);
-                    if entry >> 63 != 0 { missing.ascii(b"number "); missing.number(entry & 0xFFFF, true); } else {
+                    if entry >> (top as u32) != 0 { missing.ascii(b"number "); missing.number(entry & 0xFFFF, true); } else {
                         let (name_at, count) = i.text(s, (entry & 0x7FFFFFFF) + 2)?;
                         missing.wide(text::widen(s, text::ANSI, name_at, count).0);
                     }
@@ -362,9 +384,9 @@ fn bind<S: Sys>(s: &S, m: u64, depth: u64) -> Result<(), u64> {
                     return Err(if e == DLL_NOT_FOUND { e } else { ENTRYPOINT_NOT_FOUND });
                 }
             };
-            let slot = table + 8 * k;
-            i.at(s, slot, 8)?;
-            poke(i.base + slot, address);
+            let slot = table + word * k;
+            i.at(s, slot, word)?;
+            if word == 4 { poke32(i.base + slot, address); } else { poke(i.base + slot, address); }
             k += 1;
         }
         at += 20;
@@ -407,56 +429,57 @@ pub fn own<S: Sys>(s: &S, m: u64, name: &[u8]) -> u64 {
 /// Gives a module with thread-local storage its number and the thread its block.
 fn tls<S: Sys>(s: &S, m: u64) -> Result<(), u64> {
     let i = image(m);
-    let (start, size) = i.directory(s, pe::TLS);
-    if start == 0 || size < 40 || peek(m + TLS_NUMBER) != 0 { return Ok(()); }
-    let d = i.at(s, start, 40)?;
+    if peek(m + TLS_NUMBER) != 0 || peek(m + STATE) & NO_CODE != 0 { return Ok(()); }
+    let Some((_, _, index, _, _)) = i.storage(s) else { return Ok(()); };
     let number = s.p(TLS_USED);
     s.set_p(TLS_USED, number + 1);
     poke(m + TLS_NUMBER, number + 1);
-    match s.w32(peek(d + 16), number) { Ok(()) => {}, Err(_) => return Err(INVALID_IMAGE_FORMAT) }
+    match s.w32(index, number) { Ok(()) => {}, Err(_) => return Err(INVALID_IMAGE_FORMAT) }
     // Every thread that runs gets the module's storage, not only the one that loads it.
     let mut t = s.p(THREADS);
-    if t == 0 { return tls_block(s, m, s.t(TEB), true); }
-    while t != 0 { tls_block(s, m, peek(t + TEB), true)?; t = peek(t + NEXT_THREAD); }
+    if t == 0 { return tls_block(s, m, s.thread(), true); }
+    while t != 0 { tls_block(s, m, t, true)?; t = peek(t + NEXT_THREAD); }
     Ok(())
 }
 
-/// A thread's copy of a module's thread-local storage, in the array of the TEB at `teb`. `grow` says that the
+/// A thread's copy of a module's thread-local storage, in the array of the TEB of the thread at `t`. `grow` says that the
 /// module's number is new, so that the array may need room for it.
-fn tls_block<S: Sys>(s: &S, m: u64, teb: u64, grow: bool) -> Result<(), u64> {
+fn tls_block<S: Sys>(s: &S, m: u64, t: u64, grow: bool) -> Result<(), u64> {
     let number = peek(m + TLS_NUMBER) - 1;
     let i = image(m);
-    let (start, _) = i.directory(s, pe::TLS);
-    let d = i.at(s, start, 40)?;
-    let (from, until, zeros) = (peek(d), peek(d + 8), peek32(d + 32));
+    let Some((from, until, _, _, zeros)) = i.storage(s) else { return Err(INVALID_IMAGE_FORMAT); };
+    let word = if s.narrow() { 4u64 } else { 8 };
     if until < from || until - from > i.size || zeros > 0x7FFFFFFF { return Err(INVALID_IMAGE_FORMAT); }
     // The array grows by sixteen. Windows too leaves the old one to threads that still read it.
-    let old = peek(teb + 0x58);
+    let old = tls_array(s, t);
     if grow && number & 15 == 0 {
-        let new = crate::process::guest_keep(s, 8 * (number + 16));
+        let new = crate::process::guest_keep(s, word * (number + 16));
         if new == 0 { return Err(NO_MEMORY); }
-        if old != 0 { copy(new, old, 8 * number); }
-        poke(teb + 0x58, new);
+        if old != 0 { copy(new, old, word * number); }
+        set_tls_array(s, t, new);
     }
     let block = crate::process::guest_keep(s, until - from + zeros + 16);
     if block == 0 { return Err(NO_MEMORY); }
     match s.span(from, until - from, READ) { Ok(at) => copy(block, at, until - from), Err(_) => return Err(INVALID_IMAGE_FORMAT) }
-    poke(peek(teb + 0x58) + 8 * number, block);
+    let place = tls_array(s, t) + word * number;
+    if word == 4 { poke32(place, block); } else { poke(place, block); }
     Ok(())
 }
+/// A thread's array of blocks, which compiled code finds in the TEB.
+fn tls_array<S: Sys>(s: &S, t: u64) -> u64 { if s.narrow() { peek32(peek(t + TEB32) + 0x2C) } else { peek(peek(t + TEB) + 0x58) } }
+fn set_tls_array<S: Sys>(s: &S, t: u64, at: u64) { if s.narrow() { poke32(peek(t + TEB32) + 0x2C, at); } else { poke(peek(t + TEB) + 0x58, at); } }
 
 /// A new thread's storage of each module that has it, before it runs.
 pub fn thread_storage<S: Sys>(s: &S) -> Result<(), u64> {
     let used = s.p(TLS_USED);
     if used == 0 { return Ok(()); }
-    let teb = s.t(TEB);
     let array = crate::process::guest_keep(s, 8 * round_up(used, 16));
     if array == 0 { return Err(NO_MEMORY); }
-    poke(teb + 0x58, array);
+    set_tls_array(s, s.thread(), array);
     let mut i = 0u64;
     while i < s.p(MODULE_COUNT) {
         let m = nth(s, i);
-        if peek(m + TLS_NUMBER) != 0 { tls_block(s, m, teb, false)?; }
+        if peek(m + TLS_NUMBER) != 0 { tls_block(s, m, s.thread(), false)?; }
         i += 1;
     }
     Ok(())
@@ -480,15 +503,15 @@ pub fn thread_calls<S: Sys>(s: &S, reason: u64) -> Result<(), Fault> {
 }
 
 fn tls_calls<S: Sys>(s: &S, m: u64, reason: u64) -> Result<(), Fault> {
-    if peek(m + TLS_NUMBER) == 0 { return Ok(()); }
+    if peek(m + TLS_NUMBER) == 0 || peek(m + STATE) & NO_CODE != 0 { return Ok(()); }
     let i = image(m);
-    let (start, _) = i.directory(s, pe::TLS);
-    let mut list = s.r64(i.base + start + 24)?;
+    let Some((_, _, _, callbacks, _)) = i.storage(s) else { return Ok(()); };
+    let mut list = callbacks;
     while list != 0 {
-        let function = s.r64(list)?;
+        let function = if s.narrow() { s.r32(list)? } else { s.r64(list)? };
         if function == 0 { break; }
         s.call(function, &[i.base, reason, 0])?;
-        list += 8;
+        list += if s.narrow() { 4 } else { 8 };
     }
     Ok(())
 }
@@ -506,6 +529,7 @@ fn start<S: Sys>(s: &S, m: u64, fixed: bool) -> Result<bool, Fault> {
     if m == nth(s, 0) { return Ok(true); }
     let loader = peek(s.p(PEB) + 0x18);
     if peek(m + LINKS) != 0 { append(loader + 0x30, peek(m + LINKS) + 0x20); }
+    if s.narrow() { crate::narrow_process::started(s, m); }
     poke(m + STATE, peek(m + STATE) & !STARTING | STARTED);
     // A C++ runtime of Mast's has its vftables and types filled.
     if peek(m + STATE) & SYSTEM != 0 { crate::cxxlib::prepare(s, m); crate::com::prepare(s, m); crate::comobj::prepare(s, m); crate::crt::prepare(s, m); return Ok(true); }
@@ -521,6 +545,7 @@ pub fn program<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
     poke(m + REFERENCES, 1);
     poke(m + STATE, PINNED);
     poke(s.p(PEB) + 0x10, peek(m + BASE));
+    if s.narrow() { crate::narrow_process::image(s, peek(m + BASE)); }
     // ntdll and kernel32 are in every process, also one that imports neither.
     for library in [ascii(s, b"ntdll.dll"), ascii(s, b"kernelbase.dll"), ascii(s, b"kernel32.dll")].iter() {
         let other = bring(s, *library, NONE, 0)?;
@@ -549,6 +574,22 @@ pub fn begin<S: Sys>(s: &S, m: u64) -> Result<u64, Fault> {
     Ok(0)
 }
 
+/// LoadLibraryEx for the data alone: the file is mapped, for any processor, and neither what it imports is loaded nor any
+/// of its code run. No other name leads to it. One that is loaded as a module is given as that.
+pub fn load_data<S: Sys>(s: &S, wanted: Wide) -> Result<u64, u64> {
+    match loaded(s, wanted) { Some(m) => { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
+    let wanted = with_extension(s, wanted);
+    let Some((at, _)) = search(s, wanted, NONE) else { return Err(DLL_NOT_FOUND); };
+    let spot = path::resolve(s, at)?;
+    let found = file::find(s, spot.drive, spot.path)?;
+    let file = s.open(found.root, found.path, O_READ).map_err(from_host)?;
+    let m = enter_file(s, at, file)?;
+    poke(m + ENTRY, 0);
+    poke(m + STATE, NO_CODE | DATA);
+    poke(m + REFERENCES, 1);
+    Ok(m)
+}
+
 /// LoadLibrary: the module, or a status.
 pub fn load<S: Sys>(s: &S, wanted: Wide) -> Result<Result<u64, u64>, Fault> {
     let before = s.p(MODULE_COUNT);
@@ -558,6 +599,11 @@ pub fn load<S: Sys>(s: &S, wanted: Wide) -> Result<Result<u64, u64>, Fault> {
     while i < s.p(MODULE_COUNT) {
         match tls(s, nth(s, i)) { Ok(()) => {}, Err(e) => { drop(s, m); return Ok(Err(e)); } }
         i += 1;
+    }
+    // LdrRegisterDllNotification's functions hear of each before its code runs, and before one goes.
+    if crate::loader_lock::heard(s) {
+        let mut i = before;
+        while i < s.p(MODULE_COUNT) { crate::loader_lock::tell(s, 1, nth(s, i))?; i += 1; }
     }
     if !start(s, m, false)? {
         poke(m + STATE, peek(m + STATE) & !STARTED);
@@ -585,6 +631,7 @@ pub fn unload<S: Sys>(s: &S, m: u64) -> Result<(), Fault> {
     let kept = list;
     while list != 0 && peek(list) != 0 { unload(s, peek(list))?; list += 8; }
     if kept != 0 { give_back(kept); }
+    if peek(m + STATE) & (SYSTEM | PINNED) == 0 && crate::loader_lock::heard(s) { crate::loader_lock::tell(s, 2, m)?; }
     drop(s, m);
     Ok(())
 }
@@ -600,6 +647,7 @@ fn drop<S: Sys>(s: &S, m: u64) {
     s.set_p(MODULE_COUNT, count - 1);
     let e = peek(m + LINKS);
     if e != 0 { unlink(e); unlink(e + 0x10); unlink(e + 0x20); crate::heap::free(s, s.p(HEAP), e); }
+    if s.narrow() { crate::narrow_process::unlink(s, m); }
     vm::drop_image(s, peek(m + BASE));
     give_back(peek(m + PATH));
     if peek(m + NEEDS) != 0 { give_back(peek(m + NEEDS)); }

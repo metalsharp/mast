@@ -8,16 +8,22 @@
 
 struct WICRect { int32_t X, Y, Width, Height; };
 struct WICBitmapPattern { uint64_t Position; ULONG Length; BYTE *Pattern, *Mask; BOOL EndOfStream; };
+MBI_STRUCTURE(WICBitmapPattern, "position:u64 length:u32 pattern:ptr mask:ptr end:i32")
 struct WICImageParameters { UINT PixelFormat[2]; float DpiX, DpiY, Top, Left; UINT PixelWidth, PixelHeight; };
+struct PropertyList { uint32_t count; void *at; };
+MBI_STRUCTURE(PropertyList, "count:u32 at:ptr")
 struct PROPVARIANT {
     uint16_t vt, reserved[3];
     union {
         uint8_t bVal; int8_t cVal; uint16_t uiVal; int16_t iVal; uint32_t ulVal; int32_t lVal; uint64_t uhVal; int64_t hVal; float fltVal; double dblVal; int16_t boolVal;
         char *pszVal; WCHAR *pwszVal; IUnknown *punkVal; void *pointer;
-        struct { uint32_t count; void *at; } list;
+        PropertyList list;
     };
 };
+// Text, an object, counted bytes or numbers, and else a value of up to 8 bytes.
+MBI_STRUCTURE(PROPVARIANT, "vt:u16 reserved:u16*3 value:union:ptr@vt=8,30,31|object:IUnknown@vt=13|PropertyList@vt=65,4098,4099,4100,4101,4102,4103,4104,4106,4107,4112,4113,4114,4115,4116,4117,4126,4127,4160,4168|u64")
 struct PROPBAG2 { DWORD dwType; uint16_t vt; uint16_t cfType; DWORD dwHint; WCHAR *pstrName; GUID clsid; };
+MBI_STRUCTURE(PROPBAG2, "type:u32 vt:u16 format:u16 hint:u32 name:ptr clsid:u32*4")
 static_assert(sizeof(PROPVARIANT) == 24 && sizeof(PROPBAG2) == 40 && sizeof(WICBitmapPattern) == 40);
 enum : uint16_t { VT_EMPTY = 0, VT_NULL = 1, VT_I2 = 2, VT_I4 = 3, VT_R4 = 4, VT_R8 = 5, VT_BSTR = 8, VT_BOOL = 11, VT_UNKNOWN = 13, VT_I1 = 16, VT_UI1 = 17, VT_UI2 = 18, VT_UI4 = 19, VT_I8 = 20, VT_UI8 = 21, VT_LPSTR = 30, VT_LPWSTR = 31, VT_BLOB = 65, VT_VECTOR = 0x1000, VT_ARRAY = 0x2000 };
 
@@ -29,6 +35,12 @@ constexpr HRESULT WINCODEC_ERR_WRONGSTATE = hr(0x88982F04), WINCODEC_ERR_VALUEOU
     WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT = hr(0x88982F80), WINCODEC_ERR_UNSUPPORTEDOPERATION = hr(0x88982F81), WINCODEC_ERR_INSUFFICIENTBUFFER = hr(0x88982F8C), WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE = hr(0x88982F8E),
     WINCODEC_ERR_INVALIDQUERYREQUEST = hr(0x88982F90), INTSAFE_E_ARITHMETIC_OVERFLOW = hr(0x80070216), DISP_E_TYPEMISMATCH = hr(0x80020005);
 
+// GDI's BITMAP and ICONINFO.
+struct GdiBitmap { int32_t type, width, height, stride; uint16_t planes, bits; void *at; };
+MBI_STRUCTURE(GdiBitmap, "type:i32 width:i32 height:i32 stride:i32 planes:u16 bits:u16 at:ptr")
+struct GdiIcon { int32_t icon; uint32_t x, y; HANDLE mask, color; };
+MBI_STRUCTURE(GdiIcon, "icon:i32 x:u32 y:u32 mask:handle color:handle")
+
 MBI_FORWARD(IPropertyBag2) MBI_FORWARD(IEnumUnknown) MBI_FORWARD(IEnumString)
 MBI_FORWARD(IWICPalette) MBI_FORWARD(IWICBitmapSource) MBI_FORWARD(IWICFormatConverter) MBI_FORWARD(IWICBitmapScaler) MBI_FORWARD(IWICBitmapClipper) MBI_FORWARD(IWICBitmapFlipRotator)
 MBI_FORWARD(IWICBitmapLock) MBI_FORWARD(IWICBitmap) MBI_FORWARD(IWICColorContext) MBI_FORWARD(IWICColorTransform) MBI_FORWARD(IWICFastMetadataEncoder) MBI_FORWARD(IWICStream)
@@ -38,20 +50,20 @@ MBI_FORWARD(IWICBitmapEncoderInfo) MBI_FORWARD(IWICBitmapDecoderInfo) MBI_FORWAR
 MBI_FORWARD(IWICImageEncoder)
 
 struct IPropertyBag2 : IUnknown {
-    virtual HRESULT Read(ULONG count, const PROPBAG2 *which, void *errors, PROPVARIANT *values, HRESULT *results) = 0;
-    virtual HRESULT Write(ULONG count, const PROPBAG2 *which, const PROPVARIANT *values) = 0;
+    virtual HRESULT Read(ULONG count, mbi::in<PROPBAG2, mbi::times(1)> which, void *errors, mbi::out<PROPVARIANT, mbi::times(1)> values, HRESULT *results) = 0;
+    virtual HRESULT Write(ULONG count, mbi::in<PROPBAG2, mbi::times(1)> which, mbi::in<PROPVARIANT, mbi::times(1)> values) = 0;
     virtual HRESULT CountProperties(ULONG *count) = 0;
-    virtual HRESULT GetPropertyInfo(ULONG first, ULONG count, PROPBAG2 *out, ULONG *actual) = 0;
+    virtual HRESULT GetPropertyInfo(ULONG first, ULONG count, mbi::out<PROPBAG2, mbi::times(2)> out, ULONG *actual) = 0;
     virtual HRESULT LoadObject(const WCHAR *name, DWORD hint, IUnknown *object, void *errors) = 0;
 };
 struct IEnumUnknown : IUnknown {
-    virtual HRESULT Next(ULONG count, IUnknown **out, ULONG *fetched) = 0;
+    virtual HRESULT Next(ULONG count, mbi::out<IUnknown *, mbi::times(1)> out, ULONG *fetched) = 0;
     virtual HRESULT Skip(ULONG count) = 0;
     virtual HRESULT Reset() = 0;
     virtual HRESULT Clone(IEnumUnknown **out) = 0;
 };
 struct IEnumString : IUnknown {
-    virtual HRESULT Next(ULONG count, WCHAR **out, ULONG *fetched) = 0;
+    virtual HRESULT Next(ULONG count, mbi::out<WCHAR *, mbi::times(1)> out, ULONG *fetched) = 0;
     virtual HRESULT Skip(ULONG count) = 0;
     virtual HRESULT Reset() = 0;
     virtual HRESULT Clone(IEnumString **out) = 0;
@@ -77,7 +89,7 @@ struct IWICBitmapSource : IUnknown {
     virtual HRESULT GetPixelFormat(GUID *format) = 0;
     virtual HRESULT GetResolution(double *x, double *y) = 0;
     virtual HRESULT CopyPalette(IWICPalette *palette) = 0;
-    virtual HRESULT CopyPixels(const WICRect *part, UINT stride, UINT size, BYTE *to) = 0;
+    virtual HRESULT CopyPixels(const WICRect *part, UINT stride, UINT size, mbi::out<BYTE, mbi::times(3)> to) = 0;
 };
 struct IWICFormatConverter : IWICBitmapSource {
     virtual HRESULT Initialize(IWICBitmapSource *source, const GUID &format, UINT dither, IWICPalette *palette, double threshold, UINT translate) = 0;
@@ -89,7 +101,7 @@ struct IWICBitmapFlipRotator : IWICBitmapSource { virtual HRESULT Initialize(IWI
 struct IWICBitmapLock : IUnknown {
     virtual HRESULT GetSize(UINT *width, UINT *height) = 0;
     virtual HRESULT GetStride(UINT *stride) = 0;
-    virtual HRESULT GetDataPointer(UINT *size, BYTE **at) = 0;
+    virtual HRESULT GetDataPointer(UINT *size, mbi::out<BYTE *> at) = 0;
     virtual HRESULT GetPixelFormat(GUID *format) = 0;
 };
 struct IWICBitmap : IWICBitmapSource {
@@ -119,7 +131,7 @@ struct IWICStream : IStream {
 struct IWICMetadataQueryReader : IUnknown {
     virtual HRESULT GetContainerFormat(GUID *format) = 0;
     virtual HRESULT GetLocation(UINT room, WCHAR *to, UINT *actual) = 0;
-    virtual HRESULT GetMetadataByName(const WCHAR *name, PROPVARIANT *value) = 0;
+    virtual HRESULT GetMetadataByName(const WCHAR *name, mbi::io<PROPVARIANT> value) = 0;
     virtual HRESULT GetEnumerator(IEnumString **out) = 0;
 };
 struct IWICMetadataQueryWriter : IWICMetadataQueryReader {
@@ -130,7 +142,7 @@ struct IWICBitmapEncoder : IUnknown {
     virtual HRESULT Initialize(IStream *stream, UINT cache) = 0;
     virtual HRESULT GetContainerFormat(GUID *format) = 0;
     virtual HRESULT GetEncoderInfo(IWICBitmapEncoderInfo **out) = 0;
-    virtual HRESULT SetColorContexts(UINT count, void *const *contexts) = 0;
+    virtual HRESULT SetColorContexts(UINT count, mbi::in<IWICColorContext *, mbi::times(1)> contexts) = 0;
     virtual HRESULT SetPalette(IWICPalette *palette) = 0;
     virtual HRESULT SetThumbnail(IWICBitmapSource *source) = 0;
     virtual HRESULT SetPreview(IWICBitmapSource *source) = 0;
@@ -143,7 +155,7 @@ struct IWICBitmapFrameEncode : IUnknown {
     virtual HRESULT SetSize(UINT width, UINT height) = 0;
     virtual HRESULT SetResolution(double x, double y) = 0;
     virtual HRESULT SetPixelFormat(GUID *format) = 0;
-    virtual HRESULT SetColorContexts(UINT count, void *const *contexts) = 0;
+    virtual HRESULT SetColorContexts(UINT count, mbi::in<IWICColorContext *, mbi::times(1)> contexts) = 0;
     virtual HRESULT SetPalette(IWICPalette *palette) = 0;
     virtual HRESULT SetThumbnail(IWICBitmapSource *source) = 0;
     virtual HRESULT WritePixels(UINT lines, UINT stride, UINT size, const BYTE *from) = 0;
@@ -159,20 +171,20 @@ struct IWICBitmapDecoder : IUnknown {
     virtual HRESULT CopyPalette(IWICPalette *palette) = 0;
     virtual HRESULT GetMetadataQueryReader(IWICMetadataQueryReader **out) = 0;
     virtual HRESULT GetPreview(IWICBitmapSource **out) = 0;
-    virtual HRESULT GetColorContexts(UINT count, void *const *contexts, UINT *actual) = 0;
+    virtual HRESULT GetColorContexts(UINT count, mbi::in<IWICColorContext *, mbi::times(1)> contexts, UINT *actual) = 0;
     virtual HRESULT GetThumbnail(IWICBitmapSource **out) = 0;
     virtual HRESULT GetFrameCount(UINT *count) = 0;
     virtual HRESULT GetFrame(UINT index, IWICBitmapFrameDecode **out) = 0;
 };
 struct IWICBitmapSourceTransform : IUnknown {
-    virtual HRESULT CopyPixels(const WICRect *part, UINT width, UINT height, const GUID *format, UINT transform, UINT stride, UINT size, BYTE *to) = 0;
+    virtual HRESULT CopyPixels(const WICRect *part, UINT width, UINT height, const GUID *format, UINT transform, UINT stride, UINT size, mbi::out<BYTE, mbi::times(7)> to) = 0;
     virtual HRESULT GetClosestSize(UINT *width, UINT *height) = 0;
     virtual HRESULT GetClosestPixelFormat(GUID *format) = 0;
     virtual HRESULT DoesSupportTransform(UINT transform, BOOL *does) = 0;
 };
 struct IWICBitmapFrameDecode : IWICBitmapSource {
     virtual HRESULT GetMetadataQueryReader(IWICMetadataQueryReader **out) = 0;
-    virtual HRESULT GetColorContexts(UINT count, void *const *contexts, UINT *actual) = 0;
+    virtual HRESULT GetColorContexts(UINT count, mbi::in<IWICColorContext *, mbi::times(1)> contexts, UINT *actual) = 0;
     virtual HRESULT GetThumbnail(IWICBitmapSource **out) = 0;
 };
 struct IWICComponentInfo : IUnknown {
@@ -205,7 +217,7 @@ struct IWICBitmapCodecInfo : IWICComponentInfo {
 };
 struct IWICBitmapEncoderInfo : IWICBitmapCodecInfo { virtual HRESULT CreateInstance(IWICBitmapEncoder **out) = 0; };
 struct IWICBitmapDecoderInfo : IWICBitmapCodecInfo {
-    virtual HRESULT GetPatterns(UINT size, WICBitmapPattern *to, UINT *count, UINT *actual) = 0;
+    virtual HRESULT GetPatterns(UINT size, void *to, UINT *count, UINT *actual) = 0;
     virtual HRESULT MatchesPattern(IStream *stream, BOOL *matches) = 0;
     virtual HRESULT CreateInstance(IWICBitmapDecoder **out) = 0;
 };

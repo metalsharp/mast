@@ -715,6 +715,56 @@ static void urls() {
 }
 
 // Run where the network is denied to the process.
+// What has pointers in it, and mingw's library may not have.
+static void structures() {
+    HMODULE dll = GetModuleHandleA("wininet.dll");
+    struct Cookie { wchar_t *name, *value, *domain, *path; DWORD flags; FILETIME expires; BOOL has_expires; } *list = nullptr;
+    auto get2 = (DWORD(WINAPI *)(const wchar_t *, const wchar_t *, DWORD, Cookie **, DWORD *))GetProcAddress(dll, "InternetGetCookieEx2");
+    auto set2 = (DWORD(WINAPI *)(const wchar_t *, const Cookie *, const wchar_t *, DWORD, DWORD *))GetProcAddress(dll, "InternetSetCookieEx2");
+    auto free2 = (void(WINAPI *)(Cookie *, DWORD))GetProcAddress(dll, "InternetFreeCookies");
+    wchar_t name[] = L"two", value[] = L"2nd", other[] = L"three", path[] = L"/";
+    Cookie one = { name, value, nullptr, path, 0, {}, FALSE }, more = { other, value, nullptr, path, 0, {}, TRUE };
+    SYSTEMTIME year = { 2090, 1, 0, 1, 0, 0, 0, 0 };
+    SystemTimeToFileTime(&year, &more.expires);
+    DWORD state = 0, count = 0, n;
+    const wchar_t *site = L"http://structures.test/";
+    IS(set2(site, &one, nullptr, 0, &state), 0);
+    IS(state, 1);
+    IS(set2(site, &more, nullptr, 0, &state), 0);
+    IS(get2(site, nullptr, 0, &list, &count), 0);
+    IS(count, 2);
+    if (count == 2) {
+        int t = !wcscmp(list[1].name, L"two");
+        SAYS(narrow(list[t].name), "two"); SAYS(narrow(list[t].value), "2nd"); SAYS(narrow(list[t].path), "/"); IS(list[t].has_expires, 0);
+        SAYS(narrow(list[1 - t].name), "three"); IS(list[1 - t].has_expires, 1);
+        CHECK(FileTimeToSystemTime(&list[1 - t].expires, &year));
+        SYSTEMTIME now;
+        GetSystemTime(&now);
+        CHECK(year.wYear > now.wYear && year.wYear <= now.wYear + 2);       // it is kept for 400 days
+    }
+    free2(list, count);
+    // What is accepted, and options that are as large as a pointer or have one.
+    HINTERNET s = InternetOpenA("test", INTERNET_OPEN_TYPE_DIRECT, nullptr, nullptr, 0), c = InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)ports["http"], nullptr, nullptr, INTERNET_SERVICE_HTTP, 0, 77);
+    const char *kinds[] = { "text/a", "text/b", nullptr };
+    HINTERNET r = HttpOpenRequestA(c, "GET", "/echo", nullptr, nullptr, kinds, 0, 78);
+    CHECK(HttpSendRequestA(r, nullptr, 0, nullptr, 0));
+    char b[2048];
+    CHECK(InternetReadFile(r, b, sizeof b - 1, &n));
+    b[n] = 0;
+    CHECK(has(b, "Accept: text/a, text/b\r\n"));
+    struct { DWORD_PTR socket; DWORD from, to, flags; } info = {};      // INTERNET_DIAGNOSTIC_SOCKET_INFO
+    n = sizeof info;
+    CHECK(InternetQueryOptionA(r, 67, &info, &n));
+    IS(n, sizeof info);
+    IS(info.to, ports["http"]);
+    DWORD_PTR context = 0;
+    n = sizeof context;
+    CHECK(InternetQueryOptionA(r, INTERNET_OPTION_CONTEXT_VALUE, &context, &n));
+    IS(context, 78);
+    IS(n, sizeof context);
+    InternetCloseHandle(s);
+}
+
 static void denied() {
     HINTERNET c = InternetConnectA(session, "127.0.0.1", (INTERNET_PORT)ports["http"], nullptr, nullptr, INTERNET_SERVICE_HTTP, 0, 0);
     HINTERNET r = HttpOpenRequestA(c, "GET", "/plain", nullptr, nullptr, nullptr, 0, 0);
@@ -727,7 +777,7 @@ static void denied() {
 
 int main(int argc, char **argv) {
     session = InternetOpenA(AGENT, INTERNET_OPEN_TYPE_DIRECT, nullptr, nullptr, 0);
-    static const Test tests[] = { { "first", first }, { "urls", urls }, { "headers", headers }, { "sending", sending }, { "parts", parts }, { "bodies", bodies }, { "redirects", redirects }, { "files", files },
+    static const Test tests[] = { { "first", first }, { "structures", structures }, { "urls", urls }, { "headers", headers }, { "sending", sending }, { "parts", parts }, { "bodies", bodies }, { "redirects", redirects }, { "files", files },
         { "decoding", decoding }, { "logins", logins }, { "cookies", cookies }, { "certificates", certificates }, { "failures", failures_ }, { "options", options }, { "proxies", proxies }, { "async", async }, { "many", many } };
     static const Test alone[] = { { "denied", denied } };
     if (argc > 1 && !strcmp(argv[1], "denied")) return run_tests(alone, 1, argc, argv);

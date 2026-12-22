@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # tests/system/run.sh [PART...]: the functions of the system's DLLs that few programs call, see program.cpp.
-# `host/build.sh` comes first. MAST_FRAMEWORK names another framework than build's, MAST_OUT another place for what this makes.
+# `host/build.sh` comes first. MAST_FRAMEWORK names another framework than build's, MAST_OUT another place for what this makes,
+# and KIND=i686 makes the program a 32-bit one.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=$PWD/tests/system out=${MAST_OUT:-$PWD/build/tests/system}
 rm -rf "$out" && mkdir -p "$out"
 mast=${MAST_FRAMEWORK:-$PWD/build/mast.framework}/Helpers/mast
-x86_64-w64-mingw32-g++ -O2 -Wall -Wno-missing-field-initializers -Wno-multichar -static "$here/program.cpp" -o "$out/program.exe" \
+${KIND:-x86_64}-w64-mingw32-g++ -s -O2 -Wall -Wno-missing-field-initializers -Wno-multichar -static "$here/program.cpp" -o "$out/program.exe" \
   -lws2_32 -liphlpapi -lpowrprof -lpsapi -lcredui -ldbghelp -lshlwapi -lshell32 -lole32 -luuid -lavrt -lnormaliz -lgdi32 -ladvapi32
 export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null
 cd "$out"        # the program sees the folder that it was started in

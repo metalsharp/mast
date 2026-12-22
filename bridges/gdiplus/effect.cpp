@@ -12,6 +12,18 @@ constexpr struct { const char *id; UINT size; } EFFECTS[KINDS] = {
     { "D3A1DBE1-8EC4-4C17-9F4C-EA97AD1C343D", 8 }, { "8B2DD6C3-EB07-4D87-A5F0-7108E26A9C5F", 12 }, { "99C354EC-2A31-4F3A-8C34-17A803B33A25", 12 }, { "1077AF00-2848-4441-9489-44AD4C2D7A2C", 8 },
     { "537E597D-251E-48DA-9664-29CA496B70F8", 12 }, { "74D29D05-69A4-4266-9549-3CC52836B632", 16 }, { "DD6A0022-58E4-4A67-9D9B-D48EB881A53D", 12 } };
 struct Areas { UINT count, pad; const Box *at; };
+// RedEyeCorrectionParams has its pointer at 4 in a 32-bit program, and 8 bytes in all.
+size_t parameters_size(int kind) { return kind == RedEye && host->narrow ? 8 : EFFECTS[kind].size; }
+Areas areas_at(const void *p) {
+    Areas a{};
+    memcpy(&a.count, p, 4);
+    memcpy(&a.at, static_cast<const uint8_t *>(p) + (host->narrow ? 4 : 8), host->narrow ? 4 : 8);
+    return a;
+}
+void put_areas(const Areas &a, void *to) {
+    memcpy(to, &a.count, 4);
+    memcpy(static_cast<uint8_t *>(to) + (host->narrow ? 4 : 8), &a.at, host->narrow ? 4 : 8);
+}
 
 // A blur of premultiplied colours, along rows and then columns. Past an edge the edge goes on.
 void blur(Pixels &p, double radius) {
@@ -159,16 +171,16 @@ Status Effect::apply(Pixels &p, const Box &area) const {
     return Ok;
 }
 
-GDIP(GdipCreateEffect, const GUID id, Effect **out) {
+GDIP(GdipCreateEffect, const GUID id, mbi::out<Effect *> out) {
     NEED(out);
     *out = nullptr;
     for (int k = 0; k < KINDS; k++) if (id == mbi::guid_of(EFFECTS[k].id)) { auto *e = new Effect; e->kind = k; *out = e; return Ok; }
     return Win32Error;
 }
 GDIP(GdipDeleteEffect, Effect *e) { NEED(good(e)); e->tag = 0; delete e; return Ok; }
-GDIP(GdipGetEffectParameterSize, Effect *e, UINT *out) { NEED(good(e) && out); *out = e->kind == RedEye ? UINT(16 + e->parameters.size()) : EFFECTS[e->kind].size; return Ok; }
+GDIP(GdipGetEffectParameterSize, Effect *e, UINT *out) { NEED(good(e) && out); *out = e->kind == RedEye ? UINT(parameters_size(RedEye) + e->parameters.size()) : EFFECTS[e->kind].size; return Ok; }
 GDIP(GdipSetEffectParameters, Effect *e, const void *p, UINT size) {
-    NEED(good(e) && p && size >= EFFECTS[e->kind].size);
+    NEED(good(e) && p && size >= parameters_size(e->kind));
     auto *n = static_cast<const INT *>(p);
     auto *f = static_cast<const REAL *>(p);
     auto in = [&](size_t i, INT lo, INT hi) { return n[i] >= lo && n[i] <= hi; };
@@ -183,7 +195,7 @@ GDIP(GdipSetEffectParameters, Effect *e, const void *p, UINT size) {
         case Balance: fine = in(0, -100, 100) && in(1, -100, 100) && in(2, -100, 100); break;
         case Curve: fine = in(0, 0, 7) && in(1, 0, 3) && (n[0] < 2 ? in(2, -255, 255) : n[0] < 6 ? in(2, -100, 100) : in(2, 0, 255)); break;
         case RedEye: {
-            auto *a = static_cast<const Areas *>(p);
+            const Areas read = areas_at(p), *a = &read;
             NEED(a->count < 4096 && (a->at || !a->count));
             auto *b = reinterpret_cast<const uint8_t *>(a->at);
             e->parameters.assign(b, b + a->count * sizeof(Box));
@@ -201,11 +213,11 @@ GDIP(GdipSetEffectParameters, Effect *e, const void *p, UINT size) {
 GDIP(GdipGetEffectParameters, Effect *e, UINT *size, void *out) {
     NEED(good(e) && size && out);
     if (e->kind == RedEye) {
-        UINT need = UINT(16 + e->parameters.size());
+        UINT head = UINT(parameters_size(RedEye)), need = UINT(head + e->parameters.size());
         NEED(*size >= need);
-        auto *a = static_cast<Areas *>(out);
-        memcpy(a + 1, e->parameters.data(), e->parameters.size());
-        *a = { UINT(e->parameters.size() / sizeof(Box)), 0, reinterpret_cast<Box *>(a + 1) };
+        auto *list = static_cast<uint8_t *>(out) + head;
+        memcpy(list, e->parameters.data(), e->parameters.size());
+        put_areas({ UINT(e->parameters.size() / sizeof(Box)), 0, reinterpret_cast<Box *>(list) }, out);
         *size = need;
         return Ok;
     }
@@ -216,7 +228,7 @@ GDIP(GdipGetEffectParameters, Effect *e, UINT *size, void *out) {
     return Ok;
 }
 static void no_more(BOOL use, void **data, INT *size) { if (data) *data = nullptr; if (size) *size = 0; }
-GDIP(GdipBitmapApplyEffect, Bitmap *b, Effect *e, Box *area, BOOL use, void **more, INT *more_size) {
+GDIP(GdipBitmapApplyEffect, Bitmap *b, Effect *e, Box *area, BOOL use, mbi::out<void *> more, INT *more_size) {
     NEED(bitmap_of(b) && good(e) && !(b->format & FormatIndexed));
     std::lock_guard g(b->lock);
     if (b->busy) return ObjectBusy;
@@ -228,9 +240,9 @@ GDIP(GdipBitmapApplyEffect, Bitmap *b, Effect *e, Box *area, BOOL use, void **mo
     b->set(p);
     return Ok;
 }
-GDIP(GdipBitmapCreateApplyEffect, Bitmap **in, INT n, Effect *e, Box *area, Box *made, Bitmap **out, BOOL use, void **more, INT *more_size) {
-    NEED(in && n == 1 && bitmap_of(in[0]) && good(e) && out);
-    Bitmap *b = in[0];
+GDIP(GdipBitmapCreateApplyEffect, mbi::in<Bitmap *, mbi::times(1)> in, INT n, Effect *e, Box *area, Box *made, mbi::out<Bitmap *> out, BOOL use, mbi::out<void *> more, INT *more_size) {
+    NEED(in && n == 1 && bitmap_of(in.to[0]) && good(e) && out);
+    Bitmap *b = in.to[0];
     std::lock_guard g(b->lock);
     if (b->busy) return ObjectBusy;
     no_more(use, more, more_size);

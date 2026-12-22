@@ -66,6 +66,8 @@ protected:
     virtual size_t count() = 0;
     virtual Property *at(UINT index) = 0;               // also from SYSTEM on
     virtual HRESULT changed(UINT, const Property &) { return S_OK; }
+    static bool is_object(const Property &p) { return p.type == Interface || p.type == Context; }
+    static size_t size_of(const Property &p) { return is_object(p) && !p.value.empty() && host->narrow ? 4 : p.value.size(); }
 public:
     UINT GetPropertyCount() override { return UINT(count()); }
     HRESULT GetPropertyName(UINT i, WCHAR *to, UINT room) override {
@@ -91,11 +93,15 @@ public:
         if (!p) return D2DERR_INVALID_PROPERTY;
         if (p->fixed) return E_ACCESSDENIED;
         if ((type && type != p->type) || (!data && size)) return E_INVALIDARG;
-        if (p->type != Blob && p->type != String && size != p->value.size()) return E_INVALIDARG;
+        if (p->type != Blob && p->type != String && size != size_of(*p)) return E_INVALIDARG;
         Property next = *p;
-        next.value.assign(data, data + size);
+        if (is_object(*p) && host->narrow) {
+            uint32_t at;
+            memcpy(&at, data, 4);
+            next.value = Property::bytes({ reinterpret_cast<uint64_t>(host->object_from_program(at, &mbi::interface<IUnknown>)) });
+        } else next.value.assign(data, data + size);
         if (HRESULT r = changed(i, next); r < 0) return r;
-        if (p->type == Interface || p->type == Context) {
+        if (is_object(*p)) {
             IUnknown *a, *b;
             memcpy(&a, next.value.data(), 8);
             memcpy(&b, p->value.data(), 8);
@@ -110,13 +116,24 @@ public:
         auto *p = at(i);
         if (!p) return D2DERR_INVALID_PROPERTY;
         if ((type && type != p->type) || (!data && size)) return E_INVALIDARG;
-        if (size < p->value.size()) return D2DERR_INSUFFICIENT_BUFFER;
-        if (size > p->value.size() && p->type != Blob && p->type != String) return E_INVALIDARG;
-        if (p->type == Interface || p->type == Context) { IUnknown *o; memcpy(&o, p->value.data(), 8); if (o) { o->AddRef(); host->expose_object(o, &mbi::interface<IUnknown>); } }
+        size_t need = size_of(*p);
+        if (size < need) return D2DERR_INSUFFICIENT_BUFFER;
+        if (size > need && p->type != Blob && p->type != String) return E_INVALIDARG;
+        if (is_object(*p)) {
+            IUnknown *o;
+            memcpy(&o, p->value.data(), 8);
+            if (o) o->AddRef();
+            if (host->narrow) {
+                auto at = static_cast<uint32_t>(o ? host->object_for_program(o, &mbi::interface<IUnknown>) : 0);
+                memcpy(data, &at, 4);
+                return S_OK;
+            }
+            if (o) host->expose_object(o, &mbi::interface<IUnknown>);
+        }
         memcpy(data, p->value.data(), p->value.size());
         return S_OK;
     }
-    UINT GetValueSize(UINT i) override { auto *p = at(i); return p ? UINT(p->value.size()) : 0; }
+    UINT GetValueSize(UINT i) override { auto *p = at(i); return p ? UINT(size_of(*p)) : 0; }
 };
 std::vector<uint8_t> wide_bytes(const char *t) { std::u16string w = widen(t); std::vector<uint8_t> b((w.size() + 1) * 2); memcpy(b.data(), w.c_str(), b.size()); return b; }
 class SubProperties final : public PropertyObject<ID2D1Properties> {

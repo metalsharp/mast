@@ -1,0 +1,803 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The boundary of a 32-bit program: its calls of the API, which is 64-bit, and the API's calls of it. The design is in
+//! `docs/m5-32bit.md`. What each function takes comes from `signatures/`, as tables that `tools/narrow.py` makes.
+//!
+//! One rule says which layout a structure has: an address above 4 GB is the runtime's, in the 64-bit layout, and one
+//! below is the guest's own, in the 32-bit one. Structures for the API are copies in the thread's room above 4 GB.
+
+use crate::effects::*;
+use crate::host;
+use crate::mac::Mac;
+use crate::own::{SCRATCH, Wide, copy, fill, give_back, keep, scratch};
+use crate::state::*;
+use crate::vm;
+
+// The kinds of `tools/narrow.py`.
+pub const U8: u64 = 1;
+pub const U16: u64 = 2;
+pub const U32: u64 = 3;
+pub const I32: u64 = 4;
+pub const U64: u64 = 5;
+pub const F32: u64 = 6;
+pub const F64: u64 = 7;
+pub const PTR: u64 = 8;
+pub const HANDLE: u64 = 9;
+pub const SIZE: u64 = 10;
+pub const LONG: u64 = 11;
+pub const I16: u64 = 12;
+const SELF: u64 = 13;
+const SELF_SIZE: u64 = 14;
+const TWO: u64 = 15;
+pub const IN: u64 = 16;
+pub const OUT: u64 = 17;
+pub const IO: u64 = 18;
+const BYTES: u64 = 19;
+const NESTED: u64 = 20;
+const POINTER: u64 = 21;
+const UNION: u64 = 22;
+const BY: u64 = 23;
+/// wParam and lParam of the message that the argument before them says, for the window before that; and its result.
+const WPARAM: u64 = 24;
+const LPARAM: u64 = 25;
+const LRESULT: u64 = 26;
+/// How many bytes a structure has, as the caller got it from its size.
+const SIZE_OF: u64 = 27;
+/// A text for a function of the guest's: of bytes or of units.
+const TEXT: u64 = 28;
+const WIDE_TEXT: u64 = 29;
+/// A kind whose value is a function of the guest's, called as the description says that goes with it.
+const CALLBACK: u64 = 0x40;
+
+// Flags of a function.
+const OWN: u64 = 2;
+const HOST: u64 = 8;
+const THIS: u64 = 32;
+/// Where the processor's record has the XMM registers.
+const VECTORS: u64 = 0x100;
+
+/// The thread's room for structures in the 64-bit layout, more than any call has needed. Only what is touched costs.
+const ROOM: u64 = 0x1000000;
+/// Below this a pointer is the number of a resource or an atom.
+const LEAST: u64 = 0x10000;
+
+// Values by keys, both not 0: a table of 16 bytes each with open addressing, at a field of the process.
+const MAP_ROOM: u64 = 0;
+const MAP_COUNT: u64 = 8;
+const MAP_ENTRIES: u64 = 16;
+
+fn place(map: u64, key: u64) -> u64 {
+    let room = peek(map + MAP_ROOM);
+    let mut i = key.wrapping_mul(0x9E3779B97F4A7C15) >> 20;
+    loop {
+        let e = map + MAP_ENTRIES + 16 * (i & (room - 1));
+        if peek(e) == key || peek(e) == 0 { return e; }
+        i += 1;
+    }
+}
+fn known<S: Place>(s: &S, field: u64, key: u64) -> u64 { let map = s.p(field); if map == 0 { 0 } else { peek(place(map, key) + 8) } }
+fn know<S: Place>(s: &S, field: u64, key: u64, value: u64) {
+    let mut map = s.p(field);
+    if map == 0 || peek(map + MAP_COUNT) * 2 >= peek(map + MAP_ROOM) {
+        let room = if map == 0 { 256 } else { 2 * peek(map + MAP_ROOM) };
+        let new = keep(MAP_ENTRIES + 16 * room);
+        poke(new + MAP_ROOM, room);
+        let mut i = 0u64;
+        while map != 0 && i < peek(map + MAP_ROOM) {
+            let e = map + MAP_ENTRIES + 16 * i;
+            if peek(e) != 0 { let to = place(new, peek(e)); poke(to, peek(e)); poke(to + 8, peek(e + 8)); poke(new + MAP_COUNT, peek(new + MAP_COUNT) + 1); }
+            i += 1;
+        }
+        if map != 0 { give_back(map); }
+        s.set_p(field, new);
+        map = new;
+    }
+    let e = place(map, key);
+    if peek(e) == 0 { poke(e, key); poke(map + MAP_COUNT, peek(map + MAP_COUNT) + 1); }
+    poke(e + 8, value);
+}
+
+// Handles. Most fit in 32 bits. One that is an address of the runtime's gets a token, the same each time: 8 above a
+// multiple of 16 from TOKENS on, which no address of an object and no other handle is.
+const TOKENS: u64 = 0x40000008;
+const MOST_TOKENS: u64 = 0x1000000;
+
+/// The handle that the guest gets for this one.
+pub fn handle_out<S: Place>(s: &S, h: u64) -> u64 {
+    if h >> 32 == 0 || h >> 31 == 0x1FFFFFFFF { return h & 0xFFFFFFFF; }
+    let token = known(s, NARROW_TOKENS, h);
+    if token != 0 { return token; }
+    let n = s.p(NARROW_TOKEN_COUNT);
+    if n >= MOST_TOKENS { return 0; }
+    s.set_p(NARROW_TOKEN_COUNT, n + 1);
+    let token = TOKENS + 16 * n;
+    know(s, NARROW_TOKENS, h, token);
+    know(s, NARROW_HANDLES, token, h);
+    token
+}
+/// And back. INVALID_HANDLE_VALUE, HWND_TOPMOST and the like are negative.
+pub fn handle_in<S: Place>(s: &S, h: u64) -> u64 {
+    let h = h & 0xFFFFFFFF;
+    if h >= 0xFFFF0000 { return signed32(h); }
+    if h & 15 == 8 && h >= TOKENS && h < TOKENS + 16 * s.p(NARROW_TOKEN_COUNT) { return known(s, NARROW_HANDLES, h); }
+    h
+}
+
+/// A record of the runtime's that it gave a dialog of its own as WM_INITDIALOG's lParam. In a 32-bit program that went
+/// through a message as a token.
+pub fn own_parameter<S: Sys>(s: &S, lp: u64) -> u64 { if s.narrow() && !is_wide(lp) { handle_in(s, lp) } else { lp } }
+
+/// Pointers and sizes from 0xFFFF0000 up are marks, no places: -1 for a text that is asked for, a tree's root. A program
+/// of 64 bits has them as negative numbers too.
+fn marked(v: u64) -> u64 { if v >= 0xFFFF0000 { signed32(v) } else { v } }
+/// Whether an address is above 4 GB, where the 64-bit layout is. A negative number of the guest's isn't one.
+pub fn is_wide(v: u64) -> bool { v >> 32 != 0 && v >> 47 == 0 }
+/// Tells whoever traces the program that something has no description.
+fn lacking<S: Sys>(s: &S, what: &[u8], v: u64) {
+    if s.p(TRACE) == 0 { return; }
+    let mut b = crate::own::Buffer::new(s);
+    b.text(what);
+    b.text(b" gets an address above 4 GB: 0x");
+    b.hex(v, 12, false);
+    s.tell(b.at, b.size);
+}
+
+/// Remembers how the function of the guest at this address is called.
+fn describe<S: Place>(s: &S, function: u64, callback: u64) {
+    let f = function & 0xFFFFFFFF;
+    if f >= LEAST && known(s, NARROW_CALLS, f) != callback { know(s, NARROW_CALLS, f, callback); }
+}
+
+// The room above 4 GB. Each call that uses it leaves an entry with the guest's stack pointer, so that what a call left
+// that never returned, for an exception or longjmp, is found by the next one, whose stack is above.
+const ENTRY_STACK: u64 = 0;
+const ENTRY_BEFORE: u64 = 8;
+const ENTRY_USED: u64 = 16;
+
+fn enter<S: Sys>(s: &S, stack: u64) -> Result<u64, Fault> {
+    if s.t(NARROW_ROOM) == 0 {
+        let Some(at) = vm::window(s, ROOM) else { return Err(Fault::Raise(crate::status::NO_MEMORY)); };
+        s.set_t(NARROW_ROOM, at);
+        s.set_t(NARROW_USED, at);
+    }
+    loop {
+        let top = s.t(NARROW_TOP);
+        if top == 0 || peek(top + ENTRY_STACK) > stack { break; }
+        s.set_t(NARROW_USED, peek(top + ENTRY_USED));
+        s.set_t(NARROW_TOP, peek(top + ENTRY_BEFORE));
+    }
+    let used = s.t(NARROW_USED);
+    let e = room(s, 32)?;
+    poke(e + ENTRY_STACK, stack);
+    poke(e + ENTRY_BEFORE, s.t(NARROW_TOP));
+    poke(e + ENTRY_USED, used);
+    s.set_t(NARROW_TOP, e);
+    Ok(e)
+}
+fn leave<S: Place>(s: &S, e: u64) { s.set_t(NARROW_USED, peek(e + ENTRY_USED)); s.set_t(NARROW_TOP, peek(e + ENTRY_BEFORE)); }
+/// Zeroed memory in the room, for as long as the call that `enter` began.
+fn room<S: Sys>(s: &S, size: u64) -> Result<u64, Fault> {
+    let at = s.t(NARROW_USED);
+    let next = round_up(at + size, 16);
+    if size > ROOM || next > s.t(NARROW_ROOM) + ROOM { return Err(Fault::Raise(crate::status::NO_MEMORY)); }
+    s.set_t(NARROW_USED, next);
+    fill(at, 0, size);
+    Ok(at)
+}
+
+// Structures: their sizes in both layouts, how many fields and whether a field holds the structure's size, then the fields.
+fn structure(id: u64) -> u64 { peek(host::narrow_structures() + 8 * id) }
+pub fn size(id: u64, wide: bool) -> u64 { peek32(structure(id) + if wide { 4 } else { 0 }) }
+fn fields(id: u64) -> u64 { peek32(structure(id) + 8) }
+fn versioned(id: u64) -> bool { peek32(structure(id) + 12) & 1 != 0 }
+/// In `chosen` of a field: it begins a choice. Bits 16 to 23 say how: the value 0, bits 1, whatever is left 2.
+const FIRST: u64 = 0x1000000;
+#[derive(Clone, Copy)]
+struct Field { near: u64, far: u64, kind: u64, count: u64, other: u64, extra: u64, chosen: u64, value: u64 }
+fn field(id: u64, i: u64) -> Field {
+    let r = structure(id) + 16 + 32 * i;
+    Field { near: peek32(r), far: peek32(r + 4), kind: peek32(r + 8), count: peek32(r + 12), other: peek32(r + 16), extra: peek32(r + 20), chosen: peek32(r + 24), value: peek32(r + 28) }
+}
+/// A version of a structure ends where a field starts, or at the end of all: the same place in the other layout.
+fn other_size(id: u64, given: u64, wide: bool) -> u64 {
+    if given == size(id, wide) { return size(id, !wide); }
+    let mut i = 0u64;
+    while i < fields(id) {
+        let f = field(id, i);
+        if given == (if wide { f.far } else { f.near }) { return if wide { f.near } else { f.far }; }
+        i += 1;
+    }
+    given
+}
+/// How much of the structure at `at` there is, in its own layout: all of it, or what its field for that says.
+fn extent(id: u64, at: u64, wide: bool) -> u64 {
+    if !versioned(id) { return 0xFFFFFFFF; }
+    let mut i = 0u64;
+    while i < fields(id) {
+        let f = field(id, i);
+        if f.kind == SELF || f.kind == SELF_SIZE { return peek32(at + if wide { f.far } else { f.near }); }
+        i += 1;
+    }
+    0xFFFFFFFF
+}
+/// How far the next structure is from the one at `at` in an array: as much as that one says it has, as with the pages of
+/// PROPSHEETHEADER.
+fn step(id: u64, at: u64, wide: bool) -> u64 {
+    let whole = size(id, wide);
+    if !versioned(id) { return whole; }
+    let n = extent(id, at, wide);
+    if n == 0 || n > whole { whole } else { n }
+}
+/// A whole number of at most 32 bits from another field, for counts and choices.
+fn number(id: u64, i: u64, at: u64, wide: bool) -> u64 {
+    let f = field(id, i);
+    let p = at + if wide { f.far } else { f.near };
+    match f.kind { U8 => peek8(p), U16 | I16 => peek16(p), _ => peek32(p) }
+}
+/// Whether a field that is one of several is the one: the first whose selector fits, or the last without one. `found` says
+/// whether this choice has its field already.
+fn chosen(id: u64, f: Field, at: u64, wide: bool, found: &mut bool) -> bool {
+    if f.chosen == 0 { return true; }
+    if f.chosen & FIRST != 0 { *found = false; }
+    if *found { return false; }
+    let by = f.chosen & 0xFFFF;
+    let v = if by == 0 { 0 } else { number(id, by - 1, at, wide) };
+    let fits = match (f.chosen >> 16) & 0xFF { 0 => v == f.value & mask(id, by), 1 => v & f.value != 0, _ => true };
+    if fits { *found = true; }
+    fits
+}
+/// The bits that a selector has.
+fn mask(id: u64, by: u64) -> u64 { if by == 0 { return 0; } match field(id, by - 1).kind { U8 => 0xFF, U16 | I16 => 0xFFFF, _ => 0xFFFFFFFF } }
+/// How often a field is there: a fixed number, or as another field says for an open array at the end.
+fn times(id: u64, f: Field, at: u64, wide: bool) -> u64 { if f.extra == 0 || f.kind & 0x3F == POINTER { f.count } else { least(number(id, f.extra - 1, at, wide), ROOM) } }
+/// How much longer than its size the structure at `at` is, in the layout `to`, for its open array.
+fn tail(id: u64, at: u64, wide: bool, to: bool) -> u64 {
+    if peek32(structure(id) + 12) & 2 == 0 { return 0; }
+    let mut i = 0u64;
+    while i < fields(id) {
+        let f = field(id, i);
+        i += 1;
+        if f.extra == 0 || f.kind & 0x3F == POINTER { continue; }
+        let n = times(id, f, at, wide);
+        let one = if f.kind == NESTED { size(f.other, to) } else { unit(f.kind & 0x3F, to) };
+        return if n > 1 { (n - 1) * one } else { 0 };
+    }
+    0
+}
+
+fn unit(kind: u64, wide: bool) -> u64 {
+    match kind { U8 | BYTES => 1, U16 | I16 => 2, U32 | I32 | F32 | SELF => 4, U64 | F64 | TWO => 8, _ => if wide { 8 } else { 4 } }
+}
+/// Writes only what changes, since a structure that a call only reads may lie where the program can't write.
+fn put(at: u64, size: u64, value: u64) -> bool {
+    match size {
+        1 => if peek8(at) != value & 0xFF { poke8(at, value); },
+        2 => if peek16(at) != value & 0xFFFF { poke16(at, value); },
+        4 => if peek32(at) != value & 0xFFFFFFFF { poke32(at, value); },
+        _ => if peek(at) != value { poke(at, value); },
+    }
+    true
+}
+
+/// The structure at `from` in the guest's layout, of which the guest can read all, in the 64-bit layout at `to`.
+fn widen<S: Sys>(s: &S, id: u64, from: u64, to: u64) -> Result<(), Fault> {
+    let end = extent(id, from, false).saturating_add(tail(id, from, false, false));
+    let (mut i, mut found) = (0u64, false);
+    while i < fields(id) {
+        let f = field(id, i);
+        i += 1;
+        if f.near >= end { break; }
+        if !chosen(id, f, from, false, &mut found) { continue; }
+        let times = times(id, f, from, false);
+        if f.near + times * unit(f.kind & 0x3F, false) > end && f.kind != NESTED && f.kind != UNION { continue; }
+        let kind = f.kind & 0x3F;
+        let (near, far) = (unit(kind, false), unit(kind, true));
+        if kind == BYTES { copy(to + f.far, from + f.near, times); continue; }
+        if kind == NESTED || kind == UNION {
+            let (a, b) = (size(f.other, false), size(f.other, true));
+            let mut k = 0u64;
+            while k < times { widen(s, f.other, from + f.near + a * k, to + f.far + b * k)?; k += 1; }
+            continue;
+        }
+        let mut k = 0u64;
+        while k < times {
+            let (p, q) = (from + f.near + near * k, to + f.far + far * k);
+            match kind {
+                U8 => poke8(q, peek8(p)),
+                U16 | I16 => poke16(q, peek16(p)),
+                U64 | F64 | TWO => poke(q, peek(p)),
+                PTR | SIZE => { let v = peek32(p); poke(q, marked(v)); if f.kind & CALLBACK != 0 { describe(s, v, f.other); } }
+                LONG => poke(q, signed32(peek32(p))),
+                HANDLE => poke(q, handle_in(s, peek32(p))),
+                SELF => poke32(q, other_size(id, peek32(p), false)),
+                SELF_SIZE => poke(q, other_size(id, peek32(p), false)),
+                POINTER => {
+                    let v = peek32(p);
+                    let n = if f.extra == 0 { 1 } else { number(id, f.extra - 1, from, false) };
+                    poke(q, if v < LEAST || n == 0 { v } else { taken(s, f.other, v, n, true)? });
+                }
+                _ => poke32(q, peek32(p)),
+            }
+            k += 1;
+        }
+    }
+    Ok(())
+}
+/// `count` structures of the guest's, as a copy in the room: what is in them if `read`, or zeros.
+fn taken<S: Sys>(s: &S, id: u64, from: u64, count: u64, read: bool) -> Result<u64, Fault> {
+    let (a, b) = (size(id, false), size(id, true));
+    if count > ROOM / most(b, 1) { return Err(Fault::Raise(crate::status::NO_MEMORY)); }
+    if count == 1 && read && peek32(structure(id) + 12) & 2 != 0 {
+        s.span(from, a, READ)?;
+        s.span(from, a + tail(id, from, false, false), READ)?;
+        let to = room(s, b + tail(id, from, false, true))?;
+        widen(s, id, from, to)?;
+        return Ok(to);
+    }
+    let to = room(s, count * b)?;
+    if !read { return Ok(to); }
+    let (mut k, mut at, mut into) = (0u64, from, to);
+    while k < count {
+        // A version that is shorter than the whole may end where the program's memory does.
+        s.span(at, least(a, 4), READ)?;
+        s.span(at, least(a, extent(id, at, false)), READ)?;
+        widen(s, id, at, into)?;
+        at += step(id, at, false);
+        into += step(id, into, true);
+        k += 1;
+    }
+    Ok(to)
+}
+
+/// The structure at `from` in the 64-bit layout, in the guest's at `to`, which the caller made sure of. What `to` had
+/// before says where the structures are that pointers lead to; `new` memory has none, and `spare` is room for them there.
+fn shrink<S: Sys>(s: &S, id: u64, from: u64, to: u64, spare: &mut u64) -> Result<(), Fault> {
+    let new = *spare != 0;
+    let end = extent(id, from, true).saturating_add(tail(id, from, true, true));
+    let (mut i, mut found) = (0u64, false);
+    while i < fields(id) {
+        let f = field(id, i);
+        i += 1;
+        if f.far >= end { break; }
+        if !chosen(id, f, from, true, &mut found) { continue; }
+        let times = times(id, f, from, true);
+        let kind = f.kind & 0x3F;
+        if f.far + times * unit(kind, true) > end && kind != NESTED && kind != UNION { continue; }
+        let (near, far) = (unit(kind, false), unit(kind, true));
+        if kind == NESTED || kind == UNION {
+            let (a, b) = (size(f.other, false), size(f.other, true));
+            let mut k = 0u64;
+            while k < times { shrink(s, f.other, from + f.far + b * k, to + f.near + a * k, spare)?; k += 1; }
+            continue;
+        }
+        let mut k = 0u64;
+        while k < times {
+            let (p, q) = (from + f.far + far * k, to + f.near + near * k);
+            match kind {
+                U8 | BYTES => { put(q, 1, peek8(p)); }
+                U16 | I16 => { put(q, 2, peek16(p)); }
+                U64 | F64 | TWO => { put(q, 8, peek(p)); }
+                HANDLE => { put(q, 4, handle_out(s, peek(p))); }
+                SELF | SELF_SIZE => { put(q, 4, other_size(id, peek32(p), true)); }
+                POINTER => {
+                    let v = peek(p);
+                    if v >> 32 == 0 { put(q, 4, v); } else {
+                        let n = if f.extra == 0 { 1 } else { number(id, f.extra - 1, from, true) };
+                        let a = size(f.other, false);
+                        let there = if new { *spare = (*spare - n * a) & !7; s.span(*spare, n * a, WRITE)?; fill(*spare, 0, n * a); poke32(q, *spare); *spare } else { peek32(q) };
+                        let mut j = 0u64;
+                        while j < n && there >= LEAST { shrink(s, f.other, v + size(f.other, true) * j, there + a * j, spare)?; j += 1; }
+                    }
+                }
+                PTR => {
+                    let v = peek(p);
+                    // One that leads into the structure itself leads into the guest's.
+                    put(q, 4, if v >= from && v < end && is_wide(v) { to + nearer(id, v - from) } else { v });
+                }
+                _ => { put(q, 4, peek32(p)); }
+            }
+            k += 1;
+        }
+    }
+    Ok(())
+}
+/// Where a field that is this far into the 64-bit layout is in the guest's.
+fn nearer(id: u64, at: u64) -> u64 {
+    let mut i = 0u64;
+    while i < fields(id) {
+        let f = field(id, i);
+        i += 1;
+        let k = f.kind & 0x3F;
+        if at < f.far || k == NESTED || k == UNION { continue; }
+        let (n, u) = ((at - f.far) / unit(k, true), unit(k, false));
+        if n < f.count { return f.near + n * u; }
+    }
+    0
+}
+/// Takes back what a call left in the copy at `from` of `count` structures of the guest's at `to`.
+fn given<S: Sys>(s: &S, id: u64, from: u64, to: u64, count: u64) -> Result<(), Fault> {
+    let a = size(id, false);
+    let (mut k, mut at, mut into) = (0u64, from, to);
+    while k < count {
+        let need = least(a, if versioned(id) { other_size(id, extent(id, at, true), true) } else { a });
+        // One that the program can't write was only read, unless something in it changed, and then this is the fault.
+        s.span(into, need + tail(id, at, true, false), READ)?;
+        shrink(s, id, at, into, &mut 0)?;
+        at += step(id, at, true);
+        into += if need == 0 { a } else { need };
+        k += 1;
+    }
+    Ok(())
+}
+
+// Descriptions of calls: flags, how many arguments and slots, and then a word for the result and each argument, with its
+// kind, how to find its count, and its structure or callback.
+fn word(d: u64, i: u64) -> u64 { peek32(d + 4 + 4 * i) }
+fn kind(w: u64) -> u64 { w & 0x3F }
+fn how(w: u64) -> u64 { (w >> 8) & 0xFF }
+fn other(w: u64) -> u64 { w >> 16 }
+fn slots(w: u64) -> u64 { match kind(w) { U64 | F64 | TWO => 2, BY => round_up(size(other(w), false), 4) / 4, _ => 1 } }
+
+fn value_in<S: Sys>(s: &S, w: u64, raw: u64) -> u64 {
+    match kind(w) {
+        SIZE_OF => other_size(other(w), raw & 0xFFFFFFFF, false),
+        U8 => raw & 0xFF, U16 | I16 => raw & 0xFFFF, I32 | LONG | LPARAM => signed32(raw), HANDLE => handle_in(s, raw), U64 | F64 | TWO => raw,
+        PTR => { if w & CALLBACK != 0 { describe(s, raw, other(w)); } marked(raw & 0xFFFFFFFF) }
+        _ => raw & 0xFFFFFFFF,
+    }
+}
+/// Whether this is one value without a pointer of ours: what a function that fails leaves alone keeps the program's.
+fn plain(id: u64) -> bool { fields(id) == 1 && { let k = field(id, 0).kind & 0x3F; k != POINTER && k != NESTED && k != UNION } }
+/// How many structures an argument leads to, of the converted arguments at `list`, whose first is the thread.
+fn count<S: Sys>(s: &S, w: u64, list: u64) -> Result<u64, Fault> {
+    let h = how(w);
+    if h == 0 { return Ok(1); }
+    if h & 0x80 != 0 { return Ok(h & 0x7F); }
+    if h & 0x40 != 0 { let p = peek(list + 8 + 8 * (h & 0x3F)); return if p == 0 { Ok(0) } else { s.r32(p) }; }
+    Ok(peek(list + 8 * h) & 0xFFFFFFFF)
+}
+
+/// A call of the API from a 32-bit program: number `id` of the exports, with the arguments on the guest's stack. All that
+/// it gives back is in the registers afterwards.
+pub fn enter_api(t: u64, id: u64) -> u64 {
+    let s = Mac { thread: t };
+    let mark = s.t(SCRATCH);
+    let e = host::narrow_exports() + 16 * id;
+    let (d, own) = (peek(e), peek(e + 8));
+    let stack = s.t(RSP);
+    let rip = s.t(RIP);
+    if let Ok(teb) = s.span(s.t(TEB32) + 0x34, 4, READ) { poke32(s.t(TEB) + 0x68, peek32(teb)); }
+    let r = if d == 0 { Ok(crate::dispatch::missing(t, 0, 127)) } else { run(&s, id, d, own, stack) };
+    let raised = r.is_err() || s.t(RIP) != rip || s.t(RSP) != stack;
+    let v = match r { Ok(v) => v, Err(f) => crate::dispatch::finish(&s, mark, Err(f)) };
+    s.set_t(SCRATCH, mark);
+    if raised { s.set_t(RAX, v & 0xFFFFFFFF); }
+    else if d != 0 {
+        let w = word(d, 0);
+        match kind(w) {
+            0 => s.set_t(RAX, v & 0xFFFFFFFF),
+            U64 | TWO => { s.set_t(RAX, v & 0xFFFFFFFF); s.set_t(RDX, v >> 32); }
+            F32 => push_real(&s, (f32::from_bits((v & 0xFFFFFFFF) as u32) as f64).to_bits()),
+            F64 => push_real(&s, v),
+            HANDLE => s.set_t(RAX, handle_out(&s, v)),
+            U8 => s.set_t(RAX, v & 0xFF),
+            SIZE_OF => s.set_t(RAX, other_size(other(w), v, true)),
+            U16 | I16 => s.set_t(RAX, v & 0xFFFF),
+            _ => s.set_t(RAX, v & 0xFFFFFFFF),
+        }
+    } else { s.set_t(RAX, v & 0xFFFFFFFF); }
+    if s.t(TEB32) != 0 { poke32(s.t(TEB32) + 0x34, peek32(s.t(TEB) + 0x68)); }
+    0
+}
+fn run<S: Sys>(s: &S, id: u64, d: u64, own: u64, stack: u64) -> Answer {
+    let flags = peek32(d);
+    let (n, total) = ((flags >> 8) & 0xFF, flags >> 16);
+    let at = stack + 4;
+    if flags & OWN != 0 {
+        if own == 0 { return Ok(crate::dispatch::missing(s.thread(), 0, 127)); }
+        let list = scratch(s, 64);
+        poke(list, s.thread());
+        poke(list + 8, at);
+        return Ok(host::mast_call_many(own, list, 2));
+    }
+    // A member function of C++ gets `this` in ECX, and the rest on the stack.
+    let member = if flags & THIS != 0 { 1u64 } else { 0 };
+    if total > member { s.span(at, 4 * (total - member), READ)?; }
+    // The numbers first, since some say how many structures there are.
+    let list = scratch(s, most(64, 8 * n + 8));
+    poke(list, s.thread());
+    let (mut i, mut slot, mut copies, mut message) = (0u64, at, false, 0u64);
+    while i < n {
+        let w = word(d, 1 + i);
+        let raw = if member != 0 && i == 0 { s.t(RCX) & 0xFFFFFFFF } else if slots(w) == 2 && kind(w) != BY { peek(slot) } else { peek32(slot) };
+        poke(list + 8 + 8 * i, if kind(w) >= IN && kind(w) <= BY { if kind(w) == BY { slot } else { raw & 0xFFFFFFFF } } else { value_in(s, w, raw) });
+        copies |= kind(w) >= IN && kind(w) <= BY;
+        if kind(w) == WPARAM { message = i; }
+        if member == 0 || i != 0 { slot += 4 * slots(w); }
+        i += 1;
+    }
+    if message >= 2 {
+        // A message: what it leads to depends on it and on the window. The result too: a brush of WM_CTLCOLORDLG is a handle.
+        let (at, h) = (list + 8 + 8 * message, peek(list + 8 * (message - 1)));
+        let dialog = message == 3 && kind(word(d, 2)) == I32;
+        let class = crate::window::narrow_class(s, if dialog { crate::window::GetDlgItem(s, peek(list + 8), peek(list + 16))? } else { h });
+        let r = receive(s, class, peek(at - 8), peek(at), peek(at + 8))?;
+        poke(at, r.wp);
+        poke(at + 8, r.lp);
+        let (rip, rsp) = (s.t(RIP), s.t(RSP));
+        let v = called(s, id, flags, list, n, d)?;
+        if s.t(RIP) != rip || s.t(RSP) != rsp { return Ok(v); }
+        done(s, r)?;
+        return Ok(if kind(carries(class, peek(at - 8) & 0xFFFFFFFF).2) == HANDLE { handle_out(s, v) } else { v });
+    }
+    if !copies { return called(s, id, flags, list, n, d); }
+    let e = enter(s, stack)?;
+    let before = scratch(s, 16 * n);
+    copy(before, list + 8, 8 * n);
+    let mut i = 0u64;
+    while i < n {
+        let w = word(d, 1 + i);
+        let v = peek(before + 8 * i);
+        if kind(w) >= IN && kind(w) <= BY && v >= LEAST {
+            let c = if kind(w) == BY { 1 } else { count(s, w, list)? };
+            poke(before + 8 * n + 8 * i, c);
+            // What a function fills has to be there before it does its work.
+            if kind(w) == OUT { s.span(v, c * size(other(w), false), WRITE)?; }
+            if c != 0 { poke(list + 8 + 8 * i, taken(s, other(w), v, c, kind(w) != OUT || plain(other(w)))?); }
+        }
+        i += 1;
+    }
+    let (rip, rsp) = (s.t(RIP), s.t(RSP));
+    let r = called(s, id, flags, list, n, d);
+    // An exception was raised, and the guest goes on elsewhere.
+    if s.t(RIP) != rip || s.t(RSP) != rsp { leave(s, e); return r; }
+    let mut i = 0u64;
+    while i < n {
+        let w = word(d, 1 + i);
+        let (v, now) = (peek(before + 8 * i), peek(list + 8 + 8 * i));
+        if (kind(w) == OUT || kind(w) == IO) && now != v {
+            let had = peek(before + 8 * n + 8 * i);
+            let c = if how(w) & 0xC0 == 0x40 { least(had, s.r32(peek(list + 8 + 8 * (how(w) & 0x3F)))?) } else { had };
+            given(s, other(w), now, v, c)?;
+        }
+        i += 1;
+    }
+    leave(s, e);
+    r
+}
+/// Calls the function itself.
+fn called<S: Sys>(s: &S, id: u64, flags: u64, list: u64, n: u64, d: u64) -> Answer {
+    let e = host::exports() + 32 * id;
+    let (thunk, function) = (peek(e), peek(e + 8));
+    // One that Mast hasn't: what it returns and the error are in its row.
+    if thunk == host::thunk_missing() { return Ok(crate::dispatch::missing(s.thread(), function, peek(e + 24))); }
+    if flags & HOST == 0 { return Ok(host::mast_call_many(function, list, n + 1)); }
+    // The C library's own convention: real numbers in registers of their own.
+    let registers = scratch(s, 128);
+    fill(registers, 0, 128);
+    let (mut i, mut general, mut reals) = (0u64, 0u64, 0u64);
+    while i < n {
+        let v = peek(list + 8 + 8 * i);
+        match kind(word(d, 1 + i)) {
+            F32 | F64 => { poke(registers + 64 + 8 * reals, v); reals += 1; }
+            _ => { poke(registers + 8 * general, v); general += 1; }
+        }
+        poke(s.thread() + VECTORS + 16 * i, v);
+        i += 1;
+    }
+    host::mast_native_invoke(function, registers, 0, 0);
+    let result = kind(word(d, 0));
+    if result != F32 && result != F64 { return Ok(peek(registers)); }
+    let v = peek(registers + 64);
+    let single = result == F32;
+    let finite = if single { v & 0x7F800000 != 0x7F800000 } else { v & 0x7FF0000000000000 != 0x7FF0000000000000 };
+    Ok(if finite { v } else { crate::dispatch::math_error(s.thread(), v, reals, if single { 1 } else { 0 }) })
+}
+
+/// A real number on the x87's stack, where a 32-bit function returns it: from the bits of a double.
+pub fn push_real<S: Place>(s: &S, v: u64) {
+    let status = s.t(X87_STATUS);
+    let top = ((status >> 11) + 7) & 7;
+    s.set_t(X87_STATUS, status & !0x3800 | top << 11);
+    s.set_t(X87_TAGS, s.t(X87_TAGS) | 1 << (top as u32));
+    let (sign, exponent, fraction) = (v >> 63 << 15, (v >> 52) & 0x7FF, v & 0xFFFFFFFFFFFFF);
+    let (low, high) = if exponent == 0x7FF { (1 << 63 | fraction << 11, 0x7FFF) }
+        else if exponent != 0 { (1 << 63 | fraction << 11, exponent + 15360) }
+        else if fraction == 0 { (0, 0) }
+        else { let by = fraction.leading_zeros() as u64; (fraction << (by as u32), 15372 - by) };
+    s.set_t(X87 + 16 * top, low);
+    s.set_t(X87 + 16 * top + 8, high | sign);
+}
+
+/// The description of a kind of call by its number in `narrow_tables`, for `call_as`.
+pub fn described(number: u64) -> u64 { peek(host::narrow_callbacks() + 8 * number) }
+
+/// Structures that are lent to the guest for a call: where the runtime has each and where the guest got it.
+const MOST_LENT: u64 = 8;
+
+/// Runs a function of the guest's, which gets its arguments on its stack. `d` describes them, or is 0: then each is a
+/// number of 32 bits, an address or a handle.
+pub fn call_guest(s: &Mac, function: u64, arguments: &[u64], d: u64) -> Answer {
+    let (rip, rsp) = (s.t(RIP), s.t(RSP));
+    let d = if d != 0 { d } else { let c = known(s, NARROW_CALLS, function & 0xFFFFFFFF); if c == 0 { 0 } else { peek(host::narrow_callbacks() + 8 * c) } };
+    let n = arguments.len() as u64;
+    let words = scratch(s, 16 * n + 8 + if d != 0 { 4 * (peek32(d) >> 16) } else { 0 });
+    let lent = scratch(s, 32 * MOST_LENT);
+    // The arguments as `count` wants them, after the thread.
+    let list = scratch(s, 8 * n + 8);
+    poke(list, s.thread());
+    let mut i = 0u64;
+    while i < n { poke(list + 8 + 8 * i, arguments[i as usize]); i += 1; }
+    let (mut spare, mut lending, mut size_of_words) = (rsp.wrapping_sub(16) & !15, 0u64, 0u64);
+    let mut i = 0u64;
+    while i < n {
+        let v = arguments[i as usize];
+        let w = if d != 0 && i < (peek32(d) >> 8) & 0xFF { word(d, 1 + i) } else { 0 };
+        if kind(w) == BY {
+            // The structure itself, from the address of one in the 64-bit layout, or in the guest's own.
+            if is_wide(v) { shrink(s, other(w), v, words + size_of_words, &mut spare)?; }
+            else { let a = size(other(w), false); copy(words + size_of_words, s.span(v, a, READ)?, a); }
+            size_of_words += 4 * slots(w);
+        } else if (kind(w) == IN || kind(w) == OUT || kind(w) == IO) && is_wide(v) && lending < MOST_LENT {
+            let (a, b, c) = (size(other(w), false), size(other(w), true), count(s, w, list)?);
+            if c > ROOM / most(b, 1) { return Err(Fault::Raise(crate::status::NO_MEMORY)); }
+            spare = (spare - a * c) & !15;
+            s.span(spare, a * c, WRITE)?;
+            fill(spare, 0, a * c);
+            let at = spare;
+            let mut k = 0u64;
+            while k < c { shrink(s, other(w), v + b * k, at + a * k, &mut spare)?; k += 1; }
+            let l = lent + 32 * lending;
+            poke(l, v); poke(l + 8, at); poke(l + 16, w); poke(l + 24, c);
+            lending += 1;
+            poke32(words + size_of_words, at);
+            size_of_words += 4;
+        } else if (kind(w) == TEXT || kind(w) == WIDE_TEXT) && is_wide(v) {
+            let unit = kind(w) - TEXT + 1;
+            let size = (s.length(v, unit)? + 1) * unit;
+            spare = (spare - size) & !15;
+            copy(s.span(spare, size, WRITE)?, s.span(v, size, READ)?, size);
+            poke32(words + size_of_words, spare);
+            size_of_words += 4;
+        } else if slots(w) == 2 && w != 0 { poke(words + size_of_words, v); size_of_words += 8; }
+        else {
+            if is_wide(v) && kind(w) != HANDLE && v >= s.t(NARROW_ROOM) && s.span(v, 1, READ).is_ok() { lacking(s, b"a function of the program", v); }
+            poke32(words + size_of_words, handle_out(s, v));
+            size_of_words += 4;
+        }
+        i += 1;
+    }
+    let frame = ((spare - size_of_words) & !15) - 4;
+    s.span(frame, size_of_words + 4, WRITE)?;
+    poke32(frame, s.p(CALL_RETURN));
+    copy(frame + 4, words, size_of_words);
+    s.set_t(RSP, frame);
+    s.set_t(RIP, function & 0xFFFFFFFF);
+    host::run_guest(s.thread);
+    s.set_t(RIP, rip);
+    s.set_t(RSP, rsp);
+    let w = if d != 0 { word(d, 0) } else { 0 };
+    let r = match kind(w) { U64 | TWO => s.t(RAX) & 0xFFFFFFFF | s.t(RDX) << 32, U32 => s.t(RAX) & 0xFFFFFFFF, _ => handle_in(s, s.t(RAX)) };
+    let mut i = 0u64;
+    while i < lending {
+        let l = lent + 32 * i;
+        // Changes come back into the runtime's structure. The room for what its pointers lead to is a call's of its own.
+        if kind(peek(l + 16)) != IN {
+            let id = other(peek(l + 16));
+            let e = enter(s, frame)?;
+            let (mut k, mut kept) = (0u64, Ok(()));
+            while k < peek(l + 24) && kept.is_ok() { kept = widen(s, id, peek(l + 8) + size(id, false) * k, peek(l) + size(id, true) * k); k += 1; }
+            leave(s, e);
+            kept?;
+        }
+        i += 1;
+    }
+    Ok(r)
+}
+
+// Messages. What wParam and lParam of a message lead to has the guest's layout in a queue and in calls that the program
+// makes, and the 64-bit one where the runtime made it, above 4 GB.
+
+/// The number of a window class among those that have messages of their own, or 0.
+pub fn class_number(name: Wide) -> u64 {
+    let mut i = 0usize;
+    while i < crate::narrow_tables::CLASSES.len() { if name.is(crate::narrow_tables::CLASSES[i]) { return i as u64 + 1; } i += 1; }
+    0
+}
+/// What a message carries for a window of this class: a word as in descriptions for wParam, lParam and the result.
+fn carries(class: u64, message: u64) -> (u64, u64, u64) {
+    let (mut low, mut high) = (0usize, crate::narrow_tables::MESSAGES.len());
+    while low < high { let middle = (low + high) / 2; if crate::narrow_tables::MESSAGES[middle].0 < message { low = middle + 1; } else { high = middle; } }
+    let mut found = (0, 0, 0);
+    while low < crate::narrow_tables::MESSAGES.len() {
+        let m = crate::narrow_tables::MESSAGES[low];
+        if m.0 != message { break; }
+        if m.1 == 0 || m.1 == class { found = (m.2, m.3, m.4); }
+        low += 1;
+    }
+    found
+}
+/// The structure of a WM_NOTIFY code, or 0 for NMHDR's own.
+fn notice<S: Sys>(s: &S, from: u64, code: u64) -> u64 {
+    // Controls share some codes, with structures of their own.
+    let mut class = 0u64;
+    for n in crate::narrow_tables::CLASS_NOTICES.iter() {
+        if n.0 != code { continue; }
+        if class == 0 { class = crate::window::narrow_class(s, from) + 1; }
+        if n.1 + 1 == class { return n.2; }
+    }
+    let (mut low, mut high) = (0usize, crate::narrow_tables::NOTICES.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        let n = &crate::narrow_tables::NOTICES[middle];
+        if n.0 == code { return n.1; }
+        if n.0 < code { low = middle + 1; } else { high = middle; }
+    }
+    0
+}
+const WM_NOTIFY: u64 = 0x4E;
+const REFLECTED_NOTIFY: u64 = 0x204E;
+
+/// Sends a message to a procedure of the guest's: the window, the message, wParam and lParam, and what else it gets.
+pub fn send(s: &Mac, proc: u64, arguments: &[u64], class: u64) -> Answer {
+    let (h, message, wp, lp, n) = (arguments[0], arguments[1] & 0xFFFFFFFF, arguments[2], arguments[3], arguments.len() as u64);
+    let (mut w, mut l, r) = carries(class, message);
+    // What the program sends is in its layout already.
+    if !is_wide(wp) { w = 0; }
+    if !is_wide(lp) { l = 0; }
+    if (message == WM_NOTIFY || message == REFLECTED_NOTIFY) && l != 0 { let n = notice(s, peek(lp), peek32(lp + 16)); if n != 0 { l = IO | n << 16; } }
+    if s.p(TRACE) != 0 {
+        let mark = s.t(SCRATCH);
+        let mut b = crate::own::Buffer::new(s);
+        b.text(b"message ");
+        b.hex(message, 4, false);
+        for v in [h, wp, lp].iter() { b.text(b" "); b.hex(*v, 8, false); }
+        b.text(b" to ");
+        b.hex(proc, 8, false);
+        s.tell(b.at, b.size);
+        s.set_t(SCRATCH, mark);
+    }
+    let d = scratch(s, 8 + 4 * n);
+    poke32(d, n << 8 | n << 16);
+    poke32(d + 4, r);
+    poke32(d + 8, HANDLE);
+    poke32(d + 12, U32);
+    poke32(d + 16, w);
+    poke32(d + 20, l);
+    let mut i = 4u64;
+    while i < n { poke32(d + 8 + 4 * i, SIZE); i += 1; }
+    call_guest(s, proc, arguments, d)
+}
+
+/// A message on its way to a procedure of Mast's: wParam and lParam in the 64-bit layout, and what `done` needs.
+#[derive(Clone, Copy)]
+pub struct Received { pub wp: u64, pub lp: u64, entry: u64, was_wp: u64, was_lp: u64, w: u64, l: u64 }
+/// How many structures lParam leads to: one, a fixed number, or wParam's.
+fn several(l: u64, wp: u64) -> u64 { if how(l) & 0x80 != 0 { how(l) & 0x7F } else if how(l) == 1 { wp & 0xFFFFFFFF } else { 1 } }
+pub fn receive<S: Sys>(s: &S, class: u64, message: u64, wp: u64, lp: u64) -> Result<Received, Fault> {
+    let message = message & 0xFFFFFFFF;
+    let (w, mut l, _) = carries(class, message);
+    let mut r = Received { wp, lp, entry: 0, was_wp: wp, was_lp: lp, w: 0, l: 0 };
+    if w == 0 && l == 0 { return Ok(r); }
+    // An address or a handle may have come here with the sign of its upper bit.
+    let (wp, lp) = (if w != 0 && !is_wide(wp) { wp & 0xFFFFFFFF } else { wp }, if l != 0 && !is_wide(lp) { lp & 0xFFFFFFFF } else { lp });
+    r.was_wp = wp;
+    r.was_lp = lp;
+    if kind(w) < IN && wp >> 32 == 0 && w != 0 { r.wp = value_in(s, w, wp); }
+    if kind(l) < IN && lp >> 32 == 0 && l != 0 { r.lp = value_in(s, l, lp); }
+    if (message == WM_NOTIFY || message == REFLECTED_NOTIFY) && lp >= LEAST && lp >> 32 == 0 { let n = notice(s, handle_in(s, s.r32(lp)?), s.r32(lp + 8)?); if n != 0 { l = IO | n << 16; } }
+    let (a, b) = (kind(w) >= IN && wp >= LEAST && wp >> 32 == 0, kind(l) >= IN && lp >= LEAST && lp >> 32 == 0);
+    if !a && !b { return Ok(r); }
+    r.entry = enter(s, s.t(RSP))?;
+    if a { r.w = w; r.wp = taken(s, other(w), wp, 1, true)?; }
+    if b { r.l = l; r.lp = taken(s, other(l), lp, several(l, wp), kind(l) != OUT)?; }
+    Ok(r)
+}
+pub fn done<S: Sys>(s: &S, r: Received) -> Result<(), Fault> {
+    if r.entry == 0 { return Ok(()); }
+    if r.w != 0 && kind(r.w) != IN { given(s, other(r.w), r.wp, r.was_wp, 1)?; }
+    if r.l != 0 && kind(r.l) != IN { given(s, other(r.l), r.lp, r.was_lp, several(r.l, r.was_wp))?; }
+    leave(s, r.entry);
+    Ok(())
+}

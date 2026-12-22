@@ -4,13 +4,15 @@
 #
 # tests/net/run.sh [TEST]: wininet.dll and winhttp.dll against server.py, which it starts on 127.0.0.1 for itself.
 # Nothing else is asked for anything. `host/build.sh` comes first; MAST names another mast than build/mast.framework's.
+# BITS=32 builds the programs for 32-bit Windows.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-here=$PWD/tests/net out=${OUT:-$PWD/build/tests/net} test=${1:-all}
+here=$PWD/tests/net out=${OUT:-$PWD/build/tests/net${BITS:-}} test=${1:-all}
 rm -rf "$out" && mkdir -p "$out/server"
 mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
+[ "${BITS:-64}" = 32 ] && compiler=i686-w64-mingw32-g++ || compiler=x86_64-w64-mingw32-g++
 for p in wininet winhttp; do
-  x86_64-w64-mingw32-g++ -O2 -Wall -Wno-missing-field-initializers -static "$here/$p.cpp" -o "$out/$p.exe" -l$p -lcrypt32
+  $compiler -O2 -Wall -Wno-missing-field-initializers -static "$here/$p.cpp" -o "$out/$p.exe" -l$p -lcrypt32
 done
 "$here/certificates.sh" "$out/server"
 python3 "$here/server.py" "$out/server" > "$out/server.log" 2>&1 &
@@ -18,7 +20,7 @@ server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
 for _ in $(seq 100); do [ ! -s "$out/server/ports" ] || break; sleep 0.1; done
 [ -s "$out/server/ports" ] || { echo "net: the server doesn't start, see $out/server.log"; exit 1; }
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_BUNDLES="$out/bundles" MAST_PASTEBOARD="mast.test.net$$" MAST_AUDIO=null
 cd "$out"        # the program sees the folder that it was started in
 failed=0
 one() { # NAME PROGRAM TEST COMMAND...

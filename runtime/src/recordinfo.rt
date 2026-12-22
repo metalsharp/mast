@@ -36,10 +36,11 @@ const RECORD: u64 = 36;
 const NO_FIELD: u64 = 0x8002802B;
 const UNSUPPORTED: u64 = 0x80028019;
 
-/// Partial: a union isn't a record here, as documented.
+/// Partial: a union isn't a record here, as documented, and for 32-bit programs nothing is, see `CreateTypeLib2`.
 pub fn GetRecordInfoFromTypeInfo<S: Sys>(s: &S, info: u64, to: u64) -> Answer {
     if info == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
+    if s.narrow() { return Ok(UNSUPPORTED); }
     let Some(a) = Attributes::of(s, info)? else { return Ok(E_INVALIDARG); };
     if a.kind != RECORD_TYPE { return Ok(E_INVALIDARG); }
     // Without a GUID it can't be told from others.
@@ -58,9 +59,9 @@ pub fn GetRecordInfoFromTypeInfo<S: Sys>(s: &S, info: u64, to: u64) -> Answer {
         s.clear(r, 24)?;
         let mut e = invoke(s, info, 6, &[i, r])?;
         if !failed(e) {
-            let d = s.r64(r)?;
+            let d = word(s, r)?;
             invoke(s, info, 7, &[s.r32(d)?, r + 8, 1, r + 16])?;
-            poke(f + NAME, s.r64(r + 8)?);
+            poke(f + NAME, word(s, r + 8)?);
             poke(f + PLACE, s.r32(d + 16)?);
             poke(o + COUNT, i + 1);
             e = field_kind(s, info, d + 24, f, r + 16)?;
@@ -69,7 +70,7 @@ pub fn GetRecordInfoFromTypeInfo<S: Sys>(s: &S, info: u64, to: u64) -> Answer {
         if failed(e) { free(s, r); release(s, o)?; return Ok(e); }
     }
     free(s, r);
-    s.w64(to, o)?;
+    put_word(s, to, o)?;
     Ok(S_OK)
 }
 fn field_kind<S: Sys>(s: &S, info: u64, d: u64, f: u64, r: u64) -> Answer {
@@ -82,31 +83,31 @@ fn field_kind<S: Sys>(s: &S, info: u64, d: u64, f: u64, r: u64) -> Answer {
     }
     let (kind, _) = flat(s, info, d)?;
     poke(f + KIND, kind);
-    poke(f + EACH, if kind & (ARRAY | BYREF) != 0 { 8 } else { crate::variant::size_of(kind) });
+    poke(f + EACH, crate::variant::size_in(s, kind));
     if kind == RECORD {
         if s.r16(d + 8)? != USER { return Ok(UNSUPPORTED); }
         let i = referred(s, info, s.r32(d)?)?;
-        s.w64(r, 0)?;
+        put_word(s, r, 0)?;
         let e = GetRecordInfoFromTypeInfo(s, i, r)?;
         release(s, i)?;
         if failed(e) { return Ok(e); }
-        poke(f + INNER, s.r64(r)?);
-        poke(f + EACH, s.r64(s.r64(r)? + SIZE)?);
+        poke(f + INNER, word(s, r)?);
+        poke(f + EACH, s.r64(word(s, r)? + SIZE)?);
     }
     Ok(if peek(f + EACH) == 0 { UNSUPPORTED } else { S_OK })
 }
 /// Partial: a type library can't be loaded, see `typelib`.
 pub fn GetRecordInfoFromGuids<S: Sys>(s: &S, lib: u64, major: u64, minor: u64, locale: u64, class: u64, to: u64) -> Answer {
     if lib == 0 || class == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.w64(to, 0)?;
+    put_word(s, to, 0)?;
     let r = room(s, 16);
     s.clear(r, 16)?;
     let mut e = crate::typelib::LoadRegTypeLib(s, lib, major, minor, locale, r)?;
     if !failed(e) {
-        let l = s.r64(r)?;
+        let l = word(s, r)?;
         e = invoke(s, l, 6, &[class, r + 8])?;
         release(s, l)?;
-        if !failed(e) { let i = s.r64(r + 8)?; e = GetRecordInfoFromTypeInfo(s, i, to)?; release(s, i)?; }
+        if !failed(e) { let i = word(s, r + 8)?; e = GetRecordInfoFromTypeInfo(s, i, to)?; release(s, i)?; }
     }
     free(s, r);
     Ok(e)
@@ -126,7 +127,7 @@ fn clear_value<S: Sys>(s: &S, f: u64, at: u64) -> Answer {
     let kind = peek(f + KIND);
     if kind == RECORD { return MastRecord_RecordClear(s, peek(f + INNER), at); }
     if kind == 12 { return VariantClear(s, at); }
-    let v = if peek(f + EACH) == 8 { s.r64(at)? } else { 0 };
+    let v = if crate::variant::is_pointer(kind) { word(s, at)? } else { 0 };
     s.clear(at, peek(f + EACH))?;
     if v == 0 || kind & BYREF != 0 { return Ok(S_OK); }
     if kind & ARRAY != 0 { return crate::safearray::SafeArrayDestroy(s, v); }
@@ -140,9 +141,9 @@ fn copy_value<S: Sys>(s: &S, f: u64, from: u64, to: u64) -> Answer {
     s.clear(to, size)?;
     if kind == RECORD { return copy_fields(s, peek(f + INNER), from, to); }
     if kind == 12 { return VariantCopy(s, to, from); }
-    if kind & (ARRAY | BYREF) == ARRAY { let a = s.r64(from)?; return if a == 0 { Ok(S_OK) } else { crate::safearray::SafeArrayCopy(s, a, to) }; }
-    if kind == 8 { let b = s.r64(from)?; if b != 0 { s.w64(to, new_bstr(s, bstr_text(s, b)?)?)?; } return Ok(S_OK); }
-    if kind == 9 || kind == 13 { add_ref(s, s.r64(from)?)?; }
+    if kind & (ARRAY | BYREF) == ARRAY { let a = word(s, from)?; return if a == 0 { Ok(S_OK) } else { crate::safearray::SafeArrayCopy(s, a, to) }; }
+    if kind == 8 { let b = word(s, from)?; if b != 0 { put_word(s, to, new_bstr(s, bstr_text(s, b)?)?)?; } return Ok(S_OK); }
+    if kind == 9 || kind == 13 { add_ref(s, word(s, from)?)?; }
     s.give(to, s.span(from, size, READ)?, size)?;
     Ok(S_OK)
 }
@@ -175,7 +176,7 @@ pub fn MastRecord_GetTypeInfo<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
     let i = s.r64(o + INFO)?;
     add_ref(s, i)?;
-    s.w64(to, i)?;
+    put_word(s, to, i)?;
     Ok(S_OK)
 }
 fn field_named<S: Sys>(s: &S, o: u64, name: u64) -> Answer {
@@ -185,10 +186,10 @@ fn field_named<S: Sys>(s: &S, o: u64, name: u64) -> Answer {
 }
 /// A VARIANT that points to a field.
 fn point<S: Sys>(s: &S, f: u64, at: u64, to: u64) -> Result<(), Fault> {
-    s.clear(to, 24)?;
+    s.clear(to, variant_size(s))?;
     s.w16(to, peek(f + KIND) | BYREF)?;
-    s.w64(to + 8, at)?;
-    if peek(f + KIND) == RECORD { s.w64(to + 16, peek(f + INNER))?; }
+    put_word(s, to + 8, at)?;
+    if peek(f + KIND) == RECORD { put_word(s, second(s, to), peek(f + INNER))?; }
     Ok(())
 }
 /// Partial: an array of a fixed size in the structure isn't given.
@@ -207,7 +208,7 @@ pub fn MastRecord_GetField<S: Sys>(s: &S, o: u64, data: u64, name: u64, to: u64)
 /// Partial: as GetField.
 pub fn MastRecord_GetFieldNoCopy<S: Sys>(s: &S, o: u64, data: u64, name: u64, to: u64, array: u64) -> Answer {
     if data == 0 || name == 0 || to == 0 { return Ok(E_INVALIDARG); }
-    s.want64(array, 0)?;
+    want_word(s, array, 0)?;
     let f = field_named(s, o, name)?;
     if f == 0 { return Ok(NO_FIELD); }
     if peek(f + MANY) != 0 { return Ok(E_NOTIMPL); }
@@ -224,7 +225,7 @@ fn put_field<S: Sys>(s: &S, o: u64, data: u64, name: u64, value: u64, take: bool
         let (k, from) = crate::variant::inside(s, value)?;
         if k != RECORD { return Ok(0x80020005); }
         // By reference the data are there, otherwise behind the VARIANT's pointer.
-        let from = if s.r16(value)? & BYREF != 0 { from } else { s.r64(from)? };
+        let from = if s.r16(value)? & BYREF != 0 { from } else { word(s, from)? };
         return MastRecord_RecordCopy(s, peek(f + INNER), from, at);
     }
     let r = room(s, 24);
@@ -251,7 +252,7 @@ pub fn MastRecord_GetFieldNames<S: Sys>(s: &S, o: u64, count: u64, names: u64) -
     let all = s.r64(o + COUNT)?;
     if names == 0 { s.w32(count, all)?; return Ok(S_OK); }
     let n = least(all, s.r32(count)?);
-    for i in 0..n { s.w64(names + 8 * i, new_bstr(s, bstr_text(s, peek(peek(o + LIST) + FIELD * i + NAME))?)?)?; }
+    for i in 0..n { put_word(s, names + word_size(s, names) * i, new_bstr(s, bstr_text(s, peek(peek(o + LIST) + FIELD * i + NAME))?)?)?; }
     s.w32(count, n)?;
     Ok(S_OK)
 }
@@ -274,10 +275,10 @@ pub fn MastRecord_RecordCreate<S: Sys>(s: &S, o: u64) -> Answer {
 pub fn MastRecord_RecordCreateCopy<S: Sys>(s: &S, o: u64, from: u64, to: u64) -> Answer {
     if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
     let at = MastRecord_RecordCreate(s, o)?;
-    s.w64(to, at)?;
+    put_word(s, to, at)?;
     if at == 0 { return Ok(E_OUTOFMEMORY); }
     let e = copy_fields(s, o, from, at)?;
-    if failed(e) { MastRecord_RecordDestroy(s, o, at)?; s.w64(to, 0)?; }
+    if failed(e) { MastRecord_RecordDestroy(s, o, at)?; put_word(s, to, 0)?; }
     Ok(e)
 }
 pub fn MastRecord_RecordDestroy<S: Sys>(s: &S, o: u64, data: u64) -> Answer {

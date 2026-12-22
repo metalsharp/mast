@@ -85,7 +85,7 @@ public:
     FontFile(Ref<IDWriteFontFileLoader> loader, Bytes key) : loader(std::move(loader)), key(std::move(key)) {}
     void *other(const GUID &g) override { return g == id ? this : nullptr; }
     HRESULT load(FilePtr &out);
-    HRESULT GetReferenceKey(const void **key, UINT *size) override;
+    HRESULT GetReferenceKey(mbi::out<const void *> key, UINT *size) override;
     HRESULT GetLoader(IDWriteFontFileLoader **out) override;
     HRESULT Analyze(BOOL *supported, UINT *type, UINT *face_type, UINT *faces) override;
 };
@@ -177,7 +177,7 @@ public:
     std::unordered_map<uint16_t, CF<CGPathRef>> changed;
 
     UINT GetType() override { return font->cff ? 0 : 1; }
-    HRESULT GetFiles(UINT *count, IDWriteFontFile **files) override;
+    HRESULT GetFiles(UINT *count, mbi::out<IDWriteFontFile *, mbi::at(1)> files) override;
     UINT GetIndex() override { UINT i = 0; entry->file(&i); return i; }
     UINT GetSimulations() override { return simulations; }
     BOOL IsSymbolFont() override { return font->symbol; }
@@ -185,7 +185,7 @@ public:
     uint16_t GetGlyphCount() override { return font->glyphs; }
     HRESULT GetDesignGlyphMetrics(const uint16_t *glyphs, UINT count, DWRITE_GLYPH_METRICS *out, BOOL sideways) override;
     HRESULT GetGlyphIndices(const UINT *codes, UINT count, uint16_t *glyphs) override;
-    HRESULT TryGetFontTable(UINT tag, const void **data, UINT *size, void **context, BOOL *exists) override;
+    HRESULT TryGetFontTable(UINT tag, mbi::out<const void *> data, UINT *size, mbi::out<void *> context, BOOL *exists) override;
     void ReleaseFontTable(void *) override {}
     HRESULT GetGlyphRunOutline(float em, const uint16_t *glyphs, const float *advances, const DWRITE_GLYPH_OFFSET *offsets, UINT count, BOOL sideways, BOOL right_to_left, ID2D1SimplifiedGeometrySink *sink) override;
     HRESULT GetRecommendedRenderingMode(float em, float pixels, UINT measuring, IDWriteRenderingParams *params, UINT *mode) override;
@@ -224,8 +224,8 @@ public:
     HRESULT AreGlyphsLocal(const uint16_t *, UINT, BOOL, BOOL *are) override { if (!are) return E_POINTER; *are = 1; return S_OK; }
     HRESULT GetGlyphImageFormats_1(uint16_t glyph, UINT first, UINT last, UINT *formats) override;
     UINT GetGlyphImageFormats() override;
-    HRESULT GetGlyphImageData(uint16_t glyph, UINT pixels, UINT format, DWRITE_GLYPH_IMAGE_DATA *out, void **context) override;
-    void ReleaseGlyphImageData(void *context) override { delete static_cast<Bytes *>(context); }
+    HRESULT GetGlyphImageData(uint16_t glyph, UINT pixels, UINT format, mbi::out<DWRITE_GLYPH_IMAGE_DATA> out, mbi::out<HANDLE> context) override;
+    void ReleaseGlyphImageData(HANDLE context) override { delete reinterpret_cast<Bytes *>(static_cast<uint64_t>(context)); }
     UINT GetFontAxisValueCount() override;
     HRESULT GetFontAxisValues(DWRITE_FONT_AXIS_VALUE *values, UINT count) override;
     BOOL HasVariations() override { return font->varies; }

@@ -193,37 +193,47 @@ static void copy_row(const Bitmap &b, INT from, const BYTE *p, int px, INT to, B
     }
     store_row(to, q, b.palette.empty() && to & FormatIndexed ? default_palette(to) : b.palette, qx, n, t.data());
 }
-GDIP(GdipBitmapLockBits, Bitmap *b, const RectI *rect, UINT mode, INT format, BitmapData *d) {
+GDIP(GdipBitmapLockBits, Bitmap *b, const RectI *rect, UINT mode, INT format, mbi::io<BitmapData> d) {
     NEED(bitmap_of(b) && d);
     std::lock_guard g(b->lock);
     if (b->busy) return WrongState;
     RectI r = rect ? *rect : RectI{ 0, 0, b->w, b->h };
     if (!format) format = b->format;
     NEED(known_format(format) && r.X >= 0 && r.Y >= 0 && r.Width > 0 && r.Height > 0 && r.Width <= b->w - r.X && r.Height <= b->h - r.Y && mode & 7 && mode < 8);
+    BYTE *made = nullptr;
     bool buffer = mode & 4, direct = !buffer && format == b->format && !(r.X * bits_of(format) & 7);
     if (buffer) NEED(d->Scan0);
     d->Width = UINT(r.Width); d->Height = UINT(r.Height); d->PixelFormat = format;
-    if (direct) { d->Stride = b->stride; d->Scan0 = b->row(r.Y) + r.X * bits_of(format) / 8; }
+    if (direct) { d->Stride = b->stride; d->Scan0 = b->row(r.Y) + r.X * bits_of(format) / 8;
+        if (host->narrow) {
+            // The bitmap's pixels once more, where the program reaches them. With a stride below 0 they are the program's own.
+            d->Scan0 = static_cast<BYTE *>(host->low(d->Scan0, b->stride > 0 ? size_t(b->stride) * size_t(r.Height - 1) + size_t((r.Width * bits_of(format) + 7) / 8) : 1));
+            if (!d->Scan0) return OutOfMemory;
+        }
+    }
     else {
         if (!buffer) {
             d->Stride = stride_of(r.Width, format);
-            d->Scan0 = static_cast<BYTE *>(calloc(size_t(d->Stride) * size_t(r.Height) + 16, 1));
+            size_t size = size_t(d->Stride) * size_t(r.Height) + 16;
+            void *low = nullptr;
+            if (host->narrow) host->allocate(size, &low); else low = calloc(size, 1);
+            d->Scan0 = made = static_cast<BYTE *>(low);
             if (!d->Scan0) return OutOfMemory;
         }
         if (mode & 1) for (int y = 0; y < r.Height; y++) copy_row(*b, b->format, b->row(r.Y + y), r.X, format, d->Scan0 + int64_t(d->Stride) * y, 0, r.Width);
     }
     b->busy = true;
-    b->locked = { r, mode, format, direct, buffer };
+    b->locked = { r, mode, format, direct, buffer, made };
     return Ok;
 }
-GDIP(GdipBitmapUnlockBits, Bitmap *b, BitmapData *d) {
+GDIP(GdipBitmapUnlockBits, Bitmap *b, mbi::io<BitmapData> d) {
     NEED(bitmap_of(b) && d);
     std::lock_guard g(b->lock);
     if (!b->busy || !b->locked.mode) return WrongState;
     auto l = b->locked;
     if (!l.direct) {
         if (l.mode & 2) for (int y = 0; y < l.r.Height; y++) copy_row(*b, l.format, d->Scan0 + int64_t(d->Stride) * y, 0, b->format, b->row(l.r.Y + y), l.r.X, l.r.Width);
-        if (!l.buffer) { free(d->Scan0); d->Scan0 = nullptr; }
+        if (!l.buffer) { if (host->narrow) host->release(l.made); else free(l.made); d->Scan0 = nullptr; }
     }
     b->busy = false;
     b->locked = {};

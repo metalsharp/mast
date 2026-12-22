@@ -11,19 +11,33 @@
 #include <set>
 
 using MMRESULT = UINT;
-using HANDLE_MM = uint64_t;
-using WORD_PTR = uint64_t;
+using HANDLE_MM = HANDLE;
+using WORD_PTR = uintptr_t;
 constexpr MMRESULT NOERROR = 0, MMSYSERR_ERROR = 1, MMSYSERR_BADDEVICEID = 2, MMSYSERR_ALLOCATED = 4, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6, MMSYSERR_NOTSUPPORTED = 8, MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11,
     WAVERR_BADFORMAT = 32, WAVERR_STILLPLAYING = 33, WAVERR_UNPREPARED = 34, MIDIERR_UNPREPARED = 64, MIDIERR_STILLPLAYING = 65;
 constexpr DWORD CALLBACK_WINDOW = 0x10000, CALLBACK_THREAD = 0x20000, CALLBACK_FUNCTION = 0x30000, CALLBACK_EVENT = 0x50000, CALLBACK_TYPE = 0x70000;
 constexpr DWORD WHDR_DONE = 1, WHDR_PREPARED = 2, WHDR_BEGINLOOP = 4, WHDR_ENDLOOP = 8, WHDR_INQUEUE = 16;
 
 #pragma pack(push, 1)
-struct WAVEHDR { BYTE *lpData; DWORD dwBufferLength, dwBytesRecorded; WORD_PTR dwUser; DWORD dwFlags, dwLoops; WAVEHDR *lpNext; WORD_PTR reserved; };
-struct MIDIHDR { BYTE *lpData; DWORD dwBufferLength, dwBytesRecorded; WORD_PTR dwUser; DWORD dwFlags; MIDIHDR *lpNext; WORD_PTR reserved; DWORD dwOffset; WORD_PTR dwReserved[8]; };
 struct MMTIME { UINT wType; union { DWORD value; BYTE bytes[8]; } u; };
 #pragma pack(pop)
-static_assert(sizeof(WAVEHDR) == 48 && sizeof(MMTIME) == 12);
+static_assert(sizeof(MMTIME) == 12);
+
+// A WAVEHDR or a MIDIHDR of the program's. Both sides work with it for as long as it is queued, so it is used where it is,
+// as the program has it: with pointers of 32 or of 64 bits. Both begin with lpData, dwBufferLength, dwBytesRecorded, dwUser
+// and dwFlags. Then a WAVEHDR has dwLoops, and a MIDIHDR lpNext, reserved and dwOffset.
+struct Header {
+    uint8_t *at;
+    static size_t pointer() { return host->narrow ? 4 : 8; }
+    DWORD &number(size_t offset) const { return *reinterpret_cast<DWORD *>(at + offset); }
+    explicit operator bool() const { return at != nullptr; }
+    BYTE *data() const { BYTE *p = nullptr; memcpy(&p, at, pointer()); return p; }
+    DWORD &length() const { return number(pointer()); }
+    DWORD &recorded() const { return number(pointer() + 4); }
+    DWORD &flags() const { return number(2 * pointer() + 8); }
+    DWORD &loops() const { return number(2 * pointer() + 12); }
+    DWORD &offset() const { return number(4 * pointer() + 12); }
+};
 
 // How an opened device tells the program what happened.
 struct Teller {
@@ -39,8 +53,8 @@ void post(HWND window, UINT message, uint64_t a, uint64_t b);
 // The objects behind handles: what isn't in here isn't a handle.
 template <class T> class Handles {
     std::mutex lock;
-    std::map<HANDLE_MM, std::shared_ptr<T>> all;
-    HANDLE_MM next;
+    std::map<uint64_t, std::shared_ptr<T>> all;
+    uint64_t next;
 public:
     explicit Handles(HANDLE_MM first) : next(first) {}
     HANDLE_MM add(std::shared_ptr<T> t) { std::lock_guard g(lock); next += 4; all[next] = std::move(t); return next; }
@@ -84,3 +98,5 @@ std::vector<mbi_export> wave_exports();
 std::vector<mbi_export> midi_exports();
 std::vector<mbi_export> mci_exports();
 std::vector<mbi_export> mmio_exports();
+std::vector<mbi_structure> mci_structures();
+std::vector<mbi_structure> mmio_structures();

@@ -49,20 +49,33 @@ void run(std::function<void()> what) {
 }
 void leave_program() { leaving = true; }
 
-void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n) {
+void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n, DWORD size) {
     if (!callback || leaving) return;
+    // What a 32-bit program can't reach is lent to it. A buffer of its own it gets as it gave it.
+    if (host->narrow && reinterpret_cast<uint64_t>(info) >> 32) {
+        uint64_t v[] = { id, context, status, reinterpret_cast<uint64_t>(info), n, };
+        char types[40];
+        snprintf(types, sizeof types, "vkZI{in:u8*=%u}I", size);
+        host->call_program(callback, types, v);
+        return;
+    }
     uint64_t v[] = { id, context, status, reinterpret_cast<uint64_t>(info), n };
-    host->call_program(callback, "vLLIpI", v);
+    host->call_program(callback, "vkZIpI", v);
 }
 void *program_memory(size_t n) {
     static const mbi_addr f = program_function("kernel32.dll", "GlobalAlloc");
     uint64_t v[] = { 0x40, n };                                 // GPTR
-    return f ? reinterpret_cast<void *>(host->call_program(f, "LIL", v)) : nullptr;
+    return f ? reinterpret_cast<void *>(host->call_program(f, "pIZ", v)) : nullptr;
+}
+void free_program_memory(void *p) {
+    static const mbi_addr f = program_function("kernel32.dll", "GlobalFree");
+    uint64_t v[] = { reinterpret_cast<uint64_t>(p) };
+    if (f && p) host->call_program(f, "pp", v);
 }
 uint64_t certificate_context(const std::string &der) {
     static const mbi_addr f = program_function("crypt32.dll", "CertCreateCertificateContext");
     uint64_t v[] = { 1, reinterpret_cast<uint64_t>(der.data()), der.size() };   // X509_ASN_ENCODING
-    return f && !der.empty() ? host->call_program(f, "LIpI", v) : 0;
+    return f && !der.empty() ? host->call_program(f, "pI{in:u8*2}I", v) : 0;
 }
 
 } // namespace net

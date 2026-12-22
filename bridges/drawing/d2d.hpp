@@ -23,6 +23,7 @@ struct D2D_MATRIX4 { float m[4][4]; };
 struct D2D_PIXEL_FORMAT { UINT format, alphaMode; };
 struct D2D_BITMAP_PROPERTIES { D2D_PIXEL_FORMAT pixelFormat; float dpiX, dpiY; };
 struct D2D_BITMAP_PROPERTIES1 { D2D_PIXEL_FORMAT pixelFormat; float dpiX, dpiY; UINT bitmapOptions; struct ID2D1ColorContext *colorContext; };
+MBI_STRUCTURE(D2D_BITMAP_PROPERTIES1, "format:u32*2 dpi:f32*2 options:u32 context:object:ID2D1ColorContext")
 struct D2D_GRADIENT_STOP { float position; D2D_COLOR color; };
 struct D2D_BRUSH_PROPERTIES { float opacity; D2D_MATRIX transform; };
 struct D2D_BITMAP_BRUSH_PROPERTIES { UINT extendModeX, extendModeY, interpolationMode; };
@@ -37,15 +38,19 @@ struct D2D_ROUNDED_RECT { D2D_RECT rect; float radiusX, radiusY; };
 struct D2D_STROKE_STYLE_PROPERTIES { UINT startCap, endCap, dashCap, lineJoin; float miterLimit; UINT dashStyle; float dashOffset; };
 struct D2D_STROKE_STYLE_PROPERTIES1 : D2D_STROKE_STYLE_PROPERTIES { UINT transformType; };
 struct D2D_LAYER_PARAMETERS { D2D_RECT contentBounds; struct ID2D1Geometry *geometricMask; UINT maskAntialiasMode; D2D_MATRIX maskTransform; float opacity; struct ID2D1Brush *opacityBrush; UINT layerOptions; };
+MBI_STRUCTURE(D2D_LAYER_PARAMETERS, "bounds:f32*4 mask:object:ID2D1Geometry antialias:u32 transform:f32*6 opacity:f32 brush:object:ID2D1Brush options:u32")
 struct D2D_RENDER_TARGET_PROPERTIES { UINT type; D2D_PIXEL_FORMAT pixelFormat; float dpiX, dpiY; UINT usage, minLevel; };
 struct D2D_HWND_PROPERTIES { HWND hwnd; D2D_SIZE_U pixelSize; UINT presentOptions; };
+MBI_STRUCTURE(D2D_HWND_PROPERTIES, "window:handle size:u32*2 options:u32")
 struct D2D_DRAWING_STATE { UINT antialiasMode, textAntialiasMode; uint64_t tag1, tag2; D2D_MATRIX transform; };
 struct D2D_DRAWING_STATE1 : D2D_DRAWING_STATE { UINT primitiveBlend, unitMode; };
 struct D2D_FACTORY_OPTIONS { UINT debugLevel; };
 struct D2D_MAPPED_RECT { UINT pitch; BYTE *bits; };
+MBI_STRUCTURE(D2D_MAPPED_RECT, "pitch:u32 bits:ptr")
 struct D2D_POINT_DESCRIPTION { D2D_POINT point, unitTangentVector; UINT endSegment, endFigure; float lengthToEndSegment; };
 struct D2D_RENDERING_CONTROLS { UINT bufferPrecision; D2D_SIZE_U tileSize; };
 struct D2D_EFFECT_INPUT { struct ID2D1Effect *effect; UINT inputIndex; D2D_RECT inputRectangle; };
+MBI_STRUCTURE(D2D_EFFECT_INPUT, "effect:object:ID2D1Effect index:u32 rectangle:f32*4")
 struct D2D_CREATION_PROPERTIES { UINT threadingMode, debugLevel, options; };
 static_assert(sizeof(D2D_LAYER_PARAMETERS) == 72 && sizeof(D2D_BITMAP_PROPERTIES1) == 32 && sizeof(D2D_DRAWING_STATE1) == 56 && sizeof(D2D_HWND_PROPERTIES) == 24 && sizeof(D2D_RENDER_TARGET_PROPERTIES) == 28 && sizeof(D2D_EFFECT_INPUT) == 32);
 template <> inline constexpr int mbi::reals<D2D_SIZE_F> = 2;
@@ -74,6 +79,7 @@ MBI_FORWARD(IDXGIObject) MBI_FORWARD(IDXGIDeviceSubObject) MBI_FORWARD(IDXGISurf
 // Of DXGI, what Direct2D takes from its own bridge or another's.
 struct DXGI_SURFACE_DESC { UINT Width, Height, Format, SampleCount, SampleQuality; };
 struct DXGI_MAPPED_RECT { int32_t Pitch; BYTE *pBits; };
+MBI_STRUCTURE(DXGI_MAPPED_RECT, "pitch:i32 bits:ptr")
 struct IDXGIObject : IUnknown {
     virtual HRESULT SetPrivateData(const GUID &name, UINT size, const void *data) = 0;
     virtual HRESULT SetPrivateDataInterface(const GUID &name, IUnknown *object) = 0;
@@ -83,13 +89,13 @@ struct IDXGIObject : IUnknown {
 struct IDXGIDeviceSubObject : IDXGIObject { virtual HRESULT GetDevice(const GUID &iid, mbi::any out) = 0; };
 struct IDXGISurface : IDXGIDeviceSubObject {
     virtual HRESULT GetDesc(DXGI_SURFACE_DESC *out) = 0;
-    virtual HRESULT Map(DXGI_MAPPED_RECT *out, UINT flags) = 0;
+    virtual HRESULT Map(mbi::out<DXGI_MAPPED_RECT> out, UINT flags) = 0;
     virtual HRESULT Unmap() = 0;
 };
 struct IDXGIDevice : IDXGIObject {
-    virtual HRESULT GetAdapter(void **out) = 0;
+    virtual HRESULT GetAdapter(mbi::out<void *> out) = 0;
     virtual HRESULT CreateSurface(const void *desc, UINT count, UINT usage, const void *shared, IDXGISurface **out) = 0;
-    virtual HRESULT QueryResourceResidency(void *const *resources, UINT *residency, UINT count) = 0;
+    virtual HRESULT QueryResourceResidency(mbi::in<IUnknown *, mbi::times(3)> resources, UINT *residency, UINT count) = 0;
     virtual HRESULT SetGPUThreadPriority(int32_t priority) = 0;
     virtual HRESULT GetGPUThreadPriority(int32_t *priority) = 0;
 };
@@ -112,8 +118,8 @@ struct ID2D1Bitmap : ID2D1Image {
 struct ID2D1Bitmap1 : ID2D1Bitmap {
     virtual void GetColorContext(ID2D1ColorContext **out) = 0;
     virtual UINT GetOptions() = 0;
-    virtual HRESULT GetSurface(void **out) = 0;             // an IDXGISurface that the program gave, whose own bridge tells its type
-    virtual HRESULT Map(UINT options, D2D_MAPPED_RECT *out) = 0;
+    virtual HRESULT GetSurface(mbi::out<IUnknown *> out) = 0;             // an IDXGISurface that the program gave, whose own bridge tells its type
+    virtual HRESULT Map(UINT options, mbi::out<D2D_MAPPED_RECT> out) = 0;
     virtual HRESULT Unmap() = 0;
 };
 struct ID2D1GradientStopCollection : ID2D1Resource {
@@ -216,7 +222,7 @@ struct ID2D1EllipseGeometry : ID2D1Geometry { virtual void GetEllipse(D2D_ELLIPS
 struct ID2D1GeometryGroup : ID2D1Geometry {
     virtual UINT GetFillMode() = 0;
     virtual UINT GetSourceGeometryCount() = 0;
-    virtual void GetSourceGeometries(void **out, UINT count) = 0;
+    virtual void GetSourceGeometries(mbi::out<ID2D1Geometry *, mbi::times(2)> out, UINT count) = 0;
 };
 struct ID2D1TransformedGeometry : ID2D1Geometry {
     virtual void GetSourceGeometry(ID2D1Geometry **out) = 0;
@@ -255,7 +261,7 @@ struct ID2D1DrawingStateBlock1 : ID2D1DrawingStateBlock {
 struct ID2D1RenderTarget : ID2D1Resource {
     virtual HRESULT CreateBitmap(D2D_SIZE_U size, const void *from, UINT pitch, const D2D_BITMAP_PROPERTIES *how, ID2D1Bitmap **out) = 0;
     virtual HRESULT CreateBitmapFromWicBitmap(IWICBitmapSource *source, const D2D_BITMAP_PROPERTIES *how, ID2D1Bitmap **out) = 0;
-    virtual HRESULT CreateSharedBitmap(const GUID &iid, void *data, const D2D_BITMAP_PROPERTIES *how, ID2D1Bitmap **out) = 0;
+    virtual HRESULT CreateSharedBitmap(const GUID &iid, IUnknown *data, const D2D_BITMAP_PROPERTIES *how, ID2D1Bitmap **out) = 0;
     virtual HRESULT CreateBitmapBrush(ID2D1Bitmap *bitmap, const D2D_BITMAP_BRUSH_PROPERTIES *how, const D2D_BRUSH_PROPERTIES *brush, ID2D1BitmapBrush **out) = 0;
     virtual HRESULT CreateSolidColorBrush(const D2D_COLOR *color, const D2D_BRUSH_PROPERTIES *brush, ID2D1SolidColorBrush **out) = 0;
     virtual HRESULT CreateGradientStopCollection(const D2D_GRADIENT_STOP *stops, UINT count, UINT gamma, UINT extend, ID2D1GradientStopCollection **out) = 0;
@@ -314,7 +320,7 @@ struct ID2D1HwndRenderTarget : ID2D1RenderTarget {
     virtual HWND GetHwnd() = 0;
 };
 struct ID2D1GdiInteropRenderTarget : IUnknown {
-    virtual HRESULT GetDC(UINT mode, HANDLE *out) = 0;
+    virtual HRESULT GetDC(UINT mode, mbi::out<HANDLE> out) = 0;
     virtual HRESULT ReleaseDC(const RECT *changed) = 0;
 };
 struct ID2D1DCRenderTarget : ID2D1RenderTarget { virtual HRESULT BindDC(HANDLE dc, const RECT *box) = 0; };
@@ -352,7 +358,7 @@ struct ID2D1DeviceContext : ID2D1RenderTarget {
     virtual HRESULT InvalidateEffectInputRectangle(ID2D1Effect *effect, UINT input, const D2D_RECT *r) = 0;
     virtual HRESULT GetEffectInvalidRectangleCount(ID2D1Effect *effect, UINT *count) = 0;
     virtual HRESULT GetEffectInvalidRectangles(ID2D1Effect *effect, D2D_RECT *out, UINT count) = 0;
-    virtual HRESULT GetEffectRequiredInputRectangles(ID2D1Effect *effect, const D2D_RECT *of, const D2D_EFFECT_INPUT *inputs, D2D_RECT *out, UINT count) = 0;
+    virtual HRESULT GetEffectRequiredInputRectangles(ID2D1Effect *effect, const D2D_RECT *of, mbi::in<D2D_EFFECT_INPUT, mbi::times(5)> inputs, D2D_RECT *out, UINT count) = 0;
     virtual void FillOpacityMask_1(ID2D1Bitmap *mask, ID2D1Brush *brush, const D2D_RECT *to, const D2D_RECT *from) = 0;
 };
 struct ID2D1GeometryRealization : ID2D1Resource {};
@@ -407,7 +413,7 @@ struct ID2D1DeviceContext2 : ID2D1DeviceContext1 {
     virtual HRESULT CreateGradientMesh(const void *patches, UINT count, ID2D1GradientMesh **out) = 0;
     virtual HRESULT CreateImageSourceFromWic(IWICBitmapSource *source, UINT options, UINT alpha, ID2D1ImageSourceFromWic **out) = 0;
     virtual HRESULT CreateLookupTable3D(UINT precision, const UINT *extents, const BYTE *data, UINT size, const UINT *strides, ID2D1LookupTable3D **out) = 0;
-    virtual HRESULT CreateImageSourceFromDxgi(void *const *surfaces, UINT count, UINT space, UINT options, ID2D1ImageSource **out) = 0;
+    virtual HRESULT CreateImageSourceFromDxgi(mbi::in<IUnknown *, mbi::times(2)> surfaces, UINT count, UINT space, UINT options, ID2D1ImageSource **out) = 0;
     virtual HRESULT GetGradientMeshWorldBounds(ID2D1GradientMesh *mesh, D2D_RECT *out) = 0;
     virtual void DrawInk(ID2D1Ink *ink, ID2D1Brush *brush, ID2D1InkStyle *style) = 0;
     virtual void DrawGradientMesh(ID2D1GradientMesh *mesh) = 0;
@@ -527,7 +533,7 @@ struct ID2D1Device1 : ID2D1Device {
 struct ID2D1Device2 : ID2D1Device1 {
     virtual HRESULT CreateDeviceContext_2(UINT options, ID2D1DeviceContext2 **out) = 0;
     virtual void FlushDeviceContexts(ID2D1Bitmap *b) = 0;
-    virtual HRESULT GetDxgiDevice(void **out) = 0;          // an IDXGIDevice, as above
+    virtual HRESULT GetDxgiDevice(mbi::out<IUnknown *> out) = 0;          // an IDXGIDevice, as above
 };
 struct ID2D1Device3 : ID2D1Device2 { virtual HRESULT CreateDeviceContext_3(UINT options, ID2D1DeviceContext3 **out) = 0; };
 struct ID2D1Device4 : ID2D1Device3 {
@@ -541,7 +547,7 @@ struct ID2D1Factory : IUnknown {
     virtual HRESULT CreateRectangleGeometry(const D2D_RECT *r, ID2D1RectangleGeometry **out) = 0;
     virtual HRESULT CreateRoundedRectangleGeometry(const D2D_ROUNDED_RECT *r, ID2D1RoundedRectangleGeometry **out) = 0;
     virtual HRESULT CreateEllipseGeometry(const D2D_ELLIPSE *e, ID2D1EllipseGeometry **out) = 0;
-    virtual HRESULT CreateGeometryGroup(UINT mode, void *const *list, UINT count, ID2D1GeometryGroup **out) = 0;
+    virtual HRESULT CreateGeometryGroup(UINT mode, mbi::in<ID2D1Geometry *, mbi::times(3)> list, UINT count, ID2D1GeometryGroup **out) = 0;
     virtual HRESULT CreateTransformedGeometry(ID2D1Geometry *g, const D2D_MATRIX *by, ID2D1TransformedGeometry **out) = 0;
     virtual HRESULT CreatePathGeometry(ID2D1PathGeometry **out) = 0;
     virtual HRESULT CreateStrokeStyle(const D2D_STROKE_STYLE_PROPERTIES *how, const float *dashes, UINT count, ID2D1StrokeStyle **out) = 0;

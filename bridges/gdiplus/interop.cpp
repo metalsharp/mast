@@ -21,35 +21,33 @@ mbi_addr found_function(const char *module, const char *name) {
 #define GDI(name, types, ...) program("gdi32.dll", #name, types, __VA_ARGS__)
 
 namespace {
-struct InfoHeader { DWORD size; INT width, height; WORD planes, depth; DWORD compression, bytes; INT x, y; DWORD used, important; };
 // A DC in its device's coordinates, for as long as this lives.
 struct Neutral {
     uint64_t hdc;
     bool saved = false;
     explicit Neutral(uint64_t hdc) : hdc(hdc) {
         INT p[4] = { 0, 0, 4096, 4096 };
-        GDI(LPtoDP, "iLpi", hdc, p, 2);
+        GDI(LPtoDP, "ik{io:i32*=4}i", hdc, p, 2);
         if (!p[0] && !p[1] && p[2] == 4096 && p[3] == 4096) return;
         saved = true;
-        GDI(SaveDC, "iL", hdc);
-        GDI(SetMapMode, "iLi", hdc, 1);
-        GDI(SetWindowOrgEx, "iLiip", hdc, 0, 0, 0);
-        GDI(SetViewportOrgEx, "iLiip", hdc, 0, 0, 0);
+        GDI(SaveDC, "ik", hdc);
+        GDI(SetMapMode, "iki", hdc, 1);
+        GDI(SetWindowOrgEx, "ikiip", hdc, 0, 0, 0);
+        GDI(SetViewportOrgEx, "ikiip", hdc, 0, 0, 0);
     }
-    ~Neutral() { if (saved) GDI(RestoreDC, "iLi", hdc, -1); }
+    ~Neutral() { if (saved) GDI(RestoreDC, "iki", hdc, -1); }
 };
 uint64_t new_section(int w, int h, DWORD *&bits) {
     InfoHeader i{ 40, w, h, 1, 32, 0, 0, 0, 0, 0, 0 };
     void *at = nullptr;
-    uint64_t b = GDI(CreateDIBSection, "LLpIpLI", 0, &i, 0, &at, 0, 0);
+    uint64_t b = GDI(CreateDIBSection, "kk{in:u8*=40}I{out:ptr}kI", 0, &i, 0, &at, 0, 0);
     bits = static_cast<DWORD *>(at);
     return b;
 }
 constexpr DWORD SRCCOPY = 0xCC0020;
-// DIBSECTION's fields.
-struct Section { DWORD type; INT width, height, stride; WORD planes, depth; DWORD pad; uint64_t bits; InfoHeader info; DWORD masks[3]; DWORD pad2; uint64_t section; DWORD offset, pad3; };
-static_assert(sizeof(Section) == 104);
-bool section_of(uint64_t bitmap, Section &s) { s = {}; return GDI(GetObjectW, "iLip", bitmap, 104, &s) == 104 && s.bits; }
+// How much GetObject gives of a DIB section.
+INT whole_section() { return host->narrow ? 84 : 104; }
+bool section_of(uint64_t bitmap, Section &s) { s = {}; return GDI(GetObjectW, "iki{out:Section}", bitmap, whole_section(), &s) == uint64_t(whole_section()) && s.bits; }
 INT format_of(const Section &s) {
     switch (s.info.depth) {
         case 32: return !s.masks[0] || s.masks[0] == 0xFF0000 ? INT(Format32) : 0;
@@ -64,15 +62,15 @@ INT format_of(const Section &s) {
 }
 
 DeviceDC::~DeviceDC() {
-    if (region) GDI(DeleteObject, "iL", region);
-    if (memory) { GDI(SelectObject, "LLL", memory, before); GDI(DeleteDC, "iL", memory); }
-    if (bitmap) GDI(DeleteObject, "iL", bitmap);
-    if (window != ~0ull) program("user32.dll", "ReleaseDC", "iLL", window, hdc);
+    if (region) GDI(DeleteObject, "ik", region);
+    if (memory) { GDI(SelectObject, "kkk", memory, before); GDI(DeleteDC, "ik", memory); }
+    if (bitmap) GDI(DeleteObject, "ik", bitmap);
+    if (window != ~0ull) program("user32.dll", "ReleaseDC", "ikk", window, hdc);
 }
 Box DeviceDC::visible() {
     Neutral n(hdc);
     Box b;
-    GDI(GetClipBox, "iLp", hdc, &b);
+    GDI(GetClipBox, "ik{out:i32*=4}", hdc, &b);
     return b;
 }
 void DeviceDC::draw(const Box &area, bool reads, const std::function<void(Target &)> &f) {
@@ -80,19 +78,19 @@ void DeviceDC::draw(const Box &area, bool reads, const std::function<void(Target
     Target t;
     t.box = area;
     Section s;
-    uint64_t selected = GDI(GetCurrentObject, "LLI", hdc, 7);
+    uint64_t selected = GDI(GetCurrentObject, "kkI", hdc, 7);
     if (selected && section_of(selected, s) && s.info.depth >= 16 && format_of(s)) {
         t.box = { 0, 0, s.width, std::abs(s.height) };
         bool down = s.info.height < 0;
         t.format = s.info.depth == 32 ? INT(FormatPARGB) : format_of(s);
         t.bits = reinterpret_cast<BYTE *>(s.bits) + (down ? 0 : int64_t(s.stride) * (t.box.b - 1));
         t.stride = down ? s.stride : -s.stride;
-        if (!region) region = GDI(CreateRectRgn, "Liiii", 0, 0, 0, 0);
-        if (INT(GDI(GetClipRgn, "iLL", hdc, region)) == 1) {
-            uint32_t size = uint32_t(GDI(GetRegionData, "ILIp", region, 0, 0));
-            Bytes b(size);
-            if (size >= 32) {
-                GDI(GetRegionData, "ILIp", region, size, b.data());
+        if (!region) region = GDI(CreateRectRgn, "kiiii", 0, 0, 0, 0);
+        if (INT(GDI(GetClipRgn, "ikk", hdc, region)) == 1) {
+            uint32_t size = uint32_t(GDI(GetRegionData, "IkIp", region, 0, 0));
+            Reachable b(size);
+            if (b.size() >= 32) {
+                GDI(GetRegionData, "IkIp", region, size, b.data());
                 auto *u = reinterpret_cast<const uint32_t *>(b.data());
                 for (uint32_t i = 0; i < u[2] && 48 + 16 * i <= size; i++) { Box r; memcpy(&r, b.data() + 32 + 16 * i, 16); t.clip = combine(t.clip, Scans::of(r), CombineUnion); }
                 t.clipped = true;
@@ -102,22 +100,22 @@ void DeviceDC::draw(const Box &area, bool reads, const std::function<void(Target
         f(t);
         return;
     }
-    if (!memory) memory = GDI(CreateCompatibleDC, "LL", 0);
+    if (!memory) memory = GDI(CreateCompatibleDC, "kk", 0);
     if (!memory) return;
     if (area.w() > w || area.h() > h) {
         int nw = (std::max(w, area.w()) + 63) & ~63, nh = (std::max(h, area.h()) + 63) & ~63;
         DWORD *at;
         uint64_t made = new_section(nw, -nh, at);
         if (!made) return;
-        uint64_t old = GDI(SelectObject, "LLL", memory, made);
-        if (bitmap) GDI(DeleteObject, "iL", bitmap); else before = old;
+        uint64_t old = GDI(SelectObject, "kkk", memory, made);
+        if (bitmap) GDI(DeleteObject, "ik", bitmap); else before = old;
         bitmap = made; bits = at; w = nw; h = nh;
     }
-    if (reads) GDI(BitBlt, "iLiiiiLiiI", memory, 0, 0, area.w(), area.h(), hdc, area.l, area.t, SRCCOPY);
+    if (reads) GDI(BitBlt, "ikiiiikiiI", memory, 0, 0, area.w(), area.h(), hdc, area.l, area.t, SRCCOPY);
     t.bits = reinterpret_cast<BYTE *>(bits);
     t.stride = 4 * w;
     f(t);
-    GDI(BitBlt, "iLiiiiLiiI", hdc, area.l, area.t, area.w(), area.h(), memory, 0, 0, SRCCOPY);
+    GDI(BitBlt, "ikiiiikiiI", hdc, area.l, area.t, area.w(), area.h(), memory, 0, 0, SRCCOPY);
 }
 void with_target(Graphics &g, const Box &area, bool reads, const std::function<void(Target &)> &f) {
     if (g.dc) { g.dc->draw(area, reads, f); return; }
@@ -133,20 +131,20 @@ void with_target(Graphics &g, const Box &area, bool reads, const std::function<v
 }
 
 std::unique_ptr<Graphics> graphics_of_dc(uint64_t hdc) {
-    if (!GDI(GetObjectType, "IL", hdc)) return nullptr;
+    if (!GDI(GetObjectType, "Ik", hdc)) return nullptr;
     auto g = std::make_unique<Graphics>();
     g->dc = std::make_unique<DeviceDC>();
     g->dc->hdc = hdc;
     g->dc->window = ~0ull;
-    INT x = INT(GDI(GetDeviceCaps, "iLi", hdc, 88)), y = INT(GDI(GetDeviceCaps, "iLi", hdc, 90)), p[2] = { 0, 0 };
+    INT x = INT(GDI(GetDeviceCaps, "iki", hdc, 88)), y = INT(GDI(GetDeviceCaps, "iki", hdc, 90)), p[2] = { 0, 0 };
     if (x > 0) g->dpi_x = x;
     if (y > 0) g->dpi_y = y;
-    GDI(LPtoDP, "iLpi", hdc, p, 1);
+    GDI(LPtoDP, "ik{io:i32*=2}i", hdc, p, 1);
     g->s.base = moved(p[0], p[1]);
     return g;
 }
 std::unique_ptr<Graphics> graphics_of_window(HWND w) {
-    uint64_t hdc = program("user32.dll", "GetDC", "LL", w);
+    uint64_t hdc = program("user32.dll", "GetDC", "kk", w);
     if (!hdc) return nullptr;
     auto g = graphics_of_dc(hdc);
     if (g) g->dc->window = w;
@@ -163,10 +161,10 @@ uint64_t get_dc(Graphics &g) {
     if (g.recorder) { w = std::clamp(w, 1, 4096); h = std::clamp(h, 1, 4096); }
     auto dc = std::make_unique<DeviceDC>();
     dc->window = ~0ull;
-    dc->memory = GDI(CreateCompatibleDC, "LL", 0);
+    dc->memory = GDI(CreateCompatibleDC, "kk", 0);
     dc->bitmap = new_section(w, -h, dc->bits);
     if (!dc->memory || !dc->bitmap) return 0;
-    dc->before = GDI(SelectObject, "LLL", dc->memory, dc->bitmap);
+    dc->before = GDI(SelectObject, "kkk", dc->memory, dc->bitmap);
     dc->w = w; dc->h = h;
     Lent l;
     l.was.resize(size_t(w) * size_t(h));
@@ -250,37 +248,41 @@ uint64_t bitmap_to_icon(const Bitmap &b) {
     std::vector<ARGB> row(static_cast<size_t>(b.w));
     Bytes bits(size_t(stride) * size_t(b.h));
     for (int y = 0; y < b.h; y++) { b.load(y, 0, b.w, row.data()); for (int x = 0; x < b.w; x++) if (!(row[size_t(x)] >> 24)) bits[size_t(y * stride + x / 8)] |= uint8_t(0x80 >> (x & 7)); }
-    uint64_t mask = GDI(CreateBitmap, "LiiIIp", b.w, b.h, 1, 1, bits.data());
-    struct { BOOL icon; DWORD x, y, pad; uint64_t mask, color; } info{ 1, DWORD(b.w / 2), DWORD(b.h / 2), 0, mask, color };
-    uint64_t icon = color && mask ? program("user32.dll", "CreateIconIndirect", "Lp", &info) : 0;
-    GDI(DeleteObject, "iL", color);
-    GDI(DeleteObject, "iL", mask);
+    uint64_t mask = GDI(CreateBitmap, "kiiIIp", b.w, b.h, 1, 1, Shown(bits.data(), bits.size()).at);
+    IconInfo info{ 1, DWORD(b.w / 2), DWORD(b.h / 2), mask, color };
+    uint64_t icon = color && mask ? program("user32.dll", "CreateIconIndirect", "k{in:IconInfo}", &info) : 0;
+    GDI(DeleteObject, "ik", color);
+    GDI(DeleteObject, "ik", mask);
     return icon;
 }
 static bool dib_bits(uint64_t bitmap, int w, int h, std::vector<DWORD> &out) {
     InfoHeader i{ 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
     out.resize(size_t(w) * size_t(h));
-    uint64_t dc = GDI(CreateCompatibleDC, "LL", 0);
-    INT n = INT(GDI(GetDIBits, "iLLIIppI", dc, bitmap, 0, h, out.data(), &i, 0));
-    GDI(DeleteDC, "iL", dc);
+    Reachable got;
+    if (host->narrow && !got.resize(out.size() * 4)) return false;
+    void *to = host->narrow ? static_cast<void *>(got.data()) : out.data();
+    uint64_t dc = GDI(CreateCompatibleDC, "kk", 0);
+    INT n = INT(GDI(GetDIBits, "ikkIIp{io:u8*=40}I", dc, bitmap, 0, h, to, &i, 0));
+    if (host->narrow) memcpy(out.data(), to, out.size() * 4);
+    GDI(DeleteDC, "ik", dc);
     return n != 0;
 }
 Bitmap *bitmap_from_gdi(uint64_t bitmap, uint64_t palette, bool alpha) {
     Section s{};
-    INT n = INT(GDI(GetObjectW, "iLip", bitmap, 104, &s));
+    INT n = INT(GDI(GetObjectW, "iki{out:Section}", bitmap, whole_section(), &s));
     int w = s.width, h = std::abs(s.height);
     if (n < 24 || w <= 0 || h <= 0) return nullptr;
-    INT format = n == 104 && s.bits ? format_of(s) : s.depth == 1 ? INT(Format1) : INT(Format32);
+    INT format = n == whole_section() && s.bits ? format_of(s) : s.depth == 1 ? INT(Format1) : INT(Format32);
     if (alpha) format = FormatARGB;
     if (!format) format = Format32;
     auto b = std::make_unique<Bitmap>(w, h, format);
-    if (n == 104 && s.bits && !alpha && bits_of(format) == s.info.depth) {
+    if (n == whole_section() && s.bits && !alpha && bits_of(format) == s.info.depth) {
         if (format & FormatIndexed) {
             ARGB colors[256] = {};
-            uint64_t dc = GDI(CreateCompatibleDC, "LL", 0), old = GDI(SelectObject, "LLL", dc, bitmap);
-            UINT count = UINT(GDI(GetDIBColorTable, "ILIIp", dc, 0, 1u << bits_of(format), colors));
-            GDI(SelectObject, "LLL", dc, old);
-            GDI(DeleteDC, "iL", dc);
+            uint64_t dc = GDI(CreateCompatibleDC, "kk", 0), old = GDI(SelectObject, "kkk", dc, bitmap);
+            UINT count = UINT(GDI(GetDIBColorTable, "IkII{out:u32*2}", dc, 0, 1u << bits_of(format), colors));
+            GDI(SelectObject, "kkk", dc, old);
+            GDI(DeleteDC, "ik", dc);
             if (count) { b->palette.assign(colors, colors + std::min(count, 256u)); for (auto &c : b->palette) c |= 0xFF000000; }
         }
         for (int y = 0; y < h; y++) memcpy(b->row(y), reinterpret_cast<BYTE *>(s.bits) + int64_t(s.stride) * (s.info.height < 0 ? y : h - 1 - y), size_t(std::min(s.stride, b->stride)));
@@ -290,7 +292,7 @@ Bitmap *bitmap_from_gdi(uint64_t bitmap, uint64_t palette, bool alpha) {
     if (!dib_bits(bitmap, w, h, bits)) return nullptr;
     if (palette && format & FormatIndexed) {
         DWORD entries[256];
-        UINT count = UINT(GDI(GetPaletteEntries, "ILIIp", palette, 0, 1u << bits_of(format), entries));
+        UINT count = UINT(GDI(GetPaletteEntries, "IkII{out:u32*2}", palette, 0, 1u << bits_of(format), entries));
         for (UINT i = 0; i < count && i < b->palette.size(); i++) b->palette[i] = 0xFF000000 | (entries[i] & 255) << 16 | (entries[i] & 0xFF00) | (entries[i] >> 16 & 255);
     }
     for (int y = 0; y < h; y++) b->store(y, 0, w, bits.data() + size_t(y) * size_t(w));
@@ -363,17 +365,17 @@ Bitmap *bitmap_from_dib(const BYTE *at, const BYTE *bits, size_t room) {
 }
 
 static Status made(Bitmap *b, Bitmap **out, Status bad = InvalidParameter) { if (!b) return bad; *out = b; return Ok; }
-GDIP(GdipCreateBitmapFromHBITMAP, uint64_t bitmap, uint64_t palette, Bitmap **out) { NEED(bitmap && out); return made(bitmap_from_gdi(bitmap, palette), out); }
-GDIP(GdipCreateBitmapFromGdiDib, const BYTE *info, const BYTE *bits, Bitmap **out) { NEED(info && bits && out); return made(bitmap_from_dib(info, bits, 0x7FFFFFFF), out); }
-GDIP(GdipCreateHBITMAPFromBitmap, Bitmap *b, uint64_t *out, ARGB back) { NEED(bitmap_of(b) && out); std::lock_guard g(b->lock); *out = bitmap_to_gdi(*b, back); return *out ? Ok : Win32Error; }
-GDIP(GdipCreateHICONFromBitmap, Bitmap *b, uint64_t *out) { NEED(bitmap_of(b) && out); std::lock_guard g(b->lock); *out = bitmap_to_icon(*b); return *out ? Ok : Win32Error; }
-GDIP(GdipCreateBitmapFromHICON, uint64_t icon, Bitmap **out) {
+GDIP(GdipCreateBitmapFromHBITMAP, HANDLE bitmap, HANDLE palette, mbi::out<Bitmap *> out) { NEED(bitmap && out); return made(bitmap_from_gdi(bitmap, palette), out); }
+GDIP(GdipCreateBitmapFromGdiDib, const BYTE *info, const BYTE *bits, mbi::out<Bitmap *> out) { NEED(info && bits && out); return made(bitmap_from_dib(info, bits, 0x7FFFFFFF), out); }
+GDIP(GdipCreateHBITMAPFromBitmap, Bitmap *b, mbi::out<HANDLE> out, ARGB back) { NEED(bitmap_of(b) && out); std::lock_guard g(b->lock); *out = bitmap_to_gdi(*b, back); return *out ? Ok : Win32Error; }
+GDIP(GdipCreateHICONFromBitmap, Bitmap *b, mbi::out<HANDLE> out) { NEED(bitmap_of(b) && out); std::lock_guard g(b->lock); *out = bitmap_to_icon(*b); return *out ? Ok : Win32Error; }
+GDIP(GdipCreateBitmapFromHICON, HANDLE icon, mbi::out<Bitmap *> out) {
     NEED(icon && out);
-    struct { BOOL icon; DWORD x, y, pad; uint64_t mask, color; } info{};
-    if (!program("user32.dll", "GetIconInfo", "iLp", icon, &info)) return InvalidParameter;
+    IconInfo info{};
+    if (!program("user32.dll", "GetIconInfo", "ik{out:IconInfo}", icon, &info)) return InvalidParameter;
     std::unique_ptr<Bitmap> b(info.color ? bitmap_from_gdi(info.color, 0, true) : nullptr);
     Section s{};
-    GDI(GetObjectW, "iLip", info.mask, 32, &s);
+    GDI(GetObjectW, "iki{out:Section}", info.mask, host->narrow ? 24 : 32, &s);
     std::vector<DWORD> mask;
     bool masked = info.mask && s.width > 0 && dib_bits(info.mask, s.width, s.height, mask);
     if (!b && masked) {
@@ -387,26 +389,26 @@ GDIP(GdipCreateBitmapFromHICON, uint64_t icon, Bitmap **out) {
         bool any = std::any_of(p, p + n, [](ARGB c) { return c >> 24; });
         if (!any) for (int y = 0; y < b->h; y++) for (int x = 0; x < b->w; x++) p[y * b->w + x] = mask[size_t(y * s.width + x)] & 0xFFFFFF ? 0 : p[y * b->w + x] | 0xFF000000;
     }
-    if (info.color) GDI(DeleteObject, "iL", info.color);
-    if (info.mask) GDI(DeleteObject, "iL", info.mask);
+    if (info.color) GDI(DeleteObject, "ik", info.color);
+    if (info.mask) GDI(DeleteObject, "ik", info.mask);
     return made(b.release(), out);
 }
-GDIP(GdipCreateBitmapFromResource, uint64_t module, const WCHAR *name, Bitmap **out) {
+GDIP(GdipCreateBitmapFromResource, HANDLE module, const WCHAR *name, mbi::out<Bitmap *> out) {
     NEED(name && out);
-    uint64_t found = program("kernel32.dll", "FindResourceW", "LLpL", module, name, 2);
+    uint64_t found = program("kernel32.dll", "FindResourceW", "kkpZ", module, name, 2);
     if (!found) return Win32Error;
-    uint64_t loaded = program("kernel32.dll", "LoadResource", "LLL", module, found);
-    auto *at = reinterpret_cast<const BYTE *>(program("kernel32.dll", "LockResource", "LL", loaded));
-    size_t size = size_t(program<uint32_t>("kernel32.dll", "SizeofResource", "ILL", module, found));
+    uint64_t loaded = program("kernel32.dll", "LoadResource", "kkk", module, found);
+    auto *at = reinterpret_cast<const BYTE *>(program("kernel32.dll", "LockResource", "pk", loaded));
+    size_t size = size_t(program<uint32_t>("kernel32.dll", "SizeofResource", "Ikk", module, found));
     return at ? made(bitmap_from_dib(at, nullptr, size), out) : Win32Error;
 }
-GDIP(GdipCreateBitmapFromDirectDrawSurface, void *, Bitmap **) { return not_done("GdipCreateBitmapFromDirectDrawSurface"); }
-static uint64_t halftone_palette() {
+GDIP(GdipCreateBitmapFromDirectDrawSurface, void *, mbi::out<Bitmap *> ) { return not_done("GdipCreateBitmapFromDirectDrawSurface"); }
+static HANDLE halftone_palette() {
     // LOGPALETTE of the 256 colours that an 8-bit bitmap begins with.
     Writer w;
     auto p = default_palette(Format8);
     w.put(uint16_t(0x300)); w.put(uint16_t(p.size()));
     for (ARGB c : p) w.put(uint32_t((c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16));
-    return GDI(CreatePalette, "Lp", w.b.data());
+    return GDI(CreatePalette, "kp", Shown(w.b.data(), w.b.size()).at);
 }
 static const Exported palette_row(mbi::row("GdipCreateHalftonePalette", &halftone_palette));

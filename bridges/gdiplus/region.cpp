@@ -207,11 +207,12 @@ std::vector<uint8_t> Region::data() const {
 
 // gdi32's regions.
 static NodeRef from_hrgn(uint64_t h, bool &found) {
-    uint32_t size = program<uint32_t>("gdi32.dll", "GetRegionData", "IlIp", h, 0, 0);
+    uint32_t size = program<uint32_t>("gdi32.dll", "GetRegionData", "IkIp", h, 0, 0);
     found = size >= 32;
     if (!found) return Region::nothing();
-    Bytes b(size);
-    program("gdi32.dll", "GetRegionData", "IlIp", h, size, b.data());
+    Reachable b(size);
+    if (b.empty()) throw std::bad_alloc();
+    program("gdi32.dll", "GetRegionData", "IkIp", h, size, b.data());
     auto *u = reinterpret_cast<const uint32_t *>(b.data());
     Scans s;
     for (uint32_t i = 0; i < u[2] && 48 + 16 * i <= size; i++) { INT r[4]; memcpy(r, b.data() + 32 + 16 * i, 16); s = combine(s, Scans::of({ r[0], r[1], r[2], r[3] }), CombineUnion); }
@@ -224,14 +225,14 @@ static uint64_t to_hrgn(const Scans &s) {
     for (uint32_t v : { 32u, 1u, uint32_t(boxes.size()), uint32_t(16 * boxes.size()) }) w.put(v);
     w.put(all);
     for (auto &b : boxes) w.put(b);
-    return program("gdi32.dll", "ExtCreateRegion", "LpIp", 0, w.b.size(), w.b.data());
+    return program("gdi32.dll", "ExtCreateRegion", "kpIp", 0, w.b.size(), Shown(w.b.data(), w.b.size()).at);
 }
 
-GDIP(GdipCreateRegion, Region **out) { NEED(out); *out = new Region; return Ok; }
-GDIP(GdipCreateRegionRect, const RectF *r, Region **out) { NEED(r && out); auto *n = new Region; n->root = Region::of(*r); *out = n; return Ok; }
-GDIP(GdipCreateRegionRectI, const RectI *r, Region **out) { NEED(r && out); auto *n = new Region; n->root = Region::of(real(*r)); *out = n; return Ok; }
-GDIP(GdipCreateRegionPath, Path *p, Region **out) { NEED(good(p) && out); auto *n = new Region; n->root = Region::of(*p); *out = n; return Ok; }
-GDIP(GdipCreateRegionRgnData, const BYTE *data, INT size, Region **out) {
+GDIP(GdipCreateRegion, mbi::out<Region *> out) { NEED(out); *out = new Region; return Ok; }
+GDIP(GdipCreateRegionRect, const RectF *r, mbi::out<Region *> out) { NEED(r && out); auto *n = new Region; n->root = Region::of(*r); *out = n; return Ok; }
+GDIP(GdipCreateRegionRectI, const RectI *r, mbi::out<Region *> out) { NEED(r && out); auto *n = new Region; n->root = Region::of(real(*r)); *out = n; return Ok; }
+GDIP(GdipCreateRegionPath, Path *p, mbi::out<Region *> out) { NEED(good(p) && out); auto *n = new Region; n->root = Region::of(*p); *out = n; return Ok; }
+GDIP(GdipCreateRegionRgnData, const BYTE *data, INT size, mbi::out<Region *> out) {
     NEED(data && out && size >= 16);
     uint32_t n;
     memcpy(&n, data, 4);
@@ -242,7 +243,7 @@ GDIP(GdipCreateRegionRgnData, const BYTE *data, INT size, Region **out) {
     *out = made.release();
     return Ok;
 }
-GDIP(GdipCreateRegionHrgn, uint64_t h, Region **out) {
+GDIP(GdipCreateRegionHrgn, HANDLE h, mbi::out<Region *> out) {
     NEED(h && out);
     bool found;
     auto n = from_hrgn(h, found);
@@ -252,7 +253,7 @@ GDIP(GdipCreateRegionHrgn, uint64_t h, Region **out) {
     *out = made;
     return Ok;
 }
-GDIP(GdipCloneRegion, Region *r, Region **out) { NEED(good(r) && out); *out = new Region(*r); return Ok; }
+GDIP(GdipCloneRegion, Region *r, mbi::out<Region *> out) { NEED(good(r) && out); *out = new Region(*r); return Ok; }
 GDIP(GdipDeleteRegion, Region *r) { NEED(good(r)); r->tag = 0; delete r; return Ok; }
 GDIP(GdipSetInfinite, Region *r) { NEED(good(r)); r->root = Region::infinite(); return Ok; }
 GDIP(GdipSetEmpty, Region *r) { NEED(good(r)); r->root = Region::nothing(); return Ok; }
@@ -278,7 +279,7 @@ GDIP(GdipGetRegionBoundsI, Region *r, Graphics *g, RectI *out) {
     *out = { l, t, as_int(std::ceil(b.right())) - l, as_int(std::ceil(b.bottom())) - t };
     return Ok;
 }
-GDIP(GdipGetRegionHRgn, Region *r, Graphics *g, uint64_t *out) {
+GDIP(GdipGetRegionHRgn, Region *r, Graphics *g, mbi::out<HANDLE> out) {
     NEED(good(r) && out && (!g || good(g)));
     // An infinite region is no region of gdi32's.
     if (r->everywhere()) { *out = 0; return Ok; }
@@ -341,7 +342,7 @@ GDIP(GdipSetClipRect, Graphics *g, REAL x, REAL y, REAL w, REAL h, INT how) { NE
 GDIP(GdipSetClipRectI, Graphics *g, INT x, INT y, INT w, INT h, INT how) { NEED(good(g) && how >= 0 && how <= 5); return clip_with(g, Region::of(RectF{ REAL(x), REAL(y), REAL(w), REAL(h) }), how); }
 GDIP(GdipSetClipPath, Graphics *g, Path *p, INT how) { NEED(good(g) && good(p) && how >= 0 && how <= 5); return clip_with(g, Region::of(*p), how); }
 GDIP(GdipSetClipRegion, Graphics *g, Region *r, INT how) { NEED(good(g) && good(r) && how >= 0 && how <= 5); return clip_with(g, r->root, how); }
-GDIP(GdipSetClipHrgn, Graphics *g, uint64_t h, INT how) {
+GDIP(GdipSetClipHrgn, Graphics *g, HANDLE h, INT how) {
     NEED(good(g) && how >= 0 && how <= 5);
     bool found = false;
     NodeRef n = h ? from_hrgn(h, found) : Region::infinite();

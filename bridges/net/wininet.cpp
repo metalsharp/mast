@@ -12,6 +12,35 @@
 #include "handles.hpp"
 
 namespace net {
+template <class C> struct Buffers { DWORD size; void *next; const C *headers; DWORD headers_n, headers_total; void *buffer; DWORD buffer_n, buffer_total, offset_low, offset_high; };
+template <class C> struct CertificateInfo { FILETIME until, from; C *subject, *issuer, *protocol, *signature, *cipher; DWORD bits; };
+template <class C> struct ProxyInfo { DWORD access; const C *proxy, *bypass; };
+template <class C> struct ConnOption { DWORD option; union { DWORD number; C *text; FILETIME time; }; };
+template <class C> struct ConnOptions { DWORD size; const C *connection; DWORD count, error; void *list; };
+struct COOKIE2 { WCHAR *name, *value, *domain, *path; DWORD flags; FILETIME expires; BOOL has_expires; };
+} // namespace net
+using InternetBuffersA = net::Buffers<char>;
+using InternetBuffersW = net::Buffers<WCHAR>;
+using InternetCertificateInfoA = net::CertificateInfo<char>;
+using InternetCertificateInfoW = net::CertificateInfo<WCHAR>;
+using InternetProxyInfoA = net::ProxyInfo<char>;
+using InternetProxyInfoW = net::ProxyInfo<WCHAR>;
+using InternetConnOptionA = net::ConnOption<char>;
+using InternetConnOptionW = net::ConnOption<WCHAR>;
+using InternetConnOptionsA = net::ConnOptions<char>;
+using InternetConnOptionsW = net::ConnOptions<WCHAR>;
+using InternetCookie2 = net::COOKIE2;
+using InternetFileTime = net::FILETIME;
+#define BOTH_KINDS(name, fields) MBI_STRUCTURE(name##A, fields) MBI_STRUCTURE(name##W, fields)
+BOTH_KINDS(InternetBuffers, "size:self next:ptr headers:ptr headers_n:u32 headers_total:u32 buffer:ptr buffer_n:u32 buffer_total:u32 offset_low:u32 offset_high:u32")
+BOTH_KINDS(InternetCertificateInfo, "times:u32*4 subject:ptr issuer:ptr protocol:ptr signature:ptr cipher:ptr bits:u32")
+BOTH_KINDS(InternetProxyInfo, "access:u32 proxy:ptr bypass:ptr")
+MBI_STRUCTURE(InternetFileTime, "low:u32 high:u32")
+BOTH_KINDS(InternetConnOption, "option:u32 value:union:ptr@option=2,3,4,6,9|InternetFileTime")
+BOTH_KINDS(InternetConnOptions, "size:self connection:ptr count:u32 error:u32 list:ptr")
+MBI_STRUCTURE(InternetCookie2, "name:ptr value:ptr domain:ptr path:ptr flags:u32 expires:u32*2 has_expires:i32")
+
+namespace net {
 namespace {
 
 constexpr DWORD FLAG_ASYNC = 0x10000000, FLAG_RELOAD = 0x80000000, FLAG_NO_CACHE_WRITE = 0x04000000, FLAG_SECURE = 0x00800000, FLAG_NO_AUTO_REDIRECT = 0x00200000,
@@ -19,7 +48,11 @@ constexpr DWORD FLAG_ASYNC = 0x10000000, FLAG_RELOAD = 0x80000000, FLAG_NO_CACHE
 enum : DWORD { RESOLVING = 10, RESOLVED = 11, CONNECTING = 20, CONNECTED = 21, SENDING = 30, SENT = 31, RECEIVING = 40, RECEIVED = 41, CLOSING = 50, CLOSED = 51,
     HANDLE_CREATED = 60, HANDLE_CLOSING = 70, REQUEST_COMPLETE = 100, REDIRECTED = 110, INTERMEDIATE = 120, COOKIE_SENT = 320, COOKIE_RECEIVED = 321 };
 struct AsyncResult { uint64_t result; DWORD error; };
-template <class C> struct Buffers { DWORD size; Buffers *next; const C *headers; DWORD headers_n, headers_total; void *buffer; DWORD buffer_n, buffer_total, offset_low, offset_high; };
+void call_result(uint64_t callback, uint64_t id, uint64_t context, DWORD status, uint64_t result, DWORD error) {
+    AsyncResult r = { result, error };
+    DWORD v[] = { static_cast<DWORD>(result), error };
+    if (host->narrow) call_status(callback, id, context, status, v, sizeof v); else call_status(callback, id, context, status, &r, sizeof r);
+}
 static_assert(sizeof(AsyncResult) == 16 && sizeof(Buffers<char>) == 56);
 constexpr uint64_t INVALID_CALLBACK = ~0ull;
 
@@ -55,7 +88,7 @@ public:
         if (!callback || !context) return;
         if (wide) { auto w = as<WCHAR>(t); tell(status, w.c_str(), static_cast<DWORD>((w.size() + 1) * 2)); } else tell(status, t.c_str(), static_cast<DWORD>(t.size() + 1));
     }
-    void gone() override { uint64_t h = id; tell(HANDLE_CLOSING, &h, sizeof h); }
+    void gone() override { uint64_t h = id; tell(HANDLE_CLOSING, &h, pointer_size()); }
 };
 class Session final : public Object {};
 class Connection final : public Object {
@@ -183,15 +216,14 @@ BOOL perform(Use<Request> &r, std::function<DWORD(Request &)> what) {
         DWORD e;
         { std::lock_guard g(q.working); e = what(q); }
         q.pending = false;
-        AsyncResult result = { !e, e };
-        q.tell(REQUEST_COMPLETE, &result, sizeof result);
+        if (q.callback && q.context) call_result(q.callback, q.id, q.context, REQUEST_COMPLETE, !e, e);
     });
     return fail(IO_PENDING);
 }
 
 uint64_t created(const std::shared_ptr<Object> &made, const std::shared_ptr<Object> &by) {
     uint64_t h = table.add(made);
-    if (made->context) { AsyncResult r = { h, 0 }; call_status(by->callback, by->id, made->context, HANDLE_CREATED, &r, sizeof r); }
+    if (made->context) call_result(by->callback, by->id, made->context, HANDLE_CREATED, h, 0);
     return h;
 }
 
@@ -207,8 +239,8 @@ template <class C> uint64_t open_session(const C *agent, DWORD access, const C *
     if (access == 3) s->options.s.proxy = { ProxyChoice::named, bytes(proxy), bytes(bypass) };
     return table.add(s);
 }
-uint64_t InternetOpenA(const char *a, DWORD t, const char *p, const char *b, DWORD f) { return open_session(a, t, p, b, f); }
-uint64_t InternetOpenW(const WCHAR *a, DWORD t, const WCHAR *p, const WCHAR *b, DWORD f) { return open_session(a, t, p, b, f); }
+HANDLE InternetOpenA(const char *a, DWORD t, const char *p, const char *b, DWORD f) { return open_session(a, t, p, b, f); }
+HANDLE InternetOpenW(const WCHAR *a, DWORD t, const WCHAR *p, const WCHAR *b, DWORD f) { return open_session(a, t, p, b, f); }
 
 template <class C> uint64_t connect(uint64_t session, const C *server, WORD port, const C *user, const C *pass, DWORD service, DWORD flags, uint64_t context) {
     auto s = find_handle<Session>(session);
@@ -226,8 +258,8 @@ template <class C> uint64_t connect(uint64_t session, const C *server, WORD port
     if (user && *user) { c->options.s.user = bytes(user); c->options.s.pass = bytes(pass); c->options.s.has_user = true; }
     return created(c, s.shared());
 }
-uint64_t InternetConnectA(uint64_t h, const char *n, WORD p, const char *u, const char *w, DWORD s, DWORD f, uint64_t c) { return connect(h, n, p, u, w, s, f, c); }
-uint64_t InternetConnectW(uint64_t h, const WCHAR *n, WORD p, const WCHAR *u, const WCHAR *w, DWORD s, DWORD f, uint64_t c) { return connect(h, n, p, u, w, s, f, c); }
+HANDLE InternetConnectA(HANDLE h, const char *n, WORD p, const char *u, const char *w, DWORD s, DWORD f, uintptr_t c) { return connect(h, n, p, u, w, s, f, c); }
+HANDLE InternetConnectW(HANDLE h, const WCHAR *n, WORD p, const WCHAR *u, const WCHAR *w, DWORD s, DWORD f, uintptr_t c) { return connect(h, n, p, u, w, s, f, c); }
 
 std::shared_ptr<Request> make_request(const std::shared_ptr<Connection> &c, const std::string &method, const std::string &object, DWORD flags, uint64_t context) {
     auto r = std::make_shared<Request>();
@@ -245,7 +277,7 @@ std::shared_ptr<Request> make_request(const std::shared_ptr<Connection> &c, cons
     if (flags & FLAG_PRAGMA_NOCACHE) r->headers.push_back({ "Pragma", "no-cache" });
     return r;
 }
-template <class C> uint64_t open_request(uint64_t connection, const C *verb, const C *object, const C *version, const C *referrer, const C *const *accept, DWORD flags, uint64_t context) {
+template <class C> uint64_t open_request(uint64_t connection, const C *verb, const C *object, const C *version, const C *referrer, const void *accept, DWORD flags, uint64_t context) {
     auto c = find_handle<Connection>(connection);
     if (!c) return 0;
     auto r = make_request(c.shared(), bytes(verb), bytes(object), flags, context);
@@ -253,14 +285,14 @@ template <class C> uint64_t open_request(uint64_t connection, const C *verb, con
     if (same(bytes(version), "HTTP/1.0")) r->version = "HTTP/1.0";
     Headers first;
     std::string kinds;
-    if (accept) for (; *accept; accept++) kinds += (kinds.empty() ? "" : ", ") + bytes(*accept);
+    if (accept) for (size_t i = 0; auto *t = reinterpret_cast<const C *>(get_pointer(accept, i)); i++) kinds += (kinds.empty() ? "" : ", ") + bytes(t);
     if (!kinds.empty()) first.push_back({ "Accept", kinds });
     if (referrer && *referrer) first.push_back({ "Referer", bytes(referrer) });
     r->headers.insert(r->headers.begin(), first.begin(), first.end());
     return created(r, c.shared());
 }
-uint64_t HttpOpenRequestA(uint64_t h, const char *v, const char *o, const char *n, const char *r, const char *const *a, DWORD f, uint64_t c) { return open_request(h, v, o, n, r, a, f, c); }
-uint64_t HttpOpenRequestW(uint64_t h, const WCHAR *v, const WCHAR *o, const WCHAR *n, const WCHAR *r, const WCHAR *const *a, DWORD f, uint64_t c) { return open_request(h, v, o, n, r, a, f, c); }
+HANDLE HttpOpenRequestA(HANDLE h, const char *v, const char *o, const char *n, const char *r, const void *a, DWORD f, uintptr_t c) { return open_request(h, v, o, n, r, a, f, c); }
+HANDLE HttpOpenRequestW(HANDLE h, const WCHAR *v, const WCHAR *o, const WCHAR *n, const WCHAR *r, const void *a, DWORD f, uintptr_t c) { return open_request(h, v, o, n, r, a, f, c); }
 
 // Headers as an argument: their length in characters, or -1 for up to the zero.
 template <class C> bool headers_of(const C *t, DWORD n, Headers &out) {
@@ -286,8 +318,8 @@ template <class C> BOOL add_headers(uint64_t request, const C *t, DWORD n, DWORD
     std::lock_guard g(r->lock);
     return answer(change(r->headers, more, how));
 }
-BOOL HttpAddRequestHeadersA(uint64_t h, const char *t, DWORD n, DWORD f) { return add_headers(h, t, n, f); }
-BOOL HttpAddRequestHeadersW(uint64_t h, const WCHAR *t, DWORD n, DWORD f) { return add_headers(h, t, n, f); }
+BOOL HttpAddRequestHeadersA(HANDLE h, const char *t, DWORD n, DWORD f) { return add_headers(h, t, n, f); }
+BOOL HttpAddRequestHeadersW(HANDLE h, const WCHAR *t, DWORD n, DWORD f) { return add_headers(h, t, n, f); }
 
 template <class C> BOOL send_request(uint64_t request, const C *headers, DWORD n, const void *data, DWORD data_n) {
     auto r = find_handle<Request>(request);
@@ -295,8 +327,8 @@ template <class C> BOOL send_request(uint64_t request, const C *headers, DWORD n
     if (DWORD e = take_headers(*r, headers, n)) return fail(e);
     return perform(r, [=](Request &q) { DWORD e = q.send(data, data ? data_n : 0, data ? data_n : 0); return e ? e : q.receive(); });
 }
-BOOL HttpSendRequestA(uint64_t h, const char *t, DWORD n, const void *d, DWORD m) { return send_request(h, t, n, d, m); }
-BOOL HttpSendRequestW(uint64_t h, const WCHAR *t, DWORD n, const void *d, DWORD m) { return send_request(h, t, n, d, m); }
+BOOL HttpSendRequestA(HANDLE h, const char *t, DWORD n, const void *d, DWORD m) { return send_request(h, t, n, d, m); }
+BOOL HttpSendRequestW(HANDLE h, const WCHAR *t, DWORD n, const void *d, DWORD m) { return send_request(h, t, n, d, m); }
 
 template <class C> BOOL send_parts(uint64_t request, const Buffers<C> *in, const Buffers<C> *out, DWORD flags, uint64_t context) {
     auto r = find_handle<Request>(request);
@@ -310,15 +342,15 @@ template <class C> BOOL send_parts(uint64_t request, const Buffers<C> *in, const
     { std::lock_guard g(r->lock); if (!total && find(r->headers, "Content-Length")) total = Exchange::UNKNOWN; }
     return perform(r, [=](Request &q) { return q.send(data, n, total); });
 }
-BOOL HttpSendRequestExA(uint64_t h, const Buffers<char> *i, Buffers<char> *o, DWORD f, uint64_t c) { return send_parts(h, i, o, f, c); }
-BOOL HttpSendRequestExW(uint64_t h, const Buffers<WCHAR> *i, Buffers<WCHAR> *o, DWORD f, uint64_t c) { return send_parts(h, i, o, f, c); }
-BOOL HttpEndRequestA(uint64_t request, void *, DWORD, uint64_t context) {
+BOOL HttpSendRequestExA(HANDLE h, const InternetBuffersA *i, const InternetBuffersA *o, DWORD f, uintptr_t c) { return send_parts(h, i, o, f, c); }
+BOOL HttpSendRequestExW(HANDLE h, const InternetBuffersW *i, const InternetBuffersW *o, DWORD f, uintptr_t c) { return send_parts(h, i, o, f, c); }
+BOOL HttpEndRequestA(HANDLE request, void *, DWORD, uintptr_t context) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (context) r->context = context;
     return perform(r, [](Request &q) { return q.receive(); });
 }
-BOOL InternetWriteFile(uint64_t request, const void *data, DWORD n, DWORD *put) {
+BOOL InternetWriteFile(HANDLE request, const void *data, DWORD n, DWORD *put) {
     if (put) *put = 0;
     auto r = find_handle<Request>(request);
     if (!r) return 0;
@@ -335,25 +367,28 @@ BOOL read_file(Use<Request> &r, void *to, DWORD n, DWORD *got, bool fill, bool m
     }
     return perform(r, [=](Request &q) { return q.read(to, n, got, fill); });
 }
-BOOL InternetReadFile(uint64_t request, void *to, DWORD n, DWORD *got) {
+BOOL InternetReadFile(HANDLE request, void *to, DWORD n, DWORD *got) {
     if (got) *got = 0;
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (!got || (!to && n)) return fail(BAD_PARAMETER);
     return read_file(r, to, n, got, true);
 }
-template <class C> BOOL read_buffers(uint64_t request, Buffers<C> *b, DWORD flags, uint64_t context) {
+// The size that was read goes into the program's own structure, later too.
+BOOL read_buffers(uint64_t request, void *given, DWORD flags, uint64_t context) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
-    if (!b || b->size != sizeof *b) return fail(BAD_PARAMETER);
+    if (!given || *static_cast<DWORD *>(given) != size_in_program<Buffers<char>>(40)) return fail(BAD_PARAMETER);
     if (context) r->context = context;
-    DWORD n = b->buffer_n;
-    b->buffer_n = 0;
-    return read_file(r, b->buffer, n, &b->buffer_n, !(flags & 8));      // IRF_NO_WAIT: what is there
+    Given<Buffers<char>> b(given);
+    auto *count = reinterpret_cast<DWORD *>(static_cast<uint8_t *>(given) + (host->narrow ? 24 : offsetof(Buffers<char>, buffer_n)));
+    DWORD n = *count;
+    *count = 0;
+    return read_file(r, b->buffer, n, count, !(flags & 8));      // IRF_NO_WAIT: what is there
 }
-BOOL InternetReadFileExA(uint64_t h, Buffers<char> *b, DWORD f, uint64_t c) { return read_buffers(h, b, f, c); }
-BOOL InternetReadFileExW(uint64_t h, Buffers<WCHAR> *b, DWORD f, uint64_t c) { return read_buffers(h, b, f, c); }
-BOOL InternetQueryDataAvailable(uint64_t request, DWORD *n, DWORD, uint64_t) {
+BOOL InternetReadFileExA(HANDLE h, void *b, DWORD f, uintptr_t c) { return read_buffers(h, b, f, c); }
+BOOL InternetReadFileExW(HANDLE h, void *b, DWORD f, uintptr_t c) { return read_buffers(h, b, f, c); }
+BOOL InternetQueryDataAvailable(HANDLE request, DWORD *n, DWORD, uintptr_t) {
     if (n) *n = 0;
     auto r = find_handle<Request>(request);
     if (!r) return 0;
@@ -366,7 +401,7 @@ BOOL InternetQueryDataAvailable(uint64_t request, DWORD *n, DWORD, uint64_t) {
     }
     return perform(r, ask);
 }
-DWORD InternetSetFilePointer(uint64_t request, LONG low, LONG *high, DWORD from, uint64_t) {
+DWORD InternetSetFilePointer(HANDLE request, LONG low, LONG *high, DWORD from, uintptr_t) {
     constexpr DWORD NOWHERE = 0xFFFFFFFF;
     auto r = find_handle<Request>(request);
     if (!r) return NOWHERE;
@@ -428,21 +463,20 @@ template <class C> uint64_t open_url(uint64_t session, const C *text, const C *h
     run([=] {
         DWORD e = CANCELLED;
         if (*u) { std::lock_guard g((*u)->working); e = open(**u); }
-        AsyncResult result = { e ? 0 : h, e };
-        call_status((*by)->callback, (*by)->id, context, REQUEST_COMPLETE, &result, sizeof result);
+        call_result((*by)->callback, (*by)->id, context, REQUEST_COMPLETE, e ? 0 : h, e);
         if (e) if (auto o = table.take(h)) o->close();
     });
     fail(IO_PENDING);
     return 0;
 }
-uint64_t InternetOpenUrlA(uint64_t h, const char *u, const char *t, DWORD n, DWORD f, uint64_t c) { return open_url(h, u, t, n, f, c); }
-uint64_t InternetOpenUrlW(uint64_t h, const WCHAR *u, const WCHAR *t, DWORD n, DWORD f, uint64_t c) { return open_url(h, u, t, n, f, c); }
+HANDLE InternetOpenUrlA(HANDLE h, const char *u, const char *t, DWORD n, DWORD f, uintptr_t c) { return open_url(h, u, t, n, f, c); }
+HANDLE InternetOpenUrlW(HANDLE h, const WCHAR *u, const WCHAR *t, DWORD n, DWORD f, uintptr_t c) { return open_url(h, u, t, n, f, c); }
 
 void close_tree(const std::shared_ptr<Handle> &h) {
     for (auto id : table.children(h.get())) if (auto c = table.take(id)) close_tree(c);
     h->close();
 }
-BOOL InternetCloseHandle(uint64_t h) {
+BOOL InternetCloseHandle(HANDLE h) {
     auto o = table.take(h);
     if (!o) return fail(BAD_HANDLE);
     close_tree(o);
@@ -468,8 +502,8 @@ template <class C> BOOL query_info(uint64_t request, DWORD level, void *to, DWOR
     std::lock_guard g(e->lock);
     return answer(query<C>(e->asked, e->response.get(), level, name, to, size, index));
 }
-BOOL HttpQueryInfoA(uint64_t h, DWORD l, void *t, DWORD *s, DWORD *i) { return query_info<char>(h, l, t, s, i); }
-BOOL HttpQueryInfoW(uint64_t h, DWORD l, void *t, DWORD *s, DWORD *i) { return query_info<WCHAR>(h, l, t, s, i); }
+BOOL HttpQueryInfoA(HANDLE h, DWORD l, void *t, DWORD *s, DWORD *i) { return query_info<char>(h, l, t, s, i); }
+BOOL HttpQueryInfoW(HANDLE h, DWORD l, void *t, DWORD *s, DWORD *i) { return query_info<WCHAR>(h, l, t, s, i); }
 
 template <class C> uint64_t set_callback(uint64_t handle, uint64_t f) {
     DWORD e;
@@ -478,8 +512,8 @@ template <class C> uint64_t set_callback(uint64_t handle, uint64_t f) {
     h->wide = sizeof(C) == 2;
     return h->callback.exchange(f);
 }
-uint64_t InternetSetStatusCallbackA(uint64_t h, uint64_t f) { return set_callback<char>(h, f); }
-uint64_t InternetSetStatusCallbackW(uint64_t h, uint64_t f) { return set_callback<WCHAR>(h, f); }
+uintptr_t InternetSetStatusCallbackA(HANDLE h, uintptr_t f) { return set_callback<char>(h, f); }
+uintptr_t InternetSetStatusCallbackW(HANDLE h, uintptr_t f) { return set_callback<WCHAR>(h, f); }
 
 // Options.
 enum : DWORD { O_CALLBACK = 1, O_CONNECT_TIMEOUT = 2, O_CONNECT_RETRIES = 3, O_CONNECT_BACKOFF = 4, O_SEND_TIMEOUT = 5, O_RECEIVE_TIMEOUT = 6, O_DATA_SEND_TIMEOUT = 7, O_DATA_RECEIVE_TIMEOUT = 8,
@@ -493,29 +527,40 @@ const std::map<DWORD, DWORD> PLAIN = { { O_CONNECT_RETRIES, 5 }, { O_CONNECT_BAC
     { 15, 0 }, { 16, 0 }, { 22, 1 }, { 26, 0 }, { 30, 0 }, { 46, 0 }, { 48, 0 }, { 49, 0 }, { 51, 0 }, { 52, 0 }, { 54, 0 }, { 55, 0 }, { 56, 0 }, { 57, 0 }, { 58, 0 }, { 62, 0 }, { 63, 0xFFFFFFFF }, { 64, 0 },
     { 68, 0 }, { 70, 0 }, { 73, 2 }, { 74, 4 }, { O_IGNORE_OFFLINE, 0 }, { 85, 0 }, { 86, 0 }, { 87, 0 }, { 88, 0 }, { 89, 0 }, { 90, 0 }, { 91, 0 }, { 92, 0 }, { 100, 65001 }, { 101, 0 }, { 102, 1 }, { 103, 2 },
     { 122, 0 }, { O_ENABLE_PROTOCOL, 0 }, { 155, 0 }, { 157, 0 }, { 176, 0 } };
-template <class C> struct ProxyInfo { DWORD access; const C *proxy, *bypass; };
-template <class C> struct CertificateInfo { FILETIME until, from; C *subject, *issuer, *protocol, *signature, *cipher; DWORD bits; };
-template <class C> struct ConnOption { DWORD option; union { DWORD number; C *text; FILETIME time; }; };
-template <class C> struct ConnOptions { DWORD size; const C *connection; DWORD count, error; ConnOption<C> *list; };
 static_assert(sizeof(ConnOption<char>) == 16 && sizeof(ConnOptions<char>) == 32 && sizeof(CertificateInfo<char>) == 64);
 
 template <class T> DWORD put_value(const T &v, void *to, DWORD *size) {
+    static_assert(mbi::structure_name<T> == nullptr);
     if (!to || *size < sizeof v) { *size = sizeof v; return SMALL; }
     memcpy(to, &v, sizeof v);
     *size = sizeof v;
+    return OK;
+}
+DWORD put_address(uint64_t v, void *to, DWORD *size) {
+    if (!to || *size < pointer_size()) { *size = pointer_size(); return SMALL; }
+    put_pointer(v, to);
+    *size = pointer_size();
     return OK;
 }
 std::string certificate_text(const Certificate &c, const Security &s) {
     auto line = [](const std::string &t) { std::string o; for (auto &x : split(t, "\r\n")) o += x + "\r\n"; return o; };
     return "Subject:\r\n" + line(c.subject) + "Issuer:\r\n" + line(c.issuer) + "Protocol:\tTLS\r\nPrivacy Strength:\tHigh (" + std::to_string(s.bits) + " bits)";
 }
+template <class C> void get_options(const ConnOptions<C> &o, std::vector<ConnOption<C>> &list) {
+    const void *from = host->narrow ? host->structures_from_program(mbi::structure_name<ConnOption<C>>, reinterpret_cast<mbi_addr>(o.list), list.size()) : o.list;
+    if (!list.empty()) memcpy(list.data(), from, list.size() * sizeof list[0]);
+}
 // A connection's proxy as flags: PROXY_TYPE_DIRECT 1, _PROXY 2, _AUTO_PROXY_URL 4, _AUTO_DETECT 8.
-template <class C> DWORD query_connection(const ProxyChoice &p, ConnOptions<C> *o, DWORD *size) {
-    if (!o || *size < sizeof *o) { *size = sizeof *o; return SMALL; }
-    if (o->size != sizeof *o || !o->list) return BAD_PARAMETER;
+template <class C> DWORD query_connection(const ProxyChoice &p, void *given, DWORD *size) {
+    DWORD whole = size_in_program<ConnOptions<C>>(20);
+    if (!given || *size < whole) { *size = whole; return SMALL; }
+    Given<ConnOptions<C>> o(given);
+    if (o->size != sizeof(ConnOptions<C>) || !o->list) return BAD_PARAMETER;
+    std::vector<ConnOption<C>> list(o->count);
+    get_options(*o.operator->(), list);
     auto mac = p.how == ProxyChoice::system ? system_proxy() : SystemProxy{ false, "", p.how == ProxyChoice::named ? p.servers : "", p.bypass };
     for (DWORD i = 0; i < o->count; i++) {
-        auto &x = o->list[i];
+        auto &x = list[i];
         auto text = [&](const std::string &t) { x.text = t.empty() ? nullptr : program_text<C>(t); };
         switch (x.option) {
             case 1: case 10: x.number = 1u | (mac.servers.empty() ? 0u : 2u) | (mac.script.empty() ? 0u : 4u) | (mac.detect ? 8u : 0u); break;
@@ -527,24 +572,28 @@ template <class C> DWORD query_connection(const ProxyChoice &p, ConnOptions<C> *
             case 7: x.number = 0; break;
             case 8: x.time = {}; break;
             case 9: x.text = nullptr; break;
-            default: o->error = i; return BAD_PARAMETER;
+            default: o->error = i; o.give(); return BAD_PARAMETER;
         }
     }
+    put_structures(list.data(), o->list, list.size());
     return OK;
 }
-template <class C> DWORD set_connection(ProxyChoice &p, ConnOptions<C> *o) {
-    if (o->size != sizeof *o || !o->list) return BAD_PARAMETER;
+template <class C> DWORD set_connection(ProxyChoice &p, void *given) {
+    Given<ConnOptions<C>> o(given);
+    if (o->size != sizeof(ConnOptions<C>) || !o->list) return BAD_PARAMETER;
+    std::vector<ConnOption<C>> list(o->count);
+    get_options(*o.operator->(), list);
     auto now = p;
     DWORD flags = 0;
     bool has_flags = false;
     for (DWORD i = 0; i < o->count; i++) {
-        auto &x = o->list[i];
+        auto &x = list[i];
         switch (x.option) {
             case 1: case 10: flags = x.number; has_flags = true; break;
             case 2: now.servers = bytes(x.text); break;
             case 3: now.bypass = bytes(x.text); break;
             case 4: case 5: case 6: case 7: case 8: case 9: break;
-            default: o->error = i; return BAD_PARAMETER;
+            default: o->error = i; o.give(); return BAD_PARAMETER;
         }
     }
     if (has_flags) now.how = flags & 2 && !now.servers.empty() ? ProxyChoice::named : flags & 12 ? ProxyChoice::system : ProxyChoice::direct;
@@ -564,13 +613,13 @@ template <class C> DWORD query_option(uint64_t handle, DWORD option, void *to, D
     auto number = [&](DWORD v) { return put_value(v, to, size); };
     auto text = [&](const std::string &t) { return give<C>(t, to, size); };
     switch (option) {
-        case O_CALLBACK: return h ? put_value(h->callback.load(), to, size) : static_cast<DWORD>(WRONG_TYPE);
+        case O_CALLBACK: return h ? put_address(h->callback.load(), to, size) : static_cast<DWORD>(WRONG_TYPE);
         case O_CONNECT_TIMEOUT: return number(now.s.connect_timeout);
         case O_SEND_TIMEOUT: return number(now.s.send_timeout);
         case O_RECEIVE_TIMEOUT: return number(now.s.receive_timeout);
         case O_HANDLE_TYPE: return h ? number(h->type) : static_cast<DWORD>(WRONG_TYPE);
-        case O_OLD_CONTEXT: case O_CONTEXT: return h ? put_value(h->context.load(), to, size) : static_cast<DWORD>(WRONG_TYPE);
-        case O_PARENT: return h ? put_value(h->parent ? h->parent->id : 0, to, size) : static_cast<DWORD>(WRONG_TYPE);
+        case O_OLD_CONTEXT: case O_CONTEXT: return h ? put_address(h->context.load(), to, size) : static_cast<DWORD>(WRONG_TYPE);
+        case O_PARENT: return h ? put_address(h->parent ? h->parent->id : 0, to, size) : static_cast<DWORD>(WRONG_TYPE);
         case O_EXTENDED_ERROR: return number(extended_error);
         case O_USERNAME: return h ? text(now.s.user) : static_cast<DWORD>(WRONG_TYPE);
         case O_PASSWORD: return h ? text(now.s.pass) : static_cast<DWORD>(WRONG_TYPE);
@@ -591,8 +640,12 @@ template <class C> DWORD query_option(uint64_t handle, DWORD option, void *to, D
             auto &c = s.certificate;
             if (c.der.empty()) return WRONG_STATE;
             if (option == O_CERTIFICATE_TEXT) return text(certificate_text(c, s));
-            if (!to || *size < sizeof(CertificateInfo<C>)) { *size = sizeof(CertificateInfo<C>); return SMALL; }
-            return put_value(CertificateInfo<C>{ file_time(c.until), file_time(c.from), program_text<C>(c.subject), program_text<C>(c.issuer), nullptr, nullptr, nullptr, static_cast<DWORD>(s.bits) }, to, size);
+            DWORD n = size_in_program<CertificateInfo<C>>(40);
+            if (!to || *size < n) { *size = n; return SMALL; }
+            *size = n;
+            CertificateInfo<C> i = { file_time(c.until), file_time(c.from), program_text<C>(c.subject), program_text<C>(c.issuer), nullptr, nullptr, nullptr, static_cast<DWORD>(s.bits) };
+            put_structures(&i, to);
+            return OK;
         }
         case O_DATAFILE: return r ? 12028 : static_cast<DWORD>(WRONG_TYPE);     // ERROR_INTERNET_ITEM_NOT_FOUND: nothing is cached
         case O_URL: {
@@ -615,16 +668,16 @@ template <class C> DWORD query_option(uint64_t handle, DWORD option, void *to, D
             // The texts are behind the structure.
             auto a = as<C>(servers), b = as<C>(bypass);
             bool none = access == 1;
-            auto need = static_cast<DWORD>(sizeof(ProxyInfo<C>) + (none ? 0 : (a.size() + b.size() + 2) * sizeof(C)));
+            auto need = static_cast<DWORD>(size_in_program<ProxyInfo<C>>(12) + (none ? 0 : (a.size() + b.size() + 2) * sizeof(C)));
             if (!to || *size < need) { *size = need; return SMALL; }
-            auto *at = reinterpret_cast<C *>(static_cast<ProxyInfo<C> *>(to) + 1);
+            auto *at = reinterpret_cast<C *>(static_cast<uint8_t *>(to) + size_in_program<ProxyInfo<C>>(12));
             ProxyInfo<C> i = { access, none ? nullptr : at, none ? nullptr : at + a.size() + 1 };
-            memcpy(to, &i, sizeof i);
+            put_structures(&i, to);
             if (!none) { memcpy(at, a.c_str(), (a.size() + 1) * sizeof(C)); memcpy(at + a.size() + 1, b.c_str(), (b.size() + 1) * sizeof(C)); }
             *size = need;
             return OK;
         }
-        case O_PER_CONNECTION: return query_connection(now.s.proxy, static_cast<ConnOptions<C> *>(to), size);
+        case O_PER_CONNECTION: return query_connection<C>(now.s.proxy, to, size);
         case O_VERSION: { struct { DWORD major, minor; } v = { 1, 2 }; return put_value(v, to, size); }
         case O_HTTP_VERSION: { struct { DWORD major, minor; } v = { 1, 1 }; return put_value(v, to, size); }
         case O_CONNECTED_STATE: return number(connected() ? 1 : 2);
@@ -634,6 +687,8 @@ template <class C> DWORD query_option(uint64_t handle, DWORD option, void *to, D
             if (!r) return WRONG_TYPE;
             struct { uint64_t socket; DWORD from, to, flags; } v = {};
             if (e) { std::lock_guard g(e->lock); v.from = e->local_port; v.to = e->remote_port; v.flags = (e->url.secure() ? 1u : 0u) | (e->via_proxy ? 2u : 0u); }
+            // Its first field is as large as a pointer.
+            if (host->narrow) { DWORD small[] = { 0, v.from, v.to, v.flags }; return put_value(small, to, size); }
             return put_value(v, to, size);
         }
         case O_CACHE_TIMES: {
@@ -657,8 +712,8 @@ template <class C> DWORD query_option(uint64_t handle, DWORD option, void *to, D
         }
     }
 }
-BOOL InternetQueryOptionA(uint64_t h, DWORD o, void *t, DWORD *s) { return answer(query_option<char>(h, o, t, s)); }
-BOOL InternetQueryOptionW(uint64_t h, DWORD o, void *t, DWORD *s) { return answer(query_option<WCHAR>(h, o, t, s)); }
+BOOL InternetQueryOptionA(HANDLE h, DWORD o, void *t, DWORD *s) { return answer(query_option<char>(h, o, t, s)); }
+BOOL InternetQueryOptionW(HANDLE h, DWORD o, void *t, DWORD *s) { return answer(query_option<WCHAR>(h, o, t, s)); }
 
 template <class C> DWORD set_option(uint64_t handle, DWORD option, void *from, DWORD size) {
     DWORD error = OK;
@@ -681,8 +736,8 @@ template <class C> DWORD set_option(uint64_t handle, DWORD option, void *from, D
             uint64_t p = 0;
             if (!h) return WRONG_TYPE;
             if (!from) return BAD_PARAMETER;
-            if (size != 8) return BAD_OPTION_LENGTH;
-            memcpy(&p, from, 8);
+            if (size != pointer_size()) return BAD_OPTION_LENGTH;
+            p = get_pointer(from);
             (option == O_CALLBACK ? h->callback : h->context) = p;
             return OK;
         }
@@ -699,8 +754,8 @@ template <class C> DWORD set_option(uint64_t handle, DWORD option, void *from, D
         case O_SUPPRESS_SERVER_AUTH: if (!r) return WRONG_TYPE; if (r->exchange) return WRONG_STATE; now.s.authenticate = false; return OK;
         case O_PROXY: {
             if (!from) return BAD_PARAMETER;
-            if (size != sizeof(ProxyInfo<C>)) return BAD_OPTION_LENGTH;
-            auto *p = static_cast<const ProxyInfo<C> *>(from);
+            if (size != size_in_program<ProxyInfo<C>>(12)) return BAD_OPTION_LENGTH;
+            Given<ProxyInfo<C>> p(from);
             if (p->access == 1) now.s.proxy = { ProxyChoice::direct, "", "" };
             else if (p->access == 3 && p->proxy) now.s.proxy = { ProxyChoice::named, bytes(p->proxy), bytes(p->bypass) };
             else if (!p->access) now.s.proxy = {};
@@ -709,8 +764,8 @@ template <class C> DWORD set_option(uint64_t handle, DWORD option, void *from, D
         }
         case O_PER_CONNECTION:
             if (!from) return BAD_PARAMETER;
-            if (size != sizeof(ConnOptions<C>)) return BAD_OPTION_LENGTH;
-            return set_connection(now.s.proxy, static_cast<ConnOptions<C> *>(from));
+            if (size != size_in_program<ConnOptions<C>>(20)) return BAD_OPTION_LENGTH;
+            return set_connection<C>(now.s.proxy, from);
         case O_HTTP_VERSION: if (!from) return BAD_PARAMETER; return size == 8 ? OK : BAD_OPTION_LENGTH;
         case O_CONNECTED_STATE: return from && size >= 4 ? OK : BAD_PARAMETER;
         case O_END_SESSION: jar()->end_session(); close_idle(); return OK;
@@ -727,10 +782,10 @@ template <class C> DWORD set_option(uint64_t handle, DWORD option, void *from, D
             return OK;
     }
 }
-BOOL InternetSetOptionA(uint64_t h, DWORD o, void *t, DWORD s) { return answer(set_option<char>(h, o, t, s)); }
-BOOL InternetSetOptionW(uint64_t h, DWORD o, void *t, DWORD s) { return answer(set_option<WCHAR>(h, o, t, s)); }
-BOOL InternetSetOptionExA(uint64_t h, DWORD o, void *t, DWORD s, DWORD f) { return f & ~3u ? fail(BAD_PARAMETER) : InternetSetOptionA(h, o, t, s); }
-BOOL InternetSetOptionExW(uint64_t h, DWORD o, void *t, DWORD s, DWORD f) { return f & ~3u ? fail(BAD_PARAMETER) : InternetSetOptionW(h, o, t, s); }
+BOOL InternetSetOptionA(HANDLE h, DWORD o, void *t, DWORD s) { return answer(set_option<char>(h, o, t, s)); }
+BOOL InternetSetOptionW(HANDLE h, DWORD o, void *t, DWORD s) { return answer(set_option<WCHAR>(h, o, t, s)); }
+BOOL InternetSetOptionExA(HANDLE h, DWORD o, void *t, DWORD s, DWORD f) { return f & ~3u ? fail(BAD_PARAMETER) : InternetSetOptionA(h, o, t, s); }
+BOOL InternetSetOptionExW(HANDLE h, DWORD o, void *t, DWORD s, DWORD f) { return f & ~3u ? fail(BAD_PARAMETER) : InternetSetOptionW(h, o, t, s); }
 
 // URLs. The sizes are in characters.
 template <class C> BOOL give_url(const Text<C> &t, C *to, DWORD *n) {
@@ -745,10 +800,10 @@ BOOL InternetCanonicalizeUrlA(const char *u, char *t, DWORD *n, DWORD f) { retur
 BOOL InternetCanonicalizeUrlW(const WCHAR *u, WCHAR *t, DWORD *n, DWORD f) { return canonicalize(u, t, n, f); }
 BOOL InternetCombineUrlA(const char *b, const char *r, char *t, DWORD *n, DWORD f) { return combined(b, r, t, n, f); }
 BOOL InternetCombineUrlW(const WCHAR *b, const WCHAR *r, WCHAR *t, DWORD *n, DWORD f) { return combined(b, r, t, n, f); }
-BOOL InternetCrackUrlA(const char *u, DWORD n, DWORD f, Components<char> *c) { return answer(crack(u, n, f, c, false)); }
-BOOL InternetCrackUrlW(const WCHAR *u, DWORD n, DWORD f, Components<WCHAR> *c) { return answer(crack(u, n, f, c, false)); }
-BOOL InternetCreateUrlA(const Components<char> *c, DWORD f, char *t, DWORD *n) { return answer(create(c, f, t, n, false)); }
-BOOL InternetCreateUrlW(const Components<WCHAR> *c, DWORD f, WCHAR *t, DWORD *n) { return answer(create(c, f, t, n, false)); }
+BOOL InternetCrackUrlA(const char *u, DWORD n, DWORD f, mbi::io<ComponentsA> c) { return answer(crack(u, n, f, c.to, false)); }
+BOOL InternetCrackUrlW(const WCHAR *u, DWORD n, DWORD f, mbi::io<ComponentsW> c) { return answer(crack(u, n, f, c.to, false)); }
+BOOL InternetCreateUrlA(const ComponentsA *c, DWORD f, char *t, DWORD *n) { return answer(create(c, f, t, n, false)); }
+BOOL InternetCreateUrlW(const ComponentsW *c, DWORD f, WCHAR *t, DWORD *n) { return answer(create(c, f, t, n, false)); }
 
 // Dates.
 template <class C> BOOL time_text(const SYSTEMTIME *t, DWORD form, C *to, DWORD room) {
@@ -797,14 +852,13 @@ BOOL InternetSetCookieW(const WCHAR *u, const WCHAR *n, const WCHAR *d) { return
 BOOL InternetGetCookieA(const char *u, const char *n, char *t, DWORD *s) { return get_cookie<char>(u, nullptr, t, s, 0); }
 BOOL InternetGetCookieW(const WCHAR *u, const WCHAR *n, WCHAR *t, DWORD *s) { return get_cookie<WCHAR>(u, nullptr, t, s, 0); }
 // InternetCookieState: ACCEPT 1, REJECT 5.
-DWORD InternetSetCookieExA(const char *u, const char *n, const char *d, DWORD f, uint64_t) { return set_cookie(u, n, d, f) ? 1 : 5; }
-DWORD InternetSetCookieExW(const WCHAR *u, const WCHAR *n, const WCHAR *d, DWORD f, uint64_t) { return set_cookie(u, n, d, f) ? 1 : 5; }
+DWORD InternetSetCookieExA(const char *u, const char *n, const char *d, DWORD f, uintptr_t) { return set_cookie(u, n, d, f) ? 1 : 5; }
+DWORD InternetSetCookieExW(const WCHAR *u, const WCHAR *n, const WCHAR *d, DWORD f, uintptr_t) { return set_cookie(u, n, d, f) ? 1 : 5; }
 BOOL InternetGetCookieExA(const char *u, const char *n, char *t, DWORD *s, DWORD f, void *) { return get_cookie(u, n, t, s, f); }
 BOOL InternetGetCookieExW(const WCHAR *u, const WCHAR *n, WCHAR *t, DWORD *s, DWORD f, void *) { return get_cookie(u, n, t, s, f); }
-struct COOKIE2 { WCHAR *name, *value, *domain, *path; DWORD flags; FILETIME expires; BOOL has_expires; };
 static_assert(sizeof(COOKIE2) == 48);
-void InternetFreeCookies(COOKIE2 *c, DWORD) { free(c); }
-DWORD InternetGetCookieEx2(const WCHAR *url, const WCHAR *name, DWORD flags, COOKIE2 **out, DWORD *count) {
+void InternetFreeCookies(void *c, DWORD) { free_program_memory(c); }
+DWORD InternetGetCookieEx2(const WCHAR *url, const WCHAR *name, DWORD flags, mbi::out<void *> out, DWORD *count) {
     Url u;
     if (!url || !out || !count) return BAD_PARAMETER;
     *out = nullptr;
@@ -815,12 +869,13 @@ DWORD InternetGetCookieEx2(const WCHAR *url, const WCHAR *name, DWORD flags, COO
     std::erase_if(all, [&](const Jar::Cookie &c) { return !wanted.empty() && c.name != wanted; });
     // One block: the structures, then their texts.
     std::vector<std::u16string> texts;
-    size_t n = all.size() * sizeof(COOKIE2);
+    size_t head = all.size() * size_in_program<COOKIE2>(32), n = head;
     for (auto &c : all) for (auto *t : { &c.name, &c.value, &c.domain, &c.path }) { texts.push_back(as<WCHAR>(*t)); n += (texts.back().size() + 1) * 2; }
     if (all.empty()) return OK;
-    auto *c = static_cast<COOKIE2 *>(calloc(1, n));
-    if (!c) return NO_MEMORY;
-    auto *at = reinterpret_cast<WCHAR *>(c + all.size());
+    auto *block = static_cast<uint8_t *>(program_memory(n));
+    if (!block) return NO_MEMORY;
+    std::vector<COOKIE2> c(all.size());
+    auto *at = reinterpret_cast<WCHAR *>(block + head);
     auto put = [&](const std::u16string &t) { auto *p = at; std::copy_n(t.c_str(), t.size() + 1, at); at += t.size() + 1; return p; };
     for (size_t i = 0; i < all.size(); i++) {
         c[i].name = put(texts[4 * i]); c[i].value = put(texts[4 * i + 1]); c[i].domain = put(texts[4 * i + 2]); c[i].path = put(texts[4 * i + 3]);
@@ -828,7 +883,8 @@ DWORD InternetGetCookieEx2(const WCHAR *url, const WCHAR *name, DWORD flags, COO
         c[i].has_expires = all[i].expires != 0;
         if (all[i].expires) c[i].expires = file_time(all[i].expires);
     }
-    *out = c;
+    put_structures(c.data(), block, c.size());
+    *out = block;
     *count = static_cast<DWORD>(all.size());
     return OK;
 }
@@ -886,7 +942,7 @@ BOOL InternetGetLastResponseInfoA(DWORD *e, char *t, DWORD *n) { return last_res
 BOOL InternetGetLastResponseInfoW(DWORD *e, WCHAR *t, DWORD *n) { return last_response(e, t, n); }
 
 // Asks about what is wrong with a certificate by user32's MessageBox. There is no dialog for names and passwords.
-DWORD InternetErrorDlg(HWND window, uint64_t request, DWORD error, DWORD flags, void **) {
+DWORD InternetErrorDlg(HWND window, HANDLE request, DWORD error, DWORD flags, void *) {
     DWORD wrong_handle;
     auto r = table.use<Request>(request, wrong_handle);
     if (request && !r) return BAD_HANDLE;
@@ -909,7 +965,7 @@ DWORD InternetErrorDlg(HWND window, uint64_t request, DWORD error, DWORD flags, 
     if (!r || !window || flags & 8) return CANCELLED_BY_USER;
     static const mbi_addr box = program_function("user32.dll", "MessageBoxW");
     uint64_t v[] = { window, reinterpret_cast<uint64_t>(what), reinterpret_cast<uint64_t>(u"Security Alert"), 0x134 };       // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
-    if (!box || host->call_program(box, "iLppI", v) != 6) return CANCELLED_BY_USER;
+    if (!box || host->call_program(box, "ikWWI", v) != 6) return CANCELLED_BY_USER;
     std::lock_guard g(r->lock);
     r->options.s.ignore |= ignore;
     return RESEND;                                              // ERROR_INTERNET_FORCE_RETRY
@@ -933,6 +989,11 @@ std::vector<mbi_export> wininet_exports() {
         ONE(InternetGetConnectedState), MBI_EXPORT(InternetGetConnectedStateEx, InternetGetConnectedStateExA), BOTH(InternetGetConnectedStateEx), ONE(InternetAttemptConnect), BOTH(InternetCheckConnection),
         BOTH(InternetGetLastResponseInfo), ONE(InternetErrorDlg),
     };
+}
+
+std::vector<mbi_structure> wininet_structures() {
+#define KINDS(T) mbi::structure<T<char>>, mbi::structure<T<WCHAR>>
+    return { KINDS(Components), KINDS(Buffers), KINDS(CertificateInfo), KINDS(ProxyInfo), mbi::structure<FILETIME>, KINDS(ConnOption), KINDS(ConnOptions), mbi::structure<COOKIE2> };
 }
 
 } // namespace net

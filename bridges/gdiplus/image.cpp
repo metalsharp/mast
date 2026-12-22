@@ -7,7 +7,7 @@
 
 // Making.
 static Bitmap *new_bitmap(INT w, INT h, INT format) { return w > 0 && h > 0 && w <= 65535 && h <= 65535 && int64_t(w) * h * bits_of(format) / 8 < 0x7FFFFFFF ? new Bitmap(w, h, format) : nullptr; }
-GDIP(GdipCreateBitmapFromScan0, INT w, INT h, INT stride, INT format, BYTE *bits, Bitmap **out) {
+GDIP(GdipCreateBitmapFromScan0, INT w, INT h, INT stride, INT format, BYTE *bits, mbi::out<Bitmap *> out) {
     NEED(out);
     *out = nullptr;
     NEED(known_format(format) && w > 0 && h > 0);
@@ -19,7 +19,7 @@ GDIP(GdipCreateBitmapFromScan0, INT w, INT h, INT stride, INT format, BYTE *bits
     *out = new_bitmap(w, h, format);
     return *out ? Ok : InvalidParameter;
 }
-GDIP(GdipCreateBitmapFromGraphics, INT w, INT h, Graphics *g, Bitmap **out) {
+GDIP(GdipCreateBitmapFromGraphics, INT w, INT h, Graphics *g, mbi::out<Bitmap *> out) {
     NEED(good(g) && out);
     *out = new_bitmap(w, h, FormatPARGB);
     NEED(*out);
@@ -39,10 +39,10 @@ template <class T> static Status from_stream(IStream *s, T **out, Status (*open)
     Bytes b;
     return read_stream(s, b) && open(std::move(b), *out) == Ok ? Ok : InvalidParameter;
 }
-GDIP(GdipLoadImageFromFile, const WCHAR *f, Image **out) { return from_file(f, out, open_image, OutOfMemory, FileNotFound); }
-GDIP(GdipLoadImageFromFileICM, const WCHAR *f, Image **out) { return from_file(f, out, open_image, OutOfMemory, FileNotFound); }
-GDIP(GdipLoadImageFromStream, IStream *s, Image **out) { return from_stream(s, out, open_image); }
-GDIP(GdipLoadImageFromStreamICM, IStream *s, Image **out) { return from_stream(s, out, open_image); }
+GDIP(GdipLoadImageFromFile, const WCHAR *f, mbi::out<Image *> out) { return from_file(f, out.to, open_image, OutOfMemory, FileNotFound); }
+GDIP(GdipLoadImageFromFileICM, const WCHAR *f, mbi::out<Image *> out) { return from_file(f, out.to, open_image, OutOfMemory, FileNotFound); }
+GDIP(GdipLoadImageFromStream, IStream *s, mbi::out<Image *> out) { return from_stream(s, out.to, open_image); }
+GDIP(GdipLoadImageFromStreamICM, IStream *s, mbi::out<Image *> out) { return from_stream(s, out.to, open_image); }
 // A metafile that a Bitmap is made of is drawn in it.
 static Status any_bitmap(Bytes b, Bitmap *&out) {
     FileKind k = kind_of(b);
@@ -56,10 +56,10 @@ static Status any_bitmap(Bytes b, Bitmap *&out) {
     out->dpi_x = f->dpi_x; out->dpi_y = f->dpi_y;
     return Ok;
 }
-GDIP(GdipCreateBitmapFromFile, const WCHAR *f, Bitmap **out) { return from_file(f, out, any_bitmap, InvalidParameter, InvalidParameter); }
-GDIP(GdipCreateBitmapFromFileICM, const WCHAR *f, Bitmap **out) { return from_file(f, out, any_bitmap, InvalidParameter, InvalidParameter); }
-GDIP(GdipCreateBitmapFromStream, IStream *s, Bitmap **out) { return from_stream(s, out, any_bitmap); }
-GDIP(GdipCreateBitmapFromStreamICM, IStream *s, Bitmap **out) { return from_stream(s, out, any_bitmap); }
+GDIP(GdipCreateBitmapFromFile, const WCHAR *f, mbi::out<Bitmap *> out) { return from_file(f, out.to, any_bitmap, InvalidParameter, InvalidParameter); }
+GDIP(GdipCreateBitmapFromFileICM, const WCHAR *f, mbi::out<Bitmap *> out) { return from_file(f, out.to, any_bitmap, InvalidParameter, InvalidParameter); }
+GDIP(GdipCreateBitmapFromStream, IStream *s, mbi::out<Bitmap *> out) { return from_stream(s, out.to, any_bitmap); }
+GDIP(GdipCreateBitmapFromStreamICM, IStream *s, mbi::out<Bitmap *> out) { return from_stream(s, out.to, any_bitmap); }
 
 static void about(Bitmap &to, const Bitmap &from) { to.dpi_x = from.dpi_x; to.dpi_y = from.dpi_y; to.palette = from.palette; to.palette_flags = from.palette_flags; to.raw = from.raw; to.flags = from.flags; to.properties = from.properties; }
 static std::unique_ptr<Bitmap> copy_of(const Bitmap &b, const Box &part, INT format) {
@@ -83,9 +83,9 @@ static Status clone_area(Bitmap *b, Box part, INT format, Bitmap **out) {
     *out = copy_of(*b, part, format).release();
     return Ok;
 }
-GDIP(GdipCloneBitmapArea, REAL x, REAL y, REAL w, REAL h, INT format, Bitmap *b, Bitmap **out) { NEED(std::isfinite(x + y + w + h) && std::abs(x) + std::abs(y) + std::abs(w) + std::abs(h) < 1e6f); return clone_area(b, { int(x), int(y), int(x + w), int(y + h) }, format, out); }
-GDIP(GdipCloneBitmapAreaI, INT x, INT y, INT w, INT h, INT format, Bitmap *b, Bitmap **out) { NEED(std::abs(int64_t(x)) + std::abs(int64_t(y)) + std::abs(int64_t(w)) + std::abs(int64_t(h)) < 1000000); return clone_area(b, { x, y, x + w, y + h }, format, out); }
-GDIP(GdipCloneImage, Image *i, Image **out) {
+GDIP(GdipCloneBitmapArea, REAL x, REAL y, REAL w, REAL h, INT format, Bitmap *b, mbi::out<Bitmap *> out) { NEED(std::isfinite(x + y + w + h) && std::abs(x) + std::abs(y) + std::abs(w) + std::abs(h) < 1e6f); return clone_area(b, { int(x), int(y), int(x + w), int(y + h) }, format, out); }
+GDIP(GdipCloneBitmapAreaI, INT x, INT y, INT w, INT h, INT format, Bitmap *b, mbi::out<Bitmap *> out) { NEED(std::abs(int64_t(x)) + std::abs(int64_t(y)) + std::abs(int64_t(w)) + std::abs(int64_t(h)) < 1000000); return clone_area(b, { x, y, x + w, y + h }, format, out); }
+GDIP(GdipCloneImage, Image *i, mbi::out<Image *> out) {
     NEED(good(i) && out);
     if (auto *b = bitmap_of(i)) {
         std::lock_guard g(b->lock);
@@ -145,7 +145,7 @@ static std::unique_ptr<Bitmap> thumbnail(Image &i, int w, int h) {
     n->set(resized(b->pixels(), w, h));
     return n;
 }
-GDIP(GdipGetImageThumbnail, Image *i, UINT w, UINT h, Image **out, Abort, void *) {
+GDIP(GdipGetImageThumbnail, Image *i, UINT w, UINT h, mbi::out<Image *> out, Abort, void *) {
     NEED(good(i) && out && w < 65536 && h < 65536);
     // The file's own, if it has one and no size is asked for; else 120 pixels on its longer side.
     if (!w && !h) {
@@ -239,34 +239,32 @@ GDIP(GdipImageSelectActiveFrame, Image *i, const GUID *dimension, UINT frame) {
 }
 
 // Properties.
-struct PropertyItem { ULONG id, length; WORD type; void *value; };
-static_assert(sizeof(PropertyItem) == 24);
+static size_t item_size() { return size_in_program<PropertyItem>(16); }
 GDIP(GdipGetPropertyCount, Image *i, UINT *out) { NEED(good(i) && out); *out = UINT(i->properties.size()); return Ok; }
 GDIP(GdipGetPropertyIdList, Image *i, UINT n, ULONG *to) { NEED(good(i) && to && n == i->properties.size()); for (auto &p : i->properties) *to++ = p.id; return Ok; }
-GDIP(GdipGetPropertyItemSize, Image *i, ULONG id, UINT *out) { NEED(good(i) && out); auto *p = property(*i, id); *out = p ? UINT(sizeof(PropertyItem) + p->value.size()) : 0; return p ? Ok : PropertyNotFound; }
-GDIP(GdipGetPropertyItem, Image *i, ULONG id, UINT size, PropertyItem *out) {
+GDIP(GdipGetPropertyItemSize, Image *i, ULONG id, UINT *out) { NEED(good(i) && out); auto *p = property(*i, id); *out = p ? UINT(item_size() + p->value.size()) : 0; return p ? Ok : PropertyNotFound; }
+GDIP(GdipGetPropertyItem, Image *i, ULONG id, UINT size, void *out) {
     NEED(good(i) && out);
     auto *p = property(*i, id);
     if (!p) return PropertyNotFound;
-    NEED(size == sizeof(PropertyItem) + p->value.size());
-    *out = { id, ULONG(p->value.size()), p->type, p->value.empty() ? nullptr : out + 1 };
-    memcpy(out + 1, p->value.data(), p->value.size());
+    NEED(size == item_size() + p->value.size());
+    auto *v = static_cast<BYTE *>(out) + item_size();
+    put_structure(PropertyItem{ id, ULONG(p->value.size()), p->type, p->value.empty() ? nullptr : v }, out);
+    memcpy(v, p->value.data(), p->value.size());
     return Ok;
 }
-static UINT properties_size(const Image &i) { size_t n = i.properties.size() * sizeof(PropertyItem); for (auto &p : i.properties) n += p.value.size(); return UINT(n); }
+static UINT properties_size(const Image &i) { size_t n = i.properties.size() * item_size(); for (auto &p : i.properties) n += p.value.size(); return UINT(n); }
 GDIP(GdipGetPropertySize, Image *i, UINT *size, UINT *n) { NEED(good(i) && size && n); *size = properties_size(*i); *n = UINT(i->properties.size()); return Ok; }
-GDIP(GdipGetAllPropertyItems, Image *i, UINT size, UINT n, PropertyItem *out) {
+GDIP(GdipGetAllPropertyItems, Image *i, UINT size, UINT n, void *out) {
     NEED(good(i) && out && n == i->properties.size() && size == properties_size(*i));
-    auto *v = reinterpret_cast<BYTE *>(out + n);
-    for (auto &p : i->properties) { *out++ = { p.id, ULONG(p.value.size()), p.type, p.value.empty() ? nullptr : v }; memcpy(v, p.value.data(), p.value.size()); v += p.value.size(); }
+    auto *at = static_cast<BYTE *>(out), *v = at + n * item_size();
+    for (auto &p : i->properties) { put_structure(PropertyItem{ p.id, ULONG(p.value.size()), p.type, p.value.empty() ? nullptr : v }, at); at += item_size(); memcpy(v, p.value.data(), p.value.size()); v += p.value.size(); }
     return Ok;
 }
 GDIP(GdipRemovePropertyItem, Image *i, ULONG id) { NEED(good(i)); auto &v = i->properties; auto p = std::find_if(v.begin(), v.end(), [&](auto &p) { return p.id == id; }); if (p == v.end()) return PropertyNotFound; v.erase(p); return Ok; }
 GDIP(GdipSetPropertyItem, Image *i, const PropertyItem *p) { NEED(good(i) && p && (p->value || !p->length)); if (!bitmap_of(i)) return PropertyNotSupported; set_property(*i, p->id, p->type, p->value, p->length); return Ok; }
 
 // Encoders and decoders.
-struct CodecInfo { GUID codec, format; const WCHAR *name, *dll, *description, *extensions, *mime; DWORD flags, version, count, size; const BYTE *pattern, *mask; };
-static_assert(sizeof(CodecInfo) == 104);
 struct Codec { FileKind kind; const char *name, *extensions, *mime; int count, size; const char *pattern, *mask; };
 static constexpr Codec CODECS[] = {
     { FileBMP, "BMP", "*.BMP;*.DIB;*.RLE", "image/bmp", 1, 2, "BM", "\xFF\xFF" },
@@ -280,17 +278,17 @@ static constexpr Codec CODECS[] = {
 };
 static bool encodes(FileKind k) { return k == FileBMP || k == FileJPEG || k == FileGIF || k == FileTIFF || k == FilePNG; }
 static GUID codec_id(FileKind k) { GUID g = mbi::guid_of("557CF400-1A04-11D3-9A73-0000F81EF32E"); g.a += uint32_t(k); return g; }
-static Status codec_list(bool encoders, UINT *n, UINT *size, CodecInfo *to, UINT room) {
+static Status codec_list(bool encoders, UINT *n, UINT *size, void *to, UINT room) {
     UINT count = 0;
     size_t need = 0;
     auto texts = [&](const Codec &c) {
         std::string name = c.name;
         return std::array<std::u16string, 4>{ widen("Built-in " + name + " Codec"), widen(name), widen(c.extensions), widen(c.mime) };
     };
-    for (auto &c : CODECS) if (!encoders || encodes(c.kind)) { count++; need += sizeof(CodecInfo) + size_t(2 * c.count * c.size); for (auto &t : texts(c)) need += (t.size() + 1) * 2; }
+    for (auto &c : CODECS) if (!encoders || encodes(c.kind)) { count++; need += size_in_program<CodecInfo>(76) + size_t(2 * c.count * c.size); for (auto &t : texts(c)) need += (t.size() + 1) * 2; }
     if (!to) { *n = count; *size = UINT(need); return Ok; }
     NEED(*n == count && room == need);
-    auto *at = reinterpret_cast<BYTE *>(to + count);
+    auto *next = static_cast<BYTE *>(to), *at = next + count * size_in_program<CodecInfo>(76);
     for (auto &c : CODECS) if (!encoders || encodes(c.kind)) {
         CodecInfo i{};
         i.codec = codec_id(c.kind); i.format = raw_format(c.kind);
@@ -303,14 +301,15 @@ static Status codec_list(bool encoders, UINT *n, UINT *size, CodecInfo *to, UINT
         size_t bytes = size_t(c.count * c.size);
         memcpy(at, c.pattern, bytes); i.pattern = at; at += bytes;
         memcpy(at, c.mask, bytes); i.mask = at; at += bytes;
-        *to++ = i;
+        put_structure(i, next);
+        next += size_in_program<CodecInfo>(76);
     }
     return Ok;
 }
 GDIP(GdipGetImageDecodersSize, UINT *n, UINT *size) { NEED(n && size); return codec_list(false, n, size, nullptr, 0); }
-GDIP(GdipGetImageDecoders, UINT n, UINT size, CodecInfo *to) { NEED(to); return codec_list(false, &n, &size, to, size); }
+GDIP(GdipGetImageDecoders, UINT n, UINT size, void *to) { NEED(to); return codec_list(false, &n, &size, to, size); }
 GDIP(GdipGetImageEncodersSize, UINT *n, UINT *size) { NEED(n && size); return codec_list(true, n, size, nullptr, 0); }
-GDIP(GdipGetImageEncoders, UINT n, UINT size, CodecInfo *to) { NEED(to); return codec_list(true, &n, &size, to, size); }
+GDIP(GdipGetImageEncoders, UINT n, UINT size, void *to) { NEED(to); return codec_list(true, &n, &size, to, size); }
 static FileKind encoder(const GUID *id) { for (auto &c : CODECS) if (id && *id == codec_id(c.kind)) return c.kind; return FileUnknown; }
 
 struct ParameterList { std::vector<EncoderParameter> all; std::vector<std::vector<uint32_t>> values; };
@@ -336,7 +335,7 @@ GDIP(GdipGetEncoderParameterListSize, Image *i, const GUID *codec, UINT *size) {
     if (!encodes(k)) return FileNotFound;
     auto l = parameters(k);
     if (l.all.empty()) return NotImplemented;
-    *size = UINT(8 + 32 * l.all.size());
+    *size = UINT(parameters_size(l.all.size()));
     for (auto &v : l.values) *size += UINT(4 * v.size());
     return Ok;
 }
@@ -344,12 +343,12 @@ GDIP(GdipGetEncoderParameterList, Image *i, const GUID *codec, UINT size, Encode
     NEED(good(i) && codec && to);
     auto l = parameters(encoder(codec));
     if (l.all.empty()) return NotImplemented;
-    size_t need = 8 + 32 * l.all.size();
+    size_t need = parameters_size(l.all.size());
     for (auto &v : l.values) need += 4 * v.size();
     NEED(size == need);
     to->count = UINT(l.all.size());
-    auto *at = reinterpret_cast<BYTE *>(to) + 8 + 32 * l.all.size();
-    for (size_t k = 0; k < l.all.size(); k++) { to->at[k] = l.all[k]; to->at[k].value = l.values[k].empty() ? nullptr : at; memcpy(at, l.values[k].data(), 4 * l.values[k].size()); at += 4 * l.values[k].size(); }
+    auto *at = reinterpret_cast<BYTE *>(to) + parameters_size(l.all.size());
+    for (size_t k = 0; k < l.all.size(); k++) { EncoderParameter e = l.all[k]; e.value = l.values[k].empty() ? nullptr : at; memcpy(reinterpret_cast<BYTE *>(to) + parameters_size(k), &e, host->narrow ? 28 : 32); memcpy(at, l.values[k].data(), 4 * l.values[k].size()); at += 4 * l.values[k].size(); }
     return Ok;
 }
 
@@ -401,7 +400,7 @@ GDIP(GdipGetImageItemData, Image *, void *) { return not_done("GdipGetImageItemD
 
 // Cached bitmaps: the pixels as they go to a device.
 struct CachedBitmap { uint32_t tag = 0x43616368; std::unique_ptr<Bitmap> b; };
-GDIP(GdipCreateCachedBitmap, Bitmap *b, Graphics *g, CachedBitmap **out) {
+GDIP(GdipCreateCachedBitmap, Bitmap *b, Graphics *g, mbi::out<CachedBitmap *> out) {
     NEED(bitmap_of(b) && good(g) && out);
     std::lock_guard l(b->lock);
     auto *c = new CachedBitmap;

@@ -6,13 +6,13 @@
 // vcruntime140.dll, which all have the same handler. It needs no headers and no C runtime of its own: puts, qsort
 // and the handler come from the runtime it is linked to.
 extern "C" int puts(const char *);
-extern "C" void qsort(void *, unsigned long long, unsigned long long, int (*)(const void *, const void *));
+extern "C" void qsort(void *, decltype(sizeof 0), decltype(sizeof 0), int (*)(const void *, const void *));
 extern "C" __declspec(dllimport) void exit(int);
 // type_info's vftable, which the compiler's type descriptors point to. Exceptions don't read it.
 void *type_info_table[2] __asm__("??_7type_info@@6B@") = {0, 0};
 extern "C" int _fltused = 0;
 // The deleting destructors of classes with virtual ones name it; nothing here is on the heap.
-void operator delete(void *, unsigned long long) noexcept {}
+void operator delete(void *, decltype(sizeof 0)) noexcept {}
 
 static int checks, failures;
 static char line[96];

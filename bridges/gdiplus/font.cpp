@@ -117,7 +117,7 @@ FamilyRef generic(int which) {
 }
 
 static FamilyHandle *handle(FamilyRef f) { auto *h = new FamilyHandle; h->family = std::move(f); return h; }
-GDIP(GdipCreateFontFamilyFromName, const WCHAR *name, Collection *in, FamilyHandle **out) {
+GDIP(GdipCreateFontFamilyFromName, const WCHAR *name, Collection *in, mbi::out<FamilyHandle *> out) {
     NEED(name && out && (!in || good(in)));
     *out = nullptr;
     auto f = family_named(name, in);
@@ -126,10 +126,10 @@ GDIP(GdipCreateFontFamilyFromName, const WCHAR *name, Collection *in, FamilyHand
     return Ok;
 }
 GDIP(GdipDeleteFontFamily, FamilyHandle *f) { NEED(good(f)); if (f->shared) return Ok; f->tag = 0; delete f; return Ok; }
-GDIP(GdipCloneFontFamily, FamilyHandle *f, FamilyHandle **out) { NEED(good(f) && out); *out = handle(f->family); return Ok; }
-GDIP(GdipGetGenericFontFamilySansSerif, FamilyHandle **out) { NEED(out); *out = handle(generic(1)); return Ok; }
-GDIP(GdipGetGenericFontFamilySerif, FamilyHandle **out) { NEED(out); *out = handle(generic(0)); return Ok; }
-GDIP(GdipGetGenericFontFamilyMonospace, FamilyHandle **out) { NEED(out); *out = handle(generic(2)); return Ok; }
+GDIP(GdipCloneFontFamily, FamilyHandle *f, mbi::out<FamilyHandle *> out) { NEED(good(f) && out); *out = handle(f->family); return Ok; }
+GDIP(GdipGetGenericFontFamilySansSerif, mbi::out<FamilyHandle *> out) { NEED(out); *out = handle(generic(1)); return Ok; }
+GDIP(GdipGetGenericFontFamilySerif, mbi::out<FamilyHandle *> out) { NEED(out); *out = handle(generic(0)); return Ok; }
+GDIP(GdipGetGenericFontFamilyMonospace, mbi::out<FamilyHandle *> out) { NEED(out); *out = handle(generic(2)); return Ok; }
 GDIP(GdipGetFamilyName, const FamilyHandle *f, WCHAR *to, WORD) { NEED(good(f)); if (!to) return Ok; size_t n = std::min<size_t>(31, f->family->name.size()); memcpy(to, f->family->name.data(), n * 2); to[n] = 0; return Ok; }
 GDIP(GdipIsStyleAvailable, const FamilyHandle *f, INT style, BOOL *out) { NEED(good(f) && out); *out = f->family->has(style); return Ok; }
 #define METRIC(Name, field) GDIP(GdipGet##Name, const FamilyHandle *f, INT style, uint16_t *out) { NEED(good(f) && out); auto *a = f->family->face(style); if (!a) return FontStyleNotFound; *out = uint16_t(a->field); return Ok; }
@@ -152,18 +152,18 @@ static Collection *installed() {
     }();
     return all;
 }
-GDIP(GdipNewInstalledFontCollection, Collection **out) { NEED(out); *out = installed(); return Ok; }
-GDIP(GdipNewPrivateFontCollection, Collection **out) { NEED(out); *out = new Collection; return Ok; }
-GDIP(GdipDeletePrivateFontCollection, Collection **c) { NEED(c && good(*c)); if (!(*c)->installed) { (*c)->tag = 0; delete *c; } *c = nullptr; return Ok; }
+GDIP(GdipNewInstalledFontCollection, mbi::out<Collection *> out) { NEED(out); *out = installed(); return Ok; }
+GDIP(GdipNewPrivateFontCollection, mbi::out<Collection *> out) { NEED(out); *out = new Collection; return Ok; }
+GDIP(GdipDeletePrivateFontCollection, mbi::io<Collection *> c) { NEED(c && good(*c)); if (!(*c)->installed) { (*c)->tag = 0; delete *c; } *c = nullptr; return Ok; }
 GDIP(GdipGetFontCollectionFamilyCount, Collection *c, INT *out) { NEED(good(c) && out); *out = INT(c->families.size()); return Ok; }
-GDIP(GdipGetFontCollectionFamilyList, Collection *c, INT n, FamilyHandle **to, INT *found) {
+GDIP(GdipGetFontCollectionFamilyList, Collection *c, INT n, mbi::out<FamilyHandle *, mbi::times(1)> to, INT *found) {
     NEED(good(c) && to && found && n >= 0);
     static std::mutex lock;
     std::lock_guard g(lock);
     // These are the collection's own: the caller clones what it keeps.
     while (c->handles.size() < c->families.size()) { std::unique_ptr<FamilyHandle> h(handle(c->families[c->handles.size()])); h->shared = true; c->handles.push_back(std::move(h)); }
     *found = std::min(n, INT(c->families.size()));
-    for (INT i = 0; i < *found; i++) to[i] = c->handles[size_t(i)].get();
+    for (INT i = 0; i < *found; i++) to.to[i] = c->handles[size_t(i)].get();
     return Ok;
 }
 static Status add_fonts(Collection &c, const void *data, size_t size) {
@@ -215,7 +215,7 @@ double Font::pixels(double dpi, double page) const {
         default: return size / page;
     }
 }
-GDIP(GdipCreateFont, const FamilyHandle *f, REAL size, INT style, INT unit, Font **out) {
+GDIP(GdipCreateFont, const FamilyHandle *f, REAL size, INT style, INT unit, mbi::out<Font *> out) {
     NEED(good(f) && out && size > 0 && unit >= 0 && unit <= UnitMillimeter && unit != UnitDisplay);
     if (!f->family->has(style)) return FontStyleNotFound;
     auto *n = new Font;
@@ -223,9 +223,9 @@ GDIP(GdipCreateFont, const FamilyHandle *f, REAL size, INT style, INT unit, Font
     *out = n;
     return Ok;
 }
-GDIP(GdipCloneFont, Font *f, Font **out) { NEED(good(f) && out); *out = new Font(*f); return Ok; }
+GDIP(GdipCloneFont, Font *f, mbi::out<Font *> out) { NEED(good(f) && out); *out = new Font(*f); return Ok; }
 GDIP(GdipDeleteFont, Font *f) { NEED(good(f)); f->tag = 0; delete f; return Ok; }
-GDIP(GdipGetFamily, Font *f, FamilyHandle **out) { NEED(good(f) && out); *out = handle(f->family); return Ok; }
+GDIP(GdipGetFamily, Font *f, mbi::out<FamilyHandle *> out) { NEED(good(f) && out); *out = handle(f->family); return Ok; }
 GDIP(GdipGetFontStyle, Font *f, INT *out) { NEED(good(f) && out); *out = f->style; return Ok; }
 GDIP(GdipGetFontSize, Font *f, REAL *out) { NEED(good(f) && out); *out = f->size; return Ok; }
 GDIP(GdipGetFontUnit, Font *f, INT *out) { NEED(good(f) && out); *out = f->unit; return Ok; }
@@ -253,8 +253,8 @@ static Status from_log(const LogFont<WCHAR> &l, Font **out) {
     *out = made;
     return Ok;
 }
-GDIP(GdipCreateFontFromLogfontW, uint64_t hdc, const LogFont<WCHAR> *l, Font **out) { NEED(l && out && hdc); return from_log(*l, out); }
-GDIP(GdipCreateFontFromLogfontA, uint64_t hdc, const LogFont<char> *l, Font **out) {
+GDIP(GdipCreateFontFromLogfontW, HANDLE hdc, const LogFont<WCHAR> *l, mbi::out<Font *> out) { NEED(l && out && hdc); return from_log(*l, out); }
+GDIP(GdipCreateFontFromLogfontA, HANDLE hdc, const LogFont<char> *l, mbi::out<Font *> out) {
     NEED(l && out && hdc);
     LogFont<WCHAR> w{};
     memcpy(&w, l, 28);
@@ -263,11 +263,11 @@ GDIP(GdipCreateFontFromLogfontA, uint64_t hdc, const LogFont<char> *l, Font **ou
     memcpy(w.face, t.data(), std::min<size_t>(31, t.size()) * 2);
     return from_log(w, out);
 }
-GDIP(GdipCreateFontFromDC, uint64_t hdc, Font **out) {
+GDIP(GdipCreateFontFromDC, HANDLE hdc, mbi::out<Font *> out) {
     NEED(hdc && out);
     LogFont<WCHAR> l{};
-    uint64_t f = program("gdi32.dll", "GetCurrentObject", "LLI", hdc, 6);
-    if (!f || !program("gdi32.dll", "GetObjectW", "iLip", f, 92, &l)) return GenericError;
+    uint64_t f = program("gdi32.dll", "GetCurrentObject", "kkI", hdc, 6);
+    if (!f || !program("gdi32.dll", "GetObjectW", "iki{out:u8*=92}", f, 92, &l)) return GenericError;
     return from_log(l, out);
 }
 static Status log_font(Font *f, Graphics *g, LogFont<WCHAR> *l) {
@@ -298,15 +298,15 @@ GDIP(GdipGetLogFontA, Font *f, Graphics *g, LogFont<char> *l) {
 }
 
 // String formats.
-GDIP(GdipCreateStringFormat, INT flags, WORD language, StringFormat **out) { NEED(out); auto *f = new StringFormat; f->flags = UINT(flags); f->language = language; *out = f; return Ok; }
+GDIP(GdipCreateStringFormat, INT flags, WORD language, mbi::out<StringFormat *> out) { NEED(out); auto *f = new StringFormat; f->flags = UINT(flags); f->language = language; *out = f; return Ok; }
 static StringFormat *shared_format(bool exact) {
     static StringFormat *const both[2] = { [] { auto *f = new StringFormat; f->shared = true; return f; }(), [] { auto *f = new StringFormat; f->shared = true; f->flags = 0x6004; f->trimming = 0; f->leading = f->trailing = 0; f->tracking = 1; return f; }() };
     return both[exact];
 }
-GDIP(GdipStringFormatGetGenericDefault, StringFormat **out) { NEED(out); *out = shared_format(false); return Ok; }
-GDIP(GdipStringFormatGetGenericTypographic, StringFormat **out) { NEED(out); *out = shared_format(true); return Ok; }
+GDIP(GdipStringFormatGetGenericDefault, mbi::out<StringFormat *> out) { NEED(out); *out = shared_format(false); return Ok; }
+GDIP(GdipStringFormatGetGenericTypographic, mbi::out<StringFormat *> out) { NEED(out); *out = shared_format(true); return Ok; }
 GDIP(GdipDeleteStringFormat, StringFormat *f) { NEED(good(f)); if (f->shared) return Ok; f->tag = 0; delete f; return Ok; }
-GDIP(GdipCloneStringFormat, const StringFormat *f, StringFormat **out) { NEED(good(f) && out); auto *n = new StringFormat(*f); n->shared = false; *out = n; return Ok; }
+GDIP(GdipCloneStringFormat, const StringFormat *f, mbi::out<StringFormat *> out) { NEED(good(f) && out); auto *n = new StringFormat(*f); n->shared = false; *out = n; return Ok; }
 #define FORMAT_VALUE(Name, type, field, valid) \
     GDIP(GdipSetStringFormat##Name, StringFormat *f, type v) { NEED(good(f) && (valid)); f->field = v; return Ok; } \
     GDIP(GdipGetStringFormat##Name, const StringFormat *f, type *out) { NEED(good(f) && out); *out = f->field; return Ok; }

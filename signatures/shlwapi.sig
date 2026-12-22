@@ -119,6 +119,7 @@ SHGetValueA i32(ptr,ptr,ptr,ptr,ptr,ptr) implemented
 SHRegGetValueW i32(ptr,ptr,ptr,ptr,ptr,ptr,ptr) implemented
 SHSetValueW i32(ptr,ptr,ptr,ptr,ptr,ptr) implemented
 SHDeleteKeyW i32(ptr,ptr) implemented
+SHDeleteKeyA i32(ptr,ptr) implemented
 SHDeleteValueW i32(ptr,ptr,ptr) implemented
 SHAutoComplete i32(ptr,ptr) partial
 IsOS i32(ptr) @437 implemented
@@ -130,6 +131,7 @@ ColorAdjustLuma u32(ptr,ptr,ptr) implemented
 
 module shell_more shlwapi
 QISearch i32(ptr,ptr,ptr,ptr) @219 implemented
+IUnknown_QueryService i32(ptr,ptr,ptr,ptr) @176 implemented
 PathGetCharTypeW u32(u16) implemented
 PathGetCharTypeA u32(u8) implemented
 UrlEscapeW i32(wstr,ptr,ptr,u32) implemented
