@@ -1,0 +1,698 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! advapi32's rarer functions: privileges' names, more kinds of access control entries, access checks by object types and with
+//! audits, descriptors of a program's own objects, services in lists, signatures, the hardware profile, and the registry's.
+
+use crate::advapi::{self, give_bytes};
+use crate::effects::*;
+use crate::k_base::{bool_of, fail, maybe_narrow, maybe_wide, narrow_in, put_narrow, put_wide};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::k_reg::{self, code};
+use crate::layout::add_word;
+use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
+use crate::process::guest_keep;
+use crate::registry;
+use crate::security;
+use crate::services;
+use crate::state::*;
+use crate::text;
+use crate::token;
+
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+const BAD_HANDLE: u64 = 6;
+const NO_MEMORY: u64 = 8;
+const BAD_PARAMETER: u64 = 87;
+const SMALL_BUFFER: u64 = 122;
+const MORE_DATA: u64 = 234;
+const NOT_FOUND: u64 = 1168;
+const NOT_HELD: u64 = 1314;
+const NO_SERVICE: u64 = 1060;
+
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+/// A text of a program's as a wide one in its memory, 0 for none.
+fn widened<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { Ok(0) } else { let w = narrow_in(s, at)?; guest_wide(s, w) } }
+/// A text for a buffer whose size is in characters at `size`, which then has how many there are without the zero, or with it if
+/// they don't fit.
+fn sized<S: Sys>(s: &S, to: u64, size: u64, w: Wide, narrow: bool) -> Answer {
+    let room = s.r32(size)?;
+    let n = if narrow { put_narrow(s, to, if to == 0 { 0 } else { room }, w)? } else { put_wide(s, to, if to == 0 { 0 } else { room }, w)? };
+    s.w32(size, n)?;
+    if to == 0 || n >= room { fail(s, SMALL_BUFFER) } else { Ok(1) }
+}
+
+// Privileges.
+
+fn privilege_name<S: Sys>(s: &S, luid: u64) -> Result<Option<Wide>, Fault> {
+    let v = s.r64(luid)?;
+    if v < 2 || v - 2 >= token::NAMES.len() as u64 { return Ok(None); }
+    let mut b = Buffer::new(s);
+    b.ascii(token::NAMES[(v - 2) as usize]);
+    b.ascii(b"Privilege");
+    Ok(Some(b.done()))
+}
+fn name_for<S: Sys>(s: &S, luid: u64, to: u64, size: u64, narrow: bool) -> Answer { match privilege_name(s, luid)? { Some(w) => sized(s, to, size, w, narrow), None => fail(s, 1313) } }
+pub fn LookupPrivilegeNameW<S: Sys>(s: &S, _system: u64, luid: u64, to: u64, size: u64) -> Answer { name_for(s, luid, to, size, false) }
+pub fn LookupPrivilegeNameA<S: Sys>(s: &S, _system: u64, luid: u64, to: u64, size: u64) -> Answer { name_for(s, luid, to, size, true) }
+/// What the page of the privilege constants gives as the user's right for each, from SeCreateToken on.
+const SHOWN: [&[u8]; 35] = [b"Create a token object", b"Replace a process-level token", b"Lock pages in memory", b"Adjust memory quotas for a process",
+    b"Add workstations to domain", b"Act as part of the operating system", b"Manage auditing and security log", b"Take ownership of files or other objects",
+    b"Load and unload device drivers", b"Profile system performance", b"Change the system time", b"Profile single process", b"Increase scheduling priority",
+    b"Create a pagefile", b"Create permanent shared objects", b"Back up files and directories", b"Restore files and directories", b"Shut down the system",
+    b"Debug programs", b"Generate security audits", b"Modify firmware environment values", b"Bypass traverse checking", b"Force shutdown from a remote system",
+    b"Remove computer from docking station", b"Synchronize directory service data", b"Enable computer and user accounts to be trusted for delegation",
+    b"Perform volume maintenance tasks", b"Impersonate a client after authentication", b"Create global objects", b"Access Credential Manager as a trusted caller",
+    b"Modify an object label", b"Increase a process working set", b"Change the time zone", b"Create symbolic links",
+    b"Obtain an impersonation token for another user in the same session"];
+fn shown_for<S: Sys>(s: &S, name: u64, to: u64, size: u64, language: u64, narrow: bool) -> Answer {
+    let w = text_in(s, name, narrow)?;
+    let mut i = 0usize;
+    while i < token::NAMES.len() {
+        let mut b = Buffer::new(s);
+        b.ascii(token::NAMES[i]);
+        b.ascii(b"Privilege");
+        if text::same(b.done(), w) { s.want32(language, 0x409)?; return sized(s, to, size, ascii(s, SHOWN[i]), narrow); }
+        i += 1;
+    }
+    fail(s, 1313)
+}
+pub fn LookupPrivilegeDisplayNameW<S: Sys>(s: &S, _system: u64, name: u64, to: u64, size: u64, language: u64) -> Answer { shown_for(s, name, to, size, language, false) }
+pub fn LookupPrivilegeDisplayNameA<S: Sys>(s: &S, _system: u64, name: u64, to: u64, size: u64, language: u64) -> Answer { shown_for(s, name, to, size, language, true) }
+/// AdjustTokenGroups. Partial: the groups that a user's token has are all mandatory, so none is changed: ERROR_CANT_DISABLE_MANDATORY
+/// if one is to be, and ResetToDefault works.
+pub fn AdjustTokenGroups<S: Sys>(s: &S, h: u64, reset: u64, new: u64, _room: u64, _old: u64, needed: u64) -> Answer {
+    if token::of(s, h).is_none() { return fail(s, BAD_HANDLE); }
+    s.want32(needed, 0)?;
+    if reset & 0xFFFFFFFF != 0 { return Ok(1); }
+    if new == 0 { return fail(s, BAD_PARAMETER); }
+    let (n, word) = (s.r32(new)?, s.word(new));
+    let mut i = 0u64;
+    while i < n && i < 1024 {
+        // SID_AND_ATTRIBUTES: SE_GROUP_ENABLED is 4.
+        let e = new + word + 2 * word * i;
+        if s.r32(e + word)? & 4 == 0 { return fail(s, 1301); }
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn AreAllAccessesGranted<S: Sys>(_s: &S, granted: u64, desired: u64) -> Answer { Ok(bool_of(desired & !granted & 0xFFFFFFFF == 0)) }
+pub fn AreAnyAccessesGranted<S: Sys>(_s: &S, granted: u64, desired: u64) -> Answer { Ok(bool_of(desired & granted & 0xFFFFFFFF != 0)) }
+pub fn IsTokenUntrusted<S: Sys>(s: &S, h: u64) -> Answer { if token::of(s, h).is_none() { return fail(s, BAD_HANDLE); } Ok(0) }
+
+// SIDs and access control lists.
+
+/// EqualDomainSid: whether two SIDs are of one domain, S-1-5-21 and three numbers, or both of S-1-5-32.
+pub fn EqualDomainSid<S: Sys>(s: &S, a: u64, b: u64, same: u64) -> Answer {
+    let (Some(x), Some(y)) = (security::sid_in(s, a)?, security::sid_in(s, b)?) else { return fail(s, 1337); };
+    let part = |p: u64, i: u64| -> u64 { if i < peek8(p + 1) { peek32(p + 8 + 4 * i) } else { 0xFFFFFFFFFF } };
+    let domain = |p: u64| -> u64 { if security::authority_of(p) != 5 { 0 } else if part(p, 0) == 21 { 4 } else if part(p, 0) == 32 { 1 } else { 0 } };
+    let (m, n) = (domain(x), domain(y));
+    // ERROR_NON_DOMAIN_SID
+    if m == 0 || n == 0 { return fail(s, 1257); }
+    let (mut good, mut i) = (m == n, 0u64);
+    while i < m { if part(x, i) != part(y, i) { good = false; } i += 1; }
+    s.w32(same, bool_of(good))?;
+    Ok(1)
+}
+/// FindFirstFreeAce: where the next entry of a list would go, or null if the list is full.
+pub fn FindFirstFreeAce<S: Sys>(s: &S, acl: u64, out: u64) -> Answer {
+    s.wp(out, 0)?;
+    let Some(end) = security::aces_end(s, acl)? else { return fail(s, 1336); };
+    if end < s.r16(acl + 2)? { s.wp(out, acl + end)?; }
+    Ok(1)
+}
+/// SetAclInformation: AclRevisionInformation 1 is all that can be set.
+pub fn SetAclInformation<S: Sys>(s: &S, acl: u64, from: u64, size: u64, class: u64) -> Answer {
+    if security::aces_end(s, acl)?.is_none() { return fail(s, 1336); }
+    if class & 0xFFFFFFFF != 1 { return fail(s, BAD_PARAMETER); }
+    if size & 0xFFFFFFFF < 4 { return fail(s, 24); }
+    let v = s.r32(from)?;
+    if v != 2 && v != 4 { return fail(s, 1306); }
+    s.w8(acl, v)?;
+    Ok(1)
+}
+/// An entry with the bytes that go between its mask and its SID.
+fn add<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, kind: u64, mask: u64, between: Wide, sid: u64) -> Answer {
+    let Some(x) = security::sid_in(s, sid)? else { return fail(s, 1337); };
+    let Some(end) = security::aces_end(s, acl)? else { return fail(s, 1336); };
+    let (m, k) = (between.count, security::sid_length(x));
+    let n = 8 + m + k;
+    let size = s.r16(acl + 2)?;
+    if end + n > size { return fail(s, 1344); }
+    let p = s.span(acl, size, WRITE)?;
+    let e = p + end;
+    poke8(e, kind);
+    poke8(e + 1, flags & 0xFF);
+    poke16(e + 2, n);
+    poke32(e + 4, mask & 0xFFFFFFFF);
+    copy(e + 8, between.at, m);
+    copy(e + 8 + m, x, k);
+    poke16(p + 4, peek16(p + 4) + 1);
+    if revision & 0xFF > peek8(p) { poke8(p, revision); }
+    Ok(1)
+}
+/// The flags SUCCESSFUL_ACCESS_ACE_FLAG and FAILED_ACCESS_ACE_FLAG of an entry to audit.
+fn audits(success: u64, failure: u64) -> u64 { (if success & 0xFFFFFFFF != 0 { 0x40 } else { 0 }) | if failure & 0xFFFFFFFF != 0 { 0x80 } else { 0 } }
+pub fn AddAuditAccessAce<S: Sys>(s: &S, acl: u64, revision: u64, mask: u64, sid: u64, success: u64, failure: u64) -> Answer { add(s, acl, revision, audits(success, failure), 2, mask, NOTHING, sid) }
+pub fn AddAuditAccessAceEx<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, mask: u64, sid: u64, success: u64, failure: u64) -> Answer { add(s, acl, revision, flags | audits(success, failure), 2, mask, NOTHING, sid) }
+/// An entry for an object's type and for what types inherit it: ACE_OBJECT_TYPE_PRESENT 1 and _INHERITED_ 2, and each GUID
+/// that there is; without either it is an entry of the plain kind.
+fn add_object<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, kind: u64, mask: u64, object: u64, inherited: u64, sid: u64) -> Answer {
+    if object == 0 && inherited == 0 { return add(s, acl, revision, flags, kind - 5, mask, NOTHING, sid); }
+    if revision & 0xFFFFFFFF != 4 { return fail(s, 1306); }
+    let b = scratch(s, 40);
+    let mut n = 4u64;
+    let mut had = 0u64;
+    if object != 0 { copy(b + n, s.span(object, 16, READ)?, 16); n += 16; had |= 1; }
+    if inherited != 0 { copy(b + n, s.span(inherited, 16, READ)?, 16); n += 16; had |= 2; }
+    poke32(b, had);
+    add(s, acl, revision, flags, kind, mask, Wide { at: b, count: n }, sid)
+}
+pub fn AddAccessAllowedObjectAce<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, mask: u64, object: u64, inherited: u64, sid: u64) -> Answer { add_object(s, acl, revision, flags, 5, mask, object, inherited, sid) }
+pub fn AddAccessDeniedObjectAce<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, mask: u64, object: u64, inherited: u64, sid: u64) -> Answer { add_object(s, acl, revision, flags, 6, mask, object, inherited, sid) }
+pub fn AddAuditAccessObjectAce<S: Sys>(s: &S, acl: u64, revision: u64, flags: u64, mask: u64, object: u64, inherited: u64, sid: u64, success: u64, failure: u64) -> Answer { add_object(s, acl, revision, flags | audits(success, failure), 7, mask, object, inherited, sid) }
+/// The resource manager's byte of a descriptor, at 1, which SE_RM_CONTROL_VALID 0x4000 says is there.
+pub fn GetSecurityDescriptorRMControl<S: Sys>(s: &S, sd: u64, to: u64) -> Answer {
+    if s.r16(sd + 2)? & 0x4000 == 0 { s.w8(to, 0)?; return Ok(13); }
+    let v = s.r8(sd + 1)?;
+    s.w8(to, v)?;
+    Ok(0)
+}
+pub fn SetSecurityDescriptorRMControl<S: Sys>(s: &S, sd: u64, from: u64) -> Answer {
+    let c = s.r16(sd + 2)?;
+    if from == 0 { s.w8(sd + 1, 0)?; s.w16(sd + 2, c & !0x4000)?; } else { let v = s.r8(from)?; s.w8(sd + 1, v)?; s.w16(sd + 2, c | 0x4000)?; }
+    Ok(0)
+}
+pub fn IsValidRelativeSecurityDescriptor<S: Sys>(s: &S, sd: u64, size: u64, wanted: u64) -> Answer {
+    if size & 0xFFFFFFFF < 20 || s.r16(sd + 2)? & 0x8000 == 0 || security::IsValidSecurityDescriptor(s, sd)? == 0 { return Ok(0); }
+    let (o, g, d) = (s.r32(sd + 4)?, s.r32(sd + 8)?, s.r32(sd + 16)?);
+    Ok(bool_of(security::GetSecurityDescriptorLength(s, sd)? <= size & 0xFFFFFFFF && (wanted & 1 == 0 || o != 0) && (wanted & 2 == 0 || g != 0) && (wanted & 4 == 0 || d != 0)))
+}
+/// What SetSecurityInfo's parts need to be opened with: READ_CONTROL, ACCESS_SYSTEM_SECURITY, WRITE_DAC and WRITE_OWNER.
+pub fn QuerySecurityAccessMask<S: Sys>(s: &S, wanted: u64, to: u64) -> Answer { s.w32(to, (if wanted & 0x17 != 0 { 0x20000 } else { 0 }) | if wanted & 8 != 0 { 0x1000000 } else { 0 })?; Ok(0) }
+pub fn SetSecurityAccessMask<S: Sys>(s: &S, wanted: u64, to: u64) -> Answer { s.w32(to, (if wanted & 0x13 != 0 { 0x80000 } else { 0 }) | (if wanted & 4 != 0 { 0x40000 } else { 0 }) | if wanted & 8 != 0 { 0x1000000 } else { 0 })?; Ok(0) }
+
+// Access checks. Partial: the entries for objects' types aren't looked at, so all of a list of types gets what the plain
+// entries give; and nothing is written to the security log, which takes a privilege that a user hasn't.
+
+pub fn AccessCheckByType<S: Sys>(s: &S, sd: u64, _self: u64, h: u64, desired: u64, _types: u64, _count: u64, mapping: u64, privileges: u64, length: u64, granted: u64, status: u64) -> Answer { security::AccessCheck(s, sd, h, desired, mapping, privileges, length, granted, status) }
+/// Each type has a place of its own for what is granted and for an error's number.
+pub fn AccessCheckByTypeResultList<S: Sys>(s: &S, sd: u64, _self: u64, h: u64, desired: u64, _types: u64, count: u64, mapping: u64, privileges: u64, length: u64, granted: u64, status: u64) -> Answer {
+    let n = count & 0xFFFFFFFF;
+    if n == 0 || n > 0x10000 { return fail(s, BAD_PARAMETER); }
+    let r = security::AccessCheck(s, sd, h, desired, mapping, privileges, length, granted, status)?;
+    if r == 0 { return Ok(0); }
+    let (v, good) = (s.r32(granted)?, s.r32(status)?);
+    for i in 0..n { s.w32(granted + 4 * i, v)?; s.w32(status + 4 * i, if good != 0 { 0 } else { 5 })?; }
+    Ok(1)
+}
+pub fn AccessCheckAndAuditAlarmW<S: Sys>(s: &S, _system: u64, _id: u64, _kind: u64, _name: u64, _sd: u64, _desired: u64, _mapping: u64, _made: u64, _granted: u64, _status: u64, _close: u64) -> Answer { fail(s, NOT_HELD) }
+pub fn AccessCheckAndAuditAlarmA<S: Sys>(s: &S, _system: u64, _id: u64, _kind: u64, _name: u64, _sd: u64, _desired: u64, _mapping: u64, _made: u64, _granted: u64, _status: u64, _close: u64) -> Answer { fail(s, NOT_HELD) }
+
+// Descriptors of objects that a program has itself: each is a block of the process's heap.
+
+fn on_heap<S: Sys>(s: &S, at: u64, n: u64) -> Answer { let p = crate::heap::allocate(s, s.p(HEAP), n, false); if p != 0 { s.give(p, at, n)?; } Ok(p) }
+/// CreatePrivateObjectSecurity: the creator's descriptor, with what it hasn't of the default one. Partial: nothing is
+/// inherited from the parent's.
+pub fn CreatePrivateObjectSecurity<S: Sys>(s: &S, _parent: u64, creator: u64, out: u64, _folder: u64, _token: u64, _mapping: u64) -> Answer {
+    s.wp(out, 0)?;
+    let (at, n) = if creator != 0 {
+        let mut wanted = 0u64;
+        let wide = s.r16(creator + 2)? & 0x8000 == 0;
+        let one = |i: u64| -> Answer { if wide { crate::layout::word_of(s, creator, i) } else { s.r32(creator + 4 * i) } };
+        if one(1)? != 0 { wanted |= 1; }
+        if one(2)? != 0 { wanted |= 2; }
+        let c = s.r16(creator + 2)?;
+        if c & 4 != 0 { wanted |= 4; }
+        if c & 0x10 != 0 { wanted |= 8; }
+        match security::changed(s, 0, wanted, creator)? { Some(r) => r, None => return fail(s, 1338) }
+    } else {
+        let sd = guest_keep(s, 40);
+        security::InitializeSecurityDescriptor(s, sd, 1)?;
+        let r = security::changed(s, 0, 0, sd)?;
+        free_guest(s, sd);
+        match r { Some(r) => r, None => return fail(s, 1338) }
+    };
+    let p = on_heap(s, at, n)?;
+    if p == 0 { return fail(s, NO_MEMORY); }
+    s.wp(out, p)?;
+    Ok(1)
+}
+pub fn CreatePrivateObjectSecurityEx<S: Sys>(s: &S, parent: u64, creator: u64, out: u64, _type: u64, folder: u64, _flags: u64, h: u64, mapping: u64) -> Answer { CreatePrivateObjectSecurity(s, parent, creator, out, folder, h, mapping) }
+pub fn CreatePrivateObjectSecurityWithMultipleInheritance<S: Sys>(s: &S, parent: u64, creator: u64, out: u64, _types: u64, _count: u64, folder: u64, _flags: u64, h: u64, mapping: u64) -> Answer { CreatePrivateObjectSecurity(s, parent, creator, out, folder, h, mapping) }
+pub fn DestroyPrivateObjectSecurity<S: Sys>(s: &S, place: u64) -> Answer {
+    let p = s.rp(place)?;
+    if p == 0 { return fail(s, 1338); }
+    s.wp(place, 0)?;
+    Ok(bool_of(crate::heap::free(s, s.p(HEAP), p)))
+}
+/// A private object's descriptor in the runtime's memory.
+fn own_one<S: Sys>(s: &S, sd: u64) -> Result<u64, Fault> { let n = security::GetSecurityDescriptorLength(s, sd)?; let c = scratch(s, n); copy(c, s.span(sd, n, READ)?, n); Ok(c) }
+pub fn GetPrivateObjectSecurity<S: Sys>(s: &S, sd: u64, wanted: u64, to: u64, room: u64, needed: u64) -> Answer { let c = own_one(s, sd)?; security::give_kept(s, c, wanted, to, room, needed) }
+pub fn SetPrivateObjectSecurity<S: Sys>(s: &S, wanted: u64, new: u64, place: u64, _mapping: u64, _token: u64) -> Answer {
+    let old = s.rp(place)?;
+    let c = own_one(s, old)?;
+    let Some((at, n)) = security::changed(s, c, wanted, new)? else { return fail(s, 1338); };
+    let p = on_heap(s, at, n)?;
+    if p == 0 { return fail(s, NO_MEMORY); }
+    s.wp(place, p)?;
+    Ok(bool_of(crate::heap::free(s, s.p(HEAP), old)))
+}
+pub fn SetPrivateObjectSecurityEx<S: Sys>(s: &S, wanted: u64, new: u64, place: u64, _flags: u64, mapping: u64, h: u64) -> Answer { SetPrivateObjectSecurity(s, wanted, new, place, mapping, h) }
+/// ConvertToAutoInheritPrivateObjectSecurity: the same descriptor, marked. Partial: which entries came from the parent isn't
+/// found out.
+pub fn ConvertToAutoInheritPrivateObjectSecurity<S: Sys>(s: &S, _parent: u64, sd: u64, out: u64, _type: u64, _folder: u64, _mapping: u64) -> Answer {
+    let Some((at, m)) = security::changed(s, 0, 7, sd)? else { return fail(s, 1338); };
+    // SE_DACL_AUTO_INHERITED
+    poke16(at + 2, peek16(at + 2) | 0x400);
+    let p = on_heap(s, at, m)?;
+    if p == 0 { return fail(s, NO_MEMORY); }
+    s.wp(out, p)?;
+    Ok(1)
+}
+
+// Trustees.
+
+pub fn GetEffectiveRightsFromAclA<S: Sys>(s: &S, acl: u64, trustee: u64, to: u64) -> Answer {
+    // TRUSTEE_IS_NAME 1: the same trustee with a wide name.
+    if trustee == 0 || s.r32(trustee + 12)? != 1 { return crate::trustee::GetEffectiveRightsFromAclW(s, acl, trustee, to); }
+    let (t, name) = (guest_keep(s, 32), widened(s, s.r64(trustee + 24)?)?);
+    s.w32(t + 12, 1)?;
+    s.w64(t + 24, name)?;
+    let r = crate::trustee::GetEffectiveRightsFromAclW(s, acl, t, to);
+    free_guest(s, name);
+    free_guest(s, t);
+    r
+}
+
+// Services.
+
+/// One entry of a list of services: its key, or 0. Windows' own come first, and are put into the registry when they are asked for.
+fn nth_service<S: Sys>(s: &S, i: u64) -> Result<Option<(Wide, u64)>, u64> {
+    let root = match registry::open(s, 0, ascii(s, services::SERVICES)) { Ok(k) => k, Err(_) => return Ok(None) };
+    match registry::nth_key(root, i) { Ok(k) => Ok(Some((registry::name_of(k), k))), Err(_) => Ok(None) }
+}
+/// ENUM_SERVICE_STATUS has the name, the name shown and a SERVICE_STATUS; that of the Ex function a SERVICE_STATUS_PROCESS. The
+/// texts are behind all of them.
+fn list_services<S: Sys>(s: &S, h: u64, kinds: u64, states: u64, to: u64, room: u64, needed: u64, count: u64, resume: u64, below: Wide, extended: bool, narrow: bool) -> Answer {
+    if below.count == 0 { match services::behind(s, h) { Ok(None) => {} _ => return fail(s, BAD_HANDLE) } }
+    let (kinds, states, room) = (kinds & 0xFFFFFFFF, states & 0xFFFFFFFF, room & 0xFFFFFFFF);
+    if kinds == 0 || states == 0 || states > 3 { return fail(s, BAD_PARAMETER); }
+    for (name, _) in services::OWN.iter() { services::known(s, ascii(s, *name)); }
+    let word = if s.narrow() { 4 } else { 8 };
+    let part = if extended { 36 } else { 28 };
+    let each = (2 * word + part + word - 1) / word * word;
+    let status = scratch(s, 40);
+    let first = if resume != 0 { s.r32(resume)? } else { 0 };
+    let (mut i, mut used, mut whole, mut given, mut next) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut end = room;
+    loop {
+        let Ok(Some((name, k))) = nth_service(s, i) else { break; };
+        i += 1;
+        if i <= first { continue; }
+        if services::number_of(s, k, b"Type") & kinds == 0 { continue; }
+        if below.count != 0 && !depends(s, k, below) { continue; }
+        services::status_of(s, name, status);
+        let stopped = peek32(status + 4) == 1;
+        if (stopped && states & 2 == 0) || (!stopped && states & 1 == 0) { continue; }
+        let shown = services::text_of(s, k, b"DisplayName");
+        let shown = if shown.count == 0 { name } else { shown };
+        let mut sizes = 0u64;
+        for w in [name, shown].iter() { sizes += if narrow { text::narrow(s, text::ANSI, *w, 63).1 + 1 } else { 2 * w.count + 2 }; }
+        whole += each + sizes;
+        if next != 0 || used + each + sizes > end || to == 0 { if next == 0 { next = i; } continue; }
+        let e = to + used;
+        let mut place = 0u64;
+        for w in [name, shown].iter() {
+            if narrow { let (p, n, _) = text::narrow(s, text::ANSI, *w, 63); end -= n + 1; s.give(to + end, p, n)?; s.w8(to + end + n, 0)?; } else { end -= 2 * w.count + 2; s.give_wide(to + end, *w)?; }
+            if word == 4 { s.w32(e + place, to + end)?; } else { s.w64(e + place, to + end)?; }
+            place += word;
+        }
+        s.give(e + 2 * word, status, part)?;
+        used += each;
+        given += 1;
+    }
+    s.w32(count, given)?;
+    s.w32(needed, if next == 0 { 0 } else { whole - used - (room - end) })?;
+    if resume != 0 { s.w32(resume, if next == 0 { 0 } else { next - 1 })?; }
+    if next != 0 { fail(s, MORE_DATA) } else { Ok(1) }
+}
+fn depends<S: Sys>(s: &S, k: u64, on: Wide) -> bool {
+    let mut rest = match registry::get(k, ascii(s, b"DependOnService")) { Ok(v) => Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }, Err(_) => return false };
+    while rest.count != 0 && rest.get(0) != 0 { let one = rest.first(rest.find(0)); if text::same(one, on) { return true; } rest = rest.from(one.count + 1); }
+    false
+}
+pub fn EnumServicesStatusW<S: Sys>(s: &S, h: u64, kinds: u64, states: u64, to: u64, room: u64, needed: u64, count: u64, resume: u64) -> Answer { list_services(s, h, kinds, states, to, room, needed, count, resume, NOTHING, false, false) }
+pub fn EnumServicesStatusA<S: Sys>(s: &S, h: u64, kinds: u64, states: u64, to: u64, room: u64, needed: u64, count: u64, resume: u64) -> Answer { list_services(s, h, kinds, states, to, room, needed, count, resume, NOTHING, false, true) }
+/// The Ex functions have a level, SC_ENUM_PROCESS_INFO 0, and a group: null for all, an empty text for those in none.
+fn with_group<S: Sys>(s: &S, h: u64, level: u64, kinds: u64, states: u64, to: u64, room: u64, needed: u64, count: u64, resume: u64, group: u64, narrow: bool) -> Answer {
+    if level & 0xFFFFFFFF != 0 { return fail(s, 124); }
+    // Partial: groups of services aren't told apart: a named one has none, ERROR_SERVICE_DOES_NOT_EXIST.
+    if group != 0 && text_in(s, group, narrow)?.count != 0 { return fail(s, NO_SERVICE); }
+    list_services(s, h, kinds, states, to, room, needed, count, resume, NOTHING, true, narrow)
+}
+pub fn EnumServicesStatusExW<S: Sys>(s: &S, h: u64, level: u64, kinds: u64, states: u64, to: u64, room: u64, needed: u64, count: u64, resume: u64, group: u64) -> Answer { with_group(s, h, level, kinds, states, to, room, needed, count, resume, group, false) }
+pub fn EnumServicesStatusExA<S: Sys>(s: &S, h: u64, level: u64, kinds: u64, states: u64, to: u64, room: u64, needed: u64, count: u64, resume: u64, group: u64) -> Answer { with_group(s, h, level, kinds, states, to, room, needed, count, resume, group, true) }
+fn dependent<S: Sys>(s: &S, h: u64, states: u64, to: u64, room: u64, needed: u64, count: u64, narrow: bool) -> Answer {
+    let name = services::service(s, h);
+    if name.count == 0 { return Ok(0); }
+    // SERVICE_TYPE_ALL
+    list_services(s, h, 0x3FF, states, to, room, needed, count, 0, name, false, narrow)
+}
+pub fn EnumDependentServicesW<S: Sys>(s: &S, h: u64, states: u64, to: u64, room: u64, needed: u64, count: u64) -> Answer { dependent(s, h, states, to, room, needed, count, false) }
+pub fn EnumDependentServicesA<S: Sys>(s: &S, h: u64, states: u64, to: u64, room: u64, needed: u64, count: u64) -> Answer { dependent(s, h, states, to, room, needed, count, true) }
+fn shown_name<S: Sys>(s: &S, name: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    let w = text_in(s, name, narrow)?;
+    if !services::known(s, w) { return fail(s, NO_SERVICE); }
+    let Ok(k) = services::key_of(s, w) else { return fail(s, NO_SERVICE); };
+    let shown = services::text_of(s, k, b"DisplayName");
+    sized(s, to, size, if shown.count == 0 { w } else { shown }, narrow)
+}
+pub fn GetServiceDisplayNameW<S: Sys>(s: &S, _h: u64, name: u64, to: u64, size: u64) -> Answer { shown_name(s, name, to, size, false) }
+pub fn GetServiceDisplayNameA<S: Sys>(s: &S, _h: u64, name: u64, to: u64, size: u64) -> Answer { shown_name(s, name, to, size, true) }
+fn key_name<S: Sys>(s: &S, shown: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    let w = text_in(s, shown, narrow)?;
+    for (name, other) in services::OWN.iter() { if text::same(ascii(s, *other), w) { return sized(s, to, size, ascii(s, *name), narrow); } }
+    let mut i = 0u64;
+    loop {
+        let Ok(Some((name, k))) = nth_service(s, i) else { break; };
+        if services::number_of(s, k, b"Type") != 0 && (text::same(name, w) || text::same(services::text_of(s, k, b"DisplayName"), w)) { return sized(s, to, size, name, narrow); }
+        i += 1;
+    }
+    fail(s, NO_SERVICE)
+}
+pub fn GetServiceKeyNameW<S: Sys>(s: &S, _h: u64, shown: u64, to: u64, size: u64) -> Answer { key_name(s, shown, to, size, false) }
+pub fn GetServiceKeyNameA<S: Sys>(s: &S, _h: u64, shown: u64, to: u64, size: u64) -> Answer { key_name(s, shown, to, size, true) }
+/// The A forms of the second configuration: the descriptions and the texts of what to do when a service fails become wide.
+pub fn ChangeServiceConfig2A<S: Sys>(s: &S, h: u64, level: u64, from: u64) -> Answer {
+    let level = level & 0xFFFFFFFF;
+    if from == 0 || (level != 1 && level != 2) { return services::ChangeServiceConfig2W(s, h, level, from); }
+    let c = guest_keep(s, 40);
+    let word = s.word(c);
+    if level == 1 {
+        let t = widened(s, s.rp(from)?)?;
+        s.wp(c, t)?;
+        let r = services::ChangeServiceConfig2W(s, h, level, c);
+        free_guest(s, t);
+        free_guest(s, c);
+        return r;
+    }
+    let old = s.word(from);
+    let (a, b) = (widened(s, s.rp(from + old)?)?, widened(s, s.rp(from + 2 * old)?)?);
+    s.w32(c, s.r32(from)?)?;
+    s.wp(c + word, a)?;
+    s.wp(c + 2 * word, b)?;
+    s.w32(c + 3 * word, s.r32(from + 3 * old)?)?;
+    s.wp(c + 4 * word, s.rp(from + 4 * old)?)?;
+    let r = services::ChangeServiceConfig2W(s, h, level, c);
+    free_guest(s, a);
+    free_guest(s, b);
+    free_guest(s, c);
+    r
+}
+pub fn QueryServiceConfig2A<S: Sys>(s: &S, h: u64, level: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let level = level & 0xFFFFFFFF;
+    if level != 1 { return services::QueryServiceConfig2W(s, h, level, to, room, needed); }
+    let name = services::service(s, h);
+    if name.count == 0 { return Ok(0); }
+    let Ok(k) = services::key_of(s, name) else { return fail(s, NO_SERVICE); };
+    let w = services::text_of(s, k, b"Description");
+    let word = if s.narrow() { 4 } else { 8 };
+    let mut b = Buffer::new(s);
+    add_word(&mut b, word, if w.count == 0 { 0 } else { to + word });
+    if w.count != 0 { let (p, n, _) = text::narrow(s, text::ANSI, w, 63); b.bytes(p, n); b.byte(0); }
+    s.w32(needed, b.size)?;
+    if room & 0xFFFFFFFF < b.size { return fail(s, SMALL_BUFFER); }
+    s.give(to, b.at, b.size)?;
+    Ok(1)
+}
+/// ControlServiceEx: SERVICE_CONTROL_STATUS_REASON_INFO 1: a reason, a comment, and the SERVICE_STATUS_PROCESS that comes back.
+pub fn ControlServiceExW<S: Sys>(s: &S, h: u64, control: u64, level: u64, at: u64) -> Answer {
+    if level & 0xFFFFFFFF != 1 { return fail(s, 124); }
+    if at == 0 { return fail(s, BAD_PARAMETER); }
+    let to = at + 2 * s.word(at);
+    s.span(to, 36, WRITE)?;
+    let r = services::ControlService(s, h, control, to)?;
+    let name = services::service(s, h);
+    if name.count != 0 { let p = scratch(s, 40); services::status_of(s, name, p); s.give(to + 28, p + 28, 8)?; }
+    Ok(r)
+}
+pub fn ControlServiceExA<S: Sys>(s: &S, h: u64, control: u64, level: u64, at: u64) -> Answer { ControlServiceExW(s, h, control, level, at) }
+/// LockServiceDatabase: it locks nothing since Windows Vista, and its handle is any that isn't 0.
+pub fn LockServiceDatabase<S: Sys>(s: &S, h: u64) -> Answer { match services::behind(s, h) { Ok(None) => Ok(1), _ => fail(s, BAD_HANDLE) } }
+pub fn UnlockServiceDatabase<S: Sys>(s: &S, lock: u64) -> Answer { if lock == 0 { fail(s, 1071) } else { Ok(1) } }
+/// QUERY_SERVICE_LOCK_STATUS: not locked, no owner and no time.
+fn lock_status<S: Sys>(s: &S, h: u64, to: u64, room: u64, needed: u64, unit: u64) -> Answer {
+    match services::behind(s, h) { Ok(None) => {} _ => return fail(s, BAD_HANDLE) }
+    let word = if s.narrow() { 4 } else { 8 };
+    s.w32(needed, 3 * word + unit)?;
+    if room & 0xFFFFFFFF < 3 * word + unit { return fail(s, SMALL_BUFFER); }
+    let p = scratch(s, 32);
+    fill(p, 0, 32);
+    crate::layout::put_word(p + word, word, to + 3 * word);
+    s.give(to, p, 3 * word + unit)?;
+    Ok(1)
+}
+pub fn QueryServiceLockStatusW<S: Sys>(s: &S, h: u64, to: u64, room: u64, needed: u64) -> Answer { lock_status(s, h, to, room, needed, 2) }
+pub fn QueryServiceLockStatusA<S: Sys>(s: &S, h: u64, to: u64, room: u64, needed: u64) -> Answer { lock_status(s, h, to, room, needed, 1) }
+pub fn SetServiceBits<S: Sys>(_s: &S, _h: u64, _bits: u64, _on: u64, _now: u64) -> Answer { Ok(1) }
+
+// Signatures.
+
+/// CryptVerifySignature: a signature by RSA with PKCS #1's padding, its bytes in the order of CryptSignHash, the last first. MD5's
+/// aren't verified.
+pub fn CryptVerifySignatureW<S: Sys>(s: &S, hash: u64, from: u64, size: u64, key: u64, _description: u64, flags: u64) -> Answer {
+    let Some((kind, digest, n)) = advapi::digest_of(s, hash) else { return fail(s, 0x80090002); };
+    // An RSAPUBKEY: its magic, the bits, the exponent, and the modulus from its last byte on.
+    let Some((at, count)) = crate::keys::bytes_of(s, key) else { return fail(s, 0x80090003); };
+    if count < 20 || peek32(at) != 0x31415352 { return fail(s, 0x80090003); }
+    let (bits, exponent) = (peek32(at + 4), peek32(at + 8));
+    let m = bits / 8;
+    // CRYPT_NOHASHOID 1 leaves the hash's name out of the padding.
+    if kind < 2 || flags & 1 != 0 { return fail(s, 0x80090008); }
+    if size & 0xFFFFFFFF != m { return fail(s, 0x80090006); }
+    let p = s.span(from, m, READ)?;
+    let sign = scratch(s, m);
+    for i in 0..m { poke8(sign + i, peek8(p + m - 1 - i)); }
+    let fixed = public_key(s, exponent, m, at);
+    let k = s.secure(crate::secure::KEY, crate::secure::RSA, fixed.at, fixed.count, bits, 0, 0);
+    if k == 0 { return fail(s, 0x80090003); }
+    let good = s.secure(crate::secure::VERIFY, k, kind, digest, n, sign, m) & 0xFF != 0;
+    s.secure(crate::secure::NO_KEY, k, 0, 0, 0, 0, 0);
+    if good { Ok(1) } else { fail(s, 0x80090006) }
+}
+/// PKCS #1's RSAPublicKey in DER, a sequence of the two integers, of an RSAPUBKEY. An integer has a zero at its start only before
+/// a byte from 0x80 on.
+fn public_key<S: Sys>(s: &S, exponent: u64, m: u64, at: u64) -> Wide {
+    let mut e = Buffer::new(s);
+    let mut i = 4u64;
+    while i > 1 && exponent >> (8 * (i - 1)) & 0xFF == 0 { i -= 1; }
+    if exponent >> (8 * (i - 1)) & 0x80 != 0 { e.byte(0); }
+    while i > 0 { i -= 1; e.byte(exponent >> (8 * i) & 0xFF); }
+    let zero = peek8(at + 12 + m - 1) >= 0x80;
+    let n = m + if zero { 1 } else { 0 };
+    let mut b = Buffer::new(s);
+    let body = 4 + n + 2 + e.size;
+    b.byte(0x30);
+    b.byte(0x82);
+    b.byte(body >> 8);
+    b.byte(body & 0xFF);
+    b.byte(2);
+    b.byte(0x82);
+    b.byte(n >> 8);
+    b.byte(n & 0xFF);
+    if zero { b.byte(0); }
+    for j in 0..m { b.byte(peek8(at + 12 + m - 1 - j)); }
+    b.byte(2);
+    b.byte(e.size);
+    b.bytes(e.at, e.size);
+    Wide { at: b.at, count: b.size }
+}
+pub fn CryptVerifySignatureA<S: Sys>(s: &S, hash: u64, from: u64, size: u64, key: u64, description: u64, flags: u64) -> Answer { CryptVerifySignatureW(s, hash, from, size, key, description, flags) }
+pub fn CryptContextAddRef<S: Sys>(s: &S, provider: u64, _reserved: u64, _flags: u64) -> Answer { if provider != advapi::PROVIDER { return fail(s, BAD_PARAMETER); } Ok(1) }
+/// CryptEnumProviderTypes: PROV_RSA_FULL 1 and PROV_RSA_AES 24.
+fn provider_types<S: Sys>(s: &S, index: u64, kind: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    let (n, name): (u64, &[u8]) = match index & 0xFFFFFFFF { 0 => (1, b"RSA Full (Signature and Key Exchange)"), 1 => (24, b"RSA Full and AES"), _ => return fail(s, 259) };
+    s.want32(kind, n)?;
+    let mut b = Buffer::new(s);
+    if narrow { b.text(name); b.byte(0); } else { b.ascii(name); b.unit(0); }
+    give_bytes(s, b.at, b.size, to, size)
+}
+pub fn CryptEnumProviderTypesW<S: Sys>(s: &S, index: u64, _reserved: u64, _flags: u64, kind: u64, to: u64, size: u64) -> Answer { provider_types(s, index, kind, to, size, false) }
+pub fn CryptEnumProviderTypesA<S: Sys>(s: &S, index: u64, _reserved: u64, _flags: u64, kind: u64, to: u64, size: u64) -> Answer { provider_types(s, index, kind, to, size, true) }
+
+// Files that EFS encrypts: the volume has no such files.
+
+/// FileEncryptionStatus: FILE_SYSTEM_NOT_SUPPORT 6.
+fn encryption<S: Sys>(s: &S, name: Wide, to: u64) -> Answer { if crate::k_files::get_attributes(s, name)? == 0xFFFFFFFF { return Ok(0); } s.w32(to, 6)?; Ok(1) }
+pub fn FileEncryptionStatusW<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = maybe_wide(s, name)?; encryption(s, w, to) }
+pub fn FileEncryptionStatusA<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = maybe_narrow(s, name)?; encryption(s, w, to) }
+/// DecryptFile: a file that isn't encrypted is so already.
+pub fn DecryptFileW<S: Sys>(s: &S, name: u64, _zero: u64) -> Answer { let w = maybe_wide(s, name)?; Ok(bool_of(crate::k_files::get_attributes(s, w)? != 0xFFFFFFFF)) }
+pub fn DecryptFileA<S: Sys>(s: &S, name: u64, _zero: u64) -> Answer { let w = maybe_narrow(s, name)?; Ok(bool_of(crate::k_files::get_attributes(s, w)? != 0xFFFFFFFF)) }
+
+/// GetCurrentHwProfile: DOCKINFO_USER_SUPPLIED 4 with _UNDOCKED 1, a GUID in 39 characters, which is made once and kept in the registry, and
+/// the profile's name in 80.
+fn profile<S: Sys>(s: &S, to: u64, unit: u64) -> Answer {
+    let path = ascii(s, b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001");
+    let k = match registry::create(s, 0, path, false) { Ok((k, _)) => k, Err(e) => return fail(s, code(e)) };
+    let name = ascii(s, b"HwProfileGuid");
+    let mut id = NOTHING;
+    if let Ok(v) = registry::get(k, name) { id = Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim(); }
+    if id.count != 38 {
+        let r = scratch(s, 16);
+        s.random(r, 16);
+        let mut b = Buffer::new(s);
+        b.unit(123);
+        for i in 0..16u64 { if i == 4 || i == 6 || i == 8 || i == 10 { b.unit(45); } let v = peek8(r + i); b.hex(if i == 6 { v & 0x0F | 0x40 } else if i == 8 { v & 0x3F | 0x80 } else { v }, 2, true); }
+        b.unit(125);
+        id = b.done();
+        b.unit(0);
+        let _ = registry::set(s, k, name, 1, b.at, b.size);
+    }
+    let whole = 4 + 119 * unit;
+    let whole = (whole + 3) & !3;
+    let p = scratch(s, whole);
+    fill(p, 0, whole);
+    poke32(p, 5);
+    let shown = ascii(s, b"Undocked Profile");
+    let put = |at: u64, w: Wide| { let mut i = 0u64; while i < w.count { if unit == 1 { poke8(at + i, w.get(i)); } else { poke16(at + 2 * i, w.get(i)); } i += 1; } };
+    put(p + 4, id);
+    put(p + 4 + 39 * unit, shown);
+    s.give(to, p, whole)?;
+    Ok(1)
+}
+pub fn GetCurrentHwProfileW<S: Sys>(s: &S, to: u64) -> Answer { profile(s, to, 2) }
+pub fn GetCurrentHwProfileA<S: Sys>(s: &S, to: u64) -> Answer { profile(s, to, 1) }
+
+// The registry.
+
+pub fn RegConnectRegistryExW<S: Sys>(s: &S, machine: u64, h: u64, _flags: u64, to: u64) -> Answer { k_reg::RegConnectRegistryW(s, machine, h, to) }
+pub fn RegConnectRegistryExA<S: Sys>(s: &S, machine: u64, h: u64, _flags: u64, to: u64) -> Answer { k_reg::RegConnectRegistryA(s, machine, h, to) }
+/// Partial, as the W forms: without a transaction.
+pub fn RegCreateKeyTransactedA<S: Sys>(s: &S, h: u64, path: u64, zero: u64, class: u64, options: u64, access: u64, sd: u64, to: u64, did: u64, _transaction: u64, _extended: u64) -> Answer { k_reg::RegCreateKeyExA(s, h, path, zero, class, options, access, sd, to, did) }
+pub fn RegOpenKeyTransactedA<S: Sys>(s: &S, h: u64, path: u64, options: u64, access: u64, to: u64, _transaction: u64, _extended: u64) -> Answer { k_reg::RegOpenKeyExA(s, h, path, options, access, to) }
+pub fn RegDeleteKeyTransactedA<S: Sys>(s: &S, h: u64, path: u64, access: u64, zero: u64, _transaction: u64, _extended: u64) -> Answer { k_reg::RegDeleteKeyExA(s, h, path, access, zero) }
+/// RegOpenUserClassesRoot: HKEY_CLASSES_ROOT of the token's user, who is the one user there is.
+pub fn RegOpenUserClassesRoot<S: Sys>(s: &S, h: u64, options: u64, access: u64, to: u64) -> Answer {
+    if token::of(s, h).is_none() { return Ok(BAD_HANDLE); }
+    if options & 0xFFFFFFFF != 0 { return Ok(BAD_PARAMETER); }
+    k_reg::RegOpenKeyExW(s, 0x80000000, 0, 0, access, to)
+}
+/// RegRenameKey: a key below another gets a name; what it has goes with it.
+pub fn RegRenameKey<S: Sys>(s: &S, h: u64, sub: u64, new: u64) -> Answer {
+    let (w, name) = (maybe_wide(s, sub)?, maybe_wide(s, new)?);
+    if name.count == 0 || name.find(92) < name.count { return Ok(BAD_PARAMETER); }
+    let base = match k_reg::node(s, h, w, registry::MAY_SET) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let old = match registry::open(s, base, w) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    // The path of its brother is that with another last name.
+    if w.count == 0 { return Ok(5); }
+    let start = w.after_last(92);
+    let mut b = Buffer::new(s);
+    b.wide(w.first(start));
+    b.wide(name);
+    let path = b.done();
+    if registry::open(s, base, path).is_ok() { return Ok(5); }
+    let k = match registry::create(s, base, path, false) { Ok((k, _)) => k, Err(e) => return Ok(code(e)) };
+    match crate::shl_more::copy_tree(s, old, k) { Ok(()) => {} Err(e) => return Ok(code(e)) }
+    if let Err(e) = k_reg::clear(s, old) { return Ok(code(e)); }
+    match registry::delete(s, old) { Ok(()) => Ok(0), Err(e) => Ok(code(e)) }
+}
+/// RegLoadMUIString: a value whose text is `@file,-5` is that resource. REG_MUI_STRING_TRUNCATE is 1.
+pub fn RegLoadMUIStringW<S: Sys>(s: &S, h: u64, name: u64, to: u64, room: u64, needed: u64, flags: u64, folder: u64) -> Answer {
+    let k = match k_reg::node(s, h, NOTHING, registry::MAY_QUERY) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let w = maybe_wide(s, name)?;
+    let v = match registry::get(k, w) { Ok(v) => v, Err(e) => return Ok(code(e)) };
+    let t = Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim();
+    let mut b = Buffer::new(s);
+    if t.get(0) == 64 && folder != 0 { b.unit(64); b.wide(maybe_wide(s, folder)?); if b.size > 2 && peek16(b.at + b.size - 2) != 92 { b.unit(92); } b.wide(t.from(1)); } else { b.wide(t); }
+    let from = guest_wide(s, b.done())?;
+    let place = guest_keep(s, 0x2000);
+    if place == 0 { return Ok(NO_MEMORY); }
+    let r = crate::shl_more::SHLoadIndirectString(s, from, place, 0x1000, 0)?;
+    free_guest(s, from);
+    if r & 0x80000000 != 0 { free_guest(s, place); return Ok(2); }
+    let w = s.wide(place)?;
+    let n = 2 * w.count + 2;
+    s.want32(needed, n)?;
+    let room = room & 0xFFFFFFFF;
+    let mut r = 0u64;
+    if to == 0 { if room != 0 { r = BAD_PARAMETER; } } else if room < n { if flags & 1 == 0 || room < 2 { r = MORE_DATA; } else { s.give_wide(to, w.first(room / 2 - 1))?; } } else { s.give_wide(to, w)?; }
+    free_guest(s, place);
+    Ok(r)
+}
+/// Its page: the ANSI form isn't there, ERROR_CALL_NOT_IMPLEMENTED.
+pub fn RegLoadMUIStringA<S: Sys>(_s: &S, _h: u64, _name: u64, _to: u64, _room: u64, _needed: u64, _flags: u64, _folder: u64) -> Answer { Ok(120) }
+/// RegGetKeySecurity: the default descriptor of an object. RegSetKeySecurity checks one and, partial, doesn't keep it.
+pub fn RegGetKeySecurity<S: Sys>(s: &S, h: u64, wanted: u64, to: u64, size: u64) -> Answer {
+    if let Err(e) = k_reg::node(s, h, NOTHING, 0) { return Ok(code(e)); }
+    let room = s.r32(size)?;
+    if security::give_descriptor(s, true, wanted, to, room, size)? != 0 { Ok(0) } else { Ok(crate::rtl::last_error(s)) }
+}
+pub fn RegSetKeySecurity<S: Sys>(s: &S, h: u64, _wanted: u64, sd: u64) -> Answer {
+    if let Err(e) = k_reg::node(s, h, NOTHING, 0) { return Ok(code(e)); }
+    Ok(if sd == 0 || security::IsValidSecurityDescriptor(s, sd)? == 0 { BAD_PARAMETER } else { 0 })
+}
+
+// Credentials.
+
+/// CredFindBestCredential: the one with this target.
+pub fn CredFindBestCredentialW<S: Sys>(s: &S, target: u64, kind: u64, flags: u64, out: u64) -> Answer { crate::credentials::CredReadW(s, target, kind, flags, out) }
+pub fn CredFindBestCredentialA<S: Sys>(s: &S, target: u64, kind: u64, flags: u64, out: u64) -> Answer { crate::credentials::CredReadA(s, target, kind, flags, out) }
+/// CredIsMarshaledCredential: a name that CredMarshalCredential made begins with `@@`.
+pub fn CredIsMarshaledCredentialW<S: Sys>(s: &S, name: u64) -> Answer { let w = maybe_wide(s, name)?; Ok(bool_of(w.count > 3 && w.get(0) == 64 && w.get(1) == 64)) }
+pub fn CredIsMarshaledCredentialA<S: Sys>(s: &S, name: u64) -> Answer { let w = maybe_narrow(s, name)?; Ok(bool_of(w.count > 3 && w.get(0) == 64 && w.get(1) == 64)) }
+/// CredGetSessionTypes: CRED_PERSIST_SESSION 1 for each kind, as Mast's are gone with the session.
+pub fn CredGetSessionTypes<S: Sys>(s: &S, count: u64, to: u64) -> Answer { let n = least(count & 0xFFFFFFFF, 7); for i in 0..n { s.w32(to + 4 * i, 1)?; } Ok(1) }
+/// CredIsProtected: CredUnprotected 0.
+pub fn CredIsProtectedW<S: Sys>(s: &S, _text: u64, kind: u64) -> Answer { s.w32(kind, 0)?; Ok(1) }
+pub fn CredIsProtectedA<S: Sys>(s: &S, _text: u64, kind: u64) -> Answer { s.w32(kind, 0)?; Ok(1) }
+
+// Software restriction policies: there are none, so every file has the level of full trust.
+
+pub fn SaferIdentifyLevel<S: Sys>(s: &S, _count: u64, _codes: u64, level: u64, _zero: u64) -> Answer { crate::trustee::SaferCreateLevel(s, 1, 0x40000, 1, level, 0) }
+/// SaferGetLevelInformation: SaferObjectLevelId 1. Partial: nothing else.
+pub fn SaferGetLevelInformation<S: Sys>(s: &S, level: u64, class: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let Some(o) = token::of(s, level) else { return fail(s, BAD_HANDLE); };
+    if class & 0xFFFFFFFF != 1 { return fail(s, NOT_FOUND); }
+    s.want32(needed, 4)?;
+    if room & 0xFFFFFFFF < 4 { return fail(s, SMALL_BUFFER); }
+    s.w32(to, peek(o + 32) & !1)?;
+    Ok(1)
+}
+/// SaferGetPolicyInformation: SaferPolicyDefaultLevel 3 is full trust, SaferPolicyEnableTransparentEnforcement 4 is off,
+/// SaferPolicyScopeInfo 2 everyone. Partial: not the lists.
+pub fn SaferGetPolicyInformation<S: Sys>(s: &S, _scope: u64, class: u64, room: u64, to: u64, needed: u64, _zero: u64) -> Answer {
+    let v = match class & 0xFFFFFFFF { 2 | 4 | 5 => 0, 3 => 0x40000, _ => return fail(s, NOT_FOUND) };
+    s.want32(needed, 4)?;
+    if room & 0xFFFFFFFF < 4 { return fail(s, SMALL_BUFFER); }
+    s.w32(to, v)?;
+    Ok(1)
+}
+/// CreateProcessAsUserA: as the W form, with wide texts.
+pub fn CreateProcessAsUserA<S: Sys>(s: &S, h: u64, image: u64, line: u64, a: u64, b: u64, inherit: u64, flags: u64, environment: u64, folder: u64, startup: u64, info: u64) -> Answer {
+    // Partial: STARTUPINFO's own texts, which name a desktop and a title, are left out.
+    if h != 0 && token::of(s, h).is_none() { return fail(s, BAD_HANDLE); }
+    crate::child::CreateProcessA(s, image, line, a, b, inherit, flags, environment, folder, startup, info)
+}
+/// RtlEncryptMemory and RtlDecryptMemory, which advapi32 has by these names: as CryptProtectMemory, and of a size that 8 divides.
+/// What is left after the last 16 bytes goes with bytes of a key that is this process's. Partial: so other processes can't
+/// read a text of such a size.
+fn crypt_memory<S: Sys>(s: &S, at: u64, size: u64, flags: u64, open: bool) -> Answer {
+    let (n, flags) = (size & 0xFFFFFFFF, flags & 0xFFFFFFFF);
+    if n % 8 != 0 || flags > 2 { return Ok(0xC000000D); }
+    let m = n & !15;
+    let r = if open { crate::dpapi::CryptUnprotectMemory(s, at, m, flags)? } else { crate::dpapi::CryptProtectMemory(s, at, m, flags)? };
+    if r == 0 { return Ok(0xC0000001); }
+    if m != n {
+        let p = s.span(at + m, 8, WRITE)?;
+        let own = crate::k_process::kept(s, REST_KEY);
+        if peek(own) == 0 { let r = scratch(s, 8); s.random(r, 8); poke(own, peek(r) | 1); }
+        poke(p, peek(p) ^ peek(own));
+    }
+    Ok(0)
+}
+/// Among the settings of `k_process`: that key.
+const REST_KEY: u64 = 1616;
+pub fn SystemFunction040<S: Sys>(s: &S, at: u64, size: u64, flags: u64) -> Answer { crypt_memory(s, at, size, flags, false) }
+pub fn SystemFunction041<S: Sys>(s: &S, at: u64, size: u64, flags: u64) -> Answer { crypt_memory(s, at, size, flags, true) }

@@ -18,6 +18,7 @@ printf 'int main(void) { return 5; }\n' > "$out/quiet.c"
 x86_64-w64-mingw32-gcc -O1 "$out/quiet.c" -o "$out/program/quiet.exe"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/shell.c" -lshell32 -lshlwapi -lole32 -luuid -lcomdlg32 -lcomctl32 -luxtheme -ldwmapi -limm32 -o "$out/program/shell.exe"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/embedded.c" -o "$out/program/embedded.exe"
+x86_64-w64-mingw32-gcc -O1 -municode "$here/rich.c" -lgdi32 -o "$out/program/rich.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/classes.c" -lgdi32 -o "$out/program/classes.exe"
 clang -fno-objc-arc -Wall -F build -framework mast -framework AppKit -framework QuartzCore -Wl,-rpath,"$PWD/build" "$here/embed.m" -o "$out/embed"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/m4.c" -lole32 -luuid -lshell32 -lshlwapi -lbcrypt -lwininet -lsensapi -lgdi32 -o "$out/program/m4.exe"
@@ -30,6 +31,8 @@ grep -q "^name=Mast GUI Test icon=32x32" "$out/identity.log" || { echo "FAIL: th
 MAST_IDENTITY_LOG="$PWD/$out/identity-bare.log" MAST_PASTEBOARD=mast.test.$$ MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run --env MAST_PASTEBOARD=mast.test.$$ "$out/program/comctl.exe" || code=$((code + $?))
 # comctl32's classes for a program that doesn't load it.
 MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run "$out/program/classes.exe" || code=$((code + $?))
+# The rich edit control's pictures.
+MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run "$out/program/rich.exe" || code=$((code + $?))
 # A program without an icon, which `mast run` starts bare, shows Mast's.
 grep -q "^name=comctl icon=0x0 mast" "$out/identity-bare.log" || { echo "FAIL: Mast's icon for a program without one: $(cat "$out/identity-bare.log" 2>/dev/null)"; code=$((code + 1)); }
 # shell32, shlwapi, comdlg32 and the shell's COM dialogs, with panels answered in turn from files outside the

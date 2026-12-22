@@ -1,0 +1,248 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The installer's texts with values in them, as the pages "Formatted" and MsiFormatRecord have them, and its conditions,
+//! as the page "Conditional Statement Syntax" has them.
+
+use crate::effects::*;
+use crate::msi_db::{NOTHING, NULL_INTEGER};
+use crate::msi_rec as rec;
+use crate::msi_run as run;
+use crate::own::{Buffer, Wide, ascii};
+use crate::state::*;
+use crate::text;
+
+/// What a part of a text needed: how many values, and whether one of them was empty.
+struct Seen { values: u64, empty: bool }
+
+/// A record by the template in its field 0; without one all of its fields with their numbers.
+pub fn record<S: Sys>(s: &S, x: u64, r: u64) -> Result<Wide, Fault> {
+    let template = rec::text_of(s, r, 0);
+    if template.count != 0 { return formatted(s, x, r, template); }
+    let mut b = Buffer::new(s);
+    for i in 1..rec::count(r) + 1 { b.number(i, true); b.ascii(b": "); let w = rec::text_of(s, r, i); b.wide(w); b.unit(32); }
+    Ok(b.done())
+}
+/// A text with the properties of a session. 0 for the session knows none.
+pub fn words<S: Sys>(s: &S, x: u64, w: Wide) -> Result<Wide, Fault> { formatted(s, x, 0, w) }
+fn formatted<S: Sys>(s: &S, x: u64, r: u64, w: Wide) -> Result<Wide, Fault> {
+    // Most have nothing to put in.
+    if w.find(91) == w.count && w.find(123) == w.count { return Ok(w); }
+    let mut seen = Seen { values: 0, empty: false };
+    part(s, x, r, w, &mut seen, 0)
+}
+/// The place of the bracket that closes the one at `i`.
+fn closing(w: Wide, i: u64, open: u64, close: u64) -> u64 {
+    let (mut depth, mut k) = (0u64, i);
+    while k < w.count {
+        if w.get(k) == 91 && w.get(k + 1) == 92 && k + 3 < w.count && w.get(k + 3) == 93 { k += 4; continue; }
+        if w.get(k) == open { depth += 1; } else if w.get(k) == close { depth -= 1; if depth == 0 { return k; } }
+        k += 1;
+    }
+    w.count
+}
+fn part<S: Sys>(s: &S, x: u64, r: u64, w: Wide, seen: &mut Seen, depth: u64) -> Result<Wide, Fault> {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 91 {
+            if w.get(i + 1) == 92 && w.get(i + 3) == 93 { b.unit(w.get(i + 2)); i += 4; continue; }
+            let e = closing(w, i, 91, 93);
+            if e < w.count && depth < 16 {
+                let inner = part(s, x, r, w.from(i + 1).first(e - i - 1), seen, depth + 1)?;
+                match value(s, x, r, inner)? {
+                    Some(v) => { seen.values += 1; if v.count == 0 { seen.empty = true; } b.wide(v); }
+                    None => { b.unit(91); b.wide(inner); b.unit(93); }
+                }
+                i = e + 1;
+                continue;
+            }
+        }
+        if c == 123 {
+            let e = closing(w, i, 123, 125);
+            if e < w.count && depth < 16 {
+                let inside = w.from(i + 1).first(e - i - 1);
+                // What is in two pairs is for the installer's own headings.
+                if inside.get(0) != 123 {
+                    let mut own = Seen { values: 0, empty: false };
+                    let t = part(s, x, r, inside, &mut own, depth + 1)?;
+                    if own.values == 0 { b.unit(123); b.wide(t); b.unit(125); } else if !own.empty { b.wide(t); }
+                }
+                i = e + 1;
+                continue;
+            }
+        }
+        b.unit(c);
+        i += 1;
+    }
+    Ok(b.done())
+}
+fn is_name(w: Wide) -> bool {
+    for i in 0..w.count { let c = w.get(i); if !((c >= 48 && c < 58) || (c >= 65 && c < 91) || (c >= 97 && c < 123) || c == 95 || c == 46) { return false; } }
+    w.count != 0
+}
+/// What stands in brackets, or nothing if it is no name.
+fn value<S: Sys>(s: &S, x: u64, r: u64, w: Wide) -> Result<Option<Wide>, Fault> {
+    let c = w.get(0);
+    if w.count == 1 && c == 126 { let mut b = Buffer::new(s); b.unit(0); return Ok(Some(b.done())); }
+    if c == 37 { return Ok(Some(crate::process::variable(s, w.from(1)).unwrap_or(NOTHING))); }
+    if x != 0 && (c == 35 || c == 33) { return Ok(Some(run::file_path(s, x, w.from(1)))); }
+    if x != 0 && c == 36 { return Ok(Some(run::component_folder(s, x, w.from(1)))); }
+    let (n, k) = text::number(w, 10);
+    if k == w.count && k != 0 && r != 0 {
+        let v = rec::text_of(s, r, n);
+        return Ok(Some(v));
+    }
+    if !is_name(w) { return Ok(None); }
+    Ok(Some(if x == 0 { NOTHING } else { run::get(x, w) }))
+}
+
+// Conditions.
+
+/// A value: 0 a text, 1 an integer, and whether it is a property's, which counts as true if it is there at all.
+#[derive(Clone, Copy)]
+struct Value { number: bool, n: u64, w: Wide, property: bool }
+struct Reader { w: Wide, i: u64, bad: bool }
+
+fn blank(k: &mut Reader) { while k.i < k.w.count && k.w.get(k.i) <= 32 { k.i += 1; } }
+fn is_letter(c: u64) -> bool { (c >= 48 && c < 58) || (c >= 65 && c < 91) || (c >= 97 && c < 123) || c == 95 || c == 46 }
+/// Whether this word of the language is next; it goes on if so.
+fn word(k: &mut Reader, t: &[u8]) -> bool {
+    blank(k);
+    let n = t.len() as u64;
+    for i in 0..n { if text::upper(k.w.get(k.i + i)) != t[i as usize] as u64 { return false; } }
+    if is_letter(k.w.get(k.i + n)) { return false; }
+    k.i += n;
+    true
+}
+/// 0 false, 1 true, 2 there is none, 3 it is wrong.
+pub fn condition<S: Sys>(s: &S, x: u64, w: Wide) -> u64 {
+    let mut k = Reader { w, i: 0, bad: false };
+    blank(&mut k);
+    if k.i >= w.count { return 2; }
+    let r = implied(s, x, &mut k);
+    blank(&mut k);
+    if k.bad || k.i < w.count { 3 } else if r { 1 } else { 0 }
+}
+fn implied<S: Sys>(s: &S, x: u64, k: &mut Reader) -> bool { let mut a = equal(s, x, k); while word(k, b"IMP") { let b = equal(s, x, k); a = !a || b; } a }
+fn equal<S: Sys>(s: &S, x: u64, k: &mut Reader) -> bool { let mut a = apart(s, x, k); while word(k, b"EQV") { let b = apart(s, x, k); a = a == b; } a }
+fn apart<S: Sys>(s: &S, x: u64, k: &mut Reader) -> bool { let mut a = either(s, x, k); while word(k, b"XOR") { let b = either(s, x, k); a = a != b; } a }
+fn either<S: Sys>(s: &S, x: u64, k: &mut Reader) -> bool { let mut a = both(s, x, k); while word(k, b"OR") { let b = both(s, x, k); a = a || b; } a }
+fn both<S: Sys>(s: &S, x: u64, k: &mut Reader) -> bool { let mut a = not(s, x, k); while word(k, b"AND") { let b = not(s, x, k); a = a && b; } a }
+fn not<S: Sys>(s: &S, x: u64, k: &mut Reader) -> bool {
+    if word(k, b"NOT") { return !not(s, x, k); }
+    blank(k);
+    if k.w.get(k.i) == 40 && k.i < k.w.count {
+        k.i += 1;
+        let a = implied(s, x, k);
+        blank(k);
+        if k.w.get(k.i) == 41 { k.i += 1; } else { k.bad = true; }
+        return a;
+    }
+    let a = term(s, x, k);
+    let (op, fold) = operator(k);
+    if op == 0 { return if a.number { a.n != 0 } else { a.w.count != 0 }; }
+    let b = term(s, x, k);
+    compare(op, fold, a, b)
+}
+const EQUAL: u64 = 1;
+const UNEQUAL: u64 = 2;
+const GREATER: u64 = 3;
+const FROM: u64 = 4;
+const LESS: u64 = 5;
+const UP_TO: u64 = 6;
+const HOLDS: u64 = 7;
+const STARTS: u64 = 8;
+const ENDS: u64 = 9;
+fn operator(k: &mut Reader) -> (u64, bool) {
+    blank(k);
+    let fold = k.w.get(k.i) == 126;
+    let i = if fold { k.i + 1 } else { k.i };
+    let (c, d) = (k.w.get(i), k.w.get(i + 1));
+    let (op, n) = match (c, d) {
+        (60, 62) => (UNEQUAL, 2),
+        (60, 61) => (UP_TO, 2),
+        (62, 61) => (FROM, 2),
+        (62, 60) => (HOLDS, 2),
+        (60, 60) => (STARTS, 2),
+        (62, 62) => (ENDS, 2),
+        (61, _) => (EQUAL, 1),
+        (60, _) => (LESS, 1),
+        (62, _) => (GREATER, 1),
+        _ => (0, 0),
+    };
+    if op == 0 { if fold { k.bad = true; } return (0, false); }
+    k.i = i + n;
+    (op, fold)
+}
+fn of_number(n: u64) -> Value { Value { number: true, n, w: NOTHING, property: false } }
+fn of_text(w: Wide, property: bool) -> Value { Value { number: false, n: 0, w, property } }
+fn term<S: Sys>(s: &S, x: u64, k: &mut Reader) -> Value {
+    blank(k);
+    let c = k.w.get(k.i);
+    if c == 34 {
+        let rest = k.w.from(k.i + 1);
+        let n = rest.find(34);
+        if n == rest.count { k.bad = true; }
+        k.i += n + 2;
+        return of_text(rest.first(n), false);
+    }
+    // A component's or a feature's action and state, and a variable of the environment.
+    let mark = if c == 36 || c == 63 || c == 38 || c == 33 || c == 37 { k.i += 1; c } else { 0 };
+    let start = k.i;
+    if mark == 0 && c == 45 { k.i += 1; }
+    while is_letter(k.w.get(k.i)) { k.i += 1; }
+    let w = k.w.from(start).first(k.i - start);
+    if w.count == 0 { k.bad = true; k.i = k.w.count; return of_number(0); }
+    match mark {
+        36 => of_number(run::component_states(x, w).1),
+        63 => of_number(run::component_states(x, w).0),
+        38 => of_number(run::feature_states(x, w).1),
+        33 => of_number(run::feature_states(x, w).0),
+        37 => of_text(crate::process::variable(s, w).unwrap_or(NOTHING), true),
+        _ => {
+            let n = rec::number_in(w);
+            if n != NULL_INTEGER { of_number(n) } else { of_text(if x == 0 { NOTHING } else { run::get(x, w) }, true) }
+        }
+    }
+}
+fn signed_less(a: u64, b: u64) -> bool { a ^ 1 << 63 < b ^ 1 << 63 }
+fn compare(op: u64, fold: bool, a: Value, b: Value) -> bool {
+    let number = |v: Value| -> u64 { if v.number { v.n } else { rec::number_in(v.w) } };
+    if a.number || b.number {
+        // A text that is no integer is unequal to each.
+        let (m, n) = (number(a), number(b));
+        if m == NULL_INTEGER || n == NULL_INTEGER { return op == UNEQUAL; }
+        return match op {
+            EQUAL => m == n,
+            UNEQUAL => m != n,
+            GREATER => signed_less(n, m),
+            FROM => !signed_less(m, n),
+            LESS => signed_less(m, n),
+            UP_TO => !signed_less(n, m),
+            // Of integers: a bit in both, the high 16 bits, the low 16 bits.
+            HOLDS => m & n != 0,
+            STARTS => m >> 16 & 0xFFFF == n & 0xFFFF,
+            _ => m & 0xFFFF == n & 0xFFFF,
+        };
+    }
+    // Two properties with integers are compared as such.
+    if a.property && b.property && op <= UP_TO {
+        let (m, n) = (number(a), number(b));
+        if m != NULL_INTEGER && n != NULL_INTEGER { return compare(op, fold, of_number(m), of_number(n)); }
+    }
+    let order = text::compare(a.w, b.w, fold);
+    match op {
+        EQUAL => order == 2,
+        UNEQUAL => order != 2,
+        GREATER => order == 3,
+        FROM => order != 1,
+        LESS => order == 1,
+        UP_TO => order != 3,
+        HOLDS => { let mut i = 0u64; while i + b.w.count <= a.w.count { if text::compare(a.w.from(i).first(b.w.count), b.w, fold) == 2 { return true; } i += 1; } false }
+        STARTS => a.w.count >= b.w.count && text::compare(a.w.first(b.w.count), b.w, fold) == 2,
+        _ => a.w.count >= b.w.count && text::compare(a.w.from(a.w.count - b.w.count), b.w, fold) == 2,
+    }
+}
+pub fn yes<S: Sys>(s: &S) -> Wide { ascii(s, b"1") }

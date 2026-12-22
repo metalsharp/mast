@@ -31,11 +31,14 @@ compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
 compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
 compile -Wall -Werror -O2 -c host/sockets.c -o build/host/sockets.o
+compile -Wall -Werror -O2 -c host/share.c -o build/host/share.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o
 compile -Wall -Werror -O2 -I . -c host/bridge-narrow.c -o build/host/bridge-narrow.o
 compile -Wall -Werror -O2 -I . -c host/bridge-structures.c -o build/host/bridge-structures.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/bridge-ui.m -o build/host/bridge-ui.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/remote.m -o build/host/remote.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/frame.m -o build/host/frame.o
 
 # All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.
 sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > build/host/visible
@@ -44,7 +47,7 @@ compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/r
   -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip \
   -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
   -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework CoreServices -framework Metal \
-  -framework IOKit
+  -framework IOKit -framework IOSurface
 compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
   -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
 # The kernel sets the __GUEST segment aside before anything else gets memory, so that programs find their usual

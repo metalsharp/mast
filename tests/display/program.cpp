@@ -85,7 +85,7 @@ static void modes() {
     IS(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &sizes), ERROR_SUCCESS);
     std::vector<DISPLAYCONFIG_PATH_INFO> p(paths); std::vector<DISPLAYCONFIG_MODE_INFO> q(sizes);
     IS(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, p.data(), &sizes, q.data(), NULL), ERROR_SUCCESS);
-    CHECK(paths == 1 && sizes == 2);
+    CHECK(paths == (UINT32)GetSystemMetrics(SM_CMONITORS) && sizes == 2 * paths);
     auto &src = q[p[0].sourceInfo.modeInfoIdx]; auto &dst = q[p[0].targetInfo.modeInfoIdx];
     IS(src.infoType, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE); IS(src.sourceMode.width, d.dmPelsWidth); IS(src.sourceMode.height, d.dmPelsHeight); IS(src.sourceMode.pixelFormat, DISPLAYCONFIG_PIXELFORMAT_32BPP);
     IS(dst.infoType, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET); IS(dst.targetMode.targetVideoSignalInfo.activeSize.cx, d.dmPelsWidth);
@@ -159,7 +159,7 @@ static void adapter() {
     if (failures) return;
     DXGI_ADAPTER_DESC1 d; IS(a->GetDesc1(&d), S_OK);
     DXGI_OUTPUT_DESC1 od; IS(o6->GetDesc1(&od), S_OK);
-    UINT32 paths = 1, count = 2; DISPLAYCONFIG_PATH_INFO p[1]; DISPLAYCONFIG_MODE_INFO q[2];
+    UINT32 paths = 16, count = 32; DISPLAYCONFIG_PATH_INFO p[16]; DISPLAYCONFIG_MODE_INFO q[32];
     IS(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, p, &count, q, NULL), ERROR_SUCCESS);
     IS(d.AdapterLuid.LowPart, p[0].sourceInfo.adapterId.LowPart); IS(d.AdapterLuid.HighPart, p[0].sourceInfo.adapterId.HighPart);
     CHECK(!wcscmp(od.DeviceName, L"\\\\.\\DISPLAY1"));

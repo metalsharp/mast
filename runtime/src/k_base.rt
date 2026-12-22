@@ -325,7 +325,7 @@ pub fn GetEnvironmentVariableW<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> 
 pub fn GetEnvironmentVariableA<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer {
     match process::variable(s, narrow_in(s, name)?) { Some(v) => { set_last_error(s, 0); put_narrow(s, to, room, v) } None => fail(s, ERROR_ENVVAR_NOT_FOUND) }
 }
-fn set_variable<S: Sys>(s: &S, name: Wide, value: Option<Wide>) -> Answer {
+pub fn set_variable<S: Sys>(s: &S, name: Wide, value: Option<Wide>) -> Answer {
     if name.count == 0 || process::name_end(name) != name.count { return fail(s, ERROR_BAD_PARAMETER); }
     if value == None && process::variable(s, name) == None { return fail(s, ERROR_ENVVAR_NOT_FOUND); }
     if process::set_variable(s, name, value) { Ok(1) } else { fail(s, ERROR_NOT_ENOUGH_MEMORY) }
@@ -528,6 +528,21 @@ pub fn GetComputerNameExW<S: Sys>(s: &S, kind: u64, to: u64, size: u64) -> Answe
     s.w32(size, w.count)?;
     Ok(1)
 }
+// Data execution prevention. Memory runs only where a program asked for it, for every program, and that can't be changed.
+pub fn SetProcessDEPPolicy<S: Sys>(s: &S, flags: u64) -> Answer {
+    if !s.narrow() { return fail(s, 50); }
+    // PROCESS_DEP_ENABLE 1, and PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION 2 with it.
+    match flags & 0xFFFFFFFF { 1 | 3 => Ok(1), 0 => fail(s, 5), _ => fail(s, 87) }
+}
+pub fn GetProcessDEPPolicy<S: Sys>(s: &S, h: u64, flags: u64, permanent: u64) -> Answer {
+    if !s.narrow() { return fail(s, 50); }
+    if let Err(e) = object::get(s, h, object::PROCESS_OBJECT) { return refuse(s, e); }
+    s.w32(flags, 3)?;
+    s.w32(permanent, 1)?;
+    Ok(1)
+}
+/// AlwaysOn.
+pub fn GetSystemDEPPolicy<S: Sys>(_s: &S) -> Answer { Ok(1) }
 pub fn IsWow64Process<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, if crate::k_process::is_narrow(s, h) { 1 } else { 0 })?; Ok(1) } Err(e) => refuse(s, e) } }
 /// Drops what was translated of the range, so that every thread runs the code that is there now. Translating takes
 /// the translator's lock, so a translation of the old code that another thread was making when the code was written
@@ -645,7 +660,62 @@ fn key<S: Sys>(s: &S, at: u64) -> Result<(u64, Wide), Fault> {
     if w.get(0) == 35 { return Ok((text::number(w.from(1), 10).0, Wide { at: 0, count: 0 })); }
     Ok((0, w))
 }
+/// The errors of ntdll's resource functions and those of kernel32's.
+const RESOURCE_ERRORS: [(u64, u64); 5] = [(0xC0000089, 1812), (0xC000008A, 1813), (0xC000008B, 1814), (0xC0000204, 1815), (0xC0000135, ERROR_MOD_NOT_FOUND)];
+/// A function of ntdll's whose code the program has replaced. kernel32 finds resources through ntdll, so what a program
+/// puts in there answers for kernel32's functions too: packed programs keep their resources that way.
+fn replaced<S: Sys>(s: &S, name: &[u8]) -> Option<u64> {
+    let m = module::loaded(s, crate::own::ascii(s, b"ntdll.dll"))?;
+    let at = module::own(s, m, name);
+    if at == 0 || s.r8(at).ok()? == if s.narrow() { 0x8B } else { 0x4C } { None } else { Some(at) }
+}
+/// LdrFindResource_U: `keys` are the type, the name and the language, each a word. Only whole searches, which have all three.
+pub fn LdrFindResource_U<S: Sys>(s: &S, base: u64, keys: u64, level: u64, out: u64) -> Answer {
+    if level & 0xFFFFFFFF != 3 { return Ok(0xC000000D); }
+    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return Ok(0xC0000089) };
+    let word = s.word(keys);
+    let (kind, name, language) = (s.rp(keys)?, s.rp(keys + word)?, s.rp(keys + 2 * word)?);
+    match pe::resource(s, module::image(m), key(s, kind)?, key(s, name)?, language & 0xFFFF) {
+        Ok(at) => { s.wp(out, at)?; Ok(0) }
+        Err(e) => { for (status, error) in RESOURCE_ERRORS.iter() { if *error == e { return Ok(*status); } } Ok(0xC0000089) }
+    }
+}
+/// LdrAccessResource: where the data of an entry is, and its size. Either may be left out.
+pub fn LdrAccessResource<S: Sys>(s: &S, base: u64, entry: u64, out: u64, size: u64) -> Answer {
+    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return Ok(0xC0000089) };
+    let at = peek(m + module::BASE) + s.r32(entry)?;
+    let n = s.r32(entry + 4)?;
+    s.wantp(out, at)?;
+    s.want32(size, n)?;
+    Ok(0)
+}
 pub fn FindResourceExW<S: Sys>(s: &S, base: u64, kind: u64, name: u64, language: u64) -> Answer {
+    if let Some(f) = replaced(s, b"LdrFindResource_U") {
+        let own = |s: &S, at: u64| -> Answer {
+            let (number, w) = key(s, at)?;
+            if w.count == 0 { return Ok(number); }
+            // Names stand in capitals in a file's table, and kernel32 asks for them so.
+            let at = crate::k_memory::guest_wide(s, w)?;
+            for i in 0..w.count { s.w16(at + 2 * i, text::upper(w.get(i)))?; }
+            Ok(at)
+        };
+        let (k, n) = (own(s, kind)?, own(s, name)?);
+        let word = if s.narrow() { 4 } else { 8 };
+        let list = crate::crt::guest(s, 4 * word);
+        s.wp(list, k)?;
+        s.wp(list + word, n)?;
+        s.wp(list + 2 * word, language & 0xFFFF)?;
+        s.wp(list + 3 * word, 0)?;
+        let image = if base == 0 { peek(module::nth(s, 0) + module::BASE) } else { base };
+        let status = s.call(f, &[image, list, 3, list + 3 * word])? & 0xFFFFFFFF;
+        let at = s.rp(list + 3 * word)?;
+        crate::crt::guest_free(s, list);
+        if k >> 16 != 0 { crate::crt::guest_free(s, k); }
+        if n >> 16 != 0 { crate::crt::guest_free(s, n); }
+        if status >> 31 == 0 { return Ok(at); }
+        for (code, error) in RESOURCE_ERRORS.iter() { if *code == status { return fail(s, *error); } }
+        return refuse(s, status);
+    }
     let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return fail(s, ERROR_MOD_NOT_FOUND) };
     let (kind, name) = (key(s, kind)?, key(s, name)?);
     match pe::resource(s, module::image(m), kind, name, language) { Ok(at) => Ok(at), Err(e) => fail(s, e) }
@@ -653,6 +723,15 @@ pub fn FindResourceExW<S: Sys>(s: &S, base: u64, kind: u64, name: u64, language:
 pub fn FindResourceW<S: Sys>(s: &S, base: u64, name: u64, kind: u64) -> Answer { FindResourceExW(s, base, kind, name, 0) }
 pub fn LoadResource<S: Sys>(s: &S, base: u64, resource: u64) -> Answer {
     if resource == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if let Some(f) = replaced(s, b"LdrAccessResource") {
+        let out = crate::crt::guest(s, 8);
+        s.w64(out, 0)?;
+        let image = if base == 0 { peek(module::nth(s, 0) + module::BASE) } else { base };
+        let status = s.call(f, &[image, resource, out, 0])? & 0xFFFFFFFF;
+        let at = s.rp(out)?;
+        crate::crt::guest_free(s, out);
+        return if status >> 31 == 0 { Ok(at) } else { refuse(s, status) };
+    }
     let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return fail(s, ERROR_MOD_NOT_FOUND) };
     Ok(peek(m + module::BASE) + s.r32(resource)?)
 }
@@ -709,7 +788,18 @@ pub fn VirtualQueryEx<S: Sys>(s: &S, h: u64, at: u64, to: u64, size: u64) -> Ans
 pub fn VirtualLock<S: Sys>(s: &S, at: u64, size: u64) -> Answer { if vm::check(s.t(PAGES), at, size, READ).is_ok() { Ok(1) } else { fail(s, 998) } }
 pub fn VirtualUnlock<S: Sys>(s: &S, at: u64, size: u64) -> Answer { if vm::check(s.t(PAGES), at, size, READ).is_ok() { fail(s, 158) } else { fail(s, 998) } }
 pub fn ReadProcessMemory<S: Sys>(s: &S, h: u64, from: u64, to: u64, size: u64, got: u64) -> Answer { let r = nt::NtReadVirtualMemory(s, h, from, to, size, got)?; truth(s, r) }
-pub fn WriteProcessMemory<S: Sys>(s: &S, h: u64, to: u64, from: u64, size: u64, got: u64) -> Answer { let r = nt::NtWriteVirtualMemory(s, h, to, from, size, got)?; truth(s, r) }
+pub fn WriteProcessMemory<S: Sys>(s: &S, h: u64, to: u64, from: u64, size: u64, got: u64) -> Answer {
+    let r = nt::NtWriteVirtualMemory(s, h, to, from, size, got)?;
+    if r != 0xC0000005 && r != 0x8000000D || size == 0 { return truth(s, r); }
+    // Code that may be run and read can be written this way, as debuggers do: it is made writable for as long as that
+    // takes. Pages that may only be read, or not at all, refuse.
+    let p = match crate::door::process(s, h) { Ok(p) => p, Err(e) => return refuse(s, e) };
+    let set = |s: &S, protect: u64| if p == 0 { vm::protect(s, to, size, protect) } else { crate::door::protect(s, p, to, size, protect) };
+    let was = match set(s, 0x40) { Ok((_, _, was)) => was, Err(_) => return refuse(s, 0xC0000005) };
+    let r = if was & 0xF0 == 0 { 0xC0000005 } else { nt::NtWriteVirtualMemory(s, h, to, from, size, got)? };
+    let _ = set(s, was);
+    truth(s, r)
+}
 pub fn GetProcessHeap<S: Sys>(s: &S) -> Answer { Ok(peek(s.p(HEAP) + heap::HANDLE)) }
 pub fn GetProcessHeaps<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
     let (mut h, mut n) = (s.p(HEAPS), 0u64);

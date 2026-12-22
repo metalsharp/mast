@@ -1,0 +1,65 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Moving and sizing a window by its own frame. A window with the Mac's title bar leaves that to the Mac. One that draws
+//! its frame itself says in WM_NCHITTEST what is a caption or an edge, and DefWindowProc follows the mouse from there.
+
+use crate::effects::*;
+use crate::state::*;
+use crate::window::{self, W_H, W_W, W_X, W_Y, handle, record};
+
+/// Whether a hit is one that this is for: HTCAPTION, or HTLEFT 10 to HTBOTTOMRIGHT 17.
+pub fn takes(hit: i64) -> bool { hit == 2 || (hit >= 10 && hit <= 17) }
+
+/// Follows the mouse until its button is up.
+pub fn track<S: Sys>(s: &S, w: u64, hit: i64) -> Result<(), Fault> {
+    if !window::top_level(s, w) || peek(w + window::W_FLAGS) & (window::F_MAXIMIZED | window::F_MINIMIZED) != 0 { return Ok(()); }
+    let h = handle(w);
+    let mark = window::room_mark(s);
+    let msg = window::room(s, 48);
+    let at = window::room(s, 8);
+    let _ = window::GetCursorPos(s, at)?;
+    let (sx, sy) = (signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64);
+    let (x, y, cx, cy) = (peek(w + W_X) as i64, peek(w + W_Y) as i64, peek(w + W_W) as i64, peek(w + W_H) as i64);
+    // Which edges move with the mouse.
+    let left = hit == 10 || hit == 13 || hit == 16;
+    let right = hit == 11 || hit == 14 || hit == 17;
+    let top = hit == 12 || hit == 13 || hit == 14;
+    let bottom = hit == 15 || hit == 16 || hit == 17;
+    // WM_ENTERSIZEMOVE, and WM_EXITSIZEMOVE at the end.
+    let _ = window::send(s, w, 0x231, 0, 0)?;
+    let _ = window::SetCapture(s, h)?;
+    let mut done = false;
+    while !done && record(s, h) != 0 && s.p(CAPTURE) == w {
+        let _ = crate::user::MsgWaitForMultipleObjectsEx(s, 0, 0, 0xFFFFFFFF, 0x4FF, 4)?;
+        while !done && crate::user::PeekMessageW(s, msg, 0, 0, 0, 1)? != 0 {
+            let m = s.r32(msg + 8)?;
+            if m == 0x202 || m == 0xA2 { done = true; continue; }
+            if m == 0x12 { let _ = crate::user::PostQuitMessage(s, s.r64(msg + 16)?)?; done = true; continue; }
+            if m != 0x200 && m != 0xA0 {
+                if (m >= 0x200 && m <= 0x20E) || (m >= 0x100 && m <= 0x109) { continue; }
+                let _ = crate::user::TranslateMessage(s, msg)?;
+                let _ = crate::user::DispatchMessageW(s, msg)?;
+                continue;
+            }
+            let _ = window::GetCursorPos(s, at)?;
+            let (dx, dy) = (signed32(s.r32(at)?) as i64 - sx, signed32(s.r32(at + 4)?) as i64 - sy);
+            let (mut nx, mut ny, mut nw, mut nh) = (x, y, cx, cy);
+            if hit == 2 { nx += dx; ny += dy; }
+            if left { nx += dx; nw -= dx; }
+            if right { nw += dx; }
+            if top { ny += dy; nh -= dy; }
+            if bottom { nh += dy; }
+            if nw < 32 { if left { nx -= 32 - nw; } nw = 32; }
+            if nh < 32 { if top { ny -= 32 - nh; } nh = 32; }
+            // SWP_NOZORDER and SWP_NOACTIVATE.
+            window::set_pos(s, w, 0, nx, ny, nw, nh, 0x14, false)?;
+            if record(s, h) == 0 { done = true; }
+        }
+    }
+    window::room_back(s, mark);
+    if record(s, h) == 0 { return Ok(()); }
+    if s.p(CAPTURE) == w { let _ = window::ReleaseCapture(s)?; }
+    let _ = window::send(s, w, 0x232, 0, 0)?;
+    Ok(())
+}

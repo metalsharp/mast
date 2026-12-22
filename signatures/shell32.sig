@@ -18,6 +18,7 @@ SHGetPathFromIDListA bool(ptr,ptr) implemented
 SHGetPathFromIDListEx bool(ptr,ptr,u32,u32) implemented
 SHGetFolderLocation i32(handle,i32,handle,u32,ptr) implemented
 SHGetSpecialFolderLocation i32(handle,i32,ptr) implemented
+SHCloneSpecialIDList ptr(handle,i32,i32) @89 implemented
 SHGetDesktopFolder i32(ptr) partial
 SHParseDisplayName i32(wstr,ptr,ptr,u32,ptr) implemented
 SHBrowseForFolderW ptr(ptr) implemented
@@ -60,6 +61,29 @@ SHGetSpecialFolderPathA bool(handle,ptr,i32,bool) implemented
 SHCreateDirectoryExW i32(handle,wstr,ptr) implemented
 SHCreateDirectory i32(handle,wstr) @165 implemented
 SHCreateDirectoryExA i32(handle,str,ptr) implemented
+module taskbar shobjidl_core
+MastTaskbar_QueryInterface i32(ptr,ptr,ptr) implemented -
+MastTaskbar_AddRef u32(ptr) implemented -
+MastTaskbar_Release u32(ptr) implemented -
+MastTaskbar_HrInit i32(ptr) implemented -
+MastTaskbar_AddTab i32(ptr,handle) partial -
+MastTaskbar_DeleteTab i32(ptr,handle) partial -
+MastTaskbar_ActivateTab i32(ptr,handle) partial -
+MastTaskbar_SetActiveAlt i32(ptr,handle) partial -
+MastTaskbar_MarkFullscreenWindow i32(ptr,handle,bool) partial -
+MastTaskbar_SetProgressValue i32(ptr,handle,u64,u64) partial -
+MastTaskbar_SetProgressState i32(ptr,handle,u32) partial -
+MastTaskbar_RegisterTab i32(ptr,handle,handle) partial -
+MastTaskbar_UnregisterTab i32(ptr,handle) partial -
+MastTaskbar_SetTabOrder i32(ptr,handle,handle) partial -
+MastTaskbar_SetTabActive i32(ptr,handle,handle,u32) partial -
+MastTaskbar_ThumbBarAddButtons i32(ptr,handle,u32,ptr) partial -
+MastTaskbar_ThumbBarUpdateButtons i32(ptr,handle,u32,ptr) partial -
+MastTaskbar_ThumbBarSetImageList i32(ptr,handle,handle) partial -
+MastTaskbar_SetOverlayIcon i32(ptr,handle,handle,ptr) partial -
+MastTaskbar_SetThumbnailTooltip i32(ptr,handle,ptr) partial -
+MastTaskbar_SetThumbnailClip i32(ptr,handle,ptr) partial -
+MastTaskbar_SetTabProperties i32(ptr,handle,u32) partial -
 module com shobjidl_core
 SHCreateItemFromIDList i32(ptr,ptr,ptr) implemented
 SHCreateItemFromParsingName i32(wstr,ptr,ptr,ptr) implemented
@@ -214,7 +238,7 @@ MastLinkFile_Save i32(ptr,u64,u64) implemented -
 MastLinkFile_SaveCompleted i32(ptr,u64) implemented -
 MastLinkFile_GetCurFile i32(ptr,u64) implemented -
 module com shobjidl_core
-data MastComTables 3528
+data MastComTables 3848
 # shell32 exports shlwapi's string functions too, and programs link them from either.
 StrChrW = shlwapi.StrChrW
 StrChrIW = shlwapi.StrChrIW
@@ -275,3 +299,200 @@ GetCurrentProcessExplicitAppUserModelID i32(ptr) implemented
 
 module shell_com shellapi
 SHGetPropertyStoreForWindow i32(handle,ptr,ptr) partial
+SHGetPropertyStoreFromParsingName i32(wstr,ptr,u32,ptr,ptr) partial
+
+module shell_rest shlobj_core
+ILGetNext ptr(ptr) @153 implemented
+ILFindChild ptr(ptr,ptr) @24 implemented
+ILIsParent bool(ptr,ptr,bool) @23 implemented
+ILCloneFirst ptr(ptr) @19 implemented
+ILAppendID ptr(ptr,ptr,bool) @154 implemented
+ILSaveToStream i32(ptr,ptr) @27 implemented
+ILLoadFromStreamEx i32(ptr,ptr) implemented
+ILLoadFromStream = shell32.ILLoadFromStreamEx @26
+ILCreateFromPath = shell32.ILCreateFromPathW @157
+SHSimpleIDListFromPath = shell32.ILCreateFromPathW @162
+SHILCreateFromPath i32(wstr,ptr,ptr) @28 implemented
+SHGetRealIDL i32(ptr,ptr,ptr) @98 implemented
+SHBindToParent i32(ptr,ptr,ptr,ptr) partial
+SHBindToFolderIDListParent i32(ptr,ptr,ptr,ptr,ptr) partial
+SHBindToFolderIDListParentEx i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
+SHBindToObject i32(ptr,ptr,ptr,ptr,ptr) partial
+SHGetDataFromIDListW i32(ptr,ptr,i32,ptr,i32) partial
+SHGetDataFromIDListA i32(ptr,ptr,i32,ptr,i32) partial
+SHCoCreateInstance i32(wstr,ptr,ptr,ptr,ptr) @102 implemented
+SHGetFolderPathAndSubDirW i32(handle,i32,handle,u32,wstr,ptr) implemented
+SHGetFolderPathAndSubDirA i32(handle,i32,handle,u32,str,ptr) implemented
+PathIsExe bool(wstr) @43 implemented
+PathCleanupSpec i32(wstr,ptr) @171 implemented
+PathResolve i32(ptr,ptr,u32) @51 implemented
+PathQualify void(ptr) @49 implemented
+PathMakeUniqueName bool(ptr,u32,wstr,wstr,wstr) @47 partial
+PathYetAnotherMakeUniqueName bool(ptr,wstr,wstr,wstr) @75 implemented
+PathProcessCommand i32(wstr,ptr,i32,u32) @653 implemented
+PathIsSlowW bool(wstr,u32) @239 stub 0 -
+PathIsSlowA bool(str,u32) @240 stub 0 -
+RealDriveType i32(i32,bool) @524 implemented
+DriveType i32(i32) @64 implemented
+IsNetDrive i32(i32) @66 implemented
+SHPathPrepareForWriteW i32(handle,ptr,wstr,u32) implemented
+SHPathPrepareForWriteA i32(handle,ptr,str,u32) implemented
+SHTestTokenMembership bool(handle,u32) @245 implemented
+SHGetNewLinkInfoW bool(wstr,wstr,ptr,ptr,u32) @180 partial
+SHGetNewLinkInfoA bool(str,str,ptr,ptr,u32) @179 partial
+SHGetNewLinkInfo = shell32.SHGetNewLinkInfoA
+SHValidateUNC bool(handle,ptr,u32) @173 partial
+SHAlloc = ole32.CoTaskMemAlloc @196
+SHFree = ole32.CoTaskMemFree @195
+SHCLSIDFromString = ole32.CLSIDFromString @147
+Win32DeleteFile = kernel32.DeleteFileW @164
+SHBrowseForFolder = shell32.SHBrowseForFolderA
+SHGetPathFromIDList = shell32.SHGetPathFromIDListA
+SHLoadInProc i32(ptr) stub 0x80004005 -
+SHFormatDrive u32(handle,u32,u32,u32) stub 0xFFFFFFFF -
+SHSetFolderPathW i32(i32,handle,u32,wstr) stub 0x80070005 -
+SHSetFolderPathA i32(i32,handle,u32,str) stub 0x80070005 -
+SHSetKnownFolderPath i32(ptr,u32,handle,wstr) stub 0x80070005 -
+SHGetSetSettings void(ptr,u32,bool) @68 stub 0 -
+SHGetSettings void(ptr,u32) stub 0 -
+SHRestricted u32(i32) @100 stub 0 -
+SHGetIconOverlayIndexW i32(wstr,i32) stub 0xFFFFFFFF -
+SHGetIconOverlayIndexA i32(str,i32) stub 0xFFFFFFFF -
+Shell_GetCachedImageIndex = shell32.Shell_GetCachedImageIndexW @72
+Shell_GetCachedImageIndexW i32(wstr,i32,u32) stub 0xFFFFFFFF -
+Shell_GetCachedImageIndexA i32(str,i32,u32) stub 0xFFFFFFFF -
+SHMapPIDLToSystemImageListIndex i32(ptr,ptr,ptr) @77 stub 0xFFFFFFFF -
+SHObjectProperties bool(handle,u32,wstr,wstr) @178 stub 0 -
+SHMultiFileProperties i32(ptr,u32) @716 stub 0x80004005 -
+RestartDialog i32(handle,wstr,u32) @59 stub 7 -
+RestartDialogEx i32(handle,wstr,u32,u32) @730 stub 7 -
+PickIconDlg i32(handle,ptr,u32,ptr) @62 stub 0 -
+GetFileNameFromBrowse bool(handle,ptr,u32,wstr,wstr,wstr,wstr) @63 stub 0 -
+DAD_AutoScroll bool(handle,ptr,ptr) @129 stub 0 -
+DAD_DragEnterEx bool(handle,u64) @131 stub 0 -
+DAD_DragEnterEx2 bool(handle,u64,ptr) @22 stub 0 -
+DAD_DragLeave bool() @132 stub 0 -
+DAD_DragMove bool(u64) @134 stub 0 -
+DAD_SetDragImage bool(handle,ptr) @136 stub 0 -
+DAD_ShowDragImage bool(bool) @137 stub 0 -
+SHShellFolderView_Message i64(handle,u32,i64) @73 stub 0 -
+SHCreateShellFolderView i32(ptr,ptr) @256 stub 0x80004001 -
+SHCreateShellFolderViewEx i32(ptr,ptr) @174 stub 0x80004001 -
+SHCreateDataObject i32(ptr,u32,ptr,ptr,ptr,ptr) stub 0x80004001 -
+SHCreateDefaultContextMenu i32(ptr,ptr,ptr) stub 0x80004001 -
+CDefFolderMenu_Create2 i32(ptr,handle,u32,ptr,ptr,ptr,u32,ptr,ptr) @701 stub 0x80004001 -
+CIDLData_CreateFromIDArray i32(ptr,u32,ptr,ptr) @83 stub 0x80004001 -
+SHCreateStdEnumFmtEtc i32(u32,ptr,ptr) @74 stub 0x80004001 -
+SHDoDragDrop i32(handle,ptr,ptr,u32,ptr) @88 stub 0x80004001 -
+SHFindFiles bool(ptr,ptr) @90 stub 0 -
+SHOpenPropSheetW bool(wstr,ptr,u32,ptr,ptr,ptr,wstr) @80 stub 0 -
+SHStartNetConnectionDialogW i32(handle,wstr,u32) stub 1222 -
+SHGetSetFolderCustomSettings i32(ptr,wstr,u32) @709 stub 0x80004005 -
+SHGetAttributesFromDataObject i32(ptr,u32,ptr,ptr) stub 0x80004005 -
+SHChangeNotifySuspendResume bool(bool,ptr,bool,u32) @277 stub 0 -
+SHChangeNotifyRegisterThread void(i32) stub 0 -
+SHChangeNotification_Lock handle(handle,u32,ptr,ptr) @644 stub 0 -
+SHChangeNotification_Unlock bool(handle) @645 stub 0 -
+SHHandleUpdateImage i32(ptr) @193 stub 0xFFFFFFFF -
+SHUpdateImageW void(wstr,i32,u32,i32) stub 0 -
+SHUpdateImageA void(str,i32,u32,i32) stub 0 -
+SHUpdateRecycleBinIcon void() stub 0 - -
+SHFlushSFCache void() @526 stub 0 -
+SHGetShellStyleHInstance handle() @749 stub 0 - -
+SHCreateFileExtractIconW i32(wstr,u32,ptr,ptr) @743 stub 0x80004001 -
+SHLimitInputEdit i32(handle,ptr) @747 stub 0x80004001 -
+ReadCabinetState bool(ptr,i32) @654 stub 0 -
+WriteCabinetState bool(ptr) @652 stub 0 -
+Shell_MergeMenus u32(handle,handle,u32,u32,u32,u32) @67 stub 0 -
+SHCreatePropSheetExtArray handle(handle,wstr,u32) @168 stub 0 -
+SHDestroyPropSheetExtArray void(handle) @169 stub 0 -
+SHAddFromPropSheetExtArray u32(handle,ptr,i64) @167 stub 0 -
+SHReplaceFromPropSheetExtArray u32(handle,u32,ptr,i64) @170 stub 0 -
+SHPropStgCreate i32(ptr,ptr,ptr,u32,u32,u32,ptr,ptr) @685 stub 0x80004001 -
+SHPropStgReadMultiple i32(ptr,u32,u32,ptr,ptr) @688 stub 0x80004001 -
+SHPropStgWriteMultiple i32(ptr,ptr,u32,ptr,ptr,u32) @689 stub 0x80004001 -
+StgMakeUniqueName i32(ptr,wstr,u32,ptr,ptr) @682 stub 0x80004001 -
+SignalFileOpen bool(ptr) @103 stub 0 -
+SHRunControlPanel bool(wstr,handle) @161 stub 0 - -
+
+module shell_rest shobjidl_core
+SHGetNameFromIDList i32(ptr,i32,ptr) implemented
+SHCreateItemWithParent i32(ptr,ptr,ptr,ptr,ptr) implemented
+SHCreateItemFromRelativeName i32(ptr,wstr,ptr,ptr,ptr) implemented
+SHGetItemFromObject i32(ptr,ptr,ptr) implemented
+SHCreateItemInKnownFolder i32(ptr,u32,wstr,ptr,ptr) implemented
+SHGetKnownFolderItem i32(ptr,u32,handle,ptr,ptr) implemented
+SHCreateShellItemArray i32(ptr,ptr,u32,ptr,ptr) stub 0x80004001 -
+SHCreateShellItemArrayFromIDLists i32(u32,ptr,ptr) implemented
+SHCreateShellItemArrayFromDataObject i32(ptr,ptr,ptr) stub 0x80004001 -
+SHGetItemFromDataObject i32(ptr,u32,ptr,ptr) stub 0x80004005 -
+SHGetPropertyStoreFromIDList i32(ptr,u32,ptr,ptr) stub 0x80004005 -
+SHGetTemporaryPropertyForItem i32(ptr,ptr,ptr) stub 0x80004005 -
+SHSetTemporaryPropertyForItem i32(ptr,ptr,ptr) stub 0x80004005 -
+SHAddDefaultPropertiesByExt i32(wstr,ptr) stub 0x80004001 -
+SHCreateDefaultPropertiesOp i32(ptr,ptr) stub 0x80004001 -
+SHSetDefaultProperties i32(handle,ptr,u32,ptr) stub 0x80004001 -
+SHAssocEnumHandlers i32(wstr,i32,ptr) stub 0x80004005 -
+SHAssocEnumHandlersForProtocolByApplication i32(wstr,ptr,ptr) stub 0x80004005 -
+SHResolveLibrary i32(ptr) stub 0x80004001 -
+SHShowManageLibraryUI i32(ptr,handle,wstr,wstr,i32) stub 0x80004001 -
+SHGetDriveMedia i32(wstr,ptr) stub 0x80004005 -
+
+module shell_rest shellapi
+DoEnvironmentSubstW u32(ptr,u32) implemented
+DoEnvironmentSubstA u32(ptr,u32) implemented
+ExtractAssociatedIconW handle(handle,ptr,ptr) partial
+ExtractAssociatedIconA handle(handle,ptr,ptr) partial
+ExtractAssociatedIconExW handle(handle,ptr,ptr,ptr) partial
+ExtractAssociatedIconExA handle(handle,ptr,ptr,ptr) partial
+DuplicateIcon handle(handle,handle) implemented
+ShellAboutW i32(handle,wstr,wstr,handle) partial
+ShellAboutA i32(handle,str,str,handle) partial
+SHQueryRecycleBinA i32(str,ptr) partial
+SHEmptyRecycleBinA i32(handle,str,u32) partial
+ShellExec_RunDLLW void(handle,handle,wstr,i32) implemented -
+ShellExec_RunDLLA void(handle,handle,str,i32) implemented -
+ShellExec_RunDLL = shell32.ShellExec_RunDLLA
+ExtractIconEx = shell32.ExtractIconExA
+ShellExecuteEx = shell32.ShellExecuteExA
+SHFileOperation = shell32.SHFileOperationA
+SHGetFileInfo = shell32.SHGetFileInfoA
+Shell_NotifyIcon = shell32.Shell_NotifyIconA
+DragQueryFile = shell32.DragQueryFileA
+SHExtractIconsW = user32.PrivateExtractIconsW
+SHGetDiskFreeSpaceA = kernel32.GetDiskFreeSpaceExA
+SHGetDiskFreeSpaceExA = kernel32.GetDiskFreeSpaceExA
+SHGetDiskFreeSpaceExW = kernel32.GetDiskFreeSpaceExW
+ShellMessageBoxW = shlwapi.ShellMessageBoxW @182
+ShellMessageBoxA = shlwapi.ShellMessageBoxA @183
+SHAllocShared = shlwapi.SHAllocShared @520
+SHLockShared = shlwapi.SHLockShared @521
+SHUnlockShared = shlwapi.SHUnlockShared @522
+SHFreeShared = shlwapi.SHFreeShared @523
+StrChrIA = shlwapi.StrChrIA
+StrRChrIA = shlwapi.StrRChrIA
+StrRStrIA = shlwapi.StrRStrIA
+StrRStrIW = shlwapi.StrRStrIW
+StrNCmpA = shlwapi.StrCmpNA
+StrNCmpW = shlwapi.StrCmpNW
+StrNCmpIA = shlwapi.StrCmpNIA
+StrNCmpIW = shlwapi.StrCmpNIW
+StrCpyNW = shlwapi.StrCpyNW
+SHFreeNameMappings void(handle) stub 0 -
+SHInvokePrinterCommandW bool(handle,u32,wstr,wstr,bool) stub 0 -
+SHInvokePrinterCommandA bool(handle,u32,str,str,bool) stub 0 -
+SHIsFileAvailableOffline i32(wstr,ptr) stub 0x80004005 -
+SHGetLocalizedName i32(wstr,ptr,u32,ptr) stub 0x80004005 -
+SHSetLocalizedName i32(wstr,wstr,i32) stub 0x80004005 -
+SHRemoveLocalizedName i32(wstr) stub 0x80004005 -
+SHEnumerateUnreadMailAccountsW i32(handle,u32,ptr,i32) stub 0x80070490 -
+SHGetUnreadMailCountW i32(handle,wstr,ptr,ptr,ptr,i32) stub 0x80070490 -
+SHSetUnreadMailCountW i32(wstr,u32,wstr) stub 0x80070005 -
+SHLoadNonloadedIconOverlayIdentifiers i32() stub 0 -
+SHEvaluateSystemCommandTemplate i32(wstr,ptr,ptr,ptr) stub 0x80070002 -
+SHCreateProcessAsUserW bool(ptr) stub 0 5
+SHGetInstanceExplorer i32(ptr) stub 0x80004005 - shlobj_core
+SHSetInstanceExplorer void(ptr) stub 0 - shlobj_core
+SHCreateQueryCancelAutoPlayMoniker i32(ptr) stub 0x80004001 - shlobj_core
+AssocCreateForClasses i32(ptr,u32,ptr,ptr) stub 0x80004001 -
+AssocGetDetailsOfPropKey i32(ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - shlobj_core

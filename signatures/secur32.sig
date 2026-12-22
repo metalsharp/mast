@@ -53,3 +53,51 @@ LsaLookupAuthenticationPackage status(handle,ptr,ptr) stub 0xC00000FE -
 LsaCallAuthenticationPackage status(handle,u32,ptr,u32,ptr,ptr,ptr) stub 0xC00000FE -
 LsaLogonUser status(handle,ptr,u32,u32,ptr,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 0xC000006D -
 LsaFreeReturnBuffer status(ptr) implemented
+
+module sys_rest ntsecapi
+LsaEnumerateLogonSessions status(ptr,ptr) implemented
+LsaGetLogonSessionData status(ptr,ptr) stub 0xC0000022 -
+LsaRegisterPolicyChangeNotification status(i32,handle) stub 0xC0000022 -
+LsaUnregisterPolicyChangeNotification status(i32,handle) stub 0xC0000022 -
+
+module sys_rest secext
+TranslateNameW u8(wstr,u32,u32,ptr,ptr) stub 0 1355
+TranslateNameA u8(str,u32,u32,ptr,ptr) stub 0 1355
+GetComputerObjectNameW u8(u32,ptr,ptr) stub 0 1351
+GetComputerObjectNameA u8(u32,ptr,ptr) stub 0 1351
+
+module sys_rest sspi
+SealMessage = secur32.EncryptMessage
+UnsealMessage = secur32.DecryptMessage
+AddSecurityPackageW i32(wstr,ptr) stub 0x80090302 -
+AddSecurityPackageA i32(str,ptr) stub 0x80090302 -
+DeleteSecurityPackageW i32(wstr) stub 0x80090302 -
+DeleteSecurityPackageA i32(str) stub 0x80090302 -
+SaslEnumerateProfilesW i32(ptr,ptr) stub 0x80090302 -
+SaslEnumerateProfilesA i32(ptr,ptr) stub 0x80090302 -
+SaslGetProfilePackageW i32(wstr,ptr) stub 0x80090305 -
+SaslGetProfilePackageA i32(str,ptr) stub 0x80090305 -
+SaslIdentifyPackageW i32(ptr,ptr) stub 0x80090305 -
+SaslIdentifyPackageA i32(ptr,ptr) stub 0x80090305 -
+SaslInitializeSecurityContextW i32(ptr,ptr,wstr,u32,u32,u32,ptr,u32,ptr,ptr,ptr,ptr) stub 0x80090302 -
+SaslInitializeSecurityContextA i32(ptr,ptr,str,u32,u32,u32,ptr,u32,ptr,ptr,ptr,ptr) stub 0x80090302 -
+SaslAcceptSecurityContext i32(ptr,ptr,ptr,u32,u32,ptr,ptr,ptr,ptr) stub 0x80090302 -
+SaslSetContextOption i32(ptr,u32,ptr,u32) stub 0x80090302 -
+SaslGetContextOption i32(ptr,u32,ptr,u32,ptr) stub 0x80090302 -
+SspiEncodeStringsAsAuthIdentity i32(wstr,wstr,wstr,ptr) stub 0x80090302 -
+SspiEncodeAuthIdentityAsStrings i32(ptr,ptr,ptr,ptr) stub 0x80090302 -
+SspiValidateAuthIdentity i32(ptr) stub 0x80090302 -
+SspiCopyAuthIdentity i32(ptr,ptr) stub 0x80090302 -
+SspiFreeAuthIdentity void(ptr) stub 0 -
+SspiZeroAuthIdentity void(ptr) stub 0 -
+SspiLocalFree void(ptr) stub 0 -
+SspiCompareAuthIdentities i32(ptr,ptr,ptr,ptr) stub 0x80090302 -
+SspiMarshalAuthIdentity i32(ptr,ptr,ptr) stub 0x80090302 -
+SspiUnmarshalAuthIdentity i32(u32,ptr,ptr) stub 0x80090302 -
+SspiEncryptAuthIdentity i32(ptr) stub 0x80090302 -
+SspiDecryptAuthIdentity i32(ptr) stub 0x80090302 -
+SspiIsAuthIdentityEncrypted u8(ptr) stub 0 -
+SspiExcludePackage i32(ptr,wstr,ptr) stub 0x80090302 -
+SspiGetTargetHostName i32(wstr,ptr) stub 0x80090302 -
+SspiPrepareForCredRead i32(ptr,wstr,ptr,ptr) stub 0x80090302 -
+SspiPrepareForCredWrite i32(ptr,wstr,ptr,ptr,ptr,ptr,ptr) stub 0x80090302 -

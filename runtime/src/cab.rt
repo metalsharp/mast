@@ -1,0 +1,569 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cabinet files, [MS-CAB]: their folders and files, and what is in them, stored, or compressed with MSZIP, [MS-MCI], or
+//! LZX, as the LZX DELTA pages of [MS-PATCH] describe it without its deltas. A folder is unpacked from its start on, a
+//! block of 32 KB at a time, and its files taken from what comes out. Quantum isn't read.
+
+use crate::effects::*;
+use crate::msi_db as source;
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, scratch};
+use crate::state::*;
+use crate::text;
+
+// A cabinet that is being read.
+const C_READER: u64 = 0;
+const C_HEAD: u64 = 80;
+pub const C_FOLDERS: u64 = 88;
+pub const C_FILES: u64 = 96;
+/// Each file: its size, its place in the folder, the folder, the date and time, the attributes, and its name's bytes.
+const C_LIST: u64 = 104;
+const C_FOLDER_LIST: u64 = 112;
+const C_DATA_EXTRA: u64 = 120;
+/// The folder that is being unpacked, from 1, how much of it came out, and how many blocks are left.
+const C_NOW: u64 = 128;
+const C_OUT: u64 = 136;
+const C_BLOCKS: u64 = 144;
+/// Where the next block is.
+const C_AT: u64 = 152;
+/// The last block that came out: where and how much.
+const C_BLOCK: u64 = 160;
+const C_GOT: u64 = 168;
+const C_INPUT: u64 = 176;
+/// What a decoder keeps.
+const C_STATE: u64 = 184;
+const C_KIND: u64 = 192;
+pub const C_FLAGS: u64 = 200;
+pub const C_SET: u64 = 208;
+pub const C_NUMBER: u64 = 216;
+/// The name of the next cabinet of a set, kept bytes with a zero, or 0.
+pub const C_NEXT: u64 = 224;
+const C_SIZE: u64 = 232;
+const F_EACH: u64 = 48;
+
+const BLOCK: u64 = 0x8000;
+
+/// Reads a cabinet's tables from a reader of `msi_db`, of which it keeps a copy. 0 if it is none.
+pub fn open<S: Sys>(s: &S, reader: u64) -> u64 {
+    let head = scratch(s, 40);
+    source::reader_go(reader, 0);
+    if source::read(s, reader, head, 36) != 36 || peek32(head) != 0x4643534D { return 0; }
+    let total = least(source::reader_size(reader), peek32(head + 8));
+    let c = keep(C_SIZE);
+    // The tables are before the data: as far as the first folder's, or all of a small one.
+    let mut size = least(total, 0x10000);
+    let mut at = keep(size + 8);
+    loop {
+        source::reader_go(reader, 0);
+        source::read(s, reader, at, size);
+        if tables(s, c, at, size) { break; }
+        give_back(at);
+        if size == total { give_back(c); return 0; }
+        size = least(size * 4, total);
+        at = keep(size + 8);
+    }
+    poke(c + C_HEAD, at);
+    copy(c + C_READER, reader, source::READER);
+    poke(c + C_INPUT, keep(0x10000 + 64));
+    c
+}
+pub fn close(c: u64) {
+    end_folder(c);
+    for f in [C_HEAD, C_LIST, C_FOLDER_LIST, C_INPUT].iter() { if peek(c + *f) != 0 { give_back(peek(c + *f)); } }
+    give_back(c);
+}
+fn text_end(at: u64, from: u64, size: u64) -> u64 { let mut i = from; while i < size && peek8(at + i) != 0 { i += 1; } i + 1 }
+fn tables<S: Sys>(_s: &S, c: u64, at: u64, size: u64) -> bool {
+    let (folders, files, flags) = (peek16(at + 26), peek16(at + 28), peek16(at + 30));
+    poke(c + C_FLAGS, flags);
+    poke(c + C_SET, peek16(at + 32));
+    poke(c + C_NUMBER, peek16(at + 34));
+    let mut i = 36u64;
+    let mut folder_extra = 0u64;
+    if flags & 4 != 0 { let head = peek16(at + 36); folder_extra = peek8(at + 38); poke(c + C_DATA_EXTRA, peek8(at + 39)); i = 40 + head; }
+    if flags & 1 != 0 { i = text_end(at, i, size); i = text_end(at, i, size); }
+    if flags & 2 != 0 { poke(c + C_NEXT, at + i); i = text_end(at, i, size); i = text_end(at, i, size); }
+    if i + (8 + folder_extra) * folders > size { return false; }
+    for f in [C_LIST, C_FOLDER_LIST].iter() { if peek(c + *f) != 0 { give_back(peek(c + *f)); } }
+    let list = keep(24 * folders + 8);
+    poke(c + C_FOLDER_LIST, list);
+    for k in 0..folders {
+        poke(list + 24 * k, peek32(at + i));
+        poke(list + 24 * k + 8, peek16(at + i + 4));
+        poke(list + 24 * k + 16, peek16(at + i + 6));
+        i += 8 + folder_extra;
+    }
+    poke(c + C_FOLDERS, folders);
+    let entries = keep(F_EACH * files + 8);
+    poke(c + C_LIST, entries);
+    i = peek32(at + 16);
+    for k in 0..files {
+        let end = text_end(at, i + 16, size);
+        if end > size { return false; }
+        let e = entries + F_EACH * k;
+        poke(e, peek32(at + i));
+        poke(e + 8, peek32(at + i + 4));
+        poke(e + 16, peek16(at + i + 8));
+        poke(e + 24, peek16(at + i + 10) | peek16(at + i + 12) << 16);
+        poke(e + 32, peek16(at + i + 14));
+        poke(e + 40, at + i + 16);
+        i = end;
+    }
+    poke(c + C_FILES, files);
+    true
+}
+fn entry(c: u64, i: u64) -> u64 { peek(c + C_LIST) + F_EACH * i }
+pub fn size(c: u64, i: u64) -> u64 { peek(entry(c, i)) }
+/// The date and time as in a cabinet: the date in the low half and the time in the high one.
+pub fn time(c: u64, i: u64) -> u64 { peek(entry(c, i) + 24) }
+pub fn attributes(c: u64, i: u64) -> u64 { peek(entry(c, i) + 32) }
+/// A file's name as its bytes, with a zero: UTF-8 if attribute 0x80 is there.
+pub fn raw_name(c: u64, i: u64) -> u64 { peek(entry(c, i) + 40) }
+pub fn name<S: Sys>(s: &S, c: u64, i: u64) -> Wide {
+    let at = raw_name(c, i);
+    text::widen(s, if attributes(c, i) & 0x80 != 0 { text::UTF8 } else { text::ANSI }, at, crate::own::size_of_text(at)).0
+}
+/// A folder's number. 0xFFFD and 0xFFFF are for files that begin in the cabinet before.
+pub fn folder(c: u64, i: u64) -> u64 { let f = peek(entry(c, i) + 16); if f == 0xFFFE || f == 0xFFFF { peek(c + C_FOLDERS) - 1 } else if f == 0xFFFD { 0 } else { f } }
+/// How a folder is packed.
+pub fn kind(c: u64, f: u64) -> u64 { if f < peek(c + C_FOLDERS) { peek(peek(c + C_FOLDER_LIST) + 24 * f + 16) } else { 0 } }
+pub fn goes_on(c: u64, i: u64) -> bool { let f = peek(entry(c, i) + 16); f == 0xFFFE || f == 0xFFFF }
+
+fn end_folder(c: u64) {
+    if peek(c + C_STATE) != 0 {
+        if peek(c + C_KIND) & 15 == 3 { lzx_end(peek(c + C_STATE)); }
+        give_back(peek(c + C_STATE));
+    }
+    poke(c + C_STATE, 0);
+    poke(c + C_NOW, 0);
+}
+fn begin_folder(c: u64, f: u64) -> bool {
+    end_folder(c);
+    let e = peek(c + C_FOLDER_LIST) + 24 * f;
+    let kind = peek(e + 16);
+    poke(c + C_AT, peek(e));
+    poke(c + C_BLOCKS, peek(e + 8));
+    poke(c + C_KIND, kind);
+    poke(c + C_OUT, 0);
+    poke(c + C_GOT, 0);
+    let state = match kind & 15 { 0 => keep(BLOCK + 64), 1 => keep(Z_SIZE), 3 => lzx_begin(kind >> 8 & 31), _ => 0 };
+    if state == 0 { return false; }
+    poke(c + C_STATE, state);
+    poke(c + C_NOW, f + 1);
+    true
+}
+/// The next block of the folder. It is at C_BLOCK, C_GOT bytes.
+fn next_block<S: Sys>(s: &S, c: u64) -> bool {
+    let (reader, input, extra) = (c + C_READER, peek(c + C_INPUT), peek(c + C_DATA_EXTRA));
+    if peek(c + C_BLOCKS) == 0 { return false; }
+    source::reader_go(reader, peek(c + C_AT));
+    let head = 8 + extra;
+    if source::read(s, reader, input, head) != head { return false; }
+    let (sum, packed, plain) = (peek32(input), peek16(input + 4), peek16(input + 6));
+    if packed > 0xC000 || plain > BLOCK || source::read(s, reader, input + 0x200, packed) != packed { return false; }
+    // The sum is of the data, then of the two sizes and what the maker of the cabinet reserved.
+    if sum != 0 && add_up(input + 4, 4 + extra, add_up(input + 0x200, packed, 0)) != sum { return false; }
+    poke(c + C_AT, peek(c + C_AT) + head + packed);
+    poke(c + C_BLOCKS, peek(c + C_BLOCKS) - 1);
+    // Zeros after it: a decoder looks a little ahead.
+    fill(input + 0x200 + packed, 0, 16);
+    let state = peek(c + C_STATE);
+    let at = match peek(c + C_KIND) & 15 {
+        0 => { if packed != plain { return false; } copy(state, input + 0x200, packed); state }
+        1 => mszip(state, input + 0x200, packed, plain),
+        _ => lzx(state, input + 0x200, packed, plain),
+    };
+    if at == 0 { return false; }
+    poke(c + C_BLOCK, at);
+    poke(c + C_OUT, peek(c + C_OUT) + plain);
+    poke(c + C_GOT, plain);
+    true
+}
+fn add_up(at: u64, size: u64, start: u64) -> u64 {
+    let mut sum = start;
+    let mut i = 0u64;
+    while i + 4 <= size { sum ^= peek32(at + i); i += 4; }
+    let mut last = 0u64;
+    while i < size { last = last << 8 | peek8(at + i); i += 1; }
+    sum ^ last
+}
+/// The next part of a file from `done` on: where it is and how much, or nothing if the cabinet is bad.
+pub fn part<S: Sys>(s: &S, c: u64, i: u64, done: u64) -> Option<(u64, u64)> {
+    let e = entry(c, i);
+    let (left, place, f) = (peek(e) - done, peek(e + 8) + done, folder(c, i));
+    if left == 0 { return Some((0, 0)); }
+    if f >= peek(c + C_FOLDERS) { return None; }
+    if (peek(c + C_NOW) != f + 1 || place < peek(c + C_OUT) - peek(c + C_GOT)) && !begin_folder(c, f) { return None; }
+    while place >= peek(c + C_OUT) { if !next_block(s, c) { return None; } }
+    let first = place - (peek(c + C_OUT) - peek(c + C_GOT));
+    Some((peek(c + C_BLOCK) + first, least(left, peek(c + C_GOT) - first)))
+}
+/// Writes a file to an open file.
+pub fn extract<S: Sys>(s: &S, c: u64, i: u64, to: u64) -> bool {
+    let mut done = 0u64;
+    while done < size(c, i) {
+        let Some((at, n)) = part(s, c, i, done) else { return false; };
+        if crate::file::write(s, to, at, n, Some(done)) != Ok(n) { return false; }
+        done += n;
+    }
+    true
+}
+
+// Codes: a table by the next bits of the input, each entry a symbol and the length of its code, in 32 bits.
+
+/// Makes the table of codes with the lengths at `lengths`, a byte each: how many bits it takes, or 99 if they are no code.
+/// `turned` is for codes whose first bit is the lowest.
+fn codes(lengths: u64, count: u64, table: u64, turned: bool) -> u64 {
+    let mut most_bits = 0u64;
+    let counts = table;
+    fill(counts, 0, 17 * 8);
+    for i in 0..count { let n = peek8(lengths + i); if n > 16 { return 99; } poke(counts + 8 * n, peek(counts + 8 * n) + 1); most_bits = most(most_bits, n); }
+    if most_bits == 0 { return 0; }
+    // The first code of each length, and whether they fit.
+    let mut first = [0u64; 18];
+    let mut code = 0u64;
+    for n in 1..most_bits + 1 {
+        code = (code + if n == 1 { 0 } else { peek(counts + 8 * (n - 1)) }) << 1;
+        first[n as usize] = code;
+        if code + peek(counts + 8 * n) > 1 << n as u32 { return 99; }
+    }
+    let size = 1u64 << most_bits as u32;
+    fill(table, 0, 4 * size);
+    for i in 0..count {
+        let n = peek8(lengths + i);
+        if n == 0 { continue; }
+        let c = first[n as usize];
+        first[n as usize] = c + 1;
+        let e = i << 8 | n;
+        if turned {
+            let (mut r, mut v) = (0u64, c);
+            for _ in 0..n { r = r << 1 | (v & 1); v >>= 1; }
+            while r < size { poke32(table + 4 * r, e); r += 1 << n as u32; }
+        } else {
+            let shift = (most_bits - n) as u32;
+            for k in 0..1u64 << shift { poke32(table + 4 * ((c << shift) + k), e); }
+        }
+    }
+    most_bits
+}
+
+// MSZIP: each block is "CK" and a stream of RFC 1951, which goes back into the 32 KB before the block.
+
+const Z_BACK: u64 = 0;
+const Z_LETTERS: u64 = 0x10000;
+const Z_FAR: u64 = 0x30000;
+const Z_LENGTHS: u64 = 0x50000;
+const Z_SIZE: u64 = 0x50400;
+struct Bits { at: u64, end: u64, hold: u64, have: u64 }
+/// Makes sure of 32 bits at least; past the end they are zeros.
+fn more(b: &mut Bits) { while b.have <= 48 { let v = if b.at < b.end { peek16(b.at) } else { 0 }; b.hold |= v << b.have as u32; b.at += 2; b.have += 16; } }
+fn bits(b: &mut Bits, n: u64) -> u64 { more(b); let v = b.hold & ((1 << n as u32) - 1); b.hold >>= n as u32; b.have -= n; v }
+fn symbol(b: &mut Bits, table: u64, width: u64) -> u64 {
+    let e = peek32(table + 4 * (b.hold & ((1 << width as u32) - 1)));
+    let n = e & 0xFF;
+    b.hold >>= n as u32;
+    b.have -= n;
+    if n == 0 { 0xFFFF } else { e >> 8 }
+}
+fn length_of(i: u64) -> (u64, u64) { if i < 8 { (3 + i, 0) } else if i == 28 { (258, 0) } else { let e = (i - 4) >> 2; (3 + ((4 + (i & 3)) << e as u32), e) } }
+fn far_of(i: u64) -> (u64, u64) { if i < 4 { (1 + i, 0) } else { let e = (i - 2) >> 1; (1 + ((2 + (i & 1)) << e as u32), e) } }
+/// Unpacks a block: where it is, or 0. The one before it is moved to the front.
+fn mszip(z: u64, from: u64, packed: u64, plain: u64) -> u64 {
+    if packed < 2 || peek16(from) != 0x4B43 { return 0; }
+    let back = z + Z_BACK;
+    let out = back + BLOCK;
+    let mut b = Bits { at: from + 2, end: from + packed + 1, hold: 0, have: 0 };
+    let mut n = 0u64;
+    loop {
+        let last = bits(&mut b, 1);
+        let kind = bits(&mut b, 2);
+        if kind == 0 {
+            // Stored: from the next whole byte on. What was read ahead goes back.
+            let skip = b.have & 7;
+            b.hold >>= skip as u32;
+            b.have -= skip;
+            let mut p = b.at - b.have / 8;
+            let count = peek16(p);
+            p += 4;
+            if n + count > plain || p + count > from + packed { return 0; }
+            copy(out + n, p, count);
+            n += count;
+            b = Bits { at: p + count, end: b.end, hold: 0, have: 0 };
+        } else if kind < 3 {
+            let lengths = z + Z_LENGTHS;
+            let (mut letters, mut distances) = (288u64, 32u64);
+            if kind == 1 {
+                fill(lengths, 8, 144);
+                fill(lengths + 144, 9, 112);
+                fill(lengths + 256, 7, 24);
+                fill(lengths + 280, 8, 8);
+                fill(lengths + 288, 5, 32);
+            } else {
+                letters = bits(&mut b, 5) + 257;
+                distances = bits(&mut b, 5) + 1;
+                let count = bits(&mut b, 4) + 4;
+                let order = [16u64, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                fill(lengths, 0, 19);
+                for i in 0..count { let v = bits(&mut b, 3); poke8(lengths + order[i as usize], v); }
+                let width = codes(lengths, 19, z + Z_FAR, true);
+                if width == 99 || width == 0 { return 0; }
+                fill(lengths, 0, 330);
+                let mut i = 0u64;
+                while i < letters + distances {
+                    more(&mut b);
+                    let c = symbol(&mut b, z + Z_FAR, width);
+                    if c < 16 { poke8(lengths + i, c); i += 1; continue; }
+                    let (v, times) = if c == 16 { if i == 0 { return 0; } (peek8(lengths + i - 1), 3 + bits(&mut b, 2)) } else if c == 17 { (0, 3 + bits(&mut b, 3)) } else if c == 18 { (0, 11 + bits(&mut b, 7)) } else { return 0 };
+                    if i + times > letters + distances { return 0; }
+                    fill(lengths + i, v, times);
+                    i += times;
+                }
+            }
+            let a = codes(lengths, letters, z + Z_LETTERS, true);
+            let d = codes(lengths + letters, distances, z + Z_FAR, true);
+            if a == 99 || a == 0 || d == 99 { return 0; }
+            loop {
+                more(&mut b);
+                let c = symbol(&mut b, z + Z_LETTERS, a);
+                if c < 256 { if n >= plain { return 0; } poke8(out + n, c); n += 1; continue; }
+                if c == 256 { break; }
+                if c > 285 || d == 0 { return 0; }
+                let (base, extra) = length_of(c - 257);
+                let count = base + bits(&mut b, extra);
+                more(&mut b);
+                let f = symbol(&mut b, z + Z_FAR, d);
+                if f > 29 { return 0; }
+                let (base, extra) = far_of(f);
+                let far = base + bits(&mut b, extra);
+                if far > BLOCK + n || n + count > plain { return 0; }
+                repeat(out + n, far, count);
+                n += count;
+            }
+        } else { return 0; }
+        if last != 0 { break; }
+        if b.at > b.end + 8 { return 0; }
+    }
+    if n != plain { return 0; }
+    // It is in the way of the next one: the last 32 KB go to the front once it was taken, so a copy of it is given.
+    copy(back, back + n, BLOCK);
+    back + BLOCK - n
+}
+/// Copies what is `far` bytes back, which may run into what it writes.
+fn repeat(to: u64, far: u64, count: u64) {
+    if far >= count { copy(to, to - far, count); return; }
+    for i in 0..count { poke8(to + i, peek8(to + i - far)); }
+}
+
+// LZX.
+
+const L_WINDOW: u64 = 0;
+const L_MASK: u64 = 8;
+const L_AT: u64 = 16;
+/// The last three distances.
+const L_R0: u64 = 24;
+const L_R1: u64 = 32;
+const L_R2: u64 = 40;
+/// The block: its kind, how much is left of it, and how much there was.
+const L_KIND: u64 = 48;
+const L_LEFT: u64 = 56;
+const L_WAS: u64 = 64;
+const L_STARTED: u64 = 72;
+/// The size for calls' targets, or 0, and how much came out.
+const L_CALLS: u64 = 80;
+const L_DONE: u64 = 88;
+const L_MAIN_BITS: u64 = 96;
+const L_LENGTH_BITS: u64 = 104;
+const L_ALIGNED_BITS: u64 = 112;
+const L_SLOTS: u64 = 120;
+const L_FRAME: u64 = 128;
+const L_MAIN: u64 = 136;
+const L_LENGTHS_OF_MAIN: u64 = 0x400;
+const L_LENGTHS_OF_LENGTH: u64 = 0x800;
+const L_LENGTHS: u64 = 0x900;
+const L_ALIGNED: u64 = 0x1000;
+const L_PRE: u64 = 0x1400;
+const L_LENGTH: u64 = 0x50000;
+const L_SIZE: u64 = 0x90000;
+fn lzx_begin(window: u64) -> u64 {
+    if window < 15 || window > 21 { return 0; }
+    let l = keep(L_SIZE);
+    poke(l + L_WINDOW, keep(1 << window as u32));
+    poke(l + L_FRAME, keep(BLOCK + 16));
+    poke(l + L_MAIN, keep(0x40000));
+    poke(l + L_MASK, (1 << window as u32) - 1);
+    for r in [L_R0, L_R1, L_R2].iter() { poke(l + *r, 1); }
+    poke(l + L_SLOTS, match window { 15 => 30, 16 => 32, 17 => 34, 18 => 36, 19 => 38, 20 => 42, _ => 50 });
+    l
+}
+fn lzx_end(l: u64) { give_back(peek(l + L_WINDOW)); give_back(peek(l + L_FRAME)); give_back(peek(l + L_MAIN)); }
+/// The bits come from words of 16, the highest first: `hold` has them at its top.
+fn high_more(b: &mut Bits) { while b.have <= 48 { let v = if b.at < b.end { peek16(b.at) } else { 0 }; b.hold |= v << (48 - b.have) as u32; b.at += 2; b.have += 16; } }
+fn high(b: &mut Bits, n: u64) -> u64 { if n == 0 { return 0; } high_more(b); let v = b.hold >> (64 - n) as u32; b.hold <<= n as u32; b.have -= n; v }
+fn high_symbol(b: &mut Bits, table: u64, width: u64) -> u64 {
+    if width == 0 { return 0xFFFF; }
+    high_more(b);
+    let e = peek32(table + 4 * (b.hold >> (64 - width) as u32));
+    let n = e & 0xFF;
+    if n == 0 { return 0xFFFF; }
+    b.hold <<= n as u32;
+    b.have -= n;
+    e >> 8
+}
+/// Lengths of codes, told as differences from those before them, with a code of their own.
+fn lengths_in(l: u64, b: &mut Bits, at: u64, from: u64, to: u64) -> bool {
+    for i in 0..20u64 { let v = high(b, 4); poke8(l + L_PRE + i, v); }
+    let table = l + L_PRE + 32;
+    let width = codes(l + L_PRE, 20, table, false);
+    if width == 99 || width == 0 { return false; }
+    let mut i = from;
+    while i < to {
+        let c = high_symbol(b, table, width);
+        if c > 19 { return false; }
+        if c < 17 { poke8(at + i, (peek8(at + i) + 17 - c) % 17); i += 1; continue; }
+        let mut v = 0u64;
+        let times = if c == 17 { 4 + high(b, 4) } else if c == 18 { 20 + high(b, 5) } else {
+            let n = 4 + high(b, 1);
+            let d = high_symbol(b, table, width);
+            if d > 16 { return false; }
+            v = (peek8(at + i) + 17 - d) % 17;
+            n
+        };
+        if i + times > to { return false; }
+        fill(at + i, v, times);
+        i += times;
+    }
+    true
+}
+fn extra_of(slot: u64) -> u64 { if slot < 4 { 0 } else { least((slot - 2) >> 1, 17) } }
+fn base_of(slot: u64) -> u64 { if slot < 4 { slot } else if slot < 36 { (2 + (slot & 1)) << ((slot - 2) >> 1) as u32 } else { (slot - 34) << 17 } }
+/// Unpacks a block: where it is, or 0.
+fn lzx(l: u64, from: u64, packed: u64, plain: u64) -> u64 {
+    let (window, mask) = (peek(l + L_WINDOW), peek(l + L_MASK));
+    let mut b = Bits { at: from, end: from + packed + 1, hold: 0, have: 0 };
+    if peek(l + L_STARTED) == 0 {
+        poke(l + L_STARTED, 1);
+        if high(&mut b, 1) != 0 { let h = high(&mut b, 16); poke(l + L_CALLS, h << 16 | high(&mut b, 16)); }
+    }
+    let begin = peek(l + L_AT);
+    let mut n = 0u64;
+    let (mut r0, mut r1, mut r2) = (peek(l + L_R0), peek(l + L_R1), peek(l + L_R2));
+    while n < plain {
+        if peek(l + L_LEFT) == 0 {
+            // An uncompressed block of an odd size has a byte more.
+            if peek(l + L_KIND) == 3 && peek(l + L_WAS) & 1 != 0 && b.have == 0 { b.at += 1; }
+            let kind = high(&mut b, 3);
+            let h = high(&mut b, 16);
+            let size = h << 8 | high(&mut b, 8);
+            poke(l + L_KIND, kind);
+            poke(l + L_LEFT, size);
+            poke(l + L_WAS, size);
+            if kind == 1 || kind == 2 {
+                if kind == 2 {
+                    for i in 0..8u64 { let v = high(&mut b, 3); poke8(l + L_LENGTHS + i, v); }
+                    let w = codes(l + L_LENGTHS, 8, l + L_ALIGNED, false);
+                    if w == 99 { return 0; }
+                    poke(l + L_ALIGNED_BITS, w);
+                }
+                let main = l + L_LENGTHS_OF_MAIN;
+                let all = 256 + 8 * peek(l + L_SLOTS);
+                if !lengths_in(l, &mut b, main, 0, 256) || !lengths_in(l, &mut b, main, 256, all) { return 0; }
+                let w = codes(main, all, peek(l + L_MAIN), false);
+                if w == 99 { return 0; }
+                poke(l + L_MAIN_BITS, w);
+                if !lengths_in(l, &mut b, l + L_LENGTHS_OF_LENGTH, 0, 249) { return 0; }
+                let w = codes(l + L_LENGTHS_OF_LENGTH, 249, l + L_LENGTH, false);
+                if w == 99 { return 0; }
+                poke(l + L_LENGTH_BITS, w);
+            } else if kind == 3 {
+                // From the next word on, or the one after it if a word was just done.
+                high_more(&mut b);
+                let skip = if b.have & 15 == 0 { 16 } else { b.have & 15 };
+                let p = b.at - (b.have - skip) / 8;
+                r0 = peek32(p);
+                r1 = peek32(p + 4);
+                r2 = peek32(p + 8);
+                b = Bits { at: p + 12, end: b.end, hold: 0, have: 0 };
+            } else { return 0; }
+        }
+        let run = least(peek(l + L_LEFT), plain - n);
+        let kind = peek(l + L_KIND);
+        if kind == 3 {
+            if b.at + run > b.end { return 0; }
+            for i in 0..run { poke8(window + ((begin + n + i) & mask), peek8(b.at + i)); }
+            b.at += run;
+            n += run;
+            poke(l + L_LEFT, peek(l + L_LEFT) - run);
+            continue;
+        }
+        let (main, main_bits, length_bits, aligned_bits) = (peek(l + L_MAIN), peek(l + L_MAIN_BITS), peek(l + L_LENGTH_BITS), peek(l + L_ALIGNED_BITS));
+        let stop = n + run;
+        let start = n;
+        while n < stop {
+            let c = high_symbol(&mut b, main, main_bits);
+            if c < 256 { poke8(window + ((begin + n) & mask), c); n += 1; continue; }
+            if c == 0xFFFF { return 0; }
+            let slot = (c - 256) >> 3;
+            let mut count = c & 7;
+            if count == 7 { let more = high_symbol(&mut b, l + L_LENGTH, length_bits); if more == 0xFFFF { return 0; } count += more; }
+            count += 2;
+            let mut far = r0;
+            if slot == 1 { far = r1; r1 = r0; r0 = far; }
+            else if slot == 2 { far = r2; r2 = r0; r0 = far; }
+            else if slot > 2 {
+                let extra = extra_of(slot);
+                let mut v = 0u64;
+                if kind == 2 && extra >= 3 {
+                    v = high(&mut b, extra - 3) << 3;
+                    let a = high_symbol(&mut b, l + L_ALIGNED, aligned_bits);
+                    if a == 0xFFFF { return 0; }
+                    v += a;
+                } else if extra != 0 { v = high(&mut b, extra); }
+                far = base_of(slot) + v - 2;
+                r2 = r1;
+                r1 = r0;
+                r0 = far;
+            }
+            if n + count > plain || far > mask || far == 0 { return 0; }
+            let to = begin + n;
+            let (d, f) = (to & mask, to.wrapping_sub(far) & mask);
+            if d + count <= mask && f + count <= mask && f < d { repeat(window + d, d - f, count); }
+            else { for i in 0..count { poke8(window + ((to + i) & mask), peek8(window + (to.wrapping_sub(far).wrapping_add(i) & mask))); } }
+            n += count;
+        }
+        let used = n - start;
+        if used > peek(l + L_LEFT) { return 0; }
+        poke(l + L_LEFT, peek(l + L_LEFT) - used);
+    }
+    poke(l + L_R0, r0);
+    poke(l + L_R1, r1);
+    poke(l + L_R2, r2);
+    poke(l + L_AT, (begin + plain) & mask);
+    let frame = peek(l + L_FRAME);
+    let first = least(plain, mask + 1 - (begin & mask));
+    copy(frame, window + (begin & mask), first);
+    copy(frame + first, window, plain - first);
+    calls(l, frame, plain);
+    poke(l + L_DONE, peek(l + L_DONE) + plain);
+    frame
+}
+/// The targets of x86 calls were made absolute, for the whole file to pack better.
+fn calls(l: u64, at: u64, size: u64) {
+    let (whole, done) = (peek(l + L_CALLS), peek(l + L_DONE));
+    if whole == 0 || done >= 0x40000000 || size <= 10 { return; }
+    let mut i = 0u64;
+    while i < size - 10 {
+        if peek8(at + i) != 0xE8 { i += 1; continue; }
+        let place = done + i;
+        let v = peek32(at + i + 1);
+        let s = signed32(v);
+        if v >> 31 == 0 { if v < whole { poke32(at + i + 1, v.wrapping_sub(place)); } }
+        else if s.wrapping_add(place) >> 63 == 0 { poke32(at + i + 1, v.wrapping_add(whole)); }
+        i += 5;
+    }
+}
+/// The name of the next cabinet of the set.
+pub fn next_name<S: Sys>(s: &S, c: u64) -> Wide {
+    let at = peek(c + C_NEXT);
+    if at == 0 { let b = Buffer::new(s); return Wide { at: b.at, count: 0 }; }
+    text::widen(s, text::ANSI, at, crate::own::size_of_text(at)).0
+}

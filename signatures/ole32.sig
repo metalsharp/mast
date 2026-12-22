@@ -580,3 +580,29 @@ STGMEDIUM_UserUnmarshal64 = oleaut32.MastWire_Refuse
 STGMEDIUM_UserFree = oleaut32.MastWire_Free
 STGMEDIUM_UserFree64 = oleaut32.MastWire_Free
 data MastOleTables 15360
+
+module odds combaseapi
+CoAllowUnmarshalerCLSID i32(ptr) stub 0 -
+CoDecodeProxy i32(u32,u64,ptr) stub 0x80004001 -
+CoInvalidateRemoteMachineBindings i32(wstr) stub 0 -
+
+module odds
+CoGetInterceptor i32(ptr,ptr,ptr,ptr) stub 0x80004001 - callobj
+CoGetInterceptorFromTypeInfo i32(ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - callobj
+CoGetSystemWow64DirectoryW u32(ptr,u32) stub 0 120 -
+CoSetMessageDispatcher i32(ptr) stub 0x80004001 - https://learn.microsoft.com/en-us/windows/win32/api/messagedispatcherapi/nf-messagedispatcherapi-cosetmessagedispatcher
+CoHandlePriorityEventsFromMessagePump void() stub 0 - https://learn.microsoft.com/en-us/windows/win32/api/messagedispatcherapi/nf-messagedispatcherapi-cohandlepriorityeventsfrommessagepump
+CreateStdProgressIndicator i32(handle,wstr,ptr,ptr) stub 0x80004001 - urlmon
+StgOpenStorageOnHandle i32(handle,u32,ptr,ptr,ptr,ptr) stub 0x80004001 - -
+StgGetIFillLockBytesOnFile i32(wstr,ptr) stub 0x80004001 - coml2api
+StgGetIFillLockBytesOnILockBytes i32(ptr,ptr) stub 0x80004001 - coml2api
+StgOpenAsyncDocfileOnIFillLockBytes i32(ptr,u32,u32,ptr) stub 0x80004001 - coml2api
+StgConvertVariantToProperty ptr(ptr,u16,ptr,ptr,u32,u8,ptr) stub 0 - propidl
+StgPropertyLengthAsVariant u32(ptr,u32,u16,u8) stub 0 - propidl
+OleConvertIStorageToOLESTREAMEx i32(ptr,u16,i32,i32,u32,ptr,ptr) stub 0x80040180 - ole2
+OleConvertOLESTREAMToIStorageEx i32(ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 0x80040180 - ole2
+OleCreateFromDataEx i32(ptr,ptr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - ole2
+OleCreateFromFileEx i32(ptr,wstr,ptr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - ole2
+OleCreateLinkEx i32(ptr,ptr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - ole2
+OleCreateLinkFromDataEx i32(ptr,ptr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - ole2
+OleCreateLinkToFileEx i32(wstr,ptr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - ole2

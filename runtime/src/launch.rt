@@ -194,6 +194,34 @@ fn look(s: &Mac, path: u64) -> Result<Facts, u64> {
     s.close(file);
     facts
 }
+/// Whether a file is a package of Windows Installer: by its name and by how a compound file begins.
+fn is_package(s: &Mac, path: u64) -> bool {
+    let n = length(path);
+    if n < 5 || peek8(path + n - 4) != 46 { return false; }
+    for (i, c) in b"msi".iter().enumerate() { if peek8(path + n - 3 + i as u64) | 32 != *c as u64 { return false; } }
+    let Ok(file) = mac::open_path(path, O_READ) else { return false; };
+    let b = scratch(s, 8);
+    poke(b, 0);
+    let _ = s.read(file, b, 8, Some(0));
+    s.close(file);
+    peek(b) == 0xE11AB1A1E011CFD0
+}
+/// The container of a package: the one that it lies in, or its own, by its size and its beginning.
+fn container_for_package(s: &Mac, path: u64) -> Result<u64, u64> {
+    let id = match around(s, path)? { Some(id) => id, None => {
+        let file = mac::open_path(path, O_READ).map_err(host_error)?;
+        let b = scratch(s, 65544);
+        fill(b, 0, 65544);
+        let size = match s.stat_open(file) { Ok(it) => it.size, Err(_) => 0 };
+        poke(b, size);
+        let _ = s.read(file, b + 8, 65536, Some(0));
+        s.close(file);
+        letters(s, hash(s, b, 65544))
+    } };
+    let mut n = length(path);
+    while n > 0 && peek8(path + n - 1) != 47 { n -= 1; }
+    make_container(s, id, path + n, length(path) - n - 4)
+}
 fn identity(s: &Mac, program: u64, facts: &Facts, make: bool) -> Result<Option<u64>, u64> {
     if let Some(id) = around(s, program)? { return Ok(Some(id)); }
     if let Some(id) = own_identity(s, facts) { return Ok(Some(id)); }
@@ -277,7 +305,7 @@ pub fn container_of(path: u64, to: u64) -> u64 {
     if path == 0 || to == 0 { return INVALID_ARGUMENT; }
     poke(to, 0);
     let s = enter();
-    let r = match real(&s, path) { Ok(p) => match look(&s, p) { Ok(f) => container_for(&s, p, &f), Err(e) => Err(e) }, Err(e) => Err(e) };
+    let r = match real(&s, path) { Ok(p) => if is_package(&s, p) { container_for_package(&s, p) } else { match look(&s, p) { Ok(f) => container_for(&s, p, &f), Err(e) => Err(e) } }, Err(e) => Err(e) };
     finish(s, r.map(|c| poke(to, c)))
 }
 pub fn open_container(id: u64, to: u64) -> u64 {
@@ -666,12 +694,15 @@ fn option(o: u64, at: u64, wide: bool) -> u64 {
 
 fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
     let program = real(s, path)?;
-    let facts = look(s, program)?;
-    let h = facts.headers;
-    if h.library { return Err(IS_A_LIBRARY); }
-    if (h.machine != 0x8664 && h.machine != 0x14C) || h.managed || (h.subsystem != 2 && h.subsystem != 3) { return Err(UNSUPPORTED); }
+    // mast-host starts msiexec.exe for a package.
+    let package = is_package(s, program);
+    if !package {
+        let h = look(s, program)?.headers;
+        if h.library { return Err(IS_A_LIBRARY); }
+        if (h.machine != 0x8664 && h.machine != 0x14C) || h.managed || (h.subsystem != 2 && h.subsystem != 3) { return Err(UNSUPPORTED); }
+    }
     let root = installation(s)?;
-    let game = match mac::open_path(program, O_READ) { Ok(f) => { let g = image::is_game(s, f); s.close(f); g } Err(_) => false };
+    let game = !package && match mac::open_path(program, O_READ) { Ok(f) => { let g = image::is_game(s, f); s.close(f); g } Err(_) => false };
     let chosen = option(o, 24, true);
     let (stdio, flags) = (option(o, 32, false), option(o, 36, false));
     if stdio > 2 { return Err(INVALID_ARGUMENT); }
@@ -682,7 +713,7 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
     let work = option(o, 8, true);
     let work = if work != 0 { real(s, work)? } else { words(s, b"") };
     let place = if chosen != 0 { peek(chosen + C_PATH) } else {
-        let c = container_for(s, program, &facts)?;
+        let c = if package { container_for_package(s, program)? } else { let facts = look(s, program)?; container_for(s, program, &facts)? };
         let mut b = Buffer::new(s);
         add(&mut b, peek(c + C_PATH));
         free_container(c);

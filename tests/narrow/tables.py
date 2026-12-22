@@ -42,13 +42,13 @@ def lines(name):
 # The .sig files, read here as signatures.py reads them: tools/signatures.py runs when it is imported.
 
 class Row:
-    def __init__(self, dll, name, result, arguments, guest=False):
-        self.dll, self.name, self.result, self.arguments, self.guest = dll, name, result, arguments, guest
+    def __init__(self, dll, name, result, arguments, guest=False, stub=False):
+        self.dll, self.name, self.result, self.arguments, self.guest, self.stub = dll, name, result, arguments, guest, stub
 
 
 def rows():
     """The rows by DLL and name, only where a function is defined; and each DLL's exports."""
-    found, exports, same, alias = {}, {}, [], []
+    found, exports, same, alias, without = {}, {}, [], [], {}
     names = sorted(f for f in os.listdir(TABLES) if f.endswith('.sig'))
     for file in names:
         dll = None
@@ -61,6 +61,8 @@ def rows():
                 alias.append((dll, words[1], words[2]))
             elif words[0] == 'same':
                 same.append((dll, words[1], words[2:]))
+            elif words[0] == 'without':
+                without.setdefault(dll, set()).update(words[1:])
             elif words[0] == 'module':
                 pass
             elif words[0] == 'data':
@@ -73,13 +75,13 @@ def rows():
                 m = re.match(r'(\w+)\(([\w,]*)\)$', words[1])
                 if not m:
                     raise Wrong(where + ': no signature')
-                found[dll][words[0]] = Row(dll, words[0], m.group(1), [a for a in m.group(2).split(',') if a])
+                found[dll][words[0]] = Row(dll, words[0], m.group(1), [a for a in m.group(2).split(',') if a], stub='stub' in words[2:4])
     for dll, new, old in alias:
         exports[dll].update(new + n[len(old):] for n in found[dll] if n.startswith(old))
     # A DLL may take the names of one that takes its own from a third.
     for _ in range(3):
         for dll, source, names in same:
-            exports[dll].update(names or exports[source] | set(found[source]))
+            exports[dll].update(names or (exports[source] | set(found[source])) - without.get(dll, set()))
     return found, exports
 
 

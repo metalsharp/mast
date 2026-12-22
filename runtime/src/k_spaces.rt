@@ -1,0 +1,664 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's functions that few programs need and that belong together with none: private namespaces, continue
+//! handlers, delay-loaded functions, the heaps of a snapshot, packages by their names, and the older or newer forms of
+//! functions that other modules have.
+
+use crate::effects::*;
+use crate::heap;
+use crate::k_base::{bool_of, fail, narrow_in, refuse};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::nt;
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, fill, give_back, keep, keep_wide};
+use crate::rtl::{last_error, set_last_error};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const ERROR_FLAGS: u64 = 1004;
+
+// Private namespaces: a name and the SIDs of a boundary make one, which is a hidden event of the session, so that other
+// processes find it. Partial: the names of objects in it, `alias\name`, are names of the session with the alias before them,
+// which only programs that use the same alias share, and whether the caller has the boundary's SIDs isn't checked.
+
+/// A boundary descriptor is a block of the program's: this mark, and the kept text of its name and SIDs.
+const BOUNDARY: u64 = 0x5942_5453_414D;
+
+fn boundary<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
+    if name.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    // CREATE_BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID is 1.
+    if flags & 0xFFFFFFFE != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let at = crate::process::guest_keep(s, 32);
+    if at == 0 { return fail(s, 8); }
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\Namespace\\");
+    b.wide(name);
+    let k = keep_wide(b.done());
+    let p = s.span(at, 32, WRITE)?;
+    poke(p, BOUNDARY);
+    poke(p + 8, k.at);
+    poke(p + 16, k.count);
+    Ok(at)
+}
+fn boundary_of<S: Sys>(s: &S, at: u64) -> Result<Option<Wide>, Fault> {
+    if at == 0 || s.r64(at)? != BOUNDARY { return Ok(None); }
+    Ok(Some(Wide { at: s.r64(at + 8)?, count: s.r64(at + 16)? }))
+}
+pub fn CreateBoundaryDescriptorW<S: Sys>(s: &S, name: u64, flags: u64) -> Answer { let w = s.wide(name)?; boundary(s, w, flags) }
+pub fn CreateBoundaryDescriptorA<S: Sys>(s: &S, name: u64, flags: u64) -> Answer { let w = narrow_in(s, name)?; boundary(s, w, flags) }
+pub fn DeleteBoundaryDescriptor<S: Sys>(s: &S, at: u64) -> Answer {
+    if let Some(w) = boundary_of(s, at)? { give_back(w.at); s.w64(at, 0)?; free_guest(s, at); }
+    Ok(0)
+}
+/// The bytes of a SID go to the boundary's text in hexadecimal.
+fn add_sid<S: Sys>(s: &S, place: u64, sid: u64, mark: u64) -> Answer {
+    let at = s.rp(place)?;
+    let Some(w) = boundary_of(s, at)? else { return fail(s, ERROR_BAD_PARAMETER); };
+    let size = 8 + 4 * s.r8(sid + 1)?;
+    let p = s.span(sid, size, READ)?;
+    let mut b = Buffer::new(s);
+    b.wide(w);
+    b.unit(mark);
+    let mut i = 0u64;
+    while i < size { b.hex(peek8(p + i), 2, true); i += 1; }
+    let k = keep_wide(b.done());
+    s.w64(at + 8, k.at)?;
+    s.w64(at + 16, k.count)?;
+    give_back(w.at);
+    Ok(1)
+}
+pub fn AddSIDToBoundaryDescriptor<S: Sys>(s: &S, place: u64, sid: u64) -> Answer { add_sid(s, place, sid, 58) }
+pub fn AddIntegrityLabelToBoundaryDescriptor<S: Sys>(s: &S, place: u64, sid: u64) -> Answer { add_sid(s, place, sid, 59) }
+
+fn new_space<S: Sys>(s: &S, at: u64, alias: Wide) -> Answer {
+    let Some(w) = boundary_of(s, at)? else { return fail(s, ERROR_BAD_PARAMETER); };
+    if alias.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    match nt::create_object(s, object::EVENT, w, 0, 1, 0) {
+        Ok((h, false)) => Ok(h),
+        Ok((h, true)) => { object::close(s, h); fail(s, 183) }
+        Err(e) => refuse(s, e),
+    }
+}
+fn old_space<S: Sys>(s: &S, at: u64, alias: Wide) -> Answer {
+    let Some(w) = boundary_of(s, at)? else { return fail(s, ERROR_BAD_PARAMETER); };
+    if alias.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let h = crate::k_base::opened(s, object::EVENT, w)?;
+    if h == 0 { fail(s, 3) } else { Ok(h) }
+}
+pub fn CreatePrivateNamespaceW<S: Sys>(s: &S, _security: u64, at: u64, alias: u64) -> Answer { let w = s.wide(alias)?; new_space(s, at, w) }
+pub fn CreatePrivateNamespaceA<S: Sys>(s: &S, _security: u64, at: u64, alias: u64) -> Answer { let w = narrow_in(s, alias)?; new_space(s, at, w) }
+pub fn OpenPrivateNamespaceW<S: Sys>(s: &S, at: u64, alias: u64) -> Answer { let w = s.wide(alias)?; old_space(s, at, w) }
+pub fn OpenPrivateNamespaceA<S: Sys>(s: &S, at: u64, alias: u64) -> Answer { let w = narrow_in(s, alias)?; old_space(s, at, w) }
+pub fn ClosePrivateNamespace<S: Sys>(s: &S, h: u64, _flags: u64) -> Answer { crate::k_files::CloseHandle(s, h) }
+
+// Vectored continue handlers: a list as that of the exception handlers, whose first is at this place of `k_process::kept`.
+
+const CONTINUES: u64 = 1632;
+pub fn RtlAddVectoredContinueHandler<S: Sys>(s: &S, first: u64, function: u64) -> Answer {
+    let v = keep(24);
+    poke(v + 16, function);
+    let mut link = crate::k_process::kept(s, CONTINUES);
+    if first & 0xFFFFFFFF == 0 { while peek(link) != 0 { link = peek(link); } }
+    poke(v, peek(link));
+    poke(link, v);
+    Ok(v)
+}
+pub fn RtlRemoveVectoredContinueHandler<S: Sys>(s: &S, handle: u64) -> Answer {
+    let mut link = crate::k_process::kept(s, CONTINUES);
+    while peek(link) != 0 && peek(link) != handle { link = peek(link); }
+    if peek(link) == 0 || handle == 0 { return Ok(0); }
+    poke(link, peek(handle));
+    give_back(handle);
+    Ok(1)
+}
+/// An exception's handler asked to go on: the continue handlers hear of it, up to one that says the same.
+pub fn going_on<S: Sys>(s: &S, pointers: u64) -> Result<(), Fault> {
+    let mut v = peek(crate::k_process::kept(s, CONTINUES));
+    while v != 0 {
+        let next = peek(v);
+        if s.call(peek(v + 16), &[pointers])? & 0xFFFFFFFF == 0xFFFFFFFF { break; }
+        v = next;
+    }
+    Ok(())
+}
+
+// Storage by thread, without a change of the last error.
+
+pub fn TlsGetValue2<S: Sys>(s: &S, i: u64) -> Answer { let e = last_error(s); let r = crate::k_base::TlsGetValue(s, i & 0xFFFFFFFF); set_last_error(s, e); r }
+pub fn FlsGetValue2<S: Sys>(s: &S, i: u64) -> Answer { let e = last_error(s); let r = crate::k_base::FlsGetValue(s, i & 0xFFFFFFFF); set_last_error(s, e); r }
+
+// Delay-loaded functions.
+
+/// ResolveDelayLoadedAPI: IMAGE_DELAYLOAD_DESCRIPTOR has its attributes, and relative to the module the DLL's name, where the
+/// module's handle goes, the address table and the name table. What can't be found is asked of the program's hook, which gets
+/// a DELAYLOAD_INFO, and then of the system's, by the names of the DLL and the function.
+pub fn ResolveDelayLoadedAPI<S: Sys>(s: &S, base: u64, descriptor: u64, hook: u64, system: u64, thunk: u64, _flags: u64) -> Answer {
+    let word = s.word(thunk);
+    let (name, module, table, names) = (base + s.r32(descriptor + 4)?, base + s.r32(descriptor + 8)?, base + s.r32(descriptor + 12)?, base + s.r32(descriptor + 16)?);
+    let i = (thunk - table) / word;
+    let entry = s.rp(names + word * i)?;
+    let by_number = entry >> (8 * word - 1) != 0;
+    let wanted = if by_number { entry & 0xFFFF } else { base + entry + 2 };
+    let mut h = s.rp(module)?;
+    let mut code = 126u64;
+    if h == 0 {
+        let w = narrow_in(s, name)?;
+        h = crate::k_base::load_library(s, w, 0)?;
+        if h != 0 { s.wp(module, h)?; }
+    }
+    let mut at = 0u64;
+    if h != 0 { at = crate::k_base::GetProcAddress(s, h, wanted)?; code = 127; }
+    if at == 0 && hook != 0 {
+        // DELAYLOAD_INFO: its size, the descriptor, the thunk, the DLL's name, whether by name and the name or number, the
+        // module, a word that isn't used, and the error.
+        let size = if word == 4 { 36 } else { 72 };
+        let info = crate::process::guest_keep(s, size);
+        if info != 0 {
+            s.clear(info, size)?;
+            s.w32(info, size)?;
+            s.wp(info + word, descriptor)?;
+            s.wp(info + 2 * word, thunk)?;
+            s.wp(info + 3 * word, name)?;
+            s.w32(info + 4 * word, if by_number { 0 } else { 1 })?;
+            s.wp(info + 5 * word, wanted)?;
+            s.wp(info + 6 * word, h)?;
+            s.w32(info + 8 * word, code)?;
+            // DELAYLOAD_GPA_FAILURE is 4.
+            let r = s.call(hook, &[4, info]);
+            free_guest(s, info);
+            at = r?;
+        }
+    }
+    if at == 0 && system != 0 { at = s.call(system, &[name, wanted])?; }
+    if at != 0 { s.wp(thunk, at)?; }
+    Ok(at)
+}
+/// ResolveDelayLoadsFromDll: every function of a DLL that the module loads late. 0, or a failing status.
+pub fn ResolveDelayLoadsFromDll<S: Sys>(s: &S, base: u64, target: u64, _flags: u64) -> Answer {
+    let image = match crate::module::at_base(s, base & !3) { Some(m) => crate::module::image(m), None => return Ok(0xC000000D) };
+    let (start, size) = image.directory(s, 13);
+    let wanted = narrow_in(s, target)?;
+    let mut at = base + start;
+    while start != 0 && at + 32 <= base + start + size && s.r32(at + 4)? != 0 {
+        if text::same(narrow_in(s, base + s.r32(at + 4)?)?, wanted) {
+            let word = s.word(at);
+            let mut i = 0u64;
+            let names = base + s.r32(at + 16)?;
+            while s.rp(names + word * i)? != 0 {
+                if ResolveDelayLoadedAPI(s, base, at, 0, 0, base + s.r32(at + 12)? + word * i, 0)? == 0 { return Ok(0xC0000139); }
+                i += 1;
+            }
+            return Ok(0);
+        }
+        at += 32;
+    }
+    Ok(0xC0000135)
+}
+
+// The heaps of a snapshot. Partial: those of this process as they are now, whatever process the snapshot is of.
+// HEAPLIST32 has its size, the process, the heap's number and flags: 0, 8, 16 and 24, or 0, 4, 8 and 12.
+
+/// Where Heap32ListNext is in a snapshot's object, past the fields of `peers`.
+const S_HEAP_AT: u64 = 200;
+fn heap_list<S: Sys>(s: &S, h: u64, to: u64, first: bool) -> Answer {
+    let o = match object::get(s, h, object::SNAPSHOT) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if s.rp(to)? != if s.small(to) { 16 } else { 32 } { return fail(s, 24); }
+    if first { poke(o + S_HEAP_AT, 0); }
+    // The list has the newest first.
+    let (mut heap, mut n) = (s.p(HEAPS), 0u64);
+    while heap != 0 { n += 1; heap = peek(heap + 8); }
+    let i = peek(o + S_HEAP_AT);
+    if i >= n { return fail(s, 18); }
+    heap = s.p(HEAPS);
+    let mut k = n - 1;
+    while k > i { heap = peek(heap + 8); k -= 1; }
+    s.w32(s.part(to, 8, 4), s.id() & !3)?;
+    s.wp(s.part(to, 16, 8), peek(heap + heap::HANDLE))?;
+    // HF32_DEFAULT is 1.
+    s.w32(s.part(to, 24, 12), bool_of(i == 0))?;
+    poke(o + S_HEAP_AT, i + 1);
+    Ok(1)
+}
+pub fn Heap32ListFirst<S: Sys>(s: &S, h: u64, to: u64) -> Answer { heap_list(s, h, to, true) }
+pub fn Heap32ListNext<S: Sys>(s: &S, h: u64, to: u64) -> Answer { heap_list(s, h, to, false) }
+/// HEAPENTRY32: its size, a handle, the block's address and size, whether it is LF32_FIXED 1 or LF32_FREE 2, a count of
+/// locks, a word, the process and the heap.
+fn heap_entry<S: Sys>(s: &S, to: u64, heap: u64, previous: u64) -> Answer {
+    let Some(h) = heap::of(s, heap) else { return fail(s, 18); };
+    let Some((at, size, used, _)) = heap::walk(s, h, previous) else { return fail(s, 18); };
+    s.wp(s.part(to, 8, 4), at)?;
+    s.wp(s.part(to, 16, 8), at)?;
+    s.wp(s.part(to, 24, 12), size)?;
+    s.w32(s.part(to, 32, 16), if used { 1 } else { 2 })?;
+    s.w32(s.part(to, 36, 20), 0)?;
+    s.w32(s.part(to, 40, 24), 0)?;
+    s.w32(s.part(to, 44, 28), s.id() & !3)?;
+    s.wp(s.part(to, 48, 32), heap)?;
+    Ok(1)
+}
+pub fn Heap32First<S: Sys>(s: &S, to: u64, process: u64, heap: u64) -> Answer {
+    if s.rp(to)? != if s.small(to) { 36 } else { 56 } { return fail(s, 24); }
+    if process & 0xFFFFFFFF != 0 && process & 0xFFFFFFFF != s.id() & !3 { return fail(s, ERROR_BAD_PARAMETER); }
+    heap_entry(s, to, heap, 0)
+}
+pub fn Heap32Next<S: Sys>(s: &S, to: u64) -> Answer {
+    let (at, heap) = (s.rp(s.part(to, 16, 8))?, s.rp(s.part(to, 48, 32))?);
+    heap_entry(s, to, heap, at)
+}
+/// Toolhelp32ReadProcessMemory: of this process, 0, or another by its number.
+pub fn Toolhelp32ReadProcessMemory<S: Sys>(s: &S, process: u64, from: u64, to: u64, size: u64, got: u64) -> Answer {
+    let id = process & 0xFFFFFFFF;
+    if id == 0 || id == s.id() & !3 { return crate::k_base::ReadProcessMemory(s, object::THIS_PROCESS, from, to, size, got); }
+    let h = crate::k_base::OpenProcess(s, 0x10, 0, id)?;
+    if h == 0 { return Ok(0); }
+    let r = crate::k_base::ReadProcessMemory(s, h, from, to, size, got);
+    object::close(s, h);
+    r
+}
+/// HeapSummary: HEAP_SUMMARY has its size and, of a pointer's size each, what is allocated, committed, reserved, and the most
+/// that is reserved.
+pub fn HeapSummary<S: Sys>(s: &S, h: u64, _flags: u64, to: u64) -> Answer {
+    let Some(heap) = heap::of(s, h) else { return fail(s, ERROR_BAD_HANDLE); };
+    let word = s.word(to);
+    if s.r32(to)? != 5 * word { return fail(s, ERROR_BAD_PARAMETER); }
+    let (mut used, mut all, mut at) = (0u64, 0u64, 0u64);
+    while let Some((next, size, busy, _)) = heap::walk(s, heap, at) { if busy { used += size; } all += size + 16; at = next; }
+    s.wp(to + word, used)?;
+    s.wp(to + 2 * word, all)?;
+    s.wp(to + 3 * word, all)?;
+    s.wp(to + 4 * word, all)?;
+    Ok(1)
+}
+
+// Threads of a process and modules by address, for ntdll.
+
+/// NtGetNextThread: a handle of the thread after this one, or the first for none. Of this process alone.
+pub fn NtGetNextThread<S: Sys>(s: &S, process: u64, thread: u64, _access: u64, _attributes: u64, flags: u64, to: u64) -> Answer {
+    if flags & 0xFFFFFFFF != 0 { return Ok(0xC000000D); }
+    s.span(to, 8, WRITE)?;
+    if process != object::THIS_PROCESS {
+        match object::get(s, process, object::PROCESS_OBJECT) { Ok(o) => if crate::peers::peer(o) || peek(o + object::NUMBER) != s.id() & !3 { return Ok(ACCESS_DENIED); }, Err(e) => return Ok(e) }
+    }
+    let mut t = s.p(THREADS);
+    if thread != 0 {
+        let o = match object::get(s, thread, object::THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
+        while t != 0 && peek(t + OWN_OBJECT) != o { t = peek(t + NEXT_THREAD); }
+        if t != 0 { t = peek(t + NEXT_THREAD); }
+    }
+    // STATUS_NO_MORE_ENTRIES.
+    if t == 0 { return Ok(0x8000001A); }
+    match object::open(s, peek(t + OWN_OBJECT)) { Ok(h) => { s.w64(to, h)?; Ok(SUCCESS) } Err(_) => Ok(NO_MEMORY) }
+}
+/// LdrFindEntryForAddress: the loader's entry of the module that an address is in.
+pub fn LdrFindEntryForAddress<S: Sys>(s: &S, at: u64, to: u64) -> Answer {
+    let Some(m) = crate::module::containing(s, at) else { return Ok(0xC0000135); };
+    let entry = peek(m + if s.narrow() { crate::module::LINKS32 } else { crate::module::LINKS });
+    if entry == 0 { return Ok(0xC0000135); }
+    s.wp(to, entry)?;
+    Ok(SUCCESS)
+}
+
+// Packages by their names: `Name_Version_Architecture_ResourceId_PublisherId` in full, `Name_PublisherId` for a family, and
+// `Family!Application` for an application. A program of Mast's has none, and none is installed.
+
+const NO_PACKAGE: u64 = 15700;
+const ROOM: u64 = 122;
+/// A text for a program, whose length with its zero is at `count`.
+fn give_counted<S: Sys>(s: &S, w: Wide, count: u64, to: u64) -> Answer {
+    let room = s.r32(count)?;
+    s.w32(count, w.count + 1)?;
+    if room <= w.count { return Ok(ROOM); }
+    if to == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    s.give_wide(to, w)?;
+    Ok(0)
+}
+/// The `i`th part of a name between `_`, and how many there are.
+fn part_of(w: Wide, i: u64) -> Wide { let (mut rest, mut k) = (w, 0u64); while k < i { rest = rest.from(rest.find(95) + 1); k += 1; } rest.first(rest.find(95)) }
+fn parts(w: Wide) -> u64 { let (mut i, mut n) = (0u64, 1u64); while i < w.count { if w.get(i) == 95 { n += 1; } i += 1; } n }
+pub fn PackageFamilyNameFromFullName<S: Sys>(s: &S, full: u64, count: u64, to: u64) -> Answer {
+    if full == 0 || count == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let w = s.wide(full)?;
+    if parts(w) != 5 || part_of(w, 0).count == 0 || part_of(w, 4).count != 13 { return Ok(ERROR_BAD_PARAMETER); }
+    let mut b = Buffer::new(s);
+    b.wide(part_of(w, 0));
+    b.unit(95);
+    b.wide(part_of(w, 4));
+    give_counted(s, b.done(), count, to)
+}
+pub fn PackageNameAndPublisherIdFromFamilyName<S: Sys>(s: &S, family: u64, name_count: u64, name: u64, count: u64, to: u64) -> Answer {
+    if family == 0 || name_count == 0 || count == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let w = s.wide(family)?;
+    if parts(w) != 2 || part_of(w, 0).count == 0 || part_of(w, 1).count != 13 { return Ok(ERROR_BAD_PARAMETER); }
+    let a = give_counted(s, part_of(w, 0), name_count, name)?;
+    let b = give_counted(s, part_of(w, 1), count, to)?;
+    Ok(if a != 0 { a } else { b })
+}
+pub fn FormatApplicationUserModelId<S: Sys>(s: &S, family: u64, application: u64, count: u64, to: u64) -> Answer {
+    if family == 0 || application == 0 || count == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let (f, a) = (s.wide(family)?, s.wide(application)?);
+    if parts(f) != 2 || a.count == 0 || a.find(33) != a.count { return Ok(ERROR_BAD_PARAMETER); }
+    let mut b = Buffer::new(s);
+    b.wide(f);
+    b.unit(33);
+    b.wide(a);
+    give_counted(s, b.done(), count, to)
+}
+pub fn ParseApplicationUserModelId<S: Sys>(s: &S, id: u64, family_count: u64, family: u64, count: u64, to: u64) -> Answer {
+    if id == 0 || family_count == 0 || count == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let w = s.wide(id)?;
+    let n = w.find(33);
+    if n + 1 >= w.count || parts(w.first(n)) != 2 { return Ok(15703); }
+    let a = give_counted(s, w.first(n), family_count, family)?;
+    let b = give_counted(s, w.from(n + 1), count, to)?;
+    Ok(if a != 0 { a } else { b })
+}
+/// FindPackagesByPackageFamily: a family has none, which is no error.
+pub fn FindPackagesByPackageFamily<S: Sys>(s: &S, family: u64, _filters: u64, count: u64, _names: u64, length: u64, _to: u64, _properties: u64) -> Answer {
+    if family == 0 || count == 0 || length == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    s.wide(family)?;
+    s.w32(count, 0)?;
+    s.w32(length, 0)?;
+    Ok(0)
+}
+/// GetPackageId, of a process.
+pub fn GetPackageId<S: Sys>(s: &S, _process: u64, length: u64, _to: u64) -> Answer { if length == 0 { return Ok(ERROR_BAD_PARAMETER); } s.r32(length)?; Ok(NO_PACKAGE) }
+
+// AppPolicy: what a program of no package may do, each a number of the policy's enumeration.
+
+/// AppPolicyClrCompat_Other.
+pub fn AppPolicyGetClrCompat<S: Sys>(s: &S, _token: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(0) }
+/// AppPolicyCreateFileAccess_Full.
+pub fn AppPolicyGetCreateFileAccess<S: Sys>(s: &S, _token: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(0) }
+/// AppPolicyLifecycleManagement_Unmanaged.
+pub fn AppPolicyGetLifecycleManagement<S: Sys>(s: &S, _token: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(0) }
+/// AppPolicyMediaFoundationCodecLoading_All.
+pub fn AppPolicyGetMediaFoundationCodecLoading<S: Sys>(s: &S, _token: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(0) }
+/// AppPolicyShowDeveloperDiagnostic_ShowUI.
+pub fn AppPolicyGetShowDeveloperDiagnostic<S: Sys>(s: &S, _token: u64, to: u64) -> Answer { s.w32(to, 1)?; Ok(0) }
+/// AppPolicyWindowingModel_ClassicDesktop.
+pub fn AppPolicyGetWindowingModel<S: Sys>(s: &S, _token: u64, to: u64) -> Answer { s.w32(to, 2)?; Ok(0) }
+
+// Other forms of what other modules have.
+
+pub fn SetStdHandleEx<S: Sys>(s: &S, which: u64, h: u64, old: u64) -> Answer {
+    if old != 0 { let was = crate::k_files::GetStdHandle(s, which)?; s.wp(old, was)?; }
+    crate::k_files::SetStdHandle(s, which, h)
+}
+/// SetEnvironmentStrings: the whole environment, texts `name=value` each with a zero and one more at the end.
+fn set_environment<S: Sys>(s: &S, all: Wide) -> Answer {
+    // What there is goes first.
+    let old = Wide { at: crate::process::environment(s), count: peek(s.p(PARAMETERS) + 0x3F0) / 2 };
+    let old = keep_wide(old);
+    let mut i = 0u64;
+    while i < old.count && old.get(i) != 0 {
+        let one = old.from(i).first(old.from(i).find(0));
+        // The names that begin with `=` are the drives' folders, and stay.
+        let n = one.find(61);
+        if n != 0 { crate::k_base::set_variable(s, one.first(n), None)?; }
+        i += one.count + 1;
+    }
+    give_back(old.at);
+    i = 0;
+    while i < all.count && all.get(i) != 0 {
+        let one = all.from(i).first(all.from(i).find(0));
+        let n = one.find(61);
+        if n != 0 && n < one.count { crate::k_base::set_variable(s, one.first(n), Some(one.from(n + 1)))?; }
+        i += one.count + 1;
+    }
+    Ok(1)
+}
+/// How many units a list of texts has, up to its second zero.
+fn list_length<S: Sys>(s: &S, at: u64, unit: u64) -> Answer { let mut n = 0u64; loop { let k = s.length(at + unit * n, unit)?; if k == 0 { return Ok(n); } n += k + 1; } }
+pub fn SetEnvironmentStringsW<S: Sys>(s: &S, at: u64) -> Answer { let n = list_length(s, at, 2)?; let w = s.units(at, n)?; set_environment(s, w) }
+pub fn SetEnvironmentStringsA<S: Sys>(s: &S, at: u64) -> Answer {
+    let n = list_length(s, at, 1)?;
+    if n == 0 { return set_environment(s, Wide { at: 0, count: 0 }); }
+    let w = text::widen(s, text::ANSI, s.span(at, n, READ)?, n).0;
+    set_environment(s, w)
+}
+/// BuildCommDCBAndTimeouts: the text may have TO=ON, a limit of 60 seconds for each write, or TO=OFF, none.
+fn with_timeouts<S: Sys>(s: &S, done: u64, w: Wide, times: u64) -> Answer {
+    if done == 0 { return Ok(0); }
+    let p = s.span(times, 20, WRITE)?;
+    fill(p, 0, 20);
+    let mut i = 0u64;
+    while i < w.count { if w.from(i).starts(b"to=on") { poke32(p + 16, 60000); } i += 1; }
+    Ok(1)
+}
+pub fn BuildCommDCBAndTimeoutsW<S: Sys>(s: &S, at: u64, dcb: u64, times: u64) -> Answer { let r = crate::k_files::BuildCommDCBW(s, at, dcb)?; let w = s.wide(at)?; with_timeouts(s, r, w, times) }
+pub fn BuildCommDCBAndTimeoutsA<S: Sys>(s: &S, at: u64, dcb: u64, times: u64) -> Answer { let r = crate::k_files::BuildCommDCBA(s, at, dcb)?; let w = narrow_in(s, at)?; with_timeouts(s, r, w, times) }
+/// QueueUserAPC2. Partial: QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC 1, which would come at once, comes at the next alertable wait
+/// too, and QUEUE_USER_APC_CALLBACK_DATA_CONTEXT isn't given.
+pub fn QueueUserAPC2<S: Sys>(s: &S, function: u64, h: u64, data: u64, flags: u64) -> Answer { if flags & 0xFFFFFFFE != 0 { return fail(s, ERROR_BAD_PARAMETER); } crate::k_base::QueueUserAPC(s, function, h, data) }
+pub fn UnmapViewOfFileEx<S: Sys>(s: &S, at: u64, _flags: u64) -> Answer { crate::k_base::UnmapViewOfFile(s, at) }
+pub fn MapViewOfFileExNuma<S: Sys>(s: &S, h: u64, access: u64, high: u64, low: u64, size: u64, at: u64, _node: u64) -> Answer { crate::k_base::MapViewOfFileEx(s, h, access, high & 0xFFFFFFFF, low, size, at) }
+pub fn MapViewOfFileFromApp<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64) -> Answer { crate::k_base::MapViewOfFileEx(s, h, access, offset >> 32, offset & 0xFFFFFFFF, size, 0) }
+pub fn CreateFileMappingFromApp<S: Sys>(s: &S, h: u64, security: u64, protect: u64, size: u64, name: u64) -> Answer { crate::k_base::CreateFileMappingW(s, h, security, protect, size >> 32, size & 0xFFFFFFFF, name) }
+pub fn CreateFileMappingNumaW<S: Sys>(s: &S, h: u64, security: u64, protect: u64, high: u64, low: u64, name: u64, _node: u64) -> Answer { crate::k_base::CreateFileMappingW(s, h, security, protect, high, low, name) }
+pub fn CreateFileMappingNumaA<S: Sys>(s: &S, h: u64, security: u64, protect: u64, high: u64, low: u64, name: u64, _node: u64) -> Answer { crate::k_base::CreateFileMappingA(s, h, security, protect, high, low, name) }
+pub fn IsBadHugeReadPtr<S: Sys>(s: &S, at: u64, size: u64) -> Answer { crate::k_memory::IsBadReadPtr(s, at, size) }
+pub fn IsBadHugeWritePtr<S: Sys>(s: &S, at: u64, size: u64) -> Answer { crate::k_memory::IsBadWritePtr(s, at, size) }
+/// Memory for what a function of another module gives, which like all that it gets is the program's.
+fn room<S: Sys>(s: &S, size: u64) -> Answer { let at = crate::process::guest_keep(s, size); if at == 0 { Err(Fault::Access(0, 1)) } else { Ok(at) } }
+/// The pointer that a function left there, or 0 if it failed.
+fn taken<S: Sys>(s: &S, place: u64, r: Answer) -> Answer { let v = s.rp(place)?; free_guest(s, place); Ok(if r? == 0 { 0 } else { v }) }
+/// RegisterWaitForSingleObjectEx and SetTimerQueueTimer: the older forms, which give the handle.
+pub fn RegisterWaitForSingleObjectEx<S: Sys>(s: &S, h: u64, function: u64, context: u64, time: u64, flags: u64) -> Answer {
+    let place = room(s, 8)?;
+    let r = crate::pool::RegisterWaitForSingleObject(s, place, h, function, context, time, flags);
+    taken(s, place, r)
+}
+pub fn SetTimerQueueTimer<S: Sys>(s: &S, queue: u64, function: u64, context: u64, due: u64, period: u64, _io: u64) -> Answer {
+    let place = room(s, 8)?;
+    let r = crate::pool::CreateTimerQueueTimer(s, place, queue, function, context, due, period, 0);
+    taken(s, place, r)
+}
+pub fn CancelTimerQueueTimer<S: Sys>(s: &S, queue: u64, timer: u64) -> Answer { crate::pool::DeleteTimerQueueTimer(s, queue, timer, 0) }
+/// CreateFile3: CREATEFILE3_EXTENDED_PARAMETERS begins as CREATEFILE2_EXTENDED_PARAMETERS. The two later fields aren't used.
+pub fn CreateFile3<S: Sys>(s: &S, name: u64, access: u64, share: u64, how: u64, extended: u64) -> Answer { crate::k_files::CreateFile2(s, name, access, share, how, extended) }
+/// DeleteFile2 and RemoveDirectory2: DELETE_FILE_FLAG_ and DIRECTORY_FLAGS_ ask for what is done anyway.
+pub fn DeleteFile2W<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { crate::k_files::DeleteFileW(s, name) }
+pub fn DeleteFile2A<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { crate::k_files::DeleteFileA(s, name) }
+pub fn RemoveDirectory2W<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { crate::k_files::RemoveDirectoryW(s, name) }
+pub fn RemoveDirectory2A<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { crate::k_files::RemoveDirectoryA(s, name) }
+/// CreateDirectory2: makes a folder and gives a handle to it.
+fn folder_opened<S: Sys>(s: &S, name: Wide, access: u64, share: u64) -> Answer {
+    let name = keep_wide(name);
+    let made = crate::k_files::create_folder(s, name)?;
+    // FILE_FLAG_BACKUP_SEMANTICS opens a folder.
+    let r = if made == 0 { Ok(0xFFFFFFFFFFFFFFFF) } else { crate::k_files::create_file(s, name, access, share, 3, 0x02000000) };
+    give_back(name.at);
+    r
+}
+pub fn CreateDirectory2W<S: Sys>(s: &S, name: u64, access: u64, share: u64, _flags: u64, _security: u64) -> Answer { let w = s.wide(name)?; folder_opened(s, w, access, share) }
+pub fn CreateDirectory2A<S: Sys>(s: &S, name: u64, access: u64, share: u64, _flags: u64, _security: u64) -> Answer { let w = narrow_in(s, name)?; folder_opened(s, w, access, share) }
+/// ReadDirectoryChangesExW. Partial: ReadDirectoryNotifyInformation 1, which is what ReadDirectoryChangesW gives, and not the
+/// extended form, 2.
+pub fn ReadDirectoryChangesExW<S: Sys>(s: &S, h: u64, to: u64, size: u64, below: u64, filter: u64, got: u64, overlapped: u64, routine: u64, class: u64) -> Answer {
+    if class & 0xFFFFFFFF != 1 { return fail(s, 50); }
+    crate::changes::ReadDirectoryChangesW(s, h, to, size, below, filter, got, overlapped, routine)
+}
+pub fn GetFirmwareEnvironmentVariableExW<S: Sys>(s: &S, name: u64, guid: u64, to: u64, size: u64, _attributes: u64) -> Answer { crate::k_process::GetFirmwareEnvironmentVariableW(s, name, guid, to, size) }
+pub fn GetFirmwareEnvironmentVariableExA<S: Sys>(s: &S, name: u64, guid: u64, to: u64, size: u64, _attributes: u64) -> Answer { crate::k_process::GetFirmwareEnvironmentVariableA(s, name, guid, to, size) }
+
+// The machine and the process.
+
+/// GetProcessVersion: the version of Windows that the program's image names, the major number above.
+pub fn GetProcessVersion<S: Sys>(s: &S, process: u64) -> Answer {
+    let id = process & 0xFFFFFFFF;
+    if id != 0 && id != s.id() & !3 { return Ok(10 << 16); }
+    let image = crate::module::image(crate::module::nth(s, 0));
+    let nt = image.field(s, 60).unwrap_or(0);
+    let v = image.field(s, nt + 24 + 48).unwrap_or(10);
+    Ok((v & 0xFFFF) << 16 | (v >> 16) & 0xFFFF)
+}
+fn is_process<S: Sys>(s: &S, h: u64) -> Result<(), u64> { if h == object::THIS_PROCESS { return Ok(()); } match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => Ok(()), Err(e) => Err(e) } }
+pub fn IsProcessCritical<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if let Err(e) = is_process(s, h) { return refuse(s, e); } s.w32(to, 0)?; Ok(1) }
+pub fn QueryProcessAffinityUpdateMode<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if let Err(e) = is_process(s, h) { return refuse(s, e); } s.want32(to, 0)?; Ok(1) }
+/// SetProcessAffinityUpdateMode: there is one group of processors, so none is ever added that the mode would tell of.
+pub fn SetProcessAffinityUpdateMode<S: Sys>(s: &S, h: u64, flags: u64) -> Answer { if let Err(e) = is_process(s, h) { return refuse(s, e); } if flags & 0xFFFFFFFE != 0 { return fail(s, ERROR_BAD_PARAMETER); } Ok(1) }
+/// GetDevicePowerState: a device that a program has a handle of is on.
+pub fn GetDevicePowerState<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if let Err(e) = object::any(s, h) { return refuse(s, e); } s.w32(to, 1)?; Ok(1) }
+/// GetSystemRegistryQuota: the most that the registry may have, and what it has. Partial: a number for the second.
+pub fn GetSystemRegistryQuota<S: Sys>(s: &S, most: u64, used: u64) -> Answer { s.want32(most, 0x7FFFFFFF)?; s.want32(used, 0x2000000)?; Ok(1) }
+/// GetSystemFileCacheSize: no limit that a program set.
+pub fn GetSystemFileCacheSize<S: Sys>(s: &S, low: u64, high: u64, flags: u64) -> Answer { s.wp(low, 0x100000)?; s.wp(high, 0x40000000)?; s.w32(flags, 0)?; Ok(1) }
+pub fn GetNumaAvailableMemoryNodeEx<S: Sys>(s: &S, node: u64, to: u64) -> Answer {
+    if node & 0xFFFF != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let place = room(s, 64)?;
+    s.w32(place, 64)?;
+    let r = crate::k_base::GlobalMemoryStatusEx(s, place);
+    let free = s.r64(place + 16)?;
+    free_guest(s, place);
+    s.w64(to, free)?;
+    r
+}
+pub fn GetNumaAvailableMemoryNode<S: Sys>(s: &S, node: u64, to: u64) -> Answer { GetNumaAvailableMemoryNodeEx(s, node & 0xFF, to) }
+pub fn GetNumaNodeNumberFromHandle<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if let Err(e) = object::get(s, h, object::FILE) { return refuse(s, e); } s.w16(to, 0)?; Ok(1) }
+pub fn GetNumaProximityNode<S: Sys>(s: &S, id: u64, to: u64) -> Answer { if id & 0xFFFFFFFF != 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w8(to, 0)?; Ok(1) }
+pub fn GetNumaProximityNodeEx<S: Sys>(s: &S, id: u64, to: u64) -> Answer { if id & 0xFFFFFFFF != 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w16(to, 0)?; Ok(1) }
+/// QueryThreadpoolStackInformation: TP_POOL_STACK_INFORMATION has what is reserved and what is committed. The other sets
+/// it. Partial: a pool's threads keep the program's size.
+pub fn QueryThreadpoolStackInformation<S: Sys>(s: &S, _pool: u64, to: u64) -> Answer { s.wp(to, 0x100000)?; s.wp(to + s.word(to), 0x1000)?; Ok(1) }
+pub fn SetThreadpoolStackInformation<S: Sys>(s: &S, _pool: u64, from: u64) -> Answer { s.rp(from)?; Ok(1) }
+/// GetMachineTypeAttributes: MACHINE_ATTRIBUTES' UserEnabled 1, KernelEnabled 2 and Wow64Container 4.
+pub fn GetMachineTypeAttributes<S: Sys>(s: &S, machine: u64, to: u64) -> Answer { s.w32(to, match machine & 0xFFFF { 0x8664 => 3, 0x14C => 5, _ => 0 })?; Ok(0) }
+/// IsNativeVhdBoot: Windows didn't start from a virtual disk's file.
+pub fn IsNativeVhdBoot<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
+pub fn AreShortNamesEnabled<S: Sys>(s: &S, _h: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
+/// QueryIoRingCapabilities: IORING_CAPABILITIES says IORING_VERSION_INVALID and no room, for rings there are none of.
+pub fn QueryIoRingCapabilities<S: Sys>(s: &S, to: u64) -> Answer { s.clear(to, 16)?; Ok(0) }
+/// GetApplicationRecoveryCallback: S_FALSE and nothing for a process that registered none, as others can't be read.
+pub fn GetApplicationRecoveryCallback<S: Sys>(s: &S, _process: u64, function: u64, parameter: u64, ping: u64, flags: u64) -> Answer { s.wantp(function, 0)?; s.wantp(parameter, 0)?; s.want32(ping, 0)?; s.want32(flags, 0)?; Ok(1) }
+/// ApplicationRecoveryInProgress: no recovery is ever under way: E_FAIL.
+pub fn ApplicationRecoveryInProgress<S: Sys>(s: &S, to: u64) -> Answer { s.want32(to, 0)?; Ok(0x80004005) }
+
+/// EnumDeviceDrivers: no driver of Windows' is there to be named.
+pub fn K32EnumDeviceDrivers<S: Sys>(s: &S, _to: u64, _size: u64, need: u64) -> Answer { s.w32(need, 0)?; Ok(1) }
+
+// Names of files and computers.
+
+/// CheckNameLegalDOS8Dot3: whether a name has at most 8 units and 3 after a point, all of them such as DOS has. The name in
+/// the OEM code page goes to `to`, and whether it has blanks to `blanks`.
+fn legal<S: Sys>(s: &S, w: Wide, to: u64, room: u64, blanks: u64, legal: u64) -> Answer {
+    let point = w.find(46);
+    let (head, tail) = (w.first(point), w.from(point + 1));
+    let mut good = head.count != 0 && head.count <= 8 && tail.count <= 3 && tail.find(46) == tail.count && !(point < w.count && tail.count == 0);
+    let mut blank = false;
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 32 { blank = true; }
+        for bad in b"\"*+,/:;<=>?[\\]|".iter() { if c == *bad as u64 { good = false; } }
+        if c < 32 { good = false; }
+        i += 1;
+    }
+    if to != 0 {
+        let (at, n, lost) = text::narrow(s, text::OEM, w, 63);
+        if lost { good = false; }
+        if n >= room & 0xFFFFFFFF { return fail(s, ROOM); }
+        if good { s.give(to, at, n)?; s.w8(to + n, 0)?; }
+    }
+    if good { s.want32(blanks, bool_of(blank))?; }
+    s.w32(legal, bool_of(good))?;
+    Ok(1)
+}
+pub fn CheckNameLegalDOS8Dot3W<S: Sys>(s: &S, name: u64, to: u64, room: u64, blanks: u64, out: u64) -> Answer { let w = s.wide(name)?; legal(s, w, to, room, blanks, out) }
+pub fn CheckNameLegalDOS8Dot3A<S: Sys>(s: &S, name: u64, to: u64, room: u64, blanks: u64, out: u64) -> Answer { let w = narrow_in(s, name)?; legal(s, w, to, room, blanks, out) }
+/// DnsHostnameToComputerName: the first label's first 15 units in capitals. The size counts the zero if there isn't room.
+fn computer_name<S: Sys>(s: &S, w: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    let label = w.first(w.find(46)).first(15);
+    if label.count == 0 { return fail(s, 123); }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < label.count { b.unit(text::upper(label.get(i))); i += 1; }
+    let w = b.done();
+    let room = s.r32(size)?;
+    if to == 0 || room <= w.count { s.w32(size, w.count + 1)?; return fail(s, 234); }
+    let n = if narrow { crate::k_base::put_narrow(s, to, room, w)? } else { crate::k_base::put_wide(s, to, room, w)? };
+    s.w32(size, n)?;
+    Ok(1)
+}
+pub fn DnsHostnameToComputerNameW<S: Sys>(s: &S, name: u64, to: u64, size: u64) -> Answer { let w = s.wide(name)?; computer_name(s, w, to, size, false) }
+pub fn DnsHostnameToComputerNameA<S: Sys>(s: &S, name: u64, to: u64, size: u64) -> Answer { let w = narrow_in(s, name)?; computer_name(s, w, to, size, true) }
+/// EnumerateLocalComputerNames: PrimaryComputerName 0, AlternateComputerNames 1 or AllComputerNames 2: a list with a zero more.
+fn local_names<S: Sys>(s: &S, kind: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    if kind & 0xFFFFFFFF > 2 || size == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let place = guest_wide(s, ascii(s, b"0123456789012345678901234567890123456789012345678901234567890123"))?;
+    if place == 0 { return Ok(8); }
+    let count = room(s, 8)?;
+    s.w32(count, 64)?;
+    let mut b = Buffer::new(s);
+    if kind & 0xFFFFFFFF != 1 && crate::k_base::GetComputerNameExW(s, 3, place, count)? != 0 { b.wide(s.wide(place)?); b.unit(0); }
+    free_guest(s, place);
+    free_guest(s, count);
+    b.unit(0);
+    let w = b.done();
+    let room = s.r32(size)?;
+    s.w32(size, w.count)?;
+    if room < w.count || to == 0 { return Ok(234); }
+    if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); s.give(to, at, n)?; } else { s.give(to, w.at, 2 * w.count)?; }
+    Ok(0)
+}
+pub fn EnumerateLocalComputerNamesW<S: Sys>(s: &S, kind: u64, _flags: u64, to: u64, size: u64) -> Answer { local_names(s, kind, to, size, false) }
+pub fn EnumerateLocalComputerNamesA<S: Sys>(s: &S, kind: u64, _flags: u64, to: u64, size: u64) -> Answer { local_names(s, kind, to, size, true) }
+
+/// GetDiskSpaceInformation: DISK_SPACE_INFORMATION counts in units of allocation, of all and of the caller, and says how many
+/// sectors one has and how many bytes a sector has.
+fn disk_space<S: Sys>(s: &S, root: u64, to: u64, narrow: bool) -> Answer {
+    let p = s.span(to, 96, WRITE)?;
+    let b = room(s, 24)?;
+    let r = if narrow { crate::k_files::GetDiskFreeSpaceExA(s, root, b, b + 8, b + 16)? } else { crate::k_files::GetDiskFreeSpaceExW(s, root, b, b + 8, b + 16)? };
+    let unit = 4096u64;
+    let (mine, all, free) = (s.r64(b)? / unit, s.r64(b + 8)? / unit, s.r64(b + 16)? / unit);
+    free_guest(s, b);
+    if r == 0 { return Ok(0x80070000 | last_error(s) & 0xFFFF); }
+    fill(p, 0, 96);
+    // ActualTotal, ActualAvailable, ActualPoolUnavailable; the caller's three; what is used and what is reserved in five.
+    poke(p, all);
+    poke(p + 8, free);
+    poke(p + 24, all);
+    poke(p + 32, mine);
+    poke(p + 48, all - free);
+    poke32(p + 88, 8);
+    poke32(p + 92, 512);
+    Ok(0)
+}
+pub fn GetDiskSpaceInformationW<S: Sys>(s: &S, root: u64, to: u64) -> Answer { disk_space(s, root, to, false) }
+pub fn GetDiskSpaceInformationA<S: Sys>(s: &S, root: u64, to: u64) -> Answer { disk_space(s, root, to, true) }
+
+// Contexts with extended state, by the functions before `InitializeContext`. CONTEXT_EX comes after the CONTEXT: for the whole,
+// for the CONTEXT and for the extended state each an offset from it and a length.
+
+fn context_of<S: Sys>(s: &S, ex: u64) -> Answer { Ok(ex.wrapping_add(signed32(s.r32(ex + 8)?))) }
+pub fn GetEnabledExtendedFeatures<S: Sys>(s: &S, mask: u64) -> Answer { Ok(crate::k_process::GetEnabledXStateFeatures(s)? & mask) }
+pub fn GetExtendedContextLength<S: Sys>(s: &S, flags: u64, length: u64) -> Answer {
+    let e = last_error(s);
+    let at = room(s, 8)?;
+    crate::k_process::InitializeContext(s, 0, flags, 0, at)?;
+    set_last_error(s, e);
+    let n = s.r32(at)?;
+    free_guest(s, at);
+    s.w32(length, n)?;
+    Ok(1)
+}
+/// InitializeExtendedContext: `out` gets the CONTEXT_EX. Partial: for flags without extended state there is none, and it fails.
+pub fn InitializeExtendedContext<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64) -> Answer {
+    if flags & 0x40 == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (size, at) = (room(s, 8)?, room(s, 8)?);
+    s.w32(size, 0x10000)?;
+    let r = crate::k_process::InitializeContext(s, buffer, flags, at, size);
+    free_guest(s, size);
+    let at = taken(s, at, r)?;
+    if at == 0 { return Ok(0); }
+    let whole = if s.narrow() { crate::narrow_exception::CONTEXT_SIZE } else { 1232 };
+    s.wp(out, at + whole)?;
+    Ok(1)
+}
+pub fn LocateExtendedFeature<S: Sys>(s: &S, ex: u64, feature: u64, length: u64) -> Answer { let c = context_of(s, ex)?; crate::k_process::LocateXStateFeature(s, c, feature, length) }
+pub fn LocateLegacyContext<S: Sys>(s: &S, ex: u64, length: u64) -> Answer { s.want32(length, s.r32(ex + 12)?)?; context_of(s, ex) }
+pub fn SetExtendedFeaturesMask<S: Sys>(s: &S, ex: u64, mask: u64) -> Answer { let c = context_of(s, ex)?; crate::k_process::SetXStateFeaturesMask(s, c, mask)?; Ok(0) }
+pub fn GetExtendedFeaturesMask<S: Sys>(s: &S, ex: u64) -> Answer { let c = context_of(s, ex)?; let at = room(s, 8)?; crate::k_process::GetXStateFeaturesMask(s, c, at)?; let v = s.r64(at)?; free_guest(s, at); Ok(v) }
+pub fn CopyExtendedContext<S: Sys>(s: &S, to: u64, flags: u64, from: u64) -> Answer { let (a, b) = (context_of(s, to)?, context_of(s, from)?); crate::k_process::CopyContext(s, a, flags, b) }

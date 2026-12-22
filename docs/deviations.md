@@ -12,3 +12,6 @@
 | `SHGetDesktopFolder` | The desktop's `IShellFolder` | `E_NOTIMPL` | The shell's namespace isn't there |
 | The `WNet` functions | Network connections | No network and no connections | The Mac mounts shares itself |
 | User-mode scheduling | `EnterUmsSchedulingMode` and its kin | `ERROR_NOT_SUPPORTED` | Windows 11 has the same answer |
+| `RichEdit20A`, `RichEdit20W` and `RICHEDIT` | From `riched20.dll` and `riched32.dll` of different versions | One implementation, after the pages for version 4.1, but for the ends of paragraphs (CR LF in `RICHEDIT`) and ANSI text in `RICHEDIT` and `RichEdit20A` | Programs tell them apart by little else |
+| Tables in rich edit controls | Cells with borders, each with paragraphs of its own | A row is one paragraph with its cells at tabs | Licences only need them to be read |
+| `EM_SETUNDOLIMIT`, `EM_UNDO` with embedded objects | Objects come back too | Nothing is undone while the text has an object | A change doesn't keep references to objects |

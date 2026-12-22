@@ -18,6 +18,9 @@ OutputDebugStringW void(wstr) implemented
 OutputDebugStringA void(str) implemented
 
 module k_base winbase
+SetProcessDEPPolicy bool(u32) implemented
+GetProcessDEPPolicy bool(handle,ptr,ptr) implemented
+GetSystemDEPPolicy i32() implemented
 FormatMessageW u32(u32,ptr,u32,u32,ptr,u32,ptr) partial
 FormatMessageA u32(u32,ptr,u32,u32,ptr,u32,ptr) partial
 SetThreadAffinityMask u64(handle,u64) partial
@@ -220,6 +223,7 @@ SetFilePointer u32(handle,u32,ptr,u32) implemented
 GetFileSizeEx bool(handle,ptr) implemented
 GetFileSize u32(handle,ptr) implemented
 SetEndOfFile bool(handle) implemented
+SetFileValidData bool(handle,i64) implemented
 GetFileType u32(handle) implemented
 LockFile bool(handle,u32,u32,u32,u32) partial
 UnlockFile bool(handle,u32,u32,u32,u32) partial
@@ -259,7 +263,6 @@ GetShortPathNameW u32(wstr,ptr,u32) partial
 GetTempPathW u32(u32,ptr) implemented
 GetTempPathA u32(u32,ptr) implemented
 GetTempPath2W u32(u32,ptr) implemented
-GetTempPath2A u32(u32,ptr) implemented
 GetTempFileNameW u32(wstr,wstr,u32,ptr) implemented
 GetTempFileNameA u32(str,str,u32,ptr) implemented
 GetDriveTypeW u32(wstr) implemented
@@ -284,6 +287,7 @@ CancelIo bool(handle) implemented
 CancelIoEx bool(handle,ptr) implemented
 
 module k_files winbase
+SetSearchPathMode bool(u32) partial
 GetShortPathNameA u32(str,ptr,u32) partial
 CopyFileW bool(wstr,wstr,bool) implemented
 CopyFileA bool(str,str,bool) implemented
@@ -458,6 +462,10 @@ GetFileVersionInfoExW bool(u32,wstr,u32,u32,ptr) partial
 VerQueryValueW bool(ptr,wstr,ptr,ptr) implemented
 VerQueryValueA bool(ptr,str,ptr,ptr) partial
 
+module icons libloaderapi2
+LoadStringW i32(handle,u32,ptr,i32) implemented
+LoadStringA i32(handle,u32,ptr,i32) implemented
+
 # What kernelbase leads on to ntdll.
 HeapAlloc = ntdll.RtlAllocateHeap
 HeapFree = ntdll.RtlFreeHeap
@@ -519,6 +527,8 @@ MoveFileTransactedW bool(wstr,wstr,ptr,ptr,u32,handle) partial winbase
 DeleteFileTransactedW bool(wstr,handle) partial winbase
 FindFirstStreamW handle(wstr,u32,ptr,u32) implemented
 FindNextStreamW bool(handle,ptr) implemented
+FindFirstFileNameW handle(wstr,u32,ptr,ptr) partial
+FindNextFileNameW bool(handle,ptr,ptr) implemented
 
 module k_files ioapiset
 DeviceIoControl bool(handle,u32,ptr,u32,ptr,u32,ptr,ptr) partial
@@ -1181,3 +1191,460 @@ OpenProcessToken bool(handle,u32,ptr) partial processthreadsapi
 AdjustTokenPrivileges bool(handle,bool,ptr,u32,ptr,ptr) implemented
 LookupPrivilegeValueW bool(wstr,wstr,ptr) implemented winbase
 LookupPrivilegeValueA bool(str,str,ptr) implemented winbase
+
+module k_resources libloaderapi
+FindResourceExA ptr(handle,ptr,ptr,u16) implemented winbase
+EnumResourceTypesExA bool(handle,ptr,ptr,u32,u16) implemented
+EnumResourceLanguagesExA bool(handle,ptr,ptr,ptr,ptr,u32,u16) implemented
+
+module k_formats winnls
+EnumTimeFormatsW bool(ptr,u32,u32) implemented datetimeapi
+EnumTimeFormatsA bool(ptr,u32,u32) implemented
+EnumTimeFormatsEx bool(ptr,wstr,u32,ptr) implemented
+EnumDateFormatsW bool(ptr,u32,u32) implemented
+EnumDateFormatsA bool(ptr,u32,u32) implemented
+EnumDateFormatsExW bool(ptr,u32,u32) implemented
+EnumDateFormatsExA bool(ptr,u32,u32) implemented
+EnumDateFormatsExEx bool(ptr,wstr,u32,ptr) implemented
+GetCalendarInfoW i32(u32,u32,u32,ptr,i32,ptr) implemented
+GetCalendarInfoA i32(u32,u32,u32,ptr,i32,ptr) implemented
+GetCalendarInfoEx i32(wstr,u32,wstr,u32,ptr,i32,ptr) implemented
+EnumCalendarInfoW bool(ptr,u32,u32,u32) implemented
+EnumCalendarInfoA bool(ptr,u32,u32,u32) implemented
+EnumCalendarInfoExW bool(ptr,u32,u32,u32) implemented
+EnumCalendarInfoExA bool(ptr,u32,u32,u32) implemented
+EnumCalendarInfoExEx bool(ptr,wstr,u32,wstr,u32,ptr) implemented
+EnumUILanguagesW bool(ptr,u32,ptr) implemented
+EnumUILanguagesA bool(ptr,u32,ptr) implemented
+EnumSystemCodePagesW bool(ptr,u32) implemented
+EnumSystemCodePagesA bool(ptr,u32) implemented
+EnumSystemGeoID bool(u32,i32,ptr) partial
+EnumSystemGeoNames bool(u32,ptr,ptr) partial
+GetUserDefaultGeoName i32(ptr,i32) implemented
+GetGeoInfoEx i32(wstr,u32,ptr,i32) implemented
+SetUserGeoID bool(i32) partial
+SetUserGeoName bool(wstr) partial
+EnumSystemLanguageGroupsW bool(ptr,u32,ptr) implemented
+EnumSystemLanguageGroupsA bool(ptr,u32,ptr) implemented
+EnumLanguageGroupLocalesW bool(ptr,u32,u32,ptr) implemented
+EnumLanguageGroupLocalesA bool(ptr,u32,u32,ptr) implemented
+IsValidLanguageGroup bool(u32,u32) implemented
+IsValidUILanguage bool(u16) implemented -
+ConvertDefaultLocale u32(u32) implemented
+NotifyUILanguageChange bool(u32,wstr,wstr,u32,ptr) partial -
+FindNLSString i32(u32,u32,wstr,i32,wstr,i32,ptr) implemented
+FindStringOrdinal i32(u32,ptr,i32,ptr,i32,bool) implemented libloaderapi
+GetNLSVersion bool(u32,u32,ptr) implemented
+GetNLSVersionEx bool(u32,wstr,ptr) implemented
+IsValidNLSVersion u32(u32,wstr,ptr) implemented
+IsNLSDefinedString bool(u32,u32,ptr,ptr,i32) partial
+FoldStringA i32(u32,ptr,i32,ptr,i32) partial
+GetNumberFormatA i32(u32,u32,str,ptr,ptr,i32) implemented
+GetCurrencyFormatA i32(u32,u32,str,ptr,ptr,i32) implemented
+GetDurationFormat i32(u32,u32,ptr,u64,wstr,ptr,i32) implemented
+GetDurationFormatEx i32(wstr,u32,ptr,u64,wstr,ptr,i32) implemented
+GetStringScripts i32(u32,ptr,i32,ptr,i32) partial
+VerifyScripts bool(u32,ptr,i32,ptr,i32) implemented
+SystemTimeToTzSpecificLocalTimeEx bool(ptr,ptr,ptr) partial timezoneapi
+TzSpecificLocalTimeToSystemTimeEx bool(ptr,ptr,ptr) partial timezoneapi
+LocalFileTimeToLocalSystemTime bool(ptr,ptr,ptr) implemented timezoneapi
+LocalSystemTimeToLocalFileTime bool(ptr,ptr,ptr) implemented timezoneapi
+# What the user's settings and the machine's clock say isn't a program's to change.
+SetCalendarInfoW bool(u32,u32,u32,wstr) stub 0 1359
+SetCalendarInfoA bool(u32,u32,u32,str) stub 0 1359
+SetLocaleInfoW bool(u32,u32,wstr) stub 0 1260
+SetLocaleInfoA bool(u32,u32,str) stub 0 1260
+SetTimeZoneInformation bool(ptr) stub 0 1314 timezoneapi
+SetDynamicTimeZoneInformation bool(ptr) stub 0 1314 timezoneapi
+SetSystemTimeAdjustment bool(u32,bool) stub 0 1314 sysinfoapi
+GetFileMUIInfo bool(u32,wstr,ptr,ptr) stub 0 15105
+GetFileMUIPath bool(u32,wstr,ptr,ptr,ptr,ptr,ptr) stub 0 15105
+GetUILanguageInfo bool(u32,wstr,ptr,ptr,ptr) stub 0 87
+
+module k_more_files winbase
+CreateFileTransactedW handle(wstr,u32,u32,ptr,u32,u32,handle,handle,ptr,ptr) partial
+CreateFileTransactedA handle(str,u32,u32,ptr,u32,u32,handle,handle,ptr,ptr) partial
+CopyFileTransactedW bool(wstr,wstr,ptr,ptr,ptr,u32,handle) partial
+CopyFileTransactedA bool(str,str,ptr,ptr,ptr,u32,handle) partial
+CreateHardLinkTransactedW bool(wstr,wstr,ptr,handle) partial
+CreateHardLinkTransactedA bool(str,str,ptr,handle) partial
+RemoveDirectoryTransactedW bool(wstr,handle) partial
+RemoveDirectoryTransactedA bool(str,handle) partial
+FindFirstFileTransactedW handle(wstr,u32,ptr,u32,ptr,u32,handle) partial
+FindFirstFileTransactedA handle(str,u32,ptr,u32,ptr,u32,handle) partial
+GetFileAttributesTransactedW bool(wstr,u32,ptr,handle) partial
+GetFileAttributesTransactedA bool(str,u32,ptr,handle) partial
+SetFileAttributesTransactedW bool(wstr,u32,handle) partial
+SetFileAttributesTransactedA bool(str,u32,handle) partial
+GetCompressedFileSizeTransactedW u32(wstr,ptr,handle) partial
+GetCompressedFileSizeTransactedA u32(str,ptr,handle) partial
+GetFullPathNameTransactedW u32(wstr,u32,ptr,ptr,handle) partial
+GetFullPathNameTransactedA u32(str,u32,ptr,ptr,handle) partial
+GetLongPathNameTransactedW u32(wstr,ptr,u32,handle) partial
+GetLongPathNameTransactedA u32(str,ptr,u32,handle) partial
+CreateSymbolicLinkTransactedW u8(wstr,wstr,u32,handle) partial
+CreateSymbolicLinkTransactedA u8(str,str,u32,handle) partial
+DeleteFileTransactedA bool(str,handle) partial
+MoveFileTransactedA bool(str,str,ptr,ptr,u32,handle) partial
+FindFirstStreamTransactedW handle(wstr,u32,ptr,u32,handle) partial
+FindFirstFileNameTransactedW handle(wstr,u32,ptr,ptr,handle) partial
+CreateDirectoryTransactedW bool(wstr,wstr,ptr,handle) partial
+CreateDirectoryTransactedA bool(str,str,ptr,handle) partial
+CreateDirectoryExA bool(str,str,ptr) partial
+MoveFileWithProgressA bool(str,str,ptr,ptr,u32) partial
+GetTempPath2A u32(u32,ptr) implemented fileapi
+GetDllDirectoryA u32(u32,ptr) implemented
+_lopen i32(str,i32) implemented
+_lcreat i32(str,i32) implemented
+_lread u32(i32,ptr,u32) implemented
+_lwrite u32(i32,ptr,u32) implemented
+_hread i32(i32,ptr,i32) implemented
+_hwrite i32(i32,ptr,i32) implemented
+_llseek i32(i32,i32,i32) implemented
+_lclose i32(i32) implemented
+LZInit i32(i32) partial lzexpand
+LZStart i32() implemented lzexpand
+LZDone void() implemented lzexpand
+LZOpenFileA i32(str,ptr,u16) partial lzexpand
+LZOpenFileW i32(wstr,ptr,u16) partial lzexpand
+LZRead i32(i32,ptr,i32) partial lzexpand
+LZSeek i32(i32,i32,i32) partial lzexpand
+LZClose void(i32) implemented lzexpand
+LZCopy i32(i32,i32) partial lzexpand
+CopyLZFile i32(i32,i32) partial lzexpand
+GetExpandedNameA i32(str,ptr) partial lzexpand
+GetExpandedNameW i32(wstr,ptr) partial lzexpand
+BackupRead bool(handle,ptr,u32,ptr,bool,bool,ptr) partial
+BackupSeek bool(handle,u32,u32,ptr,ptr,ptr) implemented
+BackupWrite bool(handle,ptr,u32,ptr,bool,bool,ptr) partial
+CreateSymbolicLinkA u8(str,str,u32) stub 0 1314
+SetFileShortNameW bool(handle,wstr) stub 0 1314
+SetFileShortNameA bool(handle,str) stub 0 1314
+SetFileIoOverlappedRange bool(handle,ptr,u32) stub 0 1314 fileapi
+GetFileBandwidthReservation bool(handle,ptr,ptr,ptr,ptr,ptr) stub 0 1
+SetFileBandwidthReservation bool(handle,u32,u32,bool,ptr,ptr) stub 0 1
+GetFileInformationByName bool(wstr,u32,ptr,u32) stub 0 50 -
+ReplacePartitionUnit bool(wstr,wstr,u32) stub 0 5
+FindFirstVolumeMountPointW handle(wstr,ptr,u32) stub 0xFFFFFFFFFFFFFFFF 18
+FindFirstVolumeMountPointA handle(str,ptr,u32) stub 0xFFFFFFFFFFFFFFFF 18
+FindNextVolumeMountPointW bool(handle,ptr,u32) stub 0 18
+FindNextVolumeMountPointA bool(handle,ptr,u32) stub 0 18
+FindVolumeMountPointClose bool(handle) stub 0 6
+SetVolumeMountPointA bool(str,str) stub 0 5
+# Containers have no serial ports and no tapes, so every handle is refused as one that isn't of such a device.
+GetCommConfig bool(handle,ptr,ptr) stub 0 6
+SetCommConfig bool(handle,ptr,u32) stub 0 6
+GetCommProperties bool(handle,ptr) stub 0 6
+GetDefaultCommConfigW bool(wstr,ptr,ptr) stub 0 2
+GetDefaultCommConfigA bool(str,ptr,ptr) stub 0 2
+SetDefaultCommConfigW bool(wstr,ptr,u32) stub 0 2
+SetDefaultCommConfigA bool(str,ptr,u32) stub 0 2
+CommConfigDialogW bool(wstr,handle,ptr) stub 0 2
+CommConfigDialogA bool(str,handle,ptr) stub 0 2
+TransmitCommChar bool(handle,u8) stub 0 6
+CreateTapePartition u32(handle,u32,u32,u32) stub 6 -
+EraseTape u32(handle,u32,bool) stub 6 -
+GetTapeParameters u32(handle,u32,ptr,ptr) stub 6 -
+SetTapeParameters u32(handle,u32,ptr) stub 6 -
+GetTapePosition u32(handle,u32,ptr,ptr,ptr) stub 6 -
+SetTapePosition u32(handle,u32,u32,u32,u32,bool) stub 6 -
+GetTapeStatus u32(handle) stub 6 -
+PrepareTape u32(handle,u32,bool) stub 6 -
+WriteTapemark u32(handle,u32,u32,bool) stub 6 -
+
+module k_buffers https://learn.microsoft.com/en-us/windows/console/console-functions
+CreateConsoleScreenBuffer handle(u32,u32,ptr,u32,ptr) partial
+SetConsoleActiveScreenBuffer bool(handle) partial
+ReadConsoleOutputW bool(handle,ptr,u32,u32,ptr) partial
+ReadConsoleOutputA bool(handle,ptr,u32,u32,ptr) partial
+WriteConsoleOutputAttribute bool(handle,ptr,u32,u32,ptr) partial
+ScrollConsoleScreenBufferW bool(handle,ptr,ptr,u32,ptr) partial
+ScrollConsoleScreenBufferA bool(handle,ptr,ptr,u32,ptr) partial
+GetConsoleTitleA u32(ptr,u32) partial
+GetConsoleOriginalTitleW u32(ptr,u32) implemented
+GetConsoleOriginalTitleA u32(ptr,u32) implemented
+GetCurrentConsoleFont bool(handle,bool,ptr) partial
+GetConsoleSelectionInfo bool(ptr) implemented
+GetConsoleHistoryInfo bool(ptr) partial
+SetConsoleHistoryInfo bool(ptr) partial
+GetNumberOfConsoleMouseButtons bool(ptr) implemented
+ReadConsoleInputExW bool(handle,ptr,u32,ptr,u16) implemented
+ReadConsoleInputExA bool(handle,ptr,u32,ptr,u16) implemented
+# The terminal's lines have no aliases and no history of a program's.
+AddConsoleAliasW bool(wstr,wstr,wstr) stub 0 50
+AddConsoleAliasA bool(str,str,str) stub 0 50
+GetConsoleAliasW u32(wstr,ptr,u32,wstr) stub 0 31
+GetConsoleAliasA u32(str,ptr,u32,str) stub 0 31
+GetConsoleAliasesW u32(ptr,u32,wstr) stub 0 -
+GetConsoleAliasesA u32(ptr,u32,str) stub 0 -
+GetConsoleAliasesLengthW u32(wstr) stub 0 -
+GetConsoleAliasesLengthA u32(str) stub 0 -
+GetConsoleAliasExesW u32(ptr,u32) stub 0 -
+GetConsoleAliasExesA u32(ptr,u32) stub 0 -
+GetConsoleAliasExesLengthW u32() stub 0 -
+GetConsoleAliasExesLengthA u32() stub 0 -
+GetConsoleCommandHistoryW u32(ptr,u32,wstr) stub 0 -
+GetConsoleCommandHistoryA u32(ptr,u32,str) stub 0 -
+GetConsoleCommandHistoryLengthW u32(wstr) stub 0 -
+GetConsoleCommandHistoryLengthA u32(str) stub 0 -
+ExpungeConsoleCommandHistoryW void(wstr) stub 0 -
+ExpungeConsoleCommandHistoryA void(str) stub 0 -
+SetConsoleNumberOfCommandsW bool(u32,wstr) stub 0 50
+SetConsoleNumberOfCommandsA bool(u32,str) stub 0 50
+AllocConsoleWithOptions i32(ptr,ptr) stub 0x80004001 -
+CreatePseudoConsole i32(u32,handle,handle,u32,ptr) stub 0x80004001 -
+ResizePseudoConsole i32(ptr,u32) stub 0x80070006 -
+ReleasePseudoConsole i32(ptr) stub 0x80070006 -
+ClosePseudoConsole void(ptr) stub 0 -
+
+module k_spaces winbase
+CreateBoundaryDescriptorW handle(wstr,u32) implemented namespaceapi
+CreateBoundaryDescriptorA handle(str,u32) implemented
+DeleteBoundaryDescriptor void(handle) implemented namespaceapi
+AddSIDToBoundaryDescriptor bool(ptr,ptr) implemented namespaceapi
+AddIntegrityLabelToBoundaryDescriptor bool(ptr,ptr) implemented
+CreatePrivateNamespaceW handle(ptr,ptr,wstr) partial namespaceapi
+CreatePrivateNamespaceA handle(ptr,ptr,str) partial
+OpenPrivateNamespaceW handle(ptr,wstr) partial namespaceapi
+OpenPrivateNamespaceA handle(ptr,str) partial
+ClosePrivateNamespace u8(handle,u32) implemented namespaceapi
+AddVectoredContinueHandler = ntdll.RtlAddVectoredContinueHandler
+RemoveVectoredContinueHandler = ntdll.RtlRemoveVectoredContinueHandler
+TlsGetValue2 ptr(u32) implemented processthreadsapi
+FlsGetValue2 ptr(u32) implemented fibersapi
+ResolveDelayLoadedAPI ptr(ptr,ptr,ptr,ptr,ptr,u32) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/resolvedelayloadedapi
+ResolveDelayLoadsFromDll status(ptr,str,u32) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/resolvedelayloadsfromdll
+Heap32ListFirst bool(handle,ptr) partial tlhelp32
+Heap32ListNext bool(handle,ptr) partial tlhelp32
+Heap32First bool(ptr,u32,u64) partial tlhelp32
+Heap32Next bool(ptr) partial tlhelp32
+Toolhelp32ReadProcessMemory bool(u32,ptr,ptr,u64,ptr) implemented tlhelp32
+HeapSummary bool(handle,u32,ptr) implemented heapapi
+PackageFamilyNameFromFullName i32(wstr,ptr,ptr) implemented appmodel
+PackageNameAndPublisherIdFromFamilyName i32(wstr,ptr,ptr,ptr,ptr) implemented appmodel
+FormatApplicationUserModelId i32(wstr,wstr,ptr,ptr) implemented appmodel
+ParseApplicationUserModelId i32(wstr,ptr,ptr,ptr,ptr) implemented appmodel
+FindPackagesByPackageFamily i32(wstr,u32,ptr,ptr,ptr,ptr,ptr) implemented appmodel
+GetPackageId i32(handle,ptr,ptr) implemented appmodel
+OpenPackageInfoByFullName i32(wstr,u32,ptr) stub 1168 - appmodel
+ClosePackageInfo i32(ptr) stub 87 - appmodel
+GetPackageInfo i32(ptr,u32,ptr,ptr,ptr) stub 87 - appmodel
+GetPackageApplicationIds i32(ptr,ptr,ptr,ptr) stub 87 - appmodel
+GetPackagePath i32(ptr,u32,ptr,ptr) stub 1168 - appmodel
+GetStagedPackagePathByFullName i32(wstr,ptr,ptr) stub 1168 - appmodel
+PackageIdFromFullName i32(wstr,u32,ptr,ptr) stub 1168 - appmodel
+PackageFullNameFromId i32(ptr,ptr,ptr) stub 87 - appmodel
+PackageFamilyNameFromId i32(ptr,ptr,ptr) stub 87 - appmodel
+LoadPackagedLibrary handle(wstr,u32) stub 0 15700
+AppPolicyGetClrCompat i32(handle,ptr) implemented appmodel
+AppPolicyGetCreateFileAccess i32(handle,ptr) implemented appmodel
+AppPolicyGetLifecycleManagement i32(handle,ptr) implemented appmodel
+AppPolicyGetMediaFoundationCodecLoading i32(handle,ptr) implemented appmodel
+AppPolicyGetShowDeveloperDiagnostic i32(handle,ptr) implemented appmodel
+AppPolicyGetWindowingModel i32(handle,ptr) implemented appmodel
+SetStdHandleEx bool(u32,handle,ptr) implemented processenv
+SetEnvironmentStringsW bool(ptr) implemented processenv
+SetEnvironmentStringsA bool(ptr) implemented -
+BuildCommDCBAndTimeoutsW bool(wstr,ptr,ptr) partial
+BuildCommDCBAndTimeoutsA bool(str,ptr,ptr) partial
+QueueUserAPC2 bool(ptr,handle,u64,u32) partial processthreadsapi
+UnmapViewOfFileEx bool(ptr,u32) implemented memoryapi
+MapViewOfFileExNuma ptr(handle,u32,u32,u32,u64,ptr,u32) implemented
+MapViewOfFileFromApp ptr(handle,u32,u64,u64) implemented memoryapi
+CreateFileMappingFromApp handle(handle,ptr,u32,u64,wstr) implemented memoryapi
+CreateFileMappingNumaW handle(handle,ptr,u32,u32,u32,wstr,u32) implemented memoryapi
+CreateFileMappingNumaA handle(handle,ptr,u32,u32,u32,str,u32) implemented
+IsBadHugeReadPtr bool(ptr,u64) implemented
+IsBadHugeWritePtr bool(ptr,u64) implemented
+RegisterWaitForSingleObjectEx handle(handle,ptr,ptr,u32,u32) implemented -
+SetTimerQueueTimer ptr(handle,ptr,ptr,u32,u32,bool) implemented
+CancelTimerQueueTimer bool(handle,ptr) implemented threadpoollegacyapiset
+CreateFile3 handle(wstr,u32,u32,u32,ptr) partial fileapi
+DeleteFile2W bool(wstr,u32) implemented fileapi
+DeleteFile2A bool(str,u32) implemented fileapi
+RemoveDirectory2W bool(wstr,u32) implemented fileapi
+RemoveDirectory2A bool(str,u32) implemented fileapi
+CreateDirectory2W handle(wstr,u32,u32,u32,ptr) implemented fileapi
+CreateDirectory2A handle(str,u32,u32,u32,ptr) implemented fileapi
+ReadDirectoryChangesExW bool(handle,ptr,u32,bool,u32,ptr,ptr,ptr,u32) partial
+GetFirmwareEnvironmentVariableExW u32(wstr,wstr,ptr,u32,ptr) partial
+GetFirmwareEnvironmentVariableExA u32(str,str,ptr,u32,ptr) partial
+GetProcessVersion u32(u32) implemented processthreadsapi
+IsProcessCritical bool(handle,ptr) implemented processthreadsapi
+QueryProcessAffinityUpdateMode bool(handle,ptr) implemented processthreadsapi
+SetProcessAffinityUpdateMode bool(handle,u32) implemented processthreadsapi
+GetDevicePowerState bool(handle,ptr) implemented
+GetSystemRegistryQuota bool(ptr,ptr) partial
+GetSystemFileCacheSize bool(ptr,ptr,ptr) implemented memoryapi
+GetNumaAvailableMemoryNode bool(u8,ptr) implemented
+GetNumaAvailableMemoryNodeEx bool(u16,ptr) implemented
+GetNumaNodeNumberFromHandle bool(handle,ptr) implemented
+GetNumaProximityNode bool(u32,ptr) implemented
+GetNumaProximityNodeEx bool(u32,ptr) implemented systemtopologyapi
+QueryThreadpoolStackInformation bool(ptr,ptr) partial threadpoolapiset
+SetThreadpoolStackInformation bool(ptr,ptr) partial threadpoolapiset
+GetMachineTypeAttributes i32(u16,ptr) implemented processthreadsapi
+IsNativeVhdBoot bool(ptr) implemented
+AreShortNamesEnabled bool(handle,ptr) implemented fileapi
+QueryIoRingCapabilities i32(ptr) implemented ioringapi
+GetApplicationRecoveryCallback i32(handle,ptr,ptr,ptr,ptr) partial
+ApplicationRecoveryInProgress i32(ptr) implemented
+K32EnumDeviceDrivers bool(ptr,u32,ptr) partial https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-enumdevicedrivers
+CheckNameLegalDOS8Dot3W bool(wstr,ptr,u32,ptr,ptr) implemented
+CheckNameLegalDOS8Dot3A bool(str,ptr,u32,ptr,ptr) implemented
+DnsHostnameToComputerNameW bool(wstr,ptr,ptr) implemented
+DnsHostnameToComputerNameA bool(str,ptr,ptr) implemented
+EnumerateLocalComputerNamesW u32(u32,u32,ptr,ptr) implemented sysinfoapi
+EnumerateLocalComputerNamesA u32(u32,u32,ptr,ptr) implemented -
+GetDiskSpaceInformationW i32(wstr,ptr) partial fileapi
+GetDiskSpaceInformationA i32(str,ptr) partial fileapi
+GetEnabledExtendedFeatures u64(u64) implemented -
+GetExtendedContextLength bool(u32,ptr) implemented -
+InitializeExtendedContext bool(ptr,u32,ptr) partial -
+LocateExtendedFeature ptr(ptr,u32,ptr) implemented -
+LocateLegacyContext ptr(ptr,ptr) implemented -
+SetExtendedFeaturesMask void(ptr,u64) implemented -
+GetExtendedFeaturesMask u64(ptr) implemented -
+CopyExtendedContext bool(ptr,u32,ptr) implemented -
+# Nothing registers with what these would tell, or the machine has none of it.
+RegisterApplicationRecoveryCallback i32(ptr,ptr,u32,u32) stub 0 -
+UnregisterApplicationRecoveryCallback i32() stub 0 -
+ApplicationRecoveryFinished void(bool) stub 0 -
+AddSecureMemoryCacheCallback bool(ptr) stub 1 -
+RemoveSecureMemoryCacheCallback bool(ptr) stub 1 -
+RegisterBadMemoryNotification ptr(ptr) stub 0 50 memoryapi
+UnregisterBadMemoryNotification bool(ptr) stub 0 87 memoryapi
+GetMemoryErrorHandlingCapabilities bool(ptr) stub 0 50 memoryapi
+IsSystemResumeAutomatic bool() stub 0 -
+RequestWakeupLatency bool(u32) stub 1 -
+RequestDeviceWakeup bool(handle) stub 0 50
+CancelDeviceWakeupRequest bool(handle) stub 0 50
+SetMessageWaitingIndicator bool(handle,u32) stub 0 120
+SetSystemFileCacheSize bool(u64,u64,u32) stub 0 1314 memoryapi
+SetComputerNameW bool(wstr) stub 0 5
+SetComputerNameA bool(str) stub 0 5
+SetComputerNameExW bool(u32,wstr) stub 0 5 sysinfoapi
+SetComputerNameExA bool(u32,str) stub 0 5 sysinfoapi
+SetComputerNameEx2W bool(u32,u32,wstr) stub 0 5 sysinfoapi
+AddLocalAlternateComputerNameW u32(wstr,u32) stub 5 -
+AddLocalAlternateComputerNameA u32(str,u32) stub 5 -
+RemoveLocalAlternateComputerNameW u32(wstr,u32) stub 5 -
+RemoveLocalAlternateComputerNameA u32(str,u32) stub 5 -
+SetLocalPrimaryComputerNameW u32(wstr,u32) stub 5 -
+SetLocalPrimaryComputerNameA u32(str,u32) stub 5 -
+AllocateUserPhysicalPages bool(handle,ptr,ptr) stub 0 1314 memoryapi
+AllocateUserPhysicalPagesNuma bool(handle,ptr,ptr,u32) stub 0 1314 memoryapi
+FreeUserPhysicalPages bool(handle,ptr,ptr) stub 0 87 memoryapi
+MapUserPhysicalPages bool(ptr,u64,ptr) stub 0 87 memoryapi
+MapUserPhysicalPagesScatter bool(ptr,u64,ptr) stub 0 87
+SetFirmwareEnvironmentVariableW bool(wstr,wstr,ptr,u32) stub 0 1314
+SetFirmwareEnvironmentVariableA bool(str,str,ptr,u32) stub 0 1314
+SetFirmwareEnvironmentVariableExW bool(wstr,wstr,ptr,u32,u32) stub 0 1314
+SetFirmwareEnvironmentVariableExA bool(str,str,ptr,u32,u32) stub 0 1314
+GetNamedPipeAttribute bool(handle,u32,str,ptr,ptr) stub 0 1 namedpipeapi
+SetNamedPipeAttribute bool(handle,u32,str,ptr,ptr) stub 0 1 namedpipeapi
+GetNamedPipeClientComputerNameW bool(handle,ptr,u32) stub 0 229 namedpipeapi
+GetNamedPipeClientComputerNameA bool(handle,ptr,u32) stub 0 229
+GetComPlusPackageInstallStatus u32() stub 0 -
+SetComPlusPackageInstallStatus bool(u32) stub 0 5
+QueryIdleProcessorCycleTime bool(ptr,ptr) stub 0 50 realtimeapiset
+QueryIdleProcessorCycleTimeEx bool(u16,ptr,ptr) stub 0 50 realtimeapiset
+GetProcessorSystemCycleTime bool(u16,ptr,ptr) stub 0 50 sysinfoapi
+EnableThreadProfiling u32(handle,u32,u64,ptr) stub 50 -
+DisableThreadProfiling u32(handle) stub 87 -
+QueryThreadProfiling u32(handle,ptr) stub 50 -
+ReadThreadProfilingData u32(handle,u32,ptr) stub 87 -
+SetProcessDynamicEHContinuationTargets bool(handle,u16,ptr) stub 0 50 processthreadsapi
+SetProcessDynamicEnforcedCetCompatibleRanges bool(handle,u16,ptr) stub 0 50 processthreadsapi
+EnableProcessOptionalXStateFeatures bool(u64) stub 0 50
+GetThreadEnabledXStateFeatures u64() stub 7 -
+IsUserCetAvailableInEnvironment bool(u32) stub 0 - sysinfoapi
+GetCachedSigningLevel bool(handle,ptr,ptr,ptr,ptr,ptr) stub 0 50 -
+SetCachedSigningLevel bool(ptr,u32,u32,handle) stub 0 50 -
+CreateJobSet bool(u32,ptr,u32) stub 0 50 jobapi
+QueryIoRateControlInformationJobObject u32(handle,wstr,ptr,ptr) stub 0 50 jobapi2
+SetIoRateControlInformationJobObject u32(handle,ptr) stub 0 50 jobapi2
+FreeMemoryJobObject void(ptr) stub 0 - jobapi2
+IsEnclaveTypeSupported bool(u32) stub 0 50 enclaveapi
+CreateEnclave ptr(handle,ptr,u64,u64,u32,ptr,u32,ptr) stub 0 50 enclaveapi
+InitializeEnclave bool(handle,ptr,ptr,u32,ptr) stub 0 50 enclaveapi
+LoadEnclaveData bool(handle,ptr,ptr,u64,u32,ptr,u32,ptr,ptr) stub 0 50 enclaveapi
+CreateIoRing i32(u32,u64,u32,u32,ptr) stub 0x80004001 - ioringapi
+IsIoRingOpSupported bool(ptr,u32) stub 0 - ioringapi
+CloseIoRing i32(ptr) stub 0x80070006 - ioringapi
+GetIoRingInfo i32(ptr,ptr) stub 0x80070006 - ioringapi
+SubmitIoRing i32(ptr,u32,u32,ptr) stub 0x80070006 - ioringapi
+PopIoRingCompletion i32(ptr,ptr) stub 0x80070006 - ioringapi
+SetIoRingCompletionEvent i32(ptr,handle) stub 0x80070006 - ioringapi
+PssCaptureSnapshot u32(handle,u32,u32,ptr) stub 50 - processsnapshot
+PssFreeSnapshot u32(handle,ptr) stub 87 - processsnapshot
+PssDuplicateSnapshot u32(handle,ptr,handle,ptr,u32) stub 87 - processsnapshot
+PssQuerySnapshot u32(ptr,u32,ptr,u32) stub 87 - processsnapshot
+PssWalkSnapshot u32(ptr,u32,ptr,ptr,u32) stub 87 - processsnapshot
+PssWalkMarkerCreate u32(ptr,ptr) stub 50 - processsnapshot
+PssWalkMarkerFree u32(ptr) stub 87 - processsnapshot
+PssWalkMarkerGetPosition u32(ptr,ptr) stub 87 - processsnapshot
+PssWalkMarkerSetPosition u32(ptr,u64) stub 87 - processsnapshot
+PssWalkMarkerSeekToBeginning u32(ptr) stub 87 - processsnapshot
+K32GetDeviceDriverBaseNameW u32(ptr,ptr,u32) stub 0 6 https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getdevicedriverbasenamew
+K32GetDeviceDriverBaseNameA u32(ptr,ptr,u32) stub 0 6 https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getdevicedriverbasenamea
+K32GetDeviceDriverFileNameW u32(ptr,ptr,u32) stub 0 6 https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getdevicedriverfilenamew
+K32GetDeviceDriverFileNameA u32(ptr,ptr,u32) stub 0 6 https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getdevicedriverfilenamea
+K32InitializeProcessForWsWatch bool(handle) stub 0 50 https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-initializeprocessforwswatch
+K32GetWsChanges bool(handle,ptr,u32) stub 0 87 https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getwschanges
+K32GetWsChangesEx bool(handle,ptr,ptr) stub 0 87 https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getwschangesex
+WerRegisterExcludedMemoryBlock i32(ptr,u32) stub 0 - werapi
+WerUnregisterExcludedMemoryBlock i32(ptr) stub 0 - werapi
+WerRegisterAdditionalProcess i32(u32,u32) stub 0 - werapi
+WerUnregisterAdditionalProcess i32(u32) stub 0 - werapi
+
+module pool winbase
+BindIoCompletionCallback bool(handle,ptr,u32) partial
+
+module profile winbase
+GetProfileSectionA u32(str,ptr,u32) implemented
+WriteProfileSectionW bool(wstr,ptr) implemented
+WriteProfileSectionA bool(str,ptr) implemented
+GetPrivateProfileStructA bool(str,str,ptr,u32,str) implemented
+WritePrivateProfileStructA bool(str,str,ptr,u32,str) implemented
+
+module shell_rest winver
+VerFindFileW u32(u32,wstr,wstr,wstr,ptr,ptr,ptr,ptr) implemented
+VerFindFileA u32(u32,str,str,str,ptr,ptr,ptr,ptr) implemented
+VerInstallFileW u32(u32,wstr,wstr,wstr,wstr,wstr,ptr,ptr) implemented
+VerInstallFileA u32(u32,str,str,str,str,str,ptr,ptr) implemented
+GetFileVersionInfoSizeExA u32(u32,str,ptr) partial
+GetFileVersionInfoExA bool(u32,str,u32,u32,ptr) partial
+
+module mailslot winbase
+CreateMailslotW handle(wstr,u32,u32,ptr) partial
+CreateMailslotA handle(str,u32,u32,ptr) partial
+GetMailslotInfo bool(handle,ptr,ptr,ptr,ptr) implemented
+SetMailslotInfo bool(handle,u32) implemented
+
+module odds
+InterlockedPushListSListEx ptr(ptr,ptr,ptr,u32) partial interlockedapi
+LoadModule u32(str,ptr) partial winbase
+GetNumaNodeProcessorMask2 bool(u16,ptr,u16,ptr) implemented systemtopologyapi
+GetProcessDefaultCpuSetMasks bool(handle,ptr,u16,ptr) implemented processthreadsapi
+SetProcessDefaultCpuSetMasks bool(handle,ptr,u16) stub 0 50 processthreadsapi
+GetThreadSelectedCpuSetMasks bool(handle,ptr,u16,ptr) implemented processthreadsapi
+SetThreadSelectedCpuSetMasks bool(handle,ptr,u16) stub 0 50 processthreadsapi
+CheckTokenMembershipEx bool(handle,ptr,u32,ptr) implemented securitybaseapi
+CheckTokenCapability = advapi32.CheckTokenMembership
+AddResourceAttributeAce bool(ptr,u32,u32,u32,ptr,ptr,ptr) stub 0 50 securitybaseapi
+AddScopedPolicyIDAce bool(ptr,u32,u32,u32,ptr) stub 0 50 securitybaseapi
+InstallELAMCertificateInfo bool(handle) stub 0 5 sysinfoapi
+CeipIsOptedIn bool() stub 0 - windowsceip
+RestoreLastError = kernelbase.SetLastError
+GetBinaryType = kernelbase.GetBinaryTypeA
+ReplaceFile = kernelbase.ReplaceFileW
+BuildIoRingReadFile i32(ptr,ptr,ptr,u32,u64,u64,i32) stub 0x80070006 - ioringapi
+BuildIoRingRegisterFileHandles i32(ptr,u32,ptr,u64) stub 0x80070006 - ioringapi
+BuildIoRingRegisterBuffers i32(ptr,u32,ptr,u64) stub 0x80070006 - ioringapi
+BuildIoRingCancelRequest i32(ptr,ptr,u64,u64) stub 0x80070006 - ioringapi
+
+module odds winbase
+GlobalCompact u64(u32) stub 0 -
+LocalCompact u64(u32) stub 0 -
+LocalShrink u64(handle,u32) stub 0 -

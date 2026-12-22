@@ -20,6 +20,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COMPILERS = {32: 'i686-w64-mingw32-g++', 64: 'x86_64-w64-mingw32-g++'}
 FLAGS = ['-std=gnu++20', '-DWINVER=0x0A00', '-D_WIN32_WINNT=0x0A00', '-DNTDDI_VERSION=0x0A00000C', '-D_WIN32_IE=0x0A00', '-DPSAPI_VERSION=2',
          '-DSTRICT', '-DSECURITY_WIN32', '-DCOBJMACROS', '-DISOLATION_AWARE_ENABLED=0', '-w', '-fpermissive', '-fmax-errors=0', '-fno-diagnostics-show-caret']
+# Microsoft's long double is a double.
+FLAGS.append('-mlong-double-64')
 HEADERS = '''winsock2 ws2tcpip mswsock windows windowsx winternl commctrl commdlg cderr dlgs shellapi shlobj shlwapi shobjidl ole2 oleauto olectl
 objbase oleidl propsys propvarutil propkey propidl ddeml mmsystem dbghelp psapi setupapi winver aclapi sddl winsvc ntsecapi lm wincrypt
 wintrust softpub mscat bcrypt ncrypt iphlpapi icmpapi netioapi uxtheme vssym32 dwmapi imm richedit usp10 userenv wtsapi32 tlhelp32 winspool
@@ -312,7 +314,8 @@ def main():
                 continue
             if what & 8 and not kind.startswith('handle') and not special and n and kind != 'size':
                 say('%s is a handle' % at)
-            if not what & 1 or special or what & 8:
+            # What a stub gets it doesn't look at.
+            if not what & 1 or special or what & 8 or r.stub:
                 continue
             if what & 16:
                 if (to32 != to64 or to == 1000) and not kind.startswith('cb:'):

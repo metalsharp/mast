@@ -63,20 +63,21 @@ pub fn NtRollbackTransaction<S: Sys>(s: &S, h: u64, _wait: u64) -> Answer { Ok(m
 fn give_text<S: Sys>(s: &S, w: Wide, head: u64, to: u64, room: u64, got: u64) -> Answer {
     let head = if s.small(to) { head - 8 } else { head };
     let need = head + 2 * w.count + 2;
-    s.want32(got, need)?;
-    if room & 0xFFFFFFFF < need { return Ok(INFO_LENGTH_MISMATCH); }
+    if room & 0xFFFFFFFF < need { s.want32(got, need)?; return Ok(INFO_LENGTH_MISMATCH); }
     s.clear(to, head)?;
     s.w16(to, 2 * w.count)?;
     s.w16(to + 2, 2 * w.count + 2)?;
     s.wp(s.part(to, 8, 4), to + head)?;
     s.give_wide(to + head, w)?;
+    // The length comes last, also if it lies in the answer.
+    s.want32(got, need)?;
     Ok(SUCCESS)
 }
 fn type_name(kind: u64) -> &'static [u8] {
     match kind {
         object::FILE => b"File", object::MUTANT => b"Mutant", object::SEMAPHORE => b"Semaphore", object::KEY => b"Key",
         object::PROCESS_OBJECT => b"Process", object::THREAD_OBJECT => b"Thread", object::SECTION => b"Section", object::TOKEN => b"Token",
-        object::TIMER => b"Timer", object::PORT => b"IoCompletion", _ => b"Event",
+        object::TIMER => b"Timer", object::PORT => b"IoCompletion", object::DEBUG => b"DebugObject", _ => b"Event",
     }
 }
 /// NtQueryObject: ObjectBasicInformation 0, ObjectNameInformation 1 and ObjectTypeInformation 2.
@@ -90,10 +91,12 @@ fn access_of<S: Sys>(s: &S, h: u64, o: u64) -> u64 {
         object::MUTANT => 0x1F0001,
         object::PROCESS_OBJECT | object::THREAD_OBJECT => 0x1FFFFF,
         object::TOKEN => 0xF01FF,
+        object::DEBUG => 0x1F000F,
         _ => 0x1F0000,
     }
 }
 pub fn NtQueryObject<S: Sys>(s: &S, h: u64, class: u64, to: u64, room: u64, got: u64) -> Answer {
+    if nt::misplaced(s, to, room, got)? { return Ok(DATATYPE_MISALIGNMENT); }
     let o = match object::any(s, h) { Ok(o) => o, Err(e) => return Ok(e) };
     match class & 0xFFFFFFFF {
         0 => {
@@ -125,10 +128,38 @@ pub fn NtQueryObject<S: Sys>(s: &S, h: u64, class: u64, to: u64, room: u64, got:
             give_text(s, b.done(), 16, to, room, got)
         }
         2 => {
-            give_text(s, crate::own::ascii(s, type_name(peek(o + object::TYPE))), 104, to, room, got)
+            let kind = peek(o + object::TYPE);
+            let r = give_text(s, crate::own::ascii(s, type_name(kind)), 104, to, room, got)?;
+            if r != SUCCESS { return Ok(r); }
+            // How many objects of the type there are, and handles of them: those of this process.
+            let (mut i, mut objects, mut handles) = (0u64, 0u64, 0u64);
+            loop {
+                let (h, other) = object::nth_handle(s, i);
+                if h == 0 { break; }
+                if other != 0 && peek(other + object::TYPE) == kind {
+                    handles += 1;
+                    let mut j = 0u64;
+                    while j < i && object::nth_handle(s, j).1 != other { j += 1; }
+                    if j == i { objects += 1; }
+                }
+                i += 1;
+            }
+            let at = s.part(to, 16, 8);
+            s.w32(at, objects)?;
+            s.w32(at + 4, handles)?;
+            s.want32(got, s.part(to, 104, 96) - to + s.r16(to + 2)?)?;
+            Ok(SUCCESS)
         }
         _ => Ok(INVALID_INFO_CLASS),
     }
+}
+/// NtCreateDebugObject: an object that a debugger waits for. Nothing can be debugged through it, see `object::DEBUG`.
+pub fn NtCreateDebugObject<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, flags: u64) -> Answer {
+    s.span(out, s.word(out), WRITE)?;
+    // DEBUG_KILL_ON_CLOSE 1 is the only flag.
+    if flags & 0xFFFFFFFE != 0 { return Ok(INVALID_PARAMETER); }
+    let (name, _) = nt::object_name(s, attributes)?;
+    nt::created(s, out, nt::create_object(s, object::DEBUG, name, 0, 1, 0))
 }
 /// NtOpenKeyEx: REG_OPTION_OPEN_LINK 8 and REG_OPTION_BACKUP_RESTORE 4 change nothing, as there are no links.
 pub fn NtOpenKeyEx<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, _options: u64) -> Answer { nt::NtOpenKey(s, out, access, attributes) }
@@ -280,4 +311,39 @@ pub fn NtQueryTimerResolution<S: Sys>(s: &S, coarse: u64, fine: u64, now: u64) -
     s.w32(fine, 5000)?;
     s.w32(now, 5000)?;
     Ok(SUCCESS)
+}
+
+/// Partial: DefaultHardErrorMode 12 is kept. The base priority, the affinity, priority classes, the I/O and page
+/// priorities, critical processes and the like are accepted. The rest is refused.
+pub fn NtSetInformationProcess<S: Sys>(s: &S, h: u64, class: u64, from: u64, size: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) }
+    match class & 0xFFFFFFFF {
+        12 => { if size & 0xFFFFFFFF != 4 { return Ok(0xC0000004); } let mode = s.r32(from)?; s.set_p(crate::state::ERROR_MODE, mode ^ 1); Ok(0) }
+        // ProcessInstrumentationCallback: taking away the one that isn't there works, and nothing calls another.
+        40 => {
+            let none = match size & 0xFFFFFFFF { 8 => s.r64(from)? == 0, 16 => s.r64(from + 8)? == 0, _ => return Ok(0xC0000004) };
+            Ok(if none { 0 } else { 0xC0000061 })
+        }
+        // ProcessExecuteFlags: how memory runs is settled as the process starts.
+        34 => Ok(0xC0000022),
+        5 | 18 | 21 | 29 | 33 | 39 | 77 => Ok(0),
+        _ => Ok(0xC0000003),
+    }
+}
+/// Partial: a message for the person if the status is STATUS_SERVICE_NOTIFICATION, whose parameters are a text, a
+/// caption and MessageBox's kind. Others get ResponseNotHandled. Nothing turns the computer off.
+pub fn NtRaiseHardError<S: Sys>(s: &S, status: u64, count: u64, _texts: u64, from: u64, option: u64, response: u64) -> Answer {
+    // OptionShutdownSystem needs a privilege that no program has here.
+    if option & 0xFFFFFFFF == 6 { return Ok(0xC0000061); }
+    let mut answer = 1;
+    if status & 0xFFFFFFF == 0x18 && status & 0x50000000 == 0x50000000 && count & 0xFFFFFFFF >= 3 {
+        // A UNICODE_STRING of the caller's layout.
+        let text = |i: u64| -> Result<Wide, Fault> { let at = crate::layout::word_of(s, from, i)?; s.units(s.rp(s.part(at, 8, 4))?, s.r16(at)? / 2) };
+        let (t, c) = (text(0)?, text(1)?);
+        let kind = crate::layout::word_of(s, from, 2)?;
+        // IDOK 1 to IDNO 7, as HARDERROR_RESPONSE has them.
+        answer = match crate::user::message_box(s, t, c, kind)? { 1 => 6, 2 => 3, 3 => 2, 4 => 7, 5 => 4, 6 => 8, 7 => 5, _ => 1 };
+    }
+    s.w32(response, answer)?;
+    Ok(0)
 }

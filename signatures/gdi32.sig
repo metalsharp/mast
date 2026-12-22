@@ -307,6 +307,10 @@ D3DKMTInvalidateActiveVidPn i32(ptr) partial
 D3DKMTSetProcessSchedulingPriorityClass i32(handle,u32) partial
 D3DKMTGetProcessSchedulingPriorityClass i32(handle,ptr) partial
 
+module gdi d3dkmthk
+D3DKMTCreateDCFromMemory i32(ptr) implemented
+D3DKMTDestroyDCFromMemory i32(ptr) implemented
+
 module metafile wingdi
 CreateEnhMetaFileW handle(handle,wstr,ptr,ptr) partial
 CreateEnhMetaFileA handle(handle,str,ptr,ptr) partial
@@ -368,3 +372,95 @@ SetWinMetaFileBits handle(u32,ptr,handle,ptr) partial
 
 module gradient wingdi
 GdiGradientFill bool(handle,ptr,u32,ptr,u32,u32) implemented
+
+module gdi_rest wingdi
+CombineTransform bool(ptr,ptr,ptr) implemented
+LineDDA bool(i32,i32,i32,i32,ptr,i64) implemented
+PolyDraw bool(handle,ptr,ptr,i32) implemented
+GetGlyphIndicesA u32(handle,ptr,i32,ptr,u32) implemented
+GetKerningPairsA = gdi32.GetKerningPairsW
+GetKerningPairs = gdi32.GetKerningPairsW
+PolyTextOutA bool(handle,ptr,i32) implemented
+GetCharABCWidthsFloatI bool(handle,u32,u32,ptr,ptr) implemented
+CreateFontIndirectExA handle(ptr) implemented
+RemoveFontResourceExA bool(str,u32,ptr) partial
+GetEnhMetaFileDescriptionA u32(handle,u32,ptr) implemented
+GetEnhMetaFilePixelFormat u32(handle,u32,ptr) stub 0 -
+AnimatePalette bool(handle,u32,u32,ptr) partial
+ResetDCW handle(handle,ptr) implemented
+ResetDCA handle(handle,ptr) implemented
+GetAspectRatioFilterEx bool(handle,ptr) implemented
+GetColorAdjustment bool(handle,ptr) implemented
+SetColorAdjustment bool(handle,ptr) partial
+SetICMMode i32(handle,i32) partial
+CheckColorsInGamut bool(handle,ptr,ptr,u32) implemented
+EnumObjects i32(handle,i32,ptr,i64) implemented
+GetGlyphOutline = gdi32.GetGlyphOutlineA
+GetPath i32(handle,ptr,ptr,i32) stub 0xFFFFFFFF 1003
+FlattenPath bool(handle) stub 0 1003
+GetMetaRgn i32(handle,handle) stub 0 -
+SetMetaRgn i32(handle) stub 0 87
+GetSystemPaletteUse u32(handle) stub 1 -
+SetSystemPaletteUse u32(handle,u32) stub 0 -
+GetRasterizerCaps bool(ptr,u32) stub 0 87
+FixBrushOrgEx bool(handle,i32,i32,ptr) stub 0 - https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-fixbrushorgex
+DrawEscape i32(handle,i32,i32,ptr) stub 0 -
+CreateScalableFontResourceW bool(u32,wstr,wstr,wstr) stub 0 50
+CreateScalableFontResourceA bool(u32,str,str,str) stub 0 50
+CreateColorSpaceW handle(ptr) stub 0 50
+CreateColorSpaceA handle(ptr) stub 0 50
+DeleteColorSpace bool(handle) stub 0 6
+SetColorSpace handle(handle,handle) stub 0 6
+GetColorSpace handle(handle) stub 0 -
+GetLogColorSpaceW bool(handle,ptr,u32) stub 0 6
+GetLogColorSpaceA bool(handle,ptr,u32) stub 0 6
+ColorMatchToTarget bool(handle,handle,u32) stub 0 50
+ColorCorrectPalette bool(handle,handle,u32,u32) stub 1 -
+SetICMProfileW bool(handle,wstr) stub 0 50
+SetICMProfileA bool(handle,str) stub 0 50
+EnumICMProfilesW i32(handle,ptr,i64) stub 0xFFFFFFFF -
+EnumICMProfilesA i32(handle,ptr,i64) stub 0xFFFFFFFF -
+UpdateICMRegKeyW bool(u32,wstr,wstr,u32) stub 0 50
+UpdateICMRegKeyA bool(u32,str,str,u32) stub 0 50
+
+# gdi32 has Uniscribe too.
+ScriptItemize = usp10.ScriptItemize
+ScriptShape = usp10.ScriptShape
+ScriptPlace = usp10.ScriptPlace
+ScriptFreeCache = usp10.ScriptFreeCache
+ScriptIsComplex = usp10.ScriptIsComplex
+ScriptStringAnalyse = usp10.ScriptStringAnalyse
+ScriptStringFree = usp10.ScriptStringFree
+ScriptStringOut = usp10.ScriptStringOut
+ScriptString_pSize = usp10.ScriptString_pSize
+ScriptString_pcOutChars = usp10.ScriptString_pcOutChars
+ScriptCPtoX = usp10.ScriptCPtoX
+ScriptXtoCP = usp10.ScriptXtoCP
+ScriptGetLogicalWidths = usp10.ScriptGetLogicalWidths
+ScriptApplyLogicalWidth = usp10.ScriptApplyLogicalWidth
+ScriptJustify = usp10.ScriptJustify
+ScriptLayout = usp10.ScriptLayout
+ScriptBreak = usp10.ScriptBreak
+ScriptGetProperties = usp10.ScriptGetProperties
+ScriptRecordDigitSubstitution = usp10.ScriptRecordDigitSubstitution
+ScriptApplyDigitSubstitution = usp10.ScriptApplyDigitSubstitution
+ScriptGetCMap = usp10.ScriptGetCMap
+ScriptGetGlyphABCWidth = usp10.ScriptGetGlyphABCWidth
+ScriptCacheGetHeight = usp10.ScriptCacheGetHeight
+ScriptGetFontProperties = usp10.ScriptGetFontProperties
+ScriptTextOut = usp10.ScriptTextOut
+ScriptStringCPtoX = usp10.ScriptStringCPtoX
+ScriptStringXtoCP = usp10.ScriptStringXtoCP
+ScriptStringGetLogicalWidths = usp10.ScriptStringGetLogicalWidths
+ScriptStringGetOrder = usp10.ScriptStringGetOrder
+ScriptStringValidate = usp10.ScriptStringValidate
+ScriptString_pLogAttr = usp10.ScriptString_pLogAttr
+ScriptItemizeOpenType = usp10.ScriptItemizeOpenType
+ScriptShapeOpenType = usp10.ScriptShapeOpenType
+ScriptPlaceOpenType = usp10.ScriptPlaceOpenType
+ScriptGetFontScriptTags = usp10.ScriptGetFontScriptTags
+ScriptGetFontLanguageTags = usp10.ScriptGetFontLanguageTags
+ScriptGetFontFeatureTags = usp10.ScriptGetFontFeatureTags
+ScriptGetFontAlternateGlyphs = usp10.ScriptGetFontAlternateGlyphs
+ScriptSubstituteSingleGlyph = usp10.ScriptSubstituteSingleGlyph
+ScriptPositionSingleGlyph = usp10.ScriptPositionSingleGlyph

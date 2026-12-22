@@ -1,29 +1,82 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Monitors: the Mac's main screen is the one monitor, `\\.\DISPLAY1`, the primary, with the work area that
-//! `window::work_area` gives, without the menu bar and the Dock.
+//! Monitors: the Mac's displays. The main one is `\\.\DISPLAY1`, the primary, whose size is the program's screen, see
+//! `ChangeDisplaySettings`, and whose work area `window::work_area` gives, without the menu bar and the Dock.
 
 use crate::effects::*;
 use crate::state::*;
-use crate::own::{Wide, ascii};
+use crate::own::{Wide, ascii, fill, same, scratch};
 use crate::region::Rect;
 use crate::window;
 
-/// The monitor's handle.
+/// The primary monitor's handle; the others' follow it, as in host/bridge-ui.m.
 pub const MONITOR: u64 = 0x4D4F4E31;
 const MONITOR_DEFAULTTONULL: u64 = 0;
 
-fn whole<S: Sys>(s: &S) -> Rect { let (w, h) = window::screen_size(s); Rect::new(0, 0, w, h) }
+/// A display's place, its work area, and how many displays there are.
+pub fn places<S: Sys>(s: &S, number: u64) -> (Rect, Rect, u64) {
+    let b = scratch(s, 64);
+    fill(b, 0, 64);
+    let n = s.ui(crate::display::UI_MODE, 0xFFFFFFFFFFFFFFFD, b, number, 0, 0, 0);
+    if number == 0 {
+        let (w, h) = window::screen_size(s);
+        return (Rect::new(0, 0, w, h), window::work_area(s), if n == 0 { 1 } else { n });
+    }
+    let at = |i: u64| peek(b + 8 * i) as i64;
+    (Rect::new(at(0), at(1), at(2), at(3)), Rect::new(at(4), at(5), at(6), at(7)), n)
+}
+/// The place around all displays, SM_XVIRTUALSCREEN and its kin.
+pub fn everything<S: Sys>(s: &S) -> Rect {
+    let (mut r, _, n) = places(s, 0);
+    let mut i = 1u64;
+    while i < n {
+        let (o, _, _) = places(s, i);
+        r = Rect::new(if o.l < r.l { o.l } else { r.l }, if o.t < r.t { o.t } else { r.t }, if o.r > r.r { o.r } else { r.r }, if o.b > r.b { o.b } else { r.b });
+        i += 1;
+    }
+    r
+}
+/// The number of the display with this name, `\\.\DISPLAY2` or without the front, if there is one.
+pub fn named<S: Sys>(s: &S, name: Wide) -> Option<u64> {
+    let (_, _, n) = places(s, 0);
+    let mut i = 0u64;
+    while i < n && i < 9 {
+        let whole = device(s, i);
+        let short = whole.from(4);
+        if (name.count == whole.count && same(name.at, whole.at, 2 * name.count)) || (name.count == short.count && same(name.at, short.at, 2 * name.count)) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+/// A display's name.
+pub fn device<S: Sys>(s: &S, number: u64) -> Wide {
+    let name = ascii(s, b"\\\\.\\DISPLAY1");
+    poke16(name.at + 2 * (name.count - 1), 0x31 + number);
+    name
+}
 fn put_rect(at: u64, r: Rect) { poke32(at, r.l as u64); poke32(at + 4, r.t as u64); poke32(at + 8, r.r as u64); poke32(at + 12, r.b as u64); }
 fn read_rect<S: Sys>(s: &S, at: u64) -> Result<Rect, Fault> {
     Ok(Rect::new(s.r32(at)? as i32 as i64, s.r32(at + 4)? as i32 as i64, s.r32(at + 8)? as i32 as i64, s.r32(at + 12)? as i32 as i64))
 }
-/// The monitor, or for MONITOR_DEFAULTTONULL none when the place is off the screen.
+/// The monitor that has most of a place. For one off them all, by the flags, none, the primary or the nearest.
 fn by_place<S: Sys>(s: &S, r: Rect, flags: u64) -> u64 {
-    let screen = whole(s);
-    let meets = r.l < screen.r && r.r > screen.l && r.t < screen.b && r.b > screen.t;
-    if !meets && flags & 0xFFFFFFFF == MONITOR_DEFAULTTONULL { 0 } else { MONITOR }
+    let (_, _, n) = places(s, 0);
+    let (mut best, mut most) = (0u64, 0i64);
+    let (mut near, mut least) = (0u64, 0x7FFFFFFFFFFFFFFFi64);
+    let mut i = 0u64;
+    while i < n {
+        let (m, _, _) = places(s, i);
+        let w = (if r.r < m.r { r.r } else { m.r }) - (if r.l > m.l { r.l } else { m.l });
+        let h = (if r.b < m.b { r.b } else { m.b }) - (if r.t > m.t { r.t } else { m.t });
+        if w > 0 && h > 0 && w * h > most { most = w * h; best = i; }
+        let (dx, dy) = (if w < 0 { -w } else { 0 }, if h < 0 { -h } else { 0 });
+        let away = dx * dx + dy * dy;
+        if away < least { least = away; near = i; }
+        i += 1;
+    }
+    if most > 0 { return MONITOR + best; }
+    match flags & 0xFFFFFFFF { MONITOR_DEFAULTTONULL => 0, 2 => MONITOR + near, _ => MONITOR }
 }
 
 /// POINT by value: x in the low 32 bits, y in the high.
@@ -48,16 +101,19 @@ pub fn MonitorFromWindow<S: Sys>(s: &S, h: u64, flags: u64) -> Answer {
 
 /// MONITORINFO: cbSize 0, rcMonitor 4, rcWork 20, dwFlags 36; MONITORINFOEX adds szDevice at 40, 32 units.
 fn monitor_info<S: Sys>(s: &S, h: u64, to: u64, narrow: bool) -> Answer {
-    if h != MONITOR || to == 0 { crate::rtl::set_last_error(s, 87); return Ok(0); }
+    let (place, work, count) = places(s, if h >= MONITOR && h < MONITOR + 9 { h - MONITOR } else { 0 });
+    // ERROR_INVALID_MONITOR_HANDLE.
+    if h < MONITOR || h >= MONITOR + count { crate::rtl::set_last_error(s, 1461); return Ok(0); }
+    if to == 0 { crate::rtl::set_last_error(s, 87); return Ok(0); }
     let size = s.r32(to)?;
     let ex = if narrow { 72 } else { 104 };
     if size != 40 && size != ex { crate::rtl::set_last_error(s, 87); return Ok(0); }
     let b = s.span(to, size, WRITE)?;
-    put_rect(b + 4, whole(s));
-    put_rect(b + 20, window::work_area(s));
-    poke32(b + 36, 1);
+    put_rect(b + 4, place);
+    put_rect(b + 20, work);
+    poke32(b + 36, if h == MONITOR { 1 } else { 0 });
     if size == ex {
-        let name = ascii(s, b"\\\\.\\DISPLAY1");
+        let name = device(s, h - MONITOR);
         let mut i = 0u64;
         while i < 32 {
             let c = if i < name.count { name.get(i) } else { 0 };
@@ -70,25 +126,29 @@ fn monitor_info<S: Sys>(s: &S, h: u64, to: u64, narrow: bool) -> Answer {
 pub fn GetMonitorInfoW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { monitor_info(s, h, to, false) }
 pub fn GetMonitorInfoA<S: Sys>(s: &S, h: u64, to: u64) -> Answer { monitor_info(s, h, to, true) }
 
-/// The callback once, for the one monitor, with its rectangle, within the clip if there is one.
+/// The callback for each monitor, with its rectangle, within the clip if there is one, until it says to stop.
 pub fn EnumDisplayMonitors<S: Sys>(s: &S, dc: u64, clip: u64, proc: u64, data: u64) -> Answer {
     if proc == 0 { return Ok(0); }
-    let mut r = whole(s);
-    if clip != 0 {
-        let c = read_rect(s, clip)?;
-        r = Rect::new(if c.l > r.l { c.l } else { r.l }, if c.t > r.t { c.t } else { r.t }, if c.r < r.r { c.r } else { r.r }, if c.b < r.b { c.b } else { r.b });
-        if r.l >= r.r || r.t >= r.b { return Ok(1); }
-    }
+    let c = if clip != 0 { read_rect(s, clip)? } else { everything(s) };
     let at = crate::shellapi::guest_alloc(s, 16);
     if at == 0 { return Ok(0); }
-    let b = s.span(at, 16, WRITE)?;
-    put_rect(b, r);
-    let _ = s.call(proc, &[MONITOR, dc, at, data])?;
+    let (_, _, n) = places(s, 0);
+    let (mut i, mut go) = (0u64, true);
+    while i < n && go {
+        let (r, _, _) = places(s, i);
+        let r = Rect::new(if c.l > r.l { c.l } else { r.l }, if c.t > r.t { c.t } else { r.t }, if c.r < r.r { c.r } else { r.r }, if c.b < r.b { c.b } else { r.b });
+        if r.l < r.r && r.t < r.b {
+            let b = s.span(at, 16, WRITE)?;
+            put_rect(b, r);
+            go = s.call(proc, &[MONITOR + i, dc, at, data])? & 0xFFFFFFFF != 0;
+        }
+        i += 1;
+    }
     crate::shellapi::guest_free(s, at);
-    Ok(1)
+    Ok(go as u64)
 }
 
-/// DISPLAY_DEVICE for the one adapter and its monitor: cb 0, DeviceName 4 (32 units), DeviceString (128 units),
+/// DISPLAY_DEVICE for each display of the adapter and its monitor: cb 0, DeviceName 4 (32 units), DeviceString (128 units),
 /// StateFlags, DeviceID, DeviceKey.
 fn put(at: u64, text: Wide, room: u64, narrow: bool) {
     let mut i = 0u64;
@@ -97,20 +157,27 @@ fn put(at: u64, text: Wide, room: u64, narrow: bool) {
 /// The GPU that all of Mast says there is, whatever the Mac's is: games offer DLSS and ray tracing by it. The graphics
 /// bridges have the same, with its PCI numbers and driver version, and so does `resources/registry.txt`.
 pub const GPU: &[u8] = b"NVIDIA GeForce RTX 4080";
-fn display_device<S: Sys>(s: &S, device: u64, index: u64, to: u64, narrow: bool) -> Answer {
-    if index & 0xFFFFFFFF != 0 || to == 0 { return Ok(0); }
+fn display_device<S: Sys>(s: &S, of: u64, index: u64, to: u64, narrow: bool) -> Answer {
+    let index = index & 0xFFFFFFFF;
+    if to == 0 { return Ok(0); }
+    let number = if of == 0 { index } else {
+        if index != 0 { return Ok(0); }
+        match named(s, crate::display::text_of(s, of, narrow)?) { Some(n) => n, None => return Ok(0) }
+    };
+    if number >= places(s, 0).2 { return Ok(0); }
     let unit = if narrow { 1 } else { 2 };
     let size = s.r32(to)?;
     let need = 4 + unit * (32 + 128) + 4 + unit * (128 + 128);
     if size < need { return Ok(0); }
     let b = s.span(to, need, WRITE)?;
-    let monitor = device != 0;
-    let name: &[u8] = if monitor { b"\\\\.\\DISPLAY1\\Monitor0" } else { b"\\\\.\\DISPLAY1" };
-    let what: &[u8] = if monitor { b"Built-in Display" } else { GPU };
-    put(b + 4, ascii(s, name), 32, narrow);
+    let monitor = of != 0;
+    let name = if monitor { ascii(s, b"\\\\.\\DISPLAY1\\Monitor0") } else { device(s, number) };
+    if monitor { poke16(name.at + 2 * 11, 0x31 + number); }
+    let what: &[u8] = if monitor { b"Generic PnP Monitor" } else { GPU };
+    put(b + 4, name, 32, narrow);
     put(b + 4 + 32 * unit, ascii(s, what), 128, narrow);
     // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP 1, PRIMARY_DEVICE 4; a monitor's ACTIVE 1 and ATTACHED 2.
-    poke32(b + 4 + 160 * unit, if monitor { 3 } else { 5 });
+    poke32(b + 4 + 160 * unit, if monitor { 3 } else if number == 0 { 5 } else { 1 });
     let id: &[u8] = if monitor { b"MONITOR\\MST0001\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000" } else { b"PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE&REV_A1" };
     let key: &[u8] = if monitor { b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000" }
         else { b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{4D535400-0000-4000-8000-000000000001}\\0000" };

@@ -1,0 +1,454 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! user32's functions that only few programs call: lists of properties, messages to all windows, windows in rows, lists of
+//! folders in dialogs, and what is asked of devices that aren't there.
+
+use crate::effects::*;
+use crate::k_base::{bool_of, fail, maybe_narrow, maybe_wide, put_narrow, put_wide};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::own::{Buffer, Wide, ascii, give_back, keep};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::text;
+use crate::window::{self, any};
+
+const BAD_WINDOW: u64 = 1400;
+const BAD_PARAMETER: u64 = 87;
+
+fn signed(v: u64) -> i64 { (v & 0xFFFFFFFF) as u32 as i32 as i64 }
+fn own<S: Sys>(s: &S, w: u64) -> bool { w != 0 && !crate::foreign::is(w) && peek(w + window::W_HANDLE) != 0 && s.id() != 0 }
+
+// Properties.
+
+/// EnumProps: the names are texts, or atoms in the place of the pointer. It gives the last answer of the function, or -1 if it
+/// found none. Partial: a window of another process has none here.
+fn props<S: Sys>(s: &S, h: u64, function: u64, more: Option<u64>, narrow: bool) -> Answer {
+    let w = any(s, h);
+    if w == 0 { return fail(s, BAD_WINDOW); }
+    if !own(s, w) { return Ok(0xFFFFFFFF); }
+    // The function may take the property away that it is told of.
+    let (mut n, mut p) = (0u64, peek(w + window::W_PROPS));
+    while p != 0 { n += 1; p = peek(p); }
+    let l = keep(16 * n + 16);
+    let mut i = 0u64;
+    p = peek(w + window::W_PROPS);
+    while p != 0 { poke(l + 16 * i, peek(p + 8)); poke(l + 16 * i + 8, peek(p + 16)); i += 1; p = peek(p); }
+    let mut r = 0xFFFFFFFFu64;
+    let place = guest_keep(s, 600);
+    i = 0;
+    while i < n {
+        let (key, value) = (peek(l + 16 * i), peek(l + 16 * i + 8));
+        i += 1;
+        // The runtime's own: see SetWindowContextHelpId.
+        if key >> 16 != 0 { continue; }
+        let mut name = key;
+        if let Some(t) = window::atom_name(s, key) { if narrow { put_narrow(s, place, 600, t)?; } else { put_wide(s, place, 300, t)?; } name = place; }
+        let answer = match more { Some(m) => s.call(function, &[h, name, value, m]), None => s.call(function, &[h, name, value]) };
+        match answer { Ok(v) => r = v & 0xFFFFFFFF, Err(e) => { give_back(l); free_guest(s, place); return Err(e); } }
+        if r == 0 { break; }
+    }
+    give_back(l);
+    free_guest(s, place);
+    Ok(r)
+}
+pub fn EnumPropsW<S: Sys>(s: &S, h: u64, function: u64) -> Answer { props(s, h, function, None, false) }
+pub fn EnumPropsA<S: Sys>(s: &S, h: u64, function: u64) -> Answer { props(s, h, function, None, true) }
+pub fn EnumPropsExW<S: Sys>(s: &S, h: u64, function: u64, more: u64) -> Answer { props(s, h, function, Some(more), false) }
+pub fn EnumPropsExA<S: Sys>(s: &S, h: u64, function: u64, more: u64) -> Answer { props(s, h, function, Some(more), true) }
+/// A window's number for help, which is kept as a property under a key that no program can have.
+const HELP: u64 = 0x10001;
+pub fn SetWindowContextHelpId<S: Sys>(s: &S, h: u64, id: u64) -> Answer { let w = any(s, h); if !own(s, w) { return fail(s, BAD_WINDOW); } window::prop_of(w, HELP, id & 0xFFFFFFFF, if id & 0xFFFFFFFF == 0 { 2 } else { 1 }); Ok(1) }
+/// The nearest number of the window or those that it is in.
+pub fn GetWindowContextHelpId<S: Sys>(s: &S, h: u64) -> Answer {
+    let mut w = any(s, h);
+    if w == 0 { return fail(s, BAD_WINDOW); }
+    while own(s, w) { let v = window::prop_of(w, HELP, 0, 0); if v != 0 { return Ok(v); } w = peek(w + window::W_PARENT); }
+    Ok(0)
+}
+
+// Messages.
+
+/// SendMessageCallback. Partial: the answer is waited for, and the function told of it before this returns, which Windows does so for
+/// windows of the calling thread only.
+fn with_callback<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, function: u64, data: u64, narrow: bool) -> Answer {
+    // To all windows, HWND_BROADCAST: each answers for itself.
+    if h & 0xFFFFFFFF == 0xFFFF {
+        let l = crate::foreign::below(s, window::desktop(s));
+        let mut i = 0u64;
+        while peek(l + 8 * i) != 0 { let one = window::handle(peek(l + 8 * i)); i += 1; if any(s, one) != 0 { with_callback(s, one, message, wp, lp, function, data, narrow)?; } }
+        give_back(l);
+        return Ok(1);
+    }
+    if any(s, h) == 0 { return fail(s, BAD_WINDOW); }
+    let r = if narrow { window::SendMessageA(s, h, message, wp, lp)? } else { window::SendMessageW(s, h, message, wp, lp)? };
+    if function != 0 { s.call(function, &[h, message & 0xFFFFFFFF, data, r])?; }
+    Ok(1)
+}
+pub fn SendMessageCallbackW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, function: u64, data: u64) -> Answer { with_callback(s, h, message, wp, lp, function, data, false) }
+pub fn SendMessageCallbackA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, function: u64, data: u64) -> Answer { with_callback(s, h, message, wp, lp, function, data, true) }
+/// BroadcastSystemMessage: to the applications' top windows. BSF_QUERY 1 ends with the first that answers 0 or
+/// BROADCAST_QUERY_DENY, BSF_IGNORECURRENTTASK 2 leaves out the own ones, BSF_POSTMESSAGE 0x10 doesn't wait. Partial: other
+/// components, as drivers, get none.
+fn broadcast<S: Sys>(s: &S, flags: u64, whom: u64, message: u64, wp: u64, lp: u64, narrow: bool) -> Answer {
+    let to = if whom == 0 { 0 } else { s.r32(whom)? };
+    // BSM_ALLCOMPONENTS 0 and BSM_APPLICATIONS 8.
+    if to != 0 && to & 8 == 0 { return Ok(1); }
+    s.want32(whom, 8)?;
+    let l = crate::foreign::below(s, window::desktop(s));
+    let (mut i, mut r) = (0u64, 1u64);
+    while peek(l + 8 * i) != 0 {
+        let h = window::handle(peek(l + 8 * i));
+        i += 1;
+        let w = any(s, h);
+        if w == 0 || (flags & 2 != 0 && own(s, w)) { continue; }
+        if flags & 0x10 != 0 { window::PostMessageW(s, h, message, wp, lp)?; continue; }
+        let v = if narrow { window::SendMessageA(s, h, message, wp, lp)? } else { window::SendMessageW(s, h, message, wp, lp)? };
+        if flags & 1 != 0 && (v & 0xFFFFFFFF == 0 || v & 0xFFFFFFFF == 0x424D5144) { s.want32(whom, 8)?; r = 0; break; }
+    }
+    give_back(l);
+    Ok(r)
+}
+pub fn BroadcastSystemMessageW<S: Sys>(s: &S, flags: u64, whom: u64, message: u64, wp: u64, lp: u64) -> Answer { broadcast(s, flags, whom, message, wp, lp, false) }
+pub fn BroadcastSystemMessageA<S: Sys>(s: &S, flags: u64, whom: u64, message: u64, wp: u64, lp: u64) -> Answer { broadcast(s, flags, whom, message, wp, lp, true) }
+/// BSMINFO, which says who refused, is left as it is.
+pub fn BroadcastSystemMessageExW<S: Sys>(s: &S, flags: u64, whom: u64, message: u64, wp: u64, lp: u64, _info: u64) -> Answer { broadcast(s, flags, whom, message, wp, lp, false) }
+pub fn BroadcastSystemMessageExA<S: Sys>(s: &S, flags: u64, whom: u64, message: u64, wp: u64, lp: u64, _info: u64) -> Answer { broadcast(s, flags, whom, message, wp, lp, true) }
+/// SetMessageExtraInfo. Partial: GetMessageExtraInfo doesn't give it back.
+pub fn SetMessageExtraInfo<S: Sys>(_s: &S, _v: u64) -> Answer { Ok(0) }
+/// GetCurrentInputMessageSource: IMDT_UNAVAILABLE and IMO_UNAVAILABLE.
+pub fn GetCurrentInputMessageSource<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; s.w32(to + 4, 0)?; Ok(1) }
+pub fn UnhookWindowsHook<S: Sys>(s: &S, kind: u64, function: u64) -> Answer { crate::hooks::unhook_by(s, kind, function) }
+
+// Windows in rows.
+
+/// The windows that TileWindows and CascadeWindows move: those that are given, or the visible ones in the parent.
+fn chosen<S: Sys>(s: &S, parent: u64, count: u64, list: u64, how: u64) -> Result<(u64, u64), Fault> {
+    let n = count & 0xFFFFFFFF;
+    let (mut from, mut all) = (0u64, n);
+    if list == 0 || n == 0 {
+        let p = if parent == 0 { window::desktop(s) } else { any(s, parent) };
+        from = crate::foreign::below(s, p);
+        all = 0;
+        while peek(from + 8 * all) != 0 { all += 1; }
+    }
+    let l = keep(8 * all + 8);
+    let word = s.word(list);
+    let (mut i, mut k) = (0u64, 0u64);
+    while i < all {
+        let h = if from != 0 { window::handle(peek(from + 8 * i)) } else if word == 4 { s.r32(list + 4 * i)? } else { s.r64(list + 8 * i)? };
+        i += 1;
+        let w = any(s, h);
+        if !own(s, w) || window::IsWindowVisible(s, h)? == 0 || window::IsIconic(s, h)? != 0 { continue; }
+        // MDITILE_SKIPDISABLED 2 leaves out disabled windows, and those without a caption are no windows to put in order.
+        let style = peek(w + window::W_STYLE);
+        if (how & 2 != 0 && style & 0x08000000 != 0) || (from != 0 && style & 0x00C00000 != 0x00C00000) { continue; }
+        poke(l + 8 * k, h);
+        k += 1;
+    }
+    if from != 0 { give_back(from); }
+    Ok((l, k))
+}
+/// The room for them: a rectangle, the parent's inside, or the work area.
+fn room_for<S: Sys>(s: &S, parent: u64, rect: u64) -> Result<(i64, i64, i64, i64), Fault> {
+    let p = guest_keep(s, 16);
+    if rect != 0 { s.give(p, s.span(rect, 16, READ)?, 16)?; } else if parent != 0 { window::GetClientRect(s, parent, p)?; } else { crate::look::SystemParametersInfoW(s, 0x30, 0, p, 0)?; }
+    let r = (signed(s.r32(p)?), signed(s.r32(p + 4)?), signed(s.r32(p + 8)?), signed(s.r32(p + 12)?));
+    free_guest(s, p);
+    Ok(r)
+}
+fn place<S: Sys>(s: &S, h: u64, x: i64, y: i64, cx: i64, cy: i64, size: bool) -> Answer {
+    // SWP_NOZORDER 4, SWP_NOACTIVATE 0x10, SWP_NOSIZE 1.
+    window::SetWindowPos(s, h, 0, x as u64, y as u64, cx as u64, cy as u64, 0x14 | if size { 0 } else { 1 })
+}
+pub fn CascadeWindows<S: Sys>(s: &S, parent: u64, how: u64, rect: u64, count: u64, list: u64) -> Answer {
+    let (l, n) = chosen(s, parent, count, list, how)?;
+    let (x, y, r, b) = room_for(s, parent, rect)?;
+    // Each a caption's height further than the one before, in three quarters of the room.
+    let step = crate::user::GetSystemMetrics(s, 4)? as i64 + crate::user::GetSystemMetrics(s, 33)? as i64;
+    let (cx, cy) = ((r - x) * 3 / 4, (b - y) * 3 / 4);
+    let rows = if step > 0 && b - y - cy >= step { (b - y - cy) / step + 1 } else { 1 };
+    let mut i = 0u64;
+    // The last of the list is the lowest, which comes first.
+    while i < n { let k = i as i64 % rows; let sizing = peek(any(s, peek(l + 8 * (n - 1 - i))) + window::W_STYLE) & 0x00040000 != 0; place(s, peek(l + 8 * (n - 1 - i)), x + k * step, y + k * step, cx, cy, sizing)?; i += 1; }
+    give_back(l);
+    Ok(n)
+}
+/// MDITILE_VERTICAL 0 beside each other, _HORIZONTAL 1 above each other; from four windows on in a square.
+pub fn TileWindows<S: Sys>(s: &S, parent: u64, how: u64, rect: u64, count: u64, list: u64) -> Answer {
+    let (l, n) = chosen(s, parent, count, list, how)?;
+    if n == 0 { give_back(l); return Ok(0); }
+    let (x, y, r, b) = room_for(s, parent, rect)?;
+    let mut side = 1u64;
+    while (side + 1) * (side + 1) <= n { side += 1; }
+    // As many columns, or rows, as the square has, and the rest in the last ones.
+    let (lines, mut i) = (if n < 4 { if how & 1 != 0 { 1 } else { n } } else { side }, 0u64);
+    let mut column = 0u64;
+    while column < lines {
+        let each = n / lines + if column >= lines - n % lines { 1 } else { 0 };
+        let mut row = 0u64;
+        while row < each {
+            let (x0, x1) = (x + (r - x) * column as i64 / lines as i64, x + (r - x) * (column as i64 + 1) / lines as i64);
+            let (y0, y1) = (y + (b - y) * row as i64 / each as i64, y + (b - y) * (row as i64 + 1) / each as i64);
+            place(s, peek(l + 8 * i), x0, y0, x1 - x0, y1 - y0, true)?;
+            i += 1;
+            row += 1;
+        }
+        column += 1;
+    }
+    give_back(l);
+    Ok(n)
+}
+/// ArrangeIconicWindows: Mast has no icons of minimized windows in a parent, so it only gives a row's height, SM_CYICONSPACING.
+pub fn ArrangeIconicWindows<S: Sys>(s: &S, h: u64) -> Answer { if any(s, h) == 0 { return fail(s, BAD_WINDOW); } crate::user::GetSystemMetrics(s, 39) }
+pub fn AnyPopup<S: Sys>(s: &S) -> Answer {
+    let l = crate::foreign::below(s, window::desktop(s));
+    let (mut i, mut r) = (0u64, 0u64);
+    while peek(l + 8 * i) != 0 { let h = window::handle(peek(l + 8 * i)); i += 1; let w = any(s, h); if own(s, w) && peek(w + window::W_OWNER) != 0 && window::IsWindowVisible(s, h)? != 0 { r = 1; } }
+    give_back(l);
+    Ok(r)
+}
+/// CalculatePopupWindowPosition: a popup at a point by TrackPopupMenu's flags, inside the work area, and beside `exclude`.
+pub fn CalculatePopupWindowPosition<S: Sys>(s: &S, anchor: u64, size: u64, flags: u64, exclude: u64, to: u64) -> Answer {
+    let (x, y, cx, cy) = (signed(s.r32(anchor)?), signed(s.r32(anchor + 4)?), signed(s.r32(size)?), signed(s.r32(size + 4)?));
+    if cx < 0 || cy < 0 { return fail(s, BAD_PARAMETER); }
+    let m = crate::monitors::MonitorFromPoint(s, s.r64(anchor)?, 2)?;
+    let p = guest_keep(s, 40);
+    s.w32(p, 40)?;
+    crate::monitors::GetMonitorInfoW(s, m, p)?;
+    // TPM_WORKAREA 0x10000 keeps it off the task bar.
+    let o = if flags & 0x10000 != 0 { 20 } else { 4 };
+    let (l, t, r, b) = (signed(s.r32(p + o)?), signed(s.r32(p + o + 4)?), signed(s.r32(p + o + 8)?), signed(s.r32(p + o + 12)?));
+    free_guest(s, p);
+    let mut left = if flags & 8 != 0 { x - cx } else if flags & 4 != 0 { x - cx / 2 } else { x };
+    let mut top = if flags & 0x20 != 0 { y - cy } else if flags & 0x10 != 0 { y - cy / 2 } else { y };
+    let inside = |v: i64, n: i64, a: i64, z: i64| -> i64 { let v = if v + n > z { z - n } else { v }; if v < a { a } else { v } };
+    // One that would go over the edge opens to the other side of the point.
+    if flags & 0xC == 0 && left + cx > r && x - cx >= l { left = x - cx; }
+    if flags & 0x30 == 0 && top + cy > b && y - cy >= t { top = y - cy; }
+    left = inside(left, cx, l, r);
+    top = inside(top, cy, t, b);
+    if exclude != 0 {
+        let (el, et, er, eb) = (signed(s.r32(exclude)?), signed(s.r32(exclude + 4)?), signed(s.r32(exclude + 8)?), signed(s.r32(exclude + 12)?));
+        if left < er && left + cx > el && top < eb && top + cy > et {
+            // TPM_VERTICAL 0x40 keeps the height rather than the side.
+            if flags & 0x40 != 0 { if eb + cy <= b { top = eb; } else if et - cy >= t { top = et - cy; } else if er + cx <= r { left = er; } else if el - cx >= l { left = el - cx; } }
+            else if er + cx <= r { left = er; } else if el - cx >= l { left = el - cx; } else if eb + cy <= b { top = eb; } else if et - cy >= t { top = et - cy; }
+        }
+    }
+    let c = [left, top, left + cx, top + cy];
+    let mut i = 0usize;
+    while i < 4 { s.w32(to + 4 * i as u64, c[i] as u64 & 0xFFFFFFFF)?; i += 1; }
+    Ok(1)
+}
+/// TITLEBARINFO: its size 44, the bar, and the states of it, of nothing, and of the buttons to minimize, to maximize, for help
+/// and to close: STATE_SYSTEM_INVISIBLE 0x8000 and _UNAVAILABLE 1, and _FOCUSABLE 0x100000 for the bar.
+pub fn GetTitleBarInfo<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let w = any(s, h);
+    if w == 0 { return fail(s, BAD_WINDOW); }
+    if s.r32(to)? != 44 { return fail(s, BAD_PARAMETER); }
+    s.span(to, 44, WRITE)?;
+    let p = guest_keep(s, 16);
+    window::GetWindowRect(s, h, p)?;
+    let (style, extended) = (peek(w + window::W_STYLE), peek(w + window::W_EXSTYLE));
+    let caption = style & 0x00C00000 == 0x00C00000;
+    let edge = if style & 0x00040000 != 0 { crate::user::GetSystemMetrics(s, 33)? } else { crate::user::GetSystemMetrics(s, 8)? };
+    let (l, t, r) = (s.r32(p)?, s.r32(p + 4)?, s.r32(p + 8)?);
+    free_guest(s, p);
+    let high = if caption { crate::user::GetSystemMetrics(s, 4)? } else { 0 };
+    s.w32(to + 4, l.wrapping_add(edge) & 0xFFFFFFFF)?;
+    s.w32(to + 8, t.wrapping_add(edge) & 0xFFFFFFFF)?;
+    s.w32(to + 12, r.wrapping_sub(edge) & 0xFFFFFFFF)?;
+    s.w32(to + 16, t.wrapping_add(edge + high) & 0xFFFFFFFF)?;
+    let menu = style & 0x00080000 != 0 && caption;
+    let (small, large) = (style & 0x00020000 != 0, style & 0x00010000 != 0);
+    let button = |on: bool| -> u64 { if !menu || (!small && !large) { 0x8000 } else if on { 0 } else { 1 } };
+    let states = [0x100000 | if caption { 0 } else { 0x8000 }, 0, button(small), button(large), if menu && extended & 0x400 != 0 && !small && !large { 0 } else { 0x8000 }, if menu { 0 } else { 0x8000 }];
+    let mut i = 0usize;
+    while i < 6 { s.w32(to + 20 + 4 * i as u64, states[i])?; i += 1; }
+    Ok(1)
+}
+/// DrawCaption: DC_ACTIVE 1, DC_TEXT 8, DC_INBUTTON 0x10. Partial: no icon and no gradient.
+pub fn DrawCaption<S: Sys>(s: &S, h: u64, dc: u64, rect: u64, flags: u64) -> Answer {
+    if any(s, h) == 0 { return fail(s, BAD_WINDOW); }
+    // COLOR_ACTIVECAPTION 2, _INACTIVECAPTION 3, _CAPTIONTEXT 9, _INACTIVECAPTIONTEXT 19, _BTNFACE 15, _BTNTEXT 18.
+    let (back, front) = if flags & 0x10 != 0 { (15, 18) } else if flags & 1 != 0 { (2, 9) } else { (3, 19) };
+    crate::look::FillRect(s, dc, rect, crate::look::GetSysColorBrush(s, back)?)?;
+    if flags & 8 == 0 { return Ok(1); }
+    let p = guest_keep(s, 1040);
+    if p == 0 { return Ok(0); }
+    window::GetWindowTextW(s, h, p + 16, 500)?;
+    s.give(p, s.span(rect, 16, READ)?, 16)?;
+    s.w32(p, s.r32(p)?.wrapping_add(4) & 0xFFFFFFFF)?;
+    let color = crate::gdi::SetTextColor(s, dc, crate::look::GetSysColor(s, front)?)?;
+    let mode = crate::gdi::SetBkMode(s, dc, 1)?;
+    // DT_VCENTER, DT_SINGLELINE, DT_NOPREFIX and DT_END_ELLIPSIS.
+    crate::look::DrawTextW(s, dc, p + 16, 0xFFFFFFFFFFFFFFFF, p, 0x8824)?;
+    crate::gdi::SetTextColor(s, dc, color)?;
+    crate::gdi::SetBkMode(s, dc, mode)?;
+    free_guest(s, p);
+    Ok(1)
+}
+/// PaintDesktop: the desktop's color, as there is no picture.
+pub fn PaintDesktop<S: Sys>(s: &S, dc: u64) -> Answer {
+    let p = guest_keep(s, 16);
+    crate::gdi::GetClipBox(s, dc, p)?;
+    let r = crate::look::FillRect(s, dc, p, crate::look::GetSysColorBrush(s, 1)?);
+    free_guest(s, p);
+    r
+}
+/// EndTask: asks the window to close. Partial: a program that doesn't isn't ended.
+pub fn EndTask<S: Sys>(s: &S, h: u64, _shutdown: u64, _force: u64) -> Answer { if any(s, h) == 0 { return fail(s, BAD_WINDOW); } window::PostMessageW(s, h, 0x10, 0, 0) }
+fn module_name<S: Sys>(s: &S, h: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let w = any(s, h);
+    if w == 0 { return fail(s, BAD_WINDOW); }
+    // Those of other processes have none, as the function's page says.
+    if !own(s, w) { return Ok(0); }
+    let m = peek(w + window::W_INSTANCE);
+    if narrow { crate::k_base::GetModuleFileNameA(s, m, to, room) } else { crate::k_base::GetModuleFileNameW(s, m, to, room) }
+}
+pub fn GetWindowModuleFileNameW<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer { module_name(s, h, to, room, false) }
+pub fn GetWindowModuleFileNameA<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer { module_name(s, h, to, room, true) }
+/// SetClassWord: GCW_ATOM can't be set, and others are longs.
+pub fn SetClassWord<S: Sys>(s: &S, h: u64, index: u64, value: u64) -> Answer {
+    let old = window::GetClassLongW(s, h, index)?;
+    window::SetClassLongW(s, h, index, old & 0xFFFF0000 | value & 0xFFFF)?;
+    Ok(old & 0xFFFF)
+}
+
+// Lists of folders in dialogs. LB_ADDSTRING 0x180, LB_RESETCONTENT 0x184, LB_GETCURSEL 0x188, LB_GETTEXT 0x189, LB_GETTEXTLEN
+// 0x18A, LB_DIR 0x18D; and a combo box's CB_DIR 0x145, CB_GETCURSEL 0x147, CB_GETLBTEXT 0x148, CB_GETLBTEXTLEN 0x149 and
+// CB_RESETCONTENT 0x14B.
+
+/// The path is a folder and a pattern; the program's folder changes to that, and the pattern alone stays in the text.
+fn fill_list<S: Sys>(s: &S, h: u64, path: u64, list: u64, shown: u64, kind: u64, combo: bool, narrow: bool) -> Answer {
+    let w = if narrow { maybe_narrow(s, path)? } else { maybe_wide(s, path)? };
+    let cut = most(w.after_last(92), most(w.after_last(47), if w.get(1) == 58 { 2 } else { 0 }));
+    // A folder without a pattern means all in it.
+    let pattern = if cut >= w.count { ascii(s, b"*.*") } else { w.from(cut) };
+    if cut != 0 {
+        let p = guest_wide(s, w.first(if cut > 3 { cut - 1 } else { cut }))?;
+        let good = crate::k_files::SetCurrentDirectoryW(s, p)?;
+        free_guest(s, p);
+        if good == 0 { return Ok(0); }
+        if path != 0 { let n = w.count + 1; if narrow { put_narrow(s, path, n, pattern)?; } else { put_wide(s, path, n, pattern)?; } }
+    }
+    if list & 0xFFFFFFFF != 0 {
+        let c = window::GetDlgItem(s, h, list)?;
+        if c == 0 { return Ok(0); }
+        let p = guest_wide(s, pattern)?;
+        window::SendMessageW(s, c, if combo { 0x14B } else { 0x184 }, 0, 0)?;
+        window::SendMessageW(s, c, if combo { 0x145 } else { 0x18D }, kind & 0xFFFF, p)?;
+        free_guest(s, p);
+    }
+    if shown & 0xFFFFFFFF != 0 {
+        let p = guest_keep(s, 0x2000);
+        crate::k_files::GetCurrentDirectoryW(s, 0x1000, p)?;
+        crate::dialog::SetDlgItemTextW(s, h, shown, p)?;
+        free_guest(s, p);
+    }
+    Ok(1)
+}
+pub fn DlgDirListA<S: Sys>(s: &S, h: u64, path: u64, list: u64, shown: u64, kind: u64) -> Answer { fill_list(s, h, path, list, shown, kind, false, true) }
+pub fn DlgDirListW<S: Sys>(s: &S, h: u64, path: u64, list: u64, shown: u64, kind: u64) -> Answer { fill_list(s, h, path, list, shown, kind, false, false) }
+pub fn DlgDirListComboBoxA<S: Sys>(s: &S, h: u64, path: u64, list: u64, shown: u64, kind: u64) -> Answer { fill_list(s, h, path, list, shown, kind, true, true) }
+pub fn DlgDirListComboBoxW<S: Sys>(s: &S, h: u64, path: u64, list: u64, shown: u64, kind: u64) -> Answer { fill_list(s, h, path, list, shown, kind, true, false) }
+/// What is chosen: `[folder]` gives `folder\` and 1, `[-c-]` gives `c:` and 1, and a file its name and 0.
+fn chosen_name<S: Sys>(s: &S, h: u64, to: u64, room: u64, list: u64, combo: bool, narrow: bool) -> Answer {
+    let c = window::GetDlgItem(s, h, list)?;
+    let room = room & 0xFFFFFFFF;
+    if c == 0 || room == 0 { return Ok(0); }
+    let i = window::SendMessageW(s, c, if combo { 0x147 } else { 0x188 }, 0, 0)?;
+    if i & 0x80000000 != 0 { return Ok(0); }
+    let n = window::SendMessageW(s, c, if combo { 0x149 } else { 0x18A }, i, 0)?;
+    if n & 0x80000000 != 0 { return Ok(0); }
+    let p = guest_keep(s, 2 * n + 4);
+    window::SendMessageW(s, c, if combo { 0x148 } else { 0x189 }, i, p)?;
+    let w = crate::own::keep_wide(s.wide(p)?);
+    free_guest(s, p);
+    let mut b = Buffer::new(s);
+    let folder = w.count > 2 && w.get(0) == 91 && w.get(w.count - 1) == 93;
+    if folder && w.count == 5 && w.get(1) == 45 && w.get(3) == 45 { b.unit(w.get(2)); b.unit(58); } else if folder { b.wide(w.from(1).first(w.count - 2)); b.unit(92); } else { b.wide(w); if w.find(46) == w.count { b.unit(46); } }
+    give_back(w.at);
+    let t = b.done().first(room - 1);
+    if narrow { put_narrow(s, to, room, t)?; } else { put_wide(s, to, room, t)?; }
+    Ok(bool_of(folder))
+}
+pub fn DlgDirSelectExA<S: Sys>(s: &S, h: u64, to: u64, room: u64, list: u64) -> Answer { chosen_name(s, h, to, room, list, false, true) }
+pub fn DlgDirSelectExW<S: Sys>(s: &S, h: u64, to: u64, room: u64, list: u64) -> Answer { chosen_name(s, h, to, room, list, false, false) }
+pub fn DlgDirSelectComboBoxExA<S: Sys>(s: &S, h: u64, to: u64, room: u64, list: u64) -> Answer { chosen_name(s, h, to, room, list, true, true) }
+pub fn DlgDirSelectComboBoxExW<S: Sys>(s: &S, h: u64, to: u64, room: u64, list: u64) -> Answer { chosen_name(s, h, to, room, list, true, false) }
+/// GetListBoxInfo: how many items a column has, LB_GETLISTBOXINFO 0x1B2.
+pub fn GetListBoxInfo<S: Sys>(s: &S, h: u64) -> Answer { if any(s, h) == 0 { return fail(s, BAD_WINDOW); } window::SendMessageW(s, h, 0x1B2, 0, 0) }
+
+// The keyboard, the mouse and other devices.
+
+/// GetKeyboardType: an enhanced one 4, of no maker's own kind 0, with 12 function keys.
+pub fn GetKeyboardType<S: Sys>(_s: &S, what: u64) -> Answer { Ok(match what & 0xFFFFFFFF { 0 => 4, 2 => 12, _ => 0 }) }
+/// OemKeyScan: the scan code of a character of the consoles' code page, with 1, 2 and 4 in the upper half for shift, control
+/// and alt.
+pub fn OemKeyScan<S: Sys>(s: &S, c: u64) -> Answer {
+    let p = crate::own::scratch(s, 2);
+    poke8(p, c);
+    let w = text::widen(s, text::OEM, p, 1).0.get(0);
+    let k = crate::user_more::VkKeyScanW(s, w)? & 0xFFFF;
+    if k == 0xFFFF { return Ok(0xFFFFFFFF); }
+    let scan = crate::user::MapVirtualKeyW(s, k & 0xFF, 0)? & 0xFFFF;
+    if scan == 0 { return Ok(0xFFFFFFFF); }
+    Ok(scan | (k >> 8) << 16)
+}
+/// GetMouseMovePointsEx: ERROR_POINT_NOT_FOUND, as no older places are kept.
+pub fn GetMouseMovePointsEx<S: Sys>(s: &S, size: u64, _from: u64, _to: u64, count: u64, _way: u64) -> Answer { fail(s, if size & 0xFFFFFFFF < 16 || count & 0xFFFFFFFF > 64 { BAD_PARAMETER } else { 1171 })?; Ok(0xFFFFFFFF) }
+/// GetIconInfoExA: ICONINFOEX has its size, whether it is an icon, the hot spot, the two bitmaps, a number and two names.
+pub fn GetIconInfoExA<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let p = guest_keep(s, 40);
+    let r = crate::icons::GetIconInfo(s, h, p)?;
+    if r != 0 {
+        let word = s.word(to);
+        s.give(to + 4, s.span(p, 12, READ)?, 12)?;
+        let (mask, color) = (s.r64(p + 16)?, s.r64(p + 24)?);
+        s.wp(to + 16, mask)?;
+        s.wp(to + 16 + word, color)?;
+        let rest = to + 16 + 2 * word;
+        s.w16(rest, 0)?;
+        s.w8(rest + 2, 0)?;
+        s.w8(rest + 262, 0)?;
+    }
+    free_guest(s, p);
+    Ok(r)
+}
+/// GetAutoRotationState: AR_NOSENSOR 0x10.
+pub fn GetAutoRotationState<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0x10)?; Ok(1) }
+pub fn GetDisplayAutoRotationPreferences<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
+/// GetGestureConfig: GC_ALLGESTURES for what is asked. There is no touch screen.
+pub fn GetGestureConfig<S: Sys>(s: &S, h: u64, _zero: u64, _flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if any(s, h) == 0 { return fail(s, BAD_WINDOW); }
+    if size & 0xFFFFFFFF != 12 || count == 0 { return fail(s, BAD_PARAMETER); }
+    for i in 0..least(s.r32(count)?, 16) { s.w32(to + 12 * i + 4, 1)?; s.w32(to + 12 * i + 8, 0)?; }
+    Ok(1)
+}
+pub fn SetGestureConfig<S: Sys>(s: &S, h: u64, _zero: u64, count: u64, from: u64, size: u64) -> Answer {
+    if any(s, h) == 0 { return fail(s, BAD_WINDOW); }
+    if size & 0xFFFFFFFF != 12 || count & 0xFFFFFFFF == 0 || from == 0 { return fail(s, BAD_PARAMETER); }
+    Ok(1)
+}
+
+// Boxes, icons, desktops, errors.
+
+pub fn MessageBoxExA<S: Sys>(s: &S, h: u64, text: u64, title: u64, kind: u64, _language: u64) -> Answer { crate::user::MessageBoxA(s, h, text, title, kind) }
+pub fn PrivateExtractIconsA<S: Sys>(s: &S, file: u64, index: u64, cx: u64, cy: u64, icons: u64, ids: u64, n: u64, flags: u64) -> Answer {
+    if file == 0 { return Ok(0); }
+    let p = guest_wide(s, maybe_narrow(s, file)?)?;
+    let r = crate::shellapi::PrivateExtractIconsW(s, p, index, cx, cy, icons, ids, n, flags);
+    free_guest(s, p);
+    r
+}
+/// CreateDesktopEx: as CreateDesktop; the heap's size is no matter.
+pub fn CreateDesktopExW<S: Sys>(s: &S, name: u64, device: u64, mode: u64, flags: u64, access: u64, security: u64, _heap: u64, _zero: u64) -> Answer { crate::desktops::CreateDesktopW(s, name, device, mode, flags, access, security) }
+pub fn CreateDesktopExA<S: Sys>(s: &S, name: u64, device: u64, mode: u64, flags: u64, access: u64, security: u64, _heap: u64, _zero: u64) -> Answer { crate::desktops::CreateDesktopA(s, name, device, mode, flags, access, security) }
+/// SetLastErrorEx: the kind of error isn't used.
+pub fn SetLastErrorEx<S: Sys>(s: &S, e: u64, _kind: u64) -> Answer { crate::rtl::set_last_error(s, e & 0xFFFFFFFF); Ok(0) }
+pub fn GetSystemDpiForProcess<S: Sys>(_s: &S, _process: u64) -> Answer { Ok(96) }
+pub fn GetDpiAwarenessContextForProcess<S: Sys>(s: &S, _process: u64) -> Answer { crate::look::GetThreadDpiAwarenessContext(s) }
+/// GetDpiFromDpiAwarenessContext: 96 for DPI_AWARENESS_CONTEXT_UNAWARE and _SYSTEM_AWARE, 0 for those by monitor.
+pub fn GetDpiFromDpiAwarenessContext<S: Sys>(_s: &S, context: u64) -> Answer { Ok(match context & 0xFFFFFFFF { 0xFFFFFFFF | 0xFFFFFFFE | 0xFFFFFFFB => 96, _ => 0 }) }

@@ -1,0 +1,834 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Rich Text Format for rich edit controls, by Microsoft's specification of version 1.9.1: a reader and a writer.
+//!
+//! The reader keeps characters and paragraphs with the formats that a control shows. Style sheets, headers, footnotes,
+//! pictures and what else has no place in a control are passed over, and so is every destination marked as one that
+//! may be ignored (`\*`) that isn't known here. A table becomes one paragraph for each row, with the cells at tabs
+//! where the row says that they begin; a paragraph that ends inside a cell stays one.
+//!
+//! Characters of a symbol font become the Unicode characters that look like them, as the Mac's fonts have those.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep};
+use crate::richdoc::*;
+use crate::state::*;
+
+/// What a group's text is for.
+const TEXT: u64 = 0;
+const SKIP: u64 = 1;
+const FONTS: u64 = 2;
+const COLORS: u64 = 3;
+const LIST_TEXT: u64 = 4;
+const LIST: u64 = 5;
+const LIST_AFTER: u64 = 6;
+/// The marker that \pntext gives a list's paragraph for older readers.
+const MARKER: u64 = 7;
+
+// A group's state, on a stack.
+const G_DEST: u64 = 0;
+const G_FONT: u64 = 8;
+const G_SKIP: u64 = 16;
+const G_LEFT: u64 = 24;
+const G_FIRST: u64 = 32;
+const G_CF: u64 = 40;
+const G_PF: u64 = 40 + 160;
+const G_SIZE: u64 = 40 + 160 + 192;
+const DEEPEST: u64 = 500;
+
+// A font of the font table: its number, code page (SYMBOLS for a symbol font), character set, pitch and name.
+const T_NUMBER: u64 = 0;
+const T_PAGE: u64 = 8;
+const T_CHARSET: u64 = 16;
+const T_PITCH: u64 = 24;
+const T_COUNT: u64 = 32;
+const T_NAME: u64 = 40;
+const T_SIZE: u64 = 40 + 64;
+const MOST_FONTS: u64 = 1024;
+const MOST_COLORS: u64 = 1024;
+/// The code page of a font whose characters are symbols.
+const SYMBOLS: u64 = 0xFFFF;
+/// No colour given: the window's own.
+const AUTOMATIC: u64 = 0xFFFFFFFF;
+
+/// The words that the reader knows, each with a number to tell them by.
+const WORDS: [(&[u8], u64); 173] = [
+    (b"par", 1), (b"sect", 1), (b"line", 2), (b"tab", 3), (b"pard", 4), (b"plain", 5), (b"cell", 6), (b"nestcell", 6), (b"row", 7), (b"nestrow", 7),
+    (b"trowd", 8), (b"cellx", 9), (b"intbl", 10), (b"page", 11), (b"column", 11),
+    (b"b", 20), (b"i", 21), (b"ul", 22), (b"ulnone", 23), (b"strike", 24), (b"striked", 24), (b"sub", 25), (b"super", 26), (b"nosupersub", 27),
+    (b"up", 28), (b"dn", 29), (b"fs", 30), (b"f", 31), (b"cf", 32), (b"cb", 33), (b"highlight", 33), (b"chcbpat", 33), (b"v", 34), (b"caps", 35), (b"scaps", 36),
+    (b"outl", 37), (b"shad", 38), (b"embo", 39), (b"impr", 40), (b"protect", 41), (b"expndtw", 42), (b"lang", 43), (b"kerning", 44), (b"expnd", 45),
+    (b"uld", 50), (b"uldb", 51), (b"ulw", 52), (b"uldash", 53), (b"uldashd", 54), (b"uldashdd", 55), (b"ulwave", 56), (b"ulth", 57), (b"ulhair", 58),
+    (b"ql", 60), (b"qr", 61), (b"qc", 62), (b"qj", 63), (b"li", 64), (b"fi", 65), (b"ri", 66), (b"sb", 67), (b"sa", 68), (b"sl", 69), (b"slmult", 70),
+    (b"tx", 71), (b"keep", 72), (b"keepn", 73), (b"pagebb", 74), (b"rtlpar", 75), (b"ltrpar", 76), (b"s", 77), (b"lin", 64), (b"rin", 66),
+    (b"tqr", 78), (b"tqc", 79), (b"tqdec", 80), (b"noline", 81), (b"sbys", 82), (b"hyphpar", 83),
+    (b"emdash", 100), (b"endash", 101), (b"lquote", 102), (b"rquote", 103), (b"ldblquote", 104), (b"rdblquote", 105), (b"bullet", 106), (b"emspace", 107),
+    (b"enspace", 108), (b"zwj", 109), (b"zwnj", 110), (b"ltrmark", 111), (b"rtlmark", 112), (b"qmspace", 113), (b"zwbo", 114),
+    (b"u", 120), (b"uc", 121), (b"bin", 122), (b"ansi", 123), (b"mac", 124), (b"pc", 125), (b"pca", 126), (b"ansicpg", 127), (b"deff", 128), (b"deftab", 129),
+    (b"deflang", 130), (b"ud", 131), (b"upr", 132),
+    (b"fonttbl", 140), (b"colortbl", 141), (b"red", 142), (b"green", 143), (b"blue", 144), (b"fcharset", 145), (b"cpg", 146), (b"fprq", 147),
+    (b"fmodern", 148), (b"froman", 149), (b"fswiss", 150), (b"fscript", 151), (b"fdecor", 152), (b"fnil", 153), (b"ftech", 154),
+    (b"pn", 160), (b"pntext", 161), (b"listtext", 162), (b"pnlvlblt", 163), (b"pndec", 164), (b"pnlcltr", 165), (b"pnucltr", 166), (b"pnlcrm", 167),
+    (b"pnucrm", 168), (b"pnstart", 169), (b"pnindent", 170), (b"pntxta", 171), (b"pntxtb", 172), (b"pnlvlcont", 173),
+    // Destinations whose text the control doesn't show.
+    (b"stylesheet", 200), (b"info", 200), (b"pict", 200), (b"objdata", 200), (b"objclass", 200), (b"objname", 200), (b"header", 200), (b"headerl", 200), (b"headerr", 200),
+    (b"headerf", 200), (b"footer", 200), (b"footerl", 200), (b"footerr", 200), (b"footerf", 200), (b"footnote", 200), (b"annotation", 200), (b"atnid", 200),
+    (b"atnauthor", 200), (b"xe", 200), (b"tc", 200), (b"tcn", 200), (b"rxe", 200), (b"bkmkstart", 200), (b"bkmkend", 200), (b"filetbl", 200), (b"revtbl", 200), (b"listtable", 200),
+    (b"listoverridetable", 200), (b"fldinst", 200), (b"nonshppict", 200), (b"template", 200), (b"operator", 200), (b"private", 200), (b"falt", 200),
+    (b"panose", 200), (b"fname", 200), (b"fontemb", 200),
+];
+
+/// The reader. What it reads is bytes, or UTF-16 of a control's own text; what it makes is three arrays as
+/// `richdoc::change` takes them, in kept memory.
+pub struct Reader<'a, S> {
+    s: &'a S, e: u64, at: u64, size: u64, unit: u64, here: u64,
+    text: u64, chars: u64, paras: u64, room: u64, pub count: u64,
+    stack: u64, depth: u64, fonts: u64, font_count: u64, colors: u64, color_count: u64,
+    page: u64, first_font: u64,
+    /// Characters after \u that stand for it in older readers, still to be left out, and how many there are to each.
+    leave: u64, tab_kind: u64,
+    /// A paragraph's marker, which goes again if the control draws one itself: where it begins and ends.
+    marker_from: u64, marker_to: u64,
+    /// The row that is read: where its cells begin, how many have come, and a high half of a pair waiting.
+    row: u64, row_count: u64, red: u64, green: u64, blue: u64, given: bool,
+}
+
+impl<'a, S: Sys> Reader<'a, S> {
+    fn group(&self) -> u64 { self.stack + G_SIZE * self.depth }
+    fn dest(&self) -> u64 { peek(self.group() + G_DEST) }
+    fn to(&self, dest: u64) { poke(self.group() + G_DEST, dest); }
+    fn cf(&self) -> u64 { self.group() + G_CF }
+    fn pf(&self) -> u64 { self.group() + G_PF }
+    fn get(&self, i: u64) -> u64 { if i >= self.size { 0 } else if self.unit == 1 { peek8(self.at + i) } else { peek16(self.at + 2 * i) } }
+
+    /// One unit of text with the formats that hold now.
+    fn emit(&mut self, c: u64) {
+        if self.count + 2 > self.room {
+            let room = 2 * self.room;
+            self.text = larger(self.text, self.count, room);
+            self.chars = larger(self.chars, self.count, room);
+            self.paras = larger(self.paras, self.count, room);
+            self.room = room;
+        }
+        poke16(self.text + 2 * self.count, c);
+        poke16(self.chars + 2 * self.count, char_number(self.e, self.cf()));
+        poke16(self.paras + 2 * self.count, 0);
+        self.count += 1;
+    }
+    fn end_paragraph(&mut self) {
+        self.settle_marker();
+        let p = para_number(self.e, self.pf());
+        let from = self.count;
+        self.emit(13);
+        if has(self.e, F_PAIRS) { self.emit(10); }
+        let mut i = from;
+        while i < self.count { poke16(self.paras + 2 * i, p); i += 1; }
+        // The units before it get it too, so that what is taken out of the middle has it.
+        i = from;
+        while i > 0 && peek16(self.text + 2 * (i - 1)) != 13 && peek16(self.text + 2 * (i - 1)) != 10 { i -= 1; poke16(self.paras + 2 * i, p); }
+    }
+    /// The marker of a list's paragraph, which older readers show as text, goes if the paragraph is of a list.
+    fn settle_marker(&mut self) {
+        let n = self.marker_to - self.marker_from;
+        if n != 0 && peek16(self.pf() + PF_NUMBERING) != 0 && self.marker_to <= self.count {
+            let after = self.count - self.marker_to;
+            for a in [self.text, self.chars, self.paras].iter() { copy(*a + 2 * self.marker_from, *a + 2 * self.marker_to, 2 * after); }
+            self.count -= n;
+        }
+        self.marker_from = 0;
+        self.marker_to = 0;
+    }
+    /// A character of the text, by its Unicode value.
+    fn put(&mut self, c: u64) {
+        match self.dest() {
+            TEXT | LIST_TEXT | MARKER => {
+                if c < 32 && c != 9 && c != 11 { return; }
+                self.emit(c);
+            }
+            FONTS => self.font_name(c),
+            COLORS => if c == 59 { self.color(); },
+            // What follows the number: a period or a parenthesis.
+            LIST_AFTER => {
+                let p = self.pf();
+                let kind = peek16(p + PF_NUMBER_STYLE);
+                // The paragraph's format is that of the group around \pn, which gets it when \pn ends.
+                if c == 46 { poke16(p + PF_NUMBER_STYLE, 0x200); } else if c == 41 { poke16(p + PF_NUMBER_STYLE, if kind == 0x100 { 0x100 } else { 0 }); }
+            }
+            _ => {}
+        }
+    }
+    /// A byte of the text, in the font's code page, or a unit of UTF-16.
+    fn byte(&mut self, c: u64) {
+        if self.leave > 0 { self.leave -= 1; return; }
+        if self.dest() == SKIP || self.dest() == LIST { return; }
+        if c > 0xFF { self.put(c); return; }
+        let page = if self.dest() == TEXT || self.dest() == LIST_TEXT || self.dest() == MARKER { peek(self.group() + G_FONT) } else { self.page };
+        if page == SYMBOLS && c >= 32 { let k = self.symbol(c); self.put(k); return; }
+        if c < 0x80 { self.put(c); return; }
+        // What the code page lacks here, as those with two bytes to a character, shows as one mark for each character.
+        let page = if page == SYMBOLS { self.page } else { page };
+        if !crate::text::known(page) {
+            if (page == 932 || page == 936 || page == 949 || page == 950) && c > 0x80 && !(page == 932 && c >= 0xA0 && c < 0xE0) {
+                // The second byte belongs to it.
+                if self.get(self.here) == 92 && self.get(self.here + 1) == 39 { self.here += 4; } else if self.get(self.here) >= 0x40 && self.get(self.here) != 92 { self.here += 1; }
+            }
+            self.put(0xFFFD);
+            return;
+        }
+        let one = crate::own::scratch(self.s, 8);
+        poke8(one, c);
+        let (w, _) = crate::text::widen(self.s, page, one, 1);
+        self.put(w.get(0));
+    }
+    /// The Unicode character that looks like one of a symbol font.
+    fn symbol(&self, c: u64) -> u64 {
+        let f = self.cf() + CF_FACE;
+        // Wingdings or Webdings, whose letters are pictures, or Symbol, whose are Greek.
+        if peek16(f) == 87 || peek16(f) == 119 {
+            return match c {
+                0x6C => 0x25CF, 0x6D => 0x274D, 0x6E => 0x25A0, 0x6F => 0x25A1, 0x71 => 0x2751, 0x74 => 0x2B27, 0x75 => 0x25C6, 0x76 => 0x2756, 0x9F => 0x2022, 0xA7 => 0x25AA,
+                0xA8 => 0x25FB, 0xD8 => 0x27A2, 0xE0 => 0x2192, 0xDF => 0x2190, 0xE8 => 0x2794, 0xF0 => 0x21E8, 0xFB => 0x2717, 0xFC => 0x2713, 0xFD => 0x2612, 0xFE => 0x2611,
+                0x4A => 0x263A, 0x20 => 32, _ => if c < 0x7F { c } else { 0x2022 },
+            };
+        }
+        if c >= 0x41 && c <= 0x5A { return GREEK_CAPITALS[(c - 0x41) as usize]; }
+        if c >= 0x61 && c <= 0x7A { return GREEK[(c - 0x61) as usize]; }
+        match c {
+            0xB7 => 0x2022, 0xA5 => 0x221E, 0xA3 => 0x2264, 0xB3 => 0x2265, 0xB9 => 0x2260, 0xBB => 0x2248, 0xB1 => 0x00B1, 0xB4 => 0x00D7, 0xB8 => 0x00F7, 0xB0 => 0x00B0,
+            0xAC => 0x2190, 0xAD => 0x2191, 0xAE => 0x2192, 0xAF => 0x2193, 0xAB => 0x2194, 0xDE => 0x21D2, 0xDB => 0x21D4, 0xA7 => 0x2663, 0xA8 => 0x2666, 0xA9 => 0x2665,
+            0xAA => 0x2660, 0xE5 => 0x2211, 0xD5 => 0x220F, 0xD6 => 0x221A, 0xF2 => 0x222B, 0xB6 => 0x2202, 0xD1 => 0x2207, 0xE2 => 0x00AE, 0xE3 => 0x00A9, 0xE4 => 0x2122,
+            0xD2 => 0x00AE, 0xD3 => 0x00A9, 0xD4 => 0x2122, 0x2D => 0x2212, 0x22 => 0x2200, 0x24 => 0x2203, 0xCE => 0x2208, 0xCF => 0x2209, 0xC7 => 0x2229, 0xC8 => 0x222A,
+            0xBC => 0x2026, 0xA2 => 0x2032, 0xB2 => 0x2033, _ => if c < 0x7F { c } else { 0x2022 },
+        }
+    }
+
+    // The font table and the colours.
+
+    fn font_at(&self, i: u64) -> u64 { self.fonts + T_SIZE * i }
+    fn font_name(&mut self, c: u64) {
+        if self.font_count == 0 { return; }
+        let f = self.font_at(self.font_count - 1);
+        let n = peek(f + T_COUNT);
+        // The name ends at a semicolon, and what comes after it is no name.
+        if c == 59 { if n < 100 { poke(f + T_COUNT, n + 100); } return; }
+        if n >= 31 || n == 0 && c == 32 { return; }
+        poke16(f + T_NAME + 2 * n, c);
+        poke(f + T_COUNT, n + 1);
+    }
+    fn color(&mut self) {
+        if self.color_count < MOST_COLORS {
+            poke(self.colors + 8 * self.color_count, if self.given { self.red | self.green << 8 | self.blue << 16 } else { AUTOMATIC });
+            self.color_count += 1;
+        }
+        self.red = 0;
+        self.green = 0;
+        self.blue = 0;
+        self.given = false;
+    }
+    fn color_of(&self, i: u64) -> u64 { if i < self.color_count { peek(self.colors + 8 * i) } else { AUTOMATIC } }
+    /// The font of a number for what follows.
+    fn font(&mut self, number: u64) {
+        let mut i = 0u64;
+        while i < self.font_count && peek(self.font_at(i) + T_NUMBER) != number { i += 1; }
+        if i == self.font_count { return; }
+        let f = self.font_at(i);
+        let c = self.cf();
+        fill(c + CF_FACE, 0, 64);
+        copy(c + CF_FACE, f + T_NAME, 62);
+        poke8(c + CF_CHARSET, peek(f + T_CHARSET));
+        poke8(c + CF_PITCH, peek(f + T_PITCH));
+        poke(self.group() + G_FONT, if peek(f + T_PAGE) != 0 { peek(f + T_PAGE) } else { self.page });
+    }
+    /// \plain: the first font at 12 points, and nothing else.
+    fn plain(&mut self) {
+        let c = self.cf();
+        let lcid = peek32(c + CF_LCID);
+        fill(c, 0, CF_SIZE);
+        poke32(c + CF_EFFECTS, AUTOCOLOR | AUTOBACK);
+        poke32(c + CF_HEIGHT, 240);
+        poke16(c + CF_WEIGHT, 400);
+        poke32(c + CF_LCID, lcid);
+        poke(self.group() + G_FONT, self.page);
+        self.font(self.first_font);
+    }
+    fn effect(&self, bits: u64, on: bool) { let c = self.cf(); let v = peek32(c + CF_EFFECTS); poke32(c + CF_EFFECTS, if on { v | bits } else { v & !bits }); }
+    fn underline(&self, kind: u64, on: bool) { self.effect(UNDERLINE, on); poke8(self.cf() + CF_UNDERLINE, if on { kind } else { 0 }); }
+    fn indent(&self) {
+        // \li is where the lines begin and \fi how far from there the first one does; a control has it the other way.
+        let g = self.group();
+        let (left, first) = (peek(g + G_LEFT), peek(g + G_FIRST));
+        poke32(g + G_PF + PF_START, left.wrapping_add(first));
+        poke32(g + G_PF + PF_OFFSET, minus(first));
+    }
+
+    /// A control word with its number, if it has one.
+    fn word(&mut self, id: u64, n: u64, numbered: bool, optional: bool) {
+        // \up and \dn without one: 3 points.
+        let n = if numbered || id != 28 && id != 29 { n } else { 6 };
+        let on = !numbered || n != 0;
+        let dest = self.dest();
+        if id == 122 {
+            // Bytes that aren't text.
+            self.here = least(self.here.wrapping_add(if negative(n) { 0 } else { n }), self.size);
+            return;
+        }
+        if dest == SKIP { return; }
+        if id == 200 || id == 0 { if id == 200 || optional { self.to(SKIP); } return; }
+        if dest == FONTS {
+            match id {
+                31 => if self.font_count < MOST_FONTS { let f = self.font_at(self.font_count); fill(f, 0, T_SIZE); poke(f + T_NUMBER, n); poke(f + T_CHARSET, 1); self.font_count += 1; },
+                145 | 146 | 147 | 148 | 149 | 150 | 151 | 152 => if self.font_count > 0 {
+                    let f = self.font_at(self.font_count - 1);
+                    if id == 145 { poke(f + T_CHARSET, n & 0xFF); if peek(f + T_PAGE) == 0 || n == 2 { poke(f + T_PAGE, page_of(n)); } }
+                    else if id == 146 { if peek(f + T_PAGE) != SYMBOLS { poke(f + T_PAGE, n); } }
+                    else if id == 147 { poke(f + T_PITCH, peek(f + T_PITCH) & 0xF0 | n & 3); }
+                    // FF_ROMAN 0x10, SWISS 0x20, MODERN 0x30, SCRIPT 0x40, DECORATIVE 0x50.
+                    else { poke(f + T_PITCH, peek(f + T_PITCH) & 3 | match id { 148 => 0x30, 149 => 0x10, 150 => 0x20, 151 => 0x40, _ => 0x50 }); }
+                },
+                _ => {}
+            }
+            return;
+        }
+        if dest == COLORS {
+            if id >= 142 && id <= 144 { self.given = true; }
+            match id { 142 => self.red = n & 0xFF, 143 => self.green = n & 0xFF, 144 => self.blue = n & 0xFF, _ => {} }
+            return;
+        }
+        if dest == LIST || dest == LIST_AFTER { self.list_word(id, n); return; }
+        if (dest == LIST_TEXT || dest == MARKER) && id != 3 && id != 31 && id < 100 && id >= 60 { return; }
+        let (c, p) = (self.cf(), self.pf());
+        match id {
+            1 => self.end_paragraph(),
+            2 => self.put(11),
+            3 => self.put(9),
+            4 => {
+                plain_paragraph(p);
+                poke(self.group() + G_LEFT, 0);
+                poke(self.group() + G_FIRST, 0);
+                self.tab_kind = 0;
+            }
+            5 => self.plain(),
+            // A cell's end is a tab, but for the last one of a row.
+            6 => self.emit(9),
+            7 => {
+                if self.count > 0 && peek16(self.text + 2 * (self.count - 1)) == 9 { self.count -= 1; }
+                let kept = keep(PF_SIZE);
+                copy(kept, p, PF_SIZE);
+                self.row_format();
+                self.end_paragraph();
+                let p = self.pf();
+                copy(p, kept, PF_SIZE);
+                give_back(kept);
+            }
+            8 => self.row_count = 0,
+            9 => if self.row_count < 32 { poke(self.row + 8 * self.row_count, n); self.row_count += 1; },
+            20 => { self.effect(BOLD, on); poke16(c + CF_WEIGHT, if on { 700 } else { 400 }); }
+            21 => self.effect(ITALIC, on),
+            22 => self.underline(1, on),
+            23 => self.underline(0, false),
+            24 => self.effect(STRIKEOUT, on),
+            25 => { self.effect(SUPERSCRIPT, false); self.effect(SUBSCRIPT, on); }
+            26 => { self.effect(SUBSCRIPT, false); self.effect(SUPERSCRIPT, on); }
+            27 => { self.effect(SUBSCRIPT | SUPERSCRIPT, false); poke32(c + CF_OFFSET, 0); }
+            // In half points.
+            28 => poke32(c + CF_OFFSET, n.wrapping_mul(10)),
+            29 => poke32(c + CF_OFFSET, minus(n.wrapping_mul(10))),
+            30 => poke32(c + CF_HEIGHT, 10 * if !numbered || n == 0 || negative(n) { 24 } else { least(n, 3276) }),
+            31 => self.font(n),
+            32 => { let v = self.color_of(n); self.effect(AUTOCOLOR, v == AUTOMATIC); poke32(c + CF_COLOR, if v == AUTOMATIC { 0 } else { v }); }
+            33 => { let v = self.color_of(n); self.effect(AUTOBACK, v == AUTOMATIC); poke32(c + CF_BACK, if v == AUTOMATIC { 0 } else { v }); }
+            34 => self.effect(HIDDEN, on),
+            35 => self.effect(ALLCAPS, on),
+            36 => self.effect(SMALLCAPS, on),
+            37 => self.effect(0x200, on),
+            38 => self.effect(0x400, on),
+            39 => self.effect(0x800, on),
+            40 => self.effect(0x1000, on),
+            41 => self.effect(PROTECTED, on),
+            42 => poke16(c + CF_SPACING, n),
+            43 => poke32(c + CF_LCID, n & 0xFFFF),
+            44 => poke16(c + CF_KERNING, n.wrapping_mul(10)),
+            50 => self.underline(4, on),
+            51 => self.underline(3, on),
+            52 => self.underline(2, on),
+            53 => self.underline(5, on),
+            54 => self.underline(6, on),
+            55 => self.underline(7, on),
+            56 => self.underline(8, on),
+            57 => self.underline(9, on),
+            58 => self.underline(10, on),
+            60 => poke16(p + PF_ALIGN, 1),
+            61 => poke16(p + PF_ALIGN, 2),
+            62 => poke16(p + PF_ALIGN, 3),
+            63 => poke16(p + PF_ALIGN, 4),
+            64 => { poke(self.group() + G_LEFT, n); self.indent(); }
+            65 => { poke(self.group() + G_FIRST, n); self.indent(); }
+            66 => poke32(p + PF_RIGHT, n),
+            67 => poke32(p + PF_BEFORE, if negative(n) { 0 } else { n }),
+            68 => poke32(p + PF_AFTER, if negative(n) { 0 } else { n }),
+            // \sl: twips, at least that many, or exactly if negative; with \slmult1 parts of 240 of a line.
+            69 => {
+                poke32(p + PF_SPACING, if negative(n) { minus(n) } else { n });
+                poke8(p + PF_RULE, if n == 0 { 0 } else if negative(n) { 4 } else { 3 });
+            }
+            70 => if n == 1 && peek8(p + PF_RULE) >= 3 {
+                let v = peek32(p + PF_SPACING);
+                match v { 240 => { poke8(p + PF_RULE, 0); poke32(p + PF_SPACING, 0); } 360 => { poke8(p + PF_RULE, 1); poke32(p + PF_SPACING, 0); } 480 => { poke8(p + PF_RULE, 2); poke32(p + PF_SPACING, 0); }
+                          _ => { poke8(p + PF_RULE, 5); poke32(p + PF_SPACING, v / 12); } }
+            },
+            71 => {
+                let k = peek16(p + PF_TAB_COUNT);
+                if k < 32 { poke32(p + PF_TABS + 4 * k, n & 0xFFFFFF | self.tab_kind << 24); poke16(p + PF_TAB_COUNT, k + 1); }
+                self.tab_kind = 0;
+            }
+            78 => self.tab_kind = 2,
+            79 => self.tab_kind = 1,
+            80 => self.tab_kind = 3,
+            // PFE_: RTLPARA 1, KEEP 2, KEEPNEXT 4, PAGEBREAKBEFORE 8, NOLINENUMBER 0x10, SIDEBYSIDE 0x80.
+            72 => poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) | 2),
+            73 => poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) | 4),
+            74 => poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) | 8),
+            75 => poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) | 1),
+            76 => poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) & !1),
+            81 => poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) | 0x10),
+            82 => poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) | 0x80),
+            100 => self.sign(0x2014),
+            101 => self.sign(0x2013),
+            102 => self.sign(0x2018),
+            103 => self.sign(0x2019),
+            104 => self.sign(0x201C),
+            105 => self.sign(0x201D),
+            106 => self.sign(0x2022),
+            107 => self.sign(0x2003),
+            108 => self.sign(0x2002),
+            109 => self.sign(0x200D),
+            110 => self.sign(0x200C),
+            111 => self.sign(0x200E),
+            112 => self.sign(0x200F),
+            113 => self.sign(0x2005),
+            114 => self.sign(0x200B),
+            120 => {
+                let v = n & 0xFFFF;
+                let v = if v >= 0xF000 && v < 0xF100 && peek(self.group() + G_FONT) == SYMBOLS { self.symbol(v & 0xFF) } else { v };
+                self.put(v);
+                self.leave = peek(self.group() + G_SKIP);
+            }
+            121 => poke(self.group() + G_SKIP, least(n, 16)),
+            123 => self.page = 1252,
+            124 => self.page = 10000,
+            125 => self.page = 437,
+            126 => self.page = 850,
+            127 => if n != 0 { self.page = n; },
+            128 => self.first_font = n,
+            129 => if n != 0 && !negative(n) { poke(self.e + R_TAB, n); },
+            130 => poke32(c + CF_LCID, n & 0xFFFF),
+            140 => self.to(FONTS),
+            141 => { self.to(COLORS); self.color_count = 0; self.given = false; }
+            160 => self.to(LIST),
+            161 => { self.to(MARKER); self.marker_from = self.count; self.marker_to = self.count; }
+            // A list of Word's comes with its marker as text, which stays: the lists themselves aren't read.
+            162 => self.to(LIST_TEXT),
+            // \upr has the same text twice, the second in \*\ud.
+            132 => self.to(SKIP),
+            131 => self.to(TEXT),
+            _ => {}
+        }
+    }
+    fn sign(&mut self, c: u64) { if self.leave > 0 { self.leave -= 1; } else { self.put(c); } }
+    /// The words of \pn, for the paragraph's list.
+    fn list_word(&mut self, id: u64, n: u64) {
+        let p = self.pf();
+        match id {
+            163 => poke16(p + PF_NUMBERING, 1),
+            164 | 165 | 166 | 167 | 168 => { poke16(p + PF_NUMBERING, id - 162); if peek16(p + PF_NUMBER_STYLE) == 0 { poke16(p + PF_NUMBER_STYLE, 0x300); } }
+            169 => poke16(p + PF_NUMBER_START, n),
+            170 => poke16(p + PF_NUMBER_TAB, n),
+            171 => self.to(LIST_AFTER),
+            172 => self.to(SKIP),
+            173 => poke16(p + PF_NUMBER_STYLE, 0x400),
+            _ => {}
+        }
+    }
+    /// A row's paragraph: a tab where each cell after the first begins.
+    fn row_format(&mut self) {
+        let p = self.pf();
+        poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) | 0x4000);
+        poke16(p + PF_TAB_COUNT, 0);
+        let (mut i, mut k) = (0u64, 0u64);
+        while i + 1 < self.row_count {
+            let x = peek(self.row + 8 * i);
+            if !negative(x) && x != 0 { poke32(p + PF_TABS + 4 * k, x & 0xFFFFFF); k += 1; }
+            i += 1;
+        }
+        poke16(p + PF_TAB_COUNT, k);
+    }
+
+    fn open(&mut self) -> bool {
+        self.leave = 0;
+        if self.depth + 1 >= DEEPEST { return false; }
+        copy(self.group() + G_SIZE, self.group(), G_SIZE);
+        self.depth += 1;
+        true
+    }
+    fn close(&mut self) {
+        self.leave = 0;
+        let (dest, p) = (self.dest(), self.pf());
+        self.depth -= 1;
+        let outer = self.dest();
+        if dest == MARKER && outer != MARKER && self.marker_from <= self.count { self.marker_to = self.count; }
+        // What \pn says is the paragraph's, outside of its group.
+        if (dest == LIST || dest == LIST_AFTER) && outer != SKIP { copy(self.pf(), p, PF_SIZE); }
+        // The first text after the font table has the first font, if nothing says otherwise.
+        if dest == FONTS && outer == TEXT { self.plain(); }
+    }
+    /// Reads it all. Whether it was RTF.
+    fn read(&mut self) -> bool {
+        while self.here < self.size && (self.get(self.here) == 32 || self.get(self.here) == 13 || self.get(self.here) == 10) { self.here += 1; }
+        if !is_rtf_at(self.at + self.unit * self.here, self.size - self.here, self.unit) { return false; }
+        let mut optional = false;
+        while self.here < self.size {
+            let c = self.get(self.here);
+            self.here += 1;
+            if c == 123 { if !self.open() { break; } optional = false; continue; }
+            if c == 125 { optional = false; if self.depth <= 1 { break; } self.close(); continue; }
+            if c == 13 || c == 10 || c == 0 { continue; }
+            if c != 92 { self.byte(c); continue; }
+            let c = self.get(self.here);
+            self.here += 1;
+            if !(c >= 97 && c <= 122 || c >= 65 && c <= 90) {
+                match c {
+                    39 => { let v = hex_digit(self.get(self.here)) << 4 | hex_digit(self.get(self.here + 1)); self.here = least(self.here + 2, self.size); if v < 256 { self.byte(v); } }
+                    42 => optional = true,
+                    126 => self.sign(0xA0),
+                    95 => self.sign(0x2011),
+                    45 => {}
+                    13 | 10 => if self.dest() == TEXT { self.end_paragraph(); },
+                    9 => self.sign(9),
+                    92 | 123 | 125 => self.byte(c),
+                    _ => {}
+                }
+                continue;
+            }
+            // The word's letters, then a number, then a space that belongs to it.
+            let mut name = [0u8; 24];
+            let mut k = 0usize;
+            let mut c = c;
+            loop {
+                if k < 24 { name[k] = c as u8; }
+                k += 1;
+                c = self.get(self.here);
+                if !(c >= 97 && c <= 122 || c >= 65 && c <= 90) { break; }
+                self.here += 1;
+            }
+            let mut less = false;
+            let next = self.get(self.here + 1);
+            if c == 45 && next >= 48 && next <= 57 { less = true; self.here += 1; c = next; }
+            let (mut n, mut numbered) = (0u64, false);
+            while c >= 48 && c <= 57 { if n < 0x7FFFFFFF { n = 10 * n + (c - 48); } numbered = true; self.here += 1; c = self.get(self.here); }
+            if c == 32 { self.here += 1; }
+            let id = if k > 24 { 0 } else { word_number(&name, k) };
+            // A word may stand for the character after \u.
+            if self.leave > 0 && id != 120 && id != 122 && (id < 100 || id > 114) { self.leave -= 1; continue; }
+            self.word(id, if less { minus(n) } else { n }, numbered, optional);
+            optional = false;
+        }
+        self.settle_marker();
+        true
+    }
+}
+fn word_number(name: &[u8; 24], n: usize) -> u64 {
+    let mut i = 0usize;
+    while i < WORDS.len() {
+        let w = WORDS[i].0;
+        if w.len() == n && w[0] == name[0] {
+            let mut k = 1usize;
+            while k < n && w[k] == name[k] { k += 1; }
+            if k == n { return WORDS[i].1; }
+        }
+        i += 1;
+    }
+    0
+}
+fn hex_digit(c: u64) -> u64 { if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { 256 } }
+fn larger(at: u64, count: u64, room: u64) -> u64 { let to = keep(2 * room); copy(to, at, 2 * count); give_back(at); to }
+/// The code page of a character set.
+fn page_of(charset: u64) -> u64 {
+    match charset {
+        0 => 1252, 2 => SYMBOLS, 77 => 10000, 128 => 932, 129 => 949, 130 => 1361, 134 => 936, 136 => 950, 161 => 1253, 162 => 1254, 163 => 1258, 177 => 1255, 178 => 1256,
+        186 => 1257, 204 => 1251, 222 => 874, 238 => 1250, 254 => 437, 255 => 850, _ => 0,
+    }
+}
+const GREEK_CAPITALS: [u64; 26] = [0x391, 0x392, 0x3A7, 0x394, 0x395, 0x3A6, 0x393, 0x397, 0x399, 0x3D1, 0x39A, 0x39B, 0x39C, 0x39D, 0x39F, 0x3A0, 0x398, 0x3A1, 0x3A3, 0x3A4,
+    0x3A5, 0x3C2, 0x3A9, 0x39E, 0x3A8, 0x396];
+const GREEK: [u64; 26] = [0x3B1, 0x3B2, 0x3C7, 0x3B4, 0x3B5, 0x3C6, 0x3B3, 0x3B7, 0x3B9, 0x3D5, 0x3BA, 0x3BB, 0x3BC, 0x3BD, 0x3BF, 0x3C0, 0x3B8, 0x3C1, 0x3C3, 0x3C4,
+    0x3C5, 0x3D6, 0x3C9, 0x3BE, 0x3C8, 0x3B6];
+
+fn is_rtf_at(at: u64, size: u64, unit: u64) -> bool {
+    let sign = b"{\\rtf";
+    if size < 5 { return false; }
+    for i in 0..sign.len() {
+        let c = if unit == 1 { peek8(at + i as u64) } else { peek16(at + 2 * i as u64) };
+        if c != sign[i] as u64 { return false; }
+    }
+    true
+}
+/// Whether bytes, or units of UTF-16, are RTF.
+pub fn is_rtf(at: u64, size: u64, unit: u64) -> bool { is_rtf_at(at, size, unit) }
+
+/// What the reader made: the units, with their formats' numbers after them as `richdoc::change` takes them, in scratch
+/// space, and the formats of the last paragraph and its end.
+#[derive(Clone, Copy)]
+pub struct Read { pub at: u64, pub count: u64, pub last_char: u64, pub last_para: u64 }
+
+/// Reads RTF, for the formats of a control. `all` is for a whole text, whose last paragraph's end is the text's.
+pub fn read<S: Sys>(s: &S, e: u64, at: u64, size: u64, unit: u64, all: bool) -> Option<Read> {
+    let mut r = Reader {
+        s, e, at, size, unit, here: 0, text: keep(2 * 256), chars: keep(2 * 256), paras: keep(2 * 256), room: 256, count: 0,
+        stack: keep(G_SIZE * DEEPEST), depth: 0, fonts: keep(T_SIZE * MOST_FONTS), font_count: 0, colors: keep(8 * MOST_COLORS), color_count: 0, page: 1252, first_font: 0,
+        leave: 0, tab_kind: 0, marker_from: 0, marker_to: 0, row: keep(8 * 32), row_count: 0, red: 0, green: 0, blue: 0, given: false,
+    };
+    // The control's own format is what text has that comes before any of RTF's.
+    copy(r.cf(), cf(e, 0), CF_END);
+    plain_paragraph(r.pf());
+    poke(r.group() + G_SKIP, 1);
+    poke(r.group() + G_FONT, 1252);
+    // What a reader of the outermost group ends with is the last paragraph's.
+    let good = r.read();
+    let last_para = para_number(e, r.pf());
+    let last_char = char_number(e, r.cf());
+    let mut n = r.count;
+    let mut out = Read { at: 0, count: 0, last_char, last_para };
+    if good {
+        let mut open = n;
+        if all && n > 0 {
+            let c = peek16(r.text + 2 * (n - 1));
+            if c == 13 || c == 10 {
+                out.last_para = peek16(r.paras + 2 * (n - 1));
+                out.last_char = peek16(r.chars + 2 * (n - 1));
+                n -= if c == 10 && n > 1 { 2 } else { 1 };
+                open = n;
+            }
+        }
+        // The units after the last paragraph's end have its format too.
+        while open > 0 && peek16(r.text + 2 * (open - 1)) != 13 && peek16(r.text + 2 * (open - 1)) != 10 { open -= 1; poke16(r.paras + 2 * open, out.last_para); }
+        out.at = cells(s, n);
+        out.count = n;
+        copy(out.at, r.text, 2 * n);
+        copy(out.at + 2 * n, r.chars, 2 * n);
+        copy(out.at + 4 * n, r.paras, 2 * n);
+    }
+    for k in [r.text, r.chars, r.paras, r.stack, r.fonts, r.colors, r.row].iter() { give_back(*k); }
+    if good { Some(out) } else { None }
+}
+
+// The writer.
+
+/// Which of `n` words of 8 bytes at `at` a value is, or `n`.
+fn place(at: u64, n: u64, v: u64) -> u64 { let mut i = 0u64; while i < n && peek(at + 8 * i) != v { i += 1; } i }
+fn signed_number<S: Sys>(b: &mut Buffer<S>, word: &[u8], v: u64) {
+    b.text(word);
+    let v = signed32(v);
+    if negative(v) { b.text(b"-"); b.number(minus(v), false); } else { b.number(v, false); }
+}
+fn name_is(a: u64, b: u64) -> bool { let mut i = 0u64; while i < 32 { let c = peek16(a + 2 * i); if c != peek16(b + 2 * i) { return false; } if c == 0 { return true; } i += 1; } true }
+/// One character as RTF writes it.
+fn write_unit<S: Sys>(s: &S, b: &mut Buffer<S>, c: u64) {
+    match c {
+        9 => b.text(b"\\tab "),
+        11 => b.text(b"\\line "),
+        12 => b.text(b"\\page "),
+        92 => b.text(b"\\\\"),
+        123 => b.text(b"\\{"),
+        125 => b.text(b"\\}"),
+        0xA0 => b.text(b"\\~"),
+        // An object, which has no picture here.
+        0xFFFC => {}
+        _ => if c < 0x20 {} else if c < 0x80 { b.byte(c); } else {
+            let one = crate::own::scratch(s, 2);
+            poke16(one, c);
+            let (at, _, lost) = crate::text::narrow(s, 1252, Wide { at: one, count: 1 }, 63);
+            if lost { signed_number(b, b"\\u", if c >= 0x8000 { c | 0xFFFF0000 } else { c }); b.text(b"?"); }
+            else { b.text(b"\\'"); b.hex(peek8(at), 2, false); }
+        }
+    }
+}
+fn write_para<S: Sys>(b: &mut Buffer<S>, p: u64) {
+    b.text(b"\\pard");
+    let e = peek16(p + PF_EFFECTS);
+    if e & 1 != 0 { b.text(b"\\rtlpar"); }
+    if e & 2 != 0 { b.text(b"\\keep"); }
+    if e & 4 != 0 { b.text(b"\\keepn"); }
+    if e & 8 != 0 { b.text(b"\\pagebb"); }
+    // Where all lines but the first begin, and the first from there.
+    let first = minus(signed32(peek32(p + PF_OFFSET)));
+    let left = peek32(p + PF_START).wrapping_add(peek32(p + PF_OFFSET)) & 0xFFFFFFFF;
+    if first != 0 { signed_number(b, b"\\fi", first); }
+    if left != 0 { signed_number(b, b"\\li", left); }
+    if peek32(p + PF_RIGHT) != 0 { signed_number(b, b"\\ri", peek32(p + PF_RIGHT)); }
+    if peek32(p + PF_BEFORE) != 0 { signed_number(b, b"\\sb", peek32(p + PF_BEFORE)); }
+    if peek32(p + PF_AFTER) != 0 { signed_number(b, b"\\sa", peek32(p + PF_AFTER)); }
+    let v = peek32(p + PF_SPACING);
+    match peek8(p + PF_RULE) {
+        1 => b.text(b"\\sl360\\slmult1"),
+        2 => b.text(b"\\sl480\\slmult1"),
+        3 => { signed_number(b, b"\\sl", v); b.text(b"\\slmult0"); }
+        4 => { signed_number(b, b"\\sl", minus(v)); b.text(b"\\slmult0"); }
+        5 => { signed_number(b, b"\\sl", 12 * v); b.text(b"\\slmult1"); }
+        _ => {}
+    }
+    match peek16(p + PF_ALIGN) { 2 => b.text(b"\\qr"), 3 => b.text(b"\\qc"), 4 => b.text(b"\\qj"), _ => {} }
+    let mut i = 0u64;
+    while i < least(peek16(p + PF_TAB_COUNT), 32) {
+        let t = peek32(p + PF_TABS + 4 * i);
+        match t >> 24 & 15 { 1 => b.text(b"\\tqc"), 2 => b.text(b"\\tqr"), 3 => b.text(b"\\tqdec"), _ => {} }
+        signed_number(b, b"\\tx", t & 0xFFFFFF);
+        i += 1;
+    }
+}
+fn toggle<S: Sys>(b: &mut Buffer<S>, was: u64, now: u64, bit: u64, word: &[u8]) { if (was ^ now) & bit != 0 { b.text(word); if now & bit == 0 { b.text(b"0"); } } }
+
+/// The text from `a` to `z` as RTF: where, and how many bytes. `all` says that it is the whole text, whose last
+/// paragraph ends too.
+pub fn write<S: Sys>(s: &S, e: u64, a: u64, z: u64, all: bool) -> (u64, u64) {
+    let z = least(z, len(e));
+    // The fonts, as the numbers of the first formats that have them, and the colours.
+    let fonts = keep(8 * (peek(e + R_CF_COUNT) + 1));
+    let colors = keep(16 * (peek(e + R_CF_COUNT) + 1));
+    let used = keep(peek(e + R_CF_COUNT));
+    let (mut n, mut m, mut i) = (0u64, 0u64, a);
+    while i < z || i == a || all && i == z {
+        let k = char_index(e, i);
+        i += 1;
+        if peek8(used + k) != 0 { continue; }
+        poke8(used + k, 1);
+        let c = cf(e, k);
+        if font_place(e, fonts, n, c) == n { poke(fonts + 8 * n, k); n += 1; }
+        let effects = peek32(c + CF_EFFECTS);
+        if effects & AUTOCOLOR == 0 && place(colors, m, peek32(c + CF_COLOR)) == m { poke(colors + 8 * m, peek32(c + CF_COLOR)); m += 1; }
+        if effects & AUTOBACK == 0 && place(colors, m, peek32(c + CF_BACK)) == m { poke(colors + 8 * m, peek32(c + CF_BACK)); m += 1; }
+    }
+    let mut b = Buffer::new(s);
+    b.text(b"{\\rtf1\\ansi\\ansicpg1252\\deff0");
+    if peek(e + R_TAB) != 0 { signed_number(&mut b, b"\\deftab", peek(e + R_TAB)); }
+    b.text(b"{\\fonttbl");
+    i = 0;
+    while i < n {
+        let c = cf(e, peek(fonts + 8 * i));
+        signed_number(&mut b, b"{\\f", i);
+        b.text(match peek8(c + CF_PITCH) >> 4 { 1 => b"\\froman", 2 => b"\\fswiss", 3 => b"\\fmodern", 4 => b"\\fscript", 5 => b"\\fdecor", _ => b"\\fnil" });
+        if peek8(c + CF_PITCH) & 3 != 0 { signed_number(&mut b, b"\\fprq", peek8(c + CF_PITCH) & 3); }
+        // What was read is Unicode now, so no font's characters are symbols any more.
+        signed_number(&mut b, b"\\fcharset", if peek8(c + CF_CHARSET) == 2 { 0 } else { peek8(c + CF_CHARSET) });
+        b.text(b" ");
+        let mut k = 0u64;
+        while k < 32 && peek16(c + CF_FACE + 2 * k) != 0 { write_unit(s, &mut b, peek16(c + CF_FACE + 2 * k)); k += 1; }
+        b.text(b";}");
+        i += 1;
+    }
+    b.text(b"}\r\n");
+    if m > 0 {
+        b.text(b"{\\colortbl ;");
+        i = 0;
+        while i < m {
+            let v = peek(colors + 8 * i);
+            signed_number(&mut b, b"\\red", v & 0xFF);
+            signed_number(&mut b, b"\\green", v >> 8 & 0xFF);
+            signed_number(&mut b, b"\\blue", v >> 16 & 0xFF);
+            b.text(b";");
+            i += 1;
+        }
+        b.text(b"}\r\n");
+    }
+    b.text(b"\\viewkind4\\uc1");
+    let plain = keep(CF_SIZE);
+    poke32(plain + CF_EFFECTS, AUTOCOLOR | AUTOBACK);
+    // `open` is whether a control word was written last, which text right after it would go on with.
+    let (mut was, mut was_para, mut fresh, mut font, mut open) = (plain, 0xFFFFFFFFu64, true, n, true);
+    i = a;
+    while i < z || all && i == z {
+        if fresh {
+            // A paragraph: its format if it is another than the last one's, and its marker.
+            fresh = false;
+            let k = para_format(e, i);
+            let p = pf(e, k);
+            let listed = peek16(p + PF_NUMBERING);
+            if k != was_para { write_para(&mut b, p); open = true; }
+            if listed != 0 {
+                b.text(b"{\\pntext ");
+                let l = crate::richview::line(e, crate::richview::line_of(e, para_start(e, i)));
+                let t = crate::richview::marker(s, p, if crate::richview::lines(e) == 0 { 1 } else { peek(l + crate::richview::L_NUMBER) });
+                let mut q = 0u64;
+                while q < t.count { write_unit(s, &mut b, t.get(q)); q += 1; }
+                b.text(b"\\tab}");
+                open = false;
+                if k != was_para {
+                    b.text(b"{\\*\\pn");
+                    b.text(match listed { 1 => b"\\pnlvlblt", 3 => b"\\pnlvlbody\\pnlcltr", 4 => b"\\pnlvlbody\\pnucltr", 5 => b"\\pnlvlbody\\pnlcrm", 6 => b"\\pnlvlbody\\pnucrm", _ => b"\\pnlvlbody\\pndec" });
+                    if peek16(p + PF_NUMBER_TAB) != 0 { signed_number(&mut b, b"\\pnindent", peek16(p + PF_NUMBER_TAB)); }
+                    if listed != 1 { signed_number(&mut b, b"\\pnstart", most(peek16(p + PF_NUMBER_START), 1)); }
+                    if listed == 1 { b.text(b"{\\pntxtb\\'95}}"); }
+                    else { b.text(match peek16(p + PF_NUMBER_STYLE) & 0xF00 { 0 => b"{\\pntxta )}}", 0x100 => b"{\\pntxtb (}{\\pntxta )}}", 0x200 => b"{\\pntxta .}}", _ => b"}" }); }
+                }
+            }
+            was_para = k;
+        }
+        let c = cf(e, char_index(e, i));
+        let before = b.size;
+        if c != was {
+            let (x, y) = (peek32(was + CF_EFFECTS), peek32(c + CF_EFFECTS));
+            toggle(&mut b, x, y, BOLD, b"\\b");
+            toggle(&mut b, x, y, ITALIC, b"\\i");
+            if (x ^ y) & UNDERLINE != 0 || y & UNDERLINE != 0 && peek8(was + CF_UNDERLINE) != peek8(c + CF_UNDERLINE) {
+                b.text(if y & UNDERLINE == 0 { b"\\ulnone" } else { match peek8(c + CF_UNDERLINE) { 2 => b"\\ulw", 3 => b"\\uldb", 4 => b"\\uld", 5 => b"\\uldash", 6 => b"\\uldashd", 7 => b"\\uldashdd", 8 => b"\\ulwave", 9 => b"\\ulth", _ => b"\\ul" } });
+            }
+            toggle(&mut b, x, y, STRIKEOUT, b"\\strike");
+            toggle(&mut b, x, y, HIDDEN, b"\\v");
+            toggle(&mut b, x, y, ALLCAPS, b"\\caps");
+            toggle(&mut b, x, y, SMALLCAPS, b"\\scaps");
+            toggle(&mut b, x, y, 0x200, b"\\outl");
+            toggle(&mut b, x, y, 0x400, b"\\shad");
+            toggle(&mut b, x, y, 0x800, b"\\embo");
+            toggle(&mut b, x, y, 0x1000, b"\\impr");
+            toggle(&mut b, x, y, PROTECTED, b"\\protect");
+            if (x ^ y) & (SUBSCRIPT | SUPERSCRIPT) != 0 { b.text(if y & SUBSCRIPT != 0 { b"\\sub" } else if y & SUPERSCRIPT != 0 { b"\\super" } else { b"\\nosupersub" }); }
+            let rise = signed32(peek32(c + CF_OFFSET));
+            if peek32(was + CF_OFFSET) != peek32(c + CF_OFFSET) { if negative(rise) { signed_number(&mut b, b"\\dn", minus(rise) / 10); } else { signed_number(&mut b, b"\\up", rise / 10); } }
+            let ink = if y & AUTOCOLOR != 0 { 0 } else { place(colors, m, peek32(c + CF_COLOR)) + 1 };
+            let old = if x & AUTOCOLOR != 0 { 0 } else { place(colors, m, peek32(was + CF_COLOR)) + 1 };
+            if ink != old { signed_number(&mut b, b"\\cf", ink); }
+            let back = if y & AUTOBACK != 0 { 0 } else { place(colors, m, peek32(c + CF_BACK)) + 1 };
+            let old = if x & AUTOBACK != 0 { 0 } else { place(colors, m, peek32(was + CF_BACK)) + 1 };
+            if back != old { signed_number(&mut b, b"\\highlight", back); }
+            if peek16(was + CF_SPACING) != peek16(c + CF_SPACING) { let v = peek16(c + CF_SPACING); signed_number(&mut b, b"\\expndtw", if v >= 0x8000 { v | 0xFFFF0000 } else { v }); }
+            let f = font_place(e, fonts, n, c);
+            if f != font { signed_number(&mut b, b"\\f", f); font = f; }
+            if peek32(was + CF_HEIGHT) != peek32(c + CF_HEIGHT) { signed_number(&mut b, b"\\fs", (peek32(c + CF_HEIGHT) + 5) / 10); }
+            was = c;
+        }
+        if i >= z { break; }
+        let t = ch(e, i);
+        if (open || before != b.size) && t != 13 && t != 10 { b.text(b" "); }
+        open = false;
+        i += 1;
+        if t == 10 || t == 13 {
+            if t == 13 && i < z && ch(e, i) == 10 { i += 1; }
+            b.text(b"\\par\r\n");
+            fresh = true;
+        } else { write_unit(s, &mut b, t); }
+    }
+    b.text(if all { b"\\par\r\n}\r\n" as &[u8] } else { b"}\r\n" });
+    for k in [fonts, colors, used, plain].iter() { give_back(*k); }
+    let size = b.size;
+    (b.ended(), size)
+}
+/// Which of the fonts found so far a format has, by the formats that had them first, or `n`.
+fn font_place(e: u64, fonts: u64, n: u64, c: u64) -> u64 {
+    let mut i = 0u64;
+    while i < n {
+        let f = cf(e, peek(fonts + 8 * i));
+        if name_is(f + CF_FACE, c + CF_FACE) && peek8(f + CF_CHARSET) == peek8(c + CF_CHARSET) { return i; }
+        i += 1;
+    }
+    n
+}

@@ -91,3 +91,119 @@ SymSetScopeFromAddr bool(handle,u64) stub 0 126
 SymSetScopeFromIndex bool(handle,u64,u32) stub 0 126
 SymSrvStoreFileW ptr(handle,wstr,wstr,u32) stub 0 50
 dbghelp i32() stub 0 - -
+
+module sys_rest dbghelp
+SearchTreeForFile bool(str,str,ptr) implemented
+SearchTreeForFileW bool(wstr,wstr,ptr) implemented
+EnumDirTree bool(handle,str,str,ptr,ptr,ptr) implemented
+EnumDirTreeW bool(handle,wstr,wstr,ptr,ptr,ptr) implemented
+MakeSureDirectoryPathExists bool(str) implemented
+SymEnumerateModules64 bool(handle,ptr,ptr) implemented
+SymEnumerateModulesW64 bool(handle,ptr,ptr) implemented
+SymEnumerateModules bool(handle,ptr,ptr) implemented
+EnumerateLoadedModules bool(handle,ptr,ptr) implemented
+EnumerateLoadedModulesEx = dbghelp.EnumerateLoadedModules64
+EnumerateLoadedModulesExW = dbghelp.EnumerateLoadedModulesW64
+SymGetModuleBase u32(handle,u32) implemented
+SymUnloadModule bool(handle,u32) implemented
+SymMatchString = dbghelp.SymMatchStringA
+FindExecutableImage handle(str,str,ptr) stub 0 2
+FindExecutableImageEx handle(str,str,ptr,ptr,ptr) stub 0 2
+FindDebugInfoFile handle(str,str,ptr) stub 0 2
+FindDebugInfoFileEx handle(str,str,ptr,ptr,ptr) stub 0 2
+FindDebugInfoFileExW handle(wstr,wstr,ptr,ptr,ptr) stub 0 2
+MiniDumpReadDumpStream bool(ptr,u32,ptr,ptr,ptr) stub 0 1168 minidumpapiset
+SymFindDebugInfoFile handle(handle,str,ptr,ptr,ptr) stub 0 2
+SymFindDebugInfoFileW handle(handle,wstr,ptr,ptr,ptr) stub 0 2
+SymFindExecutableImage handle(handle,str,ptr,ptr,ptr) stub 0 2
+SymFindExecutableImageW handle(handle,wstr,ptr,ptr,ptr) stub 0 2
+SymFindFileInPath bool(handle,str,str,ptr,u32,u32,u32,ptr,ptr,ptr) stub 0 2
+SymAddSourceStream bool(handle,u64,str,ptr,u64) stub 0 50 -
+SymDeleteSymbol bool(handle,u64,str,u64,u32) stub 0 126
+SymEnumLines bool(handle,u64,str,str,ptr,ptr) stub 0 126
+SymEnumProcesses bool(ptr,ptr) stub 0 50
+SymEnumSourceFiles bool(handle,u64,str,ptr,ptr) stub 0 126
+SymEnumSourceFilesW bool(handle,u64,wstr,ptr,ptr) stub 0 126
+SymEnumSourceFileTokens bool(handle,u64,ptr) stub 0 126
+SymEnumSourceLines bool(handle,u64,str,str,u32,u32,ptr,ptr) stub 0 126
+SymEnumSymbols bool(handle,u64,str,ptr,ptr) stub 0 126
+SymEnumSymbolsEx bool(handle,u64,str,ptr,ptr,u32) stub 0 126
+SymEnumSymbolsExW bool(handle,u64,wstr,ptr,ptr,u32) stub 0 126
+SymEnumSymbolsForAddr bool(handle,u64,ptr,ptr) stub 0 126
+SymEnumTypes bool(handle,u64,ptr,ptr) stub 0 126
+SymEnumTypesByName bool(handle,u64,str,ptr,ptr) stub 0 126
+SymEnumerateSymbols64 bool(handle,u64,ptr,ptr) stub 0 126
+SymEnumerateSymbolsW64 bool(handle,u64,ptr,ptr) stub 0 126
+SymFromIndex bool(handle,u64,u32,ptr) stub 0 126
+SymFromToken bool(handle,u64,u32,ptr) stub 0 126
+SymGetHomeDirectory ptr(u32,ptr,ptr) stub 0 50
+SymGetLineFromName64 bool(handle,str,str,u32,ptr,ptr) stub 0 126
+SymGetLineNext64 bool(handle,ptr) stub 0 126
+SymGetLineNextW64 bool(handle,ptr) stub 0 126
+SymGetLinePrev64 bool(handle,ptr) stub 0 126
+SymGetLinePrevW64 bool(handle,ptr) stub 0 126
+SymGetOmaps bool(handle,u64,ptr,ptr,ptr,ptr) stub 0 126
+SymGetScope bool(handle,u64,u32,ptr) stub 0 126
+SymGetScopeW bool(handle,u64,u32,ptr) stub 0 126
+SymGetSourceFile bool(handle,u64,str,str,ptr,u32) stub 0 126
+SymGetSourceFileW bool(handle,u64,wstr,wstr,ptr,u32) stub 0 126
+SymGetSourceFileFromToken bool(handle,ptr,str,ptr,u32) stub 0 126
+SymGetSourceFileToken bool(handle,u64,str,ptr,ptr) stub 0 126
+SymGetSourceVarFromToken bool(handle,ptr,str,str,ptr,u32) stub 0 126
+SymGetSymFromName64 bool(handle,str,ptr) stub 0 126
+SymGetSymNext64 bool(handle,ptr) stub 0 126
+SymGetSymPrev64 bool(handle,ptr) stub 0 126
+SymGetSymbolFile bool(handle,str,str,u32,ptr,ptr,ptr,ptr) stub 0 2
+SymGetSymbolFileW bool(handle,wstr,wstr,u32,ptr,ptr,ptr,ptr) stub 0 2
+SymGetTypeFromName bool(handle,u64,str,ptr) stub 0 126
+SymMatchFileName bool(str,str,ptr,ptr) stub 0 50
+SymNext bool(handle,ptr) stub 0 126
+SymPrev bool(handle,ptr) stub 0 126
+SymRegisterCallback64 bool(handle,ptr,u64) stub 1 -
+SymSearch bool(handle,u64,u32,u32,str,u64,ptr,ptr,u32) stub 0 126
+SymSetContext bool(handle,ptr,ptr) stub 0 126
+SymSetHomeDirectoryW ptr(handle,wstr) stub 0 50
+SymSetParentWindow bool(handle) stub 1 -
+SymSetScopeFromInlineContext bool(handle,u64,u32) stub 0 126
+SymUnDName64 bool(ptr,ptr,u32) stub 0 50
+SymSrvGetFileIndexes bool(str,ptr,ptr,ptr,u32) stub 0 50
+SymSrvGetFileIndexesW bool(wstr,ptr,ptr,ptr,u32) stub 0 50
+SymSrvGetFileIndexInfo bool(str,ptr,u32) stub 0 50
+SymSrvGetFileIndexInfoW bool(wstr,ptr,u32) stub 0 50
+SymSrvGetFileIndexString bool(handle,str,str,ptr,ptr,u32) stub 0 50
+SymSrvGetFileIndexStringW bool(handle,wstr,wstr,ptr,ptr,u32) stub 0 50
+SymSrvGetSupplement ptr(handle,str,str,str) stub 0 50
+SymSrvGetSupplementW ptr(handle,wstr,wstr,wstr) stub 0 50
+SymSrvIsStore bool(handle,str) stub 0 -
+SymSrvIsStoreW bool(handle,wstr) stub 0 -
+SymSrvStoreFile ptr(handle,str,str,u32) stub 0 50
+SymSrvStoreSupplement ptr(handle,str,str,str,u32) stub 0 50
+SymSrvStoreSupplementW ptr(handle,wstr,wstr,wstr,u32) stub 0 50
+SymSrvDeltaName ptr(handle,str,str,str,str) stub 0 50
+SymSrvDeltaNameW ptr(handle,wstr,wstr,wstr,wstr) stub 0 50
+
+# The forms from before Windows 2000, whose addresses have 32 bits. Their structures aren't filled.
+module odds dbghelp
+StackWalk bool(u32,handle,handle,ptr,ptr,ptr,ptr,ptr,ptr) stub 0 50
+StackWalkEx bool(u32,handle,handle,ptr,ptr,ptr,ptr,ptr,ptr,u32) stub 0 50
+SymFunctionTableAccess ptr(handle,u32) stub 0 126
+SymGetModuleInfo bool(handle,u32,ptr) stub 0 126
+SymGetModuleInfoW bool(handle,u32,ptr) stub 0 126
+SymGetLineFromAddr bool(handle,u32,ptr,ptr) stub 0 487
+SymGetLineFromName bool(handle,str,str,u32,ptr,ptr) stub 0 126
+SymGetLineNext bool(handle,ptr) stub 0 126
+SymGetLinePrev bool(handle,ptr) stub 0 126
+SymGetSymFromName bool(handle,str,ptr) stub 0 126
+SymGetSymNext bool(handle,ptr) stub 0 126
+SymGetSymPrev bool(handle,ptr) stub 0 126
+SymEnumerateSymbols bool(handle,u32,ptr,ptr) stub 0 126
+SymEnumerateSymbolsW bool(handle,u32,ptr,ptr) stub 0 126
+SymEnumSym bool(handle,u64,ptr,ptr) stub 0 126
+SymRegisterCallback bool(handle,ptr,ptr) stub 1 -
+SymRegisterFunctionEntryCallback bool(handle,ptr,ptr) stub 1 -
+SymUnDName bool(ptr,ptr,u32) stub 0 50
+SymCompareInlineTrace u32(handle,u64,u32,u64,u64,u32) stub 0 126
+FindFileInPath bool(handle,str,str,ptr,u32,u32,u32,ptr) stub 0 2 -
+FindFileInSearchPath bool(handle,str,str,u32,u32,u32,ptr) stub 0 2 -
+MapDebugInformation ptr(handle,str,str,u32) stub 0 50
+UnmapDebugInformation bool(ptr) stub 0 87

@@ -22,13 +22,13 @@ use crate::status::*;
 use crate::text;
 
 // The fields of a pipe's object, past those of a file and of `port`.
-const P_STATE: u64 = 216;
+pub const P_STATE: u64 = 216;
 /// The record of the pipe that a server's instance serves.
-const P_SERVER: u64 = 224;
+pub const P_SERVER: u64 = 224;
 /// What is left to read of the message that a read began.
 const P_LEFT: u64 = 232;
 /// The sizes the server asked for, the one to write in its low half.
-const P_SIZES: u64 = 240;
+pub const P_SIZES: u64 = 240;
 /// Requests on threads of the host that haven't finished.
 const P_PENDING: u64 = 248;
 /// The first of those that weren't cancelled, oldest first.
@@ -41,10 +41,14 @@ const READ_MESSAGES: u64 = 4;
 const NOWAIT: u64 = 8;
 const CONNECTED: u64 = 16;
 const OVERLAPPED: u64 = 32;
+/// DisconnectNamedPipe ended it: no client has it before ConnectNamedPipe.
+const ENDED: u64 = 128;
+/// It is a mailslot, see `mailslot`, whose P_SIZES is a record of its own.
+pub const MAILSLOT: u64 = 256;
 
 // A served pipe's record, which its instances in this process share.
 const R_NAME: u64 = 0; // a kept C string
-const R_SOCKET: u64 = 8;
+pub const R_SOCKET: u64 = 8;
 const R_LOCK: u64 = 16;
 const R_INSTANCES: u64 = 24;
 const R_MOST: u64 = 32;
@@ -234,7 +238,7 @@ pub fn receive<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Result<(u64, bool),
     Ok((want, left > want && state & READ_MESSAGES != 0))
 }
 /// Reads so many bytes, or tells that the stream ended first.
-fn fill<S: Sys>(s: &S, fd: u64, to: u64, size: u64) -> Result<bool, u64> {
+pub fn fill<S: Sys>(s: &S, fd: u64, to: u64, size: u64) -> Result<bool, u64> {
     let mut got = 0u64;
     while got < size {
         let n = s.read(fd, to + got, size - got, None).map_err(from_host)?;
@@ -266,6 +270,8 @@ pub fn write<S: Sys>(s: &S, o: u64, from: u64, size: u64) -> Result<u64, u64> {
 /// ReadFile on a pipe.
 pub fn read_file<S: Sys>(s: &S, o: u64, place: u64, size: u64, got: u64, overlapped: u64) -> Answer {
     if peek(o + ACCESS) & 1 == 0 { return refuse(s, ACCESS_DENIED); }
+    if peek(o + P_STATE) & MAILSLOT != 0 { return crate::mailslot::read_file(s, o, place, size, got, overlapped); }
+    meet(s, o);
     let state = peek(o + P_STATE);
     let fd = peek(o + FD);
     let ready = state & CONNECTED == 0 || peek(o + P_LEFT) != 0 || s.readable(fd, 0);
@@ -281,6 +287,7 @@ pub fn read_file<S: Sys>(s: &S, o: u64, place: u64, size: u64, got: u64, overlap
 }
 /// WriteFile on a pipe: done at once.
 pub fn write_file<S: Sys>(s: &S, o: u64, place: u64, size: u64, got: u64, overlapped: u64) -> Answer {
+    meet(s, o);
     let r = write(s, o, place, size);
     let (status, n) = match r { Ok(n) => (SUCCESS, n), Err(e) => (e, 0) };
     k_files::finished(s, o, overlapped, status, n)?;
@@ -447,7 +454,14 @@ pub fn taken(fd: u64, access: u64, state: u64, left: u64) -> u64 {
 fn connected(o: u64, fd: u64) {
     poke(o + FD, fd);
     poke(o + P_LEFT, 0);
-    poke(o + P_STATE, peek(o + P_STATE) | CONNECTED);
+    poke(o + P_STATE, peek(o + P_STATE) & !ENDED | CONNECTED);
+}
+/// A new instance listens at once: a client that came has it, though the server never called ConnectNamedPipe.
+fn meet<S: Sys>(s: &S, o: u64) {
+    if peek(o + P_STATE) & (SERVER | CONNECTED | ENDED) != SERVER || peek(o + FD) != NONE_FD { return; }
+    let socket = peek(peek(o + P_SERVER) + R_SOCKET);
+    if !s.readable(socket, 0) { return; }
+    if let Ok(fd) = s.take(socket) { connected(o, fd); }
 }
 
 // The server's side.
@@ -486,7 +500,7 @@ pub fn DisconnectNamedPipe<S: Sys>(s: &S, h: u64) -> Answer {
         poke(o + FD, NONE_FD);
     }
     poke(o + P_LEFT, 0);
-    poke(o + P_STATE, peek(o + P_STATE) & !CONNECTED);
+    poke(o + P_STATE, peek(o + P_STATE) & !CONNECTED | ENDED);
     Ok(1)
 }
 
@@ -498,6 +512,7 @@ pub fn closed<S: Sys>(s: &S, o: u64) {
     let r = peek(o + P_SERVER);
     if r == 0 { return; }
     poke(o + P_SERVER, 0);
+    if peek(o + P_STATE) & MAILSLOT != 0 { crate::mailslot::closed(s, o); }
     let left = peek(r + R_INSTANCES) - 1;
     poke(r + R_INSTANCES, left);
     if left != 0 { return; }
@@ -564,6 +579,7 @@ pub fn SetNamedPipeHandleState<S: Sys>(s: &S, h: u64, mode: u64, _count: u64, _t
 pub fn PeekNamedPipe<S: Sys>(s: &S, h: u64, to: u64, size: u64, read: u64, available: u64, left: u64) -> Answer {
     let o = match object::get(s, h, FILE) { Ok(o) => o, Err(e) => return refuse(s, e) };
     if !is_pipe(o) { return crate::child::PeekNamedPipe(s, h, to, size, read, available, left); }
+    meet(s, o);
     let state = peek(o + P_STATE);
     if state & CONNECTED == 0 { return refuse(s, if state & SERVER != 0 && peek(o + FD) == NONE_FD { PIPE_LISTENING } else { PIPE_BROKEN }); }
     if state & MESSAGES == 0 {

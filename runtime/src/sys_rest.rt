@@ -1,0 +1,502 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What is left of the smaller system DLLs: the network's management, sessions, profiles, files of symbols, settings of power,
+//! counters' names and connections by name.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, maybe_wide, put_narrow, put_wide};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::own::{Buffer, Wide, ascii};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::text;
+
+const NO_MEMORY: u64 = 8;
+const BAD_PARAMETER: u64 = 87;
+const BAD_LEVEL: u64 = 124;
+
+/// The computer's name.
+fn computer<S: Sys>(s: &S) -> Result<Wide, Fault> {
+    let p = guest_keep(s, 600);
+    s.w32(p, 256)?;
+    crate::k_base::GetComputerNameW(s, p + 8, p)?;
+    let mut b = Buffer::new(s);
+    b.wide(s.wide(p + 8)?);
+    free_guest(s, p);
+    Ok(b.done())
+}
+/// A structure with texts after it, in one block: `texts` are where the pointers go.
+fn block<S: Sys>(s: &S, size: u64, texts: &[(u64, Wide)], narrow: bool) -> Answer {
+    let mut need = size + 8;
+    for (_, w) in texts.iter() { need += 3 * w.count + 4; }
+    let g = guest_keep(s, need);
+    if g == 0 { return Ok(0); }
+    s.clear(g, size)?;
+    let mut at = g + (size + 7 & !7);
+    for (o, w) in texts.iter() {
+        s.wp(g + *o, at)?;
+        if narrow { let n = put_narrow(s, at, 3 * w.count + 1, *w)?; at += n + 2 & !1; } else { put_wide(s, at, w.count + 1, *w)?; at += 2 * w.count + 2; }
+    }
+    Ok(g)
+}
+
+// netapi32: a workstation of its own.
+
+pub fn NetApiBufferAllocate<S: Sys>(s: &S, size: u64, to: u64) -> Answer { if to == 0 { return Ok(BAD_PARAMETER); } let g = guest_keep(s, size & 0xFFFFFFFF); s.wp(to, g)?; Ok(if g == 0 { NO_MEMORY } else { 0 }) }
+pub fn NetApiBufferSize<S: Sys>(s: &S, at: u64, to: u64) -> Answer {
+    if at == 0 || to == 0 { return Ok(BAD_PARAMETER); }
+    match crate::heap::size(s, s.p(HEAP), at) { Some(n) => { s.w32(to, n)?; Ok(0) } None => Ok(BAD_PARAMETER) }
+}
+pub fn NetApiBufferReallocate<S: Sys>(s: &S, old: u64, size: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(BAD_PARAMETER); }
+    let n = size & 0xFFFFFFFF;
+    if n == 0 { free_guest(s, old); s.wp(to, 0)?; return Ok(0); }
+    let had = if old == 0 { 0 } else { match crate::heap::size(s, s.p(HEAP), old) { Some(n) => n, None => return Ok(BAD_PARAMETER) } };
+    let g = guest_keep(s, n);
+    if g == 0 { return Ok(NO_MEMORY); }
+    if had != 0 { s.give(g, s.span(old, least(had, n), READ)?, least(had, n))?; free_guest(s, old); }
+    s.wp(to, g)?;
+    Ok(0)
+}
+/// NetWkstaGetInfo: the levels 100 to 102 of this computer, Windows 10.0 in a workgroup.
+pub fn NetWkstaGetInfo<S: Sys>(s: &S, _server: u64, level: u64, to: u64) -> Answer {
+    let level = level & 0xFFFFFFFF;
+    if to == 0 { return Ok(BAD_PARAMETER); }
+    if level < 100 || level > 102 { return Ok(BAD_LEVEL); }
+    let (w, group, none) = (computer(s)?, ascii(s, b"WORKGROUP"), ascii(s, b""));
+    let word = s.word(to);
+    let texts = [(word, w), (2 * word, group), (3 * word + 8, none)];
+    let g = block(s, 5 * word + 8, if level == 100 { &texts[..2] } else { &texts[..] }, false)?;
+    if g == 0 { return Ok(NO_MEMORY); }
+    // PLATFORM_ID_NT 500.
+    s.w32(g, 500)?;
+    s.w32(g + 3 * word, 10)?;
+    if level == 102 { s.w32(g + 4 * word + 8, 1)?; }
+    s.wp(to, g)?;
+    Ok(0)
+}
+/// NetServerGetInfo: the levels 100 and 101. SV_TYPE_WORKSTATION and SV_TYPE_NT.
+pub fn NetServerGetInfo<S: Sys>(s: &S, _server: u64, level: u64, to: u64) -> Answer {
+    let level = level & 0xFFFFFFFF;
+    if to == 0 { return Ok(BAD_PARAMETER); }
+    if level != 100 && level != 101 { return Ok(if level > 101 && level < 104 { 5 } else { BAD_LEVEL }); }
+    let (w, none) = (computer(s)?, ascii(s, b""));
+    let word = s.word(to);
+    // The numbers end at 2 * word + 12, and a pointer's place is a multiple of its size.
+    let comment = 2 * word + 12 + word - 1 & !(word - 1);
+    let texts = [(word, w), (comment, none)];
+    let g = block(s, comment + word, if level == 100 { &texts[..1] } else { &texts[..] }, false)?;
+    if g == 0 { return Ok(NO_MEMORY); }
+    s.w32(g, 500)?;
+    if level == 101 { s.w32(g + 2 * word, 10)?; s.w32(g + 2 * word + 8, 0x1001)?; }
+    s.wp(to, g)?;
+    Ok(0)
+}
+/// NetWkstaUserGetInfo: the level 0, the user's name, and 1, with where they came in.
+pub fn NetWkstaUserGetInfo<S: Sys>(s: &S, reserved: u64, level: u64, to: u64) -> Answer {
+    let level = level & 0xFFFFFFFF;
+    if to == 0 || reserved != 0 { return Ok(BAD_PARAMETER); }
+    if level > 1 { return Ok(BAD_LEVEL); }
+    let (w, name, none) = (computer(s)?, ascii(s, b"User"), ascii(s, b""));
+    let word = s.word(to);
+    let texts = [(0, name), (word, w), (2 * word, none), (3 * word, w)];
+    let g = block(s, 4 * word, if level == 0 { &texts[..1] } else { &texts[..] }, false)?;
+    if g == 0 { return Ok(NO_MEMORY); }
+    s.wp(to, g)?;
+    Ok(0)
+}
+/// One name in a list of the level 0.
+fn one_name<S: Sys>(s: &S, name: &[u8], to: u64, read: u64, total: u64) -> Answer {
+    if to == 0 || read == 0 || total == 0 { return Ok(BAD_PARAMETER); }
+    let g = block(s, 8, &[(0, ascii(s, name))], false)?;
+    if g == 0 { return Ok(NO_MEMORY); }
+    s.wp(to, g)?;
+    s.w32(read, 1)?;
+    s.w32(total, 1)?;
+    Ok(0)
+}
+/// NetUserEnum. Partial: the level 0 of the one user.
+pub fn NetUserEnum<S: Sys>(s: &S, _server: u64, level: u64, _filter: u64, to: u64, _most: u64, read: u64, total: u64, resume: u64) -> Answer {
+    if level & 0xFFFFFFFF != 0 { return Ok(BAD_LEVEL); }
+    s.want32(resume, 0)?;
+    one_name(s, b"User", to, read, total)
+}
+/// NERR_UserNotFound for others than the one user, whose groups are Users and None.
+pub fn NetUserGetLocalGroups<S: Sys>(s: &S, _server: u64, user: u64, level: u64, _flags: u64, to: u64, _most: u64, read: u64, total: u64) -> Answer {
+    if level & 0xFFFFFFFF != 0 { return Ok(BAD_LEVEL); }
+    let w = maybe_wide(s, user)?;
+    if !w.from(w.after_last(92)).is(b"User") { return Ok(2221); }
+    one_name(s, if crate::shellapi::IsUserAnAdmin(s)? != 0 { b"Administrators" } else { b"Users" }, to, read, total)
+}
+pub fn NetUserGetGroups<S: Sys>(s: &S, _server: u64, user: u64, level: u64, to: u64, _most: u64, read: u64, total: u64) -> Answer {
+    if level & 0xFFFFFFFF != 0 { return Ok(BAD_LEVEL); }
+    if !maybe_wide(s, user)?.is(b"User") { return Ok(2221); }
+    one_name(s, b"None", to, read, total)
+}
+
+// wtsapi32: the one session.
+
+/// WTSOpenServer: this computer, whatever name it is given.
+pub fn WTSOpenServerW<S: Sys>(_s: &S, _name: u64) -> Answer { Ok(0x5754) }
+pub fn WTSCloseServer<S: Sys>(_s: &S, _server: u64) -> Answer { Ok(0) }
+/// WTS_PROCESS_INFO: the session, the process, its name and its user, who isn't told.
+fn processes<S: Sys>(s: &S, to: u64, count: u64, narrow: bool) -> Answer {
+    s.span(to, s.word(to), WRITE)?;
+    s.span(count, 4, WRITE)?;
+    let snap = crate::peers::CreateToolhelp32Snapshot(s, 2, 0)?;
+    if snap & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(0); }
+    let p = guest_keep(s, 568);
+    let word = s.word(to);
+    let each = 8 + 2 * word;
+    let (mut n, mut i, mut long) = (0u64, 0u64, 0u64);
+    s.w32(p, 568)?;
+    let mut more = crate::peers::Process32FirstW(s, snap, p)?;
+    while more != 0 { n += 1; long += 3 * s.wide(p + 44)?.count + 4; more = crate::peers::Process32NextW(s, snap, p)?; }
+    let g = guest_keep(s, each * n + long + 8);
+    if g == 0 { free_guest(s, p); crate::k_files::CloseHandle(s, snap)?; return fail(s, NO_MEMORY); }
+    s.clear(g, each * n)?;
+    let mut at = g + each * n;
+    more = crate::peers::Process32FirstW(s, snap, p)?;
+    while more != 0 && i < n {
+        let e = g + each * i;
+        s.w32(e, 1)?;
+        s.w32(e + 4, s.r32(p + 8)?)?;
+        s.wp(e + 8, at)?;
+        let w = s.wide(p + 44)?;
+        if narrow { at += put_narrow(s, at, 3 * w.count + 1, w)? + 1; } else { put_wide(s, at, w.count + 1, w)?; at += 2 * w.count + 2; }
+        i += 1;
+        more = crate::peers::Process32NextW(s, snap, p)?;
+    }
+    free_guest(s, p);
+    crate::k_files::CloseHandle(s, snap)?;
+    s.wp(to, g)?;
+    s.w32(count, i)?;
+    Ok(1)
+}
+/// WTSEnumerateProcesses. Partial: the users aren't told, and are null.
+pub fn WTSEnumerateProcessesW<S: Sys>(s: &S, _server: u64, zero: u64, version: u64, to: u64, count: u64) -> Answer { if zero & 0xFFFFFFFF != 0 || version & 0xFFFFFFFF != 1 { return fail(s, BAD_PARAMETER); } processes(s, to, count, false) }
+pub fn WTSEnumerateProcessesA<S: Sys>(s: &S, _server: u64, zero: u64, version: u64, to: u64, count: u64) -> Answer { if zero & 0xFFFFFFFF != 0 || version & 0xFFFFFFFF != 1 { return fail(s, BAD_PARAMETER); } processes(s, to, count, true) }
+/// WTSEnumerateProcessesEx. Partial: the level 0 only.
+pub fn WTSEnumerateProcessesExW<S: Sys>(s: &S, _server: u64, level: u64, _session: u64, to: u64, count: u64) -> Answer { if level == 0 || s.r32(level)? != 0 { return fail(s, BAD_PARAMETER); } processes(s, to, count, false) }
+pub fn WTSEnumerateProcessesExA<S: Sys>(s: &S, _server: u64, level: u64, _session: u64, to: u64, count: u64) -> Answer { if level == 0 || s.r32(level)? != 0 { return fail(s, BAD_PARAMETER); } processes(s, to, count, true) }
+/// WTSEnumerateSessionsEx: WTS_SESSION_INFO_1 of the level 1, WTSActive 0 at the console.
+fn sessions<S: Sys>(s: &S, level: u64, to: u64, count: u64, narrow: bool) -> Answer {
+    if level == 0 || to == 0 || count == 0 || s.r32(level)? != 1 { return fail(s, BAD_PARAMETER); }
+    let word = s.word(to);
+    let first = if word == 8 { 16 } else { 12 };
+    let g = block(s, first + 5 * word, &[(first, ascii(s, b"Console")), (first + 2 * word, ascii(s, b"User")), (first + 3 * word, computer(s)?)], narrow)?;
+    if g == 0 { return fail(s, NO_MEMORY); }
+    s.w32(g, 1)?;
+    s.w32(g + 8, 1)?;
+    s.wp(to, g)?;
+    s.w32(count, 1)?;
+    Ok(1)
+}
+pub fn WTSEnumerateSessionsExW<S: Sys>(s: &S, _server: u64, level: u64, _filter: u64, to: u64, count: u64) -> Answer { sessions(s, level, to, count, false) }
+pub fn WTSEnumerateSessionsExA<S: Sys>(s: &S, _server: u64, level: u64, _filter: u64, to: u64, count: u64) -> Answer { sessions(s, level, to, count, true) }
+pub fn WTSFreeMemoryExW<S: Sys>(s: &S, class: u64, at: u64, _count: u64) -> Answer { if class & 0xFFFFFFFF > 2 { return fail(s, BAD_PARAMETER); } free_guest(s, at); Ok(1) }
+/// WTSSendMessage: a box, and its answer. Partial: it is waited for even if `wait` is FALSE, and has no limit of time.
+fn send<S: Sys>(s: &S, title: Wide, text: Wide, style: u64, answer: u64, wait: u64) -> Answer {
+    let (a, b) = (guest_wide(s, text)?, guest_wide(s, title)?);
+    let r = crate::user::MessageBoxW(s, 0, a, b, style)?;
+    free_guest(s, a);
+    free_guest(s, b);
+    // IDASYNC 32001.
+    s.want32(answer, if wait & 0xFFFFFFFF == 0 { 32001 } else { r })?;
+    Ok(1)
+}
+pub fn WTSSendMessageW<S: Sys>(s: &S, _server: u64, session: u64, title: u64, title_size: u64, at: u64, size: u64, style: u64, _time: u64, answer: u64, wait: u64) -> Answer {
+    if session & 0xFFFFFFFF != 1 && session & 0xFFFFFFFF != 0xFFFFFFFF { return fail(s, 7022); }
+    let (t, w) = (s.units(title, (title_size & 0xFFFFFFFF) / 2)?, s.units(at, (size & 0xFFFFFFFF) / 2)?);
+    send(s, t.first(t.find(0)), w.first(w.find(0)), style, answer, wait)
+}
+pub fn WTSSendMessageA<S: Sys>(s: &S, _server: u64, session: u64, title: u64, title_size: u64, at: u64, size: u64, style: u64, _time: u64, answer: u64, wait: u64) -> Answer {
+    if session & 0xFFFFFFFF != 1 && session & 0xFFFFFFFF != 0xFFFFFFFF { return fail(s, 7022); }
+    let (n, m) = (title_size & 0xFFFFFFFF, size & 0xFFFFFFFF);
+    let t = text::widen(s, text::ANSI, s.span(title, n, READ)?, n).0;
+    let w = text::widen(s, text::ANSI, s.span(at, m, READ)?, m).0;
+    send(s, t.first(t.find(0)), w.first(w.find(0)), style, answer, wait)
+}
+pub fn WTSTerminateProcess<S: Sys>(s: &S, _server: u64, process: u64, code: u64) -> Answer {
+    // PROCESS_TERMINATE.
+    let h = crate::k_base::OpenProcess(s, 1, 0, process)?;
+    if h == 0 { return Ok(0); }
+    let r = crate::k_base::TerminateProcess(s, h, code);
+    crate::k_files::CloseHandle(s, h)?;
+    r
+}
+pub fn WTSIsChildSessionsEnabled<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
+pub fn WTSRegisterSessionNotificationEx<S: Sys>(s: &S, _server: u64, window: u64, flags: u64) -> Answer { crate::small::WTSRegisterSessionNotification(s, window, flags) }
+pub fn WTSUnRegisterSessionNotificationEx<S: Sys>(s: &S, _server: u64, window: u64) -> Answer { crate::small::WTSUnRegisterSessionNotification(s, window) }
+
+// userenv.
+
+/// LoadUserProfile: the user's is loaded; PROFILEINFO's last part becomes a key of it.
+pub fn LoadUserProfileW<S: Sys>(s: &S, token: u64, info: u64) -> Answer {
+    if token == 0 || info == 0 { return fail(s, BAD_PARAMETER); }
+    let word = s.word(info);
+    if s.r32(info)? < 8 + 6 * word { return fail(s, BAD_PARAMETER); }
+    let p = guest_keep(s, 8);
+    // KEY_ALL_ACCESS.
+    let e = crate::k_reg::RegOpenCurrentUser(s, 0xF003F, p)?;
+    let h = s.r64(p)?;
+    free_guest(s, p);
+    if e != 0 { return fail(s, e); }
+    crate::layout::set_handle(s, info + 8 + 5 * word, h)?;
+    Ok(1)
+}
+pub fn LoadUserProfileA<S: Sys>(s: &S, token: u64, info: u64) -> Answer { LoadUserProfileW(s, token, info) }
+pub fn UnloadUserProfile<S: Sys>(s: &S, token: u64, key: u64) -> Answer { if token == 0 { return fail(s, BAD_PARAMETER); } if key != 0 { crate::k_reg::RegCloseKey(s, key)?; } Ok(1) }
+/// ExpandEnvironmentStringsForUser: the variables are the process's.
+pub fn ExpandEnvironmentStringsForUserW<S: Sys>(s: &S, _token: u64, from: u64, to: u64, room: u64) -> Answer {
+    let n = crate::k_base::ExpandEnvironmentStringsW(s, from, to, room)?;
+    if n == 0 { return Ok(0); }
+    if n > room & 0xFFFFFFFF { return fail(s, 122); }
+    Ok(1)
+}
+pub fn ExpandEnvironmentStringsForUserA<S: Sys>(s: &S, _token: u64, from: u64, to: u64, room: u64) -> Answer {
+    let n = crate::k_base::ExpandEnvironmentStringsA(s, from, to, room)?;
+    if n == 0 { return Ok(0); }
+    if n > room & 0xFFFFFFFF { return fail(s, 122); }
+    Ok(1)
+}
+fn folder<S: Sys>(s: &S, name: &[u8], to: u64, size: u64) -> Answer {
+    if size == 0 { return fail(s, BAD_PARAMETER); }
+    let room = s.r32(size)?;
+    let w = ascii(s, name);
+    s.w32(size, w.count + 1)?;
+    if to == 0 || room <= w.count { return fail(s, 122); }
+    put_narrow(s, to, room, w)?;
+    Ok(1)
+}
+pub fn GetProfilesDirectoryA<S: Sys>(s: &S, to: u64, size: u64) -> Answer { folder(s, b"C:\\Users", to, size) }
+pub fn GetDefaultUserProfileDirectoryA<S: Sys>(s: &S, to: u64, size: u64) -> Answer { folder(s, b"C:\\Users\\Default", to, size) }
+pub fn GetAllUsersProfileDirectoryA<S: Sys>(s: &S, to: u64, size: u64) -> Answer { folder(s, b"C:\\ProgramData", to, size) }
+/// GetGPOList: no policies of groups, a null list.
+pub fn GetGPOListW<S: Sys>(s: &S, _token: u64, _name: u64, _domain: u64, _computer: u64, _flags: u64, to: u64) -> Answer { if to == 0 { return fail(s, BAD_PARAMETER); } s.wp(to, 0)?; Ok(1) }
+pub fn GetGPOListA<S: Sys>(s: &S, token: u64, name: u64, domain: u64, computer: u64, flags: u64, to: u64) -> Answer { GetGPOListW(s, token, name, domain, computer, flags, to) }
+
+// secur32.
+
+/// LsaEnumerateLogonSessions: the user's one, by the number that the tokens give, in memory for LsaFreeReturnBuffer.
+pub fn LsaEnumerateLogonSessions<S: Sys>(s: &S, count: u64, to: u64) -> Answer {
+    s.span(count, 4, WRITE)?;
+    s.span(to, s.word(to), WRITE)?;
+    let g = guest_keep(s, 8);
+    if g == 0 { return Ok(0xC0000017); }
+    let p = guest_keep(s, 64);
+    // GetCurrentProcessToken, and TokenStatistics 10, whose second number is the session's.
+    crate::token::GetTokenInformation(s, 0xFFFFFFFFFFFFFFFC, 10, p, 56, p + 56)?;
+    s.w64(g, s.r64(p + 8)?)?;
+    free_guest(s, p);
+    s.wp(to, g)?;
+    s.w32(count, 1)?;
+    Ok(0)
+}
+
+// dbghelp: folders and files.
+
+/// Goes through a folder and those below it for a name, whose patterns are allowed: the callback, or else the first, ends it.
+fn tree<S: Sys>(s: &S, folder: Wide, name: Wide, to: u64, callback: u64, data: u64, narrow: bool, deep: u64) -> Result<bool, Fault> {
+    let found = guest_keep(s, 592);
+    let base = |tail: Wide| -> Wide { let mut b = Buffer::new(s); b.wide(folder); if folder.count != 0 && folder.get(folder.count - 1) != 92 { b.unit(92); } b.wide(tail); b.done() };
+    let mut done = false;
+    // The files of the folder first, then the folders in it.
+    for step in 0..2 {
+        if done || (step == 1 && deep == 0) { break; }
+        let mark = s.t(crate::own::SCRATCH);
+        let p = guest_wide(s, base(if step == 0 { name } else { ascii(s, b"*") }))?;
+        let h = crate::k_files::FindFirstFileW(s, p, found)?;
+        free_guest(s, p);
+        s.set_t(crate::own::SCRATCH, mark);
+        if h & 0xFFFFFFFF == 0xFFFFFFFF { continue; }
+        loop {
+            let mark = s.t(crate::own::SCRATCH);
+            let w = s.wide(found + 44)?;
+            let inner = s.r32(found)? & 0x10 != 0;
+            if step == 0 && !inner {
+                let full = base(w);
+                if to != 0 { if narrow { put_narrow(s, to, 260, full)?; } else { put_wide(s, to, 260, full)?; } }
+                done = callback == 0 || s.call(callback, &[to, data])? & 0xFFFFFFFF != 0;
+            }
+            if step == 1 && inner && !w.is(b".") && !w.is(b"..") && s.r32(found)? & 0x400 == 0 { done = tree(s, base(w), name, to, callback, data, narrow, deep - 1)?; }
+            s.set_t(crate::own::SCRATCH, mark);
+            if done || crate::k_files::FindNextFileW(s, h, found)? == 0 { break; }
+        }
+        crate::k_files::FindClose(s, h)?;
+    }
+    free_guest(s, found);
+    Ok(done)
+}
+/// SearchTreeForFile and EnumDirTree. Partial: folders more than 32 deep aren't looked into.
+pub fn SearchTreeForFile<S: Sys>(s: &S, root: u64, name: u64, to: u64) -> Answer { let (a, b) = (maybe_narrow(s, root)?, maybe_narrow(s, name)?); if tree(s, a, b, to, 0, 0, true, 32)? { Ok(1) } else { fail(s, 2) } }
+pub fn SearchTreeForFileW<S: Sys>(s: &S, root: u64, name: u64, to: u64) -> Answer { let (a, b) = (maybe_wide(s, root)?, maybe_wide(s, name)?); if tree(s, a, b, to, 0, 0, false, 32)? { Ok(1) } else { fail(s, 2) } }
+fn each_file<S: Sys>(s: &S, root: Wide, name: Wide, to: u64, callback: u64, data: u64, narrow: bool) -> Answer {
+    // The callback reads the path, so there is one also where the program wants none.
+    let p = if to == 0 { guest_keep(s, 1040) } else { to };
+    tree(s, root, name, p, callback, data, narrow, 32)?;
+    if to == 0 { free_guest(s, p); }
+    Ok(1)
+}
+pub fn EnumDirTree<S: Sys>(s: &S, _process: u64, root: u64, name: u64, to: u64, callback: u64, data: u64) -> Answer { let (a, b) = (maybe_narrow(s, root)?, maybe_narrow(s, name)?); each_file(s, a, b, to, callback, data, true) }
+pub fn EnumDirTreeW<S: Sys>(s: &S, _process: u64, root: u64, name: u64, to: u64, callback: u64, data: u64) -> Answer { let (a, b) = (maybe_wide(s, root)?, maybe_wide(s, name)?); each_file(s, a, b, to, callback, data, false) }
+/// MakeSureDirectoryPathExists: the folders of a path, whose last part is a file's name unless it ends with `\`.
+pub fn MakeSureDirectoryPathExists<S: Sys>(s: &S, path: u64) -> Answer {
+    let w = maybe_narrow(s, path)?;
+    let n = w.after_last(92);
+    if n == 0 { return Ok(1); }
+    let full = crate::path::full(s, w.first(if n > 1 && w.get(n - 2) != 58 { n - 1 } else { n }));
+    if crate::shell::make_all(s, full) { Ok(1) } else { fail(s, 3) }
+}
+/// SymEnumerateModules64: each module's name and its base.
+fn modules<S: Sys>(s: &S, callback: u64, data: u64, sizes: bool, wide: bool) -> Answer {
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = crate::module::nth(s, i);
+        i += 1;
+        let path = crate::module::full_path(m);
+        let name = path.from(path.after_last(92));
+        let dot = name.after_last(46);
+        let w = if sizes { path } else if dot == 0 { name } else { name.first(dot - 1) };
+        let at = guest_keep(s, 3 * w.count + 4);
+        if wide { put_wide(s, at, w.count + 1, w)?; } else { put_narrow(s, at, 3 * w.count + 1, w)?; }
+        let base = peek(m + crate::module::BASE);
+        let r = if sizes { s.call(callback, &[at, base & 0xFFFFFFFF, peek(m + crate::module::SIZE), data])? } else { s.call(callback, &[at, base, data])? };
+        free_guest(s, at);
+        if r & 0xFFFFFFFF == 0 { break; }
+    }
+    Ok(1)
+}
+pub fn SymEnumerateModules64<S: Sys>(s: &S, _process: u64, callback: u64, data: u64) -> Answer { modules(s, callback, data, false, false) }
+pub fn SymEnumerateModulesW64<S: Sys>(s: &S, _process: u64, callback: u64, data: u64) -> Answer { modules(s, callback, data, false, true) }
+/// The old forms, whose bases have 32 bits.
+pub fn SymEnumerateModules<S: Sys>(s: &S, _process: u64, callback: u64, data: u64) -> Answer { modules(s, callback, data, false, false) }
+pub fn EnumerateLoadedModules<S: Sys>(s: &S, _process: u64, callback: u64, data: u64) -> Answer { modules(s, callback, data, true, false) }
+pub fn SymGetModuleBase<S: Sys>(s: &S, process: u64, address: u64) -> Answer { crate::dbghelp::SymGetModuleBase64(s, process, address & 0xFFFFFFFF) }
+pub fn SymUnloadModule<S: Sys>(s: &S, process: u64, base: u64) -> Answer { crate::dbghelp::SymUnloadModule64(s, process, base & 0xFFFFFFFF) }
+
+// powrprof.
+
+pub fn GetActivePwrScheme<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
+/// PowerRegisterSuspendResumeNotification. Partial: the Mac's sleep isn't told of.
+pub fn PowerRegisterSuspendResumeNotification<S: Sys>(s: &S, _flags: u64, _recipient: u64, to: u64) -> Answer { if to == 0 { return Ok(BAD_PARAMETER); } s.wp(to, 1)?; Ok(0) }
+/// PowerSettingRegisterNotification. Partial: no change is told of.
+pub fn PowerSettingRegisterNotification<S: Sys>(s: &S, setting: u64, _flags: u64, _recipient: u64, to: u64) -> Answer { if setting == 0 || to == 0 { return Ok(BAD_PARAMETER); } s.wp(to, 1)?; Ok(0) }
+/// PowerRegisterForEffectivePowerModeNotifications: it tells the mode at once, EffectivePowerModeBalanced 2, which stays.
+pub fn PowerRegisterForEffectivePowerModeNotifications<S: Sys>(s: &S, version: u64, callback: u64, data: u64, to: u64) -> Answer {
+    let v = version & 0xFFFFFFFF;
+    if callback == 0 || to == 0 || v == 0 || v > 2 { return Ok(0x80070057); }
+    s.wp(to, 1)?;
+    s.call(callback, &[2, data])?;
+    Ok(0)
+}
+
+// pdh: names of counters.
+
+pub fn PdhGetDllVersion<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(0xC0000BBD); } s.w32(to, 0x503)?; Ok(0) }
+/// The numbers that Windows gives the names of its usual objects and counters.
+const NAMES: [(u64, &[u8]); 13] = [
+    (2, b"System"), (4, b"Memory"), (6, b"% Processor Time"), (24, b"Available Bytes"), (26, b"Committed Bytes"), (180, b"Working Set"), (230, b"Process"),
+    (232, b"Thread"), (234, b"PhysicalDisk"), (236, b"LogicalDisk"), (238, b"Processor"), (510, b"Network Interface"), (784, b"ID Process"),
+];
+fn name_by<S: Sys>(s: &S, index: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    // PDH_INVALID_ARGUMENT, PDH_MORE_DATA and PDH_STRING_NOT_FOUND.
+    if size == 0 { return Ok(0xC0000BBD); }
+    for (i, name) in NAMES.iter() {
+        if *i != index & 0xFFFFFFFF { continue; }
+        let (w, room) = (ascii(s, *name), s.r32(size)?);
+        s.w32(size, w.count + 1)?;
+        if to == 0 || room <= w.count { return Ok(0x800007D2); }
+        if narrow { put_narrow(s, to, room, w)?; } else { put_wide(s, to, room, w)?; }
+        return Ok(0);
+    }
+    Ok(0xC0000BD4)
+}
+/// PdhLookupPerfNameByIndex. Partial: the usual names only.
+pub fn PdhLookupPerfNameByIndexW<S: Sys>(s: &S, _machine: u64, index: u64, to: u64, size: u64) -> Answer { name_by(s, index, to, size, false) }
+pub fn PdhLookupPerfNameByIndexA<S: Sys>(s: &S, _machine: u64, index: u64, to: u64, size: u64) -> Answer { name_by(s, index, to, size, true) }
+fn index_by<S: Sys>(s: &S, w: Wide, to: u64) -> Answer {
+    if to == 0 { return Ok(0xC0000BBD); }
+    for (i, name) in NAMES.iter() { if text::same(w, ascii(s, *name)) { s.w32(to, *i)?; return Ok(0); } }
+    Ok(0xC0000BD4)
+}
+pub fn PdhLookupPerfIndexByNameW<S: Sys>(s: &S, _machine: u64, name: u64, to: u64) -> Answer { let w = maybe_wide(s, name)?; index_by(s, w, to) }
+pub fn PdhLookupPerfIndexByNameA<S: Sys>(s: &S, _machine: u64, name: u64, to: u64) -> Answer { let w = maybe_narrow(s, name)?; index_by(s, w, to) }
+/// PdhMakeCounterPath: `\\machine\object(parent/instance#index)\counter`.
+fn make_path<S: Sys>(s: &S, parts: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    if parts == 0 || size == 0 { return Ok(0xC0000BBD); }
+    let word = s.word(parts);
+    let part = |i: u64| -> Result<Wide, Fault> { let at = s.rp(parts + word * i)?; if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } };
+    let (machine, object, instance, parent, counter) = (part(0)?, part(1)?, part(2)?, part(3)?, part(5)?);
+    if object.count == 0 || counter.count == 0 { return Ok(0xC0000BBD); }
+    let index = s.r32(parts + 4 * word)?;
+    let mut b = Buffer::new(s);
+    if machine.count != 0 { if machine.get(0) != 92 { b.ascii(b"\\\\"); } b.wide(machine); }
+    b.unit(92);
+    b.wide(object);
+    if instance.count != 0 {
+        b.unit(40);
+        if parent.count != 0 { b.wide(parent); b.unit(47); }
+        b.wide(instance);
+        if index != 0 && index != 0xFFFFFFFF { b.unit(35); b.number(index, true); }
+        b.unit(41);
+    }
+    b.unit(92);
+    b.wide(counter);
+    let (w, room) = (b.done(), s.r32(size)?);
+    s.w32(size, w.count + 1)?;
+    if to == 0 || room <= w.count { return Ok(0x800007D2); }
+    if narrow { put_narrow(s, to, room, w)?; } else { put_wide(s, to, room, w)?; }
+    Ok(0)
+}
+pub fn PdhMakeCounterPathW<S: Sys>(s: &S, parts: u64, to: u64, size: u64, _flags: u64) -> Answer { make_path(s, parts, to, size, false) }
+pub fn PdhMakeCounterPathA<S: Sys>(s: &S, parts: u64, to: u64, size: u64, _flags: u64) -> Answer { make_path(s, parts, to, size, true) }
+
+// ws2_32: connections to a name or to one of a list.
+
+/// Tells where a connection's ends are, if the program asked.
+fn ends<S: Sys>(s: &S, h: u64, here_size: u64, here: u64, there_size: u64, there: u64) -> Answer {
+    if here != 0 && here_size != 0 { crate::winsock::getsockname(s, h, here, here_size)?; }
+    if there != 0 && there_size != 0 { crate::winsock::getpeername(s, h, there, there_size)?; }
+    crate::rtl::set_last_error(s, 0);
+    Ok(1)
+}
+/// WSAConnectByName. Partial: the limit of time isn't kept.
+pub fn WSAConnectByNameW<S: Sys>(s: &S, h: u64, name: u64, service: u64, here_size: u64, here: u64, there_size: u64, there: u64, _time: u64, _zero: u64) -> Answer {
+    let p = guest_keep(s, 56);
+    // SOCK_STREAM.
+    let (word, hints) = (s.word(p), p + 8);
+    s.w32(hints + 8, 1)?;
+    let e = crate::winsock::GetAddrInfoW(s, name, service, hints, p)?;
+    let list = s.rp(p)?;
+    free_guest(s, p);
+    if e != 0 { crate::rtl::set_last_error(s, e & 0xFFFFFFFF); return Ok(0); }
+    let (mut at, mut good) = (list, false);
+    while at != 0 && !good {
+        good = crate::winsock::connect(s, h, s.rp(at + 16 + 2 * word)?, s.rp(at + 16)? & 0xFFFFFFFF)? & 0xFFFFFFFF == 0;
+        at = s.rp(at + 16 + 3 * word)?;
+    }
+    let e = crate::rtl::last_error(s);
+    crate::winsock::FreeAddrInfoW(s, list)?;
+    if !good { crate::rtl::set_last_error(s, e); return Ok(0); }
+    ends(s, h, here_size, here, there_size, there)
+}
+pub fn WSAConnectByNameA<S: Sys>(s: &S, h: u64, name: u64, service: u64, here_size: u64, here: u64, there_size: u64, there: u64, time: u64, zero: u64) -> Answer {
+    let (a, b) = (guest_wide(s, maybe_narrow(s, name)?)?, guest_wide(s, maybe_narrow(s, service)?)?);
+    let r = WSAConnectByNameW(s, h, a, b, here_size, here, there_size, there, time, zero);
+    free_guest(s, a);
+    free_guest(s, b);
+    r
+}
+/// WSAConnectByList: SOCKET_ADDRESS_LIST is a count and, for each, a pointer and a size. Partial: as WSAConnectByName.
+pub fn WSAConnectByList<S: Sys>(s: &S, h: u64, list: u64, here_size: u64, here: u64, there_size: u64, there: u64, _time: u64, _zero: u64) -> Answer {
+    let (n, word) = (s.r32(list)?, s.word(list));
+    for i in 0..n {
+        let e = list + word + 2 * word * i;
+        if crate::winsock::connect(s, h, s.rp(e)?, s.r32(e + word)?)? & 0xFFFFFFFF == 0 { return ends(s, h, here_size, here, there_size, there); }
+    }
+    Ok(0)
+}
+/// WSARecvDisconnect: no more is received. SD_RECEIVE.
+pub fn WSARecvDisconnect<S: Sys>(s: &S, h: u64, _data: u64) -> Answer { crate::winsock::shutdown(s, h, 0) }

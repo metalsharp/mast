@@ -1,0 +1,675 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! How a rich edit control lays its text out, draws it, and finds places in it.
+//!
+//! A line is as high as its highest characters, and all lines stand on one another from 0 down in pixels; `R_Y` says
+//! which of them the window begins with. A change lays out the paragraphs that it touched and moves the lines after
+//! them. Sizes in formats are in twips, 15 of which are a pixel at the 96 dots per inch that Mast tells programs, and
+//! EM_SETZOOM makes them larger or smaller.
+
+use crate::effects::*;
+use crate::look::{self, color};
+use crate::own::{Wide, copy, fill, give_back, keep, scratch};
+use crate::region::Rect;
+use crate::richdoc::*;
+use crate::state::*;
+use crate::window::{self, handle, W_STYLE, WS_DISABLED, WS_VSCROLL, WS_HSCROLL};
+
+// A line: where it begins and how many units it has with what ends it; its top, height and ascent; where it begins
+// across and how wide it is without spaces at its end; its paragraph's number in a list; and flags.
+pub const L_START: u64 = 0;
+pub const L_COUNT: u64 = 8;
+pub const L_TOP: u64 = 16;
+pub const L_HEIGHT: u64 = 24;
+pub const L_ASCENT: u64 = 32;
+pub const L_LEFT: u64 = 40;
+pub const L_WIDTH: u64 = 48;
+pub const L_NUMBER: u64 = 56;
+pub const L_FLAGS: u64 = 64;
+pub const L_SIZE: u64 = 72;
+/// The first line of its paragraph, and the last.
+pub const FIRST: u64 = 1;
+pub const LAST: u64 = 2;
+
+const ES_NOHIDESEL: u64 = 0x100;
+const ES_DISABLENOSCROLL: u64 = 0x2000;
+const ES_AUTOHSCROLL: u64 = 0x80;
+const ES_MULTILINE: u64 = 4;
+/// A width that nothing reaches.
+const ENDLESS: i64 = 0x40000000;
+
+pub fn style(w: u64) -> u64 { peek(w + W_STYLE) }
+pub fn multi(w: u64) -> bool { style(w) & ES_MULTILINE != 0 }
+pub fn redraw<S: Sys>(s: &S, w: u64) { crate::paint::invalidate(s, w, 0, true, 0, false); }
+pub fn line(e: u64, i: u64) -> u64 { peek(e + R_LINES) + L_SIZE * i }
+pub fn lines(e: u64) -> u64 { peek(e + R_LINE_COUNT) }
+
+fn whole(v: u64) -> i64 { signed32(v) as i64 }
+fn half(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+/// Twips as pixels, at the control's zoom.
+pub fn pixels(e: u64, twips: i64) -> i64 {
+    let (n, d) = (peek(e + R_ZOOM) as i64, peek(e + R_ZOOM_OF) as i64);
+    if n == 0 || d == 0 { rounded(twips, 15) } else { rounded(twips * n, 15 * d) }
+}
+fn rounded(a: i64, b: i64) -> i64 { if a >= 0 { (a + b / 2) / b } else { 0 - (0 - a + b / 2) / b } }
+
+/// A character format's record with its GDI font made.
+pub fn ready<S: Sys>(s: &S, e: u64, i: u64) -> u64 {
+    let c = cf(e, i);
+    if peek(c + CF_FONT) != 0 { return c; }
+    let effects = peek32(c + CF_EFFECTS);
+    let mut height = whole(peek32(c + CF_HEIGHT));
+    if height <= 0 { height = 180; }
+    let mut rise = pixels(e, whole(peek32(c + CF_OFFSET)));
+    if effects & (SUBSCRIPT | SUPERSCRIPT) != 0 {
+        let full = pixels(e, height);
+        height = height * 2 / 3;
+        rise += if effects & SUPERSCRIPT != 0 { full / 3 } else { 0 - full / 6 };
+    }
+    let size = pixels(e, height);
+    let mark = window::room_mark(s);
+    let l = window::room(s, 92);
+    poke32(l, (0 - if size < 1 { 1 } else { size }) as u64);
+    poke32(l + 16, if peek16(c + CF_WEIGHT) != 0 { peek16(c + CF_WEIGHT) } else { 400 });
+    poke8(l + 20, if effects & ITALIC != 0 { 1 } else { 0 });
+    poke8(l + 21, if effects & (UNDERLINE | LINK) != 0 { 1 } else { 0 });
+    poke8(l + 22, if effects & STRIKEOUT != 0 { 1 } else { 0 });
+    poke8(l + 23, peek8(c + CF_CHARSET));
+    poke8(l + 27, peek8(c + CF_PITCH));
+    copy(l + 28, c + CF_FACE, 62);
+    let f = crate::gdi::CreateFontIndirectW(s, l).unwrap_or(0);
+    window::room_back(s, mark);
+    poke(c + CF_FONT, f);
+    let (h, ascent, _) = crate::gdi::font_height(s, f);
+    poke(c + CF_PIXELS, h as u64);
+    poke(c + CF_ASCENT, ascent as u64);
+    poke(c + CF_RISE, rise as u64);
+    c
+}
+
+// Where things are.
+
+/// The rectangle of the client area that the text is in.
+pub fn text_rect(w: u64, e: u64) -> Rect {
+    if peek(e + R_RECT_SET) != 0 { return Rect::new(peek(e + R_RL) as i64, peek(e + R_RT) as i64, peek(e + R_RR) as i64, peek(e + R_RB) as i64); }
+    let c = window::client_rect(w);
+    Rect::new(c.l + 1 + peek(e + R_LEFT) as i64, c.t + 1, c.r - 1 - peek(e + R_RIGHT) as i64, c.b - 1)
+}
+pub fn wraps(w: u64, e: u64) -> bool {
+    if !multi(w) || peek(e + R_TARGET) == 1 { return false; }
+    peek(e + R_TARGET) > 1 || style(w) & ES_AUTOHSCROLL == 0 && !has(e, F_HBAR)
+}
+/// How wide lines may be, and what alignment goes by.
+fn widths(w: u64, e: u64) -> (i64, i64) {
+    let across = text_rect(w, e).width();
+    let across = if across < 1 { 1 } else { across };
+    if !wraps(w, e) { return (ENDLESS, across); }
+    if peek(e + R_TARGET) > 1 { let t = pixels(e, peek(e + R_TARGET) as i64); return (t, t); }
+    (across, across)
+}
+
+// The advance of each unit.
+
+fn is_plain(c: u64) -> bool { c >= 32 && c != 0xFFFC }
+/// The text as it is drawn: capitals for those effects.
+fn shown<S: Sys>(s: &S, e: u64, from: u64, count: u64, effects: u64) -> Wide {
+    let at = peek(e + R_TEXT) + 2 * from;
+    if effects & (ALLCAPS | SMALLCAPS) == 0 { return Wide { at, count }; }
+    let to = scratch(s, 2 * count + 2);
+    let mut i = 0u64;
+    while i < count { poke16(to + 2 * i, crate::text::upper(peek16(at + 2 * i))); i += 1; }
+    Wide { at: to, count }
+}
+/// How wide each unit from `from` on is, into `to` as i64s. Tabs and what ends lines are 0.
+fn advances<S: Sys>(s: &S, e: u64, from: u64, count: u64, to: u64) {
+    fill(to, 0, 8 * count);
+    let ends = keep(8 * count + 8);
+    let mut i = 0u64;
+    while i < count {
+        let c = ch(e, from + i);
+        let k = char_index(e, from + i);
+        if !is_plain(c) {
+            if c == 0xFFFC { let (across, _) = crate::richcom::size_at(e, from + i); poke(to + 8 * i, pixels(e, across) as u64); }
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < count && char_index(e, from + j) == k && is_plain(ch(e, from + j)) { j += 1; }
+        let r = ready(s, e, k);
+        let effects = peek32(r + CF_EFFECTS);
+        if effects & HIDDEN == 0 {
+            let _ = crate::gdi::text_width(s, peek(r + CF_FONT), shown(s, e, from + i, j - i, effects), ends);
+            let extra = pixels(e, half(peek16(r + CF_SPACING)));
+            let (mut n, mut last) = (0u64, 0i64);
+            while n < j - i {
+                let x = peek(ends + 8 * n) as i64;
+                poke(to + 8 * (i + n), (x - last + extra) as u64);
+                last = x;
+                n += 1;
+            }
+        }
+        i = j;
+    }
+    give_back(ends);
+}
+/// The next tab stop after `x`, both from the paragraph's left. `hanging` is where a first line's text begins.
+fn next_tab(e: u64, p: u64, x: i64, hanging: i64) -> i64 {
+    let mut best = ENDLESS;
+    if hanging > x { best = hanging; }
+    let n = least(peek16(p + PF_TAB_COUNT), 32);
+    let mut i = 0u64;
+    while i < n {
+        // The low 24 bits are the place; what is above says how it aligns.
+        let t = pixels(e, (peek32(p + PF_TABS + 4 * i) & 0xFFFFFF) as i64);
+        if t > x && t < best { best = t; }
+        i += 1;
+    }
+    if best != ENDLESS { return best; }
+    let each = pixels(e, if peek(e + R_TAB) != 0 { peek(e + R_TAB) as i64 } else { 720 });
+    let each = if each < 1 { 1 } else { each };
+    if x < 0 { 0 } else { (x / each + 1) * each }
+}
+
+// Laying out.
+
+fn add_line(e: u64) -> u64 {
+    let n = lines(e);
+    if n >= peek(e + R_LINE_ROOM) {
+        let room = 2 * n + 16;
+        let more = keep(L_SIZE * room);
+        if n != 0 { copy(more, peek(e + R_LINES), L_SIZE * n); }
+        if peek(e + R_LINES) != 0 { give_back(peek(e + R_LINES)); }
+        poke(e + R_LINES, more);
+        poke(e + R_LINE_ROOM, room);
+    }
+    poke(e + R_LINE_COUNT, n + 1);
+    let l = line(e, n);
+    fill(l, 0, L_SIZE);
+    l
+}
+/// Whether a line may break after `a`, with `b` next.
+fn may_break(a: u64, b: u64) -> bool {
+    if a == 32 || a == 9 { return b != 32; }
+    if a == 45 || a == 0xAD || a == 0x2013 || a == 0x2014 { return b != 32 && !(b >= 48 && b <= 57); }
+    (ideograph(a) || ideograph(b)) && !(b == 0x3001 || b == 0x3002 || b == 0xFF0C || b == 0xFF0E || b == 32)
+}
+fn ideograph(c: u64) -> bool { c >= 0x2E80 && c < 0xA000 || c >= 0xAC00 && c < 0xD7B0 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF01 && c < 0xFF61 }
+/// The number that a paragraph has in its list, after the line before it.
+fn number_of(e: u64, p: u64, first: u64) -> u64 {
+    let kind = peek16(p + PF_NUMBERING);
+    if kind == 0 { return 0; }
+    let start = most(peek16(p + PF_NUMBER_START), 1);
+    if first == 0 { return start; }
+    let l = line(e, first - 1);
+    let q = pf(e, para_index(e, para_end(e, peek(l + L_START))));
+    if peek16(q + PF_NUMBERING) != kind || peek32(q + PF_START) != peek32(p + PF_START) || peek16(q + PF_NUMBER_START) != peek16(p + PF_NUMBER_START) { return start; }
+    peek(l + L_NUMBER) + 1
+}
+/// The text that stands before a paragraph of a list: a bullet, or its number.
+pub fn marker<S: Sys>(s: &S, p: u64, number: u64) -> Wide {
+    let mut b = crate::own::Buffer::new(s);
+    let kind = peek16(p + PF_NUMBERING);
+    // PFNS_PAREN 0, PARENS 0x100, PERIOD 0x200, PLAIN 0x300, NONUMBER 0x400.
+    let dress = peek16(p + PF_NUMBER_STYLE) & 0xF00;
+    if kind == 0 || dress == 0x400 { return b.done(); }
+    if kind == 1 { b.unit(0x2022); return b.done(); }
+    if dress == 0x100 { b.unit(40); }
+    match kind {
+        3 | 4 => {
+            let base = if kind == 3 { 97 } else { 65 };
+            let mut n = number;
+            let mut digits = [0u64; 8];
+            let mut k = 0usize;
+            while n > 0 && k < 8 { digits[k] = base + (n - 1) % 26; n = (n - 1) / 26; k += 1; }
+            while k > 0 { k -= 1; b.unit(digits[k]); }
+        }
+        5 | 6 => {
+            let small = if kind == 5 { 32 } else { 0 };
+            let mut n = number % 4000;
+            for (value, a, c) in [(1000u64, 77u64, 0u64), (900, 67, 77), (500, 68, 0), (400, 67, 68), (100, 67, 0), (90, 88, 67), (50, 76, 0),
+                                  (40, 88, 76), (10, 88, 0), (9, 73, 88), (5, 86, 0), (4, 73, 86), (1, 73, 0)].iter() {
+                while n >= *value { b.unit(*a + small); if *c != 0 { b.unit(*c + small); } n -= *value; }
+            }
+        }
+        _ => b.number(number, true),
+    }
+    if dress == 0 || dress == 0x100 { b.unit(41); } else if dress == 0x200 { b.unit(46); }
+    b.done()
+}
+/// Where a paragraph's first line begins and where its others do, from the left, and what the marker leaves room for.
+fn margins<S: Sys>(s: &S, e: u64, p: u64, number: u64, c: u64) -> (i64, i64) {
+    let start = whole(peek32(p + PF_START));
+    let rest = pixels(e, start + whole(peek32(p + PF_OFFSET)));
+    let first = pixels(e, start);
+    if peek16(p + PF_NUMBERING) == 0 { return (first, rest); }
+    let r = ready(s, e, c);
+    let wide = crate::gdi::text_width(s, peek(r + CF_FONT), marker(s, p, number), 0) + 4;
+    let tab = pixels(e, half(peek16(p + PF_NUMBER_TAB)));
+    let room = if rest > first { rest - first } else { tab };
+    (first + if room > wide { room } else { wide }, rest)
+}
+/// Lays one paragraph out below the lines so far. Where the next one begins.
+fn paragraph<S: Sys>(s: &S, e: u64, start: u64, wrap: i64, across: i64) -> u64 {
+    let end = para_end(e, start);
+    let next = end + break_at(e, end);
+    let p = pf(e, para_index(e, end));
+    let n = end - start;
+    let number = number_of(e, p, lines(e));
+    if peek16(p + PF_NUMBERING) > 1 { flag(e, F_NUMBERED, true); }
+    let (first, rest) = margins(s, e, p, number, char_index(e, start));
+    let right = pixels(e, whole(peek32(p + PF_RIGHT)));
+    let adv = keep(8 * n + 8);
+    advances(s, e, start, n, adv);
+    let mut top = if lines(e) == 0 { 0 } else { let l = line(e, lines(e) - 1); (peek(l + L_TOP) + peek(l + L_HEIGHT)) as i64 };
+    let mut at = 0u64;
+    let mut opening = true;
+    loop {
+        let left = if opening { first } else { rest };
+        let most_wide = if wrap == ENDLESS { ENDLESS } else { let m = wrap - left - right; if m < 8 { 8 } else { m } };
+        // As many units as fit, then back to where the line may break. `width` leaves out spaces at the end.
+        let (mut x, mut width, mut i) = (0i64, 0i64, at);
+        let (mut good, mut good_width) = (at, 0i64);
+        let mut cut = false;
+        while i < n {
+            let c = ch(e, start + i);
+            if c == 9 { x = next_tab(e, p, left + x, if opening { rest } else { 0 - ENDLESS }) - left; }
+            else { x += peek(adv + 8 * i) as i64; }
+            if c != 32 && x > most_wide && i > at {
+                if good > at { i = good; width = good_width; }
+                cut = true;
+                break;
+            }
+            if c != 32 { width = x; }
+            i += 1;
+            if c == 11 || c == 12 { cut = true; break; }
+            if i < n && may_break(c, ch(e, start + i)) { good = i; good_width = width; }
+        }
+        let last = !cut;
+        let l = add_line(e);
+        poke(l + L_START, start + at);
+        poke(l + L_COUNT, if last { next - start - at } else { i - at });
+        poke(l + L_WIDTH, width as u64);
+        poke(l + L_NUMBER, number);
+        poke(l + L_FLAGS, (if opening { FIRST } else { 0 }) | (if last { LAST } else { 0 }));
+        let slack = if wrap == ENDLESS { across - left - right } else { most_wide } - width;
+        let slack = if slack < 0 { 0 } else { slack };
+        // PFA_LEFT 1, PFA_RIGHT 2, PFA_CENTER 3, PFA_JUSTIFY 4, which is drawn as left.
+        let shift = match peek16(p + PF_ALIGN) { 2 => slack, 3 => slack / 2, _ => 0 };
+        poke(l + L_LEFT, (left + shift) as u64);
+        measure(s, e, l, p, opening, last, &mut top);
+        opening = false;
+        at = i;
+        if last { break; }
+    }
+    give_back(adv);
+    next
+}
+/// A line's height and place below the one before it, from what is on it and its paragraph's spacing.
+fn measure<S: Sys>(s: &S, e: u64, l: u64, p: u64, first: bool, last: bool, top: &mut i64) {
+    let (from, count) = (peek(l + L_START), text_count(e, l));
+    let (mut up, mut down) = (0i64, 0i64);
+    let mut i = 0u64;
+    loop {
+        // An empty line is as high as the format of what ends it.
+        let k = char_index(e, from + i);
+        let r = ready(s, e, k);
+        let hidden = peek32(r + CF_EFFECTS) & HIDDEN != 0;
+        let mut j = i;
+        while j < count && char_index(e, from + j) == k {
+            if ch(e, from + j) == 0xFFFC { let (_, y) = crate::richcom::size_at(e, from + j); let y = pixels(e, y); if y > up { up = y; } }
+            j += 1;
+        }
+        if !hidden || count == 0 {
+            let (a, h, rise) = (peek(r + CF_ASCENT) as i64, peek(r + CF_PIXELS) as i64, peek(r + CF_RISE) as i64);
+            if a + rise > up { up = a + rise; }
+            if h - a - rise > down { down = h - a - rise; }
+        }
+        i = j;
+        if i >= count { break; }
+    }
+    let natural = up + down;
+    let given = whole(peek32(p + PF_SPACING));
+    let height = match peek8(p + PF_RULE) {
+        1 => natural * 3 / 2,
+        2 => natural * 2,
+        3 => { let g = pixels(e, given); if g > natural { g } else { natural } }
+        4 => { let g = pixels(e, given); if g > 0 { g } else { natural } }
+        5 => if given > 0 { rounded(natural * given, 20) } else { natural },
+        _ => natural,
+    };
+    // More room than the text needs goes above it.
+    up += height - natural;
+    let before = if first { pixels(e, whole(peek32(p + PF_BEFORE))) } else { 0 };
+    let after = if last { pixels(e, whole(peek32(p + PF_AFTER))) } else { 0 };
+    let high = before + height + after;
+    let high = if high < 1 { 1 } else { high };
+    poke(l + L_TOP, *top as u64);
+    poke(l + L_HEIGHT, high as u64);
+    poke(l + L_ASCENT, (before + up) as u64);
+    *top += high;
+}
+/// How many units of a line are before what ends its paragraph.
+pub fn text_count(e: u64, l: u64) -> u64 {
+    let (a, n) = (peek(l + L_START), peek(l + L_COUNT));
+    if peek(l + L_FLAGS) & LAST == 0 { return n; }
+    para_end(e, a) - a
+}
+/// Every line made again.
+pub fn lay_all<S: Sys>(s: &S, w: u64, e: u64) {
+    poke(e + R_LINE_COUNT, 0);
+    flag(e, F_NUMBERED, false);
+    lay_until(s, w, e, 0, len(e));
+    totals(e);
+}
+/// Lays out the paragraphs from one that begins at `at` until the one that begins at `until`, or to the text's end.
+fn lay_until<S: Sys>(s: &S, w: u64, e: u64, at: u64, until: u64) {
+    let (wrap, across) = widths(w, e);
+    let mut at = at;
+    loop {
+        let next = paragraph(s, e, at, wrap, across);
+        let ended = break_at(e, para_end(e, at)) != 0;
+        at = next;
+        if at >= len(e) {
+            // After a last break there is one empty paragraph more.
+            if ended { let _ = paragraph(s, e, at, wrap, across); }
+            break;
+        }
+        if at >= until { break; }
+    }
+}
+fn totals(e: u64) {
+    let l = line(e, lines(e) - 1);
+    poke(e + R_HEIGHT, peek(l + L_TOP) + peek(l + L_HEIGHT));
+    let (mut widest, mut i) = (0i64, 0u64);
+    while i < lines(e) { let l = line(e, i); let x = peek(l + L_LEFT) as i64 + peek(l + L_WIDTH) as i64; if x > widest { widest = x; } i += 1; }
+    poke(e + R_WIDEST, widest as u64);
+}
+/// The lines made again after `count` units came in the place of `gone` at `at`.
+pub fn lay<S: Sys>(s: &S, w: u64, e: u64, at: u64, gone: u64, count: u64) {
+    let n = lines(e);
+    if n == 0 || has(e, F_NUMBERED) || at + count > len(e) { lay_all(s, w, e); return; }
+    // From the paragraph that the change begins in, which starts where it did.
+    let mut from = line_of(e, at);
+    while from > 0 && peek(line(e, from) + L_FLAGS) & FIRST == 0 { from -= 1; }
+    let begin = peek(line(e, from) + L_START);
+    // To the first paragraph after it all, which was a paragraph before too.
+    let end = para_end(e, at + count);
+    let next = end + break_at(e, end);
+    if next >= len(e) {
+        poke(e + R_LINE_COUNT, from);
+        lay_until(s, w, e, begin, len(e));
+        if has(e, F_NUMBERED) { lay_all(s, w, e); } else { totals(e); }
+        return;
+    }
+    let old = next - count + gone;
+    let mut to = line_of(e, old);
+    if peek(line(e, to) + L_START) != old || peek(line(e, to) + L_FLAGS) & FIRST == 0 || to < from { lay_all(s, w, e); return; }
+    let tail = keep(L_SIZE * (n - to));
+    copy(tail, line(e, to), L_SIZE * (n - to));
+    let kept = n - to;
+    let was = peek(tail + L_TOP);
+    poke(e + R_LINE_COUNT, from);
+    lay_until(s, w, e, begin, next);
+    let l = line(e, lines(e) - 1);
+    let moved = (peek(l + L_TOP) + peek(l + L_HEIGHT)).wrapping_sub(was);
+    to = 0;
+    while to < kept {
+        let l = add_line(e);
+        copy(l, tail + L_SIZE * to, L_SIZE);
+        poke(l + L_START, peek(l + L_START) + count - gone);
+        poke(l + L_TOP, peek(l + L_TOP).wrapping_add(moved));
+        to += 1;
+    }
+    give_back(tail);
+    if has(e, F_NUMBERED) { lay_all(s, w, e); return; }
+    totals(e);
+}
+
+// Finding.
+
+/// The line that a place in the text is on.
+pub fn line_of(e: u64, i: u64) -> u64 {
+    let (mut low, mut high) = (0u64, lines(e));
+    while low + 1 < high { let middle = (low + high) / 2; if peek(line(e, middle) + L_START) <= i { low = middle; } else { high = middle; } }
+    low
+}
+/// The line at a height of the text.
+pub fn line_at(e: u64, y: i64) -> u64 {
+    let (mut low, mut high) = (0u64, lines(e));
+    while low + 1 < high { let middle = (low + high) / 2; if peek(line(e, middle) + L_TOP) as i64 <= y { low = middle; } else { high = middle; } }
+    low
+}
+/// Where each unit of a line begins, and where the last one ends, from the line's left: kept memory of i64s, which
+/// the caller gives back.
+pub fn places<S: Sys>(s: &S, e: u64, l: u64) -> u64 {
+    let (from, n) = (peek(l + L_START), text_count(e, l));
+    let at = keep(8 * n + 16);
+    advances(s, e, from, n, at + 8);
+    let p = pf(e, para_format(e, from));
+    let rest = pixels(e, whole(peek32(p + PF_START)) + whole(peek32(p + PF_OFFSET)));
+    let left = peek(l + L_LEFT) as i64;
+    let hanging = if peek(l + L_FLAGS) & FIRST != 0 { rest } else { 0 - ENDLESS };
+    let (mut x, mut i) = (0i64, 0u64);
+    while i < n {
+        if ch(e, from + i) == 9 { x = next_tab(e, p, left + x, hanging) - left; } else { x += peek(at + 8 * i + 8) as i64; }
+        poke(at + 8 * i + 8, x as u64);
+        i += 1;
+    }
+    at
+}
+/// The caret's point in the client area at a place, and how high it is: as high as what is typed there.
+pub fn point_of<S: Sys>(s: &S, w: u64, e: u64, i: u64) -> (i64, i64, i64) { point_as(s, w, e, i, insert_format(e, least(i, len(e)))) }
+/// A character's point: its left, and its top; and how high it is.
+pub fn char_point<S: Sys>(s: &S, w: u64, e: u64, i: u64) -> (i64, i64, i64) { point_as(s, w, e, i, char_index(e, least(i, len(e)))) }
+fn point_as<S: Sys>(s: &S, w: u64, e: u64, i: u64, format: u64) -> (i64, i64, i64) {
+    let i = least(i, len(e));
+    let l = line(e, line_of(e, i));
+    let at = places(s, e, l);
+    let r = text_rect(w, e);
+    let x = r.l + peek(l + L_LEFT) as i64 + peek(at + 8 * least(i - peek(l + L_START), text_count(e, l))) as i64 - peek(e + R_X) as i64;
+    give_back(at);
+    let c = ready(s, e, format);
+    let base = r.t + peek(l + L_TOP) as i64 + peek(l + L_ASCENT) as i64 - peek(e + R_Y) as i64;
+    (x, base - peek(c + CF_RISE) as i64 - peek(c + CF_ASCENT) as i64, peek(c + CF_PIXELS) as i64)
+}
+/// The place in a line nearest to `x` of the client area, or with `inside` the character that is there.
+pub fn index_in<S: Sys>(s: &S, w: u64, e: u64, k: u64, x: i64, inside: bool) -> u64 {
+    let l = line(e, k);
+    let n = text_count(e, l);
+    let at = places(s, e, l);
+    let x = x - text_rect(w, e).l - peek(l + L_LEFT) as i64 + peek(e + R_X) as i64;
+    let mut i = 0u64;
+    while i < n {
+        let (a, b) = (peek(at + 8 * i) as i64, peek(at + 8 * i + 8) as i64);
+        let until = if inside { b } else { (a + b) / 2 };
+        if x < until { break; }
+        i += 1;
+    }
+    give_back(at);
+    let from = peek(l + L_START);
+    // The end of a line that goes on in the next one is that one's beginning, so the last place on this line is before
+    // the space that it broke at.
+    if i == n && i > 0 && peek(l + L_FLAGS) & LAST == 0 { i -= 1; }
+    // Not into a pair of surrogates.
+    if i > 0 && i < n && ch(e, from + i) & 0xFC00 == 0xDC00 { i -= 1; }
+    from + i
+}
+pub fn index_at<S: Sys>(s: &S, w: u64, e: u64, x: i64, y: i64, inside: bool) -> u64 {
+    let down = y - text_rect(w, e).t + peek(e + R_Y) as i64;
+    index_in(s, w, e, line_at(e, down), x, inside)
+}
+/// Whether a point of the client area is on the text of a line, not beside or below it.
+pub fn on_text(w: u64, e: u64, x: i64, y: i64) -> bool {
+    let r = text_rect(w, e);
+    let (x, y) = (x - r.l + peek(e + R_X) as i64, y - r.t + peek(e + R_Y) as i64);
+    if y < 0 || y >= peek(e + R_HEIGHT) as i64 { return false; }
+    let l = line(e, line_at(e, y));
+    x >= peek(l + L_LEFT) as i64 && x < peek(l + L_LEFT) as i64 + peek(l + L_WIDTH) as i64
+}
+
+// Scrolling.
+
+/// How far down it can scroll: until the last line is at the bottom.
+pub fn lowest(w: u64, e: u64) -> i64 {
+    let v = peek(e + R_HEIGHT) as i64 - text_rect(w, e).height();
+    if v < 0 { 0 } else { v }
+}
+/// Scrolls to a place in pixels, as far as there is text. Whether it moved.
+pub fn scroll_to<S: Sys>(s: &S, w: u64, e: u64, x: i64, y: i64) -> bool {
+    let far = if wraps(w, e) && peek(e + R_TARGET) == 0 { 0 } else { let v = peek(e + R_WIDEST) as i64 + 8 - text_rect(w, e).width(); if v < 0 { 0 } else { v } };
+    let x = if x > far { far } else { x };
+    let x = if x < 0 { 0 } else { x };
+    let low = if multi(w) { lowest(w, e) } else { 0 };
+    let y = if y > low { low } else { y };
+    let y = if y < 0 { 0 } else { y };
+    if x == peek(e + R_X) as i64 && y == peek(e + R_Y) as i64 { return false; }
+    poke(e + R_X, x as u64);
+    poke(e + R_Y, y as u64);
+    if peek(e + R_FROZEN) == 0 { update_bars(s, w, e); redraw(s, w); }
+    place_caret(s, w, e);
+    true
+}
+/// The bars say where the text is. One that the window was made with goes while there is nothing to scroll, unless its
+/// style has ES_DISABLENOSCROLL.
+pub fn update_bars<S: Sys>(s: &S, w: u64, e: u64) {
+    if !multi(w) { return; }
+    let r = text_rect(w, e);
+    let stay = if style(w) & ES_DISABLENOSCROLL != 0 { 8 } else { 0 };
+    for (which, on, size, page, at) in [(1u64, F_VBAR, peek(e + R_HEIGHT) as i64, r.height(), peek(e + R_Y)),
+                                        (0, F_HBAR, peek(e + R_WIDEST) as i64 + 8, r.width(), peek(e + R_X))].iter() {
+        if !has(e, *on) { continue; }
+        // SIF_RANGE 1, SIF_PAGE 2, SIF_POS 4, SIF_DISABLENOSCROLL 8.
+        let mark = window::room_mark(s);
+        let i = window::room(s, 28);
+        poke32(i, 28);
+        poke32(i + 4, 7 | stay);
+        poke32(i + 12, if *size > 0 { (*size - 1) as u64 } else { 0 });
+        poke32(i + 16, if *page > 0 { *page as u64 } else { 0 });
+        poke32(i + 20, *at);
+        let _ = crate::scroll::SetScrollInfo(s, handle(w), *which, i, 1);
+        window::room_back(s, mark);
+    }
+}
+/// Scrolls as little as shows the caret. Whether it moved.
+pub fn show_caret<S: Sys>(s: &S, w: u64, e: u64) -> bool {
+    let r = text_rect(w, e);
+    let (px, py, high) = point_of(s, w, e, peek(e + R_CARET));
+    let (mut x, mut y) = (peek(e + R_X) as i64, peek(e + R_Y) as i64);
+    if multi(w) { if py < r.t { y -= r.t - py; } else if py + high > r.b { y += py + high - r.b; } }
+    if px < r.l { x -= r.l - px + r.width() / 4; } else if px >= r.r { x += px - r.r + r.width() / 4; }
+    scroll_to(s, w, e, x, y)
+}
+pub fn place_caret<S: Sys>(s: &S, w: u64, e: u64) {
+    if !has(e, F_FOCUS) || peek(e + R_FROZEN) != 0 { return; }
+    let (x, y, high) = point_of(s, w, e, peek(e + R_CARET));
+    let h = handle(w);
+    if peek(e + R_CARET_HEIGHT) != high as u64 {
+        if peek(e + R_CARET_HEIGHT) != 0 { let _ = crate::caret::DestroyCaret(s); }
+        poke(e + R_CARET_HEIGHT, high as u64);
+        let _ = crate::caret::CreateCaret(s, h, 0, 1, high as u64);
+        let _ = crate::caret::ShowCaret(s, h);
+    }
+    let _ = crate::caret::SetCaretPos(s, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF);
+}
+pub fn drop_caret<S: Sys>(s: &S, e: u64) {
+    if peek(e + R_CARET_HEIGHT) != 0 { let _ = crate::caret::DestroyCaret(s); }
+    poke(e + R_CARET_HEIGHT, 0);
+}
+
+// Drawing.
+
+/// The colour behind the text.
+pub fn background<S: Sys>(s: &S, e: u64) -> u64 { if peek(e + R_BACK) == look::NONE { color(s, look::COLOR_WINDOW) } else { peek(e + R_BACK) } }
+
+/// How lines are drawn: where the text's top left is, the places between which the text is selected, and the colours of that.
+#[derive(Clone, Copy)]
+pub struct Look { pub x: i64, pub y: i64, pub a: u64, pub b: u64, pub back: u64, pub ink: u64, pub plain: u64 }
+
+pub fn paint<S: Sys>(s: &S, w: u64, e: u64, dc: u64) -> Result<(), Fault> {
+    let c = window::client_rect(w);
+    look::fill(s, dc, c, background(s, e));
+    if lines(e) == 0 { return Ok(()); }
+    let r = text_rect(w, e);
+    // Fonts count the DCs that they are in, so the DC's own is out of it while another is drawn with.
+    let font = crate::gdi::SelectObject(s, dc, crate::gdi::stock_handle(13))?;
+    let saved = crate::gdi::SaveDC(s, dc)?;
+    let _ = crate::gdi::IntersectClipRect(s, dc, (r.l as u64) & 0xFFFFFFFF, (r.t as u64) & 0xFFFFFFFF, (r.r as u64) & 0xFFFFFFFF, (r.b as u64) & 0xFFFFFFFF);
+    let _ = crate::gdi::SetBkMode(s, dc, 1);
+    let focused = has(e, F_FOCUS);
+    let (a, b) = sel(e);
+    let shown = a != b && !has(e, F_HIDE) && (focused || style(w) & ES_NOHIDESEL != 0);
+    let v = Look {
+        x: r.l - peek(e + R_X) as i64, y: r.t - peek(e + R_Y) as i64, a: if shown { a } else { 0 }, b: if shown { b } else { 0 },
+        back: if focused { color(s, look::COLOR_HIGHLIGHT) } else { 0xDCDCDC }, ink: if focused { color(s, look::COLOR_HIGHLIGHTTEXT) } else { look::NONE },
+        plain: if style(w) & WS_DISABLED != 0 { color(s, look::COLOR_GRAYTEXT) } else { look::NONE },
+    };
+    let mut k = line_at(e, peek(e + R_Y) as i64);
+    while k < lines(e) && v.y + (peek(line(e, k) + L_TOP) as i64) < r.b { draw_line(s, e, dc, line(e, k), v)?; k += 1; }
+    let _ = crate::gdi::RestoreDC(s, dc, saved)?;
+    let _ = crate::gdi::SelectObject(s, dc, font)?;
+    Ok(())
+}
+pub fn draw_line<S: Sys>(s: &S, e: u64, dc: u64, l: u64, v: Look) -> Result<(), Fault> {
+    let (from, n) = (peek(l + L_START), text_count(e, l));
+    let at = places(s, e, l);
+    let x0 = v.x + peek(l + L_LEFT) as i64;
+    let top = v.y + peek(l + L_TOP) as i64;
+    let bottom = top + peek(l + L_HEIGHT) as i64;
+    let base = top + peek(l + L_ASCENT) as i64;
+    let window_ink = color(s, look::COLOR_WINDOWTEXT);
+    if peek(l + L_FLAGS) & FIRST != 0 {
+        let p = pf(e, para_format(e, from));
+        if peek16(p + PF_NUMBERING) != 0 {
+            // The marker has the look of the paragraph's first character, but for its lines.
+            let r = ready(s, e, without(e, char_index(e, from), UNDERLINE | STRIKEOUT | LINK | FOUND_LINK | HIDDEN | SUBSCRIPT | SUPERSCRIPT));
+            let effects = peek32(r + CF_EFFECTS);
+            let _ = crate::gdi::SelectObject(s, dc, peek(r + CF_FONT))?;
+            let _ = crate::gdi::SetTextColor(s, dc, if v.plain != look::NONE { v.plain } else if effects & AUTOCOLOR != 0 { window_ink } else { peek32(r + CF_COLOR) })?;
+            let m = marker(s, p, peek(l + L_NUMBER));
+            let (first, _) = margins(s, e, p, peek(l + L_NUMBER), char_index(e, from));
+            let x = x0 - first + pixels(e, whole(peek32(p + PF_START)));
+            crate::gdi::draw_text_at(s, dc, x, base - peek(r + CF_ASCENT) as i64, m);
+        }
+    }
+    let mut i = 0u64;
+    while i < n {
+        let c = ch(e, from + i);
+        let k = char_index(e, from + i);
+        let chosen = from + i >= v.a && from + i < v.b;
+        let mut j = i + 1;
+        if is_plain(c) { while j < n && char_index(e, from + j) == k && is_plain(ch(e, from + j)) && (from + j >= v.a && from + j < v.b) == chosen { j += 1; } }
+        let r = ready(s, e, k);
+        let effects = peek32(r + CF_EFFECTS);
+        let (x, right) = (x0 + peek(at + 8 * i) as i64, x0 + peek(at + 8 * j) as i64);
+        if chosen { look::fill(s, dc, Rect::new(x, top, right, bottom), v.back); }
+        else if effects & AUTOBACK == 0 { look::fill(s, dc, Rect::new(x, top, right, bottom), peek32(r + CF_BACK)); }
+        if c == 0xFFFC {
+            let (_, high) = crate::richcom::size_at(e, from + i);
+            crate::richcom::draw_at(s, e, from + i, dc, Rect::new(x, base - pixels(e, high), right, base))?;
+        }
+        if is_plain(c) && effects & HIDDEN == 0 {
+            let ink = if chosen && v.ink != look::NONE { v.ink } else if v.plain != look::NONE { v.plain } else if effects & LINK != 0 { 0xCC6600 }
+                      else if effects & AUTOCOLOR != 0 { window_ink } else { peek32(r + CF_COLOR) };
+            let _ = crate::gdi::SelectObject(s, dc, peek(r + CF_FONT))?;
+            let _ = crate::gdi::SetTextColor(s, dc, ink)?;
+            let y = base - peek(r + CF_RISE) as i64 - peek(r + CF_ASCENT) as i64;
+            let t = shown(s, e, from + i, j - i, effects);
+            if peek16(r + CF_SPACING) == 0 { crate::gdi::draw_text_at(s, dc, x, y, t); }
+            else {
+                // Spaced characters stand one by one.
+                let mut q = i;
+                while q < j { crate::gdi::draw_text_at(s, dc, x0 + peek(at + 8 * q) as i64, y, Wide { at: t.at + 2 * (q - i), count: 1 }); q += 1; }
+            }
+        }
+        i = j;
+    }
+    // A selected end of a paragraph shows as a little width more.
+    if peek(l + L_FLAGS) & LAST != 0 && from + n >= v.a && from + n < v.b && from + n < len(e) {
+        let x = x0 + peek(at + 8 * n) as i64;
+        look::fill(s, dc, Rect::new(x, top, x + 5, bottom), v.back);
+    }
+    give_back(at);
+    let _ = crate::gdi::SelectObject(s, dc, crate::gdi::stock_handle(13))?;
+    Ok(())
+}

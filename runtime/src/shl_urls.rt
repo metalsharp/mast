@@ -1,0 +1,433 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shlwapi's functions for URLs: their parts, their usual form, one relative to another, and those of files as paths. The
+//! parts are those of RFC 3986; a backslash is a slash in a scheme that has a server, as browsers read it.
+
+use crate::effects::*;
+use crate::k_base::narrow_in;
+use crate::own::{Buffer, Wide, lower};
+use crate::shell_more::{escaped, give_url, unescaped};
+use crate::state::*;
+use crate::text;
+
+const E_INVALIDARG: u64 = 0x80070057;
+const E_POINTER: u64 = 0x80004003;
+const S_FALSE: u64 = 1;
+const DONT_SIMPLIFY: u64 = 0x08000000;
+const UNESCAPE: u64 = 0x10000000;
+const ESCAPE_UNSAFE: u64 = 0x20000000;
+const ESCAPE_SPACES: u64 = 0x04000000;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { narrow_in(s, at) } else { s.wide(at) } }
+fn slash(c: u64) -> bool { c == 47 || c == 92 }
+fn letter(c: u64) -> bool { lower(c) >= 97 && lower(c) <= 122 }
+/// How long the scheme is before its colon, or 0. One letter is a drive.
+pub fn scheme(w: Wide) -> u64 {
+    let n = w.find(58);
+    if n < 2 || n == w.count { return 0; }
+    let mut i = 0u64;
+    while i < n {
+        let c = w.get(i);
+        if !(letter(c) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) { return 0; }
+        i += 1;
+    }
+    n
+}
+/// `C:`, or `\\server`: a path and no URL.
+fn is_path(w: Wide) -> bool { (letter(w.get(0)) && w.get(1) == 58) || (w.get(0) == 92 && w.get(1) == 92) }
+/// Whether a scheme has a server and folders.
+fn has_folders(s: Wide) -> bool { s.is(b"http") || s.is(b"https") || s.is(b"ftp") || s.is(b"file") || s.is(b"gopher") || s.is(b"ws") || s.is(b"wss") || s.is(b"res") || s.is(b"nntp") || s.is(b"telnet") || s.is(b"wais") }
+
+/// A URL's parts, each of them of its text: the scheme without the colon, the server with what comes before and after it,
+/// the path, and from the first `?` or `#` the rest.
+struct Parts { scheme: Wide, server: Wide, has_server: bool, path: Wide, rest: Wide }
+fn end_of(w: Wide, query: bool, slashes: bool) -> u64 {
+    let mut i = 0u64;
+    while i < w.count { let c = w.get(i); if c == 35 || (c == 63 && query) || (slashes && slash(c)) { return i; } i += 1; }
+    w.count
+}
+fn parts(w: Wide) -> Parts {
+    let n = scheme(w);
+    let name = w.first(n);
+    let after = if n == 0 { w } else { w.from(n + 1) };
+    // A file's name may have a `?` as little as any path of Windows, but its URL may have a query.
+    let mut server = NOTHING;
+    let mut has_server = false;
+    let mut left = after;
+    if slash(after.get(0)) && slash(after.get(1)) && (n == 0 || has_folders(name) || after.get(0) == 47) {
+        let a = after.from(2);
+        server = a.first(end_of(a, true, true));
+        has_server = true;
+        left = a.from(server.count);
+    }
+    let k = end_of(left, true, false);
+    Parts { scheme: name, server, has_server, path: left.first(k), rest: left.from(k) }
+}
+/// The path without its `.` and `..`, which can't lead above the root.
+fn simple<S: Sys>(s: &S, path: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let root = slash(path.get(0));
+    let mut i = 0u64;
+    // Where each part of the result starts is found again from its slashes.
+    while i < path.count {
+        let mut end = i;
+        while end < path.count && !slash(path.get(end)) { end += 1; }
+        let part = path.from(i).first(end - i);
+        let more = end < path.count;
+        if part.is(b".") {
+        } else if part.is(b"..") {
+            // The part before goes, up to the slash before it.
+            let mut n = b.size / 2;
+            let first = if root { 1 } else { 0 };
+            if n > first {
+                let mut k = n - 1;
+                while k > first && peek16(b.at + 2 * (k - 1)) != 47 { k -= 1; }
+                let was = Wide { at: b.at + 2 * k, count: n - k };
+                if was.is(b"../") { n = b.size / 2; } else { n = k; }
+                b.size = 2 * n;
+                if was.is(b"../") { b.ascii(b"../"); }
+            } else if !root { b.ascii(b".."); if more { b.unit(47); } }
+        } else {
+            b.wide(part);
+            if more { b.unit(47); }
+        }
+        i = end + 1;
+    }
+    b.done()
+}
+fn slashes<S: Sys>(s: &S, w: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count { b.unit(if w.get(i) == 92 { 47 } else { w.get(i) }); i += 1; }
+    b.done()
+}
+/// A path of Windows as a URL: `file:///C:/a%20b`, or `file://server/share`.
+fn of_path<S: Sys>(s: &S, w: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"file:");
+    let server = slash(w.get(0)) && slash(w.get(1));
+    if !server { b.ascii(b"//"); if letter(w.get(0)) && w.get(1) == 58 { b.unit(47); } }
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        let bad = c <= 32 || c == 127 || c == 37 || c == 35 || c == 63 || c == 34 || c == 60 || c == 62 || c == 91 || c == 93 || c == 94 || c == 96 || (c >= 123 && c <= 125);
+        if c == 92 { b.unit(47); } else if bad { b.unit(37); b.hex(c, 2, true); } else { b.unit(c); }
+        i += 1;
+    }
+    b.done()
+}
+fn trimmed(w: Wide) -> Wide {
+    let (mut a, mut n) = (0u64, w.count);
+    while a < n && w.get(a) <= 32 { a += 1; }
+    while n > a && w.get(n - 1) <= 32 { n -= 1; }
+    w.from(a).first(n - a)
+}
+/// A URL in its usual form: the scheme and the server in small letters, `/` for an empty path, `.` and `..` followed.
+fn canonical<S: Sys>(s: &S, w: Wide, flags: u64) -> Wide {
+    let w = trimmed(w);
+    if scheme(w) == 0 && is_path(w) { let u = of_path(s, w); return canonical(s, u, flags & !UNESCAPE); }
+    let p = parts(w);
+    let folders = p.scheme.count == 0 || p.has_server || has_folders(p.scheme);
+    if !folders { return w; }
+    let mut path = slashes(s, p.path);
+    let file = p.scheme.is(b"file");
+    if file && !p.has_server && letter(path.get(0)) { let mut b = Buffer::new(s); b.unit(47); b.wide(path); path = b.done(); }
+    if flags & DONT_SIMPLIFY == 0 { path = simple(s, path); }
+    if path.count == 0 && p.has_server { path = crate::own::ascii(s, b"/"); }
+    let mut rest = p.rest;
+    if flags & UNESCAPE != 0 { path = unescaped(s, path, 0); if flags & 0x02000000 == 0 { rest = unescaped(s, rest, 0); } }
+    if flags & (ESCAPE_UNSAFE | ESCAPE_SPACES) != 0 {
+        let how = flags & (ESCAPE_SPACES | 0x1000 | 0x40000);
+        path = escaped(s, path, how);
+        if flags & 0x02000000 == 0 { rest = escaped(s, rest, how); }
+    }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    if p.scheme.count != 0 { while i < p.scheme.count { b.unit(lower(p.scheme.get(i))); i += 1; } b.unit(58); }
+    if p.has_server || file {
+        b.ascii(b"//");
+        // The name and the password before the server keep their letters.
+        let at = p.server.after_last(64);
+        i = 0;
+        while i < p.server.count { b.unit(if i < at { p.server.get(i) } else { lower(p.server.get(i)) }); i += 1; }
+    }
+    b.wide(path);
+    b.wide(rest);
+    b.done()
+}
+/// A URL relative to another, as RFC 3986 has it in 5.2.
+fn combined<S: Sys>(s: &S, base: Wide, more: Wide, flags: u64) -> Wide {
+    let (base, more) = (trimmed(base), trimmed(more));
+    let base = if scheme(base) == 0 && is_path(base) { of_path(s, base) } else { base };
+    if scheme(more) != 0 || (letter(more.get(0)) && more.get(1) == 58) || base.count == 0 { return canonical(s, more, flags); }
+    if more.count == 0 { return canonical(s, base, flags); }
+    let p = parts(base);
+    if p.scheme.count != 0 && !p.has_server && !has_folders(p.scheme) { return canonical(s, more, flags); }
+    let mut b = Buffer::new(s);
+    if p.scheme.count != 0 { b.wide(p.scheme); b.unit(58); }
+    if slash(more.get(0)) && slash(more.get(1)) { b.wide(more); return canonical(s, b.done(), flags); }
+    if p.has_server { b.ascii(b"//"); b.wide(p.server); }
+    if slash(more.get(0)) {
+        // A file's root is its drive's.
+        let drive = p.scheme.is(b"file") && letter(p.path.get(1)) && (p.path.get(2) == 58 || p.path.get(2) == 124);
+        if drive { b.wide(p.path.first(3)); }
+        b.wide(more);
+    } else if more.get(0) == 63 {
+        b.wide(p.path);
+        b.wide(more);
+    } else if more.get(0) == 35 {
+        b.wide(p.path);
+        b.wide(p.rest.first(p.rest.find(35)));
+        b.wide(more);
+    } else {
+        let mut n = p.path.count;
+        while n > 0 && !slash(p.path.get(n - 1)) { n -= 1; }
+        if n == 0 && p.has_server { b.unit(47); }
+        b.wide(p.path.first(n));
+        b.wide(more);
+    }
+    canonical(s, b.done(), flags)
+}
+
+/// UrlCanonicalize. The flags are those of UrlEscape and UrlUnescape and URL_DONT_SIMPLIFY; URL_FILE_USE_PATHURL,
+/// URL_PLUGGABLE_PROTOCOL and URL_WININET_COMPATIBILITY change nothing.
+fn canonicalize<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64, narrow: bool) -> Answer {
+    if url == 0 || to == 0 || room == 0 || s.r32(room)? == 0 { return Ok(E_INVALIDARG); }
+    let w = text_in(s, url, narrow)?;
+    give_url(s, canonical(s, w, flags), to, room, narrow)
+}
+pub fn UrlCanonicalizeW<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { canonicalize(s, url, to, room, flags, false) }
+pub fn UrlCanonicalizeA<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { canonicalize(s, url, to, room, flags, true) }
+fn combine<S: Sys>(s: &S, base: u64, more: u64, to: u64, room: u64, flags: u64, narrow: bool) -> Answer {
+    if base == 0 || more == 0 || room == 0 { return Ok(E_INVALIDARG); }
+    let (a, b) = (text_in(s, base, narrow)?, text_in(s, more, narrow)?);
+    give_url(s, combined(s, a, b, flags), to, room, narrow)
+}
+pub fn UrlCombineW<S: Sys>(s: &S, base: u64, more: u64, to: u64, room: u64, flags: u64) -> Answer { combine(s, base, more, to, room, flags, false) }
+pub fn UrlCombineA<S: Sys>(s: &S, base: u64, more: u64, to: u64, room: u64, flags: u64) -> Answer { combine(s, base, more, to, room, flags, true) }
+/// UrlCompare: the order of the usual forms, in which the last slash may not count.
+fn compared<S: Sys>(s: &S, a: u64, b: u64, slash_off: u64, narrow: bool) -> Answer {
+    if a == 0 || b == 0 { return Ok(0); }
+    let (mut a, mut b) = (canonical(s, text_in(s, a, narrow)?, 0), canonical(s, text_in(s, b, narrow)?, 0));
+    if slash_off & 0xFFFFFFFF != 0 {
+        if a.count > 0 && a.get(a.count - 1) == 47 { a = a.first(a.count - 1); }
+        if b.count > 0 && b.get(b.count - 1) == 47 { b = b.first(b.count - 1); }
+    }
+    let mut i = 0u64;
+    while i < a.count && i < b.count && a.get(i) == b.get(i) { i += 1; }
+    let (x, y) = (a.get(i), b.get(i));
+    Ok(if x == y { 0 } else if x < y { 0xFFFFFFFF } else { 1 })
+}
+pub fn UrlCompareW<S: Sys>(s: &S, a: u64, b: u64, slash_off: u64) -> Answer { compared(s, a, b, slash_off, false) }
+pub fn UrlCompareA<S: Sys>(s: &S, a: u64, b: u64, slash_off: u64) -> Answer { compared(s, a, b, slash_off, true) }
+
+/// UrlGetPart: URL_PART_SCHEME 1, _HOSTNAME 2, _USERNAME 3, _PASSWORD 4, _PORT 5 and _QUERY 6, and URL_PARTFLAG_KEEPSCHEME 1
+/// puts the scheme before what isn't one. A part that the URL hasn't is an empty text with S_FALSE.
+fn part<S: Sys>(s: &S, url: u64, to: u64, room: u64, which: u64, flags: u64, narrow: bool) -> Answer {
+    if url == 0 || to == 0 || room == 0 || s.r32(room)? == 0 { return Ok(E_INVALIDARG); }
+    let w = trimmed(text_in(s, url, narrow)?);
+    let p = parts(w);
+    if p.scheme.count == 0 { return Ok(E_INVALIDARG); }
+    let at = p.server.after_last(64);
+    let user = if at == 0 { NOTHING } else { p.server.first(at - 1) };
+    let host = p.server.from(at);
+    // An address of IPv6 in brackets has colons of its own.
+    let mut port = 0u64;
+    if host.get(0) == 91 { port = host.find(93); }
+    while port < host.count && host.get(port) != 58 { port += 1; }
+    let found = match which & 0xFFFFFFFF {
+        1 => p.scheme,
+        2 => host.first(port),
+        3 => user.first(user.find(58)),
+        4 => user.from(user.find(58) + 1),
+        5 => host.from(port + 1),
+        6 => { let q = p.rest.first(p.rest.find(35)); if q.get(0) == 63 { q.from(1) } else { NOTHING } }
+        _ => return Ok(E_INVALIDARG),
+    };
+    let mut out = found;
+    if flags & 1 != 0 && which & 0xFFFFFFFF != 1 && found.count != 0 {
+        let mut b = Buffer::new(s);
+        b.wide(p.scheme);
+        b.unit(58);
+        b.wide(found);
+        out = b.done();
+    }
+    let r = give_url(s, out, to, room, narrow)?;
+    Ok(if r == 0 && found.count == 0 { S_FALSE } else { r })
+}
+pub fn UrlGetPartW<S: Sys>(s: &S, url: u64, to: u64, room: u64, which: u64, flags: u64) -> Answer { part(s, url, to, room, which, flags, false) }
+pub fn UrlGetPartA<S: Sys>(s: &S, url: u64, to: u64, room: u64, which: u64, flags: u64) -> Answer { part(s, url, to, room, which, flags, true) }
+/// UrlGetLocation: where the `#` is, for a URL that isn't of a file.
+fn location<S: Sys>(s: &S, url: u64, narrow: bool) -> Answer {
+    if url == 0 { return Ok(0); }
+    let w = text_in(s, url, narrow)?;
+    if w.first(scheme(w)).is(b"file") { return Ok(0); }
+    let unit = if narrow { 1 } else { 2 };
+    let n = s.length(url, unit)?;
+    let mut i = 0u64;
+    while i < n { if (if narrow { s.r8(url + i)? } else { s.r16(url + 2 * i)? }) == 35 { return Ok(url + unit * i); } i += 1; }
+    Ok(0)
+}
+pub fn UrlGetLocationW<S: Sys>(s: &S, url: u64) -> Answer { location(s, url, false) }
+pub fn UrlGetLocationA<S: Sys>(s: &S, url: u64) -> Answer { location(s, url, true) }
+/// UrlIs: URLIS_URL 0, _OPAQUE 1, _NOHISTORY 2, _FILEURL 3, _APPLIABLE 4, _DIRECTORY 5 and _HASQUERY 6.
+fn is<S: Sys>(s: &S, url: u64, what: u64, narrow: bool) -> Answer {
+    if url == 0 { return Ok(0); }
+    let w = trimmed(text_in(s, url, narrow)?);
+    let p = parts(w);
+    let opaque = p.scheme.count != 0 && !p.has_server && !has_folders(p.scheme);
+    Ok(crate::k_base::bool_of(match what & 0xFFFFFFFF {
+        0 => p.scheme.count != 0,
+        1 => opaque,
+        2 => p.scheme.is(b"javascript") || p.scheme.is(b"vbscript") || p.scheme.is(b"about"),
+        3 => p.scheme.is(b"file"),
+        4 => p.scheme.count != 0 || w.starts(b"www.") || w.starts(b"ftp.") || is_path(w),
+        5 => p.scheme.count != 0 && !opaque && (p.path.count == 0 || slash(p.path.get(p.path.count - 1))),
+        6 => p.scheme.count != 0 && p.rest.get(0) == 63,
+        _ => false,
+    }))
+}
+pub fn UrlIsW<S: Sys>(s: &S, url: u64, what: u64) -> Answer { is(s, url, what, false) }
+pub fn UrlIsA<S: Sys>(s: &S, url: u64, what: u64) -> Answer { is(s, url, what, true) }
+pub fn UrlIsOpaqueW<S: Sys>(s: &S, url: u64) -> Answer { is(s, url, 1, false) }
+pub fn UrlIsOpaqueA<S: Sys>(s: &S, url: u64) -> Answer { is(s, url, 1, true) }
+pub fn UrlIsNoHistoryW<S: Sys>(s: &S, url: u64) -> Answer { is(s, url, 2, false) }
+pub fn UrlIsNoHistoryA<S: Sys>(s: &S, url: u64) -> Answer { is(s, url, 2, true) }
+
+/// HashData: bytes of a hash of these bytes. Partial: no page says which hash, so programs can't compare it with one that
+/// Windows made; this is FNV-1a's of 32 bits, begun anew for each byte that is asked for.
+fn hashed<S: Sys>(s: &S, from: u64, size: u64, to: u64, count: u64) -> Answer {
+    let (size, count) = (size & 0xFFFFFFFF, count & 0xFFFFFFFF);
+    let out = s.span(to, count, WRITE)?;
+    let mut k = 0u64;
+    while k < count {
+        let mut h = 0x811C9DC5u64 ^ (k * 0x9E3779B1) & 0xFFFFFFFF;
+        let mut i = 0u64;
+        while i < size { h = ((h ^ peek8(from + i)) * 0x01000193) & 0xFFFFFFFF; i += 1; }
+        poke8(out + k, (h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 0xFF);
+        k += 1;
+    }
+    Ok(0)
+}
+pub fn HashData<S: Sys>(s: &S, from: u64, size: u64, to: u64, count: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let p = s.span(from, size & 0xFFFFFFFF, READ)?;
+    hashed(s, p, size, to, count)
+}
+pub fn UrlHashA<S: Sys>(s: &S, url: u64, to: u64, count: u64) -> Answer {
+    if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let n = s.length(url, 1)?;
+    let p = s.span(url, n + 1, READ)?;
+    hashed(s, p, n, to, count)
+}
+pub fn UrlHashW<S: Sys>(s: &S, url: u64, to: u64, count: u64) -> Answer {
+    if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let (at, n, _) = text::narrow(s, text::ANSI, s.wide(url)?, 63);
+    hashed(s, at, n, to, count)
+}
+
+/// UrlApplyScheme: URL_APPLY_DEFAULT 1, _GUESSSCHEME 2, _GUESSFILE 4 and _FORCEAPPLY 8. S_FALSE if nothing was put there.
+fn applied<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64, narrow: bool) -> Answer {
+    if url == 0 || to == 0 || room == 0 { return Ok(E_INVALIDARG); }
+    let w = text_in(s, url, narrow)?;
+    if scheme(w) != 0 && flags & 8 == 0 { return Ok(S_FALSE); }
+    if flags & 4 != 0 && is_path(w) { return give_url(s, of_path(s, w), to, room, narrow); }
+    let mut b = Buffer::new(s);
+    if flags & 2 != 0 && w.starts(b"ftp.") { b.ascii(b"ftp://"); }
+    else if (flags & 2 != 0 && w.starts(b"www.")) || flags & 1 != 0 { b.ascii(b"http://"); }
+    else { return Ok(S_FALSE); }
+    b.wide(w);
+    give_url(s, b.done(), to, room, narrow)
+}
+pub fn UrlApplySchemeW<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { applied(s, url, to, room, flags, false) }
+pub fn UrlApplySchemeA<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { applied(s, url, to, room, flags, true) }
+/// UrlFixup: puts right a scheme with one letter wrong or missing its slashes. Partial: `http:/a`, `http:\\a` and `http;//a`.
+pub fn UrlFixupW<S: Sys>(s: &S, url: u64, to: u64, room: u64) -> Answer {
+    if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(url)?;
+    let mut n = 0u64;
+    while letter(w.get(n)) { n += 1; }
+    if !(w.first(n).is(b"http") || w.first(n).is(b"https") || w.first(n).is(b"ftp")) || !(w.get(n) == 58 || w.get(n) == 59) { return Ok(S_FALSE); }
+    let mut i = n + 1;
+    while slash(w.get(i)) && i < n + 3 { i += 1; }
+    if w.get(n) == 58 && i == n + 3 && w.get(n + 1) == 47 && w.get(n + 2) == 47 { return Ok(S_FALSE); }
+    let mut b = Buffer::new(s);
+    b.wide(w.first(n));
+    b.ascii(b"://");
+    b.wide(w.from(i));
+    let out = b.done();
+    if out.count >= room & 0xFFFFFFFF { return Ok(E_POINTER); }
+    s.give_wide(to, out)?;
+    Ok(0)
+}
+
+/// UrlCreateFromPath: a URL already is one, with S_FALSE.
+fn from_path<S: Sys>(s: &S, path: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    if path == 0 || to == 0 || room == 0 { return Ok(E_INVALIDARG); }
+    let w = text_in(s, path, narrow)?;
+    if scheme(w) != 0 { let r = give_url(s, w, to, room, narrow)?; return Ok(if r == 0 { S_FALSE } else { r }); }
+    give_url(s, of_path(s, w), to, room, narrow)
+}
+pub fn UrlCreateFromPathW<S: Sys>(s: &S, path: u64, to: u64, room: u64, _flags: u64) -> Answer { from_path(s, path, to, room, false) }
+pub fn UrlCreateFromPathA<S: Sys>(s: &S, path: u64, to: u64, room: u64, _flags: u64) -> Answer { from_path(s, path, to, room, true) }
+/// `file:///C:/a%20b` is `C:\a b`, and `file://server/share` `\\server\share`.
+fn path_of<S: Sys>(s: &S, w: Wide) -> Option<Wide> {
+    let p = parts(w);
+    if !p.scheme.is(b"file") { return None; }
+    let mut b = Buffer::new(s);
+    let mut path = unescaped(s, p.path, 0);
+    if p.server.count != 0 && !p.server.is(b"localhost") && !(p.server.count == 2 && p.server.get(1) == 58) { b.ascii(b"\\\\"); b.wide(p.server); }
+    else {
+        if p.server.count == 2 && p.server.get(1) == 58 { b.wide(p.server); }
+        while slash(path.get(0)) && letter(path.get(1)) && (path.get(2) == 58 || path.get(2) == 124) { path = path.from(1); }
+        if letter(path.get(0)) && path.get(1) == 124 { b.unit(path.get(0)); b.unit(58); path = path.from(2); }
+    }
+    let mut i = 0u64;
+    while i < path.count { b.unit(if path.get(i) == 47 { 92 } else { path.get(i) }); i += 1; }
+    Some(b.done())
+}
+fn to_path<S: Sys>(s: &S, url: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    if url == 0 || to == 0 || room == 0 || s.r32(room)? == 0 { return Ok(E_INVALIDARG); }
+    let w = text_in(s, url, narrow)?;
+    match path_of(s, w) { Some(p) => give_url(s, p, to, room, narrow), None => Ok(E_INVALIDARG) }
+}
+pub fn PathCreateFromUrlW<S: Sys>(s: &S, url: u64, to: u64, room: u64, _flags: u64) -> Answer { to_path(s, url, to, room, false) }
+pub fn PathCreateFromUrlA<S: Sys>(s: &S, url: u64, to: u64, room: u64, _flags: u64) -> Answer { to_path(s, url, to, room, true) }
+/// PathCreateFromUrlAlloc: what isn't a URL of a file comes back as it is, with S_FALSE, in CoTaskMemAlloc's memory.
+pub fn PathCreateFromUrlAlloc<S: Sys>(s: &S, url: u64, to: u64, _flags: u64) -> Answer {
+    if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let w = s.wide(url)?;
+    let (p, r) = match path_of(s, w) { Some(p) => (p, 0), None => (w, S_FALSE) };
+    let at = crate::ole::CoTaskMemAlloc(s, 2 * p.count + 2)?;
+    if at == 0 { return Ok(0x8007000E); }
+    s.give_wide(at, p)?;
+    s.wp(to, at)?;
+    Ok(r)
+}
+
+const SCHEMES: [&[u8]; 18] = [b"ftp", b"http", b"gopher", b"mailto", b"news", b"nntp", b"telnet", b"wais", b"file", b"mk", b"https", b"shell", b"snews", b"local", b"javascript", b"vbscript", b"about", b"res"];
+/// ParseURL: PARSEDURL has its size, and pointers into the text and lengths of the protocol and of what follows its colon,
+/// and the scheme's number, URL_SCHEME_FTP 1 to URL_SCHEME_RES 18 or 0 for one that isn't known.
+fn parse<S: Sys>(s: &S, url: u64, to: u64, narrow: bool) -> Answer {
+    if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let small = s.small(to);
+    if s.r32(to)? != if small { 24 } else { 40 } { return Ok(E_INVALIDARG); }
+    let w = text_in(s, url, narrow)?;
+    let n = scheme(w);
+    // URL_E_INVALID_SYNTAX.
+    if n == 0 { return Ok(0x80041001); }
+    let unit = if narrow { 1 } else { 2 };
+    let mut number = 0u64;
+    for i in 0..18u64 { if w.first(n).is(SCHEMES[i as usize]) { number = i + 1; } }
+    s.wp(s.part(to, 8, 4), url)?;
+    s.w32(s.part(to, 16, 8), n)?;
+    s.wp(s.part(to, 24, 12), url + unit * (n + 1))?;
+    s.w32(s.part(to, 32, 16), s.length(url, unit)? - n - 1)?;
+    s.w32(s.part(to, 36, 20), number)?;
+    Ok(0)
+}
+pub fn ParseURLW<S: Sys>(s: &S, url: u64, to: u64) -> Answer { parse(s, url, to, false) }
+pub fn ParseURLA<S: Sys>(s: &S, url: u64, to: u64) -> Answer { parse(s, url, to, true) }

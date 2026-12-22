@@ -1,0 +1,570 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! More of wintrust and cryptui: what the helpers tell of a check, the policy's flags, catalogs that are read, the subject interface for PE files and
+//! catalogs, which crypt32 has too, and cryptui's import without a dialog.
+
+use crate::asn::Image;
+use crate::certs_facts::{CryptRegisterOIDFunction, CryptUnregisterOIDFunction, give_image};
+use crate::certs_lists::ctl_at;
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::file;
+use crate::k_base::{fail, load_library, refuse};
+use crate::k_files::{file_of, stat_of};
+use crate::k_memory::free_guest;
+use crate::k_reg::node;
+use crate::k_resources::checksum;
+use crate::k_volumes::whole_file;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, same, scratch};
+use crate::process::guest_keep;
+use crate::registry;
+use crate::signed::{attribute_of, file_hash, hash_kind, oid, plain_hash, signature};
+use crate::state::*;
+
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+const BAD_PARAMETER: u64 = 87;
+const NOT_SUPPORTED: u64 = 50;
+const CANCELLED: u64 = 1223;
+const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF;
+const TRUST_E_NOSIGNATURE: u64 = 0x800B0100;
+const TRUST_E_SUBJECT_FORM_UNKNOWN: u64 = 0x800B0003;
+const TRUST_E_BAD_DIGEST: u64 = 0x80096010;
+
+// WTHelper.
+
+/// WTHelperCertIsSelfSigned: whether a CERT_INFO's issuer is its subject.
+pub fn WTHelperCertIsSelfSigned<S: Sys>(s: &S, _encoding: u64, info: u64) -> Answer {
+    if info == 0 { return Ok(0); }
+    let (a, b) = (blob_at(s, s.part(info, 48, 24))?, blob_at(s, s.part(info, 80, 48))?);
+    Ok(if a.1 == b.1 && same(a.0, b.0, a.1) { 1 } else { 0 })
+}
+/// WTHelperCertCheckValidSignature: what CRYPT_PROVIDER_DATA's check came to, for a provider that has the usual steps.
+pub fn WTHelperCertCheckValidSignature<S: Sys>(s: &S, data: u64) -> Answer {
+    if data == 0 { return Ok(0x80070057); }
+    if s.r32(s.part(data, 120, 64))? == 0 { return Ok(TRUST_E_NOSIGNATURE); }
+    s.r32(s.part(data, 48, 24))
+}
+/// WTHelperGetProvPrivateDataFromChain: the CRYPT_PROVIDER_PRIVDATA of a provider. WinVerifyTrust's own provider has none.
+pub fn WTHelperGetProvPrivateDataFromChain<S: Sys>(s: &S, data: u64, id: u64) -> Answer {
+    if data == 0 || id == 0 { return Ok(0); }
+    let (n, list, each) = (s.r32(s.part(data, 136, 72))?, s.rp(s.part(data, 144, 76))?, s.part(data, 32, 28) - data);
+    for i in 0..n {
+        let p = list + each * i;
+        if s.r64(p + 4)? == s.r64(id)? && s.r64(p + 12)? == s.r64(id + 8)? { return Ok(p); }
+    }
+    Ok(0)
+}
+
+// The policy's flags, for each user.
+
+const POLICY: &[u8] = b"Software\\Microsoft\\Windows\\CurrentVersion\\WinTrust\\Trust Providers\\Software Publishing";
+/// WTPF_IGNOREREVOCATIONONTS 0x20000, and the four WTPF_OFFLINEOK flags: what Windows has at first.
+const FIRST_POLICY: u64 = 0x23C00;
+pub fn WintrustGetRegPolicyFlags<S: Sys>(s: &S, out: u64) -> Answer {
+    let mut flags = FIRST_POLICY;
+    if let Ok(k) = node(s, 0x80000001, NOTHING, 0) { if let Ok(k) = registry::open(s, k, ascii(s, POLICY)) { if let Ok(v) = registry::get(k, ascii(s, b"State")) {
+        if peek(v + registry::SIZE) == 4 { flags = peek32(peek(v + registry::DATA)); }
+    } } }
+    s.w32(out, flags)?;
+    Ok(0)
+}
+pub fn WintrustSetRegPolicyFlags<S: Sys>(s: &S, flags: u64) -> Answer {
+    let v = scratch(s, 8);
+    poke(v, flags & 0xFFFFFFFF);
+    let Ok(k) = node(s, 0x80000001, NOTHING, 0) else { return fail(s, 5); };
+    match registry::create(s, k, ascii(s, POLICY), false) { Ok((k, _)) => if registry::set(s, k, ascii(s, b"State"), 4, v, 4).is_ok() { Ok(1) } else { fail(s, 5) }, Err(_) => fail(s, 5) }
+}
+
+// Catalogs: a signed list of trust whose subjects are the members. All of one is put in the program's memory when it is opened: a word with the handle, CRYPTCATSTORE, every
+// CRYPTCATMEMBER, then every CRYPTCATATTRIBUTE, the catalog's own first.
+
+const CATALOG: u64 = 0x474F4C41544143;
+const C_BASE: u64 = 8;
+const C_MEMBERS: u64 = 16;
+const C_COUNT: u64 = 24;
+const C_ATTRIBUTES: u64 = 32;
+const C_OWN: u64 = 40;
+const C_MESSAGE: u64 = 48;
+/// For each member, the first of its attributes and how many.
+const C_TABLE: u64 = 56;
+const CATALOG_OID: &[u8] = b"1.3.6.1.4.1.311.10.1";
+const NAME_VALUE: &[u8] = b"1.3.6.1.4.1.311.12.2.1";
+const INDIRECT: &[u8] = b"1.3.6.1.4.1.311.2.1.4";
+const MEMBER_INFO: &[u8] = b"1.3.6.1.4.1.311.12.2.2";
+
+fn catalog(h: u64) -> bool { h > 0xFFFF && h != NO_HANDLE && h & 7 == 0 && peek(h) == CATALOG }
+fn sizes(narrow: bool) -> (u64, u64) { if narrow { (64, 24) } else { (104, 40) } }
+/// A text of 16 bits a unit in the program's memory, the high byte first in what a BMPSTRING has.
+fn text<S: Sys>(m: &mut Image<S>, field: u64, at: u64, n: u64, swapped: bool) {
+    let c = scratch(m.s, n + 2);
+    for i in 0..n / 2 { let u = peek16(at + 2 * i); poke16(c + 2 * i, if swapped { u >> 8 | (u & 0xFF) << 8 } else { u }); }
+    poke16(c + (n & !1), 0);
+    m.bytes(field, c, (n & !1) + 2);
+}
+/// The name-value attributes among attributes or extensions one after the other, into places for them. How many; without a place they are only counted.
+fn pairs<S: Sys>(m: &mut Image<S>, mut place: u64, each: u64, at: u64, end: u64) -> Option<u64> {
+    let (mut p, mut n, w) = (at, 0u64, m.word);
+    while p < end {
+        let (0x30, c, l, next) = tlv(p, end)? else { return None; };
+        p = next;
+        let (6, o, ol, mut q) = tlv(c, c + l)? else { return None; };
+        if !oid(o, ol, NAME_VALUE) { continue; }
+        // An extension may say whether it is critical; its value is in a text of bytes, an attribute's in a set.
+        let mut v = tlv(q, c + l)?;
+        if v.0 == 1 { q = v.3; v = tlv(q, c + l)?; }
+        let (0x30, x, xl, _) = tlv(v.1, v.1 + v.2)? else { return None; };
+        let (30, t, tl, f) = tlv(x, x + xl)? else { return None; };
+        let (2, k, kl, f) = tlv(f, x + xl)? else { return None; };
+        let (4, d, dl, _) = tlv(f, x + xl)? else { return None; };
+        if place != 0 {
+            m.number(place, each);
+            text(m, place + w, t, tl, true);
+            let mut number = 0u64;
+            for i in 0..kl { number = number << 8 | peek8(k + i); }
+            m.number(place + 2 * w, number & 0xFFFFFFFF);
+            m.number(place + 2 * w + 4, dl);
+            m.bytes(place + 2 * w + 8, d, dl);
+            place += each;
+        }
+        n += 1;
+    }
+    Some(n)
+}
+fn digit(c: u64) -> u64 { if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { 0 } }
+/// A GUID as text, with its braces, in the 16 bytes of a structure.
+fn guid_from(at: u64, n: u64, to: u64) {
+    let (mut k, mut i) = (0u64, 0u64);
+    const PLACES: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    while i + 1 < n && k < 32 {
+        let c = peek8(at + i) << 8 | peek8(at + i + 1);
+        i += 2;
+        if c == 123 || c == 125 || c == 45 { continue; }
+        let p = to + PLACES[(k / 2) as usize];
+        poke8(p, if k & 1 == 0 { digit(c) << 4 } else { peek8(p) | digit(c) });
+        k += 1;
+    }
+}
+/// SPC_INDIRECT_DATA_CONTENT as SIP_INDIRECT_DATA.
+fn indirect<S: Sys>(m: &mut Image<S>, i: u64, at: u64, n: u64) -> Option<()> {
+    let w = m.word;
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let (0x30, d, dl, next) = tlv(c, c + l)? else { return None; };
+    let (6, o, ol, v) = tlv(d, d + dl)? else { return None; };
+    m.oid(i, o, ol);
+    m.blob(i + w, v, d + dl - v);
+    let (0x30, h, hl, _) = tlv(next, c + l)? else { return None; };
+    let (0x30, a, al, next) = tlv(h, h + hl)? else { return None; };
+    let (4, x, xl, _) = tlv(next, h + hl)? else { return None; };
+    m.algorithm(i + 3 * w, a, al);
+    m.blob(i + 6 * w, x, xl);
+    Some(())
+}
+fn read_catalog<S: Sys>(s: &S, h: u64, name: Wide, flags: u64) -> Option<u64> {
+    let (at, n) = crate::crypt_msg::content_of(h, CATALOG_OID)?;
+    let x = ctl_at(at, n)?;
+    let mut m = Image::new(s);
+    let (w, (member, each)) = (m.word, sizes(s.narrow()));
+    let count = crate::asn::count_of(x.entries, x.entries + x.entries_size)?;
+    // The attributes are counted first, as they lie together.
+    let own = pairs(&mut m, 0, each, x.more, x.more + x.more_size)?;
+    let mut all = own;
+    let mut p = x.entries;
+    while p < x.entries + x.entries_size { let (_, c, l, next) = tlv(p, x.entries + x.entries_size)?; let (_, _, _, a) = tlv(c, c + l)?; if a < c + l { let (_, v, vl, _) = tlv(a, c + l)?; all += pairs(&mut m, 0, each, v, v + vl)?; } p = next; }
+    m.room(8);
+    let store = m.room(8 + 5 * w + 8 + if w == 4 { 4 } else { 0 });
+    let members = m.room(member * count + 8);
+    let attributes = m.room(each * all + 8);
+    m.number(store, 8 + 6 * w + 8);
+    // CRYPTCAT_VERSION_1 0x100 and _2 0x200, whose subjects are the hashes themselves.
+    let second = match tlv(x.way, x.way + x.way_size) { Some((6, o, ol, _)) => oid(o, ol, b"1.3.6.1.4.1.311.12.1.3"), _ => false };
+    m.number(store + 4, if second { 0x200 } else { 0x100 });
+    text(&mut m, store + 8, name.at, 2 * name.count, false);
+    m.number(store + 8 + 2 * w, 0x10001);
+    m.number(store + 12 + 2 * w, flags & 0xFFFF0000);
+    pairs(&mut m, attributes, each, x.more, x.more + x.more_size)?;
+    let r = keep(C_TABLE + 16 * count + 8);
+    let (mut used, mut i) = (own, 0u64);
+    p = x.entries;
+    while p < x.entries + x.entries_size {
+        let Some(next) = put_member(&mut m, members + member * i, member, p, x.entries + x.entries_size, second, (attributes + each * used, each), r + C_TABLE + 16 * i) else { give_back(r); return None; };
+        poke(r + C_TABLE + 16 * i, used);
+        used += peek(r + C_TABLE + 16 * i + 8);
+        i += 1;
+        p = next;
+    }
+    poke(r, CATALOG);
+    poke(r + C_MEMBERS, members);
+    poke(r + C_COUNT, count);
+    poke(r + C_ATTRIBUTES, attributes);
+    poke(r + C_OWN, own);
+    let g = guest_keep(s, m.b.size);
+    if g == 0 || m.give(g).is_err() || s.w64(g, r).is_err() { give_back(r); return None; }
+    poke(r + C_BASE, g);
+    Some(r)
+}
+fn put_member<S: Sys>(m: &mut Image<S>, i: u64, size: u64, p: u64, end: u64, second: bool, place: (u64, u64), table: u64) -> Option<u64> {
+    let w = m.word;
+    let (0x30, c, l, next) = tlv(p, end)? else { return None; };
+    let (4, t, tl, a) = tlv(c, c + l)? else { return None; };
+    m.number(i, size);
+    if second { let mut b = Buffer::new(m.s); for k in 0..tl { crate::comobj::hex_upper(&mut b, peek8(t + k), 2); } text(m, i + w, b.at, b.size, false); } else { text(m, i + w, t, tl, false); }
+    let f = i + 3 * w;
+    if a < c + l {
+        let (_, v, vl, _) = tlv(a, c + l)?;
+        poke(table + 8, pairs(m, place.0, place.1, v, v + vl)?);
+        if let Some((d, n)) = attribute_of(v, v + vl, INDIRECT) {
+            let k = m.room(8 * w);
+            if indirect(m, k, d, n).is_some() { m.point(f + 16 + w, k); }
+            m.blob(f + 24 + 3 * w, d, n);
+        }
+        if let Some((d, n)) = attribute_of(v, v + vl, MEMBER_INFO) {
+            if let Some((0x30, x, xl, _)) = tlv(d, d + n) { if let Some((30, g, gl, q)) = tlv(x, x + xl) {
+                guid_from(g, gl, m.b.at + f);
+                if let Some((2, k, kl, _)) = tlv(q, x + xl) { let mut number = 0u64; for j in 0..kl { number = number << 8 | peek8(k + j); } m.number(f + 16 + 2 * w, number & 0xFFFFFFFF); }
+            } }
+            m.blob(f + 24 + 5 * w, d, n);
+        }
+    }
+    Some(next)
+}
+/// CryptCATOpen. Partial: a catalog isn't made, ERROR_NOT_SUPPORTED. CRYPTCAT_OPEN_CREATENEW 1, _ALWAYS 2, _VERIFYSIGHASH 0x10000000, _NO_CONTENT_HCRYPTMSG 0x20000000.
+pub fn CryptCATOpen<S: Sys>(s: &S, name: u64, flags: u64, _provider: u64, _version: u64, _encoding: u64) -> Answer {
+    if name == 0 { fail(s, BAD_PARAMETER)?; return Ok(NO_HANDLE); }
+    if flags & 1 != 0 { fail(s, NOT_SUPPORTED)?; return Ok(NO_HANDLE); }
+    let name = s.wide(name)?;
+    let (b, n) = match whole_file(s, name) { Ok(x) => x, Err(e) => { refuse(s, e)?; return Ok(NO_HANDLE); } };
+    let h = crate::crypt_msg::decoded(s, b, n);
+    give_back(b);
+    if h == 0 { fail(s, 0x8009310B)?; return Ok(NO_HANDLE); }
+    if flags & 0x10000000 != 0 {
+        let none = Buffer::new(s);
+        let (by, _) = crate::crypt_msg::good_signer(s, h, &none);
+        if by == 0 { crate::crypt_msg::let_message(s, h); fail(s, 0x80096004)?; return Ok(NO_HANDLE); }
+        let_go(s, by);
+    }
+    let Some(r) = read_catalog(s, h, name, flags) else { crate::crypt_msg::let_message(s, h); fail(s, 0x8009310B)?; return Ok(NO_HANDLE); };
+    poke(r + C_MESSAGE, h);
+    if flags & 0x20000000 != 0 { let at = peek(r + C_BASE) + 8; crate::layout::set_handle(s, at + 16 + if s.narrow() { 16 } else { 32 }, h)?; }
+    Ok(r)
+}
+pub fn CryptCATClose<S: Sys>(s: &S, h: u64) -> Answer {
+    if !catalog(h) { return fail(s, BAD_PARAMETER); }
+    poke(h, 0);
+    crate::crypt_msg::let_message(s, peek(h + C_MESSAGE));
+    free_guest(s, peek(h + C_BASE));
+    give_back(h);
+    Ok(1)
+}
+pub fn CryptCATStoreFromHandle<S: Sys>(s: &S, h: u64) -> Answer { if !catalog(h) { return fail(s, BAD_PARAMETER); } Ok(peek(h + C_BASE) + 8) }
+pub fn CryptCATHandleFromStore<S: Sys>(s: &S, store: u64) -> Answer {
+    if store < 0x10008 { return fail(s, BAD_PARAMETER); }
+    let h = s.r64(store - 8)?;
+    if catalog(h) && peek(h + C_BASE) + 8 == store { Ok(h) } else { fail(s, BAD_PARAMETER) }
+}
+/// The number of a structure among those of its kind, or None for another address.
+fn index(at: u64, first: u64, each: u64, count: u64) -> Option<u64> { if at < first || (at - first) % each != 0 || (at - first) / each >= count { None } else { Some((at - first) / each) } }
+pub fn CryptCATEnumerateMember<S: Sys>(s: &S, h: u64, before: u64) -> Answer {
+    if !catalog(h) { return fail(s, BAD_PARAMETER); }
+    let (first, each, n) = (peek(h + C_BASE) + peek(h + C_MEMBERS), sizes(s.narrow()).0, peek(h + C_COUNT));
+    let i = if before == 0 { 0 } else { match index(before, first, each, n) { Some(i) => i + 1, None => return fail(s, BAD_PARAMETER) } };
+    if i < n { Ok(first + each * i) } else { fail(s, 0x80092004) }
+}
+/// Whether the text whose address is after a structure's size is another, whatever the case.
+fn tagged<S: Sys>(s: &S, at: u64, tag: Wide) -> Result<bool, Fault> { let t = s.wide(s.rp(at + s.word(at))?)?; Ok(crate::text::same(t, tag)) }
+pub fn CryptCATGetMemberInfo<S: Sys>(s: &S, h: u64, tag: u64) -> Answer {
+    if !catalog(h) || tag == 0 { return fail(s, BAD_PARAMETER); }
+    let (first, each, tag) = (peek(h + C_BASE) + peek(h + C_MEMBERS), sizes(s.narrow()).0, s.wide(tag)?);
+    for i in 0..peek(h + C_COUNT) { if tagged(s, first + each * i, tag)? { return Ok(first + each * i); } }
+    fail(s, 0x80092004)
+}
+/// The first attribute of a member, or of the catalog without one, and how many.
+fn range<S: Sys>(s: &S, h: u64, member: Option<u64>) -> Option<(u64, u64)> {
+    let (m, each) = sizes(s.narrow());
+    let first = peek(h + C_BASE) + peek(h + C_ATTRIBUTES);
+    let Some(at) = member else { return Some((first, peek(h + C_OWN))); };
+    let i = index(at, peek(h + C_BASE) + peek(h + C_MEMBERS), m, peek(h + C_COUNT))?;
+    Some((first + each * peek(h + C_TABLE + 16 * i), peek(h + C_TABLE + 16 * i + 8)))
+}
+fn next_attribute<S: Sys>(s: &S, h: u64, member: Option<u64>, before: u64) -> Answer {
+    if !catalog(h) { return fail(s, BAD_PARAMETER); }
+    let Some((first, n)) = range(s, h, member) else { return fail(s, BAD_PARAMETER); };
+    let each = sizes(s.narrow()).1;
+    let i = if before == 0 { 0 } else { match index(before, first, each, n) { Some(i) => i + 1, None => return fail(s, BAD_PARAMETER) } };
+    if i < n { Ok(first + each * i) } else { fail(s, 0x80092004) }
+}
+fn named_attribute<S: Sys>(s: &S, h: u64, member: Option<u64>, tag: u64) -> Answer {
+    if !catalog(h) || tag == 0 { return fail(s, BAD_PARAMETER); }
+    let Some((first, n)) = range(s, h, member) else { return fail(s, BAD_PARAMETER); };
+    let (each, tag) = (sizes(s.narrow()).1, s.wide(tag)?);
+    for i in 0..n { if tagged(s, first + each * i, tag)? { return Ok(first + each * i); } }
+    fail(s, 0x80092004)
+}
+pub fn CryptCATEnumerateAttr<S: Sys>(s: &S, h: u64, member: u64, before: u64) -> Answer { next_attribute(s, h, Some(member), before) }
+pub fn CryptCATEnumerateCatAttr<S: Sys>(s: &S, h: u64, before: u64) -> Answer { next_attribute(s, h, None, before) }
+pub fn CryptCATGetAttrInfo<S: Sys>(s: &S, h: u64, member: u64, tag: u64) -> Answer { named_attribute(s, h, Some(member), tag) }
+pub fn CryptCATGetCatAttrInfo<S: Sys>(s: &S, h: u64, tag: u64) -> Answer { named_attribute(s, h, None, tag) }
+/// IsCatalogFile: by a handle, or by the name without one.
+pub fn IsCatalogFile<S: Sys>(s: &S, file: u64, name: u64) -> Answer {
+    let Ok((b, n)) = bytes_of(s, file, name)? else { return Ok(0); };
+    let r = is_catalog(s, b, n);
+    give_back(b);
+    Ok(if r { 1 } else { 0 })
+}
+fn is_catalog<S: Sys>(s: &S, b: u64, n: u64) -> bool {
+    let h = crate::crypt_msg::decoded(s, b, n);
+    if h == 0 { return false; }
+    let r = crate::crypt_msg::content_of(h, CATALOG_OID).is_some();
+    crate::crypt_msg::let_message(s, h);
+    r
+}
+
+// The subject interface.
+
+/// The GUIDs of the subjects: C689AAB8-8E78-11D0-8C47-00C04FC295EE for PE files, DE351A43-8E59-11D0-8C47-00C04FC295EE for catalogs.
+const PE: (u64, u64) = (0x11D08E78C689AAB8, 0xEE95C24FC000478C);
+const LIST: (u64, u64) = (0x11D08E59DE351A43, 0xEE95C24FC000478C);
+const PE_DATA: &[u8] = b"1.3.6.1.4.1.311.2.1.15";
+
+/// All of a file by its handle, or by its name, in kept memory with zeros after it: Err with the status.
+fn bytes_of<S: Sys>(s: &S, h: u64, name: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    if h == 0 || h == NO_HANDLE || h == 0xFFFFFFFF {
+        if name == 0 { return Ok(Err(0xC000000D)); }
+        let (b, n) = match whole_file(s, s.wide(name)?) { Ok(x) => x, Err(e) => return Ok(Err(e)) };
+        let c = keep(n + 32);
+        copy(c, b, n);
+        give_back(b);
+        return Ok(Ok((c, n)));
+    }
+    let (o, stat) = match stat_of(s, h) { Ok(x) => x, Err(e) => return Ok(Err(e)) };
+    let c = keep(stat.size + 32);
+    match file::read(s, o, c, stat.size, Some(0)) { Ok(n) => Ok(Ok((c, n))), Err(e) => { give_back(c); Ok(Err(e)) } }
+}
+/// A SIP_SUBJECTINFO's file and name.
+fn subject<S: Sys>(s: &S, info: u64) -> Result<(u64, u64), Fault> { let w = s.word(info); Ok((crate::layout::handle(s, info + 2 * w)?, s.rp(info + 3 * w)?)) }
+/// Where a PE file's checksum and entry of the table of certificates are.
+fn places(b: u64, n: u64) -> Option<(u64, u64)> {
+    if n < 64 || peek16(b) != 0x5A4D { return None; }
+    let h = peek32(b + 60);
+    if h + 200 > n || peek32(b + h) != 0x4550 { return None; }
+    let entry = h + 24 + match peek16(b + h + 24) { 0x10B => 96, 0x20B => 112, _ => return None } + 32;
+    if entry + 8 > n { None } else { Some((h + 88, entry)) }
+}
+pub fn CryptSIPGetSignedDataMsg<S: Sys>(s: &S, info: u64, encoding: u64, number: u64, size: u64, to: u64) -> Answer {
+    if info == 0 || size == 0 { return fail(s, BAD_PARAMETER); }
+    let (h, name) = subject(s, info)?;
+    let (b, n) = match bytes_of(s, h, name)? { Ok(x) => x, Err(e) => return refuse(s, e) };
+    let r = if number & 0xFFFFFFFF != 0 { fail(s, 259) } else if let Some((at, m, _, _)) = signature(b, n) { give_bytes(s, at, m, to, size) }
+        else if places(b, n).is_none() && is_catalog(s, b, n) { give_bytes(s, b, n, to, size) } else { fail(s, if places(b, n).is_some() { TRUST_E_NOSIGNATURE } else { TRUST_E_SUBJECT_FORM_UNKNOWN }) };
+    give_back(b);
+    if let Ok(1) = r { s.want32(encoding, 0x10001)?; }
+    r
+}
+/// Writes all of a subject's file.
+fn write_back<S: Sys>(s: &S, h: u64, name: u64, b: u64, n: u64) -> Answer {
+    if h == 0 || h == NO_HANDLE || h == 0xFFFFFFFF { return if name != 0 && crate::msi_db::write_file(s, s.wide(name)?, b, n) { Ok(1) } else { fail(s, 5) }; }
+    let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if let Err(e) = file::write(s, o, b, n, Some(0)) { return refuse(s, e); }
+    if s.resize(peek(o + file::FD), n).is_err() { return fail(s, 5); }
+    Ok(1)
+}
+/// Changes the table of certificates of a PE file: another message in it, or none. What stands behind the image but isn't in the table is refused.
+fn change<S: Sys>(s: &S, info: u64, message: Option<(u64, u64)>) -> Answer {
+    let (h, name) = subject(s, info)?;
+    let (b, n) = match bytes_of(s, h, name)? { Ok(x) => x, Err(e) => return refuse(s, e) };
+    let Some((sum, entry)) = places(b, n) else { give_back(b); return fail(s, TRUST_E_SUBJECT_FORM_UNKNOWN); };
+    let (at, old) = (peek32(b + entry), peek32(b + entry + 4));
+    if at != 0 && (at + old > n || round_up(at + old, 8) < n) || at == 0 && message.is_none() { give_back(b); return fail(s, if at == 0 { TRUST_E_NOSIGNATURE } else { NOT_SUPPORTED }); }
+    let end = if at != 0 { at } else { round_up(n, 8) };
+    let (m, size) = message.unwrap_or((0, 0));
+    let table = if size == 0 { 0 } else { round_up(size + 8, 8) };
+    let c = keep(end + table + 8);
+    copy(c, b, least(end, n));
+    give_back(b);
+    if table != 0 {
+        // WIN_CERTIFICATE: revision 2.0, WIN_CERT_TYPE_PKCS_SIGNED_DATA 2
+        poke32(c + end, table);
+        poke32(c + end + 4, 0x20200);
+        copy(c + end + 8, m, size);
+    }
+    poke32(c + entry, if table == 0 { 0 } else { end });
+    poke32(c + entry + 4, table);
+    poke32(c + sum, checksum(c, end + table, sum));
+    let r = write_back(s, h, name, c, end + table);
+    give_back(c);
+    r
+}
+/// CryptSIPPutSignedDataMsg. Partial: a PE file has one signature, which another replaces.
+pub fn CryptSIPPutSignedDataMsg<S: Sys>(s: &S, info: u64, _encoding: u64, number: u64, n: u64, from: u64) -> Answer {
+    if info == 0 || n & 0xFFFFFFFF == 0 { return fail(s, BAD_PARAMETER); }
+    let n = n & 0xFFFFFFFF;
+    let r = change(s, info, Some((s.span(from, n, READ)?, n)))?;
+    if r != 0 { s.want32(number, 0)?; }
+    Ok(r)
+}
+pub fn CryptSIPRemoveSignedDataMsg<S: Sys>(s: &S, info: u64, number: u64) -> Answer {
+    if info == 0 || number & 0xFFFFFFFF != 0 { return fail(s, BAD_PARAMETER); }
+    change(s, info, None)
+}
+/// The hash of a PE file as its signature has it.
+fn pe_hash<S: Sys>(s: &S, b: u64, n: u64, kind: u64, to: u64) -> u64 {
+    match signature(b, n) { Some((at, _, sum, entry)) => file_hash(s, b, at, sum, entry, kind, to), None => { plain_hash(s, b, n, kind, to); match kind { 1 => 16, 2 => 20, 3 => 32, 4 => 48, _ => 64 } } }
+}
+/// CryptSIPCreateIndirectData: SIP_INDIRECT_DATA for a PE file, with SpcPeImageData that says nothing of pages, by the subject's hash algorithm.
+pub fn CryptSIPCreateIndirectData<S: Sys>(s: &S, info: u64, size: u64, to: u64) -> Answer {
+    if info == 0 || size == 0 { return fail(s, BAD_PARAMETER); }
+    let mut a = Buffer::new(s);
+    if !crate::asn::put_algorithm(s, &mut a, s.part(info, 56, 32))? { return fail(s, 0x80091002); }
+    let Some((0x30, c, l, _)) = tlv(a.at, a.at + a.size) else { return fail(s, 0x80091002); };
+    let kind = hash_kind(c, c + l);
+    if kind == 0 { return fail(s, 0x80091002); }
+    let (h, name) = subject(s, info)?;
+    let (b, n) = match bytes_of(s, h, name)? { Ok(x) => x, Err(e) => return refuse(s, e) };
+    if places(b, n).is_none() { give_back(b); return fail(s, TRUST_E_SUBJECT_FORM_UNKNOWN); }
+    let d = scratch(s, 64);
+    let m = pe_hash(s, b, n, kind, d);
+    give_back(b);
+    // The flags, and the link to a file, whose name is an old one that Authenticode's document gives.
+    let (mut v, mut o) = (Buffer::new(s), Buffer::new(s));
+    for x in [0x30u64, 0x25, 3, 1, 0, 0xA0, 0x20, 0xA2, 0x1E, 0x80, 0x1C].iter() { v.byte(*x); }
+    for x in b"<<<Obsolete>>>".iter() { v.byte(0); v.byte(*x as u64); }
+    crate::asn::put_known(s, &mut o, PE_DATA);
+    let mut i = Image::new(s);
+    let w = i.word;
+    i.room(8 * w);
+    i.oid(0, o.at + 2, o.size - 2);
+    i.blob(w, v.at, v.size);
+    i.algorithm(3 * w, c, l);
+    i.blob(6 * w, d, m);
+    give_image(s, &mut i, to, size)
+}
+pub fn CryptSIPVerifyIndirectData<S: Sys>(s: &S, info: u64, data: u64) -> Answer {
+    if info == 0 || data == 0 { return fail(s, BAD_PARAMETER); }
+    let w = s.word(data);
+    let mut a = Buffer::new(s);
+    if !crate::asn::put_algorithm(s, &mut a, data + 3 * w)? { return fail(s, 0x80091002); }
+    let Some((0x30, c, l, _)) = tlv(a.at, a.at + a.size) else { return fail(s, 0x80091002); };
+    let (kind, wanted) = (hash_kind(c, c + l), blob_at(s, data + 6 * w)?);
+    if kind == 0 { return fail(s, 0x80091002); }
+    let (h, name) = subject(s, info)?;
+    let (b, n) = match bytes_of(s, h, name)? { Ok(x) => x, Err(e) => return refuse(s, e) };
+    if places(b, n).is_none() { give_back(b); return fail(s, TRUST_E_SUBJECT_FORM_UNKNOWN); }
+    let d = scratch(s, 64);
+    let m = pe_hash(s, b, n, kind, d);
+    give_back(b);
+    if m == wanted.1 && same(d, wanted.0, m) { Ok(1) } else { fail(s, TRUST_E_BAD_DIGEST) }
+}
+/// CryptSIPGetCaps: SIP_CAP_SET_V2 and _V3: one signature, no flags.
+pub fn CryptSIPGetCaps<S: Sys>(s: &S, info: u64, caps: u64) -> Answer {
+    if info == 0 || caps == 0 || s.r32(caps)? < 16 { return fail(s, BAD_PARAMETER); }
+    let version = s.r32(caps + 4)?;
+    if version != 2 && version != 3 { return fail(s, BAD_PARAMETER); }
+    s.w32(caps + 8, 0)?;
+    s.w32(caps + 12, 0)?;
+    Ok(1)
+}
+/// CryptSIPLoad: SIP_DISPATCH_INFO with wintrust's own functions. Partial: providers that a program adds are remembered, but not loaded.
+pub fn CryptSIPLoad<S: Sys>(s: &S, kind: u64, flags: u64, out: u64) -> Answer {
+    if kind == 0 || out == 0 || flags & 0xFFFFFFFF != 0 { return fail(s, BAD_PARAMETER); }
+    let g = (s.r64(kind)?, s.r64(kind + 8)?);
+    if g != PE && g != LIST { return fail(s, TRUST_E_SUBJECT_FORM_UNKNOWN); }
+    let base = load_library(s, ascii(s, b"wintrust.dll"), 0)?;
+    if base == 0 { return Ok(0); }
+    let w = s.word(out);
+    s.wp(out + w, 0)?;
+    let n = guest_keep(s, 64);
+    let names: [&[u8]; 5] = [b"CryptSIPGetSignedDataMsg\0", b"CryptSIPPutSignedDataMsg\0", b"CryptSIPCreateIndirectData\0", b"CryptSIPVerifyIndirectData\0", b"CryptSIPRemoveSignedDataMsg\0"];
+    for i in 0..5usize {
+        for k in 0..names[i].len() { s.w8(n + k as u64, names[i][k] as u64)?; }
+        s.wp(out + 2 * w + w * i as u64, crate::k_base::GetProcAddress(s, base, n)?)?;
+    }
+    free_guest(s, n);
+    Ok(1)
+}
+fn kind_of_file<S: Sys>(s: &S, name: u64, file: u64, out: u64, lists: bool) -> Answer {
+    if out == 0 { return fail(s, BAD_PARAMETER); }
+    let (b, n) = match bytes_of(s, file, name)? { Ok(x) => x, Err(e) => return refuse(s, e) };
+    let g = if places(b, n).is_some() { PE } else if lists && is_catalog(s, b, n) { LIST } else { (0, 0) };
+    give_back(b);
+    if g.0 == 0 { return fail(s, TRUST_E_SUBJECT_FORM_UNKNOWN); }
+    crate::comobj::put_guid(s, out, g)?;
+    Ok(1)
+}
+pub fn CryptSIPRetrieveSubjectGuid<S: Sys>(s: &S, name: u64, file: u64, out: u64) -> Answer { kind_of_file(s, name, file, out, true) }
+pub fn CryptSIPRetrieveSubjectGuidForCatalogFile<S: Sys>(s: &S, name: u64, file: u64, out: u64) -> Answer { kind_of_file(s, name, file, out, false) }
+
+/// The functions of a provider in the registry's set of OID functions, in the order of SIP_ADD_NEWPROVIDER from the fifth word on.
+const PROVIDED: [&[u8]; 8] = [b"CryptSIPDllIsMyFileType\0", b"CryptSIPDllGetSignedDataMsg\0", b"CryptSIPDllPutSignedDataMsg\0", b"CryptSIPDllCreateIndirectData\0", b"CryptSIPDllVerifyIndirectData\0",
+    b"CryptSIPDllRemoveSignedDataMsg\0", b"CryptSIPDllIsMyFileType2\0", b"CryptSIPDllGetCaps\0"];
+/// A GUID and a name as narrow texts in the program's memory, for the functions that take them so.
+fn narrow_text<S: Sys>(s: &S, w: Wide) -> Answer {
+    let g = guest_keep(s, w.count + 1);
+    for i in 0..w.count { s.w8(g + i, w.get(i) & 0xFF)?; }
+    s.w8(g + w.count, 0)?;
+    Ok(g)
+}
+fn provider<S: Sys>(s: &S, id: u64, new: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    crate::comobj::guid_text(&mut b, crate::comobj::guid(s, id)?);
+    let key = narrow_text(s, b.done())?;
+    let f = guest_keep(s, 64);
+    let mut good = 0u64;
+    let w = if new == 0 { 0 } else { s.word(new) };
+    let size = if new == 0 { 0 } else { s.r32(new)? };
+    let mut r = Ok(1);
+    for i in 0..PROVIDED.len() {
+        for k in 0..PROVIDED[i].len() { s.w8(f + k as u64, PROVIDED[i][k] as u64)?; }
+        if new == 0 { if CryptUnregisterOIDFunction(s, 0, f, key)? != 0 { good += 1; } continue; }
+        let field = 4 * w + w * i as u64;
+        let name = if field + w <= size { s.rp(new + field)? } else { 0 };
+        if name == 0 { continue; }
+        let own = narrow_text(s, s.wide(name)?)?;
+        let done = CryptRegisterOIDFunction(s, 0, f, key, s.rp(new + 2 * w)?, own)?;
+        free_guest(s, own);
+        if done == 0 { r = Ok(0); break; }
+        good += 1;
+    }
+    free_guest(s, f);
+    free_guest(s, key);
+    if good == 0 && r.is_ok() { return if new == 0 { Ok(0) } else { fail(s, BAD_PARAMETER) }; }
+    r
+}
+pub fn CryptSIPAddProvider<S: Sys>(s: &S, new: u64) -> Answer {
+    if new == 0 { return fail(s, BAD_PARAMETER); }
+    let w = s.word(new);
+    let id = s.rp(new + w)?;
+    if s.r32(new)? < 10 * w || id == 0 || s.rp(new + 2 * w)? == 0 { return fail(s, BAD_PARAMETER); }
+    provider(s, id, new)
+}
+pub fn CryptSIPRemoveProvider<S: Sys>(s: &S, id: u64) -> Answer { if id == 0 { return fail(s, BAD_PARAMETER); } provider(s, id, 0) }
+
+// cryptui.
+
+/// CryptUIWizImport. With CRYPTUI_WIZ_NO_UI 1 it adds a certificate, a list, or all of a store, 2 to 5, to the store that is given, or a file with one certificate, 1. Partial: other files aren't
+/// read, and the dialog is as if the user had cancelled it.
+pub fn CryptUIWizImport<S: Sys>(s: &S, flags: u64, _window: u64, _title: u64, from: u64, store: u64) -> Answer {
+    if flags & 1 == 0 { return fail(s, CANCELLED); }
+    if from == 0 || store == 0 { return fail(s, 0x80070057); }
+    let (what, at) = (s.r32(from + 4)?, from + 8);
+    match what {
+        1 => {
+            let (b, n) = match whole_file(s, s.wide(s.rp(at)?)?) { Ok(x) => x, Err(e) => return refuse(s, e) };
+            let g = guest_keep(s, n + 1);
+            let r = s.give(g, b, n);
+            give_back(b);
+            r?;
+            let r = CertAddEncodedCertificateToStore(s, store, 0x10001, g, n, 3, 0);
+            free_guest(s, g);
+            r
+        }
+        2 => CertAddCertificateContextToStore(s, store, s.rp(at)?, 3, 0),
+        3 => crate::certs_lists::CertAddCTLContextToStore(s, store, s.rp(at)?, 3, 0),
+        4 => crate::certs_lists::CertAddCRLContextToStore(s, store, s.rp(at)?, 3, 0),
+        5 => {
+            let source = crate::layout::handle(s, at)?;
+            let mut c = 0u64;
+            loop { c = CertEnumCertificatesInStore(s, source, c)?; if c == 0 { return Ok(1); } if CertAddCertificateContextToStore(s, store, c, 3, 0)? == 0 { CertFreeCertificateContext(s, c)?; return Ok(0); } }
+        }
+        _ => fail(s, 0x80070057),
+    }
+}

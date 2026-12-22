@@ -1,0 +1,137 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The summary information of a package: the property set of [MS-OLEPS] in the stream "\5SummaryInformation", whose
+//! properties the page "Summary Information Stream Property Set" lists.
+
+use crate::effects::*;
+use crate::msi::{Reply, said};
+use crate::msi_db::{self as db, NOTHING};
+use crate::msi_rec as rec;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, keep_wide};
+use crate::state::*;
+use crate::text;
+
+const MOST: u64 = 32;
+// The database, how many changes there may be, the code page, then each property: its kind, a number, and a text.
+const Y_DATABASE: u64 = 0;
+const Y_ROOM: u64 = 8;
+const Y_PAGE: u64 = 16;
+const Y_LIST: u64 = 24;
+const EACH: u64 = 32;
+const SHORT: u64 = 2;
+const LONG: u64 = 3;
+const LETTERS: u64 = 30;
+const TIME: u64 = 64;
+
+fn at(y: u64, id: u64) -> u64 { y + Y_LIST + EACH * id }
+fn stream_name<S: Sys>(s: &S) -> Wide { let mut b = Buffer::new(s); b.unit(5); b.ascii(b"SummaryInformation"); b.done() }
+/// Reads it. One that has none is empty.
+pub fn of<S: Sys>(s: &S, d: u64) -> u64 {
+    let y = keep(Y_LIST + EACH * MOST);
+    db::hold(d);
+    poke(y + Y_DATABASE, d);
+    poke(y + Y_PAGE, text::ANSI);
+    let x = db::stream(d, stream_name(s), 0);
+    if x == 0 { return y; }
+    let (p, size) = db::bytes(s, d, x);
+    let from = if size >= 48 { peek32(p + 44) } else { size };
+    if from + 8 <= size {
+        let count = peek32(p + from + 4);
+        // The code page comes first: texts need it.
+        for pass in 0..2u64 { for i in 0..least(count, 64) {
+            let e = p + from + 8 + 8 * i;
+            if e + 8 > p + size { break; }
+            let (id, o) = (peek32(e), from + peek32(e + 4));
+            if id >= MOST || o + 8 > size { continue; }
+            let kind = peek32(p + o) & 0xFFFF;
+            if pass == 0 { if id == 1 && kind == SHORT { poke(y + Y_PAGE, peek16(p + o + 4)); } continue; }
+            if kind == LETTERS {
+                let mut n = least(peek32(p + o + 4), size - o - 8);
+                while n > 0 && peek8(p + o + 8 + n - 1) == 0 { n -= 1; }
+                put(y, id, kind, 0, text::widen(s, peek(y + Y_PAGE), p + o + 8, n).0);
+            } else if kind == TIME && o + 12 <= size { put(y, id, kind, peek32(p + o + 4) | peek32(p + o + 8) << 32, NOTHING); }
+            else { put(y, id, kind, if kind == SHORT { signed16(peek16(p + o + 4)) } else { peek32(p + o + 4) }, NOTHING); }
+        } }
+    }
+    give_back(p);
+    y
+}
+fn signed16(v: u64) -> u64 { if v & 0x8000 != 0 { v | 0xFFFF0000 } else { v } }
+fn put(y: u64, id: u64, kind: u64, n: u64, w: Wide) {
+    let e = at(y, id);
+    if peek(e + 16) != 0 { give_back(peek(e + 16)); }
+    let k = if kind == LETTERS { keep_wide(w) } else { NOTHING };
+    poke(e, kind);
+    poke(e + 8, n);
+    poke(e + 16, k.at);
+    poke(e + 24, k.count);
+}
+pub fn set_room(y: u64, changes: u64) { poke(y + Y_ROOM, changes); }
+pub fn free<S: Sys>(s: &S, y: u64) {
+    for i in 0..MOST { if peek(at(y, i) + 16) != 0 { give_back(peek(at(y, i) + 16)); } }
+    let d = peek(y + Y_DATABASE);
+    give_back(y);
+    db::close(s, d);
+}
+pub fn count(y: u64) -> u64 { let mut n = 0u64; for i in 0..MOST { if peek(at(y, i)) != 0 { n += 1; } } n }
+pub fn text_of(y: u64, id: u64) -> Wide { Wide { at: peek(at(y, id) + 16), count: peek(at(y, id) + 24) } }
+pub fn number_of(y: u64, id: u64) -> u64 { peek(at(y, id) + 8) }
+pub fn get<S: Sys>(_s: &S, y: u64, id: u64) -> Reply {
+    if id >= MOST { return said(1628); }
+    // One that isn't there has the kind VT_EMPTY, 0.
+    Reply { code: 0, n: peek(at(y, id)), m: number_of(y, id), t: text_of(y, id), r: 0 }
+}
+/// The property and, above it, its kind; a number or a time; and a text in a record.
+pub fn set<S: Sys>(s: &S, y: u64, what: u64, n: u64, r: u64) -> u64 {
+    let (id, kind) = (what & 0xFFFFFFFF, what >> 32);
+    if id >= MOST || id == 0 { return 1628; }
+    if peek(y + Y_ROOM) == 0 { return 1627; }
+    if kind != 0 && kind != SHORT && kind != LONG && kind != LETTERS && kind != TIME { return 1629; }
+    if id == 1 { poke(y + Y_PAGE, n & 0xFFFF); }
+    put(y, id, kind, n, rec::text_of(s, r, 1));
+    0
+}
+pub fn persist<S: Sys>(s: &S, y: u64) -> u64 {
+    if peek(y + Y_ROOM) == 0 { return 1627; }
+    let mut body = Buffer::new(s);
+    let n = count(y);
+    body.u32(0);
+    body.u32(n);
+    for _ in 0..2 * n { body.u32(0); }
+    let mut k = 0u64;
+    for id in 0..MOST {
+        let e = at(y, id);
+        let kind = peek(e);
+        if kind == 0 { continue; }
+        poke32(body.at + 8 + 8 * k, id);
+        poke32(body.at + 12 + 8 * k, body.size);
+        k += 1;
+        body.u32(kind);
+        if kind == LETTERS {
+            let (p, size, _) = text::narrow(s, peek(y + Y_PAGE), text_of(y, id), 63);
+            body.u32(size + 1);
+            body.bytes(p, size);
+            body.byte(0);
+            while body.size & 3 != 0 { body.byte(0); }
+        } else if kind == TIME { body.u32(peek(e + 8) & 0xFFFFFFFF); body.u32(peek(e + 8) >> 32); }
+        else { body.u32(if kind == SHORT { peek(e + 8) & 0xFFFF } else { peek(e + 8) & 0xFFFFFFFF }); }
+    }
+    poke32(body.at, body.size);
+    let mut b = Buffer::new(s);
+    // The byte order, the version, the system, no class, one set: FMTID_SummaryInformation, {F29F85E0-4FF9-1068-AB91-08002B27B3D9}.
+    b.u32(0xFFFE);
+    b.u32(0x2000A);
+    b.u64(0);
+    b.u64(0);
+    b.u32(1);
+    b.u64(0x10684FF9F29F85E0);
+    b.u64(0xD9B3272B000891AB);
+    b.u32(48);
+    b.bytes(body.at, body.size);
+    let to = keep(b.size);
+    copy(to, b.at, b.size);
+    db::set_stream(peek(y + Y_DATABASE), stream_name(s), 0, to, b.size);
+    let _ = ascii(s, b"");
+    0
+}
