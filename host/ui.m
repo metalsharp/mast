@@ -309,6 +309,7 @@ static void fit_of(int i, double *scale, double *x, double *y) {
     *x = (v.width - s->full_width * k) / 2;
     *y = (v.height - s->full_height * k) / 2;
 }
+static uint64_t from_window(int64_t x, int64_t y) { return 1ull << 63 | ((uint64_t)(x + 0x8000) & 0xFFFF) << 32 | ((uint64_t)(y + 0x4000) & 0x7FFF) << 48; }
 static NSPoint in_program(int i, NSPoint p) { double k, x, y; fit_of(i, &k, &x, &y); return NSMakePoint((p.x - x) / k, (p.y - y) / k); }
 // A point of the program's screen on the Mac's, from the top left of both: while a window fills the screen, where its
 // picture has it.
@@ -364,7 +365,12 @@ static void hold_pointer(void) {
         if ([e buttonNumber] > 4) return;
         if ([e buttonNumber] > 2) what = 10 + 3 * ([e buttonNumber] - 3) + (what - 3) / 3;
     }
-    to_runtime(EV_MOUSE, slots[slot].id, what, (uint64_t)x, (uint64_t)y, modifiers([e modifierFlags]));
+    uint64_t base = 0;
+    if (!held && !slots[slot].full_width) {
+        NSPoint at = [NSEvent mouseLocation];
+        base = from_window((int64_t)floor(at.x) - x, (int64_t)floor(screen_height - at.y) - y);
+    }
+    to_runtime(EV_MOUSE, slots[slot].id, what, (uint64_t)x, (uint64_t)y, modifiers([e modifierFlags]) | base);
 }
 // A drag over a window, as OLE's drop targets see it: EV_DRAG with a: what it carries (see drag_payload) when it
 // enters or drops, b and c: the point, as a mouse's, and d: the phase (0 enters, 1 moves, 2 leaves, 3 drops) in its
@@ -1005,6 +1011,35 @@ static void *run_script(void *arg) {
                     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
                     dispatch_release(done);
                     usleep(30000);
+                }
+            }
+        }
+        else if (!strcmp(line, "drag")) {   // the left button goes down at the first point and up at the second
+            int x = 0, y = 0, tx = 0, ty = 0;
+            if (sscanf(rest, "%d %d %d %d", &x, &y, &tx, &ty) != 4 || script_slot < 0) ok = 0;
+            else {
+                int i = script_slot;
+                __block NSPoint from = NSZeroPoint;
+                for (int k = 0; k <= 11; k++) {
+                    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                    on_main(^{
+                        if (slots[i].used && slots[i].window) {
+                            NSRect r = [slots[i].window contentRectForFrameRect:[slots[i].window frame]];
+                            NSPoint now = NSMakePoint(r.origin.x, screen_height - (r.origin.y + r.size.height));
+                            if (k == 0) from = now;
+                            int step = k > 10 ? 10 : k;
+                            int64_t px = (int64_t)(from.x - now.x) + x + (tx - x) * step / 10, py = (int64_t)(from.y - now.y) + y + (ty - y) * step / 10;
+                            if (k == 0 || k == 11) mast_input_button(0, k == 0);
+                            uint64_t d = from_window((int64_t)now.x, (int64_t)now.y) | (k < 11 ? 32 : 0);
+                            if (k == 0) to_runtime(EV_MOUSE, slots[i].id, 0, (uint64_t)px, (uint64_t)py, d & ~32ull);
+                            to_runtime(EV_MOUSE, slots[i].id, k == 0 ? 1 : k == 11 ? 4 : 0, (uint64_t)px, (uint64_t)py, d);
+                            if (k == 11) fprintf(stderr, "mast: dragged from %.0f %.0f to %.0f %.0f\n", from.x, from.y, now.x, now.y);
+                        }
+                        dispatch_semaphore_signal(done);
+                    });
+                    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+                    dispatch_release(done);
+                    usleep(k == 10 ? 400000 : 60000);
                 }
             }
         }

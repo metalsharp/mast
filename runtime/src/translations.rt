@@ -4,17 +4,25 @@
 //! The translation cache: code that mast-translate translated ahead of time, one file per image, shared by every
 //! container, in `~/Library/Caches/Mast/Translations` (MAST_TRANSLATIONS names another folder, for tests).
 //!
-//! A file's name is its key: a hash of the image's headers and executable sections as mapped, the base it was
-//! mapped at, and the translator's version. Translated code has the guest's addresses in it as they were, so a
-//! file serves the image at that base only. The file is a tag, the key again and the blocks that `x86_ahead`
-//! wrote. The tag is HMAC-SHA256, under a key of this install that the Keychain holds, of all that follows it. A
-//! file whose tag or key is wrong is removed. What passes is copied into the code cache; nothing runs from disk.
+//! A file's name is its key: a hash of the image's headers and executable sections as they are at its preferred base,
+//! and the translator's version. The file is a tag, the key again and what `x86_ahead` wrote: a table of blocks, and
+//! the blocks. The tag is HMAC-SHA256, under a key of this install that the Keychain holds, of all that follows it up
+//! to the blocks, and the table has a hash of each block. A file whose tag or key is wrong is removed. The table is
+//! copied; the blocks stay in the file, and each is checked and copied into the code cache when the program gets
+//! there. Nothing runs from disk.
 //!
-//! When a program starts, each of its images that is not one of Mast's is looked up. If any misses, mast-host is
-//! started again with MAST_TRANSLATE=1, at utility priority, and the program goes on with the JIT. That process
-//! loads the program as a launch would, translates each image that missed and writes its file, and exits without
-//! running any of the program. With MAST_TRANSLATE_WAIT set the program waits for it, and with
-//! MAST_TRANSLATIONS_SAY it tells what it took from the cache, for tests.
+//! Few programs run much of their libraries, and no one can tell which part from the file alone. So beside each file
+//! there is another, NAME-used, that every process with the image maps and to which it adds where it had to
+//! translate, see `x86_learn`. The next translation ahead of time begins with those places. What they say is advice:
+//! a wrong one costs time and nothing else.
+//!
+//! When a program starts, each of its images that is not one of Mast's is looked up. If any misses, or was learned
+//! enough about, mast-host is started again with MAST_TRANSLATE=1, at utility priority, and the program goes on with
+//! the JIT. That process loads the program as a launch would, translates each image that missed and writes its file,
+//! waits until the program has run for a while, translates again those that something was learned about, and exits
+//! without running any of the program. Of several such processes only one translates an image. With
+//! MAST_TRANSLATE_WAIT set the program waits for it, which then does all at once, and with MAST_TRANSLATIONS_SAY it
+//! tells what it took from the cache, for tests.
 
 use crate::effects::*;
 use crate::host;
@@ -32,7 +40,7 @@ const NAME: u64 = 40;
 const NAME_ROOM: u64 = 160;
 const PAYLOAD: u64 = NAME + 8 + NAME_ROOM;
 /// What the largest file may be, and the room `x86_ahead` gets.
-const MOST_FILE: u64 = 160 << 20;
+const MOST_FILE: u64 = 384 << 20;
 const MOST_STARTS: u64 = 1 << 20;
 const SERVICE: &[u8] = b"framework.mast.translations";
 const ACCOUNT: &[u8] = b"cache integrity key";
@@ -41,6 +49,30 @@ const O_READ: u64 = 0;
 const O_WRITE_NEW: u64 = 0x1 | 0x200 | 0x400 | 0x1000000;
 const O_FOLDER: u64 = 0x100000 | 0x1000000;
 const HERE: u64 = 0xFFFFFFFE;
+/// Read and write, made if it isn't there, closed on exec.
+const SHARED_MAP: u64 = 1;
+const PRIVATE_MAP: u64 = 2;
+const READ_AND_WRITE: u64 = 3;
+const O_BOTH: u64 = 0x2 | 0x200 | 0x1000000;
+
+/// Of x86_ahead's header: its size with the table, and the size of the blocks after that.
+const INDEX: u64 = 32;
+const BLOCKS: u64 = 40;
+const HEADER: u64 = 64;
+/// Of the file of what was learned: "MASTUSED", how many places are taken, how many of the noted the last translation
+/// knew, how many are noted, and where they begin, 32 bits each, 0 if nothing is noted there.
+const USED_MAGIC: u64 = 0x44455355_5453414D;
+const USED_COUNT: u64 = 8;
+const USED_BUILT: u64 = 16;
+const USED_NOTED: u64 = 24;
+const USED: u64 = 64;
+const MOST_USED: u64 = 1 << 21;
+const USED_FILE: u64 = USED + 4 * MOST_USED;
+/// How many new places are worth another translation, and how many seconds the program runs before it.
+const WORTH: u64 = 1500;
+const WAIT: u64 = 45;
+/// POSIX_SPAWN_CLOEXEC_DEFAULT.
+const CLOSE_ALL: u64 = 0x4000;
 
 /// The key of this install for the tags, 32 bytes, from the Keychain, which gets a new one the first time.
 /// 0 if the Keychain gives none.
@@ -179,6 +211,7 @@ pub fn use_cached(s: &Mac) -> bool {
         if !own_module(m) { continue; }
         let Some((name, length)) = key(s, m) else { let w = words(s, b"no key"); say(s, m, peek(m + module::BASE), w, 6, 0, 0); continue; };
         if secret == 0 || !take(s, fd, secret, name, length, m) { missing = true; }
+        if follow(s, fd, name, length, m) { missing = true; }
     }
     host::close(fd);
     missing
@@ -192,29 +225,81 @@ fn take(s: &Mac, fd: u64, secret: u64, name: u64, length: u64, m: u64) -> bool {
     let stat = scratch(s, 144);
     let size = if host::fstat(file, stat) & 0xFFFFFFFF == 0 { peek(stat + 96) } else { 0 };
     if size < PAYLOAD || size > MOST_FILE { host::close(file); host::unlinkat(fd, name, 0); return false; }
-    let at = mac::large(size);
-    let mut got = 0u64;
-    while got < size {
-        let n = host::read(file, at + got, size - got);
-        if n == 0 || n >> 63 != 0 { break; }
-        got += n;
+    // Up to the blocks, a copy of this process's own.
+    let start = scratch(s, PAYLOAD + HEADER);
+    let index = if host::pread(file, start, PAYLOAD + HEADER, 0) == PAYLOAD + HEADER && peek(start) == MAGIC { peek(start + PAYLOAD + INDEX) } else { 0 };
+    let bytes = if index != 0 { peek(start + PAYLOAD + BLOCKS) } else { 0 };
+    let mut good = index >= HEADER && index <= size && bytes <= size && PAYLOAD + index + bytes == size;
+    let mut blocks = 0u64;
+    if good {
+        let at = mac::large(PAYLOAD + index);
+        let mut got = 0u64;
+        while got < PAYLOAD + index {
+            let n = host::pread(file, at + got, PAYLOAD + index - got, got);
+            if n == 0 || n >> 63 != 0 { break; }
+            got += n;
+        }
+        let mine = scratch(s, 32);
+        good = got == PAYLOAD + index && peek(at + NAME) == length && length <= NAME_ROOM && same(at + NAME + 8, name, length);
+        if good {
+            tag(secret, at, PAYLOAD + index, mine);
+            good = alike(mine, at + TAG);
+        }
+        if good {
+            let map = host::mmap(0, size, 1, PRIVATE_MAP, file, 0);
+            if map < 0xFFFFFFFFFFFFF000 {
+                blocks = host::x86_load(s.thread, at + PAYLOAD, index, base, map + PAYLOAD + index, bytes);
+                if blocks == 0 { host::munmap(map, size); }
+            }
+        }
+        host::munmap(at, PAYLOAD + index);
     }
     host::close(file);
-    let mine = scratch(s, 32);
-    let mut good = got == size && peek(at) == MAGIC && peek(at + NAME) == length && length <= NAME_ROOM
-        && same(at + NAME + 8, name, length);
-    if good {
-        tag(secret, at, size, mine);
-        good = alike(mine, at + TAG);
-    }
-    let blocks = if good { host::x86_load(s.thread, at + PAYLOAD, size - PAYLOAD, base) } else { 0 };
-    host::munmap(at, size);
     if !good { host::unlinkat(fd, name, 0); }
     let mut b = Buffer::new(s);
     if good { b.number(blocks, false); b.text(b" blocks from the translation cache"); } else { b.text(b"a translation that failed its check, removed"); }
     say(s, m, base, b.at, b.size, 0, 0);
     let taken = blocks != 0;
     taken
+}
+
+/// The file of what was learned about the image, mapped. 0 if there can't be one.
+fn learned(s: &Mac, fd: u64, name: u64, length: u64) -> u64 {
+    let mut b = Buffer::new(s);
+    b.bytes(name, length);
+    b.text(b"-used");
+    let file = host::openat(fd, b.ended(), O_BOTH, 0x1A4) & 0xFFFFFFFF;
+    if file == 0xFFFFFFFF { return 0; }
+    let stat = scratch(s, 144);
+    let size = if host::fstat(file, stat) & 0xFFFFFFFF == 0 { peek(stat + 96) } else { 0 };
+    // It has holes where nothing was written yet, so its size costs nothing.
+    let good = size == USED_FILE || host::ftruncate(file, USED_FILE) & 0xFFFFFFFF == 0;
+    let map = if good { host::mmap(0, USED_FILE, READ_AND_WRITE, SHARED_MAP, file, 0) } else { 0xFFFFFFFFFFFFFFFF };
+    host::close(file);
+    if map >= 0xFFFFFFFFFFFFF000 { return 0; }
+    if peek(map) != USED_MAGIC { poke(map + USED_COUNT, 0); poke(map + USED_BUILT, 0); poke(map + USED_NOTED, 0); poke(map, USED_MAGIC); }
+    map
+}
+fn grown(map: u64) -> bool {
+    let (noted, built) = (peek(map + USED_NOTED), peek(map + USED_BUILT));
+    peek(map + USED_COUNT) <= MOST_USED && built <= noted && noted - built >= WORTH
+}
+/// From now on, what is translated of the image is noted. Gives whether enough was learned before.
+fn follow(s: &Mac, fd: u64, name: u64, length: u64, m: u64) -> bool {
+    let map = learned(s, fd, name, length);
+    if map == 0 { return false; }
+    let much = grown(map);
+    if host::x86_learn(s.thread, peek(m + module::BASE), peek(m + module::SIZE), map, USED_FILE) == 0 { host::munmap(map, USED_FILE); }
+    much
+}
+/// Whether this process is the one that translates the image: until it ends, others get no for an answer.
+fn mine(s: &Mac, fd: u64, name: u64, length: u64) -> bool {
+    let mut b = Buffer::new(s);
+    b.bytes(name, length);
+    b.text(b"-busy");
+    let file = host::openat(fd, b.ended(), O_BOTH, 0x1A4) & 0xFFFFFFFF;
+    // LOCK_EX and LOCK_NB. The file stays open.
+    file != 0xFFFFFFFF && host::flock(file, 6) & 0xFFFFFFFF == 0
 }
 
 /// MAST_TRANSLATIONS_SAY tells what was taken, refused or missing, for tests: what, for which image, whether it
@@ -248,7 +333,8 @@ pub fn loaded_later(s: &Mac, from: u64) {
         i += 1;
         if !own_module(m) { continue; }
         let Some((name, length)) = key(s, m) else { continue; };
-        if secret != 0 && take(s, fd, secret, name, length, m) { continue; }
+        let taken = secret != 0 && take(s, fd, secret, name, length, m);
+        if !follow(s, fd, name, length, m) && taken { continue; }
         // The paths of those that missed, in UTF-8, apart by |, which no path of Windows has.
         if missed { also.byte(124); }
         let (at, n, _) = crate::text::narrow(s, crate::text::UTF8, module::full_path(m), 63);
@@ -283,15 +369,48 @@ pub fn make(s: &Mac) -> u64 {
     let secret = secret(s);
     if secret == 0 { host::close(fd); return 1; }
     let count = s.p(MODULE_COUNT);
+    // What is this process's to do: 1 now, 2 after a while.
+    let work = mac::large(24 * (count + 1));
+    let waited = host::getenv(words(s, b"MAST_TRANSLATE_WAIT"));
+    let at_once = waited != 0 && peek8(waited) != 0;
+    let mut later = false;
     let mut i = 0u64;
     while i < count {
         let m = module::nth(s, i);
+        let e = work + 24 * i;
         i += 1;
         if !own_module(m) { continue; }
         let Some((name, length)) = key(s, m) else { continue; };
         let probe = host::openat(fd, name, O_READ | 0x1000000, 0) & 0xFFFFFFFF;
-        if probe != 0xFFFFFFFF { host::close(probe); continue; }
-        write(s, fd, secret, m, name, length);
+        let there = probe != 0xFFFFFFFF;
+        if there { host::close(probe); }
+        let map = learned(s, fd, name, length);
+        let much = map != 0 && grown(map);
+        if map != 0 { host::munmap(map, USED_FILE); }
+        if (there && !much) || !mine(s, fd, name, length) { continue; }
+        poke(e, 1); poke(e + 8, name); poke(e + 16, length);
+        // Another may have done it before this one had the lock.
+        let probe = host::openat(fd, name, O_READ | 0x1000000, 0) & 0xFFFFFFFF;
+        if probe != 0xFFFFFFFF { host::close(probe); }
+        if probe == 0xFFFFFFFF || at_once { write(s, fd, secret, m, name, length); }
+        later = true;
+    }
+    if later && !at_once {
+        let time = scratch(s, 16);
+        poke(time, WAIT);
+        poke(time + 8, 0);
+        host::nanosleep(time, 0);
+        i = 0;
+        while i < count {
+            let e = work + 24 * i;
+            if peek(e) != 0 {
+                let map = learned(s, fd, peek(e + 8), peek(e + 16));
+                let much = map != 0 && grown(map);
+                if map != 0 { host::munmap(map, USED_FILE); }
+                if much { write(s, fd, secret, module::nth(s, i), peek(e + 8), peek(e + 16)); }
+            }
+            i += 1;
+        }
     }
     host::close(fd);
     0
@@ -300,10 +419,22 @@ pub fn make(s: &Mac) -> u64 {
 fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
     let (base, size) = (peek(m + module::BASE), peek(m + module::SIZE));
     let image = pe::Image { base, size };
-    let starts = mac::large(8 * MOST_STARTS);
+    let starts = mac::large(8 * (MOST_STARTS + MOST_USED));
     let mut n = 0u64;
+    // What programs were seen to run comes first.
+    let used = learned(s, fd, name, length);
+    let taken = if used == 0 || peek(used + USED_COUNT) > MOST_USED { 0 } else { peek(used + USED_COUNT) };
+    let noted = if taken == 0 { 0 } else { peek(used + USED_NOTED) };
+    let mut k = 0u64;
+    while k < taken {
+        let place = peek32(used + USED + 4 * k);
+        if place != 0 { poke(starts + 8 * n, base + place); n += 1; }
+        k += 1;
+    }
+    let known = n;
+    let most = known + MOST_STARTS;
     let entry = peek(m + module::ENTRY);
-    if entry != 0 { poke(starts, entry); n = 1; }
+    if entry != 0 { poke(starts + 8 * n, entry); n += 1; }
     // Every function that the image exports, and every one that has unwind data.
     let (exports, export_size) = image.directory(s, 0);
     if exports != 0 {
@@ -312,7 +443,7 @@ fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
         if count != 0 {
             if let Ok(rvas) = image.at(s, table, 4 * count) {
                 let mut k = 0u64;
-                while k < count && n < MOST_STARTS {
+                while k < count && n < most {
                     let rva = peek32(rvas + 4 * k);
                     // A forwarder's is in the directory: it is a name, and no code.
                     if rva != 0 && (rva < exports || rva >= exports + export_size) { poke(starts + 8 * n, base + rva); n += 1; }
@@ -325,18 +456,22 @@ fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
     if functions != 0 {
         if let Ok(table) = image.at(s, functions, function_size) {
             let mut k = 0u64;
-            while k < function_size / 12 && n < MOST_STARTS { poke(starts + 8 * n, base + peek32(table + 12 * k)); n += 1; k += 1; }
+            while k < function_size / 12 && n < most { poke(starts + 8 * n, base + peek32(table + 12 * k)); n += 1; k += 1; }
         }
     }
     let at = mac::large(MOST_FILE);
-    let written = host::x86_ahead(s.thread, starts, n, base, base + size, at + PAYLOAD, MOST_FILE - PAYLOAD);
-    host::munmap(starts, 8 * MOST_STARTS);
+    let what = scratch(s, 56);
+    poke(what, starts); poke(what + 8, n); poke(what + 16, known);
+    poke(what + 24, base); poke(what + 32, base + size);
+    poke(what + 40, at + PAYLOAD); poke(what + 48, MOST_FILE - PAYLOAD);
+    let written = host::x86_ahead(s.thread, what);
+    host::munmap(starts, 8 * (MOST_STARTS + MOST_USED));
     if written != 0 {
         let total = PAYLOAD + written;
         poke(at, MAGIC);
         poke(at + NAME, length);
         copy(at + NAME + 8, name, length);
-        tag(secret, at, total, at + TAG);
+        tag(secret, at, PAYLOAD + peek(at + PAYLOAD + INDEX), at + TAG);
         // Written under another name and then renamed, so that no one reads half a file.
         let mut b = Buffer::new(s);
         b.bytes(name, length);
@@ -352,9 +487,13 @@ fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
                 done += k;
             }
             host::close(file);
-            if done == total { host::renameat(fd, part, fd, name); } else { host::unlinkat(fd, part, 0); }
+            if done == total {
+                host::renameat(fd, part, fd, name);
+                if used != 0 { poke(used + USED_BUILT, noted); }
+            } else { host::unlinkat(fd, part, 0); }
         }
     }
+    if used != 0 { host::munmap(used, USED_FILE); }
     host::munmap(at, MOST_FILE);
 }
 
@@ -382,6 +521,21 @@ pub fn start_translating(s: &Mac, arguments: u64, environment: u64, also: u64) {
     let attributes = scratch(s, 8);
     let id = scratch(s, 8);
     host::posix_spawnattr_init(attributes);
+    // Nothing that is open here stays open there, or whoever reads what this program writes would wait for the
+    // translator too. Only one that is waited for, or is to say what it does, writes where this one does.
+    host::posix_spawnattr_setflags(attributes, CLOSE_ALL);
+    let waited = host::getenv(words(s, b"MAST_TRANSLATE_WAIT"));
+    let wait = waited != 0 && peek8(waited) != 0;
+    let actions = scratch(s, 8);
+    let null = words(s, b"/dev/null");
+    let says = wait || host::getenv(words(s, b"MAST_TRANSLATIONS_SAY")) != 0;
+    host::posix_spawn_file_actions_init(actions);
+    let mut i = 0u64;
+    while i < 3 {
+        if says && i != 0 && host::fcntl(i, 1, 0) & 0xFFFFFFFF != 0xFFFFFFFF { host::posix_spawn_file_actions_addinherit_np(actions, i); }
+        else { host::posix_spawn_file_actions_addopen(actions, i, null, 2, 0); }
+        i += 1;
+    }
     host::posix_spawnattr_set_4k_page_size_np(attributes);
     // QOS_CLASS_UTILITY.
     host::posix_spawnattr_set_qos_class_np(attributes, 0x11);
@@ -390,10 +544,10 @@ pub fn start_translating(s: &Mac, arguments: u64, environment: u64, also: u64) {
     let room = scratch(s, 8);
     poke(room, 1024);
     let started = host::_NSGetExecutablePath(path, room) & 0xFFFFFFFF == 0
-        && host::posix_spawn(id, path, 0, attributes, a.at, e.at) & 0xFFFFFFFF == 0;
+        && host::posix_spawn(id, path, actions, attributes, a.at, e.at) & 0xFFFFFFFF == 0;
     host::posix_spawnattr_destroy(attributes);
-    let wait = host::getenv(words(s, b"MAST_TRANSLATE_WAIT"));
-    if started && wait != 0 && peek8(wait) != 0 {
+    host::posix_spawn_file_actions_destroy(actions);
+    if started && wait {
         let status = scratch(s, 8);
         host::waitpid(peek32(id), status, 0);
     }

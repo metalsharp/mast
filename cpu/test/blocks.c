@@ -266,9 +266,9 @@ int main(void) {
                 high = DATA + BY + 0x1000;
             }
             uint64_t start = low;
-            uint64_t size = x86_ahead(two, &start, 1, low, high, saved, sizeof saved);
+            uint64_t size = translate_ahead(two, &start, 1, low, high, saved, sizeof saved, 0);
             x86_forget(two, CODE, 0x1000);
-            if (size != 0) loaded += x86_load(two, saved, size, CODE);
+            if (size != 0) loaded += load_all(two, (const uint64_t *)saved, CODE);
         }
         if (each) { if (x86_translated(two, 1) == 0) slow++; else fast++; }
         uint64_t stop2;

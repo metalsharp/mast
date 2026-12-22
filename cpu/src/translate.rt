@@ -169,6 +169,44 @@ fn run_of(cpu: Cpu, insn: &Insn) -> u64 {
     n
 }
 
+/// The kinds of checks: for 1 to 32 bytes, to read, to write, and to do both. T finds them that far from its exits.
+pub const CHECK_KINDS: u64 = 18;
+pub const CHECKS: u64 = 360;
+fn check_kind(size: u64, need: u64) -> u64 { size.wrapping_mul(3).wrapping_add(need).wrapping_sub(1) }
+
+/// The code of a check, which 64-bit code calls before each access: whether the table of pages allows it for the
+/// bytes at AT, all in one page that is neither a guard page nor the clocks', and that has no translated code if they
+/// are written. T1 is 0 then. T2 changes, and the flags stay. One copy of it, as programs have so many accesses that
+/// the checks would be most of the code.
+pub fn put_check(c: &mut Code, kind: u64) {
+    let (size, need) = (kind / 3, (kind % 3).wrapping_add(1));
+    c.put(lsr_imm(true, T1, AT, 47));
+    let far = c.here();
+    c.put(0);
+    c.put(memory(3, LOAD, T1, STATE, PAGES));
+    c.put(lsr_imm(true, T2, AT, 32));
+    c.put(memory_indexed(3, LOAD, T1, T1, T2));
+    let nothing = c.here();
+    c.put(0);
+    c.put(extract(true, false, T2, AT, 12, 20));
+    c.put(memory_indexed(0, LOAD, T1, T1, T2));
+    c.put(movz(true, false, T2, need | GUARD | CLOCKS | if need & WRITE != 0 { CODE } else { 0 }, 0));
+    c.put(logic(true, AND, false, T1, T1, T2, LSL, 0));
+    c.put(add_sub_imm(true, true, false, T1, T1, need, false));
+    if size != 0 {
+        c.put(extract(true, false, T2, AT, 0, 12));
+        c.put(add_sub_imm(true, false, false, T2, T2, (1u64 << (size as u32)) - 1, false));
+        c.put(logic(true, ORR, false, T1, T1, T2, LSR, 12));
+    }
+    // ret
+    c.put(0xD65F03C0);
+    let no = c.here();
+    c.put(movz(true, false, T1, 1, 0));
+    c.put(0xD65F03C0);
+    patch(far, branch_zero(far, no, T1, true));
+    patch(nothing, branch_zero(nothing, no, T1, false));
+}
+
 impl T {
     pub fn new(at: u64, end: u64, exits: u64) -> T {
         T { c: Code { at: at, end: end }, exits: exits, sites: [0u64; 160], rips: [0u64; 160], kinds: [0u64; 160], stacks: [0u64; 160], lasts: [0u64; 160], stubs: 0, targets: [0u64; 4], target_count: 0, fail: false, ended: 0,
@@ -455,25 +493,10 @@ impl T {
     pub fn check(&mut self, insn: &Insn, size: u64, need: u64) {
         let rip = insn.at;
         if insn.low { self.low_check(rip, 1u64 << (size as u32), need); return; }
-        self.put(lsr_imm(true, T1, AT, 47));
+        let at = self.c.here();
+        let to = unsafe { core::operations::load(self.exits.wrapping_add(CHECKS).wrapping_add(check_kind(size, need) << 3) as usize as *const u64) };
+        self.put(branch(at, to, true));
         self.slow_zero(T1, true, rip);
-        self.put(memory(3, LOAD, T1, STATE, PAGES));
-        self.put(lsr_imm(true, T2, AT, 32));
-        self.put(memory_indexed(3, LOAD, T1, T1, T2));
-        self.slow_zero(T1, false, rip);
-        self.put(extract(true, false, T2, AT, 12, 20));
-        self.put(memory_indexed(0, LOAD, T1, T1, T2));
-        let bits = need | GUARD | CLOCKS | if need & WRITE != 0 { CODE } else { 0 };
-        self.put(movz(true, false, T2, bits, 0));
-        self.put(logic(true, AND, false, T1, T1, T2, LSL, 0));
-        self.put(add_sub_imm(true, true, false, T1, T1, need, false));
-        self.slow_zero(T1, true, rip);
-        if size != 0 {
-            self.put(extract(true, false, T2, AT, 0, 12));
-            self.put(add_sub_imm(true, false, false, T2, T2, (1u64 << (size as u32)) - 1, false));
-            self.put(lsr_imm(true, T2, T2, 12));
-            self.slow_zero(T2, true, rip);
-        }
     }
 
     /// Goes to the interpreter unless MXCSR masks every exception and rounds to the nearest. Then the host's
@@ -674,11 +697,15 @@ fn sets_all_flags(insn: &Insn) -> bool {
 /// instructions, by one that sets them all, with only moves between registers before it. Nothing between can fault,
 /// so an exception's context never has flags that were left out; nor can the guest look between, as a block stops
 /// only at its start.
-fn flags_dead(cpu: Cpu, insn: &Insn) -> bool {
+fn flags_dead(cpu: Cpu, insn: &Insn, after: &mut Insn) -> bool {
+    // It matters only to what sets flags.
+    if insn.op == ops::MOV || insn.op == ops::EXTEND || insn.op == ops::PUSH || insn.op == ops::POP || insn.op >= ops::FXSAVE || flag_free(insn) { return false; }
     let mut pc = insn.next;
     let mut n = 0u64;
     while n < 6 {
         let next = match decode_at(cpu, pc) { Ok(i) => i, Err(_) => return false };
+        // The first is what the block has next.
+        if n == 0 { *after = next; }
         // On the page of `insn`, so that code written there takes this block's translation away as well.
         if (next.next.wrapping_sub(1) >> 12) != (insn.at >> 12) { return false; }
         if sets_all_flags(&next) { return true; }
@@ -2217,6 +2244,8 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
     let start = t.c.here();
     let mut pc = rip;
     let mut count = 0u64;
+    // The next instruction, if `flags_dead` had to look at it.
+    let mut after = crate::decode::BLANK;
     t.mxcsr_plain = false;
     t.low = cpu.narrow();
     t.all_lost();
@@ -2228,7 +2257,7 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
     t.to_stub(branch_zero(0, 0, 16, true), rip, EXIT_SAFEPOINT);
     loop {
         if !t.c.room(ROOM) || t.stubs + 18 > MOST_STUBS { t.settle(); t.leave(pc, EXIT_BRANCH); break; }
-        let insn = match decode_at(cpu, pc) { Ok(insn) => insn, Err(_) => {
+        let insn = match if count != 0 && after.at == pc && after.op != ops::INVALID { Ok(after) } else { decode_at(cpu, pc) } { Ok(insn) => insn, Err(_) => {
             if count == 0 { t.c.at = start; t.stubs = 0; return 0; }
             t.settle();
             t.leave(pc, EXIT_INTERPRET);
@@ -2251,7 +2280,7 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
         let mark = t.c.here();
         let stubs = t.stubs;
         let (plain, stack) = (t.mxcsr_plain, t.stack);
-        t.flags_dead = flags_dead(cpu, &insn);
+        t.flags_dead = flags_dead(cpu, &insn, &mut after);
         if t.low {
             t.at_place = NOWHERE;
             t.steady = insn.op == ops::MOV || insn.op == ops::ALU || insn.op == ops::UNARY || insn.op == ops::LEA || insn.op == ops::PUSH || insn.op == ops::POP

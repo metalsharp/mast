@@ -375,6 +375,10 @@ _x86_host_writable:
 _x86_host_copy:
     b _memcpy
 
+.globl _x86_host_digest
+_x86_host_digest:
+    b _CC_SHA256
+
 .globl _x86_host_flush
 _x86_host_flush:
     b _sys_icache_invalidate

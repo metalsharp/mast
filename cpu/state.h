@@ -65,9 +65,20 @@ uint64_t x86_run(uint64_t *state, uint64_t count);
 uint64_t x86_translated(uint64_t *state, uint64_t count);
 // Translates an image's code ahead of running it, from `count` addresses and what direct branches reach, into
 // `out`. How many bytes, or 0. x86_load copies such blocks into the code cache for an image at `low`.
-uint64_t x86_ahead(uint64_t *state, const uint64_t *starts, uint64_t count, uint64_t low, uint64_t high, void *out,
-                   uint64_t size);
-uint64_t x86_load(uint64_t *state, const void *at, uint64_t size, uint64_t low);
+// The first `first` of the addresses are known to be run. `what` has these seven in this order.
+uint64_t x86_ahead(uint64_t *state, const uint64_t *what);
+static inline uint64_t translate_ahead(uint64_t *state, const uint64_t *starts, uint64_t count, uint64_t low, uint64_t high,
+                                       void *out, uint64_t size, uint64_t first) {
+    uint64_t what[] = {(uint64_t)starts, count, first, low, high, (uint64_t)out, size};
+    return x86_ahead(state, what);
+}
+uint64_t x86_load(uint64_t *state, const void *at, uint64_t size, uint64_t low, const void *blocks, uint64_t bytes);
+// Blocks that have to be translated in the image of `extent` bytes at `low` are noted in the `size` bytes at `at`.
+uint64_t x86_learn(uint64_t *state, uint64_t low, uint64_t extent, void *at, uint64_t size);
+// All of what x86_ahead wrote.
+static inline uint64_t load_all(uint64_t *state, const uint64_t *file, uint64_t low) {
+    return x86_load(state, file, file[4], low, (const char *)file + file[4], file[5]);
+}
 uint64_t x86_version(void);
 // For tests: the arm64 words of the template of the instruction at RIP, at `to`. How many bytes, or 0.
 uint64_t x86_template(uint64_t *state, uint32_t *to, uint64_t size);

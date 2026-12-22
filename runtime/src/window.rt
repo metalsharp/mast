@@ -185,6 +185,8 @@ pub const F_FOREIGN: u64 = 1 << 25;
 pub const F_REMOTE: u64 = 1 << 26;
 /// The program took the caption's place for its own, by its answer to WM_NCCALCSIZE: the Mac's window has no title bar.
 pub const F_OWN_FRAME: u64 = 1 << 27;
+/// The window follows the mouse, see `drag`.
+pub const F_DRAGGED: u64 = 1 << 28;
 pub const F_PENDING: u64 = F_SIZE | F_MOVE | F_ACTIVATE | F_DEACTIVATE | F_MINIMIZE | F_RESTORE;
 
 // A class's record.
@@ -1896,6 +1898,25 @@ pub fn window_at<S: Sys>(s: &S, w: u64, x: i64, y: i64, skip_disabled: bool) -> 
     }
     w
 }
+/// What is under the window `w` at a point of the screen, of the same thread's: a sibling behind it, or its parent.
+/// 0 if there is nothing.
+fn beneath<S: Sys>(s: &S, w: u64, x: i64, y: i64) -> u64 {
+    if top_level(s, w) { return 0; }
+    let parent = peek(w + W_PARENT);
+    if parent == 0 { return 0; }
+    let (cx, cy) = client_origin(s, parent);
+    let mine = |u: u64| peek(u + W_THREAD) == peek(w + W_THREAD) && !crate::foreign::is(u);
+    let mut c = peek(w + W_NEXT);
+    while c != 0 {
+        let style = peek(c + W_STYLE);
+        if style & WS_VISIBLE != 0 && style & WS_DISABLED == 0 && !transparent(c) && rect_in_parent(c).has(x - cx, y - cy) {
+            let u = window_at(s, c, x, y, true);
+            if mine(u) { return u; }
+        }
+        c = peek(c + W_NEXT);
+    }
+    if mine(parent) { parent } else { 0 }
+}
 /// Static controls without SS_NOTIFY let the mouse through, as their WM_NCHITTEST's HTTRANSPARENT does. So do
 /// group boxes.
 fn transparent(w: u64) -> bool {
@@ -2659,7 +2680,7 @@ fn translate<S: Sys>(s: &S, to: u64) -> Result<bool, Fault> {
     let mut above = if capture == 0 { target } else { 0 };
     while above != 0 { if peek(above + W_STYLE) & WS_DISABLED != 0 { return Ok(false); } above = peek(above + W_PARENT); }
     if crate::foreign::is(target) { crate::foreign::input(s, target, message, peek(p + 16), peek(p + 24), 0); return Ok(false); }
-    let h = handle(target);
+    let (mut target, mut h) = (target, handle(target));
     // TrackMouseEvent's WM_MOUSELEAVE when the mouse goes to another window.
     let tracked = peek(i + I_TRACKED);
     if tracked != 0 && tracked != target && record(s, handle(tracked)) != 0 {
@@ -2673,8 +2694,19 @@ fn translate<S: Sys>(s: &S, to: u64) -> Result<bool, Fault> {
         poke(p + 24, pack(x, y));
         return Ok(true);
     }
-    let hit = if capture != 0 { 1 } else { signed32(send(s, target, WM_NCHITTEST, 0, pack(x, y))?) };
+    let mut hit = if capture != 0 { 1 } else { signed32(send(s, target, WM_NCHITTEST, 0, pack(x, y))?) };
     if record(s, h) == 0 { return Ok(false); }
+    // HTTRANSPARENT: the thread's window under it there is asked instead. A page in a window says it so where the
+    // window is to be moved by.
+    while capture == 0 && hit == 0xFFFFFFFFFFFFFFFF {
+        let under = beneath(s, target, x, y);
+        if under == 0 { break; }
+        target = under;
+        h = handle(target);
+        if peek(target + W_STYLE) & WS_DISABLED != 0 { return Ok(false); }
+        hit = signed32(send(s, target, WM_NCHITTEST, 0, pack(x, y))?);
+        if record(s, h) == 0 { return Ok(false); }
+    }
     let mut kind = message;
     // Double clicks only to classes that ask for them.
     if (kind == 0x203 || kind == 0x206 || kind == 0x209 || kind == 0x20D) && peek(peek(target + W_CLASS) + C_STYLE) & 8 == 0 { kind -= 2; }
@@ -2770,7 +2802,13 @@ fn on_event<S: Sys>(s: &S, kind: u64, id: u64, a: u64, b: u64, c: u64, d: u64) {
             // a: 0 move, 1 to 3 down, 4 to 6 up, 7 to 9 double; 10 to 12 the fourth button down, up and double, 13
             // to 15 the fifth; b, c: the surface's point; d: modifiers.
             let t = title_of(s, w);
-            let (sx, sy) = (signed32(b) as i64 + peek(w + W_X) as i64, signed32(c) as i64 + peek(w + W_Y) as i64 + t);
+            let (mut sx, mut sy) = (signed32(b) as i64 + peek(w + W_X) as i64, signed32(c) as i64 + peek(w + W_Y) as i64 + t);
+            // While the window follows the mouse, its place here and the one that the point is from may differ. The upper
+            // half of d has what makes the point one of the screen.
+            if d >> 63 != 0 && peek(w + W_FLAGS) & F_DRAGGED != 0 {
+                sx = signed32(b) as i64 + ((d >> 32) & 0xFFFF) as i64 - 0x8000;
+                sy = signed32(c) as i64 + ((d >> 48) & 0x7FFF) as i64 - 0x4000;
+            }
             poke(i + I_CURSOR_X, sx as u64);
             poke(i + I_CURSOR_Y, sy as u64);
             let quiet = crate::rawinput::no_legacy(s, 2);

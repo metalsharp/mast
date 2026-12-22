@@ -41,14 +41,31 @@ for program in work.exe changes.exe; do
   grep -q "blocks from the translation cache" "$out/said.txt" || { echo "$program: nothing came from the cache"; cat "$out/said.txt"; exit 1; }
   echo "$program: $(sed 's/^mast: //' "$out/said.txt"), the same output"
 done
-# One bit of each file's code changed.
-for file in "$MAST_TRANSLATIONS"/*-v*; do
-  python3 -I -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); b[-64] ^= 1; open(p, "wb").write(b)' "$file"
-done
+# One bit of each file changed: of a block, which is then translated instead, and of the table, which the tag covers.
+change() { # what of it
+  for file in "$MAST_TRANSLATIONS"/*; do
+    case "$file" in *-used|*-busy) continue ;; esac
+    python3 -I - "$file" "$1" <<'EOF'
+import struct, sys
+p, what = sys.argv[1:]
+b = bytearray(open(p, "rb").read())
+table = 208 + 64
+if what == "table": b[table + 16] ^= 1
+else:
+    blocks = 208 + struct.unpack_from("<Q", b, 208 + 32)[0]
+    for i in range(blocks, len(b), 16): b[i] ^= 1
+open(p, "wb").write(b)
+EOF
+  done
+}
+change blocks
+MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/changes.exe" > "$out/cached.txt" 2> "$out/said.txt"
+cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "changes.exe: the output with changed blocks differs"; exit 1; }
+change table
 MAST_TRANSLATE_WAIT=1 MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/changes.exe" > "$out/cached.txt" 2> "$out/said.txt"
 grep -q "failed its check" "$out/said.txt" || { echo "a changed translation was not refused"; cat "$out/said.txt"; exit 1; }
 cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "changes.exe: the output after a refused file differs"; exit 1; }
-echo "translation cache: a changed file is refused, and the program runs the same"
+echo "translation cache: a changed block or file is refused, and the program runs the same"
 
 # An image moved from the base it was translated at: shift.dll, translated where it prefers to be when moved_a.exe
 # loads it, and taken from the cache by moved_b.exe, where blocker.dll has that base first.
