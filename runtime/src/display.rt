@@ -17,7 +17,7 @@ use crate::window;
 use crate::window::*;
 
 const UI_FULL: u64 = 36;
-const UI_MODE: u64 = 37;
+pub const UI_MODE: u64 = 37;
 
 const SUCCESSFUL: u64 = 0;
 const BADMODE: u64 = 0xFFFFFFFE;
@@ -28,10 +28,10 @@ const BADPARAM: u64 = 0xFFFFFFFB;
 
 /// One of the display's modes, or with a number past them all the one it has: width, height, refresh rate and whether it
 /// shows HDR, and how many modes there are.
-fn mode<S: Sys>(s: &S, which: u64) -> ([u64; 4], u64) {
+fn mode<S: Sys>(s: &S, which: u64, number: u64) -> ([u64; 4], u64) {
     let b = scratch(s, 32);
     fill(b, 0, 32);
-    let n = s.ui(UI_MODE, which, b, 0, 0, 0, 0);
+    let n = s.ui(UI_MODE, which, b, number, 0, 0, 0);
     if n == 0 {
         let (w, h) = window::screen_size(s);
         return ([w as u64, h as u64, 60, 0], 1);
@@ -42,7 +42,7 @@ fn mode<S: Sys>(s: &S, which: u64) -> ([u64; 4], u64) {
 pub fn refresh_rate<S: Sys>(s: &S) -> u64 { current(s)[2] }
 /// The mode that the program's screen has now.
 fn current<S: Sys>(s: &S) -> [u64; 4] {
-    let (own, _) = mode(s, 0xFFFFFFFFFFFFFFFF);
+    let (own, _) = mode(s, 0xFFFFFFFFFFFFFFFF, 0);
     let (w, h) = window::screen_size(s);
     let asked = s.p(DISPLAY_RATE);
     [w as u64, h as u64, if asked != 0 { asked } else { own[2] }, own[3]]
@@ -63,19 +63,23 @@ const DM_FLAGS: u64 = 0x200000;
 const DM_RATE: u64 = 0x400000;
 const DM_FIXED: u64 = 0x20000000;
 
-/// Whether a device's name is the one display's, or none.
-fn ours<S: Sys>(s: &S, name: u64, narrow: bool) -> Result<bool, Fault> {
-    if name == 0 { return Ok(true); }
-    let n = if narrow { crate::text::widen(s, 0, s.span(name, s.length(name, 1)? + 1, READ)?, s.length(name, 1)?).0 } else { s.wide(name)? };
-    Ok(n.is(b"\\\\.\\DISPLAY1") || n.is(b"DISPLAY1"))
+/// The program's text, wide.
+pub fn text_of<S: Sys>(s: &S, name: u64, narrow: bool) -> Result<crate::own::Wide, Fault> {
+    if narrow { Ok(crate::text::widen(s, 0, s.span(name, s.length(name, 1)? + 1, READ)?, s.length(name, 1)?).0) } else { s.wide(name) }
+}
+/// The number of the display with a name, the primary's for none.
+fn ours<S: Sys>(s: &S, name: u64, narrow: bool) -> Result<Option<u64>, Fault> {
+    if name == 0 { return Ok(Some(0)); }
+    let n = text_of(s, name, narrow)?;
+    Ok(crate::monitors::named(s, n))
 }
 fn settings<S: Sys>(s: &S, name: u64, which: u64, to: u64, narrow: bool) -> Answer {
-    if to == 0 || !ours(s, name, narrow)? { set_last_error(s, 87); return Ok(0); }
+    let number = match ours(s, name, narrow)? { Some(n) if to != 0 => n, _ => { set_last_error(s, 87); return Ok(0); } };
     let p = places(narrow);
     let which = which & 0xFFFFFFFF;
     // ENUM_CURRENT_SETTINGS and ENUM_REGISTRY_SETTINGS.
-    let m = if which == 0xFFFFFFFF { current(s) } else if which == 0xFFFFFFFE { mode(s, 0xFFFFFFFFFFFFFFFF).0 } else {
-        let (m, n) = mode(s, which);
+    let m = if which == 0xFFFFFFFF && number == 0 { current(s) } else if which >= 0xFFFFFFFE { mode(s, 0xFFFFFFFFFFFFFFFF, number).0 } else {
+        let (m, n) = mode(s, which, number);
         if which >= n { return Ok(0); }
         m
     };
@@ -91,6 +95,9 @@ fn settings<S: Sys>(s: &S, name: u64, which: u64, to: u64, narrow: bool) -> Answ
     poke16(b + p.version + 2, 0x401);
     poke16(b + p.version + 4, room);
     poke32(b + p.fields, DM_POSITION | DM_ORIENTATION | DM_BITS | DM_WIDTH | DM_HEIGHT | DM_FLAGS | DM_RATE | DM_FIXED);
+    let (place, _, _) = crate::monitors::places(s, number);
+    poke32(b + p.position, place.l as u64);
+    poke32(b + p.position + 4, place.t as u64);
     poke16(b + p.bits - 2, 96);
     poke32(b + p.bits, 32);
     poke32(b + p.width, m[0]);
@@ -130,20 +137,20 @@ pub fn set_screen<S: Sys>(s: &S, w: u64, h: u64, rate: u64) -> Result<(), Fault>
     Ok(())
 }
 /// ChangeDisplaySettingsEx. Partial: colors always have 32 bits, though 16 and 24 can be asked for; the display turned,
-/// more than one display and settings that outlast the program aren't there.
+/// another mode for a display that isn't the primary and settings that outlast the program aren't there.
 fn change<S: Sys>(s: &S, name: u64, at: u64, flags: u64, narrow: bool) -> Answer {
-    if !ours(s, name, narrow)? { return Ok(BADPARAM); }
+    let number = match ours(s, name, narrow)? { Some(n) => n, None => return Ok(BADPARAM) };
     // CDS_UPDATEREGISTRY, TEST, FULLSCREEN, GLOBAL, SET_PRIMARY, VIDEOPARAMETERS, NORESET and RESET.
     if flags & 0xFFFFFFFF & !0x5000003F != 0 { return Ok(BADFLAGS); }
     let test = flags & 2 != 0;
     if at == 0 {
-        if !test { set_screen(s, 0, 0, 0)?; }
+        if !test && number == 0 { set_screen(s, 0, 0, 0)?; }
         return Ok(SUCCESSFUL);
     }
     let p = places(narrow);
     if s.r16(at + p.version + 4)? < p.rate + 4 { return Ok(BADPARAM); }
     let fields = s.r32(at + p.fields)?;
-    let now = current(s);
+    let now = if number == 0 { current(s) } else { mode(s, 0xFFFFFFFFFFFFFFFF, number).0 };
     let w = if fields & DM_WIDTH != 0 { s.r32(at + p.width)? } else { now[0] };
     let h = if fields & DM_HEIGHT != 0 { s.r32(at + p.height)? } else { now[1] };
     let rate = if fields & DM_RATE != 0 { s.r32(at + p.rate)? } else { 0 };
@@ -151,19 +158,21 @@ fn change<S: Sys>(s: &S, name: u64, at: u64, flags: u64, narrow: bool) -> Answer
     if bits != 32 && bits != 24 && bits != 16 && bits != 0 { return Ok(BADMODE); }
     if fields & DM_ORIENTATION != 0 && s.r32(at + p.position + 8)? != 0 { return Ok(BADMODE); }
     let mut found = false;
-    let (_, n) = mode(s, 0);
+    let (_, n) = mode(s, 0, number);
     let mut i = 0u64;
     while i < n && !found {
-        let (m, _) = mode(s, i);
+        let (m, _) = mode(s, i, number);
         // 0 and 1 stand for the display's default rate. 59 is what others call 60, and 143 is 144.
         found = m[0] == w && m[1] == h && (rate <= 1 || m[2] == rate || m[2] == rate + 1);
         i += 1;
     }
-    let (own, _) = mode(s, 0xFFFFFFFFFFFFFFFF);
+    let (own, _) = mode(s, 0xFFFFFFFFFFFFFFFF, number);
     let its_own = w == own[0] && h == own[1];
     if !found && !(its_own && rate <= 1) { return Ok(BADMODE); }
     // CDS_NORESET only writes it down.
     if test || flags & 0x10000000 != 0 { return Ok(SUCCESSFUL); }
+    // DISP_CHANGE_FAILED.
+    if number != 0 { return Ok(if its_own { SUCCESSFUL } else { 0xFFFFFFFF }); }
     if its_own { set_screen(s, 0, 0, 0)?; } else { set_screen(s, w, h, if rate <= 1 { 0 } else { rate })?; }
     Ok(SUCCESSFUL)
 }
@@ -176,7 +185,11 @@ pub fn ChangeDisplaySettingsExA<S: Sys>(s: &S, name: u64, at: u64, _window: u64,
 
 /// Tells the Mac whether a top-level window covers the program's screen: one without a frame that lies over all of it,
 /// or one that a bridge gave it, see `fill_screen`. A minimized one stays as it was.
-pub fn cover<S: Sys>(s: &S, w: u64) {
+pub fn cover<S: Sys>(s: &S, w: u64) { tell_cover(s, w, false); }
+/// The same before the window gets its new frame, if it covers the screen from now on: the Mac keeps an ordinary window
+/// below its menu bar, and the program would hear that it was moved there.
+pub fn cover_first<S: Sys>(s: &S, w: u64) { tell_cover(s, w, true); }
+fn tell_cover<S: Sys>(s: &S, w: u64, first: bool) {
     let slot = peek(w + W_SLOT);
     if slot == 0 { return; }
     let (style, ex, f) = (peek(w + W_STYLE), peek(w + W_EXSTYLE), peek(w + W_FLAGS));
@@ -187,7 +200,7 @@ pub fn cover<S: Sys>(s: &S, w: u64) {
     let covers = style & WS_VISIBLE != 0 && style & WS_CAPTION != WS_CAPTION && r.l <= 0 && r.t <= 0 && r.r >= sw && r.b >= sh
         && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | 0x80000 | 0x20) == 0 || f & F_FILLS != 0);
     let size = if covers { window::pack32(r.r - r.l, r.b - r.t) } else { 0 };
-    if peek(w + W_COVERS) == size { return; }
+    if peek(w + W_COVERS) == size || first && size == 0 { return; }
     poke(w + W_COVERS, size);
     s.ui(UI_FULL, slot, size, 0, 0, 0, 0);
 }
@@ -212,7 +225,8 @@ pub fn fill_screen<S: Sys>(s: &S, w: u64, on: bool, size: u64) -> Result<(), Fau
             poke(w + W_BEFORE, k);
         }
         if size != 0 {
-            let (ow, oh) = (mode(s, 0xFFFFFFFFFFFFFFFF).0[0], mode(s, 0xFFFFFFFFFFFFFFFF).0[1]);
+            let own = mode(s, 0xFFFFFFFFFFFFFFFF, 0).0;
+            let (ow, oh) = (own[0], own[1]);
             let (mw, mh) = (size & 0xFFFFFFFF, size >> 32);
             poke(peek(w + W_BEFORE) + 48, 1);
             if mw == ow && mh == oh { set_screen(s, 0, 0, 0)?; } else { set_screen(s, mw, mh, 0)?; }
@@ -240,34 +254,49 @@ pub fn fill_screen<S: Sys>(s: &S, w: u64, on: bool, size: u64) -> Result<(), Fau
     window::set_pos(s, w, after, x, y, cx, cy, SWP_FRAMECHANGED | SWP_NOACTIVATE, false)
 }
 
-// The display configuration: one path, from one source to one target.
+// The display configuration: for each display a path, from a source with its number to a target.
 
 /// The LUID of the GPU, the one that DXGI and Vulkan have for it.
 pub fn adapter<S: Sys>(s: &S) -> u64 { let b = scratch(s, 8); poke(b, 0); s.ui(UI_MODE, 0xFFFFFFFFFFFFFFFE, b, 0, 0, 0, 0); peek(b) }
 const TARGET: u64 = 256;
 pub fn GetDisplayConfigBufferSizes<S: Sys>(s: &S, _flags: u64, paths: u64, modes: u64) -> Answer {
     if paths == 0 || modes == 0 { return Ok(87); }
-    s.w32(paths, 1)?;
-    s.w32(modes, 2)?;
+    let n = crate::monitors::places(s, 0).2;
+    s.w32(paths, n)?;
+    s.w32(modes, 2 * n)?;
     Ok(0)
 }
 /// DISPLAYCONFIG_PATH_INFO has 72 bytes: the source to 20, the target to 68 and flags. DISPLAYCONFIG_MODE_INFO has 64.
 pub fn QueryDisplayConfig<S: Sys>(s: &S, _flags: u64, path_count: u64, paths: u64, mode_count: u64, modes: u64, topology: u64) -> Answer {
     if path_count == 0 || mode_count == 0 || paths == 0 || modes == 0 { return Ok(87); }
-    if s.r32(path_count)? < 1 || s.r32(mode_count)? < 2 { return Ok(122); }
-    let p = s.span(paths, 72, WRITE)?;
-    let m = s.span(modes, 128, WRITE)?;
-    let now = current(s);
+    let count = crate::monitors::places(s, 0).2;
+    if s.r32(path_count)? < count || s.r32(mode_count)? < 2 * count { return Ok(122); }
+    let p = s.span(paths, 72 * count, WRITE)?;
+    let m = s.span(modes, 128 * count, WRITE)?;
+    let mut i = 0u64;
+    while i < count { path(s, i, p + 72 * i, m + 128 * i); i += 1; }
+    s.w32(path_count, count)?;
+    s.w32(mode_count, 2 * count)?;
+    // DISPLAYCONFIG_TOPOLOGY_INTERNAL, or EXTEND.
+    s.want32(topology, if count > 1 { 4 } else { 1 })?;
+    Ok(0)
+}
+/// A display's path and its two modes, the target's and the source's.
+fn path<S: Sys>(s: &S, number: u64, p: u64, m: u64) {
+    let now = if number == 0 { current(s) } else { mode(s, 0xFFFFFFFFFFFFFFFF, number).0 };
+    let (place, _, _) = crate::monitors::places(s, number);
     fill(p, 0, 72);
     fill(m, 0, 128);
     poke(p, adapter(s));
-    poke32(p + 12, 1);
+    poke32(p + 8, number);
+    poke32(p + 12, 2 * number + 1);
     // In use.
     poke32(p + 16, 1);
     poke(p + 20, adapter(s));
-    poke32(p + 28, TARGET);
-    // The first of the modes; DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL; not turned; as it is.
-    poke32(p + 36, 0x80000000);
+    poke32(p + 28, TARGET + number);
+    poke32(p + 32, 2 * number);
+    // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, or DISPLAYPORT_EXTERNAL; not turned; as it is.
+    poke32(p + 36, if number == 0 { 0x80000000 } else { 10 });
     poke32(p + 40, 1);
     poke32(p + 44, 1);
     poke32(p + 48, now[2]);
@@ -278,7 +307,7 @@ pub fn QueryDisplayConfig<S: Sys>(s: &S, _flags: u64, path_count: u64, paths: u6
     poke32(p + 68, 1);
     // The target's mode: its signal.
     poke32(m, 2);
-    poke32(m + 4, TARGET);
+    poke32(m + 4, TARGET + number);
     poke(m + 8, adapter(s));
     poke(m + 16, now[0] * now[1] * now[2]);
     poke32(m + 24, now[1] * now[2]);
@@ -291,17 +320,16 @@ pub fn QueryDisplayConfig<S: Sys>(s: &S, _flags: u64, path_count: u64, paths: u6
     poke32(m + 52, now[1]);
     poke32(m + 56, 255);
     poke32(m + 60, 1);
-    // The source's: its size, 32 bits a pixel, at the corner.
+    // The source's: its size, 32 bits a pixel, at its display's corner.
     let m = m + 64;
     poke32(m, 1);
+    poke32(m + 4, number);
     poke(m + 8, adapter(s));
     poke32(m + 16, now[0]);
     poke32(m + 20, now[1]);
     poke32(m + 24, 4);
-    s.w32(path_count, 1)?;
-    s.w32(mode_count, 2)?;
-    s.want32(topology, 1)?;
-    Ok(0)
+    poke32(m + 28, place.l as u64);
+    poke32(m + 32, place.t as u64);
 }
 /// Partial: names, the preferred mode, HDR and how bright SDR's white is; other kinds of question aren't known.
 pub fn DisplayConfigGetDeviceInfo<S: Sys>(s: &S, at: u64) -> Answer {
@@ -309,10 +337,14 @@ pub fn DisplayConfigGetDeviceInfo<S: Sys>(s: &S, at: u64) -> Answer {
     let (kind, size) = (s.r32(at)?, s.r32(at + 4)?);
     if size < 20 { return Ok(87); }
     let b = s.span(at, size, WRITE)?;
-    let now = current(s);
+    // The low byte of a target's number is its display's.
+    let now = mode(s, 0xFFFFFFFFFFFFFFFF, s.r32(at + 16)? & 0xFF).0;
     match kind {
         // GET_SOURCE_NAME.
-        1 => { if size < 84 { return Ok(87); } fill(b + 20, 0, 64); let n = ascii(s, b"\\\\.\\DISPLAY1"); copy(b + 20, n.at, 2 * n.count); }
+        1 => {
+            let number = s.r32(at + 16)?;
+            if size < 84 || number >= crate::monitors::places(s, 0).2 { return Ok(87); }
+            fill(b + 20, 0, 64); let n = crate::monitors::device(s, number); copy(b + 20, n.at, 2 * n.count); }
         // GET_TARGET_NAME.
         2 => {
             if size < 420 { return Ok(87); }
@@ -328,7 +360,9 @@ pub fn DisplayConfigGetDeviceInfo<S: Sys>(s: &S, at: u64) -> Answer {
         // GET_TARGET_PREFERRED_MODE.
         3 => {
             if size < 76 { return Ok(87); }
-            let own = mode(s, 0xFFFFFFFFFFFFFFFF).0;
+            let number = s.r32(at + 16)? & 0xFF;
+            if number >= crate::monitors::places(s, 0).2 { return Ok(87); }
+            let own = mode(s, 0xFFFFFFFFFFFFFFFF, number).0;
             fill(b + 20, 0, 56);
             poke32(b + 20, own[0]); poke32(b + 24, own[1]);
             poke(b + 28, own[0] * own[1] * own[2]);
@@ -486,6 +520,10 @@ pub fn CloseTouchInputHandle<S: Sys>(s: &S, _h: u64) -> Answer { crate::k_base::
 pub fn RegisterPointerDeviceNotifications<S: Sys>(s: &S, h: u64, _range: u64) -> Answer { known(s, h) }
 pub fn GetPointerDevices<S: Sys>(s: &S, count: u64, _to: u64) -> Answer { if count == 0 { return crate::k_base::fail(s, 87); } s.w32(count, 0)?; Ok(1) }
 pub fn GetPointerDevice<S: Sys>(s: &S, _device: u64, _to: u64) -> Answer { crate::k_base::fail(s, 87) }
+/// Without pointer devices there is none that these could be asked of.
+pub fn GetPointerDeviceRects<S: Sys>(s: &S, _device: u64, _own: u64, _display: u64) -> Answer { crate::k_base::fail(s, 87) }
+pub fn GetPointerDeviceProperties<S: Sys>(s: &S, _device: u64, _count: u64, _to: u64) -> Answer { crate::k_base::fail(s, 87) }
+pub fn GetPointerDeviceCursors<S: Sys>(s: &S, _device: u64, _count: u64, _to: u64) -> Answer { crate::k_base::fail(s, 87) }
 pub fn GetPointerType<S: Sys>(s: &S, _id: u64, _to: u64) -> Answer { crate::k_base::fail(s, 87) }
 pub fn GetPointerInfo<S: Sys>(s: &S, _id: u64, _to: u64) -> Answer { crate::k_base::fail(s, 87) }
 pub fn GetPointerTouchInfo<S: Sys>(s: &S, _id: u64, _to: u64) -> Answer { crate::k_base::fail(s, 87) }

@@ -1,0 +1,366 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the installer knows of installed products, features and components. Mast keeps it in keys of its own, below
+//! `Software\Mast\Installer` of the machine: for each product the values that MsiGetProductInfo names and its features'
+//! states, for each upgrade code its products, and for each component its key path for each product. What other programs
+//! read, the keys below `Uninstall`, are written too, see `msi_install`.
+
+use crate::effects::*;
+use crate::msi::{self, BAD_PARAMETER, NO_MORE, give_text, text_in};
+use crate::msi_db::NOTHING;
+use crate::own::{Buffer, Wide, ascii, copy, scratch};
+use crate::registry;
+use crate::state::*;
+use crate::text;
+
+const BASE: &[u8] = b"\\Registry\\Machine\\Software\\Mast\\Installer\\";
+const UNKNOWN_PRODUCT: u64 = 1605;
+const UNKNOWN: u64 = 0xFFFFFFFF;
+const BAD_ARGUMENT: u64 = 0xFFFFFFFE;
+const PRODUCTS: &[u8] = b"Products";
+const UPGRADES: &[u8] = b"UpgradeCodes";
+const COMPONENTS: &[u8] = b"Components";
+
+fn place<S: Sys>(s: &S, kind: &[u8], code: Wide, below: &[u8]) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(BASE);
+    b.ascii(kind);
+    if code.count != 0 { b.unit(92); b.wide(code); }
+    if below.len() != 0 { b.unit(92); b.ascii(below); }
+    b.done()
+}
+/// A key of the 64-bit programs' part, whoever asks, or 0.
+fn key<S: Sys>(s: &S, kind: &[u8], code: Wide, below: &[u8]) -> u64 {
+    let old = s.t(KEY_VIEW);
+    s.set_t(KEY_VIEW, 0x100);
+    let k = registry::open(s, 0, place(s, kind, code, below)).unwrap_or(0);
+    s.set_t(KEY_VIEW, old);
+    k
+}
+fn made<S: Sys>(s: &S, kind: &[u8], code: Wide, below: &[u8]) -> u64 {
+    let old = s.t(KEY_VIEW);
+    s.set_t(KEY_VIEW, 0x100);
+    let k = match registry::create(s, 0, place(s, kind, code, below), false) { Ok((k, _)) => k, Err(_) => 0 };
+    s.set_t(KEY_VIEW, old);
+    k
+}
+/// A code as "{8-4-4-4-12}".
+pub fn is_code(w: Wide) -> bool {
+    if w.count != 38 || w.get(0) != 123 || w.get(37) != 125 { return false; }
+    for i in 1..37u64 {
+        let c = text::upper(w.get(i));
+        if i == 9 || i == 14 || i == 19 || i == 24 { if c != 45 { return false; } }
+        else if !((c >= 48 && c < 58) || (c >= 65 && c < 71)) { return false; }
+    }
+    true
+}
+pub fn set_text<S: Sys>(s: &S, k: u64, name: Wide, w: Wide) {
+    if k == 0 { return; }
+    let at = scratch(s, 2 * w.count + 2);
+    copy(at, w.at, 2 * w.count);
+    poke16(at + 2 * w.count, 0);
+    let _ = registry::set(s, k, name, 1, at, 2 * w.count + 2);
+}
+/// A value of a text of this key, or none.
+fn told<S: Sys>(s: &S, k: u64, name: Wide) -> Option<Wide> {
+    if k == 0 { return None; }
+    match registry::get(k, name) {
+        Ok(v) => { let (at, n) = (peek(v + registry::DATA), peek(v + registry::SIZE)); let mut b = Buffer::new(s); b.wide(Wide { at, count: n / 2 }.trim()); Some(b.done()) }
+        Err(_) => None,
+    }
+}
+fn nth_name<S: Sys>(s: &S, k: u64, i: u64) -> Option<Wide> {
+    if k == 0 { return None; }
+    match registry::nth_key(k, i) { Ok(c) => { let mut b = Buffer::new(s); b.wide(registry::name_of(c)); Some(b.done()) } Err(_) => None }
+}
+fn nth_value<S: Sys>(s: &S, k: u64, i: u64) -> Option<Wide> {
+    if k == 0 { return None; }
+    match registry::nth_value(k, i) { Ok(v) => { let mut b = Buffer::new(s); b.wide(registry::name_of(v)); Some(b.done()) } Err(_) => None }
+}
+
+// Of a product.
+
+pub fn installed<S: Sys>(s: &S, code: Wide) -> bool { is_code(code) && key(s, PRODUCTS, code, b"") != 0 }
+pub fn value<S: Sys>(s: &S, code: Wide, name: Wide) -> Option<Wide> { if !is_code(code) { return None; } told(s, key(s, PRODUCTS, code, b""), name) }
+pub fn set_value<S: Sys>(s: &S, code: Wide, name: Wide, w: Wide) { let k = made(s, PRODUCTS, code, b""); set_text(s, k, name, w); }
+/// A feature's state as it was left: INSTALLSTATE_LOCAL 3 and so on, or INSTALLSTATE_UNKNOWN.
+pub fn feature<S: Sys>(s: &S, code: Wide, name: Wide) -> u64 { match told(s, key(s, PRODUCTS, code, b"Features"), name) { Some(w) => text::number(w, 10).0, None => UNKNOWN } }
+pub fn set_feature<S: Sys>(s: &S, code: Wide, name: Wide, state: u64, parent: Wide) {
+    let k = made(s, PRODUCTS, code, b"Features");
+    let mut b = Buffer::new(s);
+    b.number(state, true);
+    let w = b.done();
+    set_text(s, k, name, w);
+    let k = made(s, PRODUCTS, code, b"Parents");
+    set_text(s, k, name, parent);
+}
+pub fn set_upgrade<S: Sys>(s: &S, upgrade: Wide, code: Wide) { let k = made(s, UPGRADES, upgrade, b""); set_text(s, k, code, NOTHING); }
+/// Forgets a product. Its components are given up one by one.
+pub fn forget<S: Sys>(s: &S, code: Wide) {
+    if !is_code(code) { return; }
+    if let Some(upgrade) = value(s, code, ascii(s, b"UpgradeCode")) {
+        let k = key(s, UPGRADES, upgrade, b"");
+        if k != 0 { let _ = registry::unset(s, k, code); if nth_value(s, k, 0) == None { let _ = registry::delete(s, k); } }
+    }
+    for part in [&b"Features"[..], &b"Parents"[..], &b""[..]].iter() { let k = key(s, PRODUCTS, code, part); if k != 0 { let _ = registry::delete(s, k); } }
+}
+
+// Of a component.
+
+/// Its key path for a product: a file, a folder with a backslash at its end, or "02:\..." and so on for the registry.
+pub fn component<S: Sys>(s: &S, id: Wide, product: Wide) -> Option<Wide> { if !is_code(id) { return None; } told(s, key(s, COMPONENTS, id, b""), product) }
+pub fn set_component<S: Sys>(s: &S, id: Wide, product: Wide, path: Wide) { if is_code(id) { let k = made(s, COMPONENTS, id, b""); set_text(s, k, product, path); } }
+pub fn drop_component<S: Sys>(s: &S, id: Wide, product: Wide) {
+    if !is_code(id) { return; }
+    let k = key(s, COMPONENTS, id, b"");
+    if k != 0 { let _ = registry::unset(s, k, product); if nth_value(s, k, 0) == None { let _ = registry::delete(s, k); } }
+}
+/// How many products besides this one have a component.
+pub fn others<S: Sys>(s: &S, id: Wide, product: Wide) -> u64 {
+    if !is_code(id) { return 0; }
+    let k = key(s, COMPONENTS, id, b"");
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while let Some(w) = nth_value(s, k, i) { if !text::same(w, product) { n += 1; } i += 1; }
+    n
+}
+pub fn nth_client<S: Sys>(s: &S, id: Wide, i: u64) -> Option<Wide> { nth_value(s, key(s, COMPONENTS, id, b""), i) }
+/// The products of an upgrade code.
+pub fn related<S: Sys>(s: &S, upgrade: Wide, i: u64) -> Option<Wide> { if !is_code(upgrade) { return None; } nth_value(s, key(s, UPGRADES, upgrade, b""), i) }
+
+// The functions.
+
+fn give_code<S: Sys>(s: &S, to: u64, w: Wide, narrow: bool) -> Answer {
+    if to == 0 { return Ok(BAD_PARAMETER); }
+    if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); s.give(to, at, n)?; s.w8(to + n, 0)?; } else { s.give_wide(to, w)?; }
+    Ok(0)
+}
+fn query<S: Sys>(s: &S, w: Wide) -> u64 { if !is_code(w) { BAD_ARGUMENT } else if installed(s, w) { 5 } else { UNKNOWN } }
+pub fn MsiQueryProductStateW<S: Sys>(s: &S, code: u64) -> Answer { let w = text_in(s, code, false)?; Ok(query(s, w)) }
+pub fn MsiQueryProductStateA<S: Sys>(s: &S, code: u64) -> Answer { let w = text_in(s, code, true)?; Ok(query(s, w)) }
+/// The names that MsiGetProductInfo knows, as the page on it has them.
+fn known_name(w: Wide) -> bool {
+    let names: [&[u8]; 22] = [b"PackageCode", b"Transforms", b"Language", b"ProductName", b"AssignmentType", b"InstanceType", b"AuthorizedLUAApp", b"PackageName", b"Version", b"ProductIcon",
+        b"InstalledProductName", b"VersionString", b"HelpLink", b"HelpTelephone", b"InstallLocation", b"InstallSource", b"InstallDate", b"Publisher", b"LocalPackage", b"URLInfoAbout", b"URLUpdateInfo", b"VersionMinor"];
+    for n in names.iter() { if w.is(n) { return true; } }
+    let more: [&[u8]; 7] = [b"VersionMajor", b"ProductID", b"RegCompany", b"RegOwner", b"State", b"Transforms", b"UpgradeCode"];
+    for n in more.iter() { if w.is(n) { return true; } }
+    false
+}
+fn info<S: Sys>(s: &S, code: Wide, name: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    if !is_code(code) || name.count == 0 { return Ok(BAD_PARAMETER); }
+    if !installed(s, code) { return Ok(UNKNOWN_PRODUCT); }
+    if !known_name(name) { return Ok(1608); }
+    let name = if name.is(b"InstalledProductName") { ascii(s, b"ProductName") } else { name };
+    if name.is(b"State") { let w = ascii(s, b"5"); return give_text(s, w, to, size, narrow); }
+    give_text(s, value(s, code, name).unwrap_or(NOTHING), to, size, narrow)
+}
+pub fn MsiGetProductInfoW<S: Sys>(s: &S, code: u64, name: u64, to: u64, size: u64) -> Answer { let (c, n) = (text_in(s, code, false)?, text_in(s, name, false)?); info(s, c, n, to, size, false) }
+pub fn MsiGetProductInfoA<S: Sys>(s: &S, code: u64, name: u64, to: u64, size: u64) -> Answer { let (c, n) = (text_in(s, code, true)?, text_in(s, name, true)?); info(s, c, n, to, size, true) }
+/// The Ex ones ask for a context: all of Mast's products are the machine's, MSIINSTALLCONTEXT_MACHINE 4.
+pub fn MsiGetProductInfoExW<S: Sys>(s: &S, code: u64, _user: u64, context: u64, name: u64, to: u64, size: u64) -> Answer { if context & 4 == 0 { return Ok(UNKNOWN_PRODUCT); } MsiGetProductInfoW(s, code, name, to, size) }
+pub fn MsiGetProductInfoExA<S: Sys>(s: &S, code: u64, _user: u64, context: u64, name: u64, to: u64, size: u64) -> Answer { if context & 4 == 0 { return Ok(UNKNOWN_PRODUCT); } MsiGetProductInfoA(s, code, name, to, size) }
+
+fn nth_product<S: Sys>(s: &S, i: u64) -> Option<Wide> { nth_name(s, key(s, PRODUCTS, NOTHING, b""), i & 0xFFFFFFFF) }
+fn listed<S: Sys>(s: &S, w: Option<Wide>, to: u64, narrow: bool) -> Answer { match w { Some(w) => give_code(s, to, w, narrow), None => Ok(NO_MORE) } }
+pub fn MsiEnumProductsW<S: Sys>(s: &S, i: u64, to: u64) -> Answer { let w = nth_product(s, i); listed(s, w, to, false) }
+pub fn MsiEnumProductsA<S: Sys>(s: &S, i: u64, to: u64) -> Answer { let w = nth_product(s, i); listed(s, w, to, true) }
+fn enum_products<S: Sys>(s: &S, code: Wide, context: u64, i: u64, to: u64, context_to: u64, user: u64, user_size: u64, narrow: bool) -> Answer {
+    if context & 7 == 0 { return Ok(BAD_PARAMETER); }
+    let one = code.count != 0;
+    if one && !installed(s, code) { return Ok(UNKNOWN_PRODUCT); }
+    let found = if context & 4 == 0 { None } else if one { if i & 0xFFFFFFFF == 0 { Some(code) } else { None } } else { nth_product(s, i) };
+    let Some(w) = found else { return Ok(NO_MORE); };
+    if to != 0 { give_code(s, to, w, narrow)?; }
+    s.want32(context_to, 4)?;
+    if user_size != 0 { return give_text(s, NOTHING, user, user_size, narrow); }
+    Ok(0)
+}
+pub fn MsiEnumProductsExW<S: Sys>(s: &S, code: u64, _user: u64, context: u64, i: u64, to: u64, context_to: u64, sid: u64, sid_size: u64) -> Answer { let w = text_in(s, code, false)?; enum_products(s, w, context, i, to, context_to, sid, sid_size, false) }
+pub fn MsiEnumProductsExA<S: Sys>(s: &S, code: u64, _user: u64, context: u64, i: u64, to: u64, context_to: u64, sid: u64, sid_size: u64) -> Answer { let w = text_in(s, code, true)?; enum_products(s, w, context, i, to, context_to, sid, sid_size, true) }
+fn enum_related<S: Sys>(s: &S, upgrade: Wide, i: u64, to: u64, narrow: bool) -> Answer { if !is_code(upgrade) { return Ok(BAD_PARAMETER); } let w = related(s, upgrade, i & 0xFFFFFFFF); listed(s, w, to, narrow) }
+pub fn MsiEnumRelatedProductsW<S: Sys>(s: &S, upgrade: u64, _reserved: u64, i: u64, to: u64) -> Answer { let w = text_in(s, upgrade, false)?; enum_related(s, w, i, to, false) }
+pub fn MsiEnumRelatedProductsA<S: Sys>(s: &S, upgrade: u64, _reserved: u64, i: u64, to: u64) -> Answer { let w = text_in(s, upgrade, true)?; enum_related(s, w, i, to, true) }
+fn product_code<S: Sys>(s: &S, id: Wide, to: u64, narrow: bool) -> Answer {
+    if !is_code(id) { return Ok(BAD_PARAMETER); }
+    match nth_client(s, id, 0) { Some(w) => give_code(s, to, w, narrow), None => Ok(1607) }
+}
+pub fn MsiGetProductCodeW<S: Sys>(s: &S, id: u64, to: u64) -> Answer { let w = text_in(s, id, false)?; product_code(s, w, to, false) }
+pub fn MsiGetProductCodeA<S: Sys>(s: &S, id: u64, to: u64) -> Answer { let w = text_in(s, id, true)?; product_code(s, w, to, true) }
+
+fn enum_features<S: Sys>(s: &S, code: Wide, i: u64, to: u64, parent: u64, narrow: bool) -> Answer {
+    if !is_code(code) { return Ok(BAD_PARAMETER); }
+    if !installed(s, code) { return Ok(UNKNOWN_PRODUCT); }
+    let Some(w) = nth_value(s, key(s, PRODUCTS, code, b"Features"), i & 0xFFFFFFFF) else { return Ok(NO_MORE); };
+    if parent != 0 { let p = told(s, key(s, PRODUCTS, code, b"Parents"), w).unwrap_or(NOTHING); give_code(s, parent, p, narrow)?; }
+    give_code(s, to, w, narrow)
+}
+pub fn MsiEnumFeaturesW<S: Sys>(s: &S, code: u64, i: u64, to: u64, parent: u64) -> Answer { let w = text_in(s, code, false)?; enum_features(s, w, i, to, parent, false) }
+pub fn MsiEnumFeaturesA<S: Sys>(s: &S, code: u64, i: u64, to: u64, parent: u64) -> Answer { let w = text_in(s, code, true)?; enum_features(s, w, i, to, parent, true) }
+fn feature_state<S: Sys>(s: &S, code: Wide, name: Wide) -> u64 { if !is_code(code) || name.count == 0 { return BAD_ARGUMENT; } if !installed(s, code) { return UNKNOWN; } feature(s, code, name) }
+pub fn MsiQueryFeatureStateW<S: Sys>(s: &S, code: u64, name: u64) -> Answer { let (c, n) = (text_in(s, code, false)?, text_in(s, name, false)?); Ok(feature_state(s, c, n)) }
+pub fn MsiQueryFeatureStateA<S: Sys>(s: &S, code: u64, name: u64) -> Answer { let (c, n) = (text_in(s, code, true)?, text_in(s, name, true)?); Ok(feature_state(s, c, n)) }
+fn feature_state_ex<S: Sys>(s: &S, c: Wide, n: Wide, to: u64) -> Answer {
+    if !is_code(c) || n.count == 0 { return Ok(BAD_PARAMETER); }
+    if !installed(s, c) { return Ok(UNKNOWN_PRODUCT); }
+    let state = feature(s, c, n);
+    if state == UNKNOWN { return Ok(1606); }
+    s.want32(to, state)?;
+    Ok(0)
+}
+pub fn MsiQueryFeatureStateExW<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, name: u64, to: u64) -> Answer { let (c, n) = (text_in(s, code, false)?, text_in(s, name, false)?); feature_state_ex(s, c, n, to) }
+pub fn MsiQueryFeatureStateExA<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, name: u64, to: u64) -> Answer { let (c, n) = (text_in(s, code, true)?, text_in(s, name, true)?); feature_state_ex(s, c, n, to) }
+/// MsiUseFeature: the feature's state; that it was used isn't counted.
+pub fn MsiUseFeatureW<S: Sys>(s: &S, code: u64, name: u64) -> Answer { MsiQueryFeatureStateW(s, code, name) }
+pub fn MsiUseFeatureA<S: Sys>(s: &S, code: u64, name: u64) -> Answer { MsiQueryFeatureStateA(s, code, name) }
+pub fn MsiUseFeatureExW<S: Sys>(s: &S, code: u64, name: u64, _mode: u64, _reserved: u64) -> Answer { MsiQueryFeatureStateW(s, code, name) }
+pub fn MsiUseFeatureExA<S: Sys>(s: &S, code: u64, name: u64, _mode: u64, _reserved: u64) -> Answer { MsiQueryFeatureStateA(s, code, name) }
+pub fn MsiGetFeatureUsageW<S: Sys>(s: &S, _code: u64, _name: u64, count: u64, date: u64) -> Answer { s.want32(count, 0)?; if date != 0 { s.w16(date, 0)?; } Ok(0) }
+pub fn MsiGetFeatureUsageA<S: Sys>(s: &S, code: u64, name: u64, count: u64, date: u64) -> Answer { MsiGetFeatureUsageW(s, code, name, count, date) }
+
+pub fn MsiEnumComponentsW<S: Sys>(s: &S, i: u64, to: u64) -> Answer { let w = nth_name(s, key(s, COMPONENTS, NOTHING, b""), i & 0xFFFFFFFF); listed(s, w, to, false) }
+pub fn MsiEnumComponentsA<S: Sys>(s: &S, i: u64, to: u64) -> Answer { let w = nth_name(s, key(s, COMPONENTS, NOTHING, b""), i & 0xFFFFFFFF); listed(s, w, to, true) }
+fn enum_clients<S: Sys>(s: &S, id: Wide, i: u64, to: u64, narrow: bool) -> Answer {
+    if !is_code(id) { return Ok(BAD_PARAMETER); }
+    if key(s, COMPONENTS, id, b"") == 0 { return Ok(1607); }
+    let w = nth_client(s, id, i & 0xFFFFFFFF);
+    listed(s, w, to, narrow)
+}
+pub fn MsiEnumClientsW<S: Sys>(s: &S, id: u64, i: u64, to: u64) -> Answer { let w = text_in(s, id, false)?; enum_clients(s, w, i, to, false) }
+pub fn MsiEnumClientsA<S: Sys>(s: &S, id: u64, i: u64, to: u64) -> Answer { let w = text_in(s, id, true)?; enum_clients(s, w, i, to, true) }
+/// Where a component is, and INSTALLSTATE_LOCAL, INSTALLSTATE_ABSENT if its file is gone, or INSTALLSTATE_UNKNOWN.
+fn component_path<S: Sys>(s: &S, product: Wide, id: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    if !is_code(id) { return Ok(BAD_ARGUMENT); }
+    let Some(w) = component(s, id, product) else { return Ok(UNKNOWN); };
+    let of_registry = w.get(2) == 58;
+    if !of_registry && w.count != 0 && crate::k_files::get_attributes(s, w)? == 0xFFFFFFFF { return Ok(2); }
+    if size != 0 && give_text(s, w, to, size, narrow)? == msi::MORE_DATA { return Ok(0xFFFFFFFD); }
+    Ok(3)
+}
+pub fn MsiGetComponentPathW<S: Sys>(s: &S, product: u64, id: u64, to: u64, size: u64) -> Answer { let (p, c) = (text_in(s, product, false)?, text_in(s, id, false)?); component_path(s, p, c, to, size, false) }
+pub fn MsiGetComponentPathA<S: Sys>(s: &S, product: u64, id: u64, to: u64, size: u64) -> Answer { let (p, c) = (text_in(s, product, true)?, text_in(s, id, true)?); component_path(s, p, c, to, size, true) }
+pub fn MsiGetComponentPathExW<S: Sys>(s: &S, product: u64, id: u64, _user: u64, _context: u64, to: u64, size: u64) -> Answer { MsiGetComponentPathW(s, product, id, to, size) }
+pub fn MsiGetComponentPathExA<S: Sys>(s: &S, product: u64, id: u64, _user: u64, _context: u64, to: u64, size: u64) -> Answer { MsiGetComponentPathA(s, product, id, to, size) }
+fn locate<S: Sys>(s: &S, id: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    if !is_code(id) { return Ok(BAD_ARGUMENT); }
+    match nth_client(s, id, 0) { Some(p) => component_path(s, p, id, to, size, narrow), None => Ok(UNKNOWN) }
+}
+pub fn MsiLocateComponentW<S: Sys>(s: &S, id: u64, to: u64, size: u64) -> Answer { let w = text_in(s, id, false)?; locate(s, w, to, size, false) }
+pub fn MsiLocateComponentA<S: Sys>(s: &S, id: u64, to: u64, size: u64) -> Answer { let w = text_in(s, id, true)?; locate(s, w, to, size, true) }
+/// MsiProvideComponent. Partial: what isn't there isn't installed for it.
+fn provide<S: Sys>(s: &S, product: Wide, id: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    if !installed(s, product) { return Ok(UNKNOWN_PRODUCT); }
+    let r = component_path(s, product, id, to, size, narrow)?;
+    Ok(if r == 3 { 0 } else if r == 0xFFFFFFFD { msi::MORE_DATA } else if r == BAD_ARGUMENT { BAD_PARAMETER } else { 1607 })
+}
+pub fn MsiProvideComponentW<S: Sys>(s: &S, product: u64, _feature: u64, id: u64, _mode: u64, to: u64, size: u64) -> Answer { let (p, c) = (text_in(s, product, false)?, text_in(s, id, false)?); provide(s, p, c, to, size, false) }
+pub fn MsiProvideComponentA<S: Sys>(s: &S, product: u64, _feature: u64, id: u64, _mode: u64, to: u64, size: u64) -> Answer { let (p, c) = (text_in(s, product, true)?, text_in(s, id, true)?); provide(s, p, c, to, size, true) }
+/// Qualified components aren't published: ERROR_INDEX_ABSENT.
+pub fn MsiProvideQualifiedComponentW<S: Sys>(_s: &S, _id: u64, _qualifier: u64, _mode: u64, _to: u64, _size: u64) -> Answer { Ok(1611) }
+pub fn MsiProvideQualifiedComponentA<S: Sys>(_s: &S, _id: u64, _qualifier: u64, _mode: u64, _to: u64, _size: u64) -> Answer { Ok(1611) }
+pub fn MsiEnumComponentQualifiersW<S: Sys>(_s: &S, _id: u64, _i: u64, _to: u64, _size: u64, _data: u64, _data_size: u64) -> Answer { Ok(1607) }
+pub fn MsiEnumComponentQualifiersA<S: Sys>(_s: &S, _id: u64, _i: u64, _to: u64, _size: u64, _data: u64, _data_size: u64) -> Answer { Ok(1607) }
+
+/// No patches: none is applied. ERROR_UNKNOWN_PATCH for asking of one.
+pub fn MsiEnumPatchesW<S: Sys>(s: &S, code: u64, _i: u64, _to: u64, _transforms: u64, _size: u64) -> Answer { let w = text_in(s, code, false)?; Ok(if installed(s, w) { NO_MORE } else { UNKNOWN_PRODUCT }) }
+pub fn MsiEnumPatchesA<S: Sys>(s: &S, code: u64, _i: u64, _to: u64, _transforms: u64, _size: u64) -> Answer { let w = text_in(s, code, true)?; Ok(if installed(s, w) { NO_MORE } else { UNKNOWN_PRODUCT }) }
+pub fn MsiEnumPatchesExW<S: Sys>(_s: &S, _code: u64, _user: u64, _context: u64, _filter: u64, _i: u64, _patch: u64, _target: u64, _target_context: u64, _sid: u64, _size: u64) -> Answer { Ok(NO_MORE) }
+pub fn MsiEnumPatchesExA<S: Sys>(_s: &S, _code: u64, _user: u64, _context: u64, _filter: u64, _i: u64, _patch: u64, _target: u64, _target_context: u64, _sid: u64, _size: u64) -> Answer { Ok(NO_MORE) }
+pub fn MsiGetPatchInfoW<S: Sys>(_s: &S, _patch: u64, _name: u64, _to: u64, _size: u64) -> Answer { Ok(1647) }
+pub fn MsiGetPatchInfoA<S: Sys>(_s: &S, _patch: u64, _name: u64, _to: u64, _size: u64) -> Answer { Ok(1647) }
+pub fn MsiGetPatchInfoExW<S: Sys>(_s: &S, _patch: u64, _code: u64, _user: u64, _context: u64, _name: u64, _to: u64, _size: u64) -> Answer { Ok(1647) }
+pub fn MsiGetPatchInfoExA<S: Sys>(_s: &S, _patch: u64, _code: u64, _user: u64, _context: u64, _name: u64, _to: u64, _size: u64) -> Answer { Ok(1647) }
+pub fn MsiIsProductElevatedW<S: Sys>(s: &S, code: u64, to: u64) -> Answer { let w = text_in(s, code, false)?; if !installed(s, w) { return Ok(UNKNOWN_PRODUCT); } s.want32(to, 1)?; Ok(0) }
+pub fn MsiIsProductElevatedA<S: Sys>(s: &S, code: u64, to: u64) -> Answer { let w = text_in(s, code, true)?; if !installed(s, w) { return Ok(UNKNOWN_PRODUCT); } s.want32(to, 1)?; Ok(0) }
+/// Mast's shortcuts are ordinary ones: ERROR_FUNCTION_FAILED, as the page has it for those.
+pub fn MsiGetShortcutTargetW<S: Sys>(_s: &S, _path: u64, _code: u64, _feature: u64, _component: u64) -> Answer { Ok(1627) }
+pub fn MsiGetShortcutTargetA<S: Sys>(_s: &S, _path: u64, _code: u64, _feature: u64, _component: u64) -> Answer { Ok(1627) }
+
+/// The user, company and number that were registered: USERINFOSTATE_PRESENT 1, or -1 of an unknown product.
+fn user_info<S: Sys>(s: &S, code: Wide, at: &[u64; 6], narrow: bool) -> Answer {
+    if !is_code(code) { return Ok(BAD_ARGUMENT); }
+    if !installed(s, code) { return Ok(UNKNOWN); }
+    let mut more = false;
+    for (i, name) in [&b"RegOwner"[..], &b"RegCompany"[..], &b"ProductID"[..]].iter().enumerate() {
+        let w = value(s, code, ascii(s, name)).unwrap_or(NOTHING);
+        if at[2 * i + 1] != 0 && give_text(s, w, at[2 * i], at[2 * i + 1], narrow)? != 0 { more = true; }
+    }
+    Ok(if more { 0xFFFFFFFD } else { 1 })
+}
+pub fn MsiGetUserInfoW<S: Sys>(s: &S, code: u64, user: u64, user_size: u64, company: u64, company_size: u64, serial: u64, serial_size: u64) -> Answer { let w = text_in(s, code, false)?; user_info(s, w, &[user, user_size, company, company_size, serial, serial_size], false) }
+pub fn MsiGetUserInfoA<S: Sys>(s: &S, code: u64, user: u64, user_size: u64, company: u64, company_size: u64, serial: u64, serial_size: u64) -> Answer { let w = text_in(s, code, true)?; user_info(s, w, &[user, user_size, company, company_size, serial, serial_size], true) }
+pub fn MsiCollectUserInfoW<S: Sys>(s: &S, code: u64) -> Answer { let w = text_in(s, code, false)?; Ok(if installed(s, w) { 0 } else { UNKNOWN_PRODUCT }) }
+pub fn MsiCollectUserInfoA<S: Sys>(s: &S, code: u64) -> Answer { let w = text_in(s, code, true)?; Ok(if installed(s, w) { 0 } else { UNKNOWN_PRODUCT }) }
+
+// Files.
+
+/// A file's version as four numbers of 16 bits, the first the highest, and its first language.
+pub fn file_version<S: Sys>(s: &S, path: Wide) -> Option<(u64, u64)> {
+    let old = s.t(PLAIN_FILES);
+    s.set_t(PLAIN_FILES, 1);
+    let r = crate::k_reg::fixed_version(s, path);
+    s.set_t(PLAIN_FILES, old);
+    r
+}
+pub fn put_version<S: Sys>(b: &mut Buffer<S>, v: u64) { for i in 0..4u64 { if i != 0 { b.unit(46); } b.number(v >> (48 - 16 * i) as u32 & 0xFFFF, true); } }
+fn get_file_version<S: Sys>(s: &S, path: Wide, to: u64, size: u64, language: u64, language_size: u64, narrow: bool) -> Answer {
+    if path.count == 0 { return Ok(BAD_PARAMETER); }
+    if crate::k_files::get_attributes(s, path)? == 0xFFFFFFFF { return Ok(2); }
+    let Some((v, l)) = crate::k_reg::fixed_version(s, path) else { return Ok(1006); };
+    let mut b = Buffer::new(s);
+    put_version(&mut b, v);
+    let w = b.done();
+    let mut b = Buffer::new(s);
+    b.number(l, true);
+    let l = b.done();
+    let mut r = 0u64;
+    if size != 0 { r = give_text(s, w, to, size, narrow)?; }
+    if language_size != 0 { let n = give_text(s, l, language, language_size, narrow)?; if r == 0 { r = n; } }
+    Ok(r)
+}
+pub fn MsiGetFileVersionW<S: Sys>(s: &S, path: u64, to: u64, size: u64, language: u64, language_size: u64) -> Answer { let w = text_in(s, path, false)?; get_file_version(s, w, to, size, language, language_size, false) }
+pub fn MsiGetFileVersionA<S: Sys>(s: &S, path: u64, to: u64, size: u64, language: u64, language_size: u64) -> Answer { let w = text_in(s, path, true)?; get_file_version(s, w, to, size, language, language_size, true) }
+/// A file's MD5, 16 bytes at `to`.
+pub fn hash<S: Sys>(s: &S, path: Wide, to: u64) -> bool {
+    match crate::msi_db::read_file(s, path) { Some((at, n)) => { s.digest(1, 0, 0, at, n, to); crate::own::give_back(at); true } None => false }
+}
+/// MsiGetFileHash: into MSIFILEHASHINFO, whose size is 20.
+fn get_file_hash<S: Sys>(s: &S, path: Wide, options: u64, to: u64) -> Answer {
+    if path.count == 0 || options & 0xFFFFFFFF != 0 || to == 0 || s.r32(to)? != 20 { return Ok(BAD_PARAMETER); }
+    let b = scratch(s, 32);
+    if !hash(s, path, b) { return Ok(2); }
+    s.give(to + 4, b, 16)?;
+    Ok(0)
+}
+pub fn MsiGetFileHashW<S: Sys>(s: &S, path: u64, options: u64, to: u64) -> Answer { let w = text_in(s, path, false)?; get_file_hash(s, w, options, to) }
+pub fn MsiGetFileHashA<S: Sys>(s: &S, path: u64, options: u64, to: u64) -> Answer { let w = text_in(s, path, true)?; get_file_hash(s, w, options, to) }
+fn verify<S: Sys>(s: &S, path: Wide) -> Answer {
+    match crate::msi_db::open(s, crate::path::full(s, path), 0) { Ok(d) => { crate::msi_db::close(s, d); Ok(0) } Err(110) => Ok(1619), Err(e) => Ok(e) }
+}
+pub fn MsiVerifyPackageW<S: Sys>(s: &S, path: u64) -> Answer { let w = text_in(s, path, false)?; verify(s, w) }
+pub fn MsiVerifyPackageA<S: Sys>(s: &S, path: u64) -> Answer { let w = text_in(s, path, true)?; verify(s, w) }
+
+// Where a product's package came from. Partial: there is one place, and what is set stays unused.
+fn source_info<S: Sys>(s: &S, code: Wide, name: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    if !installed(s, code) { return Ok(UNKNOWN_PRODUCT); }
+    let w = if name.is(b"PackageName") { value(s, code, name) } else if name.is(b"LastUsedSource") { value(s, code, ascii(s, b"InstallSource")) } else if name.is(b"LastUsedType") { Some(ascii(s, b"n")) } else { Some(NOTHING) };
+    give_text(s, w.unwrap_or(NOTHING), to, size, narrow)
+}
+pub fn MsiSourceListGetInfoW<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, name: u64, to: u64, size: u64) -> Answer { let (c, n) = (text_in(s, code, false)?, text_in(s, name, false)?); source_info(s, c, n, to, size, false) }
+pub fn MsiSourceListGetInfoA<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, name: u64, to: u64, size: u64) -> Answer { let (c, n) = (text_in(s, code, true)?, text_in(s, name, true)?); source_info(s, c, n, to, size, true) }
+fn is_there<S: Sys>(s: &S, code: u64, narrow: bool) -> Answer { let w = text_in(s, code, narrow)?; Ok(if installed(s, w) { 0 } else { UNKNOWN_PRODUCT }) }
+pub fn MsiSourceListSetInfoW<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _name: u64, _value: u64) -> Answer { is_there(s, code, false) }
+pub fn MsiSourceListSetInfoA<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _name: u64, _value: u64) -> Answer { is_there(s, code, true) }
+pub fn MsiSourceListAddSourceW<S: Sys>(s: &S, code: u64, _user: u64, _reserved: u64, _source: u64) -> Answer { is_there(s, code, false) }
+pub fn MsiSourceListAddSourceA<S: Sys>(s: &S, code: u64, _user: u64, _reserved: u64, _source: u64) -> Answer { is_there(s, code, true) }
+pub fn MsiSourceListAddSourceExW<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _source: u64, _index: u64) -> Answer { is_there(s, code, false) }
+pub fn MsiSourceListAddSourceExA<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _source: u64, _index: u64) -> Answer { is_there(s, code, true) }
+pub fn MsiSourceListAddMediaDiskW<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _disk: u64, _label: u64, _prompt: u64) -> Answer { is_there(s, code, false) }
+pub fn MsiSourceListAddMediaDiskA<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _disk: u64, _label: u64, _prompt: u64) -> Answer { is_there(s, code, true) }
+pub fn MsiSourceListClearAllW<S: Sys>(s: &S, code: u64, _user: u64, _reserved: u64) -> Answer { is_there(s, code, false) }
+pub fn MsiSourceListClearAllA<S: Sys>(s: &S, code: u64, _user: u64, _reserved: u64) -> Answer { is_there(s, code, true) }
+pub fn MsiSourceListForceResolutionW<S: Sys>(s: &S, code: u64, _user: u64, _reserved: u64) -> Answer { is_there(s, code, false) }
+pub fn MsiSourceListForceResolutionA<S: Sys>(s: &S, code: u64, _user: u64, _reserved: u64) -> Answer { is_there(s, code, true) }
+pub fn MsiSourceListEnumSourcesW<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _i: u64, _to: u64, _size: u64) -> Answer { let r = is_there(s, code, false)?; Ok(if r == 0 { NO_MORE } else { r }) }
+pub fn MsiSourceListEnumSourcesA<S: Sys>(s: &S, code: u64, _user: u64, _context: u64, _options: u64, _i: u64, _to: u64, _size: u64) -> Answer { let r = is_there(s, code, true)?; Ok(if r == 0 { NO_MORE } else { r }) }

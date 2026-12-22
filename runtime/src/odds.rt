@@ -1,0 +1,222 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Odds and ends that few programs import: lists pushed onto a list, a program loaded as in Windows 3, the hashes MD4 and MD5,
+//! trustees of objects, and values that a user's settings or else the computer's have.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, put_narrow};
+use crate::k_memory::free_guest;
+use crate::own::Buffer;
+use crate::process::guest_keep;
+use crate::state::*;
+
+// kernel32.
+
+/// InterlockedPushListSListEx: the list's entries from the last on. Partial: another thread may push one between them.
+pub fn InterlockedPushListSListEx<S: Sys>(s: &S, head: u64, first: u64, _last: u64, count: u64) -> Answer {
+    let n = count & 0xFFFFFFFF;
+    if n == 0 || n > 0xFFFF { return Ok(0); }
+    let p = crate::own::scratch(s, 8 * n);
+    let mut at = first;
+    for i in 0..n { poke(p + 8 * i, at); if i + 1 < n { at = s.rp(at)?; } }
+    let mut before = 0u64;
+    for i in 0..n { let r = crate::rtl::RtlInterlockedPushEntrySList(s, head, peek(p + 8 * (n - 1 - i)))?; if i == 0 { before = r; } }
+    Ok(before)
+}
+/// LoadModule: LOADPARMS32 is the environment, the command line, whose first byte is its length, how to show it, and nothing.
+/// Partial: the environment is this program's.
+pub fn LoadModule<S: Sys>(s: &S, name: u64, parameters: u64) -> Answer {
+    let word = s.word(parameters);
+    let (line, show) = (s.rp(parameters + word)?, s.rp(parameters + 2 * word)?);
+    let mut b = Buffer::new(s);
+    b.unit(34);
+    b.wide(maybe_narrow(s, name)?);
+    b.unit(34);
+    if line != 0 {
+        let n = s.r8(line)?;
+        let from = s.span(line + 1, n, READ)?;
+        b.unit(32);
+        b.wide(crate::text::widen(s, crate::text::ANSI, from, n).0);
+    }
+    let w = b.done();
+    let p = guest_keep(s, 3 * w.count + 4);
+    if p == 0 { return Ok(0); }
+    put_narrow(s, p, 3 * w.count + 1, w)?;
+    // The second word says how, after a first of 2.
+    let r = crate::k_process::WinExec(s, p, if show == 0 { 1 } else { s.r16(show + 2)? });
+    free_guest(s, p);
+    r
+}
+/// GetNumaNodeProcessorMask2: one group for the one node.
+pub fn GetNumaNodeProcessorMask2<S: Sys>(s: &S, node: u64, to: u64, count: u64, need: u64) -> Answer {
+    if node & 0xFFFF != 0 || need == 0 { return fail(s, 87); }
+    s.w16(need, 1)?;
+    if to == 0 || count & 0xFFFF == 0 { return fail(s, 122); }
+    crate::system::GetNumaNodeProcessorMaskEx(s, node, to)
+}
+/// No process or thread is bound to sets of processors.
+pub fn GetProcessDefaultCpuSetMasks<S: Sys>(s: &S, _h: u64, _to: u64, _count: u64, need: u64) -> Answer { if need == 0 { return fail(s, 87); } s.w16(need, 0)?; Ok(1) }
+pub fn GetThreadSelectedCpuSetMasks<S: Sys>(s: &S, h: u64, to: u64, count: u64, need: u64) -> Answer { GetProcessDefaultCpuSetMasks(s, h, to, count, need) }
+/// CheckTokenMembershipEx: CTMF_INCLUDE_APPCONTAINER changes nothing for a token that isn't of an app container.
+pub fn CheckTokenMembershipEx<S: Sys>(s: &S, token: u64, sid: u64, flags: u64, to: u64) -> Answer { if flags & 0xFFFFFFFE != 0 { return fail(s, 87); } crate::token::CheckTokenMembership(s, token, sid, to) }
+
+// MD4 and MD5, from RFC 1320 and RFC 1321. The context is as the pages give it: the length in bits 0, four words of state 8, 64
+// bytes of input 24, and the digest 88.
+
+fn sine(i: u64) -> u32 {
+    const T: [u32; 64] = [
+        0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE, 0xF57C0FAF, 0x4787C62A, 0xA8304613, 0xFD469501, 0x698098D8, 0x8B44F7AF, 0xFFFF5BB1, 0x895CD7BE, 0x6B901122, 0xFD987193, 0xA679438E, 0x49B40821,
+        0xF61E2562, 0xC040B340, 0x265E5A51, 0xE9B6C7AA, 0xD62F105D, 0x02441453, 0xD8A1E681, 0xE7D3FBC8, 0x21E1CDE6, 0xC33707D6, 0xF4D50D87, 0x455A14ED, 0xA9E3E905, 0xFCEFA3F8, 0x676F02D9, 0x8D2A4C8A,
+        0xFFFA3942, 0x8771F681, 0x6D9D6122, 0xFDE5380C, 0xA4BEEA44, 0x4BDECFA9, 0xF6BB4B60, 0xBEBFBC70, 0x289B7EC6, 0xEAA127FA, 0xD4EF3085, 0x04881D05, 0xD9D4D039, 0xE6DB99E5, 0x1FA27CF8, 0xC4AC5665,
+        0xF4292244, 0x432AFF97, 0xAB9423A7, 0xFC93A039, 0x655B59C3, 0x8F0CCC92, 0xFFEFF47D, 0x85845DD1, 0x6FA87E4F, 0xFE2CE6E0, 0xA3014314, 0x4E0811A1, 0xF7537E82, 0xBD3AF235, 0x2AD7D2BB, 0xEB86D391,
+    ];
+    T[i as usize]
+}
+/// One block of 64 bytes at `p` into the state at `h`, both the runtime's to read.
+fn block(h: u64, p: u64, five: bool) {
+    let (mut a, mut b, mut c, mut d) = (peek32(h) as u32, peek32(h + 4) as u32, peek32(h + 8) as u32, peek32(h + 12) as u32);
+    const TURNS5: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    const TURNS4: [u32; 12] = [3, 7, 11, 19, 3, 5, 9, 13, 3, 9, 11, 15];
+    const LAST4: [u64; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+    for i in 0..if five { 64u64 } else { 48 } {
+        let (round, k) = (i / 16, i % 16);
+        let (f, at, add) = if five {
+            match round {
+                0 => (b & c | !b & d, k, sine(i)),
+                1 => (b & d | c & !d, (5 * i + 1) % 16, sine(i)),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16, sine(i)),
+                _ => (c ^ (b | !d), 7 * i % 16, sine(i)),
+            }
+        } else {
+            match round {
+                0 => (b & c | !b & d, k, 0u32),
+                1 => (b & c | b & d | c & d, k / 4 + 4 * (k % 4), 0x5A827999u32),
+                _ => (b ^ c ^ d, LAST4[k as usize], 0x6ED9EBA1u32),
+            }
+        };
+        let turn = if five { TURNS5[(4 * round + i % 4) as usize] } else { TURNS4[(4 * round + i % 4) as usize] };
+        let v = a.wrapping_add(f).wrapping_add(add).wrapping_add(peek32(p + 4 * at) as u32).rotate_left(turn);
+        let new = if five { b.wrapping_add(v) } else { v };
+        a = d;
+        d = c;
+        c = b;
+        b = new;
+    }
+    poke32(h, (peek32(h) as u32).wrapping_add(a) as u64);
+    poke32(h + 4, (peek32(h + 4) as u32).wrapping_add(b) as u64);
+    poke32(h + 8, (peek32(h + 8) as u32).wrapping_add(c) as u64);
+    poke32(h + 12, (peek32(h + 12) as u32).wrapping_add(d) as u64);
+}
+fn update(p: u64, from: u64, size: u64, five: bool) {
+    let mut had = peek(p) / 8 % 64;
+    poke(p, peek(p).wrapping_add(8 * size));
+    let mut at = 0u64;
+    while at < size {
+        let n = least(64 - had, size - at);
+        crate::own::copy(p + 24 + had, from + at, n);
+        at += n;
+        had += n;
+        if had == 64 { block(p + 8, p + 24, five); had = 0; }
+    }
+}
+fn finish<S: Sys>(s: &S, context: u64, five: bool) -> Answer {
+    let p = s.span(context, 104, WRITE)?;
+    let bits = peek(p);
+    let pad = crate::own::scratch(s, 72);
+    crate::own::fill(pad, 0, 72);
+    poke8(pad, 0x80);
+    let had = bits / 8 % 64;
+    update(p, pad, if had < 56 { 56 - had } else { 120 - had }, five);
+    poke(pad, bits);
+    update(p, pad, 8, five);
+    crate::own::copy(p + 88, p + 8, 16);
+    Ok(0)
+}
+pub fn MD5Init<S: Sys>(s: &S, context: u64) -> Answer {
+    s.w64(context, 0)?;
+    s.w64(context + 8, 0xEFCDAB8967452301)?;
+    s.w64(context + 16, 0x1032547698BADCFE)?;
+    Ok(0)
+}
+pub fn MD5Update<S: Sys>(s: &S, context: u64, from: u64, size: u64) -> Answer { let n = size & 0xFFFFFFFF; let (p, q) = (s.span(context, 104, WRITE)?, s.span(from, n, READ)?); update(p, q, n, true); Ok(0) }
+pub fn MD5Final<S: Sys>(s: &S, context: u64) -> Answer { finish(s, context, true) }
+pub fn MD4Update<S: Sys>(s: &S, context: u64, from: u64, size: u64) -> Answer { let n = size & 0xFFFFFFFF; let (p, q) = (s.span(context, 104, WRITE)?, s.span(from, n, READ)?); update(p, q, n, false); Ok(0) }
+pub fn MD4Final<S: Sys>(s: &S, context: u64) -> Answer { finish(s, context, false) }
+
+// Trustees. TRUSTEE: another one, what that is, the form of the name, what it is, and the name.
+
+fn trustee<S: Sys>(s: &S, at: u64, form: u64, name: u64) -> Answer {
+    let word = s.word(at);
+    s.clear(at, if word == 8 { 32 } else { 20 })?;
+    s.w32(at + word + 4, form)?;
+    s.wp(at + if word == 8 { 24 } else { 16 }, name)?;
+    Ok(0)
+}
+/// BuildTrusteeWithObjectsAndSid: TRUSTEE_IS_OBJECTS_AND_SID 3. OBJECTS_AND_SID says which of its two GUIDs are there, and has the SID after them.
+pub fn BuildTrusteeWithObjectsAndSidW<S: Sys>(s: &S, at: u64, objects: u64, kind: u64, inherited: u64, sid: u64) -> Answer {
+    let word = s.word(objects);
+    s.clear(objects, if word == 8 { 48 } else { 40 })?;
+    s.w32(objects, if kind != 0 { 1 } else { 0 } | if inherited != 0 { 2 } else { 0 })?;
+    if kind != 0 { s.w64(objects + 4, s.r64(kind)?)?; s.w64(objects + 12, s.r64(kind + 8)?)?; }
+    if inherited != 0 { s.w64(objects + 20, s.r64(inherited)?)?; s.w64(objects + 28, s.r64(inherited + 8)?)?; }
+    s.wp(objects + if word == 8 { 40 } else { 36 }, sid)?;
+    trustee(s, at, 3, objects)
+}
+pub fn BuildTrusteeWithObjectsAndSidA<S: Sys>(s: &S, at: u64, objects: u64, kind: u64, inherited: u64, sid: u64) -> Answer { BuildTrusteeWithObjectsAndSidW(s, at, objects, kind, inherited, sid) }
+/// BuildTrusteeWithObjectsAndName: TRUSTEE_IS_OBJECTS_AND_NAME 4, with names in place of the GUIDs.
+pub fn BuildTrusteeWithObjectsAndNameW<S: Sys>(s: &S, at: u64, objects: u64, object: u64, kind: u64, inherited: u64, name: u64) -> Answer {
+    let word = s.word(objects);
+    s.w32(objects, if kind != 0 { 1 } else { 0 } | if inherited != 0 { 2 } else { 0 })?;
+    s.w32(objects + 4, object)?;
+    s.wp(objects + 8, kind)?;
+    s.wp(objects + 8 + word, inherited)?;
+    s.wp(objects + 8 + 2 * word, name)?;
+    trustee(s, at, 4, objects)
+}
+pub fn BuildTrusteeWithObjectsAndNameA<S: Sys>(s: &S, at: u64, objects: u64, object: u64, kind: u64, inherited: u64, name: u64) -> Answer { BuildTrusteeWithObjectsAndNameW(s, at, objects, object, kind, inherited, name) }
+/// BuildImpersonateTrustee: the trustee acts for another, TRUSTEE_IS_IMPERSONATE 1.
+pub fn BuildImpersonateTrusteeW<S: Sys>(s: &S, at: u64, other: u64) -> Answer { let word = s.word(at); s.wp(at, other)?; s.w32(at + word, 1)?; Ok(0) }
+pub fn BuildImpersonateTrusteeA<S: Sys>(s: &S, at: u64, other: u64) -> Answer { BuildImpersonateTrusteeW(s, at, other) }
+pub fn BuildImpersonateExplicitAccessWithNameW<S: Sys>(s: &S, at: u64, name: u64, other: u64, rights: u64, way: u64, inherit: u64) -> Answer {
+    let word = s.word(at);
+    let who = at + if word == 8 { 16 } else { 12 };
+    s.w32(at, rights)?;
+    s.w32(at + 4, way)?;
+    s.w32(at + 8, inherit)?;
+    trustee(s, who, 1, name)?;
+    BuildImpersonateTrusteeW(s, who, other)
+}
+pub fn BuildImpersonateExplicitAccessWithNameA<S: Sys>(s: &S, at: u64, name: u64, other: u64, rights: u64, way: u64, inherit: u64) -> Answer { BuildImpersonateExplicitAccessWithNameW(s, at, name, other, rights, way, inherit) }
+pub fn GetMultipleTrusteeW<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0); } s.rp(at) }
+pub fn GetMultipleTrusteeA<S: Sys>(s: &S, at: u64) -> Answer { GetMultipleTrusteeW(s, at) }
+pub fn GetMultipleTrusteeOperationW<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0); } s.r32(at + s.word(at)) }
+pub fn GetMultipleTrusteeOperationA<S: Sys>(s: &S, at: u64) -> Answer { GetMultipleTrusteeOperationW(s, at) }
+
+// user32 and shlwapi.
+
+/// MessageBoxTimeout: a box. Partial: it has no limit of time.
+pub fn MessageBoxTimeoutW<S: Sys>(s: &S, owner: u64, text: u64, title: u64, style: u64, _language: u64, _time: u64) -> Answer { crate::user::MessageBoxW(s, owner, text, title, style) }
+pub fn MessageBoxTimeoutA<S: Sys>(s: &S, owner: u64, text: u64, title: u64, style: u64, _language: u64, _time: u64) -> Answer { crate::user::MessageBoxA(s, owner, text, title, style) }
+const USER: u64 = 0x80000001;
+const MACHINE: u64 = 0x80000002;
+pub fn SHRegGetValueFromHKCUHKLM<S: Sys>(s: &S, key: u64, name: u64, flags: u64, kind: u64, to: u64, size: u64) -> Answer {
+    let room = if size == 0 { 0 } else { s.r32(size)? };
+    let r = crate::k_reg::RegGetValueW(s, USER, key, name, flags, kind, to, size)?;
+    // ERROR_MORE_DATA: it is there.
+    if r == 0 || r == 234 { return Ok(r); }
+    s.want32(size, room)?;
+    crate::k_reg::RegGetValueW(s, MACHINE, key, name, flags, kind, to, size)
+}
+pub fn SHRegGetBoolValueFromHKCUHKLM<S: Sys>(s: &S, key: u64, name: u64, default: u64) -> Answer {
+    let p = guest_keep(s, 16);
+    if p == 0 { return Ok(default); }
+    s.w32(p, 4)?;
+    // RRF_RT_REG_DWORD
+    let r = SHRegGetValueFromHKCUHKLM(s, key, name, 0x10, 0, p + 8, p)?;
+    let v = s.r32(p + 8)?;
+    free_guest(s, p);
+    Ok(if r != 0 { default & 0xFFFFFFFF } else if v != 0 { 1 } else { 0 })
+}
+/// SHSendMessageBroadcast: to every window, each for 5 seconds at most. SMTO_ABORTIFHUNG 2.
+pub fn SHSendMessageBroadcastW<S: Sys>(s: &S, message: u64, wp: u64, lp: u64) -> Answer { crate::window::SendMessageTimeoutW(s, 0xFFFF, message, wp, lp, 2, 5000, 0) }

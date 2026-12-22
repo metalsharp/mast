@@ -9,7 +9,7 @@
 
 `signatures/README.md` has the format of the tables."""
 
-import json
+import copy, json
 import os
 import re
 import struct
@@ -26,6 +26,9 @@ STATUSES = ('conformant', 'implemented', 'partial', 'stub')
 TYPES = {'u8': 'b', 'u16': 'h', 'u32': 'w', 'i32': 's', 'u64': 'x', 'i64': 'x', 'i16': 'h', 'ptr': 'x', 'handle': 'x', 'str': 'x', 'wstr': 'x',
          'bool': 'w', 'status': 'w', 'f32': 'f', 'f64': 'd', 'void': 'v'}
 PAGES = dict(line.split() for line in open(os.path.join(TABLES, 'crt-pages')) if not line.startswith('#'))
+# The names of the NT services, in the order of their numbers.
+SERVICES = [line.strip() for line in open(os.path.join(TABLES, 'services')) if not line.startswith('#')]
+NUMBERS = {name: i for i, name in enumerate(SERVICES)}
 DRIVER = {'wdm', 'ntifs', 'ntddk', 'wudfwdm'}
 HOLDER = '// Copyright 2026 MetalSharp\n// SPDX-License-Identifier: AGPL-3.0-only\n//\n// Made by tools/signatures.py.\n'
 
@@ -72,7 +75,7 @@ def page(header, name):
 def read():
     """The libraries in the order of their files, and all functions."""
     libraries, functions = {}, []
-    order = ['ntdll.sig', 'kernelbase.sig', 'kernel32.sig', 'ucrtbase.sig', 'msvcrt.sig', 'ole32.sig']
+    order = ['ntdll.sig', 'kernelbase.sig', 'kernel32.sig', 'ucrtbase.sig', 'msvcrt.sig', 'ole32.sig', 'dbghelp.sig']
     names = sorted((f for f in os.listdir(TABLES) if f.endswith('.sig')), key=lambda f: (order.index(f) if f in order else 9, f))
     for file in names:
         library, module, header, rows = None, None, None, {}
@@ -100,6 +103,10 @@ def read():
                     if name not in source.exports:
                         wrong('%s has no %s' % (words[1], name))
                     library.exports.setdefault(name, source.exports[name])
+            elif words[0] == 'without':
+                # What `same` brought that this one doesn't have.
+                for name in words[1:]:
+                    del library.exports[name]
             elif words[0] == 'data':
                 # Its size, and room before it that its address doesn't show, as a vftable's locator has.
                 library.data[words[1]] = int(words[2])
@@ -128,8 +135,8 @@ def read():
                     rest = words[2:]
                     if rest and rest[0].startswith('@'):
                         library.ordinals[words[0]] = int(rest.pop(0)[1:])
-                    if rest and rest[0].startswith('service:'):
-                        f.service = int(rest.pop(0)[8:], 16)
+                    if library.name == 'ntdll.dll':
+                        f.service = NUMBERS.get(f.name)
                     if rest and rest[0].split(':')[0] == 'host':
                         # A function of the Mac's C library, by its own name or the one given.
                         f.host = rest.pop(0)[5:] or f.name
@@ -255,7 +262,22 @@ def image(library, code, place=None, tables32=None):
     if place is not None:
         library = narrowed(library, code)
     text, data, places = bytearray(), bytearray(), {}
-    for row in library.exports.values():
+    rows = list(library.exports.values())
+    if library.name == 'ntdll.dll':
+        # Windows' stubs of services stand in the order of their numbers, and programs learn the numbers from the places
+        # of the Zw names. So all are here. One that Mast lacks has only that name, and says that it isn't implemented.
+        first, extra, code = [], {}, dict(code)
+        for number, name in enumerate(SERVICES):
+            row = library.exports.get(name)
+            if row is None:
+                row = extra['Zw' + name[2:]] = Function(name, 'service', 'void', [])
+                row.guest, row.service = True, number
+                code[name] = stub(row) if place is None else bytes.fromhex('b8 02 00 00 c0 c3')
+            first.append(row)
+        rows = first + rows
+        library = copy.copy(library)
+        library.exports = {**library.exports, **extra}
+    for row in rows:
         if isinstance(row, Function) and row.key not in places:
             places[row.key] = 0x1000 + len(text)
             body = (code[row.name] if row.guest else stub(row) if place is None else
@@ -269,8 +291,9 @@ def image(library, code, place=None, tables32=None):
     names = sorted(list(library.exports) + list(library.data), key=lambda n: n.encode())
     exports_at = 0x1000 + aligned(len(text), 4096)
     count = len(names)
-    # The ordinal of each name: the fixed ones, and the free numbers from 1 for the rest.
-    ordinal, used, free = dict(library.ordinals), set(library.ordinals.values()), 1
+    # The ordinal of each name: the fixed ones, and free numbers from 3000 for the rest. Windows has none up there, so a
+    # program that asks for a number whose function isn't known here finds nothing, rather than another function.
+    ordinal, used, free = dict(library.ordinals), set(library.ordinals.values()), 3000
     for name in names:
         if name not in ordinal:
             while free in used:
@@ -322,9 +345,9 @@ def image(library, code, place=None, tables32=None):
     size = end + aligned(len(resources), 4096)
     directories = [(exports_at, exports_size), (0, 0), (end, len(resources)), pdata] + [(0, 0)] * 12
     head = b'MZ' + b'\0' * 58 + struct.pack('<I', 64) + b'PE\0\0'
-    # A program of the system, such as cmd.exe, starts at its function CmdStart; a DLL runs nothing when it is loaded.
+    # A program of the system, such as cmd.exe, starts at its one function; a DLL runs nothing when it is loaded.
     program = library.name.endswith('.exe')
-    entry = places[library.exports['CmdStart'].key] if program else 0
+    entry = places[next(iter(library.exports.values())).key] if program else 0
     if place is not None:
         return finished(narrow.headers(library, place, aligned(len(text), 512), sections, directories, size, entry, program), sections)
     head += struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0x0022 if program else 0x2022)

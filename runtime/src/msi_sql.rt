@@ -1,0 +1,759 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The installer's SQL, as the page "SQL Syntax" of the Windows Installer has it: SELECT with several tables, WHERE and
+//! ORDER BY, INSERT, UPDATE, DELETE, CREATE, DROP and ALTER TABLE, with `?` for the values of a record.
+
+use crate::effects::*;
+use crate::msi_db::{self as db, NOTHING, T_COUNT, T_KEYS, T_NAME, T_WIDTH};
+use crate::msi_rec as rec;
+use crate::own::{Buffer, SCRATCH, Wide, copy, give_back, keep, scratch};
+use crate::state::*;
+use crate::text;
+
+pub const BAD_SYNTAX: u64 = 1615;
+const FAILED: u64 = 1627;
+const MOST_TABLES: u64 = 16;
+
+// A query.
+pub const Q_DB: u64 = 0;
+pub const Q_KIND: u64 = 8;
+const Q_TABLES: u64 = 16; // and how many at 24
+const Q_COLUMNS: u64 = 32; // pairs of a table's number and a column's, and how many at 40
+const Q_WHERE: u64 = 48;
+const Q_ORDER: u64 = 56; // the same as the columns, and how many at 64
+const Q_DISTINCT: u64 = 72;
+const Q_SET: u64 = 80; // pairs of a column and a value's node, and how many at 88
+const Q_TEMPORARY: u64 = 96;
+const Q_ROWS: u64 = 104;
+const Q_COUNT: u64 = 112;
+const Q_ROOM: u64 = 120;
+pub const Q_AT: u64 = 128;
+const Q_VALUES: u64 = 136;
+const Q_ASKED: u64 = 144;
+const Q_NAME: u64 = 152;
+const Q_RECORD: u64 = 160;
+const Q_USED: u64 = 168;
+const Q_LIMIT: u64 = 176;
+const Q_NODES: u64 = 184;
+
+pub const SELECT: u64 = 1;
+const INSERT: u64 = 2;
+const UPDATE: u64 = 3;
+const DELETE: u64 = 4;
+const CREATE: u64 = 5;
+const DROP: u64 = 6;
+const ALTER: u64 = 7;
+
+// A node: what it is, and two words.
+const AND: u64 = 1;
+const OR: u64 = 2;
+const COLUMN: u64 = 10;
+const CONSTANT: u64 = 11;
+const ASKED: u64 = 12;
+const EQUAL: u64 = 20;
+const UNEQUAL: u64 = 21;
+const LESS: u64 = 22;
+const GREATER: u64 = 23;
+const UP_TO: u64 = 24;
+const FROM: u64 = 25;
+const IS_NULL: u64 = 30;
+const NOT_NULL: u64 = 31;
+
+fn part(q: u64, size: u64) -> u64 {
+    let at = q + peek(q + Q_USED);
+    if peek(q + Q_USED) + size > peek(q + Q_LIMIT) { return 0; }
+    poke(q + Q_USED, peek(q + Q_USED) + size);
+    at
+}
+fn node(q: u64, op: u64, a: u64, b: u64) -> u64 { let n = part(q, 24); if n != 0 { poke(n, op); poke(n + 8, a); poke(n + 16, b); } n }
+
+// The words of a statement. What a token is: 0 the end, 1 a word, 2 a name in backquotes, 3 a text, 4 a number, or
+// the sign itself, with 128 and 129 for <= and >=, and 130 for <>.
+struct Scan { all: Wide, at: u64, kind: u64, word: Wide }
+fn is_word(c: u64) -> bool { (c >= 48 && c < 58) || (c >= 65 && c < 91) || (c >= 97 && c < 123) || c == 95 || c == 46 || c > 127 }
+fn step(k: &mut Scan) {
+    let w = k.all;
+    let mut i = k.at;
+    while i < w.count && w.get(i) <= 32 { i += 1; }
+    if i >= w.count { k.kind = 0; k.at = i; k.word = NOTHING; return; }
+    let c = w.get(i);
+    let mut n = i + 1;
+    if c == 96 || c == 39 {
+        while n < w.count && w.get(n) != c { n += 1; }
+        k.kind = if n >= w.count { 255 } else if c == 96 { 2 } else { 3 };
+        k.word = w.from(i + 1).first(n - i - 1);
+        k.at = n + 1;
+        return;
+    }
+    if is_word(c) || (c == 45 && w.get(i + 1) >= 48 && w.get(i + 1) < 58) {
+        while n < w.count && is_word(w.get(n)) { n += 1; }
+        k.word = w.from(i).first(n - i);
+        k.kind = if rec::number_in(k.word) != db::NULL_INTEGER { 4 } else { 1 };
+        k.at = n;
+        return;
+    }
+    k.kind = c;
+    k.word = w.from(i).first(1);
+    let d = w.get(i + 1);
+    if c == 60 && d == 61 { k.kind = 128; n += 1; } else if c == 62 && d == 61 { k.kind = 129; n += 1; } else if c == 60 && d == 62 { k.kind = 130; n += 1; }
+    k.at = n;
+}
+/// Whether the token is this word of the language, in any case; it goes on if so.
+fn takes(k: &mut Scan, word: &[u8]) -> bool {
+    if k.kind != 1 || k.word.count != word.len() as u64 { return false; }
+    for i in 0..word.len() { if text::upper(k.word.get(i as u64)) != word[i] as u64 { return false; } }
+    step(k);
+    true
+}
+fn sign(k: &mut Scan, c: u64) -> bool { if k.kind == c { step(k); true } else { false } }
+fn need(b: bool) -> Result<(), u64> { if b { Ok(()) } else { Err(BAD_SYNTAX) } }
+fn name(k: &mut Scan) -> Result<Wide, u64> { need(k.kind == 1 || k.kind == 2 || k.kind == 4)?; let w = k.word; step(k); Ok(w) }
+
+fn table_at(q: u64, i: u64) -> u64 { peek(peek(q + Q_TABLES) + 8 * i) }
+fn tables(q: u64) -> u64 { peek(q + Q_TABLES + 8) }
+/// A column's name, with its table's before it if it has one: the numbers of both.
+fn column(q: u64, k: &mut Scan) -> Result<(u64, u64), u64> {
+    let quoted = k.kind == 2;
+    let mut first = name(k)?;
+    let mut second = NOTHING;
+    if quoted && k.kind == 1 && k.word.get(0) == 46 && k.word.count > 1 { second = k.word.from(1); step(k); }
+    else if quoted && k.kind == 1 && k.word.count == 1 && k.word.get(0) == 46 { step(k); second = name(k)?; }
+    else {
+        // `Table.Column` in one, or a table's name and a dot before one in backquotes.
+        let dot = first.find(46);
+        if dot < first.count {
+            if dot + 1 == first.count { second = name(k)?; } else { second = first.from(dot + 1); }
+            first = first.first(dot);
+        }
+    }
+    for i in 0..tables(q) {
+        let t = table_at(q, i);
+        if second.count != 0 {
+            if !text::same(db::wide(peek(t + T_NAME)), first) { continue; }
+            let c = db::column_named(t, second);
+            return if c == 999 { Err(BAD_SYNTAX) } else { Ok((i, c)) };
+        }
+        let c = db::column_named(t, first);
+        if c != 999 { return Ok((i, c)); }
+    }
+    Err(BAD_SYNTAX)
+}
+fn add_table<S: Sys>(s: &S, q: u64, k: &mut Scan) -> Result<(), u64> {
+    let w = name(k)?;
+    let n = tables(q);
+    need(n < MOST_TABLES)?;
+    let t = db::table(s, peek(q + Q_DB), w);
+    need(t != 0)?;
+    poke(peek(q + Q_TABLES) + 8 * n, t);
+    poke(q + Q_TABLES + 8, n + 1);
+    Ok(())
+}
+fn constant(q: u64, k: &mut Scan) -> Result<u64, u64> {
+    let n = match k.kind {
+        3 => node(q, CONSTANT, db::text(peek(q + Q_DB), k.word), 0),
+        4 => node(q, CONSTANT, db::integer(rec::number_in(k.word)), 0),
+        63 => { let a = peek(q + Q_ASKED); poke(q + Q_ASKED, a + 1); node(q, ASKED, a, 0) }
+        1 => { need(k.word.count == 4 && text::upper(k.word.get(0)) == 78 && text::upper(k.word.get(1)) == 85)?; node(q, CONSTANT, 0, 0) }
+        _ => 0,
+    };
+    need(n != 0)?;
+    step(k);
+    Ok(n)
+}
+fn operand(q: u64, k: &mut Scan) -> Result<u64, u64> {
+    if k.kind == 3 || k.kind == 4 || k.kind == 63 { return constant(q, k); }
+    let (t, c) = column(q, k)?;
+    let n = node(q, COLUMN, t, c);
+    need(n != 0)?;
+    Ok(n)
+}
+fn condition(q: u64, k: &mut Scan) -> Result<u64, u64> {
+    let mut a = both(q, k)?;
+    while takes(k, b"OR") { let b = both(q, k)?; a = node(q, OR, a, b); need(a != 0)?; }
+    Ok(a)
+}
+fn both(q: u64, k: &mut Scan) -> Result<u64, u64> {
+    let mut a = compared(q, k)?;
+    while takes(k, b"AND") { let b = compared(q, k)?; a = node(q, AND, a, b); need(a != 0)?; }
+    Ok(a)
+}
+fn compared(q: u64, k: &mut Scan) -> Result<u64, u64> {
+    if sign(k, 40) { let a = condition(q, k)?; need(sign(k, 41))?; return Ok(a); }
+    let a = operand(q, k)?;
+    if takes(k, b"IS") {
+        let not = takes(k, b"NOT");
+        need(takes(k, b"NULL"))?;
+        let n = node(q, if not { NOT_NULL } else { IS_NULL }, a, 0);
+        need(n != 0)?;
+        return Ok(n);
+    }
+    let op = match k.kind { 61 => EQUAL, 130 => UNEQUAL, 60 => LESS, 62 => GREATER, 128 => UP_TO, 129 => FROM, _ => return Err(BAD_SYNTAX) };
+    step(k);
+    let b = operand(q, k)?;
+    let n = node(q, op, a, b);
+    need(n != 0)?;
+    Ok(n)
+}
+/// A type of CREATE TABLE and ALTER TABLE, with what follows it; and whether the column is temporary.
+fn column_kind(k: &mut Scan) -> Result<(u64, bool), u64> {
+    let mut kind = if takes(k, b"CHAR") || takes(k, b"CHARACTER") {
+        let mut n = 0u64;
+        if sign(k, 40) { need(k.kind == 4)?; n = rec::number_in(k.word); step(k); need(sign(k, 41))?; }
+        0xD00 | least(n, 255)
+    } else if takes(k, b"LONGCHAR") { 0xD00 }
+    else if takes(k, b"SHORT") || takes(k, b"INT") || takes(k, b"INTEGER") { 0x502 }
+    else if takes(k, b"LONG") { 0x104 }
+    else if takes(k, b"OBJECT") { 0x900 }
+    else { return Err(BAD_SYNTAX) };
+    kind |= 0x1000;
+    let mut temporary = false;
+    loop {
+        if takes(k, b"NOT") { need(takes(k, b"NULL"))?; kind &= !0x1000; }
+        else if takes(k, b"LOCALIZABLE") { kind |= 0x200; }
+        else if takes(k, b"TEMPORARY") { temporary = true; }
+        else { return Ok((kind, temporary)); }
+    }
+}
+
+/// Reads a statement and makes the query of it, or the error.
+pub fn prepare<S: Sys>(s: &S, d: u64, w: Wide) -> Result<u64, u64> {
+    let limit = Q_NODES + 8 * MOST_TABLES + 64 * (w.count + 8);
+    let q = keep(limit);
+    poke(q + Q_DB, d);
+    poke(q + Q_LIMIT, limit);
+    poke(q + Q_USED, Q_NODES);
+    poke(q + Q_TABLES, part(q, 8 * MOST_TABLES));
+    db::hold(d);
+    let mut k = Scan { all: w, at: 0, kind: 0, word: NOTHING };
+    step(&mut k);
+    match parse(s, q, &mut k) { Ok(()) => Ok(q), Err(e) => { free(s, q); Err(e) } }
+}
+pub fn free<S: Sys>(s: &S, q: u64) {
+    for i in 0..tables(q) { db::done_with(table_at(q, i)); }
+    if peek(q + Q_ROWS) != 0 { give_back(peek(q + Q_ROWS)); }
+    if peek(q + Q_VALUES) != 0 { give_back(peek(q + Q_VALUES)); }
+    let d = peek(q + Q_DB);
+    give_back(q);
+    db::close(s, d);
+}
+fn parse<S: Sys>(s: &S, q: u64, k: &mut Scan) -> Result<(), u64> {
+    let d = peek(q + Q_DB);
+    let list = part(q, 16 * (k.all.count / 2 + 2));
+    need(list != 0)?;
+    if takes(k, b"SELECT") {
+        poke(q + Q_KIND, SELECT);
+        if takes(k, b"DISTINCT") { poke(q + Q_DISTINCT, 1); }
+        // The tables come after the columns, and are needed first.
+        let start = Scan { all: k.all, at: k.at, kind: k.kind, word: k.word };
+        while !(k.kind == 1 && k.word.count == 4 && text::upper(k.word.get(0)) == 70 && text::upper(k.word.get(1)) == 82 && text::upper(k.word.get(3)) == 77) { need(k.kind != 0 && k.kind != 255)?; step(k); }
+        step(k);
+        loop { add_table(s, q, k)?; if !sign(k, 44) { break; } }
+        let mut c = start;
+        let mut n = 0u64;
+        poke(q + Q_COLUMNS, list);
+        if sign(&mut c, 42) {
+            // All of them.
+            let mut all = 0u64;
+            for i in 0..tables(q) { all += peek(table_at(q, i) + T_WIDTH); }
+            let wide = part(q, 16 * all);
+            let mine = if wide != 0 { wide } else { return Err(BAD_SYNTAX) };
+            for i in 0..tables(q) { for j in 0..peek(table_at(q, i) + T_WIDTH) { poke(mine + 16 * n, i); poke(mine + 16 * n + 8, j); n += 1; } }
+            poke(q + Q_COLUMNS, mine);
+        } else {
+            loop {
+                if c.kind == 3 || c.kind == 4 { let v = constant(q, &mut c)?; poke(list + 16 * n, 999); poke(list + 16 * n + 8, v); }
+                else { let (t, x) = column(q, &mut c)?; poke(list + 16 * n, t); poke(list + 16 * n + 8, x); }
+                n += 1;
+                if !sign(&mut c, 44) { break; }
+            }
+        }
+        poke(q + Q_COLUMNS + 8, n);
+        if takes(k, b"WHERE") { let w = condition(q, k)?; poke(q + Q_WHERE, w); }
+        if takes(k, b"ORDER") {
+            need(takes(k, b"BY"))?;
+            let order = part(q, 16 * 16);
+            need(order != 0)?;
+            poke(q + Q_ORDER, order);
+            let mut m = 0u64;
+            loop { let (t, x) = column(q, k)?; need(m < 16)?; poke(order + 16 * m, t); poke(order + 16 * m + 8, x); m += 1; if !sign(k, 44) { break; } }
+            poke(q + Q_ORDER + 8, m);
+        }
+    } else if takes(k, b"INSERT") {
+        poke(q + Q_KIND, INSERT);
+        need(takes(k, b"INTO"))?;
+        add_table(s, q, k)?;
+        need(sign(k, 40))?;
+        let mut n = 0u64;
+        loop { let (_, x) = column(q, k)?; poke(list + 16 * n, x); n += 1; if !sign(k, 44) { break; } }
+        need(sign(k, 41) && takes(k, b"VALUES") && sign(k, 40))?;
+        for i in 0..n { let v = constant(q, k)?; poke(list + 16 * i + 8, v); if i + 1 < n { need(sign(k, 44))?; } }
+        need(sign(k, 41))?;
+        poke(q + Q_SET, list);
+        poke(q + Q_SET + 8, n);
+        if takes(k, b"TEMPORARY") { poke(q + Q_TEMPORARY, 1); }
+    } else if takes(k, b"UPDATE") {
+        poke(q + Q_KIND, UPDATE);
+        loop { add_table(s, q, k)?; if !sign(k, 44) { break; } }
+        need(takes(k, b"SET"))?;
+        let mut n = 0u64;
+        loop {
+            let (t, x) = column(q, k)?;
+            need(t == 0 && sign(k, 61))?;
+            let v = constant(q, k)?;
+            poke(list + 16 * n, x);
+            poke(list + 16 * n + 8, v);
+            n += 1;
+            if !sign(k, 44) { break; }
+        }
+        poke(q + Q_SET, list);
+        poke(q + Q_SET + 8, n);
+        if takes(k, b"WHERE") { let w = condition(q, k)?; poke(q + Q_WHERE, w); }
+    } else if takes(k, b"DELETE") {
+        poke(q + Q_KIND, DELETE);
+        need(takes(k, b"FROM"))?;
+        add_table(s, q, k)?;
+        if takes(k, b"WHERE") { let w = condition(q, k)?; poke(q + Q_WHERE, w); }
+    } else if takes(k, b"CREATE") {
+        poke(q + Q_KIND, CREATE);
+        need(takes(k, b"TABLE"))?;
+        let w = name(k)?;
+        need(db::table(s, d, w) == 0)?;
+        poke(q + Q_NAME, db::text(d, w));
+        need(sign(k, 40))?;
+        let (mut n, mut lasting) = (0u64, false);
+        loop {
+            let w = name(k)?;
+            let (kind, temporary) = column_kind(k)?;
+            lasting = lasting || !temporary;
+            poke(list + 16 * n, db::text(d, w));
+            poke(list + 16 * n + 8, kind);
+            n += 1;
+            if !sign(k, 44) { break; }
+        }
+        need(takes(k, b"PRIMARY") && takes(k, b"KEY"))?;
+        loop {
+            let w = db::known(d, name(k)?);
+            let mut i = 0u64;
+            while i < n && peek(list + 16 * i) != w { i += 1; }
+            need(i < n)?;
+            poke(list + 16 * i + 8, peek(list + 16 * i + 8) | 0x2000);
+            if !sign(k, 44) { break; }
+        }
+        need(sign(k, 41))?;
+        if takes(k, b"HOLD") {}
+        poke(q + Q_SET, list);
+        poke(q + Q_SET + 8, n);
+        poke(q + Q_TEMPORARY, if lasting { 0 } else { 1 });
+    } else if takes(k, b"DROP") {
+        poke(q + Q_KIND, DROP);
+        need(takes(k, b"TABLE"))?;
+        let w = name(k)?;
+        need(db::table(s, d, w) != 0)?;
+        poke(q + Q_NAME, db::text(d, w));
+    } else if takes(k, b"ALTER") {
+        poke(q + Q_KIND, ALTER);
+        need(takes(k, b"TABLE"))?;
+        let w = name(k)?;
+        need(db::table(s, d, w) != 0)?;
+        poke(q + Q_NAME, db::text(d, w));
+        // HOLD and FREE count who needs a temporary table; here it stays until the database goes.
+        if takes(k, b"ADD") {
+            let w = name(k)?;
+            let (kind, temporary) = column_kind(k)?;
+            poke(list, db::text(d, w));
+            poke(list + 8, kind);
+            poke(q + Q_SET, list);
+            poke(q + Q_SET + 8, 1);
+            poke(q + Q_TEMPORARY, if temporary { 1 } else { 0 });
+            takes(k, b"HOLD");
+        } else { need(takes(k, b"HOLD") || takes(k, b"FREE"))?; }
+    } else { return Err(BAD_SYNTAX); }
+    need(k.kind == 0)
+}
+
+// Running one.
+
+fn value_of(q: u64, n: u64, rows: u64) -> u64 {
+    match peek(n) {
+        COLUMN => db::cell(peek(rows + 8 * peek(n + 8)), peek(n + 16)),
+        CONSTANT => peek(n + 8),
+        _ => peek(peek(q + Q_VALUES) + 8 * peek(n + 8)),
+    }
+}
+fn holds(q: u64, n: u64, rows: u64) -> bool {
+    let (op, a, b) = (peek(n), peek(n + 8), peek(n + 16));
+    if op == AND { return holds(q, a, rows) && holds(q, b, rows); }
+    if op == OR { return holds(q, a, rows) || holds(q, b, rows); }
+    let x = value_of(q, a, rows);
+    if op == IS_NULL { return x == 0; }
+    if op == NOT_NULL { return x != 0; }
+    let y = value_of(q, b, rows);
+    if op == EQUAL { return x == y; }
+    if op == UNEQUAL { return x != y; }
+    if x == 0 || y == 0 { return false; }
+    let order = compare(x, y);
+    match op { LESS => order == 1, GREATER => order == 3, UP_TO => order != 3, _ => order != 1 }
+}
+/// Less, equal or greater, as 1, 2 or 3; nothing is less than all.
+fn compare(x: u64, y: u64) -> u64 {
+    if x == y { return 2; }
+    if x == 0 { return 1; }
+    if y == 0 { return 3; }
+    if db::is_integer(x) && db::is_integer(y) { return if db::value(x) ^ 1 << 63 < db::value(y) ^ 1 << 63 { 1 } else { 3 }; }
+    if db::is_integer(x) || db::is_integer(y) { return if db::is_integer(x) { 1 } else { 3 }; }
+    text::compare(db::wide(x), db::wide(y), false)
+}
+/// Which tables a condition needs, as bits.
+fn needs(n: u64) -> u64 {
+    match peek(n) {
+        AND | OR | EQUAL | UNEQUAL | LESS | GREATER | UP_TO | FROM => needs(peek(n + 8)) | needs(peek(n + 16)),
+        IS_NULL | NOT_NULL => needs(peek(n + 8)),
+        COLUMN => 1 << peek(n + 8) as u32,
+        _ => 0,
+    }
+}
+fn split(n: u64, list: u64, count: u64) -> u64 {
+    if n == 0 { return count; }
+    if peek(n) == AND && count < 60 { let c = split(peek(n + 8), list, count); return split(peek(n + 16), list, c); }
+    poke(list + 8 * count, n);
+    count + 1
+}
+/// If a condition says that a column of table `t` equals what the tables of `have` give, that column and the value's node.
+fn link_of(n: u64, t: u64, have: u64) -> Option<(u64, u64)> {
+    if peek(n) != EQUAL { return None; }
+    let (a, b) = (peek(n + 8), peek(n + 16));
+    if peek(a) == COLUMN && peek(a + 8) == t && needs(b) & !have == 0 { return Some((peek(a + 16), b)); }
+    if peek(b) == COLUMN && peek(b + 8) == t && needs(a) & !have == 0 { return Some((peek(b + 16), a)); }
+    None
+}
+/// The search: 8 words for each table that it takes, one after the other: the table's number, the column that is looked up or
+/// 999 and the value's node; then the conditions that can be told from there on, as bits.
+struct Plan { steps: u64, conditions: u64, count: u64, rows: u64 }
+fn search(q: u64, p: &Plan, depth: u64) {
+    let n = tables(q);
+    if depth == n { found(q, p.rows); return; }
+    let e = p.steps + 32 * depth;
+    let t = table_at(q, peek(e));
+    let c = peek(e + 8);
+    let v = if c != 999 { value_of(q, peek(e + 16), p.rows) } else { 0 };
+    let mut i = if c != 999 { db::find(t, c, v, 0) } else if peek(t + T_COUNT) != 0 { 1 } else { 0 };
+    while i != 0 {
+        poke(p.rows + 8 * peek(e), db::row(t, i - 1));
+        let mut good = true;
+        for k in 0..p.count { if peek(e + 24) >> k as u32 & 1 != 0 && good { good = holds(q, peek(p.conditions + 8 * k), p.rows); } }
+        if good { search(q, p, depth + 1); }
+        i = if c != 999 { db::find(t, c, v, i) } else if i < peek(t + T_COUNT) { i + 1 } else { 0 };
+    }
+}
+fn found(q: u64, rows: u64) {
+    let (n, each) = (peek(q + Q_COUNT), 8 * tables(q));
+    if n == peek(q + Q_ROOM) {
+        let more = if n == 0 { 16 } else { 2 * n };
+        let list = keep(each * more);
+        copy(list, peek(q + Q_ROWS), each * n);
+        if peek(q + Q_ROWS) != 0 { give_back(peek(q + Q_ROWS)); }
+        poke(q + Q_ROWS, list);
+        poke(q + Q_ROOM, more);
+    }
+    copy(peek(q + Q_ROWS) + each * n, rows, each);
+    poke(q + Q_COUNT, n + 1);
+}
+fn collect<S: Sys>(s: &S, q: u64) {
+    let n = tables(q);
+    poke(q + Q_COUNT, 0);
+    poke(q + Q_AT, 0);
+    let list = scratch(s, 8 * 64);
+    let count = split(peek(q + Q_WHERE), list, 0);
+    let steps = scratch(s, 32 * n);
+    let (mut have, mut told) = (0u64, 0u64);
+    for depth in 0..n {
+        // A table that can be looked up goes before the next one in the statement's order.
+        let e = steps + 32 * depth;
+        let mut chosen = 99u64;
+        let (mut column, mut node) = (999u64, 0u64);
+        for t in 0..n {
+            if have >> t as u32 & 1 != 0 || column != 999 { continue; }
+            if chosen == 99 { chosen = t; }
+            for k in 0..count { if column == 999 { if let Some((c, v)) = link_of(peek(list + 8 * k), t, have) { chosen = t; column = c; node = v; } } }
+        }
+        have |= 1 << chosen as u32;
+        poke(e, chosen);
+        poke(e + 8, column);
+        poke(e + 16, node);
+        let mut now = 0u64;
+        for k in 0..count { if told >> k as u32 & 1 == 0 && needs(peek(list + 8 * k)) & !have == 0 { now |= 1 << k as u32; } }
+        told |= now;
+        poke(e + 24, now);
+    }
+    let p = Plan { steps, conditions: list, count, rows: scratch(s, 8 * n) };
+    search(q, &p, 0);
+}
+fn cell_of(q: u64, rows: u64, pair: u64) -> u64 { if peek(pair) == 999 { value_of(q, peek(pair + 8), rows) } else { db::cell(peek(rows + 8 * peek(pair)), peek(pair + 8)) } }
+fn ordered(q: u64, a: u64, b: u64) -> bool {
+    for i in 0..peek(q + Q_ORDER + 8) {
+        let pair = peek(q + Q_ORDER) + 16 * i;
+        let c = compare(cell_of(q, a, pair), cell_of(q, b, pair));
+        if c != 2 { return c == 1; }
+    }
+    true
+}
+fn sort<S: Sys>(s: &S, q: u64) {
+    let (n, each) = (peek(q + Q_COUNT), 8 * tables(q));
+    let (mut from, mut to) = (peek(q + Q_ROWS), scratch(s, n * each + 8));
+    let mut run = 1u64;
+    while run < n {
+        let mut at = 0u64;
+        while at < n {
+            let (mut i, middle, end) = (at, least(at + run, n), least(at + 2 * run, n));
+            let mut j = middle;
+            for k in at..end {
+                let first = i < middle && (j >= end || ordered(q, from + each * i, from + each * j));
+                copy(to + each * k, from + each * if first { i } else { j }, each);
+                if first { i += 1; } else { j += 1; }
+            }
+            at = end;
+        }
+        let was = from;
+        from = to;
+        to = was;
+        run *= 2;
+    }
+    if from != peek(q + Q_ROWS) { copy(peek(q + Q_ROWS), from, n * each); }
+}
+fn unique(q: u64) {
+    let (n, each) = (peek(q + Q_COUNT), 8 * tables(q));
+    let rows = peek(q + Q_ROWS);
+    let mut kept = 0u64;
+    for i in 0..n {
+        let mut again = false;
+        for k in 0..kept {
+            if again { break; }
+            let mut same = true;
+            for c in 0..peek(q + Q_COLUMNS + 8) { let p = peek(q + Q_COLUMNS) + 16 * c; if cell_of(q, rows + each * i, p) != cell_of(q, rows + each * k, p) { same = false; } }
+            again = same;
+        }
+        if !again { copy(rows + each * kept, rows + each * i, each); kept += 1; }
+    }
+    poke(q + Q_COUNT, kept);
+}
+
+/// The cell that a field of a record is, for a column; a stream's is told as 1.
+fn cell_from<S: Sys>(s: &S, d: u64, r: u64, i: u64) -> u64 {
+    match rec::kind(r, i) {
+        rec::NUMBER => db::integer(rec::number(r, i)),
+        rec::TEXT => db::text(d, rec::text_of(s, r, i)),
+        rec::STREAM => 1,
+        _ => 0,
+    }
+}
+/// All that a record's stream has, from its beginning, in new memory.
+fn stream_bytes<S: Sys>(s: &S, r: u64, i: u64) -> (u64, u64) {
+    let p = rec::reader(r, i);
+    if p == 0 { return (0, 0); }
+    let (n, was) = (db::reader_size(p), db::reader_at(p));
+    db::reader_go(p, 0);
+    let to = keep(n + 8);
+    let got = db::read(s, p, to, n);
+    db::reader_go(p, was);
+    (to, got)
+}
+/// Puts a value in a row: a text where the column wants an integer, and the other way round, is changed to it.
+fn put<S: Sys>(s: &S, d: u64, t: u64, row: u64, column: u64, value: u64, r: u64, field: u64) {
+    let kind = db::kind_of(t, column);
+    if db::is_stream(kind) {
+        if value != 1 || r == 0 { db::set_cell(row, column, 0); return; }
+        let (at, size) = stream_bytes(s, r, field);
+        let w = if peek(t + db::T_MADE) != 0 { db::wide(db::cell(row, 0)) } else { db::stream_name(s, t, row) };
+        db::set_stream(d, w, 0, at, size);
+        db::set_cell(row, column, db::text(d, w));
+        return;
+    }
+    let v = if db::is_text(kind) && db::is_integer(value) { let mut b = Buffer::new(s); db::put_cell(&mut b, value); db::text(d, b.done()) }
+        else if !db::is_text(kind) && value != 0 && !db::is_integer(value) { let n = rec::number_in(db::wide(value)); if n == db::NULL_INTEGER { 0 } else { db::integer(n) } }
+        else { value };
+    db::set_cell(row, column, v);
+}
+/// Whether a new row has all that it must; then it goes in, or the error.
+fn insert<S: Sys>(s: &S, d: u64, t: u64, row: u64) -> u64 {
+    if peek(t + db::T_MADE) != 0 { give_back(row); return 0; }
+    for i in 0..peek(t + T_WIDTH) { if db::kind_of(t, i) & 0x1000 == 0 && db::cell(row, i) == 0 && !db::is_text(db::kind_of(t, i)) { give_back(row); return FAILED; } }
+    if db::twin(t, row) != 0 { give_back(row); return FAILED; }
+    db::add_row(t, row);
+    db::changed(d, t);
+    let _ = s;
+    0
+}
+
+/// Executes a query with the values of a record, or 0: 0 or the error.
+pub fn execute<S: Sys>(s: &S, q: u64, r: u64) -> u64 {
+    let d = peek(q + Q_DB);
+    let asked = peek(q + Q_ASKED);
+    if asked != 0 {
+        if r == 0 || rec::count(r) < asked { return 87; }
+        if peek(q + Q_VALUES) == 0 { poke(q + Q_VALUES, keep(8 * asked)); }
+        for i in 0..asked { poke(peek(q + Q_VALUES) + 8 * i, cell_from(s, d, r, i + 1)); }
+    }
+    let mark = s.t(SCRATCH);
+    let e = run(s, q, d, r);
+    s.set_t(SCRATCH, mark);
+    e
+}
+fn run<S: Sys>(s: &S, q: u64, d: u64, r: u64) -> u64 {
+    let field = |n: u64| -> u64 { if peek(n) == ASKED { peek(n + 8) + 1 } else { 0 } };
+    match peek(q + Q_KIND) {
+        SELECT => {
+            // Those that are made anew each time.
+            for i in 0..tables(q) {
+                let t = table_at(q, i);
+                if peek(t + db::T_MADE) != 0 && peek(q + Q_RECORD) != 0 { let n = db::table(s, d, db::wide(peek(t + T_NAME))); poke(peek(q + Q_TABLES) + 8 * i, n); db::done_with(t); }
+            }
+            poke(q + Q_RECORD, 1);
+            collect(s, q);
+            if peek(q + Q_ORDER + 8) != 0 { sort(s, q); }
+            if peek(q + Q_DISTINCT) != 0 { unique(q); }
+            0
+        }
+        INSERT => {
+            let t = table_at(q, 0);
+            let row = db::new_row(t);
+            // The keys first: a stream is named after them.
+            for pass in 0..2u64 { for i in 0..peek(q + Q_SET + 8) {
+                let (c, n) = (peek(peek(q + Q_SET) + 16 * i), peek(peek(q + Q_SET) + 16 * i + 8));
+                if db::is_stream(db::kind_of(t, c)) == (pass == 1) { put(s, d, t, row, c, value_of(q, n, 0), r, field(n)); }
+            } }
+            if peek(q + Q_TEMPORARY) != 0 { poke(row, 1); }
+            insert(s, d, t, row)
+        }
+        UPDATE => {
+            collect(s, q);
+            let t = table_at(q, 0);
+            let each = 8 * tables(q);
+            for k in 0..peek(q + Q_COUNT) {
+                let row = peek(peek(q + Q_ROWS) + each * k);
+                for i in 0..peek(q + Q_SET + 8) {
+                    let (c, n) = (peek(peek(q + Q_SET) + 16 * i), peek(peek(q + Q_SET) + 16 * i + 8));
+                    if db::kind_of(t, c) & 0x2000 != 0 { return FAILED; }
+                    put(s, d, t, row, c, value_of(q, n, 0), r, field(n));
+                }
+            }
+            db::changed(d, t);
+            // These are no rows to fetch.
+            poke(q + Q_COUNT, 0);
+            0
+        }
+        DELETE => {
+            collect(s, q);
+            let t = table_at(q, 0);
+            for k in 0..peek(q + Q_COUNT) { delete(d, t, peek(peek(q + Q_ROWS) + 8 * k)); }
+            poke(q + Q_COUNT, 0);
+            0
+        }
+        CREATE => {
+            if db::table(s, d, db::wide(peek(q + Q_NAME))) != 0 { return FAILED; }
+            db::add_table(d, peek(q + Q_NAME), peek(q + Q_SET), peek(q + Q_SET + 8), peek(q + Q_TEMPORARY) != 0);
+            0
+        }
+        kind => {
+            let t = db::table(s, d, db::wide(peek(q + Q_NAME)));
+            if t == 0 { return FAILED; }
+            if kind == DROP { db::drop_table(d, t); }
+            else if peek(q + Q_SET + 8) != 0 { let list = peek(q + Q_SET); db::add_column(d, t, peek(list), peek(list + 8), peek(q + Q_TEMPORARY) != 0); }
+            0
+        }
+    }
+}
+/// Takes a row out, with the streams of its cells.
+fn delete(d: u64, t: u64, row: u64) {
+    for i in 0..peek(t + T_WIDTH) {
+        if db::is_stream(db::kind_of(t, i)) && db::cell(row, i) != 0 { let x = db::stream(d, db::wide(db::cell(row, i)), 0); if x != 0 { db::drop_stream(d, x); } }
+    }
+    if peek(t + db::T_MADE) != 0 { return; }
+    for i in 0..peek(t + T_COUNT) { if db::row(t, i) == row { db::remove_row(t, i); break; } }
+    db::changed(d, t);
+}
+
+/// The next row as a record, or 0 after the last.
+pub fn fetch<S: Sys>(s: &S, q: u64) -> u64 {
+    if peek(q + Q_AT) >= peek(q + Q_COUNT) { return 0; }
+    poke(q + Q_AT, peek(q + Q_AT) + 1);
+    let r = rec::new(peek(q + Q_COLUMNS + 8));
+    fill_record(s, q, r);
+    r
+}
+fn current(q: u64) -> u64 { if peek(q + Q_AT) == 0 { 0 } else { peek(q + Q_ROWS) + 8 * tables(q) * (peek(q + Q_AT) - 1) } }
+fn fill_record<S: Sys>(s: &S, q: u64, r: u64) {
+    let d = peek(q + Q_DB);
+    let rows = current(q);
+    for i in 0..peek(q + Q_COLUMNS + 8) {
+        let pair = peek(q + Q_COLUMNS) + 16 * i;
+        let c = cell_of(q, rows, pair);
+        if db::is_integer(c) { rec::set_number(s, r, i + 1, db::value(c)); }
+        else if peek(pair) != 999 && db::is_stream(db::kind_of(table_at(q, peek(pair)), peek(pair + 8))) {
+            let x = if c == 0 { 0 } else { db::stream(d, db::wide(c), 0) };
+            if x != 0 { rec::set_stream(s, r, i + 1, d, x); } else { rec::clear(s, r, i + 1); }
+        } else { rec::set_text(s, r, i + 1, db::wide(c)); }
+    }
+}
+/// The names of the columns in a record if `kinds` is false, else their types as MsiViewGetColumnInfo has them.
+pub fn columns<S: Sys>(s: &S, q: u64, kinds: bool) -> u64 {
+    let n = peek(q + Q_COLUMNS + 8);
+    let r = rec::new(n);
+    for i in 0..n {
+        let pair = peek(q + Q_COLUMNS) + 16 * i;
+        if peek(pair) == 999 { continue; }
+        let c = db::column(table_at(q, peek(pair)), peek(pair + 8));
+        if !kinds { rec::set_text(s, r, i + 1, db::wide(peek(c + db::C_NAME))); continue; }
+        let mut b = Buffer::new(s);
+        put_kind(&mut b, peek(c + db::C_TYPE), peek(c + db::C_TEMPORARY) != 0);
+        rec::set_text(s, r, i + 1, b.done());
+    }
+    r
+}
+pub fn put_kind<S: Sys>(b: &mut Buffer<S>, kind: u64, temporary: bool) {
+    let c = if db::is_stream(kind) { 118 } else if db::is_text(kind) { if temporary { 103 } else if kind & 0x200 != 0 { 108 } else { 115 } } else if temporary { 106 } else { 105 };
+    b.unit(if kind & 0x1000 != 0 { c - 32 } else { c });
+    b.number(if db::is_stream(kind) { 0 } else { kind & 0xFF }, true);
+}
+/// MsiViewModify, of a view with one table: 0 or the error.
+pub fn modify<S: Sys>(s: &S, q: u64, mode: u64, r: u64) -> u64 {
+    if peek(q + Q_KIND) != SELECT || tables(q) != 1 { return FAILED; }
+    let d = peek(q + Q_DB);
+    let t = table_at(q, 0);
+    let rows = current(q);
+    let row = if rows == 0 { 0 } else { peek(rows) };
+    let mode = signed32(mode);
+    // The record's values in the row's columns, the keys or the others.
+    let set = |to: u64, keys: bool| { for i in 0..peek(q + Q_COLUMNS + 8) {
+        let c = peek(peek(q + Q_COLUMNS) + 16 * i + 8);
+        if peek(peek(q + Q_COLUMNS) + 16 * i) == 0 && (db::kind_of(t, c) & 0x2000 != 0) == keys { put(s, d, t, to, c, cell_from(s, d, r, i + 1), r, i + 1); }
+    } };
+    if mode == 0 || mode == 0xFFFFFFFFFFFFFFFF { if row == 0 { return FAILED; } fill_record(s, q, r); return 0; }
+    if mode >= 8 { return 0; }
+    if mode == 6 { if row == 0 { return FAILED; } delete(d, t, row); return 0; }
+    if mode == 2 {
+        if row == 0 { return FAILED; }
+        set(row, false);
+        db::changed(d, t);
+        return 0;
+    }
+    let new = db::new_row(t);
+    set(new, true);
+    let old = db::twin(t, new);
+    if old != 0 && mode != 1 && mode != 7 {
+        give_back(new);
+        // Assigning and replacing change the row with these keys; merging leaves it.
+        if mode != 5 { set(db::row(t, old - 1), false); db::changed(d, t); }
+        return 0;
+    }
+    set(new, false);
+    if mode == 7 { poke(new, 1); }
+    insert(s, d, t, new)
+}
+/// The keys of a table in a record, with the table's name in field 0.
+pub fn keys<S: Sys>(s: &S, t: u64) -> u64 {
+    let r = rec::new(peek(t + T_KEYS));
+    rec::set_text(s, r, 0, db::wide(peek(t + T_NAME)));
+    for i in 0..peek(t + T_KEYS) { rec::set_text(s, r, i + 1, db::wide(peek(db::column(t, i) + db::C_NAME))); }
+    r
+}

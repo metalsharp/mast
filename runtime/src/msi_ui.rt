@@ -1,0 +1,1084 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The installer's windows: the dialogs of a package's tables Dialog, Control, ControlEvent, ControlCondition and
+//! EventMapping, and the small window of the basic level. An installer's unit is a twelfth of the height of the 10-point
+//! system font, so 4/3 of a pixel. Pictures, lines and texts are drawn by the dialog; the others are controls of their own.
+//! Partial: SelectionTree is a list whose lines switch with a double click, a VolumeCostList has only C:, and there are no
+//! billboards.
+
+use crate::effects::*;
+use crate::gdi;
+use crate::msi;
+use crate::msi_db::{self as db, NOTHING, NULL_INTEGER};
+use crate::msi_format as format;
+use crate::msi_rec as rec;
+use crate::msi_run::*;
+use crate::msi_search as search;
+use crate::own::{Buffer, Wide, ascii, give_back, keep};
+use crate::shellapi::{guest_free, guest_text};
+use crate::state::*;
+use crate::text;
+use crate::window::{self, room, room_back, room_mark, room_text};
+
+/// The dialogs that are open in this process, in the installer's record.
+const M_DIALOGS: u64 = 128;
+
+// A dialog.
+const D_NEXT: u64 = 0;
+const D_WINDOW: u64 = 8;
+const D_ROW: u64 = 16;
+const D_LIST: u64 = 24;
+const D_COUNT: u64 = 32;
+/// How it ended: 1 return, 2 exit, 3 retry, 4 ignore, 5 another dialog, whose name is at D_NEW.
+const D_END: u64 = 40;
+const D_NEW: u64 = 48; // and its units at 56
+const D_DEFAULT: u64 = 64;
+const D_CANCEL: u64 = 72;
+const D_SESSION: u64 = 80;
+const D_FONTS: u64 = 88;
+/// The folder that its directory controls show.
+const D_PATH: u64 = 96; // and its units at 104
+const D_BUSY: u64 = 112;
+const D_WIDTH: u64 = 120;
+const D_HEIGHT: u64 = 128;
+const D_SIZE: u64 = 136;
+const MOST: u64 = 256;
+
+// A control.
+const C_ROW: u64 = 0;
+const C_KIND: u64 = 8;
+const C_WINDOW: u64 = 16;
+const C_X: u64 = 24;
+const C_Y: u64 = 32;
+const C_W: u64 = 40;
+const C_H: u64 = 48;
+const C_FLAGS: u64 = 56;
+const C_SHOWN: u64 = 64;
+const C_ENABLED: u64 = 72;
+const C_TEXT: u64 = 80; // and its units at 88
+const C_PICTURE: u64 = 96;
+const C_FONT: u64 = 104;
+const C_COLOR: u64 = 112;
+const C_PROPERTY: u64 = 120; // and its units at 128
+const C_VALUE: u64 = 136; // and its units at 144
+const C_NAME: u64 = 152; // and its units at 160
+const C_SIZE: u64 = 168;
+
+const LABEL: u64 = 1;
+const PICTURE: u64 = 2;
+const ICON: u64 = 3;
+const LINE: u64 = 4;
+const BUTTON: u64 = 5;
+const CHECK: u64 = 6;
+const RADIO: u64 = 7;
+const EDIT: u64 = 8;
+const PATH: u64 = 9;
+const BAR: u64 = 10;
+const RICH: u64 = 11;
+const FOLDERS: u64 = 12;
+const FOLDER_LIST: u64 = 13;
+const VOLUMES: u64 = 14;
+const VOLUME: u64 = 15;
+const TREE: u64 = 16;
+const GROUP: u64 = 17;
+const LIST: u64 = 18;
+const CHOICE: u64 = 19;
+const LINK: u64 = 20;
+const NOTHING_SHOWN: u64 = 21;
+
+// The progress, in the session.
+const U_TOTAL: u64 = 0;
+const U_DONE: u64 = 8;
+const U_STEP: u64 = 16;
+const U_BACK: u64 = 24;
+const U_BASIC: u64 = 32;
+const U_SHOWN: u64 = 40;
+
+fn progress_of(x: u64) -> u64 { if peek(x + X_UI) == 0 { poke(x + X_UI, keep(48)); } peek(x + X_UI) }
+fn wide_at(at: u64) -> Wide { Wide { at: peek(at), count: peek(at + 8) } }
+fn put_wide(at: u64, w: Wide) { poke(at, w.at); poke(at + 8, w.count); }
+fn first<S: Sys>(s: &S) -> u64 { peek(msi::record_of(s) + M_DIALOGS) }
+fn dialog_of<S: Sys>(s: &S, h: u64) -> u64 { let mut d = first(s); while d != 0 && peek(d + D_WINDOW) != h & 0xFFFFFFFF { d = peek(d); } d }
+fn control(d: u64, i: u64) -> u64 { peek(d + D_LIST) + C_SIZE * i }
+fn named(d: u64, w: Wide) -> u64 { for i in 0..peek(d + D_COUNT) { let c = control(d, i); if text::same(wide_at(c + C_NAME), w) { return i + 1; } } 0 }
+/// Installer's units in pixels.
+fn pixels(n: u64) -> u64 { let v = if n >> 63 != 0 { 0 } else { n }; (v * 4 + 2) / 3 }
+
+fn words_of<S: Sys>(s: &S, h: u64) -> Wide {
+    let n = window::GetWindowTextLengthW(s, h).unwrap_or(0) & 0xFFFFFFFF;
+    let mark = room_mark(s);
+    let at = window::room_low(s, 2 * n + 4);
+    let n = window::GetWindowTextW(s, h, at, n + 1).unwrap_or(0) & 0xFFFFFFFF;
+    let mut b = Buffer::new(s);
+    if let Ok(p) = s.span(at, 2 * n + 2, READ) { b.bytes(p, 2 * n); }
+    let w = b.done();
+    room_back(s, mark);
+    w
+}
+fn say<S: Sys>(s: &S, h: u64, w: Wide) -> Result<(), Fault> { let mark = room_mark(s); window::SetWindowTextW(s, h, room_text(s, w, false))?; room_back(s, mark); Ok(()) }
+fn send_text<S: Sys>(s: &S, h: u64, m: u64, wp: u64, w: Wide) -> Answer { let mark = room_mark(s); let r = window::SendMessageW(s, h, m, wp, room_text(s, w, false)); room_back(s, mark); r }
+
+// Texts and fonts.
+
+/// A text without its style, `{\Style}` or `{&Style}` at its start, and the style's name.
+fn styled(w: Wide) -> (Wide, Wide) {
+    if w.get(0) == 123 && (w.get(1) == 92 || w.get(1) == 38) && w.count > 2 { let k = w.find(125); if k < w.count { return (w.from(k + 1), w.first(k).from(2)); } }
+    (w, NOTHING)
+}
+/// A style's font and colour. Fonts live as long as their dialog.
+fn font<S: Sys>(s: &S, d: u64, style: Wide) -> Result<(u64, u64), Fault> {
+    let x = peek(d + D_SESSION);
+    let name = if style.count == 0 { of(s, x, b"DefaultUIFont") } else { style };
+    let t = table(s, x, b"TextStyle");
+    let r = if t == 0 { 0 } else { find(x, t, name) };
+    let fonts = peek(d + D_FONTS);
+    let mut i = 0u64;
+    while i < 15 && peek(fonts + 16 * i + 8) != 0 { if peek(fonts + 16 * i) == r { break; } i += 1; }
+    if peek(fonts + 16 * i + 8) == 0 {
+        let size = if r == 0 { 8 } else { cell_number(r, 2) };
+        let size = if size == NULL_INTEGER || size == 0 { 8 } else { size };
+        let bits = if r == 0 { 0 } else { cell_number(r, 4) };
+        let bits = if bits == NULL_INTEGER { 0 } else { bits };
+        let mark = room_mark(s);
+        let face = room_text(s, if r == 0 { ascii(s, b"MS Shell Dlg") } else { cell_text(r, 1) }, false);
+        let h = gdi::CreateFontW(s, ((size * 96 + 36) / 72).wrapping_neg() & 0xFFFFFFFF, 0, 0, 0, if bits & 1 != 0 { 700 } else { 400 }, bits >> 1 & 1, bits >> 2 & 1, bits >> 3 & 1, 1, 0, 0, 0, 0, face)?;
+        room_back(s, mark);
+        poke(fonts + 16 * i, r);
+        poke(fonts + 16 * i + 8, h);
+    }
+    let color = if r == 0 { NULL_INTEGER } else { cell_number(r, 3) };
+    Ok((peek(fonts + 16 * i + 8), if color == NULL_INTEGER { 0 } else { color & 0xFFFFFF }))
+}
+/// A picture of the table Binary: an IPicture, or 0.
+fn picture<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    let t = table(s, x, b"Binary");
+    let r = if t == 0 { 0 } else { find(x, t, name) };
+    let base = peek(x + X_DB);
+    let e = if r == 0 { 0 } else { db::stream(base, db::stream_name(s, t, r), 0) };
+    if e == 0 { return Ok(0); }
+    let path = crate::msi_script::own_path(s, x, b".img");
+    let (at, n) = db::bytes(s, base, e);
+    db::write_file(s, path, at, n);
+    give_back(at);
+    let mark = room_mark(s);
+    let iid = room(s, 32);
+    // IPicture {7BF80980-BF32-101A-8BBB-00AA00300CAB}
+    s.w64(iid, 0x101ABF327BF80980)?;
+    s.w64(iid + 8, 0xAB0C3000AA00BB8B)?;
+    let g = guest_text(s, path);
+    let e = crate::picture::OleLoadPicturePath(s, g, 0, 0, 0, iid, iid + 16)?;
+    let p = if e >> 31 & 1 != 0 { 0 } else { s.rp(iid + 16)? };
+    guest_free(s, g);
+    room_back(s, mark);
+    crate::k_files::delete_file(s, path)?;
+    Ok(p)
+}
+
+// Making a dialog.
+
+/// Properties that a control shows: the one that it names, or, with the attribute Indirect 8, the one named in that.
+fn bound<S: Sys>(s: &S, x: u64, c: u64) -> Wide { let _ = s; let w = wide_at(c + C_PROPERTY); if peek(c + C_FLAGS) & 8 != 0 { get(x, w) } else { w } }
+fn add(d: u64, kind: u64, name: Wide, at: [u64; 4], flags: u64, text: Wide) -> u64 {
+    let n = peek(d + D_COUNT);
+    if n >= MOST { return control(d, MOST - 1); }
+    poke(d + D_COUNT, n + 1);
+    let c = control(d, n);
+    poke(c + C_KIND, kind);
+    for i in 0..4u64 { poke(c + C_X + 8 * i, pixels(at[i as usize])); }
+    poke(c + C_FLAGS, flags);
+    poke(c + C_SHOWN, flags & 1);
+    poke(c + C_ENABLED, flags >> 1 & 1);
+    put_wide(c + C_NAME, name);
+    put_wide(c + C_TEXT, text);
+    c
+}
+fn kind_of(w: Wide) -> u64 {
+    let kinds: [(&[u8], u64); 21] = [(b"Text", LABEL), (b"Bitmap", PICTURE), (b"Icon", ICON), (b"Line", LINE), (b"PushButton", BUTTON), (b"CheckBox", CHECK), (b"RadioButtonGroup", RADIO), (b"Edit", EDIT),
+        (b"MaskedEdit", EDIT), (b"PathEdit", PATH), (b"ProgressBar", BAR), (b"ScrollableText", RICH), (b"DirectoryCombo", FOLDERS), (b"DirectoryList", FOLDER_LIST), (b"VolumeCostList", VOLUMES),
+        (b"VolumeSelectCombo", VOLUME), (b"SelectionTree", TREE), (b"GroupBox", GROUP), (b"ListBox", LIST), (b"ComboBox", CHOICE), (b"Hyperlink", LINK)];
+    for k in kinds.iter() { if w.is(k.0) { return k.1; } }
+    // A ListView has a ListBox's lines.
+    if w.is(b"ListView") { LIST } else { NOTHING_SHOWN }
+}
+/// The window behind a control, by its kind.
+fn make<S: Sys>(s: &S, d: u64, i: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let c = control(d, i);
+    let kind = peek(c + C_KIND);
+    let flags = peek(c + C_FLAGS);
+    // The styles: BS_, ES_, LBS_, CBS_ and WS_BORDER, WS_VSCROLL, WS_HSCROLL, WS_TABSTOP, WS_GROUP.
+    let (class, style, ex): (&[u8], u64, u64) = match kind {
+        BUTTON => (b"Button", 0x10000 | if flags & 0x40000 != 0 { 0x80 } else if flags & 0x80000 != 0 { 0x40 } else { 0 }, 0),
+        LINK => (b"SysLink", 0x10000, 0),
+        CHECK => (b"Button", 0x12003, 0),
+        RADIO => (b"Button", 0x2009 | if peek(c + C_VALUE + 16) != 0 { 0 } else { 0 }, 0),
+        EDIT | PATH => (b"Edit", 0x10080 | if flags & 0x10000 != 0 && kind == EDIT { 0x200004 } else { 0 } | if flags & 0x200000 != 0 { 0x20 } else { 0 }, 0x200),
+        BAR => (b"msctls_progress32", 1, 0),
+        RICH => (b"RichEdit20W", 0x210804, 0x200),
+        FOLDERS | VOLUME => (b"ComboBox", 0x210003, 0),
+        CHOICE => (b"ComboBox", 0x210000 | if flags & 0x20000 != 0 { 3 } else { 2 } | if flags & 0x10000 != 0 { 0 } else { 0x100 }, 0),
+        FOLDER_LIST | LIST | VOLUMES | TREE => (b"ListBox", 0x210101 | if kind == LIST && flags & 0x10000 == 0 { 2 } else { 0 }, 0x200),
+        GROUP => (b"Button", 7, 0),
+        _ => return Ok(()),
+    };
+    if kind == RICH { let _ = crate::module::load(s, ascii(s, b"riched20.dll"))?; }
+    // A dialog's control that Escape presses has the number of IDCANCEL.
+    let id = if peek(d + D_CANCEL) == i + 1 { 2 } else { 1000 + i };
+    let mark = room_mark(s);
+    let shown = if kind == BAR || kind == RICH || kind == EDIT || kind == PATH || (kind == BUTTON && flags & 0xC0000 != 0) { NOTHING } else { wide_at(c + C_TEXT) };
+    // The list of a combo box drops below its place.
+    let tall = if kind == FOLDERS || kind == VOLUME || kind == CHOICE { most(peek(c + C_H), 200) } else { peek(c + C_H) };
+    let style = 0x40000000 | style | if peek(c + C_SHOWN) != 0 { 0x10000000 } else { 0 } | if peek(c + C_ENABLED) != 0 { 0 } else { 0x8000000 };
+    let (class_at, text_at) = (room_text(s, ascii(s, class), false), room_text(s, shown, false));
+    let h = window::CreateWindowExW(s, ex, class_at, text_at, style, peek(c + C_X), peek(c + C_Y), peek(c + C_W), tall, peek(d + D_WINDOW), id, 0, 0)?;
+    room_back(s, mark);
+    poke(c + C_WINDOW, h & 0xFFFFFFFF);
+    if h == 0 { return Ok(()); }
+    window::SendMessageW(s, h, 0x30, peek(c + C_FONT), 0)?;
+    let name = bound(s, x, c);
+    match kind {
+        BUTTON => if peek(c + C_PICTURE) != 0 {
+            let mark = room_mark(s);
+            let to = room(s, 16);
+            crate::picture::MastPicture_get_Handle(s, peek(c + C_PICTURE), to)?;
+            // BM_SETIMAGE with an icon or a bitmap.
+            window::SendMessageW(s, h, 0xF7, if flags & 0x80000 != 0 { 1 } else { 0 }, s.r32(to)?)?;
+            room_back(s, mark);
+        },
+        BAR => { window::SendMessageW(s, h, 0x406, 0, 1000)?; }
+        RICH => {
+            let (at, n, _) = text::narrow(s, text::ANSI, wide_at(c + C_TEXT), 63);
+            let g = crate::com::guest_copy(s, at, n + 1);
+            if g != 0 { s.w8(g + n, 0)?; }
+            // EM_EXLIMITTEXT and EM_SETTEXTEX, with a SETTEXTEX of the ANSI page.
+            window::SendMessageW(s, h, 0x435, 0, 0x7FFFFFFF)?;
+            let how = crate::shellapi::guest_alloc(s, 8);
+            window::SendMessageW(s, h, 0x461, how, g)?;
+            guest_free(s, how);
+            guest_free(s, g);
+        }
+        CHECK | RADIO => set_mark(s, d, c)?,
+        EDIT | PATH => {
+            // EM_LIMITTEXT, from the text "{80}".
+            let t = wide_at(c + C_TEXT);
+            if t.get(0) == 123 { let n = text::number(t.from(1), 10).0; if n != 0 { window::SendMessageW(s, h, 0xC5, n, 0)?; } }
+            say(s, h, if kind == PATH { peek_path(s, d, c) } else { get(x, name) })?;
+        }
+        LIST | CHOICE => fill_list(s, d, c)?,
+        FOLDERS | FOLDER_LIST => show_folder(s, d, c)?,
+        VOLUMES | VOLUME => show_volume(s, d, c)?,
+        TREE => show_features(s, d, c)?,
+        _ => {}
+    }
+    Ok(())
+}
+/// A check box's or radio button's mark, by its property.
+fn set_mark<S: Sys>(s: &S, d: u64, c: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let now = get(x, bound(s, x, c));
+    let value = wide_at(c + C_VALUE);
+    let on = if peek(c + C_KIND) == CHECK { now.count != 0 } else { now.count == value.count && text::compare(now, value, false) == 2 };
+    window::SendMessageW(s, peek(c + C_WINDOW), 0xF1, if on { 1 } else { 0 }, 0)?;
+    Ok(())
+}
+/// The lines of a ListBox or ComboBox, from the tables with these names.
+fn fill_list<S: Sys>(s: &S, d: u64, c: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let (h, combo) = (peek(c + C_WINDOW), peek(c + C_KIND) == CHOICE);
+    let t = table(s, x, if combo { b"ComboBox" } else { b"ListBox" });
+    let name = wide_at(c + C_PROPERTY);
+    let now = get(x, bound(s, x, c));
+    // LB_RESETCONTENT, LB_ADDSTRING, LB_SETITEMDATA, LB_SETCURSEL, or the same of a combo box.
+    window::SendMessageW(s, h, if combo { 0x14B } else { 0x184 }, 0, 0)?;
+    // The rows by their order.
+    let mut last = 0u64;
+    loop {
+        let (mut best, mut at) = (0x10000u64, 0u64);
+        for i in 0..count(t) { let r = row(t, i); if r != 0 && text::same(cell_text(r, 0), name) { let o = cell_number(r, 1); if o > last && o < best { best = o; at = i + 1; } } }
+        if at == 0 { break; }
+        last = best;
+        let r = row(t, at - 1);
+        let value = cell_text(r, 2);
+        let mut shown = format::words(s, x, cell_text(r, 3))?;
+        if shown.count == 0 { shown = value; }
+        let i = send_text(s, h, if combo { 0x143 } else { 0x180 }, 0, shown)?;
+        window::SendMessageW(s, h, if combo { 0x151 } else { 0x19A }, i, at)?;
+        if text::same(value, now) && now.count != 0 { window::SendMessageW(s, h, if combo { 0x14E } else { 0x186 }, i, 0)?; }
+    }
+    if combo && window::SendMessageW(s, h, 0x147, 0, 0)? & 0xFFFFFFFF == 0xFFFFFFFF { say(s, h, now)?; }
+    Ok(())
+}
+
+// Folders, volumes and features.
+
+/// The folder that a dialog's directory controls show: at first that of the control's property.
+fn peek_path<S: Sys>(s: &S, d: u64, c: u64) -> Wide {
+    let x = peek(d + D_SESSION);
+    if peek(d + D_PATH + 8) == 0 || peek(c + C_FLAGS) & 2 == 0 { let w = get(x, bound(s, x, c)); if peek(c + C_FLAGS) & 2 == 0 { return w; } put_wide(d + D_PATH, own_copy(x, w)); }
+    wide_at(d + D_PATH)
+}
+fn show_folder<S: Sys>(s: &S, d: u64, c: u64) -> Result<(), Fault> {
+    let h = peek(c + C_WINDOW);
+    let path = peek_path(s, d, c);
+    if peek(c + C_KIND) == FOLDERS {
+        window::SendMessageW(s, h, 0x14B, 0, 0)?;
+        let i = send_text(s, h, 0x143, 0, path)?;
+        window::SendMessageW(s, h, 0x14E, i, 0)?;
+        return Ok(());
+    }
+    window::SendMessageW(s, h, 0x184, 0, 0)?;
+    // The nearest folder that is there.
+    let mut p = path;
+    while p.count > 3 && !search::is_folder(s, p) { p = parent(p); }
+    let (list, n) = crate::shellapi::names(s, p, ascii(s, b"*"))?;
+    for i in 0..n {
+        let name = wide_at(list + 24 * i);
+        if peek(list + 24 * i + 16) & 0x10 != 0 { send_text(s, h, 0x180, 0, name)?; }
+        give_back(name.at);
+    }
+    Ok(())
+}
+/// The folder above one, with a separator at its end.
+fn parent(w: Wide) -> Wide { let t = if w.count != 0 && w.get(w.count - 1) == 92 { w.first(w.count - 1) } else { w }; let k = t.after_last(92); if k == 0 { w } else { w.first(k) } }
+fn go_to<S: Sys>(s: &S, d: u64, path: Wide) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let w = search::with_slash(s, path);
+    put_wide(d + D_PATH, own_copy(x, w));
+    for i in 0..peek(d + D_COUNT) {
+        let c = control(d, i);
+        if peek(c + C_WINDOW) == 0 || peek(c + C_FLAGS) & 2 == 0 { continue; }
+        match peek(c + C_KIND) { FOLDERS | FOLDER_LIST => show_folder(s, d, c)?, PATH => say(s, peek(c + C_WINDOW), w)?, _ => {} }
+    }
+    Ok(())
+}
+fn show_volume<S: Sys>(s: &S, d: u64, c: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let h = peek(c + C_WINDOW);
+    let mut b = Buffer::new(s);
+    b.ascii(b"C:");
+    if peek(c + C_KIND) == VOLUMES {
+        b.ascii(b"    ");
+        b.wide(of(s, x, b"PrimaryVolumeSpaceAvailable"));
+        b.ascii(b"    ");
+        b.wide(of(s, x, b"PrimaryVolumeSpaceRequired"));
+    }
+    let i = send_text(s, h, if peek(c + C_KIND) == VOLUMES { 0x180 } else { 0x143 }, 0, b.done())?;
+    if peek(c + C_KIND) == VOLUME { window::SendMessageW(s, h, 0x14E, i, 0)?; }
+    Ok(())
+}
+/// A feature's line: whether it will be there, and its title, below its parent's.
+fn show_features<S: Sys>(s: &S, d: u64, c: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let h = peek(c + C_WINDOW);
+    let was = window::SendMessageW(s, h, 0x188, 0, 0)?;
+    window::SendMessageW(s, h, 0x184, 0, 0)?;
+    features_below(s, x, h, NOTHING, 0)?;
+    window::SendMessageW(s, h, 0x186, was, 0)?;
+    Ok(())
+}
+fn features_below<S: Sys>(s: &S, x: u64, h: u64, above: Wide, depth: u64) -> Result<(), Fault> {
+    let t = table(s, x, b"Feature");
+    if depth > 16 { return Ok(()); }
+    let mut last = 0u64;
+    loop {
+        // By the column Display: 0 isn't shown. Two with the same number come in the table's order.
+        let (mut best, mut at) = (NULL_INTEGER, 0u64);
+        for i in 0..count(t) {
+            let r = row(t, i);
+            if r == 0 || !text::same(cell_text(r, 1), above) { continue; }
+            let o = cell_number(r, 4);
+            if o == NULL_INTEGER || o == 0 || o >> 63 != 0 { continue; }
+            let k = o << 16 | i;
+            if k > last && (at == 0 || k < best) { best = k; at = i + 1; }
+        }
+        if at == 0 { return Ok(()); }
+        last = best;
+        let r = row(t, at - 1);
+        let name = cell_text(r, 0);
+        let (now, then) = feature_states(x, name);
+        let state = if then == NO_STATE { now } else { then };
+        let mut b = Buffer::new(s);
+        for _ in 0..depth { b.ascii(b"    "); }
+        b.ascii(if state == LOCAL || state == SOURCE { b"[x] " } else { b"[  ] " });
+        b.wide(cell_text(r, 2));
+        let i = send_text(s, h, 0x180, 0, b.done())?;
+        window::SendMessageW(s, h, 0x19A, i, at)?;
+        features_below(s, x, h, name, depth + 1)?;
+    }
+}
+/// Chooses a feature or all, as the events AddLocal, AddSource, Remove and Reinstall do: in the session, and in the
+/// property that the execution reads.
+fn choose<S: Sys>(s: &S, x: u64, name: Wide, property: &[u8]) -> Result<(), Fault> {
+    let all = text::same(name, ascii(s, b"ALL"));
+    if all { put(s, x, property, ascii(s, b"ALL")); return Ok(()); }
+    let lists: [&[u8]; 4] = [b"ADDLOCAL", b"ADDSOURCE", b"REMOVE", b"REINSTALL"];
+    for l in lists.iter() {
+        let here = l.len() == property.len() && l[0] == property[0] && l[l.len() - 1] == property[l.len() - 1];
+        let mut b = Buffer::new(s);
+        let mut rest = of(s, x, l);
+        while rest.count != 0 { let k = rest.find(44); let one = rest.first(k); if !text::same(one, name) { if b.size != 0 { b.unit(44); } b.wide(one); } rest = rest.from(k + 1); }
+        if here { if b.size != 0 { b.unit(44); } b.wide(name); }
+        put(s, x, l, b.done());
+    }
+    if property[0] == 82 && property.len() > 6 { return Ok(()); }
+    set_feature(s, x, name, if property[0] == 82 { ABSENT } else if property.len() == 8 { LOCAL } else { SOURCE });
+    Ok(())
+}
+
+/// Opens a dialog of the table.
+fn open<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    let r = find(x, table(s, x, b"Dialog"), name);
+    if r == 0 { log(s, x, b"There is no dialog ", name)?; return Ok(0); }
+    let d = keep(D_SIZE);
+    poke(d + D_ROW, r);
+    poke(d + D_SESSION, x);
+    poke(d + D_LIST, keep(C_SIZE * MOST));
+    poke(d + D_FONTS, keep(16 * 16));
+    let t = table(s, x, b"Control");
+    for i in 0..count(t) {
+        let q = row(t, i);
+        if q == 0 || !text::same(cell_text(q, 0), cell_text(r, 0)) { continue; }
+        let kind = kind_of(cell_text(q, 2));
+        let own = cell_text(q, 1);
+        let flags = cell_number(q, 7);
+        let flags = if flags == NULL_INTEGER { 0 } else { flags };
+        let at = [cell_number(q, 3), cell_number(q, 4), cell_number(q, 5), cell_number(q, 6)];
+        // The text of a mapped control comes with its event. A license isn't formatted text.
+        let raw = cell_text(q, 9);
+        let (plain, style) = if kind == RICH { (raw, NOTHING) } else { styled(raw) };
+        let words = if kind == RICH || kind == PICTURE || kind == ICON || kind == EDIT { plain } else { let w = format::words(s, x, plain)?; let (w2, _) = styled(w); w2 };
+        // A property may give the style too.
+        let style = if style.count == 0 && kind == LABEL { styled(format::words(s, x, plain)?).1 } else { style };
+        let words = own_copy(x, words);
+        let (font_h, color) = font(s, d, style)?;
+        if kind == RADIO {
+            // Each button of the group, by the table RadioButton.
+            let b = table(s, x, b"RadioButton");
+            let mut some = false;
+            for k in 0..count(b) {
+                let e = row(b, k);
+                if e == 0 || !text::same(cell_text(e, 0), cell_text(q, 8)) { continue; }
+                let label = own_copy(x, format::words(s, x, styled(cell_text(e, 7)).0)?);
+                let c = add(d, RADIO, own, [at[0] + cell_number(e, 3), at[1] + cell_number(e, 4), cell_number(e, 5), cell_number(e, 6)], flags, label);
+                poke(c + C_ROW, q);
+                put_wide(c + C_PROPERTY, cell_text(q, 8));
+                put_wide(c + C_VALUE, cell_text(e, 2));
+                poke(c + C_FONT, font_h);
+                some = true;
+            }
+            if some { continue; }
+        }
+        let c = add(d, kind, own, at, flags, words);
+        poke(c + C_ROW, q);
+        poke(c + C_FONT, font_h);
+        poke(c + C_COLOR, color);
+        put_wide(c + C_PROPERTY, cell_text(q, 8));
+        if kind == CHECK { let v = find(x, table(s, x, b"CheckBox"), cell_text(q, 8)); put_wide(c + C_VALUE, if v == 0 { own_copy(x, ascii(s, b"1")) } else { cell_text(v, 1) }); }
+        if kind == PICTURE || kind == ICON || (kind == BUTTON && flags & 0xC0000 != 0) { let p = picture(s, x, format::words(s, x, words)?)?; poke(c + C_PICTURE, p); }
+    }
+    poke(d + D_CANCEL, named(d, cell_text(r, 9)));
+    let default = named(d, cell_text(r, 8));
+    poke(d + D_DEFAULT, default);
+    conditions(s, d, false)?;
+    let title = own_copy(x, format::words(s, x, cell_text(r, 6))?);
+    let (cx, cy) = (cell_number(r, 1), cell_number(r, 2));
+    begin_window(s, d, title, pixels(cell_number(r, 3)), pixels(cell_number(r, 4)), cx, cy)?;
+    if peek(d + D_WINDOW) == 0 { return Ok(0); }
+    let start = named(d, cell_text(r, 7));
+    let h = if start == 0 { 0 } else { peek(control(d, start - 1) + C_WINDOW) };
+    if h != 0 { window::SetFocus(s, h)?; }
+    Ok(d)
+}
+/// The dialog's window and its controls', shown.
+fn begin_window<S: Sys>(s: &S, d: u64, title: Wide, w: u64, h: u64, cx: u64, cy: u64) -> Result<(), Fault> {
+    let m = msi::record_of(s);
+    // The procedures of the controls are user32's, which msiexec doesn't import.
+    let _ = crate::module::load(s, ascii(s, b"user32.dll"))?;
+    let Ok(module) = crate::module::load(s, ascii(s, b"msi.dll"))? else { return Ok(()); };
+    let mark = room_mark(s);
+    let class = room_text(s, ascii(s, b"MsiDialogCloseNoAction"), false);
+    // WNDCLASSEXW; a second time it is there already.
+    let k = room(s, 80);
+    s.w32(k, 80)?;
+    s.w64(k + 8, crate::module::own(s, module, b"MastMsiDialogProc"))?;
+    s.w64(k + 24, module)?;
+    s.w64(k + 40, crate::icons::LoadCursorW(s, 0, 32512)?)?;
+    s.w64(k + 48, 16)?;
+    s.w64(k + 64, class)?;
+    window::RegisterClassExW(s, k)?;
+    // WS_CAPTION, WS_SYSMENU, WS_MINIMIZEBOX for those that may, WS_CLIPCHILDREN.
+    let small = peek(d + D_ROW) == 0 || cell_number(peek(d + D_ROW), 5) & 4 != 0;
+    let style = 0x82C80000u64 | if small { 0x20000 } else { 0 };
+    let r = room(s, 16);
+    s.w32(r + 8, w)?;
+    s.w32(r + 12, h)?;
+    window::AdjustWindowRectEx(s, r, style, 0, 0)?;
+    let (ow, oh) = ((s.r32(r + 8)?.wrapping_sub(s.r32(r)?)) & 0xFFFFFFFF, (s.r32(r + 12)?.wrapping_sub(s.r32(r + 4)?)) & 0xFFFFFFFF);
+    // SPI_GETWORKAREA
+    let area = window::room_low(s, 16);
+    crate::look::SystemParametersInfoW(s, 0x30, 0, area, 0)?;
+    let (left, top, right, bottom) = (s.r32(area)?, s.r32(area + 4)?, s.r32(area + 8)?, s.r32(area + 12)?);
+    let place = |from: u64, to: u64, size: u64, part: u64| -> u64 { let free = if to > from + size { to - from - size } else { 0 }; from + free * least(if part == NULL_INTEGER { 50 } else { part }, 100) / 100 };
+    let owner = if first(s) != 0 { peek(first(s) + D_WINDOW) } else { peek(m + msi::M_WINDOW) };
+    let name = room_text(s, title, false);
+    let window_h = window::CreateWindowExW(s, 0x10001, class, name, style, place(left, right, ow, cx), place(top, bottom, oh, cy), ow, oh, owner, 0, module, 0)?;
+    room_back(s, mark);
+    poke(d + D_WINDOW, window_h & 0xFFFFFFFF);
+    poke(d + D_WIDTH, w);
+    poke(d + D_HEIGHT, h);
+    if window_h == 0 { return Ok(()); }
+    poke(d, first(s));
+    poke(m + M_DIALOGS, d);
+    // In the order that Tab goes: from the first control along Control_Next, then the others.
+    let made = keep(MOST);
+    let mut i = if peek(d + D_ROW) != 0 { named(d, cell_text(peek(d + D_ROW), 7)) } else { 0 };
+    while i != 0 && peek8(made + i - 1) == 0 {
+        let q = peek(control(d, i - 1) + C_ROW);
+        // All buttons of a group have its name.
+        let group = wide_at(control(d, i - 1) + C_NAME);
+        for j in 0..peek(d + D_COUNT) { if peek8(made + j) == 0 && text::same(wide_at(control(d, j) + C_NAME), group) { poke8(made + j, 1); make(s, d, j)?; } }
+        i = named(d, cell_text(q, 10));
+    }
+    for j in 0..peek(d + D_COUNT) { if peek8(made + j) == 0 { make(s, d, j)?; } }
+    give_back(made);
+    let i = peek(d + D_DEFAULT);
+    if i != 0 && peek(control(d, i - 1) + C_WINDOW) != 0 { window::SendMessageW(s, peek(control(d, i - 1) + C_WINDOW), 0xF4, 1, 1)?; }
+    window::ShowWindow(s, window_h, 5)?;
+    crate::paint::UpdateWindow(s, window_h)?;
+    Ok(())
+}
+fn close<S: Sys>(s: &S, d: u64) -> Result<(), Fault> {
+    let m = msi::record_of(s);
+    let mut at = m + M_DIALOGS;
+    while peek(at) != 0 && peek(at) != d { at = peek(at); }
+    if peek(at) == d { poke(at, peek(d)); }
+    let h = peek(d + D_WINDOW);
+    poke(d + D_WINDOW, 0);
+    if h != 0 { window::DestroyWindow(s, h)?; }
+    for i in 0..16u64 { let f = peek(peek(d + D_FONTS) + 16 * i + 8); if f != 0 { gdi::DeleteObject(s, f)?; } }
+    for i in 0..peek(d + D_COUNT) { let p = peek(control(d, i) + C_PICTURE); if p != 0 { crate::comobj::release(s, p)?; } }
+    give_back(peek(d + D_FONTS));
+    give_back(peek(d + D_LIST));
+    give_back(d);
+    Ok(())
+}
+
+// Conditions and events.
+
+/// The table ControlCondition: what is shown, enabled and default now.
+fn conditions<S: Sys>(s: &S, d: u64, live: bool) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    if peek(d + D_ROW) == 0 { return Ok(()); }
+    let name = cell_text(peek(d + D_ROW), 0);
+    let t = table(s, x, b"ControlCondition");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || !text::same(cell_text(r, 0), name) { continue; }
+        if format::condition(s, x, cell_text(r, 3)) != 1 { continue; }
+        let (which, what) = (cell_text(r, 1), cell_text(r, 2));
+        for k in 0..peek(d + D_COUNT) {
+            let c = control(d, k);
+            if !text::same(wide_at(c + C_NAME), which) { continue; }
+            if what.is(b"Default") {
+                let old = peek(d + D_DEFAULT);
+                if live && old != k + 1 {
+                    if old != 0 && peek(control(d, old - 1) + C_WINDOW) != 0 { window::SendMessageW(s, peek(control(d, old - 1) + C_WINDOW), 0xF4, 0, 1)?; }
+                    if peek(c + C_WINDOW) != 0 { window::SendMessageW(s, peek(c + C_WINDOW), 0xF4, 1, 1)?; }
+                }
+                poke(d + D_DEFAULT, k + 1);
+                continue;
+            }
+            let (shows, on) = (what.is(b"Show") || what.is(b"Hide"), what.is(b"Show") || what.is(b"Enable"));
+            let at = c + if shows { C_SHOWN } else { C_ENABLED };
+            let new = if on { 1 } else { 0 };
+            if peek(at) == new { continue; }
+            poke(at, new);
+            if live { appear(s, d, c, shows)?; }
+        }
+    }
+    Ok(())
+}
+fn appear<S: Sys>(s: &S, d: u64, c: u64, shows: bool) -> Result<(), Fault> {
+    let h = peek(c + C_WINDOW);
+    if h == 0 { return again(s, d, c); }
+    if shows { window::ShowWindow(s, h, if peek(c + C_SHOWN) != 0 { 5 } else { 0 })?; } else { window::EnableWindow(s, h, peek(c + C_ENABLED))?; }
+    Ok(())
+}
+/// Has a control that the dialog draws drawn again.
+fn again<S: Sys>(s: &S, d: u64, c: u64) -> Result<(), Fault> {
+    let mark = room_mark(s);
+    let r = room(s, 16);
+    rectangle(s, c, r)?;
+    crate::paint::InvalidateRect(s, peek(d + D_WINDOW), r, 1)?;
+    room_back(s, mark);
+    Ok(())
+}
+fn rectangle<S: Sys>(s: &S, c: u64, r: u64) -> Result<(), Fault> {
+    s.w32(r, peek(c + C_X))?;
+    s.w32(r + 4, peek(c + C_Y))?;
+    s.w32(r + 8, peek(c + C_X) + peek(c + C_W))?;
+    s.w32(r + 12, peek(c + C_Y) + most(peek(c + C_H), 1))
+}
+/// A property has another value: the open dialogs show it.
+pub fn changed<S: Sys>(s: &S, x: u64, name: Wide) -> Result<(), Fault> {
+    let mut d = first(s);
+    while d != 0 {
+        if peek(d + D_SESSION) == x && peek(d + D_BUSY) == 0 {
+            poke(d + D_BUSY, 1);
+            for i in 0..peek(d + D_COUNT) {
+                let c = control(d, i);
+                if peek(c + C_WINDOW) == 0 || peek(c + C_PROPERTY + 8) == 0 { continue; }
+                if !text::same(bound(s, x, c), name) && !text::same(wide_at(c + C_PROPERTY), name) { continue; }
+                match peek(c + C_KIND) {
+                    CHECK | RADIO => set_mark(s, d, c)?,
+                    EDIT | PATH => { let w = get(x, bound(s, x, c)); if !text::same(w, words_of(s, peek(c + C_WINDOW))) { say(s, peek(c + C_WINDOW), w)?; } if peek(c + C_KIND) == PATH && peek(c + C_FLAGS) & 2 != 0 { put_wide(d + D_PATH, own_copy(x, w)); } }
+                    _ => {}
+                }
+            }
+            conditions(s, d, true)?;
+            poke(d + D_BUSY, 0);
+        }
+        d = peek(d);
+    }
+    Ok(())
+}
+fn assign<S: Sys>(s: &S, x: u64, name: Wide, w: Wide) -> Result<(), Fault> { let name = own_copy(x, name); set(x, name, w); changed(s, x, name) }
+/// Puts what was typed into its property.
+fn take<S: Sys>(s: &S, d: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    for i in 0..peek(d + D_COUNT) {
+        let c = control(d, i);
+        let kind = peek(c + C_KIND);
+        if peek(c + C_WINDOW) == 0 || peek(c + C_FLAGS) & 2 == 0 { continue; }
+        if kind == EDIT { let name = bound(s, x, c); let w = words_of(s, peek(c + C_WINDOW)); if name.count != 0 && !(text::compare(w, get(x, name), false) == 2) { assign(s, x, name, w)?; } }
+        if kind == PATH { let w = words_of(s, peek(c + C_WINDOW)); if w.count != 0 { put_wide(d + D_PATH, own_copy(x, search::with_slash(s, w))); } }
+    }
+    Ok(())
+}
+/// The events of a control, in their order. Of those that open or end dialogs the last one whose condition holds counts,
+/// and it comes after the others.
+fn press<S: Sys>(s: &S, d: u64, i: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let c = control(d, i);
+    if peek(d + D_ROW) == 0 {
+        // The basic level's only button.
+        poke(x + X_STOPPED, 1);
+        window::EnableWindow(s, peek(c + C_WINDOW), 0)?;
+        return Ok(());
+    }
+    take(s, d)?;
+    let t = table(s, x, b"ControlEvent");
+    let (dialog_name, own) = (cell_text(peek(d + D_ROW), 0), wide_at(c + C_NAME));
+    let mut last = 0u64;
+    let (mut event, mut target) = (NOTHING, NOTHING);
+    loop {
+        let (mut best, mut r) = (NULL_INTEGER, 0u64);
+        for k in 0..count(t) {
+            let q = row(t, k);
+            if q == 0 || !text::same(cell_text(q, 0), dialog_name) || !text::same(cell_text(q, 1), own) { continue; }
+            let o = cell_number(q, 5);
+            let key = (if o == NULL_INTEGER { 0 } else { o }) << 20 | (k + 1);
+            if key > last && (r == 0 || key < best) { best = key; r = q; }
+        }
+        if r == 0 { break; }
+        last = best;
+        let e = cell_text(r, 2);
+        let holds = format::condition(s, x, cell_text(r, 4)) == 1;
+        // A condition that isn't there never holds. SpawnWaitDialog waits for its condition, and here all is known by then.
+        if !holds || e.is(b"SpawnWaitDialog") { continue; }
+        let a = own_copy(x, format::words(s, x, cell_text(r, 3))?);
+        if e.is(b"NewDialog") || e.is(b"SpawnDialog") || e.is(b"EndDialog") { event = e; target = a; continue; }
+        effect(s, d, e, a)?;
+        if first(s) == 0 { return Ok(()); }
+    }
+    if event.is(b"EndDialog") { poke(d + D_END, if target.is(b"Exit") { 2 } else if target.is(b"Retry") { 3 } else if target.is(b"Ignore") { 4 } else { 1 }); }
+    else if event.is(b"NewDialog") { put_wide(d + D_NEW, target); poke(d + D_END, 5); }
+    else if event.count != 0 {
+        let code = show(s, x, target)?;
+        if code != 0 {
+            poke(d + D_END, if code == USER_EXIT { 2 } else if code == SUSPEND { 3 } else { 4 });
+            // A dialog that is only there meanwhile has nobody that waits for its end.
+            if !modal(d) { poke(x + X_STOPPED, 1); }
+        }
+    }
+    Ok(())
+}
+fn modal(d: u64) -> bool { peek(d + D_ROW) != 0 && cell_number(peek(d + D_ROW), 5) & 2 != 0 }
+fn effect<S: Sys>(s: &S, d: u64, e: Wide, a: Wide) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    if e.get(0) == 91 {
+        // [Property]: its value, or none for {}.
+        let name = own_copy(x, format::words(s, x, e.first(e.count - 1).from(1))?);
+        return assign(s, x, name, if a.is(b"{}") { NOTHING } else { a });
+    }
+    if e.is(b"DoAction") { action_run(s, x, a)?; return changed(s, x, NOTHING); }
+    if e.is(b"SetTargetPath") {
+        // The folder that a control of this dialog has for it, or the property's own.
+        let mut w = NOTHING;
+        for i in 0..peek(d + D_COUNT) { let c = control(d, i); let k = peek(c + C_KIND); if (k == PATH || k == FOLDERS || k == FOLDER_LIST) && peek(c + C_FLAGS) & 2 != 0 && text::same(bound(s, x, c), a) { w = wide_at(d + D_PATH); break; } }
+        if w.count == 0 { w = get(x, a); }
+        let mut q = msi::plain(msi::SET_TARGET_PATH);
+        q.h = handle(s, x);
+        q.t = a;
+        q.u = w;
+        msi::perform(s, &q)?;
+        return changed(s, x, a);
+    }
+    if e.is(b"AddLocal") { return choose(s, x, a, b"ADDLOCAL"); }
+    if e.is(b"AddSource") { return choose(s, x, a, b"ADDSOURCE"); }
+    if e.is(b"Remove") { return choose(s, x, a, b"REMOVE"); }
+    if e.is(b"Reinstall") { return choose(s, x, a, b"REINSTALL"); }
+    if e.is(b"ReinstallMode") { put(s, x, b"REINSTALLMODE", a); return Ok(()); }
+    if e.is(b"SetInstallLevel") { put(s, x, b"INSTALLLEVEL", a); return Ok(()); }
+    if e.is(b"EnableRollback") { put(s, x, b"DISABLEROLLBACK", if a.is(b"False") { ascii(s, b"1") } else { NOTHING }); return Ok(()); }
+    if e.is(b"DirectoryListUp") { return go_to(s, d, parent(wide_at(d + D_PATH))); }
+    if e.is(b"DirectoryListNew") {
+        // "Folder|New Folder", of the table UIText.
+        let r = find(x, table(s, x, b"UIText"), ascii(s, b"NewFolder"));
+        let name = if r == 0 { ascii(s, b"New Folder") } else { let w = cell_text(r, 1); if w.find(124) < w.count { w.from(w.find(124) + 1) } else { w } };
+        let mut b = Buffer::new(s);
+        b.wide(wide_at(d + D_PATH));
+        b.wide(name);
+        let w = b.done();
+        crate::shell::make_all(s, w);
+        return go_to(s, d, w);
+    }
+    if e.is(b"DirectoryListOpen") { for i in 0..peek(d + D_COUNT) { if peek(control(d, i) + C_KIND) == FOLDER_LIST { return enter_folder(s, d, i); } } return Ok(()); }
+    if e.is(b"Reset") {
+        poke(d + D_PATH + 8, 0);
+        for i in 0..peek(d + D_COUNT) { let c = control(d, i); if peek(c + C_PROPERTY + 8) != 0 { changed(s, x, wide_at(c + C_PROPERTY))?; } }
+        return Ok(());
+    }
+    if e.is(b"MsiLaunchApp") { let p = file_path(s, x, a); if let Some(h) = crate::msi_custom::start(s, if p.count == 0 { a } else { p }, NOTHING, false, 0) { crate::object::close(s, h); } return Ok(()); }
+    // CheckTargetPath, CheckExistingTargetPath, ValidateProductID, SelectionBrowse and the Restart Manager's ones: nothing here.
+    log(s, x, b"Nothing to do for the event ", e)
+}
+fn enter_folder<S: Sys>(s: &S, d: u64, i: u64) -> Result<(), Fault> {
+    let h = peek(control(d, i) + C_WINDOW);
+    let k = window::SendMessageW(s, h, 0x188, 0, 0)? & 0xFFFFFFFF;
+    if k == 0xFFFFFFFF { return Ok(()); }
+    let mark = room_mark(s);
+    let at = window::room_low(s, 1040);
+    let n = window::SendMessageW(s, h, 0x189, k, at)? & 0xFFFF;
+    let mut b = Buffer::new(s);
+    b.wide(wide_at(d + D_PATH));
+    if n < 512 { b.bytes(s.span(at, 2 * n + 2, READ)?, 2 * n); }
+    let w = b.done();
+    room_back(s, mark);
+    go_to(s, d, w)
+}
+/// A notice of a control's.
+fn command<S: Sys>(s: &S, d: u64, id: u64, code: u64) -> Result<(), Fault> {
+    let x = peek(d + D_SESSION);
+    let i = if id == 2 { peek(d + D_CANCEL) } else if id == 1 { peek(d + D_DEFAULT) } else if id >= 1000 { id - 999 } else { 0 };
+    if i == 0 || i > peek(d + D_COUNT) { return Ok(()); }
+    let i = i - 1;
+    let c = control(d, i);
+    let h = peek(c + C_WINDOW);
+    if peek(c + C_ENABLED) == 0 || peek(d + D_BUSY) != 0 { return Ok(()); }
+    match peek(c + C_KIND) {
+        BUTTON | LINK => if code == 0 { press(s, d, i)?; },
+        CHECK => if code == 0 {
+            let on = window::SendMessageW(s, h, 0xF0, 0, 0)? == 1;
+            assign(s, x, bound(s, x, c), if on { wide_at(c + C_VALUE) } else { NOTHING })?;
+            press(s, d, i)?;
+        },
+        RADIO => if code == 0 { assign(s, x, bound(s, x, c), wide_at(c + C_VALUE))?; press(s, d, i)?; },
+        // LBN_SELCHANGE, CBN_SELCHANGE 1, LBN_DBLCLK 2, CBN_EDITCHANGE 5, EN_KILLFOCUS 0x200.
+        LIST | CHOICE => {
+            let combo = peek(c + C_KIND) == CHOICE;
+            if code == 1 {
+                let k = window::SendMessageW(s, h, if combo { 0x147 } else { 0x188 }, 0, 0)? & 0xFFFFFFFF;
+                let at = if k == 0xFFFFFFFF { 0 } else { window::SendMessageW(s, h, if combo { 0x150 } else { 0x199 }, k, 0)? & 0xFFFFFFFF };
+                let t = table(s, x, if combo { b"ComboBox" } else { b"ListBox" });
+                if at != 0 && at <= count(t) { assign(s, x, bound(s, x, c), cell_text(row(t, at - 1), 2))?; }
+                press(s, d, i)?;
+            } else if code == 5 && combo { let w = words_of(s, h); assign(s, x, bound(s, x, c), w)?; }
+        }
+        FOLDER_LIST => if code == 2 { enter_folder(s, d, i)?; },
+        TREE => if code == 1 || code == 2 {
+            let k = window::SendMessageW(s, h, 0x188, 0, 0)? & 0xFFFFFFFF;
+            let t = table(s, x, b"Feature");
+            let at = if k == 0xFFFFFFFF { 0 } else { window::SendMessageW(s, h, 0x199, k, 0)? & 0xFFFFFFFF };
+            if at == 0 || at > count(t) { return Ok(()); }
+            let r = row(t, at - 1);
+            told(s, x, b"SelectionDescription", cell_text(r, 3))?;
+            assign(s, x, bound(s, x, c), cell_text(r, 0))?;
+            if code == 2 {
+                let (now, then) = feature_states(x, cell_text(r, 0));
+                let state = if then == NO_STATE { now } else { then };
+                choose(s, x, cell_text(r, 0), if state == LOCAL || state == SOURCE { b"REMOVE" } else { b"ADDLOCAL" })?;
+                show_features(s, d, c)?;
+            }
+        },
+        EDIT | PATH => if code == 0x200 { take(s, d)?; },
+        _ => {}
+    }
+    Ok(())
+}
+/// What the table EventMapping maps an event to: controls whose text it is.
+fn told<S: Sys>(s: &S, x: u64, event: &[u8], w: Wide) -> Result<(), Fault> {
+    let t = table(s, x, b"EventMapping");
+    let mut d = first(s);
+    while d != 0 {
+        if peek(d + D_SESSION) == x {
+            if peek(d + D_ROW) == 0 {
+                let c = control(d, 0);
+                if event.len() == 10 && event[6] == 84 && w.count != 0 { put_wide(c + C_TEXT, own_copy(x, w)); again(s, d, c)?; }
+            } else {
+                for i in 0..count(t) {
+                    let r = row(t, i);
+                    if r == 0 || !text::same(cell_text(r, 0), cell_text(peek(d + D_ROW), 0)) || !cell_text(r, 2).is(event) || !cell_text(r, 3).is(b"Text") { continue; }
+                    let k = named(d, cell_text(r, 1));
+                    if k == 0 { continue; }
+                    let c = control(d, k - 1);
+                    put_wide(c + C_TEXT, own_copy(x, w));
+                    if peek(c + C_WINDOW) != 0 { say(s, peek(c + C_WINDOW), w)?; } else { again(s, d, c)?; }
+                }
+            }
+        }
+        d = peek(d);
+    }
+    Ok(())
+}
+
+// The window.
+
+/// The procedure of the installer's dialogs.
+pub fn MastMsiDialogProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer {
+    let d = dialog_of(s, h);
+    let m = m & 0xFFFFFFFF;
+    if d == 0 { return crate::defproc::DefWindowProcW(s, h, m, wp, lp); }
+    match m {
+        0x0F => { paint(s, d)?; Ok(0) }
+        // The paint covers all of it.
+        0x14 => Ok(1),
+        0x10 => { if peek(d + D_CANCEL) != 0 { command(s, d, 2, 0)?; } Ok(0) }
+        0x111 => { command(s, d, wp & 0xFFFF, wp >> 16 & 0xFFFF)?; Ok(0) }
+        // NM_CLICK and NM_RETURN of a link: as a press, or its address.
+        0x4E => {
+            let code = s.r32(lp + s.part(lp, 16, 8) - lp)?;
+            let id = s.rp(s.part(lp, 8, 4))?;
+            if (code == 0xFFFFFFFE || code == 0xFFFFFFFC) && id >= 1000 && id - 1000 < peek(d + D_COUNT) && peek(control(d, id - 1000) + C_KIND) == LINK {
+                let w = wide_at(control(d, id - 1000) + C_TEXT);
+                let k = w.find(34);
+                let u = w.from(k + 1);
+                let g = [guest_text(s, ascii(s, b"open")), guest_text(s, u.first(u.find(34)))];
+                if k < w.count { crate::shellapi::ShellExecuteW(s, h, g[0], g[1], 0, 0, 1)?; }
+                for at in g.iter() { guest_free(s, *at); }
+            }
+            Ok(0)
+        }
+        // DM_GETDEFID and DM_SETDEFID.
+        0x400 => { let i = peek(d + D_DEFAULT); Ok(if i == 0 { 0 } else { 0x534B0000 | if peek(d + D_CANCEL) == i { 2 } else { 999 + i } }) }
+        0x401 => Ok(1),
+        _ => crate::defproc::DefWindowProcW(s, h, m, wp, lp),
+    }
+}
+fn paint<S: Sys>(s: &S, d: u64) -> Result<(), Fault> {
+    let mark = room_mark(s);
+    let ps = room(s, 80);
+    let r = room(s, 16);
+    let dc = crate::paint::BeginPaint(s, peek(d + D_WINDOW), ps)?;
+    s.w32(r + 8, peek(d + D_WIDTH))?;
+    s.w32(r + 12, peek(d + D_HEIGHT))?;
+    let face = crate::look::GetSysColorBrush(s, 15)?;
+    crate::look::FillRect(s, dc, r, face)?;
+    // What lies below the texts first.
+    for pass in 0..2u64 {
+        for i in 0..peek(d + D_COUNT) {
+            let c = control(d, i);
+            let kind = peek(c + C_KIND);
+            if peek(c + C_SHOWN) == 0 || (kind == LABEL || kind == ICON) != (pass == 1) { continue; }
+            rectangle(s, c, r)?;
+            match kind {
+                LINE => {
+                    // Etched: a dark line and a light one below it.
+                    s.w32(r + 12, peek(c + C_Y) + 1)?;
+                    crate::look::FillRect(s, dc, r, crate::look::GetSysColorBrush(s, 16)?)?;
+                    s.w32(r + 4, peek(c + C_Y) + 1)?;
+                    s.w32(r + 12, peek(c + C_Y) + 2)?;
+                    crate::look::FillRect(s, dc, r, crate::look::GetSysColorBrush(s, 20)?)?;
+                }
+                PICTURE | ICON => {
+                    let p = peek(c + C_PICTURE);
+                    if p == 0 { continue; }
+                    let size = room(s, 16);
+                    crate::picture::MastPicture_get_Width(s, p, size)?;
+                    crate::picture::MastPicture_get_Height(s, p, size + 8)?;
+                    let (w, h) = (s.r32(size)?, s.r32(size + 8)?);
+                    // Its height goes from below.
+                    crate::picture::MastPicture_Render(s, p, dc, peek(c + C_X), peek(c + C_Y), peek(c + C_W), peek(c + C_H), 0, h, w, h.wrapping_neg() & 0xFFFFFFFF, 0)?;
+                }
+                LABEL => {
+                    let w = wide_at(c + C_TEXT);
+                    let flags = peek(c + C_FLAGS);
+                    if flags & 0x10000 == 0 && w.count != 0 { crate::look::FillRect(s, dc, r, face)?; }
+                    if w.count == 0 { continue; }
+                    let old = gdi::SelectObject(s, dc, peek(c + C_FONT))?;
+                    gdi::SetBkMode(s, dc, 1)?;
+                    gdi::SetTextColor(s, dc, if peek(c + C_ENABLED) != 0 { peek(c + C_COLOR) } else { 0x808080 })?;
+                    let m = room_mark(s);
+                    let at = room_text(s, w, false);
+                    // DT_WORDBREAK or DT_SINGLELINE, DT_NOPREFIX, DT_RIGHT, DT_END_ELLIPSIS.
+                    let how = if flags & 0x40000 != 0 { 0x8020 } else { 0x10 } | if flags & 0x20000 != 0 { 0x800 } else { 0 } | if flags & 0x40 != 0 { 2 } else { 0 };
+                    crate::look::DrawTextW(s, dc, at, w.count, r, how)?;
+                    room_back(s, m);
+                    gdi::SelectObject(s, dc, old)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    crate::paint::EndPaint(s, peek(d + D_WINDOW), ps)?;
+    room_back(s, mark);
+    Ok(())
+}
+/// Gives a message to the dialog that it is for.
+fn deliver<S: Sys>(s: &S, msg: u64) -> Result<(), Fault> {
+    let mut d = first(s);
+    while d != 0 { let next = peek(d); if crate::dialog::IsDialogMessageW(s, peek(d + D_WINDOW), msg)? != 0 { return Ok(()); } d = next; }
+    crate::user::TranslateMessage(s, msg)?;
+    crate::user::DispatchMessageW(s, msg)?;
+    Ok(())
+}
+/// Shows a dialog until it ends, and those that follow it in its place: 0, or why the installation shall end.
+fn show<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    let mut name = own_copy(x, name);
+    let below = first(s);
+    let owner = if below != 0 { peek(below + D_WINDOW) } else { 0 };
+    if owner != 0 { window::EnableWindow(s, owner, 0)?; }
+    let code;
+    loop {
+        let d = open(s, x, name)?;
+        if d == 0 { code = 0; break; }
+        let mark = room_mark(s);
+        let msg = room(s, 48);
+        while peek(d + D_END) == 0 {
+            let old = s.t(crate::own::SCRATCH);
+            if crate::user::GetMessageW(s, msg, 0, 0, 0)? == 0 { poke(d + D_END, 2); break; }
+            deliver(s, msg)?;
+            s.set_t(crate::own::SCRATCH, old);
+        }
+        room_back(s, mark);
+        let end = peek(d + D_END);
+        name = wide_at(d + D_NEW);
+        if end != 5 && owner != 0 { window::EnableWindow(s, owner, 1)?; }
+        close(s, d)?;
+        if end != 5 { code = match end { 2 => USER_EXIT, 3 => SUSPEND, 4 => SKIP, _ => 0 }; break; }
+    }
+    if below != 0 && first(s) == below { conditions(s, below, true)?; }
+    Ok(code)
+}
+
+// What the session calls.
+
+/// A dialog as an action: one that isn't modal stays while the sequence goes on.
+pub fn dialog<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    let r = find(x, table(s, x, b"Dialog"), name);
+    if r == 0 { return Ok(0); }
+    log(s, x, b"Dialog: ", name)?;
+    if cell_number(r, 5) & 2 != 0 { return show(s, x, name); }
+    finish(s, x)?;
+    open(s, x, name)?;
+    pump(s, x)?;
+    Ok(0)
+}
+/// Closes the dialogs that stayed.
+pub fn finish<S: Sys>(s: &S, x: u64) -> Result<(), Fault> {
+    let mut d = first(s);
+    while d != 0 { let next = peek(d); if peek(d + D_SESSION) == x { close(s, d)?; d = first(s); } else { d = next; } }
+    Ok(())
+}
+pub fn ended<S: Sys>(s: &S, x: u64) -> Result<(), Fault> { finish(s, x)?; if peek(x + X_UI) != 0 { give_back(peek(x + X_UI)); poke(x + X_UI, 0); } Ok(()) }
+/// Lets the windows live while the installation works.
+pub fn pump<S: Sys>(s: &S, _x: u64) -> Result<(), Fault> {
+    if first(s) == 0 { return Ok(()); }
+    let mark = room_mark(s);
+    let msg = room(s, 48);
+    while first(s) != 0 && crate::user::PeekMessageW(s, msg, 0, 0, 0, 1)? != 0 { deliver(s, msg)?; }
+    room_back(s, mark);
+    Ok(())
+}
+/// The small window of the basic level: what is done, how far it is, and a button to stop it.
+fn basic<S: Sys>(s: &S, x: u64) -> Result<(), Fault> {
+    let u = progress_of(x);
+    if peek(u + U_BASIC) != 0 { return Ok(()); }
+    poke(u + U_BASIC, 1);
+    let d = keep(D_SIZE);
+    poke(d + D_SESSION, x);
+    poke(d + D_LIST, keep(C_SIZE * MOST));
+    poke(d + D_FONTS, keep(16 * 16));
+    let (font_h, _) = font(s, d, NOTHING)?;
+    let label = add(d, LABEL, NOTHING, [15, 12, 230, 22], 0x60001, own_copy(x, ascii(s, b"Preparing to install...")));
+    // It is in the ordinary colour, not the grey one.
+    poke(label + C_ENABLED, 1);
+    let bar = add(d, BAR, NOTHING, [15, 38, 170, 12], 1, NOTHING);
+    let button = add(d, BUTTON, NOTHING, [195, 35, 50, 17], 3, own_copy(x, ascii(s, b"Cancel")));
+    for c in [label, bar, button].iter() { poke(*c + C_FONT, font_h); }
+    // INSTALLUILEVEL_HIDECANCEL 0x20
+    if peek(msi::record_of(s) + msi::M_LEVEL) & 0x20 != 0 { poke(button + C_SHOWN, 0); } else { poke(d + D_CANCEL, 3); }
+    let title = of(s, x, b"ProductName");
+    begin_window(s, d, if title.count == 0 { ascii(s, b"Windows Installer") } else { title }, pixels(260), pixels(66), 50, 50)
+}
+/// How far it is, on every bar.
+fn show_progress<S: Sys>(s: &S, x: u64) -> Result<(), Fault> {
+    let u = progress_of(x);
+    let total = peek(u + U_TOTAL);
+    let part = if total == 0 { 0 } else { least(peek(u + U_DONE), total) * 1000 / total };
+    let part = if peek(u + U_BACK) != 0 { 1000 - part } else { part };
+    if peek(u + U_SHOWN) == part + 1 { return Ok(()); }
+    poke(u + U_SHOWN, part + 1);
+    let mut d = first(s);
+    while d != 0 {
+        if peek(d + D_SESSION) == x { for i in 0..peek(d + D_COUNT) { let c = control(d, i); if peek(c + C_KIND) == BAR && peek(c + C_WINDOW) != 0 { window::SendMessageW(s, peek(c + C_WINDOW), 0x402, part, 0)?; } } }
+        d = peek(d);
+    }
+    Ok(())
+}
+/// A message of the installation: the number of the button that answered it, or 0.
+pub fn message<S: Sys>(s: &S, x: u64, kind: u64, r: u64, w: Wide) -> Answer {
+    let level = peek(x + X_LEVEL);
+    if level < 3 { return Ok(0); }
+    let u = progress_of(x);
+    match kind & 0xFF000000 {
+        PROGRESS => {
+            let n = |i: u64| -> u64 { let v = rec::number(r, i); if v == NULL_INTEGER { 0 } else { v } };
+            match n(1) {
+                0 => { poke(u + U_TOTAL, n(2)); poke(u + U_BACK, n(3)); poke(u + U_DONE, 0); poke(u + U_STEP, 0); }
+                1 => poke(u + U_STEP, if n(3) != 0 { n(2) } else { 0 }),
+                2 => poke(u + U_DONE, peek(u + U_DONE) + n(2)),
+                _ => poke(u + U_TOTAL, peek(u + U_TOTAL) + n(2)),
+            }
+            show_progress(s, x)?;
+        }
+        ACTION_START => {
+            if level == 3 && peek(x + X_PARENT) == 0 { basic(s, x)?; }
+            let text_now = rec::text_of(s, r, 2);
+            told(s, x, b"ActionText", text_now)?;
+            pump(s, x)?;
+        }
+        ACTION_DATA => {
+            told(s, x, b"ActionData", w)?;
+            if peek(u + U_STEP) != 0 { poke(u + U_DONE, peek(u + U_DONE) + peek(u + U_STEP)); show_progress(s, x)?; }
+            pump(s, x)?;
+        }
+        // The low byte is what MessageBox takes. An error without an icon of its own gets one.
+        ERROR_MESSAGE | WARNING_MESSAGE | USER_MESSAGE => {
+            // INSTALLUILEVEL_PROGRESSONLY 0x40
+            if w.count == 0 || peek(msi::record_of(s) + msi::M_LEVEL) & 0x40 != 0 { return Ok(0); }
+            let mut how = kind & 0xFFFFFF;
+            if how & 0xF0 == 0 { how |= match kind & 0xFF000000 { ERROR_MESSAGE => 0x10, WARNING_MESSAGE => 0x30, _ => 0x40 }; }
+            let _ = crate::module::load(s, ascii(s, b"user32.dll"))?;
+            let title = of(s, x, b"ProductName");
+            let g = [guest_text(s, w), guest_text(s, if title.count == 0 { ascii(s, b"Windows Installer") } else { title })];
+            let owner = if first(s) != 0 { peek(first(s) + D_WINDOW) } else { 0 };
+            let a = crate::user::MessageBoxW(s, owner, g[0], g[1], how)?;
+            for at in g.iter() { guest_free(s, *at); }
+            return Ok(a);
+        }
+        _ => {}
+    }
+    Ok(0)
+}

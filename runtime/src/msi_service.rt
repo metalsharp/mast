@@ -1,0 +1,90 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The installer's steps for services: the tables ServiceInstall and ServiceControl through the functions of advapi32.
+
+use crate::effects::*;
+use crate::msi_db::{NOTHING, NULL_INTEGER};
+use crate::msi_run::*;
+use crate::msi_script::{O_A, O_B, text_at, undo};
+use crate::own::{Buffer, Wide};
+use crate::services::*;
+use crate::shellapi::{guest_alloc, guest_free, guest_text};
+use crate::state::*;
+
+const ALL: u64 = 0xF01FF;
+fn text_or_none<S: Sys>(s: &S, w: Wide) -> u64 { if w.count == 0 { 0 } else { guest_text(s, w) } }
+fn done<S: Sys>(s: &S, g: u64) { if g != 0 { guest_free(s, g); } }
+
+/// The kind; the start and, above it, the severity; the name, the shown name, the line, the needed ones, the account, a text.
+pub fn install<S: Sys>(s: &S, x: u64, o: u64) -> Answer {
+    let manager = OpenSCManagerW(s, 0, 0, ALL)?;
+    let (name, account) = (text_at(o, 0), text_at(o, 4));
+    let kind = peek(o + O_A);
+    let kind = if kind == NULL_INTEGER { 16 } else { kind & 0xFFFFFFFF };
+    let (start, severity) = (peek(o + O_B) & 0xF, peek(o + O_B) >> 32 & 3);
+    // The needed ones are "a[~]b[~][~]", whose marks are zeros by now.
+    let mut needs = Buffer::new(s);
+    needs.wide(text_at(o, 3));
+    needs.unit(0);
+    let g = [guest_text(s, name), text_or_none(s, text_at(o, 1)), guest_text(s, text_at(o, 2)), if text_at(o, 3).count == 0 { 0 } else { crate::com::guest_copy(s, { needs.unit(0); needs.at }, needs.size) }, text_or_none(s, account)];
+    let old = OpenServiceW(s, manager, g[0], ALL)?;
+    let mut h = 0u64;
+    if old != 0 { ChangeServiceConfigW(s, old, kind, start, severity, g[2], 0, 0, g[3], g[4], 0, g[1])?; h = old; }
+    else {
+        h = CreateServiceW(s, manager, g[0], if g[1] == 0 { g[0] } else { g[1] }, ALL, kind, start, severity, g[2], 0, 0, g[3], g[4], 0)?;
+        if h != 0 { undo(x, 9, 0, 0, &[name]); }
+    }
+    if h != 0 && text_at(o, 5).count != 0 {
+        // SERVICE_DESCRIPTION: a text's place.
+        let (d, p) = (guest_text(s, text_at(o, 5)), guest_alloc(s, 8));
+        s.wp(p, d)?;
+        ChangeServiceConfig2W(s, h, 1, p)?;
+        done(s, d);
+        done(s, p);
+    }
+    for at in g.iter() { done(s, *at); }
+    if h != 0 { CloseServiceHandle(s, h)?; }
+    CloseServiceHandle(s, manager)?;
+    if h == 0 { error(s, x, 1923, text_at(o, 1), name)?; return Ok(FAILURE); }
+    Ok(0)
+}
+/// 1 starts, 2 stops and 8 deletes a service; the second number says to wait until it is so.
+pub fn control<S: Sys>(s: &S, x: u64, o: u64) -> Answer {
+    let (what, waits, name) = (peek(o + O_A), peek(o + O_B) != 0, text_at(o, 0));
+    if what == 8 { remove(s, name)?; return Ok(0); }
+    let manager = OpenSCManagerW(s, 0, 0, ALL)?;
+    let g = guest_text(s, name);
+    let h = OpenServiceW(s, manager, g, ALL)?;
+    let mut failed = h == 0;
+    if h != 0 {
+        let status = guest_alloc(s, 40);
+        if what == 1 { failed = StartServiceW(s, h, 0, 0)? == 0 && crate::k_base::GetLastError(s)? != 1056; } else { ControlService(s, h, 1, status)?; }
+        let wanted = if what == 1 { 4 } else { 1 };
+        for _ in 0..300u64 {
+            if failed || !waits { break; }
+            QueryServiceStatus(s, h, status)?;
+            let state = s.r32(status + 4)?;
+            if state == wanted { break; }
+            if what == 1 && state == 1 { failed = true; break; }
+            crate::sync::pause(s, crate::sync::milliseconds(100), false)?;
+            crate::msi_ui::pump(s, x)?;
+        }
+        done(s, status);
+        CloseServiceHandle(s, h)?;
+    }
+    done(s, g);
+    CloseServiceHandle(s, manager)?;
+    // One that doesn't start fails the installation if that waits for it.
+    if what == 1 && failed { error(s, x, 1920, name, NOTHING)?; if waits { return Ok(FAILURE); } }
+    Ok(0)
+}
+pub fn remove<S: Sys>(s: &S, name: Wide) -> Result<(), Fault> {
+    let manager = OpenSCManagerW(s, 0, 0, ALL)?;
+    let g = guest_text(s, name);
+    let h = OpenServiceW(s, manager, g, ALL)?;
+    if h != 0 { let status = guest_alloc(s, 40); ControlService(s, h, 1, status)?; done(s, status); DeleteService(s, h)?; CloseServiceHandle(s, h)?; }
+    done(s, g);
+    CloseServiceHandle(s, manager)?;
+    Ok(())
+}

@@ -1,0 +1,707 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The rest of the IP Helper that programs ask for: the older tables of interfaces, routes and connections, counts, and what
+//! one address belongs to; and ntdll's texts of addresses. The Mac's own settings of the network aren't changed.
+
+use crate::effects::*;
+use crate::iphlpapi::{by_index, gather, release};
+use crate::k_base::{maybe_narrow, maybe_wide, put_narrow, put_wide};
+use crate::k_memory::free_guest;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
+use crate::process::guest_keep;
+use crate::state::*;
+
+const BAD_PARAMETER: u64 = 87;
+const TOO_SMALL: u64 = 122;
+const NOT_FOUND: u64 = 1168;
+const NO_MEMORY: u64 = 8;
+const AF_INET: u64 = 2;
+const AF_INET6: u64 = 23;
+/// An address in the internet, which only asks the Mac by which way it would go: nothing is sent.
+const FAR: u64 = 0x01010101;
+
+/// The addresses of the Mac's interfaces, MIB_IPADDRROW of 24 bytes each: a kept copy and how many there are.
+fn addresses<S: Sys>(s: &S) -> Result<(u64, u64), Fault> {
+    let size = guest_keep(s, 8);
+    s.w32(size, 8192)?;
+    let p = guest_keep(s, 8192);
+    let r = crate::iphlpapi::GetIpAddrTable(s, p, size, 1)?;
+    let n = if r == 0 { s.r32(p)? } else { 0 };
+    let k = keep(24 * n + 8);
+    if n != 0 { copy(k, s.span(p + 4, 24 * n, READ)?, 24 * n); }
+    free_guest(s, p);
+    free_guest(s, size);
+    Ok((k, n))
+}
+/// Gives a table with a count before it: whether it had the room.
+fn table<S: Sys>(s: &S, to: u64, size: u64, rows: u64, n: u64, each: u64) -> Answer {
+    if size == 0 { return Ok(BAD_PARAMETER); }
+    let (had, need) = (s.r32(size)?, 4 + each * n);
+    s.w32(size, need)?;
+    if to == 0 || had < need { return Ok(TOO_SMALL); }
+    s.w32(to, n)?;
+    if n != 0 { s.give(to + 4, rows, each * n)?; }
+    Ok(0)
+}
+pub fn GetIfTable<S: Sys>(s: &S, to: u64, size: u64, _order: u64) -> Answer {
+    if size == 0 { return Ok(BAD_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(NO_MEMORY); };
+    let n = i.count;
+    let list = keep(8 * n + 8);
+    let (mut k, mut index) = (0u64, 1u64);
+    // They come in the order of their indices.
+    while k < n && index < 0x10000 { if by_index(&i, index) != 0 { poke(list + 8 * k, index); k += 1; } index += 1; }
+    release(s, &i);
+    let (had, need) = (s.r32(size)?, 4 + 860 * k);
+    s.w32(size, need)?;
+    if to == 0 || had < need { give_back(list); return Ok(TOO_SMALL); }
+    s.span(to, need, WRITE)?;
+    s.w32(to, k)?;
+    let mut j = 0u64;
+    while j < k { let p = to + 4 + 860 * j; s.w32(p + 512, peek(list + 8 * j))?; crate::net_more::GetIfEntry(s, p)?; j += 1; }
+    give_back(list);
+    Ok(0)
+}
+fn way_to<S: Sys>(s: &S, address: u64) -> Result<u64, Fault> {
+    let p = guest_keep(s, 8);
+    let r = crate::iphlpapi::GetBestInterface(s, address, p)?;
+    let v = s.r32(p)?;
+    free_guest(s, p);
+    Ok(if r == 0 { v } else { 0 })
+}
+/// The routes, MIB_IPFORWARDROW of 56 bytes: that to all, by the interface that the Mac would take, and one to the network of
+/// each address.
+fn routes<S: Sys>(s: &S) -> Result<(u64, u64), Fault> {
+    let (a, n) = addresses(s)?;
+    let l = keep(56 * (n + 1));
+    let mut k = 0u64;
+    let put = |k: u64, to: u64, mask: u64, index: u64, all: bool| {
+        let p = l + 56 * k;
+        fill(p, 0, 56);
+        poke32(p, to);
+        poke32(p + 4, mask);
+        poke32(p + 16, index);
+        // MIB_IPROUTE_TYPE_DIRECT 3 or _INDIRECT 4; MIB_IPPROTO_LOCAL 2 or _NETMGMT 3; the metrics, of which one is used.
+        poke32(p + 20, if all { 4 } else { 3 });
+        poke32(p + 24, if all { 3 } else { 2 });
+        poke32(p + 36, if all { 25 } else { 281 });
+        for m in 0..4 { poke32(p + 40 + 4 * m, 0xFFFFFFFF); }
+    };
+    let index = way_to(s, FAR)?;
+    if index != 0 { put(k, 0, 0, index, true); k += 1; }
+    let mut i = 0u64;
+    while i < n { let p = a + 24 * i; put(k, peek32(p) & peek32(p + 8), peek32(p + 8), peek32(p + 4), false); k += 1; i += 1; }
+    give_back(a);
+    Ok((l, k))
+}
+/// GetIpForwardTable. Partial: the next hop of the route to all, the gateway, isn't told and is 0.0.0.0.
+pub fn GetIpForwardTable<S: Sys>(s: &S, to: u64, size: u64, _order: u64) -> Answer {
+    let (l, n) = routes(s)?;
+    let r = table(s, to, size, l, n, 56);
+    give_back(l);
+    r
+}
+/// GetBestRoute. Partial: as GetIpForwardTable.
+pub fn GetBestRoute<S: Sys>(s: &S, to: u64, _from: u64, row: u64) -> Answer {
+    if row == 0 { return Ok(BAD_PARAMETER); }
+    let (l, n) = routes(s)?;
+    let index = way_to(s, to)?;
+    let (mut i, mut best) = (0u64, 0u64);
+    while i < n {
+        let p = l + 56 * i;
+        i += 1;
+        let mask = peek32(p + 4);
+        // The mask of the narrower network has more ones, which come first in memory.
+        if to & mask & 0xFFFFFFFF == peek32(p) && (best == 0 || mask.count_ones() > peek32(best + 4).count_ones()) && (index == 0 || peek32(p + 16) == index) { best = p; }
+    }
+    if best != 0 { s.give(row, best, 56)?; }
+    give_back(l);
+    // ERROR_NETWORK_UNREACHABLE
+    Ok(if best == 0 { 1231 } else { 0 })
+}
+/// GetIpForwardTable2: MIB_IPFORWARD_ROW2 of 104 bytes, after a count of 8. Partial: those of IPv6 aren't given, nor the gateway.
+pub fn GetIpForwardTable2<S: Sys>(s: &S, family: u64, to: u64) -> Answer {
+    let f = family & 0xFFFF;
+    if to == 0 || (f != 0 && f != AF_INET && f != AF_INET6) { return Ok(BAD_PARAMETER); }
+    let (l, n) = if f == AF_INET6 { (keep(8), 0) } else { routes(s)? };
+    let t = crate::heap::allocate(s, s.p(HEAP), 8 + 104 * n, false);
+    if t == 0 { give_back(l); return Ok(NO_MEMORY); }
+    fill(t, 0, 8 + 104 * n);
+    poke32(t, n);
+    let luid = guest_keep(s, 16);
+    let mut i = 0u64;
+    while i < n {
+        let (p, r) = (t + 8 + 104 * i, l + 56 * i);
+        i += 1;
+        s.w32(luid + 8, 0)?;
+        crate::iphlpapi::ConvertInterfaceIndexToLuid(s, peek32(r + 16), luid)?;
+        poke(p, s.r64(luid)?);
+        poke32(p + 8, peek32(r + 16));
+        poke16(p + 12, AF_INET);
+        poke32(p + 16, peek32(r));
+        poke8(p + 40, peek32(r + 4).count_ones() as u64);
+        poke16(p + 44, AF_INET);
+        poke32(p + 76, 0xFFFFFFFF);
+        poke32(p + 80, 0xFFFFFFFF);
+        poke32(p + 84, peek32(r + 36));
+        // MIB_IPPROTO_NETMGMT; Loopback, AutoconfigureAddress, Publish and Immortal; NlroManual.
+        poke32(p + 88, 3);
+        poke8(p + 95, 1);
+    }
+    free_guest(s, luid);
+    give_back(l);
+    s.wp(to, t)?;
+    // ERROR_NOT_FOUND for a family without any.
+    if n == 0 { crate::heap::free(s, s.p(HEAP), t); s.wp(to, 0)?; return Ok(NOT_FOUND); }
+    Ok(0)
+}
+/// GetIpNetTable and GetIpNetTable2: the neighbours that the Mac knows aren't told.
+pub fn GetIpNetTable<S: Sys>(s: &S, _to: u64, size: u64, _order: u64) -> Answer { if size == 0 { return Ok(BAD_PARAMETER); } s.w32(size, 0)?; Ok(232) }
+pub fn GetIpNetTable2<S: Sys>(s: &S, _family: u64, to: u64) -> Answer { if to == 0 { return Ok(BAD_PARAMETER); } s.wp(to, 0)?; Ok(NOT_FOUND) }
+
+// Connections, from the tables of GetExtendedTcpTable and GetExtendedUdpTable with their owners' numbers.
+
+/// The rows of a table with owners: a kept copy and how many there are.
+fn owned<S: Sys>(s: &S, udp: bool, family: u64, order: u64) -> Result<(u64, u64), Fault> {
+    let each = match (udp, family) { (false, AF_INET) => 24, (false, _) => 56, (true, AF_INET) => 12, (true, _) => 28 };
+    let size = guest_keep(s, 8);
+    s.w32(size, 0)?;
+    let ask = |to: u64| -> Answer { if udp { crate::net_more::GetExtendedUdpTable(s, to, size, order, family, 1, 0) } else { crate::net_more::GetExtendedTcpTable(s, to, size, order, family, 5, 0) } };
+    ask(0)?;
+    let mut tries = 0u64;
+    let (mut l, mut n) = (keep(8), 0u64);
+    while tries < 4 {
+        tries += 1;
+        // Some more, for those that come in between.
+        let room = s.r32(size)? + 8 * each;
+        s.w32(size, room)?;
+        let p = guest_keep(s, room);
+        if p == 0 { break; }
+        if ask(p)? == 0 {
+            n = s.r32(p)?;
+            give_back(l);
+            l = keep(each * n + 8);
+            if n != 0 { copy(l, s.span(p + 4, each * n, READ)?, each * n); }
+            free_guest(s, p);
+            break;
+        }
+        free_guest(s, p);
+    }
+    free_guest(s, size);
+    Ok((l, n))
+}
+/// A table of others' rows: (to, from, size) of what goes over.
+fn reshaped<S: Sys>(s: &S, to: u64, size: u64, order: u64, udp: bool, family: u64, from: u64, each: u64, parts: &[(u64, u64, u64)]) -> Answer {
+    if size == 0 { return Ok(BAD_PARAMETER); }
+    let (l, n) = owned(s, udp, family, order)?;
+    let t = keep(each * n + 8);
+    fill(t, 0, each * n + 8);
+    let mut i = 0u64;
+    while i < n { for (a, b, c) in parts.iter() { copy(t + each * i + *a, l + from * i + *b, *c); } i += 1; }
+    give_back(l);
+    let r = table(s, to, size, t, n, each);
+    give_back(t);
+    r
+}
+pub fn GetTcpTable2<S: Sys>(s: &S, to: u64, size: u64, order: u64) -> Answer { reshaped(s, to, size, order, false, AF_INET, 24, 28, &[(0, 0, 24)]) }
+pub fn GetTcp6Table<S: Sys>(s: &S, to: u64, size: u64, order: u64) -> Answer { reshaped(s, to, size, order, false, AF_INET6, 56, 52, &[(0, 48, 4), (4, 0, 24), (28, 24, 24)]) }
+pub fn GetTcp6Table2<S: Sys>(s: &S, to: u64, size: u64, order: u64) -> Answer { reshaped(s, to, size, order, false, AF_INET6, 56, 60, &[(0, 0, 56)]) }
+pub fn GetUdp6Table<S: Sys>(s: &S, to: u64, size: u64, order: u64) -> Answer { reshaped(s, to, size, order, true, AF_INET6, 28, 24, &[(0, 0, 24)]) }
+/// GetTcpStatisticsEx: MIB_TCPSTATS has 15 numbers. Partial: how many connections there are; the counts since the start are 0.
+pub fn GetTcpStatisticsEx<S: Sys>(s: &S, to: u64, family: u64) -> Answer {
+    let f = family & 0xFFFFFFFF;
+    if to == 0 || (f != AF_INET && f != AF_INET6) { return Ok(BAD_PARAMETER); }
+    let (l, n) = owned(s, false, f, 0)?;
+    let (each, state) = if f == AF_INET { (24, 0) } else { (56, 48) };
+    let (mut i, mut open) = (0u64, 0u64);
+    // MIB_TCP_STATE_ESTAB 5 and _CLOSE_WAIT 8.
+    while i < n { let v = peek32(l + each * i + state); if v == 5 || v == 8 { open += 1; } i += 1; }
+    give_back(l);
+    s.clear(to, 60)?;
+    // MIB_TCP_RTO_VANJ 4, its limits in milliseconds, and no limit of connections.
+    s.w32(to, 4)?;
+    s.w32(to + 4, 300)?;
+    s.w32(to + 8, 120000)?;
+    s.w32(to + 12, 0xFFFFFFFF)?;
+    s.w32(to + 32, open)?;
+    s.w32(to + 56, n)?;
+    Ok(0)
+}
+pub fn GetTcpStatistics<S: Sys>(s: &S, to: u64) -> Answer { GetTcpStatisticsEx(s, to, AF_INET) }
+/// GetUdpStatisticsEx: MIB_UDPSTATS has 5 numbers, of which only the last, how many sockets there are, is told.
+pub fn GetUdpStatisticsEx<S: Sys>(s: &S, to: u64, family: u64) -> Answer {
+    let f = family & 0xFFFFFFFF;
+    if to == 0 || (f != AF_INET && f != AF_INET6) { return Ok(BAD_PARAMETER); }
+    let (l, n) = owned(s, true, f, 0)?;
+    give_back(l);
+    s.clear(to, 20)?;
+    s.w32(to + 16, n)?;
+    Ok(0)
+}
+pub fn GetUdpStatistics<S: Sys>(s: &S, to: u64) -> Answer { GetUdpStatisticsEx(s, to, AF_INET) }
+/// GetIpStatisticsEx: MIB_IPSTATS has 23 numbers. Partial: the settings and how many interfaces, addresses and routes there are.
+pub fn GetIpStatisticsEx<S: Sys>(s: &S, to: u64, family: u64) -> Answer {
+    let f = family & 0xFFFFFFFF;
+    if to == 0 || (f != AF_INET && f != AF_INET6) { return Ok(BAD_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(NO_MEMORY); };
+    let count = i.count;
+    release(s, &i);
+    let ((a, n), (l, k)) = (addresses(s)?, routes(s)?);
+    give_back(a);
+    give_back(l);
+    s.clear(to, 92)?;
+    // MIB_IP_NOT_FORWARDING 2, and the time to live.
+    s.w32(to, 2)?;
+    s.w32(to + 4, 64)?;
+    s.w32(to + 80, count)?;
+    s.w32(to + 84, if f == AF_INET { n } else { 0 })?;
+    s.w32(to + 88, if f == AF_INET { k } else { 0 })?;
+    Ok(0)
+}
+pub fn GetIpStatistics<S: Sys>(s: &S, to: u64) -> Answer { GetIpStatisticsEx(s, to, AF_INET) }
+/// GetIcmpStatistics: 26 numbers, and the Ex form's 516. None of them is counted.
+pub fn GetIcmpStatistics<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(BAD_PARAMETER); } s.clear(to, 104)?; Ok(0) }
+pub fn GetIcmpStatisticsEx<S: Sys>(s: &S, to: u64, family: u64) -> Answer { let f = family & 0xFFFFFFFF; if to == 0 || (f != AF_INET && f != AF_INET6) { return Ok(BAD_PARAMETER); } s.clear(to, 2064)?; Ok(0) }
+
+// One interface or address.
+
+/// GetPerAdapterInfo: IP_PER_ADAPTER_INFO. Partial: the servers of names aren't told by interface, so there are none in it.
+pub fn GetPerAdapterInfo<S: Sys>(s: &S, index: u64, to: u64, size: u64) -> Answer {
+    if size == 0 { return Ok(BAD_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(NO_MEMORY); };
+    let there = by_index(&i, index & 0xFFFFFFFF) != 0;
+    release(s, &i);
+    if !there { return Ok(BAD_PARAMETER); }
+    let need = if s.narrow() { 52 } else { 64 };
+    let had = s.r32(size)?;
+    s.w32(size, need)?;
+    if to == 0 || had < need { return Ok(111); }
+    s.clear(to, need)?;
+    Ok(0)
+}
+/// GetAdapterIndex: of a name as GetInterfaceInfo gives it.
+pub fn GetAdapterIndex<S: Sys>(s: &S, name: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(BAD_PARAMETER); }
+    let w = s.wide(name)?;
+    let Some(i) = gather(s) else { return Ok(NO_MEMORY); };
+    let g = scratch(s, 48);
+    let (mut index, mut found) = (1u64, 0u64);
+    while index < 0x10000 && found == 0 {
+        if by_index(&i, index) != 0 {
+            fill(g, 0, 48);
+            crate::iphlpapi::guid_text(index, g);
+            let mut b = Buffer::new(s);
+            let mut c = 0u64;
+            while c < 40 && peek8(g + c) != 0 { b.unit(peek8(g + c)); c += 1; }
+            let t = b.done();
+            if w.count >= t.count && crate::text::same(w.from(w.count - t.count), t) { found = index; }
+        }
+        index += 1;
+    }
+    release(s, &i);
+    if found == 0 { return Ok(2); }
+    s.w32(to, found)?;
+    Ok(0)
+}
+pub fn GetFriendlyIfIndex<S: Sys>(_s: &S, index: u64) -> Answer { Ok(index & 0x00FFFFFF) }
+/// SendARP. Partial: only the Mac's own addresses are known by their interfaces'; of others it says ERROR_GEN_FAILURE, that there was
+/// no answer.
+pub fn SendARP<S: Sys>(s: &S, address: u64, _from: u64, to: u64, size: u64) -> Answer {
+    if to == 0 || size == 0 { return Ok(BAD_PARAMETER); }
+    let room = s.r32(size)?;
+    let (a, n) = addresses(s)?;
+    let (mut i, mut index) = (0u64, 0u64);
+    while i < n { if peek32(a + 24 * i) == address & 0xFFFFFFFF { index = peek32(a + 24 * i + 4); } i += 1; }
+    give_back(a);
+    if index == 0 { return Ok(31); }
+    let p = guest_keep(s, 864);
+    s.w32(p + 512, index)?;
+    crate::net_more::GetIfEntry(s, p)?;
+    let long = s.r32(p + 528)?;
+    let r = if long == 0 { 31 } else if room < long { 111 } else { s.give(to, s.span(p + 532, long, READ)?, long)?; s.w32(size, long)?; 0 };
+    free_guest(s, p);
+    Ok(r)
+}
+/// GetUnicastIpAddressEntry: the row of 80 bytes whose address, and whose interface if it has one, are those in it.
+pub fn GetUnicastIpAddressEntry<S: Sys>(s: &S, row: u64) -> Answer {
+    if row == 0 { return Ok(BAD_PARAMETER); }
+    let f = s.r16(row)?;
+    if f != AF_INET && f != AF_INET6 { return Ok(BAD_PARAMETER); }
+    let p = guest_keep(s, 8);
+    let r = crate::iphlpapi::GetUnicastIpAddressTable(s, f, p)?;
+    let t = s.rp(p)?;
+    free_guest(s, p);
+    if r != 0 { return Ok(r); }
+    let n = s.r32(t)?;
+    let (at, long) = if f == AF_INET { (4, 4) } else { (8, 16) };
+    let (mut i, mut found) = (0u64, 0u64);
+    while i < n && found == 0 {
+        let e = t + 8 + 80 * i;
+        i += 1;
+        let mut k = 0u64;
+        while k < long && s.r8(row + at + k)? == s.r8(e + at + k)? { k += 1; }
+        if k == long && (s.r64(row + 32)? == 0 || s.r64(row + 32)? == s.r64(e + 32)?) && (s.r32(row + 40)? == 0 || s.r32(row + 40)? == s.r32(e + 40)?) { found = e; }
+    }
+    if found != 0 { s.give(row, s.span(found, 80, READ)?, 80)?; }
+    crate::iphlpapi::FreeMibTable(s, t)?;
+    Ok(if found == 0 { NOT_FOUND } else { 0 })
+}
+/// InitializeUnicastIpAddressEntry: no origin, no limit of time, and a prefix that isn't one.
+pub fn InitializeUnicastIpAddressEntry<S: Sys>(s: &S, row: u64) -> Answer {
+    s.clear(row, 80)?;
+    s.w32(row + 52, 0xFFFFFFFF)?;
+    s.w32(row + 56, 0xFFFFFFFF)?;
+    s.w8(row + 60, 255)?;
+    Ok(0)
+}
+pub fn InitializeIpForwardEntry<S: Sys>(s: &S, row: u64) -> Answer {
+    s.clear(row, 104)?;
+    s.w8(row + 40, 255)?;
+    s.w32(row + 76, 0xFFFFFFFF)?;
+    s.w32(row + 80, 0xFFFFFFFF)?;
+    s.w32(row + 84, 0xFFFFFFFF)?;
+    s.w32(row + 88, 3)?;
+    for i in 93..96 { s.w8(row + i, 1)?; }
+    Ok(0)
+}
+pub fn ConvertLengthToIpv4Mask<S: Sys>(s: &S, length: u64, to: u64) -> Answer {
+    let n = length & 0xFFFFFFFF;
+    if n > 32 { s.w32(to, 0xFFFFFFFF)?; return Ok(BAD_PARAMETER); }
+    let v = (0xFFFFFFFF00000000u64 >> n) & 0xFFFFFFFF;
+    s.w32(to, (v as u32).swap_bytes() as u64)?;
+    Ok(0)
+}
+pub fn ConvertIpv4MaskToLength<S: Sys>(s: &S, mask: u64, to: u64) -> Answer {
+    let v = (mask as u32).swap_bytes();
+    let n = v.count_ones();
+    // Ones after a zero are no mask.
+    if n != v.leading_ones() { return Ok(BAD_PARAMETER); }
+    s.w8(to, n as u64)?;
+    Ok(0)
+}
+/// GetIpErrorString: of the replies of IcmpSendEcho.
+pub fn GetIpErrorString<S: Sys>(s: &S, e: u64, to: u64, size: u64) -> Answer {
+    if size == 0 { return Ok(BAD_PARAMETER); }
+    let t: &[u8] = match e & 0xFFFFFFFF {
+        0 => b"The operation completed successfully.", 11001 => b"The buffer is too small.", 11002 => b"The destination network can't be reached.",
+        11003 => b"The destination host can't be reached.", 11004 => b"The destination protocol can't be reached.", 11005 => b"The destination port can't be reached.",
+        11006 => b"There aren't enough IP resources.", 11007 => b"A bad IP option was given.", 11008 => b"A hardware error occurred.", 11009 => b"The packet was too big.",
+        11010 => b"The request timed out.", 11011 => b"A bad request.", 11012 => b"A bad route.", 11013 => b"The time to live ended on the way.", 11014 => b"The time to live ended while the parts were put together.",
+        11015 => b"A parameter problem.", 11016 => b"The datagrams arrive too fast.", 11017 => b"An IP option was too big.", 11018 => b"A bad destination.", 11050 => b"A general failure.", _ => return system_text(s, e, to, size),
+    };
+    sized(s, to, size, ascii(s, t))
+}
+fn sized<S: Sys>(s: &S, to: u64, size: u64, w: Wide) -> Answer {
+    let room = s.r32(size)?;
+    s.w32(size, 2 * (w.count + 1))?;
+    if to == 0 || room < 2 * (w.count + 1) { return Ok(TOO_SMALL); }
+    put_wide(s, to, w.count + 1, w)?;
+    Ok(0)
+}
+/// Any other error's text, by FormatMessage.
+pub fn system_text<S: Sys>(s: &S, e: u64, to: u64, size: u64) -> Answer {
+    let p = guest_keep(s, 1024);
+    // FORMAT_MESSAGE_FROM_SYSTEM and _IGNORE_INSERTS.
+    let n = crate::k_base::FormatMessageW(s, 0x1200, 0, e, 0, p, 512, 0)?;
+    let r = if n == 0 { Ok(BAD_PARAMETER) } else { sized(s, to, size, s.wide(p)?) };
+    free_guest(s, p);
+    r
+}
+/// GetNetworkConnectivityHint: a level, NetworkConnectivityLevelHintInternetAccess 3 or None 1, a cost, Unrestricted 1, and three truths.
+pub fn GetNetworkConnectivityHint<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(BAD_PARAMETER); }
+    let there = way_to(s, FAR)? != 0;
+    s.clear(to, 12)?;
+    s.w32(to, if there { 3 } else { 1 })?;
+    s.w32(to + 4, 1)?;
+    Ok(0)
+}
+pub fn GetNetworkConnectivityHintForInterface<S: Sys>(s: &S, index: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(BAD_PARAMETER); }
+    let Some(i) = gather(s) else { return Ok(NO_MEMORY); };
+    let there = by_index(&i, index & 0xFFFFFFFF) != 0;
+    release(s, &i);
+    if !there { return Ok(2); }
+    let good = way_to(s, FAR)? == index & 0xFFFFFFFF;
+    s.clear(to, 12)?;
+    s.w32(to, if good { 3 } else { 2 })?;
+    s.w32(to + 4, 1)?;
+    Ok(0)
+}
+/// IcmpSendEcho2Ex. Partial: the address to send from isn't used.
+pub fn IcmpSendEcho2Ex<S: Sys>(s: &S, h: u64, event: u64, routine: u64, context: u64, _from: u64, address: u64, data: u64, size: u64, options: u64, to: u64, room: u64, time: u64) -> Answer {
+    crate::net_more::IcmpSendEcho2(s, h, event, routine, context, address, data, size, options, to, room, time)
+}
+
+// Addresses as texts: RFC 4291 has the forms of IPv6's, and RFC 5952 which of them to write.
+
+fn digit(c: u64, base: u64) -> Option<u64> {
+    let v = if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 103 { c - 87 } else if c >= 65 && c < 71 { c - 55 } else { return None; };
+    if v < base { Some(v) } else { None }
+}
+/// A number at `i`, with `0x` or `0` before it for others than decimal ones if `any`: its value and where it ends.
+fn number(w: Wide, i: u64, any: bool) -> Option<(u64, u64)> {
+    let (mut base, mut i, first) = (10u64, i, i);
+    if any && w.get(i) == 48 && i + 1 < w.count { if w.get(i + 1) | 32 == 120 { base = 16; i += 2; } else if digit(w.get(i + 1), 8).is_some() { base = 8; i += 1; } }
+    let start = i;
+    let mut v = 0u64;
+    while i < w.count { let Some(d) = digit(w.get(i), base) else { break; }; v = v * base + d; if v > 0xFFFFFFFF { return None; } i += 1; }
+    // Not strictly decimal: a zero before other digits.
+    if !any && i > first + 1 && w.get(first) == 48 { return None; }
+    if i == start { None } else { Some((v, i)) }
+}
+/// An IPv4 address at the start, in the order of the network, and where it ends. Strict ones have four decimal parts.
+fn v4(w: Wide, strict: bool) -> Option<(u64, u64)> {
+    let mut parts = [0u64; 4];
+    let (mut n, mut i) = (0usize, 0u64);
+    loop {
+        let (v, e) = number(w, i, !strict)?;
+        parts[n] = v;
+        n += 1;
+        i = e;
+        if n == 4 || i >= w.count || w.get(i) != 46 { break; }
+        i += 1;
+    }
+    if strict && n != 4 { return None; }
+    // The last part has all the bytes that are left.
+    let last = parts[n - 1];
+    if last >> (8 * (5 - n as u64)) != 0 { return None; }
+    let mut v = last;
+    let mut k = 0usize;
+    while k + 1 < n { if parts[k] > 255 { return None; } v |= parts[k] << (24 - 8 * k as u64); k += 1; }
+    Some(((v as u32).swap_bytes() as u64, i))
+}
+/// An IPv6 address at the start into 16 bytes at `to`, and where it ends.
+fn v6(w: Wide, to: u64) -> Option<u64> {
+    let mut groups = [0u64; 8];
+    let (mut n, mut gap, mut i) = (0usize, 9usize, 0u64);
+    if w.get(0) == 58 { if w.count < 2 || w.get(1) != 58 { return None; } gap = 0; i = 2; }
+    while n < 8 && i < w.count {
+        // The last two groups may be an IPv4 address.
+        let mut e = i;
+        while e < w.count && digit(w.get(e), 16).is_some() { e += 1; }
+        if e < w.count && w.get(e) == 46 && n < 7 {
+            let (v, k) = v4(w.from(i), true)?;
+            let v = (v as u32).swap_bytes() as u64;
+            groups[n] = v >> 16;
+            groups[n + 1] = v & 0xFFFF;
+            n += 2;
+            i += k;
+            break;
+        }
+        if e == i { break; }
+        if e - i > 4 { return None; }
+        let mut v = 0u64;
+        while i < e { v = v << 4 | digit(w.get(i), 16).unwrap_or(0); i += 1; }
+        groups[n] = v;
+        n += 1;
+        if i + 1 < w.count && w.get(i) == 58 && w.get(i + 1) == 58 && gap == 9 { gap = n; i += 2; continue; }
+        if n < 8 && i + 1 < w.count && w.get(i) == 58 && digit(w.get(i + 1), 16).is_some() { i += 1; continue; }
+        break;
+    }
+    if (gap == 9 && n != 8) || (gap != 9 && n > 7) { return None; }
+    fill(to, 0, 16);
+    let mut k = 0usize;
+    while k < n {
+        let at = if gap != 9 && k >= gap { 8 - (n - k) } else { k };
+        poke8(to + 2 * at as u64, groups[k] >> 8);
+        poke8(to + 2 * at as u64 + 1, groups[k] & 0xFF);
+        k += 1;
+    }
+    Some(i)
+}
+fn write_v4<S: Sys>(b: &mut Buffer<S>, v: u64) { for i in 0..4 { if i != 0 { b.unit(46); } b.number(v >> (8 * i) & 0xFF, true); } }
+/// An IPv6 address, of 16 bytes at `at`: the longest run of zeros is `::`, and those that hold an IPv4 address end with it.
+fn write_v6<S: Sys>(b: &mut Buffer<S>, at: u64) {
+    let g = |i: u64| -> u64 { peek8(at + 2 * i) << 8 | peek8(at + 2 * i + 1) };
+    let zeros = |n: u64| -> bool { let mut i = 0u64; while i < n && g(i) == 0 { i += 1; } i == n };
+    // IPv4-compatible, IPv4-mapped, translated, and ISATAP ones.
+    let old = (zeros(6) && g(6) != 0) || (zeros(5) && g(5) == 0xFFFF) || (zeros(4) && g(4) == 0xFFFF && g(5) == 0) || (g(4) & 0xFDFF == 0 && g(5) == 0x5EFE);
+    let all = if old { 6 } else { 8 };
+    let (mut best, mut long, mut i) = (all, 1u64, 0u64);
+    while i < all { let mut n = 0u64; while i + n < all && g(i + n) == 0 { n += 1; } if n > long { best = i; long = n; } i += n + 1; }
+    i = 0;
+    while i < all {
+        if i == best { b.unit(58); b.unit(58); i += long; continue; }
+        if i != 0 && i != best + long { b.unit(58); }
+        let v = g(i);
+        let digits = if v > 0xFFF { 4 } else if v > 0xFF { 3 } else if v > 0xF { 2 } else { 1 };
+        b.hex(v, digits, true);
+        i += 1;
+    }
+    if old { if best + long != 6 || best == all { b.unit(58); } write_v4(b, peek32(at + 12)); }
+}
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+const BAD: u64 = 0xC000000D;
+fn from_text4<S: Sys>(s: &S, at: u64, strict: u64, end: u64, to: u64, narrow: bool) -> Answer {
+    let w = text_in(s, at, narrow)?;
+    match v4(w, strict & 0xFF != 0) {
+        Some((v, n)) => { s.w32(to, v)?; s.wp(end, at + if narrow { n } else { 2 * n })?; Ok(0) }
+        None => { s.wp(end, at)?; Ok(BAD) }
+    }
+}
+pub fn RtlIpv4StringToAddressW<S: Sys>(s: &S, at: u64, strict: u64, end: u64, to: u64) -> Answer { from_text4(s, at, strict, end, to, false) }
+pub fn RtlIpv4StringToAddressA<S: Sys>(s: &S, at: u64, strict: u64, end: u64, to: u64) -> Answer { from_text4(s, at, strict, end, to, true) }
+/// A port after `:`, to the end of the text, in the order of the network.
+fn port_at(w: Wide, i: u64) -> Option<u64> {
+    if i == w.count { return Some(0); }
+    if w.get(i) != 58 { return None; }
+    let (v, e) = number(w, i + 1, true)?;
+    if e != w.count || v == 0 || v > 0xFFFF { None } else { Some(v >> 8 | (v & 0xFF) << 8) }
+}
+fn whole4<S: Sys>(s: &S, at: u64, strict: u64, to: u64, port: u64, narrow: bool) -> Answer {
+    if at == 0 || to == 0 || port == 0 { return Ok(BAD); }
+    let w = text_in(s, at, narrow)?;
+    let Some((v, n)) = v4(w, strict & 0xFF != 0) else { return Ok(BAD); };
+    let Some(p) = port_at(w, n) else { return Ok(BAD); };
+    s.w32(to, v)?;
+    s.w16(port, p)?;
+    Ok(0)
+}
+pub fn RtlIpv4StringToAddressExW<S: Sys>(s: &S, at: u64, strict: u64, to: u64, port: u64) -> Answer { whole4(s, at, strict, to, port, false) }
+pub fn RtlIpv4StringToAddressExA<S: Sys>(s: &S, at: u64, strict: u64, to: u64, port: u64) -> Answer { whole4(s, at, strict, to, port, true) }
+fn from_text6<S: Sys>(s: &S, at: u64, end: u64, to: u64, narrow: bool) -> Answer {
+    let w = text_in(s, at, narrow)?;
+    let p = scratch(s, 16);
+    match v6(w, p) {
+        Some(n) => { s.give(to, p, 16)?; s.wp(end, at + if narrow { n } else { 2 * n })?; Ok(0) }
+        None => { s.wp(end, at)?; Ok(BAD) }
+    }
+}
+pub fn RtlIpv6StringToAddressW<S: Sys>(s: &S, at: u64, end: u64, to: u64) -> Answer { from_text6(s, at, end, to, false) }
+pub fn RtlIpv6StringToAddressA<S: Sys>(s: &S, at: u64, end: u64, to: u64) -> Answer { from_text6(s, at, end, to, true) }
+/// `[address%scope]:port`, or without a port and the brackets: the bytes at `p`, the scope and the port.
+fn parts6(w: Wide, p: u64) -> Option<(u64, u64)> {
+    let boxed = w.get(0) == 91;
+    let t = if boxed { w.from(1) } else { w };
+    let mut i = v6(t, p)?;
+    let mut scope = 0u64;
+    if i < t.count && t.get(i) == 37 { let (v, e) = number(t, i + 1, false)?; scope = v; i = e; }
+    if !boxed { return if i == t.count { Some((scope, 0)) } else { None }; }
+    if i >= t.count || t.get(i) != 93 { return None; }
+    Some((scope, port_at(t, i + 1)?))
+}
+fn whole6<S: Sys>(s: &S, at: u64, to: u64, scope: u64, port: u64, narrow: bool) -> Answer {
+    if at == 0 || to == 0 || scope == 0 || port == 0 { return Ok(BAD); }
+    let w = text_in(s, at, narrow)?;
+    let p = scratch(s, 16);
+    let Some((a, b)) = parts6(w, p) else { return Ok(BAD); };
+    s.give(to, p, 16)?;
+    s.w32(scope, a)?;
+    s.w16(port, b)?;
+    Ok(0)
+}
+pub fn RtlIpv6StringToAddressExW<S: Sys>(s: &S, at: u64, to: u64, scope: u64, port: u64) -> Answer { whole6(s, at, to, scope, port, false) }
+pub fn RtlIpv6StringToAddressExA<S: Sys>(s: &S, at: u64, to: u64, scope: u64, port: u64) -> Answer { whole6(s, at, to, scope, port, true) }
+/// The text into a buffer that is long enough by the function's page: where its zero is.
+fn ended<S: Sys>(s: &S, to: u64, w: Wide, narrow: bool) -> Answer {
+    if narrow { put_narrow(s, to, w.count + 1, w)?; Ok(to + w.count) } else { put_wide(s, to, w.count + 1, w)?; Ok(to + 2 * w.count) }
+}
+fn four<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> { let mut b = Buffer::new(s); write_v4(&mut b, s.r32(at)?); Ok(b.done()) }
+fn six<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> { let mut b = Buffer::new(s); let p = scratch(s, 16); copy(p, s.span(at, 16, READ)?, 16); write_v6(&mut b, p); Ok(b.done()) }
+pub fn RtlIpv4AddressToStringW<S: Sys>(s: &S, at: u64, to: u64) -> Answer { let w = four(s, at)?; ended(s, to, w, false) }
+pub fn RtlIpv4AddressToStringA<S: Sys>(s: &S, at: u64, to: u64) -> Answer { let w = four(s, at)?; ended(s, to, w, true) }
+pub fn RtlIpv6AddressToStringW<S: Sys>(s: &S, at: u64, to: u64) -> Answer { let w = six(s, at)?; ended(s, to, w, false) }
+pub fn RtlIpv6AddressToStringA<S: Sys>(s: &S, at: u64, to: u64) -> Answer { let w = six(s, at)?; ended(s, to, w, true) }
+/// The text into a buffer of `size` characters, which becomes how many it has, with the zero.
+fn counted<S: Sys>(s: &S, to: u64, size: u64, w: Wide, narrow: bool) -> Answer {
+    let room = s.r32(size)?;
+    s.w32(size, w.count + 1)?;
+    if to == 0 || room <= w.count { return Ok(BAD); }
+    ended(s, to, w, narrow)?;
+    Ok(0)
+}
+fn with_port4<S: Sys>(s: &S, at: u64, port: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    if at == 0 || size == 0 { return Ok(BAD); }
+    let mut b = Buffer::new(s);
+    write_v4(&mut b, s.r32(at)?);
+    if port & 0xFFFF != 0 { b.unit(58); b.number((port & 0xFF) << 8 | port >> 8 & 0xFF, true); }
+    counted(s, to, size, b.done(), narrow)
+}
+pub fn RtlIpv4AddressToStringExW<S: Sys>(s: &S, at: u64, port: u64, to: u64, size: u64) -> Answer { with_port4(s, at, port, to, size, false) }
+pub fn RtlIpv4AddressToStringExA<S: Sys>(s: &S, at: u64, port: u64, to: u64, size: u64) -> Answer { with_port4(s, at, port, to, size, true) }
+fn with_port6<S: Sys>(s: &S, at: u64, scope: u64, port: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    if at == 0 || size == 0 { return Ok(BAD); }
+    let mut b = Buffer::new(s);
+    if port & 0xFFFF != 0 { b.unit(91); }
+    b.wide(six(s, at)?);
+    if scope & 0xFFFFFFFF != 0 { b.unit(37); b.number(scope & 0xFFFFFFFF, true); }
+    if port & 0xFFFF != 0 { b.unit(93); b.unit(58); b.number((port & 0xFF) << 8 | port >> 8 & 0xFF, true); }
+    counted(s, to, size, b.done(), narrow)
+}
+pub fn RtlIpv6AddressToStringExW<S: Sys>(s: &S, at: u64, scope: u64, port: u64, to: u64, size: u64) -> Answer { with_port6(s, at, scope, port, to, size, false) }
+pub fn RtlIpv6AddressToStringExA<S: Sys>(s: &S, at: u64, scope: u64, port: u64, to: u64, size: u64) -> Answer { with_port6(s, at, scope, port, to, size, true) }
+/// RtlEthernetAddressToString: six pairs of digits with `-` between them.
+fn ether<S: Sys>(s: &S, at: u64, to: u64, narrow: bool) -> Answer {
+    let mut b = Buffer::new(s);
+    for i in 0..6 { if i != 0 { b.unit(45); } b.hex(s.r8(at + i)?, 2, true); }
+    ended(s, to, b.done(), narrow)
+}
+pub fn RtlEthernetAddressToStringW<S: Sys>(s: &S, at: u64, to: u64) -> Answer { ether(s, at, to, false) }
+pub fn RtlEthernetAddressToStringA<S: Sys>(s: &S, at: u64, to: u64) -> Answer { ether(s, at, to, true) }
+fn from_ether<S: Sys>(s: &S, at: u64, end: u64, to: u64, narrow: bool) -> Answer {
+    let w = text_in(s, at, narrow)?;
+    let p = scratch(s, 8);
+    let mut i = 0u64;
+    let mut good = true;
+    while i < 6 && good {
+        let k = 3 * i;
+        match (digit(w.get(k), 16), digit(w.get(k + 1), 16)) { (Some(a), Some(b)) if k + 1 < w.count => poke8(p + i, a << 4 | b), _ => good = false }
+        if i < 5 && w.get(k + 2) != 45 { good = false; }
+        i += 1;
+    }
+    s.wp(end, at + if !good { 0 } else if narrow { 17 } else { 34 })?;
+    if !good { return Ok(BAD); }
+    s.give(to, p, 6)?;
+    Ok(0)
+}
+pub fn RtlEthernetStringToAddressW<S: Sys>(s: &S, at: u64, end: u64, to: u64) -> Answer { from_ether(s, at, end, to, false) }
+pub fn RtlEthernetStringToAddressA<S: Sys>(s: &S, at: u64, end: u64, to: u64) -> Answer { from_ether(s, at, end, to, true) }
+/// ParseNetworkString: an address, a network or a name with or without a port, as `types` allows. NET_ADDRESS_INFO has the form, NET_ADDRESS_DNS_NAME 1,
+/// _IPV4 2 or _IPV6 3, and at 4 a name of 256 units and a port of 6, or a socket's address.
+pub fn ParseNetworkString<S: Sys>(s: &S, text: u64, types: u64, info: u64, port: u64, prefix: u64) -> Answer {
+    if text == 0 { return Ok(BAD_PARAMETER); }
+    let w = s.wide(text)?;
+    if info != 0 { s.clear(info, 528)?; }
+    if port != 0 { s.w16(port, 0)?; }
+    if prefix != 0 { s.w8(prefix, 255)?; }
+    let slash = w.find(47);
+    let host = w.first(slash);
+    let length = if slash < w.count { match number(w, slash + 1, false) { Some((v, e)) if e == w.count => Some(v), _ => return Ok(BAD_PARAMETER) } } else { None };
+    if let Some((v, n)) = v4(host, true) {
+        if let Some(p) = port_at(host, n) {
+            let good = match (length, p) { (Some(l), 0) => types & 4 != 0 && l <= 32, (None, 0) => types & 1 != 0, (None, _) => types & 2 != 0, _ => false };
+            if !good { return Ok(BAD_PARAMETER); }
+            if info != 0 { s.w32(info, 2)?; s.w16(info + 4, AF_INET)?; s.w16(info + 6, p)?; s.w32(info + 8, v)?; }
+            if port != 0 { s.w16(port, p >> 8 | (p & 0xFF) << 8)?; }
+            if let (Some(l), true) = (length, prefix != 0) { s.w8(prefix, l)?; }
+            return Ok(0);
+        }
+    }
+    let b = scratch(s, 16);
+    if let Some((scope, p)) = parts6(host, b) {
+        let good = match (length, p) {
+            (Some(l), 0) => types & 0x80 != 0 && l <= 128,
+            (None, 0) => types & 8 != 0 || (types & 0x10 != 0 && scope == 0),
+            (None, _) => types & 0x20 != 0 || (types & 0x40 != 0 && scope == 0),
+            _ => false,
+        };
+        if !good { return Ok(BAD_PARAMETER); }
+        if info != 0 { s.w32(info, 3)?; s.w16(info + 4, AF_INET6)?; s.w16(info + 6, p)?; s.give(info + 12, b, 16)?; s.w32(info + 28, scope)?; }
+        if port != 0 { s.w16(port, p >> 8 | (p & 0xFF) << 8)?; }
+        if let (Some(l), true) = (length, prefix != 0) { s.w8(prefix, l)?; }
+        return Ok(0);
+    }
+    if length.is_some() { return Ok(BAD_PARAMETER); }
+    let colon = w.find(58);
+    let name = w.first(colon);
+    if name.count == 0 || name.count > 255 { return Ok(BAD_PARAMETER); }
+    let mut i = 0u64;
+    while i < name.count { let c = name.get(i); i += 1; if !(c == 45 || c == 46 || c == 95 || c >= 128 || digit(c, 10).is_some() || (c | 32 >= 97 && c | 32 <= 122)) { return Ok(BAD_PARAMETER); } }
+    let Some(p) = port_at(w, colon) else { return Ok(BAD_PARAMETER); };
+    if types & if p == 0 { 0x100 } else { 0x200 } == 0 { return Ok(BAD_PARAMETER); }
+    if info != 0 { s.w32(info, 1)?; put_wide(s, info + 4, 256, name)?; if p != 0 { put_wide(s, info + 516, 6, w.from(colon + 1))?; } }
+    if port != 0 { s.w16(port, p >> 8 | (p & 0xFF) << 8)?; }
+    Ok(0)
+}

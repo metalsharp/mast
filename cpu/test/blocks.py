@@ -303,7 +303,7 @@ def rotate(ops, how, sizes=(0, 1, 2, 3)):
         opcode = {"one": 0xD0, "constant": 0xC0, "cl": 0xD2}[how] + (1 if size else 0)
         if how == "cl" and regs is not None and r.random() < 0.5:
             regs[1] = r.choice([0, 1, 8, 9, 16, 17, 18, 27, 31, 32, 33, 63, 64, r.randrange(256)])
-        return modrm(r, size, op, [opcode], [r.choice([1, 2, 9, 17, 18, 31, r.randrange(1, 64)])] if how == "constant" else [], regs=regs)
+        return modrm(r, size, op, [opcode], [r.choice([0, 32, 1, 2, 9, 17, 18, 31, r.randrange(1, 256)])] if how == "constant" else [], regs=regs)
     return make
 
 
@@ -330,6 +330,8 @@ def high(kind):
         if kind == "shift":
             op = r.randrange(8)
             return r.choice([[0xD0] + direct(op, written), [0xC0] + direct(op, written) + [r.randrange(1, 8)]])
+        if kind == "xadd":
+            return [0x0F, 0xC0] + direct(written, other)
         if kind == "extend":
             return [0x0F, r.choice([0xB6, 0xBE])] + direct(r.choice([0, 1, 2, 5, 6, 7]), read)
         return [0x86] + direct(written, other)
@@ -350,6 +352,38 @@ def texts(opcode):
             elif explicit:
                 lengths += W + [0xC7, 0xC0 + g] + list((n & 0xFF if n < 1 << 31 else 0x80000000).to_bytes(4, "little"))
         return lengths + sse(r, 0x66, [0x3A, opcode], r.randrange(16), w=wide, imm=[r.randrange(128) if r.random() < 0.9 else r.randrange(256)])
+    return make
+
+
+def halves(kind):
+    """The forms of 16 bits that compilers don't make and copy protections do, and double shifts by 0."""
+    def make(r, regs):
+        reg = r.choice(FREE)
+        if kind == "bits":
+            op = r.randrange(4)
+            if r.random() < 0.5:
+                return modrm(r, 1, 4 + op, [0x0F, 0xBA], immediate(r, 1), regs=regs)
+            if regs is not None and r.random() < 0.5:
+                regs[reg] = r.choice([r.randrange(-64, 0x300), r.randrange(64)]) & (1 << 64) - 1
+                return modrm(r, 1, reg, [0x0F, 0xA3 + 8 * op], memory=True, regs=regs)
+            return modrm(r, 1, reg, [0x0F, 0xA3 + 8 * op], memory=False)
+        if kind == "scan":
+            if regs is not None and r.random() < 0.3:
+                regs[reg] = r.choice([0, 0x10000, 0xFFFF0000])
+                return modrm(r, 1, reg, [0x0F, r.choice([0xBC, 0xBD])], memory=False)
+            return modrm(r, 1, reg, [0x0F, r.choice([0xBC, 0xBD])], regs=regs)
+        if kind == "bswap":
+            return [0x66] + rex(False, 0, reg) + [0x0F, 0xC8 + (reg & 7)]
+        if kind == "cwd":
+            return [0x66, r.choice([0x98, 0x99])]
+        if kind == "cmov":
+            return modrm(r, 1, reg, [0x0F, 0x40 + r.randrange(16)], regs=regs)
+        if kind == "imul":
+            return r.choice([lambda: modrm(r, 1, reg, [0x0F, 0xAF], regs=regs), lambda: modrm(r, 1, reg, [0x6B], immediate(r, 1), regs=regs),
+                             lambda: modrm(r, 1, reg, [0x69], immediate(r, 2), regs=regs)])()
+        if kind == "lea":
+            return modrm(r, 1, reg, [0x8D], memory=True)
+        return modrm(r, r.choice([1, 2, 3]), reg, [0x0F, r.choice([0xA4, 0xAC])], [r.choice([0, 32, 64, 128])], regs=regs)
     return make
 
 
@@ -402,10 +436,12 @@ WHOLE.update({
     "rcr": rotate([3], "constant"), "rcr_one": rotate([3], "one"), "rcr_cl": rotate([3], "cl"),
     "rol_small": rotate([0, 1], "constant", (0, 1)), "rol_small_one": rotate([0, 1], "one", (0, 1)),
     "shift_small_cl": rotate([0, 1, 4, 5, 7], "cl", (0, 1)),
+    "shift_any": rotate(range(8), "constant"), "shift_any_small": rotate(range(8), "constant", (0, 1)),
     "xlat": lambda r, regs: [0xD7], "xchg_small": small_exchange,
     "pcmpestrm": texts(0x60), "pcmpestri": texts(0x61), "pcmpistrm": texts(0x62), "pcmpistri": texts(0x63),
 })
-for n in "mov alu test one setcc shift extend xchg".split():
+WHOLE.update({"half_" + n: halves(n) for n in "bits scan bswap cwd cmov imul lea shld".split()})
+for n in "mov alu test one setcc shift extend xchg xadd".split():
     WHOLE["high_" + n] = high(n)
 for i, n in enumerate("clc stc cmc cld std lahf sahf".split()):
     WHOLE[n] = lambda r, regs, code=[0xF8, 0xF9, 0xF5, 0xFC, 0xFD, 0x9F, 0x9E][i]: [code]

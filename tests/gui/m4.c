@@ -324,10 +324,10 @@ static void test_monitors(void) {
     CHECK(MonitorFromPoint(away, MONITOR_DEFAULTTONULL) == NULL && MonitorFromPoint(away, MONITOR_DEFAULTTONEAREST) == m, "MonitorFromPoint");
     RECT r = { 10, 10, 20, 20 };
     CHECK(MonitorFromRect(&r, MONITOR_DEFAULTTONULL) == m, "MonitorFromRect");
-    CHECK(EnumDisplayMonitors(NULL, NULL, monitor_proc, 0) && monitors_seen == 1, "EnumDisplayMonitors: %d", monitors_seen);
+    CHECK(EnumDisplayMonitors(NULL, NULL, monitor_proc, 0) && monitors_seen == GetSystemMetrics(SM_CMONITORS), "EnumDisplayMonitors: %d", monitors_seen);
     DISPLAY_DEVICEW dd = { sizeof dd };
     CHECK(EnumDisplayDevicesW(NULL, 0, &dd, 0) && (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE), "EnumDisplayDevices");
-    CHECK(!EnumDisplayDevicesW(NULL, 1, &dd, 0), "EnumDisplayDevices past the one");
+    CHECK(!EnumDisplayDevicesW(NULL, monitors_seen, &dd, 0), "EnumDisplayDevices past the last");
 }
 
 // The keyboard's characters.

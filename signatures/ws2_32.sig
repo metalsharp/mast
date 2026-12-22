@@ -111,3 +111,69 @@ GetAddrInfoExW i32(wstr,wstr,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) partial
 FreeAddrInfoExW void(ptr) implemented
 GetAddrInfoExCancel i32(ptr) implemented
 GetAddrInfoExOverlappedResult i32(ptr) implemented
+
+module sys_rest winsock2
+WSAConnectByNameW bool(u64,wstr,wstr,ptr,ptr,ptr,ptr,ptr,ptr) partial
+WSAConnectByNameA bool(u64,str,str,ptr,ptr,ptr,ptr,ptr,ptr) partial
+WSAConnectByList bool(u64,ptr,ptr,ptr,ptr,ptr,ptr,ptr) partial
+WSARecvDisconnect i32(u64,ptr) implemented
+WSAJoinLeaf u64(u64,ptr,i32,ptr,ptr,ptr,ptr,u32) stub 0xFFFFFFFFFFFFFFFF 10045
+WSACancelBlockingCall i32() @113 stub 0xFFFFFFFF 10045
+WSASetBlockingHook ptr(ptr) @109 stub 0 10045
+WSAUnhookBlockingHook i32() @110 stub 0xFFFFFFFF 10045
+WSAAsyncGetHostByAddr handle(handle,u32,ptr,i32,i32,ptr,i32) @102 stub 0 11004
+WSAAsyncGetServByName handle(handle,u32,str,str,ptr,i32) @107 stub 0 11004
+WSAAsyncGetServByPort handle(handle,u32,i32,str,ptr,i32) @106 stub 0 11004
+WSAAsyncGetProtoByName handle(handle,u32,str,ptr,i32) @105 stub 0 11004
+WSAAsyncGetProtoByNumber handle(handle,u32,i32,ptr,i32) @104 stub 0 11004
+WSAGetQOSByName bool(u64,ptr,ptr) stub 0 10045
+WSANSPIoctl i32(handle,u32,ptr,u32,ptr,u32,ptr,ptr) stub 0xFFFFFFFF 10045
+WSAProviderConfigChange i32(ptr,ptr,ptr) stub 0xFFFFFFFF 10045
+WSAEnumNameSpaceProvidersA i32(ptr,ptr) stub 0xFFFFFFFF 10045
+WSAEnumNameSpaceProvidersExW i32(ptr,ptr) stub 0xFFFFFFFF 10045
+WSAEnumNameSpaceProvidersExA i32(ptr,ptr) stub 0xFFFFFFFF 10045
+WSALookupServiceBeginA i32(ptr,u32,ptr) stub 0xFFFFFFFF 10108
+WSALookupServiceNextA i32(handle,u32,ptr,ptr) stub 0xFFFFFFFF 10110
+WSASetServiceA i32(ptr,i32,u32) stub 0xFFFFFFFF 10013
+WSAInstallServiceClassW i32(ptr) stub 0xFFFFFFFF 10013
+WSAInstallServiceClassA i32(ptr) stub 0xFFFFFFFF 10013
+WSARemoveServiceClass i32(ptr) stub 0xFFFFFFFF 10109
+WSAGetServiceClassInfoW i32(ptr,ptr,ptr,ptr) stub 0xFFFFFFFF 10109
+WSAGetServiceClassInfoA i32(ptr,ptr,ptr,ptr) stub 0xFFFFFFFF 10109
+WSAGetServiceClassNameByClassIdW i32(ptr,ptr,ptr) stub 0xFFFFFFFF 10109
+WSAGetServiceClassNameByClassIdA i32(ptr,ptr,ptr) stub 0xFFFFFFFF 10109
+ProcessSocketNotifications u32(handle,u32,ptr,u32,u32,ptr,ptr) stub 50 -
+
+module sys_rest ws2tcpip
+GetAddrInfoExA i32(str,str,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 10045 -
+FreeAddrInfoEx void(ptr) stub 0 -
+SetAddrInfoExW i32(wstr,wstr,ptr,u32,ptr,u32,u32,ptr,ptr,ptr,ptr,ptr) stub 10013 -
+SetAddrInfoExA i32(str,str,ptr,u32,ptr,u32,u32,ptr,ptr,ptr,ptr,ptr) stub 10013 -
+
+module sys_rest ws2spi
+WPUCompleteOverlappedRequest i32(u64,ptr,u32,u32,ptr) stub 0xFFFFFFFF 10022
+WSCDeinstallProvider i32(ptr,ptr) stub 0xFFFFFFFF 10013
+WSCInstallProvider i32(ptr,wstr,ptr,u32,ptr) stub 0xFFFFFFFF 10013
+WSCUpdateProvider i32(ptr,wstr,ptr,u32,ptr) stub 0xFFFFFFFF 10013
+WSCWriteProviderOrder i32(ptr,u32) stub 10013 - sporder
+WSCWriteNameSpaceOrder i32(ptr,u32) stub 10013 - sporder
+WSCInstallNameSpace i32(wstr,wstr,u32,u32,ptr) stub 0xFFFFFFFF 10013
+WSCUnInstallNameSpace i32(ptr) stub 0xFFFFFFFF 10013
+WSCEnableNSProvider i32(ptr,bool) stub 0xFFFFFFFF 10013
+WSCGetProviderInfo i32(ptr,i32,ptr,ptr,u32,ptr) stub 0xFFFFFFFF 10045
+WSCSetProviderInfo i32(ptr,i32,ptr,u64,u32,ptr) stub 0xFFFFFFFF 10013
+WSCGetApplicationCategory i32(wstr,u32,wstr,u32,ptr,ptr) stub 0xFFFFFFFF 10045
+WSCSetApplicationCategory i32(wstr,u32,wstr,u32,u32,ptr,ptr) stub 0xFFFFFFFF 10013
+
+# On Windows these reach the other width's list of providers. Nothing is installed in either.
+module sys_rest ws2spi
+WSCDeinstallProvider32 i32(ptr,ptr) stub 0xFFFFFFFF 10013
+WSCEnableNSProvider32 i32(ptr,bool) stub 0xFFFFFFFF 10013
+WSCInstallNameSpace32 i32(wstr,wstr,u32,u32,ptr) stub 0xFFFFFFFF 10013
+WSCUnInstallNameSpace32 i32(ptr) stub 0xFFFFFFFF 10013
+WSCWriteProviderOrder32 i32(ptr,u32) stub 10013 - sporder
+WSCWriteNameSpaceOrder32 i32(ptr,u32) stub 10013 - sporder
+WSCInstallProviderAndChains i32(ptr,wstr,wstr,u32,ptr,ptr,ptr,ptr) stub 0xFFFFFFFF 10013
+WSAAdvertiseProvider i32(ptr,ptr) stub 0xFFFFFFFF 10045
+WSAUnadvertiseProvider i32(ptr) stub 0xFFFFFFFF 10045
+WSAProviderCompleteAsyncCall i32(handle,i32) stub 0xFFFFFFFF 10045

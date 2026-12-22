@@ -1,0 +1,150 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The installer's actions that write what other tables than Registry say into the registry: classes of COM, names of
+//! programs, extensions, kinds of content, fonts and type libraries.
+
+use crate::effects::*;
+use crate::msi_db::{self as db, NOTHING, NULL_INTEGER};
+use crate::msi_format as format;
+use crate::msi_run::*;
+use crate::msi_script::{key_path, no_value, value};
+use crate::own::{Buffer, Wide, ascii};
+use crate::state::*;
+
+const CLASSES: u64 = 0x80000000;
+
+fn path<S: Sys>(s: &S, parts: &[Wide]) -> Wide { let mut b = Buffer::new(s); for (i, w) in parts.iter().enumerate() { if i != 0 { b.unit(92); } b.wide(*w); } b.done() }
+fn wide<S: Sys>(s: &S, x: u64, component: u64) -> bool { let t = table(s, x, b"Component"); cell_number(component_row(s, x, component), column(s, t, b"Attributes")) & 256 != 0 }
+/// A value that comes at the installation and goes at the removal.
+fn both<S: Sys>(s: &S, x: u64, make: bool, wide: bool, key: Wide, name: Wide, text: Wide) -> Result<(), Fault> { if make { value(s, x, CLASSES, wide, key, name, text)?; } else { no_value(s, x, CLASSES, wide, key, name, false)?; } Ok(()) }
+fn tree<S: Sys>(s: &S, x: u64, wide: bool, key: Wide) -> Result<(), Fault> { no_value(s, x, CLASSES, wide, key, NOTHING, true)?; Ok(()) }
+/// The hexadecimal digits that a number needs.
+fn digits(v: u64) -> u64 { let mut n = 1u64; while n < 16 && v >> (4 * n) as u32 != 0 { n += 1; } n }
+fn state(make: bool) -> u64 { if make { LOCAL } else { ABSENT } }
+
+/// The table Class: CLSID, Context, Component_, ProgId_Default, Description, AppId_, FileTypeMask, Icon_, IconIndex,
+/// DefInprocHandler, Argument.
+pub fn classes<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let t = table(s, x, b"Class");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || action_of(s, x, db::cell(r, 2)) != state(make) { continue; }
+        let k = path(s, &[ascii(s, b"CLSID"), cell_text(r, 0)]);
+        let w = wide(s, x, db::cell(r, 2));
+        if !make { tree(s, x, w, k)?; continue; }
+        both(s, x, make, w, k, NOTHING, cell_text(r, 4))?;
+        let server = path(s, &[k, cell_text(r, 1)]);
+        let mut b = Buffer::new(s);
+        let file = key_path(s, x, component_row(s, x, db::cell(r, 2)));
+        let argument = format::words(s, x, cell_text(r, 10))?;
+        if cell_text(r, 1).starts(b"LocalServer") { b.unit(34); b.wide(file); b.unit(34); if argument.count != 0 { b.unit(32); b.wide(argument); } } else { b.wide(file); }
+        both(s, x, make, w, server, NOTHING, b.done())?;
+        let program = cell_text(r, 3);
+        if program.count != 0 { both(s, x, make, w, path(s, &[k, ascii(s, b"ProgID")]), NOTHING, program)?; both(s, x, make, w, path(s, &[program, ascii(s, b"CLSID")]), NOTHING, cell_text(r, 0))?; }
+        if cell_text(r, 5).count != 0 { both(s, x, make, w, k, ascii(s, b"AppID"), cell_text(r, 5))?; }
+    }
+    Ok(0)
+}
+/// The table ProgId: ProgId, ProgId_Parent, Class_, Description, Icon_, IconIndex. One goes with its class or extension.
+pub fn names<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let (t, tc, te) = (table(s, x, b"ProgId"), table(s, x, b"Class"), table(s, x, b"Extension"));
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let class = db::keyed(tc, db::cell(r, 2));
+        let mut component = if class != 0 { db::cell(class, 2) } else { 0 };
+        if component == 0 && te != 0 { let k = db::find(te, 2, db::cell(r, 0), 0); if k != 0 { component = db::cell(db::row(te, k - 1), 1); } }
+        if component == 0 || action_of(s, x, component) != state(make) { continue; }
+        let (name, w) = (cell_text(r, 0), wide(s, x, component));
+        if !make { tree(s, x, w, name)?; continue; }
+        both(s, x, make, w, name, NOTHING, cell_text(r, 3))?;
+        if cell_text(r, 2).count != 0 { both(s, x, make, w, path(s, &[name, ascii(s, b"CLSID")]), NOTHING, cell_text(r, 2))?; }
+    }
+    Ok(0)
+}
+/// The tables Extension: Extension, Component_, ProgId_, MIME_, Feature_; and Verb: Extension_, Verb, Sequence, Command, Argument.
+pub fn extensions<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let (t, tv) = (table(s, x, b"Extension"), table(s, x, b"Verb"));
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || action_of(s, x, db::cell(r, 1)) != state(make) { continue; }
+        let w = wide(s, x, db::cell(r, 1));
+        let mut b = Buffer::new(s);
+        b.unit(46);
+        b.wide(cell_text(r, 0));
+        let k = b.done();
+        let program = cell_text(r, 2);
+        both(s, x, make, w, k, NOTHING, program)?;
+        if cell_text(r, 3).count != 0 { both(s, x, make, w, k, ascii(s, b"Content Type"), cell_text(r, 3))?; }
+        let mut v = if tv == 0 || program.count == 0 || !make { 0 } else { db::find(tv, 0, db::cell(r, 0), 0) };
+        while v != 0 {
+            let q = db::row(tv, v - 1);
+            let shell = path(s, &[program, ascii(s, b"shell"), cell_text(q, 1)]);
+            if cell_text(q, 3).count != 0 { both(s, x, make, w, shell, NOTHING, format::words(s, x, cell_text(q, 3))?)?; }
+            let mut b = Buffer::new(s);
+            b.unit(34);
+            b.wide(key_path(s, x, component_row(s, x, db::cell(r, 1))));
+            b.ascii(b"\" ");
+            b.wide(format::words(s, x, cell_text(q, 4))?);
+            both(s, x, make, w, path(s, &[shell, ascii(s, b"command")]), NOTHING, b.done())?;
+            v = db::find(tv, 0, db::cell(r, 0), v);
+        }
+    }
+    Ok(0)
+}
+/// The table MIME: ContentType, Extension_, CLSID.
+pub fn mimes<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let (t, te) = (table(s, x, b"MIME"), table(s, x, b"Extension"));
+    for i in 0..count(t) {
+        let r = row(t, i);
+        let e = if r == 0 { 0 } else { db::keyed(te, db::cell(r, 1)) };
+        if e == 0 || action_of(s, x, db::cell(e, 1)) != state(make) { continue; }
+        let k = path(s, &[ascii(s, b"MIME\\Database\\Content Type"), cell_text(r, 0)]);
+        let mut b = Buffer::new(s);
+        b.unit(46);
+        b.wide(cell_text(r, 1));
+        both(s, x, make, wide(s, x, db::cell(e, 1)), k, ascii(s, b"Extension"), b.done())?;
+    }
+    Ok(0)
+}
+/// The table Font: File_, FontTitle.
+pub fn fonts<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let (t, tf) = (table(s, x, b"Font"), table(s, x, b"File"));
+    let k = ascii(s, b"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        let f = if r == 0 { 0 } else { db::keyed(tf, db::cell(r, 0)) };
+        if f == 0 || action_of(s, x, db::cell(f, 1)) != state(make) { continue; }
+        let file = file_path(s, x, cell_text(f, 0));
+        let bare = file.from(file.after_last(92));
+        // Without a title the file's own name serves.
+        let title = if cell_text(r, 1).count != 0 { cell_text(r, 1) } else { bare.first(bare.find(46)) };
+        if make { value(s, x, 0x80000002, true, k, title, bare)?; } else { no_value(s, x, 0x80000002, true, k, title, false)?; }
+    }
+    Ok(0)
+}
+/// The table TypeLib: LibID, Language, Component_, Version, Description, Directory_, Feature_, Cost.
+pub fn libraries<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let t = table(s, x, b"TypeLib");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || action_of(s, x, db::cell(r, 2)) != state(make) { continue; }
+        let w = wide(s, x, db::cell(r, 2));
+        let version = cell_number(r, 3);
+        let mut b = Buffer::new(s);
+        b.ascii(b"TypeLib\\");
+        b.wide(cell_text(r, 0));
+        if !make { let k = b.done(); tree(s, x, w, k)?; continue; }
+        if version != NULL_INTEGER { b.unit(92); b.hex(version >> 8 & 0xFFFF, digits(version >> 8 & 0xFFFF), true); b.unit(46); b.hex(version & 0xFF, digits(version & 0xFF), true); }
+        let k = b.done();
+        both(s, x, make, w, k, NOTHING, cell_text(r, 4))?;
+        let mut b = Buffer::new(s);
+        b.wide(k);
+        b.unit(92);
+        b.hex(cell_number(r, 1) & 0xFFFF, digits(cell_number(r, 1) & 0xFFFF), true);
+        b.ascii(if w { b"\\win64" } else { b"\\win32" });
+        both(s, x, make, w, b.done(), NOTHING, key_path(s, x, component_row(s, x, db::cell(r, 2))))?;
+    }
+    Ok(0)
+}

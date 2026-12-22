@@ -1,0 +1,1757 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's messages: PKCS #7 and CMS (RFC 2315, RFC 5652) taken apart and put together, signed, enveloped, encrypted and hashed ones, countersignatures,
+//! and the functions that do all of one in a call.
+//!
+//! A message is a record of the runtime's: a mark, references, the flags, the type, how far it is, the stream's function and its word, who signs it,
+//! and its pieces, each with a place and a size. What a program gives in more than one part is put together before it is read, and a stream gets
+//! all that comes out with the last part.
+
+use crate::asn::{self, Image, put_algorithm, put_known};
+use crate::certs_facts::sign;
+use crate::certs_lists::{CRL, add_list, der, make};
+use crate::chains::key_of;
+use crate::cng::{self, put_part};
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::k_memory::free_guest;
+use crate::layout::{set_handle, word_of};
+use crate::own::{Buffer, copy, fill, give_back, keep, same, scratch};
+use crate::pfx::key_for;
+use crate::process::guest_keep;
+use crate::rtl::set_last_error;
+use crate::secure;
+use crate::signed::{self, Signer, attribute_of, hash_kind, oid, signer};
+use crate::state::*;
+
+const BAD_PARAMETER: u64 = 87;
+const BAD_ARGUMENT: u64 = 0x80070057;
+const BAD_TAG: u64 = 0x8009310B;
+const BAD_TYPE: u64 = 0x80091004;
+const BAD_INDEX: u64 = 0x80091008;
+const BAD_HASH: u64 = 0x80091007;
+const BAD_SIGNATURE: u64 = 0x80090006;
+const NOT_READY: u64 = 0x80091010;
+const NO_ATTRIBUTES: u64 = 0x8009100F;
+const SIGNER_NOT_FOUND: u64 = 0x8009100E;
+const NO_SIGNER: u64 = 0x8009200E;
+const OTHER_MESSAGE: u64 = 0x8009200A;
+const ALREADY_DECRYPTED: u64 = 0x80091009;
+const UNKNOWN_ALGORITHM: u64 = 0x80091002;
+const NO_KEY: u64 = 0x8009000D;
+const NO_DECRYPT_CERTIFICATE: u64 = 0x8009200C;
+
+const DATA_OID: &[u8] = b"1.2.840.113549.1.7.1";
+const SIGNED_OID: &[u8] = b"1.2.840.113549.1.7.2";
+const RSA_OID: &[u8] = b"1.2.840.113549.1.1.1";
+const COUNTER_OID: &[u8] = b"1.2.840.113549.1.9.6";
+
+/// CMSG_DATA 1, _SIGNED 2, _ENVELOPED 3, _HASHED 5, _ENCRYPTED 6
+const DATA: u64 = 1;
+const SIGNED: u64 = 2;
+const ENVELOPED: u64 = 3;
+const HASHED: u64 = 5;
+const ENCRYPTED: u64 = 6;
+
+const MAGIC: u64 = 0x4D455353414745;
+const M_REFS: u64 = 8;
+const M_FLAGS: u64 = 16;
+const M_TYPE: u64 = 24;
+/// 0 while the message is given, 1 when it is there, and for a detached one 2 when its content is too.
+const M_DONE: u64 = 32;
+const M_MAKING: u64 = 40;
+const M_STREAM: u64 = 48;
+const M_WORD: u64 = 56;
+const M_SIGNERS: u64 = 64;
+const M_VERSION: u64 = 72;
+/// How many bytes of the content aren't hashed: the head of one that isn't data.
+const M_SKIP: u64 = 80;
+const M_EXPECTED: u64 = 88;
+/// Whether the content is in the clear.
+const M_OPEN: u64 = 96;
+const M_ROOM: u64 = 104;
+const M_PIECES: u64 = 112;
+const RAW: u64 = 0;
+const INNER: u64 = 1;
+const CONTENT: u64 = 2;
+const CERTIFICATES: u64 = 3;
+const LISTS: u64 = 4;
+const SIGNERS: u64 = 5;
+const DIGESTS: u64 = 6;
+const RECIPIENTS: u64 = 7;
+const ALGORITHM: u64 = 8;
+const CIPHER: u64 = 9;
+const HASH: u64 = 10;
+const UNPROTECTED: u64 = 11;
+const KEYS: u64 = 13;
+const SIZE: u64 = M_PIECES + 16 * 14;
+
+// A signer to be: the next, the key, the hash, and the encoded identifier, hash algorithm, signed attributes with their count, and others.
+const W_KEY: u64 = 8;
+const W_HASH: u64 = 16;
+const W_COUNT: u64 = 24;
+const W_ID: u64 = 32;
+const W_HASHES: u64 = 48;
+const W_SIGNED: u64 = 64;
+const W_MORE: u64 = 80;
+const W_SIZE: u64 = 96;
+
+fn new(making: bool) -> u64 { let h = keep(SIZE); poke(h, MAGIC); poke(h + M_REFS, 1); poke(h + M_MAKING, if making { 1 } else { 0 }); h }
+pub fn is_message(h: u64) -> bool { h > 0xFFFF && h & 7 == 0 && peek(h) == MAGIC }
+fn piece(h: u64, i: u64) -> (u64, u64) { let p = h + M_PIECES + 16 * i; (peek(p), peek(p + 8)) }
+fn end_of(x: (u64, u64)) -> u64 { x.0 + x.1 }
+fn set_piece(h: u64, i: u64, at: u64, n: u64) {
+    let p = h + M_PIECES + 16 * i;
+    let old = peek(p);
+    let c = keep(n + 1);
+    copy(c, at, n);
+    poke(p, c);
+    poke(p + 8, n);
+    if old != 0 { give_back(old); }
+}
+fn has(h: u64, i: u64) -> bool { peek(h + M_PIECES + 16 * i) != 0 }
+fn put(at: u64, b: &Buffer<impl Place>) { let c = keep(b.size + 1); copy(c, b.at, b.size); poke(at, c); poke(at + 8, b.size); }
+pub fn let_message<S: Sys>(_s: &S, h: u64) {
+    let left = peek(h + M_REFS) - 1;
+    poke(h + M_REFS, left);
+    if left != 0 { return; }
+    poke(h, 0);
+    // The content and the keys may be secrets.
+    for i in 0..14u64 { let (at, n) = piece(h, i); if at != 0 { if i == CONTENT || i == KEYS || i == RAW { fill(at, 0, n); } give_back(at); } }
+    let mut w = peek(h + M_SIGNERS);
+    while w != 0 { let next = peek(w); drop_signer(w); w = next; }
+    give_back(h);
+}
+fn drop_signer(w: u64) { for i in [W_ID, W_HASHES, W_SIGNED, W_MORE].iter() { if peek(w + *i) != 0 { give_back(peek(w + *i)); } } give_back(w); }
+
+// Reading.
+
+/// BER whose lengths come at the end, or whose texts are in parts, as DER. None if it isn't BER.
+fn simple<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64, end: u64, deep: u64) -> Option<u64> {
+    if at + 2 > end || deep > 32 { return None; }
+    let tag = peek8(at);
+    if peek8(at + 1) != 0x80 && tag != 0x24 { let (_, _, _, next) = tlv(at, end)?; b.bytes(at, next - at); return Some(next); }
+    let ends = peek8(at + 1) == 0x80;
+    let (mut p, stop) = if ends { (at + 2, end) } else { let (_, c, l, _) = tlv(at, end)?; (c, c + l) };
+    let mut inside = Buffer::new(s);
+    loop {
+        if ends { if p + 2 > stop { return None; } if peek16(p) == 0 { p += 2; break; } } else if p >= stop { break; }
+        p = simple(s, &mut inside, p, stop, deep + 1)?;
+    }
+    if tag == 0x24 {
+        let mut whole = Buffer::new(s);
+        joined(&mut whole, inside.at, inside.size)?;
+        put_part(b, 4, whole.at, whole.size);
+    } else { put_part(b, tag, inside.at, inside.size); }
+    Some(p)
+}
+/// The contents of parts one after the other.
+fn joined<S: Sys>(b: &mut Buffer<S>, at: u64, n: u64) -> Option<()> {
+    let mut p = at;
+    while p < at + n { let (_, c, l, next) = tlv(p, at + n)?; b.bytes(c, l); p = next; }
+    Some(())
+}
+fn small(at: u64, end: u64) -> Option<(u64, u64)> { let (2, v, n, next) = tlv(at, end)? else { return None; }; Some((if n == 0 { 0 } else { peek8(v + n - 1) }, next)) }
+fn type_of(o: u64, n: u64) -> u64 {
+    // 1.2.840.113549.1.7, and which.
+    if n != 9 || peek32(o) != 0x8648862A || peek32(o + 4) != 0x07010DF7 { return 0; }
+    match peek8(o + 8) { 1 => DATA, 2 => SIGNED, 3 => ENVELOPED, 5 => HASHED, 6 => ENCRYPTED, _ => 0 }
+}
+/// The type, the content's own type and the content of an EncapsulatedContentInfo.
+fn take_inner(h: u64, at: u64, n: u64) -> Option<()> {
+    let end = at + n;
+    let (6, o, ol, next) = tlv(at, end)? else { return None; };
+    set_piece(h, INNER, o, ol);
+    if next >= end { return Some(()); }
+    let (0xA0, x, xl, _) = tlv(next, end)? else { return None; };
+    let (tag, v, vl, after) = tlv(x, x + xl)?;
+    if tag == 4 { set_piece(h, CONTENT, v, vl); } else { set_piece(h, CONTENT, x, after - x); poke(h + M_SKIP, v - x); }
+    poke(h + M_OPEN, 1);
+    Some(())
+}
+fn take_encrypted<S: Sys>(s: &S, h: u64, at: u64, n: u64) -> Option<()> {
+    let end = at + n;
+    let (6, o, ol, next) = tlv(at, end)? else { return None; };
+    set_piece(h, INNER, o, ol);
+    let (0x30, a, al, next) = tlv(next, end)? else { return None; };
+    set_piece(h, ALGORITHM, a, al);
+    if next < end {
+        match tlv(next, end)? {
+            (0x80, c, l, _) => set_piece(h, CIPHER, c, l),
+            (0xA0, c, l, _) => { let mut b = Buffer::new(s); joined(&mut b, c, l)?; set_piece(h, CIPHER, b.at, b.size); }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+/// Takes a message apart: 0, or what is wrong with it.
+fn take_apart<S: Sys>(s: &S, h: u64, at: u64, n: u64) -> u64 {
+    let mut b = Buffer::new(s);
+    if simple(s, &mut b, at, at + n, 0).is_none() { return BAD_TAG; }
+    let (at, end) = (b.at, b.at + b.size);
+    let mut kind = peek(h + M_EXPECTED);
+    let mut body = at;
+    if let Some((0x30, c, l, _)) = tlv(at, end) { if let Some((6, o, ol, next)) = tlv(c, c + l) {
+        let found = type_of(o, ol);
+        if found == 0 || kind != 0 && kind != found { return BAD_TYPE; }
+        kind = found;
+        let Some((0xA0, x, _, _)) = tlv(next, c + l) else { return BAD_TAG; };
+        body = x;
+    } }
+    if kind == 0 { return BAD_TAG; }
+    poke(h + M_TYPE, kind);
+    if parts(s, h, kind, body, end).is_none() { BAD_TAG } else { 0 }
+}
+fn parts<S: Sys>(s: &S, h: u64, kind: u64, at: u64, end: u64) -> Option<()> {
+    let (tag, c, l, _) = tlv(at, end)?;
+    if kind == DATA { if tag != 4 { return None; } set_piece(h, CONTENT, c, l); poke(h + M_OPEN, 1); return Some(()); }
+    if tag != 0x30 { return None; }
+    let end = c + l;
+    let (version, mut p) = small(c, end)?;
+    poke(h + M_VERSION, version);
+    match kind {
+        SIGNED => {
+            let (0x31, d, dl, next) = tlv(p, end)? else { return None; };
+            set_piece(h, DIGESTS, d, dl);
+            let (0x30, i, il, next) = tlv(next, end)? else { return None; };
+            take_inner(h, i, il)?;
+            p = next;
+            while p < end {
+                let (tag, v, vl, next) = tlv(p, end)?;
+                match tag { 0xA0 => set_piece(h, CERTIFICATES, v, vl), 0xA1 => set_piece(h, LISTS, v, vl), 0x31 => set_piece(h, SIGNERS, v, vl), _ => return None }
+                p = next;
+            }
+        }
+        HASHED => {
+            let (0x30, a, al, next) = tlv(p, end)? else { return None; };
+            set_piece(h, ALGORITHM, a, al);
+            let (0x30, i, il, next) = tlv(next, end)? else { return None; };
+            take_inner(h, i, il)?;
+            let (4, d, dl, _) = tlv(next, end)? else { return None; };
+            set_piece(h, HASH, d, dl);
+        }
+        _ => {
+            if kind == ENVELOPED {
+                let mut r = tlv(p, end)?;
+                if r.0 == 0xA0 {
+                    let mut q = r.1;
+                    while q < r.1 + r.2 { let (tag, v, vl, next) = tlv(q, r.1 + r.2)?; set_piece(h, if tag == 0xA0 { CERTIFICATES } else { LISTS }, v, vl); q = next; }
+                    r = tlv(r.3, end)?;
+                }
+                if r.0 != 0x31 { return None; }
+                set_piece(h, RECIPIENTS, r.1, r.2);
+                p = r.3;
+            }
+            let (0x30, i, il, next) = tlv(p, end)? else { return None; };
+            take_encrypted(s, h, i, il)?;
+            if next < end { if let (0xA1, v, vl, _) = tlv(next, end)? { set_piece(h, UNPROTECTED, v, vl); } }
+        }
+    }
+    Some(())
+}
+/// A message from all of its bytes in the runtime's memory, or 0.
+pub fn decoded<S: Sys>(s: &S, at: u64, n: u64) -> u64 {
+    if n < 2 || peek8(at) != 0x30 { return 0; }
+    let h = new(false);
+    if take_apart(s, h, at, n) != 0 { let_message(s, h); return 0; }
+    poke(h + M_DONE, 1);
+    h
+}
+/// Puts a message's certificates and revocation lists in a store.
+pub fn fill_store<S: Sys>(s: &S, h: u64, st: u64) -> Result<(), Fault> {
+    let x = piece(h, CERTIFICATES);
+    let mut p = x.0;
+    while p < end_of(x) { let Some((tag, _, _, next)) = tlv(p, end_of(x)) else { break; }; if tag == 0x30 { if let Some(b) = make_block(s, p, next - p, st) { add_to(s, st, b, 4, 0)?; } } p = next; }
+    let x = piece(h, LISTS);
+    p = x.0;
+    while p < end_of(x) { let Some((tag, _, _, next)) = tlv(p, end_of(x)) else { break; }; if tag == 0x30 { if let Some(r) = make(s, CRL, p, next - p, st) { add_list(s, st, r, 4, 0)?; } } p = next; }
+    Ok(())
+}
+/// The one with a number among things one after the other: where it is with its head, and how long.
+fn nth(x: (u64, u64), i: u64) -> Option<(u64, u64)> {
+    let (mut p, mut k) = (x.0, 0u64);
+    while p < end_of(x) { let (_, _, _, next) = tlv(p, end_of(x))?; if k == i { return Some((p, next - p)); } p = next; k += 1; }
+    None
+}
+/// The content of a signed message whose own type is this one, with its head.
+pub fn content_of(h: u64, name: &[u8]) -> Option<(u64, u64)> { let x = piece(h, INNER); if peek(h + M_TYPE) == SIGNED && has(h, CONTENT) && oid(x.0, x.1, name) { Some(piece(h, CONTENT)) } else { None } }
+fn count(x: (u64, u64)) -> u64 { if x.1 == 0 { 0 } else { asn::count_of(x.0, end_of(x)).unwrap_or(0) } }
+fn signer_at(h: u64, i: u64) -> Option<Signer> { let (p, n) = nth(piece(h, SIGNERS), i)?; let (0x30, c, l, _) = tlv(p, p + n)? else { return None; }; signer(c, l) }
+pub fn signer_count(h: u64) -> u64 { if h == 0 { 0 } else { count(piece(h, SIGNERS)) } }
+/// What is signed or hashed.
+fn text(h: u64) -> (u64, u64) { let (at, n) = piece(h, CONTENT); let skip = peek(h + M_SKIP); (at + skip, n - skip) }
+
+/// Whether an issuer's name and a number, the lowest byte first, are a signer's.
+fn is_id(r: &Signer, issuer: (u64, u64), number: (u64, u64)) -> bool {
+    if r.issuer == 0 || r.issuer_size != issuer.1 || !same(r.issuer, issuer.0, issuer.1) || r.number_size != number.1 { return false; }
+    let mut i = 0u64;
+    while i < number.1 && peek8(number.0 + i) == peek8(r.number + number.1 - 1 - i) { i += 1; }
+    i == number.1
+}
+/// Whether a signer is the one of a CERT_INFO: by the issuer and the number, or by the key's identifier, which a key without a certificate has as a name.
+fn is_signer<S: Sys>(s: &S, r: &Signer, info: u64) -> Result<bool, Fault> {
+    let w = s.word(info);
+    let (number, issuer) = (blob_at(s, info + w)?, blob_at(s, s.part(info, 48, 24))?);
+    if r.issuer != 0 { return Ok(is_id(r, issuer, number)); }
+    let mut b = Buffer::new(s);
+    key_name(s, &mut b, r.identifier, r.identifier_size);
+    if b.size == issuer.1 && same(b.at, issuer.0, b.size) { return Ok(true); }
+    // The identifier is the hash of the key's bits, if the certificate says nothing else.
+    let (at, n) = blob_at(s, s.part(info, 120, 68))?;
+    let d = scratch(s, 64);
+    s.digest(2, 0, 0, at, n, d);
+    Ok(r.identifier_size == 20 && same(d, r.identifier, 20))
+}
+pub fn has_signer<S: Sys>(s: &S, h: u64, info: u64) -> Result<bool, Fault> {
+    let mut i = 0u64;
+    while let Some(r) = signer_at(h, i) { if is_signer(s, &r, info)? { return Ok(true); } i += 1; }
+    Ok(false)
+}
+/// A signer whose signature is right, by a certificate of the message or of these stores: the certificate, held, and the signer's number. 0 if there is none.
+pub fn good_signer<S: Sys>(s: &S, h: u64, stores: &Buffer<S>) -> (u64, u64) {
+    let own = new_store(s, false);
+    let _ = fill_store(s, h, own);
+    let (mut i, mut found) = (0u64, (0u64, 0u64));
+    while let Some(r) = signer_at(h, i) {
+        let mut b = signed::certificate_of(s, own, &r);
+        for k in 0..stores.size / 8 { if b == 0 { if let Some(st) = store_of(s, peek(stores.at + 8 * k)) { b = signed::certificate_of(s, st, &r); } } }
+        let (at, n) = text(h);
+        if b != 0 && signed::signed_right(s, &r, b, at, n) == 0 { hold(b); found = (b, i); break; }
+        i += 1;
+    }
+    let _ = CertCloseStore(s, own, 0);
+    found
+}
+/// What is wrong with a signature, as these functions say it.
+fn said(e: u64) -> u64 { match e { 0 => 0, 0x80096010 => BAD_HASH, _ => BAD_SIGNATURE } }
+
+// Putting together.
+
+/// A ContentInfo of a type.
+pub fn wrapped<'a, S: Sys>(s: &'a S, name: &[u8], at: u64, n: u64) -> Buffer<'a, S> {
+    let (mut inside, mut c, mut b) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    put_part(&mut inside, 0x30, at, n);
+    put_known(s, &mut c, name);
+    put_part(&mut c, 0xA0, inside.at, inside.size);
+    put_part(&mut b, 0x30, c.at, c.size);
+    b
+}
+/// CRYPT_ATTRIBUTEs, each a sequence with a set of its values: how many, or None for what can't be encoded.
+pub fn put_attributes<S: Sys>(s: &S, b: &mut Buffer<S>, count: u64, list: u64) -> Result<Option<u64>, Fault> {
+    let w = s.word(list);
+    for i in 0..count {
+        let a = list + 3 * w * i;
+        let (mut c, mut v) = (Buffer::new(s), Buffer::new(s));
+        if !asn::add_oid(s, &mut c, narrow_in(s, s.rp(a)?)?) { return Ok(None); }
+        let (n, values) = (s.r32(a + w)?, s.rp(a + 2 * w)?);
+        for k in 0..n { let (at, m) = blob_at(s, values + 2 * w * k)?; v.bytes(at, m); }
+        put_part(&mut c, 0x31, v.at, v.size);
+        put_part(b, 0x30, c.at, c.size);
+    }
+    Ok(Some(count))
+}
+/// The name that stands for a key's identifier where a certificate's issuer is asked: szOID_KEYID_RDN.
+fn key_name<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64, n: u64) {
+    let (mut c, mut d, mut e) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    put_known(s, &mut c, b"1.3.6.1.4.1.311.10.7.1");
+    put_part(&mut c, 4, at, n);
+    put_part(&mut d, 0x30, c.at, c.size);
+    put_part(&mut e, 0x31, d.at, d.size);
+    put_part(b, 0x30, e.at, e.size);
+}
+/// An issuer's name and a number, IssuerAndSerialNumber.
+fn put_id<S: Sys>(s: &S, b: &mut Buffer<S>, issuer: (u64, u64), number: (u64, u64)) {
+    let mut c = Buffer::new(s);
+    c.bytes(issuer.0, issuer.1);
+    asn::put_signed(s, &mut c, 2, number.0, number.1);
+    put_part(b, 0x30, c.at, c.size);
+}
+/// A CERT_ID: the issuer and number 1, or the key's identifier 2.
+fn put_cert_id<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64) -> Result<bool, Fault> {
+    let w = s.word(at);
+    match s.r32(at)? {
+        1 => put_id(s, b, blob_at(s, at + w)?, blob_at(s, at + 3 * w)?),
+        2 => { let (p, n) = blob_at(s, at + w)?; put_part(b, 0x80, p, n); }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+/// A key's identifier or an issuer and number, from a CERT_INFO: the name that stands for an identifier becomes one.
+fn put_info_id<S: Sys>(s: &S, b: &mut Buffer<S>, issuer: (u64, u64), number: (u64, u64)) {
+    if let Some((0x30, r, rl, _)) = tlv(issuer.0, end_of(issuer)) { if let Some((0x31, a, al, _)) = tlv(r, r + rl) { if let Some((0x30, c, l, _)) = tlv(a, a + al) { if let Some((6, o, ol, v)) = tlv(c, c + l) {
+        if oid(o, ol, b"1.3.6.1.4.1.311.10.7.1") { if let Some((4, k, n, _)) = tlv(v, c + l) { put_part(b, 0x80, k, n); return; } }
+    } } } }
+    put_id(s, b, issuer, number);
+}
+/// A CMSG_SIGNER_ENCODE_INFO, kept as a signer to be: Err with what is wrong.
+fn signer_from<S: Sys>(s: &S, at: u64) -> Result<Result<u64, u64>, Fault> {
+    let w = s.word(at);
+    let size = s.r32(at)?;
+    if size < 12 * w { return Ok(Err(BAD_ARGUMENT)); }
+    let k = crate::certs_more::named_key(s, crate::layout::handle(s, at + 2 * w)?);
+    if k == 0 { return Ok(Err(NO_KEY)); }
+    let (mut id, mut hashes, mut auth, mut more) = (Buffer::new(s), Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    if size >= 18 * w && s.r32(at + 12 * w)? != 0 { if !put_cert_id(s, &mut id, at + 12 * w)? { return Ok(Err(BAD_ARGUMENT)); } }
+    else { let i = s.rp(at + w)?; put_info_id(s, &mut id, blob_at(s, s.part(i, 48, 24))?, blob_at(s, i + s.word(i))?); }
+    if !put_algorithm(s, &mut hashes, at + 4 * w)? { return Ok(Err(UNKNOWN_ALGORITHM)); }
+    let Some(many) = put_attributes(s, &mut auth, s.r32(at + 8 * w)?, s.rp(at + 9 * w)?)? else { return Ok(Err(BAD_ARGUMENT)); };
+    if put_attributes(s, &mut more, s.r32(at + 10 * w)?, s.rp(at + 11 * w)?)?.is_none() { return Ok(Err(BAD_ARGUMENT)); }
+    Ok(keep_signer(k, &id, &hashes, (many, &auth), &more))
+}
+fn keep_signer(k: u64, id: &Buffer<impl Place>, hashes: &Buffer<impl Place>, auth: (u64, &Buffer<impl Place>), more: &Buffer<impl Place>) -> Result<u64, u64> {
+    let hash = match tlv(hashes.at, hashes.at + hashes.size) { Some((0x30, c, l, _)) => hash_kind(c, c + l), _ => 0 };
+    if hash == 0 { return Err(UNKNOWN_ALGORITHM); }
+    let r = keep(W_SIZE);
+    poke(r + W_KEY, k);
+    poke(r + W_HASH, hash);
+    poke(r + W_COUNT, auth.0);
+    put(r + W_ID, id);
+    put(r + W_HASHES, hashes);
+    put(r + W_SIGNED, auth.1);
+    put(r + W_MORE, more);
+    Ok(r)
+}
+fn kept_at(r: u64, i: u64) -> (u64, u64) { (peek(r + i), peek(r + i + 8)) }
+/// An attribute with one value that is encoded already.
+fn put_attribute<S: Sys>(s: &S, b: &mut Buffer<S>, name: &[u8], value: &Buffer<S>) {
+    let mut c = Buffer::new(s);
+    put_known(s, &mut c, name);
+    put_part(&mut c, 0x31, value.at, value.size);
+    put_part(b, 0x30, c.at, c.size);
+}
+/// The SignerInfo of a signer over a content of a type, without one for a countersignature. The hash of the content is signed itself, or the attributes with it
+/// if there are any or the content isn't data.
+fn put_signer<S: Sys>(s: &S, b: &mut Buffer<S>, r: u64, inner: (u64, u64), content: (u64, u64)) -> u64 {
+    let (k, hash, d) = (peek(r + W_KEY), peek(r + W_HASH), scratch(s, 64));
+    let Some((rsa, _, _, _)) = cng::public_of(s, k) else { return NO_KEY; };
+    let mut n = s.digest(hash, 0, 0, content.0, content.1, d);
+    let mut c = Buffer::new(s);
+    let id = kept_at(r, W_ID);
+    c.byte(2); c.byte(1); c.byte(if peek8(id.0) == 0x80 { 3 } else { 1 });
+    c.bytes(id.0, id.1);
+    let hashes = kept_at(r, W_HASHES);
+    c.bytes(hashes.0, hashes.1);
+    let is_data = inner.1 == 0 || oid(inner.0, inner.1, DATA_OID);
+    let mut many = peek(r + W_COUNT);
+    if many != 0 || !is_data {
+        let (mut a, own) = (Buffer::new(s), kept_at(r, W_SIGNED));
+        a.bytes(own.0, own.1);
+        if inner.1 != 0 && attribute_of(own.0, end_of(own), b"1.2.840.113549.1.9.3").is_none() {
+            let mut v = Buffer::new(s);
+            put_part(&mut v, 6, inner.0, inner.1);
+            put_attribute(s, &mut a, b"1.2.840.113549.1.9.3", &v);
+            many += 1;
+        }
+        if attribute_of(own.0, end_of(own), b"1.2.840.113549.1.9.4").is_none() {
+            let mut v = Buffer::new(s);
+            put_part(&mut v, 4, d, n);
+            put_attribute(s, &mut a, b"1.2.840.113549.1.9.4", &v);
+            many += 1;
+        }
+        let mut set = Buffer::new(s);
+        asn::put_set(&mut set, &a, many);
+        n = s.digest(hash, 0, 0, set.at, set.size, d);
+        let from = c.size;
+        c.bytes(set.at, set.size);
+        poke8(c.at + from, 0xA0);
+    }
+    let mut a = Buffer::new(s);
+    if rsa { put_known(s, &mut a, RSA_OID); a.byte(5); a.byte(0); }
+    else { put_known(s, &mut a, match hash { 2 => b"1.2.840.10045.4.1" as &[u8], 3 => b"1.2.840.10045.4.3.2", 4 => b"1.2.840.10045.4.3.3", _ => b"1.2.840.10045.4.3.4" }); }
+    put_part(&mut c, 0x30, a.at, a.size);
+    let Some((g, m)) = sign(s, k, hash, d, n) else { return NO_KEY; };
+    put_part(&mut c, 4, g, m);
+    let more = kept_at(r, W_MORE);
+    if more.1 != 0 { put_part(&mut c, 0xA1, more.0, more.1); }
+    put_part(b, 0x30, c.at, c.size);
+    0
+}
+/// Adds what is new to things one after the other in a piece.
+fn add_piece<S: Sys>(s: &S, h: u64, i: u64, at: u64, n: u64) {
+    let (old, mut b) = (piece(h, i), Buffer::new(s));
+    b.bytes(old.0, old.1);
+    b.bytes(at, n);
+    set_piece(h, i, b.at, b.size);
+}
+fn drop_part<S: Sys>(s: &S, h: u64, i: u64, number: u64) -> bool {
+    let Some((p, n)) = nth(piece(h, i), number) else { return false; };
+    let (old, mut b) = (piece(h, i), Buffer::new(s));
+    b.bytes(old.0, p - old.0);
+    b.bytes(p + n, end_of(old) - p - n);
+    set_piece(h, i, b.at, b.size);
+    true
+}
+/// Signs what a message has as its content: 0, or what is wrong.
+fn sign_with<S: Sys>(s: &S, h: u64, r: u64) -> u64 {
+    let hashes = kept_at(r, W_HASHES);
+    let mut b = Buffer::new(s);
+    let e = put_signer(s, &mut b, r, piece(h, INNER), text(h));
+    if e != 0 { return e; }
+    add_piece(s, h, SIGNERS, b.at, b.size);
+    let old = piece(h, DIGESTS);
+    let (mut p, mut known) = (old.0, false);
+    while p < end_of(old) { let Some((_, _, _, next)) = tlv(p, end_of(old)) else { break; }; if next - p == hashes.1 && same(p, hashes.0, hashes.1) { known = true; } p = next; }
+    if !known { add_piece(s, h, DIGESTS, hashes.0, hashes.1); }
+    0
+}
+/// EncapsulatedContentInfo.
+fn put_inner<S: Sys>(s: &S, b: &mut Buffer<S>, h: u64) {
+    let (mut c, mut x) = (Buffer::new(s), Buffer::new(s));
+    let (inner, content) = (piece(h, INNER), piece(h, CONTENT));
+    put_part(&mut c, 6, inner.0, inner.1);
+    if has(h, CONTENT) && peek(h + M_FLAGS) & 4 == 0 {
+        if peek(h + M_SKIP) != 0 { x.bytes(content.0, content.1); } else { put_part(&mut x, 4, content.0, content.1); }
+        put_part(&mut c, 0xA0, x.at, x.size);
+    }
+    put_part(b, 0x30, c.at, c.size);
+}
+/// The whole message, or without its type in front.
+fn assembled<'a, S: Sys>(s: &'a S, h: u64, bare: bool) -> Buffer<'a, S> {
+    let mut c = Buffer::new(s);
+    let kind = peek(h + M_TYPE);
+    if kind == DATA {
+        let (at, n) = piece(h, CONTENT);
+        put_part(&mut c, 4, at, n);
+        if bare { return c; }
+        let (mut x, mut b) = (Buffer::new(s), Buffer::new(s));
+        put_known(s, &mut x, DATA_OID);
+        put_part(&mut x, 0xA0, c.at, c.size);
+        put_part(&mut b, 0x30, x.at, x.size);
+        return b;
+    }
+    c.byte(2); c.byte(1); c.byte(peek(h + M_VERSION));
+    let (certificates, lists) = (piece(h, CERTIFICATES), piece(h, LISTS));
+    match kind {
+        SIGNED => {
+            let x = piece(h, DIGESTS);
+            put_part(&mut c, 0x31, x.0, x.1);
+            put_inner(s, &mut c, h);
+            if certificates.1 != 0 { put_part(&mut c, 0xA0, certificates.0, certificates.1); }
+            if lists.1 != 0 { put_part(&mut c, 0xA1, lists.0, lists.1); }
+            let x = piece(h, SIGNERS);
+            put_part(&mut c, 0x31, x.0, x.1);
+        }
+        HASHED => {
+            let (a, d) = (piece(h, ALGORITHM), piece(h, HASH));
+            put_part(&mut c, 0x30, a.0, a.1);
+            put_inner(s, &mut c, h);
+            put_part(&mut c, 4, d.0, d.1);
+        }
+        _ => {
+            if certificates.1 != 0 || lists.1 != 0 {
+                let mut o = Buffer::new(s);
+                if certificates.1 != 0 { put_part(&mut o, 0xA0, certificates.0, certificates.1); }
+                if lists.1 != 0 { put_part(&mut o, 0xA1, lists.0, lists.1); }
+                put_part(&mut c, 0xA0, o.at, o.size);
+            }
+            let (r, inner, a, x) = (piece(h, RECIPIENTS), piece(h, INNER), piece(h, ALGORITHM), piece(h, CIPHER));
+            if kind == ENVELOPED { put_part(&mut c, 0x31, r.0, r.1); }
+            let mut i = Buffer::new(s);
+            put_part(&mut i, 6, inner.0, inner.1);
+            put_part(&mut i, 0x30, a.0, a.1);
+            put_part(&mut i, 0x80, x.0, x.1);
+            put_part(&mut c, 0x30, i.at, i.size);
+        }
+    }
+    if bare { let mut b = Buffer::new(s); put_part(&mut b, 0x30, c.at, c.size); return b; }
+    wrapped(s, match kind { SIGNED => SIGNED_OID, HASHED => b"1.2.840.113549.1.7.5", ENCRYPTED => b"1.2.840.113549.1.7.6", _ => b"1.2.840.113549.1.7.3" }, c.at, c.size)
+}
+fn set_inner<S: Sys>(s: &S, h: u64, name: u64) -> Result<bool, Fault> {
+    let mut b = Buffer::new(s);
+    if name == 0 { put_known(s, &mut b, DATA_OID); } else if !asn::add_oid(s, &mut b, narrow_in(s, name)?) { return Ok(false); }
+    let Some((6, o, n, _)) = tlv(b.at, b.at + b.size) else { return Ok(false); };
+    set_piece(h, INNER, o, n);
+    Ok(true)
+}
+/// The content of a message to be made. One that isn't data goes in as it is, if it isn't to be in a text of its own by CMSG_CMS_ENCAPSULATED_CONTENT_FLAG 0x40;
+/// then all but its head is signed.
+fn set_content(h: u64, at: u64, n: u64) -> u64 {
+    set_piece(h, CONTENT, at, n);
+    poke(h + M_OPEN, 1);
+    let inner = piece(h, INNER);
+    if inner.1 != 0 && !oid(inner.0, inner.1, DATA_OID) && peek(h + M_FLAGS) & 0x40 == 0 && peek(h + M_TYPE) != ENVELOPED {
+        let Some((_, c, _, next)) = tlv(at, at + n) else { return BAD_TAG; };
+        if next != at + n { return BAD_TAG; }
+        poke(h + M_SKIP, c - at);
+    }
+    0
+}
+/// Makes the rest of a message from its content: 0, or what is wrong.
+fn finish<S: Sys>(s: &S, h: u64) -> u64 {
+    match peek(h + M_TYPE) {
+        SIGNED => {
+            let mut r = peek(h + M_SIGNERS);
+            while r != 0 { let e = sign_with(s, h, r); if e != 0 { return e; } r = peek(r); }
+            // Version 3 has a signer by a key's identifier, or a content of a type of its own in a text.
+            let (mut version, mut i, inner) = (1u64, 0u64, piece(h, INNER));
+            while let Some(r) = signer_at(h, i) { if r.issuer == 0 { version = 3; } i += 1; }
+            if !oid(inner.0, inner.1, DATA_OID) && peek(h + M_SKIP) == 0 { version = 3; }
+            poke(h + M_VERSION, version);
+        }
+        HASHED => {
+            let (a, d) = (piece(h, ALGORITHM), scratch(s, 64));
+            let (at, n) = text(h);
+            let m = s.digest(hash_kind(a.0, end_of(a)), 0, 0, at, n, d);
+            set_piece(h, HASH, d, m);
+            poke(h + M_VERSION, if peek(h + M_SKIP) != 0 || oid(piece(h, INNER).0, piece(h, INNER).1, DATA_OID) { 0 } else { 2 });
+        }
+        ENVELOPED => {
+            let (k, c) = (piece(h, KEYS), piece(h, CONTENT));
+            let (a, key, vector) = (piece(h, ALGORITHM), k.0, k.0 + 32);
+            let Some((how, size, block)) = cipher_of(a.0, end_of(a)) else { return UNKNOWN_ALGORITHM; };
+            let all = if block == 0 { c.1 } else { c.1 + block - c.1 % block };
+            let (from, to) = (scratch(s, all + 1), scratch(s, all + 1));
+            copy(from, c.0, c.1);
+            fill(from + c.1, all - c.1, all - c.1);
+            if all != 0 && !s.cipher(how, key, size, vector, from, all, to) { return UNKNOWN_ALGORITHM; }
+            fill(from, 0, c.1);
+            set_piece(h, CIPHER, to, all);
+        }
+        _ => {}
+    }
+    0
+}
+/// How CommonCrypto calls the cipher of an algorithm's content, the bytes of its key, and of its block, 0 for a stream.
+fn cipher_of(at: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let (6, o, n, _) = tlv(at, end)? else { return None; };
+    let is = |t: &[u8]| oid(o, n, t);
+    if is(b"2.16.840.1.101.3.4.1.2") { Some((0, 16, 16)) } else if is(b"2.16.840.1.101.3.4.1.22") { Some((0, 24, 16)) } else if is(b"2.16.840.1.101.3.4.1.42") { Some((0, 32, 16)) }
+    else if is(b"1.2.840.113549.3.7") { Some((2, 24, 8)) } else if is(b"1.3.14.3.2.7") { Some((1, 8, 8)) } else if is(b"1.2.840.113549.3.2") { Some((5, 16, 8)) }
+    else if is(b"1.2.840.113549.3.4") { Some((4, 16, 0)) } else { None }
+}
+/// Chooses a key for an algorithm that the program names, and puts what it needs in its parameters.
+fn make_key<S: Sys>(s: &S, h: u64, algorithm: u64) -> Result<u64, Fault> {
+    let mut a = Buffer::new(s);
+    if !put_algorithm(s, &mut a, algorithm)? { return Ok(UNKNOWN_ALGORITHM); }
+    let Some((0x30, c, l, _)) = tlv(a.at, a.at + a.size) else { return Ok(UNKNOWN_ALGORITHM); };
+    let Some((_, _, block)) = cipher_of(c, c + l) else { return Ok(UNKNOWN_ALGORITHM); };
+    let Some((_, _, _, after)) = tlv(c, c + l) else { return Ok(UNKNOWN_ALGORITHM); };
+    let k = scratch(s, 48);
+    s.random(k, 48);
+    let mut b = Buffer::new(s);
+    b.bytes(c, after - c);
+    if block == 0 { b.byte(5); b.byte(0); }
+    // RC2-CBC's parameter has the version 58, that is 128 bits, RFC 2268, 6.
+    else if oid(c + 2, after - c - 2, b"1.2.840.113549.3.2") { let mut x = Buffer::new(s); x.byte(2); x.byte(1); x.byte(58); put_part(&mut x, 4, k + 32, 8); put_part(&mut b, 0x30, x.at, x.size); }
+    else { put_part(&mut b, 4, k + 32, block); }
+    set_piece(h, KEYS, k, 48);
+    fill(k, 0, 48);
+    set_piece(h, ALGORITHM, b.at, b.size);
+    Ok(0)
+}
+/// Adds a recipient: its identifier, and the key as its public key hides it, KeyTransRecipientInfo. `spki` is a CERT_PUBLIC_KEY_INFO.
+fn add_recipient<S: Sys>(s: &S, h: u64, id: &Buffer<S>, spki: u64) -> Result<u64, Fault> {
+    let (k, a) = (piece(h, KEYS), piece(h, ALGORITHM));
+    let Some((_, size, _)) = cipher_of(a.0, end_of(a)) else { return Ok(UNKNOWN_ALGORITHM); };
+    if !narrow_in(s, s.rp(spki)?)?.is(RSA_OID) { return Ok(UNKNOWN_ALGORITHM); }
+    let key = key_of(s, spki)?;
+    if key == 0 { return Ok(0x80090003); }
+    let to = scratch(s, 1024);
+    let n = s.secure(secure::SEAL, key, 1, k.0, size, to, 1024);
+    s.secure(secure::NO_KEY, key, 0, 0, 0, 0, 0);
+    if n == 0 || n > 1024 { return Ok(0x80090003); }
+    let (mut c, mut x, mut b) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    let by_key = peek8(id.at) == 0x80;
+    c.byte(2); c.byte(1); c.byte(if by_key { 2 } else { 0 });
+    c.bytes(id.at, id.size);
+    put_known(s, &mut x, RSA_OID);
+    x.byte(5); x.byte(0);
+    put_part(&mut c, 0x30, x.at, x.size);
+    put_part(&mut c, 4, to, n);
+    put_part(&mut b, 0x30, c.at, c.size);
+    add_piece(s, h, RECIPIENTS, b.at, b.size);
+    if by_key { poke(h + M_VERSION, 2); }
+    Ok(0)
+}
+/// Opens the content with the key that a recipient's entry hides: 0, or what is wrong.
+fn unseal<S: Sys>(s: &S, h: u64, number: u64, k: u64) -> u64 {
+    if peek(h + M_OPEN) != 0 { return ALREADY_DECRYPTED; }
+    let Some((p, n)) = nth(piece(h, RECIPIENTS), number) else { return BAD_INDEX; };
+    let Some(r) = recipient(p, n) else { return UNKNOWN_ALGORITHM; };
+    let a = piece(h, ALGORITHM);
+    let Some((how, size, block)) = cipher_of(a.0, end_of(a)) else { return UNKNOWN_ALGORITHM; };
+    let Some((6, o, ol, _)) = tlv(r.way.0, end_of(r.way)) else { return BAD_TAG; };
+    // RSAES-OAEP with SHA-1, unless its parameters say another.
+    let pad = if oid(o, ol, RSA_OID) { 1 } else if oid(o, ol, b"1.2.840.113549.1.1.7") {
+        let mut hash = 2;
+        if let Some((_, _, _, q)) = tlv(r.way.0, end_of(r.way)) { if let Some((0x30, c, l, _)) = tlv(q, end_of(r.way)) { if let Some((0xA0, x, xl, _)) = tlv(c, c + l) { if let Some((0x30, y, yl, _)) = tlv(x, x + xl) { hash = hash_kind(y, y + yl); } } } }
+        16 + hash
+    } else { return UNKNOWN_ALGORITHM; };
+    let key = scratch(s, 1024);
+    let m = s.secure(secure::UNSEAL, cng::mac_of(k), pad, r.key.0, r.key.1, key, 1024);
+    if m < 5 || m > 32 || m != size && how != 5 && how != 4 { return 0x80090005; }
+    let vector = scratch(s, 16);
+    fill(vector, 0, 16);
+    let Some((_, _, _, q)) = tlv(a.0, end_of(a)) else { return BAD_TAG; };
+    if block != 0 {
+        let iv = match tlv(q, end_of(a)) { Some((4, v, vl, _)) => Some((v, vl)), Some((0x30, c, l, _)) => { let mut at = c; let mut found = None; while at < c + l { let Some((tag, v, vl, next)) = tlv(at, c + l) else { break; }; if tag == 4 { found = Some((v, vl)); } at = next; } found } _ => None };
+        let Some((v, vl)) = iv else { return BAD_TAG; };
+        if vl != block { return BAD_TAG; }
+        copy(vector, v, vl);
+    }
+    let x = piece(h, CIPHER);
+    if block != 0 && (x.1 == 0 || x.1 % block != 0) { return 0x80090005; }
+    let to = scratch(s, x.1 + 1);
+    let good = x.1 == 0 || s.cipher(how | 16, key, m, vector, x.0, x.1, to);
+    fill(key, 0, m);
+    if !good { return 0x80090005; }
+    let last = if block == 0 { 0 } else { peek8(to + x.1 - 1) };
+    if block != 0 && (last == 0 || last > block) { return 0x80090005; }
+    for i in 0..last { if peek8(to + x.1 - 1 - i) != last { return 0x80090005; } }
+    set_piece(h, CONTENT, to, x.1 - last);
+    fill(to, 0, x.1);
+    poke(h + M_OPEN, 1);
+    0
+}
+/// A KeyTransRecipientInfo's parts: the version, the identifier with its head, the algorithm's content and the hidden key.
+struct Recipient { version: u64, id: (u64, u64), way: (u64, u64), key: (u64, u64) }
+fn recipient(at: u64, n: u64) -> Option<Recipient> {
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let end = c + l;
+    let (version, p) = small(c, end)?;
+    let (tag, _, _, next) = tlv(p, end)?;
+    if tag != 0x30 && tag != 0x80 { return None; }
+    let (0x30, w, wl, q) = tlv(next, end)? else { return None; };
+    let (4, k, kl, _) = tlv(q, end)? else { return None; };
+    Some(Recipient { version, id: (p, next - p), way: (w, wl), key: (k, kl) })
+}
+/// The parts of an identifier with its head: the issuer and the number, or the name that stands for a key's.
+fn id_parts<S: Sys>(s: &S, id: (u64, u64)) -> Option<((u64, u64), (u64, u64))> {
+    let (tag, c, l, _) = tlv(id.0, end_of(id))?;
+    if tag == 0x80 { let mut b = Buffer::new(s); key_name(s, &mut b, c, l); let z = scratch(s, 8); poke(z, 0); return Some(((b.at, b.size), (z, 1))); }
+    let (_, _, _, next) = tlv(c, c + l)?;
+    let (2, m, k, _) = tlv(next, c + l)? else { return None; };
+    Some(((c, next - c), (m, k)))
+}
+
+// The program's functions.
+
+/// CryptMsgOpenToDecode. CMSG_DETACHED_FLAG 4: the content is given after the message.
+pub fn CryptMsgOpenToDecode<S: Sys>(s: &S, _encoding: u64, flags: u64, kind: u64, _provider: u64, _recipient: u64, stream: u64) -> Answer {
+    let h = new(false);
+    poke(h + M_FLAGS, flags & 0xFFFFFFFF);
+    poke(h + M_EXPECTED, kind & 0xFFFFFFFF);
+    set_stream(s, h, stream)?;
+    Ok(h)
+}
+fn set_stream<S: Sys>(s: &S, h: u64, stream: u64) -> Result<(), Fault> {
+    if stream == 0 { return Ok(()); }
+    let w = s.word(stream);
+    poke(h + M_STREAM, s.rp(stream + w)?);
+    poke(h + M_WORD, s.rp(stream + 2 * w)?);
+    Ok(())
+}
+fn pour<S: Sys>(s: &S, h: u64, at: u64, n: u64) -> Result<bool, Fault> {
+    let g = guest_keep(s, n + 1);
+    s.give(g, at, n)?;
+    let r = s.call(peek(h + M_STREAM), &[peek(h + M_WORD), g, n, 1]);
+    free_guest(s, g);
+    Ok(r? & 0xFFFFFFFF != 0)
+}
+/// Certificates or revocation lists of a structure: a count and the place of blobs.
+fn take_blobs<S: Sys>(s: &S, h: u64, i: u64, count: u64, list: u64) -> Result<(), Fault> {
+    let mut b = Buffer::new(s);
+    for k in 0..count { let (at, n) = blob_at(s, list + 2 * s.word(list) * k)?; b.bytes(at, n); }
+    if b.size != 0 { set_piece(h, i, b.at, b.size); }
+    Ok(())
+}
+/// Reads what a message is to be made of: 0, or what is wrong.
+fn plan<S: Sys>(s: &S, h: u64, info: u64) -> Result<u64, Fault> {
+    let kind = peek(h + M_TYPE);
+    if kind == DATA { return Ok(0); }
+    if info == 0 { return Ok(BAD_ARGUMENT); }
+    let w = s.word(info);
+    match kind {
+        SIGNED => {
+            let (n, list) = (s.r32(info + 4)?, s.rp(info + 8)?);
+            let v = s.word(info);
+            // The first signer's size says how long each is.
+            let each = if n == 0 { 0 } else { round_up(s.r32(list)?, v) };
+            let mut link = h + M_SIGNERS;
+            for i in 0..n { match signer_from(s, list + each * i)? { Ok(r) => { poke(link, r); link = r; } Err(e) => return Ok(e) } }
+            take_blobs(s, h, CERTIFICATES, s.r32(info + 8 + w)?, s.rp(info + 8 + 2 * w)?)?;
+            take_blobs(s, h, LISTS, s.r32(info + 8 + 3 * w)?, s.rp(info + 8 + 4 * w)?)?;
+        }
+        HASHED => {
+            let mut a = Buffer::new(s);
+            if !put_algorithm(s, &mut a, info + 2 * w)? { return Ok(UNKNOWN_ALGORITHM); }
+            let Some((_, c, l, _)) = tlv(a.at, a.at + a.size) else { return Ok(UNKNOWN_ALGORITHM); };
+            if hash_kind(c, c + l) == 0 { return Ok(UNKNOWN_ALGORITHM); }
+            set_piece(h, ALGORITHM, c, l);
+        }
+        _ => {
+            let e = make_key(s, h, info + 2 * w)?;
+            if e != 0 { return Ok(e); }
+            let size = s.r32(info)?;
+            let (n, list) = (s.r32(info + 6 * w)?, s.rp(info + 7 * w)?);
+            let cms = if size >= 9 * w { s.rp(info + 8 * w)? } else { 0 };
+            for i in 0..n {
+                let mut id = Buffer::new(s);
+                let e = if cms != 0 {
+                    // CMSG_RECIPIENT_ENCODE_INFO: CMSG_KEY_TRANS_RECIPIENT 1 and its structure. The key comes as bits, without an algorithm's name but in the first field.
+                    if s.r32(cms + 2 * w * i)? != 1 { return Ok(UNKNOWN_ALGORITHM); }
+                    let r = s.rp(cms + 2 * w * i + w)?;
+                    if !put_cert_id(s, &mut id, r + 9 * w)? { return Ok(BAD_ARGUMENT); }
+                    let g = guest_keep(s, 64);
+                    let o = guest_keep(s, RSA_OID.len() as u64 + 1);
+                    for k in 0..RSA_OID.len() { s.w8(o + k as u64, RSA_OID[k] as u64)?; }
+                    s.wp(g, o)?;
+                    s.w32(g + 3 * w, s.r32(r + 6 * w)?)?;
+                    s.wp(g + 4 * w, s.rp(r + 7 * w)?)?;
+                    let e = add_recipient(s, h, &id, g)?;
+                    free_guest(s, g);
+                    free_guest(s, o);
+                    e
+                } else {
+                    let c = word_of(s, list, i)?;
+                    put_info_id(s, &mut id, blob_at(s, s.part(c, 48, 24))?, blob_at(s, c + s.word(c))?);
+                    add_recipient(s, h, &id, key_in(s, c))?
+                };
+                if e != 0 { return Ok(e); }
+            }
+            if size >= 13 * w {
+                take_blobs(s, h, CERTIFICATES, s.r32(info + 9 * w)?, s.rp(info + 10 * w)?)?;
+                take_blobs(s, h, LISTS, s.r32(info + 11 * w)?, s.rp(info + 12 * w)?)?;
+                if has(h, CERTIFICATES) || has(h, LISTS) { poke(h + M_VERSION, 2); }
+            }
+        }
+    }
+    Ok(0)
+}
+/// CryptMsgOpenToEncode: CMSG_DATA, _SIGNED, _ENVELOPED and _HASHED. Flags: CMSG_BARE_CONTENT_FLAG 1, _DETACHED_ 4, _CMS_ENCAPSULATED_CONTENT_ 0x40. Partial: keys are
+/// ncrypt's, a recipient's key is RSA's with PKCS #1, and there is no other way to a key than by it.
+pub fn CryptMsgOpenToEncode<S: Sys>(s: &S, _encoding: u64, flags: u64, kind: u64, info: u64, inner: u64, stream: u64) -> Answer {
+    let kind = kind & 0xFFFFFFFF;
+    if kind != DATA && kind != SIGNED && kind != ENVELOPED && kind != HASHED { return fail(s, BAD_TYPE); }
+    let h = new(true);
+    poke(h + M_FLAGS, flags & 0xFFFFFFFF);
+    poke(h + M_TYPE, kind);
+    set_stream(s, h, stream)?;
+    let e = if !set_inner(s, h, inner)? { BAD_ARGUMENT } else { plan(s, h, info)? };
+    if e != 0 { let_message(s, h); return fail(s, e); }
+    Ok(h)
+}
+/// CryptMsgUpdate: more bytes, and with the last the message is there.
+pub fn CryptMsgUpdate<S: Sys>(s: &S, h: u64, from: u64, n: u64, last: u64) -> Answer {
+    if !is_message(h) { return fail(s, BAD_PARAMETER); }
+    let (n, making, done) = (n & 0xFFFFFFFF, peek(h + M_MAKING) != 0, peek(h + M_DONE));
+    let detached = !making && peek(h + M_FLAGS) & 4 != 0;
+    // CRYPT_E_MSG_ERROR
+    if done != 0 && !(detached && done == 1) { return fail(s, 0x80091001); }
+    if n != 0 {
+        let p = s.span(from, n, READ)?;
+        let (at, size) = piece(h, RAW);
+        if at == 0 || size + n > peek(h + M_ROOM) {
+            let room = 2 * (size + n) + 64;
+            let c = keep(room);
+            copy(c, at, size);
+            if at != 0 { give_back(at); }
+            poke(h + M_PIECES, c);
+            poke(h + M_ROOM, room);
+        }
+        copy(piece(h, RAW).0 + size, p, n);
+        poke(h + M_PIECES + 8, size + n);
+    }
+    if last & 0xFFFFFFFF == 0 { return Ok(1); }
+    let (at, size) = piece(h, RAW);
+    let e = if making { match set_content(h, at, size) { 0 => finish(s, h), e => e } } else if done == 1 { set_piece(h, CONTENT, at, size); poke(h + M_OPEN, 1); 0 } else { take_apart(s, h, at, size) };
+    poke(h + M_PIECES, 0);
+    poke(h + M_PIECES + 8, 0);
+    poke(h + M_ROOM, 0);
+    if at != 0 { give_back(at); }
+    if e != 0 { return fail(s, e); }
+    poke(h + M_DONE, done + 1);
+    if peek(h + M_STREAM) != 0 {
+        if making { let b = assembled(s, h, peek(h + M_FLAGS) & 1 != 0); if !pour(s, h, b.at, b.size)? { return Ok(0); } }
+        else if peek(h + M_OPEN) != 0 && !detached { let (at, n) = piece(h, CONTENT); if !pour(s, h, at, n)? { return Ok(0); } }
+    }
+    Ok(1)
+}
+pub fn CryptMsgDuplicate<S: Sys>(_s: &S, h: u64) -> Answer { if !is_message(h) { return Ok(0); } poke(h + M_REFS, peek(h + M_REFS) + 1); Ok(h) }
+pub fn CryptMsgClose<S: Sys>(s: &S, h: u64) -> Answer { if is_message(h) { let_message(s, h); } Ok(1) }
+/// A message's own structure for the program, with an algorithm: what isn't an algorithm is wrong.
+fn put_way<S: Sys>(m: &mut Image<S>, field: u64, at: u64, n: u64) { m.algorithm(field, at, n); }
+fn put_id_out<S: Sys>(m: &mut Image<S>, field: u64, id: (u64, u64)) -> Option<()> {
+    let w = m.word;
+    let (tag, c, l, _) = tlv(id.0, end_of(id))?;
+    if tag == 0x80 { m.number(field, 2); m.blob(field + w, c, l); return Some(()); }
+    let (issuer, number) = id_parts(m.s, id)?;
+    m.number(field, 1);
+    m.blob(field + w, issuer.0, issuer.1);
+    m.reversed(field + 3 * w, number.0, number.1);
+    Some(())
+}
+/// The identifier of a signer with its head.
+fn sid(h: u64, i: u64) -> Option<(u64, u64)> { let (p, n) = nth(piece(h, SIGNERS), i)?; let (_, c, l, _) = tlv(p, p + n)?; let (_, _, _, at) = tlv(c, c + l)?; let (_, _, _, next) = tlv(at, c + l)?; Some((at, next - at)) }
+/// CryptMsgGetParam: the CMSG_..._PARAMs 1 to 39. Partial: not those of attribute certificates but for their count, and of recipients that agree on a key or share one.
+pub fn CryptMsgGetParam<S: Sys>(s: &S, h: u64, which: u64, index: u64, to: u64, size: u64) -> Answer {
+    if !is_message(h) { return fail(s, BAD_PARAMETER); }
+    let (which, index, kind) = (which & 0xFFFFFFFF, index & 0xFFFFFFFF, peek(h + M_TYPE));
+    if size == 0 { return fail(s, BAD_ARGUMENT); }
+    let number = |v: u64| { let p = scratch(s, 8); poke(p, v); give_bytes(s, p, 4, to, size) };
+    let blob = |x: (u64, u64)| give_bytes(s, x.0, x.1, to, size);
+    if peek(h + M_DONE) == 0 { return if which == 1 && peek(h + M_MAKING) != 0 { number(kind) } else { fail(s, if peek(h + M_STREAM) != 0 { NOT_READY } else { BAD_TYPE }) }; }
+    let making = peek(h + M_MAKING) != 0;
+    let signed = kind == SIGNED;
+    let sealed = kind == ENVELOPED || kind == ENCRYPTED;
+    match which {
+        1 => return number(kind),
+        2 => {
+            if making { let b = assembled(s, h, false); return blob((b.at, b.size)); }
+            if peek(h + M_OPEN) == 0 { return if sealed { blob(piece(h, CIPHER)) } else { s.w32(size, 0)?; Ok(1) }; }
+            return blob(piece(h, CONTENT));
+        }
+        3 => { if !making { return fail(s, BAD_TYPE); } let b = assembled(s, h, true); return blob((b.at, b.size)); }
+        4 => { let x = if kind == DATA { return fail(s, BAD_TYPE); } else { piece(h, INNER) }; let t = scratch(s, 4 * x.1 + 16); let n = put_oid(x.0, x.1, t); return blob((t, n)); }
+        5 | 6 | 7 | 8 | 9 | 10 | 27 | 28 | 38 | 39 if !signed => return fail(s, BAD_TYPE),
+        11 | 12 | 13 | 14 | 31 | 32 if !signed && !sealed => return fail(s, BAD_TYPE),
+        5 => return number(signer_count(h)),
+        11 => return number(count(piece(h, CERTIFICATES))),
+        13 => return number(count(piece(h, LISTS))),
+        31 => return number(0),
+        12 | 14 | 28 => return match nth(piece(h, match which { 12 => CERTIFICATES, 14 => LISTS, _ => SIGNERS }), index) { Some(x) => blob(x), None => fail(s, BAD_INDEX) },
+        17 | 33 => { if !sealed { return fail(s, BAD_TYPE); } return number(count(piece(h, RECIPIENTS))); }
+        20 | 21 | 22 if kind != HASHED && !(signed && which == 22) => return fail(s, BAD_TYPE),
+        21 => return blob(piece(h, HASH)),
+        22 => {
+            let d = scratch(s, 64);
+            let hash = if signed { match signer_at(h, index) { Some(r) => hash_kind(r.hash, r.hash + r.hash_size), None => return fail(s, BAD_INDEX) } } else { let a = piece(h, ALGORITHM); hash_kind(a.0, end_of(a)) };
+            if hash == 0 { return fail(s, UNKNOWN_ALGORITHM); }
+            let (at, n) = text(h);
+            let n = s.digest(hash, 0, 0, at, n, d);
+            return blob((d, n));
+        }
+        29 => { let b = assembled(s, h, false); return blob((b.at, b.size)); }
+        30 => return number(peek(h + M_VERSION)),
+        _ => {}
+    }
+    let mut m = Image::new(s);
+    let w = m.word;
+    let lost = NO_ATTRIBUTES;
+    if which == 15 || which == 20 {
+        if which == 15 && !sealed { return fail(s, BAD_TYPE); }
+        let a = piece(h, ALGORITHM);
+        m.room(3 * w);
+        put_way(&mut m, 0, a.0, a.1);
+        return crate::certs_facts::give_image(s, &mut m, to, size);
+    }
+    if which == 37 {
+        let x = piece(h, UNPROTECTED);
+        if x.1 == 0 { return fail(s, lost); }
+        m.room(2 * w);
+        if m.attributes(0, w, x.0, x.1).is_none() { return fail(s, BAD_TAG); }
+        return crate::certs_facts::give_image(s, &mut m, to, size);
+    }
+    if which == 19 || which == 36 || which == 35 {
+        if !sealed { return fail(s, BAD_TYPE); }
+        let Some((p, n)) = nth(piece(h, RECIPIENTS), index) else { return fail(s, BAD_INDEX); };
+        let Some(r) = recipient(p, n) else { return fail(s, UNKNOWN_ALGORITHM); };
+        if which == 19 {
+            let Some((issuer, number)) = id_parts(s, r.id) else { return fail(s, BAD_TAG); };
+            m.room(if w == 4 { 112 } else { 208 });
+            m.reversed(w, number.0, number.1);
+            m.blob(if w == 4 { 24 } else { 48 }, issuer.0, issuer.1);
+        } else {
+            // CMSG_CMS_RECIPIENT_INFO: CMSG_KEY_TRANS_RECIPIENT and CMSG_KEY_TRANS_RECIPIENT_INFO.
+            m.room(2 * w);
+            let i = m.room(11 * w);
+            m.number(0, 1);
+            m.point(w, i);
+            m.number(i, r.version);
+            if put_id_out(&mut m, i + w, r.id).is_none() { return fail(s, BAD_TAG); }
+            put_way(&mut m, i + 6 * w, r.way.0, r.way.1);
+            m.blob(i + 9 * w, r.key.0, r.key.1);
+        }
+        return crate::certs_facts::give_image(s, &mut m, to, size);
+    }
+    let Some(r) = signer_at(h, index) else { return fail(s, if index >= signer_count(h) { BAD_INDEX } else { BAD_TAG }); };
+    let Some(id) = sid(h, index) else { return fail(s, BAD_TAG); };
+    if which == 27 { return blob((r.signature, r.signature_size)); }
+    if !signer_out(&mut m, &r, id, which) { return fail(s, match which { 9 | 10 => lost, 6 | 7 | 8 | 38 | 39 => BAD_TAG, _ => 0x80091003 }); }
+    crate::certs_facts::give_image(s, &mut m, to, size)
+}
+/// A signer as CMSG_SIGNER_INFO 6, a CERT_INFO with the issuer and the number alone 7, its hash's algorithm 8, its attributes 9 and 10, a CERT_ID 38, or CMSG_CMS_SIGNER_INFO 39.
+fn signer_out<S: Sys>(m: &mut Image<S>, r: &Signer, id: (u64, u64), which: u64) -> bool {
+    let w = m.word;
+    let inside = r.signed + r.signed_size - r.signed_inside;
+    match which {
+        6 | 39 => {
+            let base = if which == 6 { 5 * w } else { 6 * w };
+            m.room(base + 12 * w);
+            m.number(0, r.version);
+            if which == 6 {
+                let Some((issuer, number)) = id_parts(m.s, id) else { return false; };
+                m.blob(w, issuer.0, issuer.1);
+                m.reversed(3 * w, number.0, number.1);
+            } else if put_id_out(m, w, id).is_none() { return false; }
+            put_way(m, base, r.hash, r.hash_size);
+            put_way(m, base + 3 * w, r.way, r.way_size);
+            m.blob(base + 6 * w, r.signature, r.signature_size);
+            if r.signed != 0 && m.attributes(base + 8 * w, base + 9 * w, r.signed_inside, inside).is_none() { return false; }
+            r.more == 0 || m.attributes(base + 10 * w, base + 11 * w, r.more, r.more_size).is_some()
+        }
+        7 => {
+            let Some((issuer, number)) = id_parts(m.s, id) else { return false; };
+            m.room(if w == 4 { 112 } else { 208 });
+            m.reversed(w, number.0, number.1);
+            m.blob(if w == 4 { 24 } else { 48 }, issuer.0, issuer.1);
+            true
+        }
+        8 => { m.room(3 * w); put_way(m, 0, r.hash, r.hash_size); true }
+        9 => { m.room(2 * w); r.signed != 0 && m.attributes(0, w, r.signed_inside, inside).is_some() }
+        10 => { m.room(2 * w); r.more != 0 && m.attributes(0, w, r.more, r.more_size).is_some() }
+        38 => { m.room(5 * w); put_id_out(m, 0, id).is_some() }
+        _ => false,
+    }
+}
+/// The unsigned attributes of a signer, from other bytes: the whole SignerInfo again.
+fn with_more<'a, S: Sys>(s: &'a S, at: u64, n: u64, more: &Buffer<S>) -> Option<Buffer<'a, S>> {
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let r = signer(c, l)?;
+    let (mut x, mut b) = (Buffer::new(s), Buffer::new(s));
+    x.bytes(c, r.signature + r.signature_size - c);
+    if more.size != 0 { put_part(&mut x, 0xA1, more.at, more.size); }
+    put_part(&mut b, 0x30, x.at, x.size);
+    Some(b)
+}
+fn replace_signer<S: Sys>(s: &S, h: u64, index: u64, new: &Buffer<S>) -> bool {
+    let Some((p, n)) = nth(piece(h, SIGNERS), index) else { return false; };
+    let (old, mut b) = (piece(h, SIGNERS), Buffer::new(s));
+    b.bytes(old.0, p - old.0);
+    b.bytes(new.at, new.size);
+    b.bytes(p + n, end_of(old) - p - n);
+    set_piece(h, SIGNERS, b.at, b.size);
+    true
+}
+fn add_more<S: Sys>(s: &S, h: u64, index: u64, at: u64, n: u64) -> u64 {
+    let (Some(r), Some((p, m))) = (signer_at(h, index), nth(piece(h, SIGNERS), index)) else { return BAD_INDEX; };
+    let mut b = Buffer::new(s);
+    b.bytes(r.more, r.more_size);
+    b.bytes(at, n);
+    match with_more(s, p, m, &b) { Some(x) => { replace_signer(s, h, index, &x); 0 } None => BAD_TAG }
+}
+/// A signature by a public key: CMSG_VERIFY_SIGNER_PUBKEY 1, _CERT 2, _CHAIN 3 or _NULL 4, which has only a hash.
+fn right_by<S: Sys>(s: &S, r: &Signer, kind: u64, by: u64, content: (u64, u64)) -> Result<u64, Fault> {
+    let spki = match kind {
+        1 => by,
+        2 => match block_of(s, by) { Some(b) => key_in(s, info_of(b)), None => return Ok(BAD_ARGUMENT) },
+        3 => match crate::chains::chain_of(s, by) { Some(c) => key_in(s, info_of(crate::chains::block_at(c, 0))), None => return Ok(BAD_ARGUMENT) },
+        _ => return Ok(BAD_ARGUMENT),
+    };
+    let key = key_of(s, spki)?;
+    if key == 0 { return Ok(UNKNOWN_ALGORITHM); }
+    let e = signed::signed_with(s, r, key, content.0, content.1);
+    s.secure(secure::NO_KEY, key, 0, 0, 0, 0, 0);
+    Ok(said(e))
+}
+/// CryptMsgControl: CMSG_CTRL_VERIFY_SIGNATURE 1, _DECRYPT 2, _VERIFY_HASH 5, _ADD_SIGNER 6, _DEL_SIGNER 7, _ADD_SIGNER_UNAUTH_ATTR 8, _DEL_SIGNER_UNAUTH_ATTR 9, _ADD_CERT 10,
+/// _DEL_CERT 11, _ADD_CRL 12, _DEL_CRL 13, _KEY_TRANS_DECRYPT 16, _VERIFY_SIGNATURE_EX 19 and _ENABLE_STRONG_SIGNATURE 21. Partial: the others, for attribute certificates and for keys that
+/// are agreed on, are CRYPT_E_CONTROL_TYPE.
+pub fn CryptMsgControl<S: Sys>(s: &S, h: u64, _flags: u64, what: u64, para: u64) -> Answer {
+    if !is_message(h) { return fail(s, BAD_PARAMETER); }
+    let (what, kind) = (what & 0xFFFFFFFF, peek(h + M_TYPE));
+    if what == 21 { return Ok(1); }
+    if peek(h + M_DONE) == 0 { return fail(s, if peek(h + M_STREAM) != 0 { NOT_READY } else { BAD_TYPE }); }
+    let needed = match what { 2 | 16 => ENVELOPED, 5 => HASHED, 1 | 6..=13 | 19 => SIGNED, _ => return fail(s, 0x8009100C) };
+    if kind != needed && !(what >= 10 && what <= 13 && kind == ENVELOPED) { return fail(s, BAD_TYPE); }
+    if para == 0 && what != 5 { return fail(s, BAD_ARGUMENT); }
+    let e = match what {
+        1 => {
+            let mut i = 0u64;
+            loop {
+                let Some(r) = signer_at(h, i) else { break SIGNER_NOT_FOUND; };
+                if is_signer(s, &r, para)? { break right_by(s, &r, 1, key_in(s, para), text(h))?; }
+                i += 1;
+            }
+        }
+        19 => {
+            let w = s.word(para);
+            let (index, kind, by) = (s.r32(para + 2 * w)?, s.r32(para + 2 * w + 4)?, s.rp(para + 2 * w + 8)?);
+            match signer_at(h, index) { Some(r) => right_by(s, &r, kind, by, text(h))?, None => BAD_INDEX }
+        }
+        2 | 16 => {
+            let w = s.word(para);
+            let k = crate::certs_more::named_key(s, crate::layout::handle(s, para + w)?);
+            let index = s.r32(if what == 2 { para + 2 * w + 4 } else { para + 4 * w })?;
+            let e = if k == 0 { NO_KEY } else { unseal(s, h, index, k) };
+            if e == 0 && peek(h + M_STREAM) != 0 { let (at, n) = piece(h, CONTENT); if !pour(s, h, at, n)? { return Ok(0); } }
+            e
+        }
+        5 => check_hash(s, h),
+        6 => match signer_from(s, para)? { Ok(r) => { let e = sign_with(s, h, r); drop_signer(r); e } Err(e) => e },
+        7 | 11 | 13 => if drop_part(s, h, match what { 7 => SIGNERS, 11 => CERTIFICATES, _ => LISTS }, s.r32(para)?) { 0 } else { BAD_INDEX },
+        8 => { let (at, n) = blob_at(s, para + 8)?; match tlv(at, at + n) { Some((0x30, _, _, _)) => add_more(s, h, s.r32(para + 4)?, at, n), _ => BAD_TAG } }
+        9 => {
+            let (index, which) = (s.r32(para + 4)?, s.r32(para + 8)?);
+            match (signer_at(h, index), nth(piece(h, SIGNERS), index)) {
+                (Some(r), Some((p, n))) => match nth((r.more, r.more_size), which) {
+                    Some((q, m)) => {
+                        let mut b = Buffer::new(s);
+                        b.bytes(r.more, q - r.more);
+                        b.bytes(q + m, r.more + r.more_size - q - m);
+                        match with_more(s, p, n, &b) { Some(x) => { replace_signer(s, h, index, &x); 0 } None => BAD_TAG }
+                    }
+                    None => BAD_INDEX,
+                },
+                _ => BAD_INDEX,
+            }
+        }
+        _ => { let (at, n) = blob_at(s, para)?; match tlv(at, at + n) { Some((0x30, _, _, next)) => { add_piece(s, h, if what == 10 { CERTIFICATES } else { LISTS }, at, next - at); 0 } _ => BAD_TAG } }
+    };
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+/// CryptMsgGetAndVerifySigner: CMSG_TRUSTED_SIGNER_FLAG 1 looks only in the given stores, _SIGNER_ONLY_FLAG 2 doesn't check the signature, _USE_SIGNER_INDEX_FLAG 4 asks for one signer.
+pub fn CryptMsgGetAndVerifySigner<S: Sys>(s: &S, h: u64, count: u64, list: u64, flags: u64, out: u64, index: u64) -> Answer {
+    s.wantp(out, 0)?;
+    if !is_message(h) || peek(h + M_TYPE) != SIGNED { return fail(s, BAD_TYPE); }
+    let wanted = if flags & 4 != 0 { Some(s.r32(index)?) } else { None };
+    s.want32(index, 0xFFFFFFFF)?;
+    if signer_count(h) == 0 { return fail(s, NO_SIGNER); }
+    let own = new_store(s, false);
+    if flags & 1 == 0 { fill_store(s, h, own)?; }
+    // CRYPT_E_NO_TRUSTED_SIGNER
+    let (mut i, mut e) = (wanted.unwrap_or(0), 0x8009202Bu64);
+    while let Some(r) = signer_at(h, i) {
+        let mut b = signed::certificate_of(s, own, &r);
+        for k in 0..count & 0xFFFFFFFF { if b == 0 { if let Some(st) = store_of(s, crate::layout::handle_of(s, list, k)?) { b = signed::certificate_of(s, st, &r); } } }
+        if b != 0 {
+            let (at, n) = text(h);
+            e = if flags & 2 != 0 { 0 } else { said(signed::signed_right(s, &r, b, at, n)) };
+            if e == 0 {
+                if out != 0 { give_copy(s, b, out)?; }
+                s.want32(index, i)?;
+                break;
+            }
+        }
+        if wanted.is_some() { break; }
+        i += 1;
+    }
+    if wanted.is_some() && signer_at(h, i).is_none() { e = BAD_INDEX; }
+    CertCloseStore(s, own, 0)?;
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+/// A certificate for the program that doesn't belong to a store that goes, with its properties.
+fn give_copy<S: Sys>(s: &S, b: u64, out: u64) -> Result<(), Fault> {
+    let (at, n) = der_of(b);
+    if let Some(c) = make_block(s, at, n, 0) { crate::certs_lists::share(s, b, c); s.wp(out, context_of(c))?; }
+    Ok(())
+}
+/// CryptMsgCalculateEncodedLength: by making one of as many zeros. A signature by a curve's key may be some bytes shorter than what this says.
+pub fn CryptMsgCalculateEncodedLength<S: Sys>(s: &S, encoding: u64, flags: u64, kind: u64, info: u64, inner: u64, n: u64) -> Answer {
+    let h = CryptMsgOpenToEncode(s, encoding, flags, kind, info, inner, 0)?;
+    if h == 0 { return Ok(0); }
+    let n = n & 0xFFFFFFFF;
+    let zeros = scratch(s, n + 1);
+    fill(zeros, 0, n);
+    // A content that isn't data has a head of its own already.
+    set_piece(h, CONTENT, zeros, n);
+    let x = piece(h, INNER);
+    if kind & 0xFFFFFFFF != ENVELOPED && x.1 != 0 && !oid(x.0, x.1, DATA_OID) && flags & 0x40 == 0 && n > 1 { poke(h + M_SKIP, 1); }
+    let e = finish(s, h);
+    let size = if e == 0 { assembled(s, h, flags & 1 != 0).size + slack(s, h) } else { 0 };
+    let_message(s, h);
+    if e != 0 { return fail(s, e); }
+    Ok(size)
+}
+/// How much longer another signature of the same signers may be: a curve's has two numbers without zeros in front.
+fn slack<S: Sys>(s: &S, h: u64) -> u64 {
+    let (mut r, mut n) = (peek(h + M_SIGNERS), 0u64);
+    while r != 0 { if let Some((false, _, _, _)) = cng::public_of(s, peek(r + W_KEY)) { n += 12; } r = peek(r); }
+    n
+}
+
+// Countersignatures, PKCS #9: a SignerInfo over another's signature, without a content's type.
+
+fn counter<S: Sys>(s: &S, signature: (u64, u64), count: u64, list: u64, b: &mut Buffer<S>) -> Result<(u64, bool), Fault> {
+    let mut v = Buffer::new(s);
+    let mut curve = false;
+    if count == 0 { return Ok((BAD_ARGUMENT, false)); }
+    let each = round_up(s.r32(list)?, s.word(list));
+    for i in 0..count {
+        let r = match signer_from(s, list + each * i)? { Ok(r) => r, Err(e) => return Ok((e, false)) };
+        // It always has attributes, as the hash is one.
+        if peek(r + W_COUNT) == 0 { let mut d = Buffer::new(s); let mut x = Buffer::new(s); let t = scratch(s, 64); let n = s.digest(peek(r + W_HASH), 0, 0, signature.0, signature.1, t); put_part(&mut x, 4, t, n); put_attribute(s, &mut d, b"1.2.840.113549.1.9.4", &x); give_back(peek(r + W_SIGNED)); put(r + W_SIGNED, &d); poke(r + W_COUNT, 1); }
+        if let Some((false, _, _, _)) = cng::public_of(s, peek(r + W_KEY)) { curve = true; }
+        let e = put_signer(s, &mut v, r, (0, 0), signature);
+        drop_signer(r);
+        if e != 0 { return Ok((e, false)); }
+    }
+    put_attribute(s, b, COUNTER_OID, &v);
+    Ok((0, curve))
+}
+pub fn CryptMsgCountersign<S: Sys>(s: &S, h: u64, index: u64, count: u64, list: u64) -> Answer {
+    if !is_message(h) || peek(h + M_TYPE) != SIGNED { return fail(s, BAD_TYPE); }
+    let index = index & 0xFFFFFFFF;
+    let Some(r) = signer_at(h, index) else { return fail(s, BAD_INDEX); };
+    let mut b = Buffer::new(s);
+    let (e, _) = counter(s, (r.signature, r.signature_size), count & 0xFFFFFFFF, list, &mut b)?;
+    let e = if e != 0 { e } else { add_more(s, h, index, b.at, b.size) };
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+/// A SignerInfo in the program's memory, copied, or None.
+fn signer_in<S: Sys>(s: &S, at: u64, n: u64) -> Result<Option<Signer>, Fault> {
+    let n = n & 0xFFFFFFFF;
+    let c = scratch(s, n);
+    copy(c, s.span(at, n, READ)?, n);
+    Ok(match tlv(c, c + n) { Some((0x30, x, l, _)) => signer(x, l), _ => None })
+}
+pub fn CryptMsgCountersignEncoded<S: Sys>(s: &S, _encoding: u64, at: u64, n: u64, count: u64, list: u64, to: u64, size: u64) -> Answer {
+    let Some(r) = signer_in(s, at, n)? else { return fail(s, BAD_TAG); };
+    let mut b = Buffer::new(s);
+    let (e, curve) = counter(s, (r.signature, r.signature_size), count & 0xFFFFFFFF, list, &mut b)?;
+    if e != 0 { return fail(s, e); }
+    give_made(s, &b, to, size, if curve { 12 } else { 0 })
+}
+/// Gives something with a signature: without a place the size is the most that it can be.
+fn give_made<S: Sys>(s: &S, b: &Buffer<S>, to: u64, size: u64, slack: u64) -> Answer { if to == 0 { s.w32(size, b.size + slack)?; return Ok(1); } give_bytes(s, b.at, b.size, to, size) }
+/// The countersigner's SignerInfo comes alone, or as the attribute that has it.
+fn counter_in<S: Sys>(s: &S, at: u64, n: u64) -> Result<Option<Signer>, Fault> {
+    let n = n & 0xFFFFFFFF;
+    let c = scratch(s, n);
+    copy(c, s.span(at, n, READ)?, n);
+    if let Some((v, m)) = attribute_of(c, c + n, COUNTER_OID) { return Ok(match tlv(v, v + m) { Some((0x30, x, l, _)) => signer(x, l), _ => None }); }
+    Ok(match tlv(c, c + n) { Some((0x30, x, l, _)) => signer(x, l), _ => None })
+}
+pub fn CryptMsgVerifyCountersignatureEncoded<S: Sys>(s: &S, _provider: u64, _encoding: u64, at: u64, n: u64, by: u64, m: u64, info: u64) -> Answer {
+    let (Some(r), Some(c)) = (signer_in(s, at, n)?, counter_in(s, by, m)?) else { return fail(s, BAD_TAG); };
+    if !is_signer(s, &c, info)? { return fail(s, SIGNER_NOT_FOUND); }
+    let e = right_by(s, &c, 1, key_in(s, info), (r.signature, r.signature_size))?;
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+pub fn CryptMsgVerifyCountersignatureEncodedEx<S: Sys>(s: &S, _provider: u64, _encoding: u64, at: u64, n: u64, by: u64, m: u64, kind: u64, signer: u64, _flags: u64, _reserved: u64) -> Answer {
+    let (Some(r), Some(c)) = (signer_in(s, at, n)?, counter_in(s, by, m)?) else { return fail(s, BAD_TAG); };
+    let e = right_by(s, &c, kind & 0xFFFFFFFF, signer, (r.signature, r.signature_size))?;
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+
+// Trust lists.
+
+/// CTL_INFO as a CertificateTrustList. `sorted` puts the subjects in the order of their identifiers.
+pub fn put_ctl<S: Sys>(s: &S, b: &mut Buffer<S>, info: u64, sorted: bool) -> Result<bool, Fault> {
+    let w = s.word(info);
+    let mut c = Buffer::new(s);
+    let version = s.r32(info)?;
+    if version != 0 { c.byte(2); c.byte(1); c.byte(version); }
+    let mut x = Buffer::new(s);
+    let (n, list) = (s.r32(info + w)?, s.rp(info + 2 * w)?);
+    for i in 0..n { if !asn::add_oid(s, &mut x, narrow_in(s, word_of(s, list, i)?)?) { return Ok(false); } }
+    put_part(&mut c, 0x30, x.at, x.size);
+    let (p, n) = blob_at(s, info + 3 * w)?;
+    if n != 0 { put_part(&mut c, 4, p, n); }
+    let (p, n) = blob_at(s, info + 5 * w)?;
+    if n != 0 { asn::put_signed(s, &mut c, 2, p, n); }
+    let t = s.span(info + 7 * w, 16, READ)?;
+    asn::put_time(&mut c, peek(t));
+    if peek(t + 8) != 0 { asn::put_time(&mut c, peek(t + 8)); }
+    let t = info + 7 * w + 16;
+    if !put_algorithm(s, &mut c, t)? { return Ok(false); }
+    let (n, list) = (s.r32(t + 3 * w)?, s.rp(t + 4 * w)?);
+    if n != 0 {
+        let mut order = Buffer::new(s);
+        for i in 0..n {
+            let e = list + 4 * w * i;
+            let mut k = order.size / 8;
+            order.u64(e);
+            if sorted {
+                let (at, m) = blob_at(s, e)?;
+                while k != 0 {
+                    let (q, l) = blob_at(s, peek(order.at + 8 * (k - 1)))?;
+                    let mut j = 0u64;
+                    while j < m && j < l && peek8(at + j) == peek8(q + j) { j += 1; }
+                    if j == l || j < m && peek8(at + j) >= peek8(q + j) { break; }
+                    poke(order.at + 8 * k, peek(order.at + 8 * (k - 1)));
+                    k -= 1;
+                }
+                poke(order.at + 8 * k, e);
+            }
+        }
+        let mut all = Buffer::new(s);
+        for i in 0..n {
+            let e = peek(order.at + 8 * i);
+            let (mut one, mut a) = (Buffer::new(s), Buffer::new(s));
+            let (p, m) = blob_at(s, e)?;
+            put_part(&mut one, 4, p, m);
+            let Some(many) = put_attributes(s, &mut a, s.r32(e + 2 * w)?, s.rp(e + 3 * w)?)? else { return Ok(false); };
+            if many != 0 { asn::put_set(&mut one, &a, many); }
+            put_part(&mut all, 0x30, one.at, one.size);
+        }
+        put_part(&mut c, 0x30, all.at, all.size);
+    }
+    let n = s.r32(t + 5 * w)?;
+    if n != 0 {
+        let (mut e, mut y) = (Buffer::new(s), Buffer::new(s));
+        if !asn::extensions_in(s, &mut e, n, s.rp(t + 6 * w)?)? { return Ok(false); }
+        put_part(&mut y, 0x30, e.at, e.size);
+        put_part(&mut c, 0xA0, y.at, y.size);
+    }
+    put_part(b, 0x30, c.at, c.size);
+    Ok(true)
+}
+fn sign_ctl<S: Sys>(s: &S, at: u64, n: u64, info: u64, flags: u64, to: u64, size: u64) -> Answer {
+    let h = new(true);
+    poke(h + M_TYPE, SIGNED);
+    // CMSG_CMS_ENCAPSULATED_CTL_FLAG 0x8000
+    poke(h + M_FLAGS, if flags & 0x8000 != 0 { 0x40 } else { 0 });
+    let mut o = Buffer::new(s);
+    put_known(s, &mut o, b"1.3.6.1.4.1.311.10.1");
+    set_piece(h, INNER, o.at + 2, o.size - 2);
+    let mut e = plan(s, h, info)?;
+    if e == 0 { e = set_content(h, at, n); }
+    give_finished(s, h, e, to, size)
+}
+/// Finishes a message, gives it to the program and lets go of it.
+fn give_finished<S: Sys>(s: &S, h: u64, e: u64, to: u64, size: u64) -> Answer {
+    let e = if e == 0 { finish(s, h) } else { e };
+    let r = if e == 0 { let b = assembled(s, h, peek(h + M_FLAGS) & 1 != 0); give_made(s, &b, to, size, slack(s, h)) } else { fail(s, e) };
+    let_message(s, h);
+    r
+}
+pub fn CryptMsgSignCTL<S: Sys>(s: &S, _encoding: u64, at: u64, n: u64, info: u64, flags: u64, to: u64, size: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    sign_ctl(s, s.span(at, n, READ)?, n, info, flags, to, size)
+}
+/// CryptMsgEncodeAndSignCTL: CMSG_ENCODE_SORTED_CTL_FLAG 1. Partial: _ENCODE_HASHED_SUBJECT_IDENTIFIER_FLAG 2 is refused.
+pub fn CryptMsgEncodeAndSignCTL<S: Sys>(s: &S, _encoding: u64, ctl: u64, info: u64, flags: u64, to: u64, size: u64) -> Answer {
+    if flags & 2 != 0 { return fail(s, 50); }
+    let mut b = Buffer::new(s);
+    if !put_ctl(s, &mut b, ctl, flags & 1 != 0)? { return fail(s, 0x80092002); }
+    sign_ctl(s, b.at, b.size, info, flags, to, size)
+}
+
+// A message in one call.
+
+/// Parts of the program's memory one after the other: a count, a list of places and one of sizes.
+fn gather<'a, S: Sys>(s: &'a S, count: u64, list: u64, sizes: u64) -> Result<Buffer<'a, S>, Fault> {
+    let mut b = Buffer::new(s);
+    for i in 0..count & 0xFFFFFFFF { let n = s.r32(sizes + 4 * i)?; b.bytes(s.span(word_of(s, list, i)?, n, READ)?, n); }
+    Ok(b)
+}
+fn copied<S: Sys>(s: &S, at: u64, n: u64) -> Result<(u64, u64), Fault> { let n = n & 0xFFFFFFFF; let c = scratch(s, n + 1); copy(c, s.span(at, n, READ)?, n); Ok((c, n)) }
+/// The inner type of CRYPT_SIGN_MESSAGE_PARA and the like is a number: CMSG_DATA 0 and 1 for data, 2 for a signed message, 3 for an enveloped one.
+fn set_inner_number<S: Sys>(s: &S, h: u64, number: u64) {
+    let mut o = Buffer::new(s);
+    put_known(s, &mut o, match number { 2 => SIGNED_OID, 3 => b"1.2.840.113549.1.7.3", 5 => b"1.2.840.113549.1.7.5", 6 => b"1.2.840.113549.1.7.6", _ => DATA_OID });
+    set_piece(h, INNER, o.at + 2, o.size - 2);
+}
+/// The message of a content that is itself one: it is what is in its ContentInfo.
+fn inner_content(h: u64, at: u64, n: u64) -> (u64, u64) {
+    let i = piece(h, INNER);
+    if oid(i.0, i.1, DATA_OID) || peek(h + M_TYPE) == ENVELOPED { return (at, n); }
+    if let Some((0x30, c, l, _)) = tlv(at, at + n) { if let Some((6, _, _, next)) = tlv(c, c + l) { if let Some((0xA0, x, xl, _)) = tlv(next, c + l) { return (x, xl); } } }
+    (at, n)
+}
+/// A signed message by CRYPT_SIGN_MESSAGE_PARA: the certificate's own key signs.
+fn sign_message<S: Sys>(s: &S, para: u64, detached: bool, content: (u64, u64)) -> Result<Result<u64, u64>, Fault> {
+    let w = s.word(para);
+    let size = s.r32(para)?;
+    if size < 8 + 13 * w { return Ok(Err(BAD_ARGUMENT)); }
+    let h = new(true);
+    poke(h + M_TYPE, SIGNED);
+    let flags = if size >= 12 + 13 * w { s.r32(para + 8 + 13 * w)? } else { 0 };
+    let inner = if size >= 16 + 13 * w { s.r32(para + 12 + 13 * w)? } else { 0 };
+    // CRYPT_MESSAGE_BARE_CONTENT_OUT_FLAG 1, CRYPT_MESSAGE_ENCAPSULATED_CONTENT_OUT_FLAG 2, CRYPT_MESSAGE_KEYID_SIGNER_FLAG 4
+    poke(h + M_FLAGS, flags & 1 | if detached { 4 } else { 0 } | if flags & 2 != 0 { 0x40 } else { 0 });
+    set_inner_number(s, h, inner);
+    let by = s.rp(para + 8)?;
+    if by != 0 {
+        let Some(b) = block_of(s, by) else { let_message(s, h); return Ok(Err(BAD_ARGUMENT)); };
+        let k = key_for(s, b);
+        let (mut id, mut hashes, mut auth, mut more) = (Buffer::new(s), Buffer::new(s), Buffer::new(s), Buffer::new(s));
+        let i = b + INFO;
+        if flags & 4 != 0 { let (at, n) = key_identifier(s, b); put_part(&mut id, 0x80, at, n); } else { put_id(s, &mut id, (peek(i + 56), peek32(i + 48)), (peek(i + 16), peek32(i + 8))); }
+        let mut e = if k == 0 { 0x8009200B } else { 0 };
+        if !put_algorithm(s, &mut hashes, para + 8 + w)? { e = UNKNOWN_ALGORITHM; }
+        let many = put_attributes(s, &mut auth, s.r32(para + 8 + 9 * w)?, s.rp(para + 8 + 10 * w)?)?;
+        if many.is_none() || put_attributes(s, &mut more, s.r32(para + 8 + 11 * w)?, s.rp(para + 8 + 12 * w)?)?.is_none() { e = BAD_ARGUMENT; }
+        if e == 0 { match keep_signer(k, &id, &hashes, (many.unwrap_or(0), &auth), &more) { Ok(r) => poke(h + M_SIGNERS, r), Err(x) => e = x } }
+        if e != 0 { let_message(s, h); return Ok(Err(e)); }
+    }
+    for (piece, at) in [(CERTIFICATES, para + 8 + 5 * w), (LISTS, para + 8 + 7 * w)].iter() {
+        let (n, list, mut b) = (s.r32(*at)?, s.rp(*at + w)?, Buffer::new(s));
+        for i in 0..n {
+            let c = word_of(s, list, i)?;
+            let x = if *piece == CERTIFICATES { match block_of(s, c) { Some(b) => Some(der_of(b)), None => None } } else { match crate::certs_lists::list_of(s, c, CRL) { Some(r) => Some(der(r)), None => None } };
+            let Some((d, m)) = x else { let_message(s, h); return Ok(Err(BAD_ARGUMENT)); };
+            b.bytes(d, m);
+        }
+        if b.size != 0 { set_piece(h, *piece, b.at, b.size); }
+    }
+    let (at, n) = inner_content(h, content.0, content.1);
+    let e = match set_content(h, at, n) { 0 => finish(s, h), e => e };
+    if e != 0 { let_message(s, h); return Ok(Err(e)); }
+    Ok(Ok(h))
+}
+/// CryptSignMessage. Partial: the certificate's key has to be one of ncrypt's.
+pub fn CryptSignMessage<S: Sys>(s: &S, para: u64, detached: u64, count: u64, list: u64, sizes: u64, to: u64, size: u64) -> Answer {
+    if para == 0 || size == 0 { return fail(s, BAD_ARGUMENT); }
+    let b = gather(s, count, list, sizes)?;
+    match sign_message(s, para, detached & 0xFFFFFFFF != 0, (b.at, b.size))? {
+        Ok(h) => { let b = assembled(s, h, peek(h + M_FLAGS) & 1 != 0); let more = slack(s, h); let_message(s, h); give_made(s, &b, to, size, more) }
+        Err(e) => fail(s, e),
+    }
+}
+/// CryptSignMessageWithKey: by CRYPT_KEY_SIGN_MESSAGE_PARA, without a certificate; the signer is named by the hash of its public key.
+pub fn CryptSignMessageWithKey<S: Sys>(s: &S, para: u64, at: u64, n: u64, to: u64, size: u64) -> Answer {
+    if para == 0 || size == 0 { return fail(s, BAD_ARGUMENT); }
+    let w = s.word(para);
+    let k = crate::certs_more::named_key(s, crate::layout::handle(s, para + 8)?);
+    if k == 0 { return fail(s, NO_KEY); }
+    let Some((_, _, p, m)) = cng::public_of(s, k) else { return fail(s, NO_KEY); };
+    let (d, mut id, mut hashes, none) = (scratch(s, 64), Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    s.digest(2, 0, 0, p, m, d);
+    put_part(&mut id, 0x80, d, 20);
+    if !put_algorithm(s, &mut hashes, para + 8 + 2 * w)? { return fail(s, UNKNOWN_ALGORITHM); }
+    let r = match keep_signer(k, &id, &hashes, (0, &none), &none) { Ok(r) => r, Err(e) => return fail(s, e) };
+    let h = new(true);
+    poke(h + M_TYPE, SIGNED);
+    poke(h + M_SIGNERS, r);
+    set_inner_number(s, h, 0);
+    let (c, n) = copied(s, at, n)?;
+    let e = set_content(h, c, n);
+    give_finished(s, h, e, to, size)
+}
+/// The certificate that signed: by the program's own function of CRYPT_VERIFY_MESSAGE_PARA, which gets its word, the encoding, the CERT_INFO with the issuer and number, and a store
+/// with the message's certificates; or else from that store. The block is held.
+fn find_signer<S: Sys>(s: &S, para: u64, h: u64, index: u64, r: &Signer) -> Answer {
+    let own = new_store(s, false);
+    fill_store(s, h, own)?;
+    let w = if para == 0 { 0 } else { s.word(para) };
+    let f = if para == 0 { 0 } else { s.rp(para + 8 + w)? };
+    let mut b = 0u64;
+    if f != 0 {
+        let mut m = Image::new(s);
+        if let Some(id) = sid(h, index) { signer_out(&mut m, r, id, 7); }
+        let g = guest_keep(s, m.b.size + 8);
+        m.give(g)?;
+        let store = if s.narrow() { crate::narrow::handle_out(s, own) } else { own };
+        let c = s.call(f, &[s.rp(para + 8 + 2 * w)?, s.r32(para + 4)?, g, store])?;
+        free_guest(s, g);
+        if let Some(x) = block_of(s, if s.narrow() { c & 0xFFFFFFFF } else { c }) { b = x; }
+    } else { b = signed::certificate_of(s, own, r); if b != 0 { hold(b); } }
+    CertCloseStore(s, own, 0)?;
+    Ok(b)
+}
+/// Checks one signer of a message, and gives its certificate: 0, or what is wrong.
+fn check_signer<S: Sys>(s: &S, para: u64, h: u64, index: u64, context: u64) -> Result<u64, Fault> {
+    if peek(h + M_TYPE) != SIGNED { return Ok(OTHER_MESSAGE); }
+    let Some(r) = signer_at(h, index) else { return Ok(NO_SIGNER); };
+    let b = find_signer(s, para, h, index, &r)?;
+    if b == 0 { return Ok(SIGNER_NOT_FOUND); }
+    let (at, n) = text(h);
+    let e = said(signed::signed_right(s, &r, b, at, n));
+    if e == 0 && context != 0 { give_copy(s, b, context)?; }
+    let_go(s, b);
+    Ok(e)
+}
+fn opened<S: Sys>(s: &S, at: u64, n: u64) -> Answer { let (c, n) = copied(s, at, n)?; Ok(decoded(s, c, n)) }
+/// Gives a message's content, lets go of the message, and frees the certificate if there wasn't room.
+fn give_content<S: Sys>(s: &S, h: u64, to: u64, size: u64, contexts: &[u64]) -> Answer {
+    let (at, n) = piece(h, CONTENT);
+    let r = if size == 0 { Ok(1) } else { give_bytes(s, at, n, to, size) };
+    let_message(s, h);
+    if let Ok(0) = r { for c in contexts.iter() { if *c != 0 { let x = s.rp(*c)?; if x != 0 { CertFreeCertificateContext(s, x)?; s.wp(*c, 0)?; } } } set_last_error(s, 234); }
+    r
+}
+/// CryptVerifyMessageSignature: whether the certificate is trusted is for the caller, as on Windows.
+pub fn CryptVerifyMessageSignature<S: Sys>(s: &S, para: u64, index: u64, from: u64, n: u64, to: u64, size: u64, context: u64) -> Answer {
+    s.wantp(context, 0)?;
+    let h = opened(s, from, n)?;
+    if h == 0 { return fail(s, OTHER_MESSAGE); }
+    let e = check_signer(s, para, h, index & 0xFFFFFFFF, context)?;
+    if e != 0 { let_message(s, h); return fail(s, e); }
+    give_content(s, h, to, size, &[context])
+}
+/// CryptVerifyMessageSignatureWithKey: by a CERT_PUBLIC_KEY_INFO, of the first signer.
+pub fn CryptVerifyMessageSignatureWithKey<S: Sys>(s: &S, _para: u64, key: u64, from: u64, n: u64, to: u64, size: u64) -> Answer {
+    let h = opened(s, from, n)?;
+    if h == 0 { return fail(s, OTHER_MESSAGE); }
+    let e = if peek(h + M_TYPE) != SIGNED { OTHER_MESSAGE } else { match signer_at(h, 0) { Some(r) => right_by(s, &r, 1, key, text(h))?, None => NO_SIGNER } };
+    if e != 0 { let_message(s, h); return fail(s, e); }
+    give_content(s, h, to, size, &[])
+}
+pub fn CryptVerifyDetachedMessageSignature<S: Sys>(s: &S, para: u64, index: u64, from: u64, n: u64, count: u64, list: u64, sizes: u64, context: u64) -> Answer {
+    s.wantp(context, 0)?;
+    let h = opened(s, from, n)?;
+    if h == 0 { return fail(s, OTHER_MESSAGE); }
+    let b = gather(s, count, list, sizes)?;
+    set_piece(h, CONTENT, b.at, b.size);
+    poke(h + M_SKIP, 0);
+    let e = check_signer(s, para, h, index & 0xFFFFFFFF, context)?;
+    let_message(s, h);
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+/// CryptGetMessageSignerCount: -1 for what isn't a signed message.
+pub fn CryptGetMessageSignerCount<S: Sys>(s: &S, _encoding: u64, from: u64, n: u64) -> Answer {
+    let h = opened(s, from, n)?;
+    if h == 0 || peek(h + M_TYPE) != SIGNED { if h != 0 { let_message(s, h); } fail(s, OTHER_MESSAGE)?; return Ok(0xFFFFFFFF); }
+    let n = signer_count(h);
+    let_message(s, h);
+    Ok(n)
+}
+/// CryptGetMessageCertificates: a store with the certificates and revocation lists of a signed message.
+pub fn CryptGetMessageCertificates<S: Sys>(s: &S, _encoding: u64, _provider: u64, _flags: u64, from: u64, n: u64) -> Answer {
+    let h = opened(s, from, n)?;
+    if h == 0 || peek(h + M_TYPE) != SIGNED { if h != 0 { let_message(s, h); } return fail(s, OTHER_MESSAGE); }
+    let st = new_store(s, false);
+    fill_store(s, h, st)?;
+    let_message(s, h);
+    Ok(st)
+}
+/// CryptHashMessage: a hashed message, and the hash, each if it is asked for.
+pub fn CryptHashMessage<S: Sys>(s: &S, para: u64, detached: u64, count: u64, list: u64, sizes: u64, to: u64, size: u64, hash: u64, hash_size: u64) -> Answer {
+    if para == 0 { return fail(s, BAD_ARGUMENT); }
+    let b = gather(s, count, list, sizes)?;
+    let h = new(true);
+    poke(h + M_TYPE, HASHED);
+    poke(h + M_FLAGS, if detached & 0xFFFFFFFF != 0 { 4 } else { 0 });
+    set_inner_number(s, h, 0);
+    let mut a = Buffer::new(s);
+    let mut e = if put_algorithm(s, &mut a, para + 8 + s.word(para))? { 0 } else { UNKNOWN_ALGORITHM };
+    if e == 0 { if let Some((_, c, l, _)) = tlv(a.at, a.at + a.size) { if hash_kind(c, c + l) == 0 { e = UNKNOWN_ALGORITHM; } else { set_piece(h, ALGORITHM, c, l); } } }
+    if e == 0 { e = set_content(h, b.at, b.size); }
+    if e == 0 { e = finish(s, h); }
+    let mut r = if e == 0 { Ok(1) } else { fail(s, e) };
+    if let Ok(1) = r { if hash_size != 0 { let (d, n) = piece(h, HASH); r = give_bytes(s, d, n, hash, hash_size); } }
+    if let Ok(1) = r { if size != 0 { let b = assembled(s, h, false); r = give_bytes(s, b.at, b.size, to, size); } }
+    let_message(s, h);
+    r
+}
+fn check_hash<S: Sys>(s: &S, h: u64) -> u64 {
+    if peek(h + M_TYPE) != HASHED { return OTHER_MESSAGE; }
+    let (a, x, d) = (piece(h, ALGORITHM), piece(h, HASH), scratch(s, 64));
+    let ((at, n), hash) = (text(h), hash_kind(a.0, end_of(a)));
+    if hash == 0 { UNKNOWN_ALGORITHM } else if s.digest(hash, 0, 0, at, n, d) == x.1 && same(d, x.0, x.1) { 0 } else { BAD_HASH }
+}
+pub fn CryptVerifyMessageHash<S: Sys>(s: &S, _para: u64, from: u64, n: u64, to: u64, size: u64, hash: u64, hash_size: u64) -> Answer {
+    let h = opened(s, from, n)?;
+    if h == 0 { return fail(s, OTHER_MESSAGE); }
+    let e = check_hash(s, h);
+    if e != 0 { let_message(s, h); return fail(s, e); }
+    if hash_size != 0 { let (d, n) = piece(h, HASH); if give_bytes(s, d, n, hash, hash_size)? == 0 { let_message(s, h); return Ok(0); } }
+    give_content(s, h, to, size, &[])
+}
+pub fn CryptVerifyDetachedMessageHash<S: Sys>(s: &S, _para: u64, from: u64, n: u64, count: u64, list: u64, sizes: u64, hash: u64, hash_size: u64) -> Answer {
+    let h = opened(s, from, n)?;
+    if h == 0 { return fail(s, OTHER_MESSAGE); }
+    let b = gather(s, count, list, sizes)?;
+    set_piece(h, CONTENT, b.at, b.size);
+    poke(h + M_SKIP, 0);
+    let e = check_hash(s, h);
+    let r = if e != 0 { fail(s, e) } else if hash_size != 0 { let (d, n) = piece(h, HASH); give_bytes(s, d, n, hash, hash_size) } else { Ok(1) };
+    let_message(s, h);
+    r
+}
+/// An enveloped message by CRYPT_ENCRYPT_MESSAGE_PARA for certificates.
+fn encrypt<S: Sys>(s: &S, para: u64, count: u64, list: u64, content: (u64, u64), to: u64, size: u64) -> Answer {
+    if para == 0 || size == 0 { return fail(s, BAD_ARGUMENT); }
+    let w = s.word(para);
+    let have = s.r32(para)?;
+    let h = new(true);
+    poke(h + M_TYPE, ENVELOPED);
+    let flags = if have >= 12 + 5 * w { s.r32(para + 8 + 5 * w)? } else { 0 };
+    poke(h + M_FLAGS, flags & 1);
+    set_inner_number(s, h, if have >= 16 + 5 * w { s.r32(para + 12 + 5 * w)? } else { 0 });
+    let mut e = make_key(s, h, para + 8 + w)?;
+    for i in 0..count & 0xFFFFFFFF {
+        if e != 0 { break; }
+        let Some(b) = block_of(s, word_of(s, list, i)?) else { e = BAD_ARGUMENT; break; };
+        let (i, mut id) = (b + INFO, Buffer::new(s));
+        // CRYPT_MESSAGE_KEYID_RECIPIENT_FLAG 4
+        if flags & 4 != 0 { let (at, n) = key_identifier(s, b); put_part(&mut id, 0x80, at, n); } else { put_id(s, &mut id, (peek(i + 56), peek32(i + 48)), (peek(i + 16), peek32(i + 8))); }
+        e = add_recipient(s, h, &id, key_in(s, info_of(b)))?;
+    }
+    if e == 0 { e = set_content(h, content.0, content.1); }
+    give_finished(s, h, e, to, size)
+}
+/// CryptEncryptMessage. Partial: for recipients with RSA keys, with AES, 3DES, DES, RC2 and RC4.
+pub fn CryptEncryptMessage<S: Sys>(s: &S, para: u64, count: u64, list: u64, from: u64, n: u64, to: u64, size: u64) -> Answer {
+    let (c, n) = copied(s, from, n)?;
+    encrypt(s, para, count, list, (c, n), to, size)
+}
+pub fn CryptSignAndEncryptMessage<S: Sys>(s: &S, signing: u64, para: u64, count: u64, list: u64, from: u64, n: u64, to: u64, size: u64) -> Answer {
+    if signing == 0 { return fail(s, BAD_ARGUMENT); }
+    let content = copied(s, from, n)?;
+    match sign_message(s, signing, false, content)? {
+        Ok(h) => {
+            let mut b = assembled(s, h, false);
+            // The size is asked first, and a curve's signature may be longer then.
+            if to == 0 { for _ in 0..slack(s, h) { b.byte(0); } }
+            let_message(s, h);
+            encrypt(s, para, count, list, (b.at, b.size), to, size)
+        }
+        Err(e) => fail(s, e),
+    }
+}
+/// Opens an enveloped message with the key of a certificate in one of CRYPT_DECRYPT_MESSAGE_PARA's stores: 0, or what is wrong.
+fn decrypt<S: Sys>(s: &S, para: u64, h: u64, context: u64) -> Result<u64, Fault> {
+    if peek(h + M_TYPE) != ENVELOPED { return Ok(OTHER_MESSAGE); }
+    if para == 0 { return Ok(BAD_ARGUMENT); }
+    let (n, list) = (s.r32(para + 8)?, s.rp(para + 8 + s.word(para))?);
+    let mut e = NO_DECRYPT_CERTIFICATE;
+    for i in 0..count(piece(h, RECIPIENTS)) {
+        let Some((p, m)) = nth(piece(h, RECIPIENTS), i) else { break; };
+        let Some(r) = recipient(p, m) else { continue; };
+        let Some((tag, c, l, _)) = tlv(r.id.0, end_of(r.id)) else { continue; };
+        for k in 0..n {
+            let Some(st) = store_of(s, crate::layout::handle_of(s, list, k)?) else { continue; };
+            let mut b = first_of(s, st);
+            while b != 0 {
+                let f = b + INFO;
+                let mine = if tag == 0x80 { let (q, z) = key_identifier(s, b); z == l && same(q, c, l) } else {
+                    let mut own = Buffer::new(s);
+                    put_id(s, &mut own, (peek(f + 56), peek32(f + 48)), (peek(f + 16), peek32(f + 8)));
+                    own.size == r.id.1 && same(own.at, r.id.0, own.size)
+                };
+                if mine {
+                    let key = key_for(s, b);
+                    if key != 0 { e = unseal(s, h, i, key); if e == 0 { if context != 0 { give_copy(s, b, context)?; } return Ok(0); } }
+                }
+                b = peek(b + B_NEXT);
+            }
+        }
+    }
+    Ok(e)
+}
+pub fn CryptDecryptMessage<S: Sys>(s: &S, para: u64, from: u64, n: u64, to: u64, size: u64, context: u64) -> Answer {
+    s.wantp(context, 0)?;
+    let h = opened(s, from, n)?;
+    if h == 0 { return fail(s, OTHER_MESSAGE); }
+    let e = decrypt(s, para, h, context)?;
+    if e != 0 { let_message(s, h); return fail(s, e); }
+    give_content(s, h, to, size, &[context])
+}
+pub fn CryptDecryptAndVerifyMessageSignature<S: Sys>(s: &S, para: u64, verifying: u64, index: u64, from: u64, n: u64, to: u64, size: u64, context: u64, signer: u64) -> Answer {
+    s.wantp(context, 0)?;
+    s.wantp(signer, 0)?;
+    let h = opened(s, from, n)?;
+    if h == 0 { return fail(s, OTHER_MESSAGE); }
+    let e = decrypt(s, para, h, context)?;
+    if e != 0 { let_message(s, h); return fail(s, e); }
+    let (at, m) = piece(h, CONTENT);
+    let inside = decoded(s, at, m);
+    let_message(s, h);
+    let e = if inside == 0 { OTHER_MESSAGE } else { check_signer(s, verifying, inside, index & 0xFFFFFFFF, signer)? };
+    if e != 0 {
+        if inside != 0 { let_message(s, inside); }
+        if context != 0 { CertFreeCertificateContext(s, s.rp(context)?)?; s.wp(context, 0)?; }
+        return fail(s, e);
+    }
+    give_content(s, inside, to, size, &[context, signer])
+}
+/// CryptDecodeMessage: of any of the types that are asked for, each a bit of CMSG_DATA_FLAG 2, _SIGNED_FLAG 4, _ENVELOPED_FLAG 8 and _HASHED_FLAG 0x20. The type of what was around this one may
+/// come along, CMSG_... of the last call's inner content, and then a message without its ContentInfo is one too.
+pub fn CryptDecodeMessage<S: Sys>(s: &S, types: u64, para: u64, verifying: u64, index: u64, from: u64, n: u64, before: u64, kind: u64, inner: u64, to: u64, size: u64, context: u64, signer: u64) -> Answer {
+    s.wantp(context, 0)?;
+    s.wantp(signer, 0)?;
+    s.want32(kind, 0)?;
+    s.want32(inner, 0)?;
+    let (c, n) = copied(s, from, n)?;
+    let h = new(false);
+    poke(h + M_EXPECTED, before & 0xFFFFFFFF);
+    let mut e = take_apart(s, h, c, n);
+    poke(h + M_DONE, 1);
+    let found = peek(h + M_TYPE);
+    if e == 0 && types >> found & 1 == 0 { e = OTHER_MESSAGE; }
+    if e == 0 {
+        e = match found { SIGNED => if signer_count(h) == 0 { 0 } else { check_signer(s, verifying, h, index & 0xFFFFFFFF, signer)? }, ENVELOPED => decrypt(s, para, h, context)?, HASHED => check_hash(s, h), DATA => 0, _ => OTHER_MESSAGE };
+    }
+    if e != 0 { let_message(s, h); return fail(s, e); }
+    s.want32(kind, found)?;
+    let x = piece(h, INNER);
+    s.want32(inner, if found == DATA { 0 } else { type_of(x.0, x.1) })?;
+    give_content(s, h, to, size, &[context, signer])
+}
+
+// Time stamps, RFC 3161.
+
+/// CryptVerifyTimeStampSignature: a token over some data: CRYPT_TIMESTAMP_CONTEXT with what the token says, the signer's certificate, and a store with all of its certificates. Whether
+/// the certificate is trusted is for the caller.
+pub fn CryptVerifyTimeStampSignature<S: Sys>(s: &S, token: u64, n: u64, data: u64, data_size: u64, more: u64, out: u64, signer: u64, store: u64) -> Answer {
+    s.wantp(out, 0)?;
+    s.wantp(signer, 0)?;
+    if store != 0 { set_handle(s, store, 0)?; }
+    let (c, n) = copied(s, token, n)?;
+    let h = decoded(s, c, n);
+    if h == 0 || peek(h + M_TYPE) != SIGNED { if h != 0 { let_message(s, h); } return fail(s, OTHER_MESSAGE); }
+    let r = stamp(s, h, (c, n), if data == 0 { None } else { Some(copied(s, data, data_size)?) }, more, out, signer, store);
+    let_message(s, h);
+    let e = r?;
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+fn stamp<S: Sys>(s: &S, h: u64, token: (u64, u64), data: Option<(u64, u64)>, more: u64, out: u64, by: u64, store: u64) -> Result<u64, Fault> {
+    let (at, n) = piece(h, CONTENT);
+    let mut m = Image::new(s);
+    let w = m.word;
+    // CRYPT_TIMESTAMP_CONTEXT: the token's size and place, and CRYPT_TIMESTAMP_INFO.
+    m.room(3 * w);
+    m.number(0, token.1);
+    m.bytes(w, token.0, token.1);
+    let i = m.room(if w == 4 { 72 } else { 136 });
+    m.point(2 * w, i);
+    let Some((hash, digest)) = stamp_out(&mut m, i, at, n) else { return Ok(BAD_TAG); };
+    if hash == 0 { return Ok(UNKNOWN_ALGORITHM); }
+    if let Some((p, l)) = data { let d = scratch(s, 64); if s.digest(hash, 0, 0, p, l, d) != digest.1 || !same(d, digest.0, digest.1) { return Ok(BAD_HASH); } }
+    let own = new_store(s, false);
+    fill_store(s, h, own)?;
+    let Some(r) = signer_at(h, 0) else { CertCloseStore(s, own, 0)?; return Ok(NO_SIGNER); };
+    let mut b = signed::certificate_of(s, own, &r);
+    if b == 0 && more != 0 { if let Some(st) = store_of(s, more) { b = signed::certificate_of(s, st, &r); } }
+    let (p, l) = text(h);
+    let e = if b == 0 { SIGNER_NOT_FOUND } else { said(signed::signed_right(s, &r, b, p, l)) };
+    if e != 0 { CertCloseStore(s, own, 0)?; return Ok(e); }
+    if out != 0 {
+        let g = guest_keep(s, m.b.size);
+        m.give(g)?;
+        s.wp(out, g)?;
+    }
+    if by != 0 { give_copy(s, b, by)?; }
+    if store != 0 { set_handle(s, store, own)?; } else { CertCloseStore(s, own, 0)?; }
+    Ok(0)
+}
+/// TSTInfo as CRYPT_TIMESTAMP_INFO: the hash's number and the hash.
+fn stamp_out<S: Sys>(m: &mut Image<S>, i: u64, at: u64, n: u64) -> Option<(u64, (u64, u64))> {
+    let w = m.word;
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let end = c + l;
+    let (version, p) = small(c, end)?;
+    m.number(i, version);
+    let (6, o, ol, p) = tlv(p, end)? else { return None; };
+    m.oid(i + w, o, ol);
+    let (0x30, x, xl, p) = tlv(p, end)? else { return None; };
+    let (0x30, a, al, d) = tlv(x, x + xl)? else { return None; };
+    let (4, d, dl, _) = tlv(d, x + xl)? else { return None; };
+    put_way(m, i + 2 * w, a, al);
+    m.blob(i + 5 * w, d, dl);
+    let (2, v, vl, p) = tlv(p, end)? else { return None; };
+    m.reversed(i + 7 * w, v, vl);
+    let (0x18, t, tl, mut p) = tlv(p, end)? else { return None; };
+    m.time(i + 9 * w, time_of(0x18, t, tl));
+    // After it: the accuracy's place, whether they are in order, the nonce, the name of who made it, and extensions.
+    let k = i + 9 * w + 8;
+    while p < end {
+        let (tag, v, vl, next) = tlv(p, end)?;
+        match tag {
+            0x30 => {
+                let z = m.room(12);
+                m.point(k, z);
+                let mut q = v;
+                while q < v + vl {
+                    let (tag, e, el, after) = tlv(q, v + vl)?;
+                    let mut value = 0u64;
+                    for j in 0..el { value = value << 8 | peek8(e + j); }
+                    m.number(z + match tag { 2 => 0, 0x80 => 4, _ => 8 }, value);
+                    q = after;
+                }
+            }
+            1 => m.number(k + w, if vl != 0 && peek8(v) != 0 { 1 } else { 0 }),
+            2 => m.reversed(k + 2 * w, v, vl),
+            0xA0 => m.blob(k + 4 * w, v, vl),
+            0xA1 => { let (from, size) = match tlv(v, v + vl) { Some((0x30, e, el, end)) if end == v + vl && tlv(e, e + el)?.0 == 0x30 => (e, el), _ => (v, vl) }; m.extensions(k + 6 * w, k + 7 * w, from, size)?; }
+            _ => return None,
+        }
+        p = next;
+    }
+    Some((hash_kind(a, a + al), (d, dl)))
+}

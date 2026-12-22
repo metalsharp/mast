@@ -36,7 +36,7 @@ pub fn guest_free<S: Sys>(s: &S, at: u64) {
     let _ = crate::rtl::RtlFreeHeap(s, heap, 0, at);
 }
 /// Wide text in the guest's memory with a zero after it, for the API's own functions; guest_free takes it back.
-fn guest_text<S: Sys>(s: &S, w: Wide) -> u64 {
+pub fn guest_text<S: Sys>(s: &S, w: Wide) -> u64 {
     let at = guest_alloc(s, 2 * w.count + 2);
     if at == 0 { return 0; }
     if w.count > 0 { let _ = s.give(at, w.at, 2 * w.count); }
@@ -220,16 +220,19 @@ pub fn SHGetPathFromIDListEx<S: Sys>(s: &S, list: u64, to: u64, room: u64, _flag
 pub fn SHGetFolderLocation<S: Sys>(s: &S, owner: u64, csidl: u64, token: u64, _reserved: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
     s.w64(to, 0)?;
+    let (r, list) = folder_list(s, owner, csidl & 0xFF, token)?;
+    if list != 0 { s.w64(to, list)?; }
+    Ok(r)
+}
+fn folder_list<S: Sys>(s: &S, owner: u64, csidl: u64, token: u64) -> Result<(u64, u64), Fault> {
     let room = guest_alloc(s, 2 * 260);
-    let r = crate::shell::SHGetFolderPathW(s, owner, csidl & 0xFF, token, 0, room)?;
-    if r & 0xFFFFFFFF != 0 { guest_free(s, room); return Ok(r); }
+    let r = crate::shell::SHGetFolderPathW(s, owner, csidl, token, 0, room)?;
+    if r & 0xFFFFFFFF != 0 { guest_free(s, room); return Ok((r, 0)); }
     let w = keep_wide(s.wide(room)?);
     guest_free(s, room);
     let list = list_of(s, w)?;
     give_back(w.at);
-    if list == 0 { return Ok(E_OUTOFMEMORY); }
-    s.w64(to, list)?;
-    Ok(S_OK)
+    Ok((if list == 0 { E_OUTOFMEMORY } else { S_OK }, list))
 }
 /// SHGetDesktopFolder. Partial: Mast has no IShellFolder of the shell's namespace yet, so the program is told so.
 pub fn SHGetDesktopFolder<S: Sys>(s: &S, to: u64) -> Answer {
@@ -238,6 +241,10 @@ pub fn SHGetDesktopFolder<S: Sys>(s: &S, to: u64) -> Answer {
     Ok(0x80004001)
 }
 pub fn SHGetSpecialFolderLocation<S: Sys>(s: &S, owner: u64, csidl: u64, to: u64) -> Answer { SHGetFolderLocation(s, owner, csidl, 0, 0, to) }
+/// The list itself instead of a place for it. `create` asks for the folder too, as CSIDL_FLAG_CREATE does.
+pub fn SHCloneSpecialIDList<S: Sys>(s: &S, owner: u64, csidl: u64, create: u64) -> Answer {
+    Ok(folder_list(s, owner, (csidl & 0xFF) | if create & 0xFFFFFFFF != 0 { 0x8000 } else { 0 }, 0)?.1)
+}
 /// SHParseDisplayName: a path's list, with no attributes asked of it.
 pub fn SHParseDisplayName<S: Sys>(s: &S, name: u64, _bind: u64, to: u64, _want: u64, got: u64) -> Answer {
     if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
@@ -321,7 +328,20 @@ fn open<S: Sys>(s: &S, verb: Wide, file: Wide, parameters: Wide, folder: Wide, s
     let attributes = crate::k_files::GetFileAttributesW(s, g)? & 0xFFFFFFFF;
     guest_free(s, g);
     if attributes == 0xFFFFFFFF { return Ok((SE_ERR_FNF, 0)); }
-    let ext = extension(path);
+    let mut ext = extension(path);
+    // A package is opened by the installer.
+    let mut path = path;
+    let mut parameters = parameters;
+    if attributes & 0x10 == 0 && lower_is(ext, b"msi") {
+        let mut b = Buffer::new(s);
+        b.ascii(b"/i \"");
+        b.wide(path);
+        b.ascii(b"\" ");
+        b.wide(parameters);
+        parameters = b.done();
+        path = ascii(s, b"C:\\Windows\\System32\\msiexec.exe");
+        ext = ascii(s, b"exe");
+    }
     if attributes & 0x10 == 0 && (lower_is(ext, b"exe") || lower_is(ext, b"com") || lower_is(ext, b"scr") || lower_is(ext, b"bat") || lower_is(ext, b"cmd")) {
         let batch = lower_is(ext, b"bat") || lower_is(ext, b"cmd");
         let mut line = Buffer::new(s);
@@ -334,10 +354,13 @@ fn open<S: Sys>(s: &S, verb: Wide, file: Wide, parameters: Wide, folder: Wide, s
         let startup = guest_alloc(s, 104);
         let info = guest_alloc(s, 24);
         s.w32(startup, 104)?;
+        // runas: with an administrator's token.
+        let token = if lower_is(verb, b"runas") { crate::object::open(s, crate::token::raised(s)).unwrap_or(0) } else { 0 };
         // STARTF_USESHOWWINDOW and the window's showing.
         s.w32(startup + 60, 1)?;
         s.w16(startup + 64, show & 0xFFFF)?;
-        let ok = crate::child::CreateProcessW(s, image_g, line_g, 0, 0, 0, 0, 0, folder_g, startup, info)?;
+        let ok = crate::child::CreateProcessAsUserW(s, token, image_g, line_g, 0, 0, 0, 0, 0, folder_g, startup, info)?;
+        if token != 0 { let _ = crate::k_files::CloseHandle(s, token)?; }
         let process = if ok != 0 { s.r64(info)? } else { 0 };
         if ok != 0 { let _ = crate::k_files::CloseHandle(s, s.r64(info + 8)?)?; }
         guest_free(s, line_g); guest_free(s, image_g); guest_free(s, folder_g); guest_free(s, startup); guest_free(s, info);
@@ -800,7 +823,7 @@ pub fn Shell_NotifyIconA<S: Sys>(_s: &S, _what: u64, _data: u64) -> Answer { Ok(
 pub fn SHAddToRecentDocs<S: Sys>(_s: &S, _kind: u64, _what: u64) -> Answer { Ok(0) }
 pub fn SHChangeNotify<S: Sys>(_s: &S, _event: u64, _flags: u64, _a: u64, _b: u64) -> Answer { Ok(0) }
 /// Programs run as the Mac's user, who is no administrator of Windows.
-pub fn IsUserAnAdmin<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn IsUserAnAdmin<S: Sys>(s: &S) -> Answer { Ok(if crate::token::elevated(crate::token::own(s)) { 1 } else { 0 }) }
 /// The first icon of a program's file, as a new icon, or 0.
 fn first_icon<S: Sys>(s: &S, path: Wide) -> u64 {
     let Some(mac) = crate::grants::mac_of(s, crate::path::full(s, path)) else { return 0; };
@@ -826,6 +849,21 @@ fn extract_ex<S: Sys>(s: &S, path: Wide, index: u64, large: u64, small: u64) -> 
     Ok(n)
 }
 pub fn ExtractIconExW<S: Sys>(s: &S, file: u64, index: u64, large: u64, small: u64, _n: u64) -> Answer { if file == 0 { return Ok(0); } let w = s.wide(file)?; extract_ex(s, w, index, large, small) }
+/// PrivateExtractIcons: icons of a file in the size asked for. Partial: only the first of a file, in the size it has.
+/// With no room for handles it says how many there are.
+pub fn PrivateExtractIconsW<S: Sys>(s: &S, file: u64, index: u64, _cx: u64, _cy: u64, icons: u64, ids: u64, n: u64, _flags: u64) -> Answer {
+    if file == 0 { return Ok(0); }
+    let w = s.wide(file)?;
+    if icons == 0 { return Ok(extract(s, w, 0xFFFFFFFF)); }
+    let word = s.word(icons);
+    for i in 0..n & 0xFFFFFFFF { crate::layout::set_handle(s, icons + word * i, 0)?; }
+    if n & 0xFFFFFFFF == 0 { return Ok(0); }
+    let icon = extract(s, w, index);
+    if icon == 0 { return Ok(0); }
+    crate::layout::set_handle(s, icons, icon)?;
+    s.want32(ids, 1)?;
+    Ok(1)
+}
 pub fn ExtractIconExA<S: Sys>(s: &S, file: u64, index: u64, large: u64, small: u64, _n: u64) -> Answer { if file == 0 { return Ok(0); } let w = crate::k_base::narrow_in(s, file)?; extract_ex(s, w, index, large, small) }
 /// Partial: the Recycle Bin is the Mac's Trash, which Mast doesn't count or empty.
 pub fn SHQueryRecycleBinW<S: Sys>(s: &S, _root: u64, info: u64) -> Answer {

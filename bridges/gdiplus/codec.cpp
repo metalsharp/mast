@@ -697,7 +697,7 @@ Status write_file(const WCHAR *path, const Bytes &b) {
     close(f);
     return n == b.size() ? Ok : GenericError;
 }
-bool read_stream(IStream *s, Bytes &out) {
+bool read_rest(IStream *s, Bytes &out) {
     out.clear();
     if (host->narrow) {
         // The program's stream writes where the program reaches.
@@ -720,6 +720,13 @@ bool read_stream(IStream *s, Bytes &out) {
         if (r < 0) return false;
         if (!n) return true;
     }
+}
+// A program that has just written the picture into the stream leaves it at its end. The picture is read all the same.
+bool read_stream(IStream *s, Bytes &out) {
+    if (!read_rest(s, out)) return false;
+    if (!out.empty()) return true;
+    uint64_t place = 0;
+    return s->Seek(0, 0, { &place }) < 0 || read_rest(s, out);
 }
 bool write_stream(IStream *s, const Bytes &b) {
     for (size_t at = 0; at < b.size();) {

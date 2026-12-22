@@ -630,7 +630,7 @@ fn operands_fit(insn: &Insn) -> bool {
 /// takes them for the low bytes of registers, and what it writes goes back.
 fn high_bytes(t: &mut T, insn: &Insn) -> bool {
     let one = insn.op == ops::MOV || insn.op == ops::ALU || insn.op == ops::TEST || insn.op == ops::UNARY || insn.op == ops::SETCC
-        || insn.op == ops::SHIFT || (insn.op == ops::XCHG && insn.direct);
+        || insn.op == ops::SHIFT || ((insn.op == ops::XCHG || insn.op == ops::XADD) && insn.direct);
     if !one || insn.size != 0 || insn.rex || insn.lock || shortened(insn) { return false; }
     let (ra, rb) = (register_of(insn, insn.a), register_of(insn, insn.b));
     let (high_a, high_b) = (ra >= 4 && ra < 8, rb >= 4 && rb < 8);
@@ -640,6 +640,8 @@ fn high_bytes(t: &mut T, insn: &Insn) -> bool {
     if high_b { t.put(extract(true, false, HIGH_B, host(rb - 4), 8, 8)); rename(&mut low, insn.b, HIGH_B); }
     if !instruction(t, &low) { return false; }
     let writes = insn.op != ops::TEST && !(insn.op == ops::ALU && insn.sub == 7);
+    // xadd of a register with itself leaves the sum, which is its first operand's.
+    if high_b && insn.op == ops::XADD { t.put(insert(true, host(rb - 4), HIGH_B, 8, 8)); }
     if high_a && writes { t.put(insert(true, host(ra - 4), HIGH_A, 8, 8)); }
     if high_b && insn.op == ops::XCHG { t.put(insert(true, host(rb - 4), HIGH_B, 8, 8)); }
     true
@@ -705,7 +707,11 @@ pub fn instruction(t: &mut T, insn: &Insn) -> bool {
         }
         ops::MOV => move_(t, insn),
         ops::LEA => {
-            if size < 2 { return false; }
+            if size < 2 {
+                t.address(insn, false);
+                t.put(insert(true, host(insn.reg), AT, 0, 16));
+                return true;
+            }
             if insn.low { t.low_address(insn, false, host(insn.reg)); return true; }
             t.address(insn, false);
             t.put(mov(wide, host(insn.reg), AT));
@@ -716,10 +722,22 @@ pub fn instruction(t: &mut T, insn: &Insn) -> bool {
         ops::UNARY => unary_(t, insn),
         ops::EXTEND => extend(t, insn),
         ops::CMOV => {
-            if size < 2 { return false; }
             let s = source(t, insn, insn.b, B);
             let d = host(insn.reg);
             let direct = arm_condition(insn.sub);
+            if size < 2 {
+                if direct < 16 {
+                    t.put(select(true, CSEL, T3, s, d, direct));
+                    t.put(insert(true, d, T3, 0, 16));
+                    return true;
+                }
+                t.holds(insn.sub);
+                let at = t.c.here();
+                t.put(0);
+                t.put(insert(true, d, s, 0, 16));
+                patch(at, branch_zero(at, t.c.here(), T2, false));
+                return true;
+            }
             if direct < 16 { t.put(select(wide, CSEL, d, s, d, direct)); return true; }
             t.holds(insn.sub);
             let at = t.c.here();
@@ -757,14 +775,20 @@ pub fn instruction(t: &mut T, insn: &Insn) -> bool {
             else { packed(t, insn) }
         }
         ops::CWD => {
-            if size < 2 { return false; }
+            if size < 2 {
+                let half = insn.opcode == 0x98;
+                t.put(extract(true, true, T3, host(0), if half { 0 } else { 15 }, if half { 8 } else { 1 }));
+                t.put(insert(true, host(if half { 0 } else { 2 }), T3, 0, 16));
+                return true;
+            }
             if insn.opcode == 0x98 { t.put(extract(wide, true, 8, 8, 0, bits(size) >> 1)); }
             else { t.put(asr_imm(wide, 1, 8, bits(size) - 1)); }
             true
         }
         ops::BSWAP => {
-            if size < 2 { return false; }
             let r = host(insn.own);
+            // Of 16 bits it isn't defined. Processors make them 0.
+            if size < 2 { t.put(insert(true, r, ZR, 0, 16)); return true; }
             t.put(unary(wide, if wide { 3 } else { 2 }, r, r));
             true
         }
@@ -1195,7 +1219,7 @@ fn double_shift(t: &mut T, insn: &Insn) -> bool {
     let n = bits(size);
     let k = insn.imm & if wide { 63 } else { 31 };
     let left = insn.sub == 0;
-    if insn.b == IMM && k == 0 { return false; }
+    if insn.b == IMM && k == 0 { return by_nothing(t, insn); }
     let memory_a = in_memory(insn, insn.a);
     let a = if memory_a {
         t.address(insn, true);
@@ -1780,9 +1804,22 @@ fn vector_move(t: &mut T, insn: &Insn) -> bool {
 /// imul with two operands or three. Only CF and OF change, as in the interpreter.
 fn imul(t: &mut T, insn: &Insn) -> bool {
     let size = insn.size;
-    if size < 2 { return false; }
     let b = source(t, insn, RM, B);
     let a = if insn.sub == 0 { host(insn.reg) } else { t.constant(A, insn.imm); A };
+    if size < 2 {
+        t.put(extract(true, true, T3, a, 0, 16));
+        t.put(extract(true, true, T4, b, 0, 16));
+        t.put(multiply(true, T3, T3, T4, ZR));
+        t.put(extract(true, true, T4, T3, 0, 16));
+        t.put(logic(true, EOR, false, T4, T4, T3, LSL, 0));
+        t.put(unary(true, 4, T2, T4));
+        t.put(lsr_imm(true, T2, T2, 6));
+        t.put(logic(true, ORR, true, T2, ZR, T2, LSL, 0));
+        t.put(rmif(T2, 63, 2));
+        t.put(rmif(T2, 0, 1));
+        t.put(insert(true, host(insn.reg), T3, 0, 16));
+        return true;
+    }
     if t.flags_dead { t.put(multiply(size == 3, host(insn.reg), a, b, ZR)); return true; }
     if size == 3 {
         t.put(multiply(true, T3, a, b, ZR));
@@ -1803,10 +1840,24 @@ fn imul(t: &mut T, insn: &Insn) -> bool {
     true
 }
 
-/// Shifts and rotations by a constant that isn't 0.
+/// A shift or rotation by 0: nothing changes, but memory must let itself be written, and a register of 32 bits loses
+/// its upper half.
+fn by_nothing(t: &mut T, insn: &Insn) -> bool {
+    if in_memory(insn, insn.a) {
+        t.address(insn, true);
+        t.check(insn, insn.size, READ | WRITE);
+    } else if insn.size == 2 && !insn.low {
+        let a = host(register_of(insn, insn.a));
+        t.put(mov(false, a, a));
+    }
+    true
+}
+
+/// Shifts and rotations by a constant.
 fn shift(t: &mut T, insn: &Insn) -> bool {
     let size = insn.size;
     let sub = insn.sub;
+    if insn.b == IMM && insn.imm & (if size == 3 { 63 } else { 31 }) == 0 { return by_nothing(t, insn); }
     if sub == 2 || sub == 3 { return through_carry(t, insn); }
     if size < 2 { return small_shift(t, insn); }
     if insn.b == CL { return shift_by_cl(t, insn); }
@@ -1968,9 +2019,9 @@ fn through_carry(t: &mut T, insn: &Insn) -> bool {
 /// bsf and bsr. A source of 0 sets ZF and leaves the destination as it was; the other status flags are clear.
 fn scan(t: &mut T, insn: &Insn) -> bool {
     let size = insn.size;
-    if size < 2 || insn.sub > 1 { return false; }
+    if size < 1 || insn.sub > 1 { return false; }
     let wide = size == 3;
-    let n = bits(size);
+    let n = if wide { 64 } else { 32 };
     let b = if in_memory(insn, insn.b) {
         t.address(insn, true);
         t.check(insn, size, READ);
@@ -1979,7 +2030,7 @@ fn scan(t: &mut T, insn: &Insn) -> bool {
     } else {
         let r = register_of(insn, insn.b);
         if r >= 32 { return false; }
-        host(r)
+        if size == 1 { t.put(extract(true, false, A, host(r), 0, 16)); A } else { host(r) }
     };
     let d = register_of(insn, REG);
     if d >= 32 { return false; }
@@ -1997,6 +2048,11 @@ fn scan(t: &mut T, insn: &Insn) -> bool {
     t.put(rmif(T3, 62, 15));
     t.put(movz(true, false, PF, 1, 0));
     t.put(movz(true, false, AF, 0, 0));
+    if size == 1 {
+        t.put(select(true, CSEL, T4, host(d), T4, EQ));
+        t.put(insert(true, host(d), T4, 0, 16));
+        return true;
+    }
     t.put(select(true, CSEL, host(d), host(d), T4, EQ));
     true
 }
@@ -2243,7 +2299,7 @@ fn small_carry(t: &mut T, size: u64, minus: bool, a: u64, b: u64) {
     t.parity_and_adjust(T1);
 }
 
-/// rol, ror, shl, shr and sar of a byte or two by cl, and the first two by a constant.
+/// rol, ror, shl, shr and sar of a byte or two by cl or by a constant.
 fn small_by_any(t: &mut T, insn: &Insn) -> bool {
     let (size, sub) = (insn.size, insn.sub);
     let n = bits(size);
@@ -2298,7 +2354,8 @@ fn small_shift(t: &mut T, insn: &Insn) -> bool {
     if insn.b != IMM && insn.b != ONE { return false; }
     let n = bits(size);
     let k = if insn.b == ONE { 1 } else { insn.imm & 31 };
-    if k == 0 || k >= n { return false; }
+    if k == 0 { return false; }
+    if k >= n { return small_by_any(t, insn); }
     let memory_a = in_memory(insn, insn.a);
     let a = if memory_a {
         t.address(insn, true);
@@ -2326,11 +2383,10 @@ fn small_shift(t: &mut T, insn: &Insn) -> bool {
     true
 }
 
-/// bt, bts, btr and btc of 32 or 64 bits. Only CF changes. A bit's number in a register reaches past the operand
+/// bt, bts, btr and btc of 16, 32 or 64 bits. Only CF changes. A bit's number in a register reaches past the operand
 /// in memory, by whole operands, as far as it says.
 fn bit_test(t: &mut T, insn: &Insn) -> bool {
     let size = insn.size;
-    if size < 2 { return false; }
     let wide = size == 3;
     let n = bits(size);
     let sub = insn.sub;
@@ -2352,7 +2408,7 @@ fn bit_test(t: &mut T, insn: &Insn) -> bool {
     if constant {
         t.put(extract(true, false, T2, a, i, 1));
     } else {
-        t.put(extract(true, false, T3, host(register_of(insn, insn.b)), 0, if wide { 6 } else { 5 }));
+        t.put(extract(true, false, T3, host(register_of(insn, insn.b)), 0, 3 + size));
         t.put(shift_by(true, LSRV, T2, a, T3));
         t.put(extract(true, false, T2, T2, 0, 1));
     }
@@ -2360,7 +2416,8 @@ fn bit_test(t: &mut T, insn: &Insn) -> bool {
         t.put(movz(true, false, T4, 1, 0));
         if !constant { t.put(shift_by(true, LSLV, T4, T4, T3)); }
         let (op, invert) = match sub { 1 => (ORR, false), 2 => (AND, true), _ => (EOR, false) };
-        t.put(logic(wide, op, invert, a, a, T4, LSL, if constant { i } else { 0 }));
+        // Of 16 bits the rest of the register stays.
+        t.put(logic(wide || size == 1, op, invert, a, a, T4, LSL, if constant { i } else { 0 }));
         if memory_a { t.put(memory(size, STORE, A, AT, 0)); }
     }
     t.put(rmif(T2, 63, 2));

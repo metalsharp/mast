@@ -1,0 +1,815 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A rich edit control's COM objects: IRichEditOle, ITextDocument as another interface of the same object, ITextRange
+//! and ITextSelection; and the objects that a program puts into the text.
+//!
+//! The tables are riched20.dll's, for msftedit.dll's class too. A control's object goes on after the window, and its
+//! methods fail then. Partial: ITextFont and ITextPara, stories, formatted text, Open and Save of documents, MoveWhile and its
+//! like, and scripts' calls by name aren't there; an embedded object is drawn and kept, not activated, and it can't be undone
+//! while there are any.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Wide, give_back, keep, scratch};
+use crate::region::Rect;
+use crate::rich;
+use crate::richdoc::*;
+use crate::richview;
+use crate::state::*;
+use crate::variant::{bstr_text, new_bstr};
+use crate::window;
+
+/// CO_E_RELEASED, for a control that is gone.
+const RELEASED: u64 = 0x800401FF;
+const TRUE: u64 = 0xFFFFFFFF;
+
+const IDISPATCH: (u64, u64) = (0x20400, C0);
+const TEXT_DOCUMENT: (u64, u64) = (0x11CEA1DF8CC497C0, 0x5DBE4700AA009880);
+const TEXT_SELECTION: (u64, u64) = (0x11CEA1DF8CC497C1, 0x5DBE4700AA009880);
+const TEXT_RANGE: (u64, u64) = (0x11CEA1DF8CC497C2, 0x5DBE4700AA009880);
+
+// A control's object: its window and record, or 0 for both when they are gone; its ranges; the vtable of the part.
+const C_WINDOW: u64 = 16;
+const C_RECORD: u64 = 24;
+const C_RANGES: u64 = 32;
+pub const DOC_PART: u64 = 40;
+const C_SIZE: u64 = 48;
+// A range: the control's object, the two ends, and the next range.
+const T_OWNER: u64 = 16;
+const T_START: u64 = 24;
+const T_END: u64 = 32;
+const T_NEXT: u64 = 40;
+const T_SIZE: u64 = 48;
+// An embedded object, in the order of the text.
+const O_NEXT: u64 = 0;
+const O_AT: u64 = 8;
+const O_OBJECT: u64 = 16;
+const O_STORAGE: u64 = 24;
+const O_SITE: u64 = 32;
+const O_CX: u64 = 40;
+const O_CY: u64 = 48;
+const O_ASPECT: u64 = 56;
+const O_FLAGS: u64 = 64;
+const O_USER: u64 = 72;
+const O_CLASS: u64 = 80;
+const O_SIZE: u64 = 96;
+
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    match class {
+        RICH_OLE => if iid == (0x20D00, C0) { class } else if iid == TEXT_DOCUMENT || iid == IDISPATCH { RICH_DOC } else { NO_CLASS },
+        RICH_RANGE => if iid == TEXT_RANGE || iid == IDISPATCH { class } else { NO_CLASS },
+        RICH_SELECTION => if iid == TEXT_SELECTION || iid == TEXT_RANGE || iid == IDISPATCH { class } else { NO_CLASS },
+        RICH_SITE => if iid == (0x118, C0) { class } else { NO_CLASS },
+        _ => NO_CLASS,
+    }
+}
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class != RICH_RANGE && class != RICH_SELECTION { return Ok(()); }
+    let owner = peek(o + T_OWNER);
+    let mut at = owner + C_RANGES;
+    while peek(at) != 0 && peek(at) != o { at = peek(at) + T_NEXT; }
+    if peek(at) == o { poke(at, peek(o + T_NEXT)); }
+    MastObject_Release(s, owner)?;
+    Ok(())
+}
+
+// What the control asks for.
+
+/// The control's object, made when it is first asked for. The control has a reference to it.
+fn object<S: Sys>(s: &S, w: u64, e: u64) -> u64 {
+    if peek(e + R_COM) != 0 { return peek(e + R_COM); }
+    let o = new(s, RICH_OLE, C_SIZE);
+    if o == 0 { return 0; }
+    give_part(s, o, RICH_DOC);
+    poke(o + C_WINDOW, w);
+    poke(o + C_RECORD, e);
+    poke(e + R_COM, o);
+    o
+}
+/// EM_GETOLEINTERFACE.
+pub fn give_control<S: Sys>(s: &S, w: u64, e: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(0); }
+    let o = object(s, w, e);
+    s.wp(to, o)?;
+    if o == 0 { return Ok(0); }
+    MastObject_AddRef(s, o)?;
+    Ok(1)
+}
+pub fn set_callback<S: Sys>(s: &S, e: u64, callback: u64) -> Result<(), Fault> {
+    add_ref(s, callback)?;
+    let old = peek(e + R_CALLBACK);
+    poke(e + R_CALLBACK, callback);
+    release(s, old)?;
+    Ok(())
+}
+pub fn control_gone<S: Sys>(s: &S, e: u64) -> Result<(), Fault> {
+    let o = peek(e + R_COM);
+    poke(e + R_COM, 0);
+    if o != 0 { poke(o + C_WINDOW, 0); poke(o + C_RECORD, 0); }
+    drop_between(s, e, 0, NO_CLASS)?;
+    set_callback(s, e, 0)?;
+    if o != 0 { MastObject_Release(s, o)?; }
+    Ok(())
+}
+/// IRichEditOleCallback's GetContextMenu for the selection: the menu, or 0.
+pub fn menu_of<S: Sys>(s: &S, e: u64, kind: u64) -> Answer {
+    let c = peek(e + R_CALLBACK);
+    if c == 0 { return Ok(0); }
+    let (a, b) = sel(e);
+    let mark = window::room_mark(s);
+    let r = window::room_low(s, 16);
+    poke32(r, a);
+    poke32(r + 4, b);
+    poke(r + 8, 0);
+    let got = invoke(s, c, 12, &[kind, 0, r, r + 8])?;
+    let menu = if failed(got) { 0 } else { handle_at(s, r + 8)? };
+    window::room_back(s, mark);
+    Ok(menu)
+}
+
+// Objects in the text.
+
+pub fn object_count(e: u64) -> u64 { let (mut n, mut o) = (0u64, peek(e + R_OBJECTS)); while o != 0 { n += 1; o = peek(o + O_NEXT); } n }
+fn object_at(e: u64, i: u64) -> u64 { let mut o = peek(e + R_OBJECTS); while o != 0 && peek(o + O_AT) != i { o = peek(o + O_NEXT); } o }
+/// How large the object at a place is, in twips.
+pub fn size_at(e: u64, i: u64) -> (i64, i64) {
+    let o = object_at(e, i);
+    // From hundredths of millimeters.
+    if o == 0 { (0, 0) } else { (peek(o + O_CX) as i64 * 72 / 127, peek(o + O_CY) as i64 * 72 / 127) }
+}
+pub fn draw_at<S: Sys>(s: &S, e: u64, i: u64, dc: u64, r: Rect) -> Result<(), Fault> {
+    let o = object_at(e, i);
+    if o == 0 || peek(o + O_OBJECT) == 0 { return Ok(()); }
+    let mark = window::room_mark(s);
+    let at = window::room_low(s, 16);
+    window::write_rect(s, at, r)?;
+    let _ = crate::oleapi::OleDraw(s, peek(o + O_OBJECT), peek(o + O_ASPECT), dc, at)?;
+    window::room_back(s, mark);
+    Ok(())
+}
+fn drop_between<S: Sys>(s: &S, e: u64, a: u64, b: u64) -> Result<(), Fault> {
+    let mut at = e + R_OBJECTS;
+    while peek(at) != 0 {
+        let o = peek(at);
+        if peek(o + O_AT) < a || peek(o + O_AT) >= b { at = o + O_NEXT; continue; }
+        poke(at, peek(o + O_NEXT));
+        for k in [O_OBJECT, O_STORAGE, O_SITE].iter() { release(s, peek(o + *k))?; }
+        give_back(o);
+    }
+    Ok(())
+}
+/// Before a change: the objects in what goes are let go, and those after it move, as the ends of ranges do.
+pub fn objects_moved<S: Sys>(s: &S, e: u64, at: u64, gone: u64, count: u64) -> Result<(), Fault> {
+    if gone != 0 { drop_between(s, e, at, at + gone)?; }
+    let mut o = peek(e + R_OBJECTS);
+    while o != 0 { if peek(o + O_AT) >= at { poke(o + O_AT, peek(o + O_AT) + count - gone); } o = peek(o + O_NEXT); }
+    let c = peek(e + R_COM);
+    if c == 0 { return Ok(()); }
+    let mut r = peek(c + C_RANGES);
+    while r != 0 {
+        for k in [T_START, T_END].iter() {
+            let v = peek(r + *k);
+            if v >= at + gone && v > at { poke(r + *k, v + count - gone); } else if v > at { poke(r + *k, at); }
+        }
+        r = peek(r + T_NEXT);
+    }
+    Ok(())
+}
+
+// IRichEditOle.
+
+pub const OLE_METHODS: [&[u8]; 16] = [
+    b"MastRich_GetClientSite", b"MastRich_GetObjectCount", b"MastRich_GetLinkCount", b"MastRich_GetObject", b"MastRich_InsertObject", b"MastRich_Not4",
+    b"MastRich_Not3", b"MastRich_Fine3", b"MastRich_SetLinkAvailable", b"MastRich_SetDvaspect", b"MastRich_HandsOffStorage", b"MastRich_SaveCompleted",
+    b"MastRich_Fine1", b"MastRich_Fine2", b"MastRich_Not4", b"MastRich_Not4",
+];
+/// The site that a program gives an object before it inserts it.
+pub const SITE_METHODS: [&[u8]; 6] = [b"MastRich_Fine1", b"MastRich_Not4", b"MastRich_GetContainer", b"MastRich_Fine1", b"MastRich_Fine2", b"MastRich_Not1"];
+
+// What isn't there, and what there is nothing to do for, by how many arguments they have.
+pub fn MastRich_Not1<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastRich_Not2<S: Sys>(_s: &S, _o: u64, _a: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastRich_Not3<S: Sys>(_s: &S, _o: u64, _a: u64, _b: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastRich_Not4<S: Sys>(_s: &S, _o: u64, _a: u64, _b: u64, _c: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastRich_Fine1<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastRich_Fine2<S: Sys>(_s: &S, _o: u64, _a: u64) -> Answer { Ok(S_OK) }
+pub fn MastRich_Fine3<S: Sys>(_s: &S, _o: u64, _a: u64, _b: u64) -> Answer { Ok(S_OK) }
+/// An interface that isn't there, whose place gets 0.
+pub fn MastRich_None2<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { s.wantp(to, 0)?; Ok(E_NOTIMPL) }
+
+pub fn MastRich_GetContainer<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { s.wantp(to, 0)?; Ok(E_NOINTERFACE) }
+pub fn MastRich_GetClientSite<S: Sys>(s: &S, _o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let site = new(s, RICH_SITE, 32);
+    s.wp(to, site)?;
+    Ok(if site == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastRich_GetObjectCount<S: Sys>(s: &S, o: u64) -> Answer { let (_, e) = control_of(s, o)?; Ok(if e == 0 { 0 } else { object_count(e) }) }
+pub fn MastRich_GetLinkCount<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(0) }
+/// The object of a number, or that at a place (REO_IOB_USE_CP -2) or in the selection (REO_IOB_SELECTION -1).
+fn numbered(e: u64, i: u64, at: u64) -> u64 {
+    let i = signed32(i) as i64;
+    if i == -2 { return object_at(e, at); }
+    if i == -1 { let (a, _) = sel(e); return object_at(e, a); }
+    let (mut o, mut k) = (peek(e + R_OBJECTS), 0i64);
+    while o != 0 && k < i { o = peek(o + O_NEXT); k += 1; }
+    if i < 0 { 0 } else { o }
+}
+/// REOBJECT: cbStruct 0, cp 4, clsid 8, poleobj 24, pstg 32 (28), polesite 40 (32), sizel 48 (36), dvaspect 56 (44),
+/// dwFlags 60 (48), dwUser 64 (52).
+pub fn MastRich_GetObject<S: Sys>(s: &S, c: u64, i: u64, to: u64, flags: u64) -> Answer {
+    let (_, e) = control_of(s, c)?;
+    if e == 0 { return Ok(RELEASED); }
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = numbered(e, i, s.r32(to + 4)?);
+    if o == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to + 4, peek(o + O_AT))?;
+    put_guid(s, to + 8, (peek(o + O_CLASS), peek(o + O_CLASS + 8)))?;
+    // REO_GETOBJ_POLEOBJ 1, PSTG 2, POLESITE 4.
+    for (bit, k, wide, narrow) in [(1u64, O_OBJECT, 24u64, 24u64), (2, O_STORAGE, 32, 28), (4, O_SITE, 40, 32)].iter() {
+        let v = if flags & *bit != 0 { peek(o + *k) } else { 0 };
+        add_ref(s, v)?;
+        s.wp(s.part(to, *wide, *narrow), v)?;
+    }
+    let rest = s.part(to, 48, 36);
+    for (k, at) in [(O_CX, 0u64), (O_CY, 4), (O_ASPECT, 8), (O_FLAGS, 12), (O_USER, 16)].iter() { s.w32(rest + *at, peek(o + *k))?; }
+    Ok(S_OK)
+}
+pub fn MastRich_InsertObject<S: Sys>(s: &S, c: u64, from: u64) -> Answer {
+    let (w, e) = control_of(s, c)?;
+    if e == 0 { return Ok(RELEASED); }
+    if from == 0 { return Ok(E_INVALIDARG); }
+    let o = keep(O_SIZE);
+    let (g, h) = guid(s, from + 8)?;
+    poke(o + O_CLASS, g);
+    poke(o + O_CLASS + 8, h);
+    for (k, wide, narrow) in [(O_OBJECT, 24u64, 24u64), (O_STORAGE, 32, 28), (O_SITE, 40, 32)].iter() {
+        let v = s.rp(s.part(from, *wide, *narrow))?;
+        add_ref(s, v)?;
+        poke(o + *k, v);
+    }
+    let rest = s.part(from, 48, 36);
+    for (k, at) in [(O_CX, 0u64), (O_CY, 4), (O_ASPECT, 8), (O_FLAGS, 12), (O_USER, 16)].iter() { poke(o + *k, s.r32(rest + *at)?); }
+    if peek(o + O_ASPECT) == 0 { poke(o + O_ASPECT, 1); }
+    if peek(o + O_CX) == 0 && peek(o + O_CY) == 0 {
+        // IOleObject's GetExtent tells the size that the program leaves out.
+        let x = query(s, peek(o + O_OBJECT), (0x112, C0))?;
+        if x != 0 {
+            let r = room(s, 8);
+            s.w64(r, 0)?;
+            let _ = invoke(s, x, 18, &[peek(o + O_ASPECT), r])?;
+            poke(o + O_CX, s.r32(r)?);
+            poke(o + O_CY, s.r32(r + 4)?);
+            free(s, r);
+            release(s, x)?;
+        }
+    }
+    // REO_CP_SELECTION -1 puts it over the selection.
+    let at = s.r32(from + 4)?;
+    let (a, b) = if at == 0xFFFFFFFF { sel(e) } else { (least(at, len(e)), least(at, len(e))) };
+    let one = scratch(s, 8);
+    poke16(one, 0xFFFC);
+    begin(e, UID_UNKNOWN, false);
+    // It is in the list before the control draws it, at the place that the change leaves alone.
+    objects_moved(s, e, a, b - a, 1)?;
+    poke(o + O_AT, a);
+    let mut k = e + R_OBJECTS;
+    while peek(k) != 0 && peek(peek(k) + O_AT) < a { k = peek(k) + O_NEXT; }
+    poke(o + O_NEXT, peek(k));
+    poke(k, o);
+    put(s, e, a, b - a, Wide { at: one, count: 1 }, insert_format(e, a), para_format(e, a), UID_UNKNOWN);
+    // What was there before it can't come back with its objects.
+    forget(e, R_UNDO);
+    forget(e, R_REDO);
+    poke(e + R_ANCHOR, a + 1);
+    poke(e + R_CARET, a + 1);
+    rich::changed(s, w, e, a, b - a, 1, false)?;
+    Ok(S_OK)
+}
+pub fn MastRich_SetLinkAvailable<S: Sys>(_s: &S, _o: u64, _i: u64, _on: u64) -> Answer { Ok(E_INVALIDARG) }
+pub fn MastRich_SetDvaspect<S: Sys>(s: &S, c: u64, i: u64, aspect: u64) -> Answer {
+    let (w, e) = control_of(s, c)?;
+    if e == 0 { return Ok(RELEASED); }
+    let (a, _) = sel(e);
+    let o = numbered(e, i, a);
+    if o == 0 { return Ok(E_INVALIDARG); }
+    poke(o + O_ASPECT, aspect & 0xFFFFFFFF);
+    richview::redraw(s, w);
+    Ok(S_OK)
+}
+pub fn MastRich_HandsOffStorage<S: Sys>(s: &S, c: u64, i: u64) -> Answer { storage(s, c, i, 0) }
+pub fn MastRich_SaveCompleted<S: Sys>(s: &S, c: u64, i: u64, with: u64) -> Answer { storage(s, c, i, with) }
+fn storage<S: Sys>(s: &S, c: u64, i: u64, with: u64) -> Answer {
+    let (_, e) = control_of(s, c)?;
+    if e == 0 { return Ok(RELEASED); }
+    let (a, _) = sel(e);
+    let o = numbered(e, i, a);
+    if o == 0 { return Ok(E_INVALIDARG); }
+    add_ref(s, with)?;
+    let old = peek(o + O_STORAGE);
+    poke(o + O_STORAGE, with);
+    release(s, old)?;
+    Ok(S_OK)
+}
+
+// ITextDocument.
+
+/// IDispatch, which knows no names.
+pub const DISPATCH: [&[u8]; 4] = [b"MastText_GetTypeInfoCount", b"MastText_GetTypeInfo", b"MastText_GetIDsOfNames", b"MastText_Invoke"];
+pub fn MastText_GetTypeInfoCount<S: Sys>(s: &S, o: u64, to: u64) -> Answer { crate::firewall::MastFw_GetTypeInfoCount(s, o, to) }
+pub fn MastText_GetTypeInfo<S: Sys>(s: &S, o: u64, i: u64, locale: u64, to: u64) -> Answer { crate::firewall::MastFw_GetTypeInfo(s, o, i, locale, to) }
+pub fn MastText_GetIDsOfNames<S: Sys>(s: &S, o: u64, iid: u64, names: u64, count: u64, locale: u64, to: u64) -> Answer { crate::firewall::MastFw_GetIDsOfNames(s, o, iid, names, count, locale, to) }
+/// DISP_E_MEMBERNOTFOUND.
+pub fn MastText_Invoke<S: Sys>(_s: &S, _o: u64, _id: u64, _iid: u64, _locale: u64, _flags: u64, _parameters: u64, _result: u64, _exception: u64, _argument: u64) -> Answer { Ok(0x80020003) }
+
+pub const DOC_METHODS: [&[u8]; 19] = [
+    b"MastText_GetName", b"MastText_GetSelection", b"MastText_GetStoryCount", b"MastRich_None2", b"MastText_GetSaved", b"MastText_SetSaved", b"MastText_GetDefaultTabStop",
+    b"MastText_SetDefaultTabStop", b"MastText_New", b"MastRich_Not4", b"MastRich_Not4", b"MastText_Freeze", b"MastText_Unfreeze", b"MastText_Collect", b"MastText_Collect",
+    b"MastText_Undo", b"MastText_Redo", b"MastText_Range", b"MastText_RangeFromPoint",
+];
+
+/// The window and record of a control's object or the part of it, or zeros after the window.
+fn control_of<S: Sys>(s: &S, p: u64) -> Result<(u64, u64), Fault> {
+    let o = whole(s, p)?;
+    Ok((s.r64(o + C_WINDOW)?, s.r64(o + C_RECORD)?))
+}
+fn number<S: Sys>(s: &S, to: u64, v: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, v)?; Ok(S_OK) }
+fn new_range<S: Sys>(s: &S, owner: u64, class: u64, a: u64, b: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = new(s, class, T_SIZE);
+    s.wp(to, o)?;
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    MastObject_AddRef(s, owner)?;
+    poke(o + T_OWNER, owner);
+    poke(o + T_START, least(a, b));
+    poke(o + T_END, most(a, b));
+    poke(o + T_NEXT, peek(owner + C_RANGES));
+    poke(owner + C_RANGES, o);
+    Ok(S_OK)
+}
+pub fn MastText_GetName<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.wp(to, 0)?; Ok(S_FALSE) }
+pub fn MastText_GetSelection<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    let (_, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    new_range(s, whole(s, p)?, RICH_SELECTION, 0, 0, to)
+}
+pub fn MastText_GetStoryCount<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { number(s, to, 1) }
+pub fn MastText_GetSaved<S: Sys>(s: &S, p: u64, to: u64) -> Answer { let (_, e) = control_of(s, p)?; if e == 0 { return Ok(RELEASED); } number(s, to, if peek(e + R_MODIFIED) != 0 { 0 } else { TRUE }) }
+pub fn MastText_SetSaved<S: Sys>(s: &S, p: u64, v: u64) -> Answer { let (_, e) = control_of(s, p)?; if e == 0 { return Ok(RELEASED); } poke(e + R_MODIFIED, if v & 0xFFFFFFFF != 0 { 0 } else { 1 }); Ok(S_OK) }
+/// In points, as a float.
+pub fn MastText_GetDefaultTabStop<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    let (_, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    let twips = if peek(e + R_TAB) != 0 { peek(e + R_TAB) } else { 720 };
+    number(s, to, ((twips as f64 / 20.0) as f32).to_bits() as u64)
+}
+pub fn MastText_SetDefaultTabStop<S: Sys>(s: &S, p: u64, v: u64) -> Answer {
+    let (w, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    let v = f32::from_bits((v & 0xFFFFFFFF) as u32) as f64;
+    if !(v > 0.0 && v < 1600.0) { return Ok(E_INVALIDARG); }
+    poke(e + R_TAB, (v * 20.0) as u64);
+    rich::again(s, w, e);
+    Ok(S_OK)
+}
+pub fn MastText_New<S: Sys>(s: &S, p: u64) -> Answer {
+    let (w, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    let _ = rich::replace(s, w, e, 0, len(e), Wide { at: 0, count: 0 }, UID_UNKNOWN, false, false)?;
+    Ok(S_OK)
+}
+pub fn MastText_Freeze<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    let (_, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    poke(e + R_FROZEN, peek(e + R_FROZEN) + 1);
+    s.want32(to, peek(e + R_FROZEN))?;
+    Ok(S_OK)
+}
+pub fn MastText_Unfreeze<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    let (w, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    let n = peek(e + R_FROZEN);
+    if n != 0 { poke(e + R_FROZEN, n - 1); }
+    if n == 1 { rich::again(s, w, e); }
+    s.want32(to, peek(e + R_FROZEN))?;
+    Ok(if n > 1 { S_FALSE } else { S_OK })
+}
+/// BeginEditCollection and EndEditCollection: each change is undone by itself.
+pub fn MastText_Collect<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_FALSE) }
+fn steps<S: Sys>(s: &S, p: u64, count: u64, to: u64, redo: bool) -> Answer {
+    let (w, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    // tomSuspend and tomResume stop what is kept for undoing, and tomFalse and tomTrue the same for good.
+    let n = signed32(count) as i64;
+    if n == -9999995 || n == 0 { flag(e, F_NO_UNDO, true); return Ok(S_OK); }
+    if n == -9999994 || n == -1 { flag(e, F_NO_UNDO, false); return Ok(S_OK); }
+    let mut done = 0u64;
+    while (done as i64) < n { if !rich::undo(s, w, e, redo)? { break; } done += 1; }
+    s.want32(to, done)?;
+    Ok(if done as i64 == n { S_OK } else { S_FALSE })
+}
+pub fn MastText_Undo<S: Sys>(s: &S, p: u64, count: u64, to: u64) -> Answer { steps(s, p, count, to, false) }
+pub fn MastText_Redo<S: Sys>(s: &S, p: u64, count: u64, to: u64) -> Answer { steps(s, p, count, to, true) }
+/// A place that a program gives, within the text.
+fn within(e: u64, v: u64) -> u64 { let v = signed32(v) as i64; if v < 0 { 0 } else { least(v as u64, len(e)) } }
+pub fn MastText_Range<S: Sys>(s: &S, p: u64, a: u64, b: u64, to: u64) -> Answer {
+    let (_, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    new_range(s, whole(s, p)?, RICH_RANGE, within(e, a), within(e, b), to)
+}
+pub fn MastText_RangeFromPoint<S: Sys>(s: &S, p: u64, x: u64, y: u64, to: u64) -> Answer {
+    let (w, e) = control_of(s, p)?;
+    if e == 0 { return Ok(RELEASED); }
+    let i = from_screen(s, w, e, x, y);
+    new_range(s, whole(s, p)?, RICH_RANGE, i, i, to)
+}
+fn from_screen<S: Sys>(s: &S, w: u64, e: u64, x: u64, y: u64) -> u64 {
+    let (cx, cy) = window::client_origin(s, w);
+    richview::index_at(s, w, e, signed32(x) as i64 - cx, signed32(y) as i64 - cy, false)
+}
+
+// ITextRange, and ITextSelection, which is one whose ends are the control's selection.
+
+pub const RANGE_METHODS: [&[u8]; 51] = [
+    b"MastText_GetText", b"MastText_SetText", b"MastText_GetChar", b"MastText_SetChar", b"MastText_GetDuplicate", b"MastRich_None2", b"MastRich_Not2",
+    b"MastText_GetStart", b"MastText_SetStart", b"MastText_GetEnd", b"MastText_SetEnd", b"MastRich_None2", b"MastRich_Not2", b"MastRich_None2", b"MastRich_Not2",
+    b"MastText_GetStoryLength", b"MastText_GetStoryType", b"MastText_Collapse", b"MastText_Expand", b"MastText_GetIndex", b"MastText_SetIndex", b"MastText_SetRange",
+    b"MastText_InRange", b"MastText_InStory", b"MastText_IsEqual", b"MastText_Select", b"MastText_StartOf", b"MastText_EndOf", b"MastText_Move", b"MastText_MoveStart", b"MastText_MoveEnd",
+    b"MastRich_Not4", b"MastRich_Not4", b"MastRich_Not4", b"MastRich_Not4", b"MastRich_Not4", b"MastRich_Not4", b"MastText_FindText", b"MastText_FindTextStart", b"MastText_FindTextEnd",
+    b"MastText_Delete", b"MastText_Cut", b"MastText_Copy", b"MastText_Paste", b"MastText_CanPaste", b"MastText_CanEdit", b"MastText_ChangeCase", b"MastText_GetPoint",
+    b"MastText_SetPoint", b"MastText_ScrollIntoView", b"MastText_GetEmbeddedObject",
+];
+pub const SELECTION_METHODS: [&[u8]; 10] = [
+    b"MastText_GetFlags", b"MastRich_Fine2", b"MastText_GetType", b"MastText_MoveLeft", b"MastText_MoveRight", b"MastText_MoveUp", b"MastText_MoveDown", b"MastText_HomeKey",
+    b"MastText_EndKey", b"MastText_TypeText",
+];
+
+/// A range's control and its ends; zeros after the control's window.
+#[derive(Clone, Copy)]
+struct Span { w: u64, e: u64, a: u64, b: u64, chosen: bool }
+fn span<S: Sys>(s: &S, r: u64) -> Result<Span, Fault> {
+    let owner = s.r64(r + T_OWNER)?;
+    let (w, e) = (peek(owner + C_WINDOW), peek(owner + C_RECORD));
+    if e == 0 { return Ok(Span { w: 0, e: 0, a: 0, b: 0, chosen: false }); }
+    let chosen = class_of(s, r)? == RICH_SELECTION;
+    let (a, b) = if chosen { sel(e) } else { (least(peek(r + T_START), len(e)), least(peek(r + T_END), len(e))) };
+    Ok(Span { w, e, a, b, chosen })
+}
+fn set_span<S: Sys>(s: &S, r: u64, t: Span, a: u64, b: u64) -> Result<(), Fault> {
+    if t.chosen { return rich::select(s, t.w, t.e, a, b, false); }
+    poke(r + T_START, least(a, b));
+    poke(r + T_END, most(a, b));
+    Ok(())
+}
+pub fn MastText_GetText<S: Sys>(s: &S, r: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let b = if t.a == t.b { 0 } else { new_bstr(s, text_between(s, t.e, t.a, t.b, false, false))? };
+    s.wp(to, b)?;
+    Ok(S_OK)
+}
+fn put_text<S: Sys>(s: &S, r: u64, t: Span, x: Wide) -> Answer {
+    if richview::style(t.w) & 0x800 != 0 { return Ok(E_ACCESSDENIED); }
+    let (anchor, caret) = (peek(t.e + R_ANCHOR), peek(t.e + R_CARET));
+    begin(t.e, UID_UNKNOWN, false);
+    let n = rich::replace(s, t.w, t.e, t.a, t.b, x, UID_UNKNOWN, false, false)?;
+    let now = span(s, r)?;
+    if now.e == 0 { return Ok(RELEASED); }
+    if !t.chosen {
+        // The control's own selection stays where it was in the text.
+        let moved = |v: u64| -> u64 { if v >= t.b { v + n - (t.b - t.a) } else if v > t.a { t.a } else { v } };
+        rich::select(s, t.w, t.e, moved(anchor), moved(caret), false)?;
+    }
+    set_span(s, r, t, t.a, t.a + n)?;
+    Ok(S_OK)
+}
+pub fn MastText_SetText<S: Sys>(s: &S, r: u64, text: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let x = bstr_text(s, text)?;
+    put_text(s, r, t, x)
+}
+pub fn MastText_GetChar<S: Sys>(s: &S, r: u64, to: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } number(s, to, if t.a < len(t.e) { ch(t.e, t.a) } else { 13 }) }
+pub fn MastText_SetChar<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let one = scratch(s, 8);
+    poke16(one, c);
+    put_text(s, r, Span { w: t.w, e: t.e, a: t.a, b: least(t.a + 1, len(t.e)), chosen: t.chosen }, Wide { at: one, count: 1 })
+}
+pub fn MastText_GetDuplicate<S: Sys>(s: &S, r: u64, to: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } new_range(s, peek(r + T_OWNER), RICH_RANGE, t.a, t.b, to) }
+pub fn MastText_GetStart<S: Sys>(s: &S, r: u64, to: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } number(s, to, t.a) }
+pub fn MastText_GetEnd<S: Sys>(s: &S, r: u64, to: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } number(s, to, t.b) }
+pub fn MastText_SetStart<S: Sys>(s: &S, r: u64, v: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } let v = within(t.e, v); set_span(s, r, t, v, most(v, t.b))?; Ok(S_OK) }
+pub fn MastText_SetEnd<S: Sys>(s: &S, r: u64, v: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } let v = within(t.e, v); set_span(s, r, t, least(t.a, v), v)?; Ok(S_OK) }
+/// With the end of the last paragraph, which the text always has.
+pub fn MastText_GetStoryLength<S: Sys>(s: &S, r: u64, to: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } number(s, to, len(t.e) + 1) }
+/// tomMainTextStory.
+pub fn MastText_GetStoryType<S: Sys>(s: &S, _r: u64, to: u64) -> Answer { number(s, to, 1) }
+/// To its start, or with tomEnd (0) to its end.
+pub fn MastText_Collapse<S: Sys>(s: &S, r: u64, start: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let v = if start & 0xFFFFFFFF == 0 { t.b } else { t.a };
+    set_span(s, r, t, v, v)?;
+    Ok(if t.a == t.b { S_FALSE } else { S_OK })
+}
+
+// Units: tomCharacter 1, tomWord 2, tomParagraph 4, tomLine 5, tomStory 6. The others aren't known here.
+
+/// The start and end of the unit that a place is in, or None for a unit that isn't known.
+fn around(e: u64, unit: u64, i: u64) -> Option<(u64, u64)> {
+    Some(match unit & 0xFFFFFFFF {
+        1 => (i, least(i + 1, len(e))),
+        2 => if i >= len(e) { (i, i) } else { (word_left(e, i + 1), word_right(e, i)) },
+        4 => { let end = para_end(e, i); (para_start(e, i), end + break_at(e, end)) }
+        5 => { let l = richview::line(e, richview::line_of(e, i)); let a = peek(l + richview::L_START); (a, a + peek(l + richview::L_COUNT)) }
+        6 => (0, len(e)),
+        _ => return None,
+    })
+}
+/// A place some units on or back, and how many it came.
+fn stepped(e: u64, unit: u64, i: u64, count: i64) -> Option<(u64, i64)> {
+    let (mut at, mut n) = (i, 0i64);
+    while n < count { let (_, b) = around(e, unit, at)?; if b <= at { break; } at = b; n += 1; }
+    while n > count {
+        if at == 0 { break; }
+        // From inside a unit its start is one back.
+        let (a, _) = around(e, unit, at)?;
+        at = if a < at { a } else { let (a, _) = around(e, unit, at - 1)?; a };
+        n -= 1;
+    }
+    if count == 0 { let _ = around(e, unit, i)?; }
+    Some((at, n))
+}
+fn told<S: Sys>(s: &S, to: u64, n: i64) -> Answer { s.want32(to, n as u64)?; Ok(if n == 0 { S_FALSE } else { S_OK }) }
+pub fn MastText_Expand<S: Sys>(s: &S, r: u64, unit: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let Some((a, first)) = around(t.e, unit, t.a) else { return Ok(E_NOTIMPL); };
+    let b = if t.b > first { match around(t.e, unit, t.b - 1) { Some((_, b)) => b, None => first } } else { first };
+    set_span(s, r, t, a, b)?;
+    told(s, to, (b - a) as i64 - (t.b - t.a) as i64)
+}
+/// The number of the unit that the range begins in, from 1.
+pub fn MastText_GetIndex<S: Sys>(s: &S, r: u64, unit: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let (mut at, mut n) = (0u64, 1u64);
+    loop {
+        let Some((_, b)) = around(t.e, unit, at) else { return Ok(E_NOTIMPL); };
+        if b > t.a || b <= at { break; }
+        at = b;
+        n += 1;
+    }
+    number(s, to, n)
+}
+pub fn MastText_SetIndex<S: Sys>(s: &S, r: u64, unit: u64, index: u64, extend: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let i = signed32(index) as i64;
+    if i == 0 { return Ok(E_INVALIDARG); }
+    let Some((at, n)) = (if i > 0 { stepped(t.e, unit, 0, i - 1) } else { stepped(t.e, unit, len(t.e), i) }) else { return Ok(E_NOTIMPL); };
+    if n != if i > 0 { i - 1 } else { i } { return Ok(S_FALSE); }
+    let b = match around(t.e, unit, at) { Some((_, b)) => b, None => at };
+    set_span(s, r, t, at, if extend & 0xFFFFFFFF != 0 { b } else { at })?;
+    Ok(S_OK)
+}
+pub fn MastText_SetRange<S: Sys>(s: &S, r: u64, a: u64, b: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    set_span(s, r, t, within(t.e, a), within(t.e, b))?;
+    Ok(S_OK)
+}
+/// The other range, if it is one of this control's.
+fn other<S: Sys>(s: &S, r: u64, o: u64) -> Result<Option<Span>, Fault> {
+    if o == 0 { return Ok(None); }
+    let class = class_of(s, o)?;
+    if class != RICH_RANGE && class != RICH_SELECTION || peek(o + T_OWNER) != peek(r + T_OWNER) { return Ok(None); }
+    Ok(Some(span(s, o)?))
+}
+fn compared<S: Sys>(s: &S, r: u64, o: u64, to: u64, how: u64) -> Answer {
+    let t = span(s, r)?;
+    let good = match other(s, r, o)? { None => false, Some(x) => match how { 0 => t.a >= x.a && t.b <= x.b, 1 => true, _ => t.a == x.a && t.b == x.b } };
+    s.want32(to, if good { TRUE } else { 0 })?;
+    Ok(if good { S_OK } else { S_FALSE })
+}
+pub fn MastText_InRange<S: Sys>(s: &S, r: u64, o: u64, to: u64) -> Answer { compared(s, r, o, to, 0) }
+pub fn MastText_InStory<S: Sys>(s: &S, r: u64, o: u64, to: u64) -> Answer { compared(s, r, o, to, 1) }
+pub fn MastText_IsEqual<S: Sys>(s: &S, r: u64, o: u64, to: u64) -> Answer { compared(s, r, o, to, 2) }
+pub fn MastText_Select<S: Sys>(s: &S, r: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } rich::select(s, t.w, t.e, t.a, t.b, true)?; Ok(S_OK) }
+pub fn MastText_StartOf<S: Sys>(s: &S, r: u64, unit: u64, extend: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let Some((a, _)) = around(t.e, unit, t.a) else { return Ok(E_NOTIMPL); };
+    set_span(s, r, t, a, if extend & 0xFFFFFFFF != 0 { t.b } else { a })?;
+    told(s, to, a as i64 - t.a as i64)
+}
+pub fn MastText_EndOf<S: Sys>(s: &S, r: u64, unit: u64, extend: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let Some((_, b)) = around(t.e, unit, if t.b > t.a { t.b - 1 } else { t.b }) else { return Ok(E_NOTIMPL); };
+    set_span(s, r, t, if extend & 0xFFFFFFFF != 0 { t.a } else { b }, b)?;
+    told(s, to, b as i64 - t.b as i64)
+}
+/// Moves both ends (0), the start (1) or the end (2).
+fn moved<S: Sys>(s: &S, r: u64, unit: u64, count: u64, to: u64, which: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let n = signed32(count) as i64;
+    let from = match which { 0 => if t.a == t.b { t.a } else if n > 0 { t.b } else { t.a }, 1 => t.a, _ => t.b };
+    // A range that isn't empty collapses first, which is one of the units.
+    let less = if which == 0 && t.a != t.b && n != 0 { if n > 0 { 1 } else { -1 } } else { 0 };
+    let Some((v, k)) = stepped(t.e, unit, from, n - less) else { return Ok(E_NOTIMPL); };
+    match which { 0 => set_span(s, r, t, v, v)?, 1 => set_span(s, r, t, v, most(v, t.b))?, _ => set_span(s, r, t, least(v, t.a), v)? }
+    told(s, to, k + less)
+}
+pub fn MastText_Move<S: Sys>(s: &S, r: u64, unit: u64, count: u64, to: u64) -> Answer { moved(s, r, unit, count, to, 0) }
+pub fn MastText_MoveStart<S: Sys>(s: &S, r: u64, unit: u64, count: u64, to: u64) -> Answer { moved(s, r, unit, count, to, 1) }
+pub fn MastText_MoveEnd<S: Sys>(s: &S, r: u64, unit: u64, count: u64, to: u64) -> Answer { moved(s, r, unit, count, to, 2) }
+/// Finds text from the range on, as far as `count` characters, or back for a negative one. tomMatchWord 2, tomMatchCase 4.
+fn find<S: Sys>(s: &S, r: u64, text: u64, count: u64, flags: u64, to: u64, which: u64) -> Answer {
+    s.want32(to, 0)?;
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let what = bstr_text(s, text)?;
+    let n = signed32(count) as i64;
+    let size = len(t.e);
+    let from = if which == 2 || n < 0 { t.b } else { t.a };
+    let found = if n < 0 { let far = (0 - n) as u64; rich::look_for(t.e, what, if far > from { 0 } else { from - far }, from, false, flags) }
+        else { rich::look_for(t.e, what, from, if n == 0 { t.b } else { least(from + n as u64, size) }, true, flags) };
+    let Some(i) = found else { return Ok(S_FALSE); };
+    match which { 1 => set_span(s, r, t, i, most(i, t.b))?, 2 => set_span(s, r, t, least(t.a, i + what.count), i + what.count)?, _ => set_span(s, r, t, i, i + what.count)? }
+    s.want32(to, what.count)?;
+    Ok(S_OK)
+}
+pub fn MastText_FindText<S: Sys>(s: &S, r: u64, text: u64, count: u64, flags: u64, to: u64) -> Answer { find(s, r, text, count, flags, to, 0) }
+pub fn MastText_FindTextStart<S: Sys>(s: &S, r: u64, text: u64, count: u64, flags: u64, to: u64) -> Answer { find(s, r, text, count, flags, to, 1) }
+pub fn MastText_FindTextEnd<S: Sys>(s: &S, r: u64, text: u64, count: u64, flags: u64, to: u64) -> Answer { find(s, r, text, count, flags, to, 2) }
+pub fn MastText_Delete<S: Sys>(s: &S, r: u64, unit: u64, count: u64, to: u64) -> Answer {
+    let mut t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let mut n = 1i64;
+    if t.a == t.b {
+        let Some((v, k)) = stepped(t.e, unit, t.a, signed32(count) as i64) else { return Ok(E_NOTIMPL); };
+        t.a = least(v, t.a);
+        t.b = most(v, t.b);
+        n = k;
+    }
+    if n != 0 { let done = put_text(s, r, t, Wide { at: 0, count: 0 })?; if failed(done) { return Ok(done); } }
+    told(s, to, n)
+}
+/// Cut and Copy with a place for a data object, which there is none for: the clipboard only.
+pub fn MastText_Cut<S: Sys>(s: &S, r: u64, to: u64) -> Answer {
+    let done = MastText_Copy(s, r, to)?;
+    if done != S_OK { return Ok(done); }
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    put_text(s, r, t, Wide { at: 0, count: 0 })
+}
+pub fn MastText_Copy<S: Sys>(s: &S, r: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    if to != 0 { return Ok(E_NOTIMPL); }
+    rich::copy_out(s, t.w, t.e, t.a, t.b)?;
+    Ok(S_OK)
+}
+pub fn MastText_Paste<S: Sys>(s: &S, r: u64, from: u64, format: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    if from != 0 { return Ok(E_NOTIMPL); }
+    if richview::style(t.w) & 0x800 != 0 { return Ok(E_ACCESSDENIED); }
+    rich::select(s, t.w, t.e, t.a, t.b, false)?;
+    rich::paste(s, t.w, t.e, format & 0xFFFFFFFF)?;
+    let now = span(s, r)?;
+    if now.e != 0 { let c = peek(t.e + R_CARET); set_span(s, r, t, c, c)?; }
+    Ok(S_OK)
+}
+pub fn MastText_CanPaste<S: Sys>(s: &S, r: u64, _from: u64, format: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let good = rich::can_paste(s, t.e, format & 0xFFFFFFFF)?;
+    s.want32(to, if good { TRUE } else { 0 })?;
+    Ok(if good { S_OK } else { S_FALSE })
+}
+pub fn MastText_CanEdit<S: Sys>(s: &S, r: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let good = richview::style(t.w) & 0x800 == 0;
+    s.want32(to, if good { TRUE } else { 0 })?;
+    Ok(if good { S_OK } else { S_FALSE })
+}
+/// tomLower 0, tomUpper 1; the others aren't there.
+pub fn MastText_ChangeCase<S: Sys>(s: &S, r: u64, how: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    if how & 0xFFFFFFFF > 1 { return Ok(E_NOTIMPL); }
+    let n = t.b - t.a;
+    let to = cells_of(s, t.e, t.a, n);
+    let mut i = 0u64;
+    while i < n { let c = peek16(to + 2 * i); poke16(to + 2 * i, if how & 1 != 0 { crate::text::upper(c) } else { crate::text::lower(c) }); i += 1; }
+    begin(t.e, UID_UNKNOWN, false);
+    change(t.e, t.a, n, to, n, UID_UNKNOWN);
+    rich::changed(s, t.w, t.e, t.a, n, n, false)?;
+    Ok(S_OK)
+}
+/// A point of the screen: tomStart 32 for the range's start, or its end; TA_BOTTOM 8 and TA_BASELINE 24 for below it.
+pub fn MastText_GetPoint<S: Sys>(s: &S, r: u64, how: u64, px: u64, py: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let (x, y, high) = richview::point_of(s, t.w, t.e, if how & 32 != 0 { t.a } else { t.b });
+    let (cx, cy) = window::client_origin(s, t.w);
+    s.want32(px, (cx + x) as u64)?;
+    s.want32(py, (cy + y + if how & 8 != 0 { high } else { 0 }) as u64)?;
+    Ok(S_OK)
+}
+pub fn MastText_SetPoint<S: Sys>(s: &S, r: u64, x: u64, y: u64, how: u64, extend: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let i = from_screen(s, t.w, t.e, x, y);
+    if extend & 0xFFFFFFFF == 0 { set_span(s, r, t, i, i)?; } else if how & 32 != 0 { set_span(s, r, t, i, most(i, t.b))?; } else { set_span(s, r, t, least(t.a, i), i)?; }
+    Ok(S_OK)
+}
+pub fn MastText_ScrollIntoView<S: Sys>(s: &S, r: u64, how: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let k = richview::text_rect(t.w, t.e);
+    let (_, y, high) = richview::point_of(s, t.w, t.e, if how & 32 != 0 || how & 0xFFFFFFFF == 0 { t.a } else { t.b });
+    let by = if y < k.t { y - k.t } else if y + high > k.b { y + high - k.b } else { 0 };
+    let _ = richview::scroll_to(s, t.w, t.e, peek(t.e + R_X) as i64, peek(t.e + R_Y) as i64 + by);
+    Ok(S_OK)
+}
+pub fn MastText_GetEmbeddedObject<S: Sys>(s: &S, r: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = object_at(t.e, t.a);
+    let v = if o == 0 { 0 } else { peek(o + O_OBJECT) };
+    add_ref(s, v)?;
+    s.wp(to, v)?;
+    Ok(if v == 0 { S_FALSE } else { S_OK })
+}
+
+// ITextSelection's own.
+
+/// tomSelStartActive 1, tomSelActive 8.
+pub fn MastText_GetFlags<S: Sys>(s: &S, r: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    number(s, to, (if peek(t.e + R_CARET) < peek(t.e + R_ANCHOR) { 1 } else { 0 }) | (if has(t.e, F_FOCUS) { 8 } else { 0 }))
+}
+/// tomSelectionIP 1, tomSelectionNormal 2.
+pub fn MastText_GetType<S: Sys>(s: &S, r: u64, to: u64) -> Answer { let t = span(s, r)?; if t.e == 0 { return Ok(RELEASED); } number(s, to, if t.a == t.b { 1 } else { 2 }) }
+/// The arrow keys: the caret by units, with the other end after it unless it extends.
+fn arrow<S: Sys>(s: &S, r: u64, unit: u64, count: i64, extend: u64, to: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let extend = extend & 0xFFFFFFFF != 0;
+    let (from, less) = if extend || t.a == t.b || count == 0 { (peek(t.e + R_CARET), 0i64) } else if count > 0 { (t.b, 1) } else { (t.a, -1) };
+    let Some((v, n)) = stepped(t.e, unit, from, count - less) else { return Ok(E_NOTIMPL); };
+    rich::select(s, t.w, t.e, if extend { peek(t.e + R_ANCHOR) } else { v }, v, true)?;
+    told(s, to, if n + less < 0 { 0 - n - less } else { n + less })
+}
+pub fn MastText_MoveLeft<S: Sys>(s: &S, r: u64, unit: u64, count: u64, extend: u64, to: u64) -> Answer { arrow(s, r, unit, 0 - signed32(count) as i64, extend, to) }
+pub fn MastText_MoveRight<S: Sys>(s: &S, r: u64, unit: u64, count: u64, extend: u64, to: u64) -> Answer { arrow(s, r, unit, signed32(count) as i64, extend, to) }
+/// By lines (5), below or above the caret.
+fn vertical<S: Sys>(s: &S, r: u64, unit: u64, count: i64, extend: u64, to: u64) -> Answer {
+    if unit & 0xFFFFFFFF != 5 { return arrow(s, r, unit, count, extend, to); }
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let c = peek(t.e + R_CARET);
+    let k = richview::line_of(t.e, c) as i64;
+    let want = k + count;
+    let last = richview::lines(t.e) as i64 - 1;
+    let want = if want < 0 { 0 } else if want > last { last } else { want };
+    let (x, _, _) = richview::point_of(s, t.w, t.e, c);
+    let v = if want == k { c } else { richview::index_in(s, t.w, t.e, want as u64, x, false) };
+    rich::select(s, t.w, t.e, if extend & 0xFFFFFFFF != 0 { peek(t.e + R_ANCHOR) } else { v }, v, true)?;
+    told(s, to, if want < k { k - want } else { want - k })
+}
+pub fn MastText_MoveUp<S: Sys>(s: &S, r: u64, unit: u64, count: u64, extend: u64, to: u64) -> Answer { vertical(s, r, unit, 0 - signed32(count) as i64, extend, to) }
+pub fn MastText_MoveDown<S: Sys>(s: &S, r: u64, unit: u64, count: u64, extend: u64, to: u64) -> Answer { vertical(s, r, unit, signed32(count) as i64, extend, to) }
+fn to_edge<S: Sys>(s: &S, r: u64, unit: u64, extend: u64, to: u64, end: bool) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    let c = peek(t.e + R_CARET);
+    let Some((a, b)) = around(t.e, unit, c) else { return Ok(E_NOTIMPL); };
+    // Before what ends a line.
+    let b = if b > a && unit & 0xFFFFFFFF != 6 && (ch(t.e, b - 1) == 13 || ch(t.e, b - 1) == 10) { para_end(t.e, c) } else { b };
+    let v = if end { b } else { a };
+    rich::select(s, t.w, t.e, if extend & 0xFFFFFFFF != 0 { peek(t.e + R_ANCHOR) } else { v }, v, true)?;
+    told(s, to, v as i64 - c as i64)
+}
+pub fn MastText_HomeKey<S: Sys>(s: &S, r: u64, unit: u64, extend: u64, to: u64) -> Answer { to_edge(s, r, unit, extend, to, false) }
+pub fn MastText_EndKey<S: Sys>(s: &S, r: u64, unit: u64, extend: u64, to: u64) -> Answer { to_edge(s, r, unit, extend, to, true) }
+pub fn MastText_TypeText<S: Sys>(s: &S, r: u64, text: u64) -> Answer {
+    let t = span(s, r)?;
+    if t.e == 0 { return Ok(RELEASED); }
+    if richview::style(t.w) & 0x800 != 0 { return Ok(E_ACCESSDENIED); }
+    let x = bstr_text(s, text)?;
+    begin(t.e, UID_TYPING, true);
+    let _ = rich::replace(s, t.w, t.e, t.a, t.b, x, UID_TYPING, true, true)?;
+    Ok(S_OK)
+}

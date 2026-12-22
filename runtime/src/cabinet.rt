@@ -1,0 +1,202 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! cabinet.dll: the functions FDI, by which programs take files out of cabinets with files and memory of their own, see
+//! `cab`. A cabinet is read as a whole first. Partial: a file that begins in one cabinet and ends in the next one is an
+//! error, there is no decryption, and FCI, which makes cabinets, isn't there.
+//!
+//! The ordinals 20, 22 and 23 are those that Microsoft's own setups import, the others are from the import library.
+
+use crate::cab;
+use crate::effects::*;
+use crate::msi_db as source;
+use crate::own::{copy, give_back, keep, scratch, size_of_text};
+use crate::shellapi::{guest_alloc, guest_free};
+use crate::state::*;
+
+// What an FDI context is, in memory from the program's own function: its mark, the seven functions, and its ERF.
+const MARK: u64 = 0x4D43464449;
+const K_FUNCTIONS: u64 = 8;
+const K_ERROR: u64 = 64;
+const K_SIZE: u64 = 72;
+const FREE: u64 = 1;
+const OPEN: u64 = 2;
+const READ_IT: u64 = 3;
+const WRITE_IT: u64 = 4;
+const CLOSE: u64 = 5;
+const SEEK: u64 = 6;
+// FDIERROR.
+const NO_CABINET: u64 = 1;
+const NOT_A_CABINET: u64 = 2;
+const CORRUPT: u64 = 4;
+const NO_MEMORY: u64 = 5;
+const BAD_KIND: u64 = 6;
+const TARGET: u64 = 8;
+const ABORTED: u64 = 11;
+/// What is read and written at once.
+const PIECE: u64 = 0x8000;
+
+fn function<S: Sys>(s: &S, h: u64, i: u64) -> Answer { s.r64(h + K_FUNCTIONS + 8 * i) }
+fn failed<S: Sys>(s: &S, h: u64, code: u64) -> Answer {
+    let e = s.r64(h + K_ERROR)?;
+    if e != 0 { s.w32(e, code)?; s.w32(e + 4, 0)?; s.w32(e + 8, if code != 0 { 1 } else { 0 })?; }
+    Ok(0)
+}
+/// The value -1 of an INT_PTR.
+fn is_none<S: Sys>(s: &S, v: u64) -> bool { if s.narrow() { v & 0xFFFFFFFF == 0xFFFFFFFF } else { v == 0xFFFFFFFFFFFFFFFF } }
+
+/// FDICreate. The processor's kind counted for 16-bit programs only.
+pub fn FDICreate<S: Sys>(s: &S, alloc: u64, free: u64, open: u64, read: u64, write: u64, close: u64, seek: u64, _cpu: u64, error: u64) -> Answer {
+    let h = s.call(alloc, &[K_SIZE])?;
+    let h = if s.narrow() { h & 0xFFFFFFFF } else { h };
+    if h == 0 { if error != 0 { s.w32(error, NO_MEMORY)?; s.w32(error + 4, 0)?; s.w32(error + 8, 1)?; } return Ok(0); }
+    s.w64(h, MARK)?;
+    let all = [alloc, free, open, read, write, close, seek];
+    for i in 0..7u64 { s.w64(h + K_FUNCTIONS + 8 * i, all[i as usize])?; }
+    s.w64(h + K_ERROR, error)?;
+    failed(s, h, 0)?;
+    Ok(h)
+}
+pub fn FDIDestroy<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 || s.r64(h)? != MARK { return Ok(0); }
+    let free = function(s, h, FREE)?;
+    s.w64(h, 0)?;
+    s.call(free, &[h])?;
+    Ok(1)
+}
+/// All of an open file from its start on, by the program's functions: where it is in memory of ours, and its size.
+fn whole<S: Sys>(s: &S, h: u64, file: u64) -> Result<Option<(u64, u64)>, Fault> {
+    let size = s.call(function(s, h, SEEK)?, &[file, 0, 2])? & 0xFFFFFFFF;
+    if size == 0xFFFFFFFF { return Ok(None); }
+    s.call(function(s, h, SEEK)?, &[file, 0, 0])?;
+    let (to, through) = (keep(size + 8), guest_alloc(s, PIECE));
+    let mut n = 0u64;
+    while n < size && through != 0 {
+        let k = s.call(function(s, h, READ_IT)?, &[file, through, least(PIECE, size - n)])? & 0xFFFFFFFF;
+        if k == 0 || k > PIECE { break; }
+        copy(to + n, s.span(through, k, READ)?, k);
+        n += k;
+    }
+    guest_free(s, through);
+    Ok(Some((to, n)))
+}
+/// FDIIsCabinet: whether an open file is one, and what is in its header.
+pub fn FDIIsCabinet<S: Sys>(s: &S, h: u64, file: u64, info: u64) -> Answer {
+    let head = guest_alloc(s, 40);
+    s.call(function(s, h, SEEK)?, &[file, 0, 0])?;
+    let n = s.call(function(s, h, READ_IT)?, &[file, head, 36])? & 0xFFFFFFFF;
+    s.call(function(s, h, SEEK)?, &[file, 0, 0])?;
+    let good = n == 36 && s.r32(head)? == 0x4643534D && s.r8(head + 25)? == 1;
+    if good && info != 0 {
+        // FDICABINETINFO: the size, the folders, the files, the set, the number in it, and which of its parts there are.
+        s.w32(info, s.r32(head + 8)?)?;
+        s.w16(info + 4, s.r16(head + 26)?)?;
+        s.w16(info + 6, s.r16(head + 28)?)?;
+        s.w16(info + 8, s.r16(head + 32)?)?;
+        s.w16(info + 10, s.r16(head + 34)?)?;
+        let flags = s.r16(head + 30)?;
+        s.w32(info + 12, flags >> 2 & 1)?;
+        s.w32(info + 16, flags & 1)?;
+        s.w32(info + 20, flags >> 1 & 1)?;
+    }
+    guest_free(s, head);
+    failed(s, h, if good { 0 } else { NOT_A_CABINET })?;
+    Ok(if good { 1 } else { 0 })
+}
+
+/// FDINOTIFICATION, in the program's memory, with a text for each of its names.
+struct Notice { at: u64, function: u64 }
+impl Notice {
+    fn texts<S: Sys>(&self, s: &S, t: [u64; 3]) -> Result<(), Fault> {
+        for i in 0..3u64 { s.wp(s.part(self.at, 8 + 8 * i, 4 + 4 * i), t[i as usize])?; }
+        Ok(())
+    }
+    fn file<S: Sys>(&self, s: &S, h: u64) -> Result<(), Fault> { s.wp(s.part(self.at, 40, 20), h) }
+    /// The date, the time, the attributes, the set, the cabinet and the folder.
+    fn numbers<S: Sys>(&self, s: &S, n: [u64; 6]) -> Result<(), Fault> { for i in 0..6u64 { s.w16(s.part(self.at, 48 + 2 * i, 24 + 2 * i), n[i as usize])?; } Ok(()) }
+    fn send<S: Sys>(&self, s: &S, kind: u64, size: u64) -> Answer { s.w32(self.at, size)?; s.call(self.function, &[kind, self.at]) }
+}
+fn guest_bytes<S: Sys>(s: &S, at: u64) -> Answer {
+    let n = if at == 0 { 0 } else { size_of_text(at) };
+    let g = guest_alloc(s, n + 1);
+    if n != 0 { copy(s.span(g, n, WRITE)?, at, n); }
+    s.w8(g + n, 0)?;
+    Ok(g)
+}
+/// FDICopy: tells the program each file of a cabinet, and writes those that it opens a file for.
+pub fn FDICopy<S: Sys>(s: &S, h: u64, name: u64, folder: u64, _flags: u64, notify: u64, _decrypt: u64, user: u64) -> Answer {
+    if h == 0 || s.r64(h)? != MARK { return Ok(0); }
+    // The name is behind the folder as it is.
+    let (a, b) = (s.length(folder, 1)?, s.length(name, 1)?);
+    let path = guest_alloc(s, a + b + 1);
+    if a != 0 { copy(s.span(path, a, WRITE)?, s.span(folder, a, READ)?, a); }
+    if b != 0 { copy(s.span(path + a, b, WRITE)?, s.span(name, b, READ)?, b); }
+    s.w8(path + a + b, 0)?;
+    // _O_RDONLY and _O_BINARY, and the mode that is for new files.
+    let file = s.call(function(s, h, OPEN)?, &[path, 0x8000, 0x180])?;
+    guest_free(s, path);
+    if is_none(s, file) { return failed(s, h, NO_CABINET); }
+    let got = whole(s, h, file)?;
+    s.call(function(s, h, CLOSE)?, &[file])?;
+    let Some((at, size)) = got else { return failed(s, h, NOT_A_CABINET); };
+    let reader = scratch(s, source::READER);
+    source::memory_reader(reader, at, size);
+    let c = cab::open(s, reader);
+    let code = if c == 0 { NOT_A_CABINET } else { files(s, h, c, folder, notify, user)? };
+    if c != 0 { cab::close(c); }
+    give_back(at);
+    failed(s, h, code)?;
+    Ok(if code == 0 { 1 } else { 0 })
+}
+fn files<S: Sys>(s: &S, h: u64, c: u64, folder: u64, notify: u64, user: u64) -> Answer {
+    let n = Notice { at: guest_alloc(s, 64), function: notify };
+    let through = guest_alloc(s, PIECE);
+    s.wp(s.part(n.at, 32, 16), user)?;
+    let next = guest_bytes(s, peek(c + cab::C_NEXT))?;
+    let disk = guest_bytes(s, if peek(c + cab::C_NEXT) == 0 { 0 } else { peek(c + cab::C_NEXT) + size_of_text(peek(c + cab::C_NEXT)) + 1 })?;
+    let set = [peek(c + cab::C_SET), peek(c + cab::C_NUMBER)];
+    // fdintCABINET_INFO.
+    n.texts(s, [next, disk, folder])?;
+    n.numbers(s, [0, 0, 0, set[0], set[1], 0])?;
+    let mut code = if is_none(s, n.send(s, 0, 0)?) { ABORTED } else { 0 };
+    let mut i = 0u64;
+    while i < peek(c + cab::C_FILES) && code == 0 {
+        let name = guest_bytes(s, cab::raw_name(c, i))?;
+        let t = cab::time(c, i);
+        n.texts(s, [name, 0, 0])?;
+        n.file(s, 0)?;
+        n.numbers(s, [t & 0xFFFF, t >> 16 & 0xFFFF, cab::attributes(c, i), set[0], set[1], cab::folder(c, i)])?;
+        // fdintCOPY_FILE: 0 goes on without it.
+        let to = n.send(s, 2, cab::size(c, i))?;
+        let to = if s.narrow() { to & 0xFFFFFFFF } else { to };
+        if is_none(s, to) { code = ABORTED; }
+        else if to != 0 {
+            code = one(s, h, c, i, to, through)?;
+            if code == 0 {
+                // fdintCLOSE_FILE_INFO: the program closes it. FALSE stops, and there is no program to run after it.
+                n.texts(s, [name, 0, 0])?;
+                n.file(s, to)?;
+                let r = n.send(s, 3, 0)?;
+                if is_none(s, r) || r & 0xFFFFFFFF == 0 { code = ABORTED; }
+            } else { s.call(function(s, h, CLOSE)?, &[to])?; }
+        }
+        guest_free(s, name);
+        i += 1;
+    }
+    for g in [n.at, through, next, disk].iter() { guest_free(s, *g); }
+    Ok(code)
+}
+fn one<S: Sys>(s: &S, h: u64, c: u64, i: u64, to: u64, through: u64) -> Answer {
+    if cab::goes_on(c, i) { return Ok(NO_CABINET); }
+    let kind = cab::kind(c, cab::folder(c, i)) & 15;
+    if kind != 0 && kind != 1 && kind != 3 { return Ok(BAD_KIND); }
+    let mut done = 0u64;
+    while done < cab::size(c, i) {
+        let Some((at, n)) = cab::part(s, c, i, done) else { return Ok(CORRUPT); };
+        let n = least(n, PIECE);
+        copy(s.span(through, n, WRITE)?, at, n);
+        if s.call(function(s, h, WRITE_IT)?, &[to, through, n])? & 0xFFFFFFFF != n { return Ok(TARGET); }
+        done += n;
+    }
+    Ok(0)
+}

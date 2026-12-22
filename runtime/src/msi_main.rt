@@ -1,0 +1,284 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Installing and removing packages: MsiInstallProduct and its kin, and msiexec.exe, whose command line is that of the
+//! page "Command-Line Options". Whoever calls does the work itself: there is no service that does it for others.
+
+use crate::effects::*;
+use crate::msi::{self, BAD_PARAMETER, text_in};
+use crate::msi_db::{self as db, NOTHING};
+use crate::msi_product as product;
+use crate::msi_run::*;
+use crate::own::{Buffer, Wide, ascii, give_back, keep_wide};
+use crate::shellapi::{guest_free, guest_text};
+use crate::state::*;
+use crate::text;
+
+/// Installs a package, or what its properties say. `level` is how much of a window it has.
+pub fn package<S: Sys>(s: &S, path: Wide, line: Wide, level: u64, parent: u64) -> Answer {
+    let m = msi::record_of(s);
+    let old = (peek(m + msi::M_LEVEL), peek(m + msi::M_SESSION));
+    let d = match db::open(s, crate::path::full(s, path), 0) { Ok(d) => d, Err(e) => return Ok(match e { 2 | 3 | 5 | 32 | 110 => 1619, 1620 => 1620, _ => 1620 }) };
+    poke(m + msi::M_LEVEL, level);
+    let begun = begin(s, d, line)?;
+    poke(m + msi::M_LEVEL, old.0);
+    let x = match begun { Ok(x) => x, Err(e) => return Ok(e) };
+    poke(x + X_PARENT, parent);
+    let code = of(s, x, b"ProductCode");
+    let full = db::path(d);
+    put(s, x, b"DATABASE", full);
+    put(s, x, b"OriginalDatabase", full);
+    let there = product::installed(s, code);
+    if there {
+        // Another package of the same product, without a word on what to do with the one that is there.
+        let had = product::value(s, code, ascii(s, b"PackageCode")).unwrap_or(NOTHING);
+        if !text::same(had, of(s, x, b"PackageCode")) && of(s, x, b"REINSTALL").count + of(s, x, b"REMOVE").count == 0 { free(s, x); return Ok(1638); }
+        // The files come from where the package was.
+        if let Some(w) = product::value(s, code, ascii(s, b"InstallSource")) { if text::same(product::value(s, code, ascii(s, b"LocalPackage")).unwrap_or(NOTHING), full) { put(s, x, b"SourceDir", w); put(s, x, b"SOURCEDIR", w); } }
+    } else if of(s, x, b"REMOVE").count != 0 && of(s, x, b"ADDLOCAL").count == 0 && parent == 0 { free(s, x); return Ok(1605); }
+    poke(m + msi::M_SESSION, x);
+    let empty = record(s, &[NOTHING, NOTHING]);
+    message(s, x, INITIALIZE, empty)?;
+    let r = action_run(s, x, ascii(s, b"INSTALL"))?;
+    message(s, x, TERMINATE, empty)?;
+    crate::msi_rec::free(s, empty);
+    crate::msi_ui::ended(s, x)?;
+    poke(m + msi::M_SESSION, old.1);
+    let mut b = Buffer::new(s);
+    b.ascii(b"The installation ended with ");
+    b.number(r, true);
+    log_line(s, x, b.done())?;
+    let mut r = r;
+    if r == 0 && peek(x + X_MODE) >> REBOOT_AT_END as u32 & 1 != 0 { r = 3010; }
+    if peek(x + X_HANDLE) != 0 { let _ = msi::close(s, peek(x + X_HANDLE))?; } else { free(s, x); }
+    Ok(r)
+}
+/// The same of an installed product, by its code.
+pub fn configure<S: Sys>(s: &S, code: Wide, line: Wide, level: u64, parent: u64) -> Answer {
+    if !product::is_code(code) { return Ok(BAD_PARAMETER); }
+    if !product::installed(s, code) { return Ok(1605); }
+    let path = product::value(s, code, ascii(s, b"LocalPackage")).unwrap_or(NOTHING);
+    if !crate::msi_search::exists(s, path) { return Ok(1612); }
+    package(s, path, line, level, parent)
+}
+fn level<S: Sys>(s: &S) -> u64 { peek(msi::record_of(s) + msi::M_LEVEL) }
+
+pub fn MsiInstallProductW<S: Sys>(s: &S, path: u64, line: u64) -> Answer { if path == 0 { return Ok(BAD_PARAMETER); } let (p, l) = (text_in(s, path, false)?, text_in(s, line, false)?); package(s, p, l, level(s), 0) }
+pub fn MsiInstallProductA<S: Sys>(s: &S, path: u64, line: u64) -> Answer { if path == 0 { return Ok(BAD_PARAMETER); } let (p, l) = (text_in(s, path, true)?, text_in(s, line, true)?); package(s, p, l, level(s), 0) }
+fn configure_product<S: Sys>(s: &S, code: Wide, features: u64, state: u64, line: Wide) -> Answer {
+    let mut b = Buffer::new(s);
+    b.wide(line);
+    // INSTALLSTATE_ABSENT takes it away; INSTALLLEVEL_MAXIMUM is all of it.
+    if state & 0xFFFFFFFF == ABSENT { b.ascii(b" REMOVE=ALL"); }
+    else if features & 0xFFFFFFFF == 0xFFFF { b.ascii(b" ADDLOCAL=ALL"); }
+    else if !product::installed(s, code) { return Ok(1605); }
+    else if line.count == 0 { return Ok(0); }
+    configure(s, code, b.done(), level(s), 0)
+}
+pub fn MsiConfigureProductW<S: Sys>(s: &S, code: u64, features: u64, state: u64) -> Answer { let c = text_in(s, code, false)?; configure_product(s, c, features, state, NOTHING) }
+pub fn MsiConfigureProductA<S: Sys>(s: &S, code: u64, features: u64, state: u64) -> Answer { let c = text_in(s, code, true)?; configure_product(s, c, features, state, NOTHING) }
+pub fn MsiConfigureProductExW<S: Sys>(s: &S, code: u64, features: u64, state: u64, line: u64) -> Answer { let (c, l) = (text_in(s, code, false)?, text_in(s, line, false)?); configure_product(s, c, features, state, l) }
+pub fn MsiConfigureProductExA<S: Sys>(s: &S, code: u64, features: u64, state: u64, line: u64) -> Answer { let (c, l) = (text_in(s, code, true)?, text_in(s, line, true)?); configure_product(s, c, features, state, l) }
+fn features<S: Sys>(s: &S, code: Wide, name: Wide, property: &[u8], mode: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    b.ascii(property);
+    b.wide(name);
+    if mode != 0 {
+        b.ascii(b" REINSTALLMODE=");
+        // REINSTALLMODE_FILEMISSING and those after it.
+        for (i, c) in b"poedcamusv".iter().enumerate() { if mode >> (i + 1) as u32 & 1 != 0 { b.unit(*c as u64); } }
+    }
+    configure(s, code, b.done(), level(s), 0)
+}
+fn feature_state<S: Sys>(s: &S, c: Wide, f: Wide, state: u64) -> Answer { features(s, c, f, if state & 0xFFFFFFFF == ABSENT { b"REMOVE=" } else { b"ADDLOCAL=" }, 0) }
+pub fn MsiConfigureFeatureW<S: Sys>(s: &S, code: u64, name: u64, state: u64) -> Answer { let (c, f) = (text_in(s, code, false)?, text_in(s, name, false)?); feature_state(s, c, f, state) }
+pub fn MsiConfigureFeatureA<S: Sys>(s: &S, code: u64, name: u64, state: u64) -> Answer { let (c, f) = (text_in(s, code, true)?, text_in(s, name, true)?); feature_state(s, c, f, state) }
+pub fn MsiReinstallProductW<S: Sys>(s: &S, code: u64, mode: u64) -> Answer { let c = text_in(s, code, false)?; features(s, c, ascii(s, b"ALL"), b"REINSTALL=", mode & 0xFFFF) }
+pub fn MsiReinstallProductA<S: Sys>(s: &S, code: u64, mode: u64) -> Answer { let c = text_in(s, code, true)?; features(s, c, ascii(s, b"ALL"), b"REINSTALL=", mode & 0xFFFF) }
+pub fn MsiReinstallFeatureW<S: Sys>(s: &S, code: u64, name: u64, mode: u64) -> Answer { let (c, f) = (text_in(s, code, false)?, text_in(s, name, false)?); features(s, c, f, b"REINSTALL=", mode & 0xFFFF) }
+pub fn MsiReinstallFeatureA<S: Sys>(s: &S, code: u64, name: u64, mode: u64) -> Answer { let (c, f) = (text_in(s, code, true)?, text_in(s, name, true)?); features(s, c, f, b"REINSTALL=", mode & 0xFFFF) }
+
+/// MsiSetInternalUI: gives the level before. INSTALLUILEVEL_NOCHANGE 0 only asks, and 1 is the default, all of it.
+pub fn MsiSetInternalUI<S: Sys>(s: &S, level: u64, window: u64) -> Answer {
+    let m = msi::record_of(s);
+    let old = peek(m + msi::M_LEVEL);
+    let new = level & 0xFFFFFFFF;
+    if new & 7 > 5 { return Ok(0); }
+    if new != 0 { poke(m + msi::M_LEVEL, if new & 7 == 1 { new | 5 } else { new }); }
+    if window != 0 { let was = peek(m + msi::M_WINDOW); poke(m + msi::M_WINDOW, s.rp(window)?); s.wp(window, was)?; }
+    Ok(old)
+}
+fn outside<S: Sys>(s: &S, function: u64, filter: u64, context: u64, how: u64) -> u64 {
+    let m = msi::record_of(s);
+    let old = peek(m + msi::M_OUTSIDE);
+    poke(m + msi::M_OUTSIDE, function);
+    poke(m + msi::M_FILTER, filter & 0xFFFFFFFF);
+    poke(m + msi::M_CONTEXT, context);
+    poke(m + msi::M_NARROW, how);
+    old
+}
+pub fn MsiSetExternalUIW<S: Sys>(s: &S, function: u64, filter: u64, context: u64) -> Answer { Ok(outside(s, function, filter, context, 0)) }
+pub fn MsiSetExternalUIA<S: Sys>(s: &S, function: u64, filter: u64, context: u64) -> Answer { Ok(outside(s, function, filter, context, 1)) }
+pub fn MsiSetExternalUIRecord<S: Sys>(s: &S, function: u64, filter: u64, context: u64, old: u64) -> Answer { let was = outside(s, function, filter, context, 2); if old != 0 { s.wp(old, was)?; } Ok(0) }
+fn enable_log<S: Sys>(s: &S, mode: u64, path: Wide, how: u64) -> Answer {
+    let m = msi::record_of(s);
+    if peek(m + msi::M_LOG) != 0 { crate::object::close(s, peek(m + msi::M_LOG) - 1); poke(m + msi::M_LOG, 0); }
+    if path.count == 0 { return Ok(0); }
+    // INSTALLLOGATTRIBUTES_APPEND 1. A new log is UTF-16 and begins with its mark.
+    let append = how & 1 != 0;
+    let h = crate::k_files::create_file(s, crate::path::full(s, path), if append { 4 } else { 0x40000000 }, 3, if append { 4 } else { 2 }, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(1622); }
+    poke(m + msi::M_LOG, h + 1);
+    poke(m + msi::M_LOG_MODE, mode & 0xFFFFFFFF);
+    if !append { if let Ok(o) = crate::k_files::file_of(s, h) { let b = crate::own::scratch(s, 8); poke16(b, 0xFEFF); let _ = crate::file::write(s, o, b, 2, None); } }
+    Ok(0)
+}
+pub fn MsiEnableLogW<S: Sys>(s: &S, mode: u64, path: u64, how: u64) -> Answer { let w = text_in(s, path, false)?; enable_log(s, mode, w, how) }
+pub fn MsiEnableLogA<S: Sys>(s: &S, mode: u64, path: u64, how: u64) -> Answer { let w = text_in(s, path, true)?; enable_log(s, mode, w, how) }
+
+/// Transactions of several packages. Partial: each package is still done or undone by itself.
+pub fn MsiBeginTransactionW<S: Sys>(s: &S, _name: u64, _attributes: u64, handle: u64, event: u64) -> Answer {
+    if handle == 0 || event == 0 { return Ok(BAD_PARAMETER); }
+    s.w32(handle, 0)?;
+    let e = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?;
+    s.wp(event, e)?;
+    Ok(0)
+}
+pub fn MsiBeginTransactionA<S: Sys>(s: &S, name: u64, attributes: u64, handle: u64, event: u64) -> Answer { MsiBeginTransactionW(s, name, attributes, handle, event) }
+pub fn MsiEndTransaction<S: Sys>(_s: &S, _state: u64) -> Answer { Ok(0) }
+pub fn MsiJoinTransaction<S: Sys>(s: &S, _handle: u64, _attributes: u64, event: u64) -> Answer { if event != 0 { let e = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?; s.wp(event, e)?; } Ok(0) }
+/// Patches aren't applied: ERROR_PATCH_PACKAGE_UNSUPPORTED.
+pub fn MsiApplyPatchW<S: Sys>(_s: &S, _patch: u64, _package: u64, _kind: u64, _line: u64) -> Answer { Ok(1637) }
+pub fn MsiApplyPatchA<S: Sys>(_s: &S, _patch: u64, _package: u64, _kind: u64, _line: u64) -> Answer { Ok(1637) }
+pub fn MsiApplyMultiplePatchesW<S: Sys>(_s: &S, _patches: u64, _code: u64, _line: u64) -> Answer { Ok(1637) }
+pub fn MsiApplyMultiplePatchesA<S: Sys>(_s: &S, _patches: u64, _code: u64, _line: u64) -> Answer { Ok(1637) }
+pub fn MsiRemovePatchesW<S: Sys>(_s: &S, _patches: u64, _code: u64, _kind: u64, _line: u64) -> Answer { Ok(1647) }
+pub fn MsiRemovePatchesA<S: Sys>(_s: &S, _patches: u64, _code: u64, _kind: u64, _line: u64) -> Answer { Ok(1647) }
+pub fn MsiDetermineApplicablePatchesW<S: Sys>(_s: &S, _package: u64, _count: u64, _list: u64) -> Answer { Ok(1637) }
+pub fn MsiDetermineApplicablePatchesA<S: Sys>(_s: &S, _package: u64, _count: u64, _list: u64) -> Answer { Ok(1637) }
+pub fn MsiDeterminePatchSequenceW<S: Sys>(_s: &S, _code: u64, _user: u64, _context: u64, _count: u64, _list: u64) -> Answer { Ok(1637) }
+pub fn MsiDeterminePatchSequenceA<S: Sys>(_s: &S, _code: u64, _user: u64, _context: u64, _count: u64, _list: u64) -> Answer { Ok(1637) }
+pub fn MsiExtractPatchXMLDataW<S: Sys>(_s: &S, _patch: u64, _reserved: u64, _to: u64, _size: u64) -> Answer { Ok(1637) }
+pub fn MsiExtractPatchXMLDataA<S: Sys>(_s: &S, _patch: u64, _reserved: u64, _to: u64, _size: u64) -> Answer { Ok(1637) }
+
+// msiexec.exe.
+
+/// The next word of a command line, without its quotes, and what is after it.
+pub fn word<S: Sys>(s: &S, w: Wide) -> (Wide, Wide) {
+    let mut i = 0u64;
+    while i < w.count && w.get(i) <= 32 { i += 1; }
+    let mut b = Buffer::new(s);
+    let mut quoted = false;
+    while i < w.count && (quoted || w.get(i) > 32) { if w.get(i) == 34 { quoted = !quoted; } else { b.unit(w.get(i)); } i += 1; }
+    (b.done(), w.from(i))
+}
+pub fn command_line<S: Sys>(s: &S) -> Wide { let p = s.p(PARAMETERS); word(s, Wide { at: peek(p + 0x78), count: peek16(p + 0x70) / 2 }).1 }
+fn is_any(w: Wide, list: &[&[u8]]) -> bool { for t in list.iter() { if w.count == t.len() as u64 { let mut same = true; for i in 0..w.count { if text::lower(w.get(i)) != t[i as usize] as u64 { same = false; } } if same { return true; } } } false }
+
+/// msiexec.exe's entry point.
+pub fn MsiExecStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let r = msiexec(s)?;
+    crate::process::exit(s, r)
+}
+fn msiexec<S: Sys>(s: &S) -> Answer {
+    let mut rest = command_line(s);
+    rest = Wide { at: keep_wide(rest).at, count: rest.count };
+    let m = msi::record_of(s);
+    let (mut what, mut mode) = (0u64, 0u64);
+    let mut target = NOTHING;
+    let mut line = Buffer::new(s);
+    let mut level = 5u64;
+    let mut repair = NOTHING;
+    loop {
+        while rest.count != 0 && rest.get(0) <= 32 { rest = rest.from(1); }
+        if rest.count == 0 { break; }
+        if rest.starts(b"-Embedding ") { return crate::msi_far::host(s, rest.from(11)); }
+        let (w, after) = word(s, rest);
+        let c = w.get(0);
+        if c != 47 && c != 45 {
+            // NAME=value as it stands, or the package without a switch before it.
+            let raw = rest.first(rest.count - after.count);
+            if w.find(61) < w.count {
+                line.unit(32);
+                // "NAME=value" in quotes as a whole.
+                if rest.get(0) == 34 { let k = w.find(61); line.wide(w.first(k + 1)); line.unit(34); line.wide(w.from(k + 1)); line.unit(34); } else { line.wide(raw); }
+            } else if target.count == 0 { target = w; } else { return usage(s, level); }
+            rest = after;
+            continue;
+        }
+        let mut t = w.from(1);
+        let c = text::lower(t.get(0));
+        rest = after;
+        if is_any(t, &[b"quiet"]) { level = 2; continue; }
+        if is_any(t, &[b"passive"]) { level = 3; continue; }
+        if is_any(t, &[b"norestart", b"promptrestart", b"forcerestart"]) { if text::lower(t.get(0)) == 110 { line.ascii(b" REBOOT=ReallySuppress"); } continue; }
+        if is_any(t, &[b"uninstall"]) { t = ascii(s, b"x"); }
+        if is_any(t, &[b"package"]) { t = ascii(s, b"i"); }
+        if is_any(t, &[b"log"]) { t = ascii(s, b"l*"); }
+        if is_any(t, &[b"help", b"?", b"h"]) { return usage(s, level); }
+        let c = if t.count == 1 { text::lower(t.get(0)) } else { c };
+        match c {
+            // q, qn, qb, qr, qf, with + - ! for boxes that this one doesn't show.
+            113 => { level = match text::lower(t.get(1)) { 98 => 3, 114 => 4, 102 => 5, _ => 2 }; }
+            108 => { let (file, more) = word(s, rest); rest = more; let code = enable_log(s, 0xFFFFFFFF, file, if t.find(43) < t.count { 1 } else { 0 })?; if code != 0 { return Ok(code); } }
+            105 | 120 | 97 | 102 | 121 | 122 | 106 | 112 => {
+                what = c;
+                if c == 102 { repair = Wide { at: keep_wide(t.from(1)).at, count: t.count - 1 }; }
+                // The package may be right behind the switch, as in /I{code}.
+                if t.count > 1 && c != 102 && c != 106 { target = t.from(1); } else { let (w, more) = word(s, rest); target = w; rest = more; }
+            }
+            // An instance or a transform beside it: MSINEWINSTANCE and TRANSFORMS as properties.
+            110 | 116 => { let (_, more) = word(s, rest); rest = more; mode |= 1; }
+            _ => return usage(s, level),
+        }
+    }
+    if target.count == 0 { return usage(s, level); }
+    let target = keep_wide(target);
+    if what == 121 || what == 122 { return register(s, target, what == 121); }
+    if what == 97 || what == 106 || what == 112 { say(s, level, b"This option of Windows Installer isn't there.")?; return Ok(1639); }
+    if what == 120 {
+        if level == 5 && !confirm(s)? { return Ok(USER_EXIT); }
+        // The removal has no dialogs of the package's own.
+        level = least(level, 3);
+        line.ascii(b" REMOVE=ALL");
+    }
+    if what == 102 { line.ascii(b" REINSTALL=ALL REINSTALLMODE="); if repair.count == 0 { line.ascii(b"omus"); } else { line.wide(repair); } }
+    let line = line.done();
+    poke(m + msi::M_LEVEL, level);
+    let code = if product::is_code(target) { configure(s, target, line, level, 0)? } else {
+        // For a removal by the package its product is what counts.
+        package(s, target, line, level, 0)?
+    };
+    match code {
+        1605 => say(s, level, b"This action is only valid for products that are currently installed.")?,
+        1619 => say(s, level, b"This installation package could not be opened. Verify that the package exists and that you can access it, or contact the application vendor to verify that this is a valid Windows Installer package.")?,
+        1620 => say(s, level, b"This installation package could not be opened. Contact the application vendor to verify that this is a valid Windows Installer package.")?,
+        1633 => say(s, level, b"This installation package is not supported by this processor type. Contact your product vendor.")?,
+        1638 => say(s, level, b"Another version of this product is already installed. Installation of this version cannot continue.")?,
+        _ => {}
+    }
+    enable_log(s, 0, NOTHING, 0)?;
+    Ok(code)
+}
+fn box_of<S: Sys>(s: &S, words: &[u8], kind: u64) -> Answer {
+    let g = [guest_text(s, ascii(s, words)), guest_text(s, ascii(s, b"Windows Installer"))];
+    let r = crate::user::MessageBoxW(s, 0, g[0], g[1], kind);
+    for at in g.iter() { guest_free(s, *at); }
+    r
+}
+fn say<S: Sys>(s: &S, level: u64, words: &[u8]) -> Result<(), Fault> { if level > 2 { box_of(s, words, 0x40)?; } Ok(()) }
+fn confirm<S: Sys>(s: &S) -> Result<bool, Fault> { Ok(box_of(s, b"Are you sure you want to uninstall this product?", 0x24)? == 6) }
+fn usage<S: Sys>(s: &S, level: u64) -> Answer {
+    say(s, level, b"msiexec /Option <Required Parameter> [Optional Parameter]\n\n/i <package or product code>: installs or configures\n/x <package or product code>: removes\n/f[p|o|e|d|c|a|u|m|s|v] <product code>: repairs\n/q[n|b|r|f], /quiet, /passive: how much is shown\n/l[*][+] <file>: a log\n/norestart\nNAME=value: properties")?;
+    Ok(1639)
+}
+/// /y and /z: DllRegisterServer and DllUnregisterServer of a DLL.
+fn register<S: Sys>(s: &S, path: Wide, make: bool) -> Answer {
+    let _ = crate::apartment::CoInitializeEx(s, 0, 2);
+    let Ok(module) = crate::module::load(s, path)? else { return Ok(crate::rtl::last_error(s)); };
+    let name: &[u8] = if make { b"DllRegisterServer\0" } else { b"DllUnregisterServer\0" };
+    let mut b = Buffer::new(s);
+    b.text(name);
+    match crate::module::by_name(s, module, b.at, name.len() as u64 - 1, 0) { Ok(f) => Ok(s.call(f, &[])? & 0xFFFFFFFF), Err(_) => Ok(127) }
+}
+pub fn let_go(w: Wide) { give_back(w.at); }

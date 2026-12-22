@@ -47,7 +47,8 @@ Lrun:
     str x9, [x19, #THREAD_IN_GUEST]
     bl _mast_runtime_unlock
     mov x0, x19
-    mov x1, #0
+    // 0, for as long as it goes, or the number of instructions in 64-bit code of a 32-bit program.
+    ldr x1, [x19, #THREAD_GATE]
     bl _x86_run
     mov x20, x0
     bl _mast_runtime_lock
@@ -100,17 +101,11 @@ _mast_returned:
 Lnarrow:
     // 32-bit code leaves a function that Mast called by itself, with an exception or a longjmp: such runs are over when a
     // call comes from above where they began, further than a function's own arguments reach.
-    ldr x9, [x19, #THREAD_FRAME]
     ldr w12, [x19, #RSP]
-    mov x13, x9
-1:  ldp x10, x11, [x9, #RECORD_OUTER]
-    cbz x10, 2f
-    add x11, x11, #64
-    cmp x12, x11
-    b.ls 2f
-    mov x9, x10
-    b 1b
-2:  cmp x9, x13
+    mov x13, #64
+    bl Lleft
+    ldr x13, [x19, #THREAD_FRAME]
+    cmp x9, x13
     b.eq 3f
     bl Lover
 3:  mov x0, x19
@@ -154,10 +149,38 @@ Lstopped:
     // A translated block asks: the same as after a call of the API.
     cmp x0, #STOP_SAFEPOINT
     b.eq _mast_returned
+    cmp x0, #STOP_ENOUGH
+    b.eq _mast_returned
     mov x1, x0
     mov x0, x19
     bl _mast_stopped
     b Lrun
+
+// Finds the innermost run that isn't over, if the guest goes on at the stack pointer x12: x9 is its record. Those that
+// began x13 or more below it on the same stack are, and what they called with them. Runs that began on the stacks of
+// other fibers say nothing, nor does any if the program is on a stack that Windows doesn't know.
+Lleft:
+    ldr x9, [x19, #THREAD_FRAME]
+    ldr x14, [x19, #THREAD_STACK]
+    ldr x15, [x19, #THREAD_STACK + 8]
+    cmp x12, x14
+    b.lo 3f
+    cmp x12, x15
+    b.hi 3f
+    mov x10, x9
+1:  ldp x11, x17, [x10, #RECORD_OUTER]
+    cbz x11, 3f
+    cmp x17, x14
+    b.lo 2f
+    cmp x17, x15
+    b.hi 2f
+    add x17, x17, x13
+    cmp x12, x17
+    b.ls 3f
+    mov x9, x11
+2:  mov x10, x11
+    b 1b
+3:  ret
 
 Lover:
     // Goes back to the run whose record is in x9.
@@ -170,20 +193,29 @@ Lover:
     ret
 
 Ldone:
-    // In a 32-bit program the function that returned may be that of an outer run, if the inner ones were left.
-    ldr x10, [x19, #CPU_NARROW]
-    cbz x10, 3f
+    // The function that returned may be that of an outer run: if the inner ones were left, or began on other fibers. It is
+    // the outermost one that began below, on this stack.
     ldr x9, [x19, #THREAD_FRAME]
-    ldr w12, [x19, #RSP]
+    ldr x12, [x19, #RSP]
+    ldr x14, [x19, #THREAD_STACK]
+    ldr x15, [x19, #THREAD_STACK + 8]
+    cmp x12, x14
+    b.lo 3f
+    cmp x12, x15
+    b.hi 3f
     mov x13, x9
-1:  ldr x10, [x9, #RECORD_OUTER]
-    cbz x10, 2f
-    ldr x11, [x10, #RECORD_RSP]
-    cmp x12, x11
-    b.ls 2f
+    mov x10, x9
+1:  ldp x11, x17, [x10, #RECORD_OUTER]
+    cmp x17, x14
+    b.lo 2f
+    cmp x17, x15
+    b.hi 2f
+    cmp x12, x17
+    b.ls 4f
     mov x9, x10
-    b 1b
-2:  cmp x9, x13
+2:  mov x10, x11
+    cbnz x10, 1b
+4:  cmp x9, x13
     b.eq 3f
     bl Lover
 3:
@@ -273,15 +305,10 @@ _mast_thunk_missing:
 .globl _mast_resume_guest
 _mast_resume_guest:
     mov x19, x0
-    ldr x9, [x19, #THREAD_FRAME]
     ldr x12, [x19, #RSP]
-1:  ldp x10, x11, [x9, #RECORD_OUTER]
-    cbz x10, 2f
-    cmp x12, x11
-    b.ls 2f
-    mov x9, x10
-    b 1b
-2:  str x9, [x19, #THREAD_FRAME]
+    mov x13, #0
+    bl Lleft
+    str x9, [x19, #THREAD_FRAME]
     ldr x10, [x9, #RECORD_SCRATCH]
     str x10, [x19, #THREAD_SCRATCH]
     // Direct calls made inside the run are over with it.

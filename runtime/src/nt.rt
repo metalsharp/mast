@@ -659,12 +659,23 @@ pub fn NtFlushKey<S: Sys>(s: &S, handle: u64) -> Answer {
 
 /// Gives a structure of one size.
 fn whole<S: Sys>(s: &S, b: &Buffer<S>, to: u64, size: u64, got: u64) -> Answer {
-    s.want32(got, b.size)?;
-    if size < b.size { return Ok(INFO_LENGTH_MISMATCH); }
+    if size < b.size { s.want32(got, b.size)?; return Ok(INFO_LENGTH_MISMATCH); }
     s.give(to, b.at, b.size)?;
+    // The length comes last, also if it lies in the answer.
+    s.want32(got, b.size)?;
     Ok(SUCCESS)
 }
+/// How the queries look at where their answer goes, before anything else.
+/// A bad place for the answer or its length is found before a byte is written. Whether the answer's isn't aligned.
+pub fn misplaced<S: Sys>(s: &S, to: u64, size: u64, got: u64) -> Result<bool, Fault> {
+    let size = size & 0xFFFFFFFF;
+    if size != 0 && to & 3 != 0 { return Ok(true); }
+    if size != 0 { s.span(to, 1, WRITE)?; s.span(to + size - 1, 1, WRITE)?; }
+    if got != 0 { s.span(got, 4, WRITE)?; }
+    Ok(false)
+}
 pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    if misplaced(s, to, size, got)? { return Ok(DATATYPE_MISALIGNMENT); }
     let o = match object::get(s, handle, object::PROCESS_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let mut b = Buffer::new(s);
     let small = s.small(to);
@@ -685,7 +696,13 @@ pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64
         7 => word(&mut b, 0),
         // The PEB of a 32-bit program under 64-bit Windows, or 0.
         26 => word(&mut b, if s.narrow() { crate::narrow_process::peb(s) } else { 0 }),
-        30 => { s.want32(got, s.word(to))?; return Ok(0xC0000353); }
+        // ProcessDebugObjectHandle: no handle, how long one is, and STATUS_PORT_NOT_SET.
+        30 => {
+            if size & 0xFFFFFFFF != s.word(to) { return Ok(0xC0000004); }
+            s.wp(to, 0)?;
+            s.want32(got, s.word(to))?;
+            return Ok(0xC0000353);
+        }
         31 => b.u32(1),
         27 | 43 => {
             let path = module::full_path(module::nth(s, 0));
@@ -728,16 +745,21 @@ pub fn NtQueryInformationThread<S: Sys>(s: &S, handle: u64, class: u64, to: u64,
         }
         9 => word(&mut b, peek(module::nth(s, 0) + module::ENTRY)),
         12 => b.u32(1),
+        // ThreadHideFromDebugger, a byte.
+        17 => { if size & 0xFFFFFFFF != 1 { return Ok(0xC0000004); } b.byte(peek(o + object::HIDDEN)); }
         _ => return Ok(INVALID_INFO_CLASS),
     }
     whole(s, &b, to, size, got)
 }
-pub fn NtSetInformationThread<S: Sys>(s: &S, handle: u64, class: u64, _from: u64, _size: u64) -> Answer {
-    match object::get(s, handle, object::THREAD_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) }
+pub fn NtSetInformationThread<S: Sys>(s: &S, handle: u64, class: u64, _from: u64, size: u64) -> Answer {
+    let o = match object::get(s, handle, object::THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
+    // It has no value, and stays.
+    if class & 0xFFFFFFFF == 17 { if size & 0xFFFFFFFF != 0 { return Ok(0xC0000004); } poke(o + object::HIDDEN, 1); return Ok(SUCCESS); }
     // Priorities, affinity and hiding from a debugger: accepted.
     Ok(match class { 2 | 3 | 4 | 13 | 14 | 17 | 18 | 22 | 24 | 30 | 38 => SUCCESS, _ => INVALID_INFO_CLASS })
 }
 pub fn NtQuerySystemInformation<S: Sys>(s: &S, class: u64, to: u64, size: u64, got: u64) -> Answer {
+    if misplaced(s, to, size, got)? { return Ok(DATATYPE_MISALIGNMENT); }
     let mut b = Buffer::new(s);
     let small = s.small(to);
     let word = |b: &mut Buffer<S>, v: u64| { if small { b.u32(v); } else { b.u64(v); } };

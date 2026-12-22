@@ -1,0 +1,160 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Mailslots: a process makes one and reads the messages, others open `\\.\mailslot\name` and write them. One is served as a pipe
+//! of messages is, see `named_pipe`, by a name that no pipe has, and takes in all that connect to it: their messages wait in
+//! this process, in the order in which they are found.
+
+use crate::effects::*;
+use crate::k_base::{fail, refuse};
+use crate::k_files;
+use crate::named_pipe::{self, MAILSLOT, P_SERVER, P_SIZES, P_STATE, R_SOCKET, fill};
+use crate::object::{self, FILE};
+use crate::own::{Buffer, Wide, give_back, keep, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+
+// What a mailslot has, whose place its object keeps at P_SIZES.
+const M_LARGEST: u64 = 0;
+const M_TIMEOUT: u64 = 8;
+/// The oldest message: the next one, its size, and what it says.
+const M_FIRST: u64 = 16;
+/// Those who write: the next one and its descriptor.
+const M_WRITERS: u64 = 24;
+const M_SIZE_OF: u64 = 32;
+
+const FOREVER: u64 = 0xFFFFFFFF;
+/// How long it looks for one that connects before it looks at what those who did have written: 5 ms.
+const LOOK: u64 = 50000;
+
+/// The name of a mailslot without `\\.\mailslot\`. Partial: those of other computers, and of a domain, `\\*\mailslot\`, aren't there.
+fn slot_name(name: Wide) -> Option<Wide> { if name.starts(b"\\\\.\\mailslot\\") || name.starts(b"\\??\\mailslot\\") { Some(name.from(13)) } else { None } }
+/// The name that no pipe has.
+fn served_name<S: Sys>(s: &S, rest: Wide, whole: bool) -> Wide {
+    let mut b = Buffer::new(s);
+    if whole { b.ascii(b"\\\\.\\pipe\\"); }
+    b.ascii(b"mailslot\\");
+    b.wide(rest);
+    b.done()
+}
+fn create<S: Sys>(s: &S, name: Wide, largest: u64, timeout: u64, security: u64) -> Answer {
+    // ERROR_INVALID_NAME
+    let Some(rest) = slot_name(name) else { fail(s, 123)?; return Ok(NONE); };
+    if rest.count == 0 { fail(s, 123)?; return Ok(NONE); }
+    // FILE_FLAG_FIRST_PIPE_INSTANCE and PIPE_ACCESS_INBOUND, of messages that are read as such.
+    let h = match named_pipe::create(s, served_name(s, rest, true), 0x80001, 6, 1, 0, 0) {
+        Ok(h) => h,
+        // ERROR_ALREADY_EXISTS
+        Err(5) => { fail(s, 183)?; return Ok(NONE); }
+        Err(e) => { fail(s, e)?; return Ok(NONE); }
+    };
+    let Ok(o) = object::get(s, h, FILE) else { return Ok(NONE); };
+    let m = keep(M_SIZE_OF);
+    poke(m + M_LARGEST, largest & 0xFFFFFFFF);
+    poke(m + M_TIMEOUT, timeout & 0xFFFFFFFF);
+    poke(m + M_FIRST, 0);
+    poke(m + M_WRITERS, 0);
+    poke(o + P_SIZES, m);
+    poke(o + P_STATE, peek(o + P_STATE) | MAILSLOT);
+    set_last_error(s, 0);
+    k_files::inheritable(s, h, security)
+}
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+pub fn CreateMailslotW<S: Sys>(s: &S, name: u64, largest: u64, timeout: u64, security: u64) -> Answer { let w = s.wide(name)?; create(s, w, largest, timeout, security) }
+pub fn CreateMailslotA<S: Sys>(s: &S, name: u64, largest: u64, timeout: u64, security: u64) -> Answer { let w = crate::k_base::narrow_in(s, name)?; create(s, w, largest, timeout, security) }
+
+/// CreateFile on a mailslot's name: the end that writes. Some error of Win32 where there is none, and None for other names.
+pub fn open<S: Sys>(s: &S, name: Wide, access: u64, flags: u64) -> Option<Result<u64, u64>> {
+    let rest = slot_name(name)?;
+    Some(named_pipe::open(s, served_name(s, rest, false), access & !0x90000001 | if access & 0x10000000 != 0 { 0x40000000 } else { 0 }, flags & !0x40000000))
+}
+
+/// Takes in who connected and what they wrote.
+fn gather<S: Sys>(s: &S, o: u64) {
+    let (m, socket) = (peek(o + P_SIZES), peek(peek(o + P_SERVER) + R_SOCKET));
+    while s.readable(socket, 0) {
+        let Ok(fd) = s.take(socket) else { break; };
+        let w = keep(16);
+        poke(w + 8, fd);
+        poke(w, 0);
+        let mut at = m + M_WRITERS;
+        while peek(at) != 0 { at = peek(at); }
+        poke(at, w);
+    }
+    let mut at = m + M_WRITERS;
+    while peek(at) != 0 {
+        let w = peek(at);
+        let fd = peek(w + 8);
+        let mut open = true;
+        while open && s.readable(fd, 0) {
+            let header = scratch(s, 8);
+            poke(header, 0);
+            open = fill(s, fd, header, 4).unwrap_or(false);
+            if !open { break; }
+            let size = peek32(header);
+            let message = keep(16 + size);
+            poke(message, 0);
+            poke(message + 8, size);
+            if !fill(s, fd, message + 16, size).unwrap_or(false) { give_back(message); open = false; break; }
+            let mut last = m + M_FIRST;
+            while peek(last) != 0 { last = peek(last); }
+            poke(last, message);
+        }
+        if open { at = w; } else { s.close(fd); poke(at, peek(w)); give_back(w); }
+    }
+}
+/// ReadFile: a message whole, or ERROR_INSUFFICIENT_BUFFER, and then it stays. Partial: a read with an OVERLAPPED is waited for.
+pub fn read_file<S: Sys>(s: &S, o: u64, place: u64, room: u64, got: u64, overlapped: u64) -> Answer {
+    let m = peek(o + P_SIZES);
+    let (start, limit) = (s.ticks(), peek(m + M_TIMEOUT));
+    loop {
+        gather(s, o);
+        if peek(m + M_FIRST) != 0 { break; }
+        // ERROR_SEM_TIMEOUT
+        if limit != FOREVER && s.ticks() - start >= 10000 * limit { s.want32(got, 0)?; return fail(s, 121); }
+        s.readable(peek(peek(o + P_SERVER) + R_SOCKET), LOOK);
+    }
+    let message = peek(m + M_FIRST);
+    let size = peek(message + 8);
+    if size > room { s.want32(got, 0)?; return fail(s, 122); }
+    if size != 0 { crate::own::copy(place, message + 16, size); }
+    poke(m + M_FIRST, peek(message));
+    give_back(message);
+    k_files::finished(s, o, overlapped, SUCCESS, size)?;
+    s.want32(got, size)?;
+    Ok(1)
+}
+pub fn GetMailslotInfo<S: Sys>(s: &S, h: u64, largest: u64, next: u64, count: u64, timeout: u64) -> Answer {
+    let o = match object::get(s, h, FILE) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if !is_slot(o) { return refuse(s, INVALID_HANDLE); }
+    gather(s, o);
+    let m = peek(o + P_SIZES);
+    let (mut n, mut at) = (0u64, peek(m + M_FIRST));
+    // MAILSLOT_NO_MESSAGE
+    let size = if at == 0 { 0xFFFFFFFF } else { peek(at + 8) };
+    while at != 0 { n += 1; at = peek(at); }
+    s.want32(largest, peek(m + M_LARGEST))?;
+    s.want32(next, size)?;
+    s.want32(count, n)?;
+    s.want32(timeout, peek(m + M_TIMEOUT))?;
+    Ok(1)
+}
+pub fn SetMailslotInfo<S: Sys>(s: &S, h: u64, timeout: u64) -> Answer {
+    let o = match object::get(s, h, FILE) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if !is_slot(o) { return refuse(s, INVALID_HANDLE); }
+    poke(peek(o + P_SIZES) + M_TIMEOUT, timeout & 0xFFFFFFFF);
+    Ok(1)
+}
+fn is_slot(o: u64) -> bool { peek(o + crate::file::DEVICE) == crate::path::PIPE_DEVICE && peek(o + P_STATE) & MAILSLOT != 0 }
+/// When a mailslot's object goes.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    let m = peek(o + P_SIZES);
+    if m == 0 { return; }
+    poke(o + P_SIZES, 0);
+    let mut w = peek(m + M_WRITERS);
+    while w != 0 { let next = peek(w); s.close(peek(w + 8)); give_back(w); w = next; }
+    let mut at = peek(m + M_FIRST);
+    while at != 0 { let next = peek(at); give_back(at); at = next; }
+    give_back(m);
+}

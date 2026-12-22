@@ -1,0 +1,571 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a rich edit control holds: its text, the format of each character and paragraph, and the changes that can
+//! be undone.
+//!
+//! The text is one buffer of UTF-16. Beside it are two arrays of 16-bit numbers, one for each unit of the text: the
+//! number of its character format and that of its paragraph's. Formats are kept once each, in two tables of
+//! CHARFORMAT2W and PARAFORMAT2. A paragraph's format is the one of the character that ends it. After the text comes
+//! one unit more, the end of the last paragraph, which has formats and isn't counted in the length.
+//!
+//! A paragraph ends with CR, as from Rich Edit 2.0 on, or with CR LF in the class RICHEDIT of version 1.0. A line
+//! break inside a paragraph is VT. Every change goes through `change`, which keeps what was there.
+
+use crate::effects::*;
+use crate::own::{Wide, copy, fill, give_back, keep, same, scratch};
+use crate::state::*;
+
+// The control's record.
+pub const R_TEXT: u64 = 0;
+pub const R_CHARS: u64 = 8;
+pub const R_PARAS: u64 = 16;
+pub const R_LEN: u64 = 24;
+pub const R_ROOM: u64 = 32;
+pub const R_ANCHOR: u64 = 40;
+pub const R_CARET: u64 = 48;
+pub const R_LIMIT: u64 = 56;
+pub const R_FLAGS: u64 = 64;
+/// EM_SETEVENTMASK's.
+pub const R_MASK: u64 = 72;
+pub const R_MODIFIED: u64 = 80;
+/// The tables of formats, with how many each has and has room for.
+pub const R_CF: u64 = 88;
+pub const R_CF_COUNT: u64 = 96;
+pub const R_CF_ROOM: u64 = 104;
+pub const R_PF: u64 = 112;
+pub const R_PF_COUNT: u64 = 120;
+pub const R_PF_ROOM: u64 = 128;
+/// One more than the format that the next typed character gets, or 0 for that of the text before it.
+pub const R_INSERT: u64 = 136;
+/// The changes to undo and to redo, the newest first, and the group that the next ones belong to.
+pub const R_UNDO: u64 = 144;
+pub const R_REDO: u64 = 152;
+pub const R_UNDO_LIMIT: u64 = 160;
+pub const R_GROUP: u64 = 168;
+pub const R_RUN: u64 = 176;
+/// The lines, see `richview`; the height of them all and the width of the widest.
+pub const R_LINES: u64 = 184;
+pub const R_LINE_COUNT: u64 = 192;
+pub const R_LINE_ROOM: u64 = 200;
+pub const R_HEIGHT: u64 = 208;
+pub const R_WIDEST: u64 = 216;
+/// How far it is scrolled, in pixels, and where Up and Down aim across.
+pub const R_X: u64 = 224;
+pub const R_Y: u64 = 232;
+pub const R_GOAL: u64 = 240;
+pub const R_BACK: u64 = 248;
+pub const R_ZOOM: u64 = 256;
+pub const R_ZOOM_OF: u64 = 264;
+/// EM_SETTARGETDEVICE's: 0 to wrap at the window, 1 not to wrap, or the width in twips.
+pub const R_TARGET: u64 = 272;
+pub const R_RECT_SET: u64 = 280;
+pub const R_RL: u64 = 288;
+pub const R_RT: u64 = 296;
+pub const R_RR: u64 = 304;
+pub const R_RB: u64 = 312;
+pub const R_LEFT: u64 = 320;
+pub const R_RIGHT: u64 = 328;
+/// Which class the window is of, see `rich`.
+pub const R_KIND: u64 = 336;
+/// EM_SETOLECALLBACK's object, the objects in the text, and the control's own COM object, see `richcom`.
+pub const R_CALLBACK: u64 = 344;
+pub const R_OBJECTS: u64 = 352;
+pub const R_COM: u64 = 360;
+pub const R_FROZEN: u64 = 368;
+pub const R_TAB: u64 = 376;
+pub const R_LANG: u64 = 384;
+pub const R_STYLES: u64 = 392;
+pub const R_TYPOGRAPHY: u64 = 400;
+pub const R_WORD_PROC: u64 = 408;
+pub const R_WORD_PROC_EX: u64 = 416;
+/// The selection that EN_SELCHANGE last told, and the height that EN_REQUESTRESIZE did.
+pub const R_TOLD_A: u64 = 424;
+pub const R_TOLD_B: u64 = 432;
+pub const R_ASKED: u64 = 440;
+pub const R_CARET_HEIGHT: u64 = 448;
+/// The last double click: when, and where.
+pub const R_CLICK_TIME: u64 = 456;
+pub const R_CLICK_AT: u64 = 464;
+/// The word or paragraph that a drag goes on from.
+pub const R_DRAG_A: u64 = 472;
+pub const R_DRAG_B: u64 = 480;
+pub const R_BIDI: u64 = 488;
+pub const R_IME: u64 = 496;
+pub const R_SIZE: u64 = 512;
+
+// R_FLAGS.
+pub const F_FOCUS: u64 = 1;
+pub const F_SELECTING: u64 = 2;
+/// The window had these bars when it was made, so that they are shown and hidden with the text's size.
+pub const F_VBAR: u64 = 4;
+pub const F_HBAR: u64 = 8;
+pub const F_URLS: u64 = 0x10;
+/// TM_PLAINTEXT: all of the text has one format.
+pub const F_PLAIN: u64 = 0x20;
+pub const F_HIDE: u64 = 0x40;
+/// In EN_CHANGE, which isn't sent again for what its handler changes.
+pub const F_TELLING: u64 = 0x80;
+pub const F_NUMBERED: u64 = 0x100;
+pub const F_NO_UNDO: u64 = 0x200;
+/// A drag selects words, or paragraphs.
+pub const F_WORDS: u64 = 0x400;
+pub const F_PARAGRAPHS: u64 = 0x800;
+/// Paragraphs end with CR LF, and messages have ANSI text: the class RICHEDIT, and that with RichEdit20A.
+pub const F_PAIRS: u64 = 0x1000;
+pub const F_ANSI: u64 = 0x2000;
+
+// A character format: CHARFORMAT2W as C++ lays it out, then what drawing needs of it.
+pub const CF_MASK: u64 = 4;
+pub const CF_EFFECTS: u64 = 8;
+pub const CF_HEIGHT: u64 = 12;
+pub const CF_OFFSET: u64 = 16;
+pub const CF_COLOR: u64 = 20;
+pub const CF_CHARSET: u64 = 24;
+pub const CF_PITCH: u64 = 25;
+pub const CF_FACE: u64 = 26;
+pub const CF_WEIGHT: u64 = 92;
+pub const CF_SPACING: u64 = 94;
+pub const CF_BACK: u64 = 96;
+pub const CF_LCID: u64 = 100;
+pub const CF_STYLE: u64 = 108;
+pub const CF_KERNING: u64 = 110;
+pub const CF_UNDERLINE: u64 = 112;
+pub const CF_ANIMATION: u64 = 113;
+pub const CF_AUTHOR: u64 = 114;
+pub const CF_END: u64 = 116;
+/// The GDI font, its height and ascent in pixels, and how far above the line it sits.
+pub const CF_FONT: u64 = 120;
+pub const CF_PIXELS: u64 = 128;
+pub const CF_ASCENT: u64 = 136;
+pub const CF_RISE: u64 = 144;
+pub const CF_SIZE: u64 = 160;
+
+// CFE_ and CFM_.
+pub const BOLD: u64 = 1;
+pub const ITALIC: u64 = 2;
+pub const UNDERLINE: u64 = 4;
+pub const STRIKEOUT: u64 = 8;
+pub const PROTECTED: u64 = 0x10;
+pub const LINK: u64 = 0x20;
+pub const SMALLCAPS: u64 = 0x40;
+pub const ALLCAPS: u64 = 0x80;
+pub const HIDDEN: u64 = 0x100;
+pub const SUBSCRIPT: u64 = 0x10000;
+pub const SUPERSCRIPT: u64 = 0x20000;
+pub const AUTOBACK: u64 = 0x4000000;
+pub const AUTOCOLOR: u64 = 0x40000000;
+/// Mast's own among the effects: EM_AUTOURLDETECT found the link.
+pub const FOUND_LINK: u64 = 0x80000000;
+/// The effects that programs see, and those with a mask of the same number.
+pub const EFFECTS: u64 = 0x44037FFF;
+pub const CFM_SIZE: u64 = 0x80000000;
+pub const CFM_COLOR: u64 = 0x40000000;
+pub const CFM_FACE: u64 = 0x20000000;
+pub const CFM_OFFSET: u64 = 0x10000000;
+pub const CFM_CHARSET: u64 = 0x8000000;
+pub const CFM_BACKCOLOR: u64 = 0x4000000;
+pub const CFM_LCID: u64 = 0x2000000;
+pub const CFM_UNDERLINETYPE: u64 = 0x800000;
+pub const CFM_WEIGHT: u64 = 0x400000;
+pub const CFM_SPACING: u64 = 0x200000;
+pub const CFM_KERNING: u64 = 0x100000;
+pub const CFM_STYLE: u64 = 0x80000;
+pub const CFM_ANIMATION: u64 = 0x40000;
+pub const CFM_REVAUTHOR: u64 = 0x8000;
+
+// A paragraph format: PARAFORMAT2.
+pub const PF_MASK: u64 = 4;
+pub const PF_NUMBERING: u64 = 8;
+pub const PF_EFFECTS: u64 = 10;
+pub const PF_START: u64 = 12;
+pub const PF_RIGHT: u64 = 16;
+pub const PF_OFFSET: u64 = 20;
+pub const PF_ALIGN: u64 = 24;
+pub const PF_TAB_COUNT: u64 = 26;
+pub const PF_TABS: u64 = 28;
+pub const PF_BEFORE: u64 = 156;
+pub const PF_AFTER: u64 = 160;
+pub const PF_SPACING: u64 = 164;
+pub const PF_STYLE: u64 = 168;
+pub const PF_RULE: u64 = 170;
+pub const PF_OUTLINE: u64 = 171;
+pub const PF_SHADE_WEIGHT: u64 = 172;
+pub const PF_SHADE_STYLE: u64 = 174;
+pub const PF_NUMBER_START: u64 = 176;
+pub const PF_NUMBER_STYLE: u64 = 178;
+pub const PF_NUMBER_TAB: u64 = 180;
+pub const PF_BORDER_SPACE: u64 = 182;
+pub const PF_BORDER_WIDTH: u64 = 184;
+pub const PF_BORDERS: u64 = 186;
+pub const PF_END: u64 = 188;
+pub const PF_SIZE: u64 = 192;
+
+// A change that can be undone: at R_UNDO or R_REDO.
+const U_NEXT: u64 = 0;
+const U_GROUP: u64 = 8;
+const U_AT: u64 = 16;
+/// How many units are there now in the place of those that were.
+const U_NOW: u64 = 24;
+const U_COUNT: u64 = 32;
+pub const U_KIND: u64 = 40;
+const U_ANCHOR: u64 = 48;
+const U_CARET: u64 = 56;
+const U_DATA: u64 = 64;
+
+// UNDONAMEID, and with it which changes make one group.
+pub const UID_UNKNOWN: u64 = 0;
+pub const UID_TYPING: u64 = 1;
+pub const UID_DELETE: u64 = 2;
+pub const UID_CUT: u64 = 4;
+pub const UID_PASTE: u64 = 5;
+
+pub fn len(e: u64) -> u64 { peek(e + R_LEN) }
+pub fn ch(e: u64, i: u64) -> u64 { peek16(peek(e + R_TEXT) + 2 * i) }
+pub fn char_index(e: u64, i: u64) -> u64 { peek16(peek(e + R_CHARS) + 2 * i) }
+pub fn para_index(e: u64, i: u64) -> u64 { peek16(peek(e + R_PARAS) + 2 * i) }
+/// The record of a character format, and of a paragraph format, by its number.
+pub fn cf(e: u64, i: u64) -> u64 { peek(e + R_CF) + CF_SIZE * i }
+pub fn pf(e: u64, i: u64) -> u64 { peek(e + R_PF) + PF_SIZE * i }
+pub fn has(e: u64, flag: u64) -> bool { peek(e + R_FLAGS) & flag != 0 }
+pub fn flag(e: u64, flag: u64, on: bool) { let f = peek(e + R_FLAGS); poke(e + R_FLAGS, if on { f | flag } else { f & !flag }); }
+pub fn sel(e: u64) -> (u64, u64) {
+    let (a, c) = (peek(e + R_ANCHOR), peek(e + R_CARET));
+    if a < c { (a, c) } else { (c, a) }
+}
+
+/// A new control's record, with no text and formats of no more than their sizes.
+pub fn make() -> u64 {
+    let e = keep(R_SIZE);
+    let room = 64u64;
+    poke(e + R_TEXT, keep(2 * room));
+    poke(e + R_CHARS, keep(2 * room));
+    poke(e + R_PARAS, keep(2 * room));
+    poke(e + R_ROOM, room);
+    poke(e + R_CF, keep(8 * CF_SIZE));
+    poke(e + R_CF_ROOM, 8);
+    poke(e + R_CF_COUNT, 1);
+    poke(e + R_PF, keep(8 * PF_SIZE));
+    poke(e + R_PF_ROOM, 8);
+    poke(e + R_PF_COUNT, 1);
+    let c = cf(e, 0);
+    poke32(c + CF_EFFECTS, AUTOCOLOR | AUTOBACK);
+    poke32(c + CF_HEIGHT, 180);
+    poke16(c + CF_WEIGHT, 400);
+    poke32(c + CF_LCID, 0x409);
+    plain_paragraph(pf(e, 0));
+    poke(e + R_UNDO_LIMIT, 100);
+    e
+}
+/// A paragraph format as \pard has it.
+pub fn plain_paragraph(p: u64) { fill(p, 0, PF_SIZE); poke16(p + PF_ALIGN, 1); }
+/// What the record holds goes back, and the record.
+pub fn drop_all<S: Sys>(s: &S, e: u64) {
+    forget(e, R_UNDO);
+    forget(e, R_REDO);
+    drop_fonts(s, e);
+    give_back(peek(e + R_TEXT));
+    give_back(peek(e + R_CHARS));
+    give_back(peek(e + R_PARAS));
+    give_back(peek(e + R_CF));
+    give_back(peek(e + R_PF));
+    if peek(e + R_LINES) != 0 { give_back(peek(e + R_LINES)); }
+    give_back(e);
+}
+/// The GDI fonts of all formats go, as for another zoom; drawing makes them again.
+pub fn drop_fonts<S: Sys>(s: &S, e: u64) {
+    let mut i = 0u64;
+    while i < peek(e + R_CF_COUNT) {
+        let f = peek(cf(e, i) + CF_FONT);
+        if f != 0 { let _ = crate::gdi::DeleteObject(s, f); poke(cf(e, i) + CF_FONT, 0); }
+        i += 1;
+    }
+}
+
+// The tables of formats.
+
+/// The number of a format in a table, which takes it in if it isn't there.
+fn number_in(e: u64, table: u64, size: u64, end: u64, record: u64) -> u64 {
+    let n = peek(e + table + 8);
+    let mut i = 0u64;
+    while i < n { if same(peek(e + table) + size * i + 8, record + 8, end - 8) { return i; } i += 1; }
+    if n >= 0xFFFF { return 0; }
+    if n == peek(e + table + 16) {
+        let more = keep(2 * n * size);
+        copy(more, peek(e + table), n * size);
+        give_back(peek(e + table));
+        poke(e + table, more);
+        poke(e + table + 16, 2 * n);
+    }
+    let to = peek(e + table) + size * n;
+    fill(to, 0, size);
+    copy(to + 8, record + 8, end - 8);
+    poke(e + table + 8, n + 1);
+    n
+}
+pub fn char_number(e: u64, record: u64) -> u64 { number_in(e, R_CF, CF_SIZE, CF_END, record) }
+pub fn para_number(e: u64, record: u64) -> u64 { number_in(e, R_PF, PF_SIZE, PF_END, record) }
+
+// Changing the text.
+
+fn reserve(e: u64, cells: u64) {
+    if cells <= peek(e + R_ROOM) { return; }
+    let mut room = peek(e + R_ROOM);
+    while room < cells { room = room * 2; }
+    let n = len(e) + 1;
+    for field in [R_TEXT, R_CHARS, R_PARAS].iter() {
+        let more = keep(2 * room);
+        copy(more, peek(e + *field), 2 * n);
+        give_back(peek(e + *field));
+        poke(e + *field, more);
+    }
+    poke(e + R_ROOM, room);
+}
+/// Puts `count` units in the place of `gone`. The unit after the text may be one of them, if there is another for it.
+fn splice(e: u64, at: u64, gone: u64, from: u64, count: u64) {
+    let cells = len(e) + 1;
+    reserve(e, cells - gone + count);
+    let mut k = 0u64;
+    for field in [R_TEXT, R_CHARS, R_PARAS].iter() {
+        let base = peek(e + *field);
+        if gone != count { copy(base + 2 * (at + count), base + 2 * (at + gone), 2 * (cells - at - gone)); }
+        copy(base + 2 * at, from + 2 * count * k, 2 * count);
+        k += 1;
+    }
+    poke(e + R_LEN, cells - gone + count - 1);
+}
+/// Keeps what is in a place that is about to change, in the list of changes to undo or to redo.
+fn remember(e: u64, list: u64, at: u64, count: u64, now: u64, group: u64, kind: u64) {
+    let u = keep(U_DATA + 6 * count);
+    poke(u + U_NEXT, peek(e + list));
+    poke(u + U_GROUP, group);
+    poke(u + U_AT, at);
+    poke(u + U_NOW, now);
+    poke(u + U_COUNT, count);
+    poke(u + U_KIND, kind);
+    poke(u + U_ANCHOR, peek(e + R_ANCHOR));
+    poke(u + U_CARET, peek(e + R_CARET));
+    copy(u + U_DATA, peek(e + R_TEXT) + 2 * at, 2 * count);
+    copy(u + U_DATA + 2 * count, peek(e + R_CHARS) + 2 * at, 2 * count);
+    copy(u + U_DATA + 4 * count, peek(e + R_PARAS) + 2 * at, 2 * count);
+    poke(e + list, u);
+}
+/// Empties a list of changes.
+pub fn forget(e: u64, list: u64) {
+    let mut u = peek(e + list);
+    while u != 0 { let next = peek(u + U_NEXT); give_back(u); u = next; }
+    poke(e + list, 0);
+}
+/// The changes that follow are undone together. Those of one run, such as typing, join the group before them.
+pub fn begin(e: u64, kind: u64, run: bool) {
+    if run && peek(e + R_RUN) == kind + 1 { return; }
+    poke(e + R_GROUP, peek(e + R_GROUP) + 1);
+    poke(e + R_RUN, if run { kind + 1 } else { 0 });
+    trim(e);
+}
+/// No more groups than EM_SETUNDOLIMIT allows, with the one that begins.
+fn trim(e: u64) {
+    let most = peek(e + R_UNDO_LIMIT);
+    let mut u = peek(e + R_UNDO);
+    let (mut groups, mut last) = (1u64, 0u64);
+    let mut before = 0u64;
+    while u != 0 {
+        if peek(u + U_GROUP) != last { groups += 1; last = peek(u + U_GROUP); }
+        if groups > most {
+            if before == 0 { poke(e + R_UNDO, 0); } else { poke(before + U_NEXT, 0); }
+            while u != 0 { let next = peek(u + U_NEXT); give_back(u); u = next; }
+            return;
+        }
+        before = u;
+        u = peek(u + U_NEXT);
+    }
+}
+/// Puts `count` units with their formats in the place of `gone`: the text, then the numbers of the characters'
+/// formats, then those of the paragraphs', one array after the other.
+pub fn change(e: u64, at: u64, gone: u64, from: u64, count: u64, kind: u64) {
+    if !has(e, F_NO_UNDO) && peek(e + R_UNDO_LIMIT) != 0 {
+        let u = peek(e + R_UNDO);
+        // Typed text goes on where it was.
+        if gone == 0 && u != 0 && kind == UID_TYPING && peek(u + U_KIND) == kind && peek(u + U_GROUP) == peek(e + R_GROUP) && peek(u + U_AT) + peek(u + U_NOW) == at {
+            poke(u + U_NOW, peek(u + U_NOW) + count);
+        } else { remember(e, R_UNDO, at, gone, count, peek(e + R_GROUP), kind); }
+        forget(e, R_REDO);
+    }
+    splice(e, at, gone, from, count);
+}
+/// The same with text of one format.
+pub fn put<S: Sys>(s: &S, e: u64, at: u64, gone: u64, t: Wide, c: u64, p: u64, kind: u64) {
+    let from = cells(s, t.count);
+    copy(from, t.at, 2 * t.count);
+    let mut i = 0u64;
+    while i < t.count { poke16(from + 2 * (t.count + i), c); poke16(from + 2 * (2 * t.count + i), p); i += 1; }
+    change(e, at, gone, from, t.count, kind);
+}
+/// Room for `count` units as `change` takes them.
+pub fn cells<S: Sys>(s: &S, count: u64) -> u64 { scratch(s, 6 * count + 8) }
+/// A copy of units with their formats as `change` takes them.
+pub fn cells_of<S: Sys>(s: &S, e: u64, at: u64, count: u64) -> u64 {
+    let to = cells(s, count);
+    copy(to, peek(e + R_TEXT) + 2 * at, 2 * count);
+    copy(to + 2 * count, peek(e + R_CHARS) + 2 * at, 2 * count);
+    copy(to + 4 * count, peek(e + R_PARAS) + 2 * at, 2 * count);
+    to
+}
+/// Undoes the newest group of changes, or redoes one. What kind it was, or None without any.
+pub fn step_back(e: u64, redo: bool) -> Option<u64> {
+    let (list, other) = if redo { (R_REDO, R_UNDO) } else { (R_UNDO, R_REDO) };
+    let first = peek(e + list);
+    if first == 0 { return None; }
+    let (group, kind) = (peek(first + U_GROUP), peek(first + U_KIND));
+    loop {
+        let u = peek(e + list);
+        if u == 0 || peek(u + U_GROUP) != group { break; }
+        let (at, now, count) = (peek(u + U_AT), peek(u + U_NOW), peek(u + U_COUNT));
+        remember(e, other, at, now, count, group, peek(u + U_KIND));
+        splice(e, at, now, u + U_DATA, count);
+        // Where the selection was before the change; after a redo, behind what came back.
+        poke(e + R_ANCHOR, if redo { at + count } else { peek(u + U_ANCHOR) });
+        poke(e + R_CARET, if redo { at + count } else { peek(u + U_CARET) });
+        poke(e + list, peek(u + U_NEXT));
+        give_back(u);
+    }
+    let n = len(e);
+    poke(e + R_ANCHOR, least(peek(e + R_ANCHOR), n));
+    poke(e + R_CARET, least(peek(e + R_CARET), n));
+    poke(e + R_RUN, 0);
+    poke(e + R_INSERT, 0);
+    Some(kind)
+}
+pub fn newest_kind(e: u64, list: u64) -> u64 { let u = peek(e + list); if u == 0 { 0 } else { peek(u + U_KIND) } }
+
+// Paragraphs.
+
+/// How many units end the paragraph here: 0 if none does.
+pub fn break_at(e: u64, i: u64) -> u64 {
+    if i >= len(e) { return 0; }
+    let c = ch(e, i);
+    if c == 13 { if i + 1 < len(e) && ch(e, i + 1) == 10 { 2 } else { 1 } } else if c == 10 { 1 } else { 0 }
+}
+/// Where the paragraph with this place in it begins.
+pub fn para_start(e: u64, i: u64) -> u64 {
+    let mut k = least(i, len(e));
+    // Between a CR and its LF.
+    if k > 0 && k < len(e) && ch(e, k) == 10 && ch(e, k - 1) == 13 { k -= 1; }
+    while k > 0 && ch(e, k - 1) != 13 && ch(e, k - 1) != 10 { k -= 1; }
+    k
+}
+/// Where its text ends, before what ends the paragraph.
+pub fn para_end(e: u64, i: u64) -> u64 {
+    let mut k = i;
+    if k > 0 && k < len(e) && ch(e, k) == 10 && ch(e, k - 1) == 13 { return k - 1; }
+    while k < len(e) && ch(e, k) != 13 && ch(e, k) != 10 { k += 1; }
+    k
+}
+/// The format of the paragraph with this place in it.
+pub fn para_format(e: u64, i: u64) -> u64 { para_index(e, para_end(e, i)) }
+/// The format that text put here gets: that of the character before it in its paragraph, or else of the one after.
+pub fn insert_format(e: u64, i: u64) -> u64 {
+    if peek(e + R_INSERT) != 0 { return peek(e + R_INSERT) - 1; }
+    let at = if i > 0 && ch(e, i - 1) != 13 && ch(e, i - 1) != 10 { i - 1 } else { i };
+    let k = char_index(e, at);
+    // Text beside a link that was found, or a hidden or protected one, isn't a part of it.
+    let r = cf(e, k);
+    if peek32(r + CF_EFFECTS) & (FOUND_LINK | PROTECTED) == 0 { return k; }
+    without(e, k, FOUND_LINK | PROTECTED | if peek32(r + CF_EFFECTS) & FOUND_LINK != 0 { LINK } else { 0 })
+}
+/// The number of a format like another without some effects.
+pub fn without(e: u64, k: u64, effects: u64) -> u64 { with_effects(e, k, effects, 0) }
+pub fn with_effects(e: u64, k: u64, off: u64, on: u64) -> u64 {
+    let r = keep(CF_SIZE);
+    copy(r, cf(e, k), CF_END);
+    poke32(r + CF_EFFECTS, peek32(r + CF_EFFECTS) & !off | on);
+    let n = char_number(e, r);
+    give_back(r);
+    n
+}
+
+/// Text as the control keeps it: what ends its lines made CR, or CR LF in version 1.0, and no zeros.
+pub fn normal<S: Sys>(s: &S, e: u64, t: Wide) -> Wide {
+    let pairs = has(e, F_PAIRS);
+    let to = scratch(s, 4 * t.count + 4);
+    let (mut n, mut i) = (0u64, 0u64);
+    while i < t.count {
+        let c = t.get(i);
+        i += 1;
+        if c == 0 { continue; }
+        if c == 13 || c == 10 {
+            // CR LF, and CR CR LF, which an edit control puts where it wrapped a line.
+            if c == 13 && t.get(i) == 13 && t.get(i + 1) == 10 { i += 2; } else if c == 13 && i < t.count && t.get(i) == 10 { i += 1; }
+            poke16(to + 2 * n, 13);
+            n += 1;
+            if pairs { poke16(to + 2 * n, 10); n += 1; }
+            continue;
+        }
+        poke16(to + 2 * n, c);
+        n += 1;
+    }
+    Wide { at: to, count: n }
+}
+/// The text from `a` to `b`, with CR LF at the ends of paragraphs if `pairs`, and without hidden text if `seen`.
+pub fn text_between<S: Sys>(s: &S, e: u64, a: u64, b: u64, pairs: bool, seen: bool) -> Wide {
+    let b = least(b, len(e));
+    if a >= b { return Wide { at: scratch(s, 8), count: 0 }; }
+    if (!pairs || has(e, F_PAIRS)) && !seen { return Wide { at: peek(e + R_TEXT) + 2 * a, count: b - a }; }
+    let to = scratch(s, 4 * (b - a) + 2);
+    let (mut n, mut i) = (0u64, a);
+    while i < b {
+        let c = ch(e, i);
+        if !(seen && peek32(cf(e, char_index(e, i)) + CF_EFFECTS) & HIDDEN != 0) {
+            poke16(to + 2 * n, c);
+            n += 1;
+            if c == 13 && pairs && ch(e, i + 1) != 10 { poke16(to + 2 * n, 10); n += 1; }
+        }
+        i += 1;
+    }
+    poke16(to + 2 * n, 0);
+    Wide { at: to, count: n }
+}
+/// How many paragraphs end between two places.
+pub fn breaks_between(e: u64, a: u64, b: u64) -> u64 {
+    let (mut n, mut i) = (0u64, a);
+    while i < b { if ch(e, i) == 13 { n += 1; } i += 1; }
+    n
+}
+
+// Words.
+
+/// 0 for space, 1 for the characters of a word, 2 for others.
+pub fn word_class(c: u64) -> u64 {
+    if c == 32 || c == 9 || c == 13 || c == 10 || c == 11 || c == 0xA0 || c == 0x3000 { return 0; }
+    // C1_ALPHA 0x100, C1_DIGIT 4.
+    if c == 95 || c == 39 || c == 0x2019 || crate::text::kind(c) & 0x104 != 0 { 1 } else { 2 }
+}
+pub fn word_left(e: u64, i: u64) -> u64 {
+    let mut k = i;
+    while k > 0 && word_class(ch(e, k - 1)) == 0 { k -= 1; }
+    if k == 0 { return 0; }
+    let c = word_class(ch(e, k - 1));
+    while k > 0 && word_class(ch(e, k - 1)) == c { k -= 1; }
+    k
+}
+pub fn word_right(e: u64, i: u64) -> u64 {
+    let n = len(e);
+    let mut k = i;
+    if k >= n { return n; }
+    let b = break_at(e, k);
+    if b != 0 { return k + b; }
+    let c = word_class(ch(e, k));
+    while k < n && c != 0 && word_class(ch(e, k)) == c { k += 1; }
+    while k < n && word_class(ch(e, k)) == 0 && break_at(e, k) == 0 { k += 1; }
+    k
+}
+/// The word at a place, with the space after it, as a double click selects it.
+pub fn word_at(e: u64, i: u64) -> (u64, u64) {
+    if i >= len(e) || break_at(e, i) != 0 {
+        return if i > para_start(e, i) { (word_left(e, i), i) } else { (i, i) };
+    }
+    let c = word_class(ch(e, i));
+    let mut a = i;
+    while a > 0 && word_class(ch(e, a - 1)) == c && ch(e, a - 1) != 13 && ch(e, a - 1) != 10 { a -= 1; }
+    (a, word_right(e, i))
+}

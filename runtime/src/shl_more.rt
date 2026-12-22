@@ -1,0 +1,993 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shlwapi's rarer functions for texts, paths and the registry. As in `shlwapi`, a unit of 1 is for the A forms and 2 for
+//! the W.
+
+use crate::effects::*;
+use crate::k_base::{bool_of, maybe_narrow, maybe_wide, narrow_in, put_narrow, put_wide};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::k_reg::{self, code};
+use crate::own::{Buffer, Wide, ascii, lower, scratch};
+use crate::registry;
+use crate::shlwapi::{attributes, ch, compact, compare, extension_at, find_last, find_text, give, is_unc, len, matches, name_start, pbrk, put, root_end, sep, signed_count, str_to_int_ex, take, up};
+use crate::state::*;
+use crate::text;
+
+const E_INVALIDARG: u64 = 0x80070057;
+const MAX_PATH: u64 = 260;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+fn text_in<S: Sys>(s: &S, at: u64, u: u64) -> Result<Wide, Fault> { if u == 1 { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+/// A text and its zero for a buffer that has room by its description.
+fn put_text<S: Sys>(s: &S, to: u64, w: Wide, u: u64) -> Result<(), Fault> {
+    if u == 2 { return s.give_wide(to, w); }
+    let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+    s.give(to, at, n)?;
+    s.w8(to + n, 0)
+}
+/// A text for a buffer of `room`: whether it fitted.
+fn put_room<S: Sys>(s: &S, to: u64, room: u64, w: Wide, u: u64) -> Result<bool, Fault> {
+    if room == 0 { return Ok(false); }
+    let n = if u == 1 { put_narrow(s, to, room, w)? } else { put_wide(s, to, room, w)? };
+    if n < room { return Ok(true); }
+    Ok(false)
+}
+
+// Texts.
+
+pub fn StrSpnA<S: Sys>(s: &S, at: u64, set: u64) -> Answer { if at == 0 || set == 0 { return Ok(0); } pbrk(s, at, set, 1, false) }
+pub fn StrCSpnA<S: Sys>(s: &S, at: u64, set: u64) -> Answer { if at == 0 || set == 0 { return Ok(0); } pbrk(s, at, set, 1, true) }
+pub fn StrPBrkA<S: Sys>(s: &S, at: u64, set: u64) -> Answer { if at == 0 || set == 0 { return Ok(0); } let i = pbrk(s, at, set, 1, true)?; Ok(if i < len(s, at, 1)? { at + i } else { 0 }) }
+fn span_folded<S: Sys>(s: &S, at: u64, set: u64, u: u64) -> Answer {
+    if at == 0 || set == 0 { return Ok(0); }
+    let (n, m) = (len(s, at, u)?, len(s, set, u)?);
+    let mut i = 0u64;
+    while i < n { let mut k = 0u64; while k < m { if up(ch(set, k, u)) == up(ch(at, i, u)) { return Ok(i); } k += 1; } i += 1; }
+    Ok(n)
+}
+pub fn StrCSpnIW<S: Sys>(s: &S, at: u64, set: u64) -> Answer { span_folded(s, at, set, 2) }
+pub fn StrCSpnIA<S: Sys>(s: &S, at: u64, set: u64) -> Answer { span_folded(s, at, set, 1) }
+pub fn StrRChrIA<S: Sys>(s: &S, at: u64, end: u64, c: u64) -> Answer { find_last(s, at, end, c, 1, true) }
+/// StrRStrI: the last place of a text before `end`.
+fn last_text<S: Sys>(s: &S, at: u64, end: u64, what: u64, u: u64, fold: bool) -> Answer {
+    if at == 0 || what == 0 { return Ok(0); }
+    let n = if end == 0 { len(s, at, u)? } else if end < at { 0 } else { (end - at) / u };
+    let m = len(s, what, u)?;
+    if m == 0 { return Ok(0); }
+    // A match begins before `end`; what follows the end may be a part of it.
+    let all = len(s, at, u)?;
+    let mut i = least(n, all);
+    while i > 0 {
+        i -= 1;
+        let mut k = 0u64;
+        while k < m && i + k < all { let (a, b) = (ch(at, i + k, u), ch(what, k, u)); if if fold { up(a) != up(b) } else { a != b } { break; } k += 1; }
+        if k == m { return Ok(at + u * i); }
+    }
+    Ok(0)
+}
+pub fn StrRStrIW<S: Sys>(s: &S, at: u64, end: u64, what: u64) -> Answer { last_text(s, at, end, what, 2, true) }
+pub fn StrRStrIA<S: Sys>(s: &S, at: u64, end: u64, what: u64) -> Answer { last_text(s, at, end, what, 1, true) }
+pub fn StrRStrW<S: Sys>(s: &S, at: u64, end: u64, what: u64) -> Answer { last_text(s, at, end, what, 2, false) }
+pub fn StrRStrA<S: Sys>(s: &S, at: u64, end: u64, what: u64) -> Answer { last_text(s, at, end, what, 1, false) }
+pub fn StrNCatA<S: Sys>(s: &S, to: u64, from: u64, room: u64) -> Answer {
+    let (n, m) = (len(s, to, 1)?, len(s, from, 1)?);
+    let k = least(m, signed_count(room));
+    if k != 0 { s.give(to + n, s.span(from, k, READ)?, k)?; }
+    s.w8(to + n + k, 0)?;
+    Ok(to)
+}
+pub fn StrToInt64ExA<S: Sys>(s: &S, at: u64, flags: u64, to: u64) -> Answer { str_to_int_ex(s, at, flags, to, 1, true) }
+fn first_of<S: Sys>(s: &S, at: u64, c: u64, most: u64, fold: bool) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = least(len(s, at, 2)?, most & 0xFFFFFFFF);
+    let c = c & 0xFFFF;
+    let mut i = 0u64;
+    while i < n { let x = ch(at, i, 2); if x == c || (fold && up(x) == up(c)) { return Ok(at + 2 * i); } i += 1; }
+    Ok(0)
+}
+pub fn StrChrNW<S: Sys>(s: &S, at: u64, c: u64, most: u64) -> Answer { first_of(s, at, c, most, false) }
+pub fn StrChrNIW<S: Sys>(s: &S, at: u64, c: u64, most: u64) -> Answer { first_of(s, at, c, most, true) }
+/// StrStrN: a match may only start within the first `most` characters.
+fn text_within<S: Sys>(s: &S, at: u64, what: u64, most: u64, fold: bool) -> Answer {
+    let r = find_text(s, at, what, 2, fold)?;
+    Ok(if r != 0 && (r - at) / 2 < most & 0xFFFFFFFF { r } else { 0 })
+}
+pub fn StrStrNW<S: Sys>(s: &S, at: u64, what: u64, most: u64) -> Answer { text_within(s, at, what, most, false) }
+pub fn StrStrNIW<S: Sys>(s: &S, at: u64, what: u64, most: u64) -> Answer { text_within(s, at, what, most, true) }
+/// StrCmpC and its kind: by the values of the units, and of the letters of ASCII without their case.
+fn by_value<S: Sys>(s: &S, a: u64, b: u64, most: u64, u: u64, fold: bool) -> Answer {
+    let mut i = 0u64;
+    while i < most {
+        let (x, y) = if u == 1 { (s.r8(a + i)?, s.r8(b + i)?) } else { (s.r16(a + 2 * i)?, s.r16(b + 2 * i)?) };
+        let (x, y) = if fold { (lower(x), lower(y)) } else { (x, y) };
+        if x != y { return Ok(x.wrapping_sub(y) & 0xFFFFFFFF); }
+        if x == 0 { break; }
+        i += 1;
+    }
+    Ok(0)
+}
+const ALL: u64 = 0x7FFFFFFF;
+pub fn StrCmpCW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { by_value(s, a, b, ALL, 2, false) }
+pub fn StrCmpCA<S: Sys>(s: &S, a: u64, b: u64) -> Answer { by_value(s, a, b, ALL, 1, false) }
+pub fn StrCmpICW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { by_value(s, a, b, ALL, 2, true) }
+pub fn StrCmpICA<S: Sys>(s: &S, a: u64, b: u64) -> Answer { by_value(s, a, b, ALL, 1, true) }
+pub fn StrCmpNCW<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { by_value(s, a, b, signed_count(n), 2, false) }
+pub fn StrCmpNCA<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { by_value(s, a, b, signed_count(n), 1, false) }
+pub fn StrCmpNICW<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { by_value(s, a, b, signed_count(n), 2, true) }
+pub fn StrCmpNICA<S: Sys>(s: &S, a: u64, b: u64, n: u64) -> Answer { by_value(s, a, b, signed_count(n), 1, true) }
+/// StrIsIntlEqual: whether the first `n` characters are the same, with their case if `exact`.
+pub fn StrIsIntlEqualW<S: Sys>(s: &S, exact: u64, a: u64, b: u64, n: u64) -> Answer { let r = compare(s, a, b, signed_count(n), 2, exact & 0xFFFFFFFF == 0)?; Ok(bool_of(r & 0xFFFFFFFF == 0)) }
+pub fn StrIsIntlEqualA<S: Sys>(s: &S, exact: u64, a: u64, b: u64, n: u64) -> Answer { let r = compare(s, a, b, signed_count(n), 1, exact & 0xFFFFFFFF == 0)?; Ok(bool_of(r & 0xFFFFFFFF == 0)) }
+/// ChrCmpI: 0 for the same letter.
+pub fn ChrCmpIW<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(bool_of(up(a & 0xFFFF) != up(b & 0xFFFF))) }
+pub fn ChrCmpIA<S: Sys>(s: &S, a: u64, b: u64) -> Answer { let f = |c: u64| -> u64 { let p = scratch(s, 2); poke8(p, c); poke8(p + 1, c >> 8); up(text::widen(s, text::ANSI, p, if c & 0xFF00 != 0 { 2 } else { 1 }).0.get(0)) }; Ok(bool_of(f(a & 0xFFFF) != f(b & 0xFFFF))) }
+pub fn IsCharSpaceW<S: Sys>(_s: &S, c: u64) -> Answer { let c = c & 0xFFFF; Ok(bool_of((c >= 9 && c <= 13) || c == 32 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A))) }
+pub fn IsCharSpaceA<S: Sys>(s: &S, c: u64) -> Answer { IsCharSpaceW(s, c & 0xFF) }
+/// StrCatChain: adds a text at a place of a buffer of `room`, and gives the place after it.
+pub fn StrCatChainW<S: Sys>(s: &S, to: u64, room: u64, at: u64, from: u64) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    let mut at = at & 0xFFFFFFFF;
+    if at == 0xFFFFFFFF { at = len(s, to, 2)?; }
+    if at >= room { return Ok(at); }
+    let w = maybe_wide(s, from)?;
+    let n = least(w.count, room - at - 1);
+    s.give_wide(to + 2 * at, w.first(n))?;
+    Ok(at + n)
+}
+/// StrFormatByteSizeEx: SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT 1 or _TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS 2. Partial:
+/// both cut the digits off.
+pub fn StrFormatByteSizeEx<S: Sys>(s: &S, size: u64, flags: u64, to: u64, room: u64) -> Answer {
+    if flags & 0xFFFFFFFF != 1 && flags & 0xFFFFFFFF != 2 { return Ok(E_INVALIDARG); }
+    if to == 0 || room & 0xFFFFFFFF == 0 { return Ok(E_INVALIDARG); }
+    crate::shlwapi::StrFormatByteSizeW(s, size, to, room)?;
+    Ok(0)
+}
+/// StrFromTimeInterval: ` 1 hr 14 min 10 sec`, of which only so many digits count, and the rest are 0 or left out.
+fn interval<S: Sys>(s: &S, to: u64, room: u64, time: u64, digits: u64, u: u64) -> Answer {
+    let all = (time & 0xFFFFFFFF) / 1000;
+    let mut left = if digits & 0x80000000 != 0 { 0 } else { digits & 0xFFFFFFFF };
+    let mut b = Buffer::new(s);
+    let (h, m, x) = (all / 3600, all / 60 % 60, all % 60);
+    let mut shown = false;
+    for i in 0..3u64 {
+        let (v, name): (u64, &[u8]) = match i { 0 => (h, b" hr"), 1 => (m, b" min"), _ => (x, b" sec") };
+        if left == 0 || (v == 0 && !(i == 2 && !shown)) { if shown && left > 0 { left -= least(left, 2); } continue; }
+        // How many digits it has, and what of them stays.
+        let mut size = 1u64;
+        let mut limit = 10u64;
+        while v >= limit { size += 1; limit *= 10; }
+        let mut cut = 1u64;
+        let mut k = left;
+        while k < size { cut *= 10; k += 1; }
+        b.unit(32);
+        b.number(v / cut * cut, true);
+        b.ascii(name);
+        left -= least(left, size);
+        shown = true;
+    }
+    let w = b.done();
+    if to == 0 { return Ok(w.count); }
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return Ok(0); }
+    let w = w.first(room - 1);
+    put_text(s, to, w, u)?;
+    Ok(w.count)
+}
+pub fn StrFromTimeIntervalW<S: Sys>(s: &S, to: u64, room: u64, time: u64, digits: u64) -> Answer { interval(s, to, room, time, digits, 2) }
+pub fn StrFromTimeIntervalA<S: Sys>(s: &S, to: u64, room: u64, time: u64, digits: u64) -> Answer { interval(s, to, room, time, digits, 1) }
+
+/// STRRET has its kind, and at a pointer's place STRRET_WSTR's 0 text, which is CoTaskMemAlloc's and goes, STRRET_OFFSET's 1
+/// place in the item, or STRRET_CSTR's 2 bytes.
+fn returned<S: Sys>(s: &S, from: u64, item: u64) -> Result<Option<Wide>, Fault> {
+    let at = s.part(from, 8, 4);
+    Ok(match s.r32(from)? {
+        0 => {
+            let p = s.rp(at)?;
+            if p == 0 { return Ok(None); }
+            let w = crate::own::keep_wide(s.wide(p)?);
+            crate::ole::CoTaskMemFree(s, p)?;
+            s.wp(at, 0)?;
+            Some(w)
+        }
+        1 => if item == 0 { None } else { Some(narrow_in(s, item + s.r32(at)?)?) },
+        2 => Some(narrow_in(s, at)?),
+        _ => None,
+    })
+}
+fn return_to<S: Sys>(s: &S, from: u64, item: u64, to: u64, room: u64, u: u64) -> Answer {
+    if from == 0 || to == 0 || room & 0xFFFFFFFF == 0 { return Ok(E_INVALIDARG); }
+    let Some(w) = returned(s, from, item)? else { return Ok(E_INVALIDARG); };
+    put_text(s, to, w.first((room & 0xFFFFFFFF) - 1), u)?;
+    // What doesn't fit is cut off: ERROR_INSUFFICIENT_BUFFER.
+    Ok(if w.count >= room & 0xFFFFFFFF { 0x8007007A } else { 0 })
+}
+pub fn StrRetToBufW<S: Sys>(s: &S, from: u64, item: u64, to: u64, room: u64) -> Answer { return_to(s, from, item, to, room, 2) }
+pub fn StrRetToBufA<S: Sys>(s: &S, from: u64, item: u64, to: u64, room: u64) -> Answer { return_to(s, from, item, to, room, 1) }
+fn return_new<S: Sys>(s: &S, from: u64, item: u64, to: u64, u: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let Some(w) = returned(s, from, item)? else { return Ok(E_INVALIDARG); };
+    let at = crate::ole::CoTaskMemAlloc(s, 3 * w.count + 2)?;
+    if at == 0 { return Ok(0x8007000E); }
+    put_text(s, at, w, u)?;
+    s.wp(to, at)?;
+    Ok(0)
+}
+pub fn StrRetToStrW<S: Sys>(s: &S, from: u64, item: u64, to: u64) -> Answer { return_new(s, from, item, to, 2) }
+pub fn StrRetToStrA<S: Sys>(s: &S, from: u64, item: u64, to: u64) -> Answer { return_new(s, from, item, to, 1) }
+pub fn StrRetToBSTR<S: Sys>(s: &S, from: u64, item: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let Some(w) = returned(s, from, item)? else { return Ok(E_INVALIDARG); };
+    let t = guest_wide(s, w)?;
+    let at = crate::ole::SysAllocStringLen(s, t, w.count)?;
+    free_guest(s, t);
+    s.wp(to, at)?;
+    Ok(if at == 0 { 0x8007000E } else { 0 })
+}
+/// SHAnsiToUnicode and its kind: a text for a buffer, cut to it, and how many units that are with the zero.
+fn copied<S: Sys>(s: &S, w: Wide, to: u64, room: u64, page: u64) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if to == 0 || room == 0 { return Ok(0); }
+    if page == 0 { let w = w.first(room - 1); s.give_wide(to, w)?; return Ok(w.count + 1); }
+    let mut k = least(w.count, room);
+    loop {
+        let (at, n, _) = text::narrow(s, page, w.first(k), 63);
+        if n < room { s.give(to, at, n)?; s.w8(to + n, 0)?; return Ok(n + 1); }
+        k -= 1;
+    }
+}
+pub fn SHAnsiToUnicode<S: Sys>(s: &S, from: u64, to: u64, room: u64) -> Answer { let w = maybe_narrow(s, from)?; copied(s, w, to, room, 0) }
+pub fn SHUnicodeToUnicode<S: Sys>(s: &S, from: u64, to: u64, room: u64) -> Answer { let w = maybe_wide(s, from)?; copied(s, w, to, room, 0) }
+pub fn SHUnicodeToAnsi<S: Sys>(s: &S, from: u64, to: u64, room: u64) -> Answer { let w = maybe_wide(s, from)?; copied(s, w, to, room, text::ANSI) }
+pub fn SHAnsiToAnsi<S: Sys>(s: &S, from: u64, to: u64, room: u64) -> Answer { let w = maybe_narrow(s, from)?; copied(s, w, to, room, text::ANSI) }
+
+// Paths.
+
+/// PathBuildRoot: `A:\` for 0.
+fn build_root<S: Sys>(s: &S, to: u64, drive: u64, u: u64) -> Answer {
+    let d = drive & 0xFFFFFFFF;
+    if d > 25 { return Ok(to); }
+    let mut b = Buffer::new(s);
+    b.unit(65 + d);
+    b.ascii(b":\\");
+    put_text(s, to, b.done(), u)?;
+    Ok(to)
+}
+pub fn PathBuildRootW<S: Sys>(s: &S, to: u64, drive: u64) -> Answer { build_root(s, to, drive, 2) }
+pub fn PathBuildRootA<S: Sys>(s: &S, to: u64, drive: u64) -> Answer { build_root(s, to, drive, 1) }
+/// How many units the common start of two paths has, up to a separator or an end.
+fn common(a: u64, n: u64, b: u64, m: u64, u: u64) -> u64 {
+    let (mut i, mut last) = (0u64, 0u64);
+    loop {
+        let (x, y) = (if i < n { ch(a, i, u) } else { 0 }, if i < m { ch(b, i, u) } else { 0 });
+        if (x == 0 || sep(x)) && (y == 0 || sep(y)) { last = i; }
+        if x == 0 || y == 0 || (up(x) != up(y) && !(sep(x) && sep(y))) { break; }
+        i += 1;
+    }
+    // A drive's root keeps its separator.
+    if last == 2 && ch(a, 1, u) == 58 && n > 2 && m > 2 { 3 } else { last }
+}
+fn common_prefix<S: Sys>(s: &S, a: u64, b: u64, to: u64, u: u64) -> Answer {
+    if a == 0 || b == 0 { return Ok(0); }
+    let ((x, n), (y, m)) = (take(s, a, u)?, take(s, b, u)?);
+    let k = common(x, n, y, m, u);
+    if to != 0 { give(s, to, x, k, u)?; }
+    Ok(k)
+}
+pub fn PathCommonPrefixW<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { common_prefix(s, a, b, to, 2) }
+pub fn PathCommonPrefixA<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { common_prefix(s, a, b, to, 1) }
+/// PathIsPrefix: whether the whole first path is a start of the second.
+fn is_prefix<S: Sys>(s: &S, a: u64, b: u64, u: u64) -> Answer {
+    if a == 0 || b == 0 { return Ok(0); }
+    let ((x, n), (y, m)) = (take(s, a, u)?, take(s, b, u)?);
+    let n = if n > 3 && sep(ch(x, n - 1, u)) { n - 1 } else { n };
+    Ok(bool_of(n != 0 && common(x, n, y, m, u) == n))
+}
+pub fn PathIsPrefixW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { is_prefix(s, a, b, 2) }
+pub fn PathIsPrefixA<S: Sys>(s: &S, a: u64, b: u64) -> Answer { is_prefix(s, a, b, 1) }
+fn same_root<S: Sys>(s: &S, a: u64, b: u64, u: u64) -> Answer {
+    if a == 0 || b == 0 { return Ok(0); }
+    let ((x, n), (y, m)) = (take(s, a, u)?, take(s, b, u)?);
+    let (r, t) = (root_end(x, n, u), root_end(y, m, u));
+    let r = if r > 3 && sep(ch(x, r - 1, u)) { r - 1 } else { r };
+    let t = if t > 3 && sep(ch(y, t - 1, u)) { t - 1 } else { t };
+    if r == 0 || r != t { return Ok(0); }
+    let mut i = 0u64;
+    while i < r { if up(ch(x, i, u)) != up(ch(y, i, u)) { return Ok(0); } i += 1; }
+    Ok(1)
+}
+pub fn PathIsSameRootW<S: Sys>(s: &S, a: u64, b: u64) -> Answer { same_root(s, a, b, 2) }
+pub fn PathIsSameRootA<S: Sys>(s: &S, a: u64, b: u64) -> Answer { same_root(s, a, b, 1) }
+/// How many separators follow the two of a path of a server: 0 for the server alone, 1 with a share.
+fn unc_depth<S: Sys>(s: &S, at: u64, want: u64, u: u64) -> Answer {
+    if at == 0 || is_unc(s, at, u)? & 0xFFFFFFFF == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let (mut i, mut k) = (2u64, 0u64);
+    while i < n { if ch(at, i, u) == 92 { k += 1; } i += 1; }
+    Ok(bool_of(k == want))
+}
+pub fn PathIsUNCServerW<S: Sys>(s: &S, at: u64) -> Answer { unc_depth(s, at, 0, 2) }
+pub fn PathIsUNCServerA<S: Sys>(s: &S, at: u64) -> Answer { unc_depth(s, at, 0, 1) }
+pub fn PathIsUNCServerShareW<S: Sys>(s: &S, at: u64) -> Answer { unc_depth(s, at, 1, 2) }
+pub fn PathIsUNCServerShareA<S: Sys>(s: &S, at: u64) -> Answer { unc_depth(s, at, 1, 1) }
+/// PathIsLFNFileSpec: whether a name is longer than 8.3's, or has a blank.
+fn long_name<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let n = len(s, at, u)?;
+    let (mut dot, mut blank, mut i) = (n, false, 0u64);
+    while i < n { let c = ch(at, i, u); if c == 32 { blank = true; } if c == 46 { if dot < n { return Ok(1); } dot = i; } i += 1; }
+    Ok(bool_of(blank || dot > 8 || (dot < n && n - dot - 1 > 3)))
+}
+pub fn PathIsLFNFileSpecW<S: Sys>(s: &S, at: u64) -> Answer { long_name(s, at, 2) }
+pub fn PathIsLFNFileSpecA<S: Sys>(s: &S, at: u64) -> Answer { long_name(s, at, 1) }
+/// PathIsSystemFolder: whether these attributes, or those of the file, have FILE_ATTRIBUTE_READONLY 1 or _SYSTEM 4.
+fn system_folder<S: Sys>(s: &S, at: u64, bits: u64, u: u64) -> Answer {
+    let a = if at != 0 { attributes(s, at, u)? } else { bits & 0xFFFFFFFF };
+    Ok(bool_of(a != 0xFFFFFFFF && a & 0x10 != 0 && a & 5 != 0))
+}
+pub fn PathIsSystemFolderW<S: Sys>(s: &S, at: u64, bits: u64) -> Answer { system_folder(s, at, bits, 2) }
+pub fn PathIsSystemFolderA<S: Sys>(s: &S, at: u64, bits: u64) -> Answer { system_folder(s, at, bits, 1) }
+fn make_system<S: Sys>(s: &S, at: u64, on: bool, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let a = attributes(s, at, u)?;
+    if a == 0xFFFFFFFF || a & 0x10 == 0 { return Ok(0); }
+    let a = (if on { a & !2 | 4 } else { a & !4 }) & !0x10;
+    if u == 1 { crate::k_files::SetFileAttributesA(s, at, a) } else { crate::k_files::SetFileAttributesW(s, at, a) }
+}
+pub fn PathMakeSystemFolderW<S: Sys>(s: &S, at: u64) -> Answer { make_system(s, at, true, 2) }
+pub fn PathMakeSystemFolderA<S: Sys>(s: &S, at: u64) -> Answer { make_system(s, at, true, 1) }
+pub fn PathUnmakeSystemFolderW<S: Sys>(s: &S, at: u64) -> Answer { make_system(s, at, false, 2) }
+pub fn PathUnmakeSystemFolderA<S: Sys>(s: &S, at: u64) -> Answer { make_system(s, at, false, 1) }
+/// PathIsContentType: what the registry has as the extension's `Content Type`.
+fn content_type<S: Sys>(s: &S, at: u64, kind: u64, u: u64) -> Answer {
+    if at == 0 || kind == 0 { return Ok(0); }
+    let (w, want) = (text_in(s, at, u)?, text_in(s, kind, u)?);
+    let dot = extension_at(w.at, w.count, 2);
+    if dot == w.count { return Ok(0); }
+    let Ok(base) = k_reg::node(s, 0x80000000, w.from(dot), 0) else { return Ok(0); };
+    let Ok(k) = registry::open(s, base, w.from(dot)) else { return Ok(0); };
+    match registry::get(k, ascii(s, b"Content Type")) {
+        Ok(v) => { let t = Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim(); Ok(bool_of(text::same(t, want))) }
+        Err(_) => Ok(0),
+    }
+}
+pub fn PathIsContentTypeW<S: Sys>(s: &S, at: u64, kind: u64) -> Answer { content_type(s, at, kind, 2) }
+pub fn PathIsContentTypeA<S: Sys>(s: &S, at: u64, kind: u64) -> Answer { content_type(s, at, kind, 1) }
+pub fn PathIsDirectoryEmptyA<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let p = guest_wide(s, narrow_in(s, at)?)?;
+    let r = crate::shlwapi::PathIsDirectoryEmptyW(s, p);
+    free_guest(s, p);
+    r
+}
+fn exists_with<S: Sys>(s: &S, at: u64, bits: u64, u: u64) -> Answer { if bits != 0 { s.w32(bits, 0xFFFFFFFF)?; } if at == 0 { return Ok(0); } let a = attributes(s, at, u)?; s.want32(bits, a)?; Ok(bool_of(a != 0xFFFFFFFF)) }
+pub fn PathFileExistsAndAttributesW<S: Sys>(s: &S, at: u64, bits: u64) -> Answer { exists_with(s, at, bits, 2) }
+pub fn PathFileExistsAndAttributesA<S: Sys>(s: &S, at: u64, bits: u64) -> Answer { exists_with(s, at, bits, 1) }
+fn there<S: Sys>(s: &S, w: Wide) -> Result<bool, Fault> { let p = guest_wide(s, w)?; let a = crate::k_files::GetFileAttributesW(s, p); free_guest(s, p); Ok(a? & 0xFFFFFFFF != 0xFFFFFFFF) }
+fn joined<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(folder);
+    if folder.count != 0 && !sep(folder.get(folder.count - 1)) { b.unit(92); }
+    b.wide(name);
+    b.done()
+}
+/// PathFindOnPath: a file's name in the folders of a list of pointers, then the system's, Windows' and those of PATH.
+fn find_on_path<S: Sys>(s: &S, at: u64, others: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let name = text_in(s, at, u)?;
+    let mut i = 0u64;
+    let word = s.word(others);
+    while others != 0 {
+        let p = s.rp(others + word * i)?;
+        if p == 0 { break; }
+        let w = joined(s, text_in(s, p, u)?, name);
+        if there(s, w)? { put_text(s, at, w, u)?; return Ok(1); }
+        i += 1;
+    }
+    for f in [&b"C:\\Windows\\System32"[..], &b"C:\\Windows"[..]].iter() {
+        let w = joined(s, ascii(s, *f), name);
+        if there(s, w)? { put_text(s, at, w, u)?; return Ok(1); }
+    }
+    let v = guest_wide(s, ascii(s, b"PATH"))?;
+    let room = crate::process::guest_keep(s, 0x10000);
+    let n = crate::k_base::GetEnvironmentVariableW(s, v, room, 0x8000)?;
+    let all = crate::own::keep_wide(s.units(room, if n < 0x8000 { n } else { 0 })?);
+    free_guest(s, v);
+    free_guest(s, room);
+    let mut rest = all;
+    while rest.count != 0 {
+        let one = rest.first(rest.find(59));
+        rest = rest.from(one.count + 1);
+        if one.count == 0 { continue; }
+        let w = joined(s, one, name);
+        if there(s, w)? { put_text(s, at, w, u)?; return Ok(1); }
+    }
+    Ok(0)
+}
+pub fn PathFindOnPathW<S: Sys>(s: &S, at: u64, others: u64) -> Answer { find_on_path(s, at, others, 2) }
+pub fn PathFindOnPathA<S: Sys>(s: &S, at: u64, others: u64) -> Answer { find_on_path(s, at, others, 1) }
+/// PathFindSuffixArray: which of a list of ends the path has, or null.
+fn find_suffix<S: Sys>(s: &S, at: u64, list: u64, count: u64, u: u64) -> Answer {
+    if at == 0 || list == 0 { return Ok(0); }
+    let w = text_in(s, at, u)?;
+    let word = s.word(list);
+    for i in 0..count & 0xFFFFFFFF {
+        let p = s.rp(list + word * i)?;
+        let e = text_in(s, p, u)?;
+        if e.count <= w.count && text::same(w.from(w.count - e.count), e) { return Ok(p); }
+    }
+    Ok(0)
+}
+pub fn PathFindSuffixArrayW<S: Sys>(s: &S, at: u64, list: u64, count: u64) -> Answer { find_suffix(s, at, list, count, 2) }
+pub fn PathFindSuffixArrayA<S: Sys>(s: &S, at: u64, list: u64, count: u64) -> Answer { find_suffix(s, at, list, count, 1) }
+/// PathMakePretty: a path all in capitals gets small letters, but for its first.
+fn pretty<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    let mut i = 0u64;
+    while i < n { if ch(w, i, u) >= 97 && ch(w, i, u) <= 122 { return Ok(0); } i += 1; }
+    i = 1;
+    while i < n { put(w, i, u, lower(ch(w, i, u))); i += 1; }
+    give(s, at, w, n, u)?;
+    Ok(1)
+}
+pub fn PathMakePrettyW<S: Sys>(s: &S, at: u64) -> Answer { pretty(s, at, 2) }
+pub fn PathMakePrettyA<S: Sys>(s: &S, at: u64) -> Answer { pretty(s, at, 1) }
+/// PathParseIconLocation: `file,3` is the file, and 3.
+fn icon_location<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    let (mut i, mut quoted, mut comma) = (0u64, false, n);
+    while i < n { let c = ch(w, i, u); if c == 34 { quoted = !quoted; } if c == 44 && !quoted { comma = i; break; } i += 1; }
+    let mut number = 0u64;
+    if comma < n {
+        i = comma + 1;
+        while i < n && ch(w, i, u) == 32 { i += 1; }
+        let minus = i < n && ch(w, i, u) == 45;
+        if minus { i += 1; }
+        while i < n && ch(w, i, u) >= 48 && ch(w, i, u) <= 57 { number = number * 10 + ch(w, i, u) - 48; i += 1; }
+        if minus { number = number.wrapping_neg(); }
+    }
+    let (mut a, mut b) = (0u64, comma);
+    while a < b && ch(w, a, u) == 32 { a += 1; }
+    while b > a && ch(w, b - 1, u) == 32 { b -= 1; }
+    if b > a + 1 && ch(w, a, u) == 34 && ch(w, b - 1, u) == 34 { a += 1; b -= 1; }
+    give(s, at, w + u * a, b - a, u)?;
+    Ok(number & 0xFFFFFFFF)
+}
+pub fn PathParseIconLocationW<S: Sys>(s: &S, at: u64) -> Answer { icon_location(s, at, 2) }
+pub fn PathParseIconLocationA<S: Sys>(s: &S, at: u64) -> Answer { icon_location(s, at, 1) }
+/// PathRelativePathTo: `..\` for each folder up from the first path, a file or with FILE_ATTRIBUTE_DIRECTORY 0x10 a folder,
+/// and then the rest of the second.
+fn relative_to<S: Sys>(s: &S, to: u64, from: u64, from_bits: u64, other: u64, other_bits: u64, u: u64) -> Answer {
+    if to == 0 || from == 0 || other == 0 { return Ok(0); }
+    let (a, b) = (text_in(s, from, u)?, text_in(s, other, u)?);
+    s.span(to, u, WRITE)?;
+    let start = if from_bits & 0x10 != 0 { a } else { let n = name_start(a.at, a.count, 2); a.first(if n > 0 { n - 1 } else { 0 }) };
+    let _ = other_bits;
+    let end = if start.count > 0 && sep(start.get(start.count - 1)) { start.first(start.count - 1) } else { start };
+    let k = common(end.at, end.count, b.at, b.count, 2);
+    if k == 0 { if u == 1 { s.w8(to, 0)?; } else { s.w16(to, 0)?; } return Ok(0); }
+    let mut out = Buffer::new(s);
+    let mut i = k;
+    let mut ups = 0u64;
+    // Each part of the first that the second hasn't.
+    if i < end.count && !sep(end.get(i)) { ups += 1; }
+    while i < end.count { if sep(end.get(i)) { ups += 1; } i += 1; }
+    let mut rest = b.from(k);
+    while sep(rest.get(0)) { rest = rest.from(1); }
+    if ups == 0 { out.unit(46); if rest.count != 0 { out.unit(92); } }
+    for j in 0..ups { out.ascii(b".."); if j + 1 < ups || rest.count != 0 { out.unit(92); } }
+    out.wide(rest);
+    let w = out.done();
+    if w.count >= MAX_PATH { return Ok(0); }
+    put_text(s, to, w, u)?;
+    Ok(1)
+}
+pub fn PathRelativePathToW<S: Sys>(s: &S, to: u64, from: u64, from_bits: u64, other: u64, other_bits: u64) -> Answer { relative_to(s, to, from, from_bits, other, other_bits, 2) }
+pub fn PathRelativePathToA<S: Sys>(s: &S, to: u64, from: u64, from_bits: u64, other: u64, other_bits: u64) -> Answer { relative_to(s, to, from, from_bits, other, other_bits, 1) }
+/// PathSearchAndQualify: a name alone is looked for on the path, and the rest is made whole.
+fn qualify<S: Sys>(s: &S, at: u64, to: u64, room: u64, u: u64) -> Answer {
+    if at == 0 || to == 0 { return Ok(0); }
+    let w = text_in(s, at, u)?;
+    let room = room & 0xFFFFFFFF;
+    let mut name = w;
+    let place = crate::process::guest_keep(s, 0x10000);
+    if place == 0 { return Ok(0); }
+    if w.find(92) == w.count && w.find(47) == w.count && w.find(58) == w.count {
+        s.give_wide(place, w)?;
+        if find_on_path(s, place, 0, 2)? != 0 { name = crate::own::keep_wide(s.wide(place)?); }
+    }
+    let from = guest_wide(s, name)?;
+    let n = crate::k_files::GetFullPathNameW(s, from, 0x8000, place, 0)?;
+    free_guest(s, from);
+    let mut good = false;
+    if n != 0 && n < 0x8000 { good = put_room(s, to, room, s.wide(place)?, u)?; }
+    free_guest(s, place);
+    Ok(bool_of(good))
+}
+pub fn PathSearchAndQualifyW<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer { qualify(s, at, to, room, 2) }
+pub fn PathSearchAndQualifyA<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer { qualify(s, at, to, room, 1) }
+/// PathUnExpandEnvStrings: the start of a path that a variable names becomes the variable.
+fn unexpand<S: Sys>(s: &S, at: u64, to: u64, room: u64, u: u64) -> Answer {
+    if at == 0 || to == 0 { return Ok(0); }
+    let w = text_in(s, at, u)?;
+    let place = crate::process::guest_keep(s, 0x2000);
+    if place == 0 { return Ok(0); }
+    for name in [&b"USERPROFILE"[..], &b"ALLUSERSPROFILE"[..], &b"ProgramFiles"[..], &b"SystemRoot"[..], &b"SystemDrive"[..]].iter() {
+        let v = guest_wide(s, ascii(s, *name))?;
+        let n = crate::k_base::GetEnvironmentVariableW(s, v, place, 0x1000)?;
+        free_guest(s, v);
+        if n == 0 || n >= 0x1000 || n > w.count { continue; }
+        let value = s.units(place, n)?;
+        if !text::same(w.first(n), value) || (n < w.count && !sep(w.get(n))) { continue; }
+        let mut b = Buffer::new(s);
+        b.unit(37);
+        b.ascii(*name);
+        b.unit(37);
+        b.wide(w.from(n));
+        let good = put_room(s, to, room & 0xFFFFFFFF, b.done(), u)?;
+        free_guest(s, place);
+        return Ok(bool_of(good));
+    }
+    free_guest(s, place);
+    Ok(0)
+}
+pub fn PathUnExpandEnvStringsW<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer { unexpand(s, at, to, room, 2) }
+pub fn PathUnExpandEnvStringsA<S: Sys>(s: &S, at: u64, to: u64, room: u64) -> Answer { unexpand(s, at, to, room, 1) }
+/// PathUndecorate: `a[5].txt` is `a.txt`.
+fn undecorate<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (w, n) = take(s, at, u)?;
+    let dot = extension_at(w, n, u);
+    if dot < 3 || ch(w, dot - 1, u) != 93 { return Ok(0); }
+    let mut i = dot - 1;
+    while i > 0 && ch(w, i - 1, u) >= 48 && ch(w, i - 1, u) <= 57 { i -= 1; }
+    if i == dot - 1 || i < 2 || ch(w, i - 1, u) != 91 || sep(ch(w, i - 2, u)) { return Ok(0); }
+    let gap = dot - (i - 1);
+    let mut k = dot;
+    while k < n { put(w, k - gap, u, ch(w, k, u)); k += 1; }
+    give(s, at, w, n - gap, u)?;
+    Ok(0)
+}
+pub fn PathUndecorateW<S: Sys>(s: &S, at: u64) -> Answer { undecorate(s, at, 2) }
+pub fn PathUndecorateA<S: Sys>(s: &S, at: u64) -> Answer { undecorate(s, at, 1) }
+/// PathMatchSpecEx: PMSF_NORMAL 0 is one pattern, PMSF_MULTIPLE 1 several between `;`, and PMSF_DONT_STRIP_SPACES 0x10000
+/// keeps the blanks before each. S_OK or S_FALSE.
+fn match_ex<S: Sys>(s: &S, file: u64, spec: u64, flags: u64, u: u64) -> Answer {
+    if file == 0 || spec == 0 { return Ok(E_INVALIDARG); }
+    let ((f, n), (p, m)) = (take(s, file, u)?, take(s, spec, u)?);
+    let mut i = 0u64;
+    while i <= m {
+        let mut end = i;
+        while end < m && !(ch(p, end, u) == 59 && flags & 1 != 0) { end += 1; }
+        if flags & 0x10000 == 0 { while i < end && ch(p, i, u) == 32 { i += 1; } }
+        if end > i && matches(f, n, p + u * i, end - i, u) { return Ok(0); }
+        i = end + 1;
+    }
+    Ok(1)
+}
+pub fn PathMatchSpecExW<S: Sys>(s: &S, file: u64, spec: u64, flags: u64) -> Answer { match_ex(s, file, spec, flags, 2) }
+pub fn PathMatchSpecExA<S: Sys>(s: &S, file: u64, spec: u64, flags: u64) -> Answer { match_ex(s, file, spec, flags, 1) }
+/// PathCompactPath: as much of a path as `width` pixels of the context's font hold.
+fn compact_to<S: Sys>(s: &S, dc: u64, at: u64, width: u64, u: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let (whole, n) = take(s, at, u)?;
+    let from = crate::process::guest_keep(s, u * (n + 1));
+    let to = crate::process::guest_keep(s, u * (n + 1));
+    let size = crate::process::guest_keep(s, 8);
+    if from == 0 || to == 0 || size == 0 { return Ok(0); }
+    give(s, from, whole, n, u)?;
+    let width = width & 0xFFFFFFFF;
+    let mut most = n + 1;
+    while most > 4 {
+        compact(s, to, from, most, u)?;
+        let k = len(s, to, u)?;
+        if u == 1 { crate::gdi::GetTextExtentPoint32A(s, dc, to, k, size)?; } else { crate::gdi::GetTextExtentPoint32W(s, dc, to, k, size)?; }
+        if s.r32(size)? <= width { break; }
+        most -= 1;
+    }
+    let k = len(s, to, u)?;
+    s.give(at, s.span(to, u * (k + 1), READ)?, u * (k + 1))?;
+    free_guest(s, from);
+    free_guest(s, to);
+    free_guest(s, size);
+    Ok(1)
+}
+fn with_screen<S: Sys>(s: &S, dc: u64, at: u64, width: u64, u: u64) -> Answer {
+    if dc != 0 { return compact_to(s, dc, at, width, u); }
+    let screen = crate::gdi::CreateCompatibleDC(s, 0)?;
+    let r = compact_to(s, screen, at, width, u);
+    crate::gdi::DeleteDC(s, screen)?;
+    r
+}
+pub fn PathCompactPathW<S: Sys>(s: &S, dc: u64, at: u64, width: u64) -> Answer { with_screen(s, dc, at, width, 2) }
+pub fn PathCompactPathA<S: Sys>(s: &S, dc: u64, at: u64, width: u64) -> Answer { with_screen(s, dc, at, width, 1) }
+/// PathSetDlgItemPath: a path in a control of a dialog, cut to its width.
+fn dialog_path<S: Sys>(s: &S, h: u64, id: u64, at: u64, u: u64) -> Answer {
+    let item = crate::window::GetDlgItem(s, h, id)?;
+    if item == 0 { return Ok(0); }
+    let w = text_in(s, at, u)?;
+    let p = guest_wide(s, w)?;
+    let r = crate::process::guest_keep(s, 16);
+    crate::window::GetClientRect(s, item, r)?;
+    with_screen(s, 0, p, s.r32(r + 8)?, 2)?;
+    crate::window::SetWindowTextW(s, item, p)?;
+    free_guest(s, p);
+    free_guest(s, r);
+    Ok(0)
+}
+pub fn PathSetDlgItemPathW<S: Sys>(s: &S, h: u64, id: u64, at: u64) -> Answer { dialog_path(s, h, id, at, 2) }
+pub fn PathSetDlgItemPathA<S: Sys>(s: &S, h: u64, id: u64, at: u64) -> Answer { dialog_path(s, h, id, at, 1) }
+
+// The registry.
+
+/// A key below another, as a handle, or the error.
+fn opened<S: Sys>(s: &S, h: u64, path: Wide, access: u64, make: bool) -> Result<(u64, u64), Fault> {
+    let base = match k_reg::node(s, h, path, 0) { Ok(k) => k, Err(e) => return Ok((0, code(e))) };
+    let k = if make { match registry::create(s, base, path, false) { Ok((k, _)) => k, Err(e) => return Ok((0, code(e))) } } else { match registry::open(s, base, path) { Ok(k) => k, Err(e) => return Ok((0, code(e))) } };
+    Ok((registry::handle(s, k, access)?, 0))
+}
+pub fn SHSetValueA<S: Sys>(s: &S, h: u64, sub: u64, name: u64, kind: u64, from: u64, size: u64) -> Answer {
+    let (k, e) = opened(s, h, maybe_narrow(s, sub)?, 0x20006, true)?;
+    if e != 0 { return Ok(e); }
+    let r = k_reg::RegSetValueExA(s, k, name, 0, kind, from, size);
+    k_reg::RegCloseKey(s, k)?;
+    r
+}
+pub fn SHDeleteValueA<S: Sys>(s: &S, h: u64, sub: u64, name: u64) -> Answer {
+    let (k, e) = opened(s, h, maybe_narrow(s, sub)?, 0x20006, false)?;
+    if e != 0 { return Ok(e); }
+    let r = k_reg::RegDeleteValueA(s, k, name);
+    k_reg::RegCloseKey(s, k)?;
+    r
+}
+pub fn SHRegGetValueA<S: Sys>(s: &S, h: u64, sub: u64, name: u64, flags: u64, kind: u64, to: u64, size: u64) -> Answer { k_reg::RegGetValueA(s, h, sub, name, flags, kind, to, size) }
+/// SHDeleteEmptyKey: a key without subkeys or values: ERROR_KEY_HAS_CHILDREN 1020 otherwise.
+fn delete_empty<S: Sys>(s: &S, h: u64, path: Wide) -> Answer {
+    let base = match k_reg::node(s, h, path, 0) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let k = match registry::open(s, base, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    if registry::nth_key(k, 0).is_ok() || registry::nth_value(k, 0).is_ok() { return Ok(1020); }
+    match registry::delete(s, k) { Ok(()) => Ok(0), Err(e) => Ok(code(e)) }
+}
+pub fn SHDeleteEmptyKeyW<S: Sys>(s: &S, h: u64, sub: u64) -> Answer { let w = maybe_wide(s, sub)?; delete_empty(s, h, w) }
+pub fn SHDeleteEmptyKeyA<S: Sys>(s: &S, h: u64, sub: u64) -> Answer { let w = maybe_narrow(s, sub)?; delete_empty(s, h, w) }
+pub fn SHEnumKeyExW<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64) -> Answer { k_reg::RegEnumKeyExW(s, h, i, to, room, 0, 0, 0, 0) }
+pub fn SHEnumKeyExA<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64) -> Answer { k_reg::RegEnumKeyExA(s, h, i, to, room, 0, 0, 0, 0) }
+pub fn SHEnumValueW<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64, kind: u64, data: u64, size: u64) -> Answer { k_reg::RegEnumValueW(s, h, i, to, room, 0, kind, data, size) }
+pub fn SHEnumValueA<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64, kind: u64, data: u64, size: u64) -> Answer { k_reg::RegEnumValueA(s, h, i, to, room, 0, kind, data, size) }
+pub fn SHQueryInfoKeyW<S: Sys>(s: &S, h: u64, keys: u64, longest: u64, values: u64, name: u64) -> Answer { k_reg::RegQueryInfoKeyW(s, h, 0, 0, 0, keys, longest, 0, values, name, 0, 0, 0) }
+pub fn SHQueryInfoKeyA<S: Sys>(s: &S, h: u64, keys: u64, longest: u64, values: u64, name: u64) -> Answer { k_reg::RegQueryInfoKeyA(s, h, 0, 0, 0, keys, longest, 0, values, name, 0, 0, 0) }
+/// SHQueryValueEx: a REG_EXPAND_SZ comes with its variables' values, as a REG_SZ.
+pub fn SHQueryValueExW<S: Sys>(s: &S, h: u64, name: u64, _zero: u64, kind: u64, to: u64, size: u64) -> Answer { k_reg::RegGetValueW(s, h, 0, name, 0xFFFF, kind, to, size) }
+pub fn SHQueryValueExA<S: Sys>(s: &S, h: u64, name: u64, _zero: u64, kind: u64, to: u64, size: u64) -> Answer { k_reg::RegGetValueA(s, h, 0, name, 0xFFFF, kind, to, size) }
+/// All that a key has goes to another too.
+pub fn copy_tree<S: Sys>(s: &S, from: u64, to: u64) -> Result<(), u64> {
+    let mut i = 0u64;
+    loop {
+        match registry::nth_value(from, i) { Ok(v) => registry::set(s, to, registry::name_of(v), peek(v + registry::KIND), peek(v + registry::DATA), peek(v + registry::SIZE))?, Err(_) => break }
+        i += 1;
+    }
+    i = 0;
+    loop {
+        match registry::nth_key(from, i) { Ok(k) => { if k != to { let (n, _) = registry::create(s, to, registry::name_of(k), false)?; copy_tree(s, k, n)?; } } Err(_) => break }
+        i += 1;
+    }
+    Ok(())
+}
+pub fn copy_key<S: Sys>(s: &S, from: u64, path: Wide, to: u64) -> Answer {
+    let base = match k_reg::node(s, from, path, 0) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let a = match registry::open(s, base, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let b = match k_reg::node(s, to, NOTHING, registry::MAY_SET) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    match copy_tree(s, a, b) { Ok(()) => Ok(0), Err(e) => Ok(code(e)) }
+}
+pub fn SHCopyKeyW<S: Sys>(s: &S, from: u64, sub: u64, to: u64, _zero: u64) -> Answer { let w = maybe_wide(s, sub)?; copy_key(s, from, w, to) }
+pub fn SHCopyKeyA<S: Sys>(s: &S, from: u64, sub: u64, to: u64, _zero: u64) -> Answer { let w = maybe_narrow(s, sub)?; copy_key(s, from, w, to) }
+pub fn RegCopyTreeW<S: Sys>(s: &S, from: u64, sub: u64, to: u64) -> Answer { let w = maybe_wide(s, sub)?; copy_key(s, from, w, to) }
+pub fn RegCopyTreeA<S: Sys>(s: &S, from: u64, sub: u64, to: u64) -> Answer { let w = maybe_narrow(s, sub)?; copy_key(s, from, w, to) }
+/// SHRegGetPath: a path of MAX_PATH characters at most, its variables replaced.
+pub fn SHRegGetPathW<S: Sys>(s: &S, h: u64, sub: u64, name: u64, to: u64, _flags: u64) -> Answer {
+    let n = crate::process::guest_keep(s, 8);
+    s.w32(n, 2 * MAX_PATH)?;
+    // RRF_RT_REG_SZ, which with REG_EXPAND_SZ's values expanded counts for both.
+    let r = k_reg::RegGetValueW(s, h, sub, name, 2, 0, to, n);
+    free_guest(s, n);
+    r
+}
+pub fn SHRegGetPathA<S: Sys>(s: &S, h: u64, sub: u64, name: u64, to: u64, _flags: u64) -> Answer {
+    let n = crate::process::guest_keep(s, 8);
+    s.w32(n, MAX_PATH)?;
+    let r = k_reg::RegGetValueA(s, h, sub, name, 2, 0, to, n);
+    free_guest(s, n);
+    r
+}
+/// SHRegSetPath: as a REG_EXPAND_SZ, with a variable for its start where one names it.
+fn set_path<S: Sys>(s: &S, h: u64, sub: Wide, name: Wide, path: u64, u: u64) -> Answer {
+    let (k, e) = opened(s, h, sub, 0x20006, true)?;
+    if e != 0 { return Ok(e); }
+    let p = guest_wide(s, text_in(s, path, u)?)?;
+    let out = crate::process::guest_keep(s, 2 * MAX_PATH);
+    let short = unexpand(s, p, out, MAX_PATH, 2)? != 0;
+    let w = s.wide(if short { out } else { p })?;
+    let v = guest_wide(s, name)?;
+    let r = k_reg::RegSetValueExW(s, k, v, 0, if short { 2 } else { 1 }, if short { out } else { p }, 2 * w.count + 2);
+    free_guest(s, v);
+    free_guest(s, p);
+    free_guest(s, out);
+    k_reg::RegCloseKey(s, k)?;
+    r
+}
+pub fn SHRegSetPathW<S: Sys>(s: &S, h: u64, sub: u64, name: u64, path: u64, _flags: u64) -> Answer { let (a, b) = (maybe_wide(s, sub)?, maybe_wide(s, name)?); set_path(s, h, a, b, path, 2) }
+pub fn SHRegSetPathA<S: Sys>(s: &S, h: u64, sub: u64, name: u64, path: u64, _flags: u64) -> Answer { let (a, b) = (maybe_narrow(s, sub)?, maybe_narrow(s, name)?); set_path(s, h, a, b, path, 1) }
+pub fn SHRegDuplicateHKey<S: Sys>(s: &S, h: u64) -> Answer {
+    // The rights stay: the key is opened with all that this program could ask for.
+    let (k, e) = opened(s, h, NOTHING, registry::ALL_RIGHTS, false)?;
+    Ok(if e == 0 { k } else { 0 })
+}
+/// SHRegGetInt: a number, or a text of one, else what the caller says.
+pub fn SHRegGetIntW<S: Sys>(s: &S, h: u64, name: u64, otherwise: u64) -> Answer {
+    let w = maybe_wide(s, name)?;
+    let k = match k_reg::node(s, h, NOTHING, registry::MAY_QUERY) { Ok(k) => k, Err(_) => return Ok(otherwise) };
+    let v = match registry::get(k, w) { Ok(v) => v, Err(_) => return Ok(otherwise) };
+    let (at, n) = (peek(v + registry::DATA), peek(v + registry::SIZE));
+    match peek(v + registry::KIND) {
+        4 if n >= 4 => Ok(peek32(at)),
+        1 | 2 => { let t = Wide { at, count: n / 2 }.trim(); let (mut i, mut x) = (0u64, 0u64); while t.get(i) >= 48 && t.get(i) <= 57 { x = x * 10 + t.get(i) - 48; i += 1; } Ok(x & 0xFFFFFFFF) }
+        _ => Ok(otherwise),
+    }
+}
+
+// Keys that a user has over those of the machine: HUSKEY is a block with this mark and the handles of the two, or 0.
+
+const US_MARK: u64 = 0x4B5355;
+/// Partial: a relative key isn't below the one that is given if that has no such key for the user.
+fn us_open<S: Sys>(s: &S, path: Wide, access: u64, relative: u64, to: u64, make: u64) -> Answer {
+    if to == 0 { return Ok(87); }
+    let (mut user, mut all) = (0x80000001u64, 0x80000002u64);
+    if relative != 0 { user = s.r64(relative + 8)?; all = s.r64(relative + 16)?; }
+    // SHREGSET_HKCU 1 and _FORCE_HKCU 2, _HKLM 4 and _FORCE_HKLM 8 say where a new one is made.
+    let mine = if user == 0 || (make != 0 && make & 3 == 0) { (0, 2) } else { opened(s, user, path, access, make & 3 != 0)? };
+    let theirs = if all == 0 || (make != 0 && make & 12 == 0) { (0, 2) } else { opened(s, all, path, if make == 0 { access & 0x20019 } else { access }, make & 12 != 0)? };
+    if mine.0 == 0 && theirs.0 == 0 { return Ok(mine.1); }
+    let b = crate::process::guest_keep(s, 24);
+    if b == 0 { return Ok(8); }
+    s.w64(b, US_MARK)?;
+    s.w64(b + 8, mine.0)?;
+    s.w64(b + 16, theirs.0)?;
+    s.wp(to, b)?;
+    Ok(0)
+}
+pub fn SHRegOpenUSKeyW<S: Sys>(s: &S, path: u64, access: u64, relative: u64, to: u64, skip: u64) -> Answer { let w = maybe_wide(s, path)?; us_opened(s, w, access, relative, to, skip) }
+pub fn SHRegOpenUSKeyA<S: Sys>(s: &S, path: u64, access: u64, relative: u64, to: u64, skip: u64) -> Answer { let w = maybe_narrow(s, path)?; us_opened(s, w, access, relative, to, skip) }
+fn us_opened<S: Sys>(s: &S, path: Wide, access: u64, relative: u64, to: u64, skip: u64) -> Answer {
+    let r = us_open(s, path, access, relative, to, 0)?;
+    if r == 0 && skip & 0xFFFFFFFF != 0 {
+        let b = s.rp(to)?;
+        let h = s.r64(b + 8)?;
+        if h != 0 { k_reg::RegCloseKey(s, h)?; s.w64(b + 8, 0)?; }
+        if s.r64(b + 16)? == 0 { free_guest(s, b); s.wp(to, 0)?; return Ok(2); }
+    }
+    Ok(r)
+}
+pub fn SHRegCreateUSKeyW<S: Sys>(s: &S, path: u64, access: u64, relative: u64, to: u64, flags: u64) -> Answer { let w = maybe_wide(s, path)?; us_open(s, w, access, relative, to, if flags & 15 == 0 { 1 } else { flags & 15 }) }
+pub fn SHRegCreateUSKeyA<S: Sys>(s: &S, path: u64, access: u64, relative: u64, to: u64, flags: u64) -> Answer { let w = maybe_narrow(s, path)?; us_open(s, w, access, relative, to, if flags & 15 == 0 { 1 } else { flags & 15 }) }
+/// The two handles of a HUSKEY.
+fn us<S: Sys>(s: &S, h: u64) -> Result<Option<(u64, u64)>, Fault> { if h == 0 || s.r64(h)? != US_MARK { return Ok(None); } Ok(Some((s.r64(h + 8)?, s.r64(h + 16)?))) }
+pub fn SHRegCloseUSKey<S: Sys>(s: &S, h: u64) -> Answer {
+    let Some((a, b)) = us(s, h)? else { return Ok(87); };
+    if a != 0 { k_reg::RegCloseKey(s, a)?; }
+    if b != 0 { k_reg::RegCloseKey(s, b)?; }
+    s.w64(h, 0)?;
+    free_guest(s, h);
+    Ok(0)
+}
+fn us_query<S: Sys>(s: &S, h: u64, name: u64, kind: u64, to: u64, size: u64, skip: u64, other: u64, other_size: u64, u: u64) -> Answer {
+    let Some((a, b)) = us(s, h)? else { return Ok(87); };
+    let had = if size != 0 { s.r32(size)? } else { 0 };
+    let mut r = 2u64;
+    for k in [if skip & 0xFFFFFFFF != 0 { 0 } else { a }, b].iter() {
+        if *k == 0 { continue; }
+        r = (if u == 1 { SHQueryValueExA(s, *k, name, 0, kind, to, size) } else { SHQueryValueExW(s, *k, name, 0, kind, to, size) })? & 0xFFFFFFFF;
+        if r != 2 { return Ok(r); }
+        if size != 0 { s.w32(size, had)?; }
+    }
+    us_default(s, r, to, size, had, other, other_size)
+}
+/// The value that the caller gave for one that isn't there.
+fn us_default<S: Sys>(s: &S, r: u64, to: u64, size: u64, had: u64, other: u64, other_size: u64) -> Answer {
+    let n = other_size & 0xFFFFFFFF;
+    if other == 0 || n == 0 || to == 0 || had < n { return Ok(r); }
+    s.give(to, s.span(other, n, READ)?, n)?;
+    s.want32(size, n)?;
+    Ok(0)
+}
+pub fn SHRegQueryUSValueW<S: Sys>(s: &S, h: u64, name: u64, kind: u64, to: u64, size: u64, skip: u64, other: u64, other_size: u64) -> Answer { us_query(s, h, name, kind, to, size, skip, other, other_size, 2) }
+pub fn SHRegQueryUSValueA<S: Sys>(s: &S, h: u64, name: u64, kind: u64, to: u64, size: u64, skip: u64, other: u64, other_size: u64) -> Answer { us_query(s, h, name, kind, to, size, skip, other, other_size, 1) }
+fn us_get<S: Sys>(s: &S, path: u64, name: u64, kind: u64, to: u64, size: u64, skip: u64, other: u64, other_size: u64, u: u64) -> Answer {
+    let place = crate::process::guest_keep(s, 8);
+    let w = text_in(s, path, u)?;
+    // KEY_QUERY_VALUE.
+    let r = us_open(s, w, 1, 0, place, 0)?;
+    let h = s.rp(place)?;
+    free_guest(s, place);
+    if r != 0 { let had = if size != 0 { s.r32(size)? } else { 0 }; return us_default(s, r, to, size, had, other, other_size); }
+    let r = us_query(s, h, name, kind, to, size, skip, other, other_size, u);
+    SHRegCloseUSKey(s, h)?;
+    r
+}
+pub fn SHRegGetUSValueW<S: Sys>(s: &S, path: u64, name: u64, kind: u64, to: u64, size: u64, skip: u64, other: u64, other_size: u64) -> Answer { us_get(s, path, name, kind, to, size, skip, other, other_size, 2) }
+pub fn SHRegGetUSValueA<S: Sys>(s: &S, path: u64, name: u64, kind: u64, to: u64, size: u64, skip: u64, other: u64, other_size: u64) -> Answer { us_get(s, path, name, kind, to, size, skip, other, other_size, 1) }
+/// SHRegGetBoolUSValue: a number that isn't 0, or the texts YES and TRUE; NO and FALSE are the other.
+fn us_bool<S: Sys>(s: &S, path: u64, name: u64, skip: u64, otherwise: u64, u: u64) -> Answer {
+    let place = crate::process::guest_keep(s, 80);
+    s.w32(place, 60)?;
+    let r = us_get(s, path, name, place + 4, place + 8, place, skip, 0, 0, u)?;
+    let mut out = otherwise;
+    if r == 0 {
+        let (n, kind) = (s.r32(place)?, s.r32(place + 4)?);
+        if kind == 1 {
+            let t = text_in(s, place + 8, u)?;
+            if t.is(b"yes") || t.is(b"true") { out = 1; } else if t.is(b"no") || t.is(b"false") { out = 0; }
+        } else if n >= 4 { out = bool_of(s.r32(place + 8)? != 0); } else if n >= 1 { out = bool_of(s.r8(place + 8)? != 0); }
+    }
+    free_guest(s, place);
+    Ok(out)
+}
+pub fn SHRegGetBoolUSValueW<S: Sys>(s: &S, path: u64, name: u64, skip: u64, otherwise: u64) -> Answer { us_bool(s, path, name, skip, otherwise, 2) }
+pub fn SHRegGetBoolUSValueA<S: Sys>(s: &S, path: u64, name: u64, skip: u64, otherwise: u64) -> Answer { us_bool(s, path, name, skip, otherwise, 1) }
+/// SHRegWriteUSValue: SHREGSET_HKCU and _HKLM write where the value isn't yet, the FORCE ones always.
+fn us_write<S: Sys>(s: &S, h: u64, name: u64, kind: u64, from: u64, size: u64, flags: u64, u: u64) -> Answer {
+    let Some((a, b)) = us(s, h)? else { return Ok(87); };
+    let mut r = 87u64;
+    for one in [(a, flags & 3), (b, (flags >> 2) & 3)].iter() {
+        let (k, how) = *one;
+        if how == 0 { continue; }
+        if k == 0 { r = 6; continue; }
+        let w = text_in(s, name, u)?;
+        if how & 2 == 0 { if let Ok(n) = k_reg::node(s, k, NOTHING, 0) { if registry::get(n, w).is_ok() { r = 0; continue; } } }
+        r = (if u == 1 { k_reg::RegSetValueExA(s, k, name, 0, kind, from, size) } else { k_reg::RegSetValueExW(s, k, name, 0, kind, from, size) })? & 0xFFFFFFFF;
+        if r != 0 { return Ok(r); }
+    }
+    Ok(r)
+}
+pub fn SHRegWriteUSValueW<S: Sys>(s: &S, h: u64, name: u64, kind: u64, from: u64, size: u64, flags: u64) -> Answer { us_write(s, h, name, kind, from, size, flags, 2) }
+pub fn SHRegWriteUSValueA<S: Sys>(s: &S, h: u64, name: u64, kind: u64, from: u64, size: u64, flags: u64) -> Answer { us_write(s, h, name, kind, from, size, flags, 1) }
+fn us_set<S: Sys>(s: &S, path: u64, name: u64, kind: u64, from: u64, size: u64, flags: u64, u: u64) -> Answer {
+    let place = crate::process::guest_keep(s, 8);
+    let w = text_in(s, path, u)?;
+    let r = us_open(s, w, 0x20006 | 1, 0, place, if flags & 15 == 0 { 1 } else { flags & 15 })?;
+    let h = s.rp(place)?;
+    free_guest(s, place);
+    if r != 0 { return Ok(r); }
+    let r = us_write(s, h, name, kind, from, size, if flags & 15 == 0 { 1 } else { flags }, u);
+    SHRegCloseUSKey(s, h)?;
+    r
+}
+pub fn SHRegSetUSValueW<S: Sys>(s: &S, path: u64, name: u64, kind: u64, from: u64, size: u64, flags: u64) -> Answer { us_set(s, path, name, kind, from, size, flags, 2) }
+pub fn SHRegSetUSValueA<S: Sys>(s: &S, path: u64, name: u64, kind: u64, from: u64, size: u64, flags: u64) -> Answer { us_set(s, path, name, kind, from, size, flags, 1) }
+/// The keys that SHREGDEL_ flags mean: DEFAULT 0 the user's, or else the machine's; HKCU 1, HKLM 0x10 and both 0x11.
+fn us_which(pair: (u64, u64), flags: u64) -> [u64; 2] { match flags & 0x11 { 0 => [if pair.0 != 0 { pair.0 } else { pair.1 }, 0], 1 => [pair.0, 0], 0x10 => [pair.1, 0], _ => [pair.0, pair.1] } }
+fn us_delete<S: Sys>(s: &S, h: u64, name: u64, flags: u64, u: u64) -> Answer {
+    let Some(pair) = us(s, h)? else { return Ok(87); };
+    let mut r = 2u64;
+    for k in us_which(pair, flags).iter() { if *k != 0 { r = (if u == 1 { k_reg::RegDeleteValueA(s, *k, name) } else { k_reg::RegDeleteValueW(s, *k, name) })?; if r & 0xFFFFFFFF != 0 { break; } } }
+    Ok(r)
+}
+pub fn SHRegDeleteUSValueW<S: Sys>(s: &S, h: u64, name: u64, flags: u64) -> Answer { us_delete(s, h, name, flags, 2) }
+pub fn SHRegDeleteUSValueA<S: Sys>(s: &S, h: u64, name: u64, flags: u64) -> Answer { us_delete(s, h, name, flags, 1) }
+fn us_empty<S: Sys>(s: &S, h: u64, path: Wide, flags: u64) -> Answer {
+    let Some(pair) = us(s, h)? else { return Ok(87); };
+    let mut r = 2u64;
+    for k in us_which(pair, flags).iter() { if *k != 0 { r = delete_empty(s, *k, path)?; if r != 0 { break; } } }
+    Ok(r)
+}
+pub fn SHRegDeleteEmptyUSKeyW<S: Sys>(s: &S, h: u64, sub: u64, flags: u64) -> Answer { let w = maybe_wide(s, sub)?; us_empty(s, h, w, flags) }
+pub fn SHRegDeleteEmptyUSKeyA<S: Sys>(s: &S, h: u64, sub: u64, flags: u64) -> Answer { let w = maybe_narrow(s, sub)?; us_empty(s, h, w, flags) }
+/// SHREGENUM_DEFAULT 0 is the user's or else the machine's, _HKCU 1 and _HKLM 0x10. Partial: both, 0x11, is as the first.
+fn us_one(pair: (u64, u64), flags: u64) -> u64 { match flags & 0x11 { 1 => pair.0, 0x10 => pair.1, _ => if pair.0 != 0 { pair.0 } else { pair.1 } } }
+pub fn SHRegEnumUSKeyW<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64, flags: u64) -> Answer { let Some(p) = us(s, h)? else { return Ok(87); }; SHEnumKeyExW(s, us_one(p, flags), i, to, room) }
+pub fn SHRegEnumUSKeyA<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64, flags: u64) -> Answer { let Some(p) = us(s, h)? else { return Ok(87); }; SHEnumKeyExA(s, us_one(p, flags), i, to, room) }
+pub fn SHRegEnumUSValueW<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64, kind: u64, data: u64, size: u64, flags: u64) -> Answer { let Some(p) = us(s, h)? else { return Ok(87); }; SHEnumValueW(s, us_one(p, flags), i, to, room, kind, data, size) }
+pub fn SHRegEnumUSValueA<S: Sys>(s: &S, h: u64, i: u64, to: u64, room: u64, kind: u64, data: u64, size: u64, flags: u64) -> Answer { let Some(p) = us(s, h)? else { return Ok(87); }; SHEnumValueA(s, us_one(p, flags), i, to, room, kind, data, size) }
+pub fn SHRegQueryInfoUSKeyW<S: Sys>(s: &S, h: u64, keys: u64, longest: u64, values: u64, name: u64, flags: u64) -> Answer { let Some(p) = us(s, h)? else { return Ok(87); }; SHQueryInfoKeyW(s, us_one(p, flags), keys, longest, values, name) }
+pub fn SHRegQueryInfoUSKeyA<S: Sys>(s: &S, h: u64, keys: u64, longest: u64, values: u64, name: u64, flags: u64) -> Answer { let Some(p) = us(s, h)? else { return Ok(87); }; SHQueryInfoKeyA(s, us_one(p, flags), keys, longest, values, name) }
+
+// What is asked of the file types.
+
+/// AssocGetPerceivedType: PERCEIVED_TYPE_ and PERCEIVEDFLAG_HARDCODED 2 for the extensions that Windows knows by itself. Partial:
+/// the registry's PerceivedType isn't read, and `type` gets no text.
+pub fn AssocGetPerceivedType<S: Sys>(s: &S, extension: u64, kind: u64, flags: u64, name: u64) -> Answer {
+    let w = maybe_wide(s, extension)?;
+    s.want32(kind, 0)?;
+    s.want32(flags, 0)?;
+    s.wantp(name, 0)?;
+    let e = w.from(extension_at(w.at, w.count, 2));
+    let n: u64 = if e.is(b".txt") || e.is(b".log") || e.is(b".ini") || e.is(b".xml") { 1 }
+        else if e.is(b".png") || e.is(b".jpg") || e.is(b".jpeg") || e.is(b".bmp") || e.is(b".gif") || e.is(b".ico") || e.is(b".tif") || e.is(b".tiff") { 2 }
+        else if e.is(b".mp3") || e.is(b".wav") || e.is(b".wma") || e.is(b".mid") || e.is(b".flac") || e.is(b".aac") { 3 }
+        else if e.is(b".mp4") || e.is(b".avi") || e.is(b".wmv") || e.is(b".mov") || e.is(b".mkv") || e.is(b".mpg") { 4 }
+        else if e.is(b".zip") || e.is(b".cab") { 5 }
+        else if e.is(b".exe") || e.is(b".com") || e.is(b".bat") || e.is(b".cmd") || e.is(b".msi") { 8 } else { 0 };
+    // ERROR_NOT_FOUND.
+    if n == 0 { return Ok(0x80070490); }
+    s.want32(kind, n)?;
+    s.want32(flags, 2)?;
+    Ok(0)
+}
+/// AssocIsDangerous: whether to open a file of this type may run something.
+pub fn AssocIsDangerous<S: Sys>(s: &S, assoc: u64) -> Answer {
+    let w = maybe_wide(s, assoc)?;
+    let e = w.from(extension_at(w.at, w.count, 2));
+    for x in [&b".exe"[..], &b".com"[..], &b".bat"[..], &b".cmd"[..], &b".msi"[..], &b".msp"[..], &b".scr"[..], &b".pif"[..], &b".vbs"[..], &b".js"[..], &b".jse"[..], &b".vbe"[..], &b".wsf"[..], &b".wsh"[..], &b".reg"[..], &b".lnk"[..], &b".url"[..], &b".hta"[..], &b".cpl"[..], &b".ps1"[..], &b".inf"[..], &b".chm"[..]].iter() {
+        if e.is(*x) { return Ok(1); }
+    }
+    Ok(0)
+}
+/// GetAcceptLanguages: the user's languages as a browser sends them.
+fn languages<S: Sys>(s: &S, to: u64, room: u64, u: u64) -> Answer {
+    if to == 0 || room == 0 { return Ok(E_INVALIDARG); }
+    let w = ascii(s, b"en-US,en;q=0.5");
+    if s.r32(room)? <= w.count { return Ok(0x8007007A); }
+    put_text(s, to, w, u)?;
+    s.w32(room, w.count)?;
+    Ok(0)
+}
+pub fn GetAcceptLanguagesW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { languages(s, to, room, 2) }
+pub fn GetAcceptLanguagesA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { languages(s, to, room, 1) }
+/// SHLoadIndirectString: `@file,-5` is the text 5 of a file's resources, and other texts are as they are. Partial: not the
+/// form for packages, `@{...}`.
+pub fn SHLoadIndirectString<S: Sys>(s: &S, from: u64, to: u64, room: u64, _zero: u64) -> Answer {
+    if from == 0 || to == 0 || room & 0xFFFFFFFF == 0 { return Ok(E_INVALIDARG); }
+    let w = crate::own::keep_wide(s.wide(from)?);
+    let room = room & 0xFFFFFFFF;
+    if w.get(0) != 64 { s.give_wide(to, w.first(room - 1))?; return Ok(if w.count >= room { 0x8007007A } else { 0 }); }
+    if w.get(1) == 123 { return Ok(0x80004005); }
+    let comma = w.after_last(44);
+    if comma < 2 { return Ok(0x80004005); }
+    // `;v2` and such may follow the number.
+    let (mut i, mut id) = (if w.get(comma) == 45 { comma + 1 } else { comma }, 0u64);
+    while w.get(i) >= 48 && w.get(i) <= 57 { id = id * 10 + w.get(i) - 48; i += 1; }
+    let name = guest_wide(s, w.from(1).first(comma - 2))?;
+    let full = crate::process::guest_keep(s, 1040);
+    crate::k_base::ExpandEnvironmentStringsW(s, name, full, 520)?;
+    free_guest(s, name);
+    // LOAD_LIBRARY_AS_DATAFILE.
+    let m = crate::k_base::LoadLibraryExW(s, full, 0, 2)?;
+    free_guest(s, full);
+    if m == 0 { return Ok(0x80070000 | crate::rtl::last_error(s) & 0xFFFF); }
+    let n = crate::icons::LoadStringW(s, m, id, to, room);
+    crate::k_base::FreeLibrary(s, m)?;
+    Ok(if n? & 0xFFFFFFFF == 0 { 0x80070002 } else { 0 })
+}
+/// SHStripMneumonic takes the `&` of a
+/// menu's text away and gives the letter after it, or the first.
+fn strip<S: Sys>(s: &S, at: u64, u: u64) -> Answer {
+    let (w, n) = take(s, at, u)?;
+    let mut letter = if n != 0 { ch(w, 0, u) } else { 0 };
+    let (mut i, mut k) = (0u64, 0u64);
+    while i < n {
+        let c = ch(w, i, u);
+        if c == 38 { i += 1; if i < n && ch(w, i, u) != 38 { letter = ch(w, i, u); } if i >= n { break; } }
+        put(w, k, u, ch(w, i, u));
+        k += 1;
+        i += 1;
+    }
+    give(s, at, w, k, u)?;
+    Ok(letter)
+}
+pub fn SHStripMneumonicW<S: Sys>(s: &S, at: u64) -> Answer { strip(s, at, 2) }
+pub fn SHStripMneumonicA<S: Sys>(s: &S, at: u64) -> Answer { strip(s, at, 1) }
+/// DllGetVersion: DLLVERSIONINFO has its size, the version in two, the build, and
+/// DLLVER_PLATFORM_NT 2; DLLVERSIONINFO2 flags and the version in one more.
+pub fn DllGetVersion<S: Sys>(s: &S, to: u64) -> Answer {
+    let n = s.r32(to)?;
+    if n != 20 && n != 32 { return Ok(E_INVALIDARG); }
+    s.w32(to + 4, 10)?;
+    s.w32(to + 8, 0)?;
+    s.w32(to + 12, 19041)?;
+    s.w32(to + 16, 2)?;
+    if n == 32 { s.w32(to + 20, 0)?; s.w64(to + 24, 10 << 48 | 19041 << 16)?; }
+    Ok(0)
+}

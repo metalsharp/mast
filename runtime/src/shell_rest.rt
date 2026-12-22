@@ -1,0 +1,609 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shell32's rarer functions: item lists, paths by the old names, icons of files, items made from others; and version.dll's,
+//! which say where a file is to be installed and put it there.
+
+use crate::com::method;
+use crate::effects::*;
+use crate::k_base::{bool_of, maybe_narrow, maybe_wide, put_narrow, put_wide};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::own::{Buffer, Wide, ascii, give_back, keep_wide};
+use crate::process::guest_keep;
+use crate::shellapi::{self, path_of_list};
+use crate::shlwapi::sep;
+use crate::state::*;
+use crate::text;
+
+const E_INVALIDARG: u64 = 0x80070057;
+const E_FAIL: u64 = 0x80004005;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const MAX_PATH: u64 = 260;
+
+fn bad(r: u64) -> bool { r & 0x80000000 != 0 }
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+fn put_text<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Result<bool, Fault> {
+    let n = if narrow { put_narrow(s, to, room, w)? } else { put_wide(s, to, room, w)? };
+    Ok(n < room)
+}
+fn exists<S: Sys>(s: &S, w: Wide) -> Result<bool, Fault> { Ok(crate::k_files::get_attributes(s, w)? != 0xFFFFFFFF) }
+fn joined<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(folder);
+    if folder.count != 0 && !sep(folder.get(folder.count - 1)) { b.unit(92); }
+    b.wide(name);
+    b.done()
+}
+/// Calls a function that gives a pointer or a handle by its place, in 8 bytes, and gives that on in the program's size.
+fn through<S: Sys, F: Fn(u64) -> Answer>(s: &S, to: u64, call: F) -> Answer {
+    let p = guest_keep(s, 8);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = call(p);
+    let v = s.r64(p)?;
+    free_guest(s, p);
+    s.wp(to, v)?;
+    r
+}
+
+// Item lists. Mast's have one item each, with the whole path, see `shellapi`.
+
+pub fn ILGetNext<S: Sys>(s: &S, list: u64) -> Answer { if list == 0 { return Ok(0); } let n = s.r16(list)?; Ok(if n == 0 { 0 } else { list + n }) }
+/// Whether a path is in a folder, and where its rest begins.
+fn within(folder: Wide, w: Wide) -> Option<u64> {
+    if folder.count == 0 || w.count < folder.count || !text::same(w.first(folder.count), folder) { return None; }
+    if w.count == folder.count { return Some(w.count); }
+    if sep(folder.get(folder.count - 1)) { return Some(folder.count); }
+    if sep(w.get(folder.count)) { Some(folder.count + 1) } else { None }
+}
+fn both<S: Sys>(s: &S, a: u64, b: u64) -> Result<Option<(Wide, Wide)>, Fault> { let (x, y) = (path_of_list(s, a)?, path_of_list(s, b)?); Ok(match (x, y) { (Some(x), Some(y)) => Some((x, y)), _ => None }) }
+/// ILFindChild: the part of the child's list that is below the parent, which is the whole list here.
+pub fn ILFindChild<S: Sys>(s: &S, parent: u64, child: u64) -> Answer {
+    if parent == 0 || child == 0 { return Ok(0); }
+    if s.r16(parent)? == 0 { return Ok(child); }
+    let Some((x, y)) = both(s, parent, child)? else { return Ok(0); };
+    Ok(match within(x, y) { Some(n) => if n == y.count { child + s.r16(child)? } else { child }, None => 0 })
+}
+pub fn ILIsParent<S: Sys>(s: &S, parent: u64, child: u64, direct: u64) -> Answer {
+    if parent == 0 || child == 0 { return Ok(0); }
+    if s.r16(parent)? == 0 && direct & 0xFFFFFFFF == 0 { return Ok(1); }
+    let Some((x, y)) = both(s, parent, child)? else { return Ok(0); };
+    Ok(match within(x, y) { Some(n) => bool_of(direct & 0xFFFFFFFF == 0 || (n < y.count && y.from(n).find(92) == y.count - n)), None => 0 })
+}
+/// ILCloneFirst: a list of the first item alone.
+pub fn ILCloneFirst<S: Sys>(s: &S, list: u64) -> Answer {
+    if list == 0 { return Ok(0); }
+    let n = s.r16(list)?;
+    let p = crate::ole::CoTaskMemAlloc(s, n + 2)?;
+    if p != 0 { if n != 0 { s.give(p, s.span(list, n, READ)?, n)?; } s.w16(p + n, 0)?; }
+    Ok(p)
+}
+/// ILAppendID: adds an item at the end, or before the first, and frees the old list.
+pub fn ILAppendID<S: Sys>(s: &S, list: u64, item: u64, last: u64) -> Answer {
+    if item == 0 { return Ok(0); }
+    if list == 0 { return ILCloneFirst(s, item); }
+    let (n, m) = (shellapi::ILGetSize(s, list)? - 2, s.r16(item)?);
+    let p = crate::ole::CoTaskMemAlloc(s, n + m + 2)?;
+    if p == 0 { return Ok(0); }
+    let after = last & 0xFFFFFFFF != 0;
+    if n != 0 { s.give(p + if after { 0 } else { m }, s.span(list, n, READ)?, n)?; }
+    s.give(p + if after { n } else { 0 }, s.span(item, m, READ)?, m)?;
+    s.w16(p + n + m, 0)?;
+    crate::ole::CoTaskMemFree(s, list)?;
+    Ok(p)
+}
+pub fn ILSaveToStream<S: Sys>(s: &S, stream: u64, list: u64) -> Answer { crate::shl_com::IStream_WritePidl(s, stream, list) }
+pub fn ILLoadFromStreamEx<S: Sys>(s: &S, stream: u64, to: u64) -> Answer { crate::shl_com::IStream_ReadPidl(s, stream, to) }
+pub fn SHILCreateFromPath<S: Sys>(s: &S, path: u64, to: u64, attributes: u64) -> Answer {
+    let p = shellapi::ILCreateFromPathW(s, path)?;
+    s.wp(to, p)?;
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    if attributes != 0 {
+        // SFGAO_FOLDER, _FILESYSTEM and _HASSUBFOLDER for a folder.
+        let want = s.r32(attributes)?;
+        let a = crate::k_files::GetFileAttributesW(s, path)? & 0xFFFFFFFF;
+        if a == 0xFFFFFFFF { crate::ole::CoTaskMemFree(s, p)?; s.wp(to, 0)?; return Ok(0x80070002); }
+        s.w32(attributes, want & if a & 0x10 != 0 { 0xE0000000 } else { 0x40000000 })?;
+    }
+    Ok(0)
+}
+pub fn SHGetRealIDL<S: Sys>(s: &S, _folder: u64, list: u64, to: u64) -> Answer { let p = shellapi::ILClone(s, list)?; s.wp(to, p)?; Ok(if p == 0 { E_OUTOFMEMORY } else { 0 }) }
+/// SHBindToParent: every item of Mast's has its whole path, so it is below the desktop's folder by its own list.
+/// Partial: it fails as long as SHGetDesktopFolder does, which has no folder to give.
+pub fn SHBindToParent<S: Sys>(s: &S, list: u64, iid: u64, to: u64, last: u64) -> Answer {
+    s.wp(to, 0)?;
+    s.wantp(last, 0)?;
+    if list == 0 || s.r16(list)? == 0 { return Ok(E_INVALIDARG); }
+    let p = guest_keep(s, 8);
+    let r = shellapi::SHGetDesktopFolder(s, p)?;
+    let folder = s.r64(p)?;
+    free_guest(s, p);
+    if bad(r) { return Ok(r); }
+    let r = s.call(method(s, folder, 0)?, &[folder, iid, to])?;
+    s.call(method(s, folder, 2)?, &[folder])?;
+    if !bad(r) { s.wantp(last, list)?; }
+    Ok(r)
+}
+/// The folder that a list is from is of no matter for a list with a whole path.
+pub fn SHBindToFolderIDListParent<S: Sys>(s: &S, _root: u64, list: u64, iid: u64, to: u64, last: u64) -> Answer { SHBindToParent(s, list, iid, to, last) }
+pub fn SHBindToFolderIDListParentEx<S: Sys>(s: &S, _root: u64, list: u64, _context: u64, iid: u64, to: u64, last: u64) -> Answer { SHBindToParent(s, list, iid, to, last) }
+/// SHBindToObject: IShellFolder's BindToObject, of the desktop if no folder is given.
+pub fn SHBindToObject<S: Sys>(s: &S, folder: u64, list: u64, context: u64, iid: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    if folder != 0 { return s.call(method(s, folder, 5)?, &[folder, list, context, iid, to]); }
+    let p = guest_keep(s, 8);
+    let r = shellapi::SHGetDesktopFolder(s, p)?;
+    let f = s.r64(p)?;
+    free_guest(s, p);
+    if bad(r) { return Ok(r); }
+    let r = s.call(method(s, f, 5)?, &[f, list, context, iid, to]);
+    s.call(method(s, f, 2)?, &[f])?;
+    r
+}
+/// SHGetNameFromIDList: as an item gives it, IShellItem's GetDisplayName. IID_IShellItem is {43826D1E-E718-42EE-BC55-A1E261C37BFE}.
+pub fn SHGetNameFromIDList<S: Sys>(s: &S, list: u64, form: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    let p = guest_keep(s, 32);
+    s.w64(p, 0x42EEE71843826D1E)?;
+    s.w64(p + 8, 0xFE7BC361E2A155BC)?;
+    let r = crate::com::SHCreateItemFromIDList(s, list, p, p + 16)?;
+    let item = s.r64(p + 16)?;
+    free_guest(s, p);
+    if bad(r) { return Ok(r); }
+    let r = s.call(method(s, item, 5)?, &[item, form, to]);
+    s.call(method(s, item, 2)?, &[item])?;
+    r
+}
+pub fn SHCreateItemWithParent<S: Sys>(s: &S, parent: u64, _folder: u64, child: u64, iid: u64, to: u64) -> Answer {
+    if child == 0 { return Ok(E_INVALIDARG); }
+    let list = if s.r16(child)? == 0 && parent != 0 { parent } else { child };
+    through(s, to, |p: u64| crate::com::SHCreateItemFromIDList(s, list, iid, p))
+}
+/// SHCreateShellItemArrayFromIDLists: an array of an item for each list.
+pub fn SHCreateShellItemArrayFromIDLists<S: Sys>(s: &S, count: u64, lists: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    let n = count & 0xFFFFFFFF;
+    if n == 0 || lists == 0 { return Ok(E_INVALIDARG); }
+    let (word, l) = (s.word(lists), crate::own::keep(8 * n));
+    let mut i = 0u64;
+    while i < n {
+        let Some(w) = path_of_list(s, s.rp(lists + word * i)?)? else { return Ok(E_INVALIDARG); };
+        poke(l + 8 * i, crate::com::new_item(s, w));
+        i += 1;
+    }
+    let a = crate::com::new_items(s, l, n);
+    give_back(l);
+    if a == 0 { return Ok(E_OUTOFMEMORY); }
+    s.wp(to, a)?;
+    Ok(0)
+}
+/// An item of a path of the runtime's.
+fn item_at<S: Sys>(s: &S, w: Wide, context: u64, iid: u64, to: u64) -> Answer {
+    let p = guest_wide(s, w)?;
+    let r = through(s, to, |q: u64| crate::com::SHCreateItemFromParsingName(s, p, context, iid, q));
+    free_guest(s, p);
+    r
+}
+/// The path of an item, which SHGetIDListFromObject and its list give.
+fn path_of<S: Sys>(s: &S, object: u64) -> Result<Option<Wide>, Fault> {
+    let p = guest_keep(s, 8);
+    let r = crate::com::SHGetIDListFromObject(s, object, p)?;
+    let l = s.r64(p)?;
+    free_guest(s, p);
+    if bad(r) { return Ok(None); }
+    let w = path_of_list(s, l)?;
+    crate::ole::CoTaskMemFree(s, l)?;
+    Ok(w)
+}
+pub fn SHCreateItemFromRelativeName<S: Sys>(s: &S, parent: u64, name: u64, context: u64, iid: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    let Some(w) = path_of(s, parent)? else { return Ok(E_INVALIDARG); };
+    let n = maybe_wide(s, name)?;
+    item_at(s, joined(s, w, n), context, iid, to)
+}
+pub fn SHGetItemFromObject<S: Sys>(s: &S, object: u64, iid: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    match path_of(s, object)? { Some(w) => item_at(s, w, 0, iid, to), None => Ok(E_FAIL) }
+}
+fn known<S: Sys>(s: &S, id: u64, flags: u64, name: Wide, iid: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    let p = guest_keep(s, 8);
+    let r = crate::shell::SHGetKnownFolderPath(s, id, flags, 0, p)?;
+    let at = s.r64(p)?;
+    free_guest(s, p);
+    if bad(r) { return Ok(r); }
+    let w = keep_wide(s.wide(at)?);
+    crate::ole::CoTaskMemFree(s, at)?;
+    let r = item_at(s, if name.count == 0 { w } else { joined(s, w, name) }, 0, iid, to);
+    give_back(w.at);
+    r
+}
+pub fn SHCreateItemInKnownFolder<S: Sys>(s: &S, id: u64, flags: u64, name: u64, iid: u64, to: u64) -> Answer { let w = maybe_wide(s, name)?; known(s, id, flags, w, iid, to) }
+pub fn SHGetKnownFolderItem<S: Sys>(s: &S, id: u64, flags: u64, _token: u64, iid: u64, to: u64) -> Answer { known(s, id, flags, Wide { at: 0, count: 0 }, iid, to) }
+/// SHGetDataFromIDList: SHGDFIL_FINDDATA 1, a WIN32_FIND_DATA of 592 bytes, or of 320 in the A form. Partial: nothing else.
+fn find_data<S: Sys>(s: &S, list: u64, form: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    if form & 0xFFFFFFFF != 1 || size & 0xFFFFFFFF < if narrow { 318 } else { 592 } { return Ok(E_INVALIDARG); }
+    let Some(w) = path_of_list(s, list)? else { return Ok(E_INVALIDARG); };
+    let p = guest_wide(s, w)?;
+    let h = if narrow {
+        let q = guest_keep(s, 3 * w.count + 2);
+        put_narrow(s, q, 3 * w.count + 2, w)?;
+        let h = crate::k_files::FindFirstFileA(s, q, to);
+        free_guest(s, q);
+        h
+    } else { crate::k_files::FindFirstFileW(s, p, to) };
+    free_guest(s, p);
+    let h = h?;
+    if h & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(0x80070002); }
+    crate::k_files::FindClose(s, h)?;
+    Ok(0)
+}
+pub fn SHGetDataFromIDListW<S: Sys>(s: &S, _folder: u64, list: u64, form: u64, to: u64, size: u64) -> Answer { find_data(s, list, form, to, size, false) }
+pub fn SHGetDataFromIDListA<S: Sys>(s: &S, _folder: u64, list: u64, form: u64, to: u64, size: u64) -> Answer { find_data(s, list, form, to, size, true) }
+pub fn SHCoCreateInstance<S: Sys>(s: &S, name: u64, class: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if name == 0 { return through(s, to, |p: u64| crate::classes::CoCreateInstance(s, class, outer, 1, iid, p)); }
+    let p = guest_keep(s, 16);
+    let r = crate::dragdrop::CLSIDFromString(s, name, p)?;
+    // CLSCTX_INPROC_SERVER.
+    let r = if bad(r) { Ok(r) } else { through(s, to, |q: u64| crate::classes::CoCreateInstance(s, p, outer, 1, iid, q)) };
+    free_guest(s, p);
+    r
+}
+
+// Folders and paths.
+
+/// SHGetFolderPathAndSubDir: CSIDL_FLAG_CREATE 0x8000 makes the folder below too.
+fn below<S: Sys>(s: &S, csidl: u64, flags: u64, sub: Wide, to: u64, narrow: bool) -> Answer {
+    let p = guest_keep(s, 2 * MAX_PATH);
+    let r = crate::shell::SHGetFolderPathW(s, 0, csidl, 0, flags, p)?;
+    if bad(r) { free_guest(s, p); return Ok(r); }
+    let w = joined(s, s.wide(p)?, sub);
+    free_guest(s, p);
+    if w.count >= MAX_PATH { return Ok(E_INVALIDARG); }
+    let there = if csidl & 0x8000 != 0 { crate::shell::make_all(s, w) } else { exists(s, w)? };
+    if !there { return Ok(0x80070003); }
+    put_text(s, to, MAX_PATH, w, narrow)?;
+    Ok(0)
+}
+pub fn SHGetFolderPathAndSubDirW<S: Sys>(s: &S, _h: u64, csidl: u64, _token: u64, flags: u64, sub: u64, to: u64) -> Answer { let w = maybe_wide(s, sub)?; below(s, csidl, flags, w, to, false) }
+pub fn SHGetFolderPathAndSubDirA<S: Sys>(s: &S, _h: u64, csidl: u64, _token: u64, flags: u64, sub: u64, to: u64) -> Answer { let w = maybe_narrow(s, sub)?; below(s, csidl, flags, w, to, true) }
+pub fn PathIsExe<S: Sys>(s: &S, at: u64) -> Answer {
+    let w = maybe_wide(s, at)?;
+    let e = w.from(w.after_last(46));
+    if e.count == w.count { return Ok(0); }
+    for x in [&b"exe"[..], &b"com"[..], &b"bat"[..], &b"cmd"[..], &b"pif"[..], &b"scr"[..], &b"lnk"[..]].iter() { if e.is(*x) { return Ok(1); } }
+    Ok(0)
+}
+/// PathCleanupSpec: letters that a name can't have become `-`, or go where they part paths: PCS_REPLACEDCHAR 1 and
+/// PCS_REMOVEDCHAR 2, PCS_TRUNCATED 4, and with a folder PCS_PATHTOOLONG 8 and PCS_FATAL.
+pub fn PathCleanupSpec<S: Sys>(s: &S, folder: u64, spec: u64) -> Answer {
+    let w = maybe_wide(s, spec)?;
+    let mut b = Buffer::new(s);
+    let (mut i, mut n, mut r) = (0u64, 0u64, 0u64);
+    while i < w.count {
+        let c = w.get(i);
+        i += 1;
+        if c == 92 { r |= 2; continue; }
+        if n >= 259 { r |= 4; break; }
+        if c < 32 || c == 34 || c == 42 || c == 47 || c == 58 || c == 60 || c == 62 || c == 63 || c == 124 { b.unit(45); r |= 1; } else { b.unit(c); }
+        n += 1;
+    }
+    let t = b.done();
+    s.give_wide(spec, t)?;
+    if folder != 0 && maybe_wide(s, folder)?.count + 1 + t.count >= MAX_PATH { r |= 0x80000008; }
+    Ok(r)
+}
+/// PathResolve: PRF_VERIFYEXISTS 1 with PRF_TRYPROGRAMEXTENSIONS 3, PRF_FIRSTDIRDEF 4, PRF_DONTFINDLNK 8 and PRF_REQUIREABSOLUTE 0x10.
+/// A name alone is looked for in the folders given and on the path, and others are made whole.
+pub fn PathResolve<S: Sys>(s: &S, at: u64, folders: u64, flags: u64) -> Answer {
+    let w = keep_wide(maybe_wide(s, at)?);
+    let verify = flags & 1 != 0;
+    let endings: [&[u8]; 6] = [b"", b".pif", b".com", b".exe", b".bat", b".cmd"];
+    let last = if flags & 3 == 3 && w.from(w.after_last(92)).find(46) == w.count - w.after_last(92) { 6usize } else { 1 };
+    let mut e = 0usize;
+    let mut found = 0u64;
+    while e < last && found == 0 {
+        let mut b = Buffer::new(s);
+        b.wide(w);
+        b.ascii(endings[e]);
+        let name = b.done();
+        if w.find(92) == w.count && w.find(58) == w.count {
+            let place = guest_keep(s, 2 * MAX_PATH + 2 * name.count);
+            s.give_wide(place, name)?;
+            if crate::shl_more::PathFindOnPathW(s, place, folders)? != 0 { let t = s.wide(place)?; if t.count < MAX_PATH { s.give_wide(at, t)?; found = 1; } }
+            free_guest(s, place);
+        }
+        if found == 0 && (e == 0 || verify) {
+            // PRF_FIRSTDIRDEF: from the first of the folders rather than the current one.
+            let base = if flags & 4 != 0 && folders != 0 { s.rp(folders)? } else { 0 };
+            let full = crate::path::full(s, if base != 0 && w.find(58) == w.count && !sep(w.get(0)) { joined(s, s.wide(base)?, name) } else { name });
+            if full.count < MAX_PATH && (exists(s, full)? || (!verify && e + 1 == last)) { s.give_wide(at, full)?; found = 1; }
+        }
+        e += 1;
+    }
+    give_back(w.at);
+    if found == 0 { return crate::k_base::fail(s, 2); }
+    Ok(1)
+}
+pub fn PathQualify<S: Sys>(s: &S, at: u64) -> Answer { let w = maybe_wide(s, at)?; let f = crate::path::full(s, w); if f.count < MAX_PATH { s.give_wide(at, f)?; } Ok(0) }
+/// The first free name of the form `name (2).ext` in a folder.
+fn free_name<S: Sys>(s: &S, folder: Wide, name: Wide, to: u64, room: u64, first: u64) -> Answer {
+    let dot = name.after_last(46);
+    let stem = if dot == 0 { name } else { name.first(dot - 1) };
+    let mut n = first;
+    while n < 10000 {
+        let mut b = Buffer::new(s);
+        b.wide(stem);
+        if n > 1 { b.ascii(b" ("); b.number(n, true); b.unit(41); }
+        if dot != 0 { b.wide(name.from(dot - 1)); }
+        let w = joined(s, folder, b.done());
+        if !exists(s, w)? { return Ok(bool_of(w.count < room && put_text(s, to, room, w, false)?)); }
+        n += 1;
+    }
+    Ok(0)
+}
+/// PathMakeUniqueName. Partial: a template's own `%d` isn't filled in; the long name, or else the template, gets ` (2)` and so on.
+pub fn PathMakeUniqueName<S: Sys>(s: &S, to: u64, room: u64, template: u64, long: u64, folder: u64) -> Answer {
+    let (d, n) = (maybe_wide(s, folder)?, maybe_wide(s, if long != 0 { long } else { template })?);
+    if n.count == 0 { return Ok(0); }
+    free_name(s, d, n, to, room & 0xFFFFFFFF, 1)
+}
+pub fn PathYetAnotherMakeUniqueName<S: Sys>(s: &S, to: u64, folder: u64, short: u64, long: u64) -> Answer {
+    let (d, n) = (maybe_wide(s, folder)?, maybe_wide(s, if long != 0 { long } else { short })?);
+    if n.count == 0 { return Ok(0); }
+    free_name(s, d, n, to, MAX_PATH, 1)
+}
+/// PathProcessCommand: PPCF_ADDQUOTES 1, PPCF_ADDARGUMENTS 3 with those too, PPCF_NODIRECTORIES 0x10, PPCF_FORCEQUALIFY 0x40. It
+/// gives how many characters there are, or -1.
+pub fn PathProcessCommand<S: Sys>(s: &S, from: u64, to: u64, room: u64, flags: u64) -> Answer {
+    let w = maybe_wide(s, from)?;
+    // The name ends at the first blank outside quotes before which there is a file.
+    let mut end = w.count;
+    let mut name = w;
+    if w.get(0) == 34 { let n = w.from(1).find(34); name = w.from(1).first(n); end = least(n + 2, w.count); }
+    else {
+        let mut i = 0u64;
+        while i < w.count { if w.get(i) == 32 { if found_as_program(s, w.first(i))?.is_some() { name = w.first(i); end = i; break; } } i += 1; }
+    }
+    let Some(full) = found_as_program(s, name)? else { return Ok(0xFFFFFFFF); };
+    if flags & 0x10 != 0 && crate::k_files::get_attributes(s, full)? & 0x10 != 0 { return Ok(0xFFFFFFFF); }
+    let mut b = Buffer::new(s);
+    let quoted = flags & 1 != 0 && full.find(32) < full.count;
+    if quoted { b.unit(34); }
+    b.wide(full);
+    if quoted { b.unit(34); }
+    if flags & 2 != 0 { b.wide(w.from(end)); }
+    let t = b.done();
+    if to == 0 { return Ok(t.count + 1); }
+    if t.count >= room & 0xFFFFFFFF { return Ok(0xFFFFFFFF); }
+    s.give_wide(to, t)?;
+    Ok(t.count + 1)
+}
+fn found_as_program<S: Sys>(s: &S, name: Wide) -> Result<Option<Wide>, Fault> {
+    if name.count == 0 || name.count >= MAX_PATH { return Ok(None); }
+    let p = guest_keep(s, 4 * MAX_PATH);
+    s.give_wide(p, name)?;
+    // PRF_VERIFYEXISTS and _TRYPROGRAMEXTENSIONS.
+    let r = PathResolve(s, p, 0, 3)?;
+    let w = if r != 0 { let k = s.wide(p)?; let mut b = Buffer::new(s); b.wide(k); Some(b.done()) } else { None };
+    free_guest(s, p);
+    Ok(w)
+}
+pub fn RealDriveType<S: Sys>(s: &S, drive: u64, _net: u64) -> Answer {
+    let d = drive & 0xFFFFFFFF;
+    if d > 25 { return Ok(1); }
+    let p = guest_keep(s, 8);
+    s.w32(p, 0x3A0000 | (65 + d))?;
+    s.w32(p + 4, 92)?;
+    let r = crate::k_files::GetDriveTypeW(s, p);
+    free_guest(s, p);
+    r
+}
+pub fn DriveType<S: Sys>(s: &S, drive: u64) -> Answer { RealDriveType(s, drive, 0) }
+/// IsNetDrive: 1 for a drive of the network, DRIVE_REMOTE.
+pub fn IsNetDrive<S: Sys>(s: &S, drive: u64) -> Answer { Ok(bool_of(RealDriveType(s, drive, 0)? == 4)) }
+/// DoEnvironmentSubst: the text with its variables' values, and how long it is, with 1 in the upper half; a text that has no room stays, with 0.
+fn substituted<S: Sys>(s: &S, at: u64, room: u64, narrow: bool) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    let from = guest_wide(s, text_in(s, at, narrow)?)?;
+    let place = guest_keep(s, 0x10000);
+    let n = crate::k_base::ExpandEnvironmentStringsW(s, from, place, 0x8000)?;
+    let mut good = false;
+    if n != 0 && n <= 0x8000 { let w = s.wide(place)?; if w.count < room { good = put_text(s, at, room, w, narrow)?; } }
+    free_guest(s, from);
+    free_guest(s, place);
+    Ok(if good { n & 0xFFFF | 0x10000 } else { room & 0xFFFF })
+}
+pub fn DoEnvironmentSubstW<S: Sys>(s: &S, at: u64, room: u64) -> Answer { substituted(s, at, room, false) }
+pub fn DoEnvironmentSubstA<S: Sys>(s: &S, at: u64, room: u64) -> Answer { substituted(s, at, room, true) }
+/// SHPathPrepareForWrite: SHPPFW_DIRCREATE 1 makes the folder, and SHPPFW_IGNOREFILENAME 4 leaves the last part out.
+fn prepare<S: Sys>(s: &S, path: Wide, flags: u64) -> Answer {
+    let n = path.after_last(92);
+    let w = if flags & 4 != 0 && n != 0 { path.first(if n > 3 { n - 1 } else { n }) } else { path };
+    let good = if flags & 1 != 0 { crate::shell::make_all(s, w) } else { exists(s, w)? };
+    Ok(if good { 0 } else { 0x80070003 })
+}
+pub fn SHPathPrepareForWriteW<S: Sys>(s: &S, _h: u64, _object: u64, path: u64, flags: u64) -> Answer { let w = maybe_wide(s, path)?; prepare(s, w, flags) }
+pub fn SHPathPrepareForWriteA<S: Sys>(s: &S, _h: u64, _object: u64, path: u64, flags: u64) -> Answer { let w = maybe_narrow(s, path)?; prepare(s, w, flags) }
+pub fn SHTestTokenMembership<S: Sys>(s: &S, token: u64, id: u64) -> Answer {
+    // S-1-5-32 and the number.
+    let p = guest_keep(s, 24);
+    s.w64(p, 0x0500000000000201)?;
+    s.w32(p + 8, 32)?;
+    s.w32(p + 12, id & 0xFFFFFFFF)?;
+    let r = crate::token::CheckTokenMembership(s, token, p, p + 16)?;
+    let v = s.r32(p + 16)?;
+    free_guest(s, p);
+    Ok(if r == 0 { 0 } else { v })
+}
+/// ShellExec_RunDLL: runs a line, as a program's entry for rundll32.
+fn run_line<S: Sys>(s: &S, h: u64, line: Wide, show: u64) -> Answer {
+    let quoted = line.get(0) == 34;
+    let n = if quoted { line.from(1).find(34) } else { line.find(32) };
+    let name = if quoted { line.from(1).first(n) } else { line.first(n) };
+    let mut rest = line.from(if quoted { n + 2 } else { n });
+    while rest.get(0) == 32 { rest = rest.from(1); }
+    let (a, b) = (guest_wide(s, name)?, guest_wide(s, rest)?);
+    shellapi::ShellExecuteW(s, h, 0, a, b, 0, show)?;
+    free_guest(s, a);
+    free_guest(s, b);
+    Ok(0)
+}
+pub fn ShellExec_RunDLLW<S: Sys>(s: &S, h: u64, _module: u64, line: u64, show: u64) -> Answer { let w = maybe_wide(s, line)?; run_line(s, h, w, show) }
+pub fn ShellExec_RunDLLA<S: Sys>(s: &S, h: u64, _module: u64, line: u64, show: u64) -> Answer { let w = maybe_narrow(s, line)?; run_line(s, h, w, show) }
+
+// Icons, boxes, and the bin.
+
+/// ExtractAssociatedIcon: the file's own icon, or that of programs. Partial: the file's type isn't asked for its icon.
+fn associated<S: Sys>(s: &S, path: Wide, index: u64, id: u64) -> Answer {
+    let p = guest_wide(s, path)?;
+    let i = if index != 0 { s.r16(index)? } else { 0 };
+    let mut icon = shellapi::ExtractIconW(s, 0, p, if i == 0xFFFF { 0 } else { i })?;
+    free_guest(s, p);
+    if id != 0 { s.w16(id, 1)?; }
+    // IDI_APPLICATION 32512.
+    if icon == 0 { if index != 0 { s.w16(index, 0)?; } icon = crate::icons::CopyIcon(s, crate::icons::LoadIconW(s, 0, 32512)?)?; }
+    Ok(icon)
+}
+pub fn ExtractAssociatedIconW<S: Sys>(s: &S, _instance: u64, path: u64, index: u64) -> Answer { let w = maybe_wide(s, path)?; associated(s, w, index, 0) }
+pub fn ExtractAssociatedIconA<S: Sys>(s: &S, _instance: u64, path: u64, index: u64) -> Answer { let w = maybe_narrow(s, path)?; associated(s, w, index, 0) }
+pub fn ExtractAssociatedIconExW<S: Sys>(s: &S, _instance: u64, path: u64, index: u64, id: u64) -> Answer { let w = maybe_wide(s, path)?; associated(s, w, index, id) }
+pub fn ExtractAssociatedIconExA<S: Sys>(s: &S, _instance: u64, path: u64, index: u64, id: u64) -> Answer { let w = maybe_narrow(s, path)?; associated(s, w, index, id) }
+pub fn DuplicateIcon<S: Sys>(s: &S, _instance: u64, icon: u64) -> Answer { crate::icons::CopyIcon(s, icon) }
+/// ShellAbout: a box with the program's name, after `#` a line of its own, and what it wants to add. Partial: without the icon.
+fn about<S: Sys>(s: &S, h: u64, title: Wide, other: Wide) -> Answer {
+    let cut = title.find(35);
+    let mut b = Buffer::new(s);
+    b.wide(if cut < title.count { title.from(cut + 1) } else { title });
+    if other.count != 0 { b.unit(10); b.wide(other); }
+    let (t, c) = (guest_wide(s, b.done())?, guest_wide(s, title.first(cut))?);
+    crate::user::MessageBoxW(s, h, t, c, 0x40)?;
+    free_guest(s, t);
+    free_guest(s, c);
+    Ok(1)
+}
+pub fn ShellAboutW<S: Sys>(s: &S, h: u64, title: u64, other: u64, _icon: u64) -> Answer { let (a, b) = (maybe_wide(s, title)?, maybe_wide(s, other)?); about(s, h, a, b) }
+pub fn ShellAboutA<S: Sys>(s: &S, h: u64, title: u64, other: u64, _icon: u64) -> Answer { let (a, b) = (maybe_narrow(s, title)?, maybe_narrow(s, other)?); about(s, h, a, b) }
+/// SHGetNewLinkInfo: the path of a new shortcut in a folder: `Shortcut to` isn't added, as since Windows 7. SHGNLI_NOUNIQUE 4
+/// lets it be one that is there. Partial: SHGNLI_PIDL 1 isn't taken.
+fn link_name<S: Sys>(s: &S, target: Wide, folder: Wide, to: u64, copy: u64, flags: u64, narrow: bool) -> Answer {
+    s.want32(copy, 0)?;
+    if flags & 1 != 0 { return Ok(0); }
+    let name = target.from(target.after_last(92));
+    let dot = name.after_last(46);
+    let mut b = Buffer::new(s);
+    b.wide(if dot > 1 { name.first(dot - 1) } else { name });
+    b.ascii(b".lnk");
+    let one = b.done();
+    let w = joined(s, folder, one);
+    if flags & 4 != 0 || !exists(s, w)? { return Ok(bool_of(put_text(s, to, MAX_PATH, w, narrow)?)); }
+    let p = guest_keep(s, 2 * MAX_PATH);
+    let r = free_name(s, folder, one, p, MAX_PATH, 2)?;
+    if r != 0 { put_text(s, to, MAX_PATH, s.wide(p)?, narrow)?; }
+    free_guest(s, p);
+    Ok(r)
+}
+pub fn SHGetNewLinkInfoW<S: Sys>(s: &S, target: u64, folder: u64, to: u64, copy: u64, flags: u64) -> Answer { if flags & 1 != 0 { s.want32(copy, 0)?; return Ok(0); } let (a, b) = (maybe_wide(s, target)?, maybe_wide(s, folder)?); link_name(s, a, b, to, copy, flags, false) }
+pub fn SHGetNewLinkInfoA<S: Sys>(s: &S, target: u64, folder: u64, to: u64, copy: u64, flags: u64) -> Answer { if flags & 1 != 0 { s.want32(copy, 0)?; return Ok(0); } let (a, b) = (maybe_narrow(s, target)?, maybe_narrow(s, folder)?); link_name(s, a, b, to, copy, flags, true) }
+pub fn SHQueryRecycleBinA<S: Sys>(s: &S, _root: u64, info: u64) -> Answer { shellapi::SHQueryRecycleBinW(s, 0, info) }
+pub fn SHEmptyRecycleBinA<S: Sys>(s: &S, owner: u64, _root: u64, flags: u64) -> Answer { shellapi::SHEmptyRecycleBinW(s, owner, 0, flags) }
+/// SHValidateUNC: whether a path is one of a server. Partial: it isn't connected to.
+pub fn SHValidateUNC<S: Sys>(s: &S, _h: u64, path: u64, _flags: u64) -> Answer { let w = maybe_wide(s, path)?; Ok(bool_of(w.count > 2 && w.get(0) == 92 && w.get(1) == 92)) }
+
+// version.dll's: VerFindFile and VerInstallFile, from its pages.
+
+fn folder_of<S: Sys>(s: &S, name: &[u8]) -> Wide { ascii(s, name) }
+/// A text for a buffer whose size is in characters, with the zero, at `size`: whether it had the room.
+fn sized<S: Sys>(s: &S, to: u64, size: u64, w: Wide, narrow: bool) -> Result<bool, Fault> {
+    let room = s.r32(size)?;
+    let n = if narrow { text::narrow(s, text::ANSI, w, 63).1 } else { w.count };
+    s.w32(size, n + 1)?;
+    if to == 0 || n >= room { return Ok(false); }
+    put_text(s, to, room, w, narrow)
+}
+/// VerFindFile: VFFF_ISSHAREDFILE 1 puts a file into the system's folder. VFF_CURNEDEST 1 if the file is elsewhere than where it
+/// ought to go, VFF_FILEINUSE 2, VFF_BUFFTOOSMALL 4.
+fn find_place<S: Sys>(s: &S, flags: u64, name: Wide, windows: Wide, app: Wide, now: u64, now_size: u64, to: u64, to_size: u64, narrow: bool) -> Answer {
+    let system = folder_of(s, b"C:\\Windows\\System32");
+    let windows = if windows.count != 0 { windows } else { folder_of(s, b"C:\\Windows") };
+    let shared = flags & 1 != 0;
+    let mut current = Wide { at: 0, count: 0 };
+    let order = if shared { [system, windows, app] } else { [app, windows, system] };
+    let mut i = 0usize;
+    while i < 3 && current.count == 0 { if order[i].count != 0 && name.count != 0 && exists(s, joined(s, order[i], name))? { current = order[i]; } i += 1; }
+    let place = if shared { system } else { app };
+    let mut r = if current.count == 0 || !text::same(current, place) { 1u64 } else { 0 };
+    if current.count != 0 {
+        // Opened with no sharing, a file in use can't be.
+        let p = guest_wide(s, joined(s, current, name))?;
+        let h = crate::k_files::CreateFileW(s, p, 0xC0000000, 0, 0, 3, 0, 0)?;
+        free_guest(s, p);
+        if h & 0xFFFFFFFF == 0xFFFFFFFF { if crate::rtl::last_error(s) == 32 { r |= 2; } } else { crate::k_files::CloseHandle(s, h)?; }
+    }
+    if !sized(s, now, now_size, current, narrow)? { r |= 4; }
+    if !sized(s, to, to_size, place, narrow)? { r |= 4; }
+    Ok(r)
+}
+pub fn VerFindFileW<S: Sys>(s: &S, flags: u64, name: u64, windows: u64, app: u64, now: u64, now_size: u64, to: u64, to_size: u64) -> Answer { let (a, b, c) = (maybe_wide(s, name)?, maybe_wide(s, windows)?, maybe_wide(s, app)?); find_place(s, flags, a, b, c, now, now_size, to, to_size, false) }
+pub fn VerFindFileA<S: Sys>(s: &S, flags: u64, name: u64, windows: u64, app: u64, now: u64, now_size: u64, to: u64, to_size: u64) -> Answer { let (a, b, c) = (maybe_narrow(s, name)?, maybe_narrow(s, windows)?, maybe_narrow(s, app)?); find_place(s, flags, a, b, c, now, now_size, to, to_size, true) }
+/// The version of a file, its language and its kind, or None for a file without: VS_FIXEDFILEINFO has the version at 8 and
+/// the kind at 36.
+fn version_of<S: Sys>(s: &S, path: u64) -> Result<Option<(u64, u64, u64)>, Fault> {
+    let n = crate::k_reg::GetFileVersionInfoSizeW(s, path, 0)?;
+    if n == 0 { return Ok(None); }
+    let p = guest_keep(s, n + 64);
+    if p == 0 { return Ok(None); }
+    let q = p + n + 7 & !7;
+    let mut r = None;
+    if crate::k_reg::GetFileVersionInfoW(s, path, 0, n, p)? != 0 {
+        s.w16(q + 16, 92)?;
+        if crate::k_reg::VerQueryValueW(s, p, q + 16, q, q + 8)? != 0 {
+            let v = s.rp(q)?;
+            let (version, kind) = (s.r32(v + 8)? << 32 | s.r32(v + 12)?, s.r32(v + 36)?);
+            let t = guest_wide(s, ascii(s, b"\\VarFileInfo\\Translation"))?;
+            let language = if crate::k_reg::VerQueryValueW(s, p, t, q, q + 8)? != 0 { let at = s.rp(q)?; s.r32(at)? } else { 0 };
+            free_guest(s, t);
+            r = Some((version, language, kind));
+        }
+    }
+    free_guest(s, p);
+    Ok(r)
+}
+/// VerInstallFile: VIFF_FORCEINSTALL 1 and VIFF_DONTDELETEOLD 2. VIF_TEMPFILE 1, VIF_MISMATCH 2, VIF_SRCOLD 4, VIF_DIFFLANG 8,
+/// VIF_DIFFTYPE 0x20, VIF_WRITEPROT 0x40, VIF_FILEINUSE 0x80, VIF_CANNOTREADSRC 0x10000, VIF_CANNOTREADDST 0x20000 and VIF_BUFFTOOSMALL 0x40000.
+fn install<S: Sys>(s: &S, flags: u64, from: Wide, name: Wide, source: Wide, folder: Wide, old: Wide, temporary: u64, size: u64, narrow: bool) -> Answer {
+    let a = guest_wide(s, joined(s, source, from))?;
+    let b = guest_wide(s, joined(s, folder, name))?;
+    let done = |r: u64| -> Answer { free_guest(s, a); free_guest(s, b); Ok(r) };
+    if !exists(s, s.wide(a)?)? { return done(0x10000); }
+    // VIF_CANNOTREADSRC and VIF_MISMATCH.
+    if exists(s, s.wide(b)?)? && flags & 1 == 0 {
+        if let (Some(x), Some(y)) = (version_of(s, a)?, version_of(s, b)?) {
+            let mut r = 0u64;
+            if x.0 < y.0 { r |= 6; }
+            if x.1 != y.1 { r |= 10; }
+            if x.2 != y.2 { r |= 0x22; }
+            if r != 0 { return done(r); }
+        }
+    }
+    if crate::k_files::CopyFileW(s, a, b, 0)? == 0 {
+        return done(match crate::rtl::last_error(s) { 32 => 0x80, 5 | 19 => 0x40, 3 => 0x20000, _ => 0x800 });
+    }
+    if temporary != 0 && size != 0 && !sized(s, temporary, size, Wide { at: 0, count: 0 }, narrow)? { return done(0x40000); }
+    // A file of the same name that was found elsewhere goes, unless it is to stay.
+    if flags & 2 == 0 && old.count != 0 && !text::same(old, folder) {
+        let p = guest_wide(s, joined(s, old, name))?;
+        if exists(s, s.wide(p)?)? && crate::k_files::DeleteFileW(s, p)? == 0 { free_guest(s, p); return done(0x1000); }
+        free_guest(s, p);
+    }
+    done(0)
+}
+pub fn VerInstallFileW<S: Sys>(s: &S, flags: u64, from: u64, name: u64, source: u64, folder: u64, old: u64, temporary: u64, size: u64) -> Answer {
+    let (a, b, c, d, e) = (maybe_wide(s, from)?, maybe_wide(s, name)?, maybe_wide(s, source)?, maybe_wide(s, folder)?, maybe_wide(s, old)?);
+    install(s, flags, a, b, c, d, e, temporary, size, false)
+}
+pub fn VerInstallFileA<S: Sys>(s: &S, flags: u64, from: u64, name: u64, source: u64, folder: u64, old: u64, temporary: u64, size: u64) -> Answer {
+    let (a, b, c, d, e) = (maybe_narrow(s, from)?, maybe_narrow(s, name)?, maybe_narrow(s, source)?, maybe_narrow(s, folder)?, maybe_narrow(s, old)?);
+    install(s, flags, a, b, c, d, e, temporary, size, true)
+}
+pub fn GetFileVersionInfoSizeExA<S: Sys>(s: &S, _flags: u64, name: u64, zero: u64) -> Answer { crate::k_reg::GetFileVersionInfoSizeA(s, name, zero) }
+pub fn GetFileVersionInfoExA<S: Sys>(s: &S, _flags: u64, name: u64, zero: u64, size: u64, to: u64) -> Answer { crate::k_reg::GetFileVersionInfoA(s, name, zero, size, to) }

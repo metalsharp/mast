@@ -13,10 +13,16 @@ use crate::status::*;
 
 /// Ends a function of the API: its scratch space is free again, and a fault becomes an exception.
 pub fn finish(s: &Mac, mark: u64, r: Answer) -> u64 {
+    if s.p(TRACE) != 0 { if let Ok(v) = r { given(s, v); } }
     s.set_t(SCRATCH, mark);
     match r {
         Ok(v) => v,
         Err(Fault::Raise(code)) => exception::raise(s, code, 0, &[]),
+        // A system service tells of a bad address by its status. No exception comes of it, as the kernel's own code met it.
+        Err(Fault::Access(at, kind)) if service(s) => match exception::refused(s, at, kind) {
+            Some(status) => status,
+            None => { s.set_t(RIP, s.t(RIP) - 2); s.t(EXPORT) }
+        },
         Err(Fault::Access(at, kind)) => {
             // The program sees it as a fault in the stub. If it was the next page of the stack, the stub's
             // `syscall` runs again: rax gets the number back that it had.
@@ -44,6 +50,15 @@ pub fn no_stack(t: u64, at: u64) -> u64 {
 /// A function of the Mac's mathematics gave what isn't finite.
 pub fn math_error(t: u64, bits: u64, reals: u64, single: u64) -> u64 { crate::crt_math::judge(&Mac { thread: t }, bits, reals, single != 0) }
 
+/// Whether the call is one of a system service: by its number, or by a name in ntdll that begins with Nt or Zw.
+fn service(s: &Mac) -> bool {
+    let number = s.t(EXPORT);
+    if number & 0xC0000000 == 0 { return true; }
+    if number & 0x80000000 == 0 { return false; }
+    let at = name(number & 0xFFFFFF);
+    let two = (peek8(at), peek8(at + 1));
+    (two == (0x4E, 0x74) || two == (0x5A, 0x77)) && peek8(at + 2) & 0xE0 == 0x40
+}
 fn name(id: u64) -> u64 { peek(host::exports() + 32 * id + 16) }
 fn put_name(b: &mut Buffer<Mac>, id: u64) { let at = name(id); b.bytes(at, host::strlen(at)); }
 
@@ -86,21 +101,79 @@ pub fn unknown(t: u64) -> u64 {
     INVALID_SYSTEM_SERVICE
 }
 
+/// For the trace: the text that an argument leads to, if the function's name ends with W and there is one.
+fn shown(s: &Mac, b: &mut Buffer<Mac>, number: u64, at: u64) {
+    if number & 0x80000000 == 0 || at < 0x10000 { return; }
+    let n = name(number & 0xFFFFFF);
+    if peek8(n + host::strlen(n) - 1) != 0x57 { return; }
+    let mut i = 0u64;
+    while i < 120 {
+        let c = match s.r16(at + 2 * i) { Ok(c) => c, Err(_) => return };
+        if c == 0 { break; }
+        if c < 32 || c > 126 { return; }
+        i += 1;
+    }
+    if i < 2 { return; }
+    b.text(b" \"");
+    let mut j = 0u64;
+    while j < i { b.byte(s.r16(at + 2 * j).unwrap_or(0)); j += 1; }
+    b.text(b"\"");
+}
+
+/// For the trace: a function's result. Those that every program calls all the time aren't told of.
+fn given(s: &Mac, v: u64) {
+    let number = s.t(EXPORT);
+    if number & 0x80000000 == 0 { return; }
+    // A callback's calls have taken the number's place in what called back.
+    let n = if number & 0xFFFFFF < 0x10000 { name(number & 0xFFFFFF) } else { 0 };
+    if n < 0x100000000 || !wanted(s, number) { return; }
+    let two = (peek8(n), peek8(n + 1), peek8(n + 3));
+    if two == (0x52, 0x74, 0x45) || two == (0x52, 0x74, 0x4C) || two == (0x52, 0x74, 0x41) || two == (0x52, 0x74, 0x46) { return; }
+    let mut b = Buffer::new(s);
+    b.text(b"    ");
+    put_name(&mut b, number & 0xFFFFFF);
+    b.text(b" gave ");
+    b.hex(v, if s.narrow() { 8 } else { 12 }, false);
+    s.tell(b.at, b.size);
+}
+
+/// Whether the trace is to tell of this function: with MAST_TRACE=1 of all, else of those that it names, between commas.
+/// A name with `*` at its end stands for all that begin so.
+fn wanted(s: &Mac, number: u64) -> bool {
+    let list = s.p(TRACE);
+    if list == 1 { return true; }
+    if number & 0x80000000 == 0 { return false; }
+    let n = name(number & 0xFFFFFF);
+    let mut p = list;
+    while peek8(p) != 0 {
+        let mut i = 0u64;
+        while peek8(p + i) == peek8(n + i) && peek8(n + i) != 0 { i += 1; }
+        let c = peek8(p + i);
+        if c == 0x2A || (c == 0 || c == 0x2C) && peek8(n + i) == 0 { return true; }
+        while peek8(p) != 0 && peek8(p) != 0x2C { p += 1; }
+        if peek8(p) == 0x2C { p += 1; }
+    }
+    false
+}
+
 /// With MAST_TRACE set, each call is told with its first four arguments.
 pub fn trace(t: u64) -> u64 {
     let s = Mac { thread: t };
     let mark = s.t(SCRATCH);
     let number = s.t(EXPORT);
+    if !wanted(&s, number) { return 0; }
     let mut b = Buffer::new(&s);
     if number & 0x80000000 != 0 { put_name(&mut b, number & 0xFFFFFF); }
     else if number & 0x40000000 != 0 { let at = crate::bridge::name(&s, number); b.bytes(at, host::strlen(at)); } else { b.text(b"service 0x"); b.hex(number, 3, false); }
-    if s.narrow() {
+    if s.narrow() && s.t(GATE) == 0 {
         // The guest's stack: where the call returns to, and its arguments.
         let sp = s.t(RSP) & 0xFFFFFFFF;
         let mut i = 1u64;
         while i < 7 { b.text(b" "); b.hex(s.r32(sp + 4 * i).unwrap_or(0), 8, false); i += 1; }
         b.text(b" from ");
         b.hex(s.r32(sp).unwrap_or(0), 8, false);
+        i = 1;
+        while i < 4 { shown(&s, &mut b, number, s.r32(sp + 4 * i).unwrap_or(0)); i += 1; }
         s.tell(b.at, b.size);
         s.set_t(SCRATCH, mark);
         return 0;
@@ -108,6 +181,7 @@ pub fn trace(t: u64) -> u64 {
     for field in [0x50u64, RDX, R8, R9].iter() { b.text(b" "); b.hex(s.t(*field), 12, false); }
     b.text(b" from ");
     b.hex(match s.r64(s.t(RSP)) { Ok(v) => v, Err(_) => 0 }, 12, false);
+    for field in [0x50u64, RDX, R8].iter() { shown(&s, &mut b, number, s.t(*field)); }
     s.tell(b.at, b.size);
     s.set_t(SCRATCH, mark);
     0

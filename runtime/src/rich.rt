@@ -1,0 +1,1645 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The rich edit controls: the class RICHEDIT of riched32.dll, RichEdit20A and RichEdit20W of riched20.dll, and
+//! RICHEDIT50W of msftedit.dll. `richdoc` has the text and its formats, `richview` how it is laid out and drawn,
+//! `richrtf` reads and writes RTF, and `richcom` has the control's COM objects; the messages are here.
+//!
+//! A class differs from the others in little: RICHEDIT ends a paragraph with CR LF and the others with CR, and the text
+//! in the messages of RICHEDIT and RichEdit20A is ANSI. A 32-bit program's structures are read in its own layout here,
+//! not by `signatures/messages`, since a program's classes that are made from these have names of their own.
+//!
+//! Partial: justified text is drawn as text at the left; tabs that center or align to the right are plain ones; there is no
+//! input of East Asian text in place, no drag and drop, no printing on paper, and no windowless control.
+
+use crate::controls;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep, scratch};
+use crate::region::Rect;
+use crate::richdoc::*;
+use crate::richview::*;
+use crate::state::*;
+use crate::window::{self, handle, record, W_STYLE, W_STATE, WS_VSCROLL, WS_HSCROLL};
+
+// The kinds of these classes, after comctl32's.
+pub const B_RICH10: u64 = 32;
+pub const B_RICH20A: u64 = 33;
+pub const B_RICH20W: u64 = 34;
+pub const B_RICH50: u64 = 35;
+
+const ES_READONLY: u64 = 0x800;
+const ES_WANTRETURN: u64 = 0x1000;
+const ES_SAVESEL: u64 = 0x8000;
+const ES_AUTOVSCROLL: u64 = 0x40;
+const ES_NUMBER: u64 = 0x2000;
+const TIMER: u64 = 0x4D415354;
+
+// Notifications by WM_COMMAND, and by WM_NOTIFY.
+const EN_SETFOCUS: u64 = 0x100;
+const EN_KILLFOCUS: u64 = 0x200;
+const EN_CHANGE: u64 = 0x300;
+const EN_UPDATE: u64 = 0x400;
+const EN_MAXTEXT: u64 = 0x501;
+const EN_HSCROLL: u64 = 0x601;
+const EN_VSCROLL: u64 = 0x602;
+const EN_MSGFILTER: u64 = 0x700;
+const EN_REQUESTRESIZE: u64 = 0x701;
+const EN_SELCHANGE: u64 = 0x702;
+const EN_PROTECTED: u64 = 0x704;
+const EN_LINK: u64 = 0x70B;
+
+// EM_SETEVENTMASK.
+const ENM_CHANGE: u64 = 1;
+const ENM_UPDATE: u64 = 2;
+const ENM_SCROLL: u64 = 4;
+const ENM_SCROLLEVENTS: u64 = 8;
+const ENM_KEYEVENTS: u64 = 0x10000;
+const ENM_MOUSEEVENTS: u64 = 0x20000;
+const ENM_REQUESTRESIZE: u64 = 0x40000;
+const ENM_SELCHANGE: u64 = 0x80000;
+const ENM_PROTECTED: u64 = 0x200000;
+const ENM_LINK: u64 = 0x4000000;
+
+// The classes.
+
+/// Registers the classes of a DLL that is loaded, and tells whether that brought new ones. riched32.dll has the
+/// first class, by riched20.dll, which it loads.
+pub fn register_if_loaded<S: Sys>(s: &S) -> bool {
+    let at = window::screen(s) + window::S_RICH;
+    let done = peek(at);
+    let mut now = done;
+    if done & 1 == 0 && (is_loaded(s, b"riched20.dll") || is_loaded(s, b"riched32.dll") && brought(s)) {
+        now |= 1;
+        poke(at, now);
+        // CS_DBLCLKS 8, CS_GLOBALCLASS 0x4000; the text cursor.
+        window::register_builtin_in(s, b"riched20.dll", b"RichEdit20A", B_RICH20A, b"MastRichEdit20AProc", 0x4008, 0, 32513, 0);
+        window::register_builtin_in(s, b"riched20.dll", b"RichEdit20W", B_RICH20W, b"MastRichEdit20WProc", 0x4008, 0, 32513, 0);
+    }
+    if done & 2 == 0 && now & 1 != 0 && is_loaded(s, b"riched32.dll") {
+        now |= 2;
+        poke(at, now);
+        window::register_builtin_in(s, b"riched20.dll", b"RICHEDIT", B_RICH10, b"MastRichEdit10Proc", 0x4008, 0, 32513, 0);
+    }
+    if done & 4 == 0 && is_loaded(s, b"msftedit.dll") {
+        now |= 4;
+        poke(at, now);
+        window::register_builtin_in(s, b"msftedit.dll", b"RICHEDIT50W", B_RICH50, b"MastRichEdit50Proc", 0x4008, 0, 32513, 0);
+    }
+    now != done
+}
+fn is_loaded<S: Sys>(s: &S, dll: &[u8]) -> bool { crate::module::loaded(s, crate::own::ascii(s, dll)).is_some() }
+fn brought<S: Sys>(s: &S) -> bool { match crate::module::load(s, crate::own::ascii(s, b"riched20.dll")) { Ok(Ok(_)) => true, _ => false } }
+
+pub fn MastRichEdit10Proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { proc(s, B_RICH10, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastRichEdit20AProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { proc(s, B_RICH20A, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastRichEdit20WProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { proc(s, B_RICH20W, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn MastRichEdit50Proc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { proc(s, B_RICH50, h, m & 0xFFFFFFFF, wp, lp) }
+/// The window procedure of version 1.0's class, which riched20.dll exports for programs that make the control themselves.
+pub fn RichEdit10ANSIWndProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { let _ = register_if_loaded(s); proc(s, B_RICH10, h, m & 0xFFFFFFFF, wp, lp) }
+pub fn RichEditANSIWndProc<S: Sys>(s: &S, h: u64, m: u64, wp: u64, lp: u64) -> Answer { let _ = register_if_loaded(s); proc(s, B_RICH20A, h, m & 0xFFFFFFFF, wp, lp) }
+/// REExtendedRegisterClass: a class for combo boxes and list boxes with rich text, which aren't here.
+pub fn REExtendedRegisterClass<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+pub fn state(w: u64) -> u64 { peek(w + W_STATE) }
+/// What a control holds goes back when its window ends.
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let e = state(w);
+    if e == 0 { return; }
+    poke(w + W_STATE, 0);
+    let _ = crate::richcom::control_gone(s, e);
+    drop_all(s, e);
+}
+fn make<S: Sys>(s: &S, w: u64, kind: u64) -> u64 {
+    let e = crate::richdoc::make();
+    poke(e + R_KIND, kind);
+    poke(e + R_LIMIT, 0x7FFF);
+    poke(e + R_BACK, crate::look::NONE);
+    poke(e + R_GOAL, NOWHERE);
+    poke(e + R_FLAGS, (if style(w) & WS_VSCROLL != 0 { F_VBAR } else { 0 }) | (if style(w) & WS_HSCROLL != 0 { F_HBAR } else { 0 })
+        | (if kind == B_RICH10 { F_PAIRS | F_ANSI } else if kind == B_RICH20A { F_ANSI } else { 0 }));
+    poke(w + W_STATE, e);
+    font_of(s, e, 0, controls::font(s, w));
+    e
+}
+const NOWHERE: u64 = 0x8000000000000000;
+/// Gives a format the size, weight and face of a GDI font.
+fn font_of<S: Sys>(s: &S, e: u64, k: u64, font: u64) {
+    let mark = window::room_mark(s);
+    let l = window::room(s, 92);
+    if crate::gdi::GetObjectW(s, font, 92, l).unwrap_or(0) != 0 {
+        let c = cf(e, k);
+        let mut high = signed32(peek32(l)) as i64;
+        if high >= 0 {
+            // The height of the cell. That of the characters is what is left without the room for accents, about an eighth.
+            let (all, _, _) = crate::gdi::font_height(s, font);
+            high = if high == 0 { 0 - all * 7 / 8 } else { 0 - high * 7 / 8 };
+        }
+        poke32(c + CF_HEIGHT, ((0 - high) * 15) as u64);
+        let weight = peek32(l + 16);
+        poke16(c + CF_WEIGHT, if weight == 0 { 400 } else { weight });
+        let mut on = 0u64;
+        if weight > 500 { on |= BOLD; }
+        if peek8(l + 20) != 0 { on |= ITALIC; }
+        if peek8(l + 21) != 0 { on |= UNDERLINE; }
+        if peek8(l + 22) != 0 { on |= STRIKEOUT; }
+        poke32(c + CF_EFFECTS, peek32(c + CF_EFFECTS) & !(BOLD | ITALIC | UNDERLINE | STRIKEOUT) | on);
+        poke8(c + CF_UNDERLINE, if on & UNDERLINE != 0 { 1 } else { 0 });
+        poke8(c + CF_CHARSET, peek8(l + 23));
+        poke8(c + CF_PITCH, peek8(l + 27));
+        copy(c + CF_FACE, l + 28, 64);
+    }
+    window::room_back(s, mark);
+}
+
+// What programs pass.
+
+/// An address in wParam or lParam. That of a 32-bit program may come with the sign of its upper bit.
+fn address<S: Sys>(s: &S, v: u64) -> u64 { if s.narrow() && v >> 32 == 0xFFFFFFFF { v & 0xFFFFFFFF } else { v } }
+/// Text of the program's up to its zero, in the control's own kind.
+fn text_at<S: Sys>(s: &S, e: u64, at: u64) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if has(e, F_ANSI) { crate::k_base::narrow_in(s, at) } else { s.wide(at) }
+}
+/// Text for the program in the control's kind, with a zero after it. How many units without it.
+fn give<S: Sys>(s: &S, e: u64, to: u64, t: Wide) -> Answer {
+    if has(e, F_ANSI) {
+        let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, t, 63);
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)?;
+        return Ok(n);
+    }
+    s.give(to, t.at, 2 * t.count)?;
+    s.w16(to + 2 * t.count, 0)?;
+    Ok(t.count)
+}
+fn key_down<S: Sys>(s: &S, k: u64) -> bool { match window::GetKeyState(s, k) { Ok(v) => v & 0x8000 != 0, Err(_) => false } }
+fn sign16(v: u64) -> i64 { let v = v & 0xFFFF; if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+fn alive<S: Sys>(s: &S, w: u64, e: u64) -> bool { state(w) == e && record(s, handle(w)) == w }
+fn read_only(w: u64) -> bool { style(w) & ES_READONLY != 0 }
+
+// Telling the parent.
+
+fn command<S: Sys>(s: &S, w: u64, e: u64, code: u64, mask: u64) -> Result<(), Fault> {
+    if mask != 0 && peek(e + R_MASK) & mask == 0 { return Ok(()); }
+    controls::notify(s, w, code)
+}
+fn notice<S: Sys>(s: &S, w: u64, code: u64, size: u64) -> u64 { crate::common::header(s, w, code, size) }
+/// EN_SELCHANGE, if the selection isn't what it last told. SELCHANGE: chrg 24, seltyp 32.
+fn tell_selection<S: Sys>(s: &S, w: u64, e: u64) -> Result<(), Fault> {
+    let (a, b) = sel(e);
+    if a == peek(e + R_TOLD_A) && b == peek(e + R_TOLD_B) { return Ok(()); }
+    poke(e + R_TOLD_A, a);
+    poke(e + R_TOLD_B, b);
+    if peek(e + R_MASK) & ENM_SELCHANGE == 0 { return Ok(()); }
+    let mark = window::room_mark(s);
+    let n = notice(s, w, EN_SELCHANGE, 40);
+    poke32(n + 24, a);
+    poke32(n + 28, b);
+    poke16(n + 32, kind_of_selection(e));
+    let _ = crate::common::send_notify(s, w, 0, n)?;
+    window::room_back(s, mark);
+    Ok(())
+}
+/// SEL_EMPTY 0, SEL_TEXT 1, SEL_OBJECT 2, SEL_MULTICHAR 4, SEL_MULTIOBJECT 8.
+fn kind_of_selection(e: u64) -> u64 {
+    let (a, b) = sel(e);
+    let (mut texts, mut objects, mut i) = (0u64, 0u64, a);
+    while i < b { if ch(e, i) == 0xFFFC { objects += 1; } else { texts += 1; } i += 1; }
+    (if texts > 0 { 1 } else { 0 }) | (if objects > 0 { 2 } else { 0 }) | (if texts > 1 { 4 } else { 0 }) | (if objects > 1 { 8 } else { 0 })
+}
+/// EN_REQUESTRESIZE: how large the control would show all of its text. REQRESIZE: rc 24.
+fn ask_resize<S: Sys>(s: &S, w: u64, e: u64, always: bool) -> Result<(), Fault> {
+    if peek(e + R_MASK) & ENM_REQUESTRESIZE == 0 || !always && peek(e + R_ASKED) == peek(e + R_HEIGHT) { return Ok(()); }
+    poke(e + R_ASKED, peek(e + R_HEIGHT));
+    let c = window::client_rect(w);
+    let (x, y) = window::client_origin(s, w);
+    let r = text_rect(w, e);
+    let wide = if wraps(w, e) { c.width() } else { peek(e + R_WIDEST) as i64 + r.l + 2 };
+    let p = peek(w + window::W_PARENT);
+    let (px, py) = if p != 0 { window::client_origin(s, p) } else { (0, 0) };
+    let mark = window::room_mark(s);
+    let n = notice(s, w, EN_REQUESTRESIZE, 40);
+    window::write_rect(s, n + 24, Rect::new(x - px, y - py, x - px + wide, y - py + peek(e + R_HEIGHT) as i64 + 2 * r.t))?;
+    let _ = crate::common::send_notify(s, w, 0, n)?;
+    window::room_back(s, mark);
+    Ok(())
+}
+/// EN_MSGFILTER: the parent may change a message, or keep it from the control. MSGFILTER: msg 24, wParam 28, lParam 36.
+fn filtered<S: Sys>(s: &S, w: u64, e: u64, message: u64, wp: u64, lp: u64) -> Result<Option<(u64, u64, u64)>, Fault> {
+    let mask = match message {
+        0x100..=0x108 => ENM_KEYEVENTS,
+        0x20A | 0x114 | 0x115 => ENM_SCROLLEVENTS,
+        0x200..=0x209 | 0x21 => ENM_MOUSEEVENTS,
+        _ => 0,
+    };
+    if peek(e + R_MASK) & mask == 0 { return Ok(Some((message, wp, lp))); }
+    let mark = window::room_mark(s);
+    let n = notice(s, w, EN_MSGFILTER, 48);
+    poke32(n + 24, message);
+    poke(n + 28, wp);
+    poke(n + 36, lp);
+    let r = crate::common::send_notify(s, w, 0, n)?;
+    let now = (peek32(n + 24), peek(n + 28), peek(n + 36));
+    window::room_back(s, mark);
+    // Of a 32-bit program the numbers come back without the upper half that they had.
+    let now = if s.narrow() { (now.0, if now.1 & 0xFFFFFFFF == wp & 0xFFFFFFFF { wp } else { now.1 }, if now.2 & 0xFFFFFFFF == lp & 0xFFFFFFFF { lp } else { now.2 }) } else { now };
+    Ok(if r & 0xFFFFFFFF != 0 { None } else { Some(now) })
+}
+/// EN_LINK for a mouse message on a link: whether the parent took it. ENLINK: msg 24, wParam 28, lParam 36, chrg 44.
+fn link_took<S: Sys>(s: &S, w: u64, e: u64, message: u64, wp: u64, lp: u64, x: i64, y: i64) -> Result<bool, Fault> {
+    if peek(e + R_MASK) & ENM_LINK == 0 { return Ok(false); }
+    let Some((a, b)) = link_at(s, w, e, x, y) else { return Ok(false); };
+    let mark = window::room_mark(s);
+    let n = notice(s, w, EN_LINK, 56);
+    poke32(n + 24, message);
+    poke(n + 28, wp);
+    poke(n + 36, lp);
+    poke32(n + 44, a);
+    poke32(n + 48, b);
+    let r = crate::common::send_notify(s, w, 0, n)?;
+    window::room_back(s, mark);
+    Ok(r & 0xFFFFFFFF != 0)
+}
+/// The link at a point of the client area.
+fn link_at<S: Sys>(s: &S, w: u64, e: u64, x: i64, y: i64) -> Option<(u64, u64)> {
+    if !on_text(w, e, x, y) { return None; }
+    let i = index_at(s, w, e, x, y, true);
+    if i >= len(e) || !is_link(e, i) { return None; }
+    let (mut a, mut b) = (i, i + 1);
+    while a > 0 && is_link(e, a - 1) { a -= 1; }
+    while b < len(e) && is_link(e, b) { b += 1; }
+    Some((a, b))
+}
+fn is_link(e: u64, i: u64) -> bool { peek32(cf(e, char_index(e, i)) + CF_EFFECTS) & LINK != 0 }
+/// Whether a place may change: not if there is protected text and the parent doesn't allow it with EN_PROTECTED.
+/// ENPROTECTED: msg 24, wParam 28, lParam 36, chrg 44.
+fn may_change<S: Sys>(s: &S, w: u64, e: u64, a: u64, b: u64, message: u64, wp: u64, lp: u64) -> Result<bool, Fault> {
+    let held = |i: u64| -> bool { i < len(e) && peek32(cf(e, char_index(e, i)) + CF_EFFECTS) & PROTECTED != 0 };
+    let mut found = a == b && a > 0 && held(a - 1) && held(a);
+    let mut i = a;
+    while i < b && !found { found = held(i); i += 1; }
+    if !found { return Ok(true); }
+    if peek(e + R_MASK) & ENM_PROTECTED == 0 { let _ = crate::look::MessageBeep(s, 0)?; return Ok(false); }
+    let mark = window::room_mark(s);
+    let n = notice(s, w, EN_PROTECTED, 56);
+    poke32(n + 24, message);
+    poke(n + 28, wp);
+    poke(n + 36, lp);
+    poke32(n + 44, a);
+    poke32(n + 48, b);
+    let r = crate::common::send_notify(s, w, 0, n)?;
+    window::room_back(s, mark);
+    Ok(r & 0xFFFFFFFF == 0 && alive(s, w, e))
+}
+
+// After changes.
+
+/// After `count` units came in the place of `gone` at `at`: links found, lines made, and the parent told.
+pub fn changed<S: Sys>(s: &S, w: u64, e: u64, at: u64, gone: u64, count: u64, show: bool) -> Result<(), Fault> {
+    poke(e + R_MODIFIED, 1);
+    if has(e, F_URLS) { find_links(e, at, at + count); }
+    lay(s, w, e, at, gone, count);
+    settle(s, w, e, show);
+    command(s, w, e, EN_UPDATE, ENM_UPDATE)?;
+    if !alive(s, w, e) { return Ok(()); }
+    ask_resize(s, w, e, false)?;
+    if !alive(s, w, e) { return Ok(()); }
+    tell_selection(s, w, e)?;
+    if !alive(s, w, e) || has(e, F_TELLING) { return Ok(()); }
+    flag(e, F_TELLING, true);
+    let r = command(s, w, e, EN_CHANGE, ENM_CHANGE);
+    if alive(s, w, e) { flag(e, F_TELLING, false); }
+    r
+}
+/// The bars, the caret and the picture for lines that were made anew.
+fn settle<S: Sys>(s: &S, w: u64, e: u64, show: bool) {
+    if peek(e + R_FROZEN) != 0 { return; }
+    let wide = text_rect(w, e).width();
+    update_bars(s, w, e);
+    // A bar that came or went leaves another width for the lines.
+    if text_rect(w, e).width() != wide && wraps(w, e) { lay_all(s, w, e); update_bars(s, w, e); }
+    let _ = scroll_to(s, w, e, peek(e + R_X) as i64, peek(e + R_Y) as i64);
+    if show { let _ = show_caret(s, w, e); }
+    place_caret(s, w, e);
+    redraw(s, w);
+}
+/// The lines anew after what changes them all, such as another width.
+pub fn again<S: Sys>(s: &S, w: u64, e: u64) { lay_all(s, w, e); settle(s, w, e, false); }
+
+/// EM_AUTOURLDETECT: marks the addresses in the paragraphs of a place as links, and what is no address any more not.
+fn find_links(e: u64, a: u64, b: u64) {
+    let (from, to) = (para_start(e, a), para_end(e, b));
+    let mut i = from;
+    while i < to {
+        if !address_unit(ch(e, i)) { unmark(e, i, i + 1); i += 1; continue; }
+        let mut j = i;
+        while j < to && address_unit(ch(e, j)) { j += 1; }
+        // An address may stand behind a parenthesis or a quotation mark, and ends before what ends a sentence.
+        let mut k = i;
+        while k < j && word_class(ch(e, k)) != 1 { k += 1; }
+        let mut end = j;
+        while end > k && ends_sentence(ch(e, end - 1)) { end -= 1; }
+        if is_address(e, k, end) {
+            unmark(e, i, k);
+            let mut q = k;
+            while q < end { let c = char_index(e, q); if peek32(cf(e, c) + CF_EFFECTS) & LINK == 0 { poke16(peek(e + R_CHARS) + 2 * q, with_effects(e, c, 0, LINK | FOUND_LINK)); } q += 1; }
+            unmark(e, end, j);
+        } else { unmark(e, i, j); }
+        i = j;
+    }
+}
+fn unmark(e: u64, a: u64, b: u64) {
+    let mut i = a;
+    while i < b { let c = char_index(e, i); if peek32(cf(e, c) + CF_EFFECTS) & FOUND_LINK != 0 { poke16(peek(e + R_CHARS) + 2 * i, without(e, c, LINK | FOUND_LINK)); } i += 1; }
+}
+fn ends_sentence(c: u64) -> bool { match c { 33 | 34 | 39 | 41 | 44 | 46 | 58 | 59 | 63 | 93 | 125 => true, _ => false } }
+fn address_unit(c: u64) -> bool { !(c <= 32 || c == 0xA0 || c == 60 || c == 62 || c == 34 || c == 0x3000 || c == 0xFFFC) }
+fn is_address(e: u64, a: u64, b: u64) -> bool {
+    let t = Wide { at: peek(e + R_TEXT) + 2 * a, count: b - a };
+    for sign in [b"http://" as &[u8], b"https://", b"ftp://", b"file:", b"mailto:", b"news:", b"gopher:", b"nntp:", b"telnet:", b"wais:", b"prospero:", b"outlook:", b"www."].iter() {
+        if t.starts(*sign) && t.count > sign.len() as u64 { return true; }
+    }
+    false
+}
+
+/// Moves the selection, and shows the caret if `show`.
+pub fn select<S: Sys>(s: &S, w: u64, e: u64, anchor: u64, caret: u64, show: bool) -> Result<(), Fault> {
+    let n = len(e);
+    let (a, c) = (least(anchor, n), least(caret, n));
+    if a != peek(e + R_ANCHOR) || c != peek(e + R_CARET) {
+        poke(e + R_ANCHOR, a);
+        poke(e + R_CARET, c);
+        poke(e + R_INSERT, 0);
+        poke(e + R_RUN, 0);
+        if peek(e + R_FROZEN) == 0 { redraw(s, w); }
+    }
+    if show { let _ = show_caret(s, w, e); }
+    place_caret(s, w, e);
+    tell_selection(s, w, e)
+}
+
+/// Text in the place of `a` to `b`, with the format that holds there, as typing puts it. How many units came.
+pub fn replace<S: Sys>(s: &S, w: u64, e: u64, a: u64, b: u64, t: Wide, kind: u64, limited: bool, show: bool) -> Answer {
+    let t = normal(s, e, t);
+    let t = if multi(w) { t } else { t.first(least(t.find(13), t.find(10))) };
+    let mut n = t.count;
+    if limited {
+        let left = len(e) - (b - a);
+        let room = if left >= peek(e + R_LIMIT) { 0 } else { peek(e + R_LIMIT) - left };
+        if n > room { n = room; command(s, w, e, EN_MAXTEXT, 0)?; if !alive(s, w, e) { return Ok(0); } }
+    }
+    if n == 0 && a == b { return Ok(0); }
+    // The place's own format: of what is replaced, or of what is before it.
+    let c = if has(e, F_PLAIN) { 0 } else if a < b && peek(e + R_INSERT) == 0 { without(e, char_index(e, a), if peek32(cf(e, char_index(e, a)) + CF_EFFECTS) & FOUND_LINK != 0 { LINK | FOUND_LINK } else { 0 }) } else { insert_format(e, a) };
+    let p = para_format(e, a);
+    crate::richcom::objects_moved(s, e, a, b - a, n)?;
+    put(s, e, a, b - a, t.first(n), c, p, kind);
+    // An emptied control keeps the format for what is typed next.
+    if len(e) == 0 { poke16(peek(e + R_CHARS), c); }
+    poke(e + R_ANCHOR, a + n);
+    poke(e + R_CARET, a + n);
+    poke(e + R_INSERT, 0);
+    poke(e + R_GOAL, NOWHERE);
+    changed(s, w, e, a, b - a, n, show)?;
+    Ok(n)
+}
+/// The same with units that have formats of their own.
+fn replace_with<S: Sys>(s: &S, w: u64, e: u64, a: u64, b: u64, r: crate::richrtf::Read, kind: u64, show: bool) -> Result<(), Fault> {
+    if has(e, F_PLAIN) { let _ = replace(s, w, e, a, b, Wide { at: r.at, count: r.count }, kind, false, show)?; return Ok(()); }
+    crate::richcom::objects_moved(s, e, a, b - a, r.count)?;
+    change(e, a, b - a, r.at, r.count, kind);
+    poke(e + R_ANCHOR, a + r.count);
+    poke(e + R_CARET, a + r.count);
+    poke(e + R_INSERT, 0);
+    changed(s, w, e, a, b - a, r.count, show)
+}
+/// All of the text anew, from plain text or RTF. Nothing before it can be undone.
+fn load<S: Sys>(s: &S, w: u64, e: u64, plain: Option<Wide>, rich: Option<crate::richrtf::Read>) -> Result<(), Fault> {
+    let n = len(e);
+    crate::richcom::objects_moved(s, e, 0, n, 0)?;
+    let before = has(e, F_NO_UNDO);
+    flag(e, F_NO_UNDO, true);
+    // Text without formats gets those that the empty control was given, or its default ones.
+    let (c, p) = if n == 0 && !has(e, F_PLAIN) { (insert_format(e, 0), para_index(e, 0)) } else { (0, 0) };
+    if let Some(r) = rich {
+        if has(e, F_PLAIN) { put(s, e, 0, n, Wide { at: r.at, count: r.count }, 0, 0, UID_UNKNOWN); }
+        else {
+            change(e, 0, n, r.at, r.count, UID_UNKNOWN);
+            poke16(peek(e + R_CHARS) + 2 * len(e), r.last_char);
+            poke16(peek(e + R_PARAS) + 2 * len(e), r.last_para);
+        }
+    }
+    if let Some(t) = plain {
+        let t = normal(s, e, t);
+        let t = if multi(w) { t } else { t.first(least(t.find(13), t.find(10))) };
+        put(s, e, 0, n, t, c, p, UID_UNKNOWN);
+        poke16(peek(e + R_CHARS) + 2 * len(e), c);
+        poke16(peek(e + R_PARAS) + 2 * len(e), p);
+    }
+    flag(e, F_NO_UNDO, before);
+    forget(e, R_UNDO);
+    forget(e, R_REDO);
+    poke(e + R_ANCHOR, 0);
+    poke(e + R_CARET, 0);
+    poke(e + R_INSERT, 0);
+    poke(e + R_RUN, 0);
+    poke(e + R_X, 0);
+    poke(e + R_Y, 0);
+    poke(e + R_LINE_COUNT, 0);
+    changed(s, w, e, 0, n, len(e), false)?;
+    if alive(s, w, e) { poke(e + R_MODIFIED, 0); }
+    Ok(())
+}
+/// Undo or redo.
+pub fn undo<S: Sys>(s: &S, w: u64, e: u64, redo: bool) -> Result<bool, Fault> {
+    // An object's reference isn't kept by a change, so with objects in the text there is none to go back to.
+    if crate::richcom::object_count(e) != 0 { return Ok(false); }
+    if step_back(e, redo) == None { return Ok(false); }
+    if has(e, F_URLS) { find_links(e, 0, len(e)); }
+    poke(e + R_LINE_COUNT, 0);
+    changed(s, w, e, 0, 0, 0, true)?;
+    Ok(true)
+}
+
+// Formats of characters.
+
+/// Reads a CHARFORMAT or CHARFORMAT2 of either kind of text into a record. Its size says which it is.
+fn read_format<S: Sys>(s: &S, at: u64) -> Result<Option<u64>, Fault> {
+    let size = s.r32(at)?;
+    let r = scratch(s, CF_SIZE);
+    fill(r, 0, CF_SIZE);
+    if size != 60 && size != 84 && size != 92 && size != 116 { return Ok(None); }
+    let from = s.span(at, size, READ)?;
+    let narrow = size == 60 || size == 84;
+    copy(r, from, 26);
+    if narrow {
+        let mut n = 0u64;
+        while n < 32 && peek8(from + 26 + n) != 0 { n += 1; }
+        let (w, _) = crate::text::widen(s, crate::text::ANSI, from + 26, n);
+        copy(r + CF_FACE, w.at, 2 * least(w.count, 31));
+    } else { copy(r + CF_FACE, from + 26, 62); }
+    if size == 84 || size == 116 {
+        let end = if narrow { 58 } else { 90 };
+        // C has the weight right after the name, and C++ two bytes later, where the structure that it derives from ends.
+        let early = peek16(from + end) != 0 && peek16(from + end) <= 1000;
+        let k = if early { end } else { end + 2 };
+        poke16(r + CF_WEIGHT, peek16(from + k));
+        poke16(r + CF_SPACING, peek16(from + k + 2));
+        copy(r + CF_BACK, from + end + 6, 20);
+    } else { poke32(r + CF_MASK, peek32(r + CF_MASK) & (0xF800003F)); }
+    Ok(Some(r))
+}
+fn give_format<S: Sys>(s: &S, at: u64, r: u64) -> Result<bool, Fault> {
+    let size = s.r32(at)?;
+    if size != 60 && size != 84 && size != 92 && size != 116 { return Ok(false); }
+    let to = s.span(at, size, WRITE)?;
+    let narrow = size == 60 || size == 84;
+    let more = size == 84 || size == 116;
+    let mask = peek32(r + CF_MASK);
+    poke32(to + 4, if more { mask } else { mask & 0xF800003F });
+    poke32(to + 8, peek32(r + CF_EFFECTS) & EFFECTS);
+    copy(to + 12, r + 12, 14);
+    if narrow {
+        fill(to + 26, 0, 32);
+        let mut n = 0u64;
+        while n < 31 && peek16(r + CF_FACE + 2 * n) != 0 { n += 1; }
+        let (from, m, _) = crate::text::narrow(s, crate::text::ANSI, Wide { at: r + CF_FACE, count: n }, 63);
+        copy(to + 26, from, least(m, 31));
+    } else { copy(to + 26, r + CF_FACE, 64); }
+    if more {
+        let end = if narrow { 58 } else { 90 };
+        poke16(to + end, peek16(r + CF_WEIGHT));
+        poke16(to + end + 2, peek16(r + CF_WEIGHT));
+        poke16(to + end + 4, peek16(r + CF_SPACING));
+        copy(to + end + 6, r + CF_BACK, 20);
+    }
+    Ok(true)
+}
+// What else but effects a mask chooses: its bit, and where that is in the record and how long.
+const FIELDS: [(u64, u64, u64); 13] = [(CFM_SIZE, CF_HEIGHT, 4), (CFM_COLOR, CF_COLOR, 4), (CFM_FACE, CF_FACE, 64), (CFM_OFFSET, CF_OFFSET, 4), (CFM_CHARSET, CF_CHARSET, 1),
+    (CFM_BACKCOLOR, CF_BACK, 4), (CFM_LCID, CF_LCID, 4), (CFM_UNDERLINETYPE, CF_UNDERLINE, 1), (CFM_WEIGHT, CF_WEIGHT, 2), (CFM_SPACING, CF_SPACING, 2), (CFM_KERNING, CF_KERNING, 2),
+    (CFM_STYLE, CF_STYLE, 2), (CFM_ANIMATION, CF_ANIMATION, 1)];
+/// Changes a format's record as another with a mask says.
+fn merge(to: u64, r: u64) {
+    let mask = peek32(r + CF_MASK);
+    let bits = mask & EFFECTS;
+    let mut effects = peek32(to + CF_EFFECTS) & !bits | peek32(r + CF_EFFECTS) & bits;
+    if mask & LINK != 0 { effects &= !FOUND_LINK; }
+    for (bit, at, size) in FIELDS.iter() {
+        if mask & *bit == 0 { continue; }
+        // An automatic colour has no number of its own.
+        if *bit == CFM_COLOR && effects & AUTOCOLOR != 0 || *bit == CFM_BACKCOLOR && effects & AUTOBACK != 0 { poke32(to + *at, 0); continue; }
+        if *bit == CFM_SIZE && signed32(peek32(r + CF_HEIGHT)) as i64 <= 0 { continue; }
+        copy(to + *at, r + *at, *size);
+    }
+    if mask & CFM_FACE != 0 && mask & CFM_CHARSET != 0 { poke8(to + CF_PITCH, peek8(r + CF_PITCH)); }
+    if mask & BOLD != 0 && mask & CFM_WEIGHT == 0 { poke16(to + CF_WEIGHT, if effects & BOLD != 0 { 700 } else { 400 }); }
+    if mask & CFM_WEIGHT != 0 && mask & BOLD == 0 { effects = if peek16(to + CF_WEIGHT) > 500 { effects | BOLD } else { effects & !BOLD }; }
+    if mask & UNDERLINE != 0 && mask & CFM_UNDERLINETYPE == 0 { poke8(to + CF_UNDERLINE, if effects & UNDERLINE != 0 { 1 } else { 0 }); }
+    if peek32(to + CF_HEIGHT) > 32760 { poke32(to + CF_HEIGHT, 32760); }
+    poke32(to + CF_EFFECTS, effects);
+}
+/// The number of a format changed so.
+fn merged(e: u64, k: u64, r: u64) -> u64 {
+    let c = keep(CF_SIZE);
+    copy(c, cf(e, k), CF_END);
+    merge(c, r);
+    let n = char_number(e, c);
+    give_back(c);
+    n
+}
+/// Changes the format of the characters from `a` to `b`, which may be the one after the text's last.
+fn format_chars<S: Sys>(s: &S, e: u64, a: u64, b: u64, r: u64) {
+    let n = b - a;
+    let to = cells_of(s, e, a, n);
+    let (mut was, mut now) = (0x10000u64, 0u64);
+    let mut i = 0u64;
+    while i < n {
+        let k = peek16(to + 2 * n + 2 * i);
+        if k != was { was = k; now = merged(e, k, r); }
+        poke16(to + 2 * n + 2 * i, now);
+        i += 1;
+    }
+    change(e, a, n, to, n, UID_UNKNOWN);
+}
+/// The default format changes, and text that has it with it.
+fn format_default<S: Sys>(s: &S, e: u64, r: u64) {
+    let c = cf(e, 0);
+    merge(c, r);
+    if peek(c + CF_FONT) != 0 { let _ = crate::gdi::DeleteObject(s, peek(c + CF_FONT)); poke(c + CF_FONT, 0); }
+}
+/// EM_SETCHARFORMAT: SCF_SELECTION 1, SCF_WORD 2, SCF_ALL 4, and the default without any.
+pub fn set_format<S: Sys>(s: &S, w: u64, e: u64, which: u64, r: u64) -> Result<bool, Fault> {
+    if has(e, F_PLAIN) || which & 7 == 0 {
+        format_default(s, e, r);
+        poke(e + R_LINE_COUNT, 0);
+        if which & 7 == 0 { again(s, w, e); } else { changed(s, w, e, 0, 0, 0, false)?; }
+        return Ok(true);
+    }
+    let (mut a, mut b) = sel(e);
+    if which & 4 != 0 { a = 0; b = len(e) + 1; }
+    else if a == b && which & 2 != 0 { let (x, y) = word_at(e, a); a = x; b = y; while b > a && word_class(ch(e, b - 1)) == 0 { b -= 1; } }
+    if a == b {
+        // For what is typed next. An empty control has it from now on.
+        let k = merged(e, insert_format(e, a), r);
+        poke(e + R_INSERT, k + 1);
+        if len(e) == 0 { poke16(peek(e + R_CHARS), k); poke(e + R_LINE_COUNT, 0); again(s, w, e); } else { place_caret(s, w, e); }
+        return Ok(true);
+    }
+    begin(e, UID_UNKNOWN, false);
+    format_chars(s, e, a, b, r);
+    if which & 4 != 0 { poke(e + R_INSERT, 0); }
+    let n = least(b, len(e)) - a;
+    changed(s, w, e, a, n, n, false)?;
+    Ok(true)
+}
+/// The format of the selection: its first character's, and in the mask what all of its characters have.
+pub fn format_of<S: Sys>(s: &S, e: u64, a: u64, b: u64) -> u64 {
+    let r = scratch(s, CF_SIZE);
+    let mut mask = EFFECTS | CFM_REVAUTHOR;
+    for (bit, _, _) in FIELDS.iter() { mask |= *bit; }
+    let first = if a == b { insert_format(e, a) } else { char_index(e, a) };
+    copy(r, cf(e, first), CF_SIZE);
+    let (mut i, mut last) = (a, first);
+    while i < b {
+        let k = char_index(e, i);
+        i += 1;
+        if k == last { continue; }
+        last = k;
+        let c = cf(e, k);
+        mask &= !((peek32(c + CF_EFFECTS) ^ peek32(r + CF_EFFECTS)) & EFFECTS);
+        for (bit, at, size) in FIELDS.iter() { if !crate::own::same(c + *at, r + *at, *size) { mask &= !*bit; } }
+    }
+    poke32(r + CF_MASK, mask);
+    r
+}
+
+// Formats of paragraphs.
+
+// PFM_, where each is in PARAFORMAT2, and how long.
+const PARTS: [(u64, u64, u64); 16] = [(1, PF_START, 4), (2, PF_RIGHT, 4), (4, PF_OFFSET, 4), (8, PF_ALIGN, 2), (0x10, PF_TAB_COUNT, 130), (0x20, PF_NUMBERING, 2), (0x40, PF_BEFORE, 4),
+    (0x80, PF_AFTER, 4), (0x100, PF_SPACING, 4), (0x100, PF_RULE, 1), (0x400, PF_STYLE, 2), (0x800, PF_BORDER_SPACE, 6), (0x1000, PF_SHADE_WEIGHT, 4), (0x2000, PF_NUMBER_STYLE, 2),
+    (0x4000, PF_NUMBER_TAB, 2), (0x8000, PF_NUMBER_START, 2)];
+/// EM_SETPARAFORMAT for the paragraphs of the selection, from a record with a mask.
+pub fn set_paragraphs<S: Sys>(s: &S, w: u64, e: u64, a: u64, b: u64, r: u64) -> Result<(), Fault> {
+    let from = para_start(e, a);
+    // A selection up to a paragraph's beginning doesn't reach into it.
+    let last = if b > a && b > 0 && (ch(e, b - 1) == 13 || ch(e, b - 1) == 10) { b - 1 } else { b };
+    let end = para_end(e, last);
+    let to = if end >= len(e) { len(e) + 1 } else { end + break_at(e, end) };
+    let n = to - from;
+    let cells = cells_of(s, e, from, n);
+    let mask = peek32(r + PF_MASK);
+    let p = keep(PF_SIZE);
+    let (mut was, mut now, mut i) = (0x10000u64, 0u64, 0u64);
+    // Every unit of a paragraph has the format that its end has.
+    let mut start = 0u64;
+    while start < n {
+        let mut stop = start;
+        while stop + 1 < n && !(break_at(e, from + stop) != 0) { stop += 1; }
+        let k = peek16(cells + 4 * n + 2 * stop);
+        stop += most(break_at(e, from + stop), 1);
+        if k != was {
+            was = k;
+            copy(p, pf(e, k), PF_SIZE);
+            for (bit, at, size) in PARTS.iter() { if mask & *bit != 0 { copy(p + *at, r + *at, *size); } }
+            // PFM_OFFSETINDENT: the start moves by that much.
+            if mask & 0x80000000 != 0 { let v = (peek32(pf(e, k) + PF_START) + peek32(r + PF_START)) & 0xFFFFFFFF; poke32(p + PF_START, if signed32(v) as i64 >= 0 { v } else { 0 }); }
+            let bits = mask >> 16 & 0x7FFF;
+            poke16(p + PF_EFFECTS, peek16(p + PF_EFFECTS) & !bits | peek16(r + PF_EFFECTS) & bits);
+            now = para_number(e, p);
+        }
+        i = start;
+        while i < stop && i < n { poke16(cells + 4 * n + 2 * i, now); i += 1; }
+        start = stop;
+    }
+    give_back(p);
+    change(e, from, n, cells, n, UID_UNKNOWN);
+    let n = least(to, len(e)) - from;
+    changed(s, w, e, from, n, n, false)
+}
+fn read_paragraph<S: Sys>(s: &S, at: u64) -> Result<Option<u64>, Fault> {
+    let size = s.r32(at)?;
+    if size != 156 && size != 188 { return Ok(None); }
+    let r = scratch(s, PF_SIZE);
+    fill(r, 0, PF_SIZE);
+    copy(r, s.span(at, size, READ)?, size);
+    if size == 156 { poke32(r + PF_MASK, peek32(r + PF_MASK) & 0x8001003F); }
+    Ok(Some(r))
+}
+pub fn paragraph_of<S: Sys>(s: &S, e: u64, a: u64, b: u64) -> u64 {
+    let r = scratch(s, PF_SIZE);
+    copy(r, pf(e, para_format(e, a)), PF_SIZE);
+    let mut mask = 0x7FFF0000u64;
+    for (bit, _, _) in PARTS.iter() { mask |= *bit; }
+    let mut i = para_end(e, a) + most(break_at(e, para_end(e, a)), 1);
+    while i < b {
+        let end = para_end(e, i);
+        let p = pf(e, para_index(e, end));
+        for (bit, at, size) in PARTS.iter() { if !crate::own::same(p + *at, r + *at, *size) { mask &= !*bit; } }
+        mask &= !((peek16(p + PF_EFFECTS) ^ peek16(r + PF_EFFECTS)) << 16);
+        i = end + most(break_at(e, end), 1);
+    }
+    poke32(r + PF_MASK, mask);
+    r
+}
+
+// Streams.
+
+const PIECE: u64 = 4096;
+/// EM_STREAMIN: SF_TEXT 1, SF_RTF 2, SF_UNICODE 0x10, SF_USECODEPAGE 0x20 with the code page above, SFF_SELECTION 0x8000.
+/// EDITSTREAM: dwCookie 0, dwError 8 (4 in 32 bits), pfnCallback 12 (8).
+fn stream_in<S: Sys>(s: &S, w: u64, e: u64, how: u64, at: u64) -> Answer {
+    let (cookie, function) = (s.rp(at)?, s.rp(s.part(at, 12, 8))?);
+    s.w32(s.part(at, 8, 4), 0)?;
+    let (mut bytes, mut size, mut room) = (keep(4 * PIECE), 0u64, 4 * PIECE);
+    let mark = window::room_mark(s);
+    let b = window::room_low(s, PIECE + 16);
+    let mut failed = 0u64;
+    loop {
+        poke32(b + PIECE, 0);
+        failed = s.call(function, &[cookie, b, PIECE, b + PIECE])? & 0xFFFFFFFF;
+        let got = peek32(b + PIECE);
+        if failed != 0 || got == 0 || got > PIECE { break; }
+        if size + got > room { let more = keep(2 * room); copy(more, bytes, size); give_back(bytes); bytes = more; room = 2 * room; }
+        copy(bytes + size, b, got);
+        size += got;
+        if !alive(s, w, e) { break; }
+    }
+    window::room_back(s, mark);
+    if !alive(s, w, e) { give_back(bytes); return Ok(0); }
+    if failed != 0 { s.w32(s.part(at, 8, 4), failed)?; }
+    let part = how & 0x8000 != 0;
+    let unit = if how & 0x10 != 0 { 2 } else { 1 };
+    let r = if how & 2 != 0 {
+        match crate::richrtf::read(s, e, bytes, size / unit, unit, !part) {
+            Some(r) => { let n = r.count; if part { let (a, b) = sel(e); begin(e, UID_UNKNOWN, false); replace_with(s, w, e, a, b, r, UID_UNKNOWN, false)?; } else { load(s, w, e, None, Some(r))?; } Ok(n) }
+            // What isn't RTF is refused.
+            None => { if failed == 0 && size != 0 { s.w32(s.part(at, 8, 4), 0xFFFFFFF0)?; } else if size == 0 && !part { load(s, w, e, Some(Wide { at: 0, count: 0 }), None)?; } Ok(0) }
+        }
+    } else {
+        let page = if how & 0x20 != 0 { crate::text::real_page(how >> 16 & 0xFFFF) } else { crate::text::ANSI };
+        let t = if unit == 2 { let skip = if size >= 2 && peek16(bytes) == 0xFEFF { 1 } else { 0 }; Wide { at: bytes + 2 * skip, count: size / 2 - skip } } else {
+            let skip = if page == crate::text::UTF8 && size >= 3 && peek8(bytes) == 0xEF && peek8(bytes + 1) == 0xBB && peek8(bytes + 2) == 0xBF { 3 } else { 0 };
+            let (t, _) = crate::text::widen(s, page, bytes + skip, size - skip);
+            t
+        };
+        if part { let (a, b) = sel(e); begin(e, UID_UNKNOWN, false); let _ = replace(s, w, e, a, b, t, UID_UNKNOWN, false, false)?; } else { load(s, w, e, Some(t), None)?; }
+        Ok(t.count)
+    };
+    give_back(bytes);
+    r
+}
+/// EM_STREAMOUT: as EM_STREAMIN, and SF_RTFNOOBJS 3 and SF_TEXTIZED 4, which leave objects out as the others do here.
+fn stream_out<S: Sys>(s: &S, _w: u64, e: u64, how: u64, at: u64) -> Answer {
+    let (cookie, function) = (s.rp(at)?, s.rp(s.part(at, 12, 8))?);
+    s.w32(s.part(at, 8, 4), 0)?;
+    let part = how & 0x8000 != 0;
+    let (a, b) = if part { sel(e) } else { (0, len(e)) };
+    let (from, size) = if how & 15 == 2 || how & 15 == 3 { crate::richrtf::write(s, e, a, b, !part) } else {
+        let t = text_between(s, e, a, b, true, false);
+        if how & 0x10 != 0 { (t.at, 2 * t.count) } else {
+            let (x, n, _) = crate::text::narrow(s, if how & 0x20 != 0 { crate::text::real_page(how >> 16 & 0xFFFF) } else { crate::text::ANSI }, t, 63);
+            (x, n)
+        }
+    };
+    // The callback may change the control, so the bytes are the stream's own.
+    let bytes = keep(size);
+    copy(bytes, from, size);
+    let mark = window::room_mark(s);
+    let to = window::room_low(s, PIECE + 16);
+    let mut done = 0u64;
+    while done < size {
+        let n = least(size - done, PIECE);
+        copy(to, bytes + done, n);
+        poke32(to + PIECE, 0);
+        let failed = s.call(function, &[cookie, to, n, to + PIECE])? & 0xFFFFFFFF;
+        if failed != 0 { s.w32(s.part(at, 8, 4), failed)?; break; }
+        let got = peek32(to + PIECE);
+        if got == 0 { break; }
+        done += least(got, n);
+    }
+    window::room_back(s, mark);
+    give_back(bytes);
+    Ok(done)
+}
+
+// The clipboard.
+
+fn rtf_format<S: Sys>(s: &S) -> u64 { window::ready(s); window::atom_of(s, crate::own::ascii(s, b"Rich Text Format")) }
+fn put_data<S: Sys>(s: &S, format: u64, at: u64, size: u64) -> Result<(), Fault> {
+    // GMEM_MOVEABLE | GMEM_ZEROINIT.
+    let m = crate::k_base::LocalAlloc(s, 0x42, size + 2)?;
+    if m == 0 { return Ok(()); }
+    let p = crate::k_base::LocalLock(s, m)?;
+    copy(p, at, size);
+    let _ = crate::k_base::LocalUnlock(s, m)?;
+    let _ = crate::clipboard::SetClipboardData(s, format, m)?;
+    Ok(())
+}
+pub fn copy_out<S: Sys>(s: &S, w: u64, e: u64, a: u64, b: u64) -> Result<(), Fault> {
+    if a >= b || crate::clipboard::OpenClipboard(s, handle(w))? == 0 { return Ok(()); }
+    let _ = crate::clipboard::EmptyClipboard(s)?;
+    if !has(e, F_PLAIN) { let (at, size) = crate::richrtf::write(s, e, a, b, false); put_data(s, rtf_format(s), at, size)?; }
+    let t = text_between(s, e, a, b, true, false);
+    put_data(s, 13, t.at, 2 * t.count)?;
+    let _ = crate::clipboard::CloseClipboard(s)?;
+    Ok(())
+}
+pub fn can_paste<S: Sys>(s: &S, e: u64, format: u64) -> Result<bool, Fault> {
+    let rtf = !has(e, F_PLAIN) && crate::clipboard::IsClipboardFormatAvailable(s, rtf_format(s))? != 0;
+    Ok(match format { 0 => rtf || crate::clipboard::has_text(s), 1 | 13 => crate::clipboard::has_text(s), _ => rtf && format == rtf_format(s) })
+}
+/// Pastes over the selection: RTF if there is any and the format asked for isn't text.
+pub fn paste<S: Sys>(s: &S, w: u64, e: u64, format: u64) -> Result<(), Fault> {
+    let (a, b) = sel(e);
+    let rtf = rtf_format(s);
+    if (format == 0 || format == rtf) && can_paste(s, e, rtf)? {
+        if crate::clipboard::OpenClipboard(s, handle(w))? == 0 { return Ok(()); }
+        let m = crate::clipboard::GetClipboardData(s, rtf)?;
+        let mut r = None;
+        if m != 0 {
+            let p = crate::k_base::LocalLock(s, m)?;
+            let size = crate::k_base::LocalSize(s, m)?;
+            if p != 0 { r = crate::richrtf::read(s, e, p, size, 1, false); }
+            let _ = crate::k_base::LocalUnlock(s, m)?;
+        }
+        let _ = crate::clipboard::CloseClipboard(s)?;
+        if let Some(r) = r {
+            if len(e) - (b - a) + r.count > peek(e + R_LIMIT) { return command(s, w, e, EN_MAXTEXT, 0); }
+            begin(e, UID_PASTE, false);
+            return replace_with(s, w, e, a, b, r, UID_PASTE, true);
+        }
+    }
+    let Some(t) = crate::clipboard::get_text(s, handle(w))? else { return Ok(()); };
+    begin(e, UID_PASTE, false);
+    let r = replace(s, w, e, a, b, t, UID_PASTE, true, true);
+    give_back(t.at);
+    let _ = r?;
+    Ok(())
+}
+
+// Finding text.
+
+/// EM_FINDTEXT and its like. FINDTEXT: chrg 0, lpstrText 8; FINDTEXTEX has chrgText after that. FR_DOWN 1,
+/// FR_WHOLEWORD 2, FR_MATCHCASE 4. Version 1.0 always looks down.
+fn find_text<S: Sys>(s: &S, e: u64, flags: u64, at: u64, more: bool, unicode: bool) -> Answer {
+    let (min, max) = (signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64);
+    let p = s.rp(at + 8)?;
+    let what = if unicode || !has(e, F_ANSI) { s.wide(p)? } else { crate::k_base::narrow_in(s, p)? };
+    let n = len(e) as i64;
+    let from = if min < 0 { 0 } else if min > n { n } else { min };
+    let found = if flags & 1 != 0 || has(e, F_PAIRS) {
+        look_for(e, what, from as u64, if max < 0 || max > n { n } else { max } as u64, true, flags)
+    } else {
+        look_for(e, what, if max < 0 || max > from { 0 } else { max } as u64, from as u64, false, flags)
+    };
+    let i = match found { Some(i) => i, None => 0xFFFFFFFF };
+    if more { let to = s.part(at, 16, 12); s.w32(to, i)?; s.w32(to + 4, if i == 0xFFFFFFFF { i } else { i + what.count })?; }
+    Ok(if i == 0xFFFFFFFF { 0xFFFFFFFFFFFFFFFF } else { i })
+}
+/// The first place, or the last, between `a` and `b` where a text stands.
+pub fn look_for(e: u64, what: Wide, a: u64, b: u64, down: bool, flags: u64) -> Option<u64> {
+    if what.count == 0 || a > b || what.count > b - a { return None; }
+    let last = b - what.count;
+    let mut i = if down { a } else { last };
+    loop {
+        let t = Wide { at: peek(e + R_TEXT) + 2 * i, count: what.count };
+        let same = if flags & 4 != 0 { crate::own::same(t.at, what.at, 2 * t.count) } else { crate::text::same(t, what) };
+        let end = i + what.count;
+        if same && (flags & 2 == 0 || (i == 0 || word_class(ch(e, i - 1)) != 1) && (end >= len(e) || word_class(ch(e, end)) != 1)) { return Some(i); }
+        if down { if i >= last { return None; } i += 1; } else { if i <= a { return None; } i -= 1; }
+    }
+}
+
+// The keyboard and the mouse.
+
+fn left_of(e: u64, i: u64) -> u64 {
+    if i == 0 { return 0; }
+    if i >= 2 && (ch(e, i - 1) == 10 && ch(e, i - 2) == 13 || ch(e, i - 1) & 0xFC00 == 0xDC00 && ch(e, i - 2) & 0xFC00 == 0xD800) { i - 2 } else { i - 1 }
+}
+fn right_of(e: u64, i: u64) -> u64 {
+    if i >= len(e) { return len(e); }
+    let b = break_at(e, i);
+    if b != 0 { return i + b; }
+    if ch(e, i) & 0xFC00 == 0xD800 && i + 1 < len(e) && ch(e, i + 1) & 0xFC00 == 0xDC00 { i + 2 } else { i + 1 }
+}
+/// Where End goes to on a line: before the space that the line broke at.
+fn end_of_line(e: u64, l: u64) -> u64 {
+    let end = peek(l + L_START) + text_count(e, l);
+    if peek(l + L_FLAGS) & LAST == 0 && end > peek(l + L_START) { end - 1 } else { end }
+}
+/// The line that is a page above or below another.
+fn page_from(w: u64, e: u64, k: u64, down: bool) -> u64 {
+    let high = text_rect(w, e).height();
+    let y = peek(line(e, k) + L_TOP) as i64;
+    let to = line_at(e, if down { y + high } else { y - high });
+    if down && to == k && k + 1 < lines(e) { k + 1 } else if !down && to == k && k > 0 { k - 1 } else { to }
+}
+fn delete<S: Sys>(s: &S, w: u64, e: u64, a: u64, b: u64, kind: u64, message: u64, wp: u64) -> Result<(), Fault> {
+    if a >= b || read_only(w) || !may_change(s, w, e, a, b, message, wp, 0)? { return Ok(()); }
+    let _ = replace(s, w, e, a, b, Wide { at: 0, count: 0 }, kind, false, true)?;
+    Ok(())
+}
+fn key<S: Sys>(s: &S, w: u64, e: u64, vk: u64, lp: u64) -> Result<(), Fault> {
+    let (shift, ctrl) = (key_down(s, 0x10), key_down(s, 0x11));
+    let caret = peek(e + R_CARET);
+    let (a, b) = sel(e);
+    let n = len(e);
+    let k = line_of(e, caret);
+    let l = line(e, k);
+    let mut goal = false;
+    let target = match vk {
+        0x25 => if !shift && a != b { a } else if ctrl { word_left(e, caret) } else { left_of(e, caret) },
+        0x27 => if !shift && a != b { b } else if ctrl { word_right(e, caret) } else { right_of(e, caret) },
+        0x26 | 0x28 | 0x21 | 0x22 => {
+            if !multi(w) { return Ok(()); }
+            // With Ctrl, by paragraphs, and to the first and last place in the window.
+            if ctrl && vk == 0x26 { let p = para_start(e, caret); if p == caret && p > 0 { para_start(e, left_of(e, p)) } else { p } }
+            else if ctrl && vk == 0x28 { let p = para_end(e, caret); p + break_at(e, p) }
+            else {
+                if peek(e + R_GOAL) == NOWHERE { let (x, _, _) = point_of(s, w, e, caret); poke(e + R_GOAL, (x + peek(e + R_X) as i64) as u64); }
+                goal = true;
+                let to = match vk { 0x26 => if k > 0 { k - 1 } else { 0 }, 0x28 => if k + 1 < lines(e) { k + 1 } else { k }, 0x21 => page_from(w, e, k, false), _ => page_from(w, e, k, true) };
+                // A page scrolls by one even where the caret would still show.
+                if vk == 0x21 || vk == 0x22 { let d = peek(line(e, to) + L_TOP) as i64 - peek(l + L_TOP) as i64; let _ = scroll_to(s, w, e, peek(e + R_X) as i64, peek(e + R_Y) as i64 + d); }
+                index_in(s, w, e, to, peek(e + R_GOAL) as i64 - peek(e + R_X) as i64, false)
+            }
+        }
+        0x24 => if ctrl { 0 } else { peek(l + L_START) },
+        0x23 => if ctrl { n } else { end_of_line(e, l) },
+        0x2E => {
+            if read_only(w) { return Ok(()); }
+            if shift { copy_out(s, w, e, a, b)?; begin(e, UID_CUT, false); return delete(s, w, e, a, b, UID_CUT, 0x100, vk); }
+            begin(e, UID_DELETE, a == b);
+            let end = if a != b { b } else if ctrl { word_right(e, caret) } else { right_of(e, caret) };
+            return delete(s, w, e, a, end, UID_DELETE, 0x100, vk);
+        }
+        0x2D => {
+            if ctrl { return copy_out(s, w, e, a, b); }
+            if shift && !read_only(w) && may_change(s, w, e, a, b, 0x100, vk, lp)? { return paste(s, w, e, 0); }
+            return Ok(());
+        }
+        _ => {
+            if !ctrl || read_only(w) || has(e, F_PLAIN) || key_down(s, 0x12) { return Ok(()); }
+            return format_key(s, w, e, vk);
+        }
+    };
+    if !goal { poke(e + R_GOAL, NOWHERE); }
+    let kept = peek(e + R_GOAL);
+    select(s, w, e, if shift { peek(e + R_ANCHOR) } else { target }, target, true)?;
+    if alive(s, w, e) { poke(e + R_GOAL, kept); }
+    Ok(())
+}
+/// Ctrl with B, I, U and L, E, R, J: the selection's look, and the paragraph's side.
+fn format_key<S: Sys>(s: &S, w: u64, e: u64, vk: u64) -> Result<(), Fault> {
+    let (a, b) = sel(e);
+    let bit = match vk { 0x42 => BOLD, 0x49 => ITALIC, 0x55 => UNDERLINE, _ => 0 };
+    if bit != 0 {
+        let now = format_of(s, e, a, b);
+        let r = scratch(s, CF_SIZE);
+        fill(r, 0, CF_SIZE);
+        poke32(r + CF_MASK, bit);
+        poke32(r + CF_EFFECTS, if peek32(now + CF_MASK) & bit != 0 && peek32(now + CF_EFFECTS) & bit != 0 { 0 } else { bit });
+        let _ = set_format(s, w, e, 1, r)?;
+        return Ok(());
+    }
+    let side = match vk { 0x4C => 1, 0x52 => 2, 0x45 => 3, 0x4A => 4, _ => return Ok(()) };
+    let r = scratch(s, PF_SIZE);
+    fill(r, 0, PF_SIZE);
+    poke32(r + PF_MASK, 8);
+    poke16(r + PF_ALIGN, side);
+    begin(e, UID_UNKNOWN, false);
+    set_paragraphs(s, w, e, a, b, r)
+}
+/// Takes a paragraph out of its list.
+fn end_list<S: Sys>(s: &S, w: u64, e: u64, i: u64) -> Result<(), Fault> {
+    let r = scratch(s, PF_SIZE);
+    fill(r, 0, PF_SIZE);
+    poke32(r + PF_MASK, 0x25);
+    begin(e, UID_UNKNOWN, false);
+    set_paragraphs(s, w, e, i, i, r)
+}
+fn character<S: Sys>(s: &S, w: u64, e: u64, c: u64, lp: u64) -> Result<(), Fault> {
+    let ctrl = key_down(s, 0x11);
+    let (a, b) = sel(e);
+    match c {
+        // Ctrl+A, C, V, X, Y, Z.
+        1 => return select(s, w, e, 0, len(e), false),
+        3 => return copy_out(s, w, e, a, b),
+        0x16 => { if !read_only(w) && may_change(s, w, e, a, b, 0x102, c, lp)? { paste(s, w, e, 0)?; } return Ok(()); }
+        0x18 => { if !read_only(w) { copy_out(s, w, e, a, b)?; begin(e, UID_CUT, false); delete(s, w, e, a, b, UID_CUT, 0x102, c)?; } return Ok(()); }
+        0x19 => { if !read_only(w) { let _ = undo(s, w, e, true)?; } return Ok(()); }
+        0x1A => { if !read_only(w) { let _ = undo(s, w, e, false)?; } return Ok(()); }
+        8 | 0x7F => {
+            if read_only(w) { return Ok(()); }
+            if a == b && a == para_start(e, a) && peek16(pf(e, para_format(e, a)) + PF_NUMBERING) != 0 { return end_list(s, w, e, a); }
+            begin(e, UID_DELETE, a == b);
+            let from = if a != b { a } else if ctrl || c == 0x7F { word_left(e, a) } else { left_of(e, a) };
+            return delete(s, w, e, from, b, UID_DELETE, 0x102, c);
+        }
+        9 => if ctrl && key_down(s, 0x49) || !multi(w) { return Ok(()); },
+        13 | 10 => {
+            if !multi(w) { return Ok(()); }
+            if !read_only(w) && a == b && para_start(e, a) == para_end(e, a) && peek16(pf(e, para_format(e, a)) + PF_NUMBERING) != 0 { return end_list(s, w, e, a); }
+        }
+        _ => if c < 32 { return Ok(()); },
+    }
+    if read_only(w) { let _ = crate::look::MessageBeep(s, 0)?; return Ok(()); }
+    if !may_change(s, w, e, a, b, 0x102, c, lp)? { return Ok(()); }
+    let one = scratch(s, 8);
+    // Shift+Enter breaks the line and not the paragraph.
+    poke16(one, if c == 13 && key_down(s, 0x10) { 11 } else { c });
+    begin(e, UID_TYPING, a == b && c != 13);
+    let _ = replace(s, w, e, a, b, Wide { at: one, count: 1 }, UID_TYPING, true, true)?;
+    Ok(())
+}
+fn press<S: Sys>(s: &S, w: u64, e: u64, message: u64, wp: u64, lp: u64) -> Result<(), Fault> {
+    let h = handle(w);
+    if s.p(FOCUS) != w { let _ = window::SetFocus(s, h)?; if !alive(s, w, e) { return Ok(()); } }
+    let (x, y) = (sign16(lp), sign16(lp >> 16));
+    let i = index_at(s, w, e, x, y, false);
+    let now = s.ticks();
+    // A third click soon after a double click, at its place, takes the paragraph.
+    let third = message == 0x201 && peek(e + R_CLICK_TIME) != 0 && now.wrapping_sub(peek(e + R_CLICK_TIME)) < 5000000 && peek(e + R_CLICK_AT) == lp & 0xFFFFFFFF;
+    poke(e + R_CLICK_TIME, if message == 0x203 { now } else { 0 });
+    poke(e + R_CLICK_AT, lp & 0xFFFFFFFF);
+    flag(e, F_WORDS, message == 0x203);
+    flag(e, F_PARAGRAPHS, third);
+    poke(e + R_GOAL, NOWHERE);
+    let (a, b) = if message == 0x203 { word_at(e, index_at(s, w, e, x, y, true)) } else if third { let end = para_end(e, i); (para_start(e, i), end + break_at(e, end)) } else if wp & 4 != 0 { (peek(e + R_ANCHOR), i) } else { (i, i) };
+    poke(e + R_DRAG_A, least(a, b));
+    poke(e + R_DRAG_B, most(a, b));
+    flag(e, F_SELECTING, true);
+    let _ = window::SetCapture(s, h)?;
+    let _ = crate::timers::SetTimer(s, h, TIMER, 100, 0)?;
+    if !alive(s, w, e) { return Ok(()); }
+    select(s, w, e, a, b, true)
+}
+/// The selection follows the mouse, by words or paragraphs if that is what it began with.
+fn drag<S: Sys>(s: &S, w: u64, e: u64, x: i64, y: i64) -> Result<(), Fault> {
+    let i = index_at(s, w, e, x, y, false);
+    if !has(e, F_WORDS | F_PARAGRAPHS) { return select(s, w, e, peek(e + R_ANCHOR), i, true); }
+    let (a, b) = if has(e, F_WORDS) { word_at(e, i) } else { let end = para_end(e, i); (para_start(e, i), end + break_at(e, end)) };
+    if i < peek(e + R_DRAG_A) { select(s, w, e, peek(e + R_DRAG_B), a, true) } else { select(s, w, e, peek(e + R_DRAG_A), most(b, peek(e + R_DRAG_B)), true) }
+}
+fn end_drag<S: Sys>(s: &S, w: u64, e: u64) -> Result<(), Fault> {
+    if !has(e, F_SELECTING) { return Ok(()); }
+    flag(e, F_SELECTING, false);
+    let _ = crate::timers::KillTimer(s, handle(w), TIMER);
+    if s.p(CAPTURE) == w { let _ = window::ReleaseCapture(s)?; }
+    Ok(())
+}
+
+// Scrolling.
+
+/// The height of a line of the default format, which the arrows and the wheel scroll by.
+fn step<S: Sys>(s: &S, e: u64) -> i64 { let v = peek(ready(s, e, 0) + CF_PIXELS) as i64; if v < 8 { 8 } else { v } }
+fn move_down<S: Sys>(s: &S, w: u64, e: u64, by: i64) -> Result<(), Fault> {
+    let y = peek(e + R_Y) as i64 + by;
+    if scroll_to(s, w, e, peek(e + R_X) as i64, y) { command(s, w, e, EN_VSCROLL, ENM_SCROLL)?; }
+    Ok(())
+}
+fn scroll<S: Sys>(s: &S, w: u64, e: u64, wp: u64, vertical: bool) -> Result<(), Fault> {
+    let r = text_rect(w, e);
+    let (page, now, all, by) = if vertical { (r.height(), peek(e + R_Y) as i64, peek(e + R_HEIGHT) as i64, step(s, e)) } else { (r.width(), peek(e + R_X) as i64, peek(e + R_WIDEST) as i64 + 8, step(s, e)) };
+    let to = match wp & 0xFFFF {
+        0 => now - by,
+        1 => now + by,
+        2 => now - page + by,
+        3 => now + page - by,
+        4 | 5 => {
+            // The message has 16 bits of the place, and the bar all of it.
+            let mark = window::room_mark(s);
+            let i = window::room(s, 28);
+            poke32(i, 28);
+            poke32(i + 4, 0x10);
+            let _ = crate::scroll::GetScrollInfo(s, handle(w), if vertical { 1 } else { 0 }, i)?;
+            let track = peek32(i + 24);
+            window::room_back(s, mark);
+            let short = wp >> 16 & 0xFFFF;
+            if track & 0xFFFF == short { track as i64 } else { short as i64 }
+        }
+        6 => 0,
+        7 => all,
+        _ => return Ok(()),
+    };
+    let (x, y) = (peek(e + R_X) as i64, peek(e + R_Y) as i64);
+    if scroll_to(s, w, e, if vertical { x } else { to }, if vertical { to } else { y }) { command(s, w, e, if vertical { EN_VSCROLL } else { EN_HSCROLL }, ENM_SCROLL)?; }
+    Ok(())
+}
+fn zoom<S: Sys>(s: &S, w: u64, e: u64, n: u64, d: u64) -> bool {
+    // Between a 64th and 64 times.
+    if (n == 0) != (d == 0) || n > 64 * d || d > 64 * n { return false; }
+    let first = line_at(e, peek(e + R_Y) as i64);
+    poke(e + R_ZOOM, n);
+    poke(e + R_ZOOM_OF, d);
+    drop_fonts(s, e);
+    lay_all(s, w, e);
+    if first < lines(e) { poke(e + R_Y, peek(line(e, first) + L_TOP)); }
+    settle(s, w, e, false);
+    true
+}
+
+/// EM_FORMATRANGE: draws text into a rectangle in twips of a DC, or only finds out how much fits. Where the text goes
+/// on. FORMATRANGE: hdc 0, hdcTarget 8 (4), rc 16 (8), rcPage 32 (24), chrg 48 (40).
+fn format_range<S: Sys>(s: &S, w: u64, e: u64, draw: bool, at: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let dc = crate::comobj::handle_at(s, at)?;
+    let r = window::read_rect(s, s.part(at, 16, 8))?;
+    let range = s.part(at, 48, 40);
+    let (from, to) = (s.r32(range)?, s.r32(range + 4)?);
+    let to = if to > len(e) { len(e) } else { to };
+    // The lines for this width take the place of the window's until they are drawn.
+    let (kept, count, room, height, widest) = (peek(e + R_LINES), peek(e + R_LINE_COUNT), peek(e + R_LINE_ROOM), peek(e + R_HEIGHT), peek(e + R_WIDEST));
+    let (target, n, d) = (peek(e + R_TARGET), peek(e + R_ZOOM), peek(e + R_ZOOM_OF));
+    poke(e + R_LINES, 0);
+    poke(e + R_LINE_ROOM, 0);
+    poke(e + R_TARGET, most((r.r - r.l) as u64, 2));
+    if n != 0 { poke(e + R_ZOOM, 0); drop_fonts(s, e); }
+    lay_all(s, w, e);
+    let low = pixels(e, r.b - r.t);
+    let mut k = line_of(e, from);
+    let top = peek(line(e, k) + L_TOP) as i64;
+    let v = Look { x: pixels(e, r.l), y: pixels(e, r.t) - top, a: 0, b: 0, back: 0, ink: crate::look::NONE, plain: crate::look::NONE };
+    let mut next = from;
+    let first = k;
+    let mut result = Ok(());
+    if draw && dc != 0 { let _ = crate::gdi::SetBkMode(s, dc, 1)?; }
+    while k < lines(e) && result.is_ok() {
+        let l = line(e, k);
+        if peek(l + L_START) >= to && k > first { break; }
+        if peek(l + L_TOP) as i64 + peek(l + L_HEIGHT) as i64 - top > low && k > first { break; }
+        if draw && dc != 0 { result = draw_line(s, e, dc, l, v); }
+        next = peek(l + L_START) + peek(l + L_COUNT);
+        k += 1;
+    }
+    // How far down it went goes back in the rectangle.
+    if result.is_ok() && k > 0 { let l = line(e, k - 1); let _ = s.w32(s.part(at, 16, 8) + 12, (r.t + (peek(l + L_TOP) as i64 + peek(l + L_HEIGHT) as i64 - top) * 15) as u64)?; }
+    give_back(peek(e + R_LINES));
+    poke(e + R_LINES, kept); poke(e + R_LINE_COUNT, count); poke(e + R_LINE_ROOM, room); poke(e + R_HEIGHT, height); poke(e + R_WIDEST, widest);
+    poke(e + R_TARGET, target);
+    if n != 0 { poke(e + R_ZOOM, n); poke(e + R_ZOOM_OF, d); drop_fonts(s, e); }
+    result?;
+    Ok(most(next, from))
+}
+
+/// The menu of the program's IRichEditOleCallback, for a right click or the menu key.
+fn context_menu<S: Sys>(s: &S, w: u64, e: u64, wp: u64, lp: u64) -> Answer {
+    let menu = crate::richcom::menu_of(s, e, kind_of_selection(e))?;
+    if menu == 0 { return crate::defproc::def(s, handle(w), 0x7B, wp, lp, false); }
+    let (mut x, mut y) = (sign16(lp), sign16(lp >> 16));
+    if lp & 0xFFFFFFFF == 0xFFFFFFFF { let (cx, cy) = window::client_origin(s, w); let (px, py, high) = point_of(s, w, e, peek(e + R_CARET)); x = cx + px; y = cy + py + high; }
+    let to = controls::parent(s, w);
+    let _ = crate::menu::TrackPopupMenuEx(s, menu, 2, (x as u64) & 0xFFFFFFFF, (y as u64) & 0xFFFFFFFF, if to != 0 { handle(to) } else { handle(w) }, 0)?;
+    let _ = crate::menu::DestroyMenu(s, menu)?;
+    Ok(0)
+}
+/// The range of EM_EXSETSEL and EM_SETSEL: 0 to -1 is all, and -1 for the start takes the selection away.
+fn select_range<S: Sys>(s: &S, w: u64, e: u64, a: i64, b: i64) -> Result<(), Fault> {
+    let n = len(e) as i64;
+    if a < 0 { let (_, c) = sel(e); return select(s, w, e, c, c, false); }
+    let b = if b < 0 || b > n { n } else { b };
+    let a = if a > n { n } else { a };
+    select(s, w, e, a as u64, b as u64, has(e, F_FOCUS) && a == b)
+}
+
+pub fn proc<S: Sys>(s: &S, kind: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 { return Ok(0); }
+    if message == 0x81 {
+        let e = make(s, w, kind);
+        lay_all(s, w, e);
+        // The CREATESTRUCT's text is the control's.
+        let name = s.r64(lp + 56)?;
+        if name != 0 && name >> 16 != 0 && s.r16(name)? != 0xFFFF { let t = s.wide(name)?; set_text(s, w, e, t)?; }
+        return Ok(1);
+    }
+    let e = state(w);
+    if e == 0 { return crate::defproc::def(s, h, message, wp, lp, false); }
+    if message == 0x82 { let r = crate::defproc::def(s, h, message, wp, lp, false); return r; }
+    if peek(e + R_MASK) & (ENM_KEYEVENTS | ENM_MOUSEEVENTS | ENM_SCROLLEVENTS) == 0 { return handled(s, w, e, h, message, wp, lp); }
+    match filtered(s, w, e, message, wp, lp)? {
+        Some((m, a, b)) => if alive(s, w, e) { handled(s, w, e, h, m, a, b) } else { Ok(0) },
+        None => Ok(0),
+    }
+}
+fn set_text<S: Sys>(s: &S, w: u64, e: u64, t: Wide) -> Result<(), Fault> {
+    if crate::richrtf::is_rtf(t.at, t.count, 2) { if let Some(r) = crate::richrtf::read(s, e, t.at, t.count, 2, true) { return load(s, w, e, None, Some(r)); } }
+    load(s, w, e, Some(t), None)
+}
+fn handled<S: Sys>(s: &S, w: u64, e: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    if message >= 0x432 && message < 0x532 { return user_message(s, w, e, message, wp, lp); }
+    if message >= 0xB0 && message < 0xDA { return edit_message(s, w, e, h, message, wp, lp); }
+    match message {
+        0x01 => { again(s, w, e); Ok(0) }
+        0x0F | 0x318 => {
+            let mark = window::room_mark(s);
+            let ps = window::room(s, 72);
+            let dc = if message == 0x0F { crate::paint::BeginPaint(s, h, ps)? } else { wp };
+            if peek(e + R_FROZEN) == 0 || message != 0x0F { paint(s, w, e, dc)?; }
+            if message == 0x0F { let _ = crate::paint::EndPaint(s, h, ps)?; }
+            window::room_back(s, mark);
+            Ok(0)
+        }
+        0x14 => Ok(1),
+        0x05 => {
+            if wraps(w, e) || lines(e) == 0 { lay_all(s, w, e); }
+            settle(s, w, e, false);
+            ask_resize(s, w, e, false)?;
+            Ok(0)
+        }
+        0x0C => { let at = address(s, lp); set_text(s, w, e, if at == 0 { Wide { at: 0, count: 0 } } else { s.wide(at)? })?; Ok(1) }
+        0x0D => { let t = text_between(s, e, 0, len(e), true, false); window::give_text(s, lp, wp, t, false) }
+        0x0E => Ok(len(e) + if has(e, F_PAIRS) { 0 } else { breaks_between(e, 0, len(e)) }),
+        0x30 => {
+            controls::set_font(s, w, wp, 0);
+            let c = cf(e, 0);
+            if peek(c + CF_FONT) != 0 { let _ = crate::gdi::DeleteObject(s, peek(c + CF_FONT)); poke(c + CF_FONT, 0); }
+            font_of(s, e, 0, controls::font(s, w));
+            // Text with formats of its own gets the font as well.
+            let r = scratch(s, CF_SIZE);
+            copy(r, c, CF_SIZE);
+            poke32(r + CF_MASK, CFM_SIZE | CFM_FACE | CFM_CHARSET | CFM_WEIGHT | BOLD | ITALIC | UNDERLINE | STRIKEOUT | CFM_UNDERLINETYPE);
+            let undo = has(e, F_NO_UNDO);
+            flag(e, F_NO_UNDO, true);
+            format_chars(s, e, 0, len(e) + 1, r);
+            flag(e, F_NO_UNDO, undo);
+            again(s, w, e);
+            Ok(0)
+        }
+        0x31 => Ok(peek(w + window::W_FONT)),
+        0x07 => {
+            flag(e, F_FOCUS, true);
+            place_caret(s, w, e);
+            redraw(s, w);
+            command(s, w, e, EN_SETFOCUS, 0)?;
+            Ok(0)
+        }
+        0x08 => {
+            end_drag(s, w, e)?;
+            flag(e, F_FOCUS, false);
+            drop_caret(s, e);
+            redraw(s, w);
+            command(s, w, e, EN_KILLFOCUS, 0)?;
+            Ok(0)
+        }
+        0x0A => { redraw(s, w); Ok(0) }
+        // WM_SETCURSOR: the hand on a link, and the text cursor.
+        0x20 => {
+            if lp & 0xFFFF != 1 { return crate::defproc::def(s, h, message, wp, lp, false); }
+            let mark = window::room_mark(s);
+            let p = window::room(s, 8);
+            let _ = window::GetCursorPos(s, p)?;
+            let (cx, cy) = window::client_origin(s, w);
+            let (x, y) = (signed32(peek32(p)) as i64 - cx, signed32(peek32(p + 4)) as i64 - cy);
+            window::room_back(s, mark);
+            if link_took(s, w, e, message, wp, lp, x, y)? || !alive(s, w, e) { return Ok(1); }
+            let shape = if link_at(s, w, e, x, y) != None { 32649 } else { 32513 };
+            let _ = crate::icons::SetCursor(s, crate::icons::LoadCursorW(s, 0, shape)?)?;
+            Ok(1)
+        }
+        // DLGC_WANTARROWS 1, WANTALLKEYS 4, HASSETSEL 8, WANTCHARS 0x80.
+        0x87 => {
+            let mut code = 0x81 | if style(w) & ES_SAVESEL == 0 { 8 } else { 0 };
+            if multi(w) {
+                code |= 4;
+                let at = address(s, lp);
+                if at != 0 {
+                    // MSG: message 8 (4), wParam 16 (8).
+                    let (m, k) = (s.r32(s.part(at, 8, 4))?, s.rp(s.part(at, 16, 8))? & 0xFFFF);
+                    if (m == 0x100 || m == 0x102) && (k == 0x1B || k == 9 && read_only(w) || k == 13 && style(w) & ES_WANTRETURN == 0) { code &= !4; }
+                }
+            }
+            Ok(code)
+        }
+        0x201 | 0x203 => { if !link_took(s, w, e, message, wp, lp, sign16(lp), sign16(lp >> 16))? && alive(s, w, e) { press(s, w, e, message, wp, lp)?; } Ok(0) }
+        0x200 => {
+            if has(e, F_SELECTING) { drag(s, w, e, sign16(lp), sign16(lp >> 16))?; } else { let _ = link_took(s, w, e, message, wp, lp, sign16(lp), sign16(lp >> 16))?; }
+            Ok(0)
+        }
+        0x202 => {
+            end_drag(s, w, e)?;
+            if alive(s, w, e) { let _ = link_took(s, w, e, message, wp, lp, sign16(lp), sign16(lp >> 16))?; }
+            Ok(0)
+        }
+        0x215 => { end_drag(s, w, e)?; Ok(0) }
+        0x204 | 0x205 | 0x206 => {
+            if link_took(s, w, e, message, wp, lp, sign16(lp), sign16(lp >> 16))? || !alive(s, w, e) { return Ok(0); }
+            if message == 0x204 {
+                // Outside of the selection, a right click moves the caret there.
+                let i = index_at(s, w, e, sign16(lp), sign16(lp >> 16), false);
+                let (a, b) = sel(e);
+                if s.p(FOCUS) != w { let _ = window::SetFocus(s, h)?; }
+                if alive(s, w, e) && (i < a || i > b) { select(s, w, e, i, i, true)?; }
+                return Ok(0);
+            }
+            crate::defproc::def(s, h, message, wp, lp, false)
+        }
+        0x7B => context_menu(s, w, e, wp, lp),
+        // While the mouse selects outside of the control, the text scrolls toward it.
+        0x113 => {
+            if wp != TIMER { return crate::defproc::def(s, h, message, wp, lp, false); }
+            if has(e, F_SELECTING) {
+                let mark = window::room_mark(s);
+                let p = window::room(s, 8);
+                let _ = window::GetCursorPos(s, p)?;
+                let (cx, cy) = window::client_origin(s, w);
+                let (x, y) = (signed32(peek32(p)) as i64 - cx, signed32(peek32(p + 4)) as i64 - cy);
+                window::room_back(s, mark);
+                if !text_rect(w, e).has(x, y) { drag(s, w, e, x, y)?; }
+            }
+            Ok(0)
+        }
+        0x100 => { key(s, w, e, wp & 0xFFFF, lp)?; Ok(0) }
+        0x102 => { character(s, w, e, wp & 0xFFFF, lp)?; Ok(0) }
+        // The wheel: three lines a notch, and with Ctrl a tenth larger or smaller.
+        0x20A => {
+            let delta = sign16(wp >> 16);
+            if wp & 8 != 0 {
+                let now = if peek(e + R_ZOOM_OF) != 0 { peek(e + R_ZOOM) * 100 / peek(e + R_ZOOM_OF) } else { 100 };
+                let new = if delta > 0 { least(now + 10, 500) } else if now > 20 { now - 10 } else { 10 };
+                let _ = zoom(s, w, e, if new == 100 { 0 } else { new }, if new == 100 { 0 } else { 100 });
+                return Ok(0);
+            }
+            if !multi(w) || lowest(w, e) == 0 { return crate::defproc::def(s, h, message, wp, lp, false); }
+            move_down(s, w, e, 0 - delta * 3 * step(s, e) / 120)?;
+            Ok(0)
+        }
+        0x115 => { if multi(w) { scroll(s, w, e, wp, true)?; } Ok(0) }
+        0x114 => { scroll(s, w, e, wp, false)?; Ok(0) }
+        // WM_CUT, WM_COPY, WM_PASTE, WM_CLEAR, WM_UNDO.
+        0x300 | 0x303 => {
+            if read_only(w) { return Ok(0); }
+            let (a, b) = sel(e);
+            if message == 0x300 { copy_out(s, w, e, a, b)?; }
+            let kind = if message == 0x300 { UID_CUT } else { UID_DELETE };
+            begin(e, kind, false);
+            delete(s, w, e, a, b, kind, message, 0)?;
+            Ok(0)
+        }
+        0x301 => { let (a, b) = sel(e); copy_out(s, w, e, a, b)?; Ok(0) }
+        0x302 => { let (a, b) = sel(e); if !read_only(w) && may_change(s, w, e, a, b, message, wp, lp)? { paste(s, w, e, 0)?; } Ok(0) }
+        0x304 => Ok(if undo(s, w, e, false)? { 1 } else { 0 }),
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}
+/// The messages that an edit control has too.
+fn edit_message<S: Sys>(s: &S, w: u64, e: u64, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    match message {
+        0xB0 => {
+            let (a, b) = sel(e);
+            s.want32(wp, a)?;
+            s.want32(address(s, lp), b)?;
+            Ok(if a > 0xFFFF || b > 0xFFFF { 0xFFFFFFFFFFFFFFFF } else { a | b << 16 })
+        }
+        0xB1 => { select_range(s, w, e, signed32(wp) as i64, signed32(lp) as i64)?; let (_, b) = sel(e); Ok(b) }
+        0xB2 => { window::write_rect(s, address(s, lp), text_rect(w, e))?; Ok(0) }
+        // EM_SETRECT and EM_SETRECTNP, in client coordinates or, with wParam 1, by how much each side moves.
+        0xB3 | 0xB4 => {
+            let at = address(s, lp);
+            poke(e + R_RECT_SET, 0);
+            if at != 0 {
+                let r = window::read_rect(s, at)?;
+                let c = text_rect(w, e);
+                let r = if wp & 0xFFFFFFFF == 1 { Rect::new(c.l + r.l, c.t + r.t, c.r + r.r, c.b + r.b) } else { r };
+                poke(e + R_RL, r.l as u64); poke(e + R_RT, r.t as u64); poke(e + R_RR, r.r as u64); poke(e + R_RB, r.b as u64);
+                poke(e + R_RECT_SET, 1);
+            }
+            again(s, w, e);
+            Ok(0)
+        }
+        // EM_SCROLL, with how many lines it moved.
+        0xB5 => {
+            if wp & 0xFFFF > 3 || !multi(w) { return Ok(0); }
+            let before = line_at(e, peek(e + R_Y) as i64);
+            scroll(s, w, e, wp & 0xFFFF, true)?;
+            Ok((line_at(e, peek(e + R_Y) as i64).wrapping_sub(before)) & 0xFFFF | 0x10000)
+        }
+        0xB6 => {
+            if !multi(w) { return Ok(0); }
+            let to = line_at(e, peek(e + R_Y) as i64) as i64 + signed32(lp) as i64;
+            let to = if to < 0 { 0 } else if to as u64 >= lines(e) { lines(e) - 1 } else { to as u64 };
+            let x = peek(e + R_X) as i64 + signed32(wp) as i64 * step(s, e) / 2;
+            if scroll_to(s, w, e, x, if signed32(lp) == 0 { peek(e + R_Y) as i64 } else { peek(line(e, to) + L_TOP) as i64 }) { command(s, w, e, EN_VSCROLL, ENM_SCROLL)?; }
+            Ok(1)
+        }
+        0xB7 => { let _ = show_caret(s, w, e); Ok(1) }
+        0xB8 => Ok(peek(e + R_MODIFIED)),
+        0xB9 => { poke(e + R_MODIFIED, if wp & 0xFFFFFFFF != 0 { 1 } else { 0 }); Ok(0) }
+        0xBA => Ok(lines(e)),
+        0xBB => {
+            let k = if signed32(wp) as i64 == -1 { line_of(e, peek(e + R_CARET)) } else { wp & 0xFFFFFFFF };
+            Ok(if k >= lines(e) { 0xFFFFFFFFFFFFFFFF } else { peek(line(e, k) + L_START) })
+        }
+        0xBE => Ok(peek(e + R_Y)),
+        0xC1 => {
+            let i = if signed32(wp) as i64 == -1 { let (a, _) = sel(e); a } else { wp & 0xFFFFFFFF };
+            Ok(if i > len(e) { 0 } else { text_count(e, line(e, line_of(e, i))) })
+        }
+        0xC2 => {
+            let at = address(s, lp);
+            let t = if at == 0 { Wide { at: 0, count: 0 } } else { s.wide(at)? };
+            let (a, b) = sel(e);
+            let quiet = has(e, F_NO_UNDO);
+            if wp & 0xFFFFFFFF == 0 { flag(e, F_NO_UNDO, true); forget(e, R_UNDO); forget(e, R_REDO); }
+            begin(e, UID_UNKNOWN, false);
+            let r = replace(s, w, e, a, b, t, UID_UNKNOWN, false, has(e, F_FOCUS) || style(w) & ES_AUTOVSCROLL != 0);
+            if alive(s, w, e) { flag(e, F_NO_UNDO, quiet); }
+            r
+        }
+        // EM_GETLINE: the buffer begins with how much it holds. What ends the line comes with it.
+        0xC4 => {
+            let at = address(s, lp);
+            let k = wp & 0xFFFFFFFF;
+            if k >= lines(e) { return Ok(0); }
+            let room = s.r16(at)?;
+            let l = line(e, k);
+            let t = Wide { at: peek(e + R_TEXT) + 2 * peek(l + L_START), count: peek(l + L_COUNT) };
+            if has(e, F_ANSI) {
+                let (from, n, _) = crate::text::narrow(s, crate::text::ANSI, t, 63);
+                s.give(at, from, least(n, room))?;
+                if n < room { s.w8(at + n, 0)?; }
+                return Ok(least(n, room));
+            }
+            s.give(at, t.at, 2 * least(t.count, room))?;
+            if t.count < room { s.w16(at + 2 * t.count, 0)?; }
+            Ok(least(t.count, room))
+        }
+        0xC5 => { poke(e + R_LIMIT, if wp & 0xFFFFFFFF == 0 { 0x10000 } else { wp & 0xFFFFFFFF }); Ok(0) }
+        0xC6 => Ok(if peek(e + R_UNDO) != 0 { 1 } else { 0 }),
+        0xC7 => Ok(if undo(s, w, e, false)? { 1 } else { 0 }),
+        0xC9 => {
+            let i = if signed32(wp) as i64 == -1 { let (a, _) = sel(e); a } else { wp & 0xFFFFFFFF };
+            Ok(line_of(e, i))
+        }
+        0xCD => { forget(e, R_UNDO); forget(e, R_REDO); poke(e + R_RUN, 0); Ok(0) }
+        0xCE => Ok(line_at(e, peek(e + R_Y) as i64)),
+        0xCF => { let v = style(w); poke(w + W_STYLE, if wp & 0xFFFFFFFF != 0 { v | ES_READONLY } else { v & !ES_READONLY }); Ok(1) }
+        0xD0 => { let old = peek(e + R_WORD_PROC); poke(e + R_WORD_PROC, address(s, lp)); Ok(old) }
+        0xD1 => Ok(peek(e + R_WORD_PROC)),
+        // EM_SETMARGINS: EC_LEFTMARGIN 1, EC_RIGHTMARGIN 2, EC_USEFONTINFO 0xFFFF.
+        0xD3 => {
+            if wp & 0xFFFF == 0xFFFF { poke(e + R_LEFT, 0); poke(e + R_RIGHT, 0); }
+            else { if wp & 1 != 0 { poke(e + R_LEFT, lp & 0xFFFF); } if wp & 2 != 0 { poke(e + R_RIGHT, lp >> 16 & 0xFFFF); } }
+            again(s, w, e);
+            Ok(0)
+        }
+        0xD4 => Ok(peek(e + R_LEFT) | peek(e + R_RIGHT) << 16),
+        0xD5 => Ok(peek(e + R_LIMIT)),
+        // EM_POSFROMCHAR: a POINTL in wParam and the place in lParam; in version 2.0 the place in wParam and the point as the answer.
+        0xD6 => {
+            let old = wp >> 16 == 0 || lp == 0 && wp <= len(e);
+            let (x, y, _) = char_point(s, w, e, if old { wp } else { lp & 0xFFFFFFFF });
+            if old { return Ok((x as u64) & 0xFFFF | ((y as u64) & 0xFFFF) << 16); }
+            s.w32(wp, x as u64)?;
+            s.w32(wp + 4, y as u64)?;
+            Ok(0)
+        }
+        0xD7 => { let at = address(s, lp); let (x, y) = (signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64); Ok(index_at(s, w, e, x, y, false)) }
+        _ => crate::defproc::def(s, h, message, wp, lp, false),
+    }
+}
+/// The messages of rich edit controls alone, from WM_USER + 50 on.
+fn user_message<S: Sys>(s: &S, w: u64, e: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let at = address(s, lp);
+    let (a, b) = sel(e);
+    match message - 0x400 {
+        // EM_CANPASTE, EM_DISPLAYBAND.
+        50 => Ok(if can_paste(s, e, wp & 0xFFFFFFFF)? { 1 } else { 0 }),
+        51 => Ok(0),
+        // EM_EXGETSEL, EM_EXLIMITTEXT, EM_EXLINEFROMCHAR, EM_EXSETSEL.
+        52 => { s.w32(at, a)?; s.w32(at + 4, b)?; Ok(0) }
+        53 => { poke(e + R_LIMIT, if lp & 0xFFFFFFFF == 0 { 0x10000 } else { lp & 0xFFFFFFFF }); Ok(0) }
+        54 => Ok(line_of(e, if signed32(lp) as i64 == -1 { a } else { lp & 0xFFFFFFFF })),
+        55 => { select_range(s, w, e, signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64)?; let (_, b) = sel(e); Ok(b) }
+        // EM_FINDTEXT, EM_FINDTEXTEX and their W forms.
+        56 => find_text(s, e, wp, at, false, false),
+        79 => find_text(s, e, wp, at, true, false),
+        123 => find_text(s, e, wp, at, false, true),
+        124 => find_text(s, e, wp, at, true, true),
+        57 => format_range(s, w, e, wp & 0xFFFFFFFF != 0, at),
+        // EM_GETCHARFORMAT, whose answer is the mask: 0 is the default format.
+        58 => {
+            let r = if wp & 1 != 0 { format_of(s, e, a, b) } else { let r = format_of(s, e, 0, 0); let mask = peek32(r + CF_MASK); copy(r, cf(e, 0), CF_SIZE); poke32(r + CF_MASK, mask); r };
+            Ok(if give_format(s, at, r)? { s.r32(at + 4)? } else { 0 })
+        }
+        59 => Ok(peek(e + R_MASK)),
+        60 => crate::richcom::give_control(s, w, e, at),
+        61 => {
+            let size = s.r32(at)?;
+            if size != 156 && size != 188 { return Ok(0); }
+            let r = paragraph_of(s, e, a, b);
+            if size == 156 { poke32(r + PF_MASK, peek32(r + PF_MASK) & 0x3F); }
+            s.give(at + 4, r + 4, size - 4)?;
+            Ok(peek32(r + PF_MASK))
+        }
+        62 => { let t = text_between(s, e, a, b, false, false); give(s, e, at, t) }
+        // EM_HIDESELECTION.
+        63 => { flag(e, F_HIDE, wp & 0xFFFFFFFF != 0); redraw(s, w); Ok(0) }
+        64 => { if !read_only(w) && may_change(s, w, e, a, b, message, wp, lp)? { paste(s, w, e, wp & 0xFFFFFFFF)?; } Ok(0) }
+        65 => { ask_resize(s, w, e, true)?; Ok(0) }
+        66 => Ok(kind_of_selection(e)),
+        67 => {
+            let old = background(s, e);
+            poke(e + R_BACK, if wp & 0xFFFFFFFF != 0 { crate::look::NONE } else { lp & 0xFFFFFF });
+            redraw(s, w);
+            Ok(old)
+        }
+        68 => { let Some(r) = read_format(s, at)? else { return Ok(0); }; Ok(if set_format(s, w, e, wp & 0xFFFFFFFF, r)? { 1 } else { 0 }) }
+        69 => { let old = peek(e + R_MASK); poke(e + R_MASK, lp & 0xFFFFFFFF); Ok(old) }
+        70 => { crate::richcom::set_callback(s, e, at)?; Ok(1) }
+        71 => { let Some(r) = read_paragraph(s, at)? else { return Ok(0); }; begin(e, UID_UNKNOWN, false); set_paragraphs(s, w, e, a, b, r)?; Ok(1) }
+        // EM_SETTARGETDEVICE: without a DC, 0 wraps at the window and anything else never.
+        72 => {
+            poke(e + R_TARGET, if lp & 0xFFFFFFFF == 0 { 0 } else if wp == 0 || lp & 0xFFFFFFFF == 1 { 1 } else { lp & 0xFFFFFFFF });
+            again(s, w, e);
+            Ok(1)
+        }
+        73 => stream_in(s, w, e, wp & 0xFFFFFFFF, at),
+        74 => stream_out(s, w, e, wp & 0xFFFFFFFF, at),
+        // EM_GETTEXTRANGE. TEXTRANGE: chrg 0, lpstrText 8.
+        75 => {
+            let (from, to) = (s.r32(at)?, s.r32(at + 4)?);
+            let t = text_between(s, e, least(from, len(e)), least(to, len(e)), false, false);
+            give(s, e, s.rp(at + 8)?, t)
+        }
+        // EM_FINDWORDBREAK: WB_LEFT 0, RIGHT 1, ISDELIMITER 2, CLASSIFY 3, MOVEWORDLEFT 4, MOVEWORDRIGHT 5, LEFTBREAK 6, RIGHTBREAK 7.
+        76 => {
+            let i = least(lp & 0xFFFFFFFF, len(e));
+            let c = if i < len(e) { ch(e, i) } else { 13 };
+            Ok(match wp & 0xFFFFFFFF {
+                0 | 4 | 6 => word_left(e, i),
+                1 | 5 | 7 => word_right(e, i),
+                2 => if word_class(c) == 0 { 1 } else { 0 },
+                // WBF_ISWHITE 0x10, WBF_BREAKLINE 0x20.
+                _ => match word_class(c) { 0 => if c == 13 || c == 10 { 0x33 } else { 0x32 }, 1 => 0, _ => 1 },
+            })
+        }
+        // EM_SETOPTIONS: ECOOP_SET 1, OR 2, AND 3, XOR 4. The options are bits of the style, but for two.
+        77 => {
+            const OPTIONS: u64 = 0x100 | 0x40 | 0x80 | 0x800 | 0x1000 | 0x8000 | 0x1000000 | 0x400000;
+            let (old, v) = (style(w) & OPTIONS, lp & OPTIONS);
+            let new = match wp & 0xFFFFFFFF { 1 => v, 2 => old | v, 3 => old & v, 4 => old ^ v, _ => old };
+            poke(w + W_STYLE, style(w) & !OPTIONS | new);
+            if (old ^ new) & 0x80 != 0 { again(s, w, e); } else { redraw(s, w); }
+            Ok(new)
+        }
+        78 => Ok(style(w) & (0x100 | 0x40 | 0x80 | 0x800 | 0x1000 | 0x8000 | 0x1000000 | 0x400000)),
+        80 => Ok(peek(e + R_WORD_PROC_EX)),
+        81 => { let old = peek(e + R_WORD_PROC_EX); poke(e + R_WORD_PROC_EX, at); Ok(old) }
+        // EM_SETUNDOLIMIT, EM_REDO, EM_CANREDO, EM_GETUNDONAME, EM_GETREDONAME, EM_STOPGROUPTYPING.
+        82 => { poke(e + R_UNDO_LIMIT, least(wp & 0xFFFFFFFF, 10000)); if wp & 0xFFFFFFFF == 0 { forget(e, R_UNDO); forget(e, R_REDO); } Ok(peek(e + R_UNDO_LIMIT)) }
+        84 => Ok(if undo(s, w, e, true)? { 1 } else { 0 }),
+        85 => Ok(if peek(e + R_REDO) != 0 { 1 } else { 0 }),
+        86 => Ok(newest_kind(e, R_UNDO)),
+        87 => Ok(newest_kind(e, R_REDO)),
+        88 => { poke(e + R_RUN, 0); Ok(0) }
+        // EM_SETTEXTMODE, only without text: TM_PLAINTEXT 1, RICHTEXT 2, SINGLELEVELUNDO 4, MULTILEVELUNDO 8.
+        89 => {
+            if len(e) != 0 { return Ok(0x8000FFFF); }
+            if wp & 3 != 0 { flag(e, F_PLAIN, wp & 1 != 0); if wp & 1 != 0 { poke16(peek(e + R_CHARS), 0); poke16(peek(e + R_PARAS), 0); poke(e + R_INSERT, 0); } }
+            if wp & 0xC != 0 { poke(e + R_UNDO_LIMIT, if wp & 4 != 0 { 1 } else { 100 }); }
+            Ok(0)
+        }
+        90 => Ok((if has(e, F_PLAIN) { 1 } else { 2 }) | (if peek(e + R_UNDO_LIMIT) <= 1 { 4 } else { 8 }) | 0x20),
+        // EM_AUTOURLDETECT: AURL_ENABLEURL 1.
+        91 => {
+            flag(e, F_URLS, wp & 1 != 0);
+            if wp & 1 != 0 { find_links(e, 0, len(e)); again(s, w, e); }
+            Ok(0)
+        }
+        92 => Ok(if has(e, F_URLS) { 1 } else { 0 }),
+        93 => Ok(0),
+        // EM_GETTEXTEX. GETTEXTEX: cb 0, flags 4, codepage 8, lpDefaultChar 12, lpUsedDefChar 20 (16). GT_USECRLF 1, SELECTION 2,
+        // RAWTEXT 4, NOHIDDENTEXT 8.
+        94 => {
+            let (size, flags, page) = (s.r32(wp)?, s.r32(wp + 4)?, s.r32(wp + 8)?);
+            let (from, to) = if flags & 2 != 0 { (a, b) } else { (0, len(e)) };
+            let t = text_between(s, e, from, to, flags & 1 != 0, flags & 8 != 0);
+            if page == 1200 {
+                if size < 2 { return Ok(0); }
+                let n = least(t.count, size / 2 - 1);
+                s.give(at, t.at, 2 * n)?;
+                s.w16(at + 2 * n, 0)?;
+                return Ok(n);
+            }
+            if size == 0 { return Ok(0); }
+            let page = crate::text::real_page(page);
+            let (default, used) = (s.rp(wp + 12)?, s.rp(s.part(wp, 20, 16))?);
+            let (x, n, lost) = crate::text::narrow(s, page, t, if default != 0 { s.r8(default)? } else { 63 });
+            s.want32(used, if lost { 1 } else { 0 })?;
+            let n = least(n, size - 1);
+            s.give(at, x, n)?;
+            s.w8(at + n, 0)?;
+            Ok(n)
+        }
+        // EM_GETTEXTLENGTHEX. GETTEXTLENGTHEX: flags 0, codepage 4. GTL_USECRLF 1, PRECISE 2, CLOSE 4, NUMCHARS 8, NUMBYTES 16.
+        95 => {
+            let (flags, page) = (s.r32(wp)?, s.r32(wp + 4)?);
+            if flags & 6 == 6 || flags & 24 == 24 { return Ok(0x80070057); }
+            let n = len(e) + if flags & 1 != 0 && !has(e, F_PAIRS) { breaks_between(e, 0, len(e)) } else { 0 };
+            if page == 1200 { return Ok(if flags & 16 != 0 { 2 * n } else { n }); }
+            if flags & 16 == 0 { return Ok(n); }
+            let (_, n, _) = crate::text::narrow(s, crate::text::real_page(page), text_between(s, e, 0, len(e), flags & 1 != 0, false), 63);
+            Ok(n)
+        }
+        // EM_SHOWSCROLLBAR.
+        96 => {
+            let on = lp & 0xFFFFFFFF != 0;
+            flag(e, if wp & 1 != 0 { F_VBAR } else { F_HBAR }, on);
+            let _ = crate::scroll::ShowScrollBar(s, handle(w), wp & 1, if on { 1 } else { 0 })?;
+            update_bars(s, w, e);
+            Ok(0)
+        }
+        // EM_SETTEXTEX. SETTEXTEX: flags 0, codepage 4. ST_KEEPUNDO 1, SELECTION 2, NEWCHARS 4.
+        97 => {
+            let (flags, page) = (s.r32(wp)?, s.r32(wp + 4)?);
+            let unit = if page == 1200 { 2 } else { 1 };
+            let n = if at == 0 { 0 } else { s.length(at, unit)? };
+            let from = if n == 0 { 0 } else { s.span(at, unit * n, READ)? };
+            let part = flags & 2 != 0;
+            begin(e, UID_UNKNOWN, false);
+            if crate::richrtf::is_rtf(from, n, unit) {
+                if let Some(r) = crate::richrtf::read(s, e, from, n, unit, !part) {
+                    let count = r.count;
+                    if part { replace_with(s, w, e, a, b, r, UID_UNKNOWN, has(e, F_FOCUS))?; return Ok(count); }
+                    if flags & 1 != 0 { replace_with(s, w, e, 0, len(e), r, UID_UNKNOWN, false)?; } else { load(s, w, e, None, Some(r))?; }
+                    return Ok(1);
+                }
+            }
+            let t = if unit == 2 { Wide { at: from, count: n } } else { let (t, _) = crate::text::widen(s, crate::text::real_page(page), from, n); t };
+            if part { return replace(s, w, e, a, b, t, UID_UNKNOWN, false, has(e, F_FOCUS)); }
+            if flags & 1 != 0 { let _ = replace(s, w, e, 0, len(e), t, UID_UNKNOWN, false, false)?; } else { load(s, w, e, Some(t), None)?; }
+            Ok(1)
+        }
+        // EM_SETLANGOPTIONS, EM_GETLANGOPTIONS, EM_SETIMEMODEBIAS, EM_GETIMEMODEBIAS, EM_SETBIDIOPTIONS.
+        120 => { poke(e + R_LANG, lp & 0xFFFFFFFF); Ok(1) }
+        121 => Ok(peek(e + R_LANG)),
+        126 => { poke(e + R_IME, wp & 0xFFFFFFFF); Ok(0) }
+        127 => Ok(peek(e + R_IME)),
+        200 => { poke(e + R_BIDI, at); Ok(0) }
+        // EM_SETTYPOGRAPHYOPTIONS, EM_SETEDITSTYLE: an option of the mask in lParam is set or not.
+        202 => { poke(e + R_TYPOGRAPHY, peek(e + R_TYPOGRAPHY) & !lp & 0xFFFFFFFF | wp & lp & 0xFFFFFFFF); Ok(1) }
+        203 => Ok(peek(e + R_TYPOGRAPHY)),
+        204 => { poke(e + R_STYLES, peek(e + R_STYLES) & !lp & 0xFFFFFFFF | wp & lp & 0xFFFFFFFF); Ok(peek(e + R_STYLES)) }
+        205 => Ok(peek(e + R_STYLES)),
+        // EM_GETSCROLLPOS, EM_SETSCROLLPOS: a POINT in pixels.
+        221 => { s.w32(at, peek(e + R_X))?; s.w32(at + 4, peek(e + R_Y))?; Ok(1) }
+        222 => { let _ = scroll_to(s, w, e, signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64); Ok(1) }
+        // EM_SETFONTSIZE: larger or smaller by some points.
+        223 => {
+            let r = format_of(s, e, a, b);
+            let size = signed32(peek32(r + CF_HEIGHT)) as i64 + 20 * signed32(wp) as i64;
+            poke32(r + CF_MASK, CFM_SIZE);
+            poke32(r + CF_HEIGHT, if size < 20 { 20 } else { size as u64 });
+            Ok(if set_format(s, w, e, 1, r)? { 1 } else { 0 })
+        }
+        // EM_GETZOOM, EM_SETZOOM.
+        224 => { s.want32(wp, peek(e + R_ZOOM))?; s.want32(at, peek(e + R_ZOOM_OF))?; Ok(1) }
+        225 => Ok(if zoom(s, w, e, wp & 0xFFFFFFFF, lp & 0xFFFFFFFF) { 1 } else { 0 }),
+        // EM_GETVIEWKIND: VM_NORMAL 4.
+        226 => Ok(4),
+        _ => Ok(0),
+    }
+}

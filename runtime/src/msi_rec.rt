@@ -1,0 +1,126 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The installer's records: fields from 0 on, each nothing, an integer, a text or a stream.
+
+use crate::effects::*;
+use crate::msi_db::{self, NOTHING, NULL_INTEGER};
+use crate::own::{Buffer, Wide, give_back, keep, keep_wide};
+use crate::state::*;
+use crate::text;
+
+// A record: how many fields it has besides field 0, then each: its kind, and two words.
+const EACH: u64 = 24;
+pub const EMPTY: u64 = 0;
+pub const NUMBER: u64 = 1;
+pub const TEXT: u64 = 2;
+pub const STREAM: u64 = 3;
+
+// A stream: how many have it, the database or 0, the bytes in memory or 0, and the place of reading.
+const S_REFS: u64 = 0;
+const S_DATABASE: u64 = 8;
+const S_DATA: u64 = 16;
+const S_READER: u64 = 24;
+
+pub fn new(count: u64) -> u64 { let r = keep(8 + EACH * (count + 1)); poke(r, count); r }
+pub fn count(r: u64) -> u64 { peek(r) }
+fn field(r: u64, i: u64) -> u64 { r + 8 + EACH * i }
+pub fn kind(r: u64, i: u64) -> u64 { if i > peek(r) { EMPTY } else { peek(field(r, i)) } }
+fn stream_gone<S: Sys>(s: &S, x: u64) {
+    let refs = peek(x + S_REFS) - 1;
+    poke(x + S_REFS, refs);
+    if refs != 0 { return; }
+    if peek(x + S_DATA) != 0 { give_back(peek(x + S_DATA)); }
+    if peek(x + S_DATABASE) != 0 { msi_db::close(s, peek(x + S_DATABASE)); }
+    give_back(x);
+}
+pub fn clear<S: Sys>(s: &S, r: u64, i: u64) {
+    if i > peek(r) { return; }
+    let f = field(r, i);
+    if peek(f) == TEXT { give_back(peek(f + 8)); }
+    if peek(f) == STREAM { stream_gone(s, peek(f + 8)); }
+    poke(f, EMPTY);
+}
+pub fn free<S: Sys>(s: &S, r: u64) { for i in 0..peek(r) + 1 { clear(s, r, i); } give_back(r); }
+/// The same again. Streams are shared.
+pub fn twin<S: Sys>(s: &S, r: u64) -> u64 {
+    let to = new(count(r));
+    for i in 0..count(r) + 1 {
+        match kind(r, i) {
+            TEXT => set_text(s, to, i, Wide { at: peek(field(r, i) + 8), count: peek(field(r, i) + 16) }),
+            STREAM => { let o = peek(field(r, i) + 8); poke(o + S_REFS, peek(o + S_REFS) + 1); poke(field(to, i), STREAM); poke(field(to, i) + 8, o); }
+            k => { poke(field(to, i), k); poke(field(to, i) + 8, peek(field(r, i) + 8)); }
+        }
+    }
+    to
+}
+pub fn set_number<S: Sys>(s: &S, r: u64, i: u64, v: u64) {
+    if i > peek(r) { return; }
+    clear(s, r, i);
+    let v = v & 0xFFFFFFFF;
+    if v == NULL_INTEGER { return; }
+    poke(field(r, i), NUMBER);
+    poke(field(r, i) + 8, signed32(v));
+}
+/// An empty text is nothing.
+pub fn set_text<S: Sys>(s: &S, r: u64, i: u64, w: Wide) {
+    if i > peek(r) { return; }
+    let k = if w.count == 0 { NOTHING } else { keep_wide(w) };
+    clear(s, r, i);
+    if w.count == 0 { return; }
+    poke(field(r, i), TEXT);
+    poke(field(r, i) + 8, k.at);
+    poke(field(r, i) + 16, k.count);
+}
+/// A stream of a database.
+pub fn set_stream<S: Sys>(s: &S, r: u64, i: u64, d: u64, x: u64) {
+    let o = keep(S_READER + msi_db::READER);
+    poke(o + S_REFS, 1);
+    poke(o + S_DATABASE, d);
+    msi_db::hold(d);
+    msi_db::reader(d, x, o + S_READER);
+    clear(s, r, i);
+    poke(field(r, i), STREAM);
+    poke(field(r, i) + 8, o);
+}
+/// A stream of bytes in memory, which is the record's from then on.
+pub fn set_bytes<S: Sys>(s: &S, r: u64, i: u64, at: u64, size: u64) {
+    let o = keep(S_READER + msi_db::READER);
+    poke(o + S_REFS, 1);
+    poke(o + S_DATA, at);
+    msi_db::memory_reader(o + S_READER, at, size);
+    clear(s, r, i);
+    poke(field(r, i), STREAM);
+    poke(field(r, i) + 8, o);
+}
+/// Where a stream's reading is, or 0 if the field is none.
+pub fn reader(r: u64, i: u64) -> u64 { if kind(r, i) == STREAM { peek(field(r, i) + 8) + S_READER } else { 0 } }
+/// A field as an integer: a text with digits is one, and nothing and all else is NULL_INTEGER.
+pub fn number(r: u64, i: u64) -> u64 {
+    match kind(r, i) {
+        NUMBER => peek(field(r, i) + 8),
+        TEXT => number_in(Wide { at: peek(field(r, i) + 8), count: peek(field(r, i) + 16) }),
+        _ => NULL_INTEGER,
+    }
+}
+/// The integer that all of a text is.
+pub fn number_in(w: Wide) -> u64 {
+    let minus = w.get(0) == 45;
+    let d = if minus { w.from(1) } else { w };
+    let (v, n) = text::number(d, 10);
+    if n == 0 || n != d.count { return NULL_INTEGER; }
+    signed32(if minus { v.wrapping_neg() } else { v } & 0xFFFFFFFF)
+}
+/// A field as text: an integer's digits.
+pub fn text_of<S: Sys>(s: &S, r: u64, i: u64) -> Wide {
+    match kind(r, i) {
+        TEXT => Wide { at: peek(field(r, i) + 8), count: peek(field(r, i) + 16) },
+        NUMBER => { let mut b = Buffer::new(s); put_number(&mut b, peek(field(r, i) + 8)); b.done() }
+        _ => NOTHING,
+    }
+}
+pub fn put_number<S: Sys>(b: &mut Buffer<S>, v: u64) { if v >> 63 != 0 { b.unit(45); b.number(v.wrapping_neg(), true); } else { b.number(v, true); } }
+/// How large a field is: a text's units, 4 for an integer, and a stream's bytes.
+pub fn size(r: u64, i: u64) -> u64 {
+    match kind(r, i) { TEXT => peek(field(r, i) + 16), NUMBER => 4, STREAM => msi_db::reader_size(reader(r, i)), _ => 0 }
+}

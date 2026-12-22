@@ -1,0 +1,360 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shlwapi's helpers for streams and other objects, for threads, for memory that processes share, and for message boxes.
+
+use crate::com::method;
+use crate::effects::*;
+use crate::k_base::{bool_of, fail, maybe_narrow, maybe_wide};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::k_process::kept;
+use crate::k_reg;
+use crate::own::{Buffer, Wide};
+use crate::process::guest_keep;
+use crate::registry;
+use crate::state::*;
+
+const E_INVALIDARG: u64 = 0x80070057;
+const E_FAIL: u64 = 0x80004005;
+const E_NOINTERFACE: u64 = 0x80004002;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const E_NOTIMPL: u64 = 0x80004001;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+fn bad(r: u64) -> bool { r & 0x80000000 != 0 }
+/// A method of an object, with the object before its arguments.
+fn ask<S: Sys>(s: &S, o: u64, i: u64, more: &[u64]) -> Answer {
+    let f = method(s, o, i)?;
+    match more.len() {
+        0 => s.call(f, &[o]),
+        1 => s.call(f, &[o, more[0]]),
+        2 => s.call(f, &[o, more[0], more[1]]),
+        _ => s.call(f, &[o, more[0], more[1], more[2]]),
+    }
+}
+/// Another interface of an object, or 0.
+fn query<S: Sys>(s: &S, o: u64, iid: (u64, u64)) -> Answer {
+    if o == 0 { return Ok(0); }
+    let p = guest_keep(s, 32);
+    if p == 0 { return Ok(0); }
+    s.w64(p, iid.0)?;
+    s.w64(p + 8, iid.1)?;
+    let r = ask(s, o, 0, &[p, p + 16])?;
+    let v = s.rp(p + 16)?;
+    free_guest(s, p);
+    Ok(if bad(r) { 0 } else { v })
+}
+fn release<S: Sys>(s: &S, o: u64) -> Answer { if o == 0 { Ok(0) } else { ask(s, o, 2, &[]) } }
+
+// Streams. IStream's methods after IUnknown's three: Read, Write, Seek, SetSize, CopyTo, Commit, Revert, LockRegion,
+// UnlockRegion, Stat and Clone.
+
+/// IStream_Read: all that is asked for, or E_FAIL.
+pub fn IStream_Read<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Answer { whole(s, o, 3, to, size) }
+pub fn IStream_Write<S: Sys>(s: &S, o: u64, from: u64, size: u64) -> Answer { whole(s, o, 4, from, size) }
+fn whole<S: Sys>(s: &S, o: u64, i: u64, at: u64, size: u64) -> Answer {
+    if o == 0 { return Ok(E_INVALIDARG); }
+    let did = guest_keep(s, 8);
+    let r = ask(s, o, i, &[at, size & 0xFFFFFFFF, did])?;
+    let n = s.r32(did)?;
+    free_guest(s, did);
+    Ok(if bad(r) { r } else if n != size & 0xFFFFFFFF { E_FAIL } else { 0 })
+}
+pub fn IStream_Reset<S: Sys>(s: &S, o: u64) -> Answer {
+    // A 32-bit program's method has the place as two words.
+    let f = method(s, o, 5)?;
+    if s.narrow() { s.call(f, &[o, 0, 0, 0, 0]) } else { s.call(f, &[o, 0, 0, 0]) }
+}
+pub fn IStream_Size<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    // STATSTG has the size at 16, or at 8, and is 80 bytes, or 72; STATFLAG_NONAME is 1.
+    let p = guest_keep(s, 80);
+    let r = ask(s, o, 12, &[p, 1])?;
+    let n = s.r64(s.part(p, 16, 8))?;
+    free_guest(s, p);
+    if !bad(r) { s.w64(to, n)?; }
+    Ok(r)
+}
+pub fn IStream_Copy<S: Sys>(s: &S, from: u64, to: u64, size: u64) -> Answer {
+    let place = guest_keep(s, 4096);
+    if place == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut left = size & 0xFFFFFFFF;
+    let mut r = 0u64;
+    while left != 0 {
+        let n = least(left, 4096);
+        r = IStream_Read(s, from, place, n)?;
+        if bad(r) { break; }
+        r = IStream_Write(s, to, place, n)?;
+        if bad(r) { break; }
+        left -= n;
+    }
+    free_guest(s, place);
+    Ok(r)
+}
+/// IStream_WriteStr: a count of characters in two bytes, and they, without a zero.
+pub fn IStream_WriteStr<S: Sys>(s: &S, o: u64, text: u64) -> Answer {
+    let n = s.length(text, 2)?;
+    if n > 0xFFFF { return Ok(E_INVALIDARG); }
+    let p = guest_keep(s, 8);
+    s.w16(p, n)?;
+    let r = IStream_Write(s, o, p, 2)?;
+    free_guest(s, p);
+    if bad(r) || n == 0 { return Ok(r); }
+    IStream_Write(s, o, text, 2 * n)
+}
+pub fn IStream_ReadStr<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    let p = guest_keep(s, 8);
+    let r = IStream_Read(s, o, p, 2)?;
+    let n = s.r16(p)?;
+    free_guest(s, p);
+    if bad(r) { return Ok(r); }
+    let at = crate::ole::CoTaskMemAlloc(s, 2 * n + 2)?;
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    if n != 0 { let r = IStream_Read(s, o, at, 2 * n)?; if bad(r) { crate::ole::CoTaskMemFree(s, at)?; return Ok(r); } }
+    s.w16(at + 2 * n, 0)?;
+    s.wp(to, at)?;
+    Ok(0)
+}
+/// IStream_WritePidl: the size of an item list, and the list.
+pub fn IStream_WritePidl<S: Sys>(s: &S, o: u64, list: u64) -> Answer {
+    let n = crate::shellapi::ILGetSize(s, list)?;
+    let p = guest_keep(s, 8);
+    s.w32(p, n)?;
+    let r = IStream_Write(s, o, p, 4)?;
+    free_guest(s, p);
+    if bad(r) { Ok(r) } else { IStream_Write(s, o, list, n) }
+}
+pub fn IStream_ReadPidl<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    let p = guest_keep(s, 8);
+    let r = IStream_Read(s, o, p, 4)?;
+    let n = s.r32(p)?;
+    free_guest(s, p);
+    if bad(r) { return Ok(r); }
+    if n < 2 || n > 0x10000 { return Ok(E_FAIL); }
+    let at = crate::ole::CoTaskMemAlloc(s, n)?;
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = IStream_Read(s, o, at, n)?;
+    if bad(r) { crate::ole::CoTaskMemFree(s, at)?; return Ok(r); }
+    s.wp(to, at)?;
+    Ok(0)
+}
+/// SHOpenRegStream: a stream of a value's bytes. Partial: what is written stays in memory and doesn't go to the registry.
+fn reg_stream<S: Sys>(s: &S, h: u64, path: Wide, name: Wide, mode: u64) -> Answer {
+    let k = match k_reg::node(s, h, path, 0) { Ok(b) => registry::open(s, b, path), Err(e) => Err(e) };
+    let v = match k { Ok(k) => registry::get(k, name), Err(e) => Err(e) };
+    match v {
+        Ok(v) => crate::stream::with_bytes(s, peek(v + registry::DATA), peek(v + registry::SIZE)),
+        // STGM_READ of nothing is no stream; one to write is empty.
+        Err(_) => if mode & 3 == 0 { Ok(0) } else { crate::stream::with_bytes(s, 0, 0) },
+    }
+}
+pub fn SHOpenRegStream2W<S: Sys>(s: &S, h: u64, path: u64, name: u64, mode: u64) -> Answer { let (a, b) = (maybe_wide(s, path)?, maybe_wide(s, name)?); reg_stream(s, h, a, b, mode) }
+pub fn SHOpenRegStream2A<S: Sys>(s: &S, h: u64, path: u64, name: u64, mode: u64) -> Answer { let (a, b) = (maybe_narrow(s, path)?, maybe_narrow(s, name)?); reg_stream(s, h, a, b, mode) }
+/// The older one gives an empty stream where the other gives none.
+pub fn SHOpenRegStreamW<S: Sys>(s: &S, h: u64, path: u64, name: u64, mode: u64) -> Answer { SHOpenRegStream2W(s, h, path, name, mode | 2) }
+pub fn SHOpenRegStreamA<S: Sys>(s: &S, h: u64, path: u64, name: u64, mode: u64) -> Answer { SHOpenRegStream2A(s, h, path, name, mode | 2) }
+
+// Objects.
+
+/// IUnknown_AtomicRelease: releases the object that a place has, which is null before that.
+pub fn IUnknown_AtomicRelease<S: Sys>(s: &S, place: u64) -> Answer { if place == 0 { return Ok(0); } let o = s.rp(place)?; s.wp(place, 0)?; release(s, o)?; Ok(0) }
+pub fn IUnknown_Set<S: Sys>(s: &S, place: u64, o: u64) -> Answer { if o != 0 { ask(s, o, 1, &[])?; } IUnknown_AtomicRelease(s, place)?; s.wp(place, o)?; Ok(0) }
+/// {FC4801A3-2BA9-11CF-A229-00AA003D7352}: SetSite and GetSite.
+const OBJECT_WITH_SITE: (u64, u64) = (0x11CF2BA9FC4801A3, 0x52733D00AA0029A2);
+/// {00000114-0000-0000-C000-000000000046}: GetWindow.
+const OLE_WINDOW: (u64, u64) = (0x0000000000000114, 0x46000000000000C0);
+/// {B196B284-BAB4-101A-B69C-00AA00341D07}: EnumConnectionPoints and FindConnectionPoint.
+const POINT_CONTAINER: (u64, u64) = (0x101ABAB4B196B284, 0x071D3400AA009CB6);
+pub fn IUnknown_SetSite<S: Sys>(s: &S, o: u64, site: u64) -> Answer {
+    if o == 0 { return Ok(E_FAIL); }
+    let w = query(s, o, OBJECT_WITH_SITE)?;
+    if w == 0 { return Ok(E_NOINTERFACE); }
+    let r = ask(s, w, 3, &[site]);
+    release(s, w)?;
+    r
+}
+pub fn IUnknown_GetSite<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    if o == 0 { return Ok(E_FAIL); }
+    let w = query(s, o, OBJECT_WITH_SITE)?;
+    if w == 0 { return Ok(E_NOINTERFACE); }
+    let r = ask(s, w, 4, &[iid, to]);
+    release(s, w)?;
+    r
+}
+pub fn IUnknown_GetWindow<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    if o == 0 { return Ok(E_FAIL); }
+    let w = query(s, o, OLE_WINDOW)?;
+    if w == 0 { return Ok(E_NOINTERFACE); }
+    let r = ask(s, w, 3, &[to]);
+    release(s, w)?;
+    r
+}
+/// ConnectToConnectionPoint: advises a sink of an object's events, or ends that by its cookie.
+pub fn ConnectToConnectionPoint<S: Sys>(s: &S, sink: u64, iid: u64, on: u64, target: u64, cookie: u64, out: u64) -> Answer {
+    if out != 0 { s.wp(out, 0)?; }
+    if target == 0 || (sink == 0 && on & 0xFFFFFFFF != 0) { return Ok(E_FAIL); }
+    let c = query(s, target, POINT_CONTAINER)?;
+    if c == 0 { return Ok(E_NOINTERFACE); }
+    let place = guest_keep(s, 8);
+    let mut r = ask(s, c, 4, &[iid, place])?;
+    let p = s.rp(place)?;
+    free_guest(s, place);
+    if !bad(r) && p != 0 {
+        if on & 0xFFFFFFFF != 0 { r = ask(s, p, 5, &[sink, cookie])?; } else { let n = s.r32(cookie)?; r = ask(s, p, 6, &[n])?; if !bad(r) { s.w32(cookie, 0)?; } }
+        if !bad(r) && out != 0 { s.wp(out, p)?; } else { release(s, p)?; }
+    }
+    release(s, c)?;
+    Ok(r)
+}
+/// GUIDFromString: of a text in braces.
+pub fn GUIDFromStringW<S: Sys>(s: &S, text: u64, to: u64) -> Answer { Ok(bool_of(!bad(crate::dragdrop::IIDFromString(s, text, to)?))) }
+pub fn SHStringFromGUIDW<S: Sys>(s: &S, guid: u64, to: u64, room: u64) -> Answer { crate::dragdrop::StringFromGUID2(s, guid, to, room) }
+
+// Threads. A thread's reference is an object that its creator gives with SHSetThreadRef, in storage by thread.
+
+const PLACE: u64 = 1624; // of `kept`: the slot, plus one
+fn slot<S: Sys>(s: &S) -> Answer { let p = kept(s, PLACE); if peek(p) == 0 { let i = crate::k_base::TlsAlloc(s)?; poke(p, i + 1); } Ok(peek(p) - 1) }
+pub fn SHSetThreadRef<S: Sys>(s: &S, o: u64) -> Answer { let i = slot(s)?; crate::k_base::TlsSetValue(s, i, o)?; Ok(0) }
+pub fn SHGetThreadRef<S: Sys>(s: &S, to: u64) -> Answer {
+    s.wp(to, 0)?;
+    let i = slot(s)?;
+    let o = crate::k_base::TlsGetValue(s, i)?;
+    if o == 0 { return Ok(E_NOINTERFACE); }
+    ask(s, o, 1, &[])?;
+    s.wp(to, o)?;
+    Ok(0)
+}
+pub fn SHReleaseThreadRef<S: Sys>(s: &S) -> Answer {
+    let i = slot(s)?;
+    let o = crate::k_base::TlsGetValue(s, i)?;
+    crate::k_base::TlsSetValue(s, i, 0)?;
+    release(s, o)?;
+    Ok(0)
+}
+/// SHCreateThread. Partial: of the flags, CTF_INSIST 1 runs the function here if there is no thread to be had; the others,
+/// which would begin COM or keep references for the thread, do nothing. The callback, which should run in the new thread
+/// before the function while the caller waits, runs in the caller's.
+pub fn SHCreateThreadWithHandle<S: Sys>(s: &S, function: u64, data: u64, flags: u64, first: u64, to: u64) -> Answer {
+    if first != 0 { s.call(first, &[data])?; }
+    let h = crate::k_base::CreateThread(s, 0, 0, function, data, 0, 0)?;
+    if h == 0 {
+        if to != 0 { s.wp(to, 0)?; }
+        if flags & 1 == 0 { return Ok(0); }
+        s.call(function, &[data])?;
+        return Ok(1);
+    }
+    if to != 0 { s.wp(to, h)?; } else { crate::k_files::CloseHandle(s, h)?; }
+    Ok(1)
+}
+pub fn SHCreateThread<S: Sys>(s: &S, function: u64, data: u64, flags: u64, first: u64) -> Answer { SHCreateThreadWithHandle(s, function, data, flags, first, 0) }
+/// SHQueueUserWorkItem. Partial: without the priority, the number and the module that it could be known by.
+pub fn SHQueueUserWorkItem<S: Sys>(s: &S, function: u64, data: u64, _priority: u64, _number: u64, _id: u64, _module: u64, flags: u64) -> Answer { crate::pool::QueueUserWorkItem(s, function, data, flags) }
+
+// Memory that processes share. Partial: that of this process, as a handle that another process could use isn't made.
+
+pub fn SHAllocShared<S: Sys>(s: &S, from: u64, size: u64, _process: u64) -> Answer {
+    let n = size & 0xFFFFFFFF;
+    let at = guest_keep(s, most(n, 1));
+    if at == 0 { return fail(s, 8); }
+    if from != 0 && n != 0 { s.give(at, s.span(from, n, READ)?, n)?; }
+    Ok(at)
+}
+pub fn SHLockShared<S: Sys>(s: &S, h: u64, process: u64) -> Answer { if process & 0xFFFFFFFF != s.id() & !3 { return fail(s, 5); } Ok(h) }
+pub fn SHUnlockShared<S: Sys>(_s: &S, at: u64) -> Answer { Ok(bool_of(at != 0)) }
+pub fn SHFreeShared<S: Sys>(s: &S, h: u64, _process: u64) -> Answer { free_guest(s, h); Ok(1) }
+
+// Windows, menus and boxes.
+
+/// The text that a pointer or a number of a resource stands for.
+fn text_or_number<S: Sys>(s: &S, module: u64, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(NOTHING); }
+    if at >> 16 != 0 { return if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) }; }
+    let p = guest_keep(s, 2048);
+    let n = crate::icons::LoadStringW(s, module, at, p, 1024)?;
+    let w = crate::own::keep_wide(s.units(p, n)?);
+    free_guest(s, p);
+    Ok(w)
+}
+/// ShellMessageBox: the text has `%1` to `%99` for what follows, a text or as `!d!`, `!u!`, `!x!` and such say.
+fn shell_box<S: Sys>(s: &S, module: u64, h: u64, message: u64, title: u64, kind: u64, narrow: bool) -> Answer {
+    let list = crate::crt_io::listed(s, 5)?;
+    let (w, t) = (text_or_number(s, module, message, narrow)?, text_or_number(s, module, title, narrow)?);
+    let word = if s.narrow() { 4 } else { 8 };
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    let digit = |c: u64| -> bool { c >= 48 && c <= 57 };
+    while i < w.count {
+        if w.get(i) != 37 || i + 1 >= w.count { b.unit(w.get(i)); i += 1; continue; }
+        if !digit(w.get(i + 1)) || w.get(i + 1) == 48 { b.unit(if w.get(i + 1) == 110 { 10 } else { w.get(i + 1) }); i += 2; continue; }
+        let mut n = w.get(i + 1) - 48;
+        i += 2;
+        if digit(w.get(i)) { n = n * 10 + w.get(i) - 48; i += 1; }
+        let v = s.rp(list + word * (n - 1))?;
+        let mut how = 115u64;
+        if w.get(i) == 33 { let rest = w.from(i + 1); let e = rest.find(33); if e != 0 && e < rest.count { how = rest.get(e - 1); i += e + 2; } }
+        match how {
+            100 | 105 => { let x = signed32(v & 0xFFFFFFFF); if negative(x) { b.unit(45); b.number(x.wrapping_neg(), true); } else { b.number(x, true); } }
+            117 => b.number(v & 0xFFFFFFFF, true),
+            120 | 88 => { let mut d = 1u64; while d < 8 && (v & 0xFFFFFFFF) >> (4 * d) != 0 { d += 1; } b.hex(v & 0xFFFFFFFF, d, true); }
+            99 => b.unit(v & 0xFFFF),
+            _ => { let x = text_or_number(s, module, v, narrow)?; b.wide(x); }
+        }
+    }
+    let (p, q) = (guest_wide(s, b.done())?, if title == 0 { 0 } else { guest_wide(s, t)? });
+    let r = crate::user::MessageBoxW(s, h, p, q, kind);
+    free_guest(s, p);
+    free_guest(s, q);
+    r
+}
+pub fn ShellMessageBoxW<S: Sys>(s: &S, module: u64, h: u64, message: u64, title: u64, kind: u64) -> Answer { shell_box(s, module, h, message, title, kind, false) }
+pub fn ShellMessageBoxA<S: Sys>(s: &S, module: u64, h: u64, message: u64, title: u64, kind: u64) -> Answer { shell_box(s, module, h, message, title, kind, true) }
+/// SHMessageBoxCheck: a box that isn't shown again once the user said so, which a value of the user's DontShowMeThisDialogAgain key
+/// keeps. Partial: the box has no field for that, so it shows each time that the key hasn't the value.
+fn box_check<S: Sys>(s: &S, h: u64, text: Wide, title: Wide, kind: u64, otherwise: u64, value: Wide) -> Answer {
+    let path = crate::own::ascii(s, b"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain");
+    if let Ok(u) = k_reg::node(s, 0x80000001, path, 0) { if let Ok(k) = registry::open(s, u, path) { if registry::get(k, value).is_ok() { return Ok(otherwise); } } }
+    let (p, q) = (guest_wide(s, text)?, guest_wide(s, title)?);
+    let r = crate::user::MessageBoxW(s, h, p, q, kind);
+    free_guest(s, p);
+    free_guest(s, q);
+    r
+}
+pub fn SHMessageBoxCheckW<S: Sys>(s: &S, h: u64, text: u64, title: u64, kind: u64, otherwise: u64, value: u64) -> Answer { let (a, b, c) = (maybe_wide(s, text)?, maybe_wide(s, title)?, maybe_wide(s, value)?); box_check(s, h, a, b, kind, otherwise, c) }
+pub fn SHMessageBoxCheckA<S: Sys>(s: &S, h: u64, text: u64, title: u64, kind: u64, otherwise: u64, value: u64) -> Answer { let (a, b, c) = (maybe_narrow(s, text)?, maybe_narrow(s, title)?, maybe_narrow(s, value)?); box_check(s, h, a, b, kind, otherwise, c) }
+pub fn SHIsChildOrSelf<S: Sys>(s: &S, parent: u64, h: u64) -> Answer { if parent == 0 || h == 0 { return Ok(1); } Ok(bool_of(parent != h && crate::window::IsChild(s, parent, h)? == 0)) }
+/// SHSetWindowBits: the bits of a window's long that `mask` has.
+pub fn SHSetWindowBits<S: Sys>(s: &S, h: u64, index: u64, mask: u64, value: u64) -> Answer {
+    let was = crate::window::GetWindowLongW(s, h, index)?;
+    let new = was & !mask & 0xFFFFFFFF | value & mask & 0xFFFFFFFF;
+    if new != was & 0xFFFFFFFF { crate::window::SetWindowLongW(s, h, index, new)?; }
+    Ok(was)
+}
+pub fn SHCreateShellPalette<S: Sys>(s: &S, dc: u64) -> Answer { crate::gdi::CreateHalftonePalette(s, dc) }
+/// SHGetInverseCMAP: for each of 32 by 32 by 32 colors which of the shell's palette is the nearest: a pointer, or the table.
+/// Partial: refused, as the table is of a palette that only the shell of old draws with.
+pub fn SHGetInverseCMAP<S: Sys>(_s: &S, _to: u64, _size: u64) -> Answer { Ok(E_NOTIMPL) }
+/// SHFormatDateTime. Partial: a short date and a short time, whatever the flags ask.
+fn date_text<S: Sys>(s: &S, time: u64, flags: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let p = guest_keep(s, 600);
+    if p == 0 { return Ok(0); }
+    crate::k_text::FileTimeToLocalFileTime(s, time, p)?;
+    crate::k_text::FileTimeToSystemTime(s, p, p + 8)?;
+    let mut b = Buffer::new(s);
+    let n = crate::k_text::GetDateFormatW(s, 0x400, 1, p + 8, 0, p + 40, 100)?;
+    if n != 0 { b.wide(s.wide(p + 40)?); }
+    let n = crate::k_text::GetTimeFormatW(s, 0x400, 2, p + 8, 0, p + 300, 100)?;
+    if n != 0 { b.unit(32); b.wide(s.wide(p + 300)?); }
+    free_guest(s, p);
+    let w = b.done();
+    if flags != 0 { s.r32(flags)?; }
+    let room = room & 0xFFFFFFFF;
+    if to == 0 || room == 0 { return Ok(0); }
+    let w = w.first(room - 1);
+    if narrow { crate::k_base::put_narrow(s, to, room, w)?; } else { crate::k_base::put_wide(s, to, room, w)?; }
+    Ok(w.count + 1)
+}
+pub fn SHFormatDateTimeW<S: Sys>(s: &S, time: u64, flags: u64, to: u64, room: u64) -> Answer { date_text(s, time, flags, to, room, false) }
+pub fn SHFormatDateTimeA<S: Sys>(s: &S, time: u64, flags: u64, to: u64, room: u64) -> Answer { date_text(s, time, flags, to, room, true) }

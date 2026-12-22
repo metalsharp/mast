@@ -186,3 +186,26 @@ published behaviour.
 2. Structures, messages and exceptions: a window with controls, then Steam's installer.
 3. The C runtimes, COM and RPC: `steamservice.exe` and programs of Visual C++.
 4. Bridges: a 32-bit Direct3D 9 and 11 program, then a 32-bit game.
+
+## What is built and tested
+
+As of 22 December 2026. Steps 1 to 3 are done, and step 4 but for the game: **no real 32-bit game has run yet.**
+
+| What | How it was tested |
+| --- | --- |
+| The processor's 32-bit mode, x87 and MMX in the translator | `cpu/test/narrow.c`, `flat.c`, `low.h` |
+| The boundary, structures, messages, exceptions, shared sections, handles, the security, loader, display and drawing functions | `tests/narrow/both.sh`: the same source as a 64-bit and a 32-bit program, with the same output |
+| Visual C++'s runtimes, C++ exceptions and classes | `tests/narrow/cxx.sh`, `crt.sh` |
+| COM, automation, RPC | `BITS=32 bash tests/ole/run.sh` |
+| Mast's own bridges: audio, input, net, drawing, gdiplus | `BITS=32` with each one's `run.sh` |
+| Mullion, DXVK, MetalVulkan, WineMetalGL, MetalCL | the engines' own harnesses in `src/`, with 32-bit builds of their programs |
+| Steam's installer, to Finish; `steamservice.exe` | by hand, with a scripted mouse |
+
+A process of one kind starts, waits for and shares objects with one of the other. Not there, or not known:
+
+- D3DMetal is for 64-bit programs only, and so are NGX (DLSS) and ray tracing in the other engines.
+- Host functions for real numbers don't follow a rounding mode that a 32-bit program set in MXCSR.
+- `_expand` never makes a block smaller, and it isn't settled which of msvcrt's functions call the handler of invalid
+  arguments.
+- 1782 functions aren't in mingw-w64's headers, so `tests/narrow/run.sh` can't compare them.
+- Type libraries aren't read in 32-bit programs. Direct input's force feedback there is untested.

@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include "host/bridge.h"
+#include "host/remote.h"
 #include "include/mbi.h"
 
 // host/bridge.c: the runtime's lock is taken for it.
@@ -24,6 +25,8 @@ extern NSView *mast_ui_view_of(uint64_t slot);
 extern void mast_ui_fit(uint64_t slot, double *scale, double *x, double *y);
 extern int mast_ui_is_full(uint64_t slot);
 extern void mast_ui_work(void (^work)(void));
+extern void mast_ui_serve(void);
+extern int mast_script_watches;             // host/frame.m: a script takes pictures, also of what nobody can see now
 
 typedef struct Listener { mbi_window_callback callback; void *context; struct Listener *next; } Listener;
 typedef struct Layer {
@@ -90,6 +93,18 @@ static void put(CAMetalLayer *layer, uint64_t slot, int64_t x, int64_t y, int64_
     [CATransaction commit];
 }
 
+// The same for a window that may be in one of another process, which shows the layer then.
+static void place_layer(uint64_t hwnd, CAMetalLayer *layer, const int64_t *n, BOOL was_foreign) {
+    if (n[WINDOW_FOREIGN]) {
+        MastLayerView *host = host_of(layer);
+        if (host) { [layer retain]; [host removeFromSuperview]; [host setLayer:nil]; [layer setDelegate:nil]; [layer autorelease]; }
+        mast_remote_draw(hwnd, (MastLayer *)layer, 1);
+        return;
+    }
+    if (was_foreign) mast_remote_draw(hwnd, (MastLayer *)layer, 0);
+    put(layer, n[WINDOW_SLOT], n[WINDOW_X], n[WINDOW_Y], n[WINDOW_WIDTH], n[WINDOW_HEIGHT], n[WINDOW_VISIBLE] != 0);
+}
+
 // host/ui.m, on the main thread: how the pictures lie in a window has changed.
 void mast_bridge_place_layers(uint64_t slot) {
     struct { CAMetalLayer *layer; int64_t n[WINDOW_NUMBERS]; } found[16];
@@ -130,22 +145,23 @@ uint64_t mast_bridge_window_event(uint64_t thread, uint64_t hwnd, uint64_t event
         l->gone = YES;
         l->layer = nil;
         pthread_mutex_unlock(&lock);
-        if (layer) on_main(^{ [host_of(layer) removeFromSuperview]; [layer release]; });
+        BOOL foreign = l->last[WINDOW_FOREIGN] != 0;
+        if (layer) on_main(^{ if (foreign) mast_remote_draw(hwnd, (MastLayer *)layer, 0); [host_of(layer) removeFromSuperview]; [layer release]; });
         return 1;
     }
     int64_t *was = l->last;
-    BOOL moved = memcmp(now, was, (WINDOW_HEIGHT + 1) * 8) != 0, shown = now[WINDOW_VISIBLE] != was[WINDOW_VISIBLE];
+    BOOL moved = memcmp(now, was, (WINDOW_HEIGHT + 1) * 8) != 0 || now[WINDOW_FOREIGN] != was[WINDOW_FOREIGN], shown = now[WINDOW_VISIBLE] != was[WINDOW_VISIBLE];
     if (now[WINDOW_WIDTH] != was[WINDOW_WIDTH] || now[WINDOW_HEIGHT] != was[WINDOW_HEIGHT]) tell(l, MBI_WINDOW_RESIZED);
     if (shown) tell(l, now[WINDOW_VISIBLE] ? MBI_WINDOW_SHOWN : MBI_WINDOW_HIDDEN);
     if (now[WINDOW_ACTIVE] != was[WINDOW_ACTIVE]) tell(l, now[WINDOW_ACTIVE] ? MBI_WINDOW_ACTIVATED : MBI_WINDOW_DEACTIVATED);
+    BOOL was_foreign = was[WINDOW_FOREIGN] != 0;
     memcpy(l->last, now, sizeof now);
     pthread_mutex_unlock(&lock);
     if (layer && (moved || shown)) {
-        uint64_t slot = now[WINDOW_SLOT];
-        int64_t x = now[WINDOW_X], y = now[WINDOW_Y], w = now[WINDOW_WIDTH], h = now[WINDOW_HEIGHT];
-        BOOL visible = now[WINDOW_VISIBLE] != 0;
+        struct { int64_t n[WINDOW_NUMBERS]; } to;
+        memcpy(to.n, now, sizeof now);
         [layer retain];
-        on_main(^{ put(layer, slot, x, y, w, h, visible); [layer release]; });
+        on_main(^{ place_layer(hwnd, layer, to.n, was_foreign); [layer release]; });
     }
     return 1;
 }
@@ -177,7 +193,7 @@ static void *window_layer(mbi_hwnd window) {
         // ever commits, and the window server would never hear of the layer's pictures.
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        layer = [[CAMetalLayer alloc] init];
+        layer = [[MastLayer alloc] init];
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         [layer setDevice:device];
         [device release];
@@ -192,7 +208,7 @@ static void *window_layer(mbi_hwnd window) {
     [layer retain];
     pthread_mutex_unlock(&lock);
     const int64_t *at = n;
-    if (new) on_main_and_wait(^{ put(layer, at[WINDOW_SLOT], at[WINDOW_X], at[WINDOW_Y], at[WINDOW_WIDTH], at[WINDOW_HEIGHT], at[WINDOW_VISIBLE] != 0); });
+    if (new) on_main_and_wait(^{ place_layer(window, layer, at, NO); });
     return layer;
 }
 
@@ -262,7 +278,7 @@ static mbi_status window_info(mbi_hwnd window, mbi_window *out) {
             if (!w) return;
             double k, x, y;
             mast_ui_fit(slot, &k, &x, &y);
-            int now = 1 | (mast_ui_is_full(slot) ? 2 : 0) | (([w occlusionState] & NSWindowOcclusionStateVisible) ? 0 : 4) | (int)([w backingScaleFactor] * k * 256) << 8;
+            int now = 1 | (mast_ui_is_full(slot) ? 2 : 0) | ([w occlusionState] & NSWindowOcclusionStateVisible || mast_script_watches ? 0 : 4) | (int)([w backingScaleFactor] * k * 256) << 8;
             known_display[slot - 1] = [[[[w screen] deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
             known_state[slot - 1] = now;
         };
@@ -327,8 +343,45 @@ static uint32_t modes(CGDirectDisplayID id, uint32_t wanted, mbi_display_mode *o
     }
     return n;
 }
-// For host/ui.m: the main display's modes, for user32.
-uint64_t mast_bridge_mode(uint64_t which, uint64_t *out) {
+// For host/ui.m: a display's place and its place without the menu bar and the Dock, left, top, right and bottom each, for
+// user32. Gives how many displays there are.
+static uint64_t places_of(uint32_t number, uint64_t *out) {
+    CGDirectDisplayID ids[MOST_DISPLAYS];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(MOST_DISPLAYS, ids, &count)) return 0;
+    if (number >= count || !out) return count;
+    CGRect r = CGDisplayBounds(ids[number]);
+    // What the menu bar and the Dock take, found as below: without waiting for the main thread.
+    static struct { CGDirectDisplayID id; int32_t left, top, right, bottom; } margins[MOST_DISPLAYS];
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    CGDirectDisplayID id = ids[number];
+    void (^look)(void) = ^{
+        NSScreen *s = screen_of(id);
+        if (!s) return;
+        NSRect f = [s frame], v = [s visibleFrame];
+        pthread_mutex_lock(&lock);
+        margins[number].id = id;
+        margins[number].left = (int32_t)(NSMinX(v) - NSMinX(f)); margins[number].right = (int32_t)(NSMaxX(f) - NSMaxX(v));
+        margins[number].top = (int32_t)(NSMaxY(f) - NSMaxY(v)); margins[number].bottom = (int32_t)(NSMinY(v) - NSMinY(f));
+        pthread_mutex_unlock(&lock);
+    };
+    pthread_mutex_lock(&lock);
+    BOOL known = margins[number].id == id;
+    pthread_mutex_unlock(&lock);
+    if (!known) look();
+    on_main(look);
+    pthread_mutex_lock(&lock);
+    int64_t l = (int64_t)r.origin.x, t = (int64_t)r.origin.y, e = l + (int64_t)r.size.width, b = t + (int64_t)r.size.height;
+    BOOL has = margins[number].id == id;
+    int64_t all[8] = { l, t, e, b, l + (has ? margins[number].left : 0), t + (has ? margins[number].top : 0),
+        e - (has ? margins[number].right : 0), b - (has ? margins[number].bottom : 0) };
+    pthread_mutex_unlock(&lock);
+    memcpy(out, all, sizeof all);
+    return count;
+}
+// For host/ui.m: a display's modes, for user32, or with UINT64_MAX - 2 its places.
+uint64_t mast_bridge_mode(uint64_t which, uint64_t *out, uint64_t number) {
+    if (which == UINT64_MAX - 2) return places_of((uint32_t)number, out);
     // The adapter's LUID, as it is in memory: Metal's number for the GPU with its highest byte first, which is what the
     // graphics bridges have too.
     if (which == UINT64_MAX - 1) {
@@ -338,7 +391,9 @@ uint64_t mast_bridge_mode(uint64_t which, uint64_t *out) {
         return 1;
     }
     mbi_display_mode m = {0};
-    uint32_t n = which == UINT64_MAX ? modes(CGMainDisplayID(), UINT32_MAX, NULL, &m) : modes(CGMainDisplayID(), (uint32_t)which, &m, NULL);
+    CGDirectDisplayID id = number ? display((uint32_t)number) : CGMainDisplayID();
+    if (!id) return 0;
+    uint32_t n = which == UINT64_MAX ? modes(id, UINT32_MAX, NULL, &m) : modes(id, (uint32_t)which, &m, NULL);
     if (out) {
         out[0] = m.width; out[1] = m.height; out[2] = m.refresh_numerator;
         // The runtime asks with its lock held, so this can't wait for the main thread, which may be waiting for that: what
@@ -431,6 +486,8 @@ extern void mast_input_events_end(mbi_input_callback callback, void *context);
 extern void mast_input_exclusive(uint32_t devices);
 
 void mast_bridge_ui(mbi_host *host) {
+    // A bridge's own work goes to the main queue, also in a process without a window.
+    mast_ui_serve();
     host->display_wait = display_wait;
     host->input_events = mast_input_events;
     host->input_events_end = mast_input_events_end;

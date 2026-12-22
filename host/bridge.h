@@ -13,6 +13,8 @@
 #define BRIDGE_WINDOW 6       // a: a window, b: an mbi_window_event
 #define BRIDGE_END 7          // the process ends
 #define BRIDGE_LIST 8         // a: a DLL's name: the name of the bridge that has it; or 0, and b: a number from 0: a bridge's name
+#define BRIDGE_REMOTE 10      // a: a window in one of this process's, b: the number of the frames that it shows, or 0
+#define BRIDGE_SERVE 11       // a: the name that this process takes others' frames by, a C string
 #define BRIDGE_EXPORT 9       // a: a DLL's name, b: a function's, or #N: whether its bridge has it, for `mast check`
 
 // The C side asks the runtime: mast_bridge_ask(thread, what, a, b, c, d), with the runtime's lock held.
@@ -31,7 +33,7 @@
 #define ASK_WAIT 13           // a: an object, b: milliseconds: 0 when it came, 258 when the time passed
 #define ASK_HANDLE_CLOSE 14   // a: a handle
 #define ASK_ERROR 15          // GetLastError; with a 1, SetLastError(b)
-#define ASK_WINDOW 16         // a: a window, b: where 12 numbers go, see ASK_WINDOW_ below: 1 if there is such a window
+#define ASK_WINDOW 16         // a: a window, b: where numbers go, see ASK_WINDOW_ below: 1 if there is such a window
 #define ASK_LAYER 17          // a: a window: from now on the runtime tells of its changes
 #define ASK_ALLOCATE 18       // a: a size: memory of the guest's
 #define ASK_FREE 19           // a: that memory
@@ -48,6 +50,10 @@
 #define ASK_SCREEN 30         // the size of the program's screen, width | height << 32
 #define ASK_INPUT_REPORT 28   // a: that handle, b: a report, c: its size: 1 if the program wants them
 
+#define ASK_REMOTE 31         // a: a window in one of another process, b: where the name goes that that one takes frames by
+#define ASK_REMOTE_LAYER 32   // a: that window, b: the number that its frames have, or 0
+#define REMOTE_NAME 64
+
 // ASK_WINDOW's numbers.
 #define WINDOW_SLOT 0         // the top-level window's slot in host/ui.m
 #define WINDOW_X 1            // the client area in the top-level window's surface
@@ -63,7 +69,8 @@
 #define WINDOW_OUTER_Y 11
 #define WINDOW_OUTER_WIDTH 12
 #define WINDOW_OUTER_HEIGHT 13
-#define WINDOW_NUMBERS 14
+#define WINDOW_FOREIGN 14     // whether that is another process's
+#define WINDOW_NUMBERS 15
 
 // A stub's number has this bit, and the bit of Mast's own exports clear.
 #define NATIVE_BIT 0x40000000

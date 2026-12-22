@@ -1,0 +1,780 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The database of a Windows Installer package: its tables, with their texts and streams, in the runtime's memory.
+//!
+//! The Windows Installer pages describe the tables and what is in them, and not how a file holds them. That was found by
+//! looking at packages, the 264 MB one of the Epic Games Launcher and the one of GameInput in it, and each point holds
+//! throughout both:
+//!
+//! - A stream's name packs two characters of `0-9A-Za-z._`, numbered 0 to 63 in this order, in one unit: 0x3800 and the
+//!   first and 64 times the second. A last one that is alone is 0x4800 and its number. 0x4840 comes before a table's name.
+//!   With this all names are those of the tables that the packages must have, and "Binary.NAME" and the like.
+//! - `_StringPool` begins with the code page, whose highest bit tells that references to texts have 3 bytes and not 2. Then
+//!   4 bytes for each text from number 1 on: its size in bytes, and how often it is used. The sizes add up to the size of
+//!   `_StringData`, which has the texts one after the other.
+//! - A table's stream has its columns one after the other, each with the value of every row. Every size divides by the
+//!   row's with nothing left. A text is its number, and an integer has 0x8000 or 0x80000000 added, so that 0 is null.
+//! - `_Tables` has the tables' names, and `_Columns` the table, number, name and type of each column. The type's low byte is
+//!   the size; 0x100 is always there; 0x200 for texts that a transform translates; 0x400 for texts and short integers;
+//!   0x800 for texts and streams; 0x1000 if it can be null, and 0x2000 for a key. That agrees with `_Validation`.
+//! - A cell of a stream column holds 1, and the stream is named after the table and the keys, with dots between.
+//!
+//! Not observed, and so a guess: how a text of more than 65535 bytes is kept.
+
+use crate::effects::*;
+use crate::msi_file;
+use crate::own::{Buffer, SCRATCH, Wide, ascii, copy, fill, give_back, keep, keep_wide, scratch};
+use crate::state::*;
+use crate::text;
+
+pub const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+// A database.
+const D_FILE: u64 = 0;
+pub const D_PATH: u64 = 8; // and its units at 16
+/// 0 read only, 1 transacted, 2 direct, 3 new, 4 new and direct.
+pub const D_MODE: u64 = 24;
+/// Where a commit writes, and its units.
+pub const D_OUT: u64 = 32;
+const D_ARENA: u64 = 48;
+const D_HASH: u64 = 56;
+const D_HASHES: u64 = 64;
+const D_TEXTS: u64 = 72;
+const D_POOL: u64 = 80;
+const D_POOLED: u64 = 88;
+pub const D_PAGE: u64 = 96;
+const D_WIDTH: u64 = 104;
+const D_TABLES: u64 = 112;
+const D_STREAMS: u64 = 120;
+pub const D_CHANGED: u64 = 128;
+/// How many have it: its handle, its views, and the streams that records hold.
+const D_REFS: u64 = 136;
+const D_SIZE: u64 = 144;
+
+// A table.
+pub const T_NEXT: u64 = 0;
+pub const T_NAME: u64 = 8;
+pub const T_COLUMNS: u64 = 16;
+pub const T_WIDTH: u64 = 24;
+pub const T_KEYS: u64 = 32;
+pub const T_ROWS: u64 = 40;
+pub const T_COUNT: u64 = 48;
+const T_ROOM: u64 = 56;
+const T_LOADED: u64 = 64;
+pub const T_TEMPORARY: u64 = 72;
+const T_INDEXES: u64 = 80;
+/// One that is made when it is asked for: 1 `_Tables`, 2 `_Columns`, 3 `_Streams`, 4 `_Storages`.
+pub const T_MADE: u64 = 88;
+const T_SIZE: u64 = 96;
+
+// A column: its name, type, and whether it is temporary.
+pub const C_NAME: u64 = 0;
+pub const C_TYPE: u64 = 8;
+pub const C_TEMPORARY: u64 = 16;
+pub const C_SIZE: u64 = 24;
+
+// A stream or a storage of the file, or a new one with its bytes.
+pub const X_NEXT: u64 = 0;
+pub const X_NAME: u64 = 8;
+/// 1 a table's, 2 a storage, 4 it is gone.
+pub const X_FLAGS: u64 = 16;
+const X_ENTRY: u64 = 24;
+const X_DATA: u64 = 32;
+const X_LENGTH: u64 = 40;
+const X_SIZE: u64 = 48;
+
+/// A cell with an integer.
+const INTEGER: u64 = 1 << 63;
+/// MSI_NULL_INTEGER.
+pub const NULL_INTEGER: u64 = 0x80000000;
+
+// Memory that goes with the database.
+pub fn room(d: u64, size: u64) -> u64 {
+    let size = (size + 7) & !7;
+    let a = peek(d + D_ARENA);
+    if a != 0 && peek(a + 8) + size <= peek(a + 16) {
+        let at = a + peek(a + 8);
+        poke(a + 8, peek(a + 8) + size);
+        return at;
+    }
+    let n = most(size + 24, 0x10000);
+    let b = keep(n);
+    poke(b, a);
+    poke(b + 8, 24 + size);
+    poke(b + 16, n);
+    poke(d + D_ARENA, b);
+    b + 24
+}
+
+// Texts: each is there once, so that equal ones have the same address. Nothing stands for the empty one, as null.
+
+fn hash(w: Wide) -> u64 { let mut h = 0xCBF29CE484222325u64; for i in 0..w.count { h = (h ^ peek16(w.at + 2 * i)).wrapping_mul(0x100000001B3); } h ^ (h >> 32) }
+pub fn wide(t: u64) -> Wide { if t == 0 { NOTHING } else { Wide { at: t + 16, count: peek(t) } } }
+fn grow_texts(d: u64) {
+    let (old, had) = (peek(d + D_HASH), peek(d + D_HASHES));
+    let more = if had == 0 { 1024 } else { had * 2 };
+    let new = keep(8 * more);
+    for i in 0..had {
+        let t = peek(old + 8 * i);
+        if t == 0 { continue; }
+        let mut k = peek(t + 8) & (more - 1);
+        while peek(new + 8 * k) != 0 { k = (k + 1) & (more - 1); }
+        poke(new + 8 * k, t);
+    }
+    if old != 0 { give_back(old); }
+    poke(d + D_HASH, new);
+    poke(d + D_HASHES, more);
+}
+/// The text's place among the texts: where it is, or where it would go.
+fn place_of(d: u64, w: Wide, h: u64) -> u64 {
+    let m = peek(d + D_HASHES) - 1;
+    let mut k = h & m;
+    loop {
+        let at = peek(d + D_HASH) + 8 * k;
+        let t = peek(at);
+        if t == 0 || (peek(t + 8) == h && peek(t) == w.count && crate::own::same(t + 16, w.at, 2 * w.count)) { return at; }
+        k = (k + 1) & m;
+    }
+}
+pub fn text(d: u64, w: Wide) -> u64 {
+    if w.count == 0 { return 0; }
+    if 2 * peek(d + D_TEXTS) >= peek(d + D_HASHES) { grow_texts(d); }
+    let h = hash(w);
+    let at = place_of(d, w, h);
+    if peek(at) != 0 { return peek(at); }
+    let t = room(d, 16 + 2 * w.count + 2);
+    poke(t, w.count);
+    poke(t + 8, h);
+    copy(t + 16, w.at, 2 * w.count);
+    poke16(t + 16 + 2 * w.count, 0);
+    poke(at, t);
+    poke(d + D_TEXTS, peek(d + D_TEXTS) + 1);
+    t
+}
+/// The text if the database has it, else 1, which no cell is.
+pub fn known(d: u64, w: Wide) -> u64 {
+    if w.count == 0 { return 0; }
+    if peek(d + D_HASHES) == 0 { return 1; }
+    let t = peek(place_of(d, w, hash(w)));
+    if t == 0 { 1 } else { t }
+}
+pub fn literal<S: Sys>(s: &S, d: u64, t: &[u8]) -> u64 { text(d, ascii(s, t)) }
+
+// Cells.
+
+pub fn integer(v: u64) -> u64 { INTEGER | (v & 0xFFFFFFFF) }
+pub fn is_integer(cell: u64) -> bool { cell & INTEGER != 0 }
+/// The value of an integer's cell, with its sign over 64 bits; NULL_INTEGER for null.
+pub fn value(cell: u64) -> u64 { if cell & INTEGER != 0 { signed32(cell & 0xFFFFFFFF) } else { NULL_INTEGER } }
+
+// Names of streams.
+
+fn letter(c: u64) -> u64 {
+    if c >= 48 && c < 58 { c - 48 } else if c >= 65 && c < 91 { c - 55 } else if c >= 97 && c < 123 { c - 61 } else if c == 46 { 62 } else if c == 95 { 63 } else { 64 }
+}
+fn unletter(n: u64) -> u64 { if n < 10 { n + 48 } else if n < 36 { n + 55 } else if n < 62 { n + 61 } else if n == 62 { 46 } else { 95 } }
+fn decoded<S: Sys>(s: &S, w: Wide) -> (Wide, bool) {
+    let mut b = Buffer::new(s);
+    let mut table = false;
+    for i in 0..w.count {
+        let u = w.get(i);
+        if u == 0x4840 { table = true; }
+        else if u >= 0x3800 && u < 0x4800 { b.unit(unletter((u - 0x3800) & 63)); b.unit(unletter((u - 0x3800) >> 6)); }
+        else if u >= 0x4800 && u < 0x4840 { b.unit(unletter(u - 0x4800)); }
+        else { b.unit(u); }
+    }
+    (b.done(), table)
+}
+fn encoded<S: Sys>(s: &S, w: Wide, table: bool) -> Wide {
+    let mut b = Buffer::new(s);
+    if table { b.unit(0x4840); }
+    let mut i = 0u64;
+    while i < w.count {
+        let (x, y) = (letter(w.get(i)), if i + 1 < w.count { letter(w.get(i + 1)) } else { 64 });
+        if x < 64 && y < 64 { b.unit(0x3800 + x + (y << 6)); i += 2; }
+        else if x < 64 { b.unit(0x4800 + x); i += 1; }
+        else { b.unit(w.get(i)); i += 1; }
+    }
+    b.done()
+}
+
+// Streams.
+
+pub fn streams(d: u64) -> u64 { peek(d + D_STREAMS) }
+/// The stream or storage with this name, or 0. `flags` are those of X_FLAGS.
+pub fn stream(d: u64, w: Wide, flags: u64) -> u64 {
+    let t = known(d, w);
+    let mut x = peek(d + D_STREAMS);
+    while x != 0 && !(peek(x + X_NAME) == t && peek(x + X_FLAGS) == flags) { x = peek(x + X_NEXT); }
+    x
+}
+fn add_stream(d: u64, name: u64, flags: u64) -> u64 {
+    let x = room(d, X_SIZE);
+    poke(x + X_NAME, name);
+    poke(x + X_FLAGS, flags);
+    poke(x + X_ENTRY, msi_file::NONE);
+    poke(x + X_DATA, 0);
+    poke(x + X_LENGTH, 0);
+    poke(x + X_NEXT, peek(d + D_STREAMS));
+    poke(d + D_STREAMS, x);
+    x
+}
+/// Gives a stream its bytes, in memory that is the stream's from now on.
+pub fn set_stream(d: u64, w: Wide, flags: u64, data: u64, size: u64) {
+    let mut x = stream(d, w, flags);
+    if x == 0 { x = add_stream(d, text(d, w), flags); }
+    if peek(x + X_DATA) != 0 { give_back(peek(x + X_DATA)); }
+    poke(x + X_DATA, data);
+    poke(x + X_LENGTH, size);
+    poke(x + X_ENTRY, msi_file::NONE);
+    poke(d + D_CHANGED, 1);
+}
+pub fn drop_stream(d: u64, x: u64) { poke(x + X_FLAGS, peek(x + X_FLAGS) | 4); poke(d + D_CHANGED, 1); }
+pub fn stream_size(d: u64, x: u64) -> u64 { if peek(x + X_ENTRY) != msi_file::NONE { msi_file::size(peek(d + D_FILE), peek(x + X_ENTRY)) } else { peek(x + X_LENGTH) } }
+
+/// A place in a stream, for reading it: 80 bytes. The stream of a package, bytes in memory, or a file of its own.
+const P_DATA: u64 = 48;
+const P_SIZE: u64 = 56;
+const P_AT: u64 = 64;
+const P_FILE: u64 = 72;
+pub const READER: u64 = 80;
+pub fn reader(d: u64, x: u64, p: u64) {
+    fill(p, 0, READER);
+    if peek(x + X_ENTRY) != msi_file::NONE { msi_file::begin(p, peek(d + D_FILE), peek(x + X_ENTRY)); return; }
+    memory_reader(p, peek(x + X_DATA), peek(x + X_LENGTH));
+}
+pub fn memory_reader(p: u64, at: u64, size: u64) { fill(p, 0, READER); poke(p + P_DATA, at); poke(p + P_SIZE, size); }
+/// A whole file, by its object: the caller keeps its handle open.
+pub fn file_reader(p: u64, o: u64, size: u64) { fill(p, 0, READER); poke(p + P_FILE, o); poke(p + P_SIZE, size); }
+pub fn reader_size(p: u64) -> u64 { if peek(p) != 0 { msi_file::length(p) } else { peek(p + P_SIZE) } }
+pub fn reader_at(p: u64) -> u64 { if peek(p) != 0 { peek(p + msi_file::R_AT) } else { peek(p + P_AT) } }
+pub fn reader_go(p: u64, at: u64) { if peek(p) != 0 { poke(p + msi_file::R_AT, at); } else { poke(p + P_AT, at); } }
+pub fn read<S: Sys>(s: &S, p: u64, to: u64, count: u64) -> u64 {
+    if peek(p) != 0 { return msi_file::read(s, p, to, count); }
+    let n = least(count, peek(p + P_SIZE) - least(peek(p + P_SIZE), peek(p + P_AT)));
+    if peek(p + P_FILE) != 0 {
+        let mut done = 0u64;
+        while done < n { match crate::file::read(s, peek(p + P_FILE), to + done, n - done, Some(peek(p + P_AT) + done)) { Ok(k) => { if k == 0 { break; } done += k; } Err(_) => break } }
+        poke(p + P_AT, peek(p + P_AT) + done);
+        return done;
+    }
+    copy(to, peek(p + P_DATA) + peek(p + P_AT), n);
+    poke(p + P_AT, peek(p + P_AT) + n);
+    n
+}
+/// All of a stream, in new memory with a zero after it.
+pub fn bytes<S: Sys>(s: &S, d: u64, x: u64) -> (u64, u64) {
+    let p = scratch(s, READER);
+    reader(d, x, p);
+    let n = reader_size(p);
+    let to = keep(n + 8);
+    let got = read(s, p, to, n);
+    (to, got)
+}
+
+// Opening.
+
+fn empty_database(path: Wide, mode: u64) -> u64 {
+    let d = keep(D_SIZE);
+    let k = keep_wide(path);
+    poke(d + D_PATH, k.at);
+    poke(d + D_PATH + 8, k.count);
+    poke(d + D_MODE, mode);
+    poke(d + D_PAGE, 0);
+    poke(d + D_WIDTH, 2);
+    poke(d + D_REFS, 1);
+    grow_texts(d);
+    d
+}
+pub fn path(d: u64) -> Wide { Wide { at: peek(d + D_PATH), count: peek(d + D_PATH + 8) } }
+
+/// A new database with nothing in it, that a commit writes to a path.
+pub fn create(path: Wide, mode: u64) -> u64 { let d = empty_database(path, mode); poke(d + D_CHANGED, 1); d }
+
+/// Opens a package, or what a storage inside another database holds, if `inside` is a storage of `from`.
+pub fn open<S: Sys>(s: &S, path: Wide, mode: u64) -> Result<u64, u64> {
+    let f = msi_file::open(s, path)?;
+    let d = empty_database(path, mode);
+    poke(d + D_FILE, f);
+    let mark = s.t(SCRATCH);
+    let (n, list) = msi_file::children(s, f, 0);
+    for i in 0..n {
+        let e = peek(list + 8 * i);
+        let kind = msi_file::kind(f, e);
+        let (w, table) = decoded(s, msi_file::name(f, e));
+        let x = add_stream(d, text(d, w), if kind == 1 { 2 } else if table { 1 } else { 0 });
+        poke(x + X_ENTRY, e);
+    }
+    let good = load_texts(s, d) && load_catalog(s, d);
+    s.set_t(SCRATCH, mark);
+    if !good { close(s, d); return Err(1620); }
+    Ok(d)
+}
+pub fn hold(d: u64) { poke(d + D_REFS, peek(d + D_REFS) + 1); }
+/// One that has it less; the last closes it.
+pub fn close<S: Sys>(s: &S, d: u64) {
+    let refs = peek(d + D_REFS) - 1;
+    poke(d + D_REFS, refs);
+    if refs != 0 { return; }
+    let mut t = peek(d + D_TABLES);
+    while t != 0 { let next = peek(t + T_NEXT); free_table(t); t = next; }
+    let mut x = peek(d + D_STREAMS);
+    while x != 0 { if peek(x + X_DATA) != 0 { give_back(peek(x + X_DATA)); } x = peek(x + X_NEXT); }
+    let mut a = peek(d + D_ARENA);
+    while a != 0 { let next = peek(a); give_back(a); a = next; }
+    for field in [D_HASH, D_POOL, D_PATH, D_OUT].iter() { if peek(d + *field) != 0 { give_back(peek(d + *field)); } }
+    if peek(d + D_FILE) != 0 { msi_file::close(s, peek(d + D_FILE)); }
+    give_back(d);
+}
+
+fn load_texts<S: Sys>(s: &S, d: u64) -> bool {
+    let (px, dx) = (stream(d, ascii(s, b"_StringPool"), 1), stream(d, ascii(s, b"_StringData"), 1));
+    if px == 0 || dx == 0 { return false; }
+    let (pool, pool_size) = bytes(s, d, px);
+    let (data, data_size) = bytes(s, d, dx);
+    if pool_size < 4 { give_back(pool); give_back(data); return false; }
+    poke(d + D_PAGE, peek32(pool) & 0x7FFFFFFF);
+    poke(d + D_WIDTH, if peek32(pool) >> 31 != 0 { 3 } else { 2 });
+    let page = if peek(d + D_PAGE) == 0 { text::ANSI } else { peek(d + D_PAGE) };
+    let count = pool_size / 4;
+    let list = keep(8 * count);
+    let mut at = 0u64;
+    let (mut i, mut id) = (1u64, 1u64);
+    while i < count {
+        let (mut size, uses) = (peek16(pool + 4 * i), peek16(pool + 4 * i + 2));
+        i += 1;
+        if size == 0 && uses != 0 && i < count { size = peek32(pool + 4 * i); i += 1; }
+        if at + size > data_size { break; }
+        let mark = s.t(SCRATCH);
+        if size != 0 { poke(list + 8 * id, text(d, text::widen(s, page, data + at, size).0)); }
+        s.set_t(SCRATCH, mark);
+        at += size;
+        id += 1;
+    }
+    poke(d + D_POOL, list);
+    poke(d + D_POOLED, count);
+    give_back(pool);
+    give_back(data);
+    true
+}
+fn pooled(d: u64, id: u64) -> u64 { if id < peek(d + D_POOLED) { peek(peek(d + D_POOL) + 8 * id) } else { 0 } }
+
+/// A column's place in a table's stream takes so many bytes.
+pub fn is_stream(kind: u64) -> bool { kind & 0xF00 == 0x900 }
+pub fn is_text(kind: u64) -> bool { kind & 0x800 != 0 && !is_stream(kind) }
+fn width_of(d: u64, kind: u64) -> u64 { if is_text(kind) { peek(d + D_WIDTH) } else if !is_stream(kind) && kind & 0xFF == 4 { 4 } else { 2 } }
+fn number_at(at: u64, width: u64) -> u64 { if width == 2 { peek16(at) } else if width == 3 { peek16(at) | peek8(at + 2) << 16 } else { peek32(at) } }
+
+fn new_table(name: u64, width: u64) -> u64 {
+    let t = keep(T_SIZE);
+    poke(t + T_NAME, name);
+    poke(t + T_WIDTH, width);
+    poke(t + T_COLUMNS, keep(C_SIZE * width));
+    t
+}
+fn free_table(t: u64) {
+    forget_indexes(t);
+    for i in 0..peek(t + T_COUNT) { give_back(peek(peek(t + T_ROWS) + 8 * i)); }
+    if peek(t + T_ROWS) != 0 { give_back(peek(t + T_ROWS)); }
+    give_back(peek(t + T_COLUMNS));
+    give_back(t);
+}
+/// A table that was made for a query goes with it.
+pub fn done_with(t: u64) { if peek(t + T_MADE) != 0 { free_table(t); } }
+pub fn column(t: u64, i: u64) -> u64 { peek(t + T_COLUMNS) + C_SIZE * i }
+pub fn kind_of(t: u64, i: u64) -> u64 { peek(column(t, i) + C_TYPE) }
+fn set_column(t: u64, i: u64, name: u64, kind: u64) {
+    poke(column(t, i) + C_NAME, name);
+    poke(column(t, i) + C_TYPE, kind);
+    if kind & 0x2000 != 0 { poke(t + T_KEYS, peek(t + T_KEYS) + 1); }
+}
+pub fn new_row(t: u64) -> u64 { keep(8 + 8 * peek(t + T_WIDTH)) }
+pub fn cell(row: u64, i: u64) -> u64 { peek(row + 8 + 8 * i) }
+pub fn set_cell(row: u64, i: u64, v: u64) { poke(row + 8 + 8 * i, v); }
+pub fn row(t: u64, i: u64) -> u64 { peek(peek(t + T_ROWS) + 8 * i) }
+pub fn add_row(t: u64, r: u64) {
+    let n = peek(t + T_COUNT);
+    if n == peek(t + T_ROOM) {
+        let more = if n == 0 { 16 } else { 2 * n };
+        let list = keep(8 * more);
+        copy(list, peek(t + T_ROWS), 8 * n);
+        if peek(t + T_ROWS) != 0 { give_back(peek(t + T_ROWS)); }
+        poke(t + T_ROWS, list);
+        poke(t + T_ROOM, more);
+    }
+    poke(peek(t + T_ROWS) + 8 * n, r);
+    poke(t + T_COUNT, n + 1);
+    forget_indexes(t);
+}
+/// Takes a row out. The first word of a row is 0, or 1 for a temporary one and 2 for one that is out.
+pub fn remove_row(t: u64, i: u64) {
+    let (list, n) = (peek(t + T_ROWS), peek(t + T_COUNT));
+    // A view may have it still, so it stays, marked.
+    poke(peek(list + 8 * i), 2);
+    copy(list + 8 * i, list + 8 * i + 8, 8 * (n - i - 1));
+    poke(t + T_COUNT, n - 1);
+    forget_indexes(t);
+}
+
+fn load_catalog<S: Sys>(s: &S, d: u64) -> bool {
+    let (tx, cx) = (stream(d, ascii(s, b"_Tables"), 1), stream(d, ascii(s, b"_Columns"), 1));
+    // A database without tables has neither.
+    if tx == 0 || cx == 0 { return true; }
+    let w = peek(d + D_WIDTH);
+    let (names, names_size) = bytes(s, d, tx);
+    let (columns, columns_size) = bytes(s, d, cx);
+    let each = 2 * w + 4;
+    let count = columns_size / each;
+    let (numbers, titles, kinds) = (columns + w * count, columns + (w + 2) * count, columns + (2 * w + 2) * count);
+    for i in 0..names_size / w {
+        let id = number_at(names + w * i, w);
+        // How many columns it has: the greatest number.
+        let mut width = 0u64;
+        for k in 0..count { if number_at(columns + w * k, w) == id { width = most(width, peek16(numbers + 2 * k) & 0x7FFF); } }
+        let t = new_table(pooled(d, id), width);
+        for k in 0..count {
+            let n = peek16(numbers + 2 * k) & 0x7FFF;
+            if number_at(columns + w * k, w) == id && n != 0 { set_column(t, n - 1, pooled(d, number_at(titles + w * k, w)), peek16(kinds + 2 * k) & 0x7FFF); }
+        }
+        poke(t + T_NEXT, peek(d + D_TABLES));
+        poke(d + D_TABLES, t);
+    }
+    give_back(names);
+    give_back(columns);
+    true
+}
+/// The stream that a cell of a stream's column stands for: the table and the keys, with dots between.
+pub fn stream_name<S: Sys>(s: &S, t: u64, r: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(wide(peek(t + T_NAME)));
+    for i in 0..peek(t + T_KEYS) { b.unit(46); put_cell(&mut b, cell(r, i)); }
+    b.done()
+}
+pub fn put_cell<S: Sys>(b: &mut Buffer<S>, c: u64) {
+    if is_integer(c) {
+        let v = value(c);
+        if v >> 63 != 0 { b.unit(45); b.number(v.wrapping_neg(), true); } else { b.number(v, true); }
+    } else { b.wide(wide(c)); }
+}
+fn load_rows<S: Sys>(s: &S, d: u64, t: u64) {
+    if peek(t + T_LOADED) != 0 { return; }
+    poke(t + T_LOADED, 1);
+    let mark = s.t(SCRATCH);
+    let x = stream(d, wide(peek(t + T_NAME)), 1);
+    if x != 0 {
+        let (data, size) = bytes(s, d, x);
+        let width = peek(t + T_WIDTH);
+        let mut each = 0u64;
+        for i in 0..width { each += width_of(d, kind_of(t, i)); }
+        let count = if each == 0 { 0 } else { size / each };
+        for _ in 0..count { add_row(t, new_row(t)); }
+        let mut at = data;
+        for i in 0..width {
+            let kind = kind_of(t, i);
+            let w = width_of(d, kind);
+            for k in 0..count {
+                let v = number_at(at + w * k, w);
+                let c = if v == 0 { 0 } else if is_text(kind) { pooled(d, v) } else if is_stream(kind) { 1 }
+                    else if w == 2 { integer(signed32((v ^ 0x8000) | if v & 0x8000 == 0 { 0xFFFF0000 } else { 0 })) } else { integer(v ^ 0x80000000) };
+                set_cell(row(t, k), i, c);
+            }
+            at += w * count;
+        }
+        give_back(data);
+        // The names of streams, now that the keys are there.
+        for i in 0..width {
+            if !is_stream(kind_of(t, i)) { continue; }
+            for k in 0..count { if cell(row(t, k), i) == 1 { let m = s.t(SCRATCH); let n = text(d, stream_name(s, t, row(t, k))); set_cell(row(t, k), i, n); s.set_t(SCRATCH, m); } }
+        }
+    }
+    s.set_t(SCRATCH, mark);
+}
+
+/// A table by its name, with its rows, or 0.
+pub fn table<S: Sys>(s: &S, d: u64, name: Wide) -> u64 {
+    let n = known(d, name);
+    let mut t = peek(d + D_TABLES);
+    while t != 0 && peek(t + T_NAME) != n { t = peek(t + T_NEXT); }
+    if t != 0 { load_rows(s, d, t); return t; }
+    if name.get(0) == 95 { made_table(s, d, name) } else { 0 }
+}
+pub fn first_table(d: u64) -> u64 { peek(d + D_TABLES) }
+/// `_Tables`, `_Columns`, `_Streams` and `_Storages`, as they are now.
+fn made_table<S: Sys>(s: &S, d: u64, name: Wide) -> u64 {
+    let kind = if name.is(b"_Tables") { 1u64 } else if name.is(b"_Columns") { 2 } else if name.is(b"_Streams") { 3 } else if name.is(b"_Storages") { 4 } else { return 0 };
+    let t = new_table(text(d, name), if kind == 1 { 1 } else if kind == 2 { 4 } else { 2 });
+    poke(t + T_MADE, kind);
+    poke(t + T_LOADED, 1);
+    if kind == 2 {
+        set_column(t, 0, literal(s, d, b"Table"), 0x2D40);
+        set_column(t, 1, literal(s, d, b"Number"), 0x2502);
+        set_column(t, 2, literal(s, d, b"Name"), 0xD40);
+        set_column(t, 3, literal(s, d, b"Type"), 0x502);
+    } else {
+        set_column(t, 0, literal(s, d, b"Name"), 0x2D40);
+        if kind > 2 { set_column(t, 1, literal(s, d, b"Data"), 0x1900); }
+    }
+    if kind <= 2 {
+        let mut o = peek(d + D_TABLES);
+        while o != 0 {
+            if kind == 1 { let r = new_row(t); set_cell(r, 0, peek(o + T_NAME)); add_row(t, r); }
+            else { for i in 0..peek(o + T_WIDTH) {
+                let r = new_row(t);
+                set_cell(r, 0, peek(o + T_NAME));
+                set_cell(r, 1, integer(i + 1));
+                set_cell(r, 2, peek(column(o, i) + C_NAME));
+                set_cell(r, 3, integer(kind_of(o, i)));
+                add_row(t, r);
+            } }
+            o = peek(o + T_NEXT);
+        }
+    } else {
+        let mut x = peek(d + D_STREAMS);
+        while x != 0 {
+            if peek(x + X_FLAGS) == if kind == 3 { 0 } else { 2 } { let r = new_row(t); set_cell(r, 0, peek(x + X_NAME)); set_cell(r, 1, peek(x + X_NAME)); add_row(t, r); }
+            x = peek(x + X_NEXT);
+        }
+    }
+    t
+}
+/// Adds an empty table. `columns` are pairs of a name and a type.
+pub fn add_table(d: u64, name: u64, columns: u64, count: u64, temporary: bool) -> u64 {
+    let t = new_table(name, count);
+    for i in 0..count { set_column(t, i, peek(columns + 16 * i), peek(columns + 16 * i + 8)); }
+    poke(t + T_LOADED, 1);
+    poke(t + T_TEMPORARY, if temporary { 1 } else { 0 });
+    poke(t + T_NEXT, peek(d + D_TABLES));
+    poke(d + D_TABLES, t);
+    poke(d + D_CHANGED, 1);
+    t
+}
+pub fn drop_table(d: u64, t: u64) {
+    let (mut before, mut o) = (0u64, peek(d + D_TABLES));
+    while o != 0 && o != t { before = o; o = peek(o + T_NEXT); }
+    if o == 0 { return; }
+    if before == 0 { poke(d + D_TABLES, peek(t + T_NEXT)); } else { poke(before + T_NEXT, peek(t + T_NEXT)); }
+    let x = stream(d, wide(peek(t + T_NAME)), 1);
+    if x != 0 { drop_stream(d, x); }
+    free_table(t);
+    poke(d + D_CHANGED, 1);
+}
+/// A further column, with null in every row.
+pub fn add_column(d: u64, t: u64, name: u64, kind: u64, temporary: bool) {
+    let n = peek(t + T_WIDTH);
+    let list = keep(C_SIZE * (n + 1));
+    copy(list, peek(t + T_COLUMNS), C_SIZE * n);
+    give_back(peek(t + T_COLUMNS));
+    poke(t + T_COLUMNS, list);
+    poke(t + T_WIDTH, n + 1);
+    set_column(t, n, name, kind & !0x2000);
+    poke(column(t, n) + C_TEMPORARY, if temporary { 1 } else { 0 });
+    for i in 0..peek(t + T_COUNT) {
+        let old = row(t, i);
+        let new = new_row(t);
+        copy(new, old, 8 + 8 * n);
+        give_back(old);
+        poke(peek(t + T_ROWS) + 8 * i, new);
+    }
+    poke(d + D_CHANGED, 1);
+}
+
+// Finding rows.
+
+/// The column with this name, or 999.
+pub fn column_named(t: u64, name: Wide) -> u64 {
+    for i in 0..peek(t + T_WIDTH) { if text::same(wide(peek(column(t, i) + C_NAME)), name) { return i; } }
+    999
+}
+const BUCKETS: u64 = 16;
+fn forget_indexes(t: u64) {
+    let mut x = peek(t + T_INDEXES);
+    while x != 0 { let next = peek(x); give_back(x); x = next; }
+    poke(t + T_INDEXES, 0);
+}
+pub fn changed(d: u64, t: u64) { forget_indexes(t); poke(d + D_CHANGED, 1); }
+fn mix(v: u64) -> u64 { let h = v.wrapping_mul(0x9E3779B97F4A7C15); h ^ (h >> 29) }
+/// An index of a column: the next, the column, the mask, then the first row of each bucket and the next of each row, as
+/// numbers from 1.
+fn index(t: u64, c: u64) -> u64 {
+    let mut x = peek(t + T_INDEXES);
+    while x != 0 { if peek(x + 8) == c { return x; } x = peek(x); }
+    let n = peek(t + T_COUNT);
+    let mut size = BUCKETS;
+    while size < n { size *= 2; }
+    x = keep(24 + 4 * size + 4 * n);
+    poke(x, peek(t + T_INDEXES));
+    poke(x + 8, c);
+    poke(x + 16, size - 1);
+    poke(t + T_INDEXES, x);
+    // From the last on, so that the rows of a bucket are in their order.
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let b = x + 24 + 4 * (mix(cell(row(t, i), c)) & (size - 1));
+        poke32(x + 24 + 4 * size + 4 * i, peek32(b));
+        poke32(b, i + 1);
+    }
+    x
+}
+/// The first row from `after` on, a number that this gave before or 0, whose column has this value: its number and 1, or 0.
+pub fn find(t: u64, c: u64, v: u64, after: u64) -> u64 {
+    if peek(t + T_COUNT) == 0 { return 0; }
+    let x = index(t, c);
+    let size = peek(x + 16) + 1;
+    let mut i = if after == 0 { peek32(x + 24 + 4 * (mix(v) & (size - 1))) } else { peek32(x + 24 + 4 * size + 4 * (after - 1)) };
+    while i != 0 && cell(row(t, i - 1), c) != v { i = peek32(x + 24 + 4 * size + 4 * (i - 1)); }
+    i
+}
+/// The row whose first key is this, or 0.
+pub fn keyed(t: u64, key: u64) -> u64 { if t == 0 || key == 0 { return 0; } let i = find(t, 0, key, 0); if i == 0 { 0 } else { row(t, i - 1) } }
+/// The number of the row whose keys are those of this one, and 1, or 0.
+pub fn twin(t: u64, r: u64) -> u64 {
+    let mut i = find(t, 0, cell(r, 0), 0);
+    while i != 0 {
+        let mut same = true;
+        for k in 1..peek(t + T_KEYS) { if cell(row(t, i - 1), k) != cell(r, k) { same = false; } }
+        if same { return i; }
+        i = find(t, 0, cell(r, 0), i);
+    }
+    0
+}
+
+// Writing.
+
+/// The place of a text's number, in a table of twice as many places.
+fn slot(ids: u64, mask: u64, list: u64, t: u64) -> u64 {
+    let mut k = mix(t) & mask;
+    while peek(ids + 8 * k) != 0 && peek(list + 8 * peek(ids + 8 * k)) != t { k = (k + 1) & mask; }
+    ids + 8 * k
+}
+fn use_text(ids: u64, mask: u64, list: u64, uses: u64, t: u64) {
+    if t == 0 { return; }
+    let at = slot(ids, mask, list, t);
+    if peek(at) == 0 { let n = peek(list) + 1; poke(list, n); poke(list + 8 * n, t); poke(at, n); }
+    let i = peek(at);
+    poke32(uses + 4 * i, peek32(uses + 4 * i) + 1);
+}
+
+/// All that is there, as a new file. False if it couldn't be written.
+pub fn commit<S: Sys>(s: &S, d: u64) -> bool {
+    if peek(d + D_CHANGED) == 0 && peek(d + D_OUT) == 0 { return true; }
+    let mut t = peek(d + D_TABLES);
+    while t != 0 { load_rows(s, d, t); t = peek(t + T_NEXT); }
+    let root = crate::cfb::new_node(crate::cfb::ROOT, NOTHING);
+    // CLSID {000C1084-0000-0000-C000-000000000046}, as both packages have it.
+    poke(root + crate::cfb::N_CLASS, 0x000C1084);
+    poke(root + crate::cfb::N_CLASS + 8, 0x46000000000000C0);
+    // The texts by the order in which they come up.
+    let ids = keep(8 * 2 * (peek(d + D_HASHES) + 1));
+    let mask = 2 * peek(d + D_HASHES) - 1;
+    let list = keep(8 * (peek(d + D_TEXTS) + 2));
+    let uses = keep(4 * (peek(d + D_TEXTS) + 2));
+    // The first word of the list is the count.
+    let id_of = |t: u64| -> u64 { slot(ids, mask, list, t) };
+    for pass in 0..2u64 {
+        if pass == 1 && peek(list) >= 0x10000 { poke(d + D_WIDTH, 3); }
+        let mut names = Buffer::new(s);
+        let mut o = peek(d + D_TABLES);
+        let mut columns = 0u64;
+        while o != 0 {
+            if peek(o + T_TEMPORARY) == 0 {
+                let mut width = 0u64;
+                while width < peek(o + T_WIDTH) && peek(column(o, width) + C_TEMPORARY) == 0 { width += 1; }
+                columns += width;
+                if pass == 0 {
+                    let need = |t: u64| { use_text(ids, mask, list, uses, t); };
+                    need(peek(o + T_NAME));
+                    for i in 0..width { need(peek(o + T_NAME)); need(peek(column(o, i) + C_NAME)); }
+                    for k in 0..peek(o + T_COUNT) { if peek(row(o, k)) == 0 { for i in 0..width { if is_text(kind_of(o, i)) { need(cell(row(o, k), i)); } } } }
+                } else {
+                    let w = peek(d + D_WIDTH);
+                    let put = |b: &mut Buffer<S>, v: u64, w: u64| { for z in 0..w { b.byte(v >> (8 * z) as u32 & 0xFF); } };
+                    put(&mut names, peek(id_of(peek(o + T_NAME))), w);
+                    let mark = s.t(SCRATCH);
+                    let mut b = Buffer::new(s);
+                    for i in 0..width { let kind = kind_of(o, i); let cw = width_of(d, kind); for k in 0..peek(o + T_COUNT) {
+                        if peek(row(o, k)) != 0 { continue; }
+                        let c = cell(row(o, k), i);
+                        let v = if c == 0 { 0 } else if is_text(kind) { peek(id_of(c)) } else if is_stream(kind) { 1 } else if cw == 2 { value(c) & 0xFFFF ^ 0x8000 } else { value(c) & 0xFFFFFFFF ^ 0x80000000 };
+                        put(&mut b, v, cw);
+                    } }
+                    if b.size != 0 { add_node(s, root, wide(peek(o + T_NAME)), true, b.at, b.size); }
+                    s.set_t(SCRATCH, mark);
+                }
+            }
+            o = peek(o + T_NEXT);
+        }
+        if pass == 0 { continue; }
+        add_node(s, root, ascii(s, b"_Tables"), true, names.at, names.size);
+        let w = peek(d + D_WIDTH);
+        let mut b = Buffer::new(s);
+        for part in 0..4u64 {
+            o = peek(d + D_TABLES);
+            while o != 0 {
+                if peek(o + T_TEMPORARY) == 0 { for i in 0..peek(o + T_WIDTH) {
+                    if peek(column(o, i) + C_TEMPORARY) != 0 { break; }
+                    let v = match part { 0 => peek(id_of(peek(o + T_NAME))), 1 => (i + 1) | 0x8000, 2 => peek(id_of(peek(column(o, i) + C_NAME))), _ => kind_of(o, i) | 0x8000 };
+                    for z in 0..if part & 1 == 0 { w } else { 2 } { b.byte(v >> (8 * z) as u32 & 0xFF); }
+                } }
+                o = peek(o + T_NEXT);
+            }
+        }
+        add_node(s, root, ascii(s, b"_Columns"), true, b.at, b.size);
+    }
+    let count = peek(list);
+    let page = if peek(d + D_PAGE) == 0 { text::ANSI } else { peek(d + D_PAGE) };
+    let (mut pool, mut data) = (Buffer::new(s), Buffer::new(s));
+    pool.reserve(4 * count + 8);
+    pool.u32(peek(d + D_PAGE) | if peek(d + D_WIDTH) == 3 { 0x80000000 } else { 0 });
+    for i in 1..count + 1 {
+        let (at, n, _) = text::narrow(s, page, wide(peek(list + 8 * i)), 63);
+        pool.u32(least(n, 0xFFFF) | least(peek32(uses + 4 * i), 0xFFFF) << 16);
+        data.bytes(at, least(n, 0xFFFF));
+    }
+    add_node(s, root, ascii(s, b"_StringPool"), true, pool.at, pool.size);
+    add_node(s, root, ascii(s, b"_StringData"), true, data.at, data.size);
+    give_back(ids);
+    give_back(list);
+    give_back(uses);
+    let mut x = peek(d + D_STREAMS);
+    while x != 0 {
+        if peek(x + X_FLAGS) == 0 { let (at, n) = bytes(s, d, x); add_node(s, root, wide(peek(x + X_NAME)), false, at, n); give_back(at); }
+        x = peek(x + X_NEXT);
+    }
+    let (at, size) = crate::cfb::write(root, 3);
+    crate::cfb::end(root);
+    if at == 0 { return false; }
+    let to = if peek(d + D_OUT) != 0 { Wide { at: peek(d + D_OUT), count: peek(d + D_OUT + 8) } } else { path(d) };
+    let good = write_file(s, to, at, size);
+    give_back(at);
+    if good { poke(d + D_CHANGED, 0); }
+    good
+}
+fn add_node<S: Sys>(s: &S, root: u64, name: Wide, table: bool, at: u64, size: u64) {
+    // The summary's name begins with a 5 and is not packed.
+    let n = crate::cfb::new_node(crate::cfb::STREAM, if name.get(0) == 5 { name } else { encoded(s, name, table) });
+    if crate::cfb::resize(n, size) { copy(peek(n + crate::cfb::N_DATA), at, size); }
+    crate::cfb::attach(root, n);
+}
+pub fn write_file<S: Sys>(s: &S, path: Wide, at: u64, size: u64) -> bool {
+    let h = match crate::k_files::create_file(s, path, 0x40000000, 1, 2, 0x80) { Ok(h) => h, Err(_) => return false };
+    if h == 0xFFFFFFFFFFFFFFFF { return false; }
+    let good = match crate::k_files::file_of(s, h) { Ok(o) => crate::file::write(s, o, at, size, Some(0)) == Ok(size), Err(_) => false };
+    crate::object::close(s, h);
+    good
+}
+/// All of a file, in new memory with a zero after it.
+pub fn read_file<S: Sys>(s: &S, path: Wide) -> Option<(u64, u64)> {
+    let h = match crate::k_files::create_file(s, path, 0x80000000, 7, 3, 0) { Ok(h) => h, Err(_) => return None };
+    if h == 0xFFFFFFFFFFFFFFFF { return None; }
+    let mut r = None;
+    if let Ok((o, stat)) = crate::k_files::stat_of(s, h) {
+        let at = keep(stat.size + 8);
+        let mut n = 0u64;
+        while n < stat.size { match crate::file::read(s, o, at + n, stat.size - n, Some(n)) { Ok(k) => { if k == 0 { break; } n += k; } Err(_) => break } }
+        r = Some((at, n));
+    }
+    crate::object::close(s, h);
+    r
+}

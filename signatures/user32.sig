@@ -156,6 +156,7 @@ SetActiveWindow handle(handle) implemented
 GetActiveWindow handle() implemented
 GetForegroundWindow handle() implemented
 SetForegroundWindow bool(handle) implemented
+SwitchToThisWindow void(handle,bool) implemented
 AllowSetForegroundWindow bool(u32) partial
 LockSetForegroundWindow bool(u32) partial
 SetCapture handle(handle) implemented
@@ -298,8 +299,7 @@ ClipCursor bool(ptr) implemented
 GetClipCursor bool(ptr) implemented
 GetCursorInfo bool(ptr) implemented
 SetSystemCursor bool(handle,u32) partial
-LoadStringW i32(handle,u32,ptr,i32) implemented
-LoadStringA i32(handle,u32,ptr,i32) implemented
+same kernelbase.dll LoadStringW LoadStringA
 
 module menu winuser
 CreateMenu handle() implemented
@@ -421,7 +421,6 @@ SetDlgItemInt bool(handle,i32,u32,bool) implemented
 GetDlgItemInt u32(handle,i32,ptr,bool) implemented
 MapDialogRect bool(handle,ptr) implemented
 GetDialogBaseUnits i32() implemented
-DlgDirListW i32(handle,ptr,i32,i32,u32) implemented
 
 module clipboard winuser
 OpenClipboard bool(handle) implemented
@@ -546,6 +545,9 @@ CloseTouchInputHandle bool(handle) implemented
 RegisterPointerDeviceNotifications bool(handle,bool) implemented
 GetPointerDevices bool(ptr,ptr) implemented
 GetPointerDevice bool(handle,ptr) implemented
+GetPointerDeviceRects bool(handle,ptr,ptr) implemented
+GetPointerDeviceProperties bool(handle,ptr,ptr) implemented
+GetPointerDeviceCursors bool(handle,ptr,ptr) implemented
 GetPointerType bool(u32,ptr) implemented
 GetPointerInfo bool(u32,ptr) implemented
 GetPointerTouchInfo bool(u32,ptr) implemented
@@ -686,3 +688,145 @@ EnumDesktopsW bool(handle,ptr,i64) implemented
 EnumDesktopsA bool(handle,ptr,i64) implemented
 SetUserObjectInformationW bool(handle,i32,ptr,u32) partial
 SetUserObjectInformationA bool(handle,i32,ptr,u32) partial
+GetUserObjectSecurity bool(handle,ptr,ptr,u32,ptr) implemented
+SetUserObjectSecurity bool(handle,ptr,ptr) partial
+
+module shellapi winuser
+PrivateExtractIconsW u32(wstr,i32,i32,i32,ptr,ptr,u32,u32) partial
+
+module user_rest winuser
+EnumPropsW i32(handle,ptr) partial
+EnumPropsA i32(handle,ptr) partial
+EnumPropsExW i32(handle,ptr,i64) partial
+EnumPropsExA i32(handle,ptr,i64) partial
+SetWindowContextHelpId bool(handle,u32) implemented
+GetWindowContextHelpId u32(handle) implemented
+SendMessageCallbackW bool(handle,u32,u64,i64,ptr,u64) partial
+SendMessageCallbackA bool(handle,u32,u64,i64,ptr,u64) partial
+BroadcastSystemMessageW i32(u32,ptr,u32,u64,i64) partial
+BroadcastSystemMessageA i32(u32,ptr,u32,u64,i64) partial
+BroadcastSystemMessageExW i32(u32,ptr,u32,u64,i64,ptr) partial
+BroadcastSystemMessageExA i32(u32,ptr,u32,u64,i64,ptr) partial
+BroadcastSystemMessage = user32.BroadcastSystemMessageA
+SetMessageExtraInfo i64(i64) partial
+GetCurrentInputMessageSource bool(ptr) implemented
+UnhookWindowsHook bool(i32,ptr) implemented
+CascadeWindows u16(handle,u32,ptr,u32,ptr) implemented
+TileWindows u16(handle,u32,ptr,u32,ptr) implemented
+ArrangeIconicWindows u32(handle) implemented
+AnyPopup bool() implemented
+CalculatePopupWindowPosition bool(ptr,ptr,u32,ptr,ptr) implemented
+GetTitleBarInfo bool(handle,ptr) implemented
+DrawCaption bool(handle,handle,ptr,u32) partial
+PaintDesktop bool(handle) implemented
+EndTask bool(handle,bool,bool) partial
+GetWindowModuleFileNameW u32(handle,ptr,u32) implemented
+GetWindowModuleFileNameA u32(handle,ptr,u32) implemented
+GetWindowModuleFileName = user32.GetWindowModuleFileNameA
+SetClassWord u16(handle,i32,u16) implemented
+DlgDirListA i32(handle,ptr,i32,i32,u32) implemented
+DlgDirListW i32(handle,ptr,i32,i32,u32) implemented
+DlgDirListComboBoxA i32(handle,ptr,i32,i32,u32) implemented
+DlgDirListComboBoxW i32(handle,ptr,i32,i32,u32) implemented
+DlgDirSelectExA bool(handle,ptr,i32,i32) implemented
+DlgDirSelectExW bool(handle,ptr,i32,i32) implemented
+DlgDirSelectComboBoxExA bool(handle,ptr,i32,i32) implemented
+DlgDirSelectComboBoxExW bool(handle,ptr,i32,i32) implemented
+GetListBoxInfo u32(handle) implemented
+GetKeyboardType i32(i32) implemented
+OemKeyScan u32(u16) implemented
+GetMouseMovePointsEx i32(u32,ptr,ptr,i32,u32) implemented
+GetIconInfoExA bool(handle,ptr) partial
+GetAutoRotationState bool(ptr) implemented
+GetDisplayAutoRotationPreferences bool(ptr) implemented
+SetDisplayAutoRotationPreferences bool(u32) stub 1 -
+GetGestureConfig bool(handle,u32,u32,ptr,ptr,u32) implemented
+SetGestureConfig bool(handle,u32,u32,ptr,u32) implemented
+GetGestureInfo bool(ptr,ptr) stub 0 6
+GetGestureExtraArgs bool(ptr,u32,ptr) stub 0 6
+CloseGestureInfoHandle bool(ptr) stub 0 6
+MessageBoxExA i32(handle,str,str,u32,u16) partial
+PrivateExtractIconsA u32(str,i32,i32,i32,ptr,ptr,u32,u32) partial
+CreateDesktopExW handle(wstr,wstr,ptr,u32,u32,ptr,u32,ptr) implemented
+CreateDesktopExA handle(str,str,ptr,u32,u32,ptr,u32,ptr) implemented
+SetLastErrorEx void(u32,u32) implemented
+GetSystemDpiForProcess u32(handle) implemented
+GetDpiAwarenessContextForProcess handle(handle) implemented
+GetDpiFromDpiAwarenessContext u32(handle) implemented
+GetThreadDpiHostingBehavior i32() stub 0 -
+SetThreadDpiHostingBehavior i32(i32) stub 0 -
+GetWindowDpiHostingBehavior i32(handle) stub 0 -
+GetDialogDpiChangeBehavior i32(handle) stub 0 -
+SetDialogDpiChangeBehavior bool(handle,i32,i32) stub 1 -
+GetDialogControlDpiChangeBehavior i32(handle) stub 0 -
+SetDialogControlDpiChangeBehavior bool(handle,i32,i32) stub 1 -
+GetAltTabInfoW bool(handle,i32,ptr,ptr,u32) stub 0 1400
+GetAltTabInfoA bool(handle,i32,ptr,ptr,u32) stub 0 1400
+GetAltTabInfo = user32.GetAltTabInfoA
+IsDialogMessage = user32.IsDialogMessageA
+CallMsgFilter = user32.CallMsgFilterA
+TranslateAccelerator = user32.TranslateAcceleratorA
+RealGetWindowClass = user32.RealGetWindowClassA
+GetUnpredictedMessagePos = user32.GetMessagePos
+WindowFromPhysicalPoint = user32.WindowFromPoint
+IsGUIThread bool(bool) stub 1 -
+IsImmersiveProcess bool(handle) stub 0 -
+IsWow64Message bool() stub 0 -
+IsWinEventHookInstalled bool(u32) stub 1 -
+IsThreadDesktopComposited bool() stub 1 - -
+LockWorkStation bool() stub 0 5
+SwapMouseButton bool(bool) stub 0 -
+SoundSentry bool() stub 0 -
+SetMessageQueue bool(i32) stub 1 - -
+SetDebugErrorLevel void(u32) stub 0 -
+ShutdownBlockReasonQuery bool(handle,ptr,ptr) stub 0 1168
+RegisterShellHookWindow bool(handle) stub 1 -
+DeregisterShellHookWindow bool(handle) stub 1 -
+RegisterTouchHitTestingWindow bool(handle,u32) stub 1 -
+EvaluateProximityToRect bool(ptr,ptr,ptr) stub 0 50
+EvaluateProximityToPolygon bool(u32,ptr,ptr,ptr) stub 0 50
+PackTouchHitTestingProximityEvaluation i64(ptr,ptr) stub 0 -
+SetWindowFeedbackSetting bool(handle,u32,u32,u32,ptr) stub 1 -
+GetWindowFeedbackSetting bool(handle,u32,u32,ptr,ptr) stub 0 -
+GetPointerCursorId bool(u32,ptr) stub 0 87
+GetPointerFrameInfo bool(u32,ptr,ptr) stub 0 87
+GetPointerFrameInfoHistory bool(u32,ptr,ptr,ptr) stub 0 87
+GetPointerFramePenInfo bool(u32,ptr,ptr) stub 0 87
+GetPointerFramePenInfoHistory bool(u32,ptr,ptr,ptr) stub 0 87
+GetPointerFrameTouchInfo bool(u32,ptr,ptr) stub 0 87
+GetPointerFrameTouchInfoHistory bool(u32,ptr,ptr,ptr) stub 0 87
+GetPointerInfoHistory bool(u32,ptr,ptr) stub 0 87
+GetPointerPenInfoHistory bool(u32,ptr,ptr) stub 0 87
+GetPointerTouchInfoHistory bool(u32,ptr,ptr) stub 0 87
+GetPointerInputTransform bool(u32,u32,ptr) stub 0 87
+GetRawPointerDeviceData bool(u32,u32,u32,ptr,ptr) stub 0 87
+SkipPointerFrameMessages bool(u32) stub 0 87
+RegisterPointerInputTarget bool(handle,u32) stub 0 5
+RegisterPointerInputTargetEx bool(handle,u32,bool) stub 0 5
+UnregisterPointerInputTarget bool(handle,u32) stub 0 5
+UnregisterPointerInputTargetEx bool(handle,u32) stub 0 5
+CreateSyntheticPointerDevice handle(u32,u32,u32) stub 0 50
+InjectSyntheticPointerInput bool(handle,ptr,u32) stub 0 87
+DestroySyntheticPointerDevice void(handle) stub 0 -
+SetWindowCompositionAttribute bool(handle,ptr) stub 0 50 https://learn.microsoft.com/en-us/windows/win32/dwm/setwindowcompositionattribute
+GetWindowCompositionAttribute bool(handle,ptr) stub 0 50 https://learn.microsoft.com/en-us/windows/win32/dwm/getwindowcompositionattribute
+WINNLSEnableIME bool(handle,bool) stub 0 - -
+WINNLSGetEnableStatus bool(handle) stub 0 - -
+WINNLSGetIMEHotkey u32(handle) stub 0 - -
+
+module user_rest ddeml
+DdeConnectList handle(u32,handle,handle,handle,ptr) stub 0 -
+DdeDisconnectList bool(handle) stub 0 -
+DdeQueryNextServer handle(handle,handle) stub 0 -
+DdeReconnect handle(handle) stub 0 -
+DdeSetQualityOfService bool(handle,ptr,ptr) stub 0 1400 dde
+ImpersonateDdeClientWindow bool(handle,handle) stub 0 1400 dde
+
+module odds -
+MessageBoxTimeoutW i32(handle,wstr,wstr,u32,u16,u32) partial
+MessageBoxTimeoutA i32(handle,str,str,u32,u16,u32) partial
+
+module odds winuser
+GetPointerFrameArrivalTimes bool(u32,u32,ptr) stub 0 87
+RegisterForTooltipDismissNotification bool(handle,i32) stub 0 50
+SetWindowsHookA = user32.SetWindowsHookW

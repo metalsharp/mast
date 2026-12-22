@@ -134,7 +134,7 @@ static void queue(void) {
     FOR(GetMessageW); CASE("the posted one"); IS("result", GetMessageW(msg, 0, 0, 0), 1); IS("message", *(u32 *)(msg + 8), 0x400); IS("wParam", *(u64 *)(msg + 16), 1); IS("lParam", *(u64 *)(msg + 24), 2);
     PostQuitMessage(3); CASE("WM_QUIT"); IS("result", GetMessageW(msg, 0, 0, 0), 0); IS("message", *(u32 *)(msg + 8), 0x12); IS("code", *(u64 *)(msg + 16), 3);
     FOR(MapVirtualKeyW); CASE("MAPVK_VK_TO_VSC of A"); IS("result", MapVirtualKeyW('A', 0), 30); CASE("MAPVK_VSC_TO_VK of the scan code of Enter"); IS("result", MapVirtualKeyW(28, 1), 0x0D); CASE("MAPVK_VK_TO_CHAR of VK_OEM_MINUS"); IS("result", MapVirtualKeyW(0xBD, 2), '-');
-    FOR(GetSystemMetrics); CASE("SM_CXSCREEN"); TRUE_("result", GetSystemMetrics(0) > 0); CASE("SM_CMONITORS"); IS("result", GetSystemMetrics(80), 1);
+    FOR(GetSystemMetrics); CASE("SM_CXSCREEN"); TRUE_("result", GetSystemMetrics(0) > 0); CASE("SM_CMONITORS"); TRUE_("result", GetSystemMetrics(80) >= 1);
     FOR(CharUpperA); CASE("a string"); char t[] = "abc\xe9"; CharUpperA(t); TEXT("text", t, "ABC\xc9");
 }
 

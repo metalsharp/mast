@@ -107,8 +107,70 @@ static void numbers(void) {
 }
 
 static int list(char *to, size_t room, const char *f, ...) { va_list v; va_start(v, f); int n = _vsnprintf(to, room, f, v); va_end(v); return n; }
+// Each kind of function with a va_list, which leads to 4 bytes for an int, 8 for a double and what a size has. SAME is what they make.
+#define FORMAT "%d|%I64d|%s|%Iu|%.2f|%c|%d"
+#define SAME "1|5000000000|text|4000000000|2.50|z|-9"
+#define WIDER(x) L"" x
+static int lists(int which, void *to, size_t room, ...) {
+    int n = -2;
+    va_list v;
+    va_start(v, room);
+    switch (which) {
+    case 0: n = vsprintf(to, FORMAT, v); break;
+    case 1: n = _vsnprintf(to, room, FORMAT, v); break;
+    case 2: n = _vsnwprintf(to, room, WIDER(FORMAT), v); break;
+    case 3: n = _vscprintf(FORMAT, v); break;
+    case 4: n = _vscwprintf(WIDER(FORMAT), v); break;
+    case 5: n = vfprintf(to, FORMAT, v); break;
+    case 6: n = vfwprintf(to, WIDER(FORMAT), v); break;
+#ifdef SECURE
+    case 7: n = vsprintf_s(to, room, FORMAT, v); break;
+    case 8: n = vswprintf_s(to, room, WIDER(FORMAT), v); break;
+    case 9: n = _vsnprintf_s(to, room, _TRUNCATE, FORMAT, v); break;
+    case 10: n = vfprintf_s(to, FORMAT, v); break;
+    case 11: n = vfwprintf_s(to, WIDER(FORMAT), v); break;
+#endif
+    }
+    va_end(v);
+    return n;
+}
+#define LISTS(which, to, room) lists(which, to, room, 1, 5000000000ll, "text", (size_t)4000000000u, 2.5, 'z', -9)
+#define WLISTS(which, to, room) lists(which, to, room, 1, 5000000000ll, L"text", (size_t)4000000000u, 2.5, 'z', -9)
+static void variadic(void) {
+    char b[100];
+    wchar_t w[100];
+    int size = sizeof SAME - 1;
+    CHECK(LISTS(0, b, 100) == size && !strcmp(b, SAME));
+    memset(b, 0, 100);
+    CHECK(LISTS(1, b, 100) == size && !strcmp(b, SAME));
+    CHECK(WLISTS(2, w, 100) == size && !wcscmp(w, WIDER(SAME)));
+    CHECK(LISTS(3, 0, 0) == size && WLISTS(4, 0, 0) == size);
+    // Whatever isn't _O_BINARY is text, 0 too.
+    _fmode = 0;
+    FILE *f = fopen("lists.tmp", "w");
+    CHECK(fputs("a\n", f) >= 0 && fclose(f) == 0 && (f = fopen("lists.tmp", "rb")) && fread(b, 1, 9, f) == 3 && !memcmp(b, "a\r\n", 3) && fclose(f) == 0);
+    f = fopen("lists.tmp", "w+");
+    CHECK(LISTS(5, f, 0) == size && WLISTS(6, f, 0) == size);
+    rewind(f);
+    CHECK(fread(b, 1, size, f) == (size_t)size && !memcmp(b, SAME, size) && fread(b, 1, size, f) == (size_t)size && !memcmp(b, SAME, size));
+    CHECK(fclose(f) == 0 && remove("lists.tmp") == 0);
+    // Wide text in a binary stream stays 16-bit units, and no line's end is changed.
+    f = fopen("lists.tmp", "w+b");
+    CHECK(fputws(L"a\n\x20ac", f) >= 0 && ftell(f) == 6);
+    rewind(f);
+    CHECK(fgetwc(f) == L'a' && fgetwc(f) == L'\n' && fgetwc(f) == 0x20ac && fgetwc(f) == WEOF);
+    CHECK(fclose(f) == 0 && remove("lists.tmp") == 0);
+#ifdef SECURE
+    CHECK(LISTS(7, b, 100) == size && !strcmp(b, SAME) && WLISTS(8, w, 100) == size && !wcscmp(w, WIDER(SAME)));
+    CHECK(LISTS(9, b, 9) == -1 && !memcmp(b, SAME, 8) && !b[8]);
+    f = fopen("lists.tmp", "w+");
+    CHECK(LISTS(10, f, 0) == size && WLISTS(11, f, 0) == size && ftell(f) == 2 * size);
+    CHECK(fclose(f) == 0 && remove("lists.tmp") == 0);
+#endif
+}
 static void printing(void) {
     char b[200], c[40];
+    variadic();
     CHECK(sprintf(b, "%p", (void *)0x1234) == 2 * (int)sizeof(void *));
     printf("%d %u %5d|%-5d|%05d %x %X %#o %c %% %s %.2s %ls\n", -1, 4000000000u, 42, 42, 42, 48879, 48879, 8, 'c', "text", "cut", L"wide");
     printf("%I64d %I64u %I64x %I32d %ld %hd\n", -1234567890123ll, 18446744073709551615ull, 0x123456789abcdefll, 32, 64l, -2);
@@ -190,6 +252,19 @@ static void secure(void) {
     FILE *f = 0;
     CHECK(fopen_s(&f, "secure.txt", "w") == 0 && f && fclose(f) == 0 && remove("secure.txt") == 0);
     CHECK(fopen_s(&f, "none.txt", "r") == ENOENT && f == 0);
+    // Streams: places for a FILE * and nothing after them, and sizes whose product no size_t has.
+    FILE *two[2] = {0, (FILE *)1}, *old;
+    CHECK(fopen_s(&two[0], "secure.txt", "w+b") == 0 && two[0] && two[1] == (FILE *)1 && setvbuf(two[0], 0, _IOFBF, 512) == 0);
+    CHECK(fwrite("0123456789", 2, 5, two[0]) == 5 && fseek(two[0], 2, SEEK_SET) == 0);
+    CHECK(fread_s(b, 8, 3, 2, two[0]) == 2 && !memcmp(b, "234567", 6));
+    volatile size_t half = (size_t)-1 / 2 + 1;
+    complaints = 0;
+    CHECK(fread(b, half, 2, two[0]) == 0 && complaints == 1 && errno == EINVAL && !feof(two[0]));
+    CHECK(fwrite(b, half, 2, two[0]) == 0 && complaints == 2 && getc(two[0]) == '8');
+    old = two[0];
+    two[0] = 0;
+    CHECK(freopen_s(&two[0], "secure.txt", "rb", old) == 0 && two[0] == old && two[1] == (FILE *)1 && getc(old) == '0' && fclose(old) == 0);
+    CHECK(remove("secure.txt") == 0);
     int v[] = {3, 1, 2}, less = -1;
     qsort_s(v, 3, sizeof *v, by_context, &less);
     CHECK(v[0] == 3 && v[1] == 2 && v[2] == 1);

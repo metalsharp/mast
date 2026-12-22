@@ -1,0 +1,893 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's lists: certificate revocation lists of RFC 5280, and certificate trust lists, the signed messages that catalogs
+//! are too, as contexts and in stores; and what follows from a revocation list.
+//!
+//! A list is a record of the runtime's: a mark, its references, the next in its store, its store, its kind, the program's
+//! block, its DER and the size of that, and for a trust list the message it came in. The program's block, in its own
+//! memory and layout, has a mark and the record's place, 16 bytes, then CRL_CONTEXT or CTL_CONTEXT and all they lead to.
+
+use crate::asn::Image;
+use crate::chains::{P_BYTES, P_SIZE, dropped, property, set_property, signed_by};
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_memory::free_guest;
+use crate::k_process::{PROPERTIES, kept};
+use crate::layout::set_handle;
+use crate::own::{Buffer, copy, give_back, keep, same, scratch};
+use crate::process::guest_keep;
+use crate::secure;
+use crate::signed::oid;
+use crate::state::*;
+
+const BAD_PARAMETER: u64 = 87;
+const DENIED: u64 = 5;
+const NOT_FOUND: u64 = 0x80092004;
+const EXISTS: u64 = 0x80092005;
+const BAD_TAG: u64 = 0x8009310B;
+
+const HERE: u64 = 0x5453494C54534D;
+const MARK: u64 = 0x4C5453494C;
+const PLACE: u64 = 16;
+const L_REFS: u64 = 8;
+pub const L_NEXT: u64 = 16;
+const L_STORE: u64 = 24;
+const L_KIND: u64 = 32;
+const L_PLACE: u64 = 40;
+const L_DER: u64 = 48;
+const L_SIZE: u64 = 56;
+const L_MESSAGE: u64 = 64;
+const L_RECORD: u64 = 72;
+
+/// CERT_STORE_CRL_CONTEXT and CERT_STORE_CTL_CONTEXT; a certificate's kind is 1.
+pub const CRL: u64 = 2;
+pub const CTL: u64 = 3;
+
+// Reading.
+
+/// A TBSCertList's parts: contents, but for the issuer, which has its head.
+#[derive(Clone, Copy)]
+pub struct Crl { version: u64, way: u64, way_size: u64, issuer: u64, issuer_size: u64, this: u64, next: u64, entries: u64, entries_size: u64, more: u64, more_size: u64 }
+/// From a whole list, or from what of it is signed.
+pub fn crl_at(at: u64, n: u64) -> Option<Crl> {
+    let (0x30, mut c, mut l, _) = tlv(at, at + n)? else { return None; };
+    let first = tlv(c, c + l)?;
+    if first.0 == 0x30 && tlv(first.1, first.1 + first.2)?.0 != 6 { c = first.1; l = first.2; }
+    let end = c + l;
+    let mut r = tlv(c, end)?;
+    let mut x = Crl { version: 0, way: 0, way_size: 0, issuer: 0, issuer_size: 0, this: 0, next: 0, entries: 0, entries_size: 0, more: 0, more_size: 0 };
+    if r.0 == 2 { if r.2 == 0 { return None; } x.version = peek8(r.1 + r.2 - 1); r = tlv(r.3, end)?; }
+    if r.0 != 0x30 { return None; }
+    x.way = r.1;
+    x.way_size = r.2;
+    x.issuer = r.3;
+    r = tlv(r.3, end)?;
+    if r.0 != 0x30 { return None; }
+    x.issuer_size = r.3 - x.issuer;
+    r = tlv(r.3, end)?;
+    if r.0 != 0x17 && r.0 != 0x18 { return None; }
+    x.this = time_of(r.0, r.1, r.2);
+    while r.3 < end {
+        r = tlv(r.3, end)?;
+        match r.0 {
+            0x17 | 0x18 => { x.next = time_of(r.0, r.1, r.2); }
+            0x30 => { x.entries = r.1; x.entries_size = r.2; }
+            0xA0 => { let (0x30, m, ml, _) = tlv(r.1, r.1 + r.2)? else { return None; }; x.more = m; x.more_size = ml; }
+            _ => return None,
+        }
+    }
+    Some(x)
+}
+/// A revoked certificate's number, when, and the entry's extensions, from the content of one.
+fn entry_at(c: u64, l: u64) -> Option<(u64, u64, u64, u64, u64)> {
+    let (2, v, vl, next) = tlv(c, c + l)? else { return None; };
+    let (tag, t, tl, next) = tlv(next, c + l)?;
+    if tag != 0x17 && tag != 0x18 { return None; }
+    let when = time_of(tag, t, tl);
+    if next >= c + l { return Some((v, vl, when, 0, 0)); }
+    let (0x30, e, el, _) = tlv(next, c + l)? else { return None; };
+    Some((v, vl, when, e, el))
+}
+/// The value of an extension among those between two places, by its dotted OID.
+pub fn extension_in(at: u64, n: u64, name: &[u8]) -> Option<(u64, u64)> {
+    let (mut p, end) = (at, at + n);
+    while p < end {
+        let (0x30, c, l, next) = tlv(p, end)? else { return None; };
+        let (6, o, ol, rest) = tlv(c, c + l)? else { return None; };
+        if oid(o, ol, name) {
+            let mut r = tlv(rest, c + l)?;
+            if r.0 == 1 { r = tlv(r.3, c + l)?; }
+            return if r.0 == 4 { Some((r.1, r.2)) } else { None };
+        }
+        p = next;
+    }
+    None
+}
+/// CRL_INFO at a place of an image.
+pub fn crl_out<S: Sys>(m: &mut Image<S>, i: u64, x: &Crl) -> Option<()> {
+    let w = m.word;
+    m.number(i, x.version);
+    if !m.algorithm(i + w, x.way, x.way_size) { return None; }
+    m.blob(i + 4 * w, x.issuer, x.issuer_size);
+    m.time(i + 6 * w, x.this);
+    m.time(i + 6 * w + 8, x.next);
+    let t = i + 6 * w + 16;
+    if x.entries_size != 0 {
+        let count = crate::asn::count_of(x.entries, x.entries + x.entries_size)?;
+        let each = 4 * w + 8;
+        let list = m.room(each * count);
+        m.number(t, count);
+        m.point(t + w, list);
+        let (mut p, mut e, end) = (x.entries, list, x.entries + x.entries_size);
+        while p < end {
+            let (0x30, c, l, next) = tlv(p, end)? else { return None; };
+            let (v, vl, when, more, size) = entry_at(c, l)?;
+            m.reversed(e, v, vl);
+            m.time(e + 2 * w, when);
+            if size != 0 { m.extensions(e + 2 * w + 8, e + 3 * w + 8, more, size)?; }
+            p = next;
+            e += each;
+        }
+    }
+    if x.more_size != 0 { m.extensions(t + 2 * w, t + 3 * w, x.more, x.more_size)?; }
+    Some(())
+}
+
+/// A CertificateTrustList's parts, contents all.
+#[derive(Clone, Copy)]
+pub struct Ctl {
+    version: u64, usage: u64, usage_size: u64, id: u64, id_size: u64, number: u64, number_size: u64, this: u64, next: u64, pub way: u64, pub way_size: u64,
+    pub entries: u64, pub entries_size: u64, pub more: u64, pub more_size: u64,
+}
+pub fn ctl_at(at: u64, n: u64) -> Option<Ctl> {
+    let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
+    let end = c + l;
+    let mut x = Ctl { version: 0, usage: 0, usage_size: 0, id: 0, id_size: 0, number: 0, number_size: 0, this: 0, next: 0, way: 0, way_size: 0, entries: 0, entries_size: 0, more: 0, more_size: 0 };
+    let mut r = tlv(c, end)?;
+    if r.0 == 2 { if r.2 == 0 { return None; } x.version = peek8(r.1 + r.2 - 1); r = tlv(r.3, end)?; }
+    if r.0 != 0x30 { return None; }
+    x.usage = r.1;
+    x.usage_size = r.2;
+    r = tlv(r.3, end)?;
+    if r.0 == 4 { x.id = r.1; x.id_size = r.2; r = tlv(r.3, end)?; }
+    if r.0 == 2 { x.number = r.1; x.number_size = r.2; r = tlv(r.3, end)?; }
+    if r.0 != 0x17 && r.0 != 0x18 { return None; }
+    x.this = time_of(r.0, r.1, r.2);
+    r = tlv(r.3, end)?;
+    if r.0 == 0x17 || r.0 == 0x18 { x.next = time_of(r.0, r.1, r.2); r = tlv(r.3, end)?; }
+    if r.0 != 0x30 { return None; }
+    x.way = r.1;
+    x.way_size = r.2;
+    while r.3 < end {
+        r = tlv(r.3, end)?;
+        if r.0 == 0x30 { x.entries = r.1; x.entries_size = r.2; }
+        else if r.0 == 0xA0 { let (0x30, m, ml, _) = tlv(r.1, r.1 + r.2)? else { return None; }; x.more = m; x.more_size = ml; }
+        else { return None; }
+    }
+    Some(x)
+}
+/// CTL_INFO at a place of an image.
+pub fn ctl_out<S: Sys>(m: &mut Image<S>, i: u64, x: &Ctl) -> Option<()> {
+    let w = m.word;
+    m.number(i, x.version);
+    let count = crate::asn::count_of(x.usage, x.usage + x.usage_size)?;
+    let list = m.room(w * count);
+    m.number(i + w, count);
+    m.point(i + 2 * w, list);
+    let (mut p, mut k) = (x.usage, 0u64);
+    while p < x.usage + x.usage_size { let (6, o, ol, next) = tlv(p, x.usage + x.usage_size)? else { return None; }; m.oid(list + w * k, o, ol); p = next; k += 1; }
+    m.blob(i + 3 * w, x.id, x.id_size);
+    m.reversed(i + 5 * w, x.number, x.number_size);
+    m.time(i + 7 * w, x.this);
+    m.time(i + 7 * w + 8, x.next);
+    let t = i + 7 * w + 16;
+    if !m.algorithm(t, x.way, x.way_size) { return None; }
+    if x.entries_size != 0 {
+        let count = crate::asn::count_of(x.entries, x.entries + x.entries_size)?;
+        let list = m.room(4 * w * count);
+        m.number(t + 3 * w, count);
+        m.point(t + 4 * w, list);
+        let (mut p, mut e, end) = (x.entries, list, x.entries + x.entries_size);
+        while p < end {
+            let (0x30, c, l, next) = tlv(p, end)? else { return None; };
+            let (4, v, vl, rest) = tlv(c, c + l)? else { return None; };
+            m.blob(e, v, vl);
+            if rest < c + l { let (0x31, a, al, _) = tlv(rest, c + l)? else { return None; }; m.attributes(e + 2 * w, e + 3 * w, a, al)?; }
+            p = next;
+            e += 4 * w;
+        }
+    }
+    if x.more_size != 0 { m.extensions(t + 5 * w, t + 6 * w, x.more, x.more_size)?; }
+    Some(())
+}
+/// The trust list in a signed message: where its own sequence is, with its head, and how long.
+pub fn ctl_inside(at: u64, n: u64) -> Option<(u64, u64)> {
+    let m = crate::signed::read(at, n)?;
+    if !oid(m.kind, m.kind_size, b"1.3.6.1.4.1.311.10.1") || m.content == 0 { return None; }
+    let end = m.content + m.content_size;
+    // CMS has it in an OCTET STRING, PKCS #7 as it is.
+    if let Some((0x30, _, _, next)) = tlv(m.content, end) { if next == end { return Some((m.content, m.content_size)); } }
+    let head = if m.content_size < 128 { 2 } else { let mut k = 1u64; while m.content_size >> ((8 * k) as u32) != 0 { k += 1; } 2 + k };
+    let start = m.content - head;
+    match tlv(start, end) { Some((0x30, _, _, next)) => if next == end { Some((start, end - start)) } else { None }, _ => None }
+}
+
+// Contexts.
+
+/// A list from DER in the runtime's memory: its record, or None.
+pub fn make<S: Sys>(s: &S, kind: u64, from: u64, n: u64, store: u64) -> Option<u64> {
+    let mut m = Image::new(s);
+    let w = m.word;
+    let x = PLACE;
+    m.room(PLACE + if kind == CRL { 5 * w } else { 8 * w });
+    m.number(x, 0x10001);
+    let start = m.b.size;
+    // What is signed may be followed by something else, which isn't a part of it.
+    let (_, _, _, end) = tlv(from, from + n)?;
+    let n = end - from;
+    m.bytes(x + w, from, n);
+    m.number(x + 2 * w, n);
+    if kind == CRL {
+        let c = crl_at(from, n)?;
+        let i = m.room(10 * w + 16);
+        m.point(x + 3 * w, i);
+        crl_out(&mut m, i, &c)?;
+    } else {
+        let (at, size) = ctl_inside(from, n)?;
+        let c = ctl_at(at, size)?;
+        let i = m.room(14 * w + 16);
+        m.point(x + 3 * w, i);
+        m.point(x + 6 * w, start + (at - from));
+        m.number(x + 7 * w, size);
+        ctl_out(&mut m, i, &c)?;
+    }
+    let g = guest_keep(s, m.b.size);
+    if g == 0 { return None; }
+    let (r, der) = (keep(L_RECORD), keep(n));
+    copy(der, from, n);
+    poke(r, MARK);
+    poke(r + L_REFS, 1);
+    poke(r + L_STORE, store);
+    poke(r + L_KIND, kind);
+    poke(r + L_PLACE, g);
+    poke(r + L_DER, der);
+    poke(r + L_SIZE, n);
+    poke(m.b.at, HERE);
+    poke(m.b.at + 8, r);
+    if m.give(g).is_err() { return None; }
+    if kind == CTL {
+        let h = crate::crypt_msg::decoded(s, der, n);
+        poke(r + L_MESSAGE, h);
+        let _ = set_handle(s, g + PLACE + 5 * w, h);
+    }
+    let _ = set_handle(s, g + PLACE + 4 * w, store);
+    Some(r)
+}
+/// The record of a context that the program has.
+pub fn list_of<S: Sys>(s: &S, context: u64, kind: u64) -> Option<u64> {
+    if context < 0x10000 { return None; }
+    let Ok(p) = s.span(context - PLACE, PLACE, READ) else { return None; };
+    if peek(p) != HERE { return None; }
+    let r = peek(p + 8);
+    if peek(r) == MARK && peek(r + L_KIND) == kind { Some(r) } else { None }
+}
+pub fn context(r: u64) -> u64 { peek(r + L_PLACE) + PLACE }
+/// The CRL_INFO or CTL_INFO of a list.
+fn info<S: Sys>(s: &S, r: u64) -> Answer { let c = context(r); s.rp(c + 3 * s.word(c)) }
+pub fn der(r: u64) -> (u64, u64) { (peek(r + L_DER), peek(r + L_SIZE)) }
+fn crl_of(r: u64) -> Option<Crl> { let (at, n) = der(r); crl_at(at, n) }
+pub fn ctl_of(r: u64) -> Option<Ctl> { let (at, n) = der(r); let (c, l) = ctl_inside(at, n)?; ctl_at(c, l) }
+pub fn hold_list(r: u64) { poke(r + L_REFS, peek(r + L_REFS) + 1); }
+pub fn drop_list<S: Sys>(s: &S, r: u64) {
+    let left = peek(r + L_REFS) - 1;
+    poke(r + L_REFS, left);
+    if left != 0 { return; }
+    poke(r, 0);
+    dropped(s, r, 0);
+    let g = peek(r + L_PLACE);
+    let _ = s.w64(g, 0);
+    free_guest(s, g);
+    give_back(peek(r + L_DER));
+    if peek(r + L_MESSAGE) != 0 { crate::crypt_msg::let_message(s, peek(r + L_MESSAGE)); }
+    give_back(r);
+}
+fn create<S: Sys>(s: &S, kind: u64, from: u64, n: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    if from == 0 || n == 0 { return fail(s, BAD_PARAMETER); }
+    let p = s.span(from, n, READ)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    match make(s, kind, c, n, 0) { Some(r) => Ok(context(r)), None => fail(s, BAD_TAG) }
+}
+pub fn CertCreateCRLContext<S: Sys>(s: &S, _encoding: u64, from: u64, n: u64) -> Answer { create(s, CRL, from, n) }
+pub fn CertCreateCTLContext<S: Sys>(s: &S, _encoding: u64, from: u64, n: u64) -> Answer { create(s, CTL, from, n) }
+fn duplicate<S: Sys>(s: &S, c: u64, kind: u64) -> Answer { match list_of(s, c, kind) { Some(r) => { hold_list(r); Ok(c) } None => Ok(0) } }
+pub fn CertDuplicateCRLContext<S: Sys>(s: &S, c: u64) -> Answer { duplicate(s, c, CRL) }
+pub fn CertDuplicateCTLContext<S: Sys>(s: &S, c: u64) -> Answer { duplicate(s, c, CTL) }
+/// The page says that these are always TRUE.
+pub fn CertFreeCRLContext<S: Sys>(s: &S, c: u64) -> Answer { if let Some(r) = list_of(s, c, CRL) { drop_list(s, r); } Ok(1) }
+pub fn CertFreeCTLContext<S: Sys>(s: &S, c: u64) -> Answer { if let Some(r) = list_of(s, c, CTL) { drop_list(s, r); } Ok(1) }
+
+// In stores.
+
+fn slot(kind: u64) -> u64 { if kind == CRL { S_CRLS } else { S_CTLS } }
+pub fn first_list(st: u64, kind: u64) -> u64 { peek(st + slot(kind)) }
+/// The next list of a store after a context, which is let go of, that is one of those asked for.
+fn after<S: Sys>(s: &S, h: u64, kind: u64, previous: u64) -> Result<Option<u64>, Fault> {
+    let Some(st) = store_of(s, h) else { fail(s, BAD_PARAMETER)?; return Ok(None); };
+    if previous == 0 { return Ok(Some(first_list(st, kind))); }
+    let Some(r) = list_of(s, previous, kind) else { fail(s, BAD_PARAMETER)?; return Ok(None); };
+    let next = peek(r + L_NEXT);
+    drop_list(s, r);
+    Ok(Some(next))
+}
+fn found<S: Sys>(s: &S, r: u64) -> Answer { if r == 0 { return fail(s, NOT_FOUND); } hold_list(r); Ok(context(r)) }
+pub fn CertEnumCRLsInStore<S: Sys>(s: &S, h: u64, previous: u64) -> Answer { match after(s, h, CRL, previous)? { Some(r) => found(s, r), None => Ok(0) } }
+pub fn CertEnumCTLsInStore<S: Sys>(s: &S, h: u64, previous: u64) -> Answer { match after(s, h, CTL, previous)? { Some(r) => found(s, r), None => Ok(0) } }
+
+/// Whether a revocation list has only what changed since another.
+fn is_delta(c: &Crl) -> bool { extension_in(c.more, c.more_size, b"2.5.29.27").is_some() }
+/// Whether two lists are issues of the same one: revocation lists of one issuer, trust lists of one usage and name.
+fn alike(a: u64, b: u64, kind: u64) -> bool {
+    if kind == CRL {
+        let (Some(x), Some(y)) = (crl_of(a), crl_of(b)) else { return false; };
+        return x.issuer_size == y.issuer_size && same(x.issuer, y.issuer, x.issuer_size) && is_delta(&x) == is_delta(&y);
+    }
+    let (Some(x), Some(y)) = (ctl_of(a), ctl_of(b)) else { return false; };
+    x.usage_size == y.usage_size && same(x.usage, y.usage, x.usage_size) && x.id_size == y.id_size && same(x.id, y.id, x.id_size)
+}
+fn issued(r: u64, kind: u64) -> u64 { if kind == CRL { match crl_of(r) { Some(x) => x.this, None => 0 } } else { match ctl_of(r) { Some(x) => x.this, None => 0 } } }
+/// The properties of one thing for another too.
+pub fn share<S: Sys>(s: &S, from: u64, to: u64) {
+    let mut p = peek(kept(s, PROPERTIES));
+    while p != 0 {
+        let next = peek(p);
+        // `set_property` puts the new one before all others. A handle stays its first owner's.
+        let id = peek(p + 16);
+        if peek(p + 8) == from && id != 1 && id != 5 && id != 78 && property(s, to, peek(p + 16)) == 0 { set_property(s, to, peek(p + 16), p + P_BYTES, peek(p + P_SIZE)); }
+        p = next;
+    }
+}
+/// Adds a list to a store as the disposition says, see `add_to` of crypt32: the newer one of two is that issued later.
+pub fn add_list<S: Sys>(s: &S, st: u64, r: u64, how: u64, out: u64) -> Answer {
+    if crate::certs_stores::is_closed(st) { drop_list(s, r); return fail(s, DENIED); }
+    if how == 0 || how > 7 { drop_list(s, r); return fail(s, 0x80070057); }
+    let kind = peek(r + L_KIND);
+    let mut link = st + slot(kind);
+    while peek(link) != 0 {
+        let x = peek(link);
+        if how != 4 && alike(x, r, kind) {
+            if how == 1 || how >= 6 && issued(r, kind) <= issued(x, kind) { drop_list(s, r); return fail(s, EXISTS); }
+            if how == 2 { share(s, r, x); drop_list(s, r); if out != 0 { hold_list(x); s.wp(out, context(x))?; } return Ok(1); }
+            if how == 5 || how == 7 { share(s, x, r); }
+            poke(r + L_NEXT, peek(x + L_NEXT));
+            poke(x + L_NEXT, 0);
+            crate::certs_stores::removed(s, st, kind, x);
+            drop_list(s, x);
+            break;
+        }
+        link = x + L_NEXT;
+    }
+    poke(link, r);
+    poke(r + L_STORE, st);
+    let c = context(r);
+    set_handle(s, c + 4 * s.word(c), st)?;
+    crate::certs_stores::saved(s, st, kind, r);
+    if out != 0 { hold_list(r); s.wp(out, c)?; }
+    Ok(1)
+}
+fn add_encoded<S: Sys>(s: &S, h: u64, kind: u64, from: u64, n: u64, how: u64, out: u64) -> Answer {
+    let c = create(s, kind, from, n)?;
+    if c == 0 { return Ok(0); }
+    let Some(r) = list_of(s, c, kind) else { return Ok(0); };
+    if h == 0 { if out != 0 { s.wp(out, c)?; } else { drop_list(s, r); } return Ok(1); }
+    let Some(st) = store_of(s, h) else { drop_list(s, r); return fail(s, BAD_PARAMETER); };
+    add_list(s, st, r, how & 0xFFFFFFFF, out)
+}
+pub fn CertAddEncodedCRLToStore<S: Sys>(s: &S, h: u64, _encoding: u64, from: u64, n: u64, how: u64, out: u64) -> Answer { add_encoded(s, h, CRL, from, n, how, out) }
+pub fn CertAddEncodedCTLToStore<S: Sys>(s: &S, h: u64, _encoding: u64, from: u64, n: u64, how: u64, out: u64) -> Answer { add_encoded(s, h, CTL, from, n, how, out) }
+fn add_context<S: Sys>(s: &S, h: u64, kind: u64, c: u64, how: u64, out: u64) -> Answer {
+    let Some(old) = list_of(s, c, kind) else { return fail(s, BAD_PARAMETER); };
+    if h == 0 { if out != 0 { hold_list(old); s.wp(out, c)?; } return Ok(1); }
+    let Some(st) = store_of(s, h) else { return fail(s, BAD_PARAMETER); };
+    let (at, n) = der(old);
+    let Some(r) = make(s, kind, at, n, st) else { return fail(s, BAD_TAG); };
+    share(s, old, r);
+    add_list(s, st, r, how & 0xFFFFFFFF, out)
+}
+pub fn CertAddCRLContextToStore<S: Sys>(s: &S, h: u64, c: u64, how: u64, out: u64) -> Answer { add_context(s, h, CRL, c, how, out) }
+pub fn CertAddCTLContextToStore<S: Sys>(s: &S, h: u64, c: u64, how: u64, out: u64) -> Answer { add_context(s, h, CTL, c, how, out) }
+/// The links. Partial: the store gets a copy, so a property that is set later in one isn't in the other.
+pub fn CertAddCertificateLinkToStore<S: Sys>(s: &S, h: u64, c: u64, how: u64, out: u64) -> Answer { CertAddCertificateContextToStore(s, h, c, how, out) }
+pub fn CertAddCRLLinkToStore<S: Sys>(s: &S, h: u64, c: u64, how: u64, out: u64) -> Answer { add_context(s, h, CRL, c, how, out) }
+pub fn CertAddCTLLinkToStore<S: Sys>(s: &S, h: u64, c: u64, how: u64, out: u64) -> Answer { add_context(s, h, CTL, c, how, out) }
+/// Takes a list out of its store. The context is let go of in any case, as the pages say.
+fn delete<S: Sys>(s: &S, c: u64, kind: u64) -> Answer {
+    let Some(r) = list_of(s, c, kind) else { return fail(s, BAD_PARAMETER); };
+    if let Some(st) = store_of(s, peek(r + L_STORE)) {
+        let mut link = st + slot(kind);
+        while peek(link) != 0 && peek(link) != r { link = peek(link) + L_NEXT; }
+        if peek(link) == r {
+            poke(link, peek(r + L_NEXT));
+            poke(r + L_NEXT, 0);
+            crate::certs_stores::removed(s, st, kind, r);
+            drop_list(s, r);
+        }
+    }
+    drop_list(s, r);
+    Ok(1)
+}
+pub fn CertDeleteCRLFromStore<S: Sys>(s: &S, c: u64) -> Answer { delete(s, c, CRL) }
+pub fn CertDeleteCTLFromStore<S: Sys>(s: &S, c: u64) -> Answer { delete(s, c, CTL) }
+/// Lets go of the lists of a store that is closed for good.
+pub fn closed<S: Sys>(s: &S, st: u64) {
+    for kind in [CRL, CTL].iter() {
+        let mut r = first_list(st, *kind);
+        poke(st + slot(*kind), 0);
+        while r != 0 { let next = peek(r + L_NEXT); poke(r + L_NEXT, 0); drop_list(s, r); r = next; }
+    }
+}
+/// The lists of a store for a collection too.
+pub fn collect<S: Sys>(s: &S, from: u64, to: u64) -> Result<(), Fault> {
+    for kind in [CRL, CTL].iter() {
+        let mut r = first_list(from, *kind);
+        while r != 0 { add_context(s, to, *kind, context(r), 2, 0)?; r = peek(r + L_NEXT); }
+    }
+    Ok(())
+}
+
+// Finding.
+
+/// The identifier of the issuer's key that a list names, if it does.
+fn authority(c: &Crl) -> Option<(u64, u64)> {
+    let (v, n) = extension_in(c.more, c.more_size, b"2.5.29.35")?;
+    let (0x30, i, l, _) = tlv(v, v + n)? else { return None; };
+    let (0x80, k, kl, _) = tlv(i, i + l)? else { return None; };
+    Some((k, kl))
+}
+/// Whether the key of a certificate signed a list.
+fn signed_with<S: Sys>(s: &S, r: u64, issuer: u64) -> bool {
+    let ((at, n), (c, l)) = (der(r), der_of(issuer));
+    let key = s.secure(secure::KEY_OF, c, l, 0, 0, 0, 0);
+    if key == 0 { return false; }
+    let good = signed_by(s, at, n, key);
+    s.secure(secure::NO_KEY, key, 0, 0, 0, 0, 0);
+    good
+}
+fn names_subject(c: &Crl, block: u64) -> bool { let i = block + INFO; c.issuer_size == peek32(i + 80) && same(c.issuer, peek(i + 88), c.issuer_size) }
+fn names_issuer(c: &Crl, block: u64) -> bool { let i = block + INFO; c.issuer_size == peek32(i + 48) && same(c.issuer, peek(i + 56), c.issuer_size) }
+/// CRL_FIND_ISSUED_BY_AKI_FLAG 1, _SIGNATURE_FLAG 2, _DELTA_FLAG 4 and _BASE_FLAG 8.
+fn is_by<S: Sys>(s: &S, r: u64, issuer: u64, flags: u64) -> bool {
+    let Some(c) = crl_of(r) else { return false; };
+    if flags & 12 == 4 && !is_delta(&c) || flags & 12 == 8 && is_delta(&c) { return false; }
+    if issuer == 0 { return true; }
+    if !names_subject(&c, issuer) { return false; }
+    if flags & 1 != 0 { if let Some((k, n)) = authority(&c) { let (own, m) = key_identifier(s, issuer); if n != m || !same(k, own, n) { return false; } } }
+    flags & 2 == 0 || signed_with(s, r, issuer)
+}
+/// CertFindCRLInStore: CRL_FIND_ANY 0, _ISSUED_BY 1 a certificate or anyone, _EXISTING 2, and _ISSUED_FOR 3, whose
+/// CRL_FIND_ISSUED_FOR_PARA has the subject's certificate and its issuer's.
+pub fn CertFindCRLInStore<S: Sys>(s: &S, h: u64, _encoding: u64, flags: u64, kind: u64, parameter: u64, previous: u64) -> Answer {
+    let Some(mut r) = after(s, h, CRL, previous)? else { return Ok(0); };
+    let kind = kind & 0xFFFFFFFF;
+    let (mut subject, mut issuer, mut other) = (0u64, 0u64, 0u64);
+    if kind == 1 && parameter != 0 { issuer = match block_of(s, parameter) { Some(b) => b, None => return fail(s, BAD_PARAMETER) }; }
+    if kind == 2 { other = match list_of(s, parameter, CRL) { Some(x) => x, None => return fail(s, BAD_PARAMETER) }; }
+    if kind == 3 {
+        let (Some(a), Some(b)) = (block_of(s, s.rp(parameter)?), block_of(s, s.rp(parameter + s.word(parameter))?)) else { return fail(s, BAD_PARAMETER); };
+        subject = a;
+        issuer = b;
+    }
+    if kind > 3 { return fail(s, BAD_PARAMETER); }
+    while r != 0 {
+        let good = match kind {
+            0 => true,
+            2 => alike(r, other, CRL),
+            3 => { let named = match crl_of(r) { Some(c) => names_issuer(&c, subject), None => false }; named && is_by(s, r, issuer, flags) }
+            _ => is_by(s, r, issuer, flags),
+        };
+        if good { return found(s, r); }
+        r = peek(r + L_NEXT);
+    }
+    fail(s, NOT_FOUND)
+}
+/// Whether a list may still be used at a time: 0, or -1 before it and 1 after it.
+fn timely(this: u64, next: u64, now: u64) -> u64 { if now < this { 0xFFFFFFFF } else if next != 0 && now > next { 1 } else { 0 } }
+/// CertGetCRLFromStore: of an issuer or of anyone. CERT_STORE_SIGNATURE_FLAG 1 and CERT_STORE_TIME_VALIDITY_FLAG 2 stay set for
+/// what is wrong; CERT_STORE_BASE_CRL_FLAG 0x100 and CERT_STORE_DELTA_CRL_FLAG 0x200 say which.
+pub fn CertGetCRLFromStore<S: Sys>(s: &S, h: u64, issuer: u64, previous: u64, flags: u64) -> Answer {
+    let asked = s.r32(flags)?;
+    if asked & !0x303 != 0 { return fail(s, 0x80070057); }
+    let by = if issuer == 0 { 0 } else { match block_of(s, issuer) { Some(b) => b, None => return fail(s, BAD_PARAMETER) } };
+    let Some(mut r) = after(s, h, CRL, previous)? else { return Ok(0); };
+    while r != 0 && !is_by(s, r, by, asked >> 5 & 8 | asked >> 7 & 4) { r = peek(r + L_NEXT); }
+    if r == 0 { return fail(s, NOT_FOUND); }
+    let mut left = asked;
+    if by == 0 { left &= !1; if asked & 1 != 0 { left |= 0x20000; } } else if signed_with(s, r, by) { left &= !1; }
+    if let Some(c) = crl_of(r) { if timely(c.this, c.next, s.now()) == 0 { left &= !2; } }
+    s.w32(flags, left)?;
+    found(s, r)
+}
+/// The number of a trust list's subject that a certificate has: its hash by the list's algorithm, or by SHA-1.
+fn subject_of<S: Sys>(s: &S, c: &Ctl, kind: u64, subject: u64) -> Result<Option<(u64, u64)>, Fault> {
+    // CTL_ANY_SUBJECT_TYPE 1: CTL_ANY_SUBJECT_INFO, an algorithm that has to be the list's, if there is one, and the identifier.
+    if kind == 1 {
+        let w = s.word(subject);
+        let name = s.rp(subject)?;
+        if name != 0 {
+            let Some((6, o, ol, _)) = tlv(c.way, c.way + c.way_size) else { return Ok(None); };
+            let n = s.length(name, 1)?;
+            if n != 0 && !crate::chains::same_oid(o, ol, s.span(name, n + 1, READ)?) { return Ok(None); }
+        }
+        return Ok(Some(blob_at(s, subject + 3 * w)?));
+    }
+    // CTL_CERT_SUBJECT_TYPE 2
+    let Some(b) = block_of(s, subject) else { return Ok(None); };
+    let hash = crate::signed::hash_kind(c.way, c.way + c.way_size);
+    Ok(Some(hash_of(s, b, if hash == 0 { 2 } else { hash })))
+}
+/// Which entry of a trust list has this identifier, and its attributes with the head of their set.
+fn entry_of(c: &Ctl, at: u64, n: u64) -> Option<(u64, u64, u64)> {
+    let (mut p, end, mut i) = (c.entries, c.entries + c.entries_size, 0u64);
+    while p < end {
+        let (0x30, x, xl, next) = tlv(p, end)? else { return None; };
+        let (4, v, vl, rest) = tlv(x, x + xl)? else { return None; };
+        if vl == n && same(v, at, n) { return Some((i, rest, x + xl - rest)); }
+        p = next;
+        i += 1;
+    }
+    None
+}
+fn entry_place<S: Sys>(s: &S, r: u64, i: u64) -> Answer { let t = info(s, r)?; let w = s.word(t); Ok(s.rp(t + 11 * w + 16)? + 4 * w * i) }
+/// CertFindSubjectInCTL: the CTL_ENTRY of a subject.
+pub fn CertFindSubjectInCTL<S: Sys>(s: &S, _encoding: u64, kind: u64, subject: u64, list: u64, _flags: u64) -> Answer {
+    let kind = kind & 0xFFFFFFFF;
+    let Some(r) = list_of(s, list, CTL) else { return fail(s, BAD_PARAMETER); };
+    if kind != 1 && kind != 2 { return fail(s, 0x80070057); }
+    let Some(c) = ctl_of(r) else { return fail(s, NOT_FOUND); };
+    let Some((at, n)) = subject_of(s, &c, kind, subject)? else { return fail(s, NOT_FOUND); };
+    match entry_of(&c, at, n) { Some((i, _, _)) => entry_place(s, r, i), None => fail(s, NOT_FOUND) }
+}
+/// Where a part of a list's DER is in the program's copy of it.
+fn in_context<S: Sys>(s: &S, r: u64, at: u64) -> Answer { let c = context(r); Ok(s.rp(c + s.word(c))? + (at - peek(r + L_DER))) }
+fn give_blob<S: Sys>(s: &S, to: u64, at: u64, n: u64) -> Result<(), Fault> { if to == 0 { return Ok(()); } s.w32(to, n)?; s.wp(to + s.word(to), if n == 0 { 0 } else { at }) }
+/// CertFindSubjectInSortedCTL: whether a list has an identifier, and its attributes as they are encoded, in the list itself.
+/// It serves every trust list, sorted or not.
+pub fn CertFindSubjectInSortedCTL<S: Sys>(s: &S, id: u64, list: u64, _flags: u64, _reserved: u64, out: u64) -> Answer {
+    let Some(r) = list_of(s, list, CTL) else { return fail(s, BAD_PARAMETER); };
+    let (at, n) = blob_at(s, id)?;
+    let Some(c) = ctl_of(r) else { return fail(s, NOT_FOUND); };
+    let Some((_, a, size)) = entry_of(&c, at, n) else { return fail(s, NOT_FOUND); };
+    give_blob(s, out, in_context(s, r, a)?, size)?;
+    Ok(1)
+}
+/// CertEnumSubjectInSortedCTL: the next subject; where the program keeps the place in the list is the number of the next one.
+pub fn CertEnumSubjectInSortedCTL<S: Sys>(s: &S, list: u64, next: u64, id: u64, attributes: u64) -> Answer {
+    let Some(r) = list_of(s, list, CTL) else { return fail(s, BAD_PARAMETER); };
+    let Some(c) = ctl_of(r) else { return fail(s, NOT_FOUND); };
+    let (mut left, mut p, end) = (s.rp(next)?, c.entries, c.entries + c.entries_size);
+    while p < end {
+        let Some((0x30, x, xl, after)) = tlv(p, end) else { break; };
+        if left == 0 {
+            let Some((4, v, vl, rest)) = tlv(x, x + xl) else { break; };
+            give_blob(s, id, in_context(s, r, v)?, vl)?;
+            give_blob(s, attributes, in_context(s, r, rest)?, x + xl - rest)?;
+            s.wp(next, s.rp(next)? + 1)?;
+            return Ok(1);
+        }
+        left -= 1;
+        p = after;
+    }
+    s.wp(next, 0)?;
+    fail(s, NOT_FOUND)
+}
+/// Whether a trust list is for the usages of a CTL_USAGE: exactly those, or among others.
+fn has_usage<S: Sys>(s: &S, c: &Ctl, usage: u64, exactly: bool) -> Result<bool, Fault> {
+    let w = s.word(usage);
+    let (count, list) = (s.r32(usage)?, s.rp(usage + w)?);
+    for i in 0..count {
+        let name = s.rp(list + w * i)?;
+        let n = s.length(name, 1)?;
+        let t = s.span(name, n + 1, READ)?;
+        let (mut p, mut good) = (c.usage, false);
+        while p < c.usage + c.usage_size && !good { let Some((6, o, ol, next)) = tlv(p, c.usage + c.usage_size) else { break; }; good = crate::chains::same_oid(o, ol, t); p = next; }
+        if !good { return Ok(false); }
+    }
+    Ok(!exactly || crate::asn::count_of(c.usage, c.usage + c.usage_size) == Some(count))
+}
+/// CTL_FIND_USAGE_PARA: the size 0, the usages, the name of the list, and its signer, CTL_FIND_NO_SIGNER_PTR -1 for none.
+fn is_for_usage<S: Sys>(s: &S, r: u64, c: &Ctl, p: u64, flags: u64) -> Result<bool, Fault> {
+    if p == 0 { return Ok(true); }
+    let w = s.word(p);
+    let size = s.r32(p)?;
+    if size >= 3 * w && s.r32(p + w)? != 0 && !has_usage(s, c, p + w, flags & 1 != 0)? { return Ok(false); }
+    if size >= 5 * w {
+        let n = s.r32(p + 3 * w)?;
+        // CTL_FIND_NO_LIST_ID_CBDATA: one without a name.
+        if n == 0xFFFFFFFF { if c.id_size != 0 { return Ok(false); } }
+        else if n != 0 { let (at, n) = blob_at(s, p + 3 * w)?; if n != c.id_size || !same(at, c.id, n) { return Ok(false); } }
+    }
+    if size >= 6 * w {
+        let by = s.rp(p + 5 * w)?;
+        let signers = crate::crypt_msg::signer_count(peek(r + L_MESSAGE));
+        if by == if w == 4 { 0xFFFFFFFF } else { !0u64 } { return Ok(signers == 0); }
+        if by != 0 { return crate::crypt_msg::has_signer(s, peek(r + L_MESSAGE), by); }
+    }
+    Ok(true)
+}
+/// CertFindCTLInStore: CTL_FIND_ANY 0, _SHA1_HASH 1, _MD5_HASH 2, _USAGE 3, _SUBJECT 4 and _EXISTING 5.
+pub fn CertFindCTLInStore<S: Sys>(s: &S, h: u64, _encoding: u64, flags: u64, kind: u64, parameter: u64, previous: u64) -> Answer {
+    let Some(mut r) = after(s, h, CTL, previous)? else { return Ok(0); };
+    let kind = kind & 0xFFFFFFFF;
+    let other = if kind == 5 { match list_of(s, parameter, CTL) { Some(x) => x, None => return fail(s, BAD_PARAMETER) } } else { 0 };
+    if kind > 5 { return fail(s, BAD_PARAMETER); }
+    while r != 0 {
+        let Some(c) = ctl_of(r) else { return fail(s, NOT_FOUND); };
+        let good = match kind {
+            0 => true,
+            1 | 2 => { let (at, n) = blob_at(s, parameter)?; let (d, m) = list_hash(s, r, if kind == 1 { 2 } else { 1 }); n == m && same(at, d, n) }
+            3 => is_for_usage(s, r, &c, parameter, flags)?,
+            4 => {
+                // CTL_FIND_SUBJECT_PARA: the size, the usage's, the kind of the subject and the subject.
+                let w = s.word(parameter);
+                is_for_usage(s, r, &c, s.rp(parameter + w)?, flags)? && match subject_of(s, &c, s.r32(parameter + 2 * w)?, s.rp(parameter + 3 * w)?)? { Some((at, n)) => entry_of(&c, at, n).is_some(), None => false }
+            }
+            _ => alike(r, other, CTL),
+        };
+        if good { return found(s, r); }
+        r = peek(r + L_NEXT);
+    }
+    fail(s, NOT_FOUND)
+}
+pub fn list_hash<S: Sys>(s: &S, r: u64, kind: u64) -> (u64, u64) {
+    let ((at, n), to) = (der(r), scratch(s, 64));
+    let size = s.digest(kind, 0, 0, at, n, to);
+    (to, size)
+}
+
+// Revocation.
+
+/// Which entry of a list has a certificate's number, that is a CERT_INFO's with the lowest byte first.
+pub fn revoked_in(c: &Crl, number: u64, n: u64) -> Option<(u64, u64, u64)> {
+    let (mut p, end, mut i) = (c.entries, c.entries + c.entries_size, 0u64);
+    while p < end {
+        let (0x30, x, xl, next) = tlv(p, end)? else { return None; };
+        let (v, vl, when, more, size) = entry_at(x, xl)?;
+        if vl == n {
+            let mut k = 0u64;
+            while k < n && peek8(v + k) == peek8(number + n - 1 - k) { k += 1; }
+            if k == n {
+                // Why, from the extension of the entry, an ENUMERATED: 0 if it doesn't say.
+                let reason = match extension_in(more, size, b"2.5.29.21") { Some((e, 3)) => peek8(e + 2), _ => 0 };
+                return Some((i, when, reason));
+            }
+        }
+        p = next;
+        i += 1;
+    }
+    None
+}
+/// CertFindCertificateInCRL: whether it could be looked up, and the CRL_ENTRY or null.
+pub fn CertFindCertificateInCRL<S: Sys>(s: &S, certificate: u64, list: u64, _flags: u64, _reserved: u64, out: u64) -> Answer {
+    let (Some(b), Some(r)) = (block_of(s, certificate), list_of(s, list, CRL)) else { return fail(s, BAD_PARAMETER); };
+    let Some(c) = crl_of(r) else { return fail(s, BAD_PARAMETER); };
+    let i = b + INFO;
+    let e = match revoked_in(&c, peek(i + 16), peek32(i + 8)) {
+        Some((k, _, _)) => { let t = info(s, r)?; let w = s.word(t); s.rp(t + 7 * w + 16)? + (4 * w + 8) * k }
+        None => 0,
+    };
+    s.wp(out, e)?;
+    Ok(1)
+}
+/// CertVerifyCRLRevocation: whether none of the CRL_INFOs has the number of a CERT_INFO.
+pub fn CertVerifyCRLRevocation<S: Sys>(s: &S, _encoding: u64, id: u64, count: u64, lists: u64) -> Answer {
+    let w = s.word(id);
+    let (number, n) = blob_at(s, id + w)?;
+    for i in 0..count & 0xFFFFFFFF {
+        let t = s.rp(lists + s.word(lists) * i)?;
+        let w = s.word(t);
+        let (many, first) = (s.r32(t + 6 * w + 16)?, s.rp(t + 7 * w + 16)?);
+        for k in 0..many { let (at, m) = blob_at(s, first + (4 * w + 8) * k)?; if m == n && same(at, number, n) { return Ok(0); } }
+    }
+    Ok(1)
+}
+pub fn CertVerifyCRLTimeValidity<S: Sys>(s: &S, time: u64, info: u64) -> Answer {
+    let now = if time != 0 { s.r64(time)? } else { s.now() };
+    let p = s.span(info + 6 * s.word(info), 16, READ)?;
+    Ok(timely(peek(p), peek(p + 8), now))
+}
+/// Whether two lists of names, contents of GeneralNames, have one in common.
+fn share_name(a: u64, n: u64, b: u64, m: u64) -> bool {
+    let mut p = a;
+    while p < a + n {
+        let Some((_, _, _, next)) = tlv(p, a + n) else { return false; };
+        let mut q = b;
+        while q < b + m {
+            let Some((_, _, _, after)) = tlv(q, b + m) else { return false; };
+            if after - q == next - p && same(p, q, next - p) { return true; }
+            q = after;
+        }
+        p = next;
+    }
+    false
+}
+/// The fullName of a DistributionPointName, whose [0] is around [0].
+fn full_name(at: u64, n: u64) -> Option<(u64, u64)> { let (0xA0, c, l, _) = tlv(at, at + n)? else { return None; }; Some((c, l)) }
+/// Whether a revocation list is one that has to know of a certificate: by the extension IssuingDistributionPoint of RFC 5280, 5.2.5,
+/// which says of which certificates it is and where it is published.
+fn covers(c: &Crl, block: u64) -> bool {
+    let Some((v, n)) = extension_in(c.more, c.more_size, b"2.5.29.28") else { return names_issuer(c, block); };
+    let Some((0x30, i, l, _)) = tlv(v, v + n) else { return false; };
+    let authority = match extension(block, b"2.5.29.19") { Some((b, m, _)) => match tlv(b, b + m) { Some((0x30, x, xl, _)) => match tlv(x, x + xl) { Some((1, y, 1, _)) => peek8(y) != 0, _ => false }, _ => false }, None => false };
+    let (mut p, mut indirect) = (i, false);
+    while p < i + l {
+        let Some((tag, x, xl, next)) = tlv(p, i + l) else { return false; };
+        let yes = xl == 1 && peek8(x) != 0;
+        // onlyContainsUserCerts, onlyContainsCACerts, indirectCRL, onlyContainsAttributeCerts
+        if tag == 0x81 && yes && authority || tag == 0x82 && yes && !authority || tag == 0x85 && yes { return false; }
+        if tag == 0x84 { indirect = yes; }
+        if tag == 0xA0 {
+            if let Some((name, size)) = full_name(x, xl) {
+                // One of the certificate's own distribution points has to be this one.
+                let Some((d, dl, _)) = extension(block, b"2.5.29.31") else { return false; };
+                let Some((0x30, d, dl, _)) = tlv(d, d + dl) else { return false; };
+                let (mut q, mut good) = (d, false);
+                while q < d + dl && !good {
+                    let Some((0x30, e, el, after)) = tlv(q, d + dl) else { return false; };
+                    if let Some((0xA0, f, fl, _)) = tlv(e, e + el) { if let Some((g, gl)) = full_name(f, fl) { good = share_name(name, size, g, gl); } }
+                    q = after;
+                }
+                if !good { return false; }
+            }
+        }
+        p = next;
+    }
+    indirect || names_issuer(c, block)
+}
+pub fn CertIsValidCRLForCertificate<S: Sys>(s: &S, certificate: u64, list: u64, _flags: u64, _reserved: u64) -> Answer {
+    let (Some(b), Some(r)) = (block_of(s, certificate), list_of(s, list, CRL)) else { return fail(s, BAD_PARAMETER); };
+    Ok(match crl_of(r) { Some(c) => if covers(&c, b) { 1 } else { 0 }, None => 0 })
+}
+/// What the lists of a store say of a certificate that `issuer` made: None if no list of its is there, or whether it is revoked, when
+/// and why, and until when the list holds. The base list and one of changes count alike, but for an entry that takes one back.
+pub fn status_in<S: Sys>(s: &S, st: u64, block: u64, issuer: u64, now: u64) -> Option<(bool, u64, u64, u64, bool)> {
+    let i = block + INFO;
+    let (mut r, mut any) = (first_list(st, CRL), None);
+    while r != 0 {
+        if let Some(c) = crl_of(r) {
+            if covers(&c, block) && is_by(s, r, issuer, 2) {
+                let old = timely(c.this, c.next, now) != 0;
+                match revoked_in(&c, peek(i + 16), peek32(i + 8)) {
+                    // removeFromCRL 8
+                    Some((_, when, reason)) => if reason != 8 { return Some((true, when, reason, c.next, old)); },
+                    None => {}
+                }
+                any = Some((false, 0, 0, c.next, old));
+            }
+        }
+        r = peek(r + L_NEXT);
+    }
+    any
+}
+
+// Properties.
+
+/// The hashes of a list, and what a program set.
+fn get_property<S: Sys>(s: &S, c: u64, kind: u64, id: u64, to: u64, size: u64) -> Answer {
+    let Some(r) = list_of(s, c, kind) else { return fail(s, BAD_PARAMETER); };
+    let id = id & 0xFFFFFFFF;
+    let hash = match id { 3 => 2, 4 => 1, 107 => 3, _ => 0 };
+    if hash != 0 { let (d, n) = list_hash(s, r, hash); return give_bytes(s, d, n, to, size); }
+    if id == 14 { let v = scratch(s, 4); poke32(v, if peek(r + L_STORE) == 0 { 0 } else { 1 }); return give_bytes(s, v, 4, to, size); }
+    let p = property(s, r, id);
+    if p == 0 { return fail(s, NOT_FOUND); }
+    give_bytes(s, p + P_BYTES, peek(p + P_SIZE), to, size)
+}
+pub fn CertGetCRLContextProperty<S: Sys>(s: &S, c: u64, id: u64, to: u64, size: u64) -> Answer { get_property(s, c, CRL, id, to, size) }
+pub fn CertGetCTLContextProperty<S: Sys>(s: &S, c: u64, id: u64, to: u64, size: u64) -> Answer { get_property(s, c, CTL, id, to, size) }
+fn put_property<S: Sys>(s: &S, c: u64, kind: u64, id: u64, data: u64) -> Answer {
+    let Some(r) = list_of(s, c, kind) else { return fail(s, BAD_PARAMETER); };
+    let id = id & 0xFFFFFFFF;
+    if id == 0 || id > 0xFFFF { return fail(s, 0x80070057); }
+    if data == 0 { dropped(s, r, id); } else { let (at, n) = blob_at(s, data)?; set_property(s, r, id, at, n); }
+    if let Some(st) = store_of(s, peek(r + L_STORE)) { crate::certs_stores::saved(s, st, kind, r); }
+    Ok(1)
+}
+pub fn CertSetCRLContextProperty<S: Sys>(s: &S, c: u64, id: u64, _flags: u64, data: u64) -> Answer { put_property(s, c, CRL, id, data) }
+pub fn CertSetCTLContextProperty<S: Sys>(s: &S, c: u64, id: u64, _flags: u64, data: u64) -> Answer { put_property(s, c, CTL, id, data) }
+/// The next property's number after one, 0 for the last. A key's name and its handle are CERT_KEY_PROV_INFO_PROP_ID 2.
+fn next_property<S: Sys>(s: &S, what: u64, id: u64) -> u64 {
+    let (mut p, mut best, id) = (peek(kept(s, PROPERTIES)), 0u64, id & 0xFFFFFFFF);
+    while p != 0 {
+        if peek(p + 8) == what {
+            let mut k = peek(p + 16);
+            if k == crate::certs_facts::KEY_FACTS { k = 2; }
+            if k > id && k < 0x10000 && (best == 0 || k < best) { best = k; }
+        }
+        p = peek(p);
+    }
+    best
+}
+pub fn CertEnumCertificateContextProperties<S: Sys>(s: &S, c: u64, id: u64) -> Answer { match block_of(s, c) { Some(b) => Ok(next_property(s, b, id)), None => fail(s, BAD_PARAMETER) } }
+pub fn CertEnumCRLContextProperties<S: Sys>(s: &S, c: u64, id: u64) -> Answer { match list_of(s, c, CRL) { Some(r) => Ok(next_property(s, r, id)), None => fail(s, BAD_PARAMETER) } }
+pub fn CertEnumCTLContextProperties<S: Sys>(s: &S, c: u64, id: u64) -> Answer { match list_of(s, c, CTL) { Some(r) => Ok(next_property(s, r, id)), None => fail(s, BAD_PARAMETER) } }
+
+// A trust list's entry from a certificate's properties and back: the subject is its SHA-1 hash, and each property is an attribute whose
+// OID ends with its number and whose value is an OCTET STRING.
+
+const PREFIX: &[u8] = b"1.3.6.1.4.1.311.10.11.";
+/// CertCreateCTLEntryFromCertificateContextProperties. CTL_ENTRY_FROM_PROP_CHAIN_FLAG 1 is for a property that Mast's certificates don't have.
+pub fn CertCreateCTLEntryFromCertificateContextProperties<S: Sys>(s: &S, c: u64, count: u64, attributes: u64, _flags: u64, _reserved: u64, to: u64, size: u64) -> Answer {
+    let Some(b) = block_of(s, c) else { return fail(s, BAD_PARAMETER); };
+    let room = s.r32(size)?;
+    let mut m = Image::new(s);
+    let w = m.word;
+    m.room(4 * w);
+    let (h, n) = hash_of(s, b, 2);
+    m.blob(0, h, n);
+    let (mut many, mut id) = (count & 0xFFFFFFFF, 0u64);
+    loop { id = next_property(s, b, id); if id == 0 { break; } if property(s, b, id) != 0 { many += 1; } }
+    let list = m.room(3 * w * many);
+    m.number(2 * w, many);
+    if many != 0 { m.point(3 * w, list); }
+    let mut a = list;
+    for i in 0..count & 0xFFFFFFFF {
+        let from = attributes + 3 * s.word(attributes) * i;
+        let v = s.word(from);
+        let name = s.rp(from)?;
+        let n = s.length(name, 1)? + 1;
+        m.bytes(a, s.span(name, n, READ)?, n);
+        let (values, first) = (s.r32(from + v)?, s.rp(from + 2 * v)?);
+        let place = m.room(2 * w * values);
+        m.number(a + w, values);
+        m.point(a + 2 * w, place);
+        for k in 0..values { let (at, n) = blob_at(s, first + 2 * v * k)?; m.blob(place + 2 * w * k, at, n); }
+        a += 3 * w;
+    }
+    loop {
+        id = next_property(s, b, id);
+        if id == 0 { break; }
+        let p = property(s, b, id);
+        if p == 0 { continue; }
+        let mut name = Buffer::new(s);
+        name.text(PREFIX);
+        name.number(id, false);
+        name.byte(0);
+        m.bytes(a, name.at, name.size);
+        let mut v = Buffer::new(s);
+        crate::cng::put_part(&mut v, 4, p + P_BYTES, peek(p + P_SIZE));
+        let place = m.room(2 * w);
+        m.number(a + w, 1);
+        m.point(a + 2 * w, place);
+        m.blob(place, v.at, v.size);
+        a += 3 * w;
+    }
+    s.w32(size, m.b.size)?;
+    if to == 0 { return Ok(1); }
+    if room < m.b.size { return fail(s, 234); }
+    m.give(to)?;
+    Ok(1)
+}
+/// CertSetCertificateContextPropertiesFromCTLEntry: the properties that an entry has for a certificate.
+pub fn CertSetCertificateContextPropertiesFromCTLEntry<S: Sys>(s: &S, c: u64, entry: u64, _flags: u64) -> Answer {
+    let Some(b) = block_of(s, c) else { return fail(s, BAD_PARAMETER); };
+    let w = s.word(entry);
+    let (id, n) = blob_at(s, entry)?;
+    let (h, m) = hash_of(s, b, 2);
+    if n != m || !same(id, h, n) { return fail(s, 0x80070057); }
+    let (count, list) = (s.r32(entry + 2 * w)?, s.rp(entry + 3 * w)?);
+    for i in 0..count {
+        let a = list + 3 * w * i;
+        let name = crate::k_base::narrow_in(s, s.rp(a)?)?;
+        if !name.starts(PREFIX) || s.r32(a + w)? == 0 { continue; }
+        let (mut number, mut k) = (0u64, PREFIX.len() as u64);
+        while k < name.count && name.get(k) >= 48 && name.get(k) <= 57 && number < 0x10000 { number = 10 * number + name.get(k) - 48; k += 1; }
+        if k != name.count || number == 0 || number > 0xFFFF { continue; }
+        let (at, n) = blob_at(s, s.rp(a + 2 * w)?)?;
+        let Some((4, v, vl, _)) = tlv(at, at + n) else { return fail(s, BAD_TAG); };
+        set_property(s, b, number, v, vl);
+    }
+    Ok(1)
+}

@@ -140,6 +140,33 @@ pub fn CryptHashCertificate2<S: Sys>(s: &S, name: u64, _flags: u64, _reserved: u
     let m = s.digest(kind, 0, 0, p, n, h);
     give_bytes(s, h, m, to, size)
 }
+/// The same with a CALG_ number. Its default is SHA-1.
+pub fn CryptHashCertificate<S: Sys>(s: &S, _provider: u64, algorithm: u64, _flags: u64, from: u64, n: u64, to: u64, size: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let p = if n == 0 { scratch(s, 8) } else { s.span(from, n, READ)? };
+    hashed(s, if algorithm & 0xFFFFFFFF == 0 { 0x8004 } else { algorithm }, p, n, to, size)
+}
+fn hashed<S: Sys>(s: &S, algorithm: u64, p: u64, n: u64, to: u64, size: u64) -> Answer {
+    let kind = crate::advapi::digest_kind(algorithm & 0xFFFFFFFF);
+    if kind == 0 { return fail(s, 0x80090008); }
+    let h = scratch(s, 64);
+    let m = s.digest(kind, 0, 0, p, n, h);
+    give_bytes(s, h, m, to, size)
+}
+/// CryptHashPublicKeyInfo: the hash of the key as X.509 has it. Its default is MD5.
+pub fn CryptHashPublicKeyInfo<S: Sys>(s: &S, _provider: u64, algorithm: u64, _flags: u64, _encoding: u64, info: u64, to: u64, size: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    if info == 0 || !asn::encode(s, &mut b, 8, info)? { return fail(s, 0x80093100); }
+    hashed(s, if algorithm & 0xFFFFFFFF == 0 { 0x8003 } else { algorithm }, b.at, b.size, to, size)
+}
+/// CertComparePublicKeyInfo: whether two keys are the same.
+pub fn CertComparePublicKeyInfo<S: Sys>(s: &S, _encoding: u64, one: u64, two: u64) -> Answer {
+    let (mut a, mut b) = (Buffer::new(s), Buffer::new(s));
+    if !asn::encode(s, &mut a, 8, one)? || !asn::encode(s, &mut b, 8, two)? || a.size != b.size { return Ok(0); }
+    let mut i = 0u64;
+    while i < a.size { if peek8(a.at + i) != peek8(b.at + i) { return Ok(0); } i += 1; }
+    Ok(1)
+}
 
 // Self-signed certificates.
 
@@ -259,7 +286,7 @@ pub fn CryptAcquireCertificatePrivateKey<S: Sys>(s: &S, context: u64, flags: u64
     Ok(1)
 }
 /// Whether a key is the one whose public half a certificate has.
-fn belongs<S: Sys>(s: &S, block: u64, k: u64) -> bool {
+pub fn belongs<S: Sys>(s: &S, block: u64, k: u64) -> bool {
     let Some((_, _, at, n)) = cng::public_of(s, k) else { return false; };
     let info = block + INFO;
     let (have, size) = (peek(info + 128), peek32(info + 120));
@@ -270,7 +297,7 @@ pub fn told<S: Sys>(s: &S, block: u64, id: u64, data: u64) -> Result<(), Fault> 
     if id == 2 {
         let c = s.rp(data)?;
         if c != 0 { let w = s.wide(c)?; set_property(s, block, KEY_NAME, w.at, 2 * w.count); }
-        return Ok(());
+        return crate::certs_facts::note_facts(s, block, data);
     }
     let h = if id == 5 { handle(s, data + s.word(data))? } else if s.narrow() { crate::narrow::handle_in(s, data) } else { data };
     if cng::knows(s, h) { let k = cng::copy_of(s, h); if k != 0 { give_key(s, block, k); } }
@@ -330,9 +357,9 @@ fn small(at: u64, end: u64) -> Option<(u64, u64)> {
     Some((v, next))
 }
 /// The password in both forms: as UTF-16 with the highest byte first and a zero after it, and as UTF-8.
-struct Password { big: (u64, u64), plain: (u64, u64) }
+pub struct Password { pub big: (u64, u64), pub plain: (u64, u64) }
 /// Opens what was encrypted by an AlgorithmIdentifier's content: the text's place and size. None if it can't be.
-fn open<S: Sys>(s: &S, algorithm: u64, end: u64, w: &Password, from: u64, n: u64) -> Option<(u64, u64)> {
+pub fn open<S: Sys>(s: &S, algorithm: u64, end: u64, w: &Password, from: u64, n: u64) -> Option<(u64, u64)> {
     let (6, o, ol, next) = tlv(algorithm, end)? else { return None; };
     let (0x30, c, l, _) = tlv(next, end)? else { return None; };
     let (key, vector) = (scratch(s, 32), scratch(s, 16));
@@ -396,7 +423,7 @@ fn open<S: Sys>(s: &S, algorithm: u64, end: u64, w: &Password, from: u64, n: u64
     Some((to, n - pad))
 }
 /// A private key of cng's from a PrivateKeyInfo.
-fn key_from<S: Sys>(s: &S, at: u64, n: u64) -> Option<u64> {
+pub fn key_from<S: Sys>(s: &S, at: u64, n: u64) -> Option<u64> {
     let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
     let (_, next) = small(c, c + l)?;
     let (0x30, a, al, next) = tlv(next, c + l)? else { return None; };
@@ -472,7 +499,7 @@ fn sealed<S: Sys>(s: &S, at: u64, end: u64, data: u64, n: u64, w: &Password) -> 
     Some(got == vl && same(h, v, vl))
 }
 /// What is in a file: Err with what is wrong.
-fn read<S: Sys>(s: &S, at: u64, n: u64, store: u64, w: &Password, bare: &Password, keys: &mut Buffer<S>) -> Option<Result<(), u64>> {
+pub fn read<S: Sys>(s: &S, at: u64, n: u64, store: u64, w: &Password, bare: &Password, keys: &mut Buffer<S>) -> Option<Result<(), u64>> {
     let (0x30, c, l, _) = tlv(at, at + n)? else { return None; };
     let (version, next) = small(c, c + l)?;
     if version != 3 { return None; }

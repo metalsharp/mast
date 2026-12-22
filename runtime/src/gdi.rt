@@ -86,7 +86,10 @@ const M_BLUE: u64 = 112;
 const M_HEADER: u64 = 120;
 const M_DC: u64 = 128;
 const M_SECTION: u64 = 136;
-const M_SIZE: u64 = 144;
+/// Whose the guest's bits are: 0, the bitmap's own; 1, the program's; else the view of a section that they are in.
+const M_VIEW: u64 = 144;
+const M_OFFSET: u64 = 152;
+const M_SIZE: u64 = 160;
 // A region: its region of `region`.
 const R_REGION: u64 = 24;
 const R_SIZE: u64 = 32;
@@ -356,6 +359,7 @@ fn defaults(d: u64) {
 /// A DC for a window: of its client area or the whole window, with the flags of GetDCEx: DCX_WINDOW 1,
 /// DCX_CLIPCHILDREN 8, DCX_CLIPSIBLINGS 0x10.
 pub fn window_dc<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64 {
+    if crate::foreign::some(s) { crate::foreign::prepare(s, w); }
     let (h, d) = new_dc(s, if whole { DC_WINDOW } else { DC_CLIENT }, w);
     let mut f = 0u64;
     if clip_children { f |= DF_CLIP_CHILDREN; }
@@ -407,6 +411,7 @@ pub fn release<S: Sys>(s: &S, h: u64) -> bool {
         return true;
     }
     free_dc(s, h, d);
+    crate::foreign::shown(s);
     true
 }
 fn free_dc<S: Sys>(s: &S, h: u64, d: u64) {
@@ -458,6 +463,7 @@ fn target<S: Sys>(s: &S, d: u64) -> Option<u64> {
     }
     let w = peek(d + D_WINDOW);
     if w == 0 || kind == DC_SCREEN { return None; }
+    if crate::foreign::some(s) && !crate::foreign::before_drawing(s, w) { return None; }
     let (ox, oy, top) = window::surface_origin(s, w);
     let pixels = peek(top + W_PIXELS);
     if pixels == 0 { return None; }
@@ -513,9 +519,9 @@ fn done<S: Sys>(s: &S, d: u64) {
 fn bitmap_pixels(b: u64) -> (u64, u64) {
     let dib = peek(b + M_DIB);
     if dib != 0 && peek(b + M_DEPTH) == 32 && peek(b + M_RED) == 0 {
-        let w = peek(b + M_WIDTH);
-        if peek(b + M_DIB_TOP) != 0 { return (dib, 4 * w); }
-        return (dib + 4 * w * (peek(b + M_HEIGHT) - 1), (0u64).wrapping_sub(4 * w));
+        let stride = peek(b + M_DIB_STRIDE);
+        if peek(b + M_DIB_TOP) != 0 { return (dib, stride); }
+        return (dib + stride * (peek(b + M_HEIGHT) - 1), (0u64).wrapping_sub(stride));
     }
     (peek(b + M_PIXELS), 4 * peek(b + M_WIDTH))
 }
@@ -794,7 +800,11 @@ pub fn DeleteObject<S: Sys>(s: &S, h: u64) -> Answer {
             if peek(o + M_TABLE) != 0 { give_back(peek(o + M_TABLE)); }
             if peek(o + M_HEADER) != 0 { give_back(peek(o + M_HEADER)); }
             let dib = peek(o + M_DIB);
-            if dib != 0 && peek(o + M_SECTION) == 0 { let _ = crate::heap::free(s, s.p(HEAP), dib); }
+            match peek(o + M_VIEW) {
+                0 => { if dib != 0 { let _ = crate::heap::free(s, s.p(HEAP), dib); } }
+                1 => {}
+                view => { let _ = crate::vm::drop_view(s, view); }
+            }
         }
         OBJ_REGION => region::free(peek(o + R_REGION)),
         OBJ_PAL => give_back(peek(o + L_ENTRIES)),
@@ -840,8 +850,8 @@ fn get_object<S: Sys>(s: &S, h: u64, size: u64, to: u64, narrow: bool) -> Answer
                 crate::layout::put_word(b + bits, word, peek(o + M_DIB));
                 copy(b + head, peek(o + M_HEADER), 40);
                 poke32(b + head + 40, peek(o + M_RED)); poke32(b + head + 44, peek(o + M_GREEN)); poke32(b + head + 48, peek(o + M_BLUE));
-                if thin { poke32(b + 76, crate::narrow::handle_out(s, peek(o + M_SECTION))); if size >= 84 { 84 } else { 24 } }
-                else { poke(b + 88, peek(o + M_SECTION)); if size >= 104 { 104 } else { 32 } }
+                if thin { poke32(b + 76, crate::narrow::handle_out(s, peek(o + M_SECTION))); poke32(b + 80, peek(o + M_OFFSET)); if size >= 84 { 84 } else { 24 } }
+                else { poke(b + 88, peek(o + M_SECTION)); poke32(b + 96, peek(o + M_OFFSET)); if size >= 104 { 104 } else { 32 } }
             } else if thin { 24 } else { 32 }
         }
         OBJ_PAL => { poke16(b, peek(o + L_COUNT)); 2 }
@@ -2448,10 +2458,17 @@ pub fn CreateDIBSection<S: Sys>(s: &S, _dc: u64, at: u64, usage: u64, bits_to: u
     if w == 0 || rows == 0 || w > 0x10000 || rows > 0x10000 || info.compression == 1 || info.compression == 2 { return crate::k_base::fail(s, 87); }
     let stride = dib_stride(w, info.depth);
     let size = stride * rows;
-    // Partial: a section of the program's isn't used; the bits are the runtime's memory of the guest's.
-    let _ = (section, offset);
-    let own = true;
-    let dib = crate::heap::allocate(s, s.p(HEAP), size, true);
+    let offset = offset & 0xFFFFFFFF;
+    // The bits are in the program's section, which others may have too, or in memory of the bitmap's own. A view starts
+    // at 64 KB.
+    let (dib, view) = if section != 0 {
+        if offset & 3 != 0 { return crate::k_base::fail(s, 87); }
+        let before = offset & 0xFFFF;
+        // FILE_MAP_WRITE and FILE_MAP_READ.
+        let view = crate::k_base::MapViewOfFile(s, section, 6, 0, offset - before, before + size)?;
+        if view == 0 { return Ok(0); }
+        (view + before, view)
+    } else { (crate::heap::allocate(s, s.p(HEAP), size, true), 0) };
     if dib == 0 { return crate::k_base::fail(s, 8); }
     let o = keep(M_SIZE);
     poke(o + O_TYPE, OBJ_BITMAP);
@@ -2464,10 +2481,69 @@ pub fn CreateDIBSection<S: Sys>(s: &S, _dc: u64, at: u64, usage: u64, bits_to: u
     poke32(header, 40);
     poke32(header + 20, size);
     poke(o + M_HEADER, header);
-    if !own { poke(o + M_SECTION, section); }
+    poke(o + M_SECTION, section); poke(o + M_OFFSET, if section != 0 { offset } else { 0 }); poke(o + M_VIEW, view);
     if !direct(o) { poke(o + M_PIXELS, keep(4 * w * rows + 4)); }
     s.want64(bits_to, dib)?;
     Ok(insert(s, o))
+}
+/// D3DKMT_CREATEDCFROMMEMORY: a DC that draws in the caller's memory, rows from the top, `pitch` bytes each. Direct3D's
+/// surfaces give their DCs so. pMemory, Format, Width, Height, Pitch, hDeviceDc, pColorTable, then hDc and hBitmap for it.
+pub fn D3DKMTCreateDCFromMemory<S: Sys>(s: &S, at: u64) -> Answer {
+    const INVALID: u64 = 0xC000000D;
+    ready(s);
+    if at == 0 { return Ok(INVALID); }
+    let word = s.word(at);
+    let (bits, format, w, h, pitch) = (s.rp(at)?, s.r32(at + word)?, s.r32(at + word + 4)?, s.r32(at + word + 8)?, s.r32(at + word + 12)?);
+    let next = at + word + 16;
+    let (device, colors) = (s.rp(next)?, s.rp(next + word)?);
+    // D3DDDIFMT_R8G8B8 20, A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4 30, P8 41.
+    let (depth, red, green, blue) = match format {
+        20 => (24u64, 0u64, 0u64, 0u64),
+        21 | 22 => (32, 0, 0, 0),
+        23 => (16, 0xF800, 0x7E0, 0x1F),
+        24 | 25 => (16, 0x7C00, 0x3E0, 0x1F),
+        26 | 30 => (16, 0xF00, 0xF0, 0xF),
+        41 => (8, 0, 0, 0),
+        _ => return Ok(INVALID),
+    };
+    if bits == 0 || w == 0 || h == 0 || w > 0x10000 || h > 0x10000 || pitch & 3 != 0 || pitch < dib_stride(w, depth) || dc_of(s, device) == 0 { return Ok(INVALID); }
+    let _ = s.span(bits, pitch * h, WRITE)?;
+    let o = keep(M_SIZE);
+    poke(o + O_TYPE, OBJ_BITMAP);
+    poke(o + M_WIDTH, w); poke(o + M_HEIGHT, h); poke(o + M_DEPTH, depth);
+    poke(o + M_DIB, bits); poke(o + M_DIB_STRIDE, pitch); poke(o + M_DIB_TOP, 1); poke(o + M_VIEW, 1);
+    poke(o + M_RED, red); poke(o + M_GREEN, green); poke(o + M_BLUE, blue);
+    if depth == 8 {
+        // PALETTEENTRY has red first, a DIB's table blue; without one, all are black.
+        let t = keep(1024);
+        if colors != 0 {
+            let from = s.span(colors, 1024, READ)?;
+            let mut i = 0u64;
+            while i < 256 { let c = peek32(from + 4 * i); poke32(t + 4 * i, (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16) & 0xFF); i += 1; }
+        }
+        poke(o + M_TABLE, t); poke(o + M_COLORS, 256);
+    }
+    let header = keep(40);
+    poke32(header, 40); poke32(header + 4, w); poke32(header + 8, 0u64.wrapping_sub(h)); poke16(header + 12, 1); poke16(header + 14, depth);
+    poke32(header + 20, pitch * h);
+    if red != 0 { poke32(header + 16, 3); }
+    poke(o + M_HEADER, header);
+    if !direct(o) { poke(o + M_PIXELS, keep(4 * w * h + 4)); }
+    let bitmap = insert(s, o);
+    let dc = CreateCompatibleDC(s, 0)?;
+    let _ = SelectObject(s, dc, bitmap)?;
+    s.wp(next + 2 * word, dc)?;
+    s.wp(next + 3 * word, bitmap)?;
+    Ok(0)
+}
+/// D3DKMT_DESTROYDCFROMMEMORY: hDc and hBitmap. The memory stays the caller's.
+pub fn D3DKMTDestroyDCFromMemory<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(0xC000000D); }
+    let (dc, bitmap) = (s.rp(at)?, s.rp(at + s.word(at))?);
+    if dc_of(s, dc) == 0 || of_type(s, bitmap, OBJ_BITMAP) == 0 { return Ok(0xC000000D); }
+    let _ = DeleteDC(s, dc)?;
+    let _ = DeleteObject(s, bitmap)?;
+    Ok(0)
 }
 /// CreateDIBitmap: a bitmap of the screen's kind, with CBM_INIT 4 its bits from the DIB.
 pub fn CreateDIBitmap<S: Sys>(s: &S, dc: u64, header: u64, init: u64, bits: u64, info: u64, usage: u64) -> Answer {
@@ -2738,7 +2814,7 @@ pub fn GetNearestPaletteIndex<S: Sys>(s: &S, pal: u64, color: u64) -> Answer {
     Ok(best)
 }
 pub fn UnrealizeObject<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn GdiFlush<S: Sys>(_s: &S) -> Answer { Ok(1) }
+pub fn GdiFlush<S: Sys>(s: &S) -> Answer { crate::foreign::shown(s); Ok(1) }
 pub fn GdiSetBatchLimit<S: Sys>(_s: &S, _n: u64) -> Answer { Ok(1) }
 pub fn GdiGetBatchLimit<S: Sys>(_s: &S) -> Answer { Ok(1) }
 

@@ -1,0 +1,496 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's enumerations of what the locale has: formats of dates and times, calendars, languages, code pages and
+//! places; and the lesser functions of national language support. The locale is en-US, as in `k_text`.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, maybe_wide, put_narrow, put_wide};
+use crate::k_memory::{free_guest, guest_narrow, guest_wide};
+use crate::k_text;
+use crate::own::{Buffer, Wide, ascii, copy, fill};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const ERROR_FLAGS: u64 = 1004;
+const ERROR_ROOM: u64 = 122;
+/// GetNLSVersion's: the sorting version of Windows 10.
+const SORTING: u64 = 0x00060305;
+
+// Tells a callback a text of the program's, and what comes after it. It gives whether to go on.
+fn tell<S: Sys>(s: &S, function: u64, w: Wide, narrow: bool, after: &[u64]) -> Result<bool, Fault> {
+    let at = if narrow { guest_narrow(s, w)? } else { guest_wide(s, w)? };
+    if at == 0 { return Ok(false); }
+    let r = if after.len() == 0 { s.call(function, &[at]) } else if after.len() == 1 { s.call(function, &[at, after[0]]) } else if after.len() == 2 { s.call(function, &[at, after[0], after[1]]) } else { s.call(function, &[at, after[0], after[1], after[2]]) };
+    free_guest(s, at);
+    Ok(r? & 0xFFFFFFFF != 0)
+}
+fn known<S: Sys>(s: &S, name: u64) -> Result<bool, Fault> {
+    if name == 0 { return Ok(true); }
+    let w = s.wide(name)?;
+    Ok(w.count == 0 || w.is(b"en-US") || w.is(b"en") || w.is(b"!x-sys-default-locale"))
+}
+fn known_id(id: u64) -> bool { let id = id & 0xFFFFFFFF; id == 0 || id == 0x400 || id == 0x800 || id == 0x7F || id == 0x1000 || id == 0x409 }
+
+// Times and dates.
+
+const LONG_TIMES: [&[u8]; 4] = [b"h:mm:ss tt", b"hh:mm:ss tt", b"H:mm:ss", b"HH:mm:ss"];
+const SHORT_TIMES: [&[u8]; 4] = [b"h:mm tt", b"hh:mm tt", b"H:mm", b"HH:mm"];
+const SHORT_DATES: [&[u8]; 7] = [b"M/d/yyyy", b"M/d/yy", b"MM/dd/yy", b"MM/dd/yyyy", b"yy/MM/dd", b"yyyy-MM-dd", b"dd-MMM-yy"];
+const LONG_DATES: [&[u8]; 4] = [b"dddd, MMMM d, yyyy", b"MMMM d, yyyy", b"dddd, d MMMM, yyyy", b"d MMMM, yyyy"];
+
+fn times<S: Sys>(s: &S, function: u64, flags: u64, narrow: bool, after: &[u64]) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    // TIME_NOSECONDS 2, LOCALE_USE_CP_ACP 0x40000000.
+    let flags = flags & 0xFFFFFFFF;
+    if flags & !0x40000002 != 0 { return fail(s, ERROR_FLAGS); }
+    let mut i = 0u64;
+    while i < 4 {
+        let w = ascii(s, if flags & 2 != 0 { SHORT_TIMES[i as usize] } else { LONG_TIMES[i as usize] });
+        if !tell(s, function, w, narrow, after)? { break; }
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn EnumTimeFormatsW<S: Sys>(s: &S, function: u64, locale: u64, flags: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } times(s, function, flags, false, &[]) }
+pub fn EnumTimeFormatsA<S: Sys>(s: &S, function: u64, locale: u64, flags: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } times(s, function, flags, true, &[]) }
+pub fn EnumTimeFormatsEx<S: Sys>(s: &S, function: u64, locale: u64, flags: u64, data: u64) -> Answer { if !known(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); } times(s, function, flags, false, &[data]) }
+
+fn dates<S: Sys>(s: &S, function: u64, flags: u64, narrow: bool, after: &[u64]) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    // One of DATE_SHORTDATE 1, DATE_LONGDATE 2, DATE_YEARMONTH 8 and DATE_MONTHDAY 0x80, or none for the short ones.
+    let kind = flags & 0xBFFFFFFF;
+    let count = match kind { 0 | 1 => 7, 2 => 4, 8 | 0x80 => 1, _ => return fail(s, ERROR_FLAGS) };
+    let mut i = 0u64;
+    while i < count {
+        let w = ascii(s, match kind { 2 => LONG_DATES[i as usize], 8 => b"MMMM yyyy", 0x80 => b"MMMM d", _ => SHORT_DATES[i as usize] });
+        if !tell(s, function, w, narrow, after)? { break; }
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn EnumDateFormatsW<S: Sys>(s: &S, function: u64, locale: u64, flags: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } dates(s, function, flags, false, &[]) }
+pub fn EnumDateFormatsA<S: Sys>(s: &S, function: u64, locale: u64, flags: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } dates(s, function, flags, true, &[]) }
+// The Ex forms tell the calendar too: CAL_GREGORIAN, 1.
+pub fn EnumDateFormatsExW<S: Sys>(s: &S, function: u64, locale: u64, flags: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } dates(s, function, flags, false, &[1]) }
+pub fn EnumDateFormatsExA<S: Sys>(s: &S, function: u64, locale: u64, flags: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } dates(s, function, flags, true, &[1]) }
+pub fn EnumDateFormatsExEx<S: Sys>(s: &S, function: u64, locale: u64, flags: u64, data: u64) -> Answer { if !known(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); } dates(s, function, flags, false, &[1, data]) }
+
+// Calendars: CAL_GREGORIAN 1 and CAL_GREGORIAN_US 2.
+
+/// What CAL_ constant `what` is of the calendar. The days begin with Monday; the thirteenth month has no name.
+fn calendar_fact<S: Sys>(s: &S, what: u64) -> Option<Wide> {
+    if what >= 7 && what <= 13 { return Some(ascii(s, k_text::day_name(what - 6))); }
+    if what >= 14 && what <= 20 { return Some(ascii(s, k_text::day_name(what - 13)).first(3)); }
+    if what >= 21 && what <= 32 { return Some(ascii(s, k_text::month_name(what - 21))); }
+    if what >= 34 && what <= 45 { return Some(ascii(s, k_text::month_name(what - 34)).first(3)); }
+    if what >= 0x31 && what <= 0x37 { return Some(ascii(s, k_text::day_name(what - 0x30)).first(2)); }
+    let words: &[u8] = match what {
+        1 => b"1", 2 => b"Gregorian Calendar", 3 => b"0", 4 => b"A.D.", 5 => b"M/d/yyyy", 6 => b"dddd, MMMM d, yyyy", 33 | 46 => b"",
+        0x2F => b"MMMM yyyy", 0x30 => b"2049", 0x38 => b"MMMM d", 0x39 => b"AD", 0x3A => b"dddd, MMMM d",
+        _ => return None,
+    };
+    Some(ascii(s, words))
+}
+fn calendar_info<S: Sys>(s: &S, calendar: u64, what: u64, to: u64, room: u64, number: u64, narrow: bool) -> Answer {
+    let calendar = calendar & 0xFFFFFFFF;
+    if calendar != 1 && calendar != 2 { return fail(s, ERROR_BAD_PARAMETER); }
+    let kind = what & 0xFFFFFFF;
+    let Some(w) = calendar_fact(s, kind) else { return fail(s, ERROR_FLAGS); };
+    // CAL_RETURN_NUMBER, for what is one.
+    if what & 0x20000000 != 0 {
+        if kind != 1 && kind != 3 && kind != 0x30 { return fail(s, ERROR_FLAGS); }
+        if number == 0 || to != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+        s.w32(number, if kind == 1 { calendar } else { text::number(w, 10).0 })?;
+        return Ok(if narrow { 4 } else { 2 });
+    }
+    if number != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let w = if kind == 1 && calendar == 2 { ascii(s, b"2") } else { w };
+    let room = room & 0xFFFFFFFF;
+    if room >> 31 != 0 || (room != 0 && to == 0) { return fail(s, ERROR_BAD_PARAMETER); }
+    let n = if narrow { put_narrow(s, to, room, w)? } else { put_wide(s, to, room, w)? };
+    if room == 0 { return Ok(n); }
+    if n >= room { return fail(s, ERROR_ROOM); }
+    Ok(n + 1)
+}
+pub fn GetCalendarInfoW<S: Sys>(s: &S, locale: u64, calendar: u64, what: u64, to: u64, room: u64, number: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } calendar_info(s, calendar, what, to, room, number, false) }
+pub fn GetCalendarInfoA<S: Sys>(s: &S, locale: u64, calendar: u64, what: u64, to: u64, room: u64, number: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } calendar_info(s, calendar, what, to, room, number, true) }
+pub fn GetCalendarInfoEx<S: Sys>(s: &S, locale: u64, calendar: u64, _reserved: u64, what: u64, to: u64, room: u64, number: u64) -> Answer { if !known(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); } calendar_info(s, calendar, what, to, room, number, false) }
+
+/// The calendars of the locale: ENUM_ALL_CALENDARS, 0xFFFFFFFF, is the one there is. `form` says what the callback gets
+/// after the text: 0 nothing, 1 the calendar, 2 the calendar, NULL and what the program passed.
+fn calendars<S: Sys>(s: &S, function: u64, calendar: u64, what: u64, narrow: bool, form: u64, data: u64) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let calendar = if calendar & 0xFFFFFFFF == 0xFFFFFFFF { 1 } else { calendar & 0xFFFFFFFF };
+    if calendar != 1 && calendar != 2 { return fail(s, ERROR_BAD_PARAMETER); }
+    let kind = what & 0xFFFFFFF;
+    let Some(w) = calendar_fact(s, kind) else { return fail(s, ERROR_FLAGS); };
+    let w = if kind == 1 && calendar == 2 { ascii(s, b"2") } else { w };
+    // The formats are all that EnumDateFormats tells of; the others one text.
+    let count = match kind { 5 => 7, 6 => 4, _ => 1 };
+    let mut i = 0u64;
+    while i < count {
+        let w = match kind { 5 => ascii(s, SHORT_DATES[i as usize]), 6 => ascii(s, LONG_DATES[i as usize]), _ => w };
+        if !(match form { 0 => tell(s, function, w, narrow, &[])?, 1 => tell(s, function, w, narrow, &[calendar])?, _ => tell(s, function, w, narrow, &[calendar, 0, data])? }) { break; }
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn EnumCalendarInfoW<S: Sys>(s: &S, function: u64, locale: u64, calendar: u64, what: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } calendars(s, function, calendar, what, false, 0, 0) }
+pub fn EnumCalendarInfoA<S: Sys>(s: &S, function: u64, locale: u64, calendar: u64, what: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } calendars(s, function, calendar, what, true, 0, 0) }
+pub fn EnumCalendarInfoExW<S: Sys>(s: &S, function: u64, locale: u64, calendar: u64, what: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } calendars(s, function, calendar, what, false, 1, 0) }
+pub fn EnumCalendarInfoExA<S: Sys>(s: &S, function: u64, locale: u64, calendar: u64, what: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } calendars(s, function, calendar, what, true, 1, 0) }
+pub fn EnumCalendarInfoExEx<S: Sys>(s: &S, function: u64, locale: u64, calendar: u64, _reserved: u64, what: u64, data: u64) -> Answer { if !known(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); } calendars(s, function, calendar, what, false, 2, data) }
+
+// Languages, code pages and places.
+
+/// EnumUILanguages: MUI_LANGUAGE_ID 4 for numbers and MUI_LANGUAGE_NAME 8 for names, and no other that is installed.
+fn ui_languages<S: Sys>(s: &S, function: u64, flags: u64, data: u64, narrow: bool) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let flags = flags & 0xFFFFFFFF;
+    if flags & !0x6C != 0 || flags & 0xC == 0xC { return fail(s, ERROR_FLAGS); }
+    tell(s, function, if flags & 8 != 0 { ascii(s, b"en-US") } else { ascii(s, b"0409") }, narrow, &[data])?;
+    Ok(1)
+}
+pub fn EnumUILanguagesW<S: Sys>(s: &S, function: u64, flags: u64, data: u64) -> Answer { ui_languages(s, function, flags, data, false) }
+pub fn EnumUILanguagesA<S: Sys>(s: &S, function: u64, flags: u64, data: u64) -> Answer { ui_languages(s, function, flags, data, true) }
+
+const PAGES: [u64; 40] = [37, 437, 500, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 864, 865, 866, 869, 874, 932, 936, 949, 950, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 10000, 20127, 20866, 21866, 28591, 28605, 65001];
+/// EnumSystemCodePages: those that the conversions know, in decimal. CP_INSTALLED 1 and CP_SUPPORTED 2 are the same.
+fn code_pages<S: Sys>(s: &S, function: u64, flags: u64, narrow: bool) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & 0xFFFFFFFF != 1 && flags & 0xFFFFFFFF != 2 { return fail(s, ERROR_FLAGS); }
+    for page in PAGES.iter() {
+        if !text::known(*page) { continue; }
+        if !tell(s, function, crate::k_memory::decimal(s, *page), narrow, &[])? { break; }
+    }
+    Ok(1)
+}
+pub fn EnumSystemCodePagesW<S: Sys>(s: &S, function: u64, flags: u64) -> Answer { code_pages(s, function, flags, false) }
+pub fn EnumSystemCodePagesA<S: Sys>(s: &S, function: u64, flags: u64) -> Answer { code_pages(s, function, flags, true) }
+
+/// EnumSystemGeoID. Partial: only the place that GetGeoInfo knows, the United States, 244, for GEOCLASS_NATION 16 and
+/// GEOCLASS_ALL 0, and none for GEOCLASS_REGION 14.
+pub fn EnumSystemGeoID<S: Sys>(s: &S, class: u64, _parent: u64, function: u64) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    match class & 0xFFFFFFFF { 0 | 16 => { let _ = s.call(function, &[244])?; } 14 => {} _ => return fail(s, ERROR_FLAGS) }
+    Ok(1)
+}
+/// EnumSystemGeoNames. Partial: as EnumSystemGeoID, by the name `US`.
+pub fn EnumSystemGeoNames<S: Sys>(s: &S, class: u64, function: u64, data: u64) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    match class & 0xFFFFFFFF { 0 | 16 => { tell(s, function, ascii(s, b"US"), false, &[data])?; } 14 => {} _ => return fail(s, ERROR_FLAGS) }
+    Ok(1)
+}
+/// GetUserDefaultGeoName: the units with the zero.
+pub fn GetUserDefaultGeoName<S: Sys>(s: &S, to: u64, room: u64) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return Ok(3); }
+    if to == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if room < 3 { return fail(s, ERROR_ROOM); }
+    s.give_wide(to, ascii(s, b"US"))?;
+    Ok(3)
+}
+/// GetGeoInfoEx: as GetGeoInfo, for a place by its name.
+pub fn GetGeoInfoEx<S: Sys>(s: &S, name: u64, kind: u64, to: u64, room: u64) -> Answer {
+    let w = s.wide(name)?;
+    if !(w.is(b"US") || w.is(b"USA") || w.is(b"840")) { return fail(s, ERROR_BAD_PARAMETER); }
+    crate::system::GetGeoInfoW(s, 244, kind, to, room, 0)
+}
+/// SetUserGeoID and SetUserGeoName. Partial: the user's place is the Mac's to set, so only the one it is is taken.
+pub fn SetUserGeoID<S: Sys>(s: &S, id: u64) -> Answer { if id & 0xFFFFFFFF == 244 { Ok(1) } else { fail(s, ERROR_DENIED) } }
+pub fn SetUserGeoName<S: Sys>(s: &S, name: u64) -> Answer { if s.wide(name)?.is(b"US") { Ok(1) } else { fail(s, ERROR_DENIED) } }
+
+/// EnumSystemLanguageGroups: the one of Western Europe and the United States, LGRPID_WESTERN_EUROPE 1, whose callback
+/// gets its number, the number in text, its name, whether it is installed, and what the program passed.
+fn groups<S: Sys>(s: &S, function: u64, flags: u64, data: u64, narrow: bool) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & 0xFFFFFFFF > 2 { return fail(s, ERROR_FLAGS); }
+    let (a, b) = (ascii(s, b"1"), ascii(s, b"Western Europe and United States"));
+    let (number, name) = if narrow { (guest_narrow(s, a)?, guest_narrow(s, b)?) } else { (guest_wide(s, a)?, guest_wide(s, b)?) };
+    let r = s.call(function, &[1, number, name, 1, data]);
+    free_guest(s, number);
+    free_guest(s, name);
+    let _ = r?;
+    Ok(1)
+}
+pub fn EnumSystemLanguageGroupsW<S: Sys>(s: &S, function: u64, flags: u64, data: u64) -> Answer { groups(s, function, flags, data, false) }
+pub fn EnumSystemLanguageGroupsA<S: Sys>(s: &S, function: u64, flags: u64, data: u64) -> Answer { groups(s, function, flags, data, true) }
+fn group_locales<S: Sys>(s: &S, function: u64, group: u64, data: u64, narrow: bool) -> Answer {
+    if function == 0 || group & 0xFFFFFFFF == 0 || group & 0xFFFFFFFF > 17 { return fail(s, ERROR_BAD_PARAMETER); }
+    if group & 0xFFFFFFFF != 1 { return Ok(1); }
+    let w = ascii(s, b"00000409");
+    let at = if narrow { guest_narrow(s, w)? } else { guest_wide(s, w)? };
+    let r = s.call(function, &[1, 0x409, at, data]);
+    free_guest(s, at);
+    let _ = r?;
+    Ok(1)
+}
+pub fn EnumLanguageGroupLocalesW<S: Sys>(s: &S, function: u64, group: u64, _flags: u64, data: u64) -> Answer { group_locales(s, function, group, data, false) }
+pub fn EnumLanguageGroupLocalesA<S: Sys>(s: &S, function: u64, group: u64, _flags: u64, data: u64) -> Answer { group_locales(s, function, group, data, true) }
+pub fn IsValidLanguageGroup<S: Sys>(_s: &S, group: u64, _flags: u64) -> Answer { Ok(if group & 0xFFFFFFFF == 1 { 1 } else { 0 }) }
+pub fn IsValidUILanguage<S: Sys>(_s: &S, id: u64) -> Answer { Ok(if id & 0xFFFF == 0x409 { 1 } else { 0 }) }
+/// ConvertDefaultLocale: the names for the user's and the system's locale and the neutral one are English; any other
+/// number is given back.
+pub fn ConvertDefaultLocale<S: Sys>(_s: &S, id: u64) -> Answer { let id = id & 0xFFFFFFFF; Ok(if known_id(id) || id == 0xC00 || id == 9 { 0x409 } else { id }) }
+/// NotifyUILanguageChange, of no page: nothing changes the language, which TRUE says.
+pub fn NotifyUILanguageChange<S: Sys>(s: &S, _flags: u64, _new: u64, _old: u64, _reserved: u64, status: u64) -> Answer { s.want32(status, 0)?; Ok(1) }
+
+// Texts.
+
+pub fn FindNLSString<S: Sys>(s: &S, _locale: u64, flags: u64, at: u64, count: u64, wanted: u64, size: u64, found: u64) -> Answer {
+    if at == 0 || wanted == 0 || count & 0xFFFFFFFF == 0 || size & 0xFFFFFFFF == 0 { crate::rtl::set_last_error(s, ERROR_BAD_PARAMETER); return Ok(0xFFFFFFFF); }
+    k_text::FindNLSStringEx(s, 0, flags, at, count, wanted, size, found, 0, 0, 0)
+}
+/// FindStringOrdinal: where a text is in another, unit by unit, or -1.
+pub fn FindStringOrdinal<S: Sys>(s: &S, flags: u64, at: u64, count: u64, wanted: u64, size: u64, fold: u64) -> Answer {
+    let none = 0xFFFFFFFF;
+    let (count, size) = (count & 0xFFFFFFFF, size & 0xFFFFFFFF);
+    let bad = |n: u64| -> bool { n >> 31 != 0 && n != 0xFFFFFFFF };
+    if at == 0 || wanted == 0 || bad(count) || bad(size) { crate::rtl::set_last_error(s, ERROR_BAD_PARAMETER); return Ok(none); }
+    let kind = flags & 0xFFFFFFFF;
+    if kind != 0 && kind != 0x100000 && kind != 0x200000 && kind != 0x400000 && kind != 0x800000 { crate::rtl::set_last_error(s, ERROR_FLAGS); return Ok(none); }
+    let w = if count == none { s.wide(at)? } else { s.units(at, count)? };
+    let v = if size == none { s.wide(wanted)? } else { s.units(wanted, size)? };
+    crate::rtl::set_last_error(s, 0);
+    if v.count > w.count { return Ok(none); }
+    let last = w.count - v.count;
+    let mut i = 0u64;
+    while i <= last {
+        // FIND_STARTSWITH, ENDSWITH, FROMSTART, FROMEND.
+        let k = match kind { 0x100000 => 0, 0x200000 => last, 0x800000 => last - i, _ => i };
+        let mut j = 0u64;
+        while j < v.count { let (a, b) = (w.get(k + j), v.get(j)); if a != b && (fold & 0xFFFFFFFF == 0 || text::upper(a) != text::upper(b)) { break; } j += 1; }
+        if j == v.count { return Ok(k); }
+        if kind & 0x300000 != 0 { break; }
+        i += 1;
+    }
+    Ok(none)
+}
+/// GetNLSVersion: NLSVERSIONINFO has its size, 12 or with the two later fields 32, the versions of the sorting and of
+/// the characters, the locale that is sorted by, and a GUID, zero for the sorting that isn't one of its own.
+fn nls_version<S: Sys>(s: &S, function: u64, to: u64) -> Answer {
+    if function & 0xFFFFFFFF != 1 { return fail(s, ERROR_FLAGS); }
+    let size = s.r32(to)?;
+    if size != 12 && size != 32 { return fail(s, ERROR_ROOM); }
+    let p = s.span(to, size, WRITE)?;
+    fill(p + 4, 0, size - 4);
+    poke32(p + 4, SORTING);
+    poke32(p + 8, SORTING);
+    if size == 32 { poke32(p + 12, 0x409); }
+    Ok(1)
+}
+pub fn GetNLSVersion<S: Sys>(s: &S, function: u64, locale: u64, to: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } nls_version(s, function, to) }
+pub fn GetNLSVersionEx<S: Sys>(s: &S, function: u64, locale: u64, to: u64) -> Answer { if !known(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); } nls_version(s, function, to) }
+pub fn IsValidNLSVersion<S: Sys>(s: &S, function: u64, locale: u64, version: u64) -> Answer {
+    if function & 0xFFFFFFFF != 1 || !known(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); }
+    if s.r32(version)? < 32 { return fail(s, ERROR_ROOM); }
+    Ok(if s.r32(version + 4)? == SORTING { 1 } else { 0 })
+}
+/// IsNLSDefinedString: whether each unit is a character: no half of a surrogate alone, none for private use, and none
+/// of the places that Unicode never fills. Partial: other places without a character count as filled.
+pub fn IsNLSDefinedString<S: Sys>(s: &S, function: u64, flags: u64, _version: u64, at: u64, count: u64) -> Answer {
+    if function & 0xFFFFFFFF != 1 || at == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & 0xFFFFFFFF != 0 { return fail(s, ERROR_FLAGS); }
+    let count = count & 0xFFFFFFFF;
+    let w = if count >> 31 != 0 { s.wide(at)? } else { s.units(at, count)? };
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c >= 0xD800 && c < 0xDC00 { let d = w.get(i + 1); if d < 0xDC00 || d > 0xDFFF { return fail(s, 0); } i += 2; continue; }
+        if (c >= 0xDC00 && c < 0xF900) || (c >= 0xFDD0 && c <= 0xFDEF) || c >= 0xFFFE { return fail(s, 0); }
+        i += 1;
+    }
+    Ok(1)
+}
+/// FoldStringA. Partial: as FoldStringW.
+pub fn FoldStringA<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer {
+    let (count, room) = (count & 0xFFFFFFFF, room & 0xFFFFFFFF);
+    if from == 0 || count == 0 || room >> 31 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let n = if count >> 31 != 0 { s.length(from, 1)? + 1 } else { count };
+    let w = text::widen(s, text::ANSI, s.span(from, n, READ)?, n).0;
+    let given = guest_wide(s, w)?;
+    let space = crate::process::guest_keep(s, 8 * w.count + 16);
+    if given == 0 || space == 0 { return fail(s, 8); }
+    let r = k_text_fold(s, flags, given, w.count, space, 4 * w.count + 8);
+    let mut b = Buffer::new(s);
+    if let Ok(m) = r { if m != 0 { b.wide(s.units(space, m)?); } }
+    free_guest(s, given);
+    free_guest(s, space);
+    if r? == 0 { return Ok(0); }
+    let (at, size, _) = text::narrow(s, text::ANSI, b.done(), 63);
+    if room == 0 { return Ok(size); }
+    if room < size { return fail(s, ERROR_ROOM); }
+    s.give(to, at, size)?;
+    Ok(size)
+}
+fn k_text_fold<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer { crate::k_normal::FoldStringW(s, flags, from, count, to, room) }
+
+// Numbers in ANSI: NUMBERFMTA and CURRENCYFMTA are as the W forms, with other texts in them.
+
+fn number_a<S: Sys>(s: &S, flags: u64, value: u64, given: u64, to: u64, room: u64, money: bool) -> Answer {
+    let v = guest_wide(s, crate::k_base::narrow_in(s, value)?)?;
+    let size = if money { 48 } else { 40 };
+    let mut format = 0u64;
+    let mut kept = [0u64; 3];
+    if given != 0 {
+        format = crate::process::guest_keep(s, size);
+        if format == 0 { return fail(s, 8); }
+        s.give(format, s.span(given, size, READ)?, size)?;
+        for i in 0..3u64 {
+            if i == 2 && !money { break; }
+            let field = match i { 0 => 16, 1 => 24, _ => 40 };
+            let t = guest_wide(s, crate::k_base::narrow_in(s, s.r64(given + field)?)?)?;
+            kept[i as usize] = t;
+            poke(s.span(format + field, 8, WRITE)?, t);
+        }
+    }
+    let space = crate::process::guest_keep(s, 1024);
+    let r = if space == 0 { Ok(0) } else if money { crate::system::GetCurrencyFormatW(s, 0x409, flags, v, format, space, 512) } else { crate::system::GetNumberFormatW(s, 0x409, flags, v, format, space, 512) };
+    let mut b = Buffer::new(s);
+    if let Ok(n) = r { if n != 0 { b.wide(s.wide(space)?); } }
+    free_guest(s, v);
+    free_guest(s, format);
+    free_guest(s, space);
+    for i in 0..3u64 { free_guest(s, kept[i as usize]); }
+    if r? == 0 { return Ok(0); }
+    let room = room & 0xFFFFFFFF;
+    let n = put_narrow(s, to, room, b.done())?;
+    if room == 0 { return Ok(n); }
+    if n >= room { return fail(s, ERROR_ROOM); }
+    Ok(n + 1)
+}
+pub fn GetNumberFormatA<S: Sys>(s: &S, _locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer { number_a(s, flags, value, given, to, room, false) }
+pub fn GetCurrencyFormatA<S: Sys>(s: &S, _locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer { number_a(s, flags, value, given, to, room, true) }
+
+/// GetDurationFormat: a length of time, in a SYSTEMTIME of which the day, the hour and what is below it count or in units
+/// of 100 ns, by a picture: `d`, `h` or `H`, `m`, `s` and `f`, two of a letter for two digits; what is in quotes stays.
+/// The largest unit in the picture has all of what is above it.
+fn duration<S: Sys>(s: &S, flags: u64, time: u64, length: u64, picture: Wide, to: u64, room: u64) -> Answer {
+    if flags & 0xFFFFFFFF & !0x80000000 != 0 && picture.count != 0 { return fail(s, ERROR_FLAGS); }
+    let mut length = length;
+    if time != 0 {
+        let p = s.span(time, 16, READ)?;
+        length = ((((peek16(p + 6) * 24 + peek16(p + 8)) * 60 + peek16(p + 10)) * 60 + peek16(p + 12)) * 1000 + peek16(p + 14)) * 10000;
+    }
+    let w = if picture.count != 0 { picture } else { ascii(s, b"h:mm:ss") };
+    // What is the largest: days, hours, minutes or seconds.
+    let mut has = [false; 4];
+    let mut quoted = false;
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 39 { quoted = !quoted; }
+        if !quoted { match c { 100 => { has[0] = true; } 104 | 72 => { has[1] = true; } 109 => { has[2] = true; } 115 => { has[3] = true; } _ => {} } }
+        i += 1;
+    }
+    let mut left = length;
+    let mut part = [0u64; 4];
+    let units = [864000000000u64, 36000000000, 600000000, 10000000];
+    for k in 0..4usize { if has[k] { part[k] = left / units[k]; left = left % units[k]; } }
+    let mut b = Buffer::new(s);
+    quoted = false;
+    i = 0;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 39 {
+            if w.get(i + 1) == 39 { b.unit(39); i += 2; continue; }
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+        let mut n = 1u64;
+        while w.get(i + n) == c && !quoted { n += 1; }
+        let k = match c { 100 => 0usize, 104 | 72 => 1, 109 => 2, 115 => 3, 102 => 4, _ => 5 };
+        if quoted || k == 5 { b.unit(c); i += 1; continue; }
+        if k == 4 {
+            let mut scale = 1000000u64;
+            let mut j = 0u64;
+            while j < n && j < 7 { b.unit(48 + left / scale % 10); if scale > 1 { scale = scale / 10; } j += 1; }
+        } else {
+            let digits = crate::k_memory::decimal(s, part[k]);
+            let mut j = digits.count;
+            while j < least(n, 9) { b.unit(48); j += 1; }
+            b.wide(digits);
+        }
+        i += n;
+    }
+    let out = b.done();
+    let room = room & 0xFFFFFFFF;
+    let n = put_wide(s, to, room, out)?;
+    if room == 0 { return Ok(n); }
+    if n >= room || to == 0 { return fail(s, ERROR_ROOM); }
+    Ok(n + 1)
+}
+pub fn GetDurationFormat<S: Sys>(s: &S, locale: u64, flags: u64, time: u64, length: u64, picture: u64, to: u64, room: u64) -> Answer { if !known_id(locale) { return fail(s, ERROR_BAD_PARAMETER); } let w = maybe_wide(s, picture)?; duration(s, flags, time, length, w, to, room) }
+pub fn GetDurationFormatEx<S: Sys>(s: &S, locale: u64, flags: u64, time: u64, length: u64, picture: u64, to: u64, room: u64) -> Answer { if !known(s, locale)? { return fail(s, ERROR_BAD_PARAMETER); } let w = maybe_wide(s, picture)?; duration(s, flags, time, length, w, to, room) }
+
+/// GetStringScripts: the scripts of the letters in a text, each a name and a `;`. Partial: of Latin, Greek, Cyrillic,
+/// Hebrew, Arabic, Hiragana, Katakana, Hangul and Han; other letters are `Zzzz`. GSS_ALLOW_INHERITED_COMMON 1 has `Zyyy`
+/// for what is of none.
+pub fn GetStringScripts<S: Sys>(s: &S, flags: u64, at: u64, count: u64, to: u64, room: u64) -> Answer {
+    if flags & 0xFFFFFFFE != 0 { return fail(s, ERROR_FLAGS); }
+    let count = count & 0xFFFFFFFF;
+    let w = if count >> 31 != 0 { s.wide(at)? } else { s.units(at, count)? };
+    let mut b = Buffer::new(s);
+    let mut seen = 0u64;
+    let mut i = 0u64;
+    while i < w.count {
+        let k = script(w.get(i));
+        i += 1;
+        if (k == 0 && flags & 1 == 0) || seen & (1 << k) != 0 { continue; }
+        seen |= 1 << k;
+        b.ascii(SCRIPTS[k as usize]);
+        b.unit(59);
+    }
+    let out = b.done();
+    let room = room & 0xFFFFFFFF;
+    let n = put_wide(s, to, room, out)?;
+    if room == 0 { return Ok(n); }
+    if n >= room || to == 0 { return fail(s, ERROR_ROOM); }
+    Ok(n + 1)
+}
+const SCRIPTS: [&[u8]; 11] = [b"Zyyy", b"Latn", b"Grek", b"Cyrl", b"Hebr", b"Arab", b"Hira", b"Kana", b"Hang", b"Hani", b"Zzzz"];
+fn script(c: u64) -> u64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 0xAA || c == 0xBA || (c >= 0xC0 && c <= 0x2B8 && c != 0xD7 && c != 0xF7) || (c >= 0x1E00 && c < 0x1F00) { 1 }
+    else if c < 0x370 || (c >= 0x2000 && c < 0x2C00) || (c >= 0x3000 && c <= 0x3004) || (c >= 0x3008 && c <= 0x3020) || (c >= 0xFF00 && c <= 0xFF20) { 0 }
+    else if c < 0x400 || (c >= 0x1F00 && c < 0x2000) { 2 }
+    else if c < 0x530 { 3 }
+    else if c >= 0x591 && c < 0x600 { 4 }
+    else if (c >= 0x600 && c < 0x700) || (c >= 0x750 && c < 0x780) || (c >= 0xFB50 && c < 0xFE00) || (c >= 0xFE70 && c < 0xFEFF) { 5 }
+    else if c >= 0x3041 && c < 0x30A0 { 6 }
+    else if (c >= 0x30A1 && c < 0x3100) || (c >= 0xFF66 && c < 0xFFA0) { 7 }
+    else if (c >= 0x1100 && c < 0x1200) || (c >= 0x3130 && c < 0x3190) || (c >= 0xAC00 && c < 0xD7B0) { 8 }
+    else if (c >= 0x3400 && c < 0xA000) || (c >= 0xF900 && c < 0xFB00) { 9 }
+    else { 10 }
+}
+/// VerifyScripts: whether each script of a text is among those of a locale; VS_ALLOW_LATIN 1 lets Latin be there.
+pub fn VerifyScripts<S: Sys>(s: &S, flags: u64, locale: u64, count: u64, tested: u64, size: u64) -> Answer {
+    if flags & 0xFFFFFFFE != 0 { return fail(s, ERROR_FLAGS); }
+    if locale == 0 || tested == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let list = |at: u64, n: u64| -> Result<Wide, Fault> { if n & 0x80000000 != 0 { s.wide(at) } else { s.units(at, n & 0xFFFFFFFF) } };
+    let (have, test) = (list(locale, count)?, list(tested, size)?);
+    if test.count == 0 { return fail(s, 0); }
+    let mut i = 0u64;
+    while i + 4 <= test.count {
+        let one = test.from(i).first(4);
+        let mut found = flags & 1 != 0 && one.is(b"Latn");
+        let mut j = 0u64;
+        while j + 4 <= have.count { if text::same(have.from(j).first(4), one) { found = true; } j += 5; }
+        if !found { return fail(s, 0); }
+        i += 5;
+    }
+    Ok(1)
+}
+
+// Times by a zone that the program gives.
+
+/// SystemTimeToTzSpecificLocalTimeEx and its inverse: DYNAMIC_TIME_ZONE_INFORMATION begins as TIME_ZONE_INFORMATION.
+/// Partial: as the functions without Ex.
+pub fn SystemTimeToTzSpecificLocalTimeEx<S: Sys>(s: &S, zone: u64, from: u64, to: u64) -> Answer { k_text::SystemTimeToTzSpecificLocalTime(s, zone, from, to) }
+pub fn TzSpecificLocalTimeToSystemTimeEx<S: Sys>(s: &S, zone: u64, from: u64, to: u64) -> Answer { k_text::TzSpecificLocalTimeToSystemTime(s, zone, from, to) }
+/// The local time as a file's and as a SYSTEMTIME, one the other: the zone matters only for leap seconds, which there
+/// are none of.
+pub fn LocalFileTimeToLocalSystemTime<S: Sys>(s: &S, _zone: u64, from: u64, to: u64) -> Answer { k_text::FileTimeToSystemTime(s, from, to) }
+pub fn LocalSystemTimeToLocalFileTime<S: Sys>(s: &S, _zone: u64, from: u64, to: u64) -> Answer { k_text::SystemTimeToFileTime(s, from, to) }

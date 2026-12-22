@@ -1,0 +1,1373 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows of the session's other processes. Every process of a container's session keeps its windows' records in a
+//! table that all of them map, a file of the session folder: a window's place there is the low half of its handle, so
+//! that a handle means the same window in each process. What a process knows only for itself stays in `window`.
+//!
+//! A window of another process has a stand-in here, a window's record without a thread, made and brought up to date from
+//! the table (`sync`). It is in the tree of windows where it belongs, so that places, clipping and hit-testing work with
+//! windows of several processes in one another. `window::record` gives only this process's own windows, and `any` the
+//! others' too.
+//!
+//! What must be done by a window's own process goes into its box, a ring of entries that the processes share, and a
+//! thread of the host's there takes them out (`work`): messages, whose answers come back the same way, and changes. Only
+//! processes with windows have a box. A process that ends without a word is heard of by the host, see `host/share.c`.
+//!
+//! Drawing: once another process draws in a window, the window's surface is in memory that both map (`surface`).
+
+use crate::effects::*;
+use crate::mac::Mac;
+use crate::own::{Wide, copy, fill, give_back, keep, keep_wide, scratch};
+use crate::region::{self, Rect};
+use crate::state::*;
+use crate::user::queue_of;
+use crate::window::{self, handle, record, F_DESTROYED, F_DIRTY, F_FOREIGN, F_MAXIMIZED, F_MESSAGE_ONLY, F_MINIMIZED,
+                    HWND_BASE, W_CB, W_CHILD, W_CL, W_CLASS, W_CR, W_CT, W_EXSTYLE, W_FLAGS, W_H, W_HANDLE, W_ID, W_INSTANCE,
+                    W_NEXT, W_OWNER, W_PARENT, W_PIXELS, W_SH, W_SHARED, W_SIZE, W_SLOT, W_STAND, W_STYLE, W_SW, W_TEXT,
+                    W_TEXT_COUNT, W_THREAD, W_UNICODE, W_USERDATA, W_W, W_X, W_Y, WS_MAXIMIZE, WS_MINIMIZE, WS_VISIBLE};
+
+// The table: its head is the record of place 0. The desktop and the root of message-only windows are at the places 1 and
+// 2 in every process, each its own.
+const PLACES: u64 = 0x8000;
+const RECORD: u64 = 1024;
+const TABLE: u64 = PLACES * RECORD;
+const FIRST: u64 = 3;
+const T_LOCK: u64 = 0;
+/// One past the last place that was ever used, and where to look for a free one.
+const T_HIGH: u64 = 8;
+const T_FREE: u64 = 16;
+/// The order of windows: a number for the next that comes to the top, and how far down the last that went to the bottom is.
+const T_TOP: u64 = 24;
+const T_BOTTOM: u64 = 32;
+/// Changes with every change of a record.
+const T_CHANGES: u64 = 40;
+/// The active window of the session.
+const T_FOREGROUND: u64 = 48;
+/// The random part of the names that processes take frames by, see `host/remote.m`.
+const T_LAYERS: u64 = 56;
+
+// A window's record there. How many windows of this place are gone stays when it is cleared.
+const R_HANDLE: u64 = 0;
+const R_GONE: u64 = 8;
+const R_HOST: u64 = 16;
+const R_PROCESS: u64 = 24;
+const R_THREAD: u64 = 32;
+const R_PARENT: u64 = 40;
+const R_OWNER: u64 = 48;
+/// These are a window's fields of the same names, see `COPIED`.
+const R_COPIED: u64 = 56;
+const R_MESSAGE_ONLY: u64 = 192;
+const R_ORDER: u64 = 200;
+const R_CHANGES: u64 = 208;
+/// The number of its shared surface, or 0, and the surface's size; whether it waits to be shown.
+const R_SURFACE: u64 = 216;
+const R_SURFACE_W: u64 = 224;
+const R_SURFACE_H: u64 = 232;
+const R_DIRTY: u64 = 240;
+/// The number of the frames that another process draws in it, and that process.
+const R_LAYER: u64 = 248;
+const R_LAYER_HOST: u64 = 256;
+const R_CLASS_STYLE: u64 = 264;
+const R_CLASS_COUNT: u64 = 272;
+const R_TEXT_COUNT: u64 = 280;
+const R_CLASS: u64 = 288;
+const R_TEXT: u64 = 512;
+const MOST_CLASS: u64 = 112;
+const MOST_TEXT: u64 = 256;
+const COPIED: [u64; 14] = [W_STYLE, W_EXSTYLE, W_X, W_Y, W_W, W_H, W_CL, W_CT, W_CR, W_CB, W_ID, W_INSTANCE, W_USERDATA, W_UNICODE];
+
+// What a window has more, at W_STAND: a stand-in, or a window of this process with a shared surface.
+const X_NEXT: u64 = 0;
+const X_WINDOW: u64 = 8;
+const X_CHANGES: u64 = 16;
+/// The surface that is mapped: its number, where, its size, and its descriptor.
+const X_SURFACE: u64 = 24;
+const X_MAP: u64 = 32;
+const X_SIZE: u64 = 40;
+const X_FD: u64 = 48;
+/// Its handles of the parent and the owner, whether they are to be looked at, and what it was before.
+const X_PARENT: u64 = 56;
+const X_OWNER: u64 = 64;
+const X_NEW: u64 = 72;
+const X_WAS: u64 = 80; // four numbers
+const X_WAS_STYLE: u64 = 112;
+const X_HOST: u64 = 120;
+const X_PROCESS: u64 = 128;
+const X_THREAD: u64 = 136;
+const X_WHEN: u64 = 144;
+const STAND: u64 = 160;
+
+// The process's own record of all this, at FOREIGN.
+const P_TABLE: u64 = 0;
+const P_SEEN: u64 = 8;
+const P_STANDS: u64 = 16;
+const P_BOX: u64 = 24;
+const P_BOX_FD: u64 = 32;
+const P_PEERS: u64 = 40;
+const P_WAITS: u64 = 48;
+const P_DEAD: u64 = 56;
+const P_NAMES: u64 = 64;
+const P_TOKEN: u64 = 72;
+/// The focus moves because another process says so.
+const P_TOLD: u64 = 80;
+const P_SIZE: u64 = 96;
+
+// A box: its lock, the entries taken and put, a word that changes with each, whether a process that this one knows
+// ended; then the entries.
+const B_LOCK: u64 = 0;
+const B_TAKEN: u64 = 8;
+const B_PUT: u64 = 16;
+const B_WORD: u64 = 24;
+const B_ENDED: u64 = 28;
+const B_START: u64 = 64;
+const ENTRIES: u64 = 4096;
+const ENTRY: u64 = 64;
+const BOX: u64 = B_START + ENTRIES * ENTRY;
+const E_KIND: u64 = 0;
+const E_FROM: u64 = 8;
+const E_WINDOW: u64 = 16;
+const E_MESSAGE: u64 = 24;
+const E_W: u64 = 32;
+const E_L: u64 = 40;
+const E_TOKEN: u64 = 48;
+const E_MORE: u64 = 56;
+
+// Kinds of entries. The first is done by the window's thread, the rest at once.
+const SEND: u64 = 1;
+const POST: u64 = 2;
+const REPLY: u64 = 3;
+const THREAD_POST: u64 = 4;
+const INPUT: u64 = 5;
+const PRESENT: u64 = 6;
+const LOOK: u64 = 7;
+const INVALIDATE: u64 = 8;
+const SHARE: u64 = 9;
+const PROP: u64 = 10;
+const LONG: u64 = 11;
+const LAYER: u64 = 12;
+
+// What the window's thread is asked for in the place of a message, past all messages' numbers.
+pub const DO: u64 = 1 << 32;
+const DO_PLACE: u64 = DO + 1;
+const DO_SHOW: u64 = DO + 2;
+const DO_ENABLE: u64 = DO + 3;
+const DO_PARENT: u64 = DO + 4;
+const DO_ACTIVATE: u64 = DO + 5;
+const DO_DESTROY: u64 = DO + 6;
+const DO_LONG: u64 = DO + 7;
+const DO_FOCUS: u64 = DO + 8;
+const DO_BLUR: u64 = DO + 9;
+
+/// The kind of the box's thread, for `child::watch`.
+pub const BOX_WORK: u64 = 7;
+
+// host/share.c's.
+const SLEEP: u64 = 1;
+const WATCH: u64 = 3;
+const RING: u64 = 4;
+
+const FOREVER: u64 = crate::sync::FOREVER;
+const ERROR_ACCESS: u64 = 5;
+const ERROR_NO_WINDOW: u64 = 1400;
+const ERROR_SYNC_ONLY: u64 = 1159;
+const ERROR_QUOTA: u64 = 1816;
+const ERROR_TIMEOUT: u64 = 1460;
+
+/// Whether this process knows windows of others: one load, for the ways that every message and drawing goes.
+pub fn some<S: Sys>(s: &S) -> bool { s.p(STRANGERS) != 0 }
+pub fn is(w: u64) -> bool { w != 0 && peek(w + W_FLAGS) & F_FOREIGN != 0 }
+
+/// A name in the session folder: a letter, then two numbers of eight digits each.
+fn name<S: Sys>(s: &S, letter: u64, a: u64, b: u64) -> u64 {
+    let at = scratch(s, 24);
+    poke8(at, letter);
+    let v = ((a & 0xFFFFFFFF) << 32) | (b & 0xFFFFFFFF);
+    for k in 0..16u64 { let d = (v >> (60 - 4 * k)) & 15; poke8(at + 1 + k, if d < 10 { 48 + d } else { 87 + d }); }
+    poke8(at + 17, 0);
+    at
+}
+fn state<S: Sys>(s: &S) -> u64 { table(s); s.p(FOREIGN) }
+/// The table, mapped the first time that it is asked for: 0 without a session.
+fn table<S: Sys>(s: &S) -> u64 {
+    let f = s.p(FOREIGN);
+    if f != 0 { return peek(f + P_TABLE); }
+    let f = keep(P_SIZE);
+    s.set_p(FOREIGN, f);
+    let n = name(s, 119, 0, 0);
+    let Ok((fd, _, size)) = s.share(n, TABLE) else { return 0; };
+    if size < TABLE { s.unshare(n, fd); return 0; }
+    let Ok(t) = s.map_shared(fd, TABLE) else { s.unshare(n, fd); return 0; };
+    poke(f + P_TABLE, t);
+    s.lock_word(t + T_LOCK, true);
+    if peek(t + T_HIGH) == 0 {
+        poke(t + T_HIGH, FIRST);
+        poke(t + T_FREE, FIRST);
+        poke(t + T_TOP, 1 << 40);
+        poke(t + T_BOTTOM, 1 << 39);
+        poke(t + T_CHANGES, 1);
+        s.random(t + T_LAYERS, 8);
+    }
+    s.unlock_word(t + T_LOCK);
+    // A process that ended had this one's number.
+    forget(s, t, s.host_id());
+    t
+}
+fn changed(t: u64, r: u64) { poke(r + R_CHANGES, peek(r + R_CHANGES) + 1); poke(t + T_CHANGES, peek(t + T_CHANGES) + 1); }
+fn clear(t: u64, i: u64) {
+    let r = t + RECORD * i;
+    let gone = peek(r + R_GONE) + 1;
+    poke(r + R_HANDLE, 0);
+    fill(r, 0, R_CLASS);
+    poke(r + R_GONE, gone);
+    poke(t + T_FREE, least(peek(t + T_FREE), i));
+    poke(t + T_CHANGES, peek(t + T_CHANGES) + 1);
+}
+/// Clears the records of a process that is no more.
+fn forget<S: Sys>(s: &S, t: u64, host: u64) {
+    s.lock_word(t + T_LOCK, true);
+    let mut i = FIRST;
+    while i < peek(t + T_HIGH) { if peek(t + RECORD * i + R_HOST) == host { clear(t, i); } i += 1; }
+    s.unlock_word(t + T_LOCK);
+}
+/// The same for every process that ended without a word.
+fn sweep<S: Sys>(s: &S, t: u64) {
+    let (mut last, mut i) = (s.host_id(), FIRST);
+    while i < peek(t + T_HIGH) {
+        let host = peek(t + RECORD * i + R_HOST);
+        if host != 0 && host != last { if s.alive(host) { last = host; } else { forget(s, t, host); } }
+        i += 1;
+    }
+}
+
+/// A place for a new window, and with it the handle: twice the place, and above that how many windows of the place are
+/// gone, so that the handle of a window that is gone isn't a new one's. 0 without a table, or if it is full.
+pub fn take_place<S: Sys>(s: &S, w: u64) -> u64 {
+    let t = table(s);
+    if t == 0 { return 0; }
+    open_box(s);
+    if peek(t + T_FREE) == peek(t + T_HIGH) && peek(t + T_HIGH) % 64 == 0 { sweep(s, t); }
+    s.lock_word(t + T_LOCK, true);
+    let mut i = peek(t + T_FREE);
+    while i < peek(t + T_HIGH) && peek(t + RECORD * i + R_HOST) != 0 { i += 1; }
+    if i >= PLACES { s.unlock_word(t + T_LOCK); return 0; }
+    if i >= peek(t + T_HIGH) { poke(t + T_HIGH, i + 1); }
+    poke(t + T_FREE, i + 1);
+    let r = t + RECORD * i;
+    let h = HWND_BASE + ((peek(r + R_GONE) % 0x7FF0) << 16) + 2 * i;
+    poke(r + R_HOST, s.host_id());
+    poke(r + R_PROCESS, s.id() & !3);
+    poke(r + R_THREAD, s.t(THREAD_ID));
+    // The handle comes with the first `publish`: until then the window isn't there for others.
+    s.unlock_word(t + T_LOCK);
+    poke(w + W_SHARED, r);
+    h
+}
+/// Whether a window of this process can be found by others.
+fn published(w: u64) -> u64 { if peek(w + W_FLAGS) & (F_FOREIGN | F_DESTROYED) != 0 { 0 } else { peek(w + W_SHARED) } }
+fn set(at: u64, value: u64) -> u64 { if peek(at) == value { return 0; } poke(at, value); 1 }
+/// Tells the others what a window of this process is now.
+pub fn publish<S: Sys>(s: &S, w: u64) {
+    let r = published(w);
+    if r == 0 { return; }
+    let t = table(s);
+    s.lock_word(t + T_LOCK, true);
+    let old = peek(r + R_PARENT);
+    let mut n = 0u64;
+    for i in 0..14usize { n += set(r + R_COPIED + 8 * i as u64, peek(w + COPIED[i])); }
+    n += set(r + R_PARENT, handle(peek(w + W_PARENT)));
+    n += set(r + R_OWNER, handle(peek(w + W_OWNER)));
+    n += set(r + R_MESSAGE_ONLY, peek(w + W_FLAGS) & F_MESSAGE_ONLY);
+    if peek(r + R_HANDLE) == 0 {
+        let (c, style) = window::class_text(w);
+        let count = least(c.count, MOST_CLASS);
+        copy(r + R_CLASS, c.at, 2 * count);
+        poke(r + R_CLASS_COUNT, count);
+        poke(r + R_CLASS_STYLE, style);
+        if peek(r + R_ORDER) == 0 { poke(r + R_ORDER, next_top(t)); }
+        poke(r + R_HANDLE, handle(w));
+        n += 1;
+    }
+    if n != 0 { changed(t, r); }
+    s.unlock_word(t + T_LOCK);
+    if n == 0 { return; }
+    let now = handle(peek(w + W_PARENT));
+    if old != now { look(s, t, old, w); }
+    look(s, t, now, w);
+}
+/// The process that has a window by this handle looks at `w` again, unless it is this one.
+fn look<S: Sys>(s: &S, t: u64, parent: u64, w: u64) {
+    if parent < HWND_BASE { return; }
+    let r = t + RECORD * ((parent & 0xFFFF) / 2);
+    let host = peek(r + R_HOST);
+    if host == 0 || host == s.host_id() || peek(r + R_HANDLE) != parent { return; }
+    let _ = put(s, host, LOOK, handle(w), 0, 0, 0, 0, 0);
+}
+pub fn publish_text<S: Sys>(s: &S, w: u64) {
+    let r = published(w);
+    if r == 0 { return; }
+    let t = table(s);
+    s.lock_word(t + T_LOCK, true);
+    let count = least(peek(w + W_TEXT_COUNT), MOST_TEXT);
+    copy(r + R_TEXT, peek(w + W_TEXT), 2 * count);
+    poke(r + R_TEXT_COUNT, count);
+    changed(t, r);
+    s.unlock_word(t + T_LOCK);
+}
+fn next_top(t: u64) -> u64 { poke(t + T_TOP, peek(t + T_TOP) + 0x10000); peek(t + T_TOP) }
+fn order(w: u64) -> u64 { let r = peek(w + W_SHARED); if r == 0 { 0 } else { peek(r + R_ORDER) } }
+/// A window was put where it is among its siblings: its number in the order of all windows.
+pub fn ordered<S: Sys>(s: &S, w: u64) {
+    let r = published(w);
+    if r == 0 { return; }
+    let t = table(s);
+    s.lock_word(t + T_LOCK, true);
+    let (above, below) = (peek(w + window::W_PREV), peek(w + W_NEXT));
+    if above == 0 { poke(r + R_ORDER, next_top(t)); }
+    else if below == 0 { poke(t + T_BOTTOM, peek(t + T_BOTTOM) - 1); poke(r + R_ORDER, peek(t + T_BOTTOM)); }
+    else {
+        let (hi, lo) = (order(above), order(below));
+        poke(r + R_ORDER, if hi > lo { lo + (hi - lo) / 2 } else { hi });
+    }
+    changed(t, r);
+    s.unlock_word(t + T_LOCK);
+}
+/// A window of this process is gone.
+pub fn gone<S: Sys>(s: &S, w: u64) {
+    let r = published(w);
+    if r == 0 { return; }
+    let t = table(s);
+    let parent = peek(r + R_PARENT);
+    s.lock_word(t + T_LOCK, true);
+    clear(t, (r - t) / RECORD);
+    if peek(t + T_FOREGROUND) == handle(w) { poke(t + T_FOREGROUND, 0); }
+    s.unlock_word(t + T_LOCK);
+    look(s, t, parent, w);
+    drop_surface(s, w);
+    poke(w + W_SHARED, 0);
+}
+/// The process ends: its windows go.
+pub fn ending<S: Sys>(s: &S) {
+    let f = s.p(FOREIGN);
+    if f == 0 || peek(f + P_TABLE) == 0 { return; }
+    let t = peek(f + P_TABLE);
+    let me = s.host_id();
+    let mut i = FIRST;
+    while i < peek(t + T_HIGH) {
+        let r = t + RECORD * i;
+        if peek(r + R_HOST) == me {
+            let (h, parent) = (peek(r + R_HANDLE), peek(r + R_PARENT));
+            s.lock_word(t + T_LOCK, true);
+            clear(t, i);
+            if h != 0 && peek(t + T_FOREGROUND) == h { poke(t + T_FOREGROUND, 0); }
+            s.unlock_word(t + T_LOCK);
+            // Those that have it in a window of theirs, whose own parents are here, are told; the others see it when they look.
+            if parent > HWND_BASE + 4 { let q = t + RECORD * ((parent & 0xFFFF) / 2); let host = peek(q + R_HOST); if host != 0 && host != me { let _ = put(s, host, LOOK, h, 0, 0, 0, 0, 0); } }
+        }
+        i += 1;
+    }
+    if peek(f + P_BOX) != 0 { s.unshare(name(s, 109, 0, me), peek(f + P_BOX_FD)); }
+}
+
+// Boxes.
+
+/// This process's box, and the thread that empties it.
+fn open_box<S: Sys>(s: &S) {
+    let f = s.p(FOREIGN);
+    if peek(f + P_BOX) != 0 { return; }
+    let n = name(s, 109, 0, s.host_id());
+    let Ok((fd, _, size)) = s.share(n, BOX) else { return; };
+    if size < BOX { s.unshare(n, fd); return; }
+    let Ok(b) = s.map_shared(fd, BOX) else { s.unshare(n, fd); return; };
+    let w = s.new_thread();
+    if w == 0 { s.unshare(n, fd); return; }
+    // Its thread waits without the runtime's lock.
+    poke(w + LOCKS, 0);
+    let record = keep(40);
+    poke(record + 16, b);
+    poke(record + 24, w);
+    poke(record + 32, BOX_WORK);
+    poke(f + P_BOX, b);
+    poke(f + P_BOX_FD, fd);
+    if !s.watch(record) { poke(f + P_BOX, 0); s.unshare(n, fd); }
+}
+/// Another process's box, kept once it was opened: its host's number, its map and its descriptor, after the next.
+fn box_of<S: Sys>(s: &S, host: u64) -> u64 {
+    let f = state(s);
+    if host == s.host_id() { return peek(f + P_BOX); }
+    let mut p = peek(f + P_PEERS);
+    while p != 0 { if peek(p + 8) == host { return peek(p + 16); } p = peek(p); }
+    let n = name(s, 109, 0, host);
+    let Ok((fd, size)) = s.open_shared(n) else { return 0; };
+    if size < BOX { s.close(fd); return 0; }
+    let Ok(b) = s.map_shared(fd, BOX) else { s.close(fd); return 0; };
+    let p = keep(32);
+    poke(p, peek(f + P_PEERS));
+    poke(p + 8, host);
+    poke(p + 16, b);
+    poke(p + 24, fd);
+    poke(f + P_PEERS, p);
+    // Its answers come into this process's own, and so does its end.
+    open_box(s);
+    let own = peek(f + P_BOX);
+    if own != 0 { s.share_word(WATCH, host, own + B_ENDED, own + B_WORD); }
+    b
+}
+/// Puts an entry into a process's box. False if there is none, or it is full.
+fn put<S: Sys>(s: &S, host: u64, kind: u64, h: u64, message: u64, wp: u64, lp: u64, token: u64, more: u64) -> bool {
+    let b = box_of(s, host);
+    if b == 0 { return false; }
+    s.lock_word(b + B_LOCK, true);
+    let n = peek(b + B_PUT);
+    if n - peek(b + B_TAKEN) >= ENTRIES { s.unlock_word(b + B_LOCK); return false; }
+    let e = b + B_START + ENTRY * (n % ENTRIES);
+    poke(e + E_KIND, kind);
+    poke(e + E_FROM, s.host_id());
+    poke(e + E_WINDOW, h);
+    poke(e + E_MESSAGE, message);
+    poke(e + E_W, wp);
+    poke(e + E_L, lp);
+    poke(e + E_TOKEN, token);
+    poke(e + E_MORE, more);
+    poke(b + B_PUT, n + 1);
+    s.unlock_word(b + B_LOCK);
+    s.share_word(RING, b + B_WORD, 0, 0);
+    true
+}
+/// What the box's thread does, from `child::watch`: it never ends before the process, and runs no code of the program's.
+pub fn work(record_at: u64) -> u64 {
+    let s = Mac { thread: peek(record_at + 24) };
+    let b = peek(record_at + 16);
+    let start = s.t(crate::own::SCRATCH);
+    loop {
+        s.set_t(crate::own::SCRATCH, start);
+        let word = peek32(b + B_WORD);
+        if peek32(b + B_ENDED) != 0 {
+            poke32(b + B_ENDED, 0);
+            s.take_lock();
+            some_ended(&s);
+            s.let_lock_go();
+            continue;
+        }
+        let e = scratch(&s, ENTRY);
+        if !take(&s, b, e) { s.share_word(SLEEP, b + B_WORD, word, 0); continue; }
+        s.take_lock();
+        entry(&s, e);
+        s.let_lock_go();
+    }
+}
+fn take<S: Sys>(s: &S, b: u64, to: u64) -> bool {
+    s.lock_word(b + B_LOCK, true);
+    let n = peek(b + B_TAKEN);
+    let there = n != peek(b + B_PUT);
+    if there { copy(to, b + B_START + ENTRY * (n % ENTRIES), ENTRY); poke(b + B_TAKEN, n + 1); }
+    s.unlock_word(b + B_LOCK);
+    there
+}
+/// A process whose box this one has ended: its windows go, and who waits for its answer goes on.
+fn some_ended<S: Sys>(s: &S) {
+    let f = state(s);
+    let mut link = f + P_PEERS;
+    while peek(link) != 0 {
+        let p = peek(link);
+        let host = peek(p + 8);
+        if s.alive(host) { link = p; continue; }
+        poke(link, peek(p));
+        s.unmap_shared(peek(p + 16), BOX);
+        s.unshare(name(s, 109, 0, host), peek(p + 24));
+        give_back(p);
+        forget(s, table(s), host);
+        layers_gone(s, host);
+        let mut a = peek(f + P_WAITS);
+        while a != 0 { if peek(a + A_HOST) == host { answered(s, a, 0); } a = peek(a); }
+    }
+    sync(s);
+}
+
+fn entry<S: Sys>(s: &S, e: u64) {
+    let (kind, from, h) = (peek(e + E_KIND), peek(e + E_FROM), peek(e + E_WINDOW));
+    let (message, wp, lp, token, more) = (peek(e + E_MESSAGE), peek(e + E_W), peek(e + E_L), peek(e + E_TOKEN), peek(e + E_MORE));
+    if kind == REPLY {
+        let mut a = peek(state(s) + P_WAITS);
+        while a != 0 && peek(a + A_TOKEN) != token { a = peek(a); }
+        if a != 0 { answered(s, a, wp); }
+        return;
+    }
+    if kind == THREAD_POST {
+        if let Some(t) = crate::user::thread_by_id(s, h) { crate::user::post_to(s, queue_of(t), 0, message, wp, arrived(s, lp)); }
+        return;
+    }
+    if kind == LOOK { sync(s); return; }
+    if kind == LAYER {
+        // The one that draws is watched, so that its layer goes when it ends.
+        let _ = box_of(s, from);
+        crate::bridge::serve_layers(s, service(s, s.host_id()));
+        sync(s);
+        show_layers(s);
+        return;
+    }
+    let w = record(s, h);
+    if w == 0 { if token != 0 { reply(s, from, token, 0); } return; }
+    match kind {
+        SEND => {
+            let m = keep(window::SM_SIZE);
+            poke(m + window::SM_WINDOW, w);
+            poke(m + window::SM_MESSAGE, message);
+            poke(m + window::SM_W, wp);
+            poke(m + window::SM_L, if message >= DO { lp } else { arrived(s, lp) });
+            poke(m + window::SM_UNICODE, more & 1);
+            poke(m + window::SM_HOST, from);
+            poke(m + window::SM_TOKEN, token);
+            poke(m + window::SM_MORE, more);
+            window::put_sent(s, m);
+        }
+        POST => window::post(s, w, message, wp, arrived(s, lp)),
+        INPUT => window::input_from(s, w, message, wp, lp, more),
+        PRESENT => {
+            let r = peek(w + W_SHARED);
+            let t = table(s);
+            s.lock_word(t + T_LOCK, true);
+            poke(r + R_DIRTY, 0);
+            s.unlock_word(t + T_LOCK);
+            window::present_window(s, w);
+        }
+        INVALIDATE => {
+            let area = if more & 8 != 0 { 0 } else { region::of(Rect::new(low(wp), high(wp), low(lp), high(lp))) };
+            crate::paint::invalidate(s, w, area, more & 1 != 0, more >> 1 & 3, more & 16 != 0);
+            if area != 0 { region::free(area); }
+        }
+        SHARE => reply(s, from, token, share_surface(s, w)),
+        PROP => { let r = window::prop_of(w, message, wp, lp); reply(s, from, token, r); }
+        LONG => { let r = window::plain_long(s, w, message, wp, lp & 1 != 0, lp >> 1); reply(s, from, token, r); }
+        _ => {}
+    }
+}
+/// lParam as a program of this width has it: a 32-bit one's has no more than 32 bits.
+fn arrived<S: Sys>(s: &S, lp: u64) -> u64 { if s.narrow() { lp & 0xFFFFFFFF } else { lp } }
+fn leaving<S: Sys>(s: &S, lp: u64) -> u64 { if s.narrow() { signed32(lp) } else { lp } }
+fn low(v: u64) -> i64 { signed32(v & 0xFFFFFFFF) as i64 }
+fn high(v: u64) -> i64 { signed32(v >> 32) as i64 }
+fn reply<S: Sys>(s: &S, host: u64, token: u64, r: u64) { if token != 0 { let _ = put(s, host, REPLY, 0, 0, r, 0, token, 0); } }
+
+// Waiting for an answer: what is waited for, the answer, whether it is there, and the event.
+const A_TOKEN: u64 = 8;
+const A_HOST: u64 = 16;
+const A_RESULT: u64 = 24;
+const A_DONE: u64 = 32;
+const A_EVENT: u64 = 40;
+
+fn begin<S: Sys>(s: &S, host: u64) -> u64 {
+    let f = state(s);
+    let a = keep(48);
+    let token = peek(f + P_TOKEN) + 1;
+    poke(f + P_TOKEN, token);
+    poke(a, peek(f + P_WAITS));
+    poke(a + A_TOKEN, token);
+    poke(a + A_HOST, host);
+    let e = crate::object::new(crate::object::EVENT);
+    poke(e + crate::object::LIMIT, 1);
+    poke(e + crate::object::COUNT, 1);
+    poke(a + A_EVENT, e);
+    poke(f + P_WAITS, a);
+    a
+}
+fn answered<S: Sys>(s: &S, a: u64, r: u64) {
+    if peek(a + A_DONE) != 0 { return; }
+    poke(a + A_RESULT, r);
+    poke(a + A_DONE, 1);
+    let e = peek(a + A_EVENT);
+    poke(e + crate::object::SIGNAL, 1);
+    crate::sync::signal(s, e);
+}
+/// Waits for the answer, or for `limit` milliseconds, and serves what others send to this thread meanwhile, so that two
+/// processes that send to each other don't stop. With `block` it doesn't.
+fn finish<S: Sys>(s: &S, a: u64, limit: u64, block: bool) -> Result<Option<u64>, Fault> {
+    let own = queue_of(s.thread());
+    let list = keep(16);
+    let start = s.ticks();
+    let mut fault = Ok(());
+    while peek(a + A_DONE) == 0 {
+        if !block {
+            if let Err(e) = window::serve_sent(s, own) { fault = Err(e); break; }
+            if peek(a + A_DONE) != 0 { break; }
+        }
+        let oe = peek(own + crate::user::Q_EVENT);
+        if peek(own + crate::user::Q_SENT) == 0 { poke(oe + crate::object::SIGNAL, 0); }
+        poke(list, peek(a + A_EVENT));
+        poke(list + 8, oe);
+        let passed = (s.ticks() - start) / 10000;
+        if limit != FOREVER && passed >= limit { break; }
+        // The host tells of a process that ends; this is for one that ended before it was asked to.
+        let time = if limit != FOREVER && limit - passed < 5000 { limit - passed } else { 5000 };
+        match crate::sync::wait(s, list, if block { 1 } else { 2 }, false, crate::sync::milliseconds(time), false) {
+            Ok(r) => if r == 0x102 && !s.alive(peek(a + A_HOST)) { break; },
+            Err(e) => { fault = Err(e); break; }
+        }
+    }
+    give_back(list);
+    let done = peek(a + A_DONE) != 0;
+    let r = peek(a + A_RESULT);
+    let mut link = state(s) + P_WAITS;
+    while peek(link) != 0 && peek(link) != a { link = peek(link); }
+    if peek(link) == a { poke(link, peek(a)); }
+    crate::object::release(s, peek(a + A_EVENT));
+    give_back(a);
+    fault?;
+    Ok(if done { Some(r) } else { None })
+}
+/// Asks a window's process for something that its box's thread does at once.
+fn ask<S: Sys>(s: &S, w: u64, kind: u64, message: u64, wp: u64, lp: u64) -> Result<u64, Fault> {
+    let host = peek(peek(w + W_STAND) + X_HOST);
+    let a = begin(s, host);
+    if !put(s, host, kind, handle(w), message, wp, lp, peek(a + A_TOKEN), 0) { answered(s, a, 0); }
+    Ok(finish(s, a, 2000, true)?.unwrap_or(0))
+}
+
+// Stand-ins.
+
+/// A window of any process of the session by its handle, or 0.
+pub fn any<S: Sys>(s: &S, h: u64) -> u64 {
+    let w = record(s, h);
+    if w != 0 {
+        // It may be in one of another process, or have one in it.
+        if some(s) { sync(s); }
+        return w;
+    }
+    let h = h & 0xFFFFFFFF;
+    if h < HWND_BASE || h & 1 != 0 { return 0; }
+    let i = (h & 0xFFFF) / 2;
+    if i < FIRST { return 0; }
+    window::ready(s);
+    let t = table(s);
+    if t == 0 { return 0; }
+    let r = t + RECORD * i;
+    let host = peek(r + R_HOST);
+    if peek(r + R_HANDLE) != h || host == s.host_id() { return 0; }
+    if !s.alive(host) { forget(s, t, host); sync(s); return 0; }
+    sync(s);
+    stand(s, h)
+}
+/// A window or a stand-in that this process has by this handle.
+fn stand<S: Sys>(s: &S, h: u64) -> u64 {
+    let w = window::at_place(s, (h & 0xFFFF) / 2);
+    if w != 0 && handle(w) == h && peek(w + W_FLAGS) & F_DESTROYED == 0 { w } else { 0 }
+}
+/// Brings the stand-ins up to date with the table, if it changed.
+pub fn sync<S: Sys>(s: &S) {
+    let f = state(s);
+    let t = peek(f + P_TABLE);
+    if t == 0 || peek(f + P_SEEN) == peek(t + T_CHANGES) { return; }
+    let me = s.host_id();
+    s.lock_word(t + T_LOCK, true);
+    poke(f + P_SEEN, peek(t + T_CHANGES));
+    // Those that are gone, off the list.
+    let mut dead = 0u64;
+    let mut link = f + P_STANDS;
+    while peek(link) != 0 {
+        let x = peek(link);
+        let w = peek(x + X_WINDOW);
+        if peek(peek(w + W_SHARED) + R_HANDLE) == handle(w) { link = x; continue; }
+        poke(link, peek(x));
+        poke(x, dead);
+        dead = x;
+        window::set_place(s, (handle(w) & 0xFFFF) / 2, 0);
+        s.set_p(STRANGERS, s.p(STRANGERS) - 1);
+    }
+    let mut i = FIRST;
+    while i < peek(t + T_HIGH) {
+        let r = t + RECORD * i;
+        let h = peek(r + R_HANDLE);
+        if h != 0 && peek(r + R_HOST) != me { one(s, f, r, i, h); }
+        i += 1;
+    }
+    s.unlock_word(t + T_LOCK);
+    while dead != 0 { let next = peek(dead); bury(s, f, peek(dead + X_WINDOW)); dead = next; }
+    // Where they are in the tree, now that each has its stand-in.
+    let mut x = peek(f + P_STANDS);
+    let mut any_new = false;
+    while x != 0 { if peek(x + X_NEW) != 0 { settle(s, x); any_new = true; } x = peek(x); }
+    if any_new { window::gen_bump(s); crate::bridge::windows_changed(s); }
+    // Parents that nobody had when their children were settled are there now, or never.
+}
+/// A stand-in's fields from its record. The table is locked.
+fn one<S: Sys>(s: &S, f: u64, r: u64, i: u64, h: u64) {
+    let mut w = window::at_place(s, i);
+    if w == 0 {
+        w = keep(W_SIZE);
+        let x = keep(STAND);
+        poke(w + W_HANDLE, h);
+        poke(w + W_FLAGS, F_FOREIGN);
+        poke(w + W_SHARED, r);
+        poke(w + W_STAND, x);
+        poke(w + W_CLASS, window::class_of_other(Wide { at: r + R_CLASS, count: peek(r + R_CLASS_COUNT) }, peek(r + R_CLASS_STYLE)));
+        poke(x + X_WINDOW, w);
+        poke(x + X_HOST, peek(r + R_HOST));
+        poke(x + X_PROCESS, peek(r + R_PROCESS));
+        poke(x + X_THREAD, peek(r + R_THREAD));
+        poke(x + X_NEXT, peek(f + P_STANDS));
+        poke(f + P_STANDS, x);
+        window::set_place(s, i, w);
+        s.set_p(STRANGERS, s.p(STRANGERS) + 1);
+    }
+    let x = peek(w + W_STAND);
+    if peek(x + X_CHANGES) == peek(r + R_CHANGES) { return; }
+    poke(x + X_CHANGES, peek(r + R_CHANGES));
+    if peek(x + X_NEW) == 0 {
+        for k in 0..4u64 { poke(x + X_WAS + 8 * k, peek(w + W_X + 8 * k)); }
+        poke(x + X_WAS_STYLE, peek(w + W_STYLE));
+    }
+    poke(x + X_NEW, 1);
+    for k in 0..14usize { poke(w + COPIED[k], peek(r + R_COPIED + 8 * k as u64)); }
+    poke(x + X_PARENT, peek(r + R_PARENT));
+    poke(x + X_OWNER, peek(r + R_OWNER));
+    let style = peek(w + W_STYLE);
+    poke(w + W_FLAGS, peek(w + W_FLAGS) & !(F_MINIMIZED | F_MAXIMIZED) | peek(r + R_MESSAGE_ONLY)
+        | if style & WS_MINIMIZE != 0 { F_MINIMIZED } else { 0 } | if style & WS_MAXIMIZE != 0 { F_MAXIMIZED } else { 0 });
+    let old = peek(w + W_TEXT);
+    let kept = keep_wide(Wide { at: r + R_TEXT, count: peek(r + R_TEXT_COUNT) });
+    poke(w + W_TEXT, kept.at);
+    poke(w + W_TEXT_COUNT, kept.count);
+    if old != 0 { give_back(old); }
+}
+/// Whether a parent is the desktop or the root of message-only windows, whose own list has only this process's.
+fn rootless<S: Sys>(s: &S, p: u64) -> bool { p == 0 || p == window::desktop(s) || p == window::message_root(s) }
+/// Puts a stand-in where it belongs in the tree, and shows what it covers or uncovers in a window of this process's.
+fn settle<S: Sys>(s: &S, x: u64) {
+    let w = peek(x + X_WINDOW);
+    let ph = peek(x + X_PARENT);
+    let p = if ph == handle(window::desktop(s)) { window::desktop(s) } else if ph == handle(window::message_root(s)) { window::message_root(s) } else { stand(s, ph) };
+    poke(x + X_NEW, 0);
+    let old = peek(w + W_PARENT);
+    let was = peek(x + X_WAS_STYLE) & WS_VISIBLE != 0;
+    let (l, t) = (peek(x + X_WAS) as i64, peek(x + X_WAS + 8) as i64);
+    let before = Rect::new(l, t, l + peek(x + X_WAS + 16) as i64, t + peek(x + X_WAS + 24) as i64);
+    if !rootless(s, old) { window::unlink(w); }
+    // A parent that isn't there yet: it is looked for again at the next change.
+    let p = if p == 0 { window::message_root(s) } else { p };
+    poke(w + W_PARENT, p);
+    poke(w + W_OWNER, if peek(x + X_OWNER) == 0 { 0 } else { stand(s, peek(x + X_OWNER)) });
+    if !rootless(s, p) { link(p, w); }
+    let now = window::rect_in_parent(w);
+    let shown = peek(w + W_STYLE) & WS_VISIBLE != 0;
+    let moved = old != p || !shown || now.l != before.l || now.t != before.t || now.r != before.r || now.b != before.b;
+    if was && moved && !rootless(s, old) && !is(old) { crate::paint::invalidate_parent_area(s, old, before); }
+    // Its process hears of its end: a window of the one in a window of the other makes them depend on each other.
+    if !rootless(s, p) { let _ = box_of(s, peek(x + X_HOST)); }
+}
+/// Among the siblings, in the order of all windows.
+fn link(p: u64, w: u64) {
+    let (mut above, mut c) = (0u64, peek(p + W_CHILD));
+    while c != 0 && order(c) > order(w) { above = c; c = peek(c + W_NEXT); }
+    if above == 0 { window::link_first(p, w); } else { window::link_after(above, w); }
+}
+/// A stand-in whose window is gone.
+fn bury<S: Sys>(s: &S, f: u64, w: u64) {
+    let p = peek(w + W_PARENT);
+    crate::bridge::window_gone(s, w);
+    // The windows in it go with it.
+    while peek(w + W_CHILD) != 0 {
+        let c = peek(w + W_CHILD);
+        window::unlink(c);
+        poke(c + W_PARENT, window::message_root(s));
+        if !is(c) { do_here(s, c, DO_DESTROY); }
+    }
+    if !rootless(s, p) {
+        window::unlink(w);
+        if !is(p) && peek(w + W_STYLE) & WS_VISIBLE != 0 { crate::paint::invalidate_parent_area(s, p, window::rect_in_parent(w)); }
+    }
+    window::forgotten(s, w);
+    crate::gdi::window_gone(s, w);
+    drop_surface(s, w);
+    poke(w + W_FLAGS, peek(w + W_FLAGS) | F_DESTROYED);
+    let x = peek(w + W_STAND);
+    poke(x + X_WHEN, s.ticks());
+    // Whoever has just looked it up may still have it, for a moment.
+    let mut link = f + P_DEAD;
+    while peek(link) != 0 {
+        let d = peek(link);
+        if s.ticks() - peek(d + X_WHEN) < 100000000 { link = d; continue; }
+        poke(link, peek(d));
+        let dw = peek(d + X_WINDOW);
+        window::drop_class_of_other(peek(dw + W_CLASS));
+        if peek(dw + W_TEXT) != 0 { give_back(peek(dw + W_TEXT)); }
+        if peek(dw + window::W_UPDATE) != 0 { region::free(peek(dw + window::W_UPDATE)); }
+        give_back(dw);
+        give_back(d);
+    }
+    poke(x, peek(f + P_DEAD));
+    poke(f + P_DEAD, x);
+}
+// Layers of other processes in windows of this one's, and the other way round: see `host/remote.m`.
+
+/// The name that a process takes others' frames by: a kept text of the runtime's scratch memory.
+fn service<S: Sys>(s: &S, host: u64) -> u64 {
+    let at = scratch(s, 64);
+    let start = b"mast.layers.";
+    for i in 0..12usize { poke8(at + i as u64, start[i] as u64); }
+    let v = peek(table(s) + T_LAYERS);
+    copy(at + 12, name(s, 46, host, v >> 32) + 1, 16);
+    copy(at + 28, name(s, 46, v, 0) + 1, 8);
+    poke8(at + 36, 0);
+    at
+}
+/// Where the name goes of the process that shows a window of this one's: 0 if it is this one itself.
+pub fn layer_name<S: Sys>(s: &S, h: u64, to: u64) -> u64 {
+    let w = any(s, h);
+    if w == 0 { return 0; }
+    let top = window::top_of(s, w);
+    if !is(top) { return 0; }
+    let host = peek(peek(top + W_STAND) + X_HOST);
+    copy(to, service(s, host), 37);
+    if put(s, host, LAYER, handle(w), 0, 0, 0, 0, 0) { 1 } else { 0 }
+}
+/// The number of the frames that this process draws a window with, or 0 for none any more.
+pub fn set_layer<S: Sys>(s: &S, h: u64, layer: u64) -> u64 {
+    let w = any(s, h);
+    if w == 0 || peek(w + W_SHARED) == 0 { return 0; }
+    let (t, r) = (table(s), peek(w + W_SHARED));
+    s.lock_word(t + T_LOCK, true);
+    // Another process may have come after this one, which keeps its own.
+    if peek(r + R_HANDLE) == handle(w) && (layer != 0 || peek(r + R_LAYER_HOST) == s.host_id()) {
+        poke(r + R_LAYER, layer);
+        poke(r + R_LAYER_HOST, if layer != 0 { s.host_id() } else { 0 });
+    }
+    s.unlock_word(t + T_LOCK);
+    let top = window::top_of(s, w);
+    if is(top) { let _ = put(s, peek(peek(top + W_STAND) + X_HOST), LAYER, handle(w), 0, 0, 0, 0, 0); }
+    1
+}
+/// Puts the layers that other processes draw in where their windows are in this one's.
+pub fn show_layers<S: Sys>(s: &S) {
+    let me = s.host_id();
+    let mut i = FIRST;
+    while i < s.p(WINDOW_ROOM) {
+        let w = window::at_place(s, i);
+        i += 1;
+        if w == 0 || peek(w + W_FLAGS) & F_DESTROYED != 0 || peek(w + W_SHARED) == 0 { continue; }
+        let r = peek(w + W_SHARED);
+        let layer = if peek(r + R_LAYER_HOST) == me { 0 } else { peek(r + R_LAYER) };
+        let shown = peek(w + W_FLAGS) & window::F_REMOTE != 0;
+        if layer == 0 && !shown { continue; }
+        let here = layer != 0 && !is(window::top_of(s, w));
+        if !here && !shown { continue; }
+        poke(w + W_FLAGS, if here { peek(w + W_FLAGS) | window::F_REMOTE } else { peek(w + W_FLAGS) & !window::F_REMOTE });
+        crate::bridge::layer_changed(s, w, if here { layer } else { 0 });
+    }
+}
+/// A process ended whose layers may be in windows of this one's.
+fn layers_gone<S: Sys>(s: &S, host: u64) {
+    let t = table(s);
+    s.lock_word(t + T_LOCK, true);
+    let mut i = FIRST;
+    while i < peek(t + T_HIGH) {
+        let r = t + RECORD * i;
+        if peek(r + R_LAYER_HOST) == host { poke(r + R_LAYER, 0); poke(r + R_LAYER_HOST, 0); }
+        i += 1;
+    }
+    s.unlock_word(t + T_LOCK);
+    show_layers(s);
+}
+/// Has a window's thread, of this process, do something without anybody waiting for it.
+fn do_here<S: Sys>(s: &S, w: u64, what: u64) {
+    let m = keep(window::SM_SIZE);
+    poke(m + window::SM_WINDOW, w);
+    poke(m + window::SM_MESSAGE, what);
+    poke(m + window::SM_HOST, s.host_id());
+    window::put_sent(s, m);
+}
+
+/// The windows below the desktop or the root of message-only windows, those of all processes in their order: a kept list
+/// ended by 0. Below others it is as `window::children_list`.
+pub fn below<S: Sys>(s: &S, p: u64) -> u64 {
+    let own = window::children_list(p);
+    if !rootless(s, p) { return own; }
+    let t = table(s);
+    if t == 0 { return own; }
+    if some(s) { sweep(s, t); }
+    sync(s);
+    if !some(s) { return own; }
+    let mut n = 0u64;
+    while peek(own + 8 * n) != 0 { n += 1; }
+    let list = keep(8 * (n + s.p(STRANGERS)) + 8);
+    copy(list, own, 8 * n);
+    give_back(own);
+    let mut x = peek(s.p(FOREIGN) + P_STANDS);
+    while x != 0 {
+        let w = peek(x + X_WINDOW);
+        if peek(w + W_PARENT) == p && peek(x + X_PARENT) == handle(p) {
+            let mut i = 0u64;
+            while i < n && order(peek(list + 8 * i)) > order(w) { i += 1; }
+            let mut k = n;
+            while k > i { poke(list + 8 * k, peek(list + 8 * k - 8)); k -= 1; }
+            poke(list + 8 * i, w);
+            n += 1;
+        }
+        x = peek(x);
+    }
+    poke(list + 8 * n, 0);
+    list
+}
+/// The next of the stand-ins that have the desktop for a parent, after `w` or, with 0, the first.
+pub fn next_top_level<S: Sys>(s: &S, w: u64) -> u64 {
+    let mut x = if w == 0 { peek(s.p(FOREIGN) + P_STANDS) } else { peek(peek(w + W_STAND)) };
+    while x != 0 { let o = peek(x + X_WINDOW); if peek(o + W_PARENT) == window::desktop(s) { return o; } x = peek(x); }
+    0
+}
+pub fn process_of(w: u64) -> u64 { peek(peek(w + W_STAND) + X_PROCESS) }
+pub fn thread_of(w: u64) -> u64 { peek(peek(w + W_STAND) + X_THREAD) }
+fn host_of(w: u64) -> u64 { peek(peek(w + W_STAND) + X_HOST) }
+
+// Messages.
+
+/// What the parameters of a message are, for one that goes to another process: numbers; a text in lParam; room for a
+/// text there, whose length is in wParam, or that the text itself says; WM_COPYDATA's data; or memory of the sender's,
+/// which means nothing elsewhere. Those from WM_USER on are the programs' own, and numbers to all others.
+const NUMBERS: u64 = 0;
+const TEXT_IN: u64 = 1;
+const TEXT_OUT: u64 = 2;
+const ITEM_OUT: u64 = 3;
+const DATA: u64 = 4;
+const MEMORY: u64 = 5;
+fn shape(message: u64) -> u64 {
+    match message & 0xFFFFFFFF {
+        0x0C | 0x1A | 0x1B | 0xC2 | 0x143 | 0x14A | 0x14C | 0x14D | 0x158 | 0x180 | 0x181 | 0x18C | 0x18F | 0x1A2 => TEXT_IN,
+        0x0D => TEXT_OUT,
+        0x148 | 0x189 => ITEM_OUT,
+        0x4A => DATA,
+        0x01 | 0x24 | 0x2B | 0x2C | 0x2D | 0x39 | 0x46 | 0x47 | 0x4E | 0x53 | 0x7C | 0x7D | 0x81 | 0x83 | 0xB2 | 0xB3 | 0xB4 | 0xC4 | 0xCB
+            | 0x191 | 0x192 | 0x198 | 0x152 | 0x164 | 0x213 | 0x214 | 0x216 | 0xE0 | 0xE9 | 0xEA => MEMORY,
+        _ => NUMBERS,
+    }
+}
+/// A piece of memory for one message, a file by the sender's number and the token: 16 bytes of numbers, then the data.
+fn parcel<S: Sys>(s: &S, host: u64, token: u64) -> u64 { name(s, 98, host, token) }
+const PARCEL: u64 = 16;
+
+/// SendMessage to a window of another process.
+pub fn send<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    Ok(send_in(s, w, message, wp, lp, unicode, FOREVER, false)?.unwrap_or(0))
+}
+/// The same with a limit in milliseconds: None if there was no answer in time.
+pub fn send_in<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, unicode: bool, limit: u64, block: bool) -> Result<Option<u64>, Fault> {
+    let kind = if message >= DO || lp == 0 { NUMBERS } else { shape(message) };
+    let h = handle(w);
+    let host = host_of(w);
+    if kind == NUMBERS {
+        let a = begin(s, host);
+        if !put(s, host, SEND, h, message, wp, leaving(s, lp), peek(a + A_TOKEN), if unicode { 1 } else { 0 }) { answered(s, a, 0); }
+        return finish(s, a, limit, block);
+    }
+    if kind == MEMORY { return Ok(Some(0)); }
+    // What goes with it, as the receiver gets it: text always in UTF-16.
+    let units = if kind == TEXT_OUT { wp & 0xFFFFFFFF } else { 0x1000 };
+    let mut text = Wide { at: 0, count: 0 };
+    let (mut data, mut number) = (0u64, 0u64);
+    let size = match kind {
+        TEXT_IN => { text = if unicode { s.wide(lp)? } else { crate::k_base::narrow_in(s, lp)? }; 2 * text.count }
+        DATA => {
+            number = s.rp(lp)?;
+            let n = s.r32(s.part(lp, 8, 4))?;
+            let at = s.rp(s.part(lp, 16, 8))?;
+            if n != 0 { data = s.span(at, n, READ)?; }
+            n
+        }
+        _ => least(2 * units, 0x400000),
+    };
+    let a = begin(s, host);
+    let n = parcel(s, s.host_id(), peek(a + A_TOKEN));
+    let mut map = 0u64;
+    let mut file = 0u64;
+    if let Ok((fd, _, _)) = s.share(n, PARCEL + size + 2) { file = fd + 1; map = s.map_shared(fd, PARCEL + size + 2).unwrap_or(0); }
+    if map == 0 { answered(s, a, 0); } else {
+        poke(map, if kind == TEXT_IN { text.count } else if kind == DATA { size } else { size / 2 });
+        poke(map + 8, number);
+        if kind == TEXT_IN { copy(map + PARCEL, text.at, size); } else if kind == DATA { copy(map + PARCEL, data, size); }
+        if !put(s, host, SEND, h, message, wp, 0, peek(a + A_TOKEN), 3) { answered(s, a, 0); }
+    }
+    let r = finish(s, a, limit, block);
+    let mut answer = r;
+    if let Ok(Some(count)) = r {
+        if map != 0 && (kind == TEXT_OUT || kind == ITEM_OUT) && count < 0x80000000 {
+            let got = Wide { at: map + PARCEL, count: least(count, size / 2) };
+            let room = if kind == TEXT_OUT { units } else { 2 * got.count + 2 };
+            answer = match window::give_text(s, lp, room, got, !unicode) { Ok(v) => Ok(Some(v)), Err(e) => Err(e) };
+        }
+    }
+    if map != 0 { s.unmap_shared(map, PARCEL + size + 2); }
+    if file != 0 { s.unshare(n, file - 1); }
+    answer
+}
+/// A message of another process's for a window of this thread's, from `window::serve_sent`: done, and answered.
+pub fn serve<S: Sys>(s: &S, m: u64) -> Result<(), Fault> {
+    let (host, token) = (peek(m + window::SM_HOST), peek(m + window::SM_TOKEN));
+    let r = served(s, m, host, token);
+    give_back(m);
+    reply(s, host, token, match r { Ok(v) => v, Err(_) => 0 });
+    r?;
+    Ok(())
+}
+fn served<S: Sys>(s: &S, m: u64, host: u64, token: u64) -> Answer {
+    let w = peek(m + window::SM_WINDOW);
+    let (message, wp, lp, more) = (peek(m + window::SM_MESSAGE), peek(m + window::SM_W), peek(m + window::SM_L), peek(m + window::SM_MORE));
+    if peek(w + W_FLAGS) & F_DESTROYED != 0 { return Ok(0); }
+    let h = handle(w);
+    if message >= DO { return done_for(s, w, h, message, wp, lp, more >> 1); }
+    if more & 2 == 0 { return window::send_as(s, w, message, wp, lp, more & 1 != 0); }
+    let n = parcel(s, host, token);
+    let Ok((fd, size)) = s.open_shared(n) else { return Ok(0); };
+    let map = s.map_shared(fd, size).unwrap_or(0);
+    let kind = shape(message);
+    let mut r = Ok(0);
+    if map != 0 && size >= PARCEL + 2 {
+        let count = peek(map);
+        let bytes = least(if kind == DATA { count } else { 2 * count }, size - PARCEL - 2);
+        // In the program's own memory, where its pointers can reach it.
+        let at = crate::heap::allocate(s, s.p(HEAP), bytes + 32, true);
+        if at != 0 {
+            let body = at + 24;
+            if kind == TEXT_IN || kind == DATA { copy(body, map + PARCEL, bytes); }
+            let mut to = body;
+            if kind == DATA {
+                to = at;
+                s.wp(at, peek(map + 8))?;
+                s.w32(s.part(at, 8, 4), bytes)?;
+                s.wp(s.part(at, 16, 8), if bytes == 0 { 0 } else { body })?;
+            }
+            r = window::send_as(s, w, message, if kind == TEXT_OUT { bytes / 2 } else { wp }, to, true);
+            if let Ok(v) = r { if (kind == TEXT_OUT || kind == ITEM_OUT) && v < 0x80000000 { copy(map + PARCEL, body, least(2 * v, bytes)); } }
+            crate::heap::free(s, s.p(HEAP), at);
+        }
+    }
+    if map != 0 { s.unmap_shared(map, size); }
+    s.close(fd);
+    r
+}
+/// What another process asks for of a window of this thread's.
+fn done_for<S: Sys>(s: &S, w: u64, h: u64, what: u64, wp: u64, lp: u64, more: u64) -> Answer {
+    let f = state(s);
+    match what {
+        DO_PLACE => window::SetWindowPos(s, h, more & 0xFFFFFFFF, wp & 0xFFFFFFFF, wp >> 32, lp & 0xFFFFFFFF, lp >> 32, more >> 32),
+        DO_SHOW => window::ShowWindow(s, h, wp),
+        DO_ENABLE => window::EnableWindow(s, h, wp),
+        DO_PARENT => window::SetParent(s, h, wp),
+        DO_ACTIVATE => window::SetForegroundWindow(s, h),
+        DO_DESTROY => { window::end(s, w)?; Ok(1) }
+        DO_LONG => window::window_long(s, h, wp, lp, true, 8, true),
+        DO_FOCUS => {
+            // To the window wp, which is this one or, in a window of this process, one of another's.
+            let to = any(s, wp);
+            poke(f + P_TOLD, 1);
+            let r = if to != 0 { window::set_focus(s, to) } else { Ok(0) };
+            poke(f + P_TOLD, 0);
+            r
+        }
+        DO_BLUR => {
+            if s.p(FOCUS) != w { return Ok(0); }
+            poke(f + P_TOLD, 1);
+            let r = window::set_focus(s, 0);
+            poke(f + P_TOLD, 0);
+            r
+        }
+        _ => Ok(0),
+    }
+}
+/// The same asked for: of a window's process, which does it before this goes on.
+fn have<S: Sys>(s: &S, w: u64, what: u64, wp: u64, lp: u64, more: u64) -> Result<Option<u64>, Fault> {
+    let host = host_of(w);
+    let a = begin(s, host);
+    if !put(s, host, SEND, handle(w), what, wp, lp, peek(a + A_TOKEN), more << 1) { answered(s, a, 0); }
+    let r = finish(s, a, FOREVER, false);
+    sync(s);
+    r
+}
+/// Without waiting for it.
+fn have_later<S: Sys>(s: &S, w: u64, what: u64, wp: u64, lp: u64, more: u64) -> bool { put(s, host_of(w), SEND, handle(w), what, wp, lp, 0, more << 1) }
+
+pub fn post<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) -> bool { put(s, host_of(w), POST, handle(w), message, wp, leaving(s, lp), 0, 0) }
+/// PostMessage to a window of another process.
+pub fn post_message<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    if shape(message) != NUMBERS { return crate::k_base::fail(s, ERROR_SYNC_ONLY); }
+    if !post(s, w, message, wp, lp) { return crate::k_base::fail(s, ERROR_QUOTA); }
+    Ok(1)
+}
+/// SendNotifyMessage's: the message is sent, and nobody waits.
+pub fn notify<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, unicode: bool) -> Answer {
+    if shape(message) != NUMBERS && lp != 0 { return crate::k_base::fail(s, ERROR_SYNC_ONLY); }
+    Ok(if put(s, host_of(w), SEND, handle(w), message, wp, leaving(s, lp), 0, if unicode { 1 } else { 0 }) { 1 } else { 0 })
+}
+/// PostThreadMessage to a thread of another process: its number has the process's in it. False if it isn't one with a box.
+pub fn post_thread<S: Sys>(s: &S, id: u64, message: u64, wp: u64, lp: u64) -> bool {
+    let host = id >> 12;
+    if host == 0 || host == s.host_id() || table(s) == 0 || !s.alive(host) { return false; }
+    put(s, host, THREAD_POST, id, message, wp, leaving(s, lp), 0, 0)
+}
+/// SendMessageTimeout.
+pub fn send_for<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, unicode: bool, flags: u64, time: u64, result: u64) -> Answer {
+    // SMTO_BLOCK 1. A limit of 0 is none that a program means.
+    match send_in(s, w, message, wp, lp, unicode, time & 0xFFFFFFFF, flags & 1 != 0)? {
+        Some(r) => { s.want64(result, r)?; Ok(1) }
+        None => crate::k_base::fail(s, ERROR_TIMEOUT),
+    }
+}
+
+// What programs do with windows of others.
+
+fn pack(a: u64, b: u64) -> u64 { (a & 0xFFFFFFFF) | (b & 0xFFFFFFFF) << 32 }
+pub fn set_pos<S: Sys>(s: &S, w: u64, after: u64, x: u64, y: u64, cx: u64, cy: u64, flags: u64) -> Answer {
+    // SWP_ASYNCWINDOWPOS 0x4000.
+    if flags & 0x4000 != 0 { return Ok(if have_later(s, w, DO_PLACE, pack(x, y), pack(cx, cy), after & 0xFFFFFFFF | (flags & 0x7FFF) << 32) { 1 } else { 0 }); }
+    Ok(have(s, w, DO_PLACE, pack(x, y), pack(cx, cy), after & 0xFFFFFFFF | (flags & 0x7FFF) << 32)?.unwrap_or(0))
+}
+pub fn show<S: Sys>(s: &S, w: u64, how: u64) -> Answer { Ok(have(s, w, DO_SHOW, how & 0xFFFFFFFF, 0, 0)?.unwrap_or(0)) }
+pub fn show_later<S: Sys>(s: &S, w: u64, how: u64) -> Answer {
+    let was = if peek(w + W_STYLE) & WS_VISIBLE != 0 { 1 } else { 0 };
+    let _ = have_later(s, w, DO_SHOW, how & 0xFFFFFFFF, 0, 0);
+    Ok(was)
+}
+pub fn enable<S: Sys>(s: &S, w: u64, on: u64) -> Answer { Ok(have(s, w, DO_ENABLE, on & 0xFFFFFFFF, 0, 0)?.unwrap_or(0)) }
+pub fn set_parent<S: Sys>(s: &S, w: u64, parent: u64) -> Answer { Ok(have(s, w, DO_PARENT, parent & 0xFFFFFFFF, 0, 0)?.unwrap_or(0)) }
+pub fn activate<S: Sys>(s: &S, w: u64) { let _ = have_later(s, w, DO_ACTIVATE, 0, 0, 0); }
+/// A child of another process in a window of this one's that goes: its process destroys it first.
+pub fn end_child<S: Sys>(s: &S, c: u64) -> Result<(), Fault> {
+    let h = handle(c);
+    let _ = have(s, c, DO_DESTROY, 0, 0, 0)?;
+    // One whose process didn't do it goes out of the tree all the same.
+    if stand(s, h) == c { window::unlink(c); poke(c + W_PARENT, window::message_root(s)); }
+    Ok(())
+}
+/// GetWindowLong and SetWindowLong: the plain fields. Its procedure is its process's own business.
+pub fn long<S: Sys>(s: &S, w: u64, index: u64, value: u64, set: bool, size: u64) -> Answer {
+    let i = signed32(index) as i64;
+    if i == -4 { return crate::k_base::fail(s, ERROR_ACCESS); }
+    let cut = |v: u64| -> u64 { if size == 4 { v & 0xFFFFFFFF } else { v } };
+    if set {
+        if i == -16 || i == -20 || i == -8 { return Ok(cut(have(s, w, DO_LONG, index, value, 0)?.unwrap_or(0))); }
+        return Ok(cut(ask(s, w, LONG, index, value, 1 | size << 1)?));
+    }
+    if i >= 0 { return Ok(cut(ask(s, w, LONG, index, 0, size << 1)?)); }
+    Ok(cut(match i {
+        -6 => peek(w + W_INSTANCE), -8 => handle(peek(w + W_OWNER)), -12 => peek(w + W_ID), -16 => peek(w + W_STYLE),
+        -20 => peek(w + W_EXSTYLE), -21 => peek(w + W_USERDATA), _ => return crate::k_base::fail(s, 1413),
+    }))
+}
+pub fn prop<S: Sys>(s: &S, w: u64, key: u64, value: u64, what: u64) -> Answer { ask(s, w, PROP, key, value, what) }
+/// The area of a window of another's to be painted: `area` in its client coordinates, or 0 for all of it.
+pub fn invalidate<S: Sys>(s: &S, w: u64, area: u64, erase: bool, kids: u64, frame: bool) {
+    let r = if area == 0 { Rect::new(0, 0, 0, 0) } else { region::bounds(area) };
+    let more = if erase { 1 } else { 0 } | kids << 1 | if area == 0 { 8 } else { 0 } | if frame { 16 } else { 0 };
+    let _ = put(s, host_of(w), INVALIDATE, handle(w), 0, window::pack32(r.l, r.t), window::pack32(r.r, r.b), 0, more);
+}
+
+/// The window that is active in the session, if another process has it: its handle or 0.
+pub fn foreground<S: Sys>(s: &S) -> u64 {
+    let t = table(s);
+    if t == 0 { return 0; }
+    let h = peek(t + T_FOREGROUND);
+    if h == 0 || record(s, h) != 0 { return 0; }
+    if any(s, h) != 0 { h } else { 0 }
+}
+/// A window of this process became the active one, or with `on` false isn't any more.
+pub fn active<S: Sys>(s: &S, w: u64, on: bool) {
+    let f = s.p(FOREIGN);
+    if f == 0 || peek(f + P_TABLE) == 0 { return; }
+    let t = peek(f + P_TABLE);
+    if on { poke(t + T_FOREGROUND, handle(w)); } else if peek(t + T_FOREGROUND) == handle(w) { poke(t + T_FOREGROUND, 0); }
+}
+
+// The focus and input. The windows of two processes in one another have one focus, as Windows joins their input: each
+// process has the window with the focus, or its stand-in.
+
+/// The focus went from `old` to `w` in this process. Those of other processes among them, and the process of the window
+/// that `w` is in, are told, unless this comes from them.
+pub fn focus_moved<S: Sys>(s: &S, old: u64, w: u64) {
+    if !some(s) || peek(s.p(FOREIGN) + P_TOLD) != 0 { return; }
+    if is(old) && (w == 0 || !is(w) || host_of(w) != host_of(old)) { let _ = have_later(s, old, DO_BLUR, 0, 0, 0); }
+    if w == 0 { return; }
+    if is(w) { let _ = have_later(s, w, DO_FOCUS, handle(w), 0, 0); return; }
+    let top = window::top_of(s, w);
+    if is(top) { let _ = have_later(s, top, DO_FOCUS, handle(w), 0, 0); }
+}
+/// Input for a window of another process: a message with the screen's point, or a key's with its character in `more`.
+pub fn input<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, more: u64) { let _ = put(s, host_of(w), INPUT, handle(w), message, wp, lp, 0, more); }
+
+// Surfaces that two processes draw in.
+
+fn round_page(size: u64) -> u64 { round_up(size, 0x4000) }
+/// Moves the surface of a window of this process into memory that others can map, and gives its number.
+fn share_surface<S: Sys>(s: &S, w: u64) -> u64 {
+    if peek(w + W_PIXELS) == 0 || peek(w + W_SLOT) == 0 { return 0; }
+    if peek(w + W_STAND) != 0 { return peek(peek(w + W_STAND) + X_SURFACE); }
+    poke(w + W_STAND, keep(STAND));
+    let old = peek(w + W_PIXELS);
+    let (sw, sh) = (peek(w + W_SW), peek(w + W_SH));
+    let p = new_surface(s, w, sw, sh);
+    if p == 0 { give_back(peek(w + W_STAND)); poke(w + W_STAND, 0); return 0; }
+    copy(p, old, 4 * sw * sh);
+    give_back(old);
+    poke(w + W_PIXELS, p);
+    announce(s, w, sw, sh);
+    peek(peek(w + W_STAND) + X_SURFACE)
+}
+/// Memory for a shared surface of this size, in X_ of `w`; what was there before is let go.
+fn new_surface<S: Sys>(s: &S, w: u64, sw: u64, sh: u64) -> u64 {
+    let x = peek(w + W_STAND);
+    let number = peek(x + X_SURFACE) + 1;
+    let size = round_page(4 * sw * sh);
+    let n = name(s, 112, handle(w), number);
+    let Ok((fd, _, had)) = s.share(n, size) else { return 0; };
+    if had < size && s.resize(fd, size).is_err() { s.unshare(n, fd); return 0; }
+    let Ok(p) = s.map_shared(fd, size) else { s.unshare(n, fd); return 0; };
+    poke(x + X_SURFACE, number);
+    poke(x + X_MAP, p);
+    poke(x + X_SIZE, size);
+    poke(x + X_FD, fd);
+    p
+}
+fn announce<S: Sys>(s: &S, w: u64, sw: u64, sh: u64) {
+    let (t, r) = (table(s), peek(w + W_SHARED));
+    s.lock_word(t + T_LOCK, true);
+    poke(r + R_SURFACE, peek(peek(w + W_STAND) + X_SURFACE));
+    poke(r + R_SURFACE_W, sw);
+    poke(r + R_SURFACE_H, sh);
+    changed(t, r);
+    s.unlock_word(t + T_LOCK);
+}
+/// A shared surface of another size, with what fits of the old: where it is, or 0 if the window's isn't shared.
+pub fn resize_surface<S: Sys>(s: &S, w: u64, sw: u64, sh: u64) -> u64 {
+    let x = peek(w + W_STAND);
+    if x == 0 || peek(x + X_MAP) == 0 { return 0; }
+    let (old, size, fd, number) = (peek(x + X_MAP), peek(x + X_SIZE), peek(x + X_FD), peek(x + X_SURFACE));
+    let p = new_surface(s, w, sw, sh);
+    if p == 0 { return 0; }
+    window::copy_surface(p, sw, sh, old, peek(w + W_SW), peek(w + W_SH));
+    announce(s, w, sw, sh);
+    // Who draws in the old one still has it, until it sees that there is a new one.
+    s.unmap_shared(old, size);
+    s.unshare(name(s, 112, handle(w), number), fd);
+    p
+}
+/// Lets go of a window's shared surface. Whether it had one.
+fn drop_surface<S: Sys>(s: &S, w: u64) {
+    let x = peek(w + W_STAND);
+    if x == 0 || peek(x + X_MAP) == 0 { return; }
+    s.unmap_shared(peek(x + X_MAP), peek(x + X_SIZE));
+    s.unshare(name(s, 112, handle(w), peek(x + X_SURFACE)), peek(x + X_FD));
+    poke(x + X_MAP, 0);
+    poke(w + W_PIXELS, 0);
+    if !is(w) { give_back(x); poke(w + W_STAND, 0); }
+}
+/// Before a DC for `w` is made: if its surface is another process's, that shares it.
+pub fn prepare<S: Sys>(s: &S, w: u64) {
+    sync(s);
+    let top = window::top_of(s, w);
+    if !is(top) { return; }
+    if peek(peek(top + W_SHARED) + R_SURFACE) == 0 { let _ = ask(s, top, SHARE, 0, 0, 0); }
+    surface(s, top);
+}
+/// Maps the surface of a stand-in, if it has another one now.
+fn surface<S: Sys>(s: &S, top: u64) {
+    let (t, r, x) = (table(s), peek(top + W_SHARED), peek(top + W_STAND));
+    let mut tries = 0u64;
+    while tries < 4 {
+        s.lock_word(t + T_LOCK, true);
+        let there = peek(r + R_HANDLE) == handle(top);
+        let (number, sw, sh) = (peek(r + R_SURFACE), peek(r + R_SURFACE_W), peek(r + R_SURFACE_H));
+        s.unlock_word(t + T_LOCK);
+        if !there || number == 0 || (number == peek(x + X_SURFACE) && peek(x + X_MAP) != 0) { return; }
+        drop_surface(s, top);
+        if let Ok((fd, size)) = s.open_shared(name(s, 112, handle(top), number)) {
+            if size >= 4 * sw * sh {
+                if let Ok(p) = s.map_shared(fd, size) {
+                    poke(x + X_SURFACE, number);
+                    poke(x + X_MAP, p);
+                    poke(x + X_SIZE, size);
+                    poke(x + X_FD, fd);
+                    poke(top + W_PIXELS, p);
+                    poke(top + W_SW, sw);
+                    poke(top + W_SH, sh);
+                    window::gen_bump(s);
+                    return;
+                }
+            }
+            s.close(fd);
+        }
+        // It was sized meanwhile.
+        tries += 1;
+    }
+}
+/// Before anything is drawn in `w`, whose top-level window may be another process's: what changed there is seen. False if
+/// the window is gone.
+pub fn before_drawing<S: Sys>(s: &S, w: u64) -> bool {
+    let top = window::top_of(s, w);
+    if !is(top) && !is(w) { return true; }
+    sync(s);
+    if peek(w + W_FLAGS) & F_DESTROYED != 0 { return false; }
+    let top = window::top_of(s, w);
+    if is(top) { surface(s, top); }
+    true
+}
+/// What was drawn in others' windows is to be shown by their processes.
+pub fn shown<S: Sys>(s: &S) {
+    if !some(s) { return; }
+    let t = table(s);
+    let mut x = peek(s.p(FOREIGN) + P_STANDS);
+    while x != 0 {
+        let w = peek(x + X_WINDOW);
+        if peek(w + W_FLAGS) & F_DIRTY != 0 {
+            poke(w + W_FLAGS, peek(w + W_FLAGS) & !F_DIRTY);
+            let r = peek(w + W_SHARED);
+            // One that already waits to be shown is shown with this too.
+            s.lock_word(t + T_LOCK, true);
+            let waits = peek(r + R_HANDLE) != handle(w) || peek(r + R_DIRTY) != 0;
+            if !waits { poke(r + R_DIRTY, 1); }
+            s.unlock_word(t + T_LOCK);
+            if !waits && !put(s, peek(x + X_HOST), PRESENT, handle(w), 0, 0, 0, 0, 0) { poke(r + R_DIRTY, 0); }
+        }
+        x = peek(x);
+    }
+}
+
+// Names with a number that is the same in every process: registered messages, clipboard formats and properties.
+
+const NAMES: u64 = 4096;
+const NAME: u64 = 520;
+const NAME_TABLE: u64 = 64 + NAMES * NAME;
+/// The numbers from here on, and past them each process's own, see `window::S_ATOM`.
+pub const FIRST_NAME: u64 = 0xC000;
+pub const OWN_NAMES: u64 = 0xE000;
+
+fn names<S: Sys>(s: &S) -> u64 {
+    let f = state(s);
+    if peek(f + P_NAMES) == 0 {
+        let n = name(s, 110, 0, 1);
+        let mut t = 1u64;
+        if let Ok((fd, _, size)) = s.share(n, NAME_TABLE) { if size >= NAME_TABLE { t = s.map_shared(fd, NAME_TABLE).unwrap_or(1); } }
+        poke(f + P_NAMES, t);
+    }
+    peek(f + P_NAMES)
+}
+/// The number of a name, new if nobody has it: 0 without a session or for one too long.
+pub fn name_number<S: Sys>(s: &S, w: Wide) -> u64 {
+    if w.count == 0 || w.count > 255 { return 0; }
+    let t = names(s);
+    if t == 1 { return 0; }
+    s.lock_word(t, true);
+    let mut i = 0u64;
+    let n = peek(t + 8);
+    while i < n && !crate::text::same(Wide { at: t + 64 + NAME * i + 8, count: peek(t + 64 + NAME * i) }, w) { i += 1; }
+    if i == n && n < NAMES {
+        copy(t + 64 + NAME * i + 8, w.at, 2 * w.count);
+        poke(t + 64 + NAME * i, w.count);
+        poke(t + 8, n + 1);
+    }
+    s.unlock_word(t);
+    if i < NAMES { FIRST_NAME + i } else { 0 }
+}
+/// The name of a number that another process may have registered.
+pub fn name_of<S: Sys>(s: &S, number: u64) -> Option<Wide> {
+    if number < FIRST_NAME || number >= FIRST_NAME + NAMES { return None; }
+    let t = names(s);
+    if t == 1 || number - FIRST_NAME >= peek(t + 8) { return None; }
+    let e = t + 64 + NAME * (number - FIRST_NAME);
+    Some(Wide { at: e + 8, count: peek(e) })
+}
