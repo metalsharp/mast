@@ -163,3 +163,30 @@ MastTaskDialogProc i64(handle,u32,u64,i64) implemented
 module icons commctrl
 LoadIconMetric i32(handle,ptr,i32,ptr) implemented
 LoadIconWithScaleDown i32(handle,ptr,i32,i32,ptr) @381 implemented
+
+module common commctrl
+CreateStatusWindow = comctl32.CreateStatusWindowA
+DrawStatusText = comctl32.DrawStatusTextA
+CreatePropertySheetPage = comctl32.CreatePropertySheetPageA
+PropertySheet = comctl32.PropertySheetA
+ImageList_LoadImage = comctl32.ImageList_LoadImageA
+FlatSB_EnableScrollBar = user32.EnableScrollBar
+FlatSB_GetScrollInfo = user32.GetScrollInfo
+FlatSB_GetScrollPos = user32.GetScrollPos
+FlatSB_GetScrollRange = user32.GetScrollRange
+FlatSB_SetScrollInfo = user32.SetScrollInfo
+FlatSB_SetScrollPos = user32.SetScrollPos
+FlatSB_SetScrollRange = user32.SetScrollRange
+FlatSB_ShowScrollBar = user32.ShowScrollBar
+FlatSB_GetScrollPropPtr bool(handle,i32,ptr) stub 0 - commctrl
+
+module common dpa_dsa
+DSA_Clone ptr(ptr) implemented
+DSA_Sort bool(ptr,ptr,i64) implemented
+DPA_Merge bool(ptr,ptr,u32,ptr,ptr,i64) @11 stub 0 -
+DPA_LoadStream i32(ptr,ptr,ptr,ptr) @9 stub 0x80004001 -
+DPA_SaveStream i32(ptr,ptr,ptr,ptr) @10 stub 0x80004001 -
+CreateMRUListW handle(ptr) @400 stub 0 - https://learn.microsoft.com/en-us/windows/win32/shell/createmrulist
+AddMRUStringW i32(handle,wstr) @401 stub 0xFFFFFFFF - https://learn.microsoft.com/en-us/windows/win32/shell/addmrustring
+EnumMRUListW i32(handle,i32,ptr,u32) @403 stub 0xFFFFFFFF - https://learn.microsoft.com/en-us/windows/win32/shell/enummrulist
+FreeMRUList i32(handle) @152 stub 0 - https://learn.microsoft.com/en-us/windows/win32/shell/freemrulist

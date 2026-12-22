@@ -1,0 +1,214 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The file of an installer's database: a compound file, [MS-CFB], of which only the tables are held in memory and the
+//! streams are read as they are needed. A package is often hundreds of megabytes, nearly all of it a cabinet.
+
+use crate::effects::*;
+use crate::object;
+use crate::own::{Wide, copy, fill, give_back, keep, scratch};
+use crate::state::*;
+
+const F_HANDLE: u64 = 0;
+const F_SHIFT: u64 = 8;
+const F_FAT: u64 = 16;
+const F_SECTORS: u64 = 24;
+const F_MINI: u64 = 32;
+const F_MINIS: u64 = 40;
+const F_DIR: u64 = 48;
+const F_ENTRIES: u64 = 56;
+/// The chain of the root's stream, in which the small ones are: its sectors, 4 bytes each.
+const F_SMALL: u64 = 64;
+const F_CUTOFF: u64 = 72;
+const F_SMALLS: u64 = 80;
+const F_SIZE: u64 = 88;
+
+const END: u64 = 0xFFFFFFFE;
+/// No entry.
+pub const NONE: u64 = 0xFFFFFFFF;
+
+/// Reads at a place of the file, all of it.
+fn at_place<S: Sys>(s: &S, f: u64, to: u64, count: u64, at: u64) -> bool {
+    let o = match object::get(s, peek(f + F_HANDLE), object::FILE) { Ok(o) => o, Err(_) => return false };
+    let mut done = 0u64;
+    while done < count {
+        match crate::file::read(s, o, to + done, count - done, Some(at + done)) { Ok(n) => { if n == 0 { return false; } done += n; } Err(_) => return false }
+    }
+    true
+}
+fn sector_at(f: u64, n: u64) -> u64 { (n + 1) << peek(f + F_SHIFT) as u32 }
+fn next(f: u64, n: u64) -> u64 { if n >= peek(f + F_SECTORS) { END } else { peek32(peek(f + F_FAT) + 4 * n) } }
+/// All of a chain, in new memory, and its size in whole sectors. The last sector of the file may be a part of one.
+fn chain<S: Sys>(s: &S, f: u64, first: u64, limit: u64) -> (u64, u64) {
+    let size = 1u64 << peek(f + F_SHIFT) as u32;
+    let mut n = 0u64;
+    let mut c = first;
+    while c < 0xFFFFFFFA && n < limit { n += 1; c = next(f, c); }
+    let to = keep(n * size + 8);
+    c = first;
+    for i in 0..n { let _ = at_place(s, f, to + i * size, size, sector_at(f, c)); c = next(f, c); }
+    (to, n * size)
+}
+
+/// Opens one: its record, or the error. 1619 is ERROR_INSTALL_PACKAGE_OPEN_FAILED, 1620 ..._INVALID.
+pub fn open<S: Sys>(s: &S, path: Wide) -> Result<u64, u64> {
+    let h = match crate::k_files::create_file(s, path, 0x80000000, 7, 3, 0) { Ok(h) => h, Err(_) => return Err(110) };
+    if h == 0xFFFFFFFFFFFFFFFF { return Err(110); }
+    let f = keep(96);
+    poke(f + F_HANDLE, h);
+    let head = scratch(s, 512);
+    fill(head, 0, 512);
+    if !at_place(s, f, head, 512, 0) || !crate::cfb::is_file(head, 512) { close(s, f); return Err(1620); }
+    let shift = peek16(head + 30);
+    if shift != 9 && shift != 12 { close(s, f); return Err(1620); }
+    let size = 1u64 << shift as u32;
+    poke(f + F_SHIFT, shift);
+    poke(f + F_CUTOFF, peek32(head + 56));
+    // The sectors of the FAT are in the header, and further ones in a chain of sectors of their own.
+    let count = peek32(head + 44);
+    if count > 0x100000 { close(s, f); return Err(1620); }
+    let fat = keep(count * size + 8);
+    poke(f + F_FAT, fat);
+    let list = scratch(s, size);
+    let (mut from, mut room, mut more) = (head + 76, 109u64, peek32(head + 68));
+    let mut k = 0u64;
+    let mut i = 0u64;
+    while i < count {
+        if k == room {
+            if more >= 0xFFFFFFFA || !at_place(s, f, list, size, sector_at(f, more)) { close(s, f); return Err(1620); }
+            from = list; room = size / 4 - 1; k = 0;
+            more = peek32(list + size - 4);
+        }
+        if !at_place(s, f, fat + i * size, size, sector_at(f, peek32(from + 4 * k))) { close(s, f); return Err(1620); }
+        k += 1;
+        i += 1;
+    }
+    poke(f + F_SECTORS, count * size / 4);
+    let (dir, dir_size) = chain(s, f, peek32(head + 48), 0x100000);
+    poke(f + F_DIR, dir);
+    poke(f + F_ENTRIES, dir_size / 128);
+    let (mini, mini_size) = chain(s, f, peek32(head + 60), 0x100000);
+    poke(f + F_MINI, mini);
+    poke(f + F_MINIS, mini_size / 4);
+    if dir_size < 128 { close(s, f); return Err(1620); }
+    // The chain of the stream with the small ones, for getting at a place in it.
+    let mut n = 0u64;
+    let mut c = peek32(dir + 116);
+    while c < 0xFFFFFFFA && n < 0x1000000 { n += 1; c = next(f, c); }
+    let small = keep(4 * n + 8);
+    c = peek32(dir + 116);
+    for i in 0..n { poke32(small + 4 * i, c); c = next(f, c); }
+    poke(f + F_SMALL, small);
+    poke(f + F_SMALLS, n);
+    Ok(f)
+}
+pub fn close<S: Sys>(s: &S, f: u64) {
+    object::close(s, peek(f + F_HANDLE));
+    for field in [F_FAT, F_MINI, F_DIR, F_SMALL].iter() { if peek(f + *field) != 0 { give_back(peek(f + *field)); } }
+    give_back(f);
+}
+
+// Entries of the directory, by number. The root is 0.
+
+fn entry(f: u64, n: u64) -> u64 { peek(f + F_DIR) + 128 * n }
+pub fn name(f: u64, n: u64) -> Wide { let e = entry(f, n); let b = peek16(e + 64); Wide { at: e, count: if b < 2 || b > 64 { 0 } else { b / 2 - 1 } } }
+/// 1 for a storage, 2 for a stream.
+pub fn kind(f: u64, n: u64) -> u64 { peek8(entry(f, n) + 66) }
+pub fn size(f: u64, n: u64) -> u64 { let v = peek(entry(f, n) + 120); if peek(f + F_SHIFT) == 9 { v & 0xFFFFFFFF } else { v } }
+/// The entries right under a storage, in scratch memory: how many, and where their numbers are, 8 bytes each.
+pub fn children<S: Sys>(s: &S, f: u64, parent: u64) -> (u64, u64) {
+    let limit = peek(f + F_ENTRIES);
+    let list = scratch(s, 8 * limit + 8);
+    let stack = scratch(s, 8 * limit + 24);
+    let seen = scratch(s, limit + 8);
+    fill(seen, 0, limit + 8);
+    let mut n = 0u64;
+    let mut depth = 1u64;
+    poke(stack, peek32(entry(f, parent) + 76));
+    while depth > 0 {
+        depth -= 1;
+        let e = peek(stack + 8 * depth);
+        if e >= limit || peek8(seen + e) != 0 { continue; }
+        poke8(seen + e, 1);
+        poke(list + 8 * n, e);
+        n += 1;
+        // Its two neighbours. Each entry goes on the stack once at most for each of the others.
+        for side in [68u64, 72].iter() {
+            let c = peek32(entry(f, e) + *side);
+            if c < limit && peek8(seen + c) == 0 && depth < limit + 2 { poke(stack + 8 * depth, c); depth += 1; }
+        }
+    }
+    (n, list)
+}
+
+// A stream as it is read: 48 bytes that begin with these.
+
+const R_FILE: u64 = 0;
+const R_SIZE: u64 = 8;
+pub const R_AT: u64 = 16;
+const R_FIRST: u64 = 24;
+/// The sector of the place where reading goes on, and which one of the stream's it is.
+const R_SECTOR: u64 = 32;
+const R_INDEX: u64 = 40;
+pub const R_ALL: u64 = 48;
+
+pub fn begin(r: u64, f: u64, n: u64) {
+    poke(r + R_FILE, f);
+    poke(r + R_SIZE, size(f, n));
+    poke(r + R_AT, 0);
+    poke(r + R_FIRST, peek32(entry(f, n) + 116));
+    poke(r + R_SECTOR, peek32(entry(f, n) + 116));
+    poke(r + R_INDEX, 0);
+}
+pub fn length(r: u64) -> u64 { peek(r + R_SIZE) }
+/// Reads on from where it is: how much it got.
+pub fn read<S: Sys>(s: &S, r: u64, to: u64, count: u64) -> u64 {
+    let f = peek(r + R_FILE);
+    let at = peek(r + R_AT);
+    let total = peek(r + R_SIZE);
+    if at >= total { return 0; }
+    let count = least(count, total - at);
+    let small = total < peek(f + F_CUTOFF);
+    let shift = if small { 6u32 } else { peek(f + F_SHIFT) as u32 };
+    let unit = 1u64 << shift;
+    let step = |c: u64| -> u64 { if small { if c >= peek(f + F_MINIS) { END } else { peek32(peek(f + F_MINI) + 4 * c) } } else { next(f, c) } };
+    let mut done = 0u64;
+    while done < count {
+        let place = at + done;
+        let want = place >> shift;
+        let (mut c, mut i) = (peek(r + R_SECTOR), peek(r + R_INDEX));
+        if i > want { c = peek(r + R_FIRST); i = 0; }
+        while i < want && c < 0xFFFFFFFA { c = step(c); i += 1; }
+        if c >= 0xFFFFFFFA { break; }
+        let within = place & (unit - 1);
+        let mut n = least(unit - within, count - done);
+        let mut from = 0u64;
+        if small {
+            // Its sector is a part of one of the root's stream.
+            let o = (c << 6) + within;
+            let big = o >> peek(f + F_SHIFT) as u32;
+            if big >= peek(f + F_SMALLS) { break; }
+            from = sector_at(f, peek32(peek(f + F_SMALL) + 4 * big)) + (o & ((1 << peek(f + F_SHIFT) as u32) - 1));
+        } else {
+            from = sector_at(f, c) + within;
+            // Sectors that follow each other are read together.
+            while done + n < count { let d = step(c); if d != c + 1 { break; } c = d; i += 1; n = least(n + unit, count - done); }
+        }
+        poke(r + R_SECTOR, c);
+        poke(r + R_INDEX, i);
+        if !at_place(s, f, to + done, n, from) { break; }
+        done += n;
+    }
+    poke(r + R_AT, at + done);
+    done
+}
+/// All of a stream in new memory, with a zero after it, and its size.
+pub fn whole<S: Sys>(s: &S, f: u64, n: u64) -> (u64, u64) {
+    let r = scratch(s, R_ALL);
+    begin(r, f, n);
+    let total = size(f, n);
+    let to = keep(total + 8);
+    let got = read(s, r, to, total);
+    (to, got)
+}
+pub fn copy_reader(to: u64, from: u64) { copy(to, from, R_ALL); }

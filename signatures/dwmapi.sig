@@ -3,7 +3,7 @@ dll dwmapi.dll 0x184600000
 
 module theme dwmapi
 DwmIsCompositionEnabled i32(ptr) implemented
-DwmEnableComposition i32(ptr) implemented
+DwmEnableComposition i32(ptr) @102 implemented
 DwmSetWindowAttribute i32(ptr,ptr,ptr,ptr) implemented
 DwmGetWindowAttribute i32(ptr,ptr,ptr,ptr) implemented
 DwmExtendFrameIntoClientArea i32(ptr,ptr) implemented
@@ -28,3 +28,9 @@ DwmTetherContact i32(u32,i32,u64) partial
 DwmRenderGesture i32(u32,u32,ptr,ptr) partial
 DwmUnregisterThumbnail i32(ptr) implemented
 DwmUpdateThumbnailProperties i32(ptr,ptr) implemented
+
+module sys_rest dwmapi
+DwmAttachMilContent i32(handle) stub 0x80004001 -
+DwmDetachMilContent i32(handle) stub 0x80004001 -
+DwmGetGraphicsStreamClient i32(u32,ptr) stub 0x80004001 -
+DwmGetGraphicsStreamTransformHint i32(u32,ptr) stub 0x80004001 -

@@ -20,7 +20,7 @@ GetThemeAppProperties u32() implemented
 IsThemePartDefined i32(ptr,ptr,ptr) implemented
 IsThemeBackgroundPartiallyTransparent i32(ptr,ptr,ptr) implemented
 DrawThemeBackground i32(ptr,ptr,ptr,ptr,ptr,ptr) implemented
-DrawThemeBackgroundEx i32(ptr,ptr,ptr,ptr,ptr,ptr) implemented
+DrawThemeBackgroundEx i32(ptr,ptr,ptr,ptr,ptr,ptr) @47 implemented
 DrawThemeText i32(ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr) implemented
 DrawThemeTextEx i32(ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr) implemented
 DrawThemeEdge i32(ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr) implemented
@@ -68,3 +68,20 @@ module theme uxtheme
 GetCurrentThemeName i32(ptr,i32,ptr,i32,ptr,i32) stub 0x80070490 -
 GetThemeBackgroundRegion i32(handle,handle,i32,i32,ptr,ptr) stub 0x80070006 -
 GetThemePropertyOrigin i32(handle,i32,i32,i32,ptr) stub 0x80070006 -
+
+module sys_rest uxtheme
+GetBufferedPaintTargetRect i32(handle,ptr) stub 0x80070006 -
+GetThemeAnimationProperty i32(handle,i32,i32,i32,ptr,u32,ptr) stub 0x80070006 -
+GetThemeAnimationTransform i32(handle,i32,i32,u32,ptr,u32,ptr) stub 0x80070006 -
+GetThemeTimingFunction i32(handle,i32,ptr,u32,ptr) stub 0x80070006 -
+GetThemeBitmap i32(handle,i32,i32,i32,u32,ptr) stub 0x80070006 -
+GetThemeDocumentationProperty i32(wstr,wstr,ptr,i32) stub 0x80070002 -
+GetThemeFilename i32(handle,i32,i32,i32,ptr,i32) stub 0x80070006 -
+GetThemeIntList i32(handle,i32,i32,i32,ptr) stub 0x80070006 -
+GetThemeStream i32(handle,i32,i32,i32,ptr,ptr,handle) stub 0x80070006 -
+GetThemeSysInt i32(handle,i32,ptr) stub 0x80070006 -
+GetThemeSysString i32(handle,i32,ptr,i32) stub 0x80070006 -
+GetThemeTextMetrics i32(handle,handle,i32,i32,ptr) stub 0x80070006 -
+BeginPanningFeedback bool(handle) stub 0 50
+EndPanningFeedback bool(handle,bool) stub 0 50
+UpdatePanningFeedback bool(handle,i32,i32,bool) stub 0 50

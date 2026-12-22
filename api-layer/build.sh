@@ -25,6 +25,11 @@ export RATTLE_ARM64_BATCH="${RATTLE_ARM64_BATCH:-120}"
 export RATTLE_STOP_ON_SKIP="${RATTLE_STOP_ON_SKIP-$name::}"
 core="$root/build/stage0-core"
 
+# The kept folder has nothing of a crate's own. If a stopped build left one that has, it would answer with that old build.
+if [ -d "$core" ] && [ -n "$(find "$core" -maxdepth 1 \( -name 'Crate_*' ! -name 'Crate_core*' -o -name arm64.s \) -print -quit)" ]; then
+  echo "note: $core has another build's results and is made anew" >&2
+  rm -rf "$core"
+fi
 rm -rf "$WORK"
 if [ -d "$core" ]; then cp -R "$core" "$WORK"; else mkdir -p "$WORK"; fi
 status=0

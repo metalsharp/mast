@@ -1282,9 +1282,10 @@ static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
         if (m->exports[i].name) { names++; letters += strlen(m->exports[i].name) + 1; }
     }
     qsort(rows, n, sizeof *rows, by_name);
-    uint8_t *taken = calloc(1, most + n + 2);
+    // From 3000, where Windows has none: a number that the bridge doesn't give must not lead to another function.
+    uint8_t *taken = calloc(1, most + n + 3002);
     for (size_t i = 0; i < n; i++) taken[rows[i].ordinal] = 1;
-    uint32_t next = 1;
+    uint32_t next = 3000;
     for (size_t i = 0; i < n; i++) if (!rows[i].ordinal) { while (taken[next]) next++; taken[next] = 1; rows[i].ordinal = next; if (next > most) most = next; }
     free(taken);
     size_t text = aligned(16 * n + 1, 4096), at = 0x1000 + text, table = 40 + 4 * (size_t)most + 6 * names, exports = table + letters;
@@ -1390,10 +1391,13 @@ static int image_file(const char *dll) {
 }
 
 extern uint64_t mast_bridge_window_event(uint64_t thread, uint64_t window, uint64_t event);
+// host/remote.m
+extern uint64_t mast_remote_show(uint64_t thread, uint64_t window, uint64_t number);
+extern void mast_remote_serve(const char *name);
 uint64_t mast_bridge(uint64_t t, uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     (void)c; (void)d; (void)e; (void)f;
     // The records of bridges' own threads don't have it.
-    if (FIELD(t, CPU_NARROW)) bridge_narrow = 1;
+    if (t && FIELD(t, CPU_NARROW)) bridge_narrow = 1;
     switch (what) {
     case BRIDGE_HAS:
         pthread_once(&scanned, scan);
@@ -1421,6 +1425,8 @@ uint64_t mast_bridge(uint64_t t, uint64_t what, uint64_t a, uint64_t b, uint64_t
         return (uint64_t)(n && n->name ? n->name : "a native function");
     }
     case BRIDGE_WINDOW: return mast_bridge_window_event(t, a, b);
+    case BRIDGE_REMOTE: return mast_remote_show(t, a, b);
+    case BRIDGE_SERVE: mast_remote_serve((const char *)a); return 0;
     case BRIDGE_END:
         mast_runtime_unlock();
         for (Bridge *x = bridges; x; x = x->next) if (x->state == 1 && x->table->process_detach) x->table->process_detach();

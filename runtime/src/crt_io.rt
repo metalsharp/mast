@@ -97,7 +97,7 @@ fn open_path<S: Sys>(s: &S, name: Wide, flags: u64, share: u64, mode: u64) -> Re
     if flags & 0x40 != 0 { attributes |= 0x4000000; access |= file::DELETE; }
     let h = k_files::create_file(s, name, access, sharing | if flags & 0x40 != 0 { 4 } else { 0 }, how, attributes)?;
     if h == END { from_windows(s, last_error(s)); return Ok(None); }
-    let mut kind = if flags & 0x8000 != 0 { 0 } else if flags & 0x74000 != 0 || crt::file_mode(s) == 0x4000 { TEXT } else { 0 };
+    let mut kind = if flags & 0x8000 != 0 { 0 } else if flags & 0x74000 != 0 || crt::file_mode(s) != 0x8000 { TEXT } else { 0 };
     if flags & 0x30000 != 0 { kind |= UTF16; }
     if flags & 0x40000 != 0 { kind |= UTF8; }
     if flags & 8 != 0 { kind |= APPEND; }
@@ -385,13 +385,13 @@ fn raw_put<S: Sys>(s: &S, f: u64, v: u64) -> bool {
 fn put_byte<S: Sys>(s: &S, f: u64, v: u64) -> bool { if v == 10 && fd_flags(s, f) & TEXT != 0 && !raw_put(s, f, 13) { return false; } raw_put(s, f, v) }
 /// What follows each call that writes: a stream without a buffer, or one to the console, keeps nothing.
 fn settle<S: Sys>(s: &S, f: u64) -> bool { if is(f, HELD) && (peek(f + BUFFERING) == NONE || device(s, peek(f + FD))) { flush(s, f) } else { true } }
-/// A unit of wide text, in the encoding of the stream.
+/// A unit of wide text, in the encoding of the stream. One opened as binary has it as it is.
 fn put_wide<S: Sys>(s: &S, f: u64, w: Wide, i: u64) -> (u64, bool) {
     let flags = fd_flags(s, f);
     let (_, n, _) = text::decode16(w, i);
-    if flags & UTF16 != 0 && !device(s, peek(f + FD)) {
+    if (flags & UTF16 != 0 || flags & TEXT == 0) && !device(s, peek(f + FD)) {
         let v = w.get(i);
-        if v == 10 && !(raw_put(s, f, 13) && raw_put(s, f, 0)) { return (1, false); }
+        if v == 10 && flags & TEXT != 0 && !(raw_put(s, f, 13) && raw_put(s, f, 0)) { return (1, false); }
         return (1, raw_put(s, f, v & 0xFF) && raw_put(s, f, v >> 8));
     }
     let to = if flags & UTF16 != 0 { s.p(OUTPUT_PAGE) } else if flags & UTF8 != 0 { text::UTF8 } else { page(s) };
@@ -407,12 +407,12 @@ fn get_unit<S: Sys>(s: &S, f: u64) -> u64 {
     let n = peek(f + BACKS);
     if n != 0 { poke(f + BACKS, n - 1); return peek16(f + BACK + 2 * (n - 1)); }
     let flags = fd_flags(s, f);
-    if flags & UTF16 != 0 && !device(s, peek(f + FD)) {
+    if (flags & UTF16 != 0 || flags & TEXT == 0) && !device(s, peek(f + FD)) {
         if is(f, AT_END) { return END; }
         let (a, b) = (raw_byte(s, f), raw_byte(s, f));
         if b == END { return END; }
         let v = a | b << 8;
-        if v == 13 { let (a, b) = (raw_byte(s, f), raw_byte(s, f)); if b != END { if a | b << 8 == 10 { return 10; } poke(f + AT, peek(f + AT) - 2); } }
+        if v == 13 && flags & TEXT != 0 { let (a, b) = (raw_byte(s, f), raw_byte(s, f)); if b != END { if a | b << 8 == 10 { return 10; } poke(f + AT, peek(f + AT) - 2); } }
         return v;
     }
     let from = if flags & (UTF8 | UTF16) != 0 { text::UTF8 } else { page(s) };
@@ -643,10 +643,12 @@ pub fn fputs<S: Sys>(s: &S, from: u64, at: u64) -> Answer { if from == 0 { retur
 pub fn fputws<S: Sys>(s: &S, from: u64, at: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, 0xFFFFFFFF); } let Some(f) = of(s, at) else { return no_stream(s, END); }; let w = s.wide(from)?; Ok(if put_all_wide(s, f, w) && settle(s, f) { 0 } else { END }) }
 pub fn puts<S: Sys>(s: &S, from: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, END); } let at = __acrt_iob_func(s, 1)?; let Some(f) = of(s, at) else { return no_stream(s, END); }; let n = s.length(from, 1)?; let p = s.span(from, n + 1, READ)?; Ok(if put_bytes(s, f, p, n) && put_byte(s, f, 10) && settle(s, f) { 0 } else { END }) }
 pub fn _putws<S: Sys>(s: &S, from: u64) -> Answer { if from == 0 { return invalid(s, EINVAL, END); } let at = __acrt_iob_func(s, 1)?; if fputws(s, from, at)? != 0 { return Ok(END); } Ok(if fputwc(s, 10, at)? == 0xFFFF { END } else { 0 }) }
+/// The largest size_t of the program.
+fn most_bytes<S: Sys>(s: &S) -> u64 { if s.narrow() { 0xFFFFFFFF } else { TRUNCATE } }
 pub fn fread<S: Sys>(s: &S, to: u64, size: u64, count: u64, at: u64) -> Answer { fread_s(s, to, TRUNCATE, size, count, at) }
 pub fn fread_s<S: Sys>(s: &S, to: u64, room: u64, size: u64, count: u64, at: u64) -> Answer {
     if size == 0 || count == 0 { return Ok(0); }
-    if to == 0 || count > TRUNCATE / size { return invalid(s, EINVAL, 0); }
+    if to == 0 || count > most_bytes(s) / size { return invalid(s, EINVAL, 0); }
     let Some(f) = of(s, at) else { return no_stream(s, 0); };
     let n = size * count;
     if n > room { s.clear(to, room)?; return invalid(s, ERANGE, 0); }
@@ -681,7 +683,7 @@ pub fn fread_s<S: Sys>(s: &S, to: u64, room: u64, size: u64, count: u64, at: u64
 }
 pub fn fwrite<S: Sys>(s: &S, from: u64, size: u64, count: u64, at: u64) -> Answer {
     if size == 0 || count == 0 { return Ok(0); }
-    if from == 0 || count > TRUNCATE / size { return invalid(s, EINVAL, 0); }
+    if from == 0 || count > most_bytes(s) / size { return invalid(s, EINVAL, 0); }
     let Some(f) = of(s, at) else { return no_stream(s, 0); };
     let n = size * count;
     let p = s.span(from, n, READ)?;

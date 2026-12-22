@@ -18,6 +18,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#import <IOSurface/IOSurface.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -470,6 +471,9 @@ static NSWindowStyleMask mask_of(uint64_t flags) {
 // when it is done; `full_step` goes on from there toward what the program wants by then. If the person leaves full
 // screen, the window stays as they put it, with the same picture in it, until they or the program want it back.
 // MAST_FULL_SCREEN=window, for tests, does all of it in an ordinary window.
+// The slot whose window gets the style or frame that the program gave it, on the main thread: the sizes that it has on the way
+// aren't the person's doing, and the program doesn't hear of them.
+static int framed = -1;
 extern void mast_bridge_place_layers(uint64_t slot);
 static void lay_out(int i) {
     Slot *s = &slots[i];
@@ -484,10 +488,13 @@ static void lay_out(int i) {
 }
 static void put_back(int i) {
     Slot *s = &slots[i];
+    int was = framed;
+    framed = i;
     [s->window setStyleMask:mask_of(s->flags)];
     [s->window setLevel:(s->flags & W_TOPMOST) ? NSFloatingWindowLevel : NSNormalWindowLevel];
     [s->window setFrame:[s->window frameRectForContentRect:mac_rect(s->x, s->y, s->width > 0 ? s->width : 1, s->height > 0 ? s->height : 1)] display:YES];
     [s->window makeFirstResponder:s->view];
+    framed = was;
 }
 static int no_space(void) { static int is = -1; if (is < 0) { const char *e = getenv("MAST_FULL_SCREEN"); is = e && !strcmp(e, "window"); } return is; }
 static void full_step(int i) {
@@ -528,13 +535,13 @@ static void show_icon(void) {
 static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return i; return -1; }
 - (BOOL)windowShouldClose:(NSWindow *)w { if (not_the_script(YES)) return NO; int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
 - (void)windowDidResize:(NSNotification *)n {
-    NSWindow *w = [n object]; int i = slot_of(w); if (i < 0) return;
+    NSWindow *w = [n object]; int i = slot_of(w); if (i < 0 || i == framed) return;
     if (slots[i].full_width || slots[i].moving) { lay_out(i); return; }
     NSRect r = [[w contentView] frame];
     to_runtime(EV_RESIZE, slots[i].id, (uint64_t)r.size.width, (uint64_t)r.size.height, 0, 0);
 }
 - (void)windowDidMove:(NSNotification *)n {
-    NSWindow *w = [n object]; int i = slot_of(w); if (i < 0) return;
+    NSWindow *w = [n object]; int i = slot_of(w); if (i < 0 || i == framed) return;
     if (slots[i].full_width || slots[i].moving) return;
     NSRect r = [w contentRectForFrameRect:[w frame]];
     int64_t x = (int64_t)r.origin.x, y = (int64_t)(screen_height - (r.origin.y + r.size.height));
@@ -604,9 +611,16 @@ static void menus(void) {
     [m release]; [app release]; [wm release]; [window release]; [bar release];
 }
 
+static BOOL runs;       // whether AppKit's loop has begun or is about to
+// Whether the main thread serves the main queue while it waits: with a bridge, whose own work goes there.
+static _Atomic BOOL serves;
+static void wake(void) {
+    dispatch_semaphore_signal(go);
+    if (serves) dispatch_async(dispatch_get_main_queue(), ^{ if (!runs) CFRunLoopStop(CFRunLoopGetMain()); });
+}
 static void start(void) {
     if (!go || atomic_exchange(&started, 1)) return;
-    dispatch_semaphore_signal(go);
+    wake();
 }
 
 // Work for the main thread, also while it still waits for AppKit to be wanted: a program may ask about displays before
@@ -614,7 +628,6 @@ static void start(void) {
 typedef struct Early { void (^work)(void); struct Early *next; } Early;
 static Early *early, **early_end = &early;
 static pthread_mutex_t early_lock = PTHREAD_MUTEX_INITIALIZER;
-static BOOL runs;       // whether AppKit's loop has begun or is about to
 void mast_ui_work(void (^work)(void)) {
     pthread_mutex_lock(&early_lock);
     if (runs || !go) { pthread_mutex_unlock(&early_lock); on_main(work); return; }
@@ -623,11 +636,12 @@ void mast_ui_work(void (^work)(void)) {
     *early_end = e;
     early_end = &e->next;
     pthread_mutex_unlock(&early_lock);
-    dispatch_semaphore_signal(go);
+    wake();
 }
+void mast_ui_serve(void) { mast_ui_work(^{ serves = YES; }); }
 static void wait_until_wanted(void) {
     for (;;) {
-        dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+        while (dispatch_semaphore_wait(go, serves ? DISPATCH_TIME_NOW : DISPATCH_TIME_FOREVER)) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1e9, NO);
         pthread_mutex_lock(&early_lock);
         Early *e = early;
         if (e) { early = e->next; if (!early) early_end = &early; }
@@ -648,31 +662,56 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 // person would, one a line:
 //   wait MS            waits
 //   window TITLE       waits up to 20 s for a window whose title has TITLE (any, without one), brings it to the front
-//                      and makes it the one keys and clicks go to
+//                      and makes it the one keys and clicks go to; ^TITLE is the frontmost of several with it
 //   type TEXT          types the text, US keyboard keys, with shift where it needs it; \n is Return, \t is Tab
 //   key NAME           a key with modifiers, as ctrl+s, alt+f4, shift+tab, enter, escape, tab, f1 to f12,
-//                      up, down, left, right, home, end, delete, backspace, or a letter or digit
+//                      up, down, left, right, home, end, pageup, pagedown, delete, backspace, or a letter or digit
 //   away, back         the person goes to another program, and comes back to the window
 //   snap PATH          the window's picture as a PNG
 //   click X Y          a left click at a point of the window's content, in points from its top left; dclick X Y
 //                      a double click there, rclick X Y a right one
+//   wheel X Y N        N notches of the wheel at that point, up, or down if N is negative
 //   log TEXT           a line in MAST_INPUT_LOG, with the front window's title
+//   windows PREFIX     every window's picture, as `screen`, in PREFIX-process-number.png
+//   frames PREFIX      what the program's Metal layers last got, also while the Mac is locked, see host/frame.m
+//   counts             with MAST_JIT_STATS, the operations that the interpreter ran most since the last time, on stderr
 // MAST_INPUT_SCRIPT may name several files with '|' between them, for a program and the programs it starts, which
 // have its environment: a file whose first step is `program NAME` is for the process whose name (its FileDescription,
 // else its file's name, as the Dock shows it) has NAME, and a file without one is for every process. Each process
 // runs the first file that is for it.
 // Each step waits 60 ms after it, for the program to take it. A step that fails ends the script with a line. The real
 // keyboard and mouse are ignored meanwhile, see `scripted`; a line `ignored N` has how many presses there were.
+extern uint64_t *x86_counts(void);
+static void script_counts(void) {
+    extern uint64_t x86_cache(uint64_t);
+    fprintf(stderr, "mast: blocks %llu, translated %llu, from files %llu, dropped for a write %llu, as asked %llu, collected %llu times\n", x86_cache(3), x86_cache(6), x86_cache(5), x86_cache(7), x86_cache(8), x86_cache(0));
+    uint64_t *now = x86_counts();
+    static uint64_t before[128 * 256];
+    if (!now) return;
+    static uint64_t since[128 * 256];
+    for (int i = 0; i < 128 * 256; i++) { uint64_t n = now[i]; since[i] = n - before[i]; before[i] = n; }
+    for (int k = 0; k < 24; k++) {
+        int best = 0;
+        for (int i = 0; i < 128 * 256; i++) if (since[i] > since[best]) best = i;
+        if (!since[best]) break;
+        fprintf(stderr, "mast: interpreted %d.%d %llu\n", best >> 8, best & 0xFF, since[best]);
+        since[best] = 0;
+    }
+}
+static void *tell_counts(void *every) { for (;;) { sleep((unsigned)(intptr_t)every); script_counts(); } return NULL; }
 static int script_slot = -1;
 static FILE *script_log;
 static int find_window(const char *title) {
     __block int found = -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    int front = *title == '^';
+    if (front) title++;
     on_main(^{
-        for (int i = 0; i < SLOTS && found < 0; i++) {
+        for (int i = 0; i < SLOTS && (front || found < 0); i++) {
             if (!slots[i].used || !slots[i].window || ![slots[i].window isVisible]) continue;
             NSString *t = [slots[i].window title];
-            if (!*title || (t && [t rangeOfString:[NSString stringWithUTF8String:title]].location != NSNotFound)) found = i;
+            if (*title && !(t && [t rangeOfString:[NSString stringWithUTF8String:title]].location != NSNotFound)) continue;
+            if (found < 0 || [slots[i].window orderedIndex] < [slots[found].window orderedIndex]) found = i;
         }
         dispatch_semaphore_signal(done);
     });
@@ -735,7 +774,7 @@ static int script_named_key(const char *name) {
     }
     static const struct { const char *name; uint8_t vk; uint16_t scan; uint8_t ch; } named[] = {
         { "enter", 0x0D, 28, 13 }, { "escape", 0x1B, 1, 27 }, { "tab", 0x09, 15, 9 }, { "backspace", 0x08, 14, 8 },
-        { "delete", 0x2E, 0x153, 0 }, { "home", 0x24, 0x147, 0 }, { "end", 0x23, 0x14F, 0 }, { "up", 0x26, 0x148, 0 },
+        { "delete", 0x2E, 0x153, 0 }, { "pageup", 0x21, 0x149, 0 }, { "pagedown", 0x22, 0x151, 0 }, { "home", 0x24, 0x147, 0 }, { "end", 0x23, 0x14F, 0 }, { "up", 0x26, 0x148, 0 },
         { "down", 0x28, 0x150, 0 }, { "left", 0x25, 0x14B, 0 }, { "right", 0x27, 0x14D, 0 }, { "space", 0x20, 57, 32 },
         { "f1", 0x70, 59, 0 }, { "f2", 0x71, 60, 0 }, { "f3", 0x72, 61, 0 }, { "f4", 0x73, 62, 0 }, { "f5", 0x74, 63, 0 },
         { "f6", 0x75, 64, 0 }, { "f7", 0x76, 65, 0 }, { "f8", 0x77, 66, 0 }, { "f9", 0x78, 67, 0 }, { "f10", 0x79, 68, 0 },
@@ -758,12 +797,25 @@ static int script_snap(const char *path) {
     __block int ok = 0;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     on_main(^{
-        CGImageRef image = (CGImageRef)[[slots[script_slot].view layer] contents];
-        if (image && CFGetTypeID(image) == CGImageGetTypeID()) {
+        IOSurfaceRef drawn = (IOSurfaceRef)[[slots[script_slot].view layer] contents];
+        CGImageRef image = NULL;
+        if (drawn && CFGetTypeID(drawn) == IOSurfaceGetTypeID()) {
+            IOSurfaceLock(drawn, kIOSurfaceLockReadOnly, NULL);
+            size_t row = IOSurfaceGetBytesPerRow(drawn), h = IOSurfaceGetHeight(drawn);
+            CFDataRef bytes = CFDataCreate(NULL, IOSurfaceGetBaseAddress(drawn), (CFIndex)(row * h));
+            IOSurfaceUnlock(drawn, kIOSurfaceLockReadOnly, NULL);
+            CGDataProviderRef from = CGDataProviderCreateWithCFData(bytes);
+            CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            image = CGImageCreate(IOSurfaceGetWidth(drawn), h, 8, 32, row, space, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst, from, NULL, false,
+                kCGRenderingIntentDefault);
+            CGColorSpaceRelease(space); CGDataProviderRelease(from); CFRelease(bytes);
+        }
+        if (image) {
             CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
             CGImageDestinationRef dest = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
             if (dest) { CGImageDestinationAddImage(dest, image, NULL); ok = CGImageDestinationFinalize(dest); CFRelease(dest); }
             CFRelease(url);
+            CGImageRelease(image);
         }
         dispatch_semaphore_signal(done);
     });
@@ -825,6 +877,30 @@ static void say_script(const char *what, const char *detail) {
 static char identity_name[256];
 static volatile int identity_known;
 // The first word and the rest of a script's first step.
+/// A picture of each visible window of this process, PREFIX-pid-slot.png, and its title and size on stderr.
+static void script_windows(const char *prefix) {
+    int before = script_slot;
+    for (int i = 0; i < SLOTS; i++) {
+        __block int seen = 0;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        on_main(^{
+            if (slots[i].used && slots[i].window && [slots[i].window isVisible]) {
+                NSRect f = [[slots[i].window contentView] frame];
+                fprintf(stderr, "mast: window %d-%d %.0fx%.0f \"%s\"\n", getpid(), i, f.size.width, f.size.height, [[slots[i].window title] UTF8String] ?: "");
+                seen = 1;
+            }
+            dispatch_semaphore_signal(done);
+        });
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        dispatch_release(done);
+        if (!seen) continue;
+        char path[600];
+        snprintf(path, sizeof path, "%s-%d-%d.png", prefix, getpid(), i);
+        script_slot = i;
+        script_window(path, NO);
+    }
+    script_slot = before;
+}
 static int first_step(const char *path, char *word, size_t room, char *rest, size_t rest_room) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -844,6 +920,7 @@ static int first_step(const char *path, char *word, size_t room, char *rest, siz
     return found;
 }
 static void *run_script(void *arg);
+extern void mast_script_frames(const char *prefix), mast_script_watch(void);     // host/frame.m
 static void *run_scripts(void *arg) {
     char *list = (char *)arg, *next;
     for (char *path = list; path; path = next) {
@@ -931,11 +1008,26 @@ static void *run_script(void *arg) {
                 }
             }
         }
+        else if (!strcmp(line, "wheel")) {
+            int x = 0, y = 0, notches = 0;
+            if (sscanf(rest, "%d %d %d", &x, &y, &notches) != 3 || script_slot < 0) ok = 0;
+            else {
+                uint64_t id = slots[script_slot].id, xy = (uint64_t)(uint32_t)x | (uint64_t)(uint32_t)y << 32;
+                uint64_t by = (uint64_t)(uint32_t)(notches * 120);
+                on_main(^{
+                    to_runtime(EV_MOUSE, id, 0, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, 0);
+                    to_runtime(EV_WHEEL, id, xy, by, 0, 0);
+                });
+            }
+        }
         else if (!strcmp(line, "by")) {     // the mouse moves by that much, as raw input sees it
             int x = 0, y = 0;
             if (sscanf(rest, "%d %d", &x, &y) != 2) ok = 0; else on_main(^{ mast_input_by(x, y); });
         }
         else if (!strcmp(line, "log")) say_script("log", rest);
+        else if (!strcmp(line, "counts")) script_counts();
+        else if (!strcmp(line, "windows")) script_windows(rest);
+        else if (!strcmp(line, "frames")) mast_script_frames(rest);
         else ok = 0;
         if (!ok) { say_script("failed", line); break; }
         usleep(60000);
@@ -974,6 +1066,9 @@ static void *embed_reader(void *unused) {
 }
 
 void mast_ui_main(void) {
+    // MAST_JIT_STATS=N tells the translator's counts every N seconds, for programs that show no window yet too.
+    const char *every = getenv("MAST_JIT_STATS");
+    if (every && atoi(every) > 1) { pthread_t t; pthread_create(&t, NULL, tell_counts, (void *)(intptr_t)atoi(every)); pthread_detach(t); }
     wait_until_wanted();
     const char *embed = getenv("MAST_EMBED");
     if (embed && *embed) {
@@ -986,7 +1081,7 @@ void mast_ui_main(void) {
         pthread_detach(t);
     }
     const char *script = getenv("MAST_INPUT_SCRIPT");
-    if (script && *script) { scripted = 1; pthread_t t; pthread_create(&t, NULL, run_scripts, strdup(script)); pthread_detach(t); }
+    if (script && *script) { scripted = 1; mast_script_watch(); pthread_t t; pthread_create(&t, NULL, run_scripts, strdup(script)); pthread_detach(t); }
     @autoreleasepool {
         // No saved state: a Windows program puts its windows back itself, and macOS would otherwise offer to reopen
         // the windows of a process that quit, which it can't. After crashes it asks so in an alert that holds up the
@@ -1006,31 +1101,88 @@ void mast_ui_main(void) {
     for (;;) @autoreleasepool { [NSApp run]; }
 }
 
+// The pictures of each window that it draws itself: surfaces that the window server reads as they are. The graphics chip
+// matches their colours, where a CGImage would have each picture converted on the main thread. `next` waits for the main
+// thread, which only ever gets the newest: a program that draws faster than the screen doesn't fill its queue, and input
+// goes on.
+typedef struct { IOSurfaceRef all[3]; size_t width, height; int next, shown, asked; } Pictures;
+static Pictures pictures[SLOTS];
+static pthread_mutex_t pictures_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// With the lock.
+static void drop_pictures(Pictures *q) {
+    for (int n = 0; n < 3; n++) if (q->all[n]) { CFRelease(q->all[n]); q->all[n] = NULL; }
+    q->next = q->shown = -1;
+}
+static IOSurfaceRef new_picture(size_t w, size_t h) {
+    size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, w * 4);
+    IOSurfaceRef s = IOSurfaceCreate((CFDictionaryRef)@{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @(row), (id)kIOSurfaceAllocSize: @(row * h), (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+    if (!s) return NULL;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CFPropertyListRef named = CGColorSpaceCopyPropertyList(space);
+    if (named) { IOSurfaceSetValue(s, kIOSurfaceColorSpace, named); CFRelease(named); }
+    CGColorSpaceRelease(space);
+    return s;
+}
+// The slot's window is gone.
+static void forget_pictures(int i) {
+    pthread_mutex_lock(&pictures_lock);
+    drop_pictures(&pictures[i]);
+    pthread_mutex_unlock(&pictures_lock);
+}
+
 // Shows a copy of pixels, made now, in a window's view.
 static void present(int i, const uint8_t *pixels, size_t w, size_t h, size_t stride) {
     if (!w || !h || !pixels) return;
     if (i == embedded_slot) { embed_send(1, pixels, w, h, stride); return; }
     int alphas = slots[i].alphas;
-    CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
-    CFDataAppendBytes(data, pixels, (CFIndex)(stride * h));
-    if (alphas == 2) {
-        uint32_t *v = (uint32_t *)CFDataGetMutableBytePtr(data), key = slots[i].key;
-        for (size_t n = 0; n < stride * h / 4; n++) v[n] = (v[n] & 0xFFFFFF) == key ? 0 : v[n] | 0xFF000000;
+    uint32_t key = slots[i].key;
+    Pictures *q = &pictures[i];
+    @autoreleasepool {
+        pthread_mutex_lock(&pictures_lock);
+        if (q->width != w || q->height != h || !q->all[0]) {
+            drop_pictures(q);
+            for (int n = 0; n < 3; n++) q->all[n] = new_picture(w, h);
+            q->width = w; q->height = h;
+        }
+        // One that waits is replaced; else one that neither the layer nor the window server has.
+        int n = q->next;
+        for (int k = 0; n < 0 && k < 3; k++) if (k != q->shown && q->all[k] && !IOSurfaceIsInUse(q->all[k])) n = k;
+        for (int k = 0; n < 0 && k < 3; k++) if (k != q->shown) n = k;
+        IOSurfaceRef s = q->all[n];
+        if (!s) { drop_pictures(q); pthread_mutex_unlock(&pictures_lock); return; }
+        IOSurfaceLock(s, 0, NULL);
+        uint8_t *to = IOSurfaceGetBaseAddress(s);
+        size_t row = IOSurfaceGetBytesPerRow(s);
+        for (size_t y = 0; y < h; y++) {
+            const uint32_t *f = (const uint32_t *)(pixels + y * stride);
+            uint32_t *t = (uint32_t *)(to + y * row);
+            if (alphas == 1) memcpy(t, f, w * 4);
+            else if (alphas == 2) for (size_t x = 0; x < w; x++) t[x] = (f[x] & 0xFFFFFF) == key ? 0 : f[x] | 0xFF000000;
+            else for (size_t x = 0; x < w; x++) t[x] = f[x] | 0xFF000000;
+        }
+        IOSurfaceUnlock(s, 0, NULL);
+        q->next = n;
+        int asked = q->asked;
+        q->asked = 1;
+        pthread_mutex_unlock(&pictures_lock);
+        if (asked) return;
     }
-    CGDataProviderRef p = CGDataProviderCreateWithCFData(data);
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGImageRef image = CGImageCreate(w, h, 8, 32, stride, space, kCGBitmapByteOrder32Little | (alphas ? kCGImageAlphaPremultipliedFirst : kCGImageAlphaNoneSkipFirst),
-        p, NULL, false, kCGRenderingIntentDefault);
-    CGColorSpaceRelease(space); CGDataProviderRelease(p); CFRelease(data);
-    if (!image) return;
     on_main(^{
+        pthread_mutex_lock(&pictures_lock);
+        q->asked = 0;
+        IOSurfaceRef s = q->next >= 0 ? (IOSurfaceRef)CFRetain(q->all[q->next]) : NULL;
+        if (s) { q->shown = q->next; q->next = -1; }
+        pthread_mutex_unlock(&pictures_lock);
+        if (!s) return;
         if (slots[i].used && slots[i].view) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            [[slots[i].view layer] setContents:(id)image];
+            [[slots[i].view layer] setContents:(id)s];
             [CATransaction commit];
         }
-        CGImageRelease(image);
+        CFRelease(s);
     });
 }
 
@@ -1177,7 +1329,15 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             slots[i].x = x; slots[i].y = y; slots[i].width = w; slots[i].height = h;
             if (!win || slots[i].full_width || slots[i].full || slots[i].moving) return;
             NSRect r = [win frameRectForContentRect:mac_rect(x, y, w > 0 ? w : 1, h > 0 ? h : 1)];
-            if (!NSEqualRects(r, [win frame])) [win setFrame:r display:NO];
+            if (NSEqualRects(r, [win frame])) return;
+            // The program knows of it, and may have gone on to another size already: it hears only of what it didn't ask for.
+            framed = i;
+            [win setFrame:r display:NO];
+            framed = -1;
+            NSRect got = [win frame];
+            NSNotification *n = [NSNotification notificationWithName:NSWindowDidResizeNotification object:win];
+            if (!NSEqualSizes(got.size, r.size)) [(id<NSWindowDelegate>)[win delegate] windowDidResize:n];
+            if (!NSEqualPoints(got.origin, r.origin)) [(id<NSWindowDelegate>)[win delegate] windowDidMove:n];
         });
         return 1;
     }
@@ -1194,9 +1354,11 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             if (mask_of(was) != mask_of(b)) {
                 NSRect inside = [s->window contentRectForFrameRect:[s->window frame]];
                 NSString *title = [[[s->window title] retain] autorelease];
+                framed = i;
                 [s->window setStyleMask:mask_of(b)];
                 [s->window setTitle:title];
                 [s->window setFrame:[s->window frameRectForContentRect:inside] display:YES];
+                framed = -1;
                 [s->window makeFirstResponder:s->view];
             }
             if ((was ^ b) & W_TOPMOST) [s->window setLevel:(b & W_TOPMOST) ? NSFloatingWindowLevel : NSNormalWindowLevel];
@@ -1224,8 +1386,8 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     case UI_MODE: {
         // a: which of the main display's modes, or -1 for the one it has; b: where its width, height and refresh rate
         // go, 8 bytes each. How many there are.
-        extern uint64_t mast_bridge_mode(uint64_t which, uint64_t *out);
-        return mast_bridge_mode(a, (uint64_t *)b);
+        extern uint64_t mast_bridge_mode(uint64_t which, uint64_t *out, uint64_t number);
+        return mast_bridge_mode(a, (uint64_t *)b, c);
     }
     case UI_POWER: {
         // The Mac's power: bit 0: it has a battery, 1: it is on mains, 2: it charges; bits 8 to 15 percent; from bit 32
@@ -1299,6 +1461,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             s->drag_effect = 0;
             s->window = nil;
             s->view = nil;
+            forget_pictures(i);
             pthread_mutex_lock(&slots_lock);
             s->used = 0;
             pthread_mutex_unlock(&slots_lock);

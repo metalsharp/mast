@@ -5,12 +5,14 @@
 # tests/graphics/run.sh [NAME...]: a basic program for each graphics API, each through the bridge that serves it, with
 # Metal's HUD. The window is photographed as the Mac shows it, and check.py looks at the picture: what a program reads
 # back from its own memory says nothing about what a person sees. `host/build.sh` with MAST_MORE_BRIDGES comes first, and
-# the programs are built by mast-tests/build.sh of each engine in src/. An engine that isn't in the package is left out.
+# the programs are built by mast-tests/build.sh of each engine in src/, for x86-64 and, with -32 after their names, for x86.
+# An engine that isn't in the package is left out. MAST_FRAMEWORK names another package to test.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=$PWD/tests/graphics out=$PWD/build/tests/graphics src=$PWD/src
 mkdir -p "$out"
-framework=$PWD/build/mast.framework mast=$PWD/build/mast.framework/Helpers/mast
+framework=${MAST_FRAMEWORK:-$PWD/build/mast.framework}
+mast=$framework/Helpers/mast
 python3 - "$out/white.png" <<'P'
 import struct, sys, zlib
 part = lambda k, d: struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d))
@@ -34,7 +36,8 @@ one() { # NAME BRIDGE PROGRAM TITLE CHECKS [ARGUMENTS...]
   local helper=none i
   for i in 1 2 3 4 5 6 7 8; do sleep 0.5; helper=$(for p in $(pgrep -x mast-host); do lsof -a -p "$p" -d txt -Fn 2>/dev/null; done | grep -F "$framework/" | grep -o "mast-host[a-z-]*\.app" | head -1 || true); [ -z "$helper" ] || break; done
   wait $run || code=$?
-  if [ "$checks" != picture ] && [ "$helper" != mast-host-game.app ]; then echo "  it ran in '$helper', not in mast-host-game.app"; code=${code/#0/1}; fi
+  # The Direct3D 8 program loads its DLL while it runs, so nothing says beforehand that it is one.
+  if [ "$checks" != picture ] && [[ $name != dxvk-d3d8* ]] && [ "$helper" != mast-host-game.app ]; then echo "  it ran in '$helper', not in mast-host-game.app"; code=${code/#0/1}; fi
   tail -1 "$out/$name.txt" | sed 's/^/  /'
   # shellcheck disable=SC2086
   if [ $code = 0 ] && grep -q "ok: " "$out/$name.txt" && [ -e "$out/$name.png" ] && right "$out/$name" $checks; then done=$((done + 1)); else echo "  FAILED ($code)"; failed=$((failed + 1)); fi
@@ -45,12 +48,19 @@ right() { # PICTURES CHECKS...
   return 1
 }
 only=("$@")
-for v in 9 10 11 12; do one d3d$v Mullion "$src/mullion/mast-tests/build/d3d$v.exe" Direct3D "triangle hud" 500; done
-one vulkan MetalVulkan "$src/metalvulkan/mast-tests/build/vulkan.exe" Vulkan "triangle hud" 500
-one opencl MetalCL "$src/metalcl/mast-tests/build/opencl.exe" OpenCL picture 600 window
-one gl WineMetalGL "$src/winemetalgl/mast-tests/build/gl.exe" OpenGL "triangle hud" 500
-one gl1 WineMetalGL "$src/winemetalgl/mast-tests/build/gl1.exe" OpenGL "triangle hud" 500
-one glu WineMetalGL "$src/winemetalgl/mast-tests/build/glu.exe" "" "picture hud" 500
+for b in "" -32; do
+  for v in 9 10 11 12; do one d3d$v$b Mullion "$src/mullion/mast-tests/build/d3d$v$b.exe" Direct3D "triangle hud" 500; done
+  one vulkan$b MetalVulkan "$src/metalvulkan/mast-tests/build/vulkan$b.exe" Vulkan "triangle hud" 500
+  one opencl$b MetalCL "$src/metalcl/mast-tests/build/opencl$b.exe" OpenCL picture 600 window
+  one gl$b WineMetalGL "$src/winemetalgl/mast-tests/build/gl$b.exe" OpenGL "triangle hud" 500
+  one gl1$b WineMetalGL "$src/winemetalgl/mast-tests/build/gl1$b.exe" OpenGL "triangle hud" 500
+  one glu$b WineMetalGL "$src/winemetalgl/mast-tests/build/glu$b.exe" "" "picture hud" 500
+  # DXVK has Direct3D 8 for itself; for the others Mullion would come first, so it is chosen.
+  one dxvk-d3d8$b DXVK "$src/metalvulkan/mast-tests/build/d3d8$b.exe" Direct3D "triangle hud" 500
+  export MAST_BRIDGES=DXVK,MetalVulkan
+  for v in 9 10 11; do one dxvk-d3d$v$b DXVK "$src/mullion/mast-tests/build/d3d$v$b.exe" Direct3D "triangle hud" 500; done
+  unset MAST_BRIDGES
+done
 # D3DMetal is Apple's, and only a person's own copy of the Game Porting Toolkit has it: MAST_D3DMETAL names the
 # D3DMetal.framework to test with. Mullion would come first, so the bridges are chosen.
 if [ -n "${MAST_D3DMETAL:-}" ]; then

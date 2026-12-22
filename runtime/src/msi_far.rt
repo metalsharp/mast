@@ -1,0 +1,166 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The two ends of a custom action. A package's DLL runs in a process of its own, `msiexec.exe -Embedding`, of the DLL's
+//! width; what it asks of its installation goes through a pipe as the questions of `msi`, and the installation answers
+//! them while it waits. Records go with what is in them, also streams.
+
+use crate::effects::*;
+use crate::msi::{self, Ask, Reply, plain, record_of, said};
+use crate::msi_db::{self as db, NOTHING};
+use crate::msi_rec as rec;
+use crate::own::{Buffer, SCRATCH, Wide, copy, keep, scratch};
+use crate::state::*;
+
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn put_text<S: Sys>(b: &mut Buffer<S>, w: Wide) { b.u64(w.count); b.bytes(w.at, 2 * w.count); }
+fn put_record<S: Sys>(s: &S, b: &mut Buffer<S>, r: u64) {
+    if r == 0 { b.u64(NONE); return; }
+    b.u64(rec::count(r));
+    for i in 0..rec::count(r) + 1 {
+        let kind = rec::kind(r, i);
+        b.u64(kind);
+        match kind {
+            rec::NUMBER => b.u64(rec::number(r, i)),
+            rec::TEXT => { let w = rec::text_of(s, r, i); put_text(b, w); }
+            rec::STREAM => {
+                let p = rec::reader(r, i);
+                let (at, size) = (db::reader_at(p), db::reader_size(p));
+                b.u64(size);
+                b.reserve(size);
+                db::reader_go(p, 0);
+                let got = db::read(s, p, b.at + b.size, size);
+                b.size += got;
+                for _ in got..size { b.byte(0); }
+                db::reader_go(p, at);
+            }
+            _ => {}
+        }
+    }
+}
+struct From { at: u64, end: u64 }
+fn number(f: &mut From) -> u64 { if f.at + 8 > f.end { f.at = f.end; return 0; } let v = peek(f.at); f.at += 8; v }
+fn text(f: &mut From) -> Wide { let n = number(f); if n > (f.end - f.at) / 2 { f.at = f.end; return NOTHING; } let w = Wide { at: f.at, count: n }; f.at += 2 * n; w }
+fn record<S: Sys>(s: &S, f: &mut From) -> u64 {
+    let n = number(f);
+    if n > 0xFFFF { return 0; }
+    let r = rec::new(n);
+    for i in 0..n + 1 {
+        match number(f) {
+            rec::NUMBER => { let v = number(f); rec::set_number(s, r, i, v); }
+            rec::TEXT => { let w = text(f); rec::set_text(s, r, i, w); }
+            rec::STREAM => {
+                let size = least(number(f), f.end - f.at);
+                let at = keep(size + 1);
+                copy(at, f.at, size);
+                f.at += size;
+                rec::set_bytes(s, r, i, at, size);
+            }
+            _ => {}
+        }
+    }
+    r
+}
+/// Sends a message: its size, and the bytes.
+fn send<S: Sys>(s: &S, h: u64, b: &Buffer<S>) -> bool {
+    let Ok(o) = crate::k_files::file_of(s, h) else { return false; };
+    let head = scratch(s, 8);
+    poke(head, b.size);
+    if crate::file::write(s, o, head, 8, None) != Ok(8) { return false; }
+    let mut done = 0u64;
+    while done < b.size { match crate::file::write(s, o, b.at + done, b.size - done, None) { Ok(n) => { if n == 0 { return false; } done += n; } Err(_) => return false } }
+    true
+}
+fn all<S: Sys>(s: &S, o: u64, to: u64, count: u64) -> bool {
+    let mut done = 0u64;
+    while done < count { match crate::file::read(s, o, to + done, count - done, None) { Ok(n) => { if n == 0 { return false; } done += n; } Err(_) => return false } }
+    true
+}
+fn receive<S: Sys>(s: &S, h: u64) -> Option<From> {
+    let Ok(o) = crate::k_files::file_of(s, h) else { return None; };
+    let head = scratch(s, 8);
+    if !all(s, o, head, 8) { return None; }
+    let n = peek(head);
+    if n > 0x40000000 { return None; }
+    let at = scratch(s, n + 8);
+    if !all(s, o, at, n) { return None; }
+    Some(From { at, end: at + n })
+}
+
+/// Asks the installation, from the custom action's process. One thread at a time.
+pub fn ask<S: Sys>(s: &S, a: &Ask) -> Result<Reply, Fault> {
+    let m = record_of(s);
+    while peek(m + BUSY) != 0 { crate::sync::pause(s, crate::sync::milliseconds(1), false)?; }
+    poke(m + BUSY, 1);
+    let mut b = Buffer::new(s);
+    for v in [a.op, a.h, a.a, a.b].iter() { b.u64(*v); }
+    put_text(&mut b, a.t);
+    put_text(&mut b, a.u);
+    put_record(s, &mut b, a.r);
+    let sent = send(s, peek(m + msi::M_FAR_OUT), &b);
+    let r = match if sent { receive(s, peek(m + msi::M_FAR_IN)) } else { None } {
+        Some(mut f) => { let (code, n, m) = (number(&mut f), number(&mut f), number(&mut f)); let t = text(&mut f); Reply { code, n, m, t, r: record(s, &mut f) } }
+        None => said(msi::FAILED),
+    };
+    poke(m + BUSY, 0);
+    Ok(r)
+}
+const BUSY: u64 = 120;
+
+/// Answers what waits in the pipe: whether there was a question. Handles that it gives go into `given`.
+pub fn answer<S: Sys>(s: &S, from: u64, to: u64, given: &mut Buffer<S>) -> Result<bool, Fault> {
+    let Ok(o) = crate::k_files::file_of(s, from) else { return Ok(false); };
+    match crate::child::peek_pipe(s, o, 0, 0) { Ok((_, n)) => if n < 8 { return Ok(false); }, Err(_) => return Ok(false) }
+    let Some(mut f) = receive(s, from) else { return Ok(false); };
+    let mut a = plain(0);
+    a.op = number(&mut f);
+    a.h = number(&mut f);
+    a.a = number(&mut f);
+    a.b = number(&mut f);
+    a.t = text(&mut f);
+    a.u = text(&mut f);
+    a.r = record(s, &mut f);
+    let r = msi::perform(s, &a)?;
+    if r.code == 0 && (a.op == msi::OPEN_VIEW || a.op == msi::SUMMARY_OPEN || a.op == msi::ACTIVE_DATABASE) { given.u64(r.n); }
+    let mut b = Buffer::new(s);
+    b.u64(r.code);
+    b.u64(r.n);
+    b.u64(r.m);
+    put_text(&mut b, r.t);
+    put_record(s, &mut b, r.r);
+    send(s, to, &b);
+    if r.r != 0 && r.r != a.r { rec::free(s, r.r); }
+    if a.r != 0 { rec::free(s, a.r); }
+    Ok(true)
+}
+
+/// The custom action's process: loads the DLL, calls the function with a handle of the session, and ends with what it gave.
+/// `w` is "in out session function path", the numbers in hex.
+pub fn host<S: Sys>(s: &S, w: Wide) -> Answer {
+    let mut rest = w;
+    let mut n = [0u64; 3];
+    for v in n.iter_mut() { let k = rest.find(32); *v = crate::text::number(rest.first(k), 16).0; rest = rest.from(k + 1); }
+    let k = rest.find(32);
+    let (name, path) = (rest.first(k), rest.from(k + 1));
+    let m = record_of(s);
+    poke(m + msi::M_FAR_IN, n[0]);
+    poke(m + msi::M_FAR_OUT, n[1]);
+    // A DLL that starts programs must not give them the pipes.
+    for h in [n[0], n[1]].iter() { let _ = crate::object::set_flags(s, *h, 1, 0); }
+    let _ = crate::apartment::CoInitializeEx(s, 0, 2);
+    let Ok(module) = crate::module::load(s, path)? else { return Ok(NOT_LOADED); };
+    let (at, size, _) = crate::text::narrow(s, crate::text::ANSI, name, 63);
+    // The name with a zero, where the lookup reads it.
+    let copy_at = scratch(s, size + 1);
+    copy(copy_at, at, size);
+    poke8(copy_at + size, 0);
+    let function = match crate::module::by_name(s, module, copy_at, size, 0) { Ok(f) => f, Err(_) => return Ok(NOT_LOADED) };
+    let h = msi::open(s, msi::SESSION | msi::FAR, n[2]);
+    let mark = s.t(SCRATCH);
+    let r = s.call(function, &[h])? & 0xFFFFFFFF;
+    s.set_t(SCRATCH, mark);
+    Ok(r)
+}
+/// How the process ends if there is no such DLL or function in it.
+pub const NOT_LOADED: u64 = 0xE0000666;

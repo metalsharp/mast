@@ -39,11 +39,16 @@ const GONE: u64 = 56;
 const TURNED: u64 = 64;
 /// Bits by the user's groups: those that are for denying only. The user's is 63.
 const DENIED: u64 = 72;
-/// 2 for SANDBOX_INERT, and 8 for WRITE_RESTRICTED.
+/// 2 for SANDBOX_INERT, 8 for WRITE_RESTRICTED, and the two below.
 const FLAGS: u64 = 80;
 /// The restricting SIDs, kept: how many, and 68 bytes for each. The default list, kept: its size, and the list.
 const LIMITS: u64 = 88;
 const LIST: u64 = 96;
+/// The user said yes to an administrator's token: ShellExecute's runas, or a program whose manifest asks for one. It is a
+/// name only. Mast gives such a program nothing that others don't have.
+const ELEVATED: u64 = 0x100;
+/// The program's manifest was looked at for that.
+const ASKED: u64 = 0x200;
 const FIELDS: [u64; 6] = [LEVEL, LOWER, GONE, TURNED, DENIED, FLAGS];
 const USER: u64 = 1 << 63;
 const SID_ROOM: u64 = 68;
@@ -51,10 +56,14 @@ const SID_ROOM: u64 = 68;
 /// Among the settings of `k_process`: this process's token.
 const OWN: u64 = 1544;
 
-/// The privileges of a standard user: their LUIDs, and the attributes that each has by default.
-const HELD: [(u64, u64); 5] = [(19, 0), (23, 3), (25, 0), (33, 0), (34, 0)];
+/// The privileges of a user: their LUIDs, and the attributes that each has by default. The first of them are a standard
+/// user's, and an elevated token has all.
+const STANDARD: u64 = 5;
+const ALL: u64 = 24;
+const HELD: [(u64, u64); 24] = [(19, 0), (23, 3), (25, 0), (33, 0), (34, 0), (5, 0), (8, 0), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (14, 0),
+    (15, 0), (17, 0), (18, 0), (20, 0), (22, 0), (24, 0), (28, 0), (29, 3), (30, 3), (35, 0), (36, 0)];
 /// All of them by their LUIDs, from 2 on, as [MS-LSAD] 3.1.1.2.1 has them.
-const NAMES: [&[u8]; 35] = [b"SeCreateToken", b"SeAssignPrimaryToken", b"SeLockMemory", b"SeIncreaseQuota", b"SeMachineAccount", b"SeTcb",
+pub const NAMES: [&[u8]; 35] = [b"SeCreateToken", b"SeAssignPrimaryToken", b"SeLockMemory", b"SeIncreaseQuota", b"SeMachineAccount", b"SeTcb",
     b"SeSecurity", b"SeTakeOwnership", b"SeLoadDriver", b"SeSystemProfile", b"SeSystemtime", b"SeProfileSingleProcess",
     b"SeIncreaseBasePriority", b"SeCreatePagefile", b"SeCreatePermanent", b"SeBackup", b"SeRestore", b"SeShutdown", b"SeDebug", b"SeAudit",
     b"SeSystemEnvironment", b"SeChangeNotify", b"SeRemoteShutdown", b"SeUndock", b"SeSyncAgent", b"SeEnableDelegation", b"SeManageVolume",
@@ -65,12 +74,26 @@ const NAMES: [&[u8]; 35] = [b"SeCreateToken", b"SeAssignPrimaryToken", b"SeLockM
 pub fn own<S: Sys>(s: &S) -> u64 {
     let place = kept(s, OWN);
     if peek(place) == 0 { let o = object::new(TOKEN); poke(o + COUNT, 1); poke(place, o); }
-    peek(place)
+    let o = peek(place);
+    if peek(o + FLAGS) & ASKED == 0 && s.p(MODULE_COUNT) != 0 {
+        poke(o + FLAGS, peek(o + FLAGS) | ASKED);
+        // highestAvailable or requireAdministrator.
+        if peek(o + LOWER) == 0 && peek(o + LIMITS) == 0 && crate::k_actctx::own_level(s) >= 2 { poke(o + FLAGS, peek(o + FLAGS) | ELEVATED); }
+    }
+    o
+}
+pub fn elevated(o: u64) -> bool { peek(o + FLAGS) & ELEVATED != 0 }
+/// The token of a program that this one starts with ShellExecute's runas.
+pub fn raised<S: Sys>(s: &S) -> u64 {
+    let n = like(own(s), 0);
+    poke(n + FLAGS, peek(n + FLAGS) | ELEVATED);
+    n
 }
 /// The process that started this one gave it this token.
 pub fn begin<S: Sys>(s: &S, o: u64) {
     poke(o + COUNT, peek(o + COUNT) + 1);
     poke(o + LEVEL, 0);
+    poke(o + FLAGS, peek(o + FLAGS) & !ASKED);
     poke(kept(s, OWN), o);
 }
 /// The token of a handle: -4 is the process's, -5 the one that the thread impersonates with, and -6 whichever holds.
@@ -129,10 +152,10 @@ pub fn unpack(at: u64, size: u64) -> u64 {
 
 // Privileges.
 
-fn held_at(luid: u64) -> Option<u64> { let mut i = 0u64; while i < 5 { if HELD[i as usize].0 == luid { return Some(i); } i += 1; } None }
+fn held_at(luid: u64) -> Option<u64> { let mut i = 0u64; while i < ALL { if HELD[i as usize].0 == luid { return Some(i); } i += 1; } None }
 /// Whether a token has a privilege, and its attributes.
 fn attributes(o: u64, i: u64) -> Option<u64> {
-    if peek(o + GONE) >> i & 1 != 0 { return None; }
+    if peek(o + GONE) >> i & 1 != 0 || (i >= STANDARD && !elevated(o)) { return None; }
     Some(HELD[i as usize].1 ^ if peek(o + TURNED) >> i & 1 != 0 { 2 } else { 0 })
 }
 fn on(attributes: u64) -> bool { attributes & 2 != 0 }
@@ -167,7 +190,7 @@ pub fn AdjustTokenPrivileges<S: Sys>(s: &S, token: u64, all: u64, new: u64, room
     let (mut gone, mut turned) = (peek(o + GONE), peek(o + TURNED));
     let (mut missing, mut changed) = (false, 0u64);
     let mut i = 0u64;
-    let mut count = 5u64;
+    let mut count = ALL;
     let mut p = 0u64;
     if all & 0xFF == 0 {
         count = if new == 0 { 0 } else { s.r32(new)? };
@@ -223,18 +246,20 @@ pub fn RtlReleasePrivilege<S: Sys>(s: &S, state: u64) -> Answer {
     if state == 0 { return Ok(0); }
     let turn = s.r64(state)?;
     let o = of(s, 0xFFFFFFFFFFFFFFFA).unwrap_or(0);
-    for i in 0..5u64 { if turn >> i & 1 != 0 { if let Some(a) = attributes(o, i) { if on(a) { poke(o + TURNED, peek(o + TURNED) ^ 1 << i); } } } }
+    for i in 0..ALL { if turn >> i & 1 != 0 { if let Some(a) = attributes(o, i) { if on(a) { poke(o + TURNED, peek(o + TURNED) ^ 1 << i); } } } }
     crate::k_memory::free_guest(s, state);
     Ok(0)
 }
 
 // What a token tells.
 
-fn integrity(o: u64) -> u64 { 8192 - peek(o + LOWER) }
+fn integrity(o: u64) -> u64 { if elevated(o) { 12288 - peek(o + LOWER) } else { 8192 - peek(o + LOWER) } }
 fn group_attributes(o: u64, i: u64, a: u64) -> u64 { if peek(o + DENIED) >> i & 1 != 0 { a & 0xC0000000 | 0x10 } else { a } }
 /// The groups of a token: each a SID and its attributes.
 pub fn groups<S: Sys>(s: &S, o: u64) -> [(u64, u64); 10] {
     let mut g = security::groups(s);
+    // Administrators, which own what the token makes.
+    if elevated(o) { g[2].1 = 0xF; }
     for i in 0..9usize { g[i].1 = group_attributes(o, i as u64, g[i].1); }
     g[9].0 = make_sid(s, 16, &[integrity(o)]);
     g
@@ -258,7 +283,7 @@ fn add_privileges<S: Sys>(o: u64, b: &mut Buffer<S>) {
     let place = b.size;
     b.u32(0);
     let mut n = 0u64;
-    for i in 0..5u64 { if let Some(a) = attributes(o, i) { b.u64(HELD[i as usize].0); b.u32(a); n += 1; } }
+    for i in 0..ALL { if let Some(a) = attributes(o, i) { b.u64(HELD[i as usize].0); b.u32(a); n += 1; } }
     poke32(b.at + place, n);
 }
 /// One class of what a token tells, for the program's address `to`: the error if there is none.
@@ -291,7 +316,7 @@ fn tell<S: Sys>(s: &S, o: u64, class: u64, to: u64, word: u64, b: &mut Buffer<S>
         // TokenStatistics.
         10 => {
             let mut n = 0u64;
-            for i in 0..5u64 { if attributes(o, i).is_some() { n += 1; } }
+            for i in 0..ALL { if attributes(o, i).is_some() { n += 1; } }
             b.u64(0x1001);
             b.u64(0x1000);
             b.u64(0x7FFFFFFFFFFFFFFF);
@@ -314,11 +339,13 @@ fn tell<S: Sys>(s: &S, o: u64, class: u64, to: u64, word: u64, b: &mut Buffer<S>
         12 => b.u32(1),
         // TokenSandBoxInert.
         15 => b.u32(if peek(o + FLAGS) & 2 != 0 { 1 } else { 0 }),
-        // TokenElevationType: TokenElevationTypeDefault.
-        18 => b.u32(1),
+        // TokenElevationType: TokenElevationTypeDefault, or Full.
+        18 => b.u32(if elevated(o) { 2 } else { 1 }),
         19 => return ERROR_NO_SUCH_LOGON_SESSION,
-        // TokenElevation: not elevated. TokenVirtualizationAllowed, TokenVirtualizationEnabled, TokenUIAccess.
-        20 | 23 | 24 | 26 => b.u32(0),
+        // TokenElevation.
+        20 => b.u32(if elevated(o) { 1 } else { 0 }),
+        // TokenVirtualizationAllowed, TokenVirtualizationEnabled, TokenUIAccess.
+        23 | 24 | 26 => b.u32(0),
         // TokenHasRestrictions: whether it was filtered. TokenIsRestricted: whether it has restricting SIDs.
         21 => b.u32(if limits != 0 || peek(o + GONE) != 0 || peek(o + DENIED) != 0 { 1 } else { 0 }),
         40 => b.u32(if limits != 0 { 1 } else { 0 }),
@@ -391,7 +418,7 @@ fn set<S: Sys>(s: &S, token: u64, class: u64, from: u64, size: u64) -> Answer {
             if peek8(sid + 1) != 1 || peek8(sid + 7) != 16 { return Ok(ERROR_INVALID_SID); }
             let level = peek32(sid + 8);
             if level > integrity(o) { return Ok(ERROR_PRIVILEGE_NOT_HELD); }
-            poke(o + LOWER, 8192 - level);
+            poke(o + LOWER, if elevated(o) { 12288 } else { 8192 } - level);
         }
         27 => {}
         _ => return Ok(ERROR_PRIVILEGE_NOT_HELD),
@@ -455,7 +482,7 @@ pub fn CreateRestrictedToken<S: Sys>(s: &S, token: u64, flags: u64, disabled: u6
         for k in 0..9usize { if same_sid(sid, g[k].0) { denied |= 1 << k as u64; } }
     }
     for i in 0..privileges { if let Some(k) = held_at(s.r64(privilege + 12 * i)?) { gone |= 1 << k; } }
-    if flags & 1 != 0 { for i in 0..5u64 { if HELD[i as usize].0 != 23 { gone |= 1 << i; } } }
+    if flags & 1 != 0 { for i in 0..ALL { if HELD[i as usize].0 != 23 { gone |= 1 << i; } } }
     let old = peek(o + LIMITS);
     let mut limits = 0u64;
     if restricted != 0 {

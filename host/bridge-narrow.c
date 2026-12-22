@@ -609,7 +609,13 @@ uint64_t mast_native_narrow(uint64_t t, const Native *n) {
     case 'f': { float f; memcpy(&f, &registers[8], 4); real = f; break; }
     case 'd': memcpy(&real, &registers[8], 8); break;
     case 'O': result = narrow_object_out(result, types->result_ref, scope); break;
-    case 'p': result = narrow_pointer_out(result); break;
+    case 'p': {
+        // A method that gives back where it put a structure: that is the program's, not the copy of it.
+        uint64_t own = 0;
+        for (uint32_t i = 0; i < types->count && !own; i++) if (result && (uint64_t)cells[i] == result) own = raw[i];
+        result = own ? own : narrow_pointer_out(result);
+        break;
+    }
     case 'k': result = narrow_handle_out(result); break;
     case 'S': result = narrow_text_out(result, 1); break;
     case 'W': result = narrow_text_out(result, 2); break;

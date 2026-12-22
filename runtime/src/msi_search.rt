@@ -1,0 +1,224 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The installer and the registry: AppSearch, which looks for what is on the computer already, and the values of the table
+//! Registry with their marks, as the pages "RegLocator Table", "Searching for Existing Files" and "Registry Table" have it.
+
+use crate::effects::*;
+use crate::msi_db::{self as db, NOTHING, NULL_INTEGER};
+use crate::msi_format as format;
+use crate::msi_product as product;
+use crate::msi_run::*;
+use crate::own::{Buffer, Wide, ascii, scratch};
+use crate::registry;
+use crate::state::*;
+use crate::text;
+
+/// The base of a root of these tables: HKCR 0, HKCU 1, HKLM 2, HKU 3; -1 is the machine's or the user's as the product is.
+pub fn root<S: Sys>(s: &S, x: u64, n: u64) -> u64 { match n { 0 => 0x80000000, 1 => 0x80000001, 2 => 0x80000002, 3 => 0x80000003, _ => if of(s, x, b"ALLUSERS").count != 0 { 0x80000002 } else { 0x80000001 } } }
+/// Opens a key as 64-bit or as 32-bit programs see it, and makes it if `make`: the key, or 0, and whether it was made.
+pub fn open_key<S: Sys>(s: &S, base: u64, path: Wide, wide: bool, make: bool) -> (u64, bool) {
+    let old = s.t(KEY_VIEW);
+    s.set_t(KEY_VIEW, if wide { 0x100 } else { 0x200 });
+    let mut path = path;
+    while path.get(0) == 92 { path = path.from(1); }
+    while path.count != 0 && path.get(path.count - 1) == 92 { path = path.first(path.count - 1); }
+    let r = match crate::k_reg::node(s, base, path, 0) {
+        Ok(n) => if make { registry::create(s, n, path, false).unwrap_or((0, false)) } else { (registry::open(s, n, path).unwrap_or(0), false) },
+        Err(_) => (0, false),
+    };
+    s.set_t(KEY_VIEW, old);
+    r
+}
+/// A value as the installer writes one into a text: "#" and a number, "#x" and bytes, "#%" and a text with variables.
+fn shown<S: Sys>(s: &S, v: u64) -> Wide {
+    let (kind, at, size) = (peek(v + registry::KIND), peek(v + registry::DATA), peek(v + registry::SIZE));
+    let mut b = Buffer::new(s);
+    let w = Wide { at, count: size / 2 };
+    match kind {
+        1 => { let w = w.trim(); if w.get(0) == 35 { b.unit(35); } b.wide(w); }
+        2 => { b.unit(35); b.unit(37); b.wide(w.trim()); }
+        4 => { b.unit(35); crate::msi_rec::put_number(&mut b, if size >= 4 { signed32(peek32(at)) } else { 0 }); }
+        7 => { let w = w.trim(); b.ascii(b"[~]"); for i in 0..w.count { if w.get(i) == 0 { b.ascii(b"[~]"); } else { b.unit(w.get(i)); } } b.ascii(b"[~]"); }
+        _ => { b.unit(35); b.unit(120); for i in 0..size { b.hex(peek8(at + i), 2, true); } }
+    }
+    b.done()
+}
+/// A text of a value: with its variables put in if it has the kind for them.
+fn plain_text<S: Sys>(s: &S, v: u64) -> Wide {
+    let w = Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim();
+    if peek(v + registry::KIND) == 2 { expanded(s, w) } else { w }
+}
+fn expanded<S: Sys>(s: &S, w: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        if w.get(i) == 37 {
+            let rest = w.from(i + 1);
+            let n = rest.find(37);
+            if n < rest.count { if let Some(v) = crate::process::variable(s, rest.first(n)) { b.wide(v); i += n + 2; continue; } }
+        }
+        b.unit(w.get(i));
+        i += 1;
+    }
+    b.done()
+}
+pub fn exists<S: Sys>(s: &S, w: Wide) -> bool { crate::k_files::get_attributes(s, w) != Ok(0xFFFFFFFF) }
+pub fn is_folder<S: Sys>(s: &S, w: Wide) -> bool { match crate::k_files::get_attributes(s, w) { Ok(a) => a != 0xFFFFFFFF && a & 0x10 != 0, Err(_) => false } }
+pub fn with_slash<S: Sys>(s: &S, w: Wide) -> Wide { if w.count == 0 || w.get(w.count - 1) == 92 { return w; } let mut b = Buffer::new(s); b.wide(w); b.unit(92); b.done() }
+
+pub fn app_search<S: Sys>(s: &S, x: u64) -> Result<(), Fault> {
+    let t = table(s, x, b"AppSearch");
+    let old = s.t(PLAIN_FILES);
+    s.set_t(PLAIN_FILES, 1);
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let mark = s.t(crate::own::SCRATCH);
+        let found = look(s, x, db::cell(r, 1), 0)?;
+        if found.count != 0 { set(x, cell_text(r, 0), found); }
+        s.set_t(crate::own::SCRATCH, mark);
+    }
+    s.set_t(PLAIN_FILES, old);
+    Ok(())
+}
+/// What a signature finds: by a component, the registry, an .ini file, or in folders.
+fn look<S: Sys>(s: &S, x: u64, signature: u64, depth: u64) -> Result<Wide, Fault> {
+    let r = db::keyed(table(s, x, b"CompLocator"), signature);
+    if r != 0 {
+        let id = cell_text(r, 1);
+        if let Some(code) = product::nth_client(s, id, 0) { let w = product::component(s, id, code).unwrap_or(NOTHING); return fits(s, x, signature, w, kind_or(cell_number(r, 2), 1)); }
+        return Ok(NOTHING);
+    }
+    let r = db::keyed(table(s, x, b"RegLocator"), signature);
+    if r != 0 {
+        let kind = kind_or(cell_number(r, 4), 1);
+        let path = format::words(s, x, cell_text(r, 2))?;
+        let name = format::words(s, x, cell_text(r, 3))?;
+        let (k, _) = open_key(s, root(s, x, cell_number(r, 1)), path, kind & 16 != 0, false);
+        if k == 0 { return Ok(NOTHING); }
+        let Ok(v) = registry::get(k, name) else { return Ok(NOTHING); };
+        if kind & 15 == 2 { return Ok(shown(s, v)); }
+        let k = peek(v + registry::KIND);
+        if k != 1 && k != 2 { return Ok(NOTHING); }
+        // A path may be in quotes.
+        let mut w = plain_text(s, v);
+        if w.get(0) == 34 { w = w.from(1); w = w.first(w.find(34)); }
+        return fits(s, x, signature, w, kind & 15);
+    }
+    let r = db::keyed(table(s, x, b"IniLocator"), signature);
+    if r != 0 {
+        let (file, section, key) = (cell_text(r, 1), format::words(s, x, cell_text(r, 2))?, format::words(s, x, cell_text(r, 3))?);
+        let g = [crate::shellapi::guest_text(s, section), crate::shellapi::guest_text(s, key), crate::shellapi::guest_text(s, long_name(file)), crate::shellapi::guest_alloc(s, 2048)];
+        let n = crate::profile::GetPrivateProfileStringW(s, g[0], g[1], 0, g[3], 1024, g[2])?;
+        let w = s.wide(g[3])?;
+        let mut b = Buffer::new(s);
+        b.wide(w.first(n));
+        let mut w = b.done();
+        for at in g.iter() { crate::shellapi::guest_free(s, *at); }
+        let field = cell_number(r, 4);
+        if field != NULL_INTEGER && field != 0 { for _ in 1..field { w = w.from(w.find(44) + 1); } w = w.first(w.find(44)); }
+        let kind = kind_or(cell_number(r, 5), 1);
+        return if kind == 2 { Ok(w) } else { fits(s, x, signature, w, kind) };
+    }
+    // Folders: a row's parent is a signature too, whose folder this one is in.
+    let t = table(s, x, b"DrLocator");
+    if t == 0 || depth > 16 { return Ok(NOTHING); }
+    let mut i = db::find(t, 0, signature, 0);
+    while i != 0 {
+        let r = db::row(t, i - 1);
+        let mut path = format::words(s, x, cell_text(r, 2))?;
+        if db::cell(r, 1) != 0 {
+            let mut above = look(s, x, db::cell(r, 1), depth + 1)?;
+            // A file's folder.
+            if above.count != 0 && !is_folder(s, above) { above = above.first(above.after_last(92)); }
+            if above.count == 0 { path = NOTHING; } else { let mut b = Buffer::new(s); b.wide(with_slash(s, above)); b.wide(path); path = b.done(); }
+        } else if path.count != 0 && path.get(1) != 58 && path.get(0) != 92 { let mut b = Buffer::new(s); b.ascii(b"C:\\"); b.wide(path); path = b.done(); }
+        if path.count != 0 {
+            let levels = cell_number(r, 3);
+            let w = search_folder(s, x, signature, with_slash(s, path), if levels == NULL_INTEGER { 0 } else { levels })?;
+            if w.count != 0 { return Ok(w); }
+        }
+        i = db::find(t, 0, signature, i);
+    }
+    Ok(NOTHING)
+}
+fn kind_or(n: u64, other: u64) -> u64 { if n == NULL_INTEGER { other } else { n } }
+fn search_folder<S: Sys>(s: &S, x: u64, signature: u64, folder: Wide, levels: u64) -> Result<Wide, Fault> {
+    let w = fits(s, x, signature, folder, 1)?;
+    if w.count != 0 || levels == 0 || !is_folder(s, folder) { return Ok(w); }
+    let (list, n) = crate::shellapi::names(s, folder, ascii(s, b"*"))?;
+    let mut found = NOTHING;
+    for i in 0..n {
+        let name = Wide { at: peek(list + 24 * i), count: peek(list + 24 * i + 8) };
+        if found.count == 0 && peek(list + 24 * i + 16) & 0x10 != 0 { found = search_folder(s, x, signature, with_slash(s, crate::shellapi::join(s, folder, name)), levels - 1)?; }
+        crate::own::give_back(name.at);
+    }
+    Ok(found)
+}
+/// Whether a path is what the signature wants: a folder (0), or a file (1) of the table Signature. The path, or nothing.
+fn fits<S: Sys>(s: &S, x: u64, signature: u64, w: Wide, kind: u64) -> Result<Wide, Fault> {
+    if w.count == 0 { return Ok(NOTHING); }
+    let r = db::keyed(table(s, x, b"Signature"), signature);
+    if r == 0 || kind == 0 {
+        // Without a file it is a folder that is looked for.
+        let folder = if is_folder(s, w) { w } else if kind == 0 { w.first(w.after_last(92)) } else { NOTHING };
+        return Ok(if folder.count != 0 && is_folder(s, folder) { with_slash(s, folder) } else { NOTHING });
+    }
+    let name = long_name(cell_text(r, 1));
+    let path = if is_folder(s, w) { crate::shellapi::join(s, w, name) } else { w };
+    if !exists(s, path) || is_folder(s, path) { return Ok(NOTHING); }
+    let Ok(f) = crate::k_files::found(s, path) else { return Ok(NOTHING); };
+    let (low, high) = (cell_text(r, 2), cell_text(r, 3));
+    if low.count != 0 || high.count != 0 {
+        let Some((v, _)) = product::file_version(s, path) else { return Ok(NOTHING); };
+        if low.count != 0 && v < four(low) || high.count != 0 && v > four(high) { return Ok(NOTHING); }
+    }
+    let size = f.stat.size;
+    if (cell_number(r, 4) != NULL_INTEGER && size < cell_number(r, 4)) || (cell_number(r, 5) != NULL_INTEGER && size > cell_number(r, 5)) { return Ok(NOTHING); }
+    Ok(path)
+}
+/// A version of four parts as one number.
+pub fn four(w: Wide) -> u64 {
+    let mut rest = w;
+    let mut v = 0u64;
+    for _ in 0..4u64 { let (n, k) = text::number(rest, 10); v = v << 16 | n & 0xFFFF; rest = if rest.get(k) == 46 { rest.from(k + 1) } else { NOTHING }; }
+    v
+}
+
+/// The bytes of a value of the table Registry, after its text was formatted: the kind, where, and how many. `had` is the
+/// value that is there, for a list that adds to it.
+pub fn bytes_of<S: Sys>(s: &S, w: Wide, had: u64) -> (u64, u64, u64) {
+    let mut b = Buffer::new(s);
+    if w.get(0) == 35 && w.get(1) != 35 {
+        let rest = w.from(1);
+        let c = rest.get(0);
+        if c == 120 || c == 88 {
+            let h = rest.from(1);
+            let mut i = 0u64;
+            // An odd digit is the first one's low half.
+            if h.count & 1 != 0 { b.byte(text::number(h.first(1), 16).0); i = 1; }
+            while i < h.count { b.byte(text::number(h.from(i).first(2), 16).0); i += 2; }
+            return (3, b.at, b.size);
+        }
+        if c == 37 { b.wide(rest.from(1)); b.unit(0); return (2, b.at, b.size); }
+        let n = crate::msi_rec::number_in(if c == 43 { rest.from(1) } else { rest });
+        if n != NULL_INTEGER || rest.is(b"-2147483648") { b.u32(n & 0xFFFFFFFF); return (4, b.at, b.size); }
+        // Up to 4294967295 without a sign.
+        let (v, k) = text::number(rest, 10);
+        if k == rest.count && k != 0 { b.u32(v & 0xFFFFFFFF); return (4, b.at, b.size); }
+    }
+    let w = if w.get(0) == 35 && w.get(1) == 35 { w.from(1) } else { w };
+    if w.find(0) == w.count { b.wide(w); b.unit(0); return (1, b.at, b.size); }
+    // A list. A zero at the front adds to what is there, one at the end puts it before that; both are a list alone.
+    let (front, end) = (w.get(0) == 0, w.get(w.count - 1) == 0);
+    let old = if had != 0 && peek(had + registry::KIND) == 7 { Wide { at: peek(had + registry::DATA), count: peek(had + registry::SIZE) / 2 }.trim() } else { NOTHING };
+    let own = if front { w.from(1) } else { w };
+    let own = own.trim();
+    if front && !end && old.count != 0 { b.wide(old); b.unit(0); }
+    if own.count != 0 { b.wide(own); b.unit(0); }
+    if end && !front && old.count != 0 { b.wide(old); b.unit(0); }
+    b.unit(0);
+    (7, b.at, b.size)
+}
+pub fn some_room<S: Sys>(s: &S) -> u64 { scratch(s, 8) }

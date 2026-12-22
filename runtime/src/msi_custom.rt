@@ -1,0 +1,294 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Custom actions, as the pages from "Custom Action Types" on describe them: functions of DLLs, programs, scripts in
+//! VBScript, texts for properties and folders, and errors; at once, or put into the script to run while the computer is
+//! changed, at the undoing, or at the end.
+
+use crate::child::{self, Start};
+use crate::effects::*;
+use crate::msi;
+use crate::msi_db::{self as db, NOTHING, NULL_INTEGER};
+use crate::msi_far as far;
+use crate::msi_format as format;
+use crate::msi_run::*;
+use crate::msi_script as script;
+use crate::object;
+use crate::own::{Buffer, SCRATCH, Wide, ascii, give_back};
+use crate::state::*;
+use crate::sync;
+
+// Bits of the type, above its lowest six.
+const GOES_ON: u64 = 64;
+const NO_WAIT: u64 = 128;
+const ONCE: u64 = 0x300;
+const ROLLBACK: u64 = 0x100;
+const COMMIT: u64 = 0x200;
+const IN_SCRIPT: u64 = 0x400;
+/// What a step of the script has besides: the step's second number is 1 for a DLL or script that isn't a file yet.
+const BINARY: u64 = 1;
+
+pub fn run<S: Sys>(s: &S, x: u64, name: Wide, r: u64) -> Answer {
+    let t = table(s, x, b"CustomAction");
+    let kind = cell_number(r, column(s, t, b"Type"));
+    let (source, target) = (cell_text(r, column(s, t, b"Source")), cell_text(r, column(s, t, b"Target")));
+    if kind & IN_SCRIPT == 0 {
+        let mut b = Buffer::new(s);
+        b.ascii(b"MastRan.");
+        b.wide(name);
+        let key = b.done();
+        let ran = get(x, key).count != 0;
+        // Once: not again in the second sequence. 0x300 is only for after a sequence with windows.
+        if (kind & ONCE == 0x100 || kind & ONCE == 0x200) && ran { return Ok(0); }
+        if kind & ONCE == 0x300 && peek(x + X_LEVEL) < 4 { return Ok(0); }
+        set(x, key, ascii(s, b"1"));
+    }
+    match kind & 63 {
+        19 => {
+            // A number is of the table Error.
+            let w = format::words(s, x, target)?;
+            let n = crate::msi_rec::number_in(w);
+            if n != NULL_INTEGER { error(s, x, n, NOTHING, NOTHING)?; } else { let e = record(s, &[w]); message(s, x, ERROR_MESSAGE | 0x10, e)?; crate::msi_rec::free(s, e); }
+            return Ok(FAILURE);
+        }
+        35 => {
+            let w = format::words(s, x, target)?;
+            let mut a = msi::plain(msi::SET_TARGET_PATH);
+            a.h = handle(s, x);
+            a.t = source;
+            a.u = w;
+            let code = msi::perform(s, &a)?.code;
+            if code != 0 { set(x, source, w); }
+            return Ok(0);
+        }
+        51 => { let w = format::words(s, x, target)?; set(x, source, w); crate::msi_ui::changed(s, x, source)?; return Ok(0); }
+        _ => {}
+    }
+    // What runs: a file's path, or the name of a stream in the table Binary.
+    let (what, binary) = match kind & 63 {
+        1 | 2 | 5 | 6 => (source, BINARY),
+        17 | 18 | 21 | 22 => (file_path(s, x, source), 0),
+        34 => (get(x, source), 0),
+        50 | 53 | 54 => (get(x, source), 0),
+        _ => (NOTHING, 0),
+    };
+    // A function's name or a script's text isn't formatted if the script is the text itself with brackets of its own.
+    let words = match kind & 63 { 1 | 17 => target, 5 | 6 | 21 | 22 | 53 | 54 => target, _ => format::words(s, x, target)? };
+    if kind & IN_SCRIPT != 0 {
+        let step = script::add(s, x, script::CUSTOM, kind, binary, &[name, what, words, get(x, name)])?;
+        return Ok(step);
+    }
+    execute(s, x, kind, binary, name, what, words, 0)
+}
+/// Runs a step of the script, or notes it for the undoing or the end.
+pub fn deferred<S: Sys>(s: &S, x: u64, o: u64) -> Answer {
+    let (kind, binary) = (peek(o + script::O_A), peek(o + script::O_B));
+    let texts = [script::text_at(o, 0), script::text_at(o, 1), script::text_at(o, 2), script::text_at(o, 3)];
+    if kind & IN_SCRIPT != 0 && kind & ROLLBACK != 0 { script::undo(x, script::U_CUSTOM, kind & !(IN_SCRIPT | ROLLBACK), binary | 1 << 17, &texts); return Ok(0); }
+    if kind & IN_SCRIPT != 0 && kind & COMMIT != 0 { script::at_commit(x, kind & !(IN_SCRIPT | COMMIT), binary | 1 << 18, &texts); return Ok(0); }
+    let mode = if binary >> 16 != 0 { binary & 7 << 16 } else { 1 << 16 };
+    let (key, had) = (ascii(s, b"CustomActionData"), of(s, x, b"CustomActionData"));
+    set(x, key, texts[3]);
+    let r = execute(s, x, kind, binary & 1, texts[0], texts[1], texts[2], mode);
+    set(x, ascii(s, b"CustomActionData"), had);
+    r
+}
+/// What a custom action's end means for the installation.
+fn outcome<S: Sys>(s: &S, x: u64, kind: u64, name: Wide, code: u64, n: u64, a: Wide, c: Wide) -> Answer {
+    if code == 0 || code == 1626 { return Ok(0); }
+    let mut b = Buffer::new(s);
+    b.ascii(b"CustomAction ");
+    b.wide(name);
+    b.ascii(b" returned ");
+    b.number(code, true);
+    if kind & GOES_ON != 0 { b.ascii(b", which is ignored"); }
+    log_line(s, x, b.done())?;
+    if kind & GOES_ON != 0 { return Ok(0); }
+    if code == USER_EXIT || code == SKIP || code == SUSPEND { return Ok(code); }
+    if n != 0 {
+        let e = crate::msi_rec::new(4);
+        crate::msi_rec::set_number(s, e, 1, n);
+        for (i, w) in [name, a, c].iter().enumerate() { crate::msi_rec::set_text(s, e, 2 + i as u64, *w); }
+        message(s, x, ERROR_MESSAGE | 0x10, e)?;
+        crate::msi_rec::free(s, e);
+    }
+    Ok(FAILURE)
+}
+/// Writes a stream of the table Binary to a file of the installer's own.
+fn binary_file<S: Sys>(s: &S, x: u64, name: Wide, ending: &[u8]) -> Wide {
+    let t = table(s, x, b"Binary");
+    let r = find(x, t, name);
+    let d = peek(x + X_DB);
+    let e = if r == 0 { 0 } else { db::stream(d, db::stream_name(s, t, r), 0) };
+    if e == 0 { return NOTHING; }
+    let path = script::own_path(s, x, ending);
+    let (at, n) = db::bytes(s, d, e);
+    let ok = db::write_file(s, path, at, n);
+    give_back(at);
+    if ok { path } else { NOTHING }
+}
+fn execute<S: Sys>(s: &S, x: u64, kind: u64, binary: u64, name: Wide, what: Wide, words: Wide, mode: u64) -> Answer {
+    let base = kind & 7;
+    let old = peek(x + X_MODE);
+    poke(x + X_MODE, (old & !(7 << 16)) | mode);
+    let r = match base {
+        1 => {
+            let path = if binary != 0 { binary_file(s, x, what, b".tmp") } else { what };
+            let code = library(s, x, path, words)?;
+            outcome(s, x, kind, name, code, if code == far::NOT_LOADED { 1723 } else { 0 }, words, path)
+        }
+        2 => {
+            let whole = kind & 63;
+            let path = if binary != 0 { binary_file(s, x, what, b".exe") } else { what };
+            let mut b = Buffer::new(s);
+            // With a folder the text is the whole command line.
+            if whole != 34 { b.unit(34); b.wide(path); b.unit(34); if words.count != 0 { b.unit(32); } }
+            b.wide(words);
+            let line = b.done();
+            match start(s, line, if whole == 34 { path } else { NOTHING }, false, 0) {
+                None => outcome(s, x, kind, name, FAILURE, 1721, path, words),
+                Some(p) => {
+                    let code = if kind & NO_WAIT != 0 { 0 } else { wait(s, x, p, 0, 0)? };
+                    object::close(s, p);
+                    outcome(s, x, kind, name, code, 1722, path, words)
+                }
+            }
+        }
+        6 => {
+            let source = match kind & 63 {
+                38 => words,
+                54 => what,
+                _ => { let path = if binary != 0 { binary_file(s, x, what, b".vbs") } else { what }; script_text(s, path) }
+            };
+            let entry = if kind & 63 == 38 { NOTHING } else { words };
+            let code = crate::msi_vbs::run(s, x, source, entry, mode != 0)?;
+            outcome(s, x, kind, name, code, if code == FAILURE { 1720 } else { 0 }, NOTHING, NOTHING)
+        }
+        // JScript, and installations inside of this one.
+        _ => { log(s, x, b"This kind of custom action isn't there: ", name)?; outcome(s, x, kind, name, FAILURE, 0, NOTHING, NOTHING) }
+    };
+    poke(x + X_MODE, (peek(x + X_MODE) & !(7 << 16)) | (old & 7 << 16));
+    r
+}
+/// A script's text: UTF-16 with its mark, or of the code page.
+fn script_text<S: Sys>(s: &S, path: Wide) -> Wide {
+    let Some((at, n)) = db::read_file(s, path) else { return NOTHING; };
+    let w = if n >= 2 && peek16(at) == 0xFEFF { let mut b = Buffer::new(s); b.bytes(at + 2, n - 2); b.done() } else { crate::text::widen(s, crate::text::ANSI, at, n).0 };
+    give_back(at);
+    w
+}
+
+// Processes.
+
+/// Starts a program: its handle.
+pub fn start<S: Sys>(s: &S, line: Wide, folder: Wide, inherit: bool, flags: u64) -> Option<u64> {
+    let old = s.t(PLAIN_FILES);
+    s.set_t(PLAIN_FILES, 1);
+    let r = child::create(s, &Start { image: NOTHING, line, environment: NOTHING, folder, flags, startup: 0, inherit, token: 0 });
+    s.set_t(PLAIN_FILES, old);
+    match r { Ok(p) => { object::close(s, p.thread); Some(p.process) } Err(_) => None }
+}
+/// Waits for a program's end, and answers what it asks through its pipes, if it has them. The windows live on meanwhile.
+pub fn wait<S: Sys>(s: &S, x: u64, p: u64, from: u64, to: u64) -> Answer {
+    let Ok(o) = object::get(s, p, object::PROCESS_OBJECT) else { return Ok(FAILURE); };
+    let mut given = Buffer::new(s);
+    given.reserve(8 * 4096);
+    let mut quiet = 0u64;
+    loop {
+        let mark = s.t(SCRATCH);
+        if from != 0 && far::answer(s, from, to, &mut given)? { quiet = 0; s.set_t(SCRATCH, mark); continue; }
+        // Soon after a question comes the next.
+        quiet += 1;
+        let done = sync::wait(s, sync::one(s, o), 1, false, sync::milliseconds(if from != 0 && quiet < 50 { 0 } else { 10 }), false)? == 0;
+        if !done && from != 0 && quiet < 50 { crate::sync::pause(s, 1000, false)?; }
+        crate::msi_ui::pump(s, x)?;
+        s.set_t(SCRATCH, mark);
+        if done { break; }
+    }
+    if from != 0 { while far::answer(s, from, to, &mut given)? {} }
+    // Handles that a DLL left open.
+    for i in 0..given.size / 8 { let _ = msi::close(s, peek(given.at + 8 * i))?; }
+    Ok(peek(o + object::CODE) & 0xFFFFFFFF)
+}
+/// Whether an image is for 32-bit programs.
+fn is_narrow_file<S: Sys>(s: &S, path: Wide) -> bool {
+    let Ok(h) = crate::k_files::create_file(s, path, 0x80000000, 7, 3, 0) else { return false; };
+    let Ok(o) = crate::k_files::file_of(s, h) else { return false; };
+    let b = crate::own::scratch(s, 1024);
+    crate::own::fill(b, 0, 1024);
+    let _ = crate::file::read(s, o, b, 1024, Some(0));
+    object::close(s, h);
+    let at = peek32(b + 60);
+    at < 1000 && peek16(b + at + 4) == 0x14C
+}
+/// Calls a DLL's function in a process of its own.
+fn library<S: Sys>(s: &S, x: u64, path: Wide, function: Wide) -> Answer {
+    if path.count == 0 { return Ok(far::NOT_LOADED); }
+    let (Ok(asks), Ok(answers)) = (child::make_pipe(s, false), child::make_pipe(s, false)) else { return Ok(FAILURE); };
+    for h in [asks.1, answers.0].iter() { let _ = object::set_flags(s, *h, 1, 1); }
+    let mut b = Buffer::new(s);
+    b.ascii(if is_narrow_file(s, path) { b"C:\\Windows\\SysWOW64\\msiexec.exe -Embedding " } else { b"C:\\Windows\\System32\\msiexec.exe -Embedding " });
+    for v in [answers.0, asks.1, handle(s, x)].iter() { b.hex(*v, 8, true); b.unit(32); }
+    b.wide(function);
+    b.unit(32);
+    b.wide(path);
+    let line = b.done();
+    let p = start(s, line, NOTHING, true, 0);
+    object::close(s, asks.1);
+    object::close(s, answers.0);
+    let code = match p { Some(p) => { let code = wait(s, x, p, asks.0, answers.1)?; object::close(s, p); code } None => FAILURE };
+    object::close(s, asks.0);
+    object::close(s, answers.1);
+    Ok(code)
+}
+/// SelfRegModules: a DLL's DllRegisterServer, by msiexec /y or /z.
+pub fn self_register<S: Sys>(s: &S, x: u64, path: Wide, make: bool) -> Answer {
+    let mut b = Buffer::new(s);
+    b.ascii(if is_narrow_file(s, path) { b"C:\\Windows\\SysWOW64\\msiexec.exe /" } else { b"C:\\Windows\\System32\\msiexec.exe /" });
+    b.unit(if make { 121 } else { 122 });
+    b.unit(34);
+    b.wide(path);
+    b.unit(34);
+    let line = b.done();
+    let code = match start(s, line, NOTHING, false, 0) { Some(p) => { let c = wait(s, x, p, 0, 0)?; object::close(s, p); c } None => FAILURE };
+    if code != 0 { let mut b = Buffer::new(s); b.hex(code, 8, true); error(s, x, 1904, path, b.done())?; }
+    Ok(0)
+}
+
+/// MsiEmbeddedChainer: a program that installs other packages with this one. Partial: they aren't undone together, and one
+/// that can't start is only noted, such as those for .NET, which Mast doesn't have.
+pub fn chainers<S: Sys>(s: &S, x: u64) -> Answer {
+    let t = table(s, x, b"MsiEmbeddedChainer");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let c = format::condition(s, x, cell_text(r, 1));
+        if c == 0 || c == 3 { continue; }
+        let kind = cell_number(r, 4);
+        let name = cell_text(r, 0);
+        starts(s, x, name)?;
+        let source = cell_text(r, 3);
+        let path = match kind & 63 { 2 => binary_file(s, x, source, b".exe"), 18 => file_path(s, x, source), _ => get(x, source) };
+        if is_managed(s, path) { log(s, x, b"This program is for .NET, which isn't there, and is left out: ", path)?; continue; }
+        let mut b = Buffer::new(s);
+        b.unit(34);
+        b.wide(path);
+        b.ascii(b"\" 0 ");
+        b.wide(format::words(s, x, cell_text(r, 2))?);
+        let line = b.done();
+        match start(s, line, NOTHING, false, 0) {
+            Some(p) => { let code = wait(s, x, p, 0, 0)?; object::close(s, p); if code != 0 && code != 3010 && code != 1641 { return outcome(s, x, 0, name, FAILURE, 1722, path, NOTHING); } }
+            None => log(s, x, b"This program can't start: ", path)?,
+        }
+    }
+    Ok(0)
+}
+/// Whether a program needs the common language runtime: its image has that directory, the 15th.
+fn is_managed<S: Sys>(s: &S, path: Wide) -> bool {
+    let Some((at, n)) = db::read_file(s, path) else { return false; };
+    let h = if n >= 64 { peek32(at + 60) } else { n };
+    let mut managed = false;
+    if h + 0x100 <= n { let o = h + 24; let d = if peek16(at + o) == 0x20B { o + 112 } else { o + 96 }; managed = d + 120 <= n && peek32(at + d + 8 * 14) != 0; }
+    give_back(at);
+    managed
+}

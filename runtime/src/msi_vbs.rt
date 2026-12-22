@@ -1,0 +1,839 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! VBScript, as much of it as packages' custom actions use: variables, texts and whole numbers, If, loops, Sub and
+//! Function, On Error Resume Next, the usual functions, and the objects Session, Record, FileSystemObject and
+//! WScript.Shell. By the pages of the "VBScript Language Reference" and those of the automation interface of the installer.
+//! There are no arrays, classes or fractions.
+
+use crate::effects::*;
+use crate::k_files as files;
+use crate::msi::{self, plain};
+use crate::msi_db::{NOTHING, NULL_INTEGER};
+use crate::msi_rec as rec;
+use crate::msi_run::{self as run, FAILURE, SKIP, USER_EXIT};
+use crate::msi_search as search;
+use crate::own::{Buffer, Wide, ascii, give_back, keep, keep_wide};
+use crate::shellapi::{guest_free, guest_text};
+use crate::state::*;
+use crate::text;
+
+// Values.
+const EMPTY: u64 = 0;
+const NULL: u64 = 1;
+const BOOL: u64 = 2;
+const NUMBER: u64 = 3;
+const TEXT: u64 = 4;
+/// `n` is what it is, `w` a path of it, `m` a record.
+const OBJECT: u64 = 5;
+#[derive(Clone, Copy)]
+struct Value { kind: u64, n: u64, m: u64, w: Wide }
+const SESSION: u64 = 1;
+const FILES: u64 = 2;
+const FILE: u64 = 3;
+const FOLDER: u64 = 4;
+const SHELL: u64 = 5;
+const ERROR: u64 = 6;
+const STREAM: u64 = 7;
+const RECORD: u64 = 8;
+const INSTALLER: u64 = 9;
+const NO_OBJECT: u64 = 10;
+
+fn none() -> Value { Value { kind: EMPTY, n: 0, m: 0, w: NOTHING } }
+fn of_number(n: u64) -> Value { Value { kind: NUMBER, n, m: 0, w: NOTHING } }
+fn of_bool(b: bool) -> Value { Value { kind: BOOL, n: if b { 1 } else { 0 }, m: 0, w: NOTHING } }
+fn of_text(w: Wide) -> Value { Value { kind: TEXT, n: 0, m: 0, w } }
+fn of_object(n: u64, w: Wide) -> Value { Value { kind: OBJECT, n, m: 0, w } }
+
+// The interpreter: the statements, the variables of all, those of the function that runs, and the error.
+const I_LIST: u64 = 0;
+const I_COUNT: u64 = 8;
+const I_VARIABLES: u64 = 16;
+const I_LOCALS: u64 = 24;
+const I_SESSION: u64 = 32;
+const I_RESUMES: u64 = 40;
+const I_ERROR: u64 = 48;
+const I_ERROR_TEXT: u64 = 56; // and its units at 64
+const I_DEPTH: u64 = 72;
+const I_STEPS: u64 = 80;
+const I_IN_FUNCTION: u64 = 88;
+const I_LINE: u64 = 96;
+const I_SIZE: u64 = 104;
+// How a block ended.
+const ON: u64 = 0;
+const LEFT_FUNCTION: u64 = 1;
+const LEFT_FOR: u64 = 2;
+const LEFT_DO: u64 = 3;
+const FAILED: u64 = 4;
+
+/// Runs a script, and a function of it if one is named: the custom action's result.
+pub fn run<S: Sys>(s: &S, x: u64, script: Wide, entry: Wide, _deferred: bool) -> Answer {
+    let v = keep(I_SIZE);
+    poke(v + I_SESSION, x);
+    let script = keep_wide(script);
+    split(s, v, script);
+    let mut end = block(s, v, 0, peek(v + I_COUNT))?;
+    let mut code = 0u64;
+    if end != FAILED && entry.count != 0 {
+        let r = call(s, v, entry, &[])?;
+        if peek(v + I_ERROR) != 0 && peek(v + I_RESUMES) == 0 { end = FAILED; }
+        // IDOK 1 and no value go on, IDCANCEL 2, IDABORT 3, and IDIGNORE 5 leaves the rest out.
+        if let Some(r) = r { if r.kind == NUMBER { code = match r.n { 0 | 1 => 0, 2 => USER_EXIT, 5 => SKIP, _ => FAILURE }; } }
+    }
+    if end == FAILED {
+        let mut b = Buffer::new(s);
+        b.ascii(b"Script error ");
+        b.number(peek(v + I_ERROR), true);
+        b.ascii(b", ");
+        b.wide(Wide { at: peek(v + I_ERROR_TEXT), count: peek(v + I_ERROR_TEXT + 8) });
+        b.ascii(b", in: ");
+        b.wide(statement(v, peek(v + I_LINE)));
+        let w = b.done();
+        run::log_line(s, x, w)?;
+        code = FAILURE;
+    }
+    drop_variables(peek(v + I_VARIABLES));
+    give_back(peek(v + I_LIST));
+    give_back(script.at);
+    give_back(v);
+    Ok(code)
+}
+fn lower_is(w: Wide, t: &[u8]) -> bool { if w.count != t.len() as u64 { return false; } for i in 0..w.count { if text::lower(w.get(i)) != t[i as usize] as u64 { return false; } } true }
+fn trimmed(w: Wide) -> Wide { let mut w = w; while w.count != 0 && w.get(0) <= 32 { w = w.from(1); } while w.count != 0 && w.get(w.count - 1) <= 32 { w = w.first(w.count - 1); } w }
+fn letter(c: u64) -> bool { (c >= 48 && c < 58) || (c >= 65 && c < 91) || (c >= 97 && c < 123) || c == 95 }
+/// The first word of a statement.
+fn head(w: Wide) -> Wide { let mut n = 0u64; while n < w.count && letter(w.get(n)) { n += 1; } w.first(n) }
+/// What is after a word at the start.
+fn after(w: Wide, t: &[u8]) -> Option<Wide> { let h = head(w); if lower_is(h, t) { Some(trimmed(w.from(h.count))) } else { None } }
+/// The place of a word outside of quotes, or the end.
+fn find_word(w: Wide, t: &[u8], from: u64) -> u64 {
+    let mut i = from;
+    let mut quoted = false;
+    while i < w.count {
+        if w.get(i) == 34 { quoted = !quoted; }
+        if !quoted && (i == 0 || !letter(w.get(i - 1))) && letter(w.get(i)) { let h = head(w.from(i)); if lower_is(h, t) { return i; } i += h.count; continue; }
+        i += 1;
+    }
+    w.count
+}
+/// Makes the list of statements: of lines without their comments, at colons, and lines that go on joined.
+fn split<S: Sys>(s: &S, v: u64, script: Wide) {
+    // The joined lines are written back over the text, which only gets shorter.
+    let mut list = Buffer::new(s);
+    let mut rest = script;
+    let at = script.at;
+    let mut n = 0u64;
+    let mut start = 0u64;
+    while rest.count != 0 {
+        let k = { let mut k = 0u64; while k < rest.count && rest.get(k) != 10 && rest.get(k) != 13 { k += 1; } k };
+        let line = rest.first(k);
+        rest = rest.from(k + 1);
+        // Up to a comment.
+        let mut end = 0u64;
+        let mut quoted = false;
+        while end < line.count { let c = line.get(end); if c == 34 { quoted = !quoted; } if c == 39 && !quoted { break; } end += 1; }
+        let mut part = trimmed(line.first(end));
+        if after(part, b"rem") != None { part = NOTHING; }
+        let more = part.count > 1 && part.get(part.count - 1) == 95 && part.get(part.count - 2) <= 32;
+        if more { part = part.first(part.count - 1); }
+        crate::own::copy(at + 2 * n, part.at, 2 * part.count);
+        n += part.count;
+        if more && rest.count != 0 { continue; }
+        let whole = Wide { at: at + 2 * start, count: n - start };
+        start = n;
+        statements(&mut list, whole);
+    }
+    let kept = keep(list.size + 8);
+    crate::own::copy(kept, list.at, list.size);
+    poke(v + I_LIST, kept);
+    poke(v + I_COUNT, list.size / 16);
+}
+fn statements<S: Sys>(list: &mut Buffer<S>, w: Wide) {
+    let w = trimmed(w);
+    // An If with its commands in the same line stays whole.
+    let one = after(w, b"if") != None && find_word(w, b"then", 0) + 4 < w.count;
+    let mut rest = w;
+    loop {
+        let k = if one { rest.count } else { let mut k = 0u64; let mut quoted = false; while k < rest.count && (quoted || rest.get(k) != 58) { if rest.get(k) == 34 { quoted = !quoted; } k += 1; } k };
+        let part = trimmed(rest.first(k));
+        if part.count != 0 { list.u64(part.at); list.u64(part.count); }
+        if k >= rest.count { return; }
+        rest = rest.from(k + 1);
+    }
+}
+fn statement(v: u64, i: u64) -> Wide { if i >= peek(v + I_COUNT) { return NOTHING; } Wide { at: peek(peek(v + I_LIST) + 16 * i), count: peek(peek(v + I_LIST) + 16 * i + 8) } }
+
+// Variables: the next, the name, the value; the texts are kept.
+
+fn drop_variables(list: u64) { let mut n = list; while n != 0 { let next = peek(n); if peek(n + 48) != 0 { give_back(peek(n + 48)); } give_back(n); n = next; } }
+fn variable(v: u64, w: Wide) -> u64 {
+    for list in [I_LOCALS, I_VARIABLES].iter() { let mut n = peek(v + *list); while n != 0 { if text::same(Wide { at: peek(n + 8), count: peek(n + 16) }, w) { return n; } n = peek(n); } }
+    0
+}
+fn new_variable(v: u64, w: Wide) -> u64 {
+    let list = if peek(v + I_IN_FUNCTION) != 0 { I_LOCALS } else { I_VARIABLES };
+    let n = keep(64);
+    poke(n, peek(v + list));
+    poke(n + 8, w.at);
+    poke(n + 16, w.count);
+    poke(v + list, n);
+    n
+}
+fn load(n: u64) -> Value { Value { kind: peek(n + 24), n: peek(n + 32), m: peek(n + 40), w: Wide { at: peek(n + 48), count: peek(n + 56) } } }
+fn store(v: u64, w: Wide, a: Value) {
+    let mut n = variable(v, w);
+    if n == 0 { n = new_variable(v, w); }
+    let k = if a.w.count != 0 { keep_wide(a.w) } else { NOTHING };
+    if peek(n + 48) != 0 { give_back(peek(n + 48)); }
+    poke(n + 24, a.kind);
+    poke(n + 32, a.n);
+    poke(n + 40, a.m);
+    poke(n + 48, k.at);
+    poke(n + 56, k.count);
+}
+fn fail<S: Sys>(s: &S, v: u64, n: u64, t: &[u8]) -> Value {
+    poke(v + I_ERROR, n);
+    let w = keep_wide(ascii(s, t));
+    poke(v + I_ERROR_TEXT, w.at);
+    poke(v + I_ERROR_TEXT + 8, w.count);
+    none()
+}
+
+// Statements.
+
+/// The end of a block that `from` opens: the place of the statement that fits, with those inside of it passed over.
+/// `middle` also stops at Else and ElseIf.
+fn matching(v: u64, from: u64, to: u64, middle: bool) -> u64 {
+    let mut depth = 0u64;
+    let mut i = from;
+    while i < to {
+        let w = statement(v, i);
+        let h = head(w);
+        if opens(w) { depth += 1; }
+        else if lower_is(h, b"end") && w.count > 3 || lower_is(h, b"next") || lower_is(h, b"loop") || lower_is(h, b"wend") { if depth == 0 { return i; } depth -= 1; }
+        else if middle && depth == 0 && (lower_is(h, b"else") || lower_is(h, b"elseif")) { return i; }
+        i += 1;
+    }
+    to
+}
+fn opens(w: Wide) -> bool {
+    let h = head(w);
+    if lower_is(h, b"if") { let k = find_word(w, b"then", 0); return k + 4 >= w.count; }
+    lower_is(h, b"for") || lower_is(h, b"do") || lower_is(h, b"while") || lower_is(h, b"sub") || lower_is(h, b"function") || lower_is(h, b"select") || lower_is(h, b"with")
+        || ((lower_is(h, b"private") || lower_is(h, b"public")) && opens(trimmed(w.from(h.count))))
+}
+fn block<S: Sys>(s: &S, v: u64, from: u64, to: u64) -> Answer {
+    let mut i = from;
+    while i < to {
+        let mark = s.t(crate::own::SCRATCH);
+        let w = statement(v, i);
+        poke(v + I_LINE, i);
+        // One that never ends would hold the installation.
+        poke(v + I_STEPS, peek(v + I_STEPS) + 1);
+        if peek(v + I_STEPS) > 5000000 { fail(s, v, 28, b"It takes too long"); return Ok(FAILED); }
+        if peek(v + I_STEPS) & 1023 == 0 { crate::msi_ui::pump(s, peek(v + I_SESSION))?; }
+        let mut next = i + 1;
+        let mut end = ON;
+        let h = head(w);
+        if lower_is(h, b"if") {
+            let k = find_word(w, b"then", 0);
+            let condition = w.first(k).from(2);
+            let yes = truth(s, v, condition)?;
+            let rest = trimmed(w.from(k + 4));
+            if rest.count != 0 {
+                let e = find_word(rest, b"else", 0);
+                let part = if yes { rest.first(e) } else if e < rest.count { rest.from(e + 4) } else { NOTHING };
+                end = line(s, v, part)?;
+            } else {
+                // The parts one after the other, until one is right.
+                let last = matching(v, next, to, false);
+                let mut start = next;
+                let mut right = yes;
+                loop {
+                    let stop = matching(v, start, last, true);
+                    if right { end = block(s, v, start, stop)?; break; }
+                    if stop >= last { break; }
+                    let q = statement(v, stop);
+                    right = match after(q, b"elseif") { Some(c) => truth(s, v, c.first(find_word(c, b"then", 0)))?, None => true };
+                    start = stop + 1;
+                }
+                next = last + 1;
+            }
+        } else if lower_is(h, b"for") {
+            let last = matching(v, next, to, false);
+            end = for_loop(s, v, trimmed(w.from(3)), next, last)?;
+            next = last + 1;
+        } else if lower_is(h, b"do") || lower_is(h, b"while") {
+            let last = matching(v, next, to, false);
+            let first = if lower_is(h, b"while") { w } else { trimmed(w.from(2)) };
+            let at_end = match after(statement(v, last), b"loop") { Some(r) => r, None => NOTHING };
+            loop {
+                if !goes(s, v, first)? { break; }
+                end = block(s, v, next, last)?;
+                if end != ON { break; }
+                if !goes(s, v, at_end)? || peek(v + I_ERROR) != 0 && peek(v + I_RESUMES) == 0 { break; }
+            }
+            if end == LEFT_DO { end = ON; }
+            next = last + 1;
+        } else if opens(w) && !lower_is(h, b"select") && !lower_is(h, b"with") {
+            // A function's lines run when it is called.
+            next = matching(v, next, to, false) + 1;
+        } else if lower_is(h, b"select") || lower_is(h, b"with") { fail(s, v, 1002, b"This statement isn't there"); end = FAILED; }
+        else { end = simple(s, v, w)?; }
+        if peek(v + I_ERROR) != 0 && peek(v + I_RESUMES) == 0 { end = FAILED; }
+        s.set_t(crate::own::SCRATCH, mark);
+        if end != ON { return Ok(end); }
+        i = next;
+    }
+    Ok(ON)
+}
+/// `While c` and `Until c`; without either it goes on.
+fn goes<S: Sys>(s: &S, v: u64, w: Wide) -> Result<bool, Fault> {
+    if let Some(c) = after(w, b"while") { return truth(s, v, c); }
+    if let Some(c) = after(w, b"until") { return Ok(!truth(s, v, c)?); }
+    Ok(true)
+}
+/// The commands of an If in one line.
+fn line<S: Sys>(s: &S, v: u64, w: Wide) -> Answer {
+    let mut rest = w;
+    while rest.count != 0 {
+        let mut k = 0u64;
+        let mut quoted = false;
+        while k < rest.count && (quoted || rest.get(k) != 58) { if rest.get(k) == 34 { quoted = !quoted; } k += 1; }
+        let end = simple(s, v, trimmed(rest.first(k)))?;
+        if end != ON { return Ok(end); }
+        rest = rest.from(k + 1);
+    }
+    Ok(ON)
+}
+fn for_loop<S: Sys>(s: &S, v: u64, w: Wide, from: u64, to: u64) -> Answer {
+    if after(w, b"each") != None { fail(s, v, 1002, b"For Each isn't there"); return Ok(FAILED); }
+    let name = head(w);
+    let (k, e) = (find_word(w, b"to", 0), find_word(w, b"step", 0));
+    let equals = w.find(61);
+    let mut i = whole(value_of(s, v, w.first(k).from(equals + 1))?);
+    let last = whole(value_of(s, v, w.first(e).from(k + 2))?);
+    let step = if e < w.count { whole(value_of(s, v, w.from(e + 4))?) } else { 1 };
+    loop {
+        let past = if step >> 63 != 0 { less(i, last) } else { less(last, i) };
+        if past || peek(v + I_ERROR) != 0 { break; }
+        store(v, name, of_number(i));
+        let end = block(s, v, from, to)?;
+        if end == LEFT_FOR { break; }
+        if end != ON { return Ok(end); }
+        i = whole(load(variable(v, name))).wrapping_add(step);
+    }
+    Ok(ON)
+}
+fn less(a: u64, b: u64) -> bool { a ^ 1 << 63 < b ^ 1 << 63 }
+fn simple<S: Sys>(s: &S, v: u64, w: Wide) -> Answer {
+    if w.count == 0 { return Ok(ON); }
+    if let Some(r) = after(w, b"dim") { let mut rest = r; while rest.count != 0 { let k = rest.find(44); let n = trimmed(rest.first(k)); new_variable(v, head(n)); rest = rest.from(k + 1); } return Ok(ON); }
+    if let Some(r) = after(w, b"exit") { return Ok(if after(r, b"for") != None { LEFT_FOR } else if after(r, b"do") != None { LEFT_DO } else { LEFT_FUNCTION }); }
+    if after(w, b"option") != None { return Ok(ON); }
+    if let Some(r) = after(w, b"on") { let on = find_word(r, b"resume", 0) < r.count; poke(v + I_RESUMES, if on { 1 } else { 0 }); poke(v + I_ERROR, 0); return Ok(ON); }
+    let w = match after(w, b"set") { Some(r) => r, None => match after(w, b"const") { Some(r) => r, None => match after(w, b"private") { Some(r) => r, None => match after(w, b"public") { Some(r) => r, None => w } } } };
+    let (w, called) = match after(w, b"call") { Some(r) => (r, true), None => (w, false) };
+    // What stands on the left: a name, or a member of an object.
+    let mut p = Parser { w, i: 0 };
+    let name = head(w);
+    p.i = name.count;
+    let mut target = if name.count == 0 { none() } else { Value { kind: 0xFFFF, n: 0, m: 0, w: name } };
+    let mut member = NOTHING;
+    let mut list = [none(); 8];
+    let mut count = 0u64;
+    loop {
+        blank(&mut p);
+        let c = p.w.get(p.i);
+        if p.i < p.w.count && c == 46 {
+            // The object so far.
+            target = if member.count != 0 { get(s, v, target, member, &list[..count as usize])? } else if target.kind == 0xFFFF { named(s, v, target.w, &list[..count as usize])? } else { target };
+            p.i += 1;
+            member = head(p.w.from(p.i));
+            p.i += member.count;
+            count = 0;
+        } else if p.i < p.w.count && c == 40 && count == 0 && (called || member.count != 0 || ends_call(p.w, p.i)) { count = arguments(s, v, &mut p, &mut list, true)?; }
+        else { break; }
+    }
+    if p.i < p.w.count && p.w.get(p.i) == 61 {
+        let a = value_of(s, v, p.w.from(p.i + 1))?;
+        if peek(v + I_ERROR) != 0 && peek(v + I_RESUMES) == 0 { return Ok(FAILED); }
+        if member.count != 0 { put(s, v, target, member, &list[..count as usize], a)?; } else { store(v, target.w, a); }
+        return Ok(ON);
+    }
+    // A call, whose arguments may have no brackets.
+    if p.i < p.w.count { count = arguments(s, v, &mut p, &mut list, false)?; }
+    if member.count != 0 { get(s, v, target, member, &list[..count as usize])?; } else { named(s, v, target.w, &list[..count as usize])?; }
+    Ok(ON)
+}
+/// Whether the bracket at `i` closes at the end, or before a dot or `=`: then it has the arguments.
+fn ends_call(w: Wide, i: u64) -> bool {
+    let (mut depth, mut k, mut quoted) = (0u64, i, false);
+    while k < w.count { let c = w.get(k); if c == 34 { quoted = !quoted; } if !quoted && c == 40 { depth += 1; } if !quoted && c == 41 { depth -= 1; if depth == 0 { break; } } k += 1; }
+    let rest = trimmed(w.from(k + 1));
+    rest.count == 0 || rest.get(0) == 46 || rest.get(0) == 61
+}
+
+// Expressions.
+
+struct Parser { w: Wide, i: u64 }
+fn blank(p: &mut Parser) { while p.i < p.w.count && p.w.get(p.i) <= 32 { p.i += 1; } }
+fn is_word(p: &mut Parser, t: &[u8]) -> bool { blank(p); let h = head(p.w.from(p.i)); if lower_is(h, t) { p.i += h.count; true } else { false } }
+fn is_mark(p: &mut Parser, c: u64) -> bool { blank(p); if p.i < p.w.count && p.w.get(p.i) == c { p.i += 1; true } else { false } }
+fn value_of<S: Sys>(s: &S, v: u64, w: Wide) -> Result<Value, Fault> {
+    let mut p = Parser { w, i: 0 };
+    let a = logic(s, v, &mut p, 0)?;
+    blank(&mut p);
+    if p.i < w.count && peek(v + I_ERROR) == 0 { return Ok(fail(s, v, 1002, b"Syntax error")); }
+    Ok(a)
+}
+fn truth<S: Sys>(s: &S, v: u64, w: Wide) -> Result<bool, Fault> { let a = value_of(s, v, w)?; Ok(whole(a) != 0) }
+/// A value as a whole number; what is none is 0.
+fn whole(a: Value) -> u64 {
+    match a.kind {
+        BOOL => if a.n != 0 { 0xFFFFFFFFFFFFFFFF } else { 0 },
+        NUMBER => a.n,
+        TEXT => { let w = trimmed(a.w); if lower_is(w, b"true") { return 0xFFFFFFFFFFFFFFFF; } let n = rec::number_in(w); if n == NULL_INTEGER { 0 } else { n } }
+        _ => 0,
+    }
+}
+fn is_numeric(a: Value) -> bool { a.kind == NUMBER || a.kind == BOOL || a.kind == EMPTY || (a.kind == TEXT && rec::number_in(trimmed(a.w)) != NULL_INTEGER) }
+fn shown<S: Sys>(s: &S, a: Value) -> Wide {
+    match a.kind {
+        TEXT => a.w,
+        NUMBER => { let mut b = Buffer::new(s); rec::put_number(&mut b, a.n); b.done() }
+        BOOL => ascii(s, if a.n != 0 { b"True" } else { b"False" }),
+        // A file's or folder's own value is its path.
+        OBJECT => a.w,
+        _ => NOTHING,
+    }
+}
+fn logic<S: Sys>(s: &S, v: u64, p: &mut Parser, level: u64) -> Result<Value, Fault> {
+    let words: [&[u8]; 5] = [b"imp", b"eqv", b"xor", b"or", b"and"];
+    if level == 5 { if is_word(p, b"not") { let a = logic(s, v, p, 5)?; return Ok(if a.kind == BOOL { of_bool(a.n == 0) } else { of_number(!whole(a)) }); } return compared(s, v, p); }
+    let mut a = logic(s, v, p, level + 1)?;
+    while is_word(p, words[level as usize]) {
+        let b = logic(s, v, p, level + 1)?;
+        let (m, n) = (whole(a), whole(b));
+        let r = match level { 0 => !m | n, 1 => !(m ^ n), 2 => m ^ n, 3 => m | n, _ => m & n };
+        a = if a.kind == NUMBER || b.kind == NUMBER { of_number(r) } else { of_bool(r != 0) };
+    }
+    Ok(a)
+}
+fn compared<S: Sys>(s: &S, v: u64, p: &mut Parser) -> Result<Value, Fault> {
+    let mut a = joined(s, v, p)?;
+    loop {
+        blank(p);
+        if is_word(p, b"is") { let b = joined(s, v, p)?; a = of_bool(a.kind == b.kind && a.n == b.n && text::same(a.w, b.w)); continue; }
+        let (c, d) = (p.w.get(p.i), p.w.get(p.i + 1));
+        // Bits: 1 less, 2 the same, 4 greater.
+        let (bits, n) = match (c, d) { (60, 62) => (5, 2), (60, 61) => (3, 2), (62, 61) => (6, 2), (61, 60) => (3, 2), (61, 62) => (6, 2), (60, _) => (1, 1), (62, _) => (4, 1), (61, _) => (2, 1), _ => (0, 0) };
+        if bits == 0 || p.i >= p.w.count { return Ok(a); }
+        p.i += n;
+        let b = joined(s, v, p)?;
+        let numbers = is_numeric(a) && is_numeric(b) && !(a.kind == TEXT && b.kind == TEXT) && !(a.kind == TEXT && b.kind == EMPTY) && !(a.kind == EMPTY && b.kind == TEXT);
+        let order = if numbers { let (m, n) = (whole(a), whole(b)); if less(m, n) { 1 } else if m == n { 2 } else { 3 } } else { text::compare(shown(s, a), shown(s, b), false) };
+        a = of_bool(bits >> (order - 1) as u32 & 1 != 0);
+    }
+}
+fn joined<S: Sys>(s: &S, v: u64, p: &mut Parser) -> Result<Value, Fault> {
+    let mut a = sum(s, v, p)?;
+    loop {
+        blank(p);
+        // &H is a number, but not after a value.
+        if p.i >= p.w.count || p.w.get(p.i) != 38 { return Ok(a); }
+        p.i += 1;
+        let b = sum(s, v, p)?;
+        let mut t = Buffer::new(s);
+        t.wide(shown(s, a));
+        t.wide(shown(s, b));
+        a = of_text(t.done());
+    }
+}
+fn sum<S: Sys>(s: &S, v: u64, p: &mut Parser) -> Result<Value, Fault> {
+    let mut a = product(s, v, p)?;
+    loop {
+        if is_mark(p, 43) {
+            let b = product(s, v, p)?;
+            if a.kind == TEXT && b.kind == TEXT { let mut t = Buffer::new(s); t.wide(a.w); t.wide(b.w); a = of_text(t.done()); }
+            else if !is_numeric(a) || !is_numeric(b) { return Ok(fail(s, v, 13, b"Type mismatch")); }
+            else { a = of_number(whole(a).wrapping_add(whole(b))); }
+        } else if is_mark(p, 45) { let b = product(s, v, p)?; if !is_numeric(a) || !is_numeric(b) { return Ok(fail(s, v, 13, b"Type mismatch")); } a = of_number(whole(a).wrapping_sub(whole(b))); }
+        else { return Ok(a); }
+    }
+}
+fn divided(a: u64, b: u64, rest: bool) -> u64 {
+    let (m, n) = (if a >> 63 != 0 { a.wrapping_neg() } else { a }, if b >> 63 != 0 { b.wrapping_neg() } else { b });
+    let (r, minus) = if rest { (m % n, a >> 63 != 0) } else { (m / n, a >> 63 != b >> 63) };
+    if minus { r.wrapping_neg() } else { r }
+}
+fn product<S: Sys>(s: &S, v: u64, p: &mut Parser) -> Result<Value, Fault> {
+    let mut a = single(s, v, p)?;
+    loop {
+        if is_mark(p, 42) { let b = single(s, v, p)?; a = of_number(whole(a).wrapping_mul(whole(b))); continue; }
+        let rest = is_word(p, b"mod");
+        if !rest && !is_mark(p, 47) && !is_mark(p, 92) { return Ok(a); }
+        let b = single(s, v, p)?;
+        if whole(b) == 0 { return Ok(fail(s, v, 11, b"Division by zero")); }
+        a = of_number(divided(whole(a), whole(b), rest));
+    }
+}
+fn arguments<S: Sys>(s: &S, v: u64, p: &mut Parser, list: &mut [Value; 8], brackets: bool) -> Answer {
+    let mut n = 0u64;
+    if brackets { p.i += 1; if is_mark(p, 41) { return Ok(0); } }
+    loop {
+        blank(p);
+        // One may be left out.
+        let a = if p.w.get(p.i) == 44 { none() } else { logic(s, v, p, 0)? };
+        if n < 8 { list[n as usize] = a; n += 1; }
+        if is_mark(p, 44) { continue; }
+        if brackets && !is_mark(p, 41) && peek(v + I_ERROR) == 0 { fail(s, v, 1006, b"Expected ')'"); }
+        return Ok(n);
+    }
+}
+fn single<S: Sys>(s: &S, v: u64, p: &mut Parser) -> Result<Value, Fault> {
+    blank(p);
+    if p.i >= p.w.count { return Ok(fail(s, v, 1002, b"Syntax error")); }
+    let c = p.w.get(p.i);
+    let mut a = none();
+    if c == 45 { p.i += 1; let b = single(s, v, p)?; return Ok(of_number(whole(b).wrapping_neg())); }
+    if c == 40 { p.i += 1; a = logic(s, v, p, 0)?; if !is_mark(p, 41) { return Ok(fail(s, v, 1006, b"Expected ')'")); } }
+    else if c == 34 {
+        let mut b = Buffer::new(s);
+        p.i += 1;
+        while p.i < p.w.count { if p.w.get(p.i) == 34 { if p.w.get(p.i + 1) == 34 && p.i + 1 < p.w.count { p.i += 1; } else { break; } } b.unit(p.w.get(p.i)); p.i += 1; }
+        p.i += 1;
+        a = of_text(b.done());
+    } else if c >= 48 && c < 58 { let (n, k) = text::number(p.w.from(p.i), 10); p.i += k; a = of_number(n); }
+    else if c == 38 && text::lower(p.w.get(p.i + 1)) == 104 { let (n, k) = text::number(p.w.from(p.i + 2), 16); p.i += 2 + k; if p.w.get(p.i) == 38 { p.i += 1; } a = of_number(signed32(n)); }
+    else {
+        let name = head(p.w.from(p.i));
+        if name.count == 0 { return Ok(fail(s, v, 1002, b"Syntax error")); }
+        p.i += name.count;
+        let mut list = [none(); 8];
+        let n = if p.i < p.w.count && p.w.get(p.i) == 40 { arguments(s, v, p, &mut list, true)? } else { 0 };
+        a = named(s, v, name, &list[..n as usize])?;
+    }
+    while p.i < p.w.count && p.w.get(p.i) == 46 {
+        p.i += 1;
+        let member = head(p.w.from(p.i));
+        p.i += member.count;
+        let mut list = [none(); 8];
+        let n = if p.i < p.w.count && p.w.get(p.i) == 40 { arguments(s, v, p, &mut list, true)? } else { 0 };
+        a = get(s, v, a, member, &list[..n as usize])?;
+    }
+    Ok(a)
+}
+
+// Names: variables, functions of the script, and those of the language.
+
+/// Calls a Sub or Function of the script, or tells that there is none.
+fn call<S: Sys>(s: &S, v: u64, name: Wide, list: &[Value]) -> Result<Option<Value>, Fault> {
+    for i in 0..peek(v + I_COUNT) {
+        let mut w = statement(v, i);
+        for t in [&b"private"[..], &b"public"[..]].iter() { if let Some(r) = after(w, t) { w = r; } }
+        let rest = match after(w, b"function") { Some(r) => r, None => match after(w, b"sub") { Some(r) => r, None => continue } };
+        let own = head(rest);
+        if !text::same(own, name) { continue; }
+        if peek(v + I_DEPTH) > 64 { return Ok(Some(fail(s, v, 28, b"Out of stack space"))); }
+        let old = (peek(v + I_LOCALS), peek(v + I_IN_FUNCTION), peek(v + I_RESUMES));
+        poke(v + I_LOCALS, 0);
+        poke(v + I_IN_FUNCTION, 1);
+        poke(v + I_RESUMES, 0);
+        poke(v + I_DEPTH, peek(v + I_DEPTH) + 1);
+        new_variable(v, own);
+        let open = rest.find(40);
+        let mut names = rest.from(open + 1);
+        names = names.first(names.find(41));
+        let mut n = 0usize;
+        while names.count != 0 {
+            let k = names.find(44);
+            let mut one = trimmed(names.first(k));
+            for t in [&b"byval"[..], &b"byref"[..]].iter() { if let Some(r) = after(one, t) { one = r; } }
+            new_variable(v, head(one));
+            if n < list.len() { store(v, head(one), list[n]); }
+            n += 1;
+            names = names.from(k + 1);
+        }
+        let end = block(s, v, i + 1, matching(v, i + 1, peek(v + I_COUNT), false))?;
+        let r = load(variable(v, own));
+        // The text goes with the variable.
+        let r = Value { kind: r.kind, n: r.n, m: r.m, w: if r.w.count == 0 { NOTHING } else { let mut b = Buffer::new(s); b.wide(r.w); b.done() } };
+        drop_variables(peek(v + I_LOCALS));
+        poke(v + I_LOCALS, old.0);
+        poke(v + I_IN_FUNCTION, old.1);
+        poke(v + I_RESUMES, old.2);
+        poke(v + I_DEPTH, peek(v + I_DEPTH) - 1);
+        let _ = end;
+        return Ok(Some(r));
+    }
+    Ok(None)
+}
+fn named<S: Sys>(s: &S, v: u64, name: Wide, list: &[Value]) -> Result<Value, Fault> {
+    if list.len() == 0 { let n = variable(v, name); if n != 0 { let a = load(n); let mut b = Buffer::new(s); b.wide(a.w); return Ok(Value { kind: a.kind, n: a.n, m: a.m, w: b.done() }); } }
+    let is = |t: &[u8]| -> bool { lower_is(name, t) };
+    if is(b"session") { return Ok(of_object(SESSION, NOTHING)); }
+    if is(b"err") { return Ok(of_object(ERROR, NOTHING)); }
+    if is(b"true") { return Ok(of_bool(true)); }
+    if is(b"false") { return Ok(of_bool(false)); }
+    if is(b"nothing") { return Ok(of_object(NO_OBJECT, NOTHING)); }
+    if is(b"null") { return Ok(Value { kind: NULL, n: 0, m: 0, w: NOTHING }); }
+    if is(b"empty") { return Ok(none()); }
+    if is(b"property") && list.len() == 1 { return get(s, v, of_object(SESSION, NOTHING), name, list); }
+    let constants: [(&[u8], &[u8]); 6] = [(b"vbcrlf", b"\r\n"), (b"vbnewline", b"\r\n"), (b"vblf", b"\n"), (b"vbcr", b"\r"), (b"vbtab", b"\t"), (b"vbnullstring", b"")];
+    for c in constants.iter() { if is(c.0) { return Ok(of_text(ascii(s, c.1))); } }
+    let numbers: [(&[u8], u64); 17] = [(b"vbokonly", 0), (b"vbokcancel", 1), (b"vbyesno", 4), (b"vbyesnocancel", 3), (b"vbcritical", 16), (b"vbquestion", 32), (b"vbexclamation", 48), (b"vbinformation", 64), (b"vbok", 1), (b"vbcancel", 2), (b"vbyes", 6), (b"vbno", 7), (b"vbtextcompare", 1), (b"vbbinarycompare", 0), (b"idok", 1), (b"idcancel", 2), (b"idabort", 3)];
+    for c in numbers.iter() { if is(c.0) { return Ok(of_number(c.1)); } }
+    if let Some(r) = call(s, v, name, list)? { return Ok(r); }
+    if list.len() != 0 { if let Some(r) = function(s, v, name, list)? { return Ok(r); } return Ok(fail(s, v, 13, b"Type mismatch: a function that isn't there")); }
+    // A variable that nobody named is empty.
+    Ok(none())
+}
+fn function<S: Sys>(s: &S, v: u64, name: Wide, list: &[Value]) -> Result<Option<Value>, Fault> {
+    let is = |t: &[u8]| -> bool { lower_is(name, t) };
+    let a = list[0];
+    let w = shown(s, a);
+    let n1 = if list.len() > 1 { whole(list[1]) } else { 0 };
+    let n2 = if list.len() > 2 { whole(list[2]) } else { 0xFFFFFFFF };
+    let second = if list.len() > 1 { shown(s, list[1]) } else { NOTHING };
+    let bad = n1 >> 63 != 0 || (list.len() > 2 && n2 >> 63 != 0);
+    Ok(Some(if is(b"len") { of_number(w.count) }
+    else if (is(b"left") || is(b"right") || is(b"mid")) && bad { fail(s, v, 5, b"Invalid procedure call or argument") }
+    else if is(b"left") { of_text(w.first(least(n1, w.count))) }
+    else if is(b"right") { of_text(w.from(w.count - least(n1, w.count))) }
+    else if is(b"mid") { if n1 == 0 { fail(s, v, 5, b"Invalid procedure call or argument") } else { let r = w.from(least(n1 - 1, w.count)); of_text(r.first(least(n2, r.count))) } }
+    else if is(b"lcase") || is(b"ucase") { let up = is(b"ucase"); let mut b = Buffer::new(s); for i in 0..w.count { b.unit(if up { text::upper(w.get(i)) } else { text::lower(w.get(i)) }); } of_text(b.done()) }
+    else if is(b"trim") { let mut t = w; while t.count != 0 && t.get(0) == 32 { t = t.from(1); } while t.count != 0 && t.get(t.count - 1) == 32 { t = t.first(t.count - 1); } of_text(t) }
+    else if is(b"instr") {
+        // The start may come first.
+        let (start, hay, needle, how) = if list.len() > 2 && list[0].kind == NUMBER { (whole(a), second, shown(s, list[2]), if list.len() > 3 { whole(list[3]) } else { 0 }) } else { (1, w, second, 0) };
+        let mut i = if start == 0 { 0 } else { start - 1 };
+        let mut found = 0u64;
+        while i + needle.count <= hay.count { if text::compare(hay.from(i).first(needle.count), needle, how != 0) == 2 { found = i + 1; break; } i += 1; }
+        of_number(found)
+    }
+    else if is(b"instrrev") { let mut found = 0u64; let mut i = 0u64; while i + second.count <= w.count { if text::compare(w.from(i).first(second.count), second, false) == 2 { found = i + 1; } i += 1; } of_number(found) }
+    else if is(b"replace") && list.len() > 2 {
+        let new = shown(s, list[2]);
+        let mut b = Buffer::new(s);
+        let mut i = 0u64;
+        while i < w.count { if second.count != 0 && i + second.count <= w.count && text::compare(w.from(i).first(second.count), second, false) == 2 { b.wide(new); i += second.count; } else { b.unit(w.get(i)); i += 1; } }
+        of_text(b.done())
+    }
+    else if is(b"chr") || is(b"chrw") { let mut b = Buffer::new(s); b.unit(whole(a) & 0xFFFF); of_text(b.done()) }
+    else if is(b"asc") || is(b"ascw") { of_number(w.get(0)) }
+    else if is(b"space") { let mut b = Buffer::new(s); for _ in 0..least(whole(a), 65536) { b.unit(32); } of_text(b.done()) }
+    else if is(b"cint") || is(b"clng") || is(b"int") || is(b"fix") || is(b"cbyte") { if is_numeric(a) { of_number(whole(a)) } else { fail(s, v, 13, b"Type mismatch") } }
+    else if is(b"cstr") { of_text(w) }
+    else if is(b"cbool") { of_bool(whole(a) != 0) }
+    else if is(b"abs") { let n = whole(a); of_number(if n >> 63 != 0 { n.wrapping_neg() } else { n }) }
+    else if is(b"hex") { let mut n = 1u64; while n < 16 && whole(a) >> (4 * n) as u32 != 0 { n += 1; } let mut b = Buffer::new(s); for i in 0..n { let d = whole(a) >> (4 * (n - 1 - i)) as u32 & 15; b.unit(if d < 10 { 48 + d } else { 55 + d }); } of_text(b.done()) }
+    else if is(b"isempty") { of_bool(a.kind == EMPTY) }
+    else if is(b"isnull") { of_bool(a.kind == NULL) }
+    else if is(b"isobject") { of_bool(a.kind == OBJECT) }
+    else if is(b"isnumeric") { of_bool(is_numeric(a) && !(a.kind == TEXT && w.count == 0)) }
+    else if is(b"createobject") {
+        if lower_is(w, b"scripting.filesystemobject") { of_object(FILES, NOTHING) }
+        else if lower_is(w, b"wscript.shell") { of_object(SHELL, NOTHING) }
+        else if lower_is(w, b"windowsinstaller.installer") { of_object(INSTALLER, NOTHING) }
+        else { fail(s, v, 429, b"ActiveX component can't create object") }
+    }
+    else if is(b"msgbox") {
+        // Without windows nobody could answer.
+        if peek(peek(v + I_SESSION) + run::X_LEVEL) < 3 { run::log_line(s, peek(v + I_SESSION), w)?; return Ok(Some(of_number(1))); }
+        let title = if list.len() > 2 { shown(s, list[2]) } else { ascii(s, b"VBScript") };
+        let g = [guest_text(s, w), guest_text(s, title)];
+        let r = crate::user::MessageBoxW(s, 0, g[0], g[1], n1 & 0xFFFF)?;
+        for at in g.iter() { guest_free(s, *at); }
+        of_number(r)
+    }
+    else { return Ok(None); }))
+}
+
+// Objects.
+
+fn file_error<S: Sys>(s: &S, v: u64) -> Value { match crate::rtl::last_error(s) { 2 => fail(s, v, 53, b"File not found"), 3 => fail(s, v, 76, b"Path not found"), 80 | 183 => fail(s, v, 58, b"File already exists"), _ => fail(s, v, 70, b"Permission denied") } }
+fn path_in<S: Sys>(s: &S, list: &[Value], i: usize) -> Wide { if i < list.len() { crate::path::full(s, shown(s, list[i])) } else { NOTHING } }
+fn asked<S: Sys>(s: &S, v: u64, op: u64, t: Wide, u: Wide, a: u64, r: u64) -> Result<msi::Reply, Fault> {
+    let x = peek(v + I_SESSION);
+    let mut q = plain(op);
+    q.h = run::handle(s, x);
+    q.t = t;
+    q.u = u;
+    q.a = a;
+    q.r = r;
+    msi::perform(s, &q)
+}
+fn get<S: Sys>(s: &S, v: u64, o: Value, member: Wide, list: &[Value]) -> Result<Value, Fault> {
+    let is = |t: &[u8]| -> bool { lower_is(member, t) };
+    if peek(v + I_ERROR) != 0 && peek(v + I_RESUMES) == 0 { return Ok(none()); }
+    if o.kind != OBJECT || o.n == NO_OBJECT { return Ok(fail(s, v, 424, b"Object required")); }
+    let w = if list.len() > 0 { shown(s, list[0]) } else { NOTHING };
+    let n = if list.len() > 0 { whole(list[0]) } else { 0 };
+    let done = |ok: bool| -> Value { if ok { none() } else { file_error(s, v) } };
+    Ok(match o.n {
+        ERROR => {
+            if is(b"number") { of_number(peek(v + I_ERROR)) }
+            else if is(b"description") { of_text(Wide { at: peek(v + I_ERROR_TEXT), count: if peek(v + I_ERROR) == 0 { 0 } else { peek(v + I_ERROR_TEXT + 8) } }) }
+            else if is(b"clear") { poke(v + I_ERROR, 0); none() }
+            else if is(b"raise") { fail(s, v, n, b"An error that the script raised") }
+            else { of_text(NOTHING) }
+        }
+        SESSION => {
+            if is(b"property") { of_text(asked(s, v, msi::GET_PROPERTY, w, NOTHING, 0, 0)?.t) }
+            else if is(b"targetpath") { of_text(asked(s, v, msi::TARGET_PATH, w, NOTHING, 0, 0)?.t) }
+            else if is(b"sourcepath") { of_text(asked(s, v, msi::SOURCE_PATH, w, NOTHING, 0, 0)?.t) }
+            else if is(b"mode") { of_bool(asked(s, v, msi::GET_MODE, NOTHING, NOTHING, n, 0)?.n != 0) }
+            else if is(b"language") { of_number(asked(s, v, msi::LANGUAGE, NOTHING, NOTHING, 0, 0)?.n) }
+            else if is(b"evaluatecondition") { of_number(asked(s, v, msi::EVALUATE, w, NOTHING, 0, 0)?.n) }
+            else if is(b"doaction") { of_number(match asked(s, v, msi::DO_ACTION, w, NOTHING, 0, 0)?.code { 0 => 1, USER_EXIT => 2, _ => 3 }) }
+            else if is(b"featurecurrentstate") { of_number(asked(s, v, msi::FEATURE_STATE, w, NOTHING, 0, 0)?.n) }
+            else if is(b"featurerequeststate") { of_number(asked(s, v, msi::FEATURE_STATE, w, NOTHING, 0, 0)?.m) }
+            else if is(b"componentcurrentstate") { of_number(asked(s, v, msi::COMPONENT_STATE, w, NOTHING, 0, 0)?.n) }
+            else if is(b"componentrequeststate") { of_number(asked(s, v, msi::COMPONENT_STATE, w, NOTHING, 0, 0)?.m) }
+            else if is(b"installer") { of_object(INSTALLER, NOTHING) }
+            else if (is(b"message") && list.len() > 1 && list[1].n == RECORD) || (is(b"formatrecord") && list.len() > 0 && list[0].n == RECORD) {
+                if is(b"message") { of_number(asked(s, v, msi::MESSAGE, NOTHING, NOTHING, n, list[1].m)?.n) } else { of_text(asked(s, v, msi::FORMAT, NOTHING, NOTHING, 0, list[0].m)?.t) }
+            }
+            else { fail(s, v, 438, b"Object doesn't support this property or method") }
+        }
+        // A record lives as long as the installer's process: scripts make few.
+        INSTALLER => if is(b"createrecord") { Value { kind: OBJECT, n: RECORD, m: rec::new(least(n, 0xFFFF)), w: NOTHING } } else if is(b"version") { of_text(ascii(s, b"5.0")) } else { fail(s, v, 438, b"Object doesn't support this property or method") },
+        RECORD => if is(b"stringdata") { of_text(rec::text_of(s, o.m, n)) } else if is(b"integerdata") { of_number(rec::number(o.m, n)) } else if is(b"fieldcount") { of_number(rec::count(o.m)) } else if is(b"cleardata") { for i in 0..rec::count(o.m) + 1 { rec::clear(s, o.m, i); } none() } else { fail(s, v, 438, b"Object doesn't support this property or method") },
+        FILES => {
+            let p = path_in(s, list, 0);
+            let k = w.after_last(92);
+            let dot = { let name = w.from(k); let d = name.after_last(46); if d == 0 { w.count } else { k + d - 1 } };
+            if is(b"fileexists") { of_bool(w.count != 0 && search::exists(s, p) && !search::is_folder(s, p)) }
+            else if is(b"folderexists") { of_bool(w.count != 0 && search::is_folder(s, p)) }
+            else if is(b"getfile") { if search::exists(s, p) && !search::is_folder(s, p) { of_object(FILE, p) } else { fail(s, v, 53, b"File not found") } }
+            else if is(b"getfolder") { if search::is_folder(s, p) { of_object(FOLDER, p) } else { fail(s, v, 76, b"Path not found") } }
+            else if is(b"deletefile") { done(files::delete_file(s, p)? != 0) }
+            else if is(b"deletefolder") { let ok = remove_tree(s, p, 0)?; done(ok) }
+            else if is(b"createfolder") { let ok = files::create_folder(s, p)? != 0; if ok { of_object(FOLDER, p) } else { file_error(s, v) } }
+            else if is(b"copyfile") || is(b"movefile") {
+                let mut to = path_in(s, list, 1);
+                if search::is_folder(s, to) { to = crate::shellapi::join(s, to, p.from(p.after_last(92))); }
+                done(if is(b"copyfile") { files::copied(s, p, to, false)? } else { files::moved(s, p, to, 2)? } != 0)
+            }
+            else if is(b"buildpath") { of_text(crate::shellapi::join(s, w, if list.len() > 1 { shown(s, list[1]) } else { NOTHING })) }
+            else if is(b"getfilename") { of_text(w.from(k)) }
+            else if is(b"getparentfoldername") { of_text(w.first(if k == 0 { 0 } else { k - 1 })) }
+            else if is(b"getextensionname") { of_text(w.from(least(dot + 1, w.count))) }
+            else if is(b"getbasename") { of_text(w.first(dot).from(k)) }
+            else if is(b"getabsolutepathname") { of_text(p) }
+            else if is(b"getspecialfolder") { of_object(FOLDER, match n { 0 => ascii(s, b"C:\\Windows"), 1 => ascii(s, b"C:\\Windows\\System32"), _ => { let t = files::temporary(s); if t.get(t.count - 1) == 92 { t.first(t.count - 1) } else { t } } }) }
+            else if is(b"createtextfile") || is(b"opentextfile") {
+                // ForReading 1, ForWriting 2, ForAppending 8.
+                let mode = if is(b"createtextfile") { 2 } else if list.len() > 1 { whole(list[1]) } else { 1 };
+                let h = files::create_file(s, p, if mode == 1 { 0x80000000 } else if mode == 8 { 4 } else { 0x40000000 }, 3, if mode == 1 { 3 } else if mode == 8 { 4 } else { 2 }, 0x80)?;
+                if h == 0xFFFFFFFFFFFFFFFF { file_error(s, v) } else { Value { kind: OBJECT, n: STREAM, m: h, w: NOTHING } }
+            }
+            else { fail(s, v, 438, b"Object doesn't support this property or method") }
+        }
+        FILE | FOLDER => {
+            if is(b"path") { of_text(o.w) }
+            else if is(b"name") { of_text(o.w.from(o.w.after_last(92))) }
+            else if is(b"attributes") { let a = files::get_attributes(s, o.w)?; if a == 0xFFFFFFFF { file_error(s, v) } else { of_number(a & 0x3F) } }
+            else if is(b"size") { match files::found(s, o.w) { Ok(f) => of_number(f.stat.size), Err(_) => file_error(s, v) } }
+            else if is(b"parentfolder") { let k = o.w.after_last(92); of_object(FOLDER, o.w.first(if k == 0 { 0 } else { k - 1 })) }
+            else if is(b"delete") { let ok = if o.n == FILE { files::delete_file(s, o.w)? != 0 } else { remove_tree(s, o.w, 0)? }; done(ok) }
+            else { fail(s, v, 438, b"Object doesn't support this property or method") }
+        }
+        STREAM => {
+            if is(b"write") || is(b"writeline") {
+                let mut b = Buffer::new(s);
+                b.wide(w);
+                if is(b"writeline") { b.unit(13); b.unit(10); }
+                let (at, size, _) = text::narrow(s, text::ANSI, b.done(), 63);
+                if let Ok(f) = files::file_of(s, o.m) { let _ = crate::file::write(s, f, at, size, None); }
+                none()
+            } else if is(b"readall") {
+                let mut b = Buffer::new(s);
+                if let Ok(f) = files::file_of(s, o.m) { loop { b.reserve(4096); match crate::file::read(s, f, b.at + b.size, 4096, None) { Ok(k) => { if k == 0 { break; } b.size += k; } Err(_) => break } } }
+                of_text(text::widen(s, text::ANSI, b.at, b.size).0)
+            } else if is(b"close") { crate::object::close(s, o.m); none() } else { fail(s, v, 438, b"Object doesn't support this property or method") }
+        }
+        SHELL => shell(s, v, member, w, list)?,
+        _ => fail(s, v, 438, b"Object doesn't support this property or method"),
+    })
+}
+fn remove_tree<S: Sys>(s: &S, path: Wide, depth: u64) -> Result<bool, Fault> {
+    if depth > 64 || !search::is_folder(s, path) { return Ok(false); }
+    let (list, n) = crate::shellapi::names(s, path, ascii(s, b"*"))?;
+    for i in 0..n {
+        let name = Wide { at: peek(list + 24 * i), count: peek(list + 24 * i + 8) };
+        let one = crate::shellapi::join(s, path, name);
+        if peek(list + 24 * i + 16) & 0x10 != 0 { remove_tree(s, one, depth + 1)?; } else { files::set_attributes(s, one, 0x80)?; files::delete_file(s, one)?; }
+        give_back(name.at);
+    }
+    Ok(files::remove_folder(s, path)? != 0)
+}
+/// A path of the registry as WScript.Shell has it: the root, the key and the value's name.
+fn registry_path(w: Wide) -> (u64, Wide, Wide) {
+    let k = w.find(92);
+    let (root, rest) = (w.first(k), w.from(k + 1));
+    let base = if lower_is(root, b"hkcr") || lower_is(root, b"hkey_classes_root") { 0x80000000 } else if lower_is(root, b"hkcu") || lower_is(root, b"hkey_current_user") { 0x80000001 } else if lower_is(root, b"hklm") || lower_is(root, b"hkey_local_machine") { 0x80000002 } else { 0x80000003 };
+    let n = rest.after_last(92);
+    (base, rest.first(if n == 0 { 0 } else { n - 1 }), rest.from(n))
+}
+fn shell<S: Sys>(s: &S, v: u64, member: Wide, w: Wide, list: &[Value]) -> Result<Value, Fault> {
+    let is = |t: &[u8]| -> bool { lower_is(member, t) };
+    let x = peek(v + I_SESSION);
+    let wide = peek(x + run::X_WIDE) != 0;
+    if is(b"regread") {
+        let (base, path, name) = registry_path(w);
+        let (k, _) = search::open_key(s, base, path, wide, false);
+        let Ok(q) = crate::registry::get(if k == 0 { return Ok(fail(s, v, 0x80070002, b"Unable to open registry key")); } else { k }, name) else { return Ok(fail(s, v, 0x80070002, b"Unable to open registry key for reading")); };
+        let (kind, at, n) = (peek(q + crate::registry::KIND), peek(q + crate::registry::DATA), peek(q + crate::registry::SIZE));
+        return Ok(if kind == 4 && n >= 4 { of_number(signed32(peek32(at))) } else { let mut b = Buffer::new(s); b.wide(Wide { at, count: n / 2 }.trim()); of_text(b.done()) });
+    }
+    if is(b"regwrite") && list.len() > 1 {
+        let (base, path, name) = registry_path(w);
+        let (k, _) = search::open_key(s, base, path, wide, true);
+        let kind = if list.len() > 2 { shown(s, list[2]) } else { NOTHING };
+        let mut b = Buffer::new(s);
+        let n = if lower_is(kind, b"reg_dword") { b.u32(whole(list[1]) & 0xFFFFFFFF); 4 } else { b.wide(shown(s, list[1])); b.unit(0); if lower_is(kind, b"reg_expand_sz") { 2 } else { 1 } };
+        if k == 0 || crate::registry::set(s, k, name, n, b.at, b.size).is_err() { return Ok(fail(s, v, 0x80070005, b"Invalid root in registry key")); }
+        return Ok(none());
+    }
+    if is(b"regdelete") {
+        let (base, path, name) = registry_path(w);
+        let (k, _) = search::open_key(s, base, path, wide, false);
+        let gone = k != 0 && if name.count == 0 { crate::registry::delete(s, k).is_ok() } else { crate::registry::unset(s, k, name).is_ok() };
+        return Ok(if gone { none() } else { fail(s, v, 0x80070002, b"Unable to remove registry key") });
+    }
+    if is(b"run") {
+        let Some(p) = crate::msi_custom::start(s, w, NOTHING, false, 0) else { return Ok(fail(s, v, 0x80070002, b"The system cannot find the file specified")); };
+        let code = if list.len() > 2 && whole(list[2]) != 0 { crate::msi_custom::wait(s, x, p, 0, 0)? } else { 0 };
+        crate::object::close(s, p);
+        return Ok(of_number(code));
+    }
+    if is(b"expandenvironmentstrings") {
+        let mut b = Buffer::new(s);
+        let mut i = 0u64;
+        while i < w.count {
+            if w.get(i) == 37 { let r = w.from(i + 1); let k = r.find(37); if k < r.count { if let Some(t) = crate::process::variable(s, r.first(k)) { b.wide(t); i += k + 2; continue; } } }
+            b.unit(w.get(i));
+            i += 1;
+        }
+        return Ok(of_text(b.done()));
+    }
+    if is(b"popup") { return Ok(function(s, v, ascii(s, b"msgbox"), &[of_text(w)])?.unwrap_or(none())); }
+    Ok(fail(s, v, 438, b"Object doesn't support this property or method"))
+}
+/// Sets a property of an object.
+fn put<S: Sys>(s: &S, v: u64, o: Value, member: Wide, list: &[Value], a: Value) -> Result<(), Fault> {
+    let is = |t: &[u8]| -> bool { lower_is(member, t) };
+    let w = if list.len() > 0 { shown(s, list[0]) } else { NOTHING };
+    if o.kind == OBJECT && o.n == SESSION && (is(b"property") || is(b"targetpath")) {
+        let r = asked(s, v, if is(b"property") { msi::SET_PROPERTY } else { msi::SET_TARGET_PATH }, w, shown(s, a), 0, 0)?;
+        if r.code != 0 { fail(s, v, 0x80004005, b"Msi API Error"); }
+    } else if o.kind == OBJECT && o.n == SESSION && (is(b"featurerequeststate") || is(b"componentrequeststate")) { asked(s, v, if is(b"featurerequeststate") { msi::SET_FEATURE_STATE } else { msi::SET_COMPONENT_STATE }, w, NOTHING, whole(a), 0)?; }
+    else if o.kind == OBJECT && o.n == RECORD && is(b"stringdata") { rec::set_text(s, o.m, whole(list[0]), shown(s, a)); }
+    else if o.kind == OBJECT && o.n == RECORD && is(b"integerdata") { rec::set_number(s, o.m, whole(list[0]), whole(a)); }
+    else if o.kind == OBJECT && (o.n == FILE || o.n == FOLDER) && is(b"attributes") { if files::set_attributes(s, o.w, whole(a) & 0x27)? == 0 { file_error(s, v); } }
+    else if o.kind == OBJECT && o.n == SHELL && is(b"currentdirectory") { files::set_current(s, shown(s, a))?; }
+    else { fail(s, v, if o.kind == OBJECT { 438 } else { 424 }, b"Object doesn't support this property or method"); }
+    Ok(())
+}

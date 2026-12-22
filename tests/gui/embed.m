@@ -42,8 +42,10 @@ static long middle(CALayer *layer) {
     return (long)px[0] << 16 | px[1] << 8 | px[2];
 }
 
+// The program writes text, whose lines end as on Windows.
 static NSString *text_of(const char *path) {
-    return [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:path] encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    NSString *t = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:path] encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    return [t stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
 }
 
 static void key(NSView *v, NSString *chars, unsigned short code, BOOL down) {

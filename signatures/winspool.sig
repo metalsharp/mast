@@ -8,6 +8,10 @@ OpenPrinterW bool(wstr,ptr,ptr) implemented
 OpenPrinterA bool(str,ptr,ptr) implemented
 ClosePrinter bool(handle) implemented
 GetPrinterW bool(handle,u32,ptr,u32,ptr) implemented
+GetJobW bool(handle,u32,u32,ptr,u32,ptr) implemented
+FindFirstPrinterChangeNotification handle(handle,u32,u32,ptr) implemented
+FindNextPrinterChangeNotification bool(handle,ptr,ptr,ptr) implemented
+FindClosePrinterChangeNotification bool(handle) implemented
 GetPrinterDriverW bool(handle,wstr,u32,ptr,u32,ptr) implemented
 GetDefaultPrinterW bool(ptr,ptr) @203 implemented
 GetDefaultPrinterA bool(ptr,ptr) @201 implemented

@@ -305,6 +305,26 @@ BOOL add_device(HANDLE h, const std::string &id, mbi::io<DEVINFO> out) {
 BOOL SetupDiOpenDeviceInfoA(HANDLE h, const char *id, HWND, DWORD, mbi::io<DEVINFO> o) { return id ? add_device(h, id, o) : no(BAD_PARAMETER); }
 BOOL SetupDiOpenDeviceInfoW(HANDLE h, const WCHAR *id, HWND, DWORD, mbi::io<DEVINFO> o) { return id ? add_device(h, narrow(id), o) : no(BAD_PARAMETER); }
 
+// Drivers of devices: the Mac's own, of which there is no list, so each search finds none. The parameters of an
+// installation are what Windows has before anything was set.
+BOOL SetupDiBuildDriverInfoList(HANDLE h, mbi::io<DEVINFO>, DWORD kind) { std::lock_guard g(lock); return kind != 1 && kind != 2 ? no(BAD_PARAMETER) : sets.count(h) ? 1 : no(BAD_HANDLE); }
+BOOL SetupDiDestroyDriverInfoList(HANDLE h, mbi::io<DEVINFO>, DWORD) { std::lock_guard g(lock); return sets.count(h) ? 1 : no(BAD_HANDLE); }
+BOOL SetupDiEnumDriverInfoA(HANDLE h, mbi::io<DEVINFO>, DWORD, DWORD, void *) { std::lock_guard g(lock); return no(sets.count(h) ? 259 : BAD_HANDLE); }
+BOOL SetupDiEnumDriverInfoW(HANDLE h, mbi::io<DEVINFO> d, DWORD kind, DWORD i, void *out) { return SetupDiEnumDriverInfoA(h, d, kind, i, out); }
+BOOL install_parameters(HANDLE h, void *p, bool get) {
+    std::lock_guard g(lock);
+    if (!sets.count(h)) return no(BAD_HANDLE);
+    // SP_DEVINSTALL_PARAMS: its size, numbers and handles, and a path of 260 characters at the end.
+    DWORD size = p ? *static_cast<DWORD *>(p) : 0;
+    if (size < 260 + 20 || size > 520 + 80) return no(1784);
+    if (get) memset(static_cast<char *>(p) + 4, 0, size - 4);
+    return 1;
+}
+BOOL SetupDiGetDeviceInstallParamsA(HANDLE h, mbi::io<DEVINFO>, void *p) { return install_parameters(h, p, true); }
+BOOL SetupDiGetDeviceInstallParamsW(HANDLE h, mbi::io<DEVINFO>, void *p) { return install_parameters(h, p, true); }
+BOOL SetupDiSetDeviceInstallParamsA(HANDLE h, mbi::io<DEVINFO>, void *p) { return install_parameters(h, p, false); }
+BOOL SetupDiSetDeviceInstallParamsW(HANDLE h, mbi::io<DEVINFO>, void *p) { return install_parameters(h, p, false); }
+
 // SetupCopyOEMInf: a copy of an INF file, and of its catalog, in Windows' Inf folder under a name such as oem3.inf, or the name
 // that it has there already. Nothing reads them, and no signature is checked.
 bool contents(const std::string &path, std::string &out) {
@@ -502,7 +522,9 @@ DWORD CM_Unregister_Notification(HANDLE h) { return h ? CR_SUCCESS : CR_INVALID_
 const mbi_export setupapi[] = { E(SetupDiGetClassDevsA), E(SetupDiGetClassDevsW), E(SetupDiGetClassDevsExA), E(SetupDiGetClassDevsExW), E(SetupDiCreateDeviceInfoList), E(SetupDiDestroyDeviceInfoList), E(SetupDiEnumDeviceInfo), E(SetupDiEnumDeviceInterfaces),
     E(SetupDiGetDeviceInterfaceDetailA), E(SetupDiGetDeviceInterfaceDetailW), E(SetupDiGetDeviceRegistryPropertyA), E(SetupDiGetDeviceRegistryPropertyW), E(SetupDiGetDevicePropertyW), E(SetupDiGetDeviceInterfacePropertyW), E(SetupDiGetDeviceInstanceIdA),
     E(SetupDiGetDeviceInstanceIdW), E(SetupDiOpenDevRegKey), E(SetupDiOpenDeviceInterfaceRegKey), E(SetupDiOpenDeviceInterfaceA), E(SetupDiOpenDeviceInterfaceW), E(SetupDiClassNameFromGuidA), E(SetupDiClassNameFromGuidW), E(SetupDiClassGuidsFromNameA),
-    E(SetupDiClassGuidsFromNameW), E(SetupDiOpenDeviceInfoA), E(SetupDiOpenDeviceInfoW), E(SetupCopyOEMInfA), E(SetupCopyOEMInfW), CONFIG };
+    E(SetupDiClassGuidsFromNameW), E(SetupDiOpenDeviceInfoA), E(SetupDiOpenDeviceInfoW), E(SetupCopyOEMInfA),
+    E(SetupDiBuildDriverInfoList), E(SetupDiDestroyDriverInfoList), E(SetupDiEnumDriverInfoA), E(SetupDiEnumDriverInfoW), E(SetupDiGetDeviceInstallParamsA), E(SetupDiGetDeviceInstallParamsW), E(SetupDiSetDeviceInstallParamsA),
+    E(SetupDiSetDeviceInstallParamsW), E(SetupCopyOEMInfW), CONFIG };
 const mbi_export cfgmgr32[] = { CONFIG, E(CM_Get_DevNode_PropertyW), E(CM_Get_Device_Interface_PropertyW), E(CM_Register_Notification), E(CM_Unregister_Notification) };
 
 } // namespace

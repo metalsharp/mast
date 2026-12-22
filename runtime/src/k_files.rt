@@ -34,6 +34,9 @@ pub fn create_file<S: Sys>(s: &S, name: Wide, access: u64, share: u64, how: u64,
     if let Some(rest) = crate::named_pipe::pipe_name(name) {
         return match crate::named_pipe::open(s, rest, access, flags) { Ok(h) => { set_last_error(s, 0); Ok(h) } Err(e) => { fail(s, e)?; Ok(NO_HANDLE) } };
     }
+    if let Some(r) = crate::mailslot::open(s, name, access, flags) {
+        return match r { Ok(h) => { set_last_error(s, 0); Ok(h) } Err(e) => { fail(s, e)?; Ok(NO_HANDLE) } };
+    }
     let spot = match path::resolve(s, name) { Ok(spot) => spot, Err(e) => return failed(s, if name.count == 0 { OBJECT_PATH_NOT_FOUND } else { e }) };
     let mut options = if flags & 0x2000000 != 0 { 0 } else { file::ONLY_FILE };
     let mut wanted = access | 0x100080;
@@ -197,6 +200,13 @@ pub fn SetEndOfFile<S: Sys>(s: &S, h: u64) -> Answer {
     let (o, _) = match stat_of(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
     if peek(o + file::ACCESS) & file::WRITE_DATA == 0 { return refuse(s, ACCESS_DENIED); }
     match s.resize(peek(o + file::FD), file::position(s, o)) { Ok(_) => Ok(1), Err(e) => refuse(s, from_host(e)) }
+}
+/// What is past the written part reads as zeros here whatever a program says, so only the size is checked.
+pub fn SetFileValidData<S: Sys>(s: &S, h: u64, size: u64) -> Answer {
+    let (o, stat) = match stat_of(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
+    if peek(o + file::ACCESS) & file::WRITE_DATA == 0 { return refuse(s, ACCESS_DENIED); }
+    if size > stat.size { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(1)
 }
 pub fn GetFileType<S: Sys>(s: &S, h: u64) -> Answer {
     let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
@@ -433,6 +443,23 @@ pub fn FindFirstStreamW<S: Sys>(s: &S, name: u64, level: u64, to: u64, flags: u6
     poke(find + OPEN_FOLDER, 0);
     object::open(s, find)
 }
+/// The names of a file, from its drive's root. The Mac doesn't tell the other names of a file, so there is the one.
+pub fn FindFirstFileNameW<S: Sys>(s: &S, name: u64, flags: u64, size_at: u64, to: u64) -> Answer {
+    const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+    if flags & 0xFFFFFFFF != 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(NONE); }
+    let w = name_of(s, name, false)?;
+    if let Err(e) = found(s, w) { refuse(s, e)?; return Ok(NONE); }
+    let full = path::full(s, w).from(2);
+    let room = s.r32(size_at)?;
+    s.w32(size_at, full.count + 1)?;
+    if room < full.count + 1 { fail(s, 234)?; return Ok(NONE); }
+    s.give(to, full.at, 2 * full.count)?;
+    s.w16(to + 2 * full.count, 0)?;
+    let find = object::new(FIND);
+    poke(find + OPEN_FOLDER, 0);
+    object::open(s, find)
+}
+pub fn FindNextFileNameW<S: Sys>(s: &S, h: u64, _size: u64, _to: u64) -> Answer { FindNextStreamW(s, h, 0) }
 pub fn FindNextStreamW<S: Sys>(s: &S, h: u64, _to: u64) -> Answer {
     match object::get(s, h, FIND) { Ok(_) => fail(s, 38), Err(_) => refuse(s, INVALID_HANDLE) }
 }
@@ -602,6 +629,10 @@ pub fn SearchPathA<S: Sys>(s: &S, places: u64, name: u64, extension: u64, room: 
     search_path(s, p, n, e, room, to, part, true)
 }
 
+/// BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE 1, _DISABLE_ 0x10000 and _PERMANENT 0x8000. Partial: SearchPath always looks
+/// in the current folder after the system's.
+pub fn SetSearchPathMode<S: Sys>(s: &S, flags: u64) -> Answer { match flags & 0xFFFFFFFF { 1 | 0x8001 | 0x10000 => Ok(1), _ => fail(s, ERROR_BAD_PARAMETER) } }
+
 // Drives.
 
 fn drive_root<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<u64, Fault> {
@@ -621,6 +652,8 @@ pub fn GetLogicalDrives<S: Sys>(s: &S) -> Answer { Ok(0xC | if s.p(ROOT_FOLDER) 
 fn space<S: Sys>(s: &S, at: u64, narrow: bool, mine: u64, all: u64, free: u64) -> Answer {
     let root = drive_root(s, at, narrow)?;
     if root == 0 { return refuse(s, OBJECT_PATH_NOT_FOUND); }
+    // A folder that isn't there is on no volume.
+    if at != 0 && (if narrow { GetFileAttributesA(s, at)? } else { GetFileAttributesW(s, at)? }) & 0xFFFFFFFF == 0xFFFFFFFF { return refuse(s, OBJECT_PATH_NOT_FOUND); }
     let (whole, left) = s.space(root);
     s.want64(mine, left)?;
     s.want64(all, whole)?;
@@ -769,7 +802,7 @@ pub fn SetConsoleCursorPosition<S: Sys>(s: &S, h: u64, place: u64) -> Answer {
     }
 }
 fn title<S: Sys>(s: &S, w: Wide) -> Answer { if s.p(CONSOLE_TITLE) != 0 { crate::own::give_back(s.p(CONSOLE_TITLE)); } let k = keep_wide(w); s.set_p(CONSOLE_TITLE, k.at); s.set_p(CONSOLE_TITLE + 8, k.count); Ok(1) }
-fn own_title<S: Sys>(s: &S) -> Wide { if s.p(CONSOLE_TITLE) == 0 { crate::module::full_path(crate::module::nth(s, 0)) } else { Wide { at: s.p(CONSOLE_TITLE), count: s.p(CONSOLE_TITLE + 8) } } }
+pub fn own_title<S: Sys>(s: &S) -> Wide { if s.p(CONSOLE_TITLE) == 0 { crate::module::full_path(crate::module::nth(s, 0)) } else { Wide { at: s.p(CONSOLE_TITLE), count: s.p(CONSOLE_TITLE + 8) } } }
 pub fn SetConsoleTitleW<S: Sys>(s: &S, at: u64) -> Answer { let w = name_of(s, at, false)?; title(s, w) }
 pub fn SetConsoleTitleA<S: Sys>(s: &S, at: u64) -> Answer { let w = name_of(s, at, true)?; title(s, w) }
 pub fn GetConsoleTitleW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { let w = own_title(s); if room != 0 { let n = least(w.count, room - 1); s.give(to, w.at, 2 * n)?; s.w16(to + 2 * n, 0)?; } Ok(w.count) }

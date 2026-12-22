@@ -93,12 +93,6 @@ static BOOL load_framework(void) {
 // Starts a program with arguments, in a container if one is given.
 - (void)start:(NSString *)path arguments:(NSArray *)arguments container:(mast_container *)container {
     opened_something = YES;
-    if ([[[path pathExtension] lowercaseString] isEqualToString:@"msi"]) {
-        [self complain:@"Windows Installer packages can't be opened yet." about:path
-               because:@"Mast runs Windows programs and their own installers; .msi packages need Windows Installer, which a later version brings."];
-        [self quitIfIdle];
-        return;
-    }
     const char **argv = calloc(arguments.count + 1, sizeof *argv);
     for (NSUInteger i = 0; i < arguments.count; i++) argv[i] = [arguments[i] UTF8String];
     mast_options o = {sizeof o, .container = container};

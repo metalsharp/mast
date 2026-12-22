@@ -1,0 +1,371 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The rest of usp10: where a character of a run is and which one is at a place, the order of runs, where lines may break, and
+//! the forms for OpenType, which shape as the plain ones do. See `uniscribe`.
+
+use crate::effects::*;
+use crate::k_memory::free_guest;
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::uniscribe::{self, LINE_TEXT};
+
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const E_PENDING: u64 = 0x8000000A;
+const E_FAIL: u64 = 0x80004005;
+const A_RTL: u64 = 0x400;
+const A_LOGICAL: u64 = 0x4000;
+const A_NO_GLYPHS: u64 = 0x8000;
+const PROPERTIES: u64 = 1640;
+
+fn low(v: u64) -> u64 { v & 0xFFFFFFFF }
+
+// Places in a run.
+
+/// A run as the program has it: how many characters and glyphs, their clusters, the glyphs' widths and the SCRIPT_ANALYSIS.
+#[derive(Clone, Copy)]
+struct Run { chars: u64, glyphs: u64, clusters: u64, widths: u64, looks: u64 }
+
+impl Run {
+    fn new<S: Sys>(s: &S, chars: u64, glyphs: u64, clusters: u64, widths: u64, analysis: u64) -> Result<Run, Fault> {
+        let r = Run { chars: low(chars), glyphs: low(glyphs), clusters, widths, looks: s.r16(analysis)? };
+        s.span(clusters, 2 * r.chars, READ)?;
+        s.span(widths, 4 * r.glyphs, READ)?;
+        Ok(r)
+    }
+    fn turned(self) -> bool { self.looks & A_RTL != 0 }
+    fn whole<S: Sys>(self, s: &S) -> Answer { let mut x = 0u64; for g in 0..self.glyphs { x += s.r32(self.widths + 4 * g)?; } Ok(low(x)) }
+    /// The cluster of a character: its first one, the one after it, and its glyphs' first and the one after the last.
+    fn cluster<S: Sys>(self, s: &S, at: u64) -> Result<(u64, u64, u64, u64), Fault> {
+        let c = s.r16(self.clusters + 2 * at)?;
+        let (mut a, mut b) = (at, at + 1);
+        while a > 0 && s.r16(self.clusters + 2 * (a - 1))? == c { a -= 1; }
+        while b < self.chars && s.r16(self.clusters + 2 * b)? == c { b += 1; }
+        // Glyphs that stand in the order that they are seen in go down where the text goes up.
+        if self.turned() && self.looks & A_LOGICAL == 0 { let next = if b < self.chars { s.r16(self.clusters + 2 * b)? + 1 } else { 0 }; return Ok((a, b, next, c + 1)); }
+        let next = if b < self.chars { s.r16(self.clusters + 2 * b)? } else { self.glyphs };
+        Ok((a, b, c, next))
+    }
+    /// How far the leading edge of a character is from the run's first one, a cluster being shared by its characters alike.
+    fn edge<S: Sys>(self, s: &S, at: u64) -> Answer {
+        let (mut x, mut i) = (0u64, 0u64);
+        while i < at && i < self.chars {
+            let (a, b, first, end) = self.cluster(s, i)?;
+            let mut w = 0u64;
+            let mut g = first;
+            while g < end && g < self.glyphs { w += s.r32(self.widths + 4 * g)?; g += 1; }
+            if at < b { return Ok(low(x + w * (at - a) / (b - a))); }
+            x += w;
+            i = b;
+        }
+        Ok(low(x))
+    }
+}
+/// ScriptCPtoX: the place of a character's leading or trailing edge, from the left of the run.
+pub fn ScriptCPtoX<S: Sys>(s: &S, at: u64, trailing: u64, chars: u64, glyphs: u64, clusters: u64, _looks: u64, widths: u64, analysis: u64, to: u64) -> Answer {
+    if to == 0 || analysis == 0 || clusters == 0 || widths == 0 { return Ok(E_INVALIDARG); }
+    let r = Run::new(s, chars, glyphs, clusters, widths, analysis)?;
+    let at = low(at) as u32 as i32 as i64 + if low(trailing) != 0 { 1 } else { 0 };
+    let x = r.edge(s, if at < 0 { 0 } else { least(at as u64, r.chars) })?;
+    s.w32(to, if r.turned() { r.whole(s)?.wrapping_sub(x) } else { x })?;
+    Ok(0)
+}
+/// ScriptXtoCP: the character at a place, and whether its trailing half is there. Before the run's start it is the trailing edge
+/// of -1, and after its end the leading one of the character after the last.
+pub fn ScriptXtoCP<S: Sys>(s: &S, x: u64, chars: u64, glyphs: u64, clusters: u64, _looks: u64, widths: u64, analysis: u64, to: u64, trailing: u64) -> Answer {
+    if to == 0 || trailing == 0 || analysis == 0 || clusters == 0 || widths == 0 { return Ok(E_INVALIDARG); }
+    let r = Run::new(s, chars, glyphs, clusters, widths, analysis)?;
+    let whole = r.whole(s)? as i64;
+    let mut x = low(x) as u32 as i32 as i64;
+    if r.turned() { x = whole - 1 - x; }
+    if x < 0 { s.w32(to, 0xFFFFFFFF)?; s.w32(trailing, 1)?; return Ok(0); }
+    if x >= whole { s.w32(to, r.chars)?; s.w32(trailing, 0)?; return Ok(0); }
+    let (mut i, mut from) = (0u64, 0i64);
+    while i < r.chars {
+        let until = r.edge(s, i + 1)? as i64;
+        if x < until { s.w32(to, i)?; s.w32(trailing, if 2 * (x - from) >= until - from { 1 } else { 0 })?; return Ok(0); }
+        from = until;
+        i += 1;
+    }
+    s.w32(to, r.chars)?;
+    s.w32(trailing, 0)?;
+    Ok(0)
+}
+/// ScriptGetLogicalWidths: each character's width.
+pub fn ScriptGetLogicalWidths<S: Sys>(s: &S, analysis: u64, chars: u64, glyphs: u64, widths: u64, clusters: u64, _looks: u64, to: u64) -> Answer {
+    if to == 0 || analysis == 0 || clusters == 0 || widths == 0 { return Ok(E_INVALIDARG); }
+    let r = Run::new(s, chars, glyphs, clusters, widths, analysis)?;
+    let mut from = 0u64;
+    for i in 0..r.chars { let until = r.edge(s, i + 1)?; s.w32(to + 4 * i, until - from)?; from = until; }
+    Ok(0)
+}
+/// ScriptApplyLogicalWidth: the glyphs' widths from the characters'. A cluster's first glyph gets what changes.
+pub fn ScriptApplyLogicalWidth<S: Sys>(s: &S, dx: u64, chars: u64, glyphs: u64, clusters: u64, _looks: u64, widths: u64, analysis: u64, abc: u64, to: u64) -> Answer {
+    if dx == 0 || to == 0 || analysis == 0 || clusters == 0 || widths == 0 { return Ok(E_INVALIDARG); }
+    let r = Run::new(s, chars, glyphs, clusters, widths, analysis)?;
+    let before = r.whole(s)?;
+    let (mut i, mut whole) = (0u64, 0u64);
+    while i < r.chars {
+        let (a, b, first, end) = r.cluster(s, i)?;
+        let mut want = 0u64;
+        for k in a..b { want = low(want.wrapping_add(s.r32(dx + 4 * k)?)); }
+        whole = low(whole.wrapping_add(want));
+        let mut g = first;
+        while g < end && g < r.glyphs { let w = s.r32(widths + 4 * g)?; s.w32(to + 4 * g, w)?; if g != first { want = want.wrapping_sub(w); } g += 1; }
+        if first < r.glyphs { s.w32(to + 4 * first, want)?; }
+        i = b;
+    }
+    // The ABC's black part grows with it.
+    if abc != 0 { s.w32(abc + 4, s.r32(abc + 4)?.wrapping_add(whole).wrapping_sub(before))?; }
+    Ok(0)
+}
+/// ScriptJustify: spreads a distance over the blanks, or over all glyphs where there is none.
+pub fn ScriptJustify<S: Sys>(s: &S, looks: u64, widths: u64, count: u64, dx: u64, _smallest: u64, to: u64) -> Answer {
+    if looks == 0 || widths == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let (n, dx) = (low(count), dx as u32 as i32 as i64);
+    let mut blanks = 0i64;
+    for i in 0..n { if s.r16(looks + 2 * i)? & 15 == 4 { blanks += 1; } }
+    let places = if blanks == 0 { n as i64 } else { blanks };
+    let (mut k, mut done) = (0i64, 0i64);
+    for i in 0..n {
+        let mut w = s.r32(widths + 4 * i)?;
+        if blanks == 0 || s.r16(looks + 2 * i)? & 15 == 4 { k += 1; let now = dx * k / places; w = w.wrapping_add((now - done) as u64); done = now; }
+        s.w32(to + 4 * i, w)?;
+    }
+    Ok(0)
+}
+/// ScriptLayout: the runs' order from their levels, by the rule L2 of the bidirectional algorithm of Unicode (UAX #9): from the
+/// highest level to the lowest odd one, turn each row of runs that have it or a higher one.
+pub fn ScriptLayout<S: Sys>(s: &S, count: u64, levels: u64, seen: u64, places: u64) -> Answer {
+    let n = low(count);
+    if levels == 0 || (seen == 0 && places == 0) || n > 0x100000 { return Ok(E_INVALIDARG); }
+    let from = s.span(levels, n, READ)?;
+    let order = guest_keep(s, 4 * n + 4);
+    if order == 0 { return Ok(E_OUTOFMEMORY); }
+    let (mut high, mut i) = (0u64, 0u64);
+    while i < n { s.w32(order + 4 * i, i)?; high = most(high, peek8(from + i)); i += 1; }
+    while high > 0 {
+        i = 0;
+        while i < n {
+            if peek8(from + i) < high { i += 1; continue; }
+            let start = i;
+            while i < n && peek8(from + i) >= high { i += 1; }
+            let (mut a, mut b) = (start, i - 1);
+            while a < b { let (x, y) = (s.r32(order + 4 * a)?, s.r32(order + 4 * b)?); s.w32(order + 4 * a, y)?; s.w32(order + 4 * b, x)?; a += 1; b -= 1; }
+        }
+        high -= 1;
+    }
+    for i in 0..n {
+        let run = s.r32(order + 4 * i)?;
+        if seen != 0 { s.w32(seen + 4 * i, run)?; }
+        if places != 0 { s.w32(places + 4 * run, i)?; }
+    }
+    free_guest(s, order);
+    Ok(0)
+}
+
+// The text.
+
+fn blank(c: u64) -> bool { c == 32 || (c >= 9 && c <= 13) || (c >= 0x2000 && c < 0x200B) || c == 0x3000 }
+fn mark(c: u64) -> bool { (c >= 0x300 && c < 0x370) || (c >= 0x5B0 && c < 0x5C0) || (c >= 0x64B && c < 0x660) || (c >= 0x20D0 && c < 0x2100) || (c >= 0xFE20 && c < 0xFE30) || (c >= 0xDC00 && c < 0xE000) }
+fn ideograph(c: u64) -> bool { (c >= 0x3041 && c < 0xA000) || (c >= 0xAC00 && c < 0xD7A4) || (c >= 0xF900 && c < 0xFB00) }
+/// The SCRIPT_LOGATTRs: fSoftBreak 1, fWhiteSpace 2, fCharStop 4 and fWordStop 8.
+fn breaks<S: Sys>(s: &S, text: u64, n: u64, to: u64) -> Result<(), Fault> {
+    let mut before = 0u64;
+    for i in 0..n {
+        let c = s.r16(text + 2 * i)?;
+        let new = i == 0 || (blank(before) && !blank(c)) || (ideograph(c) && !blank(c)) || (ideograph(before) && !blank(c) && !mark(c));
+        s.w8(to + i, if blank(c) { 2 } else { 0 } | if mark(c) { 0 } else { 4 } | if new && i != 0 && !mark(c) { 1 } else { 0 } | if new && !blank(c) && !mark(c) { 8 } else { 0 })?;
+        before = c;
+    }
+    Ok(())
+}
+/// ScriptBreak. Partial: languages that are written without spaces between words, as Thai, aren't taken apart by a dictionary.
+pub fn ScriptBreak<S: Sys>(s: &S, text: u64, count: u64, analysis: u64, to: u64) -> Answer {
+    if text == 0 || analysis == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    breaks(s, text, low(count), to)?;
+    Ok(0)
+}
+/// ScriptGetProperties: a table of the scripts that ScriptItemize tells apart, in memory that stays. SCRIPT_PROPERTIES is a
+/// language, then fComplex at bit 17 and the character set, DEFAULT_CHARSET 1, from bit 20 on.
+pub fn ScriptGetProperties<S: Sys>(s: &S, to: u64, count: u64) -> Answer {
+    if to != 0 {
+        let slot = crate::k_process::kept(s, PROPERTIES);
+        if peek(slot) == 0 {
+            let word = s.word(to);
+            let g = guest_keep(s, 48);
+            if g == 0 { return Ok(E_OUTOFMEMORY); }
+            for i in 0..3u64 { s.wp(g + word * i, g + 24 + 8 * i)?; s.w32(g + 24 + 8 * i, 1 << 20 | if i == 2 { 1 << 17 } else { 0 })?; s.w32(g + 28 + 8 * i, 0)?; }
+            poke(slot, g);
+        }
+        s.wp(to, peek(slot))?;
+    }
+    s.want32(count, 3)?;
+    Ok(0)
+}
+/// ScriptRecordDigitSubstitution: SCRIPT_DIGITSUBSTITUTE is two languages, the way, SCRIPT_DIGITSUBSTITUTE_NONE 1, and a reserved word.
+pub fn ScriptRecordDigitSubstitution<S: Sys>(s: &S, _language: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(0x80004003); }
+    s.w32(to, 0x04090409)?;
+    s.w32(to + 4, 1)?;
+    s.w32(to + 8, 0)?;
+    Ok(0)
+}
+/// ScriptApplyDigitSubstitution: digits stay as they are. Partial: another way that the program sets isn't followed.
+pub fn ScriptApplyDigitSubstitution<S: Sys>(s: &S, _way: u64, control: u64, state: u64) -> Answer {
+    if control == 0 || state == 0 { return Ok(E_INVALIDARG); }
+    s.w32(control, 0)?;
+    s.w16(state, 0)?;
+    Ok(0)
+}
+
+// The font.
+
+/// ScriptGetCMap: S_FALSE where the font lacks one of the characters, whose glyph is 0. Partial: gdi32's glyphs are the characters
+/// themselves, so none is lacking yet.
+pub fn ScriptGetCMap<S: Sys>(s: &S, dc: u64, _cache: u64, text: u64, count: u64, _flags: u64, to: u64) -> Answer {
+    if text == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    if dc == 0 { return Ok(E_PENDING); }
+    let n = low(count);
+    // GGI_MARK_NONEXISTING_GLYPHS
+    if n != 0 && low(crate::gdi::GetGlyphIndicesW(s, dc, text, n, to, 1)?) == 0xFFFFFFFF { return Ok(E_FAIL); }
+    let mut r = 0u64;
+    for i in 0..n { if s.r16(to + 2 * i)? == 0xFFFF { s.w16(to + 2 * i, 0)?; r = 1; } }
+    Ok(r)
+}
+pub fn ScriptGetGlyphABCWidth<S: Sys>(s: &S, dc: u64, _cache: u64, glyph: u64, abc: u64) -> Answer {
+    if abc == 0 { return Ok(E_INVALIDARG); }
+    if dc == 0 { return Ok(E_PENDING); }
+    let p = guest_keep(s, 8);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w16(p, glyph & 0xFFFF)?;
+    let r = crate::glyphs::GetCharABCWidthsI(s, dc, 0, 1, p, abc)?;
+    free_guest(s, p);
+    Ok(if r == 0 { E_FAIL } else { 0 })
+}
+/// ScriptCacheGetHeight: TEXTMETRIC's first number.
+pub fn ScriptCacheGetHeight<S: Sys>(s: &S, dc: u64, _cache: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    if dc == 0 { return Ok(E_PENDING); }
+    let p = guest_keep(s, 64);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = crate::gdi::GetTextMetricsW(s, dc, p)?;
+    s.w32(to, s.r32(p)?)?;
+    free_guest(s, p);
+    Ok(if r == 0 { E_FAIL } else { 0 })
+}
+/// ScriptGetFontProperties: SCRIPT_FONTPROPERTIES has its size 16, and the glyphs for a blank, for what the font lacks, for what
+/// isn't valid, and for a kashida, 0xFFFF for none.
+pub fn ScriptGetFontProperties<S: Sys>(s: &S, dc: u64, _cache: u64, to: u64) -> Answer {
+    if to == 0 || s.r32(to)? != 16 { return Ok(E_INVALIDARG); }
+    if dc == 0 { return Ok(E_PENDING); }
+    let p = guest_keep(s, 8);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w16(p, 32)?;
+    crate::gdi::GetGlyphIndicesW(s, dc, p, 1, p + 2, 0)?;
+    s.w16(to + 4, s.r16(p + 2)?)?;
+    free_guest(s, p);
+    s.w32(to + 6, 0)?;
+    s.w16(to + 10, 0xFFFF)?;
+    s.w32(to + 12, 0)?;
+    Ok(0)
+}
+/// ScriptTextOut. Partial: glyphs stand on the line whatever their GOFFSETs.
+pub fn ScriptTextOut<S: Sys>(s: &S, dc: u64, _cache: u64, x: u64, y: u64, options: u64, rect: u64, analysis: u64, _zero: u64, _none: u64, glyphs: u64, count: u64, widths: u64, justified: u64, _offsets: u64) -> Answer {
+    if dc == 0 || analysis == 0 || glyphs == 0 || widths == 0 { return Ok(E_INVALIDARG); }
+    // ETO_GLYPH_INDEX
+    let flags = options & if rect == 0 { 0 } else { 6 } | if s.r16(analysis)? & A_NO_GLYPHS != 0 { 0 } else { 0x10 };
+    let r = crate::gdi::ExtTextOutW(s, dc, x, y, flags, rect, glyphs, count, if justified != 0 { justified } else { widths })?;
+    Ok(if r == 0 { E_FAIL } else { 0 })
+}
+
+// A whole line.
+
+/// The line's characters and its distances, in the block that ScriptStringAnalyse made.
+fn line<S: Sys>(s: &S, g: u64) -> Result<(u64, u64), Fault> { let n = s.r64(g + 8)?; Ok((least(s.r32(g + 24)?, n), g + LINE_TEXT + ((2 * n + 3) & !3))) }
+pub fn ScriptStringCPtoX<S: Sys>(s: &S, g: u64, at: u64, trailing: u64, to: u64) -> Answer {
+    if g == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let (n, steps) = line(s, g)?;
+    let end = low(at) + if low(trailing) != 0 { 1 } else { 0 };
+    if low(at) > n { return Ok(E_INVALIDARG); }
+    let mut x = 0u64;
+    for i in 0..least(end, n) { x += s.r32(steps + 4 * i)?; }
+    s.w32(to, x)?;
+    Ok(0)
+}
+pub fn ScriptStringXtoCP<S: Sys>(s: &S, g: u64, x: u64, to: u64, trailing: u64) -> Answer {
+    if g == 0 || to == 0 || trailing == 0 { return Ok(E_INVALIDARG); }
+    let (n, steps) = line(s, g)?;
+    let x = low(x) as u32 as i32 as i64;
+    if x < 0 { s.w32(to, 0xFFFFFFFF)?; s.w32(trailing, 1)?; return Ok(0); }
+    let mut from = 0i64;
+    for i in 0..n {
+        let w = s.r32(steps + 4 * i)? as i64;
+        if x < from + w { s.w32(to, i)?; s.w32(trailing, if 2 * (x - from) >= w { 1 } else { 0 })?; return Ok(0); }
+        from += w;
+    }
+    s.w32(to, n)?;
+    s.w32(trailing, 0)?;
+    Ok(0)
+}
+pub fn ScriptStringGetLogicalWidths<S: Sys>(s: &S, g: u64, to: u64) -> Answer {
+    if g == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let (n, steps) = line(s, g)?;
+    for i in 0..n { s.w32(to + 4 * i, s.r32(steps + 4 * i)?)?; }
+    Ok(0)
+}
+/// ScriptStringGetOrder: which glyph each character has.
+pub fn ScriptStringGetOrder<S: Sys>(s: &S, g: u64, to: u64) -> Answer {
+    if g == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let (n, _) = line(s, g)?;
+    for i in 0..n { s.w32(to + 4 * i, i)?; }
+    Ok(0)
+}
+pub fn ScriptStringValidate<S: Sys>(_s: &S, g: u64) -> Answer { Ok(if g == 0 { E_INVALIDARG } else { 0 }) }
+pub fn ScriptString_pLogAttr<S: Sys>(s: &S, g: u64) -> Answer {
+    if g == 0 { return Ok(0); }
+    let n = s.r64(g + 8)?;
+    let (_, steps) = line(s, g)?;
+    breaks(s, g + LINE_TEXT, n, steps + 4 * n)?;
+    Ok(steps + 4 * n)
+}
+
+// The forms for OpenType. A tag is four letters: here all is of the script DFLT and the language dflt.
+
+const DFLT: u64 = 0x544C4644;
+const LANGUAGE: u64 = 0x746C6664;
+pub fn ScriptItemizeOpenType<S: Sys>(s: &S, text: u64, count: u64, most: u64, control: u64, state: u64, items: u64, tags: u64, made: u64) -> Answer {
+    let r = uniscribe::ScriptItemize(s, text, count, most, control, state, items, made)?;
+    if r == 0 && tags != 0 { for i in 0..s.r32(made)? { s.w32(tags + 4 * i, DFLT)?; } }
+    Ok(r)
+}
+/// ScriptShapeOpenType. Partial: the features that the program asks for aren't used. SCRIPT_GLYPHPROP is a SCRIPT_VISATTR and a reserved word.
+pub fn ScriptShapeOpenType<S: Sys>(s: &S, dc: u64, cache: u64, analysis: u64, _script: u64, _language: u64, _ranges: u64, _wanted: u64, _count: u64, text: u64, chars: u64, most: u64, clusters: u64, alone: u64, glyphs: u64, looks: u64, made: u64) -> Answer {
+    let n = low(chars);
+    if looks == 0 || n >= 0x1000000 { return Ok(E_INVALIDARG); }
+    let p = guest_keep(s, 2 * n + 2);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = uniscribe::ScriptShape(s, dc, cache, text, chars, most, analysis, glyphs, clusters, p, made)?;
+    if r == 0 {
+        for i in 0..s.r32(made)? { s.w32(looks + 4 * i, s.r16(p + 2 * i)?)?; }
+        // fCanGlyphAlone
+        if alone != 0 { for i in 0..n { s.w16(alone + 2 * i, 1)?; } }
+    }
+    free_guest(s, p);
+    Ok(r)
+}
+pub fn ScriptPlaceOpenType<S: Sys>(s: &S, dc: u64, cache: u64, analysis: u64, _script: u64, _language: u64, _ranges: u64, _wanted: u64, _count: u64, _text: u64, _clusters: u64, _alone: u64, _chars: u64, glyphs: u64, _looks: u64, count: u64, widths: u64, offsets: u64, abc: u64) -> Answer {
+    uniscribe::ScriptPlace(s, dc, cache, glyphs, count, 0, analysis, widths, offsets, abc)
+}
+fn one_tag<S: Sys>(s: &S, tag: u64, most: u64, tags: u64, count: u64) -> Answer {
+    if tags == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    if low(most) == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w32(tags, tag)?;
+    s.w32(count, 1)?;
+    Ok(0)
+}
+/// The tags that a font has. Partial: the one that every font has, and no features.
+pub fn ScriptGetFontScriptTags<S: Sys>(s: &S, _dc: u64, _cache: u64, _analysis: u64, most: u64, tags: u64, count: u64) -> Answer { one_tag(s, DFLT, most, tags, count) }
+pub fn ScriptGetFontLanguageTags<S: Sys>(s: &S, _dc: u64, _cache: u64, _analysis: u64, _script: u64, most: u64, tags: u64, count: u64) -> Answer { one_tag(s, LANGUAGE, most, tags, count) }
+pub fn ScriptGetFontFeatureTags<S: Sys>(s: &S, _dc: u64, _cache: u64, _analysis: u64, _script: u64, _language: u64, _most: u64, _tags: u64, count: u64) -> Answer { if count == 0 { return Ok(E_INVALIDARG); } s.w32(count, 0)?; Ok(0) }

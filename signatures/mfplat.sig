@@ -30,6 +30,7 @@ MFLockDXGIDeviceManager i32(ptr,ptr) implemented
 MFUnlockDXGIDeviceManager i32() implemented
 MFCreateDXGISurfaceBuffer i32(ptr,ptr,u32,bool,ptr) implemented
 MFTEnumEx i32(ptr,u32,ptr,ptr,ptr,ptr) partial
+MFTEnum i32(ptr,u32,ptr,ptr,ptr,ptr,ptr) partial
 
 # The methods of Mast's own objects.
 module mfattributes mfobjects

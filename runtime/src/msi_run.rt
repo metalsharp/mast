@@ -1,0 +1,1036 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! An installation session: a package's database with its properties, folders, features and components, its sequences, and
+//! the standard actions that decide what is to be done, as the Windows Installer pages describe them. What changes the
+//! computer goes into a script, see `msi_script`, and custom actions are in `msi_custom`.
+
+use crate::effects::*;
+use crate::msi::{self, Ask, Reply, number, said, words};
+use crate::msi_db::{self as db, NOTHING, NULL_INTEGER};
+use crate::msi_format as format;
+use crate::msi_product as product;
+use crate::msi_rec as rec;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, keep_wide};
+use crate::state::*;
+use crate::text;
+
+pub const X_DB: u64 = 0;
+pub const X_HANDLE: u64 = 8;
+const X_PROPERTIES: u64 = 16; // BUCKETS lists
+/// Features and components by their rows, and the folders' tables.
+pub const X_FEATURES: u64 = 24;
+pub const X_COMPONENTS: u64 = 32;
+pub const X_COSTED: u64 = 40;
+/// The session it runs inside of, or 0.
+pub const X_PARENT: u64 = 48;
+/// The installer's modes: bits of MSIRUNMODE.
+pub const X_MODE: u64 = 56;
+/// Between InstallInitialize and InstallFinalize, and what was put into the script, see `msi_script`.
+pub const X_COLLECTS: u64 = 64;
+pub const X_SCRIPT: u64 = 72;
+pub const X_UNDO: u64 = 80;
+pub const X_COMMITS: u64 = 88;
+/// The folder for its own files, and how many it had.
+pub const X_TEMPORARY: u64 = 96; // and its units at 104
+pub const X_NUMBER: u64 = 112;
+/// Whether the package is for 64-bit computers.
+pub const X_WIDE: u64 = 120;
+/// 2 none, 3 basic, 4 reduced, 5 full.
+pub const X_LEVEL: u64 = 128;
+/// Whether the user, or the program that installs, asked for an end.
+pub const X_STOPPED: u64 = 136;
+/// What the dialogs keep, see `msi_ui`.
+pub const X_UI: u64 = 144;
+/// The FindRelatedProducts, AppSearch and so on that ran, each once.
+const X_ONCE: u64 = 152;
+/// Actions that ran, for custom ones that say `once`.
+pub const X_RAN: u64 = 160;
+pub const X_REFS: u64 = 168;
+/// The progress: what is to be done, what is done, and what a line of action data adds.
+pub const X_TOTAL: u64 = 176;
+pub const X_DONE: u64 = 184;
+const X_SIZE: u64 = 256;
+const BUCKETS: u64 = 1024;
+
+// A feature: how it is, what happens to it, its level, and its parent's place and 1.
+pub const F_INSTALLED: u64 = 0;
+pub const F_ACTION: u64 = 8;
+pub const F_LEVEL: u64 = 16;
+pub const F_PARENT: u64 = 24;
+pub const F_SIZE: u64 = 32;
+// A component: how it is, what happens to it, whether its condition holds, and bits for the features that want it.
+pub const K_INSTALLED: u64 = 0;
+pub const K_ACTION: u64 = 8;
+pub const K_ENABLED: u64 = 16;
+const K_WANTED: u64 = 24;
+pub const K_SIZE: u64 = 32;
+pub const NO_STATE: u64 = 0xFFFFFFFF;
+pub const ABSENT: u64 = 2;
+pub const LOCAL: u64 = 3;
+pub const SOURCE: u64 = 4;
+
+pub const USER_EXIT: u64 = 1602;
+pub const FAILURE: u64 = 1603;
+pub const SUSPEND: u64 = 1604;
+/// What is left of the sequence is left out, and all is well.
+pub const SKIP: u64 = 259;
+// MSIRUNMODE.
+pub const REBOOT_AT_END: u64 = 6;
+pub const REBOOT_NOW: u64 = 7;
+
+pub const ERROR_MESSAGE: u64 = 0x1000000;
+pub const WARNING_MESSAGE: u64 = 0x2000000;
+pub const USER_MESSAGE: u64 = 0x3000000;
+pub const INFO: u64 = 0x4000000;
+pub const ACTION_START: u64 = 0x8000000;
+pub const ACTION_DATA: u64 = 0x9000000;
+pub const PROGRESS: u64 = 0xA000000;
+pub const COMMON_DATA: u64 = 0xB000000;
+pub const INITIALIZE: u64 = 0xC000000;
+pub const TERMINATE: u64 = 0xD000000;
+
+// Properties. Their texts live as long as the database.
+
+fn bucket(x: u64, w: Wide) -> u64 { let mut h = 5381u64; for i in 0..w.count { h = (h * 33 + w.get(i)) & 0xFFFFFFFF; } peek(x + X_PROPERTIES) + 8 * (h % BUCKETS) }
+fn equal(a: Wide, b: Wide) -> bool { a.count == b.count && crate::own::same(a.at, b.at, 2 * a.count) }
+fn property(x: u64, w: Wide) -> u64 { let mut n = peek(bucket(x, w)); while n != 0 && !equal(Wide { at: peek(n + 8), count: peek(n + 16) }, w) { n = peek(n); } n }
+pub fn get(x: u64, w: Wide) -> Wide { let n = property(x, w); if n == 0 { NOTHING } else { Wide { at: peek(n + 24), count: peek(n + 32) } } }
+pub fn own_copy(x: u64, w: Wide) -> Wide { let at = db::room(peek(x + X_DB), 2 * w.count + 2); copy(at, w.at, 2 * w.count); poke16(at + 2 * w.count, 0); Wide { at, count: w.count } }
+pub fn set(x: u64, name: Wide, w: Wide) {
+    let mut n = property(x, name);
+    if n == 0 {
+        if w.count == 0 { return; }
+        n = db::room(peek(x + X_DB), 40);
+        let k = own_copy(x, name);
+        poke(n + 8, k.at);
+        poke(n + 16, k.count);
+        let b = bucket(x, name);
+        poke(n, peek(b));
+        poke(b, n);
+    } else if equal(Wide { at: peek(n + 24), count: peek(n + 32) }, w) { return; }
+    let k = own_copy(x, w);
+    poke(n + 24, k.at);
+    poke(n + 32, k.count);
+}
+pub fn of<S: Sys>(s: &S, x: u64, name: &[u8]) -> Wide { get(x, ascii(s, name)) }
+pub fn put<S: Sys>(s: &S, x: u64, name: &[u8], w: Wide) { set(x, ascii(s, name), w); }
+fn put_ascii<S: Sys>(s: &S, x: u64, name: &[u8], w: &[u8]) { set(x, ascii(s, name), ascii(s, w)); }
+pub fn put_number<S: Sys>(s: &S, x: u64, name: &[u8], n: u64) { let mut b = Buffer::new(s); b.number(n, true); set(x, ascii(s, name), b.done()); }
+/// A property's number, or `other`.
+pub fn number_of<S: Sys>(s: &S, x: u64, name: &[u8], other: u64) -> u64 { let n = rec::number_in(of(s, x, name)); if n == NULL_INTEGER { other } else { n } }
+
+// The tables.
+
+pub fn table<S: Sys>(s: &S, x: u64, name: &[u8]) -> u64 { db::table(s, peek(x + X_DB), ascii(s, name)) }
+pub fn count(t: u64) -> u64 { if t == 0 { 0 } else { peek(t + db::T_COUNT) } }
+pub fn column<S: Sys>(s: &S, t: u64, name: &[u8]) -> u64 { if t == 0 { 999 } else { db::column_named(t, ascii(s, name)) } }
+/// A row's text or number by its column, which may be missing in the package.
+pub fn cell_text(row: u64, c: u64) -> Wide { if c == 999 || row == 0 { return NOTHING; } let v = db::cell(row, c); if db::is_integer(v) { NOTHING } else { db::wide(v) } }
+pub fn cell_number(row: u64, c: u64) -> u64 { if c == 999 || row == 0 { NULL_INTEGER } else { db::value(db::cell(row, c)) } }
+/// The i-th row, or 0 if it was removed.
+pub fn row(t: u64, i: u64) -> u64 { let r = db::row(t, i); if peek(r) == 2 { 0 } else { r } }
+/// A row by its first key.
+pub fn find(x: u64, t: u64, key: Wide) -> u64 { db::keyed(t, db::known(peek(x + X_DB), key)) }
+/// The place of a row by its key and 1, or 0.
+pub fn place(x: u64, t: u64, key: Wide) -> u64 { let k = db::known(peek(x + X_DB), key); if t == 0 || k == 0 { 0 } else { db::find(t, 0, k, 0) } }
+
+// The start and the end.
+
+/// Begins a session with a database, which it takes over. `line` has the command line's properties, NAME=value.
+pub fn begin<S: Sys>(s: &S, d: u64, line: Wide) -> Result<Result<u64, u64>, Fault> {
+    let x = keep(X_SIZE);
+    poke(x + X_DB, d);
+    poke(x + X_PROPERTIES, keep(8 * BUCKETS));
+    poke(x + X_REFS, 1);
+    let m = msi::record_of(s);
+    poke(x + X_LEVEL, peek(m + msi::M_LEVEL) & 0xF);
+    let sum = crate::msi_summary::of(s, d);
+    let platform = crate::msi_summary::text_of(sum, 7);
+    let kind = platform.first(platform.find(59));
+    poke(x + X_WIDE, if kind.is(b"x64") || kind.is(b"Intel64") || kind.is(b"AMD64") { 1 } else { 0 });
+    put(s, x, b"PackageCode", crate::msi_summary::text_of(sum, 9));
+    let arm = kind.is(b"Arm64") || kind.is(b"Arm");
+    crate::msi_summary::free(s, sum);
+    if arm { free(s, x); return Ok(Err(1633)); }
+    first_properties(s, x);
+    let t = table(s, x, b"Property");
+    for i in 0..count(t) { let r = row(t, i); if r != 0 { set(x, cell_text(r, 0), cell_text(r, 1)); } }
+    if of(s, x, b"ProductCode").count == 0 { free(s, x); return Ok(Err(1620)); }
+    let code = of(s, x, b"ProductCode");
+    if product::installed(s, code) {
+        let date = product::value(s, code, ascii(s, b"InstallDate")).unwrap_or(NOTHING);
+        put(s, x, b"Installed", if date.count == 0 { ascii(s, b"1") } else { date });
+        put_ascii(s, x, b"ProductState", b"5");
+    } else { put_ascii(s, x, b"ProductState", b"-1"); }
+    command_line(x, line);
+    put_number(s, x, b"UILevel", peek(x + X_LEVEL));
+    context(s, x);
+    Ok(Ok(x))
+}
+pub fn free<S: Sys>(s: &S, x: u64) {
+    poke(x + X_REFS, peek(x + X_REFS) - 1);
+    if peek(x + X_REFS) != 0 && peek(x + X_REFS) >> 63 == 0 { return; }
+    crate::msi_script::ended(s, x);
+    for f in [X_PROPERTIES, X_FEATURES, X_COMPONENTS].iter() { if peek(x + *f) != 0 { give_back(peek(x + *f)); } }
+    let d = peek(x + X_DB);
+    give_back(x);
+    db::close(s, d);
+}
+pub fn handle<S: Sys>(s: &S, x: u64) -> u64 {
+    if peek(x + X_HANDLE) == 0 { poke(x + X_HANDLE, msi::open(s, msi::SESSION, x)); }
+    peek(x + X_HANDLE)
+}
+/// Its handle is closed.
+pub fn closed<S: Sys>(s: &S, x: u64) -> Result<(), Fault> { poke(x + X_HANDLE, 0); free(s, x); Ok(()) }
+/// NAME=value and NAME="value with ""quotes""", with spaces between them.
+fn command_line(x: u64, w: Wide) {
+    let mut i = 0u64;
+    while i < w.count {
+        while i < w.count && w.get(i) <= 32 { i += 1; }
+        let name = w.from(i).first(w.from(i).find(61));
+        i += name.count + 1;
+        if i > w.count { break; }
+        let k = keep(2 * w.count + 2);
+        let mut n = 0u64;
+        let mut quoted = false;
+        while i < w.count && (quoted || w.get(i) > 32) {
+            if w.get(i) == 34 { if quoted && w.get(i + 1) == 34 { poke16(k + 2 * n, 34); n += 1; i += 2; continue; } quoted = !quoted; i += 1; continue; }
+            poke16(k + 2 * n, w.get(i));
+            n += 1;
+            i += 1;
+        }
+        let v = Wide { at: k, count: n };
+        // Only public ones, which have no small letters.
+        let mut public = name.count != 0;
+        for j in 0..name.count { if name.get(j) >= 97 && name.get(j) < 123 { public = false; } }
+        if public { set(x, own_copy(x, name), v); }
+        give_back(k);
+    }
+}
+fn folder<S: Sys>(s: &S, x: u64, name: &[u8], path: &[u8]) { let mut b = Buffer::new(s); b.ascii(path); b.unit(92); put(s, x, name, b.done()); }
+/// The properties of the page "Property Reference" that the installer sets by itself.
+fn first_properties<S: Sys>(s: &S, x: u64) {
+    let plain: [(&[u8], &[u8]); 34] = [
+        // For programs of now as for old ones: Windows Installer says 603 on Windows 10 and later.
+        (b"VersionNT", b"603"), (b"VersionNT64", b"603"), (b"WindowsBuild", b"9600"), (b"ServicePackLevel", b"0"), (b"MsiNTProductType", b"1"),
+        (b"Intel", b"6"), (b"MsiAMD64", b"6"), (b"Msix64", b"6"), (b"VersionMsi", b"5.00"), (b"Privileged", b"1"), (b"AdminUser", b"1"), (b"MsiTrueAdminUser", b"1"),
+        (b"MsiRunningElevated", b"1"), (b"UserLanguageID", b"1033"), (b"SystemLanguageID", b"1033"), (b"ComputerName", b"MAST"), (b"LogonUser", b"User"),
+        (b"UserSID", b"S-1-5-21-1000-1000-1000-1001"), (b"TTCSupport", b"1"), (b"OLEAdvtSupport", b"1"), (b"ShellAdvtSupport", b"1"), (b"GPTSupport", b"1"), (b"RedirectedDllSupport", b"2"),
+        (b"MsiWin32AssemblySupport", b"6.3.19041.1"), (b"ColorBits", b"32"), (b"BorderTop", b"1"), (b"BorderSide", b"1"), (b"CaptionHeight", b"23"), (b"TextHeight", b"16"), (b"TextInternalLeading", b"3"),
+        (b"VersionDatabase", b"500"), (b"ACTION", b"INSTALL"), (b"USERNAME", b"User"), (b"ROOTDRIVE", b"C:\\"),
+    ];
+    for p in plain.iter() { put_ascii(s, x, p.0, p.1); }
+    let (w, h) = crate::window::screen_size(s);
+    put_number(s, x, b"ScreenX", w as u64);
+    put_number(s, x, b"ScreenY", h as u64);
+    put_number(s, x, b"PhysicalMemory", 16384);
+    put_number(s, x, b"VirtualMemory", 16384);
+    let wide = peek(x + X_WIDE) != 0;
+    folder(s, x, b"ProgramFilesFolder", b"C:\\Program Files (x86)");
+    folder(s, x, b"CommonFilesFolder", b"C:\\Program Files (x86)\\Common Files");
+    folder(s, x, b"SystemFolder", b"C:\\Windows\\SysWOW64");
+    if wide {
+        folder(s, x, b"ProgramFiles64Folder", b"C:\\Program Files");
+        folder(s, x, b"CommonFiles64Folder", b"C:\\Program Files\\Common Files");
+        folder(s, x, b"System64Folder", b"C:\\Windows\\System32");
+    }
+    let folders: [(&[u8], &[u8]); 17] = [
+        (b"System16Folder", b"C:\\Windows\\System"), (b"WindowsFolder", b"C:\\Windows"), (b"FontsFolder", b"C:\\Windows\\Fonts"), (b"AppDataFolder", b"C:\\Users\\User\\AppData\\Roaming"),
+        (b"LocalAppDataFolder", b"C:\\Users\\User\\AppData\\Local"), (b"CommonAppDataFolder", b"C:\\ProgramData"), (b"PersonalFolder", b"C:\\Users\\User\\Documents"),
+        (b"MyPicturesFolder", b"C:\\Users\\User\\Pictures"), (b"FavoritesFolder", b"C:\\Users\\User\\Favorites"), (b"SendToFolder", b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"),
+        (b"NetHoodFolder", b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Network Shortcuts"), (b"PrintHoodFolder", b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Printer Shortcuts"),
+        (b"RecentFolder", b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Recent"), (b"WindowsVolume", b"C:"),
+        (b"TemplateFolder", b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Templates"), (b"DesktopFolder", b"C:\\Users\\User\\Desktop"), (b"AdminToolsFolder", b"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"),
+    ];
+    for p in folders.iter() { folder(s, x, p.0, p.1); }
+    let mut t = crate::k_files::temporary(s);
+    if t.count != 0 && t.get(t.count - 1) != 92 { let mut b = Buffer::new(s); b.wide(t); b.unit(92); t = b.done(); }
+    put(s, x, b"TempFolder", t);
+    // The time as the user's Windows writes it: month/day/year and hours:minutes:seconds.
+    let (date, time) = today(s);
+    put(s, x, b"Date", date);
+    put(s, x, b"Time", time);
+}
+/// A count of days since 1601 as year, month and day.
+fn calendar(days: u64) -> (u64, u64, u64) {
+    let z = days + 584694;
+    let era = z / 146097;
+    let d = z % 146097;
+    let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+    let n = d - (365 * y + y / 4 - y / 100);
+    let m = (5 * n + 2) / 153;
+    let day = n - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    (y + era * 400 + if month <= 2 { 1 } else { 0 }, month, day)
+}
+/// The date as month/day/year and the time.
+fn today<S: Sys>(s: &S) -> (Wide, Wide) {
+    let t = s.now() / 10000000;
+    let (y, m, d) = calendar(t / 86400);
+    let mut b = Buffer::new(s);
+    b.number(m, true);
+    b.unit(47);
+    b.number(d, true);
+    b.unit(47);
+    b.number(y, true);
+    let date = b.done();
+    let mut b = Buffer::new(s);
+    for (i, v) in [t / 3600 % 24, t / 60 % 60, t % 60].iter().enumerate() { if i != 0 { b.unit(58); if *v < 10 { b.unit(48); } } b.number(*v, true); }
+    (date, b.done())
+}
+/// The day as yyyymmdd, for InstallDate.
+pub fn day<S: Sys>(s: &S) -> Wide { let (y, m, d) = calendar(s.now() / 864000000000); let mut b = Buffer::new(s); b.number(10000 * y + 100 * m + d, true); b.done() }
+/// Whether it is for all users or one, and the folders of the shell that go with that.
+fn context<S: Sys>(s: &S, x: u64) {
+    let all = of(s, x, b"ALLUSERS");
+    // 2 is for whoever may, which this user is, unless it is to be for one.
+    if all.is(b"2") { if of(s, x, b"MSIINSTALLPERUSER").is(b"1") { put(s, x, b"ALLUSERS", NOTHING); } else { put_ascii(s, x, b"ALLUSERS", b"1"); } }
+    let base: &[u8] = if of(s, x, b"ALLUSERS").count != 0 { b"C:\\ProgramData\\Microsoft\\Windows\\Start Menu" } else { b"C:\\Users\\User\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu" };
+    let parts: [(&[u8], &[u8]); 3] = [(b"StartMenuFolder", b"\\"), (b"ProgramMenuFolder", b"\\Programs\\"), (b"StartupFolder", b"\\Programs\\Startup\\")];
+    for p in parts.iter() { let mut b = Buffer::new(s); b.ascii(base); b.ascii(p.1); put(s, x, p.0, b.done()); }
+    if of(s, x, b"ALLUSERS").count != 0 { folder(s, x, b"DesktopFolder", b"C:\\Users\\Public\\Desktop"); }
+}
+
+// Messages.
+
+/// A record of texts.
+pub fn record<S: Sys>(s: &S, texts: &[Wide]) -> u64 {
+    let r = rec::new(texts.len() as u64 - 1);
+    for (i, w) in texts.iter().enumerate() { rec::set_text(s, r, i as u64, *w); }
+    r
+}
+/// A line for the log.
+pub fn log<S: Sys>(s: &S, x: u64, a: &[u8], w: Wide) -> Result<(), Fault> { let mut b = Buffer::new(s); b.ascii(a); b.wide(w); let t = b.done(); log_line(s, x, t) }
+pub fn log_line<S: Sys>(s: &S, _x: u64, w: Wide) -> Result<(), Fault> {
+    let m = msi::record_of(s);
+    if peek(m + msi::M_LOG) == 0 { return Ok(()); }
+    let mut b = Buffer::new(s);
+    b.wide(w);
+    b.unit(13);
+    b.unit(10);
+    if let Ok(o) = crate::k_files::file_of(s, peek(m + msi::M_LOG) - 1) { let _ = crate::file::write(s, o, b.at, b.size, None); }
+    Ok(())
+}
+/// Tells a message: to the program that installs, then to the installer's own windows. What was answered: an ID of a
+/// button, 0 if nobody cared, or -1.
+pub fn message<S: Sys>(s: &S, x: u64, kind: u64, r: u64) -> Answer {
+    let mark = s.t(crate::own::SCRATCH);
+    let w = message_text(s, x, kind, r)?;
+    let what = kind & 0xFF000000;
+    if what != PROGRESS && w.count != 0 { log_line(s, x, w)?; }
+    let m = msi::record_of(s);
+    let mut answer = 0u64;
+    if peek(m + msi::M_OUTSIDE) != 0 && peek(m + msi::M_FILTER) >> (what >> 24) as u32 & 1 != 0 {
+        let how = peek(m + msi::M_NARROW);
+        answer = if how == 2 {
+            let copy = rec::twin(s, r);
+            let h = msi::open(s, msi::RECORD, copy);
+            let a = s.call(peek(m + msi::M_OUTSIDE), &[peek(m + msi::M_CONTEXT), kind, h])?;
+            msi::close(s, h)?;
+            a
+        } else {
+            let g = if how == 1 { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); let mut b = Buffer::new(s); b.bytes(at, n); b.byte(0); crate::com::guest_copy(s, b.at, n + 1) } else { crate::shellapi::guest_text(s, w) };
+            let a = s.call(peek(m + msi::M_OUTSIDE), &[peek(m + msi::M_CONTEXT), kind, g])?;
+            crate::shellapi::guest_free(s, g);
+            a
+        } & 0xFFFFFFFF;
+        if answer == 2 && (what == ACTION_START || what == ACTION_DATA || what == PROGRESS || what == COMMON_DATA) { poke(x + X_STOPPED, 1); }
+        if answer == 0xFFFFFFFF { answer = 0; }
+    }
+    if answer == 0 { answer = crate::msi_ui::message(s, x, kind, r, w)?; }
+    s.set_t(crate::own::SCRATCH, mark);
+    Ok(answer)
+}
+fn message_text<S: Sys>(s: &S, x: u64, kind: u64, r: u64) -> Result<Wide, Fault> {
+    let what = kind & 0xFF000000;
+    let mut b = Buffer::new(s);
+    match what {
+        PROGRESS => { for i in 1..rec::count(r) + 1 { if i != 1 { b.unit(32); } b.number(i, true); b.ascii(b": "); let w = rec::text_of(s, r, i); b.wide(w); } return Ok(b.done()); }
+        ACTION_START => {
+            let (_, time) = today(s);
+            b.ascii(b"Action ");
+            b.wide(time);
+            b.ascii(b": ");
+            b.wide(rec::text_of(s, r, 1));
+            b.ascii(b". ");
+            b.wide(rec::text_of(s, r, 2));
+            return Ok(b.done());
+        }
+        ACTION_DATA => {
+            let t = get(x, ascii(s, b"MsiActionTemplate"));
+            if t.count != 0 && rec::kind(r, 0) == rec::EMPTY { rec::set_text(s, r, 0, t); let w = format::record(s, x, r)?; rec::clear(s, r, 0); return Ok(w); }
+        }
+        _ => {}
+    }
+    // An error by its number has its text in the package's table Error.
+    let n = rec::number(r, 1);
+    if rec::kind(r, 0) == rec::EMPTY && n != NULL_INTEGER && (what == ERROR_MESSAGE || what == WARNING_MESSAGE || what == USER_MESSAGE || what == INFO || what == 0) {
+        let t = table(s, x, b"Error");
+        let i = if t == 0 { 0 } else { db::find(t, 0, db::integer(n), 0) };
+        let template = if i == 0 { own_error(s, n) } else { cell_text(row(t, i - 1), 1) };
+        if template.count != 0 {
+            rec::set_text(s, r, 0, template);
+            let w = format::record(s, x, r)?;
+            rec::clear(s, r, 0);
+            return Ok(w);
+        }
+    }
+    format::record(s, x, r)
+}
+/// The texts of errors that this installer makes itself.
+fn own_error<S: Sys>(s: &S, n: u64) -> Wide {
+    ascii(s, match n {
+        1303 => b"The installer has insufficient privileges to access this directory: [2].",
+        1304 => b"Error writing to file: [2].",
+        1305 => b"Error reading from file: [2].",
+        1311 => b"Source file not found: [2].",
+        1335 => b"The cabinet file '[2]' required for this installation is corrupt and cannot be used.",
+        1402 => b"Could not open key: [2].",
+        1406 => b"Could not write value [2] to key [3].",
+        1720 => b"There is a problem with this Windows Installer package. A script required for this install to complete could not be run. Custom action [2] script error [3], [4]: [5] Line [6], Column [7], [8].",
+        1721 => b"There is a problem with this Windows Installer package. A program required for this install to complete could not be run. Action: [2], location: [3], command: [4]",
+        1722 => b"There is a problem with this Windows Installer package. A program run as part of the setup did not finish as expected. Action [2], location: [3], command: [4]",
+        1723 => b"There is a problem with this Windows Installer package. A DLL required for this install to complete could not be run. Action [2], entry: [3], library: [4]",
+        1904 => b"Module [2] failed to register. HRESULT [3].",
+        1920 => b"Service '[2]' ([3]) failed to start.",
+        1923 => b"Service '[2]' ([3]) could not be installed.",
+        _ => b"",
+    })
+}
+/// An error with a number and two texts.
+pub fn error<S: Sys>(s: &S, x: u64, n: u64, a: Wide, c: Wide) -> Answer {
+    let r = rec::new(4);
+    rec::set_number(s, r, 1, n);
+    rec::set_text(s, r, 2, a);
+    rec::set_text(s, r, 3, c);
+    let v = message(s, x, ERROR_MESSAGE, r);
+    rec::free(s, r);
+    v
+}
+/// Tells of an action that starts, with what the table ActionText says of it.
+pub fn starts<S: Sys>(s: &S, x: u64, name: Wide) -> Result<(), Fault> {
+    let t = table(s, x, b"ActionText");
+    let e = find(x, t, name);
+    let r = record(s, &[NOTHING, name, cell_text(e, 1), cell_text(e, 2)]);
+    put(s, x, b"MsiActionTemplate", cell_text(e, 2));
+    message(s, x, ACTION_START, r)?;
+    rec::free(s, r);
+    Ok(())
+}
+pub fn data<S: Sys>(s: &S, x: u64, texts: &[Wide]) -> Result<(), Fault> { let r = record(s, texts); message(s, x, ACTION_DATA, r)?; rec::free(s, r); Ok(()) }
+/// The progress as the page of INSTALLMESSAGE_PROGRESS has it.
+pub fn progress<S: Sys>(s: &S, x: u64, a: u64, b: u64, c: u64, d: u64) -> Result<(), Fault> {
+    let r = rec::new(4);
+    for (i, v) in [a, b, c, d].iter().enumerate() { rec::set_number(s, r, i as u64 + 1, *v); }
+    message(s, x, PROGRESS, r)?;
+    rec::free(s, r);
+    Ok(())
+}
+
+// Sequences and actions.
+
+/// Runs a sequence table: 0, or why it ended.
+pub fn sequence<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    let t = db::table(s, peek(x + X_DB), name);
+    if t == 0 { return Ok(0); }
+    let (cc, cs) = (column(s, t, b"Condition"), column(s, t, b"Sequence"));
+    // The actions by their numbers, and those with the same as they are in the table.
+    let list = keep(16 * count(t) + 16);
+    let mut n = 0u64;
+    for i in 0..count(t) {
+        let r = row(t, i);
+        let at = cell_number(r, cs);
+        if r == 0 || at == NULL_INTEGER || at == 0 || at >> 63 != 0 { continue; }
+        let mut k = n;
+        while k > 0 && peek(list + 16 * (k - 1)) > at { poke(list + 16 * k, peek(list + 16 * k - 16)); poke(list + 16 * k + 8, peek(list + 16 * k - 8)); k -= 1; }
+        poke(list + 16 * k, at);
+        poke(list + 16 * k + 8, r);
+        n += 1;
+    }
+    let mut code = 0u64;
+    for i in 0..n {
+        let mark = s.t(crate::own::SCRATCH);
+        let r = peek(list + 16 * i + 8);
+        let action = cell_text(r, 0);
+        let c = format::condition(s, x, cell_text(r, cc));
+        if c == 1 || c == 2 { code = action_run(s, x, action)?; }
+        else { log(s, x, if c == 3 { b"Its condition is wrong: " } else { b"Skipping action: " }, action)?; }
+        s.set_t(crate::own::SCRATCH, mark);
+        if peek(x + X_STOPPED) != 0 && code == 0 { code = USER_EXIT; }
+        if code != 0 { break; }
+    }
+    give_back(list);
+    Ok(if code == SKIP { 0 } else { code })
+}
+/// The action or dialog for how a sequence ended: -1 well, -2 by the user, -3 with an error, -4 to go on later.
+pub fn last_dialog<S: Sys>(s: &S, x: u64, name: Wide, code: u64) -> Result<(), Fault> {
+    let t = db::table(s, peek(x + X_DB), name);
+    let (cc, cs) = (column(s, t, b"Condition"), column(s, t, b"Sequence"));
+    let wanted = signed32(match code { 0 | 3010 | 1641 => 0xFFFFFFFF, USER_EXIT => 0xFFFFFFFE, SUSPEND => 0xFFFFFFFC, _ => 0xFFFFFFFD });
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || cell_number(r, cs) != wanted { continue; }
+        let c = format::condition(s, x, cell_text(r, cc));
+        if c == 1 || c == 2 { poke(x + X_STOPPED, 0); action_run(s, x, cell_text(r, 0))?; }
+    }
+    Ok(())
+}
+/// One action: a custom one, a standard one or a dialog.
+pub fn action_run<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    let t = table(s, x, b"CustomAction");
+    let r = find(x, t, name);
+    let dialog = find(x, table(s, x, b"Dialog"), name);
+    if r == 0 && dialog != 0 { if peek(x + X_LEVEL) < 4 { return Ok(0); } return crate::msi_ui::dialog(s, x, name); }
+    starts(s, x, name)?;
+    let code = if r != 0 { crate::msi_custom::run(s, x, name, r)? } else { standard(s, x, name)? };
+    let mut b = Buffer::new(s);
+    b.ascii(b"Action ended: ");
+    b.wide(name);
+    b.ascii(b". Return value ");
+    b.number(match code { 0 => 1, USER_EXIT => 2, SUSPEND => 4, SKIP => 5, _ => 3 }, true);
+    b.unit(46);
+    log_line(s, x, b.done())?;
+    Ok(code)
+}
+fn once(x: u64, bit: u64) -> bool { let was = peek(x + X_ONCE) & bit != 0; poke(x + X_ONCE, peek(x + X_ONCE) | bit); !was }
+fn standard<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    let is = |t: &[u8]| -> bool { name.is(t) };
+    if is(b"INSTALL") { return install(s, x); }
+    if is(b"ExecuteAction") { return execute(s, x); }
+    if is(b"CostInitialize") { cost_initialize(s, x); return Ok(0); }
+    if is(b"FileCost") { return Ok(0); }
+    if is(b"CostFinalize") { return cost_finalize(s, x); }
+    if is(b"FindRelatedProducts") { return find_related(s, x); }
+    if is(b"MigrateFeatureStates") { return migrate(s, x); }
+    if is(b"AppSearch") { if once(x, 1) { crate::msi_search::app_search(s, x)?; } return Ok(0); }
+    if is(b"CCPSearch") || is(b"RMCCPSearch") { return Ok(0); }
+    if is(b"LaunchConditions") { return launch_conditions(s, x); }
+    if is(b"RemoveExistingProducts") { return remove_existing(s, x); }
+    if is(b"ResolveSource") { source_folder(s, x); return Ok(0); }
+    if is(b"ValidateProductID") { if of(s, x, b"ProductID").count == 0 { let k = of(s, x, b"PIDKEY"); put(s, x, b"ProductID", if k.count == 0 { ascii(s, b"none") } else { k }); } return Ok(0); }
+    if is(b"InstallValidate") { if everything_goes(s, x) { put_ascii(s, x, b"REMOVE", b"ALL"); } return Ok(0); }
+    if is(b"SetODBCFolders") || is(b"IsolateComponents") || is(b"AllocateRegistrySpace") { return Ok(0); }
+    if is(b"DisableRollback") { return Ok(0); }
+    if is(b"ScheduleReboot") { poke(x + X_MODE, peek(x + X_MODE) | 1 << REBOOT_AT_END as u32); return Ok(0); }
+    if is(b"ForceReboot") { poke(x + X_MODE, peek(x + X_MODE) | 1 << REBOOT_NOW as u32); return Ok(SUSPEND); }
+    crate::msi_script::standard(s, x, name)
+}
+/// The whole of it, as MsiInstallProduct runs it.
+pub fn install<S: Sys>(s: &S, x: u64) -> Answer {
+    let mut code = 0u64;
+    let ui = ascii(s, b"InstallUISequence");
+    let ui = Wide { at: keep_wide(ui).at, count: ui.count };
+    // The sequence with windows is only for the levels that have them.
+    let windows = peek(x + X_LEVEL) >= 4 && db::table(s, peek(x + X_DB), ui) != 0;
+    if windows {
+        code = sequence(s, x, ui)?;
+        // A package without ExecuteAction there would do nothing.
+        crate::msi_ui::finish(s, x)?;
+        last_dialog(s, x, ui, code)?;
+    } else {
+        source_folder(s, x);
+        code = execute(s, x)?;
+    }
+    give_back(ui.at);
+    Ok(code)
+}
+/// The part that changes the computer.
+fn execute<S: Sys>(s: &S, x: u64) -> Answer {
+    if !once(x, 0x100) { return Ok(0); }
+    let name = keep_wide(ascii(s, b"InstallExecuteSequence"));
+    let mut code = sequence(s, x, name)?;
+    if code != 0 { crate::msi_script::roll_back(s, x)?; } else { code = crate::msi_script::finish(s, x)?; }
+    if peek(x + X_LEVEL) < 4 { last_dialog(s, x, name, code)?; }
+    give_back(name.at);
+    Ok(code)
+}
+
+// Costs.
+
+fn cost_initialize<S: Sys>(s: &S, x: u64) {
+    source_folder(s, x);
+    if peek(x + X_FEATURES) != 0 { return; }
+    let (tf, tc) = (table(s, x, b"Feature"), table(s, x, b"Component"));
+    let code = of(s, x, b"ProductCode");
+    let known = product::installed(s, code);
+    let list = keep(F_SIZE * count(tf) + 8);
+    poke(x + X_FEATURES, list);
+    let (cp, cl) = (column(s, tf, b"Feature_Parent"), column(s, tf, b"Level"));
+    for i in 0..count(tf) {
+        let (r, f) = (row(tf, i), list + F_SIZE * i);
+        if r == 0 { continue; }
+        poke(f + F_LEVEL, cell_number(r, cl));
+        poke(f + F_ACTION, NO_STATE);
+        let state = if known { product::feature(s, code, cell_text(r, 0)) } else { NO_STATE };
+        poke(f + F_INSTALLED, if state == NO_STATE { ABSENT } else { state });
+        let p = cell_text(r, cp);
+        poke(f + F_PARENT, if p.count == 0 { 0 } else { place(x, tf, p) });
+    }
+    let list = keep(K_SIZE * count(tc) + 8);
+    poke(x + X_COMPONENTS, list);
+    let ci = column(s, tc, b"ComponentId");
+    for i in 0..count(tc) {
+        let (r, k) = (row(tc, i), list + K_SIZE * i);
+        if r == 0 { continue; }
+        let mark = s.t(crate::own::SCRATCH);
+        poke(k + K_ACTION, NO_STATE);
+        poke(k + K_INSTALLED, if known && product::component(s, cell_text(r, ci), code) != None { LOCAL } else { ABSENT });
+        s.set_t(crate::own::SCRATCH, mark);
+    }
+}
+/// The long one of `short|long`.
+pub fn long_name(w: Wide) -> Wide { let i = w.find(124); if i == w.count { w } else { w.from(i + 1) } }
+fn slashed<S: Sys>(s: &S, w: Wide) -> Wide { if w.count == 0 || w.get(w.count - 1) == 92 { return w; } let mut b = Buffer::new(s); b.wide(w); b.unit(92); b.done() }
+/// A folder's path by its row of the table Directory: that of its property, or its name below its parent.
+fn resolve<S: Sys>(s: &S, x: u64, name: Wide, depth: u64) -> Wide {
+    let v = get(x, name);
+    if v.count != 0 { return slashed(s, v); }
+    let t = table(s, x, b"Directory");
+    let r = find(x, t, name);
+    if r == 0 || depth > 64 { return NOTHING; }
+    let (parent, own) = (cell_text(r, 1), cell_text(r, 2));
+    if parent.count == 0 || equal(parent, name) {
+        let v = of(s, x, b"TARGETDIR");
+        return if v.count != 0 { slashed(s, v) } else { of(s, x, b"ROOTDRIVE") };
+    }
+    let own = long_name(own.first(own.find(58)));
+    let above = resolve(s, x, parent, depth + 1);
+    if own.count == 0 || own.is(b".") { return above; }
+    let mut b = Buffer::new(s);
+    b.wide(above);
+    b.wide(own);
+    b.unit(92);
+    b.done()
+}
+fn cost_finalize<S: Sys>(s: &S, x: u64) -> Answer {
+    if peek(x + X_FEATURES) == 0 { cost_initialize(s, x); }
+    // The folders become properties.
+    let t = table(s, x, b"Directory");
+    let first = resolve(s, x, ascii(s, b"TARGETDIR"), 0);
+    put(s, x, b"TARGETDIR", first);
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let mark = s.t(crate::own::SCRATCH);
+        let name = cell_text(r, 0);
+        let w = resolve(s, x, name, 0);
+        set(x, name, w);
+        s.set_t(crate::own::SCRATCH, mark);
+    }
+    if peek(x + X_COSTED) != 0 { apply(s, x); return Ok(0); }
+    poke(x + X_COSTED, 1);
+    // A true condition of a feature gives it another level.
+    let (tf, tc) = (table(s, x, b"Feature"), table(s, x, b"Condition"));
+    for i in 0..count(tc) {
+        let r = row(tc, i);
+        let f = place(x, tf, cell_text(r, 0));
+        if r != 0 && f != 0 && format::condition(s, x, cell_text(r, 2)) == 1 { poke(peek(x + X_FEATURES) + F_SIZE * (f - 1) + F_LEVEL, cell_number(r, 1)); }
+    }
+    let t = table(s, x, b"Component");
+    let cc = column(s, t, b"Condition");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let c = format::condition(s, x, cell_text(r, cc));
+        poke(peek(x + X_COMPONENTS) + K_SIZE * i + K_ENABLED, if c == 1 || c == 2 { 1 } else { 0 });
+    }
+    select(s, x);
+    Ok(0)
+}
+/// Whether a list with commas has a name, or is ALL.
+fn listed(list: Wide, name: Wide) -> bool {
+    if list.is(b"ALL") { return true; }
+    let mut rest = list;
+    while rest.count != 0 {
+        let mut part = rest.first(rest.find(44));
+        rest = rest.from(part.count + 1);
+        while part.get(0) == 32 { part = part.from(1); }
+        while part.count != 0 && part.get(part.count - 1) == 32 { part = part.first(part.count - 1); }
+        if equal(part, name) { return true; }
+    }
+    false
+}
+/// Chooses the features: by their levels, or by ADDLOCAL, REMOVE, REINSTALL and their like.
+fn select<S: Sys>(s: &S, x: u64) {
+    let t = table(s, x, b"Feature");
+    let list = peek(x + X_FEATURES);
+    let n = count(t);
+    let has = |name: &[u8]| -> Wide { of(s, x, name) };
+    let (add, source, normal, advertise, remove, again) = (has(b"ADDLOCAL"), has(b"ADDSOURCE"), has(b"ADDDEFAULT"), has(b"ADVERTISE"), has(b"REMOVE"), has(b"REINSTALL"));
+    let asked = add.count + source.count + normal.count + advertise.count + remove.count + again.count != 0;
+    let there = has(b"Installed").count != 0;
+    let level = number_of(s, x, b"INSTALLLEVEL", 1);
+    for i in 0..n {
+        let (r, f) = (row(t, i), list + F_SIZE * i);
+        if r == 0 { continue; }
+        let name = cell_text(r, 0);
+        let own = peek(f + F_LEVEL);
+        // A level of 0 takes it out.
+        let usable = own != 0 && own != NULL_INTEGER && own >> 63 == 0;
+        let mut action = NO_STATE;
+        if !asked { if !there && usable && own <= level { action = LOCAL; } }
+        else {
+            if listed(again, name) && peek(f + F_INSTALLED) == LOCAL { action = LOCAL; }
+            if usable && (listed(add, name) || listed(source, name) || listed(normal, name) || listed(advertise, name)) { action = LOCAL; }
+            if listed(remove, name) && remove.count != 0 { action = if peek(f + F_INSTALLED) == ABSENT { NO_STATE } else { ABSENT }; }
+        }
+        poke(f + F_ACTION, action);
+    }
+    // By level a child is there only with its parent; one that was asked for brings its parents.
+    for i in 0..n {
+        let f = list + F_SIZE * i;
+        if row(t, i) == 0 { continue; }
+        let mut p = peek(f + F_PARENT);
+        let mut depth = 0u64;
+        while p != 0 && depth < 32 {
+            let q = list + F_SIZE * (p - 1);
+            if peek(f + F_ACTION) == LOCAL && peek(q + F_ACTION) != LOCAL && peek(q + F_INSTALLED) != LOCAL {
+                if asked { poke(q + F_ACTION, LOCAL); } else { poke(f + F_ACTION, NO_STATE); break; }
+            }
+            if peek(q + F_ACTION) == ABSENT && peek(f + F_INSTALLED) == LOCAL { poke(f + F_ACTION, ABSENT); }
+            p = peek(q + F_PARENT);
+            depth += 1;
+        }
+    }
+    // One that follows its parent is as that.
+    let ca = column(s, t, b"Attributes");
+    for i in 0..n {
+        let (r, f) = (row(t, i), list + F_SIZE * i);
+        let p = peek(f + F_PARENT);
+        if r != 0 && p != 0 && cell_number(r, ca) & 2 != 0 && peek(f + F_LEVEL) != 0 { poke(f + F_ACTION, peek(list + F_SIZE * (p - 1) + F_ACTION)); }
+    }
+    apply(s, x);
+    if everything_goes(s, x) { put_ascii(s, x, b"REMOVE", b"ALL"); }
+}
+/// What becomes of the components with the features as they are now chosen.
+pub fn apply<S: Sys>(s: &S, x: u64) {
+    let (tf, tc, tk) = (table(s, x, b"Feature"), table(s, x, b"Component"), table(s, x, b"FeatureComponents"));
+    let (features, list) = (peek(x + X_FEATURES), peek(x + X_COMPONENTS));
+    for i in 0..count(tc) { poke(list + K_SIZE * i + K_WANTED, 0); }
+    for i in 0..count(tk) {
+        let r = row(tk, i);
+        if r == 0 { continue; }
+        let (f, k) = (db::find(tf, 0, db::cell(r, 0), 0), db::find(tc, 0, db::cell(r, 1), 0));
+        if f == 0 || k == 0 { continue; }
+        let f = features + F_SIZE * (f - 1);
+        let w = list + K_SIZE * (k - 1) + K_WANTED;
+        let (installed, action) = (peek(f + F_INSTALLED), peek(f + F_ACTION));
+        // 1: put there now. 2: goes with one feature. 4: another keeps it.
+        let bit = if action == LOCAL || action == SOURCE { 1 } else if action == ABSENT { 2 } else if installed == LOCAL { 4 } else { 0 };
+        poke(w, peek(w) | bit);
+    }
+    for i in 0..count(tc) {
+        let k = list + K_SIZE * i;
+        let w = peek(k + K_WANTED);
+        let there = peek(k + K_INSTALLED) == LOCAL;
+        poke(k + K_ACTION, if w & 1 != 0 && peek(k + K_ENABLED) != 0 { LOCAL } else if w & 7 == 2 && there { ABSENT } else { NO_STATE });
+    }
+}
+/// Whether nothing of the product stays.
+pub fn everything_goes<S: Sys>(s: &S, x: u64) -> bool {
+    let list = peek(x + X_FEATURES);
+    if list == 0 || of(s, x, b"Installed").count == 0 { return false; }
+    let t = table(s, x, b"Feature");
+    let mut any = false;
+    for i in 0..count(t) {
+        if row(t, i) == 0 { continue; }
+        let f = list + F_SIZE * i;
+        if peek(f + F_ACTION) == ABSENT { any = true; } else if peek(f + F_INSTALLED) != ABSENT || peek(f + F_ACTION) != NO_STATE { return false; }
+    }
+    any || of(s, x, b"REMOVE").is(b"ALL")
+}
+fn states(x: u64, list: u64, size: u64, t: u64, w: Wide) -> (u64, u64) {
+    let unknown = signed32(NO_STATE);
+    let i = place(x, t, w);
+    if list == 0 || i == 0 { return (unknown, unknown); }
+    (signed32(peek(list + size * (i - 1))), signed32(peek(list + size * (i - 1) + 8)))
+}
+fn table_of(x: u64, name: &[u8]) -> u64 { let mut t = db::first_table(peek(x + X_DB)); while t != 0 && !db::wide(peek(t + db::T_NAME)).is(name) { t = peek(t + db::T_NEXT); } t }
+/// How a component is and what becomes of it, as signed numbers.
+pub fn component_states(x: u64, w: Wide) -> (u64, u64) { states(x, peek(x + X_COMPONENTS), K_SIZE, table_of(x, b"Component"), w) }
+pub fn feature_states(x: u64, w: Wide) -> (u64, u64) { states(x, peek(x + X_FEATURES), F_SIZE, table_of(x, b"Feature"), w) }
+/// What becomes of a component, by its name in a cell.
+pub fn action_of<S: Sys>(s: &S, x: u64, component: u64) -> u64 {
+    let t = table(s, x, b"Component");
+    let i = if t == 0 || component == 0 { 0 } else { db::find(t, 0, component, 0) };
+    if i == 0 || peek(x + X_COMPONENTS) == 0 { NO_STATE } else { peek(peek(x + X_COMPONENTS) + K_SIZE * (i - 1) + K_ACTION) }
+}
+/// A component's row by its name in a cell.
+pub fn component_row<S: Sys>(s: &S, x: u64, component: u64) -> u64 { db::keyed(table(s, x, b"Component"), component) }
+pub fn component_folder<S: Sys>(s: &S, x: u64, w: Wide) -> Wide {
+    let t = table(s, x, b"Component");
+    let r = find(x, t, w);
+    if r == 0 { return NOTHING; }
+    let i = place(x, t, w) - 1;
+    let k = peek(x + X_COMPONENTS);
+    // One that isn't put there has no folder.
+    if k != 0 && peek(k + K_SIZE * i + K_ACTION) == NO_STATE && peek(k + K_SIZE * i + K_INSTALLED) != LOCAL { return NOTHING; }
+    get(x, cell_text(r, column(s, t, b"Directory_")))
+}
+/// Where a file of the table File goes.
+pub fn file_path<S: Sys>(s: &S, x: u64, w: Wide) -> Wide {
+    let t = table(s, x, b"File");
+    let r = find(x, t, w);
+    if r == 0 { return NOTHING; }
+    let k = component_row(s, x, db::cell(r, 1));
+    let tc = table(s, x, b"Component");
+    let mut b = Buffer::new(s);
+    b.wide(get(x, cell_text(k, column(s, tc, b"Directory_"))));
+    b.wide(long_name(cell_text(r, 2)));
+    b.done()
+}
+/// Gives a folder another place, and those below it that were below its old one.
+fn move_folder<S: Sys>(s: &S, x: u64, name: Wide, to: Wide) -> u64 {
+    let t = table(s, x, b"Directory");
+    if find(x, t, name) == 0 { return 267; }
+    let old = get(x, name);
+    let to = slashed(s, crate::path::full(s, to));
+    set(x, name, to);
+    if old.count == 0 { return 0; }
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || !below(x, t, r, name) { continue; }
+        let v = get(x, cell_text(r, 0));
+        if v.count < old.count || !text::same(v.first(old.count), old) { continue; }
+        let mut b = Buffer::new(s);
+        b.wide(to);
+        b.wide(v.from(old.count));
+        set(x, cell_text(r, 0), b.done());
+    }
+    0
+}
+fn below(x: u64, t: u64, r: u64, name: Wide) -> bool {
+    let mut r = r;
+    for _ in 0..64u64 { let p = cell_text(r, 1); if p.count == 0 { return false; } if equal(p, name) { return true; } let q = find(x, t, p); if q == r || q == 0 { return false; } r = q; }
+    false
+}
+/// SourceDir: where the package is, for its files.
+fn source_folder<S: Sys>(s: &S, x: u64) {
+    if of(s, x, b"SourceDir").count != 0 { return; }
+    let w = of(s, x, b"OriginalDatabase");
+    let w = if w.count == 0 { db::path(peek(x + X_DB)) } else { w };
+    let w = w.first(w.after_last(92));
+    put(s, x, b"SourceDir", w);
+    put(s, x, b"SOURCEDIR", w);
+}
+/// Where a folder's files are in an uncompressed source.
+pub fn source_path<S: Sys>(s: &S, x: u64, name: Wide, short: bool, depth: u64) -> Wide {
+    let t = table(s, x, b"Directory");
+    let r = find(x, t, name);
+    if r == 0 || depth > 64 { return NOTHING; }
+    let (parent, own) = (cell_text(r, 1), cell_text(r, 2));
+    if parent.count == 0 || equal(parent, name) { return of(s, x, b"SourceDir"); }
+    let k = own.find(58);
+    let own = if k == own.count { own } else { own.from(k + 1) };
+    let own = if short { own.first(own.find(124)) } else { long_name(own) };
+    let above = source_path(s, x, parent, short, depth + 1);
+    if own.count == 0 || own.is(b".") { return above; }
+    let mut b = Buffer::new(s);
+    b.wide(above);
+    b.wide(own);
+    b.unit(92);
+    b.done()
+}
+
+// Other products.
+
+/// Versions as numbers: three parts, 8, 8 and 16 bits; the fourth isn't looked at.
+pub fn version(w: Wide) -> u64 {
+    let mut rest = w;
+    let mut v = 0u64;
+    for i in 0..3u64 { let (n, k) = text::number(rest, 10); v = v << (if i == 0 { 0 } else if i == 1 { 8 } else { 16 }) as u32 | n; rest = if rest.get(k) == 46 { rest.from(k + 1) } else { NOTHING }; }
+    v
+}
+fn find_related<S: Sys>(s: &S, x: u64) -> Answer {
+    if !once(x, 2) || of(s, x, b"Installed").count != 0 { return Ok(0); }
+    let t = table(s, x, b"Upgrade");
+    let own = of(s, x, b"ProductCode");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let (low, high, languages, bits, to) = (cell_text(r, 1), cell_text(r, 2), cell_text(r, 3), cell_number(r, 4), cell_text(r, 6));
+        let mut found = Buffer::new(s);
+        let mut k = 0u64;
+        while let Some(code) = product::related(s, cell_text(r, 0), k) {
+            k += 1;
+            if text::same(code, own) { continue; }
+            let v = version(product::value(s, code, ascii(s, b"VersionString")).unwrap_or(NOTHING));
+            if low.count != 0 && (v < version(low) || (v == version(low) && bits & 0x100 == 0)) { continue; }
+            if high.count != 0 && (v > version(high) || (v == version(high) && bits & 0x200 == 0)) { continue; }
+            if languages.count != 0 && listed(languages, product::value(s, code, ascii(s, b"Language")).unwrap_or(NOTHING)) == (bits & 0x400 != 0) { continue; }
+            if found.size != 0 { found.unit(59); }
+            found.wide(code);
+        }
+        if found.size == 0 { continue; }
+        let list = found.done();
+        let had = get(x, to);
+        let mut b = Buffer::new(s);
+        if had.count != 0 { b.wide(had); b.unit(59); }
+        b.wide(list);
+        set(x, to, b.done());
+        data(s, x, &[NOTHING, list])?;
+    }
+    Ok(0)
+}
+/// The features as they were in the product that this one takes the place of.
+fn migrate<S: Sys>(s: &S, x: u64) -> Answer {
+    if of(s, x, b"Installed").count != 0 || of(s, x, b"ADDLOCAL").count != 0 { return Ok(0); }
+    let (t, tf) = (table(s, x, b"Upgrade"), table(s, x, b"Feature"));
+    let mut did = false;
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || cell_number(r, 4) & 1 == 0 { continue; }
+        let codes = get(x, cell_text(r, 6));
+        let code = codes.first(codes.find(59));
+        if !product::installed(s, code) { continue; }
+        for k in 0..count(tf) {
+            if row(tf, k) == 0 { continue; }
+            let state = product::feature(s, code, cell_text(row(tf, k), 0));
+            if state == LOCAL || state == ABSENT { poke(peek(x + X_FEATURES) + F_SIZE * k + F_ACTION, if state == LOCAL { LOCAL } else { NO_STATE }); did = true; }
+        }
+    }
+    if did { apply(s, x); }
+    Ok(0)
+}
+fn remove_existing<S: Sys>(s: &S, x: u64) -> Answer {
+    if !once(x, 4) || of(s, x, b"Installed").count != 0 { return Ok(0); }
+    let t = table(s, x, b"Upgrade");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 || cell_number(r, 4) & 2 != 0 { continue; }
+        let mut rest = get(x, cell_text(r, 6));
+        while rest.count != 0 {
+            let code = rest.first(rest.find(59));
+            rest = rest.from(code.count + 1);
+            if !product::installed(s, code) { continue; }
+            data(s, x, &[NOTHING, code, product::value(s, code, ascii(s, b"ProductName")).unwrap_or(NOTHING)])?;
+            let mut b = Buffer::new(s);
+            b.ascii(b"UPGRADINGPRODUCTCODE=");
+            b.wide(of(s, x, b"ProductCode"));
+            b.ascii(b" REMOVE=");
+            let what = cell_text(r, 5);
+            if what.count == 0 { b.ascii(b"ALL"); } else { b.unit(34); b.wide(format::words(s, x, what)?); b.unit(34); }
+            let done = crate::msi_main::configure(s, code, b.done(), 2, x)?;
+            if done != 0 && done != 3010 && done != 1641 && cell_number(r, 4) & 4 == 0 { return Ok(FAILURE); }
+        }
+    }
+    Ok(0)
+}
+fn launch_conditions<S: Sys>(s: &S, x: u64) -> Answer {
+    let t = table(s, x, b"LaunchCondition");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        if format::condition(s, x, cell_text(r, 0)) == 0 {
+            let e = rec::new(1);
+            rec::set_text(s, e, 0, format::words(s, x, cell_text(r, 1))?);
+            message(s, x, ERROR_MESSAGE | 0x10, e)?;
+            rec::free(s, e);
+            return Ok(FAILURE);
+        }
+    }
+    Ok(0)
+}
+
+// What is asked of a session.
+
+pub fn perform<S: Sys>(s: &S, a: &Ask) -> Result<Reply, Fault> {
+    let x = msi::object(s, a.h, msi::SESSION);
+    if x == 0 { return Ok(said(msi::BAD_HANDLE)); }
+    let deferred = peek(x + X_MODE) & 7 << 16 != 0;
+    Ok(match a.op {
+        // A deferred action knows only these three.
+        msi::GET_PROPERTY => words(if deferred && !a.t.is(b"CustomActionData") && !a.t.is(b"ProductCode") && !a.t.is(b"UserSID") { NOTHING } else { get(x, a.t) }),
+        msi::SET_PROPERTY => {
+            if a.t.count == 0 { return Ok(said(msi::FAILED)); }
+            if deferred { return Ok(said(msi::FAILED)); }
+            set(x, a.t, a.u);
+            crate::msi_ui::changed(s, x, a.t)?;
+            said(0)
+        }
+        msi::ACTIVE_DATABASE => { if deferred { return Ok(said(msi::BAD_HANDLE)); } let d = peek(x + X_DB); db::hold(d); number(msi::open(s, msi::DATABASE, d)) }
+        msi::DO_ACTION => said(action_run(s, x, a.t)?),
+        msi::SEQUENCE => said(sequence(s, x, a.t)?),
+        msi::MESSAGE => number(message(s, x, a.a, a.r)?),
+        msi::EVALUATE => number(format::condition(s, x, a.t)),
+        msi::FORMAT => words(format::record(s, x, a.r)?),
+        msi::LANGUAGE => number(number_of(s, x, b"ProductLanguage", 0)),
+        msi::GET_MODE => number(if a.a < 32 && peek(x + X_MODE) >> a.a as u32 & 1 != 0 { 1 } else { 0 }),
+        msi::SET_MODE => {
+            let bit = a.a & 0xFFFFFFFF;
+            if bit != REBOOT_AT_END && bit != REBOOT_NOW { return Ok(said(5)); }
+            let m = peek(x + X_MODE) & !(1 << bit as u32);
+            poke(x + X_MODE, if a.a >> 32 != 0 { m | 1 << bit as u32 } else { m });
+            said(0)
+        }
+        msi::SOURCE_PATH => { source_folder(s, x); let w = if a.t.is(b"SourceDir") || a.t.is(b"SOURCEDIR") { of(s, x, b"SourceDir") } else { source_path(s, x, a.t, false, 0) }; if w.count == 0 { said(267) } else { words(w) } }
+        msi::TARGET_PATH => { if find(x, table(s, x, b"Directory"), a.t) == 0 { return Ok(said(267)); } words(resolve(s, x, a.t, 0)) }
+        msi::SET_TARGET_PATH => said(move_folder(s, x, a.t, a.u)),
+        msi::FEATURE_STATE | msi::COMPONENT_STATE => {
+            let feature = a.op == msi::FEATURE_STATE;
+            if place(x, table(s, x, if feature { b"Feature" } else { b"Component" }), a.t) == 0 { return Ok(said(if feature { 1606 } else { 1607 })); }
+            let (n, m) = if feature { feature_states(x, a.t) } else { component_states(x, a.t) };
+            Reply { code: 0, n: n & 0xFFFFFFFF, m: m & 0xFFFFFFFF, t: NOTHING, r: 0 }
+        }
+        msi::SET_FEATURE_STATE => said(set_feature(s, x, a.t, a.a)),
+        msi::SET_COMPONENT_STATE => {
+            let i = place(x, table(s, x, b"Component"), a.t);
+            if i == 0 || peek(x + X_COMPONENTS) == 0 { return Ok(said(1607)); }
+            poke(peek(x + X_COMPONENTS) + K_SIZE * (i - 1) + K_ACTION, a.a);
+            said(0)
+        }
+        msi::FEATURE_COST => { let i = place(x, table(s, x, b"Feature"), a.t); if i == 0 { said(1606) } else { number(cost(s, x, i - 1) / 512) } }
+        // INSTALLSTATE_ABSENT and INSTALLSTATE_LOCAL can be chosen.
+        msi::VALID_STATES => { if place(x, table(s, x, b"Feature"), a.t) == 0 { said(1606) } else { number(1 << ABSENT as u32 | 1 << LOCAL as u32) } }
+        msi::INSTALL_LEVEL => { put_number(s, x, b"INSTALLLEVEL", a.a); if peek(x + X_FEATURES) != 0 { select(s, x); } said(0) }
+        msi::DISK_SPACE => said(0),
+        msi::FEATURE_INFO => {
+            let t = table(s, x, b"Feature");
+            let r = find(x, t, a.t);
+            if r == 0 { return Ok(said(1606)); }
+            let mut b = Buffer::new(s);
+            b.wide(cell_text(r, column(s, t, b"Title")));
+            b.unit(0);
+            b.wide(cell_text(r, column(s, t, b"Description")));
+            Reply { code: 0, n: cell_number(r, column(s, t, b"Attributes")) & 0x3F, m: 0, t: b.done(), r: 0 }
+        }
+        _ => said(msi::FAILED),
+    })
+}
+/// Chooses a feature's state, with its parents or its children, or all with the name ALL.
+pub fn set_feature<S: Sys>(s: &S, x: u64, name: Wide, state: u64) -> u64 {
+    let t = table(s, x, b"Feature");
+    let list = peek(x + X_FEATURES);
+    if list == 0 { return msi::FAILED; }
+    let one = place(x, t, name);
+    if one == 0 && !name.is(b"ALL") { return 1606; }
+    let state = if state == ABSENT { ABSENT } else { LOCAL };
+    for i in 0..count(t) {
+        if row(t, i) == 0 { continue; }
+        let f = list + F_SIZE * i;
+        let mut touched = one == 0 || i + 1 == one;
+        // Below it when it goes; above it when it comes.
+        let (mut from, to) = if state == ABSENT { (i + 1, one) } else { (one, i + 1) };
+        let mut depth = 0u64;
+        while !touched && from != 0 && depth < 32 { from = peek(list + F_SIZE * (from - 1) + F_PARENT); touched = from == to && from != 0; depth += 1; }
+        if touched && peek(f + F_LEVEL) != 0 { let had = peek(f + F_INSTALLED); poke(f + F_ACTION, if had == state || (state == ABSENT && had != LOCAL) { NO_STATE } else { state }); }
+    }
+    apply(s, x);
+    0
+}
+/// The bytes of a feature's files.
+pub fn cost<S: Sys>(s: &S, x: u64, feature: u64) -> u64 {
+    let (tf, tk, t) = (table(s, x, b"Feature"), table(s, x, b"FeatureComponents"), table(s, x, b"File"));
+    let key = db::cell(db::row(tf, feature), 0);
+    let mut n = 0u64;
+    if tk == 0 || t == 0 { return 0; }
+    let mut i = db::find(tk, 0, key, 0);
+    while i != 0 {
+        let k = db::cell(db::row(tk, i - 1), 1);
+        let mut j = db::find(t, 1, k, 0);
+        while j != 0 { n += cell_number(db::row(t, j - 1), 3); j = db::find(t, 1, k, j); }
+        i = db::find(tk, 0, key, i);
+    }
+    n
+}

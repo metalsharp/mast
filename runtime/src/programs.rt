@@ -1,0 +1,109 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Small programs of Windows that installers and other programs start: icacls.exe and taskkill.exe, by Microsoft's pages
+//! on them. As with cmd.exe the image has only an entry point, and the runtime is the program.
+
+use crate::effects::*;
+use crate::msi_db::NOTHING;
+use crate::msi_main::{command_line, word};
+use crate::object::{self, FILE};
+use crate::own::{Buffer, Wide, ascii, keep_wide};
+use crate::shellapi::{guest_alloc, guest_free};
+use crate::state::*;
+use crate::text;
+
+fn print<S: Sys>(s: &S, which: u64, w: Wide) {
+    let Ok(o) = object::get(s, s.p(STANDARD + 8 * which), FILE) else { return; };
+    let (at, n, _) = text::narrow(s, s.p(OUTPUT_PAGE), w, 63);
+    let _ = crate::file::write(s, o, at, n, None);
+}
+fn is(w: Wide, t: &[u8]) -> bool { w.count == t.len() as u64 && { let mut same = true; for i in 0..w.count { if text::lower(w.get(i)) != t[i as usize] as u64 { same = false; } } same } }
+
+/// icacls.exe. Partial: the names and rights are only looked at, as files in Mast have no lists of their own: all that a
+/// program makes belongs to the one user, who may do everything with it.
+pub fn IcaclsStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let line = keep_wide(command_line(s));
+    let (path, rest) = word(s, line);
+    if path.count == 0 || is(path, b"/?") {
+        print(s, 1, ascii(s, b"ICACLS name [/grant[:r] Sid:perm[...]] [/deny Sid:perm [...]] [/remove[:g|:d]] Sid[...]] [/inheritance:e|d|r] [/T] [/C] [/L] [/Q]\r\n"));
+        return crate::process::exit(s, 0);
+    }
+    let mut rest = rest;
+    let (mut quiet, mut any) = (false, false);
+    loop { let (w, more) = word(s, rest); if w.count == 0 { break; } any = true; if is(w, b"/q") { quiet = true; } rest = more; }
+    let full = crate::path::full(s, path);
+    let name = full.from(full.after_last(92));
+    let there = if name.find(42) < name.count || name.find(63) < name.count { crate::shellapi::names(s, full.first(full.count - name.count), name)?.1 } else if crate::k_files::get_attributes(s, full)? != 0xFFFFFFFF { 1 } else { 0 };
+    let mut b = Buffer::new(s);
+    if there == 0 {
+        b.wide(path);
+        b.ascii(b": The system cannot find the file specified.\r\n");
+        print(s, 2, b.done());
+        print(s, 1, ascii(s, b"Successfully processed 0 files; Failed processing 1 files\r\n"));
+        return crate::process::exit(s, 2);
+    }
+    if any && !quiet { b.ascii(b"processed file: "); b.wide(path); b.ascii(b"\r\n"); }
+    if !any { b.wide(path); b.ascii(b" BUILTIN\\Administrators:(F)\r\n\r\n"); }
+    b.ascii(b"Successfully processed ");
+    b.number(there, true);
+    b.ascii(b" files; Failed processing 0 files\r\n");
+    print(s, 1, b.done());
+    crate::process::exit(s, 0)
+}
+
+/// taskkill.exe: /IM name, /PID number, /F and /T. Partial: every process that goes, goes at once, as with /F, and /T
+/// takes only those that it finds by the same words.
+pub fn TaskkillStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let mut rest = keep_wide(command_line(s));
+    let (mut found, mut asked) = (0u64, false);
+    let mut missed = NOTHING;
+    let entry = guest_alloc(s, 568);
+    loop {
+        let (w, more) = word(s, rest);
+        if w.count == 0 { break; }
+        rest = more;
+        let (by_name, by_number) = (is(w, b"/im"), is(w, b"/pid"));
+        if !by_name && !by_number { continue; }
+        let (what, more) = word(s, rest);
+        rest = more;
+        asked = true;
+        let mut here = 0u64;
+        let h = crate::peers::CreateToolhelp32Snapshot(s, 2, 0)?;
+        s.w32(entry, 568)?;
+        let mut on = crate::peers::Process32FirstW(s, h, entry)? != 0;
+        while on {
+            let id = s.r32(entry + 8)?;
+            let name = s.wide(entry + 44)?;
+            let hit = if by_number { text::number(what, 10).0 == id } else if what.find(42) < what.count { crate::path::fits(name, what) } else { text::same(name, what) };
+            if hit && id != s.id() & !3 {
+                let p = crate::k_base::OpenProcess(s, 1, 0, id)?;
+                if p != 0 && crate::k_base::TerminateProcess(s, p, 1)? != 0 {
+                    here += 1;
+                    let mut b = Buffer::new(s);
+                    b.ascii(b"SUCCESS: The process \"");
+                    b.wide(name);
+                    b.ascii(b"\" with PID ");
+                    b.number(id, true);
+                    b.ascii(b" has been terminated.\r\n");
+                    print(s, 1, b.done());
+                }
+                if p != 0 { crate::k_files::CloseHandle(s, p)?; }
+            }
+            on = crate::peers::Process32NextW(s, h, entry)? != 0;
+        }
+        crate::k_files::CloseHandle(s, h)?;
+        found += here;
+        if here == 0 { missed = what; }
+    }
+    guest_free(s, entry);
+    if !asked { print(s, 2, ascii(s, b"ERROR: Invalid syntax. Neither /FI nor /PID nor /IM were specified.\r\nType \"TASKKILL /?\" for usage.\r\n")); return crate::process::exit(s, 1); }
+    if missed.count != 0 {
+        let mut b = Buffer::new(s);
+        b.ascii(b"ERROR: The process \"");
+        b.wide(missed);
+        b.ascii(b"\" not found.\r\n");
+        print(s, 2, b.done());
+    }
+    crate::process::exit(s, if found == 0 { 128 } else { 0 })
+}

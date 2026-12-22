@@ -1,0 +1,590 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! msi.dll's handles, records, databases and sessions. What concerns a database or a session is asked with an `Ask` and
+//! answered with a `Reply`: by this process, or by the one with the installation if this is a custom action's, see `msi_far`.
+
+use crate::effects::*;
+use crate::k_base::{maybe_narrow, maybe_wide};
+use crate::msi_db::{self as db, NOTHING, NULL_INTEGER};
+use crate::msi_rec as rec;
+use crate::msi_sql as sql;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
+use crate::state::*;
+use crate::text;
+
+pub const BAD_HANDLE: u64 = 6;
+pub const BAD_PARAMETER: u64 = 87;
+pub const MORE_DATA: u64 = 234;
+pub const NO_MORE: u64 = 259;
+pub const FAILED: u64 = 1627;
+
+// What the process keeps for all this.
+const M_HANDLES: u64 = 0;
+const M_LIMIT: u64 = 8;
+/// The last error as a record, or 0.
+pub const M_ERROR: u64 = 16;
+/// MsiSetInternalUI's level and window.
+pub const M_LEVEL: u64 = 24;
+pub const M_WINDOW: u64 = 32;
+/// MsiSetExternalUI's function, the messages it wants, its context, and how its text is: 0 wide, 1 narrow, 2 a record.
+pub const M_OUTSIDE: u64 = 40;
+pub const M_FILTER: u64 = 48;
+pub const M_CONTEXT: u64 = 56;
+pub const M_NARROW: u64 = 64;
+/// The log's file, as a handle and 1, and its modes.
+pub const M_LOG: u64 = 72;
+pub const M_LOG_MODE: u64 = 80;
+/// In a custom action's process: the handles of its pipe to the installation.
+pub const M_FAR_IN: u64 = 88;
+pub const M_FAR_OUT: u64 = 96;
+/// The session that runs now, for one inside it.
+pub const M_SESSION: u64 = 104;
+/// Packages whose restart was asked for.
+pub const M_RESTART: u64 = 112;
+const M_SIZE: u64 = 160;
+
+pub fn record_of<S: Sys>(s: &S) -> u64 {
+    if s.p(MSI) == 0 { let m = keep(M_SIZE); poke(m + M_LEVEL, 5); s.set_p(MSI, m); }
+    s.p(MSI)
+}
+
+// Handles: numbers from 1, each with its kind, an object, and the thread that made it.
+pub const DATABASE: u64 = 1;
+pub const VIEW: u64 = 2;
+pub const RECORD: u64 = 3;
+pub const SUMMARY: u64 = 4;
+pub const SESSION: u64 = 5;
+/// One of the installation's process; the object is its number there.
+pub const FAR: u64 = 0x100;
+const E_KIND: u64 = 0;
+const E_OBJECT: u64 = 8;
+const E_THREAD: u64 = 16;
+const E_SIZE: u64 = 24;
+
+pub fn open<S: Sys>(s: &S, kind: u64, object: u64) -> u64 {
+    let m = record_of(s);
+    let mut i = 0u64;
+    let had = peek(m + M_LIMIT);
+    while i < had && peek(peek(m + M_HANDLES) + E_SIZE * i) != 0 { i += 1; }
+    if i == had {
+        let more = if had == 0 { 64 } else { 2 * had };
+        let list = keep(E_SIZE * more);
+        copy(list, peek(m + M_HANDLES), E_SIZE * had);
+        if had != 0 { give_back(peek(m + M_HANDLES)); }
+        poke(m + M_HANDLES, list);
+        poke(m + M_LIMIT, more);
+    }
+    let e = peek(m + M_HANDLES) + E_SIZE * i;
+    poke(e + E_KIND, kind);
+    poke(e + E_OBJECT, object);
+    poke(e + E_THREAD, s.t(THREAD_ID));
+    i + 1
+}
+fn entry<S: Sys>(s: &S, h: u64) -> u64 {
+    let (m, h) = (record_of(s), h & 0xFFFFFFFF);
+    if h == 0 || h > peek(m + M_LIMIT) { return 0; }
+    let e = peek(m + M_HANDLES) + E_SIZE * (h - 1);
+    if peek(e) == 0 { 0 } else { e }
+}
+/// The object of a handle, if it is of this kind, or 0.
+pub fn object<S: Sys>(s: &S, h: u64, kind: u64) -> u64 { let e = entry(s, h); if e != 0 && peek(e) == kind { peek(e + E_OBJECT) } else { 0 } }
+fn kind_of<S: Sys>(s: &S, h: u64) -> u64 { let e = entry(s, h); if e == 0 { 0 } else { peek(e) } }
+pub fn close<S: Sys>(s: &S, h: u64) -> Result<bool, Fault> {
+    let e = entry(s, h);
+    if e == 0 { return Ok(false); }
+    let (kind, o) = (peek(e), peek(e + E_OBJECT));
+    fill(e, 0, E_SIZE);
+    match kind {
+        DATABASE => db::close(s, o),
+        VIEW => sql::free(s, o),
+        RECORD => rec::free(s, o),
+        SUMMARY => crate::msi_summary::free(s, o),
+        SESSION => crate::msi_run::closed(s, o)?,
+        _ => { if kind & FAR != 0 { let mut a = plain(CLOSE); a.h = o; crate::msi_far::ask(s, &a)?; } }
+    }
+    Ok(true)
+}
+/// MsiCloseHandle: 0 is no error.
+pub fn MsiCloseHandle<S: Sys>(s: &S, h: u64) -> Answer { if h & 0xFFFFFFFF == 0 || close(s, h)? { Ok(0) } else { Ok(BAD_HANDLE) } }
+pub fn MsiCloseAllHandles<S: Sys>(s: &S) -> Answer {
+    let mut n = 0u64;
+    for h in 1..peek(record_of(s) + M_LIMIT) + 1 { let e = entry(s, h); if e != 0 && peek(e + E_THREAD) == s.t(THREAD_ID) && close(s, h)? { n += 1; } }
+    Ok(n)
+}
+
+// Questions.
+
+pub struct Ask { pub op: u64, pub h: u64, pub a: u64, pub b: u64, pub t: Wide, pub u: Wide, pub r: u64 }
+pub struct Reply { pub code: u64, pub n: u64, pub m: u64, pub t: Wide, pub r: u64 }
+pub fn plain(op: u64) -> Ask { Ask { op, h: 0, a: 0, b: 0, t: NOTHING, u: NOTHING, r: 0 } }
+pub fn said(code: u64) -> Reply { Reply { code, n: 0, m: 0, t: NOTHING, r: 0 } }
+pub fn number(n: u64) -> Reply { Reply { code: 0, n, m: 0, t: NOTHING, r: 0 } }
+pub fn words(t: Wide) -> Reply { Reply { code: 0, n: 0, m: 0, t, r: 0 } }
+
+pub const CLOSE: u64 = 1;
+pub const OPEN_VIEW: u64 = 2;
+pub const EXECUTE: u64 = 3;
+pub const FETCH: u64 = 4;
+pub const VIEW_CLOSE: u64 = 5;
+pub const MODIFY: u64 = 6;
+pub const COLUMNS: u64 = 7;
+pub const PRIMARY_KEYS: u64 = 8;
+pub const IS_PERSISTENT: u64 = 9;
+pub const COMMIT: u64 = 10;
+pub const DATABASE_STATE: u64 = 11;
+pub const SUMMARY_OPEN: u64 = 12;
+pub const SUMMARY_GET: u64 = 13;
+pub const SUMMARY_COUNT: u64 = 14;
+pub const SUMMARY_SET: u64 = 15;
+pub const SUMMARY_KEEP: u64 = 16;
+/// From here on they are of sessions, which `msi_run` answers.
+pub const OF_SESSION: u64 = 32;
+pub const GET_PROPERTY: u64 = 32;
+pub const SET_PROPERTY: u64 = 33;
+pub const ACTIVE_DATABASE: u64 = 34;
+pub const DO_ACTION: u64 = 35;
+pub const SEQUENCE: u64 = 36;
+pub const MESSAGE: u64 = 37;
+pub const EVALUATE: u64 = 38;
+pub const FORMAT: u64 = 39;
+pub const LANGUAGE: u64 = 40;
+pub const GET_MODE: u64 = 41;
+pub const SET_MODE: u64 = 42;
+pub const SOURCE_PATH: u64 = 43;
+pub const TARGET_PATH: u64 = 44;
+pub const SET_TARGET_PATH: u64 = 45;
+pub const FEATURE_STATE: u64 = 46;
+pub const SET_FEATURE_STATE: u64 = 47;
+pub const COMPONENT_STATE: u64 = 48;
+pub const SET_COMPONENT_STATE: u64 = 49;
+pub const FEATURE_COST: u64 = 50;
+pub const VALID_STATES: u64 = 51;
+pub const INSTALL_LEVEL: u64 = 52;
+pub const DISK_SPACE: u64 = 53;
+pub const FEATURE_INFO: u64 = 54;
+
+/// Asks it of whoever has the handle.
+pub fn ask<S: Sys>(s: &S, kind: u64, a: &mut Ask) -> Result<Reply, Fault> {
+    let e = entry(s, a.h);
+    if e != 0 && peek(e) == kind | FAR { a.h = peek(e + E_OBJECT); return crate::msi_far::ask(s, a); }
+    perform(s, a)
+}
+/// A handle that a question gave: the same here, or one that stands for that of the other process.
+fn wrapped<S: Sys>(s: &S, of: u64, kind: u64, n: u64) -> u64 { let e = entry(s, of); if e != 0 && peek(e) & FAR != 0 { open(s, kind | FAR, n) } else { n } }
+
+/// Answers one.
+pub fn perform<S: Sys>(s: &S, a: &Ask) -> Result<Reply, Fault> {
+    if a.op >= OF_SESSION { return crate::msi_run::perform(s, a); }
+    Ok(match a.op {
+        CLOSE => { if close(s, a.h)? { said(0) } else { said(BAD_HANDLE) } }
+        OPEN_VIEW => {
+            let d = object(s, a.h, DATABASE);
+            if d == 0 { return Ok(said(BAD_HANDLE)); }
+            match sql::prepare(s, d, a.t) { Ok(q) => number(open(s, VIEW, q)), Err(e) => { trouble(s, 2202, a.t); said(e) } }
+        }
+        EXECUTE => { let q = object(s, a.h, VIEW); if q == 0 { said(BAD_HANDLE) } else { said(sql::execute(s, q, a.r)) } }
+        FETCH => {
+            let q = object(s, a.h, VIEW);
+            if q == 0 { return Ok(said(BAD_HANDLE)); }
+            let r = sql::fetch(s, q);
+            if r == 0 { said(NO_MORE) } else { Reply { code: 0, n: 0, m: 0, t: NOTHING, r } }
+        }
+        VIEW_CLOSE => { let q = object(s, a.h, VIEW); if q == 0 { said(BAD_HANDLE) } else { poke(q + sql::Q_AT, 0); said(0) } }
+        MODIFY => { let q = object(s, a.h, VIEW); if q == 0 { said(BAD_HANDLE) } else { let code = sql::modify(s, q, a.a, a.r); Reply { code, n: 0, m: 0, t: NOTHING, r: if signed32(a.a) == 0xFFFFFFFFFFFFFFFF || a.a == 0 { a.r } else { 0 } } } }
+        COLUMNS => {
+            let q = object(s, a.h, VIEW);
+            if q == 0 { return Ok(said(BAD_HANDLE)); }
+            if a.a > 1 { return Ok(said(BAD_PARAMETER)); }
+            Reply { code: 0, n: 0, m: 0, t: NOTHING, r: sql::columns(s, q, a.a == 1) }
+        }
+        PRIMARY_KEYS | IS_PERSISTENT => {
+            let d = object(s, a.h, DATABASE);
+            if d == 0 { return Ok(if a.op == IS_PERSISTENT { number(4) } else { said(BAD_HANDLE) }); }
+            let t = db::table(s, d, a.t);
+            if a.op == IS_PERSISTENT { return Ok(number(if t == 0 { 2 } else if peek(t + db::T_TEMPORARY) != 0 { 0 } else { 1 })); }
+            if t == 0 { return Ok(said(1615)); }
+            Reply { code: 0, n: 0, m: 0, t: NOTHING, r: sql::keys(s, t) }
+        }
+        COMMIT => {
+            let d = object(s, a.h, DATABASE);
+            if d == 0 { return Ok(said(BAD_HANDLE)); }
+            // One that is only read has nothing to write.
+            said(if peek(d + db::D_MODE) == 0 || db::commit(s, d) { 0 } else { FAILED })
+        }
+        // MSIDBSTATE_READ 0 and MSIDBSTATE_WRITE 1; an invalid handle is -1.
+        DATABASE_STATE => { let d = object(s, a.h, DATABASE); number(if d == 0 { 0xFFFFFFFF } else if peek(d + db::D_MODE) == 0 { 0 } else { 1 }) }
+        SUMMARY_OPEN => {
+            let d = object(s, a.h, DATABASE);
+            let o = if d != 0 { crate::msi_summary::of(s, d) } else if a.t.count != 0 {
+                match db::open(s, a.t, if a.a == 0 { 0 } else { 2 }) { Ok(d) => { let o = crate::msi_summary::of(s, d); db::close(s, d); o } Err(e) => return Ok(said(e)) }
+            } else { return Ok(said(BAD_HANDLE)) };
+            crate::msi_summary::set_room(o, a.a);
+            number(open(s, SUMMARY, o))
+        }
+        SUMMARY_GET => { let o = object(s, a.h, SUMMARY); if o == 0 { said(BAD_HANDLE) } else { crate::msi_summary::get(s, o, a.a) } }
+        SUMMARY_COUNT => { let o = object(s, a.h, SUMMARY); if o == 0 { said(BAD_HANDLE) } else { number(crate::msi_summary::count(o)) } }
+        SUMMARY_SET => { let o = object(s, a.h, SUMMARY); if o == 0 { said(BAD_HANDLE) } else { said(crate::msi_summary::set(s, o, a.a, a.b, a.r)) } }
+        SUMMARY_KEEP => { let o = object(s, a.h, SUMMARY); if o == 0 { said(BAD_HANDLE) } else { said(crate::msi_summary::persist(s, o)) } }
+        _ => said(FAILED),
+    })
+}
+/// The record of MsiGetLastErrorRecord: an error's number and a text.
+pub fn trouble<S: Sys>(s: &S, error: u64, w: Wide) {
+    let m = record_of(s);
+    if peek(m + M_ERROR) != 0 { rec::free(s, peek(m + M_ERROR)); }
+    let r = rec::new(3);
+    rec::set_number(s, r, 1, error);
+    rec::set_text(s, r, 3, w);
+    poke(m + M_ERROR, r);
+}
+pub fn MsiGetLastErrorRecord<S: Sys>(s: &S) -> Answer { let m = record_of(s); let r = peek(m + M_ERROR); poke(m + M_ERROR, 0); Ok(if r == 0 { 0 } else { open(s, RECORD, r) }) }
+
+// Texts of the program's.
+
+pub fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+/// Gives a text as all these functions do: `size` has the room with the zero, and gets the length without it. Without a
+/// buffer only the length is told, and what doesn't fit is cut off and ERROR_MORE_DATA.
+pub fn give_text<S: Sys>(s: &S, w: Wide, to: u64, size: u64, narrow: bool) -> Answer {
+    if size == 0 { return Ok(if to == 0 { 0 } else { BAD_PARAMETER }); }
+    let room = s.r32(size)?;
+    let (at, n, unit) = if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); (at, n, 1) } else { (w.at, w.count, 2) };
+    s.w32(size, n)?;
+    if to == 0 { return Ok(0); }
+    let fits = room > n;
+    if room != 0 {
+        let k = if fits { n } else { room - 1 };
+        s.give(to, at, unit * k)?;
+        if narrow { s.w8(to + k, 0)?; } else { s.w16(to + 2 * k, 0)?; }
+    }
+    Ok(if fits { 0 } else { MORE_DATA })
+}
+/// Reads a text that such a function gave, of an ask with `a`.
+fn asked_text<S: Sys>(s: &S, kind: u64, a: &mut Ask, to: u64, size: u64, narrow: bool) -> Answer {
+    let r = ask(s, kind, a)?;
+    if r.code != 0 { return Ok(r.code); }
+    give_text(s, r.t, to, size, narrow)
+}
+
+// Databases.
+
+fn open_database<S: Sys>(s: &S, path: u64, persist: u64, out: u64, narrow: bool) -> Answer {
+    if path == 0 || out == 0 { return Ok(BAD_PARAMETER); }
+    s.span(out, 4, WRITE)?;
+    let w = text_in(s, path, narrow)?;
+    // MSIDBOPEN_ values, with 32 for a patch; else the path of a new file for what is committed.
+    let mode = if persist < 0x10000 { persist & 15 } else { 1 };
+    if mode > 4 { return Ok(BAD_PARAMETER); }
+    let full = crate::path::full(s, w);
+    let d = if mode >= 3 { db::create(full, mode) } else { match db::open(s, full, mode) { Ok(d) => d, Err(e) => return Ok(e) } };
+    if persist >= 0x10000 {
+        let k = crate::own::keep_wide(crate::path::full(s, text_in(s, persist, narrow)?));
+        poke(d + db::D_OUT, k.at);
+        poke(d + db::D_OUT + 8, k.count);
+    }
+    s.w32(out, open(s, DATABASE, d))?;
+    Ok(0)
+}
+pub fn MsiOpenDatabaseW<S: Sys>(s: &S, path: u64, persist: u64, out: u64) -> Answer { open_database(s, path, persist, out, false) }
+pub fn MsiOpenDatabaseA<S: Sys>(s: &S, path: u64, persist: u64, out: u64) -> Answer { open_database(s, path, persist, out, true) }
+pub fn MsiDatabaseCommit<S: Sys>(s: &S, h: u64) -> Answer { let mut a = plain(COMMIT); a.h = h; Ok(ask(s, DATABASE, &mut a)?.code) }
+pub fn MsiGetDatabaseState<S: Sys>(s: &S, h: u64) -> Answer { let mut a = plain(DATABASE_STATE); a.h = h; Ok(ask(s, DATABASE, &mut a)?.n) }
+fn open_view<S: Sys>(s: &S, h: u64, w: Wide, out: u64) -> Answer {
+    if out == 0 { return Ok(BAD_PARAMETER); }
+    let mut a = plain(OPEN_VIEW);
+    a.h = h;
+    a.t = w;
+    let r = ask(s, DATABASE, &mut a)?;
+    if r.code == 0 { s.w32(out, wrapped(s, h, VIEW, r.n))?; }
+    Ok(r.code)
+}
+pub fn MsiDatabaseOpenViewW<S: Sys>(s: &S, h: u64, query: u64, out: u64) -> Answer { let w = text_in(s, query, false)?; open_view(s, h, w, out) }
+pub fn MsiDatabaseOpenViewA<S: Sys>(s: &S, h: u64, query: u64, out: u64) -> Answer { let w = text_in(s, query, true)?; open_view(s, h, w, out) }
+pub fn MsiViewExecute<S: Sys>(s: &S, h: u64, r: u64) -> Answer {
+    let mut a = plain(EXECUTE);
+    a.h = h;
+    if r & 0xFFFFFFFF != 0 { a.r = object(s, r, RECORD); if a.r == 0 { return Ok(BAD_HANDLE); } }
+    Ok(ask(s, VIEW, &mut a)?.code)
+}
+/// Asks for a record and gives its handle.
+fn asked_record<S: Sys>(s: &S, kind: u64, a: &mut Ask, out: u64) -> Answer {
+    if out == 0 { return Ok(BAD_PARAMETER); }
+    s.span(out, 4, WRITE)?;
+    let r = ask(s, kind, a)?;
+    s.w32(out, if r.code == 0 { open(s, RECORD, r.r) } else { 0 })?;
+    Ok(r.code)
+}
+pub fn MsiViewFetch<S: Sys>(s: &S, h: u64, out: u64) -> Answer { let mut a = plain(FETCH); a.h = h; asked_record(s, VIEW, &mut a, out) }
+pub fn MsiViewClose<S: Sys>(s: &S, h: u64) -> Answer { let mut a = plain(VIEW_CLOSE); a.h = h; Ok(ask(s, VIEW, &mut a)?.code) }
+/// MsiViewModify. Partial: MSIMODIFY_VALIDATE and its like find nothing wrong.
+pub fn MsiViewModify<S: Sys>(s: &S, h: u64, mode: u64, r: u64) -> Answer {
+    let mut a = plain(MODIFY);
+    a.h = h;
+    a.a = mode & 0xFFFFFFFF;
+    a.r = object(s, r, RECORD);
+    if a.r == 0 { return Ok(BAD_HANDLE); }
+    Ok(ask(s, VIEW, &mut a)?.code)
+}
+pub fn MsiViewGetColumnInfo<S: Sys>(s: &S, h: u64, what: u64, out: u64) -> Answer { let mut a = plain(COLUMNS); a.h = h; a.a = what & 0xFFFFFFFF; asked_record(s, VIEW, &mut a, out) }
+/// MsiViewGetError: MSIDBERROR_NOERROR, since nothing is validated.
+pub fn MsiViewGetErrorW<S: Sys>(s: &S, _h: u64, to: u64, size: u64) -> Answer { give_text(s, NOTHING, to, size, false)?; Ok(0) }
+pub fn MsiViewGetErrorA<S: Sys>(s: &S, _h: u64, to: u64, size: u64) -> Answer { give_text(s, NOTHING, to, size, true)?; Ok(0) }
+fn primary_keys<S: Sys>(s: &S, h: u64, w: Wide, out: u64) -> Answer { let mut a = plain(PRIMARY_KEYS); a.h = h; a.t = w; asked_record(s, DATABASE, &mut a, out) }
+pub fn MsiDatabaseGetPrimaryKeysW<S: Sys>(s: &S, h: u64, table: u64, out: u64) -> Answer { let w = text_in(s, table, false)?; primary_keys(s, h, w, out) }
+pub fn MsiDatabaseGetPrimaryKeysA<S: Sys>(s: &S, h: u64, table: u64, out: u64) -> Answer { let w = text_in(s, table, true)?; primary_keys(s, h, w, out) }
+fn persistent<S: Sys>(s: &S, h: u64, w: Wide) -> Answer { let mut a = plain(IS_PERSISTENT); a.h = h; a.t = w; Ok(ask(s, DATABASE, &mut a)?.n) }
+pub fn MsiDatabaseIsTablePersistentW<S: Sys>(s: &S, h: u64, table: u64) -> Answer { let w = text_in(s, table, false)?; persistent(s, h, w) }
+pub fn MsiDatabaseIsTablePersistentA<S: Sys>(s: &S, h: u64, table: u64) -> Answer { let w = text_in(s, table, true)?; persistent(s, h, w) }
+
+// Records.
+
+pub fn MsiCreateRecord<S: Sys>(s: &S, count: u64) -> Answer { let n = count & 0xFFFFFFFF; if n > 0xFFFF { return Ok(0); } Ok(open(s, RECORD, rec::new(n))) }
+pub fn MsiRecordClearData<S: Sys>(s: &S, h: u64) -> Answer { let r = object(s, h, RECORD); if r == 0 { return Ok(BAD_HANDLE); } for i in 0..rec::count(r) + 1 { rec::clear(s, r, i); } Ok(0) }
+pub fn MsiRecordGetFieldCount<S: Sys>(s: &S, h: u64) -> Answer { let r = object(s, h, RECORD); Ok(if r == 0 { 0xFFFFFFFF } else { rec::count(r) }) }
+pub fn MsiRecordDataSize<S: Sys>(s: &S, h: u64, i: u64) -> Answer { let r = object(s, h, RECORD); Ok(if r == 0 { 0 } else { rec::size(r, i & 0xFFFFFFFF) }) }
+pub fn MsiRecordIsNull<S: Sys>(s: &S, h: u64, i: u64) -> Answer { let r = object(s, h, RECORD); Ok(if r == 0 || rec::kind(r, i & 0xFFFFFFFF) != rec::EMPTY { 0 } else { 1 }) }
+pub fn MsiRecordGetInteger<S: Sys>(s: &S, h: u64, i: u64) -> Answer { let r = object(s, h, RECORD); Ok(if r == 0 { NULL_INTEGER } else { rec::number(r, i & 0xFFFFFFFF) & 0xFFFFFFFF }) }
+pub fn MsiRecordSetInteger<S: Sys>(s: &S, h: u64, i: u64, v: u64) -> Answer {
+    let (r, i) = (object(s, h, RECORD), i & 0xFFFFFFFF);
+    if r == 0 { return Ok(BAD_HANDLE); }
+    if i > rec::count(r) { return Ok(BAD_PARAMETER); }
+    rec::set_number(s, r, i, v);
+    Ok(0)
+}
+fn record_text<S: Sys>(s: &S, h: u64, i: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    let r = object(s, h, RECORD);
+    if r == 0 { return Ok(BAD_HANDLE); }
+    // A stream is no text.
+    if rec::kind(r, i & 0xFFFFFFFF) == rec::STREAM { return Ok(1804); }
+    give_text(s, rec::text_of(s, r, i & 0xFFFFFFFF), to, size, narrow)
+}
+pub fn MsiRecordGetStringW<S: Sys>(s: &S, h: u64, i: u64, to: u64, size: u64) -> Answer { record_text(s, h, i, to, size, false) }
+pub fn MsiRecordGetStringA<S: Sys>(s: &S, h: u64, i: u64, to: u64, size: u64) -> Answer { record_text(s, h, i, to, size, true) }
+fn set_text<S: Sys>(s: &S, h: u64, i: u64, w: Wide) -> Answer {
+    let (r, i) = (object(s, h, RECORD), i & 0xFFFFFFFF);
+    if r == 0 { return Ok(BAD_HANDLE); }
+    if i > rec::count(r) { return Ok(BAD_PARAMETER); }
+    rec::set_text(s, r, i, w);
+    Ok(0)
+}
+pub fn MsiRecordSetStringW<S: Sys>(s: &S, h: u64, i: u64, at: u64) -> Answer { let w = text_in(s, at, false)?; set_text(s, h, i, w) }
+pub fn MsiRecordSetStringA<S: Sys>(s: &S, h: u64, i: u64, at: u64) -> Answer { let w = text_in(s, at, true)?; set_text(s, h, i, w) }
+fn set_stream<S: Sys>(s: &S, h: u64, i: u64, path: Wide) -> Answer {
+    let (r, i) = (object(s, h, RECORD), i & 0xFFFFFFFF);
+    if r == 0 { return Ok(BAD_HANDLE); }
+    // Without a path the stream goes back to its beginning.
+    if path.count == 0 { let p = rec::reader(r, i); if p == 0 { return Ok(BAD_PARAMETER); } db::reader_go(p, 0); return Ok(0); }
+    if i > rec::count(r) { return Ok(BAD_PARAMETER); }
+    match db::read_file(s, path) { Some((at, n)) => { rec::set_bytes(s, r, i, at, n); Ok(0) } None => Ok(1006) }
+}
+pub fn MsiRecordSetStreamW<S: Sys>(s: &S, h: u64, i: u64, path: u64) -> Answer { let w = text_in(s, path, false)?; set_stream(s, h, i, w) }
+pub fn MsiRecordSetStreamA<S: Sys>(s: &S, h: u64, i: u64, path: u64) -> Answer { let w = text_in(s, path, true)?; set_stream(s, h, i, w) }
+/// MsiRecordReadStream: without a buffer it tells how much is left.
+pub fn MsiRecordReadStream<S: Sys>(s: &S, h: u64, i: u64, to: u64, size: u64) -> Answer {
+    let r = object(s, h, RECORD);
+    if r == 0 { return Ok(BAD_HANDLE); }
+    if size == 0 { return Ok(BAD_PARAMETER); }
+    let p = rec::reader(r, i & 0xFFFFFFFF);
+    if p == 0 { return Ok(1804); }
+    let count = s.r32(size)?;
+    if to == 0 { s.w32(size, db::reader_size(p) - least(db::reader_size(p), db::reader_at(p)))?; return Ok(0); }
+    let at = s.span(to, count, WRITE)?;
+    let n = db::read(s, p, at, count);
+    s.w32(size, n)?;
+    Ok(0)
+}
+
+// Summary information.
+
+fn summary<S: Sys>(s: &S, h: u64, path: Wide, updates: u64, out: u64) -> Answer {
+    if out == 0 { return Ok(BAD_PARAMETER); }
+    let mut a = plain(SUMMARY_OPEN);
+    a.h = h;
+    a.t = if h & 0xFFFFFFFF == 0 { crate::path::full(s, path) } else { NOTHING };
+    a.a = updates & 0xFFFFFFFF;
+    let r = ask(s, DATABASE, &mut a)?;
+    if r.code == 0 { s.w32(out, wrapped(s, h, SUMMARY, r.n))?; }
+    Ok(r.code)
+}
+pub fn MsiGetSummaryInformationW<S: Sys>(s: &S, h: u64, path: u64, updates: u64, out: u64) -> Answer { let w = text_in(s, path, false)?; summary(s, h, w, updates, out) }
+pub fn MsiGetSummaryInformationA<S: Sys>(s: &S, h: u64, path: u64, updates: u64, out: u64) -> Answer { let w = text_in(s, path, true)?; summary(s, h, w, updates, out) }
+pub fn MsiSummaryInfoGetPropertyCount<S: Sys>(s: &S, h: u64, out: u64) -> Answer {
+    let mut a = plain(SUMMARY_COUNT);
+    a.h = h;
+    let r = ask(s, SUMMARY, &mut a)?;
+    if r.code == 0 { s.want32(out, r.n)?; }
+    Ok(r.code)
+}
+fn summary_get<S: Sys>(s: &S, h: u64, property: u64, kind: u64, number: u64, time: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    let mut a = plain(SUMMARY_GET);
+    a.h = h;
+    a.a = property & 0xFFFFFFFF;
+    let r = ask(s, SUMMARY, &mut a)?;
+    if r.code != 0 { return Ok(r.code); }
+    s.want32(kind, r.n)?;
+    if r.n == 2 || r.n == 3 { s.want32(number, r.m)?; }
+    // A FILETIME is aligned to 4 bytes only.
+    if r.n == 64 && time != 0 { s.w32(time, r.m & 0xFFFFFFFF)?; s.w32(time + 4, r.m >> 32)?; }
+    if r.n == 30 { return give_text(s, r.t, to, size, narrow); }
+    Ok(0)
+}
+pub fn MsiSummaryInfoGetPropertyW<S: Sys>(s: &S, h: u64, property: u64, kind: u64, number: u64, time: u64, to: u64, size: u64) -> Answer { summary_get(s, h, property, kind, number, time, to, size, false) }
+pub fn MsiSummaryInfoGetPropertyA<S: Sys>(s: &S, h: u64, property: u64, kind: u64, number: u64, time: u64, to: u64, size: u64) -> Answer { summary_get(s, h, property, kind, number, time, to, size, true) }
+fn summary_set<S: Sys>(s: &S, h: u64, property: u64, kind: u64, number: u64, time: u64, value: Wide) -> Answer {
+    let kind = kind & 0xFFFFFFFF;
+    let mut a = plain(SUMMARY_SET);
+    a.h = h;
+    a.a = (property & 0xFFFFFFFF) | kind << 32;
+    a.b = if kind == 64 { if time == 0 { return Ok(BAD_PARAMETER); } s.r32(time)? | s.r32(time + 4)? << 32 } else { number & 0xFFFFFFFF };
+    let r = rec::new(1);
+    rec::set_text(s, r, 1, value);
+    a.r = r;
+    let code = ask(s, SUMMARY, &mut a)?.code;
+    rec::free(s, r);
+    Ok(code)
+}
+pub fn MsiSummaryInfoSetPropertyW<S: Sys>(s: &S, h: u64, property: u64, kind: u64, number: u64, time: u64, value: u64) -> Answer { let w = text_in(s, value, false)?; summary_set(s, h, property, kind, number, time, w) }
+pub fn MsiSummaryInfoSetPropertyA<S: Sys>(s: &S, h: u64, property: u64, kind: u64, number: u64, time: u64, value: u64) -> Answer { let w = text_in(s, value, true)?; summary_set(s, h, property, kind, number, time, w) }
+pub fn MsiSummaryInfoPersist<S: Sys>(s: &S, h: u64) -> Answer { let mut a = plain(SUMMARY_KEEP); a.h = h; Ok(ask(s, SUMMARY, &mut a)?.code) }
+
+// Sessions.
+
+fn of_session<S: Sys>(s: &S, op: u64, h: u64, t: Wide, u: Wide, a: u64) -> Result<Reply, Fault> {
+    let mut q = plain(op);
+    q.h = h;
+    q.t = t;
+    q.u = u;
+    q.a = a;
+    ask(s, SESSION, &mut q)
+}
+fn session_text<S: Sys>(s: &S, op: u64, h: u64, name: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    if name == 0 { return Ok(BAD_PARAMETER); }
+    let w = text_in(s, name, narrow)?;
+    let r = of_session(s, op, h, w, NOTHING, 0)?;
+    if r.code != 0 { return Ok(r.code); }
+    give_text(s, r.t, to, size, narrow)
+}
+pub fn MsiGetPropertyW<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { session_text(s, GET_PROPERTY, h, name, to, size, false) }
+pub fn MsiGetPropertyA<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { session_text(s, GET_PROPERTY, h, name, to, size, true) }
+pub fn MsiGetTargetPathW<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { session_text(s, TARGET_PATH, h, name, to, size, false) }
+pub fn MsiGetTargetPathA<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { session_text(s, TARGET_PATH, h, name, to, size, true) }
+pub fn MsiGetSourcePathW<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { session_text(s, SOURCE_PATH, h, name, to, size, false) }
+pub fn MsiGetSourcePathA<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { session_text(s, SOURCE_PATH, h, name, to, size, true) }
+fn two_texts<S: Sys>(s: &S, op: u64, h: u64, name: u64, value: u64, narrow: bool) -> Answer {
+    if name == 0 { return Ok(BAD_PARAMETER); }
+    let (n, v) = (text_in(s, name, narrow)?, text_in(s, value, narrow)?);
+    Ok(of_session(s, op, h, n, v, 0)?.code)
+}
+pub fn MsiSetPropertyW<S: Sys>(s: &S, h: u64, name: u64, value: u64) -> Answer { two_texts(s, SET_PROPERTY, h, name, value, false) }
+pub fn MsiSetPropertyA<S: Sys>(s: &S, h: u64, name: u64, value: u64) -> Answer { two_texts(s, SET_PROPERTY, h, name, value, true) }
+pub fn MsiSetTargetPathW<S: Sys>(s: &S, h: u64, name: u64, value: u64) -> Answer { two_texts(s, SET_TARGET_PATH, h, name, value, false) }
+pub fn MsiSetTargetPathA<S: Sys>(s: &S, h: u64, name: u64, value: u64) -> Answer { two_texts(s, SET_TARGET_PATH, h, name, value, true) }
+pub fn MsiGetActiveDatabase<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = of_session(s, ACTIVE_DATABASE, h, NOTHING, NOTHING, 0)?;
+    Ok(if r.code != 0 { 0 } else { wrapped(s, h, DATABASE, r.n) })
+}
+fn named<S: Sys>(s: &S, op: u64, h: u64, name: u64, a: u64, narrow: bool) -> Answer { let w = text_in(s, name, narrow)?; Ok(of_session(s, op, h, w, NOTHING, a)?.code) }
+pub fn MsiDoActionW<S: Sys>(s: &S, h: u64, name: u64) -> Answer { named(s, DO_ACTION, h, name, 0, false) }
+pub fn MsiDoActionA<S: Sys>(s: &S, h: u64, name: u64) -> Answer { named(s, DO_ACTION, h, name, 0, true) }
+pub fn MsiSequenceW<S: Sys>(s: &S, h: u64, table: u64, _mode: u64) -> Answer { named(s, SEQUENCE, h, table, 0, false) }
+pub fn MsiSequenceA<S: Sys>(s: &S, h: u64, table: u64, _mode: u64) -> Answer { named(s, SEQUENCE, h, table, 0, true) }
+/// MsiEvaluateCondition: MSICONDITION_FALSE 0, TRUE 1, NONE 2 and ERROR 3.
+pub fn MsiEvaluateConditionW<S: Sys>(s: &S, h: u64, at: u64) -> Answer { let w = text_in(s, at, false)?; let r = of_session(s, EVALUATE, h, w, NOTHING, 0)?; Ok(if r.code != 0 { 3 } else { r.n }) }
+pub fn MsiEvaluateConditionA<S: Sys>(s: &S, h: u64, at: u64) -> Answer { let w = text_in(s, at, true)?; let r = of_session(s, EVALUATE, h, w, NOTHING, 0)?; Ok(if r.code != 0 { 3 } else { r.n }) }
+/// MsiProcessMessage: what the user pressed, 0 if nobody did anything about it, and -1 for an error.
+pub fn MsiProcessMessage<S: Sys>(s: &S, h: u64, kind: u64, r: u64) -> Answer {
+    let mut a = plain(MESSAGE);
+    a.h = h;
+    a.a = kind & 0xFFFFFFFF;
+    a.r = object(s, r, RECORD);
+    if a.r == 0 { return Ok(0xFFFFFFFF); }
+    let r = ask(s, SESSION, &mut a)?;
+    Ok(if r.code != 0 { 0xFFFFFFFF } else { r.n })
+}
+fn format<S: Sys>(s: &S, h: u64, r: u64, to: u64, size: u64, narrow: bool) -> Answer {
+    let o = object(s, r, RECORD);
+    if o == 0 { return Ok(BAD_HANDLE); }
+    // Without a session no properties are known.
+    if h & 0xFFFFFFFF == 0 { let w = crate::msi_format::record(s, 0, o)?; return give_text(s, w, to, size, narrow); }
+    let mut a = plain(FORMAT);
+    a.h = h;
+    a.r = o;
+    asked_text(s, SESSION, &mut a, to, size, narrow)
+}
+pub fn MsiFormatRecordW<S: Sys>(s: &S, h: u64, r: u64, to: u64, size: u64) -> Answer { format(s, h, r, to, size, false) }
+pub fn MsiFormatRecordA<S: Sys>(s: &S, h: u64, r: u64, to: u64, size: u64) -> Answer { format(s, h, r, to, size, true) }
+pub fn MsiGetLanguage<S: Sys>(s: &S, h: u64) -> Answer { let r = of_session(s, LANGUAGE, h, NOTHING, NOTHING, 0)?; Ok(if r.code != 0 { BAD_HANDLE } else { r.n }) }
+pub fn MsiGetMode<S: Sys>(s: &S, h: u64, mode: u64) -> Answer { Ok(of_session(s, GET_MODE, h, NOTHING, NOTHING, mode & 0xFFFFFFFF)?.n) }
+pub fn MsiSetMode<S: Sys>(s: &S, h: u64, mode: u64, on: u64) -> Answer { Ok(of_session(s, SET_MODE, h, NOTHING, NOTHING, (mode & 0xFFFFFFFF) | if on & 0xFFFFFFFF != 0 { 1 << 32 } else { 0 })?.code) }
+pub fn MsiSetInstallLevel<S: Sys>(s: &S, h: u64, level: u64) -> Answer { Ok(of_session(s, INSTALL_LEVEL, h, NOTHING, NOTHING, level & 0xFFFFFFFF)?.code) }
+pub fn MsiVerifyDiskSpace<S: Sys>(s: &S, h: u64) -> Answer { Ok(of_session(s, DISK_SPACE, h, NOTHING, NOTHING, 0)?.code) }
+fn state<S: Sys>(s: &S, op: u64, h: u64, name: u64, installed: u64, action: u64, narrow: bool) -> Answer {
+    let w = text_in(s, name, narrow)?;
+    let r = of_session(s, op, h, w, NOTHING, 0)?;
+    if r.code == 0 { s.want32(installed, r.n)?; s.want32(action, r.m)?; }
+    Ok(r.code)
+}
+pub fn MsiGetFeatureStateW<S: Sys>(s: &S, h: u64, name: u64, installed: u64, action: u64) -> Answer { state(s, FEATURE_STATE, h, name, installed, action, false) }
+pub fn MsiGetFeatureStateA<S: Sys>(s: &S, h: u64, name: u64, installed: u64, action: u64) -> Answer { state(s, FEATURE_STATE, h, name, installed, action, true) }
+pub fn MsiGetComponentStateW<S: Sys>(s: &S, h: u64, name: u64, installed: u64, action: u64) -> Answer { state(s, COMPONENT_STATE, h, name, installed, action, false) }
+pub fn MsiGetComponentStateA<S: Sys>(s: &S, h: u64, name: u64, installed: u64, action: u64) -> Answer { state(s, COMPONENT_STATE, h, name, installed, action, true) }
+pub fn MsiSetFeatureStateW<S: Sys>(s: &S, h: u64, name: u64, to: u64) -> Answer { named(s, SET_FEATURE_STATE, h, name, to & 0xFFFFFFFF, false) }
+pub fn MsiSetFeatureStateA<S: Sys>(s: &S, h: u64, name: u64, to: u64) -> Answer { named(s, SET_FEATURE_STATE, h, name, to & 0xFFFFFFFF, true) }
+pub fn MsiSetComponentStateW<S: Sys>(s: &S, h: u64, name: u64, to: u64) -> Answer { named(s, SET_COMPONENT_STATE, h, name, to & 0xFFFFFFFF, false) }
+pub fn MsiSetComponentStateA<S: Sys>(s: &S, h: u64, name: u64, to: u64) -> Answer { named(s, SET_COMPONENT_STATE, h, name, to & 0xFFFFFFFF, true) }
+fn valid<S: Sys>(s: &S, h: u64, name: u64, to: u64, narrow: bool) -> Answer {
+    let w = text_in(s, name, narrow)?;
+    let r = of_session(s, VALID_STATES, h, w, NOTHING, 0)?;
+    if r.code == 0 { s.want32(to, r.n)?; }
+    Ok(r.code)
+}
+pub fn MsiGetFeatureValidStatesW<S: Sys>(s: &S, h: u64, name: u64, to: u64) -> Answer { valid(s, h, name, to, false) }
+pub fn MsiGetFeatureValidStatesA<S: Sys>(s: &S, h: u64, name: u64, to: u64) -> Answer { valid(s, h, name, to, true) }
+/// MsiGetFeatureCost, in units of 512 bytes.
+fn cost<S: Sys>(s: &S, h: u64, name: u64, tree: u64, state: u64, to: u64, narrow: bool) -> Answer {
+    let w = text_in(s, name, narrow)?;
+    let r = of_session(s, FEATURE_COST, h, w, NOTHING, (tree & 0xFFFFFFFF) | state << 32)?;
+    if r.code == 0 { s.want32(to, r.n)?; }
+    Ok(r.code)
+}
+pub fn MsiGetFeatureCostW<S: Sys>(s: &S, h: u64, name: u64, tree: u64, state: u64, to: u64) -> Answer { cost(s, h, name, tree, state, to, false) }
+pub fn MsiGetFeatureCostA<S: Sys>(s: &S, h: u64, name: u64, tree: u64, state: u64, to: u64) -> Answer { cost(s, h, name, tree, state, to, true) }
+fn feature_info<S: Sys>(s: &S, h: u64, name: u64, bits: u64, title: u64, title_size: u64, help: u64, help_size: u64, narrow: bool) -> Answer {
+    let w = text_in(s, name, narrow)?;
+    let r = of_session(s, FEATURE_INFO, h, w, NOTHING, 0)?;
+    if r.code != 0 { return Ok(r.code); }
+    s.want32(bits, r.n)?;
+    // The title and the description, with a zero between them.
+    let k = r.t.find(0);
+    let a = give_text(s, r.t.first(k), title, title_size, narrow)?;
+    let b = give_text(s, r.t.from(k + 1), help, help_size, narrow)?;
+    Ok(if a != 0 { a } else { b })
+}
+pub fn MsiGetFeatureInfoW<S: Sys>(s: &S, h: u64, name: u64, bits: u64, title: u64, title_size: u64, help: u64, help_size: u64) -> Answer { feature_info(s, h, name, bits, title, title_size, help, help_size, false) }
+pub fn MsiGetFeatureInfoA<S: Sys>(s: &S, h: u64, name: u64, bits: u64, title: u64, title_size: u64, help: u64, help_size: u64) -> Answer { feature_info(s, h, name, bits, title, title_size, help, help_size, true) }
+fn product_property<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64, narrow: bool) -> Answer { session_text(s, GET_PROPERTY, h, name, to, size, narrow) }
+pub fn MsiGetProductPropertyW<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { product_property(s, h, name, to, size, false) }
+pub fn MsiGetProductPropertyA<S: Sys>(s: &S, h: u64, name: u64, to: u64, size: u64) -> Answer { product_property(s, h, name, to, size, true) }
+
+/// MsiOpenPackage: a session of a package that isn't installed by it.
+fn open_package<S: Sys>(s: &S, path: Wide, out: u64) -> Answer {
+    if out == 0 || path.count == 0 { return Ok(BAD_PARAMETER); }
+    s.span(out, 4, WRITE)?;
+    // "#N" is a database's handle.
+    let d = if path.get(0) == 35 { let d = object(s, text::number(path.from(1), 10).0, DATABASE); if d == 0 { return Ok(BAD_HANDLE); } db::hold(d); d }
+        else { match db::open(s, crate::path::full(s, path), 0) { Ok(d) => d, Err(e) => return Ok(if e == 110 { 1619 } else { e }) } };
+    match crate::msi_run::begin(s, d, NOTHING)? { Ok(x) => { s.w32(out, crate::msi_run::handle(s, x))?; Ok(0) } Err(e) => Ok(e) }
+}
+pub fn MsiOpenPackageW<S: Sys>(s: &S, path: u64, out: u64) -> Answer { let w = text_in(s, path, false)?; open_package(s, w, out) }
+pub fn MsiOpenPackageA<S: Sys>(s: &S, path: u64, out: u64) -> Answer { let w = text_in(s, path, true)?; open_package(s, w, out) }
+pub fn MsiOpenPackageExW<S: Sys>(s: &S, path: u64, _options: u64, out: u64) -> Answer { MsiOpenPackageW(s, path, out) }
+pub fn MsiOpenPackageExA<S: Sys>(s: &S, path: u64, _options: u64, out: u64) -> Answer { MsiOpenPackageA(s, path, out) }
+fn open_product<S: Sys>(s: &S, code: Wide, out: u64) -> Answer {
+    match crate::msi_product::value(s, code, ascii(s, b"LocalPackage")) { Some(w) => open_package(s, w, out), None => Ok(1605) }
+}
+pub fn MsiOpenProductW<S: Sys>(s: &S, code: u64, out: u64) -> Answer { let w = text_in(s, code, false)?; open_product(s, w, out) }
+pub fn MsiOpenProductA<S: Sys>(s: &S, code: u64, out: u64) -> Answer { let w = text_in(s, code, true)?; open_product(s, w, out) }
+/// Kinds of handles, for a program's mistakes.
+pub fn is_any<S: Sys>(s: &S, h: u64) -> bool { kind_of(s, h) != 0 }
+pub fn nothing_yet<S: Sys>(s: &S) -> Wide { let b = Buffer::new(s); Wide { at: b.at, count: 0 } }
+pub fn room<S: Sys>(s: &S, n: u64) -> u64 { let at = scratch(s, n); fill(at, 0, n); at }

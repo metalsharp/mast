@@ -49,7 +49,7 @@ pub fn make_sid<S: Sys>(s: &S, authority: u64, subs: &[u64]) -> u64 {
     while i < subs.len() { poke32(at + 8 + 4 * i as u64, subs[i]); i += 1; }
     at
 }
-fn authority_of(at: u64) -> u64 { let mut v = 0u64; let mut k = 0u64; while k < 6 { v = (v << 8) | peek8(at + 2 + k); k += 1; } v }
+pub fn authority_of(at: u64) -> u64 { let mut v = 0u64; let mut k = 0u64; while k < 6 { v = (v << 8) | peek8(at + 2 + k); k += 1; } v }
 fn sub(at: u64, i: u64) -> u64 { peek32(at + 8 + 4 * i) }
 pub fn same_sid(a: u64, b: u64) -> bool { sid_length(a) == sid_length(b) && crate::own::same(a, b, sid_length(a)) }
 pub fn user_sid<S: Sys>(s: &S) -> u64 { make_sid(s, 5, &[21, 1000, 1000, 1000, USER_RID]) }
@@ -430,7 +430,7 @@ pub fn InitializeAcl<S: Sys>(s: &S, at: u64, size: u64, revision: u64) -> Answer
     Ok(1)
 }
 /// Where the ACEs of an ACL end, from its start, and whether it is well formed.
-fn aces_end<S: Sys>(s: &S, acl: u64) -> Result<Option<u64>, Fault> {
+pub fn aces_end<S: Sys>(s: &S, acl: u64) -> Result<Option<u64>, Fault> {
     let head = s.span(acl, 8, READ)?;
     let (size, count) = (peek16(head + 2), peek16(head + 4));
     if size < 8 || (peek8(head) != 2 && peek8(head) != 4) { return Ok(None); }
@@ -744,6 +744,32 @@ pub fn MakeSelfRelativeSD<S: Sys>(s: &S, sd: u64, to: u64, size_at: u64) -> Answ
     Ok(1)
 }
 
+/// The way back: a descriptor with pointers, whose parts go to places of the caller's. If one of the places is too
+/// small, all the sizes that it takes are told and nothing is written.
+pub fn MakeAbsoluteSD<S: Sys>(s: &S, sd: u64, to: u64, size_at: u64, dacl: u64, dacl_size: u64, sacl: u64, sacl_size: u64, owner: u64, owner_size: u64, group: u64, group_size: u64) -> Answer {
+    if peek16(s.span(sd, 4, READ)? + 2) & SE_SELF_RELATIVE == 0 { return fail(s, 1361); }
+    let Some(p) = parts_of(s, sd)? else { return fail(s, ERROR_INVALID_SECURITY_DESCR); };
+    let word = s.word(to);
+    let sid = |at: u64| -> u64 { if at != 0 { sid_length(at) } else { 0 } };
+    let acl = |at: u64| -> u64 { if at != 0 { acl_size(at) } else { 0 } };
+    let rows = [(to, size_at, 0u64, 5 * word), (dacl, dacl_size, p.dacl, acl(p.dacl)), (sacl, sacl_size, p.sacl, acl(p.sacl)), (owner, owner_size, p.owner, sid(p.owner)), (group, group_size, p.group, sid(p.group))];
+    let mut short = false;
+    for (at, room, _, size) in rows.iter() { if s.r32(*room)? < *size || (*at == 0 && *size != 0) { short = true; } }
+    if short { for (_, room, _, size) in rows.iter() { s.w32(*room, *size)?; } return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let head = s.span(to, 5 * word, WRITE)?;
+    fill(head, 0, 5 * word);
+    poke8(head, 1);
+    poke16(head + 2, p.control & !SE_SELF_RELATIVE);
+    for i in 1..5u64 {
+        let (at, _, from, size) = rows[i as usize];
+        if size == 0 { continue; }
+        s.give(at, from, size)?;
+        // After the head: the owner, the group, the SACL and the DACL.
+        crate::layout::set_word_of(s, to, match i { 1 => 4, 2 => 3, 3 => 1, _ => 2 }, at)?;
+    }
+    Ok(1)
+}
+
 /// A descriptor of the parts in memory of LocalAlloc's, self-relative, and its size.
 fn local_descriptor<S: Sys>(s: &S, p: &Parts) -> Result<(u64, u64), Fault> {
     let (at, n) = self_relative(s, p);
@@ -815,6 +841,11 @@ pub fn SetNamedSecurityInfoW<S: Sys>(s: &S, name: u64, kind: u64, _wanted: u64, 
     if dacl != 0 && aces_end(s, dacl)?.is_none() { return Ok(ERROR_INVALID_ACL); }
     Ok(0)
 }
+/// TreeSetNamedSecurityInfo: the same for all that is below a folder or a key. Partial, as SetSecurityInfo, and the
+/// progress is not told.
+pub fn TreeSetNamedSecurityInfoW<S: Sys>(s: &S, name: u64, kind: u64, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64, _action: u64, _progress: u64, _invoke: u64, _context: u64) -> Answer {
+    SetNamedSecurityInfoW(s, name, kind, wanted, owner, group, dacl, sacl)
+}
 /// Partial, as SetSecurityInfo.
 pub fn SetNamedSecurityInfoA<S: Sys>(s: &S, name: u64, kind: u64, wanted: u64, owner: u64, group: u64, dacl: u64, sacl: u64) -> Answer {
     if name == 0 { return Ok(ERROR_INVALID_PARAMETER); }
@@ -856,7 +887,7 @@ pub fn give_kept<S: Sys>(s: &S, old: u64, wanted: u64, to: u64, room: u64, neede
     Ok(1)
 }
 /// GetFileSecurity and GetKernelObjectSecurity: the default descriptor, self-relative, in the caller's memory.
-fn give_descriptor<S: Sys>(s: &S, folder: bool, wanted: u64, to: u64, room: u64, needed: u64) -> Answer {
+pub fn give_descriptor<S: Sys>(s: &S, folder: bool, wanted: u64, to: u64, room: u64, needed: u64) -> Answer {
     let p = object_parts(s, wanted & 0x1F, folder);
     let (at, n) = self_relative(s, &p);
     s.w32(needed, n)?;

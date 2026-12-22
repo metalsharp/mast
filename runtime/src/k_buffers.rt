@@ -1,0 +1,154 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's console functions of screen buffers, scrolling, titles in ANSI, and what a console knows of the mouse, the
+//! selection and the history. The console is the terminal the program runs in, see `k_screen`.
+
+use crate::effects::*;
+use crate::k_base::{fail, put_narrow, put_wide, refuse};
+use crate::k_files::{console_in, console_out};
+use crate::own::{Buffer, Wide, ascii};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+fn screen<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> { match console_out(s, h) { Some(fd) => { let (c, r) = s.window(fd); Some((fd, c, r)) } None => None } }
+
+/// CreateConsoleScreenBuffer: another handle to the screen. Partial: the terminal has one buffer, so what is written to a
+/// new one shows at once and not when it is made the active one.
+pub fn CreateConsoleScreenBuffer<S: Sys>(s: &S, access: u64, share: u64, security: u64, flags: u64, data: u64) -> Answer {
+    // CONSOLE_TEXTMODE_BUFFER is the only kind, and has no data.
+    if flags & 0xFFFFFFFF != 1 || data != 0 || share & 0xFFFFFFFC != 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    let inherit = if security == 0 { 0 } else { s.r32(s.part(security, 16, 8))? };
+    let h = crate::k_files::create_file(s, ascii(s, b"CONOUT$"), access | 0xC0000000, 3, 3, 0)?;
+    if h != 0xFFFFFFFFFFFFFFFF && inherit != 0 { let _ = crate::object::set_flags(s, h, 1, 1); }
+    Ok(h)
+}
+/// SetConsoleActiveScreenBuffer. Partial: as CreateConsoleScreenBuffer, the screen is always the active one.
+pub fn SetConsoleActiveScreenBuffer<S: Sys>(s: &S, h: u64) -> Answer { if screen(s, h).is_none() { refuse(s, INVALID_HANDLE) } else { Ok(1) } }
+
+/// ReadConsoleOutput: a rectangle of the screen as CHAR_INFO, 4 bytes each. Partial: a terminal's cells can't be read, so
+/// each is a blank in the colors of new text.
+pub fn ReadConsoleOutputW<S: Sys>(s: &S, h: u64, to: u64, size: u64, origin: u64, region: u64) -> Answer {
+    let Some((_, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    let (width, height) = (size & 0xFFFF, (size >> 16) & 0xFFFF);
+    let (x, y) = (origin & 0xFFFF, (origin >> 16) & 0xFFFF);
+    let r = s.span(region, 8, WRITE)?;
+    let (left, top) = (peek16(r), peek16(r + 2));
+    if left >= columns || top >= rows || x >= width || y >= height || peek16(r + 4) < left || peek16(r + 6) < top { return fail(s, ERROR_BAD_PARAMETER); }
+    let right = least(least(peek16(r + 4), columns - 1), left + width - x - 1);
+    let bottom = least(least(peek16(r + 6), rows - 1), top + height - y - 1);
+    let cells = s.span(to, 4 * width * height, WRITE)?;
+    let color = s.p(CONSOLE_COLOR);
+    let mut row = top;
+    while row <= bottom {
+        let mut i = 0u64;
+        while i <= right - left { poke32(cells + 4 * ((y + row - top) * width + x + i), 32 | color << 16); i += 1; }
+        row += 1;
+    }
+    poke16(r + 4, right);
+    poke16(r + 6, bottom);
+    Ok(1)
+}
+pub fn ReadConsoleOutputA<S: Sys>(s: &S, h: u64, to: u64, size: u64, origin: u64, region: u64) -> Answer { ReadConsoleOutputW(s, h, to, size, origin, region) }
+/// WriteConsoleOutputAttribute. Partial: a terminal can't change the colors of a cell without its text, so they stay.
+pub fn WriteConsoleOutputAttribute<S: Sys>(s: &S, h: u64, from: u64, count: u64, place: u64, got: u64) -> Answer {
+    let Some((_, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    let (x, y) = (place & 0xFFFF, (place >> 16) & 0xFFFF);
+    let n = if x >= columns || y >= rows { 0 } else { least(count & 0xFFFFFFFF, columns * rows - (y * columns + x)) };
+    s.span(from, 2 * n, READ)?;
+    s.w32(got, n)?;
+    Ok(1)
+}
+
+/// ScrollConsoleScreenBuffer. Partial: whole lines, up or down, by the terminal's own scrolling, with the color of new text
+/// for those that come; a part of the lines' width and a move to the side stay undone, as the cells can't be read.
+fn scroll<S: Sys>(s: &S, h: u64, from: u64, clip: u64, to: u64, with: u64) -> Answer {
+    let Some((fd, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    s.r32(with)?;
+    let side = |at: u64, i: u64| -> Answer { let v = s.r16(at + 2 * i)?; Ok(if v & 0x8000 != 0 { v | 0xFFFFFFFFFFFF0000 } else { v }) };
+    let (left, top, right, bottom) = (side(from, 0)?, side(from, 1)?, side(from, 2)?, side(from, 3)?);
+    let (mut first, mut last) = (0u64, rows - 1);
+    if clip != 0 { let (a, b) = (side(clip, 1)?, side(clip, 3)?); if !negative(a) { first = a; } if !negative(b) { last = least(last, b); } }
+    let v = (to >> 16) & 0xFFFF;
+    let y = if v & 0x8000 != 0 { v | 0xFFFFFFFFFFFF0000 } else { v };
+    if negative(top) || negative(bottom) || negative(left) || right.wrapping_add(1) < columns || to & 0xFFFF != 0 || left != 0 || bottom < top { return Ok(1); }
+    let up = negative(y.wrapping_sub(top));
+    let by = if up { top.wrapping_sub(y) } else { y - top };
+    // The lines from where the text goes to its end move.
+    let begin = most(first, if up { if negative(y) { 0 } else { y } } else { top });
+    let end = least(last, if up { bottom } else { bottom + by });
+    if by == 0 || begin > end || begin >= rows { return Ok(1); }
+    let by = least(by, end - begin + 1);
+    let mut b = Buffer::new(s);
+    // Save the cursor, set the margins, scroll, and put both back.
+    b.byte(27);
+    b.text(b"7");
+    b.byte(27);
+    b.text(b"[");
+    b.number(begin + 1, false);
+    b.text(b";");
+    b.number(end + 1, false);
+    b.text(b"r");
+    b.byte(27);
+    b.text(b"[");
+    b.number(by, false);
+    b.byte(if up { 83 } else { 84 });
+    b.byte(27);
+    b.text(b"[r");
+    b.byte(27);
+    b.text(b"8");
+    let _ = s.write(fd, b.at, b.size, None);
+    Ok(1)
+}
+pub fn ScrollConsoleScreenBufferW<S: Sys>(s: &S, h: u64, from: u64, clip: u64, to: u64, with: u64) -> Answer { scroll(s, h, from, clip, to, with) }
+pub fn ScrollConsoleScreenBufferA<S: Sys>(s: &S, h: u64, from: u64, clip: u64, to: u64, with: u64) -> Answer { scroll(s, h, from, clip, to, with) }
+
+/// GetConsoleTitleA: the title, cut to the room, and how long it is.
+pub fn GetConsoleTitleA<S: Sys>(s: &S, to: u64, room: u64) -> Answer {
+    let (at, n, _) = text::narrow(s, text::ANSI, crate::k_files::own_title(s), 63);
+    let room = room & 0xFFFFFFFF;
+    if room != 0 { let k = least(n, room - 1); s.give(to, at, k)?; s.w8(to + k, 0)?; }
+    Ok(n)
+}
+/// GetConsoleOriginalTitle: the one that the console began with, the program's path.
+fn first_title<S: Sys>(s: &S) -> Wide { crate::module::full_path(crate::module::nth(s, 0)) }
+pub fn GetConsoleOriginalTitleW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { let w = first_title(s); if room & 0xFFFFFFFF == 0 { return fail(s, ERROR_BAD_PARAMETER); } put_wide(s, to, room & 0xFFFFFFFF, w) }
+pub fn GetConsoleOriginalTitleA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { let w = first_title(s); if room & 0xFFFFFFFF == 0 { return fail(s, ERROR_BAD_PARAMETER); } put_narrow(s, to, room & 0xFFFFFFFF, w) }
+
+/// GetCurrentConsoleFont: CONSOLE_FONT_INFO has the font's number and the size of a cell, as GetCurrentConsoleFontEx says.
+pub fn GetCurrentConsoleFont<S: Sys>(s: &S, h: u64, _most: u64, to: u64) -> Answer {
+    if screen(s, h).is_none() { return refuse(s, INVALID_HANDLE); }
+    s.w32(to, 0)?;
+    s.w32(to + 4, 8 | 16 << 16)?;
+    Ok(1)
+}
+/// GetConsoleSelectionInfo: nothing is selected that the terminal tells of.
+pub fn GetConsoleSelectionInfo<S: Sys>(s: &S, to: u64) -> Answer { s.clear(to, 16)?; Ok(1) }
+/// CONSOLE_HISTORY_INFO: its size, 16, the commands that each history keeps, how many histories, and its flags. Partial: what
+/// is set isn't kept.
+pub fn GetConsoleHistoryInfo<S: Sys>(s: &S, to: u64) -> Answer {
+    if s.r32(to)? != 16 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.w32(to + 4, 50)?;
+    s.w32(to + 8, 4)?;
+    s.w32(to + 12, 0)?;
+    Ok(1)
+}
+pub fn SetConsoleHistoryInfo<S: Sys>(s: &S, from: u64) -> Answer { if s.r32(from)? != 16 { return fail(s, ERROR_BAD_PARAMETER); } Ok(1) }
+pub fn GetNumberOfConsoleMouseButtons<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 3)?; Ok(1) }
+/// ReadConsoleInputEx: CONSOLE_READ_NOREMOVE 1 leaves the records there, and CONSOLE_READ_NOWAIT 2 doesn't wait for any.
+fn read_input<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64, flags: u64, narrow: bool) -> Answer {
+    if flags & 0xFFFC != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if !console_in(s, h) { return refuse(s, INVALID_HANDLE); }
+    if flags & 2 != 0 {
+        if crate::console::record_count(s).unwrap_or(0) == 0 { s.w32(got, 0)?; return Ok(1); }
+    }
+    match (flags & 1 != 0, narrow) {
+        (true, true) => crate::system::PeekConsoleInputA(s, h, to, count, got),
+        (true, false) => crate::system::PeekConsoleInputW(s, h, to, count, got),
+        (false, true) => crate::system::ReadConsoleInputA(s, h, to, count, got),
+        (false, false) => crate::system::ReadConsoleInputW(s, h, to, count, got),
+    }
+}
+pub fn ReadConsoleInputExW<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64, flags: u64) -> Answer { read_input(s, h, to, count, got, flags, false) }
+pub fn ReadConsoleInputExA<S: Sys>(s: &S, h: u64, to: u64, count: u64, got: u64, flags: u64) -> Answer { read_input(s, h, to, count, got, flags, true) }

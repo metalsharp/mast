@@ -1,0 +1,1071 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What an installation changes. The standard actions between InstallInitialize and InstallFinalize put steps into a
+//! script, with their texts as they are then; InstallExecute and InstallFinalize run it. Each step notes how to undo it,
+//! and all is undone, the last first, if the installation fails before its end.
+
+use crate::effects::*;
+use crate::k_files as files;
+use crate::msi_db::{self as db, NOTHING, NULL_INTEGER};
+use crate::msi_format as format;
+use crate::msi_product as product;
+use crate::msi_run::*;
+use crate::msi_search::{self as search, exists, is_folder, open_key, with_slash};
+use crate::own::{Buffer, SCRATCH, Wide, ascii, copy, give_back, keep, keep_wide, scratch};
+use crate::registry;
+use crate::shellapi::{guest_free, guest_text};
+use crate::state::*;
+use crate::text;
+
+// A step: the next, its kind, two numbers, and six kept texts.
+const O_NEXT: u64 = 0;
+const O_KIND: u64 = 8;
+pub const O_A: u64 = 16;
+pub const O_B: u64 = 24;
+const O_TEXTS: u64 = 32;
+const TEXTS: u64 = 6;
+const O_SIZE: u64 = 32 + 16 * TEXTS;
+
+const ACTION: u64 = 1;
+const FILES: u64 = 2;
+const MAKE_FOLDER: u64 = 3;
+const DROP_FOLDER: u64 = 4;
+const SET_VALUE: u64 = 5;
+const DROP_VALUE: u64 = 6;
+const DROP_FILES: u64 = 7;
+const LINK: u64 = 8;
+const DROP_FILE: u64 = 9;
+const INI: u64 = 10;
+const VARIABLE: u64 = 11;
+const SERVICE: u64 = 12;
+const CONTROL: u64 = 13;
+const REGISTER_ITSELF: u64 = 14;
+const COMPONENTS: u64 = 15;
+const PRODUCT: u64 = 16;
+const COPY_FILE: u64 = 17;
+pub const CUSTOM: u64 = 18;
+const ICONS: u64 = 19;
+
+// How to undo a step. These are records of the same form in a list with the last first.
+const U_FILE: u64 = 1;
+const U_SAVED: u64 = 2;
+const U_FOLDER: u64 = 3;
+const U_NO_FOLDER: u64 = 4;
+const U_KEY: u64 = 5;
+const U_VALUE: u64 = 6;
+const U_NO_KEY: u64 = 7;
+pub const U_CUSTOM: u64 = 8;
+const U_SERVICE: u64 = 9;
+const U_PRODUCT: u64 = 10;
+const U_COMPONENT: u64 = 11;
+
+fn made(kind: u64, a: u64, b: u64, texts: &[Wide]) -> u64 {
+    let o = keep(O_SIZE);
+    poke(o + O_KIND, kind);
+    poke(o + O_A, a);
+    poke(o + O_B, b);
+    for (i, w) in texts.iter().enumerate() { let k = keep_wide(*w); poke(o + O_TEXTS + 16 * i as u64, k.at); poke(o + O_TEXTS + 16 * i as u64 + 8, k.count); }
+    o
+}
+pub fn text_at(o: u64, i: u64) -> Wide { Wide { at: peek(o + O_TEXTS + 16 * i), count: peek(o + O_TEXTS + 16 * i + 8) } }
+fn drop_step(o: u64) { for i in 0..TEXTS { if peek(o + O_TEXTS + 16 * i) != 0 { give_back(peek(o + O_TEXTS + 16 * i)); } } give_back(o); }
+fn drop_list(x: u64, list: u64) { let mut o = peek(x + list); poke(x + list, 0); while o != 0 { let n = peek(o + O_NEXT); drop_step(o); o = n; } }
+fn at_end(x: u64, list: u64, o: u64) { let mut p = x + list; while peek(p) != 0 { p = peek(p) + O_NEXT; } poke(p, o); }
+/// How many steps wait is large for some packages: the last one's place is kept in the list's head's second number.
+const LAST: u64 = 208;
+pub fn add<S: Sys>(s: &S, x: u64, kind: u64, a: u64, b: u64, texts: &[Wide]) -> Answer {
+    let o = made(kind, a, b, texts);
+    if peek(x + X_COLLECTS) == 0 { let r = run_step(s, x, o); drop_step(o); return r; }
+    if peek(x + X_SCRIPT) == 0 { poke(x + X_SCRIPT, o); } else { poke(peek(x + LAST) + O_NEXT, o); }
+    poke(x + LAST, o);
+    Ok(0)
+}
+pub fn undo(x: u64, kind: u64, a: u64, b: u64, texts: &[Wide]) { let o = made(kind, a, b, texts); poke(o + O_NEXT, peek(x + X_UNDO)); poke(x + X_UNDO, o); }
+/// A custom action for the end, if all goes well.
+pub fn at_commit(x: u64, a: u64, b: u64, texts: &[Wide]) { at_end(x, X_COMMITS, made(CUSTOM, a, b, texts)); }
+
+/// Runs what is in the script so far.
+fn run_script<S: Sys>(s: &S, x: u64) -> Answer {
+    let collects = peek(x + X_COLLECTS);
+    poke(x + X_COLLECTS, 0);
+    let mut o = peek(x + X_SCRIPT);
+    poke(x + X_SCRIPT, 0);
+    let (mut total, mut p) = (0u64, o);
+    while p != 0 { total += if peek(p + O_KIND) == FILES { peek(p + O_B) } else { 1000 }; p = peek(p + O_NEXT); }
+    poke(x + X_TOTAL, total);
+    progress(s, x, 0, total, 0, 0)?;
+    let old = s.t(PLAIN_FILES);
+    s.set_t(PLAIN_FILES, 1);
+    let mut code = 0u64;
+    let mut n = 0u64;
+    while o != 0 {
+        let mark = s.t(SCRATCH);
+        let next = peek(o + O_NEXT);
+        if code == 0 {
+            code = run_step(s, x, o)?;
+            n += 1;
+            if peek(o + O_KIND) != FILES && n & 15 == 0 { progress(s, x, 2, 16000, 0, 0)?; }
+            crate::msi_ui::pump(s, x)?;
+            if peek(x + X_STOPPED) != 0 && code == 0 { code = USER_EXIT; }
+        }
+        drop_step(o);
+        o = next;
+        s.set_t(SCRATCH, mark);
+    }
+    s.set_t(PLAIN_FILES, old);
+    poke(x + X_COLLECTS, collects);
+    Ok(code)
+}
+fn run_step<S: Sys>(s: &S, x: u64, o: u64) -> Answer {
+    let (a, b) = (peek(o + O_A), peek(o + O_B));
+    let w = |i: u64| -> Wide { text_at(o, i) };
+    match peek(o + O_KIND) {
+        ACTION => { starts(s, x, w(0))?; Ok(0) }
+        FILES => install_files(s, x),
+        MAKE_FOLDER => { Ok(if make_folder(s, x, w(0)) { 0 } else { error(s, x, 1303, w(0), NOTHING)?; FAILURE }) }
+        DROP_FOLDER => { drop_folder(s, x, w(0)); Ok(0) }
+        SET_VALUE => set_value(s, x, a, b, w(0), w(1), w(2)),
+        DROP_VALUE => { drop_value(s, x, a, b, w(0), w(1)); Ok(0) }
+        DROP_FILES => remove_files(s, x),
+        LINK => link(s, x, o),
+        DROP_FILE => { drop_file(s, x, w(0)); Ok(0) }
+        INI => { ini(s, x, a, w(0), w(1), w(2), w(3))?; Ok(0) }
+        VARIABLE => { variable(s, x, a, b, w(0), w(1))?; Ok(0) }
+        SERVICE => crate::msi_service::install(s, x, o),
+        CONTROL => crate::msi_service::control(s, x, o),
+        REGISTER_ITSELF => crate::msi_custom::self_register(s, x, w(0), a != 0),
+        COMPONENTS => { components(s, x); Ok(0) }
+        PRODUCT => { if a != 0 { unregister(s, x); } else { register(s, x)?; } Ok(0) }
+        COPY_FILE => copy_step(s, x, a != 0, w(0), w(1)),
+        CUSTOM => crate::msi_custom::deferred(s, x, o),
+        ICONS => { icons(s, x); Ok(0) }
+        _ => Ok(0),
+    }
+}
+/// The end of a session: its lists and its temporary files go.
+pub fn ended<S: Sys>(s: &S, x: u64) {
+    drop_list(x, X_SCRIPT);
+    drop_list(x, X_COMMITS);
+    drop_list(x, X_UNDO);
+    let t = Wide { at: peek(x + X_TEMPORARY), count: peek(x + X_TEMPORARY + 8) };
+    if t.count != 0 { empty_folder(s, t); let _ = files::remove_folder(s, t); give_back(t.at); }
+}
+fn empty_folder<S: Sys>(s: &S, folder: Wide) {
+    if let Ok((list, n)) = crate::shellapi::names(s, folder, ascii(s, b"*")) {
+        for i in 0..n {
+            let name = Wide { at: peek(list + 24 * i), count: peek(list + 24 * i + 8) };
+            let path = crate::shellapi::join(s, folder, name);
+            if peek(list + 24 * i + 16) & 0x10 == 0 { let _ = files::set_attributes(s, path, 0x80); let _ = files::delete_file(s, path); }
+            give_back(name.at);
+        }
+    }
+}
+/// A path for a file of the installer's own, below its folder for those.
+pub fn own_path<S: Sys>(s: &S, x: u64, ending: &[u8]) -> Wide {
+    if peek(x + X_TEMPORARY + 8) == 0 {
+        // The first number that nobody has.
+        let mut n = s.id() & 0xFFFFFF;
+        loop {
+            let mut b = Buffer::new(s);
+            b.ascii(b"C:\\Windows\\Installer\\Temp\\");
+            b.hex(n, 6, true);
+            let w = b.done();
+            if !exists(s, w) && crate::shell::make_all(s, w) || n > 0x2000000 { let k = keep_wide(w); poke(x + X_TEMPORARY, k.at); poke(x + X_TEMPORARY + 8, k.count); break; }
+            n += 0x1000;
+        }
+    }
+    let n = peek(x + X_NUMBER);
+    poke(x + X_NUMBER, n + 1);
+    let mut b = Buffer::new(s);
+    b.wide(Wide { at: peek(x + X_TEMPORARY), count: peek(x + X_TEMPORARY + 8) });
+    b.ascii(b"\\MSI");
+    b.hex(n, 4, true);
+    b.ascii(ending);
+    b.done()
+}
+
+// Undoing.
+
+pub fn roll_back<S: Sys>(s: &S, x: u64) -> Result<(), Fault> {
+    poke(x + X_COLLECTS, 0);
+    drop_list(x, X_SCRIPT);
+    drop_list(x, X_COMMITS);
+    let mut o = peek(x + X_UNDO);
+    poke(x + X_UNDO, 0);
+    if o != 0 { starts(s, x, ascii(s, b"Rollback"))?; }
+    let old = s.t(PLAIN_FILES);
+    s.set_t(PLAIN_FILES, 1);
+    while o != 0 {
+        let mark = s.t(SCRATCH);
+        let next = peek(o + O_NEXT);
+        undo_step(s, x, o)?;
+        drop_step(o);
+        o = next;
+        s.set_t(SCRATCH, mark);
+    }
+    s.set_t(PLAIN_FILES, old);
+    // What the undoing itself noted is nothing to undo.
+    drop_list(x, X_UNDO);
+    Ok(())
+}
+fn undo_step<S: Sys>(s: &S, x: u64, o: u64) -> Result<(), Fault> {
+    let (a, b, one, two) = (peek(o + O_A), peek(o + O_B), text_at(o, 0), text_at(o, 1));
+    match peek(o + O_KIND) {
+        U_FILE => { let _ = files::set_attributes(s, one, 0x80); let _ = files::delete_file(s, one); }
+        U_SAVED => { if exists(s, one) { let _ = files::set_attributes(s, one, 0x80); let _ = files::delete_file(s, one); } let _ = files::moved(s, two, one, 3); }
+        U_FOLDER => { let _ = files::remove_folder(s, one); }
+        U_NO_FOLDER => { let _ = crate::shell::make_all(s, one); }
+        U_KEY => { let k = open_whole(s, one, false); if k != 0 { let _ = registry::delete(s, k); } }
+        U_NO_KEY => { let _ = open_whole(s, one, true); }
+        // The old value's bytes are the third text.
+        U_VALUE => {
+            let k = open_whole(s, one, a != 0xFFFF);
+            if k != 0 { if a == 0xFFFF { let _ = registry::unset(s, k, two); } else { let _ = registry::set(s, k, two, a, text_at(o, 2).at, b); } }
+        }
+        U_CUSTOM => { let _ = crate::msi_custom::deferred(s, x, o)?; }
+        U_SERVICE => crate::msi_service::remove(s, one)?,
+        U_PRODUCT => unregister(s, x),
+        U_COMPONENT => product::drop_component(s, one, two),
+        _ => {}
+    }
+    Ok(())
+}
+/// All went well: the commit actions run, and what was kept for undoing goes.
+pub fn finish<S: Sys>(s: &S, x: u64) -> Answer {
+    let mut code = 0u64;
+    if peek(x + X_SCRIPT) != 0 { code = run_script(s, x)?; if code != 0 { roll_back(s, x)?; return Ok(code); } }
+    commit(s, x)?;
+    if peek(x + X_MODE) >> REBOOT_AT_END as u32 & 1 != 0 { code = 3010; }
+    Ok(code)
+}
+fn commit<S: Sys>(s: &S, x: u64) -> Result<(), Fault> {
+    let mut o = peek(x + X_COMMITS);
+    poke(x + X_COMMITS, 0);
+    while o != 0 { let next = peek(o + O_NEXT); let _ = crate::msi_custom::deferred(s, x, o)?; drop_step(o); o = next; }
+    drop_list(x, X_UNDO);
+    Ok(())
+}
+
+// The standard actions.
+
+/// The rows of a table whose component becomes `state`.
+fn each<S: Sys>(s: &S, x: u64, t: u64, c: u64, i: u64, state: u64) -> u64 { let r = row(t, i); if r == 0 || c == 999 || action_of(s, x, db::cell(r, c)) != state { 0 } else { r } }
+fn component_at<S: Sys>(s: &S, t: u64) -> u64 { column(s, t, b"Component_") }
+/// Whether a component's things really go: it isn't permanent, and no other product has it.
+fn goes<S: Sys>(s: &S, x: u64, component: u64) -> bool {
+    let r = component_row(s, x, component);
+    let t = table(s, x, b"Component");
+    cell_number(r, column(s, t, b"Attributes")) & 16 == 0 && product::others(s, cell_text(r, column(s, t, b"ComponentId")), of(s, x, b"ProductCode")) == 0
+}
+fn is_wide<S: Sys>(s: &S, x: u64, component: u64) -> bool { let t = table(s, x, b"Component"); cell_number(component_row(s, x, component), column(s, t, b"Attributes")) & 256 != 0 }
+
+pub fn standard<S: Sys>(s: &S, x: u64, name: Wide) -> Answer {
+    if name.is(b"InstallInitialize") { poke(x + X_COLLECTS, 1); return Ok(0); }
+    if name.is(b"InstallExecute") || name.is(b"InstallExecuteAgain") { return run_script(s, x); }
+    if name.is(b"InstallFinalize") {
+        let code = run_script(s, x)?;
+        poke(x + X_COLLECTS, 0);
+        if code != 0 { return Ok(code); }
+        let code = crate::msi_custom::chainers(s, x)?;
+        if code != 0 { return Ok(code); }
+        commit(s, x)?;
+        return Ok(0);
+    }
+    if peek(x + X_COLLECTS) != 0 { add(s, x, ACTION, 0, 0, &[name])?; }
+    if name.is(b"ProcessComponents") { return add(s, x, COMPONENTS, 0, 0, &[]); }
+    if name.is(b"InstallFiles") { let n = files_size(s, x); return if n == 0 { Ok(0) } else { add(s, x, FILES, 0, n, &[]) }; }
+    if name.is(b"RemoveFiles") { return add(s, x, DROP_FILES, 0, 0, &[]); }
+    if name.is(b"CreateFolders") { return folders(s, x, true); }
+    if name.is(b"RemoveFolders") { return folders(s, x, false); }
+    if name.is(b"WriteRegistryValues") { return write_values(s, x); }
+    if name.is(b"RemoveRegistryValues") { return remove_values(s, x); }
+    if name.is(b"CreateShortcuts") { return shortcuts(s, x, true); }
+    if name.is(b"RemoveShortcuts") { return shortcuts(s, x, false); }
+    if name.is(b"WriteIniValues") { return ini_values(s, x, true); }
+    if name.is(b"RemoveIniValues") { return ini_values(s, x, false); }
+    if name.is(b"WriteEnvironmentStrings") { return variables(s, x, true); }
+    if name.is(b"RemoveEnvironmentStrings") { return variables(s, x, false); }
+    if name.is(b"DuplicateFiles") || name.is(b"MoveFiles") { return copies(s, x, name.is(b"MoveFiles")); }
+    if name.is(b"RemoveDuplicateFiles") { return drop_copies(s, x); }
+    if name.is(b"SelfRegModules") { return modules(s, x, true); }
+    if name.is(b"SelfUnregModules") { return modules(s, x, false); }
+    if name.is(b"InstallServices") { return services(s, x); }
+    if name.is(b"StartServices") { return service_events(s, x, 1, 0x10); }
+    if name.is(b"StopServices") { return service_events(s, x, 2, 0x20); }
+    if name.is(b"DeleteServices") { return service_events(s, x, 8, 0x80); }
+    if name.is(b"RegisterClassInfo") { return crate::msi_classes::classes(s, x, true); }
+    if name.is(b"UnregisterClassInfo") { return crate::msi_classes::classes(s, x, false); }
+    if name.is(b"RegisterProgIdInfo") { return crate::msi_classes::names(s, x, true); }
+    if name.is(b"UnregisterProgIdInfo") { return crate::msi_classes::names(s, x, false); }
+    if name.is(b"RegisterExtensionInfo") { return crate::msi_classes::extensions(s, x, true); }
+    if name.is(b"UnregisterExtensionInfo") { return crate::msi_classes::extensions(s, x, false); }
+    if name.is(b"RegisterMIMEInfo") { return crate::msi_classes::mimes(s, x, true); }
+    if name.is(b"UnregisterMIMEInfo") { return crate::msi_classes::mimes(s, x, false); }
+    if name.is(b"RegisterFonts") { return crate::msi_classes::fonts(s, x, true); }
+    if name.is(b"UnregisterFonts") { return crate::msi_classes::fonts(s, x, false); }
+    if name.is(b"RegisterTypeLibraries") { return crate::msi_classes::libraries(s, x, true); }
+    if name.is(b"UnregisterTypeLibraries") { return crate::msi_classes::libraries(s, x, false); }
+    if name.is(b"RegisterProduct") || name.is(b"PublishProduct") { add(s, x, ICONS, 0, 0, &[])?; return add(s, x, PRODUCT, if everything_goes(s, x) { 1 } else { 0 }, 0, &[]); }
+    // Those with nothing for them to do here: what they are for isn't in Mast, or another action does it.
+    log(s, x, b"Nothing to do for this action: ", name)?;
+    Ok(0)
+}
+
+// Files.
+
+fn media<S: Sys>(s: &S, x: u64, sequence: u64) -> u64 {
+    let t = table(s, x, b"Media");
+    let mut best = 0u64;
+    for i in 0..count(t) { let r = row(t, i); if r != 0 && cell_number(r, 1) >= sequence && (best == 0 || cell_number(r, 1) < cell_number(best, 1)) { best = r; } }
+    best
+}
+fn files_size<S: Sys>(s: &S, x: u64) -> u64 { let t = table(s, x, b"File"); let mut n = 0u64; for i in 0..count(t) { let r = each(s, x, t, 1, i, LOCAL); if r != 0 { n += cell_number(r, 3) + 1; } } n }
+/// Makes a folder and those it is in, and notes which were new.
+pub fn make_folder<S: Sys>(s: &S, x: u64, path: Wide) -> bool {
+    let w = if path.count > 3 && path.get(path.count - 1) == 92 { path.first(path.count - 1) } else { path };
+    if files::folder_exists(s, w) { return true; }
+    let k = w.after_last(92);
+    if k > 1 && k < w.count && !make_folder(s, x, w.first(k)) { return false; }
+    if files::create_folder(s, w) != Ok(1) { return false; }
+    undo(x, U_FOLDER, 0, 0, &[w]);
+    true
+}
+/// Puts a file aside, for undoing: true if it is out of the way.
+fn put_aside<S: Sys>(s: &S, x: u64, path: Wide) -> bool {
+    let to = own_path(s, x, b".rbf");
+    let _ = files::set_attributes(s, path, 0x80);
+    if files::moved(s, path, to, 3) != Ok(1) { return false; }
+    undo(x, U_SAVED, 0, 0, &[path, to]);
+    true
+}
+/// Whether the file that is there stays, by the rules of the page "File Versioning Rules" and REINSTALLMODE.
+fn stays<S: Sys>(s: &S, x: u64, r: u64, path: Wide) -> bool {
+    let Ok(f) = files::found(s, path) else { return false; };
+    let mode = of(s, x, b"REINSTALLMODE");
+    let has = |a: u64, b: u64| -> bool { mode.find(a) < mode.count || mode.find(b) < mode.count };
+    if has(97, 65) { return false; }
+    if has(112, 80) { return true; }
+    let t = table(s, x, b"File");
+    let wanted = cell_text(r, column(s, t, b"Version"));
+    // The name of another file there means that file's version.
+    let new = if wanted.get(0) >= 48 && wanted.get(0) < 58 { search::four(wanted) } else { 0 };
+    let old = product::file_version(s, path);
+    if let Some((old, _)) = old {
+        if new == 0 || old > new { return true; }
+        if old < new { return false; }
+        return !has(101, 69);
+    }
+    if new != 0 { return false; }
+    let h = db::keyed(table(s, x, b"MsiFileHash"), db::cell(r, 0));
+    if h != 0 {
+        let m = scratch(s, 32);
+        if f.stat.size == cell_number(r, 3) && product::hash(s, path, m) {
+            let mut same = true;
+            for i in 0..4u64 { if peek32(m + 4 * i) != cell_number(h, 2 + i) & 0xFFFFFFFF { same = false; } }
+            if same { return true; }
+        }
+    }
+    // One that a user changed after it was made: two seconds are how exact some dates are.
+    f.stat.written > f.stat.created + 20000000
+}
+/// Where a file goes and its row, if this medium's; its folder is made.
+fn target<S: Sys>(s: &S, x: u64, r: u64) -> Wide { let w = file_path(s, x, cell_text(r, 0)); let k = w.after_last(92); let _ = make_folder(s, x, w.first(k)); w }
+/// Opens a file for writing in place of what is there. 0 if it stays as it is, or 1 if it can't be.
+fn begin_file<S: Sys>(s: &S, x: u64, r: u64, path: Wide) -> Answer {
+    if exists(s, path) {
+        if stays(s, x, r, path) { return Ok(0); }
+        if !put_aside(s, x, path) { return Ok(1); }
+    }
+    let h = files::create_file(s, path, 0xC0000000, 0, 2, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(1); }
+    undo(x, U_FILE, 0, 0, &[path]);
+    Ok(h)
+}
+fn attributes(r: u64) -> u64 { let a = cell_number(r, 6); if a == NULL_INTEGER { 0 } else { a & 7 } }
+fn done_file<S: Sys>(s: &S, x: u64, r: u64, path: Wide) -> Result<(), Fault> {
+    if attributes(r) != 0 { files::set_attributes(s, path, attributes(r) | 0x20)?; }
+    let mut size = Buffer::new(s);
+    size.number(cell_number(r, 3), true);
+    let k = path.after_last(92);
+    data(s, x, &[NOTHING, path.from(k), NOTHING, NOTHING, NOTHING, NOTHING, size.done(), NOTHING, NOTHING, path.first(k)])?;
+    progress(s, x, 2, cell_number(r, 3) + 1, 0, 0)?;
+    crate::msi_ui::pump(s, x)
+}
+/// A date and time of a cabinet as a FILETIME.
+fn dos_time(v: u64) -> u64 {
+    let (date, time) = (v & 0xFFFF, v >> 16);
+    let (y, m, d) = (1980 + (date >> 9), date >> 5 & 15, date & 31);
+    let y = if m <= 2 { y - 1 } else { y };
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * mp + 2) / 5 + d - 1 - 584694;
+    (days * 86400 + (time >> 11) * 3600 + (time >> 5 & 63) * 60 + (time & 31) * 2) * 10000000
+}
+fn install_files<S: Sys>(s: &S, x: u64) -> Answer {
+    let (t, tm) = (table(s, x, b"File"), table(s, x, b"Media"));
+    let sum = crate::msi_summary::of(s, peek(x + X_DB));
+    let bits = crate::msi_summary::number_of(sum, 15);
+    crate::msi_summary::free(s, sum);
+    let packed = |r: u64| -> bool { let a = cell_number(r, 6); let a = if a == NULL_INTEGER { 0 } else { a }; a & 0x4000 != 0 || (bits & 2 != 0 && a & 0x2000 == 0) };
+    // The files that aren't in a cabinet.
+    for i in 0..count(t) {
+        let r = each(s, x, t, 1, i, LOCAL);
+        if r == 0 || packed(r) { continue; }
+        let mark = s.t(SCRATCH);
+        let k = component_row(s, x, db::cell(r, 1));
+        let folder = cell_text(k, column(s, table(s, x, b"Component"), b"Directory_"));
+        let mut b = Buffer::new(s);
+        // An administrative image has its files right in their folders; others may have short names.
+        b.wide(source_path(s, x, folder, bits & 1 != 0, 0));
+        let name = cell_text(r, 2);
+        b.wide(if bits & 1 != 0 { name.first(name.find(124)) } else { long_name(name) });
+        let from = b.done();
+        let to = target(s, x, r);
+        if !exists(s, from) { error(s, x, 1311, from, NOTHING)?; return Ok(FAILURE); }
+        if exists(s, to) { if stays(s, x, r, to) { continue; } if !put_aside(s, x, to) { error(s, x, 1304, to, NOTHING)?; return Ok(FAILURE); } }
+        if files::copied(s, from, to, false)? == 0 { error(s, x, 1304, to, NOTHING)?; return Ok(FAILURE); }
+        undo(x, U_FILE, 0, 0, &[to]);
+        files::set_attributes(s, to, 0x80)?;
+        done_file(s, x, r, to)?;
+        if peek(x + X_STOPPED) != 0 { return Ok(USER_EXIT); }
+        s.set_t(SCRATCH, mark);
+    }
+    // Then each cabinet that has one that is wanted.
+    let wanted = keep(count(tm) + 1);
+    for i in 0..count(t) {
+        let r = each(s, x, t, 1, i, LOCAL);
+        if r == 0 || !packed(r) { continue; }
+        let m = media(s, x, cell_number(r, 7));
+        for k in 0..count(tm) { if row(tm, k) == m && m != 0 { poke8(wanted + k, 1); } }
+    }
+    let mut code = 0u64;
+    for k in 0..count(tm) { if code == 0 && peek8(wanted + k) != 0 { let mark = s.t(SCRATCH); code = one_cabinet(s, x, row(tm, k))?; s.set_t(SCRATCH, mark); } }
+    give_back(wanted);
+    Ok(code)
+}
+fn one_cabinet<S: Sys>(s: &S, x: u64, m: u64) -> Answer {
+    let name = cell_text(m, 3);
+    let reader = scratch(s, db::READER);
+    let mut handle = 0u64;
+    if name.get(0) == 35 {
+        let d = peek(x + X_DB);
+        let e = db::stream(d, name.from(1), 0);
+        if e == 0 { error(s, x, 1335, name, NOTHING)?; return Ok(FAILURE); }
+        db::reader(d, e, reader);
+    } else {
+        let mut b = Buffer::new(s);
+        b.wide(of(s, x, b"SourceDir"));
+        b.wide(name);
+        let path = b.done();
+        handle = files::create_file(s, path, 0x80000000, 1, 3, 0)?;
+        if handle == 0xFFFFFFFFFFFFFFFF { error(s, x, 1311, path, NOTHING)?; return Ok(FAILURE); }
+        let Ok((o, stat)) = files::stat_of(s, handle) else { return Ok(FAILURE); };
+        db::file_reader(reader, o, stat.size);
+    }
+    let c = crate::cab::open(s, reader);
+    let code = if c == 0 { error(s, x, 1335, name, NOTHING)?; FAILURE } else { let r = unpack(s, x, c, name, m)?; crate::cab::close(c); r };
+    if handle != 0 { crate::object::close(s, handle); }
+    Ok(code)
+}
+fn unpack<S: Sys>(s: &S, x: u64, c: u64, name: Wide, m: u64) -> Answer {
+    let t = table(s, x, b"File");
+    for i in 0..peek(c + crate::cab::C_FILES) {
+        let mark = s.t(SCRATCH);
+        // A file's name in a cabinet is its key in the table.
+        let r = find(x, t, crate::cab::name(s, c, i));
+        if r == 0 || action_of(s, x, db::cell(r, 1)) != LOCAL || media(s, x, cell_number(r, 7)) != m { s.set_t(SCRATCH, mark); continue; }
+        let to = target(s, x, r);
+        let h = begin_file(s, x, r, to)?;
+        if h == 1 { error(s, x, 1304, to, NOTHING)?; return Ok(FAILURE); }
+        if h != 0 {
+            let Ok(o) = files::file_of(s, h) else { return Ok(FAILURE); };
+            let ok = crate::cab::extract(s, c, i, o);
+            let time = dos_time(crate::cab::time(c, i));
+            files::set_open_times(s, h, time, time)?;
+            crate::object::close(s, h);
+            if !ok { error(s, x, 1335, name, NOTHING)?; return Ok(FAILURE); }
+        }
+        done_file(s, x, r, to)?;
+        if peek(x + X_STOPPED) != 0 { return Ok(USER_EXIT); }
+        s.set_t(SCRATCH, mark);
+    }
+    Ok(0)
+}
+/// Takes a file away. Undoing brings it back.
+fn drop_file<S: Sys>(s: &S, x: u64, path: Wide) { if exists(s, path) && !is_folder(s, path) && !put_aside(s, x, path) { let _ = files::delete_file(s, path); } }
+fn drop_folder<S: Sys>(s: &S, x: u64, path: Wide) { let w = if path.count > 3 && path.get(path.count - 1) == 92 { path.first(path.count - 1) } else { path }; if files::folder_exists(s, w) && files::remove_folder(s, w) == Ok(1) { undo(x, U_NO_FOLDER, 0, 0, &[w]); } }
+/// Whether a folder of the table is one of the computer's own, which stays.
+fn of_system(name: Wide) -> bool {
+    let list: [&[u8]; 29] = [b"TARGETDIR", b"ProgramFilesFolder", b"ProgramFiles64Folder", b"CommonFilesFolder", b"CommonFiles64Folder", b"SystemFolder", b"System64Folder", b"System16Folder", b"WindowsFolder", b"WindowsVolume",
+        b"TempFolder", b"AppDataFolder", b"LocalAppDataFolder", b"CommonAppDataFolder", b"StartMenuFolder", b"ProgramMenuFolder", b"StartupFolder", b"DesktopFolder", b"FavoritesFolder", b"SendToFolder", b"TemplateFolder",
+        b"PersonalFolder", b"MyPicturesFolder", b"FontsFolder", b"AdminToolsFolder", b"NetHoodFolder", b"PrintHoodFolder", b"RecentFolder", b"RemoteAdminTS"];
+    for n in list.iter() { if name.is(n) { return true; } }
+    false
+}
+/// Takes a folder of the product away if it is empty, and then those it is in.
+fn drop_empty<S: Sys>(s: &S, x: u64, folder: Wide) {
+    let t = table(s, x, b"Directory");
+    let mut name = folder;
+    for _ in 0..64u64 {
+        if name.count == 0 || of_system(name) { return; }
+        let path = get(x, name);
+        if path.count > 3 && files::folder_exists(s, path.first(path.count - 1)) { drop_folder(s, x, path); if files::folder_exists(s, path.first(path.count - 1)) { return; } }
+        let r = find(x, t, name);
+        if r == 0 { return; }
+        name = cell_text(r, 1);
+    }
+}
+fn remove_files<S: Sys>(s: &S, x: u64) -> Answer {
+    let t = table(s, x, b"File");
+    for i in 0..count(t) {
+        let r = each(s, x, t, 1, i, ABSENT);
+        if r == 0 { continue; }
+        let mark = s.t(SCRATCH);
+        if goes(s, x, db::cell(r, 1)) {
+            let path = file_path(s, x, cell_text(r, 0));
+            let k = path.after_last(92);
+            data(s, x, &[NOTHING, path.from(k), NOTHING, NOTHING, NOTHING, NOTHING, NOTHING, NOTHING, NOTHING, path.first(k)])?;
+            drop_file(s, x, path);
+            crate::msi_ui::pump(s, x)?;
+        }
+        s.set_t(SCRATCH, mark);
+    }
+    // The table RemoveFile: 1 when a component is installed, 2 when it goes, 3 both. Without a name the folder goes if empty.
+    let t = table(s, x, b"RemoveFile");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let state = action_of(s, x, db::cell(r, 1));
+        let mode = cell_number(r, 4);
+        if !(state == LOCAL && mode & 1 != 0 || state == ABSENT && mode & 2 != 0) { continue; }
+        let mark = s.t(SCRATCH);
+        let folder = get(x, cell_text(r, 3));
+        let name = long_name(cell_text(r, 2));
+        if folder.count != 0 {
+            if name.count == 0 { drop_folder(s, x, folder); }
+            else if name.find(42) == name.count && name.find(63) == name.count { drop_file(s, x, crate::shellapi::join(s, folder, name)); }
+            else {
+                let (list, n) = crate::shellapi::names(s, folder, name)?;
+                for k in 0..n { let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) }; if peek(list + 24 * k + 16) & 0x10 == 0 { drop_file(s, x, crate::shellapi::join(s, folder, w)); } give_back(w.at); }
+            }
+        }
+        s.set_t(SCRATCH, mark);
+    }
+    let t = table(s, x, b"Component");
+    let c = column(s, t, b"Directory_");
+    // Twice: a folder may wait for one that is in it.
+    for _ in 0..2u64 { for i in 0..count(t) { let r = row(t, i); if r != 0 && peek(peek(x + X_COMPONENTS) + K_SIZE * i + K_ACTION) == ABSENT { let mark = s.t(SCRATCH); drop_empty(s, x, cell_text(r, c)); s.set_t(SCRATCH, mark); } } }
+    Ok(0)
+}
+fn folders<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let t = table(s, x, b"CreateFolder");
+    for i in 0..count(t) {
+        let r = each(s, x, t, 1, i, if make { LOCAL } else { ABSENT });
+        let path = get(x, cell_text(r, 0));
+        if r == 0 || path.count == 0 { continue; }
+        let code = add(s, x, if make { MAKE_FOLDER } else { DROP_FOLDER }, 0, 0, &[path])?;
+        if code != 0 { return Ok(code); }
+    }
+    Ok(0)
+}
+fn copy_step<S: Sys>(s: &S, x: u64, moves: bool, from: Wide, to: Wide) -> Answer {
+    if !exists(s, from) { return Ok(0); }
+    let _ = make_folder(s, x, to.first(to.after_last(92)));
+    if exists(s, to) && !put_aside(s, x, to) { error(s, x, 1304, to, NOTHING)?; return Ok(FAILURE); }
+    if files::copied(s, from, to, false)? == 0 { error(s, x, 1304, to, NOTHING)?; return Ok(FAILURE); }
+    undo(x, U_FILE, 0, 0, &[to]);
+    if moves { drop_file(s, x, from); }
+    Ok(0)
+}
+/// DuplicateFile: a key, the component, the file, a new name and a folder. MoveFile: a key, the component, names, a new
+/// name, the folders from and to, and 1 to move.
+fn copies<S: Sys>(s: &S, x: u64, moves: bool) -> Answer {
+    let t = table(s, x, if moves { b"MoveFile" } else { b"DuplicateFile" });
+    for i in 0..count(t) {
+        let r = each(s, x, t, 1, i, LOCAL);
+        if r == 0 { continue; }
+        let mark = s.t(SCRATCH);
+        if !moves {
+            let from = file_path(s, x, cell_text(r, 2));
+            let to = copy_of(s, x, r, from);
+            if to.count != 0 { let code = add(s, x, COPY_FILE, 0, 0, &[from, to])?; if code != 0 { return Ok(code); } }
+        } else {
+            let (from, to) = (get(x, cell_text(r, 4)), get(x, cell_text(r, 5)));
+            let (name, new) = (cell_text(r, 2), long_name(cell_text(r, 3)));
+            let bits = cell_number(r, 6);
+            if from.count != 0 && to.count != 0 {
+                let (list, n) = if name.count == 0 { (0, 0) } else { crate::shellapi::names(s, from, name)? };
+                for k in 0..n {
+                    let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+                    if peek(list + 24 * k + 16) & 0x10 == 0 { add(s, x, COPY_FILE, bits & 1, 0, &[crate::shellapi::join(s, from, w), crate::shellapi::join(s, to, if new.count == 0 || n > 1 { w } else { new })])?; }
+                    give_back(w.at);
+                }
+            }
+        }
+        s.set_t(SCRATCH, mark);
+    }
+    Ok(0)
+}
+fn copy_of<S: Sys>(s: &S, x: u64, r: u64, from: Wide) -> Wide {
+    let k = from.after_last(92);
+    let folder = cell_text(r, 4);
+    let folder = if folder.count == 0 { from.first(k) } else { get(x, folder) };
+    let new = long_name(cell_text(r, 3));
+    if folder.count == 0 { NOTHING } else { crate::shellapi::join(s, folder, if new.count == 0 { from.from(k) } else { new }) }
+}
+fn drop_copies<S: Sys>(s: &S, x: u64) -> Answer {
+    let t = table(s, x, b"DuplicateFile");
+    for i in 0..count(t) { let r = each(s, x, t, 1, i, ABSENT); if r != 0 { let w = copy_of(s, x, r, file_path(s, x, cell_text(r, 2))); if w.count != 0 { add(s, x, DROP_FILE, 0, 0, &[w])?; } } }
+    Ok(0)
+}
+
+// The registry.
+
+/// A key by its whole path, as it is and not as 32-bit programs see it.
+fn open_whole<S: Sys>(s: &S, path: Wide, make: bool) -> u64 {
+    let old = s.t(KEY_VIEW);
+    s.set_t(KEY_VIEW, 0x100);
+    let k = if make { registry::create(s, 0, path, false).map(|r| r.0).unwrap_or(0) } else { registry::open(s, 0, path).unwrap_or(0) };
+    s.set_t(KEY_VIEW, old);
+    k
+}
+/// A key's whole path, for undoing.
+fn whole<S: Sys>(s: &S, k: u64) -> Wide { let w = registry::path_of(s, k); let mut b = Buffer::new(s); b.wide(w); b.done() }
+/// Notes a value as it is, to be brought back.
+fn note_value<S: Sys>(s: &S, x: u64, k: u64, name: Wide) {
+    let path = whole(s, k);
+    match registry::get(k, name) {
+        Ok(v) => { let n = peek(v + registry::SIZE); let units = (n + 1) / 2; let at = scratch(s, n + 2); copy(at, peek(v + registry::DATA), n); undo(x, U_VALUE, peek(v + registry::KIND), n, &[path, name, Wide { at, count: units }]); }
+        Err(_) => undo(x, U_VALUE, 0xFFFF, 0, &[path, name]),
+    }
+}
+/// `a` is the root, `b` whether it is for 64-bit programs. A name of "+" makes only the key.
+fn set_value<S: Sys>(s: &S, x: u64, a: u64, b: u64, path: Wide, name: Wide, value: Wide) -> Answer {
+    // The keys that are new, from the first on.
+    let (had, _) = open_key(s, a, path, b != 0, false);
+    let mut first = 0u64;
+    if had == 0 { let mut i = path.count; while i > 0 { i -= 1; if path.get(i) == 92 && open_key(s, a, path.first(i), b != 0, false).0 != 0 { break; } } first = i; }
+    let (k, _) = open_key(s, a, path, b != 0, true);
+    if k == 0 { error(s, x, 1402, path, NOTHING)?; return Ok(FAILURE); }
+    if had == 0 {
+        let mut i = if first == 0 { 0 } else { first + 1 };
+        while i < path.count { i += path.from(i).find(92); let (n, _) = open_key(s, a, path.first(i), b != 0, false); if n != 0 { undo(x, U_KEY, 0, 0, &[whole(s, n)]); } i += 1; }
+    }
+    if value.count == 0 && name.count == 1 && (name.get(0) == 43 || name.get(0) == 42 || name.get(0) == 45) { return Ok(0); }
+    note_value(s, x, k, name);
+    let (kind, at, n) = search::bytes_of(s, value, registry::get(k, name).unwrap_or(0));
+    if registry::set(s, k, name, kind, at, n).is_err() { error(s, x, 1406, name, path)?; return Ok(FAILURE); }
+    Ok(0)
+}
+fn note_tree<S: Sys>(s: &S, x: u64, k: u64) {
+    let mut i = 0u64;
+    while let Ok(v) = registry::nth_value(k, i) { note_value(s, x, k, registry::name_of(v)); i += 1; }
+    i = 0;
+    while let Ok(c) = registry::nth_key(k, i) { note_tree(s, x, c); i += 1; }
+    undo(x, U_NO_KEY, 0, 0, &[whole(s, k)]);
+}
+/// Takes a value away and the keys that get empty by that; with the name "-" the key with all in it.
+fn drop_value<S: Sys>(s: &S, x: u64, a: u64, b: u64, path: Wide, name: Wide) {
+    let (k, _) = open_key(s, a, path, b & 1 != 0, false);
+    if k == 0 { return; }
+    if b & 2 != 0 { note_tree(s, x, k); let _ = crate::k_reg::clear(s, k); let _ = registry::delete(s, k); }
+    else if registry::get(k, name).is_ok() { note_value(s, x, k, name); let _ = registry::unset(s, k, name); }
+    else if b & 4 == 0 { return; }
+    let mut i = path.count;
+    loop {
+        let (k, _) = open_key(s, a, path.first(i), b & 1 != 0, false);
+        if k != 0 {
+            if registry::nth_key(k, 0).is_ok() || registry::nth_value(k, 0).is_ok() { return; }
+            undo(x, U_NO_KEY, 0, 0, &[whole(s, k)]);
+            if registry::delete(s, k).is_err() { return; }
+        }
+        while i > 0 && path.get(i - 1) != 92 { i -= 1; }
+        if i == 0 { return; }
+        i -= 1;
+        // The first one is Windows' own, such as Software.
+        if path.first(i).find(92) == i { return; }
+    }
+}
+/// A value to write, for the actions that make their own.
+pub fn value<S: Sys>(s: &S, x: u64, root: u64, wide: bool, path: Wide, name: Wide, text: Wide) -> Answer { add(s, x, SET_VALUE, root, if wide { 1 } else { 0 }, &[path, name, text]) }
+pub fn no_value<S: Sys>(s: &S, x: u64, root: u64, wide: bool, path: Wide, name: Wide, tree: bool) -> Answer { add(s, x, DROP_VALUE, root, if wide { 1 } else { 0 } | if tree { 2 } else { 0 }, &[path, name]) }
+fn write_values<S: Sys>(s: &S, x: u64) -> Answer {
+    // What is to go first: the table RemoveRegistry.
+    let t = table(s, x, b"RemoveRegistry");
+    for i in 0..count(t) {
+        let r = each(s, x, t, 4, i, LOCAL);
+        if r == 0 { continue; }
+        let (path, name) = (format::words(s, x, cell_text(r, 2))?, format::words(s, x, cell_text(r, 3))?);
+        no_value(s, x, search::root(s, x, cell_number(r, 1)), is_wide(s, x, db::cell(r, 4)), path, name, name.is(b"-"))?;
+    }
+    let t = table(s, x, b"Registry");
+    let c = component_at(s, t);
+    for i in 0..count(t) {
+        let r = each(s, x, t, c, i, LOCAL);
+        if r == 0 { continue; }
+        let mark = s.t(SCRATCH);
+        let (path, name, v) = (format::words(s, x, cell_text(r, 2))?, format::words(s, x, cell_text(r, 3))?, format::words(s, x, cell_text(r, 4))?);
+        // "-" is only for the removal.
+        if !(name.is(b"-") && v.count == 0) {
+            let code = value(s, x, search::root(s, x, cell_number(r, 1)), is_wide(s, x, db::cell(r, c)), path, name, v)?;
+            if code != 0 { return Ok(code); }
+        }
+        s.set_t(SCRATCH, mark);
+    }
+    Ok(0)
+}
+fn remove_values<S: Sys>(s: &S, x: u64) -> Answer {
+    let t = table(s, x, b"Registry");
+    let c = component_at(s, t);
+    for i in 0..count(t) {
+        let r = each(s, x, t, c, i, ABSENT);
+        if r == 0 || !goes(s, x, db::cell(r, c)) { continue; }
+        let mark = s.t(SCRATCH);
+        let (path, name) = (format::words(s, x, cell_text(r, 2))?, format::words(s, x, cell_text(r, 3))?);
+        let only_key = cell_text(r, 4).count == 0;
+        let tree = only_key && (name.is(b"-") || name.is(b"*"));
+        let bits = if is_wide(s, x, db::cell(r, c)) { 1 } else { 0 } | if tree { 2 } else { 0 } | if only_key && name.is(b"+") { 4 } else { 0 };
+        add(s, x, DROP_VALUE, search::root(s, x, cell_number(r, 1)), bits, &[path, name])?;
+        s.set_t(SCRATCH, mark);
+    }
+    Ok(0)
+}
+
+// Shortcuts.
+
+fn shortcut_path<S: Sys>(s: &S, x: u64, r: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(with_slash(s, get(x, cell_text(r, 1))));
+    b.wide(long_name(cell_text(r, 2)));
+    b.ascii(b".lnk");
+    b.done()
+}
+fn shortcuts<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let t = table(s, x, b"Shortcut");
+    let c = component_at(s, t);
+    for i in 0..count(t) {
+        let r = each(s, x, t, c, i, if make { LOCAL } else { ABSENT });
+        if r == 0 { continue; }
+        let path = shortcut_path(s, x, r);
+        if !make { add(s, x, DROP_FILE, 0, 0, &[path])?; add(s, x, DROP_FOLDER, 0, 0, &[if of_system(cell_text(r, 1)) { NOTHING } else { get(x, cell_text(r, 1)) }])?; continue; }
+        let target = cell_text(r, column(s, t, b"Target"));
+        // A feature's name: the key file of the component, which Windows would install with the first start.
+        let to = if target.find(91) < target.count { format::words(s, x, target)? } else { key_path(s, x, component_row(s, x, db::cell(r, c))) };
+        let icon = cell_text(r, column(s, t, b"Icon_"));
+        let icon = if icon.count == 0 { NOTHING } else { icon_path(s, x, icon) };
+        let folder = cell_text(r, column(s, t, b"WkDir"));
+        let folder = if folder.count == 0 { NOTHING } else { let w = get(x, folder); if w.count > 3 && w.get(w.count - 1) == 92 { w.first(w.count - 1) } else { w } };
+        let small = |name: &[u8]| -> u64 { let n = cell_number(r, column(s, t, name)); if n == NULL_INTEGER { 0 } else { n & 0xFFFF } };
+        let show = small(b"ShowCmd");
+        add(s, x, LINK, small(b"IconIndex"), if show == 0 { 1 } else { show } | small(b"Hotkey") << 16,
+            &[path, to, format::words(s, x, cell_text(r, column(s, t, b"Arguments")))?, folder, cell_text(r, column(s, t, b"Description")), icon])?;
+    }
+    Ok(0)
+}
+fn link<S: Sys>(s: &S, x: u64, o: u64) -> Answer {
+    let path = text_at(o, 0);
+    let _ = make_folder(s, x, path.first(path.after_last(92)));
+    let (at, size) = crate::shelllink::encode(s, text_at(o, 1), text_at(o, 2), text_at(o, 3), text_at(o, 4), text_at(o, 5), peek(o + O_A), peek(o + O_B) & 0xFFFF, peek(o + O_B) >> 16);
+    if exists(s, path) { let _ = put_aside(s, x, path); }
+    if !db::write_file(s, path, at, size) { error(s, x, 1304, path, NOTHING)?; return Ok(FAILURE); }
+    undo(x, U_FILE, 0, 0, &[path]);
+    Ok(0)
+}
+/// Where the installer keeps a product's icons and package.
+fn own_folder<S: Sys>(s: &S, x: u64) -> Wide { let mut b = Buffer::new(s); b.ascii(b"C:\\Windows\\Installer\\"); b.wide(of(s, x, b"ProductCode")); b.unit(92); b.done() }
+fn icon_path<S: Sys>(s: &S, x: u64, name: Wide) -> Wide { let mut b = Buffer::new(s); b.wide(own_folder(s, x)); b.wide(name); b.done() }
+fn icons<S: Sys>(s: &S, x: u64) {
+    let t = table(s, x, b"Icon");
+    if count(t) == 0 || everything_goes(s, x) { return; }
+    let _ = make_folder(s, x, own_folder(s, x));
+    let d = peek(x + X_DB);
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let path = icon_path(s, x, cell_text(r, 0));
+        let e = db::stream(d, db::stream_name(s, t, r), 0);
+        if e == 0 || exists(s, path) { continue; }
+        let (at, n) = db::bytes(s, d, e);
+        if db::write_file(s, path, at, n) { undo(x, U_FILE, 0, 0, &[path]); }
+        give_back(at);
+    }
+}
+
+// Files of settings and variables of the environment.
+
+fn ini_values<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    // What of a component that goes was written goes; the table RemoveIniFile is for its coming.
+    for (name, coming) in [(&b"IniFile"[..], true), (&b"RemoveIniFile"[..], false)].iter() {
+        let t = table(s, x, name);
+        let c = component_at(s, t);
+        for i in 0..count(t) {
+            let r = each(s, x, t, c, i, if make { LOCAL } else { ABSENT });
+            if r == 0 || (!make && !*coming) { continue; }
+            let folder = cell_text(r, 2);
+            let folder = if folder.count == 0 { of(s, x, b"WindowsFolder") } else { get(x, folder) };
+            let mode = cell_number(r, 6);
+            let how = if make && *coming { if mode == 1 { 1 } else if mode == 3 { 3 } else { 0 } } else if mode == 3 || mode == 4 { 4 } else { 2 };
+            add(s, x, INI, how, 0, &[crate::shellapi::join(s, folder, long_name(cell_text(r, 1))), format::words(s, x, cell_text(r, 3))?, format::words(s, x, cell_text(r, 4))?, format::words(s, x, cell_text(r, 5))?])?;
+        }
+    }
+    Ok(0)
+}
+/// 0 writes a line, 1 only a new one, 2 takes it away, 3 adds a part to a list with commas, 4 takes one out.
+/// A section and a file with nothing left in them go too: that is this one's choice, so that a removal leaves no folder.
+fn ini<S: Sys>(s: &S, x: u64, how: u64, file: Wide, section: Wide, key: Wide, value: Wide) -> Result<(), Fault> {
+    let g = [guest_text(s, section), guest_text(s, key), guest_text(s, file), crate::shellapi::guest_alloc(s, 4096)];
+    let n = crate::profile::GetPrivateProfileStringW(s, g[0], g[1], 0, g[3], 2048, g[2])?;
+    let had = { let mut b = Buffer::new(s); b.wide(s.wide(g[3])?.first(n)); b.done() };
+    let mut out = value;
+    if how == 3 || how == 4 {
+        let mut b = Buffer::new(s);
+        let mut rest = had;
+        while rest.count != 0 { let k = rest.find(44); if !text::same(rest.first(k), value) && k != 0 { if b.size != 0 { b.unit(44); } b.wide(rest.first(k)); } rest = rest.from(k + 1); }
+        if how == 3 { if b.size != 0 { b.unit(44); } b.wide(value); }
+        out = b.done();
+    }
+    if !(how == 1 && n != 0) {
+        // For undoing: what was there goes aside, and a copy of it takes the change.
+        if let Some((at, size)) = db::read_file(s, file) {
+            if put_aside(s, x, file) && db::write_file(s, file, at, size) { undo(x, U_FILE, 0, 0, &[file]); }
+            give_back(at);
+        } else if how == 2 || how == 4 { for at in g.iter() { guest_free(s, *at); } return Ok(()); }
+        else { make_folder(s, x, file.first(file.after_last(92))); undo(x, U_FILE, 0, 0, &[file]); }
+        let v = if how == 2 || (how == 4 && out.count == 0) { 0 } else { guest_text(s, out) };
+        crate::profile::WritePrivateProfileStringW(s, g[0], g[1], v, g[2])?;
+        if v != 0 { guest_free(s, v); }
+        else {
+            if crate::profile::GetPrivateProfileStringW(s, g[0], 0, 0, g[3], 2048, g[2])? == 0 { crate::profile::WritePrivateProfileStringW(s, g[0], 0, 0, g[2])?; }
+            if let Some((at, size)) = db::read_file(s, file) {
+                let mut some = false;
+                for i in 0..size { if peek8(at + i) > 32 { some = true; break; } }
+                give_back(at);
+                if !some { drop_file(s, x, file); }
+            }
+        }
+    }
+    for at in g.iter() { guest_free(s, *at); }
+    Ok(())
+}
+/// The table Environment: marks before the name say when: "=" at installing, "+" if it isn't there, "-" gone at the
+/// removal, "!" gone at installing, "*" the machine's. In the value [~] is what is there.
+fn variables<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let t = table(s, x, b"Environment");
+    for i in 0..count(t) {
+        let r = each(s, x, t, 3, i, if make { LOCAL } else { ABSENT });
+        if r == 0 { continue; }
+        let mut name = cell_text(r, 1);
+        let mut bits = 0u64;
+        loop { match name.get(0) { 61 => { bits |= 1; } 43 => { bits |= 2; } 45 => { bits |= 4; } 33 => { bits |= 8; } 42 => { bits |= 16; } _ => break } name = name.from(1); }
+        if !make && bits & 4 == 0 { continue; }
+        add(s, x, VARIABLE, bits, if make { 1 } else { 0 }, &[name, format::words(s, x, cell_text(r, 2))?])?;
+    }
+    Ok(0)
+}
+fn variable<S: Sys>(s: &S, x: u64, bits: u64, make: u64, name: Wide, value: Wide) -> Result<(), Fault> {
+    let machine = bits & 16 != 0;
+    let path = ascii(s, if machine { b"System\\CurrentControlSet\\Control\\Session Manager\\Environment" } else { b"Environment" });
+    let (k, _) = open_key(s, if machine { 0x80000002 } else { 0x80000001 }, path, true, true);
+    if k == 0 { return Ok(()); }
+    let old = match registry::get(k, name) { Ok(v) => { let mut b = Buffer::new(s); b.wide(Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim()); b.done() } Err(_) => NOTHING };
+    // The value's own part: what is before or after the zero.
+    let z = value.find(0);
+    let (front, back) = (z < value.count && z != 0, z == 0 && value.count > 1);
+    let own = if front { value.first(z) } else if back { value.from(1) } else { value };
+    let mut b = Buffer::new(s);
+    if make != 0 && bits & 8 == 0 {
+        if bits & 2 != 0 && old.count != 0 { return Ok(()); }
+        if (front || back) && old.count != 0 {
+            let bare = Wide { at: own.at, count: own.count };
+            let part = if front { bare.first(bare.count - if bare.get(bare.count - 1) == 59 { 1 } else { 0 }) } else if bare.get(0) == 59 { bare.from(1) } else { bare };
+            if has_part(old, part) { return Ok(()); }
+            if front { b.wide(own); b.wide(old); } else { b.wide(old); b.wide(own); }
+        } else { let w = if back && own.get(0) == 59 { own.from(1) } else { own }; b.wide(w); }
+    } else if front || back {
+        let part = own;
+        let part = if part.get(0) == 59 { part.from(1) } else { part };
+        let part = if part.count != 0 && part.get(part.count - 1) == 59 { part.first(part.count - 1) } else { part };
+        let mut rest = old;
+        while rest.count != 0 { let n = rest.find(59); if !text::same(rest.first(n), part) { if b.size != 0 { b.unit(59); } b.wide(rest.first(n)); } rest = rest.from(n + 1); }
+    }
+    note_value(s, x, k, name);
+    if b.size == 0 { let _ = registry::unset(s, k, name); return Ok(()); }
+    let w = b.done();
+    b.unit(0);
+    let _ = registry::set(s, k, name, if w.find(37) < w.count { 2 } else { 1 }, b.at, b.size);
+    Ok(())
+}
+fn has_part(list: Wide, part: Wide) -> bool { let mut rest = list; while rest.count != 0 { let n = rest.find(59); if text::same(rest.first(n), part) { return true; } rest = rest.from(n + 1); } false }
+
+// Services and modules.
+
+fn services<S: Sys>(s: &S, x: u64) -> Answer {
+    let t = table(s, x, b"ServiceInstall");
+    let c = component_at(s, t);
+    for i in 0..count(t) {
+        let r = each(s, x, t, c, i, LOCAL);
+        if r == 0 { continue; }
+        let path = key_path(s, x, component_row(s, x, db::cell(r, c)));
+        let mut line = Buffer::new(s);
+        line.unit(34);
+        line.wide(path);
+        line.unit(34);
+        let arguments = format::words(s, x, cell_text(r, 10))?;
+        if arguments.count != 0 { line.unit(32); line.wide(arguments); }
+        let code = add(s, x, SERVICE, cell_number(r, 3), cell_number(r, 4) | (cell_number(r, 5) & 0xFFFF) << 32,
+            &[format::words(s, x, cell_text(r, 1))?, format::words(s, x, cell_text(r, 2))?, line.done(), format::words(s, x, cell_text(r, 7))?, format::words(s, x, cell_text(r, 8))?, format::words(s, x, cell_text(r, 12))?])?;
+        if code != 0 { return Ok(code); }
+    }
+    Ok(0)
+}
+/// The table ServiceControl: its bits are for the installation, and those 4 higher for the removal. 1 starts, 2 stops, 8 deletes.
+fn service_events<S: Sys>(s: &S, x: u64, coming: u64, going: u64) -> Answer {
+    let t = table(s, x, b"ServiceControl");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let state = action_of(s, x, db::cell(r, 5));
+        let bits = cell_number(r, 2);
+        if !(state == LOCAL && bits & coming != 0 || state == ABSENT && bits & going != 0) { continue; }
+        let code = add(s, x, CONTROL, coming, cell_number(r, 4) & 1, &[format::words(s, x, cell_text(r, 1))?, format::words(s, x, cell_text(r, 3))?])?;
+        if code != 0 { return Ok(code); }
+    }
+    Ok(0)
+}
+fn modules<S: Sys>(s: &S, x: u64, make: bool) -> Answer {
+    let (t, tf) = (table(s, x, b"SelfReg"), table(s, x, b"File"));
+    for i in 0..count(t) {
+        let r = row(t, i);
+        let f = db::keyed(tf, if r == 0 { 0 } else { db::cell(r, 0) });
+        if f == 0 || action_of(s, x, db::cell(f, 1)) != if make { LOCAL } else { ABSENT } { continue; }
+        add(s, x, REGISTER_ITSELF, if make { 1 } else { 0 }, 0, &[file_path(s, x, cell_text(f, 0))])?;
+    }
+    Ok(0)
+}
+
+// The product and its components.
+
+/// A component's key path: a file, a value of the registry as "02:\key\name", or its folder.
+pub fn key_path<S: Sys>(s: &S, x: u64, r: u64) -> Wide {
+    let t = table(s, x, b"Component");
+    let (key, bits) = (cell_text(r, column(s, t, b"KeyPath")), cell_number(r, column(s, t, b"Attributes")));
+    if key.count == 0 { return get(x, cell_text(r, column(s, t, b"Directory_"))); }
+    if bits & 32 != 0 { return NOTHING; }
+    if bits & 4 == 0 { return file_path(s, x, key); }
+    let q = find(x, table(s, x, b"Registry"), key);
+    let mut b = Buffer::new(s);
+    let base = search::root(s, x, cell_number(q, 1)) & 3;
+    b.number(if bits & 256 != 0 { 2 } else { 0 }, true);
+    b.number(base, true);
+    b.ascii(b":\\");
+    b.wide(format::words(s, x, cell_text(q, 2)).unwrap_or(NOTHING));
+    b.unit(92);
+    b.wide(format::words(s, x, cell_text(q, 3)).unwrap_or(NOTHING));
+    b.done()
+}
+fn components<S: Sys>(s: &S, x: u64) {
+    let t = table(s, x, b"Component");
+    let code = of(s, x, b"ProductCode");
+    let c = column(s, t, b"ComponentId");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let state = peek(peek(x + X_COMPONENTS) + K_SIZE * i + K_ACTION);
+        let id = cell_text(r, c);
+        if id.count == 0 || state == NO_STATE { continue; }
+        let mark = s.t(SCRATCH);
+        if state == LOCAL {
+            if product::component(s, id, code) == None { undo(x, U_COMPONENT, 0, 0, &[id, code]); }
+            product::set_component(s, id, code, key_path(s, x, r));
+        }
+        s.set_t(SCRATCH, mark);
+    }
+}
+const UNINSTALL: &[u8] = b"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\";
+fn uninstall_key<S: Sys>(s: &S, x: u64) -> (u64, Wide) { let mut b = Buffer::new(s); b.ascii(UNINSTALL); b.wide(of(s, x, b"ProductCode")); (search::root(s, x, 0xFFFF), b.done()) }
+fn put_dword<S: Sys>(s: &S, k: u64, name: &[u8], n: u64) { let at = scratch(s, 8); poke32(at, n); let _ = registry::set(s, k, ascii(s, name), 4, at, 4); }
+/// Writes what is known of the product: for programs that look below Uninstall, and for the installer's own functions.
+fn register<S: Sys>(s: &S, x: u64) -> Result<(), Fault> {
+    let code = of(s, x, b"ProductCode");
+    if !product::installed(s, code) { undo(x, U_PRODUCT, 0, 0, &[code]); }
+    let folder = own_folder(s, x);
+    let cached = { let mut b = Buffer::new(s); b.wide(folder); b.ascii(b"package.msi"); b.done() };
+    let from = db::path(peek(x + X_DB));
+    if !text::same(from, cached) && !exists(s, cached) { let _ = crate::shell::make_all(s, folder.first(folder.count - 1)); let _ = files::copied(s, from, cached, false)?; let _ = files::set_attributes(s, cached, 0x80); }
+    let (base, path) = uninstall_key(s, x);
+    let (k, _) = open_key(s, base, path, peek(x + X_WIDE) != 0, true);
+    let version = of(s, x, b"ProductVersion");
+    let v = crate::msi_run::version(version);
+    let place = of(s, x, b"ARPINSTALLLOCATION");
+    let source = of(s, x, b"SourceDir");
+    // Each value with the property it comes from.
+    let texts: [(&[u8], &[u8]); 12] = [(b"DisplayName", b"ProductName"), (b"DisplayVersion", b"ProductVersion"), (b"Publisher", b"Manufacturer"), (b"Comments", b"ARPCOMMENTS"), (b"Contact", b"ARPCONTACT"), (b"HelpLink", b"ARPHELPLINK"),
+        (b"HelpTelephone", b"ARPHELPTELEPHONE"), (b"URLInfoAbout", b"ARPURLINFOABOUT"), (b"URLUpdateInfo", b"ARPURLUPDATEINFO"), (b"Readme", b"ARPREADME"), (b"Size", b"ARPSIZE"), (b"AuthorizedCDFPrefix", b"ARPAUTHORIZEDCDFPREFIX")];
+    let day = day(s);
+    if k != 0 {
+        for p in texts.iter() { let w = of(s, x, p.1); if w.count != 0 { product::set_text(s, k, ascii(s, p.0), w); } }
+        product::set_text(s, k, ascii(s, b"InstallDate"), day);
+        product::set_text(s, k, ascii(s, b"InstallLocation"), place);
+        product::set_text(s, k, ascii(s, b"InstallSource"), source);
+        let no_change = of(s, x, b"ARPNOMODIFY").count != 0;
+        let mut b = Buffer::new(s);
+        b.ascii(b"MsiExec.exe /");
+        b.unit(if no_change { 88 } else { 73 });
+        b.wide(code);
+        let line = b.done();
+        product::set_text(s, k, ascii(s, b"UninstallString"), line);
+        product::set_text(s, k, ascii(s, b"ModifyPath"), line);
+        for p in [(&b"NoModify"[..], &b"ARPNOMODIFY"[..]), (&b"NoRepair"[..], &b"ARPNOREPAIR"[..]), (&b"NoRemove"[..], &b"ARPNOREMOVE"[..]), (&b"SystemComponent"[..], &b"ARPSYSTEMCOMPONENT"[..])].iter() { if of(s, x, p.1).count != 0 { put_dword(s, k, p.0, 1); } }
+        put_dword(s, k, b"WindowsInstaller", 1);
+        put_dword(s, k, b"Version", v);
+        put_dword(s, k, b"VersionMajor", v >> 24);
+        put_dword(s, k, b"VersionMinor", v >> 16 & 0xFF);
+        put_dword(s, k, b"Language", number_of(s, x, b"ProductLanguage", 0));
+        put_dword(s, k, b"EstimatedSize", files_size(s, x) / 1024);
+        let icon = of(s, x, b"ARPPRODUCTICON");
+        if icon.count != 0 { product::set_text(s, k, ascii(s, b"DisplayIcon"), icon_path(s, x, icon)); }
+    }
+    let own: [(&[u8], &[u8]); 12] = [(b"ProductName", b"ProductName"), (b"VersionString", b"ProductVersion"), (b"Publisher", b"Manufacturer"), (b"Language", b"ProductLanguage"), (b"PackageCode", b"PackageCode"), (b"UpgradeCode", b"UpgradeCode"),
+        (b"HelpLink", b"ARPHELPLINK"), (b"HelpTelephone", b"ARPHELPTELEPHONE"), (b"URLInfoAbout", b"ARPURLINFOABOUT"), (b"URLUpdateInfo", b"ARPURLUPDATEINFO"), (b"RegOwner", b"USERNAME"), (b"RegCompany", b"COMPANYNAME")];
+    for p in own.iter() { product::set_value(s, code, ascii(s, p.0), of(s, x, p.1)); }
+    product::set_value(s, code, ascii(s, b"ProductID"), of(s, x, b"ProductID"));
+    product::set_value(s, code, ascii(s, b"InstallDate"), day);
+    product::set_value(s, code, ascii(s, b"InstallLocation"), place);
+    if !text::same(from, cached) { product::set_value(s, code, ascii(s, b"InstallSource"), source); let name = from.from(from.after_last(92)); product::set_value(s, code, ascii(s, b"PackageName"), name); }
+    product::set_value(s, code, ascii(s, b"LocalPackage"), cached);
+    product::set_value(s, code, ascii(s, b"AssignmentType"), ascii(s, if of(s, x, b"ALLUSERS").count != 0 { b"1" } else { b"0" }));
+    let icon = of(s, x, b"ARPPRODUCTICON");
+    if icon.count != 0 { product::set_value(s, code, ascii(s, b"ProductIcon"), icon_path(s, x, icon)); }
+    let number = |n: u64| -> Wide { let mut b = Buffer::new(s); b.number(n, true); b.done() };
+    product::set_value(s, code, ascii(s, b"Version"), number(v));
+    product::set_value(s, code, ascii(s, b"VersionMajor"), number(v >> 24));
+    product::set_value(s, code, ascii(s, b"VersionMinor"), number(v >> 16 & 0xFF));
+    if of(s, x, b"UpgradeCode").count != 0 { product::set_upgrade(s, of(s, x, b"UpgradeCode"), code); }
+    let t = table(s, x, b"Feature");
+    for i in 0..count(t) {
+        let r = row(t, i);
+        if r == 0 { continue; }
+        let f = peek(x + X_FEATURES) + F_SIZE * i;
+        let state = if peek(f + F_ACTION) != NO_STATE { peek(f + F_ACTION) } else { peek(f + F_INSTALLED) };
+        product::set_feature(s, code, cell_text(r, 0), state, cell_text(r, 1));
+    }
+    // The components that went with a feature.
+    drop_components(s, x, false);
+    Ok(())
+}
+fn drop_components<S: Sys>(s: &S, x: u64, all: bool) {
+    let t = table(s, x, b"Component");
+    let c = column(s, t, b"ComponentId");
+    let code = of(s, x, b"ProductCode");
+    for i in 0..count(t) { let r = row(t, i); if r != 0 && (all || peek(peek(x + X_COMPONENTS) + K_SIZE * i + K_ACTION) == ABSENT) { let mark = s.t(SCRATCH); product::drop_component(s, cell_text(r, c), code); s.set_t(SCRATCH, mark); } }
+}
+fn unregister<S: Sys>(s: &S, x: u64) {
+    let (base, path) = uninstall_key(s, x);
+    let (k, _) = open_key(s, base, path, peek(x + X_WIDE) != 0, false);
+    if k != 0 { let _ = crate::k_reg::clear(s, k); let _ = registry::delete(s, k); }
+    drop_components(s, x, true);
+    product::forget(s, of(s, x, b"ProductCode"));
+    let folder = own_folder(s, x);
+    let folder = folder.first(folder.count - 1);
+    if files::folder_exists(s, folder) { empty_folder(s, folder); let _ = files::remove_folder(s, folder); }
+}

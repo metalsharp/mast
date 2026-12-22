@@ -1,0 +1,1306 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's smaller parts: numbers and names compared, usages, revocation, which certificate and which hash is good enough, chains chosen by
+//! criteria, a certificate's private key by name, identifiers of keys and what is kept with them, private keys as PKCS #8, extensions as
+//! text, and the functions for OIDs that programs and DLLs give crypt32.
+
+use crate::asn::{self, Image};
+use crate::certs_lists::status_in;
+use crate::chains::{self, P_BYTES, P_SIZE, dropped, property, set_property, way_of};
+use crate::cng::{self, put_part};
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::k_base::{fail, maybe_wide, narrow_in};
+use crate::k_memory::free_guest;
+use crate::k_process::kept;
+use crate::layout::{set_handle, word_of};
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, keep_wide, same, scratch};
+use crate::pfx::{KEY_NAME, key_for};
+use crate::process::guest_keep;
+use crate::registry;
+use crate::rtl::set_last_error;
+use crate::secure;
+use crate::state::*;
+use crate::text;
+
+const BAD_PARAMETER: u64 = 87;
+const NO_FILE: u64 = 2;
+const NOT_FOUND: u64 = 0x80092004;
+const BAD_TAG: u64 = 0x8009310B;
+const BAD_ALGORITHM: u64 = 0x80090008;
+const NO_KEY: u64 = 0x8009000D;
+const MORE: u64 = 234;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+/// A property of the runtime's own: what CRYPT_KEY_PROV_INFO said, the type, the flags, the kind of key, the counts of the container's name
+/// and the provider's, and both names.
+pub const KEY_FACTS: u64 = 0x1_0000_0003;
+/// Places in `kept`: the texts of `CryptFindLocalizedName`, functions that were installed, and OIDs that were registered.
+pub const TITLES: u64 = 1592;
+const FUNCTIONS: u64 = 1600;
+const NAMED: u64 = 1608;
+
+/// A structure for the program, with the size it needs: ERROR_MORE_DATA if there is less room, and nothing but the size without a place.
+pub fn give_image<S: Sys>(s: &S, m: &mut Image<S>, to: u64, size: u64) -> Answer {
+    let room = s.r32(size)?;
+    s.w32(size, m.b.size)?;
+    if to == 0 { return Ok(1); }
+    if room < m.b.size { return fail(s, MORE); }
+    m.give(to)?;
+    Ok(1)
+}
+fn put_text<S: Sys>(m: &mut Image<S>, field: u64, w: Wide) { let mut b = Buffer::new(m.s); b.wide(w); b.unit(0); m.bytes(field, b.at, b.size); }
+fn put_narrow_text<S: Sys>(m: &mut Image<S>, field: u64, w: Wide) { let mut b = Buffer::new(m.s); for i in 0..w.count { b.byte(w.get(i)); } b.byte(0); m.bytes(field, b.at, b.size); }
+/// A narrow text for the program, to be freed.
+fn lend<S: Sys>(s: &S, w: Wide) -> Answer { let g = guest_keep(s, w.count + 1); if g != 0 { for i in 0..w.count { s.w8(g + i, w.get(i))?; } } Ok(g) }
+
+// A certificate's private key by name.
+
+/// CRYPT_KEY_PROV_INFO at a place of the program's, as it is kept.
+fn packed<'a, S: Sys>(s: &'a S, data: u64) -> Result<Buffer<'a, S>, Fault> {
+    let w = s.word(data);
+    let (container, by) = (s.rp(data)?, s.rp(data + w)?);
+    let (container, by) = (if container == 0 { NOTHING } else { s.wide(container)? }, if by == 0 { NOTHING } else { s.wide(by)? });
+    let mut b = Buffer::new(s);
+    b.u32(s.r32(data + 2 * w)?);
+    b.u32(s.r32(data + 2 * w + 4)?);
+    b.u32(s.r32(data + if w == 4 { 24 } else { 40 })?);
+    b.u32(container.count);
+    b.u32(by.count);
+    b.wide(container);
+    b.wide(by);
+    Ok(b)
+}
+pub fn note_facts<S: Sys>(s: &S, block: u64, data: u64) -> Result<(), Fault> { let b = packed(s, data)?; set_property(s, block, KEY_FACTS, b.at, b.size); Ok(()) }
+/// The same from a store's bytes.
+pub fn remember<S: Sys>(s: &S, block: u64, at: u64, n: u64) {
+    if n < 20 || 20 + 2 * (peek32(at + 12) + peek32(at + 16)) != n { return; }
+    set_property(s, block, KEY_FACTS, at, n);
+    if peek32(at + 12) != 0 { set_property(s, block, KEY_NAME, at + 20, 2 * peek32(at + 12)); }
+}
+fn unpacked<S: Sys>(s: &S, at: u64, to: u64, size: u64) -> Answer {
+    let (c, p) = (peek32(at + 12), peek32(at + 16));
+    let mut m = Image::new(s);
+    let w = m.word;
+    m.room(if w == 4 { 28 } else { 48 });
+    if c != 0 { put_text(&mut m, 0, Wide { at: at + 20, count: c }); }
+    if p != 0 { put_text(&mut m, w, Wide { at: at + 20 + 2 * c, count: p }); }
+    m.number(2 * w, peek32(at));
+    m.number(2 * w + 4, peek32(at + 4));
+    m.number(if w == 4 { 24 } else { 40 }, peek32(at + 8));
+    give_image(s, &mut m, to, size)
+}
+/// CERT_KEY_PROV_INFO_PROP_ID: what a program said, or for a key that Mast made itself the provider of ncrypt's keys.
+pub fn key_facts<S: Sys>(s: &S, block: u64, to: u64, size: u64) -> Answer {
+    let p = property(s, block, KEY_FACTS);
+    if p != 0 { return unpacked(s, p + P_BYTES, to, size); }
+    let p = property(s, block, KEY_NAME);
+    if p == 0 { return fail(s, NOT_FOUND); }
+    let by = ascii(s, b"Microsoft Software Key Storage Provider");
+    let mut b = Buffer::new(s);
+    for v in [0u64, 0, 0, peek(p + P_SIZE) / 2, by.count].iter() { b.u32(*v); }
+    b.bytes(p + P_BYTES, peek(p + P_SIZE));
+    b.wide(by);
+    unpacked(s, b.at, to, size)
+}
+/// CryptFindCertificateKeyProvInfo: whether there is a private key that is the certificate's, which then has it.
+pub fn CryptFindCertificateKeyProvInfo<S: Sys>(s: &S, c: u64, _flags: u64, _reserved: u64) -> Answer {
+    let Some(b) = block_of(s, c) else { return fail(s, BAD_PARAMETER); };
+    let k = key_for(s, b);
+    if k != 0 && crate::pfx::belongs(s, b, k) { Ok(1) } else { fail(s, NO_KEY) }
+}
+
+// Numbers, algorithms and names.
+
+/// CertAlgIdToOID: a text that stays, or null. CertOIDToAlgId: 0 for one that isn't known.
+pub fn CertAlgIdToOID<S: Sys>(s: &S, number: u64) -> Answer {
+    let (mut o, each, w) = crate::certs_more::table(s);
+    if o == 0 { return Ok(0); }
+    let end = o + each * 39;
+    let number = number & 0xFFFFFFFF;
+    if number == 0 { return Ok(0); }
+    // CALG_RSA_SIGN 0x2400 is the same OID as CALG_RSA_KEYX.
+    let number = if number == 0x2400 { 0xA400 } else { number };
+    while o < end { if peek32(o + 3 * w) <= 3 && peek32(o + 3 * w + 4) == number { return s.rp(o + w); } o += each; }
+    Ok(0)
+}
+pub fn CertOIDToAlgId<S: Sys>(s: &S, name: u64) -> Answer {
+    if name == 0 { return Ok(0); }
+    let i = crate::certs_more::CryptFindOIDInfo(s, 1, name, 0)?;
+    if i == 0 { Ok(0) } else { s.r32(i + 3 * s.word(i) + 4) }
+}
+/// CertCompareIntegerBlob: numbers with the lowest byte first, whose highest bytes don't count as long as they only repeat the sign.
+pub fn CertCompareIntegerBlob<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    let short = |x: (u64, u64)| { let (at, mut n) = x; while n > 1 && (peek8(at + n - 1) == 0 && peek8(at + n - 2) & 0x80 == 0 || peek8(at + n - 1) == 0xFF && peek8(at + n - 2) & 0x80 != 0) { n -= 1; } (at, n) };
+    let ((p, n), (q, m)) = (short(blob_at(s, a)?), short(blob_at(s, b)?));
+    Ok(if n == m && same(p, q, n) { 1 } else { 0 })
+}
+fn same_text<S: Sys>(s: &S, a: u64, b: u64) -> Result<bool, Fault> { let n = s.length(a, 1)?; Ok(n == s.length(b, 1)? && same(s.span(a, n + 1, READ)?, s.span(b, n + 1, READ)?, n)) }
+pub fn CertFindAttribute<S: Sys>(s: &S, name: u64, count: u64, list: u64) -> Answer {
+    if name == 0 { return fail(s, BAD_PARAMETER); }
+    let each = 3 * s.word(list);
+    for i in 0..count & 0xFFFFFFFF { if same_text(s, name, s.rp(list + each * i)?)? { return Ok(list + each * i); } }
+    Ok(0)
+}
+/// CertFindRDNAttr: the first CERT_RDN_ATTR of a CERT_NAME_INFO with an OID.
+pub fn CertFindRDNAttr<S: Sys>(s: &S, name: u64, info: u64) -> Answer {
+    let w = s.word(info);
+    let (count, list) = (s.r32(info)?, s.rp(info + w)?);
+    for i in 0..count {
+        let rdn = list + 2 * w * i;
+        let (n, a) = (s.r32(rdn)?, s.rp(rdn + w)?);
+        for k in 0..n { if same_text(s, name, s.rp(a + 4 * w * k)?)? { return Ok(a + 4 * w * k); } }
+    }
+    Ok(0)
+}
+/// CertIsRDNAttrsInCertificateName: whether each of a CERT_RDN's attributes is in some part of a name. CERT_UNICODE_IS_RDN_ATTRS_FLAG 1 says that the
+/// texts are wide, CERT_CASE_INSENSITIVE_IS_RDN_ATTRS_FLAG 2 what it says. No OID, the kind CERT_RDN_ANY_TYPE 0 and no value stand for any.
+pub fn CertIsRDNAttrsInCertificateName<S: Sys>(s: &S, _encoding: u64, flags: u64, name: u64, rdn: u64) -> Answer {
+    let (at, n) = blob_at(s, name)?;
+    let w = s.word(rdn);
+    let (count, list) = (s.r32(rdn)?, s.rp(rdn + w)?);
+    let Some((0x30, c, l, _)) = tlv(at, at + n) else { return fail(s, BAD_TAG); };
+    for i in 0..count {
+        let a = list + 4 * w * i;
+        let (kind, own) = (s.r32(a + w)? & 0xFF, s.rp(a)?);
+        let own = if own == 0 { 0 } else { let size = s.length(own, 1)?; s.span(own, size + 1, READ)? };
+        let any = s.rp(a + 3 * w)? == 0;
+        let (v, vn) = blob_at(s, a + 2 * w)?;
+        // A text without a size ends with a zero.
+        let wanted = if any { Wide { at: 0, count: 0 } } else if flags & 1 != 0 { if vn == 0 { s.wide(s.rp(a + 3 * w)?)? } else { Wide { at: v, count: vn / 2 } } }
+            else if vn == 0 { narrow_in(s, s.rp(a + 3 * w)?)? } else { let c = scratch(s, 2 * vn); for k in 0..vn { poke16(c + 2 * k, peek8(v + k)); } Wide { at: c, count: vn } };
+        let (mut p, mut good) = (c, false);
+        while p < c + l && !good {
+            let Some((0x31, r, rl, next)) = tlv(p, c + l) else { return fail(s, BAD_TAG); };
+            p = next;
+            let mut q = r;
+            while q < r + rl && !good {
+                let Some((0x30, x, xl, after)) = tlv(q, r + rl) else { return fail(s, BAD_TAG); };
+                q = after;
+                let Some((6, o, ol, value)) = tlv(x, x + xl) else { return fail(s, BAD_TAG); };
+                let Some((tag, t, tl, _)) = tlv(value, x + xl) else { continue; };
+                if own != 0 && !chains::same_oid(o, ol, own) || kind != 0 && asn::kind_of_tag(tag) != kind { continue; }
+                good = if any { true } else if kind == 1 || kind == 2 { tl == vn && same(t, v, vn) } else {
+                    let have = value_text(s, tag, t, tl);
+                    if flags & 2 != 0 { text::same(have, wanted) } else { have.count == wanted.count && same(have.at, wanted.at, 2 * have.count) }
+                };
+            }
+        }
+        // CRYPT_E_NO_MATCH
+        if !good { return fail(s, 0x80092009); }
+    }
+    Ok(1)
+}
+
+// Usages.
+
+/// The usages of a certificate as OIDs one after the other: by its extension and what was set as CERT_ENHKEY_USAGE_PROP_ID 9; both if both are
+/// there. None if it has neither, so that it is good for all. CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG 2, _PROP_ONLY_ 4.
+pub fn usages<'a, S: Sys>(s: &'a S, b: u64, flags: u64) -> Option<Buffer<'a, S>> {
+    let inside = |at: u64, n: u64| match tlv(at, at + n) { Some((0x30, c, l, _)) => (c, l), _ => (at, 0) };
+    let first = if flags & 4 != 0 { None } else { match extension(b, b"2.5.29.37") { Some((v, n, _)) => Some(inside(v, n)), None => None } };
+    let p = if flags & 2 != 0 { 0 } else { property(s, b, 9) };
+    let second = if p == 0 { None } else { Some(inside(p + P_BYTES, peek(p + P_SIZE))) };
+    let mut o = Buffer::new(s);
+    let (x, y) = match (first, second) { (None, None) => return None, (Some(x), None) => (x, x), (None, Some(y)) => (y, y), (Some(x), Some(y)) => (x, y) };
+    let mut p = x.0;
+    while p < x.0 + x.1 {
+        let Some((6, _, _, next)) = tlv(p, x.0 + x.1) else { break; };
+        let mut q = y.0;
+        while q < y.0 + y.1 {
+            let Some((_, _, _, after)) = tlv(q, y.0 + y.1) else { break; };
+            if after - q == next - p && same(p, q, next - p) { o.bytes(p, next - p); break; }
+            q = after;
+        }
+        p = next;
+    }
+    Some(o)
+}
+/// CertGetEnhancedKeyUsage: none, with CRYPT_E_NOT_FOUND, if the certificate says nothing, which means it is good for all.
+pub fn CertGetEnhancedKeyUsage<S: Sys>(s: &S, c: u64, flags: u64, to: u64, size: u64) -> Answer {
+    let Some(b) = block_of(s, c) else { return fail(s, BAD_PARAMETER); };
+    let list = usages(s, b, flags);
+    let mut m = Image::new(s);
+    let w = m.word;
+    m.room(2 * w);
+    if let Some(list) = &list {
+        let count = asn::count_of(list.at, list.at + list.size).unwrap_or(0);
+        if count != 0 {
+            let at = m.room(w * count);
+            m.number(0, count);
+            m.point(w, at);
+            let mut p = list.at;
+            for i in 0..count { let Some((_, o, ol, next)) = tlv(p, list.at + list.size) else { break; }; m.oid(at + w * i, o, ol); p = next; }
+        }
+    }
+    let r = give_image(s, &mut m, to, size)?;
+    if r != 0 { set_last_error(s, if list.is_none() { NOT_FOUND } else { 0 }); }
+    Ok(r)
+}
+fn set_usages<S: Sys>(s: &S, b: u64, list: &Buffer<S>) {
+    let mut o = Buffer::new(s);
+    put_part(&mut o, 0x30, list.at, list.size);
+    set_property(s, b, 9, o.at, o.size);
+    if let Some(st) = store_of(s, peek(b + B_STORE)) { crate::certs_stores::saved(s, st, 1, b); }
+}
+/// CertSetEnhancedKeyUsage: a CTL_USAGE as the property; null takes it away.
+pub fn CertSetEnhancedKeyUsage<S: Sys>(s: &S, c: u64, usage: u64) -> Answer {
+    let Some(b) = block_of(s, c) else { return fail(s, BAD_PARAMETER); };
+    if usage == 0 { dropped(s, b, 9); return Ok(1); }
+    let mut o = Buffer::new(s);
+    let (count, list) = (s.r32(usage)?, s.rp(usage + s.word(usage))?);
+    for i in 0..count { let w = narrow_in(s, word_of(s, list, i)?)?; if !asn::add_oid(s, &mut o, w) { return fail(s, 0x80070057); } }
+    set_usages(s, b, &o);
+    Ok(1)
+}
+fn change_usage<S: Sys>(s: &S, c: u64, name: u64, add: bool) -> Answer {
+    let Some(b) = block_of(s, c) else { return fail(s, BAD_PARAMETER); };
+    let mut one = Buffer::new(s);
+    if name == 0 || !asn::add_oid(s, &mut one, narrow_in(s, name)?) { return fail(s, 0x80070057); }
+    let (mut o, p) = (Buffer::new(s), property(s, b, 9));
+    if p == 0 && !add { return Ok(1); }
+    if p != 0 {
+        if let Some((0x30, x, l, _)) = tlv(p + P_BYTES, p + P_BYTES + peek(p + P_SIZE)) {
+            let mut q = x;
+            while q < x + l { let Some((_, _, _, next)) = tlv(q, x + l) else { break; }; if next - q != one.size || !same(q, one.at, one.size) { o.bytes(q, next - q); } q = next; }
+        }
+    }
+    if add { o.bytes(one.at, one.size); }
+    set_usages(s, b, &o);
+    Ok(1)
+}
+pub fn CertAddEnhancedKeyUsageIdentifier<S: Sys>(s: &S, c: u64, name: u64) -> Answer { change_usage(s, c, name, true) }
+pub fn CertRemoveEnhancedKeyUsageIdentifier<S: Sys>(s: &S, c: u64, name: u64) -> Answer { change_usage(s, c, name, false) }
+/// CertGetValidUsages: the usages that all of the certificates are good for; the number -1 if that is every one.
+pub fn CertGetValidUsages<S: Sys>(s: &S, count: u64, list: u64, number: u64, to: u64, size: u64) -> Answer {
+    let mut all: Option<Buffer<S>> = None;
+    for i in 0..count & 0xFFFFFFFF {
+        let Some(b) = block_of(s, word_of(s, list, i)?) else { return fail(s, BAD_PARAMETER); };
+        let Some(own) = usages(s, b, 0) else { continue; };
+        all = Some(match all {
+            None => own,
+            Some(before) => {
+                let mut o = Buffer::new(s);
+                let mut p = before.at;
+                while p < before.at + before.size {
+                    let Some((_, _, _, next)) = tlv(p, before.at + before.size) else { break; };
+                    let mut q = own.at;
+                    while q < own.at + own.size { let Some((_, _, _, after)) = tlv(q, own.at + own.size) else { break; }; if after - q == next - p && same(p, q, next - p) { o.bytes(p, next - p); break; } q = after; }
+                    p = next;
+                }
+                o
+            }
+        });
+    }
+    let Some(all) = all else { s.w32(number, 0xFFFFFFFF)?; s.w32(size, 0)?; return Ok(1); };
+    let many = asn::count_of(all.at, all.at + all.size).unwrap_or(0);
+    let mut m = Image::new(s);
+    let w = m.word;
+    m.room(w * many);
+    let mut p = all.at;
+    for i in 0..many { let Some((_, o, ol, next)) = tlv(p, all.at + all.size) else { break; }; m.oid(w * i, o, ol); p = next; }
+    s.w32(number, many)?;
+    give_image(s, &mut m, to, size)
+}
+
+// Whether something is still good.
+
+/// CertVerifyValidityNesting: whether the subject's time is within the issuer's.
+pub fn CertVerifyValidityNesting<S: Sys>(s: &S, subject: u64, issuer: u64) -> Answer {
+    let time = |i: u64| -> Result<(u64, u64), Fault> { let p = s.span(s.part(i, 64, 32), 16, READ)?; Ok((peek(p), peek(p + 8))) };
+    let ((a, b), (c, d)) = (time(subject)?, time(issuer)?);
+    Ok(if a >= c && b <= d { 1 } else { 0 })
+}
+/// CertVerifySubjectCertificateContext: CERT_STORE_SIGNATURE_FLAG 1, _TIME_VALIDITY_FLAG 2 and _REVOCATION_FLAG 4, of which those stay set that are
+/// wrong; CERT_STORE_NO_CRL_FLAG 0x10000 if the issuer's store has no list to ask.
+pub fn CertVerifySubjectCertificateContext<S: Sys>(s: &S, subject: u64, issuer: u64, flags: u64) -> Answer {
+    let Some(b) = block_of(s, subject) else { return fail(s, BAD_PARAMETER); };
+    let asked = s.r32(flags)?;
+    let mut left = asked & 7;
+    if asked & !0x30007 != 0 { return fail(s, 0x80070057); }
+    let i = if issuer == 0 { 0 } else { match block_of(s, issuer) { Some(i) => i, None => return fail(s, BAD_PARAMETER) } };
+    if left & 5 != 0 && i == 0 { return fail(s, 0x80070057); }
+    if left & 1 != 0 {
+        let ((at, n), (d, m)) = (der_of(b), der_of(i));
+        let key = s.secure(secure::KEY_OF, d, m, 0, 0, 0, 0);
+        if key != 0 { if chains::signed_by(s, at, n, key) { left &= !1; } s.secure(secure::NO_KEY, key, 0, 0, 0, 0, 0); }
+    }
+    let now = s.now();
+    if left & 2 != 0 && now >= peek(b + INFO + 64) && now <= peek(b + INFO + 72) { left &= !2; }
+    if left & 4 != 0 {
+        let st = store_of(s, peek(i + B_STORE));
+        match match st { Some(st) => status_in(s, st, b, i, now), None => None } { None => left = left & !4 | 0x10000, Some((true, ..)) => {} Some(_) => left &= !4 }
+    }
+    s.w32(flags, left)?;
+    Ok(1)
+}
+/// CertVerifyRevocation, CERT_CONTEXT_REVOCATION_TYPE 1: by the lists in CERT_REVOCATION_PARA's stores, and else as the Mac finds out, unless
+/// CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION 2 says to ask nobody. A certificate that doesn't say where its lists are is one that can't be checked.
+pub fn CertVerifyRevocation<S: Sys>(s: &S, _encoding: u64, kind: u64, count: u64, list: u64, flags: u64, more: u64, status: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    let size = s.r32(status)?;
+    if kind & 0xFFFFFFFF != 1 || count == 0 || size < 16 { return fail(s, 0x80070057); }
+    s.clear(status + 4, least(size, 24) - 4)?;
+    let (mut stores, mut issuer, mut now) = (Buffer::new(s), 0u64, s.now());
+    if more != 0 {
+        let v = s.word(more);
+        let n = s.r32(more)?;
+        issuer = block_of(s, s.rp(more + v)?).unwrap_or(0);
+        if n >= 4 * v { for i in 0..s.r32(more + 2 * v)? { stores.u64(crate::layout::handle_of(s, s.rp(more + 3 * v)?, i)?); } }
+        if n >= 5 * v { let h = crate::layout::handle(s, more + 4 * v)?; if h != 0 { stores.u64(h); } }
+        if n >= 6 * v { let t = s.rp(more + 5 * v)?; if t != 0 { now = s.r64(t)?; } }
+    }
+    let mut i = 0u64;
+    while i < count {
+        let Some(b) = block_of(s, word_of(s, list, i)?) else { return fail(s, BAD_PARAMETER); };
+        // The next is the issuer of each; with CERT_VERIFY_REV_CHAIN_FLAG 1 that is so.
+        let by = if i + 1 < count && flags & 1 != 0 { block_of(s, word_of(s, list, i + 1)?).unwrap_or(0) } else if i == 0 && issuer != 0 { issuer } else if peek32(b + INFO + 48) == peek32(b + INFO + 80) && same(peek(b + INFO + 56), peek(b + INFO + 88), peek32(b + INFO + 48)) { b } else { 0 };
+        let (mut error, mut reason, mut fresh) = (0u64, 0u64, 0u64);
+        let mut known = None;
+        for k in 0..stores.size / 8 { if by != 0 && known.is_none() { if let Some(st) = store_of(s, peek(stores.at + 8 * k)) { known = status_in(s, st, b, by, now); } } }
+        match known {
+            Some((true, _, r, next, _)) => { error = 0x80092010; reason = r; fresh = next; }
+            Some((false, _, _, next, false)) => fresh = next,
+            _ => {
+                // CRYPT_E_NO_REVOCATION_CHECK and CRYPT_E_REVOCATION_OFFLINE
+                error = if extension(b, b"2.5.29.31").is_none() && extension(b, b"1.3.6.1.5.5.7.1.1").is_none() { 0x80092012 } else { 0x80092013 };
+                if error == 0x80092013 && flags & 2 == 0 {
+                    if let Some(c) = chains::build(s, 0, b, 0, 0, 0, 0x10000000)? {
+                        if let Some(chain) = chains::chain_of(s, c) { let bad = peek32(chains::element(chain, 0) + 16); if bad & 4 != 0 { error = 0x80092010; } else if bad & 0x40 == 0 { error = 0; } }
+                        chains::CertFreeCertificateChain(s, c)?;
+                    }
+                }
+            }
+        }
+        if error != 0 {
+            s.w32(status + 4, i)?;
+            s.w32(status + 8, error)?;
+            s.w32(status + 12, reason)?;
+            return fail(s, error);
+        }
+        // A CERT_REVOCATION_STATUS of the full size has how old the list is, in seconds.
+        if size >= 24 && fresh != 0 { s.w32(status + 16, 1)?; s.w32(status + 20, if fresh > now { 0 } else { (now - fresh) / 10000000 })?; }
+        i += 1;
+    }
+    Ok(1)
+}
+/// CertVerifyCTLUsage: whether a trust list of the stores that CTL_VERIFY_USAGE_PARA gives, or of the store Trust, has a subject for a usage, and
+/// is signed. The status has the list, the entry and the signer.
+pub fn CertVerifyCTLUsage<S: Sys>(s: &S, encoding: u64, kind: u64, subject: u64, usage: u64, _flags: u64, more: u64, status: u64) -> Answer {
+    let w = s.word(status);
+    let size = if w == 4 { 28u64 } else { 48 };
+    if usage == 0 || s.r32(status)? < size { return fail(s, 0x80070057); }
+    s.w32(status + 4, 0)?;
+    s.w32(status + 8, 0)?;
+    let (list_at, signer_at) = (s.rp(status + if w == 4 { 12 } else { 16 })?, s.rp(status + if w == 4 { 20 } else { 32 })?);
+    for to in [list_at, signer_at].iter() { s.wantp(*to, 0)?; }
+    let mut stores = Buffer::new(s);
+    let mut signers = Buffer::new(s);
+    let mut own = 0u64;
+    if more != 0 {
+        let v = s.word(more);
+        for i in 0..s.r32(more + 3 * v)? { stores.u64(crate::layout::handle_of(s, s.rp(more + 4 * v)?, i)?); }
+        for i in 0..s.r32(more + 5 * v)? { signers.u64(crate::layout::handle_of(s, s.rp(more + 6 * v)?, i)?); }
+    }
+    if stores.size == 0 { own = crate::certs_stores::open_system(s, ascii(s, b"Trust"))?; if own != 0 { stores.u64(own); } }
+    // CRYPT_E_NO_VERIFY_USAGE_CHECK, CRYPT_E_NOT_IN_CTL and CRYPT_E_NO_TRUSTED_SIGNER
+    let mut error = 0x80092028u64;
+    let v = s.word(usage);
+    let para = guest_keep(s, 64);
+    s.w32(para, 3 * v)?;
+    s.w32(para + v, s.r32(usage)?)?;
+    s.wp(para + 2 * v, s.rp(usage + v)?)?;
+    for i in 0..stores.size / 8 {
+        let mut c = 0u64;
+        while error != 0 {
+            // CTL_FIND_USAGE 3
+            c = crate::certs_lists::CertFindCTLInStore(s, peek(stores.at + 8 * i), encoding, 0, 3, para, c)?;
+            if c == 0 { break; }
+            error = 0x8009202A;
+            let e = crate::certs_lists::CertFindSubjectInCTL(s, encoding, kind, subject, c, 0)?;
+            if e == 0 { continue; }
+            let h = crate::layout::handle(s, c + 5 * s.word(c))?;
+            let (by, index) = crate::crypt_msg::good_signer(s, h, &signers);
+            if by == 0 { error = 0x8009202B; continue; }
+            error = 0;
+            if list_at != 0 { crate::certs_lists::CertDuplicateCTLContext(s, c)?; s.wp(list_at, c)?; }
+            let info = s.rp(c + 3 * s.word(c))?;
+            let x = s.word(c);
+            s.w32(status + if w == 4 { 16 } else { 24 }, (e - s.rp(info + 11 * x + 16)?) / (4 * x))?;
+            if signer_at != 0 { s.wp(signer_at, context_of(by))?; } else { let_go(s, by); }
+            s.w32(status + if w == 4 { 24 } else { 40 }, index)?;
+        }
+        if c != 0 { crate::certs_lists::CertFreeCTLContext(s, c)?; }
+    }
+    free_guest(s, para);
+    if own != 0 { CertCloseStore(s, own, 0)?; }
+    s.w32(status + 4, error)?;
+    if error == 0 { Ok(1) } else { fail(s, error) }
+}
+
+fn is_weak(w: Wide) -> bool { w.is(b"MD5") || w.is(b"MD4") || w.is(b"MD2") }
+/// CertIsWeakHash: MD5 and older are, as since the update that Microsoft's security advisory 2862973 describes; SHA-1 is only by a policy that an
+/// administrator sets.
+pub fn CertIsWeakHash<S: Sys>(s: &S, _use: u64, name: u64, _flags: u64, _chain: u64, _time: u64, _file: u64) -> Answer { let w = maybe_wide(s, name)?; Ok(if is_weak(w) { 1 } else { 0 }) }
+/// CertIsStrongHashToSign: CERT_STRONG_SIGN_PARA with a list of hashes, CERT_STRONG_SIGN_SERIALIZED_INFO_CHOICE 1, "SHA256;SHA384", and the least bits
+/// of keys, "RSA/2047;ECDSA/255"; or an OID 2, for which SHA-2 is asked, and of the certificate the same.
+pub fn CertIsStrongHashToSign<S: Sys>(s: &S, para: u64, name: u64, certificate: u64) -> Answer {
+    if para == 0 || name == 0 { return fail(s, 0x80070057); }
+    let wanted = s.wide(name)?;
+    let p = s.rp(para + 8)?;
+    let (hashes, bits) = match s.r32(para + 4)? {
+        1 => { let v = s.word(p); (s.wide(s.rp(p + v)?)?, s.wide(s.rp(p + 2 * v)?)?) }
+        2 => { let o = narrow_in(s, p)?; if !o.starts(b"1.3.6.1.4.1.311.72.") { return fail(s, 0x80070057); } (ascii(s, b"SHA256;SHA384;SHA512"), ascii(s, b"RSA/2047;DSA/2047;ECDSA/255")) }
+        _ => return fail(s, 0x80070057),
+    };
+    let part = |list: Wide, key: Wide| -> Option<Wide> {
+        let mut rest = list;
+        while rest.count != 0 {
+            let n = rest.find(59);
+            let one = rest.first(n);
+            let cut = one.find(47);
+            if text::same(one.first(cut), key) { return Some(one.from(least(cut + 1, one.count))); }
+            rest = rest.from(least(n + 1, rest.count));
+        }
+        None
+    };
+    if part(hashes, wanted).is_none() { return fail(s, BAD_ALGORITHM); }
+    if certificate != 0 {
+        let Some(b) = block_of(s, certificate) else { return fail(s, BAD_PARAMETER); };
+        let n = chains::CertGetPublicKeyLength(s, 1, key_in(s, info_of(b)))?;
+        let i = b + INFO;
+        let curve = peek32(i + 120) == 65 || peek32(i + 120) == 97 || peek32(i + 120) == 133;
+        let Some(t) = part(bits, ascii(s, if curve { b"ECDSA" } else { b"RSA" })) else { return fail(s, BAD_ALGORITHM); };
+        let (mut v, mut k) = (0u64, 0u64);
+        while k < t.count && t.get(k) >= 48 && t.get(k) <= 57 { v = 10 * v + t.get(k) - 48; k += 1; }
+        if n <= v { return fail(s, BAD_ALGORITHM); }
+    }
+    Ok(1)
+}
+
+// Choosing chains.
+
+/// Whether a certificate has what CERT_SELECT_CRITERIA asks: the kind, a count, and pointers. Any of them is enough.
+fn fits<S: Sys>(s: &S, b: u64, at: u64) -> Result<Option<bool>, Fault> {
+    let (kind, count, list) = (s.r32(at)?, s.r32(at + 4)?, s.rp(at + 8)?);
+    let i = b + INFO;
+    let blob = |p: u64, at: u64, n: u64| -> Result<bool, Fault> { let (q, m) = blob_at(s, p)?; Ok(m == n && same(q, at, n)) };
+    for k in 0..count {
+        let p = word_of(s, list, k)?;
+        let good = match kind {
+            // _BY_ENHKEY_USAGE
+            1 => match usages(s, b, 0) {
+                None => true,
+                Some(u) => { let n = s.length(p, 1)?; let t = s.span(p, n + 1, READ)?; let (mut q, mut any) = (u.at, false); while q < u.at + u.size { let Some((_, o, ol, next)) = tlv(q, u.at + u.size) else { break; }; any |= chains::same_oid(o, ol, t); q = next; } any }
+            },
+            // _BY_KEY_USAGE: a CERT_EXTENSION's value, a BIT STRING of which all bits have to be there.
+            2 => {
+                let v = s.word(p);
+                let (q, n) = blob_at(s, p + 2 * v)?;
+                let bits = |at: u64, n: u64| match tlv(at, at + n) { Some((3, c, l, _)) => if l > 1 { peek8(c + 1) | if l > 2 { peek8(c + 2) << 8 } else { 0 } } else { 0 }, _ => 0 };
+                match extension(b, b"2.5.29.15") { Some((e, m, _)) => { let want = bits(q, n); bits(e, m) & want == want } None => true }
+            }
+            // _BY_EXTENSION: that it has it, with the same value.
+            5 => { let v = s.word(p); let name = s.rp(p)?; let e = CertFindExtension(s, name, peek32(i + 192), s.rp(s.part(info_of(b), 200, 108))?)?; if e == 0 { false } else { let (q, n) = blob_at(s, p + 2 * v)?; blob(e + 2 * s.word(e), q, n)? } }
+            // _BY_SUBJECT_HOST_NAME
+            6 => chains::is_for(s, b, s.wide(p)?),
+            // _BY_ISSUER_ATTR and _BY_SUBJECT_ATTR: a CERT_RDN. The names are the program's own, in its memory.
+            7 | 8 => { let c = info_of(b); CertIsRDNAttrsInCertificateName(s, 1, 1, c + if kind == 7 { s.part(c, 48, 24) } else { s.part(c, 80, 48) }, p)? != 0 }
+            // _BY_ISSUER_NAME: of any above it, which the chain tells; here its own issuer.
+            9 => blob(p, peek(i + 56), peek32(i + 48))?,
+            // _BY_PUBLIC_KEY: a CERT_PUBLIC_KEY_INFO
+            10 => blob(p + 3 * s.word(p), peek(i + 128), peek32(i + 120))?,
+            // _BY_ISSUER_DISPLAYNAME, _BY_FRIENDLYNAME and _BY_THUMBPRINT
+            12 => { let t = name_text(s, peek(i + 56), peek32(i + 48), 3, true); let wanted = s.wide(p)?; let mut j = 0u64; let mut any = false; while j + wanted.count <= t.count && !any { any = text::same(t.from(j).first(wanted.count), wanted); j += 1; } any }
+            13 => { let q = property(s, b, 11); q != 0 && text::same(Wide { at: q + P_BYTES, count: peek(q + P_SIZE) / 2 }.trim(), s.wide(p)?) }
+            14 => { let (h, n) = hash_of(s, b, 2); blob(p, h, n)? }
+            _ => return Ok(None),
+        };
+        if good { return Ok(Some(true)); }
+    }
+    Ok(Some(count == 0))
+}
+/// CertSelectCertificateChains. Flags: CERT_SELECT_ALLOW_EXPIRED 1, _TRUSTED_ROOT 2, _DISALLOW_SELFSIGNED 4, _HAS_PRIVATE_KEY 8, _HAS_KEY_FOR_SIGNATURE 0x10,
+/// _KEY_EXCHANGE 0x20, _HARDWARE_ONLY 0x40, _ALLOW_DUPLICATES 0x80. Partial: not by policies, a provider's name or TLS signatures, and without the
+/// program's own engine and parameters for the chains but for its store.
+pub fn CertSelectCertificateChains<S: Sys>(s: &S, _context: u64, flags: u64, para: u64, count: u64, criteria: u64, h: u64, number: u64, out: u64) -> Answer {
+    let Some(st) = store_of(s, h) else { return fail(s, BAD_PARAMETER); };
+    s.w32(number, 0)?;
+    s.wp(out, 0)?;
+    let more = if para == 0 { 0 } else { crate::layout::handle(s, para + 2 * s.word(para))? };
+    let each = 8 + s.word(criteria);
+    let mut found = Buffer::new(s);
+    let (mut b, now) = (first_of(s, st), s.now());
+    while b != 0 {
+        let i = b + INFO;
+        let own = peek32(i + 48) == peek32(i + 80) && same(peek(i + 56), peek(i + 88), peek32(i + 48));
+        let mut good = (flags & 1 != 0 || now >= peek(i + 64) && now <= peek(i + 72)) && !(flags & 4 != 0 && own) && flags & 0x40 == 0;
+        if good && flags & 0x38 != 0 { good = key_for(s, b) != 0 || property(s, b, KEY_FACTS) != 0; }
+        for k in 0..count & 0xFFFFFFFF { if good { match fits(s, b, criteria + each * k)? { Some(yes) => good = yes, None => return fail(s, 50) } } }
+        if good { if let Some(c) = chains::build(s, 0, b, 0, if more != 0 { more } else { h }, 0, 0)? {
+            let bad = match chains::chain_of(s, c) { Some(chain) => peek32(chain + 20), None => 0 };
+            // CERT_TRUST_IS_UNTRUSTED_ROOT and _PARTIAL_CHAIN
+            if flags & 2 != 0 && bad & 0x10020 != 0 { chains::CertFreeCertificateChain(s, c)?; } else { found.u64(c); }
+        } }
+        b = peek(b + B_NEXT);
+    }
+    let n = found.size / 8;
+    if n == 0 { return Ok(1); }
+    let w = s.word(out);
+    let g = guest_keep(s, w * n);
+    for k in 0..n { s.wp(g + w * k, peek(found.at + 8 * k))?; }
+    s.w32(number, n)?;
+    s.wp(out, g)?;
+    Ok(1)
+}
+/// CertFreeCertificateChainList: the list; the chains are the program's to free one by one.
+pub fn CertFreeCertificateChainList<S: Sys>(s: &S, list: u64) -> Answer { if list != 0 { free_guest(s, list); } Ok(0) }
+/// CertGetSubjectCertificateFromStore: by the issuer and the number of a CERT_INFO.
+pub fn CertGetSubjectCertificateFromStore<S: Sys>(s: &S, h: u64, encoding: u64, id: u64) -> Answer { if id == 0 { return fail(s, 0x80070057); } CertFindCertificateInStore(s, h, encoding, 0, 0xB0000, id, 0) }
+/// The engine keeps nothing that could be old.
+pub fn CertResyncCertificateChainEngine<S: Sys>(_s: &S, _engine: u64) -> Answer { Ok(1) }
+/// CertRetrieveLogoOrBiometricInfo. Partial: a certificate with the extension of RFC 3709 isn't followed to its picture either.
+pub fn CertRetrieveLogoOrBiometricInfo<S: Sys>(s: &S, c: u64, _kind: u64, _flags: u64, _time: u64, _more: u64, _reserved: u64, _to: u64, _size: u64, _mime: u64) -> Answer {
+    if block_of(s, c).is_none() { return fail(s, BAD_PARAMETER); }
+    fail(s, NOT_FOUND)
+}
+/// The answers of a server about revocation: no chain here has one that could be stapled, so there is no handle, and what works on one has nothing to do.
+pub fn CertOpenServerOcspResponse<S: Sys>(s: &S, chain: u64, _flags: u64, _more: u64) -> Answer { if chains::chain_of(s, chain).is_none() { return fail(s, BAD_PARAMETER); } fail(s, NOT_FOUND) }
+pub fn CertAddRefServerOcspResponse<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(0) }
+pub fn CertCloseServerOcspResponse<S: Sys>(_s: &S, _h: u64, _flags: u64) -> Answer { Ok(0) }
+pub fn CertGetServerOcspResponseContext<S: Sys>(s: &S, _h: u64, _flags: u64, _reserved: u64) -> Answer { fail(s, BAD_PARAMETER) }
+pub fn CertAddRefServerOcspResponseContext<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn CertFreeServerOcspResponseContext<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+
+// Signing.
+
+/// Signs a digest with a key of ncrypt's: where the signature is and its size.
+pub fn sign<S: Sys>(s: &S, k: u64, hash: u64, d: u64, n: u64) -> Option<(u64, u64)> {
+    let (rsa, _, _, _) = cng::public_of(s, k)?;
+    let to = scratch(s, 1024);
+    let m = s.secure(secure::SIGN, cng::mac_of(k), if rsa { hash } else { secure::IN_DER }, d, n, to, 1024);
+    if m == 0 || m > 1024 { None } else { Some((to, m)) }
+}
+/// CryptSignCertificate: the signature of what is encoded, with a key of ncrypt's; Windows gives it with the lowest byte first for RSA, and as r and s in
+/// their sequence for a curve.
+pub fn CryptSignCertificate<S: Sys>(s: &S, h: u64, _which: u64, _encoding: u64, from: u64, n: u64, algorithm: u64, _more: u64, to: u64, size: u64) -> Answer {
+    let k = crate::certs_more::named_key(s, h);
+    if k == 0 { return fail(s, NO_KEY); }
+    let mut a = Buffer::new(s);
+    if !asn::put_algorithm(s, &mut a, algorithm)? { return fail(s, 0x80092002); }
+    let Some((0x30, x, xl, _)) = tlv(a.at, a.at + a.size) else { return fail(s, BAD_ALGORITHM); };
+    let Some((6, o, ol, _)) = tlv(x, x + xl) else { return fail(s, BAD_ALGORITHM); };
+    let Some((way, hash)) = way_of(o, ol) else { return fail(s, BAD_ALGORITHM); };
+    let n = n & 0xFFFFFFFF;
+    let d = scratch(s, 64);
+    let m = s.digest(hash, 0, 0, s.span(from, n, READ)?, n, d);
+    let Some((at, m)) = sign(s, k, hash, d, m) else { return fail(s, NO_KEY); };
+    give_bytes(s, if way == secure::IN_DER { at } else { asn::reversed(s, at, m) }, m, to, size)
+}
+/// CryptHashToBeSigned: the hash of the first part of something signed, by the algorithm that it says.
+pub fn CryptHashToBeSigned<S: Sys>(s: &S, _provider: u64, _encoding: u64, from: u64, n: u64, to: u64, size: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let p = s.span(from, n, READ)?;
+    let Some((0x30, c, l, _)) = tlv(p, p + n) else { return fail(s, BAD_TAG); };
+    let Some((_, _, _, after)) = tlv(c, c + l) else { return fail(s, BAD_TAG); };
+    let Some((0x30, a, al, _)) = tlv(after, c + l) else { return fail(s, BAD_TAG); };
+    let Some((6, o, ol, _)) = tlv(a, a + al) else { return fail(s, BAD_TAG); };
+    let Some((_, hash)) = way_of(o, ol) else { return fail(s, BAD_ALGORITHM); };
+    let d = scratch(s, 64);
+    let m = s.digest(hash, 0, 0, c, after - c, d);
+    give_bytes(s, d, m, to, size)
+}
+pub fn CryptExportPublicKeyInfoFromBCryptKeyHandle<S: Sys>(s: &S, h: u64, encoding: u64, name: u64, flags: u64, more: u64, to: u64, size: u64) -> Answer { crate::certs_more::CryptExportPublicKeyInfoEx(s, h, 0, encoding, name, flags, more, to, size) }
+
+// PKCS #8 and PKCS #12.
+
+/// CryptExportPKCS8: PrivateKeyInfo of a key of ncrypt's that may leave.
+pub fn CryptExportPKCS8<S: Sys>(s: &S, h: u64, _which: u64, _name: u64, _flags: u64, _more: u64, to: u64, size: u64) -> Answer {
+    let k = crate::certs_more::named_key(s, h);
+    if k == 0 { return fail(s, NO_KEY); }
+    match crate::certs_more::put_private(s, k) { Some(b) => give_bytes(s, b.at, b.size, to, size), None => fail(s, 0x8009000B) }
+}
+/// CryptImportPKCS8: CRYPT_PKCS8_IMPORT_PARAMS has the key, a function that names the container, and one that opens what is encrypted. The key is one of
+/// ncrypt's, which Mast's functions take where the page has a provider. Partial: it has no container, so that function isn't asked, and an encrypted key
+/// is opened only by the program's own function.
+pub fn CryptImportPKCS8<S: Sys>(s: &S, para: u64, _flags: u64, out: u64, _more: u64) -> Answer {
+    let w = s.word(para);
+    let (p, n) = blob_at(s, para)?;
+    let (open, own) = (s.rp(para + 4 * w)?, s.rp(para + 5 * w)?);
+    let mut c = scratch(s, n);
+    copy(c, p, n);
+    let mut size = n;
+    // EncryptedPrivateKeyInfo begins with an algorithm, PrivateKeyInfo with a number.
+    if let Some((0x30, x, xl, _)) = tlv(c, c + n) { if let Some((0x30, a, al, rest)) = tlv(x, x + xl) {
+        if open == 0 { return fail(s, 0x8009200C); }
+        let Some((4, d, dl, _)) = tlv(rest, x + xl) else { return fail(s, BAD_TAG); };
+        // PCRYPT_DECRYPT_PRIVATE_KEY_FUNC: the algorithm by value, the blob by value, where to, the size, and its own word.
+        let mut m = Image::new(s);
+        let v = m.word;
+        m.room(6 * v);
+        if !m.algorithm(0, a, al) { return fail(s, BAD_TAG); }
+        m.blob(3 * v, d, dl);
+        let g = guest_keep(s, m.b.size + 16);
+        m.give(g)?;
+        let count = g + m.b.size + 8;
+        let ask = |to: u64| if v == 4 { s.call(open, &[s.rp(g)?, s.rp(g + 4)?, s.rp(g + 8)?, s.rp(g + 12)?, s.rp(g + 16)?, to, count, own]) } else { s.call(open, &[g, g + 24, to, count, own]) };
+        s.w32(count, 0)?;
+        if ask(0)? & 0xFFFFFFFF == 0 { free_guest(s, g); return Ok(0); }
+        let room = s.r32(count)?;
+        let t = guest_keep(s, room + 1);
+        let r = ask(t)? & 0xFFFFFFFF;
+        size = least(s.r32(count)?, room);
+        c = scratch(s, size);
+        copy(c, s.span(t, size, READ)?, size);
+        s.clear(t, room)?;
+        free_guest(s, t);
+        free_guest(s, g);
+        if r == 0 { return Ok(0); }
+    } }
+    let Some(k) = crate::pfx::key_from(s, c, size) else { return fail(s, BAD_TAG); };
+    cng::allow(k, true);
+    if out == 0 { cng::BCryptDestroyKey(s, k)?; return Ok(1); }
+    set_handle(s, out, k)?;
+    Ok(1)
+}
+/// Reads a file of PKCS #12 with a password: 0 or what is wrong.
+fn pfx_error<S: Sys>(s: &S, file: u64, w: Wide) -> Answer {
+    let (p, n) = blob_at(s, file)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    let mut big = Buffer::new(s);
+    for i in 0..w.count { big.byte(w.get(i) >> 8); big.byte(w.get(i) & 0xFF); }
+    big.byte(0);
+    big.byte(0);
+    let (plain, plain_size, _) = text::narrow(s, text::UTF8, w, 63);
+    let plain = if plain_size == 0 { scratch(s, 8) } else { plain };
+    let with = crate::pfx::Password { big: (big.at, big.size), plain: (plain, plain_size) };
+    let bare = crate::pfx::Password { big: (big.at, 0), plain: (plain, plain_size) };
+    let mut keys = Buffer::new(s);
+    let store = new_store(s, false);
+    let e = match crate::pfx::read(s, c, n, store, &with, &bare, &mut keys) { Some(Ok(())) => 0, Some(Err(e)) => e, None => BAD_TAG };
+    for i in 0..keys.size / 8 { cng::BCryptDestroyKey(s, peek(keys.at + 8 * i))?; }
+    CertCloseStore(s, store, 0)?;
+    Ok(e)
+}
+/// PFXIsPFXBlob: whether it begins as a PFX of version 3.
+pub fn PFXIsPFXBlob<S: Sys>(s: &S, file: u64) -> Answer {
+    let (p, n) = blob_at(s, file)?;
+    if let Some((0x30, c, l, _)) = tlv(p, p + n) { if let Some((2, v, 1, next)) = tlv(c, c + l) { if peek8(v) == 3 { if let Some((0x30, _, _, _)) = tlv(next, c + l) { return Ok(1); } } } }
+    Ok(0)
+}
+pub fn PFXVerifyPassword<S: Sys>(s: &S, file: u64, password: u64, _flags: u64) -> Answer {
+    let w = maybe_wide(s, password)?;
+    let e = pfx_error(s, file, w)?;
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+
+// Identifiers of keys, and what is kept with them: in the registry, below the certificates of MY.
+
+/// CryptCreateKeyIdentifierFromCSP: the SHA-1 hash of the public key, as it is in a certificate, from a PUBLICKEYSTRUC. Partial: RSA only.
+pub fn CryptCreateKeyIdentifierFromCSP<S: Sys>(s: &S, _encoding: u64, _name: u64, key: u64, n: u64, _flags: u64, _more: u64, to: u64, size: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let p = s.span(key, n, READ)?;
+    // PUBLICKEYBLOB 6 or PRIVATEKEYBLOB 7, then RSAPUBKEY: a mark, the bits, the exponent, and the modulus.
+    if n < 20 || peek8(p) != 6 && peek8(p) != 7 || peek32(p + 8) & 0xFFFFFF != 0x415352 || 20 + peek32(p + 12) / 8 > n { return fail(s, BAD_ALGORITHM); }
+    let (mut c, mut b) = (Buffer::new(s), Buffer::new(s));
+    let many = peek32(p + 12) / 8;
+    cng::put_number(&mut c, asn::reversed(s, p + 20, many), many);
+    cng::put_number(&mut c, asn::reversed(s, p + 16, 4), 4);
+    put_part(&mut b, 0x30, c.at, c.size);
+    let d = scratch(s, 64);
+    s.digest(2, 0, 0, b.at, b.size, d);
+    give_bytes(s, d, 20, to, size)
+}
+fn keys_path<S: Sys>(s: &S, id: (u64, u64)) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"Software\\Microsoft\\SystemCertificates\\MY\\Keys");
+    if id.1 != 0 { b.unit(92); for i in 0..id.1 { crate::comobj::hex_upper(&mut b, peek8(id.0 + i), 2); } }
+    b.done()
+}
+/// CRYPT_KEYID_MACHINE_FLAG 0x20
+fn keys_base<S: Sys>(s: &S, flags: u64) -> u64 { crate::k_reg::node(s, if flags & 0x20 != 0 { 0x80000002 } else { 0x80000001 }, NOTHING, 0).unwrap_or(0) }
+fn number_name<S: Sys>(s: &S, id: u64) -> Wide { let mut b = Buffer::new(s); b.number(id, true); b.done() }
+/// CryptSetKeyIdentifierProperty: CRYPT_KEYID_DELETE_FLAG 0x10, CRYPT_KEYID_SET_NEW_FLAG 0x2000.
+pub fn CryptSetKeyIdentifierProperty<S: Sys>(s: &S, id: u64, which: u64, flags: u64, _computer: u64, _reserved: u64, data: u64) -> Answer {
+    let (at, n) = blob_at(s, id)?;
+    if n == 0 { return fail(s, 0x80070057); }
+    let (base, path, which) = (keys_base(s, flags), keys_path(s, (at, n)), which & 0xFFFFFFFF);
+    let old = registry::open(s, base, path);
+    if flags & 0x10 != 0 {
+        let Ok(k) = old else { return fail(s, NOT_FOUND); };
+        let _ = crate::k_reg::clear(s, k);
+        let _ = registry::delete(s, k);
+        return Ok(1);
+    }
+    let name = number_name(s, which);
+    if data == 0 { if let Ok(k) = old { let _ = registry::unset(s, k, name); } return Ok(1); }
+    if flags & 0x2000 != 0 { if let Ok(k) = old { if registry::get(k, name).is_ok() { return fail(s, 0x80092005); } } }
+    let Ok((k, _)) = registry::create(s, base, path, false) else { return fail(s, 5); };
+    let done = if which == 2 { let b = packed(s, data)?; registry::set(s, k, name, 3, b.at, b.size) } else { let (p, m) = blob_at(s, data)?; registry::set(s, k, name, 3, p, m) };
+    if done.is_err() { return fail(s, 5); }
+    Ok(1)
+}
+/// CryptGetKeyIdentifierProperty: CRYPT_KEYID_ALLOC_FLAG 0x8000 gives memory for LocalFree.
+pub fn CryptGetKeyIdentifierProperty<S: Sys>(s: &S, id: u64, which: u64, flags: u64, _computer: u64, _reserved: u64, to: u64, size: u64) -> Answer {
+    let (at, n) = blob_at(s, id)?;
+    let which = which & 0xFFFFFFFF;
+    let Ok(k) = registry::open(s, keys_base(s, flags), keys_path(s, (at, n))) else { return fail(s, NOT_FOUND); };
+    let Ok(v) = registry::get(k, number_name(s, which)) else { return fail(s, NOT_FOUND); };
+    let (p, m) = (peek(v + registry::DATA), peek(v + registry::SIZE));
+    let give = |to: u64| if which == 2 { unpacked(s, p, to, size) } else { give_bytes(s, p, m, to, size) };
+    if flags & 0x8000 == 0 { return give(to); }
+    give(0)?;
+    let g = crate::k_base::LocalAlloc(s, 0, s.r32(size)?)?;
+    if g == 0 { return Ok(0); }
+    give(g)?;
+    s.wp(to, g)?;
+    Ok(1)
+}
+/// CryptEnumKeyIdentifierProperties: for each identifier the function gets the blob, flags, 0 and its own word, then the count of properties, their numbers,
+/// their places and their sizes.
+pub fn CryptEnumKeyIdentifierProperties<S: Sys>(s: &S, id: u64, which: u64, flags: u64, _computer: u64, _reserved: u64, own: u64, f: u64) -> Answer {
+    if f == 0 { return fail(s, BAD_PARAMETER); }
+    let which = which & 0xFFFFFFFF;
+    let wanted = if id == 0 { (0, 0) } else { blob_at(s, id)? };
+    let Ok(all) = registry::open(s, keys_base(s, flags), keys_path(s, (0, 0))) else { return Ok(1); };
+    let mut i = 0u64;
+    while let Ok(k) = registry::nth_key(all, i) {
+        i += 1;
+        let name = registry::name_of(k);
+        let raw = scratch(s, name.count);
+        let digit = |u: u64| if u >= 65 { u - 55 } else { u - 48 };
+        for j in 0..name.count / 2 { poke8(raw + j, digit(name.get(2 * j)) << 4 | digit(name.get(2 * j + 1)) & 15); }
+        if wanted.1 != 0 && (wanted.1 != name.count / 2 || !same(wanted.0, raw, wanted.1)) { continue; }
+        let mut m = Image::new(s);
+        let w = m.word;
+        m.room(2 * w);
+        m.blob(0, raw, name.count / 2);
+        let mut count = 0u64;
+        while registry::nth_value(k, count).is_ok() { count += 1; }
+        let (ids, places, sizes) = (m.room(4 * count), m.room(w * count), m.room(4 * count));
+        let (mut j, mut n) = (0u64, 0u64);
+        while j < count {
+            let Ok(v) = registry::nth_value(k, j) else { break; };
+            j += 1;
+            let t = registry::name_of(v);
+            let mut number = 0u64;
+            for x in 0..t.count { number = 10 * number + t.get(x) - 48; }
+            if which != 0 && number != which { continue; }
+            m.number(ids + 4 * n, number);
+            m.bytes(places + w * n, peek(v + registry::DATA), peek(v + registry::SIZE));
+            m.number(sizes + 4 * n, peek(v + registry::SIZE));
+            n += 1;
+        }
+        let g = guest_keep(s, m.b.size);
+        m.give(g)?;
+        let r = s.call(f, &[g, flags & 0x20, 0, own, n, g + ids, g + places, g + sizes]);
+        free_guest(s, g);
+        if r? & 0xFFFFFFFF == 0 { return Ok(0); }
+    }
+    Ok(1)
+}
+
+// Handles for a program's own parameters.
+
+const ASYNC: u64 = 0x434E595341;
+fn async_of(h: u64) -> bool { h > 0xFFFF && h & 7 == 0 && peek(h) == ASYNC }
+pub fn CryptCreateAsyncHandle<S: Sys>(s: &S, _flags: u64, out: u64) -> Answer {
+    s.span(out, s.word(out), WRITE)?;
+    let h = keep(16);
+    poke(h, ASYNC);
+    set_handle(s, out, h)?;
+    Ok(1)
+}
+/// Sets a parameter by its name, a text or a number, with a function that frees it: that is called for what was there, with the name and the parameter.
+pub fn CryptSetAsyncParam<S: Sys>(s: &S, h: u64, name: u64, value: u64, free: u64) -> Answer {
+    if !async_of(h) { return fail(s, BAD_PARAMETER); }
+    let w = oid_text(s, name)?;
+    let mut link = h + 8;
+    while peek(link) != 0 {
+        let p = peek(link);
+        if text::same(Wide { at: peek(p + 8), count: peek(p + 16) }, w) {
+            let (old, f) = (peek(p + 24), peek(p + 32));
+            poke(link, peek(p));
+            give_back(peek(p + 8));
+            give_back(p);
+            if f != 0 { s.call(f, &[name, old])?; }
+            break;
+        }
+        link = p;
+    }
+    if value == 0 { return Ok(1); }
+    let (p, k) = (keep(40), keep_wide(w));
+    poke(p, peek(h + 8));
+    poke(p + 8, k.at);
+    poke(p + 16, k.count);
+    poke(p + 24, value);
+    poke(p + 32, free);
+    poke(h + 8, p);
+    Ok(1)
+}
+pub fn CryptGetAsyncParam<S: Sys>(s: &S, h: u64, name: u64, value: u64, free: u64) -> Answer {
+    if !async_of(h) { return fail(s, BAD_PARAMETER); }
+    let w = oid_text(s, name)?;
+    let mut p = peek(h + 8);
+    while p != 0 { if text::same(Wide { at: peek(p + 8), count: peek(p + 16) }, w) { break; } p = peek(p); }
+    s.wantp(value, if p == 0 { 0 } else { peek(p + 24) })?;
+    s.wantp(free, if p == 0 { 0 } else { peek(p + 32) })?;
+    if p == 0 { fail(s, NOT_FOUND) } else { Ok(1) }
+}
+pub fn CryptCloseAsyncHandle<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return Ok(1); }
+    if !async_of(h) { return fail(s, BAD_PARAMETER); }
+    poke(h, 0);
+    let mut p = peek(h + 8);
+    while p != 0 {
+        let (next, value, f, w) = (peek(p), peek(p + 24), peek(p + 32), Wide { at: peek(p + 8), count: peek(p + 16) });
+        if f != 0 { let g = lend(s, w)?; let r = s.call(f, &[g, value]); free_guest(s, g); r?; }
+        give_back(w.at);
+        give_back(p);
+        p = next;
+    }
+    give_back(h);
+    Ok(1)
+}
+/// CryptInstallDefaultContext: a provider for what is verified without one, which Mast's functions never need. The handle is good for its end.
+pub fn CryptInstallDefaultContext<S: Sys>(s: &S, _provider: u64, kind: u64, _para: u64, _flags: u64, _reserved: u64, out: u64) -> Answer {
+    // CRYPT_DEFAULT_CONTEXT_CERT_SIGN_OID 1 and _MULTI_CERT_SIGN_OID 2
+    if kind & 0xFFFFFFFF == 0 || kind & 0xFFFFFFFF > 2 { return fail(s, 0x80070057); }
+    s.span(out, s.word(out), WRITE)?;
+    let h = keep(16);
+    poke(h, ASYNC + 1);
+    set_handle(s, out, h)?;
+    Ok(1)
+}
+pub fn CryptUninstallDefaultContext<S: Sys>(s: &S, h: u64, _flags: u64, _reserved: u64) -> Answer {
+    if h < 0x10000 || h & 7 != 0 || peek(h) != ASYNC + 1 { return fail(s, BAD_PARAMETER); }
+    poke(h, 0);
+    give_back(h);
+    Ok(1)
+}
+/// CryptUpdateProtectedState: moves the keys of CryptProtectData to a new password; a container has one that no password is a part of, so none is moved.
+pub fn CryptUpdateProtectedState<S: Sys>(s: &S, _old: u64, _password: u64, _flags: u64, good: u64, bad: u64) -> Answer { s.want32(good, 0)?; s.want32(bad, 0)?; Ok(1) }
+
+// Functions for OIDs: installed by the program for itself, or registered for all with a DLL's name, "CryptRegisterOIDFunction".
+
+/// An OID as a text, or a number below 0x10000 as "#5".
+pub fn oid_text<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> {
+    if at >> 16 != 0 { return narrow_in(s, at); }
+    let mut b = Buffer::new(s);
+    b.unit(35);
+    b.number(at, true);
+    Ok(b.done())
+}
+fn oid_path<S: Sys>(s: &S, encoding: u64, function: Wide, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"Software\\Microsoft\\Cryptography\\OID\\EncodingType ");
+    b.number(encoding, true);
+    if function.count != 0 { b.unit(92); b.wide(function); }
+    if name.count != 0 { b.unit(92); b.wide(name); }
+    b.done()
+}
+/// The certificates' encoding, or the messages' if it is the only one.
+fn encoding_of(e: u64) -> u64 { if e & 0xFFFF != 0 { e & 0xFFFF } else { e >> 16 & 0xFFFF } }
+fn machine<S: Sys>(s: &S) -> u64 { crate::k_reg::node(s, 0x80000002, NOTHING, 0).unwrap_or(0) }
+fn oid_key<S: Sys>(s: &S, encoding: u64, function: Wide, name: Wide, make: bool) -> Option<u64> {
+    let p = oid_path(s, encoding_of(encoding), function, name);
+    if make { match registry::create(s, machine(s), p, false) { Ok((k, _)) => Some(k), Err(_) => None } } else { registry::open(s, machine(s), p).ok() }
+}
+fn text_of<S: Sys>(s: &S, k: u64, name: &[u8]) -> Wide { match registry::get(k, ascii(s, name)) { Ok(v) => Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }, Err(_) => NOTHING } }
+fn set_text<S: Sys>(s: &S, k: u64, name: &[u8], w: Wide) -> bool { let mut b = Buffer::new(s); b.wide(w); b.unit(0); registry::set(s, k, ascii(s, name), 1, b.at, b.size).is_ok() }
+
+const SET: u64 = 0x5445534449;
+const FOUND: u64 = 0x444E554F46;
+/// CryptInitOIDFunctionSet: a handle for a function's name, the same for the same.
+pub fn CryptInitOIDFunctionSet<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer {
+    if function == 0 { return fail(s, BAD_PARAMETER); }
+    let w = narrow_in(s, function)?;
+    let mut p = peek(kept(s, FUNCTIONS));
+    while p != 0 { if peek(p + 8) == SET && text::same(name_in(p), w) { return Ok(p); } p = peek(p); }
+    let (r, k) = (keep(56), keep_wide(w));
+    poke(r, peek(kept(s, FUNCTIONS)));
+    poke(r + 8, SET);
+    poke(r + 16, k.at);
+    poke(r + 24, k.count);
+    poke(kept(s, FUNCTIONS), r);
+    Ok(r)
+}
+fn name_in(p: u64) -> Wide { Wide { at: peek(p + 16), count: peek(p + 24) } }
+fn set_of(h: u64) -> Option<Wide> { if h > 0xFFFF && h & 7 == 0 && peek(h + 8) == SET { Some(name_in(h)) } else { None } }
+/// CryptInstallOIDFunctionAddress: CRYPT_OID_FUNC_ENTRYs, each an OID and a function. CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG 1 puts them before those that are there.
+/// Partial: Mast's own functions never ask for them, only CryptGetOIDFunctionAddress does.
+pub fn CryptInstallOIDFunctionAddress<S: Sys>(s: &S, _module: u64, encoding: u64, function: u64, count: u64, list: u64, flags: u64) -> Answer {
+    let w = narrow_in(s, function)?;
+    let v = s.word(list);
+    for i in 0..count & 0xFFFFFFFF {
+        let name = oid_text(s, s.rp(list + 2 * v * i)?)?;
+        let (r, a, b) = (keep(56), keep_wide(w), keep_wide(name));
+        for (at, x) in [(8u64, encoding_of(encoding)), (16, a.at), (24, a.count), (32, b.at), (40, b.count), (48, s.rp(list + 2 * v * i + v)?)].iter() { poke(r + *at, *x); }
+        let mut link = kept(s, FUNCTIONS);
+        if flags & 1 == 0 { while peek(link) != 0 { link = peek(link); } }
+        poke(r, peek(link));
+        poke(link, r);
+    }
+    Ok(1)
+}
+/// A function of a DLL, which stays loaded as long as the handle.
+fn from_dll<S: Sys>(s: &S, dll: Wide, function: Wide, to: u64, h: u64) -> Answer {
+    let m = crate::k_base::load_library(s, dll.trim(), 0)?;
+    if m == 0 { return Ok(0); }
+    let g = lend(s, function.trim())?;
+    let f = crate::k_base::GetProcAddress(s, m, g)?;
+    free_guest(s, g);
+    if f == 0 { crate::k_base::FreeLibrary(s, m)?; return Ok(0); }
+    s.wp(to, f)?;
+    let r = keep(16);
+    poke(r, FOUND);
+    poke(r + 8, m);
+    set_handle(s, h, r)?;
+    Ok(1)
+}
+/// CryptGetOIDFunctionAddress: an installed one, or with CRYPT_GET_INSTALLED_OID_FUNC_FLAG 1 only that, or a registered DLL's.
+pub fn CryptGetOIDFunctionAddress<S: Sys>(s: &S, set: u64, encoding: u64, name: u64, flags: u64, to: u64, h: u64) -> Answer {
+    let Some(function) = set_of(set) else { return fail(s, BAD_PARAMETER); };
+    s.wp(to, 0)?;
+    set_handle(s, h, 0)?;
+    let name = oid_text(s, name)?;
+    let mut p = peek(kept(s, FUNCTIONS));
+    while p != 0 {
+        if peek(p + 8) == encoding_of(encoding) && text::same(name_in(p), function) && text::same(Wide { at: peek(p + 32), count: peek(p + 40) }, name) {
+            s.wp(to, peek(p + 48))?;
+            let r = keep(16);
+            poke(r, FOUND);
+            set_handle(s, h, r)?;
+            return Ok(1);
+        }
+        p = peek(p);
+    }
+    if flags & 1 == 0 {
+        if let Some(k) = oid_key(s, encoding, function, name, false) {
+            let (dll, own) = (text_of(s, k, b"Dll"), text_of(s, k, b"FuncName").trim());
+            if dll.count != 0 { return from_dll(s, dll, if own.count != 0 { own } else { function }, to, h); }
+        }
+    }
+    fail(s, NO_FILE)
+}
+pub fn CryptFreeOIDFunctionAddress<S: Sys>(s: &S, h: u64, _flags: u64) -> Answer {
+    if h < 0x10000 || h & 7 != 0 || peek(h) != FOUND { return Ok(1); }
+    let m = peek(h + 8);
+    poke(h, 0);
+    give_back(h);
+    if m != 0 { crate::k_base::FreeLibrary(s, m)?; }
+    Ok(1)
+}
+/// The DLLs that are registered for every OID of a function, texts one after the other and an empty one.
+fn default_list<S: Sys>(s: &S, encoding: u64, function: Wide) -> Wide { match oid_key(s, encoding, function, ascii(s, b"DEFAULT"), false) { Some(k) => text_of(s, k, b"Dll"), None => NOTHING } }
+pub fn CryptGetDefaultOIDDllList<S: Sys>(s: &S, set: u64, encoding: u64, to: u64, size: u64) -> Answer {
+    let Some(function) = set_of(set) else { return fail(s, BAD_PARAMETER); };
+    let w = default_list(s, encoding, function);
+    let mut b = Buffer::new(s);
+    b.wide(w);
+    if w.count == 0 { b.unit(0); }
+    let n = b.size / 2;
+    let room = s.r32(size)?;
+    s.w32(size, n)?;
+    if to == 0 { return Ok(1); }
+    if room < n { return fail(s, MORE); }
+    s.give(to, b.at, b.size)?;
+    Ok(1)
+}
+/// CryptGetDefaultOIDFunctionAddress: of a DLL that is named. Partial: without a name, which asks for installed ones for every OID, there is none.
+pub fn CryptGetDefaultOIDFunctionAddress<S: Sys>(s: &S, set: u64, _encoding: u64, dll: u64, _flags: u64, to: u64, h: u64) -> Answer {
+    let Some(function) = set_of(set) else { return fail(s, BAD_PARAMETER); };
+    if dll == 0 { s.wp(to, 0)?; return fail(s, NO_FILE); }
+    from_dll(s, s.wide(dll)?, function, to, h)
+}
+pub fn CryptRegisterOIDFunction<S: Sys>(s: &S, encoding: u64, function: u64, name: u64, dll: u64, own: u64) -> Answer {
+    if function == 0 || name == 0 { return fail(s, 0x80070057); }
+    let Some(k) = oid_key(s, encoding, narrow_in(s, function)?, oid_text(s, name)?, true) else { return fail(s, 5); };
+    if dll != 0 && !set_text(s, k, b"Dll", s.wide(dll)?) || own != 0 && !set_text(s, k, b"FuncName", narrow_in(s, own)?) { return fail(s, 5); }
+    Ok(1)
+}
+pub fn CryptUnregisterOIDFunction<S: Sys>(s: &S, encoding: u64, function: u64, name: u64) -> Answer {
+    if function == 0 || name == 0 { return fail(s, 0x80070057); }
+    let Some(k) = oid_key(s, encoding, narrow_in(s, function)?, oid_text(s, name)?, false) else { return fail(s, NO_FILE); };
+    if crate::k_reg::clear(s, k).is_err() || registry::delete(s, k).is_err() { return fail(s, 5); }
+    Ok(1)
+}
+/// The list without a DLL, and with it at a place if it is to be added. CRYPT_REGISTER_FIRST_INDEX 0 and _LAST_INDEX -1.
+fn change_default<S: Sys>(s: &S, encoding: u64, function: u64, place: Option<u64>, dll: u64) -> Answer {
+    if function == 0 || dll == 0 { return fail(s, 0x80070057); }
+    let (function, dll) = (narrow_in(s, function)?, s.wide(dll)?);
+    let mut rest = default_list(s, encoding, function);
+    let (mut b, mut i, mut was, mut done) = (Buffer::new(s), 0u64, false, place.is_none());
+    while rest.count != 0 && rest.get(0) != 0 {
+        if place == Some(i) { b.wide(dll); b.unit(0); done = true; }
+        let n = rest.find(0);
+        if text::same(rest.first(n), dll) { was = true; } else { b.wide(rest.first(n)); b.unit(0); i += 1; }
+        rest = rest.from(least(n + 1, rest.count));
+    }
+    if place.is_none() && !was { return fail(s, NO_FILE); }
+    if place.is_some() && was { return fail(s, 0x800700B7); }
+    if !done { b.wide(dll); b.unit(0); }
+    b.unit(0);
+    let Some(k) = oid_key(s, encoding, function, ascii(s, b"DEFAULT"), true) else { return fail(s, 5); };
+    if registry::set(s, k, ascii(s, b"Dll"), 7, b.at, b.size).is_err() { return fail(s, 5); }
+    Ok(1)
+}
+pub fn CryptRegisterDefaultOIDFunction<S: Sys>(s: &S, encoding: u64, function: u64, place: u64, dll: u64) -> Answer { change_default(s, encoding, function, Some(place & 0xFFFFFFFF), dll) }
+pub fn CryptUnregisterDefaultOIDFunction<S: Sys>(s: &S, encoding: u64, function: u64, dll: u64) -> Answer { change_default(s, encoding, function, None, dll) }
+pub fn CryptSetOIDFunctionValue<S: Sys>(s: &S, encoding: u64, function: u64, name: u64, value: u64, kind: u64, data: u64, n: u64) -> Answer {
+    if function == 0 || name == 0 || value == 0 { return fail(s, 0x80070057); }
+    let (function, name, value, n) = (narrow_in(s, function)?, oid_text(s, name)?, s.wide(value)?, n & 0xFFFFFFFF);
+    if data == 0 {
+        let Some(k) = oid_key(s, encoding, function, name, false) else { return fail(s, NO_FILE); };
+        return if registry::unset(s, k, value).is_ok() { Ok(1) } else { fail(s, NO_FILE) };
+    }
+    let p = s.span(data, n, READ)?;
+    let Some(k) = oid_key(s, encoding, function, name, true) else { return fail(s, 5); };
+    if registry::set(s, k, value, kind & 0xFFFFFFFF, p, n).is_ok() { Ok(1) } else { fail(s, 5) }
+}
+pub fn CryptGetOIDFunctionValue<S: Sys>(s: &S, encoding: u64, function: u64, name: u64, value: u64, kind: u64, to: u64, size: u64) -> Answer {
+    if function == 0 || name == 0 { return fail(s, 0x80070057); }
+    let Some(k) = oid_key(s, encoding, narrow_in(s, function)?, oid_text(s, name)?, false) else { return fail(s, NO_FILE); };
+    let Ok(v) = registry::get(k, maybe_wide(s, value)?) else { return fail(s, NO_FILE); };
+    s.want32(kind, peek(v + registry::KIND))?;
+    if size == 0 { return Ok(1); }
+    give_bytes(s, peek(v + registry::DATA), peek(v + registry::SIZE), to, size)
+}
+/// CryptEnumOIDFunction: those that are registered. CRYPT_MATCH_ANY_ENCODING_TYPE -1, and null for any function and OID.
+pub fn CryptEnumOIDFunction<S: Sys>(s: &S, encoding: u64, function: u64, name: u64, _flags: u64, own: u64, f: u64) -> Answer {
+    if f == 0 { return fail(s, BAD_PARAMETER); }
+    let any = encoding & 0xFFFFFFFF == 0xFFFFFFFF;
+    let (function, name) = (if function == 0 { NOTHING } else { narrow_in(s, function)? }, if name == 0 { NOTHING } else { oid_text(s, name)? });
+    let e = if any { 1 } else { encoding_of(encoding) };
+    let Ok(all) = registry::open(s, machine(s), oid_path(s, e, NOTHING, NOTHING)) else { return fail(s, NO_FILE); };
+    let (mut i, mut found) = (0u64, false);
+    while let Ok(k) = registry::nth_key(all, i) {
+        i += 1;
+        if function.count != 0 && !text::same(function, registry::name_of(k)) { continue; }
+        let mut j = 0u64;
+        while let Ok(o) = registry::nth_key(k, j) {
+            j += 1;
+            if name.count != 0 && !text::same(name, registry::name_of(o)) { continue; }
+            found = true;
+            let mut m = Image::new(s);
+            let w = m.word;
+            m.room(2 * w);
+            put_narrow_text(&mut m, 0, registry::name_of(k));
+            put_narrow_text(&mut m, w, registry::name_of(o));
+            let mut n = 0u64;
+            while registry::nth_value(o, n).is_ok() { n += 1; }
+            let (kinds, names, places, sizes) = (m.room(4 * n), m.room(w * n), m.room(w * n), m.room(4 * n));
+            for x in 0..n {
+                let Ok(v) = registry::nth_value(o, x) else { break; };
+                m.number(kinds + 4 * x, peek(v + registry::KIND));
+                put_text(&mut m, names + w * x, registry::name_of(v));
+                m.bytes(places + w * x, peek(v + registry::DATA), peek(v + registry::SIZE));
+                m.number(sizes + 4 * x, peek(v + registry::SIZE));
+            }
+            let g = guest_keep(s, m.b.size);
+            m.give(g)?;
+            let r = s.call(f, &[e, s.rp(g)?, s.rp(g + w)?, n, g + kinds, g + names, g + places, g + sizes, own]);
+            free_guest(s, g);
+            if r? & 0xFFFFFFFF == 0 { return Ok(0); }
+        }
+    }
+    if found { Ok(1) } else { fail(s, NO_FILE) }
+}
+
+/// The CRYPT_OID_INFOs that were registered, as one list with their count first, read when it is first asked for: like Windows, that is for the programs that
+/// start later.
+fn registered<S: Sys>(s: &S) -> Result<(u64, u64), Fault> {
+    let place = kept(s, NAMED);
+    if peek(place) != 0 { return Ok((peek(peek(place)), peek(place) + 8)); }
+    let mut list = Buffer::new(s);
+    if let Ok(all) = registry::open(s, machine(s), oid_path(s, 0, ascii(s, b"CryptDllFindOIDInfo"), NOTHING)) {
+        let mut i = 0u64;
+        while let Ok(k) = registry::nth_key(all, i) {
+            i += 1;
+            let name = registry::name_of(k);
+            let cut = name.find(33);
+            let mut group = 0u64;
+            for x in cut + 1..name.count { group = 10 * group + name.get(x) - 48; }
+            let mut m = Image::new(s);
+            let w = m.word;
+            let whole = if w == 4 { 36 } else { 64 };
+            m.room(whole);
+            m.number(0, whole);
+            put_narrow_text(&mut m, w, name.first(cut));
+            put_text(&mut m, 2 * w, text_of(s, k, b"Name").trim());
+            m.number(3 * w, group);
+            if let Ok(v) = registry::get(k, ascii(s, b"Algid")) { m.number(3 * w + 4, peek32(peek(v + registry::DATA))); }
+            if let Ok(v) = registry::get(k, ascii(s, b"ExtraInfo")) { m.blob(if w == 4 { 20 } else { 32 }, peek(v + registry::DATA), peek(v + registry::SIZE)); }
+            let none = scratch(s, 8);
+            fill(none, 0, 8);
+            put_text(&mut m, whole - 2 * w, text_of(s, k, b"CNGAlgid").trim());
+            put_text(&mut m, whole - w, text_of(s, k, b"CNGExtraAlgid").trim());
+            let g = guest_keep(s, m.b.size);
+            m.give(g)?;
+            list.u64(g);
+        }
+    }
+    let r = keep(8 + list.size);
+    poke(r, list.size / 8);
+    copy(r + 8, list.at, list.size);
+    poke(place, r);
+    Ok((peek(r), r + 8))
+}
+/// The registered one that CryptFindOIDInfo is asked for: by its OID 1, its name 2 or its number 3.
+pub fn registered_info<S: Sys>(s: &S, kind: u64, name: Wide, number: u64, group: u64) -> Answer {
+    let (count, list) = registered(s)?;
+    for i in 0..count {
+        let g = peek(list + 8 * i);
+        let w = s.word(g);
+        if group != 0 && s.r32(g + 3 * w)? != group { continue; }
+        let good = match kind { 1 => text::same(narrow_in(s, s.rp(g + w)?)?, name), 2 => text::same(s.wide(s.rp(g + 2 * w)?)?, name), 3 => number != 0 && s.r32(g + 3 * w + 4)? == number, _ => false };
+        if good { return Ok(g); }
+    }
+    Ok(0)
+}
+/// CryptEnumOIDInfo: all of a group, or of all with 0.
+pub fn CryptEnumOIDInfo<S: Sys>(s: &S, group: u64, _flags: u64, own: u64, f: u64) -> Answer {
+    if f == 0 { return fail(s, BAD_PARAMETER); }
+    let group = group & 0xFFFF;
+    let (at, each, w) = crate::certs_more::table(s);
+    let (count, list) = registered(s)?;
+    for i in 0..39 + count {
+        let g = if i < 39 { at + each * i } else { peek(list + 8 * (i - 39)) };
+        if group != 0 && s.r32(g + 3 * w)? != group { continue; }
+        if s.call(f, &[g, own])? & 0xFFFFFFFF == 0 { return Ok(0); }
+    }
+    Ok(1)
+}
+fn info_key<S: Sys>(s: &S, info: u64) -> Result<Wide, Fault> {
+    let w = s.word(info);
+    let mut b = Buffer::new(s);
+    b.wide(narrow_in(s, s.rp(info + w)?)?);
+    b.unit(33);
+    b.number(s.r32(info + 3 * w)?, true);
+    Ok(oid_path(s, 0, ascii(s, b"CryptDllFindOIDInfo"), b.done()))
+}
+pub fn CryptRegisterOIDInfo<S: Sys>(s: &S, info: u64, flags: u64) -> Answer {
+    let w = s.word(info);
+    if s.r32(info)? < 7 * w - if w == 4 { 0 } else { 8 } || s.rp(info + w)? == 0 { return fail(s, 0x80070057); }
+    let Ok((k, _)) = registry::create(s, machine(s), info_key(s, info)?, false) else { return fail(s, 5); };
+    let name = s.rp(info + 2 * w)?;
+    if name != 0 { set_text(s, k, b"Name", s.wide(name)?); }
+    let p = scratch(s, 8);
+    poke32(p, s.r32(info + 3 * w + 4)?);
+    poke32(p + 4, flags);
+    let _ = registry::set(s, k, ascii(s, b"Algid"), 4, p, 4);
+    let _ = registry::set(s, k, ascii(s, b"Flags"), 4, p + 4, 4);
+    let (at, n) = blob_at(s, info + if w == 4 { 20 } else { 32 })?;
+    if n != 0 { let _ = registry::set(s, k, ascii(s, b"ExtraInfo"), 3, at, n); }
+    if s.r32(info)? >= if w == 4 { 36 } else { 64 } {
+        for (key, at) in [(b"CNGAlgid" as &[u8], if w == 4 { 28u64 } else { 48 }), (b"CNGExtraAlgid", if w == 4 { 32 } else { 56 })].iter() { let t = s.rp(info + *at)?; if t != 0 { set_text(s, k, key, s.wide(t)?); } }
+    }
+    Ok(1)
+}
+pub fn CryptUnregisterOIDInfo<S: Sys>(s: &S, info: u64) -> Answer {
+    let Ok(k) = registry::open(s, machine(s), info_key(s, info)?) else { return fail(s, NO_FILE); };
+    if crate::k_reg::clear(s, k).is_err() || registry::delete(s, k).is_err() { return fail(s, 5); }
+    Ok(1)
+}
+
+// Encoded things as text.
+
+fn put_hex<S: Sys>(b: &mut Buffer<S>, at: u64, n: u64) { for i in 0..n { if i != 0 { b.unit(32); } b.hex(peek8(at + i), 2, true); } }
+fn put_oid_text<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64, n: u64) {
+    let t = scratch(s, 4 * n + 16);
+    let m = put_oid(at, n, t) - 1;
+    let mut w = Buffer::new(s);
+    for i in 0..m { w.unit(peek8(t + i)); }
+    let w = w.done();
+    match crate::certs_more::known_name(w) { Some(name) => b.ascii(name), None => b.ascii(b"Unknown Key Usage") }
+    b.ascii(b" (");
+    b.wide(w);
+    b.unit(41);
+}
+/// The names of a GeneralNames' content, RFC 5280, 4.2.1.6, each with what it is.
+fn put_names<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64, n: u64, between: &[u8]) -> Option<()> {
+    let mut p = at;
+    while p < at + n {
+        let (tag, c, l, next) = tlv(p, at + n)?;
+        if p != at { b.ascii(between); }
+        match tag {
+            0x81 | 0x82 | 0x86 => { b.ascii(match tag { 0x81 => b"RFC822 Name=", 0x82 => b"DNS Name=", _ => b"URL=" }); for i in 0..l { b.unit(peek8(c + i)); } }
+            0x87 => { b.ascii(b"IP Address="); if l == 4 { for i in 0..4u64 { if i != 0 { b.unit(46); } b.number(peek8(c + i), true); } } else { for i in 0..l / 2 { if i != 0 { b.unit(58); } b.hex(peek8(c + 2 * i) << 8 | peek8(c + 2 * i + 1), 4, true); } } }
+            0xA4 => { b.ascii(b"Directory Address:"); b.wide(name_text(s, c, l, 3, true)); }
+            0x88 => { b.ascii(b"Registered ID="); let t = scratch(s, 4 * l + 16); let m = put_oid(c, l, t) - 1; for i in 0..m { b.unit(peek8(t + i)); } }
+            _ => { b.ascii(b"Other Name:"); put_hex(b, c, l); }
+        }
+        p = next;
+    }
+    Some(())
+}
+const USES: [&[u8]; 8] = [b"Digital Signature", b"Non-Repudiation", b"Key Encipherment", b"Data Encipherment", b"Key Agreement", b"Certificate Signing", b"Off-line CRL Signing, CRL Signing", b"Encipher Only"];
+fn as_text<S: Sys>(s: &S, b: &mut Buffer<S>, kind: Wide, at: u64, n: u64, lines: bool) -> Option<()> {
+    let between: &[u8] = if lines { b"\r\n" } else { b", " };
+    let end = at + n;
+    let of = |name: &[u8], number: &[u8]| kind.is(name) || kind.is(number);
+    // X509_NAME 7 and X509_UNICODE_NAME 20
+    if of(b"#7", b"#20") { let w = name_text(s, at, n, 3 | if lines { 0x08000000 } else { 0 }, true); b.wide(w); return Some(()); }
+    if of(b"2.5.29.37", b"#36") {
+        let (0x30, c, l, _) = tlv(at, end)? else { return None; };
+        let mut p = c;
+        while p < c + l { let (6, o, ol, next) = tlv(p, c + l)? else { return None; }; if p != c { b.ascii(between); } put_oid_text(s, b, o, ol); p = next; }
+        return Some(());
+    }
+    if of(b"2.5.29.15", b"#14") {
+        let (3, c, l, _) = tlv(at, end)? else { return None; };
+        if l < 2 { return None; }
+        let (mut first, bits) = (true, peek8(c + 1));
+        for i in 0..8usize { if bits >> (7 - i as u32) & 1 != 0 { if !first { b.ascii(b", "); } b.ascii(USES[i]); first = false; } }
+        if l > 2 && peek8(c + 2) & 0x80 != 0 { if !first { b.ascii(b", "); } b.ascii(b"Decipher Only"); }
+        b.ascii(b" (");
+        put_hex(b, c + 1, l - 1);
+        b.unit(41);
+        return Some(());
+    }
+    if of(b"2.5.29.19", b"#15") {
+        let (0x30, c, l, _) = tlv(at, end)? else { return None; };
+        let (mut authority, mut depth) = (false, None);
+        let mut p = c;
+        while p < c + l { let (tag, v, vl, next) = tlv(p, c + l)?; if tag == 1 && vl != 0 { authority = peek8(v) != 0; } if tag == 2 && vl != 0 { depth = Some(peek8(v + vl - 1)); } p = next; }
+        b.ascii(if authority { b"Subject Type=CA" } else { b"Subject Type=End Entity" });
+        b.ascii(between);
+        b.ascii(b"Path Length Constraint=");
+        match depth { Some(d) => b.number(d, true), None => b.ascii(b"None") }
+        return Some(());
+    }
+    if of(b"2.5.29.14", b"-") { let (4, c, l, _) = tlv(at, end)? else { return None; }; put_hex(b, c, l); return Some(()); }
+    if of(b"2.5.29.35", b"-") {
+        let (0x30, c, l, _) = tlv(at, end)? else { return None; };
+        let mut p = c;
+        while p < c + l {
+            let (tag, v, vl, next) = tlv(p, c + l)?;
+            if p != c { b.ascii(between); }
+            match tag { 0x80 => { b.ascii(b"KeyID="); put_hex(b, v, vl); } 0xA1 => { b.ascii(b"Certificate Issuer:"); b.ascii(if lines { b"\r\n     " } else { b"" }); put_names(s, b, v, vl, between)?; } _ => { b.ascii(b"Certificate SerialNumber="); put_hex(b, v, vl); } }
+            p = next;
+        }
+        return Some(());
+    }
+    if of(b"2.5.29.17", b"2.5.29.18") || of(b"#12", b"-") { let (0x30, c, l, _) = tlv(at, end)? else { return None; }; return put_names(s, b, c, l, between); }
+    None
+}
+/// CryptFormatObject: CRYPT_FORMAT_STR_MULTI_LINE 1 and _NO_HEX 0x10. Partial: names, the usages, the basic constraints, the keys' identifiers and the other
+/// names are told in words, in English; all else is hex, as the page says for what has no function of its own.
+pub fn CryptFormatObject<S: Sys>(s: &S, _encoding: u64, _kind: u64, how: u64, _structure: u64, what: u64, from: u64, n: u64, to: u64, size: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let p = s.span(from, n, READ)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    let mut b = Buffer::new(s);
+    let lines = how & 1 != 0;
+    let kind = oid_text(s, what)?;
+    if as_text(s, &mut b, kind, c, n, lines).is_none() {
+        if how & 0x10 != 0 { return fail(s, NO_FILE); }
+        b.size = 0;
+        put_hex(&mut b, c, n);
+    } else if lines && kind.starts(b"2.5.29.") { b.ascii(b"\r\n"); }
+    b.unit(0);
+    give_bytes(s, b.at, b.size, to, size)
+}

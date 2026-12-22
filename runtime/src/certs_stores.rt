@@ -1,0 +1,639 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! crypt32's stores beyond memory: the system stores, which are kept in Mast's own registry, where Windows has them too; stores in files
+//! and in messages; a store as bytes, "SerializedCertificateStore" of [MS-OSHARED] 2.3.7; and what stores there are.
+//!
+//! ROOT and AuthRoot are the Mac's trusted roots, which nothing here changes. No other store has to do with the Mac's keychain.
+
+use crate::certs_facts::KEY_FACTS;
+use crate::certs_lists::{CRL, CTL, L_NEXT, add_list, der, drop_list, first_list, list_hash, list_of, make};
+use crate::chains::{P_BYTES, P_SIZE, dropped, property, set_property};
+use crate::cng::{put_head, put_part};
+use crate::crypt32::*;
+use crate::effects::*;
+use crate::k_base::{fail, maybe_wide, narrow_in};
+use crate::k_memory::free_guest;
+use crate::k_process::{PROPERTIES, kept};
+use crate::k_reg;
+use crate::k_volumes::whole_file;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, keep_wide, scratch};
+use crate::process::guest_keep;
+use crate::registry;
+use crate::rtl::{last_error, set_last_error};
+use crate::state::*;
+
+const BAD_PARAMETER: u64 = 87;
+const NO_FILE: u64 = 2;
+const DENIED: u64 = 5;
+const NOT_SUPPORTED: u64 = 50;
+const NOT_FOUND: u64 = 0x80092004;
+const BAD_FILE: u64 = 0x80092003;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+// What a store's record has in S_FLAGS: that nothing may be added; whose it is; that it is being read; that it is to be written to its file
+// when it is closed, and there as a message or as bytes.
+const READ_ONLY: u64 = 1;
+const USER: u64 = 2;
+const MACHINE: u64 = 4;
+const BUSY: u64 = 8;
+const TO_FILE: u64 = 16;
+const AS_MESSAGE: u64 = 32;
+
+const PLACE: &[u8] = b"Software\\Microsoft\\SystemCertificates\\";
+/// The stores that Windows has from the start, as its page on system store locations lists them, and what its tools call them.
+const KNOWN: [(&[u8], &[u8]); 10] = [
+    (b"MY", b"Personal"), (b"Root", b"Trusted Root Certification Authorities"), (b"Trust", b"Enterprise Trust"), (b"CA", b"Intermediate Certification Authorities"),
+    (b"AuthRoot", b"Third-Party Root Certification Authorities"), (b"Disallowed", b"Untrusted Certificates"), (b"TrustedPublisher", b"Trusted Publishers"),
+    (b"TrustedPeople", b"Trusted People"), (b"AddressBook", b"Other People"), (b"SPC", b"Software Publisher Certificates"),
+];
+/// The name of a store for people, if it is a known one.
+pub fn title(name: Wide) -> Option<&'static [u8]> {
+    for (own, shown) in KNOWN.iter() { if alike(name, own) { return Some(shown); } }
+    if alike(name, b".Default") { return Some(b"Registry"); }
+    if alike(name, b".LocalMachine") { return Some(b"Local Computer"); }
+    None
+}
+fn alike(w: Wide, name: &[u8]) -> bool {
+    if w.count != name.len() as u64 { return false; }
+    for i in 0..name.len() { if crate::own::lower(w.get(i as u64)) != crate::own::lower(name[i] as u64) { return false; } }
+    true
+}
+fn is_known(name: Wide) -> bool { KNOWN.iter().any(|k| alike(name, k.0)) }
+fn is_roots(name: Wide) -> bool { alike(name, b"Root") || alike(name, b"AuthRoot") }
+
+// In the registry.
+
+fn path<S: Sys>(s: &S, name: Wide, kind: u64, hash: (u64, u64)) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(PLACE);
+    b.wide(name);
+    if kind != 0 { b.ascii(match kind { CRL => b"\\CRLs", CTL => b"\\CTLs", _ => b"\\Certificates" }); }
+    if hash.1 != 0 { b.unit(92); for i in 0..hash.1 { crate::comobj::hex_upper(&mut b, peek8(hash.0 + i), 2); } }
+    b.done()
+}
+/// The key that everything of a place is below: HKEY_CURRENT_USER or HKEY_LOCAL_MACHINE.
+fn base<S: Sys>(s: &S, place: u64) -> Result<u64, u64> { k_reg::node(s, if place == MACHINE { 0x80000002 } else { 0x80000001 }, NOTHING, 0) }
+fn there<S: Sys>(s: &S, place: u64, path: Wide) -> Option<u64> { match base(s, place) { Ok(k) => registry::open(s, k, path).ok(), Err(_) => None } }
+fn made<S: Sys>(s: &S, place: u64, path: Wide) -> Option<u64> { match base(s, place) { Ok(k) => match registry::create(s, k, path, false) { Ok((k, _)) => Some(k), Err(_) => None }, Err(_) => None } }
+fn name_of(st: u64) -> Wide { Wide { at: peek(st + S_NAME), count: peek(st + S_NAME + 8) } }
+fn is_kept(st: u64) -> bool { let f = peek(st + S_FLAGS); peek(st + S_NAME) != 0 && f & (USER | MACHINE) != 0 && f & BUSY == 0 }
+fn hash<S: Sys>(s: &S, kind: u64, r: u64) -> (u64, u64) { if kind == 1 { hash_of(s, r, 2) } else { list_hash(s, r, 2) } }
+/// Whether a store takes nothing.
+pub fn is_closed(st: u64) -> bool { peek(st + S_ROOTS) != 0 || peek(st + S_FLAGS) & (READ_ONLY | BUSY) == READ_ONLY }
+/// What is new or changed in a system store is written at once. `kind` is 1 for a certificate, and then the lists'.
+pub fn saved<S: Sys>(s: &S, st: u64, kind: u64, r: u64) {
+    if !is_kept(st) { return; }
+    let place = peek(st + S_FLAGS) & (USER | MACHINE);
+    let Some(k) = made(s, place, path(s, name_of(st), kind, hash(s, kind, r))) else { return; };
+    let mut b = Buffer::new(s);
+    put_element(s, &mut b, kind, r);
+    let _ = registry::set(s, k, ascii(s, b"Blob"), 3, b.at, b.size);
+}
+/// What is taken out of a system store is gone there too: from the machine's if the user's has it from there.
+pub fn removed<S: Sys>(s: &S, st: u64, kind: u64, r: u64) {
+    if !is_kept(st) { return; }
+    let p = path(s, name_of(st), kind, hash(s, kind, r));
+    let place = peek(st + S_FLAGS) & (USER | MACHINE);
+    let k = match there(s, place, p) { Some(k) => k, None => match there(s, MACHINE, p) { Some(k) => k, None => return } };
+    if k_reg::clear(s, k).is_ok() { let _ = registry::delete(s, k); }
+}
+fn load<S: Sys>(s: &S, st: u64, place: u64, name: Wide) -> Result<(), Fault> {
+    for kind in [1u64, CRL, CTL].iter() {
+        let Some(all) = there(s, place, path(s, name, *kind, (0, 0))) else { continue; };
+        let mut i = 0u64;
+        while let Ok(k) = registry::nth_key(all, i) {
+            i += 1;
+            let Ok(v) = registry::get(k, ascii(s, b"Blob")) else { continue; };
+            if let Some((kind, r, _)) = take(s, peek(v + registry::DATA), peek(v + registry::SIZE), st) { put_in(s, st, kind, r, 4, 0)?; }
+        }
+    }
+    Ok(())
+}
+fn number_in<S: Sys>(s: &S, k: u64, name: &[u8]) -> u64 { match registry::get(k, ascii(s, name)) { Ok(v) => if peek(v + registry::SIZE) >= 4 { peek32(peek(v + registry::DATA)) } else { 0 }, Err(_) => 0 } }
+fn text_in<S: Sys>(s: &S, k: u64, name: &[u8]) -> Wide { match registry::get(k, ascii(s, name)) { Ok(v) => Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim(), Err(_) => NOTHING } }
+/// The physical stores that were registered for a system store. Partial: those that are system stores or files themselves.
+fn load_others<S: Sys>(s: &S, st: u64, place: u64, name: Wide) -> Result<(), Fault> {
+    let mut p = Buffer::new(s);
+    p.wide(path(s, name, 0, (0, 0)));
+    p.ascii(b"\\PhysicalStores");
+    let Some(all) = there(s, place, p.done()) else { return Ok(()); };
+    let mut i = 0u64;
+    while let Ok(k) = registry::nth_key(all, i) {
+        i += 1;
+        let (by, what) = (provider(text_in(s, k, b"OpenStoreProvider")), text_in(s, k, b"OpenParameters"));
+        if what.count == 0 || by != 10 && by != 13 && by != 8 { continue; }
+        let other = open_named(s, by, what, number_in(s, k, b"OpenFlags") | 0x8000, false)?;
+        if other == 0 { continue; }
+        crate::chains::CertAddStoreToCollection(s, st, other, 0, 0)?;
+        CertCloseStore(s, other, 0)?;
+    }
+    Ok(())
+}
+
+// Opening.
+
+/// The number of a provider's name.
+fn provider(w: Wide) -> u64 {
+    for (name, kind) in [
+        (b"Msg" as &[u8], 1u64), (b"Memory", 2), (b"File", 8), (b"PKCS7", 5), (b"Serialized", 6), (b"System", 10), (b"Collection", 11), (b"SystemRegistry", 13), (b"Physical", 14),
+        (b"SmartCard", 15), (b"Ldap", 16), (b"PKCS12", 17),
+    ].iter() { if alike(w, name) { return *kind; } }
+    0
+}
+/// CertOpenStore. Partial: a key of the registry, a smart card and a directory can't be opened as stores.
+pub fn open<S: Sys>(s: &S, by: u64, flags: u64, parameter: u64) -> Answer {
+    let flags = flags & 0xFFFFFFFF;
+    let kind = if by >> 16 != 0 { provider(narrow_in(s, by)?) } else { by };
+    match kind {
+        2 | 11 => Ok(new_store(s, false)),
+        1 | 3 | 5 | 6 | 17 if parameter == 0 => fail(s, BAD_PARAMETER),
+        1 => {
+            let h = if s.narrow() { crate::narrow::handle_in(s, parameter) } else { parameter };
+            if !crate::crypt_msg::is_message(h) { return fail(s, BAD_PARAMETER); }
+            let st = new_store(s, false);
+            crate::crypt_msg::fill_store(s, h, st)?;
+            Ok(st)
+        }
+        3 => {
+            let h = if s.narrow() { crate::narrow::handle_in(s, parameter) } else { parameter };
+            let Ok((o, stat)) = crate::k_files::stat_of(s, h) else { return fail(s, 6); };
+            let b = keep(stat.size + 8);
+            let r = match crate::file::read(s, o, b, stat.size, Some(0)) { Ok(n) => opened(s, b, n)?, Err(_) => 0 };
+            give_back(b);
+            if r == 0 && stat.size == 0 { return Ok(new_store(s, false)); }
+            if r == 0 { fail(s, BAD_FILE) } else { Ok(r) }
+        }
+        5 | 6 => {
+            let (p, n) = blob_at(s, parameter)?;
+            let b = scratch(s, n);
+            copy(b, p, n);
+            let st = new_store(s, false);
+            let good = if kind == 6 { read_all(s, b, n, st)? } else { read_message(s, b, n, st)? };
+            if !good { CertCloseStore(s, st, 0)?; return fail(s, if kind == 6 { BAD_FILE } else { 0x8009310B }); }
+            Ok(st)
+        }
+        17 => crate::pfx::PFXImportCertStore(s, parameter, 0, 0),
+        7 | 8 | 9 | 10 | 12 | 13 | 14 => {
+            // CERT_SYSTEM_STORE_RELOCATE_FLAG: the name comes after a key.
+            let at = if flags & 0x80000000 != 0 && kind > 8 && parameter != 0 { s.rp(parameter + s.word(parameter))? } else { parameter };
+            if at == 0 { return fail(s, 0x80070057); }
+            let name = if kind == 7 || kind == 9 || kind == 12 { narrow_in(s, at)? } else { s.wide(at)? };
+            open_named(s, match kind { 7 => 8, 9 => 10, 12 => 13, k => k }, name, flags, true)
+        }
+        _ => fail(s, NO_FILE),
+    }
+}
+/// Opens a file 8, a system store 10, only its own part 13, or a physical store 14 of one.
+fn open_named<S: Sys>(s: &S, kind: u64, name: Wide, flags: u64, deep: bool) -> Answer {
+    if kind == 8 { return open_file(s, name, flags); }
+    // The locations: the current user 1 and what is the user's too, the machine 2, and its policy 8 and enterprise 9.
+    let mut place = match flags >> 16 & 0xFF { 2 | 8 | 9 => MACHINE, _ => USER };
+    let (mut name, mut alone) = (name, kind == 13);
+    if kind == 14 {
+        let cut = name.find(92);
+        if alike(name.from(cut + 1), b".LocalMachine") { place = MACHINE; } else if !alike(name.from(cut + 1), b".Default") { return fail(s, NO_FILE); }
+        name = name.first(cut);
+        alone = true;
+    }
+    if name.count == 0 || name.find(92) < name.count { return fail(s, 0x80070057); }
+    let roots = is_roots(name);
+    let p = path(s, name, 0, (0, 0));
+    let old = there(s, place, p);
+    // CERT_STORE_DELETE_FLAG 0x10: null, and no error if it went well.
+    if flags & 0x10 != 0 {
+        if roots { return fail(s, DENIED); }
+        let Some(k) = old else { return fail(s, NO_FILE); };
+        if k_reg::clear(s, k).is_err() || registry::delete(s, k).is_err() { return fail(s, DENIED); }
+        return fail(s, 0);
+    }
+    let exists = old.is_some() || is_known(name) || place == USER && there(s, MACHINE, p).is_some();
+    // CERT_STORE_OPEN_EXISTING_FLAG, _CREATE_NEW_FLAG with ERROR_FILE_EXISTS, and _READONLY_FLAG
+    if !exists && flags & 0x4000 != 0 { return fail(s, NO_FILE); }
+    if exists && flags & 0x2000 != 0 { return fail(s, 80); }
+    if !exists && flags & 0x8000 == 0 { made(s, place, p); }
+    let st = new_store(s, roots);
+    let w = keep_wide(name);
+    poke(st + S_NAME, w.at);
+    poke(st + S_NAME + 8, w.count);
+    poke(st + S_FLAGS, place | BUSY);
+    if !roots {
+        load(s, st, place, name)?;
+        if place == USER && !alone { load(s, st, MACHINE, name)?; }
+        if deep && !alone { load_others(s, st, place, name)?; if place == USER { load_others(s, st, MACHINE, name)?; } }
+    }
+    poke(st + S_FLAGS, place | if flags & 0x8000 != 0 { READ_ONLY } else { 0 });
+    Ok(st)
+}
+pub fn open_system<S: Sys>(s: &S, name: Wide) -> Answer { open_named(s, 10, name, 0x10000, true) }
+/// What was read, as a store: one as bytes, a message, or a certificate, or a list, also as text. 0 if it is none.
+fn opened<S: Sys>(s: &S, b: u64, n: u64) -> Answer {
+    let st = new_store(s, false);
+    if read_all(s, b, n, st)? { return Ok(st); }
+    let (mut at, mut size) = (b, n);
+    if n != 0 && peek8(b) != 0x30 {
+        let c = scratch(s, 2 * n);
+        for i in 0..n { poke16(c + 2 * i, peek8(b + i)); }
+        // CRYPT_STRING_BASE64_ANY 6
+        if let Some((p, m, _, _)) = text_binary(s, Wide { at: c, count: n }, 6) { at = p; size = m; }
+    }
+    if read_message(s, at, size, st)? { return Ok(st); }
+    if let Some(c) = make_block(s, at, size, st) { put_in(s, st, 1, c, 4, 0)?; return Ok(st); }
+    if let Some(r) = make(s, CRL, at, size, st) { put_in(s, st, CRL, r, 4, 0)?; return Ok(st); }
+    CertCloseStore(s, st, 0)?;
+    Ok(0)
+}
+fn open_file<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
+    // CERT_FILE_STORE_COMMIT_ENABLE_FLAG 0x10000
+    let commit = flags & 0x10000 != 0;
+    if commit && flags & 0x8000 != 0 { return fail(s, 0x80070057); }
+    let (st, message) = match whole_file(s, name) {
+        Ok((b, n)) => {
+            if flags & 0x2000 != 0 { give_back(b); return fail(s, 80); }
+            let r = if n == 0 { new_store(s, false) } else { opened(s, b, n)? };
+            let message = n != 0 && peek8(b) == 0x30;
+            give_back(b);
+            if r == 0 { return fail(s, BAD_FILE); }
+            (r, message)
+        }
+        Err(e) => { if !commit || flags & 0x4000 != 0 { return crate::k_base::refuse(s, e); } (new_store(s, false), false) }
+    };
+    if commit {
+        let w = keep_wide(name);
+        poke(st + S_NAME, w.at);
+        poke(st + S_NAME + 8, w.count);
+    }
+    poke(st + S_FLAGS, if commit { TO_FILE | if message { AS_MESSAGE } else { 0 } } else if flags & 0x8000 != 0 { READ_ONLY } else { 0 });
+    Ok(st)
+}
+/// Writes a store that is a file's.
+fn commit<S: Sys>(s: &S, st: u64) -> bool {
+    let f = peek(st + S_FLAGS);
+    if f & TO_FILE == 0 { return true; }
+    let b = if f & AS_MESSAGE != 0 { bundle(s, st) } else { all(s, st) };
+    crate::msi_db::write_file(s, name_of(st), b.at, b.size)
+}
+/// Before a store is closed for good.
+pub fn closing<S: Sys>(s: &S, st: u64) {
+    commit(s, st);
+    dropped(s, st, 0);
+    crate::certs_lists::closed(s, st);
+    let name = peek(st + S_NAME);
+    poke(st + S_NAME, 0);
+    if name != 0 { give_back(name); }
+}
+/// CertControlStore: CERT_STORE_CTRL_RESYNC 1 reads a system store again, _COMMIT 3 writes a file's, and nothing else changes a store,
+/// so _NOTIFY_CHANGE 2, _AUTO_RESYNC 4 and _CANCEL_NOTIFY 5 have nothing to tell.
+pub fn CertControlStore<S: Sys>(s: &S, h: u64, _flags: u64, what: u64, _parameter: u64) -> Answer {
+    let Some(st) = store_of(s, h) else { return fail(s, BAD_PARAMETER); };
+    match what & 0xFFFFFFFF {
+        1 => {
+            if !is_kept(st) || peek(st + S_ROOTS) != 0 { return Ok(1); }
+            let f = peek(st + S_FLAGS);
+            poke(st + S_FLAGS, f | BUSY);
+            let mut b = peek(st + S_FIRST);
+            poke(st + S_FIRST, 0);
+            while b != 0 { let next = peek(b + B_NEXT); poke(b + B_NEXT, 0); let_go(s, b); b = next; }
+            crate::certs_lists::closed(s, st);
+            load(s, st, f & (USER | MACHINE), name_of(st))?;
+            if f & USER != 0 { load(s, st, MACHINE, name_of(st))?; }
+            poke(st + S_FLAGS, f);
+            Ok(1)
+        }
+        3 => if commit(s, st) { Ok(1) } else { fail(s, BAD_FILE) },
+        2 | 4 | 5 => Ok(1),
+        _ => fail(s, NOT_SUPPORTED),
+    }
+}
+
+// As bytes: for each property a number, 1, its size and it; then the thing itself, a certificate 32, a revocation list 33, a trust list 34.
+
+pub fn put_element<S: Sys>(s: &S, o: &mut Buffer<S>, kind: u64, r: u64) {
+    let mut put = |id: u64, at: u64, n: u64| { o.u32(id); o.u32(1); o.u32(n); o.bytes(at, n); };
+    let (h, n) = hash(s, kind, r);
+    put(3, h, n);
+    let mut p = peek(kept(s, PROPERTIES));
+    while p != 0 {
+        let id = peek(p + 16);
+        if peek(p + 8) == r {
+            // A key's handle means nothing elsewhere, and hashes are counted again.
+            if id == KEY_FACTS { put(2, p + P_BYTES, peek(p + P_SIZE)); }
+            else if id < 0x10000 && id != 1 && id != 2 && id != 5 && id != 78 && id != 3 && !(id >= 32 && id <= 34) { put(id, p + P_BYTES, peek(p + P_SIZE)); }
+        }
+        p = peek(p);
+    }
+    let (d, n) = if kind == 1 { der_of(r) } else { der(r) };
+    put(31 + kind, d, n);
+}
+/// The next thing from bytes: its kind, what was made, and how many bytes it took.
+pub fn take<S: Sys>(s: &S, c: u64, n: u64, st: u64) -> Option<(u64, u64, u64)> {
+    let (mut at, mut own) = (0u64, (0u64, 0u64, 0u64));
+    while at + 12 <= n && own.0 == 0 {
+        let (id, m) = (peek32(c + at), peek32(c + at + 8));
+        if id == 0 || m > n - at - 12 { return None; }
+        if id >= 32 && id <= 34 { own = (id - 31, c + at + 12, m); }
+        at += 12 + m;
+    }
+    if own.0 == 0 { return None; }
+    let r = if own.0 == 1 { make_block(s, own.1, own.2, st)? } else { make(s, own.0, own.1, own.2, st)? };
+    let used = at;
+    at = 0;
+    while c + at + 12 < own.1 {
+        let (id, m, v) = (peek32(c + at), peek32(c + at + 8), c + at + 12);
+        if id == 2 { crate::certs_facts::remember(s, r, v, m); }
+        else if id != 1 && id != 3 && id != 4 && id != 5 && id != 78 && id != 107 && id != 20 && id < 0x10000 { set_property(s, r, id, v, m); }
+        at += 12 + m;
+    }
+    Some((own.0, r, used))
+}
+/// Puts what was made in a store.
+pub fn put_in<S: Sys>(s: &S, st: u64, kind: u64, r: u64, how: u64, out: u64) -> Answer { if kind == 1 { add_to(s, st, r, how, out) } else { add_list(s, st, r, how, out) } }
+fn read_all<S: Sys>(s: &S, b: u64, n: u64, st: u64) -> Result<bool, Fault> {
+    if n < 8 || peek32(b) != 0 || peek32(b + 4) != 0x54524543 { return Ok(false); }
+    let mut at = 8u64;
+    while at + 12 <= n && peek32(b + at) != 0 {
+        let Some((kind, r, used)) = take(s, b + at, n - at, st) else { return Ok(false); };
+        put_in(s, st, kind, r, 4, 0)?;
+        at += used;
+    }
+    Ok(true)
+}
+fn all<'a, S: Sys>(s: &'a S, st: u64) -> Buffer<'a, S> {
+    let mut o = Buffer::new(s);
+    o.u32(0);
+    o.u32(0x54524543);
+    let mut b = first_of(s, st);
+    while b != 0 { put_element(s, &mut o, 1, b); b = peek(b + B_NEXT); }
+    for kind in [CRL, CTL].iter() { let mut r = first_list(st, *kind); while r != 0 { put_element(s, &mut o, *kind, r); r = peek(r + L_NEXT); } }
+    o.u32(0);
+    o.u64(0);
+    o
+}
+fn read_message<S: Sys>(s: &S, at: u64, n: u64, st: u64) -> Result<bool, Fault> {
+    let h = crate::crypt_msg::decoded(s, at, n);
+    if h == 0 { return Ok(false); }
+    crate::crypt_msg::fill_store(s, h, st)?;
+    crate::crypt_msg::let_message(s, h);
+    Ok(true)
+}
+/// A signed message without content and signers, RFC 5652, 5.1, which has the certificates and revocation lists.
+fn bundle<'a, S: Sys>(s: &'a S, st: u64) -> Buffer<'a, S> {
+    let (mut c, mut certificates, mut lists) = (Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    let mut b = first_of(s, st);
+    while b != 0 { let (d, n) = der_of(b); certificates.bytes(d, n); b = peek(b + B_NEXT); }
+    let mut r = first_list(st, CRL);
+    while r != 0 { let (d, n) = der(r); lists.bytes(d, n); r = peek(r + L_NEXT); }
+    c.byte(2); c.byte(1); c.byte(1);
+    put_head(&mut c, 0x31, 0);
+    let mut kind = Buffer::new(s);
+    crate::asn::put_known(s, &mut kind, b"1.2.840.113549.1.7.1");
+    put_part(&mut c, 0x30, kind.at, kind.size);
+    if certificates.size != 0 { put_part(&mut c, 0xA0, certificates.at, certificates.size); }
+    if lists.size != 0 { put_part(&mut c, 0xA1, lists.at, lists.size); }
+    put_head(&mut c, 0x31, 0);
+    crate::crypt_msg::wrapped(s, b"1.2.840.113549.1.7.2", c.at, c.size)
+}
+/// CertSaveStore: as bytes, CERT_STORE_SAVE_AS_STORE 1, or as a message, _AS_PKCS7 2, to a file's handle 1, memory 2 or a file's name 3 and 4.
+pub fn CertSaveStore<S: Sys>(s: &S, h: u64, _encoding: u64, form: u64, way: u64, to: u64, _flags: u64) -> Answer {
+    let Some(st) = store_of(s, h) else { return fail(s, BAD_PARAMETER); };
+    let b = match form & 0xFFFFFFFF { 1 => all(s, st), 2 => bundle(s, st), _ => return fail(s, 0x80070057) };
+    match way & 0xFFFFFFFF {
+        1 => {
+            let h = if s.narrow() { crate::narrow::handle_in(s, to) } else { to };
+            let o = match crate::k_files::file_of(s, h) { Ok(o) => o, Err(e) => return crate::k_base::refuse(s, e) };
+            match crate::file::write(s, o, b.at, b.size, None) { Ok(_) => Ok(1), Err(e) => crate::k_base::refuse(s, e) }
+        }
+        2 => give_bytes(s, b.at, b.size, s.rp(to + s.word(to))?, to),
+        3 | 4 => {
+            let name = if way & 0xFFFFFFFF == 3 { narrow_in(s, to)? } else { s.wide(to)? };
+            if crate::msi_db::write_file(s, name, b.at, b.size) { Ok(1) } else { Ok(0) }
+        }
+        _ => fail(s, 0x80070057),
+    }
+}
+/// CertSerializeCertificateStoreElement, and the lists'.
+pub fn CertSerializeCertificateStoreElement<S: Sys>(s: &S, context: u64, _flags: u64, to: u64, size: u64) -> Answer {
+    match block_of(s, context) { Some(b) => serialize(s, 1, b, to, size), None => fail(s, BAD_PARAMETER) }
+}
+fn serialize<S: Sys>(s: &S, kind: u64, r: u64, to: u64, size: u64) -> Answer {
+    if size == 0 { return fail(s, BAD_PARAMETER); }
+    let mut o = Buffer::new(s);
+    put_element(s, &mut o, kind, r);
+    give_bytes(s, o.at, o.size, to, size)
+}
+pub fn CertSerializeCRLStoreElement<S: Sys>(s: &S, c: u64, _flags: u64, to: u64, size: u64) -> Answer { match list_of(s, c, CRL) { Some(r) => serialize(s, CRL, r, to, size), None => fail(s, BAD_PARAMETER) } }
+pub fn CertSerializeCTLStoreElement<S: Sys>(s: &S, c: u64, _flags: u64, to: u64, size: u64) -> Answer { match list_of(s, c, CTL) { Some(r) => serialize(s, CTL, r, to, size), None => fail(s, BAD_PARAMETER) } }
+/// CertAddSerializedElementToStore: store 0 gives the context alone. The kinds are CERT_STORE_CERTIFICATE_CONTEXT_FLAG 2, _CRL_ 4 and _CTL_ 8.
+pub fn CertAddSerializedElementToStore<S: Sys>(s: &S, h: u64, from: u64, n: u64, how: u64, _flags: u64, kinds: u64, kind: u64, context: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let st = if h == 0 { 0 } else { match store_of(s, h) { Some(st) => st, None => return fail(s, BAD_PARAMETER) } };
+    if kinds & 14 == 0 { return fail(s, BAD_PARAMETER); }
+    let p = s.span(from, n, READ)?;
+    let c = scratch(s, n);
+    copy(c, p, n);
+    s.want32(kind, 0)?;
+    s.wantp(context, 0)?;
+    let Some((what, r, _)) = take(s, c, n, st) else { return fail(s, NO_FILE); };
+    let lose = |s: &S| if what == 1 { let_go(s, r) } else { drop_list(s, r) };
+    if kinds >> (what as u32) & 1 == 0 { lose(s); return fail(s, BAD_PARAMETER); }
+    s.want32(kind, what)?;
+    if st == 0 { if context != 0 { s.wp(context, if what == 1 { context_of(r) } else { crate::certs_lists::context(r) })?; } else { lose(s); } return Ok(1); }
+    put_in(s, st, what, r, how & 0xFFFFFFFF, context)
+}
+
+// What stores there are.
+
+/// A text for a function of the program's.
+fn lend<S: Sys>(s: &S, w: Wide) -> Answer { let g = guest_keep(s, 2 * w.count + 2); if g != 0 { s.give(g, w.at, 2 * w.count)?; } Ok(g) }
+/// CertEnumSystemStore: the known ones and those that programs made. The function gets the name, the location, CERT_SYSTEM_STORE_INFO with
+/// its size alone, 0, and the program's own word.
+pub fn CertEnumSystemStore<S: Sys>(s: &S, flags: u64, _where: u64, own: u64, f: u64) -> Answer {
+    if f == 0 { return fail(s, BAD_PARAMETER); }
+    let location = flags & 0xFF0000;
+    if location == 0 || location > 0x90000 { return fail(s, NO_FILE); }
+    let place = if location == 0x20000 || location >= 0x80000 { MACHINE } else { USER };
+    let mut names = Buffer::new(s);
+    let mut add = |w: Wide| { let k = keep_wide(w); names.u64(k.at); names.u64(k.count); };
+    for (name, _) in KNOWN.iter() { add(ascii(s, name)); }
+    let mut top = Buffer::new(s);
+    top.ascii(PLACE);
+    if let Some(all) = there(s, place, top.done().first(PLACE.len() as u64 - 1)) {
+        let mut i = 0u64;
+        while let Ok(k) = registry::nth_key(all, i) { i += 1; let w = registry::name_of(k); if !is_known(w) { add(w); } }
+    }
+    let info = guest_keep(s, 8);
+    s.w32(info, 4)?;
+    let (mut i, mut r) = (0u64, Ok(1));
+    while i < names.size {
+        let w = Wide { at: peek(names.at + i), count: peek(names.at + i + 8) };
+        if let Ok(1) = r {
+            let g = lend(s, w)?;
+            r = match s.call(f, &[g, location, info, 0, own]) { Ok(v) => Ok(if v & 0xFFFFFFFF != 0 { 1 } else { 0 }), Err(e) => Err(e) };
+            free_guest(s, g);
+        }
+        give_back(w.at);
+        i += 16;
+    }
+    free_guest(s, info);
+    r
+}
+/// CertEnumSystemStoreLocation: the names that Windows' tools take for the locations.
+pub fn CertEnumSystemStoreLocation<S: Sys>(s: &S, _flags: u64, own: u64, f: u64) -> Answer {
+    if f == 0 { return fail(s, BAD_PARAMETER); }
+    for (name, location) in [
+        (b"CurrentUser" as &[u8], 1u64), (b"LocalMachine", 2), (b"CurrentService", 4), (b"Services", 5), (b"Users", 6), (b"CurrentUserGroupPolicy", 7), (b"LocalMachineGroupPolicy", 8),
+        (b"LocalMachineEnterprise", 9),
+    ].iter() {
+        let g = lend(s, ascii(s, name))?;
+        let r = s.call(f, &[g, location << 16, 0, own]);
+        free_guest(s, g);
+        if r? & 0xFFFFFFFF == 0 { return Ok(0); }
+    }
+    Ok(1)
+}
+/// CertEnumPhysicalStore: .Default, for a user's store .LocalMachine too, and those that were registered.
+pub fn CertEnumPhysicalStore<S: Sys>(s: &S, system: u64, flags: u64, own: u64, f: u64) -> Answer {
+    if system == 0 || f == 0 { return fail(s, BAD_PARAMETER); }
+    let name = s.wide(system)?;
+    let machine = flags >> 16 & 0xFF == 2;
+    let p = path(s, name, 0, (0, 0));
+    let k = there(s, if machine { MACHINE } else { USER }, p);
+    if k.is_none() && !is_known(name) { return fail(s, NO_FILE); }
+    let mut asked = Buffer::new(s);
+    asked.wide(name);
+    let what = asked.done();
+    let mut tell = |shown: Wide, by: &[u8], open: u64, what: Wide, more: u64, order: u64| -> Answer {
+        let w = if s.narrow() { 4u64 } else { 8 };
+        let head = if w == 4 { 32u64 } else { 48 };
+        let size = head + 32 + 2 * what.count + 2;
+        let g = guest_keep(s, size);
+        let b = scratch(s, size);
+        crate::own::fill(b, 0, size);
+        poke32(b, head);
+        crate::layout::put_word(b + w, w, g + head);
+        for i in 0..by.len() { poke8(b + head + i as u64, by[i] as u64); }
+        poke32(b + 2 * w, 1);
+        poke32(b + 2 * w + 4, open);
+        poke32(b + 2 * w + 8, 2 * what.count + 2);
+        crate::layout::put_word(b + if w == 4 { 20 } else { 32 }, w, g + head + 32);
+        copy(b + head + 32, what.at, 2 * what.count);
+        poke32(b + head - 8, more);
+        poke32(b + head - 4, order);
+        s.give(g, b, size)?;
+        let t = lend(s, shown)?;
+        let r = s.call(f, &[system, flags & 0xFF0000, t, g, 0, own]);
+        free_guest(s, t);
+        free_guest(s, g);
+        r
+    };
+    if tell(ascii(s, b".Default"), b"SystemRegistry", flags & 0xFF0000, what, 1, 0)? & 0xFFFFFFFF == 0 { return Ok(0); }
+    if !machine && tell(ascii(s, b".LocalMachine"), b"System", 0x20000, what, 0, 0)? & 0xFFFFFFFF == 0 { return Ok(0); }
+    let Some(k) = k else { return Ok(1); };
+    let Ok(all) = registry::open(s, k, ascii(s, b"PhysicalStores")) else { return Ok(1); };
+    let mut i = 0u64;
+    while let Ok(k) = registry::nth_key(all, i) {
+        i += 1;
+        let by = text_in(s, k, b"OpenStoreProvider");
+        let mut t = [0u8; 31];
+        for j in 0..least(by.count, 31) { t[j as usize] = by.get(j) as u8; }
+        let shown = registry::name_of(k);
+        if tell(shown, &t, number_in(s, k, b"OpenFlags"), text_in(s, k, b"OpenParameters"), number_in(s, k, b"Flags"), number_in(s, k, b"Priority"))? & 0xFFFFFFFF == 0 { return Ok(0); }
+    }
+    Ok(1)
+}
+fn place_of(flags: u64) -> u64 { match flags >> 16 & 0xFF { 2 | 8 | 9 => MACHINE, _ => USER } }
+pub fn CertRegisterSystemStore<S: Sys>(s: &S, system: u64, flags: u64, _info: u64, _reserved: u64) -> Answer {
+    if system == 0 { return fail(s, BAD_PARAMETER); }
+    let name = s.wide(system)?;
+    let p = path(s, name, 0, (0, 0));
+    if flags & 0x2000 != 0 && there(s, place_of(flags), p).is_some() { return fail(s, 80); }
+    if made(s, place_of(flags), p).is_some() { Ok(1) } else { fail(s, DENIED) }
+}
+/// CertUnregisterSystemStore: the store with all that is in it; with CERT_STORE_DELETE_FLAG or without, as Mast keeps nothing apart from it.
+pub fn CertUnregisterSystemStore<S: Sys>(s: &S, system: u64, flags: u64) -> Answer {
+    if system == 0 { return fail(s, BAD_PARAMETER); }
+    let name = s.wide(system)?;
+    let r = open_named(s, 13, name, flags & 0xFF0000 | 0x10, false)?;
+    if r != 0 { CertCloseStore(s, r, 0)?; }
+    Ok(if last_error(s) == 0 { 1 } else { 0 })
+}
+fn physical<S: Sys>(s: &S, system: u64, name: u64) -> Result<Wide, Fault> {
+    let (system, name) = (s.wide(system)?, s.wide(name)?);
+    let mut p = Buffer::new(s);
+    p.wide(path(s, system, 0, (0, 0)));
+    p.ascii(b"\\PhysicalStores\\");
+    p.wide(name);
+    Ok(p.done())
+}
+/// CertRegisterPhysicalStore: from now on the system store has what is in the other too, see `load_others`.
+pub fn CertRegisterPhysicalStore<S: Sys>(s: &S, system: u64, flags: u64, name: u64, info: u64, _reserved: u64) -> Answer {
+    if system == 0 || name == 0 || info == 0 { return fail(s, BAD_PARAMETER); }
+    let p = physical(s, system, name)?;
+    if flags & 0x2000 != 0 && there(s, place_of(flags), p).is_some() { return fail(s, 80); }
+    let w = s.word(info);
+    let by = s.rp(info + w)?;
+    let by = if by >> 16 != 0 { narrow_in(s, by)? } else { match by { 10 => ascii(s, b"System"), 13 => ascii(s, b"SystemRegistry"), 8 => ascii(s, b"File"), _ => return fail(s, NOT_SUPPORTED) } };
+    let what = blob_at(s, info + if w == 4 { 16 } else { 24 })?;
+    let more = s.span(info + if w == 4 { 24 } else { 40 }, 8, READ)?;
+    let fixed = s.span(info + 2 * w, 8, READ)?;
+    let Some(k) = made(s, place_of(flags), p) else { return fail(s, DENIED); };
+    let mut t = Buffer::new(s);
+    t.wide(by);
+    t.unit(0);
+    for (name, kind, at, n) in [
+        (b"OpenStoreProvider" as &[u8], 1u64, t.at, t.size), (b"OpenEncodingType", 4, fixed, 4), (b"OpenFlags", 4, fixed + 4, 4), (b"OpenParameters", 3, what.0, what.1),
+        (b"Flags", 4, more, 4), (b"Priority", 4, more + 4, 4),
+    ].iter() { if registry::set(s, k, ascii(s, name), *kind, *at, *n).is_err() { return fail(s, DENIED); } }
+    Ok(1)
+}
+pub fn CertUnregisterPhysicalStore<S: Sys>(s: &S, system: u64, flags: u64, name: u64) -> Answer {
+    if system == 0 || name == 0 { return fail(s, BAD_PARAMETER); }
+    let p = physical(s, system, name)?;
+    let Some(k) = there(s, place_of(flags), p) else { return fail(s, NO_FILE); };
+    if k_reg::clear(s, k).is_err() || registry::delete(s, k).is_err() { return fail(s, DENIED); }
+    Ok(1)
+}
+/// CertSetStoreProperty and CertGetStoreProperty: CERT_STORE_LOCALIZED_NAME_PROP_ID 0x1000 is there from the start for a known store.
+pub fn CertSetStoreProperty<S: Sys>(s: &S, h: u64, id: u64, _flags: u64, data: u64) -> Answer {
+    let Some(st) = store_of(s, h) else { return fail(s, BAD_PARAMETER); };
+    let id = id & 0xFFFFFFFF;
+    if data == 0 { dropped(s, st, id); return Ok(1); }
+    let (at, n) = blob_at(s, data)?;
+    set_property(s, st, id, at, n);
+    Ok(1)
+}
+pub fn CertGetStoreProperty<S: Sys>(s: &S, h: u64, id: u64, to: u64, size: u64) -> Answer {
+    let Some(st) = store_of(s, h) else { return fail(s, BAD_PARAMETER); };
+    let id = id & 0xFFFFFFFF;
+    let p = property(s, st, id);
+    if p != 0 { return give_bytes(s, p + P_BYTES, peek(p + P_SIZE), to, size); }
+    if id == 0x1000 && peek(st + S_NAME) != 0 { if let Some(t) = title(name_of(st)) { let mut b = Buffer::new(s); b.ascii(t); b.unit(0); return give_bytes(s, b.at, b.size, to, size); } }
+    fail(s, NOT_FOUND)
+}
+/// CertAddEncodedCertificateToSystemStore: the user's store of that name.
+fn add_to_system<S: Sys>(s: &S, name: Wide, from: u64, n: u64) -> Answer {
+    let st = open_system(s, name)?;
+    if st == 0 { return Ok(0); }
+    let r = CertAddEncodedCertificateToStore(s, st, 1, from, n, 3, 0)?;
+    let e = last_error(s);
+    CertCloseStore(s, st, 0)?;
+    if r == 0 { set_last_error(s, e); }
+    Ok(r)
+}
+pub fn CertAddEncodedCertificateToSystemStoreW<S: Sys>(s: &S, name: u64, from: u64, n: u64) -> Answer { if name == 0 { return fail(s, BAD_PARAMETER); } let w = s.wide(name)?; add_to_system(s, w, from, n) }
+pub fn CertAddEncodedCertificateToSystemStoreA<S: Sys>(s: &S, name: u64, from: u64, n: u64) -> Answer { if name == 0 { return fail(s, BAD_PARAMETER); } let w = narrow_in(s, name)?; add_to_system(s, w, from, n) }
+/// CryptFindLocalizedName: what the user sees of a store's name; the text stays.
+pub fn CryptFindLocalizedName<S: Sys>(s: &S, name: u64) -> Answer {
+    let w = maybe_wide(s, name)?;
+    let Some(t) = title(w) else { return Ok(0); };
+    let mark = kept(s, crate::certs_facts::TITLES);
+    let mut p = peek(mark);
+    while p != 0 { if peek(p + 8) == t.as_ptr() as u64 { return Ok(peek(p + 16)); } p = peek(p); }
+    let g = lend(s, ascii(s, t))?;
+    let r = keep(24);
+    poke(r, peek(mark));
+    poke(r + 8, t.as_ptr() as u64);
+    poke(r + 16, g);
+    poke(mark, r);
+    Ok(g)
+}
