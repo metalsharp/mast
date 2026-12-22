@@ -17,6 +17,8 @@ x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/comctl.c" -lcomctl32 -o "$
 printf 'int main(void) { return 5; }\n' > "$out/quiet.c"
 x86_64-w64-mingw32-gcc -O1 "$out/quiet.c" -o "$out/program/quiet.exe"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/shell.c" -lshell32 -lshlwapi -lole32 -luuid -lcomdlg32 -lcomctl32 -luxtheme -ldwmapi -limm32 -o "$out/program/shell.exe"
+x86_64-w64-mingw32-gcc -O1 "$here/folders.c" -lcomdlg32 -lshell32 -lole32 -luuid -o "$out/program/folders.exe"
+i686-w64-mingw32-gcc -O1 "$here/folders.c" -lcomdlg32 -lshell32 -lole32 -luuid -o "$out/program/folders32.exe"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/embedded.c" -o "$out/program/embedded.exe"
 x86_64-w64-mingw32-gcc -O1 -municode "$here/rich.c" -lgdi32 -o "$out/program/rich.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/classes.c" -lgdi32 -o "$out/program/classes.exe"
@@ -56,6 +58,21 @@ check "$out/opened.log" "file .*/Documents/readme.txt"
 [ "$(cat "$o/saved.txt" 2>/dev/null)" = "saved here" ] || { echo "FAIL: the saved file isn't on the Mac"; shell_fail=1; }
 [ -f "$o/.mast.grants" ] || ls "$out/containers"/*/.mast.grants > /dev/null 2>&1 || true
 code=$((code + shell_fail))
+# A folder that is picked is a folder on its drive, in a container without other grants, and at the next start too. It is in
+# the system's temporary folder, which may be on another volume than the container.
+for bits in "" 32; do
+    f="$PWD/$out/folders$bits"
+    rm -rf "${f:?}"
+    m="$(mktemp -d)"
+    l="$m/My Library ö"
+    mkdir -p "$l/steamapps"
+    printf one > "$l/steamapps/one.acf"; printf v > "$l/libraryfolder.vdf"
+    MAST_PANEL_ANSWER="$l/libraryfolder.vdf|$l|$l" MAST_CONTAINERS="$f/containers" build/mast.framework/Helpers/mast run "$out/program/folders$bits.exe" || code=$((code + 1))
+    MAST_CONTAINERS="$f/containers" build/mast.framework/Helpers/mast run "$out/program/folders$bits.exe" again || code=$((code + 1))
+    [ "$(cat "$l/steamapps/common/made.txt" 2>/dev/null)" = made ] || { echo "FAIL: what a program makes in a picked folder isn't on the Mac"; code=$((code + 1)); }
+    [ "$(ls "$m")" = "My Library ö" ] || { echo "FAIL: something new beside the picked folder"; code=$((code + 1)); }
+    rm -rf "${m:?}"
+done
 # OLE drag and drop, a drag of the program's own and one from another app, which MAST_DRAG_TEST makes without a
 # mouse; then hooks, monitors, message boxes (answered by MAST_ALERT_LOG), hashes and the rest of M4's imports.
 rm -f "$out/alerts.log" "$out/m4-opened.log"
