@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Copyright 2026 MetalSharp
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# bridges/build.sh OUT: builds Mast's own bridges, each into a folder of OUT, unsigned. host/build.sh signs them.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:?where the bridges go}
+work=build/bridges
+mkdir -p "$out" "$work"
+build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/common
+  local name=$1 library=$2; shift 2
+  local objects=() f o frameworks=()
+  for f in "$@"; do frameworks+=(-framework "$f"); done
+  for f in bridges/common/*.cpp "bridges/$name"/*.cpp "bridges/$name"/*.mm; do
+    [ -e "$f" ] || continue
+    o="$work/$name-$(basename "$f").o"
+    if [ ! -e "$o" ] || [ -n "$(find include bridges/common "bridges/$name" -newer "$o" \( -name '*.h*' -o -path "$f" \) | head -1)" ]; then
+      clang++ -target arm64-apple-macos27.0 -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fvisibility=hidden $([[ $f != *.mm ]] || echo -fobjc-arc) -c "$f" -o "$o"
+    fi
+    objects+=("$o")
+  done
+  mkdir -p "$out/$name"
+  clang++ -target arm64-apple-macos27.0 -dynamiclib -Wl,-no_deduplicate "${objects[@]}" "${frameworks[@]}" -o "$out/$name/$library"
+  cp "bridges/$name/bridge.conf" LICENSE "$out/$name/"
+}
+build audio libmast-audio.dylib CoreAudio AudioToolbox CoreFoundation
+build input libmast-input.dylib Foundation GameController CoreHaptics IOKit Metal CoreFoundation
+build net libmast-net.dylib Foundation Network Security CFNetwork
+build gdiplus libmast-gdiplus.dylib CoreFoundation CoreGraphics CoreText ImageIO
+build drawing libmast-drawing.dylib CoreFoundation CoreGraphics CoreText ImageIO Metal QuartzCore Foundation

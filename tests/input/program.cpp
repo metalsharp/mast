@@ -1,0 +1,351 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// tests/input/program.cpp: controllers, the keyboard, the mouse and HID devices through each of Windows' ways to them.
+// The controllers are files that this program writes, see bridges/input/pads.mm and hid.cpp, and the keyboard and the
+// mouse are the script of run.sh.
+#define DIRECTINPUT_VERSION 0x0800
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <initguid.h>
+#include <dinput.h>
+#include <xinput.h>
+#include <hidsdi.h>
+#include <hidpi.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string>
+#include <vector>
+
+static int failures;
+static std::string pads, hid;
+static void fail(const char *what, int line, long r) { printf("  line %d: %s: %lx\n", line, what, r); failures++; }
+#define CHECK(x) do { if (!(x)) fail(#x, __LINE__, GetLastError()); } while (0)
+#define OK(x) do { HRESULT r_ = (x); if (FAILED(r_)) fail(#x, __LINE__, r_); } while (0)
+#define IS(x, v) do { long r_ = (long)(x), v_ = (long)(v); if (r_ != v_) { printf("  line %d: %s is %lx, not %lx\n", __LINE__, #x, r_, v_); failures++; } } while (0)
+
+// Replaces a file in one step, as it is read while it is written.
+static void put(const std::string &path, const std::string &text) {
+    std::string t = path + ".new";
+    HANDLE h = CreateFileA(t.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD n;
+    if (h == INVALID_HANDLE_VALUE || !WriteFile(h, text.data(), (DWORD)text.size(), &n, NULL)) fail("write", __LINE__, GetLastError());
+    CloseHandle(h);
+    if (!MoveFileExA(t.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) fail("move", __LINE__, GetLastError());
+    Sleep(40);
+}
+static std::string get(const std::string &path) {
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    char t[4096]; DWORD n = 0;
+    if (h == INVALID_HANDLE_VALUE) return "";
+    ReadFile(h, t, sizeof t, &n, NULL);
+    CloseHandle(h);
+    return std::string(t, n);
+}
+
+static void xinput() {
+    XINPUT_STATE s;
+    IS(XInputGetState(1, &s), ERROR_DEVICE_NOT_CONNECTED);
+    IS(XInputGetState(4, &s), ERROR_BAD_ARGUMENTS);
+    put(pads, "0 1001 255 7 -32768 32767 100 -100\n");
+    IS(XInputGetState(0, &s), 0);
+    IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_UP);
+    CHECK(s.Gamepad.bLeftTrigger == 255 && s.Gamepad.bRightTrigger == 7 && s.Gamepad.sThumbLX == -32768 && s.Gamepad.sThumbLY == 32767 && s.Gamepad.sThumbRX == 100 && s.Gamepad.sThumbRY == -100);
+    DWORD packet = s.dwPacketNumber;
+    IS(XInputGetState(0, &s), 0); IS(s.dwPacketNumber, packet);
+    put(pads, "0 0400 0 0 0 0 0 0\n1 8000 0 0 0 0 0 0\n");
+    IS(XInputGetState(0, &s), 0); CHECK(s.dwPacketNumber != packet); IS(s.Gamepad.wButtons, 0);
+    HMODULE m = LoadLibraryA("xinput1_4.dll");
+    auto ex = (DWORD (WINAPI *)(DWORD, XINPUT_STATE *))GetProcAddress(m, (LPCSTR)100);
+    CHECK(ex); if (ex) { IS(ex(0, &s), 0); IS(s.Gamepad.wButtons, 0x400); }
+    IS(XInputGetState(1, &s), 0); IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_Y);
+    XINPUT_CAPABILITIES c;
+    IS(XInputGetCapabilities(0, XINPUT_FLAG_GAMEPAD, &c), 0);
+    CHECK(c.Type == XINPUT_DEVTYPE_GAMEPAD && c.SubType == XINPUT_DEVSUBTYPE_GAMEPAD && c.Gamepad.wButtons == 0xF3FF && c.Vibration.wLeftMotorSpeed);
+    XINPUT_BATTERY_INFORMATION b;
+    IS(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &b), 0); CHECK(b.BatteryLevel == BATTERY_LEVEL_FULL);
+    XINPUT_VIBRATION v = { 65535, 1000 };
+    IS(XInputSetState(0, &v), 0);
+    XInputEnable(FALSE); XInputEnable(TRUE);
+    v = { 0, 0 };
+    IS(XInputSetState(0, &v), 0);
+    Sleep(50);
+    CHECK(get(pads + ".motors") == "0 65535 1000\n0 0 0\n0 65535 1000\n0 0 0\n");
+    XINPUT_KEYSTROKE k;
+    while (XInputGetKeystroke(XUSER_INDEX_ANY, 0, &k) == 0) ;
+    IS(XInputGetKeystroke(0, 0, &k), ERROR_EMPTY);
+    put(pads, "0 2000 0 0 0 32767 0 0\n");
+    IS(XInputGetKeystroke(XUSER_INDEX_ANY, 0, &k), 0); CHECK(k.VirtualKey == VK_PAD_B && k.Flags == XINPUT_KEYSTROKE_KEYDOWN);
+    IS(XInputGetKeystroke(0, 0, &k), 0); CHECK(k.VirtualKey == VK_PAD_LTHUMB_UP && k.Flags == XINPUT_KEYSTROKE_KEYDOWN);
+    Sleep(450);
+    IS(XInputGetKeystroke(0, 0, &k), 0); CHECK(k.Flags == (XINPUT_KEYSTROKE_KEYDOWN | XINPUT_KEYSTROKE_REPEAT));
+    IS(XInputGetState(1, &s), ERROR_DEVICE_NOT_CONNECTED);
+    put(pads, "");
+    IS(XInputGetState(0, &s), ERROR_DEVICE_NOT_CONNECTED);
+}
+
+static LRESULT CALLBACK plain(HWND w, UINT m, WPARAM a, LPARAM l) { return DefWindowProcW(w, m, a, l); }
+static HWND window(WNDPROC p) {
+    WNDCLASSW c = {}; c.lpfnWndProc = p; c.hInstance = GetModuleHandleW(NULL); c.lpszClassName = L"input"; c.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    RegisterClassW(&c);
+    HWND w = CreateWindowW(L"input", L"Input test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 640, 480, NULL, NULL, c.hInstance, NULL);
+    SetForegroundWindow(w);
+    return w;
+}
+static void pump(DWORD ms) { DWORD end = GetTickCount() + ms; MSG m; while ((int)(end - GetTickCount()) > 0) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(5); } }
+
+struct Seen { std::vector<DIDEVICEINSTANCEW> all; };
+static BOOL CALLBACK device(const DIDEVICEINSTANCEW *i, void *p) { ((Seen *)p)->all.push_back(*i); return DIENUM_CONTINUE; }
+static BOOL CALLBACK object(const DIDEVICEOBJECTINSTANCEW *o, void *p) { ((std::vector<DIDEVICEOBJECTINSTANCEW> *)p)->push_back(*o); return DIENUM_CONTINUE; }
+static void dinput() {
+    put(pads, "0 1001 0 0 0 0 0 0\n");
+    IDirectInput8W *d; IDirectInputDevice8W *k, *m, *j;
+    HRESULT r = DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void **)&d, NULL);
+    if (FAILED(r)) { fail("DirectInput8Create", __LINE__, r); return; }
+    Seen seen, pads_only;
+    OK(d->EnumDevices(DI8DEVCLASS_ALL, device, &seen, DIEDFL_ATTACHEDONLY));
+    OK(d->EnumDevices(DI8DEVCLASS_GAMECTRL, device, &pads_only, DIEDFL_ATTACHEDONLY));
+    IS(seen.all.size(), 3); IS(pads_only.all.size(), 1);
+    if (pads_only.all.empty()) return;
+    auto &p = pads_only.all[0];
+    printf("dinput: %ls, type %lx, product %08lx\n", p.tszProductName, p.dwDevType, p.guidProduct.Data1);
+    IS(p.guidProduct.Data1, 0x028E045E); IS(GET_DIDEVICE_TYPE(p.dwDevType), DI8DEVTYPE_GAMEPAD);
+    HWND w = window(plain);
+    pump(200);
+
+    // The pad.
+    OK(d->CreateDevice(p.guidInstance, &j, NULL));
+    std::vector<DIDEVICEOBJECTINSTANCEW> objects;
+    OK(j->EnumObjects(object, &objects, DIDFT_ALL)); IS(objects.size(), 16);
+    DIDEVCAPS caps = { sizeof caps };
+    OK(j->GetCapabilities(&caps)); CHECK(caps.dwAxes == 5 && caps.dwButtons == 10 && caps.dwPOVs == 1 && caps.dwFlags & DIDC_ATTACHED);
+    OK(j->SetDataFormat(&c_dfDIJoystick2));
+    OK(j->SetCooperativeLevel(w, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
+    DIPROPRANGE range = { { sizeof range, sizeof(DIPROPHEADER), DIJOFS_X, DIPH_BYOFFSET }, -1000, 1000 };
+    OK(j->SetProperty(DIPROP_RANGE, &range.diph));
+    DIPROPDWORD dead = { { sizeof dead, sizeof(DIPROPHEADER), DIJOFS_X, DIPH_BYOFFSET }, 2000 };
+    OK(j->SetProperty(DIPROP_DEADZONE, &dead.diph));
+    DIPROPDWORD size = { { sizeof size, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 32 };
+    OK(j->SetProperty(DIPROP_BUFFERSIZE, &size.diph));
+    DIPROPGUIDANDPATH path = { { sizeof path, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, {}, {} };
+    OK(j->GetProperty(DIPROP_GUIDANDPATH, &path.diph)); CHECK(wcsstr(path.wszPath, L"ig_"));
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    OK(j->SetEventNotification(event));
+    DIJOYSTATE2 s;
+    IS(j->GetDeviceState(sizeof s, &s), DIERR_NOTACQUIRED);
+    OK(j->Acquire());
+    OK(j->Poll());
+    OK(j->GetDeviceState(sizeof s, &s));
+    CHECK(s.rgbButtons[0] == 0x80 && s.rgbButtons[1] == 0 && s.rgdwPOV[0] == 0 && s.rgdwPOV[1] == 0xFFFFFFFF && s.lX == 0);
+    put(pads, "0 2008 255 0 32767 32767 1000 0\n");
+    IS(WaitForSingleObject(event, 500), 0);
+    OK(j->GetDeviceState(sizeof s, &s));
+    printf("dinput: x %ld y %ld z %ld rx %ld pov %lu\n", s.lX, s.lY, s.lZ, s.lRx, s.rgdwPOV[0]);
+    CHECK(s.lX == 1000 && s.lY == 0 && s.lZ > 65000 && s.lRx == 33768 && s.rgdwPOV[0] == 9000 && s.rgbButtons[0] == 0 && s.rgbButtons[1] == 0x80);
+    DIDEVICEOBJECTDATA data[32]; DWORD n = 32;
+    OK(j->GetDeviceData(sizeof data[0], data, &n, 0)); CHECK(n >= 6);
+    bool b1 = false;
+    for (DWORD i = 0; i < n; i++) b1 |= data[i].dwOfs == DIJOFS_BUTTON(1) && data[i].dwData == 0x80;
+    CHECK(b1);
+    put(pads, "");
+    r = j->GetDeviceState(sizeof s, &s);
+    CHECK(r == DIERR_INPUTLOST); CHECK(FAILED(j->Acquire()));
+
+    // The keyboard and the mouse: the script presses W and the left Shift, moves by (30, -12), clicks and scrolls.
+    OK(d->CreateDevice(GUID_SysKeyboard, &k, NULL)); OK(k->SetDataFormat(&c_dfDIKeyboard)); OK(k->SetCooperativeLevel(w, DISCL_FOREGROUND | DISCL_NONEXCLUSIVE));
+    OK(d->CreateDevice(GUID_SysMouse, &m, NULL)); OK(m->SetDataFormat(&c_dfDIMouse2)); OK(m->SetCooperativeLevel(w, DISCL_FOREGROUND | DISCL_NONEXCLUSIVE));
+    size.dwData = 64;
+    OK(k->SetProperty(DIPROP_BUFFERSIZE, &size.diph));
+    OK(k->Acquire()); OK(m->Acquire());
+    puts("dinput: ready"); fflush(stdout);
+    SetWindowTextW(w, L"Input ready");
+    LONG x = 0, y = 0; bool click = false, saw_w = false;
+    DWORD end = GetTickCount() + 3000;
+    while ((int)(end - GetTickCount()) > 0 && !(x == 30 && y == -12 && click && saw_w)) {
+        BYTE keys[256]; DIMOUSESTATE2 ms;
+        pump(5);
+        if (FAILED(k->GetDeviceState(sizeof keys, keys)) || FAILED(m->GetDeviceState(sizeof ms, &ms))) { k->Acquire(); m->Acquire(); continue; }
+        x += ms.lX; y += ms.lY; click |= ms.rgbButtons[0] != 0; saw_w |= keys[DIK_W] != 0;
+    }
+    printf("dinput: the mouse went %ld, %ld, %s\n", x, y, click ? "clicked" : "no click");
+    CHECK(x == 30 && y == -12 && click);
+    pump(200);
+    n = 32;
+    OK(k->GetDeviceData(sizeof data[0], data, &n, 0));
+    int down = 0, up = 0;
+    for (DWORD i = 0; i < n; i++) if (data[i].dwOfs == DIK_W) (data[i].dwData ? down : up)++;
+    IS(down, 1); IS(up, 1);
+    j->Release(); k->Release(); m->Release(); IS(d->Release(), 0);
+    DestroyWindow(w);
+}
+
+static LONG raw_x, raw_y; static int raw_down, raw_up, raw_button, raw_wheel, raw_legacy, raw_hid; static BYTE raw_report[16];
+static LRESULT CALLBACK raw_proc(HWND w, UINT m, WPARAM a, LPARAM l) {
+    if (m == WM_KEYDOWN || m == WM_LBUTTONDOWN || m == WM_MOUSEMOVE) raw_legacy++;
+    if (m == WM_INPUT) {
+        BYTE b[256]; UINT n = sizeof b;
+        UINT need = 0;
+        IS(GetRawInputData((HRAWINPUT)l, RID_INPUT, NULL, &need, sizeof(RAWINPUTHEADER)), 0);
+        UINT got = GetRawInputData((HRAWINPUT)l, RID_INPUT, b, &n, sizeof(RAWINPUTHEADER));
+        IS(got, need);
+        RAWINPUT *r = (RAWINPUT *)b;
+        if (r->header.dwType == RIM_TYPEMOUSE) {
+            raw_x += r->data.mouse.lLastX; raw_y += r->data.mouse.lLastY;
+            if (r->data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) raw_button++;
+            if (r->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) raw_wheel += (short)r->data.mouse.usButtonData;
+        } else if (r->header.dwType == RIM_TYPEKEYBOARD) {
+            if (r->data.keyboard.MakeCode == 0x11 && r->data.keyboard.VKey == 'W') (r->data.keyboard.Flags & RI_KEY_BREAK ? raw_up : raw_down)++;
+        } else { raw_hid++; memcpy(raw_report, r->data.hid.bRawData, std::min<size_t>(sizeof raw_report, r->data.hid.dwSizeHid * r->data.hid.dwCount)); }
+    }
+    return DefWindowProcW(w, m, a, l);
+}
+static void rawinput() {
+    HWND w = window(raw_proc);
+    pump(200);
+    RAWINPUTDEVICE d[2] = { { 1, 2, RIDEV_NOLEGACY, w }, { 1, 6, RIDEV_NOLEGACY, w } };
+    CHECK(RegisterRawInputDevices(d, 2, sizeof d[0]));
+    UINT n = 0;
+    IS(GetRegisteredRawInputDevices(NULL, &n, sizeof d[0]), 0); IS(n, 2);
+    raw_legacy = 0;
+    puts("rawinput: ready"); fflush(stdout);
+    SetWindowTextW(w, L"Input ready");
+    DWORD end = GetTickCount() + 3000;
+    while ((int)(end - GetTickCount()) > 0 && !(raw_x == 30 && raw_y == -12 && raw_button && raw_up)) pump(10);
+    printf("rawinput: %ld, %ld, %d clicks, W down %d up %d, %d messages of the usual kind\n", raw_x, raw_y, raw_button, raw_down, raw_up, raw_legacy);
+    CHECK(raw_x == 30 && raw_y == -12 && raw_button == 1 && raw_down == 1 && raw_up == 1 && raw_legacy == 0);
+    n = 0;
+    IS(GetRawInputDeviceList(NULL, &n, sizeof(RAWINPUTDEVICELIST)), 0); CHECK(n >= 2);
+    std::vector<RAWINPUTDEVICELIST> all(n);
+    IS(GetRawInputDeviceList(all.data(), &n, sizeof all[0]), n);
+    for (auto &i : all) {
+        WCHAR name[256] = L""; UINT size = 256;
+        CHECK(GetRawInputDeviceInfoW(i.hDevice, RIDI_DEVICENAME, name, &size) != (UINT)-1);
+        RID_DEVICE_INFO info = { sizeof info }; size = sizeof info;
+        IS(GetRawInputDeviceInfoW(i.hDevice, RIDI_DEVICEINFO, &info, &size), sizeof info); IS(info.dwType, i.dwType);
+        printf("rawinput: device of kind %lu, %ls\n", i.dwType, name);
+    }
+    d[0].dwFlags = d[1].dwFlags = RIDEV_REMOVE; d[0].hwndTarget = d[1].hwndTarget = NULL;
+    CHECK(RegisterRawInputDevices(d, 2, sizeof d[0]));
+    DestroyWindow(w);
+}
+
+// A stick with a number on its report 3: X and Y from -512 to 511, a throttle, a hat and 6 buttons; the output 4 has two
+// bytes, and the feature 5 four.
+static const char stick[] = "05 01 09 04 a1 01 85 03 09 01 a1 00 09 30 09 31 16 00 fe 26 ff 01 75 0a 95 02 81 02 c0 09 36 15 00 26 ff 00 75 08 95 01 81 02 "
+    "09 39 15 00 25 07 35 00 46 3b 01 65 14 75 04 95 01 81 42 05 09 19 01 29 06 15 00 25 01 75 01 95 06 81 02 95 02 81 03 "
+    "85 04 06 00 ff 09 20 15 00 26 ff 00 75 08 95 02 91 02 85 05 09 21 95 04 b1 02 c0";
+static void hid_device() {
+    // X -512, Y 511, throttle 200, hat 2, buttons 1 and 6.
+    auto text = [](int x, int y, int t, int hat, int buttons) {
+        unsigned v = (x & 1023) | (y & 1023) << 10;
+        char s[128]; snprintf(s, sizeof s, "03 %02x %02x %02x %02x %02x\n", v & 255, (v >> 8 & 255), (v >> 16 & 15) | (t & 15) << 4, (t >> 4 & 15) | (hat & 15) << 4, buttons & 63);
+        return std::string("1234 abcd 0102 Mast Test Stick\n") + stick + "\n" + s;
+    };
+    put(hid, text(0, 0, 0, 8, 0));
+    GUID g;
+    HidD_GetHidGuid(&g);
+    HDEVINFO set = SetupDiGetClassDevsW(&g, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    CHECK(set != INVALID_HANDLE_VALUE);
+    std::wstring path;
+    SP_DEVICE_INTERFACE_DATA i = { sizeof i };
+    for (DWORD n = 0; SetupDiEnumDeviceInterfaces(set, NULL, &g, n, &i); n++) {
+        DWORD need = 0;
+        SP_DEVINFO_DATA dev = { sizeof dev };
+        SetupDiGetDeviceInterfaceDetailW(set, &i, NULL, 0, &need, NULL); IS(GetLastError(), ERROR_INSUFFICIENT_BUFFER);
+        std::vector<BYTE> b(need);
+        auto *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)b.data();
+        detail->cbSize = sizeof *detail;
+        CHECK(SetupDiGetDeviceInterfaceDetailW(set, &i, detail, need, NULL, &dev));
+        WCHAR what[128] = L"", id[128] = L"";
+        CHECK(SetupDiGetDeviceRegistryPropertyW(set, &dev, SPDRP_DEVICEDESC, NULL, (BYTE *)what, sizeof what, NULL));
+        CHECK(SetupDiGetDeviceInstanceIdW(set, &dev, id, 128, NULL));
+        printf("hid: %ls\n     %ls, %ls\n", detail->DevicePath, id, what);
+        if (wcsstr(detail->DevicePath, L"vid_1234")) path = detail->DevicePath;
+    }
+    IS(GetLastError(), ERROR_NO_MORE_ITEMS);
+    CHECK(SetupDiDestroyDeviceInfoList(set));
+    ULONG listed = 0;
+    IS(CM_Get_Device_Interface_List_SizeW(&listed, &g, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT), CR_SUCCESS); CHECK(listed > path.size());
+    CHECK(!path.empty());
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    if (h == INVALID_HANDLE_VALUE) { fail("CreateFile", __LINE__, GetLastError()); return; }
+    HIDD_ATTRIBUTES a = { sizeof a };
+    CHECK(HidD_GetAttributes(h, &a)); CHECK(a.VendorID == 0x1234 && a.ProductID == 0xABCD && a.VersionNumber == 0x102);
+    WCHAR name[64] = L"";
+    CHECK(HidD_GetProductString(h, name, sizeof name)); CHECK(!wcscmp(name, L"Mast Test Stick"));
+    PHIDP_PREPARSED_DATA p;
+    CHECK(HidD_GetPreparsedData(h, &p));
+    HIDP_CAPS c;
+    IS(HidP_GetCaps(p, &c), HIDP_STATUS_SUCCESS);
+    printf("hid: usage %x:%x, reports %u %u %u, %u button and %u value caps, %u collections\n", c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength, c.FeatureReportByteLength, c.NumberInputButtonCaps, c.NumberInputValueCaps, c.NumberLinkCollectionNodes);
+    CHECK(c.UsagePage == 1 && c.Usage == 4 && c.InputReportByteLength == 6 && c.OutputReportByteLength == 3 && c.FeatureReportByteLength == 5 && c.NumberInputButtonCaps == 1 && c.NumberInputValueCaps == 4 && c.NumberLinkCollectionNodes == 2);
+    HIDP_BUTTON_CAPS bc[4]; USHORT many = 4;
+    IS(HidP_GetButtonCaps(HidP_Input, bc, &many, p), HIDP_STATUS_SUCCESS); CHECK(many == 1 && bc[0].IsRange && bc[0].Range.UsageMin == 1 && bc[0].Range.UsageMax == 6 && bc[0].ReportID == 3);
+    HIDP_VALUE_CAPS vc[8]; many = 8;
+    IS(HidP_GetValueCaps(HidP_Input, vc, &many, p), HIDP_STATUS_SUCCESS); IS(many, 4);
+    CHECK(vc[0].NotRange.Usage == 0x30 && vc[0].LogicalMin == -512 && vc[0].LogicalMax == 511 && vc[0].BitSize == 10 && vc[3].NotRange.Usage == 0x39 && vc[3].HasNull);
+    // A report by an overlapped read.
+    char r[6] = {}; DWORD n = 0;
+    OVERLAPPED o = {}; o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ReadFile(h, r, sizeof r, NULL, &o)) IS(GetLastError(), ERROR_IO_PENDING);
+    Sleep(60);
+    put(hid, text(-512, 511, 200, 2, 33));
+    IS(WaitForSingleObject(o.hEvent, 1000), 0);
+    CHECK(GetOverlappedResult(h, &o, &n, FALSE)); IS(n, 6); IS(r[0], 3);
+    ULONG v; LONG sv; USAGE u[8]; ULONG un = 8;
+    IS(HidP_GetScaledUsageValue(HidP_Input, 1, 0, 0x30, &sv, p, r, sizeof r), HIDP_STATUS_SUCCESS); IS(sv, -512);
+    IS(HidP_GetScaledUsageValue(HidP_Input, 1, 0, 0x31, &sv, p, r, sizeof r), HIDP_STATUS_SUCCESS); IS(sv, 511);
+    IS(HidP_GetUsageValue(HidP_Input, 1, 0, 0x36, &v, p, r, sizeof r), HIDP_STATUS_SUCCESS); IS(v, 200);
+    IS(HidP_GetScaledUsageValue(HidP_Input, 1, 0, 0x39, &sv, p, r, sizeof r), HIDP_STATUS_SUCCESS); IS(sv, 90);
+    IS(HidP_GetUsages(HidP_Input, 9, 0, u, &un, p, r, sizeof r), HIDP_STATUS_SUCCESS); CHECK(un == 2 && u[0] == 1 && u[1] == 6);
+    IS(HidP_GetUsageValue(HidP_Input, 1, 0, 0x37, &v, p, r, sizeof r), HIDP_STATUS_USAGE_NOT_FOUND);
+    // Writing, and features.
+    char out[3] = { 4, 0x11, 0x22 }, feature[5] = { 5 };
+    OVERLAPPED ow = {}; ow.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!WriteFile(h, out, sizeof out, NULL, &ow)) IS(GetLastError(), ERROR_IO_PENDING);
+    CHECK(GetOverlappedResult(h, &ow, &n, TRUE)); IS(n, 3);
+    CHECK(HidD_GetFeature(h, feature, sizeof feature)); CHECK((BYTE)feature[1] == 0xA1 && (BYTE)feature[4] == 0xA4);
+    feature[1] = 7; CHECK(HidD_SetFeature(h, feature, sizeof feature));
+    Sleep(100);
+    CHECK(get(hid + ".out") == "1 04 11 22\n2 05 07 a2 a3 a4\n");
+    // The same device for raw input and for DirectInput.
+    HWND w = window(raw_proc);
+    pump(200);
+    RAWINPUTDEVICE rd = { 1, 4, RIDEV_INPUTSINK, w };
+    CHECK(RegisterRawInputDevices(&rd, 1, sizeof rd));
+    IDirectInput8W *d; IDirectInputDevice8W *j;
+    OK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void **)&d, NULL));
+    Seen seen;
+    OK(d->EnumDevices(DI8DEVCLASS_GAMECTRL, device, &seen, DIEDFL_ATTACHEDONLY)); IS(seen.all.size(), 1);
+    if (!seen.all.empty()) {
+        IS(seen.all[0].guidProduct.Data1, 0xABCD1234); IS(GET_DIDEVICE_TYPE(seen.all[0].dwDevType), DI8DEVTYPE_JOYSTICK);
+        OK(d->CreateDevice(seen.all[0].guidInstance, &j, NULL)); OK(j->SetDataFormat(&c_dfDIJoystick2)); OK(j->Acquire());
+        put(hid, text(511, -512, 255, 4, 2));
+        DIJOYSTATE2 s;
+        OK(j->GetDeviceState(sizeof s, &s));
+        printf("hid: DirectInput has x %ld y %ld slider %ld pov %lu\n", s.lX, s.lY, s.rglSlider[0], s.rgdwPOV[0]);
+        CHECK(s.lX == 65535 && s.lY == 0 && s.rglSlider[0] == 65535 && s.rgdwPOV[0] == 18000 && s.rgbButtons[1] == 0x80 && !s.rgbButtons[0]);
+        j->Release();
+    }
+    d->Release();
+    pump(100);
+    CHECK(raw_hid >= 1 && raw_report[0] == 3 && raw_report[5] == 2);
+    HidD_FreePreparsedData(p);
+    CloseHandle(h);
+    put(hid, "");
+    // Unplugged.
+    Sleep(500);
+    CHECK(CreateFileW(path.c_str(), GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);
+    DestroyWindow(w);
+}
+
+int main(int count, char **a) {
+    static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device } };
+    if (count < 3) return 2;
+    pads = std::string(a[2]) + "\\pads";
+    hid = std::string(a[2]) + "\\hid";
+    for (auto &t : all) if (!strcmp(a[1], t.name)) { t.run(); printf("%s: done, %d failed\n", t.name, failures); }
+    return failures != 0;
+}

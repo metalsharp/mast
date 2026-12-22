@@ -1,0 +1,153 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! gdi32's door to the graphics kernel, D3DKMT. Programs ask it which adapters there are and what their scheduler can
+//! do; that is answered here, for the GPU of `monitors::GPU`. What a display driver would do with it, such as
+//! allocations, contexts and shared resources, says that it isn't supported: the bridges draw without a kernel's help.
+
+use crate::effects::*;
+use crate::own::fill;
+use crate::state::*;
+
+const SUCCESS: u64 = 0;
+const INVALID_PARAMETER: u64 = 0xC000000D;
+const NOT_SUPPORTED: u64 = 0xC00000BB;
+/// The one adapter's handle: 32 bits, as a kernel's would be.
+const HANDLE: u64 = 0x40000000;
+
+fn luid<S: Sys>(s: &S) -> u64 { crate::display::adapter(s) }
+
+/// D3DKMT_ENUMADAPTERS2: how many, and where D3DKMT_ADAPTERINFOs of 20 bytes go, or 0 to ask for the number.
+pub fn D3DKMTEnumAdapters2<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(INVALID_PARAMETER); }
+    let (room, to) = (s.r32(at)?, s.r64(at + 8)?);
+    if to == 0 { s.w32(at, 1)?; return Ok(SUCCESS); }
+    // STATUS_BUFFER_TOO_SMALL.
+    if room == 0 { return Ok(0xC0000023); }
+    let b = s.span(to, 20, WRITE)?;
+    fill(b, 0, 20);
+    poke32(b, HANDLE);
+    let l = luid(s);
+    poke32(b + 4, l & 0xFFFFFFFF);
+    poke32(b + 8, l >> 32);
+    poke32(b + 12, 1);
+    s.w32(at, 1)?;
+    Ok(SUCCESS)
+}
+pub fn D3DKMTOpenAdapterFromLuid<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(INVALID_PARAMETER); }
+    if s.r32(at)? | s.r32(at + 4)? << 32 != luid(s) { return Ok(INVALID_PARAMETER); }
+    s.w32(at + 8, HANDLE)?;
+    Ok(SUCCESS)
+}
+fn opened<S: Sys>(s: &S, to: u64) -> Answer {
+    let l = luid(s);
+    s.w32(to, HANDLE)?;
+    s.w32(to + 4, l & 0xFFFFFFFF)?;
+    s.w32(to + 8, l >> 32)?;
+    s.w32(to + 12, 0)?;
+    Ok(SUCCESS)
+}
+pub fn D3DKMTOpenAdapterFromGdiDisplayName<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(INVALID_PARAMETER); }
+    let name = s.wide(at)?;
+    if !name.is(b"\\\\.\\DISPLAY1") { return Ok(INVALID_PARAMETER); }
+    opened(s, at + 64)
+}
+pub fn D3DKMTOpenAdapterFromHdc<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 || s.r64(at)? == 0 { return Ok(INVALID_PARAMETER); }
+    opened(s, at + 8)
+}
+pub fn D3DKMTCloseAdapter<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 || s.r32(at)? != HANDLE { return Ok(INVALID_PARAMETER); }
+    Ok(SUCCESS)
+}
+/// D3DKMT_QUERYADAPTERINFO: the adapter, a KMTQUERYADAPTERINFOTYPE, and a buffer with its size.
+pub fn D3DKMTQueryAdapterInfo<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 || s.r32(at)? != HANDLE { return Ok(INVALID_PARAMETER); }
+    let (kind, to, size) = (s.r32(at + 4)?, s.r64(at + 8)?, s.r32(at + 16)?);
+    let one = match kind {
+        // KMTQAITYPE_DRIVERVERSION: WDDM 3.1.
+        13 => 3100,
+        // ADAPTERTYPE: it renders, it has the display, and it is a discrete GPU.
+        15 => 0x13,
+        // WDDM_2_7_CAPS: the GPU schedules its work itself, and that is on.
+        70 => 7,
+        // PHYSICALADAPTERDEVICEIDS: which of the adapter's GPUs, then its PCI numbers, on PCI Express.
+        31 => {
+            if to == 0 || size < 28 { return Ok(INVALID_PARAMETER); }
+            if s.r32(to)? != 0 { return Ok(INVALID_PARAMETER); }
+            let b = s.span(to, 28, WRITE)?;
+            poke32(b + 4, 0x10DE);
+            poke32(b + 8, 0x2704);
+            poke32(b + 12, 0x10DE);
+            poke32(b + 16, 0x16EB);
+            poke32(b + 20, 0xA1);
+            poke32(b + 24, 3);
+            return Ok(SUCCESS);
+        }
+        _ => return Ok(NOT_SUPPORTED),
+    };
+    if to == 0 || size < 4 { return Ok(INVALID_PARAMETER); }
+    s.w32(to, one)?;
+    Ok(SUCCESS)
+}
+/// D3DKMT_WAITFORVERTICALBLANKEVENT, as DwmFlush: about one refresh of the display.
+pub fn D3DKMTWaitForVerticalBlankEvent<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 || s.r32(at)? != HANDLE { return Ok(INVALID_PARAMETER); }
+    crate::theme::DwmFlush(s)?;
+    Ok(SUCCESS)
+}
+
+// What only a display driver could do.
+pub fn D3DKMTCreateDevice<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTDestroyDevice<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCreateContext<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCreateContextVirtual<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTDestroyContext<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCreateAllocation<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCreateAllocation2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTDestroyAllocation<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTDestroyAllocation2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCreateKeyedMutex<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTOpenKeyedMutex<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTDestroyKeyedMutex<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCreateSynchronizationObject<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCreateSynchronizationObject2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTDestroySynchronizationObject<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTEscape<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTQueryResourceInfo<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTQueryResourceInfoFromNtHandle<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTOpenResource<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTOpenResource2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTOpenResourceFromNtHandle<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTOpenSyncObjectFromNtHandle<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTOpenSyncObjectFromNtHandle2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTShareObjects<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTGetDeviceState<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTGetMultisampleMethodList<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTLock<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTUnlock<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTLock2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTUnlock2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTPresent<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTRender<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTQueryAllocationResidency<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSetAllocationPriority<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSetContextSchedulingPriority<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTGetContextSchedulingPriority<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSetDisplayPrivateDriverFormat<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSetQueuedLimit<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSignalSynchronizationObject<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSignalSynchronizationObject2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTWaitForSynchronizationObject<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTWaitForSynchronizationObject2<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTQueryVideoMemoryInfo<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTQueryStatistics<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTCheckVidPnExclusiveOwnership<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSetVidPnSourceOwner<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTGetScanLine<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSetVidPnSourceOwner1<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTInvalidateActiveVidPn<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NOT_SUPPORTED) }
+pub fn D3DKMTSetProcessSchedulingPriorityClass<S: Sys>(_s: &S, _process: u64, _class: u64) -> Answer { Ok(SUCCESS) }
+pub fn D3DKMTGetProcessSchedulingPriorityClass<S: Sys>(s: &S, _process: u64, to: u64) -> Answer { if to == 0 { return Ok(INVALID_PARAMETER); } s.w32(to, 2)?; Ok(SUCCESS) }

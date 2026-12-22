@@ -12,3 +12,5 @@ RtlMoveMemory = ntdll.RtlMoveMemory
 RtlFillMemory = ntdll.RtlFillMemory
 RtlZeroMemory = ntdll.RtlZeroMemory
 RtlCopyMemory = ntdll.RtlCopyMemory
+__chkstk = ntdll.__chkstk
+__C_specific_handler = ntdll.__C_specific_handler

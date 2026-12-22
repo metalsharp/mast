@@ -77,6 +77,7 @@ pub fn SetUnhandledExceptionFilter<S: Sys>(s: &S, filter: u64) -> Answer { let o
 pub fn UnhandledExceptionFilter<S: Sys>(s: &S, pointers: u64) -> Answer { let filter = s.p(TOP_FILTER); if filter != 0 { s.call(filter, &[pointers]) } else { Ok(1) } }
 pub fn IsDebuggerPresent<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn CheckRemoteDebuggerPresent<S: Sys>(s: &S, process: u64, to: u64) -> Answer {
+    if to == 0 { return fail(s, ERROR_BAD_PARAMETER); }
     match object::get(s, process, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) }
 }
 /// Without a debugger nobody gets the text, as on Windows. MAST_DEBUG_OUTPUT shows it.
@@ -609,7 +610,7 @@ pub fn GetProcAddress<S: Sys>(s: &S, base: u64, name: u64) -> Answer {
         }
     }
 }
-fn load_library<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
+pub fn load_library<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
     if name.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
     // Loading as data has no effect of its own yet: the image is mapped and its code isn't run for a file of data.
     let _ = flags;
@@ -659,11 +660,17 @@ pub fn SizeofResource<S: Sys>(s: &S, _base: u64, resource: u64) -> Answer { if r
 
 // Memory.
 
-pub fn VirtualAlloc<S: Sys>(s: &S, at: u64, size: u64, kind: u64, protect: u64) -> Answer { match vm::allocate(s, at, size, kind, protect, 0) { Ok((at, _)) => Ok(at), Err(e) => refuse(s, e) } }
+pub fn VirtualAlloc<S: Sys>(s: &S, at: u64, size: u64, kind: u64, protect: u64) -> Answer {
+    match vm::allocate(s, at, size, kind, protect, 0) {
+        // MEM_WRITE_WATCH: GetWriteWatch will be asked of it.
+        Ok((at, whole)) => { if kind & 0x200000 != 0 { crate::k_memory::watch(s, at, whole); } Ok(at) }
+        Err(e) => refuse(s, e),
+    }
+}
 pub fn VirtualAllocEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64, protect: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualAlloc(s, at, size, kind, protect), Err(e) => refuse(s, e) } }
 pub fn VirtualFree<S: Sys>(s: &S, at: u64, size: u64, kind: u64) -> Answer {
     if kind == vm::MEM_RELEASE && size != 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    match vm::release(s, at, size, kind) { Ok(_) => Ok(1), Err(e) => refuse(s, e) }
+    match vm::release(s, at, size, kind) { Ok((base, _)) => { if kind == vm::MEM_RELEASE { crate::k_memory::unwatch(s, base); } Ok(1) } Err(e) => refuse(s, e) }
 }
 pub fn VirtualFreeEx<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => VirtualFree(s, at, size, kind), Err(e) => refuse(s, e) } }
 pub fn VirtualProtect<S: Sys>(s: &S, at: u64, size: u64, protect: u64, old: u64) -> Answer {
@@ -731,12 +738,15 @@ pub fn HeapWalk<S: Sys>(s: &S, handle: u64, entry: u64) -> Answer {
 // LocalAlloc and GlobalAlloc are one allocator. A movable block's handle leads to a pointer to the memory, and has
 // bit 3 set, which no pointer to a block has.
 const MOVABLE: u64 = 2;
+/// What is before each movable block's handle, by which `k_memory::GlobalHandle` finds it.
+pub const MOVABLE_MARK: u64 = 0x4D6F7661626C6521;
 pub fn LocalAlloc<S: Sys>(s: &S, flags: u64, size: u64) -> Answer {
     let at = heap::allocate(s, s.p(HEAP), size, flags & 0x40 != 0);
     if at == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
     if flags & MOVABLE == 0 { return Ok(at); }
     let entry = process::guest_keep(s, 32);
     if entry == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    poke(entry, MOVABLE_MARK);
     poke(entry + 8, at);
     Ok(entry + 8)
 }
@@ -970,7 +980,7 @@ pub fn FlsSetValue<S: Sys>(s: &S, i: u64, value: u64) -> Answer { if i == 0 || i
 // everywhere.
 
 const SECTION_FILE: u64 = 64; // the file object, which the section holds a reference to, or 0 for memory
-const SECTION_SIZE: u64 = 72;
+pub const SECTION_SIZE: u64 = 72;
 const SECTION_PROTECT: u64 = 80;
 /// The host's file of a section of memory and 1, which its views share, or 0.
 const SECTION_MEMORY: u64 = 88;
@@ -983,7 +993,7 @@ const SEC_IMAGE: u64 = 0x1000000;
 /// In a section's protection: the section is an image's, which its views lay out as the loader does.
 const IMAGE_SECTION: u64 = 0x100;
 
-fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Result<(u64, bool), u64> {
+pub fn new_section<S: Sys>(s: &S, h: u64, protect: u64, size: u64, name: Wide) -> Result<(u64, bool), u64> {
     let p = protect & 0xFF;
     if p != 0x02 && p != 0x04 && p != 0x08 && p != 0x20 && p != 0x40 && p != 0x80 { return Err(INVALID_PAGE_PROTECTION); }
     let image = protect & SEC_IMAGE != 0;
@@ -1098,7 +1108,7 @@ pub fn CreateFileMappingA<S: Sys>(s: &S, h: u64, _security: u64, protect: u64, h
 pub fn OpenFileMappingW<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; open_section(s, w) }
 pub fn OpenFileMappingA<S: Sys>(s: &S, _access: u64, _inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; open_section(s, w) }
 
-fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
+pub fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
     let o = object::get(s, h, SECTION)?;
     let (total, p, file) = (peek(o + SECTION_SIZE), peek(o + SECTION_PROTECT), peek(o + SECTION_FILE));
     if p & IMAGE_SECTION != 0 { return image_view(s, file, offset, size, at); }

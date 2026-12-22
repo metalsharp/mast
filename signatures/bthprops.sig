@@ -1,0 +1,15 @@
+# bthprops.cpl: the same functions of Bluetooth as bluetoothapis.dll.
+dll bthprops.cpl 0x189E00000
+
+BluetoothFindFirstRadio = bluetoothapis.BluetoothFindFirstRadio
+BluetoothFindNextRadio = bluetoothapis.BluetoothFindNextRadio
+BluetoothFindRadioClose = bluetoothapis.BluetoothFindRadioClose
+BluetoothGetRadioInfo = bluetoothapis.BluetoothGetRadioInfo
+BluetoothFindFirstDevice = bluetoothapis.BluetoothFindFirstDevice
+BluetoothFindNextDevice = bluetoothapis.BluetoothFindNextDevice
+BluetoothFindDeviceClose = bluetoothapis.BluetoothFindDeviceClose
+BluetoothEnableDiscovery = bluetoothapis.BluetoothEnableDiscovery
+BluetoothEnableIncomingConnections = bluetoothapis.BluetoothEnableIncomingConnections
+BluetoothIsConnectable = bluetoothapis.BluetoothIsConnectable
+BluetoothSdpGetAttributeValue = bluetoothapis.BluetoothSdpGetAttributeValue
+BluetoothSdpGetContainerElementData = bluetoothapis.BluetoothSdpGetContainerElementData

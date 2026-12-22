@@ -263,14 +263,22 @@ _x86_host_counter:
     orr x15, x15, x16, lsl #2
     str x15, [x28, #0x88]
     // MXCSR gets what the translated SSE arithmetic raised, whose templates allow only what x86 raises as well.
-    // Arm: invalid 0, divide by zero 1, overflow 2, underflow 3, inexact 4.
+    // Arm: invalid 0, divide by zero 1, overflow 2, underflow 3, inexact 4, denormal operand 7.
     mrs x14, fpsr
     and x15, x14, #1
     ubfx x16, x14, #1, #4
     orr x15, x15, x16, lsl #2
+    ubfx x16, x14, #7, #1
+    orr x15, x15, x16, lsl #1
     ldr x16, [x28, #0xA0]
     orr x16, x16, x15
     str x16, [x28, #0xA0]
+    // The host's own arithmetic from here on. The templates turn FPCR to MXCSR's when they first need it, see
+    // `plain_mxcsr`, so what only computes whole numbers doesn't pay for the change, which is slow.
+    mrs x14, fpcr
+    cbz x14, 1f
+    msr fpcr, xzr
+1:
 .endm
 
 // The translator's side. Translated code keeps the guest's registers in the host's, see `src/translate.rt`, with
@@ -348,6 +356,11 @@ _x86_host_writable:
     cset w0, eq
     b _pthread_jit_write_protect_np
 
+// x86_host_copy(to, from, size)
+.globl _x86_host_copy
+_x86_host_copy:
+    b _memcpy
+
 .globl _x86_host_flush
 _x86_host_flush:
     b _sys_icache_invalidate
@@ -368,6 +381,45 @@ _x86_host_unlock:
 _x86_host_global:
     adrp x0, _x86_translator@PAGE
     add x0, x0, _x86_translator@PAGEOFF
+    ret
+
+// x86_host_split(on): takes or lets go the lock of operands that a locked instruction has across 16 bytes.
+.globl _x86_host_split
+_x86_host_split:
+    mov x9, x0
+    adrp x0, _x86_split_lock@PAGE
+    add x0, x0, _x86_split_lock@PAGEOFF
+    cbz x9, 1f
+    b _pthread_mutex_lock
+1:  b _pthread_mutex_unlock
+
+// x86_host_alternate(): whether FPCR keeps NEP, AH and FIZ, which make the host's arithmetic x86's: a scalar result
+// keeps the lanes above it, NaNs, zeros and tiny results are x86's, and denormal operands can be made 0 alone.
+// MAST_NO_AFP says that it doesn't, to test what a processor without them runs. Found out once.
+.globl _x86_host_alternate
+_x86_host_alternate:
+    adrp x9, _x86_alternate@PAGE
+    ldr x0, [x9, _x86_alternate@PAGEOFF]
+    tbnz x0, #63, 1f
+    ret
+1:  stp x29, x30, [sp, #-32]!
+    adrp x0, Lplain@PAGE
+    add x0, x0, Lplain@PAGEOFF
+    bl _getenv
+    mov x11, #0
+    cbnz x0, 2f
+    mrs x9, fpcr
+    mov x10, #7
+    msr fpcr, x10
+    mrs x10, fpcr
+    msr fpcr, x9
+    and x10, x10, #7
+    cmp x10, #7
+    cset x11, eq
+2:  adrp x9, _x86_alternate@PAGE
+    str x11, [x9, _x86_alternate@PAGEOFF]
+    mov x0, x11
+    ldp x29, x30, [sp], #32
     ret
 
 .globl _x86_host_fence
@@ -413,6 +465,7 @@ _x86_host_budget:
 Linterpret: .asciz "MAST_INTERPRET"
 Lbudget: .asciz "MAST_CODE_CACHE"
 Lcounting: .asciz "MAST_JIT_STATS"
+Lplain: .asciz "MAST_NO_AFP"
 
 .data
 .p2align 3
@@ -420,6 +473,9 @@ _x86_translator: .quad 0
 // PTHREAD_MUTEX_INITIALIZER
 _x86_translator_lock: .quad 0x32AAABA7
     .space 56
+_x86_split_lock: .quad 0x32AAABA7
+    .space 56
+_x86_alternate: .quad -1
 
 .text
 .p2align 2

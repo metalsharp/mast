@@ -1,0 +1,478 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Marshalling: interfaces taken from one apartment to another through a stream, the global interface table, agile
+//! references and the free-threaded marshaler.
+//!
+//! The stream has an OBJREF as [MS-DCOM] 2.2.18 describes it: a standard one, whose IPID names a record of this
+//! process that holds the object, or a custom one of an object with an IMarshal of its own. Partial: what an
+//! apartment gets is a pointer to the object itself and not a proxy, so a call runs on the thread that makes it,
+//! also for an object that expects its own apartment's thread. An object's code runs where the caller is, as that
+//! of an object with the free-threaded marshaler does on Windows. Another process can't use what this one
+//! marshals: it gets CO_E_OBJNOTCONNECTED.
+
+use crate::apartment::*;
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{copy, fill, give_back, keep, scratch};
+use crate::state::*;
+
+const IMARSHAL: (u64, u64) = (3, C0);
+pub const IAGILEREFERENCE: (u64, u64) = (0x981865A4C03F6A43, 0xF2A6D210B8E07E98);
+pub const IAGILEOBJECT: (u64, u64) = (0x49E0E9CC94EA2B94, 0x905B8FCA64EEFFC0);
+const INOMARSHAL: (u64, u64) = (0x4DC0C1DBECC8691B, 0x49AF51C5F6655E85);
+const CLSID_STDMARSHAL: (u64, u64) = (0x17, C0);
+pub const CLSID_FREE: (u64, u64) = (0x33A, C0);
+
+const NOT_CONNECTED: u64 = 0x800401FD;
+const NOT_MARSHALLED: u64 = 0x80004021;
+const INVALID_OBJREF: u64 = 0x8001011D;
+const STREAM_SHORT: u64 = 0x8003001E;
+
+pub const FREE_METHODS: [&[u8]; 6] = [
+    b"MastFree_GetUnmarshalClass", b"MastFree_GetMarshalSizeMax", b"MastFree_MarshalInterface",
+    b"MastFree_UnmarshalInterface", b"MastFree_ReleaseMarshalData", b"MastFree_DisconnectObject",
+];
+pub const STD_METHODS: [&[u8]; 6] = [
+    b"MastMarshal_GetUnmarshalClass", b"MastMarshal_GetMarshalSizeMax", b"MastMarshal_MarshalInterface",
+    b"MastMarshal_UnmarshalInterface", b"MastMarshal_ReleaseMarshalData", b"MastFree_DisconnectObject",
+];
+pub const TABLE_METHODS: [&[u8]; 3] = [
+    b"MastGlobals_RegisterInterfaceInGlobal", b"MastGlobals_RevokeInterfaceFromGlobal", b"MastGlobals_GetInterfaceFromGlobal",
+];
+pub const AGILE_METHODS: [&[u8]; 1] = [b"MastAgile_Resolve"];
+
+// The free-threaded marshaler: IUnknown, the IMarshal part, and the object that it is a part of.
+pub const FREE_PART: u64 = 16;
+pub const FREE_OUTER: u64 = 24;
+const FREE_SIZE: u64 = 32;
+
+// MSHCTX_INPROC and MSHCTX_CROSSCTX are this process.
+fn inside(context: u64) -> bool { let c = context & 0xFFFFFFFF; c == 3 || c == 4 }
+/// MSHLFLAGS_TABLESTRONG 1 and TABLEWEAK 2 of the flags.
+fn table(flags: u64) -> u64 { flags & 3 }
+
+// Reading and writing the program's streams.
+
+pub fn write_stream<S: Sys>(s: &S, stream: u64, from: u64, size: u64) -> Answer {
+    let r = room(s, size + 8);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.give(r, from, size)?;
+    let done = invoke(s, stream, 4, &[r, size, r + size])?;
+    free(s, r);
+    Ok(done)
+}
+/// Exactly so many bytes, in scratch memory, or an error.
+pub fn read_stream<S: Sys>(s: &S, stream: u64, size: u64) -> Result<Result<u64, u64>, Fault> {
+    let r = room(s, size + 16);
+    if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    let n = r + round_up(size, 8);
+    s.w64(n, 0)?;
+    let done = invoke(s, stream, 3, &[r, size, n])?;
+    let got = s.r32(n)?;
+    let to = scratch(s, size + 8);
+    copy(to, s.span(r, size, READ)?, size);
+    free(s, r);
+    Ok(if failed(done) { Err(done) } else if got != size { Err(STREAM_SHORT) } else { Ok(to) })
+}
+
+// The records of what was marshalled: the next, the number that is its IPID's first half, the object's interface,
+// the flags, and whether the record has a reference to it.
+const R_NEXT: u64 = 0;
+const R_NUMBER: u64 = 8;
+const R_OBJECT: u64 = 16;
+const R_FLAGS: u64 = 24;
+const R_IID: u64 = 32;
+const R_SIZE: u64 = 48;
+
+const STANDARD_SIZE: u64 = 68;
+
+fn find<S: Sys>(s: &S, number: u64) -> u64 {
+    let mut r = peek(record(s) + C_MARSHALS);
+    while r != 0 && peek(r + R_NUMBER) != number { r = peek(r + R_NEXT); }
+    r
+}
+fn unlink<S: Sys>(s: &S, r: u64) {
+    let mut at = record(s) + C_MARSHALS;
+    while peek(at) != 0 && peek(at) != r { at = peek(at) + R_NEXT; }
+    if peek(at) == r { poke(at, peek(r + R_NEXT)); }
+}
+/// A standard OBJREF of an interface into the stream.
+fn marshal_standard<S: Sys>(s: &S, stream: u64, iid: u64, object: u64, flags: u64) -> Answer {
+    let wanted = guid(s, iid)?;
+    let p = query(s, object, wanted)?;
+    if p == 0 { return Ok(E_NOINTERFACE); }
+    let number = next_number(s);
+    let b = scratch(s, STANDARD_SIZE);
+    fill(b, 0, STANDARD_SIZE);
+    // OBJREF: "MEOW", OBJREF_STANDARD and the IID; STDOBJREF: flags, references, OXID, OID and IPID.
+    poke32(b, 0x574F454D);
+    poke32(b + 4, 1);
+    poke(b + 8, wanted.0);
+    poke(b + 16, wanted.1);
+    poke32(b + 28, if table(flags) == 0 { 1 } else { 0 });
+    poke(b + 32, s.id());
+    poke(b + 40, object);
+    poke(b + 48, number);
+    poke(b + 56, s.id());
+    let done = write_stream(s, stream, b, STANDARD_SIZE)?;
+    if failed(done) { release(s, p)?; return Ok(done); }
+    let r = keep(R_SIZE);
+    poke(r + R_NUMBER, number);
+    poke(r + R_OBJECT, p);
+    poke(r + R_FLAGS, flags & 0xFFFFFFFF);
+    poke(r + R_IID, wanted.0);
+    poke(r + R_IID + 8, wanted.1);
+    poke(r + R_NEXT, peek(record(s) + C_MARSHALS));
+    poke(record(s) + C_MARSHALS, r);
+    // A weak table entry has no reference.
+    if table(flags) == 2 { release(s, p)?; }
+    Ok(S_OK)
+}
+/// What an OBJREF in the stream is: its kind and IID, and for a standard one its number, for a custom one the CLSID.
+struct Reference { kind: u64, iid: (u64, u64), number: u64, class: (u64, u64) }
+fn read_reference<S: Sys>(s: &S, stream: u64) -> Result<Result<Reference, u64>, Fault> {
+    let b = match read_stream(s, stream, 24)? { Ok(b) => b, Err(e) => return Ok(Err(e)) };
+    if peek32(b) != 0x574F454D { return Ok(Err(INVALID_OBJREF)); }
+    let kind = peek32(b + 4);
+    let iid = (peek(b + 8), peek(b + 16));
+    if kind == 1 {
+        let b = match read_stream(s, stream, 44)? { Ok(b) => b, Err(e) => return Ok(Err(e)) };
+        let extra = 2 * peek16(b + 40);
+        if extra != 0 { if let Err(e) = read_stream(s, stream, extra)? { return Ok(Err(e)); } }
+        let number = if peek(b + 8) == s.id() { peek(b + 24) } else { 0 };
+        return Ok(Ok(Reference { kind, iid, number, class: (0, 0) }));
+    }
+    if kind == 4 {
+        let b = match read_stream(s, stream, 24)? { Ok(b) => b, Err(e) => return Ok(Err(e)) };
+        return Ok(Ok(Reference { kind, iid, number: 0, class: (peek(b), peek(b + 8)) }));
+    }
+    Ok(Err(INVALID_OBJREF))
+}
+fn unmarshal_standard<S: Sys>(s: &S, number: u64, iid: u64, to: u64) -> Answer {
+    let r = if number == 0 { 0 } else { find(s, number) };
+    if r == 0 { return Ok(NOT_CONNECTED); }
+    let p = peek(r + R_OBJECT);
+    let kind = table(peek(r + R_FLAGS));
+    if kind != 0 { return query_at(s, p, iid, to); }
+    unlink(s, r);
+    give_back(r);
+    let done = query_at(s, p, iid, to)?;
+    release(s, p)?;
+    Ok(done)
+}
+/// Lets go of what a reference in a stream holds.
+fn release_standard<S: Sys>(s: &S, number: u64) -> Answer {
+    let r = if number == 0 { 0 } else { find(s, number) };
+    if r == 0 { return Ok(S_OK); }
+    unlink(s, r);
+    let (p, kind) = (peek(r + R_OBJECT), table(peek(r + R_FLAGS)));
+    give_back(r);
+    if kind != 2 { release(s, p)?; }
+    Ok(S_OK)
+}
+/// An object's own IMarshal, unless it leaves this case to the standard one: it and its CLSID.
+fn own_marshal<S: Sys>(s: &S, object: u64, iid: u64, context: u64, data: u64, flags: u64) -> Result<(u64, (u64, u64)), Fault> {
+    let m = query(s, object, IMARSHAL)?;
+    if m == 0 { return Ok((0, (0, 0))); }
+    let r = room(s, 16);
+    s.clear(r, 16)?;
+    let done = invoke(s, m, 3, &[iid, object, context, data, flags, r])?;
+    let class = guid(s, r)?;
+    free(s, r);
+    if failed(done) || class == CLSID_STDMARSHAL { release(s, m)?; return Ok((0, (0, 0))); }
+    Ok((m, class))
+}
+pub fn CoMarshalInterface<S: Sys>(s: &S, stream: u64, iid: u64, object: u64, context: u64, data: u64, flags: u64) -> Answer {
+    if stream == 0 || iid == 0 || object == 0 { return Ok(E_INVALIDARG); }
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let (m, class) = own_marshal(s, object, iid, context, data, flags)?;
+    if m == 0 { return marshal_standard(s, stream, iid, object, flags); }
+    let b = scratch(s, 48);
+    fill(b, 0, 48);
+    poke32(b, 0x574F454D);
+    // OBJREF_CUSTOM, and the size of the data that the object writes, which isn't known.
+    poke32(b + 4, 4);
+    copy(b + 8, s.span(iid, 16, READ)?, 16);
+    poke(b + 24, class.0);
+    poke(b + 32, class.1);
+    let mut done = write_stream(s, stream, b, 48)?;
+    if !failed(done) { done = invoke(s, m, 5, &[stream, iid, object, context, data, flags])?; }
+    release(s, m)?;
+    Ok(done)
+}
+/// The object that unmarshals a class's data, or 0.
+fn unmarshaler<S: Sys>(s: &S, class: (u64, u64)) -> Result<u64, Fault> {
+    let r = room(s, 40);
+    if r == 0 { return Ok(0); }
+    s.w64(r, 0)?;
+    put_guid(s, r + 8, class)?;
+    put_guid(s, r + 24, IMARSHAL)?;
+    let done = crate::classes::CoCreateInstance(s, r + 8, 0, 1, r + 24, r)?;
+    let m = s.r64(r)?;
+    free(s, r);
+    Ok(if failed(done) { 0 } else { m })
+}
+pub fn CoUnmarshalInterface<S: Sys>(s: &S, stream: u64, iid: u64, to: u64) -> Answer {
+    if stream == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let found = match read_reference(s, stream)? { Ok(f) => f, Err(e) => return Ok(e) };
+    let wanted = guid(s, iid)?;
+    // GUID_NULL asks for the interface that was marshalled.
+    let r = room(s, 16);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    put_guid(s, r, if wanted.0 == 0 && wanted.1 == 0 { found.iid } else { wanted })?;
+    let done = if found.kind == 1 { unmarshal_standard(s, found.number, r, to)? } else {
+        let m = unmarshaler(s, found.class)?;
+        if m == 0 { 0x80040154 } else { let d = invoke(s, m, 6, &[stream, r, to])?; release(s, m)?; d }
+    };
+    free(s, r);
+    Ok(done)
+}
+pub fn CoReleaseMarshalData<S: Sys>(s: &S, stream: u64) -> Answer {
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let found = match read_reference(s, stream)? { Ok(f) => f, Err(e) => return Ok(e) };
+    if found.kind == 1 { return release_standard(s, found.number); }
+    let m = unmarshaler(s, found.class)?;
+    if m == 0 { return Ok(0x80040154); }
+    let done = invoke(s, m, 7, &[stream])?;
+    release(s, m)?;
+    Ok(done)
+}
+pub fn CoGetMarshalSizeMax<S: Sys>(s: &S, size: u64, iid: u64, object: u64, context: u64, data: u64, flags: u64) -> Answer {
+    if size == 0 || iid == 0 || object == 0 { return Ok(E_INVALIDARG); }
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let (m, _) = own_marshal(s, object, iid, context, data, flags)?;
+    if m == 0 { s.w32(size, STANDARD_SIZE)?; return Ok(S_OK); }
+    let done = invoke(s, m, 4, &[iid, object, context, data, flags, size])?;
+    if !failed(done) { let n = s.r32(size)?; s.w32(size, n + 48)?; }
+    release(s, m)?;
+    Ok(done)
+}
+/// MSHCTX_INPROC, MSHLFLAGS_NORMAL.
+pub fn CoMarshalInterThreadInterfaceInStream<S: Sys>(s: &S, iid: u64, object: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = crate::stream::with_bytes(s, 0, 0)?;
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = CoMarshalInterface(s, o, iid, object, 3, 0, 0)?;
+    if failed(done) { release(s, o)?; return Ok(done); }
+    crate::stream::MastStream_Seek(s, o, 0, 0, 0)?;
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn CoGetInterfaceAndReleaseStream<S: Sys>(s: &S, stream: u64, iid: u64, to: u64) -> Answer {
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let done = CoUnmarshalInterface(s, stream, iid, to)?;
+    release(s, stream)?;
+    Ok(done)
+}
+/// An HRESULT is 4 bytes in the stream.
+pub fn CoMarshalHresult<S: Sys>(s: &S, stream: u64, result: u64) -> Answer {
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let b = scratch(s, 8);
+    poke(b, result);
+    write_stream(s, stream, b, 4)
+}
+pub fn CoUnmarshalHresult<S: Sys>(s: &S, stream: u64, to: u64) -> Answer {
+    if stream == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    match read_stream(s, stream, 4)? { Ok(b) => { s.w32(to, peek32(b))?; Ok(S_OK) } Err(e) => Ok(e) }
+}
+
+// The standard marshaler as an object.
+
+pub fn CoGetStandardMarshal<S: Sys>(s: &S, _iid: u64, _object: u64, _context: u64, _data: u64, _flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = new(s, STD_MARSHAL, 16);
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// Partial: it aggregates nothing, and gives the standard marshaler.
+pub fn CoGetStdMarshalEx<S: Sys>(s: &S, _outer: u64, _flags: u64, to: u64) -> Answer { CoGetStandardMarshal(s, 0, 0, 0, 0, 0, to) }
+pub fn MastMarshal_GetUnmarshalClass<S: Sys>(s: &S, _o: u64, _iid: u64, _object: u64, _context: u64, _data: u64, _flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_guid(s, to, CLSID_STDMARSHAL)?;
+    Ok(S_OK)
+}
+pub fn MastMarshal_GetMarshalSizeMax<S: Sys>(s: &S, _o: u64, _iid: u64, _object: u64, _context: u64, _data: u64, _flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, STANDARD_SIZE)?;
+    Ok(S_OK)
+}
+pub fn MastMarshal_MarshalInterface<S: Sys>(s: &S, _o: u64, stream: u64, iid: u64, object: u64, _context: u64, _data: u64, flags: u64) -> Answer {
+    if stream == 0 || iid == 0 || object == 0 { return Ok(E_INVALIDARG); }
+    marshal_standard(s, stream, iid, object, flags)
+}
+pub fn MastMarshal_UnmarshalInterface<S: Sys>(s: &S, _o: u64, stream: u64, iid: u64, to: u64) -> Answer { CoUnmarshalInterface(s, stream, iid, to) }
+pub fn MastMarshal_ReleaseMarshalData<S: Sys>(s: &S, _o: u64, stream: u64) -> Answer { CoReleaseMarshalData(s, stream) }
+
+// The free-threaded marshaler.
+
+pub fn CoCreateFreeThreadedMarshaler<S: Sys>(s: &S, outer: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = new(s, FREE_INNER, FREE_SIZE);
+    s.w64(to, o)?;
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    give_part(s, o, FREE_MARSHAL);
+    // Alone it is its own outer object.
+    s.w64(o + FREE_OUTER, if outer != 0 { outer } else { o })?;
+    Ok(S_OK)
+}
+pub fn MastFree_GetUnmarshalClass<S: Sys>(s: &S, _o: u64, _iid: u64, _object: u64, context: u64, _data: u64, _flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_guid(s, to, if inside(context) { CLSID_FREE } else { CLSID_STDMARSHAL })?;
+    Ok(S_OK)
+}
+pub fn MastFree_GetMarshalSizeMax<S: Sys>(s: &S, _o: u64, _iid: u64, _object: u64, context: u64, _data: u64, _flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, if inside(context) { 24 } else { STANDARD_SIZE })?;
+    Ok(S_OK)
+}
+/// In the process the stream has the pointer itself: the flags, 4 bytes that are zero, the pointer and the process.
+pub fn MastFree_MarshalInterface<S: Sys>(s: &S, _o: u64, stream: u64, iid: u64, object: u64, context: u64, _data: u64, flags: u64) -> Answer {
+    if stream == 0 || iid == 0 || object == 0 { return Ok(E_INVALIDARG); }
+    if !inside(context) { return marshal_standard(s, stream, iid, object, flags); }
+    let wanted = guid(s, iid)?;
+    let p = query(s, object, wanted)?;
+    if p == 0 { return Ok(E_NOINTERFACE); }
+    let b = scratch(s, 24);
+    poke(b, flags & 0xFFFFFFFF);
+    poke(b + 8, p);
+    poke(b + 16, s.id());
+    let done = write_stream(s, stream, b, 24)?;
+    if failed(done) || table(flags) == 2 { release(s, p)?; }
+    Ok(done)
+}
+fn read_free<S: Sys>(s: &S, stream: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    let b = match read_stream(s, stream, 24)? { Ok(b) => b, Err(e) => return Ok(Err(e)) };
+    if peek(b + 16) != s.id() || peek(b + 8) == 0 { return Ok(Err(NOT_CONNECTED)); }
+    Ok(Ok((peek(b), peek(b + 8))))
+}
+pub fn MastFree_UnmarshalInterface<S: Sys>(s: &S, _o: u64, stream: u64, iid: u64, to: u64) -> Answer {
+    if stream == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let (flags, p) = match read_free(s, stream)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let done = query_at(s, p, iid, to)?;
+    if table(flags) == 0 { release(s, p)?; }
+    Ok(done)
+}
+pub fn MastFree_ReleaseMarshalData<S: Sys>(s: &S, _o: u64, stream: u64) -> Answer {
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let (flags, p) = match read_free(s, stream)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if table(flags) != 2 { release(s, p)?; }
+    Ok(S_OK)
+}
+pub fn MastFree_DisconnectObject<S: Sys>(_s: &S, _o: u64, _reserved: u64) -> Answer { Ok(S_OK) }
+
+// The global interface table: entries of the next, the number and the interface.
+
+pub fn global_table<S: Sys>(s: &S) -> u64 { single(s, GLOBAL_TABLE, C_TABLE, 16) }
+pub fn MastGlobals_RegisterInterfaceInGlobal<S: Sys>(s: &S, _o: u64, object: u64, iid: u64, cookie: u64) -> Answer {
+    if object == 0 || iid == 0 || cookie == 0 { return Ok(E_INVALIDARG); }
+    s.w32(cookie, 0)?;
+    let wanted = guid(s, iid)?;
+    let p = query(s, object, wanted)?;
+    if p == 0 { return Ok(E_NOINTERFACE); }
+    let g = keep(24);
+    let number = next_number(s);
+    poke(g + 8, number);
+    poke(g + 16, p);
+    poke(g, peek(record(s) + C_GLOBALS));
+    poke(record(s) + C_GLOBALS, g);
+    s.w32(cookie, number)?;
+    Ok(S_OK)
+}
+pub fn MastGlobals_RevokeInterfaceFromGlobal<S: Sys>(s: &S, _o: u64, cookie: u64) -> Answer {
+    let mut at = record(s) + C_GLOBALS;
+    while peek(at) != 0 {
+        let g = peek(at);
+        if peek(g + 8) == cookie & 0xFFFFFFFF {
+            poke(at, peek(g));
+            let p = peek(g + 16);
+            give_back(g);
+            release(s, p)?;
+            return Ok(S_OK);
+        }
+        at = g;
+    }
+    Ok(E_INVALIDARG)
+}
+pub fn MastGlobals_GetInterfaceFromGlobal<S: Sys>(s: &S, _o: u64, cookie: u64, iid: u64, to: u64) -> Answer {
+    if iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let mut g = peek(record(s) + C_GLOBALS);
+    while g != 0 && peek(g + 8) != cookie & 0xFFFFFFFF { g = peek(g); }
+    if g == 0 { return Ok(E_INVALIDARG); }
+    query_at(s, peek(g + 16), iid, to)
+}
+
+// Agile references: the interface at 16.
+
+/// AGILEREFERENCE_DEFAULT 0 and AGILEREFERENCE_DELAYEDMARSHAL 1, which are the same here.
+pub fn RoGetAgileReference<S: Sys>(s: &S, options: u64, iid: u64, object: u64, to: u64) -> Answer {
+    if options & 0xFFFFFFFF > 1 || iid == 0 || object == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let refuses = query(s, object, INOMARSHAL)?;
+    if refuses != 0 { release(s, refuses)?; return Ok(NOT_MARSHALLED); }
+    let wanted = guid(s, iid)?;
+    let p = query(s, object, wanted)?;
+    if p == 0 { return Ok(E_NOINTERFACE); }
+    let o = new(s, AGILE, 24);
+    if o == 0 { release(s, p)?; return Ok(E_OUTOFMEMORY); }
+    s.w64(o + 16, p)?;
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn agile_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let p = s.r64(o + 16)?; release(s, p)?; Ok(()) }
+pub fn MastAgile_Resolve<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    query_at(s, s.r64(o + 16)?, iid, to)
+}
+
+// External locks and disconnecting.
+
+/// A lock is a reference that Mast keeps; an unlock lets go of one that a lock made.
+pub fn CoLockObjectExternal<S: Sys>(s: &S, object: u64, lock: u64, _last: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    let c = record(s);
+    if lock & 0xFFFFFFFF != 0 {
+        let l = keep(16);
+        poke(l + 8, object);
+        poke(l, peek(c + C_LOCKS));
+        poke(c + C_LOCKS, l);
+        add_ref(s, object)?;
+        return Ok(S_OK);
+    }
+    let mut at = c + C_LOCKS;
+    while peek(at) != 0 {
+        let l = peek(at);
+        if peek(l + 8) == object { poke(at, peek(l)); give_back(l); release(s, object)?; return Ok(S_OK); }
+        at = l;
+    }
+    Ok(S_OK)
+}
+/// Ends what the runtime itself has of an object: its locks and what was marshalled of it and not taken.
+pub fn CoDisconnectObject<S: Sys>(s: &S, object: u64, reserved: u64) -> Answer {
+    if object == 0 || reserved & 0xFFFFFFFF != 0 { return Ok(E_INVALIDARG); }
+    let itself = query(s, object, IUNKNOWN)?;
+    let mut dropped = 0u64;
+    let mut at = record(s) + C_MARSHALS;
+    let list = scratch(s, 8 * 64);
+    while peek(at) != 0 && dropped < 64 {
+        let r = peek(at);
+        let p = peek(r + R_OBJECT);
+        if p == object || p == itself {
+            poke(at, peek(r + R_NEXT));
+            poke(list + 8 * dropped, if table(peek(r + R_FLAGS)) == 2 { 0 } else { p });
+            dropped += 1;
+            give_back(r);
+        } else { at = r + R_NEXT; }
+    }
+    for i in 0..dropped { release(s, peek(list + 8 * i))?; }
+    release(s, itself)?;
+    Ok(S_OK)
+}
+pub fn CoDisconnectContext<S: Sys>(_s: &S, _time: u64) -> Answer { Ok(S_OK) }
+/// Every object of the process is there as long as it is.
+pub fn CoIsHandlerConnected<S: Sys>(_s: &S, unknown: u64) -> Answer { Ok(if unknown == 0 { 0 } else { 1 }) }

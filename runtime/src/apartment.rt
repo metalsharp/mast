@@ -1,0 +1,604 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! COM's apartments: which one a thread is in, how it waits there, and what belongs to it.
+//!
+//! A thread that CoInitializeEx puts in a single-threaded apartment is that apartment; the others that called it
+//! share the multithreaded one, and a thread that didn't call it is in that one too while it exists, as Microsoft's
+//! pages say. Objects are called straight, whichever apartment they are from: see `marshal`. What a program does
+//! ask to run in an apartment, IContextCallback's ContextCallback, goes there: to a window of the thread's that
+//! Mast makes, as a message. The multithreaded apartment has no threads of its own here, so a call into it runs on
+//! the thread that asks.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, fill, give_back, keep};
+use crate::state::*;
+
+// The process's record, see `comobj::record`.
+/// How many threads are in the multithreaded apartment, and what CoIncrementMTAUsage added.
+pub const C_MANY: u64 = 0x00;
+/// The thread whose single-threaded apartment came first, the main one.
+pub const C_MAIN: u64 = 0x08;
+/// Whether CoInitializeSecurity was called.
+pub const C_SECURITY: u64 = 0x10;
+/// CoAddRefServerProcess' count.
+pub const C_SERVER: u64 = 0x18;
+/// The last number that a cookie got, of any kind.
+pub const C_NUMBER: u64 = 0x20;
+/// What `marshal` keeps: its records, the global table's, the table's object and the marshaler's factory.
+pub const C_MARSHALS: u64 = 0x28;
+pub const C_GLOBALS: u64 = 0x30;
+pub const C_TABLE: u64 = 0x38;
+pub const C_FACTORY: u64 = 0x40;
+/// The running object table: its object and its entries.
+pub const C_ROT: u64 = 0x48;
+pub const C_RUNNING: u64 = 0x50;
+/// The multithreaded apartment's context.
+pub const C_CONTEXT: u64 = 0x58;
+/// CoLockObjectExternal's objects.
+pub const C_LOCKS: u64 = 0x60;
+/// CoRegisterPSClsid's interfaces.
+pub const C_PROXIES: u64 = 0x68;
+/// CoRegisterMallocSpy's.
+pub const C_MALLOC_SPY: u64 = 0x70;
+/// RoRegisterActivationFactories' classes, and RoSetErrorReportingFlags' flags with bit 32.
+pub const C_FACTORIES: u64 = 0x78;
+pub const C_ERROR_FLAGS: u64 = 0x80;
+/// The data object that OleSetClipboard put, the window that owns the clipboard for it, and the number that the
+/// clipboard had then.
+pub const C_CLIP: u64 = 0x88;
+pub const C_CLIP_WINDOW: u64 = 0x90;
+pub const C_CLIP_NUMBER: u64 = 0x98;
+/// The window class of Mast's apartments: 1 once it is there.
+pub const C_CLASS: u64 = 0xA0;
+/// SetVarConversionLocaleSetting's flags.
+pub const C_LOCALE: u64 = 0xA8;
+/// OleSetAutoConvert and its like need nothing; the menus of OleCreateMenuDescriptor are of the caller's.
+pub const C_CANCEL: u64 = 0xB0;
+/// Type libraries that this process made and saved or registered, by path: see `typelib`.
+pub const C_LIBRARIES: u64 = 0xB8;
+/// rpcrt4's: see `rpc`.
+pub const C_RPC: u64 = 0xC0;
+/// The clipboard format numbers that OLE asks for, see `oleclip`.
+pub const C_FORMATS: u64 = 0xC8;
+/// UuidCreateSequential's last time, and the zero that an empty HSTRING has for text.
+pub const C_LAST_UUID: u64 = 0xD0;
+pub const C_EMPTY: u64 = 0xD8;
+pub const C_NODE: u64 = 0xE0;
+/// SetVarConversionLocaleSetting's flags.
+pub const C_VAR_LOCALE: u64 = 0xE8;
+/// The context handles of RPC's servers and clients, see `ndr`.
+pub const C_CONTEXTS: u64 = 0xF0;
+pub const C_SIZE: u64 = 0x200;
+
+// The thread's.
+pub const A_KIND: u64 = 0x00;
+pub const A_COUNT: u64 = 0x08;
+/// CoRegisterInitializeSpy's, a list.
+pub const A_SPIES: u64 = 0x10;
+pub const A_FILTER: u64 = 0x18;
+/// IErrorInfo and IRestrictedErrorInfo.
+pub const A_ERROR: u64 = 0x20;
+pub const A_RESTRICTED: u64 = 0x28;
+pub const A_CONTEXT: u64 = 0x30;
+/// The window that calls into the apartment go to.
+pub const A_WINDOW: u64 = 0x38;
+/// CoGetCurrentLogicalThreadId's, two words.
+pub const A_LOGICAL: u64 = 0x40;
+/// CoSwitchCallContext's.
+pub const A_CALL: u64 = 0x50;
+/// The OLE menus' hook and the like: see `oleapi`.
+pub const A_MENU: u64 = 0x58;
+/// rpcrt4's: the call that the thread serves and what RpcSsAllocate gave, see `rpc`.
+pub const A_RPC_CALL: u64 = 0x60;
+pub const A_RPC_MEMORY: u64 = 0x68;
+pub const A_RPC_ALLOCATE: u64 = 0x70;
+pub const A_RPC_FREE: u64 = 0x78;
+pub const A_SIZE: u64 = 0x100;
+
+pub const SINGLE: u64 = 1;
+pub const MANY: u64 = 2;
+
+pub const NOT_STARTED: u64 = 0x800401F0;
+const CHANGED_MODE: u64 = 0x80010106;
+const TOO_LATE: u64 = 0x80010119;
+const DISCONNECTED: u64 = 0x80010108;
+const NO_SYNC: u64 = 0x80010120;
+const CALL_PENDING: u64 = 0x80010115;
+const CALL_COMPLETE: u64 = 0x80010117;
+const NOT_SUPPORTED: u64 = 0x80004021;
+
+pub fn next_number<S: Sys>(s: &S) -> u64 { let r = record(s); let n = (peek(r + C_NUMBER) + 1) & 0xFFFFFFFF; let n = if n == 0 { 1 } else { n }; poke(r + C_NUMBER, n); n }
+
+// Coming and going.
+
+/// COINIT_APARTMENTTHREADED 2, DISABLE_OLE1DDE 4 and SPEED_OVER_MEMORY 8.
+fn enter<S: Sys>(s: &S, model: u64) -> Answer {
+    let a = thread_record(s);
+    let kind = if model & 2 != 0 { SINGLE } else { MANY };
+    spies_before(s, a, 3, model)?;
+    let count = peek(a + A_COUNT);
+    let r = if count != 0 && peek(a + A_KIND) != kind { CHANGED_MODE } else {
+        poke(a + A_COUNT, count + 1);
+        if count == 0 {
+            poke(a + A_KIND, kind);
+            let c = record(s);
+            if kind == MANY { poke(c + C_MANY, peek(c + C_MANY) + 1); }
+            else if peek(c + C_MAIN) == 0 { poke(c + C_MAIN, s.thread()); }
+        }
+        if count == 0 { S_OK } else { S_FALSE }
+    };
+    spies_after(s, a, r, model)
+}
+fn leave<S: Sys>(s: &S) -> Result<(), Fault> {
+    let a = thread_record(s);
+    let count = peek(a + A_COUNT);
+    if count == 0 { return Ok(()); }
+    spies_before(s, a, 5, count)?;
+    if count == 1 { end(s, a)?; }
+    poke(a + A_COUNT, count - 1);
+    let mut spy = peek(a + A_SPIES);
+    while spy != 0 {
+        let next = peek(spy);
+        invoke(s, peek(spy + 16), 6, &[count - 1])?;
+        spy = next;
+    }
+    Ok(())
+}
+/// What an apartment lets go of: the thread's error objects and message filter, and its window and context.
+fn end<S: Sys>(s: &S, a: u64) -> Result<(), Fault> {
+    // What it has in the running object table goes, unless the multithreaded apartment goes on without it.
+    if peek(a + A_KIND) != MANY || peek(record(s) + C_MANY) < 2 { crate::moniker::forget_thread(s, s.thread())?; }
+    for field in [A_ERROR, A_RESTRICTED, A_FILTER].iter() {
+        let o = peek(a + *field);
+        poke(a + *field, 0);
+        release(s, o)?;
+    }
+    let c = record(s);
+    let window = peek(a + A_WINDOW);
+    if window != 0 { poke(a + A_WINDOW, 0); crate::window::DestroyWindow(s, window)?; }
+    let context = peek(a + A_CONTEXT);
+    if context != 0 {
+        // Whoever still has the context finds that its apartment is gone.
+        poke(a + A_CONTEXT, 0);
+        poke(context + X_THREAD, ENDED);
+    }
+    if peek(a + A_KIND) == MANY { poke(c + C_MANY, peek(c + C_MANY) - 1); }
+    if peek(c + C_MAIN) == s.thread() { poke(c + C_MAIN, 0); }
+    poke(a + A_KIND, 0);
+    Ok(())
+}
+pub fn CoInitializeEx<S: Sys>(s: &S, reserved: u64, model: u64) -> Answer {
+    let model = model & 0xFFFFFFFF;
+    if reserved != 0 || model & !0xE != 0 { return Ok(E_INVALIDARG); }
+    enter(s, model)
+}
+pub fn CoInitialize<S: Sys>(s: &S, reserved: u64) -> Answer { CoInitializeEx(s, reserved, 2) }
+pub fn CoUninitialize<S: Sys>(s: &S) -> Answer { leave(s)?; Ok(0) }
+/// RO_INIT_SINGLETHREADED 0 and RO_INIT_MULTITHREADED 1.
+pub fn RoInitialize<S: Sys>(s: &S, kind: u64) -> Answer {
+    let kind = kind & 0xFFFFFFFF;
+    if kind > 1 { return Ok(E_INVALIDARG); }
+    enter(s, if kind == 0 { 2 } else { 0 })
+}
+pub fn RoUninitialize<S: Sys>(s: &S) -> Answer { leave(s)?; Ok(0) }
+/// OLE wants a single-threaded apartment.
+pub fn OleInitialize<S: Sys>(s: &S, reserved: u64) -> Answer { if reserved != 0 { return Ok(E_INVALIDARG); } enter(s, 2) }
+pub fn OleUninitialize<S: Sys>(s: &S) -> Answer {
+    // The clipboard keeps no data object of a program whose OLE has ended.
+    let a = thread_record(s);
+    if peek(a + A_COUNT) == 1 { crate::oleclip::drop_object(s)?; }
+    leave(s)?;
+    Ok(0)
+}
+/// A thread is somewhere if it called CoInitializeEx, or if the multithreaded apartment is there.
+pub fn kind_of<S: Sys>(s: &S) -> u64 {
+    let k = peek(thread_record(s) + A_KIND);
+    if k != 0 { k } else if peek(record(s) + C_MANY) != 0 { MANY } else { 0 }
+}
+
+// Spies on the calls above, by thread: the next, its cookie and its object.
+
+fn spies_before<S: Sys>(s: &S, a: u64, method: u64, first: u64) -> Result<(), Fault> {
+    let mut spy = peek(a + A_SPIES);
+    while spy != 0 {
+        let next = peek(spy);
+        // PreInitialize has the flags and the count, PreUninitialize the count alone.
+        if method == 3 { invoke(s, peek(spy + 16), 3, &[first, peek(a + A_COUNT)])?; } else { invoke(s, peek(spy + 16), 5, &[first])?; }
+        spy = next;
+    }
+    Ok(())
+}
+fn spies_after<S: Sys>(s: &S, a: u64, result: u64, model: u64) -> Answer {
+    let mut r = result;
+    let mut spy = peek(a + A_SPIES);
+    while spy != 0 {
+        let next = peek(spy);
+        r = invoke(s, peek(spy + 16), 4, &[r, model, peek(a + A_COUNT)])?;
+        spy = next;
+    }
+    Ok(r)
+}
+pub fn CoRegisterInitializeSpy<S: Sys>(s: &S, spy: u64, cookie: u64) -> Answer {
+    if spy == 0 || cookie == 0 { return Ok(E_INVALIDARG); }
+    let o = query(s, spy, (0x34, C0))?;
+    if o == 0 { return Ok(E_NOINTERFACE); }
+    let a = thread_record(s);
+    let number = (s.t(THREAD_ID) << 32) | next_number(s);
+    let r = keep(24);
+    poke(r, peek(a + A_SPIES));
+    poke(r + 8, number);
+    poke(r + 16, o);
+    poke(a + A_SPIES, r);
+    s.w64(cookie, number)?;
+    Ok(S_OK)
+}
+pub fn CoRevokeInitializeSpy<S: Sys>(s: &S, cookie: u64) -> Answer {
+    let mut at = thread_record(s) + A_SPIES;
+    while peek(at) != 0 {
+        let r = peek(at);
+        if peek(r + 8) == cookie {
+            poke(at, peek(r));
+            let o = peek(r + 16);
+            give_back(r);
+            release(s, o)?;
+            return Ok(S_OK);
+        }
+        at = r;
+    }
+    Ok(E_INVALIDARG)
+}
+pub fn CoIncrementMTAUsage<S: Sys>(s: &S, cookie: u64) -> Answer {
+    if cookie == 0 { return Ok(E_INVALIDARG); }
+    let c = record(s);
+    poke(c + C_MANY, peek(c + C_MANY) + 1);
+    s.w64(cookie, keep(8))?;
+    Ok(S_OK)
+}
+pub fn CoDecrementMTAUsage<S: Sys>(s: &S, cookie: u64) -> Answer {
+    if cookie == 0 { return Ok(E_INVALIDARG); }
+    let c = record(s);
+    if peek(c + C_MANY) != 0 { poke(c + C_MANY, peek(c + C_MANY) - 1); }
+    give_back(cookie);
+    Ok(S_OK)
+}
+
+// Where the thread is.
+
+/// APTTYPE_STA 0, MTA 1 and MAINSTA 3; the qualifiers NONE 0 and IMPLICIT_MTA 1.
+pub fn CoGetApartmentType<S: Sys>(s: &S, kind: u64, qualifier: u64) -> Answer {
+    if kind == 0 || qualifier == 0 { return Ok(E_INVALIDARG); }
+    let own = peek(thread_record(s) + A_KIND);
+    s.w32(qualifier, 0)?;
+    if own == SINGLE { s.w32(kind, if peek(record(s) + C_MAIN) == s.thread() { 3 } else { 0 })?; return Ok(S_OK); }
+    if own == MANY { s.w32(kind, 1)?; return Ok(S_OK); }
+    if kind_of(s) == MANY { s.w32(kind, 1)?; s.w32(qualifier, 1)?; return Ok(S_OK); }
+    // APTTYPE_CURRENT.
+    s.w32(kind, 0xFFFFFFFF)?;
+    Ok(NOT_STARTED)
+}
+/// A number for the apartment that differs from the others': the thread's, or for the multithreaded one a constant.
+pub fn RoGetApartmentIdentifier<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    match kind_of(s) {
+        SINGLE => s.w64(to, s.t(THREAD_ID))?,
+        MANY => s.w64(to, 0x1_0000_0000)?,
+        _ => return Ok(NOT_STARTED),
+    }
+    Ok(S_OK)
+}
+/// Partial: an apartment's end isn't told to what registers for it; the callback is only taken.
+pub fn RoRegisterForApartmentShutdown<S: Sys>(s: &S, callback: u64, identifier: u64, cookie: u64) -> Answer {
+    if callback == 0 || cookie == 0 { return Ok(E_INVALIDARG); }
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    if identifier != 0 { RoGetApartmentIdentifier(s, identifier)?; }
+    s.w64(cookie, keep(8))?;
+    Ok(S_OK)
+}
+pub fn RoUnregisterForApartmentShutdown<S: Sys>(_s: &S, cookie: u64) -> Answer { if cookie == 0 { return Ok(E_INVALIDARG); } give_back(cookie); Ok(S_OK) }
+
+// The context of an apartment, one object: vtables at 0, 16 and 24, the thread whose it is at 32, 0 for the
+// multithreaded one.
+
+pub const THREADING_PART: u64 = 16;
+pub const CALLBACK_PART: u64 = 24;
+const X_THREAD: u64 = 32;
+const X_SIZE: u64 = 40;
+const ENDED: u64 = 0xFFFFFFFFFFFFFFFF;
+pub const CONTEXT_METHODS: [&[u8]; 11] = [
+    b"MastContext_SetProperty", b"MastContext_RemoveProperty", b"MastContext_GetProperty", b"MastContext_EnumContextProps",
+    b"MastContext_Reserved", b"MastContext_Reserved", b"MastContext_Reserved", b"MastContext_Reserved",
+    b"MastContext_Reserved", b"MastContext_Reserved", b"MastContext_Reserved",
+];
+pub const THREADING_METHODS: [&[u8]; 4] = [
+    b"MastContext_GetCurrentApartmentType", b"MastContext_GetCurrentThreadType", b"MastContext_GetCurrentLogicalThreadId",
+    b"MastContext_SetCurrentLogicalThreadId",
+];
+pub const CALLBACK_METHODS: [&[u8]; 1] = [b"MastContext_ContextCallback"];
+
+/// The context of the thread's apartment, or 0 if it is in none. It isn't the caller's to release.
+pub fn context<S: Sys>(s: &S) -> Result<u64, Fault> {
+    let kind = kind_of(s);
+    if kind == 0 { return Ok(0); }
+    let place = if kind == SINGLE { thread_record(s) + A_CONTEXT } else { record(s) + C_CONTEXT };
+    if peek(place) != 0 { return Ok(peek(place)); }
+    let o = new(s, CONTEXT, X_SIZE);
+    if o == 0 { return Ok(0); }
+    give_part(s, o, CONTEXT_THREADING);
+    give_part(s, o, CONTEXT_CALLBACK);
+    if kind == SINGLE { poke(o + X_THREAD, s.thread()); }
+    poke(place, o);
+    Ok(o)
+}
+/// The window that messages into a single-threaded apartment go to, made by its own thread.
+pub fn window<S: Sys>(s: &S) -> Result<u64, Fault> {
+    let a = thread_record(s);
+    if peek(a + A_WINDOW) != 0 { return Ok(peek(a + A_WINDOW)); }
+    let c = record(s);
+    let name = { let mut b = Buffer::new(s); b.ascii(b"MastApartment"); let w = b.done(); task_text(s, w) };
+    if name == 0 { return Ok(0); }
+    if peek(c + C_CLASS) == 0 {
+        let Some(m) = crate::module::loaded(s, crate::own::ascii(s, b"ole32.dll")) else { free(s, name); return Ok(0); };
+        // WNDCLASSEXW: its size, the procedure at 8, the instance at 24 and the name at 64.
+        let k = room(s, 80);
+        fill(k, 0, 80);
+        poke32(k, 80);
+        poke(k + 8, crate::module::own(s, m, b"MastApartmentProc"));
+        poke(k + 64, name);
+        crate::window::RegisterClassExW(s, k)?;
+        free(s, k);
+        poke(c + C_CLASS, 1);
+    }
+    // HWND_MESSAGE.
+    let h = crate::window::CreateWindowExW(s, 0, name, 0, 0, 0, 0, 0, 0, 0xFFFFFFFFFFFFFFFD, 0, 0, 0)?;
+    free(s, name);
+    poke(a + A_WINDOW, h);
+    Ok(h)
+}
+/// WM_USER is a call into the apartment: the function in wParam and its argument in lParam.
+pub fn MastApartmentProc<S: Sys>(s: &S, h: u64, message: u64, w: u64, l: u64) -> Answer {
+    if message & 0xFFFFFFFF == 0x400 && w != 0 { return s.call(w, &[l]); }
+    // WM_RENDERFORMAT and WM_DESTROYCLIPBOARD: the window owns the clipboard for OleSetClipboard.
+    if message & 0xFFFFFFFF == 0x305 { crate::oleclip::render(s, w)?; return Ok(0); }
+    if message & 0xFFFFFFFF == 0x307 { crate::oleclip::drop_object(s)?; return Ok(0); }
+    crate::defproc::DefWindowProcW(s, h, message, w, l)
+}
+pub fn CoGetContextToken<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let o = context(s)?;
+    if o == 0 { return Ok(NOT_STARTED); }
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn CoGetObjectContext<S: Sys>(s: &S, iid: u64, to: u64) -> Answer {
+    if to == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = context(s)?;
+    if o == 0 { return Ok(NOT_STARTED); }
+    // Another thread may call back into the apartment with it, so its window is made now.
+    if kind_of(s) == SINGLE { window(s)?; }
+    MastObject_QueryInterface(s, o, iid, to)
+}
+/// Partial: the default context is the apartment's own, or for APTTYPE_MTA the multithreaded one's.
+pub fn CoGetDefaultContext<S: Sys>(s: &S, _kind: u64, iid: u64, to: u64) -> Answer { CoGetObjectContext(s, iid, to) }
+pub fn CoCreateObjectInContext<S: Sys>(s: &S, unknown: u64, _context: u64, iid: u64, to: u64) -> Answer { if unknown == 0 || to == 0 { return Ok(E_INVALIDARG); } query_at(s, unknown, iid, to) }
+
+/// Contexts' properties are COM+'s, which there is none of.
+pub fn MastContext_SetProperty<S: Sys>(_s: &S, _o: u64, _policy: u64, _flags: u64, _unknown: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastContext_RemoveProperty<S: Sys>(_s: &S, _o: u64, _policy: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastContext_GetProperty<S: Sys>(s: &S, _o: u64, _policy: u64, flags: u64, to: u64) -> Answer { s.want32(flags, 0)?; s.want64(to, 0)?; Ok(E_FAIL) }
+pub fn MastContext_EnumContextProps<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { s.want64(to, 0)?; Ok(E_NOTIMPL) }
+pub fn MastContext_Reserved<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastContext_GetCurrentApartmentType<S: Sys>(s: &S, _o: u64, to: u64) -> Answer {
+    let r = room(s, 8);
+    let done = CoGetApartmentType(s, r, r + 4)?;
+    let kind = s.r32(r)?;
+    free(s, r);
+    s.w32(to, kind)?;
+    Ok(done)
+}
+/// THDTYPE_BLOCKMESSAGES 0 and THDTYPE_PROCESSMESSAGES 1.
+pub fn MastContext_GetCurrentThreadType<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { s.w32(to, if kind_of(s) == SINGLE { 1 } else { 0 })?; Ok(S_OK) }
+pub fn MastContext_GetCurrentLogicalThreadId<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { CoGetCurrentLogicalThreadId(s, to) }
+pub fn MastContext_SetCurrentLogicalThreadId<S: Sys>(s: &S, _o: u64, id: u64) -> Answer {
+    let g = guid(s, id)?;
+    let a = thread_record(s);
+    poke(a + A_LOGICAL, g.0);
+    poke(a + A_LOGICAL + 8, g.1);
+    Ok(S_OK)
+}
+/// Runs a function in the context's apartment and gives what it returned.
+pub fn MastContext_ContextCallback<S: Sys>(s: &S, part: u64, function: u64, data: u64, _iid: u64, _method: u64, _unknown: u64) -> Answer {
+    if function == 0 { return Ok(E_INVALIDARG); }
+    let t = s.r64(part - CALLBACK_PART + X_THREAD)?;
+    if t == ENDED { return Ok(DISCONNECTED); }
+    if t == 0 || t == s.thread() { return Ok(s.call(function, &[data])? & 0xFFFFFFFF); }
+    let a = peek(t + OLE_THREAD);
+    let h = if a == 0 { 0 } else { peek(a + A_WINDOW) };
+    if h == 0 { return Ok(DISCONNECTED); }
+    Ok(crate::window::SendMessageW(s, h, 0x400, function, data)? & 0xFFFFFFFF)
+}
+pub fn CoGetCurrentLogicalThreadId<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let a = thread_record(s);
+    if peek(a + A_LOGICAL) == 0 { s.random(a + A_LOGICAL, 16); }
+    s.give(to, a + A_LOGICAL, 16)?;
+    Ok(S_OK)
+}
+
+// Waiting.
+
+const COWAIT_WAITALL: u64 = 1;
+const COWAIT_ALERTABLE: u64 = 2;
+const COWAIT_WINDOW_MESSAGES: u64 = 0x10;
+const TIMED_OUT: u64 = 0x102;
+
+/// Waits for handles. In a single-threaded apartment messages go on meanwhile, those of `everything` or else only
+/// the ones that another thread sends, painting and timers: posted messages and input wait for the program's loop.
+fn wait<S: Sys>(s: &S, all: bool, alertable: bool, everything: bool, time: u64, count: u64, handles: u64, index: u64) -> Answer {
+    if index == 0 { return Ok(E_INVALIDARG); }
+    let count = count & 0xFFFFFFFF;
+    if count == 0 { return Ok(NO_SYNC); }
+    if handles == 0 { return Ok(E_INVALIDARG); }
+    s.w32(index, 0)?;
+    let time = time & 0xFFFFFFFF;
+    let answer = if kind_of(s) == SINGLE { wait_pumping(s, all, alertable, everything, time, count, handles)? }
+        else { crate::k_base::WaitForMultipleObjectsEx(s, count, handles, if all { 1 } else { 0 }, time, if alertable { 1 } else { 0 })? & 0xFFFFFFFF };
+    if answer == TIMED_OUT { return Ok(CALL_PENDING); }
+    if answer == 0xFFFFFFFF { return Ok(of_win32(crate::rtl::last_error(s))); }
+    s.w32(index, answer)?;
+    Ok(S_OK)
+}
+fn wait_pumping<S: Sys>(s: &S, all: bool, alertable: bool, everything: bool, time: u64, count: u64, handles: u64) -> Answer {
+    let start = s.ticks();
+    let msg = room(s, 48);
+    if msg == 0 { return Ok(0xFFFFFFFF); }
+    let mut quit = None;
+    let mut answer = crate::k_base::WaitForMultipleObjectsEx(s, count, handles, if all { 1 } else { 0 }, 0, if alertable { 1 } else { 0 })? & 0xFFFFFFFF;
+    while answer == TIMED_OUT {
+        let passed = (s.ticks() - start) / 10000;
+        if time != 0xFFFFFFFF && passed >= time { break; }
+        let left = if time == 0xFFFFFFFF { time } else { time - passed };
+        pump(s, msg, everything, &mut quit)?;
+        // A message that stays in the queue would end each wait for one at once, so then the queue is looked at
+        // now and then. MWMO_WAITALL would want a message as well as the objects, so that wait goes the same way.
+        let stays = all || quit.is_some() || crate::user::GetQueueStatus(s, 0xFF)? & 8 != 0;
+        answer = if stays { crate::k_base::WaitForMultipleObjectsEx(s, count, handles, if all { 1 } else { 0 }, least(left, 10), if alertable { 1 } else { 0 })? & 0xFFFFFFFF }
+            else { crate::user::MsgWaitForMultipleObjectsEx(s, count, handles, left, 0x4FF, if alertable { 2 } else { 0 })? & 0xFFFFFFFF };
+        if !stays && answer == count { answer = TIMED_OUT; }
+    }
+    free(s, msg);
+    if let Some(code) = quit { crate::user::PostQuitMessage(s, code)?; }
+    Ok(answer)
+}
+fn pump<S: Sys>(s: &S, msg: u64, everything: bool, quit: &mut Option<u64>) -> Result<(), Fault> {
+    let ranges = if everything { [(0u64, 0u64), (0, 0)] } else { [(0xF, 0xF), (0x113, 0x113)] };
+    for range in ranges.iter() {
+        let mut turns = 0u64;
+        while turns < 100 && quit.is_none() && crate::user::PeekMessageW(s, msg, 0, range.0, range.1, 1)? != 0 {
+            // WM_QUIT is for the program's own loop, and is posted again at the end.
+            if s.r32(msg + 8)? == 0x12 { *quit = Some(s.r64(msg + 16)?); break; }
+            crate::user::TranslateMessage(s, msg)?;
+            crate::user::DispatchMessageW(s, msg)?;
+            turns += 1;
+        }
+    }
+    Ok(())
+}
+pub fn CoWaitForMultipleHandles<S: Sys>(s: &S, flags: u64, time: u64, count: u64, handles: u64, index: u64) -> Answer {
+    if flags & 0xFFFFFFFF & !0x1F != 0 { return Ok(E_INVALIDARG); }
+    wait(s, flags & COWAIT_WAITALL != 0, flags & COWAIT_ALERTABLE != 0, flags & COWAIT_WINDOW_MESSAGES != 0, time, count, handles, index)
+}
+/// CWMO_DISPATCH_CALLS 1 and CWMO_DISPATCH_WINDOW_MESSAGES 2.
+pub fn CoWaitForMultipleObjects<S: Sys>(s: &S, flags: u64, time: u64, count: u64, handles: u64, index: u64) -> Answer {
+    if flags & 0xFFFFFFFF & !3 != 0 { return Ok(E_INVALIDARG); }
+    wait(s, false, false, flags & 2 != 0, time, count, handles, index)
+}
+/// The filter is kept and given back; no call goes between processes here for it to decide on.
+pub fn CoRegisterMessageFilter<S: Sys>(s: &S, new_filter: u64, old: u64) -> Answer {
+    if peek(thread_record(s) + A_KIND) != SINGLE { s.want64(old, 0)?; return Ok(NOT_SUPPORTED); }
+    let a = thread_record(s);
+    add_ref(s, new_filter)?;
+    let before = peek(a + A_FILTER);
+    poke(a + A_FILTER, new_filter);
+    if old != 0 { s.w64(old, before)?; } else { release(s, before)?; }
+    Ok(S_OK)
+}
+
+// Security. Nothing leaves the process, so nothing checks what these set; they keep the rules on when to call them.
+
+pub fn CoInitializeSecurity<S: Sys>(s: &S, _descriptor: u64, count: u64, services: u64, _reserved: u64, level: u64, impersonation: u64, _list: u64, _capabilities: u64, reserved: u64) -> Answer {
+    if reserved != 0 || level & 0xFFFFFFFF > 6 || impersonation & 0xFFFFFFFF > 4 || (services == 0 && count & 0xFFFFFFFF != 0 && count & 0xFFFFFFFF != 0xFFFFFFFF) { return Ok(E_INVALIDARG); }
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let c = record(s);
+    if peek(c + C_SECURITY) != 0 { return Ok(TOO_LATE); }
+    poke(c + C_SECURITY, 1);
+    Ok(S_OK)
+}
+const ICLIENTSECURITY: (u64, u64) = (0x13D, C0);
+/// An object with an IClientSecurity of its own is asked. What would be a proxy on Windows is the object itself
+/// here, and has no blanket to set: that succeeds, since the call that follows needs none.
+pub fn CoSetProxyBlanket<S: Sys>(s: &S, proxy: u64, service: u64, authorization: u64, name: u64, level: u64, impersonation: u64, identity: u64, capabilities: u64) -> Answer {
+    if proxy == 0 { return Ok(E_INVALIDARG); }
+    let o = query(s, proxy, ICLIENTSECURITY)?;
+    if o == 0 { return Ok(S_OK); }
+    let r = invoke(s, o, 4, &[proxy, service, authorization, name, level, impersonation, identity, capabilities])?;
+    release(s, o)?;
+    Ok(r)
+}
+/// RPC_C_AUTHN_WINNT 10, RPC_C_AUTHZ_NONE 0, RPC_C_AUTHN_LEVEL_CONNECT 2 and RPC_C_IMP_LEVEL_IDENTIFY 2, COM's defaults.
+pub fn CoQueryProxyBlanket<S: Sys>(s: &S, proxy: u64, service: u64, authorization: u64, name: u64, level: u64, impersonation: u64, identity: u64, capabilities: u64) -> Answer {
+    if proxy == 0 { return Ok(E_INVALIDARG); }
+    let o = query(s, proxy, ICLIENTSECURITY)?;
+    if o != 0 {
+        let r = invoke(s, o, 3, &[proxy, service, authorization, name, level, impersonation, identity, capabilities])?;
+        release(s, o)?;
+        return Ok(r);
+    }
+    s.want32(service, 10)?;
+    s.want32(authorization, 0)?;
+    s.want64(name, 0)?;
+    s.want32(level, 2)?;
+    s.want32(impersonation, 2)?;
+    s.want64(identity, 0)?;
+    s.want32(capabilities, 0)?;
+    Ok(S_OK)
+}
+/// A copy of a proxy is another reference to the object.
+pub fn CoCopyProxy<S: Sys>(s: &S, proxy: u64, to: u64) -> Answer {
+    if proxy == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, proxy)?;
+    add_ref(s, proxy)?;
+    Ok(S_OK)
+}
+/// No call from another process is being served.
+pub fn CoQueryClientBlanket<S: Sys>(_s: &S, _service: u64, _authorization: u64, _name: u64, _level: u64, _impersonation: u64, _privileges: u64, _capabilities: u64) -> Answer { Ok(CALL_COMPLETE) }
+pub fn CoImpersonateClient<S: Sys>(_s: &S) -> Answer { Ok(CALL_COMPLETE) }
+pub fn CoRevertToSelf<S: Sys>(_s: &S) -> Answer { Ok(CALL_COMPLETE) }
+pub fn CoQueryAuthenticationServices<S: Sys>(s: &S, count: u64, to: u64) -> Answer {
+    if count == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(count, 0)?;
+    s.w64(to, 0)?;
+    Ok(S_OK)
+}
+pub fn CoGetSystemSecurityPermissions<S: Sys>(s: &S, _kind: u64, to: u64) -> Answer { s.want64(to, 0)?; Ok(E_ACCESSDENIED) }
+/// What CoSwitchCallContext put, or that there is no call.
+pub fn CoGetCallContext<S: Sys>(s: &S, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = peek(thread_record(s) + A_CALL);
+    if o == 0 { return Ok(CALL_COMPLETE); }
+    query_at(s, o, iid, to)
+}
+pub fn CoSwitchCallContext<S: Sys>(s: &S, new_context: u64, old: u64) -> Answer {
+    if old == 0 { return Ok(E_INVALIDARG); }
+    let a = thread_record(s);
+    s.w64(old, peek(a + A_CALL))?;
+    poke(a + A_CALL, new_context);
+    Ok(S_OK)
+}
+pub fn CoAllowSetForegroundWindow<S: Sys>(_s: &S, unknown: u64, reserved: u64) -> Answer { Ok(if unknown == 0 || reserved != 0 { E_INVALIDARG } else { S_OK }) }
+
+// Cancelling. Calls are straight, so there is never one to cancel.
+
+const CANCEL_DISABLED: u64 = 0x80010140;
+pub fn CoEnableCallCancellation<S: Sys>(s: &S, _reserved: u64) -> Answer { let a = thread_record(s); poke(a + C_CANCEL, peek(a + C_CANCEL) + 1); Ok(S_OK) }
+pub fn CoDisableCallCancellation<S: Sys>(s: &S, _reserved: u64) -> Answer {
+    let a = thread_record(s);
+    let n = peek(a + C_CANCEL);
+    if n == 0 { return Ok(CANCEL_DISABLED); }
+    poke(a + C_CANCEL, n - 1);
+    Ok(S_OK)
+}
+pub fn CoGetCancelObject<S: Sys>(s: &S, _thread: u64, _iid: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w64(to, 0)?; Ok(0x8001011C) }
+pub fn CoSetCancelObject<S: Sys>(_s: &S, _unknown: u64) -> Answer { Ok(S_OK) }
+pub fn CoCancelCall<S: Sys>(_s: &S, _thread: u64, _time: u64) -> Answer { Ok(0x8001011C) }
+pub fn CoTestCancel<S: Sys>(_s: &S) -> Answer { Ok(CALL_PENDING) }
+
+// Who calls.
+
+pub fn CoGetCurrentProcess<S: Sys>(s: &S) -> Answer { Ok(s.id() & 0xFFFFFFFF) }
+pub fn CoGetProcessIdentifier<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, s.id())?; Ok(S_OK) }
+/// S_FALSE is a caller in the same process.
+pub fn CoGetCallerTID<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, s.t(THREAD_ID))?; Ok(S_FALSE) }

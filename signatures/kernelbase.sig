@@ -868,3 +868,300 @@ module k_text winnls
 LCMapStringA i32(u32,u32,ptr,i32,ptr,i32) partial
 GetStringTypeExA bool(u32,u32,ptr,i32,ptr) partial
 GetStringTypeA bool(u32,u32,ptr,i32,ptr) partial
+
+module k_power winbase
+GetSystemPowerStatus bool(ptr) partial
+SetThreadExecutionState u32(u32) implemented
+PowerCreateRequest handle(ptr) partial
+PowerSetRequest bool(handle,u32) implemented
+PowerClearRequest bool(handle,u32) implemented
+SetSystemPowerState bool(bool,bool) partial
+GetSystemTimes bool(ptr,ptr,ptr) implemented processthreadsapi
+K32GetPerformanceInfo bool(ptr,u32) partial https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getperformanceinfo
+GetProcessHandleCount bool(handle,ptr) implemented processthreadsapi
+GetPhysicallyInstalledSystemMemory bool(ptr) implemented sysinfoapi
+CreateMemoryResourceNotification handle(u32) partial memoryapi
+QueryMemoryResourceNotification bool(handle,ptr) implemented memoryapi
+
+module k_memory memoryapi
+IsBadReadPtr bool(ptr,u64) implemented winbase
+IsBadWritePtr bool(ptr,u64) implemented winbase
+IsBadCodePtr bool(ptr) implemented winbase
+IsBadStringPtrA bool(ptr,u64) implemented winbase
+IsBadStringPtrW bool(ptr,u64) implemented winbase
+GetProcessWorkingSetSizeEx bool(handle,ptr,ptr,ptr) implemented
+SetProcessWorkingSetSizeEx bool(handle,u64,u64,u32) partial
+GetProcessWorkingSetSize bool(handle,ptr,ptr) implemented winbase
+SetProcessWorkingSetSize bool(handle,u64,u64) partial winbase
+K32EmptyWorkingSet bool(handle) partial https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-emptyworkingset
+K32QueryWorkingSet bool(handle,ptr,u32) partial https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingset
+K32QueryWorkingSetEx bool(handle,ptr,u32) partial https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex
+K32GetMappedFileNameW u32(handle,ptr,ptr,u32) implemented https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getmappedfilenamew
+K32GetMappedFileNameA u32(handle,ptr,ptr,u32) implemented https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getmappedfilenamea
+K32EnumPageFilesW bool(ptr,ptr) partial https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-enumpagefilesw
+K32EnumPageFilesA bool(ptr,ptr) partial https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-enumpagefilesa
+GetWriteWatch u32(u32,ptr,u64,ptr,ptr,ptr) partial
+ResetWriteWatch u32(ptr,u64) implemented
+DiscardVirtualMemory u32(ptr,u64) implemented
+OfferVirtualMemory u32(ptr,u64,u32) partial
+ReclaimVirtualMemory u32(ptr,u64) partial
+PrefetchVirtualMemory bool(handle,u64,ptr,u32) partial
+VirtualAllocExNuma ptr(handle,ptr,u64,u32,u32,u32) implemented
+GlobalHandle ptr(ptr) implemented winbase
+LocalHandle ptr(ptr) implemented winbase
+ReadFileScatter bool(handle,ptr,u32,ptr,ptr) implemented fileapi
+WriteFileGather bool(handle,ptr,u32,ptr,ptr) implemented fileapi
+
+module k_volumes fileapi
+QueryDosDeviceW u32(wstr,ptr,u32) implemented
+QueryDosDeviceA u32(str,ptr,u32) implemented
+DefineDosDeviceW bool(u32,wstr,wstr) partial
+DefineDosDeviceA bool(u32,str,str) partial
+DeleteVolumeMountPointW bool(wstr) partial
+DeleteVolumeMountPointA bool(str) partial winbase
+SetVolumeMountPointW bool(wstr,wstr) partial winbase
+SetVolumeLabelW bool(wstr,wstr) partial winbase
+SetVolumeLabelA bool(str,str) partial winbase
+GetVolumeNameForVolumeMountPointA bool(str,ptr,u32) implemented winbase
+GetVolumePathNameA bool(str,ptr,u32) implemented fileapi
+GetVolumeInformationByHandleW bool(handle,ptr,u32,ptr,ptr,ptr,ptr,u32) implemented
+GetFinalPathNameByHandleA u32(handle,ptr,u32,u32) implemented
+GetSystemWindowsDirectoryW u32(ptr,u32) implemented sysinfoapi
+GetSystemWindowsDirectoryA u32(ptr,u32) implemented sysinfoapi
+GetComputerNameExA bool(u32,ptr,ptr) implemented sysinfoapi
+GetBinaryTypeW bool(wstr,ptr) implemented winbase
+GetBinaryTypeA bool(str,ptr) implemented winbase
+CreateDirectoryExW bool(wstr,wstr,ptr) partial winbase
+CopyFile2 u32(wstr,wstr,ptr) partial winbase
+OpenFile i32(str,ptr,u32) partial winbase
+OpenFileById handle(handle,ptr,u32,u32,ptr,u32) partial winbase
+GetCommMask bool(handle,ptr) partial winbase
+K32GetProcessImageFileNameW u32(handle,ptr,u32) implemented https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessimagefilenamew
+K32GetProcessImageFileNameA u32(handle,ptr,u32) implemented https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessimagefilenamea
+
+module k_atoms winbase
+AddAtomW u16(wstr) implemented
+AddAtomA u16(str) implemented
+FindAtomW u16(wstr) implemented
+FindAtomA u16(str) implemented
+DeleteAtom u16(u16) implemented
+InitAtomTable bool(u32) implemented
+GetAtomNameW u32(u16,ptr,i32) implemented
+GetAtomNameA u32(u16,ptr,i32) implemented
+GlobalAddAtomW u16(wstr) implemented
+GlobalAddAtomA u16(str) implemented
+GlobalAddAtomExW u16(wstr,u32) implemented
+GlobalAddAtomExA u16(str,u32) implemented
+GlobalFindAtomW u16(wstr) implemented
+GlobalFindAtomA u16(str) implemented
+GlobalDeleteAtom u16(u16) implemented
+GlobalGetAtomNameW u32(u16,ptr,i32) implemented
+GlobalGetAtomNameA u32(u16,ptr,i32) implemented
+
+module k_process processthreadsapi
+ProcessIdToSessionId bool(u32,ptr) implemented
+WTSGetActiveConsoleSessionId u32() implemented winbase
+SetHandleCount u32(u32) implemented winbase
+SetProcessShutdownParameters bool(u32,u32) partial
+GetProcessShutdownParameters bool(ptr,ptr) implemented
+GetThreadErrorMode u32() implemented errhandlingapi
+SetProcessPriorityBoost bool(handle,bool) partial
+GetProcessPriorityBoost bool(handle,ptr) implemented
+QueryProcessCycleTime bool(handle,ptr) partial realtimeapiset
+IsWow64Process2 bool(handle,ptr,ptr) implemented wow64apiset
+IsWow64GuestMachineSupported u32(u16,ptr) implemented wow64apiset
+Wow64GetThreadContext bool(handle,ptr) partial wow64apiset
+Wow64SetThreadContext bool(handle,ptr) partial wow64apiset
+Wow64SuspendThread u32(handle) implemented wow64apiset
+GetThreadSelectorEntry bool(handle,u32,ptr) partial winbase
+Wow64GetThreadSelectorEntry bool(handle,u32,ptr) partial winbase
+SetProcessInformation bool(handle,u32,ptr,u32) partial
+GetProcessInformation bool(handle,u32,ptr,u32) partial
+SetThreadInformation bool(handle,u32,ptr,u32) partial
+GetThreadInformation bool(handle,u32,ptr,u32) partial
+GetProcessMitigationPolicy bool(handle,u32,ptr,u64) implemented
+SetProcessMitigationPolicy bool(u32,ptr,u64) partial
+GetSystemCpuSetInformation bool(ptr,u32,ptr,handle,u32) implemented
+SetProcessDefaultCpuSets bool(handle,ptr,u32) partial
+GetProcessDefaultCpuSets bool(handle,ptr,u32,ptr) implemented
+SetThreadSelectedCpuSets bool(handle,ptr,u32) partial
+GetThreadSelectedCpuSets bool(handle,ptr,u32,ptr) implemented
+GetUserPreferredUILanguages bool(u32,ptr,ptr,ptr) implemented winnls
+GetSystemPreferredUILanguages bool(u32,ptr,ptr,ptr) implemented winnls
+GetProcessPreferredUILanguages bool(u32,ptr,ptr,ptr) partial winnls
+SetProcessPreferredUILanguages bool(u32,ptr,ptr) partial winnls
+GetThreadPreferredUILanguages bool(u32,ptr,ptr,ptr) partial winnls
+SetThreadPreferredUILanguages bool(u32,ptr,ptr) partial winnls
+GetThreadUILanguage u16() implemented winnls
+SetThreadUILanguage u16(u16) partial winnls
+VerLanguageNameW u32(u32,ptr,u32) partial https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-verlanguagenamew
+VerLanguageNameA u32(u32,ptr,u32) partial https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-verlanguagenamea
+VerifyVersionInfoA bool(ptr,u32,u64) implemented winbase
+GetTimeZoneInformationForYear bool(u16,ptr,ptr) implemented timezoneapi
+GetCurrentPackageFullName i32(ptr,ptr) implemented appmodel
+GetCurrentPackageFamilyName i32(ptr,ptr) implemented appmodel
+GetCurrentPackagePath i32(ptr,ptr) implemented appmodel
+GetCurrentPackageInfo i32(u32,ptr,ptr,ptr) implemented appmodel
+GetPackageFullName i32(handle,ptr,ptr) implemented appmodel
+GetPackageFamilyName i32(handle,ptr,ptr) implemented appmodel
+GetApplicationUserModelId i32(handle,ptr,ptr) implemented appmodel
+GetCurrentApplicationUserModelId i32(ptr,ptr) implemented appmodel
+GetPackagePathByFullName i32(wstr,ptr,ptr) implemented appmodel
+GetPackagesByPackageFamily i32(wstr,ptr,ptr,ptr,ptr) implemented appmodel
+WerRegisterRuntimeExceptionModule u32(wstr,ptr) partial werapi
+WerUnregisterRuntimeExceptionModule u32(wstr,ptr) partial werapi
+WerRegisterFile u32(wstr,u32,u32) partial werapi
+WerUnregisterFile u32(wstr) partial werapi
+WerRegisterMemoryBlock u32(ptr,u32) partial werapi
+WerUnregisterMemoryBlock u32(ptr) partial werapi
+WerRegisterCustomMetadata u32(wstr,wstr) partial werapi
+WerUnregisterCustomMetadata u32(wstr) partial werapi
+WerRegisterAppLocalDump u32(wstr) partial werapi
+WerUnregisterAppLocalDump u32() partial werapi
+WerSetFlags u32(u32) partial werapi
+WerGetFlags u32(handle,ptr) implemented werapi
+WaitForDebugEvent bool(ptr,u32) partial debugapi
+WaitForDebugEventEx bool(ptr,u32) partial debugapi
+ContinueDebugEvent bool(u32,u32,u32) partial debugapi
+DebugActiveProcess bool(u32) partial debugapi
+DebugActiveProcessStop bool(u32) partial debugapi
+DebugSetProcessKillOnExit bool(bool) partial winbase
+DebugBreakProcess bool(handle) partial winbase
+FatalExit void(i32) implemented winbase
+FatalAppExitW void(u32,wstr) implemented errhandlingapi
+FatalAppExitA void(u32,str) implemented errhandlingapi
+RaiseFailFastException void(ptr,ptr,u32) implemented errhandlingapi
+DelayLoadFailureHook ptr(str,str) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/delayloadfailurehook
+WinExec u32(str,u32) implemented winbase
+GetFirmwareType bool(ptr) implemented winbase
+GetSystemFirmwareTable u32(u32,u32,ptr,u32) partial sysinfoapi
+EnumSystemFirmwareTables u32(u32,ptr,u32) partial sysinfoapi
+GetFirmwareEnvironmentVariableW u32(wstr,wstr,ptr,u32) partial winbase
+GetFirmwareEnvironmentVariableA u32(str,str,ptr,u32) partial winbase
+EnumSystemLocalesA bool(ptr,u32) implemented winnls
+GetGeoInfoA i32(i32,u32,ptr,i32,u16) partial winnls
+GetCPInfoExA bool(u32,u32,ptr) implemented winnls
+CreateSemaphoreExA handle(ptr,i32,i32,str,u32,u32) implemented winbase
+GetEnabledXStateFeatures u64() implemented winbase
+InitializeContext bool(ptr,u32,ptr,ptr) implemented winbase
+InitializeContext2 bool(ptr,u32,ptr,ptr,u64) implemented winbase
+LocateXStateFeature ptr(ptr,u32,ptr) implemented winbase
+SetXStateFeaturesMask bool(ptr,u64) implemented winbase
+GetXStateFeaturesMask bool(ptr,ptr) implemented winbase
+CopyContext bool(ptr,u32,ptr) implemented winbase
+QuirkIsEnabled bool(ptr) partial -
+QueryUnbiasedInterruptTimePrecise void(ptr) implemented realtimeapiset
+QueryInterruptTimePrecise void(ptr) implemented realtimeapiset
+IsApiSetImplemented bool(str) implemented apiquery2
+
+module k_normal winnls
+NormalizeString i32(u32,ptr,i32,ptr,i32) implemented
+IsNormalizedString bool(u32,ptr,i32) implemented
+FoldStringW i32(u32,ptr,i32,ptr,i32) partial
+IdnToAscii i32(u32,ptr,i32,ptr,i32) partial
+IdnToUnicode i32(u32,ptr,i32,ptr,i32) partial
+IdnToNameprepUnicode i32(u32,ptr,i32,ptr,i32) partial
+
+module k_resources libloaderapi
+EnumResourceTypesW bool(handle,ptr,ptr) implemented winbase
+EnumResourceTypesA bool(handle,ptr,ptr) implemented winbase
+EnumResourceTypesExW bool(handle,ptr,ptr,u32,u16) implemented
+EnumResourceNamesW bool(handle,ptr,ptr,ptr) implemented
+EnumResourceNamesA bool(handle,ptr,ptr,ptr) implemented winbase
+EnumResourceNamesExW bool(handle,ptr,ptr,ptr,u32,u16) implemented
+EnumResourceNamesExA bool(handle,ptr,ptr,ptr,u32,u16) implemented
+EnumResourceLanguagesW bool(handle,ptr,ptr,ptr,ptr) implemented winbase
+EnumResourceLanguagesA bool(handle,ptr,ptr,ptr,ptr) implemented winbase
+EnumResourceLanguagesExW bool(handle,ptr,ptr,ptr,ptr,u32,u16) implemented
+BeginUpdateResourceW handle(wstr,bool) implemented winbase
+BeginUpdateResourceA handle(str,bool) implemented winbase
+UpdateResourceW bool(handle,ptr,ptr,u16,ptr,u32) implemented winbase
+UpdateResourceA bool(handle,ptr,ptr,u16,ptr,u32) implemented winbase
+EndUpdateResourceW bool(handle,bool) implemented winbase
+EndUpdateResourceA bool(handle,bool) implemented winbase
+
+module k_actctx winbase
+CreateActCtxW handle(ptr) partial
+CreateActCtxA handle(ptr) partial
+AddRefActCtx void(handle) implemented
+ReleaseActCtx void(handle) implemented
+ZombifyActCtx bool(handle) implemented
+GetCurrentActCtx bool(ptr) implemented
+ActivateActCtx bool(handle,ptr) implemented
+DeactivateActCtx bool(u32,u64) implemented
+FindActCtxSectionStringW bool(u32,ptr,u32,wstr,ptr) partial
+FindActCtxSectionStringA bool(u32,ptr,u32,str,ptr) partial
+FindActCtxSectionGuid bool(u32,ptr,u32,ptr,ptr) partial
+QueryActCtxW bool(u32,handle,ptr,u32,ptr,u64,ptr) partial
+QueryActCtxSettingsW bool(u32,handle,wstr,wstr,ptr,u64,ptr) partial
+
+module k_screen https://learn.microsoft.com/en-us/windows/console/console-functions
+AttachConsole bool(u32) partial
+SetConsoleScreenBufferSize bool(handle,u32) partial
+SetConsoleWindowInfo bool(handle,bool,ptr) partial
+GetConsoleScreenBufferInfoEx bool(handle,ptr) partial
+SetConsoleScreenBufferInfoEx bool(handle,ptr) partial
+GetConsoleDisplayMode bool(ptr) implemented
+SetConsoleDisplayMode bool(handle,u32,ptr) partial
+GetLargestConsoleWindowSize u32(handle) partial
+GetConsoleProcessList u32(ptr,u32) partial
+WriteConsoleOutputCharacterW bool(handle,ptr,u32,u32,ptr) implemented
+WriteConsoleOutputCharacterA bool(handle,ptr,u32,u32,ptr) implemented
+ReadConsoleOutputCharacterW bool(handle,ptr,u32,u32,ptr) partial
+ReadConsoleOutputCharacterA bool(handle,ptr,u32,u32,ptr) partial
+ReadConsoleOutputAttribute bool(handle,ptr,u32,u32,ptr) partial
+WriteConsoleOutputW bool(handle,ptr,u32,u32,ptr) partial
+WriteConsoleOutputA bool(handle,ptr,u32,u32,ptr) partial
+GetCurrentConsoleFontEx bool(handle,bool,ptr) partial
+SetCurrentConsoleFontEx bool(handle,bool,ptr) partial
+GetConsoleFontSize u32(handle,u32) partial
+
+module pool threadpoolapiset
+CreateThreadpoolIo ptr(handle,ptr,ptr,ptr) implemented
+StartThreadpoolIo void(ptr) implemented
+CancelThreadpoolIo void(ptr) implemented
+WaitForThreadpoolIoCallbacks void(ptr,bool) implemented
+CloseThreadpoolIo void(ptr) implemented
+
+module k_path pathcch
+PathCchCanonicalize u32(ptr,u64,wstr) implemented
+PathCchCanonicalizeEx u32(ptr,u64,wstr,u32) implemented
+PathCchCombine u32(ptr,u64,wstr,wstr) implemented
+PathCchCombineEx u32(ptr,u64,wstr,wstr,u32) implemented
+PathCchAppend u32(ptr,u64,wstr) implemented
+PathCchAppendEx u32(ptr,u64,wstr,u32) implemented
+PathAllocCanonicalize u32(wstr,u32,ptr) implemented
+PathAllocCombine u32(wstr,wstr,u32,ptr) implemented
+PathCchAddBackslash u32(ptr,u64) implemented
+PathCchAddBackslashEx u32(ptr,u64,ptr,ptr) implemented
+PathCchRemoveBackslash u32(ptr,u64) implemented
+PathCchRemoveBackslashEx u32(ptr,u64,ptr,ptr) implemented
+PathCchRemoveFileSpec u32(ptr,u64) implemented
+PathCchStripToRoot u32(ptr,u64) implemented
+PathCchStripPrefix u32(ptr,u64) implemented
+PathCchSkipRoot u32(wstr,ptr) implemented
+PathCchIsRoot bool(wstr) implemented
+PathIsUNCEx bool(wstr,ptr) implemented
+PathCchFindExtension u32(wstr,u64,ptr) implemented
+PathCchRemoveExtension u32(ptr,u64) implemented
+PathCchAddExtension u32(ptr,u64,wstr) implemented
+PathCchRenameExtension u32(ptr,u64,wstr) implemented
+
+module k_misc winbase
+GetEnvironmentStrings ptr() implemented processenv
+RtlInstallFunctionTableCallback u8(u64,u64,u32,ptr,ptr,wstr) partial https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlinstallfunctiontablecallback
+
+module k_misc winbase
+RegNotifyChangeKeyValue = advapi32.RegNotifyChangeKeyValue
+RegCreateKeyTransactedW = advapi32.RegCreateKeyTransactedW
+OpenThreadToken = advapi32.OpenThreadToken
+
+module k_misc synchapi
+InitializeSynchronizationBarrier bool(ptr,i32,i32) implemented
+EnterSynchronizationBarrier bool(ptr,u32) implemented
+DeleteSynchronizationBarrier bool(ptr) implemented
+
+module k_volumes winbase
+FindFirstVolumeA handle(ptr,u32) implemented
+FindNextVolumeA bool(handle,ptr,u32) implemented
+GetVolumePathNamesForVolumeNameA bool(str,ptr,u32,ptr) implemented

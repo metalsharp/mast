@@ -1,0 +1,340 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! OLE's clipboard: data objects on the clipboard of `clipboard`.
+//!
+//! OleSetClipboard puts the formats of a data object that global memory or GDI objects carry, without their data: a
+//! window of Mast's owns the clipboard for it and asks the object when someone wants a format, as delayed rendering
+//! does. OleGetClipboard gives an IDataObject of Mast's. While the clipboard has this process's data object, that
+//! one is asked, so its streams and storages come too; else the formats of the clipboard are there as HGLOBALs,
+//! streams on them, and bitmaps. Partial: what OLE itself adds, OwnerLink's and Embedded Object's data, isn't made.
+
+use crate::apartment::*;
+use crate::clipboard::*;
+use crate::comobj::*;
+use crate::effects::*;
+use crate::k_base::{LocalAlloc, LocalFree, LocalSize, block};
+use crate::own::{fill, keep, scratch};
+use crate::state::*;
+
+pub const METHODS: [&[u8]; 9] = [
+    b"MastClipData_GetData", b"MastClipData_GetDataHere", b"MastClipData_QueryGetData", b"MastClipData_GetCanonicalFormatEtc",
+    b"MastClipData_SetData", b"MastClipData_EnumFormatEtc", b"MastClipData_DAdvise", b"MastClipData_DUnadvise", b"MastClipData_EnumDAdvise",
+];
+
+const CANT_OPEN: u64 = 0x800401D0;
+const BAD_FORMAT: u64 = 0x80040064;
+const BAD_TYMED: u64 = 0x80040069;
+const BAD_ASPECT: u64 = 0x8004006B;
+const NO_ADVISE: u64 = 0x80040003;
+const SAME_FORMAT: u64 = 0x00040130;
+
+// TYMEDs.
+const MEMORY: u64 = 1;
+const STREAMED: u64 = 4;
+const STORED: u64 = 8;
+const GDI: u64 = 16;
+
+const FORMAT_SIZE: u64 = 32;
+const MEDIUM_SIZE: u64 = 24;
+
+/// What the clipboard's own handle of a format is: a GDI object, a metafile's picture, a metafile, or memory.
+fn natural(format: u64) -> u64 { match format { 2 | 9 => GDI, 3 => 32, 14 => 64, _ => MEMORY } }
+
+/// The clipboard, opened for a window, with a few tries, since another program may have it.
+fn open<S: Sys>(s: &S, h: u64) -> Result<bool, Fault> {
+    for i in 0..5u64 {
+        if OpenClipboard(s, h)? != 0 { return Ok(true); }
+        if i < 4 { crate::k_base::Sleep(s, 5)?; }
+    }
+    Ok(false)
+}
+/// The formats of a data object, FORMATETCs of 32 bytes each in the runtime's memory: where and how many.
+fn formats_of<S: Sys>(s: &S, object: u64) -> Result<(u64, u64), Fault> {
+    let most_of = 64u64;
+    let list = scratch(s, FORMAT_SIZE * most_of);
+    let r = room(s, FORMAT_SIZE + 16);
+    if r == 0 { return Ok((list, 0)); }
+    s.w64(r + FORMAT_SIZE, 0)?;
+    // DATADIR_GET.
+    let done = invoke(s, object, 8, &[1, r + FORMAT_SIZE])?;
+    let e = s.r64(r + FORMAT_SIZE)?;
+    let mut n = 0u64;
+    if !failed(done) && e != 0 {
+        while n < most_of {
+            s.w32(r + FORMAT_SIZE + 8, 0)?;
+            if invoke(s, e, 3, &[1, r, r + FORMAT_SIZE + 8])? != S_OK { break; }
+            crate::own::copy(list + FORMAT_SIZE * n, s.span(r, FORMAT_SIZE, READ)?, FORMAT_SIZE);
+            let device = s.r64(r + 8)?;
+            free(s, device);
+            poke(list + FORMAT_SIZE * n + 8, 0);
+            n += 1;
+        }
+        release(s, e)?;
+    }
+    free(s, r);
+    Ok((list, n))
+}
+
+pub fn OleSetClipboard<S: Sys>(s: &S, object: u64) -> Answer {
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let h = window(s)?;
+    let (list, count) = if object == 0 { (0, 0) } else { formats_of(s, object)? };
+    if !open(s, h)? { return Ok(CANT_OPEN); }
+    // This lets go of the object that was there, if it is this process's.
+    EmptyClipboard(s)?;
+    drop_object(s)?;
+    if object != 0 {
+        let c = record(s);
+        add_ref(s, object)?;
+        poke(c + C_CLIP, object);
+        poke(c + C_CLIP_WINDOW, h);
+        for i in 0..count {
+            let f = list + FORMAT_SIZE * i;
+            let format = peek16(f);
+            // DVASPECT_CONTENT in a medium that a clipboard's handle can be, or a stream that memory can take.
+            if peek32(f + 16) == 1 && peek32(f + 24) & (natural(format) | if natural(format) == MEMORY { STREAMED } else { 0 }) != 0 { SetClipboardData(s, format, 0)?; }
+        }
+    }
+    CloseClipboard(s)?;
+    Ok(S_OK)
+}
+/// Lets go of the data object that the clipboard has from this process.
+pub fn drop_object<S: Sys>(s: &S) -> Result<(), Fault> {
+    let c = record(s);
+    let o = peek(c + C_CLIP);
+    poke(c + C_CLIP, 0);
+    poke(c + C_CLIP_WINDOW, 0);
+    release(s, o)?;
+    Ok(())
+}
+/// The data object on the clipboard if it is still this process's, or 0.
+fn own_object<S: Sys>(s: &S) -> Answer {
+    let c = record(s);
+    if peek(c + C_CLIP) == 0 { return Ok(0); }
+    if GetClipboardOwner(s)? != peek(c + C_CLIP_WINDOW) { drop_object(s)?; return Ok(0); }
+    Ok(peek(c + C_CLIP))
+}
+/// Someone wants a format: the data object gives it to the clipboard.
+pub fn render<S: Sys>(s: &S, format: u64) -> Result<(), Fault> {
+    let o = peek(record(s) + C_CLIP);
+    if o == 0 { return Ok(()); }
+    let format = format & 0xFFFF;
+    let r = room(s, FORMAT_SIZE + MEDIUM_SIZE);
+    if r == 0 { return Ok(()); }
+    let m = r + FORMAT_SIZE;
+    put_format(s, r, format, natural(format))?;
+    s.clear(m, MEDIUM_SIZE)?;
+    let mut done = invoke(s, o, 3, &[r, m])?;
+    if failed(done) && natural(format) == MEMORY {
+        put_format(s, r, format, STREAMED)?;
+        s.clear(m, MEDIUM_SIZE)?;
+        done = invoke(s, o, 3, &[r, m])?;
+    }
+    if !failed(done) {
+        let (kind, h, owner) = (s.r32(m)?, s.r64(m + 8)?, s.r64(m + 16)?);
+        let mut taken = 0u64;
+        if kind == STREAMED { taken = memory_of(s, h)?; }
+        else if owner == 0 { taken = h; s.clear(m, MEDIUM_SIZE)?; }
+        else { taken = OleDuplicateData(s, h, format, 0)?; }
+        if taken != 0 { SetClipboardData(s, format, taken)?; }
+        crate::dragdrop::ReleaseStgMedium(s, m)?;
+    }
+    free(s, r);
+    Ok(())
+}
+/// A FORMATETC of a format's content, whole.
+fn put_format<S: Sys>(s: &S, at: u64, format: u64, tymed: u64) -> Result<(), Fault> {
+    s.clear(at, FORMAT_SIZE)?;
+    s.w16(at, format)?;
+    s.w32(at + 16, 1)?;
+    s.w32(at + 20, 0xFFFFFFFF)?;
+    s.w32(at + 24, tymed)
+}
+/// What a stream has from its start, in a new HGLOBAL, or 0.
+fn memory_of<S: Sys>(s: &S, stream: u64) -> Answer {
+    let o = crate::stream::with_bytes(s, 0, 0)?;
+    if o == 0 { return Ok(0); }
+    invoke(s, stream, 5, &[0, 0, 0])?;
+    let done = invoke(s, stream, 7, &[o, 0xFFFFFFFFFFFFFFFF, 0, 0])?;
+    let r = room(s, 8);
+    crate::stream::GetHGlobalFromStream(s, o, r)?;
+    let h = if failed(done) { 0 } else { copy_memory(s, s.r64(r)?, 2)? };
+    free(s, r);
+    release(s, o)?;
+    Ok(h)
+}
+fn copy_memory<S: Sys>(s: &S, h: u64, flags: u64) -> Answer {
+    let size = LocalSize(s, h)?;
+    if size == 0 { return Ok(0); }
+    let c = LocalAlloc(s, flags, size)?;
+    if c != 0 { let (a, b) = (block(s, h)?, block(s, c)?); crate::own::copy(b, a, size); }
+    Ok(c)
+}
+/// Partial: palettes, metafiles and their pictures aren't copied, since Mast's GDI hasn't them.
+pub fn OleDuplicateData<S: Sys>(s: &S, h: u64, format: u64, flags: u64) -> Answer {
+    if h == 0 { return Ok(0); }
+    match natural(format & 0xFFFF) {
+        MEMORY => { let flags = flags & 0xFFFFFFFF; copy_memory(s, h, if flags == 0 { 2 } else { flags }) }
+        GDI => if format & 0xFFFF == 2 { crate::icons::CopyImage(s, h, 0, 0, 0, 0) } else { Ok(0) },
+        _ => Ok(0),
+    }
+}
+/// All of the object's formats become the clipboard's own, and the object is let go of.
+pub fn OleFlushClipboard<S: Sys>(s: &S) -> Answer {
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    if own_object(s)? == 0 { return Ok(S_OK); }
+    if !open(s, 0)? { return Ok(CANT_OPEN); }
+    let mut f = EnumClipboardFormats(s, 0)?;
+    while f != 0 { GetClipboardData(s, f)?; f = EnumClipboardFormats(s, f)?; }
+    CloseClipboard(s)?;
+    drop_object(s)?;
+    Ok(S_OK)
+}
+pub fn OleIsCurrentClipboard<S: Sys>(s: &S, object: u64) -> Answer {
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    Ok(if object != 0 && own_object(s)? == object { S_OK } else { S_FALSE })
+}
+
+// The data object that OleGetClipboard gives: the program's own at 16, if the clipboard has it, and the clipboard's
+// number at 24.
+
+const D_OBJECT: u64 = 16;
+const D_NUMBER: u64 = 24;
+
+pub fn OleGetClipboard<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let o = new(s, CLIP_DATA, 32);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let own = own_object(s)?;
+    add_ref(s, own)?;
+    s.w64(o + D_OBJECT, own)?;
+    s.w64(o + D_NUMBER, GetClipboardSequenceNumber(s)?)?;
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn OleGetClipboardWithEnterpriseInfo<S: Sys>(s: &S, to: u64, a: u64, b: u64, c: u64, d: u64) -> Answer {
+    for p in [a, b, c, d].iter() { s.want64(*p, 0)?; }
+    OleGetClipboard(s, to)
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let own = s.r64(o + D_OBJECT)?; release(s, own)?; Ok(()) }
+
+/// Whether a FORMATETC asks for something that the clipboard has, and in which medium.
+fn check<S: Sys>(s: &S, f: u64) -> Result<Result<u64, u64>, Fault> {
+    let format = s.r16(f)?;
+    if s.r32(f + 16)? != 1 { return Ok(Err(BAD_ASPECT)); }
+    if IsClipboardFormatAvailable(s, format)? == 0 { return Ok(Err(BAD_FORMAT)); }
+    let (kind, wanted) = (natural(format), s.r32(f + 24)?);
+    if wanted & kind != 0 { return Ok(Ok(kind)); }
+    if kind == MEMORY && wanted & STREAMED != 0 { return Ok(Ok(STREAMED)); }
+    Ok(Err(BAD_TYMED))
+}
+/// A copy of the clipboard's handle of a format, the caller's own.
+fn fetch<S: Sys>(s: &S, format: u64) -> Result<Result<u64, u64>, Fault> {
+    if !open(s, 0)? { return Ok(Err(CANT_OPEN)); }
+    let h = GetClipboardData(s, format)?;
+    let c = if h == 0 { 0 } else { OleDuplicateData(s, h, format, 0)? };
+    CloseClipboard(s)?;
+    Ok(if h == 0 { Err(BAD_FORMAT) } else if c == 0 { Err(E_OUTOFMEMORY) } else { Ok(c) })
+}
+pub fn MastClipData_GetData<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Answer {
+    if f == 0 || medium == 0 { return Ok(E_INVALIDARG); }
+    let own = s.r64(o + D_OBJECT)?;
+    if own != 0 { return invoke(s, own, 3, &[f, medium]); }
+    s.clear(medium, MEDIUM_SIZE)?;
+    let kind = match check(s, f)? { Ok(k) => k, Err(e) => return Ok(e) };
+    let h = match fetch(s, s.r16(f)?)? { Ok(h) => h, Err(e) => return Ok(e) };
+    let mut given = h;
+    if kind == STREAMED {
+        let r = room(s, 8);
+        let done = crate::stream::CreateStreamOnHGlobal(s, h, 1, r)?;
+        given = s.r64(r)?;
+        free(s, r);
+        if failed(done) { LocalFree(s, h)?; return Ok(done); }
+    }
+    s.w32(medium, kind)?;
+    s.w64(medium + 8, given)?;
+    Ok(S_OK)
+}
+pub fn MastClipData_GetDataHere<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Answer {
+    if f == 0 || medium == 0 { return Ok(E_INVALIDARG); }
+    let own = s.r64(o + D_OBJECT)?;
+    if own != 0 { return invoke(s, own, 4, &[f, medium]); }
+    let (kind, to) = (s.r32(medium)?, s.r64(medium + 8)?);
+    if kind == STORED || (kind != MEMORY && kind != STREAMED) || natural(s.r16(f)?) != MEMORY || to == 0 { return Ok(BAD_TYMED); }
+    let h = match fetch(s, s.r16(f)?)? { Ok(h) => h, Err(e) => return Ok(e) };
+    let size = LocalSize(s, h)?;
+    let done = if kind == STREAMED { invoke(s, to, 4, &[block(s, h)?, size, 0])? }
+        else if LocalSize(s, to)? < size { 0x80030070 }
+        else { let (a, b) = (block(s, h)?, block(s, to)?); crate::own::copy(b, a, size); S_OK };
+    LocalFree(s, h)?;
+    Ok(done)
+}
+pub fn MastClipData_QueryGetData<S: Sys>(s: &S, o: u64, f: u64) -> Answer {
+    if f == 0 { return Ok(E_INVALIDARG); }
+    let own = s.r64(o + D_OBJECT)?;
+    if own != 0 { return invoke(s, own, 5, &[f]); }
+    Ok(match check(s, f)? { Ok(_) => S_OK, Err(e) => e })
+}
+pub fn MastClipData_GetCanonicalFormatEtc<S: Sys>(s: &S, _o: u64, f: u64, to: u64) -> Answer {
+    if f == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let from = s.span(f, FORMAT_SIZE, READ)?;
+    s.give(to, from, FORMAT_SIZE)?;
+    s.w64(to + 8, 0)?;
+    Ok(SAME_FORMAT)
+}
+pub fn MastClipData_SetData<S: Sys>(_s: &S, _o: u64, _f: u64, _medium: u64, _release: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastClipData_EnumFormatEtc<S: Sys>(s: &S, o: u64, direction: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if direction & 0xFFFFFFFF != 1 { return Ok(E_NOTIMPL); }
+    let own = s.r64(o + D_OBJECT)?;
+    if own != 0 { return invoke(s, own, 8, &[1, to]); }
+    if !open(s, 0)? { return Ok(CANT_OPEN); }
+    let list = scratch(s, FORMAT_SIZE * 80);
+    fill(list, 0, FORMAT_SIZE * 80);
+    let (mut n, mut f) = (0u64, EnumClipboardFormats(s, 0)?);
+    while f != 0 && n < 80 {
+        let at = list + FORMAT_SIZE * n;
+        poke16(at, f);
+        poke32(at + 16, 1);
+        poke32(at + 20, 0xFFFFFFFF);
+        poke32(at + 24, if natural(f) == MEMORY { MEMORY | STREAMED } else { natural(f) });
+        n += 1;
+        f = EnumClipboardFormats(s, f)?;
+    }
+    CloseClipboard(s)?;
+    let e = crate::enumerate::new_enum(s, (0x103, C0), crate::enumerate::FORMAT, FORMAT_SIZE, n, list);
+    s.w64(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastClipData_DAdvise<S: Sys>(_s: &S, _o: u64, _f: u64, _flags: u64, _sink: u64, _id: u64) -> Answer { Ok(NO_ADVISE) }
+pub fn MastClipData_DUnadvise<S: Sys>(_s: &S, _o: u64, _id: u64) -> Answer { Ok(NO_ADVISE) }
+pub fn MastClipData_EnumDAdvise<S: Sys>(_s: &S, _o: u64, _to: u64) -> Answer { Ok(NO_ADVISE) }
+/// Whether a data object has what an embedded object or a link is made from: S_OK for an embedded or linked source,
+/// OLE_S_STATIC for a picture.
+pub fn OleQueryCreateFromData<S: Sys>(s: &S, object: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    if has(s, object, &[b"Embed Source", b"Embedded Object", b"FileName"])? { return Ok(S_OK); }
+    let r = room(s, FORMAT_SIZE);
+    let mut found = false;
+    for f in [3u64, 8, 14, 2].iter() { put_format(s, r, *f, natural(*f))?; if invoke(s, object, 5, &[r])? == S_OK { found = true; } }
+    free(s, r);
+    Ok(if found { 0x00040001 } else { S_FALSE })
+}
+pub fn OleQueryLinkFromData<S: Sys>(s: &S, object: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    Ok(if has(s, object, &[b"Link Source", b"FileName"])? { S_OK } else { S_FALSE })
+}
+fn has<S: Sys>(s: &S, object: u64, names: &[&[u8]]) -> Result<bool, Fault> {
+    let (list, count) = formats_of(s, object)?;
+    for name in names.iter() {
+        let t = task_text(s, crate::own::ascii(s, *name));
+        let f = RegisterClipboardFormatW(s, t)?;
+        free(s, t);
+        for i in 0..count { if peek16(list + FORMAT_SIZE * i) == f & 0xFFFF { return Ok(true); } }
+    }
+    Ok(false)
+}

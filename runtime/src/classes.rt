@@ -1,0 +1,381 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! COM's classes: which object makes the objects of a CLSID. The program's own that it registered with
+//! CoRegisterClassObject come first, then Mast's own, see `com`, and then the DLL that the registry names, the user's
+//! classes before the machine's: `CLSID\{...}\InprocServer32`. A server in a process of its own isn't started.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, give_back, keep};
+use crate::state::*;
+
+const NOT_REGISTERED: u64 = 0x80040154;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_POINTER: u64 = 0x80004003;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+/// CO_E_DLLNOTFOUND and CO_E_ERRORINDLL.
+const NO_DLL: u64 = 0x800401F8;
+const BAD_DLL: u64 = 0x800401F9;
+/// CLSCTX_INPROC_SERVER, and with it INPROC_HANDLER, LOCAL_SERVER and REMOTE_SERVER.
+const INPROC: u64 = 1;
+
+/// One that the program registered: the next, its cookie, the class object, its context, its flags, and the CLSID.
+const NEXT: u64 = 0;
+const COOKIE: u64 = 8;
+const OBJECT: u64 = 16;
+const CONTEXT: u64 = 24;
+const FLAGS: u64 = 32;
+const CLASS: u64 = 40;
+const SIZE: u64 = 56;
+
+/// REGCLS_SUSPENDED of a registration's flags.
+const SUSPENDED: u64 = 4;
+
+fn method<S: Sys>(s: &S, o: u64, i: u64) -> Result<u64, Fault> { s.r64(s.r64(o)? + 8 * i) }
+fn add_ref<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> { s.call(method(s, o, 1)?, &[o]) }
+fn release<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> { s.call(method(s, o, 2)?, &[o]) }
+fn failed(r: u64) -> bool { r & 0x80000000 != 0 }
+
+/// The path of the DLL that the registry has for a class, with its variables' values, or empty.
+fn server<S: Sys>(s: &S, class: u64) -> Result<Wide, Fault> {
+    let mut b = Buffer::new(s);
+    b.ascii(b"CLSID\\");
+    crate::dragdrop::put_guid(s, &mut b, class)?;
+    b.ascii(b"\\InprocServer32");
+    let path = b.done();
+    for root in crate::bundles::CLASSES.iter() {
+        let Ok(classes) = crate::registry::open(s, 0, crate::own::ascii(s, *root)) else { continue; };
+        let Ok(key) = crate::registry::open(s, classes, path) else { continue; };
+        let v = crate::bundles::text_value(key, Wide { at: 0, count: 0 });
+        if v.count != 0 { return Ok(crate::k_base::expand(s, v)); }
+    }
+    Ok(Wide { at: 0, count: 0 })
+}
+
+/// The class object of a class, asked for an interface.
+fn class_object<S: Sys>(s: &S, class: u64, context: u64, iid: u64, to: u64) -> Answer {
+    let (a, b) = (s.r64(class)?, s.r64(class + 8)?);
+    let mut r = s.p(COM_CLASSES);
+    while r != 0 {
+        // A local server's object that makes many is there for its own process too.
+        let mut has = peek(r + CONTEXT);
+        if has & 4 != 0 && peek(r + FLAGS) & 3 == 1 { has |= INPROC; }
+        if peek(r + CLASS) == a && peek(r + CLASS + 8) == b && peek(r + FLAGS) & SUSPENDED == 0 && (context & 0xFFFF == 0 || has & context != 0) {
+            let o = peek(r + OBJECT);
+            // REGCLS_SINGLEUSE: it makes one object only.
+            if peek(r + FLAGS) & 3 == 0 { poke(r + CLASS, 0); poke(r + CLASS + 8, 0); }
+            return s.call(method(s, o, 0)?, &[o, iid, to]);
+        }
+        r = peek(r + NEXT);
+    }
+    if context & 0xFFFF != 0 && context & INPROC == 0 { return Ok(NOT_REGISTERED); }
+    if is_own(a, b) { return own_factory(s, (a, b), iid, to); }
+    let path = server(s, class)?;
+    if path.count == 0 { return Ok(NOT_REGISTERED); }
+    let base = crate::k_base::load_library(s, path, 8)?;
+    if base == 0 { return Ok(NO_DLL); }
+    let Some(m) = crate::module::at_base(s, base) else { return Ok(NO_DLL); };
+    let name = { let mut n = Buffer::new(s); n.text(b"DllGetClassObject"); n.ended() };
+    let Ok(get) = crate::module::by_name(s, m, name, 17, 0) else { return Ok(BAD_DLL); };
+    s.call(get, &[class, iid, to])
+}
+
+// Classes of Mast's own, besides those of `com`.
+
+/// Whether a class is one of ole32's: CLSID_StdGlobalInterfaceTable, the free-threaded marshaler, the standard
+/// marshaler or a moniker's; or one of oleaut32's, a font or a picture.
+fn is_own(a: u64, b: u64) -> bool {
+    b == crate::comobj::C0 && (a == 0x323 || a == 0x33A || a == 0x17 || crate::moniker::kind_of_class(a) != 0) || (a, b) == STDFONT || (a, b) == STDPICTURE
+}
+const STDFONT: (u64, u64) = (0x11CE8F910BE35203, 0x51B84B00AA00E39D);
+const STDPICTURE: (u64, u64) = (0x11CE8F910BE35204, 0x51B84B00AA00E39D);
+/// Their objects, or NOT_REGISTERED.
+fn create_own<S: Sys>(s: &S, class: (u64, u64), outer: u64, iid: u64, to: u64) -> Answer {
+    s.w64(to, 0)?;
+    let o = if class == crate::marshal::CLSID_FREE {
+        // The one that can be part of another object.
+        let r = crate::marshal::CoCreateFreeThreadedMarshaler(s, outer, to)?;
+        if outer != 0 || failed(r) { return Ok(r); }
+        let o = s.r64(to)?;
+        s.w64(to, 0)?;
+        o
+    } else if outer != 0 { return Ok(0x80040110); }
+    else if class.0 == 0x323 { crate::marshal::global_table(s) }
+    else if class.0 == 0x17 { let r = crate::marshal::CoGetStandardMarshal(s, 0, 0, 0, 0, 0, to)?; if failed(r) { return Ok(r); } let o = s.r64(to)?; s.w64(to, 0)?; o }
+    else if class == STDFONT { crate::olefont::standard(s)? } else if class == STDPICTURE { crate::picture::empty(s) }
+    else { let kind = crate::moniker::kind_of_class(class.0); if kind == 0 { return Ok(NOT_REGISTERED); } crate::moniker::blank(s, kind) };
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = crate::comobj::query_at(s, o, iid, to)?;
+    release(s, o)?;
+    Ok(r)
+}
+/// The class object of a class of Mast's own: its CLSID at 16.
+pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastFactory_CreateInstance", b"MastFactory_LockServer"];
+fn own_factory<S: Sys>(s: &S, class: (u64, u64), iid: u64, to: u64) -> Answer {
+    let o = crate::comobj::new(s, crate::comobj::OWN_FACTORY, 32);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    crate::comobj::put_guid(s, o + 16, class)?;
+    let r = crate::comobj::MastObject_QueryInterface(s, o, iid, to)?;
+    crate::comobj::MastObject_Release(s, o)?;
+    Ok(r)
+}
+/// The class object of a class of Mast's own by its CLSID, or CLASS_E_CLASSNOTAVAILABLE.
+pub fn own_class_object<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    let c = crate::comobj::guid(s, class)?;
+    if is_own(c.0, c.1) { own_factory(s, c, iid, to) } else { Ok(0x80040111) }
+}
+pub fn MastFactory_CreateInstance<S: Sys>(s: &S, o: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let class = crate::comobj::guid(s, o + 16)?;
+    if is_own(class.0, class.1) { return create_own(s, class, outer, iid, to); }
+    crate::com::create(s, o + 16, outer, iid, to)
+}
+pub fn MastFactory_LockServer<S: Sys>(_s: &S, _o: u64, _lock: u64) -> Answer { Ok(0) }
+
+/// Room of the guest's for `size` bytes, which `give_room` takes back: a call of the program's code writes there.
+fn room<S: Sys>(s: &S, size: u64) -> u64 { crate::process::guest_keep(s, size) }
+fn give_room<S: Sys>(s: &S, at: u64) { if at != 0 { crate::heap::free(s, s.p(HEAP), at); } }
+
+fn make<S: Sys>(s: &S, class: u64, outer: u64, context: u64, iid: u64, to: u64) -> Answer {
+    if class == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    if to == 0 { return Ok(E_POINTER); }
+    let own = crate::com::create(s, class, outer, iid, to)?;
+    if own != NOT_REGISTERED { return Ok(own); }
+    let (a, b) = (s.r64(class)?, s.r64(class + 8)?);
+    if is_own(a, b) { return create_own(s, (a, b), outer, iid, to); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 24)?;
+    // IID_IClassFactory.
+    s.w64(r + 8, 1)?;
+    s.w64(r + 16, 0x46000000000000C0)?;
+    let mut answer = class_object(s, class, context, r + 8, r)? & 0xFFFFFFFF;
+    let factory = s.r64(r)?;
+    if !failed(answer) {
+        if factory == 0 { answer = BAD_DLL; } else {
+            answer = s.call(method(s, factory, 3)?, &[factory, outer, iid, to])? & 0xFFFFFFFF;
+            release(s, factory)?;
+        }
+    }
+    give_room(s, r);
+    Ok(answer)
+}
+
+/// Partial: a server in a process of its own, a class of another computer's and an apartment of its own aren't made.
+pub fn CoCreateInstance<S: Sys>(s: &S, class: u64, outer: u64, context: u64, iid: u64, to: u64) -> Answer { make(s, class, outer, context, iid, to) }
+/// CoCreateInstanceEx(class, outer, context, server, count, MULTI_QI: iid, interface, result). Partial as CoCreateInstance.
+pub fn CoCreateInstanceEx<S: Sys>(s: &S, class: u64, outer: u64, context: u64, _server: u64, count: u64, list: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if count == 0 || list == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 24)?;
+    // IID_IUnknown.
+    s.w64(r + 16, 0x46000000000000C0)?;
+    let made = make(s, class, outer, context, r + 8, r)?;
+    let o = s.r64(r)?;
+    give_room(s, r);
+    let mut there = 0u64;
+    for i in 0..count {
+        let q = list + 24 * i;
+        s.w64(q + 8, 0)?;
+        let got = if failed(made) || o == 0 { made } else { s.call(method(s, o, 0)?, &[o, s.r64(q)?, q + 8])? };
+        s.w32(q + 16, got)?;
+        if !failed(got) { there += 1; }
+    }
+    if failed(made) || o == 0 { return Ok(made); }
+    release(s, o)?;
+    // E_NOINTERFACE, S_OK, or CO_S_NOTALLINTERFACES.
+    Ok(if there == 0 { 0x80004002 } else if there == count { 0 } else { 0x00080012 })
+}
+/// Partial as CoCreateInstance.
+pub fn CoGetClassObject<S: Sys>(s: &S, class: u64, context: u64, _server: u64, iid: u64, to: u64) -> Answer {
+    if class == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    class_object(s, class, context, iid, to)
+}
+/// Partial: other processes don't see it, as nothing starts a server.
+pub fn CoRegisterClassObject<S: Sys>(s: &S, class: u64, object: u64, context: u64, flags: u64, cookie: u64) -> Answer {
+    if class == 0 || object == 0 || cookie == 0 { return Ok(E_INVALIDARG); }
+    let (a, b) = (s.r64(class)?, s.r64(class + 8)?);
+    add_ref(s, object)?;
+    let number = s.p(CLASS_COOKIE) + 1;
+    s.set_p(CLASS_COOKIE, number);
+    let r = keep(SIZE);
+    poke(r + COOKIE, number);
+    poke(r + OBJECT, object);
+    poke(r + CONTEXT, context & 0xFFFFFFFF);
+    poke(r + FLAGS, flags & 0xFFFFFFFF);
+    poke(r + CLASS, a);
+    poke(r + CLASS + 8, b);
+    poke(r + NEXT, s.p(COM_CLASSES));
+    s.set_p(COM_CLASSES, r);
+    s.w32(cookie, number)?;
+    Ok(0)
+}
+pub fn CoRevokeClassObject<S: Sys>(s: &S, cookie: u64) -> Answer {
+    let mut at = s.t(PROCESS) + COM_CLASSES;
+    while peek(at) != 0 {
+        let r = peek(at);
+        if peek(r + COOKIE) == cookie & 0xFFFFFFFF {
+            poke(at, peek(r + NEXT));
+            let o = peek(r + OBJECT);
+            give_back(r);
+            release(s, o)?;
+            return Ok(0);
+        }
+        at = r + NEXT;
+    }
+    Ok(E_INVALIDARG)
+}
+fn suspend<S: Sys>(s: &S, on: bool) {
+    let mut r = s.p(COM_CLASSES);
+    while r != 0 { let f = peek(r + FLAGS); poke(r + FLAGS, if on { f | SUSPENDED } else { f & !SUSPENDED }); r = peek(r + NEXT); }
+}
+pub fn CoResumeClassObjects<S: Sys>(s: &S) -> Answer { suspend(s, false); Ok(0) }
+pub fn CoSuspendClassObjects<S: Sys>(s: &S) -> Answer { suspend(s, true); Ok(0) }
+/// A server's count of its objects: with the last its class objects are suspended.
+pub fn CoAddRefServerProcess<S: Sys>(s: &S) -> Answer {
+    let c = crate::comobj::record(s) + crate::apartment::C_SERVER;
+    poke(c, peek(c) + 1);
+    Ok(peek(c) & 0xFFFFFFFF)
+}
+pub fn CoReleaseServerProcess<S: Sys>(s: &S) -> Answer {
+    let c = crate::comobj::record(s) + crate::apartment::C_SERVER;
+    if peek(c) != 0 { poke(c, peek(c) - 1); }
+    if peek(c) == 0 { suspend(s, true); }
+    Ok(peek(c) & 0xFFFFFFFF)
+}
+/// As CoCreateInstanceEx, for the app's own classes.
+pub fn CoCreateInstanceFromApp<S: Sys>(s: &S, class: u64, outer: u64, context: u64, reserved: u64, count: u64, list: u64) -> Answer { CoCreateInstanceEx(s, class, outer, context, reserved, count, list) }
+/// Partial: a DLL that is done stays loaded.
+pub fn CoFreeUnusedLibraries<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn CoFreeUnusedLibrariesEx<S: Sys>(_s: &S, _delay: u64, _reserved: u64) -> Answer { Ok(0) }
+
+// PROPVARIANT: 24 bytes, its type in the first two and its value from byte 8.
+
+const VT_VECTOR: u64 = 0x1000;
+const VT_ARRAY: u64 = 0x2000;
+const VT_BYREF: u64 = 0x4000;
+const VT_VARIANT: u64 = 12;
+const STG_E_INVALIDPARAMETER: u64 = 0x80030057;
+
+/// How a value of a type is kept: its size in a vector, 0 for a type that a PROPVARIANT can't have.
+pub fn element(kind: u64) -> u64 {
+    match kind {
+        16 | 17 => 1,
+        2 | 11 | 18 => 2,
+        3 | 4 | 10 | 19 | 22 | 23 | 25 => 4,
+        5 | 6 | 7 | 20 | 21 | 64 | 8 | 30 | 31 | 9 | 13 | 66 | 67 | 68 | 69 | 73 | 71 => 8,
+        72 | 14 | 65 | 70 => 16,
+        12 => 24,
+        _ => 0,
+    }
+}
+/// VT_EMPTY and VT_NULL have no value.
+fn known(kind: u64) -> bool { kind < 2 || (element(kind) != 0 && kind != VT_VARIANT) }
+/// Lets go of what a value at `at` of a type has. `alone` is one of a PROPVARIANT, where a CLSID is behind a pointer.
+fn clear_value<S: Sys>(s: &S, kind: u64, at: u64, alone: bool) -> Result<(), Fault> {
+    match kind {
+        8 => { let b = s.r64(at)?; crate::ole::SysFreeString(s, b)?; }
+        30 | 31 => { let p = s.r64(at)?; give_room(s, p); }
+        72 => if alone { let p = s.r64(at)?; give_room(s, p); },
+        // A size and a pointer.
+        65 | 70 => { let p = s.r64(at + 8)?; give_room(s, p); }
+        9 | 13 | 66 | 67 | 68 | 69 => { let o = s.r64(at)?; if o != 0 { release(s, o)?; } }
+        // CLIPDATA: its size, its format, and the data at 8.
+        71 => { let c = s.r64(at)?; if c != 0 { let d = s.r64(c + 8)?; give_room(s, d); give_room(s, c); } }
+        // VERSIONEDSTREAM: a GUID and the stream.
+        73 => { let c = s.r64(at)?; if c != 0 { let o = s.r64(c + 16)?; if o != 0 { release(s, o)?; } give_room(s, c); } }
+        12 => { PropVariantClear(s, at)?; }
+        _ => {}
+    }
+    Ok(())
+}
+pub fn PropVariantClear<S: Sys>(s: &S, v: u64) -> Answer {
+    if v == 0 { return Ok(0); }
+    s.span(v, 24, WRITE)?;
+    let kind = s.r16(v)?;
+    let of = kind & 0xFFF;
+    if kind & VT_BYREF != 0 { s.clear(v, 24)?; return Ok(0); }
+    if kind & VT_ARRAY != 0 { let a = s.r64(v + 8)?; s.clear(v, 24)?; return crate::safearray::SafeArrayDestroy(s, a); }
+    if kind & VT_VECTOR != 0 {
+        let (count, list) = (s.r32(v + 8)?, s.r64(v + 16)?);
+        if element(of) == 0 { return Ok(STG_E_INVALIDPARAMETER); }
+        if list != 0 { for i in 0..count { clear_value(s, of, list + element(of) * i, false)?; } }
+        give_room(s, list);
+    } else {
+        if !known(kind) { return Ok(STG_E_INVALIDPARAMETER); }
+        clear_value(s, kind, v + 8, true)?;
+    }
+    s.clear(v, 24)?;
+    Ok(0)
+}
+fn copy_of<S: Sys>(s: &S, from: u64, size: u64) -> Result<u64, Fault> {
+    if from == 0 { return Ok(0); }
+    let to = room(s, size);
+    if to != 0 && size != 0 { copy(s.span(to, size, WRITE)?, s.span(from, size, READ)?, size); }
+    Ok(to)
+}
+/// Makes a value that was copied bit by bit the copy's own. False without memory, and then nothing is owned.
+fn own_value<S: Sys>(s: &S, kind: u64, at: u64, alone: bool) -> Result<bool, Fault> {
+    let place = if kind == 65 || kind == 70 { at + 8 } else { at };
+    let p = if element(kind) >= 8 { s.r64(place)? } else { 0 };
+    if p == 0 { return Ok(true); }
+    let new = match kind {
+        8 => crate::ole::SysAllocStringByteLen(s, p, crate::ole::SysStringByteLen(s, p)?)?,
+        30 => copy_of(s, p, s.length(p, 1)? + 1)?,
+        31 => copy_of(s, p, 2 * s.length(p, 2)? + 2)?,
+        72 => if alone { copy_of(s, p, 16)? } else { return Ok(true); },
+        65 | 70 => copy_of(s, p, s.r32(at)?)?,
+        9 | 13 | 66 | 67 | 68 | 69 => { add_ref(s, p)?; p }
+        71 => {
+            let c = copy_of(s, p, 16)?;
+            if c != 0 { let size = s.r32(p)?; let d = copy_of(s, s.r64(p + 8)?, if size > 4 { size - 4 } else { 0 })?; s.w64(c + 8, d)?; }
+            c
+        }
+        73 => { let c = copy_of(s, p, 24)?; if c != 0 { let o = s.r64(p + 16)?; if o != 0 { add_ref(s, o)?; } } c }
+        12 => {
+            let from = room(s, 24);
+            if from == 0 { s.clear(at, 24)?; return Ok(false); }
+            s.give(from, s.span(at, 24, READ)?, 24)?;
+            s.clear(at, 24)?;
+            let r = PropVariantCopy(s, at, from)?;
+            give_room(s, from);
+            return Ok(!failed(r));
+        }
+        _ => return Ok(true),
+    };
+    s.w64(place, new)?;
+    Ok(new != 0)
+}
+pub fn PropVariantCopy<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(STG_E_INVALIDPARAMETER); }
+    s.span(to, 24, WRITE)?;
+    let kind = s.r16(from)?;
+    let of = kind & 0xFFF;
+    if kind & VT_BYREF == 0 && kind & VT_ARRAY == 0 && (if kind & VT_VECTOR != 0 { element(of) == 0 } else { !known(kind) }) { return Ok(STG_E_INVALIDPARAMETER); }
+    s.give(to, s.span(from, 24, READ)?, 24)?;
+    if kind & VT_BYREF != 0 { return Ok(0); }
+    if kind & VT_ARRAY != 0 {
+        s.w64(to + 8, 0)?;
+        let r = crate::safearray::SafeArrayCopy(s, s.r64(from + 8)?, to + 8)?;
+        if failed(r) { s.clear(to, 24)?; }
+        return Ok(r);
+    }
+    let mut whole = true;
+    if kind & VT_VECTOR != 0 {
+        let (count, list, each) = (s.r32(from + 8)?, s.r64(from + 16)?, element(of));
+        let new = copy_of(s, list, each * count)?;
+        s.w64(to + 16, new)?;
+        whole = new != 0 || list == 0;
+        if new != 0 { for i in 0..count { if !own_value(s, of, new + each * i, false)? { whole = false; } } }
+    } else { whole = own_value(s, kind, to + 8, true)?; }
+    if !whole { s.clear(to, 24)?; return Ok(E_OUTOFMEMORY); }
+    Ok(0)
+}
+pub fn FreePropVariantArray<S: Sys>(s: &S, count: u64, list: u64) -> Answer {
+    if list == 0 { return Ok(E_INVALIDARG); }
+    for i in 0..(count & 0xFFFFFFFF) { PropVariantClear(s, list + 24 * i)?; }
+    Ok(0)
+}

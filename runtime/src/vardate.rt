@@ -1,0 +1,276 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Automation's dates: a double of days since 30 December 1899, whose fraction is the time of the day also for a
+//! day before then ([MS-OAUT] 2.2.25). Texts of them are read and written as the en-US locale has them.
+
+use crate::comobj::{E_INVALIDARG, S_OK};
+use crate::effects::*;
+use crate::k_text::{date, days};
+use crate::own::{Buffer, Wide, lower, scratch};
+use crate::state::*;
+
+/// 30 December 1899 in days from 1 January 1601.
+const START: i64 = 109205;
+/// 400 years, by which a date before 1601 is moved for the calendar.
+const ERA: i64 = 146097;
+const TIME_ONLY: u64 = 1;
+const DATE_ONLY: u64 = 2;
+
+/// Year, month, day, day of the week, then hours, minutes, seconds and milliseconds.
+#[derive(Clone, Copy)]
+pub struct Moment { pub year: u64, pub month: u64, pub day: u64, pub week: u64, pub hour: u64, pub minute: u64, pub second: u64, pub ms: u64 }
+
+pub fn leap(year: u64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+pub fn month_days(year: u64, month: u64) -> u64 { match month { 2 => if leap(year) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 } }
+
+/// The moment of a date, to the second, or to the millisecond.
+pub fn moment(v: f64, fine: bool) -> Option<Moment> {
+    if !(v > -657435.0 && v < 2958466.0) { return None; }
+    let mut day = v as i64;
+    let part = v - (day as f64);
+    let part = if part < 0.0 { 0.0 - part } else { part };
+    let mut ms = (part * 86400000.0 + 0.5) as u64;
+    if !fine { ms = (ms + 500) / 1000 * 1000; }
+    if ms >= 86400000 { ms -= 86400000; day += 1; }
+    let (year, month, d, week) = date((day + START + ERA * 4) as u64);
+    Some(Moment { year: year - 1600, month, day: d, week, hour: ms / 3600000, minute: ms / 60000 % 60, second: ms / 1000 % 60, ms: ms % 1000 })
+}
+/// The date of a day, which may have more or fewer days and months than there are.
+pub fn day_number(year: u64, month: u64, day: u64) -> f64 { (days(year + 1600, month, day) as i64 - ERA * 4 - START) as f64 }
+pub fn with_time(day: f64, seconds: f64) -> f64 { let part = seconds / 86400.0; if day < 0.0 { day - part } else { day + part } }
+pub fn of_moment(m: &Moment) -> Option<f64> {
+    if m.year < 100 || m.year > 9999 || m.month < 1 || m.month > 12 || m.day < 1 || m.day > month_days(m.year, m.month) || m.hour > 23 || m.minute > 59 || m.second > 59 { return None; }
+    Some(with_time(day_number(m.year, m.month, m.day), (m.hour * 3600 + m.minute * 60 + m.second) as f64 + (m.ms as f64) / 1000.0))
+}
+
+fn two<S: Sys>(b: &mut Buffer<S>, v: u64) { b.unit(48 + v / 10); b.unit(48 + v % 10); }
+/// "M/d/yyyy h:mm:ss tt": the date alone at midnight, and the time alone on the first day.
+pub fn put<S: Sys>(b: &mut Buffer<S>, v: f64, flags: u64) -> bool {
+    let Some(m) = moment(v, false) else { return false; };
+    let whole = v as i64;
+    let has_time = m.hour + m.minute + m.second != 0;
+    let first_day = m.year == 1899 && m.month == 12 && m.day == 30;
+    let show_date = flags & TIME_ONLY == 0 && (!first_day || flags & DATE_ONLY != 0);
+    let show_time = flags & DATE_ONLY == 0 && (has_time || flags & TIME_ONLY != 0 || (first_day && whole == 0));
+    if show_date { b.number(m.month, true); b.unit(47); b.number(m.day, true); b.unit(47); b.number(m.year, true); }
+    if show_date && show_time { b.unit(32); }
+    if show_time {
+        b.number(if m.hour % 12 == 0 { 12 } else { m.hour % 12 }, true);
+        b.unit(58);
+        two(b, m.minute);
+        b.unit(58);
+        two(b, m.second);
+        b.ascii(if m.hour < 12 { b" AM" } else { b" PM" });
+    }
+    true
+}
+
+// Reading.
+
+fn letter(u: u64) -> bool { (u | 32) >= 97 && (u | 32) <= 122 }
+/// A month's number by its name or its first three letters, or 0.
+fn month_word(w: Wide) -> u64 {
+    if w.count < 3 { return 0; }
+    for i in 0..12u64 {
+        let name = crate::k_text::month_name(i);
+        if w.count != 3 && w.count != name.len() as u64 { continue; }
+        let mut same = true;
+        for k in 0..w.count { if lower(w.get(k)) != lower(name[k as usize] as u64) { same = false; } }
+        if same { return i + 1; }
+    }
+    0
+}
+fn is_day_word(w: Wide) -> bool {
+    if w.count < 3 { return false; }
+    for i in 0..7u64 {
+        let name = crate::k_text::day_name(i);
+        if w.count != 3 && w.count != name.len() as u64 { continue; }
+        let mut same = true;
+        for k in 0..w.count { if lower(w.get(k)) != lower(name[k as usize] as u64) { same = false; } }
+        if same { return true; }
+    }
+    false
+}
+/// Two digits of a year are of 1930 to 2029.
+fn full_year(y: u64, digits: u64) -> u64 { if digits > 2 { y } else if y < 30 { 2000 + y } else { 1900 + y } }
+/// A date, a time, or both, in the forms that en-US has: 1/2/2003, 2003-01-02, 2 January 2003, January 2, 2003,
+/// 13:14:15, 1:14 PM and 1 PM. Partial: one that breaks the order of the locale is tried in the other order only for
+/// a day above 12.
+pub fn parse<S: Sys>(s: &S, w: Wide, flags: u64) -> Option<f64> {
+    // The numbers of the date, and how many digits each had.
+    let n = scratch(s, 64);
+    let (mut count, mut named, mut named_at, mut i) = (0u64, 0u64, 0u64, 0u64);
+    let mut time: Option<u64> = None;
+    let mut half = 0u64;
+    let mut last_number: Option<u64> = None;
+    while i < w.count {
+        let u = w.get(i);
+        if u >= 48 && u <= 57 {
+            let start = i;
+            let mut v = 0u64;
+            while w.get(i) >= 48 && w.get(i) <= 57 { if v < 100000 { v = v * 10 + w.get(i) - 48; } i += 1; }
+            if w.get(i) == 58 {
+                if time.is_some() { return None; }
+                let (t, next) = clock(w, i, v)?;
+                time = Some(t);
+                i = next;
+                last_number = None;
+                continue;
+            }
+            if count == 3 { if last_number.is_none() && time.is_none() { last_number = Some(v); if half != 0 { return None; } continue; } return None; }
+            poke(n + 16 * count, v);
+            poke(n + 16 * count + 8, i - start);
+            count += 1;
+            last_number = Some(v);
+        } else if letter(u) {
+            let start = i;
+            while letter(w.get(i)) { i += 1; }
+            let word = w.from(start).first(i - start);
+            let first = lower(word.get(0));
+            if (word.count == 1 || (word.count == 2 && lower(word.get(1)) == 109)) && (first == 97 || first == 112) {
+                if half != 0 { return None; }
+                half = if first == 97 { 1 } else { 2 };
+                if time.is_none() {
+                    // "1 PM": the number before was an hour.
+                    let h = last_number?;
+                    if h > 12 { return None; }
+                    time = Some(h * 3600);
+                    if count > 0 && peek(n + 16 * (count - 1)) == h { count -= 1; }
+                }
+                continue;
+            }
+            let m = month_word(word);
+            if m != 0 { if named != 0 { return None; } named = m; named_at = count; } else if !is_day_word(word) { return None; }
+        } else {
+            if u != 32 && u != 47 && u != 45 && u != 44 && u != 46 && u != 9 { return None; }
+            i += 1;
+        }
+    }
+    let mut seconds = match time { Some(t) => t, None => 0 };
+    if half != 0 {
+        let h = seconds / 3600;
+        if h > 12 || h == 0 { return None; }
+        seconds = seconds % 3600 + 3600 * (h % 12 + if half == 2 { 12 } else { 0 });
+    }
+    if count == 0 && named == 0 { return if time.is_none() { None } else { Some(if flags & DATE_ONLY != 0 { 0.0 } else { (seconds as f64) / 86400.0 }) }; }
+    let (year, month, day) = arrange(s, n, count, named, named_at)?;
+    if year < 100 || year > 9999 || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return None; }
+    let d = if flags & TIME_ONLY != 0 { 0.0 } else { day_number(year, month, day) };
+    Some(if flags & DATE_ONLY != 0 { d } else { with_time(d, seconds as f64) })
+}
+/// A time from its hour, whose colon is at `at`: its seconds, and where it ends.
+fn clock(w: Wide, at: u64, hour: u64) -> Option<(u64, u64)> {
+    let (mut i, mut total, mut part) = (at, hour * 3600, 0u64);
+    if hour > 23 { return None; }
+    while w.get(i) == 58 && part < 2 {
+        i += 1;
+        let start = i;
+        let mut v = 0u64;
+        while w.get(i) >= 48 && w.get(i) <= 57 && i < start + 3 { v = v * 10 + w.get(i) - 48; i += 1; }
+        if i == start || v > 59 { return None; }
+        total += if part == 0 { 60 * v } else { v };
+        part += 1;
+    }
+    Some((total, i))
+}
+fn this_year<S: Sys>(s: &S) -> u64 { date(crate::k_text::local_now(s) / 864000000000).0 }
+/// Year, month and day from the numbers and a month's name.
+fn arrange<S: Sys>(s: &S, n: u64, count: u64, named: u64, named_at: u64) -> Option<(u64, u64, u64)> {
+    let (a, b, c) = (peek(n), peek(n + 16), peek(n + 32));
+    let (da, db, dc) = (peek(n + 8), peek(n + 24), peek(n + 40));
+    if named != 0 {
+        return match count {
+            1 => if a > 31 || da > 2 { Some((full_year(a, da), named, 1)) } else { Some((this_year(s), named, a)) },
+            2 => if da > 2 || a > 31 { Some((full_year(a, da), named, b)) } else { Some((full_year(b, db), named, a)) },
+            _ => { let _ = named_at; None }
+        };
+    }
+    match count {
+        2 => if da > 2 { Some((a, b, 1)) } else if db > 2 || b > 31 { Some((full_year(b, db), a, 1)) } else if a > 12 { Some((this_year(s), b, a)) } else { Some((this_year(s), a, b)) },
+        3 => if da > 2 || a > 31 { Some((full_year(a, da), b, c)) } else if a > 12 { Some((full_year(c, dc), b, a)) } else { Some((full_year(c, dc), a, b)) },
+        _ => None,
+    }
+}
+
+// SYSTEMTIMEs, MS-DOS dates and UDATEs.
+
+fn read_system(p: u64) -> Moment { Moment { year: peek16(p), month: peek16(p + 2), week: peek16(p + 4), day: peek16(p + 6), hour: peek16(p + 8), minute: peek16(p + 10), second: peek16(p + 12), ms: peek16(p + 14) } }
+fn write_system(p: u64, m: &Moment) {
+    poke16(p, m.year);
+    poke16(p + 2, m.month);
+    poke16(p + 4, m.week);
+    poke16(p + 6, m.day);
+    poke16(p + 8, m.hour);
+    poke16(p + 10, m.minute);
+    poke16(p + 12, m.second);
+    poke16(p + 14, m.ms);
+}
+/// Milliseconds are left out, as the page says.
+pub fn SystemTimeToVariantTime<S: Sys>(s: &S, from: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(0); }
+    let mut m = read_system(s.span(from, 16, READ)?);
+    m.ms = 0;
+    m.year = if m.year < 30 { m.year + 2000 } else if m.year < 100 { m.year + 1900 } else { m.year };
+    let Some(v) = of_moment(&m) else { return Ok(0); };
+    s.w64(to, v.to_bits())?;
+    Ok(1)
+}
+pub fn VariantTimeToSystemTime<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(0); }
+    let Some(m) = moment(f64::from_bits(v), false) else { return Ok(0); };
+    write_system(s.span(to, 16, WRITE)?, &m);
+    Ok(1)
+}
+pub fn DosDateTimeToVariantTime<S: Sys>(s: &S, day: u64, time: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(0); }
+    let m = Moment { year: 1980 + ((day >> 9) & 0x7F), month: (day >> 5) & 15, day: day & 31, week: 0, hour: (time >> 11) & 31, minute: (time >> 5) & 63, second: 2 * (time & 31), ms: 0 };
+    let Some(v) = of_moment(&m) else { return Ok(0); };
+    s.w64(to, v.to_bits())?;
+    Ok(1)
+}
+pub fn VariantTimeToDosDateTime<S: Sys>(s: &S, v: u64, day: u64, time: u64) -> Answer {
+    if day == 0 || time == 0 { return Ok(0); }
+    let Some(m) = moment(f64::from_bits(v), false) else { return Ok(0); };
+    if m.year < 1980 || m.year > 2099 { return Ok(0); }
+    s.w16(day, ((m.year - 1980) << 9) | (m.month << 5) | m.day)?;
+    s.w16(time, (m.hour << 11) | (m.minute << 5) | (m.second / 2))?;
+    Ok(1)
+}
+/// UDATE: a SYSTEMTIME and the day of the year at 16.
+pub fn VarUdateFromDate<S: Sys>(s: &S, v: u64, _flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let Some(m) = moment(f64::from_bits(v), true) else { return Ok(E_INVALIDARG); };
+    let p = s.span(to, 18, WRITE)?;
+    write_system(p, &m);
+    poke16(p + 16, (day_number(m.year, m.month, m.day) - day_number(m.year, 1, 1)) as u64 + 1);
+    Ok(S_OK)
+}
+/// Months, days, hours and so on beyond their range move the ones above them, unless VAR_VALIDDATE, 4, asks for a
+/// date that is one.
+pub fn VarDateFromUdateEx<S: Sys>(s: &S, from: u64, _locale: u64, flags: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let m = read_system(s.span(from, 18, READ)?);
+    let number = |v: u64| -> i64 { if v & 0x8000 != 0 { v as i64 - 65536 } else { v as i64 } };
+    if flags & 4 != 0 {
+        let Some(v) = of_moment(&m) else { return Ok(E_INVALIDARG); };
+        s.w64(to, v.to_bits())?;
+        return Ok(S_OK);
+    }
+    let y = number(m.year);
+    let y = if y >= 0 && y < 30 { y + 2000 } else if y >= 30 && y < 100 { y + 1900 } else { y };
+    // Months from the year 0, floored.
+    let months = y * 12 + number(m.month) - 1;
+    if months < 1200 || months >= 120000 { return Ok(E_INVALIDARG); }
+    let day = day_number((months / 12) as u64, (months % 12) as u64 + 1, 1) as i64 + number(m.day) - 1;
+    let seconds = number(m.hour) * 3600 + number(m.minute) * 60 + number(m.second);
+    let more = if seconds < 0 { 0 - (86399 - seconds) / 86400 } else { seconds / 86400 };
+    let v = if flags & TIME_ONLY != 0 { 0.0 } else { (day + more) as f64 };
+    let v = if flags & DATE_ONLY != 0 { v } else { with_time(v, (seconds - more * 86400) as f64) };
+    if !(v > -657435.0 && v < 2958466.0) { return Ok(E_INVALIDARG); }
+    s.w64(to, v.to_bits())?;
+    Ok(S_OK)
+}
+pub fn VarDateFromUdate<S: Sys>(s: &S, from: u64, flags: u64, to: u64) -> Answer { VarDateFromUdateEx(s, from, 0x409, flags, to) }
+/// en-US has no other names for its months.
+pub fn GetAltMonthNames<S: Sys>(s: &S, _locale: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w64(to, 0)?; Ok(S_OK) }

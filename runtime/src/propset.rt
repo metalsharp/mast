@@ -1,0 +1,819 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Property sets in storages and streams: IPropertySetStorage and IPropertyStorage, whose bytes are those of
+//! [MS-OLEPS]. A set is read whole when it is opened, and written whole when it is committed or its last reference
+//! goes.
+//!
+//! Partial: values that are streams, storages or safe arrays aren't kept, and a set that was opened with
+//! STGM_TRANSACTED differs from another only in that it isn't written as it goes.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide, same};
+use crate::state::*;
+use crate::storage::{STG_E_ACCESSDENIED, STG_E_FILENOTFOUND};
+
+const STG_E_INVALIDPARAMETER: u64 = 0x80030057;
+const STG_E_INVALIDPOINTER: u64 = 0x80030009;
+const STG_E_CORRUPT: u64 = 0x80030109;
+const STG_E_INVALIDNAME: u64 = 0x800300FC;
+
+const SUMMARY: (u64, u64) = (0x10684FF9F29F85E0, 0xD9B3272B000891AB);
+const DOCUMENT: (u64, u64) = (0x101B2E9CD5CDD502, 0xAEF92C2B00089793);
+const USER: (u64, u64) = (0x101B2E9CD5CDD505, 0xAEF92C2B00089793);
+
+// PROPSETFLAG_.
+const NONSIMPLE: u64 = 1;
+const ANSI: u64 = 2;
+const CASE: u64 = 8;
+const UNICODE_PAGE: u64 = 1200;
+
+pub const SETS_METHODS: [&[u8]; 4] = [b"MastSets_Create", b"MastSets_Open", b"MastSets_Delete", b"MastSets_Enum"];
+pub const METHODS: [&[u8]; 12] = [
+    b"MastSet_ReadMultiple", b"MastSet_WriteMultiple", b"MastSet_DeleteMultiple", b"MastSet_ReadPropertyNames",
+    b"MastSet_WritePropertyNames", b"MastSet_DeletePropertyNames", b"MastSet_Commit", b"MastSet_Revert",
+    b"MastSet_Enum", b"MastSet_SetTimes", b"MastSet_SetClass", b"MastSet_Stat",
+];
+
+// A set: its stream, the storage around it if it isn't simple, its format and class, its flags and mode, the code
+// page and language of its text, its properties, whether it has to be written, and whether it is the second section
+// of its stream, as only the user's properties of a document are.
+const G_STREAM: u64 = 16;
+const G_STORAGE: u64 = 24;
+const G_FORMAT: u64 = 32;
+const G_CLASS: u64 = 48;
+const G_FLAGS: u64 = 64;
+const G_MODE: u64 = 72;
+const G_PAGE: u64 = 80;
+const G_LOCALE: u64 = 88;
+const G_FIRST: u64 = 96;
+const G_DIRTY: u64 = 104;
+const G_SECOND: u64 = 112;
+const G_SIZE: u64 = 120;
+/// Of a PROP_SETS: the storage that it is on.
+const T_STORAGE: u64 = 16;
+
+// A property: the next, its number, its name or none, and its value, a PROPVARIANT in the guest's memory, or 0 for
+// one that has a name alone.
+const P_NEXT: u64 = 0;
+const P_ID: u64 = 8;
+const P_NAME: u64 = 16;
+const P_UNITS: u64 = 24;
+const P_VALUE: u64 = 32;
+const P_SIZE: u64 = 40;
+
+// Names.
+
+/// The name of the stream or storage that has a set: 5 and then a name of its own, or 26 digits of base 32.
+fn name_of<S: Sys>(s: &S, format: (u64, u64)) -> Wide {
+    let mut b = Buffer::new(s);
+    b.unit(5);
+    if format == SUMMARY { b.ascii(b"SummaryInformation"); return b.done(); }
+    if format == DOCUMENT || format == USER { b.ascii(b"DocumentSummaryInformation"); return b.done(); }
+    let digits = b"abcdefghijklmnopqrstuvwxyz012345";
+    for i in 0..26u64 {
+        let at = 5 * i;
+        let v = if at >= 64 { format.1 >> ((at - 64) as u32) } else if at > 59 { format.0 >> (at as u32) | format.1 << ((64 - at) as u32) } else { format.0 >> (at as u32) };
+        b.unit(digits[(v & 31) as usize] as u64);
+    }
+    b.done()
+}
+fn format_of(w: Wide) -> Option<(u64, u64)> {
+    if w.count < 2 || w.get(0) != 5 { return None; }
+    let rest = w.from(1);
+    if rest.is(b"SummaryInformation") { return Some(SUMMARY); }
+    if rest.is(b"DocumentSummaryInformation") { return Some(DOCUMENT); }
+    if rest.count != 26 { return None; }
+    let (mut a, mut b) = (0u64, 0u64);
+    for i in 0..26u64 {
+        let c = crate::own::lower(rest.get(i));
+        let v = if c >= 97 && c <= 122 { c - 97 } else if c >= 48 && c <= 53 { c - 48 + 26 } else { return None; };
+        let at = 5 * i;
+        if at < 64 { a |= v << (at as u32); }
+        if at > 59 && at < 64 { b |= v >> ((64 - at) as u32); }
+        if at >= 64 { b |= v << ((at - 64) as u32); }
+    }
+    Some((a, b))
+}
+pub fn FmtIdToPropStgName<S: Sys>(s: &S, format: u64, to: u64) -> Answer {
+    if format == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let w = name_of(s, guid(s, format)?);
+    s.give_wide(to, w)?;
+    Ok(S_OK)
+}
+pub fn PropStgNameToFmtId<S: Sys>(s: &S, name: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    match format_of(s.wide(name)?) { Some(g) => { put_guid(s, to, g)?; Ok(S_OK) } None => Ok(STG_E_INVALIDNAME) }
+}
+
+// Values as bytes.
+
+fn align<S: Sys>(b: &mut Buffer<S>) { while b.size & 3 != 0 { b.byte(0); } }
+/// How many bytes a value of a type without a length is, or 0.
+fn plain(kind: u64) -> u64 { match kind { 16 | 17 => 1, 2 | 11 | 18 => 2, 3 | 4 | 10 | 19 | 22 | 23 => 4, 5 | 6 | 7 | 20 | 21 | 64 => 8, 72 => 16, _ => 0 } }
+fn page_text<S: Sys>(s: &S, b: &mut Buffer<S>, w: Wide, page: u64) {
+    if page == UNICODE_PAGE { b.u32(2 * w.count + 2); b.wide(w); b.unit(0); }
+    else { let n = crate::text::narrow(s, page, w, 63); b.u32(n.1 + 1); b.bytes(n.0, n.1); b.byte(0); }
+}
+/// Writes the value of a type that is at `at` as an element is. False for one that a set can't have.
+fn put_value<S: Sys>(s: &S, b: &mut Buffer<S>, kind: u64, at: u64, page: u64) -> Result<bool, Fault> {
+    let n = plain(kind);
+    if n != 0 { b.bytes(s.span(at, n, READ)?, n); return Ok(true); }
+    match kind {
+        8 => { let p = s.r64(at)?; let w = if p == 0 { Wide { at: 0, count: 0 } } else { s.units(p, crate::ole::SysStringLen(s, p)?)? }; page_text(s, b, w, page); }
+        30 => {
+            let p = s.r64(at)?;
+            let n = if p == 0 { 0 } else { s.length(p, 1)? };
+            let from = if n == 0 { 0 } else { s.span(p, n, READ)? };
+            if page == UNICODE_PAGE { let w = crate::text::widen(s, crate::text::real_page(0), from, n).0; page_text(s, b, w, page); }
+            else { b.u32(n + 1); b.bytes(from, n); b.byte(0); }
+        }
+        31 => { let p = s.r64(at)?; let w = if p == 0 { Wide { at: 0, count: 0 } } else { s.wide(p)? }; b.u32(w.count + 1); b.wide(w); b.unit(0); }
+        65 | 70 => { let (n, p) = (s.r32(at)?, s.r64(at + 8)?); b.u32(n); if n != 0 { b.bytes(s.span(p, n, READ)?, n); } }
+        71 => {
+            let c = s.r64(at)?;
+            if c == 0 { return Ok(false); }
+            let n = s.r32(c)?;
+            b.u32(n);
+            b.u32(s.r32(c + 4)?);
+            if n > 4 { b.bytes(s.span(s.r64(c + 8)?, n - 4, READ)?, n - 4); }
+        }
+        12 => return put_variant(s, b, at, page),
+        _ => return Ok(false),
+    }
+    align(b);
+    Ok(true)
+}
+/// Writes a whole PROPVARIANT: its type and its value.
+pub fn put_variant<S: Sys>(s: &S, b: &mut Buffer<S>, v: u64, page: u64) -> Result<bool, Fault> {
+    let kind = s.r16(v)?;
+    b.u32(kind);
+    if kind < 2 { return Ok(true); }
+    if kind == 14 { let p = s.span(v, 16, READ)?; b.unit(0); b.bytes(p + 2, 14); return Ok(true); }
+    if kind & 0xF000 == 0 {
+        // A CLSID alone is behind a pointer.
+        let good = put_value(s, b, kind, if kind == 72 { s.r64(v + 8)? } else { v + 8 }, page)?;
+        align(b);
+        return Ok(good);
+    }
+    if kind & 0xF000 != 0x1000 { return Ok(false); }
+    let (of, count, list) = (kind & 0xFFF, s.r32(v + 8)?, s.r64(v + 16)?);
+    let each = crate::classes::element(of);
+    if each == 0 { return Ok(false); }
+    b.u32(count);
+    for i in 0..count { if !put_value(s, b, of, list + each * i, page)? { return Ok(false); } }
+    align(b);
+    Ok(true)
+}
+
+/// The bytes that values are read from: where, how many, and the place in them.
+struct Reader { at: u64, size: u64, now: u64 }
+fn take(r: &mut Reader, n: u64) -> Option<u64> { if n > r.size || r.now > r.size - n { return None; } let p = r.at + r.now; r.now += n; Some(p) }
+fn take32(r: &mut Reader) -> Option<u64> { match take(r, 4) { Some(p) => Some(peek32(p)), None => None } }
+fn skip(r: &mut Reader) { r.now = round_up(r.now, 4); }
+/// Text of a code page without the zeros at its end.
+fn page_wide<S: Sys>(s: &S, at: u64, n: u64, page: u64) -> Wide {
+    if page == UNICODE_PAGE { return cut(Wide { at, count: n / 2 }); }
+    let page = if crate::text::known(page) { page } else { crate::text::real_page(0) };
+    cut(crate::text::widen(s, page, at, n).0)
+}
+fn cut(w: Wide) -> Wide { w.first(w.find(0)) }
+fn guest_bytes<S: Sys>(s: &S, from: u64, n: u64) -> Result<u64, Fault> { let p = room(s, most(n, 1)); if p != 0 { s.give(p, from, n)?; } Ok(p) }
+/// Reads a value of a type into an element at `to` of zeros. False if the bytes end or the type can't be.
+fn get_value<S: Sys>(s: &S, r: &mut Reader, kind: u64, to: u64, page: u64) -> Result<bool, Fault> {
+    let n = plain(kind);
+    if n != 0 { let Some(p) = take(r, n) else { return Ok(false); }; s.give(to, p, n)?; return Ok(true); }
+    if kind == 12 { return get_variant(s, r, to, page); }
+    let Some(n) = take32(r) else { return Ok(false); };
+    match kind {
+        8 | 30 => {
+            let Some(p) = take(r, n) else { return Ok(false); };
+            if kind == 30 && page != UNICODE_PAGE {
+                let mut k = 0u64;
+                while k < n && peek8(p + k) != 0 { k += 1; }
+                let t = room(s, k + 1);
+                if t != 0 { s.give(t, p, k)?; s.w8(t + k, 0)?; }
+                s.w64(to, t)?;
+            } else {
+                let w = page_wide(s, p, n, page);
+                if kind == 8 { let t = task_text(s, w); s.w64(to, crate::ole::SysAllocStringLen(s, t, w.count)?)?; free(s, t); }
+                else { let m = crate::text::narrow(s, crate::text::real_page(0), w, 63); s.w64(to, guest_bytes(s, m.0, m.1 + 1)?)?; }
+            }
+        }
+        31 => { if n > 0x3FFFFFFF { return Ok(false); } let Some(p) = take(r, 2 * n) else { return Ok(false); }; s.w64(to, task_text(s, cut(Wide { at: p, count: n })))?; }
+        65 | 70 => { let Some(p) = take(r, n) else { return Ok(false); }; s.w32(to, n)?; s.w64(to + 8, guest_bytes(s, p, n)?)?; }
+        71 => {
+            if n < 4 { return Ok(false); }
+            let Some(p) = take(r, n) else { return Ok(false); };
+            let c = room(s, 16);
+            if c == 0 { return Ok(false); }
+            s.w32(c, n)?;
+            s.w32(c + 4, peek32(p))?;
+            s.w64(c + 8, guest_bytes(s, p + 4, n - 4)?)?;
+            s.w64(to, c)?;
+        }
+        _ => return Ok(false),
+    }
+    skip(r);
+    Ok(true)
+}
+/// Reads a whole PROPVARIANT into `v`, of zeros; one that can't be read is left empty.
+pub fn get_variant<S: Sys>(s: &S, r: &mut Reader, v: u64, page: u64) -> Result<bool, Fault> {
+    let Some(kind) = take32(r) else { return Ok(false); };
+    let kind = kind & 0xFFFF;
+    if kind < 2 { s.w16(v, kind)?; return Ok(true); }
+    if kind == 14 { let Some(p) = take(r, 16) else { return Ok(false); }; s.give(v, p, 16)?; s.w16(v, 14)?; return Ok(true); }
+    if kind & 0xF000 == 0 {
+        let good = if kind == 72 { let Some(p) = take(r, 16) else { return Ok(false); }; s.w64(v + 8, guest_bytes(s, p, 16)?)?; true } else { get_value(s, r, kind, v + 8, page)? };
+        if good { s.w16(v, kind)?; }
+        skip(r);
+        return Ok(good);
+    }
+    if kind & 0xF000 != 0x1000 { return Ok(false); }
+    let of = kind & 0xFFF;
+    let each = crate::classes::element(of);
+    let Some(count) = take32(r) else { return Ok(false); };
+    // Each takes a byte at least.
+    if each == 0 || count > r.size { return Ok(false); }
+    let list = room(s, most(each * count, 1));
+    if list == 0 { return Ok(false); }
+    s.clear(list, each * count)?;
+    s.w16(v, kind)?;
+    s.w32(v + 8, count)?;
+    s.w64(v + 16, list)?;
+    for i in 0..count { if !get_value(s, r, of, list + each * i, page)? { crate::classes::PropVariantClear(s, v)?; return Ok(false); } }
+    skip(r);
+    Ok(true)
+}
+/// The same of bytes that are elsewhere: how many it took, or None.
+pub fn from_bytes<S: Sys>(s: &S, at: u64, size: u64, v: u64) -> Result<Option<u64>, Fault> {
+    let mut r = Reader { at, size, now: 0 };
+    Ok(if get_variant(s, &mut r, v, UNICODE_PAGE)? { Some(r.now) } else { None })
+}
+
+// The list.
+
+fn property_name(p: u64) -> Wide { Wide { at: peek(p + P_NAME), count: peek(p + P_UNITS) } }
+fn by_id<S: Sys>(s: &S, o: u64, id: u64) -> Result<u64, Fault> { let mut p = s.r64(o + G_FIRST)?; while p != 0 && peek(p + P_ID) != id { p = peek(p + P_NEXT); } Ok(p) }
+fn by_name<S: Sys>(s: &S, o: u64, w: Wide) -> Result<u64, Fault> {
+    let exact = s.r64(o + G_FLAGS)? & CASE != 0;
+    let mut p = s.r64(o + G_FIRST)?;
+    while p != 0 {
+        let n = property_name(p);
+        if n.at != 0 && n.count == w.count && if exact { same(n.at, w.at, 2 * w.count) } else { crate::text::same(n, w) } { return Ok(p); }
+        p = peek(p + P_NEXT);
+    }
+    Ok(0)
+}
+/// The property with a number, made at the end of the list if it isn't there.
+fn need<S: Sys>(s: &S, o: u64, id: u64) -> Result<u64, Fault> {
+    let old = by_id(s, o, id)?;
+    if old != 0 { return Ok(old); }
+    let p = keep(P_SIZE);
+    poke(p + P_ID, id);
+    let mut last = s.r64(o + G_FIRST)?;
+    if last == 0 { s.w64(o + G_FIRST, p)?; return Ok(p); }
+    while peek(last + P_NEXT) != 0 { last = peek(last + P_NEXT); }
+    poke(last + P_NEXT, p);
+    Ok(p)
+}
+fn set_name(p: u64, w: Wide) { if peek(p + P_NAME) != 0 { give_back(peek(p + P_NAME)); } let k = keep_wide(w); poke(p + P_NAME, k.at); poke(p + P_UNITS, w.count); }
+fn drop_value<S: Sys>(s: &S, p: u64) -> Result<(), Fault> { let v = peek(p + P_VALUE); if v != 0 { poke(p + P_VALUE, 0); crate::classes::PropVariantClear(s, v)?; free(s, v); } Ok(()) }
+fn drop_property<S: Sys>(s: &S, o: u64, p: u64) -> Result<(), Fault> {
+    let mut k = s.r64(o + G_FIRST)?;
+    if k == p { s.w64(o + G_FIRST, peek(p + P_NEXT))?; } else { while k != 0 && peek(k + P_NEXT) != p { k = peek(k + P_NEXT); } if k != 0 { poke(k + P_NEXT, peek(p + P_NEXT)); } }
+    drop_value(s, p)?;
+    if peek(p + P_NAME) != 0 { give_back(peek(p + P_NAME)); }
+    give_back(p);
+    Ok(())
+}
+fn drop_all<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { loop { let p = s.r64(o + G_FIRST)?; if p == 0 { return Ok(()); } drop_property(s, o, p)?; } }
+
+// Sections.
+
+/// The bytes of one section with its size first, from the properties.
+fn section<S: Sys>(s: &S, o: u64) -> Result<Buffer<S>, Fault> {
+    let page = s.r64(o + G_PAGE)?;
+    let (mut count, mut named) = (0u64, 0u64);
+    let mut p = s.r64(o + G_FIRST)?;
+    while p != 0 { if peek(p + P_VALUE) != 0 { count += 1; } if peek(p + P_NAME) != 0 { named += 1; } p = peek(p + P_NEXT); }
+    // The code page, the language, and the names if there are any.
+    let flags = s.r64(o + G_FLAGS)?;
+    let total = count + 2 + if named != 0 { 1 } else { 0 } + if flags & CASE != 0 { 1 } else { 0 };
+    let mut head = Buffer::new(s);
+    let mut body = Buffer::new(s);
+    let base = 8 + 8 * total;
+    if named != 0 {
+        head.u32(0);
+        head.u32(base + body.size);
+        body.u32(named);
+        p = s.r64(o + G_FIRST)?;
+        while p != 0 {
+            let w = property_name(p);
+            if w.at != 0 {
+                body.u32(peek(p + P_ID));
+                if page == UNICODE_PAGE { body.u32(w.count + 1); body.wide(w); body.unit(0); align(&mut body); }
+                else { let n = crate::text::narrow(s, page, w, 63); body.u32(n.1 + 1); body.bytes(n.0, n.1); body.byte(0); }
+            }
+            p = peek(p + P_NEXT);
+        }
+        align(&mut body);
+    }
+    head.u32(1);
+    head.u32(base + body.size);
+    body.u32(2);
+    body.u32(page);
+    head.u32(0x80000000);
+    head.u32(base + body.size);
+    body.u32(19);
+    body.u32(s.r64(o + G_LOCALE)?);
+    if flags & CASE != 0 { head.u32(0x80000003); head.u32(base + body.size); body.u32(19); body.u32(1); }
+    p = s.r64(o + G_FIRST)?;
+    while p != 0 {
+        if peek(p + P_VALUE) != 0 {
+            head.u32(peek(p + P_ID));
+            head.u32(base + body.size);
+            put_variant(s, &mut body, peek(p + P_VALUE), page)?;
+            align(&mut body);
+        }
+        p = peek(p + P_NEXT);
+    }
+    let mut all = Buffer::new(s);
+    all.u32(base + body.size);
+    all.u32(total);
+    all.bytes(head.at, head.size);
+    all.bytes(body.at, body.size);
+    Ok(all)
+}
+/// A section with nothing but a code page and a language.
+fn bare<S: Sys>(s: &S) -> Buffer<S> { let mut b = Buffer::new(s); for v in [40u64, 2, 1, 24, 0x80000000, 32, 2, UNICODE_PAGE, 19, 0x409].iter() { b.u32(*v); } b }
+/// All bytes of a stream, in scratch memory.
+fn whole_stream<S: Sys>(s: &S, stream: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    let r = room(s, 80);
+    if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    let e = invoke(s, stream, 12, &[r, 1])?;
+    let size = s.r64(r + 16)?;
+    free(s, r);
+    if failed(e) { return Ok(Err(e)); }
+    if size > 0x7FFFFFF { return Ok(Err(STG_E_CORRUPT)); }
+    let e = invoke(s, stream, 5, &[0, 0, 0])?;
+    if failed(e) { return Ok(Err(e)); }
+    if size == 0 { return Ok(Ok((0, 0))); }
+    Ok(match crate::marshal::read_stream(s, stream, size)? { Ok(p) => Ok((p, size)), Err(e) => Err(e) })
+}
+/// Where a section is in the bytes of a set's stream: the one of the format for the user's properties, or the first.
+fn find_section(at: u64, size: u64, second: bool) -> Option<(u64, u64)> {
+    if size < 48 || peek16(at) != 0xFFFE || peek32(at + 24) == 0 { return None; }
+    let entry = if second { if peek32(at + 24) < 2 || size < 68 { return None; } at + 48 } else { at + 28 };
+    let start = peek32(entry + 16);
+    if start > size || size - start < 8 { return None; }
+    let n = least(peek32(at + start), size - start);
+    if n < 8 { return None; }
+    Some((at + start, n))
+}
+/// Reads the properties from the stream, in place of those that the object has.
+fn load<S: Sys>(s: &S, o: u64) -> Answer {
+    let (at, size) = match whole_stream(s, s.r64(o + G_STREAM)?)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let second = s.r64(o + G_SECOND)? != 0;
+    if size < 28 || peek16(at) != 0xFFFE { return Ok(STG_E_CORRUPT); }
+    let Some((p, n)) = find_section(at, size, second) else { return Ok(if second { STG_E_FILENOTFOUND } else { STG_E_CORRUPT }); };
+    drop_all(s, o)?;
+    if !second { put_guid(s, o + G_CLASS, (peek(at + 8), peek(at + 16)))?; }
+    let count = peek32(p + 4);
+    if count > (n - 8) / 8 { return Ok(STG_E_CORRUPT); }
+    // The code page first, as names and texts need it.
+    let mut page = crate::text::real_page(0);
+    for i in 0..count {
+        let (id, off) = (peek32(p + 8 + 8 * i), peek32(p + 12 + 8 * i));
+        if off & 3 != 0 || off > n || n - off < 8 { continue; }
+        if id == 1 { page = peek16(p + off + 4); }
+        if id == 0x80000000 { s.w64(o + G_LOCALE, peek32(p + off + 4))?; }
+        if id == 0x80000003 && peek32(p + off + 4) == 1 { s.w64(o + G_FLAGS, s.r64(o + G_FLAGS)? | CASE)?; }
+    }
+    s.w64(o + G_PAGE, page)?;
+    s.w64(o + G_FLAGS, if page == UNICODE_PAGE { s.r64(o + G_FLAGS)? & !ANSI } else { s.r64(o + G_FLAGS)? | ANSI })?;
+    for i in 0..count {
+        let (id, off) = (peek32(p + 8 + 8 * i), peek32(p + 12 + 8 * i));
+        if off > n || n - off < 4 { continue; }
+        let mut r = Reader { at: p, size: n, now: off };
+        if id == 0 { load_names(s, o, &mut r, page)?; }
+        else if id >= 2 && id < 0x80000000 {
+            let v = room(s, 24);
+            if v == 0 { return Ok(E_OUTOFMEMORY); }
+            s.clear(v, 24)?;
+            if !get_variant(s, &mut r, v, page)? { free(s, v); continue; }
+            let k = need(s, o, id)?;
+            drop_value(s, k)?;
+            poke(k + P_VALUE, v);
+        }
+    }
+    s.w64(o + G_DIRTY, 0)?;
+    Ok(S_OK)
+}
+fn load_names<S: Sys>(s: &S, o: u64, r: &mut Reader, page: u64) -> Result<(), Fault> {
+    let Some(count) = take32(r) else { return Ok(()); };
+    for _ in 0..least(count, r.size) {
+        let Some(id) = take32(r) else { return Ok(()); };
+        let Some(n) = take32(r) else { return Ok(()); };
+        if n > r.size { return Ok(()); }
+        let Some(at) = take(r, if page == UNICODE_PAGE { 2 * n } else { n }) else { return Ok(()); };
+        if page == UNICODE_PAGE { skip(r); }
+        let w = page_wide(s, at, if page == UNICODE_PAGE { 2 * n } else { n }, page);
+        let p = need(s, o, id)?;
+        set_name(p, w);
+    }
+    Ok(())
+}
+/// Writes the stream: the header, this section, and the other one as it is there.
+fn store<S: Sys>(s: &S, o: u64) -> Answer {
+    let stream = s.r64(o + G_STREAM)?;
+    let (at, size) = match whole_stream(s, stream)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let format = guid(s, o + G_FORMAT)?;
+    let second = s.r64(o + G_SECOND)? != 0;
+    let mine = section(s, o)?;
+    let other = find_section(at, size, !second);
+    let mut first = Buffer::new(s);
+    let mut last = Buffer::new(s);
+    if second {
+        match other { Some((p, n)) => first.bytes(p, n), None => { let b = bare(s); first.bytes(b.at, b.size); } }
+        last.bytes(mine.at, mine.size);
+    } else {
+        first.bytes(mine.at, mine.size);
+        if format == DOCUMENT { if let Some((p, n)) = other { last.bytes(p, n); } }
+    }
+    align(&mut first);
+    let mut b = Buffer::new(s);
+    b.unit(0xFFFE);
+    b.unit(if s.r64(o + G_FLAGS)? & CASE != 0 { 1 } else { 0 });
+    // Windows 10.
+    b.u32(0x0002000A);
+    let class = if second && size >= 28 { (peek(at + 8), peek(at + 16)) } else { guid(s, o + G_CLASS)? };
+    b.u64(class.0);
+    b.u64(class.1);
+    b.u32(if last.size != 0 { 2 } else { 1 });
+    let format = if second { DOCUMENT } else { format };
+    b.u64(format.0);
+    b.u64(format.1);
+    let start = if last.size != 0 { 68u64 } else { 48 };
+    b.u32(start);
+    if last.size != 0 { b.u64(USER.0); b.u64(USER.1); b.u32(start + first.size); }
+    b.bytes(first.at, first.size);
+    b.bytes(last.at, last.size);
+    let mut e = invoke(s, stream, 5, &[0, 0, 0])?;
+    if !failed(e) { e = crate::marshal::write_stream(s, stream, b.at, b.size)?; }
+    if !failed(e) { e = invoke(s, stream, 6, &[b.size])?; }
+    if !failed(e) { s.w64(o + G_DIRTY, 0)?; }
+    Ok(e)
+}
+
+// IPropertySetStorage.
+
+pub fn StgCreatePropSetStg<S: Sys>(s: &S, storage: u64, reserved: u64, to: u64) -> Answer {
+    if storage == 0 || to == 0 || reserved & 0xFFFFFFFF != 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = new(s, PROP_SETS, 24);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, storage)?;
+    s.w64(o + T_STORAGE, storage)?;
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn sets_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let g = s.r64(o + T_STORAGE)?; release(s, g)?; Ok(()) }
+/// The storage that an IPropertySetStorage is for: a part of it, or an object beside it.
+fn storage_of<S: Sys>(s: &S, part: u64) -> Result<u64, Fault> { if class_of(s, part)? == STORAGE_SETS { Ok(part - crate::storage::SETS_PART) } else { s.r64(part + T_STORAGE) } }
+
+fn new_set<S: Sys>(s: &S, stream: u64, format: (u64, u64), flags: u64, mode: u64) -> Result<u64, Fault> {
+    let o = new(s, PROP_STORAGE, G_SIZE);
+    if o == 0 { return Ok(0); }
+    s.w64(o + G_STREAM, stream)?;
+    put_guid(s, o + G_FORMAT, format)?;
+    s.w64(o + G_FLAGS, flags & 0xF)?;
+    s.w64(o + G_MODE, mode)?;
+    s.w64(o + G_PAGE, if flags & ANSI != 0 { crate::text::real_page(0) } else { UNICODE_PAGE })?;
+    s.w64(o + G_LOCALE, crate::k_text::GetUserDefaultLCID(s)?)?;
+    s.w64(o + G_SECOND, if format == USER { 1 } else { 0 })?;
+    Ok(o)
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    // STGM_TRANSACTED: what wasn't committed is lost.
+    if s.r64(o + G_DIRTY)? != 0 && s.r64(o + G_MODE)? & 0x10000 == 0 { store(s, o)?; }
+    drop_all(s, o)?;
+    let stream = s.r64(o + G_STREAM)?;
+    release(s, stream)?;
+    let storage = s.r64(o + G_STORAGE)?;
+    release(s, storage)?;
+    Ok(())
+}
+/// Calls one of a storage's methods that give an object, with an element's name: 3 to 6.
+fn element<S: Sys>(s: &S, storage: u64, i: u64, w: Wide, mode: u64) -> Result<Result<u64, u64>, Fault> {
+    let r = room(s, 80);
+    if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    s.w64(r, 0)?;
+    s.give_wide(r + 8, w)?;
+    let e = match i { 4 => invoke(s, storage, 4, &[r + 8, 0, mode, 0, r])?, 6 => invoke(s, storage, 6, &[r + 8, 0, mode, 0, 0, r])?, _ => invoke(s, storage, i, &[r + 8, mode, 0, 0, r])? };
+    let o = s.r64(r)?;
+    free(s, r);
+    Ok(if failed(e) { Err(e) } else { Ok(o) })
+}
+fn contents<S: Sys>(s: &S) -> Wide { crate::own::ascii(s, b"CONTENTS") }
+pub fn MastSets_Create<S: Sys>(s: &S, part: u64, format: u64, class: u64, flags: u64, mode: u64, to: u64) -> Answer {
+    if format == 0 || to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let (g, f, mode, flags) = (storage_of(s, part)?, guid(s, format)?, mode & 0xFFFFFFFF, flags & 0xFFFFFFFF);
+    if flags & !0xF != 0 { return Ok(STG_E_INVALIDPARAMETER); }
+    let w = name_of(s, f);
+    let inner = mode & !0x11000 | 2;
+    let (mut storage, mut stream) = (0u64, 0u64);
+    // The user's properties go beside the document's, if those are there.
+    if f == USER { if let Ok(t) = element(s, g, 4, w, inner)? { stream = t; } }
+    if stream != 0 {
+        if let Ok((at, size)) = whole_stream(s, stream)? {
+            if find_section(at, size, true).is_some() && mode & 0x1000 == 0 { release(s, stream)?; return Ok(0x80030050); }
+        }
+    } else if flags & NONSIMPLE != 0 {
+        storage = match element(s, g, 5, w, mode & !0x10000)? { Ok(o) => o, Err(e) => return Ok(e) };
+        stream = match element(s, storage, 3, contents(s), inner | 0x1000)? { Ok(o) => o, Err(e) => { release(s, storage)?; return Ok(e); } };
+    } else { stream = match element(s, g, 3, w, mode & !0x10000 | 2)? { Ok(o) => o, Err(e) => return Ok(e) }; }
+    let o = new_set(s, stream, f, flags, mode | 2)?;
+    if o == 0 { release(s, stream)?; release(s, storage)?; return Ok(E_OUTOFMEMORY); }
+    s.w64(o + G_STORAGE, storage)?;
+    if class != 0 { put_guid(s, o + G_CLASS, guid(s, class)?)?; }
+    let e = store(s, o)?;
+    if failed(e) { release(s, o)?; return Ok(e); }
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn MastSets_Open<S: Sys>(s: &S, part: u64, format: u64, mode: u64, to: u64) -> Answer {
+    if format == 0 || to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let (g, f, mode) = (storage_of(s, part)?, guid(s, format)?, mode & 0xFFFFFFFF);
+    let w = name_of(s, f);
+    let (mut storage, mut flags) = (0u64, 0u64);
+    let stream = match element(s, g, 4, w, mode & !0x10000)? {
+        Ok(o) => o,
+        Err(e) => {
+            // It may be a storage.
+            if e != STG_E_FILENOTFOUND { return Ok(e); }
+            storage = match element(s, g, 6, w, mode & !0x10000)? { Ok(o) => o, Err(_) => return Ok(e) };
+            flags = NONSIMPLE;
+            match element(s, storage, 4, contents(s), mode & !0x10000)? { Ok(o) => o, Err(e) => { release(s, storage)?; return Ok(e); } }
+        }
+    };
+    let o = new_set(s, stream, f, flags, mode)?;
+    if o == 0 { release(s, stream)?; release(s, storage)?; return Ok(E_OUTOFMEMORY); }
+    s.w64(o + G_STORAGE, storage)?;
+    let e = load(s, o)?;
+    if failed(e) { release(s, o)?; return Ok(e); }
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn MastSets_Delete<S: Sys>(s: &S, part: u64, format: u64) -> Answer {
+    if format == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let (g, f) = (storage_of(s, part)?, guid(s, format)?);
+    let w = name_of(s, f);
+    if f == USER {
+        // Only its section goes.
+        let stream = match element(s, g, 4, w, 0x12)? { Ok(o) => o, Err(e) => return Ok(e) };
+        let (at, size) = match whole_stream(s, stream)? { Ok(x) => x, Err(e) => { release(s, stream)?; return Ok(e); } };
+        let mut e = STG_E_FILENOTFOUND;
+        if find_section(at, size, true).is_some() {
+            if let Some((p, n)) = find_section(at, size, false) {
+                let mut b = Buffer::new(s);
+                b.bytes(at, 24);
+                b.u32(1);
+                b.bytes(at + 28, 16);
+                b.u32(48);
+                b.bytes(p, n);
+                e = invoke(s, stream, 5, &[0, 0, 0])?;
+                if !failed(e) { e = crate::marshal::write_stream(s, stream, b.at, b.size)?; }
+                if !failed(e) { e = invoke(s, stream, 6, &[b.size])?; }
+            }
+        }
+        release(s, stream)?;
+        return Ok(e);
+    }
+    let t = task_text(s, w);
+    let e = invoke(s, g, 12, &[t])?;
+    free(s, t);
+    Ok(e)
+}
+/// A STATPROPSETSTG of a set, in the runtime's memory.
+fn describe(to: u64, format: (u64, u64), class: (u64, u64), flags: u64, times: (u64, u64, u64)) {
+    poke(to, format.0);
+    poke(to + 8, format.1);
+    poke(to + 16, class.0);
+    poke(to + 24, class.1);
+    poke32(to + 32, flags);
+    poke(to + 36, times.0);
+    poke(to + 44, times.1);
+    poke(to + 52, times.2);
+    poke32(to + 60, 0x0002000A);
+}
+pub fn MastSets_Enum<S: Sys>(s: &S, part: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let g = storage_of(s, part)?;
+    let r = room(s, 88);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let e = invoke(s, g, 11, &[0, 0, 0, r])?;
+    if failed(e) { free(s, r); return Ok(e); }
+    let each = s.r64(r)?;
+    let mut b = Buffer::new(s);
+    loop {
+        s.w64(r + 80, 0)?;
+        if invoke(s, each, 3, &[1, r, r + 80])? != S_OK { break; }
+        let name = s.r64(r)?;
+        if name == 0 { continue; }
+        if let Some(f) = format_of(s.wide(name)?) {
+            b.reserve(64);
+            describe(b.at + b.size, f, (0, 0), if s.r32(r + 8)? == 1 { NONSIMPLE } else { 0 }, (s.r64(r + 24)?, s.r64(r + 32)?, s.r64(r + 40)?));
+            b.size += 64;
+        }
+        free(s, name);
+    }
+    release(s, each)?;
+    free(s, r);
+    let o = crate::enumerate::new_enum(s, (0x13B, C0), crate::enumerate::PLAIN, 64, b.size / 64, b.at);
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+
+// Sets that a stream or a storage of the caller's has.
+
+fn on_object<S: Sys>(s: &S, object: u64, format: u64, class: u64, flags: u64, make: bool, to: u64) -> Answer {
+    if object == 0 || format == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let flags = flags & 0xFFFFFFFF;
+    let (storage, stream);
+    if flags & NONSIMPLE != 0 {
+        storage = query(s, object, (0xB, C0))?;
+        if storage == 0 { return Ok(E_NOINTERFACE); }
+        stream = match element(s, storage, if make { 3 } else { 4 }, contents(s), if make { 0x1012 } else { 0x12 })? { Ok(o) => o, Err(e) => { release(s, storage)?; return Ok(e); } };
+    } else {
+        storage = 0;
+        stream = query(s, object, (0xC, C0))?;
+        if stream == 0 { return Ok(E_NOINTERFACE); }
+    }
+    let o = new_set(s, stream, guid(s, format)?, flags, 0x12)?;
+    if o == 0 { release(s, stream)?; release(s, storage)?; return Ok(E_OUTOFMEMORY); }
+    s.w64(o + G_STORAGE, storage)?;
+    if class != 0 { put_guid(s, o + G_CLASS, guid(s, class)?)?; }
+    let e = if make { store(s, o)? } else { load(s, o)? };
+    if failed(e) { release(s, o)?; return Ok(e); }
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn StgCreatePropStg<S: Sys>(s: &S, object: u64, format: u64, class: u64, flags: u64, _reserved: u64, to: u64) -> Answer { on_object(s, object, format, class, flags, true, to) }
+pub fn StgOpenPropStg<S: Sys>(s: &S, object: u64, format: u64, flags: u64, _reserved: u64, to: u64) -> Answer { on_object(s, object, format, 0, flags, false, to) }
+
+// IPropertyStorage.
+
+/// The property that a PROPSPEC names, 0 if there is none; and its number, 0 for a name that isn't there.
+fn specified<S: Sys>(s: &S, o: u64, spec: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    if s.r32(spec)? != 0 { let id = s.r32(spec + 8)?; return Ok(Ok((by_id(s, o, id)?, id))); }
+    let at = s.r64(spec + 8)?;
+    if at == 0 { return Ok(Err(STG_E_INVALIDPARAMETER)); }
+    let p = by_name(s, o, s.wide(at)?)?;
+    Ok(Ok((p, if p == 0 { 0 } else { peek(p + P_ID) })))
+}
+fn writable<S: Sys>(s: &S, o: u64) -> Result<bool, Fault> { Ok(s.r64(o + G_MODE)? & 3 != 0) }
+/// S_FALSE if none of them is there. The code page is property 1 and the language 0x80000000.
+pub fn MastSet_ReadMultiple<S: Sys>(s: &S, o: u64, count: u64, specs: u64, to: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if count != 0 && (specs == 0 || to == 0) { return Ok(STG_E_INVALIDPARAMETER); }
+    s.clear(to, 24 * count)?;
+    let mut found = 0u64;
+    for i in 0..count {
+        let v = to + 24 * i;
+        let (p, id) = match specified(s, o, specs + 16 * i)? { Ok(x) => x, Err(e) => return Ok(e) };
+        if id == 1 { s.w16(v, 2)?; s.w16(v + 8, s.r64(o + G_PAGE)?)?; found += 1; continue; }
+        if id == 0x80000000 { s.w16(v, 19)?; s.w32(v + 8, s.r64(o + G_LOCALE)?)?; found += 1; continue; }
+        if p == 0 || peek(p + P_VALUE) == 0 { continue; }
+        let e = crate::classes::PropVariantCopy(s, v, peek(p + P_VALUE))?;
+        if failed(e) { return Ok(e); }
+        found += 1;
+    }
+    Ok(if found == 0 && count != 0 { S_FALSE } else { S_OK })
+}
+/// A name that isn't there gets the first free number from `first` on.
+pub fn MastSet_WriteMultiple<S: Sys>(s: &S, o: u64, count: u64, specs: u64, from: u64, first: u64) -> Answer {
+    let (count, first) = (count & 0xFFFFFFFF, first & 0xFFFFFFFF);
+    if count != 0 && (specs == 0 || from == 0) { return Ok(STG_E_INVALIDPARAMETER); }
+    if !writable(s, o)? { return Ok(STG_E_ACCESSDENIED); }
+    let page = s.r64(o + G_PAGE)?;
+    // All have to be values that a set can keep.
+    for i in 0..count { let mut b = Buffer::new(s); if !put_variant(s, &mut b, from + 24 * i, page)? { return Ok(STG_E_INVALIDPARAMETER); } }
+    for i in 0..count {
+        let (spec, value) = (specs + 16 * i, from + 24 * i);
+        let (mut p, id) = match specified(s, o, spec)? { Ok(x) => x, Err(e) => return Ok(e) };
+        if s.r32(spec)? != 0 {
+            if id == 1 { s.w64(o + G_PAGE, s.r16(value + 8)?)?; s.w64(o + G_DIRTY, 1)?; continue; }
+            if id == 0x80000000 { s.w64(o + G_LOCALE, s.r32(value + 8)?)?; s.w64(o + G_DIRTY, 1)?; continue; }
+            if id == 0 || id > 0x80000000 { return Ok(STG_E_INVALIDPARAMETER); }
+            p = need(s, o, id)?;
+        } else if p == 0 {
+            if first < 2 || first >= 0x80000000 { return Ok(STG_E_INVALIDPARAMETER); }
+            let mut k = first;
+            while by_id(s, o, k)? != 0 { k += 1; }
+            p = need(s, o, k)?;
+            set_name(p, s.wide(s.r64(spec + 8)?)?);
+        }
+        let v = room(s, 24);
+        if v == 0 { return Ok(E_OUTOFMEMORY); }
+        s.clear(v, 24)?;
+        let e = crate::classes::PropVariantCopy(s, v, value)?;
+        if failed(e) { free(s, v); return Ok(e); }
+        drop_value(s, p)?;
+        poke(p + P_VALUE, v);
+        s.w64(o + G_DIRTY, 1)?;
+    }
+    Ok(S_OK)
+}
+pub fn MastSet_DeleteMultiple<S: Sys>(s: &S, o: u64, count: u64, specs: u64) -> Answer {
+    if !writable(s, o)? { return Ok(STG_E_ACCESSDENIED); }
+    for i in 0..(count & 0xFFFFFFFF) {
+        let (p, _) = match specified(s, o, specs + 16 * i)? { Ok(x) => x, Err(e) => return Ok(e) };
+        // A name stays without its value.
+        if p != 0 { if peek(p + P_NAME) != 0 { drop_value(s, p)?; } else { drop_property(s, o, p)?; } s.w64(o + G_DIRTY, 1)?; }
+    }
+    Ok(S_OK)
+}
+pub fn MastSet_ReadPropertyNames<S: Sys>(s: &S, o: u64, count: u64, ids: u64, to: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    s.clear(to, 8 * count)?;
+    let mut found = 0u64;
+    for i in 0..count {
+        let p = by_id(s, o, s.r32(ids + 4 * i)?)?;
+        if p != 0 && peek(p + P_NAME) != 0 { s.w64(to + 8 * i, task_text(s, property_name(p)))?; found += 1; }
+    }
+    Ok(if found == 0 { S_FALSE } else { S_OK })
+}
+pub fn MastSet_WritePropertyNames<S: Sys>(s: &S, o: u64, count: u64, ids: u64, names: u64) -> Answer {
+    if !writable(s, o)? { return Ok(STG_E_ACCESSDENIED); }
+    for i in 0..(count & 0xFFFFFFFF) {
+        let (id, w) = (s.r32(ids + 4 * i)?, s.wide(s.r64(names + 8 * i)?)?);
+        if id < 2 || id >= 0x80000000 { return Ok(STG_E_INVALIDPARAMETER); }
+        let p = need(s, o, id)?;
+        set_name(p, w);
+        s.w64(o + G_DIRTY, 1)?;
+    }
+    Ok(S_OK)
+}
+pub fn MastSet_DeletePropertyNames<S: Sys>(s: &S, o: u64, count: u64, ids: u64) -> Answer {
+    if !writable(s, o)? { return Ok(STG_E_ACCESSDENIED); }
+    for i in 0..(count & 0xFFFFFFFF) {
+        let p = by_id(s, o, s.r32(ids + 4 * i)?)?;
+        if p == 0 || peek(p + P_NAME) == 0 { continue; }
+        if peek(p + P_VALUE) == 0 { drop_property(s, o, p)?; } else { give_back(peek(p + P_NAME)); poke(p + P_NAME, 0); poke(p + P_UNITS, 0); }
+        s.w64(o + G_DIRTY, 1)?;
+    }
+    Ok(S_OK)
+}
+pub fn MastSet_Commit<S: Sys>(s: &S, o: u64, flags: u64) -> Answer {
+    if s.r64(o + G_DIRTY)? != 0 { let e = store(s, o)?; if failed(e) { return Ok(e); } }
+    let (stream, storage) = (s.r64(o + G_STREAM)?, s.r64(o + G_STORAGE)?);
+    let e = invoke(s, stream, 8, &[flags & 0xFFFFFFFF])?;
+    if failed(e) || storage == 0 { return Ok(e); }
+    invoke(s, storage, 9, &[flags & 0xFFFFFFFF])
+}
+pub fn MastSet_Revert<S: Sys>(s: &S, o: u64) -> Answer { if s.r64(o + G_DIRTY)? != 0 { load(s, o) } else { Ok(S_OK) } }
+/// STATPROPSTG: a name, a number and a type.
+pub fn MastSet_Enum<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let mut b = Buffer::new(s);
+    let mut p = s.r64(o + G_FIRST)?;
+    while p != 0 {
+        if peek(p + P_VALUE) != 0 {
+            b.u64(if peek(p + P_NAME) == 0 { 0 } else { task_text(s, property_name(p)) });
+            b.u32(peek(p + P_ID));
+            b.u32(s.r16(peek(p + P_VALUE))?);
+        }
+        p = peek(p + P_NEXT);
+    }
+    let e = crate::enumerate::new_enum(s, (0x139, C0), crate::enumerate::NAMED, 16, b.size / 16, b.at);
+    s.w64(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// A set's times are only kept for one that isn't simple, by its storage.
+pub fn MastSet_SetTimes<S: Sys>(s: &S, o: u64, made: u64, read: u64, written: u64) -> Answer {
+    let g = s.r64(o + G_STORAGE)?;
+    if g == 0 { return Ok(S_OK); }
+    invoke(s, g, 14, &[0, made, read, written])
+}
+pub fn MastSet_SetClass<S: Sys>(s: &S, o: u64, class: u64) -> Answer {
+    if class == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let g = guid(s, class)?;
+    if !writable(s, o)? { return Ok(STG_E_ACCESSDENIED); }
+    put_guid(s, o + G_CLASS, g)?;
+    s.w64(o + G_DIRTY, 1)?;
+    Ok(S_OK)
+}
+pub fn MastSet_Stat<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let b = crate::own::scratch(s, 64);
+    describe(b, guid(s, o + G_FORMAT)?, guid(s, o + G_CLASS)?, s.r64(o + G_FLAGS)?, (0, 0, 0));
+    s.give(to, b, 64)?;
+    Ok(S_OK)
+}

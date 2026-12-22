@@ -1,0 +1,766 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Structured storage: IStorage, its IStream and IRootStorage, on files and on ILockBytes. The tree of a document is
+//! in memory, see `cfb`; its file is written when the root is committed, and when the last object of a document that
+//! was changed goes.
+//!
+//! A transacted storage works on a copy of its node, which Commit puts into the parent's tree and Revert makes
+//! anew. Objects of what a revert or a release took away give STG_E_REVERTED. Partial: a stream has no transactions
+//! of its own, as Windows' compound files have none; the storages that a snapshot shares with others (STGM_SHARE_DENY_NONE)
+//! don't see each other's commits until they are opened again; and an SNB that a call excludes elements with counts
+//! only in CopyTo.
+
+use crate::cfb::{self, N_BITS, N_CHANGED, N_CHILD, N_CLASS, N_DATA, N_DEAD, N_KIND, N_MADE, N_NEXT, N_OPEN, N_SIZE, N_USERS, name};
+use crate::comobj::*;
+use crate::effects::*;
+use crate::file;
+use crate::k_files::{create_file, file_of};
+use crate::object;
+use crate::own::{Wide, copy, give_back, keep, keep_wide, scratch};
+use crate::state::*;
+use crate::stream::{STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, STG_E_MEDIUMFULL, put_stat};
+
+pub const STG_E_FILENOTFOUND: u64 = 0x80030002;
+pub const STG_E_PATHNOTFOUND: u64 = 0x80030003;
+pub const STG_E_ACCESSDENIED: u64 = 0x80030005;
+const STG_E_SHAREVIOLATION: u64 = 0x80030020;
+const STG_E_FILEALREADYEXISTS: u64 = 0x80030050;
+const STG_E_INVALIDPARAMETER: u64 = 0x80030057;
+const STG_E_INVALIDHEADER: u64 = 0x800300FB;
+const STG_E_INVALIDNAME: u64 = 0x800300FC;
+const STG_E_UNKNOWN: u64 = 0x800300FD;
+const STG_E_INVALIDFLAG: u64 = 0x800300FF;
+const STG_E_REVERTED: u64 = 0x80030102;
+const STG_S_CONVERTED: u64 = 0x00030200;
+
+const WRITE_ONLY: u64 = 1;
+const READ_WRITE: u64 = 2;
+const EXCLUSIVE: u64 = 0x10;
+const CREATE: u64 = 0x1000;
+const TRANSACTED: u64 = 0x10000;
+const CONVERT: u64 = 0x20000;
+const DELETE_ON_RELEASE: u64 = 0x4000000;
+
+pub const STORAGE_METHODS: [&[u8]; 15] = [
+    b"MastStorage_CreateStream", b"MastStorage_OpenStream", b"MastStorage_CreateStorage", b"MastStorage_OpenStorage",
+    b"MastStorage_CopyTo", b"MastStorage_MoveElementTo", b"MastStorage_Commit", b"MastStorage_Revert",
+    b"MastStorage_EnumElements", b"MastStorage_DestroyElement", b"MastStorage_RenameElement",
+    b"MastStorage_SetElementTimes", b"MastStorage_SetClass", b"MastStorage_SetStateBits", b"MastStorage_Stat",
+];
+pub const ROOT_METHODS: [&[u8]; 1] = [b"MastStorageRoot_SwitchToFile"];
+pub const STREAM_METHODS: [&[u8]; 11] = [
+    b"MastDocStream_Read", b"MastDocStream_Write", b"MastDocStream_Seek", b"MastDocStream_SetSize",
+    b"MastDocStream_CopyTo", b"MastDocStream_Commit", b"MastDocStream_Revert", b"MastDocStream_LockRegion",
+    b"MastDocStream_UnlockRegion", b"MastDocStream_Stat", b"MastDocStream_Clone",
+];
+
+// An object: IPropertySetStorage and IRootStorage at 16 and 24 of a storage, then what it is of.
+pub const SETS_PART: u64 = 16;
+pub const ROOT_PART: u64 = 24;
+const S_DOC: u64 = 32;
+const S_NODE: u64 = 40;
+/// Of a transacted storage: the node that it is a copy of. Of a stream: its place.
+const S_BASE: u64 = 48;
+const S_AT: u64 = 48;
+const S_MODE: u64 = 56;
+const S_SIZE: u64 = 64;
+
+// A document: how many objects it has, the root of its tree, the handle of its file or its ILockBytes, the version
+// of its format, whether it has to be written, and its path.
+const D_USERS: u64 = 0;
+const D_ROOT: u64 = 8;
+const D_FILE: u64 = 16;
+const D_BYTES: u64 = 24;
+const D_VERSION: u64 = 32;
+const D_DIRTY: u64 = 40;
+const D_DELETE: u64 = 48;
+const D_PATH: u64 = 56;
+const D_UNITS: u64 = 64;
+const D_WRITABLE: u64 = 72;
+const D_SIZE: u64 = 80;
+
+fn writable(mode: u64) -> bool { mode & 3 != 0 }
+/// Marks a change, of the document and of the storage that has it.
+fn changed<S: Sys>(s: &S, doc: u64, node: u64) { poke(doc + D_DIRTY, 1); if peek(node + N_KIND) != cfb::STREAM { poke(node + N_CHANGED, s.now()); } }
+
+// The bytes.
+
+/// Reads all of a file: where in new memory and how much, or an error of storage's.
+pub fn read_file<S: Sys>(s: &S, h: u64) -> Result<(u64, u64), u64> {
+    let Ok(o) = file_of(s, h) else { return Err(STG_E_UNKNOWN); };
+    let Ok(facts) = s.stat_open(peek(o + file::FD)) else { return Err(STG_E_UNKNOWN); };
+    let size = facts.size;
+    if size > 0x7FFFFFFF { return Err(STG_E_INVALIDHEADER); }
+    let at = keep(size);
+    if at == 0 { return Err(E_OUTOFMEMORY); }
+    let mut done = 0u64;
+    while done < size {
+        match file::read(s, o, at + done, size - done, Some(done)) { Ok(0) => break, Ok(n) => done += n, Err(_) => break }
+    }
+    if done < size { give_back(at); return Err(0x8003001E); }
+    Ok((at, size))
+}
+fn read_bytes<S: Sys>(s: &S, bytes: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    let r = room(s, 0x10010);
+    if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    // ILockBytes::Stat, without a name.
+    let done = invoke(s, bytes, 9, &[r, 1])?;
+    let size = s.r64(r + 16)?;
+    if failed(done) || size > 0x7FFFFFFF { free(s, r); return Ok(Err(if failed(done) { done } else { STG_E_INVALIDHEADER })); }
+    let at = keep(size);
+    let (mut at_now, got) = (0u64, r + 0x10000);
+    while at_now < size {
+        s.w64(got, 0)?;
+        let done = invoke(s, bytes, 3, &[at_now, r, least(0x10000, size - at_now), got])?;
+        let n = s.r32(got)?;
+        if failed(done) || n == 0 || n > 0x10000 { free(s, r); give_back(at); return Ok(Err(if failed(done) { done } else { 0x8003001E })); }
+        copy(at + at_now, s.span(r, n, READ)?, n);
+        at_now += n;
+    }
+    free(s, r);
+    Ok(Ok((at, size)))
+}
+/// Writes the document where it belongs.
+fn save<S: Sys>(s: &S, doc: u64) -> Answer {
+    if peek(doc + D_WRITABLE) == 0 { return Ok(STG_E_ACCESSDENIED); }
+    let (at, size) = cfb::write(peek(doc + D_ROOT), peek(doc + D_VERSION));
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = if peek(doc + D_BYTES) != 0 { save_bytes(s, peek(doc + D_BYTES), at, size) } else { Ok(save_file(s, peek(doc + D_FILE), at, size)) };
+    give_back(at);
+    let done = done?;
+    if !failed(done) { poke(doc + D_DIRTY, 0); }
+    Ok(done)
+}
+fn save_file<S: Sys>(s: &S, h: u64, at: u64, size: u64) -> u64 {
+    let Ok(o) = file_of(s, h) else { return STG_E_UNKNOWN; };
+    let mut done = 0u64;
+    while done < size { match file::write(s, o, at + done, size - done, Some(done)) { Ok(0) => return STG_E_MEDIUMFULL, Ok(n) => done += n, Err(_) => return STG_E_MEDIUMFULL } }
+    if s.resize(peek(o + file::FD), size).is_err() { return STG_E_MEDIUMFULL; }
+    S_OK
+}
+fn save_bytes<S: Sys>(s: &S, bytes: u64, at: u64, size: u64) -> Answer {
+    let done = invoke(s, bytes, 6, &[size])?;
+    if failed(done) { return Ok(done); }
+    let r = room(s, 0x10010);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut k = 0u64;
+    while k < size {
+        let n = least(0x10000, size - k);
+        s.give(r, at + k, n)?;
+        s.w64(r + 0x10000, 0)?;
+        let done = invoke(s, bytes, 4, &[k, r, n, r + 0x10000])?;
+        if failed(done) { free(s, r); return Ok(done); }
+        k += n;
+    }
+    free(s, r);
+    invoke(s, bytes, 5, &[])
+}
+
+// Documents and objects.
+
+fn new_document<S: Sys>(s: &S, root: u64, version: u64, h: u64, bytes: u64, path: Wide, mode: u64) -> Result<u64, Fault> {
+    let doc = keep(D_SIZE);
+    poke(doc + D_ROOT, root);
+    poke(doc + D_VERSION, version);
+    poke(doc + D_FILE, h);
+    poke(doc + D_BYTES, bytes);
+    if bytes != 0 { add_ref(s, bytes)?; }
+    let p = keep_wide(path);
+    poke(doc + D_PATH, p.at);
+    poke(doc + D_UNITS, path.count);
+    poke(doc + D_WRITABLE, if writable(mode) { 1 } else { 0 });
+    poke(doc + D_DELETE, mode & DELETE_ON_RELEASE);
+    Ok(doc)
+}
+/// The last object of a document closes it.
+fn leave<S: Sys>(s: &S, doc: u64) -> Result<(), Fault> {
+    let users = peek(doc + D_USERS) - 1;
+    poke(doc + D_USERS, users);
+    if users != 0 { return Ok(()); }
+    if peek(doc + D_DIRTY) != 0 && peek(doc + D_WRITABLE) != 0 { save(s, doc)?; }
+    if peek(doc + D_FILE) != 0 { object::close(s, peek(doc + D_FILE)); }
+    if peek(doc + D_BYTES) != 0 { release(s, peek(doc + D_BYTES))?; }
+    if peek(doc + D_DELETE) != 0 && peek(doc + D_UNITS) != 0 && peek(doc + D_FILE) != 0 { crate::k_files::delete_file(s, Wide { at: peek(doc + D_PATH), count: peek(doc + D_UNITS) })?; }
+    cfb::end(peek(doc + D_ROOT));
+    give_back(peek(doc + D_PATH));
+    give_back(doc);
+    Ok(())
+}
+/// A storage object for a node, or 0. A transacted one gets its copy.
+fn storage_on<S: Sys>(s: &S, doc: u64, node: u64, mode: u64) -> u64 {
+    let o = new(s, STORAGE_CLASS, S_SIZE);
+    if o == 0 { return 0; }
+    give_part(s, o, STORAGE_SETS);
+    give_part(s, o, STORAGE_ROOT);
+    poke(o + S_DOC, doc);
+    poke(o + S_MODE, mode);
+    poke(doc + D_USERS, peek(doc + D_USERS) + 1);
+    poke(node + N_OPEN, peek(node + N_OPEN) + 1);
+    if mode & TRANSACTED != 0 {
+        poke(node + N_USERS, peek(node + N_USERS) + 1);
+        poke(o + S_BASE, node);
+        poke(o + S_NODE, snapshot(node));
+    } else { poke(node + N_USERS, peek(node + N_USERS) + 1); poke(o + S_NODE, node); }
+    o
+}
+const STORAGE_CLASS: u64 = crate::comobj::STORAGE;
+fn snapshot(node: u64) -> u64 { let c = cfb::new_node(peek(node + N_KIND), name(node)); cfb::copy_into(node, c); c }
+fn stream_on<S: Sys>(s: &S, doc: u64, node: u64, mode: u64) -> u64 {
+    let o = new(s, DOC_STREAM, S_SIZE);
+    if o == 0 { return 0; }
+    poke(o + S_DOC, doc);
+    poke(o + S_NODE, node);
+    poke(o + S_MODE, mode);
+    poke(doc + D_USERS, peek(doc + D_USERS) + 1);
+    poke(node + N_USERS, peek(node + N_USERS) + 1);
+    poke(node + N_OPEN, peek(node + N_OPEN) + 1);
+    o
+}
+fn close_node(node: u64) { poke(node + N_OPEN, peek(node + N_OPEN) - 1); cfb::let_go(node); }
+pub fn storage_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let base = s.r64(o + S_BASE)?;
+    // What wasn't committed is lost.
+    if base != 0 { cfb::end(s.r64(o + S_NODE)?); close_node(base); } else { close_node(s.r64(o + S_NODE)?); }
+    leave(s, s.r64(o + S_DOC)?)
+}
+pub fn stream_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { close_node(s.r64(o + S_NODE)?); leave(s, s.r64(o + S_DOC)?) }
+/// Whether a storage is its document's root, which has IRootStorage.
+pub fn is_root<S: Sys>(s: &S, o: u64) -> Result<bool, Fault> { Ok(peek(s.r64(o + S_NODE)? + N_KIND) == cfb::ROOT) }
+
+fn give_object<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if o == 0 { return Ok(E_OUTOFMEMORY); } s.w64(to, o)?; Ok(S_OK) }
+/// The storage of a document that was just made or read, for the caller. A document without an object goes.
+fn give_root<S: Sys>(s: &S, doc: u64, mode: u64, to: u64) -> Answer {
+    let o = storage_on(s, doc, peek(doc + D_ROOT), mode);
+    if o == 0 { poke(doc + D_USERS, 1); poke(doc + D_DIRTY, 0); leave(s, doc)?; }
+    give_object(s, o, to)
+}
+fn open_error<S: Sys>(s: &S) -> u64 {
+    match crate::rtl::last_error(s) { 2 => STG_E_FILENOTFOUND, 3 => STG_E_PATHNOTFOUND, 5 | 19 => STG_E_ACCESSDENIED, 32 | 33 => STG_E_SHAREVIOLATION, 80 | 183 => STG_E_FILEALREADYEXISTS, 123 => STG_E_INVALIDNAME, 112 => STG_E_MEDIUMFULL, e => of_win32(e) }
+}
+/// FILE_SHARE_READ 1 and FILE_SHARE_WRITE 2 from the mode, whose sharing says what others may not do.
+fn sharing(mode: u64) -> u64 { match mode & 0x70 { 0x20 => 1, 0x30 => 2, 0x40 => 3, _ => 0 } }
+fn mode_right(mode: u64) -> bool { mode & 3 != 3 && mode & 0x70 <= 0x40 && mode & !0x0FF73073 == 0 && (mode & TRANSACTED != 0 || mode & 0x70 != 0) }
+
+fn create_document<S: Sys>(s: &S, path: u64, mode: u64, version: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    if !mode_right(mode) || !writable(mode) { return Ok(STG_E_INVALIDFLAG); }
+    let mut mode = mode;
+    let w = if path == 0 {
+        let r = room(s, 1040);
+        let (t, n) = (r + 520, r);
+        crate::k_files::GetTempPathW(s, 240, t)?;
+        crate::k_files::GetTempFileNameW(s, t, 0, 0, n)?;
+        let w = keep_in(s, s.wide(n)?);
+        free(s, r);
+        mode |= CREATE;
+        w
+    } else { s.wide(path)? };
+    if w.count == 0 { return Ok(STG_E_INVALIDNAME); }
+    // CREATE_NEW 1, CREATE_ALWAYS 2 or OPEN_ALWAYS 4.
+    let how = if mode & CONVERT != 0 { 4 } else if mode & CREATE != 0 { 2 } else { 1 };
+    let h = create_file(s, w, 0xC0000000, sharing(mode), how, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(open_error(s)); }
+    let root = cfb::new_node(cfb::ROOT, Wide { at: 0, count: 0 });
+    let mut result = S_OK;
+    if mode & CONVERT != 0 {
+        // What the file had goes into a stream named CONTENTS.
+        if let Ok((at, size)) = read_file(s, h) {
+            if size != 0 {
+                let n = cfb::new_node(cfb::STREAM, crate::own::ascii(s, b"CONTENTS"));
+                if cfb::resize(n, size) { copy(peek(n + N_DATA), at, size); }
+                cfb::attach(root, n);
+                result = STG_S_CONVERTED;
+            }
+            give_back(at);
+        }
+    }
+    let doc = new_document(s, root, version, h, 0, w, mode)?;
+    let written = save(s, doc)?;
+    let done = give_root(s, doc, mode, to)?;
+    if failed(done) { return Ok(done); }
+    if failed(written) { let o = s.r64(to)?; s.w64(to, 0)?; release(s, o)?; return Ok(written); }
+    Ok(result)
+}
+/// A text of the guest's in the call's own memory.
+fn keep_in<S: Sys>(s: &S, w: Wide) -> Wide { let at = scratch(s, 2 * w.count + 2); copy(at, w.at, 2 * w.count); poke16(at + 2 * w.count, 0); Wide { at, count: w.count } }
+/// Without a name it is a temporary file, which goes when it is released if the mode says so.
+pub fn StgCreateDocfile<S: Sys>(s: &S, path: u64, mode: u64, reserved: u64, to: u64) -> Answer {
+    if reserved & 0xFFFFFFFF != 0 { return Ok(STG_E_INVALIDPARAMETER); }
+    create_document(s, path, mode & 0xFFFFFFFF, 3, to)
+}
+fn open_document<S: Sys>(s: &S, path: u64, mode: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    if path == 0 { return Ok(STG_E_INVALIDNAME); }
+    if !mode_right(mode | if mode & 0x70 == 0 && mode & 0x40000 != 0 { 0x40 } else { 0 }) || mode & (CREATE | CONVERT | DELETE_ON_RELEASE) != 0 { return Ok(STG_E_INVALIDFLAG); }
+    let w = s.wide(path)?;
+    let h = create_file(s, w, if writable(mode) { 0xC0000000 } else { 0x80000000 }, sharing(mode), 3, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(open_error(s)); }
+    let (at, size) = match read_file(s, h) { Ok(r) => r, Err(e) => { object::close(s, h); return Ok(e); } };
+    let there = cfb::is_file(at, size);
+    let tree = cfb::read(at, size);
+    give_back(at);
+    let Some((root, version)) = tree else { object::close(s, h); return Ok(if there { STG_E_INVALIDHEADER } else { STG_E_FILEALREADYEXISTS }); };
+    let doc = new_document(s, root, version, h, 0, w, mode)?;
+    give_root(s, doc, mode, to)
+}
+/// Partial: `priority`, a storage that was opened for reading first, is let go of only by the caller, and `exclude`
+/// leaves nothing out.
+pub fn StgOpenStorage<S: Sys>(s: &S, path: u64, _priority: u64, mode: u64, _exclude: u64, reserved: u64, to: u64) -> Answer {
+    if reserved & 0xFFFFFFFF != 0 { return Ok(STG_E_INVALIDPARAMETER); }
+    open_document(s, path, mode & 0xFFFFFFFF, to)
+}
+/// S_OK for a compound file, S_FALSE for another.
+pub fn StgIsStorageFile<S: Sys>(s: &S, path: u64) -> Answer {
+    if path == 0 { return Ok(STG_E_INVALIDNAME); }
+    let h = create_file(s, s.wide(path)?, 0x80000000, 7, 3, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(open_error(s)); }
+    let b = scratch(s, 512);
+    let mut got = 0u64;
+    if let Ok(o) = file_of(s, h) { if let Ok(n) = file::read(s, o, b, 512, Some(0)) { got = n; } }
+    object::close(s, h);
+    Ok(if cfb::is_file(b, got) { S_OK } else { S_FALSE })
+}
+pub fn StgIsStorageILockBytes<S: Sys>(s: &S, bytes: u64) -> Answer {
+    if bytes == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let r = room(s, 528);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = invoke(s, bytes, 3, &[0, r, 512, r + 512])?;
+    let good = !failed(done) && cfb::is_file(s.span(r, 512, READ)?, s.r32(r + 512)?);
+    free(s, r);
+    Ok(if good { S_OK } else { S_FALSE })
+}
+pub fn StgCreateDocfileOnILockBytes<S: Sys>(s: &S, bytes: u64, mode: u64, reserved: u64, to: u64) -> Answer {
+    if to == 0 || bytes == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let mode = mode & 0xFFFFFFFF;
+    if reserved & 0xFFFFFFFF != 0 { return Ok(STG_E_INVALIDPARAMETER); }
+    if !mode_right(mode) || !writable(mode) { return Ok(STG_E_INVALIDFLAG); }
+    if mode & CREATE == 0 && StgIsStorageILockBytes(s, bytes)? == S_OK { return Ok(STG_E_FILEALREADYEXISTS); }
+    let doc = new_document(s, cfb::new_node(cfb::ROOT, Wide { at: 0, count: 0 }), 3, 0, bytes, Wide { at: 0, count: 0 }, mode & !DELETE_ON_RELEASE)?;
+    let written = save(s, doc)?;
+    let done = give_root(s, doc, mode, to)?;
+    if failed(done) { return Ok(done); }
+    if failed(written) { let o = s.r64(to)?; s.w64(to, 0)?; release(s, o)?; return Ok(written); }
+    Ok(S_OK)
+}
+/// Partial: as StgOpenStorage.
+pub fn StgOpenStorageOnILockBytes<S: Sys>(s: &S, bytes: u64, _priority: u64, mode: u64, _exclude: u64, reserved: u64, to: u64) -> Answer {
+    if to == 0 || bytes == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let mode = mode & 0xFFFFFFFF;
+    if reserved & 0xFFFFFFFF != 0 { return Ok(STG_E_INVALIDPARAMETER); }
+    if !mode_right(mode) || mode & (CREATE | CONVERT) != 0 { return Ok(STG_E_INVALIDFLAG); }
+    let (at, size) = match read_bytes(s, bytes)? { Ok(r) => r, Err(e) => return Ok(e) };
+    let there = cfb::is_file(at, size);
+    let tree = cfb::read(at, size);
+    give_back(at);
+    let Some((root, version)) = tree else { return Ok(if there { STG_E_INVALIDHEADER } else { STG_E_FILEALREADYEXISTS }); };
+    let doc = new_document(s, root, version, 0, bytes, Wide { at: 0, count: 0 }, mode)?;
+    give_root(s, doc, mode, to)
+}
+/// The interface that the Ex functions are asked for.
+fn as_interface<S: Sys>(s: &S, done: u64, iid: u64, to: u64) -> Answer {
+    if failed(done) { return Ok(done); }
+    let o = s.r64(to)?;
+    s.w64(to, 0)?;
+    let got = query_at(s, o, iid, to)?;
+    release(s, o)?;
+    Ok(if failed(got) { got } else { done })
+}
+/// STGFMT_STORAGE 0, FILE 3, ANY 4 and DOCFILE 5. Partial: STGFMT_FILE, property sets beside any file, isn't there.
+pub fn StgCreateStorageEx<S: Sys>(s: &S, path: u64, mode: u64, format: u64, _attributes: u64, options: u64, _security: u64, iid: u64, to: u64) -> Answer {
+    let format = format & 0xFFFFFFFF;
+    if to == 0 || iid == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    if format == 3 { s.w64(to, 0)?; return Ok(STG_E_INVALIDFUNCTION); }
+    if format != 0 && format != 5 { return Ok(STG_E_INVALIDPARAMETER); }
+    let mut version = 3;
+    if options != 0 { match s.r32(options + 4)? { 0 | 512 => {} 4096 => version = 4, _ => return Ok(STG_E_INVALIDPARAMETER) } }
+    let done = create_document(s, path, mode & 0xFFFFFFFF, version, to)?;
+    as_interface(s, done, iid, to)
+}
+/// Partial: as StgCreateStorageEx.
+pub fn StgOpenStorageEx<S: Sys>(s: &S, path: u64, mode: u64, format: u64, _attributes: u64, options: u64, _security: u64, iid: u64, to: u64) -> Answer {
+    let format = format & 0xFFFFFFFF;
+    if to == 0 || iid == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    if format == 3 { s.w64(to, 0)?; return Ok(STG_E_INVALIDFUNCTION); }
+    if format != 0 && format != 5 && format != 4 { return Ok(STG_E_INVALIDPARAMETER); }
+    let done = open_document(s, path, mode & 0xFFFFFFFF, to)?;
+    let done = as_interface(s, done, iid, to)?;
+    // The options tell the size of the sectors.
+    if !failed(done) && options != 0 && format == 5 { s.w32(options + 4, 512)?; }
+    Ok(done)
+}
+pub fn StgSetTimes<S: Sys>(s: &S, path: u64, made: u64, read: u64, written: u64) -> Answer {
+    if path == 0 { return Ok(STG_E_INVALIDNAME); }
+    let h = create_file(s, s.wide(path)?, 0x100, 3, 3, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(open_error(s)); }
+    let good = crate::k_files::SetFileTime(s, h, made, read, written)?;
+    let e = if good & 0xFFFFFFFF == 0 { open_error(s) } else { S_OK };
+    object::close(s, h);
+    Ok(e)
+}
+
+// IStorage.
+
+/// The document and the node of a storage, if the node is still there.
+fn at<S: Sys>(s: &S, o: u64) -> Result<Result<(u64, u64, u64), u64>, Fault> {
+    let node = s.r64(o + S_NODE)?;
+    if peek(node + N_DEAD) != 0 { return Ok(Err(STG_E_REVERTED)); }
+    Ok(Ok((s.r64(o + S_DOC)?, node, s.r64(o + S_MODE)?)))
+}
+/// The name of an element: up to 31 characters without / \ : and !.
+fn element_name<S: Sys>(s: &S, at: u64) -> Result<Option<Wide>, Fault> {
+    if at == 0 { return Ok(None); }
+    let w = s.wide(at)?;
+    if w.count == 0 || w.count > 31 { return Ok(None); }
+    for i in 0..w.count { let u = w.get(i); if u == 47 || u == 92 || u == 58 || u == 33 { return Ok(None); } }
+    Ok(Some(w))
+}
+/// Makes an element: its node, or an error.
+fn make<S: Sys>(s: &S, o: u64, name_at: u64, mode: u64, kind: u64, to: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    if to == 0 { return Ok(Err(STG_E_INVALIDPOINTER)); }
+    s.w64(to, 0)?;
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(Err(e)) };
+    let Some(w) = element_name(s, name_at)? else { return Ok(Err(if name_at == 0 { STG_E_INVALIDPOINTER } else { STG_E_INVALIDNAME })); };
+    if mode & 0x70 != EXCLUSIVE || mode & DELETE_ON_RELEASE != 0 { return Ok(Err(STG_E_INVALIDFLAG)); }
+    if kind == cfb::STREAM && mode & (TRANSACTED | CONVERT) != 0 { return Ok(Err(STG_E_INVALIDFLAG)); }
+    if !writable(own) { return Ok(Err(STG_E_ACCESSDENIED)); }
+    let old = cfb::child(node, w);
+    if old != 0 {
+        if mode & CREATE == 0 { return Ok(Err(STG_E_FILEALREADYEXISTS)); }
+        cfb::detach(old);
+        cfb::end(old);
+    }
+    let n = cfb::new_node(kind, w);
+    if kind == cfb::STORAGE { poke(n + N_MADE, s.now()); poke(n + N_CHANGED, s.now()); }
+    cfb::attach(node, n);
+    changed(s, doc, node);
+    Ok(Ok((doc, n)))
+}
+pub fn MastStorage_CreateStream<S: Sys>(s: &S, o: u64, name_at: u64, mode: u64, _a: u64, _b: u64, to: u64) -> Answer {
+    let mode = mode & 0xFFFFFFFF;
+    match make(s, o, name_at, mode, cfb::STREAM, to)? { Ok((doc, n)) => give_object(s, stream_on(s, doc, n, mode), to), Err(e) => Ok(e) }
+}
+pub fn MastStorage_CreateStorage<S: Sys>(s: &S, o: u64, name_at: u64, mode: u64, _a: u64, _b: u64, to: u64) -> Answer {
+    let mode = mode & 0xFFFFFFFF;
+    match make(s, o, name_at, mode, cfb::STORAGE, to)? { Ok((doc, n)) => give_object(s, storage_on(s, doc, n, mode), to), Err(e) => Ok(e) }
+}
+fn find<S: Sys>(s: &S, o: u64, name_at: u64, mode: u64, kind: u64, to: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    if to == 0 { return Ok(Err(STG_E_INVALIDPOINTER)); }
+    s.w64(to, 0)?;
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(Err(e)) };
+    let Some(w) = element_name(s, name_at)? else { return Ok(Err(if name_at == 0 { STG_E_INVALIDPOINTER } else { STG_E_INVALIDNAME })); };
+    if mode & 0x70 != EXCLUSIVE || mode & (CREATE | CONVERT | DELETE_ON_RELEASE) != 0 { return Ok(Err(STG_E_INVALIDFLAG)); }
+    let n = cfb::child(node, w);
+    if n == 0 || peek(n + N_KIND) != kind { return Ok(Err(STG_E_FILENOTFOUND)); }
+    if peek(n + N_OPEN) != 0 || (writable(mode) && !writable(own)) { return Ok(Err(STG_E_ACCESSDENIED)); }
+    Ok(Ok((doc, n)))
+}
+pub fn MastStorage_OpenStream<S: Sys>(s: &S, o: u64, name_at: u64, _a: u64, mode: u64, _b: u64, to: u64) -> Answer {
+    let mode = mode & 0xFFFFFFFF;
+    if mode & TRANSACTED != 0 { return Ok(STG_E_INVALIDFLAG); }
+    match find(s, o, name_at, mode, cfb::STREAM, to)? { Ok((doc, n)) => give_object(s, stream_on(s, doc, n, mode), to), Err(e) => Ok(e) }
+}
+pub fn MastStorage_OpenStorage<S: Sys>(s: &S, o: u64, name_at: u64, priority: u64, mode: u64, exclude: u64, _b: u64, to: u64) -> Answer {
+    let mode = mode & 0xFFFFFFFF;
+    if priority != 0 || exclude != 0 { return Ok(STG_E_INVALIDFUNCTION); }
+    match find(s, o, name_at, mode, cfb::STORAGE, to)? { Ok((doc, n)) => give_object(s, storage_on(s, doc, n, mode), to), Err(e) => Ok(e) }
+}
+/// Whether an SNB, a list of names that ends with 0, has a name.
+fn excluded<S: Sys>(s: &S, list: u64, w: Wide) -> Result<bool, Fault> {
+    if list == 0 { return Ok(false); }
+    let mut i = 0u64;
+    loop {
+        let p = s.r64(list + 8 * i)?;
+        if p == 0 { return Ok(false); }
+        if cfb::order(s.wide(p)?, w) == 0 { return Ok(true); }
+        i += 1;
+    }
+}
+/// Copies a node's data to a stream of anyone's.
+fn pour<S: Sys>(s: &S, n: u64, stream: u64) -> Answer {
+    let r = room(s, 0x10010);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let (mut k, mut done) = (0u64, S_OK);
+    while k < peek(n + N_SIZE) && !failed(done) {
+        let part = least(0x10000, peek(n + N_SIZE) - k);
+        s.give(r, peek(n + N_DATA) + k, part)?;
+        s.w64(r + 0x10000, 0)?;
+        done = invoke(s, stream, 4, &[r, part, r + 0x10000])?;
+        k += part;
+    }
+    free(s, r);
+    Ok(done)
+}
+/// Copies one element to a storage of anyone's under a name.
+fn copy_element<S: Sys>(s: &S, n: u64, other: u64, name_at: u64) -> Answer {
+    let r = room(s, 8);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    // It mustn't go while the other's code runs.
+    poke(n + N_USERS, peek(n + N_USERS) + 1);
+    let mut done;
+    if peek(n + N_KIND) == cfb::STREAM {
+        done = invoke(s, other, 3, &[name_at, CREATE | WRITE_ONLY | EXCLUSIVE, 0, 0, r])?;
+        if !failed(done) { let t = s.r64(r)?; done = pour(s, n, t)?; release(s, t)?; }
+    } else {
+        // One that is there stays, and gets the elements besides its own.
+        done = invoke(s, other, 5, &[name_at, READ_WRITE | EXCLUSIVE, 0, 0, r])?;
+        if done == STG_E_FILEALREADYEXISTS { done = invoke(s, other, 6, &[name_at, 0, READ_WRITE | EXCLUSIVE, 0, 0, r])?; }
+        if !failed(done) { let t = s.r64(r)?; done = copy_all(s, n, t, 0, false, false)?; release(s, t)?; }
+    }
+    cfb::let_go(n);
+    free(s, r);
+    Ok(done)
+}
+fn copy_all<S: Sys>(s: &S, node: u64, other: u64, exclude: u64, no_storages: bool, no_streams: bool) -> Answer {
+    let r = room(s, 80);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    put_guid(s, r, (peek(node + N_CLASS), peek(node + N_CLASS + 8)))?;
+    let mut done = invoke(s, other, 15, &[r])?;
+    if !failed(done) { done = invoke(s, other, 16, &[peek(node + N_BITS), 0xFFFFFFFF])?; }
+    let mut c = peek(node + N_CHILD);
+    while c != 0 && !failed(done) {
+        let skip = if peek(c + N_KIND) == cfb::STREAM { no_streams } else { no_storages };
+        if !skip && !excluded(s, exclude, name(c))? {
+            s.give_wide(r, name(c))?;
+            done = copy_element(s, c, other, r)?;
+        }
+        // The program's code may have taken it away.
+        if peek(node + N_DEAD) != 0 { break; }
+        c = peek(c + N_NEXT);
+    }
+    free(s, r);
+    Ok(done)
+}
+/// IIDs that aren't to be copied: IStorage's for the storages in it, IStream's for the streams.
+pub fn MastStorage_CopyTo<S: Sys>(s: &S, o: u64, count: u64, iids: u64, exclude: u64, other: u64) -> Answer {
+    if other == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    if other == o { return Ok(STG_E_ACCESSDENIED); }
+    let (_, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if own & 3 == WRITE_ONLY { return Ok(STG_E_ACCESSDENIED); }
+    let (mut no_storages, mut no_streams) = (false, false);
+    for i in 0..(count & 0xFFFFFFFF) { let g = guid(s, iids + 16 * i)?; if g == (0xB, C0) { no_storages = true; } if g == (0xC, C0) { no_streams = true; } }
+    copy_all(s, node, other, exclude, no_storages, no_streams)
+}
+/// STGMOVE_MOVE 0 or STGMOVE_COPY 1.
+pub fn MastStorage_MoveElementTo<S: Sys>(s: &S, o: u64, name_at: u64, other: u64, new_name: u64, flags: u64) -> Answer {
+    if other == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    if flags & 0xFFFFFFFF > 1 { return Ok(STG_E_INVALIDFLAG); }
+    let (_, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let Some(w) = element_name(s, name_at)? else { return Ok(STG_E_INVALIDNAME); };
+    if element_name(s, new_name)?.is_none() { return Ok(STG_E_INVALIDNAME); }
+    if flags & 1 == 0 && !writable(own) { return Ok(STG_E_ACCESSDENIED); }
+    let n = cfb::child(node, w);
+    if n == 0 { return Ok(STG_E_FILENOTFOUND); }
+    if peek(n + N_OPEN) != 0 { return Ok(STG_E_ACCESSDENIED); }
+    let done = copy_element(s, n, other, new_name)?;
+    if failed(done) || flags & 1 != 0 { return Ok(done); }
+    MastStorage_DestroyElement(s, o, name_at)
+}
+/// STGC_OVERWRITE 1, ONLYIFCURRENT 2, DANGEROUSLYCOMMITMERELYTODISKCACHE 4 and CONSOLIDATE 8 make no difference.
+pub fn MastStorage_Commit<S: Sys>(s: &S, o: u64, _flags: u64) -> Answer {
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let base = s.r64(o + S_BASE)?;
+    if base != 0 {
+        if !writable(own) { return Ok(STG_E_ACCESSDENIED); }
+        if peek(base + N_DEAD) != 0 { return Ok(STG_E_REVERTED); }
+        cfb::empty(base);
+        cfb::copy_into(node, base);
+        poke(doc + D_DIRTY, 1);
+    }
+    let top = if base != 0 { base } else { node };
+    if top == peek(doc + D_ROOT) && peek(doc + D_DIRTY) != 0 && peek(doc + D_WRITABLE) != 0 { return save(s, doc); }
+    Ok(S_OK)
+}
+pub fn MastStorage_Revert<S: Sys>(s: &S, o: u64) -> Answer {
+    let node = s.r64(o + S_NODE)?;
+    let base = s.r64(o + S_BASE)?;
+    if base == 0 { return Ok(if peek(node + N_DEAD) != 0 { STG_E_REVERTED } else { S_OK }); }
+    if peek(base + N_DEAD) != 0 { return Ok(STG_E_REVERTED); }
+    s.w64(o + S_NODE, snapshot(base))?;
+    cfb::end(node);
+    Ok(S_OK)
+}
+/// A STATSTG of a node: its name in the caller's memory unless the flags are STATFLAG_NONAME, 1.
+fn describe<S: Sys>(s: &S, n: u64, w: Wide, mode: u64, flags: u64, to: u64) -> Result<(), Fault> {
+    let stream = peek(n + N_KIND) == cfb::STREAM;
+    let text = if flags & 1 != 0 || w.count == 0 { 0 } else { task_text(s, w) };
+    let times = if stream { (0, 0, 0) } else { (peek(n + N_CHANGED), peek(n + N_MADE), 0) };
+    put_stat(s, to, text, if stream { 2 } else { 1 }, if stream { peek(n + N_SIZE) } else { 0 }, times, mode, (peek(n + N_CLASS), peek(n + N_CLASS + 8)), peek(n + N_BITS))
+}
+pub fn MastStorage_EnumElements<S: Sys>(s: &S, o: u64, _a: u64, _b: u64, _c: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let (_, node, _) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let (mut c, mut count) = (peek(node + N_CHILD), 0u64);
+    while c != 0 { count += 1; c = peek(c + N_NEXT); }
+    let list = scratch(s, 80 * count + 80);
+    let r = room(s, 80);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    c = peek(node + N_CHILD);
+    let mut i = 0u64;
+    while c != 0 { describe(s, c, name(c), 0, 0, r)?; copy(list + 80 * i, s.span(r, 80, READ)?, 80); i += 1; c = peek(c + N_NEXT); }
+    free(s, r);
+    give_object(s, crate::enumerate::new_enum(s, (0xD, C0), crate::enumerate::NAMED, 80, count, list), to)
+}
+/// Objects that are open on it give STG_E_REVERTED from then on.
+pub fn MastStorage_DestroyElement<S: Sys>(s: &S, o: u64, name_at: u64) -> Answer {
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let Some(w) = element_name(s, name_at)? else { return Ok(if name_at == 0 { STG_E_INVALIDPOINTER } else { STG_E_INVALIDNAME }); };
+    if !writable(own) { return Ok(STG_E_ACCESSDENIED); }
+    let n = cfb::child(node, w);
+    if n == 0 { return Ok(STG_E_FILENOTFOUND); }
+    cfb::detach(n);
+    cfb::end(n);
+    changed(s, doc, node);
+    Ok(S_OK)
+}
+pub fn MastStorage_RenameElement<S: Sys>(s: &S, o: u64, old: u64, new_name: u64) -> Answer {
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let (Some(a), Some(b)) = (element_name(s, old)?, element_name(s, new_name)?) else { return Ok(STG_E_INVALIDNAME); };
+    if !writable(own) { return Ok(STG_E_ACCESSDENIED); }
+    let n = cfb::child(node, a);
+    if n == 0 { return Ok(STG_E_FILENOTFOUND); }
+    if peek(n + N_OPEN) != 0 { return Ok(STG_E_ACCESSDENIED); }
+    let there = cfb::child(node, b);
+    if there != 0 && there != n { return Ok(STG_E_ACCESSDENIED); }
+    cfb::detach(n);
+    let k = keep_wide(b);
+    give_back(peek(n + cfb::N_NAME));
+    poke(n + cfb::N_NAME, k.at);
+    poke(n + cfb::N_UNITS, b.count);
+    cfb::attach(node, n);
+    changed(s, doc, node);
+    Ok(S_OK)
+}
+/// The times of an element, or without a name of the storage itself. A stream has none.
+pub fn MastStorage_SetElementTimes<S: Sys>(s: &S, o: u64, name_at: u64, made: u64, _read: u64, written: u64) -> Answer {
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if !writable(own) { return Ok(STG_E_ACCESSDENIED); }
+    let mut n = node;
+    if name_at != 0 {
+        let Some(w) = element_name(s, name_at)? else { return Ok(STG_E_INVALIDNAME); };
+        n = cfb::child(node, w);
+        if n == 0 { return Ok(STG_E_FILENOTFOUND); }
+        if peek(n + N_OPEN) != 0 { return Ok(STG_E_ACCESSDENIED); }
+    }
+    let (a, b) = (if made == 0 { 0 } else { s.r64(made)? }, if written == 0 { 0 } else { s.r64(written)? });
+    if peek(n + N_KIND) == cfb::STREAM { return Ok(S_OK); }
+    if made != 0 { poke(n + N_MADE, a); }
+    if written != 0 { poke(n + N_CHANGED, b); }
+    poke(doc + D_DIRTY, 1);
+    Ok(S_OK)
+}
+pub fn MastStorage_SetClass<S: Sys>(s: &S, o: u64, class: u64) -> Answer {
+    if class == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let g = guid(s, class)?;
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if !writable(own) { return Ok(STG_E_ACCESSDENIED); }
+    poke(node + N_CLASS, g.0);
+    poke(node + N_CLASS + 8, g.1);
+    changed(s, doc, node);
+    Ok(S_OK)
+}
+pub fn MastStorage_SetStateBits<S: Sys>(s: &S, o: u64, bits: u64, mask: u64) -> Answer {
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if !writable(own) { return Ok(STG_E_ACCESSDENIED); }
+    poke(node + N_BITS, (peek(node + N_BITS) & !mask | bits & mask) & 0xFFFFFFFF);
+    changed(s, doc, node);
+    Ok(S_OK)
+}
+/// A root's name is its file's.
+pub fn MastStorage_Stat<S: Sys>(s: &S, o: u64, to: u64, flags: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let (doc, node, own) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let w = if peek(node + N_KIND) == cfb::ROOT { Wide { at: peek(doc + D_PATH), count: peek(doc + D_UNITS) } } else { name(node) };
+    describe(s, node, w, own, flags, to)?;
+    Ok(S_OK)
+}
+/// The document goes on in a new file, which has what the root has now; the old one stays as it was.
+pub fn MastStorageRoot_SwitchToFile<S: Sys>(s: &S, part: u64, path: u64) -> Answer {
+    if path == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let o = part - ROOT_PART;
+    let (doc, _, _) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let w = s.wide(path)?;
+    if peek(doc + D_BYTES) != 0 { return Ok(STG_E_INVALIDFUNCTION); }
+    let h = create_file(s, w, 0xC0000000, 0, 2, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(open_error(s)); }
+    object::close(s, peek(doc + D_FILE));
+    poke(doc + D_FILE, h);
+    poke(doc + D_WRITABLE, 1);
+    let k = keep_wide(w);
+    give_back(peek(doc + D_PATH));
+    poke(doc + D_PATH, k.at);
+    poke(doc + D_UNITS, w.count);
+    save(s, doc)
+}
+
+// IStream of an element.
+
+pub fn MastDocStream_Read<S: Sys>(s: &S, o: u64, to: u64, count: u64, got: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let (_, n, mode) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if mode & 3 == WRITE_ONLY { return Ok(STG_E_ACCESSDENIED); }
+    let (place, size) = (s.r64(o + S_AT)?, peek(n + N_SIZE));
+    let k = if place >= size { 0 } else { least(count & 0xFFFFFFFF, size - place) };
+    if k != 0 { s.give(to, peek(n + N_DATA) + place, k)?; }
+    s.want32(got, k)?;
+    s.w64(o + S_AT, place + k)?;
+    Ok(S_OK)
+}
+pub fn MastDocStream_Write<S: Sys>(s: &S, o: u64, from: u64, count: u64, wrote: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if from == 0 && count != 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let (doc, n, mode) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if !writable(mode) { return Ok(STG_E_ACCESSDENIED); }
+    s.want32(wrote, 0)?;
+    if count == 0 { return Ok(S_OK); }
+    let p = s.span(from, count, READ)?;
+    let place = s.r64(o + S_AT)?;
+    if place > 0x7FFFFFFF || (place + count > peek(n + N_SIZE) && !cfb::resize(n, place + count)) { return Ok(STG_E_MEDIUMFULL); }
+    copy(peek(n + N_DATA) + place, p, count);
+    poke(doc + D_DIRTY, 1);
+    s.want32(wrote, count)?;
+    s.w64(o + S_AT, place + count)?;
+    Ok(S_OK)
+}
+pub fn MastDocStream_Seek<S: Sys>(s: &S, o: u64, by: u64, origin: u64, to: u64) -> Answer {
+    let (_, n, _) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let place = s.r64(o + S_AT)?;
+    let Some(new) = crate::stream::seek_to(origin, by, place, peek(n + N_SIZE)) else { s.want64(to, place)?; return Ok(STG_E_INVALIDFUNCTION); };
+    s.want64(to, new)?;
+    s.w64(o + S_AT, new)?;
+    Ok(S_OK)
+}
+pub fn MastDocStream_SetSize<S: Sys>(s: &S, o: u64, size: u64) -> Answer {
+    let (doc, n, mode) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if !writable(mode) { return Ok(STG_E_ACCESSDENIED); }
+    if !cfb::resize(n, size) { return Ok(STG_E_MEDIUMFULL); }
+    poke(doc + D_DIRTY, 1);
+    Ok(S_OK)
+}
+pub fn MastDocStream_CopyTo<S: Sys>(s: &S, o: u64, other: u64, count: u64, read: u64, wrote: u64) -> Answer { crate::stream::copy_to(s, o, other, count, read, wrote) }
+fn there<S: Sys>(s: &S, o: u64) -> Answer { Ok(match at(s, o)? { Ok(_) => S_OK, Err(e) => e }) }
+pub fn MastDocStream_Commit<S: Sys>(s: &S, o: u64, _flags: u64) -> Answer { there(s, o) }
+pub fn MastDocStream_Revert<S: Sys>(s: &S, o: u64) -> Answer { there(s, o) }
+pub fn MastDocStream_LockRegion<S: Sys>(_s: &S, _o: u64, _at: u64, _count: u64, _kind: u64) -> Answer { Ok(STG_E_INVALIDFUNCTION) }
+pub fn MastDocStream_UnlockRegion<S: Sys>(_s: &S, _o: u64, _at: u64, _count: u64, _kind: u64) -> Answer { Ok(STG_E_INVALIDFUNCTION) }
+pub fn MastDocStream_Stat<S: Sys>(s: &S, o: u64, to: u64, flags: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let (_, n, mode) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    describe(s, n, name(n), mode, flags, to)?;
+    Ok(S_OK)
+}
+/// The clone has the same data and a place of its own, which starts where this one's is.
+pub fn MastDocStream_Clone<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let (doc, n, mode) = match at(s, o)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let c = stream_on(s, doc, n, mode);
+    if c != 0 { s.w64(c + S_AT, s.r64(o + S_AT)?)?; }
+    give_object(s, c, to)
+}

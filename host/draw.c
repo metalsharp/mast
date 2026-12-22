@@ -14,7 +14,7 @@
 #include <string.h>
 #include <math.h>
 
-enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE };
+enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE, G_OUTLINE = 13 };
 
 // Where drawing goes: 32-bit pixels (B, G, R, then a byte GDI leaves 0), clipped to rectangles of device
 // coordinates, each left, top, right and bottom.
@@ -681,6 +681,19 @@ static void convert(Layout *from, Layout *to) {
         for (int64_t x = 0; x < w; x++) write_pixel(to, x, y, read_pixel(from, x, y));
 }
 
+// A glyph's outline as numbers: for each part its kind, then its points in 65536ths of a pixel. A move 0, a line 1, a
+// quadratic curve 2, a cubic one 3, a contour's end 4: Core Graphics' own numbers.
+typedef struct { int64_t *to; uint64_t n, room; } Outline;
+static void outline_part(void *info, const CGPathElement *e) {
+    static const int points[] = { 1, 1, 2, 3, 0 };
+    Outline *o = info;
+    int count = points[e->type];
+    if (!o->room) return;
+    if (o->n + 1 + 2 * (uint64_t)count > o->room) { o->room = 0; return; }
+    o->to[o->n++] = e->type;
+    for (int i = 0; i < count; i++) { o->to[o->n++] = llround(e->points[i].x * 65536); o->to[o->n++] = llround(e->points[i].y * 65536); }
+}
+
 uint64_t mast_gdi(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     switch (what) {
     case G_FILL: {
@@ -690,6 +703,21 @@ uint64_t mast_gdi(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
         return 1;
     }
     case G_BLIT: blit((Target *)a, (Blit *)b); return 1;
+    case G_OUTLINE: {
+        // a: the font; b: a UTF-16 unit; c: room for d 64-bit numbers. How many the outline takes; 0 if too many.
+        Font *ft = (Font *)a;
+        if (!ft) return 0;
+        UniChar ch = (UniChar)b;
+        CGGlyph g[2];
+        CTFontRef f = glyph_of(ft, &ch, 1, g);
+        CGPathRef path = g[0] ? CTFontCreatePathForGlyph(f, g[0], NULL) : NULL;
+        CFRelease(f);
+        if (!path) return 0;
+        Outline o = { (int64_t *)c, 0, d };
+        CGPathApply(path, &o, outline_part);
+        CGPathRelease(path);
+        return o.room ? o.n : 0;
+    }
     case G_DECODE: return decode(a, b, (uint64_t *)c);
     case G_LINE: {
         // a: the target; b: the two points; c: the pen; d: the binary raster operation; e: the background brush

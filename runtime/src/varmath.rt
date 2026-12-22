@@ -1,0 +1,442 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! oleaut32.dll's arithmetic: of VARIANTs, DECIMALs, currency and doubles, and their comparison.
+//!
+//! What type a result has is what Visual Basic's language specification, [MS-VBAL] 5.6.9, says of its operators,
+//! whose work these functions do. Types that it doesn't have count as the next wider one that it has: VT_I1 as
+//! VT_I2, VT_UI2 as VT_I4, VT_UI4 as VT_I8 and VT_UI8 as VT_DECIMAL. A whole number that doesn't fit goes to the
+//! next wider type, and past VT_I4 to a double.
+
+use crate::comobj::*;
+use crate::decimal::{self, Dec};
+use crate::effects::*;
+use crate::own::{Buffer, Wide};
+use crate::state::{minus, negative, signed32};
+use crate::variant::*;
+
+const NULL_RESULT: u64 = 3;
+
+/// An operand: a text is a double, and an object its default value.
+fn operand<S: Sys>(s: &S, v: u64) -> Result<Result<Value, u64>, Fault> {
+    if v == 0 { return Ok(Err(E_INVALIDARG)); }
+    let (kind, at) = inside(s, v)?;
+    if kind == EMPTY || kind == NULL { return Ok(Ok(value(kind, 0))); }
+    if kind == BSTR { return Ok(from_text(s, bstr_text(s, s.r64(at)?)?, R8)); }
+    if kind == DISPATCH {
+        let r = room(s, 24);
+        if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+        let done = default_of(s, s.r64(at)?, r)?;
+        let x = if failed(done) { Err(done) } else if s.r16(r)? == DISPATCH { Err(MISMATCH) } else { operand(s, r)? };
+        VariantClear(s, r)?;
+        free(s, r);
+        return Ok(x);
+    }
+    if kind == ERROR { return Ok(Err(MISMATCH)); }
+    Ok(match load(s, kind, at)? { Ok(x) => Ok(normal(x)), Err(e) => Err(if e == BAD_TYPE { MISMATCH } else { e }) })
+}
+fn normal(v: Value) -> Value {
+    let to = match v.kind { I1 => I2, UI2 | INT => I4, UI4 | UINT => I8, UI8 => DECIMAL, _ => return v };
+    match number(v, to) { Ok(x) => x, Err(_) => v }
+}
+fn finish<S: Sys>(s: &S, to: u64, r: Result<Value, u64>) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    Ok(match r { Ok(v) => { put(s, to, v)?; S_OK } Err(e) => e })
+}
+/// A number's kind among the operators', VT_EMPTY's being VT_I2.
+fn kind_of(v: Value) -> u64 { if v.kind == EMPTY || v.kind == BOOL { I2 } else { v.kind } }
+/// How wide a whole type is; 9 for the others.
+fn rank(k: u64) -> u64 { match k { UI1 => 1, I2 => 2, I4 => 3, I8 => 4, _ => 9 } }
+fn plain(v: Value) -> Value { if v.kind == EMPTY { value(I2, 0) } else { v } }
+fn double(v: f64) -> Result<Value, u64> { if v - v != 0.0 { Err(OVERFLOW) } else { Ok(value(R8, v.to_bits())) } }
+/// A result in single precision, or in double if it doesn't fit.
+fn single_real(v: f64) -> Result<Value, u64> { match number(value(R8, v.to_bits()), R4) { Ok(x) => Ok(x), Err(_) => double(v) } }
+/// A whole result in its type or the next that holds it.
+fn whole_result(d: Dec, kind: u64) -> Result<Value, u64> {
+    let mut k = kind;
+    loop {
+        if let Ok(v) = number(dec_value(d), k) { return Ok(v); }
+        k = match k { UI1 => I2, I2 => I4, _ => return double(decimal::to_real(d)) };
+    }
+}
+
+const PLUS: u64 = 0;
+const MINUS: u64 = 1;
+const TIMES: u64 = 2;
+fn combine(op: u64, a: Value, b: Value) -> Result<Value, u64> {
+    if a.kind == NULL || b.kind == NULL { return Ok(value(NULL, 0)); }
+    let (m, n) = (kind_of(a), kind_of(b));
+    let (a, b) = (plain(a), plain(b));
+    let dated = m == DATE || n == DATE;
+    // The type.
+    let kind = if m == DECIMAL || n == DECIMAL { if dated && op != TIMES { DATE } else { DECIMAL } }
+        else if dated { if op == TIMES || (op == MINUS && m == n) { R8 } else { DATE } }
+        else if m == CY || n == CY { if op == TIMES && (m == R4 || m == R8 || n == R4 || n == R8) { R8 } else { CY } }
+        else if m == R8 || n == R8 { R8 }
+        else if m == R4 || n == R4 { if rank(m) == 3 || rank(m) == 4 || rank(n) == 3 || rank(n) == 4 { R8 } else { R4 } }
+        else if rank(m) > rank(n) { m } else { n };
+    if kind == R4 || kind == R8 || kind == DATE {
+        let (x, y) = (as_real(a), as_real(b));
+        let r = match op { PLUS => x + y, MINUS => x - y, _ => x * y };
+        if kind == R4 { return single_real(r); }
+        if kind == DATE && date_in_range(r) { return Ok(value(DATE, r.to_bits())); }
+        return double(r);
+    }
+    let (x, y) = (as_dec(a)?, as_dec(b)?);
+    let r = match op { PLUS => decimal::add(x, y), MINUS => decimal::sub(x, y), _ => decimal::mul(x, y) };
+    let Some(d) = r else {
+        if kind == DECIMAL || kind == CY { return Err(OVERFLOW); }
+        return double(as_real(a) * as_real(b));
+    };
+    if kind == DECIMAL { return Ok(dec_value(d)); }
+    if kind == CY { return number(dec_value(d), CY); }
+    whole_result(d, kind)
+}
+fn arithmetic<S: Sys>(s: &S, op: u64, a: u64, b: u64, to: u64) -> Answer {
+    let x = match operand(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match operand(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    finish(s, to, combine(op, x, y))
+}
+fn is_text<S: Sys>(s: &S, v: u64) -> Result<bool, Fault> { Ok(v != 0 && inside(s, v)?.0 == BSTR) }
+/// Two texts are joined.
+pub fn VarAdd<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    if is_text(s, a)? && is_text(s, b)? { return VarCat(s, a, b, to); }
+    arithmetic(s, PLUS, a, b, to)
+}
+pub fn VarSub<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { arithmetic(s, MINUS, a, b, to) }
+pub fn VarMul<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { arithmetic(s, TIMES, a, b, to) }
+fn quotient(a: Value, b: Value) -> Result<Value, u64> {
+    if a.kind == NULL || b.kind == NULL { return Ok(value(NULL, 0)); }
+    let (m, n) = (kind_of(a), kind_of(b));
+    let (a, b) = (plain(a), plain(b));
+    if as_real(b) == 0.0 { return Err(if as_real(a) == 0.0 { OVERFLOW } else { DIV_ZERO }); }
+    if m == DECIMAL || n == DECIMAL { return match decimal::div(as_dec(a)?, as_dec(b)?) { Some(d) => Ok(dec_value(d)), None => Err(OVERFLOW) }; }
+    let r = as_real(a) / as_real(b);
+    if (m == R4 && (n == R4 || rank(n) < 3)) || (n == R4 && rank(m) < 3) { single_real(r) } else { double(r) }
+}
+pub fn VarDiv<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    let x = match operand(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match operand(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    finish(s, to, quotient(x, y))
+}
+/// The whole type that `\`, Mod and the logical operators work in.
+fn whole_kind(m: u64, n: u64) -> u64 { let r = if rank(m) > rank(n) { rank(m) } else { rank(n) }; match r { 1 => UI1, 2 => I2, 4 => I8, _ => if m == I8 || n == I8 { I8 } else { I4 } } }
+fn whole_quotient(a: Value, b: Value, rest: bool) -> Result<Value, u64> {
+    if a.kind == NULL || b.kind == NULL { return Ok(value(NULL, 0)); }
+    let kind = whole_kind(kind_of(a), kind_of(b));
+    let (x, y) = (number(plain(a), kind)?.bits, number(plain(b), kind)?.bits);
+    if y == 0 { return Err(DIV_ZERO); }
+    let (n, d) = (if negative(x) { minus(x) } else { x }, if negative(y) { minus(y) } else { y });
+    let (r, below) = if rest { (n % d, negative(x)) } else { (n / d, negative(x) != negative(y)) };
+    let d = decimal::of_unsigned(r);
+    number(dec_value(if below { decimal::negate(d) } else { d }), kind)
+}
+fn whole_division<S: Sys>(s: &S, a: u64, b: u64, to: u64, rest: bool) -> Answer {
+    let x = match operand(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match operand(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    finish(s, to, whole_quotient(x, y, rest))
+}
+pub fn VarIdiv<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { whole_division(s, a, b, to, false) }
+pub fn VarMod<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { whole_division(s, a, b, to, true) }
+
+// Powers.
+
+fn is_even(v: f64) -> bool { if v >= 9007199254740992.0 { return true; } (v as u64) & 1 == 0 }
+/// The natural logarithm of a number above 0: of its power of two and of its fraction, by the series of artanh.
+fn ln(v: f64) -> f64 {
+    let (mut x, mut e) = (v, 0.0f64);
+    while x > 1.4142135623730951 { x = x / 2.0; e = e + 1.0; }
+    while x < 0.7071067811865476 { x = x * 2.0; e = e - 1.0; }
+    let t = (x - 1.0) / (x + 1.0);
+    let (square, mut term, mut sum, mut k) = (t * t, t, 0.0f64, 1.0f64);
+    while k < 45.0 { sum = sum + term / k; term = term * square; k = k + 2.0; }
+    2.0 * sum + e * 0.6931471805599453
+}
+fn exp(v: f64) -> f64 {
+    if v > 710.0 { return f64::from_bits(0x7FF0000000000000); }
+    if v < -746.0 { return 0.0; }
+    let n = (v / 0.6931471805599453) as i64;
+    let x = v - (n as f64) * 0.6931471803691238 - (n as f64) * 1.9082149292705877e-10;
+    let (mut term, mut sum, mut k) = (1.0f64, 1.0f64, 1.0f64);
+    while k < 24.0 { term = term * x / k; sum = sum + term; k = k + 1.0; }
+    let mut i = if n < 0 { 0 - n } else { n };
+    while i > 0 { sum = if n < 0 { sum / 2.0 } else { sum * 2.0 }; i -= 1; }
+    sum
+}
+/// A whole power by its products, any other by logarithms, which is right to about 14 digits.
+fn power(x: f64, y: f64) -> Result<f64, u64> {
+    if y == 0.0 { return Ok(1.0); }
+    if x == 0.0 { return if y < 0.0 { Err(DIV_ZERO) } else { Ok(0.0) }; }
+    let size = if y < 0.0 { 0.0 - y } else { y };
+    let fits = size < 9007199254740992.0;
+    if fits && (size as u64) as f64 != size && x < 0.0 { return Err(E_INVALIDARG); }
+    if fits && (size as u64) as f64 == size && size < 1100.0 {
+        let (mut n, mut base, mut r) = (size as u64, x, 1.0f64);
+        while n > 0 { if n & 1 == 1 { r = r * base; } n >>= 1; if n > 0 { base = base * base; } }
+        return Ok(if y < 0.0 { 1.0 / r } else { r });
+    }
+    let r = exp(y * ln(if x < 0.0 { 0.0 - x } else { x }));
+    Ok(if x < 0.0 && !is_even(size) { 0.0 - r } else { r })
+}
+pub fn VarPow<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    let x = match operand(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match operand(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    if x.kind == NULL || y.kind == NULL { return finish(s, to, Ok(value(NULL, 0))); }
+    let r = match power(as_real(plain(x)), as_real(plain(y))) { Ok(r) => double(r), Err(e) => Err(e) };
+    finish(s, to, r)
+}
+pub fn VarR8Pow<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let r = match power(f64::from_bits(a), f64::from_bits(b)) { Ok(r) => double(r), Err(e) => Err(e) };
+    Ok(match r { Ok(v) => { s.w64(to, v.bits)?; S_OK } Err(e) => e })
+}
+
+// Logic.
+
+const AND: u64 = 0;
+const OR: u64 = 1;
+const XOR: u64 = 2;
+const EQV: u64 = 3;
+const IMP: u64 = 4;
+/// An operand of logic: a text may also be a truth value's.
+fn logical<S: Sys>(s: &S, v: u64) -> Result<Result<Value, u64>, Fault> {
+    let r = operand(s, v)?;
+    if r.is_ok() || !is_text(s, v)? { return Ok(r); }
+    let (_, at) = inside(s, v)?;
+    Ok(from_text(s, bstr_text(s, s.r64(at)?)?, BOOL))
+}
+fn bits_of(op: u64, x: u64, y: u64) -> u64 { match op { AND => x & y, OR => x | y, XOR => x ^ y, EQV => !(x ^ y), _ => !x | y } }
+fn logic(op: u64, a: Value, b: Value) -> Result<Value, u64> {
+    let all = 0xFFFFFFFFFFFFFFFFu64;
+    if a.kind == NULL || b.kind == NULL {
+        let nothing = Ok(value(NULL, 0));
+        if a.kind == b.kind || op == XOR || op == EQV { return nothing; }
+        let other = plain(if a.kind == NULL { b } else { a });
+        let kind = if other.kind == BOOL { BOOL } else { whole_kind(kind_of(other), UI1) };
+        let x = number(other, kind)?.bits;
+        let full = if kind == UI1 { 0xFF } else { all };
+        // What decides alone: 0 for And, all bits for Or; for Imp a first of 0 or a second of all bits.
+        let decides = match op { AND => x == 0, OR => x == full, _ => if a.kind == NULL { x == full } else { x == 0 } };
+        return if decides { Ok(value(kind, if op == AND { 0 } else { full })) } else { nothing };
+    }
+    let kind = if a.kind == BOOL && b.kind == BOOL { BOOL } else { whole_kind(kind_of(a), kind_of(b)) };
+    let (x, y) = (number(plain(a), kind)?.bits, number(plain(b), kind)?.bits);
+    Ok(value(kind, tidy(kind, bits_of(op, x, y))))
+}
+fn logical_of<S: Sys>(s: &S, op: u64, a: u64, b: u64, to: u64) -> Answer {
+    let x = match logical(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match logical(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    finish(s, to, logic(op, x, y))
+}
+pub fn VarAnd<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { logical_of(s, AND, a, b, to) }
+pub fn VarOr<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { logical_of(s, OR, a, b, to) }
+pub fn VarXor<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { logical_of(s, XOR, a, b, to) }
+pub fn VarEqv<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { logical_of(s, EQV, a, b, to) }
+pub fn VarImp<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { logical_of(s, IMP, a, b, to) }
+pub fn VarNot<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
+    let x = match logical(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if x.kind == NULL { return finish(s, to, Ok(x)); }
+    let kind = if x.kind == BOOL { BOOL } else { whole_kind(kind_of(x), UI1) };
+    let r = match number(plain(x), kind) { Ok(v) => Ok(value(kind, tidy(kind, !v.bits))), Err(e) => Err(e) };
+    finish(s, to, r)
+}
+
+// One operand.
+
+fn cut_real(v: f64) -> f64 { if v >= 9007199254740992.0 || v <= -9007199254740992.0 { v } else { (v as i64) as f64 } }
+fn floor_real(v: f64) -> f64 { let c = cut_real(v); if c > v { c - 1.0 } else { c } }
+const NEGATE: u64 = 0;
+const ABSOLUTE: u64 = 1;
+const FIX: u64 = 2;
+const FLOOR: u64 = 3;
+/// A DECIMAL, by one of these four.
+fn change_dec(op: u64, d: Dec) -> Dec { match op { NEGATE => decimal::negate(d), ABSOLUTE => if d.negative { decimal::negate(d) } else { d }, FIX => decimal::cut(d).0, _ => decimal::floor(d) } }
+fn change_real(op: u64, v: f64) -> f64 { match op { NEGATE => 0.0 - v, ABSOLUTE => if v < 0.0 { 0.0 - v } else { v }, FIX => cut_real(v), _ => floor_real(v) } }
+fn change(op: u64, a: Value) -> Result<Value, u64> {
+    match a.kind {
+        NULL => Ok(a),
+        EMPTY => Ok(value(I2, 0)),
+        R4 => single_real(change_real(op, real(R4, a.bits))),
+        R8 => double(change_real(op, real(R8, a.bits))),
+        DATE => { let r = change_real(op, real(DATE, a.bits)); if date_in_range(r) { Ok(value(DATE, r.to_bits())) } else { double(r) } }
+        CY => number(dec_value(change_dec(op, as_dec(a)?)), CY),
+        DECIMAL => Ok(dec_value(change_dec(op, a.dec))),
+        _ => whole_result(change_dec(op, as_dec(a)?), if a.kind == BOOL { I2 } else { a.kind }),
+    }
+}
+fn changed<S: Sys>(s: &S, op: u64, a: u64, to: u64) -> Answer {
+    let x = match operand(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    finish(s, to, change(op, x))
+}
+pub fn VarNeg<S: Sys>(s: &S, a: u64, to: u64) -> Answer { changed(s, NEGATE, a, to) }
+pub fn VarAbs<S: Sys>(s: &S, a: u64, to: u64) -> Answer { changed(s, ABSOLUTE, a, to) }
+pub fn VarFix<S: Sys>(s: &S, a: u64, to: u64) -> Answer { changed(s, FIX, a, to) }
+pub fn VarInt<S: Sys>(s: &S, a: u64, to: u64) -> Answer { changed(s, FLOOR, a, to) }
+
+/// So many places after the point, half to even, as the digits that a double shows.
+fn round_real(v: f64, places: u64) -> f64 {
+    if places > 22 { return v; }
+    match decimal::of_real(v, 15) { Some(d) => decimal::to_real(decimal::round(d, places)), None => v }
+}
+pub fn VarRound<S: Sys>(s: &S, a: u64, places: u64, to: u64) -> Answer {
+    if negative(signed32(places)) { return Ok(E_INVALIDARG); }
+    let x = match operand(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let r = match x.kind {
+        NULL => Ok(x),
+        EMPTY | BOOL => number(plain(x), I2),
+        R4 => single_real(round_real(real(R4, x.bits), places)),
+        R8 => double(round_real(real(R8, x.bits), places)),
+        DATE => Ok(value(DATE, round_real(real(DATE, x.bits), places).to_bits())),
+        CY => match as_dec(x) { Ok(d) => number(dec_value(decimal::round(d, places)), CY), Err(e) => Err(e) },
+        DECIMAL => Ok(dec_value(decimal::round(x.dec, places))),
+        _ => Ok(x),
+    };
+    finish(s, to, r)
+}
+pub fn VarR8Round<S: Sys>(s: &S, v: u64, places: u64, to: u64) -> Answer {
+    if to == 0 || negative(signed32(places)) { return Ok(E_INVALIDARG); }
+    s.w64(to, round_real(f64::from_bits(v), places).to_bits())?;
+    Ok(S_OK)
+}
+
+// Texts.
+
+/// A value's text for joining: none for VT_NULL and VT_EMPTY.
+fn joined<S: Sys>(s: &S, b: &mut Buffer<S>, v: u64) -> Result<Result<bool, u64>, Fault> {
+    let (kind, at) = inside(s, v)?;
+    if kind == NULL { return Ok(Ok(true)); }
+    if kind == EMPTY { return Ok(Ok(false)); }
+    if kind == BSTR { let w = bstr_text(s, s.r64(at)?)?; b.wide(w); return Ok(Ok(false)); }
+    let x = if kind == DISPATCH { match operand(s, v)? { Ok(x) => x, Err(e) => return Ok(Err(e)) } } else if kind == ERROR { return Ok(Err(MISMATCH)); } else { match load(s, kind, at)? { Ok(x) => x, Err(_) => return Ok(Err(MISMATCH)) } };
+    Ok(match put_value(s, b, x, true, 0) { Ok(()) => Ok(false), Err(e) => Err(e) })
+}
+pub fn VarCat<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    if a == 0 || b == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let mut t = Buffer::new(s);
+    let x = match joined(s, &mut t, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match joined(s, &mut t, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    if x && y { return finish(s, to, Ok(value(NULL, 0))); }
+    let p = new_bstr(s, t.done())?;
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    finish(s, to, Ok(value(BSTR, p)))
+}
+pub fn VarBstrCat<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let (x, y) = (crate::ole::SysStringByteLen(s, a)?, crate::ole::SysStringByteLen(s, b)?);
+    let r = crate::ole::SysAllocStringByteLen(s, 0, x + y)?;
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    if x != 0 { s.give(r, s.span(a, x, READ)?, x)?; }
+    if y != 0 { s.give(r + x, s.span(b, y, READ)?, y)?; }
+    s.w64(to, r)?;
+    Ok(S_OK)
+}
+/// VARCMP_LT 0, VARCMP_EQ 1 or VARCMP_GT 2, as the locale orders texts.
+fn order<S: Sys>(s: &S, a: Wide, b: Wide, flags: u64) -> Answer {
+    if a.count == 0 || b.count == 0 { return Ok(if a.count == b.count { 1 } else if a.count == 0 { 0 } else { 2 }); }
+    let r = crate::k_text::CompareStringW(s, 0x409, flags & 0x00FFFFFF, a.at, a.count, b.at, b.count)? & 0xFFFFFFFF;
+    Ok(if r == 0 { E_INVALIDARG } else { r - 1 })
+}
+/// Without a locale the bytes are compared. No text and an empty one are the same.
+pub fn VarBstrCmp<S: Sys>(s: &S, a: u64, b: u64, locale: u64, flags: u64) -> Answer {
+    let (x, y) = (bstr_text(s, a)?, bstr_text(s, b)?);
+    if locale & 0xFFFFFFFF != 0 { return order(s, x, y, flags); }
+    let mut i = 0u64;
+    while i < x.count && i < y.count { let (p, q) = (x.get(i), y.get(i)); if p != q { return Ok(if p < q { 0 } else { 2 }); } i += 1; }
+    Ok(if x.count == y.count { 1 } else if x.count < y.count { 0 } else { 2 })
+}
+
+// Comparing.
+
+fn order_reals(x: f64, y: f64) -> u64 { if x < y { 0 } else if x == y { 1 } else { 2 } }
+fn order_values(a: Value, b: Value) -> u64 {
+    let (a, b) = (plain(a), plain(b));
+    if a.kind == R4 || a.kind == R8 || a.kind == DATE || b.kind == R4 || b.kind == R8 || b.kind == DATE { return order_reals(as_real(a), as_real(b)); }
+    match (as_dec(a), as_dec(b)) { (Ok(x), Ok(y)) => decimal::cmp(x, y), _ => order_reals(as_real(a), as_real(b)) }
+}
+/// VARCMP_NULL 3 if one is VT_NULL. A number is less than a text; nothing at all is an empty text or 0.
+pub fn VarCmp<S: Sys>(s: &S, a: u64, b: u64, _locale: u64, flags: u64) -> Answer {
+    if a == 0 || b == 0 { return Ok(E_INVALIDARG); }
+    let (x, y) = (inside(s, a)?, inside(s, b)?);
+    if x.0 == NULL || y.0 == NULL { return Ok(NULL_RESULT); }
+    let (p, q) = (x.0 == BSTR, y.0 == BSTR);
+    if p || q {
+        if (p || x.0 == EMPTY) && (q || y.0 == EMPTY) {
+            let none = Wide { at: 0, count: 0 };
+            let (v, w) = (if p { bstr_text(s, s.r64(x.1)?)? } else { none }, if q { bstr_text(s, s.r64(y.1)?)? } else { none });
+            return order(s, v, w, flags);
+        }
+        return Ok(if q { 0 } else { 2 });
+    }
+    let x = match operand(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match operand(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    if x.kind == NULL || y.kind == NULL { return Ok(NULL_RESULT); }
+    Ok(order_values(x, y))
+}
+pub fn VarR4CmpR8<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(order_reals(real(R4, a & 0xFFFFFFFF), f64::from_bits(b))) }
+
+// DECIMALs, each behind a pointer.
+
+fn dec<S: Sys>(s: &S, at: u64) -> Result<Result<Dec, u64>, Fault> {
+    if at == 0 { return Ok(Err(E_INVALIDARG)); }
+    Ok(match load(s, DECIMAL, at)? { Ok(v) => Ok(v.dec), Err(e) => Err(e) })
+}
+fn give_dec<S: Sys>(s: &S, to: u64, d: Option<Dec>) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let Some(d) = d else { return Ok(OVERFLOW); };
+    save(s, dec_value(d), to)?;
+    Ok(S_OK)
+}
+fn dec_pair<S: Sys>(s: &S, op: u64, a: u64, b: u64, to: u64) -> Answer {
+    let x = match dec(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match dec(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    let r = match op { PLUS => decimal::add(x, y), MINUS => decimal::sub(x, y), TIMES => decimal::mul(x, y), _ => { if decimal::zero(y) { return Ok(DIV_ZERO); } decimal::div(x, y) } };
+    give_dec(s, to, r)
+}
+pub fn VarDecAdd<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { dec_pair(s, PLUS, a, b, to) }
+pub fn VarDecSub<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { dec_pair(s, MINUS, a, b, to) }
+pub fn VarDecMul<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { dec_pair(s, TIMES, a, b, to) }
+pub fn VarDecDiv<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { dec_pair(s, 3, a, b, to) }
+fn dec_change<S: Sys>(s: &S, op: u64, a: u64, to: u64) -> Answer { match dec(s, a)? { Ok(d) => give_dec(s, to, Some(change_dec(op, d))), Err(e) => Ok(e) } }
+pub fn VarDecNeg<S: Sys>(s: &S, a: u64, to: u64) -> Answer { dec_change(s, NEGATE, a, to) }
+pub fn VarDecAbs<S: Sys>(s: &S, a: u64, to: u64) -> Answer { dec_change(s, ABSOLUTE, a, to) }
+pub fn VarDecFix<S: Sys>(s: &S, a: u64, to: u64) -> Answer { dec_change(s, FIX, a, to) }
+pub fn VarDecInt<S: Sys>(s: &S, a: u64, to: u64) -> Answer { dec_change(s, FLOOR, a, to) }
+pub fn VarDecRound<S: Sys>(s: &S, a: u64, places: u64, to: u64) -> Answer {
+    if negative(signed32(places)) { return Ok(E_INVALIDARG); }
+    match dec(s, a)? { Ok(d) => give_dec(s, to, Some(decimal::round(d, places & 0xFFFFFFFF))), Err(e) => Ok(e) }
+}
+/// A missing DECIMAL is VARCMP_NULL.
+pub fn VarDecCmp<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    if a == 0 || b == 0 { return Ok(NULL_RESULT); }
+    let x = match dec(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let y = match dec(s, b)? { Ok(y) => y, Err(e) => return Ok(e) };
+    Ok(decimal::cmp(x, y))
+}
+pub fn VarDecCmpR8<S: Sys>(s: &S, a: u64, b: u64) -> Answer {
+    if a == 0 { return Ok(NULL_RESULT); }
+    let x = match dec(s, a)? { Ok(x) => x, Err(e) => return Ok(e) };
+    Ok(match decimal::of_real(f64::from_bits(b), 15) { Some(y) => decimal::cmp(x, y), None => order_reals(decimal::to_real(x), f64::from_bits(b)) })
+}
+
+// Currency: a number of ten-thousandths.
+
+fn give_cy<S: Sys>(s: &S, to: u64, d: Option<Dec>) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let Some(d) = d else { return Ok(OVERFLOW); };
+    let Some(c) = decimal::to_currency(d) else { return Ok(OVERFLOW); };
+    s.w64(to, c)?;
+    Ok(S_OK)
+}
+fn cy(v: u64) -> Dec { decimal::of_currency(v) }
+pub fn VarCyAdd<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { give_cy(s, to, decimal::add(cy(a), cy(b))) }
+pub fn VarCySub<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { give_cy(s, to, decimal::sub(cy(a), cy(b))) }
+pub fn VarCyMul<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { give_cy(s, to, decimal::mul(cy(a), cy(b))) }
+pub fn VarCyMulI4<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { give_cy(s, to, decimal::mul(cy(a), decimal::of_signed(signed32(b)))) }
+pub fn VarCyMulI8<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer { give_cy(s, to, decimal::mul(cy(a), decimal::of_signed(b))) }
+pub fn VarCyNeg<S: Sys>(s: &S, a: u64, to: u64) -> Answer { give_cy(s, to, Some(change_dec(NEGATE, cy(a)))) }
+pub fn VarCyAbs<S: Sys>(s: &S, a: u64, to: u64) -> Answer { give_cy(s, to, Some(change_dec(ABSOLUTE, cy(a)))) }
+pub fn VarCyFix<S: Sys>(s: &S, a: u64, to: u64) -> Answer { give_cy(s, to, Some(change_dec(FIX, cy(a)))) }
+pub fn VarCyInt<S: Sys>(s: &S, a: u64, to: u64) -> Answer { give_cy(s, to, Some(change_dec(FLOOR, cy(a)))) }
+pub fn VarCyRound<S: Sys>(s: &S, a: u64, places: u64, to: u64) -> Answer { if negative(signed32(places)) { return Ok(E_INVALIDARG); } give_cy(s, to, Some(decimal::round(cy(a), places & 0xFFFFFFFF))) }
+pub fn VarCyCmp<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(decimal::cmp(cy(a), cy(b))) }
+pub fn VarCyCmpR8<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(order_reals(decimal::to_real(cy(a)), f64::from_bits(b))) }

@@ -28,24 +28,28 @@ const NTE_NO_KEY: u64 = 0x8009000D;
 const NTE_BAD_UID: u64 = 0x80090001;
 
 /// The provider handle that CryptAcquireContext gives.
-const PROVIDER: u64 = 0x4D415354;
+pub const PROVIDER: u64 = 0x4D415354;
 
 // The objects: each in the runtime's memory, in a list; the guest has their addresses as its handles.
 const O_NEXT: u64 = 0;
 const O_KIND: u64 = 8;
-const O_ALGORITHM: u64 = 16;
-const O_DATA: u64 = 24;
+pub const O_ALGORITHM: u64 = 16;
+pub const O_DATA: u64 = 24;
 const O_SIZE: u64 = 32;
 const O_ROOM: u64 = 40;
 const O_DONE: u64 = 48;
+/// The key of an HMAC: its size and its bytes.
+const O_KEY: u64 = 56;
 const O_DIGEST: u64 = 64;
 const O_TOTAL: u64 = 128;
 
 const HASH: u64 = 1;
 const EVENT_SOURCE: u64 = 2;
 const PROVIDER_REGISTRATION: u64 = 3;
+pub const KEY: u64 = 5;
+const CALG_HMAC: u64 = 0x8009;
 
-fn new_object<S: Sys>(s: &S, kind: u64) -> u64 {
+pub fn new_object<S: Sys>(s: &S, kind: u64) -> u64 {
     let o = keep(O_TOTAL);
     poke(o + O_KIND, kind);
     poke(o + O_NEXT, s.p(ADVAPI_OBJECTS));
@@ -53,7 +57,7 @@ fn new_object<S: Sys>(s: &S, kind: u64) -> u64 {
     o
 }
 /// An object of a kind, by the handle the guest has, if it is one.
-fn object_of<S: Sys>(s: &S, h: u64, kind: u64) -> Option<u64> {
+pub fn object_of<S: Sys>(s: &S, h: u64, kind: u64) -> Option<u64> {
     let mut o = s.p(ADVAPI_OBJECTS);
     while o != 0 { if o == h { return if peek(o + O_KIND) == kind { Some(o) } else { None }; } o = peek(o + O_NEXT); }
     None
@@ -65,6 +69,7 @@ fn forget<S: Sys>(s: &S, o: u64) {
         if x == o {
             if link == 0 { s.set_p(ADVAPI_OBJECTS, peek(x + O_NEXT)); } else { poke(link + O_NEXT, peek(x + O_NEXT)); }
             if peek(x + O_DATA) != 0 { give_back(peek(x + O_DATA)); }
+            if peek(x + O_KEY) != 0 { give_back(peek(x + O_KEY)); }
             give_back(x);
             return;
         }
@@ -254,13 +259,25 @@ fn digest_kind(algorithm: u64) -> u64 {
 }
 fn digest_size(kind: u64) -> u64 { match kind { 1 => 16, 2 => 20, 3 => 32, 4 => 48, 5 => 64, _ => 0 } }
 
-/// CryptCreateHash: a hash of an algorithm. Partial: the keyed ones (HMAC, MAC) need a key, which Mast's
-/// providers don't hold.
+/// CryptCreateHash: a hash of an algorithm, or CALG_HMAC with a key, whose hash CryptSetHashParam gives after.
+/// Partial: CALG_MAC isn't there.
 pub fn CryptCreateHash<S: Sys>(s: &S, provider: u64, algorithm: u64, key: u64, flags: u64, out: u64) -> Answer {
     if provider != PROVIDER { return fail(s, NTE_BAD_UID); }
     if flags != 0 { return fail(s, NTE_BAD_FLAGS); }
-    if key != 0 { return fail(s, NTE_BAD_KEY); }
     let algorithm = algorithm & 0xFFFFFFFF;
+    if algorithm == CALG_HMAC {
+        let Some((bytes, n)) = crate::keys::bytes_of(s, key) else { return fail(s, NTE_BAD_KEY); };
+        s.span(out, 8, WRITE)?;
+        let o = new_object(s, HASH);
+        poke(o + O_ALGORITHM, algorithm);
+        let kept = keep(8 + n);
+        poke(kept, n);
+        copy(kept + 8, bytes, n);
+        poke(o + O_KEY, kept);
+        s.w64(out, o)?;
+        return Ok(1);
+    }
+    if key != 0 { return fail(s, NTE_BAD_KEY); }
     if digest_kind(algorithm) == 0 { return fail(s, NTE_BAD_ALGID); }
     let o = new_object(s, HASH);
     poke(o + O_ALGORITHM, algorithm);
@@ -287,18 +304,25 @@ pub fn CryptHashData<S: Sys>(s: &S, h: u64, from: u64, size: u64, _flags: u64) -
     poke(o + O_SIZE, have + size);
     Ok(1)
 }
+/// The hash that an HMAC is made with is in the upper half of its algorithm.
+fn kind_in(o: u64) -> u64 { let a = peek(o + O_ALGORITHM); if a >> 32 != 0 { a >> 32 } else { a } }
+/// The digest of a hash by its handle: its kind for `s.digest`, where it is and how long.
+pub fn digest_of<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
+    match object_of(s, h, HASH) { Some(o) => { let n = finish(s, o); Some((digest_kind(kind_in(o)), o + O_DIGEST, n)) } None => None }
+}
 /// The digest of a hash, made the first time it is asked for; then the hash takes no more data.
 fn finish<S: Sys>(s: &S, o: u64) -> u64 {
-    let kind = digest_kind(peek(o + O_ALGORITHM));
+    let kind = digest_kind(kind_in(o));
     if peek(o + O_DONE) == 0 {
         let at = if peek(o + O_DATA) != 0 { peek(o + O_DATA) } else { o + O_DIGEST };
-        s.digest(kind, 0, 0, at, peek(o + O_SIZE), o + O_DIGEST);
+        let k = peek(o + O_KEY);
+        s.digest(kind, if k != 0 { k + 8 } else { 0 }, if k != 0 { peek(k) } else { 0 }, at, peek(o + O_SIZE), o + O_DIGEST);
         poke(o + O_DONE, 1);
     }
     digest_size(kind)
 }
 /// Gives bytes as CryptoAPI's Get functions do: the size always, the bytes if they fit.
-fn give_bytes<S: Sys>(s: &S, at: u64, n: u64, to: u64, size_at: u64) -> Answer {
+pub fn give_bytes<S: Sys>(s: &S, at: u64, n: u64, to: u64, size_at: u64) -> Answer {
     if size_at == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
     let room = s.r32(size_at)?;
     s.w32(size_at, n)?;
@@ -313,11 +337,11 @@ pub fn CryptGetHashParam<S: Sys>(s: &S, h: u64, which: u64, to: u64, size_at: u6
     let v = scratch(s, 8);
     match which & 0xFFFFFFFF {
         // HP_ALGID
-        1 => { poke32(v, peek(o + O_ALGORITHM)); give_bytes(s, v, 4, to, size_at) }
+        1 => { poke32(v, peek(o + O_ALGORITHM) & 0xFFFFFFFF); give_bytes(s, v, 4, to, size_at) }
         // HP_HASHVAL
-        2 => { let n = if to == 0 { digest_size(digest_kind(peek(o + O_ALGORITHM))) } else { finish(s, o) }; give_bytes(s, o + O_DIGEST, n, to, size_at) }
+        2 => { let n = if to == 0 { digest_size(digest_kind(kind_in(o))) } else { finish(s, o) }; give_bytes(s, o + O_DIGEST, n, to, size_at) }
         // HP_HASHSIZE
-        4 => { poke32(v, digest_size(digest_kind(peek(o + O_ALGORITHM)))); give_bytes(s, v, 4, to, size_at) }
+        4 => { poke32(v, digest_size(digest_kind(kind_in(o)))); give_bytes(s, v, 4, to, size_at) }
         _ => fail(s, NTE_BAD_TYPE),
     }
 }
@@ -325,8 +349,15 @@ pub fn CryptGetHashParam<S: Sys>(s: &S, h: u64, which: u64, to: u64, size_at: u6
 pub fn CryptSetHashParam<S: Sys>(s: &S, h: u64, which: u64, from: u64, flags: u64) -> Answer {
     let Some(o) = object_of(s, h, HASH) else { return fail(s, NTE_BAD_HASH); };
     if flags != 0 { return fail(s, NTE_BAD_FLAGS); }
+    // HP_HMAC_INFO: HMAC_INFO's HashAlgid. Partial: its own inner and outer texts aren't taken.
+    if which & 0xFFFFFFFF == 5 && peek(o + O_KEY) != 0 {
+        let a = s.r32(from)?;
+        if digest_kind(a) == 0 { return fail(s, NTE_BAD_ALGID); }
+        poke(o + O_ALGORITHM, CALG_HMAC | a << 32);
+        return Ok(1);
+    }
     if which & 0xFFFFFFFF != 2 { return fail(s, NTE_BAD_TYPE); }
-    let n = digest_size(digest_kind(peek(o + O_ALGORITHM)));
+    let n = digest_size(digest_kind(kind_in(o)));
     copy(o + O_DIGEST, s.span(from, n, READ)?, n);
     poke(o + O_DONE, 1);
     Ok(1)
@@ -337,6 +368,7 @@ pub fn CryptDuplicateHash<S: Sys>(s: &S, h: u64, _reserved: u64, _flags: u64, ou
     let next = peek(c + O_NEXT);
     copy(c, o, O_TOTAL);
     poke(c + O_NEXT, next);
+    if peek(o + O_KEY) != 0 { let n = 8 + peek(peek(o + O_KEY)); let k = keep(n); copy(k, peek(o + O_KEY), n); poke(c + O_KEY, k); }
     if peek(o + O_DATA) != 0 { let d = keep(peek(o + O_ROOM)); copy(d, peek(o + O_DATA), peek(o + O_SIZE)); poke(c + O_DATA, d); }
     s.w64(out, c)?;
     Ok(1)
@@ -344,16 +376,15 @@ pub fn CryptDuplicateHash<S: Sys>(s: &S, h: u64, _reserved: u64, _flags: u64, ou
 pub fn CryptDestroyHash<S: Sys>(s: &S, h: u64) -> Answer {
     match object_of(s, h, HASH) { Some(o) => { forget(s, o); Ok(1) } None => fail(s, NTE_BAD_HASH) }
 }
-/// The keys. Mast's providers have no key containers and make no keys, so there is never a key to use: these
-/// functions are partial, and a key handle is always a bad one.
+/// The keys: those of ciphers are in `keys`. Mast's providers have no key containers, so the user has none of RSA.
 pub fn CryptGetUserKey<S: Sys>(s: &S, provider: u64, _spec: u64, _out: u64) -> Answer {
     if provider != PROVIDER { return fail(s, NTE_BAD_UID); }
     fail(s, NTE_NO_KEY)
 }
-pub fn CryptDestroyKey<S: Sys>(s: &S, _key: u64) -> Answer { fail(s, NTE_BAD_KEY) }
-pub fn CryptExportKey<S: Sys>(s: &S, _key: u64, _with: u64, _kind: u64, _flags: u64, _to: u64, _size: u64) -> Answer { fail(s, NTE_BAD_KEY) }
-pub fn CryptDecrypt<S: Sys>(s: &S, _key: u64, _hash: u64, _last: u64, _flags: u64, _data: u64, _size: u64) -> Answer { fail(s, NTE_BAD_KEY) }
-pub fn CryptEncrypt<S: Sys>(s: &S, _key: u64, _hash: u64, _last: u64, _flags: u64, _data: u64, _size: u64, _room: u64) -> Answer { fail(s, NTE_BAD_KEY) }
+pub fn CryptDestroyKey<S: Sys>(s: &S, key: u64) -> Answer { match object_of(s, key, KEY) { Some(o) => { forget(s, o); Ok(1) } None => fail(s, NTE_BAD_KEY) } }
+pub fn CryptExportKey<S: Sys>(s: &S, key: u64, _with: u64, kind: u64, _flags: u64, to: u64, size: u64) -> Answer { crate::keys::export(s, key, kind, to, size) }
+pub fn CryptDecrypt<S: Sys>(s: &S, key: u64, hash: u64, last: u64, _flags: u64, data: u64, size: u64) -> Answer { crate::keys::decrypt(s, key, hash, last, data, size) }
+pub fn CryptEncrypt<S: Sys>(s: &S, key: u64, hash: u64, last: u64, _flags: u64, data: u64, size: u64, room: u64) -> Answer { crate::keys::encrypt(s, key, hash, last, data, size, room) }
 pub fn CryptSignHashW<S: Sys>(s: &S, h: u64, _spec: u64, _description: u64, _flags: u64, _to: u64, _size: u64) -> Answer {
     if object_of(s, h, HASH).is_none() { return fail(s, NTE_BAD_HASH); }
     fail(s, NTE_NO_KEY)

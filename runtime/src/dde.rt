@@ -1,0 +1,422 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Dynamic data exchange: DDEML's strings, data and conversations, and the packing of WM_DDE messages' parameters.
+//! Partial: a conversation is between instances of one thread, whose routines are called at once; a server of
+//! another thread or program isn't found, so DdeConnect says that no conversation was established.
+
+use crate::effects::*;
+use crate::k_atoms;
+use crate::k_memory::free_guest;
+use crate::k_process::{DDE, kept};
+use crate::own::{Wide, fill, keep};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::text;
+
+// DMLERR_: no memory, an instance that isn't one, a parameter that isn't good, and others.
+const NOT_INITIALIZED: u64 = 0x4003;
+const DLL_USAGE: u64 = 0x4004;
+const INVALID_PARAMETER: u64 = 0x4006;
+const MEMORY_ERROR: u64 = 0x4008;
+const NOT_PROCESSED: u64 = 0x4009;
+const NO_CONVERSATION: u64 = 0x400A;
+
+// The kinds of calls of an instance's routine.
+const XTYP_ADVDATA: u64 = 0x4010;
+const XTYP_ADVREQ: u64 = 0x2022;
+const XTYP_ADVSTART: u64 = 0x1030;
+const XTYP_ADVSTOP: u64 = 0x8040;
+const XTYP_EXECUTE: u64 = 0x4050;
+const XTYP_CONNECT: u64 = 0x1062;
+const XTYP_CONNECT_CONFIRM: u64 = 0x8072;
+const XTYP_POKE: u64 = 0x4090;
+const XTYP_REQUEST: u64 = 0x20B0;
+const XTYP_DISCONNECT: u64 = 0x80C2;
+
+// The table: instances, services with their instance, conversations, and the items that a conversation is told of.
+const MOST: u64 = 32;
+const LINKS: u64 = 64;
+// An instance: its number, routine, flags, last error, and thread.
+const I_ID: u64 = 0;
+const I_ROUTINE: u64 = 8;
+const I_FLAGS: u64 = 16;
+const I_ERROR: u64 = 24;
+const I_THREAD: u64 = 32;
+const I_SIZE: u64 = 40;
+const SERVICES: u64 = MOST * I_SIZE;
+// A conversation: whether it is, the client's instance and the server's, the service, the topic, and each side's number.
+const CONVERSATIONS: u64 = SERVICES + 16 * MOST;
+const C_USED: u64 = 0;
+const C_CLIENT: u64 = 8;
+const C_SERVER: u64 = 16;
+const C_SERVICE: u64 = 24;
+const C_TOPIC: u64 = 32;
+const C_USER: u64 = 40;
+const C_SIZE: u64 = 56;
+// An advise loop: its conversation + 1, the item, the format, and whether only a notice is sent.
+const ADVISES: u64 = CONVERSATIONS + MOST * C_SIZE;
+const TABLE: u64 = ADVISES + 32 * LINKS;
+// A conversation's handle: this, 4 times its index, and 1 for the client's side or 2 for the server's.
+const HANDLES: u64 = 0xDDE000;
+
+fn table<S: Sys>(s: &S) -> u64 {
+    let place = kept(s, DDE);
+    if peek(place) == 0 { let t = keep(TABLE); fill(t, 0, TABLE); poke(place, t); }
+    peek(place)
+}
+fn instance<S: Sys>(s: &S, id: u64) -> u64 {
+    let id = id & 0xFFFFFFFF;
+    let i = (id & 0xFFFF).wrapping_sub(1);
+    if id >> 16 != 0xDDE || i >= MOST { return 0; }
+    let e = table(s) + I_SIZE * i;
+    if peek(e + I_ID) == id { e } else { 0 }
+}
+/// An error of an instance; the result is 0.
+fn wrong(i: u64, error: u64) -> Answer { if i != 0 { poke(i + I_ERROR, error); } Ok(0) }
+/// Calls an instance's routine: the kind, the format, the conversation, two strings, data and two numbers.
+fn tell<S: Sys>(s: &S, i: u64, kind: u64, format: u64, talk: u64, one: u64, two: u64, data: u64, a: u64) -> Answer {
+    if i == 0 || peek(i + I_ROUTINE) == 0 { return Ok(0); }
+    s.call(peek(i + I_ROUTINE), &[kind, format, talk, one, two, data, a, 0])
+}
+
+fn initialize<S: Sys>(s: &S, id: u64, routine: u64, flags: u64) -> Answer {
+    if id == 0 || routine == 0 { return Ok(INVALID_PARAMETER); }
+    let had = s.r32(id)?;
+    if had != 0 {
+        let i = instance(s, had);
+        if i == 0 { return Ok(INVALID_PARAMETER); }
+        poke(i + I_FLAGS, flags & 0xFFFFFFFF);
+        return Ok(0);
+    }
+    let t = table(s);
+    let mut k = 0u64;
+    while k < MOST {
+        let i = t + I_SIZE * k;
+        if peek(i + I_ID) == 0 {
+            let number = 0xDDE0000 | (k + 1);
+            s.w32(id, number)?;
+            poke(i + I_ID, number);
+            poke(i + I_ROUTINE, routine);
+            poke(i + I_FLAGS, flags & 0xFFFFFFFF);
+            poke(i + I_ERROR, 0);
+            poke(i + I_THREAD, s.t(THREAD_ID));
+            return Ok(0);
+        }
+        k += 1;
+    }
+    // DMLERR_SYS_ERROR
+    Ok(0x400F)
+}
+pub fn DdeInitializeW<S: Sys>(s: &S, id: u64, routine: u64, flags: u64, _reserved: u64) -> Answer { initialize(s, id, routine, flags) }
+pub fn DdeInitializeA<S: Sys>(s: &S, id: u64, routine: u64, flags: u64, _reserved: u64) -> Answer { initialize(s, id, routine, flags) }
+pub fn DdeUninitialize<S: Sys>(s: &S, id: u64) -> Answer {
+    let i = instance(s, id);
+    if i == 0 { return Ok(0); }
+    let t = table(s);
+    let mut k = 0u64;
+    while k < MOST {
+        let c = t + CONVERSATIONS + C_SIZE * k;
+        if peek(c + C_USED) != 0 && peek(c + C_CLIENT) == peek(i + I_ID) { DdeDisconnect(s, HANDLES + 4 * k + 1)?; }
+        if peek(c + C_USED) != 0 && peek(c + C_SERVER) == peek(i + I_ID) { DdeDisconnect(s, HANDLES + 4 * k + 2)?; }
+        if peek(t + SERVICES + 16 * k) == peek(i + I_ID) { poke(t + SERVICES + 16 * k, 0); }
+        k += 1;
+    }
+    poke(i + I_ID, 0);
+    Ok(1)
+}
+/// The last error, which asking for it clears.
+pub fn DdeGetLastError<S: Sys>(s: &S, id: u64) -> Answer {
+    let i = instance(s, id);
+    if i == 0 { return Ok(NOT_INITIALIZED); }
+    let e = peek(i + I_ERROR);
+    poke(i + I_ERROR, 0);
+    Ok(e)
+}
+
+// Strings: the session's atoms.
+
+fn string<S: Sys>(s: &S, id: u64, w: Wide) -> Answer {
+    let i = instance(s, id);
+    if i == 0 { return Ok(0); }
+    if w.count == 0 || w.count > 255 { return Ok(0); }
+    let a = k_atoms::find(s, true, w, true);
+    if a == 0 { return wrong(i, 0x400F); }
+    Ok(a)
+}
+pub fn DdeCreateStringHandleW<S: Sys>(s: &S, id: u64, at: u64, _page: u64) -> Answer { if at == 0 { return Ok(0); } let w = s.wide(at)?; string(s, id, w) }
+pub fn DdeCreateStringHandleA<S: Sys>(s: &S, id: u64, at: u64, _page: u64) -> Answer { if at == 0 { return Ok(0); } let w = crate::k_base::narrow_in(s, at)?; string(s, id, w) }
+pub fn DdeFreeStringHandle<S: Sys>(s: &S, _id: u64, string: u64) -> Answer { Ok(if string != 0 && k_atoms::drop_atom(s, true, string & 0xFFFF) { 1 } else { 0 }) }
+pub fn DdeKeepStringHandle<S: Sys>(s: &S, _id: u64, string: u64) -> Answer {
+    match k_atoms::name(s, true, string & 0xFFFF) { Some(w) => Ok(if k_atoms::find(s, true, w, true) != 0 { 1 } else { 0 }), None => Ok(0) }
+}
+/// DdeCmpStringHandles: -1, 0 or 1; atoms of the same text are the same.
+pub fn DdeCmpStringHandles<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(if a == b { 0 } else if a < b { 0xFFFFFFFF } else { 1 }) }
+fn told<S: Sys>(s: &S, string: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let Some(w) = k_atoms::name(s, true, string & 0xFFFF) else { return Ok(0); };
+    if to == 0 { return Ok(w.count); }
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return Ok(0); }
+    let n = least(w.count, room - 1);
+    if narrow { let (p, n, _) = text::narrow(s, text::ANSI, w.first(n), 63); s.give(to, p, n)?; s.w8(to + n, 0)?; return Ok(n); }
+    s.give_wide(to, w.first(n))?;
+    Ok(n)
+}
+pub fn DdeQueryStringW<S: Sys>(s: &S, _id: u64, string: u64, to: u64, room: u64, _page: u64) -> Answer { told(s, string, to, room, false) }
+pub fn DdeQueryStringA<S: Sys>(s: &S, _id: u64, string: u64, to: u64, room: u64, _page: u64) -> Answer { told(s, string, to, room, true) }
+
+// Data: a block of the program's memory with a mark, the size, the item, the format and whether the program keeps it.
+
+const D_HEAD: u64 = 40;
+const D_MARK: u64 = 0x4444454D;
+fn is_data<S: Sys>(s: &S, h: u64) -> bool { if h & 15 != 0 || h == 0 { return false; } match s.r64(h) { Ok(v) => v == D_MARK, Err(_) => false } }
+fn new_data<S: Sys>(s: &S, from: u64, size: u64, offset: u64, item: u64, format: u64, keep_it: u64) -> Answer {
+    let h = guest_keep(s, D_HEAD + offset + size);
+    if h == 0 { return Ok(0); }
+    s.clear(h, D_HEAD + offset)?;
+    s.w64(h, D_MARK)?;
+    s.w64(h + 8, offset + size)?;
+    s.w64(h + 16, item)?;
+    s.w64(h + 24, format & 0xFFFF)?;
+    s.w64(h + 32, keep_it & 1)?;
+    if from != 0 && size != 0 { let p = s.span(from, size, READ)?; s.give(h + D_HEAD + offset, p, size)?; }
+    Ok(h)
+}
+pub fn DdeCreateDataHandle<S: Sys>(s: &S, id: u64, from: u64, size: u64, offset: u64, item: u64, format: u64, flags: u64) -> Answer {
+    let i = instance(s, id);
+    if i == 0 { return Ok(0); }
+    let h = new_data(s, from, size & 0xFFFFFFFF, offset & 0xFFFFFFFF, item, format, flags)?;
+    if h == 0 { return wrong(i, MEMORY_ERROR); }
+    Ok(h)
+}
+pub fn DdeAddData<S: Sys>(s: &S, h: u64, from: u64, size: u64, offset: u64) -> Answer {
+    if !is_data(s, h) { return Ok(0); }
+    let (size, offset) = (size & 0xFFFFFFFF, offset & 0xFFFFFFFF);
+    let old = s.r64(h + 8)?;
+    if offset + size <= old { let p = s.span(from, size, READ)?; s.give(h + D_HEAD + offset, p, size)?; return Ok(h); }
+    let n = new_data(s, 0, 0, offset + size, s.r64(h + 16)?, s.r64(h + 24)?, s.r64(h + 32)?)?;
+    if n == 0 { return Ok(0); }
+    let p = s.span(h + D_HEAD, least(old, offset + size), READ)?;
+    s.give(n + D_HEAD, p, least(old, offset + size))?;
+    let p = s.span(from, size, READ)?;
+    s.give(n + D_HEAD + offset, p, size)?;
+    DdeFreeDataHandle(s, h)?;
+    Ok(n)
+}
+/// DdeGetData: copies from an offset, or without a buffer says how much there is.
+pub fn DdeGetData<S: Sys>(s: &S, h: u64, to: u64, room: u64, offset: u64) -> Answer {
+    if !is_data(s, h) { return Ok(0); }
+    let (size, offset) = (s.r64(h + 8)?, offset & 0xFFFFFFFF);
+    if to == 0 { return Ok(size); }
+    if offset >= size { return Ok(0); }
+    let n = least(size - offset, room & 0xFFFFFFFF);
+    let p = s.span(h + D_HEAD + offset, n, READ)?;
+    s.give(to, p, n)?;
+    Ok(n)
+}
+pub fn DdeAccessData<S: Sys>(s: &S, h: u64, size: u64) -> Answer { if !is_data(s, h) { return Ok(0); } s.want32(size, s.r64(h + 8)?)?; Ok(h + D_HEAD) }
+pub fn DdeUnaccessData<S: Sys>(s: &S, h: u64) -> Answer { Ok(if is_data(s, h) { 1 } else { 0 }) }
+pub fn DdeFreeDataHandle<S: Sys>(s: &S, h: u64) -> Answer { if !is_data(s, h) { return Ok(0); } s.w64(h, 0)?; free_guest(s, h); Ok(1) }
+
+// Services and conversations.
+
+/// DdeNameService: DNS_REGISTER 1, DNS_UNREGISTER 2; the filters 4 and 8 are taken and change nothing.
+pub fn DdeNameService<S: Sys>(s: &S, id: u64, name: u64, _two: u64, what: u64) -> Answer {
+    let i = instance(s, id);
+    if i == 0 { return Ok(0); }
+    let t = table(s) + SERVICES;
+    let (name, id) = (name & 0xFFFF, peek(i + I_ID));
+    if what & 1 != 0 && name == 0 { return wrong(i, INVALID_PARAMETER); }
+    let mut k = 0u64;
+    while k < MOST {
+        let e = t + 16 * k;
+        if what & 2 != 0 && peek(e) == id && (name == 0 || peek(e + 8) == name) { poke(e, 0); }
+        if what & 1 != 0 && peek(e) == 0 { poke(e, id); poke(e + 8, name); return Ok(1); }
+        k += 1;
+    }
+    Ok(if what & 1 != 0 { 0 } else { 1 })
+}
+/// The server's instance that has a service, on this thread.
+fn server_of<S: Sys>(s: &S, service: u64, from: u64) -> u64 {
+    let t = table(s) + SERVICES;
+    let mut k = 0u64;
+    while k < MOST {
+        let e = t + 16 * k;
+        k += 1;
+        if peek(e) == 0 || (service != 0 && peek(e + 8) != service) { continue; }
+        let i = instance(s, peek(e));
+        // CBF_FAIL_CONNECTIONS 0x2000, CBF_FAIL_SELFCONNECTIONS 0x1000
+        if i == 0 || peek(i + I_THREAD) != s.t(THREAD_ID) || peek(i + I_FLAGS) & 0x2000 != 0 || (i == from && peek(i + I_FLAGS) & 0x1000 != 0) { continue; }
+        return i;
+    }
+    0
+}
+pub fn DdeConnect<S: Sys>(s: &S, id: u64, service: u64, topic: u64, context: u64) -> Answer {
+    let i = instance(s, id);
+    if i == 0 { return Ok(0); }
+    let (service, topic) = (service & 0xFFFF, topic & 0xFFFF);
+    let server = server_of(s, service, i);
+    if server == 0 { return wrong(i, NO_CONVERSATION); }
+    if tell(s, server, XTYP_CONNECT, 0, 0, topic, service, 0, context)? & 0xFFFFFFFF == 0 { return wrong(i, NO_CONVERSATION); }
+    let t = table(s) + CONVERSATIONS;
+    let mut k = 0u64;
+    while k < MOST && peek(t + C_SIZE * k + C_USED) != 0 { k += 1; }
+    if k == MOST { return wrong(i, NO_CONVERSATION); }
+    let c = t + C_SIZE * k;
+    fill(c, 0, C_SIZE);
+    poke(c + C_USED, 1);
+    poke(c + C_CLIENT, peek(i + I_ID));
+    poke(c + C_SERVER, peek(server + I_ID));
+    poke(c + C_SERVICE, service);
+    poke(c + C_TOPIC, topic);
+    tell(s, server, XTYP_CONNECT_CONFIRM, 0, HANDLES + 4 * k + 2, topic, service, 0, 0)?;
+    Ok(HANDLES + 4 * k + 1)
+}
+/// A conversation's index and side: 1 the client's, 2 the server's.
+fn talk_of<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
+    let n = (h & 0xFFFFFFFF).wrapping_sub(HANDLES);
+    if n >= 4 * MOST || n & 3 == 0 || n & 3 == 3 { return None; }
+    let c = table(s) + CONVERSATIONS + C_SIZE * (n / 4);
+    if peek(c + C_USED) == 0 { return None; }
+    Some((c, n / 4, n & 3))
+}
+pub fn DdeDisconnect<S: Sys>(s: &S, h: u64) -> Answer {
+    let Some((c, k, side)) = talk_of(s, h) else { return Ok(0); };
+    poke(c + C_USED, 0);
+    let t = table(s) + ADVISES;
+    let mut j = 0u64;
+    while j < LINKS { if peek(t + 32 * j) == k + 1 { poke(t + 32 * j, 0); } j += 1; }
+    let other = instance(s, peek(c + if side == 1 { C_SERVER } else { C_CLIENT }));
+    tell(s, other, XTYP_DISCONNECT, 0, HANDLES + 4 * k + (3 - side), 0, 0, 0, 0)?;
+    Ok(1)
+}
+pub fn DdeSetUserHandle<S: Sys>(s: &S, h: u64, _transaction: u64, value: u64) -> Answer { let Some((c, _, side)) = talk_of(s, h) else { return Ok(0); }; poke(c + C_USER + 8 * (side - 1), value); Ok(1) }
+/// DdeClientTransaction: the kind's own bits say what the server is asked. The data of XTYP_EXECUTE and XTYP_POKE are bytes, or
+/// a data handle if the size is -1.
+pub fn DdeClientTransaction<S: Sys>(s: &S, data: u64, size: u64, h: u64, item: u64, format: u64, kind: u64, _time: u64, result: u64) -> Answer {
+    let Some((c, k, side)) = talk_of(s, h) else { return Ok(0); };
+    let client = instance(s, peek(c + C_CLIENT));
+    let server = instance(s, peek(c + C_SERVER));
+    if side != 1 || server == 0 { return wrong(client, DLL_USAGE); }
+    let (item, format, kind) = (item & 0xFFFF, format & 0xFFFF, kind & 0xFFFFFFFF);
+    let (topic, there) = (peek(c + C_TOPIC), HANDLES + 4 * k + 2);
+    s.want32(result, 0)?;
+    match kind & 0xFFF0 {
+        // XTYP_REQUEST
+        0x20B0 => {
+            let d = tell(s, server, XTYP_REQUEST, format, there, topic, item, 0, 0)?;
+            if d == 0 { return wrong(client, NOT_PROCESSED); }
+            Ok(d)
+        }
+        0x4050 | 0x4090 => {
+            let given = size & 0xFFFFFFFF == 0xFFFFFFFF;
+            let d = if given { data } else { new_data(s, data, size & 0xFFFFFFFF, 0, item, format, 0)? };
+            if d == 0 { return wrong(client, MEMORY_ERROR); }
+            let r = if kind & 0xFFF0 == 0x4050 { tell(s, server, XTYP_EXECUTE, 0, there, topic, 0, d, 0)? } else { tell(s, server, XTYP_POKE, format, there, topic, item, d, 0)? } & 0xFFFF;
+            if is_data(s, d) && s.r64(d + 32)? == 0 { DdeFreeDataHandle(s, d)?; }
+            s.want32(result, r)?;
+            // DDE_FACK
+            if r & 0x8000 == 0 { return wrong(client, if r & 0x4000 != 0 { 0x4001 } else { NOT_PROCESSED }); }
+            Ok(1)
+        }
+        // XTYP_ADVSTART, with XTYPF_NODATA 4 for a notice alone, and XTYP_ADVSTOP
+        0x1030 => {
+            if tell(s, server, XTYP_ADVSTART, format, there, topic, item, 0, 0)? & 0xFFFFFFFF == 0 { return wrong(client, NOT_PROCESSED); }
+            let t = table(s) + ADVISES;
+            let mut j = 0u64;
+            while j < LINKS {
+                let e = t + 32 * j;
+                if peek(e) == 0 { poke(e, k + 1); poke(e + 8, item); poke(e + 16, format); poke(e + 24, kind & 4); return Ok(1); }
+                j += 1;
+            }
+            wrong(client, MEMORY_ERROR)
+        }
+        0x8040 => {
+            let t = table(s) + ADVISES;
+            let mut j = 0u64;
+            while j < LINKS { let e = t + 32 * j; if peek(e) == k + 1 && peek(e + 8) == item && peek(e + 16) == format { poke(e, 0); } j += 1; }
+            tell(s, server, XTYP_ADVSTOP, format, there, topic, item, 0, 0)?;
+            Ok(1)
+        }
+        _ => wrong(client, INVALID_PARAMETER),
+    }
+}
+/// DdePostAdvise: the clients that wait for an item of a topic get it, or a notice that it changed. 0 is any topic or item.
+pub fn DdePostAdvise<S: Sys>(s: &S, id: u64, topic: u64, item: u64) -> Answer {
+    let i = instance(s, id);
+    if i == 0 { return Ok(0); }
+    let (topic, item) = (topic & 0xFFFF, item & 0xFFFF);
+    let t = table(s);
+    let mut j = 0u64;
+    while j < LINKS {
+        let e = t + ADVISES + 32 * j;
+        j += 1;
+        if peek(e) == 0 || (item != 0 && peek(e + 8) != item) { continue; }
+        let k = peek(e) - 1;
+        let c = t + CONVERSATIONS + C_SIZE * k;
+        if peek(c + C_SERVER) != peek(i + I_ID) || (topic != 0 && peek(c + C_TOPIC) != topic) { continue; }
+        let (topic, item, format) = (peek(c + C_TOPIC), peek(e + 8), peek(e + 16));
+        let client = instance(s, peek(c + C_CLIENT));
+        let d = if peek(e + 24) != 0 { 0 } else { tell(s, i, XTYP_ADVREQ, format, HANDLES + 4 * k + 2, topic, item, 0, 0)? };
+        if d == 0 && peek(e + 24) == 0 { continue; }
+        tell(s, client, XTYP_ADVDATA, format, HANDLES + 4 * k + 1, topic, item, d, 0)?;
+        if is_data(s, d) && s.r64(d + 32)? == 0 { DdeFreeDataHandle(s, d)?; }
+    }
+    Ok(1)
+}
+/// DdeQueryConvInfo: partial, of CONVINFO the user's number 8, the conversation of the partner 16, the strings and the state.
+pub fn DdeQueryConvInfo<S: Sys>(s: &S, h: u64, _transaction: u64, to: u64) -> Answer {
+    let Some((c, k, side)) = talk_of(s, h) else { return Ok(0); };
+    s.clear(to + 8, 104)?;
+    s.w64(to + 8, peek(c + C_USER + 8 * (side - 1)))?;
+    s.w64(to + 16, HANDLES + 4 * k + (3 - side))?;
+    s.w64(to + 24, peek(c + C_SERVICE))?;
+    s.w64(to + 32, peek(c + C_SERVICE))?;
+    s.w64(to + 40, peek(c + C_TOPIC))?;
+    // ST_CONNECTED 1, ST_ISLOCAL 4, ST_CLIENT 0x10; XST_CONNECTED 2
+    s.w32(to + 64, 5 | if side == 1 { 0x10 } else { 0 })?;
+    s.w32(to + 68, 2)?;
+    Ok(112)
+}
+pub fn DdeEnableCallback<S: Sys>(_s: &S, _id: u64, _talk: u64, _what: u64) -> Answer { Ok(1) }
+pub fn DdeAbandonTransaction<S: Sys>(_s: &S, _id: u64, _talk: u64, _transaction: u64) -> Answer { Ok(1) }
+pub fn DdeImpersonateClient<S: Sys>(_s: &S, _talk: u64) -> Answer { Ok(1) }
+
+// The parameters of WM_DDE messages: ACK 0x3E4, ADVISE 0x3E2, DATA 0x3E5 and POKE 0x3E7 have a block with two numbers,
+// EXECUTE 0x3E8 its handle, and the others two words.
+
+fn has_block(message: u64) -> bool { match message & 0xFFFFFFFF { 0x3E2 | 0x3E4 | 0x3E5 | 0x3E7 => true, _ => false } }
+pub fn PackDDElParam<S: Sys>(s: &S, message: u64, low: u64, high: u64) -> Answer {
+    if message & 0xFFFFFFFF == 0x3E8 { return Ok(high); }
+    if !has_block(message) { return Ok((low & 0xFFFF) | ((high & 0xFFFF) << 16)); }
+    let h = crate::k_base::LocalAlloc(s, 2, 16)?;
+    if h == 0 { return Ok(0); }
+    let p = crate::k_base::LocalLock(s, h)?;
+    s.w64(p, low)?;
+    s.w64(p + 8, high)?;
+    crate::k_base::LocalUnlock(s, h)?;
+    Ok(h)
+}
+pub fn UnpackDDElParam<S: Sys>(s: &S, message: u64, lp: u64, low: u64, high: u64) -> Answer {
+    if message & 0xFFFFFFFF == 0x3E8 { s.want64(low, 0)?; s.want64(high, lp)?; return Ok(1); }
+    if !has_block(message) { s.want64(low, lp & 0xFFFF)?; s.want64(high, (lp >> 16) & 0xFFFF)?; return Ok(1); }
+    let p = if lp == 0 { 0 } else { crate::k_base::LocalLock(s, lp)? };
+    if p == 0 { s.want64(low, 0)?; s.want64(high, 0)?; return Ok(0); }
+    s.want64(low, s.r64(p)?)?;
+    s.want64(high, s.r64(p + 8)?)?;
+    crate::k_base::LocalUnlock(s, lp)?;
+    Ok(1)
+}
+pub fn FreeDDElParam<S: Sys>(s: &S, message: u64, lp: u64) -> Answer { if has_block(message) && lp != 0 { return Ok(if crate::k_base::LocalFree(s, lp)? == 0 { 1 } else { 0 }); } Ok(1) }
+pub fn ReuseDDElParam<S: Sys>(s: &S, lp: u64, was: u64, message: u64, low: u64, high: u64) -> Answer {
+    if has_block(was) && has_block(message) && lp != 0 {
+        let p = crate::k_base::LocalLock(s, lp)?;
+        if p == 0 { return Ok(0); }
+        s.w64(p, low)?;
+        s.w64(p + 8, high)?;
+        crate::k_base::LocalUnlock(s, lp)?;
+        return Ok(lp);
+    }
+    FreeDDElParam(s, was, lp)?;
+    PackDDElParam(s, message, low, high)
+}

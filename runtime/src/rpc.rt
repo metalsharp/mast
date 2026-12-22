@@ -1,0 +1,945 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The RPC runtime: binding handles, servers and their interfaces, and calls. The messages are those of C706's
+//! chapter 12 and [MS-RPCE], over named pipes: ncacn_np's own, and for ncalrpc pipes below `MastLrpc`, so that calls
+//! go between the processes of the Mac's user. `ndr` makes and reads what is in the messages.
+//!
+//! Partial: no TCP, UDP or HTTP; no authentication, which a client may ask for without effect; and an exception of a
+//! server's routine isn't sent to the client but ends the server's thread as one that nothing handles.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide};
+use crate::state::*;
+use crate::uuid::{INVALID_ARG, RPC_OK, compose, give_text, parse_binding, protocol, put_uuid, take_text};
+
+const INVALID_BINDING: u64 = 1702;
+const NO_ENDPOINT: u64 = 1708;
+const ALREADY_LISTENING: u64 = 1713;
+const NO_PROTSEQS: u64 = 1714;
+const NOT_LISTENING: u64 = 1715;
+const UNKNOWN_IF: u64 = 1717;
+const NO_BINDINGS: u64 = 1718;
+const UNAVAILABLE: u64 = 1722;
+const NO_CALL_ACTIVE: u64 = 1725;
+const CALL_FAILED: u64 = 1726;
+const CALL_FAILED_DNE: u64 = 1727;
+const PROTOCOL_ERROR: u64 = 1728;
+const UNSUPPORTED_SYNTAX: u64 = 1730;
+const UNKNOWN_AUTHN: u64 = 1747;
+const DUPLICATE_ENDPOINT: u64 = 1740;
+const PROCNUM: u64 = 1745;
+const NO_AUTH: u64 = 1746;
+const NOT_FOUND: u64 = 1168;
+
+// The process's record.
+const G_BINDINGS: u64 = 0;
+const G_INTERFACES: u64 = 8;
+const G_ENDPOINTS: u64 = 16;
+const G_LISTENING: u64 = 24;
+const G_DONE: u64 = 32;
+const G_NUMBER: u64 = 40;
+const G_SIZE: u64 = 48;
+// A binding: what kind it is, protocol, address, endpoint, object, its idle connection, the interface that this one
+// is bound to, and for a server's call the RPC_MESSAGE's status.
+const B_NEXT: u64 = 0;
+const B_KIND: u64 = 8;
+const B_PROTOCOL: u64 = 16;
+const B_ADDRESS: u64 = 24;
+const B_ENDPOINT: u64 = 40;
+const B_OBJECT: u64 = 56;
+const B_PIPE: u64 = 72;
+const B_BOUND: u64 = 80;
+const B_TIMEOUT: u64 = 104;
+const B_FAULT: u64 = 112;
+const B_AUTH: u64 = 120;
+const B_AUTH_LEVEL: u64 = 128;
+const B_MADE: u64 = 136;
+const B_SIZE: u64 = 144;
+const CLIENT: u64 = 1;
+const SERVER: u64 = 2;
+// An interface: the program's RPC_SERVER_INTERFACE, the manager's type and entry points, flags and the callback.
+const I_NEXT: u64 = 0;
+const I_SPEC: u64 = 8;
+const I_TYPE: u64 = 16;
+const I_ENTRIES: u64 = 32;
+const I_FLAGS: u64 = 40;
+const I_CHECK: u64 = 48;
+const I_SIZE: u64 = 56;
+// An endpoint: its protocol, its name, whether a thread serves it.
+const E_NEXT: u64 = 0;
+const E_PROTOCOL: u64 = 8;
+const E_NAME: u64 = 16;
+const E_SERVED: u64 = 32;
+const E_SIZE: u64 = 40;
+
+fn world<S: Sys>(s: &S) -> u64 {
+    let r = record(s);
+    if peek(r + crate::apartment::C_RPC) == 0 { poke(r + crate::apartment::C_RPC, keep(G_SIZE)); }
+    peek(r + crate::apartment::C_RPC)
+}
+fn text_at(r: u64) -> Wide { Wide { at: peek(r), count: peek(r + 8) } }
+fn put_text(r: u64, w: Wide) { let k = keep_wide(w); let old = peek(r); poke(r, k.at); poke(r + 8, k.count); if old != 0 { give_back(old); } }
+/// The binding that a handle is, or 0.
+fn binding<S: Sys>(s: &S, h: u64) -> u64 { let mut b = peek(world(s) + G_BINDINGS); while b != 0 && b != h { b = peek(b + B_NEXT); } b }
+fn new_binding<S: Sys>(s: &S, kind: u64) -> u64 {
+    let (g, b) = (world(s), keep(B_SIZE));
+    poke(b + B_KIND, kind);
+    poke(b + B_MADE, s.now());
+    poke(b + B_TIMEOUT, 5);
+    poke(b + B_NEXT, peek(g + G_BINDINGS));
+    poke(g + G_BINDINGS, b);
+    b
+}
+fn drop_binding<S: Sys>(s: &S, b: u64) {
+    let mut at = world(s) + G_BINDINGS;
+    while peek(at) != 0 && peek(at) != b { at = peek(at) + B_NEXT; }
+    if peek(at) != b { return; }
+    poke(at, peek(b + B_NEXT));
+    if peek(b + B_PIPE) != 0 { crate::object::close(s, peek(b + B_PIPE)); }
+    if peek(b + B_ADDRESS) != 0 { give_back(peek(b + B_ADDRESS)); }
+    if peek(b + B_ENDPOINT) != 0 { give_back(peek(b + B_ENDPOINT)); }
+    give_back(b);
+}
+
+// Bindings.
+
+fn from_text<S: Sys>(s: &S, text: u64, to: u64, thin: bool) -> Answer {
+    if text == 0 || to == 0 { return Ok(INVALID_ARG); }
+    s.w64(to, 0)?;
+    let Some(x) = parse_binding(s, take_text(s, text, thin)?) else { return Ok(crate::uuid::INVALID_STRING_BINDING); };
+    let p = match protocol(x.protocol) { Ok(p) => p, Err(e) => return Ok(e) };
+    let b = new_binding(s, CLIENT);
+    poke(b + B_PROTOCOL, p);
+    put_text(b + B_ADDRESS, x.address);
+    put_text(b + B_ENDPOINT, x.endpoint);
+    if let Some(g) = crate::uuid::parse_uuid(x.object) { poke(b + B_OBJECT, g.0); poke(b + B_OBJECT + 8, g.1); }
+    s.w64(to, b)?;
+    Ok(RPC_OK)
+}
+pub fn RpcBindingFromStringBindingW<S: Sys>(s: &S, text: u64, to: u64) -> Answer { from_text(s, text, to, false) }
+pub fn RpcBindingFromStringBindingA<S: Sys>(s: &S, text: u64, to: u64) -> Answer { from_text(s, text, to, true) }
+fn written<S: Sys>(s: &S, b: u64) -> Wide {
+    let none = Wide { at: 0, count: 0 };
+    let mut o = Buffer::new(s);
+    let g = (peek(b + B_OBJECT), peek(b + B_OBJECT + 8));
+    if g != (0, 0) { put_uuid(&mut o, g); }
+    let object = if g == (0, 0) { none } else { o.done() };
+    let protocol = if peek(b + B_PROTOCOL) == 2 { crate::own::ascii(s, b"ncacn_np") } else { crate::own::ascii(s, b"ncalrpc") };
+    compose(s, &crate::uuid::Binding { object, protocol, address: text_at(b + B_ADDRESS), endpoint: text_at(b + B_ENDPOINT), options: none })
+}
+fn to_text<S: Sys>(s: &S, h: u64, to: u64, thin: bool) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    if to == 0 { return Ok(INVALID_ARG); }
+    let w = written(s, b);
+    give_text(s, w, thin, to)
+}
+pub fn RpcBindingToStringBindingW<S: Sys>(s: &S, h: u64, to: u64) -> Answer { to_text(s, h, to, false) }
+pub fn RpcBindingToStringBindingA<S: Sys>(s: &S, h: u64, to: u64) -> Answer { to_text(s, h, to, true) }
+pub fn RpcBindingFree<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(INVALID_ARG); }
+    let b = binding(s, s.r64(at)?);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    if peek(b + B_KIND) == SERVER { return Ok(1701); }
+    s.w64(at, 0)?;
+    drop_binding(s, b);
+    Ok(RPC_OK)
+}
+pub fn RpcBindingCopy<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    if to == 0 { return Ok(INVALID_ARG); }
+    let c = new_binding(s, CLIENT);
+    poke(c + B_PROTOCOL, peek(b + B_PROTOCOL));
+    put_text(c + B_ADDRESS, text_at(b + B_ADDRESS));
+    put_text(c + B_ENDPOINT, text_at(b + B_ENDPOINT));
+    for f in [B_OBJECT, B_OBJECT + 8, B_TIMEOUT, B_AUTH, B_AUTH_LEVEL].iter() { poke(c + *f, peek(b + *f)); }
+    s.w64(to, c)?;
+    Ok(RPC_OK)
+}
+/// Forgets the endpoint, which the next call finds again.
+pub fn RpcBindingReset<S: Sys>(s: &S, h: u64) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    put_text(b + B_ENDPOINT, Wide { at: 0, count: 0 });
+    if peek(b + B_PIPE) != 0 { crate::object::close(s, peek(b + B_PIPE)); poke(b + B_PIPE, 0); }
+    Ok(RPC_OK)
+}
+pub fn RpcBindingSetObject<S: Sys>(s: &S, h: u64, object: u64) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    let g = if object == 0 { (0, 0) } else { guid(s, object)? };
+    poke(b + B_OBJECT, g.0);
+    poke(b + B_OBJECT + 8, g.1);
+    Ok(RPC_OK)
+}
+pub fn RpcBindingInqObject<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    if to == 0 { return Ok(INVALID_ARG); }
+    put_guid(s, to, (peek(b + B_OBJECT), peek(b + B_OBJECT + 8)))?;
+    Ok(RPC_OK)
+}
+pub fn RpcBindingServerFromClient<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let h = if h == 0 { s.t(OLE_CALL) } else { h };
+    if binding(s, h) == 0 { return Ok(if h == 0 { NO_CALL_ACTIVE } else { INVALID_BINDING }); }
+    RpcBindingCopy(s, h, to)
+}
+/// A vector: a count, and handles from 8.
+pub fn RpcBindingVectorFree<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(INVALID_ARG); }
+    let v = s.r64(at)?;
+    s.w64(at, 0)?;
+    if v == 0 { return Ok(RPC_OK); }
+    for i in 0..s.r32(v)? { let b = binding(s, s.r64(v + 8 + 8 * i)?); if b != 0 { drop_binding(s, b); } }
+    free(s, v);
+    Ok(RPC_OK)
+}
+/// RPC_C_BINDING_ values are kept for RpcMgmtInqComTimeout. Partial: they don't change how long a call waits.
+pub fn RpcMgmtSetComTimeout<S: Sys>(s: &S, h: u64, time: u64) -> Answer { let b = binding(s, h); if b == 0 { return Ok(INVALID_BINDING); } if time & 0xFFFFFFFF > 10 { return Ok(1709); } poke(b + B_TIMEOUT, time & 0xFFFFFFFF); Ok(RPC_OK) }
+pub fn RpcMgmtInqComTimeout<S: Sys>(s: &S, h: u64, to: u64) -> Answer { let b = binding(s, h); if b == 0 { return Ok(INVALID_BINDING); } s.w32(to, peek(b + B_TIMEOUT))?; Ok(RPC_OK) }
+/// Partial: options are taken without effect.
+pub fn RpcBindingSetOption<S: Sys>(s: &S, h: u64, _option: u64, _value: u64) -> Answer { Ok(if binding(s, h) == 0 { INVALID_BINDING } else { RPC_OK }) }
+/// Partial: every option is 0.
+pub fn RpcBindingInqOption<S: Sys>(s: &S, h: u64, _option: u64, to: u64) -> Answer { if binding(s, h) == 0 { return Ok(INVALID_BINDING); } s.w64(to, 0)?; Ok(RPC_OK) }
+fn set_auth<S: Sys>(s: &S, h: u64, level: u64, service: u64) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    let service = service & 0xFFFFFFFF;
+    // None, Negotiate, NTLM, Schannel, Kerberos and the default.
+    if service != 0 && service != 9 && service != 10 && service != 14 && service != 16 && service != 0xFFFFFFFF { return Ok(UNKNOWN_AUTHN); }
+    poke(b + B_AUTH, if service == 0xFFFFFFFF { 10 } else { service });
+    poke(b + B_AUTH_LEVEL, level & 0xFFFFFFFF);
+    Ok(RPC_OK)
+}
+/// Partial: calls carry no authentication. Client and server are the same user's.
+pub fn RpcBindingSetAuthInfoW<S: Sys>(s: &S, h: u64, _principal: u64, level: u64, service: u64, _identity: u64, _authorization: u64) -> Answer { set_auth(s, h, level, service) }
+/// Partial: as RpcBindingSetAuthInfoW.
+pub fn RpcBindingSetAuthInfoA<S: Sys>(s: &S, h: u64, _principal: u64, level: u64, service: u64, _identity: u64, _authorization: u64) -> Answer { set_auth(s, h, level, service) }
+/// Partial: as RpcBindingSetAuthInfoW.
+pub fn RpcBindingSetAuthInfoExW<S: Sys>(s: &S, h: u64, _principal: u64, level: u64, service: u64, _identity: u64, _authorization: u64, _quality: u64) -> Answer { set_auth(s, h, level, service) }
+/// Partial: as RpcBindingSetAuthInfoW.
+pub fn RpcBindingSetAuthInfoExA<S: Sys>(s: &S, h: u64, _principal: u64, level: u64, service: u64, _identity: u64, _authorization: u64, _quality: u64) -> Answer { set_auth(s, h, level, service) }
+fn get_auth<S: Sys>(s: &S, h: u64, principal: u64, level: u64, service: u64, identity: u64, authorization: u64) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    if peek(b + B_AUTH) == 0 { return Ok(NO_AUTH); }
+    s.want64(principal, 0)?;
+    s.want32(level, peek(b + B_AUTH_LEVEL))?;
+    s.want32(service, peek(b + B_AUTH))?;
+    s.want64(identity, 0)?;
+    s.want32(authorization, 0)?;
+    Ok(RPC_OK)
+}
+/// Partial: the identity and the principal's name aren't given.
+pub fn RpcBindingInqAuthInfoW<S: Sys>(s: &S, h: u64, principal: u64, level: u64, service: u64, identity: u64, authorization: u64) -> Answer { get_auth(s, h, principal, level, service, identity, authorization) }
+/// Partial: as RpcBindingInqAuthInfoW.
+pub fn RpcBindingInqAuthInfoA<S: Sys>(s: &S, h: u64, principal: u64, level: u64, service: u64, identity: u64, authorization: u64) -> Answer { get_auth(s, h, principal, level, service, identity, authorization) }
+/// No call is authenticated.
+pub fn RpcBindingInqAuthClientW<S: Sys>(s: &S, h: u64, _privileges: u64, _principal: u64, _level: u64, _service: u64, _authorization: u64) -> Answer { Ok(if h == 0 && s.t(OLE_CALL) == 0 { NO_CALL_ACTIVE } else { NO_AUTH }) }
+pub fn RpcBindingInqAuthClientA<S: Sys>(s: &S, h: u64, privileges: u64, principal: u64, level: u64, service: u64, authorization: u64) -> Answer { RpcBindingInqAuthClientW(s, h, privileges, principal, level, service, authorization) }
+/// The client's calls run as its user already, who is the server's.
+pub fn RpcImpersonateClient<S: Sys>(s: &S, h: u64) -> Answer { Ok(if h == 0 && s.t(OLE_CALL) == 0 { NO_CALL_ACTIVE } else { RPC_OK }) }
+pub fn RpcRevertToSelf<S: Sys>(_s: &S) -> Answer { Ok(RPC_OK) }
+pub fn RpcRevertToSelfEx<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(RPC_OK) }
+/// TRANSPORT_TYPE_CN 1 and TRANSPORT_TYPE_LPC 4.
+pub fn I_RpcBindingInqTransportType<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let b = binding(s, if h == 0 { s.t(OLE_CALL) } else { h });
+    if b == 0 { return Ok(INVALID_BINDING); }
+    s.w32(to, if peek(b + B_PROTOCOL) == 1 { 4 } else { 1 })?;
+    Ok(RPC_OK)
+}
+/// The interface's RPC_IF_ID: the UUID and version at 4 of its specification.
+pub fn RpcIfInqId<S: Sys>(s: &S, spec: u64, to: u64) -> Answer { if spec == 0 || to == 0 { return Ok(INVALID_ARG); } s.give(to, s.span(spec + 4, 20, READ)?, 20)?; Ok(RPC_OK) }
+pub fn RpcRaiseException<S: Sys>(_s: &S, code: u64) -> Answer { Err(Fault::Raise(code & 0xFFFFFFFF)) }
+/// EXCEPTION_CONTINUE_SEARCH 0 for what shows an error of the program's, EXCEPTION_EXECUTE_HANDLER 1 for the rest.
+pub fn RpcExceptionFilter<S: Sys>(_s: &S, code: u64) -> Answer {
+    Ok(match code & 0xFFFFFFFF { 0xC0000005 | 0x80000002 | 0x80000003 | 0x80000004 | 0xC000001D | 0xC0000096 | 0xC00000FD | 0xC0000094 | 0xC0000008 | 0xC0000006 => 0, _ => 1 })
+}
+pub fn I_RpcExceptionFilter<S: Sys>(s: &S, code: u64) -> Answer { RpcExceptionFilter(s, code) }
+pub fn I_RpcMapWin32Status<S: Sys>(_s: &S, status: u64) -> Answer { Ok(status & 0xFFFFFFFF) }
+
+// Pipes and messages.
+
+/// The pipe of an endpoint: a ncacn_np's name begins with `\pipe\`.
+fn pipe<S: Sys>(s: &S, protocol: u64, endpoint: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\\\.\\pipe\\");
+    if protocol == 1 { b.ascii(b"MastLrpc\\"); b.wide(endpoint); }
+    else if endpoint.count > 6 && crate::text::same(endpoint.first(6), crate::own::ascii(s, b"\\pipe\\")) { b.wide(endpoint.from(6)); }
+    else { b.wide(endpoint); }
+    b.done()
+}
+/// The endpoint that stands for an interface which the endpoint mapper is asked for.
+fn mapped<S: Sys>(s: &S, g: (u64, u64), version: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"if-");
+    put_uuid(&mut b, g);
+    b.unit(46);
+    b.number(version & 0xFFFF, true);
+    b.done()
+}
+fn send<S: Sys>(s: &S, h: u64, at: u64, size: u64) -> bool {
+    let Ok(o) = crate::k_files::file_of(s, h) else { return false; };
+    let mut done = 0u64;
+    while done < size { match crate::named_pipe::write(s, o, at + done, size - done) { Ok(0) => return false, Ok(n) => done += n, Err(_) => return false } }
+    true
+}
+fn take<S: Sys>(s: &S, h: u64, at: u64, size: u64) -> bool {
+    let Ok(o) = crate::k_files::file_of(s, h) else { return false; };
+    let mut done = 0u64;
+    while done < size { match crate::named_pipe::read(s, o, at + done, size - done) { Ok(0) => return false, Ok(n) => done += n, Err(_) => return false } }
+    true
+}
+const REQUEST: u64 = 0;
+const RESPONSE: u64 = 2;
+const FAULT: u64 = 3;
+const BIND: u64 = 11;
+const BIND_ACK: u64 = 12;
+const BIND_NAK: u64 = 13;
+const ALTER: u64 = 14;
+const ALTER_ACK: u64 = 15;
+/// The largest message, and how much of a call goes into one.
+const LARGEST: u64 = 5840;
+const PIECE: u64 = 5800;
+const MOST_DATA: u64 = 0x40000000;
+/// The head of a message: version 5.0, its kind and flags, little-endian data, its length and the call's number.
+fn head(at: u64, kind: u64, flags: u64, size: u64, call: u64) {
+    poke(at, 5 | kind << 16 | flags << 24 | 0x10 << 32);
+    poke16(at + 8, size);
+    poke16(at + 10, 0);
+    poke32(at + 12, call);
+}
+/// Reads a message to room of LARGEST bytes: its length, or 0.
+fn message<S: Sys>(s: &S, h: u64, at: u64) -> u64 {
+    if !take(s, h, at, 16) { return 0; }
+    let size = peek16(at + 8);
+    if peek8(at) != 5 || peek8(at + 4) != 0x10 || size < 16 || size > LARGEST || !take(s, h, at + 16, size - 16) { return 0; }
+    size
+}
+/// Sends a call's or answer's data in as many messages as they need. A request has the operation's number and, for
+/// flag 0x80, its object after its own head.
+fn send_data<S: Sys>(s: &S, h: u64, kind: u64, call: u64, operation: u64, object: (u64, u64), data: u64, size: u64) -> bool {
+    let b = keep(LARGEST);
+    let has = kind == REQUEST && object != (0, 0);
+    let start = if has { 40 } else { 24 };
+    let mut done = 0u64;
+    let mut good = true;
+    loop {
+        let n = least(size - done, PIECE);
+        head(b, kind, if done == 0 { 1 } else { 0 } | if done + n == size { 2 } else { 0 } | if has { 0x80 } else { 0 }, start + n, call);
+        poke32(b + 16, size - done);
+        poke32(b + 20, if kind == REQUEST { operation << 16 } else { 0 });
+        if has { poke(b + 24, object.0); poke(b + 32, object.1); }
+        copy(b + start, data + done, n);
+        good = send(s, h, b, start + n);
+        done += n;
+        if !good || done >= size { break; }
+    }
+    give_back(b);
+    good
+}
+/// The data of a call or answer whose first message is at `b`: in the runtime's memory, and how much. None if the
+/// connection failed.
+fn gather<S: Sys>(s: &S, h: u64, b: u64) -> Option<(u64, u64)> {
+    let (kind, call) = (peek8(b + 2), peek32(b + 12));
+    let mut space = 0x4000u64;
+    let mut data = keep(space);
+    let mut have = 0u64;
+    loop {
+        let size = peek16(b + 8);
+        let start = if kind == REQUEST && peek8(b + 3) & 0x80 != 0 { 40 } else { 24 };
+        // A verifier at the end isn't data.
+        let tail = if peek16(b + 10) == 0 { 0 } else { peek16(b + 10) + 8 };
+        if size < start + tail || have > MOST_DATA { give_back(data); return None; }
+        let n = size - start - tail;
+        if have + n > space {
+            while have + n > space { space *= 2; }
+            let more = keep(space);
+            copy(more, data, have);
+            give_back(data);
+            data = more;
+        }
+        copy(data + have, b + start, n);
+        have += n;
+        if peek8(b + 3) & 2 != 0 { return Some((data, have)); }
+        if message(s, h, b) == 0 || peek8(b + 2) != kind || peek32(b + 12) != call { give_back(data); return None; }
+    }
+}
+
+/// A binding for a call that brings none: this machine's server of the interface.
+pub fn automatic<S: Sys>(s: &S) -> u64 { let b = new_binding(s, CLIENT); poke(b + B_PROTOCOL, 1); b }
+pub fn forget<S: Sys>(s: &S, b: u64) { drop_binding(s, b); }
+
+// The client.
+
+/// NDR's transfer syntax, version 2: 8A885D04-1CEB-11C9-9FE8-08002B104860.
+pub const NDR: (u64, u64) = (0x11C91CEB8A885D04, 0x6048102B0008E89F);
+/// Opens a connection for an interface, an RPC_SYNTAX_IDENTIFIER of the program's, and binds it. A pipe or a status.
+fn connect<S: Sys>(s: &S, b: u64, spec: u64) -> Result<Result<u64, u64>, Fault> {
+    let (g, version) = (guid(s, spec)?, s.r32(spec + 16)?);
+    let endpoint = if peek(b + B_ENDPOINT + 8) != 0 { text_at(b + B_ENDPOINT) } else { mapped(s, g, version) };
+    let known = peek(b + B_ENDPOINT + 8) != 0;
+    let name = pipe(s, if known { peek(b + B_PROTOCOL) } else { 1 }, endpoint);
+    let Some(rest) = crate::named_pipe::pipe_name(name) else { return Ok(Err(1706)); };
+    let h = match crate::named_pipe::open(s, rest, 0xC0000000, 0) { Ok(h) => h, Err(_) => return Ok(Err(if known || peek(b + B_PROTOCOL) == 1 { UNAVAILABLE } else { 1753 })) };
+    let m = keep(LARGEST);
+    crate::own::fill(m, 0, 80);
+    head(m, BIND, 3, 72, 1);
+    poke16(m + 16, LARGEST);
+    poke16(m + 18, LARGEST);
+    // One context, 0, with one transfer syntax.
+    poke8(m + 24, 1);
+    poke8(m + 30, 1);
+    poke(m + 32, g.0);
+    poke(m + 40, g.1);
+    poke32(m + 48, version);
+    poke(m + 52, NDR.0);
+    poke(m + 60, NDR.1);
+    poke32(m + 68, 2);
+    let mut e = PROTOCOL_ERROR;
+    if !send(s, h, m, 72) { e = CALL_FAILED_DNE; }
+    else {
+        let size = message(s, h, m);
+        if size == 0 { e = CALL_FAILED_DNE; }
+        else if peek8(m + 2) == BIND_ACK && size >= 28 {
+            // The results come after the second address, at a multiple of 4.
+            let r = 24 + round_up(2 + peek16(m + 24), 4);
+            if r + 8 <= size && peek8(m + r) != 0 { let why = peek16(m + r + 6); e = if peek16(m + r + 4) == 0 { 0 } else if why == 1 { UNKNOWN_IF } else if why == 2 { UNSUPPORTED_SYNTAX } else { PROTOCOL_ERROR }; }
+        }
+    }
+    give_back(m);
+    if e != 0 { crate::object::close(s, h); return Ok(Err(e)); }
+    Ok(Ok(h))
+}
+/// Calls an operation of an interface and gives the answer's data, in the runtime's memory, which is the caller's; or
+/// a status.
+pub fn call<S: Sys>(s: &S, h: u64, spec: u64, operation: u64, data: u64, size: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    let b = binding(s, h);
+    if b == 0 { return Ok(Err(INVALID_BINDING)); }
+    if peek(b + B_KIND) != CLIENT { return Ok(Err(1701)); }
+    let (g, version) = (guid(s, spec)?, s.r32(spec + 16)?);
+    // The idle connection, if it is for this interface. Another thread's call makes one of its own meanwhile.
+    let mut p = peek(b + B_PIPE);
+    poke(b + B_PIPE, 0);
+    if p != 0 && ((peek(b + B_BOUND), peek(b + B_BOUND + 8)) != g || peek(b + B_BOUND + 16) != version) { crate::object::close(s, p); p = 0; }
+    let object = (peek(b + B_OBJECT), peek(b + B_OBJECT + 8));
+    let number = peek(world(s) + G_NUMBER) + 1;
+    poke(world(s) + G_NUMBER, number);
+    let mut fresh = p == 0;
+    if fresh { p = match connect(s, b, spec)? { Ok(p) => p, Err(e) => return Ok(Err(e)) }; }
+    let mut sent = send_data(s, p, REQUEST, number, operation, object, data, size);
+    if !sent && !fresh {
+        // The server has closed it since: once more on a new one.
+        crate::object::close(s, p);
+        p = match connect(s, b, spec)? { Ok(p) => p, Err(e) => return Ok(Err(e)) };
+        fresh = true;
+        sent = send_data(s, p, REQUEST, number, operation, object, data, size);
+    }
+    if !sent { crate::object::close(s, p); return Ok(Err(CALL_FAILED_DNE)); }
+    let m = keep(LARGEST);
+    let n = message(s, p, m);
+    let r = if n < 24 || peek32(m + 12) != number & 0xFFFFFFFF { Err(CALL_FAILED) }
+        else if peek8(m + 2) == FAULT { Err(if n < 28 { CALL_FAILED } else { status_of(peek32(m + 24)) }) }
+        else if peek8(m + 2) != RESPONSE { Err(PROTOCOL_ERROR) }
+        else { match gather(s, p, m) { Some(x) => Ok(x), None => Err(CALL_FAILED) } };
+    let faulted = n >= 28 && peek8(m + 2) == FAULT;
+    give_back(m);
+    // It stays for the next call, unless something went wrong with it or the binding has another by now.
+    if (r.is_ok() || faulted) && binding(s, h) != 0 && peek(b + B_PIPE) == 0 { poke(b + B_PIPE, p); poke(b + B_BOUND, g.0); poke(b + B_BOUND + 8, g.1); poke(b + B_BOUND + 16, version); }
+    else { crate::object::close(s, p); }
+    Ok(r)
+}
+/// A fault's status as Windows has it: the nca_ codes of C706's appendix E by their Win32 numbers.
+fn status_of(e: u64) -> u64 {
+    match e {
+        0 => CALL_FAILED,
+        0x1C010002 => PROCNUM,
+        0x1C010003 => UNKNOWN_IF,
+        0x1C010006 | 0x1C00001A => 6,
+        0x1C010014 => 1723,
+        0x1C000009 => 1783,
+        _ => e,
+    }
+}
+
+// The server.
+
+/// Serves an endpoint: a thread waits for each client, and each of them has a thread.
+fn begin<S: Sys>(s: &S, e: u64) -> Result<bool, Fault> {
+    if peek(e + E_SERVED) != 0 { return Ok(true); }
+    // The first of the pipe's instances is made here, so that a client finds it when this returns.
+    let h = match crate::named_pipe::create(s, pipe(s, peek(e + E_PROTOCOL), text_at(e + E_NAME)), 3, 0, 255, 0x4000, 0x4000) { Ok(h) => h, Err(_) => return Ok(false) };
+    poke(e + E_SERVED, h);
+    let start = s.p(RPC_TABLES) + SERVING;
+    let t = crate::k_base::CreateThread(s, 0, 0, peek(start), e, 0, 0)?;
+    if t != 0 { crate::object::close(s, t); }
+    Ok(t != 0)
+}
+/// Where the vtables' block has the two threads' functions.
+pub const SERVING: u64 = 0x400;
+/// The thread of an endpoint.
+pub fn MastRpc_Listen<S: Sys>(s: &S, e: u64) -> Answer {
+    let mark = s.t(crate::own::SCRATCH);
+    loop {
+        let h = peek(e + E_SERVED);
+        let done = crate::named_pipe::ConnectNamedPipe(s, h, 0)?;
+        // ERROR_PIPE_CONNECTED: a client was there before.
+        if done == 0 && crate::rtl::last_error(s) != 535 { return Ok(0); }
+        let next = crate::named_pipe::create(s, pipe(s, peek(e + E_PROTOCOL), text_at(e + E_NAME)), 3, 0, 255, 0x4000, 0x4000);
+        let t = crate::k_base::CreateThread(s, 0, 0, peek(s.p(RPC_TABLES) + SERVING + 8), h, 0, 0)?;
+        if t == 0 { crate::object::close(s, h); } else { crate::object::close(s, t); }
+        s.set_t(crate::own::SCRATCH, mark);
+        let Ok(next) = next else { return Ok(0); };
+        poke(e + E_SERVED, next);
+    }
+}
+fn interface<S: Sys>(s: &S, g: (u64, u64), version: u64, object: Option<(u64, u64)>) -> Answer {
+    let mut i = peek(world(s) + G_INTERFACES);
+    let mut any = 0u64;
+    while i != 0 {
+        let spec = peek(i + I_SPEC);
+        let has = s.r32(spec + 20)?;
+        // The same major version, and a minor one that isn't smaller.
+        if guid(s, spec + 4)? == g && has & 0xFFFF == version & 0xFFFF && has >> 16 >= version >> 16 {
+            let kind = (peek(i + I_TYPE), peek(i + I_TYPE + 8));
+            match object { None => return Ok(i), Some(o) => { if kind == o { return Ok(i); } if kind == (0, 0) { any = i; } } }
+        }
+        i = peek(i + I_NEXT);
+    }
+    Ok(any)
+}
+/// The thread of a client's connection.
+pub fn MastRpc_Serve<S: Sys>(s: &S, h: u64) -> Answer {
+    let mark = s.t(crate::own::SCRATCH);
+    let m = keep(LARGEST);
+    // The interfaces of up to eight contexts: UUID, version and context number of each.
+    let bound = keep(8 * 32);
+    let mut count = 0u64;
+    let b = new_binding(s, SERVER);
+    poke(b + B_PROTOCOL, 1);
+    s.set_t(OLE_CALL, b);
+    loop {
+        let size = message(s, h, m);
+        if size == 0 { break; }
+        let kind = peek8(m + 2);
+        if kind == BIND || kind == ALTER {
+            if size < 72 { break; }
+            let mut result = 2u64;
+            let mut reason = 1u64;
+            let g = (peek(m + 32), peek(m + 40));
+            if interface(s, g, peek32(m + 48), None)? != 0 {
+                // One of the transfer syntaxes that the client offers has to be NDR's.
+                reason = 2;
+                for i in 0..peek8(m + 30) { let t = m + 52 + 20 * i; if t + 20 <= m + size && (peek(t), peek(t + 8)) == NDR && peek32(t + 16) == 2 { result = 0; reason = 0; } }
+            }
+            if result == 0 {
+                let c = bound + 32 * (count % 8);
+                poke(c, g.0);
+                poke(c + 8, g.1);
+                poke(c + 16, peek32(m + 48));
+                poke(c + 24, peek16(m + 28));
+                count += 1;
+            }
+            let call = peek32(m + 12);
+            crate::own::fill(m, 0, 64);
+            head(m, if kind == BIND { BIND_ACK } else { ALTER_ACK }, 3, 56, call);
+            poke16(m + 16, LARGEST);
+            poke16(m + 18, LARGEST);
+            poke32(m + 20, 1);
+            // No second address, then one result.
+            poke8(m + 28, 1);
+            poke16(m + 32, result);
+            poke16(m + 34, reason);
+            if result == 0 { poke(m + 36, NDR.0); poke(m + 44, NDR.1); poke32(m + 52, 2); }
+            if !send(s, h, m, 56) { break; }
+            continue;
+        }
+        if kind != REQUEST || size < 24 { break; }
+        let (call, context, operation) = (peek32(m + 12), peek16(m + 20), peek16(m + 22));
+        let object = if peek8(m + 3) & 0x80 != 0 && size >= 40 { (peek(m + 24), peek(m + 32)) } else { (0, 0) };
+        let Some((data, n)) = gather(s, h, m) else { break; };
+        poke(b + B_OBJECT, object.0);
+        poke(b + B_OBJECT + 8, object.1);
+        let mut c = 0u64;
+        for i in 0..least(count, 8) { if peek(bound + 32 * i + 24) == context { c = bound + 32 * i; } }
+        let i = if c == 0 { 0 } else { interface(s, (peek(c), peek(c + 8)), peek(c + 16), Some(object))? };
+        let status = if i == 0 { 0x1C010003 } else { run(s, h, b, i, call, operation, data, n)? };
+        give_back(data);
+        if status != 0 {
+            crate::own::fill(m, 0, 32);
+            head(m, FAULT, 3, 32, call);
+            poke32(m + 24, status);
+            if !send(s, h, m, 32) { break; }
+        }
+        s.set_t(crate::own::SCRATCH, mark);
+    }
+    s.set_t(OLE_CALL, 0);
+    drop_binding(s, b);
+    give_back(bound);
+    give_back(m);
+    crate::object::close(s, h);
+    Ok(0)
+}
+/// RPC_MESSAGE: the binding 0, how data are 8, the buffer 16 and its length 24, the operation 28, the transfer syntax
+/// 32, the interface 40, the manager's entry points 56, flags 72.
+pub const MESSAGE: u64 = 80;
+/// Runs an operation and sends its answer; a status for a fault instead.
+fn run<S: Sys>(s: &S, h: u64, b: u64, i: u64, call: u64, operation: u64, data: u64, size: u64) -> Answer {
+    let spec = peek(i + I_SPEC);
+    let table = s.r64(spec + 48)?;
+    if table == 0 || operation >= s.r32(table)? { return Ok(0x1C010002); }
+    let check = peek(i + I_CHECK);
+    if check != 0 { let e = s.call(check, &[spec, b])? & 0xFFFFFFFF; if e != 0 { return Ok(5); } }
+    let r = room(s, MESSAGE);
+    let buffer = room(s, size + 16);
+    if r == 0 || buffer == 0 { return Ok(14); }
+    s.clear(r, MESSAGE)?;
+    s.give(buffer, data, size)?;
+    s.w64(r, b)?;
+    s.w32(r + 8, 0x10)?;
+    s.w64(r + 16, buffer)?;
+    s.w32(r + 24, size)?;
+    s.w32(r + 28, operation)?;
+    s.w64(r + 32, spec + 24)?;
+    s.w64(r + 40, spec)?;
+    s.w64(r + 56, peek(i + I_ENTRIES))?;
+    poke(b + B_FAULT, 0);
+    let routine = s.r64(s.r64(table + 8)? + 8 * operation)?;
+    s.call(routine, &[r])?;
+    let (answer, n) = (s.r64(r + 16)?, s.r32(r + 24)?);
+    let mut status = peek(b + B_FAULT);
+    if status == 0 {
+        // An operation that has nothing to say leaves the buffer as it was.
+        let n = if answer == buffer { 0 } else { n };
+        let from = if n == 0 { buffer } else { s.span(answer, n, READ)? };
+        if !send_data(s, h, RESPONSE, call, 0, (0, 0), from, n) { status = 0; }
+    }
+    if answer != buffer { free(s, answer); }
+    free(s, buffer);
+    free(s, r);
+    Ok(status)
+}
+/// Makes the call that a message is of fail with a status.
+pub fn fault<S: Sys>(s: &S, h: u64, status: u64) { let b = binding(s, h); if b != 0 { poke(b + B_FAULT, if status == 0 { CALL_FAILED } else { status }); } }
+
+fn register<S: Sys>(s: &S, spec: u64, kind: u64, entries: u64, flags: u64, check: u64) -> Answer {
+    if spec == 0 { return Ok(INVALID_ARG); }
+    let g = if kind == 0 { (0, 0) } else { guid(s, kind)? };
+    s.span(spec, 96, READ)?;
+    let w = world(s);
+    let mut i = peek(w + G_INTERFACES);
+    while i != 0 && (peek(i + I_SPEC) != spec || (peek(i + I_TYPE), peek(i + I_TYPE + 8)) != g) { i = peek(i + I_NEXT); }
+    if i == 0 { i = keep(I_SIZE); poke(i + I_NEXT, peek(w + G_INTERFACES)); poke(w + G_INTERFACES, i); }
+    poke(i + I_SPEC, spec);
+    poke(i + I_TYPE, g.0);
+    poke(i + I_TYPE + 8, g.1);
+    poke(i + I_ENTRIES, entries);
+    poke(i + I_FLAGS, flags & 0xFFFFFFFF);
+    poke(i + I_CHECK, check);
+    // RPC_IF_AUTOLISTEN.
+    if flags & 1 != 0 { let mut e = peek(w + G_ENDPOINTS); while e != 0 { begin(s, e)?; e = peek(e + E_NEXT); } }
+    Ok(RPC_OK)
+}
+pub fn RpcServerRegisterIf<S: Sys>(s: &S, spec: u64, kind: u64, entries: u64) -> Answer { register(s, spec, kind, entries, 0, 0) }
+/// Partial: the number of calls at once isn't limited.
+pub fn RpcServerRegisterIfEx<S: Sys>(s: &S, spec: u64, kind: u64, entries: u64, flags: u64, _most: u64, check: u64) -> Answer { register(s, spec, kind, entries, flags, check) }
+/// Partial: nor the size of what a client sends.
+pub fn RpcServerRegisterIf2<S: Sys>(s: &S, spec: u64, kind: u64, entries: u64, flags: u64, _most: u64, _most_size: u64, check: u64) -> Answer { register(s, spec, kind, entries, flags, check) }
+/// Partial: nor who may call, but by the callback.
+pub fn RpcServerRegisterIf3<S: Sys>(s: &S, spec: u64, kind: u64, entries: u64, flags: u64, _most: u64, _most_size: u64, check: u64, _security: u64) -> Answer { register(s, spec, kind, entries, flags, check) }
+/// Partial: it doesn't wait for calls that are running.
+pub fn RpcServerUnregisterIf<S: Sys>(s: &S, spec: u64, kind: u64, _wait: u64) -> Answer {
+    let g = if kind == 0 { (0, 0) } else { guid(s, kind)? };
+    let mut at = world(s) + G_INTERFACES;
+    let mut gone = false;
+    while peek(at) != 0 {
+        let i = peek(at);
+        if (spec == 0 || peek(i + I_SPEC) == spec) && (kind == 0 || (peek(i + I_TYPE), peek(i + I_TYPE + 8)) == g) { poke(at, peek(i + I_NEXT)); give_back(i); gone = true; } else { at = i + I_NEXT; }
+    }
+    Ok(if gone || spec == 0 { RPC_OK } else { UNKNOWN_IF })
+}
+/// Partial: as RpcServerUnregisterIf.
+pub fn RpcServerUnregisterIfEx<S: Sys>(s: &S, spec: u64, kind: u64, _rundown: u64) -> Answer { RpcServerUnregisterIf(s, spec, kind, 1) }
+fn use_endpoint<S: Sys>(s: &S, p: u64, name: Wide) -> Answer {
+    let w = world(s);
+    let mut e = peek(w + G_ENDPOINTS);
+    while e != 0 { if peek(e + E_PROTOCOL) == p && crate::text::same(text_at(e + E_NAME), name) { return Ok(DUPLICATE_ENDPOINT); } e = peek(e + E_NEXT); }
+    let e = keep(E_SIZE);
+    poke(e + E_PROTOCOL, p);
+    put_text(e + E_NAME, name);
+    poke(e + E_NEXT, peek(w + G_ENDPOINTS));
+    poke(w + G_ENDPOINTS, e);
+    let mut now = peek(w + G_LISTENING) != 0;
+    let mut i = peek(w + G_INTERFACES);
+    while i != 0 { if peek(i + I_FLAGS) & 1 != 0 { now = true; } i = peek(i + I_NEXT); }
+    if now && !begin(s, e)? { poke(w + G_ENDPOINTS, peek(e + E_NEXT)); return Ok(DUPLICATE_ENDPOINT); }
+    Ok(RPC_OK)
+}
+fn use_protocol<S: Sys>(s: &S, protocol_at: u64, endpoint: u64, thin: bool, any: bool) -> Answer {
+    if protocol_at == 0 || (!any && endpoint == 0) { return Ok(INVALID_ARG); }
+    let p = match protocol(take_text(s, protocol_at, thin)?) { Ok(p) => p, Err(e) => return Ok(e) };
+    if !any {
+        let name = take_text(s, endpoint, thin)?;
+        if name.count == 0 || name.count > 200 || (p == 2 && !crate::text::same(name.first(6), crate::own::ascii(s, b"\\pipe\\"))) { return Ok(1706); }
+        return use_endpoint(s, p, name);
+    }
+    // One of the runtime's own choice.
+    let w = world(s);
+    poke(w + G_NUMBER, peek(w + G_NUMBER) + 1);
+    let mut b = Buffer::new(s);
+    if p == 2 { b.ascii(b"\\pipe\\"); }
+    b.ascii(b"LRPC-");
+    b.hex(s.id() << 16 | peek(w + G_NUMBER) & 0xFFFF, 12, false);
+    use_endpoint(s, p, b.done())
+}
+/// Partial: the security descriptor isn't applied.
+pub fn RpcServerUseProtseqEpW<S: Sys>(s: &S, protocol: u64, _most: u64, endpoint: u64, _security: u64) -> Answer { use_protocol(s, protocol, endpoint, false, false) }
+/// Partial: the security descriptor isn't applied.
+pub fn RpcServerUseProtseqEpA<S: Sys>(s: &S, protocol: u64, _most: u64, endpoint: u64, _security: u64) -> Answer { use_protocol(s, protocol, endpoint, true, false) }
+/// Partial: the security descriptor isn't applied.
+pub fn RpcServerUseProtseqEpExW<S: Sys>(s: &S, protocol: u64, _most: u64, endpoint: u64, _security: u64, _policy: u64) -> Answer { use_protocol(s, protocol, endpoint, false, false) }
+/// Partial: the security descriptor isn't applied.
+pub fn RpcServerUseProtseqEpExA<S: Sys>(s: &S, protocol: u64, _most: u64, endpoint: u64, _security: u64, _policy: u64) -> Answer { use_protocol(s, protocol, endpoint, true, false) }
+/// Partial: the security descriptor isn't applied.
+pub fn RpcServerUseProtseqW<S: Sys>(s: &S, protocol: u64, _most: u64, _security: u64) -> Answer { use_protocol(s, protocol, 0, false, true) }
+/// Partial: the security descriptor isn't applied.
+pub fn RpcServerUseProtseqA<S: Sys>(s: &S, protocol: u64, _most: u64, _security: u64) -> Answer { use_protocol(s, protocol, 0, true, true) }
+/// Partial: ncalrpc and ncacn_np alone.
+pub fn RpcServerUseAllProtseqs<S: Sys>(s: &S, _most: u64, _security: u64) -> Answer {
+    for p in 1..3u64 {
+        let mut b = Buffer::new(s);
+        if p == 2 { b.ascii(b"\\pipe\\"); }
+        b.ascii(b"LRPC-");
+        b.hex(s.id() << 16 | 0x8000 | p, 12, false);
+        let e = use_endpoint(s, p, b.done())?;
+        if e != 0 { return Ok(e); }
+    }
+    Ok(RPC_OK)
+}
+/// The endpoints from the interface's own list: a count at 56, and pairs of texts in the ANSI code page at 64.
+pub fn RpcServerUseProtseqIfW<S: Sys>(s: &S, wanted: u64, _most: u64, spec: u64, _security: u64) -> Answer { let w = take_text(s, wanted, false)?; from_interface(s, w, spec) }
+pub fn RpcServerUseProtseqIfA<S: Sys>(s: &S, wanted: u64, _most: u64, spec: u64, _security: u64) -> Answer { let w = take_text(s, wanted, true)?; from_interface(s, w, spec) }
+fn from_interface<S: Sys>(s: &S, wanted: Wide, spec: u64) -> Answer {
+    if spec == 0 { return Ok(INVALID_ARG); }
+    let p = match protocol(wanted) { Ok(p) => p, Err(e) => return Ok(e) };
+    for i in 0..s.r32(spec + 56)? {
+        let pair = s.r64(spec + 64)? + 16 * i;
+        if crate::text::same(take_text(s, s.r64(pair)?, true)?, wanted) { return use_endpoint(s, p, take_text(s, s.r64(pair + 8)?, true)?); }
+    }
+    Ok(1719)
+}
+/// Partial: as RpcServerUseProtseqIf, with those that aren't carried left out.
+pub fn RpcServerUseAllProtseqsIf<S: Sys>(s: &S, _most: u64, spec: u64, _security: u64) -> Answer {
+    if spec == 0 { return Ok(INVALID_ARG); }
+    let mut e = 1719u64;
+    for i in 0..s.r32(spec + 56)? { let pair = s.r64(spec + 64)? + 16 * i; if let Ok(p) = protocol(take_text(s, s.r64(pair)?, true)?) { e = use_endpoint(s, p, take_text(s, s.r64(pair + 8)?, true)?)?; } }
+    Ok(e)
+}
+pub fn RpcServerListen<S: Sys>(s: &S, _least: u64, most_calls: u64, dont_wait: u64) -> Answer {
+    let w = world(s);
+    if peek(w + G_LISTENING) != 0 { return Ok(ALREADY_LISTENING); }
+    if peek(w + G_ENDPOINTS) == 0 { return Ok(NO_PROTSEQS); }
+    if most_calls & 0xFFFFFFFF == 0 { return Ok(1742); }
+    if peek(w + G_DONE) == 0 { let h = crate::k_base::CreateEventW(s, 0, 1, 0, 0)?; poke(w + G_DONE, h); }
+    crate::k_base::ResetEvent(s, peek(w + G_DONE))?;
+    poke(w + G_LISTENING, 1);
+    let mut e = peek(w + G_ENDPOINTS);
+    while e != 0 { if !begin(s, e)? { poke(w + G_LISTENING, 0); return Ok(DUPLICATE_ENDPOINT); } e = peek(e + E_NEXT); }
+    if dont_wait & 0xFFFFFFFF != 0 { return Ok(RPC_OK); }
+    RpcMgmtWaitServerListen(s)
+}
+pub fn RpcMgmtWaitServerListen<S: Sys>(s: &S) -> Answer {
+    let w = world(s);
+    if peek(w + G_LISTENING) == 0 { return Ok(NOT_LISTENING); }
+    crate::k_base::WaitForSingleObject(s, peek(w + G_DONE), 0xFFFFFFFF)?;
+    Ok(RPC_OK)
+}
+/// Partial: a client that is connected, or knows the endpoint, can still call.
+pub fn RpcMgmtStopServerListening<S: Sys>(s: &S, h: u64) -> Answer {
+    // Another process's server isn't stopped.
+    if h != 0 { return Ok(if binding(s, h) == 0 { INVALID_BINDING } else { 5 }); }
+    let w = world(s);
+    if peek(w + G_LISTENING) == 0 { return Ok(NOT_LISTENING); }
+    poke(w + G_LISTENING, 0);
+    crate::k_base::SetEvent(s, peek(w + G_DONE))?;
+    Ok(RPC_OK)
+}
+pub fn RpcMgmtIsServerListening<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 { return Ok(if peek(world(s) + G_LISTENING) != 0 { RPC_OK } else { NOT_LISTENING }); }
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    if peek(b + B_PIPE) != 0 { return Ok(RPC_OK); }
+    if peek(b + B_ENDPOINT + 8) == 0 { return Ok(NO_ENDPOINT); }
+    let name = pipe(s, peek(b + B_PROTOCOL), text_at(b + B_ENDPOINT));
+    let Some(rest) = crate::named_pipe::pipe_name(name) else { return Ok(1706); };
+    match crate::named_pipe::open(s, rest, 0xC0000000, 0) { Ok(p) => { crate::object::close(s, p); Ok(RPC_OK) } Err(_) => Ok(NOT_LISTENING) }
+}
+pub fn RpcMgmtEnableIdleCleanup<S: Sys>(_s: &S) -> Answer { Ok(RPC_OK) }
+/// Partial: the size isn't used.
+pub fn RpcMgmtSetServerStackSize<S: Sys>(_s: &S, _size: u64) -> Answer { Ok(RPC_OK) }
+/// The bindings that the server has.
+pub fn RpcServerInqBindings<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(INVALID_ARG); }
+    s.w64(to, 0)?;
+    let w = world(s);
+    let (mut e, mut n) = (peek(w + G_ENDPOINTS), 0u64);
+    while e != 0 { n += 1; e = peek(e + E_NEXT); }
+    if n == 0 { return Ok(NO_BINDINGS); }
+    let v = room(s, 8 + 8 * n);
+    if v == 0 { return Ok(14); }
+    s.w32(v, n)?;
+    e = peek(w + G_ENDPOINTS);
+    let mut i = 0u64;
+    while e != 0 {
+        let b = new_binding(s, CLIENT);
+        poke(b + B_PROTOCOL, peek(e + E_PROTOCOL));
+        put_text(b + B_ENDPOINT, text_at(e + E_NAME));
+        s.w64(v + 8 + 8 * i, b)?;
+        i += 1;
+        e = peek(e + E_NEXT);
+    }
+    s.w64(to, v)?;
+    Ok(RPC_OK)
+}
+/// Partial: there is no service with an endpoint map: an interface is found by a pipe of its own, so that one server
+/// of an interface is found.
+fn map<S: Sys>(s: &S, spec: u64) -> Answer {
+    if spec == 0 { return Ok(INVALID_ARG); }
+    let name = mapped(s, guid(s, spec + 4)?, s.r32(spec + 20)?);
+    let e = use_endpoint(s, 1, name)?;
+    // Registered again is as registered.
+    Ok(if e == DUPLICATE_ENDPOINT { RPC_OK } else { e })
+}
+/// Partial: see `map`.
+pub fn RpcEpRegisterW<S: Sys>(s: &S, spec: u64, _bindings: u64, _objects: u64, _note: u64) -> Answer { map(s, spec) }
+/// Partial: see `map`.
+pub fn RpcEpRegisterA<S: Sys>(s: &S, spec: u64, _bindings: u64, _objects: u64, _note: u64) -> Answer { map(s, spec) }
+/// Partial: see `map`.
+pub fn RpcEpRegisterNoReplaceW<S: Sys>(s: &S, spec: u64, _bindings: u64, _objects: u64, _note: u64) -> Answer { map(s, spec) }
+/// Partial: see `map`.
+pub fn RpcEpRegisterNoReplaceA<S: Sys>(s: &S, spec: u64, _bindings: u64, _objects: u64, _note: u64) -> Answer { map(s, spec) }
+/// Partial: a client that comes later is still served.
+pub fn RpcEpUnregister<S: Sys>(s: &S, spec: u64, _bindings: u64, _objects: u64) -> Answer {
+    if spec == 0 { return Ok(INVALID_ARG); }
+    let name = mapped(s, guid(s, spec + 4)?, s.r32(spec + 20)?);
+    let mut e = peek(world(s) + G_ENDPOINTS);
+    while e != 0 && !crate::text::same(text_at(e + E_NAME), name) { e = peek(e + E_NEXT); }
+    Ok(if e == 0 { 1753 } else { RPC_OK })
+}
+pub fn RpcEpResolveBinding<S: Sys>(s: &S, h: u64, spec: u64) -> Answer {
+    let b = binding(s, h);
+    if b == 0 { return Ok(INVALID_BINDING); }
+    if spec == 0 { return Ok(INVALID_ARG); }
+    if peek(b + B_ENDPOINT + 8) != 0 { return Ok(RPC_OK); }
+    match connect(s, b, spec + 4)? { Ok(p) => { crate::object::close(s, p); Ok(RPC_OK) } Err(_) => Ok(1753) }
+}
+/// Partial: clients aren't authenticated.
+pub fn RpcServerRegisterAuthInfoW<S: Sys>(_s: &S, _principal: u64, _service: u64, _key: u64, _argument: u64) -> Answer { Ok(RPC_OK) }
+/// Partial: as RpcServerRegisterAuthInfoW.
+pub fn RpcServerRegisterAuthInfoA<S: Sys>(_s: &S, _principal: u64, _service: u64, _key: u64, _argument: u64) -> Answer { Ok(RPC_OK) }
+/// The attributes of a caller, version 1 or 2, of 56 or 72 bytes. Partial: no names, and no authentication.
+pub fn RpcServerInqCallAttributesW<S: Sys>(s: &S, _h: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(INVALID_ARG); }
+    if s.t(OLE_CALL) == 0 { return Ok(NO_CALL_ACTIVE); }
+    let version = s.r32(to)?;
+    if version != 1 && version != 2 { return Ok(INVALID_ARG); }
+    s.clear(to + 40, 8)?;
+    Ok(RPC_OK)
+}
+/// Partial: as RpcServerInqCallAttributesW.
+pub fn RpcServerInqCallAttributesA<S: Sys>(s: &S, h: u64, to: u64) -> Answer { RpcServerInqCallAttributesW(s, h, to) }
+/// Partial: no thread is told that its call is cancelled.
+pub fn RpcCancelThread<S: Sys>(_s: &S, _thread: u64) -> Answer { Ok(RPC_OK) }
+/// Partial: as RpcCancelThread.
+pub fn RpcCancelThreadEx<S: Sys>(_s: &S, _thread: u64, _time: u64) -> Answer { Ok(RPC_OK) }
+pub fn RpcMgmtSetCancelTimeout<S: Sys>(_s: &S, _time: u64) -> Answer { Ok(RPC_OK) }
+pub fn RpcTestCancel<S: Sys>(_s: &S) -> Answer { Ok(NOT_FOUND) }
+/// RPC_S_CALL_IN_PROGRESS: it isn't cancelled.
+pub fn RpcServerTestCancel<S: Sys>(s: &S, _h: u64) -> Answer { Ok(if s.t(OLE_CALL) == 0 { NO_CALL_ACTIVE } else { 1791 }) }
+
+// The messages of a stub's own: I_RpcGetBuffer gives room, I_RpcSendReceive calls, I_RpcFreeBuffer ends it.
+
+pub fn I_RpcGetBuffer<S: Sys>(s: &S, m: u64) -> Answer {
+    let at = room(s, s.r32(m + 24)? + 16);
+    s.w64(m + 16, at)?;
+    Ok(if at == 0 { 14 } else { RPC_OK })
+}
+pub fn I_RpcFreeBuffer<S: Sys>(s: &S, m: u64) -> Answer { let at = s.r64(m + 16)?; free(s, at); s.w64(m + 16, 0)?; Ok(RPC_OK) }
+pub fn I_RpcSendReceive<S: Sys>(s: &S, m: u64) -> Answer {
+    let (at, size) = (s.r64(m + 16)?, s.r32(m + 24)?);
+    let r = call(s, s.r64(m)?, s.r64(m + 40)? + 4, s.r32(m + 28)? & 0xFFFF, if size == 0 { m } else { s.span(at, size, READ)? }, size)?;
+    free(s, at);
+    s.w64(m + 16, 0)?;
+    let (data, n) = match r { Ok(x) => x, Err(e) => return Ok(e) };
+    let b = room(s, n + 16);
+    if b != 0 { s.give(b, data, n)?; }
+    give_back(data);
+    s.w64(m + 16, b)?;
+    s.w32(m + 24, n)?;
+    s.w32(m + 8, 0x10)?;
+    Ok(if b == 0 { 14 } else { RPC_OK })
+}
+
+// RpcSs's memory, which is the process's here.
+
+/// Partial: what a server's stub allocates isn't freed with its call.
+pub fn RpcSsAllocate<S: Sys>(s: &S, size: u64) -> Answer { let at = room(s, size); if at == 0 { Err(Fault::Raise(14)) } else { Ok(at) } }
+pub fn RpcSsFree<S: Sys>(s: &S, at: u64) -> Answer { free(s, at); Ok(0) }
+/// Partial: as RpcSsAllocate.
+pub fn RpcSmAllocate<S: Sys>(s: &S, size: u64, status: u64) -> Answer { let at = room(s, size); s.want32(status, if at == 0 { 14 } else { 0 })?; Ok(at) }
+pub fn RpcSmFree<S: Sys>(s: &S, at: u64) -> Answer { free(s, at); Ok(RPC_OK) }
+pub fn RpcSsEnableAllocate<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn RpcSsDisableAllocate<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn RpcSmEnableAllocate<S: Sys>(_s: &S) -> Answer { Ok(RPC_OK) }
+pub fn RpcSmDisableAllocate<S: Sys>(_s: &S) -> Answer { Ok(RPC_OK) }
+pub fn RpcSmDestroyClientContext<S: Sys>(s: &S, at: u64) -> Answer { crate::ndr::drop_context(s, at) }
+/// Its record goes and the server isn't told.
+pub fn RpcSsDestroyClientContext<S: Sys>(s: &S, at: u64) -> Answer { crate::ndr::drop_context(s, at)?; Ok(0) }
+
+/// The binding that a client's context handle keeps.
+pub fn RpcSsGetContextBinding<S: Sys>(s: &S, context: u64, to: u64) -> Answer {
+    let b = crate::ndr::context_binding(s, context);
+    if to == 0 { return Ok(INVALID_ARG); }
+    if b == 0 { return Ok(6); }
+    s.w64(to, b)?;
+    Ok(RPC_OK)
+}
+/// Calls with a context aren't serialized as it is.
+pub fn RpcSsDontSerializeContext<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn RpcSsContextLockExclusive<S: Sys>(_s: &S, _h: u64, _context: u64) -> Answer { Ok(RPC_OK) }
+pub fn RpcSsContextLockShared<S: Sys>(_s: &S, _h: u64, _context: u64) -> Answer { Ok(RPC_OK) }
+pub fn RpcServerYield<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn I_RpcAllocate<S: Sys>(s: &S, size: u64) -> Answer { Ok(room(s, size & 0xFFFFFFFF)) }
+pub fn I_RpcFree<S: Sys>(s: &S, at: u64) -> Answer { free(s, at); Ok(0) }
+pub fn I_RpcGetCurrentCallHandle<S: Sys>(s: &S) -> Answer { Ok(s.t(OLE_CALL)) }
+/// The binding of the call that this thread serves, or 0.
+pub fn RpcServerInqBindingHandle<S: Sys>(s: &S, to: u64) -> Answer { let b = s.t(OLE_CALL); s.w64(to, b)?; Ok(if b == 0 { NO_CALL_ACTIVE } else { RPC_OK }) }
+/// The user's own server: there is no other account to name.
+pub fn RpcServerInqDefaultPrincNameW<S: Sys>(s: &S, _service: u64, to: u64) -> Answer { let none = Wide { at: 0, count: 0 }; give_text(s, none, false, to) }
+pub fn RpcServerInqDefaultPrincNameA<S: Sys>(s: &S, _service: u64, to: u64) -> Answer { let none = Wide { at: 0, count: 0 }; give_text(s, none, true, to) }
+
+// Asynchronous calls: none is made, so no handle is one.
+
+const NO_ASYNC: u64 = 1914;
+/// Partial: RPC_S_CANNOT_SUPPORT.
+pub fn RpcAsyncInitializeHandle<S: Sys>(_s: &S, at: u64, _size: u64) -> Answer { Ok(if at == 0 { INVALID_ARG } else { 1764 }) }
+/// Partial: as RpcAsyncInitializeHandle.
+pub fn RpcAsyncGetCallStatus<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(NO_ASYNC) }
+/// Partial: as RpcAsyncInitializeHandle.
+pub fn RpcAsyncCompleteCall<S: Sys>(_s: &S, _at: u64, _reply: u64) -> Answer { Ok(NO_ASYNC) }
+/// Partial: as RpcAsyncInitializeHandle.
+pub fn RpcAsyncAbortCall<S: Sys>(_s: &S, _at: u64, _code: u64) -> Answer { Ok(NO_ASYNC) }
+/// Partial: as RpcAsyncInitializeHandle.
+pub fn RpcAsyncCancelCall<S: Sys>(_s: &S, _at: u64, _abort: u64) -> Answer { Ok(NO_ASYNC) }
+
+// The information that errors may have beside their status: there is none.
+
+pub fn RpcErrorStartEnumeration<S: Sys>(_s: &S, _enumeration: u64) -> Answer { Ok(15) }
+pub fn RpcErrorGetNextRecord<S: Sys>(_s: &S, _enumeration: u64, _copy: u64, _info: u64) -> Answer { Ok(15) }
+pub fn RpcErrorEndEnumeration<S: Sys>(_s: &S, _enumeration: u64) -> Answer { Ok(RPC_OK) }
+pub fn RpcErrorResetEnumeration<S: Sys>(_s: &S, _enumeration: u64) -> Answer { Ok(RPC_OK) }
+pub fn RpcErrorGetNumberOfRecords<S: Sys>(s: &S, _enumeration: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(RPC_OK) }
+pub fn RpcErrorClearInformation<S: Sys>(_s: &S) -> Answer { Ok(0) }

@@ -150,13 +150,15 @@ fn image_of<S: Sys>(s: &S, line: Wide) -> Option<Wide> {
 }
 
 /// Whether a program is one that mast-host runs: an x64 program of Windows.
-fn runnable<S: Sys>(s: &S, image: Wide) -> Result<(), u64> {
+/// It says whether that is a game too.
+fn runnable<S: Sys>(s: &S, image: Wide) -> Result<bool, u64> {
     let f = found(s, image)?;
     let fd = s.open(f.root, f.path, O_READ).map_err(from_host)?;
     let r = crate::pe::read_headers(s, fd);
+    let game = r.is_ok() && crate::image::is_game(s, fd);
     s.close(fd);
     match r {
-        Ok((h, _)) => if h.machine == 0x8664 && !h.library { Ok(()) } else { Err(INVALID_IMAGE_FORMAT) },
+        Ok((h, _)) => if h.machine == 0x8664 && !h.library { Ok(game) } else { Err(INVALID_IMAGE_FORMAT) },
         Err(_) => Err(INVALID_IMAGE_FORMAT),
     }
 }
@@ -229,7 +231,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     } else {
         match image_of(s, start.line) { Some(w) => w, None => return Err(OBJECT_NAME_NOT_FOUND) }
     };
-    runnable(s, image)?;
+    let game = runnable(s, image)?;
     let line = if start.line.count != 0 { start.line } else {
         let mut b = Buffer::new(s);
         b.unit(34);
@@ -328,7 +330,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     fds.u64(3);
     fds.u64(birth_out);
     fds.u64(4);
-    let id = spawn(s, fds.at, fds.size / 16);
+    let id = spawn(s, fds.at, fds.size / 16, game);
     s.close(report_in);
     s.close(birth_out);
     let id = match id { Ok(id) => id, Err(e) => { crate::peers::unprepare(s, record); s.close(report); s.close(birth); return Err(e); } };
@@ -360,6 +362,8 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     poke(record + 8, report);
     poke(record + 16, id);
     poke(record + 24, w);
+    // It waits without the runtime's lock, and so has none to let go of as it reads.
+    if w != 0 { poke(w + LOCKS, 0); }
     if w == 0 || !s.watch(record) {
         // Without a watcher nothing could tell its end, so it doesn't run.
         s.kill(id);
@@ -374,8 +378,18 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     Ok(Started { process, thread, id: number, thread_id: number + 4 })
 }
 
+/// The path of the mast-host that runs a program, from this one's: the framework has one for games beside the other.
+fn helper<S: Sys>(s: &S, own: u64, game: bool) -> u64 {
+    let mut i = 0u64;
+    while peek8(own + i) != 0 && !crate::launch::starts(own + i, b"/Helpers/mast-host") { i += 1; }
+    if peek8(own + i) == 0 { return own; }
+    let mut b = Buffer::new(s);
+    b.bytes(own, i);
+    if game { b.text(b"/Helpers/mast-host-game.app/Contents/MacOS/mast-host"); } else { b.text(b"/Helpers/mast-host.app/Contents/MacOS/mast-host"); }
+    b.ended()
+}
 /// Starts mast-host for another process, with the drives of this one.
-fn spawn<S: Sys>(s: &S, fds: u64, count: u64) -> Result<u64, u64> {
+fn spawn<S: Sys>(s: &S, fds: u64, count: u64, game: bool) -> Result<u64, u64> {
     let given = s.p(HOST_ARGUMENTS);
     if given == 0 { return Err(NOT_SUPPORTED); }
     let mut a = Buffer::new(s);
@@ -393,11 +407,8 @@ fn spawn<S: Sys>(s: &S, fds: u64, count: u64) -> Result<u64, u64> {
     let child = { let mut w = Buffer::new(s); w.text(b"MAST_CHILD=4"); w.ended() };
     e.u64(child);
     e.u64(0);
-    // argv[0] is a name only: the path is the executable's own.
-    let path = scratch(s, 1032);
-    let room = scratch(s, 8);
-    poke(room, 1024);
-    if crate::host::_NSGetExecutablePath(path, room) & 0xFFFFFFFF != 0 { return Err(NOT_SUPPORTED); }
+    // argv[0] is a name only: the path is the executable's own, or the one beside it for games.
+    let path = helper(s, s.own_path().map_err(|_| NOT_SUPPORTED)?, game);
     s.spawn(path, a.at, e.at, fds, count).map_err(from_host)
 }
 
@@ -420,20 +431,11 @@ pub fn watch(record: u64) -> u64 {
     poke(b, 0);
     let mut got = 0u64;
     while got < 4 {
-        let n = crate::host::read(report, b + got, 4 - got);
-        if n == 0 { break; }
-        if n >= 0x8000000000000000 { if crate::mac::number() == 4 { continue; } break; }
-        got += n;
+        match s.read(report, b + got, 4 - got, None) { Ok(0) => break, Ok(n) => got += n, Err(4) => {} Err(_) => break }
     }
-    crate::host::close(report);
-    let status = scratch(&s, 8);
-    poke(status, 0);
-    loop {
-        let r = crate::host::waitpid(id, status, 0) & 0xFFFFFFFF;
-        if r != 0xFFFFFFFF || crate::mac::number() != 4 { break; }
-    }
-    crate::host::mast_runtime_lock();
-    let w = peek32(status);
+    s.close(report);
+    let w = s.wait_for_exit(id);
+    s.take_lock();
     let code = if peek(p + KILLED) != 0 { peek(p + KILLED) - 1 }
         else if got == 4 { peek32(b) }
         // Control-C from the terminal ended it before it had a handler, as Windows' own ends it.
@@ -442,8 +444,8 @@ pub fn watch(record: u64) -> u64 {
         else if w & 0x7F != 0 { ACCESS_VIOLATION }
         else { (w >> 8) & 0xFF };
     ended(&s, p, code);
-    crate::host::mast_runtime_unlock();
-    crate::host::munmap(s.t(crate::own::SCRATCH_END) - crate::own::SCRATCH_SIZE, crate::own::SCRATCH_SIZE);
+    s.let_lock_go();
+    s.drop_scratch();
     give_back(s.thread);
     give_back(record);
     0

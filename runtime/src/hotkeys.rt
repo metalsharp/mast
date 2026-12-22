@@ -1,0 +1,85 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! RegisterHotKey: keys that post WM_HOTKEY to the window or thread that asked for them. Partial: only while one of
+//! the program's own windows has the keyboard, as Mast doesn't listen to the keys of the Mac's other programs.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_process::{HOT_KEYS, kept};
+use crate::own::{fill, keep};
+use crate::state::*;
+
+const WM_HOTKEY: u64 = 0x312;
+const MOST: u64 = 64;
+// A hot key: the window or 0, the thread of one without a window, the id, the modifiers and the key + 1.
+const K_WINDOW: u64 = 0;
+const K_THREAD: u64 = 8;
+const K_ID: u64 = 16;
+const K_MODIFIERS: u64 = 24;
+const K_KEY: u64 = 32;
+const K_SIZE: u64 = 40;
+
+fn entry(l: u64, i: u64) -> u64 { l + K_SIZE * i }
+fn find(l: u64, window: u64, thread: u64, id: u64) -> u64 {
+    let mut i = 0u64;
+    while i < MOST {
+        let e = entry(l, i);
+        if peek(e + K_KEY) != 0 && peek(e + K_WINDOW) == window && peek(e + K_ID) == id && (window != 0 || peek(e + K_THREAD) == thread) { return e; }
+        i += 1;
+    }
+    0
+}
+/// RegisterHotKey: MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4, MOD_WIN 8 and MOD_NOREPEAT 0x4000. 1409 is
+/// ERROR_HOTKEY_ALREADY_REGISTERED.
+pub fn RegisterHotKey<S: Sys>(s: &S, window: u64, id: u64, modifiers: u64, key: u64) -> Answer {
+    let (id, modifiers, key) = (id & 0xFFFFFFFF, modifiers & 0x400F, key & 0xFFFFFFFF);
+    if window != 0 && crate::window::IsWindow(s, window)? == 0 { return fail(s, 1400); }
+    if key == 0 || key > 255 { return fail(s, 87); }
+    let place = kept(s, HOT_KEYS);
+    if peek(place) == 0 { let l = keep(K_SIZE * MOST); fill(l, 0, K_SIZE * MOST); poke(place, l); }
+    let l = peek(place);
+    let old = find(l, window, s.t(THREAD_ID), id);
+    let (mut free, mut i) = (old, 0u64);
+    while i < MOST {
+        let e = entry(l, i);
+        if peek(e + K_KEY) == 0 { if free == 0 { free = e; } }
+        else if e != old && peek(e + K_KEY) == key + 1 && (peek(e + K_MODIFIERS) ^ modifiers) & 15 == 0 { return fail(s, 1409); }
+        i += 1;
+    }
+    if free == 0 { return fail(s, 8); }
+    poke(free + K_WINDOW, window);
+    poke(free + K_THREAD, s.t(THREAD_ID));
+    poke(free + K_ID, id);
+    poke(free + K_MODIFIERS, modifiers);
+    poke(free + K_KEY, key + 1);
+    Ok(1)
+}
+pub fn UnregisterHotKey<S: Sys>(s: &S, window: u64, id: u64) -> Answer {
+    let l = peek(kept(s, HOT_KEYS));
+    let e = if l == 0 { 0 } else { find(l, window, s.t(THREAD_ID), id & 0xFFFFFFFF) };
+    // ERROR_HOTKEY_NOT_REGISTERED
+    if e == 0 { return fail(s, 1419); }
+    poke(e + K_KEY, 0);
+    Ok(1)
+}
+/// A key went down: `held` has 1 for shift, 2 for control, 4 for alt and 8 for the Windows key, as the keyboard's events
+/// have them. Whether it is a hot key, which then goes to nobody else.
+pub fn pressed<S: Sys>(s: &S, key: u64, held: u64, repeat: bool) -> bool {
+    let l = peek(kept(s, HOT_KEYS));
+    if l == 0 { return false; }
+    let modifiers = (if held & 4 != 0 { 1 } else { 0 }) | (held & 2) | (if held & 1 != 0 { 4 } else { 0 }) | (held & 8);
+    let mut i = 0u64;
+    while i < MOST {
+        let e = entry(l, i);
+        i += 1;
+        if peek(e + K_KEY) != key + 1 || peek(e + K_MODIFIERS) & 15 != modifiers { continue; }
+        if repeat && peek(e + K_MODIFIERS) & 0x4000 != 0 { return true; }
+        let lp = modifiers | (key << 16);
+        let window = peek(e + K_WINDOW);
+        if window != 0 { let _ = crate::window::PostMessageW(s, window, WM_HOTKEY, peek(e + K_ID), lp); }
+        else { let _ = crate::user::PostThreadMessageW(s, peek(e + K_THREAD), WM_HOTKEY, peek(e + K_ID), lp); }
+        return true;
+    }
+    false
+}

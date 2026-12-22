@@ -1,0 +1,638 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a type library says of a type: ITypeInfo2 and ITypeComp, and ITypeInfo's Invoke, which calls a method by
+//! what the type says of it. `typelib` has the records behind them.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::Wide;
+use crate::state::*;
+use crate::typelib::*;
+use crate::variant::{BYREF, ARRAY, VARIANT, VariantChangeTypeEx, VariantClear, VariantCopy, bstr_text, inside};
+
+pub const METHODS: [&[u8]; 34] = [
+    b"MastTypeInfo_GetTypeAttr", b"MastTypeInfo_GetTypeComp", b"MastTypeInfo_GetFuncDesc", b"MastTypeInfo_GetVarDesc", b"MastTypeInfo_GetNames",
+    b"MastTypeInfo_GetRefTypeOfImplType", b"MastTypeInfo_GetImplTypeFlags", b"MastTypeInfo_GetIDsOfNames", b"MastTypeInfo_Invoke",
+    b"MastTypeInfo_GetDocumentation", b"MastTypeInfo_GetDllEntry", b"MastTypeInfo_GetRefTypeInfo", b"MastTypeInfo_AddressOfMember",
+    b"MastTypeInfo_CreateInstance", b"MastTypeInfo_GetMops", b"MastTypeInfo_GetContainingTypeLib", b"MastTypeInfo_ReleaseTypeAttr",
+    b"MastTypeInfo_ReleaseFuncDesc", b"MastTypeInfo_ReleaseVarDesc", b"MastTypeInfo_GetTypeKind", b"MastTypeInfo_GetTypeFlags",
+    b"MastTypeInfo_GetFuncIndexOfMemId", b"MastTypeInfo_GetVarIndexOfMemId", b"MastTypeInfo_GetCustData", b"MastTypeInfo_GetFuncCustData",
+    b"MastTypeInfo_GetParamCustData", b"MastTypeInfo_GetVarCustData", b"MastTypeInfo_GetImplTypeCustData", b"MastTypeInfo_GetDocumentation2",
+    b"MastTypeInfo_GetAllCustData", b"MastTypeInfo_GetAllFuncCustData", b"MastTypeInfo_GetAllParamCustData", b"MastTypeInfo_GetAllVarCustData",
+    b"MastTypeInfo_GetAllImplTypeCustData",
+];
+pub const COMP_METHODS: [&[u8]; 2] = [b"MastTypeComp_Bind", b"MastTypeComp_BindType"];
+/// An ITypeComp's object: the library or type that it is of, and whether that is a library.
+const P_OF: u64 = 16;
+const P_LIB: u64 = 24;
+
+pub const UNKNOWN_NAME: u64 = 0x80020006;
+pub const NO_MEMBER: u64 = 0x80020003;
+const NO_PARAMETER: u64 = 0x80020004;
+pub const MISMATCHED: u64 = 0x80020005;
+const RAISED: u64 = 0x80020009;
+const BAD_COUNT: u64 = 0x8002000E;
+const NEEDED: u64 = 0x8002000F;
+const WRONG_KIND: u64 = 0x8002802A;
+const BAD_MODULE: u64 = 0x800288BD;
+
+fn record_of<S: Sys>(s: &S, o: u64) -> Answer { s.r64(o + I_TYPE) }
+
+/// What an ITypeInfo's TYPEATTR says, of the program's own too.
+pub struct Attributes { pub kind: u64, pub size: u64, pub align: u64, pub table: u64, pub flags: u64, pub functions: u64, pub variables: u64, pub bases: u64, pub guid: (u64, u64), pub alias: u64 }
+impl Attributes {
+    /// None if it gives no attributes.
+    pub fn of<S: Sys>(s: &S, info: u64) -> Result<Option<Attributes>, Fault> {
+        if class_of(s, info)? == TYPE_INFO {
+            let t = record_of(s, info)?;
+            return Ok(Some(Attributes { kind: peek(t + T_KIND), size: peek(t + T_BYTES), align: peek(t + T_ALIGN), table: peek(t + T_TABLE), flags: peek(t + X_FLAGS),
+                functions: length(t + T_FUNCTIONS), variables: length(t + T_VARIABLES), bases: length(t + T_BASES), guid: (peek(t + X_GUID), peek(t + X_GUID + 8)), alias: peek(t + T_ALIAS) }));
+        }
+        let r = room(s, 8);
+        s.w64(r, 0)?;
+        let e = invoke(s, info, 3, &[r])?;
+        let a = s.r64(r)?;
+        free(s, r);
+        if failed(e) || a == 0 { return Ok(None); }
+        // The alias's type stays with the ITypeInfo only as long as its TYPEATTR: it isn't given.
+        let v = Attributes { kind: s.r32(a + 44)?, size: s.r32(a + 40)?, align: s.r16(a + 56)?, table: s.r16(a + 54)?, flags: s.r16(a + 58)?,
+            functions: s.r16(a + 48)?, variables: s.r16(a + 50)?, bases: s.r16(a + 52)?, guid: guid(s, a)?, alias: 0 };
+        invoke(s, info, 19, &[a])?;
+        Ok(Some(v))
+    }
+}
+
+// Finding members.
+
+/// The function with a member's number and one of the kinds of call in `kind`, or of any for 0; and its place.
+pub fn function_of<S: Sys>(s: &S, t: u64, id: u64, kind: u64) -> Result<(u64, u64), Fault> {
+    let (mut m, mut i) = (peek(t + T_FUNCTIONS), 0u64);
+    while m != 0 {
+        let d = peek(m + M_DESC);
+        if s.r32(d)? == id & 0xFFFFFFFF && (kind & 0xFFFFFFFF == 0 || s.r32(d + 28)? & kind != 0) { return Ok((m, i)); }
+        m = peek(m);
+        i += 1;
+    }
+    Ok((0, 0))
+}
+pub fn variable_of<S: Sys>(s: &S, t: u64, id: u64) -> Result<(u64, u64), Fault> {
+    let (mut m, mut i) = (peek(t + T_VARIABLES), 0u64);
+    while m != 0 { if s.r32(peek(m + M_DESC))? == id & 0xFFFFFFFF { return Ok((m, i)); } m = peek(m); i += 1; }
+    Ok((0, 0))
+}
+/// A function or variable by its number, whichever has it.
+fn member_of<S: Sys>(s: &S, t: u64, id: u64) -> Answer { let (f, _) = function_of(s, t, id, 0)?; if f != 0 { return Ok(f); } let (v, _) = variable_of(s, t, id)?; Ok(v) }
+/// The function, then the variable, that has a name.
+fn named<S: Sys>(s: &S, t: u64, w: Wide, kind: u64) -> Result<(u64, bool), Fault> {
+    let mut m = peek(t + T_FUNCTIONS);
+    while m != 0 {
+        if peek(m + M_COUNT) != 0 && (kind == 0 || s.r32(peek(m + M_DESC) + 28)? & kind != 0) && crate::text::same(bstr_text(s, peek(peek(m + M_NAMES)))?, w) { return Ok((m, true)); }
+        m = peek(m);
+    }
+    m = peek(t + T_VARIABLES);
+    while m != 0 { if peek(m + M_COUNT) != 0 && crate::text::same(bstr_text(s, peek(peek(m + M_NAMES)))?, w) { return Ok((m, false)); } m = peek(m); }
+    Ok((0, false))
+}
+/// The interface that an interface has its first methods from, with a reference, or 0.
+fn base_of<S: Sys>(s: &S, o: u64) -> Answer {
+    let t = record_of(s, o)?;
+    let b = peek(t + T_BASES);
+    if b == 0 || peek(t + T_KIND) == COCLASS { Ok(0) } else { referred(s, o, peek(b + B_REFERENCE)) }
+}
+
+// ITypeInfo.
+
+/// A TYPEATTR, which ReleaseTypeAttr frees.
+pub fn MastTypeInfo_GetTypeAttr<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let t = record_of(s, o)?;
+    let a = room(s, 96);
+    s.w64(to, a)?;
+    if a == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(a, 96)?;
+    put_guid(s, a, (peek(t + X_GUID), peek(t + X_GUID + 8)))?;
+    s.w32(a + 16, peek(s.r64(s.r64(o + I_LIB)? + L_RECORD)? + L_LCID))?;
+    // No constructor and no destructor.
+    s.w32(a + 24, 0xFFFFFFFF)?;
+    s.w32(a + 28, 0xFFFFFFFF)?;
+    s.w32(a + 40, peek(t + T_BYTES))?;
+    s.w32(a + 44, peek(t + T_KIND))?;
+    s.w16(a + 48, length(t + T_FUNCTIONS))?;
+    s.w16(a + 50, length(t + T_VARIABLES))?;
+    s.w16(a + 52, length(t + T_BASES))?;
+    s.w16(a + 54, peek(t + T_TABLE))?;
+    s.w16(a + 56, peek(t + T_ALIGN))?;
+    s.w16(a + 58, peek(t + X_FLAGS))?;
+    s.w32(a + 60, peek(t + X_VERSION))?;
+    if peek(t + T_ALIAS) != 0 { s.give(a + 64, s.span(peek(t + T_ALIAS), 16, READ)?, 16)?; }
+    Ok(S_OK)
+}
+pub fn MastTypeInfo_ReleaseTypeAttr<S: Sys>(s: &S, _o: u64, data: u64) -> Answer { free(s, data); Ok(0) }
+pub fn MastTypeInfo_ReleaseFuncDesc<S: Sys>(s: &S, _o: u64, data: u64) -> Answer { free(s, data); Ok(0) }
+pub fn MastTypeInfo_ReleaseVarDesc<S: Sys>(s: &S, _o: u64, data: u64) -> Answer { free(s, data); Ok(0) }
+pub fn MastTypeInfo_GetFuncDesc<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let m = nth(record_of(s, o)? + T_FUNCTIONS, i & 0xFFFFFFFF);
+    if m == 0 { return Ok(NOT_FOUND); }
+    let d = copy_function(s, peek(m + M_DESC), false)?;
+    s.w64(to, d)?;
+    Ok(if d == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastTypeInfo_GetVarDesc<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let m = nth(record_of(s, o)? + T_VARIABLES, i & 0xFFFFFFFF);
+    if m == 0 { return Ok(NOT_FOUND); }
+    let d = copy_variable(s, peek(m + M_DESC), false)?;
+    s.w64(to, d)?;
+    Ok(if d == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// The names of a member and then of its parameters.
+pub fn MastTypeInfo_GetNames<S: Sys>(s: &S, o: u64, id: u64, names: u64, most_names: u64, count: u64) -> Answer {
+    if names == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    s.w32(count, 0)?;
+    let m = member_of(s, record_of(s, o)?, id)?;
+    if m == 0 {
+        let b = base_of(s, o)?;
+        if b == 0 { return Ok(NOT_FOUND); }
+        let e = invoke(s, b, 7, &[id, names, most_names, count])?;
+        release(s, b)?;
+        return Ok(e);
+    }
+    let n = least(peek(m + M_COUNT), most_names & 0xFFFFFFFF);
+    for i in 0..n { give_text(s, peek(peek(m + M_NAMES) + 8 * i), names + 8 * i)?; }
+    s.w32(count, n)?;
+    Ok(S_OK)
+}
+/// Partial: a dual interface's other half, number -1, isn't given.
+pub fn MastTypeInfo_GetRefTypeOfImplType<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let b = nth(record_of(s, o)? + T_BASES, i & 0xFFFFFFFF);
+    if b == 0 { return Ok(NOT_FOUND); }
+    s.w32(to, peek(b + B_REFERENCE))?;
+    Ok(S_OK)
+}
+pub fn MastTypeInfo_GetImplTypeFlags<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let b = nth(record_of(s, o)? + T_BASES, i & 0xFFFFFFFF);
+    if b == 0 { return Ok(NOT_FOUND); }
+    s.w32(to, peek(b + B_FLAGS))?;
+    Ok(S_OK)
+}
+/// The number of the member with the first name, and the places of its parameters with the others.
+pub fn MastTypeInfo_GetIDsOfNames<S: Sys>(s: &S, o: u64, names: u64, count: u64, ids: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if names == 0 || ids == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    let (m, function) = named(s, record_of(s, o)?, s.wide(s.r64(names)?)?, 0)?;
+    if m == 0 {
+        let b = base_of(s, o)?;
+        if b == 0 { for i in 0..count { s.w32(ids + 4 * i, 0xFFFFFFFF)?; } return Ok(UNKNOWN_NAME); }
+        let e = invoke(s, b, 10, &[names, count, ids])?;
+        release(s, b)?;
+        return Ok(e);
+    }
+    s.w32(ids, s.r32(peek(m + M_DESC))?)?;
+    let mut e = S_OK;
+    for i in 1..count {
+        let w = s.wide(s.r64(names + 8 * i)?)?;
+        let mut k = 1u64;
+        let n = if function { peek(m + M_COUNT) } else { 0 };
+        while k < n && !crate::text::same(bstr_text(s, peek(peek(m + M_NAMES) + 8 * k))?, w) { k += 1; }
+        if k >= n { e = UNKNOWN_NAME; s.w32(ids + 4 * i, 0xFFFFFFFF)?; } else { s.w32(ids + 4 * i, k - 1)?; }
+    }
+    Ok(e)
+}
+/// Of the type itself for -1.
+pub fn MastTypeInfo_GetDocumentation<S: Sys>(s: &S, o: u64, id: u64, name: u64, doc: u64, help: u64, file: u64) -> Answer {
+    let t = record_of(s, o)?;
+    if id & 0xFFFFFFFF == 0xFFFFFFFF {
+        give_text(s, peek(t + X_NAME), name)?;
+        give_text(s, peek(t + X_DOC), doc)?;
+        s.want32(help, peek(t + X_HELP))?;
+    } else {
+        let m = member_of(s, t, id)?;
+        if m == 0 {
+            let b = base_of(s, o)?;
+            if b == 0 { return Ok(NOT_FOUND); }
+            let e = invoke(s, b, 12, &[id, name, doc, help, file])?;
+            release(s, b)?;
+            return Ok(e);
+        }
+        give_text(s, if peek(m + M_COUNT) == 0 { 0 } else { peek(peek(m + M_NAMES)) }, name)?;
+        give_text(s, peek(m + M_DOC), doc)?;
+        s.want32(help, peek(m + M_HELP))?;
+    }
+    let f = help_file(s, s.r64(o + I_LIB)?)?;
+    give_text(s, f, file)?;
+    Ok(S_OK)
+}
+pub fn MastTypeInfo_GetDllEntry<S: Sys>(s: &S, o: u64, id: u64, kind: u64, dll: u64, name: u64, ordinal: u64) -> Answer {
+    let t = record_of(s, o)?;
+    if peek(t + T_KIND) != MODULE { return Ok(WRONG_KIND); }
+    let (m, _) = function_of(s, t, id, kind)?;
+    if m == 0 { return Ok(NOT_FOUND); }
+    give_text(s, peek(m + M_DLL), dll)?;
+    give_text(s, peek(m + M_ENTRY), name)?;
+    if ordinal != 0 { s.w16(ordinal, peek(m + M_ORDINAL))?; }
+    Ok(S_OK)
+}
+pub fn MastTypeInfo_GetRefTypeInfo<S: Sys>(s: &S, o: u64, number: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let i = referred(s, o, number)?;
+    s.w64(to, i)?;
+    Ok(if i == 0 { NOT_FOUND } else { S_OK })
+}
+/// The address of a module's function in its DLL, which stays loaded.
+pub fn MastTypeInfo_AddressOfMember<S: Sys>(s: &S, o: u64, id: u64, kind: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let t = record_of(s, o)?;
+    if peek(t + T_KIND) != MODULE { return Ok(WRONG_KIND); }
+    let (m, _) = function_of(s, t, id, kind)?;
+    if m == 0 || peek(m + M_DLL) == 0 { return Ok(NOT_FOUND); }
+    let base = crate::k_base::LoadLibraryW(s, peek(m + M_DLL))?;
+    if base == 0 { return Ok(BAD_MODULE); }
+    let name = if peek(m + M_ENTRY) == 0 { 0 } else {
+        let w = bstr_text(s, peek(m + M_ENTRY))?;
+        let n = room(s, w.count + 1);
+        for i in 0..w.count { s.w8(n + i, w.get(i))?; }
+        s.w8(n + w.count, 0)?;
+        n
+    };
+    let at = crate::k_base::GetProcAddress(s, base, if name == 0 { peek(m + M_ORDINAL) } else { name })?;
+    free(s, name);
+    s.w64(to, at)?;
+    Ok(if at == 0 { 0x8002802F } else { S_OK })
+}
+/// A new object of a COM class.
+pub fn MastTypeInfo_CreateInstance<S: Sys>(s: &S, o: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let t = record_of(s, o)?;
+    if peek(t + T_KIND) != COCLASS { return Ok(WRONG_KIND); }
+    let g = room(s, 16);
+    put_guid(s, g, (peek(t + X_GUID), peek(t + X_GUID + 8)))?;
+    // CLSCTX_ALL's servers of this machine.
+    let e = crate::classes::CoCreateInstance(s, g, outer, 7, iid, to)?;
+    free(s, g);
+    Ok(e)
+}
+pub fn MastTypeInfo_GetMops<S: Sys>(s: &S, o: u64, id: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let m = member_of(s, record_of(s, o)?, id)?;
+    if m == 0 { return Ok(NOT_FOUND); }
+    give_text(s, peek(m + M_MOPS), to)?;
+    Ok(S_OK)
+}
+pub fn MastTypeInfo_GetContainingTypeLib<S: Sys>(s: &S, o: u64, to: u64, i: u64) -> Answer {
+    let l = s.r64(o + I_LIB)?;
+    s.want32(i, peek(record_of(s, o)? + T_INDEX))?;
+    if to != 0 { add_ref(s, l)?; s.w64(to, l)?; }
+    Ok(S_OK)
+}
+
+// ITypeInfo2.
+
+pub fn MastTypeInfo_GetTypeKind<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, peek(record_of(s, o)? + T_KIND))?; Ok(S_OK) }
+pub fn MastTypeInfo_GetTypeFlags<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, peek(record_of(s, o)? + X_FLAGS))?; Ok(S_OK) }
+fn give_index<S: Sys>(s: &S, found: (u64, u64), to: u64) -> Answer { if found.0 == 0 { return Ok(NOT_FOUND); } s.w32(to, found.1)?; Ok(S_OK) }
+pub fn MastTypeInfo_GetFuncIndexOfMemId<S: Sys>(s: &S, o: u64, id: u64, kind: u64, to: u64) -> Answer { let f = function_of(s, record_of(s, o)?, id, kind)?; give_index(s, f, to) }
+pub fn MastTypeInfo_GetVarIndexOfMemId<S: Sys>(s: &S, o: u64, id: u64, to: u64) -> Answer { let f = variable_of(s, record_of(s, o)?, id)?; give_index(s, f, to) }
+fn custom_in<S: Sys>(s: &S, o: u64, list: u64, field: u64, i: u64, parameter: u64, id: u64, to: u64) -> Answer {
+    let m = nth(record_of(s, o)? + list, i & 0xFFFFFFFF);
+    if m == 0 { return Ok(NOT_FOUND); }
+    if id == 0 { all_custom(s, m + field, parameter, to) } else { get_custom(s, m + field, parameter, id, to) }
+}
+pub fn MastTypeInfo_GetCustData<S: Sys>(s: &S, o: u64, id: u64, to: u64) -> Answer { let t = record_of(s, o)?; get_custom(s, t + X_CUSTOM, 0, id, to) }
+pub fn MastTypeInfo_GetFuncCustData<S: Sys>(s: &S, o: u64, i: u64, id: u64, to: u64) -> Answer { if id == 0 { return Ok(E_INVALIDARG); } custom_in(s, o, T_FUNCTIONS, M_CUSTOM, i, 0, id, to) }
+pub fn MastTypeInfo_GetParamCustData<S: Sys>(s: &S, o: u64, i: u64, parameter: u64, id: u64, to: u64) -> Answer { if id == 0 { return Ok(E_INVALIDARG); } custom_in(s, o, T_FUNCTIONS, M_CUSTOM, i, (parameter & 0xFFFFFFFF) + 1, id, to) }
+pub fn MastTypeInfo_GetVarCustData<S: Sys>(s: &S, o: u64, i: u64, id: u64, to: u64) -> Answer { if id == 0 { return Ok(E_INVALIDARG); } custom_in(s, o, T_VARIABLES, M_CUSTOM, i, 0, id, to) }
+pub fn MastTypeInfo_GetImplTypeCustData<S: Sys>(s: &S, o: u64, i: u64, id: u64, to: u64) -> Answer { if id == 0 { return Ok(E_INVALIDARG); } custom_in(s, o, T_BASES, B_CUSTOM, i, 0, id, to) }
+pub fn MastTypeInfo_GetAllCustData<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let t = record_of(s, o)?; all_custom(s, t + X_CUSTOM, 0, to) }
+pub fn MastTypeInfo_GetAllFuncCustData<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer { custom_in(s, o, T_FUNCTIONS, M_CUSTOM, i, 0, 0, to) }
+pub fn MastTypeInfo_GetAllParamCustData<S: Sys>(s: &S, o: u64, i: u64, parameter: u64, to: u64) -> Answer { custom_in(s, o, T_FUNCTIONS, M_CUSTOM, i, (parameter & 0xFFFFFFFF) + 1, 0, to) }
+pub fn MastTypeInfo_GetAllVarCustData<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer { custom_in(s, o, T_VARIABLES, M_CUSTOM, i, 0, 0, to) }
+pub fn MastTypeInfo_GetAllImplTypeCustData<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer { custom_in(s, o, T_BASES, B_CUSTOM, i, 0, 0, to) }
+pub fn MastTypeInfo_GetDocumentation2<S: Sys>(s: &S, o: u64, id: u64, _locale: u64, text: u64, number: u64, dll: u64) -> Answer {
+    let t = record_of(s, o)?;
+    if id & 0xFFFFFFFF == 0xFFFFFFFF { give_text(s, peek(t + X_DOC), text)?; s.want32(number, peek(t + X_STRING_HELP))?; }
+    else {
+        let m = member_of(s, t, id)?;
+        if m == 0 { return Ok(NOT_FOUND); }
+        give_text(s, peek(m + M_DOC), text)?;
+        s.want32(number, peek(m + M_STRING_HELP))?;
+    }
+    s.want64(dll, 0)?;
+    Ok(S_OK)
+}
+
+// ITypeComp.
+
+pub fn give_comp<S: Sys>(s: &S, of: u64, lib: bool, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = new(s, TYPE_COMP, 32);
+    s.w64(to, o)?;
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, of)?;
+    poke(o + P_OF, of);
+    poke(o + P_LIB, if lib { 1 } else { 0 });
+    Ok(S_OK)
+}
+pub fn comp_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let l = s.r64(o + P_OF)?; release(s, l)?; Ok(()) }
+pub fn MastTypeInfo_GetTypeComp<S: Sys>(s: &S, o: u64, to: u64) -> Answer { give_comp(s, o, false, to) }
+/// What a name is: DESCKIND_FUNCDESC 1, DESCKIND_VARDESC 2, DESCKIND_TYPECOMP 3 for a library's module or enumeration,
+/// or DESCKIND_NONE.
+pub fn MastTypeComp_Bind<S: Sys>(s: &S, o: u64, name: u64, _hash: u64, flags: u64, info: u64, kind: u64, to: u64) -> Answer {
+    if name == 0 || info == 0 || kind == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(info, 0)?;
+    s.w32(kind, 0)?;
+    s.w64(to, 0)?;
+    let (of, w, flags) = (s.r64(o + P_OF)?, s.wide(name)?, flags & 0xFFFF);
+    if s.r64(o + P_LIB)? == 0 { return bind_in(s, of, w, flags, info, kind, to); }
+    let mut t = peek(s.r64(of + L_RECORD)? + L_FIRST);
+    while t != 0 {
+        let k = peek(t + T_KIND);
+        if k == MODULE || k == ENUM_TYPE {
+            let i = info_for(s, of, t)?;
+            if i == 0 { return Ok(E_OUTOFMEMORY); }
+            if crate::text::same(bstr_text(s, peek(t + X_NAME))?, w) { give_comp(s, i, false, to)?; s.w32(kind, 3)?; }
+            else { let e = bind_in(s, i, w, flags, info, kind, to)?; if failed(e) { release(s, i)?; return Ok(e); } }
+            release(s, i)?;
+            if s.r32(kind)? != 0 { return Ok(S_OK); }
+        }
+        t = peek(t + T_NEXT);
+    }
+    Ok(S_OK)
+}
+fn bind_in<S: Sys>(s: &S, i: u64, w: Wide, flags: u64, info: u64, kind: u64, to: u64) -> Answer {
+    let t = record_of(s, i)?;
+    let (mut m, mut function) = named(s, t, w, flags)?;
+    if m == 0 && flags != 0 { let any = named(s, t, w, 0)?; if any.0 != 0 { return Ok(0x80028CA0); } m = any.0; function = any.1; }
+    if m == 0 { return Ok(S_OK); }
+    let d = if function { copy_function(s, peek(m + M_DESC), false)? } else { copy_variable(s, peek(m + M_DESC), false)? };
+    if d == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, i)?;
+    s.w64(info, i)?;
+    s.w64(to, d)?;
+    s.w32(kind, if function { 1 } else { 2 })?;
+    Ok(S_OK)
+}
+/// A type of the library by its name.
+pub fn MastTypeComp_BindType<S: Sys>(s: &S, o: u64, name: u64, _hash: u64, info: u64, comp: u64) -> Answer {
+    if name == 0 || info == 0 || comp == 0 { return Ok(E_INVALIDARG); }
+    s.w64(info, 0)?;
+    s.w64(comp, 0)?;
+    if s.r64(o + P_LIB)? == 0 { return Ok(S_OK); }
+    let (of, w) = (s.r64(o + P_OF)?, s.wide(name)?);
+    let mut t = peek(s.r64(of + L_RECORD)? + L_FIRST);
+    while t != 0 && !crate::text::same(bstr_text(s, peek(t + X_NAME))?, w) { t = peek(t + T_NEXT); }
+    if t != 0 { let i = info_for(s, of, t)?; s.w64(info, i)?; if i == 0 { return Ok(E_OUTOFMEMORY); } }
+    Ok(S_OK)
+}
+
+// Invoke.
+
+/// The VARTYPE that a TYPEDESC of a type's comes to in a call: a described enumeration is a number, an interface
+/// VT_UNKNOWN or VT_DISPATCH with its IID in the second part, and a pointer VT_BYREF.
+pub fn flat<S: Sys>(s: &S, o: u64, d: u64) -> Result<(u64, (u64, u64)), Fault> {
+    let kind = s.r16(d + 8)?;
+    if kind == PTR {
+        let (inner, iid) = flat(s, o, s.r64(d)?)?;
+        // An interface itself is only ever behind a pointer.
+        if inner == 0x1009 || inner == 0x100D { return Ok((inner & 0xFF, iid)); }
+        return Ok((if inner & BYREF != 0 || inner == 24 { 26 } else { inner | BYREF }, iid));
+    }
+    if kind == SAFE { let (inner, iid) = flat(s, o, s.r64(d)?)?; return Ok((ARRAY | (if inner == 0x1009 || inner == 0x100D { inner & 0xFF } else { inner }), iid)); }
+    if kind != USER { return Ok((kind, (0, 0))); }
+    let i = referred(s, o, s.r32(d)?)?;
+    if i == 0 { return Ok((USER, (0, 0))); }
+    let mut r = (USER, (0u64, 0u64));
+    if let Some(a) = Attributes::of(s, i)? {
+        match a.kind {
+            ENUM_TYPE => r = (3, (0, 0)),
+            INTERFACE => r = (if a.flags & 0x1000 != 0 { 0x1009 } else { 0x100D }, a.guid),
+            DISPATCH_TYPE | COCLASS => r = (0x1009, (0x20400, C0)),
+            ALIAS => if a.alias != 0 { r = flat(s, i, a.alias)?; },
+            RECORD_TYPE | UNION => r = (36, a.guid),
+            _ => {}
+        }
+    }
+    release(s, i)?;
+    Ok(r)
+}
+
+// In a call's room of the guest's, 40 entries of each: the arguments as VARIANTs, what they point to if that was
+// made for the call, pointers to the arguments, their types, and what the call gives.
+const MOST: u64 = 40;
+const MADE: u64 = 24 * MOST;
+const AT: u64 = 48 * MOST;
+const TYPES: u64 = 56 * MOST;
+const GIVEN: u64 = 58 * MOST;
+const CALLED: u64 = GIVEN + 24;
+const ERROR_IID: u64 = GIVEN + 48;
+const IDS: u64 = GIVEN + 64;
+const CALL_ROOM: u64 = GIVEN + 80;
+
+/// Partial: a user-defined record as an argument, a parameter array and at most 40 parameters.
+pub fn MastTypeInfo_Invoke<S: Sys>(s: &S, o: u64, instance: u64, id: u64, flags: u64, parameters: u64, result: u64, excep: u64, argument: u64) -> Answer {
+    if parameters == 0 { return Ok(E_INVALIDARG); }
+    let (t, flags) = (record_of(s, o)?, flags & 0xFFFF);
+    let (m, _) = function_of(s, t, id, flags)?;
+    if m == 0 {
+        let (v, _) = variable_of(s, t, id)?;
+        if v != 0 { return variable(s, o, peek(v + M_DESC), instance, id, flags, parameters, result, excep, argument); }
+        let b = base_of(s, o)?;
+        if b == 0 { return Ok(NO_MEMBER); }
+        let e = invoke(s, b, 11, &[instance, id, flags, parameters, result, excep, argument])?;
+        release(s, b)?;
+        return Ok(e);
+    }
+    let d = peek(m + M_DESC);
+    let kind = s.r32(d + 24)?;
+    if kind == 4 { return hand_on(s, instance, id, flags, parameters, result, excep, argument); }
+    if s.r16(d + 36)? > MOST { return Ok(BAD_COUNT); }
+    let at = room(s, CALL_ROOM);
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(at, CALL_ROOM)?;
+    let mut e = arguments(s, o, d, at, parameters, argument)?;
+    if !failed(e) {
+        // FUNC_NONVIRTUAL and FUNC_STATIC are addresses, a module's.
+        let (mut of, mut entry) = (instance, s.r16(d + 40)?);
+        if kind >= 2 { of = 0; e = MastTypeInfo_AddressOfMember(s, o, id, s.r32(d + 28)?, at + IDS)?; entry = s.r64(at + IDS)?; }
+        if !failed(e) { e = called(s, o, d, at, of, entry, result, excep)?; }
+    }
+    // What was converted, and what was made to point to.
+    for i in 0..MOST { VariantClear(s, at + MADE + 24 * i)?; }
+    free(s, at);
+    Ok(e)
+}
+/// An object that has its members only through IDispatch.
+fn hand_on<S: Sys>(s: &S, instance: u64, id: u64, flags: u64, parameters: u64, result: u64, excep: u64, argument: u64) -> Answer {
+    let i = query(s, instance, (0x20400, C0))?;
+    if i == 0 { return Ok(E_NOINTERFACE); }
+    let r = room(s, 16);
+    s.clear(r, 16)?;
+    let e = invoke(s, i, 6, &[id, r, 0x400, flags, parameters, result, excep, argument])?;
+    free(s, r);
+    release(s, i)?;
+    Ok(e)
+}
+/// A field of an object, at its place, or a constant.
+fn variable<S: Sys>(s: &S, o: u64, d: u64, instance: u64, id: u64, flags: u64, parameters: u64, result: u64, excep: u64, argument: u64) -> Answer {
+    let kind = s.r32(d + 60)?;
+    if kind == 3 { return hand_on(s, instance, id, flags, parameters, result, excep, argument); }
+    if kind == 2 { if flags & 2 == 0 { return Ok(NO_MEMBER); } return if result == 0 { Ok(S_OK) } else { VariantCopy(s, result, s.r64(d + 16)?) }; }
+    if kind != 0 || instance == 0 { return Ok(NO_MEMBER); }
+    let (vt, _) = flat(s, o, d + 24)?;
+    let r = room(s, 48);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 48)?;
+    s.w16(r, (vt & 0xFFFF) | BYREF)?;
+    s.w64(r + 8, instance + s.r32(d + 16)?)?;
+    let mut e = S_OK;
+    if flags & 0xC == 0 { e = if s.r32(parameters + 16)? != 0 { BAD_COUNT } else if result == 0 { S_OK } else { crate::variant::VariantCopyInd(s, result, r)? }; }
+    else if s.r32(parameters + 16)? != 1 { e = BAD_COUNT; }
+    else {
+        let from = s.r64(parameters)?;
+        e = if vt == VARIANT { crate::variant::VariantCopyInd(s, r + 24, from)? } else { VariantChangeTypeEx(s, r + 24, from, 0x400, 0, vt & 0xFFFF)? };
+        if failed(e) { s.want32(argument, 0)?; e = MISMATCHED; }
+        else {
+            // The old value goes, and the converted one moves in.
+            VariantClear(s, r)?;
+            let place = instance + s.r32(d + 16)?;
+            let old = room(s, 24);
+            s.clear(old, 24)?;
+            let n = if vt & ARRAY != 0 { 8 } else { crate::variant::size_of(vt & 0xFFF) };
+            if n == 24 { s.give(old, s.span(place, 24, READ)?, 24)?; s.give(place, s.span(r + 24, 24, READ)?, 24)?; }
+            else if n == 16 { let w = s.r16(place)?; s.give(place, s.span(r + 24, 16, READ)?, 16)?; s.w16(place, w)?; }
+            else { s.w16(old, vt)?; s.give(old + 8, s.span(place, n, READ)?, n)?; s.give(place, s.span(r + 32, n, READ)?, n)?; }
+            VariantClear(s, old)?;
+            free(s, old);
+        }
+    }
+    free(s, r);
+    Ok(e)
+}
+/// Brings the program's arguments, which are in reverse, to the function's parameters.
+fn arguments<S: Sys>(s: &S, o: u64, d: u64, at: u64, parameters: u64, argument: u64) -> Answer {
+    let (list, names, count, named) = (s.r64(parameters)?, s.r64(parameters + 8)?, s.r32(parameters + 16)?, s.r32(parameters + 20)?);
+    if named > count || (named != 0 && names == 0) || (count != 0 && list == 0) { return Ok(E_INVALIDARG); }
+    let (total, elements, optional) = (s.r16(d + 36)?, s.r64(d + 16)?, s.r16(d + 38)?);
+    // -1 is for a parameter array.
+    let optional = if optional == 0xFFFF { 0 } else { optional };
+    // The parameters that the caller sees: not the locale and not the result.
+    let (mut seen, mut last_seen) = (0u64, 0u64);
+    for i in 0..total { if s.r16(elements + 32 * i + 24)? & 0xC == 0 { seen += 1; last_seen = i; } }
+    if count > seen { return Ok(BAD_COUNT); }
+    // Every name is one of them.
+    for k in 0..named { let n = s.r32(names + 4 * k)?; if n != 0xFFFFFFFD && (n >= total || s.r16(elements + 32 * n + 24)? & 0xC != 0) { s.want32(argument, k)?; return Ok(NO_PARAMETER); } }
+    let mut j = 0u64;
+    for i in 0..total {
+        let e = elements + 32 * i;
+        let (marks, (vt, iid)) = (s.r16(e + 24)?, flat(s, o, e)?);
+        s.w64(at + AT + 8 * i, at + 24 * i)?;
+        if marks & 4 != 0 { s.w16(at + TYPES + 2 * i, 3)?; s.w64(at + 24 * i, 3)?; s.w32(at + 24 * i + 8, 0x400)?; continue; }
+        if marks & 8 != 0 { s.w16(at + TYPES + 2 * i, vt)?; s.w64(at + 24 * i, vt)?; s.w64(at + 24 * i + 8, at + GIVEN + 8)?; if vt == (BYREF | VARIANT) { s.w64(at + 24 * i + 8, at + GIVEN)?; } continue; }
+        let mut found = 0u64;
+        if j < count - named { found = count - j; }
+        for k in 0..named { let n = s.r32(names + 4 * k)?; if n == i || (n == 0xFFFFFFFD && i == last_seen) { found = k + 1; } }
+        j += 1;
+        s.w16(at + TYPES + 2 * i, vt)?;
+        if found == 0 {
+            let done = missing(s, at, i, vt, e, marks, optional != 0 && j + optional > seen)?;
+            if failed(done) { return Ok(done); }
+            continue;
+        }
+        let done = fit(s, at, i, vt, iid, list + 24 * (found - 1))?;
+        if failed(done) { s.want32(argument, found - 1)?; return Ok(done); }
+    }
+    Ok(S_OK)
+}
+/// An argument that the caller left out.
+fn missing<S: Sys>(s: &S, at: u64, i: u64, vt: u64, e: u64, marks: u64, late: bool) -> Answer {
+    let to = at + 24 * i;
+    if marks & 0x20 != 0 { return fit(s, at, i, vt, (0, 0), s.r64(e + 16)? + 8); }
+    if marks & 0x10 == 0 && !late { return Ok(NEEDED); }
+    // VT_ERROR with DISP_E_PARAMNOTFOUND says so.
+    if vt == VARIANT { s.w64(to, 10)?; s.w64(to + 8, NO_PARAMETER)?; }
+    else if vt == (BYREF | VARIANT) { let m = at + MADE + 24 * i; s.w64(m, 10)?; s.w64(m + 8, NO_PARAMETER)?; s.w64(to, vt)?; s.w64(to + 8, m)?; }
+    else { s.w64(to, vt)?; if vt & BYREF != 0 { s.w64(to + 8, at + MADE + 24 * i + 8)?; } }
+    Ok(S_OK)
+}
+/// One argument as its parameter's type. What is converted belongs to the call.
+fn fit<S: Sys>(s: &S, at: u64, i: u64, vt: u64, iid: (u64, u64), from: u64) -> Answer {
+    let (to, made) = (at + 24 * i, at + MADE + 24 * i);
+    let have = s.r16(from)?;
+    if vt == (BYREF | VARIANT) { s.w64(to, vt)?; s.w64(to + 8, if have == vt { s.r64(from + 8)? } else { from })?; return Ok(S_OK); }
+    if vt == VARIANT { let v = if have == (BYREF | VARIANT) { s.r64(from + 8)? } else { from }; s.give(to, s.span(v, 24, READ)?, 24)?; return Ok(S_OK); }
+    if vt & BYREF != 0 {
+        s.w64(to, vt)?;
+        if have == vt { s.w64(to + 8, s.r64(from + 8)?)?; return Ok(S_OK); }
+        let (k, place) = inside(s, from)?;
+        if k == vt & !BYREF { s.w64(to + 8, place)?; return Ok(S_OK); }
+        let e = VariantChangeTypeEx(s, made, from, 0x400, 0, vt & !BYREF)?;
+        s.w64(to + 8, made + if vt == (BYREF | 14) { 0 } else { 8 })?;
+        return Ok(if failed(e) { MISMATCHED } else { S_OK });
+    }
+    if vt == 9 || vt == 13 {
+        let (k, place) = inside(s, from)?;
+        if k == 0 || ((k == 9 || k == 13 || k == 3) && s.r64(place)? == 0) { s.w64(to, vt)?; return Ok(S_OK); }
+        if k != 9 && k != 13 { return Ok(MISMATCHED); }
+        let want = if iid == (0, 0) { (if vt == 9 { 0x20400 } else { 0 }, C0) } else { iid };
+        let p = query(s, s.r64(place)?, want)?;
+        if p == 0 { return Ok(MISMATCHED); }
+        s.w64(made, vt)?;
+        s.w64(made + 8, p)?;
+        return keep_it(s, to, made);
+    }
+    if have == vt { s.give(to, s.span(from, 24, READ)?, 24)?; return Ok(S_OK); }
+    let target = if vt == 25 { 10 } else { vt };
+    if vt == 36 || vt == USER || vt == 26 || target >= 30 && target & ARRAY == 0 { return Ok(MISMATCHED); }
+    let e = VariantChangeTypeEx(s, made, from, 0x400, 0, target)?;
+    if failed(e) { return Ok(if e == 0x8002000A { e } else { MISMATCHED }); }
+    keep_it(s, to, made)
+}
+fn keep_it<S: Sys>(s: &S, to: u64, made: u64) -> Answer { s.give(to, s.span(made, 24, READ)?, 24)?; Ok(S_OK) }
+
+/// Makes the call, and the result and the error of it.
+fn called<S: Sys>(s: &S, o: u64, d: u64, at: u64, instance: u64, entry: u64, result: u64, excep: u64) -> Answer {
+    let (total, elements) = (s.r16(d + 36)?, s.r64(d + 16)?);
+    let (back, _) = flat(s, o, d + 48)?;
+    let e = crate::dispatch_api::DispCallFunc(s, instance, entry, s.r32(d + 32)?, back, total, at + TYPES, at + AT, at + CALLED)?;
+    if failed(e) { return Ok(e); }
+    let mut given = 0u64;
+    for i in 0..total { if s.r16(elements + 32 * i + 24)? & 8 != 0 { given = s.r16(at + TYPES + 2 * i)?; } }
+    if back == 25 {
+        let code = s.r32(at + CALLED + 8)?;
+        if failed(code) { return raised(s, instance, code, at, excep); }
+    }
+    if given != 0 {
+        // A VARIANT is where it is to be; another value needs its type.
+        if given != (BYREF | VARIANT) {
+            if given == (BYREF | 14) { let g = at + GIVEN; s.give(g, s.span(g + 8, 16, READ)?, 16)?; }
+            s.w16(at + GIVEN, given & !BYREF)?;
+        }
+    } else if back != 25 && back != 24 { s.give(at + GIVEN, s.span(at + CALLED, 24, READ)?, 24)?; }
+    if result != 0 { s.give(result, s.span(at + GIVEN, 24, READ)?, 24)?; } else { VariantClear(s, at + GIVEN)?; }
+    Ok(S_OK)
+}
+/// DISP_E_EXCEPTION, with what the object's IErrorInfo says, if it says that it makes them.
+fn raised<S: Sys>(s: &S, instance: u64, code: u64, at: u64, excep: u64) -> Answer {
+    if excep == 0 { return Ok(RAISED); }
+    s.clear(excep, 64)?;
+    s.w32(excep + 56, code)?;
+    let maker = if instance == 0 { 0 } else { query(s, instance, (0x101B548FDF0B3D60, 0x19D12B2B0008658E))? };
+    if maker == 0 { return Ok(RAISED); }
+    release(s, maker)?;
+    s.w64(at + IDS, 0)?;
+    if crate::errorinfo::GetErrorInfo(s, 0, at + IDS)? != S_OK { return Ok(RAISED); }
+    let i = s.r64(at + IDS)?;
+    invoke(s, i, 4, &[excep + 8])?;
+    invoke(s, i, 5, &[excep + 16])?;
+    invoke(s, i, 6, &[excep + 24])?;
+    invoke(s, i, 7, &[excep + 32])?;
+    release(s, i)?;
+    Ok(RAISED)
+}

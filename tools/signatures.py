@@ -102,6 +102,8 @@ def read():
                     library.lead[words[1]] = int(words[3])
             elif words[1] == '=':
                 library.exports[words[0]] = words[2]
+                if len(words) > 3 and words[3].startswith('@'):
+                    library.ordinals[words[0]] = int(words[3][1:])
             else:
                 if words[0] in library.exports:
                     wrong(words[0] + ' is there twice')

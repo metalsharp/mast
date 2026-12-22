@@ -1,0 +1,278 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! OLE's fonts: IFont and IFontDisp on GDI's fonts, and their saved form, StdFont of [MS-OFORMS].
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::ole::SysFreeString;
+use crate::own::{Wide, scratch};
+use crate::state::*;
+use crate::variant::{VariantChangeTypeEx, VariantClear, bstr_text, new_bstr};
+
+pub const IFONT: (u64, u64) = (0x101AA874BEF6E002, 0xAB0C3000AA00BA8B);
+pub const IFONTDISP: (u64, u64) = (0x101AA874BEF6E003, 0xAB0C3000AA00BA8B);
+pub const ICONNECTIONS: (u64, u64) = (0x101ABAB4B196B284, 0x071D3400AA009CB6);
+const CLSID_FONT: (u64, u64) = (0x11CE8F910BE35203, 0x51B84B00AA00E39D);
+
+pub const METHODS: [&[u8]; 24] = [
+    b"MastFont_get_Name", b"MastFont_put_Name", b"MastFont_get_Size", b"MastFont_put_Size", b"MastFont_get_Bold", b"MastFont_put_Bold",
+    b"MastFont_get_Italic", b"MastFont_put_Italic", b"MastFont_get_Underline", b"MastFont_put_Underline", b"MastFont_get_Strikethrough",
+    b"MastFont_put_Strikethrough", b"MastFont_get_Weight", b"MastFont_put_Weight", b"MastFont_get_Charset", b"MastFont_put_Charset",
+    b"MastFont_get_hFont", b"MastFont_Clone", b"MastFont_IsEqual", b"MastFont_SetRatio", b"MastFont_QueryTextMetrics", b"MastFont_AddRefHfont",
+    b"MastFont_ReleaseHfont", b"MastFont_SetHdc",
+];
+pub const DISP_METHODS: [&[u8]; 4] = [b"MastFontDisp_GetTypeInfoCount", b"MastFontDisp_GetTypeInfo", b"MastFontDisp_GetIDsOfNames", b"MastFontDisp_Invoke"];
+pub const STREAM_METHODS: [&[u8]; 5] = [b"MastFontStream_GetClassID", b"MastFontStream_IsDirty", b"MastFontStream_Load", b"MastFontStream_Save", b"MastFontStream_GetSizeMax"];
+pub const POINTS_METHODS: [&[u8]; 2] = [b"MastFontPoints_EnumConnectionPoints", b"MastFontPoints_FindConnectionPoint"];
+pub const DISP_PART: u64 = 16;
+pub const STREAM_PART: u64 = 24;
+pub const POINTS_PART: u64 = 32;
+// Its name, a BSTR; the size, a CURRENCY of points; what else it is; the ratio; the HFONT and how many hold it.
+const NAME: u64 = 40;
+const SIZE: u64 = 48;
+const WEIGHT: u64 = 56;
+const CHARSET: u64 = 64;
+const ITALIC: u64 = 72;
+const UNDER: u64 = 80;
+const STRIKE: u64 = 88;
+const LOGICAL: u64 = 96;
+const HIMETRIC: u64 = 104;
+const HANDLE: u64 = 112;
+const HELD: u64 = 120;
+const DIRTY: u64 = 128;
+const ALL: u64 = 136;
+/// CTL_E_INVALIDPROPERTYVALUE.
+const BAD_VALUE: u64 = 0x800A017C;
+
+fn blank<S: Sys>(s: &S) -> u64 {
+    let o = new(s, FONT, ALL);
+    if o == 0 { return 0; }
+    give_part(s, o, FONT_DISP);
+    give_part(s, o, FONT_STREAM);
+    give_part(s, o, FONT_POINTS);
+    poke(o + LOGICAL, crate::gdi::GetDeviceCaps(s, 0, 90).unwrap_or(96) & 0xFFFF);
+    poke(o + HIMETRIC, 2540);
+    poke(o + WEIGHT, 400);
+    o
+}
+/// CLSID_StdFont's new object: MS Sans Serif of 8.25 points.
+pub fn standard<S: Sys>(s: &S) -> Answer {
+    let o = blank(s);
+    if o != 0 { poke(o + NAME, new_bstr(s, crate::own::ascii(s, b"MS Sans Serif"))?); poke(o + SIZE, 82500); }
+    Ok(o)
+}
+/// FONTDESC: the name at 8, the size at 16, the weight and character set at 24, and three BOOLs from 28.
+pub fn OleCreateFontIndirect<S: Sys>(s: &S, desc: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if iid == 0 { return Ok(E_INVALIDARG); }
+    let o = if desc == 0 { standard(s)? } else {
+        if s.r32(desc)? < 40 || s.r64(desc + 8)? == 0 { return Ok(E_INVALIDARG); }
+        let name = s.wide(s.r64(desc + 8)?)?;
+        let o = blank(s);
+        if o != 0 {
+            poke(o + NAME, new_bstr(s, name)?);
+            poke(o + SIZE, s.r64(desc + 16)?);
+            poke(o + WEIGHT, s.r16(desc + 24)?);
+            poke(o + CHARSET, s.r16(desc + 26)?);
+            for i in 0..3u64 { poke(o + ITALIC + 8 * i, if s.r32(desc + 28 + 4 * i)? != 0 { 1 } else { 0 }); }
+        }
+        o
+    };
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let e = query_at(s, o, iid, to)?;
+    release(s, o)?;
+    Ok(e)
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { drop_handle(s, o)?; SysFreeString(s, s.r64(o + NAME)?)?; Ok(()) }
+fn drop_handle<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let h = s.r64(o + HANDLE)?; if h != 0 { crate::gdi::DeleteObject(s, h)?; s.w64(o + HANDLE, 0)?; } Ok(()) }
+fn changed<S: Sys>(s: &S, o: u64) -> Answer { drop_handle(s, o)?; s.w64(o + DIRTY, 1)?; Ok(S_OK) }
+
+pub fn MastFont_get_Name<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w64(to, new_bstr(s, bstr_text(s, s.r64(o + NAME)?)?)?)?; Ok(S_OK) }
+pub fn MastFont_put_Name<S: Sys>(s: &S, o: u64, name: u64) -> Answer {
+    if name == 0 { return Ok(BAD_VALUE); }
+    let new = new_bstr(s, s.wide(name)?)?;
+    SysFreeString(s, s.r64(o + NAME)?)?;
+    s.w64(o + NAME, new)?;
+    changed(s, o)
+}
+pub fn MastFont_get_Size<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w64(to, s.r64(o + SIZE)?)?; Ok(S_OK) }
+pub fn MastFont_put_Size<S: Sys>(s: &S, o: u64, size: u64) -> Answer { if negative(size) { return Ok(BAD_VALUE); } s.w64(o + SIZE, size)?; changed(s, o) }
+fn get_flag<S: Sys>(s: &S, o: u64, field: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, s.r64(o + field)?)?; Ok(S_OK) }
+fn put_flag<S: Sys>(s: &S, o: u64, field: u64, on: u64) -> Answer { s.w64(o + field, if on & 0xFFFFFFFF != 0 { 1 } else { 0 })?; changed(s, o) }
+/// Bold is a weight above 550.
+pub fn MastFont_get_Bold<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, if s.r64(o + WEIGHT)? > 550 { 1 } else { 0 })?; Ok(S_OK) }
+pub fn MastFont_put_Bold<S: Sys>(s: &S, o: u64, on: u64) -> Answer { s.w64(o + WEIGHT, if on & 0xFFFFFFFF != 0 { 700 } else { 400 })?; changed(s, o) }
+pub fn MastFont_get_Italic<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get_flag(s, o, ITALIC, to) }
+pub fn MastFont_put_Italic<S: Sys>(s: &S, o: u64, on: u64) -> Answer { put_flag(s, o, ITALIC, on) }
+pub fn MastFont_get_Underline<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get_flag(s, o, UNDER, to) }
+pub fn MastFont_put_Underline<S: Sys>(s: &S, o: u64, on: u64) -> Answer { put_flag(s, o, UNDER, on) }
+pub fn MastFont_get_Strikethrough<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get_flag(s, o, STRIKE, to) }
+pub fn MastFont_put_Strikethrough<S: Sys>(s: &S, o: u64, on: u64) -> Answer { put_flag(s, o, STRIKE, on) }
+pub fn MastFont_get_Weight<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w16(to, s.r64(o + WEIGHT)?)?; Ok(S_OK) }
+pub fn MastFont_put_Weight<S: Sys>(s: &S, o: u64, weight: u64) -> Answer { if weight & 0xFFFF > 1000 { return Ok(BAD_VALUE); } s.w64(o + WEIGHT, weight & 0xFFFF)?; changed(s, o) }
+pub fn MastFont_get_Charset<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w16(to, s.r64(o + CHARSET)?)?; Ok(S_OK) }
+pub fn MastFont_put_Charset<S: Sys>(s: &S, o: u64, set: u64) -> Answer { s.w64(o + CHARSET, set & 0xFFFF)?; changed(s, o) }
+/// The font as GDI's, made when it is first asked for: as many units high as its points are in the ratio.
+fn handle<S: Sys>(s: &S, o: u64) -> Answer {
+    let h = s.r64(o + HANDLE)?;
+    if h != 0 { return Ok(h); }
+    let r = room(s, 96);
+    if r == 0 { return Ok(0); }
+    s.clear(r, 96)?;
+    // Ten thousandths of a point; a point is 2540/72 hundredths of a millimetre.
+    let under = 72 * 10000 * most(s.r64(o + HIMETRIC)?, 1);
+    let high = (s.r64(o + SIZE)?.wrapping_mul(2540).wrapping_mul(s.r64(o + LOGICAL)?) + under / 2) / under;
+    s.w32(r, minus(high))?;
+    s.w32(r + 16, s.r64(o + WEIGHT)?)?;
+    s.w8(r + 20, s.r64(o + ITALIC)?)?;
+    s.w8(r + 21, s.r64(o + UNDER)?)?;
+    s.w8(r + 22, s.r64(o + STRIKE)?)?;
+    s.w8(r + 23, s.r64(o + CHARSET)?)?;
+    let name = bstr_text(s, s.r64(o + NAME)?)?;
+    for i in 0..least(name.count, 31) { s.w16(r + 28 + 2 * i, name.get(i))?; }
+    let h = crate::gdi::CreateFontIndirectW(s, r)?;
+    free(s, r);
+    s.w64(o + HANDLE, h)?;
+    Ok(h)
+}
+pub fn MastFont_get_hFont<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } let h = handle(s, o)?; s.w64(to, h)?; Ok(if h == 0 { E_FAIL } else { S_OK }) }
+pub fn MastFont_Clone<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let c = blank(s);
+    s.w64(to, c)?;
+    if c == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut f = SIZE;
+    while f < HANDLE { poke(c + f, s.r64(o + f)?); f += 8; }
+    poke(c + NAME, new_bstr(s, bstr_text(s, s.r64(o + NAME)?)?)?);
+    Ok(S_OK)
+}
+pub fn MastFont_IsEqual<S: Sys>(s: &S, o: u64, other: u64) -> Answer {
+    if other == 0 { return Ok(E_POINTER); }
+    if class_of(s, other)? != FONT { return Ok(S_FALSE); }
+    let mut f = SIZE;
+    while f < HANDLE { if s.r64(o + f)? != s.r64(other + f)? { return Ok(S_FALSE); } f += 8; }
+    Ok(if crate::text::same(bstr_text(s, s.r64(o + NAME)?)?, bstr_text(s, s.r64(other + NAME)?)?) { S_OK } else { S_FALSE })
+}
+pub fn MastFont_SetRatio<S: Sys>(s: &S, o: u64, logical: u64, himetric: u64) -> Answer {
+    let (l, h) = (signed32(logical), signed32(himetric));
+    if l == 0 || h == 0 || negative(l) || negative(h) { return Ok(E_INVALIDARG); }
+    s.w64(o + LOGICAL, l)?;
+    s.w64(o + HIMETRIC, h)?;
+    drop_handle(s, o)?;
+    Ok(S_OK)
+}
+pub fn MastFont_QueryTextMetrics<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let h = handle(s, o)?;
+    let dc = crate::gdi::CreateCompatibleDC(s, 0)?;
+    crate::gdi::SelectObject(s, dc, h)?;
+    let good = crate::gdi::GetTextMetricsW(s, dc, to)?;
+    crate::gdi::DeleteDC(s, dc)?;
+    Ok(if good == 0 { E_FAIL } else { S_OK })
+}
+fn hold<S: Sys>(s: &S, o: u64, h: u64, more: bool) -> Answer {
+    if h == 0 || h != s.r64(o + HANDLE)? { return Ok(E_INVALIDARG); }
+    let n = s.r64(o + HELD)?;
+    if !more && n == 0 { return Ok(S_FALSE); }
+    s.w64(o + HELD, if more { n + 1 } else { n - 1 })?;
+    Ok(S_OK)
+}
+pub fn MastFont_AddRefHfont<S: Sys>(s: &S, o: u64, h: u64) -> Answer { hold(s, o, h, true) }
+pub fn MastFont_ReleaseHfont<S: Sys>(s: &S, o: u64, h: u64) -> Answer { hold(s, o, h, false) }
+pub fn MastFont_SetHdc<S: Sys>(_s: &S, _o: u64, _dc: u64) -> Answer { Ok(S_OK) }
+
+// IDispatch of a font, and what a picture's needs too.
+
+pub fn MastFontDisp_GetTypeInfoCount<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, 0)?; Ok(S_OK) }
+/// Partial: the type is of a library that isn't there.
+pub fn MastFontDisp_GetTypeInfo<S: Sys>(s: &S, _p: u64, _number: u64, _locale: u64, to: u64) -> Answer { s.want64(to, 0)?; Ok(E_NOTIMPL) }
+/// The number that a list has for a name.
+pub fn number_of<S: Sys>(s: &S, list: &[(&[u8], u64)], names: u64, count: u64, ids: u64) -> Answer {
+    if names == 0 || ids == 0 || count & 0xFFFFFFFF == 0 { return Ok(E_INVALIDARG); }
+    for i in 0..count & 0xFFFFFFFF { s.w32(ids + 4 * i, 0xFFFFFFFF)?; }
+    let w = s.wide(s.r64(names)?)?;
+    let mut i = 0usize;
+    while i < list.len() && !crate::text::same(w, crate::own::ascii(s, list[i].0)) { i += 1; }
+    if i == list.len() { return Ok(0x80020006); }
+    s.w32(ids, list[i].1)?;
+    Ok(if count & 0xFFFFFFFF == 1 { S_OK } else { 0x80020006 })
+}
+pub fn MastFontDisp_GetIDsOfNames<S: Sys>(s: &S, _p: u64, _iid: u64, names: u64, count: u64, _locale: u64, ids: u64) -> Answer {
+    number_of(s, &[(b"Name", 0), (b"Size", 2), (b"Bold", 3), (b"Italic", 4), (b"Underline", 5), (b"Strikethrough", 6), (b"Weight", 7), (b"Charset", 8)], names, count, ids)
+}
+/// The font's properties, by their DISPID_FONT_ numbers.
+pub fn MastFontDisp_Invoke<S: Sys>(s: &S, p: u64, id: u64, _iid: u64, _locale: u64, flags: u64, parameters: u64, result: u64, _excep: u64, argument: u64) -> Answer {
+    let o = p - DISP_PART;
+    let id = id & 0xFFFFFFFF;
+    // How each comes in a VARIANT, and its two methods.
+    let kind = match id { 0 => 8u64, 2 => 6, 3 | 4 | 5 | 6 => 11, 7 | 8 => 2, _ => return Ok(0x80020003) };
+    let get = 3 + 2 * if id == 0 { 0 } else { id - 1 };
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 24)?;
+    let mut e = S_OK;
+    if flags & 0xC != 0 {
+        if parameters == 0 || s.r32(parameters + 16)? != 1 { free(s, r); return Ok(0x8002000E); }
+        e = VariantChangeTypeEx(s, r, s.r64(parameters)?, 0x400, 0, kind)?;
+        if failed(e) { s.want32(argument, 0)?; } else { let v = if kind == 11 || kind == 2 { s.r16(r + 8)? } else { s.r64(r + 8)? }; e = invoke(s, o, get + 1, &[v])?; }
+        VariantClear(s, r)?;
+    } else if result != 0 {
+        e = invoke(s, o, get, &[r + 8])?;
+        if kind == 11 { let v = s.r32(r + 8)?; s.w64(r + 8, if v != 0 { 0xFFFF } else { 0 })?; }
+        s.w64(r, kind)?;
+        s.give(result, s.span(r, 24, READ)?, 24)?;
+    }
+    free(s, r);
+    Ok(e)
+}
+
+// Its saved form: a version, the character set, flags, the weight, the size, and the name in the ANSI code page.
+
+pub fn MastFontStream_GetClassID<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } put_guid(s, to, CLSID_FONT)?; Ok(S_OK) }
+pub fn MastFontStream_IsDirty<S: Sys>(s: &S, p: u64) -> Answer { Ok(if s.r64(p - STREAM_PART + DIRTY)? != 0 { S_OK } else { S_FALSE }) }
+pub fn MastFontStream_Load<S: Sys>(s: &S, p: u64, stream: u64) -> Answer {
+    if stream == 0 { return Ok(E_POINTER); }
+    let o = p - STREAM_PART;
+    let b = match crate::marshal::read_stream(s, stream, 11)? { Ok(b) => b, Err(e) => return Ok(e) };
+    let head = scratch(s, 16);
+    crate::own::copy(head, b, 11);
+    if peek8(head) != 1 { return Ok(E_FAIL); }
+    let n = peek8(head + 10);
+    let text = match crate::marshal::read_stream(s, stream, n)? { Ok(b) => b, Err(e) => return Ok(e) };
+    let (name, _) = crate::text::widen(s, crate::text::real_page(0), text, n);
+    let flags = peek8(head + 3);
+    SysFreeString(s, s.r64(o + NAME)?)?;
+    s.w64(o + NAME, new_bstr(s, name)?)?;
+    s.w64(o + CHARSET, peek16(head + 1))?;
+    for i in 0..3u64 { s.w64(o + ITALIC + 8 * i, (flags >> ((i + 1) as u32)) & 1)?; }
+    s.w64(o + WEIGHT, peek16(head + 4))?;
+    s.w64(o + SIZE, peek32(head + 6))?;
+    drop_handle(s, o)?;
+    s.w64(o + DIRTY, 0)?;
+    Ok(S_OK)
+}
+pub fn MastFontStream_Save<S: Sys>(s: &S, p: u64, stream: u64, clear: u64) -> Answer {
+    if stream == 0 { return Ok(E_POINTER); }
+    let o = p - STREAM_PART;
+    let (at, n, _) = crate::text::narrow(s, crate::text::real_page(0), bstr_text(s, s.r64(o + NAME)?)?, 63);
+    let n = least(n, 255);
+    let b = scratch(s, 11 + n);
+    poke8(b, 1);
+    poke16(b + 1, s.r64(o + CHARSET)?);
+    poke8(b + 3, s.r64(o + ITALIC)? << 1 | s.r64(o + UNDER)? << 2 | s.r64(o + STRIKE)? << 3);
+    poke16(b + 4, s.r64(o + WEIGHT)?);
+    poke32(b + 6, s.r64(o + SIZE)?);
+    poke8(b + 10, n);
+    crate::own::copy(b + 11, at, n);
+    let e = crate::marshal::write_stream(s, stream, b, 11 + n)?;
+    if !failed(e) && clear & 0xFFFFFFFF != 0 { s.w64(o + DIRTY, 0)?; }
+    Ok(e)
+}
+pub fn MastFontStream_GetSizeMax<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w64(to, 266)?; Ok(S_OK) }
+
+/// Partial: a font tells no one that it changed, so it has no connection points.
+pub fn MastFontPoints_EnumConnectionPoints<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { s.want64(to, 0)?; Ok(E_NOTIMPL) }
+/// Partial: as above; CONNECT_E_NOCONNECTION.
+pub fn MastFontPoints_FindConnectionPoint<S: Sys>(s: &S, _p: u64, _iid: u64, to: u64) -> Answer { s.want64(to, 0)?; Ok(0x80040200) }

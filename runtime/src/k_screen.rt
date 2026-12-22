@@ -1,0 +1,207 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's lesser console functions: the screen buffer, its size and its cells, the font, and the processes of the
+//! console. The console is the terminal that the program runs in, whose window has the size it has, and whose cells
+//! can be written and not read back.
+
+use crate::effects::*;
+use crate::k_base::{fail, refuse};
+use crate::k_files::{SetConsoleTextAttribute, console_in, console_out};
+use crate::own::{Buffer, Wide, fill, scratch};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+fn screen<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> { match console_out(s, h) { Some(fd) => { let (c, r) = s.window(fd); Some((fd, c, r)) } None => None } }
+
+/// AttachConsole: a console program has its console from the start, which ERROR_ACCESS_DENIED says; a program with
+/// windows has its parent's, the terminal, if it was started from one, and with none it is ERROR_INVALID_HANDLE.
+pub fn AttachConsole<S: Sys>(s: &S, id: u64) -> Answer {
+    let mut has = false;
+    for at in [STANDARD, STANDARD + 8, STANDARD + 16].iter() { let h = s.p(*at); if console_out(s, h).is_some() || console_in(s, h) { has = true; } }
+    let image = crate::module::image(crate::module::nth(s, 0));
+    let nt = image.field(s, 60).unwrap_or(0);
+    let windows = image.field(s, nt + 24 + 68).unwrap_or(0) & 0xFFFF == 2;
+    if !windows { return fail(s, ERROR_DENIED); }
+    let id = id & 0xFFFFFFFF;
+    let mut session = 0u64;
+    if id != 0xFFFFFFFF && id != s.id() & !3 {
+        // The process must be there.
+        let place = crate::process::guest_keep(s, 8);
+        if place != 0 { crate::k_process::ProcessIdToSessionId(s, id, place)?; session = s.r32(place)?; crate::k_memory::free_guest(s, place); }
+        if session == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    }
+    if has { Ok(1) } else { fail(s, ERROR_BAD_HANDLE) }
+}
+/// SetConsoleScreenBufferSize. Partial: the terminal's window is the buffer, so a size is checked, and the terminal
+/// keeps its own.
+pub fn SetConsoleScreenBufferSize<S: Sys>(s: &S, h: u64, size: u64) -> Answer {
+    if screen(s, h).is_none() { return refuse(s, INVALID_HANDLE); }
+    if size & 0xFFFF == 0 || (size >> 16) & 0xFFFF == 0 || size & 0x80008000 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(1)
+}
+/// SetConsoleWindowInfo. Partial: as the size of the buffer.
+pub fn SetConsoleWindowInfo<S: Sys>(s: &S, h: u64, absolute: u64, at: u64) -> Answer {
+    if screen(s, h).is_none() { return refuse(s, INVALID_HANDLE); }
+    let p = s.span(at, 8, READ)?;
+    // Left, top, right and bottom, signed.
+    let side = |i: u64| -> u64 { let v = peek16(p + 2 * i); if v & 0x8000 != 0 { v | 0xFFFFFFFFFFFF0000 } else { v } };
+    if absolute & 0xFFFFFFFF != 0 && (negative(side(0)) || negative(side(1)) || negative(side(2).wrapping_sub(side(0))) || negative(side(3).wrapping_sub(side(1)))) { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(1)
+}
+/// The colors of a console, as Windows has them.
+const COLORS: [u64; 16] = [0x0C0C0C, 0xDA3700, 0x0EA113, 0xDD963A, 0x1F0FC5, 0x981788, 0x009CC1, 0xCCCCCC, 0x767676, 0xFF783B, 0x0CC616, 0xD6D661, 0x5648E7, 0x9E00B4, 0xA5F1F9, 0xF2F2F2];
+/// GetConsoleScreenBufferInfoEx: CONSOLE_SCREEN_BUFFER_INFOEX, 96 bytes.
+pub fn GetConsoleScreenBufferInfoEx<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if s.r32(to)? != 96 { return fail(s, ERROR_BAD_PARAMETER); }
+    let Some((_, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    let p = s.span(to, 96, WRITE)?;
+    fill(p + 4, 0, 92);
+    poke16(p + 4, columns);
+    poke16(p + 6, rows);
+    poke16(p + 12, s.p(CONSOLE_COLOR));
+    poke16(p + 18, columns - 1);
+    poke16(p + 20, rows - 1);
+    poke16(p + 22, columns);
+    poke16(p + 24, rows);
+    poke16(p + 26, 0xF5);
+    let mut i = 0u64;
+    while i < 16 { poke32(p + 32 + 4 * i, COLORS[i as usize]); i += 1; }
+    Ok(1)
+}
+/// SetConsoleScreenBufferInfoEx. Partial: only the color of text is set; the terminal's sizes and table of colors are
+/// its own.
+pub fn SetConsoleScreenBufferInfoEx<S: Sys>(s: &S, h: u64, from: u64) -> Answer {
+    if s.r32(from)? != 96 { return fail(s, ERROR_BAD_PARAMETER); }
+    let color = s.r16(from + 12)?;
+    if color == s.p(CONSOLE_COLOR) { return if screen(s, h).is_none() { refuse(s, INVALID_HANDLE) } else { Ok(1) }; }
+    SetConsoleTextAttribute(s, h, color)
+}
+/// GetConsoleDisplayMode: a window. SetConsoleDisplayMode can't make it the whole screen.
+pub fn GetConsoleDisplayMode<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
+pub fn SetConsoleDisplayMode<S: Sys>(s: &S, h: u64, _mode: u64, to: u64) -> Answer {
+    let Some((_, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    s.want32(to, columns | rows << 16)?;
+    fail(s, 120)
+}
+pub fn GetLargestConsoleWindowSize<S: Sys>(s: &S, h: u64) -> Answer { match screen(s, h) { Some((_, c, r)) => Ok(c | r << 16), None => refuse(s, INVALID_HANDLE) } }
+/// GetConsoleProcessList. Partial: this process alone.
+pub fn GetConsoleProcessList<S: Sys>(s: &S, to: u64, count: u64) -> Answer {
+    if to == 0 || count & 0xFFFFFFFF == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.w32(to, s.id() & !3)?;
+    Ok(1)
+}
+
+/// Writes text at a place of the screen, and leaves the cursor where it was: how many units, no more than up to the
+/// screen's end.
+fn write_at<S: Sys>(s: &S, h: u64, w: Wide, place: u64, got: u64, each: u64) -> Answer {
+    let Some((fd, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    let (x, y) = (place & 0xFFFF, (place >> 16) & 0xFFFF);
+    if x >= columns || y >= rows { s.want32(got, 0)?; return Ok(1); }
+    let n = least(w.count, columns * rows - (y * columns + x));
+    let mut b = Buffer::new(s);
+    // Save the cursor, and keep the last column from scrolling the screen.
+    b.byte(27);
+    b.text(b"7");
+    let (mut i, mut row, mut column) = (0u64, y, x);
+    while i < n {
+        let part = least(n - i, columns - column);
+        b.byte(27);
+        b.text(b"[");
+        b.number(row + 1, false);
+        b.text(b";");
+        b.number(column + 1, false);
+        b.text(b"H");
+        b.byte(27);
+        b.text(b"[?7l");
+        let (at, size, _) = text::narrow(s, text::UTF8, w.from(i).first(part), 63);
+        b.bytes(at, size);
+        b.byte(27);
+        b.text(b"[?7h");
+        i += part;
+        row += 1;
+        column = 0;
+    }
+    b.byte(27);
+    b.text(b"8");
+    let _ = s.write(fd, b.at, b.size, None);
+    s.want32(got, n * each)?;
+    Ok(1)
+}
+pub fn WriteConsoleOutputCharacterW<S: Sys>(s: &S, h: u64, from: u64, count: u64, place: u64, got: u64) -> Answer { let w = s.units(from, count & 0xFFFFFFFF)?; write_at(s, h, w, place, got, 1) }
+pub fn WriteConsoleOutputCharacterA<S: Sys>(s: &S, h: u64, from: u64, count: u64, place: u64, got: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    let at = s.span(from, count, READ)?;
+    let w = text::widen(s, s.p(OUTPUT_PAGE), at, count).0;
+    write_at(s, h, w, place, got, 1)
+}
+/// ReadConsoleOutputCharacter. Partial: what the terminal shows can't be read back, so every cell is a space.
+fn read_cells<S: Sys>(s: &S, h: u64, to: u64, count: u64, place: u64, got: u64, unit: u64, value: u64) -> Answer {
+    let Some((_, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    let (x, y) = (place & 0xFFFF, (place >> 16) & 0xFFFF);
+    let n = if x >= columns || y >= rows { 0 } else { least(count & 0xFFFFFFFF, columns * rows - (y * columns + x)) };
+    let p = s.span(to, unit * n, WRITE)?;
+    let mut i = 0u64;
+    while i < n { if unit == 1 { poke8(p + i, value); } else { poke16(p + 2 * i, value); } i += 1; }
+    s.w32(got, n)?;
+    Ok(1)
+}
+pub fn ReadConsoleOutputCharacterA<S: Sys>(s: &S, h: u64, to: u64, count: u64, place: u64, got: u64) -> Answer { read_cells(s, h, to, count, place, got, 1, 32) }
+pub fn ReadConsoleOutputCharacterW<S: Sys>(s: &S, h: u64, to: u64, count: u64, place: u64, got: u64) -> Answer { read_cells(s, h, to, count, place, got, 2, 32) }
+pub fn ReadConsoleOutputAttribute<S: Sys>(s: &S, h: u64, to: u64, count: u64, place: u64, got: u64) -> Answer { read_cells(s, h, to, count, place, got, 2, s.p(CONSOLE_COLOR)) }
+
+/// WriteConsoleOutput: a rectangle of CHAR_INFO, 4 bytes each, a character and its colors, to one of the screen.
+/// Partial: the colors stay those of the text that is written now.
+pub fn WriteConsoleOutputW<S: Sys>(s: &S, h: u64, from: u64, size: u64, origin: u64, region: u64) -> Answer { write_cells(s, h, from, size, origin, region, false) }
+pub fn WriteConsoleOutputA<S: Sys>(s: &S, h: u64, from: u64, size: u64, origin: u64, region: u64) -> Answer { write_cells(s, h, from, size, origin, region, true) }
+fn write_cells<S: Sys>(s: &S, h: u64, from: u64, size: u64, origin: u64, region: u64, narrow: bool) -> Answer {
+    let Some((_, columns, rows)) = screen(s, h) else { return refuse(s, INVALID_HANDLE); };
+    let (width, height) = (size & 0xFFFF, (size >> 16) & 0xFFFF);
+    let (x, y) = (origin & 0xFFFF, (origin >> 16) & 0xFFFF);
+    let r = s.span(region, 8, WRITE)?;
+    let (left, top) = (peek16(r), peek16(r + 2));
+    if left >= columns || top >= rows || x >= width || y >= height { return Ok(1); }
+    let right = least(least(peek16(r + 4), columns - 1), left + width - x - 1);
+    let bottom = least(least(peek16(r + 6), rows - 1), top + height - y - 1);
+    let cells = s.span(from, 4 * width * height, READ)?;
+    let mut row = top;
+    while row <= bottom && right >= left {
+        let n = right - left + 1;
+        let line = scratch(s, 2 * n);
+        let mut i = 0u64;
+        while i < n {
+            let c = peek16(cells + 4 * ((y + row - top) * width + x + i));
+            let mut unit = c;
+            if narrow { let one = scratch(s, 2); poke8(one, c & 0xFF); unit = text::widen(s, s.p(OUTPUT_PAGE), one, 1).0.get(0); }
+            poke16(line + 2 * i, if unit < 32 { 32 } else { unit });
+            i += 1;
+        }
+        write_at(s, h, Wide { at: line, count: n }, left | row << 16, 0, 1)?;
+        row += 1;
+    }
+    poke16(r + 4, right);
+    poke16(r + 6, bottom);
+    Ok(1)
+}
+
+/// The font of a console: CONSOLE_FONT_INFOEX has its size, 84, the index, the size of a cell, the family, the weight
+/// and the face. A terminal's own font can't be asked for, so it is the one of a new console.
+pub fn GetCurrentConsoleFontEx<S: Sys>(s: &S, h: u64, _most: u64, to: u64) -> Answer {
+    if screen(s, h).is_none() { return refuse(s, INVALID_HANDLE); }
+    if s.r32(to)? != 84 { return fail(s, ERROR_BAD_PARAMETER); }
+    let p = s.span(to, 84, WRITE)?;
+    fill(p + 4, 0, 80);
+    poke32(p + 8, 8 | 16 << 16);
+    poke32(p + 12, 54);
+    poke32(p + 16, 400);
+    s.give_wide(to + 20, crate::own::ascii(s, b"Consolas"))?;
+    Ok(1)
+}
+/// SetCurrentConsoleFontEx. Partial: the record is checked, and the terminal keeps its font.
+pub fn SetCurrentConsoleFontEx<S: Sys>(s: &S, h: u64, _most: u64, from: u64) -> Answer {
+    if screen(s, h).is_none() { return refuse(s, INVALID_HANDLE); }
+    if s.r32(from)? != 84 { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(1)
+}
+pub fn GetConsoleFontSize<S: Sys>(s: &S, h: u64, _font: u64) -> Answer { if screen(s, h).is_none() { return refuse(s, INVALID_HANDLE); } Ok(8 | 16 << 16) }

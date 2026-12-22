@@ -1,0 +1,287 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Bridges, see `include/mbi.h`: libraries of the Mac's that implement DLLs of Windows. `host/bridge.c` loads them
+//! and makes the calls; here is what it needs of the runtime, by the ASK_ numbers of `host/bridge.h`, and what the
+//! runtime needs of it, by the BRIDGE_ numbers.
+
+use crate::effects::*;
+use crate::mac::Mac;
+use crate::module;
+use crate::object;
+use crate::own::{Buffer, Wide, copy, keep};
+use crate::state::*;
+use crate::sync;
+use crate::text;
+use crate::vm;
+use crate::window;
+
+const HAS: u64 = 1;
+const IMAGE: u64 = 2;
+const FETCH: u64 = 3;
+const TOUCH: u64 = 4;
+const NAME: u64 = 5;
+const CHANGED: u64 = 6;
+const END: u64 = 7;
+const LIST: u64 = 8;
+/// mbi_window_event's last, and 0 for a change that the C side looks up.
+const GONE: u64 = 6;
+
+/// Whether a bridge has this DLL, and whether it comes before a DLL that the program ships.
+pub fn has<S: Sys>(s: &S, name: Wide) -> (bool, bool) {
+    let r = s.bridge(HAS, small(s, name), 0);
+    (r != 0, r == 2)
+}
+fn small<S: Sys>(s: &S, name: Wide) -> u64 {
+    let (at, n, _) = text::narrow(s, text::UTF8, name, 63);
+    let mut b = Buffer::new(s);
+    b.bytes(at, n);
+    b.ended()
+}
+/// The open file of the DLL's image, which the bridge is loaded for. Other threads may run the runtime meanwhile.
+pub fn image<S: Sys>(s: &S, name: Wide) -> Option<u64> {
+    let r = s.bridge(IMAGE, small(s, name), 0);
+    if r == 0 { return None; }
+    s.set_p(BRIDGED, 1);
+    Some(r - 1)
+}
+/// An access of the guest's outside its own memory: 8 to run what is there, 1 to write and 0 to read. If it was to a
+/// bridge's function or to memory that the guest may use from now on, the guest goes on, and this is true.
+pub fn reached<S: Sys>(s: &S, at: u64, kind: u64) -> bool {
+    if s.p(BRIDGED) == 0 { return false; }
+    if kind == 8 {
+        let stub = s.bridge(FETCH, at, 0);
+        if stub == 0 { return false; }
+        s.alias(at, stub);
+        s.set_t(RIP, stub);
+        return true;
+    }
+    s.bridge(TOUCH, at, kind) != 0
+}
+/// The name of the native function of this number, a C string.
+pub fn name<S: Sys>(s: &S, number: u64) -> u64 { s.bridge(NAME, number, 0) }
+/// The name of the bridge that has a DLL, C strings both, or 0.
+pub fn which<S: Sys>(s: &S, dll: u64) -> u64 { s.bridge(LIST, dll, 0) }
+
+/// Windows moved, or changed otherwise: those with a layer are looked at again.
+/// A function of a DLL that a bridge has, or 0.
+pub fn export<S: Sys>(s: &S, dll: &[u8], name: &[u8]) -> u64 {
+    let Ok(base) = crate::k_base::load_library(s, crate::own::ascii(s, dll), 0) else { return 0; };
+    let Some(m) = module::at_base(s, base) else { return 0; };
+    let at = crate::own::scratch(s, name.len() as u64 + 1);
+    for i in 0..name.len() { poke8(at + i as u64, name[i] as u64); }
+    poke8(at + name.len() as u64, 0);
+    match module::by_name(s, m, at, name.len() as u64, 0) { Ok(f) => f, Err(_) => 0 }
+}
+pub fn windows_changed<S: Sys>(s: &S) {
+    if s.p(LAYERS) == 0 { return; }
+    let mut i = 0u64;
+    while i < s.p(WINDOW_ROOM) {
+        let w = peek(s.p(WINDOWS) + 8 * i);
+        if w != 0 && peek(w + window::W_FLAGS) & window::F_LAYER != 0 { s.bridge(CHANGED, window::handle(w), 0); }
+        i += 1;
+    }
+}
+pub fn window_gone<S: Sys>(s: &S, w: u64) {
+    if peek(w + window::W_FLAGS) & window::F_LAYER == 0 { return; }
+    s.set_p(LAYERS, s.p(LAYERS) - 1);
+    s.bridge(CHANGED, window::handle(w), GONE);
+}
+pub fn ending<S: Sys>(s: &S) { if s.p(BRIDGED) != 0 { s.bridge(END, 0, 0); } }
+
+/// mast_bridge_ask: what the C side needs. The runtime's lock is held.
+/// Begins the input bridge's look for HID devices, for raw input: without a program that uses hid.dll itself.
+pub fn devices<S: Sys>(s: &S) {
+    if s.p(RAW_ASKED) != 0 { return; }
+    s.set_p(RAW_ASKED, 1);
+    let Ok(base) = crate::k_base::load_library(s, crate::own::ascii(s, b"hid.dll"), 0) else { return; };
+    let Some(m) = module::at_base(s, base) else { return; };
+    let name = crate::own::scratch(s, 24);
+    let from = b"HidD_GetHidGuid";
+    for i in 0..15usize { poke8(name + i as u64, from[i] as u64); }
+    poke8(name + 15, 0);
+    if let Ok(f) = module::by_name(s, m, name, 15, 0) { let _ = s.call(f, &[0]); }
+}
+
+pub fn ask(t: u64, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let s = Mac { thread: t };
+    let mark = s.t(crate::own::SCRATCH);
+    let r = answer(&s, what, a, b, c, d);
+    s.set_t(crate::own::SCRATCH, mark);
+    r
+}
+
+fn answer<S: Sys>(s: &S, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    match what {
+        1 => match vm::allocate(s, 0, 0x10000, vm::MEM_COMMIT | vm::MEM_RESERVE, 0x20, 0) { Ok((at, _)) => at, Err(_) => 0 },
+        2 => match call(s, a, b, c) { Ok(v) => v, Err(_) => 0 },
+        3 => if a != 0 { s.new_thread() } else { crate::threads::take_in(s) },
+        4 => { crate::threads::taken_in(s); 0 }
+        5 => { crate::threads::let_go(s); 0 }
+        6 => match s.span(a, most(b, 1), c) { Ok(_) => 1, Err(_) => 0 },
+        7 => match object::any(s, a) { Ok(o) => { poke(o + object::COUNT, peek(o + object::COUNT) + 1); o } Err(_) => 0 },
+        8 => { object::release(s, a); 0 }
+        9 => waitable(s, object::EVENT, b, a, c),
+        10 => waitable(s, object::SEMAPHORE, a, b, c),
+        11 => {
+            crate::shared_object::begin(s, a, true);
+            poke(a + object::SIGNAL, b);
+            crate::shared_object::end(s, a);
+            if b != 0 { sync::signal(s, a); }
+            1
+        }
+        12 => {
+            crate::shared_object::begin(s, a, true);
+            let count = peek(a + object::SIGNAL);
+            let fits = count + b <= peek(a + object::LIMIT);
+            if fits { poke(a + object::SIGNAL, count + b); }
+            crate::shared_object::end(s, a);
+            if fits { sync::signal(s, a); 1 } else { 0 }
+        }
+        13 => match sync::wait(s, sync::one(s, a), 1, false, sync::milliseconds(b), false) { Ok(r) => r, Err(_) => 258 },
+        14 => if object::close(s, a) == 0 { 1 } else { 0 },
+        15 => if a == 0 { peek32(s.t(TEB) + 0x68) } else { poke32(s.t(TEB) + 0x68, b); 0 },
+        16 => place(s, a, b),
+        17 => {
+            let w = window::record(s, a);
+            if w == 0 { return 0; }
+            if peek(w + window::W_FLAGS) & window::F_LAYER == 0 {
+                poke(w + window::W_FLAGS, peek(w + window::W_FLAGS) | window::F_LAYER);
+                s.set_p(LAYERS, s.p(LAYERS) + 1);
+            }
+            1
+        }
+        18 => match vm::allocate(s, 0, a, vm::MEM_COMMIT | vm::MEM_RESERVE, 4, 0) { Ok((at, _)) => at, Err(_) => 0 },
+        19 => match vm::release(s, a, 0, 0x8000) { Ok(_) => 1, Err(_) => 0 },
+        20 => {
+            let w = window::record(s, a);
+            if w == 0 { return 0; }
+            let (l, t, r, bottom) = window::window_insets(s, w);
+            match window::resize_to(s, w, b as i64 + l + r, c as i64 + t + bottom) { Ok(()) => 1, Err(_) => 0 }
+        }
+        21 => mac_path(s, a, b, c),
+        22 => setting(s, a, b, c, d),
+        23 => {
+            let program = peek(s.p(HOST_ARGUMENTS) + 24);
+            give(program, crate::own::size_of_text(program), a, b)
+        }
+        24 => {
+            let (dll, _) = text::widen(s, text::UTF8, a, crate::own::size_of_text(a));
+            let Ok(base) = crate::k_base::load_library(s, dll, 0) else { return 0; };
+            let Some(m) = module::at_base(s, base) else { return 0; };
+            match module::by_name(s, m, b, crate::own::size_of_text(b), 0) { Ok(f) => f, Err(_) => 0 }
+        }
+        25 => match object::open(s, a) { Ok(h) => h, Err(_) => 0 },
+        26 => crate::rawinput::arrived(s, a),
+        27 => { crate::rawinput::left(s, a); 0 }
+        28 => crate::rawinput::report(s, a, b, c),
+        29 => {
+            let w = window::record(s, a);
+            if w == 0 { return 0; }
+            match crate::display::fill_screen(s, w, b != 0, c) { Ok(()) => 1, Err(_) => 0 }
+        }
+        30 => { let (w, h) = window::screen_size(s); window::pack32(w, h) }
+        _ => 0,
+    }
+}
+
+/// Runs a guest function with `count` arguments of 64 bits at `list`, at most 16.
+fn call<S: Sys>(s: &S, function: u64, list: u64, count: u64) -> Answer {
+    let n = |i: u64| -> u64 { if i < count { peek(list + 8 * i) } else { 0 } };
+    if count <= 4 { return s.call(function, &[n(0), n(1), n(2), n(3)]); }
+    if count <= 8 { return s.call(function, &[n(0), n(1), n(2), n(3), n(4), n(5), n(6), n(7)]); }
+    s.call(function, &[n(0), n(1), n(2), n(3), n(4), n(5), n(6), n(7), n(8), n(9), n(10), n(11), n(12), n(13), n(14), n(15)])
+}
+
+/// A new event or semaphore: its handle, and at `out` the object with a reference for the caller.
+fn waitable<S: Sys>(s: &S, kind: u64, signal: u64, limit: u64, out: u64) -> u64 {
+    match crate::nt::create_object(s, kind, Wide { at: 0, count: 0 }, signal, limit, 0) {
+        Ok((h, _)) => match object::any(s, h) {
+            Ok(o) => { poke(o + object::COUNT, peek(o + object::COUNT) + 1); poke(out, o); h }
+            Err(_) => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+/// Where a window's client area is, by the WINDOW_ numbers.
+fn place<S: Sys>(s: &S, h: u64, to: u64) -> u64 {
+    let w = window::record(s, h);
+    if w == 0 { return 0; }
+    let top = window::top_of(s, w);
+    let (x, y) = crate::paint::client_in_surface(s, w);
+    let (sx, sy) = window::client_origin(s, w);
+    let r = window::client_rect(w);
+    poke(to, peek(top + window::W_SLOT));
+    poke(to + 8, x as u64);
+    poke(to + 16, y as u64);
+    poke(to + 24, if r.r > 0 { r.r as u64 } else { 0 });
+    poke(to + 32, if r.b > 0 { r.b as u64 } else { 0 });
+    poke(to + 40, sx as u64);
+    poke(to + 48, sy as u64);
+    poke(to + 56, if crate::paint::shown_all(s, w) { 1 } else { 0 });
+    poke(to + 64, if s.p(ACTIVE) == top { 1 } else { 0 });
+    poke(to + 72, if top == w { 1 } else { 0 });
+    let (ox, oy) = window::window_origin(s, w);
+    poke(to + 80, ox as u64);
+    poke(to + 88, oy as u64);
+    poke(to + 96, peek(w + window::W_W));
+    poke(to + 104, peek(w + window::W_H));
+    1
+}
+
+/// Copies a C string of `size` bytes to where `room` bytes are, cut if it is longer: its size with the zero.
+fn give(from: u64, size: u64, to: u64, room: u64) -> u64 {
+    if room != 0 {
+        let n = least(size, room - 1);
+        copy(to, from, n);
+        poke8(to + n, 0);
+    }
+    size + 1
+}
+
+/// The Mac's path of a file or folder of the guest's, whether or not it is there.
+fn mac_path<S: Sys>(s: &S, path: u64, to: u64, room: u64) -> u64 {
+    let mut count = 0u64;
+    while peek16(path + 2 * count) != 0 { count += 1; }
+    let Ok(spot) = crate::path::resolve(s, Wide { at: path, count }) else { return 0; };
+    if spot.drive <= crate::path::SOCKET_DEVICE { return 0; }
+    let (root, below) = match crate::file::find(s, spot.drive, spot.path) {
+        Ok(f) => (f.root, f.path),
+        Err(_) => (crate::path::root(s, spot.drive), spot.path),
+    };
+    if root == 0 { return 0; }
+    let Ok(folder) = s.path_of(root) else { return 0; };
+    let mut b = Buffer::new(s);
+    b.bytes(folder, crate::own::size_of_text(folder));
+    b.byte(47);
+    b.bytes(below, crate::own::size_of_text(below));
+    let size = b.size;
+    give(b.ended(), size, to, room)
+}
+
+/// What a bridge's setting is: a value of HKEY_LOCAL_MACHINE\Software\Mast\Bridges\<bridge>\<program>, or of the key
+/// above it, which is for every program of the container.
+fn setting<S: Sys>(s: &S, bridge: u64, name: u64, to: u64, room: u64) -> u64 {
+    let (value, _) = text::widen(s, text::UTF8, name, crate::own::size_of_text(name));
+    let exe = module::name(module::nth(s, 0));
+    for own in [true, false].iter() {
+        let mut b = Buffer::new(s);
+        b.ascii(b"\\Registry\\Machine\\Software\\Mast\\Bridges\\");
+        b.wide(text::widen(s, text::UTF8, bridge, crate::own::size_of_text(bridge)).0);
+        if *own { b.unit(92); b.wide(exe); }
+        let Ok(key) = crate::registry::open(s, 0, b.done()) else { continue; };
+        let Ok(v) = crate::registry::get(key, value) else { continue; };
+        let (kind, data, size) = (peek(v + crate::registry::KIND), peek(v + crate::registry::DATA), peek(v + crate::registry::SIZE));
+        let mut out = Buffer::new(s);
+        if kind == 4 && size == 4 { out.number(peek32(data), false); }
+        else if kind == 1 || kind == 2 {
+            let w = Wide { at: data, count: size / 2 }.trim();
+            let (at, n, _) = text::narrow(s, text::UTF8, w, 63);
+            out.bytes(at, n);
+        } else { continue; }
+        let n = out.size;
+        return give(out.ended(), n, to, room);
+    }
+    0
+}

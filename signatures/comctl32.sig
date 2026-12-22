@@ -20,7 +20,7 @@ CreateStatusWindowW handle(i32,wstr,handle,u32) implemented
 CreateStatusWindowA handle(i32,str,handle,u32) implemented
 DrawStatusTextW void(handle,ptr,wstr,u32) implemented
 DrawStatusTextA void(handle,ptr,str,u32) implemented
-CreateUpDownControl handle(u32,i32,i32,i32,i32,handle,i32,handle,handle,i32,i32,i32) implemented
+CreateUpDownControl handle(u32,i32,i32,i32,i32,handle,i32,handle,handle,i32,i32,i32) @16 implemented
 CreateToolbarEx handle(handle,u32,u32,i32,handle,u64,ptr,i32,i32,i32,i32,i32,u32) partial
 CreateMappedBitmap handle(handle,i64,u32,ptr,i32) implemented
 MakeDragList bool(handle) implemented

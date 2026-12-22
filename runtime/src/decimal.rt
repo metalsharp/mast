@@ -1,0 +1,256 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Automation's DECIMAL ([MS-OAUT] 2.2.26): a sign, a whole number of 96 bits and a power of ten from 0 to 28 that
+//! divides it. In memory: two bytes that are left alone, the scale at 2, the sign at 3 (0x80), the high 32 bits at
+//! 4 and the low 64 at 8. Sums and products are made with more bits and then brought to 96, rounding half to even.
+
+use crate::state::*;
+
+/// `mid` and `lo` are the low 64 bits' halves.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Dec { pub negative: bool, pub scale: u64, pub hi: u64, pub lo: u64 }
+/// Whole numbers of 256 bits, in words of 32, the lowest first.
+#[derive(Clone, Copy)]
+struct Big { w: [u64; 8] }
+
+pub const ZERO: Dec = Dec { negative: false, scale: 0, hi: 0, lo: 0 };
+
+fn low(v: u64) -> u64 { v & 0xFFFFFFFF }
+fn big(d: Dec) -> Big { Big { w: [low(d.lo), d.lo >> 32, low(d.hi), 0, 0, 0, 0, 0] } }
+fn times(b: Big, by: u64) -> Big {
+    let mut r = b;
+    let mut carry = 0u64;
+    for i in 0..8usize { let v = b.w[i] * by + carry; r.w[i] = low(v); carry = v >> 32; }
+    r
+}
+/// Divides by a word: the quotient and what is left.
+fn over(b: Big, by: u64) -> (Big, u64) {
+    let mut r = b;
+    let mut left = 0u64;
+    let mut i = 8usize;
+    while i > 0 { i -= 1; let v = (left << 32) | b.w[i]; r.w[i] = v / by; left = v % by; }
+    (r, left)
+}
+fn compare(a: Big, b: Big) -> u64 {
+    let mut i = 8usize;
+    while i > 0 { i -= 1; if a.w[i] != b.w[i] { return if a.w[i] < b.w[i] { 0 } else { 2 }; } }
+    1
+}
+fn plus(a: Big, b: Big) -> Big {
+    let mut r = a;
+    let mut carry = 0u64;
+    for i in 0..8usize { let v = a.w[i] + b.w[i] + carry; r.w[i] = low(v); carry = v >> 32; }
+    r
+}
+/// a - b, where a isn't less.
+fn less(a: Big, b: Big) -> Big {
+    let mut r = a;
+    let mut borrow = 0u64;
+    for i in 0..8usize {
+        let v = (a.w[i] | 0x100000000) - b.w[i] - borrow;
+        r.w[i] = low(v);
+        borrow = if v >> 32 == 0 { 1 } else { 0 };
+    }
+    r
+}
+fn is_nothing(b: Big) -> bool { for i in 0..8usize { if b.w[i] != 0 { return false; } } true }
+fn fits(b: Big) -> bool { b.w[3] == 0 && b.w[4] == 0 && b.w[5] == 0 && b.w[6] == 0 && b.w[7] == 0 }
+fn one() -> Big { Big { w: [1, 0, 0, 0, 0, 0, 0, 0] } }
+fn whole_of(b: Big, scale: u64, negative: bool) -> Dec { Dec { negative, scale, hi: b.w[2], lo: b.w[0] | (b.w[1] << 32) } }
+
+/// A number of 256 bits over 10^scale as a DECIMAL. None if it is too great. `inexact` is whether something was
+/// already cut off below.
+fn fit(b: Big, scale: u64, negative: bool, inexact: bool) -> Option<Dec> {
+    let (mut b, mut scale, mut last, mut below) = (b, scale, 0u64, inexact);
+    while !fits(b) || scale > 28 {
+        if scale == 0 { return None; }
+        if last != 0 { below = true; }
+        let (q, r) = over(b, 10);
+        b = q;
+        last = r;
+        scale -= 1;
+        // The rounding may carry into a 97th bit, and then one digit more goes.
+        if fits(b) && scale <= 28 && (last > 5 || (last == 5 && (below || b.w[0] & 1 == 1))) {
+            let up = plus(b, one());
+            if fits(up) { return Some(whole_of(up, scale, negative)); }
+            b = up;
+            last = 0;
+        }
+    }
+    Some(whole_of(b, scale, negative))
+}
+fn same_scale(a: Dec, b: Dec) -> (Big, Big, u64) {
+    let (mut x, mut y) = (big(a), big(b));
+    let (mut i, mut j) = (a.scale, b.scale);
+    while i < j { x = times(x, 10); i += 1; }
+    while j < i { y = times(y, 10); j += 1; }
+    (x, y, i)
+}
+pub fn add(a: Dec, b: Dec) -> Option<Dec> {
+    let (x, y, scale) = same_scale(a, b);
+    if a.negative == b.negative { return fit(plus(x, y), scale, a.negative, false); }
+    match compare(x, y) {
+        0 => fit(less(y, x), scale, b.negative, false),
+        1 => Some(Dec { negative: false, scale, hi: 0, lo: 0 }),
+        _ => fit(less(x, y), scale, a.negative, false),
+    }
+}
+pub fn negate(a: Dec) -> Dec { Dec { negative: !a.negative && !zero(a), scale: a.scale, hi: a.hi, lo: a.lo } }
+pub fn zero(a: Dec) -> bool { a.hi == 0 && a.lo == 0 }
+pub fn sub(a: Dec, b: Dec) -> Option<Dec> { add(a, Dec { negative: !b.negative, scale: b.scale, hi: b.hi, lo: b.lo }) }
+pub fn mul(a: Dec, b: Dec) -> Option<Dec> {
+    let (x, y) = (big(a), big(b));
+    let mut r = Big { w: [0; 8] };
+    for i in 0..3usize {
+        let mut carry = 0u64;
+        for j in 0..3usize { let v = r.w[i + j] + x.w[i] * y.w[j] + carry; r.w[i + j] = low(v); carry = v >> 32; }
+        r.w[i + 3] = carry;
+    }
+    if is_nothing(r) { return Some(ZERO); }
+    fit(r, a.scale + b.scale, a.negative != b.negative, false)
+}
+/// The whole quotient and the rest, a bit at a time.
+fn divide(a: Big, b: Big) -> (Big, Big) {
+    let mut q = Big { w: [0; 8] };
+    let mut r = Big { w: [0; 8] };
+    let mut i = 256usize;
+    while i > 0 {
+        i -= 1;
+        r = times(r, 2);
+        r.w[0] |= (a.w[i / 32] >> ((i % 32) as u32)) & 1;
+        if compare(r, b) != 0 { r = less(r, b); q.w[i / 32] |= 1 << ((i % 32) as u32); }
+    }
+    (q, r)
+}
+/// None for a quotient that is too great; the caller has seen to a divisor of zero.
+pub fn div(a: Dec, b: Dec) -> Option<Dec> {
+    if zero(a) { return Some(ZERO); }
+    // 10^40 more than what is asked has every digit that can be kept.
+    let mut x = big(a);
+    let mut scale = a.scale;
+    while scale < b.scale + 34 && x.w[7] == 0 && x.w[6] < 0x10000000 { x = times(x, 10); scale += 1; }
+    let (q, r) = divide(x, big(b));
+    let mut q = q;
+    let mut scale = scale;
+    while scale < b.scale { q = times(q, 10); scale += 1; }
+    let d = fit(q, scale - b.scale, a.negative != b.negative, !is_nothing(r))?;
+    Some(short(d))
+}
+/// Without the zeros at its end.
+pub fn short(a: Dec) -> Dec {
+    let mut b = big(a);
+    let mut scale = a.scale;
+    while scale > 0 { let (q, r) = over(b, 10); if r != 0 { break; } b = q; scale -= 1; }
+    whole_of(b, scale, a.negative)
+}
+/// 0 less, 1 the same, 2 more.
+pub fn cmp(a: Dec, b: Dec) -> u64 {
+    if zero(a) && zero(b) { return 1; }
+    let (m, n) = (a.negative && !zero(a), b.negative && !zero(b));
+    if m != n { return if m { 0 } else { 2 }; }
+    let (x, y, _) = same_scale(a, b);
+    let c = compare(x, y);
+    if m { 2 - c } else { c }
+}
+/// To so many places, half to even.
+pub fn round(a: Dec, places: u64) -> Dec {
+    if a.scale <= places { return a; }
+    let (mut b, mut last, mut below) = (big(a), 0u64, false);
+    for _ in places..a.scale { if last != 0 { below = true; } let (q, r) = over(b, 10); b = q; last = r; }
+    if last > 5 || (last == 5 && (below || b.w[0] & 1 == 1)) { b = plus(b, one()); }
+    whole_of(b, places, a.negative)
+}
+/// Without its fraction, and whether it had one.
+pub fn cut(a: Dec) -> (Dec, bool) {
+    let (mut b, mut had) = (big(a), false);
+    for _ in 0..a.scale { let (q, r) = over(b, 10); b = q; if r != 0 { had = true; } }
+    (whole_of(b, 0, a.negative && !is_nothing(b)), had)
+}
+/// The whole number below.
+pub fn floor(a: Dec) -> Dec {
+    let (c, had) = cut(a);
+    if !had || !a.negative { return c; }
+    whole_of(plus(big(c), one()), 0, true)
+}
+pub fn of_unsigned(v: u64) -> Dec { Dec { negative: false, scale: 0, hi: 0, lo: v } }
+pub fn of_signed(v: u64) -> Dec { if negative(v) { Dec { negative: true, scale: 0, hi: 0, lo: minus(v) } } else { of_unsigned(v) } }
+/// A CY: ten-thousandths.
+pub fn of_currency(v: u64) -> Dec { let d = of_signed(v); Dec { negative: d.negative, scale: 4, hi: 0, lo: d.lo } }
+/// None if it isn't in a CY's range.
+pub fn to_currency(a: Dec) -> Option<u64> {
+    let mut r = round(a, 4);
+    while r.scale < 4 { let b = times(big(r), 10); if !fits(b) { return None; } r = whole_of(b, r.scale + 1, r.negative); }
+    signed(r)
+}
+fn signed(r: Dec) -> Option<u64> {
+    if r.hi != 0 { return None; }
+    if r.negative { if r.lo > 1 << 63 { None } else { Some(minus(r.lo)) } } else if r.lo >> 63 != 0 { None } else { Some(r.lo) }
+}
+/// The whole number nearest, as its sign and size.
+pub fn to_whole(a: Dec) -> Option<(bool, u64)> { let r = round(a, 0); if r.hi != 0 { None } else { Some((r.negative && r.lo != 0, r.lo)) } }
+
+fn power(n: u64) -> f64 { let mut p = 1.0f64; for _ in 0..n { p *= 10.0; } p }
+pub fn to_real(a: Dec) -> f64 {
+    let s = short(a);
+    let m = (s.hi as f64) * 18446744073709551616.0 + (s.lo as f64);
+    // Powers to 10^22 are exact, so a number below 2^53 is rounded once.
+    let v = if s.scale <= 22 { m / power(s.scale) } else { m / power(22) / power(s.scale - 22) };
+    if a.negative { 0.0 - v } else { v }
+}
+/// A double by its first `digits` digits, 15, or 7 for a float. None if it is too great; what is too small is 0.
+pub fn of_real(v: f64, digits: u64) -> Option<Dec> {
+    let minus_sign = v < 0.0;
+    let v = if minus_sign { 0.0 - v } else { v };
+    if !(v < 7.9228162514264343e28) { return None; }
+    if v < 1e-28 { return Some(ZERO); }
+    let top = power(digits);
+    let (mut scale, mut m, mut up) = (0u64, v, 0u64);
+    while m >= top { up += 1; m = v / power(up); }
+    while up == 0 && scale < 28 && v * power(least(scale + 1, 22)) * power(if scale + 1 > 22 { scale - 21 } else { 0 }) < top {
+        scale += 1;
+        m = v * power(least(scale, 22)) * power(if scale > 22 { scale - 22 } else { 0 });
+    }
+    let whole = m as u64;
+    let rest = m - (whole as f64);
+    let n = if rest > 0.5 || (rest == 0.5 && whole & 1 == 1) { whole + 1 } else { whole };
+    let mut b = big(of_unsigned(n));
+    for _ in 0..up { b = times(b, 10); }
+    if !fits(b) { return None; }
+    if n == 0 { return Some(ZERO); }
+    Some(short(whole_of(b, scale, minus_sign)))
+}
+/// Its digits without the point, the first first: how many, into `to` a byte each. 0 has none.
+pub fn digits(a: Dec, to: u64) -> u64 {
+    let mut b = big(a);
+    let mut n = 0u64;
+    while !is_nothing(b) { let (q, r) = over(b, 10); poke8(to + n, 48 + r); b = q; n += 1; }
+    let (mut i, mut j) = (0u64, n);
+    while i + 1 < j { j -= 1; let x = peek8(to + i); poke8(to + i, peek8(to + j)); poke8(to + j, x); i += 1; }
+    n
+}
+/// The number of `count` digits, each a byte's value, times 10^exponent.
+pub fn of_digits(from: u64, count: u64, exponent: u64, minus_sign: bool) -> Option<Dec> {
+    let (mut b, mut below) = (Big { w: [0; 8] }, false);
+    let mut exponent = exponent as i64;
+    for i in 0..count {
+        let d = peek8(from + i);
+        if i < 60 { b = times(b, 10); b.w[0] += d; let mut k = 0usize; while k < 7 && b.w[k] >> 32 != 0 { b.w[k] = low(b.w[k]); b.w[k + 1] += 1; k += 1; } }
+        else { exponent += 1; if d != 0 { below = true; } }
+    }
+    if is_nothing(b) { return Some(ZERO); }
+    while exponent > 0 { if !fits(b) { return None; } b = times(b, 10); exponent -= 1; }
+    let mut scale = (0 - exponent) as u64;
+    if scale > 100 { return Some(ZERO); }
+    while scale > 60 { let (q, r) = over(b, 10); b = q; if r != 0 { below = true; } scale -= 1; }
+    let d = fit(b, scale, minus_sign, below)?;
+    Some(if zero(d) { ZERO } else { d })
+}
+/// From and to memory of the runtime's.
+pub fn load(at: u64) -> Option<Dec> {
+    let scale = peek8(at + 2);
+    let sign = peek8(at + 3);
+    if scale > 28 || sign & 0x7F != 0 { return None; }
+    Some(Dec { negative: sign != 0, scale, hi: peek32(at + 4), lo: peek(at + 8) })
+}
+pub fn save(at: u64, d: Dec) { poke8(at + 2, d.scale); poke8(at + 3, if d.negative { 0x80 } else { 0 }); poke32(at + 4, d.hi); poke(at + 8, d.lo); }

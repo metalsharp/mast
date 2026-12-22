@@ -1,0 +1,284 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's normal forms of Unicode text, FoldString, and names of domains with other letters than ASCII's, which
+//! normaliz.dll exports too: Punycode as RFC 3492 describes it.
+
+use crate::effects::*;
+use crate::k_base::{bool_of, fail};
+use crate::own::{Buffer, Wide, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+
+const NO_UNICODE_TRANSLATION: u64 = 1113;
+
+/// The host's number of a NORM_FORM: C 1, D 2, KC 5 and KD 6, and those of IDN names, 0xD and 0x10D, which are KC's.
+fn form_of(form: u64) -> Option<u64> { match form & 0xFFFFFFFF { 1 => Some(2), 2 => Some(0), 5 | 0xD | 0x10D => Some(3), 6 => Some(1), _ => None } }
+
+/// Whether every surrogate of a text is one of a pair; else where the first alone is.
+fn paired(w: Wide) -> Result<(), u64> {
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < w.count && w.get(i + 1) >= 0xDC00 && w.get(i + 1) < 0xE000 { i += 2; continue; }
+        if c >= 0xD800 && c < 0xE000 { return Err(i); }
+        i += 1;
+    }
+    Ok(())
+}
+fn given<S: Sys>(s: &S, from: u64, count: u64) -> Result<Wide, Fault> {
+    // A length of -1 has the zero counted.
+    if count & 0xFFFFFFFF == 0xFFFFFFFF { let w = s.wide(from)?; return Ok(Wide { at: w.at, count: w.count + 1 }); }
+    s.units(from, count & 0xFFFFFFFF)
+}
+/// A text in a normal form, in scratch space.
+pub fn normal<S: Sys>(s: &S, form: u64, w: Wide) -> Wide {
+    let mut i = 0u64;
+    while i < w.count && w.get(i) < 128 { i += 1; }
+    if i == w.count { return w; }
+    let (at, count) = s.normalize(form, w.at, w.count);
+    Wide { at, count }
+}
+
+fn lowered<S: Sys>(s: &S, w: Wide) -> Wide {
+    let at = scratch(s, 2 * w.count + 2);
+    let mut i = 0u64;
+    while i < w.count { poke16(at + 2 * i, crate::text::lower(w.get(i))); i += 1; }
+    Wide { at, count: w.count }
+}
+
+/// NormalizeString: the units written, or an estimate of the room if `room` is 0. A text that isn't valid fails, with
+/// where it isn't, negative.
+pub fn NormalizeString<S: Sys>(s: &S, form: u64, from: u64, count: u64, to: u64, room: u64) -> Answer {
+    set_last_error(s, 0);
+    let Some(form) = form_of(form) else { return fail(s, ERROR_BAD_PARAMETER); };
+    let room = room & 0xFFFFFFFF;
+    if from == 0 || room >> 31 != 0 || (room != 0 && to == 0) || (count & 0x80000000 != 0 && count & 0xFFFFFFFF != 0xFFFFFFFF) { return fail(s, ERROR_BAD_PARAMETER); }
+    let w = given(s, from, count)?;
+    if let Err(at) = paired(w) { set_last_error(s, NO_UNICODE_TRANSLATION); return Ok(minus(at)); }
+    let n = normal(s, form, w);
+    if room == 0 { return Ok(n.count); }
+    if room < n.count { set_last_error(s, ERROR_INSUFFICIENT_BUFFER); return Ok(minus(n.count)); }
+    s.give(to, n.at, 2 * n.count)?;
+    Ok(n.count)
+}
+pub fn IsNormalizedString<S: Sys>(s: &S, form: u64, from: u64, count: u64) -> Answer {
+    set_last_error(s, 0);
+    let Some(form) = form_of(form) else { return fail(s, ERROR_BAD_PARAMETER); };
+    if from == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let w = given(s, from, count)?;
+    if paired(w).is_err() { return fail(s, NO_UNICODE_TRANSLATION); }
+    let n = normal(s, form, w);
+    let mut same = n.count == w.count;
+    let mut i = 0u64;
+    while same && i < w.count { same = n.get(i) == w.get(i); i += 1; }
+    Ok(bool_of(same))
+}
+
+/// FoldString: MAP_FOLDCZONE 0x10, MAP_PRECOMPOSED 0x20, MAP_COMPOSITE 0x40, MAP_FOLDDIGITS 0x80 and
+/// MAP_EXPAND_LIGATURES 0x2000. Partial: compatibility characters fold as normal form KC has them, and digits of the
+/// scripts that count theirs from zero in one row.
+pub fn FoldStringW<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer {
+    let (flags, room) = (flags & 0xFFFFFFFF, room & 0xFFFFFFFF);
+    if from == 0 || count & 0xFFFFFFFF == 0 || room >> 31 != 0 || (room != 0 && (to == 0 || to == from)) { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & !0x20F0 != 0 || flags & 0x60 == 0x60 || (flags & 0x2000 != 0 && flags & 0x60 != 0) { return fail(s, ERROR_INVALID_FLAGS); }
+    let mut w = given(s, from, count)?;
+    if flags & 0x20 != 0 { w = normal(s, 2, w); }
+    if flags & 0x40 != 0 { w = normal(s, 0, w); }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        i += 1;
+        if flags & 0x80 != 0 { if let Some(d) = digit(c) { b.unit(48 + d); continue; } }
+        if flags & 0x2000 != 0 {
+            let two: &[u8] = match c { 0xC6 => b"AE", 0xE6 => b"ae", 0x152 => b"OE", 0x153 => b"oe", 0xDF => b"ss", 0x132 => b"IJ", 0x133 => b"ij", 0xFB00 => b"ff", 0xFB01 => b"fi", 0xFB02 => b"fl", 0xFB03 => b"ffi", 0xFB04 => b"ffl", 0xFB05 | 0xFB06 => b"st", _ => b"" };
+            if two.len() != 0 { b.ascii(two); continue; }
+        }
+        if flags & 0x10 != 0 && ((c >= 0xF900 && c < 0xFB00) || (c >= 0xFF01 && c < 0xFFEF) || (c >= 0x2000 && c < 0x3400) || c == 0xA0) {
+            let one = scratch(s, 2);
+            poke16(one, c);
+            let (at, n) = s.normalize(3, one, 1);
+            b.wide(Wide { at, count: n });
+            continue;
+        }
+        b.unit(c);
+    }
+    let w = b.done();
+    if room == 0 { return Ok(w.count); }
+    if room < w.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, w.at, 2 * w.count)?;
+    Ok(w.count)
+}
+/// The digit that a character is, if it is one of another script's than ASCII's.
+fn digit(c: u64) -> Option<u64> {
+    for zero in [0x660u64, 0x6F0, 0x966, 0x9E6, 0xA66, 0xAE6, 0xB66, 0xBE6, 0xC66, 0xCE6, 0xD66, 0xE50, 0xED0, 0xF20, 0x1040, 0x17E0, 0x1810, 0xFF10].iter() {
+        if c >= *zero && c < *zero + 10 { return Some(c - *zero); }
+    }
+    match c { 0xB2 | 0xB3 => Some(c - 0xB0), 0xB9 => Some(1), 0x2070 => Some(0), 0x2074..=0x2079 => Some(c - 0x2070), 0x2080..=0x2089 => Some(c - 0x2080), 0x2460..=0x2468 => Some(c - 0x245F), _ => None }
+}
+
+// Names of domains. The parameters of Punycode: base 36, tmin 1, tmax 26, skew 38, damp 700, a first bias of 72 and a
+// first code point of 128.
+
+fn adapt(delta: u64, points: u64, first: bool) -> u64 {
+    let mut delta = if first { delta / 700 } else { delta / 2 };
+    delta += delta / points;
+    let mut k = 0u64;
+    while delta > 455 { delta /= 35; k += 36; }
+    k + 36 * delta / (delta + 38)
+}
+fn threshold(k: u64, bias: u64) -> u64 { if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias } }
+
+/// The code points of a text: where, 4 bytes each, and how many.
+fn points<S: Sys>(s: &S, w: Wide) -> (u64, u64) {
+    let at = scratch(s, 4 * w.count + 4);
+    let (mut i, mut n) = (0u64, 0u64);
+    while i < w.count {
+        let c = w.get(i);
+        i += 1;
+        if c >= 0xD800 && c < 0xDC00 && i < w.count { poke32(at + 4 * n, 0x10000 + ((c - 0xD800) << 10) + (w.get(i) & 0x3FF)); i += 1; } else { poke32(at + 4 * n, c); }
+        n += 1;
+    }
+    (at, n)
+}
+fn put_point<S: Sys>(b: &mut Buffer<S>, c: u64) { if c >= 0x10000 { b.unit(0xD800 + ((c - 0x10000) >> 10)); b.unit(0xDC00 + (c & 0x3FF)); } else { b.unit(c); } }
+
+/// One label in Punycode, after its `xn--`, or None if it is too long.
+fn encode<S: Sys>(s: &S, label: Wide) -> Option<Wide> {
+    let (p, count) = points(s, label);
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < count { if peek32(p + 4 * i) < 128 { b.unit(peek32(p + 4 * i)); } i += 1; }
+    let basic = b.size / 2;
+    if basic != 0 { b.unit(45); }
+    let (mut n, mut delta, mut bias, mut handled) = (128u64, 0u64, 72u64, basic);
+    while handled < count {
+        let mut m = 0x7FFFFFFFu64;
+        i = 0;
+        while i < count { let c = peek32(p + 4 * i); if c >= n && c < m { m = c; } i += 1; }
+        delta += (m - n) * (handled + 1);
+        n = m;
+        i = 0;
+        while i < count {
+            let c = peek32(p + 4 * i);
+            i += 1;
+            if c < n { delta += 1; }
+            if c != n { continue; }
+            let (mut q, mut k) = (delta, 36u64);
+            loop {
+                let t = threshold(k, bias);
+                if q < t { break; }
+                let d = t + (q - t) % (36 - t);
+                b.unit(if d < 26 { 97 + d } else { 22 + d });
+                q = (q - t) / (36 - t);
+                k += 36;
+            }
+            b.unit(if q < 26 { 97 + q } else { 22 + q });
+            bias = adapt(delta, handled + 1, handled == basic);
+            delta = 0;
+            handled += 1;
+        }
+        delta += 1;
+        n += 1;
+    }
+    if b.size / 2 > 59 { None } else { Some(b.done()) }
+}
+/// What a label in Punycode says, without its `xn--`, or None.
+fn decode<S: Sys>(s: &S, label: Wide) -> Option<Wide> {
+    let start = label.after_last(45);
+    let p = scratch(s, 4 * label.count + 4);
+    let mut count = 0u64;
+    while count + 1 < start { poke32(p + 4 * count, label.get(count)); count += 1; }
+    let (mut at, mut n, mut i, mut bias) = (start, 128u64, 0u64, 72u64);
+    while at < label.count {
+        let (before, mut weight, mut k) = (i, 1u64, 36u64);
+        loop {
+            if at >= label.count { return None; }
+            let c = label.get(at);
+            at += 1;
+            let d = if c >= 48 && c < 58 { c - 22 } else if c | 32 >= 97 && c | 32 < 123 { (c | 32) - 97 } else { return None; };
+            i += d * weight;
+            if i > 0xFFFFFFFF { return None; }
+            let t = threshold(k, bias);
+            if d < t { break; }
+            weight *= 36 - t;
+            if weight > 0xFFFFFFFF { return None; }
+            k += 36;
+        }
+        count += 1;
+        bias = adapt(i - before, count, before == 0);
+        n += i / count;
+        i %= count;
+        if n > 0x10FFFF { return None; }
+        let mut j = count - 1;
+        while j > i { poke32(p + 4 * j, peek32(p + 4 * (j - 1))); j -= 1; }
+        poke32(p + 4 * i, n);
+        i += 1;
+    }
+    let mut b = Buffer::new(s);
+    let mut j = 0u64;
+    while j < count { put_point(&mut b, peek32(p + 4 * j)); j += 1; }
+    Some(b.done())
+}
+
+/// Turns each label of a name with `ascii_form`, or back. IDN_ALLOW_UNASSIGNED 1, IDN_USE_STD3_ASCII_RULES 2.
+fn domain<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64, how: u64) -> Answer {
+    set_last_error(s, 0);
+    let room = room & 0xFFFFFFFF;
+    if from == 0 || count & 0xFFFFFFFF == 0 || (room != 0 && to == 0) || room >> 31 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & 0xFFFFFFF8 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
+    let whole = given(s, from, count)?;
+    let ended = whole.count != 0 && whole.get(whole.count - 1) == 0;
+    let whole = if ended { whole.first(whole.count - 1) } else { whole };
+    if whole.count == 0 || paired(whole).is_err() { return fail(s, ERROR_INVALID_NAME); }
+    let mut b = Buffer::new(s);
+    let mut at = 0u64;
+    loop {
+        // A full stop, or one of the ideographic ones, ends a label.
+        let mut end = at;
+        while end < whole.count && !(whole.get(end) == 46 || whole.get(end) == 0x3002 || whole.get(end) == 0xFF0E || whole.get(end) == 0xFF61) { end += 1; }
+        let label = whole.from(at).first(end - at);
+        // Only the last label may be empty, as the root's.
+        if label.count == 0 && end < whole.count { return fail(s, ERROR_INVALID_NAME); }
+        let mut plain = true;
+        let mut i = 0u64;
+        while i < label.count {
+            let c = label.get(i);
+            if c >= 128 { plain = false; } else if c < 32 || c == 127 { return fail(s, ERROR_INVALID_NAME); }
+            if flags & 2 != 0 && c < 128 && !(c == 45 || (c >= 48 && c < 58) || ((c | 32) >= 97 && (c | 32) < 123)) { return fail(s, ERROR_INVALID_NAME); }
+            i += 1;
+        }
+        if flags & 2 != 0 && label.count != 0 && (label.get(0) == 45 || label.get(label.count - 1) == 45) { return fail(s, ERROR_INVALID_NAME); }
+        if how == 1 {
+            if plain && label.starts(b"xn--") {
+                match decode(s, label.from(4)) { Some(w) => b.wide(w), None => return fail(s, ERROR_INVALID_NAME) }
+            } else { b.wide(label); }
+        } else if plain { b.wide(label); } else {
+            // Letters in lower case, in normal form KC, as nameprep has them.
+            let n = normal(s, 3, lowered(s, normal(s, 3, label)));
+            let mut all = true;
+            let mut j = 0u64;
+            while j < n.count { if n.get(j) >= 128 { all = false; } j += 1; }
+            if all || how == 2 { b.wide(n); } else {
+                b.ascii(b"xn--");
+                match encode(s, n) { Some(w) => b.wide(w), None => return fail(s, ERROR_INVALID_NAME) }
+            }
+        }
+        if how != 1 && label.count > 63 { return fail(s, ERROR_INVALID_NAME); }
+        if end >= whole.count { break; }
+        b.unit(46);
+        at = end + 1;
+    }
+    if ended { b.unit(0); }
+    let n = b.size / 2;
+    if room == 0 { return Ok(n); }
+    if room < n { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, b.at, 2 * n)?;
+    Ok(n)
+}
+/// IdnToAscii, IdnToUnicode and IdnToNameprepUnicode. Partial: characters that nameprep forbids aren't refused.
+pub fn IdnToAscii<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer { domain(s, flags, from, count, to, room, 0) }
+pub fn IdnToUnicode<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer { domain(s, flags, from, count, to, room, 1) }
+pub fn IdnToNameprepUnicode<S: Sys>(s: &S, flags: u64, from: u64, count: u64, to: u64, room: u64) -> Answer { domain(s, flags, from, count, to, room, 2) }

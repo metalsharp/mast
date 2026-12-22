@@ -1,0 +1,631 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's lesser functions of processes and threads: sessions, languages, information by class, mitigation
+//! policies, sets of processors, packages, error reports, debugging, contexts with extended state, firmware, and
+//! programs started by WinExec.
+
+use crate::effects::*;
+use crate::k_base::{bool_of, fail, maybe_wide, narrow_in, refuse};
+use crate::k_memory::free_guest;
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
+use crate::process;
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const APPMODEL_ERROR_NO_PACKAGE: u64 = 15700;
+const APPMODEL_ERROR_NO_APPLICATION: u64 = 15703;
+
+/// The record of settings that a program makes and may ask for again, and nothing else follows from.
+fn settings<S: Sys>(s: &S) -> u64 { if s.p(SETTINGS) == 0 { s.set_p(SETTINGS, keep(1024)); } s.p(SETTINGS) }
+/// Where a setting of another file's is: the session's services, see `services`, and its credentials, see `credentials`.
+pub fn kept<S: Sys>(s: &S, at: u64) -> u64 { settings(s) + at }
+pub const SERVICES: u64 = 960;
+pub const CREDENTIALS: u64 = 968;
+pub const DDE: u64 = 976;
+pub const MORE: u64 = 984;
+/// The program's AppUserModelID, a kept Wide.
+pub const MODEL: u64 = 944;
+/// SetProcessDefaultLayout's layout, and the hot keys, see `hotkeys`.
+pub const LAYOUT: u64 = 928;
+/// The MDI clients, see `mdi`.
+pub const MDI: u64 = 920;
+/// The DCs that record metafiles and the state of the one that plays, see `metafile`.
+pub const RECORDINGS: u64 = 904;
+pub const PLAYING: u64 = 912;
+pub const HOT_KEYS: u64 = 936;
+// Where each is: SetProcessShutdownParameters' level and flags, and 1 << 32 once they are set; whether priority isn't
+// boosted; the information of processes by class, 16 bytes each; that of threads; the mitigation policies, 8 bytes
+// each; the languages of the process.
+const SHUTDOWN: u64 = 0;
+const NO_BOOST: u64 = 8;
+const PROCESS_CLASSES: u64 = 16;
+const THREAD_CLASSES: u64 = 256;
+const POLICIES: u64 = 336;
+
+// Sessions: the one the user is in, number 1, as the token's TokenSessionId says too.
+
+/// The process with this number, if there is one.
+fn exists<S: Sys>(s: &S, id: u64) -> bool {
+    let id = id & 0xFFFFFFFF;
+    if id == s.id() & !3 || crate::child::by_number(s, id) != 0 { return true; }
+    match crate::peers::open(s, id) { Some(o) => { poke(o + object::COUNT, peek(o + object::COUNT) + 1); object::release(s, o); true } None => false }
+}
+pub fn ProcessIdToSessionId<S: Sys>(s: &S, id: u64, to: u64) -> Answer {
+    if to == 0 || (id & 0xFFFFFFFF != 0 && !exists(s, id)) { return fail(s, ERROR_BAD_PARAMETER); }
+    // The system's own processes are in session 0.
+    s.w32(to, if id & 0xFFFFFFFF == 0 { 0 } else { 1 })?;
+    Ok(1)
+}
+pub fn WTSGetActiveConsoleSessionId<S: Sys>(_s: &S) -> Answer { Ok(1) }
+
+/// SetHandleCount: there is no limit to set, so it gives back what was asked.
+pub fn SetHandleCount<S: Sys>(_s: &S, count: u64) -> Answer { Ok(count & 0xFFFFFFFF) }
+/// SetProcessShutdownParameters: the order in which processes are told that the session ends, kept to be asked for.
+pub fn SetProcessShutdownParameters<S: Sys>(s: &S, level: u64, flags: u64) -> Answer {
+    if level & 0xFFFFFFFF > 0x4FF || flags & 0xFFFFFFFE != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    poke(settings(s) + SHUTDOWN, 1 << 32 | (flags & 1) << 16 | (level & 0xFFFF));
+    Ok(1)
+}
+pub fn GetProcessShutdownParameters<S: Sys>(s: &S, level: u64, flags: u64) -> Answer {
+    let v = peek(settings(s) + SHUTDOWN);
+    s.w32(level, if v == 0 { 0x280 } else { v & 0xFFFF })?;
+    s.w32(flags, (v >> 16) & 1)?;
+    Ok(1)
+}
+pub fn GetThreadErrorMode<S: Sys>(s: &S) -> Answer { Ok(s.p(ERROR_MODE)) }
+
+fn process_of<S: Sys>(s: &S, h: u64) -> Result<u64, u64> { object::get(s, h, object::PROCESS_OBJECT) }
+/// SetProcessPriorityBoost and its other half: kept, as the Mac boosts no thread for its window.
+pub fn SetProcessPriorityBoost<S: Sys>(s: &S, h: u64, off: u64) -> Answer {
+    if let Err(e) = process_of(s, h) { return refuse(s, e); }
+    poke(settings(s) + NO_BOOST, bool_of(off & 0xFFFFFFFF != 0));
+    Ok(1)
+}
+pub fn GetProcessPriorityBoost<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if let Err(e) = process_of(s, h) { return refuse(s, e); }
+    s.w32(to, peek(settings(s) + NO_BOOST))?;
+    Ok(1)
+}
+/// QueryProcessCycleTime: the time that the process ran, in nanoseconds, which serve as its cycles; the host counts it
+/// in units of 125/3 of them.
+pub fn QueryProcessCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let o = match process_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if crate::child::other(o) { return fail(s, ERROR_DENIED); }
+    let u = scratch(s, 176);
+    let ran = if s.usage(u) { (peek(u + 16) + peek(u + 24)) / 3 * 125 } else { (s.ticks() - s.p(START_TICKS)) * 100 };
+    s.w64(to, ran)?;
+    Ok(1)
+}
+/// IsWow64Process2: no process here is of another kind than x64, which is what the machine is.
+pub fn IsWow64Process2<S: Sys>(s: &S, h: u64, own: u64, machine: u64) -> Answer {
+    if let Err(e) = process_of(s, h) { return refuse(s, e); }
+    s.w16(own, 0)?;
+    if machine != 0 { s.w16(machine, 0x8664)?; }
+    Ok(1)
+}
+/// IsWow64GuestMachineSupported: an HRESULT, and whether programs of this machine run under WOW64: none do.
+pub fn IsWow64GuestMachineSupported<S: Sys>(s: &S, _machine: u64, to: u64) -> Answer { s.w32(to, 0)?; Ok(0) }
+/// The threads of a 64-bit process have no context of WOW64 and no selectors to ask for.
+pub fn Wow64GetThreadContext<S: Sys>(s: &S, h: u64, _to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => fail(s, ERROR_BAD_PARAMETER), Err(e) => refuse(s, e) } }
+pub fn Wow64SetThreadContext<S: Sys>(s: &S, h: u64, from: u64) -> Answer { Wow64GetThreadContext(s, h, from) }
+pub fn Wow64SuspendThread<S: Sys>(s: &S, h: u64) -> Answer { crate::k_base::SuspendThread(s, h) }
+pub fn GetThreadSelectorEntry<S: Sys>(s: &S, _h: u64, _selector: u64, _to: u64) -> Answer { fail(s, ERROR_NOT_SUPPORTED_32) }
+pub fn Wow64GetThreadSelectorEntry<S: Sys>(s: &S, _h: u64, _selector: u64, _to: u64) -> Answer { fail(s, ERROR_NOT_SUPPORTED_32) }
+
+// Information by class. What a program sets is kept and given back, and the Mac schedules as it does.
+
+/// The size of each class of a process's information that may be set and asked for: ProcessMemoryPriority 0,
+/// ProcessMemoryExhaustionInfo 1, ProcessPowerThrottling 4, ProcessLeapSecondInfo 8.
+fn process_class(class: u64) -> u64 { match class { 0 => 4, 1 => 16, 4 => 12, 8 => 8, _ => 0 } }
+fn thread_class(class: u64) -> u64 { match class { 0 => 4, 1 => 4, 2 => 4, 3 => 12, _ => 0 } }
+fn set_class<S: Sys>(s: &S, at: u64, class: u64, need: u64, from: u64, size: u64) -> Answer {
+    if need == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if size & 0xFFFFFFFF != need { return fail(s, 24); }
+    let p = s.span(from, need, READ)?;
+    // A memory priority is from 1 to 5, and a power throttling record has version 1.
+    if (class == 0 && (peek32(p) < 1 || peek32(p) > 5)) || (need == 12 && peek32(p) != 1) { return fail(s, ERROR_BAD_PARAMETER); }
+    copy(at + 16 * class, p, need);
+    Ok(1)
+}
+fn get_class<S: Sys>(s: &S, at: u64, class: u64, need: u64, to: u64, size: u64) -> Answer {
+    if need == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if size & 0xFFFFFFFF != need { return fail(s, 24); }
+    let p = s.span(to, need, WRITE)?;
+    copy(p, at + 16 * class, need);
+    // MEMORY_PRIORITY_NORMAL, and the version of a power throttling record.
+    if class == 0 && peek32(p) == 0 { poke32(p, 5); }
+    if need == 12 && peek32(p) == 0 { poke32(p, 1); }
+    Ok(1)
+}
+pub fn SetProcessInformation<S: Sys>(s: &S, h: u64, class: u64, from: u64, size: u64) -> Answer {
+    if let Err(e) = process_of(s, h) { return refuse(s, e); }
+    set_class(s, settings(s) + PROCESS_CLASSES, class, process_class(class), from, size)
+}
+pub fn GetProcessInformation<S: Sys>(s: &S, h: u64, class: u64, to: u64, size: u64) -> Answer {
+    if let Err(e) = process_of(s, h) { return refuse(s, e); }
+    match class & 0xFFFFFFFF {
+        // APP_MEMORY_INFORMATION: what may be committed, what is, its most, and all of it.
+        2 => {
+            if size & 0xFFFFFFFF != 32 { return fail(s, 24); }
+            let p = s.span(to, 32, WRITE)?;
+            poke(p, 2 * s.memory());
+            poke(p + 8, s.p(COMMITTED));
+            poke(p + 16, s.p(COMMITTED));
+            poke(p + 24, s.p(COMMITTED));
+            Ok(1)
+        }
+        // ProcessProtectionLevelInfo: PROTECTION_LEVEL_NONE.
+        7 => { if size & 0xFFFFFFFF != 4 { return fail(s, 24); } s.w32(to, 0xFFFFFFFE)?; Ok(1) }
+        // PROCESS_MACHINE_INFORMATION: x64, and UserEnabled with KernelEnabled.
+        9 => { if size & 0xFFFFFFFF != 8 { return fail(s, 24); } s.w32(to, 0x8664)?; s.w32(to + 4, 3)?; Ok(1) }
+        c => get_class(s, settings(s) + PROCESS_CLASSES, c, process_class(c), to, size),
+    }
+}
+/// Partial: what is set for one thread is told of all.
+pub fn SetThreadInformation<S: Sys>(s: &S, h: u64, class: u64, from: u64, size: u64) -> Answer {
+    if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); }
+    set_class(s, settings(s) + THREAD_CLASSES, class, thread_class(class), from, size)
+}
+pub fn GetThreadInformation<S: Sys>(s: &S, h: u64, class: u64, to: u64, size: u64) -> Answer {
+    if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); }
+    get_class(s, settings(s) + THREAD_CLASSES, class, thread_class(class), to, size)
+}
+
+/// GetProcessMitigationPolicy: each class's flags, as they are for a 64-bit program without options of its own: data
+/// isn't executed, permanently, and addresses are random. ProcessDEPPolicy 0 has 8 bytes, the others 4, and the
+/// options mask, 5, 8 or more.
+pub fn GetProcessMitigationPolicy<S: Sys>(s: &S, h: u64, class: u64, to: u64, size: u64) -> Answer {
+    if let Err(e) = process_of(s, h) { return refuse(s, e); }
+    let class = class & 0xFFFFFFFF;
+    if class > 20 { return fail(s, ERROR_BAD_PARAMETER); }
+    if class == 5 {
+        if size != 8 && size != 16 { return fail(s, ERROR_BAD_PARAMETER); }
+        s.clear(to, size)?;
+        return Ok(1);
+    }
+    let need = if class == 0 { 8 } else { 4 };
+    if size != need { return fail(s, ERROR_BAD_PARAMETER); }
+    let set = peek(settings(s) + POLICIES + 8 * class);
+    match class {
+        0 => { s.w32(to, 1)?; s.w32(to + 4, 1)?; }
+        // EnableBottomUpRandomization and EnableHighEntropy.
+        1 => s.w32(to, 5 | set)?,
+        _ => s.w32(to, set)?,
+    }
+    Ok(1)
+}
+/// SetProcessMitigationPolicy. Partial: a policy is kept and told, and the runtime holds the program to none, apart
+/// from what every process has. What is set can't be taken back.
+pub fn SetProcessMitigationPolicy<S: Sys>(s: &S, class: u64, from: u64, size: u64) -> Answer {
+    let class = class & 0xFFFFFFFF;
+    if class > 20 || class == 5 { return fail(s, ERROR_BAD_PARAMETER); }
+    // A 64-bit process's data execution prevention isn't its own to change.
+    if class == 0 { return fail(s, ERROR_NOT_SUPPORTED_32); }
+    if size != 4 { return fail(s, ERROR_BAD_PARAMETER); }
+    let bits = s.r32(from)?;
+    let at = settings(s) + POLICIES + 8 * class;
+    if peek(at) & !bits != 0 && class != 2 { return fail(s, ERROR_DENIED); }
+    poke(at, bits);
+    Ok(1)
+}
+
+// Sets of processors: each has a number of its own, from 256 on.
+
+/// GetSystemCpuSetInformation: SYSTEM_CPU_SET_INFORMATION of 32 bytes for each processor: the size, the type 0, the
+/// number, the group, the processor, its core, cache and node, its efficiency class, flags and scheduling class.
+pub fn GetSystemCpuSetInformation<S: Sys>(s: &S, to: u64, size: u64, got: u64, process: u64, _flags: u64) -> Answer {
+    if process != 0 { if let Err(e) = process_of(s, process) { return refuse(s, e); } }
+    let n = s.processors();
+    let fast = s.fact(b"hw.perflevel0.logicalcpu") & 0xFFFFFFFF;
+    s.w32(got, 32 * n)?;
+    if size & 0xFFFFFFFF < 32 * n || to == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let p = s.span(to, 32 * n, WRITE)?;
+    fill(p, 0, 32 * n);
+    let mut i = 0u64;
+    while i < n {
+        let e = p + 32 * i;
+        poke32(e, 32);
+        poke32(e + 8, 256 + i);
+        poke8(e + 14, i);
+        poke8(e + 15, i);
+        poke8(e + 18, if fast == 0 || i < fast { 1 } else { 0 });
+        i += 1;
+    }
+    Ok(1)
+}
+/// The Mac places threads itself, so a set is checked and none is kept.
+fn cpu_sets<S: Sys>(s: &S, ids: u64, count: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if ids == 0 { return if count == 0 { Ok(1) } else { fail(s, ERROR_BAD_PARAMETER) }; }
+    let mut i = 0u64;
+    while i < count { let id = s.r32(ids + 4 * i)?; if id < 256 || id >= 256 + s.processors() { return fail(s, ERROR_BAD_PARAMETER); } i += 1; }
+    Ok(1)
+}
+pub fn SetProcessDefaultCpuSets<S: Sys>(s: &S, h: u64, ids: u64, count: u64) -> Answer { if let Err(e) = process_of(s, h) { return refuse(s, e); } cpu_sets(s, ids, count) }
+pub fn SetThreadSelectedCpuSets<S: Sys>(s: &S, h: u64, ids: u64, count: u64) -> Answer { if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); } cpu_sets(s, ids, count) }
+pub fn GetProcessDefaultCpuSets<S: Sys>(s: &S, h: u64, _ids: u64, _count: u64, need: u64) -> Answer { if let Err(e) = process_of(s, h) { return refuse(s, e); } s.w32(need, 0)?; Ok(1) }
+pub fn GetThreadSelectedCpuSets<S: Sys>(s: &S, h: u64, _ids: u64, _count: u64, need: u64) -> Answer { if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); } s.w32(need, 0)?; Ok(1) }
+
+// Languages. Mast's is en-US, see `k_text`; a program may prefer others for its resources.
+
+/// A list of languages, each with a zero after it and one at the end: by name, or by number with MUI_LANGUAGE_ID 4.
+fn give_languages<S: Sys>(s: &S, list: Wide, languages: u64, count: u64, to: u64, size: u64) -> Answer {
+    let room = s.r32(size)?;
+    s.w32(count, languages)?;
+    if to == 0 { if room != 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w32(size, list.count)?; return Ok(1); }
+    s.w32(size, list.count)?;
+    if room < list.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    s.give(to, list.at, 2 * list.count)?;
+    Ok(1)
+}
+fn own_languages<S: Sys>(s: &S, flags: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(if flags & 4 != 0 { b"0409" } else { b"en-US" });
+    b.unit(0);
+    b.unit(0);
+    Wide { at: b.at, count: b.size / 2 }
+}
+fn languages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    give_languages(s, own_languages(s, flags), 1, count, to, size)
+}
+pub fn GetUserPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
+pub fn GetSystemPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
+pub fn GetProcessPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    // A process has none until it sets some.
+    let none = Wide { at: scratch(s, 4), count: 2 };
+    poke32(none.at, 0);
+    give_languages(s, none, 0, count, to, size)
+}
+/// GetThreadPreferredUILanguages: those the thread set, then the user's unless MUI_THREAD_LANGUAGES 0x40 asks for the
+/// first alone. Partial: those it set are told by name.
+pub fn GetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    let set = Wide { at: s.t(THREAD_LANGUAGES), count: s.t(THREAD_LANGUAGES + 8) };
+    if set.count == 0 && flags & 0x40 == 0 { return languages(s, flags, count, to, size); }
+    let mut b = Buffer::new(s);
+    let (mut i, mut n, mut english) = (0u64, 0u64, false);
+    while i < set.count && set.get(i) != 0 {
+        let one = set.from(i).first(set.from(i).find(0));
+        b.wide(one);
+        b.unit(0);
+        if one.is(b"en-US") { english = true; }
+        n += 1;
+        i += one.count + 1;
+    }
+    if !english && flags & 0x40 == 0 { b.ascii(b"en-US"); b.unit(0); n += 1; }
+    b.unit(0);
+    if n == 0 { b.unit(0); }
+    give_languages(s, Wide { at: b.at, count: b.size / 2 }, n, count, to, size)
+}
+/// SetThreadPreferredUILanguages: a list of names, or null for none.
+pub fn SetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, from: u64, count: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (mut i, mut n) = (0u64, 0u64);
+    if from != 0 {
+        loop {
+            let one = s.wide(from + 2 * i)?;
+            if one.count == 0 { break; }
+            if n == 5 { break; }
+            n += 1;
+            i += one.count + 1;
+        }
+    }
+    s.want32(count, n)?;
+    // MUI_CONSOLE_FILTER and MUI_COMPLEX_SCRIPT_FILTER change what a console shows, and no list.
+    if flags & 0x300 != 0 && from == 0 { return Ok(1); }
+    if s.t(THREAD_LANGUAGES) != 0 { give_back(s.t(THREAD_LANGUAGES)); }
+    s.set_t(THREAD_LANGUAGES, 0);
+    s.set_t(THREAD_LANGUAGES + 8, 0);
+    if n != 0 {
+        let at = keep(2 * i + 2);
+        copy(at, s.span(from, 2 * i, READ)?, 2 * i);
+        s.set_t(THREAD_LANGUAGES, at);
+        s.set_t(THREAD_LANGUAGES + 8, i);
+    }
+    Ok(1)
+}
+pub fn SetProcessPreferredUILanguages<S: Sys>(s: &S, _flags: u64, _from: u64, count: u64) -> Answer { s.want32(count, 0)?; Ok(1) }
+pub fn GetThreadUILanguage<S: Sys>(_s: &S) -> Answer { Ok(0x409) }
+/// SetThreadUILanguage: the language that the thread's resources are in, which is en-US.
+pub fn SetThreadUILanguage<S: Sys>(_s: &S, language: u64) -> Answer { Ok(if language & 0xFFFF == 0 { 0x409 } else { language & 0xFFFF }) }
+
+/// VerLanguageName: a language's name in English, for the commonest ones.
+fn language_name<S: Sys>(s: &S, language: u64) -> Wide {
+    ascii(s, match language & 0xFFFF {
+        0 => b"Language Neutral", 0x400 => b"Process Default Language", 0x404 => b"Chinese (Traditional, Taiwan)", 0x407 => b"German (Germany)",
+        0x409 => b"English (United States)", 0x809 => b"English (United Kingdom)", 0x40A => b"Spanish (Spain, Traditional Sort)",
+        0xC0A => b"Spanish (Spain, International Sort)", 0x40C => b"French (France)", 0x410 => b"Italian (Italy)", 0x411 => b"Japanese (Japan)",
+        0x412 => b"Korean (Korea)", 0x413 => b"Dutch (Netherlands)", 0x415 => b"Polish (Poland)", 0x416 => b"Portuguese (Brazil)",
+        0x816 => b"Portuguese (Portugal)", 0x419 => b"Russian (Russia)", 0x41D => b"Swedish (Sweden)", 0x41F => b"Turkish (Turkey)",
+        0x804 => b"Chinese (Simplified, China)", _ => b"Language Neutral",
+    })
+}
+pub fn VerLanguageNameW<S: Sys>(s: &S, language: u64, to: u64, room: u64) -> Answer { crate::k_base::put_wide(s, to, room & 0xFFFFFFFF, language_name(s, language)) }
+pub fn VerLanguageNameA<S: Sys>(s: &S, language: u64, to: u64, room: u64) -> Answer { crate::k_base::put_narrow(s, to, room & 0xFFFFFFFF, language_name(s, language)) }
+
+/// VerifyVersionInfoA: as the function for UTF-16, of an OSVERSIONINFOEXA, which has a text of 128 bytes in it.
+pub fn VerifyVersionInfoA<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> Answer {
+    let p = s.span(from, 156, READ)?;
+    let place = process::guest_keep(s, 284);
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w32(place, 284)?;
+    s.give(place + 4, p + 4, 16)?;
+    s.give(place + 276, p + 148, 8)?;
+    let r = crate::k_base::VerifyVersionInfoW(s, place, which, mask);
+    free_guest(s, place);
+    r
+}
+
+/// GetTimeZoneInformationForYear: the zone of the Mac, or the one given, as it is in that year.
+pub fn GetTimeZoneInformationForYear<S: Sys>(s: &S, year: u64, given: u64, to: u64) -> Answer {
+    let p = s.span(to, 172, WRITE)?;
+    let year = year & 0xFFFF;
+    if year < 1601 { return fail(s, ERROR_BAD_PARAMETER); }
+    if given != 0 { copy(p, s.span(given, 172, READ)?, 172); return Ok(1); }
+    crate::k_text::zone(s, p, crate::k_text::since_1601(year, 7, 1));
+    Ok(1)
+}
+
+// Packages: a program of Mast's is in none, as any desktop program.
+
+fn no_package<S: Sys>(s: &S, length: u64) -> Answer { if length == 0 { return Ok(ERROR_BAD_PARAMETER); } s.r32(length)?; Ok(APPMODEL_ERROR_NO_PACKAGE) }
+pub fn GetCurrentPackageFullName<S: Sys>(s: &S, length: u64, _to: u64) -> Answer { no_package(s, length) }
+pub fn GetCurrentPackageFamilyName<S: Sys>(s: &S, length: u64, _to: u64) -> Answer { no_package(s, length) }
+pub fn GetCurrentPackagePath<S: Sys>(s: &S, length: u64, _to: u64) -> Answer { no_package(s, length) }
+pub fn GetCurrentPackageInfo<S: Sys>(s: &S, _flags: u64, length: u64, _to: u64, _count: u64) -> Answer { no_package(s, length) }
+pub fn GetPackageFullName<S: Sys>(s: &S, h: u64, length: u64, _to: u64) -> Answer { if process_of(s, h).is_err() { return Ok(ERROR_BAD_HANDLE); } no_package(s, length) }
+pub fn GetPackageFamilyName<S: Sys>(s: &S, h: u64, length: u64, _to: u64) -> Answer { if process_of(s, h).is_err() { return Ok(ERROR_BAD_HANDLE); } no_package(s, length) }
+pub fn GetApplicationUserModelId<S: Sys>(s: &S, h: u64, length: u64, _to: u64) -> Answer { if process_of(s, h).is_err() { return Ok(ERROR_BAD_HANDLE); } s.r32(length)?; Ok(APPMODEL_ERROR_NO_APPLICATION) }
+pub fn GetCurrentApplicationUserModelId<S: Sys>(s: &S, length: u64, _to: u64) -> Answer { s.r32(length)?; Ok(APPMODEL_ERROR_NO_APPLICATION) }
+/// No package is installed: a name that is none's is ERROR_NOT_FOUND, and a family has no packages.
+pub fn GetPackagePathByFullName<S: Sys>(s: &S, name: u64, length: u64, _to: u64) -> Answer {
+    if name == 0 || length == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    s.wide(name)?;
+    s.r32(length)?;
+    Ok(1168)
+}
+pub fn GetPackagesByPackageFamily<S: Sys>(s: &S, name: u64, count: u64, _names: u64, length: u64, _to: u64) -> Answer {
+    if name == 0 || count == 0 || length == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    s.wide(name)?;
+    s.w32(count, 0)?;
+    s.w32(length, 0)?;
+    Ok(0)
+}
+
+// Windows Error Reporting: what a program registers is for reports, and Mast sends none, so each succeeds.
+
+fn hresult_of_text<S: Sys>(s: &S, at: u64) -> Answer { if at == 0 { return Ok(0x80070057); } s.wide(at)?; Ok(0) }
+pub fn WerRegisterRuntimeExceptionModule<S: Sys>(s: &S, name: u64, _context: u64) -> Answer { hresult_of_text(s, name) }
+pub fn WerUnregisterRuntimeExceptionModule<S: Sys>(s: &S, name: u64, _context: u64) -> Answer { hresult_of_text(s, name) }
+pub fn WerRegisterFile<S: Sys>(s: &S, name: u64, _kind: u64, _flags: u64) -> Answer { hresult_of_text(s, name) }
+pub fn WerUnregisterFile<S: Sys>(s: &S, name: u64) -> Answer { hresult_of_text(s, name) }
+pub fn WerRegisterMemoryBlock<S: Sys>(_s: &S, at: u64, size: u64) -> Answer { Ok(if at == 0 || size == 0 { 0x80070057 } else { 0 }) }
+pub fn WerUnregisterMemoryBlock<S: Sys>(_s: &S, at: u64) -> Answer { Ok(if at == 0 { 0x80070057 } else { 0 }) }
+pub fn WerRegisterCustomMetadata<S: Sys>(s: &S, key: u64, _value: u64) -> Answer { hresult_of_text(s, key) }
+pub fn WerUnregisterCustomMetadata<S: Sys>(s: &S, key: u64) -> Answer { hresult_of_text(s, key) }
+pub fn WerRegisterAppLocalDump<S: Sys>(s: &S, path: u64) -> Answer { hresult_of_text(s, path) }
+pub fn WerUnregisterAppLocalDump<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn WerSetFlags<S: Sys>(s: &S, flags: u64) -> Answer { poke(settings(s) + NO_BOOST + 1000, flags & 0xFFFFFFFF); Ok(0) }
+pub fn WerGetFlags<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if process_of(s, h).is_err() { return Ok(0x80070006); } s.w32(to, peek(settings(s) + NO_BOOST + 1000))?; Ok(0) }
+
+// Debugging another process: no program debugs one here, so a thread that asks for events is no debugger's.
+
+pub fn WaitForDebugEvent<S: Sys>(s: &S, _to: u64, _time: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
+pub fn WaitForDebugEventEx<S: Sys>(s: &S, _to: u64, _time: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
+pub fn ContinueDebugEvent<S: Sys>(s: &S, _process: u64, _thread: u64, _status: u64) -> Answer { fail(s, ERROR_BAD_PARAMETER) }
+pub fn DebugActiveProcess<S: Sys>(s: &S, _id: u64) -> Answer { fail(s, ERROR_DENIED) }
+pub fn DebugActiveProcessStop<S: Sys>(s: &S, _id: u64) -> Answer { fail(s, ERROR_DENIED) }
+pub fn DebugSetProcessKillOnExit<S: Sys>(s: &S, _kill: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
+pub fn DebugBreakProcess<S: Sys>(s: &S, h: u64) -> Answer { match process_of(s, h) { Ok(_) => fail(s, ERROR_DENIED), Err(e) => refuse(s, e) } }
+
+/// FatalExit ends the process at once with this code.
+pub fn FatalExit<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
+/// FatalAppExit: the text for whoever runs the program, and the process's end.
+pub fn FatalAppExitW<S: Sys>(s: &S, _action: u64, text_at: u64) -> Answer { let w = maybe_wide(s, text_at)?; fatal_text(s, w) }
+pub fn FatalAppExitA<S: Sys>(s: &S, _action: u64, text_at: u64) -> Answer { let w = crate::k_base::maybe_narrow(s, text_at)?; fatal_text(s, w) }
+fn fatal_text<S: Sys>(s: &S, w: Wide) -> Answer {
+    if s.p(ERROR_MODE) & 2 == 0 { let (at, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(at, n); }
+    process::exit(s, 0)
+}
+/// RaiseFailFastException: the process ends with the record's code, or STATUS_FAIL_FAST_EXCEPTION, and no handler
+/// hears of it. FAIL_FAST_GENERATE_EXCEPTION_ADDRESS 1 has the address be the caller's.
+pub fn RaiseFailFastException<S: Sys>(s: &S, record: u64, context: u64, flags: u64) -> Answer {
+    let r = scratch(s, crate::exception::RECORD_SIZE);
+    fill(r, 0, crate::exception::RECORD_SIZE);
+    if record == 0 { poke32(r, 0xC0000602); poke(r + 16, s.t(RETURN)); } else {
+        copy(r, s.span(record, crate::exception::RECORD_SIZE, READ)?, crate::exception::RECORD_SIZE);
+        if flags & 1 != 0 { poke(r + 16, s.t(RETURN)); }
+    }
+    let c = if context == 0 { 0 } else { s.span(context, CONTEXT_SIZE, READ)? };
+    crate::exception::fatal(s, r, c)
+}
+/// DelayLoadFailureHook: what a delayed import of a system DLL calls when it isn't there. Partial: it raises the
+/// exception that Visual C++'s own hook documents for a missing module or procedure.
+pub fn DelayLoadFailureHook<S: Sys>(s: &S, _dll: u64, name: u64) -> Answer {
+    let code = if name == 0 { 0xC06D007E } else { 0xC06D007F };
+    crate::exception::raise_with(s, code, 0, 0, 0)
+}
+
+/// WinExec: starts a program by its command line, and gives a number above 31, or the error.
+pub fn WinExec<S: Sys>(s: &S, line: u64, show: u64) -> Answer {
+    let w = narrow_in(s, line)?;
+    // STARTUPINFOW with STARTF_USESHOWWINDOW, PROCESS_INFORMATION, and the line, which CreateProcessW may write to.
+    let place = process::guest_keep(s, 104 + 24 + 2 * w.count + 2);
+    if place == 0 { return Ok(0); }
+    s.w32(place, 104)?;
+    s.w32(place + 60, 1)?;
+    s.w16(place + 64, show)?;
+    s.give(place + 128, w.at, 2 * w.count)?;
+    let r = crate::child::CreateProcessW(s, 0, place + 128, 0, 0, 0, 0, 0, 0, place, place + 104)?;
+    if r != 0 {
+        let (p, t) = (s.r64(place + 104)?, s.r64(place + 112)?);
+        object::close(s, p);
+        object::close(s, t);
+    }
+    free_guest(s, place);
+    if r != 0 { return Ok(33); }
+    Ok(match crate::rtl::last_error(s) { ERROR_PATH_NOT_FOUND => 3, 193 | 11 => 11, _ => 2 })
+}
+/// LoadModule needs a parameter block of 16-bit Windows; it is WinExec with the line in it.
+pub fn GetFirmwareType<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w32(to, 2)?; Ok(1) }
+/// The firmware's tables: a Mac has none of ACPI's or SMBIOS's, which Windows tells with ERROR_INVALID_FUNCTION for a
+/// provider that the machine doesn't have.
+pub fn GetSystemFirmwareTable<S: Sys>(s: &S, _provider: u64, _id: u64, _to: u64, _size: u64) -> Answer { fail(s, ERROR_INVALID_FUNCTION) }
+pub fn EnumSystemFirmwareTables<S: Sys>(s: &S, _provider: u64, _to: u64, _size: u64) -> Answer { fail(s, ERROR_INVALID_FUNCTION) }
+/// Variables of the firmware need a right that no program here has.
+pub fn GetFirmwareEnvironmentVariableW<S: Sys>(s: &S, _name: u64, _guid: u64, _to: u64, _size: u64) -> Answer { fail(s, 1314) }
+pub fn GetFirmwareEnvironmentVariableA<S: Sys>(s: &S, _name: u64, _guid: u64, _to: u64, _size: u64) -> Answer { fail(s, 1314) }
+
+/// EnumSystemLocalesA: the one locale's number in hexadecimal, as the function for UTF-16 gives it.
+pub fn EnumSystemLocalesA<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer {
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let place = crate::k_memory::guest_narrow(s, ascii(s, b"00000409"))?;
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let r = s.call(function, &[place]);
+    free_guest(s, place);
+    r?;
+    Ok(1)
+}
+/// GetGeoInfoA, by way of the function for UTF-16.
+pub fn GetGeoInfoA<S: Sys>(s: &S, id: u64, kind: u64, to: u64, room: u64, language: u64) -> Answer {
+    let place = process::guest_keep(s, 256);
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let n = crate::system::GetGeoInfoW(s, id, kind, place, 128, language)?;
+    if n == 0 { free_guest(s, place); return Ok(0); }
+    let w = s.wide(place)?;
+    free_guest(s, place);
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return Ok(n); }
+    if room < n { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    crate::k_base::put_narrow(s, to, room, w)?;
+    Ok(n)
+}
+/// GetCPInfoExA: CPINFO, the character for what has none in UTF-16, the page and its name, 284 bytes.
+pub fn GetCPInfoExA<S: Sys>(s: &S, page: u64, _flags: u64, to: u64) -> Answer {
+    s.span(to, 284, WRITE)?;
+    let place = process::guest_keep(s, 544);
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let r = crate::k_text::GetCPInfoExW(s, page, 0, place)?;
+    if r != 0 {
+        s.give(to, s.span(place, 24, READ)?, 24)?;
+        let w = s.wide(place + 24)?;
+        s.clear(to + 24, 260)?;
+        crate::k_base::put_narrow(s, to + 24, 260, w)?;
+    }
+    free_guest(s, place);
+    Ok(r)
+}
+/// CreateSemaphoreExA.
+pub fn CreateSemaphoreExA<S: Sys>(s: &S, security: u64, first: u64, limit: u64, name: u64, _flags: u64, _access: u64) -> Answer { crate::k_base::CreateSemaphoreA(s, security, first, limit, name) }
+
+// Contexts with extended state. A CONTEXT has 1232 bytes; one with CONTEXT_XSTATE is followed by a CONTEXT_EX of 24
+// bytes, which says where all, the CONTEXT and the extended state are, relative to itself, and, at a multiple of 64,
+// the extended state: a header of 64 bytes, whose first word is the mask of features, and the upper halves of the ymm
+// registers, 256 bytes.
+
+const CONTEXT_SIZE: u64 = 1232;
+const CONTEXT_XSTATE: u64 = 0x100040;
+const EXTENDED: u64 = 64 + 256;
+
+/// The features that the processor has: x87 1, SSE 2, and AVX 4 if programs may use it.
+fn features<S: Sys>(s: &S) -> u64 { if crate::k_base::IsProcessorFeaturePresent(s, 39).unwrap_or(0) != 0 { 7 } else { 3 } }
+pub fn GetEnabledXStateFeatures<S: Sys>(s: &S) -> Answer { Ok(features(s)) }
+/// Where a context's extended state is, or 0.
+fn extended<S: Sys>(s: &S, context: u64) -> Answer {
+    if s.r32(context + 0x30)? & CONTEXT_XSTATE != CONTEXT_XSTATE { return Ok(0); }
+    Ok((context + CONTEXT_SIZE).wrapping_add(signed32(s.r32(context + CONTEXT_SIZE + 16)?)))
+}
+pub fn InitializeContext2<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size: u64, _features: u64) -> Answer {
+    let wide = flags & CONTEXT_XSTATE == CONTEXT_XSTATE;
+    let need = CONTEXT_SIZE + 16 + if wide { 32 + 64 + EXTENDED } else { 0 };
+    let room = s.r32(size)?;
+    s.w32(size, need)?;
+    if buffer == 0 || room < need { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let context = round_up(buffer, 16);
+    let p = s.span(buffer, need, WRITE)?;
+    fill(p, 0, need);
+    s.w32(context + 0x30, flags)?;
+    if wide {
+        let ex = context + CONTEXT_SIZE;
+        let state = round_up(ex + 24, 64);
+        s.w32(ex, minus(CONTEXT_SIZE))?;
+        s.w32(ex + 4, state + EXTENDED - context)?;
+        s.w32(ex + 8, minus(CONTEXT_SIZE))?;
+        s.w32(ex + 12, CONTEXT_SIZE)?;
+        s.w32(ex + 16, state - ex)?;
+        s.w32(ex + 20, EXTENDED)?;
+    }
+    s.w64(out, context)?;
+    Ok(1)
+}
+pub fn InitializeContext<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size: u64) -> Answer { InitializeContext2(s, buffer, flags, out, size, 0xFFFFFFFFFFFFFFFF) }
+/// LocateXStateFeature: where a feature's registers are in a context, and their size: 0 is the x87's, 1 xmm0 to xmm15
+/// in the CONTEXT itself, and 2 the upper halves of ymm0 to ymm15.
+pub fn LocateXStateFeature<S: Sys>(s: &S, context: u64, feature: u64, size: u64) -> Answer {
+    let flags = s.r32(context + 0x30)?;
+    if flags & 0x100000 == 0 { return Ok(0); }
+    match feature & 0xFFFFFFFF {
+        0 => { s.want32(size, 0xA0)?; Ok(context + 0x100) }
+        1 => { s.want32(size, 0x100)?; Ok(context + 0x1A0) }
+        2 => { let e = extended(s, context)?; if e == 0 || features(s) & 4 == 0 { return Ok(0); } s.want32(size, 256)?; Ok(e + 64) }
+        _ => Ok(0),
+    }
+}
+pub fn SetXStateFeaturesMask<S: Sys>(s: &S, context: u64, mask: u64) -> Answer {
+    let e = extended(s, context)?;
+    // The first two features are the CONTEXT's own.
+    if mask & 3 != 0 { s.w32(context + 0x30, s.r32(context + 0x30)? | 0x100008)?; }
+    if mask & !3 == 0 { if e != 0 { s.w64(e, 0)?; } return Ok(1); }
+    if e == 0 || mask & !features(s) != 0 { return Ok(0); }
+    s.w64(e, mask & !3)?;
+    Ok(1)
+}
+pub fn GetXStateFeaturesMask<S: Sys>(s: &S, context: u64, mask: u64) -> Answer {
+    let flags = s.r32(context + 0x30)?;
+    if flags & 0x100000 == 0 { return Ok(0); }
+    let e = extended(s, context)?;
+    s.w64(mask, if flags & 8 != 0 { 3 } else { 0 } | if e != 0 { s.r64(e)? } else { 0 })?;
+    Ok(1)
+}
+/// CopyContext: the parts that `flags` names, which both must be of a kind to have.
+pub fn CopyContext<S: Sys>(s: &S, to: u64, flags: u64, from: u64) -> Answer {
+    let (a, b) = (s.span(to, CONTEXT_SIZE, WRITE)?, s.span(from, CONTEXT_SIZE, READ)?);
+    if flags & 0x100000 == 0 || peek32(b + 0x30) & 0x100000 == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    // What the source has none of can't be copied.
+    let part = flags & 0xFF & peek32(b + 0x30);
+    if part & 1 != 0 { copy(a + 0x38, b + 0x38, 2); copy(a + 0x42, b + 0x42, 6); copy(a + 0x98, b + 0x98, 8); copy(a + 0xF8, b + 0xF8, 8); }
+    if part & 2 != 0 { copy(a + 0x78, b + 0x78, 0x20); copy(a + 0xA0, b + 0xA0, 0x58); }
+    if part & 4 != 0 { copy(a + 0x3A, b + 0x3A, 8); }
+    if part & 8 != 0 { copy(a + 0x34, b + 0x34, 4); copy(a + 0x100, b + 0x100, 0x200); }
+    if part & 0x10 != 0 { copy(a + 0x48, b + 0x48, 0x30); }
+    if flags & CONTEXT_XSTATE == CONTEXT_XSTATE {
+        let (x, y) = (extended(s, to)?, extended(s, from)?);
+        if x == 0 || y == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+        s.give(x, s.span(y, EXTENDED, READ)?, EXTENDED)?;
+    }
+    poke32(a + 0x30, peek32(a + 0x30) | 0x100000 | part);
+    set_last_error(s, 0);
+    Ok(1)
+}
+
+// What kernelbase alone exports.
+
+/// QuirkIsEnabled: whether Windows behaves as an older one for this program, which it doesn't.
+pub fn QuirkIsEnabled<S: Sys>(_s: &S, _quirk: u64) -> Answer { Ok(0) }
+/// The precise times of interrupts, which are the host's own clock.
+pub fn QueryUnbiasedInterruptTimePrecise<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.ticks())?; Ok(0) }
+pub fn QueryInterruptTimePrecise<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.ticks())?; Ok(0) }
+/// IsApiSetImplemented: whether an API set has a DLL. A name's last number doesn't count, as for the loader.
+pub fn IsApiSetImplemented<S: Sys>(s: &S, name: u64) -> Answer {
+    let w = narrow_in(s, name)?;
+    for (set, _) in crate::sets::SETS.iter() { if w.starts(set) { return Ok(1); } }
+    Ok(0)
+}
+/// The processors' speed in MHz, which a Mac doesn't tell: that of the fast cores of most of them.
+pub fn megahertz<S: Sys>(s: &S) -> u64 { let hertz = s.fact(b"hw.cpufrequency_max"); if hertz >= 1000000 { hertz / 1000000 } else { 3200 } }

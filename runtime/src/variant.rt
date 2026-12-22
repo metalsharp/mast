@@ -1,0 +1,609 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! VARIANTs and their conversions, from [MS-OAUT] and Microsoft's pages on "Data Type Conversion Functions".
+//!
+//! A value on its way is a `Value`: its type and its bits, as the type's memory has them, or a DECIMAL. Numbers go
+//! by `number`; texts are read and written here with the en-US locale, the one that Mast has. The functions
+//! VarXFromY are in `varconv`, and those that count with variants in `varmath`.
+
+use crate::comobj::*;
+use crate::decimal::{self, Dec, ZERO};
+use crate::effects::*;
+use crate::ole::{SysAllocStringByteLen, SysAllocStringLen, SysFreeString, SysStringByteLen, SysStringLen};
+use crate::own::{Buffer, Wide, scratch};
+use crate::state::*;
+
+pub const EMPTY: u64 = 0;
+pub const NULL: u64 = 1;
+pub const I2: u64 = 2;
+pub const I4: u64 = 3;
+pub const R4: u64 = 4;
+pub const R8: u64 = 5;
+pub const CY: u64 = 6;
+pub const DATE: u64 = 7;
+pub const BSTR: u64 = 8;
+pub const DISPATCH: u64 = 9;
+pub const ERROR: u64 = 10;
+pub const BOOL: u64 = 11;
+pub const VARIANT: u64 = 12;
+pub const UNKNOWN: u64 = 13;
+pub const DECIMAL: u64 = 14;
+pub const I1: u64 = 16;
+pub const UI1: u64 = 17;
+pub const UI2: u64 = 18;
+pub const UI4: u64 = 19;
+pub const I8: u64 = 20;
+pub const UI8: u64 = 21;
+pub const INT: u64 = 22;
+pub const UINT: u64 = 23;
+pub const RECORD: u64 = 36;
+pub const ARRAY: u64 = 0x2000;
+pub const BYREF: u64 = 0x4000;
+
+pub const BAD_TYPE: u64 = 0x80020008;
+pub const MISMATCH: u64 = 0x80020005;
+pub const OVERFLOW: u64 = 0x8002000A;
+pub const DIV_ZERO: u64 = 0x80020012;
+
+const ALPHA_BOOL: u64 = 2;
+const NO_VALUE_PROP: u64 = 1;
+
+#[derive(Clone, Copy)]
+pub struct Value { pub kind: u64, pub bits: u64, pub dec: Dec }
+pub fn value(kind: u64, bits: u64) -> Value { Value { kind, bits, dec: ZERO } }
+pub fn dec_value(dec: Dec) -> Value { Value { kind: DECIMAL, bits: 0, dec } }
+
+/// The size of a type's value in memory, or 0 for one that isn't a variant's.
+pub fn size_of(kind: u64) -> u64 {
+    match kind {
+        I1 | UI1 => 1,
+        I2 | UI2 | BOOL => 2,
+        I4 | UI4 | R4 | ERROR | INT | UINT => 4,
+        I8 | UI8 | R8 | CY | DATE | BSTR | DISPATCH | UNKNOWN => 8,
+        DECIMAL => 16,
+        VARIANT => 24,
+        _ => 0,
+    }
+}
+fn signed_to(v: u64, size: u64) -> u64 { match size { 1 => if v & 0x80 != 0 { v | 0xFFFFFFFFFFFFFF00 } else { v & 0xFF }, 2 => if v & 0x8000 != 0 { v | 0xFFFFFFFFFFFF0000 } else { v & 0xFFFF }, 4 => signed32(v), _ => v } }
+fn is_signed(kind: u64) -> bool { match kind { I1 | I2 | I4 | I8 | INT | BOOL | CY => true, _ => false } }
+/// The numbers of a type's bits as a register has them: extended by their sign, or by zeros.
+pub fn tidy(kind: u64, bits: u64) -> u64 {
+    let n = size_of(kind);
+    if is_signed(kind) { signed_to(bits, n) } else { match n { 1 => bits & 0xFF, 2 => bits & 0xFFFF, 4 => bits & 0xFFFFFFFF, _ => bits } }
+}
+pub fn real(kind: u64, bits: u64) -> f64 { if kind == R4 { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) } }
+
+/// A whole number of a sign and a size in a type, or that it is too great.
+fn whole(kind: u64, negative: bool, size: u64) -> Result<Value, u64> {
+    let (below, above) = match kind {
+        I1 => (0x80u64, 0x7Fu64),
+        I2 => (0x8000, 0x7FFF),
+        I4 | INT => (0x80000000, 0x7FFFFFFF),
+        I8 => (1 << 63, 0x7FFFFFFFFFFFFFFF),
+        UI1 => (0, 0xFF),
+        UI2 => (0, 0xFFFF),
+        UI4 | UINT => (0, 0xFFFFFFFF),
+        _ => (0, 0xFFFFFFFFFFFFFFFF),
+    };
+    if size > if negative { below } else { above } { return Err(OVERFLOW); }
+    Ok(value(kind, if negative { minus(size) } else { size }))
+}
+/// A double's nearest whole number, half to even, as its sign and size.
+fn whole_real(v: f64) -> Result<(bool, u64), u64> {
+    let n = v < 0.0;
+    let m = if n { 0.0 - v } else { v };
+    if !(m < 18446744073709551616.0) { return Err(OVERFLOW); }
+    let w = m as u64;
+    let rest = m - (w as f64);
+    let w = if rest > 0.5 || (rest == 0.5 && w & 1 == 1) { w + 1 } else { w };
+    Ok((n && w != 0, w))
+}
+fn is_whole(kind: u64) -> bool { match kind { I1 | I2 | I4 | I8 | INT | UI1 | UI2 | UI4 | UI8 | UINT => true, _ => false } }
+fn size_and_sign(v: Value) -> (bool, u64) { let b = tidy(v.kind, v.bits); if is_signed(v.kind) && negative(b) { (true, minus(b)) } else { (false, b) } }
+/// Any number as a double.
+pub fn as_real(v: Value) -> f64 {
+    match v.kind {
+        R4 | R8 | DATE => real(v.kind, v.bits),
+        CY => (v.bits as i64 as f64) / 10000.0,
+        DECIMAL => decimal::to_real(v.dec),
+        _ => { let (n, m) = size_and_sign(v); if n { 0.0 - (m as f64) } else { m as f64 } }
+    }
+}
+/// Any number as a DECIMAL.
+pub fn as_dec(v: Value) -> Result<Dec, u64> {
+    match v.kind {
+        R4 => decimal::of_real(real(R4, v.bits), 7).ok_or(OVERFLOW),
+        R8 | DATE => decimal::of_real(real(R8, v.bits), 15).ok_or(OVERFLOW),
+        CY => Ok(decimal::short(decimal::of_currency(v.bits))),
+        DECIMAL => Ok(v.dec),
+        _ => { let (n, m) = size_and_sign(v); Ok(if n { decimal::of_signed(minus(m)) } else { decimal::of_unsigned(m) }) }
+    }
+}
+/// A CY from a double: ten-thousandths, half to even.
+fn currency(v: f64) -> Result<u64, u64> {
+    let (n, m) = whole_real(v * 10000.0)?;
+    if m > if n { 1 << 63 } else { 0x7FFFFFFFFFFFFFFF } { return Err(OVERFLOW); }
+    Ok(if n { minus(m) } else { m })
+}
+/// The days that a DATE may have: 1 January 100 to 31 December 9999.
+pub fn date_in_range(v: f64) -> bool { v > -657435.0 && v < 2958466.0 }
+
+/// A number, a date or a truth value as another type of these.
+pub fn number(v: Value, to: u64) -> Result<Value, u64> {
+    if v.kind == to { return Ok(value_of(v, tidy(to, v.bits))); }
+    if is_whole(to) {
+        if v.kind == CY || v.kind == DECIMAL {
+            let d = if v.kind == CY { decimal::of_currency(v.bits) } else { v.dec };
+            let Some((n, m)) = decimal::to_whole(d) else { return Err(OVERFLOW); };
+            return whole(to, n, m);
+        }
+        let (n, m) = if v.kind == R4 || v.kind == R8 || v.kind == DATE { whole_real(real(v.kind, v.bits))? } else { size_and_sign(v) };
+        return whole(to, n, m);
+    }
+    match to {
+        BOOL => {
+            let is_zero = match v.kind { R4 | R8 | DATE => real(v.kind, v.bits) == 0.0, DECIMAL => decimal::zero(v.dec), _ => tidy(v.kind, v.bits) == 0 };
+            Ok(value(BOOL, if is_zero { 0 } else { 0xFFFFFFFFFFFFFFFF }))
+        }
+        R4 => {
+            let r = as_real(v);
+            if r > 3.4028235677973366e38 || r < -3.4028235677973366e38 { return Err(OVERFLOW); }
+            Ok(value(R4, (r as f32).to_bits() as u64))
+        }
+        R8 => Ok(value(R8, if v.kind == R4 { widen_float(v.bits) } else { as_real(v).to_bits() })),
+        DATE => { let r = as_real(v); if date_in_range(r) { Ok(value(DATE, r.to_bits())) } else { Err(OVERFLOW) } }
+        CY => {
+            if v.kind == R4 || v.kind == R8 || v.kind == DATE { return Ok(value(CY, currency(real(v.kind, v.bits))?)); }
+            let Some(c) = decimal::to_currency(as_dec(v)?) else { return Err(OVERFLOW); };
+            Ok(value(CY, c))
+        }
+        DECIMAL => Ok(dec_value(as_dec(v)?)),
+        ERROR => Err(MISMATCH),
+        _ => Err(BAD_TYPE),
+    }
+}
+fn value_of(v: Value, bits: u64) -> Value { Value { kind: v.kind, bits, dec: v.dec } }
+fn widen_float(bits: u64) -> u64 { (f32::from_bits(bits as u32) as f64).to_bits() }
+
+// Texts as numbers.
+
+/// What a text says as a number: its digits, a byte's value each, the power of ten that they are times, its sign,
+/// and for &H and &O its bits.
+pub struct Parsed { pub digits: u64, pub count: u64, pub exponent: u64, pub negative: bool, pub bits: Option<u64> }
+
+fn space(u: u64) -> bool { (u >= 9 && u <= 13) || u == 32 || u == 0xA0 }
+fn digit(u: u64) -> bool { u >= 48 && u <= 57 }
+fn based(w: Wide) -> Option<u64> {
+    let letter = w.get(1) | 32;
+    let shift = if letter == 104 { 4u32 } else if letter == 111 { 3 } else { return None; };
+    let (mut v, mut i) = (0u64, 2u64);
+    while i < w.count {
+        let u = w.get(i);
+        let d = if digit(u) { u - 48 } else if (u | 32) >= 97 && (u | 32) <= 102 { (u | 32) - 87 } else { return None; };
+        if d >> shift != 0 || v >> (64 - shift) != 0 { return None; }
+        v = (v << shift) | d;
+        i += 1;
+    }
+    if i == 2 { None } else { Some(v) }
+}
+/// Reads a number as people write it: spaces, a sign before or after, parentheses for a minus, a dollar sign,
+/// thousands' commas, a point and an exponent. None if the text is something else.
+pub fn parse_number<S: Sys>(s: &S, w: Wide) -> Option<Parsed> {
+    let (mut a, mut b) = (0u64, w.count);
+    while a < b && space(w.get(a)) { a += 1; }
+    while b > a && space(w.get(b - 1)) { b -= 1; }
+    let w = w.from(a).first(b - a);
+    if w.count == 0 { return None; }
+    if w.get(0) == 38 { return match based(w) { Some(v) => Some(Parsed { digits: 0, count: 0, exponent: 0, negative: false, bits: Some(v) }), None => None }; }
+    let digits = scratch(s, w.count + 1);
+    let (mut i, mut n, mut exponent) = (0u64, 0u64, 0i64);
+    let (mut sign, mut minus_sign, mut paren, mut money, mut any, mut point) = (false, false, false, false, false, false);
+    while i < w.count {
+        let u = w.get(i);
+        if (u == 43 || u == 45) && !sign && !paren { sign = true; minus_sign = u == 45; }
+        else if u == 40 && !paren && !sign { paren = true; }
+        else if u == 36 && !money { money = true; }
+        else if !space(u) { break; }
+        i += 1;
+    }
+    while i < w.count {
+        let u = w.get(i);
+        if digit(u) {
+            any = true;
+            if u != 48 || n != 0 { poke8(digits + n, u - 48); n += 1; }
+            if point { exponent -= 1; }
+        } else if u == 46 && !point { point = true; }
+        else if u != 44 || point || !any { break; }
+        i += 1;
+    }
+    if !any { return None; }
+    if (w.get(i) | 32) == 101 {
+        let mut j = i + 1;
+        let down = w.get(j) == 45;
+        if down || w.get(j) == 43 { j += 1; }
+        if !digit(w.get(j)) { return None; }
+        let mut e = 0i64;
+        while digit(w.get(j)) { if e < 100000 { e = e * 10 + (w.get(j) - 48) as i64; } j += 1; }
+        exponent += if down { 0 - e } else { e };
+        i = j;
+    }
+    let mut closed = false;
+    while i < w.count {
+        let u = w.get(i);
+        if (u == 43 || u == 45) && !sign && !paren { sign = true; minus_sign = u == 45; }
+        else if u == 41 && paren && !closed { closed = true; }
+        else if u == 36 && !money { money = true; }
+        else if !space(u) { return None; }
+        i += 1;
+    }
+    if paren != closed { return None; }
+    while n > 0 && peek8(digits + n - 1) == 0 { n -= 1; exponent += 1; }
+    if n == 0 { exponent = 0; }
+    Some(Parsed { digits, count: n, exponent: exponent as u64, negative: minus_sign || paren, bits: None })
+}
+/// The digits as the double nearest.
+pub fn parsed_real<S: Sys>(s: &S, p: &Parsed) -> f64 {
+    if let Some(v) = p.bits { return v as i64 as f64; }
+    let mut b = Buffer::new(s);
+    if p.negative { b.byte(45); }
+    if p.count == 0 { b.byte(48); }
+    for i in 0..p.count { b.byte(48 + peek8(p.digits + i)); }
+    b.byte(101);
+    if negative(p.exponent) { b.byte(45); b.number(minus(p.exponent), false); } else { b.number(p.exponent, false); }
+    let at = b.ended();
+    f64::from_bits(s.parse(at, false).0)
+}
+/// The value of a type that a text has.
+pub fn from_text<S: Sys>(s: &S, w: Wide, to: u64) -> Result<Value, u64> {
+    if to == BOOL {
+        if same_word(w, b"true") || same_word(w, b"#true#") { return Ok(value(BOOL, 0xFFFFFFFFFFFFFFFF)); }
+        if same_word(w, b"false") || same_word(w, b"#false#") { return Ok(value(BOOL, 0)); }
+    }
+    if to == DATE {
+        if let Some(d) = crate::vardate::parse(s, w, 0) { return Ok(value(DATE, d.to_bits())); }
+    }
+    let Some(p) = parse_number(s, w) else { return Err(MISMATCH); };
+    if let Some(v) = p.bits {
+        // A hexadecimal number is the bits of the type that it fits in.
+        let n = size_of(to);
+        if is_whole(to) && n < 8 && v >> ((8 * n) as u32) != 0 { return Err(OVERFLOW); }
+        return if is_whole(to) { Ok(value(to, tidy(to, v))) } else { number(value(if v >> 32 == 0 { I4 } else { I8 }, v), to) };
+    }
+    match to {
+        R4 | R8 | DATE | BOOL => {
+            let r = parsed_real(s, &p);
+            if r - r != 0.0 { return Err(OVERFLOW); }
+            number(value(R8, r.to_bits()), to)
+        }
+        _ => { let Some(d) = decimal::of_digits(p.digits, p.count, p.exponent, p.negative) else { return Err(OVERFLOW); }; number(dec_value(d), to) }
+    }
+}
+pub fn same_word(w: Wide, text: &[u8]) -> bool {
+    if w.count != text.len() as u64 { return false; }
+    for i in 0..w.count { if crate::own::lower(w.get(i)) != text[i as usize] as u64 { return false; } }
+    true
+}
+
+// Numbers as texts.
+
+/// A DECIMAL with its point, without zeros at its end.
+pub fn put_dec<S: Sys>(s: &S, b: &mut Buffer<S>, d: Dec) {
+    let d = decimal::short(d);
+    let at = scratch(s, 40);
+    let n = decimal::digits(d, at);
+    if n == 0 { b.unit(48); return; }
+    if d.negative { b.unit(45); }
+    if n <= d.scale { b.unit(48); b.unit(46); for _ in n..d.scale { b.unit(48); } for i in 0..n { b.unit(peek8(at + i)); } return; }
+    for i in 0..n { if i == n - d.scale { b.unit(46); } b.unit(peek8(at + i)); }
+}
+/// A double by its first 15 digits, or a float by 7, with an exponent when it has more places than those.
+fn put_real<S: Sys>(s: &S, b: &mut Buffer<S>, v: f64, digits: u64) {
+    if v == 0.0 { b.unit(48); return; }
+    if v != v { b.ascii(b"nan"); return; }
+    if v - v != 0.0 { b.ascii(if v < 0.0 { b"-inf" } else { b"inf" }); return; }
+    let at = scratch(s, 64);
+    // G.
+    let n = s.digits(at, 64, 71, digits, v.to_bits());
+    for i in 0..n { b.unit(peek8(at + i)); }
+}
+/// A value's text in `b`, or why it has none. VT_BOOL is -1 or 0 unless `words`.
+pub fn put_value<S: Sys>(s: &S, b: &mut Buffer<S>, v: Value, words: bool, flags: u64) -> Result<(), u64> {
+    match v.kind {
+        R4 => put_real(s, b, real(R4, v.bits), 7),
+        R8 => put_real(s, b, real(R8, v.bits), 15),
+        CY => put_dec(s, b, decimal::of_currency(v.bits)),
+        DECIMAL => put_dec(s, b, v.dec),
+        DATE => { if !crate::vardate::put(b, real(DATE, v.bits), flags) { return Err(E_INVALIDARG); } }
+        BOOL => if words { if v.bits & 0xFFFF == 0 { b.ascii(b"False"); } else { b.ascii(b"True"); } } else if v.bits & 0xFFFF == 0 { b.unit(48); } else { b.ascii(b"-1"); },
+        _ => {
+            if !is_whole(v.kind) { return Err(MISMATCH); }
+            let (n, m) = size_and_sign(v);
+            if n { b.unit(45); }
+            b.number(m, true);
+        }
+    }
+    Ok(())
+}
+/// A new BSTR of a text of the runtime's.
+pub fn new_bstr<S: Sys>(s: &S, w: Wide) -> Answer {
+    let r = SysAllocStringLen(s, 0, w.count)?;
+    if r != 0 { crate::own::copy(r, w.at, 2 * w.count); }
+    Ok(r)
+}
+/// A text of the program's, a BSTR or any with a zero after it. 0 is empty.
+pub fn bstr_text<S: Sys>(s: &S, b: u64) -> Result<Wide, Fault> { if b == 0 { Ok(Wide { at: 0, count: 0 }) } else { s.units(b, SysStringLen(s, b)?) } }
+
+// Variants in memory.
+
+/// The value of a type at a place of the program's; for a DECIMAL that breaks its rules, an error.
+pub fn load<S: Sys>(s: &S, kind: u64, at: u64) -> Result<Result<Value, u64>, Fault> {
+    let v = match size_of(kind) {
+        1 => s.r8(at)?,
+        2 => s.r16(at)?,
+        4 => s.r32(at)?,
+        8 => s.r64(at)?,
+        16 => return Ok(match decimal::load(s.span(at, 16, READ)?) { Some(d) => Ok(dec_value(d)), None => Err(E_INVALIDARG) }),
+        _ => return Ok(Err(BAD_TYPE)),
+    };
+    Ok(Ok(value(kind, tidy(kind, v))))
+}
+/// Writes a value to a place of its type.
+pub fn save<S: Sys>(s: &S, v: Value, at: u64) -> Result<(), Fault> {
+    match size_of(v.kind) {
+        1 => s.w8(at, v.bits),
+        2 => s.w16(at, v.bits),
+        4 => s.w32(at, v.bits),
+        8 => s.w64(at, v.bits),
+        _ => { decimal::save(s.span(at, 16, WRITE)?, v.dec); Ok(()) }
+    }
+}
+/// Makes a VARIANT of a value; what was there is not cleared.
+pub fn put<S: Sys>(s: &S, to: u64, v: Value) -> Result<(), Fault> {
+    if v.kind == DECIMAL { save(s, v, to)?; return s.w16(to, DECIMAL); }
+    s.w64(to, v.kind)?;
+    save(s, v, to + 8)
+}
+/// Where a VARIANT has its value, and the value's type: behind a pointer with VT_BYREF, and through a VARIANT*.
+pub fn inside<S: Sys>(s: &S, v: u64) -> Result<(u64, u64), Fault> {
+    let kind = s.r16(v)?;
+    if kind == (BYREF | VARIANT) {
+        let p = s.r64(v + 8)?;
+        let k = s.r16(p)?;
+        // One of these leads no further.
+        if k == (BYREF | VARIANT) { return Ok((k, p)); }
+        return inside(s, p);
+    }
+    if kind & BYREF != 0 { return Ok((kind & !BYREF, s.r64(v + 8)?)); }
+    Ok((kind, if kind == DECIMAL { v } else { v + 8 }))
+}
+/// IDispatch's value, its member DISPID_VALUE, into a VARIANT of the program's that is empty.
+pub fn default_of<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if o == 0 { return Ok(MISMATCH); }
+    // GUID_NULL, and DISPPARAMS with nothing.
+    let r = room(s, 48);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 48)?;
+    // DISPATCH_PROPERTYGET.
+    let done = invoke(s, o, 6, &[0, r, 0x409, 2, r + 16, to, 0, 0])?;
+    free(s, r);
+    Ok(done)
+}
+/// The value that a VARIANT has as a type, without a text: a text's own is in the second part.
+pub fn simple<S: Sys>(s: &S, v: u64) -> Result<Result<Value, u64>, Fault> {
+    let (kind, at) = inside(s, v)?;
+    if kind == EMPTY { return Ok(Ok(value(I4, 0))); }
+    if kind == NULL { return Ok(Err(MISMATCH)); }
+    if kind & ARRAY != 0 { return Ok(Err(MISMATCH)); }
+    load(s, kind, at)
+}
+
+pub fn VariantInit<S: Sys>(s: &S, v: u64) -> Answer { s.w64(v, 0)?; Ok(0) }
+/// The types that a VARIANT may have.
+fn allowed(kind: u64) -> bool {
+    let of = kind & 0xFFF;
+    if kind & !(0xFFF | ARRAY | BYREF) != 0 { return false; }
+    if of == RECORD { return true; }
+    if of < 2 { return kind == of; }
+    if of == VARIANT { return kind != VARIANT; }
+    of == 15 || size_of(of) != 0 || (of < 24 && of != 15)
+}
+pub fn VariantClear<S: Sys>(s: &S, v: u64) -> Answer {
+    if v == 0 { return Ok(E_INVALIDARG); }
+    let kind = s.r16(v)?;
+    s.span(v, 8, WRITE)?;
+    if !allowed(kind) { return Ok(BAD_TYPE); }
+    if kind & BYREF == 0 {
+        let p = if kind >= 2 { s.r64(v + 8)? } else { 0 };
+        if kind & ARRAY != 0 {
+            let done = crate::safearray::SafeArrayDestroy(s, p)?;
+            if failed(done) { return Ok(done); }
+        } else if kind == BSTR { SysFreeString(s, p)?; }
+        else if kind == DISPATCH || kind == UNKNOWN { s.w16(v, 0)?; release(s, p)?; }
+        else if kind == RECORD { crate::safearray::clear_record(s, s.r64(v + 16)?, p)?; }
+    }
+    s.w16(v, 0)?;
+    Ok(S_OK)
+}
+/// Makes the VARIANT at `to`, whose own value is gone, a copy of a value of a type.
+fn copy_value<S: Sys>(s: &S, to: u64, kind: u64, at: u64, record: u64) -> Answer {
+    if kind & ARRAY != 0 {
+        s.w64(to + 8, 0)?;
+        let done = crate::safearray::SafeArrayCopy(s, s.r64(at)?, to + 8)?;
+        if !failed(done) { s.w16(to, kind)?; }
+        return Ok(done);
+    }
+    match kind {
+        EMPTY | NULL => {}
+        BSTR => {
+            let b = s.r64(at)?;
+            let c = if b == 0 { 0 } else { SysAllocStringByteLen(s, b, SysStringByteLen(s, b)?)? };
+            if b != 0 && c == 0 { return Ok(E_OUTOFMEMORY); }
+            s.w64(to + 8, c)?;
+        }
+        DISPATCH | UNKNOWN => { let o = s.r64(at)?; add_ref(s, o)?; s.w64(to + 8, o)?; }
+        RECORD => {
+            let done = crate::safearray::copy_record(s, record, at, to)?;
+            if failed(done) { return Ok(done); }
+        }
+        DECIMAL => { let (a, b) = (s.r64(at)?, s.r64(at + 8)?); s.w64(to, a)?; s.w64(to + 8, b)?; }
+        _ => {
+            let v = match load(s, kind, at)? { Ok(v) => v, Err(e) => return Ok(e) };
+            s.w64(to + 8, 0)?;
+            save(s, v, to + 8)?;
+        }
+    }
+    s.w16(to, kind)?;
+    Ok(S_OK)
+}
+pub fn VariantCopy<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(E_INVALIDARG); }
+    if to == from { return Ok(S_OK); }
+    let kind = s.r16(from)?;
+    if !allowed(kind) { return Ok(BAD_TYPE); }
+    s.span(from, 24, READ)?;
+    let done = VariantClear(s, to)?;
+    if failed(done) { return Ok(done); }
+    if kind & BYREF != 0 { let p = s.span(from, 24, READ)?; s.give(to, p, 24)?; return Ok(S_OK); }
+    copy_value(s, to, kind, if kind == DECIMAL { from } else { from + 8 }, s.r64(from + 16)?)
+}
+/// A copy with what VT_BYREF leads to.
+pub fn VariantCopyInd<S: Sys>(s: &S, to: u64, from: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(E_INVALIDARG); }
+    let kind = s.r16(from)?;
+    if !allowed(kind) { return Ok(BAD_TYPE); }
+    if kind & BYREF == 0 { return VariantCopy(s, to, from); }
+    let (of, at) = inside(s, from)?;
+    if of & BYREF != 0 { return Ok(E_INVALIDARG); }
+    // The value may be in the VARIANT itself, or be what its pointer leads to: a copy comes first.
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let owner = if of == RECORD { s.r64(from + 16)? } else { 0 };
+    let mut done = if of == VARIANT { VariantCopy(s, r, at)? } else { copy_value(s, r, of, if of == RECORD { from + 8 } else { at }, owner)? };
+    if !failed(done) { done = VariantClear(s, to)?; }
+    if !failed(done) { let p = s.span(r, 24, READ)?; s.give(to, p, 24)?; } else { VariantClear(s, r)?; }
+    free(s, r);
+    Ok(done)
+}
+/// A value of a type at a place as another type, into a VARIANT of the program's that is empty.
+fn change<S: Sys>(s: &S, to: u64, kind: u64, at: u64, target: u64, flags: u64) -> Answer {
+    if kind == target { return copy_value(s, to, kind, at, 0); }
+    if kind & ARRAY != 0 || target & ARRAY != 0 {
+        // Bytes and a text of the same bytes.
+        if kind == (ARRAY | UI1) && target == BSTR { let done = crate::safearray::BstrFromVector(s, s.r64(at)?, to + 8)?; if !failed(done) { s.w16(to, BSTR)?; } return Ok(done); }
+        if kind == BSTR && target == (ARRAY | UI1) { let done = crate::safearray::VectorFromBstr(s, s.r64(at)?, to + 8)?; if !failed(done) { s.w16(to, target)?; } return Ok(done); }
+        return Ok(MISMATCH);
+    }
+    if target == NULL || kind == NULL { return Ok(MISMATCH); }
+    if target == EMPTY { s.w64(to, 0)?; return Ok(S_OK); }
+    if kind == DISPATCH || kind == UNKNOWN { return change_object(s, to, kind, s.r64(at)?, target, flags); }
+    if target == DISPATCH || target == UNKNOWN || target == VARIANT || target == ERROR { return Ok(MISMATCH); }
+    if size_of(target) == 0 { return Ok(BAD_TYPE); }
+    if kind == EMPTY {
+        if target == BSTR { let b = SysAllocStringLen(s, 0, 0)?; s.w64(to + 8, b)?; s.w16(to, BSTR)?; return Ok(if b == 0 { E_OUTOFMEMORY } else { S_OK }); }
+        let v = match number(value(I4, 0), target) { Ok(v) => v, Err(e) => return Ok(e) };
+        put(s, to, v)?;
+        return Ok(S_OK);
+    }
+    if kind == ERROR || kind == RECORD { return Ok(MISMATCH); }
+    if kind == BSTR {
+        let w = bstr_text(s, s.r64(at)?)?;
+        return Ok(match from_text(s, w, target) { Ok(v) => { put(s, to, v)?; S_OK } Err(e) => e });
+    }
+    let v = match load(s, kind, at)? { Ok(v) => v, Err(e) => return Ok(e) };
+    if target == BSTR {
+        let mut b = Buffer::new(s);
+        if let Err(e) = put_value(s, &mut b, v, flags & (ALPHA_BOOL | 0x10) != 0, 0) { return Ok(e); }
+        let w = b.done();
+        let t = new_bstr(s, w)?;
+        s.w64(to + 8, t)?;
+        s.w16(to, BSTR)?;
+        return Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK });
+    }
+    Ok(match number(v, target) { Ok(v) => { put(s, to, v)?; S_OK } Err(e) => e })
+}
+fn change_object<S: Sys>(s: &S, to: u64, kind: u64, o: u64, target: u64, flags: u64) -> Answer {
+    if target == UNKNOWN || target == DISPATCH {
+        let p = query(s, o, if target == UNKNOWN { IUNKNOWN } else { (0x20400, C0) })?;
+        if p == 0 && o != 0 { return Ok(if target == DISPATCH { E_NOINTERFACE } else { MISMATCH }); }
+        s.w64(to + 8, p)?;
+        s.w16(to, target)?;
+        return Ok(S_OK);
+    }
+    if kind == UNKNOWN || flags & NO_VALUE_PROP != 0 { return Ok(MISMATCH); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let mut done = default_of(s, o, r)?;
+    if !failed(done) {
+        let (k, at) = inside(s, r)?;
+        // An object's value that is an object again is asked no further.
+        done = if k == DISPATCH || k == UNKNOWN { MISMATCH } else { change(s, to, k, at, target, flags)? };
+        VariantClear(s, r)?;
+    }
+    free(s, r);
+    Ok(done)
+}
+pub fn VariantChangeTypeEx<S: Sys>(s: &S, to: u64, from: u64, _locale: u64, flags: u64, target: u64) -> Answer {
+    if to == 0 || from == 0 { return Ok(E_INVALIDARG); }
+    let target = target & 0xFFFF;
+    if target & BYREF != 0 || !allowed(s.r16(from)?) || !allowed(target) { return Ok(BAD_TYPE); }
+    let (kind, at) = inside(s, from)?;
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let mut done = change(s, r, kind, at, target, flags & 0xFFFF)?;
+    // Only a conversion that went well touches the target.
+    if !failed(done) { done = VariantClear(s, to)?; }
+    if !failed(done) { let p = s.span(r, 24, READ)?; s.give(to, p, 24)?; } else { VariantClear(s, r)?; }
+    free(s, r);
+    Ok(done)
+}
+pub fn VariantChangeType<S: Sys>(s: &S, to: u64, from: u64, flags: u64, target: u64) -> Answer { VariantChangeTypeEx(s, to, from, 0x400, flags, target) }
+
+// For `varconv`.
+
+/// A number into a place of a type.
+pub fn give_number<S: Sys>(s: &S, v: Value, target: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    Ok(match number(v, target) { Ok(v) => { save(s, v, to)?; S_OK } Err(e) => e })
+}
+/// A text into one.
+pub fn give_text<S: Sys>(s: &S, text: u64, target: u64, flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    if text == 0 { return Ok(MISMATCH); }
+    let w = s.wide(text)?;
+    if target == DATE && flags & 0xFFFFFFFF != 0 {
+        if let Some(d) = crate::vardate::parse(s, w, flags) { s.w64(to, d.to_bits())?; return Ok(S_OK); }
+    }
+    Ok(match from_text(s, w, target) { Ok(v) => { save(s, v, to)?; S_OK } Err(e) => e })
+}
+/// An object's value.
+pub fn give_object<S: Sys>(s: &S, o: u64, target: u64, to: u64) -> Answer {
+    if to == 0 || o == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let done = change_object(s, r, DISPATCH, o, target, 0)?;
+    if !failed(done) {
+        if target == BSTR { let b = s.r64(r + 8)?; s.w64(to, b)?; }
+        else { let at = if target == DECIMAL { r } else { r + 8 }; if let Ok(v) = load(s, target, at)? { save(s, v, to)?; } }
+    }
+    free(s, r);
+    Ok(done)
+}
+/// A number's text as a new BSTR.
+pub fn give_bstr<S: Sys>(s: &S, v: Value, flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let mut b = Buffer::new(s);
+    if let Err(e) = put_value(s, &mut b, v, true, flags) { return Ok(e); }
+    let w = b.done();
+    let t = new_bstr(s, w)?;
+    s.w64(to, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// A DECIMAL behind a pointer.
+pub fn dec_at<S: Sys>(s: &S, at: u64) -> Result<Result<Value, u64>, Fault> { if at == 0 { return Ok(Err(E_INVALIDARG)); } load(s, DECIMAL, at) }

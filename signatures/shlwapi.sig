@@ -121,9 +121,24 @@ SHSetValueW i32(ptr,ptr,ptr,ptr,ptr,ptr) implemented
 SHDeleteKeyW i32(ptr,ptr) implemented
 SHDeleteValueW i32(ptr,ptr,ptr) implemented
 SHAutoComplete i32(ptr,ptr) partial
-IsOS i32(ptr) implemented
+IsOS i32(ptr) @437 implemented
 AssocQueryStringW i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
 AssocQueryStringA i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
 ColorRGBToHLS void(ptr,ptr,ptr,ptr) implemented
 ColorHLSToRGB u32(ptr,ptr,ptr) implemented
 ColorAdjustLuma u32(ptr,ptr,ptr) implemented
+
+module shell_more shlwapi
+QISearch i32(ptr,ptr,ptr,ptr) @219 implemented
+PathGetCharTypeW u32(u16) implemented
+PathGetCharTypeA u32(u8) implemented
+UrlEscapeW i32(wstr,ptr,ptr,u32) implemented
+UrlEscapeA i32(str,ptr,ptr,u32) implemented
+UrlUnescapeW i32(wstr,ptr,ptr,u32) implemented
+UrlUnescapeA i32(str,ptr,ptr,u32) implemented
+
+module shell_com shlwapi
+SHCreateMemStream ptr(ptr,u32) @12 implemented
+SHCreateStreamOnFileW i32(wstr,u32,ptr) partial
+SHCreateStreamOnFileA i32(str,u32,ptr) partial
+SHCreateStreamOnFileEx i32(wstr,u32,u32,bool,ptr,ptr) partial

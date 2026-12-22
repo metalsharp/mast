@@ -1,0 +1,264 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernelbase's PathCch functions: work on paths in buffers whose size the program tells. They give an HRESULT.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide};
+use crate::state::*;
+
+const S_FALSE: u64 = 1;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const TOO_LONG: u64 = 0x800700CE;
+const SMALL_BUFFER: u64 = 0x8007007A;
+/// PATHCCH_MAX_CCH.
+const LONGEST: u64 = 0x8000;
+
+// PATHCCH_ALLOW_LONG_PATHS, PATHCCH_DO_NOT_NORMALIZE_SEGMENTS, PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH and
+// PATHCCH_ENSURE_TRAILING_SLASH.
+const LONG_PATHS: u64 = 1;
+const NO_SEGMENTS: u64 = 8;
+const EXTENDED: u64 = 0x10;
+const TRAILING: u64 = 0x20;
+
+fn letter(c: u64) -> bool { let c = c | 32; c >= 97 && c <= 122 }
+fn drive(w: Wide) -> bool { w.count >= 2 && letter(w.get(0)) && w.get(1) == 58 }
+/// The units of `\\?\`, or of `\\?\UNC\` with whether it is that.
+fn prefix(w: Wide) -> (u64, bool) {
+    if w.starts(b"\\\\?\\UNC\\") { return (8, true); }
+    if w.starts(b"\\\\?\\") && (drive(w.from(4)) || w.from(4).starts(b"Volume{")) { return (4, false); }
+    (0, false)
+}
+/// The units of `server\share\` or as much of it as there is.
+fn share(w: Wide) -> u64 {
+    let server = w.find(92);
+    if server == w.count { return w.count; }
+    let rest = w.from(server + 1);
+    let name = rest.find(92);
+    server + 1 + name + if name < rest.count { 1 } else { 0 }
+}
+/// The units of a path's root with its backslash, or 0 if it has none: `\`, `C:`, `C:\`, `\\server\share\`,
+/// `\\?\C:\`, `\\?\UNC\server\share\` and `\\?\Volume{…}\`.
+fn root(w: Wide) -> u64 {
+    let (p, unc) = prefix(w);
+    if unc { return p + share(w.from(p)); }
+    let rest = w.from(p);
+    if drive(rest) { return p + 2 + if rest.count > 2 && rest.get(2) == 92 { 1 } else { 0 }; }
+    if p != 0 { let n = rest.find(92); return p + n + if n < rest.count { 1 } else { 0 }; }
+    if w.count > 0 && w.get(0) == 92 { if w.count > 1 && w.get(1) == 92 { return 2 + share(w.from(2)); } return 1; }
+    0
+}
+
+/// The program's path in a buffer of `room` units, or an error if it has no end there.
+fn held<S: Sys>(s: &S, at: u64, room: u64) -> Result<Result<Wide, u64>, Fault> {
+    if at == 0 || room == 0 || room > LONGEST { return Ok(Err(E_INVALIDARG)); }
+    let w = s.wide(at)?;
+    Ok(if w.count >= room { Err(E_INVALIDARG) } else { Ok(w) })
+}
+fn give<S: Sys>(s: &S, to: u64, room: u64, w: Wide) -> Answer {
+    if w.count >= room { s.w16(to, 0)?; return Ok(SMALL_BUFFER); }
+    s.give_wide(to, w)?;
+    Ok(0)
+}
+
+/// A path without `.` and `..`, with what the flags ask.
+fn canonical<S: Sys>(s: &S, w: Wide, flags: u64) -> Result<Wide, u64> {
+    let mut b = Buffer::new(s);
+    let (p, unc) = prefix(w);
+    let volume = p == 4 && w.from(4).starts(b"Volume{");
+    // The path without its prefix, and whether it is of a share.
+    let (rest, shared) = if p != 0 && !volume { (w.from(p), unc) } else if p == 0 && w.starts(b"\\\\") && w.get(2) != 63 && w.get(2) != 46 { (w.from(2), true) } else { (w, false) };
+    // The prefix of a long path goes where the path is short enough without it, and comes where it is asked for.
+    let long = p != 0 && w.count - p >= 260;
+    if !volume && (long || flags & EXTENDED != 0) && (shared || (drive(rest) && rest.get(2) == 92)) { b.ascii(if shared { b"\\\\?\\UNC\\" } else { b"\\\\?\\" }); } else if shared { b.ascii(b"\\\\"); }
+    let r = if shared { share(rest) } else { root(rest) };
+    b.wide(rest.first(r));
+    let floor = b.size;
+    let mut at = r;
+    if flags & NO_SEGMENTS != 0 { b.wide(rest.from(r)); at = rest.count; }
+    while at < rest.count {
+        let n = rest.from(at).find(92);
+        let part = rest.from(at).first(n);
+        let more = at + n < rest.count;
+        at += n + 1;
+        if part.is(b".") { if !more && b.size > floor { b.size -= 2; } continue; }
+        if part.is(b"..") {
+            // Back to the backslash before the last segment, which goes too, unless it is the root's.
+            if b.size > floor { b.size -= 2; }
+            while b.size > floor && peek16(b.at + b.size - 2) != 92 { b.size -= 2; }
+            if !more && b.size > floor { b.size -= 2; }
+            continue;
+        }
+        // Dots at the end of the last segment go.
+        let mut left = part;
+        if !more { while left.count != 0 && left.get(left.count - 1) == 46 { left = left.first(left.count - 1); } }
+        b.wide(left);
+        if more { b.unit(92); }
+    }
+    if b.size == 0 { b.unit(92); }
+    let mut w = b.done();
+    if flags & TRAILING != 0 && w.get(w.count - 1) != 92 { let mut t = Buffer::new(s); t.wide(w); t.unit(92); w = t.done(); }
+    if w.count >= LONGEST || (w.count >= 260 && flags & 3 == 0) { return Err(TOO_LONG); }
+    Ok(w)
+}
+pub fn PathCchCanonicalizeEx<S: Sys>(s: &S, to: u64, room: u64, from: u64, flags: u64) -> Answer {
+    if to == 0 || room == 0 || from == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(from)?;
+    match canonical(s, w, flags) { Ok(w) => give(s, to, room, w), Err(e) => { s.w16(to, 0)?; Ok(e) } }
+}
+pub fn PathCchCanonicalize<S: Sys>(s: &S, to: u64, room: u64, from: u64) -> Answer { PathCchCanonicalizeEx(s, to, room, from, 0) }
+
+/// Two paths as one: the second alone if it is whole, after the first's root if it begins with one backslash, and
+/// else after the first.
+fn combined<S: Sys>(s: &S, a: Wide, b: Wide) -> Wide {
+    if a.count == 0 || drive(b) || b.starts(b"\\\\") { return b; }
+    if b.count == 0 { return a; }
+    let mut t = Buffer::new(s);
+    if b.get(0) == 92 {
+        let r = a.first(root(a));
+        t.wide(if r.count != 0 && r.get(r.count - 1) == 92 { r.first(r.count - 1) } else { r });
+        t.wide(b);
+        return t.done();
+    }
+    t.wide(a);
+    if a.get(a.count - 1) != 92 { t.unit(92); }
+    t.wide(b);
+    t.done()
+}
+fn both<S: Sys>(s: &S, a: u64, b: u64) -> Result<Wide, Fault> { let x = crate::k_base::maybe_wide(s, a)?; let y = crate::k_base::maybe_wide(s, b)?; Ok(combined(s, x, y)) }
+pub fn PathCchCombineEx<S: Sys>(s: &S, to: u64, room: u64, first: u64, second: u64, flags: u64) -> Answer {
+    if to == 0 || room == 0 || (first == 0 && second == 0) { return Ok(E_INVALIDARG); }
+    let w = both(s, first, second)?;
+    match canonical(s, w, flags) { Ok(w) => give(s, to, room, w), Err(e) => { s.w16(to, 0)?; Ok(e) } }
+}
+pub fn PathCchCombine<S: Sys>(s: &S, to: u64, room: u64, first: u64, second: u64) -> Answer { PathCchCombineEx(s, to, room, first, second, 0) }
+pub fn PathCchAppendEx<S: Sys>(s: &S, at: u64, room: u64, more: u64, flags: u64) -> Answer {
+    if at == 0 || room == 0 || more == 0 { return Ok(E_INVALIDARG); }
+    // One backslash at the second's start is no root here.
+    let (a, b) = (s.wide(at)?, s.wide(more)?);
+    let b = if b.count != 0 && b.get(0) == 92 && !b.starts(b"\\\\") { b.from(1) } else { b };
+    let w = combined(s, a, b);
+    match canonical(s, w, flags) { Ok(w) => give(s, at, room, w), Err(e) => { s.w16(at, 0)?; Ok(e) } }
+}
+pub fn PathCchAppend<S: Sys>(s: &S, at: u64, room: u64, more: u64) -> Answer { PathCchAppendEx(s, at, room, more, 0) }
+/// The two that give a buffer of LocalAlloc's.
+fn allocated<S: Sys>(s: &S, w: Result<Wide, u64>, to: u64) -> Answer {
+    s.w64(to, 0)?;
+    let w = match w { Ok(w) => w, Err(e) => return Ok(e) };
+    let at = crate::k_memory::guest_wide(s, w)?;
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, at)?;
+    Ok(0)
+}
+pub fn PathAllocCanonicalize<S: Sys>(s: &S, from: u64, flags: u64, to: u64) -> Answer { if from == 0 || to == 0 { return Ok(E_INVALIDARG); } let w = s.wide(from)?; allocated(s, canonical(s, w, flags | LONG_PATHS), to) }
+pub fn PathAllocCombine<S: Sys>(s: &S, first: u64, second: u64, flags: u64, to: u64) -> Answer { if to == 0 || (first == 0 && second == 0) { return Ok(E_INVALIDARG); } let w = both(s, first, second)?; allocated(s, canonical(s, w, flags | LONG_PATHS), to) }
+
+/// Tells the Ex forms where the path ends and how many units are left there.
+fn ends<S: Sys>(s: &S, at: u64, room: u64, count: u64, end: u64, left: u64) -> Result<(), Fault> { s.want64(end, at + 2 * count)?; s.want64(left, room - count) }
+pub fn PathCchAddBackslashEx<S: Sys>(s: &S, at: u64, room: u64, end: u64, left: u64) -> Answer {
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    if w.count != 0 && w.get(w.count - 1) == 92 { ends(s, at, room, w.count, end, left)?; return Ok(S_FALSE); }
+    if w.count + 1 >= room { return Ok(SMALL_BUFFER); }
+    s.w32(at + 2 * w.count, 92)?;
+    ends(s, at, room, w.count + 1, end, left)?;
+    Ok(0)
+}
+pub fn PathCchAddBackslash<S: Sys>(s: &S, at: u64, room: u64) -> Answer { PathCchAddBackslashEx(s, at, room, 0, 0) }
+pub fn PathCchRemoveBackslashEx<S: Sys>(s: &S, at: u64, room: u64, end: u64, left: u64) -> Answer {
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    // A root keeps its backslash.
+    if w.count == 0 || w.get(w.count - 1) != 92 || root(w) == w.count { ends(s, at, room, w.count, end, left)?; return Ok(S_FALSE); }
+    s.w16(at + 2 * (w.count - 1), 0)?;
+    ends(s, at, room, w.count - 1, end, left)?;
+    Ok(0)
+}
+pub fn PathCchRemoveBackslash<S: Sys>(s: &S, at: u64, room: u64) -> Answer { PathCchRemoveBackslashEx(s, at, room, 0, 0) }
+pub fn PathCchRemoveFileSpec<S: Sys>(s: &S, at: u64, room: u64) -> Answer {
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let floor = root(w);
+    let last = w.after_last(92);
+    // The backslash before the last element goes too, unless it is the root's.
+    let n = if last <= floor { floor } else { last - 1 };
+    if n >= w.count { return Ok(S_FALSE); }
+    s.w16(at + 2 * n, 0)?;
+    Ok(0)
+}
+pub fn PathCchStripToRoot<S: Sys>(s: &S, at: u64, room: u64) -> Answer {
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let r = root(w);
+    if r == 0 { s.w16(at, 0)?; return Ok(E_INVALIDARG); }
+    if r == w.count { return Ok(S_FALSE); }
+    s.w16(at + 2 * r, 0)?;
+    Ok(0)
+}
+pub fn PathCchStripPrefix<S: Sys>(s: &S, at: u64, room: u64) -> Answer {
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let (p, unc) = prefix(w);
+    if p == 0 || w.from(p).starts(b"Volume{") { return Ok(S_FALSE); }
+    let mut b = Buffer::new(s);
+    if unc { b.ascii(b"\\\\"); }
+    b.wide(w.from(p));
+    give(s, at, room, b.done())
+}
+pub fn PathCchSkipRoot<S: Sys>(s: &S, at: u64, to: u64) -> Answer {
+    if at == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let r = root(s.wide(at)?);
+    if r == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, at + 2 * r)?;
+    Ok(0)
+}
+pub fn PathCchIsRoot<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(0); }
+    let w = s.wide(at)?;
+    Ok(if w.count != 0 && root(w) == w.count && !(drive(w) && w.count == 2) { 1 } else { 0 })
+}
+pub fn PathIsUNCEx<S: Sys>(s: &S, at: u64, server: u64) -> Answer {
+    s.want64(server, 0)?;
+    if at == 0 { return Ok(0); }
+    let w = s.wide(at)?;
+    let (p, unc) = prefix(w);
+    let n = if unc { 8 } else if p == 0 && w.starts(b"\\\\") && w.get(2) != 63 { 2 } else { return Ok(0); };
+    s.want64(server, at + 2 * n)?;
+    Ok(1)
+}
+
+/// Where the last segment's extension begins, with its full stop, or the end.
+fn extension(w: Wide) -> u64 {
+    let last = w.after_last(92);
+    let dot = w.from(last).after_last(46);
+    if dot == 0 || w.from(last + dot).find(32) < w.count - last - dot { w.count } else { last + dot - 1 }
+}
+pub fn PathCchFindExtension<S: Sys>(s: &S, at: u64, room: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    s.w64(to, at + 2 * extension(w))?;
+    Ok(0)
+}
+pub fn PathCchRemoveExtension<S: Sys>(s: &S, at: u64, room: u64) -> Answer {
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let e = extension(w);
+    if e == w.count { return Ok(S_FALSE); }
+    s.w16(at + 2 * e, 0)?;
+    Ok(0)
+}
+fn extend<S: Sys>(s: &S, at: u64, room: u64, more: u64, replace: bool) -> Answer {
+    let w = match held(s, at, room)? { Ok(w) => w, Err(e) => return Ok(e) };
+    if more == 0 { return Ok(E_INVALIDARG); }
+    let x = s.wide(more)?;
+    let mut i = 0u64;
+    while i < x.count { let c = x.get(i); if c == 92 || c == 32 || (c == 46 && i != 0) { return Ok(E_INVALIDARG); } i += 1; }
+    let e = extension(w);
+    if !replace && e != w.count { return Ok(S_FALSE); }
+    let mut b = Buffer::new(s);
+    b.wide(w.first(e));
+    if x.count != 0 && x.get(0) != 46 { b.unit(46); }
+    b.wide(x);
+    let r = b.done();
+    if r.count >= room { return Ok(SMALL_BUFFER); }
+    s.give_wide(at, r)?;
+    Ok(0)
+}
+pub fn PathCchAddExtension<S: Sys>(s: &S, at: u64, room: u64, more: u64) -> Answer { extend(s, at, room, more, false) }
+pub fn PathCchRenameExtension<S: Sys>(s: &S, at: u64, room: u64, more: u64) -> Answer { extend(s, at, room, more, true) }

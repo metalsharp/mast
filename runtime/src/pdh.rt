@@ -1,0 +1,166 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! pdh: performance counters. Partial: the counters are the processors' "% Processor Time" of all of them together, and
+//! "\Memory\Available Bytes", "Available KBytes" and "Available MBytes"; any other is PDH_CSTATUS_NO_COUNTER.
+
+use crate::effects::*;
+use crate::k_memory::free_guest;
+use crate::object;
+use crate::own::{Wide, ascii};
+use crate::process::guest_keep;
+use crate::state::*;
+
+const PDH_MORE_DATA: u64 = 0x800007D2;
+const PDH_NO_DATA: u64 = 0x800007D5;
+const PDH_NO_COUNTER: u64 = 0xC0000BB9;
+const PDH_INVALID_HANDLE: u64 = 0xC0000BBC;
+const PDH_INVALID_ARGUMENT: u64 = 0xC0000BBD;
+const PDH_INVALID_DATA: u64 = 0xC0000BC6;
+const PDH_MEMORY_FAILURE: u64 = 0xC0000BBB;
+
+// A query's and a counter's object: which it is, a query's first counter and a counter's next, a counter's own handle,
+// what it counts, how often it was collected, the last two samples' idle and whole time, and a value.
+const Q_COUNTER: u64 = 48;
+const Q_LINK: u64 = 56;
+const Q_HANDLE: u64 = 64;
+const Q_KIND: u64 = 72;
+const Q_TIMES: u64 = 80;
+const Q_BEFORE: u64 = 88;
+const Q_LAST: u64 = 104;
+const Q_VALUE: u64 = 120;
+const Q_OWNER: u64 = 128;
+
+const PROCESSOR: u64 = 1;
+const AVAILABLE: u64 = 2; // and with it how many bits the unit is up
+
+fn thing<S: Sys>(s: &S, h: u64, counter: bool) -> u64 {
+    match object::get_held(s, h, object::HELD_QUERY) { Ok(o) => if (peek(o + Q_COUNTER) != 0) == counter { o } else { 0 }, Err(_) => 0 }
+}
+pub fn PdhOpenQueryW<S: Sys>(s: &S, source: u64, _user: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(PDH_INVALID_ARGUMENT); }
+    s.span(to, 8, WRITE)?;
+    // PDH_FILE_NOT_FOUND: a log of counters.
+    if source != 0 { return Ok(0xC0000BD1); }
+    let o = object::held(s, object::HELD_QUERY);
+    let h = object::open(s, o)?;
+    if h == 0 { return Ok(PDH_MEMORY_FAILURE); }
+    s.w64(to, h)?;
+    Ok(0)
+}
+/// What a path names: "\\computer" may come before it.
+fn counted(w: Wide) -> u64 {
+    let mut i = 0u64;
+    if w.count > 2 && w.get(0) == 92 && w.get(1) == 92 { i = 2; while i < w.count && w.get(i) != 92 { i += 1; } }
+    let w = w.from(i);
+    if w.is(b"\\processor(_total)\\% processor time") || w.is(b"\\processor information(_total)\\% processor time") { return PROCESSOR; }
+    if w.is(b"\\memory\\available bytes") { return AVAILABLE; }
+    if w.is(b"\\memory\\available kbytes") { return AVAILABLE | 10 << 8; }
+    if w.is(b"\\memory\\available mbytes") { return AVAILABLE | 20 << 8; }
+    0
+}
+pub fn PdhAddCounterW<S: Sys>(s: &S, query: u64, path: u64, _user: u64, to: u64) -> Answer {
+    if path == 0 || to == 0 { return Ok(PDH_INVALID_ARGUMENT); }
+    let q = thing(s, query, false);
+    if q == 0 { return Ok(PDH_INVALID_HANDLE); }
+    let w = s.wide(path)?;
+    s.span(to, 8, WRITE)?;
+    let kind = counted(w);
+    if kind == 0 { return Ok(PDH_NO_COUNTER); }
+    let o = object::held(s, object::HELD_QUERY);
+    poke(o + Q_COUNTER, 1);
+    poke(o + Q_KIND, kind);
+    let h = object::open(s, o)?;
+    if h == 0 { return Ok(PDH_MEMORY_FAILURE); }
+    poke(o + Q_HANDLE, h);
+    poke(o + Q_OWNER, query);
+    poke(o + Q_LINK, peek(q + Q_LINK));
+    poke(q + Q_LINK, o);
+    s.w64(to, h)?;
+    Ok(0)
+}
+pub fn PdhAddEnglishCounterW<S: Sys>(s: &S, query: u64, path: u64, user: u64, to: u64) -> Answer { PdhAddCounterW(s, query, path, user, to) }
+pub fn PdhRemoveCounter<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = thing(s, h, true);
+    if o == 0 { return Ok(PDH_INVALID_HANDLE); }
+    let q = thing(s, peek(o + Q_OWNER), false);
+    if q != 0 {
+        let mut at = q + Q_LINK;
+        while peek(at) != 0 && peek(at) != o { at = peek(at) + Q_LINK; }
+        if peek(at) == o { poke(at, peek(o + Q_LINK)); }
+    }
+    object::close(s, h);
+    Ok(0)
+}
+pub fn PdhCloseQuery<S: Sys>(s: &S, h: u64) -> Answer {
+    let q = thing(s, h, false);
+    if q == 0 { return Ok(PDH_INVALID_HANDLE); }
+    let mut o = peek(q + Q_LINK);
+    while o != 0 { let next = peek(o + Q_LINK); object::close(s, peek(o + Q_HANDLE)); o = next; }
+    object::close(s, h);
+    Ok(0)
+}
+pub fn PdhCollectQueryData<S: Sys>(s: &S, h: u64) -> Answer {
+    let q = thing(s, h, false);
+    if q == 0 { return Ok(PDH_INVALID_HANDLE); }
+    if peek(q + Q_LINK) == 0 { return Ok(PDH_NO_DATA); }
+    let g = guest_keep(s, 64);
+    if g == 0 { return Ok(PDH_MEMORY_FAILURE); }
+    // The kernel's time has the idle one in it. MEMORYSTATUSEX has what is available at 16.
+    crate::k_power::GetSystemTimes(s, g, g + 8, g + 16)?;
+    let (idle, whole) = (s.r64(g)?, s.r64(g + 8)? + s.r64(g + 16)?);
+    s.w32(g, 64)?;
+    crate::k_base::GlobalMemoryStatusEx(s, g)?;
+    let free = s.r64(g + 16)?;
+    free_guest(s, g);
+    let mut o = peek(q + Q_LINK);
+    while o != 0 {
+        poke(o + Q_BEFORE, peek(o + Q_LAST));
+        poke(o + Q_BEFORE + 8, peek(o + Q_LAST + 8));
+        poke(o + Q_LAST, idle);
+        poke(o + Q_LAST + 8, whole);
+        poke(o + Q_VALUE, free >> ((peek(o + Q_KIND) >> 8) as u32));
+        poke(o + Q_TIMES, peek(o + Q_TIMES) + 1);
+        o = peek(o + Q_LINK);
+    }
+    Ok(0)
+}
+/// PDH_FMT_COUNTERVALUE, 16 bytes at `to`: its status, and at 8 the value: PDH_FMT_LONG 0x100, _DOUBLE 0x200, _LARGE 0x400.
+fn formatted<S: Sys>(s: &S, o: u64, format: u64, to: u64) -> Answer {
+    let which = format & 0x700;
+    if which != 0x100 && which != 0x200 && which != 0x400 { return Ok(PDH_INVALID_ARGUMENT); }
+    // A share of time needs two samples.
+    let need = if peek(o + Q_KIND) == PROCESSOR { 2 } else { 1 };
+    if peek(o + Q_TIMES) < need { return Ok(PDH_INVALID_DATA); }
+    let v = if peek(o + Q_KIND) == PROCESSOR {
+        let (idle, whole) = (peek(o + Q_LAST).wrapping_sub(peek(o + Q_BEFORE)), peek(o + Q_LAST + 8).wrapping_sub(peek(o + Q_BEFORE + 8)));
+        if whole == 0 || idle > whole { 0.0 } else { 100.0 * (whole - idle) as f64 / whole as f64 }
+    } else { peek(o + Q_VALUE) as f64 };
+    s.w64(to, 0)?;
+    s.w64(to + 8, match which { 0x100 => v as u64 & 0xFFFFFFFF, 0x200 => v.to_bits(), _ => v as u64 })?;
+    Ok(0)
+}
+pub fn PdhGetFormattedCounterValue<S: Sys>(s: &S, h: u64, format: u64, kind: u64, to: u64) -> Answer {
+    let o = thing(s, h, true);
+    if o == 0 { return Ok(PDH_INVALID_HANDLE); }
+    if to == 0 { return Ok(PDH_INVALID_ARGUMENT); }
+    // PERF_100NSEC_TIMER_INV and PERF_COUNTER_RAWCOUNT
+    s.want32(kind, if peek(o + Q_KIND) == PROCESSOR { 0x21510500 } else { 0x10000 })?;
+    formatted(s, o, format, to)
+}
+/// PdhGetFormattedCounterArray: PDH_FMT_COUNTERVALUE_ITEM is the name's place and the value at 8; the names come after.
+pub fn PdhGetFormattedCounterArrayW<S: Sys>(s: &S, h: u64, format: u64, size_at: u64, count: u64, to: u64) -> Answer {
+    let o = thing(s, h, true);
+    if o == 0 { return Ok(PDH_INVALID_HANDLE); }
+    if size_at == 0 || count == 0 { return Ok(PDH_INVALID_ARGUMENT); }
+    let room = s.r32(size_at)?;
+    s.w32(count, 1)?;
+    s.w32(size_at, 40)?;
+    if to == 0 || room < 40 { return Ok(PDH_MORE_DATA); }
+    let r = formatted(s, o, format, to + 8)?;
+    if r != 0 { return Ok(r); }
+    s.w64(to, to + 24)?;
+    s.give_wide(to + 24, ascii(s, b"_Total"))?;
+    s.w16(to + 36, 0)?;
+    Ok(0)
+}

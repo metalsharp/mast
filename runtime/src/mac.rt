@@ -18,7 +18,12 @@ impl GuestMem for Mac {
     fn span(&self, at: u64, size: u64, need: u64) -> Result<u64, Fault> {
         // Most accesses lie on one page that allows them: `host/dispatch.s` sees to those in a few instructions.
         if host::mast_span_quick(self.thread, at, size, need) != 0 { return Ok(at); }
-        vm::check(self.t(PAGES), at, size, need)?;
+        while let Err(f) = vm::check(self.t(PAGES), at, size, need) {
+            // Memory of a bridge's that wasn't used yet, or the stack's next page: it is made known here, as the
+            // function that asks may be half done and can't be begun again.
+            let Fault::Access(where_at, kind) = f else { return Err(f); };
+            if !crate::bridge::reached(self, where_at, kind) && !vm::grow(self, where_at) { return Err(f); }
+        }
         // Mast writes the guest's code itself: what was translated of it goes.
         if need & WRITE != 0 && vm::has_code(self.t(PAGES), at, size) { host::x86_forget(self.thread, at, size); }
         Ok(at)
@@ -330,7 +335,28 @@ impl Machine for Mac {
         copy(kept, b.at, b.size);
         (kept, b.size)
     }
+    fn normalize(&self, form: u64, from: u64, count: u64) -> (u64, u64) {
+        let text = host::CFStringCreateMutable(0, 0);
+        if text == 0 { return (from, count); }
+        host::CFStringAppendCharacters(text, from, count);
+        host::CFStringNormalize(text, form);
+        let n = host::CFStringGetLength(text);
+        let to = scratch(self, 2 * n + 2);
+        host::CFStringGetCharacters(text, 0, n, to);
+        poke16(to + 2 * n, 0);
+        host::CFRelease(text);
+        (to, n)
+    }
     fn screen(&self) -> (u64, u64) { let d = host::CGMainDisplayID() & 0xFFFFFFFF; (host::CGDisplayPixelsWide(d), host::CGDisplayPixelsHigh(d)) }
+    fn cipher(&self, how: u64, key: u64, key_size: u64, vector: u64, from: u64, size: u64, to: u64) -> bool {
+        let r = scratch(self, 16);
+        poke(r, 0);
+        // kCCOptionECBMode is 2.
+        if host::CCCryptorCreate((how >> 4) & 1, how & 15, if how & 32 != 0 { 2 } else { 0 }, key, key_size, vector, r) & 0xFFFFFFFF != 0 { return false; }
+        let good = host::CCCryptorUpdate(peek(r), from, size, to, size, r + 8) & 0xFFFFFFFF == 0 && peek(r + 8) == size;
+        host::CCCryptorRelease(peek(r));
+        good
+    }
     fn digest(&self, kind: u64, key: u64, key_size: u64, at: u64, size: u64, to: u64) -> u64 {
         let n = match kind { 1 => 16, 2 => 20, 3 => 32, 4 => 48, 5 => 64, _ => return 0 };
         if key_size != 0 || key != 0 {
@@ -341,6 +367,11 @@ impl Machine for Mac {
         }
         match kind { 1 => { host::CC_MD5(at, size, to); } 2 => { host::CC_SHA1(at, size, to); } 3 => { host::CC_SHA256(at, size, to); } 4 => { host::CC_SHA384(at, size, to); } _ => { host::CC_SHA512(at, size, to); } }
         n
+    }
+    fn host_counts(&self, kind: u64, to: u64, words: u64) -> bool {
+        let count = scratch(self, 8);
+        poke(count, words);
+        host::host_statistics64(host::mach_host_self() & 0xFFFFFFFF, kind, to, count) & 0xFFFFFFFF == 0
     }
     fn usage(&self, to: u64) -> bool {
         fill(to, 0, 176);
@@ -401,6 +432,9 @@ const MACH_CLOCK: u64 = 32;
 const ETIMEDOUT: u64 = 60;
 
 impl Threads for Mac {
+    fn take_lock(&self) { host::mast_runtime_lock(); }
+    fn let_lock_go(&self) { host::mast_runtime_unlock(); }
+    fn drop_scratch(&self) { host::munmap(self.t(crate::own::SCRATCH_END) - crate::own::SCRATCH_SIZE, crate::own::SCRATCH_SIZE); }
     fn block(&self, at: u64, units: u64) -> bool {
         let end = if units == crate::sync::FOREVER { units } else { self.ticks().wrapping_add(units) };
         self.set_p(SLEEPS, self.p(SLEEPS) + 1);
@@ -438,10 +472,8 @@ impl Threads for Mac {
     fn end_thread(&self) -> ! { host::mast_end_thread(); loop {} }
     fn host_thread(&self) -> u64 { host::pthread_self() }
     fn set_priority(&self, level: u64) {
-        // QOS_CLASS_BACKGROUND, UTILITY, DEFAULT, USER_INITIATED and USER_INTERACTIVE.
-        let level = level & 0xFFFFFFFF;
-        let class = if level == 0xFFFFFFF1 { 0x09 } else if level >= 0x80000000 { 0x11 } else if level == 0 { 0x15 } else if level < 15 { 0x19 } else { 0x21 };
-        host::pthread_set_qos_class_self_np(class, 0);
+        // See host/priority.c.
+        host::mast_thread_level(level & 0xFFFFFFFF);
     }
     fn set_name(&self, text: u64) { host::pthread_setname_np(text); }
     fn thread_times(&self, thread: u64) -> (u64, u64) {
@@ -457,6 +489,21 @@ impl Threads for Mac {
 }
 
 impl Children for Mac {
+    fn own_path(&self) -> Done {
+        let path = scratch(self, 1032);
+        let room = scratch(self, 8);
+        poke(room, 1024);
+        if host::_NSGetExecutablePath(path, room) & 0xFFFFFFFF != 0 { Err(2) } else { Ok(path) }
+    }
+    fn real_path(&self, path: u64, to: u64) -> bool { host::realpath(path, to) != 0 }
+    fn wait_for_exit(&self, id: u64) -> u64 {
+        let status = scratch(self, 8);
+        poke(status, 0);
+        loop {
+            let r = host::waitpid(id, status, 0) & 0xFFFFFFFF;
+            if r != 0xFFFFFFFF || number() != 4 { return peek32(status); }
+        }
+    }
     fn spawn(&self, program: u64, arguments: u64, environment: u64, fds: u64, count: u64) -> Done {
         let (attributes, actions) = (scratch(self, 8), scratch(self, 8));
         host::posix_spawnattr_init(attributes);
@@ -816,6 +863,10 @@ impl Net for Mac {
 /// A timespec of no time, for a kevent that only changes.
 fn zero_time<S: Place>(s: &S) -> u64 { let t = scratch(s, 16); poke(t, 0); poke(t + 8, 0); t }
 
+impl Bridges for Mac {
+    fn bridge(&self, what: u64, a: u64, b: u64) -> u64 { host::mast_bridge(self.thread, what, a, b, 0, 0, 0, 0) }
+    fn alias(&self, at: u64, stub: u64) { host::x86_alias(self.thread, at, stub); }
+}
 impl Sys for Mac {}
 
 /// The lock that each process of the session holds while it decides whether shared memory is new or whether it

@@ -94,7 +94,17 @@ _mast_returned:
     cbz x9, Lrun
     b Ldirect_back
 
+// A function of a bridge's: the number has bit 30. mast_native lets the lock go while it runs.
+Lnative:
+    mov x0, x19
+    and w1, w22, #0x3FFFFFFF
+    bl _mast_native
+    mov x9, x0
+    cbnz x0, _mast_bad_stack
+    b _mast_returned
+
 Lservice:
+    tbnz w22, #30, Lnative
     adrp x9, _mast_service_limit@PAGE
     ldr x9, [x9, _mast_service_limit@PAGEOFF]
     cmp x22, x9

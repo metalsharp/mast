@@ -1,0 +1,184 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! imagehlp's own functions, on the PE format: checksums and the certificates at a file's end; and dnsapi's queries on
+//! the Mac's resolver.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_memory::free_guest;
+use crate::k_resources::checksum;
+use crate::k_volumes::whole_file;
+use crate::own::{Wide, give_back};
+use crate::process::guest_keep;
+use crate::rtl::last_error;
+use crate::state::*;
+
+const ERROR_BAD_PARAMETER: u64 = 87;
+
+// Checksums. The header's own is at 64 of the optional header, and not in the sum.
+
+/// Where a PE file's header is, or 0.
+fn header(b: u64, size: u64) -> u64 {
+    if size < 64 || peek16(b) != 0x5A4D { return 0; }
+    let nt = peek32(b + 60);
+    if nt + 248 > size || peek32(b + nt) != 0x4550 { 0 } else { nt }
+}
+/// CheckSumMappedFile: a file that the program has in memory as it is on disk.
+pub fn CheckSumMappedFile<S: Sys>(s: &S, at: u64, size: u64, old: u64, new: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    let b = s.span(at, size, READ)?;
+    s.span(old, 4, WRITE)?;
+    s.span(new, 4, WRITE)?;
+    let nt = header(b, size);
+    s.w32(new, checksum(b, size, if nt == 0 { 0xFFFFFFFFFFFF } else { nt + 88 }))?;
+    s.w32(old, if nt == 0 { 0 } else { peek32(b + nt + 88) })?;
+    Ok(if nt == 0 { 0 } else { at + nt })
+}
+/// MapFileAndCheckSum: CHECKSUM_OPEN_FAILURE is 1.
+pub fn MapFileAndCheckSumW<S: Sys>(s: &S, name: u64, old: u64, new: u64) -> Answer { let w = s.wide(name)?; file_sum(s, w, old, new) }
+pub fn MapFileAndCheckSumA<S: Sys>(s: &S, name: u64, old: u64, new: u64) -> Answer { let w = crate::k_base::narrow_in(s, name)?; file_sum(s, w, old, new) }
+fn file_sum<S: Sys>(s: &S, name: Wide, old: u64, new: u64) -> Answer {
+    s.span(old, 4, WRITE)?;
+    s.span(new, 4, WRITE)?;
+    let (b, size) = match whole_file(s, name) { Ok(r) => r, Err(_) => return Ok(1) };
+    let nt = header(b, size);
+    s.w32(new, checksum(b, size, if nt == 0 { 0xFFFFFFFFFFFF } else { nt + 88 }))?;
+    s.w32(old, if nt == 0 { 0 } else { peek32(b + nt + 88) })?;
+    give_back(b);
+    Ok(0)
+}
+
+// Certificates: the fifth data directory says where in the file they are. WIN_CERTIFICATE is its length, its revision,
+// its type and its data, and each begins at a multiple of 8.
+
+/// Reads so much of a file at a place, into the program's memory `g`. The file's own place is put back.
+fn read_at<S: Sys>(s: &S, h: u64, at: u64, g: u64, size: u64) -> Result<bool, Fault> {
+    let k = guest_keep(s, 24);
+    if k == 0 { return Ok(false); }
+    let mut good = crate::k_files::SetFilePointerEx(s, h, 0, k, 1)? != 0 && crate::k_files::SetFilePointerEx(s, h, at, 0, 0)? != 0;
+    if good {
+        good = crate::k_files::ReadFile(s, h, g, size, k + 8, 0)? != 0 && s.r32(k + 8)? == size;
+        crate::k_files::SetFilePointerEx(s, h, s.r64(k)?, 0, 0)?;
+    }
+    free_guest(s, k);
+    Ok(good)
+}
+/// Where the file's certificates are and how many bytes, 0 if there are none, or None if it is no PE file.
+fn table<S: Sys>(s: &S, h: u64) -> Result<Option<(u64, u64)>, Fault> {
+    let g = guest_keep(s, 256);
+    if g == 0 { return Ok(None); }
+    let mut found = None;
+    if read_at(s, h, 0, g, 64)? && s.r16(g)? == 0x5A4D {
+        let nt = s.r32(g + 60)?;
+        if read_at(s, h, nt, g, 176)? && s.r32(g)? == 0x4550 {
+            let first = g + 24 + if s.r16(g + 24)? == 0x20B { 112 } else { 96 };
+            found = Some(if s.r32(first - 4)? > 4 { (s.r32(first + 32)?, s.r32(first + 36)?) } else { (0, 0) });
+        }
+    }
+    free_guest(s, g);
+    Ok(found)
+}
+/// The place of the certificate `index`, its length, and its revision and type; or how many of the type there are.
+/// `each` takes the numbers of those of the type.
+fn walk<S: Sys>(s: &S, h: u64, index: u64, kind: u64, each: u64, room: u64) -> Result<Result<(u64, u64, u64, u64), u64>, Fault> {
+    // ERROR_BAD_EXE_FORMAT
+    let Some((start, size)) = table(s, h)? else { return Ok(Err(193)); };
+    let g = guest_keep(s, 8);
+    if g == 0 { return Ok(Err(8)); }
+    let (mut at, mut i, mut count) = (0u64, 0u64, 0u64);
+    while at + 8 <= size {
+        if !read_at(s, h, start + at, g, 8)? { break; }
+        let (length, what) = (s.r32(g)?, s.r32(g + 4)?);
+        if length < 8 || at + length > size { break; }
+        if i == index { free_guest(s, g); return Ok(Ok((start + at, length, what, 0))); }
+        // CERT_SECTION_TYPE_ANY is 255.
+        if kind == 255 || kind == what >> 16 {
+            if each != 0 && count < room { s.w32(each + 4 * count, i)?; }
+            count += 1;
+        }
+        at += (length + 7) & !7;
+        i += 1;
+    }
+    free_guest(s, g);
+    Ok(if index == 0xFFFFFFFFFFFF { Ok((0, 0, 0, count)) } else { Err(ERROR_BAD_PARAMETER) })
+}
+pub fn ImageEnumerateCertificates<S: Sys>(s: &S, h: u64, kind: u64, count: u64, indices: u64, room: u64) -> Answer {
+    s.span(count, 4, WRITE)?;
+    match walk(s, h, 0xFFFFFFFFFFFF, kind & 0xFFFF, indices, room & 0xFFFFFFFF)? { Ok((_, _, _, n)) => { s.w32(count, n)?; Ok(1) } Err(e) => fail(s, e) }
+}
+/// ImageGetCertificateHeader: the certificate without its data.
+pub fn ImageGetCertificateHeader<S: Sys>(s: &S, h: u64, index: u64, to: u64) -> Answer {
+    s.span(to, 8, WRITE)?;
+    match walk(s, h, index & 0xFFFFFFFF, 255, 0, 0)? { Ok((_, length, what, _)) => { s.w32(to, length)?; s.w32(to + 4, what)?; Ok(1) } Err(e) => fail(s, e) }
+}
+pub fn ImageGetCertificateData<S: Sys>(s: &S, h: u64, index: u64, to: u64, size: u64) -> Answer {
+    let room = s.r32(size)?;
+    match walk(s, h, index & 0xFFFFFFFF, 255, 0, 0)? {
+        Ok((at, length, _, _)) => {
+            s.w32(size, length)?;
+            if to == 0 || room < length { return fail(s, 122); }
+            if read_at(s, h, at, to, length)? { Ok(1) } else { fail(s, 38) }
+        }
+        Err(e) => fail(s, e)
+    }
+}
+
+// dnsapi. DNS_RECORD: the next 0, the name 8, the type 16, the data's length 18, flags 20, how long it holds 24, and the
+// data at 32: an address. A name is in its record's own block.
+
+const DNS_A: u64 = 1;
+const DNS_AAAA: u64 = 28;
+
+/// DnsQuery. Partial: the records A and AAAA; the Mac's resolver tells no time that they hold, so it is a minute. Other
+/// types are DNS_ERROR_RCODE_NOT_IMPLEMENTED.
+pub fn DnsQuery_W<S: Sys>(s: &S, name: u64, kind: u64, _options: u64, _extra: u64, to: u64, _reserved: u64) -> Answer {
+    let kind = kind & 0xFFFF;
+    if name == 0 || to == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let w = s.wide(name)?;
+    let size = 64 + 2 * (w.count + 1);
+    s.w64(to, 0)?;
+    if kind != DNS_A && kind != DNS_AAAA { return Ok(9004); }
+    let k = guest_keep(s, 64);
+    if k == 0 { return Ok(8); }
+    s.clear(k, 64)?;
+    // ADDRINFOW's hints: the family AF_INET 2 or AF_INET6 23 at 4, and SOCK_STREAM 1 at 8, so that each comes once.
+    s.w32(k + 4, if kind == DNS_A { 2 } else { 23 })?;
+    s.w32(k + 8, 1)?;
+    let error = last_error(s);
+    s.set_p(WSA_STARTED, s.p(WSA_STARTED) + 1);
+    let r = crate::winsock::GetAddrInfoW(s, name, 0, k, k + 48);
+    let list = if r.is_ok() { s.r64(k + 48)? } else { 0 };
+    let (mut at, mut first, mut last) = (list, 0u64, 0u64);
+    while at != 0 {
+        let address = s.r64(at + 32)?;
+        let g = guest_keep(s, size);
+        if g == 0 { break; }
+        s.clear(g, size)?;
+        s.w64(g + 8, g + 64)?;
+        s.give_wide(g + 64, s.wide(name)?)?;
+        s.w16(g + 16, kind)?;
+        s.w32(g + 24, 60)?;
+        // The section DnsSectionAnswer is 1.
+        s.w32(g + 20, 1)?;
+        if kind == DNS_A { s.w16(g + 18, 4)?; s.w32(g + 32, s.r32(address + 4)?)?; }
+        else { s.w16(g + 18, 16)?; s.w64(g + 32, s.r64(address + 8)?)?; s.w64(g + 40, s.r64(address + 16)?)?; }
+        if last == 0 { first = g; } else { s.w64(last, g)?; }
+        last = g;
+        at = s.r64(at + 40)?;
+    }
+    if list != 0 { crate::winsock::FreeAddrInfoW(s, list)?; }
+    s.set_p(WSA_STARTED, s.p(WSA_STARTED) - 1);
+    free_guest(s, k);
+    crate::rtl::set_last_error(s, error);
+    s.w64(to, first)?;
+    // DNS_ERROR_RCODE_NAME_ERROR
+    Ok(if first == 0 { 9003 } else { 0 })
+}
+/// DnsFree: DnsFreeFlat 0 is one block, DnsFreeRecordList 1 a list of records.
+pub fn DnsFree<S: Sys>(s: &S, at: u64, kind: u64) -> Answer {
+    if kind & 0xFFFFFFFF == 0 { if at != 0 { free_guest(s, at); } return Ok(0); }
+    let mut at = at;
+    while at != 0 { let next = s.r64(at)?; free_guest(s, at); at = next; }
+    Ok(0)
+}

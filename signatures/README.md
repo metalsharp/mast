@@ -13,7 +13,7 @@ A line that starts with `#` is a comment. The others:
 | `module MODULE [HEADER]` | The rows after it are functions of `runtime/src/MODULE.rt`. `HEADER` names the header of Microsoft's documentation whose pages describe them, such as `fileapi`, or `crt` for the C runtime's reference, where `crt-pages` gives each function's page |
 | `NAME TYPE(TYPE,…) [@N] [service:N] [host[:NAME]] STATUS [RESULT ERROR] [PAGE]` | A function: its result and arguments, the ordinal that Windows gives it if programs import it by number, the NT service number if it has one, `host` if the Mac's C library does it, its status, and for a stub what it returns and the last error it sets (`-` for none). `PAGE` names a page other than the one that the header gives |
 | `NAME guest STATUS` | A function of x86 code, from `guest.s` |
-| `NAME = DLL.FUNCTION` | A forwarder |
+| `NAME = DLL.FUNCTION [@N]` | A forwarder, and its ordinal |
 | `same DLL [NAME …]` | This DLL exports the same functions as another, all of them or those named |
 | `alias NEW OLD` | Each function with a service number whose name starts with `OLD` is also exported with `NEW` in its place, as `Zw` for `Nt` |
 | `data NAME SIZE` | A variable of that many bytes |

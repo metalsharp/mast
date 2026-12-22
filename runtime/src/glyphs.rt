@@ -1,0 +1,413 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! gdi32's glyphs: their outlines, which Core Text gives, as TrueType curves or as bitmaps with grey levels; widths by
+//! glyph index, where a character stands for its glyph; and a few functions of DCs that few programs call.
+
+use crate::effects::*;
+use crate::gdi::{D_FONT, GetPixel, GetTextExtentExPointW, GetTextExtentPoint32W, dc_of, host_font, text_width};
+use crate::k_base::fail;
+use crate::own::{Wide, copy, fill, scratch};
+use crate::state::*;
+
+/// host/draw.c's outline of a character: a the font, b the character, c a room for 64-bit numbers, d how many it has. It
+/// gives how many there are: for each part 0 and a point that starts a contour, 1 and a line's end, 2 and a quadratic
+/// curve's control point and end, 3 and a cubic curve's two and end, or 4 alone for the contour's end. Coordinates are in
+/// 65536ths of a pixel, y upwards from the baseline.
+const G_OUTLINE: u64 = 13;
+const GDI_ERROR: u64 = 0xFFFFFFFF;
+const ROOM: u64 = 16384;
+
+/// The parts of a character's outline, turned by a MAT2, and how many numbers they are.
+fn parts<S: Sys>(s: &S, font: u64, c: u64, matrix: u64) -> Result<(u64, u64), Fault> {
+    let at = scratch(s, 8 * ROOM);
+    let n = least(s.gdi(G_OUTLINE, font, c, at, ROOM, 0, 0), ROOM);
+    // FIXED: the fraction, then the whole: 65536ths too. The matrix is eM11, eM12, eM21 and eM22.
+    let (a, b, d, e) = if matrix == 0 { (65536, 0, 0, 65536) } else {
+        (signed32(s.r32(matrix)?) as i64, signed32(s.r32(matrix + 4)?) as i64, signed32(s.r32(matrix + 8)?) as i64, signed32(s.r32(matrix + 12)?) as i64)
+    };
+    if a == 65536 && b == 0 && d == 0 && e == 65536 { return Ok((at, n)); }
+    let mut i = 0u64;
+    while i < n {
+        let points = match peek(at + 8 * i) { 0 | 1 => 1, 2 => 2, 3 => 3, _ => 0 };
+        i += 1;
+        let mut k = 0u64;
+        while k < points {
+            let (x, y) = (peek(at + 8 * i) as i64, peek(at + 8 * i + 8) as i64);
+            poke(at + 8 * i, ((x * a + y * d) / 65536) as u64);
+            poke(at + 8 * i + 8, ((x * b + y * e) / 65536) as u64);
+            i += 2;
+            k += 1;
+        }
+    }
+    Ok((at, n))
+}
+
+/// The outline as lines: x0, y0, x1 and y1 of each, contours closed. How many there are, at most `most`.
+fn lines(at: u64, n: u64, to: u64, most: u64) -> u64 {
+    let (mut count, mut i) = (0u64, 0u64);
+    let (mut sx, mut sy, mut x, mut y) = (0i64, 0i64, 0i64, 0i64);
+    while i < n {
+        let kind = peek(at + 8 * i);
+        let p = at + 8 * i + 8;
+        i += match kind { 0 | 1 => 3, 2 => 5, 3 => 7, _ => 1 };
+        let steps = match kind { 1 | 4 | 0 => 1, 2 => 8, _ => 12 };
+        let (ox, oy) = (x, y);
+        let mut k = 1i64;
+        while k <= steps {
+            let j = steps - k;
+            let (nx, ny) = match kind {
+                1 => (peek(p) as i64, peek(p + 8) as i64),
+                2 => ((j * j * ox + 2 * k * j * (peek(p) as i64) + k * k * (peek(p + 16) as i64)) / 64, (j * j * oy + 2 * k * j * (peek(p + 8) as i64) + k * k * (peek(p + 24) as i64)) / 64),
+                3 => ((j * j * j * ox + 3 * k * j * j * (peek(p) as i64) + 3 * k * k * j * (peek(p + 16) as i64) + k * k * k * (peek(p + 32) as i64)) / 1728,
+                    (j * j * j * oy + 3 * k * j * j * (peek(p + 8) as i64) + 3 * k * k * j * (peek(p + 24) as i64) + k * k * k * (peek(p + 40) as i64)) / 1728),
+                // A new contour closes the one before it.
+                _ => (sx, sy),
+            };
+            if (nx != x || ny != y) && count < most {
+                let l = to + 32 * count;
+                poke(l, x as u64); poke(l + 8, y as u64); poke(l + 16, nx as u64); poke(l + 24, ny as u64);
+                count += 1;
+            }
+            x = nx;
+            y = ny;
+            k += 1;
+        }
+        if kind == 0 { x = peek(p) as i64; y = peek(p + 8) as i64; sx = x; sy = y; }
+    }
+    if (x != sx || y != sy) && count < most {
+        let l = to + 32 * count;
+        poke(l, x as u64); poke(l + 8, y as u64); poke(l + 16, sx as u64); poke(l + 24, sy as u64);
+        count += 1;
+    }
+    count
+}
+
+/// Where the lines cross the height `y`, with the direction of each, from left to right.
+fn crossings(l: u64, count: u64, y: i64, to: u64) -> u64 {
+    let (mut n, mut i) = (0u64, 0u64);
+    while i < count {
+        let e = l + 32 * i;
+        i += 1;
+        let (x0, y0, x1, y1) = (peek(e) as i64, peek(e + 8) as i64, peek(e + 16) as i64, peek(e + 24) as i64);
+        if (y0 <= y) == (y1 <= y) { continue; }
+        let x = x0 + (x1 - x0) * (y - y0) / (y1 - y0);
+        let mut k = n;
+        while k > 0 && (peek(to + 16 * (k - 1)) as i64) > x { copy(to + 16 * k, to + 16 * (k - 1), 16); k -= 1; }
+        poke(to + 16 * k, x as u64);
+        poke(to + 16 * k + 8, if y1 > y0 { 1 } else { 0 });
+        n += 1;
+    }
+    n
+}
+/// Counts the samples of each pixel that are inside, by the rule of windings: `fine` by `fine` a pixel, into a byte each.
+fn rasterize<S: Sys>(s: &S, l: u64, count: u64, left: i64, top: i64, width: u64, height: u64, fine: i64, to: u64) {
+    let cross = scratch(s, 16 * (count + 1));
+    let step = 65536 / fine;
+    let mut row = 0i64;
+    while row < height as i64 * fine {
+        let n = crossings(l, count, top * 65536 - row * step - step / 2, cross);
+        let bytes = to + width * ((row / fine) as u64);
+        let (mut winding, mut i) = (0i64, 0u64);
+        while i + 1 < n {
+            winding += if peek(cross + 16 * i + 8) != 0 { 1 } else { -1 };
+            if winding != 0 {
+                // The samples' middles from this crossing to the next one.
+                let (a, b) = (peek(cross + 16 * i) as i64 - left * 65536, peek(cross + 16 * i + 16) as i64 - left * 65536);
+                let mut k = (a + step / 2 - 1) / step;
+                if k < 0 { k = 0; }
+                while k * step + step / 2 < b && k < width as i64 * fine {
+                    let p = bytes + (k / fine) as u64;
+                    poke8(p, peek8(p) + 1);
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        row += 1;
+    }
+}
+
+struct Out { at: u64, n: u64 }
+impl Out {
+    fn u16(&mut self, v: u64) { poke16(self.at + self.n, v); self.n += 2; }
+    fn point(&mut self, x: i64, y: i64) { poke32(self.at + self.n, x as u64); poke32(self.at + self.n + 4, y as u64); self.n += 8; }
+    /// A TTPOLYCURVE's head: TT_PRIM_LINE 1, TT_PRIM_QSPLINE 2 or TT_PRIM_CSPLINE 3, and how many points follow.
+    fn curve(&mut self, kind: u64, points: u64) { self.u16(kind); self.u16(points); }
+}
+/// The outline as TTPOLYGONHEADERs with their TTPOLYCURVEs: GGO_NATIVE's with quadratic curves, GGO_BEZIER's with cubic ones.
+fn polygons<S: Sys>(s: &S, at: u64, n: u64, cubic: bool) -> (u64, u64) {
+    let mut o = Out { at: scratch(s, 64 * n + 64), n: 0 };
+    let (mut head, mut i) = (0u64, 0u64);
+    let (mut open, mut x, mut y) = (false, 0i64, 0i64);
+    while i < n {
+        let kind = peek(at + 8 * i);
+        let p = at + 8 * i + 8;
+        i += match kind { 0 | 1 => 3, 2 => 5, 3 => 7, _ => 1 };
+        if kind == 0 || kind == 4 {
+            if open { poke32(o.at + head, o.n - head); open = false; }
+            if kind == 0 {
+                x = peek(p) as i64;
+                y = peek(p + 8) as i64;
+                head = o.n;
+                // cb, dwType TT_POLYGON_TYPE 24, pfxStart
+                poke32(o.at + o.n, 0);
+                poke32(o.at + o.n + 4, 24);
+                o.n += 8;
+                o.point(x, y);
+                open = true;
+            }
+            continue;
+        }
+        if !open { continue; }
+        let (ax, ay) = (peek(p) as i64, peek(p + 8) as i64);
+        if kind == 1 {
+            if ax != x || ay != y { o.curve(1, 1); o.point(ax, ay); }
+            x = ax;
+            y = ay;
+            continue;
+        }
+        let (bx, by) = (peek(p + 16) as i64, peek(p + 24) as i64);
+        if kind == 2 {
+            if cubic { o.curve(3, 3); o.point(x + (ax - x) * 2 / 3, y + (ay - y) * 2 / 3); o.point(bx + (ax - bx) * 2 / 3, by + (ay - by) * 2 / 3); o.point(bx, by); }
+            else { o.curve(2, 2); o.point(ax, ay); o.point(bx, by); }
+            x = bx;
+            y = by;
+            continue;
+        }
+        let (cx, cy) = (peek(p + 32) as i64, peek(p + 40) as i64);
+        if cubic { o.curve(3, 3); o.point(ax, ay); o.point(bx, by); o.point(cx, cy); }
+        else {
+            // Halved, and each half by the quadratic curve nearest to it.
+            let (mx, my) = ((x + 3 * ax + 3 * bx + cx) / 8, (y + 3 * ay + 3 * by + cy) / 8);
+            let (lx, ly) = ((x + 3 * ax) / 4, (y + 3 * ay) / 4);
+            let (rx, ry) = ((3 * bx + cx) / 4, (3 * by + cy) / 4);
+            o.curve(2, 2); o.point(lx, ly); o.point(mx, my);
+            o.curve(2, 2); o.point(rx, ry); o.point(cx, cy);
+        }
+        x = cx;
+        y = cy;
+    }
+    if open { poke32(o.at + head, o.n - head); }
+    (o.at, o.n)
+}
+
+/// GetGlyphOutline: GGO_METRICS 0, _BITMAP 1, _NATIVE 2, _BEZIER 3, _GRAY2_BITMAP 4, _GRAY4_BITMAP 5, _GRAY8_BITMAP 6.
+/// GGO_GLYPH_INDEX 0x80 changes nothing, as a character is its own glyph. GLYPHMETRICS is the black box, its origin 8
+/// and the step to the next glyph 16.
+fn outline<S: Sys>(s: &S, h: u64, c: u64, format: u64, metrics: u64, size: u64, to: u64, matrix: u64) -> Answer {
+    let d = dc_of(s, h);
+    let format = format & 0x7F;
+    if d == 0 || format > 6 { return Ok(GDI_ERROR); }
+    let font = peek(d + D_FONT);
+    let (at, n) = parts(s, host_font(s, font), c, matrix)?;
+    let most = 12 * n + 1;
+    let l = scratch(s, 32 * most);
+    let count = lines(at, n, l, most);
+    let (mut x0, mut y0, mut x1, mut y1) = (0i64, 0i64, 0i64, 0i64);
+    let mut i = 0u64;
+    while i < count {
+        let (x, y) = (peek(l + 32 * i) as i64, peek(l + 32 * i + 8) as i64);
+        if i == 0 || x < x0 { x0 = x; }
+        if i == 0 || x > x1 { x1 = x; }
+        if i == 0 || y < y0 { y0 = y; }
+        if i == 0 || y > y1 { y1 = y; }
+        i += 1;
+    }
+    // Shifts round down, below zero too.
+    let (left, top) = (x0 >> 16, (y1 + 65535) >> 16);
+    let (width, height) = (((x1 + 65535) >> 16) - left, top - (y0 >> 16));
+    let b = scratch(s, 2);
+    poke16(b, c);
+    let step = text_width(s, font, Wide { at: b, count: 1 }, 0);
+    s.w32(metrics, if width < 1 { 1 } else { width as u64 })?;
+    s.w32(metrics + 4, if height < 1 { 1 } else { height as u64 })?;
+    s.w32(metrics + 8, left as u64)?;
+    s.w32(metrics + 12, top as u64)?;
+    s.w16(metrics + 16, step as u64)?;
+    s.w16(metrics + 18, 0)?;
+    if format == 0 { return Ok(1); }
+    if count == 0 { return Ok(0); }
+    let size = size & 0xFFFFFFFF;
+    if format == 2 || format == 3 {
+        let (from, n) = polygons(s, at, n, format == 3);
+        if to == 0 || size == 0 { return Ok(n); }
+        if size < n { return Ok(GDI_ERROR); }
+        s.give(to, from, n)?;
+        return Ok(n);
+    }
+    let (width, height) = (width as u64, height as u64);
+    // The rows end on 4 bytes.
+    let row = if format == 1 { round_up((width + 7) / 8, 4) } else { round_up(width, 4) };
+    let need = row * height;
+    if to == 0 || size == 0 { return Ok(need); }
+    if size < need { return Ok(GDI_ERROR); }
+    let levels = scratch(s, width * height + 1);
+    fill(levels, 0, width * height);
+    rasterize(s, l, count, left, top, width, height, match format { 1 => 1, 4 => 2, 5 => 4, _ => 8 }, levels);
+    let out = scratch(s, need);
+    fill(out, 0, need);
+    let mut y = 0u64;
+    while y < height {
+        let mut x = 0u64;
+        while x < width {
+            let v = peek8(levels + width * y + x);
+            if format != 1 { poke8(out + row * y + x, v); }
+            else if v != 0 { let p = out + row * y + x / 8; poke8(p, peek8(p) | (128 >> ((x & 7) as u32))); }
+            x += 1;
+        }
+        y += 1;
+    }
+    s.give(to, out, need)?;
+    Ok(need)
+}
+pub fn GetGlyphOutlineW<S: Sys>(s: &S, h: u64, c: u64, format: u64, metrics: u64, size: u64, to: u64, matrix: u64) -> Answer { outline(s, h, c & 0xFFFF, format, metrics, size, to, matrix) }
+pub fn GetGlyphOutlineA<S: Sys>(s: &S, h: u64, c: u64, format: u64, metrics: u64, size: u64, to: u64, matrix: u64) -> Answer {
+    let c = if format & 0x80 != 0 { c & 0xFFFF } else {
+        let b = scratch(s, 1);
+        poke8(b, c);
+        crate::text::widen(s, crate::text::ANSI, b, 1).0.get(0)
+    };
+    outline(s, h, c, format, metrics, size, to, matrix)
+}
+
+// Glyph indices: as GetGlyphIndices gives them, the characters.
+
+pub fn GetTextExtentPointI<S: Sys>(s: &S, h: u64, at: u64, count: u64, to: u64) -> Answer { GetTextExtentPoint32W(s, h, at, count, to) }
+pub fn GetTextExtentExPointI<S: Sys>(s: &S, h: u64, at: u64, count: u64, most: u64, fit: u64, dx: u64, to: u64) -> Answer { GetTextExtentExPointW(s, h, at, count, most, fit, dx, to) }
+fn width_of<S: Sys>(s: &S, d: u64, first: u64, at: u64, i: u64) -> Result<u64, Fault> {
+    let b = scratch(s, 2);
+    poke16(b, if at != 0 { s.r16(at + 2 * i)? } else { first + i });
+    Ok(text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0) as u64)
+}
+pub fn GetCharABCWidthsI<S: Sys>(s: &S, h: u64, first: u64, count: u64, at: u64, to: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < count & 0xFFFFFFFF {
+        s.w32(to + 12 * i, 0)?;
+        s.w32(to + 12 * i + 4, width_of(s, d, first & 0xFFFF, at, i)?)?;
+        s.w32(to + 12 * i + 8, 0)?;
+        i += 1;
+    }
+    Ok(1)
+}
+pub fn GetCharWidthI<S: Sys>(s: &S, h: u64, first: u64, count: u64, at: u64, to: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    let mut i = 0u64;
+    while i < count & 0xFFFFFFFF { s.w32(to + 4 * i, width_of(s, d, first & 0xFFFF, at, i)?)?; i += 1; }
+    Ok(1)
+}
+/// GetFontUnicodeRanges: a GLYPHSET with the ranges that the Mac's fonts have, together with those that Core Text takes in
+/// their place. Partial: the same for each font.
+pub fn GetFontUnicodeRanges<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if dc_of(s, h) == 0 { return Ok(0); }
+    const RANGES: [u64; 16] = [0x20, 95, 0xA0, 0x1B0, 0x370, 0x1C0, 0x1E00, 0x100, 0x2010, 0x50, 0x20A0, 0x20, 0x3000, 0x100, 0x4E00, 0x5200];
+    let size = 16 + 4 * 8;
+    if to == 0 { return Ok(size); }
+    s.w32(to, size)?;
+    s.w32(to + 4, 0)?;
+    s.w32(to + 12, 8)?;
+    let (mut total, mut i) = (0u64, 0u64);
+    while i < 8 {
+        s.w16(to + 16 + 4 * i, RANGES[2 * i as usize])?;
+        s.w16(to + 18 + 4 * i, RANGES[2 * i as usize + 1])?;
+        total += RANGES[2 * i as usize + 1];
+        i += 1;
+    }
+    s.w32(to + 8, total)?;
+    Ok(size)
+}
+
+// Others.
+
+pub fn CancelDC<S: Sys>(s: &S, h: u64) -> Answer { Ok(if dc_of(s, h) != 0 { 1 } else { 0 }) }
+/// Escape and ExtEscape: 0, as QUERYESCSUPPORT says of each that the driver doesn't have it.
+pub fn Escape<S: Sys>(_s: &S, _h: u64, _what: u64, _size: u64, _from: u64, _to: u64) -> Answer { Ok(0) }
+pub fn ExtEscape<S: Sys>(_s: &S, _h: u64, _what: u64, _size: u64, _from: u64, _room: u64, _to: u64) -> Answer { Ok(0) }
+/// GetICMProfile: no profile is set for the DC.
+pub fn GetICMProfileW<S: Sys>(s: &S, h: u64, size: u64, _to: u64) -> Answer { if dc_of(s, h) == 0 || size == 0 { return fail(s, 87); } fail(s, 2) }
+pub fn GetICMProfileA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer { GetICMProfileW(s, h, size, to) }
+/// The bounds of what was drawn aren't kept: DCB_RESET 1, an empty rectangle.
+pub fn GetBoundsRect<S: Sys>(s: &S, h: u64, to: u64, _flags: u64) -> Answer { if dc_of(s, h) == 0 { return Ok(0); } s.clear(to, 16)?; Ok(1) }
+pub fn SetBoundsRect<S: Sys>(s: &S, h: u64, _at: u64, _flags: u64) -> Answer { Ok(if dc_of(s, h) == 0 { 0 } else { 9 }) }
+/// WidenPath: as no path is kept, there is none: ERROR_CAN_NOT_COMPLETE.
+pub fn WidenPath<S: Sys>(s: &S, _h: u64) -> Answer { fail(s, 1003) }
+pub fn RemoveFontResourceW<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
+pub fn RemoveFontResourceA<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
+
+/// ExtFloodFill: FLOODFILLBORDER 0 up to the color, FLOODFILLSURFACE 1 what has the color, filled with the DC's brush. Row by
+/// row from the point: each run of pixels, then the runs above and below it that touch it.
+pub fn ExtFloodFill<S: Sys>(s: &S, h: u64, x: u64, y: u64, color: u64, kind: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    let color = color & 0xFFFFFF;
+    let surface = kind & 0xFFFFFFFF == 1;
+    let (x, y) = (signed32(x) as i64, signed32(y) as i64);
+    let room = crate::process::guest_keep(s, 16);
+    if room == 0 { return Ok(0); }
+    crate::gdi::GetClipBox(s, h, room)?;
+    let (l, t, r, b) = (signed32(s.r32(room)?) as i64, signed32(s.r32(room + 4)?) as i64, signed32(s.r32(room + 8)?) as i64, signed32(s.r32(room + 12)?) as i64);
+    crate::k_memory::free_guest(s, room);
+    if x < l || x >= r || y < t || y >= b || r - l > 16384 || b - t > 16384 { return Ok(0); }
+    let (width, height) = ((r - l) as u64, (b - t) as u64);
+    // 1 for a pixel that is to be filled, 2 for one that is taken.
+    let map = crate::own::keep(width * height);
+    let mut i = 0u64;
+    while i < width * height {
+        let c = GetPixel(s, h, (l + (i % width) as i64) as u64, (t + (i / width) as i64) as u64)?;
+        poke8(map + i, if c != 0xFFFFFFFF && (c == color) == surface { 1 } else { 0 });
+        i += 1;
+    }
+    let start = (y - t) as u64 * width + (x - l) as u64;
+    if peek8(map + start) != 1 { crate::own::give_back(map); return Ok(0); }
+    // Each run is put on the list once, so there are at most as many as pixels.
+    let list = crate::own::keep(8 * (width * height + 1));
+    poke(list, start);
+    poke8(map + start, 2);
+    let mut left = 1u64;
+    while left != 0 {
+        left -= 1;
+        let p = peek(list + 8 * left);
+        let row = p - p % width;
+        let (mut a, mut e) = (p, p + 1);
+        while a > row && peek8(map + a - 1) == 1 { a -= 1; }
+        while e < row + width && peek8(map + e) == 1 { e += 1; }
+        i = a;
+        while i < e { poke8(map + i, 2); i += 1; }
+        let mut side = 0u64;
+        while side < 2 {
+            let there = if side == 0 { row != 0 } else { row + width < width * height };
+            if there {
+                i = a;
+                while i < e {
+                    let q = if side == 0 { i - width } else { i + width };
+                    if peek8(map + q) == 1 && (i == a || peek8(map + q - 1) != 1) { poke(list + 8 * left, q); left += 1; }
+                    i += 1;
+                }
+            }
+            side += 1;
+        }
+        crate::gdi::PatBlt(s, h, (l + (a - row) as i64) as u64, (t + (row / width) as i64) as u64, e - a, 1, 0xF00021)?;
+    }
+    crate::own::give_back(list);
+    crate::own::give_back(map);
+    Ok(1)
+}
+pub fn FloodFill<S: Sys>(s: &S, h: u64, x: u64, y: u64, color: u64) -> Answer { ExtFloodFill(s, h, x, y, color, 0) }
+
+/// ResizePalette: entries that are added are black.
+pub fn ResizePalette<S: Sys>(s: &S, h: u64, count: u64) -> Answer {
+    let o = crate::gdi::of_type(s, h, crate::gdi::OBJ_PAL);
+    let count = count & 0xFFFFFFFF;
+    if o == 0 || count == 0 || count > 1024 { return fail(s, 87); }
+    let (n, old) = (peek(o + crate::gdi::L_COUNT), peek(o + crate::gdi::L_ENTRIES));
+    let e = crate::own::keep(4 * count + 4);
+    fill(e, 0, 4 * count);
+    copy(e, old, 4 * least(n, count));
+    poke(o + crate::gdi::L_ENTRIES, e);
+    poke(o + crate::gdi::L_COUNT, count);
+    crate::own::give_back(old);
+    Ok(1)
+}

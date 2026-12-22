@@ -185,3 +185,33 @@ data MastCxxTypes 1664
 ??_V@YAXPEAX_K@Z = msvcrt.operator_delete_sized
 
 same ucrtbase.dll
+
+module crt_more crt
+sscanf i32(str,str) partial
+sscanf_s i32(str,str) partial
+swscanf i32(wstr,wstr) partial
+swscanf_s i32(wstr,wstr) partial
+fscanf i32(ptr,str) partial
+_vscprintf i32(str,ptr) partial
+_vscwprintf i32(wstr,ptr) partial
+_scprintf i32(str) partial
+_scwprintf i32(wstr) partial
+_snwprintf_s i32(ptr,u64,u64,wstr) partial
+_snprintf_s i32(ptr,u64,u64,str) partial
+_tempnam ptr(str,str) partial
+___lc_handle_func ptr() implemented -
+time = ucrtbase._time64
+ctime = ucrtbase._ctime64
+_wctime = ucrtbase._wctime64
+_setjmp = ucrtbase.__intrinsic_setjmp
+_setjmpex = ucrtbase.__intrinsic_setjmpex
+___mb_cur_max_l_func = ucrtbase.___mb_cur_max_func
+??0exception@@QEAA@XZ = msvcrt.exception_new
+??0exception@@QEAA@AEBQEBDH@Z = msvcrt.exception_kept
+??0exception@@QEAA@AEBQEBD@Z = msvcrt.exception_from
+??0exception@@QEAA@AEBV0@@Z = msvcrt.exception_copy
+??1exception@@UEAA@XZ = msvcrt.exception_end
+?what@exception@@UEBAPEBDXZ = msvcrt.exception_what
+data __badioinfo 96
+data __pioinfo 512
+data __mb_cur_max 4

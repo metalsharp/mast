@@ -1,0 +1,21 @@
+# psapi.dll: what processes have in memory; the functions are kernel32's K32 ones.
+dll psapi.dll 0x186600000
+EnumProcesses = kernelbase.K32EnumProcesses
+GetProcessMemoryInfo = kernelbase.K32GetProcessMemoryInfo
+EnumProcessModules = kernelbase.K32EnumProcessModules
+EnumProcessModulesEx = kernelbase.K32EnumProcessModulesEx
+GetModuleBaseNameW = kernelbase.K32GetModuleBaseNameW
+GetModuleBaseNameA = kernelbase.K32GetModuleBaseNameA
+GetModuleFileNameExW = kernelbase.K32GetModuleFileNameExW
+GetModuleFileNameExA = kernelbase.K32GetModuleFileNameExA
+GetModuleInformation = kernelbase.K32GetModuleInformation
+GetPerformanceInfo = kernelbase.K32GetPerformanceInfo
+EmptyWorkingSet = kernelbase.K32EmptyWorkingSet
+QueryWorkingSet = kernelbase.K32QueryWorkingSet
+QueryWorkingSetEx = kernelbase.K32QueryWorkingSetEx
+GetMappedFileNameW = kernelbase.K32GetMappedFileNameW
+GetMappedFileNameA = kernelbase.K32GetMappedFileNameA
+EnumPageFilesW = kernelbase.K32EnumPageFilesW
+EnumPageFilesA = kernelbase.K32EnumPageFilesA
+GetProcessImageFileNameW = kernelbase.K32GetProcessImageFileNameW
+GetProcessImageFileNameA = kernelbase.K32GetProcessImageFileNameA

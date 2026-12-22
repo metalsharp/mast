@@ -1,0 +1,176 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! dbghelp's functions that few programs call, and imagehlp's. Mast has no symbol files, so there are no lines, types or
+//! symbols beyond the exports that `dbghelp` finds: what asks for them fails as it does for a module without symbols.
+
+use crate::dbghelp;
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, maybe_wide};
+use crate::k_memory::{free_guest, guest_narrow};
+use crate::module;
+use crate::own::{Wide, lower};
+use crate::process::guest_keep;
+use crate::state::*;
+
+const ERROR_FILE_NOT_FOUND: u64 = 2;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_INVALID_ADDRESS: u64 = 487;
+
+/// What a program registers to be asked for unwind data or told of loading: kept by none, as neither happens.
+pub fn SymRegisterFunctionEntryCallback64<S: Sys>(s: &S, _process: u64, callback: u64, _context: u64) -> Answer { if callback == 0 { return fail(s, ERROR_BAD_PARAMETER); } Ok(1) }
+pub fn SymRegisterCallbackW64<S: Sys>(s: &S, _process: u64, callback: u64, _context: u64) -> Answer { if callback == 0 { return fail(s, ERROR_BAD_PARAMETER); } Ok(1) }
+/// Without symbols no frame has functions that were put into another.
+pub fn SymAddrIncludeInlineTrace<S: Sys>(_s: &S, _process: u64, _address: u64) -> Answer { Ok(0) }
+pub fn SymQueryInlineTrace<S: Sys>(s: &S, _process: u64, _start: u64, _context: u64, _return: u64, _now: u64, _found: u64, _frame: u64) -> Answer { fail(s, ERROR_INVALID_ADDRESS) }
+pub fn SymFromInlineContext<S: Sys>(s: &S, process: u64, address: u64, _context: u64, displacement: u64, info: u64) -> Answer { dbghelp::SymFromAddr(s, process, address, displacement, info) }
+pub fn SymFromInlineContextW<S: Sys>(s: &S, process: u64, address: u64, _context: u64, displacement: u64, info: u64) -> Answer { dbghelp::SymFromAddrW(s, process, address, displacement, info) }
+pub fn SymGetLineFromInlineContext<S: Sys>(s: &S, _process: u64, _address: u64, _context: u64, _base: u64, _displacement: u64, _line: u64) -> Answer { fail(s, ERROR_INVALID_ADDRESS) }
+pub fn SymGetLineFromInlineContextW<S: Sys>(s: &S, _process: u64, _address: u64, _context: u64, _base: u64, _displacement: u64, _line: u64) -> Answer { fail(s, ERROR_INVALID_ADDRESS) }
+
+/// SymFindFileInPath: a file in the folders of a path, or of the symbols' search path. Partial: `id`, `two` and `three`,
+/// which a symbol server would want, aren't looked at.
+pub fn SymFindFileInPathW<S: Sys>(s: &S, process: u64, path: u64, name: u64, _id: u64, _two: u64, _three: u64, _flags: u64, found: u64, callback: u64, context: u64) -> Answer {
+    let w = maybe_wide(s, name)?;
+    if w.count == 0 || found == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let mut places = maybe_wide(s, path)?;
+    let kept = guest_keep(s, 4096);
+    if kept == 0 { return fail(s, 8); }
+    if places.count == 0 { dbghelp::SymGetSearchPathW(s, process, kept, 2048)?; places = s.wide(kept)?; }
+    free_guest(s, kept);
+    let mut left = places;
+    while left.count != 0 {
+        let n = left.find(59);
+        let place = left.first(n);
+        left = left.from(n + 1);
+        if place.count == 0 || place.find(42) < place.count { continue; }
+        let mut b = crate::own::Buffer::new(s);
+        b.wide(place);
+        if place.get(place.count - 1) != 92 { b.unit(92); }
+        b.wide(w);
+        let full = b.done();
+        if full.count >= 260 || crate::k_files::found(s, full).is_err() { continue; }
+        s.give_wide(found, full)?;
+        // The callback says no to one that is right.
+        if callback != 0 && s.call(callback, &[found, context])? & 0xFFFFFFFF != 0 { continue; }
+        return Ok(1);
+    }
+    fail(s, ERROR_FILE_NOT_FOUND)
+}
+/// EnumerateLoadedModules64: each module's name, its base and its size. The other names are of the same.
+pub fn EnumerateLoadedModules64<S: Sys>(s: &S, _process: u64, callback: u64, context: u64) -> Answer {
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = module::nth(s, i);
+        let at = guest_narrow(s, module::full_path(m))?;
+        let r = s.call(callback, &[at, peek(m + module::BASE), peek(m + module::SIZE), context])?;
+        free_guest(s, at);
+        if r & 0xFFFFFFFF == 0 { break; }
+        i += 1;
+    }
+    Ok(1)
+}
+/// GetTimestampForLoadedLibrary: the TimeDateStamp of an image's headers.
+pub fn GetTimestampForLoadedLibrary<S: Sys>(s: &S, base: u64) -> Answer {
+    let nt = dbghelp::ImageNtHeader(s, base)?;
+    if nt == 0 { return Ok(0); }
+    s.r32(nt + 8)
+}
+/// The section header that has an address of an image, or 0.
+fn section<S: Sys>(s: &S, nt: u64, address: u64) -> Answer {
+    let (count, optional) = (s.r16(nt + 6)?, s.r16(nt + 20)?);
+    let first = nt + 24 + optional;
+    let mut i = 0u64;
+    while i < count {
+        let h = first + 40 * i;
+        let (start, size) = (s.r32(h + 12)?, most(s.r32(h + 8)?, s.r32(h + 16)?));
+        if address >= start && address < start + size { return Ok(h); }
+        i += 1;
+    }
+    Ok(0)
+}
+pub fn ImageRvaToSection<S: Sys>(s: &S, nt: u64, _base: u64, address: u64) -> Answer { section(s, nt, address & 0xFFFFFFFF) }
+/// ImageRvaToVa: where an address relative to an image is in its file as `base` has it. `last` is a section to try first.
+pub fn ImageRvaToVa<S: Sys>(s: &S, nt: u64, base: u64, address: u64, last: u64) -> Answer {
+    let address = address & 0xFFFFFFFF;
+    let h = section(s, nt, address)?;
+    if h == 0 { return Ok(0); }
+    s.want64(last, h)?;
+    let into = address - s.r32(h + 12)?;
+    if into >= s.r32(h + 16)? { return Ok(0); }
+    Ok(base + s.r32(h + 20)? + into)
+}
+/// ImagehlpApiVersion: API_VERSION is the numbers 4, 0 and 12 and a zero, kept for the process.
+pub fn ImagehlpApiVersionEx<S: Sys>(s: &S, _wanted: u64) -> Answer {
+    let place = crate::k_process::kept(s, crate::k_process::MORE);
+    if peek(place) == 0 {
+        let at = guest_keep(s, 16);
+        if at == 0 { return Ok(0); }
+        poke(place, at);
+        s.w64(at, 4)?;
+        s.w64(at + 8, 12)?;
+    }
+    Ok(peek(place))
+}
+pub fn ImagehlpApiVersion<S: Sys>(s: &S) -> Answer { ImagehlpApiVersionEx(s, 0) }
+
+/// Whether a text goes with an expression of SymMatchString: ? any character, * any run of them, # any run of the one
+/// before it, and [ab] one of these.
+fn matches(w: Wide, i: u64, e: Wide, k: u64, whole: bool) -> bool {
+    let (mut i, mut k) = (i, k);
+    while k < e.count {
+        if e.get(k) == 42 {
+            let mut j = i;
+            while j <= w.count { if matches(w, j, e, k + 1, whole) { return true; } j += 1; }
+            return false;
+        }
+        // One character: what it may be, and where the expression goes on.
+        let mut next = k + 1;
+        if e.get(k) == 91 { next = k + e.from(k).find(93) + 1; }
+        if e.get(next) == 35 {
+            let mut j = i;
+            loop {
+                if matches(w, j, e, next + 1, whole) { return true; }
+                if j >= w.count || !one(w.get(j), e, k, whole) { return false; }
+                j += 1;
+            }
+        }
+        if i >= w.count || !one(w.get(i), e, k, whole) { return false; }
+        i += 1;
+        k = next;
+    }
+    i == w.count
+}
+fn one(c: u64, e: Wide, k: u64, whole: bool) -> bool {
+    let a = if whole { c } else { lower(c) };
+    if e.get(k) == 63 { return true; }
+    if e.get(k) != 91 { let b = e.get(k); return a == if whole { b } else { lower(b) }; }
+    let mut i = k + 1;
+    while i < e.count && e.get(i) != 93 {
+        let b = if whole { e.get(i) } else { lower(e.get(i)) };
+        if e.get(i + 1) == 45 && e.get(i + 2) != 93 && i + 2 < e.count { let z = if whole { e.get(i + 2) } else { lower(e.get(i + 2)) }; if a >= b && a <= z { return true; } i += 3; continue; }
+        if a == b { return true; }
+        i += 1;
+    }
+    false
+}
+pub fn SymMatchStringA<S: Sys>(s: &S, text: u64, expression: u64, case: u64) -> Answer {
+    let (w, e) = (maybe_narrow(s, text)?, maybe_narrow(s, expression)?);
+    Ok(if matches(w, 0, e, 0, case & 0xFFFFFFFF != 0) { 1 } else { 0 })
+}
+pub fn SymMatchStringW<S: Sys>(s: &S, text: u64, expression: u64, case: u64) -> Answer {
+    let (w, e) = (maybe_wide(s, text)?, maybe_wide(s, expression)?);
+    Ok(if matches(w, 0, e, 0, case & 0xFFFFFFFF != 0) { 1 } else { 0 })
+}
+/// SymGetHomeDirectory: hdHome 0, hdSym 1 and hdSrc 2, under C:\ProgramData\dbg, or what SymSetHomeDirectory gave.
+pub fn SymGetHomeDirectoryW<S: Sys>(s: &S, kind: u64, to: u64, room: u64) -> Answer {
+    let w = match kind & 0xFFFFFFFF {
+        0 => crate::own::ascii(s, b"C:\\ProgramData\\dbg"),
+        1 => crate::own::ascii(s, b"C:\\ProgramData\\dbg\\sym"),
+        2 => crate::own::ascii(s, b"C:\\ProgramData\\dbg\\src"),
+        _ => return fail(s, ERROR_BAD_PARAMETER),
+    };
+    if room <= w.count { return fail(s, 122); }
+    s.give_wide(to, w)?;
+    Ok(to)
+}

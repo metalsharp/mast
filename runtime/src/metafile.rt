@@ -1,0 +1,727 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Enhanced metafiles, by the published format [MS-EMF]. Playing one maps each record's coordinates by the metafile's own
+//! window, viewport and world transform into the rectangle asked for, and draws with gdi32's functions. Partial: a DC that
+//! records draws into a bitmap, and the metafile that comes of it has that picture and the program's comments rather than
+//! a record for each call; paths and palettes are left out when playing.
+
+use crate::effects::*;
+use crate::gdi::{self, of_type};
+use crate::k_base::fail;
+use crate::k_memory::free_guest;
+use crate::k_process::{PLAYING, RECORDINGS, kept};
+use crate::own::{Wide, copy, fill, give_back, keep, keep_wide};
+use crate::process::guest_keep;
+use crate::state::*;
+
+const OBJ_ENHMETAFILE: u64 = 13;
+// A metafile's object: its bytes, in the program's memory, and how many.
+pub const E_DATA: u64 = 24;
+pub const E_SIZE: u64 = 32;
+const E_RECORD: u64 = 40;
+
+pub fn open<S: Sys>(s: &S, h: u64) -> u64 { of_type(s, h, OBJ_ENHMETAFILE) }
+/// An object with these bytes, which it takes.
+pub fn object_with<S: Sys>(s: &S, data: u64, size: u64) -> u64 {
+    let (h, o) = gdi::new_object(s, OBJ_ENHMETAFILE, E_RECORD);
+    poke(o + E_DATA, data);
+    poke(o + E_SIZE, size);
+    h
+}
+/// Whether the bytes are a metafile: EMR_HEADER, " EMF", and a size that fits.
+fn good(at: u64, size: u64) -> bool { size >= 108 && peek32(at) == 1 && peek32(at + 40) == 0x464D4520 && peek32(at + 48) <= size && peek32(at + 4) >= 88 && peek32(at + 4) <= size }
+pub fn from_bytes<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    if !good(at, size) { return fail(s, 13); }
+    let size = peek32(at + 48);
+    let g = guest_keep(s, size);
+    if g == 0 { return fail(s, 8); }
+    s.give(g, at, size)?;
+    Ok(object_with(s, g, size))
+}
+
+pub fn SetEnhMetaFileBits<S: Sys>(s: &S, size: u64, at: u64) -> Answer { let size = size & 0xFFFFFFFF; let p = s.span(at, size, READ)?; from_bytes(s, p, size) }
+pub fn GetEnhMetaFileBits<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return fail(s, 6); }
+    let n = peek(o + E_SIZE);
+    if to == 0 { return Ok(n); }
+    if size & 0xFFFFFFFF < n { return fail(s, 122); }
+    let p = s.span(peek(o + E_DATA), n, READ)?;
+    s.give(to, p, n)?;
+    Ok(n)
+}
+pub fn GetEnhMetaFileW<S: Sys>(s: &S, name: u64) -> Answer {
+    let w = s.wide(name)?;
+    match crate::k_volumes::whole_file(s, w) { Ok((at, size)) => from_bytes(s, at, size), Err(_) => fail(s, 2) }
+}
+pub fn GetEnhMetaFileA<S: Sys>(s: &S, name: u64) -> Answer {
+    let w = crate::k_base::narrow_in(s, name)?;
+    match crate::k_volumes::whole_file(s, w) { Ok((at, size)) => from_bytes(s, at, size), Err(_) => fail(s, 2) }
+}
+/// GetEnhMetaFileHeader: ENHMETAHEADER, as much as there is room for.
+pub fn GetEnhMetaFileHeader<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return fail(s, 6); }
+    let data = peek(o + E_DATA);
+    let n = least(s.r32(data + 4)?, 108);
+    if to == 0 { return Ok(n); }
+    let n = least(n, size & 0xFFFFFFFF);
+    let p = s.span(data, n, READ)?;
+    s.give(to, p, n)?;
+    Ok(n)
+}
+pub fn GetEnhMetaFileDescriptionW<S: Sys>(s: &S, h: u64, room: u64, to: u64) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return Ok(0xFFFFFFFF); }
+    let data = peek(o + E_DATA);
+    let (n, from) = (s.r32(data + 60)?, s.r32(data + 64)?);
+    if n == 0 || from + 2 * n > peek(o + E_SIZE) { return Ok(0); }
+    if to == 0 { return Ok(n); }
+    let n = least(n, room & 0xFFFFFFFF);
+    let p = s.span(data + from, 2 * n, READ)?;
+    s.give(to, p, 2 * n)?;
+    Ok(n)
+}
+pub fn GetEnhMetaFilePaletteEntries<S: Sys>(s: &S, h: u64, _count: u64, _to: u64) -> Answer { Ok(if open(s, h) == 0 { 0xFFFFFFFF } else { 0 }) }
+pub fn DeleteEnhMetaFile<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return fail(s, 6); }
+    free_guest(s, peek(o + E_DATA));
+    gdi::remove(s, h);
+    give_back(o);
+    Ok(1)
+}
+/// Writes a metafile to a file. False if it can't.
+pub fn save<S: Sys>(s: &S, name: Wide, data: u64, size: u64) -> Result<bool, Fault> {
+    let at = crate::k_memory::guest_wide(s, name)?;
+    if at == 0 { return Ok(false); }
+    // GENERIC_WRITE, CREATE_ALWAYS
+    let h = crate::k_files::CreateFileW(s, at, 0x40000000, 0, 0, 2, 0x80, 0)?;
+    free_guest(s, at);
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(false); }
+    let wrote = crate::k_files::WriteFile(s, h, data, size, 0, 0)?;
+    crate::k_files::CloseHandle(s, h)?;
+    Ok(wrote != 0)
+}
+fn copied<S: Sys>(s: &S, h: u64, name: Option<Wide>) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return fail(s, 6); }
+    let (data, size) = (peek(o + E_DATA), peek(o + E_SIZE));
+    if let Some(w) = name { if !save(s, w, data, size)? { return Ok(0); } }
+    let p = s.span(data, size, READ)?;
+    from_bytes(s, p, size)
+}
+pub fn CopyEnhMetaFileW<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = if name == 0 { None } else { Some(s.wide(name)?) }; copied(s, h, w) }
+pub fn CopyEnhMetaFileA<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = if name == 0 { None } else { Some(crate::k_base::narrow_in(s, name)?) }; copied(s, h, w) }
+
+// Recording.
+
+// A recording: the next one, the DC, its bitmap and the one it had, its size, the frame as given (four numbers of a
+// hundredth of a millimetre) and whether it was, the file's name, the description, and the comments' records.
+const R_NEXT: u64 = 0;
+const R_DC: u64 = 8;
+const R_BITMAP: u64 = 16;
+const R_OLD: u64 = 24;
+pub const R_WIDTH: u64 = 32;
+pub const R_HEIGHT: u64 = 40;
+const R_FRAME: u64 = 48;
+const R_FRAMED: u64 = 80;
+pub const R_NAME: u64 = 88;
+const R_ABOUT: u64 = 104;
+const R_NOTES: u64 = 120;
+const R_NOTED: u64 = 128;
+const R_NOTE_ROOM: u64 = 136;
+const R_NOTE_COUNT: u64 = 144;
+/// Whether it is to be a Windows-format metafile, see `wmf`.
+pub const R_WINDOWS: u64 = 152;
+const R_SIZE: u64 = 160;
+
+pub fn recording<S: Sys>(s: &S, dc: u64) -> u64 {
+    let mut r = peek(kept(s, RECORDINGS));
+    while r != 0 && peek(r + R_DC) != dc { r = peek(r + R_NEXT); }
+    r
+}
+/// The screen in pixels and millimetres.
+pub fn screen<S: Sys>(s: &S) -> Result<(u64, u64, u64, u64), Fault> {
+    Ok((gdi::GetDeviceCaps(s, 0, 8)?, gdi::GetDeviceCaps(s, 0, 10)?, most(gdi::GetDeviceCaps(s, 0, 4)?, 1), most(gdi::GetDeviceCaps(s, 0, 6)?, 1)))
+}
+pub fn create<S: Sys>(s: &S, name: Option<Wide>, frame: u64, about: Wide) -> Answer {
+    let (width, height, _, _) = screen(s)?;
+    let given = if frame == 0 { 0 } else { s.span(frame, 16, READ)? };
+    let dc = gdi::CreateCompatibleDC(s, 0)?;
+    let bitmap = gdi::CreateBitmap(s, width, height, 1, 32, 0)?;
+    if dc == 0 || bitmap == 0 { return fail(s, 8); }
+    let old = gdi::SelectObject(s, dc, bitmap)?;
+    // WHITENESS
+    gdi::PatBlt(s, dc, 0, 0, width, height, 0xFF0062)?;
+    let r = keep(R_SIZE);
+    fill(r, 0, R_SIZE);
+    poke(r + R_NEXT, peek(kept(s, RECORDINGS)));
+    poke(r + R_DC, dc);
+    poke(r + R_BITMAP, bitmap);
+    poke(r + R_OLD, old);
+    poke(r + R_WIDTH, width);
+    poke(r + R_HEIGHT, height);
+    if given != 0 { let mut i = 0u64; while i < 4 { poke(r + R_FRAME + 8 * i, signed32(peek32(given + 4 * i))); i += 1; } poke(r + R_FRAMED, 1); }
+    if let Some(w) = name { let k = keep_wide(w); poke(r + R_NAME, k.at); poke(r + R_NAME + 8, k.count); }
+    if about.count != 0 { let k = keep_wide(about); poke(r + R_ABOUT, k.at); poke(r + R_ABOUT + 8, k.count); }
+    poke(kept(s, RECORDINGS), r);
+    Ok(dc)
+}
+/// CreateEnhMetaFile: the description is two texts, each with a zero, and another zero.
+pub fn CreateEnhMetaFileW<S: Sys>(s: &S, _like: u64, name: u64, frame: u64, about: u64) -> Answer {
+    let w = if name == 0 { None } else { Some(s.wide(name)?) };
+    let mut n = 0u64;
+    if about != 0 { let mut zeros = 0u64; while zeros < 2 { if s.r16(about + 2 * n)? == 0 { zeros += 1; } n += 1; } n += 1; }
+    let text = Wide { at: if n == 0 { 0 } else { s.span(about, 2 * n, READ)? }, count: n };
+    create(s, w, frame, text)
+}
+pub fn CreateEnhMetaFileA<S: Sys>(s: &S, _like: u64, name: u64, frame: u64, _about: u64) -> Answer {
+    let w = if name == 0 { None } else { Some(crate::k_base::narrow_in(s, name)?) };
+    create(s, w, frame, Wide { at: 0, count: 0 })
+}
+/// GdiComment: a record of the program's own, EMR_GDICOMMENT 70: its size at 8 and the bytes after it.
+pub fn GdiComment<S: Sys>(s: &S, dc: u64, size: u64, at: u64) -> Answer {
+    let r = recording(s, dc);
+    let size = size & 0xFFFFFFFF;
+    if r == 0 { return Ok(if gdi::dc_of(s, dc) != 0 { 1 } else { 0 }); }
+    let p = s.span(at, size, READ)?;
+    let whole = 12 + round_up(size, 4);
+    if peek(r + R_NOTED) + whole > peek(r + R_NOTE_ROOM) {
+        let room = 2 * (peek(r + R_NOTED) + whole);
+        let k = keep(room);
+        if peek(r + R_NOTES) != 0 { copy(k, peek(r + R_NOTES), peek(r + R_NOTED)); give_back(peek(r + R_NOTES)); }
+        poke(r + R_NOTES, k);
+        poke(r + R_NOTE_ROOM, room);
+    }
+    let to = peek(r + R_NOTES) + peek(r + R_NOTED);
+    fill(to, 0, whole);
+    poke32(to, 70);
+    poke32(to + 4, whole);
+    poke32(to + 8, size);
+    copy(to + 12, p, size);
+    poke(r + R_NOTED, peek(r + R_NOTED) + whole);
+    poke(r + R_NOTE_COUNT, peek(r + R_NOTE_COUNT) + 1);
+    Ok(1)
+}
+/// The part of the picture that isn't white: left, top, right and bottom.
+fn drawn(bits: u64, width: u64, height: u64) -> (u64, u64, u64, u64) {
+    let (mut l, mut t, mut r, mut b) = (width, height, 0u64, 0u64);
+    let mut y = 0u64;
+    while y < height {
+        let mut x = 0u64;
+        while x < width {
+            if peek32(bits + 4 * (width * y + x)) & 0xFFFFFF != 0xFFFFFF {
+                l = least(l, x);
+                r = most(r, x + 1);
+                t = least(t, y);
+                b = y + 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if r == 0 { (0, 0, 1, 1) } else { (l, t, r, b) }
+}
+fn rect32(at: u64, l: u64, t: u64, r: u64, b: u64) { poke32(at, l); poke32(at + 4, t); poke32(at + 8, r); poke32(at + 12, b); }
+/// The picture of a recording, in the program's memory: a BITMAPINFOHEADER, the first row on top, and the rows; and
+/// the part of it that was drawn on.
+pub fn pixels<S: Sys>(s: &S, r: u64) -> Result<(u64, (u64, u64, u64, u64)), Fault> {
+    let (dc, width, height) = (peek(r + R_DC), peek(r + R_WIDTH), peek(r + R_HEIGHT));
+    let all = guest_keep(s, 40 + 4 * width * height);
+    if all == 0 { return Ok((0, (0, 0, 0, 0))); }
+    s.clear(all, 40)?;
+    s.w32(all, 40)?;
+    s.w32(all + 4, width)?;
+    s.w32(all + 8, minus(height))?;
+    s.w16(all + 12, 1)?;
+    s.w16(all + 14, 32)?;
+    gdi::SelectObject(s, dc, peek(r + R_OLD))?;
+    gdi::GetDIBits(s, dc, peek(r + R_BITMAP), 0, height, all + 40, all, 0)?;
+    Ok((all, drawn(s.span(all + 40, 4 * width * height, READ)?, width, height)))
+}
+/// Ends a recording: its DC, its bitmap and what it kept.
+pub fn ended<S: Sys>(s: &S, r: u64) -> Result<(), Fault> {
+    let mut at = kept(s, RECORDINGS);
+    while peek(at) != r { at = peek(at) + R_NEXT; }
+    poke(at, peek(r + R_NEXT));
+    gdi::DeleteObject(s, peek(r + R_BITMAP))?;
+    gdi::DeleteDC(s, peek(r + R_DC))?;
+    if peek(r + R_NAME) != 0 { give_back(peek(r + R_NAME)); }
+    if peek(r + R_ABOUT) != 0 { give_back(peek(r + R_ABOUT)); }
+    if peek(r + R_NOTES) != 0 { give_back(peek(r + R_NOTES)); }
+    give_back(r);
+    Ok(())
+}
+pub fn CloseEnhMetaFile<S: Sys>(s: &S, dc: u64) -> Answer {
+    let r = recording(s, dc);
+    if r == 0 || peek(r + R_WINDOWS) != 0 { return fail(s, 6); }
+    let (width, height) = (peek(r + R_WIDTH), peek(r + R_HEIGHT));
+    let (sw, sh, mw, mh) = screen(s)?;
+    let (all, (l, t, right, bottom)) = pixels(s, r)?;
+    if all == 0 { return fail(s, 8); }
+    let bits = s.span(all + 40, 4 * width * height, READ)?;
+    let (cw, ch) = (right - l, bottom - t);
+    let (notes, about) = (peek(r + R_NOTED), 2 * peek(r + R_ABOUT + 8));
+    let head = 108 + round_up(about, 4);
+    let picture = 80 + 40 + 4 * cw * ch;
+    let size = head + notes + picture + 20;
+    let data = guest_keep(s, size);
+    if data == 0 { free_guest(s, all); return fail(s, 8); }
+    let p = s.span(data, size, WRITE)?;
+    fill(p, 0, head + notes + 120);
+    poke32(p, 1);
+    poke32(p + 4, head);
+    rect32(p + 8, l, t, right - 1, bottom - 1);
+    if peek(r + R_FRAMED) != 0 { let f = r + R_FRAME; rect32(p + 24, peek(f), peek(f + 8), peek(f + 16), peek(f + 24)); }
+    else { rect32(p + 24, l * mw * 100 / sw, t * mh * 100 / sh, right * mw * 100 / sw, bottom * mh * 100 / sh); }
+    poke32(p + 40, 0x464D4520);
+    poke32(p + 44, 0x10000);
+    poke32(p + 48, size);
+    poke32(p + 52, 3 + peek(r + R_NOTE_COUNT));
+    poke16(p + 56, 1);
+    if about != 0 { poke32(p + 60, about / 2); poke32(p + 64, 108); copy(p + 108, peek(r + R_ABOUT), about); }
+    poke32(p + 72, sw);
+    poke32(p + 76, sh);
+    poke32(p + 80, mw);
+    poke32(p + 84, mh);
+    poke32(p + 100, mw * 1000);
+    poke32(p + 104, mh * 1000);
+    if notes != 0 { copy(p + head, peek(r + R_NOTES), notes); }
+    // EMR_STRETCHDIBITS
+    let q = p + head + notes;
+    poke32(q, 81);
+    poke32(q + 4, picture);
+    rect32(q + 8, l, t, right - 1, bottom - 1);
+    poke32(q + 24, l);
+    poke32(q + 28, t);
+    poke32(q + 40, cw);
+    poke32(q + 44, ch);
+    poke32(q + 48, 80);
+    poke32(q + 52, 40);
+    poke32(q + 56, 120);
+    poke32(q + 60, 4 * cw * ch);
+    poke32(q + 68, 0xCC0020);
+    poke32(q + 72, cw);
+    poke32(q + 76, ch);
+    poke32(q + 80, 40);
+    poke32(q + 84, cw);
+    poke32(q + 88, ch);
+    poke16(q + 92, 1);
+    poke16(q + 94, 32);
+    poke32(q + 100, 4 * cw * ch);
+    let mut y = 0u64;
+    while y < ch { copy(q + 120 + 4 * cw * (ch - 1 - y), bits + 4 * (width * (t + y) + l), 4 * cw); y += 1; }
+    // EMR_EOF: no palette, 16 the place of its entries, and its own size again.
+    let e = q + picture;
+    fill(e, 0, 20);
+    poke32(e, 14);
+    poke32(e + 4, 20);
+    poke32(e + 12, 16);
+    poke32(e + 16, 20);
+    free_guest(s, all);
+    let saved = if peek(r + R_NAME) == 0 { true } else { save(s, Wide { at: peek(r + R_NAME), count: peek(r + R_NAME + 8) }, data, size)? };
+    ended(s, r)?;
+    if !saved { free_guest(s, data); return Ok(0); }
+    Ok(object_with(s, data, size))
+}
+
+// Playing.
+
+// The state of a playing: the matrix from the reference device's pixels to the DC's units (six doubles: x's part of x, of
+// y, y's part of x, of y, and the shifts), the world transform, the window's and the viewport's origin and extent, the
+// mode of mapping; then the states that EMR_SAVEDC kept.
+pub const P_BASE: u64 = 0;
+const P_WORLD: u64 = 48;
+const P_WINDOW: u64 = 96;
+const P_VIEW: u64 = 128;
+const P_MODE: u64 = 160;
+const P_STATE: u64 = 168;
+const P_DEPTH: u64 = 168;
+pub const P_BEFORE: u64 = 176;
+const P_STACK: u64 = 184;
+const P_LEVELS: u64 = 16;
+pub const P_SIZE: u64 = P_STACK + P_STATE * P_LEVELS;
+
+fn real(at: u64) -> f64 { f64::from_bits(peek(at)) }
+fn put_real(at: u64, v: f64) { poke(at, v.to_bits()); }
+pub fn single(v: u64) -> f64 { f32::from_bits(v as u32) as f64 }
+pub fn whole(v: f64) -> i64 { if v >= 0.0 { (v + 0.5) as i64 } else { -((-v + 0.5) as i64) } }
+fn unit_matrix(at: u64) { fill(at, 0, 48); put_real(at, 1.0); put_real(at + 24, 1.0); }
+
+pub fn applied(m: u64, x: f64, y: f64) -> (f64, f64) { (x * real(m) + y * real(m + 16) + real(m + 32), x * real(m + 8) + y * real(m + 24) + real(m + 40)) }
+/// The scales of the mapping of the window to the viewport.
+fn scales(p: u64) -> (f64, f64) {
+    let (wx, wy) = (peek(p + P_WINDOW + 16) as i64, peek(p + P_WINDOW + 24) as i64);
+    let (vx, vy) = (peek(p + P_VIEW + 16) as i64, peek(p + P_VIEW + 24) as i64);
+    if peek(p + P_MODE) == 1 || wx == 0 || wy == 0 { return (1.0, 1.0); }
+    (vx as f64 / wx as f64, vy as f64 / wy as f64)
+}
+/// A record's point in the DC's units.
+pub fn point(p: u64, x: i64, y: i64) -> (i64, i64) {
+    let (x, y) = applied(p + P_WORLD, x as f64, y as f64);
+    let (sx, sy) = scales(p);
+    let x = (x - (peek(p + P_WINDOW) as i64) as f64) * sx + (peek(p + P_VIEW) as i64) as f64;
+    let y = (y - (peek(p + P_WINDOW + 8) as i64) as f64) * sy + (peek(p + P_VIEW + 8) as i64) as f64;
+    let (x, y) = applied(p + P_BASE, x, y);
+    (whole(x), whole(y))
+}
+/// A length across or up, for widths of pens and heights of fonts.
+pub fn length_of(p: u64, v: i64, up: bool) -> i64 {
+    let (x0, y0) = point(p, 0, 0);
+    let (x1, y1) = if up { point(p, 0, 1000) } else { point(p, 1000, 0) };
+    let (dx, dy) = ((x1 - x0) as f64, (y1 - y0) as f64);
+    let d = if up { dy } else { dx };
+    whole(v as f64 * (if d < 0.0 { -d } else { d }) / 1000.0)
+}
+/// Two numbers of a record as a point.
+fn at_point<S: Sys>(s: &S, p: u64, at: u64) -> Result<(u64, u64), Fault> {
+    let (x, y) = point(p, signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64);
+    Ok((x as u64 & 0xFFFFFFFF, y as u64 & 0xFFFFFFFF))
+}
+/// The far corner of a shape's box, which the format has inside of the box.
+fn at_corner<S: Sys>(s: &S, p: u64, at: u64) -> Result<(u64, u64), Fault> {
+    let (x, y) = point(p, number(s, at)? + 1, number(s, at + 4)? + 1);
+    Ok((x as u64 & 0xFFFFFFFF, y as u64 & 0xFFFFFFFF))
+}
+/// A place and a size as a place and a size, which may be negative.
+fn at_box<S: Sys>(s: &S, p: u64, place: u64, size: u64) -> Result<(u64, u64, u64, u64), Fault> {
+    let (x, y) = (signed32(s.r32(place)?) as i64, signed32(s.r32(place + 4)?) as i64);
+    let (w, h) = (signed32(s.r32(size)?) as i64, signed32(s.r32(size + 4)?) as i64);
+    let (x0, y0) = point(p, x, y);
+    let (x1, y1) = point(p, x + w, y + h);
+    Ok((x0 as u64 & 0xFFFFFFFF, y0 as u64 & 0xFFFFFFFF, (x1 - x0) as u64 & 0xFFFFFFFF, (y1 - y0) as u64 & 0xFFFFFFFF))
+}
+/// `count` points, of 16 or 32 bits each number, mapped into the program's memory at `to`.
+fn points<S: Sys>(s: &S, p: u64, at: u64, count: u64, small: bool, to: u64) -> Result<(), Fault> {
+    let mut i = 0u64;
+    while i < count {
+        let (x, y) = if small { let v = s.r32(at + 4 * i)?; (((v & 0xFFFF) ^ 0x8000) as i64 - 0x8000, ((v >> 16) ^ 0x8000) as i64 - 0x8000) }
+            else { (signed32(s.r32(at + 8 * i)?) as i64, signed32(s.r32(at + 8 * i + 4)?) as i64) };
+        let (x, y) = point(p, x, y);
+        s.w32(to + 8 * i, x as u64 & 0xFFFFFFFF)?;
+        s.w32(to + 8 * i + 4, y as u64 & 0xFFFFFFFF)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn number<S: Sys>(s: &S, at: u64) -> Result<i64, Fault> { Ok(signed32(s.r32(at)?) as i64) }
+fn float<S: Sys>(s: &S, at: u64) -> Result<f64, Fault> { Ok(number(s, at)? as f64) }
+/// The state for a DC, a metafile and a rectangle or 0.
+pub fn start<S: Sys>(s: &S, data: u64, rect: u64) -> Result<u64, Fault> {
+    let p = keep(P_SIZE);
+    fill(p, 0, P_SIZE);
+    unit_matrix(p + P_BASE);
+    unit_matrix(p + P_WORLD);
+    let one = [16u64, 24];
+    let mut i = 0usize;
+    while i < 2 { poke(p + P_WINDOW + one[i], 1); poke(p + P_VIEW + one[i], 1); i += 1; }
+    poke(p + P_MODE, 1);
+    if rect != 0 {
+        // The frame, in hundredths of a millimetre, in the reference device's pixels.
+        let (wide, high) = (float(s, data + 72)? / (float(s, data + 80)? * 100.0), float(s, data + 76)? / (float(s, data + 84)? * 100.0));
+        let (fl, ft, fr, fb) = (float(s, data + 24)? * wide, float(s, data + 28)? * high, float(s, data + 32)? * wide, float(s, data + 36)? * high);
+        let (l, t, r, b) = (float(s, rect)?, float(s, rect + 4)?, float(s, rect + 8)?, float(s, rect + 12)?);
+        if fr != fl && fb != ft {
+            let (sx, sy) = ((r - l) / (fr - fl), (b - t) / (fb - ft));
+            put_real(p + P_BASE, sx);
+            put_real(p + P_BASE + 24, sy);
+            put_real(p + P_BASE + 32, l - fl * sx);
+            put_real(p + P_BASE + 40, t - ft * sy);
+        }
+    }
+    Ok(p)
+}
+/// Two of the program's transforms, XFORM's six floats, one after the other into `to`: `at` first, then `m`.
+fn joined<S: Sys>(s: &S, at: u64, m: u64, before: bool, to: u64) -> Result<(), Fault> {
+    let mut a = [0.0f64; 6];
+    let mut i = 0usize;
+    while i < 6 { a[i] = single(s.r32(at + 4 * i as u64)?); i += 1; }
+    let b = [real(m), real(m + 8), real(m + 16), real(m + 24), real(m + 32), real(m + 40)];
+    let (f, g) = if before { (a, b) } else { (b, a) };
+    put_real(to, f[0] * g[0] + f[1] * g[2]);
+    put_real(to + 8, f[0] * g[1] + f[1] * g[3]);
+    put_real(to + 16, f[2] * g[0] + f[3] * g[2]);
+    put_real(to + 24, f[2] * g[1] + f[3] * g[3]);
+    put_real(to + 32, f[4] * g[0] + f[5] * g[2] + g[4]);
+    put_real(to + 40, f[4] * g[1] + f[5] * g[3] + g[5]);
+    Ok(())
+}
+/// Puts an object into the table of handles.
+fn placed<S: Sys>(s: &S, table: u64, handles: u64, i: u64, h: u64) -> Result<(), Fault> { if i != 0 && i < handles { s.w32(table + 8 * i, h)?; s.w32(table + 8 * i + 4, h >> 32)?; } Ok(()) }
+
+/// A picture of a record: its header at `info` and bits at `bits`, drawn as StretchDIBits does, or mixed by a BLENDFUNCTION
+/// for EMR_ALPHABLEND 114, or without one color for EMR_TRANSPARENTBLT 116.
+fn picture<S: Sys>(s: &S, h: u64, kind: u64, to: (u64, u64, u64, u64), from: (u64, u64, u64, u64), info: u64, bits: u64, usage: u64, how: u64) -> Result<(), Fault> {
+    let (x, y, w, hh) = to;
+    let (sx, sy, sw, sh) = from;
+    if kind != 114 && kind != 116 { gdi::StretchDIBits(s, h, x, y, w, hh, sx, sy, sw, sh, bits, info, usage, how)?; return Ok(()); }
+    let dc = gdi::CreateCompatibleDC(s, 0)?;
+    // CBM_INIT
+    let bitmap = gdi::CreateDIBitmap(s, h, info, 4, bits, info, usage)?;
+    let old = gdi::SelectObject(s, dc, bitmap)?;
+    if kind == 114 { gdi::GdiAlphaBlend(s, h, x, y, w, hh, dc, sx, sy, sw, sh, how)?; } else { gdi::GdiTransparentBlt(s, h, x, y, w, hh, dc, sx, sy, sw, sh, how)?; }
+    gdi::SelectObject(s, dc, old)?;
+    gdi::DeleteObject(s, bitmap)?;
+    gdi::DeleteDC(s, dc)?;
+    Ok(())
+}
+
+fn long<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> { s.r32(at) }
+/// Draws one record: `r` is in the program's memory, `table` the handles of the metafile, `handles` of them.
+pub fn play<S: Sys>(s: &S, p: u64, h: u64, table: u64, handles: u64, r: u64) -> Result<bool, Fault> {
+    let (kind, size) = (s.r32(r)?, s.r32(r + 4)?);
+    match kind {
+        2..=6 | 85..=89 => {
+            let small = kind > 80;
+            let n = long(s, r + 24)?;
+            if 28 + n * (if small { 4 } else { 8 }) > size || n == 0 { return Ok(true); }
+            let g = guest_keep(s, 8 * n);
+            if g == 0 { return Ok(false); }
+            points(s, p, r + 28, n, small, g)?;
+            match if small { kind - 83 } else { kind } {
+                2 => gdi::PolyBezier(s, h, g, n)?, 3 => gdi::Polygon(s, h, g, n)?, 4 => gdi::Polyline(s, h, g, n)?,
+                5 => gdi::PolyBezierTo(s, h, g, n)?, _ => gdi::PolylineTo(s, h, g, n)?,
+            };
+            free_guest(s, g);
+        }
+        7 | 8 | 90 | 91 => {
+            let small = kind > 80;
+            let (count, n) = (long(s, r + 24)?, long(s, r + 28)?);
+            if 32 + 4 * count + n * (if small { 4 } else { 8 }) > size || n == 0 { return Ok(true); }
+            let g = guest_keep(s, 8 * n);
+            if g == 0 { return Ok(false); }
+            points(s, p, r + 32 + 4 * count, n, small, g)?;
+            if kind == 7 || kind == 90 { gdi::PolyPolyline(s, h, g, r + 32, count)?; } else { gdi::PolyPolygon(s, h, g, r + 32, count)?; }
+            free_guest(s, g);
+        }
+        9 => { poke(p + P_WINDOW + 16, signed32(long(s, r + 8)?)); poke(p + P_WINDOW + 24, signed32(long(s, r + 12)?)); }
+        10 => { poke(p + P_WINDOW, signed32(long(s, r + 8)?)); poke(p + P_WINDOW + 8, signed32(long(s, r + 12)?)); }
+        11 => { poke(p + P_VIEW + 16, signed32(long(s, r + 8)?)); poke(p + P_VIEW + 24, signed32(long(s, r + 12)?)); }
+        12 => { poke(p + P_VIEW, signed32(long(s, r + 8)?)); poke(p + P_VIEW + 8, signed32(long(s, r + 12)?)); }
+        15 => { let (x, y) = at_point(s, p, r + 8)?; gdi::SetPixelV(s, h, x, y, long(s, r + 16)?)?; }
+        17 => {
+            let mode = long(s, r + 8)?;
+            poke(p + P_MODE, mode);
+            // The modes with fixed units, from the metafile's device, y upwards: units in a millimetre, times 1000.
+            let units = match mode { 2 => 10000, 3 => 100000, 4 => 3937, 5 => 39370, 6 => 56693, _ => 0 };
+            if units != 0 {
+                let data = peek(p + P_BEFORE);
+                let (dw, dh, mw, mh) = (s.r32(data + 72)?, s.r32(data + 76)?, s.r32(data + 80)?, s.r32(data + 84)?);
+                poke(p + P_WINDOW + 16, mw * units);
+                poke(p + P_WINDOW + 24, mh * units);
+                poke(p + P_VIEW + 16, dw * 1000);
+                poke(p + P_VIEW + 24, minus(dh * 1000));
+            }
+        }
+        18 => { gdi::SetBkMode(s, h, long(s, r + 8)?)?; }
+        19 => { gdi::SetPolyFillMode(s, h, long(s, r + 8)?)?; }
+        20 => { gdi::SetROP2(s, h, long(s, r + 8)?)?; }
+        21 => { gdi::SetStretchBltMode(s, h, long(s, r + 8)?)?; }
+        22 => { gdi::SetTextAlign(s, h, long(s, r + 8)?)?; }
+        24 => { gdi::SetTextColor(s, h, long(s, r + 8)?)?; }
+        25 => { gdi::SetBkColor(s, h, long(s, r + 8)?)?; }
+        26 => {
+            let ((x0, y0), (x1, y1)) = (point(p, 0, 0), point(p, number(s, r + 8)?, number(s, r + 12)?));
+            gdi::OffsetClipRgn(s, h, (x1 - x0) as u64 & 0xFFFFFFFF, (y1 - y0) as u64 & 0xFFFFFFFF)?;
+        }
+        27 => { let (x, y) = at_point(s, p, r + 8)?; gdi::MoveToEx(s, h, x, y, 0)?; }
+        29 | 30 => {
+            let ((a, b), (c, d)) = (at_point(s, p, r + 8)?, at_point(s, p, r + 16)?);
+            if kind == 29 { gdi::ExcludeClipRect(s, h, a, b, c, d)?; } else { gdi::IntersectClipRect(s, h, a, b, c, d)?; }
+        }
+        31 | 32 => {
+            let at = p + if kind == 31 { P_VIEW } else { P_WINDOW } + 16;
+            let (xd, yd) = (number(s, r + 12)?, number(s, r + 20)?);
+            if xd != 0 && yd != 0 { poke(at, ((peek(at) as i64) * number(s, r + 8)? / xd) as u64); poke(at + 8, ((peek(at + 8) as i64) * number(s, r + 16)? / yd) as u64); }
+        }
+        33 => {
+            gdi::SaveDC(s, h)?;
+            let n = peek(p + P_DEPTH);
+            if n < P_LEVELS { copy(p + P_STACK + P_STATE * n, p, P_STATE); }
+            poke(p + P_DEPTH, n + 1);
+        }
+        34 => {
+            let back = minus(signed32(long(s, r + 8)?));
+            let n = peek(p + P_DEPTH);
+            if back == 0 || back > n { return Ok(true); }
+            gdi::RestoreDC(s, h, minus(back) & 0xFFFFFFFF)?;
+            if n - back < P_LEVELS { copy(p, p + P_STACK + P_STATE * (n - back), P_STATE); }
+            poke(p + P_DEPTH, n - back);
+        }
+        35 => { let mut i = 0u64; while i < 6 { put_real(p + P_WORLD + 8 * i, single(long(s, r + 8 + 4 * i)?)); i += 1; } }
+        // MWT_IDENTITY 1, MWT_LEFTMULTIPLY 2, MWT_RIGHTMULTIPLY 3 and MWT_SET 4.
+        36 => match long(s, r + 32)? {
+            1 => unit_matrix(p + P_WORLD),
+            2 => joined(s, r + 8, p + P_WORLD, true, p + P_WORLD)?,
+            3 => joined(s, r + 8, p + P_WORLD, false, p + P_WORLD)?,
+            _ => { let mut i = 0u64; while i < 6 { put_real(p + P_WORLD + 8 * i, single(long(s, r + 8 + 4 * i)?)); i += 1; } }
+        },
+        37 => {
+            let i = long(s, r + 8)?;
+            let o = if i & 0x80000000 != 0 { gdi::GetStockObject(s, i & 0x7FFFFFFF)? } else if i < handles { s.r64(table + 8 * i)? } else { 0 };
+            if o != 0 { gdi::SelectObject(s, h, o)?; }
+        }
+        38 => { let w = length_of(p, signed32(long(s, r + 16)?) as i64, false); let o = gdi::CreatePen(s, long(s, r + 12)?, w as u64, long(s, r + 24)?)?; placed(s, table, handles, long(s, r + 8)?, o)?; }
+        // EMR_EXTCREATEPEN: an EXTLOGPEN at 28; a cosmetic one is a pixel wide.
+        95 => {
+            let style = long(s, r + 28)?;
+            let w = if style & 0x10000 == 0 { 1 } else { length_of(p, long(s, r + 32)? as i64, false) };
+            let o = gdi::CreatePen(s, if style & 15 > 6 { 0 } else { style & 15 }, w as u64, long(s, r + 40)?)?;
+            placed(s, table, handles, long(s, r + 8)?, o)?;
+        }
+        39 => {
+            // BS_SOLID 0, BS_NULL 1, BS_HATCHED 2
+            let o = match long(s, r + 12)? { 1 => gdi::GetStockObject(s, 5)?, 2 => gdi::CreateHatchBrush(s, long(s, r + 20)?, long(s, r + 16)?)?, _ => gdi::CreateSolidBrush(s, long(s, r + 16)?)? };
+            placed(s, table, handles, long(s, r + 8)?, o)?;
+        }
+        93 | 94 => {
+            let (info, bits) = (long(s, r + 16)?, long(s, r + 24)?);
+            // Only a packed one: the bits after the header.
+            let o = if bits == info + long(s, r + 20)? && info < size { gdi::CreateDIBPatternBrushPt(s, r + info, long(s, r + 12)?)? } else { gdi::CreateSolidBrush(s, 0x808080)? };
+            placed(s, table, handles, long(s, r + 8)?, o)?;
+        }
+        82 => {
+            let g = guest_keep(s, 92);
+            if g == 0 { return Ok(false); }
+            let from = s.span(r + 12, 92, READ)?;
+            s.give(g, from, 92)?;
+            let height = signed32(long(s, r + 12)?) as i64;
+            let tall = length_of(p, if height < 0 { -height } else { height }, true);
+            s.w32(g, (if height < 0 { -tall } else { tall }) as u64 & 0xFFFFFFFF)?;
+            s.w32(g + 4, length_of(p, signed32(long(s, r + 16)?) as i64, false) as u64 & 0xFFFFFFFF)?;
+            let o = gdi::CreateFontIndirectW(s, g)?;
+            free_guest(s, g);
+            placed(s, table, handles, long(s, r + 8)?, o)?;
+        }
+        40 => { let i = long(s, r + 8)?; if i != 0 && i < handles { gdi::DeleteObject(s, s.r64(table + 8 * i)?)?; placed(s, table, handles, i, 0)?; } }
+        42 | 43 | 44 => {
+            let ((a, b), (c, d)) = (at_point(s, p, r + 8)?, at_corner(s, p, r + 16)?);
+            if kind == 42 { gdi::Ellipse(s, h, a, b, c, d)?; }
+            else if kind == 43 { gdi::Rectangle(s, h, a, b, c, d)?; }
+            else { gdi::RoundRect(s, h, a, b, c, d, length_of(p, signed32(long(s, r + 24)?) as i64, false) as u64, length_of(p, signed32(long(s, r + 28)?) as i64, true) as u64)?; }
+        }
+        45 | 46 | 47 | 55 => {
+            let ((a, b), (c, d)) = (at_point(s, p, r + 8)?, at_corner(s, p, r + 16)?);
+            let ((x0, y0), (x1, y1)) = (at_point(s, p, r + 24)?, at_point(s, p, r + 32)?);
+            match kind { 45 => gdi::Arc(s, h, a, b, c, d, x0, y0, x1, y1)?, 46 => gdi::Chord(s, h, a, b, c, d, x0, y0, x1, y1)?, 47 => gdi::Pie(s, h, a, b, c, d, x0, y0, x1, y1)?, _ => gdi::ArcTo(s, h, a, b, c, d, x0, y0, x1, y1)? };
+        }
+        53 => { let (x, y) = at_point(s, p, r + 8)?; crate::glyphs::ExtFloodFill(s, h, x, y, long(s, r + 16)?, long(s, r + 20)?)?; }
+        54 => { let (x, y) = at_point(s, p, r + 8)?; gdi::LineTo(s, h, x, y)?; }
+        57 => { gdi::SetArcDirection(s, h, long(s, r + 8)?)?; }
+        76 | 77 | 114 | 116 => {
+            let to = at_box(s, p, r + 24, r + 32)?;
+            let how = long(s, r + 40)?;
+            if long(s, r + 88)? == 0 { if kind == 76 || kind == 77 { gdi::PatBlt(s, h, to.0, to.1, to.2, to.3, how)?; } return Ok(true); }
+            let (info, bits) = (long(s, r + 84)?, long(s, r + 92)?);
+            if info >= size || bits >= size { return Ok(true); }
+            let (sw, sh) = if kind == 76 { (long(s, r + 32)?, long(s, r + 36)?) } else { (long(s, r + 100)?, long(s, r + 104)?) };
+            // A source in a DC counts its rows from the top, and the bits of a record from the bottom.
+            let rows = signed32(s.r32(r + info + 8)?);
+            let sy = if rows >= 0x8000000000000000 || kind == 114 || kind == 116 { long(s, r + 48)? } else { minus(signed32(sh)).wrapping_add(rows).wrapping_sub(signed32(long(s, r + 48)?)) & 0xFFFFFFFF };
+            picture(s, h, kind, to, (long(s, r + 44)?, sy, sw, sh), r + info, r + bits, long(s, r + 80)?, how)?;
+        }
+        80 | 81 => {
+            let (info, bits) = (long(s, r + 48)?, long(s, r + 56)?);
+            if info >= size || bits >= size { return Ok(true); }
+            let to = at_box(s, p, r + 24, if kind == 81 { r + 72 } else { r + 40 })?;
+            picture(s, h, kind, to, (long(s, r + 32)?, long(s, r + 36)?, long(s, r + 40)?, long(s, r + 44)?), r + info, r + bits, long(s, r + 64)?, if kind == 81 { long(s, r + 68)? } else { 0xCC0020 })?;
+        }
+        75 => {
+            let mode = long(s, r + 12)?;
+            if long(s, r + 8)? < 32 { gdi::SelectClipRgn(s, h, 0)?; return Ok(true); }
+            let n = long(s, r + 24)?;
+            if 48 + 16 * n > size { return Ok(true); }
+            let whole_one = gdi::CreateRectRgn(s, 0, 0, 0, 0)?;
+            let mut i = 0u64;
+            while i < n {
+                // In the reference device's pixels.
+                let e = r + 48 + 16 * i;
+                let ((a, b), (c, d)) = (applied(p + P_BASE, number(s, e)? as f64, number(s, e + 4)? as f64), applied(p + P_BASE, number(s, e + 8)? as f64, number(s, e + 12)? as f64));
+                let one = gdi::CreateRectRgn(s, whole(a) as u64, whole(b) as u64, whole(c) as u64, whole(d) as u64)?;
+                gdi::CombineRgn(s, whole_one, whole_one, one, 2)?;
+                gdi::DeleteObject(s, one)?;
+                i += 1;
+            }
+            gdi::ExtSelectClipRgn(s, h, whole_one, mode)?;
+            gdi::DeleteObject(s, whole_one)?;
+        }
+        83 | 84 => {
+            // EMRTEXT at 36: the point, the count 8, the place of the text 12, the options 16, a rectangle 20 and the steps 36.
+            let (x, y) = at_point(s, p, r + 36)?;
+            let (n, from, flags, steps) = (long(s, r + 44)?, long(s, r + 48)?, long(s, r + 52)?, long(s, r + 72)?);
+            if from + n * (if kind == 84 { 2 } else { 1 }) > size { return Ok(true); }
+            let g = guest_keep(s, 16 + 4 * n);
+            if g == 0 { return Ok(false); }
+            let ((a, b), (c, d)) = (at_point(s, p, r + 56)?, at_point(s, p, r + 64)?);
+            s.w32(g, a)?; s.w32(g + 4, b)?; s.w32(g + 8, c)?; s.w32(g + 12, d)?;
+            let stepped = steps != 0 && steps + 4 * n <= size && flags & 0x2000 == 0;
+            let mut i = 0u64;
+            while stepped && i < n { s.w32(g + 16 + 4 * i, length_of(p, signed32(s.r32(r + steps + 4 * i)?) as i64, false) as u64 & 0xFFFFFFFF)?; i += 1; }
+            let (rect, dx) = (if flags & 6 != 0 { g } else { 0 }, if stepped { g + 16 } else { 0 });
+            if kind == 84 { gdi::ExtTextOutW(s, h, x, y, flags & 0x16, rect, r + from, n, dx)?; } else { gdi::ExtTextOutA(s, h, x, y, flags & 0x16, rect, r + from, n, dx)?; }
+            free_guest(s, g);
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// Goes over the records with the program's routine, or plays them.
+fn go<S: Sys>(s: &S, h: u64, file: u64, routine: u64, param: u64, rect: u64) -> Answer {
+    let o = open(s, file);
+    if o == 0 { return fail(s, 6); }
+    if h != 0 && gdi::dc_of(s, h) == 0 { return fail(s, 6); }
+    if h != 0 && rect == 0 { return fail(s, 87); }
+    let (data, size) = (peek(o + E_DATA), peek(o + E_SIZE));
+    let handles = most(s.r16(data + 56)?, 1);
+    let table = guest_keep(s, 8 * handles);
+    if table == 0 { return fail(s, 8); }
+    s.clear(table, 8 * handles)?;
+    s.w64(table, file)?;
+    let p = start(s, data, rect)?;
+    poke(p + P_BEFORE, data);
+    let before = peek(kept(s, PLAYING));
+    poke(kept(s, PLAYING), p);
+    let level = if h != 0 { gdi::SaveDC(s, h)? } else { 0 };
+    if h != 0 {
+        // What a new DC has.
+        gdi::SelectObject(s, h, gdi::GetStockObject(s, 7)?)?;
+        gdi::SelectObject(s, h, gdi::GetStockObject(s, 0)?)?;
+        gdi::SetTextAlign(s, h, 0)?;
+        gdi::SetTextColor(s, h, 0)?;
+        gdi::SetBkColor(s, h, 0xFFFFFF)?;
+        gdi::SetROP2(s, h, 13)?;
+    }
+    let (mut at, mut r) = (0u64, 1u64);
+    let mut e = Ok(());
+    while at + 8 <= size {
+        let (kind, n) = (s.r32(data + at)?, s.r32(data + at + 4)?);
+        if n < 8 || at + n > size { r = 0; break; }
+        if routine != 0 {
+            match s.call(routine, &[h, table, data + at, handles, param]) { Ok(v) => r = v & 0xFFFFFFFF, Err(f) => { e = Err(f); break; } }
+        } else {
+            match play(s, p, h, table, handles, data + at) { Ok(true) => {} Ok(false) => r = 0, Err(f) => { e = Err(f); break; } }
+        }
+        if r == 0 || kind == 14 { break; }
+        at += n;
+    }
+    if h != 0 { gdi::RestoreDC(s, h, level)?; }
+    let mut i = 1u64;
+    while i < handles { let v = s.r64(table + 8 * i)?; if v != 0 { gdi::DeleteObject(s, v)?; } i += 1; }
+    poke(kept(s, PLAYING), before);
+    give_back(p);
+    free_guest(s, table);
+    e?;
+    Ok(r)
+}
+pub fn PlayEnhMetaFile<S: Sys>(s: &S, h: u64, file: u64, rect: u64) -> Answer { if h == 0 { return fail(s, 6); } go(s, h, file, 0, 0, rect) }
+pub fn EnumEnhMetaFile<S: Sys>(s: &S, h: u64, file: u64, routine: u64, param: u64, rect: u64) -> Answer { if routine == 0 { return fail(s, 87); } go(s, h, file, routine, param, rect) }
+/// PlayEnhMetaFileRecord: for a routine that EnumEnhMetaFile calls.
+pub fn PlayEnhMetaFileRecord<S: Sys>(s: &S, h: u64, table: u64, record: u64, handles: u64) -> Answer {
+    let p = peek(kept(s, PLAYING));
+    if p == 0 || h == 0 { return fail(s, 6); }
+    Ok(if play(s, p, h, table, handles & 0xFFFFFFFF, record)? { 1 } else { 0 })
+}

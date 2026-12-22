@@ -1,0 +1,359 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The small DLLs around the system: shcore's scale of monitors, wtsapi32's one session, winspool.drv without a printer,
+//! secur32's GetUserNameEx, netapi32 on a computer in no domain, wer, ktmw32, msdmo's media types, wevtapi without a log,
+//! bthprops without a radio, wlanapi without a card, and what wsock32 does otherwise than ws2_32.
+
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in, put_narrow};
+use crate::k_memory::free_guest;
+use crate::k_process::{MORE, kept};
+use crate::object;
+use crate::own::{Buffer, Wide, ascii};
+use crate::process::guest_keep;
+use crate::state::*;
+
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const E_ACCESSDENIED: u64 = 0x80070005;
+const ERROR_BAD_HANDLE: u64 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
+const ERROR_NOT_SUPPORTED: u64 = 50;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_MORE_DATA: u64 = 234;
+const ERROR_NO_MORE_ITEMS: u64 = 259;
+
+// shcore. Every monitor has 96 dots an inch, as user32's GetDpiForSystem says.
+
+fn is_monitor<S: Sys>(s: &S, h: u64) -> Result<bool, Fault> {
+    let g = guest_keep(s, 104);
+    if g == 0 { return Ok(false); }
+    s.clear(g, 104)?;
+    s.w32(g, 40)?;
+    let r = crate::monitors::GetMonitorInfoW(s, h, g)?;
+    free_guest(s, g);
+    Ok(r != 0)
+}
+/// GetDpiForMonitor: MDT_EFFECTIVE_DPI 0, MDT_ANGULAR_DPI 1 and MDT_RAW_DPI 2.
+pub fn GetDpiForMonitor<S: Sys>(s: &S, h: u64, kind: u64, x: u64, y: u64) -> Answer {
+    if kind & 0xFFFFFFFF > 2 || x == 0 || y == 0 || !is_monitor(s, h)? { return Ok(E_INVALIDARG); }
+    s.w32(x, 96)?;
+    s.w32(y, 96)?;
+    Ok(0)
+}
+pub fn GetScaleFactorForMonitor<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if to == 0 || !is_monitor(s, h)? { return Ok(E_INVALIDARG); } s.w32(to, 100)?; Ok(0) }
+pub fn GetScaleFactorForDevice<S: Sys>(_s: &S, _kind: u64) -> Answer { Ok(100) }
+pub fn GetDpiForShellUIComponent<S: Sys>(_s: &S, _component: u64) -> Answer { Ok(96) }
+/// SetProcessDpiAwareness: once only. It is kept, plus 1, and changes nothing where each monitor has 96 dots an inch.
+pub fn SetProcessDpiAwareness<S: Sys>(s: &S, value: u64) -> Answer {
+    let value = value & 0xFFFFFFFF;
+    if value > 2 { return Ok(E_INVALIDARG); }
+    if peek(kept(s, MORE)) != 0 { return Ok(E_ACCESSDENIED); }
+    poke(kept(s, MORE), value + 1);
+    Ok(0)
+}
+/// GetProcessDpiAwareness. Partial: for any process it gives this one's.
+pub fn GetProcessDpiAwareness<S: Sys>(s: &S, _process: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = peek(kept(s, MORE));
+    s.w32(to, if v == 0 { 0 } else { v - 1 })?;
+    Ok(0)
+}
+/// RegisterScaleChangeEvent: the scale doesn't change, so the event isn't set.
+pub fn RegisterScaleChangeEvent<S: Sys>(s: &S, event: u64, cookie: u64) -> Answer { if event == 0 || cookie == 0 { return Ok(E_INVALIDARG); } s.w64(cookie, 1)?; Ok(0) }
+pub fn UnregisterScaleChangeEvent<S: Sys>(_s: &S, _cookie: u64) -> Answer { Ok(0) }
+
+// wtsapi32: the one session, 1, at the console.
+
+/// A block of the program's memory with a text, narrow or wide, and its size in bytes with the zero.
+fn text_block<S: Sys>(s: &S, w: Wide, narrow: bool) -> Result<(u64, u64), Fault> {
+    let size = (w.count + 1) * if narrow { 3 } else { 2 };
+    let g = guest_keep(s, size);
+    if g == 0 { return Ok((0, 0)); }
+    if narrow { let n = put_narrow(s, g, size, w)?; return Ok((g, n + 1)); }
+    s.give_wide(g, w)?;
+    s.w16(g + 2 * w.count, 0)?;
+    Ok((g, size))
+}
+pub fn WTSFreeMemory<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+/// WTSQuerySessionInformation: WTS_INFO_CLASS's kinds 0 to 16. The session's own: its number 4, the user 5, the station 6,
+/// the domain 7, that it is active 8, and the protocol 16, 0 for the console. The others are of a client, and empty.
+fn session_info<S: Sys>(s: &S, session: u64, class: u64, to: u64, size_at: u64, narrow: bool) -> Answer {
+    s.span(to, 8, WRITE)?;
+    s.span(size_at, 4, WRITE)?;
+    let (session, class) = (session & 0xFFFFFFFF, class & 0xFFFFFFFF);
+    // WTS_CURRENT_SESSION. ERROR_FILE_NOT_FOUND
+    if session != 1 && session != 0xFFFFFFFF { return fail(s, 2); }
+    let number = match class { 4 => Some((1, 4)), 8 | 9 | 13 => Some((0, 4)), 12 | 16 => Some((0, 2)), _ => None };
+    let (g, size) = if let Some((v, n)) = number {
+        let g = guest_keep(s, 8);
+        if g != 0 { s.w64(g, v)?; }
+        (g, n)
+    } else {
+        let w = match class { 5 => ascii(s, b"User"), 6 => ascii(s, b"Console"), 7 => ascii(s, b"DESKTOP"), 0 | 1 | 2 | 3 | 10 | 11 => ascii(s, b""), 14 | 15 => return fail(s, ERROR_NOT_SUPPORTED), _ => return fail(s, ERROR_BAD_PARAMETER) };
+        text_block(s, w, narrow)?
+    };
+    if g == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(to, g)?;
+    s.w32(size_at, size)?;
+    Ok(1)
+}
+/// Partial: WTSClientAddress 14 and WTSClientDisplay 15, and the kinds from 17 on, aren't told.
+pub fn WTSQuerySessionInformationW<S: Sys>(s: &S, _server: u64, session: u64, class: u64, to: u64, size_at: u64) -> Answer { session_info(s, session, class, to, size_at, false) }
+/// Partial as WTSQuerySessionInformationW.
+pub fn WTSQuerySessionInformationA<S: Sys>(s: &S, _server: u64, session: u64, class: u64, to: u64, size_at: u64) -> Answer { session_info(s, session, class, to, size_at, true) }
+/// WTS_SESSION_INFO: the number 0, the station's name 8, and the state 16; the name is in the same block.
+fn sessions<S: Sys>(s: &S, zero: u64, version: u64, to: u64, count: u64, narrow: bool) -> Answer {
+    if zero & 0xFFFFFFFF != 0 || version & 0xFFFFFFFF != 1 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.span(to, 8, WRITE)?;
+    s.span(count, 4, WRITE)?;
+    let g = guest_keep(s, 48);
+    if g == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.clear(g, 48)?;
+    s.w32(g, 1)?;
+    s.w64(g + 8, g + 24)?;
+    let w = ascii(s, b"Console");
+    if narrow { put_narrow(s, g + 24, 24, w)?; } else { s.give_wide(g + 24, w)?; }
+    s.w64(to, g)?;
+    s.w32(count, 1)?;
+    Ok(1)
+}
+pub fn WTSEnumerateSessionsW<S: Sys>(s: &S, _server: u64, zero: u64, version: u64, to: u64, count: u64) -> Answer { sessions(s, zero, version, to, count, false) }
+pub fn WTSEnumerateSessionsA<S: Sys>(s: &S, _server: u64, zero: u64, version: u64, to: u64, count: u64) -> Answer { sessions(s, zero, version, to, count, true) }
+/// WTSRegisterSessionNotification: the session is never locked, left or taken over, so no message comes.
+pub fn WTSRegisterSessionNotification<S: Sys>(s: &S, window: u64, flags: u64) -> Answer {
+    if crate::window::record(s, window) == 0 { return fail(s, 1400); }
+    if flags & 0xFFFFFFFF > 1 { return fail(s, ERROR_BAD_PARAMETER); }
+    Ok(1)
+}
+pub fn WTSUnRegisterSessionNotification<S: Sys>(s: &S, window: u64) -> Answer { if crate::window::record(s, window) == 0 { return fail(s, 1400); } Ok(1) }
+
+// winspool.drv: no printers. A null name is the server's own, which can be opened.
+
+/// EnumPrinters: none.
+pub fn EnumPrintersW<S: Sys>(s: &S, _flags: u64, _name: u64, _level: u64, _to: u64, _size: u64, needed: u64, count: u64) -> Answer { s.w32(needed, 0)?; s.w32(count, 0)?; Ok(1) }
+pub fn EnumPrintersA<S: Sys>(s: &S, flags: u64, name: u64, level: u64, to: u64, size: u64, needed: u64, count: u64) -> Answer { EnumPrintersW(s, flags, name, level, to, size, needed, count) }
+pub fn OpenPrinterW<S: Sys>(s: &S, name: u64, to: u64, _defaults: u64) -> Answer {
+    s.span(to, 8, WRITE)?;
+    // ERROR_INVALID_PRINTER_NAME
+    if name != 0 { s.w64(to, 0)?; return fail(s, 1801); }
+    let o = object::held(s, object::HELD_PRINTER);
+    let h = object::open(s, o)?;
+    s.w64(to, h)?;
+    Ok(1)
+}
+pub fn OpenPrinterA<S: Sys>(s: &S, name: u64, to: u64, defaults: u64) -> Answer { OpenPrinterW(s, name, to, defaults) }
+pub fn ClosePrinter<S: Sys>(s: &S, h: u64) -> Answer {
+    if object::get_held(s, h, object::HELD_PRINTER).is_err() { return fail(s, ERROR_BAD_HANDLE); }
+    object::close(s, h);
+    Ok(1)
+}
+/// GetPrinter: the server has none of a printer's facts.
+pub fn GetPrinterW<S: Sys>(s: &S, _h: u64, _level: u64, _to: u64, _size: u64, needed: u64) -> Answer { s.want32(needed, 0)?; fail(s, ERROR_BAD_HANDLE) }
+pub fn GetPrinterDriverW<S: Sys>(s: &S, _h: u64, _environment: u64, _level: u64, _to: u64, _size: u64, needed: u64) -> Answer { s.want32(needed, 0)?; fail(s, ERROR_BAD_HANDLE) }
+/// GetDefaultPrinter: ERROR_FILE_NOT_FOUND says that there is none.
+pub fn GetDefaultPrinterW<S: Sys>(s: &S, _to: u64, size: u64) -> Answer { if size == 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w32(size, 0)?; fail(s, 2) }
+pub fn GetDefaultPrinterA<S: Sys>(s: &S, to: u64, size: u64) -> Answer { GetDefaultPrinterW(s, to, size) }
+
+// secur32.
+
+/// GetUserNameEx: NameSamCompatible 2 and NameDisplay 3; the other forms are of a domain's users, ERROR_NONE_MAPPED.
+fn name_ex<S: Sys>(s: &S, form: u64, to: u64, size_at: u64, narrow: bool) -> Answer {
+    let room = s.r32(size_at)?;
+    let w = match form & 0xFFFFFFFF { 2 => ascii(s, b"DESKTOP\\User"), 3 => ascii(s, b"User"), _ => return Ok(fail(s, 1332)? & 0xFF) };
+    if to == 0 || room <= w.count { s.w32(size_at, w.count + 1)?; return Ok(fail(s, ERROR_MORE_DATA)? & 0xFF); }
+    if narrow { put_narrow(s, to, room, w)?; } else { s.give_wide(to, w)?; s.w16(to + 2 * w.count, 0)?; }
+    s.w32(size_at, w.count)?;
+    Ok(1)
+}
+pub fn GetUserNameExW<S: Sys>(s: &S, form: u64, to: u64, size: u64) -> Answer { name_ex(s, form, to, size, false) }
+pub fn GetUserNameExA<S: Sys>(s: &S, form: u64, to: u64, size: u64) -> Answer { name_ex(s, form, to, size, true) }
+
+// netapi32: a computer in the workgroup WORKGROUP.
+
+pub fn NetApiBufferFree<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+/// NetGetJoinInformation: NetSetupWorkgroupName is 2.
+pub fn NetGetJoinInformation<S: Sys>(s: &S, _server: u64, name: u64, status: u64) -> Answer {
+    if name == 0 || status == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    s.span(status, 4, WRITE)?;
+    s.span(name, 8, WRITE)?;
+    let (g, _) = text_block(s, ascii(s, b"WORKGROUP"), false)?;
+    if g == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.w64(name, g)?;
+    s.w32(status, 2)?;
+    Ok(0)
+}
+/// DsRoleGetPrimaryDomainInformation: DsRolePrimaryDomainInfoBasic 1, whose role 0 is a workstation of its own, with the
+/// domain's name at 8; DsRoleUpgradeStatus 2 and DsRoleOperationState 3, of which nothing goes on.
+pub fn DsRoleGetPrimaryDomainInformation<S: Sys>(s: &S, _server: u64, level: u64, to: u64) -> Answer {
+    if to == 0 || level & 0xFFFFFFFF == 0 || level & 0xFFFFFFFF > 3 { return Ok(ERROR_BAD_PARAMETER); }
+    s.span(to, 8, WRITE)?;
+    let g = guest_keep(s, 72);
+    if g == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.clear(g, 72)?;
+    if level & 0xFFFFFFFF == 1 { s.w64(g + 8, g + 48)?; s.give_wide(g + 48, ascii(s, b"WORKGROUP"))?; }
+    s.w64(to, g)?;
+    Ok(0)
+}
+pub fn DsRoleFreeMemory<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+/// NetGetAadJoinInformation: no information, as for a computer that isn't joined.
+pub fn NetGetAadJoinInformation<S: Sys>(s: &S, _tenant: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w64(to, 0)?; Ok(0) }
+pub fn NetFreeAadJoinInformation<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(0) }
+/// NetShareEnum: no shares.
+pub fn NetShareEnum<S: Sys>(s: &S, _server: u64, _level: u64, to: u64, _most: u64, count: u64, total: u64, _resume: u64) -> Answer { s.w64(to, 0)?; s.w32(count, 0)?; s.w32(total, 0)?; Ok(0) }
+/// NetShareGetInfo: NERR_NetNameNotFound.
+pub fn NetShareGetInfo<S: Sys>(s: &S, _server: u64, _name: u64, _level: u64, to: u64) -> Answer { s.want64(to, 0)?; Ok(2310) }
+/// NetUserGetInfo: partial, the levels 0 and 1 of the one user: the name 0, the age of the password 16, USER_PRIV_USER 1
+/// at 20, and the flags 40, UF_SCRIPT and UF_NORMAL_ACCOUNT.
+pub fn NetUserGetInfo<S: Sys>(s: &S, _server: u64, user: u64, level: u64, to: u64) -> Answer {
+    let w = s.wide(user)?;
+    s.span(to, 8, WRITE)?;
+    // ERROR_INVALID_LEVEL, NERR_UserNotFound
+    if level & 0xFFFFFFFF > 1 { return Ok(124); }
+    if !crate::text::same(w, ascii(s, b"User")) { return Ok(2221); }
+    let g = guest_keep(s, 72);
+    if g == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.clear(g, 72)?;
+    s.w64(g, g + 56)?;
+    s.give_wide(g + 56, ascii(s, b"User"))?;
+    if level & 0xFFFFFFFF == 1 {
+        // The texts that there are none of are empty.
+        s.w32(g + 20, 1)?;
+        for at in [24u64, 32, 48].iter() { s.w64(g + *at, g + 64)?; }
+        s.w32(g + 40, 0x201)?;
+    }
+    s.w64(to, g)?;
+    Ok(0)
+}
+/// Netbios: no adapters: every command is NRC_ILLCMD, 3, also in the block's ncb_retcode.
+pub fn Netbios<S: Sys>(s: &S, block: u64) -> Answer { s.w8(block + 1, 3)?; Ok(3) }
+
+// wer: reports are made and go nowhere, as where error reporting is off.
+
+pub fn WerReportCreate<S: Sys>(s: &S, name: u64, _kind: u64, _information: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.span(to, 8, WRITE)?;
+    let o = object::held(s, object::HELD_PRINTER);
+    let h = object::open(s, o)?;
+    if h == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, h)?;
+    Ok(0)
+}
+pub fn WerReportSetParameter<S: Sys>(_s: &S, _report: u64, _id: u64, _name: u64, _value: u64) -> Answer { Ok(0) }
+pub fn WerReportAddDump<S: Sys>(_s: &S, _report: u64, _process: u64, _thread: u64, _kind: u64, _exception: u64, _options: u64, _flags: u64) -> Answer { Ok(0) }
+pub fn WerReportAddFile<S: Sys>(_s: &S, _report: u64, _path: u64, _kind: u64, _flags: u64) -> Answer { Ok(0) }
+pub fn WerReportSetUIOption<S: Sys>(_s: &S, _report: u64, _option: u64, _value: u64) -> Answer { Ok(0) }
+/// WerReportSubmit: WerDisabled, 5.
+pub fn WerReportSubmit<S: Sys>(s: &S, _report: u64, _consent: u64, _flags: u64, result: u64) -> Answer { s.want32(result, 5)?; Ok(0) }
+pub fn WerReportCloseHandle<S: Sys>(s: &S, h: u64) -> Answer { if object::get_held(s, h, object::HELD_PRINTER).is_err() { return Ok(0x80070006); } object::close(s, h); Ok(0) }
+
+// ktmw32.
+
+/// CreateTransaction. Partial: what is done with it is done at once, see `advapi_more`, so only committing it is right.
+pub fn CreateTransaction<S: Sys>(s: &S, _security: u64, _id: u64, _options: u64, _level: u64, _flags: u64, _time: u64, _description: u64) -> Answer {
+    let o = object::held(s, object::HELD_TRANSACTION);
+    let h = object::open(s, o)?;
+    if h == 0 { return Ok(0xFFFFFFFFFFFFFFFF); }
+    Ok(h)
+}
+pub fn CommitTransaction<S: Sys>(s: &S, h: u64) -> Answer { if object::get_held(s, h, object::HELD_TRANSACTION).is_err() { return fail(s, ERROR_BAD_HANDLE); } Ok(1) }
+
+// msdmo: DMO_MEDIA_TYPE has 88 bytes: the major type 0, the subtype 16, the format's type 44, an object 64, and the
+// format's size 72 and place 80, in memory of CoTaskMemAlloc.
+
+pub fn MoInitMediaType<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    if at == 0 { return Ok(0x80004003); }
+    s.clear(at, 88)?;
+    let size = size & 0xFFFFFFFF;
+    if size == 0 { return Ok(0); }
+    let g = guest_keep(s, size);
+    if g == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(g, size)?;
+    s.w32(at + 72, size)?;
+    s.w64(at + 80, g)?;
+    Ok(0)
+}
+pub fn MoFreeMediaType<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(0x80004003); }
+    let (format, o) = (s.r64(at + 80)?, s.r64(at + 64)?);
+    s.w64(at + 64, 0)?;
+    s.w32(at + 72, 0)?;
+    s.w64(at + 80, 0)?;
+    if format != 0 { free_guest(s, format); }
+    // IUnknown::Release is the third of an object's functions.
+    if o != 0 { let table = s.r64(o)?; s.call(s.r64(table + 16)?, &[o])?; }
+    Ok(0)
+}
+
+// bcryptprimitives.
+
+/// ProcessPrng: random bytes; it always succeeds.
+pub fn ProcessPrng<S: Sys>(s: &S, to: u64, size: u64) -> Answer { let p = s.span(to, size, WRITE)?; s.random(p, size); Ok(1) }
+
+// urlmon: what needs no COM object.
+
+/// ObtainUserAgentString: what Internet Explorer 11 calls itself, which is what the function gives on Windows 10.
+pub fn ObtainUserAgentString<S: Sys>(s: &S, _option: u64, to: u64, size: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    b.text(b"Mozilla/5.0 (Windows NT 10.0; Win64; x64; Trident/7.0; rv:11.0) like Gecko");
+    let at = b.ended();
+    let n = b.size + 1;
+    let room = s.r32(size)?;
+    s.w32(size, n)?;
+    if to == 0 || room < n { return Ok(E_OUTOFMEMORY); }
+    s.give(to, at, n)?;
+    Ok(0)
+}
+/// CoInternetSetFeatureEnabled: the features are of a browser control's, which there is none of.
+pub fn CoInternetSetFeatureEnabled<S: Sys>(_s: &S, _feature: u64, _flags: u64, _enable: u64) -> Answer { Ok(0) }
+
+// wsock32: the options of IP have other numbers in Windows Sockets 1 than from 2 on.
+
+/// An option's number for ws2_32: at IPPROTO_IP, IP_MULTICAST_IF 2 is 9, _TTL 3 is 10, _LOOP 4 is 11, IP_ADD_MEMBERSHIP 5
+/// is 12, IP_DROP_MEMBERSHIP 6 is 13, IP_TTL 7 is 4, IP_TOS 8 is 3 and IP_DONTFRAGMENT 9 is 14.
+fn option_of(level: u64, name: u64) -> u64 {
+    let name = name & 0xFFFFFFFF;
+    if level & 0xFFFFFFFF != 0 { return name; }
+    match name { 2..=6 => name + 7, 7 => 4, 8 => 3, 9 => 14, _ => name }
+}
+pub fn setsockopt<S: Sys>(s: &S, h: u64, level: u64, name: u64, from: u64, size: u64) -> Answer { crate::winsock::setsockopt(s, h, level, option_of(level, name), from, size) }
+pub fn getsockopt<S: Sys>(s: &S, h: u64, level: u64, name: u64, to: u64, size: u64) -> Answer { crate::winsock::getsockopt(s, h, level, option_of(level, name), to, size) }
+/// WSARecvEx: recv, whose flags it takes as a place and sets to 0. Partial: MSG_PARTIAL isn't told.
+pub fn WSARecvEx<S: Sys>(s: &S, h: u64, to: u64, size: u64, flags: u64) -> Answer {
+    let f = s.r32(flags)?;
+    let r = crate::winsock::recv(s, h, to, size, f)?;
+    if r & 0xFFFFFFFF != 0xFFFFFFFF { s.w32(flags, 0)?; }
+    Ok(r)
+}
+
+// Nothing there: no radio, no wireless card, no log, no chip of trust.
+
+/// BluetoothFindFirstRadio: ERROR_NO_MORE_ITEMS says that there is none.
+pub fn BluetoothFindFirstRadio<S: Sys>(s: &S, _parameters: u64, radio: u64) -> Answer { s.want64(radio, 0)?; fail(s, ERROR_NO_MORE_ITEMS) }
+/// WlanOpenHandle: ERROR_SERVICE_NOT_ACTIVE, as where the service for wireless networks doesn't run.
+pub fn WlanOpenHandle<S: Sys>(s: &S, _version: u64, reserved: u64, negotiated: u64, to: u64) -> Answer {
+    if reserved != 0 || negotiated == 0 || to == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    s.w32(negotiated, 2)?;
+    s.w64(to, 0)?;
+    Ok(1062)
+}
+pub fn WlanFreeMemory<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+pub fn DhcpCApiInitialize<S: Sys>(s: &S, version: u64) -> Answer { s.want32(version, 2)?; Ok(0) }
+pub fn DhcpCApiCleanup<S: Sys>(_s: &S) -> Answer { Ok(0) }
+/// Tbsi_GetDeviceInfo and Tbsi_Context_Create: TBS_E_TPM_NOT_FOUND.
+pub fn Tbsi_Context_Create<S: Sys>(s: &S, parameters: u64, to: u64) -> Answer { if parameters == 0 { return Ok(0x80284002); } if to == 0 { return Ok(0x80284003); } s.w64(to, 0)?; Ok(0x8028400F) }
+/// CredUIPromptForCredentials: without a dialog of Mast's it is as if the user had chosen Cancel.
+pub fn CredUIPromptForCredentialsW<S: Sys>(_s: &S, _information: u64, _target: u64, _reserved: u64, _error: u64, _user: u64, _user_room: u64, _password: u64, _password_room: u64, _save: u64, _flags: u64) -> Answer { Ok(1223) }
+pub fn CredUIPromptForWindowsCredentialsW<S: Sys>(_s: &S, _information: u64, _error: u64, _package: u64, _in: u64, _in_size: u64, _out: u64, _out_size: u64, _save: u64, _flags: u64) -> Answer { Ok(1223) }
+/// EvtQuery: ERROR_EVT_CHANNEL_NOT_FOUND, as there are no logs.
+pub fn EvtQuery<S: Sys>(s: &S, _session: u64, _path: u64, _query: u64, _flags: u64) -> Answer { fail(s, 15007) }
+pub fn EvtNext<S: Sys>(s: &S, _results: u64, _count: u64, _to: u64, _time: u64, _flags: u64, got: u64) -> Answer { s.want32(got, 0)?; fail(s, ERROR_BAD_HANDLE) }
+pub fn EvtCreateRenderContext<S: Sys>(s: &S, _count: u64, _paths: u64, flags: u64) -> Answer {
+    // EvtRenderContextValues 0, _System 1 and _User 2.
+    if flags & 0xFFFFFFFF > 2 { return fail(s, ERROR_BAD_PARAMETER); }
+    let o = object::held(s, object::HELD_QUERY);
+    object::open(s, o)
+}
+pub fn EvtRender<S: Sys>(s: &S, _context: u64, _fragment: u64, _flags: u64, _size: u64, _to: u64, used: u64, count: u64) -> Answer { s.want32(used, 0)?; s.want32(count, 0)?; fail(s, ERROR_BAD_HANDLE) }
+pub fn EvtClose<S: Sys>(s: &S, h: u64) -> Answer { if object::get_held(s, h, object::HELD_QUERY).is_err() { return fail(s, ERROR_BAD_HANDLE); } object::close(s, h); Ok(1) }

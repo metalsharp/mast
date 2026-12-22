@@ -25,6 +25,8 @@ pub const CRT_CLOSES: u64 = 2;
 /// A worker or a waiter of a thread pool, see `pool`: its parameter is its pool or its waiter.
 pub const POOL_WORKER: u64 = 3;
 pub const POOL_WAITER: u64 = 4;
+/// A thread that a bridge or the Mac made, which runs the guest's code only when it is called back, see `take_in`.
+pub const NATIVE: u64 = 5;
 /// STILL_ACTIVE: the code of a thread that runs.
 pub const STILL_ACTIVE: u64 = 259;
 /// What TERMINATING holds besides the code, so that a code of 0 is seen.
@@ -91,12 +93,16 @@ pub fn create<S: Sys>(s: &S, size: u64, flags: u64, start: u64, parameter: u64, 
 fn unlink<S: Sys>(s: &S, t: u64) {
     let mut at = s.t(PROCESS) + THREADS;
     while peek(at) != 0 && peek(at) != t { at = peek(at) + NEXT_THREAD; }
-    if peek(at) == t { poke(at, peek(t + NEXT_THREAD)); s.set_p(THREAD_COUNT, s.p(THREAD_COUNT) - 1); }
+    if peek(at) == t {
+        poke(at, peek(t + NEXT_THREAD));
+        if peek(t + HOW) != NATIVE { s.set_p(THREAD_COUNT, s.p(THREAD_COUNT) - 1); }
+    }
 }
 
 /// What a new thread runs first, holding the runtime's lock. It never returns.
 pub fn run<S: Sys>(s: &S) -> ! {
     s.set_t(HOST_THREAD, s.host_thread());
+    if s.t(PRIORITY_WANTED) == 0 { s.set_priority(0); }
     hold(s);
     let code = match begin(s) {
         // _beginthread's function returns nothing.
@@ -137,8 +143,57 @@ pub fn end<S: Sys>(s: &S, code: u64) -> ! {
     finish(s, code)
 }
 
+/// The records of a thread for one of the Mac's that is about to run the guest's code, or 0. It doesn't count among
+/// those that keep the process running.
+pub fn take_in<S: Sys>(s: &S) -> u64 {
+    let t = s.new_thread();
+    if t == 0 { return 0; }
+    let number = s.p(THREAD_NEXT);
+    if process::set_up_thread_of(s, t, 0x100000, 0x10000, number).is_err() { return 0; }
+    s.set_p(THREAD_NEXT, number + 4);
+    let o = object::new(object::THREAD_OBJECT);
+    poke(o + RECORDS, t);
+    poke(o + NUMBER, number);
+    poke(o + CODE, STILL_ACTIVE);
+    poke(o + object::COUNT, 1);
+    poke(t + OWN_OBJECT, o);
+    poke(t + CREATED, s.now());
+    poke(o + object::BORN, peek(t + CREATED));
+    poke(t + HOW, NATIVE);
+    poke(t + NEXT_THREAD, s.p(THREADS));
+    s.set_p(THREADS, t);
+    t
+}
+/// The first thing on that thread: Windows tells the DLLs of every thread of the process.
+pub fn taken_in<S: Sys>(s: &S) {
+    s.set_t(HOST_THREAD, s.host_thread());
+    if module::thread_storage(s).is_err() { return; }
+    let _ = module::thread_calls(s, module::THREAD_ATTACH);
+}
+/// And the last, as the thread ends.
+pub fn let_go<S: Sys>(s: &S) {
+    if s.p(EXITING) != 0 { return; }
+    let _ = crate::k_base::fls_end(s);
+    let _ = module::thread_calls(s, module::THREAD_DETACH);
+    wind_up(s, 0);
+    unlink(s, s.thread());
+    object::release(s, s.t(OWN_OBJECT));
+}
+
 /// Ends the calling thread with nothing more run in it.
 pub fn finish<S: Sys>(s: &S, code: u64) -> ! {
+    wind_up(s, code);
+    let o = s.t(OWN_OBJECT);
+    if s.t(HOW) == CRT_CLOSES { let _ = object::close(s, s.t(OWN_HANDLE)); }
+    unlink(s, s.thread());
+    let last = s.p(THREAD_COUNT) == 0;
+    object::release(s, o);
+    // While the process ends, the thread that ends it does the rest.
+    if last && s.p(EXITING) == 0 { process::leave(s, code); }
+    s.end_thread()
+}
+/// Lets go of what a thread has, and tells those that wait for its end.
+fn wind_up<S: Sys>(s: &S, code: u64) {
     let me = s.t(THREAD_ID);
     // Mutants that it has are abandoned: the next thread to wait for one gets it, and is told.
     let mut i = 0u64;
@@ -170,13 +225,6 @@ pub fn finish<S: Sys>(s: &S, code: u64) -> ! {
     poke(o + SIGNAL, 1);
     poke(o + RECORDS, 0);
     sync::signal(s, o);
-    if s.t(HOW) == CRT_CLOSES { let _ = object::close(s, s.t(OWN_HANDLE)); }
-    unlink(s, s.thread());
-    let last = s.p(THREAD_COUNT) == 0;
-    object::release(s, o);
-    // While the process ends, the thread that ends it does the rest.
-    if last && s.p(EXITING) == 0 { process::leave(s, code); }
-    s.end_thread()
 }
 
 /// Ends the thread here if another asked it to, and waits here while it is suspended.
@@ -185,6 +233,9 @@ pub fn check_end<S: Sys>(s: &S) {
     let p = s.t(PRIORITY_WANTED);
     if p != 0 { s.set_t(PRIORITY_WANTED, 0); s.set_priority(p & 0xFFFFFFFF); }
 }
+
+/// The level of a thread that makes sound, which `avrt` gives: above all that SetThreadPriority has.
+pub const SOUND: u64 = 0x100;
 
 /// A thread's priority, which it takes as its quality of service: at once if it is this thread, and otherwise at
 /// its next safepoint.

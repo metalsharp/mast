@@ -16,5 +16,15 @@ DwmSetIconicThumbnail i32(ptr,ptr,ptr) implemented
 DwmSetIconicLivePreviewBitmap i32(ptr,ptr,ptr,ptr) implemented
 DwmGetCompositionTimingInfo i32(ptr,ptr) implemented
 DwmRegisterThumbnail i32(ptr,ptr,ptr) implemented
+DwmEnableMMCSS i32(i32) implemented
+DwmModifyPreviousDxFrameDuration i32(ptr,i32,i32) implemented
+DwmSetDxFrameDuration i32(ptr,i32) implemented
+DwmSetPresentParameters i32(ptr,ptr) implemented
+DwmQueryThumbnailSourceSize i32(ptr,ptr) implemented
+DwmGetTransportAttributes i32(ptr,ptr,ptr) implemented
+DwmTransitionOwnedWindow i32(ptr,ptr) implemented
+DwmShowContact i32(u32,u32) partial
+DwmTetherContact i32(u32,i32,u64) partial
+DwmRenderGesture i32(u32,u32,ptr,ptr) partial
 DwmUnregisterThumbnail i32(ptr) implemented
 DwmUpdateThumbnailProperties i32(ptr,ptr) implemented

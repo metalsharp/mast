@@ -1,0 +1,800 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! OLE's helpers: running and saving objects, what the registry says of classes, advise holders, in-place menus and
+//! accelerators, and the streams that OLE keeps in a storage ([MS-OLEDS]).
+//!
+//! Partial: there is no default handler and no cache, so an object is made only by a server that is a DLL; links
+//! and objects made from data or files are refused, as where no server is registered.
+
+use crate::apartment::{NOT_STARTED, kind_of, next_number};
+use crate::comobj::*;
+use crate::dragdrop::{CLSIDFromProgID, StringFromCLSID};
+use crate::effects::*;
+use crate::marshal::read_stream;
+use crate::own::{Buffer, Wide, ascii, copy, fill, scratch};
+use crate::state::*;
+
+const NOT_REGISTERED: u64 = 0x80040154;
+const CLASS_NOT_IN_REGISTRY: u64 = 0x80040151;
+const READ_REGISTRY: u64 = 0x80040150;
+const FILE_NOT_FOUND: u64 = 0x80030002;
+const NOTHING_CONVERTED: u64 = 0x80040204;
+const NO_CONNECTION: u64 = 0x80040004;
+const IPERSISTSTORAGE: (u64, u64) = (0x10A, C0);
+const IPERSISTSTREAM: (u64, u64) = (0x109, C0);
+const IOLEOBJECT: (u64, u64) = (0x112, C0);
+const IRUNNABLE: (u64, u64) = (0x126, C0);
+
+// What the registry has of classes.
+
+/// A key under the classes, the user's before the machine's, or 0.
+pub fn class_key<S: Sys>(s: &S, path: Wide) -> u64 {
+    for root in crate::bundles::CLASSES.iter() {
+        let Ok(classes) = crate::registry::open(s, 0, ascii(s, *root)) else { continue; };
+        if let Ok(key) = crate::registry::open(s, classes, path) { return key; }
+    }
+    0
+}
+const UNNAMED: Wide = Wide { at: 0, count: 0 };
+/// The unnamed value of `CLSID\{...}` and a path after it.
+fn class_value<S: Sys>(s: &S, class: (u64, u64), after: &[u8]) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"CLSID\\");
+    guid_text(&mut b, class);
+    b.ascii(after);
+    let path = b.done();
+    let key = class_key(s, path);
+    if key == 0 { UNNAMED } else { crate::bundles::text_value(key, UNNAMED) }
+}
+/// Writes the unnamed value of such a key, in the user's classes.
+fn set_class_value<S: Sys>(s: &S, class: (u64, u64), after: &[u8], value: Wide) -> bool {
+    let mut b = Buffer::new(s);
+    b.ascii(crate::bundles::CLASSES[0]);
+    b.ascii(b"\\CLSID\\");
+    guid_text(&mut b, class);
+    b.ascii(after);
+    let path = b.done();
+    let Ok((key, _)) = crate::registry::create(s, 0, path, false) else { return false; };
+    let mut t = Buffer::new(s);
+    t.wide(value);
+    let v = t.done();
+    crate::registry::set(s, key, UNNAMED, 1, v.at, 2 * v.count + 2).is_ok()
+}
+pub fn ProgIDFromCLSID<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let v = class_value(s, guid(s, class)?, b"\\ProgID");
+    if v.count == 0 { return Ok(NOT_REGISTERED); }
+    let t = task_text(s, v);
+    s.w64(to, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn CLSIDFromProgIDEx<S: Sys>(s: &S, text: u64, to: u64) -> Answer { CLSIDFromProgID(s, text, to) }
+/// USERCLASSTYPE_FULL 1, SHORT 2 and APPNAME 3.
+pub fn OleRegGetUserType<S: Sys>(s: &S, class: u64, form: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let c = guid(s, class)?;
+    let mut v = match form & 0xFFFFFFFF { 2 => class_value(s, c, b"\\AuxUserType\\2"), 3 => class_value(s, c, b"\\AuxUserType\\3"), _ => UNNAMED };
+    if v.count == 0 { v = class_value(s, c, b""); }
+    if v.count == 0 { return Ok(NOT_REGISTERED); }
+    let t = task_text(s, v);
+    s.w64(to, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+fn number_of(w: Wide) -> u64 {
+    let (mut i, mut n) = (0u64, 0u64);
+    while i < w.count && w.get(i) == 32 { i += 1; }
+    let minus_sign = w.get(i) == 45;
+    if minus_sign { i += 1; }
+    while w.get(i) >= 48 && w.get(i) <= 57 { n = n.wrapping_mul(10).wrapping_add(w.get(i) - 48); i += 1; }
+    if minus_sign { minus(n) & 0xFFFFFFFF } else { n & 0xFFFFFFFF }
+}
+pub fn OleRegGetMiscStatus<S: Sys>(s: &S, class: u64, aspect: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, 0)?;
+    let c = guid(s, class)?;
+    let v = match aspect & 0xFFFFFFFF { 1 => class_value(s, c, b"\\MiscStatus\\1"), 2 => class_value(s, c, b"\\MiscStatus\\2"), 4 => class_value(s, c, b"\\MiscStatus\\4"), 8 => class_value(s, c, b"\\MiscStatus\\8"), _ => return Ok(E_INVALIDARG) };
+    let v = if v.count == 0 { class_value(s, c, b"\\MiscStatus") } else { v };
+    s.w32(to, number_of(v))?;
+    Ok(S_OK)
+}
+/// The verbs of a class, `Verb\<number>` with "name, menu flags, attributes": OLEVERBs of 24 bytes.
+pub fn OleRegEnumVerbs<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let mut b = Buffer::new(s);
+    b.ascii(b"CLSID\\");
+    guid_text(&mut b, guid(s, class)?);
+    let path = b.done();
+    if class_key(s, path) == 0 { return Ok(NOT_REGISTERED); }
+    b.ascii(b"\\Verb");
+    let path = b.done();
+    let key = class_key(s, path);
+    if key == 0 { return Ok(0x80040180); }
+    let list = scratch(s, 24 * 64);
+    let mut n = 0u64;
+    while n < 64 {
+        let Ok(k) = crate::registry::nth_key(key, n) else { break; };
+        let v = crate::bundles::text_value(k, UNNAMED);
+        let comma = v.find(44);
+        let rest = v.from(comma + 1);
+        let at = list + 24 * n;
+        fill(at, 0, 24);
+        poke32(at, number_of(crate::registry::name_of(k)));
+        poke(at + 8, task_text(s, v.first(comma)));
+        poke32(at + 16, number_of(rest));
+        poke32(at + 20, number_of(rest.from(rest.find(44) + 1)));
+        n += 1;
+    }
+    if n == 0 { return Ok(0x80040180); }
+    let e = crate::enumerate::new_enum(s, (0x104, C0), crate::enumerate::VERB, 24, n, list);
+    s.w64(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn OleRegEnumFormatEtc<S: Sys>(s: &S, _class: u64, _direction: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w64(to, 0)?; Ok(READ_REGISTRY) }
+/// A CLSID that a value of a class's key names.
+fn class_in<S: Sys>(s: &S, v: Wide, to: u64) -> Result<bool, Fault> {
+    if v.count == 0 { return Ok(false); }
+    let t = task_text(s, v);
+    let done = crate::dragdrop::CLSIDFromString(s, t, to)?;
+    free(s, t);
+    Ok(!failed(done))
+}
+pub fn CoGetTreatAsClass<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let c = guid(s, class)?;
+    let v = class_value(s, c, b"\\TreatAs");
+    if class_in(s, v, to)? { return Ok(S_OK); }
+    put_guid(s, to, c)?;
+    Ok(S_FALSE)
+}
+/// GUID_NULL ends the emulation, and the class itself too.
+pub fn CoTreatAsClass<S: Sys>(s: &S, old: u64, new_class: u64) -> Answer {
+    if old == 0 || new_class == 0 { return Ok(E_INVALIDARG); }
+    let (a, b) = (guid(s, old)?, guid(s, new_class)?);
+    let known = { let mut p = Buffer::new(s); p.ascii(b"CLSID\\"); guid_text(&mut p, a); let w = p.done(); class_key(s, w) };
+    if known == 0 { return Ok(NOT_REGISTERED); }
+    let mut t = Buffer::new(s);
+    if b != (0, 0) && a != b { guid_text(&mut t, b); }
+    let v = t.done();
+    Ok(if set_class_value(s, a, b"\\TreatAs", v) { S_OK } else { 0x80040152 })
+}
+pub fn OleGetAutoConvert<S: Sys>(s: &S, old: u64, to: u64) -> Answer {
+    if old == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 16)?;
+    let v = class_value(s, guid(s, old)?, b"\\AutoConvertTo");
+    Ok(if class_in(s, v, to)? { S_OK } else { 0x80040152 })
+}
+pub fn OleSetAutoConvert<S: Sys>(s: &S, old: u64, new_class: u64) -> Answer {
+    if old == 0 || new_class == 0 { return Ok(E_INVALIDARG); }
+    let b = guid(s, new_class)?;
+    let mut t = Buffer::new(s);
+    if b != (0, 0) { guid_text(&mut t, b); }
+    let v = t.done();
+    Ok(if set_class_value(s, guid(s, old)?, b"\\AutoConvertTo", v) { S_OK } else { 0x80040152 })
+}
+pub fn OleDoAutoConvert<S: Sys>(s: &S, storage: u64, to: u64) -> Answer {
+    if storage == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 16)?;
+    let r = room(s, 32);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut done = ReadClassStg(s, storage, r)?;
+    if !failed(done) {
+        put_guid(s, to, guid(s, r)?)?;
+        done = OleGetAutoConvert(s, r, r + 16)?;
+        if !failed(done) { done = WriteClassStg(s, storage, r + 16)?; if !failed(done) { put_guid(s, to, guid(s, r + 16)?)?; } }
+    }
+    free(s, r);
+    Ok(done)
+}
+/// Interfaces' proxies: what the program registered in this process, and then the registry's ProxyStubClsid32.
+pub fn CoRegisterPSClsid<S: Sys>(s: &S, iid: u64, class: u64) -> Answer {
+    if iid == 0 || class == 0 { return Ok(E_INVALIDARG); }
+    let c = record(s) + crate::apartment::C_PROXIES;
+    let r = crate::own::keep(40);
+    let (i, k) = (guid(s, iid)?, guid(s, class)?);
+    poke(r, peek(c));
+    poke(r + 8, i.0);
+    poke(r + 16, i.1);
+    poke(r + 24, k.0);
+    poke(r + 32, k.1);
+    poke(c, r);
+    Ok(S_OK)
+}
+pub fn CoGetPSClsid<S: Sys>(s: &S, iid: u64, to: u64) -> Answer {
+    if iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let i = guid(s, iid)?;
+    let mut r = peek(record(s) + crate::apartment::C_PROXIES);
+    while r != 0 {
+        if peek(r + 8) == i.0 && peek(r + 16) == i.1 { put_guid(s, to, (peek(r + 24), peek(r + 32)))?; return Ok(S_OK); }
+        r = peek(r);
+    }
+    let mut b = Buffer::new(s);
+    b.ascii(b"Interface\\");
+    guid_text(&mut b, i);
+    b.ascii(b"\\ProxyStubClsid32");
+    let path = b.done();
+    let key = class_key(s, path);
+    if key != 0 { let v = crate::bundles::text_value(key, UNNAMED); if class_in(s, v, to)? { return Ok(S_OK); } }
+    // REGDB_E_IIDNOTREG.
+    Ok(0x80040155)
+}
+/// The class that opens a file: of its storage, or of its extension's ProgID.
+pub fn GetClassFile<S: Sys>(s: &S, path: u64, to: u64) -> Answer {
+    if path == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 16)?;
+    if crate::storage::StgIsStorageFile(s, path)? == S_OK {
+        let r = room(s, 8);
+        // STGM_SHARE_DENY_WRITE.
+        let done = crate::storage::StgOpenStorage(s, path, 0, 0x20, 0, 0, r)?;
+        let g = s.r64(r)?;
+        free(s, r);
+        if !failed(done) { let d = ReadClassStg(s, g, to)?; release(s, g)?; if !failed(d) && guid(s, to)? != (0, 0) { return Ok(S_OK); } }
+    }
+    let w = s.wide(path)?;
+    let dot = w.after_last(46);
+    if dot == 0 || w.after_last(92) > dot { return Ok(0x800401EA); }
+    let key = class_key(s, w.from(dot - 1));
+    if key == 0 { return Ok(0x800401EA); }
+    let v = crate::bundles::text_value(key, UNNAMED);
+    if v.count == 0 { return Ok(0x800401EA); }
+    let t = task_text(s, v);
+    let done = CLSIDFromProgID(s, t, to)?;
+    free(s, t);
+    Ok(if failed(done) { 0x800401EA } else { S_OK })
+}
+
+// Classes in streams and storages.
+
+pub fn ReadClassStm<S: Sys>(s: &S, stream: u64, to: u64) -> Answer {
+    if stream == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 16)?;
+    match read_stream(s, stream, 16)? { Ok(b) => { s.give(to, b, 16)?; Ok(S_OK) } Err(e) => Ok(e) }
+}
+pub fn WriteClassStm<S: Sys>(s: &S, stream: u64, class: u64) -> Answer {
+    if stream == 0 || class == 0 { return Ok(E_INVALIDARG); }
+    invoke(s, stream, 4, &[class, 16, 0])
+}
+pub fn WriteClassStg<S: Sys>(s: &S, storage: u64, class: u64) -> Answer { if storage == 0 { return Ok(E_INVALIDARG); } invoke(s, storage, 15, &[class]) }
+/// STATSTG's CLSID is at 56.
+pub fn ReadClassStg<S: Sys>(s: &S, storage: u64, to: u64) -> Answer {
+    if storage == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 80);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = invoke(s, storage, 17, &[r, 1])?;
+    if !failed(done) { put_guid(s, to, guid(s, r + 56)?)?; }
+    free(s, r);
+    Ok(done)
+}
+/// Opens or makes a stream of a storage by a name whose first unit is given: STGM_READ or READWRITE, with
+/// SHARE_EXCLUSIVE and CREATE.
+fn named_stream<S: Sys>(s: &S, storage: u64, first: u64, name: &[u8], make: bool) -> Result<Result<u64, u64>, Fault> {
+    let mut b = Buffer::new(s);
+    b.unit(first);
+    b.ascii(name);
+    let w = b.done();
+    let t = task_text(s, w);
+    let r = room(s, 8);
+    s.w64(r, 0)?;
+    let done = if make { invoke(s, storage, 3, &[t, 0x1012, 0, 0, r])? } else { invoke(s, storage, 4, &[t, 0, 0x10, 0, r])? };
+    let o = s.r64(r)?;
+    free(s, t);
+    free(s, r);
+    Ok(if failed(done) { Err(done) } else { Ok(o) })
+}
+/// Writes the runtime's bytes.
+fn put_bytes<S: Sys>(s: &S, stream: u64, at: u64, size: u64) -> Answer {
+    let r = room(s, size);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.give(r, at, size)?;
+    let done = invoke(s, stream, 4, &[r, size, 0])?;
+    free(s, r);
+    Ok(done)
+}
+/// An ANSI text of [MS-OLEDS]: its length with its zero, and its bytes.
+fn put_narrow<S: Sys>(s: &S, b: &mut Buffer<S>, w: Wide) {
+    let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
+    if w.count == 0 { b.u32(0); return; }
+    b.u32(n + 1);
+    b.bytes(at, n);
+    b.byte(0);
+}
+fn put_long<S: Sys>(b: &mut Buffer<S>, w: Wide) {
+    if w.count == 0 { b.u32(0); return; }
+    b.u32(w.count + 1);
+    b.wide(w);
+    b.unit(0);
+}
+/// The "\1CompObj" stream: a header of 28 bytes, the user type, the clipboard format, a reserved text, and after
+/// the marker 0x71B239F4 the same three in Unicode.
+pub fn WriteFmtUserTypeStg<S: Sys>(s: &S, storage: u64, format: u64, user_type: u64) -> Answer {
+    if storage == 0 { return Ok(E_INVALIDARG); }
+    let format = format & 0xFFFF;
+    let r = room(s, 512);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let named = if format >= 0xC000 { crate::clipboard::GetClipboardFormatNameW(s, format, r, 256)? } else { 0 };
+    let name = s.units(r, named)?;
+    let done = ReadClassStg(s, storage, r + 480)?;
+    let class = if failed(done) { (0, 0) } else { guid(s, r + 480)? };
+    let user = if user_type == 0 { UNNAMED } else { s.wide(user_type)? };
+    let mut b = Buffer::new(s);
+    b.u32(0xFFFE0001);
+    b.u32(0x00000A03);
+    b.u32(0xFFFFFFFF);
+    b.u64(class.0);
+    b.u64(class.1);
+    put_narrow(s, &mut b, user);
+    if named != 0 { put_narrow(s, &mut b, name); } else if format != 0 { b.u32(0xFFFFFFFF); b.u32(format); } else { b.u32(0); }
+    b.u32(0);
+    b.u32(0x71B239F4);
+    put_long(&mut b, user);
+    if named != 0 { put_long(&mut b, name); } else if format != 0 { b.u32(0xFFFFFFFF); b.u32(format); } else { b.u32(0); }
+    b.u32(0);
+    let (at, size) = (b.at, b.size);
+    free(s, r);
+    let o = match named_stream(s, storage, 1, b"CompObj", true)? { Ok(o) => o, Err(e) => return Ok(e) };
+    let done = put_bytes(s, o, at, size)?;
+    release(s, o)?;
+    Ok(done)
+}
+/// A text of either half: its length and units of 1 or 2 bytes. A length of 0xFFFFFFFF or 0xFFFFFFFE has a number.
+fn get_text<S: Sys>(s: &S, stream: u64, unit: u64) -> Result<Result<(Wide, u64), u64>, Fault> {
+    let n = match read_stream(s, stream, 4)? { Ok(b) => peek32(b), Err(e) => return Ok(Err(e)) };
+    if n == 0 { return Ok(Ok((UNNAMED, 0))); }
+    if n >= 0xFFFFFFFE { return Ok(match read_stream(s, stream, 4)? { Ok(b) => Ok((UNNAMED, peek32(b))), Err(e) => Err(e) }); }
+    if n > 0x10000 { return Ok(Err(E_FAIL)); }
+    let b = match read_stream(s, stream, unit * n)? { Ok(b) => b, Err(e) => return Ok(Err(e)) };
+    let w = if unit == 2 { Wide { at: b, count: n } } else { crate::text::widen(s, crate::text::ANSI, b, n).0 };
+    Ok(Ok((w.first(w.find(0)), 0)))
+}
+pub fn ReadFmtUserTypeStg<S: Sys>(s: &S, storage: u64, format: u64, user_type: u64) -> Answer {
+    if storage == 0 { return Ok(E_INVALIDARG); }
+    if format != 0 { s.w16(format, 0)?; }
+    s.want64(user_type, 0)?;
+    let o = match named_stream(s, storage, 1, b"CompObj", false)? { Ok(o) => o, Err(e) => return Ok(e) };
+    let done = read_user_type(s, o, format, user_type)?;
+    release(s, o)?;
+    Ok(done)
+}
+fn read_user_type<S: Sys>(s: &S, o: u64, format: u64, user_type: u64) -> Answer {
+    if let Err(e) = read_stream(s, o, 28)? { return Ok(e); }
+    let mut user = match get_text(s, o, 1)? { Ok(t) => t.0, Err(e) => return Ok(e) };
+    let mut kind = match get_text(s, o, 1)? { Ok(t) => t, Err(e) => return Ok(e) };
+    // The Unicode half is newer, and may not be there.
+    if let Ok(_) = get_text(s, o, 1)? {
+        if let Ok(b) = read_stream(s, o, 4)? {
+            if peek32(b) == 0x71B239F4 {
+                if let Ok(t) = get_text(s, o, 2)? { user = t.0; if let Ok(k) = get_text(s, o, 2)? { kind = k; } }
+            }
+        }
+    }
+    if format != 0 {
+        let mut n = kind.1;
+        if kind.0.count != 0 { let t = task_text(s, kind.0); n = crate::clipboard::RegisterClipboardFormatW(s, t)?; free(s, t); }
+        s.w16(format, n)?;
+    }
+    if user_type != 0 { let t = task_text(s, user); s.w64(user_type, t)?; if t == 0 { return Ok(E_OUTOFMEMORY); } }
+    Ok(S_OK)
+}
+/// The "\1Ole" stream's flags, at 4 after its version: 1 is a link, 4 a conversion asked for.
+pub fn GetConvertStg<S: Sys>(s: &S, storage: u64) -> Answer {
+    if storage == 0 { return Ok(E_INVALIDARG); }
+    let o = match named_stream(s, storage, 1, b"Ole", false)? { Ok(o) => o, Err(e) => return Ok(if e == FILE_NOT_FOUND { S_FALSE } else { e }) };
+    let r = read_stream(s, o, 8)?;
+    release(s, o)?;
+    Ok(match r { Ok(b) => if peek32(b + 4) & 4 != 0 { S_OK } else { S_FALSE }, Err(e) => e })
+}
+pub fn SetConvertStg<S: Sys>(s: &S, storage: u64, convert: u64) -> Answer {
+    if storage == 0 { return Ok(E_INVALIDARG); }
+    let b = scratch(s, 24);
+    fill(b, 0, 24);
+    poke32(b, 0x02000001);
+    let mut size = 20u64;
+    if let Ok(o) = named_stream(s, storage, 1, b"Ole", false)? {
+        if let Ok(old) = read_stream(s, o, 8)? { copy(b, old, 8); }
+        release(s, o)?;
+        // Only the flags are written over: what a link has after them stays.
+        size = 8;
+    }
+    poke32(b + 4, if convert & 0xFFFFFFFF != 0 { peek32(b + 4) | 4 } else { peek32(b + 4) & 0xFFFFFFFB });
+    let o = if size == 20 { named_stream(s, storage, 1, b"Ole", true)? } else {
+        let t = task_text(s, ascii(s, b"\x01Ole"));
+        let r = room(s, 8);
+        s.w64(r, 0)?;
+        let done = invoke(s, storage, 4, &[t, 0, 0x12, 0, r])?;
+        let o = s.r64(r)?;
+        free(s, r);
+        free(s, t);
+        if failed(done) { Err(done) } else { Ok(o) }
+    };
+    let o = match o { Ok(o) => o, Err(e) => return Ok(e) };
+    let done = put_bytes(s, o, b, size)?;
+    release(s, o)?;
+    Ok(done)
+}
+
+// Objects made, loaded and saved.
+
+pub fn OleSaveToStream<S: Sys>(s: &S, persist: u64, stream: u64) -> Answer {
+    if persist == 0 || stream == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 16);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 16)?;
+    let mut done = invoke(s, persist, 3, &[r])?;
+    if !failed(done) { done = WriteClassStm(s, stream, r)?; }
+    free(s, r);
+    if !failed(done) { done = invoke(s, persist, 6, &[stream, 1])?; }
+    Ok(done)
+}
+pub fn OleLoadFromStream<S: Sys>(s: &S, stream: u64, iid: u64, to: u64) -> Answer {
+    if stream == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let r = room(s, 40);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut done = ReadClassStm(s, stream, r)?;
+    if !failed(done) {
+        put_guid(s, r + 16, IPERSISTSTREAM)?;
+        s.w64(r + 32, 0)?;
+        done = crate::classes::CoCreateInstance(s, r, 0, 3, r + 16, r + 32)?;
+        if !failed(done) {
+            let o = s.r64(r + 32)?;
+            done = invoke(s, o, 5, &[stream])?;
+            if !failed(done) { done = query_at(s, o, iid, to)?; }
+            release(s, o)?;
+        }
+    }
+    free(s, r);
+    Ok(done)
+}
+pub fn OleSave<S: Sys>(s: &S, persist: u64, storage: u64, same: u64) -> Answer {
+    if persist == 0 || storage == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 16);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 16)?;
+    let mut done = invoke(s, persist, 3, &[r])?;
+    if !failed(done) { done = WriteClassStg(s, storage, r)?; }
+    free(s, r);
+    if !failed(done) { done = invoke(s, persist, 7, &[storage, same & 0xFFFFFFFF])?; }
+    if !failed(done) { done = invoke(s, storage, 9, &[0])?; }
+    Ok(done)
+}
+/// An object of a class with a storage to load from, or to begin with.
+fn with_storage<S: Sys>(s: &S, class: (u64, u64), iid: u64, site: u64, storage: u64, load: bool, to: u64) -> Answer {
+    let r = room(s, 40);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    put_guid(s, r, class)?;
+    put_guid(s, r + 16, IUNKNOWN)?;
+    s.w64(r + 32, 0)?;
+    let mut done = crate::classes::CoCreateInstance(s, r, 0, 3, r + 16, r + 32)?;
+    let o = s.r64(r + 32)?;
+    free(s, r);
+    if failed(done) { return Ok(done); }
+    let site_taker = query(s, o, IOLEOBJECT)?;
+    if site_taker != 0 { if site != 0 { invoke(s, site_taker, 3, &[site])?; } release(s, site_taker)?; }
+    let p = if storage == 0 { 0 } else { query(s, o, IPERSISTSTORAGE)? };
+    if p != 0 { done = invoke(s, p, if load { 6 } else { 5 }, &[storage])?; release(s, p)?; }
+    if !failed(done) { done = query_at(s, o, iid, to)?; }
+    release(s, o)?;
+    Ok(done)
+}
+pub fn OleLoad<S: Sys>(s: &S, storage: u64, iid: u64, site: u64, to: u64) -> Answer {
+    if storage == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let r = room(s, 16);
+    let done = ReadClassStg(s, storage, r)?;
+    let class = guid(s, r)?;
+    free(s, r);
+    if failed(done) { return Ok(done); }
+    with_storage(s, class, iid, site, storage, true, to)
+}
+/// OLERENDER_NONE 0, DRAW 1, FORMAT 2, ASIS 3. Partial: nothing is cached to draw.
+pub fn OleCreate<S: Sys>(s: &S, class: u64, iid: u64, render: u64, _format: u64, site: u64, storage: u64, to: u64) -> Answer {
+    if class == 0 || iid == 0 || to == 0 || storage == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let c = guid(s, class)?;
+    WriteClassStg(s, storage, class)?;
+    let done = with_storage(s, c, iid, site, storage, false, to)?;
+    if !failed(done) && render & 0xFFFFFFFF != 0 { OleRun(s, s.r64(to)?)?; }
+    Ok(done)
+}
+/// Partial: as OleCreate, and the formats asked for aren't cached.
+pub fn OleCreateEx<S: Sys>(s: &S, class: u64, iid: u64, _flags: u64, render: u64, _count: u64, _advise: u64, _formats: u64, _sink: u64, _connections: u64, site: u64, storage: u64, to: u64) -> Answer { OleCreate(s, class, iid, render, 0, site, storage, to) }
+fn refused<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w64(to, 0)?; Ok(NOT_REGISTERED) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateDefaultHandler<S: Sys>(s: &S, _class: u64, _outer: u64, _iid: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateEmbeddingHelper<S: Sys>(s: &S, _class: u64, _outer: u64, _flags: u64, _factory: u64, _iid: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn CreateDataCache<S: Sys>(s: &S, _outer: u64, _class: u64, _iid: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateFromData<S: Sys>(s: &S, _data: u64, _iid: u64, _render: u64, _format: u64, _site: u64, _storage: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateLinkFromData<S: Sys>(s: &S, _data: u64, _iid: u64, _render: u64, _format: u64, _site: u64, _storage: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateStaticFromData<S: Sys>(s: &S, _data: u64, _iid: u64, _render: u64, _format: u64, _site: u64, _storage: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateLink<S: Sys>(s: &S, _moniker: u64, _iid: u64, _render: u64, _format: u64, _site: u64, _storage: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateLinkToFile<S: Sys>(s: &S, _path: u64, _iid: u64, _render: u64, _format: u64, _site: u64, _storage: u64, to: u64) -> Answer { refused(s, to) }
+/// Partial: there is no handler of OLE's own, and this says that no class is registered.
+pub fn OleCreateFromFile<S: Sys>(s: &S, _class: u64, _path: u64, _iid: u64, _render: u64, _format: u64, _site: u64, _storage: u64, to: u64) -> Answer { refused(s, to) }
+/// IRunnableObject has GetRunningClass, Run, IsRunning, LockRunning and SetContainedObject from 3.
+pub fn OleRun<S: Sys>(s: &S, object: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    let r = query(s, object, IRUNNABLE)?;
+    if r == 0 { return Ok(S_OK); }
+    let done = invoke(s, r, 4, &[0])?;
+    release(s, r)?;
+    Ok(done)
+}
+pub fn OleIsRunning<S: Sys>(s: &S, object: u64) -> Answer {
+    if object == 0 { return Ok(0); }
+    let r = query(s, object, IRUNNABLE)?;
+    // One without the interface is always running.
+    if r == 0 { return Ok(1); }
+    let on = invoke(s, r, 5, &[])?;
+    release(s, r)?;
+    Ok(if on != 0 { 1 } else { 0 })
+}
+pub fn OleLockRunning<S: Sys>(s: &S, object: u64, lock: u64, last_closes: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    let r = query(s, object, IRUNNABLE)?;
+    if r == 0 { return crate::marshal::CoLockObjectExternal(s, object, lock, last_closes); }
+    let done = invoke(s, r, 6, &[lock & 0xFFFFFFFF, last_closes & 0xFFFFFFFF])?;
+    release(s, r)?;
+    Ok(done)
+}
+pub fn OleSetContainedObject<S: Sys>(s: &S, object: u64, contained: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    let r = query(s, object, IRUNNABLE)?;
+    if r == 0 { return Ok(S_OK); }
+    let done = invoke(s, r, 7, &[contained & 0xFFFFFFFF])?;
+    release(s, r)?;
+    Ok(done)
+}
+pub fn OleNoteObjectVisible<S: Sys>(s: &S, object: u64, visible: u64) -> Answer { crate::marshal::CoLockObjectExternal(s, object, visible, 1) }
+/// IViewObject's Draw, with the whole of the aspect in the rectangle.
+pub fn OleDraw<S: Sys>(s: &S, object: u64, aspect: u64, dc: u64, bounds: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    let v = query(s, object, (0x10D, C0))?;
+    if v == 0 { return Ok(0x80040006); }
+    // RECT to RECTL: the same four numbers.
+    let done = invoke(s, v, 3, &[aspect & 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0, dc, bounds, 0, 0, 0])?;
+    release(s, v)?;
+    Ok(done)
+}
+
+// Advise holders. Connections of 64 bytes each in the runtime's memory: the sink, its number, the flags, and the
+// FORMATETC; and for a data holder what the source of the data gave.
+
+pub const OLE_HOLDER_METHODS: [&[u8]; 6] = [
+    b"MastAdvise_Advise", b"MastAdvise_Unadvise", b"MastAdvise_EnumAdvise", b"MastAdvise_SendOnRename", b"MastAdvise_SendOnSave", b"MastAdvise_SendOnClose",
+];
+pub const DATA_HOLDER_METHODS: [&[u8]; 4] = [b"MastAdvise_AdviseData", b"MastAdvise_Unadvise", b"MastAdvise_EnumAdvise", b"MastAdvise_SendOnDataChange"];
+const A_LIST: u64 = 16;
+const A_MANY: u64 = 24;
+const MOST: u64 = 32;
+const CONNECTION: u64 = 64;
+
+fn holder<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = new(s, class, 32);
+    if o != 0 { poke(o + A_LIST, crate::own::keep(CONNECTION * MOST)); }
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn CreateOleAdviseHolder<S: Sys>(s: &S, to: u64) -> Answer { holder(s, OLE_ADVISE, to) }
+pub fn CreateDataAdviseHolder<S: Sys>(s: &S, to: u64) -> Answer { holder(s, DATA_ADVISE, to) }
+pub fn holder_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let (list, n) = (s.r64(o + A_LIST)?, s.r64(o + A_MANY)?);
+    for i in 0..n { release(s, peek(list + CONNECTION * i))?; }
+    crate::own::give_back(list);
+    Ok(())
+}
+fn connect<S: Sys>(s: &S, o: u64, f: u64, flags: u64, sink: u64, to: u64) -> Answer {
+    if sink == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, 0)?;
+    // IAdviseSink.
+    let k = query(s, sink, (0x10F, C0))?;
+    if k == 0 { return Ok(E_NOINTERFACE); }
+    let (list, n) = (s.r64(o + A_LIST)?, s.r64(o + A_MANY)?);
+    if n == MOST { release(s, k)?; return Ok(E_OUTOFMEMORY); }
+    let c = list + CONNECTION * n;
+    let number = next_number(s);
+    fill(c, 0, CONNECTION);
+    poke(c, k);
+    poke(c + 8, number);
+    poke(c + 16, flags & 0xFFFFFFFF);
+    if f != 0 { copy(c + 24, s.span(f, 32, READ)?, 32); }
+    s.w64(o + A_MANY, n + 1)?;
+    s.w32(to, number)?;
+    Ok(S_OK)
+}
+pub fn MastAdvise_Advise<S: Sys>(s: &S, o: u64, sink: u64, to: u64) -> Answer { connect(s, o, 0, 0, sink, to) }
+pub fn MastAdvise_AdviseData<S: Sys>(s: &S, o: u64, data: u64, f: u64, flags: u64, sink: u64, to: u64) -> Answer {
+    let done = connect(s, o, f, flags, sink, to)?;
+    // ADVF_PRIMEFIRST has the data come at once, and with ADVF_ONLYONCE only then.
+    if done == S_OK && flags & 2 != 0 { let n = s.r32(to)?; notify(s, o, data, 0, n)?; if flags & 4 != 0 { s.w32(to, 0)?; } }
+    Ok(done)
+}
+fn disconnect<S: Sys>(s: &S, o: u64, number: u64) -> Result<bool, Fault> {
+    let (list, n) = (s.r64(o + A_LIST)?, s.r64(o + A_MANY)?);
+    for i in 0..n {
+        let c = list + CONNECTION * i;
+        if peek(c + 8) == number {
+            let k = peek(c);
+            copy(c, c + CONNECTION, CONNECTION * (n - i - 1));
+            s.w64(o + A_MANY, n - 1)?;
+            release(s, k)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+pub fn MastAdvise_Unadvise<S: Sys>(s: &S, o: u64, number: u64) -> Answer { Ok(if disconnect(s, o, number & 0xFFFFFFFF)? { S_OK } else { NO_CONNECTION }) }
+pub fn MastAdvise_EnumAdvise<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let (list, n) = (s.r64(o + A_LIST)?, s.r64(o + A_MANY)?);
+    // STATDATA: the FORMATETC, the flags at 32, the sink at 40, the number at 48.
+    let b = scratch(s, 56 * MOST);
+    fill(b, 0, 56 * MOST);
+    for i in 0..n {
+        let (c, d) = (list + CONNECTION * i, b + 56 * i);
+        copy(d, c + 24, 32);
+        poke32(d + 32, peek(c + 16));
+        poke(d + 40, peek(c));
+        poke32(d + 48, peek(c + 8));
+    }
+    for i in 0..n { add_ref(s, peek(b + 56 * i + 40))?; }
+    let e = crate::enumerate::new_enum(s, (0x105, C0), crate::enumerate::SINK, 56, n, b);
+    s.w64(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// The sinks of now, each with a reference, since a sink may go while it is told.
+fn sinks<S: Sys>(s: &S, o: u64) -> Result<(u64, u64), Fault> {
+    let (list, n) = (s.r64(o + A_LIST)?, s.r64(o + A_MANY)?);
+    let b = scratch(s, CONNECTION * MOST);
+    copy(b, list, CONNECTION * n);
+    for i in 0..n { add_ref(s, peek(b + CONNECTION * i))?; }
+    Ok((b, n))
+}
+fn send_all<S: Sys>(s: &S, o: u64, which: u64, argument: u64) -> Answer {
+    let (b, n) = sinks(s, o)?;
+    for i in 0..n { let k = peek(b + CONNECTION * i); invoke(s, k, which, &[argument])?; release(s, k)?; }
+    Ok(S_OK)
+}
+pub fn MastAdvise_SendOnRename<S: Sys>(s: &S, o: u64, moniker: u64) -> Answer { send_all(s, o, 5, moniker) }
+pub fn MastAdvise_SendOnSave<S: Sys>(s: &S, o: u64) -> Answer { send_all(s, o, 6, 0) }
+pub fn MastAdvise_SendOnClose<S: Sys>(s: &S, o: u64) -> Answer { send_all(s, o, 7, 0) }
+/// OnDataChange to the connections, or to one: with the data unless ADVF_NODATA, 1.
+fn notify<S: Sys>(s: &S, o: u64, data: u64, flags: u64, only: u64) -> Answer {
+    let (b, n) = sinks(s, o)?;
+    let r = room(s, 56);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    for i in 0..n {
+        let c = b + CONNECTION * i;
+        let k = peek(c);
+        if only == 0 || peek(c + 8) == only {
+            s.give(r, c + 24, 32)?;
+            s.clear(r + 32, 24)?;
+            let own = peek(c + 16);
+            if (own | flags) & 1 == 0 && data != 0 { if failed(invoke(s, data, 3, &[r, r + 32])?) { s.clear(r + 32, 24)?; } }
+            s.call(method(s, k, 3)?, &[k, r, r + 32])?;
+            crate::dragdrop::ReleaseStgMedium(s, r + 32)?;
+            if own & 4 != 0 { disconnect(s, o, peek(c + 8))?; }
+        }
+        release(s, k)?;
+    }
+    free(s, r);
+    Ok(S_OK)
+}
+pub fn MastAdvise_SendOnDataChange<S: Sys>(s: &S, o: u64, data: u64, _reserved: u64, flags: u64) -> Answer { notify(s, o, data, flags & 0xFFFFFFFF, 0) }
+
+// In-place activation.
+
+/// The menu groups of an OLEMENUGROUPWIDTHS, six numbers, and the menu, in an HGLOBAL.
+pub fn OleCreateMenuDescriptor<S: Sys>(s: &S, menu: u64, widths: u64) -> Answer {
+    if menu == 0 || widths == 0 { return Ok(0); }
+    let from = s.span(widths, 24, READ)?;
+    let h = crate::k_base::LocalAlloc(s, 0x42, 32)?;
+    if h == 0 { return Ok(0); }
+    let b = crate::k_base::block(s, h)?;
+    poke(b, menu);
+    copy(b + 8, from, 24);
+    Ok(h)
+}
+pub fn OleDestroyMenuDescriptor<S: Sys>(s: &S, h: u64) -> Answer { if h != 0 { crate::k_base::LocalFree(s, h)?; } Ok(S_OK) }
+/// Partial: the menu messages of the object's groups go to the frame, not to the object's window.
+pub fn OleSetMenuDescriptor<S: Sys>(s: &S, h: u64, frame: u64, active: u64, _frame_object: u64, _active_object: u64) -> Answer {
+    if frame == 0 || (h != 0 && active == 0) { return Ok(E_INVALIDARG); }
+    poke(thread_record(s) + crate::apartment::A_MENU, h);
+    Ok(S_OK)
+}
+/// The command of an accelerator table that a key message is for, as TranslateAccelerator compares them.
+fn accelerator<S: Sys>(s: &S, table: u64, count: u64, message: u64) -> Result<Option<u64>, Fault> {
+    let m = s.r32(message + 8)?;
+    if m != 0x100 && m != 0x104 && m != 0x102 && m != 0x106 { return Ok(None); }
+    let key = s.r64(message + 16)? & 0xFFFF;
+    let shift = crate::window::GetKeyState(s, 0x10)? & 0x8000 != 0;
+    let control = crate::window::GetKeyState(s, 0x11)? & 0x8000 != 0;
+    let alt = m == 0x104 || m == 0x106 || crate::window::GetKeyState(s, 0x12)? & 0x8000 != 0;
+    let have = crate::menu::CopyAcceleratorTableW(s, table, 0, 0)?;
+    let n = least(have, count & 0xFFFFFFFF);
+    let r = room(s, 6 * n + 6);
+    if r == 0 { return Ok(None); }
+    crate::menu::CopyAcceleratorTableW(s, table, r, n)?;
+    let mut found = None;
+    for i in 0..n {
+        let e = r + 6 * i;
+        let (f, k) = (s.r8(e)?, s.r16(e + 2)?);
+        let hit = if f & 1 != 0 { (m == 0x100 || m == 0x104) && (f & 4 != 0) == shift && (f & 8 != 0) == control && (f & 0x10 != 0) == alt } else { (m == 0x102 || m == 0x106) && (f & 0x10 != 0) == alt };
+        if hit && k == key && found.is_none() { found = Some(s.r16(e + 4)?); }
+    }
+    free(s, r);
+    Ok(found)
+}
+pub fn IsAccelerator<S: Sys>(s: &S, table: u64, count: u64, message: u64, command: u64) -> Answer {
+    if message == 0 { return Ok(0); }
+    let Some(c) = accelerator(s, table, count, message)? else { return Ok(0); };
+    if command != 0 { s.w16(command, c)?; }
+    Ok(1)
+}
+/// OLEINPLACEFRAMEINFO: its size, whether it is an MDI application, the frame's window at 8, the table at 16 and its
+/// count at 24. IOleInPlaceFrame's TranslateAccelerator is its method 14.
+pub fn OleTranslateAccelerator<S: Sys>(s: &S, frame: u64, info: u64, message: u64) -> Answer {
+    if frame == 0 || info == 0 || message == 0 { return Ok(E_INVALIDARG); }
+    let Some(c) = accelerator(s, s.r64(info + 16)?, s.r32(info + 24)?, message)? else { return Ok(S_FALSE); };
+    invoke(s, frame, 14, &[message, c])
+}
+/// Partial: no icon, since the registry's DefaultIcon isn't drawn into a metafile, which Mast's GDI hasn't.
+pub fn OleGetIconOfClass<S: Sys>(_s: &S, _class: u64, _label: u64, _use_type: u64) -> Answer { Ok(0) }
+/// Partial: as OleGetIconOfClass.
+pub fn OleGetIconOfFile<S: Sys>(_s: &S, _path: u64, _use_file: u64) -> Answer { Ok(0) }
+/// Partial: as OleGetIconOfClass.
+pub fn OleMetafilePictFromIconAndLabel<S: Sys>(_s: &S, _icon: u64, _label: u64, _source: u64, _index: u64) -> Answer { Ok(0) }
+
+// Small ones.
+
+/// Release 23.639, the last that these gave.
+pub fn CoBuildVersion<S: Sys>(_s: &S) -> Answer { Ok(0x0017027F) }
+pub fn OleBuildVersion<S: Sys>(_s: &S) -> Answer { Ok(0x0017027F) }
+pub fn CoFileTimeNow<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w64(to, s.now())?; Ok(S_OK) }
+pub fn CoFileTimeToDosDateTime<S: Sys>(s: &S, from: u64, date: u64, time: u64) -> Answer { crate::k_text::FileTimeToDosDateTime(s, from, date, time) }
+pub fn CoDosDateTimeToFileTime<S: Sys>(s: &S, date: u64, time: u64, to: u64) -> Answer { crate::k_text::DosDateTimeToFileTime(s, date, time, to) }
+pub fn CoLoadLibrary<S: Sys>(s: &S, name: u64, _auto_free: u64) -> Answer { if name == 0 { return Ok(0); } let w = s.wide(name)?; crate::k_base::load_library(s, w, 8) }
+pub fn CoFreeLibrary<S: Sys>(s: &S, base: u64) -> Answer { crate::k_base::FreeLibrary(s, base)?; Ok(0) }
+/// The libraries go with the process, whose other parts may still use them.
+pub fn CoFreeAllLibraries<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn CoIsOle1Class<S: Sys>(_s: &S, _class: u64) -> Answer { Ok(0) }
+/// Partial: nothing is installed.
+pub fn CoInstall<S: Sys>(_s: &S, _context: u64, _flags: u64, _spec: u64, _query: u64, _path: u64) -> Answer { Ok(CLASS_NOT_IN_REGISTRY) }
+pub fn IsEqualGUID<S: Sys>(s: &S, a: u64, b: u64) -> Answer { Ok(if guid(s, a)? == guid(s, b)? { 1 } else { 0 }) }
+/// Partial: the spy is kept, and CoTaskMemAlloc's calls aren't told to it.
+pub fn CoRegisterMallocSpy<S: Sys>(s: &S, spy: u64) -> Answer {
+    if spy == 0 { return Ok(E_INVALIDARG); }
+    let c = record(s) + crate::apartment::C_MALLOC_SPY;
+    if peek(c) != 0 { return Ok(0x800401FC); }
+    let o = query(s, spy, (0x1D, C0))?;
+    if o == 0 { return Ok(E_INVALIDARG); }
+    poke(c, o);
+    Ok(S_OK)
+}
+pub fn CoRevokeMallocSpy<S: Sys>(s: &S) -> Answer {
+    let c = record(s) + crate::apartment::C_MALLOC_SPY;
+    let o = peek(c);
+    if o == 0 { return Ok(0x80040100); }
+    poke(c, 0);
+    release(s, o)?;
+    Ok(S_OK)
+}
+/// Partial: there is no channel that would call the hook.
+pub fn CoRegisterChannelHook<S: Sys>(_s: &S, _id: u64, hook: u64) -> Answer { Ok(if hook == 0 { E_INVALIDARG } else { S_OK }) }
+/// Partial: no DLL is loaded for other processes.
+pub fn CoRegisterSurrogate<S: Sys>(s: &S, _surrogate: u64) -> Answer { Ok(if kind_of(s) == 0 { NOT_STARTED } else { S_OK }) }
+pub fn CoRegisterActivationFilter<S: Sys>(_s: &S, filter: u64) -> Answer { Ok(if filter == 0 { E_INVALIDARG } else { S_OK }) }
+/// Partial: conversions to and from OLE 1's streams aren't there.
+pub fn OleConvertIStorageToOLESTREAM<S: Sys>(_s: &S, _storage: u64, _stream: u64) -> Answer { Ok(NOTHING_CONVERTED) }
+/// Partial: as OleConvertIStorageToOLESTREAM.
+pub fn OleConvertOLESTREAMToIStorage<S: Sys>(_s: &S, _stream: u64, _storage: u64, _device: u64) -> Answer { Ok(NOTHING_CONVERTED) }

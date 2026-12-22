@@ -31,6 +31,8 @@ const P_LEFT: u64 = 232;
 const P_SIZES: u64 = 240;
 /// Requests on threads of the host that haven't finished.
 const P_PENDING: u64 = 248;
+/// The first of those that weren't cancelled, oldest first.
+const P_REQUESTS: u64 = 256;
 
 // The bits of P_STATE.
 const SERVER: u64 = 1;
@@ -67,9 +69,12 @@ const DO_READ: u64 = 2;
 /// A record for `child::watch` of this kind is a request on a pipe.
 pub const PIPE_WORK: u64 = 1;
 
+fn is_hid(n: Wide) -> bool { text::upper(n.get(0)) == 72 && text::upper(n.get(1)) == 73 && text::upper(n.get(2)) == 68 && n.get(3) == 35 }
 /// The name of a pipe without `\\.\pipe\`, or None for a name that isn't one.
 pub fn pipe_name(name: Wide) -> Option<Wide> {
     if name.starts(b"\\\\.\\pipe\\") || name.starts(b"\\??\\pipe\\") { return Some(name.from(9)); }
+    // A HID device is the pipe of its path, which the input bridge serves, see bridges/input/hid.cpp.
+    if name.count > 8 && (name.starts(b"\\\\?\\") || name.starts(b"\\\\.\\")) && is_hid(name.from(4)) { return Some(name.from(4)); }
     if name.starts(b"\\Device\\NamedPipe\\") { return Some(name.from(18)); }
     None
 }
@@ -192,6 +197,13 @@ pub fn open<S: Sys>(s: &S, rest: Wide, access: u64, flags: u64) -> Result<u64, u
     let readable = access & 0x80000001 != 0 || access & 0x10000000 != 0;
     let writable = access & 0x40000002 != 0 || access & 0x10000000 != 0;
     let o = new_pipe(fd, state, readable, writable);
+    // FileNameInfo gives the name after a backslash.
+    let mut b = crate::own::Buffer::new(s);
+    b.ascii(b"\\\\\\");
+    b.wide(rest);
+    let full = crate::own::keep_wide(b.done());
+    poke(o + crate::file::FULL, full.at);
+    poke(o + crate::file::FULL + 8, full.count);
     object::open(s, o).map_err(|_| 8)
 }
 
@@ -290,7 +302,15 @@ const W_FD: u64 = 72;
 /// ReadFileEx's completion routine, and the thread whose APC it is.
 const W_ROUTINE: u64 = 80;
 const W_REQUESTER: u64 = 88;
-const W_SIZE_OF: u64 = 96;
+/// The next request of the pipe, and how far this one is: waiting, at work, or cancelled, when all but the thread's end is
+/// done.
+const W_NEXT: u64 = 96;
+const W_STAGE: u64 = 104;
+const W_SIZE_OF: u64 = 112;
+const AT_WORK: u64 = 1;
+const GIVEN_UP: u64 = 2;
+/// How often a request's thread looks whether it was cancelled: each second.
+const LOOK: u64 = 10000000;
 
 /// Starts a request that will finish later: the OVERLAPPED says it is pending, its event isn't set, and ReadFile
 /// or ConnectNamedPipe gives ERROR_IO_PENDING.
@@ -322,34 +342,95 @@ fn begin<S: Sys>(s: &S, o: u64, what: u64, place: u64, size: u64, overlapped: u6
         give_back(record);
         return refuse(s, NO_MEMORY);
     }
+    let mut at = o + P_REQUESTS;
+    while peek(at) != 0 { at = peek(at) + W_NEXT; }
+    poke(at, record);
     fail(s, ERROR_IO_PENDING)
+}
+fn take_out(o: u64, record: u64) {
+    let mut at = o + P_REQUESTS;
+    while peek(at) != 0 && peek(at) != record { at = peek(at) + W_NEXT; }
+    if peek(at) == record { poke(at, peek(record + W_NEXT)); }
+}
+/// Cancels requests that still wait: all of a pipe, one OVERLAPPED's, or this thread's. Their OVERLAPPEDs say so when this
+/// returns, and nothing is written to them afterwards. Whether there were any.
+pub fn cancel<S: Sys>(s: &S, o: u64, overlapped: u64, mine: bool) -> bool {
+    let mut any = false;
+    let mut record = peek(o + P_REQUESTS);
+    while record != 0 {
+        let next = peek(record + W_NEXT);
+        if peek(record + W_STAGE) == 0 && (overlapped == 0 || peek(record + W_OVERLAPPED) == overlapped) && (!mine || peek(record + W_REQUESTER) == s.thread()) {
+            poke(record + W_STAGE, GIVEN_UP);
+            take_out(o, record);
+            ended(s, o, record, CANCELLED, 0);
+            any = true;
+        }
+        record = next;
+    }
+    any
+}
+fn ended<S: Sys>(s: &S, o: u64, record: u64, status: u64, n: u64) {
+    let overlapped = peek(record + W_OVERLAPPED);
+    let _ = k_files::completed(s, o, overlapped, status, n);
+    if peek(record + W_ROUTINE) != 0 {
+        crate::sync::queue_apc(s, peek(record + W_REQUESTER), peek(record + W_ROUTINE), win32(status), n, overlapped);
+    }
+}
+/// A handle of a pipe closed. With the last one its requests are cancelled, and the pipe goes at once and not only when
+/// their threads have seen it.
+pub fn handle_closed<S: Sys>(s: &S, o: u64) {
+    if peek(o + COUNT) > peek(o + P_PENDING) || peek(o + P_PENDING) == 0 { return; }
+    // A reference for as long as this works with it.
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    cancel(s, o, 0, false);
+    let fd = peek(o + FD);
+    // One that reads at this moment closes it.
+    if peek(o + P_REQUESTS) != 0 && fd != NONE_FD { s.shut(fd); poke(o + FD, NONE_FD); }
+    closed(s, o);
+    object::release(s, o);
 }
 
 /// What a thread of the host does for a request, from `child::watch`.
 pub fn work(record: u64) -> u64 {
     let s = Mac { thread: peek(record + W_THREAD) };
     let o = peek(record + W_OBJECT);
-    let (what, place, size, overlapped, fd) = (peek(record + W_DO), peek(record + W_PLACE), peek(record + W_SIZE), peek(record + W_OVERLAPPED), peek(record + W_FD));
-    let (mut status, mut n, mut taken) = (SUCCESS, 0u64, NONE_FD);
-    if what == DO_ACCEPT {
-        match s.take(fd) { Ok(f) => taken = f, Err(e) => status = from_host(e) }
-    } else {
-        match receive(&s, o, place, size) { Ok((got, more)) => { n = got; if more { status = BUFFER_OVERFLOW; } } Err(e) => status = e }
+    let (what, place, size, fd) = (peek(record + W_DO), peek(record + W_PLACE), peek(record + W_SIZE), peek(record + W_FD));
+    let (mut status, mut n) = (SUCCESS, 0u64);
+    // Until there is something, the request can be cancelled.
+    loop {
+        let there = peek(record + W_STAGE) == GIVEN_UP || s.readable(fd, LOOK);
+        s.take_lock();
+        if peek(record + W_STAGE) == GIVEN_UP { break; }
+        // Reads end in their order.
+        let first = what == DO_ACCEPT || peek(o + P_REQUESTS) == record;
+        // Another instance's thread may have taken the client.
+        if there && first && s.readable(fd, 0) { poke(record + W_STAGE, AT_WORK); break; }
+        s.let_lock_go();
+        if there { s.sleep(10000); }
     }
-    crate::host::mast_runtime_lock();
-    if what == DO_ACCEPT && taken != NONE_FD {
-        // Unless the handle was closed or the pipe disconnected meanwhile.
-        if peek(o + COUNT) > 1 && peek(o + FD) == NONE_FD { connected(o, taken); } else { s.close(taken); status = PIPE_BROKEN; }
-    }
-    if what == DO_READ && peek(o + FD) != fd { s.close(fd); }
-    let _ = k_files::completed(&s, o, overlapped, status, n);
-    if peek(record + W_ROUTINE) != 0 {
-        crate::sync::queue_apc(&s, peek(record + W_REQUESTER), peek(record + W_ROUTINE), win32(status), n, overlapped);
+    if peek(record + W_STAGE) == AT_WORK {
+        if what == DO_ACCEPT {
+            match s.take(fd) {
+                // Unless the pipe got a client otherwise.
+                Ok(f) => if peek(o + FD) == NONE_FD { connected(o, f); } else { s.close(f); status = PIPE_BROKEN; },
+                Err(e) => status = from_host(e),
+            }
+        } else if peek(o + FD) != fd {
+            status = PIPE_BROKEN;
+        } else {
+            s.let_lock_go();
+            match receive(&s, o, place, size) { Ok((got, more)) => { n = got; if more { status = BUFFER_OVERFLOW; } } Err(e) => status = e }
+            s.take_lock();
+        }
+        take_out(o, record);
+        // The last that read a pipe which was disconnected meanwhile.
+        if what == DO_READ && peek(o + FD) != fd && peek(o + P_REQUESTS) == 0 { s.close(fd); }
+        ended(&s, o, record, status, n);
     }
     poke(o + P_PENDING, peek(o + P_PENDING) - 1);
     object::release(&s, o);
-    crate::host::mast_runtime_unlock();
-    crate::host::munmap(s.t(crate::own::SCRATCH_END) - crate::own::SCRATCH_SIZE, crate::own::SCRATCH_SIZE);
+    s.let_lock_go();
+    s.drop_scratch();
     give_back(s.thread);
     give_back(record);
     0
@@ -392,7 +473,7 @@ pub fn DisconnectNamedPipe<S: Sys>(s: &S, h: u64) -> Answer {
     if fd != NONE_FD {
         s.shut(fd);
         // A thread that reads it closes it when it wakes.
-        if peek(o + P_PENDING) == 0 { s.close(fd); }
+        if peek(o + P_REQUESTS) == 0 { s.close(fd); }
         poke(o + FD, NONE_FD);
     }
     poke(o + P_LEFT, 0);
@@ -402,10 +483,12 @@ pub fn DisconnectNamedPipe<S: Sys>(s: &S, h: u64) -> Answer {
 
 /// When a pipe's object goes.
 pub fn closed<S: Sys>(s: &S, o: u64) {
+    if peek(o + crate::file::FULL) != 0 { crate::own::give_back(peek(o + crate::file::FULL)); poke(o + crate::file::FULL, 0); }
     let fd = peek(o + FD);
-    if fd != NONE_FD { s.close(fd); }
+    if fd != NONE_FD { s.close(fd); poke(o + FD, NONE_FD); }
     let r = peek(o + P_SERVER);
     if r == 0 { return; }
+    poke(o + P_SERVER, 0);
     let left = peek(r + R_INSTANCES) - 1;
     poke(r + R_INSTANCES, left);
     if left != 0 { return; }

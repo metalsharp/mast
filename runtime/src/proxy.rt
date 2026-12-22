@@ -1,0 +1,83 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the DLLs with an interface's proxies and stubs call. An object is called directly from every apartment of its
+//! process and there is no COM between processes, so no proxy or stub is ever made: such a DLL loads, registers and
+//! gives its class object, and that one's two methods fail with RPC_S_CANNOT_SUPPORT's HRESULT.
+//!
+//! Here too are the routines that write automation's types into RPC's data: BSTR as [MS-OAUT] 2.2.23 has it. For the
+//! other types they raise RPC_S_CANNOT_SUPPORT.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::state::*;
+
+const CANNOT: u64 = 1764;
+const CANNOT_RESULT: u64 = 0x800706E4;
+pub const IPSFACTORYBUFFER: (u64, u64) = (0x101A593BD5F569D0, 0x7ABF2D2B000869B5);
+pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastPsFactory_CreateProxy", b"MastPsFactory_CreateStub"];
+
+/// The class object of a DLL of proxies, if the class asked for is the DLL's own.
+/// Partial: a DLL whose class is that of its first interface, for which it gives no CLSID, has none here.
+pub fn NdrDllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64, _files: u64, own: u64, _factory: u64) -> Answer {
+    if class == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if own == 0 || guid(s, class)? != guid(s, own)? { return Ok(0x80040111); }
+    let o = new(s, PROXY_FACTORY, 16);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = MastObject_QueryInterface(s, o, iid, to)?;
+    MastObject_Release(s, o)?;
+    Ok(r)
+}
+pub fn MastPsFactory_CreateProxy<S: Sys>(s: &S, _o: u64, _outer: u64, _iid: u64, proxy: u64, to: u64) -> Answer { s.want64(proxy, 0)?; s.want64(to, 0)?; Ok(CANNOT_RESULT) }
+pub fn MastPsFactory_CreateStub<S: Sys>(s: &S, _o: u64, _iid: u64, _server: u64, to: u64) -> Answer { s.want64(to, 0)?; Ok(CANNOT_RESULT) }
+/// S_OK if the DLL's class object isn't in use any more. Partial: it isn't counted, so the answer is S_FALSE.
+pub fn NdrDllCanUnloadNow<S: Sys>(_s: &S, _factory: u64) -> Answer { Ok(1) }
+/// Partial: it succeeds and writes nothing, since nothing reads an interface's proxy class.
+pub fn NdrDllRegisterProxy<S: Sys>(_s: &S, dll: u64, files: u64, _class: u64) -> Answer { Ok(if dll == 0 { 0x80070006 } else if files == 0 { E_INVALIDARG } else { S_OK }) }
+/// Partial: as NdrDllRegisterProxy.
+pub fn NdrDllUnregisterProxy<S: Sys>(s: &S, dll: u64, files: u64, class: u64) -> Answer { NdrDllRegisterProxy(s, dll, files, class) }
+/// The methods that a proxy hands to its outer object.
+pub fn IUnknown_QueryInterface_Proxy<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer { let f = method(s, o, 0)?; s.call(f, &[o, iid, to]) }
+pub fn IUnknown_AddRef_Proxy<S: Sys>(s: &S, o: u64) -> Answer { let f = method(s, o, 1)?; s.call(f, &[o]) }
+pub fn IUnknown_Release_Proxy<S: Sys>(s: &S, o: u64) -> Answer { let f = method(s, o, 2)?; s.call(f, &[o]) }
+
+// A type's four routines: `flags` is the caller's, and `at` a place in the data, or for the size a number.
+
+fn text_of<S: Sys>(s: &S, at: u64) -> Result<(u64, u64), Fault> { let b = s.r64(at)?; Ok((b, if b == 0 { 0 } else { s.r32(b - 4)? })) }
+/// FLAGGED_WORD_BLOB with its conformance: how many units, how many bytes with 0xFFFFFFFF for a null BSTR, the units
+/// again, the text.
+pub fn BSTR_UserSize<S: Sys>(s: &S, _flags: u64, at: u64, text: u64) -> Answer {
+    let (_, size) = text_of(s, text)?;
+    Ok(round_up(at & 0xFFFFFFFF, 4) + 12 + 2 * ((size + 1) / 2))
+}
+pub fn BSTR_UserMarshal<S: Sys>(s: &S, _flags: u64, at: u64, text: u64) -> Answer {
+    let (b, size) = text_of(s, text)?;
+    let (to, count) = (round_up(at, 4), (size + 1) / 2);
+    if to != at { s.clear(at, to - at)?; }
+    s.w32(to, count)?;
+    s.w32(to + 4, if b == 0 { 0xFFFFFFFF } else { size })?;
+    s.w32(to + 8, count)?;
+    if size != 0 { s.clear(to + 12, 2 * count)?; s.give(to + 12, s.span(b, size, READ)?, size)?; }
+    Ok(to + 12 + 2 * count)
+}
+pub fn BSTR_UserUnmarshal<S: Sys>(s: &S, _flags: u64, at: u64, text: u64) -> Answer {
+    let from = round_up(at, 4);
+    let (count, size) = (s.r32(from + 8)?, s.r32(from + 4)?);
+    if s.r32(from)? != count || count > 0x3FFFFFFF || (size != 0xFFFFFFFF && (size + 1) / 2 != count) { return Err(Fault::Raise(1783)); }
+    let old = s.r64(text)?;
+    let new = if size == 0xFFFFFFFF { 0 } else { crate::ole::SysAllocStringByteLen(s, from + 12, size)? };
+    if new == 0 && size != 0xFFFFFFFF { return Err(Fault::Raise(14)); }
+    if old != 0 { crate::ole::SysFreeString(s, old)?; }
+    s.w64(text, new)?;
+    Ok(from + 12 + 2 * count)
+}
+pub fn BSTR_UserFree<S: Sys>(s: &S, _flags: u64, text: u64) -> Answer {
+    let b = s.r64(text)?;
+    if b != 0 { crate::ole::SysFreeString(s, b)?; s.w64(text, 0)?; }
+    Ok(0)
+}
+/// Partial: the size, marshal and unmarshal routines of every other type: none is written.
+pub fn MastWire_Refuse<S: Sys>(_s: &S, _flags: u64, _at: u64, _value: u64) -> Answer { Err(Fault::Raise(CANNOT)) }
+/// Partial: nothing was read, so there is nothing to free.
+pub fn MastWire_Free<S: Sys>(_s: &S, _flags: u64, _value: u64) -> Answer { Ok(0) }

@@ -1,0 +1,702 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! oleaut32.dll's formatting: VarFormat with Visual Basic's format texts, the functions for dates, numbers,
+//! percentages and money, the names of days and months, and the two halves of reading a number.
+//!
+//! Written from the functions' pages and from "Format function (Visual Basic for Applications)", which lists the
+//! format characters. The locale is always en-US.
+
+use crate::comobj::*;
+use crate::decimal;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, lower, scratch};
+use crate::state::{minus, negative, peek8, poke8, signed32};
+use crate::vardate::{Moment, day_number, leap, moment};
+use crate::variant::*;
+
+const NONE: Wide = Wide { at: 0, count: 0 };
+const TOO_SMALL: u64 = 0x80028016;
+
+// A number as its digits: 0.d1d2d3… times ten to `point`.
+
+#[derive(Clone, Copy)]
+struct Num { at: u64, count: u64, point: i64, negative: bool }
+
+fn trimmed(n: Num) -> Num {
+    let mut n = n;
+    while n.count > 0 && peek8(n.at) == 48 { n.at += 1; n.count -= 1; n.point -= 1; }
+    while n.count > 0 && peek8(n.at + n.count - 1) == 48 { n.count -= 1; }
+    if n.count == 0 { n.point = 0; n.negative = false; }
+    n
+}
+fn num_of<S: Sys>(s: &S, v: Value) -> Num {
+    if let Ok(d) = as_dec(v) {
+        let at = scratch(s, 48);
+        // A digit of room before them, for one that rounding adds.
+        let count = decimal::digits(d, at + 1);
+        return trimmed(Num { at: at + 1, count, point: count as i64 - d.scale as i64, negative: d.negative });
+    }
+    // Greater than a DECIMAL: "d.ddde+dd".
+    let r = as_real(v);
+    let at = scratch(s, 64);
+    let to = scratch(s, 32);
+    let n = s.digits(at, 64, 101, 14, r.to_bits());
+    let (mut count, mut i, mut power, mut down) = (0u64, 0u64, 0i64, false);
+    while i < n && peek8(at + i) != 101 { let c = peek8(at + i); if c >= 48 && c <= 57 && count < 24 { poke8(to + 1 + count, c); count += 1; } i += 1; }
+    i += 1;
+    while i < n { let c = peek8(at + i); if c == 45 { down = true; } if c >= 48 && c <= 57 { power = power * 10 + (c - 48) as i64; } i += 1; }
+    trimmed(Num { at: to + 1, count, point: 1 + if down { 0 - power } else { power }, negative: r < 0.0 })
+}
+/// With only so many digits after the point, a half going away from 0.
+fn rounded(n: Num, places: i64) -> Num {
+    let keep = n.point + places;
+    if keep >= n.count as i64 { return n; }
+    let mut n = n;
+    if keep < 0 { n.count = 0; return trimmed(n); }
+    let k = keep as u64;
+    let up = peek8(n.at + k) >= 53;
+    n.count = k;
+    if up {
+        let mut i = k;
+        loop {
+            if i == 0 { n.at -= 1; poke8(n.at, 49); n.count = 1; n.point += 1; return n; }
+            i -= 1;
+            if peek8(n.at + i) != 57 { poke8(n.at + i, peek8(n.at + i) + 1); n.count = i + 1; break; }
+        }
+    }
+    trimmed(n)
+}
+/// Whether nothing is left of a number that has only so many places.
+fn vanishes(n: Num, places: i64) -> bool { let keep = n.point + places; keep < 0 || (keep == 0 && digit_at(n, 0) < 53) }
+/// The digit at a place, counted from the first; '0' where there is none.
+fn digit_at(n: Num, i: i64) -> u64 { if i < 0 || i >= n.count as i64 { 48 } else { peek8(n.at + i as u64) } }
+
+/// A plain number: its whole part with at least one digit if `lead`, commas if `group`, and so many places.
+fn put_plain<S: Sys>(b: &mut Buffer<S>, n: Num, places: u64, lead: bool, group: bool) {
+    let whole = if n.point > 0 { n.point } else { 0 };
+    if whole == 0 && (lead || places == 0) { b.unit(48); }
+    let mut i = 0i64;
+    while i < whole { b.unit(digit_at(n, i)); let left = whole - i - 1; if group && left > 0 && left % 3 == 0 { b.unit(44); } i += 1; }
+    if places > 0 { b.unit(46); for k in 0..places { b.unit(digit_at(n, n.point + k as i64)); } }
+}
+
+// Values.
+
+/// The value to format: a text stays one. The kind is VT_EMPTY, VT_NULL, VT_BSTR or a number's.
+fn taken<S: Sys>(s: &S, v: u64) -> Result<Result<(Value, Wide), u64>, Fault> {
+    if v == 0 { return Ok(Err(E_INVALIDARG)); }
+    let (kind, at) = inside(s, v)?;
+    if kind == EMPTY || kind == NULL { return Ok(Ok((value(kind, 0), NONE))); }
+    if kind == BSTR { return Ok(Ok((value(BSTR, 0), bstr_text(s, s.r64(at)?)?))); }
+    if kind == DISPATCH {
+        let r = room(s, 24);
+        if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+        let done = default_of(s, s.r64(at)?, r)?;
+        let x = if failed(done) { Err(done) } else if s.r16(r)? == DISPATCH { Err(MISMATCH) } else { taken(s, r)? };
+        VariantClear(s, r)?;
+        free(s, r);
+        return Ok(x);
+    }
+    if kind == ERROR { return Ok(Err(MISMATCH)); }
+    Ok(match load(s, kind, at)? { Ok(x) => Ok((x, NONE)), Err(_) => Err(MISMATCH) })
+}
+/// As a number, if it is one or reads as one.
+fn as_number<S: Sys>(s: &S, v: Value, w: Wide) -> Option<Value> {
+    if v.kind != BSTR { return Some(v); }
+    if let Ok(x) = from_text(s, w, R8) { return Some(x); }
+    match crate::vardate::parse(s, w, 0) { Some(d) => Some(value(DATE, d.to_bits())), None => None }
+}
+fn as_date<S: Sys>(s: &S, v: Value, w: Wide) -> Option<f64> {
+    let r = if v.kind == BSTR { from_text(s, w, DATE) } else { number(v, DATE) };
+    match r { Ok(d) => Some(f64::from_bits(d.bits)), Err(_) => None }
+}
+fn give<S: Sys>(s: &S, w: Wide, to: u64) -> Answer {
+    let b = new_bstr(s, w)?;
+    s.w64(to, b)?;
+    Ok(if b == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+
+// Dates.
+
+fn put_digits<S: Sys>(b: &mut Buffer<S>, v: u64, size: u64) { let mut p = 1u64; for _ in 1..size { p *= 10; } while p > 0 { b.unit(48 + v / p % 10); p /= 10; } }
+fn name_part<S: Sys>(b: &mut Buffer<S>, name: &[u8], short: bool) { let n = if short { 3 } else { name.len() }; for i in 0..n { b.unit(name[i] as u64); } }
+fn long_date<S: Sys>(b: &mut Buffer<S>, m: &Moment) {
+    name_part(b, crate::k_text::day_name(m.week), false);
+    b.ascii(b", ");
+    name_part(b, crate::k_text::month_name(m.month - 1), false);
+    b.unit(32);
+    b.number(m.day, true);
+    b.ascii(b", ");
+    b.number(m.year, true);
+}
+fn short_date<S: Sys>(b: &mut Buffer<S>, m: &Moment) { b.number(m.month, true); b.unit(47); b.number(m.day, true); b.unit(47); b.number(m.year, true); }
+fn twelve(h: u64) -> u64 { if h % 12 == 0 { 12 } else { h % 12 } }
+fn long_time<S: Sys>(b: &mut Buffer<S>, m: &Moment) {
+    b.number(twelve(m.hour), true);
+    b.unit(58);
+    put_digits(b, m.minute, 2);
+    b.unit(58);
+    put_digits(b, m.second, 2);
+    b.ascii(if m.hour < 12 { b" AM" } else { b" PM" });
+}
+fn general_date<S: Sys>(b: &mut Buffer<S>, d: f64) -> bool { crate::vardate::put(b, d, 0) }
+fn year_day(m: &Moment) -> u64 { (day_number(m.year, m.month, m.day) - day_number(m.year, 1, 1)) as u64 + 1 }
+/// The week of the year. `first` 1 is Sunday; `rule` 1 has 1 January in the first week, 2 four days of the year,
+/// 3 seven.
+fn week_of(m: &Moment, first: u64, rule: u64) -> u64 {
+    let (mut year, mut day) = (m.year, year_day(m));
+    let mut again = 0u64;
+    loop {
+        // The week day of 1 January, 0 for the first of a week.
+        let start = (m.week + 7 * 60 - (year_day(m) - 1) % 7 + 7 - (first - 1)) % 7;
+        let start = if year == m.year { start } else { (start + 7 - (if leap(year) { 2 } else { 1 })) % 7 };
+        let mut week = (day - 1 + start) / 7 + 1;
+        if (rule == 2 && start > 3) || (rule == 3 && start > 0) { week -= 1; }
+        if week > 0 || again == 1 {
+            // The last days may be of the next year's first week.
+            if rule == 2 && week == 53 && again == 0 { let days = if leap(year) { 366 } else { 365 }; let next = (start + days) % 7; if next <= 3 && day + next > days { return 1; } }
+            return week;
+        }
+        year -= 1;
+        day += if leap(year) { 366 } else { 365 };
+        again = 1;
+    }
+}
+/// How often the character at `i` is repeated.
+fn run(w: Wide, i: u64) -> u64 { let mut n = 1u64; while i + n < w.count && lower(w.get(i + n)) == lower(w.get(i)) { n += 1; } n }
+fn starts(w: Wide, i: u64, text: &[u8]) -> bool { i + text.len() as u64 <= w.count && same_word(w.from(i).first(text.len() as u64), text) }
+/// Which of the marks for before and after noon is at `i`: how long it is, or 0.
+fn noon(w: Wide, i: u64) -> u64 { if starts(w, i, b"am/pm") { 5 } else if starts(w, i, b"a/p") { 3 } else if starts(w, i, b"ampm") { 4 } else { 0 } }
+fn put_date<S: Sys>(b: &mut Buffer<S>, d: f64, f: Wide, first: u64, rule: u64) -> bool {
+    let Some(m) = moment(d, false) else { return false; };
+    let mut half = false;
+    let mut i = 0u64;
+    while i < f.count { let u = f.get(i); if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { i += 1; } i += 1; continue; } if u == 92 { i += 2; continue; } if noon(f, i) != 0 { half = true; } i += 1; }
+    let mut after_hour = false;
+    i = 0;
+    while i < f.count {
+        let u = lower(f.get(i));
+        let k = noon(f, i);
+        if k != 0 {
+            let big = f.get(i) == 65;
+            let before = m.hour < 12;
+            if k == 3 { b.unit(if big { if before { 65 } else { 80 } } else if before { 97 } else { 112 }); }
+            else if big || k == 4 { b.ascii(if before { b"AM" } else { b"PM" }); }
+            else { b.ascii(if before { b"am" } else { b"pm" }); }
+            i += k;
+            continue;
+        }
+        if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { b.unit(f.get(i)); i += 1; } i += 1; continue; }
+        if u == 92 { if i + 1 < f.count { b.unit(f.get(i + 1)); } i += 2; continue; }
+        let n = run(f, i);
+        let mut used = n;
+        match u {
+            99 => { used = 1; if !general_date(b, d) { return false; } }
+            100 => { used = if n > 6 { 6 } else { n }; match used {
+                1 => b.number(m.day, true), 2 => put_digits(b, m.day, 2),
+                3 => name_part(b, crate::k_text::day_name(m.week), true), 4 => name_part(b, crate::k_text::day_name(m.week), false),
+                5 => short_date(b, &m), _ => long_date(b, &m) } }
+            119 => { used = if n > 2 { 2 } else { n }; if used == 1 { b.number((m.week + 8 - first) % 7 + 1, true); } else { b.number(week_of(&m, first, rule), true); } }
+            109 => { used = if n > 4 { 4 } else { n };
+                if after_hour && used < 3 { if used == 1 { b.number(m.minute, true); } else { put_digits(b, m.minute, 2); } }
+                else { match used { 1 => b.number(m.month, true), 2 => put_digits(b, m.month, 2), 3 => name_part(b, crate::k_text::month_name(m.month - 1), true), _ => name_part(b, crate::k_text::month_name(m.month - 1), false) } } }
+            113 => { used = 1; b.number((m.month - 1) / 3 + 1, true); }
+            121 => { used = if n > 4 { 4 } else if n == 3 { 2 } else { n }; match used { 1 => b.number(year_day(&m), true), 2 => put_digits(b, m.year % 100, 2), _ => put_digits(b, m.year, 4) } }
+            104 => { used = if n > 2 { 2 } else { n }; let h = if half { twelve(m.hour) } else { m.hour }; if used == 1 { b.number(h, true); } else { put_digits(b, h, 2); } }
+            110 => { used = if n > 2 { 2 } else { n }; if used == 1 { b.number(m.minute, true); } else { put_digits(b, m.minute, 2); } }
+            115 => { used = if n > 2 { 2 } else { n }; if used == 1 { b.number(m.second, true); } else { put_digits(b, m.second, 2); } }
+            116 => { if n == 5 { long_time(b, &m); } else { for _ in 0..n { b.unit(f.get(i)); } } }
+            _ => { used = 1; b.unit(f.get(i)); }
+        }
+        if u == 104 { after_hour = true; } else if u != 58 && u != 32 && u != 47 { after_hour = false; }
+        i += used;
+    }
+    true
+}
+
+// Numbers by a format.
+
+/// What a section of a number's format asks for.
+struct Shape { left: u64, places: u64, group: bool, thousands: u64, percent: u64, exponent: bool, first_zero: u64 }
+fn shape(f: Wide) -> Shape {
+    let mut r = Shape { left: 0, places: 0, group: false, thousands: 0, percent: 0, exponent: false, first_zero: 0 };
+    let (mut i, mut point, mut commas) = (0u64, false, 0u64);
+    while i < f.count {
+        let u = f.get(i);
+        if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { i += 1; } i += 1; continue; }
+        if u == 92 { i += 2; continue; }
+        if u == 48 || u == 35 {
+            if r.exponent { i += 1; continue; }
+            if point { r.places += 1; } else {
+                if commas != 0 && r.left != 0 { r.group = true; }
+                commas = 0;
+                r.left += 1;
+                if u == 48 && r.first_zero == 0 { r.first_zero = r.left; }
+            }
+        } else if u == 46 && !point { point = true; r.thousands = commas; commas = 0; }
+        else if u == 44 && !point { commas += 1; }
+        else if u == 37 { r.percent += 1; }
+        else if is_exponent(f, i) { r.exponent = true; i += 1; }
+        i += 1;
+    }
+    if !point { r.thousands = if r.left != 0 { commas } else { 0 }; }
+    r
+}
+fn is_exponent(f: Wide, i: u64) -> bool { lower(f.get(i)) == 101 && (f.get(i + 1) == 43 || f.get(i + 1) == 45) && (f.get(i + 2) == 48 || f.get(i + 2) == 35) }
+/// The section `n` of a format, and whether there is one.
+fn section(f: Wide, n: u64) -> (Wide, bool) {
+    let (mut i, mut start, mut k) = (0u64, 0u64, 0u64);
+    while i <= f.count {
+        let u = if i == f.count { 59 } else { f.get(i) };
+        if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { i += 1; } if i < f.count { i += 1; } continue; }
+        if u == 92 && i + 1 < f.count { i += 2; continue; }
+        if u == 59 { if k == n { return (f.from(start).first(i - start), true); } k += 1; start = i + 1; }
+        i += 1;
+    }
+    (NONE, false)
+}
+/// The digits of the whole part for the placeholder that is `p` from the point, with those that have none before
+/// the first.
+fn put_left<S: Sys>(b: &mut Buffer<S>, n: Num, h: &Shape, place: u64) {
+    let whole = if n.point > 0 { n.point as u64 } else { 0 };
+    let p = h.left - place;
+    let mut at = if place == 0 && whole > p { whole } else { p };
+    while at >= p && at > 0 {
+        if at <= whole { b.unit(digit_at(n, (whole - at) as i64)); }
+        else if h.first_zero != 0 && place + 1 >= h.first_zero { b.unit(48); }
+        else { at -= 1; continue; }
+        if h.group && at > 1 && at % 3 == 1 { b.unit(44); }
+        at -= 1;
+    }
+}
+fn put_number<S: Sys>(b: &mut Buffer<S>, n: Num, f: Wide) {
+    let h = shape(f);
+    let mut n = n;
+    let mut power = 0i64;
+    if n.count != 0 { n.point += 2 * h.percent as i64 - 3 * h.thousands as i64; }
+    if h.exponent {
+        if n.count != 0 { power = n.point - h.left as i64; n.point = h.left as i64; }
+        let r = rounded(n, h.places as i64);
+        if r.point > n.point { power += 1; n = Num { at: r.at, count: r.count, point: n.point, negative: r.negative }; } else { n = r; }
+    } else { n = rounded(n, h.places as i64); }
+    let (mut i, mut place, mut fraction, mut point, mut done) = (0u64, 0u64, 0u64, false, false);
+    while i < f.count {
+        let u = f.get(i);
+        if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { b.unit(f.get(i)); i += 1; } i += 1; continue; }
+        if u == 92 { if i + 1 < f.count { b.unit(f.get(i + 1)); } i += 2; continue; }
+        if (u == 48 || u == 35) && !done {
+            if !point { put_left(b, n, &h, place); place += 1; }
+            else {
+                let at = n.point + fraction as i64;
+                if u == 48 || at < n.count as i64 { b.unit(digit_at(n, at)); }
+                fraction += 1;
+            }
+        } else if u == 46 && !point {
+            // Without a placeholder before it the whole part still shows.
+            if h.left == 0 && n.point > 0 { for k in 0..n.point { b.unit(digit_at(n, k)); } }
+            point = true;
+            b.unit(46);
+        } else if u == 44 && !point && h.left != 0 {
+        } else if is_exponent(f, i) {
+            b.unit(u);
+            if power < 0 { b.unit(45); } else if f.get(i + 1) == 43 { b.unit(43); }
+            i += 2;
+            let mut size = 0u64;
+            while f.get(i) == 48 || f.get(i) == 35 { size += 1; i += 1; }
+            let e = if power < 0 { (0 - power) as u64 } else { power as u64 };
+            let (mut need, mut t) = (1u64, e / 10);
+            while t != 0 { need += 1; t /= 10; }
+            put_digits(b, e, if need > size { need } else { size });
+            done = true;
+            continue;
+        } else { b.unit(u); }
+        i += 1;
+    }
+}
+/// A number by all of a format, with its section for the sign.
+fn put_signed<S: Sys>(b: &mut Buffer<S>, n: Num, f: Wide) {
+    let (first, _) = section(f, 0);
+    if n.count == 0 { let (zero, there) = section(f, 2); put_number(b, n, if there && zero.count != 0 { zero } else { first }); return; }
+    if n.negative {
+        let (below, there) = section(f, 1);
+        if there && below.count != 0 { put_number(b, Num { at: n.at, count: n.count, point: n.point, negative: false }, below); return; }
+        let h = shape(first);
+        // -0.001 as "0.00" has no sign.
+        let mut t = n;
+        t.point += 2 * h.percent as i64 - 3 * h.thousands as i64;
+        if !h.exponent && vanishes(t, h.places as i64) { put_number(b, trimmed(Num { at: n.at, count: 0, point: 0, negative: false }), first); return; }
+        b.unit(45);
+    }
+    put_number(b, n, first);
+}
+
+// Texts by a format.
+
+fn put_text<S: Sys>(b: &mut Buffer<S>, w: Wide, f: Wide) {
+    let (first, _) = section(f, 0);
+    let (other, there) = section(f, 1);
+    let f = if w.count == 0 && there { other } else { first };
+    let (mut places, mut case, mut left, mut i) = (0u64, 0u64, false, 0u64);
+    while i < f.count {
+        let u = f.get(i);
+        if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { i += 1; } i += 1; continue; }
+        if u == 92 { i += 2; continue; }
+        if u == 64 || u == 38 { places += 1; } else if u == 60 || u == 62 { case = u; } else if u == 33 { left = true; }
+        i += 1;
+    }
+    let cased = |u: u64| -> u64 { if case == 60 { lower(u) } else if case == 62 && lower(u) == u && u >= 97 && u <= 122 { u - 32 } else { u } };
+    // Placeholders without a character come first, or last with `!`.
+    let missing = if places > w.count { places - w.count } else { 0 };
+    let (mut place, mut at) = (0u64, 0u64);
+    i = 0;
+    while i < f.count {
+        let u = f.get(i);
+        if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { b.unit(f.get(i)); i += 1; } i += 1; continue; }
+        if u == 92 { if i + 1 < f.count { b.unit(f.get(i + 1)); } i += 2; continue; }
+        if u == 64 || u == 38 {
+            let empty = if left { at >= w.count } else { place < missing };
+            if empty { if u == 64 { b.unit(32); } } else {
+                if place == 0 && !left { while w.count - at > places { b.unit(cased(w.get(at))); at += 1; } }
+                b.unit(cased(w.get(at)));
+                at += 1;
+            }
+            place += 1;
+        } else if u != 60 && u != 62 && u != 33 { b.unit(u); }
+        i += 1;
+    }
+    while at < w.count { b.unit(cased(w.get(at))); at += 1; }
+}
+
+// The whole.
+
+const AS_TEXT: u64 = 1;
+const AS_DATE: u64 = 2;
+const AS_NUMBER: u64 = 3;
+const LITERAL: u64 = 0;
+fn sort_of(f: Wide) -> u64 {
+    let (mut i, mut found) = (0u64, LITERAL);
+    while i < f.count {
+        let u = lower(f.get(i));
+        if u == 34 { i += 1; while i < f.count && f.get(i) != 34 { i += 1; } i += 1; continue; }
+        if u == 92 { i += 2; continue; }
+        if u == 48 || u == 35 { return AS_NUMBER; }
+        let kind = if u == 64 || u == 38 || u == 60 || u == 62 || u == 33 { AS_TEXT }
+            else if u == 99 || u == 100 || u == 119 || u == 109 || u == 113 || u == 121 || u == 104 || u == 110 || u == 115 || noon(f, i) != 0 || (u == 116 && run(f, i) == 5) { AS_DATE }
+            else { LITERAL };
+        if found == LITERAL { found = kind; }
+        i += 1;
+    }
+    found
+}
+/// A value as the formats with a name have it; None for a name that there isn't.
+fn named<S: Sys>(s: &S, b: &mut Buffer<S>, v: Value, w: Wide, f: Wide) -> Option<bool> {
+    let dates: [&[u8]; 7] = [b"general date", b"long date", b"medium date", b"short date", b"long time", b"medium time", b"short time"];
+    for i in 0..7usize {
+        if !same_word(f, dates[i]) { continue; }
+        let Some(d) = as_date(s, v, w) else { return Some(false); };
+        let Some(m) = moment(d, false) else { return Some(false); };
+        match i {
+            0 => return Some(general_date(b, d)),
+            1 => long_date(b, &m),
+            2 => { put_digits(b, m.day, 2); b.unit(45); name_part(b, crate::k_text::month_name(m.month - 1), true); b.unit(45); put_digits(b, m.year % 100, 2); }
+            3 => short_date(b, &m),
+            4 => long_time(b, &m),
+            5 => { put_digits(b, twelve(m.hour), 2); b.unit(58); put_digits(b, m.minute, 2); b.ascii(if m.hour < 12 { b" AM" } else { b" PM" }); }
+            _ => { put_digits(b, m.hour, 2); b.unit(58); put_digits(b, m.minute, 2); }
+        }
+        return Some(true);
+    }
+    let numbers: [&[u8]; 9] = [b"general number", b"currency", b"fixed", b"standard", b"percent", b"scientific", b"yes/no", b"true/false", b"on/off"];
+    for i in 0..9usize {
+        if !same_word(f, numbers[i]) { continue; }
+        let Some(x) = as_number(s, v, w) else { return Some(false); };
+        let n = num_of(s, x);
+        match i {
+            0 => return Some(put_value(s, b, match number(x, R8) { Ok(r) => if x.kind == DECIMAL || x.kind == CY { x } else { r }, Err(_) => x }, true, 0).is_ok()),
+            1 => put_money(b, n, 2, true, true, true),
+            2 => put_signed(b, n, crate::own::ascii(s, b"0.00")),
+            3 => put_signed(b, n, crate::own::ascii(s, b"#,##0.00")),
+            4 => put_signed(b, n, crate::own::ascii(s, b"0.00%")),
+            5 => put_signed(b, n, crate::own::ascii(s, b"0.00E+00")),
+            6 => b.ascii(if n.count == 0 { b"No" } else { b"Yes" }),
+            7 => b.ascii(if n.count == 0 { b"False" } else { b"True" }),
+            _ => b.ascii(if n.count == 0 { b"Off" } else { b"On" }),
+        }
+        return Some(true);
+    }
+    None
+}
+/// Whether the text of the value goes instead, for one that the format can't take.
+fn formatted<S: Sys>(s: &S, b: &mut Buffer<S>, v: Value, w: Wide, f: Wide, first: u64, rule: u64) -> Result<(), u64> {
+    if v.kind == NULL && f.count == 0 { return Ok(()); }
+    if f.count == 0 { if v.kind == BSTR { b.wide(w); return Ok(()); } if v.kind == EMPTY { return Ok(()); } return put_value(s, b, v, true, 0); }
+    if v.kind == EMPTY || v.kind == NULL {
+        let (other, there) = section(f, 3);
+        if v.kind == NULL && there { b.wide(other); return Ok(()); }
+        if sort_of(f) == AS_TEXT { put_text(b, NONE, f); }
+        return Ok(());
+    }
+    if let Some(done) = named(s, b, v, w, f) {
+        if done { return Ok(()); }
+        if v.kind == BSTR { b.wide(w); return Ok(()); }
+        return Err(MISMATCH);
+    }
+    match sort_of(f) {
+        AS_NUMBER => match as_number(s, v, w) { Some(x) => { let n = num_of(s, x); put_signed(b, n, f); } None => b.wide(w) },
+        AS_DATE => match as_date(s, v, w) { Some(d) => { if !put_date(b, d, f, first, rule) { return Err(E_INVALIDARG); } } None => { if v.kind != BSTR { return Err(MISMATCH); } b.wide(w); } },
+        AS_TEXT => {
+            if v.kind == BSTR { put_text(b, w, f); return Ok(()); }
+            let mut t = Buffer::new(s);
+            put_value(s, &mut t, v, true, 0)?;
+            put_text(b, t.done(), f);
+        }
+        _ => match as_number(s, v, w) { Some(x) => { let n = num_of(s, x); let (part, there) = section(f, if n.count == 0 { 2 } else if n.negative { 1 } else { 0 }); put_number(b, n, if there && part.count != 0 { part } else { section(f, 0).0 }); } None => put_number(b, Num { at: 0, count: 0, point: 0, negative: false }, section(f, 0).0) },
+    }
+    Ok(())
+}
+fn format<S: Sys>(s: &S, v: u64, f: Wide, first: u64, rule: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (x, w) = match taken(s, v)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let mut b = Buffer::new(s);
+    if let Err(e) = formatted(s, &mut b, x, w, f, if first == 0 { 1 } else { first }, if rule == 0 { 1 } else { rule }) { return Ok(e); }
+    if x.kind == NULL && f.count == 0 { return Ok(S_OK); }
+    give(s, b.done(), to)
+}
+/// The first day of the week, 0 for the system's to 7 for Saturday, and the first week, 0 to 3.
+fn days_right(first: u64, rule: u64) -> bool { first & 0xFFFFFFFF <= 7 && rule & 0xFFFFFFFF <= 3 }
+pub fn VarFormat<S: Sys>(s: &S, v: u64, text: u64, first: u64, rule: u64, _flags: u64, to: u64) -> Answer {
+    if !days_right(first, rule) { return Ok(E_INVALIDARG); }
+    let f = if text == 0 { NONE } else { s.wide(text)? };
+    format(s, v, f, first & 7, rule & 3, to)
+}
+/// The tokens are these 4 bytes: their size, the two rules, and a zero. The format's text is read again.
+pub fn VarTokenizeFormatString<S: Sys>(s: &S, text: u64, tokens: u64, size: u64, first: u64, rule: u64, _locale: u64, used: u64) -> Answer {
+    if tokens == 0 || !days_right(first, rule) { return Ok(E_INVALIDARG); }
+    s.want32(used, 0)?;
+    if text != 0 { s.wide(text)?; }
+    if size & 0xFFFFFFFF < 4 || negative(signed32(size)) { return Ok(TOO_SMALL); }
+    s.w32(tokens, 4 | (first & 7) << 8 | (rule & 3) << 16)?;
+    s.want32(used, 4)?;
+    Ok(S_OK)
+}
+pub fn VarFormatFromTokens<S: Sys>(s: &S, v: u64, text: u64, tokens: u64, _flags: u64, to: u64, _locale: u64) -> Answer {
+    if tokens == 0 { return Ok(E_INVALIDARG); }
+    let t = s.r32(tokens)?;
+    if t & 0xFF != 4 { return Ok(E_INVALIDARG); }
+    let f = if text == 0 { NONE } else { s.wide(text)? };
+    format(s, v, f, t >> 8 & 7, t >> 16 & 3, to)
+}
+/// 0 general, 1 the long date, 2 the short one, 3 the long time, 4 the short one.
+pub fn VarFormatDateTime<S: Sys>(s: &S, v: u64, form: u64, _flags: u64, to: u64) -> Answer {
+    let form = form & 0xFFFFFFFF;
+    if to == 0 || form > 4 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (x, w) = match taken(s, v)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if x.kind == EMPTY || x.kind == NULL { return if x.kind == NULL { Ok(MISMATCH) } else { give(s, NONE, to) }; }
+    let name: &[u8] = match form { 0 => b"general date", 1 => b"long date", 2 => b"short date", 3 => b"long time", _ => b"short time" };
+    let mut b = Buffer::new(s);
+    if named(s, &mut b, x, w, crate::own::ascii(s, name)) != Some(true) { return Ok(MISMATCH); }
+    give(s, b.done(), to)
+}
+/// "$1,234.50", and for less than 0 "($1,234.50)" or "-$1,234.50".
+fn put_money<S: Sys>(b: &mut Buffer<S>, n: Num, places: u64, lead: bool, parens: bool, group: bool) {
+    let n = rounded(n, places as i64);
+    if n.negative { b.unit(if parens { 40 } else { 45 }); }
+    b.unit(36);
+    put_plain(b, n, places, lead, group);
+    if n.negative && parens { b.unit(41); }
+}
+/// The arguments of the next three: -2 for the locale's own, -1 for yes and 0 for no. The digits have -1 for the
+/// locale's, which are 2.
+fn choice(v: u64, own: bool) -> Option<bool> { match v & 0xFFFFFFFF { 0xFFFFFFFE => Some(own), 0xFFFFFFFF => Some(true), 0 => Some(false), _ => None } }
+fn figure<S: Sys>(s: &S, sort: u64, v: u64, places: u64, lead: u64, parens: u64, group: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let places = if places & 0xFFFFFFFF == 0xFFFFFFFF { 2 } else { places & 0xFFFFFFFF };
+    let (Some(lead), Some(parens), Some(group)) = (choice(lead, true), choice(parens, sort == 2), choice(group, true)) else { return Ok(E_INVALIDARG); };
+    if places > 99 { return Ok(E_INVALIDARG); }
+    let (x, w) = match taken(s, v)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if x.kind == EMPTY || x.kind == NULL { return if x.kind == NULL { Ok(MISMATCH) } else { give(s, NONE, to) }; }
+    let Some(x) = as_number(s, x, w) else { return Ok(MISMATCH); };
+    let mut n = num_of(s, x);
+    let mut b = Buffer::new(s);
+    if sort == 2 { put_money(&mut b, n, places, lead, parens, group); return give(s, b.done(), to); }
+    if sort == 1 && n.count != 0 { n.point += 2; }
+    n = rounded(n, places as i64);
+    if n.negative { b.unit(if parens { 40 } else { 45 }); }
+    put_plain(&mut b, n, places, lead, group);
+    if n.negative && parens && sort == 0 { b.unit(41); }
+    if sort == 1 { b.unit(37); if n.negative && parens { b.unit(41); } }
+    give(s, b.done(), to)
+}
+pub fn VarFormatNumber<S: Sys>(s: &S, v: u64, places: u64, lead: u64, parens: u64, group: u64, _flags: u64, to: u64) -> Answer { figure(s, 0, v, places, lead, parens, group, to) }
+pub fn VarFormatPercent<S: Sys>(s: &S, v: u64, places: u64, lead: u64, parens: u64, group: u64, _flags: u64, to: u64) -> Answer { figure(s, 1, v, places, lead, parens, group, to) }
+pub fn VarFormatCurrency<S: Sys>(s: &S, v: u64, places: u64, lead: u64, parens: u64, group: u64, _flags: u64, to: u64) -> Answer { figure(s, 2, v, places, lead, parens, group, to) }
+/// Day 1 to 7 of a week that starts at `first`.
+pub fn VarWeekdayName<S: Sys>(s: &S, day: u64, short: u64, first: u64, _flags: u64, to: u64) -> Answer {
+    let (day, first) = (day & 0xFFFFFFFF, first & 0xFFFFFFFF);
+    if to == 0 || day < 1 || day > 7 || first > 7 { return Ok(E_INVALIDARG); }
+    let mut b = Buffer::new(s);
+    name_part(&mut b, crate::k_text::day_name((day - 1 + if first == 0 { 0 } else { first - 1 }) % 7), short & 0xFFFFFFFF != 0);
+    give(s, b.done(), to)
+}
+pub fn VarMonthName<S: Sys>(s: &S, month: u64, short: u64, _flags: u64, to: u64) -> Answer {
+    let month = month & 0xFFFFFFFF;
+    if to == 0 || month < 1 || month > 12 { return Ok(E_INVALIDARG); }
+    let mut b = Buffer::new(s);
+    name_part(&mut b, crate::k_text::month_name(month - 1), short & 0xFFFFFFFF != 0);
+    give(s, b.done(), to)
+}
+
+// NUMPARSE: how many digits there is room for or are, what to take, what was there, the characters used, 4 or 3 for
+// hexadecimal and octal digits, and the power of ten.
+
+const LEADING_WHITE: u64 = 1;
+const TRAILING_WHITE: u64 = 2;
+const LEADING_PLUS: u64 = 4;
+const TRAILING_PLUS: u64 = 8;
+const LEADING_MINUS: u64 = 0x10;
+const TRAILING_MINUS: u64 = 0x20;
+const HEX_OCT: u64 = 0x40;
+const PARENS: u64 = 0x80;
+const POINT: u64 = 0x100;
+const THOUSANDS: u64 = 0x200;
+const CURRENCY: u64 = 0x400;
+const EXPONENT: u64 = 0x800;
+const USE_ALL: u64 = 0x1000;
+const NEGATIVE: u64 = 0x10000;
+const INEXACT: u64 = 0x20000;
+fn blank(u: u64) -> bool { u == 32 || (u >= 9 && u <= 13) }
+fn is_digit(u: u64) -> bool { u >= 48 && u <= 57 }
+fn parsed<S: Sys>(s: &S, record: u64, digits: u64, count: u64, out: u64, used: u64, shift: u64, power: i64) -> Answer {
+    s.w32(record, count)?;
+    s.w32(record + 8, out)?;
+    s.w32(record + 12, used)?;
+    s.w32(record + 16, shift)?;
+    s.w32(record + 20, power as u64)?;
+    Ok(if digits == 0 { E_INVALIDARG } else { S_OK })
+}
+/// "&HFF" and "&O17".
+fn parse_based<S: Sys>(s: &S, w: Wide, i: u64, record: u64, digits: u64, most: u64, out: u64, wanted: u64) -> Answer {
+    let shift = if lower(w.get(i + 1)) == 104 { 4u64 } else { 3 };
+    let (mut i, mut n, mut out, mut lost) = (i + 2, 0u64, out | HEX_OCT, 0i64);
+    let start = i;
+    loop {
+        let u = lower(w.get(i));
+        let d = if is_digit(u) { u - 48 } else if u >= 97 && u <= 102 { u - 87 } else { 99 };
+        if d >> shift != 0 { break; }
+        if d != 0 || n != 0 { if n < most { s.w8(digits + n, d)?; n += 1; } else { lost += 1; if d != 0 { out |= INEXACT; } } }
+        i += 1;
+    }
+    if i == start { return Ok(MISMATCH); }
+    if wanted & TRAILING_WHITE != 0 { while blank(w.get(i)) { i += 1; out |= TRAILING_WHITE; } }
+    if wanted & USE_ALL != 0 && i < w.count { return Ok(MISMATCH); }
+    parsed(s, record, digits, n, out, i, shift, lost)
+}
+pub fn VarParseNumFromStr<S: Sys>(s: &S, text: u64, _locale: u64, _flags: u64, record: u64, digits: u64) -> Answer {
+    if text == 0 || record == 0 || digits == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(text)?;
+    let (most, wanted) = (s.r32(record)?, s.r32(record + 4)?);
+    let (mut i, mut out) = (0u64, 0u64);
+    let signs = LEADING_PLUS | LEADING_MINUS | TRAILING_PLUS | TRAILING_MINUS | PARENS;
+    while i < w.count {
+        let u = w.get(i);
+        if blank(u) && wanted & LEADING_WHITE != 0 { out |= LEADING_WHITE; }
+        else if u == 43 && wanted & LEADING_PLUS != 0 && out & signs == 0 { out |= LEADING_PLUS; }
+        else if u == 45 && wanted & LEADING_MINUS != 0 && out & signs == 0 { out |= LEADING_MINUS | NEGATIVE; }
+        else if u == 40 && wanted & PARENS != 0 && out & signs == 0 { out |= PARENS | NEGATIVE; }
+        else if u == 36 && wanted & CURRENCY != 0 && out & CURRENCY == 0 { out |= CURRENCY; }
+        else { break; }
+        i += 1;
+    }
+    if w.get(i) == 38 && wanted & HEX_OCT != 0 && (lower(w.get(i + 1)) == 104 || lower(w.get(i + 1)) == 111) { return parse_based(s, w, i, record, digits, most, out, wanted); }
+    let (mut n, mut power, mut any) = (0u64, 0i64, false);
+    // Zeros that wait for a digit after them, so that those at the end aren't kept.
+    let mut zeros = 0u64;
+    while i < w.count {
+        let u = w.get(i);
+        if is_digit(u) {
+            any = true;
+            let after = out & POINT != 0;
+            if u == 48 { if n != 0 { zeros += 1; } else if after { power -= 1; } }
+            else {
+                while zeros > 0 && n < most { s.w8(digits + n, 0)?; n += 1; zeros -= 1; if after { } }
+                if n < most { s.w8(digits + n, u - 48)?; n += 1; } else { zeros += 1; out |= INEXACT; }
+            }
+            if after && n != 0 { power -= 1; }
+        } else if u == 46 && wanted & POINT != 0 && out & POINT == 0 { out |= POINT; }
+        else if u == 44 && wanted & THOUSANDS != 0 && out & POINT == 0 && any { out |= THOUSANDS; }
+        else { break; }
+        i += 1;
+    }
+    if !any { return Ok(MISMATCH); }
+    // What was counted as a place before the first digit is a place of the number.
+    power += zeros as i64;
+    if lower(w.get(i)) == 101 && wanted & EXPONENT != 0 {
+        let mut j = i + 1;
+        let down = w.get(j) == 45;
+        if down || w.get(j) == 43 { j += 1; }
+        if is_digit(w.get(j)) {
+            let mut e = 0i64;
+            while is_digit(w.get(j)) { if e < 100000 { e = e * 10 + (w.get(j) - 48) as i64; } j += 1; }
+            power += if down { 0 - e } else { e };
+            out |= EXPONENT;
+            i = j;
+        }
+    }
+    while i < w.count {
+        let u = w.get(i);
+        if blank(u) && wanted & TRAILING_WHITE != 0 { out |= TRAILING_WHITE; }
+        else if u == 43 && wanted & TRAILING_PLUS != 0 && out & signs == 0 { out |= TRAILING_PLUS; }
+        else if u == 45 && wanted & TRAILING_MINUS != 0 && out & signs == 0 { out |= TRAILING_MINUS | NEGATIVE; }
+        else if u == 41 && out & PARENS != 0 && out & 0x40000000 == 0 { out |= 0x40000000; }
+        else if u == 36 && wanted & CURRENCY != 0 && out & CURRENCY == 0 { out |= CURRENCY; }
+        else { break; }
+        i += 1;
+    }
+    if out & PARENS != 0 && out & 0x40000000 == 0 { return Ok(MISMATCH); }
+    if wanted & USE_ALL != 0 && i < w.count { return Ok(MISMATCH); }
+    if n == 0 { power = 0; s.w8(digits, 0)?; n = 1; out &= !NEGATIVE; }
+    parsed(s, record, digits, n, out & 0x0FFFFFFF, i, 0, power)
+}
+/// Whole types go first for a whole number, from the smallest; a number with a fraction prefers a double.
+pub fn VarNumFromParseNum<S: Sys>(s: &S, record: u64, digits: u64, wanted: u64, to: u64) -> Answer {
+    if record == 0 || digits == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let count = s.r32(record)?;
+    if count > 1000 { return Ok(E_INVALIDARG); }
+    let (out, shift, power) = (s.r32(record + 8)?, s.r32(record + 16)?, signed32(s.r32(record + 20)?));
+    let from = scratch(s, count + 1);
+    if count != 0 { copy(from, s.span(digits, count, READ)?, count); }
+    let below = out & NEGATIVE != 0;
+    let has = |kind: u64| -> bool { wanted >> (kind as u32) & 1 != 0 };
+    if shift != 0 {
+        let mut v = 0u64;
+        for i in 0..count { if v >> (64 - shift as u32) != 0 { return Ok(OVERFLOW); } v = v << (shift as u32) | peek8(from + i); }
+        for _ in 0..power { if v >> (64 - shift as u32) != 0 { return Ok(OVERFLOW); } v = v << (shift as u32); }
+        // The bits are the type's, also of a signed one.
+        for k in [UI1, I1, I2, UI2, I4, UI4, I8, UI8].iter() {
+            let size = (8 * size_of(*k)) as u32;
+            if has(*k) && (size == 64 || v >> size == 0) { put(s, to, value(*k, tidy(*k, v)))?; return Ok(S_OK); }
+        }
+        for k in [R8, R4, CY, DECIMAL].iter() { if has(*k) { return Ok(match number(value(UI8, v), *k) { Ok(x) => { put(s, to, x)?; S_OK } Err(e) => e }); } }
+        return Ok(OVERFLOW);
+    }
+    let p = Parsed { digits: from, count, exponent: power, negative: below, bits: None };
+    let d = decimal::of_digits(from, count, power, below);
+    let fraction = negative(power);
+    if let Some(d) = d {
+        if !fraction || wanted & (1 << R4 | 1 << R8 | 1 << CY | 1 << DECIMAL) == 0 {
+            for k in [I1, UI1, I2, UI2, I4, UI4, I8, UI8].iter() { if has(*k) { if let Ok(x) = number(dec_value(d), *k) { put(s, to, x)?; return Ok(S_OK); } } }
+        }
+        if has(R4) && !has(R8) || has(R4) && count <= 7 && !has(CY) && !has(DECIMAL) { if let Ok(x) = number(value(R8, parsed_real(s, &p).to_bits()), R4) { put(s, to, x)?; return Ok(S_OK); } }
+        if !has(R8) || (count > 15 && has(DECIMAL)) {
+            if has(CY) && (minus(power) <= 4 || !fraction || !has(DECIMAL)) { if let Ok(x) = number(dec_value(d), CY) { put(s, to, x)?; return Ok(S_OK); } }
+            if has(DECIMAL) { put(s, to, dec_value(d))?; return Ok(S_OK); }
+        }
+    }
+    let r = parsed_real(s, &p);
+    if has(R8) && r - r == 0.0 { put(s, to, value(R8, r.to_bits()))?; return Ok(S_OK); }
+    Ok(OVERFLOW)
+}

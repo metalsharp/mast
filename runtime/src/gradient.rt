@@ -1,0 +1,111 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! GdiGradientFill: rectangles and triangles whose colours run from corner to corner, drawn as rows of pixels.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_memory::free_guest;
+use crate::process::guest_keep;
+use crate::state::*;
+
+const ERROR_BAD_PARAMETER: u64 = 87;
+
+/// A TRIVERTEX: the point, then red, green, blue and alpha of 16 bits each.
+struct Corner { x: i64, y: i64, red: i64, green: i64, blue: i64 }
+
+fn corner<S: Sys>(s: &S, at: u64, i: u64) -> Result<Corner, Fault> {
+    let v = at + 16 * i;
+    Ok(Corner { x: signed32(s.r32(v)?) as i64, y: signed32(s.r32(v + 4)?) as i64, red: s.r16(v + 8)? as i64, green: s.r16(v + 10)? as i64, blue: s.r16(v + 12)? as i64 })
+}
+/// A pixel of a 32-bit bitmap from colours of 16 bits.
+fn pixel(red: i64, green: i64, blue: i64) -> u64 { ((red >> 8 & 255) << 16 | (green >> 8 & 255) << 8 | (blue >> 8 & 255)) as u64 }
+/// Draws a row or a column of the pixels at `g + 40`, whose BITMAPINFOHEADER is at `g`, over a rectangle.
+fn draw<S: Sys>(s: &S, dc: u64, g: u64, across: i64, down: i64, x: i64, y: i64, w: i64, h: i64) -> Result<bool, Fault> {
+    s.w32(g + 4, across as u64)?;
+    s.w32(g + 8, down as u64)?;
+    let r = crate::gdi::StretchDIBits(s, dc, x as u64 & 0xFFFFFFFF, y as u64 & 0xFFFFFFFF, w as u64, h as u64, 0, 0, across as u64, down as u64, g + 40, g, 0, 0xCC0020)?;
+    Ok(r & 0xFFFFFFFF != 0xFFFFFFFF)
+}
+/// GdiGradientFill: GRADIENT_FILL_RECT_H 0, GRADIENT_FILL_RECT_V 1 and GRADIENT_FILL_TRIANGLE 2. The alpha isn't used, as
+/// its page says of devices that don't blend.
+pub fn GdiGradientFill<S: Sys>(s: &S, dc: u64, corners: u64, count: u64, mesh: u64, meshes: u64, mode: u64) -> Answer {
+    let (count, meshes, mode) = (count & 0xFFFFFFFF, meshes & 0xFFFFFFFF, mode & 0xFFFFFFFF);
+    if corners == 0 || mesh == 0 || count == 0 || meshes == 0 || mode > 2 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.span(corners, 16 * count, READ)?;
+    let each = if mode == 2 { 3 } else { 2 };
+    s.span(mesh, 4 * each * meshes, READ)?;
+    let mut i = 0u64;
+    while i < each * meshes { if s.r32(mesh + 4 * i)? >= count { return fail(s, ERROR_BAD_PARAMETER); } i += 1; }
+    let mut good = true;
+    let mut m = 0u64;
+    while m < meshes && good {
+        let at = mesh + 4 * each * m;
+        let (a, b) = (corner(s, corners, s.r32(at)?)?, corner(s, corners, s.r32(at + 4)?)?);
+        good = if mode == 2 { let c = corner(s, corners, s.r32(at + 8)?)?; triangle(s, dc, a, b, c)? } else { rectangle(s, dc, a, b, mode == 1)? };
+        m += 1;
+    }
+    Ok(if good { 1 } else { 0 })
+}
+/// The program's memory for a line of pixels, with its header.
+fn line<S: Sys>(s: &S, pixels: i64) -> Result<u64, Fault> {
+    if pixels > 0x10000 { return Ok(0); }
+    let g = guest_keep(s, 40 + 4 * pixels as u64);
+    if g != 0 { s.clear(g, 40)?; s.w32(g, 40)?; s.w32(g + 12, 1 | 32 << 16)?; }
+    Ok(g)
+}
+/// The right and the lower edge aren't in it. A rectangle whose corners are the other way round is turned.
+fn rectangle<S: Sys>(s: &S, dc: u64, a: Corner, b: Corner, down: bool) -> Result<bool, Fault> {
+    let (left, right) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) };
+    let (top, bottom) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) };
+    let (w, h) = (right - left, bottom - top);
+    if w == 0 || h == 0 { return Ok(true); }
+    let n = if down { h } else { w };
+    let turned = if down { a.y > b.y } else { a.x > b.x };
+    let g = line(s, n)?;
+    if g == 0 { return Ok(false); }
+    let mut i = 0i64;
+    while i < n {
+        let k = if turned { n - 1 - i } else { i };
+        // A bitmap's rows go from the bottom to the top.
+        let place = if down { n - 1 - i } else { i };
+        s.w32(g + 40 + 4 * place as u64, pixel(a.red + (b.red - a.red) * k / n, a.green + (b.green - a.green) * k / n, a.blue + (b.blue - a.blue) * k / n))?;
+        i += 1;
+    }
+    let good = if down { draw(s, dc, g, 1, n, left, top, w, h)? } else { draw(s, dc, g, n, 1, left, top, w, h)? };
+    free_guest(s, g);
+    Ok(good)
+}
+fn min3(a: i64, b: i64, c: i64) -> i64 { let m = if a < b { a } else { b }; if m < c { m } else { c } }
+fn max3(a: i64, b: i64, c: i64) -> i64 { let m = if a > b { a } else { b }; if m > c { m } else { c } }
+/// Each pixel's colour by how near it is to the corners: the areas of the three triangles that it makes with the sides.
+fn triangle<S: Sys>(s: &S, dc: u64, a: Corner, b: Corner, c: Corner) -> Result<bool, Fault> {
+    let whole = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+    let (left, right) = (min3(a.x, b.x, c.x), max3(a.x, b.x, c.x));
+    let (top, bottom) = (min3(a.y, b.y, c.y), max3(a.y, b.y, c.y));
+    if whole == 0 { return Ok(true); }
+    if bottom - top > 0x10000 { return Ok(false); }
+    let g = line(s, right - left)?;
+    if g == 0 { return Ok(false); }
+    let mut good = true;
+    let mut y = top;
+    while y < bottom && good {
+        let (mut x, mut first, mut n) = (left, 0i64, 0i64);
+        while x < right {
+            let (mut u, mut v) = ((x - a.x) * (c.y - a.y) - (c.x - a.x) * (y - a.y), (b.x - a.x) * (y - a.y) - (x - a.x) * (b.y - a.y));
+            let mut all = whole;
+            if all < 0 { all = 0 - all; u = 0 - u; v = 0 - v; }
+            if u >= 0 && v >= 0 && u + v <= all {
+                if n == 0 { first = x; }
+                let t = all - u - v;
+                s.w32(g + 40 + 4 * n as u64, pixel((a.red * t + b.red * u + c.red * v) / all, (a.green * t + b.green * u + c.green * v) / all, (a.blue * t + b.blue * u + c.blue * v) / all))?;
+                n += 1;
+            }
+            x += 1;
+        }
+        if n != 0 { good = draw(s, dc, g, n, 1, first, y, n, 1)?; }
+        y += 1;
+    }
+    free_guest(s, g);
+    Ok(good)
+}

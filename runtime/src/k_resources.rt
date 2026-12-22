@@ -1,0 +1,454 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's enumeration of a module's resources, and the functions that change those of a file: the PE format's
+//! resource directory, a tree of types, names and languages.
+
+use crate::effects::*;
+use crate::file;
+use crate::k_base::{fail, narrow_in, refuse};
+use crate::k_memory::{free_guest, guest_narrow, guest_wide};
+use crate::k_volumes::whole_file;
+use crate::module;
+use crate::nt;
+use crate::object::{self, HELD_UPDATE};
+use crate::own::{Wide, copy, fill, give_back, keep, keep_wide};
+use crate::path;
+use crate::pe::{Image, RESOURCES};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const ERROR_RESOURCE_ENUM_USER_STOP: u64 = 15106;
+const NO_NAME: Wide = Wide { at: 0, count: 0 };
+
+/// A resource's type or name as a program gives it: a number, a text, or `#` and a number in text.
+pub fn key<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<(u64, Wide), Fault> {
+    if at >> 16 == 0 { return Ok((at, NO_NAME)); }
+    let w = if narrow { narrow_in(s, at)? } else { s.wide(at)? };
+    if w.get(0) == 35 { return Ok((text::number(w.from(1), 10).0, NO_NAME)); }
+    Ok((0, w))
+}
+fn image_of<S: Sys>(s: &S, base: u64) -> Option<Image> {
+    match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => Some(module::image(m)), None => None }
+}
+
+/// The entry of number `i` of a table in the directory at `start`: its number, its name if it has one, and where it
+/// leads, relative to the directory, with the highest bit for a table.
+fn nth<S: Sys>(s: &S, image: Image, start: u64, table: u64, i: u64) -> Option<(u64, Wide, u64)> {
+    let Ok(t) = image.at(s, start + table, 16) else { return None; };
+    if i >= peek16(t + 12) + peek16(t + 14) { return None; }
+    let Ok(e) = image.at(s, start + table + 16 + 8 * i, 8) else { return None; };
+    let (id, to) = (peek32(e), peek32(e + 4));
+    if id >> 31 == 0 { return Some((id, NO_NAME, to)); }
+    let at = start + (id & 0x7FFFFFFF);
+    let Ok(n) = image.at(s, at, 2) else { return None; };
+    let count = peek16(n);
+    match image.at(s, at + 2, 2 * count) { Ok(p) => Some((0, Wide { at: p, count }, to)), Err(_) => None }
+}
+/// The table that a key leads to from another.
+fn below<S: Sys>(s: &S, image: Image, start: u64, table: u64, key: (u64, Wide)) -> Option<u64> {
+    let (number, name) = key;
+    let mut i = 0u64;
+    loop {
+        let Some((id, have, to)) = nth(s, image, start, table, i) else { return None; };
+        let hit = if have.count != 0 { name.count != 0 && text::same(have, name) } else { name.count == 0 && id == number };
+        if hit { return if to >> 31 != 0 { Some(to & 0x7FFFFFFF) } else { None }; }
+        i += 1;
+    }
+}
+/// What a callback gets for a type or a name: the number itself, or a text of the program's, which is freed after.
+fn told<S: Sys>(s: &S, id: u64, name: Wide, narrow: bool) -> Answer { if name.count == 0 { Ok(id) } else if narrow { guest_narrow(s, name) } else { guest_wide(s, name) } }
+fn untold<S: Sys>(s: &S, at: u64) { if at >> 16 != 0 { free_guest(s, at); } }
+
+/// Tells a callback of each entry of a table: the module, `before`, the entry and what the program passed.
+fn each<S: Sys>(s: &S, image: Image, start: u64, table: u64, base: u64, before: &[u64], function: u64, parameter: u64, narrow: bool, language: bool) -> Answer {
+    let mut i = 0u64;
+    loop {
+        let Some((id, name, _)) = nth(s, image, start, table, i) else { return Ok(1); };
+        let at = told(s, id, name, narrow)?;
+        let r = if before.len() == 0 { s.call(function, &[base, at, parameter]) } else if before.len() == 1 { s.call(function, &[base, before[0], at, parameter]) } else { s.call(function, &[base, before[0], before[1], if language { id & 0xFFFF } else { at }, parameter]) };
+        untold(s, at);
+        if r? & 0xFFFFFFFF == 0 { return fail(s, ERROR_RESOURCE_ENUM_USER_STOP); }
+        i += 1;
+    }
+}
+fn enumerate<S: Sys>(s: &S, base: u64, kind: u64, name: u64, function: u64, parameter: u64, narrow: bool, levels: u64) -> Answer {
+    let Some(image) = image_of(s, base) else { return fail(s, ERROR_MOD_NOT_FOUND); };
+    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (start, size) = image.directory(s, RESOURCES);
+    if start == 0 || size < 16 { return fail(s, ERROR_RESOURCE_DATA_NOT_FOUND); }
+    if levels == 0 { return each(s, image, start, 0, base, &[], function, parameter, narrow, false); }
+    let kind_key = key(s, kind, narrow)?;
+    let Some(names) = below(s, image, start, 0, kind_key) else { return fail(s, ERROR_RESOURCE_TYPE_NOT_FOUND); };
+    if levels == 1 { return each(s, image, start, names, base, &[kind], function, parameter, narrow, false); }
+    let name_key = key(s, name, narrow)?;
+    let Some(languages) = below(s, image, start, names, name_key) else { return fail(s, ERROR_RESOURCE_NAME_NOT_FOUND); };
+    each(s, image, start, languages, base, &[kind, name], function, parameter, narrow, true)
+}
+// The Ex forms' flags: RESOURCE_ENUM_LN 1 for the module itself, RESOURCE_ENUM_MUI 2 for its satellites, of which there
+// are none, and 0 for both.
+fn wanted(flags: u64) -> bool { flags & 0xFFFFFFFF == 0 || flags & 1 != 0 }
+pub fn EnumResourceTypesW<S: Sys>(s: &S, base: u64, function: u64, parameter: u64) -> Answer { enumerate(s, base, 0, 0, function, parameter, false, 0) }
+pub fn EnumResourceTypesA<S: Sys>(s: &S, base: u64, function: u64, parameter: u64) -> Answer { enumerate(s, base, 0, 0, function, parameter, true, 0) }
+pub fn EnumResourceTypesExW<S: Sys>(s: &S, base: u64, function: u64, parameter: u64, flags: u64, _language: u64) -> Answer { if !wanted(flags) { return Ok(1); } EnumResourceTypesW(s, base, function, parameter) }
+pub fn EnumResourceNamesW<S: Sys>(s: &S, base: u64, kind: u64, function: u64, parameter: u64) -> Answer { enumerate(s, base, kind, 0, function, parameter, false, 1) }
+pub fn EnumResourceNamesA<S: Sys>(s: &S, base: u64, kind: u64, function: u64, parameter: u64) -> Answer { enumerate(s, base, kind, 0, function, parameter, true, 1) }
+pub fn EnumResourceNamesExW<S: Sys>(s: &S, base: u64, kind: u64, function: u64, parameter: u64, flags: u64, _language: u64) -> Answer { if !wanted(flags) { return Ok(1); } EnumResourceNamesW(s, base, kind, function, parameter) }
+pub fn EnumResourceNamesExA<S: Sys>(s: &S, base: u64, kind: u64, function: u64, parameter: u64, flags: u64, _language: u64) -> Answer { if !wanted(flags) { return Ok(1); } EnumResourceNamesA(s, base, kind, function, parameter) }
+pub fn EnumResourceLanguagesW<S: Sys>(s: &S, base: u64, kind: u64, name: u64, function: u64, parameter: u64) -> Answer { enumerate(s, base, kind, name, function, parameter, false, 2) }
+pub fn EnumResourceLanguagesA<S: Sys>(s: &S, base: u64, kind: u64, name: u64, function: u64, parameter: u64) -> Answer { enumerate(s, base, kind, name, function, parameter, true, 2) }
+pub fn EnumResourceLanguagesExW<S: Sys>(s: &S, base: u64, kind: u64, name: u64, function: u64, parameter: u64, flags: u64, _language: u64) -> Answer { if !wanted(flags) { return Ok(1); } EnumResourceLanguagesW(s, base, kind, name, function, parameter) }
+
+// Changing a file's resources. BeginUpdateResource reads the file and its resources into a list in the directory's
+// order, UpdateResource changes the list, and EndUpdateResource writes the directory anew.
+
+// The object of an update: the file's kept name, its bytes and their number, and the first resource.
+const U_NAME: u64 = 48;
+const U_BYTES: u64 = 64;
+const U_SIZE: u64 = 72;
+const U_FIRST: u64 = 80;
+
+// A resource: the next, its type and name, each a number and a kept Wide, its language, its bytes and code page.
+const R_NEXT: u64 = 0;
+const R_TYPE: u64 = 8;
+const R_NAME: u64 = 32;
+const R_LANGUAGE: u64 = 56;
+const R_DATA: u64 = 64;
+const R_SIZE: u64 = 72;
+const R_PAGE: u64 = 80;
+const RESOURCE: u64 = 88;
+
+fn key_at(at: u64) -> (u64, Wide) { (peek(at), Wide { at: peek(at + 8), count: peek(at + 16) }) }
+fn put_key(at: u64, key: (u64, Wide)) {
+    let (number, name) = key;
+    poke(at, number);
+    if name.count != 0 { let k = keep_wide(name); poke(at + 8, k.at); poke(at + 16, k.count); }
+}
+/// The order of a directory: names before numbers, names by their units in upper case, numbers by size. Less is 1,
+/// the same 2, more 3.
+fn order(a: (u64, Wide), b: (u64, Wide)) -> u64 {
+    let ((m, v), (n, w)) = (a, b);
+    if v.count != 0 && w.count == 0 { return 1; }
+    if v.count == 0 && w.count != 0 { return 3; }
+    if v.count == 0 { return if m < n { 1 } else if m == n { 2 } else { 3 }; }
+    let mut i = 0u64;
+    loop {
+        if i == v.count || i == w.count { return if v.count < w.count { 1 } else if v.count == w.count { 2 } else { 3 }; }
+        let (c, d) = (text::upper(v.get(i)), text::upper(w.get(i)));
+        if c != d { return if c < d { 1 } else { 3 }; }
+        i += 1;
+    }
+}
+fn drop_resource(r: u64) {
+    for at in [R_TYPE + 8, R_NAME + 8, R_DATA].iter() { if peek(r + *at) != 0 { give_back(peek(r + *at)); } }
+    give_back(r);
+}
+/// Puts a resource's bytes in the list in place of those it had, or takes it away if `data` is 0. It tells whether it
+/// was there or was put.
+fn change(o: u64, kind: (u64, Wide), name: (u64, Wide), language: u64, data: u64, size: u64, page: u64) -> bool {
+    let mut at = o + U_FIRST;
+    let mut found = false;
+    while peek(at) != 0 {
+        let r = peek(at);
+        let mut c = order(key_at(r + R_TYPE), kind);
+        if c == 2 { c = order(key_at(r + R_NAME), name); }
+        if c == 2 { c = if peek(r + R_LANGUAGE) < language { 1 } else if peek(r + R_LANGUAGE) == language { 2 } else { 3 }; }
+        if c == 2 { poke(at, peek(r + R_NEXT)); drop_resource(r); found = true; }
+        if c >= 2 { break; }
+        at = r + R_NEXT;
+    }
+    if data == 0 { return found; }
+    let r = keep(RESOURCE);
+    put_key(r + R_TYPE, kind);
+    put_key(r + R_NAME, name);
+    poke(r + R_LANGUAGE, language);
+    let d = keep(size + 1);
+    copy(d, data, size);
+    poke(r + R_DATA, d);
+    poke(r + R_SIZE, size);
+    poke(r + R_PAGE, page);
+    poke(r + R_NEXT, peek(at));
+    poke(at, r);
+    true
+}
+
+// A PE file in memory: where its headers are, checked against its size.
+fn header(b: u64, size: u64) -> Option<u64> {
+    if size < 64 || peek16(b) != 0x5A4D { return None; }
+    let nt = peek32(b + 60);
+    if nt + 264 > size || peek32(b + nt) != 0x4550 { return None; }
+    Some(nt)
+}
+/// Where the data directories begin, relative to the file, for PE32 and PE32+.
+fn directories(b: u64, nt: u64) -> u64 { nt + 24 + if peek16(b + nt + 24) == 0x20B { 112 } else { 96 } }
+fn sections(b: u64, nt: u64) -> (u64, u64) { (nt + 24 + peek16(b + nt + 20), peek16(b + nt + 6)) }
+/// Where in the file an address of the image is, or None.
+fn place(b: u64, size: u64, nt: u64, rva: u64, need: u64) -> Option<u64> {
+    let (first, count) = sections(b, nt);
+    let mut i = 0u64;
+    while i < count && first + 40 * (i + 1) <= size {
+        let h = b + first + 40 * i;
+        let (start, raw, raw_size) = (peek32(h + 12), peek32(h + 20), peek32(h + 16));
+        if rva >= start && rva + need <= start + raw_size && raw + (rva - start) + need <= size { return Some(raw + (rva - start)); }
+        i += 1;
+    }
+    None
+}
+/// The checksum of an image: the sum of its words of 16 bits, folded, without the field itself, and its size.
+pub fn checksum(b: u64, size: u64, field: u64) -> u64 {
+    let (mut sum, mut i) = (0u64, 0u64);
+    while i < size {
+        if i != field && i != field + 2 { sum += if i + 1 < size { peek16(b + i) } else { peek8(b + i) }; }
+        sum = (sum & 0xFFFF) + (sum >> 16);
+        i += 2;
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    (sum + size) & 0xFFFFFFFF
+}
+
+/// Reads the resources of a file in memory into the list.
+fn collect(o: u64, b: u64, size: u64, nt: u64) {
+    let rva = peek32(b + directories(b, nt) + 16);
+    let length = peek32(b + directories(b, nt) + 20);
+    if rva == 0 || length < 16 { return; }
+    let Some(start) = place(b, size, nt, rva, 16) else { return; };
+    let room = size - start;
+    // The entry i of a table: its key and where it leads.
+    let at = |table: u64, i: u64| -> Option<(u64, Wide, u64)> {
+        if table + 16 > room || i >= peek16(b + start + table + 12) + peek16(b + start + table + 14) || table + 24 + 8 * i > room { return None; }
+        let e = b + start + table + 16 + 8 * i;
+        let id = peek32(e);
+        if id >> 31 == 0 { return Some((id, NO_NAME, peek32(e + 4))); }
+        let n = id & 0x7FFFFFFF;
+        if n + 2 > room || n + 2 + 2 * peek16(b + start + n) > room { return None; }
+        Some((0, Wide { at: b + start + n + 2, count: peek16(b + start + n) }, peek32(e + 4)))
+    };
+    let mut i = 0u64;
+    loop {
+        let Some((kind, kind_name, names)) = at(0, i) else { return; };
+        i += 1;
+        let mut j = 0u64;
+        while names >> 31 != 0 {
+            let Some((id, name, languages)) = at(names & 0x7FFFFFFF, j) else { break; };
+            j += 1;
+            let mut k = 0u64;
+            while languages >> 31 != 0 {
+                let Some((language, _, leaf)) = at(languages & 0x7FFFFFFF, k) else { break; };
+                k += 1;
+                if leaf >> 31 != 0 || leaf + 16 > room { continue; }
+                let e = b + start + leaf;
+                if let Some(data) = place(b, size, nt, peek32(e), peek32(e + 4)) {
+                    change(o, (kind, kind_name), (id, name), language, b + data, peek32(e + 4), peek32(e + 8));
+                }
+            }
+        }
+    }
+}
+
+fn begin<S: Sys>(s: &S, name: Wide, delete: bool) -> Answer {
+    let full = path::full(s, name);
+    let (b, size) = match whole_file(s, full) { Ok(r) => r, Err(e) => return refuse(s, e) };
+    let Some(nt) = header(b, size) else { give_back(b); return fail(s, 193); };
+    let o = object::held(s, HELD_UPDATE);
+    let kept = keep_wide(full);
+    poke(o + U_NAME, kept.at);
+    poke(o + U_NAME + 8, kept.count);
+    poke(o + U_BYTES, b);
+    poke(o + U_SIZE, size);
+    if !delete { collect(o, b, size, nt); }
+    match nt::open_handle(s, o) { Ok(h) => Ok(h), Err(e) => refuse(s, e) }
+}
+pub fn BeginUpdateResourceW<S: Sys>(s: &S, name: u64, delete: u64) -> Answer { let w = s.wide(name)?; begin(s, w, delete & 0xFFFFFFFF != 0) }
+pub fn BeginUpdateResourceA<S: Sys>(s: &S, name: u64, delete: u64) -> Answer { let w = narrow_in(s, name)?; begin(s, w, delete & 0xFFFFFFFF != 0) }
+fn update<S: Sys>(s: &S, h: u64, kind: u64, name: u64, language: u64, from: u64, size: u64, narrow: bool) -> Answer {
+    let o = match object::get_held(s, h, HELD_UPDATE) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let (kind, name) = (key(s, kind, narrow)?, key(s, name, narrow)?);
+    let size = size & 0xFFFFFFFF;
+    let data = if from == 0 { 0 } else { s.span(from, size, READ)? };
+    if change(o, kind, name, language & 0xFFFF, data, size, 0) { Ok(1) } else { fail(s, ERROR_RESOURCE_DATA_NOT_FOUND) }
+}
+pub fn UpdateResourceW<S: Sys>(s: &S, h: u64, kind: u64, name: u64, language: u64, from: u64, size: u64) -> Answer { update(s, h, kind, name, language, from, size, false) }
+pub fn UpdateResourceA<S: Sys>(s: &S, h: u64, kind: u64, name: u64, language: u64, from: u64, size: u64) -> Answer { update(s, h, kind, name, language, from, size, true) }
+
+/// The directory of the list for a section at `rva`: where, kept, and its size.
+fn directory(o: u64, rva: u64) -> (u64, u64) {
+    // How many types, names of types, and resources there are, and what their texts and data take.
+    let (mut types, mut names, mut all, mut texts, mut data) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut r, mut last) = (peek(o + U_FIRST), 0u64);
+    while r != 0 {
+        let new_type = last == 0 || order(key_at(last + R_TYPE), key_at(r + R_TYPE)) != 2;
+        let new_name = new_type || order(key_at(last + R_NAME), key_at(r + R_NAME)) != 2;
+        if new_type { types += 1; texts += 2 + 2 * peek(r + R_TYPE + 16); }
+        if new_name { names += 1; texts += 2 + 2 * peek(r + R_NAME + 16); }
+        all += 1;
+        data += round_up(peek(r + R_SIZE), 8);
+        last = r;
+        r = peek(r + R_NEXT);
+    }
+    // The root, the tables of names, those of languages, the entries of data, the texts, and the data.
+    let mut names_at = 16 + 8 * types;
+    let mut languages_at = names_at + 16 * types + 8 * names;
+    let mut leaf = languages_at + 16 * names + 8 * all;
+    let mut texts_at = leaf + 16 * all;
+    let mut data_at = round_up(texts_at + texts, 8);
+    let whole = data_at + data;
+    let b = keep(whole);
+    // Adds an entry to a table, which counts names and numbers apart, and gives its place.
+    let add = |table: u64, key: (u64, Wide), to: u64, texts_at: u64| -> u64 {
+        let n = peek16(b + table + 12) + peek16(b + table + 14);
+        let e = b + table + 16 + 8 * n;
+        let (number, name) = key;
+        poke32(e + 4, to);
+        if name.count == 0 { poke32(e, number); poke16(b + table + 14, peek16(b + table + 14) + 1); return 0; }
+        poke32(e, 0x80000000 | texts_at);
+        poke16(b + table + 12, peek16(b + table + 12) + 1);
+        poke16(b + texts_at, name.count);
+        copy(b + texts_at + 2, name.at, 2 * name.count);
+        2 + 2 * name.count
+    };
+    let (mut kind_table, mut name_table) = (0u64, 0u64);
+    r = peek(o + U_FIRST);
+    last = 0;
+    while r != 0 {
+        let new_type = last == 0 || order(key_at(last + R_TYPE), key_at(r + R_TYPE)) != 2;
+        let new_name = new_type || order(key_at(last + R_NAME), key_at(r + R_NAME)) != 2;
+        if new_type {
+            // The table before this one is full, so the next begins after it.
+            if last != 0 { names_at = kind_table + 16 + 8 * (peek16(b + kind_table + 12) + peek16(b + kind_table + 14)); }
+            kind_table = names_at;
+            texts_at += add(0, key_at(r + R_TYPE), 0x80000000 | kind_table, texts_at);
+        }
+        if new_name {
+            if last != 0 { languages_at = name_table + 16 + 8 * peek16(b + name_table + 14); }
+            name_table = languages_at;
+            texts_at += add(kind_table, key_at(r + R_NAME), 0x80000000 | name_table, texts_at);
+        }
+        add(name_table, (peek(r + R_LANGUAGE), NO_NAME), leaf, texts_at);
+        poke32(b + leaf, rva + data_at);
+        poke32(b + leaf + 4, peek(r + R_SIZE));
+        poke32(b + leaf + 8, peek(r + R_PAGE));
+        leaf += 16;
+        copy(b + data_at, peek(r + R_DATA), peek(r + R_SIZE));
+        data_at += round_up(peek(r + R_SIZE), 8);
+        last = r;
+        r = peek(r + R_NEXT);
+    }
+    (b, whole)
+}
+
+/// The file with the list as its resources: where, kept, and its size, or None if no section can be made for them.
+/// The resources go to the file's own section of them if that is its last or has room, and else to a new one at its
+/// end. What followed the sections, such as a signature, which wouldn't be good any more, goes.
+fn rebuilt(o: u64) -> Option<(u64, u64)> {
+    let (old, size) = (peek(o + U_BYTES), peek(o + U_SIZE));
+    let nt = header(old, size)?;
+    let (first, count) = sections(old, nt);
+    if count == 0 || first + 40 * count > size { return None; }
+    let (align, file_align) = (peek32(old + nt + 56), peek32(old + nt + 60));
+    if align == 0 || file_align == 0 { return None; }
+    let entry = directories(old, nt) + 16;
+    let rva = peek32(old + entry);
+    let (mut mine, mut end, mut file_end, mut i) = (count, 0u64, 0u64, 0u64);
+    while i < count {
+        let h = old + first + 40 * i;
+        let (start, raw, raw_size) = (peek32(h + 12), peek32(h + 20), peek32(h + 16));
+        if rva != 0 && start == rva { mine = i; }
+        end = most(end, start + most(peek32(h + 8), raw_size));
+        if raw_size != 0 { file_end = most(file_end, raw + raw_size); }
+        i += 1;
+    }
+    if file_end > size { return None; }
+    let last = mine + 1 == count && peek32(old + first + 40 * mine + 20) + peek32(old + first + 40 * mine + 16) == file_end;
+    let probe = directory(o, 0);
+    give_back(probe.0);
+    let need = probe.1;
+    let fits = mine < count && need <= peek32(old + first + 40 * mine + 16);
+    let (slot, at, raw) = if fits || (mine < count && last) { (mine, rva, peek32(old + first + 40 * mine + 20)) } else {
+        // A new section needs room in the headers.
+        let headers = peek32(old + nt + 24 + 60);
+        if first + 40 * (count + 1) > headers { return None; }
+        (count, round_up(end, align), round_up(file_end, file_align))
+    };
+    let raw_size = if fits { peek32(old + first + 40 * mine + 16) } else { round_up(need, file_align) };
+    let whole = if fits { file_end } else { raw + raw_size };
+    let b = keep(most(whole, file_end) + 1);
+    copy(b, old, file_end);
+    fill(b + raw, 0, raw_size);
+    let (d, n) = directory(o, at);
+    copy(b + raw, d, n);
+    give_back(d);
+    let h = b + first + 40 * slot;
+    if slot == count {
+        fill(h, 0, 40);
+        poke(h, 0x637273722E); // ".rsrc"
+        // IMAGE_SCN_CNT_INITIALIZED_DATA and IMAGE_SCN_MEM_READ.
+        poke32(h + 36, 0x40000040);
+        poke16(b + nt + 6, count + 1);
+    }
+    let before = peek32(h + 16);
+    poke32(h + 8, need);
+    poke32(h + 12, at);
+    poke32(h + 16, raw_size);
+    poke32(h + 20, raw);
+    poke32(b + entry, at);
+    poke32(b + entry + 4, need);
+    // SizeOfInitializedData, SizeOfImage, no certificates, and the checksum.
+    let initialized = b + nt + 24 + 8;
+    poke32(initialized, peek32(initialized) + raw_size - least(before, peek32(initialized) + raw_size));
+    poke32(b + nt + 24 + 56, most(round_up(at + need, align), round_up(if slot == mine && last { at + need } else { end }, align)));
+    poke(b + directories(b, nt) + 32, 0);
+    poke32(b + nt + 24 + 64, 0);
+    let sum = checksum(b, whole, nt + 24 + 64);
+    poke32(b + nt + 24 + 64, sum);
+    Some((b, whole))
+}
+fn forget(o: u64) {
+    while peek(o + U_FIRST) != 0 { let r = peek(o + U_FIRST); poke(o + U_FIRST, peek(r + R_NEXT)); drop_resource(r); }
+    if peek(o + U_NAME) != 0 { give_back(peek(o + U_NAME)); poke(o + U_NAME, 0); }
+    if peek(o + U_BYTES) != 0 { give_back(peek(o + U_BYTES)); poke(o + U_BYTES, 0); }
+}
+/// The last handle of an update closed.
+pub fn update_closed(o: u64) { forget(o); }
+
+pub fn EndUpdateResourceW<S: Sys>(s: &S, h: u64, discard: u64) -> Answer {
+    let o = match object::get_held(s, h, HELD_UPDATE) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if discard & 0xFFFFFFFF != 0 { object::close(s, h); return Ok(1); }
+    let Some((b, size)) = rebuilt(o) else { object::close(s, h); return fail(s, 110); };
+    let name = Wide { at: peek(o + U_NAME), count: peek(o + U_NAME + 8) };
+    let r = match path::resolve(s, name) { Ok(p) => file::create(s, p, 0x40000000, 0, 0, file::OPEN, file::ONLY_FILE), Err(e) => Err(e) };
+    let answer = match r {
+        Ok((f, _)) => {
+            let fd = match object::get(s, f, object::FILE) { Ok(k) => peek(k + file::FD), Err(_) => 0 };
+            let done = s.write(fd, b, size, Some(0)).is_ok() && s.resize(fd, size).is_ok();
+            object::close(s, f);
+            if done { Ok(1) } else { fail(s, 29) }
+        }
+        Err(e) => refuse(s, e),
+    };
+    give_back(b);
+    object::close(s, h);
+    answer
+}
+pub fn EndUpdateResourceA<S: Sys>(s: &S, h: u64, discard: u64) -> Answer { EndUpdateResourceW(s, h, discard) }
+
+/// The bytes of a resource in a file on disk: where, kept with the rest of the file, whose place comes first, and
+/// their number.
+pub fn in_file<S: Sys>(s: &S, name: Wide, kind: (u64, Wide), want: (u64, Wide)) -> Result<(u64, u64, u64), u64> {
+    let (b, size) = whole_file(s, name)?;
+    let o = keep(object::SIZE);
+    let Some(nt) = header(b, size) else { give_back(b); give_back(o); return Err(INVALID_IMAGE_FORMAT); };
+    collect(o, b, size, nt);
+    let mut r = peek(o + U_FIRST);
+    while r != 0 && !(order(key_at(r + R_TYPE), kind) == 2 && order(key_at(r + R_NAME), want) == 2) { r = peek(r + R_NEXT); }
+    let answer = if r == 0 { Err(OBJECT_NAME_NOT_FOUND) } else {
+        let at = peek(r + R_DATA);
+        poke(r + R_DATA, 0);
+        Ok((at, at, peek(r + R_SIZE)))
+    };
+    forget(o);
+    give_back(o);
+    give_back(b);
+    answer
+}

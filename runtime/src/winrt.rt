@@ -1,0 +1,277 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Windows Runtime's base: its strings and the activation of its classes.
+//!
+//! An HSTRING is a record of its flags at 0, its length at 4 and its text's place at 16. One that
+//! WindowsCreateString made has its count of references at 24 and its text from 28; one of
+//! WindowsCreateStringReference is the caller's HSTRING_HEADER, 24 bytes, and names the caller's text. The empty
+//! string is 0. The only classes are those that the program registers with RoRegisterActivationFactories: Windows'
+//! own aren't there, nor what a manifest's activatableClass names.
+
+use crate::apartment::{C_FACTORIES, NOT_STARTED, kind_of, next_number};
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Wide, copy, give_back, keep, keep_wide};
+use crate::state::*;
+
+const H_FLAGS: u64 = 0;
+const H_LENGTH: u64 = 4;
+const H_TEXT: u64 = 16;
+const H_COUNT: u64 = 24;
+const H_OWN: u64 = 28;
+const REFERENCE: u64 = 1;
+
+const INVALID_STRING: u64 = 0x80000017;
+const NOT_REGISTERED: u64 = 0x80040154;
+
+/// An HSTRING's text.
+pub fn text<S: Sys>(s: &S, h: u64) -> Result<Wide, Fault> {
+    if h == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    s.units(s.r64(h + H_TEXT)?, s.r32(h + H_LENGTH)?)
+}
+/// An HSTRING with room for a text, or 0.
+fn allocate<S: Sys>(s: &S, count: u64) -> u64 {
+    let h = room(s, H_OWN + 2 * count + 2);
+    if h == 0 { return 0; }
+    poke32(h + H_FLAGS, 0);
+    poke32(h + H_LENGTH, count);
+    poke(h + H_TEXT, h + H_OWN);
+    poke32(h + H_COUNT, 1);
+    poke16(h + H_OWN + 2 * count, 0);
+    h
+}
+/// Gives the program a new string of a text.
+fn give_new<S: Sys>(s: &S, w: Wide, to: u64) -> Answer {
+    s.w64(to, 0)?;
+    if w.count == 0 { return Ok(S_OK); }
+    let h = allocate(s, w.count);
+    if h == 0 { return Ok(E_OUTOFMEMORY); }
+    copy(h + H_OWN, w.at, 2 * w.count);
+    s.w64(to, h)?;
+    Ok(S_OK)
+}
+pub fn WindowsCreateString<S: Sys>(s: &S, from: u64, count: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let count = count & 0xFFFFFFFF;
+    s.w64(to, 0)?;
+    if count == 0 { return Ok(S_OK); }
+    if from == 0 { return Ok(E_POINTER); }
+    let w = s.units(from, count)?;
+    give_new(s, w, to)
+}
+pub fn WindowsCreateStringReference<S: Sys>(s: &S, from: u64, count: u64, header: u64, to: u64) -> Answer {
+    if to == 0 || header == 0 { return Ok(E_INVALIDARG); }
+    let count = count & 0xFFFFFFFF;
+    s.w64(to, 0)?;
+    if from == 0 { return Ok(if count == 0 { S_OK } else { E_POINTER }); }
+    if s.r16(from + 2 * count)? != 0 { return Ok(INVALID_STRING); }
+    if count == 0 { return Ok(S_OK); }
+    s.clear(header, 24)?;
+    s.w32(header + H_FLAGS, REFERENCE)?;
+    s.w32(header + H_LENGTH, count)?;
+    s.w64(header + H_TEXT, from)?;
+    s.w64(to, header)?;
+    Ok(S_OK)
+}
+pub fn WindowsDeleteString<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 || s.r32(h + H_FLAGS)? & REFERENCE != 0 { return Ok(S_OK); }
+    let n = s.r32(h + H_COUNT)?;
+    if n > 1 { s.w32(h + H_COUNT, n - 1)?; } else { free(s, h); }
+    Ok(S_OK)
+}
+pub fn WindowsDuplicateString<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if h == 0 { return Ok(S_OK); }
+    if s.r32(h + H_FLAGS)? & REFERENCE != 0 { let w = text(s, h)?; return give_new(s, w, to); }
+    s.w32(h + H_COUNT, s.r32(h + H_COUNT)? + 1)?;
+    s.w64(to, h)?;
+    Ok(S_OK)
+}
+pub fn WindowsGetStringLen<S: Sys>(s: &S, h: u64) -> Answer { if h == 0 { Ok(0) } else { s.r32(h + H_LENGTH) } }
+/// The empty string's text is a zero that is always there: the one in the thread's scratch memory would go.
+pub fn WindowsGetStringRawBuffer<S: Sys>(s: &S, h: u64, count: u64) -> Answer {
+    if h == 0 {
+        s.want32(count, 0)?;
+        let r = record(s) + crate::apartment::C_EMPTY;
+        if peek(r) == 0 { poke(r, room(s, 8)); }
+        return Ok(peek(r));
+    }
+    s.want32(count, s.r32(h + H_LENGTH)?)?;
+    s.r64(h + H_TEXT)
+}
+pub fn WindowsIsStringEmpty<S: Sys>(_s: &S, h: u64) -> Answer { Ok(if h == 0 { 1 } else { 0 }) }
+pub fn WindowsStringHasEmbeddedNull<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let w = text(s, h)?;
+    let mut found = 0u64;
+    for i in 0..w.count { if w.get(i) == 0 { found = 1; } }
+    s.w32(to, found)?;
+    Ok(S_OK)
+}
+pub fn WindowsCompareStringOrdinal<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let (x, y) = (text(s, a)?, text(s, b)?);
+    let mut i = 0u64;
+    while i < x.count && i < y.count && x.get(i) == y.get(i) { i += 1; }
+    let r = if i == x.count && i == y.count { 0u64 } else if i == x.count { 0xFFFFFFFF } else if i == y.count { 1 } else if x.get(i) < y.get(i) { 0xFFFFFFFF } else { 1 };
+    s.w32(to, r)?;
+    Ok(S_OK)
+}
+pub fn WindowsConcatString<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    if a == 0 { return WindowsDuplicateString(s, b, to); }
+    if b == 0 { return WindowsDuplicateString(s, a, to); }
+    s.w64(to, 0)?;
+    let (x, y) = (text(s, a)?, text(s, b)?);
+    let h = allocate(s, x.count + y.count);
+    if h == 0 { return Ok(E_OUTOFMEMORY); }
+    copy(h + H_OWN, x.at, 2 * x.count);
+    copy(h + H_OWN + 2 * x.count, y.at, 2 * y.count);
+    s.w64(to, h)?;
+    Ok(S_OK)
+}
+pub fn WindowsSubstring<S: Sys>(s: &S, h: u64, start: u64, to: u64) -> Answer {
+    let w = text(s, h)?;
+    let start = start & 0xFFFFFFFF;
+    WindowsSubstringWithSpecifiedLength(s, h, start, if start > w.count { 0 } else { w.count - start }, to)
+}
+pub fn WindowsSubstringWithSpecifiedLength<S: Sys>(s: &S, h: u64, start: u64, count: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = text(s, h)?;
+    let (start, count) = (start & 0xFFFFFFFF, count & 0xFFFFFFFF);
+    if start + count > w.count { return Ok(E_BOUNDS); }
+    if start == 0 && count == w.count { return WindowsDuplicateString(s, h, to); }
+    give_new(s, w.from(start).first(count), to)
+}
+fn find_from(w: Wide, part: Wide, start: u64) -> Option<u64> {
+    let mut i = start;
+    while i + part.count <= w.count {
+        if crate::own::same(w.at + 2 * i, part.at, 2 * part.count) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+pub fn WindowsReplaceString<S: Sys>(s: &S, h: u64, old: u64, new_text: u64, to: u64) -> Answer {
+    if to == 0 || old == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (w, a, n) = (text(s, h)?, text(s, old)?, text(s, new_text)?);
+    let mut b = crate::own::Buffer::new(s);
+    let mut at = 0u64;
+    while let Some(i) = find_from(w, a, at) {
+        b.wide(w.from(at).first(i - at));
+        b.wide(n);
+        at = i + a.count;
+    }
+    if at == 0 { return WindowsDuplicateString(s, h, to); }
+    b.wide(w.from(at));
+    let r = b.done();
+    give_new(s, r, to)
+}
+fn among(set: Wide, unit: u64) -> bool { for i in 0..set.count { if set.get(i) == unit { return true; } } false }
+fn trim<S: Sys>(s: &S, h: u64, set: u64, to: u64, end: bool) -> Answer {
+    if to == 0 || set == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (w, c) = (text(s, h)?, text(s, set)?);
+    let (mut a, mut n) = (0u64, w.count);
+    if end { while n > 0 && among(c, w.get(n - 1)) { n -= 1; } } else { while a < n && among(c, w.get(a)) { a += 1; } }
+    if n - a == w.count { return WindowsDuplicateString(s, h, to); }
+    give_new(s, w.from(a).first(n - a), to)
+}
+pub fn WindowsTrimStringStart<S: Sys>(s: &S, h: u64, set: u64, to: u64) -> Answer { trim(s, h, set, to, false) }
+pub fn WindowsTrimStringEnd<S: Sys>(s: &S, h: u64, set: u64, to: u64) -> Answer { trim(s, h, set, to, true) }
+/// The buffer is the string itself before it is one.
+pub fn WindowsPreallocateStringBuffer<S: Sys>(s: &S, count: u64, buffer: u64, handle: u64) -> Answer {
+    if buffer == 0 || handle == 0 { return Ok(E_POINTER); }
+    let count = count & 0xFFFFFFFF;
+    s.w64(buffer, 0)?;
+    s.w64(handle, 0)?;
+    if count > 0x3FFFFFF0 { return Ok(0x80070008); }
+    let h = allocate(s, count);
+    if h == 0 { return Ok(E_OUTOFMEMORY); }
+    crate::own::fill(h + H_OWN, 0, 2 * count + 2);
+    s.w64(buffer, h + H_OWN)?;
+    s.w64(handle, h)?;
+    Ok(S_OK)
+}
+pub fn WindowsPromoteStringBuffer<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if h == 0 { return Ok(S_OK); }
+    let n = s.r32(h + H_LENGTH)?;
+    if s.r16(h + H_OWN + 2 * n)? != 0 { return Ok(E_INVALIDARG); }
+    if n == 0 { free(s, h); } else { s.w64(to, h)?; }
+    Ok(S_OK)
+}
+pub fn WindowsDeleteStringBuffer<S: Sys>(s: &S, h: u64) -> Answer { free(s, h); Ok(S_OK) }
+
+// Activation. The classes that the program registered: the next, the cookie, the name (two words) and the function
+// that gives the factory.
+
+fn factory_function<S: Sys>(s: &S, name: Wide) -> u64 {
+    let mut r = peek(record(s) + C_FACTORIES);
+    while r != 0 {
+        if peek(r + 24) == name.count && crate::own::same(peek(r + 16), name.at, 2 * name.count) { return peek(r + 32); }
+        r = peek(r);
+    }
+    0
+}
+pub fn RoRegisterActivationFactories<S: Sys>(s: &S, names: u64, functions: u64, count: u64, cookie: u64) -> Answer {
+    if names == 0 || functions == 0 || cookie == 0 || count & 0xFFFFFFFF == 0 { return Ok(E_INVALIDARG); }
+    let number = next_number(s);
+    for i in 0..(count & 0xFFFFFFFF) {
+        let w = text(s, s.r64(names + 8 * i)?)?;
+        let f = s.r64(functions + 8 * i)?;
+        let name = keep_wide(w);
+        let r = keep(40);
+        poke(r + 8, number);
+        poke(r + 16, name.at);
+        poke(r + 24, name.count);
+        poke(r + 32, f);
+        poke(r, peek(record(s) + C_FACTORIES));
+        poke(record(s) + C_FACTORIES, r);
+    }
+    s.w64(cookie, number)?;
+    Ok(S_OK)
+}
+pub fn RoRevokeActivationFactories<S: Sys>(s: &S, cookie: u64) -> Answer {
+    let mut at = record(s) + C_FACTORIES;
+    while peek(at) != 0 {
+        let r = peek(at);
+        if peek(r + 8) == cookie { poke(at, peek(r)); give_back(peek(r + 16)); give_back(r); } else { at = r; }
+    }
+    Ok(0)
+}
+/// Partial: a class of Windows' own or of a package isn't there.
+pub fn RoGetActivationFactory<S: Sys>(s: &S, name: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if kind_of(s) == 0 { return Ok(NOT_STARTED); }
+    let w = text(s, name)?;
+    let f = factory_function(s, w);
+    if f == 0 { return Ok(NOT_REGISTERED); }
+    let r = room(s, 8);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let mut done = s.call(f, &[name, r])? & 0xFFFFFFFF;
+    let o = s.r64(r)?;
+    free(s, r);
+    if !failed(done) && o != 0 { done = query_at(s, o, iid, to)?; release(s, o)?; }
+    Ok(done)
+}
+/// IActivationFactory's one method follows IInspectable's.
+pub fn RoActivateInstance<S: Sys>(s: &S, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    put_guid(s, r + 8, (0x35, C0))?;
+    let mut done = RoGetActivationFactory(s, name, r + 8, r)?;
+    let o = s.r64(r)?;
+    free(s, r);
+    if !failed(done) { done = invoke(s, o, 6, &[to])?; release(s, o)?; }
+    Ok(done)
+}

@@ -62,3 +62,17 @@ data MastCxxTypes 1664
 ?_type_info_dtor_internal_method@type_info@@QEAAXXZ = vcruntime140.type_info_forget
 ?_Type_info_dtor@type_info@@CAXPEAV1@@Z = vcruntime140.type_info_forget_static
 same msvcrt.dll MastCxxDropThrown exception_new exception_from exception_kept exception_copy exception_end exception_assign exception_delete exception_what bad_cast_from bad_cast_from_ref bad_cast_new bad_cast_copy bad_cast_delete bad_typeid_from bad_typeid_new bad_typeid_copy bad_typeid_delete non_rtti_from non_rtti_copy non_rtti_delete bad_alloc_new bad_alloc_from bad_alloc_copy bad_alloc_delete type_info_delete type_info_name type_info_name_in type_info_raw_name type_info_equal type_info_unequal type_info_before type_info_forget type_info_forget_static __RTDynamicCast __RTtypeid __RTCastToVoid
+
+module crt_more -
+__vcrt_InitializeCriticalSectionEx bool(ptr,u32,u32) implemented
+__vcrt_GetModuleFileNameW u32(handle,ptr,u32) implemented
+__vcrt_LoadLibraryExW handle(wstr,handle,u32) implemented
+__telemetry_main_invoke_trigger void(ptr) implemented
+__telemetry_main_return_trigger void(ptr) implemented
+_SetWinRTOutOfMemoryExceptionCallback ptr(ptr) partial
+set_unexpected ptr(ptr) partial
+unexpected void() partial
+_set_purecall_handler = ucrtbase._set_purecall_handler
+_get_purecall_handler = ucrtbase._get_purecall_handler
+__unDName = ucrtbase.__unDName
+__unDNameEx = ucrtbase.__unDNameEx

@@ -199,3 +199,30 @@ RtlUserFiberStart           void() implemented -
 
 module k_base winnt
 VerSetConditionMask u64(u64,u32,u8) implemented
+
+module nt_more ntdef
+RtlIsCriticalSectionLockedByThread u8(ptr) implemented -
+RtlIsCriticalSectionLocked u8(ptr) implemented -
+LdrLockLoaderLock status(u32,ptr,ptr) implemented -
+LdrUnlockLoaderLock status(u32,u64) implemented -
+NtCreateTransaction status(ptr,u32,ptr,ptr,handle,u32,u32,u32,ptr,ptr) partial https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatetransaction
+NtCommitTransaction status(handle,bool) partial https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcommittransaction
+NtRollbackTransaction status(handle,bool) partial https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntrollbacktransaction
+NtQueryObject status(handle,u32,ptr,u32,ptr) implemented winternl
+NtOpenKeyEx status(ptr,u32,ptr,u32) implemented wdm
+RtlFormatCurrentUserKeyPath status(ptr) implemented -
+RtlRunOnceExecuteOnce status(ptr,ptr,ptr,ptr) implemented ntddk
+RtlGetProcessHeaps u32(u32,ptr) implemented -
+RtlUTF8ToUnicodeN status(ptr,u32,ptr,str,u32) implemented ntifs
+RtlUnicodeToUTF8N status(ptr,u32,ptr,ptr,u32) implemented ntifs
+RtlQueryEnvironmentVariable status(ptr,ptr,u64,ptr,u64,ptr) implemented -
+NtCreateSection status(ptr,u32,ptr,ptr,u32,u32,handle) partial ntifs
+NtMapViewOfSection status(handle,handle,ptr,u64,u64,ptr,ptr,u32,u32,u32) partial wdm
+NtUnmapViewOfSection status(handle,ptr) implemented wdm
+NtSetTimerResolution status(u32,u8,ptr) implemented -
+NtQueryTimerResolution status(ptr,ptr,ptr) implemented -
+# Of these no document says more than the name: they fail as what isn't there does.
+LdrFindEntryForAddress status(ptr,ptr) stub 0xC0000135 - -
+RtlQueryWnfStateData status(ptr,ptr,ptr,ptr,ptr) stub 0xC0000002 - -
+RtlSubscribeWnfStateChangeNotification status(ptr,ptr,u32,ptr,ptr,ptr,u32,u32) stub 0xC0000002 - -
+RtlUnsubscribeWnfNotificationWaitForCompletion status(ptr) stub 0xC0000002 - -

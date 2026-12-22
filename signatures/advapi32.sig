@@ -178,3 +178,130 @@ RegEnumKeyW i32(handle,u32,ptr,u32) implemented
 RegEnumKeyA i32(handle,u32,ptr,u32) implemented
 module advapi winbase
 IsTextUnicode bool(ptr,i32,ptr) partial
+CreateProcessAsUserW = kernelbase.CreateProcessAsUserW
+
+module trustee securitybaseapi
+AllocateLocallyUniqueId bool(ptr) implemented
+PrivilegeCheck bool(handle,ptr,ptr) implemented
+CreateRestrictedToken bool(handle,u32,u32,ptr,u32,ptr,u32,ptr,ptr) partial
+SetTokenInformation bool(handle,u32,ptr,u32) partial
+ImpersonateLoggedOnUser bool(handle) implemented
+ImpersonateAnonymousToken bool(handle) partial
+SetThreadToken bool(ptr,handle) implemented processthreadsapi
+ImpersonateNamedPipeClient bool(handle) implemented namedpipeapi
+
+module trustee aclapi
+BuildTrusteeWithSidW void(ptr,ptr) implemented
+BuildTrusteeWithSidA void(ptr,ptr) implemented
+BuildTrusteeWithNameW void(ptr,wstr) implemented
+BuildTrusteeWithNameA void(ptr,str) implemented
+GetTrusteeNameW ptr(ptr) implemented
+GetTrusteeFormW u32(ptr) implemented
+GetTrusteeTypeW u32(ptr) implemented
+BuildExplicitAccessWithNameW void(ptr,wstr,u32,u32,u32) implemented
+BuildExplicitAccessWithNameA void(ptr,str,u32,u32,u32) implemented
+GetEffectiveRightsFromAclW u32(ptr,ptr,ptr) implemented
+BuildSecurityDescriptorW u32(ptr,ptr,u32,ptr,u32,ptr,ptr,ptr,ptr) partial
+
+module trustee winbase
+LogonUserW bool(wstr,wstr,wstr,u32,u32,ptr) partial
+LogonUserA bool(str,str,str,u32,u32,ptr) partial
+CreateProcessWithLogonW bool(wstr,wstr,wstr,u32,wstr,wstr,u32,ptr,wstr,ptr,ptr) partial
+CreateProcessWithTokenW bool(handle,u32,wstr,wstr,u32,ptr,wstr,ptr,ptr) implemented
+AddConditionalAce bool(ptr,u32,u32,u8,u32,ptr,wstr,ptr) stub 0 1336
+
+module trustee winsafer
+SaferCreateLevel bool(u32,u32,u32,ptr,ptr) implemented
+SaferCloseLevel bool(handle) implemented
+SaferComputeTokenFromLevel bool(handle,handle,ptr,u32,ptr) partial
+
+module services winsvc
+OpenSCManagerW handle(wstr,wstr,u32) implemented
+OpenSCManagerA handle(str,str,u32) implemented
+OpenServiceW handle(handle,wstr,u32) implemented
+OpenServiceA handle(handle,str,u32) implemented
+CloseServiceHandle bool(handle) implemented
+CreateServiceW handle(handle,wstr,wstr,u32,u32,u32,u32,wstr,wstr,ptr,ptr,wstr,wstr) partial
+CreateServiceA handle(handle,str,str,u32,u32,u32,u32,str,str,ptr,ptr,str,str) partial
+DeleteService bool(handle) implemented
+QueryServiceStatus bool(handle,ptr) implemented
+QueryServiceStatusEx bool(handle,u32,ptr,u32,ptr) implemented
+QueryServiceConfigW bool(handle,ptr,u32,ptr) implemented
+QueryServiceConfigA bool(handle,ptr,u32,ptr) implemented
+StartServiceW bool(handle,u32,ptr) partial
+StartServiceA bool(handle,u32,ptr) partial
+ControlService bool(handle,u32,ptr) implemented
+StartServiceCtrlDispatcherW bool(ptr) implemented
+StartServiceCtrlDispatcherA bool(ptr) implemented
+RegisterServiceCtrlHandlerW handle(wstr,ptr) implemented
+RegisterServiceCtrlHandlerA handle(str,ptr) implemented
+RegisterServiceCtrlHandlerExW handle(wstr,ptr,ptr) implemented
+RegisterServiceCtrlHandlerExA handle(str,ptr,ptr) implemented
+SetServiceStatus bool(handle,ptr) implemented
+# What the thread of a service begins with, see `services`.
+service_main u32(ptr) implemented -
+
+module credentials wincred
+CredReadW bool(wstr,u32,u32,ptr) implemented
+CredReadA bool(str,u32,u32,ptr) implemented
+CredWriteW bool(ptr,u32) partial
+CredWriteA bool(ptr,u32) partial
+CredDeleteW bool(wstr,u32,u32) implemented
+CredDeleteA bool(str,u32,u32) implemented
+CredEnumerateW bool(wstr,u32,ptr,ptr) implemented
+CredEnumerateA bool(str,u32,ptr,ptr) implemented
+CredFree void(ptr) implemented
+
+module keys wincrypt
+CryptGenKey bool(u64,u32,u32,ptr) partial
+CryptImportKey bool(u64,ptr,u32,u64,u32,ptr) partial
+CryptSetKeyParam bool(u64,u32,ptr,u32) partial
+CryptGetKeyParam bool(u64,u32,ptr,ptr,u32) partial
+CryptDuplicateKey bool(u64,ptr,u32,ptr) implemented
+
+module advapi_more winreg
+RegDisablePredefinedCache i32() implemented
+RegDisablePredefinedCacheEx i32() implemented
+RegDeleteKeyValueW i32(handle,wstr,wstr) implemented
+RegQueryMultipleValuesW i32(handle,ptr,u32,ptr,ptr) implemented
+RegCreateKeyTransactedW i32(handle,wstr,u32,wstr,u32,u32,ptr,ptr,ptr,handle,ptr) partial
+RegOpenKeyTransactedW i32(handle,wstr,u32,u32,ptr,handle,ptr) partial
+RegDeleteKeyTransactedW i32(handle,wstr,u32,u32,handle,ptr) partial
+
+module advapi_more timezoneapi
+EnumDynamicTimeZoneInformation u32(u32,ptr) implemented
+GetDynamicTimeZoneInformationEffectiveYears u32(ptr,ptr,ptr) implemented
+
+module advapi_more evntrace
+StartTraceW u32(ptr,wstr,ptr) implemented
+StartTraceA u32(ptr,str,ptr) implemented
+ControlTraceW u32(u64,wstr,ptr,u32) implemented
+ControlTraceA u32(u64,str,ptr,u32) implemented
+StopTraceW u32(u64,wstr,ptr) implemented
+QueryTraceW u32(u64,wstr,ptr) implemented
+EnableTraceEx2 u32(u64,ptr,u32,u8,u64,u64,u32,ptr) implemented
+OpenTraceW u64(ptr) partial
+OpenTraceA u64(ptr) partial
+ProcessTrace u32(ptr,u32,ptr,ptr) implemented
+CloseTrace u32(u64) implemented
+TraceMessage u32(u64,u32,ptr,u16) implemented
+EnumerateTraceGuidsEx u32(u32,ptr,u32,ptr,u32,ptr) implemented
+
+module advapi_more wincrypt
+CryptSetProvParam bool(u64,u32,ptr,u32) partial
+
+module keys wincrypt
+CryptDeriveKey bool(u64,u32,u64,u32,ptr) implemented
+
+module trustee aclapi
+GetExplicitEntriesFromAclW u32(ptr,ptr,ptr) partial
+GetExplicitEntriesFromAclA u32(ptr,ptr,ptr) partial
+
+module advapi_more winreg
+RegDeleteKeyValueA i32(handle,str,str) implemented
+RegQueryMultipleValuesA i32(handle,ptr,u32,ptr,ptr) implemented
+RegSetKeyValueA i32(handle,str,str,u32,ptr,u32) implemented
+
+module services winsvc
+ChangeServiceConfig2W bool(handle,u32,ptr) partial
+QueryServiceConfig2W bool(handle,u32,ptr,u32,ptr) partial

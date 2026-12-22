@@ -206,6 +206,13 @@ fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
         }
         Err(_) => {}
     }
+    let m = enter_file(s, at, file)?;
+    poke(m + STATE, if system { SYSTEM } else { 0 });
+    Ok(m)
+}
+
+/// The same of an open file that is an image for x86-64, which it closes.
+fn enter_file<S: Sys>(s: &S, at: Wide, file: u64) -> Result<u64, u64> {
     let mapped = pe::map(s, file);
     s.close(file);
     let (base, h) = mapped?;
@@ -221,7 +228,6 @@ fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
     let start = kept.after_last(92);
     poke(m + NAME, kept.at + 2 * start);
     poke(m + NAME + 8, kept.count - start);
-    poke(m + STATE, if system { SYSTEM } else { 0 });
     poke(s.p(MODULES) + 8 * s.p(MODULE_COUNT), m);
     s.set_p(MODULE_COUNT, s.p(MODULE_COUNT) + 1);
     link(s, m);
@@ -272,13 +278,38 @@ fn bring<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, u64
     match loaded(s, wanted) { Some(m) => { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
     if depth > 64 { return Err(DLL_NOT_FOUND); }
     let wanted = with_extension(s, api_set(s, wanted));
-    let Some((at, system)) = search(s, wanted, from) else { return Err(DLL_NOT_FOUND); };
-    let m = enter(s, at, system)?;
+    let m = match bridged(s, wanted, from)? {
+        Some(m) => { if peek(m + REFERENCES) != 0 { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } m }
+        None => {
+            let Some((at, system)) = search(s, wanted, from) else { return Err(DLL_NOT_FOUND); };
+            enter(s, at, system)?
+        }
+    };
     poke(m + REFERENCES, 1);
     match bind(s, m, depth + 1) {
         Ok(()) => Ok(m),
         Err(e) => { drop(s, m); Err(e) }
     }
+}
+
+/// The module of a DLL that a bridge implements, by its name alone or as the system's own. One that the program ships
+/// comes first unless the bridge says otherwise, as on Windows. None if it is no bridge's, or the bridge can't be used.
+fn bridged<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Result<Option<u64>, u64> {
+    let system = path::system_folder(s);
+    let last = wanted.after_last(92);
+    let name = if last == 0 { wanted } else if last == system.count + 1 && text::same(wanted.first(system.count), system) { wanted.from(last) } else { return Ok(None); };
+    let (has, before) = crate::bridge::has(s, name);
+    if !has { return Ok(None); }
+    if last == 0 && !before {
+        let exe = full_path(nth(s, 0));
+        if exists(s, join(s, exe.first(exe.after_last(92)), name)) || (from.count != 0 && exists(s, join(s, from, name))) { return Ok(None); }
+    }
+    let Some(file) = crate::bridge::image(s, name) else { return Ok(None); };
+    // Another thread may have loaded it while the bridge was.
+    match loaded(s, name) { Some(m) => { s.close(file); return Ok(Some(m)); } None => {} }
+    let m = enter_file(s, join(s, system, name), file)?;
+    poke(m + STATE, SYSTEM);
+    Ok(Some(m))
 }
 
 /// Leads every import of a module to its function.
@@ -477,7 +508,7 @@ fn start<S: Sys>(s: &S, m: u64, fixed: bool) -> Result<bool, Fault> {
     if peek(m + LINKS) != 0 { append(loader + 0x30, peek(m + LINKS) + 0x20); }
     poke(m + STATE, peek(m + STATE) & !STARTING | STARTED);
     // A C++ runtime of Mast's has its vftables and types filled.
-    if peek(m + STATE) & SYSTEM != 0 { crate::cxxlib::prepare(s, m); crate::com::prepare(s, m); crate::crt::prepare(s, m); return Ok(true); }
+    if peek(m + STATE) & SYSTEM != 0 { crate::cxxlib::prepare(s, m); crate::com::prepare(s, m); crate::comobj::prepare(s, m); crate::crt::prepare(s, m); return Ok(true); }
     tls_calls(s, m, ATTACH)?;
     if peek(m + ENTRY) == 0 { return Ok(true); }
     let result = s.call(peek(m + ENTRY), &[peek(m + BASE), ATTACH, if fixed { 1 } else { 0 }])?;

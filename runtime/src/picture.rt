@@ -1,0 +1,518 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! OLE's pictures: IPicture and IPictureDisp of bitmaps, icons and metafiles, from files, streams and handles. The
+//! Mac's image library reads what isn't a .bmp, .ico, .wmf or .emf. A saved picture is StdPicture of [MS-OFORMS].
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Wide, copy, give_back, scratch};
+use crate::state::*;
+
+pub const IPICTURE: (u64, u64) = (0x101ABF327BF80980, 0xAB0C3000AA00BB8B);
+pub const IPICTUREDISP: (u64, u64) = (0x101ABF327BF80981, 0xAB0C3000AA00BB8B);
+const CLSID_PICTURE: (u64, u64) = (0x11CE8F910BE35204, 0x51B84B00AA00E39D);
+
+pub const METHODS: [&[u8]; 14] = [
+    b"MastPicture_get_Handle", b"MastPicture_get_hPal", b"MastPicture_get_Type", b"MastPicture_get_Width", b"MastPicture_get_Height", b"MastPicture_Render",
+    b"MastPicture_set_hPal", b"MastPicture_get_CurDC", b"MastPicture_SelectPicture", b"MastPicture_get_KeepOriginalFormat",
+    b"MastPicture_put_KeepOriginalFormat", b"MastPicture_PictureChanged", b"MastPicture_SaveAsFile", b"MastPicture_get_Attributes",
+];
+pub const DISP_METHODS: [&[u8]; 4] = [b"MastFontDisp_GetTypeInfoCount", b"MastFontDisp_GetTypeInfo", b"MastPictureDisp_GetIDsOfNames", b"MastPictureDisp_Invoke"];
+pub const STREAM_METHODS: [&[u8]; 5] = [b"MastPictureStream_GetClassID", b"MastPictureStream_IsDirty", b"MastPictureStream_Load", b"MastPictureStream_Save", b"MastPictureStream_GetSizeMax"];
+pub const DISP_PART: u64 = 16;
+pub const STREAM_PART: u64 = 24;
+// PICTYPE_ and the handle; whether the picture deletes it; its size in pixels and in hundredths of a millimetre; its
+// file's bytes, in the program's memory, and how many; whether that is what is saved; the DC that it is selected in,
+// what was there before; whether it lets something through; and the palette.
+const KIND: u64 = 32;
+const HANDLE: u64 = 40;
+const OWNED: u64 = 48;
+const PIXELS_X: u64 = 56;
+const PIXELS_Y: u64 = 64;
+const WIDTH: u64 = 72;
+const HEIGHT: u64 = 80;
+const BYTES: u64 = 88;
+const COUNT: u64 = 96;
+const KEEPS: u64 = 104;
+const CHOSEN: u64 = 112;
+const BEFORE: u64 = 120;
+const CLEAR: u64 = 128;
+const PALETTE: u64 = 136;
+const DIRTY: u64 = 144;
+const ALL: u64 = 152;
+
+const NONE: u64 = 0;
+const BITMAP: u64 = 1;
+const METAFILE: u64 = 2;
+const ICON: u64 = 3;
+const ENHANCED: u64 = 4;
+/// CTL_E_INVALIDPICTURE.
+const BAD_PICTURE: u64 = 0x800A01E1;
+/// What a saved picture begins with: "lt" and two zeros.
+const MARK: u64 = 0x746C;
+const MOST: u64 = 0x10000000;
+
+fn dots<S: Sys>(s: &S) -> u64 { most(crate::gdi::GetDeviceCaps(s, 0, 88).unwrap_or(96) & 0xFFFF, 1) }
+/// CLSID_StdPicture's new object: no picture, PICTYPE_UNINITIALIZED until it is loaded.
+pub fn empty<S: Sys>(s: &S) -> u64 {
+    let o = new(s, PICTURE, ALL);
+    if o == 0 { return 0; }
+    give_part(s, o, PICTURE_DISP);
+    give_part(s, o, PICTURE_STREAM);
+    poke(o + KIND, 0xFFFFFFFF);
+    poke(o + KEEPS, 1);
+    o
+}
+fn drop_all<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let h = s.r64(o + HANDLE)?;
+    if h != 0 && s.r64(o + OWNED)? != 0 {
+        match s.r64(o + KIND)? {
+            BITMAP => { crate::gdi::DeleteObject(s, h)?; }
+            ICON => { crate::icons::DestroyIcon(s, h)?; }
+            METAFILE => { crate::wmf::DeleteMetaFile(s, h)?; }
+            ENHANCED => { crate::metafile::DeleteEnhMetaFile(s, h)?; }
+            _ => {}
+        }
+    }
+    let b = s.r64(o + BYTES)?;
+    free(s, b);
+    s.w64(o + HANDLE, 0)?;
+    s.w64(o + BYTES, 0)?;
+    s.w64(o + COUNT, 0)?;
+    Ok(())
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { drop_all(s, o) }
+/// Sets the size from pixels.
+fn sized<S: Sys>(s: &S, o: u64, w: u64, h: u64) {
+    let d = dots(s);
+    poke(o + PIXELS_X, w);
+    poke(o + PIXELS_Y, h);
+    poke(o + WIDTH, (w * 2540 + d / 2) / d);
+    poke(o + HEIGHT, (h * 2540 + d / 2) / d);
+}
+/// The frame of an enhanced metafile, from its header.
+fn frame<S: Sys>(s: &S, o: u64, h: u64) -> Result<(), Fault> {
+    let r = room(s, 100);
+    s.clear(r, 100)?;
+    crate::metafile::GetEnhMetaFileHeader(s, h, 100, r)?;
+    poke(o + WIDTH, s.r32(r + 32)?.wrapping_sub(s.r32(r + 24)?) & 0xFFFFFFFF);
+    poke(o + HEIGHT, s.r32(r + 36)?.wrapping_sub(s.r32(r + 28)?) & 0xFFFFFFFF);
+    free(s, r);
+    Ok(())
+}
+/// PICTDESC: its size, the type, and from 8 the handle, then a bitmap's palette or a metafile's extents.
+pub fn OleCreatePictureIndirect<S: Sys>(s: &S, desc: u64, iid: u64, own: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if iid == 0 { return Ok(E_INVALIDARG); }
+    let o = empty(s);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    if desc != 0 {
+        let (kind, h) = (s.r32(desc + 4)?, s.r64(desc + 8)?);
+        poke(o + KIND, kind);
+        poke(o + HANDLE, h);
+        poke(o + OWNED, own & 0xFFFFFFFF);
+        let mut good = true;
+        match kind {
+            NONE | 0xFFFFFFFF => poke(o + HANDLE, 0),
+            BITMAP => match crate::gdi::bitmap_size(s, h) { Some((w, hh, _)) => { sized(s, o, w as u64, hh as u64); poke(o + PALETTE, s.r64(desc + 16)?); } None => good = false },
+            ICON => { let (w, hh) = crate::icons::icon_size(s, h); if w == 0 { good = false; } else { sized(s, o, w as u64, hh as u64); poke(o + CLEAR, 1); } }
+            METAFILE => { poke(o + WIDTH, s.r32(desc + 16)?); poke(o + HEIGHT, s.r32(desc + 20)?); poke(o + CLEAR, 1); }
+            ENHANCED => { frame(s, o, h)?; poke(o + CLEAR, 1); }
+            _ => good = false,
+        }
+        if !good { poke(o + HANDLE, 0); release(s, o)?; return Ok(E_INVALIDARG); }
+    }
+    let e = query_at(s, o, iid, to)?;
+    release(s, o)?;
+    Ok(e)
+}
+
+// Reading.
+
+/// Makes a picture of a file's bytes, which are in the runtime's memory.
+fn read<S: Sys>(s: &S, o: u64, data: u64, size: u64) -> Answer {
+    drop_all(s, o)?;
+    if size == 0 { poke(o + KIND, NONE); return Ok(S_OK); }
+    poke(o + OWNED, 1);
+    let (mut kind, mut h) = (NONE, 0u64);
+    let head = if size >= 44 { peek32(data) } else { 0 };
+    if size > 54 && peek16(data) == 0x4D42 {
+        kind = BITMAP;
+        h = device_independent(s, data, size)?;
+        if let Some((w, hh, _)) = crate::gdi::bitmap_size(s, h) { sized(s, o, w as u64, hh as u64); }
+    } else if size >= 22 && peek32(data) & 0xFFFEFFFF == 0 && peek32(data) != 0 || size >= 22 && peek32(data) == 0x20000 {
+        kind = ICON;
+        h = icon(s, data, size);
+        if h != 0 { let (w, hh) = crate::icons::icon_size(s, h); sized(s, o, w as u64, hh as u64); poke(o + CLEAR, 1); }
+    } else if head == 0x9AC6CDD7 {
+        // A placeable metafile: its box at 6 and units for an inch at 14, before the metafile itself.
+        kind = METAFILE;
+        let b = given(s, data + 22, size - 22)?;
+        h = crate::wmf::SetMetaFileBitsEx(s, size - 22, b)?;
+        free(s, b);
+        let inch = most(peek16(data + 14), 1);
+        poke(o + WIDTH, extent(peek16(data + 6), peek16(data + 10)) * 2540 / inch);
+        poke(o + HEIGHT, extent(peek16(data + 8), peek16(data + 12)) * 2540 / inch);
+        poke(o + CLEAR, 1);
+    } else if head == 1 && peek32(data + 40) == 0x464D4520 {
+        kind = ENHANCED;
+        let b = given(s, data, size)?;
+        h = crate::metafile::SetEnhMetaFileBits(s, size, b)?;
+        free(s, b);
+        if h != 0 { frame(s, o, h)?; poke(o + CLEAR, 1); }
+    } else {
+        let out = scratch(s, 24);
+        if s.gdi(12, data, size, out, 0, 0, 0) != 0 {
+            let (px, w, hh) = (peek(out), peek(out + 8), peek(out + 16));
+            kind = BITMAP;
+            h = crate::gdi::bitmap_from_pixels(s, px, w as i64, hh as i64);
+            sized(s, o, w, hh);
+            let mut i = 0u64;
+            while i < w * hh && peek8(px + 4 * i + 3) == 255 { i += 1; }
+            if i < w * hh { poke(o + CLEAR, 1); }
+            give_back(px);
+        }
+    }
+    if h == 0 { poke(o + KIND, NONE); return Ok(BAD_PICTURE); }
+    poke(o + KIND, kind);
+    poke(o + HANDLE, h);
+    let b = given(s, data, size)?;
+    poke(o + BYTES, b);
+    poke(o + COUNT, if b == 0 { 0 } else { size });
+    Ok(S_OK)
+}
+fn extent(from: u64, to: u64) -> u64 { let d = to.wrapping_sub(from) & 0xFFFF; if d > 0x7FFF { 0x10000 - d } else { d } }
+fn given<S: Sys>(s: &S, data: u64, size: u64) -> Answer { let b = room(s, size); if b != 0 { s.give(b, data, size)?; } Ok(b) }
+/// A bitmap of a .bmp file's: its bits begin where the word at 10 says.
+fn device_independent<S: Sys>(s: &S, data: u64, size: u64) -> Answer {
+    let (bits, w, high) = (peek32(data + 10), peek32(data + 18), signed32(peek32(data + 22)));
+    let rows = if negative(high) { minus(high) } else { high };
+    let line = (w * peek16(data + 28) + 31) / 32 * 4;
+    if peek32(data + 14) < 40 || w == 0 || rows == 0 || w > 0x8000 || rows > 0x8000 || bits >= size { return Ok(0); }
+    // Uncompressed ones have all their lines.
+    if peek32(data + 30) != 1 && peek32(data + 30) != 2 && bits + line * rows > size { return Ok(0); }
+    let b = given(s, data + 14, size - 14)?;
+    if b == 0 { return Ok(0); }
+    let h = crate::gdi::CreateBitmap(s, w, rows, 1, 32, 0)?;
+    crate::gdi::SetDIBits(s, 0, h, 0, rows, b + bits - 14, b, 0)?;
+    free(s, b);
+    Ok(h)
+}
+/// The largest icon of an .ico file's, as entries of 16 bytes from 6 say.
+fn icon<S: Sys>(s: &S, data: u64, size: u64) -> u64 {
+    let (mut best, mut wide) = (0u64, 0u64);
+    for i in 0..peek16(data + 4) {
+        let e = data + 6 + 16 * i;
+        if e + 16 > data + size { break; }
+        let w = if peek8(e) == 0 { 256 } else { peek8(e) };
+        if w > wide && peek32(e + 12) + peek32(e + 8) <= size { best = e; wide = w; }
+    }
+    if best == 0 { return 0; }
+    match crate::icons::pixels_from_image(s, data + peek32(best + 12), peek32(best + 8)) { Some((px, w, h)) => crate::icons::icon_from_pixels(s, px, w, h), None => 0 }
+}
+/// What is left in a stream, or `limit` bytes if that isn't 0, in the runtime's memory, which is the caller's.
+fn slurp<S: Sys>(s: &S, stream: u64, limit: u64) -> Result<(u64, u64), Fault> {
+    let mut have = 0u64;
+    let mut space = if limit == 0 { 0x10000 } else { least(limit, MOST) };
+    let mut at = crate::own::keep(space);
+    let r = room(s, 0x10008);
+    while limit == 0 || have < limit {
+        if have == space {
+            if space >= MOST { break; }
+            let more = crate::own::keep(2 * space);
+            copy(more, at, have);
+            give_back(at);
+            at = more;
+            space *= 2;
+        }
+        let want = least(0x10000, space - have);
+        s.w32(r + 0x10000, 0)?;
+        let e = invoke(s, stream, 3, &[r, want, r + 0x10000])?;
+        let n = least(s.r32(r + 0x10000)?, want);
+        copy(at + have, s.span(r, n, READ)?, n);
+        have += n;
+        if failed(e) || n == 0 { break; }
+    }
+    free(s, r);
+    Ok((at, have))
+}
+/// A picture from a stream: one that was saved, or the bytes of a file.
+fn load<S: Sys>(s: &S, o: u64, stream: u64, limit: u64) -> Answer {
+    let (data, size) = slurp(s, stream, limit)?;
+    let marked = size >= 8 && peek32(data) == MARK;
+    let e = if marked { read(s, o, data + 8, least(peek32(data + 4), size - 8))? } else if size == 0 { BAD_PICTURE } else { read(s, o, data, size)? };
+    give_back(data);
+    Ok(e)
+}
+/// Partial: the size that is wanted of an icon and the flags are ignored.
+pub fn OleLoadPictureEx<S: Sys>(s: &S, stream: u64, size: u64, runmode: u64, iid: u64, _cx: u64, _cy: u64, _flags: u64, to: u64) -> Answer { OleLoadPicture(s, stream, size, runmode, iid, to) }
+pub fn OleLoadPicture<S: Sys>(s: &S, stream: u64, size: u64, runmode: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if stream == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    let o = empty(s);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut e = load(s, o, stream, size & 0xFFFFFFFF)?;
+    if !failed(e) {
+        // fRunmode is the opposite of KeepOriginalFormat's first value.
+        poke(o + KEEPS, if runmode & 0xFFFFFFFF == 0 { 1 } else { 0 });
+        e = query_at(s, o, iid, to)?;
+    }
+    release(s, o)?;
+    Ok(e)
+}
+fn from_path<S: Sys>(s: &S, path: Wide, iid: u64, to: u64) -> Answer {
+    let h = crate::k_files::create_file(s, path, 0x80000000, 3, 3, 0x80)?;
+    // CTL_E_FILENOTFOUND, and CTL_E_PATHFILEACCESSERROR.
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(if crate::rtl::last_error(s) == 5 { 0x800A004B } else { 0x800A0035 }); }
+    let got = crate::storage::read_file(s, h);
+    crate::object::close(s, h);
+    let Ok((data, size)) = got else { return Ok(0x800A004B); };
+    let o = empty(s);
+    let mut e = if o == 0 { E_OUTOFMEMORY } else { read(s, o, data, size)? };
+    give_back(data);
+    if !failed(e) { e = query_at(s, o, iid, to)?; }
+    release(s, o)?;
+    Ok(e)
+}
+fn by_disp<S: Sys>(s: &S, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let r = room(s, 16);
+    put_guid(s, r, IPICTUREDISP)?;
+    let mut e = S_OK;
+    if name == 0 || s.r16(name)? == 0 || (s.r16(name)? == 8 && s.r64(name + 8)? == 0) {
+        // No name is a picture of nothing.
+        let o = empty(s);
+        if o == 0 { free(s, r); return Ok(E_OUTOFMEMORY); }
+        poke(o + KIND, NONE);
+        e = query_at(s, o, r, to)?;
+        release(s, o)?;
+    } else {
+        let (kind, at) = crate::variant::inside(s, name)?;
+        e = if kind == 8 { from_path(s, s.wide(s.r64(at)?)?, r, to)? } else { 0x800A000D };
+    }
+    free(s, r);
+    Ok(e)
+}
+pub fn OleLoadPictureFile<S: Sys>(s: &S, name: u64, to: u64) -> Answer { by_disp(s, name, to) }
+/// Partial: as OleLoadPictureEx.
+pub fn OleLoadPictureFileEx<S: Sys>(s: &S, name: u64, _cx: u64, _cy: u64, _flags: u64, to: u64) -> Answer { by_disp(s, name, to) }
+/// Partial: a file's name or a file: address; nothing is fetched from the network.
+pub fn OleLoadPicturePath<S: Sys>(s: &S, path: u64, _caller: u64, _reserved: u64, _color: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if path == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    let mut w = s.wide(path)?;
+    if crate::variant::same_word(w.first(8), b"file:///") { w = w.from(8); }
+    else if crate::variant::same_word(w.first(5), b"file:") { w = w.from(5); }
+    // INET_E_RESOURCE_NOT_FOUND.
+    else if w.find(58) < w.count && w.find(58) > 1 { return Ok(0x800C0005); }
+    let e = from_path(s, w, iid, to)?;
+    Ok(if e == 0x800A0035 { 0x800C0005 } else { e })
+}
+pub fn OleSavePictureFile<S: Sys>(s: &S, picture: u64, name: u64) -> Answer {
+    if picture == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let p = query(s, picture, IPICTURE)?;
+    if p == 0 { return Ok(E_NOINTERFACE); }
+    if class_of(s, p)? != PICTURE { release(s, p)?; return Ok(E_INVALIDARG); }
+    let (data, size) = file_bytes(s, p)?;
+    release(s, p)?;
+    if size == 0 { return Ok(BAD_PICTURE); }
+    let h = crate::k_files::create_file(s, s.wide(name)?, 0x40000000, 0, 2, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(0x800A004B); }
+    let mut done = 0u64;
+    if let Ok(o) = crate::k_files::file_of(s, h) { while done < size { match crate::file::write(s, o, data + done, size - done, Some(done)) { Ok(0) => break, Ok(n) => done += n, Err(_) => break } } }
+    crate::object::close(s, h);
+    Ok(if done == size { S_OK } else { 0x800A003D })
+}
+
+// IPicture.
+
+pub fn MastPicture_get_Handle<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, s.r64(o + HANDLE)?)?; Ok(S_OK) }
+pub fn MastPicture_get_hPal<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if s.r64(o + KIND)? != BITMAP { return Ok(E_FAIL); }
+    s.w32(to, s.r64(o + PALETTE)?)?;
+    Ok(if s.r64(o + PALETTE)? == 0 { S_FALSE } else { S_OK })
+}
+pub fn MastPicture_get_Type<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w16(to, s.r64(o + KIND)?)?; Ok(S_OK) }
+pub fn MastPicture_get_Width<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, s.r64(o + WIDTH)?)?; Ok(S_OK) }
+pub fn MastPicture_get_Height<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, s.r64(o + HEIGHT)?)?; Ok(S_OK) }
+/// A length of the source, in hundredths of a millimetre, as pixels.
+fn part(v: u64, pixels: u64, all: u64) -> u64 {
+    let v = signed32(v);
+    let n = if negative(v) { minus(v) } else { v } * pixels;
+    let n = (n + all / 2) / all;
+    if negative(v) { minus(n) } else { n }
+}
+/// Draws a part of the picture, whose heights count from its lower edge, in a rectangle of a DC.
+pub fn MastPicture_Render<S: Sys>(s: &S, o: u64, dc: u64, x: u64, y: u64, w: u64, h: u64, sx: u64, sy: u64, sw: u64, sh: u64, bounds: u64) -> Answer {
+    let (kind, handle, wide, high) = (s.r64(o + KIND)?, s.r64(o + HANDLE)?, s.r64(o + WIDTH)?, s.r64(o + HEIGHT)?);
+    if signed32(w) == 0 || signed32(h) == 0 || signed32(sw) == 0 || signed32(sh) == 0 { return Ok(0x800A017C); }
+    if handle == 0 || wide == 0 || high == 0 { return Ok(S_OK); }
+    if kind == ICON { crate::icons::DrawIconEx(s, dc, x, y, handle, w, h, 0, 0, 3)?; return Ok(S_OK); }
+    if kind == METAFILE {
+        crate::gdi::SaveDC(s, dc)?;
+        // MM_ANISOTROPIC, so that the metafile's window fills the rectangle.
+        crate::gdi::SetMapMode(s, dc, 8)?;
+        crate::gdi::SetViewportOrgEx(s, dc, x, y, 0)?;
+        crate::gdi::SetViewportExtEx(s, dc, w, h, 0)?;
+        crate::wmf::PlayMetaFile(s, dc, handle)?;
+        crate::gdi::RestoreDC(s, dc, 0xFFFFFFFF)?;
+        return Ok(S_OK);
+    }
+    if kind == ENHANCED {
+        let r = room(s, 16);
+        s.w32(r, x)?;
+        s.w32(r + 4, y)?;
+        s.w32(r + 8, x.wrapping_add(w))?;
+        s.w32(r + 12, y.wrapping_add(h))?;
+        crate::metafile::PlayEnhMetaFile(s, dc, handle, r)?;
+        free(s, r);
+        return Ok(S_OK);
+    }
+    let (px, py) = (s.r64(o + PIXELS_X)?, s.r64(o + PIXELS_Y)?);
+    let (fx, fw) = (part(sx, px, wide), part(sw, px, wide));
+    // From the lower edge up, so a height that goes down is a negative one.
+    let (fy, fh) = (py.wrapping_sub(part(sy, py, high)), minus(part(sh, py, high)));
+    if s.r64(o + CLEAR)? != 0 && fx == 0 && fy == 0 && fw == px && fh == py {
+        let at = scratch(s, 4 * px * py);
+        if crate::gdi::bitmap_read(s, handle, at) { crate::gdi::draw_pixels(s, dc, signed32(x) as i64, signed32(y) as i64, signed32(w) as i64, signed32(h) as i64, at, px, py, true); return Ok(S_OK); }
+    }
+    let from = crate::gdi::CreateCompatibleDC(s, dc)?;
+    let old = crate::gdi::SelectObject(s, from, handle)?;
+    crate::gdi::StretchBlt(s, dc, x, y, w, h, from, fx, fy, fw, fh, 0xCC0020)?;
+    crate::gdi::SelectObject(s, from, old)?;
+    crate::gdi::DeleteDC(s, from)?;
+    Ok(S_OK)
+}
+pub fn MastPicture_set_hPal<S: Sys>(s: &S, o: u64, palette: u64) -> Answer { if s.r64(o + KIND)? != BITMAP { return Ok(E_FAIL); } s.w64(o + PALETTE, palette & 0xFFFFFFFF)?; Ok(S_OK) }
+pub fn MastPicture_get_CurDC<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w64(to, s.r64(o + CHOSEN)?)?; Ok(S_OK) }
+/// Selects the bitmap into a DC, with the DC that it was in and its handle for the caller.
+pub fn MastPicture_SelectPicture<S: Sys>(s: &S, o: u64, dc: u64, old_dc: u64, bitmap: u64) -> Answer {
+    if s.r64(o + KIND)? != BITMAP { return Ok(E_FAIL); }
+    let was = s.r64(o + CHOSEN)?;
+    if was != 0 { crate::gdi::SelectObject(s, was, s.r64(o + BEFORE)?)?; }
+    if dc != 0 { let before = crate::gdi::SelectObject(s, dc, s.r64(o + HANDLE)?)?; s.w64(o + BEFORE, before)?; }
+    s.w64(o + CHOSEN, dc)?;
+    s.want64(old_dc, was)?;
+    s.want32(bitmap, s.r64(o + HANDLE)?)?;
+    Ok(S_OK)
+}
+pub fn MastPicture_get_KeepOriginalFormat<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, s.r64(o + KEEPS)?)?; Ok(S_OK) }
+pub fn MastPicture_put_KeepOriginalFormat<S: Sys>(s: &S, o: u64, keep: u64) -> Answer { s.w64(o + KEEPS, keep & 0xFFFFFFFF)?; Ok(S_OK) }
+/// The handle's picture isn't its file's any more.
+pub fn MastPicture_PictureChanged<S: Sys>(s: &S, o: u64) -> Answer {
+    if s.r64(o + KIND)? == BITMAP { let b = s.r64(o + BYTES)?; free(s, b); s.w64(o + BYTES, 0)?; s.w64(o + COUNT, 0)?; }
+    s.w64(o + DIRTY, 1)?;
+    Ok(S_OK)
+}
+/// PICTURE_SCALABLE 1 and PICTURE_TRANSPARENT 2.
+pub fn MastPicture_get_Attributes<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let k = s.r64(o + KIND)?;
+    s.w32(to, if k == METAFILE || k == ENHANCED { 3 } else if s.r64(o + CLEAR)? != 0 { 2 } else { 0 })?;
+    Ok(S_OK)
+}
+/// The picture as a file, in scratch memory: its own, or for a bitmap a .bmp of 32 bits. An icon or metafile that
+/// came as a handle has none.
+fn file_bytes<S: Sys>(s: &S, o: u64) -> Result<(u64, u64), Fault> {
+    let n = s.r64(o + COUNT)?;
+    if n != 0 { let at = scratch(s, n); copy(at, s.span(s.r64(o + BYTES)?, n, READ)?, n); return Ok((at, n)); }
+    if s.r64(o + KIND)? != BITMAP { return Ok((0, 0)); }
+    let (w, h) = (s.r64(o + PIXELS_X)?, s.r64(o + PIXELS_Y)?);
+    let (px, all) = (scratch(s, 4 * w * h), 54 + 4 * w * h);
+    if !crate::gdi::bitmap_read(s, s.r64(o + HANDLE)?, px) { return Ok((0, 0)); }
+    let at = scratch(s, all);
+    crate::own::fill(at, 0, 54);
+    poke16(at, 0x4D42);
+    poke32(at + 2, all);
+    poke32(at + 10, 54);
+    poke32(at + 14, 40);
+    poke32(at + 18, w);
+    poke32(at + 22, h);
+    poke16(at + 26, 1);
+    poke16(at + 28, 32);
+    poke32(at + 34, 4 * w * h);
+    // Rows go from the lower edge up.
+    for y in 0..h { copy(at + 54 + 4 * w * (h - 1 - y), px + 4 * w * y, 4 * w); }
+    Ok((at, all))
+}
+/// Partial: an icon or metafile that was made from a handle isn't written.
+pub fn MastPicture_SaveAsFile<S: Sys>(s: &S, o: u64, stream: u64, _save_copy: u64, count: u64) -> Answer {
+    if stream == 0 { return Ok(E_POINTER); }
+    let (at, n) = file_bytes(s, o)?;
+    if n == 0 && s.r64(o + HANDLE)? != 0 { return Ok(E_FAIL); }
+    s.want32(count, n)?;
+    if n == 0 { Ok(S_OK) } else { crate::marshal::write_stream(s, stream, at, n) }
+}
+
+// IPictureDisp and IPersistStream.
+
+pub fn MastPictureDisp_GetIDsOfNames<S: Sys>(s: &S, _p: u64, _iid: u64, names: u64, count: u64, _locale: u64, ids: u64) -> Answer {
+    crate::olefont::number_of(s, &[(b"Handle", 0), (b"hPal", 2), (b"Type", 3), (b"Width", 4), (b"Height", 5), (b"Render", 6)], names, count, ids)
+}
+/// The properties by their DISPID_PICT_ numbers, all of them to be read. Partial: Render isn't called this way.
+pub fn MastPictureDisp_Invoke<S: Sys>(s: &S, p: u64, id: u64, _iid: u64, _locale: u64, flags: u64, _parameters: u64, result: u64, _excep: u64, _argument: u64) -> Answer {
+    let o = p - DISP_PART;
+    let (kind, value) = match id & 0xFFFFFFFF { 0 => (3u64, s.r64(o + HANDLE)?), 2 => (3, s.r64(o + PALETTE)?), 3 => (2, s.r64(o + KIND)?), 4 => (3, s.r64(o + WIDTH)?), 5 => (3, s.r64(o + HEIGHT)?), _ => return Ok(0x80020003) };
+    if flags & 2 == 0 { return Ok(0x80020003); }
+    if result != 0 { s.w64(result, kind)?; s.w64(result + 8, value & if kind == 2 { 0xFFFF } else { 0xFFFFFFFF })?; s.w64(result + 16, 0)?; }
+    Ok(S_OK)
+}
+pub fn MastPictureStream_GetClassID<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } put_guid(s, to, CLSID_PICTURE)?; Ok(S_OK) }
+pub fn MastPictureStream_IsDirty<S: Sys>(s: &S, p: u64) -> Answer { Ok(if s.r64(p - STREAM_PART + DIRTY)? != 0 { S_OK } else { S_FALSE }) }
+pub fn MastPictureStream_Load<S: Sys>(s: &S, p: u64, stream: u64) -> Answer {
+    if stream == 0 { return Ok(E_POINTER); }
+    let head = match crate::marshal::read_stream(s, stream, 8)? { Ok(b) => b, Err(e) => return Ok(e) };
+    let (mark, size) = (peek32(head), peek32(head + 4));
+    if mark != MARK { return Ok(BAD_PICTURE); }
+    let o = p - STREAM_PART;
+    if size == 0 { return read(s, o, 0, 0); }
+    let (data, got) = slurp(s, stream, size)?;
+    let e = if got < size { BAD_PICTURE } else { read(s, o, data, got)? };
+    give_back(data);
+    Ok(e)
+}
+/// Partial: as SaveAsFile.
+pub fn MastPictureStream_Save<S: Sys>(s: &S, p: u64, stream: u64, clear: u64) -> Answer {
+    if stream == 0 { return Ok(E_POINTER); }
+    let o = p - STREAM_PART;
+    let (at, n) = file_bytes(s, o)?;
+    if n == 0 && s.r64(o + HANDLE)? != 0 { return Ok(E_FAIL); }
+    let b = scratch(s, n + 8);
+    poke32(b, MARK);
+    poke32(b + 4, n);
+    copy(b + 8, at, n);
+    let e = crate::marshal::write_stream(s, stream, b, n + 8)?;
+    if !failed(e) && clear & 0xFFFFFFFF != 0 { s.w64(o + DIRTY, 0)?; }
+    Ok(e)
+}
+pub fn MastPictureStream_GetSizeMax<S: Sys>(s: &S, p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } let (_, n) = file_bytes(s, p - STREAM_PART)?; s.w64(to, n + 8)?; Ok(S_OK) }
+
+// The rest of olectl.h.
+
+/// The icon as a cursor.
+pub fn OleIconToCursor<S: Sys>(s: &S, _instance: u64, icon: u64) -> Answer { if icon == 0 { return Ok(0); } crate::icons::CopyIcon(s, icon) }
+/// An OLE_COLOR as a COLORREF: 0x80 above is for a system colour, 1 for a palette's index and 2 for a palette's nearest.
+pub fn OleTranslateColor<S: Sys>(s: &S, color: u64, _palette: u64, to: u64) -> Answer {
+    let c = color & 0xFFFFFFFF;
+    let r = match c >> 24 {
+        0x80 => { if c & 0xFFFF > 30 { return Ok(E_INVALIDARG); } crate::look::GetSysColor(s, c & 0xFFFF)? }
+        0 | 2 => c,
+        1 => c,
+        _ => return Ok(E_INVALIDARG),
+    };
+    s.want32(to, r)?;
+    Ok(S_OK)
+}
+/// Partial: there is no dialog of property pages: E_FAIL.
+pub fn OleCreatePropertyFrame<S: Sys>(_s: &S, _window: u64, _x: u64, _y: u64, _caption: u64, count: u64, objects: u64, pages: u64, classes: u64, _locale: u64, _reserved: u64, _reserved2: u64) -> Answer {
+    if (count & 0xFFFFFFFF != 0 && objects == 0) || (pages & 0xFFFFFFFF != 0 && classes == 0) { return Ok(E_POINTER); }
+    Ok(E_FAIL)
+}
+/// Partial: as OleCreatePropertyFrame.
+pub fn OleCreatePropertyFrameIndirect<S: Sys>(_s: &S, params: u64) -> Answer { Ok(if params == 0 { E_POINTER } else { E_FAIL }) }

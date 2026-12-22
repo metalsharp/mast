@@ -37,3 +37,26 @@ NotifyUnicastIpAddressChange u32(u16,ptr,ptr,bool,ptr) partial
 NotifyRouteChange2 u32(u16,ptr,ptr,bool,ptr) partial
 CancelMibChangeNotify2 u32(handle) implemented
 MastNotifyStart u32(ptr) implemented
+
+module net_more icmpapi
+IcmpCreateFile handle() implemented
+IcmpCloseHandle bool(handle) implemented
+IcmpSendEcho u32(handle,u32,ptr,u16,ptr,ptr,u32,u32) partial
+IcmpSendEcho2 u32(handle,handle,ptr,ptr,u32,ptr,u16,ptr,ptr,u32,u32) partial
+IcmpParseReplies u32(ptr,u32) implemented
+
+module net_more iphlpapi
+NotifyAddrChange u32(ptr,ptr) partial
+NotifyRouteChange u32(ptr,ptr) partial
+CancelIPChangeNotify bool(ptr) implemented
+GetInterfaceInfo u32(ptr,ptr) implemented
+GetIfEntry u32(ptr) implemented
+GetExtendedTcpTable u32(ptr,ptr,bool,u32,i32,u32) partial
+GetExtendedUdpTable u32(ptr,ptr,bool,u32,i32,u32) partial
+# The leases of addresses are the Mac's to ask for: ERROR_NOT_SUPPORTED.
+IpReleaseAddress u32(ptr) stub 50 -
+IpRenewAddress u32(ptr) stub 50 -
+
+module net_more netioapi
+GetCurrentThreadCompartmentId u32() implemented
+SetCurrentThreadCompartmentId u32(u32) implemented

@@ -1,0 +1,268 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Streams and byte arrays on memory: CreateStreamOnHGlobal's IStream and CreateILockBytesOnHGlobal's ILockBytes.
+//! The bytes are in the HGLOBAL that the program gave or that Mast made, so that GetHGlobalFromStream gives them.
+//! A clone shares the memory and has a place of its own. As the pages say, there are no transactions and no locks.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::k_base::{LocalAlloc, LocalFree, LocalReAlloc, LocalSize, block};
+use crate::own::{copy, fill, give_back, keep, scratch};
+use crate::state::*;
+
+pub const STREAM_METHODS: [&[u8]; 11] = [
+    b"MastStream_Read", b"MastStream_Write", b"MastStream_Seek", b"MastStream_SetSize", b"MastStream_CopyTo",
+    b"MastStream_Commit", b"MastStream_Revert", b"MastStream_LockRegion", b"MastStream_UnlockRegion",
+    b"MastStream_Stat", b"MastStream_Clone",
+];
+pub const BYTES_METHODS: [&[u8]; 7] = [
+    b"MastLockBytes_ReadAt", b"MastLockBytes_WriteAt", b"MastLockBytes_Flush", b"MastLockBytes_SetSize",
+    b"MastLockBytes_LockRegion", b"MastLockBytes_UnlockRegion", b"MastLockBytes_Stat",
+];
+
+pub const STG_E_INVALIDFUNCTION: u64 = 0x80030001;
+pub const STG_E_INVALIDPOINTER: u64 = 0x80030009;
+pub const STG_E_MEDIUMFULL: u64 = 0x80030070;
+
+const O_MEMORY: u64 = 16;
+const O_AT: u64 = 24;
+const O_SIZE: u64 = 32;
+
+// The memory: how many objects have it, the handle, the size of the stream, and whether the handle goes with it.
+const M_USERS: u64 = 0;
+const M_HANDLE: u64 = 8;
+const M_LENGTH: u64 = 16;
+const M_OWN: u64 = 24;
+const M_SIZE: u64 = 32;
+
+fn create<S: Sys>(s: &S, class: u64, handle: u64, own: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let h = if handle != 0 { handle } else { LocalAlloc(s, 0x42, 0)? };
+    if h == 0 { return Ok(E_OUTOFMEMORY); }
+    let size = if handle != 0 { LocalSize(s, h)? } else { 0 };
+    let o = new(s, class, O_SIZE);
+    if o == 0 { if handle == 0 { LocalFree(s, h)?; } return Ok(E_OUTOFMEMORY); }
+    let m = keep(M_SIZE);
+    poke(m + M_USERS, 1);
+    poke(m + M_HANDLE, h);
+    poke(m + M_LENGTH, size);
+    poke(m + M_OWN, if own & 0xFFFFFFFF != 0 { 1 } else { 0 });
+    poke(o + O_MEMORY, m);
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn CreateStreamOnHGlobal<S: Sys>(s: &S, handle: u64, own: u64, to: u64) -> Answer { create(s, STREAM, handle, own, to) }
+pub fn CreateILockBytesOnHGlobal<S: Sys>(s: &S, handle: u64, own: u64, to: u64) -> Answer { create(s, LOCK_BYTES, handle, own, to) }
+fn handle_of<S: Sys>(s: &S, class: u64, o: u64, to: u64) -> Answer {
+    if o == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    // Only a stream that CreateStreamOnHGlobal made has a handle.
+    if class_of(s, o)? != class { return Ok(E_INVALIDARG); }
+    let m = s.r64(o + O_MEMORY)?;
+    // Programs take GlobalSize for the stream's size, so the block is cut to it unless someone has it locked.
+    let h = peek(m + M_HANDLE);
+    if LocalSize(s, h)? > peek(m + M_LENGTH) && crate::k_base::LocalFlags(s, h)? & 0xFF == 0 {
+        let cut = LocalReAlloc(s, h, peek(m + M_LENGTH), 0x42)?;
+        if cut != 0 { poke(m + M_HANDLE, cut); }
+    }
+    s.w64(to, peek(m + M_HANDLE))?;
+    Ok(S_OK)
+}
+pub fn GetHGlobalFromStream<S: Sys>(s: &S, o: u64, to: u64) -> Answer { handle_of(s, STREAM, o, to) }
+pub fn GetHGlobalFromILockBytes<S: Sys>(s: &S, o: u64, to: u64) -> Answer { handle_of(s, LOCK_BYTES, o, to) }
+
+/// A stream of Mast's with these bytes of the runtime's memory, at its start. 0 without memory.
+pub fn with_bytes<S: Sys>(s: &S, from: u64, size: u64) -> Result<u64, Fault> {
+    let r = room(s, 8);
+    if r == 0 { return Ok(0); }
+    CreateStreamOnHGlobal(s, 0, 1, r)?;
+    let o = s.r64(r)?;
+    free(s, r);
+    if o != 0 && size != 0 {
+        let m = peek(o + O_MEMORY);
+        if !set_length(s, m, size)? { release(s, o)?; return Ok(0); }
+        copy(block(s, peek(m + M_HANDLE))?, from, size);
+    }
+    Ok(o)
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let m = s.r64(o + O_MEMORY)?;
+    let users = peek(m + M_USERS) - 1;
+    poke(m + M_USERS, users);
+    if users != 0 { return Ok(()); }
+    if peek(m + M_OWN) != 0 { LocalFree(s, peek(m + M_HANDLE))?; }
+    give_back(m);
+    Ok(())
+}
+/// Makes the memory this long, with zeros in what is new. The block grows by more than was asked, so that many
+/// small writes don't copy it each time; GlobalSize then gives more than the stream has, as on Windows.
+fn set_length<S: Sys>(s: &S, m: u64, size: u64) -> Result<bool, Fault> {
+    let old = peek(m + M_LENGTH);
+    if size > 0xFFFFFFFF { return Ok(false); }
+    let mut h = peek(m + M_HANDLE);
+    let have = LocalSize(s, h)?;
+    if size > have || size < old {
+        let wanted = if size > have && old != 0 { most(size, least(have + have / 2, have + 0x1000000)) } else { size };
+        // A fixed block may move: the stream's handle is then the new one.
+        let new = LocalReAlloc(s, h, wanted, 0x42)?;
+        if new == 0 { return Ok(false); }
+        h = new;
+        poke(m + M_HANDLE, h);
+    }
+    if size > old { let p = block(s, h)?; fill(p + old, 0, size - old); }
+    poke(m + M_LENGTH, size);
+    Ok(true)
+}
+/// Bytes from a place, to the program: how many.
+fn read_at<S: Sys>(s: &S, m: u64, at: u64, to: u64, count: u64) -> Result<u64, Fault> {
+    let length = peek(m + M_LENGTH);
+    let n = if at >= length { 0 } else { least(count, length - at) };
+    if n != 0 { let from = block(s, peek(m + M_HANDLE))?; s.give(to, from + at, n)?; }
+    Ok(n)
+}
+fn write_at<S: Sys>(s: &S, m: u64, at: u64, from: u64, count: u64) -> Result<bool, Fault> {
+    if count == 0 { return Ok(true); }
+    let p = s.span(from, count, READ)?;
+    let end = at.wrapping_add(count);
+    if end < at || (end > peek(m + M_LENGTH) && !set_length(s, m, end)?) { return Ok(false); }
+    copy(block(s, peek(m + M_HANDLE))? + at, p, count);
+    Ok(true)
+}
+
+pub fn MastStream_Read<S: Sys>(s: &S, o: u64, to: u64, count: u64, got: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let at = s.r64(o + O_AT)?;
+    let n = read_at(s, s.r64(o + O_MEMORY)?, at, to, count & 0xFFFFFFFF)?;
+    s.want32(got, n)?;
+    s.w64(o + O_AT, at + n)?;
+    Ok(S_OK)
+}
+pub fn MastStream_Write<S: Sys>(s: &S, o: u64, from: u64, count: u64, wrote: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if from == 0 && count != 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let at = s.r64(o + O_AT)?;
+    if !write_at(s, s.r64(o + O_MEMORY)?, at, from, count)? { s.want32(wrote, 0)?; return Ok(STG_E_MEDIUMFULL); }
+    s.want32(wrote, count)?;
+    s.w64(o + O_AT, at + count)?;
+    Ok(S_OK)
+}
+/// Where a move goes: STREAM_SEEK_SET 0, CUR 1 or END 2. None before the start or for another origin.
+pub fn seek_to(origin: u64, by: u64, at: u64, length: u64) -> Option<u64> {
+    let base = match origin & 0xFFFFFFFF { 0 => 0, 1 => at, 2 => length, _ => return None };
+    let new = base.wrapping_add(by);
+    // From the start the number has no sign.
+    if origin & 0xFFFFFFFF != 0 && negative(by) && minus(by) > base { return None; }
+    if negative(new) { return None; }
+    Some(new)
+}
+pub fn MastStream_Seek<S: Sys>(s: &S, o: u64, by: u64, origin: u64, to: u64) -> Answer {
+    let at = s.r64(o + O_AT)?;
+    // This stream's place is a number of 32 bits, as its memory's size.
+    let by = if origin & 0xFFFFFFFF == 0 { by & 0xFFFFFFFF } else { signed32(by) };
+    let Some(new) = seek_to(origin, by, at, peek(s.r64(o + O_MEMORY)? + M_LENGTH)) else {
+        s.want64(to, at)?;
+        return Ok(STG_E_INVALIDFUNCTION);
+    };
+    s.want64(to, new)?;
+    s.w64(o + O_AT, new)?;
+    Ok(S_OK)
+}
+pub fn MastStream_SetSize<S: Sys>(s: &S, o: u64, size: u64) -> Answer {
+    Ok(if set_length(s, s.r64(o + O_MEMORY)?, size)? { S_OK } else { STG_E_MEDIUMFULL })
+}
+/// IStream::CopyTo of any stream of Mast's: reads with its own Read and writes with the other's Write.
+pub fn copy_to<S: Sys>(s: &S, o: u64, other: u64, count: u64, read_out: u64, wrote_out: u64) -> Answer {
+    if other == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let part = 0x10000u64;
+    let b = room(s, part + 16);
+    if b == 0 { return Ok(E_OUTOFMEMORY); }
+    let n = b + part;
+    let (mut left, mut read, mut wrote, mut r) = (count, 0u64, 0u64, S_OK);
+    while left != 0 {
+        s.w64(n, 0)?;
+        r = invoke(s, o, 3, &[b, least(left, part), n])?;
+        let got = s.r32(n)?;
+        if failed(r) || got == 0 { break; }
+        read += got;
+        left -= got;
+        s.w64(n, 0)?;
+        r = invoke(s, other, 4, &[b, got, n])?;
+        let put = s.r32(n)?;
+        wrote += put;
+        if failed(r) || put != got { break; }
+    }
+    free(s, b);
+    s.want64(read_out, read)?;
+    s.want64(wrote_out, wrote)?;
+    Ok(if failed(r) { r } else { S_OK })
+}
+pub fn MastStream_CopyTo<S: Sys>(s: &S, o: u64, other: u64, count: u64, read: u64, wrote: u64) -> Answer { copy_to(s, o, other, count, read, wrote) }
+pub fn MastStream_Commit<S: Sys>(_s: &S, _o: u64, _flags: u64) -> Answer { Ok(S_OK) }
+/// There is nothing to go back to, and the page has it succeed.
+pub fn MastStream_Revert<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastStream_LockRegion<S: Sys>(_s: &S, _o: u64, _at: u64, _count: u64, _kind: u64) -> Answer { Ok(STG_E_INVALIDFUNCTION) }
+pub fn MastStream_UnlockRegion<S: Sys>(_s: &S, _o: u64, _at: u64, _count: u64, _kind: u64) -> Answer { Ok(STG_E_INVALIDFUNCTION) }
+
+/// Writes a STATSTG: its name (of the guest's memory), what it is (STGTY_STORAGE 1, STREAM 2, LOCKBYTES 3), its
+/// size, three times, mode, CLSID and state bits, all of the runtime's memory at `from` in this order.
+pub fn put_stat<S: Sys>(s: &S, to: u64, name: u64, kind: u64, size: u64, times: (u64, u64, u64), mode: u64, class: (u64, u64), bits: u64) -> Result<(), Fault> {
+    let b = scratch(s, 80);
+    fill(b, 0, 80);
+    poke(b, name);
+    poke32(b + 8, kind);
+    poke(b + 16, size);
+    // mtime, ctime and atime.
+    poke(b + 24, times.0);
+    poke(b + 32, times.1);
+    poke(b + 40, times.2);
+    poke32(b + 48, mode);
+    poke(b + 56, class.0);
+    poke(b + 64, class.1);
+    poke32(b + 72, bits);
+    s.give(to, b, 80)
+}
+pub fn MastStream_Stat<S: Sys>(s: &S, o: u64, to: u64, _flags: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let size = peek(s.r64(o + O_MEMORY)? + M_LENGTH);
+    put_stat(s, to, 0, 2, size, (0, 0, 0), 2, (0, 0), 0)?;
+    Ok(S_OK)
+}
+pub fn MastStream_Clone<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    s.w64(to, 0)?;
+    let c = new(s, STREAM, O_SIZE);
+    if c == 0 { return Ok(E_OUTOFMEMORY); }
+    let m = s.r64(o + O_MEMORY)?;
+    poke(m + M_USERS, peek(m + M_USERS) + 1);
+    s.w64(c + O_MEMORY, m)?;
+    s.w64(c + O_AT, s.r64(o + O_AT)?)?;
+    s.w64(to, c)?;
+    Ok(S_OK)
+}
+
+pub fn MastLockBytes_ReadAt<S: Sys>(s: &S, o: u64, at: u64, to: u64, count: u64, got: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let n = read_at(s, s.r64(o + O_MEMORY)?, at, to, count & 0xFFFFFFFF)?;
+    s.want32(got, n)?;
+    Ok(S_OK)
+}
+pub fn MastLockBytes_WriteAt<S: Sys>(s: &S, o: u64, at: u64, from: u64, count: u64, wrote: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if from == 0 && count != 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let done = write_at(s, s.r64(o + O_MEMORY)?, at, from, count)?;
+    s.want32(wrote, if done { count } else { 0 })?;
+    Ok(if done { S_OK } else { STG_E_MEDIUMFULL })
+}
+pub fn MastLockBytes_Flush<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+pub fn MastLockBytes_SetSize<S: Sys>(s: &S, o: u64, size: u64) -> Answer {
+    Ok(if set_length(s, s.r64(o + O_MEMORY)?, size)? { S_OK } else { STG_E_MEDIUMFULL })
+}
+pub fn MastLockBytes_LockRegion<S: Sys>(_s: &S, _o: u64, _at: u64, _count: u64, _kind: u64) -> Answer { Ok(STG_E_INVALIDFUNCTION) }
+pub fn MastLockBytes_UnlockRegion<S: Sys>(_s: &S, _o: u64, _at: u64, _count: u64, _kind: u64) -> Answer { Ok(STG_E_INVALIDFUNCTION) }
+pub fn MastLockBytes_Stat<S: Sys>(s: &S, o: u64, to: u64, _flags: u64) -> Answer {
+    if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
+    let size = peek(s.r64(o + O_MEMORY)? + M_LENGTH);
+    put_stat(s, to, 0, 3, size, (0, 0, 0), 2, (0, 0), 0)?;
+    Ok(S_OK)
+}

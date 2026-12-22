@@ -10,3 +10,7 @@ WNetCancelConnection2W u32(wstr,u32,bool) implemented
 WNetGetConnectionW u32(wstr,ptr,ptr) implemented
 WNetGetResourceParentW u32(ptr,ptr,ptr) implemented
 WNetGetResourceInformationW u32(ptr,ptr,ptr,ptr) implemented
+
+module shell_more winnetwk
+WNetGetUniversalNameW u32(wstr,u32,ptr,ptr) implemented
+WNetGetUniversalNameA u32(str,u32,ptr,ptr) implemented

@@ -1,0 +1,233 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Error objects: automation's IErrorInfo, which a thread has one of, and the Windows Runtime's
+//! IRestrictedErrorInfo, whose object has an IErrorInfo too.
+
+use crate::apartment::{A_ERROR, C_ERROR_FLAGS, next_number};
+use crate::comobj::*;
+use crate::effects::*;
+use crate::ole::{SysAllocString, SysAllocStringLen, SysFreeString, SysStringLen};
+use crate::own::Wide;
+use crate::state::*;
+
+pub const IERRORINFO: (u64, u64) = (0x101B547D1CF2B120, 0x19D12B2B0008658E);
+pub const ICREATEERRORINFO: (u64, u64) = (0x101B547D22F03340, 0x19D12B2B0008658E);
+
+pub const METHODS: [&[u8]; 5] = [
+    b"MastError_GetGUID", b"MastError_GetSource", b"MastError_GetDescription", b"MastError_GetHelpFile", b"MastError_GetHelpContext",
+];
+pub const CREATE_METHODS: [&[u8]; 5] = [
+    b"MastError_SetGUID", b"MastError_SetSource", b"MastError_SetDescription", b"MastError_SetHelpFile", b"MastError_SetHelpContext",
+];
+pub const RESTRICTED_METHODS: [&[u8]; 2] = [b"MastError_GetErrorDetails", b"MastError_GetReference"];
+pub const LANGUAGE_METHODS: [&[u8]; 1] = [b"MastError_GetLanguageException"];
+
+// The other interfaces' vtables, then what both kinds of object keep: four BSTRs, a number, and a restricted one's
+// code, its reference, a BSTR, and the language's exception.
+pub const CREATE_PART: u64 = 16;
+pub const LANGUAGE_PART: u64 = 24;
+pub const ERROR_PART: u64 = 32;
+const R_GUID: u64 = 40;
+const R_SOURCE: u64 = 56;
+const R_TEXT: u64 = 64;
+const R_FILE: u64 = 72;
+const R_HELP: u64 = 80;
+const R_CODE: u64 = 88;
+const R_REFERENCE: u64 = 96;
+const R_EXCEPTION: u64 = 104;
+const R_SIZE: u64 = 112;
+
+fn new_error<S: Sys>(s: &S) -> u64 {
+    let o = new(s, ERROR_INFO, R_SIZE);
+    if o != 0 { give_part(s, o, ERROR_CREATE); }
+    o
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    for f in [R_SOURCE, R_TEXT, R_FILE, R_REFERENCE].iter() { let b = s.r64(o + *f)?; SysFreeString(s, b)?; }
+    let e = s.r64(o + R_EXCEPTION)?;
+    release(s, e)?;
+    Ok(())
+}
+pub fn CreateErrorInfo<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = new_error(s);
+    s.w64(to, if o == 0 { 0 } else { o + CREATE_PART })?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn SetErrorInfo<S: Sys>(s: &S, reserved: u64, error: u64) -> Answer {
+    if reserved & 0xFFFFFFFF != 0 { return Ok(E_INVALIDARG); }
+    let a = thread_record(s);
+    add_ref(s, error)?;
+    let old = peek(a + A_ERROR);
+    poke(a + A_ERROR, error);
+    release(s, old)?;
+    Ok(S_OK)
+}
+/// Gives the thread's error object and clears it.
+pub fn GetErrorInfo<S: Sys>(s: &S, reserved: u64, to: u64) -> Answer {
+    if reserved & 0xFFFFFFFF != 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let a = thread_record(s);
+    let o = peek(a + A_ERROR);
+    s.w64(to, o)?;
+    poke(a + A_ERROR, 0);
+    Ok(if o == 0 { S_FALSE } else { S_OK })
+}
+/// A copy of a BSTR field into the program's BSTR*.
+fn give_field<S: Sys>(s: &S, p: u64, field: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let b = s.r64(whole(s, p)? + field)?;
+    s.w64(to, 0)?;
+    if b == 0 { return Ok(S_OK); }
+    let c = SysAllocStringLen(s, b, SysStringLen(s, b)?)?;
+    s.w64(to, c)?;
+    Ok(if c == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+fn take_field<S: Sys>(s: &S, p: u64, field: u64, text: u64) -> Answer {
+    let at = whole(s, p)? + field;
+    let b = SysAllocString(s, text)?;
+    if b == 0 && text != 0 { return Ok(E_OUTOFMEMORY); }
+    SysFreeString(s, s.r64(at)?)?;
+    s.w64(at, b)?;
+    Ok(S_OK)
+}
+pub fn MastError_GetGUID<S: Sys>(s: &S, p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } put_guid(s, to, guid(s, whole(s, p)? + R_GUID)?)?; Ok(S_OK) }
+pub fn MastError_GetSource<S: Sys>(s: &S, p: u64, to: u64) -> Answer { give_field(s, p, R_SOURCE, to) }
+pub fn MastError_GetDescription<S: Sys>(s: &S, p: u64, to: u64) -> Answer { give_field(s, p, R_TEXT, to) }
+pub fn MastError_GetHelpFile<S: Sys>(s: &S, p: u64, to: u64) -> Answer { give_field(s, p, R_FILE, to) }
+pub fn MastError_GetHelpContext<S: Sys>(s: &S, p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, s.r32(whole(s, p)? + R_HELP)?)?; Ok(S_OK) }
+pub fn MastError_SetGUID<S: Sys>(s: &S, p: u64, iid: u64) -> Answer { put_guid(s, whole(s, p)? + R_GUID, if iid == 0 { (0, 0) } else { guid(s, iid)? })?; Ok(S_OK) }
+pub fn MastError_SetSource<S: Sys>(s: &S, p: u64, text: u64) -> Answer { take_field(s, p, R_SOURCE, text) }
+pub fn MastError_SetDescription<S: Sys>(s: &S, p: u64, text: u64) -> Answer { take_field(s, p, R_TEXT, text) }
+pub fn MastError_SetHelpFile<S: Sys>(s: &S, p: u64, text: u64) -> Answer { take_field(s, p, R_FILE, text) }
+pub fn MastError_SetHelpContext<S: Sys>(s: &S, p: u64, context: u64) -> Answer { s.w32(whole(s, p)? + R_HELP, context)?; Ok(S_OK) }
+
+// The Windows Runtime's.
+
+/// The system's text for an HRESULT, without its line end, as a BSTR.
+fn system_text<S: Sys>(s: &S, code: u64) -> Answer {
+    let b = room(s, 1024);
+    if b == 0 { return Ok(0); }
+    // FORMAT_MESSAGE_FROM_SYSTEM and IGNORE_INSERTS.
+    let mut n = crate::k_base::FormatMessageW(s, 0x1200, 0, code, 0, b, 512, 0)? & 0xFFFFFFFF;
+    while n != 0 && s.r16(b + 2 * n - 2)? <= 32 { n -= 1; }
+    let t = SysAllocStringLen(s, b, n)?;
+    free(s, b);
+    Ok(t)
+}
+/// Makes an error the thread's: its code, its message, or 0 for the system's, and the language's exception.
+fn originate<S: Sys>(s: &S, code: u64, text: Wide, exception: u64) -> Answer {
+    let code = code & 0xFFFFFFFF;
+    // An error that isn't one can't be originated.
+    if !failed(code) { return Ok(0); }
+    let o = new(s, RESTRICTED, R_SIZE);
+    if o == 0 { return Ok(0); }
+    give_part(s, o, RESTRICTED_LANGUAGE);
+    give_part(s, o, RESTRICTED_ERROR);
+    s.w64(o + R_CODE, code)?;
+    // No more than 512 characters are kept, the zero with them.
+    let message = if text.count == 0 { system_text(s, code)? } else { let t = task_text(s, text.first(511)); let b = SysAllocString(s, t)?; free(s, t); b };
+    s.w64(o + R_TEXT, message)?;
+    let reference = { let mut b = crate::own::Buffer::new(s); b.ascii(b"Mast-"); b.number(next_number(s), true); let w = b.done(); let t = task_text(s, w); let r = SysAllocString(s, t)?; free(s, t); r };
+    s.w64(o + R_REFERENCE, reference)?;
+    if exception != 0 { add_ref(s, exception)?; s.w64(o + R_EXCEPTION, exception)?; }
+    SetErrorInfo(s, 0, o + ERROR_PART)?;
+    release(s, o)?;
+    Ok(1)
+}
+pub fn RoOriginateErrorW<S: Sys>(s: &S, code: u64, count: u64, text: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    let w = if text == 0 { Wide { at: 0, count: 0 } } else if count == 0 { s.wide(text)? } else { s.units(text, count)?.trim() };
+    originate(s, code, w, 0)
+}
+pub fn RoOriginateError<S: Sys>(s: &S, code: u64, text: u64) -> Answer { let w = crate::winrt::text(s, text)?; originate(s, code, w, 0) }
+pub fn RoOriginateLanguageException<S: Sys>(s: &S, code: u64, text: u64, exception: u64) -> Answer { let w = crate::winrt::text(s, text)?; originate(s, code, w, exception) }
+/// The error becomes another one: as if that were originated now.
+pub fn RoTransformErrorW<S: Sys>(s: &S, old: u64, code: u64, count: u64, text: u64) -> Answer { if old & 0xFFFFFFFF == code & 0xFFFFFFFF { return Ok(0); } RoOriginateErrorW(s, code, count, text) }
+pub fn RoTransformError<S: Sys>(s: &S, old: u64, code: u64, text: u64) -> Answer { if old & 0xFFFFFFFF == code & 0xFFFFFFFF { return Ok(0); } RoOriginateError(s, code, text) }
+/// The thread's restricted error with this code, or any for 0, without taking it: a reference, or 0.
+fn current<S: Sys>(s: &S, code: u64) -> Answer {
+    let o = query(s, peek(thread_record(s) + A_ERROR), IID_IRESTRICTED)?;
+    if o == 0 { return Ok(0); }
+    if code != 0 && class_of(s, o)? == RESTRICTED && s.r32(o + R_CODE)? != code { release(s, o)?; return Ok(0); }
+    Ok(o)
+}
+/// An error with this code stays the thread's, and if there is none it is made.
+pub fn RoCaptureErrorContext<S: Sys>(s: &S, code: u64) -> Answer {
+    let code = code & 0xFFFFFFFF;
+    let o = current(s, code)?;
+    if o != 0 { release(s, o)?; } else { originate(s, code, Wide { at: 0, count: 0 }, 0)?; }
+    Ok(S_OK)
+}
+/// Ends the process, as an exception that nothing handles does.
+pub fn RoFailFastWithErrorContext<S: Sys>(s: &S, code: u64) -> Answer { crate::process::exit(s, code & 0xFFFFFFFF) }
+pub fn RoClearError<S: Sys>(s: &S) -> Answer { SetErrorInfo(s, 0, 0)?; Ok(0) }
+/// Partial: there is no debugger to tell.
+pub fn RoReportUnhandledError<S: Sys>(_s: &S, error: u64) -> Answer { Ok(if error == 0 { E_INVALIDARG } else { S_OK }) }
+pub fn RoReportFailedDelegate<S: Sys>(_s: &S, delegate: u64, error: u64) -> Answer { Ok(if delegate == 0 || error == 0 { E_INVALIDARG } else { S_OK }) }
+pub fn IsErrorPropagationEnabled<S: Sys>(_s: &S) -> Answer { Ok(0) }
+/// UseSetErrorInfo, 4, is what is there; the flags are kept.
+pub fn RoSetErrorReportingFlags<S: Sys>(s: &S, flags: u64) -> Answer {
+    let flags = flags & 0xFFFFFFFF;
+    if flags > 0xF { return Ok(E_INVALIDARG); }
+    poke(record(s) + C_ERROR_FLAGS, flags | 0x100000000);
+    Ok(S_OK)
+}
+pub fn RoGetErrorReportingFlags<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let f = peek(record(s) + C_ERROR_FLAGS);
+    s.w32(to, if f == 0 { 4 } else { f & 0xFFFFFFFF })?;
+    Ok(S_OK)
+}
+pub fn GetRestrictedErrorInfo<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = current(s, 0)?;
+    SetErrorInfo(s, 0, 0)?;
+    s.w64(to, o)?;
+    Ok(if o == 0 { S_FALSE } else { S_OK })
+}
+pub fn SetRestrictedErrorInfo<S: Sys>(s: &S, error: u64) -> Answer {
+    if error == 0 { return SetErrorInfo(s, 0, 0); }
+    let o = query(s, error, IERRORINFO)?;
+    if o == 0 { return Ok(E_NOINTERFACE); }
+    SetErrorInfo(s, 0, o)?;
+    release(s, o)?;
+    Ok(S_OK)
+}
+/// The thread's error if it has this code, or a new one.
+pub fn RoGetMatchingRestrictedErrorInfo<S: Sys>(s: &S, code: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if !failed(code) { return Ok(S_FALSE); }
+    RoCaptureErrorContext(s, code)?;
+    GetRestrictedErrorInfo(s, to)
+}
+/// Partial: a reference names an error only while it is the thread's.
+pub fn RoResolveRestrictedErrorInfoReference<S: Sys>(s: &S, reference: u64, to: u64) -> Answer {
+    if reference == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = current(s, 0)?;
+    if o == 0 { return Ok(E_FAIL); }
+    if class_of(s, o)? == RESTRICTED && crate::own::same(s.wide(s.r64(o + R_REFERENCE)?)?.at, s.wide(reference)?.at, 2 * s.wide(reference)?.count + 2) { s.w64(to, o)?; return Ok(S_OK); }
+    release(s, o)?;
+    Ok(E_FAIL)
+}
+pub fn MastError_GetErrorDetails<S: Sys>(s: &S, o: u64, text: u64, code: u64, restricted: u64, capability: u64) -> Answer {
+    if text == 0 || code == 0 || restricted == 0 || capability == 0 { return Ok(E_INVALIDARG); }
+    let c = s.r32(o + R_CODE)?;
+    s.w32(code, c)?;
+    s.w64(capability, 0)?;
+    s.w64(restricted, 0)?;
+    let general = system_text(s, c)?;
+    s.w64(text, general)?;
+    give_field(s, o, R_TEXT, restricted)
+}
+pub fn MastError_GetReference<S: Sys>(s: &S, o: u64, to: u64) -> Answer { give_field(s, o, R_REFERENCE, to) }
+pub fn MastError_GetLanguageException<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let e = s.r64(whole(s, p)? + R_EXCEPTION)?;
+    add_ref(s, e)?;
+    s.w64(to, e)?;
+    Ok(if e == 0 { S_FALSE } else { S_OK })
+}

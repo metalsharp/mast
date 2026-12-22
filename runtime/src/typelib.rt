@@ -1,0 +1,901 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Type libraries: what one has, ITypeLib2 and ICreateTypeLib2, and ICreateTypeInfo2. `typeinfo` has the methods that
+//! read a type.
+//!
+//! A library is in memory alone, made through these interfaces or by CreateDispTypeInfo. Partial: there is no public
+//! specification of the format of .tlb files, so none is read or written: LoadTypeLib fails as for a file that isn't
+//! a library, and SaveAllChanges as for one that can't be written. The registry's side of registration is there.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::ole::{SysAllocString, SysFreeString};
+use crate::own::{Buffer, Wide, ascii, give_back, keep};
+use crate::state::*;
+use crate::variant::{self, VariantClear, VariantCopy, bstr_text, new_bstr};
+
+pub const NOT_FOUND: u64 = 0x8002802B;
+const NAME_CONFLICT: u64 = 0x8002802D;
+const NOT_REGISTERED: u64 = 0x8002801D;
+const NO_REGISTRY: u64 = 0x8002801C;
+const CANT_LOAD: u64 = 0x80029C4A;
+const IO_ERROR: u64 = 0x80028CA2;
+const WRONG_KIND: u64 = 0x8002802A;
+
+// TKIND_.
+pub const ENUM_TYPE: u64 = 0;
+pub const RECORD_TYPE: u64 = 1;
+pub const MODULE: u64 = 2;
+pub const INTERFACE: u64 = 3;
+pub const DISPATCH_TYPE: u64 = 4;
+pub const COCLASS: u64 = 5;
+pub const ALIAS: u64 = 6;
+pub const UNION: u64 = 7;
+// VT_ of a TYPEDESC alone.
+pub const PTR: u64 = 26;
+pub const SAFE: u64 = 27;
+pub const CARRAY: u64 = 28;
+pub const USER: u64 = 29;
+
+pub const LIB_METHODS: [&[u8]; 14] = [
+    b"MastTypeLib_GetTypeInfoCount", b"MastTypeLib_GetTypeInfo", b"MastTypeLib_GetTypeInfoType", b"MastTypeLib_GetTypeInfoOfGuid",
+    b"MastTypeLib_GetLibAttr", b"MastTypeLib_GetTypeComp", b"MastTypeLib_GetDocumentation", b"MastTypeLib_IsName", b"MastTypeLib_FindName",
+    b"MastTypeLib_ReleaseTLibAttr", b"MastTypeLib_GetCustData", b"MastTypeLib_GetLibStatistics", b"MastTypeLib_GetDocumentation2",
+    b"MastTypeLib_GetAllCustData",
+];
+pub const CREATE_LIB_METHODS: [&[u8]; 14] = [
+    b"MastLibMaker_CreateTypeInfo", b"MastLibMaker_SetName", b"MastLibMaker_SetVersion", b"MastLibMaker_SetGuid", b"MastLibMaker_SetDocString",
+    b"MastLibMaker_SetHelpFileName", b"MastLibMaker_SetHelpContext", b"MastLibMaker_SetLcid", b"MastLibMaker_SetLibFlags",
+    b"MastLibMaker_SaveAllChanges", b"MastLibMaker_DeleteTypeInfo", b"MastLibMaker_SetCustData", b"MastLibMaker_SetHelpStringContext",
+    b"MastLibMaker_SetHelpStringDll",
+];
+pub const CREATE_INFO_METHODS: [&[u8]; 38] = [
+    b"MastInfoMaker_SetGuid", b"MastInfoMaker_SetTypeFlags", b"MastInfoMaker_SetDocString", b"MastInfoMaker_SetHelpContext", b"MastInfoMaker_SetVersion",
+    b"MastInfoMaker_AddRefTypeInfo", b"MastInfoMaker_AddFuncDesc", b"MastInfoMaker_AddImplType", b"MastInfoMaker_SetImplTypeFlags",
+    b"MastInfoMaker_SetAlignment", b"MastInfoMaker_SetSchema", b"MastInfoMaker_AddVarDesc", b"MastInfoMaker_SetFuncAndParamNames",
+    b"MastInfoMaker_SetVarName", b"MastInfoMaker_SetTypeDescAlias", b"MastInfoMaker_DefineFuncAsDllEntry", b"MastInfoMaker_SetFuncDocString",
+    b"MastInfoMaker_SetVarDocString", b"MastInfoMaker_SetFuncHelpContext", b"MastInfoMaker_SetVarHelpContext", b"MastInfoMaker_SetMops",
+    b"MastInfoMaker_SetTypeIdldesc", b"MastInfoMaker_LayOut", b"MastInfoMaker_DeleteFuncDesc", b"MastInfoMaker_DeleteFuncDescByMemId",
+    b"MastInfoMaker_DeleteVarDesc", b"MastInfoMaker_DeleteVarDescByMemId", b"MastInfoMaker_DeleteImplType", b"MastInfoMaker_SetCustData",
+    b"MastInfoMaker_SetFuncCustData", b"MastInfoMaker_SetParamCustData", b"MastInfoMaker_SetVarCustData", b"MastInfoMaker_SetImplTypeCustData",
+    b"MastInfoMaker_SetHelpStringContext", b"MastInfoMaker_SetFuncHelpStringContext", b"MastInfoMaker_SetVarHelpStringContext",
+    b"MastInfoMaker_Invalidate", b"MastInfoMaker_SetName",
+];
+
+/// ICreateTypeLib2 and ICreateTypeInfo2 are at 16 of their objects.
+pub const LIB_PART: u64 = 16;
+pub const INFO_PART: u64 = 16;
+/// Of a library's object: what it has. Of a type's: its library's object, with a reference, and the type.
+pub const L_RECORD: u64 = 24;
+pub const I_LIB: u64 = 24;
+pub const I_TYPE: u64 = 32;
+
+// What is here is in the runtime's memory; its texts are BSTRs, and its FUNCDESCs and VARDESCs blocks of the guest's.
+
+// Of a library and a type, the first fields alike.
+pub const X_NAME: u64 = 0;
+pub const X_DOC: u64 = 8;
+pub const X_HELP: u64 = 16;
+pub const X_GUID: u64 = 24;
+/// The major version, and the minor above it.
+pub const X_VERSION: u64 = 40;
+pub const X_FLAGS: u64 = 48;
+pub const X_CUSTOM: u64 = 56;
+pub const X_STRING_HELP: u64 = 64;
+// A library.
+const L_FILE: u64 = 72;
+const L_DLL: u64 = 80;
+pub const L_LCID: u64 = 88;
+const L_SYSTEM: u64 = 96;
+pub const L_FIRST: u64 = 104;
+const L_COUNT: u64 = 112;
+const L_SIZE: u64 = 120;
+// A type.
+pub const T_NEXT: u64 = 72;
+pub const T_INDEX: u64 = 80;
+pub const T_KIND: u64 = 88;
+pub const T_ALIGN: u64 = 96;
+pub const T_BYTES: u64 = 104;
+pub const T_TABLE: u64 = 112;
+/// Its functions, variables, the types that it implements, and those that it refers to: lists.
+pub const T_FUNCTIONS: u64 = 120;
+pub const T_VARIABLES: u64 = 128;
+pub const T_BASES: u64 = 136;
+const T_REFERENCES: u64 = 144;
+pub const T_ALIAS: u64 = 152;
+const T_SIZE: u64 = 160;
+// A function or a variable: its FUNCDESC or VARDESC, the names of it and its parameters, how many those are, its
+// text, its help, its own data, and the DLL and entry of a module's.
+pub const M_NEXT: u64 = 0;
+pub const M_DESC: u64 = 8;
+pub const M_NAMES: u64 = 16;
+pub const M_COUNT: u64 = 24;
+pub const M_DOC: u64 = 32;
+pub const M_HELP: u64 = 40;
+pub const M_CUSTOM: u64 = 48;
+pub const M_DLL: u64 = 56;
+pub const M_ENTRY: u64 = 64;
+pub const M_ORDINAL: u64 = 72;
+pub const M_MOPS: u64 = 80;
+pub const M_STRING_HELP: u64 = 88;
+const M_SIZE: u64 = 96;
+// One of the implemented types, and one of those referred to: a type of the same library, or someone's ITypeInfo.
+pub const B_REFERENCE: u64 = 8;
+pub const B_FLAGS: u64 = 16;
+pub const B_CUSTOM: u64 = 48;
+const B_SIZE: u64 = 56;
+const R_TYPE: u64 = 8;
+const R_INFO: u64 = 16;
+const R_SIZE: u64 = 24;
+// A value of someone's own: its GUID, the parameter that it is of, and the VARIANT.
+const C_GUID: u64 = 8;
+const C_PARAMETER: u64 = 24;
+const C_VALUE: u64 = 32;
+const C_SIZE: u64 = 40;
+
+// Lists, whose links are first in each.
+
+pub fn nth(list: u64, i: u64) -> u64 { let (mut n, mut k) = (peek(list), 0u64); while n != 0 && k < i { n = peek(n); k += 1; } n }
+pub fn length(list: u64) -> u64 { let (mut n, mut k) = (peek(list), 0u64); while n != 0 { n = peek(n); k += 1; } k }
+/// Puts one in at a place, which may be the end; false for one after that.
+fn insert(list: u64, i: u64, n: u64) -> bool {
+    let (mut at, mut k) = (list, 0u64);
+    while k < i { if peek(at) == 0 { return false; } at = peek(at); k += 1; }
+    poke(n, peek(at));
+    poke(at, n);
+    true
+}
+fn take_out(list: u64, n: u64) { let mut at = list; while peek(at) != 0 && peek(at) != n { at = peek(at); } if peek(at) == n { poke(at, peek(n)); } }
+
+/// Replaces a BSTR of a record by a copy of a text of the program's.
+fn set_text<S: Sys>(s: &S, at: u64, text: u64) -> Answer {
+    let new = SysAllocString(s, text)?;
+    SysFreeString(s, peek(at))?;
+    poke(at, new);
+    Ok(if new == 0 && text != 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// Gives a copy of a BSTR of a record's, if it is wanted.
+pub fn give_text<S: Sys>(s: &S, b: u64, to: u64) -> Result<(), Fault> { if to == 0 { return Ok(()); } let c = if b == 0 { 0 } else { new_bstr(s, bstr_text(s, b)?)? }; s.w64(to, c) }
+
+// Descriptions of types, in one block with all that they point to.
+
+/// What a TYPEDESC needs beside its own 16 bytes.
+fn type_room<S: Sys>(s: &S, d: u64) -> Answer {
+    let kind = s.r16(d + 8)?;
+    if kind == PTR || kind == SAFE { return Ok(16 + type_room(s, s.r64(d)?)?); }
+    if kind == CARRAY { let a = s.r64(d)?; return Ok(round_up(20 + 8 * s.r16(a + 16)?, 8) + type_room(s, a)?); }
+    Ok(0)
+}
+/// Copies a TYPEDESC, and what it points to from `*free` on.
+fn copy_type<S: Sys>(s: &S, d: u64, to: u64, free: &mut u64) -> Result<(), Fault> {
+    let kind = s.r16(d + 8)?;
+    s.give(to, s.span(d, 16, READ)?, 16)?;
+    if kind == PTR || kind == SAFE {
+        let at = *free;
+        *free += 16;
+        s.w64(to, at)?;
+        return copy_type(s, s.r64(d)?, at, free);
+    }
+    if kind == CARRAY {
+        let (a, at) = (s.r64(d)?, *free);
+        let size = 20 + 8 * s.r16(a + 16)?;
+        *free += round_up(size, 8);
+        s.give(at, s.span(a, size, READ)?, size)?;
+        s.w64(to, at)?;
+        return copy_type(s, a, at, free);
+    }
+    Ok(())
+}
+/// The same of an ELEMDESC with a parameter's default value.
+fn element_room<S: Sys>(s: &S, e: u64) -> Answer { Ok(type_room(s, e)? + if s.r16(e + 24)? & 0x20 != 0 { 32 } else { 0 }) }
+/// `own` makes a default value a copy; otherwise it stays the type's.
+fn copy_element<S: Sys>(s: &S, e: u64, to: u64, free: &mut u64, own: bool) -> Result<(), Fault> {
+    s.give(to + 16, s.span(e + 16, 16, READ)?, 16)?;
+    copy_type(s, e, to, free)?;
+    if s.r16(e + 24)? & 0x20 == 0 { return Ok(()); }
+    let (from, at) = (s.r64(e + 16)?, *free);
+    *free += 32;
+    s.w64(to + 16, at)?;
+    s.w64(at, 32)?;
+    if own { s.clear(at + 8, 24)?; VariantCopy(s, at + 8, from + 8)?; } else { s.give(at + 8, s.span(from + 8, 24, READ)?, 24)?; }
+    Ok(())
+}
+// FUNCDESC: 88 bytes, its scodes at 8, parameters at 16, how many of them at 36, of scodes at 40, and the result at 48.
+pub fn copy_function<S: Sys>(s: &S, f: u64, own: bool) -> Answer {
+    let (count, codes) = (s.r16(f + 36)?, if s.r64(f + 8)? == 0 { 0 } else { s.r16(f + 42)? & 0x7FFF });
+    let list = s.r64(f + 16)?;
+    let mut size = 88 + 32 * count + round_up(4 * codes, 8) + element_room(s, f + 48)?;
+    for i in 0..count { size += element_room(s, list + 32 * i)?; }
+    let to = room(s, size);
+    if to == 0 { return Ok(0); }
+    s.give(to, s.span(f, 88, READ)?, 88)?;
+    let mut free = to + 88 + 32 * count;
+    copy_element(s, f + 48, to + 48, &mut free, own)?;
+    for i in 0..count { copy_element(s, list + 32 * i, to + 88 + 32 * i, &mut free, own)?; }
+    s.w64(to + 16, if count == 0 { 0 } else { to + 88 })?;
+    s.w64(to + 8, if codes == 0 { 0 } else { free })?;
+    if codes != 0 { s.give(free, s.span(s.r64(f + 8)?, 4 * codes, READ)?, 4 * codes)?; }
+    Ok(to)
+}
+/// VARDESC: 64 bytes, a constant's value at 16, its type at 24, and what it is at 60, 2 for a constant.
+pub fn copy_variable<S: Sys>(s: &S, v: u64, own: bool) -> Answer {
+    let constant = s.r32(v + 60)? == 2;
+    let size = 64 + element_room(s, v + 24)? + if constant { 24 } else { 0 };
+    let to = room(s, size);
+    if to == 0 { return Ok(0); }
+    s.give(to, s.span(v, 64, READ)?, 64)?;
+    s.w64(to + 8, 0)?;
+    let mut free = to + 64;
+    copy_element(s, v + 24, to + 24, &mut free, own)?;
+    if constant {
+        let from = s.r64(v + 16)?;
+        s.w64(to + 16, free)?;
+        if own { s.clear(free, 24)?; VariantCopy(s, free, from)?; } else { s.give(free, s.span(from, 24, READ)?, 24)?; }
+    }
+    Ok(to)
+}
+fn clear_element<S: Sys>(s: &S, e: u64) -> Result<(), Fault> { if s.r16(e + 24)? & 0x20 != 0 { VariantClear(s, s.r64(e + 16)? + 8)?; } Ok(()) }
+
+fn drop_custom<S: Sys>(s: &S, list: u64) -> Result<(), Fault> { while peek(list) != 0 { let c = peek(list); poke(list, peek(c)); VariantClear(s, peek(c + C_VALUE))?; free(s, peek(c + C_VALUE)); give_back(c); } Ok(()) }
+fn drop_member<S: Sys>(s: &S, m: u64, function: bool) -> Result<(), Fault> {
+    let d = peek(m + M_DESC);
+    if function { clear_element(s, d + 48)?; for i in 0..s.r16(d + 36)? { clear_element(s, s.r64(d + 16)? + 32 * i)?; } }
+    else if s.r32(d + 60)? == 2 { VariantClear(s, s.r64(d + 16)?)?; }
+    free(s, d);
+    for i in 0..peek(m + M_COUNT) { SysFreeString(s, peek(peek(m + M_NAMES) + 8 * i))?; }
+    if peek(m + M_NAMES) != 0 { give_back(peek(m + M_NAMES)); }
+    for f in [M_DOC, M_DLL, M_ENTRY, M_MOPS].iter() { SysFreeString(s, peek(m + *f))?; }
+    drop_custom(s, m + M_CUSTOM)?;
+    give_back(m);
+    Ok(())
+}
+fn drop_type<S: Sys>(s: &S, t: u64) -> Result<(), Fault> {
+    while peek(t + T_FUNCTIONS) != 0 { let m = peek(t + T_FUNCTIONS); poke(t + T_FUNCTIONS, peek(m)); drop_member(s, m, true)?; }
+    while peek(t + T_VARIABLES) != 0 { let m = peek(t + T_VARIABLES); poke(t + T_VARIABLES, peek(m)); drop_member(s, m, false)?; }
+    while peek(t + T_BASES) != 0 { let b = peek(t + T_BASES); poke(t + T_BASES, peek(b)); drop_custom(s, b + B_CUSTOM)?; give_back(b); }
+    while peek(t + T_REFERENCES) != 0 { let r = peek(t + T_REFERENCES); poke(t + T_REFERENCES, peek(r)); let i = peek(r + R_INFO); give_back(r); release(s, i)?; }
+    SysFreeString(s, peek(t + X_NAME))?;
+    SysFreeString(s, peek(t + X_DOC))?;
+    drop_custom(s, t + X_CUSTOM)?;
+    free(s, peek(t + T_ALIAS));
+    give_back(t);
+    Ok(())
+}
+pub fn lib_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let l = s.r64(o + L_RECORD)?;
+    while peek(l + L_FIRST) != 0 { let t = peek(l + L_FIRST); poke(l + L_FIRST, peek(t + T_NEXT)); drop_type(s, t)?; }
+    for f in [X_NAME, X_DOC, L_FILE, L_DLL].iter() { SysFreeString(s, peek(l + *f))?; }
+    drop_custom(s, l + X_CUSTOM)?;
+    give_back(l);
+    Ok(())
+}
+pub fn info_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let l = s.r64(o + I_LIB)?; release(s, l)?; Ok(()) }
+
+// Making them.
+
+pub fn new_library<S: Sys>(s: &S, system: u64) -> u64 {
+    let o = new(s, TYPE_LIB, 32);
+    if o == 0 { return 0; }
+    give_part(s, o, TYPE_LIB_CREATE);
+    let l = keep(L_SIZE);
+    poke(l + L_SYSTEM, system & 0xFFFFFFFF);
+    poke(o + L_RECORD, l);
+    o
+}
+fn create<S: Sys>(s: &S, system: u64, path: u64, to: u64) -> Answer {
+    if path == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    s.wide(path)?;
+    let o = new_library(s, system);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, o + LIB_PART)?;
+    Ok(S_OK)
+}
+/// Partial: SaveAllChanges doesn't write the file.
+pub fn CreateTypeLib2<S: Sys>(s: &S, system: u64, path: u64, to: u64) -> Answer { create(s, system, path, to) }
+/// Partial: as CreateTypeLib2.
+pub fn CreateTypeLib<S: Sys>(s: &S, system: u64, path: u64, to: u64) -> Answer { create(s, system, path, to) }
+
+/// A new object for a type, which holds its library.
+pub fn info_for<S: Sys>(s: &S, lib: u64, t: u64) -> Answer {
+    let o = new(s, TYPE_INFO, 40);
+    if o == 0 { return Ok(0); }
+    give_part(s, o, TYPE_INFO_CREATE);
+    add_ref(s, lib)?;
+    s.w64(o + I_LIB, lib)?;
+    s.w64(o + I_TYPE, t)?;
+    Ok(o)
+}
+/// A new type at the end of a library, with a BSTR for its name, which it takes.
+pub fn new_type(l: u64, name: u64, kind: u64) -> u64 {
+    let t = keep(T_SIZE);
+    poke(t + X_NAME, name);
+    poke(t + T_KIND, kind);
+    poke(t + T_ALIGN, 8);
+    poke(t + T_BYTES, match kind { ENUM_TYPE => 4, INTERFACE | DISPATCH_TYPE | COCLASS => 8, _ => 0 });
+    poke(t + T_INDEX, peek(l + L_COUNT));
+    poke(l + L_COUNT, peek(l + L_COUNT) + 1);
+    let mut at = l + L_FIRST;
+    while peek(at) != 0 { at = peek(at) + T_NEXT; }
+    poke(at, t);
+    t
+}
+fn library<S: Sys>(s: &S, o: u64) -> Answer { s.r64(o + L_RECORD) }
+fn made<S: Sys>(s: &S, part: u64) -> Answer { s.r64(part - LIB_PART + L_RECORD) }
+fn type_at(l: u64, i: u64) -> u64 { let (mut t, mut k) = (peek(l + L_FIRST), 0u64); while t != 0 && k < i { t = peek(t + T_NEXT); k += 1; } t }
+fn type_named<S: Sys>(s: &S, l: u64, w: Wide) -> Answer { let mut t = peek(l + L_FIRST); while t != 0 && !crate::text::same(bstr_text(s, peek(t + X_NAME))?, w) { t = peek(t + T_NEXT); } Ok(t) }
+
+pub fn MastLibMaker_CreateTypeInfo<S: Sys>(s: &S, part: u64, name: u64, kind: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 || kind & 0xFFFFFFFF > UNION { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let l = made(s, part)?;
+    if type_named(s, l, s.wide(name)?)? != 0 { return Ok(NAME_CONFLICT); }
+    let t = new_type(l, SysAllocString(s, name)?, kind & 0xFFFFFFFF);
+    let o = info_for(s, part - LIB_PART, t)?;
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, o + INFO_PART)?;
+    Ok(S_OK)
+}
+pub fn MastLibMaker_SetName<S: Sys>(s: &S, part: u64, name: u64) -> Answer { set_text(s, made(s, part)? + X_NAME, name) }
+pub fn MastLibMaker_SetVersion<S: Sys>(s: &S, part: u64, major: u64, minor: u64) -> Answer { poke(made(s, part)? + X_VERSION, major & 0xFFFF | (minor & 0xFFFF) << 16); Ok(S_OK) }
+fn set_guid<S: Sys>(s: &S, record: u64, from: u64) -> Answer { let g = guid(s, from)?; poke(record + X_GUID, g.0); poke(record + X_GUID + 8, g.1); Ok(S_OK) }
+pub fn MastLibMaker_SetGuid<S: Sys>(s: &S, part: u64, class: u64) -> Answer { let l = made(s, part)?; set_guid(s, l, class) }
+pub fn MastLibMaker_SetDocString<S: Sys>(s: &S, part: u64, text: u64) -> Answer { set_text(s, made(s, part)? + X_DOC, text) }
+pub fn MastLibMaker_SetHelpFileName<S: Sys>(s: &S, part: u64, text: u64) -> Answer { set_text(s, made(s, part)? + L_FILE, text) }
+pub fn MastLibMaker_SetHelpContext<S: Sys>(s: &S, part: u64, number: u64) -> Answer { poke(made(s, part)? + X_HELP, number & 0xFFFFFFFF); Ok(S_OK) }
+pub fn MastLibMaker_SetLcid<S: Sys>(s: &S, part: u64, locale: u64) -> Answer { poke(made(s, part)? + L_LCID, locale & 0xFFFFFFFF); Ok(S_OK) }
+pub fn MastLibMaker_SetLibFlags<S: Sys>(s: &S, part: u64, flags: u64) -> Answer { poke(made(s, part)? + X_FLAGS, flags & 0xFFFF); Ok(S_OK) }
+/// Partial: nothing is written, see the head of the file.
+pub fn MastLibMaker_SaveAllChanges<S: Sys>(_s: &S, _part: u64) -> Answer { Ok(IO_ERROR) }
+/// Partial: a type that someone has an object of, or that another refers to, stays in memory until the library goes.
+pub fn MastLibMaker_DeleteTypeInfo<S: Sys>(s: &S, part: u64, name: u64) -> Answer {
+    let l = made(s, part)?;
+    let t = type_named(s, l, s.wide(name)?)?;
+    if t == 0 { return Ok(NOT_FOUND); }
+    // It loses its name, by which it is found.
+    SysFreeString(s, peek(t + X_NAME))?;
+    poke(t + X_NAME, 0);
+    Ok(S_OK)
+}
+pub fn MastLibMaker_SetCustData<S: Sys>(s: &S, part: u64, id: u64, value: u64) -> Answer { let l = made(s, part)?; set_custom(s, l + X_CUSTOM, 0, id, value) }
+pub fn MastLibMaker_SetHelpStringContext<S: Sys>(s: &S, part: u64, number: u64) -> Answer { poke(made(s, part)? + X_STRING_HELP, number & 0xFFFFFFFF); Ok(S_OK) }
+pub fn MastLibMaker_SetHelpStringDll<S: Sys>(s: &S, part: u64, text: u64) -> Answer { set_text(s, made(s, part)? + L_DLL, text) }
+
+// Data of someone's own.
+
+fn set_custom<S: Sys>(s: &S, list: u64, parameter: u64, id: u64, value: u64) -> Answer {
+    if id == 0 || value == 0 { return Ok(E_INVALIDARG); }
+    let g = guid(s, id)?;
+    let mut c = peek(list);
+    while c != 0 && ((peek(c + C_GUID), peek(c + C_GUID + 8)) != g || peek(c + C_PARAMETER) != parameter) { c = peek(c); }
+    if c == 0 {
+        let v = room(s, 24);
+        if v == 0 { return Ok(E_OUTOFMEMORY); }
+        s.clear(v, 24)?;
+        c = keep(C_SIZE);
+        poke(c + C_GUID, g.0);
+        poke(c + C_GUID + 8, g.1);
+        poke(c + C_PARAMETER, parameter);
+        poke(c + C_VALUE, v);
+        insert(list, length(list), c);
+    }
+    VariantCopy(s, peek(c + C_VALUE), value)
+}
+/// The value for a GUID, or VT_EMPTY.
+pub fn get_custom<S: Sys>(s: &S, list: u64, parameter: u64, id: u64, to: u64) -> Answer {
+    if id == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 24)?;
+    let g = guid(s, id)?;
+    let mut c = peek(list);
+    while c != 0 && ((peek(c + C_GUID), peek(c + C_GUID + 8)) != g || peek(c + C_PARAMETER) != parameter) { c = peek(c); }
+    if c == 0 { Ok(S_OK) } else { VariantCopy(s, to, peek(c + C_VALUE)) }
+}
+/// A CUSTDATA of all: how many, and a list of CUSTDATAITEMs of 40 bytes that ClearCustData frees.
+pub fn all_custom<S: Sys>(s: &S, list: u64, parameter: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 16)?;
+    let mut count = 0u64;
+    let mut c = peek(list);
+    while c != 0 { if peek(c + C_PARAMETER) == parameter { count += 1; } c = peek(c); }
+    if count == 0 { return Ok(S_OK); }
+    let at = room(s, 40 * count);
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(at, 40 * count)?;
+    let mut i = 0u64;
+    c = peek(list);
+    while c != 0 {
+        if peek(c + C_PARAMETER) == parameter { put_guid(s, at + 40 * i, (peek(c + C_GUID), peek(c + C_GUID + 8)))?; VariantCopy(s, at + 40 * i + 16, peek(c + C_VALUE))?; i += 1; }
+        c = peek(c);
+    }
+    s.w32(to, count)?;
+    s.w64(to + 8, at)?;
+    Ok(S_OK)
+}
+pub fn ClearCustData<S: Sys>(s: &S, data: u64) -> Answer {
+    if data == 0 { return Ok(0); }
+    let (count, list) = (s.r32(data)?, s.r64(data + 8)?);
+    if list != 0 { for i in 0..count { VariantClear(s, list + 40 * i + 16)?; } free(s, list); }
+    s.clear(data, 16)?;
+    Ok(0)
+}
+
+// ITypeLib2.
+
+pub fn MastTypeLib_GetTypeInfoCount<S: Sys>(s: &S, o: u64) -> Answer { Ok(peek(library(s, o)? + L_COUNT)) }
+fn give_info<S: Sys>(s: &S, lib: u64, t: u64, to: u64) -> Answer { let i = info_for(s, lib, t)?; s.w64(to, i)?; Ok(if i == 0 { E_OUTOFMEMORY } else { S_OK }) }
+pub fn MastTypeLib_GetTypeInfo<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let t = type_at(library(s, o)?, i & 0xFFFFFFFF);
+    if t == 0 { Ok(NOT_FOUND) } else { give_info(s, o, t, to) }
+}
+pub fn MastTypeLib_GetTypeInfoType<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let t = type_at(library(s, o)?, i & 0xFFFFFFFF);
+    if t == 0 { return Ok(NOT_FOUND); }
+    s.w32(to, peek(t + T_KIND))?;
+    Ok(S_OK)
+}
+pub fn MastTypeLib_GetTypeInfoOfGuid<S: Sys>(s: &S, o: u64, class: u64, to: u64) -> Answer {
+    if to == 0 || class == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let g = guid(s, class)?;
+    let mut t = peek(library(s, o)? + L_FIRST);
+    while t != 0 && (peek(t + X_GUID), peek(t + X_GUID + 8)) != g { t = peek(t + T_NEXT); }
+    if t == 0 { Ok(NOT_FOUND) } else { give_info(s, o, t, to) }
+}
+/// A TLIBATTR, which ReleaseTLibAttr frees.
+pub fn MastTypeLib_GetLibAttr<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let l = library(s, o)?;
+    let a = room(s, 32);
+    s.w64(to, a)?;
+    if a == 0 { return Ok(E_OUTOFMEMORY); }
+    put_guid(s, a, (peek(l + X_GUID), peek(l + X_GUID + 8)))?;
+    s.w32(a + 16, peek(l + L_LCID))?;
+    s.w32(a + 20, peek(l + L_SYSTEM))?;
+    s.w32(a + 24, peek(l + X_VERSION))?;
+    s.w32(a + 28, peek(l + X_FLAGS))?;
+    Ok(S_OK)
+}
+pub fn MastTypeLib_ReleaseTLibAttr<S: Sys>(s: &S, _o: u64, data: u64) -> Answer { free(s, data); Ok(0) }
+pub fn MastTypeLib_GetTypeComp<S: Sys>(s: &S, o: u64, to: u64) -> Answer { crate::typeinfo::give_comp(s, o, true, to) }
+/// The library's own for -1.
+pub fn MastTypeLib_GetDocumentation<S: Sys>(s: &S, o: u64, i: u64, name: u64, doc: u64, help: u64, file: u64) -> Answer {
+    let l = library(s, o)?;
+    let i = i & 0xFFFFFFFF;
+    let x = if i == 0xFFFFFFFF { l } else { type_at(l, i) };
+    if x == 0 { return Ok(NOT_FOUND); }
+    give_text(s, peek(x + X_NAME), name)?;
+    give_text(s, peek(x + X_DOC), doc)?;
+    s.want32(help, peek(x + X_HELP))?;
+    give_text(s, peek(l + L_FILE), file)?;
+    Ok(S_OK)
+}
+pub fn help_file<S: Sys>(s: &S, lib: u64) -> Answer { Ok(peek(library(s, lib)? + L_FILE)) }
+pub fn MastTypeLib_GetDocumentation2<S: Sys>(s: &S, o: u64, i: u64, _locale: u64, text: u64, number: u64, dll: u64) -> Answer {
+    let l = library(s, o)?;
+    let i = i & 0xFFFFFFFF;
+    let x = if i == 0xFFFFFFFF { l } else { type_at(l, i) };
+    if x == 0 { return Ok(NOT_FOUND); }
+    give_text(s, peek(x + X_DOC), text)?;
+    s.want32(number, peek(x + X_STRING_HELP))?;
+    give_text(s, peek(l + L_DLL), dll)?;
+    Ok(S_OK)
+}
+/// The member of a type with a name, and its number; the type's own name has none.
+fn member_named<S: Sys>(s: &S, t: u64, w: Wide) -> Result<Option<u64>, Fault> {
+    if crate::text::same(bstr_text(s, peek(t + X_NAME))?, w) { return Ok(Some(0xFFFFFFFF)); }
+    for list in [T_FUNCTIONS, T_VARIABLES].iter() {
+        let mut m = peek(t + *list);
+        while m != 0 { if peek(m + M_COUNT) != 0 && crate::text::same(bstr_text(s, peek(peek(m + M_NAMES)))?, w) { return Ok(Some(s.r32(peek(m + M_DESC))?)); } m = peek(m); }
+    }
+    Ok(None)
+}
+pub fn MastTypeLib_IsName<S: Sys>(s: &S, o: u64, name: u64, _hash: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(name)?;
+    let mut t = peek(library(s, o)? + L_FIRST);
+    while t != 0 && member_named(s, t, w)?.is_none() { t = peek(t + T_NEXT); }
+    s.w32(to, if t != 0 { 1 } else { 0 })?;
+    Ok(S_OK)
+}
+pub fn MastTypeLib_FindName<S: Sys>(s: &S, o: u64, name: u64, _hash: u64, infos: u64, ids: u64, count: u64) -> Answer {
+    if name == 0 || infos == 0 || ids == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    let (w, limit) = (s.wide(name)?, s.r16(count)?);
+    let mut n = 0u64;
+    let mut t = peek(library(s, o)? + L_FIRST);
+    while t != 0 && n < limit {
+        if let Some(id) = member_named(s, t, w)? { let i = info_for(s, o, t)?; s.w64(infos + 8 * n, i)?; s.w32(ids + 4 * n, id)?; n += 1; }
+        t = peek(t + T_NEXT);
+    }
+    s.w16(count, n)?;
+    Ok(S_OK)
+}
+pub fn MastTypeLib_GetCustData<S: Sys>(s: &S, o: u64, id: u64, to: u64) -> Answer { let l = library(s, o)?; get_custom(s, l + X_CUSTOM, 0, id, to) }
+pub fn MastTypeLib_GetAllCustData<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let l = library(s, o)?; all_custom(s, l + X_CUSTOM, 0, to) }
+/// How many names there are, and their characters.
+pub fn MastTypeLib_GetLibStatistics<S: Sys>(s: &S, o: u64, names: u64, characters: u64) -> Answer {
+    if names == 0 { return Ok(E_INVALIDARG); }
+    let (mut n, mut c) = (0u64, 0u64);
+    let mut t = peek(library(s, o)? + L_FIRST);
+    while t != 0 {
+        n += 1;
+        c += bstr_text(s, peek(t + X_NAME))?.count;
+        for list in [T_FUNCTIONS, T_VARIABLES].iter() {
+            let mut m = peek(t + *list);
+            while m != 0 { for i in 0..peek(m + M_COUNT) { n += 1; c += bstr_text(s, peek(peek(m + M_NAMES) + 8 * i))?.count; } m = peek(m); }
+        }
+        t = peek(t + T_NEXT);
+    }
+    s.w32(names, n)?;
+    s.want32(characters, c)?;
+    Ok(S_OK)
+}
+
+// ICreateTypeInfo2.
+
+fn of_maker<S: Sys>(s: &S, part: u64) -> Answer { s.r64(part - INFO_PART + I_TYPE) }
+pub fn MastInfoMaker_SetGuid<S: Sys>(s: &S, part: u64, class: u64) -> Answer { let t = of_maker(s, part)?; set_guid(s, t, class) }
+pub fn MastInfoMaker_SetTypeFlags<S: Sys>(s: &S, part: u64, flags: u64) -> Answer { poke(of_maker(s, part)? + X_FLAGS, flags & 0xFFFF); Ok(S_OK) }
+pub fn MastInfoMaker_SetDocString<S: Sys>(s: &S, part: u64, text: u64) -> Answer { set_text(s, of_maker(s, part)? + X_DOC, text) }
+pub fn MastInfoMaker_SetHelpContext<S: Sys>(s: &S, part: u64, number: u64) -> Answer { poke(of_maker(s, part)? + X_HELP, number & 0xFFFFFFFF); Ok(S_OK) }
+pub fn MastInfoMaker_SetVersion<S: Sys>(s: &S, part: u64, major: u64, minor: u64) -> Answer { poke(of_maker(s, part)? + X_VERSION, major & 0xFFFF | (minor & 0xFFFF) << 16); Ok(S_OK) }
+/// The number of a type in this one's list of references, which begins with 1.
+pub fn MastInfoMaker_AddRefTypeInfo<S: Sys>(s: &S, part: u64, info: u64, to: u64) -> Answer {
+    if info == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let o = part - INFO_PART;
+    let t = s.r64(o + I_TYPE)?;
+    // One of the same library is remembered by its record: a reference would hold the library by itself.
+    let own = class_of(s, info)? == TYPE_INFO && s.r64(info + I_LIB)? == s.r64(o + I_LIB)?;
+    let (record, other) = if own { (s.r64(info + I_TYPE)?, 0) } else { (0, info) };
+    let (mut r, mut i) = (peek(t + T_REFERENCES), 0u64);
+    while r != 0 && (peek(r + R_TYPE) != record || peek(r + R_INFO) != other) { r = peek(r); i += 1; }
+    if r == 0 {
+        r = keep(R_SIZE);
+        poke(r + R_TYPE, record);
+        poke(r + R_INFO, other);
+        add_ref(s, other)?;
+        insert(t + T_REFERENCES, i, r);
+    }
+    s.w32(to, i + 1)?;
+    Ok(S_OK)
+}
+/// The ITypeInfo of a reference, with a reference of its own, or 0.
+pub fn referred<S: Sys>(s: &S, o: u64, number: u64) -> Answer {
+    let number = number & 0xFFFFFFFF;
+    if number == 0 { return Ok(0); }
+    if class_of(s, o)? != TYPE_INFO {
+        // Someone else's ITypeInfo has its own.
+        let r = room(s, 8);
+        s.w64(r, 0)?;
+        let e = invoke(s, o, 14, &[number, r])?;
+        let i = s.r64(r)?;
+        free(s, r);
+        return Ok(if failed(e) { 0 } else { i });
+    }
+    let r = nth(s.r64(o + I_TYPE)? + T_REFERENCES, number - 1);
+    if r == 0 { return Ok(0); }
+    if peek(r + R_TYPE) != 0 { return info_for(s, s.r64(o + I_LIB)?, peek(r + R_TYPE)); }
+    let i = peek(r + R_INFO);
+    add_ref(s, i)?;
+    Ok(i)
+}
+pub fn new_member(d: u64) -> u64 { let m = keep(M_SIZE); poke(m + M_DESC, d); m }
+pub fn MastInfoMaker_AddFuncDesc<S: Sys>(s: &S, part: u64, i: u64, desc: u64) -> Answer {
+    if desc == 0 { return Ok(E_INVALIDARG); }
+    let t = of_maker(s, part)?;
+    let kind = peek(t + T_KIND);
+    if kind != INTERFACE && kind != DISPATCH_TYPE && kind != MODULE { return Ok(WRONG_KIND); }
+    let d = copy_function(s, desc, true)?;
+    if d == 0 { return Ok(E_OUTOFMEMORY); }
+    let m = new_member(d);
+    if !insert(t + T_FUNCTIONS, i & 0xFFFFFFFF, m) { drop_member(s, m, true)?; return Ok(NOT_FOUND); }
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_AddVarDesc<S: Sys>(s: &S, part: u64, i: u64, desc: u64) -> Answer {
+    if desc == 0 { return Ok(E_INVALIDARG); }
+    let t = of_maker(s, part)?;
+    let d = copy_variable(s, desc, true)?;
+    if d == 0 { return Ok(E_OUTOFMEMORY); }
+    let m = new_member(d);
+    if !insert(t + T_VARIABLES, i & 0xFFFFFFFF, m) { drop_member(s, m, false)?; return Ok(NOT_FOUND); }
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_AddImplType<S: Sys>(s: &S, part: u64, i: u64, reference: u64) -> Answer {
+    let t = of_maker(s, part)?;
+    let kind = peek(t + T_KIND);
+    if kind != INTERFACE && kind != DISPATCH_TYPE && kind != COCLASS { return Ok(WRONG_KIND); }
+    let b = keep(B_SIZE);
+    poke(b + B_REFERENCE, reference & 0xFFFFFFFF);
+    if !insert(t + T_BASES, i & 0xFFFFFFFF, b) { give_back(b); return Ok(NOT_FOUND); }
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_SetImplTypeFlags<S: Sys>(s: &S, part: u64, i: u64, flags: u64) -> Answer {
+    let b = nth(of_maker(s, part)? + T_BASES, i & 0xFFFFFFFF);
+    if b == 0 { return Ok(NOT_FOUND); }
+    poke(b + B_FLAGS, flags & 0xFFFFFFFF);
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_SetAlignment<S: Sys>(s: &S, part: u64, align: u64) -> Answer { poke(of_maker(s, part)? + T_ALIGN, most(align & 0xFFFF, 1)); Ok(S_OK) }
+pub fn MastInfoMaker_SetSchema<S: Sys>(_s: &S, _part: u64, _text: u64) -> Answer { Ok(S_OK) }
+fn function_at<S: Sys>(s: &S, part: u64, i: u64) -> Answer { Ok(nth(of_maker(s, part)? + T_FUNCTIONS, i & 0xFFFFFFFF)) }
+fn variable_at<S: Sys>(s: &S, part: u64, i: u64) -> Answer { Ok(nth(of_maker(s, part)? + T_VARIABLES, i & 0xFFFFFFFF)) }
+/// The names of a member and its parameters, copies of `count` texts whose pointers are at `names`.
+pub fn set_names<S: Sys>(s: &S, m: u64, names: u64, count: u64) -> Result<(), Fault> {
+    let list = keep(8 * most(count, 1));
+    for i in 0..count { poke(list + 8 * i, SysAllocString(s, s.r64(names + 8 * i)?)?); }
+    let (old, n) = (peek(m + M_NAMES), peek(m + M_COUNT));
+    poke(m + M_NAMES, list);
+    poke(m + M_COUNT, count);
+    for i in 0..n { SysFreeString(s, peek(old + 8 * i))?; }
+    if old != 0 { give_back(old); }
+    Ok(())
+}
+pub fn MastInfoMaker_SetFuncAndParamNames<S: Sys>(s: &S, part: u64, i: u64, names: u64, count: u64) -> Answer {
+    let m = function_at(s, part, i)?;
+    if m == 0 { return Ok(NOT_FOUND); }
+    let count = count & 0xFFFFFFFF;
+    if names == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    if count > s.r16(peek(m + M_DESC) + 36)? + 1 { return Ok(NOT_FOUND); }
+    set_names(s, m, names, count)?;
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_SetVarName<S: Sys>(s: &S, part: u64, i: u64, name: u64) -> Answer {
+    let m = variable_at(s, part, i)?;
+    if m == 0 { return Ok(NOT_FOUND); }
+    if name == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 8);
+    s.w64(r, name)?;
+    set_names(s, m, r, 1)?;
+    free(s, r);
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_SetTypeDescAlias<S: Sys>(s: &S, part: u64, desc: u64) -> Answer {
+    if desc == 0 { return Ok(E_INVALIDARG); }
+    let t = of_maker(s, part)?;
+    if peek(t + T_KIND) != ALIAS { return Ok(WRONG_KIND); }
+    let d = room(s, 16 + type_room(s, desc)?);
+    if d == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut rest = d + 16;
+    copy_type(s, desc, d, &mut rest)?;
+    free(s, peek(t + T_ALIAS));
+    poke(t + T_ALIAS, d);
+    Ok(S_OK)
+}
+/// An entry is a name, or a number below 0x10000.
+pub fn MastInfoMaker_DefineFuncAsDllEntry<S: Sys>(s: &S, part: u64, i: u64, dll: u64, entry: u64) -> Answer {
+    let m = function_at(s, part, i)?;
+    if m == 0 { return Ok(NOT_FOUND); }
+    if entry >> 16 == 0 { poke(m + M_ORDINAL, entry); set_text(s, m + M_ENTRY, 0)?; } else { set_text(s, m + M_ENTRY, entry)?; }
+    set_text(s, m + M_DLL, dll)
+}
+fn text_in<S: Sys>(s: &S, m: u64, field: u64, text: u64) -> Answer { if m == 0 { Ok(NOT_FOUND) } else { set_text(s, m + field, text) } }
+fn number_in(m: u64, field: u64, number: u64) -> Answer { if m == 0 { return Ok(NOT_FOUND); } poke(m + field, number & 0xFFFFFFFF); Ok(S_OK) }
+pub fn MastInfoMaker_SetFuncDocString<S: Sys>(s: &S, part: u64, i: u64, text: u64) -> Answer { let m = function_at(s, part, i)?; text_in(s, m, M_DOC, text) }
+pub fn MastInfoMaker_SetVarDocString<S: Sys>(s: &S, part: u64, i: u64, text: u64) -> Answer { let m = variable_at(s, part, i)?; text_in(s, m, M_DOC, text) }
+pub fn MastInfoMaker_SetFuncHelpContext<S: Sys>(s: &S, part: u64, i: u64, number: u64) -> Answer { number_in(function_at(s, part, i)?, M_HELP, number) }
+pub fn MastInfoMaker_SetVarHelpContext<S: Sys>(s: &S, part: u64, i: u64, number: u64) -> Answer { number_in(variable_at(s, part, i)?, M_HELP, number) }
+pub fn MastInfoMaker_SetMops<S: Sys>(s: &S, part: u64, i: u64, text: u64) -> Answer { let m = function_at(s, part, i)?; text_in(s, m, M_MOPS, text) }
+pub fn MastInfoMaker_SetTypeIdldesc<S: Sys>(_s: &S, _part: u64, _desc: u64) -> Answer { Ok(S_OK) }
+fn delete<S: Sys>(s: &S, part: u64, field: u64, m: u64) -> Answer {
+    if m == 0 { return Ok(NOT_FOUND); }
+    take_out(of_maker(s, part)? + field, m);
+    drop_member(s, m, field == T_FUNCTIONS)?;
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_DeleteFuncDesc<S: Sys>(s: &S, part: u64, i: u64) -> Answer { let m = function_at(s, part, i)?; delete(s, part, T_FUNCTIONS, m) }
+pub fn MastInfoMaker_DeleteVarDesc<S: Sys>(s: &S, part: u64, i: u64) -> Answer { let m = variable_at(s, part, i)?; delete(s, part, T_VARIABLES, m) }
+pub fn MastInfoMaker_DeleteFuncDescByMemId<S: Sys>(s: &S, part: u64, id: u64, kind: u64) -> Answer { let t = of_maker(s, part)?; let (m, _) = crate::typeinfo::function_of(s, t, id, kind)?; delete(s, part, T_FUNCTIONS, m) }
+pub fn MastInfoMaker_DeleteVarDescByMemId<S: Sys>(s: &S, part: u64, id: u64) -> Answer { let t = of_maker(s, part)?; let (m, _) = crate::typeinfo::variable_of(s, t, id)?; delete(s, part, T_VARIABLES, m) }
+pub fn MastInfoMaker_DeleteImplType<S: Sys>(s: &S, part: u64, i: u64) -> Answer {
+    let t = of_maker(s, part)?;
+    let b = nth(t + T_BASES, i & 0xFFFFFFFF);
+    if b == 0 { return Ok(NOT_FOUND); }
+    take_out(t + T_BASES, b);
+    drop_custom(s, b + B_CUSTOM)?;
+    give_back(b);
+    Ok(S_OK)
+}
+pub fn MastInfoMaker_SetCustData<S: Sys>(s: &S, part: u64, id: u64, value: u64) -> Answer { let t = of_maker(s, part)?; set_custom(s, t + X_CUSTOM, 0, id, value) }
+/// Data of a member; 0 for its own, and a parameter's from 1 on.
+fn custom_of<S: Sys>(s: &S, m: u64, parameter: u64, id: u64, value: u64) -> Answer { if m == 0 { Ok(NOT_FOUND) } else { set_custom(s, m + M_CUSTOM, parameter, id, value) } }
+pub fn MastInfoMaker_SetFuncCustData<S: Sys>(s: &S, part: u64, i: u64, id: u64, value: u64) -> Answer { let m = function_at(s, part, i)?; custom_of(s, m, 0, id, value) }
+pub fn MastInfoMaker_SetParamCustData<S: Sys>(s: &S, part: u64, i: u64, parameter: u64, id: u64, value: u64) -> Answer { let m = function_at(s, part, i)?; custom_of(s, m, (parameter & 0xFFFFFFFF) + 1, id, value) }
+pub fn MastInfoMaker_SetVarCustData<S: Sys>(s: &S, part: u64, i: u64, id: u64, value: u64) -> Answer { let m = variable_at(s, part, i)?; custom_of(s, m, 0, id, value) }
+pub fn MastInfoMaker_SetImplTypeCustData<S: Sys>(s: &S, part: u64, i: u64, id: u64, value: u64) -> Answer { let b = nth(of_maker(s, part)? + T_BASES, i & 0xFFFFFFFF); custom_of(s, b, 0, id, value) }
+pub fn MastInfoMaker_SetHelpStringContext<S: Sys>(s: &S, part: u64, number: u64) -> Answer { number_in(of_maker(s, part)?, X_STRING_HELP, number) }
+pub fn MastInfoMaker_SetFuncHelpStringContext<S: Sys>(s: &S, part: u64, i: u64, number: u64) -> Answer { number_in(function_at(s, part, i)?, M_STRING_HELP, number) }
+pub fn MastInfoMaker_SetVarHelpStringContext<S: Sys>(s: &S, part: u64, i: u64, number: u64) -> Answer { number_in(variable_at(s, part, i)?, M_STRING_HELP, number) }
+pub fn MastInfoMaker_Invalidate<S: Sys>(_s: &S, _part: u64) -> Answer { Ok(S_OK) }
+pub fn MastInfoMaker_SetName<S: Sys>(s: &S, part: u64, name: u64) -> Answer { if name == 0 { return Ok(E_INVALIDARG); } set_text(s, of_maker(s, part)? + X_NAME, name) }
+
+/// How large a value of a described type is, and how it is aligned.
+pub fn size_of<S: Sys>(s: &S, o: u64, d: u64) -> Result<(u64, u64), Fault> {
+    let kind = s.r16(d + 8)?;
+    if kind == CARRAY {
+        let a = s.r64(d)?;
+        let (mut size, align) = size_of(s, o, a)?;
+        for i in 0..s.r16(a + 16)? { size = size.wrapping_mul(s.r32(a + 20 + 8 * i)?) & 0xFFFFFFFF; }
+        return Ok((size, align));
+    }
+    if kind == USER {
+        let i = referred(s, o, s.r32(d)?)?;
+        if i == 0 { return Ok((0, 1)); }
+        let mut r = (8, 8);
+        if let Some(a) = crate::typeinfo::Attributes::of(s, i)? {
+            r = if a.kind == ALIAS && class_of(s, i)? == TYPE_INFO { let t = s.r64(i + I_TYPE)?; if peek(t + T_ALIAS) == 0 { (0, 1) } else { size_of(s, i, peek(t + T_ALIAS))? } } else { (a.size, most(a.align, 1)) };
+            if a.kind == INTERFACE || a.kind == DISPATCH_TYPE || a.kind == COCLASS { r = (8, 8); }
+        }
+        release(s, i)?;
+        return Ok(r);
+    }
+    let n = match kind { 24 | 0 | 1 => 0, 25 => 4, PTR | SAFE | 30 | 31 | 37 | 38 => 8, _ => variant::size_of(kind) };
+    Ok((n, if n == 24 || n == 16 { 8 } else { most(n, 1) }))
+}
+/// Numbers the members that have no number, and lays out the methods of an interface and the fields of a record.
+pub fn MastInfoMaker_LayOut<S: Sys>(s: &S, part: u64) -> Answer {
+    let o = part - INFO_PART;
+    let t = s.r64(o + I_TYPE)?;
+    let kind = peek(t + T_KIND);
+    let mut base = 0u64;
+    if kind == INTERFACE || kind == DISPATCH_TYPE {
+        let b = peek(t + T_BASES);
+        if b != 0 { let i = referred(s, o, peek(b + B_REFERENCE))?; if i != 0 { if let Some(a) = crate::typeinfo::Attributes::of(s, i)? { base = a.table; } release(s, i)?; } }
+        // A dispatch interface has IDispatch's seven methods.
+        if kind == DISPATCH_TYPE { base = 56; }
+    }
+    let (mut m, mut i, mut own) = (peek(t + T_FUNCTIONS), 0u64, 0u64);
+    while m != 0 {
+        let d = peek(m + M_DESC);
+        if s.r32(d)? == 0xFFFFFFFF { s.w32(d, 0x60000000 + base / 8 * 0x10000 + i)?; }
+        // FUNC_VIRTUAL 0 and FUNC_PUREVIRTUAL 1.
+        if s.r32(d + 24)? < 2 { s.w16(d + 40, base + 8 * own)?; own += 1; }
+        i += 1;
+        m = peek(m);
+    }
+    poke(t + T_TABLE, base + 8 * own);
+    let (mut size, mut align) = (0u64, 1u64);
+    m = peek(t + T_VARIABLES);
+    i = 0;
+    while m != 0 {
+        let d = peek(m + M_DESC);
+        if s.r32(d)? == 0xFFFFFFFF { s.w32(d, 0x40000000 + i)?; }
+        if kind == RECORD_TYPE || kind == UNION {
+            let (n, a) = size_of(s, o, d + 24)?;
+            let a = least(a, peek(t + T_ALIGN));
+            align = most(align, a);
+            let at = if kind == UNION { 0 } else { round_up(size, a) };
+            s.w32(d + 16, at)?;
+            size = most(size, at + n);
+        }
+        i += 1;
+        m = peek(m);
+    }
+    if kind == RECORD_TYPE || kind == UNION { poke(t + T_BYTES, round_up(size, align)); poke(t + T_ALIGN, align); }
+    if kind == ALIAS && peek(t + T_ALIAS) != 0 { let (n, a) = size_of(s, o, peek(t + T_ALIAS))?; poke(t + T_BYTES, n); poke(t + T_ALIGN, a); }
+    Ok(S_OK)
+}
+
+// Files and the registry.
+
+/// Partial: see the head of the file. TYPE_E_CANTLOADLIBRARY for a file that is there, STG_E_FILENOTFOUND otherwise.
+pub fn LoadTypeLibEx<S: Sys>(s: &S, path: u64, _kind: u64, to: u64) -> Answer {
+    if path == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let there = crate::k_files::GetFileAttributesW(s, path)? & 0xFFFFFFFF != 0xFFFFFFFF;
+    Ok(if there { CANT_LOAD } else { 0x80030002 })
+}
+/// Partial: as LoadTypeLibEx.
+pub fn LoadTypeLib<S: Sys>(s: &S, path: u64, to: u64) -> Answer { LoadTypeLibEx(s, path, 2, to) }
+/// "TypeLib\{...}\major.minor", with the numbers in hexadecimal.
+fn version_key<S: Sys>(s: &S, g: (u64, u64), major: u64, minor: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"TypeLib\\");
+    guid_text(&mut b, g);
+    b.unit(92);
+    small_hex(&mut b, major & 0xFFFF);
+    b.unit(46);
+    small_hex(&mut b, minor & 0xFFFF);
+    b.done()
+}
+fn small_hex<S: Sys>(b: &mut Buffer<S>, v: u64) { let mut n = 1u64; while n < 8 && v >> ((4 * n) as u32) != 0 { n += 1; } b.hex(v, n, true); }
+/// The path that the registry has for a library: of its language, of the language without its country, or of any.
+fn registered<S: Sys>(s: &S, id: u64, major: u64, minor: u64, locale: u64) -> Result<Wide, Fault> {
+    let g = guid(s, id)?;
+    let locale = locale & 0xFFFFFFFF;
+    for language in [locale, locale & 0x3FF, 0].iter() {
+        for system in [b"win64", b"win32"].iter() {
+            let mut b = Buffer::new(s);
+            b.wide(version_key(s, g, major, minor));
+            b.unit(92);
+            small_hex(&mut b, *language);
+            b.unit(92);
+            b.ascii(*system);
+            let key = crate::oleapi::class_key(s, b.done());
+            if key == 0 { continue; }
+            let v = crate::bundles::text_value(key, Wide { at: 0, count: 0 });
+            if v.count != 0 { return Ok(v); }
+        }
+    }
+    Ok(Wide { at: 0, count: 0 })
+}
+pub fn QueryPathOfRegTypeLib<S: Sys>(s: &S, id: u64, major: u64, minor: u64, locale: u64, to: u64) -> Answer {
+    if id == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = registered(s, id, major, minor, locale)?;
+    if w.count == 0 { return Ok(NOT_REGISTERED); }
+    s.w64(to, new_bstr(s, w)?)?;
+    Ok(S_OK)
+}
+/// Partial: a library that is registered isn't loaded, as LoadTypeLibEx.
+pub fn LoadRegTypeLib<S: Sys>(s: &S, id: u64, major: u64, minor: u64, locale: u64, to: u64) -> Answer {
+    if id == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = registered(s, id, major, minor, locale)?;
+    if w.count == 0 { return Ok(NOT_REGISTERED); }
+    let t = task_text(s, w);
+    let e = LoadTypeLibEx(s, t, 2, to)?;
+    free(s, t);
+    Ok(e)
+}
+fn put_value<S: Sys>(s: &S, root: &[u8], path: Wide, v: Wide) -> bool {
+    let Ok((classes, _)) = crate::registry::create(s, 0, ascii(s, root), false) else { return false; };
+    let Ok((key, _)) = crate::registry::create(s, classes, path, false) else { return false; };
+    crate::registry::set(s, key, Wide { at: 0, count: 0 }, 1, v.at, 2 * v.count + 2).is_ok()
+}
+fn register<S: Sys>(s: &S, root: &[u8], lib: u64, path: u64, folder: u64) -> Answer {
+    if lib == 0 || path == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 16);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 16)?;
+    let e = invoke(s, lib, 7, &[r])?;
+    if failed(e) { free(s, r); return Ok(e); }
+    let a = s.r64(r)?;
+    let (g, locale, version, flags) = (guid(s, a)?, s.r32(a + 16)?, s.r32(a + 24)?, s.r16(a + 28)?);
+    invoke(s, lib, 12, &[a])?;
+    invoke(s, lib, 9, &[0xFFFFFFFF, r, r + 8, 0, 0])?;
+    let (name, doc) = (s.r64(r)?, s.r64(r + 8)?);
+    free(s, r);
+    let key = version_key(s, g, version & 0xFFFF, version >> 16);
+    let title = zeroed(s, bstr_text(s, if doc != 0 { doc } else { name })?);
+    let mut good = put_value(s, root, key, title);
+    let mut b = Buffer::new(s);
+    b.wide(key);
+    b.unit(92);
+    small_hex(&mut b, locale);
+    b.ascii(b"\\win64");
+    good = good && put_value(s, root, b.done(), zeroed(s, s.wide(path)?));
+    let mut b = Buffer::new(s);
+    b.wide(key);
+    b.ascii(b"\\FLAGS");
+    let mut n = Buffer::new(s);
+    n.number(flags, true);
+    good = good && put_value(s, root, b.done(), n.done());
+    if folder != 0 { let mut b = Buffer::new(s); b.wide(key); b.ascii(b"\\HELPDIR"); good = good && put_value(s, root, b.done(), zeroed(s, s.wide(folder)?)); }
+    SysFreeString(s, name)?;
+    SysFreeString(s, doc)?;
+    Ok(if good { S_OK } else { NO_REGISTRY })
+}
+/// A copy with a zero after it.
+fn zeroed<S: Sys>(s: &S, w: Wide) -> Wide { let mut b = Buffer::new(s); b.wide(w); b.done() }
+/// Partial: the interfaces of the library aren't registered with it.
+pub fn RegisterTypeLib<S: Sys>(s: &S, lib: u64, path: u64, folder: u64) -> Answer { register(s, crate::bundles::CLASSES[1], lib, path, folder) }
+/// Partial: as RegisterTypeLib.
+pub fn RegisterTypeLibForUser<S: Sys>(s: &S, lib: u64, path: u64, folder: u64) -> Answer { register(s, crate::bundles::CLASSES[0], lib, path, folder) }
+fn unregister<S: Sys>(s: &S, root: &[u8], id: u64, major: u64, minor: u64, locale: u64) -> Answer {
+    if id == 0 { return Ok(E_INVALIDARG); }
+    let mut b = Buffer::new(s);
+    b.wide(version_key(s, guid(s, id)?, major, minor));
+    b.unit(92);
+    small_hex(&mut b, locale & 0xFFFFFFFF);
+    let path = b.done();
+    let Ok(classes) = crate::registry::open(s, 0, ascii(s, root)) else { return Ok(NOT_REGISTERED); };
+    let Ok(key) = crate::registry::open(s, classes, path) else { return Ok(NOT_REGISTERED); };
+    // The systems below the language go before it.
+    while let Ok(k) = crate::registry::nth_key(key, 0) { if crate::registry::delete(s, k).is_err() { return Ok(NO_REGISTRY); } }
+    Ok(if crate::registry::delete(s, key).is_ok() { S_OK } else { NO_REGISTRY })
+}
+pub fn UnRegisterTypeLib<S: Sys>(s: &S, id: u64, major: u64, minor: u64, locale: u64, _system: u64) -> Answer { unregister(s, crate::bundles::CLASSES[1], id, major, minor, locale) }
+pub fn UnRegisterTypeLibForUser<S: Sys>(s: &S, id: u64, major: u64, minor: u64, locale: u64, _system: u64) -> Answer { unregister(s, crate::bundles::CLASSES[0], id, major, minor, locale) }

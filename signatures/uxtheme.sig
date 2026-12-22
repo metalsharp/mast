@@ -62,3 +62,9 @@ GetBufferedPaintDC handle(ptr) implemented
 GetBufferedPaintTargetDC handle(ptr) implemented
 BeginBufferedAnimation handle(handle,handle,ptr,u32,ptr,ptr,ptr,ptr) partial
 EndBufferedAnimation i32(handle,bool) partial
+# No theme is active, and so no theme's handle is good.
+
+module theme uxtheme
+GetCurrentThemeName i32(ptr,i32,ptr,i32,ptr,i32) stub 0x80070490 -
+GetThemeBackgroundRegion i32(handle,handle,i32,i32,ptr,ptr) stub 0x80070006 -
+GetThemePropertyOrigin i32(handle,i32,i32,i32,ptr) stub 0x80070006 -

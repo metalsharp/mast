@@ -1,0 +1,31 @@
+# cryptsp.dll: the CryptoAPI that advapi32 has too.
+dll cryptsp.dll 0x187C00000
+
+CryptAcquireContextA = advapi32.CryptAcquireContextA
+CryptAcquireContextW = advapi32.CryptAcquireContextW
+CryptCreateHash = advapi32.CryptCreateHash
+CryptDecrypt = advapi32.CryptDecrypt
+CryptDeriveKey = advapi32.CryptDeriveKey
+CryptDestroyHash = advapi32.CryptDestroyHash
+CryptDestroyKey = advapi32.CryptDestroyKey
+CryptDuplicateHash = advapi32.CryptDuplicateHash
+CryptDuplicateKey = advapi32.CryptDuplicateKey
+CryptEncrypt = advapi32.CryptEncrypt
+CryptEnumProvidersA = advapi32.CryptEnumProvidersA
+CryptEnumProvidersW = advapi32.CryptEnumProvidersW
+CryptExportKey = advapi32.CryptExportKey
+CryptGenKey = advapi32.CryptGenKey
+CryptGenRandom = advapi32.CryptGenRandom
+CryptGetDefaultProviderW = advapi32.CryptGetDefaultProviderW
+CryptGetHashParam = advapi32.CryptGetHashParam
+CryptGetKeyParam = advapi32.CryptGetKeyParam
+CryptGetProvParam = advapi32.CryptGetProvParam
+CryptGetUserKey = advapi32.CryptGetUserKey
+CryptHashData = advapi32.CryptHashData
+CryptImportKey = advapi32.CryptImportKey
+CryptReleaseContext = advapi32.CryptReleaseContext
+CryptSetHashParam = advapi32.CryptSetHashParam
+CryptSetKeyParam = advapi32.CryptSetKeyParam
+CryptSetProvParam = advapi32.CryptSetProvParam
+CryptSignHashA = advapi32.CryptSignHashA
+CryptSignHashW = advapi32.CryptSignHashW

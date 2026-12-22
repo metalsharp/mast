@@ -1,0 +1,1283 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! propsys.dll: PROPVARIANTs and VARIANTs made and read by its helper functions, property keys and their names, the
+//! property store in memory, and values in property bags.
+//!
+//! Every reader goes by a value's items: a plain value has one, a vector or an array of one dimension has its
+//! elements. Partial: there is no property schema, so property descriptions aren't found, as for a property that no
+//! one registered; the names of the keys that programs ask for most are known, from Microsoft's pages on each.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::ole::SysAllocString;
+use crate::own::{Buffer, Wide, ascii, copy};
+use crate::state::*;
+use crate::variant::{self, Value, value};
+
+const MISMATCH: u64 = 0x80020005;
+const TOO_SMALL: u64 = 0x8007007A;
+const NOT_FOUND: u64 = 0x8002802B;
+const VECTOR: u64 = 0x1000;
+const ARRAY: u64 = 0x2000;
+const LPSTR: u64 = 30;
+const LPWSTR: u64 = 31;
+const FILETIME: u64 = 64;
+const BLOB: u64 = 65;
+const CLSID: u64 = 72;
+const BSTR: u64 = 8;
+const NONE: Wide = Wide { at: 0, count: 0 };
+
+// Items.
+
+/// The type of a value's items, where the first is, how far apart they are, and how many there are.
+fn items<S: Sys>(s: &S, v: u64) -> Result<(u64, u64, u64, u64), Fault> {
+    let kind = s.r16(v)?;
+    let of = kind & 0xFFF;
+    if kind & VECTOR != 0 { return Ok((of, s.r64(v + 16)?, crate::classes::element(of), s.r32(v + 8)?)); }
+    if kind & ARRAY != 0 {
+        let mut a = s.r64(v + 8)?;
+        if kind & variant::BYREF != 0 { a = s.r64(a)?; }
+        let (at, n) = crate::safearray::vector(s, a)?;
+        return Ok((of, at, variant::size_of(of), n));
+    }
+    if of < 2 { return Ok((of, 0, 0, 0)); }
+    let (kind, at) = variant::inside(s, v)?;
+    Ok((kind, at, 0, 1))
+}
+/// Item `i`, with a VARIANT or PROPVARIANT among them opened.
+fn item<S: Sys>(s: &S, v: u64, i: u64) -> Result<Option<(u64, u64)>, Fault> {
+    let (kind, at, each, n) = items(s, v)?;
+    if i >= n { return Ok(None); }
+    let at = at + each * i;
+    if kind == 12 { let (_, _, _, m) = items(s, at)?; if m != 1 { return Ok(None); } let (k, p, _, _) = items(s, at)?; return Ok(Some((k, p))); }
+    Ok(Some((kind, at)))
+}
+/// The one item of a value, or an error for none or many.
+fn single_item<S: Sys>(s: &S, v: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    if v == 0 { return Ok(Err(E_INVALIDARG)); }
+    let (_, _, _, n) = items(s, v)?;
+    if n != 1 { return Ok(Err(MISMATCH)); }
+    Ok(match item(s, v, 0)? { Some(x) => Ok(x), None => Err(MISMATCH) })
+}
+fn date_of_time(t: u64) -> f64 { (t as f64) / 864000000000.0 - 109205.0 }
+fn time_of_date(d: f64) -> Option<u64> { let m = crate::vardate::moment(d, true)?; if m.year < 1601 { return None; } Some(crate::k_text::days(m.year, m.month, m.day) * 864000000000 + (m.hour * 3600000 + m.minute * 60000 + m.second * 1000 + m.ms) * 10000) }
+/// An item's text, if it has one.
+fn item_text<S: Sys>(s: &S, kind: u64, at: u64) -> Result<Result<Wide, u64>, Fault> {
+    Ok(match kind {
+        BSTR => Ok(variant::bstr_text(s, s.r64(at)?)?),
+        LPWSTR => { let p = s.r64(at)?; Ok(if p == 0 { NONE } else { s.wide(p)? }) }
+        LPSTR => Ok(crate::uuid::take_text(s, s.r64(at)?, true)?),
+        CLSID => { let p = s.r64(at)?; let g = if p == 0 { (0, 0) } else { guid(s, p)? }; let mut b = Buffer::new(s); guid_text(&mut b, g); Ok(b.done()) }
+        FILETIME => { let t = s.r64(at)?; let mut b = Buffer::new(s); put_time(&mut b, t); Ok(b.done()) }
+        _ => match variant::load(s, kind, at)? {
+            Ok(x) => { let mut b = Buffer::new(s); match variant::put_value(s, &mut b, x, false, 0) { Ok(()) => Ok(b.done()), Err(e) => Err(e) } }
+            Err(_) => Err(MISMATCH),
+        },
+    })
+}
+/// "2009/12/31:23:59:59.999".
+fn put_time<S: Sys>(b: &mut Buffer<S>, t: u64) {
+    let (y, m, d, _) = crate::k_text::date(t / 864000000000);
+    let ms = t % 864000000000 / 10000;
+    for (v, digits, after) in [(y, 4u64, 47u64), (m, 2, 47), (d, 2, 58), (ms / 3600000, 2, 58), (ms / 60000 % 60, 2, 58), (ms / 1000 % 60, 2, 46), (ms % 1000, 3, 0)].iter() {
+        let mut p = 1u64;
+        for _ in 1..*digits { p *= 10; }
+        while p > 0 { b.unit(48 + *v / p % 10); p /= 10; }
+        if *after != 0 { b.unit(*after); }
+    }
+}
+/// An item as a number of a type.
+fn item_number<S: Sys>(s: &S, kind: u64, at: u64, to: u64) -> Result<Result<Value, u64>, Fault> {
+    if kind == BSTR || kind == LPSTR || kind == LPWSTR {
+        let w = match item_text(s, kind, at)? { Ok(w) => w, Err(e) => return Ok(Err(e)) };
+        return Ok(variant::from_text(s, w, to));
+    }
+    if kind == FILETIME { return Ok(variant::number(value(variant::UI8, s.r64(at)?), to)); }
+    Ok(match variant::load(s, kind, at)? { Ok(x) => variant::number(x, to), Err(_) => Err(MISMATCH) })
+}
+/// A number into the place of one: a BOOL has 4 bytes.
+fn give<S: Sys>(s: &S, v: Value, to: u64) -> Result<(), Fault> { if v.kind == variant::BOOL { s.w32(to, if v.bits & 0xFFFF == 0 { 0 } else { 1 }) } else { variant::save(s, v, to) } }
+fn width(kind: u64) -> u64 { if kind == variant::BOOL { 4 } else { variant::size_of(kind) } }
+
+fn to_number<S: Sys>(s: &S, v: u64, kind: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, width(kind))?;
+    let (k, at) = match single_item(s, v)? { Ok(x) => x, Err(e) => return Ok(e) };
+    Ok(match item_number(s, k, at, kind)? { Ok(x) => { give(s, x, to)?; S_OK } Err(e) => e })
+}
+fn number_or<S: Sys>(s: &S, v: u64, kind: u64, other: u64) -> Answer {
+    let Ok((k, at)) = single_item(s, v)? else { return Ok(other); };
+    Ok(match item_number(s, k, at, kind)? { Ok(x) => if kind == variant::BOOL { if x.bits & 0xFFFF == 0 { 0 } else { 1 } } else { x.bits }, Err(_) => other })
+}
+fn elem_number<S: Sys>(s: &S, v: u64, i: u64, kind: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let Some((k, at)) = item(s, v, i & 0xFFFFFFFF)? else { return Ok(E_INVALIDARG); };
+    Ok(match item_number(s, k, at, kind)? { Ok(x) => { give(s, x, to)?; S_OK } Err(e) => e })
+}
+/// Every item, into a buffer of the caller's of `room_of` items.
+fn to_numbers<S: Sys>(s: &S, v: u64, kind: u64, to: u64, room_of: u64, got: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.want32(got, 0)?;
+    let (_, _, _, n) = items(s, v)?;
+    if n > room_of & 0xFFFFFFFF { return Ok(TOO_SMALL); }
+    for i in 0..n { let done = elem_number(s, v, i, kind, to + width(kind) * i)?; if failed(done) { return Ok(done); } }
+    s.want32(got, n)?;
+    Ok(S_OK)
+}
+fn alloc_numbers<S: Sys>(s: &S, v: u64, kind: u64, to: u64, got: u64) -> Answer {
+    if v == 0 || to == 0 || got == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    s.w32(got, 0)?;
+    let (_, _, _, n) = items(s, v)?;
+    let p = room(s, width(kind) * n + 1);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = to_numbers(s, v, kind, p, n, got)?;
+    if failed(done) { free(s, p); } else { s.w64(to, p)?; }
+    Ok(done)
+}
+
+// Texts.
+
+/// A whole value's text: a vector's have "; " between them.
+fn text_of<S: Sys>(s: &S, v: u64) -> Result<Result<Wide, u64>, Fault> {
+    if v == 0 { return Ok(Err(E_INVALIDARG)); }
+    let (_, _, _, n) = items(s, v)?;
+    if n == 1 { return Ok(match item(s, v, 0)? { Some((k, at)) => item_text(s, k, at)?, None => Err(MISMATCH) }); }
+    let mut b = Buffer::new(s);
+    for i in 0..n {
+        let Some((k, at)) = item(s, v, i)? else { return Ok(Err(MISMATCH)); };
+        match item_text(s, k, at)? { Ok(w) => { if i != 0 { b.ascii(b"; "); } b.wide(w); } Err(e) => return Ok(Err(e)) }
+    }
+    Ok(Ok(b.done()))
+}
+/// As much of the text as there is room for.
+pub fn PropVariantToString<S: Sys>(s: &S, v: u64, to: u64, room_of: u64) -> Answer {
+    let n = room_of & 0xFFFFFFFF;
+    if to == 0 || n == 0 { return Ok(E_INVALIDARG); }
+    s.w16(to, 0)?;
+    let w = match text_of(s, v)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let part = w.first(n - 1);
+    s.give(to, part.at, 2 * part.count)?;
+    s.w16(to + 2 * part.count, 0)?;
+    Ok(if part.count < w.count { TOO_SMALL } else { S_OK })
+}
+pub fn VariantToString<S: Sys>(s: &S, v: u64, to: u64, room_of: u64) -> Answer { PropVariantToString(s, v, to, room_of) }
+pub fn PropVariantToStringAlloc<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = match text_of(s, v)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let t = task_text(s, w);
+    s.w64(to, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn VariantToStringAlloc<S: Sys>(s: &S, v: u64, to: u64) -> Answer { PropVariantToStringAlloc(s, v, to) }
+pub fn PropVariantToBSTR<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = match text_of(s, v)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let t = variant::new_bstr(s, w)?;
+    s.w64(to, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// The value's own text, or the other: nothing is copied.
+pub fn PropVariantToStringWithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer {
+    if v == 0 { return Ok(other); }
+    let kind = s.r16(v)?;
+    if kind == BSTR || kind == LPWSTR { let p = s.r64(v + 8)?; if p != 0 { return Ok(p); } }
+    Ok(other)
+}
+pub fn VariantToStringWithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { PropVariantToStringWithDefault(s, v, other) }
+/// STRRET_WSTR.
+pub fn PropVariantToStrRet<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, 0)?;
+    PropVariantToStringAlloc(s, v, to + 8)
+}
+pub fn VariantToStrRet<S: Sys>(s: &S, v: u64, to: u64) -> Answer { PropVariantToStrRet(s, v, to) }
+pub fn PropVariantGetStringElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let Some((k, at)) = item(s, v, i & 0xFFFFFFFF)? else { return Ok(E_INVALIDARG); };
+    let w = match item_text(s, k, at)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let t = task_text(s, w);
+    s.w64(to, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn VariantGetStringElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { PropVariantGetStringElem(s, v, i, to) }
+pub fn PropVariantToStringVector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.want32(got, 0)?;
+    let (_, _, _, n) = items(s, v)?;
+    if n > room_of & 0xFFFFFFFF { return Ok(TOO_SMALL); }
+    for i in 0..n {
+        let done = PropVariantGetStringElem(s, v, i, to + 8 * i)?;
+        if failed(done) { for k in 0..i { let p = s.r64(to + 8 * k)?; free(s, p); s.w64(to + 8 * k, 0)?; } return Ok(done); }
+    }
+    s.want32(got, n)?;
+    Ok(S_OK)
+}
+pub fn VariantToStringArray<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { PropVariantToStringVector(s, v, to, room_of, got) }
+pub fn PropVariantToStringVectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer {
+    if v == 0 || to == 0 || got == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (_, _, _, n) = items(s, v)?;
+    let p = room(s, 8 * n + 8);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = PropVariantToStringVector(s, v, p, n, got)?;
+    if failed(done) { free(s, p); } else { s.w64(to, p)?; }
+    Ok(done)
+}
+pub fn VariantToStringArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { PropVariantToStringVectorAlloc(s, v, to, got) }
+
+// Other forms.
+
+pub fn PropVariantGetElementCount<S: Sys>(s: &S, v: u64) -> Answer { if v == 0 { return Ok(0); } Ok(items(s, v)?.3) }
+pub fn VariantGetElementCount<S: Sys>(s: &S, v: u64) -> Answer { PropVariantGetElementCount(s, v) }
+pub fn PropVariantToGUID<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 16)?;
+    let (kind, first, _, n) = items(s, v)?;
+    if kind == 17 && n == 16 { put_guid(s, to, guid(s, first)?)?; return Ok(S_OK); }
+    let (k, at) = match single_item(s, v)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if k == CLSID { let p = s.r64(at)?; if p == 0 { return Ok(E_INVALIDARG); } put_guid(s, to, guid(s, p)?)?; return Ok(S_OK); }
+    if k != BSTR && k != LPWSTR && k != LPSTR { return Ok(MISMATCH); }
+    let w = match item_text(s, k, at)? { Ok(w) => w, Err(e) => return Ok(e) };
+    let Some(g) = braced(w) else { return Ok(E_INVALIDARG); };
+    put_guid(s, to, g)?;
+    Ok(S_OK)
+}
+fn braced(w: Wide) -> Option<(u64, u64)> { if w.count == 38 && w.get(0) == 123 && w.get(37) == 125 { crate::uuid::parse_uuid(w.from(1).first(36)) } else { None } }
+pub fn VariantToGUID<S: Sys>(s: &S, v: u64, to: u64) -> Answer { PropVariantToGUID(s, v, to) }
+/// PSTF_UTC 0 or PSTF_LOCAL 1.
+pub fn PropVariantToFileTime<S: Sys>(s: &S, v: u64, flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (k, at) = match single_item(s, v)? { Ok(x) => x, Err(e) => return Ok(e) };
+    let t = if k == FILETIME { s.r64(at)? } else if k == 7 { match time_of_date(f64::from_bits(s.r64(at)?)) { Some(t) => t, None => return Ok(variant::OVERFLOW) } } else { return Ok(MISMATCH); };
+    s.w64(to, t)?;
+    if flags & 1 != 0 { crate::k_text::FileTimeToLocalFileTime(s, to, to)?; }
+    Ok(S_OK)
+}
+pub fn VariantToFileTime<S: Sys>(s: &S, v: u64, flags: u64, to: u64) -> Answer { PropVariantToFileTime(s, v, flags, to) }
+pub fn VariantToDosDateTime<S: Sys>(s: &S, v: u64, day: u64, time: u64) -> Answer {
+    if day == 0 || time == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 8);
+    let mut done = PropVariantToFileTime(s, v, 0, r)?;
+    if !failed(done) && crate::k_text::FileTimeToDosDateTime(s, r, day, time)? == 0 { done = E_INVALIDARG; }
+    free(s, r);
+    Ok(done)
+}
+pub fn PropVariantGetFileTimeElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let Some((k, at)) = item(s, v, i & 0xFFFFFFFF)? else { return Ok(E_INVALIDARG); };
+    if k != FILETIME { return Ok(MISMATCH); }
+    s.w64(to, s.r64(at)?)?;
+    Ok(S_OK)
+}
+pub fn PropVariantToFileTimeVector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.want32(got, 0)?;
+    let (kind, at, _, n) = items(s, v)?;
+    if kind != FILETIME { return Ok(MISMATCH); }
+    if n > room_of & 0xFFFFFFFF { return Ok(TOO_SMALL); }
+    if n != 0 { let p = s.span(at, 8 * n, READ)?; s.give(to, p, 8 * n)?; }
+    s.want32(got, n)?;
+    Ok(S_OK)
+}
+pub fn PropVariantToFileTimeVectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer {
+    if v == 0 || to == 0 || got == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let n = items(s, v)?.3;
+    let p = room(s, 8 * n + 8);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = PropVariantToFileTimeVector(s, v, p, n, got)?;
+    if failed(done) { free(s, p); } else { s.w64(to, p)?; }
+    Ok(done)
+}
+/// Exactly so many bytes, from the start of what the value has.
+pub fn PropVariantToBuffer<S: Sys>(s: &S, v: u64, to: u64, size: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let size = size & 0xFFFFFFFF;
+    let kind = s.r16(v)?;
+    let (at, n) = if kind == BLOB { (s.r64(v + 16)?, s.r32(v + 8)?) } else {
+        let (k, at, _, n) = items(s, v)?;
+        if (k != 17 && k != 16) || kind & (VECTOR | ARRAY) == 0 { return Ok(E_INVALIDARG); }
+        (at, n)
+    };
+    if n < size { return Ok(E_FAIL); }
+    if size != 0 { let p = s.span(at, size, READ)?; s.give(to, p, size)?; }
+    Ok(S_OK)
+}
+pub fn VariantToBuffer<S: Sys>(s: &S, v: u64, to: u64, size: u64) -> Answer { PropVariantToBuffer(s, v, to, size) }
+
+// Making them.
+
+fn start<S: Sys>(s: &S, v: u64) -> Result<(), Fault> { s.clear(v, 24) }
+/// A PROPVARIANT vector of bytes that are copied.
+fn vector<S: Sys>(s: &S, kind: u64, from: u64, n: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    start(s, to)?;
+    let n = n & 0xFFFFFFFF;
+    let size = crate::classes::element(kind) * n;
+    let p = room(s, most(size, 1));
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    if size != 0 { let q = s.span(from, size, READ)?; s.give(p, q, size)?; }
+    s.w32(to + 8, n)?;
+    s.w64(to + 16, p)?;
+    s.w16(to, VECTOR | kind)?;
+    Ok(S_OK)
+}
+fn array<S: Sys>(s: &S, kind: u64, from: u64, n: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let a = crate::safearray::SafeArrayCreateVector(s, kind, 0, n)?;
+    if a == 0 { return Ok(E_OUTOFMEMORY); }
+    let size = variant::size_of(kind) * (n & 0xFFFFFFFF);
+    if size != 0 { let q = s.span(from, size, READ)?; s.give(crate::safearray::vector(s, a)?.0, q, size)?; }
+    s.w64(to + 8, a)?;
+    s.w16(to, ARRAY | kind)?;
+    Ok(S_OK)
+}
+/// BOOLs as VARIANT_BOOLs.
+fn booleans<S: Sys>(s: &S, from: u64, n: u64) -> Result<u64, Fault> {
+    let b = room(s, 2 * n + 2);
+    if b != 0 { for i in 0..n { s.w16(b + 2 * i, if s.r32(from + 4 * i)? == 0 { 0 } else { 0xFFFF })?; } }
+    Ok(b)
+}
+pub fn InitPropVariantFromBooleanVector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer {
+    let b = booleans(s, from, n & 0xFFFFFFFF)?;
+    if b == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = vector(s, variant::BOOL, b, n, to)?;
+    free(s, b);
+    Ok(done)
+}
+pub fn InitVariantFromBooleanArray<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer {
+    let b = booleans(s, from, n & 0xFFFFFFFF)?;
+    if b == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = array(s, variant::BOOL, b, n, to)?;
+    free(s, b);
+    Ok(done)
+}
+pub fn InitPropVariantFromBuffer<S: Sys>(s: &S, from: u64, size: u64, to: u64) -> Answer { vector(s, 17, from, size, to) }
+pub fn InitVariantFromBuffer<S: Sys>(s: &S, from: u64, size: u64, to: u64) -> Answer { array(s, 17, from, size, to) }
+pub fn InitPropVariantFromFileTimeVector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer {
+    // No list at all is so many times of 0.
+    if from == 0 && n & 0xFFFFFFFF != 0 { let z = room(s, 8 * (n & 0xFFFFFFFF)); if z == 0 { return Ok(E_OUTOFMEMORY); } let done = vector(s, FILETIME, z, n, to)?; free(s, z); return Ok(done); }
+    vector(s, FILETIME, from, n, to)
+}
+pub fn InitVariantFromFileTimeArray<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer {
+    let n = n & 0xFFFFFFFF;
+    let b = room(s, 8 * n + 8);
+    if b == 0 { return Ok(E_OUTOFMEMORY); }
+    for i in 0..n { s.w64(b + 8 * i, date_of_time(s.r64(from + 8 * i)?).to_bits())?; }
+    let done = array(s, 7, b, n, to)?;
+    free(s, b);
+    Ok(done)
+}
+pub fn InitPropVariantFromFileTime<S: Sys>(s: &S, from: u64, to: u64) -> Answer { if from == 0 || to == 0 { return Ok(E_INVALIDARG); } let t = s.r64(from)?; start(s, to)?; s.w64(to + 8, t)?; s.w16(to, FILETIME)?; Ok(S_OK) }
+pub fn InitVariantFromFileTime<S: Sys>(s: &S, from: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let t = s.r64(from)?;
+    variant::put(s, to, value(7, date_of_time(t).to_bits()))?;
+    Ok(S_OK)
+}
+pub fn InitPropVariantFromCLSID<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let g = guid(s, class)?;
+    start(s, to)?;
+    let p = room(s, 16);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    put_guid(s, p, g)?;
+    s.w64(to + 8, p)?;
+    s.w16(to, CLSID)?;
+    Ok(S_OK)
+}
+fn put_string<S: Sys>(s: &S, w: Wide, to: u64, kind: u64) -> Answer {
+    start(s, to)?;
+    let t = if kind == BSTR { variant::new_bstr(s, w)? } else { task_text(s, w) };
+    if t == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to + 8, t)?;
+    s.w16(to, kind)?;
+    Ok(S_OK)
+}
+fn from_guid<S: Sys>(s: &S, id: u64, to: u64, kind: u64) -> Answer {
+    if id == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let mut b = Buffer::new(s);
+    guid_text(&mut b, guid(s, id)?);
+    let w = b.done();
+    put_string(s, w, to, kind)
+}
+pub fn InitPropVariantFromGUIDAsString<S: Sys>(s: &S, id: u64, to: u64) -> Answer { from_guid(s, id, to, LPWSTR) }
+pub fn InitVariantFromGUIDAsString<S: Sys>(s: &S, id: u64, to: u64) -> Answer { from_guid(s, id, to, BSTR) }
+fn from_resource<S: Sys>(s: &S, instance: u64, id: u64, to: u64, kind: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 8192);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let n = crate::icons::LoadStringW(s, instance, id, r, 4096)? & 0xFFFFFFFF;
+    let w = s.units(r, n)?;
+    let done = if n == 0 { of_win32(1814) } else { put_string(s, w, to, kind)? };
+    free(s, r);
+    Ok(done)
+}
+pub fn InitPropVariantFromResource<S: Sys>(s: &S, instance: u64, id: u64, to: u64) -> Answer { from_resource(s, instance, id, to, LPWSTR) }
+pub fn InitVariantFromResource<S: Sys>(s: &S, instance: u64, id: u64, to: u64) -> Answer { from_resource(s, instance, id, to, BSTR) }
+/// A STRRET's text; the one it owns is freed.
+fn from_strret<S: Sys>(s: &S, from: u64, item: u64, to: u64, kind: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let (w, owned) = match s.r32(from)? {
+        0 => { let p = s.r64(from + 8)?; (if p == 0 { NONE } else { s.wide(p)? }, p) }
+        1 => (crate::uuid::take_text(s, item + s.r32(from + 8)?, true)?, 0),
+        2 => (crate::uuid::take_text(s, from + 8, true)?, 0),
+        _ => return Ok(E_INVALIDARG),
+    };
+    let done = put_string(s, w, to, kind)?;
+    if owned != 0 { s.w64(from + 8, 0)?; free(s, owned); }
+    Ok(done)
+}
+pub fn InitPropVariantFromStrRet<S: Sys>(s: &S, from: u64, item: u64, to: u64) -> Answer { from_strret(s, from, item, to, LPWSTR) }
+pub fn InitVariantFromStrRet<S: Sys>(s: &S, from: u64, item: u64, to: u64) -> Answer { from_strret(s, from, item, to, BSTR) }
+pub fn InitPropVariantFromStringVector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    start(s, to)?;
+    let n = n & 0xFFFFFFFF;
+    let p = room(s, 8 * n + 8);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    for i in 0..n { let t = task_copy(s, s.r64(from + 8 * i)?)?; s.w64(p + 8 * i, t)?; }
+    s.w32(to + 8, n)?;
+    s.w64(to + 16, p)?;
+    s.w16(to, VECTOR | LPWSTR)?;
+    Ok(S_OK)
+}
+pub fn InitVariantFromStringArray<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let n = n & 0xFFFFFFFF;
+    let a = crate::safearray::SafeArrayCreateVector(s, BSTR, 0, n)?;
+    if a == 0 { return Ok(E_OUTOFMEMORY); }
+    let (at, _) = crate::safearray::vector(s, a)?;
+    for i in 0..n { let b = SysAllocString(s, s.r64(from + 8 * i)?)?; s.w64(at + 8 * i, b)?; }
+    s.w64(to + 8, a)?;
+    s.w16(to, ARRAY | BSTR)?;
+    Ok(S_OK)
+}
+/// "a;b;c": each part without the spaces around it, and no empty ones.
+pub fn InitPropVariantFromStringAsVector<S: Sys>(s: &S, text: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    start(s, to)?;
+    if text == 0 { return Ok(S_OK); }
+    let w = s.wide(text)?;
+    let mut n = 1u64;
+    for i in 0..w.count { if w.get(i) == 59 { n += 1; } }
+    let p = room(s, 8 * n);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    let (mut rest, mut k) = (w, 0u64);
+    while rest.count != 0 {
+        let end = rest.find(59);
+        let mut t = rest.first(end);
+        while t.count != 0 && t.get(0) == 32 { t = t.from(1); }
+        while t.count != 0 && t.get(t.count - 1) == 32 { t = t.first(t.count - 1); }
+        if t.count != 0 { s.w64(p + 8 * k, task_text(s, t))?; k += 1; }
+        rest = rest.from(end + 1);
+    }
+    if k == 0 { free(s, p); return Ok(S_OK); }
+    s.w32(to + 8, k)?;
+    s.w64(to + 16, p)?;
+    s.w16(to, VECTOR | LPWSTR)?;
+    Ok(S_OK)
+}
+/// Item `i` as a value of its own.
+pub fn InitPropVariantFromPropVariantVectorElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let Some((k, at)) = item(s, v, i & 0xFFFFFFFF)? else { return Ok(E_INVALIDARG); };
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w16(r, k)?;
+    let size = crate::classes::element(k);
+    // A CLSID is behind a pointer in a value of its own.
+    if k == CLSID { s.w64(r + 8, at)?; } else { let p = s.span(at, size, READ)?; s.give(r + 8, p, size)?; }
+    start(s, to)?;
+    let done = crate::classes::PropVariantCopy(s, to, r)?;
+    free(s, r);
+    Ok(done)
+}
+pub fn InitVariantFromVariantArrayElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { InitPropVariantFromPropVariantVectorElem(s, v, i, to) }
+/// A vector of one item from a value, or a copy of a vector.
+pub fn InitPropVariantVectorFromPropVariant<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    start(s, to)?;
+    let kind = s.r16(v)?;
+    if kind & VECTOR != 0 { return crate::classes::PropVariantCopy(s, to, v); }
+    let size = crate::classes::element(kind);
+    if size == 0 { return Ok(MISMATCH); }
+    let r = room(s, 48);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w16(r, VECTOR | kind)?;
+    s.w32(r + 8, 1)?;
+    s.w64(r + 16, if kind == CLSID { s.r64(v + 8)? } else { v + 8 })?;
+    let done = crate::classes::PropVariantCopy(s, to, r)?;
+    free(s, r);
+    Ok(done)
+}
+fn clear_all<S: Sys>(s: &S, list: u64, n: u64, plain: bool) -> Answer {
+    if list == 0 { return Ok(0); }
+    for i in 0..(n & 0xFFFFFFFF) { if plain { variant::VariantClear(s, list + 24 * i)?; } else { crate::classes::PropVariantClear(s, list + 24 * i)?; } }
+    Ok(0)
+}
+pub fn ClearPropVariantArray<S: Sys>(s: &S, list: u64, n: u64) -> Answer { clear_all(s, list, n, false) }
+pub fn ClearVariantArray<S: Sys>(s: &S, list: u64, n: u64) -> Answer { clear_all(s, list, n, true) }
+
+// Changing and comparing.
+
+pub fn PropVariantToVariant<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let kind = s.r16(v)?;
+    let of = kind & 0xFFF;
+    if kind & VECTOR != 0 {
+        let n = s.r32(v + 8)?;
+        let list = s.r64(v + 16)?;
+        return match of {
+            LPWSTR => InitVariantFromStringArray(s, list, n, to),
+            FILETIME => InitVariantFromFileTimeArray(s, list, n, to),
+            LPSTR | BSTR => {
+                let r = room(s, 8 * n + 8);
+                PropVariantToStringVector(s, v, r, n, 0)?;
+                let done = InitVariantFromStringArray(s, r, n, to)?;
+                for i in 0..n { let p = s.r64(r + 8 * i)?; free(s, p); }
+                free(s, r);
+                Ok(done)
+            }
+            _ => if variant::size_of(of) == 0 || of == 12 || of == 9 || of == 13 { Ok(MISMATCH) } else { array(s, of, list, n, to) },
+        };
+    }
+    if kind & ARRAY != 0 || kind & variant::BYREF != 0 { return variant::VariantCopy(s, to, v); }
+    match of {
+        LPWSTR | LPSTR | CLSID => { let w = match text_of(s, v)? { Ok(w) => w, Err(e) => return Ok(e) }; put_string(s, w, to, BSTR) }
+        FILETIME => InitVariantFromFileTime(s, v + 8, to),
+        66 | 67 | 68 | 69 => { let o = s.r64(v + 8)?; add_ref(s, o)?; s.w64(to + 8, o)?; s.w16(to, 13)?; Ok(S_OK) }
+        _ => variant::VariantCopy(s, to, v),
+    }
+}
+pub fn VariantToPropVariant<S: Sys>(s: &S, v: u64, to: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    start(s, to)?;
+    let kind = s.r16(v)?;
+    if kind & ARRAY != 0 && variant::size_of(kind & 0xFFF) != 0 {
+        let (of, at, _, n) = items(s, v)?;
+        if of == BSTR { return InitPropVariantFromStringVector(s, at, n, to); }
+        if of == 12 || of == 9 || of == 13 || of == 14 { return Ok(MISMATCH); }
+        return vector(s, of, at, n, to);
+    }
+    variant::VariantCopyInd(s, to, v)
+}
+fn change<S: Sys>(s: &S, v: u64, kind: u64, to: u64) -> Answer {
+    if kind == s.r16(v)? { return crate::classes::PropVariantCopy(s, to, v); }
+    match kind {
+        LPWSTR | BSTR => { let w = match text_of(s, v)? { Ok(w) => w, Err(e) => return Ok(e) }; return put_string(s, w, to, kind); }
+        LPSTR => {
+            let w = match text_of(s, v)? { Ok(w) => w, Err(e) => return Ok(e) };
+            if crate::uuid::give_text(s, w, true, to + 8)? != 0 { return Ok(E_OUTOFMEMORY); }
+            s.w16(to, LPSTR)?;
+            return Ok(S_OK);
+        }
+        FILETIME => { let done = PropVariantToFileTime(s, v, 0, to + 8)?; if !failed(done) { s.w16(to, FILETIME)?; } return Ok(done); }
+        CLSID => { let r = room(s, 16); let mut done = PropVariantToGUID(s, v, r)?; if !failed(done) { done = InitPropVariantFromCLSID(s, r, to)?; } free(s, r); return Ok(done); }
+        _ => {}
+    }
+    if kind == (VECTOR | LPWSTR) { return if s.r16(v)? == LPWSTR || s.r16(v)? == BSTR { InitPropVariantFromStringAsVector(s, s.r64(v + 8)?, to) } else { Ok(MISMATCH) }; }
+    if kind & (VECTOR | ARRAY) != 0 {
+        if s.r16(v)? & (VECTOR | ARRAY) == 0 && kind & VECTOR != 0 && s.r16(v)? == kind & 0xFFF { return InitPropVariantVectorFromPropVariant(s, v, to); }
+        return Ok(MISMATCH);
+    }
+    if kind == 0 { return Ok(S_OK); }
+    if variant::size_of(kind) == 0 { return Ok(E_INVALIDARG); }
+    if s.r16(v)? == 0 { variant::put(s, to, value(kind, 0))?; return Ok(S_OK); }
+    let (k, at) = match single_item(s, v)? { Ok(x) => x, Err(e) => return Ok(e) };
+    if kind == 7 && k == FILETIME { return InitVariantFromFileTime(s, at, to); }
+    Ok(match item_number(s, k, at, kind)? { Ok(x) => { variant::put(s, to, x)?; S_OK } Err(e) => e })
+}
+pub fn PropVariantChangeType<S: Sys>(s: &S, to: u64, v: u64, _flags: u64, kind: u64) -> Answer {
+    if v == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = change(s, v, kind & 0xFFFF, r)?;
+    if to == v && !failed(done) { crate::classes::PropVariantClear(s, to)?; }
+    if failed(done) { if to != v { start(s, to)?; } } else { let p = s.span(r, 24, READ)?; s.give(to, p, 24)?; }
+    free(s, r);
+    Ok(done)
+}
+/// Two texts, by their characters in small letters unless `exact`.
+fn order_texts(a: Wide, b: Wide, exact: bool) -> i64 {
+    let mut i = 0u64;
+    loop {
+        if i == a.count || i == b.count { return if a.count == b.count { 0 } else if i == a.count { -1 } else { 1 }; }
+        let (x, y) = if exact { (a.get(i), b.get(i)) } else { (crate::own::lower(a.get(i)), crate::own::lower(b.get(i))) };
+        if x != y { return if x < y { -1 } else { 1 }; }
+        i += 1;
+    }
+}
+fn is_text(k: u64) -> bool { k == BSTR || k == LPWSTR || k == LPSTR }
+fn order_items<S: Sys>(s: &S, a: (u64, u64), b: (u64, u64), exact: bool) -> Result<i64, Fault> {
+    if is_text(a.0) || a.0 == CLSID || is_text(b.0) || b.0 == CLSID {
+        let (Ok(x), Ok(y)) = (item_text(s, a.0, a.1)?, item_text(s, b.0, b.1)?) else { return Ok(-1); };
+        return Ok(order_texts(x, y, exact));
+    }
+    if let (Ok(x), Ok(y)) = (item_number(s, a.0, a.1, variant::DECIMAL)?, item_number(s, b.0, b.1, variant::DECIMAL)?) { return Ok(crate::decimal::cmp(x.dec, y.dec) as i64 - 1); }
+    let (Ok(x), Ok(y)) = (item_number(s, a.0, a.1, variant::R8)?, item_number(s, b.0, b.1, variant::R8)?) else { return Ok(-1); };
+    let (x, y) = (f64::from_bits(x.bits), f64::from_bits(y.bits));
+    Ok(if x < y { -1 } else if x > y { 1 } else { 0 })
+}
+/// -1, 0 or 1 as an int. PVCF_TREATEMPTYASGREATERTHAN 1; PVCF_USESTRCMP 2 and PVCF_USESTRCMPC 4 mind the case, the
+/// ones with I, 8 and 16, don't.
+pub fn PropVariantCompareEx<S: Sys>(s: &S, a: u64, b: u64, _unit: u64, flags: u64) -> Answer {
+    if a == 0 || b == 0 { return Ok(if a == b { 0 } else { 0xFFFFFFFF }); }
+    let (x, y) = (items(s, a)?, items(s, b)?);
+    let (none_x, none_y) = (x.3 == 0, y.3 == 0);
+    let mut r = 0i64;
+    if none_x || none_y {
+        if none_x != none_y { r = if none_x { -1 } else { 1 }; if flags & 1 != 0 { r = 0 - r; } }
+        return Ok(r as u64 & 0xFFFFFFFF);
+    }
+    let mut i = 0u64;
+    while r == 0 && i < x.3 && i < y.3 {
+        if let (Some(p), Some(q)) = (item(s, a, i)?, item(s, b, i)?) { r = order_items(s, p, q, flags & 6 != 0)?; }
+        i += 1;
+    }
+    if r == 0 && x.3 != y.3 { r = if x.3 < y.3 { -1 } else { 1 }; }
+    Ok(r as u64 & 0xFFFFFFFF)
+}
+pub fn VariantCompare<S: Sys>(s: &S, a: u64, b: u64) -> Answer { PropVariantCompareEx(s, a, b, 0, 0) }
+
+// Property keys: a format's GUID and a number at 16.
+
+type Key = (u64, u64, u64);
+fn key<S: Sys>(s: &S, at: u64) -> Result<Key, Fault> { let g = guid(s, at)?; Ok((g.0, g.1, s.r32(at + 16)?)) }
+fn put_key<S: Sys>(s: &S, at: u64, k: Key) -> Result<(), Fault> { put_guid(s, at, (k.0, k.1))?; s.w32(at + 16, k.2) }
+pub fn PSStringFromPropertyKey<S: Sys>(s: &S, at: u64, to: u64, room_of: u64) -> Answer {
+    if at == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let k = key(s, at)?;
+    let mut b = Buffer::new(s);
+    guid_text(&mut b, (k.0, k.1));
+    b.unit(32);
+    b.number(k.2, true);
+    let w = b.done();
+    if room_of & 0xFFFFFFFF <= w.count { if room_of & 0xFFFFFFFF != 0 { s.w16(to, 0)?; } return Ok(TOO_SMALL); }
+    s.give_wide(to, w)?;
+    Ok(S_OK)
+}
+pub fn PSPropertyKeyFromString<S: Sys>(s: &S, text: u64, to: u64) -> Answer {
+    if text == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(text)?;
+    let Some(g) = braced(w.first(38)) else { return Ok(E_INVALIDARG); };
+    let mut i = 38u64;
+    while w.get(i) == 32 || w.get(i) == 44 { i += 1; }
+    if i >= w.count { return Ok(E_INVALIDARG); }
+    let mut n = 0u64;
+    while i < w.count { let u = w.get(i); if u < 48 || u > 57 { return Ok(E_INVALIDARG); } n = (n * 10 + u - 48) & 0xFFFFFFFF; i += 1; }
+    put_key(s, to, (g.0, g.1, n))?;
+    Ok(S_OK)
+}
+const KNOWN: u64 = 59;
+fn known(i: u64) -> (&'static [u8], Key) {
+    match i {
+        0 => (b"System.Title", (0x10684FF9F29F85E0, 0xD9B3272B000891AB, 2)),
+        1 => (b"System.Subject", (0x10684FF9F29F85E0, 0xD9B3272B000891AB, 3)),
+        2 => (b"System.Author", (0x10684FF9F29F85E0, 0xD9B3272B000891AB, 4)),
+        3 => (b"System.Keywords", (0x10684FF9F29F85E0, 0xD9B3272B000891AB, 5)),
+        4 => (b"System.Comment", (0x10684FF9F29F85E0, 0xD9B3272B000891AB, 6)),
+        5 => (b"System.ApplicationName", (0x10684FF9F29F85E0, 0xD9B3272B000891AB, 18)),
+        6 => (b"System.ItemTypeText", (0x101A47EFB725F130, 0xACEB9E8C6002F1A5, 4)),
+        7 => (b"System.ItemNameDisplay", (0x101A47EFB725F130, 0xACEB9E8C6002F1A5, 10)),
+        8 => (b"System.Size", (0x101A47EFB725F130, 0xACEB9E8C6002F1A5, 12)),
+        9 => (b"System.FileAttributes", (0x101A47EFB725F130, 0xACEB9E8C6002F1A5, 13)),
+        10 => (b"System.DateModified", (0x101A47EFB725F130, 0xACEB9E8C6002F1A5, 14)),
+        11 => (b"System.DateCreated", (0x101A47EFB725F130, 0xACEB9E8C6002F1A5, 15)),
+        12 => (b"System.DateAccessed", (0x101A47EFB725F130, 0xACEB9E8C6002F1A5, 16)),
+        13 => (b"System.ItemType", (0x11D2953D28636AA6, 0xD018D94FC000D6B5, 11)),
+        14 => (b"System.ParsingName", (0x11D2953D28636AA6, 0xD018D94FC000D6B5, 24)),
+        15 => (b"System.ParsingPath", (0x11D2953D28636AA6, 0xD018D94FC000D6B5, 30)),
+        16 => (b"System.FileExtension", (0x405D49E6E4F10A3C, 0x6CAAEED43BA28882, 100)),
+        17 => (b"System.FileName", (0x4806F75A41CF5AE0, 0xB98E24D9C75987BD, 100)),
+        18 => (b"System.ItemPathDisplay", (0x4A5AB788E3E0584C, 0xDDACC9445A7F20BB, 7)),
+        19 => (b"System.Kind", (0x476CBC2B1E3EE840, 0x229B831ACD2A3782, 3)),
+        20 => (b"System.Rating", (0x11D14C8B64440492, 0x031AB1360008708B, 9)),
+        21 => (b"System.Copyright", (0x11D14C8B64440492, 0x031AB1360008708B, 11)),
+        22 => (b"System.Audio.Format", (0x11D14C8B64440490, 0x031AB1360008708B, 2)),
+        23 => (b"System.Media.Duration", (0x11D14C8B64440490, 0x031AB1360008708B, 3)),
+        24 => (b"System.Audio.EncodingBitrate", (0x11D14C8B64440490, 0x031AB1360008708B, 4)),
+        25 => (b"System.Audio.SampleRate", (0x11D14C8B64440490, 0x031AB1360008708B, 5)),
+        26 => (b"System.Audio.SampleSize", (0x11D14C8B64440490, 0x031AB1360008708B, 6)),
+        27 => (b"System.Audio.ChannelCount", (0x11D14C8B64440490, 0x031AB1360008708B, 7)),
+        28 => (b"System.Music.Artist", (0x11D2CE9C56A3372E, 0xF686C69760000E9F, 2)),
+        29 => (b"System.Music.AlbumTitle", (0x11D2CE9C56A3372E, 0xF686C69760000E9F, 4)),
+        30 => (b"System.Media.Year", (0x11D2CE9C56A3372E, 0xF686C69760000E9F, 5)),
+        31 => (b"System.Music.TrackNumber", (0x11D2CE9C56A3372E, 0xF686C69760000E9F, 7)),
+        32 => (b"System.Music.Genre", (0x11D2CE9C56A3372E, 0xF686C69760000E9F, 11)),
+        33 => (b"System.Music.AlbumArtist", (0x11D2CE9C56A3372E, 0xF686C69760000E9F, 13)),
+        34 => (b"System.Image.HorizontalSize", (0x11D14C8B6444048F, 0x031AB1360008708B, 3)),
+        35 => (b"System.Image.VerticalSize", (0x11D14C8B6444048F, 0x031AB1360008708B, 4)),
+        36 => (b"System.Image.HorizontalResolution", (0x11D14C8B6444048F, 0x031AB1360008708B, 5)),
+        37 => (b"System.Image.VerticalResolution", (0x11D14C8B6444048F, 0x031AB1360008708B, 6)),
+        38 => (b"System.Image.BitDepth", (0x11D14C8B6444048F, 0x031AB1360008708B, 7)),
+        39 => (b"System.Image.Dimensions", (0x11D14C8B6444048F, 0x031AB1360008708B, 13)),
+        40 => (b"System.Video.FrameWidth", (0x11D14C8B64440491, 0x031AB1360008708B, 3)),
+        41 => (b"System.Video.FrameHeight", (0x11D14C8B64440491, 0x031AB1360008708B, 4)),
+        42 => (b"System.Video.FrameRate", (0x11D14C8B64440491, 0x031AB1360008708B, 6)),
+        43 => (b"System.Video.EncodingBitrate", (0x11D14C8B64440491, 0x031AB1360008708B, 8)),
+        44 => (b"System.Video.FourCC", (0x11D14C8B64440491, 0x031AB1360008708B, 44)),
+        45 => (b"System.Photo.Orientation", (0x4D31013514B81DA1, 0x991A67C9BF6CD996, 274)),
+        46 => (b"System.Photo.DateTaken", (0x4D31013514B81DA1, 0x991A67C9BF6CD996, 36867)),
+        47 => (b"System.AppUserModel.RelaunchCommand", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 2)),
+        48 => (b"System.AppUserModel.RelaunchIconResource", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 3)),
+        49 => (b"System.AppUserModel.RelaunchDisplayNameResource", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 4)),
+        50 => (b"System.AppUserModel.ID", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 5)),
+        51 => (b"System.AppUserModel.IsDestListSeparator", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 6)),
+        52 => (b"System.AppUserModel.ExcludeFromShowInNewInstall", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 8)),
+        53 => (b"System.AppUserModel.PreventPinning", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 9)),
+        54 => (b"System.AppUserModel.IsDualMode", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 11)),
+        55 => (b"System.AppUserModel.StartPinOption", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 12)),
+        56 => (b"System.AppUserModel.ToastActivatorCLSID", (0x4B399F799F4C2855, 0xF3D5E12DD4E1D0A8, 26)),
+        57 => (b"System.Devices.DeviceDesc", (0x4EFDDF1CA45C254E, 0xE050A846D1672080, 2)),
+        58 => (b"System.Devices.FriendlyName", (0x43FDECC0656A3BB3, 0xCD964A40E04A7784, 12288)),
+        _ => (b"", (0, 0, 0)),
+    }
+}
+/// Names are compared without their case.
+pub fn PSGetPropertyKeyFromName<S: Sys>(s: &S, name: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, 20)?;
+    let w = s.wide(name)?;
+    for i in 0..KNOWN {
+        let (n, k) = known(i);
+        if order_texts(w, ascii(s, n), false) == 0 { put_key(s, to, k)?; return Ok(S_OK); }
+    }
+    Ok(NOT_FOUND)
+}
+pub fn PSGetNameFromPropertyKey<S: Sys>(s: &S, at: u64, to: u64) -> Answer {
+    if at == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let wanted = key(s, at)?;
+    for i in 0..KNOWN {
+        let (n, k) = known(i);
+        if k == wanted { let t = task_text(s, ascii(s, n)); s.w64(to, t)?; return Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK }); }
+    }
+    Ok(NOT_FOUND)
+}
+fn none_there<S: Sys>(s: &S, to: u64, error: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w64(to, 0)?; Ok(error) }
+/// Partial: there is no property schema, and no handlers for files.
+pub fn PSGetPropertyDescription<S: Sys>(s: &S, _key: u64, _iid: u64, to: u64) -> Answer { none_there(s, to, NOT_FOUND) }
+/// Partial: there is no property schema, and no handlers for files.
+pub fn PSGetPropertyDescriptionByName<S: Sys>(s: &S, _name: u64, _iid: u64, to: u64) -> Answer { none_there(s, to, NOT_FOUND) }
+/// Partial: there is no property schema, and no handlers for files.
+pub fn PSGetPropertyDescriptionListFromString<S: Sys>(s: &S, _list: u64, _iid: u64, to: u64) -> Answer { none_there(s, to, NOT_FOUND) }
+/// Partial: there is no property schema, and no handlers for files.
+pub fn PSEnumeratePropertyDescriptions<S: Sys>(s: &S, _filter: u64, _iid: u64, to: u64) -> Answer { none_there(s, to, E_NOTIMPL) }
+/// Partial: there is no property schema, and no handlers for files.
+pub fn PSGetPropertySystem<S: Sys>(s: &S, _iid: u64, to: u64) -> Answer { none_there(s, to, E_NOINTERFACE) }
+/// Partial: there is no property schema, and no handlers for files.
+pub fn PSGetItemPropertyHandler<S: Sys>(s: &S, _item: u64, _write: u64, _iid: u64, to: u64) -> Answer { none_there(s, to, 0x80040154) }
+pub fn PSLookupPropertyHandlerCLSID<S: Sys>(s: &S, path: u64, to: u64) -> Answer { if path == 0 || to == 0 { return Ok(E_INVALIDARG); } s.clear(to, 16)?; Ok(of_win32(2)) }
+/// Partial: the schema's files are taken and not read.
+pub fn PSRegisterPropertySchema<S: Sys>(_s: &S, path: u64) -> Answer { Ok(if path == 0 { E_INVALIDARG } else { S_OK }) }
+/// Partial: as PSRegisterPropertySchema.
+pub fn PSUnregisterPropertySchema<S: Sys>(_s: &S, path: u64) -> Answer { Ok(if path == 0 { E_INVALIDARG } else { S_OK }) }
+pub fn PSRefreshPropertySchema<S: Sys>(_s: &S) -> Answer { Ok(S_OK) }
+/// Partial: without a schema every value is as good as another.
+pub fn PSCoerceToCanonicalValue<S: Sys>(_s: &S, key: u64, v: u64) -> Answer { Ok(if key == 0 || v == 0 { E_INVALIDARG } else { S_OK }) }
+pub fn PSFormatForDisplay<S: Sys>(s: &S, _key: u64, v: u64, _flags: u64, to: u64, room_of: u64) -> Answer { PropVariantToString(s, v, to, room_of) }
+pub fn PSFormatForDisplayAlloc<S: Sys>(s: &S, _key: u64, v: u64, _flags: u64, to: u64) -> Answer { PropVariantToStringAlloc(s, v, to) }
+
+// The property store in memory. Its entries are in the guest's memory, 64 bytes each: a key, or for a named value
+// its name at 24 (a copy), the state at 32 and the PROPVARIANT at 40.
+
+pub const NAMED_PART: u64 = 16;
+pub const BAG_PART: u64 = 24;
+pub const IPROPERTYSTORE: (u64, u64) = (0x44468CF2886D8EEB, 0x99CFBD1DBACD028D);
+pub const ICACHE: (u64, u64) = (0x4E909A913017056D, 0x4FBFAB726C747D93);
+pub const INAMED: (u64, u64) = (0x476497B071604B0F, 0x22148AE9132F7785);
+pub const IBAG: (u64, u64) = (0x11CE42CB55272A00, 0x51B84B00AA003581);
+pub const METHODS: [&[u8]; 9] = [
+    b"MastStore_GetCount", b"MastStore_GetAt", b"MastStore_GetValue", b"MastStore_SetValue", b"MastStore_Commit",
+    b"MastStore_GetState", b"MastStore_GetValueAndState", b"MastStore_SetState", b"MastStore_SetValueAndState",
+];
+pub const NAMED_METHODS: [&[u8]; 4] = [b"MastStore_GetNamedValue", b"MastStore_SetNamedValue", b"MastStore_GetNameCount", b"MastStore_GetNameAt"];
+pub const BAG_METHODS: [&[u8]; 2] = [b"MastStore_Read", b"MastStore_Write"];
+const M_LIST: u64 = 32;
+const M_COUNT: u64 = 40;
+const M_ROOM: u64 = 48;
+const M_SIZE: u64 = 56;
+const ENTRY: u64 = 64;
+const E_NAME: u64 = 24;
+const E_STATE: u64 = 32;
+const E_VALUE: u64 = 40;
+
+pub fn PSCreateMemoryPropertyStore<S: Sys>(s: &S, iid: u64, to: u64) -> Answer {
+    if iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = new(s, PROP_STORE, M_SIZE);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    give_part(s, o, PROP_STORE_NAMED);
+    give_part(s, o, PROP_STORE_BAG);
+    let done = MastObject_QueryInterface(s, o, iid, to)?;
+    release(s, o)?;
+    Ok(done)
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let (list, n) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+    for i in 0..n { let e = list + ENTRY * i; crate::classes::PropVariantClear(s, e + E_VALUE)?; let p = s.r64(e + E_NAME)?; free(s, p); }
+    free(s, list);
+    Ok(())
+}
+/// The entry of a key, or 0.
+fn by_key<S: Sys>(s: &S, o: u64, k: Key) -> Answer {
+    let list = s.r64(o + M_LIST)?;
+    for i in 0..s.r64(o + M_COUNT)? { let e = list + ENTRY * i; if s.r64(e + E_NAME)? == 0 && key(s, e)? == k { return Ok(e); } }
+    Ok(0)
+}
+fn by_name<S: Sys>(s: &S, o: u64, w: Wide) -> Answer {
+    let list = s.r64(o + M_LIST)?;
+    for i in 0..s.r64(o + M_COUNT)? { let e = list + ENTRY * i; let p = s.r64(e + E_NAME)?; if p != 0 && order_texts(s.wide(p)?, w, false) == 0 { return Ok(e); } }
+    Ok(0)
+}
+fn new_entry<S: Sys>(s: &S, o: u64) -> Answer {
+    let (list, n, have) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?, s.r64(o + M_ROOM)?);
+    if n == have {
+        let p = room(s, ENTRY * (2 * have + 8));
+        if p == 0 { return Ok(0); }
+        if n != 0 { copy(p, s.span(list, ENTRY * n, READ)?, ENTRY * n); }
+        free(s, list);
+        s.w64(o + M_LIST, p)?;
+        s.w64(o + M_ROOM, 2 * have + 8)?;
+    }
+    s.w64(o + M_COUNT, n + 1)?;
+    let e = s.r64(o + M_LIST)? + ENTRY * n;
+    s.clear(e, ENTRY)?;
+    Ok(e)
+}
+/// The entries with a key, or those with a name: how many, or where the i-th is.
+fn nth<S: Sys>(s: &S, o: u64, named: bool, wanted: u64) -> Result<(u64, u64), Fault> {
+    let (mut n, mut at) = (0u64, 0u64);
+    let list = s.r64(o + M_LIST)?;
+    for i in 0..s.r64(o + M_COUNT)? {
+        let e = list + ENTRY * i;
+        if (s.r64(e + E_NAME)? != 0) == named { if n == wanted { at = e; } n += 1; }
+    }
+    Ok((n, at))
+}
+fn set_value<S: Sys>(s: &S, e: u64, v: u64) -> Answer {
+    if e == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let done = crate::classes::PropVariantCopy(s, r, v)?;
+    if !failed(done) {
+        crate::classes::PropVariantClear(s, e + E_VALUE)?;
+        let p = s.span(r, 24, READ)?;
+        s.give(e + E_VALUE, p, 24)?;
+        s.w32(e + E_STATE, 1)?;
+    }
+    free(s, r);
+    Ok(done)
+}
+pub fn MastStore_GetCount<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, nth(s, o, false, 0)?.0)?; Ok(S_OK) }
+pub fn MastStore_GetAt<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (_, e) = nth(s, o, false, i & 0xFFFFFFFF)?;
+    if e == 0 { s.clear(to, 20)?; return Ok(E_INVALIDARG); }
+    put_key(s, to, key(s, e)?)?;
+    Ok(S_OK)
+}
+/// A key that isn't there has the value VT_EMPTY, and that is no failure.
+pub fn MastStore_GetValue<S: Sys>(s: &S, o: u64, k: u64, to: u64) -> Answer {
+    if k == 0 || to == 0 { return Ok(E_POINTER); }
+    start(s, to)?;
+    let e = by_key(s, o, key(s, k)?)?;
+    if e == 0 { return Ok(S_OK); }
+    crate::classes::PropVariantCopy(s, to, e + E_VALUE)
+}
+pub fn MastStore_SetValue<S: Sys>(s: &S, o: u64, k: u64, v: u64) -> Answer {
+    if k == 0 || v == 0 { return Ok(E_POINTER); }
+    let wanted = key(s, k)?;
+    let mut e = by_key(s, o, wanted)?;
+    if e == 0 { e = new_entry(s, o)?; if e != 0 { put_key(s, e, wanted)?; } }
+    set_value(s, e, v)
+}
+pub fn MastStore_Commit<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+/// PSC_NORMAL 0, NOTINSOURCE 1, DIRTY 2 and READONLY 3.
+pub fn MastStore_GetState<S: Sys>(s: &S, o: u64, k: u64, to: u64) -> Answer {
+    if k == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w32(to, 0)?;
+    let e = by_key(s, o, key(s, k)?)?;
+    if e == 0 { return Ok(NOT_FOUND); }
+    s.w32(to, s.r32(e + E_STATE)? & 3)?;
+    Ok(S_OK)
+}
+pub fn MastStore_GetValueAndState<S: Sys>(s: &S, o: u64, k: u64, to: u64, state: u64) -> Answer {
+    let done = MastStore_GetState(s, o, k, state)?;
+    if failed(done) { if to != 0 { start(s, to)?; } return Ok(done); }
+    MastStore_GetValue(s, o, k, to)
+}
+pub fn MastStore_SetState<S: Sys>(s: &S, o: u64, k: u64, state: u64) -> Answer {
+    if k == 0 { return Ok(E_POINTER); }
+    let e = by_key(s, o, key(s, k)?)?;
+    if e == 0 { return Ok(NOT_FOUND); }
+    s.w32(e + E_STATE, state & 3)?;
+    Ok(S_OK)
+}
+/// No value takes the key away.
+pub fn MastStore_SetValueAndState<S: Sys>(s: &S, o: u64, k: u64, v: u64, state: u64) -> Answer {
+    if k == 0 { return Ok(E_POINTER); }
+    if v == 0 {
+        let e = by_key(s, o, key(s, k)?)?;
+        if e != 0 { drop_entry(s, o, e)?; }
+        return Ok(S_OK);
+    }
+    let done = MastStore_SetValue(s, o, k, v)?;
+    if failed(done) { return Ok(done); }
+    MastStore_SetState(s, o, k, state)
+}
+fn drop_entry<S: Sys>(s: &S, o: u64, e: u64) -> Result<(), Fault> {
+    crate::classes::PropVariantClear(s, e + E_VALUE)?;
+    let p = s.r64(e + E_NAME)?;
+    free(s, p);
+    let end = s.r64(o + M_LIST)? + ENTRY * s.r64(o + M_COUNT)?;
+    copy(e, e + ENTRY, end - e - ENTRY);
+    s.w64(o + M_COUNT, s.r64(o + M_COUNT)? - 1)
+}
+pub fn MastStore_GetNamedValue<S: Sys>(s: &S, part: u64, name: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_POINTER); }
+    start(s, to)?;
+    let e = by_name(s, part - NAMED_PART, s.wide(name)?)?;
+    if e == 0 { return Ok(S_OK); }
+    crate::classes::PropVariantCopy(s, to, e + E_VALUE)
+}
+fn set_named<S: Sys>(s: &S, o: u64, name: u64, v: u64) -> Answer {
+    let w = s.wide(name)?;
+    let mut e = by_name(s, o, w)?;
+    if e == 0 { e = new_entry(s, o)?; if e != 0 { let t = task_text(s, w); s.w64(e + E_NAME, t)?; } }
+    set_value(s, e, v)
+}
+pub fn MastStore_SetNamedValue<S: Sys>(s: &S, part: u64, name: u64, v: u64) -> Answer { if name == 0 || v == 0 { return Ok(E_POINTER); } set_named(s, part - NAMED_PART, name, v) }
+pub fn MastStore_GetNameCount<S: Sys>(s: &S, part: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, nth(s, part - NAMED_PART, true, 0)?.0)?; Ok(S_OK) }
+/// A BSTR.
+pub fn MastStore_GetNameAt<S: Sys>(s: &S, part: u64, i: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let (_, e) = nth(s, part - NAMED_PART, true, i & 0xFFFFFFFF)?;
+    if e == 0 { return Ok(E_INVALIDARG); }
+    let b = SysAllocString(s, s.r64(e + E_NAME)?)?;
+    s.w64(to, b)?;
+    Ok(S_OK)
+}
+/// IPropertyBag's: into the type that the VARIANT asks for, or as it is for VT_EMPTY.
+pub fn MastStore_Read<S: Sys>(s: &S, part: u64, name: u64, v: u64, _log: u64) -> Answer {
+    if name == 0 || v == 0 { return Ok(E_POINTER); }
+    let wanted = s.r16(v)?;
+    s.w64(v, 0)?;
+    let e = by_name(s, part - BAG_PART, s.wide(name)?)?;
+    if e == 0 { return Ok(E_INVALIDARG); }
+    let done = PropVariantToVariant(s, e + E_VALUE, v)?;
+    if failed(done) || wanted == 0 || wanted == s.r16(v)? { return Ok(done); }
+    variant::VariantChangeType(s, v, v, 0, wanted)
+}
+pub fn MastStore_Write<S: Sys>(s: &S, part: u64, name: u64, v: u64) -> Answer {
+    if name == 0 || v == 0 { return Ok(E_POINTER); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut done = VariantToPropVariant(s, v, r)?;
+    if !failed(done) { done = set_named(s, part - BAG_PART, name, r)?; crate::classes::PropVariantClear(s, r)?; }
+    free(s, r);
+    Ok(done)
+}
+
+// Stores and property bags of the program's.
+
+/// Partial: only what has an IPropertyStore, or an IPropertySetStorage of the summary, is taken; others are refused.
+pub fn PSCreatePropertyStoreFromObject<S: Sys>(s: &S, object: u64, _mode: u64, iid: u64, to: u64) -> Answer {
+    if object == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let p = query(s, object, IPROPERTYSTORE)?;
+    if p == 0 { return Ok(E_NOINTERFACE); }
+    let done = query_at(s, p, iid, to)?;
+    release(s, p)?;
+    Ok(done)
+}
+/// Partial: the value of a PROPERTYDESCRIPTION needs a schema.
+pub fn PSGetPropertyValue<S: Sys>(s: &S, _store: u64, description: u64, to: u64) -> Answer { if description == 0 || to == 0 { return Ok(E_INVALIDARG); } start(s, to)?; Ok(E_NOTIMPL) }
+/// Partial: there is no property schema, and no handlers for files.
+pub fn PSSetPropertyValue<S: Sys>(_s: &S, _store: u64, _description: u64, _v: u64) -> Answer { Ok(E_NOTIMPL) }
+/// Partial: the serialized form, SERIALIZEDPROPSTORAGE, isn't read.
+pub fn PSGetPropertyFromPropertyStorage<S: Sys>(s: &S, _storage: u64, _size: u64, _key: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } start(s, to)?; Ok(E_NOTIMPL) }
+/// Partial: as PSGetPropertyFromPropertyStorage.
+pub fn PSGetNamedPropertyFromPropertyStorage<S: Sys>(s: &S, _storage: u64, _size: u64, _name: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } start(s, to)?; Ok(E_NOTIMPL) }
+
+/// A bag's value as a type, in a VARIANT of the runtime's making that the caller clears: 0 if it isn't there.
+fn bag_read<S: Sys>(s: &S, bag: u64, name: u64, kind: u64) -> Result<Result<u64, u64>, Fault> {
+    if bag == 0 || name == 0 { return Ok(Err(E_INVALIDARG)); }
+    let v = room(s, 24);
+    if v == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    s.w16(v, kind)?;
+    let mut done = invoke(s, bag, 3, &[name, v, 0])?;
+    if !failed(done) && kind != 0 && s.r16(v)? != kind { done = variant::VariantChangeType(s, v, v, 0, kind)?; }
+    if failed(done) { variant::VariantClear(s, v)?; free(s, v); return Ok(Err(done)); }
+    Ok(Ok(v))
+}
+fn bag_done<S: Sys>(s: &S, v: u64) -> Answer { variant::VariantClear(s, v)?; free(s, v); Ok(S_OK) }
+fn bag_number<S: Sys>(s: &S, bag: u64, name: u64, kind: u64, size: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = match bag_read(s, bag, name, kind)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let b = s.r64(v + 8)?;
+    match size { 2 => s.w16(to, b)?, 4 => s.w32(to, if kind == variant::BOOL { if b & 0xFFFF == 0 { 0 } else { 1 } } else { b })?, _ => s.w64(to, b)? }
+    bag_done(s, v)
+}
+fn bag_write<S: Sys>(s: &S, bag: u64, name: u64, kind: u64, bits: u64) -> Answer {
+    if bag == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let v = room(s, 24);
+    if v == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w16(v, kind)?;
+    s.w64(v + 8, bits)?;
+    let done = invoke(s, bag, 4, &[name, v])?;
+    free(s, v);
+    Ok(done)
+}
+/// Bytes as an array of VT_UI1.
+fn bag_bytes<S: Sys>(s: &S, bag: u64, name: u64, from: u64, size: u64) -> Answer {
+    if bag == 0 || name == 0 || from == 0 { return Ok(E_INVALIDARG); }
+    let v = room(s, 24);
+    if v == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut done = array(s, 17, from, size, v)?;
+    if !failed(done) { done = invoke(s, bag, 4, &[name, v])?; variant::VariantClear(s, v)?; }
+    free(s, v);
+    Ok(done)
+}
+fn bag_take<S: Sys>(s: &S, bag: u64, name: u64, to: u64, size: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = match bag_read(s, bag, name, 0)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let done = PropVariantToBuffer(s, v, to, size)?;
+    bag_done(s, v)?;
+    Ok(done)
+}
+pub fn PSPropertyBag_ReadType<S: Sys>(s: &S, bag: u64, name: u64, to: u64, kind: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = match bag_read(s, bag, name, kind & 0xFFFF)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let p = s.span(v, 24, READ)?;
+    s.give(to, p, 24)?;
+    free(s, v);
+    Ok(S_OK)
+}
+pub fn PSPropertyBag_ReadStr<S: Sys>(s: &S, bag: u64, name: u64, to: u64, room_of: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = match bag_read(s, bag, name, BSTR)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let done = PropVariantToString(s, v, to, room_of)?;
+    bag_done(s, v)?;
+    Ok(done)
+}
+pub fn PSPropertyBag_ReadStrAlloc<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = match bag_read(s, bag, name, BSTR)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let done = PropVariantToStringAlloc(s, v, to)?;
+    bag_done(s, v)?;
+    Ok(done)
+}
+pub fn PSPropertyBag_ReadBSTR<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = match bag_read(s, bag, name, BSTR)? { Ok(v) => v, Err(e) => return Ok(e) };
+    s.w64(to, s.r64(v + 8)?)?;
+    free(s, v);
+    Ok(S_OK)
+}
+pub fn PSPropertyBag_WriteStr<S: Sys>(s: &S, bag: u64, name: u64, text: u64) -> Answer {
+    let b = SysAllocString(s, text)?;
+    let done = bag_write(s, bag, name, BSTR, b)?;
+    crate::ole::SysFreeString(s, b)?;
+    Ok(done)
+}
+pub fn PSPropertyBag_WriteBSTR<S: Sys>(s: &S, bag: u64, name: u64, b: u64) -> Answer { bag_write(s, bag, name, BSTR, b) }
+pub fn PSPropertyBag_ReadGUID<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = match bag_read(s, bag, name, 0)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let done = PropVariantToGUID(s, v, to)?;
+    bag_done(s, v)?;
+    Ok(done)
+}
+pub fn PSPropertyBag_WriteGUID<S: Sys>(s: &S, bag: u64, name: u64, id: u64) -> Answer { bag_bytes(s, bag, name, id, 16) }
+pub fn PSPropertyBag_ReadPropertyKey<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_take(s, bag, name, to, 20) }
+pub fn PSPropertyBag_WritePropertyKey<S: Sys>(s: &S, bag: u64, name: u64, k: u64) -> Answer { bag_bytes(s, bag, name, k, 20) }
+pub fn PSPropertyBag_ReadPOINTL<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_take(s, bag, name, to, 8) }
+pub fn PSPropertyBag_WritePOINTL<S: Sys>(s: &S, bag: u64, name: u64, p: u64) -> Answer { bag_bytes(s, bag, name, p, 8) }
+pub fn PSPropertyBag_ReadPOINTS<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_take(s, bag, name, to, 4) }
+pub fn PSPropertyBag_WritePOINTS<S: Sys>(s: &S, bag: u64, name: u64, p: u64) -> Answer { bag_bytes(s, bag, name, p, 4) }
+pub fn PSPropertyBag_ReadRECTL<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_take(s, bag, name, to, 16) }
+pub fn PSPropertyBag_WriteRECTL<S: Sys>(s: &S, bag: u64, name: u64, p: u64) -> Answer { bag_bytes(s, bag, name, p, 16) }
+/// An object, asked for the interface.
+pub fn PSPropertyBag_ReadUnknown<S: Sys>(s: &S, bag: u64, name: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || iid == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let v = match bag_read(s, bag, name, 13)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let o = s.r64(v + 8)?;
+    let done = if o == 0 { E_FAIL } else { query_at(s, o, iid, to)? };
+    bag_done(s, v)?;
+    Ok(done)
+}
+pub fn PSPropertyBag_WriteUnknown<S: Sys>(s: &S, bag: u64, name: u64, o: u64) -> Answer { bag_write(s, bag, name, 13, o) }
+/// A stream is kept as its bytes, and read as a new one.
+pub fn PSPropertyBag_ReadStream<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let v = match bag_read(s, bag, name, 0)? { Ok(v) => v, Err(e) => return Ok(e) };
+    let (kind, at, _, n) = items(s, v)?;
+    let o = if kind != 17 { 0 } else { crate::stream::with_bytes(s, if n == 0 { 0 } else { s.span(at, n, READ)? }, n)? };
+    bag_done(s, v)?;
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_FAIL } else { S_OK })
+}
+pub fn PSPropertyBag_WriteStream<S: Sys>(s: &S, bag: u64, name: u64, stream: u64) -> Answer {
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 88);
+    let done = invoke(s, stream, 12, &[r, 1])?;
+    let size = s.r64(r + 16)?;
+    free(s, r);
+    if failed(done) { return Ok(done); }
+    invoke(s, stream, 5, &[0, 0, 0])?;
+    let b = match crate::marshal::read_stream(s, stream, size)? { Ok(b) => b, Err(e) => return Ok(e) };
+    let p = room(s, size + 1);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    s.give(p, b, size)?;
+    let done = bag_bytes(s, bag, name, p, size)?;
+    free(s, p);
+    Ok(done)
+}
+/// VT_EMPTY takes a value away.
+pub fn PSPropertyBag_Delete<S: Sys>(s: &S, bag: u64, name: u64) -> Answer { bag_write(s, bag, name, 0, 0) }
+
+// The numbers' families.
+
+pub fn PropVariantToBoolean<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::BOOL, to) }
+pub fn PropVariantToBooleanWithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::BOOL, other) }
+pub fn PropVariantToBooleanVector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::BOOL, to, room_of, got) }
+pub fn PropVariantToBooleanVectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::BOOL, to, got) }
+pub fn PropVariantGetBooleanElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::BOOL, to) }
+pub fn VariantToBoolean<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::BOOL, to) }
+pub fn VariantToBooleanWithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::BOOL, other) }
+pub fn VariantToBooleanArray<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::BOOL, to, room_of, got) }
+pub fn VariantToBooleanArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::BOOL, to, got) }
+pub fn VariantGetBooleanElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::BOOL, to) }
+pub fn PropVariantToInt16<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::I2, to) }
+pub fn PropVariantToInt16WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::I2, other) }
+pub fn PropVariantToInt16Vector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::I2, to, room_of, got) }
+pub fn PropVariantToInt16VectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::I2, to, got) }
+pub fn PropVariantGetInt16Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::I2, to) }
+pub fn InitPropVariantFromInt16Vector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { vector(s, variant::I2, from, n, to) }
+pub fn VariantToInt16<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::I2, to) }
+pub fn VariantToInt16WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::I2, other) }
+pub fn VariantToInt16Array<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::I2, to, room_of, got) }
+pub fn VariantToInt16ArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::I2, to, got) }
+pub fn VariantGetInt16Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::I2, to) }
+pub fn InitVariantFromInt16Array<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { array(s, variant::I2, from, n, to) }
+pub fn PropVariantToUInt16<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::UI2, to) }
+pub fn PropVariantToUInt16WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::UI2, other) }
+pub fn PropVariantToUInt16Vector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::UI2, to, room_of, got) }
+pub fn PropVariantToUInt16VectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::UI2, to, got) }
+pub fn PropVariantGetUInt16Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::UI2, to) }
+pub fn InitPropVariantFromUInt16Vector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { vector(s, variant::UI2, from, n, to) }
+pub fn VariantToUInt16<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::UI2, to) }
+pub fn VariantToUInt16WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::UI2, other) }
+pub fn VariantToUInt16Array<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::UI2, to, room_of, got) }
+pub fn VariantToUInt16ArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::UI2, to, got) }
+pub fn VariantGetUInt16Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::UI2, to) }
+pub fn InitVariantFromUInt16Array<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { array(s, variant::UI2, from, n, to) }
+pub fn PropVariantToInt32<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::I4, to) }
+pub fn PropVariantToInt32WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::I4, other) }
+pub fn PropVariantToInt32Vector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::I4, to, room_of, got) }
+pub fn PropVariantToInt32VectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::I4, to, got) }
+pub fn PropVariantGetInt32Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::I4, to) }
+pub fn InitPropVariantFromInt32Vector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { vector(s, variant::I4, from, n, to) }
+pub fn VariantToInt32<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::I4, to) }
+pub fn VariantToInt32WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::I4, other) }
+pub fn VariantToInt32Array<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::I4, to, room_of, got) }
+pub fn VariantToInt32ArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::I4, to, got) }
+pub fn VariantGetInt32Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::I4, to) }
+pub fn InitVariantFromInt32Array<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { array(s, variant::I4, from, n, to) }
+pub fn PropVariantToUInt32<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::UI4, to) }
+pub fn PropVariantToUInt32WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::UI4, other) }
+pub fn PropVariantToUInt32Vector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::UI4, to, room_of, got) }
+pub fn PropVariantToUInt32VectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::UI4, to, got) }
+pub fn PropVariantGetUInt32Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::UI4, to) }
+pub fn InitPropVariantFromUInt32Vector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { vector(s, variant::UI4, from, n, to) }
+pub fn VariantToUInt32<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::UI4, to) }
+pub fn VariantToUInt32WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::UI4, other) }
+pub fn VariantToUInt32Array<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::UI4, to, room_of, got) }
+pub fn VariantToUInt32ArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::UI4, to, got) }
+pub fn VariantGetUInt32Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::UI4, to) }
+pub fn InitVariantFromUInt32Array<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { array(s, variant::UI4, from, n, to) }
+pub fn PropVariantToInt64<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::I8, to) }
+pub fn PropVariantToInt64WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::I8, other) }
+pub fn PropVariantToInt64Vector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::I8, to, room_of, got) }
+pub fn PropVariantToInt64VectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::I8, to, got) }
+pub fn PropVariantGetInt64Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::I8, to) }
+pub fn InitPropVariantFromInt64Vector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { vector(s, variant::I8, from, n, to) }
+pub fn VariantToInt64<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::I8, to) }
+pub fn VariantToInt64WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::I8, other) }
+pub fn VariantToInt64Array<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::I8, to, room_of, got) }
+pub fn VariantToInt64ArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::I8, to, got) }
+pub fn VariantGetInt64Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::I8, to) }
+pub fn InitVariantFromInt64Array<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { array(s, variant::I8, from, n, to) }
+pub fn PropVariantToUInt64<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::UI8, to) }
+pub fn PropVariantToUInt64WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::UI8, other) }
+pub fn PropVariantToUInt64Vector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::UI8, to, room_of, got) }
+pub fn PropVariantToUInt64VectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::UI8, to, got) }
+pub fn PropVariantGetUInt64Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::UI8, to) }
+pub fn InitPropVariantFromUInt64Vector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { vector(s, variant::UI8, from, n, to) }
+pub fn VariantToUInt64<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::UI8, to) }
+pub fn VariantToUInt64WithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::UI8, other) }
+pub fn VariantToUInt64Array<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::UI8, to, room_of, got) }
+pub fn VariantToUInt64ArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::UI8, to, got) }
+pub fn VariantGetUInt64Elem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::UI8, to) }
+pub fn InitVariantFromUInt64Array<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { array(s, variant::UI8, from, n, to) }
+pub fn PropVariantToDouble<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::R8, to) }
+pub fn PropVariantToDoubleWithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::R8, other) }
+pub fn PropVariantToDoubleVector<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::R8, to, room_of, got) }
+pub fn PropVariantToDoubleVectorAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::R8, to, got) }
+pub fn PropVariantGetDoubleElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::R8, to) }
+pub fn InitPropVariantFromDoubleVector<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { vector(s, variant::R8, from, n, to) }
+pub fn VariantToDouble<S: Sys>(s: &S, v: u64, to: u64) -> Answer { to_number(s, v, variant::R8, to) }
+pub fn VariantToDoubleWithDefault<S: Sys>(s: &S, v: u64, other: u64) -> Answer { number_or(s, v, variant::R8, other) }
+pub fn VariantToDoubleArray<S: Sys>(s: &S, v: u64, to: u64, room_of: u64, got: u64) -> Answer { to_numbers(s, v, variant::R8, to, room_of, got) }
+pub fn VariantToDoubleArrayAlloc<S: Sys>(s: &S, v: u64, to: u64, got: u64) -> Answer { alloc_numbers(s, v, variant::R8, to, got) }
+pub fn VariantGetDoubleElem<S: Sys>(s: &S, v: u64, i: u64, to: u64) -> Answer { elem_number(s, v, i, variant::R8, to) }
+pub fn InitVariantFromDoubleArray<S: Sys>(s: &S, from: u64, n: u64, to: u64) -> Answer { array(s, variant::R8, from, n, to) }
+pub fn PSPropertyBag_ReadBOOL<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_number(s, bag, name, variant::BOOL, 4, to) }
+pub fn PSPropertyBag_WriteBOOL<S: Sys>(s: &S, bag: u64, name: u64, v: u64) -> Answer { bag_write(s, bag, name, variant::BOOL, if v & 0xFFFFFFFF == 0 { 0 } else { 0xFFFF }) }
+pub fn PSPropertyBag_ReadSHORT<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_number(s, bag, name, variant::I2, 2, to) }
+pub fn PSPropertyBag_WriteSHORT<S: Sys>(s: &S, bag: u64, name: u64, v: u64) -> Answer { bag_write(s, bag, name, variant::I2, v) }
+pub fn PSPropertyBag_ReadInt<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_number(s, bag, name, variant::I4, 4, to) }
+pub fn PSPropertyBag_WriteInt<S: Sys>(s: &S, bag: u64, name: u64, v: u64) -> Answer { bag_write(s, bag, name, variant::I4, v) }
+pub fn PSPropertyBag_ReadLONG<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_number(s, bag, name, variant::I4, 4, to) }
+pub fn PSPropertyBag_WriteLONG<S: Sys>(s: &S, bag: u64, name: u64, v: u64) -> Answer { bag_write(s, bag, name, variant::I4, v) }
+pub fn PSPropertyBag_ReadDWORD<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_number(s, bag, name, variant::UI4, 4, to) }
+pub fn PSPropertyBag_WriteDWORD<S: Sys>(s: &S, bag: u64, name: u64, v: u64) -> Answer { bag_write(s, bag, name, variant::UI4, v) }
+pub fn PSPropertyBag_ReadULONGLONG<S: Sys>(s: &S, bag: u64, name: u64, to: u64) -> Answer { bag_number(s, bag, name, variant::UI8, 8, to) }
+pub fn PSPropertyBag_WriteULONGLONG<S: Sys>(s: &S, bag: u64, name: u64, v: u64) -> Answer { bag_write(s, bag, name, variant::UI8, v) }
+
+// A PROPVARIANT as the bytes of a SERIALIZEDPROPERTYVALUE: those of a property set, see `propset`.
+
+pub fn StgSerializePropVariant<S: Sys>(s: &S, v: u64, to: u64, size: u64) -> Answer {
+    if v == 0 || to == 0 || size == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    s.w32(size, 0)?;
+    let mut b = Buffer::new(s);
+    if !crate::propset::put_variant(s, &mut b, v, 1200)? { return Ok(E_INVALIDARG); }
+    let p = room(s, b.size);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    s.give(p, b.at, b.size)?;
+    s.w64(to, p)?;
+    s.w32(size, b.size)?;
+    Ok(S_OK)
+}
+pub fn StgDeserializePropVariant<S: Sys>(s: &S, from: u64, size: u64, to: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    if from == 0 || to == 0 || size < 4 { return Ok(E_INVALIDARG); }
+    start(s, to)?;
+    let at = bytes(s, from, size)?;
+    Ok(match crate::propset::from_bytes(s, at, size, to)? { Some(_) => S_OK, None => { start(s, to)?; E_INVALIDARG } })
+}

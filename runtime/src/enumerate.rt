@@ -1,0 +1,144 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! COM's enumerators, IEnumXXXX: all have the methods Next, Skip, Reset and Clone, and differ in what an element
+//! is. One class of Mast's is all of them. Its elements are a list that it has from the start, a snapshot, which
+//! its clones share; each element that Next gives is a copy of the caller's own.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{copy, give_back, keep};
+use crate::state::*;
+
+pub const METHODS: [&[u8]; 4] = [b"MastEnum_Next", b"MastEnum_Skip", b"MastEnum_Reset", b"MastEnum_Clone"];
+
+// What the elements are, and so how one is copied and let go of.
+/// Bytes with nothing to own.
+pub const PLAIN: u64 = 0;
+/// An interface pointer: IEnumUnknown, IEnumMoniker, IEnumConnectionPoints.
+pub const POINTER: u64 = 1;
+/// An LPOLESTR, a copy of which the caller frees: IEnumString.
+pub const TEXT: u64 = 2;
+/// A structure whose first field is an LPOLESTR: STATSTG and STATPROPSTG.
+pub const NAMED: u64 = 3;
+/// A STATDATA: a FORMATETC, flags at 32, the sink at 40 and its number at 48.
+pub const SINK: u64 = 4;
+/// OLEVERB: the name at 8.
+pub const VERB: u64 = 5;
+/// A FORMATETC: a target device at 8.
+pub const FORMAT: u64 = 6;
+/// A VARIANT, of 24 bytes.
+pub const VARIANT: u64 = 7;
+
+/// The IID of the interface that it is.
+pub const E_IID: u64 = 16;
+const E_LIST: u64 = 32;
+const E_AT: u64 = 40;
+const E_SIZE: u64 = 48;
+
+// The list, in the runtime's memory: how many enumerators have it, the kind and size of an element, how many there
+// are, and then the elements, which own what they point to in the guest's memory.
+const L_USERS: u64 = 0;
+const L_KIND: u64 = 8;
+const L_EACH: u64 = 16;
+const L_COUNT: u64 = 24;
+const L_ITEMS: u64 = 32;
+
+/// An enumerator over `count` elements at `items` of the runtime's memory, whose texts and references it takes.
+pub fn new_enum<S: Sys>(s: &S, iid: (u64, u64), kind: u64, each: u64, count: u64, items: u64) -> u64 {
+    let l = keep(L_ITEMS + each * count);
+    poke(l + L_USERS, 1);
+    poke(l + L_KIND, kind);
+    poke(l + L_EACH, each);
+    poke(l + L_COUNT, count);
+    copy(l + L_ITEMS, items, each * count);
+    over(s, iid, l, 0)
+}
+fn over<S: Sys>(s: &S, iid: (u64, u64), l: u64, at: u64) -> u64 {
+    let e = new(s, ENUM, E_SIZE);
+    if e == 0 { return 0; }
+    poke(e + E_IID, iid.0);
+    poke(e + E_IID + 8, iid.1);
+    poke(e + E_LIST, l);
+    poke(e + E_AT, at);
+    e
+}
+/// Where an element's text or interface is in it.
+fn owned_at(kind: u64) -> u64 { match kind { VERB | FORMAT => 8, SINK => 40, _ => 0 } }
+
+/// Makes a copied element's text or reference its own.
+fn own_element<S: Sys>(s: &S, kind: u64, at: u64) -> Result<(), Fault> {
+    let place = at + owned_at(kind);
+    match kind {
+        PLAIN => {}
+        POINTER | SINK => { let p = s.r64(place)?; add_ref(s, p)?; }
+        TEXT | NAMED | VERB => { let p = s.r64(place)?; let c = task_copy(s, p)?; s.w64(place, c)?; }
+        FORMAT => {
+            // DVTARGETDEVICE has its size first.
+            let p = s.r64(place)?;
+            if p != 0 {
+                let size = s.r32(p)?;
+                let c = room(s, size);
+                if c != 0 { s.give(c, s.span(p, size, READ)?, size)?; }
+                s.w64(place, c)?;
+            }
+        }
+        _ => { let from = room(s, 24); s.give(from, at, 24)?; s.w16(at, 0)?; crate::variant::VariantCopy(s, at, from)?; free(s, from); }
+    }
+    Ok(())
+}
+fn drop_element<S: Sys>(s: &S, kind: u64, at: u64) -> Result<(), Fault> {
+    let p = peek(at + owned_at(kind));
+    match kind {
+        PLAIN => {}
+        POINTER | SINK => { release(s, p)?; }
+        VARIANT => { let v = room(s, 24); if v != 0 { s.give(v, at, 24)?; crate::variant::VariantClear(s, v)?; free(s, v); } }
+        _ => free(s, p),
+    }
+    Ok(())
+}
+pub fn gone<S: Sys>(s: &S, e: u64) -> Result<(), Fault> {
+    let l = s.r64(e + E_LIST)?;
+    let users = peek(l + L_USERS) - 1;
+    poke(l + L_USERS, users);
+    if users != 0 { return Ok(()); }
+    let (kind, each, count) = (peek(l + L_KIND), peek(l + L_EACH), peek(l + L_COUNT));
+    for i in 0..count { drop_element(s, kind, l + L_ITEMS + each * i)?; }
+    give_back(l);
+    Ok(())
+}
+pub fn MastEnum_Next<S: Sys>(s: &S, e: u64, count: u64, to: u64, fetched: u64) -> Answer {
+    let wanted = count & 0xFFFFFFFF;
+    if to == 0 || (wanted != 1 && fetched == 0) { return Ok(E_INVALIDARG); }
+    let l = s.r64(e + E_LIST)?;
+    let at = s.r64(e + E_AT)?;
+    let each = peek(l + L_EACH);
+    let n = least(wanted, peek(l + L_COUNT) - at);
+    s.span(to, most(each * n, 1), WRITE)?;
+    if fetched != 0 { s.w32(fetched, n)?; }
+    s.w64(e + E_AT, at + n)?;
+    for i in 0..n {
+        s.give(to + each * i, l + L_ITEMS + each * (at + i), each)?;
+        own_element(s, peek(l + L_KIND), to + each * i)?;
+    }
+    Ok(if n == wanted { S_OK } else { S_FALSE })
+}
+pub fn MastEnum_Skip<S: Sys>(s: &S, e: u64, count: u64) -> Answer {
+    let wanted = count & 0xFFFFFFFF;
+    let l = s.r64(e + E_LIST)?;
+    let at = s.r64(e + E_AT)?;
+    let n = least(wanted, peek(l + L_COUNT) - at);
+    s.w64(e + E_AT, at + n)?;
+    Ok(if n == wanted { S_OK } else { S_FALSE })
+}
+pub fn MastEnum_Reset<S: Sys>(s: &S, e: u64) -> Answer { s.w64(e + E_AT, 0)?; Ok(S_OK) }
+pub fn MastEnum_Clone<S: Sys>(s: &S, e: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let l = s.r64(e + E_LIST)?;
+    let c = over(s, guid(s, e + E_IID)?, l, s.r64(e + E_AT)?);
+    if c == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(l + L_USERS, peek(l + L_USERS) + 1);
+    s.w64(to, c)?;
+    Ok(S_OK)
+}

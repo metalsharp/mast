@@ -18,15 +18,19 @@ compile() { clang -target arm64-apple-macos27.0 "$@"; }
 
 rm -rf build/host "$framework"
 mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources,Helpers}
-for part in dispatch shims entry threads launch keychain; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
+for part in dispatch shims entry threads launch keychain native; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
 compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
 compile -c cpu/host.s -o build/host/cpu-host.o
 compile -c build/tables.s -o build/host/tables.o
 compile -c build/text.s -o build/host/text.o
-compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/ui.m -o build/host/ui.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/ui.m -o build/host/ui.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I . -c host/input.m -o build/host/input.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/bundles.m -o build/host/bundles.o
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
+compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
+compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/bridge-ui.m -o build/host/bridge-ui.o
 
 # All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.
 sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > build/host/visible
@@ -34,7 +38,8 @@ printf '_mast_host_main\n_mast_command\n' >> build/host/visible
 compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/runtime.o build/cpu.o \
   -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip \
   -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
-  -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework CoreServices
+  -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework CoreServices -framework Metal \
+  -framework IOKit
 compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
   -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
 # The kernel sets the __GUEST segment aside before anything else gets memory, so that programs find their usual
@@ -46,8 +51,14 @@ compile -o "$version/Helpers/mast" host/mast.s "$version/Libraries/libmast.dylib
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include -DMAST_APP_STUB host/app.m -o "$version/Helpers/mast-stub" \
   -framework AppKit -framework UniformTypeIdentifiers
 
-cp include/mast.h "$version/Headers/"
+# Mast's own bridges. Those of others, such as Mullion, are built in their own repositories; MAST_MORE_BRIDGES names a
+# folder that has a folder for each, as this one has.
+bash bridges/build.sh "$version/Bridges"
+[ -z "${MAST_MORE_BRIDGES:-}" ] || cp -R "$MAST_MORE_BRIDGES"/. "$version/Bridges/"
+
+cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist LICENSE "$version/Resources/"
+python3 tools/hive.py resources/registry.txt build/resources/system.hive
 cp -R build/resources/system build/resources/system.hive build/resources/signatures.db "$version/Resources/"
 cp -R resources/files/. "$version/Resources/system/"
 grep -v '^#' resources/folders | while IFS= read -r folder; do mkdir -p "$version/Resources/system/$folder"; done
@@ -64,7 +75,7 @@ iconutil -c icns build/host/Mast.iconset -o "$version/Resources/Mast.icns"
 # mast-host.app's own, which the Dock shows from the start, before a program's is known.
 mkdir -p "$app/Contents/Resources" && cp "$version/Resources/Mast.icns" "$app/Contents/Resources/Mast.icns"
 ln -s A "$framework/Versions/Current"
-for name in mast Headers Libraries Helpers Resources; do ln -s "Versions/Current/$name" "$framework/$name"; done
+for name in mast Headers Libraries Helpers Resources Bridges; do ln -s "Versions/Current/$name" "$framework/$name"; done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -72,6 +83,8 @@ security cms -D -i "$MAST_PROFILE" -o "$work/profile.plist" 2>/dev/null
 plutil -extract Entitlements xml1 -o "$work/entitlements.plist" "$work/profile.plist"
 plutil -remove keychain-access-groups "$work/entitlements.plist"
 plutil -insert 'com\.apple\.security\.cs\.allow-jit' -bool true "$work/entitlements.plist"
+# Programs that record: the Mac asks the person at the first use.
+plutil -insert 'com\.apple\.security\.device\.audio-input' -bool true "$work/entitlements.plist"
 identifier=$(plutil -extract 'com\.apple\.application-identifier' raw -o - "$work/entitlements.plist")
 cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "${identifier#*.}" "$app/Contents/Info.plist"
@@ -79,7 +92,14 @@ cp "$MAST_PROFILE" "$app/Contents/embedded.provisionprofile"
 xattr -cr "$framework"
 sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$@" 2>&1 | grep -v 'replacing existing signature' || true; }
 sign "$version/Libraries/libmast.dylib"
+for library in "$version"/Bridges/*/*.dylib; do sign "$library"; done
 sign --entitlements "$work/entitlements.plist" "$app"
+# The same again for games: Game Mode is for the process that owns the window, by what its own app says of itself.
+game=$version/Helpers/mast-host-game.app
+cp -R "$app" "$game"
+plutil -replace LSApplicationCategoryType -string public.app-category.games "$game/Contents/Info.plist"
+plutil -replace LSSupportsGameMode -bool true "$game/Contents/Info.plist"
+sign --entitlements "$work/entitlements.plist" "$game"
 sign --identifier framework.mast.command "$version/Helpers/mast"
 sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
 sign "$framework"

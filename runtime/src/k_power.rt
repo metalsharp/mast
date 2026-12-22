@@ -1,0 +1,255 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's power, and how busy the system is: the battery, what keeps the Mac awake, the processors' times and
+//! the memory's state.
+
+use crate::effects::*;
+use crate::k_base::{bool_of, fail, refuse};
+use crate::object::{self, HELD};
+use crate::own::{fill, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+
+const ERROR_INVALID_PARAMETER: u64 = 87;
+
+/// The call of `host/ui.m` that tells of the battery: bit 0 if the Mac has one, 1 if it runs on the mains, 2 if it
+/// charges, from bit 8 the percentage, and from bit 32 the seconds left, or 0 if they aren't known. A host that
+/// doesn't know the call gives 0, which is a Mac without a battery.
+const UI_POWER: u64 = 60;
+/// Keeps the system, and the display, from sleeping.
+const UI_AWAKE: u64 = 38;
+
+/// The battery: whether there is one, and the numbers of SYSTEM_POWER_STATUS.
+fn battery<S: Sys>(s: &S) -> (bool, bool, bool, u64, u64) {
+    let v = s.ui(UI_POWER, 0, 0, 0, 0, 0, 0);
+    if v & 1 == 0 { return (false, true, false, 255, 0xFFFFFFFF); }
+    let left = v >> 32;
+    (true, v & 2 != 0, v & 4 != 0, (v >> 8) & 0xFF, if left == 0 { 0xFFFFFFFF } else { left })
+}
+
+/// GetSystemPowerStatus: SYSTEM_POWER_STATUS, 12 bytes: ACLineStatus, BatteryFlag, BatteryLifePercent,
+/// SystemStatusFlag, and the seconds left and the seconds that a full battery lasts, which the Mac doesn't tell.
+pub fn GetSystemPowerStatus<S: Sys>(s: &S, to: u64) -> Answer {
+    let p = s.span(to, 12, WRITE)?;
+    let (there, mains, charging, percent, left) = battery(s);
+    fill(p, 0, 12);
+    poke8(p, bool_of(mains));
+    // 1 high, above 66 percent; 2 low, below 33; 4 critical, below 5; 8 charging; 128 no battery.
+    let mut flag = if !there { 128 } else if percent > 66 { 1 } else if percent < 5 { 4 } else if percent < 33 { 2 } else { 0 };
+    if charging { flag |= 8; }
+    poke8(p + 1, flag);
+    poke8(p + 2, percent);
+    poke32(p + 4, if mains { 0xFFFFFFFF } else { left });
+    poke32(p + 8, 0xFFFFFFFF);
+    Ok(1)
+}
+/// SYSTEM_BATTERY_STATE for `powrprof`: 32 bytes at `p`, in the runtime's memory.
+pub fn battery_state<S: Sys>(s: &S, p: u64) {
+    let (there, mains, charging, percent, left) = battery(s);
+    fill(p, 0, 32);
+    poke8(p, bool_of(mains));
+    poke8(p + 1, bool_of(there));
+    poke8(p + 2, bool_of(charging));
+    poke8(p + 3, bool_of(there && !mains));
+    if there {
+        // The Mac tells no capacity in milliwatt hours, so the percentage stands for it.
+        poke32(p + 8, 100);
+        poke32(p + 12, percent);
+    }
+    poke32(p + 20, if there && !mains { left } else { 0 });
+}
+
+const ES_SYSTEM_REQUIRED: u64 = 1;
+const ES_DISPLAY_REQUIRED: u64 = 2;
+const ES_USER_PRESENT: u64 = 4;
+const ES_AWAYMODE_REQUIRED: u64 = 0x40;
+const ES_CONTINUOUS: u64 = 0x80000000;
+
+/// Has the Mac stay awake as long as a thread's state or a power request asks for it.
+fn keep_awake<S: Sys>(s: &S) {
+    let mut wanted = 0u64;
+    let mut t = s.p(THREADS);
+    while t != 0 { wanted |= peek(t + EXECUTION_STATE); t = peek(t + NEXT_THREAD); }
+    wanted |= s.t(EXECUTION_STATE);
+    let mut r = s.p(POWER_REQUESTS);
+    while r != 0 {
+        if peek(r + REQUEST_COUNTS) != 0 { wanted |= ES_DISPLAY_REQUIRED; }
+        if peek(r + REQUEST_COUNTS + 8) != 0 || peek(r + REQUEST_COUNTS + 16) != 0 { wanted |= ES_SYSTEM_REQUIRED; }
+        r = peek(r + object::HELD_NEXT);
+    }
+    let system = wanted & (ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED) != 0;
+    s.ui(UI_AWAKE, bool_of(system), bool_of(wanted & ES_DISPLAY_REQUIRED != 0), 0, 0, 0, 0);
+}
+
+/// SetThreadExecutionState: the state before, or 0 for flags that there aren't. Partial: a state set without
+/// ES_CONTINUOUS starts the Mac's idle timer anew on Windows; here it is taken and changes nothing.
+pub fn SetThreadExecutionState<S: Sys>(s: &S, flags: u64) -> Answer {
+    let flags = flags & 0xFFFFFFFF;
+    let known = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT | ES_AWAYMODE_REQUIRED | ES_CONTINUOUS;
+    if flags & !known != 0 || (flags & ES_USER_PRESENT != 0 && flags & ES_CONTINUOUS != 0) { return fail(s, ERROR_INVALID_PARAMETER); }
+    if flags & ES_AWAYMODE_REQUIRED != 0 && flags & ES_CONTINUOUS == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let before = s.t(EXECUTION_STATE) | ES_CONTINUOUS;
+    if flags & ES_CONTINUOUS != 0 {
+        s.set_t(EXECUTION_STATE, flags);
+        keep_awake(s);
+    }
+    Ok(before)
+}
+
+// Power requests: an object, whose counts of PowerRequestDisplayRequired, SystemRequired, AwayModeRequired and
+// ExecutionRequired are the calls of PowerSetRequest that PowerClearRequest hasn't undone.
+
+const REQUEST_COUNTS: u64 = 96;
+
+/// PowerCreateRequest: a REASON_CONTEXT, whose version is 0 and which has flags for a text of its own or one of a
+/// module, in a request that nothing is asked of yet.
+pub fn PowerCreateRequest<S: Sys>(s: &S, context: u64) -> Answer {
+    if context == 0 { fail(s, ERROR_INVALID_PARAMETER)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    let (version, flags) = (s.r32(context)?, s.r32(context + 4)?);
+    if version != 0 || flags & 0xFFFFFFFF > 2 || flags == 3 { fail(s, ERROR_INVALID_PARAMETER)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    let o = object::held(s, object::HELD_POWER);
+    poke(o + object::HELD_NEXT, s.p(POWER_REQUESTS));
+    s.set_p(POWER_REQUESTS, o);
+    object::open(s, o)
+}
+fn request<S: Sys>(s: &S, h: u64, kind: u64, set: bool) -> Answer {
+    let o = match object::get(s, h, HELD) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if peek(o + object::HELD_KIND) != object::HELD_POWER { return fail(s, 6); }
+    if kind & 0xFFFFFFFF > 3 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let at = o + REQUEST_COUNTS + 8 * (kind & 3);
+    if set { poke(at, peek(at) + 1); } else {
+        if peek(at) == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+        poke(at, peek(at) - 1);
+    }
+    keep_awake(s);
+    Ok(1)
+}
+pub fn PowerSetRequest<S: Sys>(s: &S, h: u64, kind: u64) -> Answer { request(s, h, kind, true) }
+pub fn PowerClearRequest<S: Sys>(s: &S, h: u64, kind: u64) -> Answer { request(s, h, kind, false) }
+/// The last handle to a request closed: what it asked for ends.
+pub fn request_closed<S: Sys>(s: &S, o: u64) {
+    let mut at = s.p(POWER_REQUESTS);
+    if at == o { s.set_p(POWER_REQUESTS, peek(o + object::HELD_NEXT)); } else {
+        while at != 0 && peek(at + object::HELD_NEXT) != o { at = peek(at + object::HELD_NEXT); }
+        if at != 0 { poke(at + object::HELD_NEXT, peek(o + object::HELD_NEXT)); }
+    }
+    keep_awake(s);
+}
+/// SetSystemPowerState: a program may not have the Mac sleep: ERROR_PRIVILEGE_NOT_HELD, as for one without
+/// SeShutdownPrivilege.
+pub fn SetSystemPowerState<S: Sys>(s: &S, _suspend: u64, _force: u64) -> Answer { fail(s, 1314) }
+
+/// GetSystemTimes: how long all processors together were idle, and ran the system, which counts the idle time too,
+/// and programs, since the start, from the host's ticks of 10 ms.
+pub fn GetSystemTimes<S: Sys>(s: &S, idle: u64, kernel: u64, user: u64) -> Answer {
+    for at in [idle, kernel, user].iter() { if *at != 0 { s.span(*at, 8, WRITE)?; } }
+    let b = scratch(s, 16);
+    fill(b, 0, 16);
+    // HOST_CPU_LOAD_INFO: the ticks of programs, the system, idling, and programs of low priority.
+    if !s.host_counts(3, b, 4) { return fail(s, 31); }
+    let unit = 100000;
+    s.want64(idle, peek32(b + 8) * unit)?;
+    s.want64(kernel, (peek32(b + 4) + peek32(b + 8)) * unit)?;
+    s.want64(user, (peek32(b) + peek32(b + 12)) * unit)?;
+    Ok(1)
+}
+
+/// The bytes of memory that nothing uses or that can be taken back at once, and those of the files' cache; from
+/// HOST_VM_INFO64, whose first words are the free, active, inactive and wired pages, and whose words 16 and 17 those
+/// that can go and those read ahead.
+pub fn free_memory<S: Sys>(s: &S) -> (u64, u64) {
+    let b = scratch(s, 160);
+    fill(b, 0, 160);
+    let page = most(s.fact(b"hw.pagesize") & 0xFFFFFFFF, 4096);
+    if !s.host_counts(4, b, 38) { return (s.memory() / 2, s.memory() / 8); }
+    ((peek32(b) + peek32(b + 8)) * page, peek32(b + 8) * page)
+}
+/// K32GetPerformanceInfo: PERFORMANCE_INFORMATION, 104 bytes, whose numbers are of pages of 4 KB.
+pub fn K32GetPerformanceInfo<S: Sys>(s: &S, to: u64, size: u64) -> Answer {
+    if size & 0xFFFFFFFF < 104 { return fail(s, 24); }
+    let p = s.span(to, 104, WRITE)?;
+    let (free, cache) = free_memory(s);
+    let all = s.memory();
+    let used = all - least(free, all);
+    fill(p, 0, 104);
+    poke32(p, 104);
+    poke(p + 8, used / 4096);
+    poke(p + 16, 2 * all / 4096);
+    poke(p + 24, used / 4096);
+    poke(p + 32, all / 4096);
+    poke(p + 40, free / 4096);
+    poke(p + 48, cache / 4096);
+    // The kernel's own memory isn't told; a sixteenth of what is used stands for it, half of it paged.
+    poke(p + 56, used / 16 / 4096);
+    poke(p + 64, used / 32 / 4096);
+    poke(p + 72, used / 32 / 4096);
+    poke(p + 80, 4096);
+    let (handles, threads) = (handle_count(s), most(s.p(THREAD_COUNT), 1));
+    poke32(p + 88, handles);
+    poke32(p + 92, 1);
+    poke32(p + 96, threads);
+    Ok(1)
+}
+/// How many handles of the process are open.
+pub fn handle_count<S: Sys>(s: &S) -> u64 {
+    let (mut i, mut n) = (0u64, 0u64);
+    while i < s.p(HANDLE_LIMIT) { if peek(s.p(HANDLES) + 8 * i) != 0 { n += 1; } i += 1; }
+    n
+}
+/// GetProcessHandleCount. Partial: only this process's are known.
+pub fn GetProcessHandleCount<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    match object::get(s, h, object::PROCESS_OBJECT) {
+        Ok(o) => if crate::child::other(o) { fail(s, 5) } else { s.w32(to, handle_count(s))?; Ok(1) },
+        Err(e) => refuse(s, e),
+    }
+}
+
+/// GetPhysicallyInstalledSystemMemory: in kilobytes.
+pub fn GetPhysicallyInstalledSystemMemory<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    s.w64(to, s.memory() / 1024)?;
+    Ok(1)
+}
+
+// Memory resource notifications: LowMemoryResourceNotification 0 and HighMemoryResourceNotification 1. Each is an
+// event that stays set or not. Partial: it has the state of when it was made or last queried.
+
+const NOTIFICATION: u64 = 0x4D52;
+/// Whether memory is low, or there is plenty: less than a 32nd of it, or more than an eighth.
+fn memory_is<S: Sys>(s: &S, kind: u64) -> bool {
+    let (free, _) = free_memory(s);
+    if kind == 0 { free < s.memory() / 32 } else { free > s.memory() / 8 }
+}
+pub fn CreateMemoryResourceNotification<S: Sys>(s: &S, kind: u64) -> Answer {
+    let kind = kind & 0xFFFFFFFF;
+    if kind > 1 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let o = object::new(object::EVENT);
+    poke(o + object::LIMIT, 1);
+    poke(o + object::SIGNAL, bool_of(memory_is(s, kind)));
+    poke(o + object::OWNER, NOTIFICATION + kind);
+    object::open(s, o)
+}
+pub fn QueryMemoryResourceNotification<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let o = match object::get(s, h, object::EVENT) { Ok(o) => o, Err(_) => return fail(s, ERROR_INVALID_PARAMETER) };
+    let kind = peek(o + object::OWNER).wrapping_sub(NOTIFICATION);
+    if kind > 1 || to == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    s.span(to, 4, WRITE)?;
+    let now = memory_is(s, kind);
+    poke(o + object::SIGNAL, bool_of(now));
+    if now { crate::sync::signal(s, o); }
+    s.w32(to, bool_of(now))?;
+    set_last_error(s, 0);
+    Ok(1)
+}
+
+/// The last handle to an object of a small DLL's closed.
+pub fn held_closed<S: Sys>(s: &S, o: u64) {
+    match peek(o + object::HELD_KIND) {
+        object::HELD_POWER => request_closed(s, o),
+        object::HELD_UPDATE => crate::k_resources::update_closed(o),
+        object::HELD_SERVICE => crate::services::closed(o),
+        object::HELD_CONTEXT => crate::k_actctx::closed(o),
+        _ => {}
+    }
+}

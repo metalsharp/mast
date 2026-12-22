@@ -1,0 +1,122 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Layered windows: their opacity, a color that is seen through, and UpdateLayeredWindow, which gives a window its
+//! whole picture with an alpha for each pixel. The Mac composes them, so none of it is drawn here.
+
+use crate::effects::*;
+use crate::own::{fill, keep};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::window;
+use crate::window::*;
+
+// What a layered window has, kept at W_LAYERED: flags (LWA_COLORKEY 1, LWA_ALPHA 2, and 256 for a picture by
+// UpdateLayeredWindow), the key as COLORREF, and the opacity.
+const L_FLAGS: u64 = 0;
+const L_KEY: u64 = 8;
+const L_ALPHA: u64 = 16;
+const PICTURE: u64 = 256;
+
+fn layered<S: Sys>(s: &S, h: u64) -> u64 {
+    let w = window::record(s, h);
+    if w == 0 { set_last_error(s, 1400); return 0; }
+    if peek(w + W_EXSTYLE) & WS_EX_LAYERED == 0 { set_last_error(s, 87); return 0; }
+    if peek(w + W_LAYERED) == 0 { let l = keep(24); poke(l + L_ALPHA, 255); poke(w + W_LAYERED, l); }
+    w
+}
+/// Whether the window's picture came from UpdateLayeredWindow.
+pub fn pictured(w: u64) -> bool { let l = peek(w + W_LAYERED); l != 0 && peek(l + L_FLAGS) & PICTURE != 0 }
+/// Tells the Mac's window its opacity, and whether its pixels have alphas (1) or a color of them is seen through (2).
+fn show<S: Sys>(s: &S, w: u64, alphas: bool) {
+    let (slot, l) = (peek(w + W_SLOT), peek(w + W_LAYERED));
+    if slot == 0 || l == 0 { return; }
+    let f = peek(l + L_FLAGS);
+    let k = peek(l + L_KEY);
+    let key = (k & 0xFF) << 16 | (k & 0xFF00) | (k >> 16 & 0xFF);
+    let kind = if f & PICTURE != 0 { if alphas { 1 } else { 0 } } else if f & 1 != 0 { 2 } else { 0 };
+    s.ui(UI_ALPHA, slot, if f & (2 | PICTURE) != 0 { peek(l + L_ALPHA) } else { 255 }, kind, key, 0, 0);
+}
+pub fn SetLayeredWindowAttributes<S: Sys>(s: &S, h: u64, key: u64, alpha: u64, flags: u64) -> Answer {
+    let w = layered(s, h);
+    if w == 0 { return Ok(0); }
+    let l = peek(w + W_LAYERED);
+    poke(l + L_FLAGS, flags & 3);
+    poke(l + L_KEY, key & 0xFFFFFF);
+    if flags & 2 != 0 { poke(l + L_ALPHA, alpha & 0xFF); }
+    show(s, w, false);
+    poke(w + W_FLAGS, peek(w + W_FLAGS) | F_DIRTY);
+    Ok(1)
+}
+pub fn GetLayeredWindowAttributes<S: Sys>(s: &S, h: u64, key: u64, alpha: u64, flags: u64) -> Answer {
+    let w = window::record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let l = peek(w + W_LAYERED);
+    if l == 0 || peek(l + L_FLAGS) & PICTURE != 0 { return crate::k_base::fail(s, 87); }
+    s.want32(key, peek(l + L_KEY))?;
+    if alpha != 0 { s.w8(alpha, peek(l + L_ALPHA))?; }
+    s.want32(flags, peek(l + L_FLAGS))?;
+    Ok(1)
+}
+
+const ULW_COLORKEY: u64 = 1;
+const ULW_ALPHA: u64 = 2;
+const ULW_OPAQUE: u64 = 4;
+/// UpdateLayeredWindow. Partial: the part that changed is not looked at, since the whole picture is taken.
+pub fn UpdateLayeredWindow<S: Sys>(s: &S, h: u64, _to: u64, place: u64, size: u64, from: u64, source: u64, key: u64, blend: u64, flags: u64) -> Answer {
+    let w = layered(s, h);
+    if w == 0 { return Ok(0); }
+    let flags = flags & 7;
+    if flags & 7 != ULW_COLORKEY && flags != ULW_ALPHA && flags != ULW_OPAQUE && flags != 0 { return crate::k_base::fail(s, 87); }
+    let (x, y) = if place == 0 { (peek(w + W_X) as i64, peek(w + W_Y) as i64) } else { (signed32(s.r32(place)?) as i64, signed32(s.r32(place + 4)?) as i64) };
+    let (cx, cy) = if size == 0 { (peek(w + W_W) as i64, peek(w + W_H) as i64) } else { (signed32(s.r32(size)?) as i64, signed32(s.r32(size + 4)?) as i64) };
+    let (sx, sy) = if source == 0 { (0i64, 0i64) } else { (signed32(s.r32(source)?) as i64, signed32(s.r32(source + 4)?) as i64) };
+    // BLENDFUNCTION: its third byte is the opacity, and the fourth AC_SRC_ALPHA.
+    let b = if blend == 0 { 0x00FF0000 } else { s.r32(blend)? };
+    if size != 0 && (cx <= 0 || cy <= 0 || cx > 16384 || cy > 16384) { return crate::k_base::fail(s, 87); }
+    if from == 0 && size != 0 { return crate::k_base::fail(s, 87); }
+    let l = peek(w + W_LAYERED);
+    poke(l + L_FLAGS, PICTURE);
+    let alphas = flags & ULW_ALPHA != 0 && b >> 24 & 1 != 0;
+    if flags & ULW_ALPHA != 0 { poke(l + L_ALPHA, b >> 16 & 0xFF); } else if from != 0 { poke(l + L_ALPHA, 255); }
+    if place != 0 || size != 0 {
+        window::set_pos(s, w, 0, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW, false)?;
+        if window::record(s, h) != w || peek(w + W_LAYERED) == 0 { return Ok(1); }
+    }
+    if from == 0 { show(s, w, true); return Ok(1); }
+    let bitmap = crate::gdi::GetCurrentObject(s, from, 7)?;
+    let Some((pixels, stride, bw, bh)) = crate::gdi::bitmap_info(s, bitmap) else { return crate::k_base::fail(s, 6); };
+    let (to, tw, th) = (peek(w + W_PIXELS), peek(w + W_SW), peek(w + W_SH));
+    if to == 0 { return Ok(1); }
+    fill(to, 0, 4 * tw * th);
+    let k = (key & 0xFF) << 16 | (key & 0xFF00) | (key >> 16 & 0xFF);
+    let mut row = 0i64;
+    while row < th as i64 {
+        let r = row + sy;
+        if r >= 0 && r < bh as i64 {
+            let line = pixels.wrapping_add(stride.wrapping_mul(r as u64));
+            let out = to + 4 * tw * row as u64;
+            let mut col = 0i64;
+            while col < tw as i64 {
+                let c = col + sx;
+                if c >= 0 && c < bw as i64 {
+                    let v = peek32(line.wrapping_add(4 * c as u64));
+                    let v = if alphas { v } else if flags & ULW_COLORKEY != 0 && v & 0xFFFFFF == k { 0 } else { v | 0xFF000000 };
+                    poke32(out + 4 * col as u64, v);
+                }
+                col += 1;
+            }
+        }
+        row += 1;
+    }
+    show(s, w, alphas || flags & ULW_COLORKEY != 0);
+    poke(w + W_FLAGS, (peek(w + W_FLAGS) | F_DIRTY) & !(F_ERASE | F_NCPAINT));
+    crate::paint::validate_all(s, w);
+    window::present(s);
+    Ok(1)
+}
+/// UPDATELAYEREDWINDOWINFO: 80 bytes, of UpdateLayeredWindow's parameters and the part that changed.
+pub fn UpdateLayeredWindowIndirect<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    if s.r32(at)? != 80 { return crate::k_base::fail(s, 87); }
+    UpdateLayeredWindow(s, h, s.r64(at + 8)?, s.r64(at + 16)?, s.r64(at + 24)?, s.r64(at + 32)?, s.r64(at + 40)?, s.r32(at + 48)?, s.r64(at + 56)?, s.r32(at + 64)?)
+}

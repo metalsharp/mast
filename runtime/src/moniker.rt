@@ -1,0 +1,1389 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Monikers: names of objects as objects. Files, items, classes, pointers, anti-monikers and generic composites are
+//! one class here, which a field tells apart; their bytes in a stream are those of [MS-OSHARED] 2.3.7. With them the
+//! bind context, the running object table, and the parsing of display names.
+//!
+//! Partial: the running object table is of this process alone, so an object that another program registered is
+//! not found; and Reduce leaves a moniker as it is.
+
+use crate::apartment::{C_NUMBER, C_ROT, C_RUNNING};
+use crate::comobj::*;
+use crate::dragdrop::{CLSIDFromProgID, CLSIDFromString};
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide};
+use crate::state::*;
+use crate::text::{same, upper};
+
+const NEED_GENERIC: u64 = 0x800401E2;
+const UNAVAILABLE: u64 = 0x800401E3;
+const SYNTAX: u64 = 0x800401E4;
+const NO_MIDDLE: u64 = 0x800401E7;
+const NOT_BINDABLE: u64 = 0x800401E8;
+const NOT_BOUND: u64 = 0x800401E9;
+const CANT_OPEN: u64 = 0x800401EA;
+const NO_INVERSE: u64 = 0x800401EC;
+const NO_STORAGE: u64 = 0x800401ED;
+const NO_PREFIX: u64 = 0x800401EE;
+const REDUCED_TO_SELF: u64 = 0x000401E2;
+const S_ME: u64 = 0x000401E4;
+const S_HIM: u64 = 0x000401E5;
+const S_US: u64 = 0x000401E6;
+const ALREADY_REGISTERED: u64 = 0x000401E7;
+
+// MKSYS_: what a moniker is.
+const COMPOSITE: u64 = 1;
+const FILE: u64 = 2;
+const ANTI: u64 = 3;
+const ITEM: u64 = 4;
+const POINTER: u64 = 5;
+const CLASS: u64 = 7;
+const REFERENCE: u64 = 8;
+
+pub const IROTDATA: (u64, u64) = (0x11CE5021F29F6BC0, 0x3F290169000015AA);
+const IMONIKER: (u64, u64) = (0xF, C0);
+const IPARSE: (u64, u64) = (0x11A, C0);
+const ICONTAINER: (u64, u64) = (0x11C, C0);
+const IPERSISTFILE: (u64, u64) = (0x10B, C0);
+const ICLASSFACTORY: (u64, u64) = (1, C0);
+const IACTIVATOR: (u64, u64) = (0x140, C0);
+
+pub const CONTEXT_METHODS: [&[u8]; 10] = [
+    b"MastBindCtx_RegisterObjectBound", b"MastBindCtx_RevokeObjectBound", b"MastBindCtx_ReleaseBoundObjects",
+    b"MastBindCtx_SetBindOptions", b"MastBindCtx_GetBindOptions", b"MastBindCtx_GetRunningObjectTable",
+    b"MastBindCtx_RegisterObjectParam", b"MastBindCtx_GetObjectParam", b"MastBindCtx_EnumObjectParam",
+    b"MastBindCtx_RevokeObjectParam",
+];
+pub const RUNNING_METHODS: [&[u8]; 7] = [
+    b"MastRunning_Register", b"MastRunning_Revoke", b"MastRunning_IsRunning", b"MastRunning_GetObject",
+    b"MastRunning_NoteChangeTime", b"MastRunning_GetTimeOfLastChange", b"MastRunning_EnumRunning",
+];
+pub const METHODS: [&[u8]; 20] = [
+    b"MastMoniker_GetClassID", b"MastMoniker_IsDirty", b"MastMoniker_Load", b"MastMoniker_Save",
+    b"MastMoniker_GetSizeMax", b"MastMoniker_BindToObject", b"MastMoniker_BindToStorage", b"MastMoniker_Reduce",
+    b"MastMoniker_ComposeWith", b"MastMoniker_Enum", b"MastMoniker_IsEqual", b"MastMoniker_Hash",
+    b"MastMoniker_IsRunning", b"MastMoniker_GetTimeOfLastChange", b"MastMoniker_Inverse",
+    b"MastMoniker_CommonPrefixWith", b"MastMoniker_RelativePathTo", b"MastMoniker_GetDisplayName",
+    b"MastMoniker_ParseDisplayName", b"MastMoniker_IsSystemMoniker",
+];
+pub const ROT_METHODS: [&[u8]; 1] = [b"MastMonikerRot_GetComparisonData"];
+
+// Bind contexts.
+
+/// The options that it has, room for a BIND_OPTS3, and its lists of bound objects and of parameters.
+const X_OPTIONS: u64 = 16;
+const X_BOUND: u64 = 64;
+const X_PARAMS: u64 = 72;
+const X_SIZE: u64 = 80;
+// One in a list: the next, the object, and a parameter's key.
+const K_NEXT: u64 = 0;
+const K_OBJECT: u64 = 8;
+const K_NAME: u64 = 16;
+const K_UNITS: u64 = 24;
+const K_SIZE: u64 = 32;
+
+pub fn CreateBindCtx<S: Sys>(s: &S, reserved: u64, to: u64) -> Answer {
+    if to == 0 || reserved & 0xFFFFFFFF != 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = new(s, BIND_CTX, X_SIZE);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    // A BIND_OPTS2: STGM_READWRITE, CLSCTX_SERVER and the user's language.
+    poke32(o + X_OPTIONS, 40);
+    poke32(o + X_OPTIONS + 8, 2);
+    poke32(o + X_OPTIONS + 20, 0x15);
+    poke32(o + X_OPTIONS + 24, crate::k_text::GetUserDefaultLCID(s)?);
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+fn drop_list<S: Sys>(s: &S, o: u64, list: u64) -> Result<(), Fault> {
+    let mut n = s.r64(o + list)?;
+    s.w64(o + list, 0)?;
+    while n != 0 {
+        let next = peek(n + K_NEXT);
+        let p = peek(n + K_OBJECT);
+        if peek(n + K_NAME) != 0 { give_back(peek(n + K_NAME)); }
+        give_back(n);
+        release(s, p)?;
+        n = next;
+    }
+    Ok(())
+}
+pub fn context_gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { drop_list(s, o, X_BOUND)?; drop_list(s, o, X_PARAMS) }
+fn insert<S: Sys>(s: &S, o: u64, list: u64, object: u64) -> Result<u64, Fault> {
+    let n = keep(K_SIZE);
+    add_ref(s, object)?;
+    poke(n + K_OBJECT, object);
+    poke(n + K_NEXT, s.r64(o + list)?);
+    s.w64(o + list, n)?;
+    Ok(n)
+}
+/// Takes one out of a list and lets go of its object.
+fn remove<S: Sys>(s: &S, o: u64, list: u64, n: u64) -> Result<(), Fault> {
+    let mut k = s.r64(o + list)?;
+    if k == n { s.w64(o + list, peek(n + K_NEXT))?; } else { while k != 0 && peek(k + K_NEXT) != n { k = peek(k + K_NEXT); } if k != 0 { poke(k + K_NEXT, peek(n + K_NEXT)); } }
+    let p = peek(n + K_OBJECT);
+    if peek(n + K_NAME) != 0 { give_back(peek(n + K_NAME)); }
+    give_back(n);
+    release(s, p)?;
+    Ok(())
+}
+pub fn MastBindCtx_RegisterObjectBound<S: Sys>(s: &S, o: u64, object: u64) -> Answer { if object != 0 { insert(s, o, X_BOUND, object)?; } Ok(S_OK) }
+pub fn MastBindCtx_RevokeObjectBound<S: Sys>(s: &S, o: u64, object: u64) -> Answer {
+    if object == 0 { return Ok(E_INVALIDARG); }
+    let mut n = s.r64(o + X_BOUND)?;
+    while n != 0 && peek(n + K_OBJECT) != object { n = peek(n + K_NEXT); }
+    if n == 0 { return Ok(NOT_BOUND); }
+    remove(s, o, X_BOUND, n)?;
+    Ok(S_OK)
+}
+pub fn MastBindCtx_ReleaseBoundObjects<S: Sys>(s: &S, o: u64) -> Answer { drop_list(s, o, X_BOUND)?; Ok(S_OK) }
+/// A BIND_OPTS of 16 bytes changes only the first of the fields.
+pub fn MastBindCtx_SetBindOptions<S: Sys>(s: &S, o: u64, from: u64) -> Answer {
+    if from == 0 { return Ok(E_POINTER); }
+    let size = s.r32(from)?;
+    if size > 48 || size < 4 { return Ok(E_INVALIDARG); }
+    copy(s.span(o + X_OPTIONS, 48, WRITE)?, s.span(from, size, READ)?, size);
+    s.w32(o + X_OPTIONS, most(size, 40))?;
+    Ok(S_OK)
+}
+pub fn MastBindCtx_GetBindOptions<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let size = s.r32(to)?;
+    let have = s.r32(o + X_OPTIONS)?;
+    if size < 4 { return Ok(E_INVALIDARG); }
+    let n = least(size, have);
+    s.give(to + 4, s.span(o + X_OPTIONS + 4, n, READ)?, n - 4)?;
+    s.w32(to, n)?;
+    Ok(S_OK)
+}
+pub fn MastBindCtx_GetRunningObjectTable<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { GetRunningObjectTable(s, 0, to) }
+fn parameter<S: Sys>(s: &S, o: u64, w: Wide) -> Result<u64, Fault> {
+    let mut n = s.r64(o + X_PARAMS)?;
+    while n != 0 && !same(Wide { at: peek(n + K_NAME), count: peek(n + K_UNITS) }, w) { n = peek(n + K_NEXT); }
+    Ok(n)
+}
+pub fn MastBindCtx_RegisterObjectParam<S: Sys>(s: &S, o: u64, key: u64, object: u64) -> Answer {
+    if key == 0 || object == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(key)?;
+    let old = parameter(s, o, w)?;
+    let n = insert(s, o, X_PARAMS, object)?;
+    let k = keep_wide(w);
+    poke(n + K_NAME, k.at);
+    poke(n + K_UNITS, w.count);
+    if old != 0 { remove(s, o, X_PARAMS, old)?; }
+    Ok(S_OK)
+}
+pub fn MastBindCtx_GetObjectParam<S: Sys>(s: &S, o: u64, key: u64, to: u64) -> Answer {
+    if to == 0 || key == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let n = parameter(s, o, s.wide(key)?)?;
+    if n == 0 { return Ok(E_FAIL); }
+    let p = peek(n + K_OBJECT);
+    add_ref(s, p)?;
+    s.w64(to, p)?;
+    Ok(S_OK)
+}
+pub fn MastBindCtx_EnumObjectParam<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let mut b = Buffer::new(s);
+    let mut n = s.r64(o + X_PARAMS)?;
+    while n != 0 { b.u64(task_text(s, Wide { at: peek(n + K_NAME), count: peek(n + K_UNITS) })); n = peek(n + K_NEXT); }
+    let e = crate::enumerate::new_enum(s, (0x101, C0), crate::enumerate::TEXT, 8, b.size / 8, b.at);
+    s.w64(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastBindCtx_RevokeObjectParam<S: Sys>(s: &S, o: u64, key: u64) -> Answer {
+    if key == 0 { return Ok(E_INVALIDARG); }
+    let n = parameter(s, o, s.wide(key)?)?;
+    if n == 0 { return Ok(S_FALSE); }
+    remove(s, o, X_PARAMS, n)?;
+    Ok(S_OK)
+}
+
+// The running object table.
+
+// An entry: the next, its number, the object, its moniker, whether it holds a reference, the time, and the thread.
+const T_NEXT: u64 = 0;
+const T_NUMBER: u64 = 8;
+const T_OBJECT: u64 = 16;
+const T_NAME: u64 = 24;
+const T_HELD: u64 = 32;
+const T_TIME: u64 = 40;
+const T_THREAD: u64 = 48;
+const T_SIZE: u64 = 56;
+
+pub fn GetRunningObjectTable<S: Sys>(s: &S, reserved: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if reserved & 0xFFFFFFFF != 0 { return Ok(E_UNEXPECTED); }
+    let o = single(s, RUNNING_TABLE, C_ROT, 16);
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// The entry with a moniker that is equal to one, or 0. The program's code compares, and may change the list: an
+/// entry that was found is only used if it is still there.
+fn entry<S: Sys>(s: &S, moniker: u64) -> Result<u64, Fault> {
+    let mut i = 0u64;
+    loop {
+        let mut e = peek(record(s) + C_RUNNING);
+        let mut k = 0u64;
+        while e != 0 && k < i { e = peek(e + T_NEXT); k += 1; }
+        if e == 0 { return Ok(0); }
+        let name = peek(e + T_NAME);
+        let number = peek(e + T_NUMBER);
+        if invoke(s, name, 13, &[moniker])? == S_OK { return Ok(numbered(s, number)); }
+        i += 1;
+    }
+}
+fn numbered<S: Sys>(s: &S, number: u64) -> u64 { let mut e = peek(record(s) + C_RUNNING); while e != 0 && peek(e + T_NUMBER) != number { e = peek(e + T_NEXT); } e }
+/// ROTFLAGS_REGISTRATIONKEEPSALIVE 1 holds the object; ROTFLAGS_ALLOWANYCLIENT 2 makes no difference here.
+pub fn MastRunning_Register<S: Sys>(s: &S, _o: u64, flags: u64, object: u64, moniker: u64, to: u64) -> Answer {
+    if object == 0 || moniker == 0 || to == 0 || flags & 0xFFFFFFFC != 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, 0)?;
+    let there = entry(s, moniker)? != 0;
+    add_ref(s, moniker)?;
+    if flags & 1 != 0 { add_ref(s, object)?; }
+    let r = record(s);
+    let e = keep(T_SIZE);
+    let number = peek(r + C_NUMBER) + 1;
+    poke(r + C_NUMBER, number);
+    poke(e + T_NUMBER, number);
+    poke(e + T_OBJECT, object);
+    poke(e + T_NAME, moniker);
+    poke(e + T_HELD, flags & 1);
+    poke(e + T_TIME, s.now());
+    poke(e + T_THREAD, s.thread());
+    // At the end, so that the first one that was registered is found first.
+    let mut at = r + C_RUNNING;
+    while peek(at) != 0 { at = peek(at) + T_NEXT; }
+    poke(at, e);
+    s.w32(to, number)?;
+    Ok(if there { ALREADY_REGISTERED } else { S_OK })
+}
+fn take_out<S: Sys>(s: &S, e: u64) -> Result<(), Fault> {
+    let mut at = record(s) + C_RUNNING;
+    while peek(at) != 0 && peek(at) != e { at = peek(at) + T_NEXT; }
+    if peek(at) == 0 { return Ok(()); }
+    poke(at, peek(e + T_NEXT));
+    let (name, object, held) = (peek(e + T_NAME), peek(e + T_OBJECT), peek(e + T_HELD));
+    give_back(e);
+    release(s, name)?;
+    if held != 0 { release(s, object)?; }
+    Ok(())
+}
+pub fn MastRunning_Revoke<S: Sys>(s: &S, _o: u64, number: u64) -> Answer {
+    let e = numbered(s, number & 0xFFFFFFFF);
+    if e == 0 { return Ok(E_INVALIDARG); }
+    take_out(s, e)?;
+    Ok(S_OK)
+}
+/// What a thread registered goes when its apartment does.
+pub fn forget_thread<S: Sys>(s: &S, thread: u64) -> Result<(), Fault> {
+    if s.p(OLE_RECORD) == 0 { return Ok(()); }
+    loop {
+        let mut e = peek(record(s) + C_RUNNING);
+        while e != 0 && peek(e + T_THREAD) != thread { e = peek(e + T_NEXT); }
+        if e == 0 { return Ok(()); }
+        take_out(s, e)?;
+    }
+}
+pub fn MastRunning_IsRunning<S: Sys>(s: &S, _o: u64, moniker: u64) -> Answer {
+    if moniker == 0 { return Ok(E_INVALIDARG); }
+    Ok(if entry(s, moniker)? != 0 { S_OK } else { S_FALSE })
+}
+pub fn MastRunning_GetObject<S: Sys>(s: &S, _o: u64, moniker: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if moniker == 0 { return Ok(E_INVALIDARG); }
+    let e = entry(s, moniker)?;
+    if e == 0 { return Ok(UNAVAILABLE); }
+    let p = peek(e + T_OBJECT);
+    add_ref(s, p)?;
+    s.w64(to, p)?;
+    Ok(S_OK)
+}
+pub fn MastRunning_NoteChangeTime<S: Sys>(s: &S, _o: u64, number: u64, time: u64) -> Answer {
+    let t = s.r64(time)?;
+    let e = numbered(s, number & 0xFFFFFFFF);
+    if e == 0 { return Ok(E_INVALIDARG); }
+    poke(e + T_TIME, t);
+    Ok(S_OK)
+}
+pub fn MastRunning_GetTimeOfLastChange<S: Sys>(s: &S, _o: u64, moniker: u64, to: u64) -> Answer {
+    if moniker == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let e = entry(s, moniker)?;
+    if e == 0 { return Ok(UNAVAILABLE); }
+    s.w64(to, peek(e + T_TIME))?;
+    Ok(S_OK)
+}
+pub fn MastRunning_EnumRunning<S: Sys>(s: &S, _o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let mut b = Buffer::new(s);
+    let mut e = peek(record(s) + C_RUNNING);
+    while e != 0 { b.u64(peek(e + T_NAME)); e = peek(e + T_NEXT); }
+    give_monikers(s, &mut b, to)
+}
+/// An IEnumMoniker over the pointers of a buffer.
+fn give_monikers<S: Sys>(s: &S, b: &mut Buffer<S>, to: u64) -> Answer {
+    s.w64(to, 0)?;
+    let count = b.size / 8;
+    for i in 0..count { add_ref(s, peek(b.at + 8 * i))?; }
+    let e = crate::enumerate::new_enum(s, (0x102, C0), crate::enumerate::POINTER, 8, count, b.at);
+    s.w64(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+
+// Monikers.
+
+/// IROTData is at 16.
+pub const ROT_PART: u64 = 16;
+const M_KIND: u64 = 24;
+/// A file's path, or an item's name; and an item's delimiter. In the runtime's memory.
+const M_TEXT: u64 = 32;
+const M_UNITS: u64 = 40;
+const M_MARK: u64 = 48;
+const M_MARK_UNITS: u64 = 56;
+const M_CLASS: u64 = 64;
+/// A pointer moniker's object; a composite's list of monikers, and how many it has; and how many levels an
+/// anti-moniker takes away, or whether a class moniker makes an object ("new:").
+const M_OBJECT: u64 = 80;
+const M_LIST: u64 = 88;
+const M_COUNT: u64 = 96;
+const M_SIZE: u64 = 104;
+
+fn text_of<S: Sys>(s: &S, o: u64) -> Result<Wide, Fault> { Ok(Wide { at: s.r64(o + M_TEXT)?, count: s.r64(o + M_UNITS)? }) }
+fn mark_of<S: Sys>(s: &S, o: u64) -> Result<Wide, Fault> { Ok(Wide { at: s.r64(o + M_MARK)?, count: s.r64(o + M_MARK_UNITS)? }) }
+fn put_text<S: Sys>(s: &S, o: u64, field: u64, w: Wide) -> Result<(), Fault> {
+    let old = s.r64(o + field)?;
+    let k = keep_wide(w);
+    s.w64(o + field, k.at)?;
+    s.w64(o + field + 8, w.count)?;
+    if old != 0 { give_back(old); }
+    Ok(())
+}
+/// A moniker of a kind with nothing in it, or 0.
+pub fn blank<S: Sys>(s: &S, kind: u64) -> u64 {
+    let o = new(s, MONIKER, M_SIZE);
+    if o == 0 { return 0; }
+    give_part(s, o, MONIKER_ROT);
+    poke(o + M_KIND, kind);
+    let k = keep_wide(Wide { at: 0, count: 0 });
+    poke(o + M_TEXT, k.at);
+    let k = keep_wide(Wide { at: 0, count: 0 });
+    poke(o + M_MARK, k.at);
+    if kind == ANTI { poke(o + M_COUNT, 1); }
+    o
+}
+/// The kind that the CLSID xxxxxxxx-0000-0000-C000-000000000046 makes, or 0.
+pub fn kind_of_class(low: u64) -> u64 { match low { 0x303 => FILE, 0x304 => ITEM, 0x305 => ANTI, 0x306 => POINTER, 0x309 => COMPOSITE, 0x31A => CLASS, _ => 0 } }
+fn class_of_kind(kind: u64) -> u64 { match kind { FILE => 0x303, ITEM => 0x304, ANTI => 0x305, POINTER => 0x306, COMPOSITE => 0x309, CLASS => 0x31A, _ => 0x327 } }
+fn clear_list<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+    if list == 0 { return Ok(()); }
+    s.w64(o + M_LIST, 0)?;
+    s.w64(o + M_COUNT, 0)?;
+    for i in 0..count { release(s, peek(list + 8 * i))?; }
+    give_back(list);
+    Ok(())
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    give_back(s.r64(o + M_TEXT)?);
+    give_back(s.r64(o + M_MARK)?);
+    clear_list(s, o)?;
+    let p = s.r64(o + M_OBJECT)?;
+    release(s, p)?;
+    Ok(())
+}
+/// A moniker's kind if it is of this class, or 0.
+fn kind_of<S: Sys>(s: &S, m: u64) -> Result<u64, Fault> { if m == 0 || class_of(s, m)? != MONIKER { return Ok(0); } s.r64(m + M_KIND) }
+fn give_new<S: Sys>(s: &S, o: u64, to: u64) -> Answer { s.w64(to, o)?; Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK }) }
+
+fn file_moniker<S: Sys>(s: &S, w: Wide) -> Result<u64, Fault> { let o = blank(s, FILE); if o != 0 { put_text(s, o, M_TEXT, w)?; } Ok(o) }
+pub fn CreateFileMoniker<S: Sys>(s: &S, path: u64, to: u64) -> Answer {
+    if path == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = s.wide(path)?;
+    let o = file_moniker(s, w)?;
+    give_new(s, o, to)
+}
+pub fn CreateItemMoniker<S: Sys>(s: &S, mark: u64, item: u64, to: u64) -> Answer {
+    if item == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (d, w) = (if mark == 0 { Wide { at: 0, count: 0 } } else { s.wide(mark)? }, s.wide(item)?);
+    let o = blank(s, ITEM);
+    if o != 0 { put_text(s, o, M_MARK, d)?; put_text(s, o, M_TEXT, w)?; }
+    give_new(s, o, to)
+}
+pub fn CreateAntiMoniker<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } let o = blank(s, ANTI); give_new(s, o, to) }
+fn pointer<S: Sys>(s: &S, kind: u64, object: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = blank(s, kind);
+    if o != 0 { add_ref(s, object)?; s.w64(o + M_OBJECT, object)?; }
+    give_new(s, o, to)
+}
+pub fn CreatePointerMoniker<S: Sys>(s: &S, object: u64, to: u64) -> Answer { pointer(s, POINTER, object, to) }
+/// Partial: it has no display name, which would have the object's marshaled bytes for another machine.
+pub fn CreateObjrefMoniker<S: Sys>(s: &S, object: u64, to: u64) -> Answer { if object == 0 { return Ok(E_INVALIDARG); } pointer(s, REFERENCE, object, to) }
+pub fn CreateClassMoniker<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let g = guid(s, class)?;
+    let o = blank(s, CLASS);
+    if o != 0 { put_guid(s, o + M_CLASS, g)?; }
+    give_new(s, o, to)
+}
+
+// Composites.
+
+/// The parts of a moniker into a list: a composite's from the left, each with a reference, another one itself.
+fn parts<S: Sys>(s: &S, m: u64, b: &mut Buffer<S>) -> Result<(), Fault> {
+    if m == 0 { return Ok(()); }
+    if kind_of(s, m)? == COMPOSITE {
+        let (list, count) = (s.r64(m + M_LIST)?, s.r64(m + M_COUNT)?);
+        for i in 0..count { let p = peek(list + 8 * i); add_ref(s, p)?; b.u64(p); }
+        return Ok(());
+    }
+    // MKSYS_GENERICCOMPOSITE of someone else's doesn't happen: IsSystemMoniker says so only of COM's own.
+    add_ref(s, m)?;
+    b.u64(m);
+    Ok(())
+}
+/// A moniker of the parts, whose references it takes: none, the one, or a composite.
+fn assemble<S: Sys>(s: &S, list: u64, count: u64) -> Answer {
+    if count == 0 { return Ok(0); }
+    if count == 1 { return Ok(peek(list)); }
+    let o = blank(s, COMPOSITE);
+    if o == 0 { return Ok(0); }
+    let k = keep(8 * count);
+    copy(k, list, 8 * count);
+    s.w64(o + M_LIST, k)?;
+    s.w64(o + M_COUNT, count)?;
+    Ok(o)
+}
+/// Composes two, with what the last of the first and the first of the second make of each other: an anti-moniker
+/// takes one away, and a file takes a path that goes on from it.
+fn compose<S: Sys>(s: &S, first: u64, rest: u64, to: u64) -> Answer {
+    s.w64(to, 0)?;
+    let mut a = Buffer::new(s);
+    let mut b = Buffer::new(s);
+    parts(s, first, &mut a)?;
+    parts(s, rest, &mut b)?;
+    let r = room(s, 8);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let (mut i, count) = (0u64, b.size / 8);
+    let mut done = S_OK;
+    while i < count {
+        let mut next = peek(b.at + 8 * i);
+        i += 1;
+        while a.size != 0 && next != 0 {
+            let last = peek(a.at + a.size - 8);
+            s.w64(r, 0)?;
+            let e = invoke(s, last, 11, &[next, 1, r])?;
+            if e == NEED_GENERIC { break; }
+            if failed(e) { done = e; break; }
+            // The two became one, or nothing.
+            a.size -= 8;
+            release(s, last)?;
+            release(s, next)?;
+            next = s.r64(r)?;
+        }
+        if next != 0 { a.u64(next); }
+        if failed(done) { break; }
+    }
+    free(s, r);
+    if failed(done) {
+        for k in 0..a.size / 8 { release(s, peek(a.at + 8 * k))?; }
+        while i < count { release(s, peek(b.at + 8 * i))?; i += 1; }
+        return Ok(done);
+    }
+    let o = assemble(s, a.at, a.size / 8)?;
+    s.w64(to, o)?;
+    Ok(if o == 0 && a.size != 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn CreateGenericComposite<S: Sys>(s: &S, first: u64, rest: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    compose(s, first, rest, to)
+}
+/// A path that starts at a drive's root, at the current drive's root, or on a server.
+fn absolute(w: Wide) -> bool { w.count != 0 && (w.get(0) == 92 || w.get(0) == 47 || (w.count > 1 && w.get(1) == 58)) }
+pub fn MastMoniker_ComposeWith<S: Sys>(s: &S, o: u64, right: u64, only: u64, to: u64) -> Answer {
+    if right == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let (kind, other) = (s.r64(o + M_KIND)?, kind_of(s, right)?);
+    if other == ANTI && kind != ANTI && kind != COMPOSITE {
+        let n = s.r64(right + M_COUNT)?;
+        if n > 1 { let k = blank(s, ANTI); if k != 0 { s.w64(k + M_COUNT, n - 1)?; } return give_new(s, k, to); }
+        return Ok(S_OK);
+    }
+    if kind == FILE && other == FILE {
+        let (a, b) = (text_of(s, o)?, text_of(s, right)?);
+        if absolute(b) { return Ok(SYNTAX); }
+        let k = file_moniker(s, joined(s, a, b))?;
+        return give_new(s, k, to);
+    }
+    if only & 0xFFFFFFFF != 0 { return Ok(NEED_GENERIC); }
+    compose(s, o, right, to)
+}
+/// A path with a relative one after it, whose leading .. take parts away.
+fn joined<S: Sys>(s: &S, a: Wide, b: Wide) -> Wide {
+    let mut a = a;
+    let mut b = b;
+    while a.count > 0 && a.get(a.count - 1) == 92 { a = a.first(a.count - 1); }
+    while b.count >= 2 && b.get(0) == 46 && b.get(1) == 46 && (b.count == 2 || b.get(2) == 92) && a.count != 0 && !(a.count == 2 && a.get(1) == 58) {
+        a = a.first(a.after_last(92));
+        while a.count > 0 && a.get(a.count - 1) == 92 { a = a.first(a.count - 1); }
+        b = b.from(least(3, b.count));
+    }
+    let mut t = Buffer::new(s);
+    t.wide(a);
+    if a.count != 0 && b.count != 0 { t.unit(92); }
+    t.wide(b);
+    t.done()
+}
+
+// Comparison.
+
+fn same_guid<S: Sys>(s: &S, a: u64, b: u64) -> Result<bool, Fault> { Ok(guid(s, a)? == guid(s, b)?) }
+pub fn MastMoniker_IsEqual<S: Sys>(s: &S, o: u64, other: u64) -> Answer {
+    if other == 0 { return Ok(E_INVALIDARG); }
+    if o == other { return Ok(S_OK); }
+    let kind = s.r64(o + M_KIND)?;
+    if kind_of(s, other)? != kind { return Ok(S_FALSE); }
+    let good = match kind {
+        FILE => same(text_of(s, o)?, text_of(s, other)?),
+        ITEM => same(text_of(s, o)?, text_of(s, other)?) && same(mark_of(s, o)?, mark_of(s, other)?),
+        ANTI => s.r64(o + M_COUNT)? == s.r64(other + M_COUNT)?,
+        CLASS => same_guid(s, o + M_CLASS, other + M_CLASS)? && s.r64(o + M_COUNT)? == s.r64(other + M_COUNT)?,
+        COMPOSITE => {
+            let count = s.r64(o + M_COUNT)?;
+            if s.r64(other + M_COUNT)? != count { return Ok(S_FALSE); }
+            let (a, b) = (s.r64(o + M_LIST)?, s.r64(other + M_LIST)?);
+            let mut i = 0u64;
+            while i < count && invoke(s, peek(a + 8 * i), 13, &[peek(b + 8 * i)])? == S_OK { i += 1; }
+            i == count
+        }
+        _ => s.r64(o + M_OBJECT)? == s.r64(other + M_OBJECT)?,
+    };
+    Ok(if good { S_OK } else { S_FALSE })
+}
+fn hash_text(w: Wide, seed: u64) -> u64 { let mut h = seed; for i in 0..w.count { h = (h.wrapping_mul(31) + upper(w.get(i))) & 0xFFFFFFFF; } h }
+/// Monikers that are equal have the same number.
+pub fn MastMoniker_Hash<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let kind = s.r64(o + M_KIND)?;
+    let h = match kind {
+        FILE => hash_text(text_of(s, o)?, FILE),
+        ITEM => hash_text(text_of(s, o)?, hash_text(mark_of(s, o)?, ITEM)),
+        ANTI => 0x80000000 | s.r64(o + M_COUNT)?,
+        CLASS => s.r32(o + M_CLASS)?,
+        COMPOSITE => {
+            let r = room(s, 8);
+            let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+            let mut h = 0u64;
+            for i in 0..count { s.w64(r, 0)?; invoke(s, peek(list + 8 * i), 14, &[r])?; h ^= s.r32(r)?.wrapping_mul(2 * i + 1) & 0xFFFFFFFF; }
+            free(s, r);
+            h
+        }
+        _ => { let p = s.r64(o + M_OBJECT)?; (p ^ p >> 32) & 0xFFFFFFFF }
+    };
+    s.w32(to, h)?;
+    Ok(S_OK)
+}
+/// The bytes that are equal for equal monikers: the CLSID, and then what it has, in capitals.
+pub fn MastMonikerRot_GetComparisonData<S: Sys>(s: &S, part: u64, to: u64, limit: u64, size: u64) -> Answer {
+    if to == 0 || size == 0 { return Ok(E_POINTER); }
+    let mut b = Buffer::new(s);
+    let e = comparison(s, part - ROT_PART, &mut b)?;
+    if failed(e) { return Ok(e); }
+    s.w32(size, b.size)?;
+    if b.size > limit & 0xFFFFFFFF { return Ok(E_OUTOFMEMORY); }
+    s.give(to, b.at, b.size)?;
+    Ok(S_OK)
+}
+fn put_upper<S: Sys>(b: &mut Buffer<S>, w: Wide) { for i in 0..w.count { b.unit(upper(w.get(i))); } b.unit(0); }
+fn comparison<S: Sys>(s: &S, o: u64, b: &mut Buffer<S>) -> Answer {
+    let kind = s.r64(o + M_KIND)?;
+    b.u64(class_of_kind(kind));
+    b.u64(C0);
+    match kind {
+        FILE => put_upper(b, text_of(s, o)?),
+        ITEM => { put_upper(b, mark_of(s, o)?); put_upper(b, text_of(s, o)?); }
+        ANTI => b.u32(s.r64(o + M_COUNT)?),
+        CLASS => { let g = guid(s, o + M_CLASS)?; b.u64(g.0); b.u64(g.1); }
+        COMPOSITE => {
+            let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+            for i in 0..count { let e = of_part(s, peek(list + 8 * i), b)?; if failed(e) { return Ok(e); } }
+        }
+        _ => return Ok(E_NOTIMPL),
+    }
+    Ok(S_OK)
+}
+fn of_part<S: Sys>(s: &S, m: u64, b: &mut Buffer<S>) -> Answer {
+    if kind_of(s, m)? != 0 { return comparison(s, m, b); }
+    let d = query(s, m, IROTDATA)?;
+    if d == 0 { return Ok(E_NOTIMPL); }
+    let r = room(s, 2056);
+    let e = invoke(s, d, 3, &[r + 8, 2048, r])?;
+    if !failed(e) { let n = least(s.r32(r)?, 2048); b.bytes(s.span(r + 8, n, READ)?, n); }
+    free(s, r);
+    release(s, d)?;
+    Ok(e)
+}
+pub fn MastMoniker_IsSystemMoniker<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, s.r64(o + M_KIND)?)?;
+    Ok(S_OK)
+}
+
+// Streams.
+
+pub fn MastMoniker_GetClassID<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_guid(s, to, (class_of_kind(s.r64(o + M_KIND)?), C0))?;
+    Ok(S_OK)
+}
+pub fn MastMoniker_IsDirty<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_FALSE) }
+/// A text as the formats have it: bytes of the ANSI code page with a zero, and their count before them.
+fn put_narrow<S: Sys>(s: &S, b: &mut Buffer<S>, w: Wide, more: Wide) {
+    let n = crate::text::narrow(s, crate::text::real_page(0), w, 63);
+    b.u32(n.1 + 1 + 2 * more.count);
+    b.bytes(n.0, n.1);
+    b.byte(0);
+    b.wide(more);
+}
+/// What a moniker that isn't a composite has in a stream.
+fn stored<S: Sys>(s: &S, o: u64, b: &mut Buffer<S>) -> Answer {
+    let kind = s.r64(o + M_KIND)?;
+    let none = Wide { at: 0, count: 0 };
+    match kind {
+        FILE => {
+            let w = text_of(s, o)?;
+            // How many .. there are, which the path then goes without; and where a server's share ends.
+            let (mut up, mut p) = (0u64, w);
+            while p.count >= 3 && p.get(0) == 46 && p.get(1) == 46 && p.get(2) == 92 { up += 1; p = p.from(3); }
+            b.unit(up);
+            put_narrow(s, b, p, none);
+            b.unit(0xFFFF);
+            b.unit(0xDEAD);
+            for _ in 0..5 { b.u32(0); }
+            let mut plain = true;
+            for i in 0..p.count { if p.get(i) > 126 { plain = false; } }
+            if plain { b.u32(0); } else { b.u32(2 * p.count + 6); b.u32(2 * p.count); b.unit(3); b.wide(p); }
+        }
+        ITEM => {
+            let (d, w) = (mark_of(s, o)?, text_of(s, o)?);
+            put_narrow(s, b, d, if ascii_only(d) { none } else { d });
+            put_narrow(s, b, w, if ascii_only(w) { none } else { w });
+        }
+        ANTI => b.u32(s.r64(o + M_COUNT)?),
+        CLASS => { let g = guid(s, o + M_CLASS)?; b.u64(g.0); b.u64(g.1); b.u32(0); }
+        _ => return Ok(E_NOTIMPL),
+    }
+    Ok(S_OK)
+}
+fn ascii_only(w: Wide) -> bool { for i in 0..w.count { if w.get(i) > 126 { return false; } } true }
+pub fn MastMoniker_Save<S: Sys>(s: &S, o: u64, stream: u64, _clear: u64) -> Answer {
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let mut b = Buffer::new(s);
+    if s.r64(o + M_KIND)? != COMPOSITE {
+        let e = stored(s, o, &mut b)?;
+        return if failed(e) { Ok(e) } else { crate::marshal::write_stream(s, stream, b.at, b.size) };
+    }
+    let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+    b.u32(count);
+    let mut e = crate::marshal::write_stream(s, stream, b.at, 4)?;
+    let mut i = 0u64;
+    while i < count && !failed(e) { e = crate::oleapi::OleSaveToStream(s, peek(list + 8 * i), stream)?; i += 1; }
+    Ok(e)
+}
+pub fn MastMoniker_GetSizeMax<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let mut size = 4u64;
+    if s.r64(o + M_KIND)? == COMPOSITE {
+        let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+        let r = room(s, 8);
+        for i in 0..count { s.w64(r, 0)?; let e = invoke(s, peek(list + 8 * i), 7, &[r])?; if failed(e) { free(s, r); return Ok(e); } size += 16 + s.r64(r)?; }
+        free(s, r);
+    } else { let mut b = Buffer::new(s); let e = stored(s, o, &mut b)?; if failed(e) { return Ok(e); } size = b.size; }
+    s.w64(to, size)?;
+    Ok(S_OK)
+}
+/// The next bytes of a stream in scratch memory. A count that no moniker has is a broken stream.
+fn read<S: Sys>(s: &S, stream: u64, size: u64) -> Result<Result<u64, u64>, Fault> {
+    if size > 0x100000 { return Ok(Err(E_FAIL)); }
+    crate::marshal::read_stream(s, stream, size)
+}
+/// A text of `put_narrow`.
+fn read_text<S: Sys>(s: &S, stream: u64) -> Result<Result<Wide, u64>, Fault> {
+    let n = match read(s, stream, 4)? { Ok(p) => peek32(p), Err(e) => return Ok(Err(e)) };
+    let p = match read(s, stream, n)? { Ok(p) => p, Err(e) => return Ok(Err(e)) };
+    let mut k = 0u64;
+    while k < n && peek8(p + k) != 0 { k += 1; }
+    // What is after the zero is the same in UTF-16.
+    if k + 2 < n { let mut b = Buffer::new(s); b.bytes(p + k + 1, (n - k - 1) & !1); return Ok(Ok(b.done().trim())); }
+    Ok(Ok(crate::text::widen(s, crate::text::real_page(0), p, k).0))
+}
+pub fn MastMoniker_Load<S: Sys>(s: &S, o: u64, stream: u64) -> Answer {
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    match s.r64(o + M_KIND)? {
+        FILE => {
+            let up = match read(s, stream, 2)? { Ok(p) => peek16(p), Err(e) => return Ok(e) };
+            let mut w = match read_text(s, stream)? { Ok(w) => w, Err(e) => return Ok(e) };
+            let wide = match read(s, stream, 28)? { Ok(p) => peek32(p + 24), Err(e) => return Ok(e) };
+            if wide >= 6 && wide <= 0x20000 {
+                let p = match read(s, stream, wide)? { Ok(p) => p, Err(e) => return Ok(e) };
+                w = Wide { at: p + 6, count: least(peek32(p), wide - 6) / 2 };
+            }
+            let mut b = Buffer::new(s);
+            for _ in 0..up { b.ascii(b"..\\"); }
+            b.wide(w);
+            let w = b.done();
+            put_text(s, o, M_TEXT, w)?;
+        }
+        ITEM => {
+            let d = match read_text(s, stream)? { Ok(w) => w, Err(e) => return Ok(e) };
+            put_text(s, o, M_MARK, d)?;
+            let w = match read_text(s, stream)? { Ok(w) => w, Err(e) => return Ok(e) };
+            put_text(s, o, M_TEXT, w)?;
+        }
+        ANTI => { let n = match read(s, stream, 4)? { Ok(p) => peek32(p), Err(e) => return Ok(e) }; s.w64(o + M_COUNT, n)?; }
+        CLASS => {
+            let p = match read(s, stream, 20)? { Ok(p) => p, Err(e) => return Ok(e) };
+            put_guid(s, o + M_CLASS, (peek(p), peek(p + 8)))?;
+            let more = peek32(p + 16);
+            if more != 0 { if let Err(e) = read(s, stream, more)? { return Ok(e); } }
+        }
+        COMPOSITE => return load_parts(s, o, stream),
+        _ => return Ok(E_NOTIMPL),
+    }
+    Ok(S_OK)
+}
+fn load_parts<S: Sys>(s: &S, o: u64, stream: u64) -> Answer {
+    let n = match read(s, stream, 4)? { Ok(p) => peek32(p), Err(e) => return Ok(e) };
+    if n < 2 || n > 0x10000 { return Ok(E_FAIL); }
+    clear_list(s, o)?;
+    let list = keep(8 * n);
+    s.w64(o + M_LIST, list)?;
+    let r = room(s, 24);
+    put_guid(s, r + 8, IMONIKER)?;
+    let (mut i, mut e) = (0u64, S_OK);
+    while i < n && !failed(e) {
+        s.w64(r, 0)?;
+        e = crate::oleapi::OleLoadFromStream(s, stream, r + 8, r)?;
+        if !failed(e) { poke(list + 8 * i, s.r64(r)?); i += 1; s.w64(o + M_COUNT, i)?; }
+    }
+    free(s, r);
+    Ok(e)
+}
+
+// Names.
+
+pub fn MastMoniker_GetDisplayName<S: Sys>(s: &S, o: u64, context: u64, left: u64, to: u64) -> Answer {
+    if to == 0 || context == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let mut b = Buffer::new(s);
+    match s.r64(o + M_KIND)? {
+        FILE => b.wide(text_of(s, o)?),
+        ITEM => { b.wide(mark_of(s, o)?); b.wide(text_of(s, o)?); }
+        ANTI => { for _ in 0..s.r64(o + M_COUNT)? { b.ascii(b"\\.."); } }
+        CLASS => {
+            if s.r64(o + M_COUNT)? != 0 { b.ascii(b"new:"); guid_text(&mut b, guid(s, o + M_CLASS)?); }
+            else {
+                b.ascii(b"clsid:");
+                let mut g = Buffer::new(s);
+                guid_text(&mut g, guid(s, o + M_CLASS)?);
+                let g = g.done();
+                b.wide(g.from(1).first(36));
+                b.unit(58);
+            }
+        }
+        COMPOSITE => {
+            let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+            let r = room(s, 8);
+            for i in 0..count {
+                s.w64(r, 0)?;
+                let e = invoke(s, peek(list + 8 * i), 20, &[context, left, r])?;
+                if failed(e) { free(s, r); return Ok(e); }
+                let p = s.r64(r)?;
+                if p != 0 { b.wide(s.wide(p)?); free(s, p); }
+            }
+            free(s, r);
+        }
+        _ => return Ok(E_NOTIMPL),
+    }
+    let t = task_text(s, b.done());
+    s.w64(to, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// The components of a moniker in this order or from its end.
+pub fn MastMoniker_Enum<S: Sys>(s: &S, o: u64, forward: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    // Only a composite has any.
+    if s.r64(o + M_KIND)? != COMPOSITE { return Ok(S_OK); }
+    let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+    let mut b = Buffer::new(s);
+    for i in 0..count { b.u64(peek(list + 8 * if forward & 0xFFFFFFFF != 0 { i } else { count - 1 - i })); }
+    give_monikers(s, &mut b, to)
+}
+/// Partial: it is left as it is, though a part of another's making might become something shorter.
+pub fn MastMoniker_Reduce<S: Sys>(s: &S, o: u64, _context: u64, _how: u64, _left: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    add_ref(s, o)?;
+    s.w64(to, o)?;
+    Ok(REDUCED_TO_SELF)
+}
+pub fn MastMoniker_Inverse<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let kind = s.r64(o + M_KIND)?;
+    if kind == ANTI { return Ok(NO_INVERSE); }
+    let k = blank(s, ANTI);
+    if k != 0 && kind == COMPOSITE { s.w64(k + M_COUNT, s.r64(o + M_COUNT)?)?; }
+    give_new(s, k, to)
+}
+
+// What two have in common.
+
+/// How many units two paths share of whole parts of a path.
+fn shared(a: Wide, b: Wide) -> u64 {
+    let (mut i, mut last) = (0u64, 0u64);
+    while i < a.count && i < b.count && upper(a.get(i)) == upper(b.get(i)) { if a.get(i) == 92 { last = i + 1; } i += 1; }
+    if (i == a.count || a.get(i) == 92) && (i == b.count || b.get(i) == 92) { i } else { last }
+}
+pub fn MastMoniker_CommonPrefixWith<S: Sys>(s: &S, o: u64, other: u64, to: u64) -> Answer {
+    if other == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let kind = s.r64(o + M_KIND)?;
+    if kind == ANTI { return Ok(NO_PREFIX); }
+    if MastMoniker_IsEqual(s, o, other)? == S_OK { add_ref(s, o)?; s.w64(to, o)?; return Ok(S_US); }
+    if kind == FILE && kind_of(s, other)? == FILE {
+        let (a, b) = (text_of(s, o)?, text_of(s, other)?);
+        let mut n = shared(a, b);
+        while n > 0 && a.get(n - 1) == 92 { n -= 1; }
+        if n == 0 { return Ok(NO_PREFIX); }
+        let k = file_moniker(s, a.first(n))?;
+        let r = if n == a.count { S_ME } else if n == b.count { S_HIM } else { S_OK };
+        let e = give_new(s, k, to)?;
+        return Ok(if failed(e) { e } else { r });
+    }
+    common(s, o, other, to)
+}
+/// The parts that two monikers begin with alike.
+fn common<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    let mut x = Buffer::new(s);
+    let mut y = Buffer::new(s);
+    parts(s, a, &mut x)?;
+    parts(s, b, &mut y)?;
+    let (n, m) = (x.size / 8, y.size / 8);
+    let mut i = 0u64;
+    while i < n && i < m && invoke(s, peek(x.at + 8 * i), 13, &[peek(y.at + 8 * i)])? == S_OK { i += 1; }
+    // Two paths may still share a part of theirs.
+    let mut more = 0u64;
+    if i < n && i < m && kind_of(s, peek(x.at + 8 * i))? == FILE && kind_of(s, peek(y.at + 8 * i))? == FILE {
+        let r = room(s, 8);
+        s.w64(r, 0)?;
+        let e = MastMoniker_CommonPrefixWith(s, peek(x.at + 8 * i), peek(y.at + 8 * i), r)?;
+        if !failed(e) { more = s.r64(r)?; }
+        free(s, r);
+    }
+    for k in i..n { release(s, peek(x.at + 8 * k))?; }
+    for k in 0..m { release(s, peek(y.at + 8 * k))?; }
+    x.size = 8 * i;
+    if more != 0 { x.u64(more); }
+    if x.size == 0 { return Ok(NO_PREFIX); }
+    let o = assemble(s, x.at, x.size / 8)?;
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else if more != 0 { S_OK } else if i == n && i == m { S_US } else if i == n { S_ME } else if i == m { S_HIM } else { S_OK })
+}
+pub fn MonikerCommonPrefixWith<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    if a == 0 || b == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if kind_of(s, a)? != 0 && kind_of(s, a)? != COMPOSITE && kind_of(s, b)? != COMPOSITE { return MastMoniker_CommonPrefixWith(s, a, b, to); }
+    common(s, a, b, to)
+}
+/// The moniker that, composed after `o`, gives `other`.
+pub fn MastMoniker_RelativePathTo<S: Sys>(s: &S, o: u64, other: u64, to: u64) -> Answer {
+    if other == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let kind = s.r64(o + M_KIND)?;
+    if kind == ANTI || kind == POINTER || kind == REFERENCE { return Ok(E_NOTIMPL); }
+    if kind == FILE && kind_of(s, other)? == FILE {
+        let (a, b) = (text_of(s, o)?, text_of(s, other)?);
+        let n = shared(a, b);
+        if n != 0 {
+            let (ra, mut rb) = (a.from(n), b.from(n));
+            if rb.count != 0 && rb.get(0) == 92 { rb = rb.from(1); }
+            let mut t = Buffer::new(s);
+            let (mut i, mut inside) = (0u64, false);
+            while i < ra.count { if ra.get(i) == 92 { inside = false; } else if !inside { inside = true; t.ascii(b"..\\"); } i += 1; }
+            t.wide(rb);
+            let mut w = t.done();
+            if w.count != 0 && w.get(w.count - 1) == 92 { w = w.first(w.count - 1); }
+            let k = file_moniker(s, w)?;
+            return give_new(s, k, to);
+        }
+    }
+    if kind != COMPOSITE && kind_of(s, other)? != COMPOSITE { add_ref(s, other)?; s.w64(to, other)?; return Ok(S_HIM); }
+    relative(s, o, other, to)
+}
+/// As many steps back as the first has parts of its own, and then those of the second.
+fn relative<S: Sys>(s: &S, a: u64, b: u64, to: u64) -> Answer {
+    let mut x = Buffer::new(s);
+    let mut y = Buffer::new(s);
+    parts(s, a, &mut x)?;
+    parts(s, b, &mut y)?;
+    let (n, m) = (x.size / 8, y.size / 8);
+    let mut i = 0u64;
+    while i < n && i < m && invoke(s, peek(x.at + 8 * i), 13, &[peek(y.at + 8 * i)])? == S_OK { i += 1; }
+    for k in 0..n { release(s, peek(x.at + 8 * k))?; }
+    if i == 0 { for k in 0..m { release(s, peek(y.at + 8 * k))?; } add_ref(s, b)?; s.w64(to, b)?; return Ok(S_HIM); }
+    let mut z = Buffer::new(s);
+    if n > i { let k = blank(s, ANTI); if k != 0 { s.w64(k + M_COUNT, n - i)?; z.u64(k); } }
+    for k in 0..i { release(s, peek(y.at + 8 * k))?; }
+    for k in i..m { z.u64(peek(y.at + 8 * k)); }
+    if z.size == 0 { let k = blank(s, COMPOSITE); return give_new(s, k, to); }
+    let o = assemble(s, z.at, z.size / 8)?;
+    give_new(s, o, to)
+}
+pub fn MonikerRelativePathTo<S: Sys>(s: &S, a: u64, b: u64, to: u64, _reserved: u64) -> Answer {
+    if a == 0 || b == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if kind_of(s, a)? != 0 { return MastMoniker_RelativePathTo(s, a, b, to); }
+    relative(s, a, b, to)
+}
+
+// Binding.
+
+/// The mode, the deadline and the class context of a bind context's options.
+fn options<S: Sys>(s: &S, context: u64) -> Result<(u64, u64, u64), Fault> {
+    if context == 0 { return Ok((2, 0, 0x15)); }
+    let r = room(s, 48);
+    if r == 0 { return Ok((2, 0, 0x15)); }
+    s.clear(r, 48)?;
+    s.w32(r, 48)?;
+    let e = invoke(s, context, 7, &[r])?;
+    let o = if failed(e) { (2, 0, 0x15) } else { (s.r32(r + 8)?, s.r32(r + 12)?, if s.r32(r)? >= 24 { s.r32(r + 20)? } else { 0x15 }) };
+    free(s, r);
+    Ok(o)
+}
+/// Binds any moniker to an interface by an IID of the runtime's: the pointer, or an error.
+fn bind<S: Sys>(s: &S, m: u64, context: u64, left: u64, iid: (u64, u64)) -> Result<Result<u64, u64>, Fault> {
+    let r = room(s, 24);
+    if r == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    s.w64(r, 0)?;
+    put_guid(s, r + 8, iid)?;
+    let e = invoke(s, m, 8, &[context, left, r + 8, r])?;
+    let p = s.r64(r)?;
+    free(s, r);
+    Ok(if failed(e) { Err(e) } else if p == 0 { Err(E_FAIL) } else { Ok(p) })
+}
+/// The object that the table has for a moniker, asked for the interface; None if there is none.
+fn running<S: Sys>(s: &S, m: u64, iid: u64, to: u64) -> Result<Option<u64>, Fault> {
+    let e = entry(s, m)?;
+    if e == 0 { return Ok(None); }
+    let p = peek(e + T_OBJECT);
+    add_ref(s, p)?;
+    let done = query_at(s, p, iid, to)?;
+    release(s, p)?;
+    Ok(Some(done))
+}
+/// A composite without its last, composed after `left`, and its last, which stays the composite's.
+fn split<S: Sys>(s: &S, o: u64, left: u64) -> Result<Result<(u64, u64), u64>, Fault> {
+    let (list, count) = (s.r64(o + M_LIST)?, s.r64(o + M_COUNT)?);
+    if count == 0 { return Ok(Err(NOT_BINDABLE)); }
+    for i in 0..count - 1 { add_ref(s, peek(list + 8 * i))?; }
+    let rest = assemble(s, list, count - 1)?;
+    let last = peek(list + 8 * (count - 1));
+    if left == 0 { return Ok(Ok((rest, last))); }
+    let r = room(s, 8);
+    let e = compose(s, left, rest, r)?;
+    let whole = s.r64(r)?;
+    free(s, r);
+    release(s, rest)?;
+    Ok(if failed(e) { Err(e) } else { Ok((whole, last)) })
+}
+pub fn MastMoniker_BindToObject<S: Sys>(s: &S, o: u64, context: u64, left: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || iid == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let kind = s.r64(o + M_KIND)?;
+    if left == 0 && kind != POINTER && kind != REFERENCE { if let Some(e) = running(s, o, iid, to)? { return Ok(e); } }
+    match kind {
+        FILE => bind_file(s, o, context, left, iid, to),
+        ITEM => bind_item(s, o, context, left, iid, to),
+        CLASS => bind_class(s, o, context, left, iid, to),
+        COMPOSITE => {
+            let (rest, last) = match split(s, o, left)? { Ok(x) => x, Err(e) => return Ok(e) };
+            let e = invoke(s, last, 8, &[context, rest, iid, to])?;
+            release(s, rest)?;
+            Ok(e)
+        }
+        POINTER | REFERENCE => { let p = s.r64(o + M_OBJECT)?; if p == 0 { Ok(E_UNEXPECTED) } else { query_at(s, p, iid, to) } }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// An object of the class that the file is of, which loads it; to the right of a class moniker, of that class.
+fn bind_file<S: Sys>(s: &S, o: u64, context: u64, left: u64, iid: u64, to: u64) -> Answer {
+    let (mode, _, classes) = options(s, context)?;
+    let path = task_text(s, text_of(s, o)?);
+    let r = room(s, 56);
+    if path == 0 || r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 56)?;
+    put_guid(s, r + 16, IPERSISTFILE)?;
+    let mut done;
+    if left == 0 {
+        done = crate::oleapi::GetClassFile(s, path, r)?;
+        if !failed(done) { done = crate::classes::CoCreateInstance(s, r, 0, classes, r + 16, r + 32)?; }
+    } else {
+        done = match bind(s, left, context, 0, ICLASSFACTORY)? {
+            Ok(f) => { let e = invoke(s, f, 3, &[0, r + 16, r + 32])?; release(s, f)?; e }
+            Err(_) => NO_MIDDLE,
+        };
+    }
+    if !failed(done) {
+        let p = s.r64(r + 32)?;
+        done = invoke(s, p, 5, &[path, mode])?;
+        if !failed(done) { done = query_at(s, p, iid, to)?; }
+        release(s, p)?;
+    }
+    free(s, r);
+    free(s, path);
+    Ok(done)
+}
+/// The object of a name in the container to its left. BINDSPEED_ is from the deadline.
+fn bind_item<S: Sys>(s: &S, o: u64, context: u64, left: u64, iid: u64, to: u64) -> Answer {
+    if left == 0 { return Ok(E_INVALIDARG); }
+    let c = match bind(s, left, context, 0, ICONTAINER)? { Ok(c) => c, Err(e) => return Ok(if e == E_NOINTERFACE { NO_MIDDLE } else { e }) };
+    if context != 0 { invoke(s, context, 3, &[c])?; }
+    let (_, deadline, _) = options(s, context)?;
+    let speed = if deadline == 0 { 1 } else if deadline < 2500 { 3 } else { 2 };
+    let name = task_text(s, text_of(s, o)?);
+    let e = invoke(s, c, 6, &[name, speed, context, iid, to])?;
+    free(s, name);
+    release(s, c)?;
+    Ok(e)
+}
+/// The class object, or for "new:" an object of the class.
+fn bind_class<S: Sys>(s: &S, o: u64, context: u64, left: u64, iid: u64, to: u64) -> Answer {
+    let (_, _, classes) = options(s, context)?;
+    let make = s.r64(o + M_COUNT)? != 0;
+    if left != 0 {
+        let a = match bind(s, left, context, 0, IACTIVATOR)? { Ok(a) => a, Err(_) => return Ok(NO_MIDDLE) };
+        let e = invoke(s, a, 3, &[o + M_CLASS, classes, crate::k_text::GetUserDefaultLCID(s)?, iid, to])?;
+        release(s, a)?;
+        return Ok(e);
+    }
+    if make { return crate::classes::CoCreateInstance(s, o + M_CLASS, 0, classes, iid, to); }
+    crate::classes::CoGetClassObject(s, o + M_CLASS, classes, 0, iid, to)
+}
+pub fn MastMoniker_BindToStorage<S: Sys>(s: &S, o: u64, context: u64, left: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 || iid == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    match s.r64(o + M_KIND)? {
+        FILE => {
+            if left != 0 { return Ok(NO_STORAGE); }
+            if guid(s, iid)? != (0xB, C0) { return Ok(NO_STORAGE); }
+            let (mode, _, _) = options(s, context)?;
+            let path = task_text(s, text_of(s, o)?);
+            // Without sharing in the mode it is STGM_SHARE_EXCLUSIVE.
+            let mode = if mode & 0x70 == 0 { mode | 0x10 } else { mode };
+            let e = crate::storage::StgOpenStorage(s, path, 0, mode, 0, 0, to)?;
+            free(s, path);
+            Ok(e)
+        }
+        ITEM => {
+            if left == 0 { return Ok(E_INVALIDARG); }
+            let c = match bind(s, left, context, 0, ICONTAINER)? { Ok(c) => c, Err(e) => return Ok(if e == E_NOINTERFACE { NO_MIDDLE } else { e }) };
+            let name = task_text(s, text_of(s, o)?);
+            let e = invoke(s, c, 7, &[name, context, iid, to])?;
+            free(s, name);
+            release(s, c)?;
+            Ok(e)
+        }
+        COMPOSITE => {
+            let (rest, last) = match split(s, o, left)? { Ok(x) => x, Err(e) => return Ok(e) };
+            let e = invoke(s, last, 9, &[context, rest, iid, to])?;
+            release(s, rest)?;
+            Ok(e)
+        }
+        CLASS => bind_class(s, o, context, left, iid, to),
+        POINTER | REFERENCE => { let p = s.r64(o + M_OBJECT)?; if p == 0 { Ok(E_UNEXPECTED) } else { query_at(s, p, iid, to) } }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// The whole moniker to look for in the table, with a reference: this one, or this after its left.
+fn after<S: Sys>(s: &S, o: u64, left: u64) -> Answer {
+    if left == 0 { add_ref(s, o)?; return Ok(o); }
+    let r = room(s, 8);
+    let e = compose(s, left, o, r)?;
+    let m = s.r64(r)?;
+    free(s, r);
+    Ok(if failed(e) { 0 } else { m })
+}
+pub fn MastMoniker_IsRunning<S: Sys>(s: &S, o: u64, context: u64, left: u64, newly: u64) -> Answer {
+    let kind = s.r64(o + M_KIND)?;
+    if kind == ANTI || kind == POINTER || kind == REFERENCE { return Ok(if kind == ANTI { S_FALSE } else { S_OK }); }
+    if newly != 0 && left == 0 { return Ok(if MastMoniker_IsEqual(s, o, newly)? == S_OK { S_OK } else { S_FALSE }); }
+    let m = after(s, o, left)?;
+    if m == 0 { return Ok(S_FALSE); }
+    let there = entry(s, m)? != 0;
+    release(s, m)?;
+    if there { return Ok(S_OK); }
+    if kind == ITEM && left != 0 {
+        // Its container knows, if that runs.
+        if invoke(s, left, 15, &[context, 0, 0])? != S_OK { return Ok(S_FALSE); }
+        let c = match bind(s, left, context, 0, ICONTAINER)? { Ok(c) => c, Err(_) => return Ok(S_FALSE) };
+        let name = task_text(s, text_of(s, o)?);
+        let e = invoke(s, c, 8, &[name])?;
+        free(s, name);
+        release(s, c)?;
+        return Ok(e);
+    }
+    if kind == COMPOSITE {
+        let (rest, last) = match split(s, o, left)? { Ok(x) => x, Err(_) => return Ok(S_FALSE) };
+        let e = if rest == 0 { S_FALSE } else { invoke(s, last, 15, &[context, rest, 0])? };
+        release(s, rest)?;
+        return Ok(e);
+    }
+    Ok(S_FALSE)
+}
+pub fn MastMoniker_GetTimeOfLastChange<S: Sys>(s: &S, o: u64, context: u64, left: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let kind = s.r64(o + M_KIND)?;
+    if kind == ANTI || kind == POINTER || kind == REFERENCE || kind == CLASS { return Ok(E_NOTIMPL); }
+    if kind == ITEM && left == 0 { return Ok(NOT_BINDABLE); }
+    let m = after(s, o, left)?;
+    if m == 0 { return Ok(E_FAIL); }
+    let e = entry(s, m)?;
+    let time = if e == 0 { 0 } else { peek(e + T_TIME) };
+    release(s, m)?;
+    if e != 0 { s.w64(to, time)?; return Ok(S_OK); }
+    match kind {
+        FILE => {
+            let path = task_text(s, text_of(s, o)?);
+            let r = room(s, 40);
+            // WIN32_FILE_ATTRIBUTE_DATA has the time of the last write at 20.
+            let good = crate::k_files::GetFileAttributesExW(s, path, 0, r)?;
+            if good & 0xFFFFFFFF != 0 { let low = s.r32(r + 20)?; s.w64(to, low | s.r32(r + 24)? << 32)?; }
+            free(s, r);
+            free(s, path);
+            Ok(if good & 0xFFFFFFFF == 0 { CANT_OPEN } else { S_OK })
+        }
+        ITEM => invoke(s, left, 16, &[context, 0, to]),
+        _ => {
+            let (rest, last) = match split(s, o, left)? { Ok(x) => x, Err(e) => return Ok(e) };
+            let e = invoke(s, last, 16, &[context, rest, to])?;
+            release(s, rest)?;
+            Ok(e)
+        }
+    }
+}
+/// The parser of the object that a moniker binds to reads what comes after it in a name.
+pub fn MastMoniker_ParseDisplayName<S: Sys>(s: &S, o: u64, context: u64, left: u64, name: u64, eaten: u64, to: u64) -> Answer {
+    if name == 0 || eaten == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    s.w32(eaten, 0)?;
+    let kind = s.r64(o + M_KIND)?;
+    if kind == ANTI { return Ok(SYNTAX); }
+    if kind == COMPOSITE {
+        let (rest, last) = match split(s, o, left)? { Ok(x) => x, Err(e) => return Ok(e) };
+        let e = invoke(s, last, 21, &[context, rest, name, eaten, to])?;
+        release(s, rest)?;
+        return Ok(e);
+    }
+    let mut p = 0u64;
+    if kind == FILE && left == 0 {
+        // The class of the file may have a parser that needs no object.
+        let path = task_text(s, text_of(s, o)?);
+        let r = room(s, 40);
+        s.clear(r, 40)?;
+        put_guid(s, r + 16, IPARSE)?;
+        if !failed(crate::oleapi::GetClassFile(s, path, r)?) && !failed(crate::classes::CoGetClassObject(s, r, 0x15, 0, r + 16, r + 32)?) { p = s.r64(r + 32)?; }
+        free(s, r);
+        free(s, path);
+    }
+    if p == 0 { p = match bind(s, o, context, left, IPARSE)? { Ok(p) => p, Err(e) => return Ok(if e == E_NOINTERFACE { NO_MIDDLE } else { e }) }; }
+    let e = invoke(s, p, 3, &[context, name, eaten, to])?;
+    release(s, p)?;
+    Ok(e)
+}
+
+// Display names.
+
+/// A CLSID in a name, with braces or without: it, and how many units it is.
+fn class_text<S: Sys>(s: &S, w: Wide) -> Result<Option<((u64, u64), u64)>, Fault> {
+    let bare = w.get(0) != 123;
+    let n = if bare { 36u64 } else { 38 };
+    if w.count < n { return Ok(None); }
+    let mut b = Buffer::new(s);
+    if bare { b.unit(123); }
+    b.wide(w.first(n));
+    if bare { b.unit(125); }
+    let t = task_text(s, b.done());
+    let r = room(s, 16);
+    let e = CLSIDFromString(s, t, r)?;
+    let g = guid(s, r)?;
+    free(s, r);
+    free(s, t);
+    Ok(if failed(e) { None } else { Some((g, n)) })
+}
+/// "clsid:{...}:" is a class, and "new:{...}" an object of it. "Elevation:Administrator!" and its like before them
+/// ask for what the program has already.
+fn parse_class<S: Sys>(s: &S, w: Wide) -> Result<Option<(u64, u64)>, Fault> {
+    let mut at = 0u64;
+    if w.starts(b"elevation:") { at = w.find(33) + 1; if at > w.count { return Ok(None); } }
+    let rest = w.from(at);
+    let (make, skip) = if rest.starts(b"new:") { (true, 4u64) } else if rest.starts(b"clsid:") { (false, 6) } else { return Ok(None); };
+    let Some((g, n)) = class_text(s, rest.from(skip))? else { return Ok(None); };
+    let mut end = at + skip + n;
+    if w.get(end) == 58 { end += 1; }
+    let o = blank(s, CLASS);
+    if o != 0 { put_guid(s, o + M_CLASS, g)?; if make { s.w64(o + M_COUNT, 1)?; } }
+    Ok(Some((o, end)))
+}
+/// "ProgID:..." and "@ProgID!..." are for the class with this ProgID to read.
+fn parse_with_class<S: Sys>(s: &S, context: u64, name: u64, w: Wide, r: u64) -> Result<Option<u64>, Fault> {
+    let id = if w.get(0) == 64 { let rest = w.from(1); rest.first(rest.find(33)) } else { let n = w.find(58); if n < 2 || n == w.count { return Ok(None); } w.first(n) };
+    if id.count == 0 || id.count > 39 { return Ok(None); }
+    let t = task_text(s, id);
+    let mut e = CLSIDFromProgID(s, t, r + 16)?;
+    free(s, t);
+    if failed(e) { return Ok(None); }
+    put_guid(s, r + 32, IPARSE)?;
+    s.w64(r + 48, 0)?;
+    e = crate::classes::CoGetClassObject(s, r + 16, 0x15, 0, r + 32, r + 48)?;
+    if failed(e) { e = crate::classes::CoCreateInstance(s, r + 16, 0, 0x15, r + 32, r + 48)?; }
+    if failed(e) { return Ok(Some(e)); }
+    let p = s.r64(r + 48)?;
+    e = invoke(s, p, 3, &[context, name, r + 8, r])?;
+    release(s, p)?;
+    Ok(Some(e))
+}
+/// The longest beginning of a name that is a file that is there or that runs: its moniker and its length.
+fn parse_file<S: Sys>(s: &S, w: Wide) -> Result<Option<(u64, u64)>, Fault> {
+    let mut n = w.count;
+    let full = room(s, 1040);
+    while n > 0 {
+        let t = task_text(s, w.first(n));
+        let k = crate::k_files::GetFullPathNameW(s, t, 519, full, 0)? & 0xFFFFFFFF;
+        let there = crate::k_files::GetFileAttributesW(s, t)? & 0xFFFFFFFF != 0xFFFFFFFF;
+        free(s, t);
+        if k > 0 && k < 519 {
+            let path = s.wide(full)?;
+            let m = file_moniker(s, path)?;
+            if there || (m != 0 && entry(s, m)? != 0) { free(s, full); return Ok(Some((m, n))); }
+            release(s, m)?;
+        }
+        n -= 1;
+        while n > 0 && w.get(n) != 33 && w.get(n) != 92 && w.get(n) != 47 && w.get(n) != 58 { n -= 1; }
+    }
+    free(s, full);
+    Ok(None)
+}
+pub fn MkParseDisplayName<S: Sys>(s: &S, context: u64, name: u64, eaten: u64, to: u64) -> Answer {
+    if context == 0 || name == 0 || eaten == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    s.w32(eaten, 0)?;
+    let w = { let n = s.wide(name)?; let mut b = Buffer::new(s); b.wide(n); b.done() };
+    if w.count == 0 { return Ok(SYNTAX); }
+    // The moniker, how much of the name it took, a CLSID, an IID and an interface.
+    let r = room(s, 56);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 56)?;
+    let mut m;
+    let mut at;
+    if let Some((o, n)) = parse_class(s, w)? { m = o; at = n; }
+    else if let Some(e) = parse_with_class(s, context, name, w, r)? {
+        m = s.r64(r)?;
+        at = s.r32(r + 8)?;
+        if failed(e) || m == 0 { free(s, r); s.w32(eaten, at)?; return Ok(if failed(e) { e } else { SYNTAX }); }
+    } else if let Some((o, n)) = parse_file(s, w)? { m = o; at = n; }
+    else { free(s, r); return Ok(if absolute(w) { CANT_OPEN } else { SYNTAX }); }
+    let mut done = if m == 0 { E_OUTOFMEMORY } else { S_OK };
+    while at < w.count && !failed(done) {
+        s.w64(r, 0)?;
+        s.w32(r + 8, 0)?;
+        done = invoke(s, m, 21, &[context, 0, name + 2 * at, r + 8, r])?;
+        if failed(done) { break; }
+        let (next, n) = (s.r64(r)?, s.r32(r + 8)?);
+        if next == 0 || n == 0 { release(s, next)?; done = SYNTAX; break; }
+        s.w64(r, 0)?;
+        done = compose(s, m, next, r)?;
+        release(s, next)?;
+        if failed(done) { break; }
+        release(s, m)?;
+        m = s.r64(r)?;
+        at += n;
+    }
+    free(s, r);
+    s.w32(eaten, least(at, w.count))?;
+    if failed(done) { release(s, m)?; return Ok(done); }
+    s.w64(to, m)?;
+    Ok(S_OK)
+}
+pub fn BindMoniker<S: Sys>(s: &S, moniker: u64, options: u64, iid: u64, to: u64) -> Answer {
+    if moniker == 0 || iid == 0 || to == 0 || options & 0xFFFFFFFF != 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let r = room(s, 8);
+    let mut e = CreateBindCtx(s, 0, r)?;
+    if !failed(e) { let c = s.r64(r)?; e = invoke(s, moniker, 8, &[c, 0, iid, to])?; release(s, c)?; }
+    free(s, r);
+    Ok(e)
+}
+pub fn CoGetObject<S: Sys>(s: &S, name: u64, options: u64, iid: u64, to: u64) -> Answer {
+    if name == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let r = room(s, 24);
+    let mut e = CreateBindCtx(s, 0, r)?;
+    if failed(e) { free(s, r); return Ok(e); }
+    let c = s.r64(r)?;
+    if options != 0 { e = MastBindCtx_SetBindOptions(s, c, options)?; }
+    if !failed(e) { e = MkParseDisplayName(s, c, name, r + 8, r + 16)?; }
+    if !failed(e) { let m = s.r64(r + 16)?; e = invoke(s, m, 8, &[c, 0, iid, to])?; release(s, m)?; }
+    release(s, c)?;
+    free(s, r);
+    Ok(e)
+}
+
+// Objects of what is in a file or a storage.
+
+/// CoGetInstanceFromFile and CoGetInstanceFromIStorage: makes the object, has it load, and asks it for a list of
+/// interfaces, each a MULTI_QI.
+fn loaded<S: Sys>(s: &S, class: u64, outer: u64, context: u64, source: u64, mode: u64, storage: bool, count: u64, list: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if source == 0 || list == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    for i in 0..count { s.w64(list + 24 * i + 8, 0)?; s.w32(list + 24 * i + 16, E_NOINTERFACE)?; }
+    let r = room(s, 56);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 56)?;
+    let mut e = S_OK;
+    if class != 0 { put_guid(s, r, guid(s, class)?)?; }
+    else if storage { e = crate::oleapi::ReadClassStg(s, source, r)?; }
+    else { e = crate::oleapi::GetClassFile(s, source, r)?; }
+    // IPersistStorage or IPersistFile.
+    put_guid(s, r + 16, if storage { (0x10A, C0) } else { IPERSISTFILE })?;
+    if !failed(e) { e = crate::classes::CoCreateInstance(s, r, outer, context, r + 16, r + 32)?; }
+    if failed(e) { free(s, r); return Ok(e); }
+    let p = s.r64(r + 32)?;
+    e = if storage { invoke(s, p, 6, &[source])? } else { invoke(s, p, 5, &[source, mode])? };
+    let mut got = 0u64;
+    if !failed(e) {
+        for i in 0..count {
+            let q = list + 24 * i;
+            let one = query_at(s, p, s.r64(q)?, q + 8)?;
+            s.w32(q + 16, one)?;
+            if !failed(one) { got += 1; }
+        }
+        // CO_S_NOTALLINTERFACES.
+        e = if got == count { S_OK } else if got == 0 { E_NOINTERFACE } else { 0x00080012 };
+    }
+    release(s, p)?;
+    free(s, r);
+    Ok(e)
+}
+pub fn CoGetInstanceFromFile<S: Sys>(s: &S, _server: u64, class: u64, outer: u64, context: u64, mode: u64, path: u64, count: u64, list: u64) -> Answer {
+    loaded(s, class, outer, context, path, mode, false, count, list)
+}
+pub fn CoGetInstanceFromIStorage<S: Sys>(s: &S, _server: u64, class: u64, outer: u64, context: u64, storage: u64, count: u64, list: u64) -> Answer {
+    loaded(s, class, outer, context, storage, 0, true, count, list)
+}

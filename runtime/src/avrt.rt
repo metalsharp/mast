@@ -1,0 +1,73 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! avrt.dll: the Multimedia Class Scheduler Service, by which a thread that plays sound or shows pictures says so.
+//! The host gives such a thread the class of work that it is by its priority, see `Machine::set_priority`.
+
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in};
+use crate::own::{Wide, give_back, keep};
+use crate::state::*;
+use crate::status::*;
+
+const UNKNOWN_TASK: u64 = 1550;
+const TASK_INDEX: u64 = 1551;
+/// The tasks that every Windows has in the registry's Multimedia\SystemProfile\Tasks.
+const TASKS: [&[u8]; 8] = [b"Audio", b"Capture", b"DisplayPostProcessing", b"Distribution", b"Games", b"Playback", b"Pro Audio", b"Window Manager"];
+/// What a handle leads to: a mark, the thread, and the priority it had.
+const MARK: u64 = 0x6B736174766D6D;
+
+fn record<S: Sys>(_s: &S, h: u64) -> bool { h != 0 && h & 15 == 0 && h >> 48 == 0 && peek(h) == MARK }
+
+/// The thread's handle for a task, from its name. The index groups threads of one task: a new one is made for 0.
+fn begin<S: Sys>(s: &S, name: Wide, index: u64) -> Answer {
+    let given = s.r32(index)?;
+    s.span(index, 4, WRITE)?;
+    let mut known = false;
+    for t in TASKS.iter() { if name.is(*t) { known = true; } }
+    if !known { return fail(s, UNKNOWN_TASK); }
+    // A thread has one task at a time.
+    if s.t(MM_TASK) != 0 { return fail(s, TASK_INDEX); }
+    let h = keep(32);
+    poke(h, MARK);
+    poke(h + 8, s.t(THREAD_ID));
+    poke(h + 16, crate::k_base::GetThreadPriority(s, 0xFFFFFFFFFFFFFFFE)?);
+    s.set_t(MM_TASK, h);
+    s.w32(index, if given == 0 { (s.t(THREAD_ID) & 0xFFFFFF) | 1 } else { given })?;
+    // THREAD_PRIORITY_HIGHEST, and for Pro Audio the most there is.
+    crate::k_base::SetThreadPriority(s, 0xFFFFFFFFFFFFFFFE, if name.is(b"Pro Audio") { 15 } else { 2 })?;
+    let sound = name.is(b"Audio") || name.is(b"Pro Audio") || name.is(b"Playback") || name.is(b"Capture");
+    poke(h + 24, if sound { 1 } else { 0 });
+    if sound { s.set_priority(crate::threads::SOUND); }
+    Ok(h)
+}
+pub fn AvSetMmThreadCharacteristicsW<S: Sys>(s: &S, name: u64, index: u64) -> Answer { if name == 0 || index == 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = s.wide(name)?; begin(s, w, index) }
+pub fn AvSetMmThreadCharacteristicsA<S: Sys>(s: &S, name: u64, index: u64) -> Answer { if name == 0 || index == 0 { return fail(s, ERROR_BAD_PARAMETER); } let w = narrow_in(s, name)?; begin(s, w, index) }
+/// Two tasks at once: the first alone counts, as it is the one that the thread mostly does.
+pub fn AvSetMmMaxThreadCharacteristicsW<S: Sys>(s: &S, first: u64, _second: u64, index: u64) -> Answer { AvSetMmThreadCharacteristicsW(s, first, index) }
+pub fn AvSetMmMaxThreadCharacteristicsA<S: Sys>(s: &S, first: u64, _second: u64, index: u64) -> Answer { AvSetMmThreadCharacteristicsA(s, first, index) }
+/// AvSetMmThreadPriority: AVRT_PRIORITY_VERYLOW -2 to AVRT_PRIORITY_CRITICAL 2 among the threads of the task.
+pub fn AvSetMmThreadPriority<S: Sys>(s: &S, h: u64, priority: u64) -> Answer {
+    if h == 0 || h != s.t(MM_TASK) { return fail(s, ERROR_BAD_HANDLE); }
+    let level = signed32(priority);
+    if level.wrapping_add(2) > 4 { return fail(s, ERROR_BAD_PARAMETER); }
+    crate::k_base::SetThreadPriority(s, 0xFFFFFFFFFFFFFFFE, match level.wrapping_add(2) { 0 => 0, 1 => 1, 2 | 3 => 2, _ => 15 })?;
+    if peek(h + 24) != 0 { s.set_priority(crate::threads::SOUND); }
+    Ok(1)
+}
+pub fn AvRevertMmThreadCharacteristics<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 || h != s.t(MM_TASK) || !record(s, h) { return fail(s, ERROR_BAD_HANDLE); }
+    crate::k_base::SetThreadPriority(s, 0xFFFFFFFFFFFFFFFE, peek(h + 16))?;
+    give_back(h);
+    s.set_t(MM_TASK, 0);
+    Ok(1)
+}
+/// AvQuerySystemResponsiveness: the share of the processor, in hundredths, that Windows keeps for other work.
+pub fn AvQuerySystemResponsiveness<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if h == 0 || h != s.t(MM_TASK) { return fail(s, ERROR_BAD_HANDLE); } s.w32(to, 20)?; Ok(1) }
+
+// Thread ordering groups: threads that run one after another each period. Partial: none can be made, which
+// AvRtCreateThreadOrderingGroup says with ERROR_NOT_SUPPORTED.
+pub fn AvRtCreateThreadOrderingGroup<S: Sys>(s: &S, _context: u64, _period: u64, _group: u64, _timeout: u64) -> Answer { fail(s, ERROR_NOT_SUPPORTED_32) }
+pub fn AvRtWaitOnThreadOrderingGroup<S: Sys>(s: &S, _context: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
+pub fn AvRtLeaveThreadOrderingGroup<S: Sys>(s: &S, _context: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
+pub fn AvRtDeleteThreadOrderingGroup<S: Sys>(s: &S, _context: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }

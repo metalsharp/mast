@@ -86,3 +86,28 @@ AcceptEx bool(u64,u64,ptr,u32,u32,u32,ptr,ptr) implemented
 GetAcceptExSockaddrs void(ptr,u32,u32,u32,ptr,ptr,ptr,ptr) implemented
 ConnectEx bool(u64,ptr,i32,ptr,u32,ptr,ptr) implemented
 DisconnectEx bool(u64,ptr,u32,u32) implemented
+
+module net_more winsock2
+WSAAsyncSelect i32(u64,handle,u32,i32) @101 implemented winsock
+WSAAsyncGetHostByName handle(handle,u32,str,ptr,i32) @103 partial winsock
+WSACancelAsyncRequest i32(handle) @108 implemented winsock
+WSASendDisconnect i32(u64,ptr) implemented
+WSASendMsg i32(u64,ptr,u32,ptr,ptr,ptr) partial
+WSALookupServiceBeginW i32(ptr,u32,ptr) partial
+WSALookupServiceNextW i32(handle,u32,ptr,ptr) partial
+WSALookupServiceEnd i32(handle) implemented
+WSASetServiceW i32(ptr,i32,u32) partial
+WSAEnumNameSpaceProvidersW i32(ptr,ptr) implemented
+WSAEnumProtocolsW i32(ptr,ptr,ptr) implemented
+WSAEnumProtocolsA i32(ptr,ptr,ptr) implemented
+MastAsyncSelect u32(ptr) implemented
+
+module net_more ws2spi
+WSCEnumProtocols i32(ptr,ptr,ptr,ptr) implemented
+WSCGetProviderPath i32(ptr,ptr,ptr,ptr) implemented
+
+module net_more ws2tcpip
+GetAddrInfoExW i32(wstr,wstr,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) partial
+FreeAddrInfoExW void(ptr) implemented
+GetAddrInfoExCancel i32(ptr) implemented
+GetAddrInfoExOverlappedResult i32(ptr) implemented

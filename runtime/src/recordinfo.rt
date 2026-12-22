@@ -1,0 +1,287 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! IRecordInfo: what a user-defined structure in a VARIANT or a safe array is made of, from its ITypeInfo.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::ole::SysFreeString;
+use crate::own::{give_back, keep};
+use crate::state::*;
+use crate::typeinfo::{Attributes, flat};
+use crate::typelib::{CARRAY, RECORD_TYPE, USER, referred};
+use crate::variant::{ARRAY, BYREF, VariantChangeTypeEx, VariantClear, VariantCopy, VariantCopyInd, bstr_text, new_bstr};
+
+pub const METHODS: [&[u8]; 16] = [
+    b"MastRecord_RecordInit", b"MastRecord_RecordClear", b"MastRecord_RecordCopy", b"MastRecord_GetGuid", b"MastRecord_GetName", b"MastRecord_GetSize",
+    b"MastRecord_GetTypeInfo", b"MastRecord_GetField", b"MastRecord_GetFieldNoCopy", b"MastRecord_PutField", b"MastRecord_PutFieldNoCopy",
+    b"MastRecord_GetFieldNames", b"MastRecord_IsMatchingType", b"MastRecord_RecordCreate", b"MastRecord_RecordCreateCopy", b"MastRecord_RecordDestroy",
+];
+/// Its object: the type, the size of the data, the fields and how many they are.
+const INFO: u64 = 16;
+const SIZE: u64 = 24;
+const LIST: u64 = 32;
+const COUNT: u64 = 40;
+const CLASS: u64 = 48;
+// A field, in the runtime's memory: its name, a BSTR; its place; its VARTYPE; how many of them in an array of a fixed
+// size, or 0; for a structure its IRecordInfo; and the size of one.
+const NAME: u64 = 0;
+const PLACE: u64 = 8;
+const KIND: u64 = 16;
+const MANY: u64 = 24;
+const INNER: u64 = 32;
+const EACH: u64 = 40;
+const FIELD: u64 = 48;
+const RECORD: u64 = 36;
+const NO_FIELD: u64 = 0x8002802B;
+const UNSUPPORTED: u64 = 0x80028019;
+
+/// Partial: a union isn't a record here, as documented.
+pub fn GetRecordInfoFromTypeInfo<S: Sys>(s: &S, info: u64, to: u64) -> Answer {
+    if info == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let Some(a) = Attributes::of(s, info)? else { return Ok(E_INVALIDARG); };
+    if a.kind != RECORD_TYPE { return Ok(E_INVALIDARG); }
+    // Without a GUID it can't be told from others.
+    if a.guid == (0, 0) { return Ok(UNSUPPORTED); }
+    let o = new(s, RECORD_INFO, 64);
+    let r = room(s, 24);
+    if o == 0 || r == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, info)?;
+    poke(o + INFO, info);
+    poke(o + SIZE, a.size);
+    poke(o + LIST, keep(FIELD * most(a.variables, 1)));
+    poke(o + CLASS, a.guid.0);
+    poke(o + CLASS + 8, a.guid.1);
+    for i in 0..a.variables {
+        let f = peek(o + LIST) + FIELD * i;
+        s.clear(r, 24)?;
+        let mut e = invoke(s, info, 6, &[i, r])?;
+        if !failed(e) {
+            let d = s.r64(r)?;
+            invoke(s, info, 7, &[s.r32(d)?, r + 8, 1, r + 16])?;
+            poke(f + NAME, s.r64(r + 8)?);
+            poke(f + PLACE, s.r32(d + 16)?);
+            poke(o + COUNT, i + 1);
+            e = field_kind(s, info, d + 24, f, r + 16)?;
+            invoke(s, info, 21, &[d])?;
+        }
+        if failed(e) { free(s, r); release(s, o)?; return Ok(e); }
+    }
+    free(s, r);
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+fn field_kind<S: Sys>(s: &S, info: u64, d: u64, f: u64, r: u64) -> Answer {
+    let mut d = d;
+    if s.r16(d + 8)? == CARRAY {
+        d = s.r64(d)?;
+        let mut n = 1u64;
+        for i in 0..s.r16(d + 16)? { n = n.wrapping_mul(s.r32(d + 20 + 8 * i)?) & 0xFFFFFFFF; }
+        poke(f + MANY, n);
+    }
+    let (kind, _) = flat(s, info, d)?;
+    poke(f + KIND, kind);
+    poke(f + EACH, if kind & (ARRAY | BYREF) != 0 { 8 } else { crate::variant::size_of(kind) });
+    if kind == RECORD {
+        if s.r16(d + 8)? != USER { return Ok(UNSUPPORTED); }
+        let i = referred(s, info, s.r32(d)?)?;
+        s.w64(r, 0)?;
+        let e = GetRecordInfoFromTypeInfo(s, i, r)?;
+        release(s, i)?;
+        if failed(e) { return Ok(e); }
+        poke(f + INNER, s.r64(r)?);
+        poke(f + EACH, s.r64(s.r64(r)? + SIZE)?);
+    }
+    Ok(if peek(f + EACH) == 0 { UNSUPPORTED } else { S_OK })
+}
+/// Partial: a type library can't be loaded, see `typelib`.
+pub fn GetRecordInfoFromGuids<S: Sys>(s: &S, lib: u64, major: u64, minor: u64, locale: u64, class: u64, to: u64) -> Answer {
+    if lib == 0 || class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let r = room(s, 16);
+    s.clear(r, 16)?;
+    let mut e = crate::typelib::LoadRegTypeLib(s, lib, major, minor, locale, r)?;
+    if !failed(e) {
+        let l = s.r64(r)?;
+        e = invoke(s, l, 6, &[class, r + 8])?;
+        release(s, l)?;
+        if !failed(e) { let i = s.r64(r + 8)?; e = GetRecordInfoFromTypeInfo(s, i, to)?; release(s, i)?; }
+    }
+    free(s, r);
+    Ok(e)
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let list = peek(o + LIST);
+    for i in 0..peek(o + COUNT) { SysFreeString(s, peek(list + FIELD * i + NAME))?; let r = peek(list + FIELD * i + INNER); release(s, r)?; }
+    if list != 0 { give_back(list); }
+    let i = peek(o + INFO);
+    release(s, i)?;
+    Ok(())
+}
+
+pub fn MastRecord_RecordInit<S: Sys>(s: &S, o: u64, data: u64) -> Answer { if data == 0 { return Ok(E_INVALIDARG); } s.clear(data, s.r64(o + SIZE)?)?; Ok(S_OK) }
+/// Lets go of what one value of a type has, and makes it 0.
+fn clear_value<S: Sys>(s: &S, f: u64, at: u64) -> Answer {
+    let kind = peek(f + KIND);
+    if kind == RECORD { return MastRecord_RecordClear(s, peek(f + INNER), at); }
+    if kind == 12 { return VariantClear(s, at); }
+    let v = if peek(f + EACH) == 8 { s.r64(at)? } else { 0 };
+    s.clear(at, peek(f + EACH))?;
+    if v == 0 || kind & BYREF != 0 { return Ok(S_OK); }
+    if kind & ARRAY != 0 { return crate::safearray::SafeArrayDestroy(s, v); }
+    if kind == 8 { SysFreeString(s, v)?; }
+    if kind == 9 || kind == 13 { release(s, v)?; }
+    Ok(S_OK)
+}
+/// The same into a place that has nothing yet.
+fn copy_value<S: Sys>(s: &S, f: u64, from: u64, to: u64) -> Answer {
+    let (kind, size) = (peek(f + KIND), peek(f + EACH));
+    s.clear(to, size)?;
+    if kind == RECORD { return copy_fields(s, peek(f + INNER), from, to); }
+    if kind == 12 { return VariantCopy(s, to, from); }
+    if kind & (ARRAY | BYREF) == ARRAY { let a = s.r64(from)?; return if a == 0 { Ok(S_OK) } else { crate::safearray::SafeArrayCopy(s, a, to) }; }
+    if kind == 8 { let b = s.r64(from)?; if b != 0 { s.w64(to, new_bstr(s, bstr_text(s, b)?)?)?; } return Ok(S_OK); }
+    if kind == 9 || kind == 13 { add_ref(s, s.r64(from)?)?; }
+    s.give(to, s.span(from, size, READ)?, size)?;
+    Ok(S_OK)
+}
+pub fn MastRecord_RecordClear<S: Sys>(s: &S, o: u64, data: u64) -> Answer {
+    if data == 0 { return Ok(E_INVALIDARG); }
+    for i in 0..s.r64(o + COUNT)? {
+        let f = peek(o + LIST) + FIELD * i;
+        for k in 0..most(peek(f + MANY), 1) { let e = clear_value(s, f, data + peek(f + PLACE) + peek(f + EACH) * k)?; if failed(e) { return Ok(e); } }
+    }
+    Ok(S_OK)
+}
+fn copy_fields<S: Sys>(s: &S, o: u64, from: u64, to: u64) -> Answer {
+    for i in 0..s.r64(o + COUNT)? {
+        let f = peek(o + LIST) + FIELD * i;
+        for k in 0..most(peek(f + MANY), 1) { let at = peek(f + PLACE) + peek(f + EACH) * k; let e = copy_value(s, f, from + at, to + at)?; if failed(e) { return Ok(e); } }
+    }
+    Ok(S_OK)
+}
+pub fn MastRecord_RecordCopy<S: Sys>(s: &S, o: u64, from: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    if from == to { return Ok(S_OK); }
+    let e = MastRecord_RecordClear(s, o, to)?;
+    if failed(e) { return Ok(e); }
+    copy_fields(s, o, from, to)
+}
+pub fn MastRecord_GetGuid<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } put_guid(s, to, guid(s, o + CLASS)?)?; Ok(S_OK) }
+pub fn MastRecord_GetName<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } invoke(s, s.r64(o + INFO)?, 12, &[0xFFFFFFFF, to, 0, 0, 0]) }
+pub fn MastRecord_GetSize<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, s.r64(o + SIZE)?)?; Ok(S_OK) }
+pub fn MastRecord_GetTypeInfo<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let i = s.r64(o + INFO)?;
+    add_ref(s, i)?;
+    s.w64(to, i)?;
+    Ok(S_OK)
+}
+fn field_named<S: Sys>(s: &S, o: u64, name: u64) -> Answer {
+    let w = s.wide(name)?;
+    for i in 0..s.r64(o + COUNT)? { let f = peek(o + LIST) + FIELD * i; if crate::text::same(bstr_text(s, peek(f + NAME))?, w) { return Ok(f); } }
+    Ok(0)
+}
+/// A VARIANT that points to a field.
+fn point<S: Sys>(s: &S, f: u64, at: u64, to: u64) -> Result<(), Fault> {
+    s.clear(to, 24)?;
+    s.w16(to, peek(f + KIND) | BYREF)?;
+    s.w64(to + 8, at)?;
+    if peek(f + KIND) == RECORD { s.w64(to + 16, peek(f + INNER))?; }
+    Ok(())
+}
+/// Partial: an array of a fixed size in the structure isn't given.
+pub fn MastRecord_GetField<S: Sys>(s: &S, o: u64, data: u64, name: u64, to: u64) -> Answer {
+    if data == 0 || name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let f = field_named(s, o, name)?;
+    if f == 0 { return Ok(NO_FIELD); }
+    if peek(f + MANY) != 0 { return Ok(E_NOTIMPL); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    point(s, f, data + peek(f + PLACE), r)?;
+    let e = VariantCopyInd(s, to, r)?;
+    free(s, r);
+    Ok(e)
+}
+/// Partial: as GetField.
+pub fn MastRecord_GetFieldNoCopy<S: Sys>(s: &S, o: u64, data: u64, name: u64, to: u64, array: u64) -> Answer {
+    if data == 0 || name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.want64(array, 0)?;
+    let f = field_named(s, o, name)?;
+    if f == 0 { return Ok(NO_FIELD); }
+    if peek(f + MANY) != 0 { return Ok(E_NOTIMPL); }
+    point(s, f, data + peek(f + PLACE), to)?;
+    Ok(S_OK)
+}
+fn put_field<S: Sys>(s: &S, o: u64, data: u64, name: u64, value: u64, take: bool) -> Answer {
+    if data == 0 || name == 0 || value == 0 { return Ok(E_INVALIDARG); }
+    let f = field_named(s, o, name)?;
+    if f == 0 { return Ok(NO_FIELD); }
+    if peek(f + MANY) != 0 { return Ok(E_NOTIMPL); }
+    let (kind, at) = (peek(f + KIND), data + peek(f + PLACE));
+    if kind == RECORD {
+        let (k, from) = crate::variant::inside(s, value)?;
+        if k != RECORD { return Ok(0x80020005); }
+        // By reference the data are there, otherwise behind the VARIANT's pointer.
+        let from = if s.r16(value)? & BYREF != 0 { from } else { s.r64(from)? };
+        return MastRecord_RecordCopy(s, peek(f + INNER), from, at);
+    }
+    let r = room(s, 24);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(r, 24)?;
+    let e = if kind == 12 { VariantCopyInd(s, r, value)? } else { VariantChangeTypeEx(s, r, value, 0x400, 0, kind)? };
+    if !failed(e) {
+        clear_value(s, f, at)?;
+        let size = peek(f + EACH);
+        if size > 8 { let w = s.r16(r)?; s.give(at, s.span(r, size, READ)?, size)?; s.w16(at, if kind == 12 { w } else { 0 })?; }
+        else { s.give(at, s.span(r + 8, size, READ)?, size)?; }
+        if take { VariantClear(s, value)?; }
+    }
+    free(s, r);
+    Ok(e)
+}
+/// Partial: as GetField.
+pub fn MastRecord_PutField<S: Sys>(s: &S, o: u64, _flags: u64, data: u64, name: u64, value: u64) -> Answer { put_field(s, o, data, name, value, false) }
+/// The structure has the value afterwards, and the VARIANT nothing. Partial: as GetField.
+pub fn MastRecord_PutFieldNoCopy<S: Sys>(s: &S, o: u64, _flags: u64, data: u64, name: u64, value: u64) -> Answer { put_field(s, o, data, name, value, true) }
+/// How many names there are if there is no list for them.
+pub fn MastRecord_GetFieldNames<S: Sys>(s: &S, o: u64, count: u64, names: u64) -> Answer {
+    if count == 0 { return Ok(E_INVALIDARG); }
+    let all = s.r64(o + COUNT)?;
+    if names == 0 { s.w32(count, all)?; return Ok(S_OK); }
+    let n = least(all, s.r32(count)?);
+    for i in 0..n { s.w64(names + 8 * i, new_bstr(s, bstr_text(s, peek(peek(o + LIST) + FIELD * i + NAME))?)?)?; }
+    s.w32(count, n)?;
+    Ok(S_OK)
+}
+pub fn MastRecord_IsMatchingType<S: Sys>(s: &S, o: u64, other: u64) -> Answer {
+    if other == 0 { return Ok(0); }
+    if other == o { return Ok(1); }
+    let r = room(s, 16);
+    s.clear(r, 16)?;
+    let e = invoke(s, other, 6, &[r])?;
+    let g = guid(s, r)?;
+    free(s, r);
+    Ok(if !failed(e) && g == guid(s, o + CLASS)? { 1 } else { 0 })
+}
+pub fn MastRecord_RecordCreate<S: Sys>(s: &S, o: u64) -> Answer {
+    let size = s.r64(o + SIZE)?;
+    let at = room(s, size);
+    if at != 0 { s.clear(at, size)?; }
+    Ok(at)
+}
+pub fn MastRecord_RecordCreateCopy<S: Sys>(s: &S, o: u64, from: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let at = MastRecord_RecordCreate(s, o)?;
+    s.w64(to, at)?;
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    let e = copy_fields(s, o, from, at)?;
+    if failed(e) { MastRecord_RecordDestroy(s, o, at)?; s.w64(to, 0)?; }
+    Ok(e)
+}
+pub fn MastRecord_RecordDestroy<S: Sys>(s: &S, o: u64, data: u64) -> Answer {
+    let e = MastRecord_RecordClear(s, o, data)?;
+    if !failed(e) { free(s, data); }
+    Ok(e)
+}

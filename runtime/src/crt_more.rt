@@ -1,0 +1,323 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The C runtimes' rarer functions: text of the multibyte code page, conversions with their size checked, the older
+//! records of what a file is, and what vcruntime140.dll and msvcrt.dll export beside the rest.
+
+use crate::crt::{self, EINVAL, ERANGE, invalid, mine};
+use crate::crt_io;
+use crate::effects::*;
+use crate::k_memory::free_guest;
+use crate::own::{Wide, copy, fill, scratch};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::text;
+
+const END: u64 = 0xFFFFFFFFFFFFFFFF;
+const TRUNCATE: u64 = 0xFFFFFFFFFFFFFFFF;
+const STRUNCATE: u64 = 80;
+/// The thread's place for __pxcptinfoptrs, after what `crt` keeps in the same block.
+const EXCEPTION_POINTERS: u64 = 0x6B0;
+
+// Text.
+
+/// _mbstrlen: the characters of a text in the locale's code page, or -1 if one of them isn't valid.
+pub fn _mbstrlen<S: Sys>(s: &S, at: u64) -> Answer {
+    let page = crt::text_page(s);
+    let n = s.length(at, 1)?;
+    if page != text::UTF8 { return Ok(n); }
+    let p = s.span(at, n + 1, READ)?;
+    let (mut i, mut count) = (0u64, 0u64);
+    while i < n {
+        let (_, size, good) = text::decode(p + i, n - i);
+        if !good { return Ok(END); }
+        i += size;
+        count += 1;
+    }
+    Ok(count)
+}
+/// isleadbyte: the first byte of a character of two in the locale's code page. Those that Mast's locales have either
+/// have none or are UTF-8, whose lead bytes don't count.
+pub fn isleadbyte<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(0) }
+pub fn iswascii<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if c & 0xFFFF < 128 { 1 } else { 0 }) }
+
+/// wmemcpy_s and wmemmove_s: the sizes count characters.
+pub fn wmemcpy_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, count: u64) -> Answer { crate::crt_text::memcpy_s(s, to, 2 * room, from, 2 * count) }
+pub fn wmemmove_s<S: Sys>(s: &S, to: u64, room: u64, from: u64, count: u64) -> Answer { crate::crt_text::memmove_s(s, to, 2 * room, from, 2 * count) }
+
+/// mbsrtowcs_s and wcsrtombs_s: at most `limit` characters, or as many as fit for _TRUNCATE, and a zero, which the
+/// result counts.
+fn converted<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, limit: u64, unit: u64) -> Answer {
+    s.want64(got, 0)?;
+    if (to == 0) != (room == 0) || at == 0 { return invalid(s, EINVAL, EINVAL); }
+    let from = s.r64(at)?;
+    if from == 0 { return invalid(s, EINVAL, EINVAL); }
+    let page = crt::text_page(s);
+    let mut whole = true;
+    let (p, all) = if unit == 2 {
+        let size = s.length(from, 1)?;
+        let w = text::widen(s, page, s.span(from, size + 1, READ)?, size).0;
+        (w.at, w.count)
+    } else {
+        let w = s.wide(from)?;
+        let (b, size, _) = text::narrow(s, page, w, 63);
+        (b, size)
+    };
+    let mut n = all;
+    if limit != TRUNCATE && n > limit { n = limit; whole = false; }
+    if to != 0 {
+        if n >= room {
+            if limit != TRUNCATE { crate::crt_text::put(s, to, unit, 0)?; return invalid(s, ERANGE, ERANGE); }
+            n = room - 1;
+            whole = false;
+        }
+        s.give(to, p, unit * n)?;
+        crate::crt_text::put(s, to + unit * n, unit, 0)?;
+        // The source ends at 0 if all of it was taken. Partial: else it is told by the converted count.
+        s.w64(at, if whole { 0 } else { from + n * (3 - unit) })?;
+    }
+    s.want64(got, n + 1)?;
+    Ok(if to != 0 && !whole && limit == TRUNCATE { STRUNCATE } else { 0 })
+}
+pub fn mbsrtowcs_s<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, limit: u64, _state: u64) -> Answer { converted(s, got, to, room, at, limit, 2) }
+pub fn wcsrtombs_s<S: Sys>(s: &S, got: u64, to: u64, room: u64, at: u64, limit: u64, _state: u64) -> Answer { converted(s, got, to, room, at, limit, 1) }
+
+/// _wcserror_s: the message of an error, cut to the buffer.
+pub fn _wcserror_s<S: Sys>(s: &S, to: u64, room: u64, code: u64) -> Answer {
+    if to == 0 || room == 0 { return invalid(s, EINVAL, EINVAL); }
+    let at = crt::_wcserror(s, code)?;
+    let w = s.wide(at)?;
+    s.give_wide(to, w.first(room - 1))?;
+    Ok(0)
+}
+pub fn _wtmpnam_s<S: Sys>(s: &S, to: u64, room: u64) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, EINVAL); }
+    let place = guest_keep(s, 520);
+    if place == 0 { return Ok(crt::ENOMEM); }
+    crt_io::_wtmpnam(s, place)?;
+    let w = s.wide(place)?;
+    free_guest(s, place);
+    if w.count >= room { if room != 0 { s.w16(to, 0)?; } return invalid(s, ERANGE, ERANGE); }
+    s.give_wide(to, w)?;
+    Ok(0)
+}
+/// _mktemp_s: the six X at the end of a name become a letter and the process's number, so that no file has the name.
+pub fn _mktemp_s<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    if at == 0 || size == 0 { return invalid(s, EINVAL, EINVAL); }
+    let n = s.length(at, 1)?;
+    if n >= size || n < 6 { s.w8(at, 0)?; return invalid(s, EINVAL, EINVAL); }
+    let p = s.span(at, n, WRITE)?;
+    let mut i = n - 6;
+    while i < n { if peek8(p + i) != 88 { s.w8(at, 0)?; return invalid(s, EINVAL, EINVAL); } i += 1; }
+    let mut id = s.id();
+    for k in 0..5u64 { poke8(p + n - 1 - k, 48 + id % 10); id /= 10; }
+    let mut letter = 97u64;
+    while letter < 123 {
+        poke8(p + n - 6, letter);
+        let w = crt_io::narrow_name(s, at)?;
+        if crate::k_files::found(s, w).is_err() { return Ok(0); }
+        letter += 1;
+    }
+    s.w8(at, 0)?;
+    crt::set_errno(s, 17);
+    Ok(17)
+}
+
+/// _ecvt_s: the digits of a number, rounded to `count`, where its point is among them, and its sign.
+pub fn _ecvt_s<S: Sys>(s: &S, to: u64, room: u64, value: u64, count: u64, point: u64, sign: u64) -> Answer { digits(s, to, room, value, count, point, sign, true) }
+pub fn _fcvt_s<S: Sys>(s: &S, to: u64, room: u64, value: u64, count: u64, point: u64, sign: u64) -> Answer { digits(s, to, room, value, count, point, sign, false) }
+fn digits<S: Sys>(s: &S, to: u64, room: u64, value: u64, count: u64, point: u64, sign: u64, all: bool) -> Answer {
+    if to == 0 || room == 0 || point == 0 || sign == 0 { return invalid(s, EINVAL, EINVAL); }
+    let count = count & 0xFFFFFFFF;
+    let count = if count >> 31 != 0 { 0 } else { least(count, 1000) };
+    s.w8(to, 0)?;
+    let size = value & 0x7FFFFFFFFFFFFFFF;
+    s.w32(sign, value >> 63)?;
+    let b = scratch(s, 1500);
+    // As %e has them, or as %f.
+    let n = s.digits(b, 1500, if all { 101 } else { 102 }, if all { if count == 0 { 0 } else { count - 1 } } else { count }, size);
+    let d = scratch(s, 1500);
+    let (mut i, mut k, mut before, mut power, mut seen) = (0u64, 0u64, 0u64, 0u64, false);
+    while i < n && peek8(b + i) | 32 != 101 {
+        let c = peek8(b + i);
+        if c == 46 { seen = true; } else if c >= 48 && c < 58 { poke8(d + k, c); k += 1; if !seen { before += 1; } }
+        i += 1;
+    }
+    if i + 1 < n && peek8(b + i) | 32 == 101 {
+        let less = peek8(b + i + 1) == 45;
+        i += 2;
+        while i < n { power = 10 * power + (peek8(b + i) - 48); i += 1; }
+        if less { power = minus(power); }
+    }
+    let mut start = 0u64;
+    let mut at = before.wrapping_add(power);
+    if size == 0 { at = 0; }
+    // %f has a zero before the point that isn't one of the digits, nor are those that follow it.
+    if !all && size != 0 { while start < k && peek8(d + start) == 48 { start += 1; at = at.wrapping_sub(1); } }
+    if all && count == 0 { k = 0; }
+    if k - start >= room { return invalid(s, ERANGE, ERANGE); }
+    s.give(to, d + start, k - start)?;
+    s.w8(to + k - start, 0)?;
+    s.w32(point, at & 0xFFFFFFFF)?;
+    Ok(0)
+}
+/// nexttowardf: the next float towards a long double, which is a double here.
+pub fn nexttowardf<S: Sys>(_s: &S, x: u64, y: u64) -> Answer {
+    let x = x & 0xFFFFFFFF;
+    let (a, b) = (f32::from_bits(x as u32) as f64, f64::from_bits(y));
+    if a != a || b != b { return Ok(0x7FC00000); }
+    if a == b { return Ok(x); }
+    if x & 0x7FFFFFFF == 0 { return Ok(if b > 0.0 { 1 } else { 0x80000001 }); }
+    // Away from zero is one more.
+    Ok(if (a < b) == (a > 0.0) { x + 1 } else { x - 1 })
+}
+/// _dpcomp: how two numbers compare: _FP_LT 1, _FP_EQ 2, _FP_GT 4, or 0 with a NaN.
+pub fn _dpcomp<S: Sys>(_s: &S, x: u64, y: u64) -> Answer { Ok(order(f64::from_bits(x), f64::from_bits(y))) }
+pub fn _fdpcomp<S: Sys>(_s: &S, x: u64, y: u64) -> Answer { Ok(order(f32::from_bits((x & 0xFFFFFFFF) as u32) as f64, f32::from_bits((y & 0xFFFFFFFF) as u32) as f64)) }
+fn order(x: f64, y: f64) -> u64 { if x < y { 1 } else if x == y { 2 } else if x > y { 4 } else { 0 } }
+
+// Printing with positions, as in `%2$s`. Partial: arguments are taken in their order, which is what a format without
+// positions asks.
+pub fn __stdio_common_vsprintf_p<S: Sys>(s: &S, o: u64, to: u64, room: u64, f: u64, l: u64, list: u64) -> Answer { crt_io::__stdio_common_vsprintf_s(s, o, to, room, f, l, list) }
+pub fn __stdio_common_vswprintf_p<S: Sys>(s: &S, o: u64, to: u64, room: u64, f: u64, l: u64, list: u64) -> Answer { crt_io::__stdio_common_vswprintf_s(s, o, to, room, f, l, list) }
+pub fn __stdio_common_vfprintf_p<S: Sys>(s: &S, o: u64, at: u64, f: u64, l: u64, list: u64) -> Answer { crt_io::__stdio_common_vfprintf(s, o, at, f, l, list) }
+pub fn __stdio_common_vfwprintf_p<S: Sys>(s: &S, o: u64, at: u64, f: u64, l: u64, list: u64) -> Answer { crt_io::__stdio_common_vfwprintf(s, o, at, f, l, list) }
+
+// Files.
+
+/// What _sopen_s and _wsopen_s of the headers call: with `secure` the mode is checked.
+pub fn _sopen_dispatch<S: Sys>(s: &S, name: u64, flags: u64, share: u64, mode: u64, to: u64, secure: u64) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, EINVAL); }
+    if secure & 0xFFFFFFFF != 0 { return crt_io::_sopen_s(s, to, name, flags, share, mode); }
+    let fd = crt_io::_sopen(s, name, flags, share, mode)?;
+    s.w32(to, fd)?;
+    if fd & 0xFFFFFFFF == 0xFFFFFFFF { s.r32(mine(s) + crt::ERRNO) } else { Ok(0) }
+}
+pub fn _wsopen_dispatch<S: Sys>(s: &S, name: u64, flags: u64, share: u64, mode: u64, to: u64, secure: u64) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, EINVAL); }
+    if secure & 0xFFFFFFFF != 0 { return crt_io::_wsopen_s(s, to, name, flags, share, mode); }
+    let fd = crt_io::_wsopen(s, name, flags, share, mode)?;
+    s.w32(to, fd)?;
+    if fd & 0xFFFFFFFF == 0xFFFFFFFF { s.r32(mine(s) + crt::ERRNO) } else { Ok(0) }
+}
+/// _stat32i64: times of 32 bits and a size of 64, made of _stat64's record: the size is at 24 in both, and the times
+/// follow it.
+fn stat_mixed<S: Sys>(s: &S, to: u64, get: u64, narrow: bool) -> Answer {
+    if to == 0 { return invalid(s, EINVAL, END); }
+    s.span(to, 48, WRITE)?;
+    let place = guest_keep(s, 56);
+    if place == 0 { return Ok(END); }
+    let r = if narrow { crt_io::_stat64(s, get, place)? } else { crt_io::_wstat64(s, get, place)? };
+    let p = s.span(place, 56, READ)?;
+    let q = s.span(to, 48, WRITE)?;
+    copy(q, p, 32);
+    for i in 0..3u64 { poke32(q + 32 + 4 * i, peek(p + 32 + 8 * i)); }
+    poke32(q + 44, 0);
+    free_guest(s, place);
+    Ok(r)
+}
+pub fn _stat32i64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { stat_mixed(s, to, name, true) }
+pub fn _wstat32i64<S: Sys>(s: &S, name: u64, to: u64) -> Answer { stat_mixed(s, to, name, false) }
+
+/// _timespec32_get: the time, with TIME_UTC 1, in seconds of 32 bits and nanoseconds.
+pub fn _timespec32_get<S: Sys>(s: &S, to: u64, base: u64) -> Answer {
+    if to == 0 || base & 0xFFFFFFFF != 1 { return Ok(0); }
+    let now = s.now();
+    s.w32(to, crate::nt::unix(now))?;
+    s.w32(to + 4, now % 10000000 * 100)?;
+    Ok(1)
+}
+
+// The runtime's own.
+
+/// Whether char is unsigned: localeconv's fields of bytes that say "none" are then 255. The locales' are as they are.
+pub fn __initialize_lconv_for_unsigned_char<S: Sys>(_s: &S) -> Answer { Ok(0) }
+/// Where the EXCEPTION_POINTERS of a signal's handler are: a place of the thread's, null outside one.
+pub fn __pxcptinfoptrs<S: Sys>(s: &S) -> Answer { Ok(mine(s) + EXCEPTION_POINTERS) }
+/// __unDName: what a decorated name says, into a buffer, or one that `allocate` gives. Partial: as
+/// UnDecorateSymbolName, without types and arguments.
+pub fn __unDName<S: Sys>(s: &S, to: u64, name: u64, room: u64, allocate: u64, _release: u64, _flags: u64) -> Answer {
+    if name == 0 { return Ok(0); }
+    let w = crate::dbghelp::undecorate(s, crate::k_base::narrow_in(s, name)?);
+    let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+    let (mut to, mut room) = (to, room & 0xFFFFFFFF);
+    if to == 0 {
+        if allocate == 0 { return Ok(0); }
+        let kept = crate::own::keep(n + 1);
+        copy(kept, at, n);
+        to = s.call(allocate, &[n + 1])?;
+        if to != 0 { s.give(to, kept, n + 1)?; }
+        crate::own::give_back(kept);
+        return Ok(to);
+    }
+    if room == 0 { return Ok(0); }
+    room = least(n, room - 1);
+    s.give(to, at, room)?;
+    s.w8(to + room, 0)?;
+    Ok(to)
+}
+pub fn __unDNameEx<S: Sys>(s: &S, to: u64, name: u64, room: u64, allocate: u64, release: u64, flags: u64, _parameter: u64) -> Answer { __unDName(s, to, name, room, allocate, release, flags) }
+
+/// What vcruntime140.dll has of its own.
+pub fn __vcrt_InitializeCriticalSectionEx<S: Sys>(s: &S, section: u64, spins: u64, flags: u64) -> Answer { crate::k_base::InitializeCriticalSectionEx(s, section, spins, flags) }
+pub fn __vcrt_GetModuleFileNameW<S: Sys>(s: &S, module: u64, to: u64, room: u64) -> Answer { crate::k_base::GetModuleFileNameW(s, module, to, room) }
+pub fn __vcrt_LoadLibraryExW<S: Sys>(s: &S, name: u64, file: u64, flags: u64) -> Answer { crate::k_base::LoadLibraryExW(s, name, file, flags) }
+/// The telemetry of programs built with Visual C++ 2015's first version: nothing is told.
+pub fn __telemetry_main_invoke_trigger<S: Sys>(_s: &S, _module: u64) -> Answer { Ok(0) }
+pub fn __telemetry_main_return_trigger<S: Sys>(_s: &S, _module: u64) -> Answer { Ok(0) }
+/// The callback for Windows Runtime memory that ran out: kept by none, so there was none before.
+pub fn _SetWinRTOutOfMemoryExceptionCallback<S: Sys>(_s: &S, _callback: u64) -> Answer { Ok(0) }
+/// unexpected ends the program, as terminate does, unless set_unexpected gave a function, which C++17 has done away
+/// with. Partial: the function given is told back and never called.
+pub fn set_unexpected<S: Sys>(_s: &S, _function: u64) -> Answer { Ok(0) }
+pub fn unexpected<S: Sys>(s: &S) -> Answer { crt::terminate(s) }
+
+// msvcrt.dll's, whose lists of arguments are in the call itself.
+
+/// scanf's options: that sizes follow %s, %c and %[ is 1, and that %s of a wide format is wide text 2.
+const SECURE: u64 = 1;
+const WIDE_TEXT: u64 = 2;
+pub fn sscanf<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vsscanf(s, 0, at, TRUNCATE, f, 0, list) }
+pub fn sscanf_s<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vsscanf(s, SECURE, at, TRUNCATE, f, 0, list) }
+pub fn swscanf<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vswscanf(s, WIDE_TEXT, at, TRUNCATE, f, 0, list) }
+pub fn swscanf_s<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vswscanf(s, SECURE | WIDE_TEXT, at, TRUNCATE, f, 0, list) }
+pub fn fscanf<S: Sys>(s: &S, at: u64, f: u64) -> Answer { let list = crt_io::listed(s, 2)?; crt_io::__stdio_common_vfscanf(s, 0, at, f, 0, list) }
+/// Whether %s of a wide format is wide, as msvcrt.dll has it, is option 4 for printf, and that the count of what
+/// doesn't fit is told is 2.
+pub fn _vscprintf<S: Sys>(s: &S, f: u64, list: u64) -> Answer { crt_io::__stdio_common_vsprintf(s, 2, 0, 0, f, 0, list) }
+pub fn _vscwprintf<S: Sys>(s: &S, f: u64, list: u64) -> Answer { crt_io::__stdio_common_vswprintf(s, 6, 0, 0, f, 0, list) }
+pub fn _scprintf<S: Sys>(s: &S, f: u64) -> Answer { let list = crt_io::listed(s, 1)?; _vscprintf(s, f, list) }
+pub fn _scwprintf<S: Sys>(s: &S, f: u64) -> Answer { let list = crt_io::listed(s, 1)?; _vscwprintf(s, f, list) }
+pub fn _snwprintf_s<S: Sys>(s: &S, to: u64, room: u64, limit: u64, f: u64) -> Answer { let list = crt_io::listed(s, 4)?; crt_io::__stdio_common_vsnwprintf_s(s, 4, to, room, limit, f, 0, list) }
+pub fn _snprintf_s<S: Sys>(s: &S, to: u64, room: u64, limit: u64, f: u64) -> Answer { let list = crt_io::listed(s, 4)?; crt_io::__stdio_common_vsnprintf_s(s, 0, to, room, limit, f, 0, list) }
+/// _tempnam: a name for a file that isn't there, in the folder of TMP, or `folder`, or the temporary one, which the
+/// program frees.
+pub fn _tempnam<S: Sys>(s: &S, folder: u64, prefix: u64) -> Answer {
+    let front = crate::k_base::maybe_narrow(s, prefix)?;
+    let mut place = crate::process::variable(s, crate::own::ascii(s, b"TMP"));
+    if place.is_none() && folder != 0 { place = Some(crate::k_base::narrow_in(s, folder)?); }
+    let place: Wide = match place { Some(w) => w, None => crate::own::ascii(s, b"C:\\Windows\\Temp") };
+    let mut n = 1u64;
+    loop {
+        let mut b = crate::own::Buffer::new(s);
+        b.wide(place);
+        if place.count != 0 && place.get(place.count - 1) != 92 { b.unit(92); }
+        b.wide(front);
+        b.number(s.id() * 100 + n, true);
+        let w = b.done();
+        if crate::k_files::found(s, w).is_err() { return crate::k_memory::guest_narrow(s, w); }
+        n += 1;
+        if n > 0x7FFF { return Ok(0); }
+    }
+}
+/// ___lc_handle_func: the LCID of each category of the locale, six of them, which are 0 for "C".
+pub fn ___lc_handle_func<S: Sys>(s: &S) -> Answer { Ok(mine(s) + LOCALE_IDS) }
+const LOCALE_IDS: u64 = 0x6C0;
+/// msvcrt.dll's data that older programs reach into: the most bytes of a character, and the table of descriptors,
+/// whose flags such programs set, filled as the DLL starts.
+pub fn prepare<S: Sys>(s: &S, m: u64) {
+    let at = crate::module::own(s, m, b"__mb_cur_max");
+    if at != 0 { poke32(at, 1); }
+    let at = crate::module::own(s, m, b"__pioinfo");
+    if at != 0 { poke(at, guest_keep(s, 32 * 0x60)); }
+}

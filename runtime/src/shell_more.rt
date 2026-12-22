@@ -1,0 +1,244 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shell32's, shlwapi's, userenv's, uxtheme's, imm32's and mpr's functions that few programs call. There is no taskbar, so
+//! what asks where it is is told that there is none.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, narrow_in};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::own::{Buffer, Wide, copy, keep_wide, scratch};
+use crate::state::*;
+use crate::text;
+
+const E_INVALIDARG: u64 = 0x80070057;
+const E_POINTER: u64 = 0x80004003;
+const E_NOINTERFACE: u64 = 0x80004002;
+const E_FAIL: u64 = 0x80004005;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const E_NOT_FOUND: u64 = 0x80070002;
+
+/// SHAppBarMessage: a program's own bars are taken and nothing is moved for them. ABM_GETSTATE 4 says that no bar hides
+/// itself, ABM_GETAUTOHIDEBAR 7 that there is none, and ABM_GETTASKBARPOS 5 fails.
+pub fn SHAppBarMessage<S: Sys>(_s: &S, what: u64, data: u64) -> Answer {
+    if data == 0 { return Ok(0); }
+    Ok(match what & 0xFFFFFFFF { 0 | 1 | 2 | 3 | 6 | 8 | 9 | 10 | 12 => 1, _ => 0 })
+}
+/// SHGetStockIconInfo: SHSTOCKICONINFO is its size, the icon 8, its index in the system's list 16, its place in a file
+/// 20 and the file 24. Partial: the shell's four icons and the system's signs, a page for the rest.
+pub fn SHGetStockIconInfo<S: Sys>(s: &S, which: u64, flags: u64, info: u64) -> Answer {
+    if info == 0 || s.r32(info)? != 544 { return Ok(E_INVALIDARG); }
+    let which = which & 0xFFFFFFFF;
+    if which > 180 { return Ok(E_INVALIDARG); }
+    // SIID_DOCNOASSOC 0, _DOCASSOC 1, _APPLICATION 2, _FOLDER 3, _FOLDEROPEN 4 and so on: as SHGetFileInfo has them.
+    let index = match which { 2 | 3 | 4 => if which == 2 { 3 } else { which - 2 }, 8 | 9 | 11 => 1, _ => 0 };
+    s.clear(info + 8, 536)?;
+    s.w32(info + 16, index)?;
+    s.w32(info + 20, index)?;
+    s.give_wide(info + 24, crate::own::ascii(s, b"C:\\Windows\\System32\\imageres.dll"))?;
+    // SHGSI_ICON
+    if flags & 0x100 != 0 {
+        // SIID_SHIELD 77, _WARNING 78, _INFO 79 and _ERROR 80 are IDI_SHIELD and the others; SIID_HELP 23 is the question.
+        let sign = match which { 77 => 32518, 78 => 32515, 79 => 32516, 80 => 32513, 23 => 32514, _ => 0 };
+        let icon = if sign != 0 { crate::icons::CopyIcon(s, crate::icons::LoadIconW(s, 0, sign)?)? } else { crate::shellapi::shell_icon(s, index, if flags & 1 != 0 { 16 } else { 32 }) };
+        if icon == 0 { return Ok(E_FAIL); }
+        s.w64(info + 8, icon)?;
+    }
+    Ok(0)
+}
+/// SHChangeNotifyRegister: partial, a number to unregister with, and no messages, as Mast doesn't watch the folders.
+pub fn SHChangeNotifyRegister<S: Sys>(_s: &S, window: u64, _sources: u64, _events: u64, _message: u64, count: u64, entries: u64) -> Answer {
+    Ok(if window == 0 || count & 0xFFFFFFFF == 0 || entries == 0 { 0 } else { 1 })
+}
+pub fn SHChangeNotifyDeregister<S: Sys>(_s: &S, number: u64) -> Answer { Ok(if number & 0xFFFFFFFF == 1 { 1 } else { 0 }) }
+/// SHGetImageList: partial. A HIMAGELIST isn't an object with the methods of IImageList here.
+pub fn SHGetImageList<S: Sys>(s: &S, _which: u64, _iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+/// SHQueryUserNotificationState: QUNS_ACCEPTS_NOTIFICATIONS.
+pub fn SHQueryUserNotificationState<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, 5)?; Ok(0) }
+
+/// The program's AppUserModelID, by which a taskbar groups windows: kept to be asked for.
+pub fn SetCurrentProcessExplicitAppUserModelID<S: Sys>(s: &S, id: u64) -> Answer {
+    if id == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(id)?;
+    if w.count == 0 || w.count > 128 { return Ok(E_INVALIDARG); }
+    let place = crate::k_process::kept(s, crate::k_process::MODEL);
+    if peek(place) != 0 { crate::own::give_back(peek(place)); }
+    let k = keep_wide(w);
+    poke(place, k.at);
+    poke(place + 8, k.count);
+    Ok(0)
+}
+pub fn GetCurrentProcessExplicitAppUserModelID<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let place = crate::k_process::kept(s, crate::k_process::MODEL);
+    if peek(place) == 0 { return Ok(E_FAIL); }
+    let at = guest_wide(s, Wide { at: peek(place), count: peek(place + 8) })?;
+    if at == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(to, at)?;
+    Ok(0)
+}
+pub fn SHGetKnownFolderIDList<S: Sys>(s: &S, id: u64, flags: u64, token: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let e = crate::shell::SHGetKnownFolderPath(s, id, flags, token, to)?;
+    if e != 0 { return Ok(e); }
+    let path = s.r64(to)?;
+    let list = crate::shellapi::ILCreateFromPathW(s, path)?;
+    free_guest(s, path);
+    s.w64(to, list)?;
+    Ok(if list == 0 { E_NOT_FOUND } else { 0 })
+}
+/// SHOpenWithDialog: OPENASINFO is the file, its class 8, and flags 16. Partial: nothing is asked, and OAIF_EXEC 4 opens
+/// the file with what opens its kind.
+pub fn SHOpenWithDialog<S: Sys>(s: &S, owner: u64, info: u64) -> Answer {
+    let file = s.r64(info)?;
+    if file == 0 { return Ok(E_INVALIDARG); }
+    if s.r32(info + 16)? & 4 == 0 { return Ok(0); }
+    Ok(if crate::shellapi::ShellExecuteW(s, owner, 0, file, 0, 0, 1)? > 32 { 0 } else { E_FAIL })
+}
+/// SHDefExtractIcon: S_FALSE if the file has no such icon. Partial: the size is the usual one.
+pub fn SHDefExtractIconW<S: Sys>(s: &S, file: u64, index: u64, _flags: u64, large: u64, small: u64, _size: u64) -> Answer { Ok(if crate::shellapi::ExtractIconExW(s, file, index, large, small, 1)? != 0 { 0 } else { 1 }) }
+pub fn SHDefExtractIconA<S: Sys>(s: &S, file: u64, index: u64, _flags: u64, large: u64, small: u64, _size: u64) -> Answer { Ok(if crate::shellapi::ExtractIconExA(s, file, index, large, small, 1)? != 0 { 0 } else { 1 }) }
+
+// shlwapi.
+
+/// QISearch: a table of an interface's id and where in the object it is; the first one is IUnknown too.
+pub fn QISearch<S: Sys>(s: &S, object: u64, table: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let (lo, hi) = (s.r64(iid)?, s.r64(iid + 8)?);
+    let mut at = table;
+    loop {
+        let id = s.r64(at)?;
+        if id == 0 { break; }
+        if (at == table && lo == 0 && hi == 0x46000000000000C0) || (s.r64(id)? == lo && s.r64(id + 8)? == hi) {
+            let o = object + s.r32(at + 8)?;
+            s.call(s.r64(s.r64(o)? + 8)?, &[o])?;
+            s.w64(to, o)?;
+            return Ok(0);
+        }
+        at += 16;
+    }
+    Ok(E_NOINTERFACE)
+}
+/// PathGetCharType: GCT_LFNCHAR 1, GCT_SHORTCHAR 2, GCT_WILD 4 and GCT_SEPARATOR 8; 0 for one that no name has.
+pub fn PathGetCharTypeW<S: Sys>(_s: &S, c: u64) -> Answer {
+    let c = c & 0xFFFF;
+    Ok(match c {
+        0..=31 | 34 | 47 | 60 | 62 | 124 => 0,
+        42 | 63 => 4,
+        58 | 92 => 8,
+        // A space, a plus, a comma, a semicolon, an equals sign and brackets are of long names only.
+        32 | 43 | 44 | 59 | 61 | 91 | 93 => 1,
+        _ => 3,
+    })
+}
+pub fn PathGetCharTypeA<S: Sys>(s: &S, c: u64) -> Answer { PathGetCharTypeW(s, c & 0xFF) }
+/// Gives a text to a buffer of `room` characters, at `room`, which gets how many there are, or with the zero if it is
+/// too small.
+fn give_url<S: Sys>(s: &S, w: Wide, to: u64, room: u64, narrow: bool) -> Answer {
+    let (at, n) = if narrow { let (p, n, _) = text::narrow(s, text::ANSI, w, 63); (p, n) } else { (w.at, w.count) };
+    let had = s.r32(room)?;
+    if to == 0 || had <= n { s.w32(room, n + 1)?; return Ok(E_POINTER); }
+    let unit = if narrow { 1 } else { 2 };
+    s.give(to, at, unit * n)?;
+    if narrow { s.w8(to + n, 0)?; } else { s.w16(to + 2 * n, 0)?; }
+    s.w32(room, n)?;
+    Ok(0)
+}
+fn digit(c: u64) -> u64 { match c { 48..=57 => c - 48, 65..=70 => c - 55, 97..=102 => c - 87, _ => 16 } }
+/// UrlUnescape: %20 and the like as the characters that they are. URL_UNESCAPE_INPLACE 0x100000, _DONT_UNESCAPE_EXTRA_INFO
+/// 0x02000000, _AS_UTF8 0x40000.
+fn unescape<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64, narrow: bool) -> Answer {
+    if url == 0 { return Ok(E_INVALIDARG); }
+    let w = if narrow { narrow_in(s, url)? } else { s.wide(url)? };
+    let mut b = Buffer::new(s);
+    let (mut i, mut extra) = (0u64, false);
+    // Characters above 127 in UTF-8 are read as such after all of a run is there.
+    let run = scratch(s, w.count + 1);
+    while i < w.count {
+        let c = w.get(i);
+        if c == 63 || c == 35 { extra = true; }
+        let good = c == 37 && digit(w.get(i + 1)) < 16 && digit(w.get(i + 2)) < 16 && !(extra && flags & 0x2000000 != 0);
+        if !good { b.unit(c); i += 1; continue; }
+        let mut n = 0u64;
+        while w.get(i) == 37 && digit(w.get(i + 1)) < 16 && digit(w.get(i + 2)) < 16 { poke8(run + n, 16 * digit(w.get(i + 1)) + digit(w.get(i + 2))); n += 1; i += 3; }
+        if flags & 0x40000 != 0 { b.wide(text::widen(s, text::UTF8, run, n).0); } else { let mut k = 0u64; while k < n { b.unit(peek8(run + k)); k += 1; } }
+    }
+    let out = b.done();
+    if flags & 0x100000 != 0 {
+        if narrow { let (p, n, _) = text::narrow(s, text::ANSI, out, 63); s.give(url, p, n)?; s.w8(url + n, 0)?; } else { s.give_wide(url, out)?; }
+        return Ok(0);
+    }
+    if to == 0 || room == 0 { return Ok(E_INVALIDARG); }
+    give_url(s, out, to, room, narrow)
+}
+pub fn UrlUnescapeW<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { unescape(s, url, to, room, flags, false) }
+pub fn UrlUnescapeA<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { unescape(s, url, to, room, flags, true) }
+/// UrlEscape: URL_ESCAPE_SPACES_ONLY 0x04000000, _PERCENT 0x1000, _SEGMENT_ONLY 0x2000, _AS_UTF8 0x40000, and
+/// URL_DONT_ESCAPE_EXTRA_INFO 0x02000000.
+fn escape<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64, narrow: bool) -> Answer {
+    if url == 0 || to == 0 || room == 0 { return Ok(E_INVALIDARG); }
+    let w = if narrow { narrow_in(s, url)? } else { s.wide(url)? };
+    let mut b = Buffer::new(s);
+    let (mut i, mut extra) = (0u64, false);
+    while i < w.count {
+        let c = w.get(i);
+        if (c == 63 || c == 35) && flags & 0x2000 == 0 { extra = true; }
+        let unsafe_one = if flags & 0x4000000 != 0 { c == 32 } else {
+            c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 91 || c == 93 || c == 92 || c == 94 || c == 96 || (c >= 123 && c <= 125)
+                || (c == 37 && flags & 0x1000 != 0) || (flags & 0x2000 != 0 && (c == 47 || c == 63 || c == 35 || c == 59))
+        };
+        if !unsafe_one || (extra && flags & 0x2000000 != 0) { b.unit(c); i += 1; continue; }
+        // A pair of surrogates is one character.
+        let n = if c >> 10 == 0x36 && w.get(i + 1) >> 10 == 0x37 { 2 } else { 1 };
+        if c < 256 && flags & 0x40000 == 0 { b.unit(37); b.hex(c, 2, true); }
+        else if flags & 0x40000 == 0 { b.unit(c); }
+        else {
+            let (p, size, _) = text::narrow(s, text::UTF8, w.from(i).first(n), 63);
+            let mut k = 0u64;
+            while k < size { b.unit(37); b.hex(peek8(p + k), 2, true); k += 1; }
+        }
+        i += n;
+    }
+    give_url(s, b.done(), to, room, narrow)
+}
+pub fn UrlEscapeW<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { escape(s, url, to, room, flags, false) }
+pub fn UrlEscapeA<S: Sys>(s: &S, url: u64, to: u64, room: u64, flags: u64) -> Answer { escape(s, url, to, room, flags, true) }
+
+// userenv.
+
+/// GetProfileType: 0, a profile that stays on this computer.
+pub fn GetProfileType<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 0)?; Ok(1) }
+/// Group policy: there is none, so its event isn't set, and a program that reads it needs no lock.
+pub fn RegisterGPNotification<S: Sys>(s: &S, event: u64, _machine: u64) -> Answer { if crate::object::any(s, event).is_err() { return fail(s, 6); } Ok(1) }
+pub fn UnregisterGPNotification<S: Sys>(_s: &S, _event: u64) -> Answer { Ok(1) }
+pub fn EnterCriticalPolicySection<S: Sys>(_s: &S, _machine: u64) -> Answer { Ok(1) }
+pub fn LeaveCriticalPolicySection<S: Sys>(s: &S, section: u64) -> Answer { if section != 1 { return fail(s, 6); } Ok(1) }
+pub fn GetAppliedGPOListW<S: Sys>(s: &S, _flags: u64, _machine: u64, _user: u64, _extension: u64, list: u64) -> Answer { s.w64(list, 0)?; Ok(0) }
+pub fn FreeGPOListW<S: Sys>(_s: &S, _list: u64) -> Answer { Ok(1) }
+
+// imm32: Mast's windows get their text from the Mac's input methods, as WM_CHAR, and have no input context.
+
+pub fn ImmGetIMEFileNameA<S: Sys>(_s: &S, _layout: u64, _to: u64, _room: u64) -> Answer { Ok(0) }
+pub fn ImmGetDescriptionW<S: Sys>(_s: &S, _layout: u64, _to: u64, _room: u64) -> Answer { Ok(0) }
+pub fn ImmGetDescriptionA<S: Sys>(_s: &S, _layout: u64, _to: u64, _room: u64) -> Answer { Ok(0) }
+pub fn ImmGetCompositionFontW<S: Sys>(_s: &S, _context: u64, _to: u64) -> Answer { Ok(0) }
+pub fn ImmGetCompositionFontA<S: Sys>(_s: &S, _context: u64, _to: u64) -> Answer { Ok(0) }
+pub fn ImmDisableTextFrameService<S: Sys>(_s: &S, _thread: u64) -> Answer { Ok(1) }
+pub fn ImmIsUIMessageW<S: Sys>(_s: &S, _window: u64, _message: u64, _wp: u64, _lp: u64) -> Answer { Ok(0) }
+pub fn ImmIsUIMessageA<S: Sys>(_s: &S, _window: u64, _message: u64, _wp: u64, _lp: u64) -> Answer { Ok(0) }
+pub fn ImmGetCandidateListCountW<S: Sys>(s: &S, _context: u64, count: u64) -> Answer { s.want32(count, 0)?; Ok(0) }
+
+// mpr.
+
+/// WNetGetUniversalName: no drive is a share of a network's.
+pub fn WNetGetUniversalNameW<S: Sys>(_s: &S, local: u64, level: u64, _to: u64, _size: u64) -> Answer {
+    if local == 0 || level & 0xFFFFFFFF == 0 || level & 0xFFFFFFFF > 2 { return Ok(87); }
+    Ok(2250)
+}
+pub fn WNetGetUniversalNameA<S: Sys>(s: &S, local: u64, level: u64, to: u64, size: u64) -> Answer { WNetGetUniversalNameW(s, local, level, to, size) }

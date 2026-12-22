@@ -90,6 +90,12 @@ const SIMPLE: u64 = 4;
 const OLD_WORK: u64 = 5;
 const OLD_WAIT: u64 = 6;
 const OLD_TIMER: u64 = 7;
+const IO: u64 = 8;
+/// Of an item for I/O: how many operations StartThreadpoolIo announced that haven't ended, in DUE's place, and the
+/// object that its file has for a port, in OBJECT's, which has the item at IO_ITEM. A callback's result is a record of
+/// the OVERLAPPED, the error and the count of bytes.
+const STARTED: u64 = DUE;
+const IO_ITEM: u64 = 48;
 
 // WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE and WT_EXECUTEINTIMERTHREAD.
 const IN_WAITER: u64 = 4;
@@ -190,6 +196,7 @@ fn unqueue<S: Sys>(s: &S, item: u64) {
         let e = peek(at);
         if peek(e + E_ITEM) == item {
             poke(at, peek(e + E_NEXT));
+            if peek(item + KIND) == IO { give_back(peek(e + E_RESULT)); }
             give_back(e);
             poke(item + PENDING, peek(item + PENDING) - 1);
         } else {
@@ -238,6 +245,7 @@ fn run<S: Sys>(s: &S, item: u64, result: u64) -> Result<(), Fault> {
         WORK | TIMER => s.call(f, &[n, c, item]),
         WAIT => s.call(f, &[n, c, item, result]),
         SIMPLE => s.call(f, &[n, c]),
+        IO => { let (o, e, b) = (peek(result), peek(result + 8), peek(result + 16)); give_back(result); s.call(f, &[n, c, o, e, b, item]) }
         OLD_WORK => s.call(f, &[c]),
         // WAITORTIMERCALLBACK: whether a timer or a timeout ended the wait.
         _ => s.call(f, &[c, result]),
@@ -345,6 +353,7 @@ fn nudge<S: Sys>(s: &S, w: u64) {
 }
 /// Stops a timer or a wait; its waiter lets go of it.
 fn disarm<S: Sys>(s: &S, item: u64) {
+    if peek(item + KIND) == IO && peek(item + OBJECT) != 0 { poke(peek(item + OBJECT) + IO_ITEM, 0); }
     poke(item + DUE, 0);
     if peek(item + OBJECT) != 0 { object::release(s, peek(item + OBJECT)); poke(item + OBJECT, 0); }
     poke(item + WAIT_END, FOREVER);
@@ -509,6 +518,49 @@ pub fn SetThreadpoolWaitEx<S: Sys>(s: &S, wait: u64, h: u64, timeout: u64, _rese
 pub fn SetThreadpoolWait<S: Sys>(s: &S, wait: u64, h: u64, timeout: u64) -> Answer { SetThreadpoolWaitEx(s, wait, h, timeout, 0)?; Ok(0) }
 pub fn WaitForThreadpoolWaitCallbacks<S: Sys>(s: &S, wait: u64, cancel: u64) -> Answer { settle(s, wait, cancel & 0xFF != 0); Ok(0) }
 pub fn CloseThreadpoolWait<S: Sys>(s: &S, wait: u64) -> Answer { close(s, wait); Ok(0) }
+
+/// CreateThreadpoolIo: the file's operations that end from then on have the callback run.
+pub fn CreateThreadpoolIo<S: Sys>(s: &S, h: u64, function: u64, context: u64, environment_at: u64) -> Answer {
+    let file = match object::get(s, h, object::FILE) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let (pool, group, cancel) = environment(s, environment_at)?;
+    let o = object::held(s, object::HELD_POOL_IO);
+    if !crate::port::join(s, file, o) { give_back(o); return fail(s, 87); }
+    let item = new_item(s, IO, function, context, pool, group, cancel);
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    poke(o + IO_ITEM, item);
+    poke(item + OBJECT, o);
+    Ok(item)
+}
+/// An operation of a file with a pool's I/O ended.
+pub fn io_ended<S: Sys>(s: &S, o: u64, overlapped: u64, status: u64, count: u64) {
+    let item = peek(o + IO_ITEM);
+    if item == 0 { return; }
+    if peek(item + STARTED) != 0 { poke(item + STARTED, peek(item + STARTED) - 1); }
+    let r = keep(24);
+    poke(r, overlapped);
+    poke(r + 8, if status == SUCCESS { 0 } else { win32(status) });
+    poke(r + 16, count);
+    enqueue(s, item, r);
+}
+/// StartThreadpoolIo comes before each operation, and CancelThreadpoolIo after one that failed at once.
+pub fn StartThreadpoolIo<S: Sys>(_s: &S, io: u64) -> Answer { poke(io + STARTED, peek(io + STARTED) + 1); Ok(0) }
+pub fn CancelThreadpoolIo<S: Sys>(s: &S, io: u64) -> Answer {
+    if peek(io + STARTED) != 0 { poke(io + STARTED, peek(io + STARTED) - 1); }
+    sync::wake_key(s, ITEM_KEY | io, true);
+    Ok(0)
+}
+/// WaitForThreadpoolIoCallbacks: until the operations that were announced have ended and their callbacks have run, or,
+/// if `cancel`, until those that run are done.
+pub fn WaitForThreadpoolIoCallbacks<S: Sys>(s: &S, io: u64, cancel: u64) -> Answer {
+    settle(s, io, cancel & 0xFF != 0);
+    while cancel & 0xFF == 0 && (peek(io + STARTED) != 0 || peek(io + RUNNING) != 0 || peek(io + PENDING) != 0) { sync::wait_key(s, ITEM_KEY | io, FOREVER); }
+    Ok(0)
+}
+pub fn CloseThreadpoolIo<S: Sys>(s: &S, io: u64) -> Answer {
+    if peek(io + OBJECT) != 0 { poke(peek(io + OBJECT) + IO_ITEM, 0); }
+    close(s, io);
+    Ok(0)
+}
 
 pub fn CreateThreadpoolCleanupGroup<S: Sys>(_s: &S) -> Answer { Ok(keep(8)) }
 /// CloseThreadpoolCleanupGroupMembers: each member stops, its callbacks run or, if `cancel`, those that are queued

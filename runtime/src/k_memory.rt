@@ -1,0 +1,331 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's lesser functions of memory: whether a pointer can be used, working sets, write watch, discarded and
+//! prefetched pages, the names of mapped files, and files read into pages here and there.
+
+use crate::effects::*;
+use crate::file;
+use crate::heap;
+use crate::k_base::{bool_of, fail, refuse};
+use crate::module;
+use crate::object;
+use crate::own::{Buffer, ascii, fill, give_back, keep};
+use crate::process;
+use crate::state::*;
+use crate::status::*;
+use crate::vm;
+
+const PAGE: u64 = 4096;
+
+// Whether pointers can be used. They tell of the moment they are asked, as on Windows.
+
+pub fn IsBadReadPtr<S: Sys>(s: &S, at: u64, size: u64) -> Answer { Ok(bool_of(size != 0 && s.span(at, size, READ).is_err())) }
+pub fn IsBadWritePtr<S: Sys>(s: &S, at: u64, size: u64) -> Answer { Ok(bool_of(size != 0 && s.span(at, size, WRITE).is_err())) }
+pub fn IsBadCodePtr<S: Sys>(s: &S, at: u64) -> Answer { Ok(bool_of(s.span(at, 1, READ).is_err())) }
+fn bad_text<S: Sys>(s: &S, at: u64, most: u64, unit: u64) -> u64 {
+    let mut i = 0u64;
+    while i < most {
+        let Ok(p) = s.span(at.wrapping_add(i * unit), unit, READ) else { return 1; };
+        if (if unit == 1 { peek8(p) } else { peek16(p) }) == 0 { return 0; }
+        i += 1;
+    }
+    0
+}
+pub fn IsBadStringPtrA<S: Sys>(s: &S, at: u64, most: u64) -> Answer { Ok(bad_text(s, at, most, 1)) }
+pub fn IsBadStringPtrW<S: Sys>(s: &S, at: u64, most: u64) -> Answer { Ok(bad_text(s, at, most, 2)) }
+
+/// Only this process may be asked about.
+fn own<S: Sys>(s: &S, h: u64) -> Result<(), u64> {
+    let o = object::get(s, h, object::PROCESS_OBJECT)?;
+    if crate::child::other(o) { Err(ACCESS_DENIED) } else { Ok(()) }
+}
+
+// Working sets. The Mac decides what stays in memory, so limits are kept as a program set them, and no more.
+
+const DEFAULT_LEAST: u64 = 204800;
+const DEFAULT_MOST: u64 = 1413120;
+const EMPTY: u64 = 0xFFFFFFFFFFFFFFFF;
+
+pub fn GetProcessWorkingSetSizeEx<S: Sys>(s: &S, h: u64, least_at: u64, most_at: u64, flags: u64) -> Answer {
+    if let Err(e) = own(s, h) { return refuse(s, e); }
+    s.w64(least_at, if s.p(WORKING_SET) == 0 { DEFAULT_LEAST } else { s.p(WORKING_SET) })?;
+    s.w64(most_at, if s.p(WORKING_SET + 8) == 0 { DEFAULT_MOST } else { s.p(WORKING_SET + 8) })?;
+    // QUOTA_LIMITS_HARDWS_MIN_DISABLE and QUOTA_LIMITS_HARDWS_MAX_DISABLE.
+    s.want32(flags, 10)?;
+    Ok(1)
+}
+pub fn GetProcessWorkingSetSize<S: Sys>(s: &S, h: u64, least_at: u64, most_at: u64) -> Answer { GetProcessWorkingSetSizeEx(s, h, least_at, most_at, 0) }
+/// SetProcessWorkingSetSizeEx. Partial: the limits are kept, and the Mac follows its own.
+pub fn SetProcessWorkingSetSizeEx<S: Sys>(s: &S, h: u64, low: u64, high: u64, flags: u64) -> Answer {
+    if let Err(e) = own(s, h) { return refuse(s, e); }
+    if low == EMPTY && high == EMPTY { return Ok(1); }
+    // The enabling and the disabling flag of one limit don't go together.
+    if low > high || high == 0 || flags & 3 == 3 || flags & 12 == 12 || flags & 0xFFFFFFF0 != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.set_p(WORKING_SET, most(low, 20 * PAGE));
+    s.set_p(WORKING_SET + 8, most(high, 50 * PAGE));
+    Ok(1)
+}
+pub fn SetProcessWorkingSetSize<S: Sys>(s: &S, h: u64, low: u64, high: u64) -> Answer { SetProcessWorkingSetSizeEx(s, h, low, high, 0) }
+pub fn K32EmptyWorkingSet<S: Sys>(s: &S, h: u64) -> Answer { match own(s, h) { Ok(()) => Ok(1), Err(e) => refuse(s, e) } }
+
+/// A page's protection as PSAPI_WORKING_SET_BLOCK counts it: read 1, execute 2, both 3, write 4, copy 5, and the
+/// last two with execute 6 and 7.
+fn block_protection(protect: u64) -> u64 {
+    match protect & 0xFF { 0x02 => 1, 0x10 => 2, 0x20 => 3, 0x04 => 4, 0x08 => 5, 0x40 => 6, 0x80 => 7, _ => 0 }
+}
+/// K32QueryWorkingSet: PSAPI_WORKING_SET_INFORMATION: how many entries, then 8 bytes for each committed page. Every
+/// committed page counts as one that is in memory.
+pub fn K32QueryWorkingSet<S: Sys>(s: &S, h: u64, to: u64, size: u64) -> Answer {
+    if let Err(e) = own(s, h) { return refuse(s, e); }
+    let size = size & 0xFFFFFFFF;
+    if size < 8 { return fail(s, 24); }
+    let room = size / 8 - 1;
+    let p = s.span(to, 8 * (room + 1), WRITE)?;
+    let (mut n, mut at) = (0u64, 0u64);
+    loop {
+        let Some((base, _, _, length, state, protect, kind)) = vm::query(s, at) else { break; };
+        if state == vm::MEM_COMMIT {
+            let mut k = 0u64;
+            while k < length {
+                if n < room { poke(p + 8 + 8 * n, (base + k) | block_protection(protect) | if kind == vm::MEM_PRIVATE { 0 } else { 0x120 }); }
+                n += 1;
+                k += PAGE;
+            }
+        }
+        if length == 0 { break; }
+        at = base + length;
+    }
+    poke(p, n);
+    if n > room { fail(s, 24) } else { Ok(1) }
+}
+/// K32QueryWorkingSetEx: for each address the attributes of its page: valid, bits 1 to 3 how many share it, 4 to 14
+/// its protection, 15 shared.
+pub fn K32QueryWorkingSetEx<S: Sys>(s: &S, h: u64, list: u64, size: u64) -> Answer {
+    if let Err(e) = own(s, h) { return refuse(s, e); }
+    let count = (size & 0xFFFFFFFF) / 16;
+    if count == 0 { return fail(s, 24); }
+    let p = s.span(list, 16 * count, WRITE)?;
+    let mut i = 0u64;
+    while i < count {
+        let value = match vm::query(s, peek(p + 16 * i)) {
+            Some((_, _, _, _, state, protect, kind)) => if state != vm::MEM_COMMIT { 0 } else {
+                let shared = kind != vm::MEM_PRIVATE;
+                1 | (protect & 0x7FF) << 4 | if shared { 1 << 1 | 1 << 15 } else { 0 }
+            },
+            None => 0,
+        };
+        poke(p + 16 * i + 8, value);
+        i += 1;
+    }
+    Ok(1)
+}
+
+/// K32GetMappedFileNameW: the file behind an address, by its device: that of an image. Partial: a view of a file
+/// that isn't an image doesn't keep the file's name.
+fn mapped_name<S: Sys>(s: &S, h: u64, at: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    if let Err(e) = own(s, h) { return refuse(s, e); }
+    let room = room & 0xFFFFFFFF;
+    if room == 0 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let Some(m) = module::containing(s, at) else { return fail(s, 1006); };
+    let w = crate::k_volumes::device_path(s, module::full_path(m));
+    let w = w.first(room - 1);
+    if narrow {
+        let (p, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
+        s.give(to, p, n)?;
+        s.w8(to + n, 0)?;
+        return Ok(n);
+    }
+    s.give_wide(to, w)?;
+    Ok(w.count)
+}
+pub fn K32GetMappedFileNameW<S: Sys>(s: &S, h: u64, at: u64, to: u64, room: u64) -> Answer { mapped_name(s, h, at, to, room, false) }
+pub fn K32GetMappedFileNameA<S: Sys>(s: &S, h: u64, at: u64, to: u64, room: u64) -> Answer { mapped_name(s, h, at, to, room, true) }
+
+/// K32EnumPageFiles: one, as large as the memory: ENUM_PAGE_FILE_INFORMATION is 32 bytes: its size, and the pages of
+/// it, those in use, and the most that were.
+fn page_files<S: Sys>(s: &S, function: u64, context: u64, narrow: bool) -> Answer {
+    let place = process::guest_keep(s, 128);
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let (free, _) = crate::k_power::free_memory(s);
+    let used = s.memory() - least(free, s.memory());
+    let b = s.span(place, 128, WRITE)?;
+    poke32(b, 32);
+    poke(b + 8, s.memory() / PAGE);
+    poke(b + 16, used / 8 / PAGE);
+    poke(b + 24, used / 8 / PAGE);
+    let name = ascii(s, b"\\Device\\HarddiskVolume3\\pagefile.sys");
+    if narrow { crate::k_base::put_narrow(s, place + 32, 96, name)?; } else { s.give_wide(place + 32, name)?; }
+    let r = s.call(function, &[context, place, place + 32]);
+    heap::free(s, s.p(HEAP), place);
+    r?;
+    Ok(1)
+}
+pub fn K32EnumPageFilesA<S: Sys>(s: &S, function: u64, context: u64) -> Answer { page_files(s, function, context, true) }
+pub fn K32EnumPageFilesW<S: Sys>(s: &S, function: u64, context: u64) -> Answer { page_files(s, function, context, false) }
+
+// Write watch: memory allocated with MEM_WRITE_WATCH, and which of its pages changed. The host doesn't tell of
+// writes, so each page's contents are remembered by a digest, and a page whose digest is another one changed. A
+// write of what was there already isn't seen, which a program can't tell from no write.
+
+// A watched region: the next, where it is, its size, and a digest for each page.
+const W_NEXT: u64 = 0;
+const W_BASE: u64 = 8;
+const W_SIZE: u64 = 16;
+const W_DIGESTS: u64 = 24;
+
+/// Memory was allocated with MEM_WRITE_WATCH.
+pub fn watch<S: Sys>(s: &S, base: u64, size: u64) {
+    unwatch(s, base);
+    let size = round_up(size, PAGE);
+    let r = keep(32);
+    poke(r + W_BASE, base);
+    poke(r + W_SIZE, size);
+    // Zero is the digest of a page of zeros, which every page is at first.
+    poke(r + W_DIGESTS, keep(8 * (size / PAGE)));
+    poke(r + W_NEXT, s.p(WRITE_WATCHES));
+    s.set_p(WRITE_WATCHES, r);
+}
+/// The region that starts here was freed.
+pub fn unwatch<S: Sys>(s: &S, base: u64) {
+    let (mut before, mut r) = (0u64, s.p(WRITE_WATCHES));
+    while r != 0 && peek(r + W_BASE) != base { before = r; r = peek(r + W_NEXT); }
+    if r == 0 { return; }
+    if before == 0 { s.set_p(WRITE_WATCHES, peek(r + W_NEXT)); } else { poke(before + W_NEXT, peek(r + W_NEXT)); }
+    give_back(peek(r + W_DIGESTS));
+    give_back(r);
+}
+fn watched<S: Sys>(s: &S, at: u64, size: u64) -> u64 {
+    let mut r = s.p(WRITE_WATCHES);
+    while r != 0 && !(at >= peek(r + W_BASE) && at + size <= peek(r + W_BASE) + peek(r + W_SIZE)) { r = peek(r + W_NEXT); }
+    r
+}
+/// FNV's way of mixing, eight bytes at a time; 0 for a page of zeros and for one that isn't there.
+fn digest<S: Sys>(s: &S, at: u64) -> u64 {
+    let Ok(p) = s.span(at, PAGE, READ) else { return 0; };
+    let (mut h, mut any, mut i) = (0xCBF29CE484222325u64, 0u64, 0u64);
+    while i < PAGE {
+        let v = peek(p + i);
+        any |= v;
+        h = (h ^ v).wrapping_mul(0x100000001B3);
+        h ^= h >> 32;
+        i += 8;
+    }
+    if any == 0 { 0 } else { h | 1 }
+}
+/// GetWriteWatch: 0 if it could, with the pages that changed, as many as there is room for, and the size of a page.
+/// WRITE_WATCH_FLAG_RESET, 1, forgets them.
+pub fn GetWriteWatch<S: Sys>(s: &S, flags: u64, at: u64, size: u64, to: u64, count: u64, unit: u64) -> Answer {
+    let r = watched(s, at, size);
+    if r == 0 || size == 0 || flags & 0xFFFFFFFE != 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(0xFFFFFFFF); }
+    let room = s.r64(count)?;
+    s.span(count, 8, WRITE)?;
+    s.w32(unit, PAGE)?;
+    if room != 0 { s.span(to, 8 * room, WRITE)?; }
+    let (first, last) = ((at - peek(r + W_BASE)) / PAGE, (at + size - 1 - peek(r + W_BASE)) / PAGE);
+    let (mut i, mut n) = (first, 0u64);
+    while i <= last && n < room {
+        let page = peek(r + W_BASE) + PAGE * i;
+        let now = digest(s, page);
+        if now != peek(peek(r + W_DIGESTS) + 8 * i) {
+            s.w64(to + 8 * n, page)?;
+            n += 1;
+            if flags & 1 != 0 { poke(peek(r + W_DIGESTS) + 8 * i, now); }
+        }
+        i += 1;
+    }
+    s.w64(count, n)?;
+    Ok(0)
+}
+pub fn ResetWriteWatch<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    let r = watched(s, at, size);
+    if r == 0 || size == 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(0xFFFFFFFF); }
+    let mut i = (at - peek(r + W_BASE)) / PAGE;
+    let last = (at + size - 1 - peek(r + W_BASE)) / PAGE;
+    while i <= last { poke(peek(r + W_DIGESTS) + 8 * i, digest(s, peek(r + W_BASE) + PAGE * i)); i += 1; }
+    Ok(0)
+}
+
+/// DiscardVirtualMemory: what the pages hold may go, and here it stays, which the page allows.
+pub fn DiscardVirtualMemory<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    if at & (PAGE - 1) != 0 || size & (PAGE - 1) != 0 || size == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    Ok(if s.span(at, size, WRITE).is_err() { ERROR_INVALID_ADDRESS_32 } else { 0 })
+}
+pub fn OfferVirtualMemory<S: Sys>(s: &S, at: u64, size: u64, priority: u64) -> Answer {
+    if priority & 0xFFFFFFFF < 1 || priority & 0xFFFFFFFF > 4 { return Ok(ERROR_BAD_PARAMETER); }
+    DiscardVirtualMemory(s, at, size)
+}
+/// ReclaimVirtualMemory: nothing was thrown away.
+pub fn ReclaimVirtualMemory<S: Sys>(s: &S, at: u64, size: u64) -> Answer { DiscardVirtualMemory(s, at, size) }
+/// PrefetchVirtualMemory: ranges of an address and a size that will be used soon. It is a hint, and the Mac reads
+/// ahead by itself.
+pub fn PrefetchVirtualMemory<S: Sys>(s: &S, h: u64, count: u64, ranges: u64, flags: u64) -> Answer {
+    if let Err(e) = own(s, h) { return refuse(s, e); }
+    if count == 0 || flags & 0xFFFFFFFF != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.span(ranges, 16 * count, READ)?;
+    Ok(1)
+}
+/// VirtualAllocExNuma: the Mac is one node, number 0.
+pub fn VirtualAllocExNuma<S: Sys>(s: &S, h: u64, at: u64, size: u64, kind: u64, protect: u64, node: u64) -> Answer {
+    let node = node & 0xFFFFFFFF;
+    if node != 0 && node != 0xFFFFFFFF { return fail(s, ERROR_BAD_PARAMETER); }
+    crate::k_base::VirtualAllocEx(s, h, at, size, kind, protect)
+}
+
+/// GlobalHandle and LocalHandle: the handle of a block by its address. A movable block's is found among the heap's
+/// blocks, where `k_base::LocalAlloc` marks its handles' places.
+pub fn GlobalHandle<S: Sys>(s: &S, at: u64) -> Answer {
+    let h = s.p(HEAP);
+    if at == 0 || heap::size(s, h, at).is_none() { return fail(s, ERROR_BAD_HANDLE); }
+    let mut previous = 0u64;
+    loop {
+        let Some((block, size, used, _)) = heap::walk(s, h, previous) else { break; };
+        if used && size >= 32 {
+            if let Ok(p) = s.span(block, 32, READ) { if peek(p) == crate::k_base::MOVABLE_MARK && peek(p + 8) == at { return Ok(block + 8); } }
+        }
+        previous = block;
+    }
+    Ok(at)
+}
+
+/// ReadFileScatter and WriteFileGather: a file's bytes from the OVERLAPPED's place on, each 4096 of them in a page
+/// that an entry of the list says. They end before they return, as every operation on a file does.
+fn scattered<S: Sys>(s: &S, h: u64, list: u64, size: u64, overlapped: u64, reads: bool) -> Answer {
+    let o = match crate::k_files::file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if overlapped == 0 || peek(o + file::DEVICE) != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (size, start) = (size & 0xFFFFFFFF, s.r64(overlapped + 16)?);
+    let mut done = 0u64;
+    while done < size {
+        let part = least(size - done, PAGE);
+        let page = s.r64(list + 8 * (done / PAGE))?;
+        let Ok(p) = s.span(page, part, if reads { WRITE } else { READ }) else { return fail(s, 998); };
+        let r = if reads { file::read(s, o, p, part, Some(start + done)) } else { file::write(s, o, p, part, Some(start + done)) };
+        match r {
+            Ok(n) => { done += n; if n < part { break; } }
+            Err(e) => if e == END_OF_FILE && done != 0 { break; } else { crate::k_files::finished(s, o, overlapped, e, 0)?; return refuse(s, e); },
+        }
+    }
+    crate::k_files::finished(s, o, overlapped, SUCCESS, done)?;
+    Ok(1)
+}
+pub fn ReadFileScatter<S: Sys>(s: &S, h: u64, list: u64, size: u64, _reserved: u64, overlapped: u64) -> Answer { scattered(s, h, list, size, overlapped, true) }
+pub fn WriteFileGather<S: Sys>(s: &S, h: u64, list: u64, size: u64, _reserved: u64, overlapped: u64) -> Answer { scattered(s, h, list, size, overlapped, false) }
+
+/// The page files' name and others that `ascii` makes need no room of the guest's.
+pub fn zeroed<S: Sys>(s: &S, at: u64, size: u64) -> Result<u64, Fault> { let p = s.span(at, size, WRITE)?; fill(p, 0, size); Ok(p) }
+/// Text in guest memory that goes when the call is over: `free_guest` gives it back.
+pub fn guest_wide<S: Sys>(s: &S, w: crate::own::Wide) -> Result<u64, Fault> {
+    let place = process::guest_keep(s, 2 * w.count + 2);
+    if place != 0 { s.give_wide(place, w)?; }
+    Ok(place)
+}
+pub fn guest_narrow<S: Sys>(s: &S, w: crate::own::Wide) -> Result<u64, Fault> {
+    let (at, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
+    let place = process::guest_keep(s, n + 1);
+    if place != 0 { s.give(place, at, n)?; }
+    Ok(place)
+}
+pub fn free_guest<S: Sys>(s: &S, at: u64) { if at != 0 { heap::free(s, s.p(HEAP), at); } }
+/// A number in decimal, as UTF-16.
+pub fn decimal<S: Sys>(s: &S, value: u64) -> crate::own::Wide { let mut b = Buffer::new(s); b.number(value, true); b.done() }
+pub fn LocalHandle<S: Sys>(s: &S, at: u64) -> Answer { GlobalHandle(s, at) }

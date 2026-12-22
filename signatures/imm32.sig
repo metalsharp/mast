@@ -32,3 +32,14 @@ ImmGetVirtualKey u32(ptr) implemented
 ImmSimulateHotKey i32(ptr,ptr) implemented
 ImmEscapeW i64(ptr,ptr,ptr,ptr) implemented
 ImmRequestMessageW i64(ptr,ptr,ptr) implemented
+
+module shell_more imm
+ImmGetIMEFileNameA u32(handle,ptr,u32) implemented
+ImmGetDescriptionW u32(handle,ptr,u32) implemented
+ImmGetDescriptionA u32(handle,ptr,u32) implemented
+ImmGetCompositionFontW bool(handle,ptr) implemented
+ImmGetCompositionFontA bool(handle,ptr) implemented
+ImmDisableTextFrameService bool(u32) implemented
+ImmIsUIMessageW bool(handle,u32,u64,u64) implemented
+ImmIsUIMessageA bool(handle,u32,u64,u64) implemented
+ImmGetCandidateListCountW u32(handle,ptr) implemented

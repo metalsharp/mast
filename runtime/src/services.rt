@@ -1,0 +1,567 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! advapi32's services: the list of them is the registry's, HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services, and
+//! those that run are in memory that the processes of the session share. Starting one starts its program, whose
+//! StartServiceCtrlDispatcher finds itself there, runs its ServiceMain on a thread and hands it the controls that other
+//! processes send. Drivers can't be loaded.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, maybe_wide};
+use crate::k_memory::free_guest;
+use crate::object;
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep_wide, scratch};
+use crate::process::guest_keep;
+use crate::registry;
+use crate::state::*;
+use crate::status::win32;
+use crate::text;
+
+const SERVICES: &[u8] = b"\\Registry\\Machine\\System\\CurrentControlSet\\Services";
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
+const ERROR_BAD_HANDLE: u64 = 6;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_SMALL_BUFFER: u64 = 122;
+const ERROR_BAD_NAME: u64 = 123;
+const ERROR_INVALID_SERVICE_CONTROL: u64 = 1052;
+const ERROR_SERVICE_REQUEST_TIMEOUT: u64 = 1053;
+const ERROR_SERVICE_ALREADY_RUNNING: u64 = 1056;
+const ERROR_SERVICE_DISABLED: u64 = 1058;
+const ERROR_SERVICE_DOES_NOT_EXIST: u64 = 1060;
+const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: u64 = 1061;
+const ERROR_SERVICE_NOT_ACTIVE: u64 = 1062;
+const ERROR_NO_CONTROLLER: u64 = 1063;
+const ERROR_PROCESS_ABORTED: u64 = 1067;
+const ERROR_SERVICE_EXISTS: u64 = 1073;
+const ERROR_DRIVER_BLOCKED: u64 = 1275;
+const ERROR_NO_SERVER: u64 = 1722;
+
+const STOPPED: u64 = 1;
+const START_PENDING: u64 = 2;
+const RUNNING: u64 = 4;
+const STOP: u64 = 1;
+const PAUSE: u64 = 2;
+const CONTINUE: u64 = 3;
+const INTERROGATE: u64 = 4;
+
+// A handle's object: what service it is of, a kept Wide, or none for the manager.
+const NAME: u64 = 48;
+
+// The services that run: a word that locks them, then the entries.
+const ENTRIES: u64 = 64;
+const FIRST: u64 = 64;
+const ENTRY: u64 = 1536;
+const TABLE: u64 = FIRST + ENTRIES * ENTRY;
+const E_PROCESS: u64 = 0; // 0 for a free entry
+const E_STATUS: u64 = 8; // a SERVICE_STATUS: kind, state, controls, exit code, own exit code, check point, hint
+const E_CLAIMED: u64 = 40; // whether its dispatcher runs
+const E_CONTROL: u64 = 44; // a control that waits, plus 1
+const E_ANSWER: u64 = 48; // what the handler said, plus 1
+const E_HANDLER: u64 = 56;
+const E_CONTEXT: u64 = 64;
+const E_EXTENDED: u64 = 72;
+const E_MAIN: u64 = 80; // ServiceMain, in the service's own process
+const E_NARROW: u64 = 88;
+const E_COUNT: u64 = 96; // the arguments, and their units
+const E_UNITS: u64 = 100;
+const E_NAME: u64 = 104; // units, then up to 80 of them
+const E_TEXTS: u64 = 272; // the arguments, each with its zero
+const TEXTS: u64 = 632; // units
+
+fn table<S: Sys>(s: &S) -> u64 {
+    let place = crate::k_process::kept(s, crate::k_process::SERVICES);
+    if peek(place) != 0 { return peek(place); }
+    let mut b = Buffer::new(s);
+    b.text(b"services");
+    let name = b.ended();
+    let mut t = 0u64;
+    if let Ok((fd, _, size)) = s.share(name, TABLE) { if size >= TABLE { t = s.map_shared(fd, TABLE).unwrap_or(0); } }
+    if t == 0 { t = crate::own::keep(TABLE); }
+    poke(place, t);
+    t
+}
+fn me<S: Sys>(s: &S) -> u64 { s.id() & !3 }
+fn entry(t: u64, i: u64) -> u64 { t + FIRST + ENTRY * i }
+/// The entry of a service that runs, or 0. One whose process is gone is freed.
+fn running<S: Sys>(s: &S, name: Wide) -> u64 {
+    let t = table(s);
+    let mut i = 0u64;
+    while i < ENTRIES {
+        let e = entry(t, i);
+        if peek(e + E_PROCESS) != 0 && text::same(Wide { at: e + E_NAME + 8, count: peek(e + E_NAME) }, name) {
+            if alive(s, peek(e + E_PROCESS)) { return e; }
+            fill(e, 0, ENTRY);
+            return 0;
+        }
+        i += 1;
+    }
+    0
+}
+fn alive<S: Sys>(s: &S, id: u64) -> bool {
+    if id == me(s) { return true; }
+    match crate::k_base::OpenProcess(s, 0x1000, 0, id) {
+        Ok(h) => {
+            if h == 0 { return false; }
+            let mut lives = false;
+            if let Ok(o) = object::get(s, h, object::PROCESS_OBJECT) { crate::peers::refresh(s, o); lives = peek(o + object::SIGNAL) == 0; }
+            object::close(s, h);
+            lives
+        }
+        Err(_) => false,
+    }
+}
+
+// The registry's side.
+
+fn key_of<S: Sys>(s: &S, name: Wide) -> Result<u64, u64> {
+    let mut b = Buffer::new(s);
+    b.ascii(SERVICES);
+    b.unit(92);
+    b.wide(name);
+    registry::open(s, 0, b.done())
+}
+fn number_of<S: Sys>(s: &S, key: u64, name: &[u8]) -> u64 {
+    match registry::get(key, crate::own::ascii(s, name)) { Ok(v) => if peek(v + registry::SIZE) >= 4 { peek32(peek(v + registry::DATA)) } else { 0 }, Err(_) => 0 }
+}
+fn text_of<S: Sys>(s: &S, key: u64, name: &[u8]) -> Wide {
+    match registry::get(key, crate::own::ascii(s, name)) { Ok(v) => Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim(), Err(_) => NOTHING }
+}
+fn set_number<S: Sys>(s: &S, key: u64, name: &[u8], v: u64) {
+    let p = scratch(s, 8);
+    poke(p, v & 0xFFFFFFFF);
+    let _ = registry::set(s, key, crate::own::ascii(s, name), 4, p, 4);
+}
+fn set_text<S: Sys>(s: &S, key: u64, name: &[u8], kind: u64, w: Wide) {
+    let mut b = Buffer::new(s);
+    b.wide(w);
+    b.unit(0);
+    let _ = registry::set(s, key, crate::own::ascii(s, name), kind, b.at, b.size);
+}
+
+// Handles.
+
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+fn handle<S: Sys>(s: &S, name: Wide) -> Answer {
+    let o = object::held(s, object::HELD_SERVICE);
+    if name.count != 0 { let w = keep_wide(name); poke(o + NAME, w.at); poke(o + NAME + 8, w.count); }
+    match object::open(s, o) { Ok(h) => Ok(h), Err(_) => fail(s, ERROR_NOT_ENOUGH_MEMORY) }
+}
+pub fn closed(o: u64) { if peek(o + NAME) != 0 { give_back(peek(o + NAME)); } }
+/// The name of the service of a handle, None for the manager's.
+fn behind<S: Sys>(s: &S, h: u64) -> Result<Option<Wide>, u64> {
+    let o = object::get_held(s, h, object::HELD_SERVICE)?;
+    Ok(if peek(o + NAME) == 0 { None } else { Some(Wide { at: peek(o + NAME), count: peek(o + NAME + 8) }) })
+}
+/// The name of a service's handle, or empty, with the error set.
+fn service<S: Sys>(s: &S, h: u64) -> Wide {
+    match behind(s, h) { Ok(Some(w)) => w, _ => { crate::rtl::set_last_error(s, ERROR_BAD_HANDLE); NOTHING } }
+}
+fn manager<S: Sys>(s: &S, machine: u64, database: u64, narrow: bool) -> Answer {
+    let (m, d) = (text_in(s, machine, narrow)?, text_in(s, database, narrow)?);
+    if m.count != 0 && !m.is(b".") && !m.is(b"DESKTOP") && !m.is(b"\\\\DESKTOP") && !m.is(b"localhost") { return fail(s, ERROR_NO_SERVER); }
+    if d.count != 0 && !d.is(b"ServicesActive") { return fail(s, 1065); }
+    handle(s, NOTHING)
+}
+/// OpenSCManager: the services of this computer. The rights asked for aren't kept: all of them are given.
+pub fn OpenSCManagerW<S: Sys>(s: &S, machine: u64, database: u64, _access: u64) -> Answer { manager(s, machine, database, false) }
+pub fn OpenSCManagerA<S: Sys>(s: &S, machine: u64, database: u64, _access: u64) -> Answer { manager(s, machine, database, true) }
+fn open<S: Sys>(s: &S, h: u64, name: Wide) -> Answer {
+    match behind(s, h) { Ok(None) => {} _ => return fail(s, ERROR_BAD_HANDLE) }
+    if name.count == 0 || name.count > 80 || name.find(92) < name.count || name.find(47) < name.count { return fail(s, ERROR_BAD_NAME); }
+    match key_of(s, name) { Ok(k) => if number_of(s, k, b"Type") == 0 { return fail(s, ERROR_SERVICE_DOES_NOT_EXIST); }, Err(_) => return fail(s, ERROR_SERVICE_DOES_NOT_EXIST) }
+    handle(s, name)
+}
+pub fn OpenServiceW<S: Sys>(s: &S, h: u64, name: u64, _access: u64) -> Answer { let w = text_in(s, name, false)?; open(s, h, w) }
+pub fn OpenServiceA<S: Sys>(s: &S, h: u64, name: u64, _access: u64) -> Answer { let w = text_in(s, name, true)?; open(s, h, w) }
+pub fn CloseServiceHandle<S: Sys>(s: &S, h: u64) -> Answer {
+    if behind(s, h).is_err() { return fail(s, ERROR_BAD_HANDLE); }
+    object::close(s, h);
+    Ok(1)
+}
+
+// Making and taking away.
+
+/// CreateService: into the registry. Partial: the password of an account and the tag aren't kept.
+fn create<S: Sys>(s: &S, h: u64, name: u64, shown: u64, kind: u64, start: u64, severity: u64, path: u64, group: u64, tag: u64, needs: u64, account: u64, narrow: bool) -> Answer {
+    match behind(s, h) { Ok(None) => {} _ => return fail(s, ERROR_BAD_HANDLE) }
+    let (name, shown, path) = (text_in(s, name, narrow)?, text_in(s, shown, narrow)?, text_in(s, path, narrow)?);
+    let (group, account) = (text_in(s, group, narrow)?, text_in(s, account, narrow)?);
+    // The services it needs: texts one after the other, and a zero.
+    let mut list = Buffer::new(s);
+    let mut at = needs;
+    while at != 0 {
+        let w = text_in(s, at, narrow)?;
+        if w.count == 0 { break; }
+        list.wide(w);
+        list.unit(0);
+        at += if narrow { s.length(at, 1)? + 1 } else { 2 * w.count + 2 };
+    }
+    if tag != 0 { s.w32(tag, 0)?; }
+    if name.count == 0 || name.count > 80 || name.find(92) < name.count || name.find(47) < name.count { return fail(s, ERROR_BAD_NAME); }
+    let kind = kind & 0xFFFFFFFF;
+    if kind & 0x3F == 0 || start & 0xFFFFFFFF > 4 || path.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    if let Ok(k) = key_of(s, name) { if number_of(s, k, b"Type") != 0 { return fail(s, ERROR_SERVICE_EXISTS); } }
+    let mut b = Buffer::new(s);
+    b.ascii(SERVICES);
+    b.unit(92);
+    b.wide(name);
+    let k = match registry::create(s, 0, b.done(), false) { Ok((k, _)) => k, Err(e) => return fail(s, win32(e)) };
+    set_number(s, k, b"Type", kind);
+    set_number(s, k, b"Start", start);
+    set_number(s, k, b"ErrorControl", severity);
+    set_text(s, k, b"ImagePath", 2, path);
+    set_text(s, k, b"DisplayName", 1, if shown.count != 0 { shown } else { name });
+    if group.count != 0 { set_text(s, k, b"Group", 1, group); }
+    if kind & 0x30 != 0 { set_text(s, k, b"ObjectName", 1, if account.count != 0 { account } else { crate::own::ascii(s, b"LocalSystem") }); }
+    if list.size != 0 { set_text(s, k, b"DependOnService", 7, Wide { at: list.at, count: list.size / 2 }); }
+    handle(s, name)
+}
+pub fn CreateServiceW<S: Sys>(s: &S, h: u64, name: u64, shown: u64, _access: u64, kind: u64, start: u64, severity: u64, path: u64, group: u64, tag: u64, needs: u64, account: u64, _password: u64) -> Answer { create(s, h, name, shown, kind, start, severity, path, group, tag, needs, account, false) }
+pub fn CreateServiceA<S: Sys>(s: &S, h: u64, name: u64, shown: u64, _access: u64, kind: u64, start: u64, severity: u64, path: u64, group: u64, tag: u64, needs: u64, account: u64, _password: u64) -> Answer { create(s, h, name, shown, kind, start, severity, path, group, tag, needs, account, true) }
+/// DeleteService: at once, also while it runs or others have it open.
+pub fn DeleteService<S: Sys>(s: &S, h: u64) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    // ERROR_SERVICE_MARKED_FOR_DELETE
+    let k = match key_of(s, name) { Ok(k) => k, Err(_) => return fail(s, 1072) };
+    if crate::k_reg::clear(s, k).is_err() { return fail(s, 5); }
+    match registry::delete(s, k) { Ok(()) => Ok(1), Err(e) => fail(s, win32(e)) }
+}
+
+// What a service is and does.
+
+fn status_of<S: Sys>(s: &S, name: Wide, to: u64) {
+    let e = running(s, name);
+    fill(to, 0, 36);
+    if e != 0 { copy(to, e + E_STATUS, 28); poke32(to + 28, peek(e + E_PROCESS)); return; }
+    if let Ok(k) = key_of(s, name) { poke32(to, number_of(s, k, b"Type")); }
+    poke32(to + 4, STOPPED);
+    // ERROR_SERVICE_NEVER_STARTED
+    poke32(to + 12, 1077);
+}
+pub fn QueryServiceStatus<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    let r = scratch(s, 40);
+    status_of(s, name, r);
+    s.give(to, r, 28)?;
+    Ok(1)
+}
+/// QueryServiceStatusEx: SC_STATUS_PROCESS_INFO 0, which adds the process and its flags.
+pub fn QueryServiceStatusEx<S: Sys>(s: &S, h: u64, level: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    if level & 0xFFFFFFFF != 0 { return fail(s, 124); }
+    s.w32(needed, 36)?;
+    if room & 0xFFFFFFFF < 36 { return fail(s, ERROR_SMALL_BUFFER); }
+    let r = scratch(s, 40);
+    status_of(s, name, r);
+    s.give(to, r, 36)?;
+    Ok(1)
+}
+/// QUERY_SERVICE_CONFIG: the numbers at 0, 4 and 8, the program 16, the group 24, the tag 32, what it needs 40, the
+/// account 48 and the name shown 56, then the texts.
+fn config<S: Sys>(s: &S, h: u64, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    let k = match key_of(s, name) { Ok(k) => k, Err(_) => return fail(s, ERROR_SERVICE_DOES_NOT_EXIST) };
+    let needs = match registry::get(k, crate::own::ascii(s, b"DependOnService")) { Ok(v) => Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }, Err(_) => NOTHING };
+    let texts = [text_of(s, k, b"ImagePath"), text_of(s, k, b"Group"), NOTHING, needs, text_of(s, k, b"ObjectName"), text_of(s, k, b"DisplayName")];
+    let head = scratch(s, 64);
+    fill(head, 0, 64);
+    poke32(head, number_of(s, k, b"Type"));
+    poke32(head + 4, number_of(s, k, b"Start"));
+    poke32(head + 8, number_of(s, k, b"ErrorControl"));
+    let mut b = Buffer::new(s);
+    let mut i = 0usize;
+    while i < 6 {
+        if i != 2 {
+            poke(head + 16 + 8 * i as u64, to + 64 + b.size);
+            if narrow { let (p, n, _) = text::narrow(s, text::ANSI, texts[i], 63); b.bytes(p, n); b.byte(0); if i == 3 { b.byte(0); } }
+            else { b.wide(texts[i]); b.unit(0); if i == 3 { b.unit(0); } }
+        }
+        i += 1;
+    }
+    s.w32(needed, 64 + b.size)?;
+    if room & 0xFFFFFFFF < 64 + b.size { return fail(s, ERROR_SMALL_BUFFER); }
+    s.give(to, head, 64)?;
+    s.give(to + 64, b.at, b.size)?;
+    Ok(1)
+}
+pub fn QueryServiceConfigW<S: Sys>(s: &S, h: u64, to: u64, room: u64, needed: u64) -> Answer { config(s, h, to, room, needed, false) }
+pub fn QueryServiceConfigA<S: Sys>(s: &S, h: u64, to: u64, room: u64, needed: u64) -> Answer { config(s, h, to, room, needed, true) }
+
+/// StartService: the program is started and has 30 seconds to come to its StartServiceCtrlDispatcher.
+fn start<S: Sys>(s: &S, h: u64, count: u64, texts: u64, narrow: bool) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    let count = if texts == 0 { 0 } else { count & 0xFFFFFFFF };
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < count { let w = text_in(s, s.r64(texts + 8 * i)?, narrow)?; b.wide(w); b.unit(0); i += 1; }
+    if b.size > 2 * TEXTS { return fail(s, ERROR_BAD_PARAMETER); }
+    let k = match key_of(s, name) { Ok(k) => k, Err(_) => return fail(s, ERROR_SERVICE_DOES_NOT_EXIST) };
+    let (kind, path) = (number_of(s, k, b"Type"), text_of(s, k, b"ImagePath"));
+    if number_of(s, k, b"Start") == 4 { return fail(s, ERROR_SERVICE_DISABLED); }
+    if kind & 0x30 == 0 { return fail(s, ERROR_DRIVER_BLOCKED); }
+    if running(s, name) != 0 { return fail(s, ERROR_SERVICE_ALREADY_RUNNING); }
+    let line = crate::k_base::expand(s, path);
+    // Suspended until the table has it.
+    let start = crate::child::Start { image: NOTHING, line, environment: NOTHING, folder: NOTHING, flags: 4 | 0x08000000, startup: 0, inherit: false };
+    let started = match crate::child::create(s, &start) { Ok(r) => r, Err(e) => return fail(s, win32(e)) };
+    let t = table(s);
+    s.lock_word(t, true);
+    let (mut e, mut i) = (0u64, 0u64);
+    while i < ENTRIES && e == 0 { if peek(entry(t, i) + E_PROCESS) == 0 { e = entry(t, i); } i += 1; }
+    if e != 0 {
+        fill(e, 0, ENTRY);
+        poke(e + E_PROCESS, started.id);
+        poke32(e + E_STATUS, kind);
+        poke32(e + E_STATUS + 4, START_PENDING);
+        poke32(e + E_STATUS + 24, 2000);
+        poke32(e + E_COUNT, count);
+        poke32(e + E_UNITS, b.size / 2);
+        poke(e + E_NAME, name.count);
+        copy(e + E_NAME + 8, name.at, 2 * name.count);
+        copy(e + E_TEXTS, b.at, b.size);
+    }
+    s.unlock_word(t);
+    if e == 0 {
+        crate::k_base::TerminateProcess(s, started.process, 1)?;
+        object::close(s, started.thread);
+        object::close(s, started.process);
+        return fail(s, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    crate::k_base::ResumeThread(s, started.thread)?;
+    let mut waited = 0u64;
+    let mut error = ERROR_SERVICE_REQUEST_TIMEOUT;
+    while waited < 30000 {
+        if peek32(e + E_CLAIMED) != 0 { error = 0; break; }
+        if crate::k_base::WaitForSingleObject(s, started.process, 20)? == 0 { error = ERROR_PROCESS_ABORTED; break; }
+        waited += 20;
+    }
+    if error != 0 {
+        crate::k_base::TerminateProcess(s, started.process, 1)?;
+        fill(e, 0, ENTRY);
+    }
+    object::close(s, started.thread);
+    object::close(s, started.process);
+    if error != 0 { fail(s, error) } else { Ok(1) }
+}
+pub fn StartServiceW<S: Sys>(s: &S, h: u64, count: u64, texts: u64) -> Answer { start(s, h, count, texts, false) }
+pub fn StartServiceA<S: Sys>(s: &S, h: u64, count: u64, texts: u64) -> Answer { start(s, h, count, texts, true) }
+
+/// ControlService: the control goes to the service's dispatcher, which has 30 seconds to have it handled.
+pub fn ControlService<S: Sys>(s: &S, h: u64, control: u64, to: u64) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    let control = control & 0xFFFFFFFF;
+    if control == 0 || control > 255 { return fail(s, ERROR_BAD_PARAMETER); }
+    s.span(to, 28, WRITE)?;
+    let e = running(s, name);
+    if e == 0 || peek32(e + E_STATUS + 4) == STOPPED {
+        let r = scratch(s, 40);
+        status_of(s, name, r);
+        s.give(to, r, 28)?;
+        return fail(s, ERROR_SERVICE_NOT_ACTIVE);
+    }
+    let accepts = peek32(e + E_STATUS + 8);
+    let allowed = match control { STOP => accepts & 1 != 0, PAUSE | CONTINUE => accepts & 2 != 0, INTERROGATE => true, 6 => accepts & 8 != 0, _ => control >= 128 };
+    if !allowed { s.give(to, e + E_STATUS, 28)?; return fail(s, if peek32(e + E_STATUS + 4) == RUNNING { ERROR_INVALID_SERVICE_CONTROL } else { ERROR_SERVICE_CANNOT_ACCEPT_CTRL }); }
+    let process = peek(e + E_PROCESS);
+    let mut waited = 0u64;
+    // One at a time.
+    while peek32(e + E_CONTROL) != 0 && waited < 30000 { crate::k_base::Sleep(s, 10)?; waited += 10; }
+    poke32(e + E_ANSWER, 0);
+    poke32(e + E_CONTROL, control + 1);
+    while waited < 30000 && peek32(e + E_ANSWER) == 0 && peek(e + E_PROCESS) == process { crate::k_base::Sleep(s, 10)?; waited += 10; }
+    if peek(e + E_PROCESS) != process {
+        // It ended with this.
+        let r = scratch(s, 40);
+        status_of(s, name, r);
+        s.give(to, r, 28)?;
+        return Ok(1);
+    }
+    let answer = peek32(e + E_ANSWER);
+    s.give(to, e + E_STATUS, 28)?;
+    if answer == 0 { poke32(e + E_CONTROL, 0); return fail(s, ERROR_SERVICE_REQUEST_TIMEOUT); }
+    if answer != 1 { return fail(s, answer - 1); }
+    Ok(1)
+}
+
+// A service's own side.
+
+/// The entry of this process's service of a name; the only one if there is one and `name` is another, as for a program
+/// with a single service the name isn't looked at.
+fn own<S: Sys>(s: &S, name: Wide) -> u64 {
+    let t = table(s);
+    let (mut last, mut i) = (0u64, 0u64);
+    while i < ENTRIES {
+        let e = entry(t, i);
+        if peek(e + E_PROCESS) == me(s) {
+            if text::same(Wide { at: e + E_NAME + 8, count: peek(e + E_NAME) }, name) { return e; }
+            last = e;
+        }
+        i += 1;
+    }
+    last
+}
+/// StartServiceCtrlDispatcher: ServiceMain on a thread of its own, and this thread hands out the controls until the
+/// service has stopped. A program that isn't started as a service gets ERROR_FAILED_SERVICE_CONTROLLER_CONNECT.
+fn dispatch<S: Sys>(s: &S, list: u64, narrow: bool) -> Answer {
+    if s.r64(list)? == 0 || s.r64(list + 8)? == 0 { return fail(s, 13); }
+    let first = text_in(s, s.r64(list)?, narrow)?;
+    let e = own(s, first);
+    if e == 0 || peek32(e + E_CLAIMED) != 0 { return fail(s, ERROR_NO_CONTROLLER); }
+    let name = Wide { at: e + E_NAME + 8, count: peek(e + E_NAME) };
+    let mut main = s.r64(list + 8)?;
+    let mut i = 0u64;
+    loop {
+        let at = s.r64(list + 16 * i)?;
+        if at == 0 { break; }
+        let w = text_in(s, at, narrow)?;
+        if text::same(w, name) { main = s.r64(list + 16 * i + 8)?; }
+        i += 1;
+    }
+    let start = match crate::module::loaded(s, crate::own::ascii(s, b"advapi32.dll")) { Some(m) => crate::module::own(s, m, b"service_main"), None => 0 };
+    if start == 0 { return fail(s, ERROR_NO_CONTROLLER); }
+    poke(e + E_MAIN, main);
+    poke(e + E_NARROW, if narrow { 1 } else { 0 });
+    let h = match crate::threads::create(s, 0, 0, start, e, 0) { Ok((h, _)) => h, Err(error) => return fail(s, win32(error)) };
+    object::close(s, h);
+    poke32(e + E_CLAIMED, 1);
+    while peek32(e + E_STATUS + 4) != STOPPED {
+        let c = peek32(e + E_CONTROL);
+        if c == 0 { crate::k_base::Sleep(s, 20)?; continue; }
+        let mut r = 0u64;
+        let f = peek(e + E_HANDLER);
+        if f == 0 { r = ERROR_SERVICE_CANNOT_ACCEPT_CTRL; }
+        else if peek(e + E_EXTENDED) != 0 { r = s.call(f, &[c - 1, 0, 0, peek(e + E_CONTEXT)])? & 0xFFFFFFFF; }
+        else { s.call(f, &[c - 1])?; }
+        poke32(e + E_CONTROL, 0);
+        poke32(e + E_ANSWER, r + 1);
+    }
+    // Time for the one that stopped it to see it.
+    crate::k_base::Sleep(s, 50)?;
+    fill(e, 0, ENTRY);
+    Ok(1)
+}
+pub fn StartServiceCtrlDispatcherW<S: Sys>(s: &S, list: u64) -> Answer { dispatch(s, list, false) }
+pub fn StartServiceCtrlDispatcherA<S: Sys>(s: &S, list: u64) -> Answer { dispatch(s, list, true) }
+/// What a service's thread runs: its ServiceMain with its name and the arguments of StartService.
+pub fn service_main<S: Sys>(s: &S, e: u64) -> Answer {
+    let (count, units, narrow) = (peek32(e + E_COUNT), peek32(e + E_UNITS), peek(e + E_NARROW) != 0);
+    let mut b = Buffer::new(s);
+    b.wide(Wide { at: e + E_NAME + 8, count: peek(e + E_NAME) });
+    b.unit(0);
+    b.bytes(e + E_TEXTS, 2 * units);
+    let all = Wide { at: b.at, count: b.size / 2 };
+    let (from, size) = if narrow { let (p, n, _) = text::narrow(s, text::ANSI, all, 63); (p, n) } else { (all.at, b.size) };
+    let head = 8 * (count + 2);
+    let place = guest_keep(s, head + size);
+    if place == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.give(place + head, from, size)?;
+    let unit = if narrow { 1 } else { 2 };
+    let (mut at, mut i) = (place + head, 0u64);
+    while i <= count { s.w64(place + 8 * i, at)?; at += unit * (s.length(at, unit)? + 1); i += 1; }
+    s.w64(place + 8 * i, 0)?;
+    s.call(peek(e + E_MAIN), &[count + 1, place])?;
+    free_guest(s, place);
+    Ok(0)
+}
+fn register<S: Sys>(s: &S, name: Wide, handler: u64, context: u64, extended: bool) -> Answer {
+    let e = own(s, name);
+    if e == 0 { return fail(s, ERROR_SERVICE_DOES_NOT_EXIST); }
+    if handler == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    poke(e + E_CONTEXT, context);
+    poke(e + E_EXTENDED, if extended { 1 } else { 0 });
+    poke(e + E_HANDLER, handler);
+    // SERVICE_STATUS_HANDLE: which entry.
+    Ok((e - table(s) - FIRST) / ENTRY + 1)
+}
+pub fn RegisterServiceCtrlHandlerW<S: Sys>(s: &S, name: u64, handler: u64) -> Answer { let w = text_in(s, name, false)?; register(s, w, handler, 0, false) }
+pub fn RegisterServiceCtrlHandlerA<S: Sys>(s: &S, name: u64, handler: u64) -> Answer { let w = text_in(s, name, true)?; register(s, w, handler, 0, false) }
+pub fn RegisterServiceCtrlHandlerExW<S: Sys>(s: &S, name: u64, handler: u64, context: u64) -> Answer { let w = text_in(s, name, false)?; register(s, w, handler, context, true) }
+pub fn RegisterServiceCtrlHandlerExA<S: Sys>(s: &S, name: u64, handler: u64, context: u64) -> Answer { let w = text_in(s, name, true)?; register(s, w, handler, context, true) }
+pub fn SetServiceStatus<S: Sys>(s: &S, h: u64, from: u64) -> Answer {
+    if h == 0 || h > ENTRIES { return fail(s, ERROR_BAD_HANDLE); }
+    let e = entry(table(s), h - 1);
+    if peek(e + E_PROCESS) != me(s) { return fail(s, ERROR_BAD_HANDLE); }
+    let p = s.span(from, 28, READ)?;
+    if peek32(p + 4) == 0 || peek32(p + 4) > 7 { return fail(s, 13); }
+    copy(e + E_STATUS, p, 28);
+    Ok(1)
+}
+
+// The rest of a service's configuration, each piece in a value of its key.
+
+const NUMBERS: [(u64, &[u8]); 4] = [(3, b"DelayedAutostart"), (4, b"FailureActionsOnNonCrashFailures"), (5, b"ServiceSidType"), (7, b"PreshutdownTimeout")];
+fn number_name(level: u64) -> Option<&'static [u8]> {
+    for (n, name) in NUMBERS.iter() { if *n == level { return Some(*name); } }
+    None
+}
+/// ChangeServiceConfig2: the description 1, what to do when the service fails 2, and the numbers of NUMBERS. Partial: it is
+/// kept, and nothing is done when a service fails; SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO 6 and those from 8 on fail.
+pub fn ChangeServiceConfig2W<S: Sys>(s: &S, h: u64, level: u64, from: u64) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    let level = level & 0xFFFFFFFF;
+    let k = match key_of(s, name) { Ok(k) => k, Err(_) => return fail(s, ERROR_SERVICE_DOES_NOT_EXIST) };
+    // No information leaves what is there.
+    if from == 0 { return Ok(1); }
+    if let Some(value) = number_name(level) { let v = s.r32(from)?; set_number(s, k, value, v); return Ok(1); }
+    if level == 1 {
+        let at = s.r64(from)?;
+        if at != 0 { let w = s.wide(at)?; set_text(s, k, b"Description", 1, w); }
+        return Ok(1);
+    }
+    if level != 2 { return fail(s, 124); }
+    // SERVICE_FAILURE_ACTIONS: the time 0, a message 8, a command 16, the count 24, and SC_ACTIONs 32: a type and a delay.
+    let (message, command, count, actions) = (s.r64(from + 8)?, s.r64(from + 16)?, s.r32(from + 24)?, s.r64(from + 32)?);
+    let mut b = Buffer::new(s);
+    if actions != 0 {
+        if count > 1024 { return fail(s, ERROR_BAD_PARAMETER); }
+        b.u32(s.r32(from)?);
+        b.u32(count);
+        let mut i = 0u64;
+        while i < 2 * count { b.u32(s.r32(actions + 4 * i)?); i += 1; }
+    }
+    if message != 0 { let w = s.wide(message)?; set_text(s, k, b"RebootMessage", 1, w); }
+    if command != 0 { let w = s.wide(command)?; set_text(s, k, b"FailureCommand", 1, w); }
+    if actions != 0 { let _ = registry::set(s, k, crate::own::ascii(s, b"FailureActions"), 3, b.at, b.size); }
+    Ok(1)
+}
+/// QueryServiceConfig2. Partial as ChangeServiceConfig2W.
+pub fn QueryServiceConfig2W<S: Sys>(s: &S, h: u64, level: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let name = service(s, h);
+    if name.count == 0 { return Ok(0); }
+    let (level, room) = (level & 0xFFFFFFFF, room & 0xFFFFFFFF);
+    let k = match key_of(s, name) { Ok(k) => k, Err(_) => return fail(s, ERROR_SERVICE_DOES_NOT_EXIST) };
+    let mut b = Buffer::new(s);
+    if let Some(value) = number_name(level) {
+        let v = number_of(s, k, value);
+        // The time before a shutdown is three minutes if none was set.
+        b.u32(if level == 7 && v == 0 { 180000 } else { v });
+    } else if level == 1 {
+        let w = text_of(s, k, b"Description");
+        b.u64(if w.count == 0 { 0 } else { to + 8 });
+        if w.count != 0 { b.wide(w); b.unit(0); }
+    } else if level == 2 {
+        let (message, command) = (text_of(s, k, b"RebootMessage"), text_of(s, k, b"FailureCommand"));
+        let (data, size) = match registry::get(k, crate::own::ascii(s, b"FailureActions")) { Ok(v) => (peek(v + registry::DATA), peek(v + registry::SIZE)), Err(_) => (0, 0) };
+        let count = if size < 8 { 0 } else { least(peek32(data + 4), (size - 8) / 8) };
+        let mut next = to + 40 + 8 * count;
+        b.u64(if size < 8 { 0 } else { peek32(data) });
+        for w in [message, command].iter() { b.u64(if w.count == 0 { 0 } else { next }); if w.count != 0 { next += 2 * w.count + 2; } }
+        b.u64(count);
+        b.u64(if count == 0 { 0 } else { to + 40 });
+        if count != 0 { b.bytes(data + 8, 8 * count); }
+        for w in [message, command].iter() { if w.count != 0 { b.wide(*w); b.unit(0); } }
+    } else { return fail(s, 124); }
+    s.w32(needed, b.size)?;
+    if room < b.size { return fail(s, ERROR_SMALL_BUFFER); }
+    s.give(to, b.at, b.size)?;
+    Ok(1)
+}

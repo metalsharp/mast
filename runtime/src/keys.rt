@@ -1,0 +1,302 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! CryptoAPI's keys of symmetric ciphers: made, imported and exported in the plain form, and AES, DES, triple DES, RC2 and
+//! RC4 with them by the Mac's CommonCrypto. Keys of RSA can't be made or used: public ones are imported and exported.
+
+use crate::advapi::{self, KEY, O_ALGORITHM, O_DATA};
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::own::{copy, fill, keep, scratch};
+use crate::state::*;
+
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_MORE_DATA: u64 = 234;
+const NTE_BAD_KEY: u64 = 0x80090003;
+const NTE_BAD_LEN: u64 = 0x80090004;
+const NTE_BAD_DATA: u64 = 0x80090005;
+const NTE_BAD_VER: u64 = 0x80090007;
+const NTE_BAD_ALGID: u64 = 0x80090008;
+const NTE_BAD_TYPE: u64 = 0x8009000A;
+const NTE_BAD_KEY_STATE: u64 = 0x8009000B;
+
+// What a key's O_DATA leads to: its bytes, how many, the mode, the padding, whether it may be exported, the vector it
+// starts with and the one it is at, how it chains, and RC4's state.
+const BYTES: u64 = 0;
+const COUNT: u64 = 512;
+const MODE: u64 = 520;
+const MAY_LEAVE: u64 = 536;
+const START: u64 = 544;
+const AT: u64 = 560;
+const USED: u64 = 576; // whether a text is begun
+const STREAM: u64 = 584; // 256 bytes and the two places
+const RECORD: u64 = 848;
+const MOST_BYTES: u64 = 512;
+
+const CBC: u64 = 1;
+const ECB: u64 = 2;
+
+const RC4: u64 = 0x6801;
+const RC2: u64 = 0x6602;
+/// An algorithm's number in CommonCrypto, its block and its key's size, 0 for one that is to be told.
+fn facts(algorithm: u64) -> Option<(u64, u64, u64)> {
+    match algorithm {
+        0x660E => Some((0, 16, 16)),
+        0x660F => Some((0, 16, 24)),
+        0x6610 => Some((0, 16, 32)),
+        0x6601 => Some((1, 8, 8)),
+        0x6603 => Some((2, 8, 24)),
+        0x6609 => Some((2, 8, 16)),
+        RC2 => Some((5, 8, 0)),
+        RC4 => Some((4, 1, 0)),
+        _ => None,
+    }
+}
+fn record_of<S: Sys>(s: &S, key: u64) -> Option<(u64, u64)> {
+    match advapi::object_of(s, key, KEY) { Some(o) => Some((peek(o + O_ALGORITHM), peek(o + O_DATA))), None => None }
+}
+/// The bytes of a key, for a hash that is keyed.
+pub fn bytes_of<S: Sys>(s: &S, key: u64) -> Option<(u64, u64)> { match record_of(s, key) { Some((_, r)) => Some((r + BYTES, peek(r + COUNT))), None => None } }
+/// A new key: its handle, and where its bytes go.
+fn new_key<S: Sys>(s: &S, algorithm: u64, count: u64, flags: u64) -> (u64, u64) {
+    let o = advapi::new_object(s, KEY);
+    let r = keep(RECORD);
+    poke(o + O_ALGORITHM, algorithm);
+    poke(o + O_DATA, r);
+    poke(r + COUNT, count);
+    poke(r + MODE, CBC);
+    // CRYPT_EXPORTABLE
+    poke(r + MAY_LEAVE, flags & 1);
+    (o, r)
+}
+
+/// CryptGenKey: a random key; CRYPT_EXPORTABLE is bit 0 of the flags, and their upper half the size in bits.
+pub fn CryptGenKey<S: Sys>(s: &S, provider: u64, algorithm: u64, flags: u64, out: u64) -> Answer {
+    if provider != advapi::PROVIDER { return fail(s, 0x80090001); }
+    let algorithm = algorithm & 0xFFFFFFFF;
+    let Some((_, _, fixed)) = facts(algorithm) else { return fail(s, NTE_BAD_ALGID); };
+    let asked = (flags & 0xFFFFFFFF) >> 16;
+    let count = if fixed != 0 { fixed } else if asked != 0 { asked / 8 } else { 16 };
+    if count == 0 || count > 128 || (fixed != 0 && asked != 0 && asked != 8 * fixed && asked != 7 * fixed) { return fail(s, 0x80090009); }
+    s.span(out, 8, WRITE)?;
+    let (o, r) = new_key(s, algorithm, count, flags);
+    s.random(r + BYTES, count);
+    s.w64(out, o)?;
+    Ok(1)
+}
+/// CryptDeriveKey: the first bytes of a hash. For AES and triple DES from a hash that isn't of SHA-2, it is hashed again
+/// over 64 bytes of 0x36 and over 64 of 0x5C, as the function's page says, and the key is the first bytes of both.
+pub fn CryptDeriveKey<S: Sys>(s: &S, provider: u64, algorithm: u64, hash: u64, flags: u64, out: u64) -> Answer {
+    if provider != advapi::PROVIDER { return fail(s, 0x80090001); }
+    let algorithm = algorithm & 0xFFFFFFFF;
+    let Some((_, _, fixed)) = facts(algorithm) else { return fail(s, NTE_BAD_ALGID); };
+    let asked = (flags & 0xFFFFFFFF) >> 16;
+    let count = if fixed != 0 { fixed } else if asked != 0 { asked / 8 } else { 16 };
+    s.span(out, 8, WRITE)?;
+    let Some((kind, digest, n)) = advapi::digest_of(s, hash) else { return fail(s, 0x80090002); };
+    let both = scratch(s, 128);
+    let (mut from, mut have) = (digest, n);
+    if kind <= 2 && algorithm != 0x6601 && algorithm != RC2 && algorithm != RC4 {
+        let pad = scratch(s, 64);
+        let mut half = 0u64;
+        while half < 2 {
+            fill(pad, if half == 0 { 0x36 } else { 0x5C }, 64);
+            let mut i = 0u64;
+            while i < n { poke8(pad + i, peek8(pad + i) ^ peek8(digest + i)); i += 1; }
+            s.digest(kind, 0, 0, pad, 64, both + n * half);
+            half += 1;
+        }
+        from = both;
+        have = 2 * n;
+    }
+    if count == 0 || count > have { return fail(s, 0x80090009); }
+    let (o, r) = new_key(s, algorithm, count, flags);
+    copy(r + BYTES, from, count);
+    s.w64(out, o)?;
+    Ok(1)
+}
+/// CryptImportKey: a BLOBHEADER, that is the kind, the version 2, and the algorithm at 4; then for PLAINTEXTKEYBLOB 8 the
+/// count and the bytes, and for PUBLICKEYBLOB 6 an RSAPUBKEY. Partial: SIMPLEBLOB and PRIVATEKEYBLOB need RSA.
+pub fn CryptImportKey<S: Sys>(s: &S, provider: u64, from: u64, size: u64, _with: u64, flags: u64, out: u64) -> Answer {
+    if provider != advapi::PROVIDER { return fail(s, 0x80090001); }
+    let size = size & 0xFFFFFFFF;
+    if size < 12 { return fail(s, NTE_BAD_DATA); }
+    let p = s.span(from, size, READ)?;
+    s.span(out, 8, WRITE)?;
+    if peek8(p + 1) != 2 { return fail(s, NTE_BAD_VER); }
+    let algorithm = peek32(p + 4);
+    match peek8(p) {
+        8 => {
+            let count = peek32(p + 8);
+            if count == 0 || 12 + count > size || count > MOST_BYTES { return fail(s, NTE_BAD_DATA); }
+            let Some((_, _, fixed)) = facts(algorithm) else { return fail(s, NTE_BAD_ALGID); };
+            // CRYPT_IPSEC_HMAC_KEY lets RC2's keys be longer than its 16 bytes.
+            if (fixed != 0 && count != fixed) || (fixed == 0 && count > 16 && flags & 0x100 == 0) { return fail(s, NTE_BAD_LEN); }
+            let (o, r) = new_key(s, algorithm, count, flags);
+            copy(r + BYTES, p + 12, count);
+            s.w64(out, o)?;
+            Ok(1)
+        }
+        6 => {
+            // The magic "RSA1", and the bits of the modulus.
+            if size < 20 || peek32(p + 8) != 0x31415352 || 20 + peek32(p + 12) / 8 > size || peek32(p + 12) / 8 + 12 > MOST_BYTES { return fail(s, NTE_BAD_DATA); }
+            let n = 12 + peek32(p + 12) / 8;
+            let (o, r) = new_key(s, algorithm, n, 1);
+            copy(r + BYTES, p + 8, n);
+            s.w64(out, o)?;
+            Ok(1)
+        }
+        _ => fail(s, NTE_BAD_TYPE),
+    }
+}
+/// CryptExportKey: in the forms that CryptImportKey takes.
+pub fn export<S: Sys>(s: &S, key: u64, kind: u64, to: u64, size_at: u64) -> Answer {
+    let Some((algorithm, r)) = record_of(s, key) else { return fail(s, NTE_BAD_KEY); };
+    let public = algorithm == 0xA400 || algorithm == 0x2400;
+    if (kind & 0xFFFFFFFF != 8 || public) && (kind & 0xFFFFFFFF != 6 || !public) { return fail(s, NTE_BAD_TYPE); }
+    if peek(r + MAY_LEAVE) == 0 { return fail(s, NTE_BAD_KEY_STATE); }
+    let n = peek(r + COUNT);
+    let b = scratch(s, 16 + n);
+    poke32(b, kind & 0xFF | 0x200);
+    poke32(b + 4, algorithm);
+    poke32(b + 8, n);
+    let head = if public { 8 } else { 12 };
+    copy(b + head, r + BYTES, n);
+    advapi::give_bytes(s, b, head + n, to, size_at)
+}
+
+/// CryptSetKeyParam: KP_IV 1, KP_PADDING 3, KP_MODE 4 with CBC and ECB, KP_PERMISSIONS 6. Partial: no other mode, and
+/// KP_SALT, KP_MODE_BITS and KP_EFFECTIVE_KEYLEN aren't taken.
+pub fn CryptSetKeyParam<S: Sys>(s: &S, key: u64, which: u64, from: u64, _flags: u64) -> Answer {
+    let Some((algorithm, r)) = record_of(s, key) else { return fail(s, NTE_BAD_KEY); };
+    let Some((_, block, _)) = facts(algorithm) else { return fail(s, NTE_BAD_KEY); };
+    match which & 0xFFFFFFFF {
+        1 => { copy(r + START, s.span(from, block, READ)?, block); poke(r + USED, 0); Ok(1) }
+        3 => if s.r32(from)? == 1 { Ok(1) } else { fail(s, 0x80090009) },
+        4 => { let m = s.r32(from)?; if m != CBC && m != ECB { return fail(s, NTE_BAD_TYPE); } poke(r + MODE, m); poke(r + USED, 0); Ok(1) }
+        6 => { if s.r32(from)? & 4 == 0 { poke(r + MAY_LEAVE, 0); } Ok(1) }
+        _ => fail(s, NTE_BAD_TYPE),
+    }
+}
+pub fn CryptGetKeyParam<S: Sys>(s: &S, key: u64, which: u64, to: u64, size_at: u64, _flags: u64) -> Answer {
+    let Some((algorithm, r)) = record_of(s, key) else { return fail(s, NTE_BAD_KEY); };
+    let (_, block, _) = facts(algorithm).unwrap_or((0, 0, 0));
+    let v = scratch(s, 8);
+    // KP_IV 1, KP_PADDING 3, KP_MODE 4, KP_PERMISSIONS 6, KP_ALGID 7, KP_BLOCKLEN 8, KP_KEYLEN 9.
+    if which & 0xFFFFFFFF == 1 { return advapi::give_bytes(s, r + START, block, to, size_at); }
+    poke(v, match which & 0xFFFFFFFF {
+        3 => 1,
+        4 => peek(r + MODE),
+        6 => 0x3B | if peek(r + MAY_LEAVE) != 0 { 4 } else { 0 },
+        7 => algorithm,
+        8 => if block > 1 { 8 * block } else { 0 },
+        9 => 8 * peek(r + COUNT),
+        _ => return fail(s, NTE_BAD_TYPE),
+    });
+    advapi::give_bytes(s, v, 4, to, size_at)
+}
+pub fn CryptDuplicateKey<S: Sys>(s: &S, key: u64, _reserved: u64, _flags: u64, out: u64) -> Answer {
+    let Some((algorithm, r)) = record_of(s, key) else { return fail(s, NTE_BAD_KEY); };
+    s.span(out, 8, WRITE)?;
+    let (o, n) = new_key(s, algorithm, 0, 0);
+    copy(n, r, RECORD);
+    s.w64(out, o)?;
+    Ok(1)
+}
+
+// The ciphers.
+
+fn stream(r: u64, at: u64, size: u64) {
+    let t = r + STREAM;
+    if peek(r + USED) == 0 {
+        let mut i = 0u64;
+        while i < 256 { poke8(t + i, i); i += 1; }
+        poke(t + 256, 0);
+        let (mut j, count) = (0u64, peek(r + COUNT));
+        i = 0;
+        while i < 256 {
+            let a = peek8(t + i);
+            j = (j + a + peek8(r + BYTES + i % count)) & 255;
+            poke8(t + i, peek8(t + j));
+            poke8(t + j, a);
+            i += 1;
+        }
+    }
+    let (mut i, mut j, mut k) = (peek32(t + 256), peek32(t + 260), 0u64);
+    while k < size {
+        i = (i + 1) & 255;
+        let a = peek8(t + i);
+        j = (j + a) & 255;
+        let b = peek8(t + j);
+        poke8(t + i, b);
+        poke8(t + j, a);
+        poke8(at + k, peek8(at + k) ^ peek8(t + ((a + b) & 255)));
+        k += 1;
+    }
+    poke32(t + 256, i);
+    poke32(t + 260, j);
+}
+/// Runs whole blocks at `at` through the cipher in place, and goes on with the vector.
+fn blocks<S: Sys>(s: &S, algorithm: u64, r: u64, at: u64, size: u64, back: bool) -> bool {
+    let (kind, block, _) = facts(algorithm).unwrap_or((0, 16, 0));
+    let mut count = peek(r + COUNT);
+    let key = scratch(s, 160);
+    copy(key, r + BYTES, least(count, 128));
+    // Triple DES with two keys has the first one again as the third.
+    if algorithm == 0x6609 { copy(key + 16, key, 8); count = 24; }
+    if peek(r + USED) == 0 { copy(r + AT, r + START, 16); }
+    let next = scratch(s, 16);
+    if back && size != 0 { copy(next, at + size - block, block); }
+    let out = scratch(s, size + 16);
+    let how = kind | if back { 16 } else { 0 } | if peek(r + MODE) == ECB { 32 } else { 0 };
+    if !s.cipher(how, key, count, r + AT, at, size, out) { return false; }
+    copy(at, out, size);
+    if size != 0 { copy(r + AT, if back { next } else { at + size - block }, block); }
+    fill(key, 0, 160);
+    true
+}
+/// CryptEncrypt: in place. The last part is padded to whole blocks as PKCS #5 says, the others are whole blocks. A hash
+/// takes the text too.
+pub fn encrypt<S: Sys>(s: &S, key: u64, hash: u64, last: u64, data: u64, size_at: u64, room: u64) -> Answer {
+    let Some((algorithm, r)) = record_of(s, key) else { return fail(s, NTE_BAD_KEY); };
+    let Some((_, block, _)) = facts(algorithm) else { return fail(s, NTE_BAD_KEY); };
+    let last = last & 0xFFFFFFFF != 0;
+    let size = s.r32(size_at)?;
+    if size > 0x7FFFFFF0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let need = if block > 1 && last { size + block - size % block } else { size };
+    if data == 0 { s.w32(size_at, need)?; return Ok(1); }
+    if room & 0xFFFFFFFF < need { s.w32(size_at, need)?; return fail(s, ERROR_MORE_DATA); }
+    if block > 1 && !last && size % block != 0 { return fail(s, NTE_BAD_DATA); }
+    let p = s.span(data, need, WRITE)?;
+    s.w32(size_at, need)?;
+    if hash != 0 && advapi::CryptHashData(s, hash, data, size, 0)? == 0 { return Ok(0); }
+    if block == 1 { stream(r, p, size); } else {
+        fill(p + size, need - size, need - size);
+        if !blocks(s, algorithm, r, p, need, false) { return fail(s, NTE_BAD_KEY); }
+    }
+    poke(r + USED, if last { 0 } else { 1 });
+    Ok(1)
+}
+pub fn decrypt<S: Sys>(s: &S, key: u64, hash: u64, last: u64, data: u64, size_at: u64) -> Answer {
+    let Some((algorithm, r)) = record_of(s, key) else { return fail(s, NTE_BAD_KEY); };
+    let Some((_, block, _)) = facts(algorithm) else { return fail(s, NTE_BAD_KEY); };
+    let last = last & 0xFFFFFFFF != 0;
+    let mut size = s.r32(size_at)?;
+    let p = s.span(data, size, WRITE)?;
+    if block == 1 { stream(r, p, size); } else {
+        if size % block != 0 || (last && size == 0) { return fail(s, NTE_BAD_DATA); }
+        if !blocks(s, algorithm, r, p, size, true) { return fail(s, NTE_BAD_KEY); }
+        if last {
+            let n = peek8(p + size - 1);
+            let mut good = n != 0 && n <= block;
+            let mut i = 0u64;
+            while good && i < n { if peek8(p + size - 1 - i) != n { good = false; } i += 1; }
+            if !good { poke(r + USED, 0); return fail(s, NTE_BAD_DATA); }
+            size -= n;
+        }
+    }
+    poke(r + USED, if last { 0 } else { 1 });
+    s.w32(size_at, size)?;
+    if hash != 0 { return advapi::CryptHashData(s, hash, data, size, 0); }
+    Ok(1)
+}

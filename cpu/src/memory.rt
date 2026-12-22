@@ -119,12 +119,36 @@ pub fn write_wide(cpu: Cpu, address: u64, aligned: bool, value: u128) -> Result<
     Ok(())
 }
 
-/// Writes `new` if `old` is still there. An address that isn't a multiple of the size gets no more than a
-/// plain write, where the processor would lock the bus.
+/// Puts `new` in the bits `part` of the aligned word at `address` if they are `old`, and leaves its others alone.
+fn exchange_part(address: u64, part: u64, old: u64, new: u64) -> bool {
+    loop {
+        let word = peek(address, 3);
+        if word & part != old { return false; }
+        if unsafe { compare_exchange(pointer(address) as *mut u64, word, (word & !part) | new) } == word { return true; }
+    }
+}
+
+/// Writes `new` if `old` is still there, in one step for every other thread, at any address in 16 aligned bytes. For
+/// an operand across two such blocks the processor of x86 locks the bus. Here a lock of the process keeps out every
+/// other locked operand across blocks, so threads that share one count right, and each half is written only if it is
+/// still what was read, so that a plain write of another thread isn't lost, such as the one that lets a spin lock go.
+/// What is left is that a plain read may see one half written and not yet the other.
 pub fn exchange(address: u64, size: u64, old: u64, new: u64) -> bool {
-    if address & (1u64 << (size as u32)).wrapping_sub(1) != 0 {
-        poke(address, size, new);
-        return true;
+    if (address & 15).wrapping_add(1u64 << (size as u32)) > 16 {
+        // It is in two aligned words of 64 bits, with its first byte `by` bits into the lower one.
+        let (low, high) = (address & !7, (address & !7).wrapping_add(8));
+        let by = ((address & 7) << 3) as u32;
+        let up = 64u32.wrapping_sub(by);
+        let all = crate::state::mask(size);
+        crate::host::split(1);
+        let mut same = exchange_part(low, all << by, old << by, new << by);
+        if same && !exchange_part(high, all >> up, old >> up, new >> up) {
+            exchange_part(low, all << by, new << by, old << by);
+            same = false;
+        }
+        crate::host::fence();
+        crate::host::split(0);
+        return same;
     }
     let at = pointer(address);
     unsafe {

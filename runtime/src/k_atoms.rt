@@ -1,0 +1,167 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's atoms: texts of up to 255 units by numbers from 0xC000 on, whatever their case, and numbers below that,
+//! which stand for themselves. The local table is the process's; the global one is memory that the processes of the
+//! session share, as DDE needs it.
+
+use crate::effects::*;
+use crate::k_base::{fail, narrow_in, put_narrow, put_wide};
+use crate::own::{Buffer, Wide, copy, fill, keep, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+// What ATOM_TABLE leads to: the local table, and the global one once it is mapped.
+const LOCAL: u64 = 0;
+const GLOBAL: u64 = 8;
+
+// A table: a word that locks the global one, then its atoms: how often each was added, its units and their number.
+const FIRST: u64 = 0xC000;
+const ATOMS: u64 = 1024;
+const START: u64 = 64;
+const ATOM: u64 = 520;
+const TABLE: u64 = START + ATOMS * ATOM;
+const LONGEST: u64 = 255;
+
+fn table<S: Sys>(s: &S, global: bool) -> u64 {
+    if s.p(ATOM_TABLE) == 0 { s.set_p(ATOM_TABLE, keep(16)); }
+    let r = s.p(ATOM_TABLE);
+    let place = r + if global { GLOBAL } else { LOCAL };
+    if peek(place) == 0 {
+        let mut t = 0u64;
+        if global {
+            // A file of the session's, which goes with the last process that has it.
+            let mut b = Buffer::new(s);
+            b.text(b"atoms");
+            let name = b.ended();
+            if let Ok((fd, _, size)) = s.share(name, TABLE) { if size >= TABLE { t = s.map_shared(fd, TABLE).unwrap_or(0); } }
+        }
+        poke(place, if t == 0 { keep(TABLE) } else { t });
+    }
+    peek(place)
+}
+fn lock<S: Sys>(s: &S, t: u64, global: bool) { if global { s.lock_word(t, true); } }
+fn unlock<S: Sys>(s: &S, t: u64, global: bool) { if global { s.unlock_word(t); } }
+fn text_of(e: u64) -> Wide { Wide { at: e + 8, count: peek32(e + 4) } }
+
+/// The number that a text such as `#1234` is, or None if it is another text; 0 for a number that is none of an atom.
+fn number_in(w: Wide) -> Option<u64> {
+    if w.get(0) != 35 { return None; }
+    let (n, digits) = text::number(w.from(1), 10);
+    if digits == 0 || digits != w.count - 1 { return None; }
+    Some(if n < FIRST { n } else { 0 })
+}
+
+/// The atom of a text, or 0. With `add` it is counted once more, and made if it isn't there.
+pub fn find<S: Sys>(s: &S, global: bool, w: Wide, add: bool) -> u64 {
+    if let Some(n) = number_in(w) { if n == 0 { set_last_error(s, ERROR_BAD_PARAMETER); } return n; }
+    if w.count == 0 { set_last_error(s, ERROR_INVALID_NAME); return 0; }
+    if w.count > LONGEST { set_last_error(s, ERROR_BAD_PARAMETER); return 0; }
+    let t = table(s, global);
+    lock(s, t, global);
+    let (mut free, mut found, mut i) = (0u64, 0u64, 0u64);
+    while i < ATOMS && found == 0 {
+        let e = t + START + ATOM * i;
+        if peek32(e) == 0 { if free == 0 { free = i + 1; } } else if text::same(text_of(e), w) { found = i + 1; }
+        i += 1;
+    }
+    if add {
+        if found == 0 && free != 0 {
+            found = free;
+            let e = t + START + ATOM * (found - 1);
+            poke32(e + 4, w.count);
+            copy(e + 8, w.at, 2 * w.count);
+        }
+        if found != 0 { let e = t + START + ATOM * (found - 1); poke32(e, peek32(e) + 1); }
+    }
+    unlock(s, t, global);
+    if found == 0 { set_last_error(s, if add { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_FILE_NOT_FOUND }); return 0; }
+    FIRST + found - 1
+}
+/// An atom's text, in scratch space.
+pub fn name<S: Sys>(s: &S, global: bool, atom: u64) -> Option<Wide> {
+    let atom = atom & 0xFFFF;
+    if atom == 0 { return None; }
+    if atom < FIRST {
+        let mut b = Buffer::new(s);
+        b.unit(35);
+        b.number(atom, true);
+        return Some(b.done());
+    }
+    if atom - FIRST >= ATOMS { return None; }
+    let t = table(s, global);
+    lock(s, t, global);
+    let e = t + START + ATOM * (atom - FIRST);
+    let mut found = None;
+    if peek32(e) != 0 {
+        let w = text_of(e);
+        let at = scratch(s, 2 * w.count + 2);
+        copy(at, w.at, 2 * w.count);
+        poke16(at + 2 * w.count, 0);
+        found = Some(Wide { at, count: w.count });
+    }
+    unlock(s, t, global);
+    found
+}
+/// Counts an atom once less, and takes it away with the last; whether it was there.
+pub fn drop_atom<S: Sys>(s: &S, global: bool, atom: u64) -> bool {
+    let atom = atom & 0xFFFF;
+    if atom < FIRST { return true; }
+    if atom - FIRST >= ATOMS { return false; }
+    let t = table(s, global);
+    lock(s, t, global);
+    let e = t + START + ATOM * (atom - FIRST);
+    let n = peek32(e);
+    if n != 0 { poke32(e, n - 1); if n == 1 { fill(e, 0, ATOM); } }
+    unlock(s, t, global);
+    n != 0
+}
+
+/// A name that a program gives: a text, or a number below 0xC000 in the place of its address.
+fn given<S: Sys>(s: &S, at: u64, narrow: bool, global: bool, add: bool) -> Answer {
+    if at >> 16 == 0 {
+        if at == 0 || at >= FIRST { return fail(s, ERROR_BAD_PARAMETER); }
+        return Ok(at);
+    }
+    let w = if narrow { narrow_in(s, at)? } else { s.wide(at)? };
+    Ok(find(s, global, w, add))
+}
+pub fn AddAtomW<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, false, false, true) }
+pub fn AddAtomA<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, true, false, true) }
+pub fn FindAtomW<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, false, false, false) }
+pub fn FindAtomA<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, true, false, false) }
+pub fn GlobalAddAtomW<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, false, true, true) }
+pub fn GlobalAddAtomA<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, true, true, true) }
+pub fn GlobalFindAtomW<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, false, true, false) }
+pub fn GlobalFindAtomA<S: Sys>(s: &S, at: u64) -> Answer { given(s, at, true, true, false) }
+/// GlobalAddAtomEx: its flags say whether the atom is the session's or the window station's, which are one here.
+pub fn GlobalAddAtomExW<S: Sys>(s: &S, at: u64, _flags: u64) -> Answer { GlobalAddAtomW(s, at) }
+pub fn GlobalAddAtomExA<S: Sys>(s: &S, at: u64, _flags: u64) -> Answer { GlobalAddAtomA(s, at) }
+
+fn deleted<S: Sys>(s: &S, atom: u64, global: bool) -> Answer {
+    if drop_atom(s, global, atom) { return Ok(0); }
+    set_last_error(s, ERROR_BAD_HANDLE);
+    Ok(atom & 0xFFFF)
+}
+pub fn DeleteAtom<S: Sys>(s: &S, atom: u64) -> Answer { deleted(s, atom, false) }
+pub fn GlobalDeleteAtom<S: Sys>(s: &S, atom: u64) -> Answer { deleted(s, atom, true) }
+
+fn told<S: Sys>(s: &S, atom: u64, to: u64, size: u64, global: bool, narrow: bool) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    if size == 0 || size >> 31 != 0 { return fail(s, ERROR_MORE_DATA); }
+    let Some(w) = name(s, global, atom) else { return fail(s, ERROR_BAD_HANDLE); };
+    // What fits, with a zero.
+    let w = w.first(size - 1);
+    if narrow { let n = put_narrow(s, to, size, w)?; return if n >= size { fail(s, ERROR_MORE_DATA) } else { Ok(n) }; }
+    let at = scratch(s, 2 * w.count + 2);
+    copy(at, w.at, 2 * w.count);
+    put_wide(s, to, size, Wide { at, count: w.count })
+}
+pub fn GetAtomNameW<S: Sys>(s: &S, atom: u64, to: u64, size: u64) -> Answer { told(s, atom, to, size, false, false) }
+pub fn GetAtomNameA<S: Sys>(s: &S, atom: u64, to: u64, size: u64) -> Answer { told(s, atom, to, size, false, true) }
+pub fn GlobalGetAtomNameW<S: Sys>(s: &S, atom: u64, to: u64, size: u64) -> Answer { told(s, atom, to, size, true, false) }
+pub fn GlobalGetAtomNameA<S: Sys>(s: &S, atom: u64, to: u64, size: u64) -> Answer { told(s, atom, to, size, true, true) }
+/// InitAtomTable: how many buckets the local table has only makes it faster.
+pub fn InitAtomTable<S: Sys>(_s: &S, _size: u64) -> Answer { Ok(1) }

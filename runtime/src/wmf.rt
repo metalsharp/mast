@@ -1,0 +1,1037 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows-format metafiles, by the published format [MS-WMF], and their conversion to and from enhanced ones. Playing
+//! one gives its records to gdi32's functions as they are, in the DC's own units. Partial: a DC that records draws into
+//! a bitmap, as in `metafile`, and the metafile has that picture; animated palettes aren't played.
+
+use crate::effects::*;
+use crate::gdi::{self, of_type};
+use crate::k_base::{fail, narrow_in};
+use crate::k_memory::free_guest;
+use crate::metafile::{self, length_of, point};
+use crate::own::{Buffer, Wide, copy, fill, give_back, scratch};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::text;
+
+const OBJ_METAFILE: u64 = 3;
+// A metafile's object: its bytes, in the program's memory, and how many.
+const W_DATA: u64 = 24;
+const W_SIZE: u64 = 32;
+const W_RECORD: u64 = 40;
+
+// The header has 18 bytes: the type 0, its own size in words 2, the version 4, the size in words 6, how many objects 10,
+// the longest record in words 12. A record has its size in words 0, its function 4 and its parameters from 6 on.
+
+fn open<S: Sys>(s: &S, h: u64) -> u64 { of_type(s, h, OBJ_METAFILE) }
+fn object_with<S: Sys>(s: &S, data: u64, size: u64) -> u64 {
+    let (h, o) = gdi::new_object(s, OBJ_METAFILE, W_RECORD);
+    poke(o + W_DATA, data);
+    poke(o + W_SIZE, size);
+    h
+}
+/// How long a metafile in the runtime's memory is, or 0 if the bytes aren't one.
+fn measured(at: u64, size: u64) -> u64 {
+    if size < 24 || (peek16(at) != 1 && peek16(at) != 2) || peek16(at + 2) != 9 || (peek16(at + 4) != 0x300 && peek16(at + 4) != 0x100) { return 0; }
+    let n = 2 * peek32(at + 6);
+    if n < 24 || n > size { 0 } else { n }
+}
+fn from_bytes<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
+    let n = measured(at, size);
+    if n == 0 { return fail(s, 13); }
+    let g = guest_keep(s, n);
+    if g == 0 { return fail(s, 8); }
+    s.give(g, at, n)?;
+    Ok(object_with(s, g, n))
+}
+pub fn SetMetaFileBitsEx<S: Sys>(s: &S, size: u64, at: u64) -> Answer { let size = size & 0xFFFFFFFF; let p = s.span(at, size, READ)?; from_bytes(s, p, size) }
+pub fn GetMetaFileBitsEx<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return fail(s, 6); }
+    let n = peek(o + W_SIZE);
+    if to == 0 { return Ok(n); }
+    if size & 0xFFFFFFFF < n { return fail(s, 122); }
+    let p = s.span(peek(o + W_DATA), n, READ)?;
+    s.give(to, p, n)?;
+    Ok(n)
+}
+fn from_file<S: Sys>(s: &S, w: Wide) -> Answer { match crate::k_volumes::whole_file(s, w) { Ok((at, size)) => from_bytes(s, at, size), Err(_) => fail(s, 2) } }
+pub fn GetMetaFileW<S: Sys>(s: &S, name: u64) -> Answer { let w = s.wide(name)?; from_file(s, w) }
+pub fn GetMetaFileA<S: Sys>(s: &S, name: u64) -> Answer { let w = narrow_in(s, name)?; from_file(s, w) }
+pub fn DeleteMetaFile<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return fail(s, 6); }
+    free_guest(s, peek(o + W_DATA));
+    gdi::remove(s, h);
+    give_back(o);
+    Ok(1)
+}
+fn copied<S: Sys>(s: &S, h: u64, name: Option<Wide>) -> Answer {
+    let o = open(s, h);
+    if o == 0 { return fail(s, 6); }
+    let (data, size) = (peek(o + W_DATA), peek(o + W_SIZE));
+    if let Some(w) = name { if !metafile::save(s, w, data, size)? { return Ok(0); } }
+    let p = s.span(data, size, READ)?;
+    from_bytes(s, p, size)
+}
+pub fn CopyMetaFileW<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = if name == 0 { None } else { Some(s.wide(name)?) }; copied(s, h, w) }
+pub fn CopyMetaFileA<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = if name == 0 { None } else { Some(narrow_in(s, name)?) }; copied(s, h, w) }
+
+// Writing records.
+
+fn low(v: u64) -> u64 { v & 0xFFFF }
+fn high(v: u64) -> u64 { (v >> 16) & 0xFFFF }
+/// A number as one of 16 bits, the nearest there is.
+fn short(v: i64) -> u64 { let v = if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v }; v as u64 & 0xFFFF }
+fn put<S: Sys>(b: &mut Buffer<S>, function: u64, words: &[u64]) {
+    b.u32(3 + words.len() as u64);
+    b.unit(function);
+    let mut i = 0usize;
+    while i < words.len() { b.unit(words[i] & 0xFFFF); i += 1; }
+}
+fn header<S: Sys>(b: &mut Buffer<S>) { b.unit(1); b.unit(9); b.unit(0x300); b.u32(0); b.unit(0); b.u32(0); b.unit(0); }
+/// Ends a metafile: META_EOF, and the header's numbers.
+fn finished<S: Sys>(b: &mut Buffer<S>, objects: u64) {
+    put(b, 0, &[]);
+    let (mut at, mut longest) = (18u64, 0u64);
+    while at + 6 <= b.size { longest = most(longest, peek32(b.at + at)); at += 2 * peek32(b.at + at); }
+    poke32(b.at + 6, b.size / 2);
+    poke16(b.at + 10, objects);
+    poke32(b.at + 12, longest);
+}
+/// META_STRETCHDIB: a picture of `size` bytes at `dib`, from a place and size in it, whose rows count from the bottom.
+fn put_picture<S: Sys>(b: &mut Buffer<S>, how: u64, usage: u64, from: (i64, i64, i64, i64), to: (i64, i64, i64, i64), size: u64) {
+    b.u32(14 + (size + 1) / 2);
+    b.unit(0x0F43);
+    b.u32(how);
+    b.unit(usage);
+    let words = [short(from.3), short(from.2), short(from.1), short(from.0), short(to.3), short(to.2), short(to.1), short(to.0)];
+    let mut i = 0usize;
+    while i < 8 { b.unit(words[i]); i += 1; }
+}
+
+// Recording.
+
+fn create<S: Sys>(s: &S, name: Option<Wide>) -> Answer {
+    let dc = metafile::create(s, name, 0, Wide { at: 0, count: 0 })?;
+    let r = metafile::recording(s, dc);
+    if r == 0 { return Ok(0); }
+    poke(r + metafile::R_WINDOWS, 1);
+    // The window that the program sets is to fill the bitmap; until then a unit is a pixel.
+    gdi::SetMapMode(s, dc, 8)?;
+    gdi::SetViewportExtEx(s, dc, peek(r + metafile::R_WIDTH), peek(r + metafile::R_HEIGHT), 0)?;
+    gdi::SetWindowExtEx(s, dc, peek(r + metafile::R_WIDTH), peek(r + metafile::R_HEIGHT), 0)?;
+    Ok(dc)
+}
+pub fn CreateMetaFileW<S: Sys>(s: &S, name: u64) -> Answer { let w = if name == 0 { None } else { Some(s.wide(name)?) }; create(s, w) }
+pub fn CreateMetaFileA<S: Sys>(s: &S, name: u64) -> Answer { let w = if name == 0 { None } else { Some(narrow_in(s, name)?) }; create(s, w) }
+pub fn CloseMetaFile<S: Sys>(s: &S, dc: u64) -> Answer {
+    let r = metafile::recording(s, dc);
+    if r == 0 || peek(r + metafile::R_WINDOWS) == 0 { return fail(s, 6); }
+    let (width, height) = (peek(r + metafile::R_WIDTH), peek(r + metafile::R_HEIGHT));
+    let g = guest_keep(s, 16);
+    if g == 0 { return fail(s, 8); }
+    let mut b = Buffer::new(s);
+    header(&mut b);
+    let mode = gdi::GetMapMode(s, dc)?;
+    gdi::GetWindowExtEx(s, dc, g)?;
+    let (wx, wy) = (s.r32(g)?, s.r32(g + 4)?);
+    if mode != 8 || wx != width || wy != height {
+        put(&mut b, 0x103, &[mode]);
+        gdi::GetWindowOrgEx(s, dc, g)?;
+        put(&mut b, 0x20B, &[s.r32(g + 4)?, s.r32(g)?]);
+        if mode >= 7 { put(&mut b, 0x20C, &[wy, wx]); }
+    }
+    let (all, (l, t, right, bottom)) = metafile::pixels(s, r)?;
+    if all == 0 { free_guest(s, g); return fail(s, 8); }
+    let bits = s.span(all + 40, 4 * width * height, READ)?;
+    let (cw, ch) = (right - l, bottom - t);
+    s.w32(g, l)?; s.w32(g + 4, t)?; s.w32(g + 8, right)?; s.w32(g + 12, bottom)?;
+    gdi::DPtoLP(s, dc, g, 2)?;
+    let (x0, y0, x1, y1) = (signed32(s.r32(g)?) as i64, signed32(s.r32(g + 4)?) as i64, signed32(s.r32(g + 8)?) as i64, signed32(s.r32(g + 12)?) as i64);
+    put_picture(&mut b, 0xCC0020, 0, (0, 0, cw as i64, ch as i64), (x0, y0, x1 - x0, y1 - y0), 40 + 4 * cw * ch);
+    b.u32(40); b.u32(cw); b.u32(ch); b.unit(1); b.unit(32); b.u32(0); b.u32(4 * cw * ch); b.u64(0); b.u64(0);
+    let mut y = ch;
+    while y > 0 { y -= 1; b.bytes(bits + 4 * (width * (t + y) + l), 4 * cw); }
+    finished(&mut b, 0);
+    free_guest(s, all);
+    free_guest(s, g);
+    let h = from_bytes(s, b.at, b.size)?;
+    let mut saved = h != 0;
+    if saved && peek(r + metafile::R_NAME) != 0 {
+        let o = open(s, h);
+        saved = metafile::save(s, Wide { at: peek(r + metafile::R_NAME), count: peek(r + metafile::R_NAME + 8) }, peek(o + W_DATA), peek(o + W_SIZE))?;
+    }
+    metafile::ended(s, r)?;
+    if !saved { if h != 0 { DeleteMetaFile(s, h)?; } return Ok(0); }
+    Ok(h)
+}
+
+// Playing.
+
+/// A signed number of 16 bits, as the functions take it.
+fn n16<S: Sys>(s: &S, at: u64) -> Answer { let v = s.r16(at)?; Ok(if v & 0x8000 != 0 { v | 0xFFFF0000 } else { v }) }
+fn i16_at<S: Sys>(s: &S, at: u64) -> Result<i64, Fault> { Ok(signed32(n16(s, at)?) as i64) }
+/// Puts an object into the first free place of the table.
+fn placed<S: Sys>(s: &S, table: u64, count: u64, h: u64) -> Result<(), Fault> {
+    let mut i = 0u64;
+    while i < count { if s.r64(table + 8 * i)? == 0 { return s.w64(table + 8 * i, h); } i += 1; }
+    Ok(())
+}
+fn object_at<S: Sys>(s: &S, table: u64, count: u64, i: u64) -> Answer { if i < count { s.r64(table + 8 * i) } else { Ok(0) } }
+/// The rows of a packed DIB in the program's memory, and how many bytes its header and colors have.
+fn dib<S: Sys>(s: &S, at: u64, usage: u64) -> Result<(i64, u64), Fault> {
+    let size = s.r32(at)?;
+    if size == 12 { let depth = s.r16(at + 10)?; return Ok((s.r16(at + 6)? as i64, 12 + if depth <= 8 { 3 << depth } else { 0 })); }
+    let (depth, compression, used) = (s.r16(at + 14)?, s.r32(at + 16)?, s.r32(at + 32)?);
+    let colors = if depth <= 8 && (used == 0 || used > 1 << depth) { 1 << depth } else { used };
+    Ok((signed32(s.r32(at + 8)?) as i64, size + if compression == 3 && size < 52 { 12 } else { 0 } + colors * if usage == 1 { 2 } else { 4 }))
+}
+/// Where a picture's rows begin, counted from the bottom, for a place counted from the top.
+fn from_bottom(rows: i64, y: i64, height: i64) -> i64 { if rows < 0 { y } else { rows - y - height } }
+/// The four numbers of a rectangle at the end of a record: left, top, right, bottom.
+fn box_at<S: Sys>(s: &S, at: u64) -> Result<(u64, u64, u64, u64), Fault> { Ok((n16(s, at + 6)?, n16(s, at + 4)?, n16(s, at + 2)?, n16(s, at)?)) }
+/// META_CREATEREGION's rectangles: calls for each scan's parts. They are put after one another, 16 bytes each.
+fn region_rects<S: Sys>(s: &S, r: u64, size: u64, b: &mut Buffer<S>) -> Result<u64, Fault> {
+    let (scans, mut at, mut i, mut n) = (s.r16(r + 16)?, 28u64, 0u64, 0u64);
+    while i < scans && at + 8 <= size {
+        let (count, top, bottom) = (s.r16(r + at)?, n16(s, r + at + 2)?, n16(s, r + at + 4)?);
+        if at + 8 + 2 * count > size { break; }
+        let mut k = 0u64;
+        while k + 1 < count { b.u32(n16(s, r + at + 6 + 2 * k)?); b.u32(top); b.u32(n16(s, r + at + 8 + 2 * k)?); b.u32(bottom); n += 1; k += 2; }
+        at += 8 + 2 * count;
+        i += 1;
+    }
+    Ok(n)
+}
+
+/// Draws one record: `r` is in the program's memory, `table` the objects of the metafile, `count` of them.
+fn play<S: Sys>(s: &S, h: u64, table: u64, count: u64, r: u64) -> Result<bool, Fault> {
+    let (size, function) = (2 * s.r32(r)?, s.r16(r + 4)?);
+    match function {
+        0x01E => { gdi::SaveDC(s, h)?; }
+        0x127 => { gdi::RestoreDC(s, h, n16(s, r + 6)?)?; }
+        0x035 => { gdi::RealizePalette(s, h)?; }
+        0x102 => { gdi::SetBkMode(s, h, s.r16(r + 6)?)?; }
+        0x103 => { gdi::SetMapMode(s, h, s.r16(r + 6)?)?; }
+        0x104 => { gdi::SetROP2(s, h, s.r16(r + 6)?)?; }
+        0x106 => { gdi::SetPolyFillMode(s, h, s.r16(r + 6)?)?; }
+        0x107 => { gdi::SetStretchBltMode(s, h, s.r16(r + 6)?)?; }
+        0x108 => { gdi::SetTextCharacterExtra(s, h, n16(s, r + 6)?)?; }
+        0x12E => { gdi::SetTextAlign(s, h, s.r16(r + 6)?)?; }
+        0x149 => { gdi::SetLayout(s, h, s.r16(r + 6)?)?; }
+        0x201 => { gdi::SetBkColor(s, h, s.r32(r + 6)?)?; }
+        0x209 => { gdi::SetTextColor(s, h, s.r32(r + 6)?)?; }
+        0x20A => { gdi::SetTextJustification(s, h, n16(s, r + 8)?, n16(s, r + 6)?)?; }
+        0x20B | 0x20C | 0x20D | 0x20E | 0x20F | 0x211 | 0x213 | 0x214 | 0x220 => {
+            let (y, x) = (n16(s, r + 6)?, n16(s, r + 8)?);
+            match function {
+                0x20B => gdi::SetWindowOrgEx(s, h, x, y, 0)?, 0x20C => gdi::SetWindowExtEx(s, h, x, y, 0)?,
+                0x20D => gdi::SetViewportOrgEx(s, h, x, y, 0)?, 0x20E => gdi::SetViewportExtEx(s, h, x, y, 0)?,
+                0x20F => gdi::OffsetWindowOrgEx(s, h, x, y, 0)?, 0x211 => gdi::OffsetViewportOrgEx(s, h, x, y, 0)?,
+                0x213 => gdi::LineTo(s, h, x, y)?, 0x214 => gdi::MoveToEx(s, h, x, y, 0)?, _ => gdi::OffsetClipRgn(s, h, x, y)?,
+            };
+        }
+        0x410 | 0x412 => {
+            let (yd, yn, xd, xn) = (n16(s, r + 6)?, n16(s, r + 8)?, n16(s, r + 10)?, n16(s, r + 12)?);
+            if function == 0x410 { gdi::ScaleWindowExtEx(s, h, xn, xd, yn, yd, 0)?; } else { gdi::ScaleViewportExtEx(s, h, xn, xd, yn, yd, 0)?; }
+        }
+        0x415 | 0x416 | 0x418 | 0x41B => {
+            let (a, b, c, d) = box_at(s, r + 6)?;
+            match function { 0x415 => gdi::ExcludeClipRect(s, h, a, b, c, d)?, 0x416 => gdi::IntersectClipRect(s, h, a, b, c, d)?, 0x418 => gdi::Ellipse(s, h, a, b, c, d)?, _ => gdi::Rectangle(s, h, a, b, c, d)? };
+        }
+        0x61C => { let (a, b, c, d) = box_at(s, r + 10)?; gdi::RoundRect(s, h, a, b, c, d, n16(s, r + 8)?, n16(s, r + 6)?)?; }
+        0x817 | 0x81A | 0x830 => {
+            let (a, b, c, d) = box_at(s, r + 14)?;
+            let (y1, x1, y0, x0) = (n16(s, r + 6)?, n16(s, r + 8)?, n16(s, r + 10)?, n16(s, r + 12)?);
+            match function { 0x817 => gdi::Arc(s, h, a, b, c, d, x0, y0, x1, y1)?, 0x81A => gdi::Pie(s, h, a, b, c, d, x0, y0, x1, y1)?, _ => gdi::Chord(s, h, a, b, c, d, x0, y0, x1, y1)? };
+        }
+        0x41F => { gdi::SetPixelV(s, h, n16(s, r + 12)?, n16(s, r + 10)?, s.r32(r + 6)?)?; }
+        0x419 => { crate::glyphs::ExtFloodFill(s, h, n16(s, r + 12)?, n16(s, r + 10)?, s.r32(r + 6)?, 0)?; }
+        0x548 => { crate::glyphs::ExtFloodFill(s, h, n16(s, r + 14)?, n16(s, r + 12)?, s.r32(r + 8)?, s.r16(r + 6)?)?; }
+        0x61D => { gdi::PatBlt(s, h, n16(s, r + 16)?, n16(s, r + 14)?, n16(s, r + 12)?, n16(s, r + 10)?, s.r32(r + 6)?)?; }
+        0x324 | 0x325 => {
+            let n = s.r16(r + 6)?;
+            if 8 + 4 * n > size || n == 0 { return Ok(true); }
+            let g = guest_keep(s, 8 * n);
+            if g == 0 { return Ok(false); }
+            let mut i = 0u64;
+            while i < 2 * n { s.w32(g + 4 * i, n16(s, r + 8 + 2 * i)?)?; i += 1; }
+            if function == 0x324 { gdi::Polygon(s, h, g, n)?; } else { gdi::Polyline(s, h, g, n)?; }
+            free_guest(s, g);
+        }
+        0x538 => {
+            let polygons = s.r16(r + 6)?;
+            if 8 + 2 * polygons > size { return Ok(true); }
+            let (mut n, mut i) = (0u64, 0u64);
+            while i < polygons { n += s.r16(r + 8 + 2 * i)?; i += 1; }
+            let from = r + 8 + 2 * polygons;
+            if 8 + 2 * polygons + 4 * n > size || n == 0 { return Ok(true); }
+            let g = guest_keep(s, 4 * polygons + 8 * n);
+            if g == 0 { return Ok(false); }
+            i = 0;
+            while i < polygons { s.w32(g + 8 * n + 4 * i, s.r16(r + 8 + 2 * i)?)?; i += 1; }
+            i = 0;
+            while i < 2 * n { s.w32(g + 4 * i, n16(s, from + 2 * i)?)?; i += 1; }
+            gdi::PolyPolygon(s, h, g, g + 8 * n, polygons)?;
+            free_guest(s, g);
+        }
+        0x521 => {
+            let n = s.r16(r + 6)?;
+            let after = 8 + round_up(n, 2);
+            if after + 4 > size { return Ok(true); }
+            gdi::TextOutA(s, h, n16(s, r + after + 2)?, n16(s, r + after)?, r + 8, n)?;
+        }
+        0xA32 => {
+            let (y, x, n, flags) = (n16(s, r + 6)?, n16(s, r + 8)?, s.r16(r + 10)?, s.r16(r + 12)?);
+            let boxed = flags & 6 != 0;
+            let from = if boxed { 22 } else { 14 };
+            if from + n > size { return Ok(true); }
+            let g = guest_keep(s, 16 + 4 * n);
+            if g == 0 { return Ok(false); }
+            let mut i = 0u64;
+            while boxed && i < 4 { s.w32(g + 4 * i, n16(s, r + 14 + 2 * i)?)?; i += 1; }
+            let steps = from + round_up(n, 2);
+            let stepped = n != 0 && steps + 2 * n <= size;
+            i = 0;
+            while stepped && i < n { s.w32(g + 16 + 4 * i, n16(s, r + steps + 2 * i)?)?; i += 1; }
+            gdi::ExtTextOutA(s, h, x, y, flags & 0x16, if boxed { g } else { 0 }, r + from, n, if stepped { g + 16 } else { 0 })?;
+            free_guest(s, g);
+        }
+        // The pictures. Those that have no bitmap in them fill with the brush.
+        0x940 | 0xB41 => {
+            let whole = function == 0x940;
+            let empty = size / 2 == (function >> 8) + 3;
+            let how = s.r32(r + 6)?;
+            let at = r + if whole { 14 } else { 18 } + if empty { 2 } else { 0 };
+            let (hh, w, y, x) = (n16(s, at)?, n16(s, at + 2)?, n16(s, at + 4)?, n16(s, at + 6)?);
+            if empty { gdi::PatBlt(s, h, x, y, w, hh, how)?; return Ok(true); }
+            let (sy, sx, sh, sw) = if whole { (i16_at(s, r + 10)?, n16(s, r + 12)?, i16_at(s, at)?, w) } else { (i16_at(s, r + 14)?, n16(s, r + 16)?, i16_at(s, r + 10)?, n16(s, r + 12)?) };
+            let bitmap = at + 8;
+            let (rows, head) = dib(s, bitmap, 0)?;
+            gdi::StretchDIBits(s, h, x, y, w, hh, sx, from_bottom(rows, sy, sh) as u64 & 0xFFFFFFFF, sw, sh as u64 & 0xFFFFFFFF, bitmap + head, bitmap, 0, how)?;
+        }
+        0xF43 => {
+            let (how, usage) = (s.r32(r + 6)?, s.r16(r + 10)?);
+            let (_, head) = dib(s, r + 28, usage)?;
+            gdi::StretchDIBits(s, h, n16(s, r + 26)?, n16(s, r + 24)?, n16(s, r + 22)?, n16(s, r + 20)?, n16(s, r + 18)?, n16(s, r + 16)?, n16(s, r + 14)?, n16(s, r + 12)?, r + 28 + head, r + 28, usage, how)?;
+        }
+        0xD33 => {
+            let usage = s.r16(r + 6)?;
+            let (_, head) = dib(s, r + 24, usage)?;
+            gdi::SetDIBitsToDevice(s, h, n16(s, r + 22)?, n16(s, r + 20)?, n16(s, r + 18)?, n16(s, r + 16)?, n16(s, r + 14)?, n16(s, r + 12)?, s.r16(r + 10)?, s.r16(r + 8)?, r + 24 + head, r + 24, usage)?;
+        }
+        // Objects.
+        0x2FA => { let o = gdi::CreatePen(s, s.r16(r + 6)?, n16(s, r + 8)?, s.r32(r + 12)?)?; placed(s, table, count, o)?; }
+        0x2FC => {
+            let o = match s.r16(r + 6)? { 1 => gdi::GetStockObject(s, 5)?, 2 => gdi::CreateHatchBrush(s, s.r16(r + 12)?, s.r32(r + 8)?)?, _ => gdi::CreateSolidBrush(s, s.r32(r + 8)?)? };
+            placed(s, table, count, o)?;
+        }
+        0x2FB => {
+            let g = guest_keep(s, 60);
+            if g == 0 { return Ok(false); }
+            s.clear(g, 60)?;
+            let mut i = 0u64;
+            while i < 5 { s.w32(g + 4 * i, n16(s, r + 6 + 2 * i)?)?; i += 1; }
+            i = 0;
+            while i < 8 { s.w8(g + 20 + i, s.r8(r + 16 + i)?)?; i += 1; }
+            i = 0;
+            while i < 31 && 24 + i < size { let c = s.r8(r + 24 + i)?; if c == 0 { break; } s.w8(g + 28 + i, c)?; i += 1; }
+            let o = gdi::CreateFontIndirectA(s, g)?;
+            free_guest(s, g);
+            placed(s, table, count, o)?;
+        }
+        0x142 => { let o = gdi::CreateDIBPatternBrushPt(s, r + 10, s.r16(r + 8)?)?; placed(s, table, count, o)?; }
+        // META_CREATEPATTERNBRUSH has a bitmap of the device it was made on: grey stands for it.
+        0x1F9 => { let o = gdi::CreateSolidBrush(s, 0x808080)?; placed(s, table, count, o)?; }
+        0x0F7 => { let o = if 10 + 4 * s.r16(r + 8)? <= size { gdi::CreatePalette(s, r + 6)? } else { gdi::CreateHalftonePalette(s, h)? }; placed(s, table, count, o)?; }
+        0x6FF => {
+            let mut b = Buffer::new(s);
+            let n = region_rects(s, r, size, &mut b)?;
+            let all = gdi::CreateRectRgn(s, 0, 0, 0, 0)?;
+            let mut i = 0u64;
+            while i < n {
+                let e = b.at + 16 * i;
+                let one = gdi::CreateRectRgn(s, peek32(e), peek32(e + 4), peek32(e + 8), peek32(e + 12))?;
+                gdi::CombineRgn(s, all, all, one, 2)?;
+                gdi::DeleteObject(s, one)?;
+                i += 1;
+            }
+            placed(s, table, count, all)?;
+        }
+        0x12D => { let o = object_at(s, table, count, s.r16(r + 6)?)?; if o != 0 { gdi::SelectObject(s, h, o)?; } }
+        0x234 => { let o = object_at(s, table, count, s.r16(r + 6)?)?; if o != 0 { gdi::SelectPalette(s, h, o, 0)?; } }
+        0x1F0 => { let i = s.r16(r + 6)?; let o = object_at(s, table, count, i)?; if o != 0 { gdi::DeleteObject(s, o)?; s.w64(table + 8 * i, 0)?; } }
+        0x12C => { let o = object_at(s, table, count, s.r16(r + 6)?)?; gdi::SelectClipRgn(s, h, o)?; }
+        0x12A | 0x12B => { let o = object_at(s, table, count, s.r16(r + 6)?)?; if o != 0 { if function == 0x12A { gdi::InvertRgn(s, h, o)?; } else { gdi::PaintRgn(s, h, o)?; } } }
+        0x228 | 0x429 => {
+            let (o, brush) = (object_at(s, table, count, s.r16(r + 6)?)?, object_at(s, table, count, s.r16(r + 8)?)?);
+            if o != 0 && brush != 0 { if function == 0x228 { gdi::FillRgn(s, h, o, brush)?; } else { gdi::FrameRgn(s, h, o, brush, n16(s, r + 12)?, n16(s, r + 10)?)?; } }
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+/// Goes over the records with the program's routine, or plays them.
+fn go<S: Sys>(s: &S, h: u64, file: u64, routine: u64, param: u64) -> Answer {
+    let o = open(s, file);
+    if o == 0 || (h != 0 && gdi::dc_of(s, h) == 0) { return fail(s, 6); }
+    let (data, size) = (peek(o + W_DATA), peek(o + W_SIZE));
+    let count = s.r16(data + 10)?;
+    let table = guest_keep(s, 8 * count + 8);
+    if table == 0 { return fail(s, 8); }
+    s.clear(table, 8 * count + 8)?;
+    // OBJ_PEN 1, OBJ_BRUSH 2 and OBJ_FONT 6: the DC gets its own back.
+    let had = if h == 0 { (0, 0, 0) } else { (gdi::GetCurrentObject(s, h, 1)?, gdi::GetCurrentObject(s, h, 2)?, gdi::GetCurrentObject(s, h, 6)?) };
+    let (mut at, mut r) = (18u64, 1u64);
+    let mut e = Ok(());
+    while at + 6 <= size {
+        let n = 2 * s.r32(data + at)?;
+        if n < 6 || at + n > size { r = 0; break; }
+        if s.r16(data + at + 4)? == 0 { break; }
+        if routine != 0 {
+            match s.call(routine, &[h, table, data + at, count, param]) { Ok(v) => r = v & 0xFFFFFFFF, Err(f) => { e = Err(f); break; } }
+        } else {
+            match play(s, h, table, count, data + at) { Ok(true) => {} Ok(false) => r = 0, Err(f) => { e = Err(f); break; } }
+        }
+        if r == 0 { break; }
+        at += n;
+    }
+    if h != 0 { gdi::SelectObject(s, h, had.0)?; gdi::SelectObject(s, h, had.1)?; gdi::SelectObject(s, h, had.2)?; }
+    let mut i = 0u64;
+    while i < count { let v = s.r64(table + 8 * i)?; if v != 0 { gdi::DeleteObject(s, v)?; } i += 1; }
+    free_guest(s, table);
+    e?;
+    Ok(r)
+}
+pub fn PlayMetaFile<S: Sys>(s: &S, h: u64, file: u64) -> Answer { if h == 0 { return fail(s, 6); } go(s, h, file, 0, 0) }
+pub fn EnumMetaFile<S: Sys>(s: &S, h: u64, file: u64, routine: u64, param: u64) -> Answer { if routine == 0 { return fail(s, 87); } go(s, h, file, routine, param) }
+pub fn PlayMetaFileRecord<S: Sys>(s: &S, h: u64, table: u64, record: u64, count: u64) -> Answer {
+    if h == 0 || gdi::dc_of(s, h) == 0 { return fail(s, 6); }
+    Ok(if play(s, h, table, count & 0xFFFFFFFF, record)? { 1 } else { 0 })
+}
+
+// To an enhanced metafile.
+
+/// Begins an enhanced record, which `end` gives its size.
+fn begin<S: Sys>(b: &mut Buffer<S>, kind: u64) -> u64 { let at = b.size; b.u32(kind); b.u32(0); at }
+fn end<S: Sys>(b: &mut Buffer<S>, at: u64) { while b.size & 3 != 0 { b.byte(0); } poke32(b.at + at + 4, b.size - at); }
+/// A record of numbers.
+fn emr<S: Sys>(b: &mut Buffer<S>, kind: u64, numbers: &[u64]) {
+    let at = begin(b, kind);
+    let mut i = 0usize;
+    while i < numbers.len() { b.u32(numbers[i] & 0xFFFFFFFF); i += 1; }
+    end(b, at);
+}
+fn bounds<S: Sys>(b: &mut Buffer<S>) { b.u32(0); b.u32(0); b.u32(0xFFFFFFFF); b.u32(0xFFFFFFFF); }
+/// The first free place of the objects, which it takes; `value` is what the place keeps. Enhanced metafiles count from 1.
+fn take(slots: u64, count: u64, top: u64, value: u64) -> u64 {
+    let mut i = 0u64;
+    while i < count && peek(slots + 8 * i) != 0 { i += 1; }
+    if i == count { return 0; }
+    poke(slots + 8 * i, value);
+    poke(top, most(peek(top), i + 1));
+    i + 1
+}
+/// EMR_STRETCHDIBITS with the `size` bytes of a packed DIB at `dib_at`.
+fn emr_picture<S: Sys>(s: &S, b: &mut Buffer<S>, dib_at: u64, size: u64, usage: u64, how: u64, from: (u64, u64, u64, u64), to: (u64, u64, u64, u64)) -> Result<(), Fault> {
+    let (_, head) = dib(s, dib_at, usage)?;
+    if head > size { return Ok(()); }
+    let p = s.span(dib_at, size, READ)?;
+    let at = begin(b, 81);
+    bounds(b);
+    let numbers = [to.0, to.1, from.0, from.1, from.2, from.3, 80, head, 80 + head, size - head, usage, how, to.2, to.3];
+    let mut i = 0usize;
+    while i < 14 { b.u32(numbers[i]); i += 1; }
+    b.bytes(p, size);
+    end(b, at);
+    Ok(())
+}
+/// One record as enhanced ones. `slots` are the objects' places, and `state` has the highest number of an object, how
+/// deep the DC's state is saved, and the origins of the window and the viewport.
+fn enhanced<S: Sys>(s: &S, b: &mut Buffer<S>, slots: u64, count: u64, state: u64, r: u64) -> Result<(), Fault> {
+    let (size, function) = (2 * s.r32(r)?, s.r16(r + 4)?);
+    match function {
+        0x01E => { poke(state + 8, peek(state + 8) + 1); emr(b, 33, &[]); }
+        0x127 => {
+            let depth = peek(state + 8);
+            let n = i16_at(s, r + 6)?;
+            // The enhanced form counts back only.
+            let back = if n < 0 { (-n) as u64 } else { (depth + 1).wrapping_sub(n as u64) };
+            if back != 0 && back <= depth { emr(b, 34, &[minus(back)]); poke(state + 8, depth - back); }
+        }
+        0x102 => emr(b, 18, &[s.r16(r + 6)?]),
+        0x103 => emr(b, 17, &[s.r16(r + 6)?]),
+        0x104 => emr(b, 20, &[s.r16(r + 6)?]),
+        0x106 => emr(b, 19, &[s.r16(r + 6)?]),
+        0x107 => emr(b, 21, &[s.r16(r + 6)?]),
+        0x12E => emr(b, 22, &[s.r16(r + 6)?]),
+        0x201 => emr(b, 25, &[s.r32(r + 6)?]),
+        0x209 => emr(b, 24, &[s.r32(r + 6)?]),
+        0x20C => emr(b, 9, &[n16(s, r + 8)?, n16(s, r + 6)?]),
+        0x20E => emr(b, 11, &[n16(s, r + 8)?, n16(s, r + 6)?]),
+        0x213 => emr(b, 54, &[n16(s, r + 8)?, n16(s, r + 6)?]),
+        0x214 => emr(b, 27, &[n16(s, r + 8)?, n16(s, r + 6)?]),
+        0x220 => emr(b, 26, &[n16(s, r + 8)?, n16(s, r + 6)?]),
+        0x20B | 0x20D | 0x20F | 0x211 => {
+            let at = state + if function == 0x20B || function == 0x20F { 16 } else { 32 };
+            let (x, y) = (i16_at(s, r + 8)?, i16_at(s, r + 6)?);
+            let (x, y) = if function >= 0x20F { (peek(at) as i64 + x, peek(at + 8) as i64 + y) } else { (x, y) };
+            poke(at, x as u64);
+            poke(at + 8, y as u64);
+            emr(b, if at == state + 16 { 10 } else { 12 }, &[x as u64, y as u64]);
+        }
+        0x410 => emr(b, 32, &[n16(s, r + 12)?, n16(s, r + 10)?, n16(s, r + 8)?, n16(s, r + 6)?]),
+        0x412 => emr(b, 31, &[n16(s, r + 12)?, n16(s, r + 10)?, n16(s, r + 8)?, n16(s, r + 6)?]),
+        0x415 | 0x416 => { let (l, t, rr, bb) = box_at(s, r + 6)?; emr(b, if function == 0x415 { 29 } else { 30 }, &[l, t, rr, bb]); }
+        0x418 | 0x41B => { let (l, t, rr, bb) = box_at(s, r + 6)?; emr(b, if function == 0x418 { 42 } else { 43 }, &[l, t, rr.wrapping_sub(1), bb.wrapping_sub(1)]); }
+        0x61C => { let (l, t, rr, bb) = box_at(s, r + 10)?; emr(b, 44, &[l, t, rr.wrapping_sub(1), bb.wrapping_sub(1), n16(s, r + 8)?, n16(s, r + 6)?]); }
+        0x817 | 0x81A | 0x830 => {
+            let (l, t, rr, bb) = box_at(s, r + 14)?;
+            emr(b, match function { 0x817 => 45, 0x81A => 47, _ => 46 }, &[l, t, rr.wrapping_sub(1), bb.wrapping_sub(1), n16(s, r + 12)?, n16(s, r + 10)?, n16(s, r + 8)?, n16(s, r + 6)?]);
+        }
+        0x41F => emr(b, 15, &[n16(s, r + 12)?, n16(s, r + 10)?, s.r32(r + 6)?]),
+        0x419 => emr(b, 53, &[n16(s, r + 12)?, n16(s, r + 10)?, s.r32(r + 6)?, 0]),
+        0x548 => emr(b, 53, &[n16(s, r + 14)?, n16(s, r + 12)?, s.r32(r + 8)?, s.r16(r + 6)?]),
+        0x324 | 0x325 => {
+            let n = s.r16(r + 6)?;
+            if 8 + 4 * n > size || n == 0 { return Ok(()); }
+            let p = s.span(r + 8, 4 * n, READ)?;
+            let at = begin(b, if function == 0x324 { 86 } else { 87 });
+            bounds(b);
+            b.u32(n);
+            b.bytes(p, 4 * n);
+            end(b, at);
+        }
+        0x538 => {
+            let polygons = s.r16(r + 6)?;
+            if 8 + 2 * polygons > size { return Ok(()); }
+            let (mut n, mut i) = (0u64, 0u64);
+            while i < polygons { n += s.r16(r + 8 + 2 * i)?; i += 1; }
+            if 8 + 2 * polygons + 4 * n > size || n == 0 { return Ok(()); }
+            let p = s.span(r + 8, 2 * polygons + 4 * n, READ)?;
+            let at = begin(b, 91);
+            bounds(b);
+            b.u32(polygons);
+            b.u32(n);
+            i = 0;
+            while i < polygons { b.u32(peek16(p + 2 * i)); i += 1; }
+            b.bytes(p + 2 * polygons, 4 * n);
+            end(b, at);
+        }
+        0x521 | 0xA32 => {
+            let long = function == 0xA32;
+            let (n, flags) = if long { (s.r16(r + 10)?, s.r16(r + 12)?) } else { (s.r16(r + 6)?, 0) };
+            let from = if !long { 8 } else if flags & 6 != 0 { 22 } else { 14 };
+            let after = from + round_up(n, 2);
+            if after + if long { 0 } else { 4 } > size { return Ok(()); }
+            let (y, x) = if long { (n16(s, r + 6)?, n16(s, r + 8)?) } else { (n16(s, r + after)?, n16(s, r + after + 2)?) };
+            let stepped = long && n != 0 && after + 2 * n <= size;
+            let p = s.span(r + from, n, READ)?;
+            let at = begin(b, 83);
+            bounds(b);
+            // GM_COMPATIBLE, and scales of 1.
+            b.u32(1); b.u32(0x3F800000); b.u32(0x3F800000);
+            b.u32(x); b.u32(y); b.u32(n); b.u32(76); b.u32(flags & 0x16);
+            let mut i = 0u64;
+            while i < 4 { b.u32(if from == 22 { n16(s, r + 14 + 2 * i)? } else { 0 }); i += 1; }
+            b.u32(if stepped { 76 + round_up(n, 4) } else { 0 });
+            b.bytes(p, n);
+            while b.size & 3 != 0 { b.byte(0); }
+            i = 0;
+            while stepped && i < n { b.u32(n16(s, r + after + 2 * i)?); i += 1; }
+            end(b, at);
+        }
+        0x61D | 0x940 | 0xB41 if function == 0x61D || size / 2 == (function >> 8) + 3 => {
+            let at = r + match function { 0x61D => 10, 0x940 => 16, _ => 20 };
+            let (hh, w, y, x) = (n16(s, at)?, n16(s, at + 2)?, n16(s, at + 4)?, n16(s, at + 6)?);
+            // A transform of 1, and no bitmap.
+            let q = begin(b, 76);
+            bounds(b);
+            let numbers = [x, y, w, hh, s.r32(r + 6)?, 0, 0, 0x3F800000, 0, 0, 0x3F800000, 0, 0, 0xFFFFFF, 0, 0, 0, 0, 0];
+            let mut i = 0usize;
+            while i < 19 { b.u32(numbers[i]); i += 1; }
+            end(b, q);
+        }
+        0x940 | 0xB41 => {
+            let whole = function == 0x940;
+            let at = r + if whole { 14 } else { 18 };
+            let (hh, w, y, x) = (n16(s, at)?, n16(s, at + 2)?, n16(s, at + 4)?, n16(s, at + 6)?);
+            let (sy, sx, sh, sw) = if whole { (i16_at(s, r + 10)?, n16(s, r + 12)?, i16_at(s, at)?, w) } else { (i16_at(s, r + 14)?, n16(s, r + 16)?, i16_at(s, r + 10)?, n16(s, r + 12)?) };
+            let (rows, _) = dib(s, at + 8, 0)?;
+            emr_picture(s, b, at + 8, r + size - (at + 8), 0, s.r32(r + 6)?, (sx, from_bottom(rows, sy, sh) as u64, sw, sh as u64), (x, y, w, hh))?;
+        }
+        0xF43 => emr_picture(s, b, r + 28, size - 28, s.r16(r + 10)?, s.r32(r + 6)?, (n16(s, r + 18)?, n16(s, r + 16)?, n16(s, r + 14)?, n16(s, r + 12)?), (n16(s, r + 26)?, n16(s, r + 24)?, n16(s, r + 22)?, n16(s, r + 20)?))?,
+        0xD33 => {
+            let (w, hh) = (n16(s, r + 18)?, n16(s, r + 16)?);
+            emr_picture(s, b, r + 24, size - 24, s.r16(r + 6)?, 0xCC0020, (n16(s, r + 14)?, n16(s, r + 12)?, w, hh), (n16(s, r + 22)?, n16(s, r + 20)?, w, hh))?;
+        }
+        0x2FA => { let i = take(slots, count, state, 1); if i != 0 { emr(b, 38, &[i, s.r16(r + 6)?, n16(s, r + 8)?, 0, s.r32(r + 12)?]); } }
+        0x2FC => { let i = take(slots, count, state, 1); if i != 0 { emr(b, 39, &[i, s.r16(r + 6)?, s.r32(r + 8)?, s.r16(r + 12)?]); } }
+        0x1F9 => { let i = take(slots, count, state, 1); if i != 0 { emr(b, 39, &[i, 0, 0x808080, 0]); } }
+        0x2FB => {
+            let i = take(slots, count, state, 1);
+            if i == 0 { return Ok(()); }
+            let q = begin(b, 82);
+            b.u32(i);
+            let mut k = 0u64;
+            while k < 5 { b.u32(n16(s, r + 6 + 2 * k)?); k += 1; }
+            k = 0;
+            while k < 8 { b.byte(s.r8(r + 16 + k)?); k += 1; }
+            let mut n = 0u64;
+            while n < 31 && 24 + n < size && s.r8(r + 24 + n)? != 0 { n += 1; }
+            let (w, _) = text::widen(s, text::ANSI, s.span(r + 24, n, READ)?, n);
+            b.wide(w.first(31));
+            // The rest of EXTLOGFONTW, 320 bytes.
+            while b.size - q < 12 + 320 { b.byte(0); }
+            end(b, q);
+        }
+        0x142 => {
+            let i = take(slots, count, state, 1);
+            let usage = s.r16(r + 8)?;
+            let (_, head) = dib(s, r + 10, usage)?;
+            if i == 0 || 10 + head > size { return Ok(()); }
+            let p = s.span(r + 10, size - 10, READ)?;
+            let q = begin(b, 94);
+            b.u32(i); b.u32(usage); b.u32(32); b.u32(head); b.u32(32 + head); b.u32(size - 10 - head);
+            b.bytes(p, size - 10);
+            end(b, q);
+        }
+        // A palette, which has a place and isn't used, and a region, whose place keeps where its record is.
+        0x0F7 => { take(slots, count, state, 2); }
+        0x6FF => { take(slots, count, state, r); }
+        0x12D => { let i = s.r16(r + 6)?; if i < count && peek(slots + 8 * i) == 1 { emr(b, 37, &[i + 1]); } }
+        0x1F0 => { let i = s.r16(r + 6)?; if i < count && peek(slots + 8 * i) != 0 { if peek(slots + 8 * i) == 1 { emr(b, 40, &[i + 1]); } poke(slots + 8 * i, 0); } }
+        0x12C => {
+            let i = s.r16(r + 6)?;
+            let from = if i < count { peek(slots + 8 * i) } else { 0 };
+            if from <= 2 { emr(b, 75, &[0, 5]); return Ok(()); }
+            let mut rects = Buffer::new(s);
+            let n = region_rects(s, from, 2 * s.r32(from)?, &mut rects)?;
+            let q = begin(b, 75);
+            // RGN_COPY, then RGNDATA: its header's size, the kind, how many, their size, and the whole's rectangle.
+            b.u32(32 + 16 * n); b.u32(5); b.u32(32); b.u32(1); b.u32(n); b.u32(16 * n);
+            let mut k = 0u64;
+            while k < 4 { b.u32(n16(s, from + 20 + 2 * k)?); k += 1; }
+            b.bytes(rects.at, 16 * n);
+            end(b, q);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+/// SetWinMetaFileBits: METAFILEPICT says the mode of mapping 0 and the size 4 and 8, in hundredths of a millimetre for
+/// MM_ISOTROPIC and MM_ANISOTROPIC, or below 0 only how wide it is to how high, and in the mode's units for the others;
+/// without one the picture is as large as the device. Partial: what a record of a region fills is left out.
+pub fn SetWinMetaFileBits<S: Sys>(s: &S, size: u64, at: u64, _like: u64, picture: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    let n = if size < 24 { 0 } else { measured(s.span(at, size, READ)?, size) };
+    if n == 0 { return fail(s, 13); }
+    let (mode, x, y) = if picture == 0 { (8, 0, 0) } else { (s.r32(picture)?, signed32(s.r32(picture + 4)?) as i64, signed32(s.r32(picture + 8)?) as i64) };
+    if mode < 1 || mode > 8 { return fail(s, 87); }
+    let (sw, sh, mw, mh) = metafile::screen(s)?;
+    let (sw, sh, mw, mh) = (sw as i64, sh as i64, mw as i64, mh as i64);
+    let (ax, ay) = (if x < 0 { -x } else { x }, if y < 0 { -y } else { y });
+    let (mut w, mut h) = match mode {
+        1 => (ax * 100 * mw / sw, ay * 100 * mh / sh),
+        2 => (10 * ax, 10 * ay), 3 => (ax, ay), 4 => (ax * 254 / 10, ay * 254 / 10), 5 => (ax * 254 / 100, ay * 254 / 100), 6 => (ax * 2540 / 1440, ay * 2540 / 1440),
+        _ => (if x > 0 { x } else { 0 }, if y > 0 { y } else { 0 }),
+    };
+    if w == 0 || h == 0 {
+        w = 100 * mw;
+        h = 100 * mh;
+        if ax != 0 && ay != 0 { if w * ay / ax <= h { h = w * ay / ax; } else { w = h * ax / ay; } }
+    }
+    let (pw, ph) = (w * sw / (100 * mw), h * sh / (100 * mh));
+    let (pw, ph) = (if pw < 1 { 1 } else { pw }, if ph < 1 { 1 } else { ph });
+    let mut b = Buffer::new(s);
+    b.reserve(108);
+    fill(b.at, 0, 108);
+    b.size = 108;
+    emr(&mut b, 17, &[if mode == 7 { 8 } else { mode }]);
+    if mode >= 7 {
+        emr(&mut b, 11, &[pw as u64, ph as u64]);
+        emr(&mut b, 9, &[pw as u64, ph as u64]);
+    }
+    let count = s.r16(at + 10)?;
+    let slots = scratch(s, 8 * count + 8);
+    fill(slots, 0, 8 * count + 8);
+    let state = scratch(s, 48);
+    fill(state, 0, 48);
+    let mut from = 18u64;
+    while from + 6 <= n {
+        let long = 2 * s.r32(at + from)?;
+        if long < 6 || from + long > n || s.r16(at + from + 4)? == 0 { break; }
+        enhanced(s, &mut b, slots, count, state, at + from)?;
+        from += long;
+    }
+    // EMR_EOF: no palette, 16 the place of its entries, and its own size again.
+    emr(&mut b, 14, &[0, 16, 20]);
+    let (mut records, mut k) = (1u64, 108u64);
+    while k < b.size { records += 1; k += peek32(b.at + k + 4); }
+    let p = b.at;
+    let numbers = [1, 108, 0, 0, pw as u64 - 1, ph as u64 - 1, 0, 0, w as u64, h as u64, 0x464D4520, 0x10000, b.size, records, peek(state) + 1, 0, 0, 0,
+        sw as u64, sh as u64, mw as u64, mh as u64, 0, 0, 0, 1000 * mw as u64, 1000 * mh as u64];
+    let mut i = 0usize;
+    while i < 27 { poke32(p + 4 * i as u64, numbers[i]); i += 1; }
+    crate::metafile::from_bytes(s, b.at, b.size)
+}
+
+// From an enhanced metafile.
+
+fn place<S: Sys>(s: &S, p: u64, at: u64) -> Result<(i64, i64), Fault> { Ok(point(p, signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64)) }
+/// A shape's box: its far corner is inside of it in the enhanced form.
+fn place_box<S: Sys>(s: &S, p: u64, at: u64) -> Result<(i64, i64, i64, i64), Fault> {
+    let (a, b) = place(s, p, at)?;
+    let (c, d) = point(p, signed32(s.r32(at + 8)?) as i64 + 1, signed32(s.r32(at + 12)?) as i64 + 1);
+    Ok((a, b, c, d))
+}
+fn place_size<S: Sys>(s: &S, p: u64, at: u64, size: u64) -> Result<(i64, i64, i64, i64), Fault> {
+    let (x, y) = (signed32(s.r32(at)?) as i64, signed32(s.r32(at + 4)?) as i64);
+    let (a, b) = point(p, x, y);
+    let (c, d) = point(p, x + signed32(s.r32(size)?) as i64, y + signed32(s.r32(size + 4)?) as i64);
+    Ok((a, b, c - a, d - b))
+}
+/// The points of an enhanced record, mapped, as pairs of i64 in scratch space.
+fn mapped<S: Sys>(s: &S, p: u64, at: u64, n: u64, small: bool) -> Answer {
+    let to = scratch(s, 16 * n + 16);
+    let mut i = 0u64;
+    while i < n {
+        let (x, y) = if small { point(p, i16_at(s, at + 4 * i)?, i16_at(s, at + 4 * i + 2)?) } else { place(s, p, at + 8 * i)? };
+        poke(to + 16 * i, x as u64);
+        poke(to + 16 * i + 8, y as u64);
+        i += 1;
+    }
+    Ok(to)
+}
+/// META_POLYGON or META_POLYLINE of mapped points.
+fn put_points<S: Sys>(b: &mut Buffer<S>, function: u64, at: u64, n: u64) {
+    if n == 0 || n > 0x7FFF { return; }
+    b.u32(4 + 2 * n);
+    b.unit(function);
+    b.unit(n);
+    let mut i = 0u64;
+    while i < 2 * n { b.unit(short(peek(at + 8 * i) as i64)); i += 1; }
+}
+/// A curve's points as a line's, 16 parts for each: the points are the first, then three for each curve.
+fn flat<S: Sys>(s: &S, at: u64, n: u64) -> (u64, u64) {
+    let curves = (n - 1) / 3;
+    let to = scratch(s, 16 * (16 * curves + 1));
+    copy(to, at, 16);
+    let (mut k, mut count) = (0u64, 1u64);
+    while k < curves {
+        let c = at + 48 * k;
+        let mut i = 1u64;
+        while i <= 16 {
+            let t = i as f64 / 16.0;
+            let u = 1.0 - t;
+            let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            let mut axis = 0u64;
+            while axis < 16 {
+                let v = w0 * (peek(c + axis) as i64) as f64 + w1 * (peek(c + 16 + axis) as i64) as f64 + w2 * (peek(c + 32 + axis) as i64) as f64 + w3 * (peek(c + 48 + axis) as i64) as f64;
+                poke(to + 16 * count + axis, metafile::whole(v) as u64);
+                axis += 8;
+            }
+            count += 1;
+            i += 1;
+        }
+        k += 1;
+    }
+    (to, count)
+}
+// What the conversion keeps: the places taken, for each handle and for each of 32 stock objects its place + 1, how many
+// places there were at most, and the position.
+const C_TOP: u64 = 0;
+const C_X: u64 = 8;
+const C_Y: u64 = 16;
+const C_COUNT: u64 = 24;
+const C_STOCK: u64 = 32;
+const C_HANDLES: u64 = 288;
+
+/// The first free place; the enhanced handle `i`, or stock object if `stock`, is there from now on.
+fn new_place(c: u64, i: u64, stock: bool) {
+    let (n, slots) = (peek(c + C_COUNT), c + C_HANDLES + 8 * peek(c + C_COUNT));
+    let mut k = 0u64;
+    while peek(slots + 8 * k) != 0 { k += 1; }
+    poke(slots + 8 * k, 1);
+    poke(c + C_TOP, most(peek(c + C_TOP), k + 1));
+    if stock { poke(c + C_STOCK + 8 * (i & 31), k + 1); } else if i < n { poke(c + C_HANDLES + 8 * i, k + 1); }
+}
+/// Takes a handle's place away, with a record for that.
+fn drop_place<S: Sys>(b: &mut Buffer<S>, c: u64, i: u64) {
+    let n = peek(c + C_COUNT);
+    if i >= n || peek(c + C_HANDLES + 8 * i) == 0 { return; }
+    let k = peek(c + C_HANDLES + 8 * i) - 1;
+    poke(c + C_HANDLES + 8 * i, 0);
+    poke(c + C_HANDLES + 8 * n + 8 * k, 0);
+    put(b, 0x1F0, &[k]);
+}
+fn put_font<S: Sys>(s: &S, b: &mut Buffer<S>, height: i64, width: i64, log: u64) {
+    let mut n = 0u64;
+    while n < 31 && peek16(log + 28 + 2 * n) != 0 { n += 1; }
+    let (face, size, _) = text::narrow(s, text::ANSI, Wide { at: log + 28, count: n }, 63);
+    let size = least(size, 31);
+    b.u32(12 + (size + 2) / 2);
+    b.unit(0x2FB);
+    b.unit(short(height)); b.unit(short(width)); b.unit(peek32(log + 8)); b.unit(peek32(log + 12)); b.unit(peek32(log + 16));
+    b.bytes(log + 20, 8);
+    b.bytes(face, size);
+    b.byte(0);
+    if size & 1 == 0 { b.byte(0); }
+}
+/// Makes a stock object, which the Windows format has no records for, where it has no place yet, and selects it.
+fn put_stock<S: Sys>(s: &S, b: &mut Buffer<S>, p: u64, c: u64, i: u64) {
+    if i > 17 || i == 9 || i == 15 { return; }
+    if peek(c + C_STOCK + 8 * i) == 0 {
+        // The brushes 0 to 5 with BS_NULL last, the pens 6 to 8 with PS_NULL last, and the fonts.
+        let grey = [0xFFFFFFu64, 0xC0C0C0, 0x808080, 0x404040, 0, 0, 0xFFFFFF, 0, 0];
+        if i < 6 { put(b, 0x2FC, &[if i == 5 { 1 } else { 0 }, grey[i as usize], grey[i as usize] >> 16, 0]); }
+        else if i < 9 { put(b, 0x2FA, &[if i == 8 { 5 } else { 0 }, 0, 0, grey[i as usize], grey[i as usize] >> 16]); }
+        else {
+            let log = scratch(s, 92);
+            fill(log, 0, 92);
+            poke32(log + 16, 400);
+            let face = crate::own::ascii(s, if i == 10 || i == 11 || i == 16 { b"Courier New" } else { b"Tahoma" });
+            copy(log + 28, face.at, 2 * face.count);
+            put_font(s, b, -length_of(p, 13, true), 0, log);
+        }
+        new_place(c, i, true);
+    }
+    put(b, 0x12D, &[peek(c + C_STOCK + 8 * i) - 1]);
+}
+/// The bytes of a picture's header and bits, one after the other, and META_STRETCHDIB for them.
+fn put_dib<S: Sys>(s: &S, b: &mut Buffer<S>, r: u64, size: u64, parts: (u64, u64, u64, u64), usage: u64, how: u64, from: (i64, i64, i64, i64), to: (i64, i64, i64, i64)) -> Result<(), Fault> {
+    let (info, head, bits, n) = parts;
+    if head == 0 || info + head > size || bits + n > size { return Ok(()); }
+    let (one, two) = (s.span(r + info, head, READ)?, s.span(r + bits, n, READ)?);
+    put_picture(b, how, usage, from, to, head + n);
+    b.bytes(one, head);
+    b.bytes(two, n);
+    if (head + n) & 1 != 0 { b.byte(0); }
+    Ok(())
+}
+/// One enhanced record as Windows-format ones; `p` maps its units to the new metafile's.
+fn plain<S: Sys>(s: &S, b: &mut Buffer<S>, p: u64, c: u64, r: u64) -> Result<(), Fault> {
+    let (kind, size) = (s.r32(r)?, s.r32(r + 4)?);
+    match kind {
+        2..=6 | 85..=89 => {
+            let small = kind > 80;
+            let n = s.r32(r + 24)?;
+            if 28 + n * (if small { 4 } else { 8 }) > size || n == 0 { return Ok(()); }
+            let which = if small { kind - 83 } else { kind };
+            let mut points = mapped(s, p, r + 28, n, small)?;
+            let mut count = n;
+            // Those that go on from the position have it first.
+            if which == 5 || which == 6 {
+                let more = scratch(s, 16 * n + 16);
+                poke(more, peek(c + C_X));
+                poke(more + 8, peek(c + C_Y));
+                copy(more + 16, points, 16 * n);
+                points = more;
+                count += 1;
+            }
+            let (at, m) = if which == 2 || which == 5 { flat(s, points, count) } else { (points, count) };
+            put_points(b, if which == 3 { 0x324 } else { 0x325 }, at, m);
+            if which == 5 || which == 6 {
+                let last = points + 16 * (count - 1);
+                poke(c + C_X, peek(last));
+                poke(c + C_Y, peek(last + 8));
+                put(b, 0x214, &[short(peek(last + 8) as i64), short(peek(last) as i64)]);
+            }
+        }
+        7 | 8 | 90 | 91 => {
+            let small = kind > 80;
+            let (count, n) = (s.r32(r + 24)?, s.r32(r + 28)?);
+            if 32 + 4 * count + n * (if small { 4 } else { 8 }) > size || n == 0 { return Ok(()); }
+            let points = mapped(s, p, r + 32 + 4 * count, n, small)?;
+            let (mut i, mut done) = (0u64, 0u64);
+            if kind == 7 || kind == 90 {
+                while i < count { let k = s.r32(r + 32 + 4 * i)?; if done + k > n { break; } put_points(b, 0x325, points + 16 * done, k); done += k; i += 1; }
+                return Ok(());
+            }
+            while i < count { done += s.r32(r + 32 + 4 * i)?; i += 1; }
+            if done != n || n > 0x7FFF || count > 0x7FFF { return Ok(()); }
+            b.u32(4 + count + 2 * n);
+            b.unit(0x538);
+            b.unit(count);
+            i = 0;
+            while i < count { b.unit(s.r32(r + 32 + 4 * i)?); i += 1; }
+            i = 0;
+            while i < 2 * n { b.unit(short(peek(points + 8 * i) as i64)); i += 1; }
+        }
+        // The mapping is in `p`, and so in every number that is written.
+        9..=12 | 17 | 31 | 32 | 35 | 36 => { metafile::play(s, p, 0, 0, 0, r)?; }
+        33 => { metafile::play(s, p, 0, 0, 0, r)?; put(b, 0x01E, &[]); }
+        34 => { metafile::play(s, p, 0, 0, 0, r)?; put(b, 0x127, &[s.r32(r + 8)?]); }
+        15 => { let (x, y) = place(s, p, r + 8)?; let v = s.r32(r + 16)?; put(b, 0x41F, &[low(v), high(v), short(y), short(x)]); }
+        18 => put(b, 0x102, &[s.r32(r + 8)?]),
+        19 => put(b, 0x106, &[s.r32(r + 8)?]),
+        20 => put(b, 0x104, &[s.r32(r + 8)?]),
+        21 => put(b, 0x107, &[s.r32(r + 8)?]),
+        22 => put(b, 0x12E, &[s.r32(r + 8)?]),
+        24 | 25 => { let v = s.r32(r + 8)?; put(b, if kind == 24 { 0x209 } else { 0x201 }, &[low(v), high(v)]); }
+        27 | 54 => {
+            let (x, y) = place(s, p, r + 8)?;
+            poke(c + C_X, x as u64);
+            poke(c + C_Y, y as u64);
+            put(b, if kind == 27 { 0x214 } else { 0x213 }, &[short(y), short(x)]);
+        }
+        29 | 30 => { let ((l, t), (rr, bb)) = (place(s, p, r + 8)?, place(s, p, r + 16)?); put(b, if kind == 29 { 0x415 } else { 0x416 }, &[short(bb), short(rr), short(t), short(l)]); }
+        37 => {
+            let i = s.r32(r + 8)?;
+            if i & 0x80000000 != 0 { put_stock(s, b, p, c, i & 0x7FFFFFFF); return Ok(()); }
+            if i < peek(c + C_COUNT) && peek(c + C_HANDLES + 8 * i) != 0 { put(b, 0x12D, &[peek(c + C_HANDLES + 8 * i) - 1]); }
+        }
+        40 => { let i = s.r32(r + 8)?; drop_place(b, c, i); }
+        38 | 95 => {
+            let i = s.r32(r + 8)?;
+            let (style, width, color) = if kind == 38 { (s.r32(r + 12)?, s.r32(r + 16)?, s.r32(r + 24)?) } else { (s.r32(r + 28)?, s.r32(r + 32)?, s.r32(r + 40)?) };
+            let w = if kind == 95 && style & 0x10000 == 0 { 0 } else { length_of(p, signed32(width) as i64, false) };
+            drop_place(b, c, i);
+            put(b, 0x2FA, &[if style & 15 > 6 { 0 } else { style & 15 }, short(w), 0, low(color), high(color)]);
+            new_place(c, i, false);
+        }
+        39 => {
+            let (i, color) = (s.r32(r + 8)?, s.r32(r + 16)?);
+            drop_place(b, c, i);
+            put(b, 0x2FC, &[s.r32(r + 12)?, low(color), high(color), s.r32(r + 20)?]);
+            new_place(c, i, false);
+        }
+        93 | 94 => {
+            let (i, usage, info, head, bits, n) = (s.r32(r + 8)?, s.r32(r + 12)?, s.r32(r + 16)?, s.r32(r + 20)?, s.r32(r + 24)?, s.r32(r + 28)?);
+            drop_place(b, c, i);
+            if head == 0 || info + head > size || bits + n > size { put(b, 0x2FC, &[0, 0x8080, 0x80, 0]); }
+            else {
+                let (one, two) = (s.span(r + info, head, READ)?, s.span(r + bits, n, READ)?);
+                b.u32(5 + (head + n + 1) / 2);
+                b.unit(0x142);
+                // BS_DIBPATTERNPT
+                b.unit(6);
+                b.unit(usage);
+                b.bytes(one, head);
+                b.bytes(two, n);
+                if (head + n) & 1 != 0 { b.byte(0); }
+            }
+            new_place(c, i, false);
+        }
+        82 => {
+            let i = s.r32(r + 8)?;
+            let log = scratch(s, 92);
+            copy(log, s.span(r + 12, 92, READ)?, 92);
+            let height = signed32(peek32(log)) as i64;
+            let tall = length_of(p, if height < 0 { -height } else { height }, true);
+            drop_place(b, c, i);
+            put_font(s, b, if height < 0 { -tall } else { tall }, length_of(p, signed32(peek32(log + 4)) as i64, false), log);
+            new_place(c, i, false);
+        }
+        42 | 43 => { let (l, t, rr, bb) = place_box(s, p, r + 8)?; put(b, if kind == 42 { 0x418 } else { 0x41B }, &[short(bb), short(rr), short(t), short(l)]); }
+        44 => {
+            let (l, t, rr, bb) = place_box(s, p, r + 8)?;
+            let (w, h) = (length_of(p, signed32(s.r32(r + 24)?) as i64, false), length_of(p, signed32(s.r32(r + 28)?) as i64, true));
+            put(b, 0x61C, &[short(h), short(w), short(bb), short(rr), short(t), short(l)]);
+        }
+        45 | 46 | 47 | 55 => {
+            let ((l, t, rr, bb), (x0, y0), (x1, y1)) = (place_box(s, p, r + 8)?, place(s, p, r + 24)?, place(s, p, r + 32)?);
+            put(b, match kind { 46 => 0x830, 47 => 0x81A, _ => 0x817 }, &[short(y1), short(x1), short(y0), short(x0), short(bb), short(rr), short(t), short(l)]);
+        }
+        53 => { let (x, y) = place(s, p, r + 8)?; let v = s.r32(r + 16)?; put(b, 0x548, &[s.r32(r + 20)?, low(v), high(v), short(y), short(x)]); }
+        76 | 77 | 114 | 116 => {
+            let to = place_size(s, p, r + 24, r + 32)?;
+            let how = if kind < 100 { s.r32(r + 40)? } else { 0xCC0020 };
+            let (info, head, bits, n) = (s.r32(r + 84)?, s.r32(r + 88)?, s.r32(r + 92)?, s.r32(r + 96)?);
+            if head == 0 { if kind < 100 { put(b, 0x61D, &[low(how), high(how), short(to.3), short(to.2), short(to.1), short(to.0)]); } return Ok(()); }
+            if info + head > size { return Ok(()); }
+            let (sw, sh) = if kind == 76 { (s.r32(r + 32)?, s.r32(r + 36)?) } else { (s.r32(r + 100)?, s.r32(r + 104)?) };
+            let (sx, sy, sw, sh) = (signed32(s.r32(r + 44)?) as i64, signed32(s.r32(r + 48)?) as i64, signed32(sw) as i64, signed32(sh) as i64);
+            let rows = signed32(s.r32(r + info + 8)?) as i64;
+            put_dib(s, b, r, size, (info, head, bits, n), s.r32(r + 80)?, how, (sx, from_bottom(rows, sy, sh), sw, sh), to)?;
+        }
+        80 | 81 => {
+            let to = place_size(s, p, r + 24, if kind == 81 { r + 72 } else { r + 40 })?;
+            let from = (signed32(s.r32(r + 32)?) as i64, signed32(s.r32(r + 36)?) as i64, signed32(s.r32(r + 40)?) as i64, signed32(s.r32(r + 44)?) as i64);
+            put_dib(s, b, r, size, (s.r32(r + 48)?, s.r32(r + 52)?, s.r32(r + 56)?, s.r32(r + 60)?), s.r32(r + 64)?, if kind == 81 { s.r32(r + 68)? } else { 0xCC0020 }, from, to)?;
+        }
+        // Partial: of a region only the rectangle around it. Its numbers are in the reference device's pixels.
+        75 => {
+            let (n, mode) = (s.r32(r + 8)?, s.r32(r + 12)?);
+            if n < 32 || mode == 5 { put(b, 0x12C, &[0xFFFF]); }
+            if n < 32 || (mode != 5 && mode != 1) { return Ok(()); }
+            let q = p + metafile::P_BASE;
+            let (l, t) = metafile::applied(q, signed32(s.r32(r + 32)?) as i64 as f64, signed32(s.r32(r + 36)?) as i64 as f64);
+            let (rr, bb) = metafile::applied(q, signed32(s.r32(r + 40)?) as i64 as f64, signed32(s.r32(r + 44)?) as i64 as f64);
+            put(b, 0x416, &[short(metafile::whole(bb)), short(metafile::whole(rr)), short(metafile::whole(t)), short(metafile::whole(l))]);
+        }
+        83 | 84 => {
+            let (x, y) = place(s, p, r + 36)?;
+            let (n, from, flags, steps) = (s.r32(r + 44)?, s.r32(r + 48)?, s.r32(r + 52)?, s.r32(r + 72)?);
+            // Text by the numbers of its glyphs, ETO_GLYPH_INDEX, has no form in the other format.
+            if from + n * (if kind == 84 { 2 } else { 1 }) > size || n > 0x7FFF || flags & 0x10 != 0 { return Ok(()); }
+            let (at, m) = if kind == 84 { let q = s.span(r + from, 2 * n, READ)?; let (at, m, _) = text::narrow(s, text::ANSI, Wide { at: q, count: n }, 63); (at, m) } else { (s.span(r + from, n, READ)?, n) };
+            let boxed = flags & 6 != 0;
+            // The steps are for characters of one byte.
+            let stepped = steps != 0 && m == n && steps + 4 * n <= size && flags & 0x2000 == 0;
+            b.u32(7 + if boxed { 4 } else { 0 } + (m + 1) / 2 + if stepped { n } else { 0 });
+            b.unit(0xA32);
+            b.unit(short(y)); b.unit(short(x)); b.unit(m); b.unit(flags & 6);
+            if boxed { let ((l, t), (rr, bb)) = (place(s, p, r + 56)?, place(s, p, r + 64)?); b.unit(short(l)); b.unit(short(t)); b.unit(short(rr)); b.unit(short(bb)); }
+            b.bytes(at, m);
+            if m & 1 != 0 { b.byte(0); }
+            let mut i = 0u64;
+            while stepped && i < n { b.unit(short(length_of(p, signed32(s.r32(r + steps + 4 * i)?) as i64, false))); i += 1; }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+/// GetWinMetaFileBits: the picture's frame becomes the window, in hundredths of a millimetre for MM_ISOTROPIC and
+/// MM_ANISOTROPIC, or fewer if 16 bits don't hold them, and in the mode's own units for the others. Partial: curves are
+/// lines, a region is the rectangle around it, and paths and mixed pictures lose what the format has no records for.
+pub fn GetWinMetaFileBits<S: Sys>(s: &S, h: u64, room: u64, to: u64, mode: u64, _like: u64) -> Answer {
+    let o = metafile::open(s, h);
+    if o == 0 { return fail(s, 6); }
+    let mode = mode & 0xFFFFFFFF;
+    if mode < 1 || mode > 8 { return fail(s, 87); }
+    let (data, size) = (peek(o + metafile::E_DATA), peek(o + metafile::E_SIZE));
+    let (w, hh) = (signed32(s.r32(data + 32)?).wrapping_sub(signed32(s.r32(data + 24)?)) as i64, signed32(s.r32(data + 36)?).wrapping_sub(signed32(s.r32(data + 28)?)) as i64);
+    let (w, hh) = (if w < 1 { 1 } else { w }, if hh < 1 { 1 } else { hh });
+    let (sw, sh, mw, mh) = metafile::screen(s)?;
+    let (x, y) = match mode {
+        1 => (w * sw as i64 / (100 * mw as i64), hh * sh as i64 / (100 * mh as i64)),
+        2 => (w / 10, -hh / 10), 3 => (w, -hh), 4 => (w * 10 / 254, -hh * 10 / 254), 5 => (w * 100 / 254, -hh * 100 / 254), 6 => (w * 1440 / 2540, -hh * 1440 / 2540),
+        _ => { let part = (if w > hh { w } else { hh }) / 32767 + 1; (w / part, hh / part) }
+    };
+    let (x, y) = (if x == 0 { 1 } else { x }, if y == 0 { 1 } else { y });
+    let g = guest_keep(s, 16);
+    if g == 0 { return fail(s, 8); }
+    s.w64(g, 0)?;
+    s.w32(g + 8, x as u64 & 0xFFFFFFFF)?;
+    s.w32(g + 12, y as u64 & 0xFFFFFFFF)?;
+    let p = metafile::start(s, data, g)?;
+    poke(p + metafile::P_BEFORE, data);
+    free_guest(s, g);
+    let mut b = Buffer::new(s);
+    header(&mut b);
+    put(&mut b, 0x103, &[mode]);
+    if mode >= 7 { put(&mut b, 0x20B, &[0, 0]); put(&mut b, 0x20C, &[short(y), short(x)]); }
+    let count = most(s.r16(data + 56)?, 1);
+    let bytes = C_HANDLES + 8 * count + 8 * (count + 64);
+    let c = scratch(s, bytes);
+    fill(c, 0, bytes);
+    poke(c + C_COUNT, count);
+    let mut at = 0u64;
+    let mut e = Ok(());
+    while at + 8 <= size {
+        let (kind, n) = (s.r32(data + at)?, s.r32(data + at + 4)?);
+        if n < 8 || at + n > size || kind == 14 { break; }
+        if kind != 1 { if let Err(f) = plain(s, &mut b, p, c, data + at) { e = Err(f); break; } }
+        at += n;
+    }
+    give_back(p);
+    e?;
+    finished(&mut b, peek(c + C_TOP));
+    if to == 0 { return Ok(b.size); }
+    if room & 0xFFFFFFFF < b.size { return fail(s, 122); }
+    s.give(to, b.at, b.size)?;
+    Ok(b.size)
+}

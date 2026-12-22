@@ -1,0 +1,403 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Compound files, [MS-CFB]: a tree of storages and streams in the runtime's memory, how it is read from the bytes
+//! of a file, and how it is written as one. The whole of a file is read and written at once.
+
+use crate::own::{Wide, copy, fill, give_back, keep, keep_wide};
+use crate::state::*;
+
+// A storage or a stream.
+pub const N_KIND: u64 = 0;
+pub const N_PARENT: u64 = 8;
+pub const N_NEXT: u64 = 16;
+pub const N_CHILD: u64 = 24;
+pub const N_NAME: u64 = 32;
+pub const N_UNITS: u64 = 40;
+pub const N_CLASS: u64 = 48;
+pub const N_BITS: u64 = 64;
+pub const N_MADE: u64 = 72;
+pub const N_CHANGED: u64 = 80;
+pub const N_DATA: u64 = 88;
+pub const N_SIZE: u64 = 96;
+pub const N_ROOM: u64 = 104;
+/// The tree, and each object on the node.
+pub const N_USERS: u64 = 112;
+/// How many objects have it open.
+pub const N_OPEN: u64 = 120;
+/// It is no longer in a tree.
+pub const N_DEAD: u64 = 128;
+// For writing: its number in the directory, its first sector, and its neighbours there.
+const N_NUMBER: u64 = 136;
+const N_START: u64 = 144;
+const N_LEFT: u64 = 152;
+const N_RIGHT: u64 = 160;
+const N_ALL: u64 = 168;
+
+pub const STORAGE: u64 = 1;
+pub const STREAM: u64 = 2;
+pub const ROOT: u64 = 5;
+
+const FREE: u64 = 0xFFFFFFFF;
+const END: u64 = 0xFFFFFFFE;
+const FAT: u64 = 0xFFFFFFFD;
+const DIFAT: u64 = 0xFFFFFFFC;
+const SIGNATURE: u64 = 0xE11AB1A1E011CFD0;
+
+pub fn name(n: u64) -> Wide { Wide { at: peek(n + N_NAME), count: peek(n + N_UNITS) } }
+pub fn new_node(kind: u64, w: Wide) -> u64 {
+    let n = keep(N_ALL);
+    let k = keep_wide(w);
+    poke(n + N_KIND, kind);
+    poke(n + N_NAME, k.at);
+    poke(n + N_UNITS, w.count);
+    poke(n + N_USERS, 1);
+    n
+}
+/// One user less; the last frees it. Its children go before.
+pub fn let_go(n: u64) {
+    let users = peek(n + N_USERS) - 1;
+    poke(n + N_USERS, users);
+    if users != 0 { return; }
+    if peek(n + N_NAME) != 0 { give_back(peek(n + N_NAME)); }
+    if peek(n + N_DATA) != 0 { give_back(peek(n + N_DATA)); }
+    give_back(n);
+}
+/// Ends a node that is in no tree any more, with all under it.
+pub fn end(n: u64) { empty(n); poke(n + N_DEAD, 1); poke(n + N_PARENT, 0); let_go(n); }
+pub fn empty(n: u64) {
+    let mut c = peek(n + N_CHILD);
+    poke(n + N_CHILD, 0);
+    while c != 0 { let next = peek(c + N_NEXT); end(c); c = next; }
+}
+/// The order of names in a directory: a shorter one is less, and then by units in capitals.
+pub fn order(a: Wide, b: Wide) -> i64 {
+    if a.count != b.count { return if a.count < b.count { -1 } else { 1 }; }
+    for i in 0..a.count { let (x, y) = (crate::text::upper(a.get(i)), crate::text::upper(b.get(i))); if x != y { return if x < y { -1 } else { 1 }; } }
+    0
+}
+pub fn child(n: u64, w: Wide) -> u64 {
+    let mut c = peek(n + N_CHILD);
+    while c != 0 && order(name(c), w) != 0 { c = peek(c + N_NEXT); }
+    c
+}
+pub fn attach(parent: u64, n: u64) {
+    let (mut before, mut c) = (0u64, peek(parent + N_CHILD));
+    while c != 0 && order(name(c), name(n)) < 0 { before = c; c = peek(c + N_NEXT); }
+    poke(n + N_NEXT, c);
+    poke(n + N_PARENT, parent);
+    if before == 0 { poke(parent + N_CHILD, n); } else { poke(before + N_NEXT, n); }
+}
+/// Takes a node out of its parent's list; it is still there.
+pub fn detach(n: u64) {
+    let parent = peek(n + N_PARENT);
+    if parent == 0 { return; }
+    let (mut before, mut c) = (0u64, peek(parent + N_CHILD));
+    while c != 0 && c != n { before = c; c = peek(c + N_NEXT); }
+    if c == 0 { return; }
+    if before == 0 { poke(parent + N_CHILD, peek(n + N_NEXT)); } else { poke(before + N_NEXT, peek(n + N_NEXT)); }
+    poke(n + N_NEXT, 0);
+    poke(n + N_PARENT, 0);
+}
+/// Makes a stream's data this long, with zeros in what is new. False if that is too much.
+pub fn resize(n: u64, size: u64) -> bool {
+    let old = peek(n + N_SIZE);
+    if size > 0x7FFFFFFF { return false; }
+    if size > peek(n + N_ROOM) {
+        let more = if old == 0 { size } else { most(size, old + old / 2) };
+        let p = keep(more);
+        if p == 0 { return false; }
+        copy(p, peek(n + N_DATA), old);
+        if peek(n + N_DATA) != 0 { give_back(peek(n + N_DATA)); }
+        poke(n + N_DATA, p);
+        poke(n + N_ROOM, more);
+    } else if size > old { fill(peek(n + N_DATA) + old, 0, size - old); }
+    poke(n + N_SIZE, size);
+    true
+}
+/// Makes `to`, which has no children, like `from`: its class, bits and times, and copies of all under it.
+pub fn copy_into(from: u64, to: u64) {
+    copy(to + N_CLASS, from + N_CLASS, N_DATA - N_CLASS);
+    if peek(from + N_SIZE) != 0 && resize(to, peek(from + N_SIZE)) { copy(peek(to + N_DATA), peek(from + N_DATA), peek(from + N_SIZE)); }
+    let (mut c, mut last) = (peek(from + N_CHILD), 0u64);
+    while c != 0 {
+        let k = new_node(peek(c + N_KIND), name(c));
+        copy_into(c, k);
+        poke(k + N_PARENT, to);
+        if last == 0 { poke(to + N_CHILD, k); } else { poke(last + N_NEXT, k); }
+        last = k;
+        c = peek(c + N_NEXT);
+    }
+}
+
+// Reading.
+
+/// A file's bytes and its tables.
+struct File { at: u64, size: u64, shift: u32, fat: u64, sectors: u64 }
+/// Where a sector is, or 0 if the file ends before it.
+fn sector(f: &File, n: u64) -> u64 { if n > 0xFFFFFFF0 { return 0; } let o = (n + 1) << f.shift; if o >= f.size { 0 } else { f.at + o } }
+fn next(f: &File, n: u64) -> u64 { if n >= f.sectors { END } else { peek32(f.fat + 4 * n) } }
+/// The bytes of a chain, in new memory: as many as `most`, or for the unlimited all of it. The last sector of a file
+/// may be cut short.
+fn chain(f: &File, start: u64, limit: u64) -> (u64, u64) {
+    let size = 1u64 << f.shift;
+    let (mut n, mut count) = (start, 0u64);
+    while n < 0xFFFFFFF0 && count <= f.sectors { count += 1; n = next(f, n); }
+    if count > f.sectors { return (0, 0); }
+    let whole = least(count << f.shift, limit);
+    let to = keep(whole);
+    if to == 0 { return (0, 0); }
+    let (mut n, mut done) = (start, 0u64);
+    while done < whole && n < 0xFFFFFFF0 {
+        let p = sector(f, n);
+        if p != 0 { copy(to + done, p, least(least(size, whole - done), f.at + f.size - p)); }
+        done += size;
+        n = next(f, n);
+    }
+    (to, whole)
+}
+pub fn is_file(at: u64, size: u64) -> bool { size >= 512 && peek(at) == SIGNATURE }
+/// The tree of a file, and its major version. None if it breaks the format.
+pub fn read(at: u64, size: u64) -> Option<(u64, u64)> {
+    if !is_file(at, size) || peek16(at + 28) != 0xFFFE { return None; }
+    let (version, shift) = (peek16(at + 26), peek16(at + 30));
+    if !(version == 3 && shift == 9) && !(version == 4 && shift == 12) { return None; }
+    if peek16(at + 32) != 6 || peek32(at + 56) != 4096 { return None; }
+    let each = 1u64 << shift;
+    let mut f = File { at, size, shift: shift as u32, fat: 0, sectors: 0 };
+    // The FAT: its first 109 sectors are in the header, and more in the DIFAT's.
+    let count = peek32(at + 44);
+    if count == 0 || count > size >> shift { return None; }
+    f.fat = keep(count << shift);
+    if f.fat == 0 { return None; }
+    let (mut i, mut difat, mut turns) = (0u64, peek32(at + 68), 0u64);
+    while i < count && i < 109 { load_fat(&f, i, peek32(at + 76 + 4 * i)); i += 1; }
+    while i < count && difat < 0xFFFFFFF0 && turns <= count {
+        let p = sector(&f, difat);
+        if p == 0 || p + each > at + size { break; }
+        let mut k = 0u64;
+        while i < count && k < each / 4 - 1 { load_fat(&f, i, peek32(p + 4 * k)); i += 1; k += 1; }
+        difat = peek32(p + each - 4);
+        turns += 1;
+    }
+    f.sectors = i << (shift - 2);
+    let r = tree(&f, version);
+    give_back(f.fat);
+    match r { Some(root) => Some((root, version)), None => None }
+}
+fn load_fat(f: &File, i: u64, n: u64) {
+    let size = 1u64 << f.shift;
+    let to = f.fat + (i << f.shift);
+    let p = sector(f, n);
+    if p == 0 { fill(to, 0xFF, size); } else { copy(to, p, least(size, f.at + f.size - p)); }
+}
+/// What the directory's entries are read with.
+struct Reader { entries: u64, count: u64, seen: u64, mini: u64, mini_size: u64, minifat: u64, mini_count: u64, short: bool }
+fn tree(f: &File, version: u64) -> Option<u64> {
+    let (entries, size) = chain(f, peek32(f.at + 48), 0x7FFFFFFF);
+    if entries == 0 { return None; }
+    if size < 128 || peek8(entries + 66) != ROOT { give_back(entries); return None; }
+    let (minifat, minifat_size) = chain(f, peek32(f.at + 60), 0x7FFFFFFF);
+    let (mini, mini_size) = chain(f, peek32(entries + 116), least(peek(entries + 120) & if version == 3 { 0xFFFFFFFF } else { 0x7FFFFFFFFFFF }, 0x7FFFFFFF));
+    let r = Reader { entries, count: size / 128, seen: keep(size / 128), mini, mini_size, minifat, mini_count: minifat_size / 4, short: version == 3 };
+    let root = new_node(ROOT, Wide { at: 0, count: 0 });
+    facts(entries, root);
+    let good = children(f, &r, peek32(entries + 76), root, 0);
+    give_back(entries);
+    give_back(r.seen);
+    if mini != 0 { give_back(mini); }
+    if minifat != 0 { give_back(minifat); }
+    if good { Some(root) } else { end(root); None }
+}
+fn facts(e: u64, n: u64) {
+    poke(n + N_CLASS, peek(e + 80));
+    poke(n + N_CLASS + 8, peek(e + 88));
+    poke(n + N_BITS, peek32(e + 96));
+    poke(n + N_MADE, peek(e + 100));
+    poke(n + N_CHANGED, peek(e + 108));
+}
+/// Reads the entries of one storage, from the top of its tree. An entry that is met twice is a broken file.
+fn children(f: &File, r: &Reader, top: u64, parent: u64, depth: u64) -> bool {
+    if top > 0xFFFFFFFA { return true; }
+    if depth > 200 { return false; }
+    let stack = keep(8 * (r.count + 2));
+    let mut waiting = 1u64;
+    poke(stack, top);
+    let mut good = true;
+    while waiting > 0 && good {
+        waiting -= 1;
+        let i = peek(stack + 8 * waiting);
+        if i >= r.count || peek8(r.seen + i) != 0 || i == 0 { good = false; break; }
+        poke8(r.seen + i, 1);
+        let e = r.entries + 128 * i;
+        // A stack of the unseen never has more than there are entries: each has one place.
+        for side in [68u64, 72].iter() { let k = peek32(e + *side); if k <= 0xFFFFFFFA { if waiting > r.count { good = false; } else { poke(stack + 8 * waiting, k); waiting += 1; } } }
+        let (kind, bytes) = (peek8(e + 66), peek16(e + 64));
+        if (kind != STORAGE && kind != STREAM) || bytes < 4 || bytes > 64 || bytes & 1 != 0 { good = false; break; }
+        let n = new_node(kind, Wide { at: e, count: bytes / 2 - 1 });
+        facts(e, n);
+        attach(parent, n);
+        if kind == STORAGE { good = good && children(f, r, peek32(e + 76), n, depth + 1); } else { stream(f, r, e, n); }
+    }
+    give_back(stack);
+    good
+}
+/// A stream's data. What the chain doesn't have stays zero.
+fn stream(f: &File, r: &Reader, e: u64, n: u64) {
+    let size = if r.short { peek32(e + 120) } else { peek(e + 120) };
+    let start = peek32(e + 116);
+    if size == 0 { return; }
+    if size >= 4096 {
+        // No more than the file could have.
+        if size > f.size { return; }
+        let (p, got) = chain(f, start, size);
+        poke(n + N_DATA, p);
+        poke(n + N_ROOM, got);
+        poke(n + N_SIZE, got);
+        if got < size { resize(n, size); }
+        return;
+    }
+    resize(n, size);
+    let (mut k, mut done, mut turns) = (start, 0u64, 0u64);
+    while done < size && k < r.mini_count && turns <= r.mini_count {
+        let at = k * 64;
+        if at < r.mini_size { copy(peek(n + N_DATA) + done, r.mini + at, least(least(64, size - done), r.mini_size - at)); }
+        done += 64;
+        k = peek32(r.minifat + 4 * k);
+        turns += 1;
+    }
+}
+
+// Writing.
+
+struct Totals { count: u64, mini: u64, big: u64 }
+/// Numbers a node and all under it, and adds what their data takes: mini sectors and sectors.
+fn number(n: u64, t: &mut Totals, shift: u64) {
+    poke(n + N_NUMBER, t.count);
+    t.count += 1;
+    let size = peek(n + N_SIZE);
+    if peek(n + N_KIND) == STREAM {
+        if size == 0 { poke(n + N_START, END); }
+        else if size < 4096 { poke(n + N_START, t.mini); t.mini += (size + 63) / 64; }
+        else { poke(n + N_START, t.big); t.big += (size + (1 << shift) - 1) >> shift; }
+    }
+    let mut c = peek(n + N_CHILD);
+    while c != 0 { number(c, t, shift); c = peek(c + N_NEXT); }
+}
+/// The number of the top of a tree of `count` siblings from `list`, all of whose nodes are black: the halves differ
+/// by one at most, and the format has nothing against that.
+fn branch(list: u64, count: u64) -> u64 {
+    if count == 0 { return FREE; }
+    let half = count / 2;
+    let n = peek(list + 8 * half);
+    poke(n + N_LEFT, branch(list, half));
+    poke(n + N_RIGHT, branch(list + 8 * (half + 1), count - half - 1));
+    peek(n + N_NUMBER)
+}
+struct Writer { at: u64, shift: u64, directory: u64, big: u64, mini: u64, fat: u64, minifat: u64 }
+fn link(table: u64, start: u64, count: u64) { for i in 0..count { poke32(table + 4 * (start + i), if i + 1 == count { END } else { start + i + 1 }); } }
+fn write_node(w: &Writer, n: u64) {
+    let e = w.directory + 128 * peek(n + N_NUMBER);
+    let kind = peek(n + N_KIND);
+    let units = if kind == ROOT { 10 } else { peek(n + N_UNITS) };
+    if kind == ROOT { let t = b"Root Entry"; for i in 0..10usize { poke16(e + 2 * i as u64, t[i] as u64); } } else { copy(e, peek(n + N_NAME), 2 * units); }
+    poke16(e + 64, 2 * units + 2);
+    poke8(e + 66, kind);
+    poke8(e + 67, 1);
+    poke32(e + 68, if kind == ROOT { FREE } else { peek(n + N_LEFT) });
+    poke32(e + 72, if kind == ROOT { FREE } else { peek(n + N_RIGHT) });
+    if kind == STREAM {
+        poke32(e + 76, FREE);
+        let (size, start) = (peek(n + N_SIZE), peek(n + N_START));
+        poke(e + 120, size);
+        if size == 0 { poke32(e + 116, END); return; }
+        if size < 4096 {
+            poke32(e + 116, start);
+            copy(w.mini + 64 * start, peek(n + N_DATA), size);
+            link(w.minifat, start, (size + 63) / 64);
+        } else {
+            poke32(e + 116, w.big + start);
+            copy(w.at + ((w.big + start + 1) << w.shift), peek(n + N_DATA), size);
+            link(w.fat, w.big + start, (size + (1 << w.shift) - 1) >> w.shift);
+        }
+        return;
+    }
+    poke(e + 80, peek(n + N_CLASS));
+    poke(e + 88, peek(n + N_CLASS + 8));
+    poke32(e + 96, peek(n + N_BITS));
+    // The root's creation time is zero in the format.
+    if kind == STORAGE { poke(e + 100, peek(n + N_MADE)); }
+    poke(e + 108, peek(n + N_CHANGED));
+    let (mut c, mut count) = (peek(n + N_CHILD), 0u64);
+    while c != 0 { count += 1; c = peek(c + N_NEXT); }
+    let list = keep(8 * count);
+    c = peek(n + N_CHILD);
+    let mut i = 0u64;
+    while c != 0 { poke(list + 8 * i, c); i += 1; c = peek(c + N_NEXT); }
+    poke32(e + 76, branch(list, count));
+    give_back(list);
+    c = peek(n + N_CHILD);
+    while c != 0 { write_node(w, c); c = peek(c + N_NEXT); }
+}
+/// A tree as a file of version 3 or 4: its bytes in new memory, or 0.
+pub fn write(root: u64, version: u64) -> (u64, u64) {
+    let shift = if version == 4 { 12u64 } else { 9 };
+    let size = 1u64 << shift;
+    let mut t = Totals { count: 0, mini: 0, big: 0 };
+    number(root, &mut t, shift);
+    let sectors = |bytes: u64| -> u64 { (bytes + size - 1) >> shift };
+    // The directory, the mini FAT, the mini stream, the great streams, the FAT and the DIFAT, in this order.
+    let (dirs, minifats, minis) = (sectors(128 * t.count), sectors(4 * t.mini), sectors(64 * t.mini));
+    let data = dirs + minifats + minis + t.big;
+    let (mut fats, mut difats) = (1u64, 0u64);
+    loop {
+        let need = sectors(4 * (data + fats + difats));
+        let more = if need > 109 { (need - 109 + size / 4 - 2) / (size / 4 - 1) } else { 0 };
+        if need <= fats && more <= difats { break; }
+        fats = most(need, fats);
+        difats = most(more, difats);
+    }
+    let whole = (data + fats + difats + 1) << shift;
+    let at = keep(whole);
+    if at == 0 { return (0, 0); }
+    let place = |n: u64| -> u64 { at + ((n + 1) << shift) };
+    let first_fat = data;
+    let fat = place(first_fat);
+    let directory = place(0);
+    fill(fat, 0xFF, fats << shift);
+    fill(place(dirs), 0xFF, minifats << shift);
+    // An entry that isn't used has no neighbours.
+    for i in t.count..(dirs << shift) / 128 { fill(directory + 128 * i + 68, 0xFF, 12); }
+    link(fat, 0, dirs);
+    link(fat, dirs, minifats);
+    link(fat, dirs + minifats, minis);
+    let w = Writer { at, shift, directory, big: dirs + minifats + minis, mini: place(dirs + minifats), fat, minifat: place(dirs) };
+    write_node(&w, root);
+    poke32(directory + 116, if minis == 0 { END } else { dirs + minifats });
+    poke(directory + 120, 64 * t.mini);
+    for i in 0..fats { poke32(fat + 4 * (first_fat + i), FAT); }
+    for i in 0..difats { poke32(fat + 4 * (first_fat + fats + i), DIFAT); }
+    // The header.
+    poke(at, SIGNATURE);
+    poke16(at + 24, 0x3E);
+    poke16(at + 26, if version == 4 { 4 } else { 3 });
+    poke16(at + 28, 0xFFFE);
+    poke16(at + 30, shift);
+    poke16(at + 32, 6);
+    poke32(at + 40, if version == 4 { dirs } else { 0 });
+    poke32(at + 44, fats);
+    poke32(at + 48, 0);
+    poke32(at + 56, 4096);
+    poke32(at + 60, if minifats == 0 { END } else { dirs });
+    poke32(at + 64, minifats);
+    poke32(at + 68, if difats == 0 { END } else { first_fat + fats });
+    poke32(at + 72, difats);
+    for i in 0..109u64 { poke32(at + 76 + 4 * i, if i < fats { first_fat + i } else { FREE }); }
+    let each = size / 4 - 1;
+    for d in 0..difats {
+        let p = place(first_fat + fats + d);
+        for k in 0..each { let i = 109 + d * each + k; poke32(p + 4 * k, if i < fats { first_fat + i } else { FREE }); }
+        poke32(p + size - 4, if d + 1 == difats { END } else { first_fat + fats + d + 1 });
+    }
+    (at, whole)
+}

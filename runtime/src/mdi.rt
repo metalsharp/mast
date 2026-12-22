@@ -1,0 +1,381 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The multiple document interface: the class MDICLIENT, whose children are the documents' windows, and what frame and
+//! child windows leave to DefFrameProc and DefMDIChildProc. Partial: no icons for minimized children, and a maximized
+//! child has its frame outside the client rather than its buttons in the frame's menu.
+
+use crate::effects::*;
+use crate::k_memory::{free_guest, guest_wide};
+use crate::k_process::{MDI, kept};
+use crate::menu::{AppendMenuW, CheckMenuItem, DeleteMenu, GetMenuItemCount};
+use crate::own::{Buffer, fill, keep};
+use crate::state::*;
+use crate::window::{self, CreateWindowExA, CreateWindowExW, DestroyWindow, GetParent, GetWindowLongPtrW, IsWindow, SendMessageW, SetFocus, SetWindowLongPtrW, SetWindowPos};
+
+const MOST: u64 = 128;
+// The client's record: the menu with the list of windows, the first child's id, the children, the active one, whether the
+// active one is maximized, how many items the menu got, how many children there have been; then each child's window and
+// the place it had before it was maximized. The records are in a list, with their clients' windows.
+const M_MENU: u64 = 0;
+const M_FIRST: u64 = 8;
+const M_COUNT: u64 = 16;
+const M_ACTIVE: u64 = 24;
+const M_LARGE: u64 = 32;
+const M_ITEMS: u64 = 40;
+const M_MADE: u64 = 48;
+const M_BUSY: u64 = 56;
+const M_WINDOW: u64 = 64;
+const M_NEXT: u64 = 72;
+const M_CHILDREN: u64 = 80;
+const C_ENTRY: u64 = 40;
+
+const WS_MAXIMIZE: u64 = 0x01000000;
+
+/// The client's record, or 0 for a window that isn't one.
+fn record<S: Sys>(s: &S, client: u64) -> u64 {
+    let mut m = peek(kept(s, MDI));
+    while m != 0 && peek(m + M_WINDOW) != client { m = peek(m + M_NEXT); }
+    m
+}
+fn child(m: u64, i: u64) -> u64 { m + M_CHILDREN + C_ENTRY * i }
+fn find(m: u64, h: u64) -> u64 { let mut i = 0u64; while i < peek(m + M_COUNT) { if peek(child(m, i)) == h { return i; } i += 1; } MOST }
+fn size_of<S: Sys>(s: &S, h: u64) -> (u64, u64) {
+    let w = window::record(s, h);
+    if w == 0 { return (0, 0); }
+    (peek(w + window::W_CR) - peek(w + window::W_CL), peek(w + window::W_CB) - peek(w + window::W_CT))
+}
+
+/// The list of windows at the end of the menu: a line, nine names with their numbers, and one for the rest.
+fn refresh<S: Sys>(s: &S, m: u64) -> Result<(), Fault> {
+    let menu = peek(m + M_MENU);
+    if menu == 0 { return Ok(()); }
+    while peek(m + M_ITEMS) != 0 {
+        let n = GetMenuItemCount(s, menu)? & 0xFFFFFFFF;
+        poke(m + M_ITEMS, peek(m + M_ITEMS) - 1);
+        if n == 0 || n == 0xFFFFFFFF { continue; }
+        DeleteMenu(s, menu, n - 1, 0x400)?;
+    }
+    let count = peek(m + M_COUNT);
+    if count == 0 { return Ok(()); }
+    // MF_SEPARATOR
+    AppendMenuW(s, menu, 0x800, 0, 0)?;
+    poke(m + M_ITEMS, 1);
+    let mut i = 0u64;
+    while i < least(count, 10) {
+        let mut b = Buffer::new(s);
+        if i == 9 { b.ascii(b"&More Windows..."); } else {
+            b.unit(38);
+            b.number(i + 1, true);
+            b.unit(32);
+            let room = crate::process::guest_keep(s, 512);
+            if room != 0 {
+                let n = window::GetWindowTextW(s, peek(child(m, i)), room, 255)? & 0xFFFFFFFF;
+                let w = s.wide(room)?;
+                if n != 0 { b.wide(w); }
+                free_guest(s, room);
+            }
+        }
+        let at = guest_wide(s, b.done())?;
+        if at == 0 { break; }
+        AppendMenuW(s, menu, 0, peek(m + M_FIRST) + i, at)?;
+        free_guest(s, at);
+        poke(m + M_ITEMS, peek(m + M_ITEMS) + 1);
+        if peek(child(m, i)) == peek(m + M_ACTIVE) { CheckMenuItem(s, menu, peek(m + M_FIRST) + i, 8)?; }
+        i += 1;
+    }
+    Ok(())
+}
+/// The children's ids follow their order.
+fn number<S: Sys>(s: &S, m: u64) -> Result<(), Fault> {
+    let mut i = 0u64;
+    while i < peek(m + M_COUNT) { SetWindowLongPtrW(s, peek(child(m, i)), 0xFFFFFFFFFFFFFFF4, peek(m + M_FIRST) + i)?; i += 1; }
+    Ok(())
+}
+/// Makes a child fill the client, its own frame outside it.
+fn enlarge<S: Sys>(s: &S, client: u64, m: u64, h: u64) -> Result<(), Fault> {
+    let w = window::record(s, h);
+    let i = find(m, h);
+    if w == 0 || i == MOST { return Ok(()); }
+    let e = child(m, i);
+    let style = GetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFF0)?;
+    if style & WS_MAXIMIZE == 0 {
+        poke(e + 8, peek(w + window::W_X)); poke(e + 16, peek(w + window::W_Y));
+        poke(e + 24, peek(w + window::W_W)); poke(e + 32, peek(w + window::W_H));
+        SetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFF0, style | WS_MAXIMIZE)?;
+    }
+    poke(m + M_LARGE, 1);
+    let (cw, ch) = size_of(s, client);
+    let (l, t) = (peek(w + window::W_CL), peek(w + window::W_CT));
+    let (r, b) = (peek(w + window::W_W) - peek(w + window::W_CR), peek(w + window::W_H) - peek(w + window::W_CB));
+    // SWP_SHOWWINDOW and SWP_FRAMECHANGED
+    SetWindowPos(s, h, 0, minus(l) & 0xFFFFFFFF, minus(t) & 0xFFFFFFFF, cw + l + r, ch + t + b, 0x60)?;
+    Ok(())
+}
+fn restore<S: Sys>(s: &S, m: u64, h: u64) -> Result<(), Fault> {
+    let i = find(m, h);
+    if i == MOST { return Ok(()); }
+    let e = child(m, i);
+    let style = GetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFF0)?;
+    if style & WS_MAXIMIZE != 0 {
+        SetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFF0, style & !WS_MAXIMIZE)?;
+        SetWindowPos(s, h, 0, peek(e + 8) & 0xFFFFFFFF, peek(e + 16) & 0xFFFFFFFF, peek(e + 24), peek(e + 32), 0x64)?;
+    } else { window::ShowWindow(s, h, 9)?; }
+    Ok(())
+}
+/// Makes a child the active one: WM_MDIACTIVATE and WM_NCACTIVATE to both, and the child on top with the focus.
+fn activate<S: Sys>(s: &S, client: u64, m: u64, h: u64) -> Result<(), Fault> {
+    let old = peek(m + M_ACTIVE);
+    if old == h || peek(m + M_BUSY) != 0 { return Ok(()); }
+    poke(m + M_BUSY, 1);
+    poke(m + M_ACTIVE, h);
+    let large = peek(m + M_LARGE) != 0;
+    let r = change(s, client, m, old, h, large);
+    poke(m + M_BUSY, 0);
+    r?;
+    refresh(s, m)
+}
+fn change<S: Sys>(s: &S, client: u64, m: u64, old: u64, h: u64, large: bool) -> Result<(), Fault> {
+    if old != 0 && IsWindow(s, old)? != 0 {
+        SendMessageW(s, old, 0x86, 0, 0)?;
+        SendMessageW(s, old, 0x222, old, h)?;
+        if large { restore(s, m, old)?; }
+    }
+    if h == 0 { poke(m + M_LARGE, 0); SetFocus(s, client)?; return Ok(()); }
+    // SWP_NOSIZE and SWP_NOMOVE
+    SetWindowPos(s, h, 0, 0, 0, 0, 0, 3)?;
+    if large { enlarge(s, client, m, h)?; }
+    SendMessageW(s, h, 0x86, 1, 0)?;
+    SendMessageW(s, h, 0x222, old, h)?;
+    SetFocus(s, h)?;
+    Ok(())
+}
+fn adopt<S: Sys>(s: &S, client: u64, m: u64, h: u64) -> Result<(), Fault> {
+    // WS_EX_MDICHILD
+    if find(m, h) != MOST || peek(m + M_COUNT) == MOST || GetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFEC)? & 0x40 == 0 { return Ok(()); }
+    let e = child(m, peek(m + M_COUNT));
+    fill(e, 0, C_ENTRY);
+    poke(e, h);
+    poke(m + M_COUNT, peek(m + M_COUNT) + 1);
+    poke(m + M_MADE, peek(m + M_MADE) + 1);
+    number(s, m)?;
+    // One made invisible isn't activated.
+    if GetWindowLongPtrW(s, h, 0xFFFFFFFFFFFFFFF0)? & 0x10000000 == 0 && peek(m + M_ACTIVE) != 0 { return refresh(s, m); }
+    activate(s, client, m, h)
+}
+fn forget<S: Sys>(s: &S, client: u64, m: u64, h: u64) -> Result<(), Fault> {
+    let mut i = find(m, h);
+    if i == MOST { return Ok(()); }
+    let n = peek(m + M_COUNT) - 1;
+    while i < n { crate::own::copy(child(m, i), child(m, i + 1), C_ENTRY); i += 1; }
+    poke(m + M_COUNT, n);
+    number(s, m)?;
+    if peek(m + M_ACTIVE) == h {
+        poke(m + M_ACTIVE, 0);
+        return if n != 0 { activate(s, client, m, peek(child(m, n - 1))) } else { poke(m + M_LARGE, 0); refresh(s, m) };
+    }
+    refresh(s, m)
+}
+/// The places of children in a cascade, or side by side.
+fn cascade_place(m: u64, k: u64, cw: u64, ch: u64) -> (u64, u64, u64, u64) { let _ = m; let step = 26 * (k % 8); (step, step, cw * 3 / 4, ch * 3 / 4) }
+fn arrange<S: Sys>(s: &S, client: u64, m: u64, tile: bool, across: bool) -> Result<(), Fault> {
+    let n = peek(m + M_COUNT);
+    if n == 0 { return Ok(()); }
+    if peek(m + M_LARGE) != 0 { poke(m + M_LARGE, 0); restore(s, m, peek(m + M_ACTIVE))?; }
+    let (cw, ch) = size_of(s, client);
+    let mut columns = 1u64;
+    while columns * columns < n { columns += 1; }
+    if columns > 1 && columns * (columns - 1) >= n && across { columns -= 1; }
+    let rows = (n + columns - 1) / columns;
+    let mut i = 0u64;
+    while i < n {
+        let (x, y, w, h) = if tile { (cw * (i % columns) / columns, ch * (i / columns) / rows, cw / columns, ch / rows) } else { cascade_place(m, i, cw, ch) };
+        // SWP_NOZORDER and SWP_NOACTIVATE
+        SetWindowPos(s, peek(child(m, i)), 0, x, y, w, h, 0x14)?;
+        i += 1;
+    }
+    Ok(())
+}
+/// WM_MDICREATE: MDICREATESTRUCT is the class, the title 8, the instance 16, the place 24, the size 32, the style 40 and
+/// a parameter 48. The strings are of the frame's kind, ANSI or not.
+fn create<S: Sys>(s: &S, client: u64, m: u64, at: u64, narrow: bool) -> Answer {
+    let (cw, ch) = size_of(s, client);
+    let (px, py, pw, ph) = cascade_place(m, peek(m + M_MADE), cw, ch);
+    let (mut x, mut y, mut w, mut h) = (s.r32(at + 24)?, s.r32(at + 28)?, s.r32(at + 32)?, s.r32(at + 36)?);
+    // CW_USEDEFAULT
+    if x == 0x80000000 { x = px; y = py; }
+    if w == 0x80000000 || w == 0 { w = pw; h = ph; }
+    let mut style = s.r32(at + 40)?;
+    // Without MDIS_ALLCHILDSTYLES 1 a child has a caption, a thick frame and all buttons.
+    if GetWindowLongPtrW(s, client, 0xFFFFFFFFFFFFFFF0)? & 1 == 0 { style = (style & 0x3F30FFFF) | 0x10CF0000; }
+    let large = style & WS_MAXIMIZE != 0 || peek(m + M_LARGE) != 0;
+    let style = (style & !WS_MAXIMIZE) | 0x44000000;
+    let (class, title, owner) = (s.r64(at)?, s.r64(at + 8)?, s.r64(at + 16)?);
+    let id = peek(m + M_FIRST) + peek(m + M_COUNT);
+    let c = if narrow { CreateWindowExA(s, 0x40, class, title, style, x, y, w, h, client, id, owner, at)? } else { CreateWindowExW(s, 0x40, class, title, style, x, y, w, h, client, id, owner, at)? };
+    if c == 0 { return Ok(0); }
+    adopt(s, client, m, c)?;
+    // The client heard of it by WM_PARENTNOTIFY before it was shown, so it wasn't activated then.
+    if style & 0x10000000 != 0 && find(m, c) != MOST { activate(s, client, m, c)?; }
+    if large && peek(m + M_ACTIVE) == c { enlarge(s, client, m, c)?; }
+    refresh(s, m)?;
+    Ok(c)
+}
+
+/// The procedure of MDICLIENT.
+pub fn MastMdiClientProc<S: Sys>(s: &S, client: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let message = message & 0xFFFFFFFF;
+    let mut m = record(s, client);
+    if message == 1 && m == 0 {
+        // CREATESTRUCT's parameter is a CLIENTCREATESTRUCT: the menu and the first child's id 8.
+        let given = s.r64(lp)?;
+        let (menu, first) = if given == 0 { (0, 0) } else { (s.r64(given)?, s.r32(given + 8)?) };
+        m = keep(M_CHILDREN + C_ENTRY * MOST);
+        fill(m, 0, M_CHILDREN + C_ENTRY * MOST);
+        poke(m + M_MENU, menu);
+        poke(m + M_FIRST, first);
+        poke(m + M_WINDOW, client);
+        poke(m + M_NEXT, peek(kept(s, MDI)));
+        poke(kept(s, MDI), m);
+        return Ok(0);
+    }
+    if m == 0 { return crate::defproc::DefWindowProcW(s, client, message, wp, lp); }
+    match message {
+        // WM_NCDESTROY
+        0x82 => {
+            let mut at = kept(s, MDI);
+            while peek(at) != m { at = peek(at) + M_NEXT; }
+            poke(at, peek(m + M_NEXT));
+            crate::own::give_back(m);
+        }
+        0x05 => if peek(m + M_LARGE) != 0 { enlarge(s, client, m, peek(m + M_ACTIVE))?; }
+        0x07 => if peek(m + M_ACTIVE) != 0 { SetFocus(s, peek(m + M_ACTIVE))?; return Ok(0); }
+        // WM_PARENTNOTIFY: a child came or goes.
+        0x210 => {
+            if wp & 0xFFFF == 1 { adopt(s, client, m, lp)?; }
+            if wp & 0xFFFF == 2 { forget(s, client, m, lp)?; }
+            return Ok(0);
+        }
+        0x220 => { let narrow = window::IsWindowUnicode(s, GetParent(s, client)?)? == 0; return create(s, client, m, lp, narrow); }
+        0x221 => { if find(m, wp) != MOST { DestroyWindow(s, wp)?; forget(s, client, m, wp)?; } return Ok(0); }
+        0x222 => { if find(m, wp) != MOST { activate(s, client, m, wp)?; } return Ok(0); }
+        0x223 => { if peek(m + M_ACTIVE) == wp { poke(m + M_LARGE, 0); } restore(s, m, wp)?; return Ok(0); }
+        0x224 => {
+            let n = peek(m + M_COUNT);
+            if n < 2 { return Ok(0); }
+            let i = find(m, if wp != 0 { wp } else { peek(m + M_ACTIVE) });
+            if i != MOST { activate(s, client, m, peek(child(m, if lp != 0 { (i + n - 1) % n } else { (i + 1) % n })))?; }
+            return Ok(0);
+        }
+        0x225 => { if find(m, wp) != MOST { activate(s, client, m, wp)?; enlarge(s, client, m, wp)?; } return Ok(0); }
+        0x226 => { arrange(s, client, m, true, wp & 1 != 0)?; return Ok(1); }
+        0x227 => { arrange(s, client, m, false, false)?; return Ok(1); }
+        0x228 => return Ok(0),
+        0x229 => { if lp != 0 { s.w32(lp, peek(m + M_LARGE))?; } return Ok(peek(m + M_ACTIVE)); }
+        // WM_MDISETMENU: the frame's new menu and the one for the windows; the frame's old one.
+        0x230 => {
+            let frame = GetParent(s, client)?;
+            let old = crate::menu::GetMenu(s, frame)?;
+            if lp != 0 { let made = peek(m + M_COUNT); poke(m + M_COUNT, 0); refresh(s, m)?; poke(m + M_COUNT, made); poke(m + M_MENU, lp); }
+            if wp != 0 { crate::menu::SetMenu(s, frame, wp)?; }
+            refresh(s, m)?;
+            return Ok(old);
+        }
+        0x234 => { refresh(s, m)?; return Ok(crate::menu::GetMenu(s, GetParent(s, client)?)?); }
+        _ => {}
+    }
+    crate::defproc::DefWindowProcW(s, client, message, wp, lp)
+}
+
+fn frame_proc<S: Sys>(s: &S, frame: u64, client: u64, message: u64, wp: u64, lp: u64, narrow: bool) -> Answer {
+    let message = message & 0xFFFFFFFF;
+    let m = if client == 0 { 0 } else { record(s, client) };
+    if m != 0 {
+        match message {
+            // WM_COMMAND: a name of the menu's list.
+            0x111 => {
+                let id = wp & 0xFFFF;
+                let first = peek(m + M_FIRST);
+                if id >= first && id < first + peek(m + M_COUNT) && lp == 0 { activate(s, client, m, peek(child(m, id - first)))?; return Ok(0); }
+            }
+            0x05 => if wp != 1 { window::MoveWindow(s, client, 0, 0, lp & 0xFFFF, (lp >> 16) & 0xFFFF, 1)?; }
+            0x07 => { SetFocus(s, client)?; return Ok(0); }
+            0x86 => if peek(m + M_ACTIVE) != 0 { SendMessageW(s, peek(m + M_ACTIVE), 0x86, wp, lp)?; }
+            _ => {}
+        }
+    }
+    if narrow { crate::defproc::DefWindowProcA(s, frame, message, wp, lp) } else { crate::defproc::DefWindowProcW(s, frame, message, wp, lp) }
+}
+pub fn DefFrameProcW<S: Sys>(s: &S, frame: u64, client: u64, message: u64, wp: u64, lp: u64) -> Answer { frame_proc(s, frame, client, message, wp, lp, false) }
+pub fn DefFrameProcA<S: Sys>(s: &S, frame: u64, client: u64, message: u64, wp: u64, lp: u64) -> Answer { frame_proc(s, frame, client, message, wp, lp, true) }
+
+fn child_proc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, narrow: bool) -> Answer {
+    let message = message & 0xFFFFFFFF;
+    let client = GetParent(s, h)?;
+    let m = if client == 0 { 0 } else { record(s, client) };
+    if m != 0 {
+        match message {
+            0x10 => { SendMessageW(s, client, 0x221, h, 0)?; return Ok(0); }
+            // WM_SETFOCUS, WM_CHILDACTIVATE and WM_MOUSEACTIVATE
+            0x07 | 0x22 | 0x21 => { activate(s, client, m, h)?; if message == 0x21 { return Ok(1); } }
+            0x24 => {
+                let (cw, ch) = size_of(s, client);
+                s.w32(lp + 8, cw)?;
+                s.w32(lp + 12, ch)?;
+                s.w32(lp + 16, 0)?;
+                s.w32(lp + 20, 0)?;
+            }
+            0x112 => match wp & 0xFFF0 {
+                // SC_NEXTWINDOW, SC_PREVWINDOW, SC_MAXIMIZE and SC_RESTORE
+                0xF040 => { SendMessageW(s, client, 0x224, h, 0)?; return Ok(0); }
+                0xF050 => { SendMessageW(s, client, 0x224, h, 1)?; return Ok(0); }
+                0xF030 => { SendMessageW(s, client, 0x225, h, 0)?; return Ok(0); }
+                0xF120 => { SendMessageW(s, client, 0x223, h, 0)?; return Ok(0); }
+                _ => {}
+            }
+            // WM_SETTEXT: the list has its name.
+            0x0C => {
+                let r = if narrow { crate::defproc::DefWindowProcA(s, h, message, wp, lp)? } else { crate::defproc::DefWindowProcW(s, h, message, wp, lp)? };
+                refresh(s, m)?;
+                return Ok(r);
+            }
+            _ => {}
+        }
+    }
+    if narrow { crate::defproc::DefWindowProcA(s, h, message, wp, lp) } else { crate::defproc::DefWindowProcW(s, h, message, wp, lp) }
+}
+pub fn DefMDIChildProcW<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { child_proc(s, h, message, wp, lp, false) }
+pub fn DefMDIChildProcA<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer { child_proc(s, h, message, wp, lp, true) }
+
+/// TranslateMDISysAccel: Ctrl+F4 closes the active child, Ctrl+F6 and Ctrl+Tab go to the next one, with Shift back.
+pub fn TranslateMDISysAccel<S: Sys>(s: &S, client: u64, message: u64) -> Answer {
+    let m = record(s, client);
+    let kind = s.r32(message + 8)?;
+    if m == 0 || peek(m + M_ACTIVE) == 0 || (kind != 0x100 && kind != 0x104) { return Ok(0); }
+    // GetKeyState's top bit: VK_CONTROL 0x11, VK_MENU 0x12, VK_SHIFT 0x10.
+    if window::GetKeyState(s, 0x11)? & 0x8000 == 0 || window::GetKeyState(s, 0x12)? & 0x8000 != 0 { return Ok(0); }
+    let command = match s.r64(message + 16)? { 0x73 => 0xF060, 0x75 | 0x09 => if window::GetKeyState(s, 0x10)? & 0x8000 != 0 { 0xF050 } else { 0xF040 }, _ => return Ok(0) };
+    SendMessageW(s, peek(m + M_ACTIVE), 0x112, command, 0)?;
+    Ok(1)
+}
+
+fn made<S: Sys>(s: &S, class: u64, title: u64, style: u64, x: u64, y: u64, w: u64, h: u64, client: u64, instance: u64, param: u64, narrow: bool) -> Answer {
+    let m = record(s, client);
+    if m == 0 { return crate::k_base::fail(s, 1400); }
+    let at = crate::process::guest_keep(s, 56);
+    if at == 0 { return crate::k_base::fail(s, 8); }
+    s.w64(at, class)?;
+    s.w64(at + 8, title)?;
+    s.w64(at + 16, instance)?;
+    s.w32(at + 24, x)?;
+    s.w32(at + 28, y)?;
+    s.w32(at + 32, w)?;
+    s.w32(at + 36, h)?;
+    s.w32(at + 40, style)?;
+    s.w64(at + 48, param)?;
+    let c = create(s, client, m, at, narrow)?;
+    free_guest(s, at);
+    Ok(c)
+}
+pub fn CreateMDIWindowW<S: Sys>(s: &S, class: u64, title: u64, style: u64, x: u64, y: u64, w: u64, h: u64, client: u64, instance: u64, param: u64) -> Answer { made(s, class, title, style, x, y, w, h, client, instance, param, false) }
+pub fn CreateMDIWindowA<S: Sys>(s: &S, class: u64, title: u64, style: u64, x: u64, y: u64, w: u64, h: u64, client: u64, instance: u64, param: u64) -> Answer { made(s, class, title, style, x, y, w, h, client, instance, param, true) }

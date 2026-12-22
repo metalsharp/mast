@@ -14,12 +14,15 @@
 // Built without ARC: retains and releases are written out.
 
 #import <AppKit/AppKit.h>
+#include "host/input.h"
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
 #include <stdatomic.h>
 
 extern void mast_runtime_lock(void);
@@ -32,14 +35,15 @@ enum {
     UI_START = 1, UI_WINDOW_NEW, UI_WINDOW_SHOW, UI_WINDOW_FRAME, UI_WINDOW_TITLE, UI_WINDOW_DESTROY, UI_UNUSED,
     UI_PRESENT, UI_CURSOR, UI_SCREEN, UI_ACTIVATE, UI_ALERT, UI_PANEL, UI_CLIP_GET, UI_CLIP_SET, UI_CLIP_COUNT,
     UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT, UI_OPEN, UI_TRASH, UI_IDENTITY, UI_BUNDLES, UI_ALPHA,
-    UI_DRAG_EFFECT, UI_DRAG_START
+    UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE,
+    UI_POWER = 60
 };
 // The events that go to mast_ui_event.
 enum {
-    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE, EV_DROP, EV_DRAG
+    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE, EV_DROP, EV_DRAG, EV_RAW
 };
 // Window flags of UI_WINDOW_NEW.
-enum { W_TITLED = 1, W_RESIZABLE = 2, W_CLOSABLE = 4, W_MINIMIZABLE = 8, W_TOOL = 16, W_TOPMOST = 32, W_POPUP = 64 };
+enum { W_TITLED = 1, W_RESIZABLE = 2, W_CLOSABLE = 4, W_MINIMIZABLE = 8, W_TOOL = 16, W_TOPMOST = 32, W_POPUP = 64, W_QUIET = 128, W_THROUGH = 256 };
 
 #define SLOTS 4096
 typedef struct {
@@ -47,19 +51,26 @@ typedef struct {
     NSView *view;
     uint64_t id;
     int used;
+    int alphas;             // see UI_ALPHA
+    uint32_t key;
     // OLE drag and drop: what the program's drop target last said of a drag over the window, DROPEFFECT's bits,
     // and the last mouse button's event in it, which a drag that the program starts begins from.
     int drag_effect;
     NSEvent *last_press;
-    // The W_ flags it was made with.
+    // The W_ flags it has.
     uint64_t flags;
+    // Full screen, see `full_step`: the size that the program thinks the screen has, or 0, and where the window goes
+    // after it, on the program's screen.
+    int64_t full_width, full_height;
+    int64_t x, y, width, height;
+    int full, moving, left, low;    // it is so; the Mac is changing it; the person left it; the program minimized it
 } Slot;
 static Slot slots[SLOTS];
 
 // MAST_WINDOWS_EMBED. The program's side: MAST_EMBED names a socket to the caller of mast_launch. The program's main
 // window, the first titled one it shows that is no tool window or popup, is never on the screen: its pictures go to
 // the caller, as Frame records with the pixels after them, and its input comes back as Input records, which are
-// the events that MastView would give. A resize from the caller sizes the window, which tells the program.
+// the events that MastWindowView would give. A resize from the caller sizes the window, which tells the program.
 // The caller's side is mast_embed_start: a view of Mast's that fills the caller's view, shows the pictures and
 // sends what happens to it.
 typedef struct { uint32_t kind, width, height, stride; } Frame;  // kind: 1 a picture, 2 hidden, 3 shown, 4 gone
@@ -119,10 +130,14 @@ static double work_top = 25, work_bottom = 0;
 
 static void to_runtime(uint64_t kind, uint64_t id, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     if (!ui_record) return;
+    if (((kind == EV_MOUSE || kind == EV_WHEEL) && mast_input_kept(0)) || (kind == EV_KEY && mast_input_kept(1))) return;
     mast_runtime_lock();
     mast_ui_event(ui_record, kind, id, a, b, c, d);
     mast_runtime_unlock();
 }
+
+// Raw input: a: what it is, an mbi_input_kind, b: its code and 1 << 32 when it is down, c and d: how far.
+void mast_ui_raw(uint64_t kind, uint64_t code, uint64_t down, int64_t x, int64_t y) { to_runtime(EV_RAW, 0, kind, code | down << 32, (uint64_t)x, (uint64_t)y); }
 
 // The Mac's key codes, those of a US keyboard's places, to Windows' virtual keys and scan codes.
 static const uint16_t key_vk[128] = {
@@ -142,7 +157,7 @@ static const uint16_t key_scan[128] = {
 };
 
 // Modifier bits that events carry: shift 1, control 2, alt 4, command 8, caps lock 16; then the mouse's buttons
-// at 32, 64 and 128 (left, right, middle).
+// at 32, 64 and 128 (left, right, middle), 256 and 512.
 static uint64_t modifiers(NSEventModifierFlags f) {
     uint64_t m = 0;
     if (f & NSEventModifierFlagShift) m |= 1;
@@ -154,6 +169,8 @@ static uint64_t modifiers(NSEventModifierFlags f) {
     if (b & 1) m |= 32;
     if (b & 2) m |= 64;
     if (b & 4) m |= 128;
+    if (b & 8) m |= 256;
+    if (b & 16) m |= 512;
     return m;
 }
 
@@ -208,7 +225,13 @@ static void remember_press(int slot, NSEvent *e) {
 }
 @end
 
-// EV_KEY's a to d for a key event, see MastView.
+// EV_KEY's a to d for a key event, see MastWindowView.
+static int plays(NSEvent *e) {
+    NSWindow *w = [e window];
+    if (mast_input_own()) return 1;
+    for (int i = 0; w && i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return slots[i].full_width != 0;
+    return 0;
+}
 static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_b, uint64_t *out_c, uint64_t *out_d) {
     unsigned code = [e keyCode];
     uint64_t vk = code < 128 ? key_vk[code] : 0, scan = code < 128 ? key_scan[code] : 0;
@@ -220,8 +243,9 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
         // Function keys and arrows come as private-use characters: none.
         if (ch >= 0xF700 && ch <= 0xF8FF) ch = 0;
     }
-    // Command with C, V, X, Z, A or S is Control's, as Windows programs know them.
-    if (m & 8) {
+    // Command with C, V, X, Z, A or S is Control's, as Windows programs know them, but not to one that plays: in the full
+    // screen, or that reads the keyboard itself. There Command is a key like another.
+    if ((m & 8) && !plays(e)) {
         if (vk == 'C' || vk == 'V' || vk == 'X' || vk == 'Z' || vk == 'A' || vk == 'S' || vk == 'Y') {
             m = (m & ~8ull) | 2;
             ch = vk - 'A' + 1;
@@ -263,8 +287,59 @@ static void take_key(int i) {
 }
 // Whether an event of the real keyboard or mouse is to be ignored; presses are counted, for the script's log.
 static BOOL not_the_script(BOOL press) { if (scripted && press) script_ignored++; return scripted != 0; }
-@interface MastView : NSView { @public int slot; NSEventModifierFlags last; } @end
-@implementation MastView
+// ClipCursor's rectangle, on the screen from its top left, for the window that asked. While that window has the
+// keyboard, the Mac's pointer is let go of the mouse and moved here by what the mouse moves, so it never leaves.
+static int clip_slot = -1, held;
+static CGRect clip, clip_asked;
+static CGPoint held_at;
+static void keep_inside(void) {
+    held_at.x = fmin(fmax(held_at.x, clip.origin.x), clip.origin.x + fmax(clip.size.width - 1, 0));
+    held_at.y = fmin(fmax(held_at.y, clip.origin.y), clip.origin.y + fmax(clip.size.height - 1, 0));
+}
+// How the picture of a window lies in its view: as it is, or for one that fills the screen, as large as fits.
+static void fit_of(int i, double *scale, double *x, double *y) {
+    *scale = 1; *x = *y = 0;
+    Slot *s = &slots[i];
+    if (!s->full_width || !s->view) return;
+    NSSize v = [s->view bounds].size;
+    double k = fmin(v.width / s->full_width, v.height / s->full_height);
+    if (k <= 0) return;
+    *scale = k;
+    *x = (v.width - s->full_width * k) / 2;
+    *y = (v.height - s->full_height * k) / 2;
+}
+static NSPoint in_program(int i, NSPoint p) { double k, x, y; fit_of(i, &k, &x, &y); return NSMakePoint((p.x - x) / k, (p.y - y) / k); }
+// A point of the program's screen on the Mac's, from the top left of both: while a window fills the screen, where its
+// picture has it.
+static CGPoint on_mac(CGPoint p) {
+    for (int i = 0; i < SLOTS; i++) {
+        Slot *s = &slots[i];
+        if (!s->used || !s->full_width || !s->full || !s->view || ![s->window isVisible]) continue;
+        double k, x, y;
+        fit_of(i, &k, &x, &y);
+        NSPoint q = [s->window convertPointToScreen:[s->view convertPoint:NSMakePoint(x + p.x * k, y + p.y * k) toView:nil]];
+        return CGPointMake(q.x, [[[NSScreen screens] firstObject] frame].size.height - q.y);
+    }
+    return p;
+}
+static void hold_pointer(void) {
+    CGRect whole = clip_asked;
+    if (clip_slot >= 0 && slots[clip_slot].full_width) {
+        CGPoint a = on_mac(clip_asked.origin), b = on_mac(CGPointMake(CGRectGetMaxX(clip_asked), CGRectGetMaxY(clip_asked)));
+        whole = CGRectMake(a.x, a.y, b.x - a.x, b.y - a.y);
+    }
+    clip = whole;
+    int hold = !scripted && clip_slot >= 0 && slots[clip_slot].used && [NSApp isActive] && [slots[clip_slot].window isKeyWindow];
+    if (hold) {
+        if (!held) { CGEventRef now = CGEventCreate(NULL); held_at = CGEventGetLocation(now); CFRelease(now); }
+        keep_inside();
+        CGAssociateMouseAndMouseCursorPosition(false);
+        CGWarpMouseCursorPosition(held_at);
+    } else if (held) CGAssociateMouseAndMouseCursorPosition(true);
+    held = hold;
+}
+@interface MastWindowView : NSView { @public int slot; NSEventModifierFlags last; } @end
+@implementation MastWindowView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
@@ -272,11 +347,22 @@ static BOOL not_the_script(BOOL press) { if (scripted && press) script_ignored++
 - (void)updateLayer { to_runtime(EV_EXPOSE, slots[slot].id, 0, 0, 0, 0); }
 - (void)mouse:(NSEvent *)e kind:(uint64_t)kind {
     if (not_the_script(kind >= 1 && kind <= 3)) return;
-    NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
+    if (kind == 0) mast_input_moved(e); else mast_input_button((uint32_t)[e buttonNumber], kind <= 3);
+    NSPoint p = [e locationInWindow];
+    if (held) {
+        if (kind == 0) { held_at.x += [e deltaX]; held_at.y += [e deltaY]; keep_inside(); CGWarpMouseCursorPosition(held_at); }
+        p = [[self window] convertPointFromScreen:NSMakePoint(held_at.x, [[[NSScreen screens] firstObject] frame].size.height - held_at.y)];
+    }
+    p = in_program(slot, [self convertPoint:p fromView:nil]);
     int64_t x = (int64_t)floor(p.x), y = (int64_t)floor(p.y);
-    // a: what happened (0 move, 1 to 3 a button down, 4 to 6 up, 7 to 9 a double click), b: x, c: y, d: modifiers.
+    // a: what happened (0 move, 1 to 3 a button down, 4 to 6 up, 7 to 9 a double click; 10 to 12 the same of the
+    // fourth button, 13 to 15 of the fifth), b: x, c: y, d: modifiers.
     uint64_t what = kind;
     if (kind >= 1 && kind <= 3 && [e clickCount] == 2) what = kind + 6;
+    if (kind == 3 || kind == 6) {
+        if ([e buttonNumber] > 4) return;
+        if ([e buttonNumber] > 2) what = 10 + 3 * ([e buttonNumber] - 3) + (what - 3) / 3;
+    }
     to_runtime(EV_MOUSE, slots[slot].id, what, (uint64_t)x, (uint64_t)y, modifiers([e modifierFlags]));
 }
 // A drag over a window, as OLE's drop targets see it: EV_DRAG with a: what it carries (see drag_payload) when it
@@ -284,12 +370,12 @@ static BOOL not_the_script(BOOL press) { if (scripted && press) script_ignored++
 // low byte, the modifiers above it, the operations the source allows as DROPEFFECT's bits from bit 16, and bit 24
 // when the drag comes from outside this process. The answer is the effect the program last gave.
 - (void)drag:(id<NSDraggingInfo>)info phase:(uint64_t)phase {
-    NSPoint at = [self convertPoint:[info draggingLocation] fromView:nil];
+    NSPoint at = in_program(slot, [self convertPoint:[info draggingLocation] fromView:nil]);
     NSDragOperation ops = [info draggingSourceOperationMask];
     uint64_t allowed = ((ops & NSDragOperationCopy) ? 1 : 0) | ((ops & (NSDragOperationMove | NSDragOperationGeneric)) ? 2 : 0) | ((ops & NSDragOperationLink) ? 4 : 0);
     uint64_t outside = [[info draggingSource] isKindOfClass:[MastDragSource class]] ? 0 : 1;
     uint64_t payload = (phase == 0 || phase == 3) ? (uint64_t)drag_payload([info draggingPasteboard]) : 0;
-    uint64_t d = phase | ((uint64_t)modifiers([NSEvent modifierFlags]) << 8) | (allowed << 16) | (outside << 24);
+    uint64_t d = phase | ((modifiers([NSEvent modifierFlags]) & 0xFF) << 8) | (allowed << 16) | (outside << 24);
     to_runtime(EV_DRAG, slots[slot].id, payload, (uint64_t)(int64_t)floor(at.x), (uint64_t)(int64_t)floor(at.y), d);
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
@@ -313,18 +399,20 @@ static BOOL not_the_script(BOOL press) { if (scripted && press) script_ignored++
 - (void)otherMouseUp:(NSEvent *)e { [self mouse:e kind:6]; }
 - (void)scrollWheel:(NSEvent *)e {
     if (not_the_script(NO)) return;
-    NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
+    NSPoint p = in_program(slot, [self convertPoint:[e locationInWindow] fromView:nil]);
     // Windows' units: 120 a notch. Precise deltas are points.
     double dy = [e scrollingDeltaY], dx = [e scrollingDeltaX];
     if ([e hasPreciseScrollingDeltas]) { dy *= 4; dx *= 4; } else { dy *= 120; dx *= 120; }
     uint64_t xy = ((uint64_t)(uint32_t)(int32_t)floor(p.x)) | ((uint64_t)(uint32_t)(int32_t)floor(p.y) << 32);
     uint64_t d = ((uint64_t)(uint32_t)(int32_t)lround(dy)) | ((uint64_t)(uint32_t)(int32_t)lround(dx) << 32);
+    mast_input_wheel((int32_t)-lround(dx), (int32_t)lround(dy));
     to_runtime(EV_WHEEL, slots[slot].id, xy, d, modifiers([e modifierFlags]), 0);
 }
 - (void)key:(NSEvent *)e down:(BOOL)down {
     if (not_the_script(down)) return;
     uint64_t a, b, c, d;
     key_arguments(e, down, &a, &b, &c, &d);
+    mast_input_key(a & 0xFFFF, a >> 16 & 0x1FF, down, down && [e isARepeat]);
     to_runtime(EV_KEY, slots[slot].id, a, b, c, d);
 }
 - (void)keyDown:(NSEvent *)e { [self key:e down:YES]; }
@@ -333,24 +421,97 @@ static BOOL not_the_script(BOOL press) { if (scripted && press) script_ignored++
     NSEventModifierFlags f = [e modifierFlags], changed = f ^ last;
     last = f;
     if (not_the_script(NO)) return;
-    struct { NSEventModifierFlags flag; uint64_t vk, scan; } keys[] = {
-        { NSEventModifierFlagShift, 0x10, 0x2A }, { NSEventModifierFlagControl, 0x11, 0x1D },
-        { NSEventModifierFlagOption, 0x12, 0x38 }, { NSEventModifierFlagCapsLock, 0x14, 0x3A },
+    // The key itself says whether it is the left one or the right one: 56 and 60 Shift, 59 and 62 Control, 58 and 61
+    // Option, 55 and 54 Command, 57 Caps Lock. Its flag stays set while the other of the two is down; the bits below
+    // it are each key's own (IOKit's NX_DEVICE ones).
+    static const struct { unsigned short code; NSUInteger flag; uint16_t vk, scan; } keys[] = {
+        { 56, 0x2, 0x10, 0x2A }, { 60, 0x4, 0x10, 0x36 }, { 59, 0x1, 0x11, 0x1D }, { 62, 0x2000, 0x11, 0x11D }, { 58, 0x20, 0x12, 0x38 },
+        { 61, 0x40, 0x12, 0x138 }, { 55, 0x8, 0x5B, 0x15B }, { 54, 0x10, 0x5C, 0x15C }, { 57, NSEventModifierFlagCapsLock, 0x14, 0x3A },
     };
-    for (int i = 0; i < 4; i++)
-        if (changed & keys[i].flag)
-            to_runtime(EV_KEY, slots[slot].id, keys[i].vk | (keys[i].scan << 16), (f & keys[i].flag) ? 1 : 0, 0, modifiers(f));
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+        if (keys[i].code != [e keyCode] || !(changed & keys[i].flag)) continue;
+        int down = (f & keys[i].flag) != 0;
+        // Caps Lock says only that it is on or off: a press each time.
+        if (keys[i].code == 57) mast_input_key(keys[i].vk, keys[i].scan, 1, 0);
+        mast_input_key(keys[i].vk, keys[i].scan, keys[i].code == 57 ? 0 : down, 0);
+        // Command is the Mac's own, see key_arguments.
+        if (keys[i].vk < 0x5B) to_runtime(EV_KEY, slots[slot].id, keys[i].vk | ((uint64_t)keys[i].scan << 16), down, 0, modifiers(f));
+    }
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
     // Command's own keys go to the Mac's menus; those that are Control's to the program.
     NSString *c = [[e charactersIgnoringModifiers] lowercaseString];
-    if (([e modifierFlags] & NSEventModifierFlagCommand) && [c length] == 1 && strchr("cvxzasy", [c characterAtIndex:0])) {
+    if (!plays(e) && ([e modifierFlags] & NSEventModifierFlagCommand) && [c length] == 1 && strchr("cvxzasy", [c characterAtIndex:0])) {
         [self keyDown:e];
         return YES;
     }
     return NO;
 }
 @end
+
+// A window without a title bar can have the keyboard too, unless the program made it not to.
+@interface MastWindow : NSWindow { @public int slot; } @end
+@implementation MastWindow
+- (BOOL)canBecomeKeyWindow { return !(slots[slot].flags & W_QUIET); }
+- (BOOL)canBecomeMainWindow { return !(slots[slot].flags & (W_QUIET | W_TOOL)); }
+@end
+
+static NSRect mac_rect(int64_t x, int64_t y, int64_t w, int64_t h) {
+    return NSMakeRect(x, screen_height - (y + h), w, h);
+}
+static NSWindowStyleMask mask_of(uint64_t flags) {
+    if (!(flags & W_TITLED)) return NSWindowStyleMaskBorderless;
+    return NSWindowStyleMaskTitled | ((flags & W_RESIZABLE) ? NSWindowStyleMaskResizable : 0) | ((flags & W_CLOSABLE) ? NSWindowStyleMaskClosable : 0)
+        | ((flags & W_MINIMIZABLE) ? NSWindowStyleMaskMiniaturizable : 0);
+}
+
+// Full screen. A program's window that covers its screen gets the Mac's full screen, in a space of its own, and its
+// picture as large as fits, whatever size the program thinks the screen has. The Mac takes its time over that and says
+// when it is done; `full_step` goes on from there toward what the program wants by then. If the person leaves full
+// screen, the window stays as they put it, with the same picture in it, until they or the program want it back.
+// MAST_FULL_SCREEN=window, for tests, does all of it in an ordinary window.
+extern void mast_bridge_place_layers(uint64_t slot);
+static void lay_out(int i) {
+    Slot *s = &slots[i];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [[s->view layer] setContentsGravity:s->full_width ? kCAGravityResizeAspect : kCAGravityTopLeft];
+    [[s->view layer] setMagnificationFilter:s->full_width ? kCAFilterLinear : kCAFilterNearest];
+    [[s->view layer] setBackgroundColor:s->alphas ? NULL : [(s->full_width ? [NSColor blackColor] : [NSColor windowBackgroundColor]) CGColor]];
+    [CATransaction commit];
+    mast_bridge_place_layers((uint64_t)i + 1);
+    hold_pointer();
+}
+static void put_back(int i) {
+    Slot *s = &slots[i];
+    [s->window setStyleMask:mask_of(s->flags)];
+    [s->window setLevel:(s->flags & W_TOPMOST) ? NSFloatingWindowLevel : NSNormalWindowLevel];
+    [s->window setFrame:[s->window frameRectForContentRect:mac_rect(s->x, s->y, s->width > 0 ? s->width : 1, s->height > 0 ? s->height : 1)] display:YES];
+    [s->window makeFirstResponder:s->view];
+}
+static int no_space(void) { static int is = -1; if (is < 0) { const char *e = getenv("MAST_FULL_SCREEN"); is = e && !strcmp(e, "window"); } return is; }
+static void full_step(int i) {
+    Slot *s = &slots[i];
+    NSWindow *w = s->window;
+    if (!w || s->moving) return;
+    BOOL want = s->full_width != 0 && [w isVisible] && !s->left;
+    if (want == (s->full != 0)) { lay_out(i); return; }
+    if (want) {
+        [w setLevel:NSNormalWindowLevel];
+        [w setStyleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable];
+        [w setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+        [w makeFirstResponder:s->view];
+    }
+    if (no_space()) {
+        s->full = want;
+        if (want) [w setFrame:[w frameRectForContentRect:mac_rect(100, 100, 960, 600)] display:YES]; else put_back(i);
+        lay_out(i);
+        return;
+    }
+    s->moving = 1;
+    lay_out(i);
+    [w toggleFullScreen:nil];
+}
 
 @interface MastDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate> @end
 // The program's icon, as the Dock and the app switcher show it. See UI_IDENTITY.
@@ -361,23 +522,59 @@ static void show_icon(void) {
     [[NSApp dockTile] display];
 }
 @implementation MastDelegate
-- (void)applicationDidBecomeActive:(NSNotification *)n { show_icon(); }
+- (void)applicationDidBecomeActive:(NSNotification *)n { show_icon(); hold_pointer(); }
+- (void)applicationDidResignActive:(NSNotification *)n { hold_pointer(); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }
 static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return i; return -1; }
 - (BOOL)windowShouldClose:(NSWindow *)w { if (not_the_script(YES)) return NO; int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
 - (void)windowDidResize:(NSNotification *)n {
     NSWindow *w = [n object]; int i = slot_of(w); if (i < 0) return;
+    if (slots[i].full_width || slots[i].moving) { lay_out(i); return; }
     NSRect r = [[w contentView] frame];
     to_runtime(EV_RESIZE, slots[i].id, (uint64_t)r.size.width, (uint64_t)r.size.height, 0, 0);
 }
 - (void)windowDidMove:(NSNotification *)n {
     NSWindow *w = [n object]; int i = slot_of(w); if (i < 0) return;
+    if (slots[i].full_width || slots[i].moving) return;
     NSRect r = [w contentRectForFrameRect:[w frame]];
     int64_t x = (int64_t)r.origin.x, y = (int64_t)(screen_height - (r.origin.y + r.size.height));
     to_runtime(EV_MOVE, slots[i].id, (uint64_t)x, (uint64_t)y, 0, 0);
 }
-- (void)windowDidBecomeKey:(NSNotification *)n { if (scripted) return; int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0); }
-- (void)windowDidResignKey:(NSNotification *)n { if (scripted) return; int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 0, 0, 0, 0); }
+- (void)windowDidEnterFullScreen:(NSNotification *)n {
+    int i = slot_of([n object]); if (i < 0) return;
+    slots[i].moving = 0; slots[i].full = 1; slots[i].left = 0;
+    lay_out(i);
+    full_step(i);
+}
+- (void)windowDidExitFullScreen:(NSNotification *)n {
+    int i = slot_of([n object]); if (i < 0) return;
+    Slot *s = &slots[i];
+    // The program still wants it: the person left.
+    s->left = s->full_width != 0 && [s->window isVisible];
+    s->moving = 0; s->full = 0;
+    if (!s->full_width) put_back(i);
+    lay_out(i);
+    full_step(i);
+}
+// There is no space for it: the window covers the screen in the one that it is in.
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)w {
+    int i = slot_of(w); if (i < 0) return;
+    slots[i].moving = 0; slots[i].left = 1;
+    [w setStyleMask:NSWindowStyleMaskBorderless];
+    [w setLevel:NSMainMenuWindowLevel + 1];
+    [w setFrame:[([w screen] ?: [NSScreen mainScreen]) frame] display:YES];
+    lay_out(i);
+}
+- (void)windowDidFailToExitFullScreen:(NSWindow *)w { int i = slot_of(w); if (i >= 0) { slots[i].moving = 0; lay_out(i); } }
+- (void)windowDidBecomeKey:(NSNotification *)n {
+    if (scripted) return;
+    hold_pointer();
+    int i = slot_of([n object]);
+    if (i < 0) return;
+    if (slots[i].low) { slots[i].low = 0; to_runtime(EV_MINIMIZE, slots[i].id, 0, 0, 0, 0); }
+    to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0);
+}
+- (void)windowDidResignKey:(NSNotification *)n { if (scripted) return; hold_pointer(); int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 0, 0, 0, 0); }
 - (void)windowDidMiniaturize:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_MINIMIZE, slots[i].id, 1, 0, 0, 0); }
 - (void)windowDidDeminiaturize:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_MINIMIZE, slots[i].id, 0, 0, 0, 0); }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { to_runtime(EV_QUIT, 0, 0, 0, 0, 0); return NSTerminateCancel; }
@@ -410,6 +607,37 @@ static void menus(void) {
 static void start(void) {
     if (!go || atomic_exchange(&started, 1)) return;
     dispatch_semaphore_signal(go);
+}
+
+// Work for the main thread, also while it still waits for AppKit to be wanted: a program may ask about displays before
+// it has a window, or without ever having one. Before that each piece of work comes with a signal of its own.
+typedef struct Early { void (^work)(void); struct Early *next; } Early;
+static Early *early, **early_end = &early;
+static pthread_mutex_t early_lock = PTHREAD_MUTEX_INITIALIZER;
+static BOOL runs;       // whether AppKit's loop has begun or is about to
+void mast_ui_work(void (^work)(void)) {
+    pthread_mutex_lock(&early_lock);
+    if (runs || !go) { pthread_mutex_unlock(&early_lock); on_main(work); return; }
+    Early *e = malloc(sizeof *e);
+    *e = (Early){ Block_copy(work), NULL };
+    *early_end = e;
+    early_end = &e->next;
+    pthread_mutex_unlock(&early_lock);
+    dispatch_semaphore_signal(go);
+}
+static void wait_until_wanted(void) {
+    for (;;) {
+        dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+        pthread_mutex_lock(&early_lock);
+        Early *e = early;
+        if (e) { early = e->next; if (!early) early_end = &early; }
+        else runs = YES;
+        pthread_mutex_unlock(&early_lock);
+        if (!e) return;
+        @autoreleasepool { e->work(); }
+        Block_release(e->work);
+        free(e);
+    }
 }
 
 // The process's main thread: it waits until the program first wants AppKit, then runs it for good.
@@ -456,7 +684,7 @@ static void script_key(uint64_t vk, uint64_t scan, int down, uint64_t ch, uint64
     if (script_slot < 0 || !slots[script_slot].used) return;
     uint64_t id = slots[script_slot].id;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    on_main(^{ to_runtime(EV_KEY, id, vk | (scan << 16), down ? 1 : 0, ch, m); dispatch_semaphore_signal(done); });
+    on_main(^{ mast_input_key((uint32_t)vk, (uint32_t)scan, down, 0); to_runtime(EV_KEY, id, vk | (scan << 16), down ? 1 : 0, ch, m); dispatch_semaphore_signal(done); });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     dispatch_release(done);
     usleep(15000);
@@ -541,6 +769,43 @@ static int script_snap(const char *path) {
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     dispatch_release(done);
+    return ok;
+}
+// The script's window as it is on the screen, with the layers that bridges draw in: `snap` has only what GDI drew. A
+// process may see its own windows without being allowed to record the screen. The function isn't in the SDK any more.
+// With `all`, it is all of the program's windows as they lie over each other, but nobody else's.
+static int script_window(const char *path, BOOL all) {
+    if (script_slot < 0) return 0;
+    CGImageRef (*create)(CGRect, uint32_t, uint32_t, uint32_t) = dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    CGImageRef (*create_of)(CGRect, CFArrayRef, uint32_t) = dlsym(RTLD_DEFAULT, "CGWindowListCreateImageFromArray");
+    __block uint32_t number = 0;
+    __block CGRect place = CGRectNull;
+    __block CFMutableArrayRef list = NULL;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    on_main(^{
+        NSWindow *w = slots[script_slot].window;
+        number = (uint32_t)[w windowNumber];
+        if (all) {
+            NSRect f = [w frame];
+            for (int i = 0; i < SLOTS; i++) if (slots[i].used && [slots[i].window isVisible]) f = NSUnionRect(f, [slots[i].window frame]);
+            place = CGRectMake(f.origin.x, NSMaxY([[[NSScreen screens] firstObject] frame]) - NSMaxY(f), f.size.width, f.size.height);
+            list = CFArrayCreateMutable(NULL, 0, NULL);
+            for (NSNumber *n in [NSWindow windowNumbersWithOptions:0]) CFArrayAppendValue(list, (const void *)(uintptr_t)[n unsignedIntValue]);
+        }
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
+    // kCGWindowListOptionIncludingWindow; kCGWindowImageBoundsIgnoreFraming.
+    CGImageRef image = all ? (create_of ? create_of(place, list, 0) : NULL) : create ? create(CGRectNull, 1 << 3, number, 1) : NULL;
+    if (list) CFRelease(list);
+    if (!image) return 0;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
+    int ok = 0;
+    if (dest) { CGImageDestinationAddImage(dest, image, NULL); ok = CGImageDestinationFinalize(dest); CFRelease(dest); }
+    CFRelease(url);
+    CGImageRelease(image);
     return ok;
 }
 static void say_script(const char *what, const char *detail) {
@@ -642,11 +907,12 @@ static void *run_script(void *arg) {
             }
         } else if (!strcmp(line, "key")) ok = script_named_key(rest);
         else if (!strcmp(line, "snap")) ok = script_snap(rest);
+        else if (!strcmp(line, "screen") || !strcmp(line, "scene")) ok = script_window(rest, line[1] == 'c' && line[2] == 'e');
         else if (!strcmp(line, "click") || !strcmp(line, "dclick") || !strcmp(line, "rclick")) {
             int x = 0, y = 0;
             if (sscanf(rest, "%d %d", &x, &y) != 2 || script_slot < 0) ok = 0;
             else {
-                // a: 0 move, 1 to 3 a button down, 4 to 6 up, 7 to 9 a double click, as MastView sends them.
+                // a: 0 move, 1 to 3 a button down, 4 to 6 up, 7 to 9 a double click, as MastWindowView sends them.
                 uint64_t button = line[0] == 'r' ? 2 : 1, id = slots[script_slot].id;
                 // A double click is a click, then a second press that AppKit counts as the second.
                 uint64_t steps[5] = { 0, button, button + 3, button + 6, button + 3 };
@@ -654,12 +920,20 @@ static void *run_script(void *arg) {
                 for (int k = 0; k < count; k++) {
                     uint64_t what = steps[k];
                     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-                    on_main(^{ to_runtime(EV_MOUSE, id, what, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, 0); dispatch_semaphore_signal(done); });
+                    on_main(^{
+                        if (what) mast_input_button((uint32_t)button - 1, (what - 1) / 3 != 1);
+                        to_runtime(EV_MOUSE, id, what, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, 0);
+                        dispatch_semaphore_signal(done);
+                    });
                     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
                     dispatch_release(done);
                     usleep(30000);
                 }
             }
+        }
+        else if (!strcmp(line, "by")) {     // the mouse moves by that much, as raw input sees it
+            int x = 0, y = 0;
+            if (sscanf(rest, "%d %d", &x, &y) != 2) ok = 0; else on_main(^{ mast_input_by(x, y); });
         }
         else if (!strcmp(line, "log")) say_script("log", rest);
         else ok = 0;
@@ -700,7 +974,7 @@ static void *embed_reader(void *unused) {
 }
 
 void mast_ui_main(void) {
-    dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+    wait_until_wanted();
     const char *embed = getenv("MAST_EMBED");
     if (embed && *embed) {
         embed_fd = atoi(embed);
@@ -715,8 +989,9 @@ void mast_ui_main(void) {
     if (script && *script) { scripted = 1; pthread_t t; pthread_create(&t, NULL, run_scripts, strdup(script)); pthread_detach(t); }
     @autoreleasepool {
         // No saved state: a Windows program puts its windows back itself, and macOS would otherwise offer to reopen
-        // the windows of a process that quit, which it can't.
-        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"NSQuitAlwaysKeepsWindows": @NO}];
+        // the windows of a process that quit, which it can't. After crashes it asks so in an alert that holds up the
+        // start; only ApplePersistenceIgnoreState stops that, at the price of a line of AppKit's on stderr.
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"NSQuitAlwaysKeepsWindows": @NO, @"ApplePersistenceIgnoreState": @YES}];
         [NSApplication sharedApplication];
         delegate = [[MastDelegate alloc] init];
         [NSApp setDelegate:delegate];
@@ -731,18 +1006,20 @@ void mast_ui_main(void) {
     for (;;) @autoreleasepool { [NSApp run]; }
 }
 
-static NSRect mac_rect(int64_t x, int64_t y, int64_t w, int64_t h) {
-    return NSMakeRect(x, screen_height - (y + h), w, h);
-}
-
 // Shows a copy of pixels, made now, in a window's view.
 static void present(int i, const uint8_t *pixels, size_t w, size_t h, size_t stride) {
     if (!w || !h || !pixels) return;
     if (i == embedded_slot) { embed_send(1, pixels, w, h, stride); return; }
-    CFDataRef data = CFDataCreate(NULL, pixels, stride * h);
+    int alphas = slots[i].alphas;
+    CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+    CFDataAppendBytes(data, pixels, (CFIndex)(stride * h));
+    if (alphas == 2) {
+        uint32_t *v = (uint32_t *)CFDataGetMutableBytePtr(data), key = slots[i].key;
+        for (size_t n = 0; n < stride * h / 4; n++) v[n] = (v[n] & 0xFFFFFF) == key ? 0 : v[n] | 0xFF000000;
+    }
     CGDataProviderRef p = CGDataProviderCreateWithCFData(data);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGImageRef image = CGImageCreate(w, h, 8, 32, stride, space, kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+    CGImageRef image = CGImageCreate(w, h, 8, 32, stride, space, kCGBitmapByteOrder32Little | (alphas ? kCGImageAlphaPremultipliedFirst : kCGImageAlphaNoneSkipFirst),
         p, NULL, false, kCGRenderingIntentDefault);
     CGColorSpaceRelease(space); CGDataProviderRelease(p); CFRelease(data);
     if (!image) return;
@@ -779,6 +1056,13 @@ static void show_cursor(int on) {
     if (on && cursor_hidden) { [NSCursor unhide]; cursor_hidden = 0; }
     if (!on && !cursor_hidden) { [NSCursor hide]; cursor_hidden = 1; }
 }
+
+// For host/bridge-ui.m, on the main thread.
+NSWindow *mast_ui_window_of(uint64_t slot) { return slot && slot <= SLOTS && slots[slot - 1].used ? slots[slot - 1].window : nil; }
+// How a bridge's layer lies in the window: where, and how large a point of the program's is.
+void mast_ui_fit(uint64_t slot, double *scale, double *x, double *y) { *scale = 1; *x = *y = 0; if (slot && slot <= SLOTS && slots[slot - 1].used) fit_of((int)slot - 1, scale, x, y); }
+int mast_ui_is_full(uint64_t slot) { return slot && slot <= SLOTS && slots[slot - 1].used && slots[slot - 1].full_width != 0; }
+NSView *mast_ui_view_of(uint64_t slot) { return slot && slot <= SLOTS && slots[slot - 1].used ? slots[slot - 1].view : nil; }
 
 uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     switch (what) {
@@ -819,22 +1103,21 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         pthread_mutex_unlock(&slots_lock);
         start();
         int64_t x = (int32_t)b, y = (int32_t)(b >> 32), w = (int32_t)c, h = (int32_t)(c >> 32);
+        s->x = x; s->y = y; s->width = w; s->height = h;
         uint64_t flags = d;
         on_main(^{
-            NSWindowStyleMask mask = 0;
-            if (flags & W_TITLED) mask |= NSWindowStyleMaskTitled;
-            if (flags & W_RESIZABLE) mask |= NSWindowStyleMaskResizable;
-            if (flags & W_CLOSABLE) mask |= NSWindowStyleMaskClosable;
-            if (flags & W_MINIMIZABLE) mask |= NSWindowStyleMaskMiniaturizable;
-            if (!(flags & W_TITLED)) mask = NSWindowStyleMaskBorderless;
-            NSWindow *win = [[NSWindow alloc] initWithContentRect:mac_rect(x, y, w > 0 ? w : 1, h > 0 ? h : 1)
-                styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+            MastWindow *win = [[MastWindow alloc] initWithContentRect:mac_rect(x, y, w > 0 ? w : 1, h > 0 ? h : 1)
+                styleMask:mask_of(flags) backing:NSBackingStoreBuffered defer:NO];
+            win->slot = i;
+            // Beside a full-screen window, in its space.
+            [win setCollectionBehavior:NSWindowCollectionBehaviorFullScreenAuxiliary];
             [win setReleasedWhenClosed:NO];
             [win setRestorable:NO];
             [win setDelegate:delegate];
             [win setAcceptsMouseMovedEvents:YES];
             if (flags & W_TOPMOST) [win setLevel:NSFloatingWindowLevel];
-            MastView *v = [[MastView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+            if (flags & W_THROUGH) [win setIgnoresMouseEvents:YES];
+            MastWindowView *v = [[MastWindowView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
             v->slot = i;
             [v setWantsLayer:YES];
             [[v layer] setContentsGravity:kCAGravityTopLeft];
@@ -873,11 +1156,13 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             if (!w) return;
             switch (how) {
             case 0: [w orderOut:nil]; script_key_gone(i); break;
-            case 1: take_key(i); break;
-            case 2: [w orderFront:nil]; break;
-            case 3: [w miniaturize:nil]; break;
+            case 1: take_key(i); full_step(i); break;
+            case 2: [w orderFront:nil]; full_step(i); break;
+            // One that fills the screen has a space of its own to be left in; the program's window comes back when
+            // the person comes back to it.
+            case 3: if (slots[i].full_width) slots[i].low = 1; else [w miniaturize:nil]; break;
             case 4: if (![w isZoomed]) [w zoom:nil]; take_key(i); break;
-            case 5: if ([w isMiniaturized]) [w deminiaturize:nil]; else if ([w isZoomed]) [w zoom:nil]; break;
+            case 5: if (slots[i].low) slots[i].low = 0; else if ([w isMiniaturized]) [w deminiaturize:nil]; else if ([w isZoomed]) [w zoom:nil]; break;
             }
         });
         return 1;
@@ -889,9 +1174,93 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         int64_t x = (int32_t)b, y = (int32_t)(b >> 32), w = (int32_t)c, h = (int32_t)(c >> 32);
         on_main(^{
             NSWindow *win = slots[i].window;
-            if (!win) return;
+            slots[i].x = x; slots[i].y = y; slots[i].width = w; slots[i].height = h;
+            if (!win || slots[i].full_width || slots[i].full || slots[i].moving) return;
             NSRect r = [win frameRectForContentRect:mac_rect(x, y, w > 0 ? w : 1, h > 0 ? h : 1)];
             if (!NSEqualRects(r, [win frame])) [win setFrame:r display:NO];
+        });
+        return 1;
+    }
+    case UI_WINDOW_STYLE: {
+        // a: the slot; b: the flags that it has from now on, as in UI_WINDOW_NEW.
+        int i = (int)a - 1;
+        if (i < 0 || i >= SLOTS || !slots[i].used) return 0;
+        on_main(^{
+            Slot *s = &slots[i];
+            uint64_t was = s->flags;
+            s->flags = b;
+            if (!s->window || was == b || s->full_width || s->full || s->moving) return;
+            if ((was ^ b) & W_THROUGH) [s->window setIgnoresMouseEvents:(b & W_THROUGH) != 0];
+            if (mask_of(was) != mask_of(b)) {
+                NSRect inside = [s->window contentRectForFrameRect:[s->window frame]];
+                NSString *title = [[[s->window title] retain] autorelease];
+                [s->window setStyleMask:mask_of(b)];
+                [s->window setTitle:title];
+                [s->window setFrame:[s->window frameRectForContentRect:inside] display:YES];
+                [s->window makeFirstResponder:s->view];
+            }
+            if ((was ^ b) & W_TOPMOST) [s->window setLevel:(b & W_TOPMOST) ? NSFloatingWindowLevel : NSNormalWindowLevel];
+        });
+        return 1;
+    }
+    case UI_FULL: {
+        // a: the slot; b: width | height << 32 of the program's screen, which the window fills, or 0.
+        int i = (int)a - 1;
+        if (i < 0 || i >= SLOTS || !slots[i].used || i == embedded_slot) return 0;
+        on_main(^{
+            Slot *s = &slots[i];
+            int64_t w = (int64_t)(b & 0xFFFFFFFF), h = (int64_t)(b >> 32);
+            if (!s->window || (s->full_width == w && s->full_height == h)) return;
+            if (!s->full_width) s->left = 0;
+            BOOL was_left = s->left && w == 0;
+            s->full_width = w;
+            s->full_height = h;
+            if (was_left) { s->left = 0; put_back(i); }
+            if (!w) s->low = 0;
+            full_step(i);
+        });
+        return 1;
+    }
+    case UI_MODE: {
+        // a: which of the main display's modes, or -1 for the one it has; b: where its width, height and refresh rate
+        // go, 8 bytes each. How many there are.
+        extern uint64_t mast_bridge_mode(uint64_t which, uint64_t *out);
+        return mast_bridge_mode(a, (uint64_t *)b);
+    }
+    case UI_POWER: {
+        // The Mac's power: bit 0: it has a battery, 1: it is on mains, 2: it charges; bits 8 to 15 percent; from bit 32
+        // the seconds left. 0: nothing is known.
+        CFTypeRef info = IOPSCopyPowerSourcesInfo();
+        if (!info) return 0;
+        CFArrayRef list = IOPSCopyPowerSourcesList(info);
+        uint64_t r = 2;
+        CFStringRef from = IOPSGetProvidingPowerSourceType(info);
+        if (from && CFEqual(from, CFSTR(kIOPMBatteryPowerKey))) r = 0;
+        for (CFIndex i = 0; list && i < CFArrayGetCount(list); i++) {
+            NSDictionary *d = (NSDictionary *)IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(list, i));
+            if (![[d objectForKey:@kIOPSTypeKey] isEqual:@kIOPSInternalBatteryType]) continue;
+            int64_t now = [[d objectForKey:@kIOPSCurrentCapacityKey] longLongValue], most = [[d objectForKey:@kIOPSMaxCapacityKey] longLongValue];
+            int64_t left = [[d objectForKey:@kIOPSTimeToEmptyKey] longLongValue];
+            r |= 1;
+            if ([[d objectForKey:@kIOPSIsChargingKey] boolValue]) r |= 4;
+            if (most > 0) r |= (uint64_t)(now * 100 / most) << 8;
+            if (left > 0) r |= (uint64_t)(left * 60) << 32;
+        }
+        if (list) CFRelease(list);
+        CFRelease(info);
+        return r;
+    }
+    case UI_AWAKE: {
+        // SetThreadExecutionState: a: whether the system stays awake, b: whether the display does.
+        static id<NSObject> activity;
+        static uint64_t now;
+        uint64_t next = a | b << 1;
+        on_main(^{
+            if (next == now) return;
+            now = next;
+            NSProcessInfo *p = [NSProcessInfo processInfo];
+            if (activity) { [p endActivity:activity]; [activity release]; activity = nil; }
+            if (next) activity = [[p beginActivityWithOptions:NSActivityUserInitiated | ((next & 1) ? NSActivityIdleSystemSleepDisabled : 0) | ((next & 2) ? NSActivityIdleDisplaySleepDisabled : 0) reason:@"A Windows program asked to stay awake"] retain];
         });
         return 1;
     }
@@ -1002,12 +1371,49 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     case UI_BEEP:
         on_main(^{ NSBeep(); });
         return 1;
+    case UI_RAW: mast_input_raw(a != 0); return 1;
+    case UI_CURSOR_PLACE: {
+        // SetCursorPos: a and b: the point on the screen. Only the program in front may move the Mac's pointer.
+        if (scripted) return 1;
+        CGPoint to = CGPointMake((double)(int64_t)a, (double)(int64_t)b);
+        on_main(^{
+            if (![NSApp isActive]) return;
+            CGPoint there = on_mac(to);
+            if (held) { held_at = there; keep_inside(); CGWarpMouseCursorPosition(held_at); return; }
+            CGWarpMouseCursorPosition(there);
+            // Without this the Mac ignores the mouse for a quarter of a second.
+            CGAssociateMouseAndMouseCursorPosition(true);
+        });
+        return 1;
+    }
+    case UI_CURSOR_CLIP: {
+        // ClipCursor: a: the slot of the program's window that is active, or 0 for none; b and c: the rectangle's
+        // corner and its size on the screen, x | y << 32. See hold_pointer.
+        int i = (int)a - 1;
+        if (scripted || i >= SLOTS) return 1;
+        CGRect r = CGRectMake((int32_t)(uint32_t)b, (int32_t)(b >> 32), (uint32_t)c, (double)(c >> 32));
+        on_main(^{ clip_slot = i; clip_asked = r; hold_pointer(); });
+        return 1;
+    }
     case UI_ALPHA: {
-        // SetLayeredWindowAttributes: a: the slot; b: the opacity, 0 to 255.
+        // A layered window: a: the slot; b: the opacity, 0 to 255; c: 1 if its pixels have alphas, 2 if those of the
+        // color d, 0x00RRGGBB, are seen through.
         int i = (int)a - 1;
         if (i < 0 || i >= SLOTS || !slots[i].used) return 0;
         CGFloat alpha = (CGFloat)(b & 0xFF) / 255.0;
-        on_main(^{ NSWindow *w = slots[i].window; if (w) { [w setOpaque:alpha >= 1.0]; [w setAlphaValue:alpha]; } });
+        slots[i].key = (uint32_t)d;
+        slots[i].alphas = (int)c;
+        on_main(^{
+            NSWindow *w = slots[i].window;
+            if (!w) return;
+            [w setAlphaValue:alpha];
+            if ([w isOpaque] != (c == 0)) {
+                [w setOpaque:c == 0];
+                [w setBackgroundColor:c ? [NSColor clearColor] : [NSColor windowBackgroundColor]];
+                [w setHasShadow:c == 0];
+                [[slots[i].view layer] setBackgroundColor:c ? NULL : [[NSColor windowBackgroundColor] CGColor]];
+            }
+        });
         return 1;
     }
     case UI_DRAG_EFFECT: {

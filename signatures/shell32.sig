@@ -250,3 +250,28 @@ MastEnumFormats_Next i32(ptr,u32,u64,u64) implemented -
 MastEnumFormats_Skip i32(ptr,u32) implemented -
 MastEnumFormats_Reset i32(ptr) implemented -
 MastEnumFormats_Clone i32(ptr,u64) implemented -
+
+module shell_more shellapi
+SHAppBarMessage u64(u32,ptr) partial
+SHGetStockIconInfo i32(u32,u32,ptr) partial
+Shell_NotifyIconGetRect i32(ptr,ptr) stub 0x80004005 -
+SHQueryUserNotificationState i32(ptr) implemented
+
+module shell_more shlobj_core
+SHChangeNotifyRegister u32(handle,i32,i32,u32,i32,ptr) @2 partial
+SHChangeNotifyDeregister bool(u32) @4 partial
+SHDefExtractIconW i32(wstr,i32,u32,ptr,ptr,u32) @6 partial
+SHDefExtractIconA i32(str,i32,u32,ptr,ptr,u32) partial
+SHGetKnownFolderIDList i32(ptr,u32,handle,ptr) implemented
+SHOpenWithDialog i32(handle,ptr) partial
+SHCreateAssociationRegistration i32(ptr,ptr) stub 0x80040154 - https://learn.microsoft.com/en-us/windows/win32/api/shobjidl/nf-shobjidl-shcreateassociationregistration
+
+module shell_more shellapi
+SHGetImageList i32(i32,ptr,ptr) @727 partial
+
+module shell_more shobjidl_core
+SetCurrentProcessExplicitAppUserModelID i32(wstr) implemented
+GetCurrentProcessExplicitAppUserModelID i32(ptr) implemented
+
+module shell_com shellapi
+SHGetPropertyStoreForWindow i32(handle,ptr,ptr) partial

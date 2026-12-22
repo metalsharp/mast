@@ -1,0 +1,270 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! rpcrt4.dll's UUIDs and its texts: the UUID functions of Microsoft's RPC reference and RFC 4122, string
+//! bindings, which protocol sequences there are, and the texts of statuses. The runtime itself is in `rpc`.
+
+use crate::apartment::C_LAST_UUID;
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, scratch};
+use crate::state::*;
+use crate::text::{ANSI, narrow, widen};
+
+pub const RPC_OK: u64 = 0;
+pub const OUT_OF_MEMORY: u64 = 14;
+pub const INVALID_ARG: u64 = 87;
+pub const INVALID_STRING_BINDING: u64 = 1700;
+pub const PROTSEQ_NOT_SUPPORTED: u64 = 1703;
+pub const INVALID_RPC_PROTSEQ: u64 = 1704;
+pub const INVALID_STRING_UUID: u64 = 1705;
+const UUID_LOCAL_ONLY: u64 = 1824;
+
+/// A random UUID, version 4.
+pub fn UuidCreate<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(INVALID_ARG); } crate::dragdrop::CoCreateGuid(s, to)?; Ok(RPC_OK) }
+/// Version 1: the time in units of 100 ns from 15 October 1582, a clock sequence, and a node. The node is random
+/// with the multicast bit, as RFC 4122 has it for one without a network card's address, so the UUID is only this
+/// computer's: RPC_S_UUID_LOCAL_ONLY.
+pub fn UuidCreateSequential<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(INVALID_ARG); }
+    let r = record(s);
+    if peek(r + crate::apartment::C_NODE) == 0 {
+        let b = scratch(s, 8);
+        s.random(b, 8);
+        poke8(b, (peek8(b) & 0x3F) | 0x80);
+        poke8(b + 2, peek8(b + 2) | 1);
+        poke(r + crate::apartment::C_NODE, peek(b));
+    }
+    // 1601 is 6653 days after the start.
+    let mut time = s.now() + 6653 * 864000000000;
+    let last = peek(r + C_LAST_UUID);
+    if time <= last { time = last + 1; }
+    poke(r + C_LAST_UUID, time);
+    s.w64(to, (time & 0xFFFFFFFFFFFF) | (((time >> 48) & 0x0FFF | 0x1000) << 48))?;
+    s.w64(to + 8, peek(r + crate::apartment::C_NODE))?;
+    Ok(UUID_LOCAL_ONLY)
+}
+pub fn I_UuidCreate<S: Sys>(s: &S, to: u64) -> Answer { UuidCreateSequential(s, to) }
+pub fn UuidCreateNil<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(INVALID_ARG); } s.clear(to, 16)?; Ok(RPC_OK) }
+/// A UUID, where 0 is the nil one.
+fn uuid<S: Sys>(s: &S, at: u64) -> Result<(u64, u64), Fault> { if at == 0 { Ok((0, 0)) } else { guid(s, at) } }
+fn ok<S: Sys>(s: &S, status: u64) -> Result<(), Fault> { s.want32(status, 0) }
+pub fn UuidIsNil<S: Sys>(s: &S, a: u64, status: u64) -> Answer { ok(s, status)?; Ok(if uuid(s, a)? == (0, 0) { 1 } else { 0 }) }
+pub fn UuidEqual<S: Sys>(s: &S, a: u64, b: u64, status: u64) -> Answer { ok(s, status)?; Ok(if uuid(s, a)? == uuid(s, b)? { 1 } else { 0 }) }
+/// By the fields in their order, each as a number: -1, 0 or 1.
+pub fn UuidCompare<S: Sys>(s: &S, a: u64, b: u64, status: u64) -> Answer {
+    ok(s, status)?;
+    let (x, y) = (uuid(s, a)?, uuid(s, b)?);
+    let order = |g: (u64, u64)| -> (u64, u64) { (((g.0 & 0xFFFFFFFF) << 32) | ((g.0 >> 16) & 0xFFFF0000) | (g.0 >> 48), turned(g.1)) };
+    let (p, q) = (order(x), order(y));
+    Ok(if p == q { 0 } else if p.0 < q.0 || (p.0 == q.0 && p.1 < q.1) { 0xFFFFFFFF } else { 1 })
+}
+fn turned(v: u64) -> u64 { let mut r = 0u64; for i in 0..8u64 { r = (r << 8) | ((v >> ((8 * i) as u32)) & 0xFF); } r }
+/// C706's hash of a UUID, by two sums over its bytes.
+pub fn UuidHash<S: Sys>(s: &S, a: u64, status: u64) -> Answer {
+    ok(s, status)?;
+    let g = uuid(s, a)?;
+    let first = turned(((g.0 & 0xFFFFFFFF) << 32 | (g.0 >> 16) & 0xFFFF0000 | g.0 >> 48) & 0xFFFFFFFFFFFFFFFF);
+    let (mut c0, mut c1) = (0u64, 0u64);
+    for i in 0..16u64 { let b = if i < 8 { (first >> ((8 * i) as u32)) & 0xFF } else { (g.1 >> ((8 * (i - 8)) as u32)) & 0xFF }; c0 += b; c1 += c0; }
+    let x = (255 - c1 % 255) % 255;
+    let y = (c1 + 255 * 16 - c0) % 255;
+    Ok((x | (y << 8)) & 0xFFFF)
+}
+/// "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" in small letters.
+pub fn put_uuid<S: Sys>(b: &mut Buffer<S>, g: (u64, u64)) {
+    b.hex(g.0 & 0xFFFFFFFF, 8, true);
+    b.unit(45);
+    b.hex((g.0 >> 32) & 0xFFFF, 4, true);
+    b.unit(45);
+    b.hex(g.0 >> 48, 4, true);
+    b.unit(45);
+    for i in 0..8u64 { if i == 2 { b.unit(45); } b.hex((g.1 >> ((8 * i) as u32)) & 0xFF, 2, true); }
+}
+/// A text of the runtime's for the program, which RpcStringFree frees.
+pub fn give_text<S: Sys>(s: &S, w: Wide, thin: bool, to: u64) -> Answer {
+    if to == 0 { return Ok(RPC_OK); }
+    let at = if thin {
+        let (from, n, _) = narrow(s, ANSI, w, 63);
+        let at = room(s, n + 1);
+        if at != 0 { s.give(at, from, n)?; s.w8(at + n, 0)?; }
+        at
+    } else { task_text(s, w) };
+    s.w64(to, at)?;
+    Ok(if at == 0 { OUT_OF_MEMORY } else { RPC_OK })
+}
+/// A text of the program's, where 0 is empty.
+pub fn take_text<S: Sys>(s: &S, at: u64, thin: bool) -> Result<Wide, Fault> {
+    if at == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    if !thin { return s.wide(at); }
+    let n = s.length(at, 1)?;
+    Ok(widen(s, ANSI, s.span(at, n + 1, READ)?, n).0)
+}
+fn to_string<S: Sys>(s: &S, a: u64, to: u64, thin: bool) -> Answer {
+    if to == 0 { return Ok(INVALID_ARG); }
+    let g = uuid(s, a)?;
+    let mut b = Buffer::new(s);
+    put_uuid(&mut b, g);
+    let w = b.done();
+    give_text(s, w, thin, to)
+}
+pub fn UuidToStringW<S: Sys>(s: &S, a: u64, to: u64) -> Answer { to_string(s, a, to, false) }
+pub fn UuidToStringA<S: Sys>(s: &S, a: u64, to: u64) -> Answer { to_string(s, a, to, true) }
+/// A UUID's text without braces. None if it isn't one.
+pub fn parse_uuid(w: Wide) -> Option<(u64, u64)> {
+    if w.count != 36 { return None; }
+    let (mut a, mut b, mut n) = (0u64, 0u64, 0u64);
+    for i in 0..36u64 {
+        let u = w.get(i);
+        if i == 8 || i == 13 || i == 18 || i == 23 { if u != 45 { return None; } continue; }
+        let d = if u >= 48 && u <= 57 { u - 48 } else if (u | 32) >= 97 && (u | 32) <= 102 { (u | 32) - 87 } else { return None; };
+        if n < 16 { a = (a << 4) | d; } else { b = (b << 4) | d; }
+        n += 1;
+    }
+    Some(((a >> 32) | (((a >> 16) & 0xFFFF) << 32) | ((a & 0xFFFF) << 48), turned(b)))
+}
+fn from_string<S: Sys>(s: &S, text: u64, to: u64, thin: bool) -> Answer {
+    if to == 0 { return Ok(INVALID_ARG); }
+    if text == 0 { s.clear(to, 16)?; return Ok(RPC_OK); }
+    let w = take_text(s, text, thin)?;
+    let Some(g) = parse_uuid(w) else { return Ok(INVALID_STRING_UUID); };
+    put_guid(s, to, g)?;
+    Ok(RPC_OK)
+}
+pub fn UuidFromStringW<S: Sys>(s: &S, text: u64, to: u64) -> Answer { from_string(s, text, to, false) }
+pub fn UuidFromStringA<S: Sys>(s: &S, text: u64, to: u64) -> Answer { from_string(s, text, to, true) }
+/// The pointer becomes 0.
+pub fn RpcStringFreeW<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(INVALID_ARG); }
+    let p = s.r64(at)?;
+    s.w64(at, 0)?;
+    free(s, p);
+    Ok(RPC_OK)
+}
+pub fn RpcStringFreeA<S: Sys>(s: &S, at: u64) -> Answer { RpcStringFreeW(s, at) }
+
+// String bindings: object@protocol:address[endpoint,options], where a backslash takes the next character's meaning.
+
+pub struct Binding { pub object: Wide, pub protocol: Wide, pub address: Wide, pub endpoint: Wide, pub options: Wide }
+
+fn put_quoted<S: Sys>(b: &mut Buffer<S>, w: Wide) {
+    for i in 0..w.count { let u = w.get(i); if u == 64 || u == 58 || u == 92 || u == 91 || u == 93 || u == 44 { b.unit(92); } b.unit(u); }
+}
+pub fn compose<S: Sys>(s: &S, x: &Binding) -> Wide {
+    let mut b = Buffer::new(s);
+    if x.object.count != 0 { b.wide(x.object); b.unit(64); }
+    b.wide(x.protocol);
+    b.unit(58);
+    put_quoted(&mut b, x.address);
+    if x.endpoint.count != 0 || x.options.count != 0 {
+        b.unit(91);
+        put_quoted(&mut b, x.endpoint);
+        if x.options.count != 0 { b.unit(44); b.wide(x.options); }
+        b.unit(93);
+    }
+    b.done()
+}
+/// The text up to one of two characters that isn't quoted, without its backslashes, and where that one is.
+fn part<S: Sys>(s: &S, w: Wide, from: u64, a: u64, b: u64) -> (Wide, u64) {
+    let mut t = Buffer::new(s);
+    let mut i = from;
+    while i < w.count && w.get(i) != a && w.get(i) != b {
+        if w.get(i) == 92 && i + 1 < w.count { i += 1; }
+        t.unit(w.get(i));
+        i += 1;
+    }
+    (t.done(), i)
+}
+pub fn parse_binding<S: Sys>(s: &S, w: Wide) -> Option<Binding> {
+    let none = Wide { at: 0, count: 0 };
+    let mut x = Binding { object: none, protocol: none, address: none, endpoint: none, options: none };
+    let at = w.find(64);
+    let mut i = 0u64;
+    if at < w.count && at < w.find(58) { x.object = w.first(at); if parse_uuid(x.object).is_none() { return None; } i = at + 1; }
+    let (p, j) = part(s, w, i, 58, 58);
+    if j >= w.count || p.count == 0 { return None; }
+    x.protocol = p;
+    let (a, j) = part(s, w, j + 1, 91, 91);
+    x.address = a;
+    if j >= w.count { return Some(x); }
+    let (e, j) = part(s, w, j + 1, 44, 93);
+    x.endpoint = e;
+    if j >= w.count { return None; }
+    let mut end = j;
+    if w.get(j) == 44 { let (o, k) = part(s, w, j + 1, 93, 93); x.options = o; end = k; if k >= w.count { return None; } }
+    // "endpoint=" may stand before it.
+    if x.endpoint.starts(b"endpoint=") { x.endpoint = x.endpoint.from(9); }
+    if end + 1 != w.count { return None; }
+    Some(x)
+}
+fn compose_from<S: Sys>(s: &S, object: u64, protocol: u64, address: u64, endpoint: u64, options: u64, to: u64, thin: bool) -> Answer {
+    if to == 0 { return Ok(RPC_OK); }
+    let x = Binding { object: take_text(s, object, thin)?, protocol: take_text(s, protocol, thin)?, address: take_text(s, address, thin)?, endpoint: take_text(s, endpoint, thin)?, options: take_text(s, options, thin)? };
+    if x.object.count != 0 && parse_uuid(x.object).is_none() { return Ok(INVALID_STRING_UUID); }
+    let w = compose(s, &x);
+    give_text(s, w, thin, to)
+}
+pub fn RpcStringBindingComposeW<S: Sys>(s: &S, object: u64, protocol: u64, address: u64, endpoint: u64, options: u64, to: u64) -> Answer { compose_from(s, object, protocol, address, endpoint, options, to, false) }
+pub fn RpcStringBindingComposeA<S: Sys>(s: &S, object: u64, protocol: u64, address: u64, endpoint: u64, options: u64, to: u64) -> Answer { compose_from(s, object, protocol, address, endpoint, options, to, true) }
+fn parse_to<S: Sys>(s: &S, text: u64, object: u64, protocol: u64, address: u64, endpoint: u64, options: u64, thin: bool) -> Answer {
+    if text == 0 { return Ok(INVALID_STRING_BINDING); }
+    let w = take_text(s, text, thin)?;
+    let Some(x) = parse_binding(s, w) else { return Ok(INVALID_STRING_BINDING); };
+    let mut r = give_text(s, x.object, thin, object)?;
+    if r == RPC_OK { r = give_text(s, x.protocol, thin, protocol)?; }
+    if r == RPC_OK { r = give_text(s, x.address, thin, address)?; }
+    if r == RPC_OK { r = give_text(s, x.endpoint, thin, endpoint)?; }
+    if r == RPC_OK { r = give_text(s, x.options, thin, options)?; }
+    Ok(r)
+}
+pub fn RpcStringBindingParseW<S: Sys>(s: &S, text: u64, object: u64, protocol: u64, address: u64, endpoint: u64, options: u64) -> Answer { parse_to(s, text, object, protocol, address, endpoint, options, false) }
+pub fn RpcStringBindingParseA<S: Sys>(s: &S, text: u64, object: u64, protocol: u64, address: u64, endpoint: u64, options: u64) -> Answer { parse_to(s, text, object, protocol, address, endpoint, options, true) }
+
+/// The protocol sequences that Mast carries: ncalrpc, 1, and ncacn_np, 2. 0 is another real one.
+pub fn protocol(w: Wide) -> Result<u64, u64> {
+    if w.is(b"ncalrpc") { return Ok(1); }
+    if w.is(b"ncacn_np") { return Ok(2); }
+    if w.is(b"ncacn_ip_tcp") || w.is(b"ncadg_ip_udp") || w.is(b"ncacn_http") { return Err(PROTSEQ_NOT_SUPPORTED); }
+    Err(INVALID_RPC_PROTSEQ)
+}
+fn valid<S: Sys>(s: &S, text: u64, thin: bool) -> Answer {
+    if text == 0 { return Ok(INVALID_RPC_PROTSEQ); }
+    let w = take_text(s, text, thin)?;
+    Ok(match protocol(w) { Ok(_) => RPC_OK, Err(e) => e })
+}
+pub fn RpcNetworkIsProtseqValidW<S: Sys>(s: &S, text: u64) -> Answer { valid(s, text, false) }
+pub fn RpcNetworkIsProtseqValidA<S: Sys>(s: &S, text: u64) -> Answer { valid(s, text, true) }
+/// RPC_PROTSEQ_VECTOR: a count and pointers to the texts.
+fn protocols<S: Sys>(s: &S, to: u64, thin: bool) -> Answer {
+    if to == 0 { return Ok(INVALID_ARG); }
+    s.w64(to, 0)?;
+    let v = room(s, 24);
+    if v == 0 { return Ok(OUT_OF_MEMORY); }
+    s.w32(v, 2)?;
+    give_text(s, crate::own::ascii(s, b"ncalrpc"), thin, v + 8)?;
+    give_text(s, crate::own::ascii(s, b"ncacn_np"), thin, v + 16)?;
+    s.w64(to, v)?;
+    Ok(RPC_OK)
+}
+pub fn RpcNetworkInqProtseqsW<S: Sys>(s: &S, to: u64) -> Answer { protocols(s, to, false) }
+pub fn RpcNetworkInqProtseqsA<S: Sys>(s: &S, to: u64) -> Answer { protocols(s, to, true) }
+pub fn RpcProtseqVectorFreeW<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(INVALID_ARG); }
+    let v = s.r64(at)?;
+    s.w64(at, 0)?;
+    if v != 0 { for i in 0..s.r32(v)? { let t = s.r64(v + 8 + 8 * i)?; free(s, t); } free(s, v); }
+    Ok(RPC_OK)
+}
+pub fn RpcProtseqVectorFreeA<S: Sys>(s: &S, at: u64) -> Answer { RpcProtseqVectorFreeW(s, at) }
+/// A status's text, of at most 256 characters: the system's message, or RPC's for what isn't one.
+fn error_text<S: Sys>(s: &S, status: u64, to: u64, thin: bool) -> Answer {
+    if to == 0 { return Ok(INVALID_ARG); }
+    // FORMAT_MESSAGE_FROM_SYSTEM and IGNORE_INSERTS.
+    let n = if thin { crate::k_base::FormatMessageA(s, 0x1200, 0, status, 0, to, 256, 0)? } else { crate::k_base::FormatMessageW(s, 0x1200, 0, status, 0, to, 256, 0)? };
+    if n & 0xFFFFFFFF != 0 { return Ok(RPC_OK); }
+    let w = crate::own::ascii(s, b"The error specified is not a valid Windows RPC error value.");
+    if thin { let (p, k, _) = narrow(s, ANSI, w, 63); s.give(to, p, k)?; s.w8(to + k, 0)?; } else { s.give_wide(to, w)?; s.w16(to + 2 * w.count, 0)?; }
+    Ok(RPC_OK)
+}
+pub fn DceErrorInqTextW<S: Sys>(s: &S, status: u64, to: u64) -> Answer { error_text(s, status, to, false) }
+pub fn DceErrorInqTextA<S: Sys>(s: &S, status: u64, to: u64) -> Answer { error_text(s, status, to, true) }

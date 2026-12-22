@@ -1,0 +1,490 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the COM objects of Mast's own in ole32.dll, oleaut32.dll, rpcrt4.dll and propsys.dll share.
+//!
+//! An object is memory of the guest's: its vtable, its count of references, and what its class keeps. A class's
+//! vtable is a part of a block that its DLL exports, `MastOleTables`, `MastAutoTables`, `MastRpcTables` or `MastPropTables`, whose
+//! methods are functions that the DLL exports too; `prepare` fills it as the DLL starts. IUnknown's methods are one
+//! function each for all of the classes, which know an object's class by the place of its vtable. An object with
+//! several interfaces has a pointer to another vtable for each at an offset, a part, whose class says the offset.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, fill, scratch};
+use crate::state::*;
+
+pub const S_OK: u64 = 0;
+pub const S_FALSE: u64 = 1;
+pub const E_NOTIMPL: u64 = 0x80004001;
+pub const E_NOINTERFACE: u64 = 0x80004002;
+pub const E_POINTER: u64 = 0x80004003;
+pub const E_FAIL: u64 = 0x80004005;
+pub const E_UNEXPECTED: u64 = 0x8000FFFF;
+pub const E_ACCESSDENIED: u64 = 0x80070005;
+pub const E_OUTOFMEMORY: u64 = 0x8007000E;
+pub const E_INVALIDARG: u64 = 0x80070057;
+pub const E_BOUNDS: u64 = 0x8000000B;
+
+/// The last 8 bytes of most of COM's own GUIDs, xxxxxxxx-0000-0000-C000-000000000046.
+pub const C0: u64 = 0x46000000000000C0;
+pub const IUNKNOWN: (u64, u64) = (0, C0);
+
+/// Room for 64 methods.
+pub const ROOM: u64 = 0x200;
+/// The classes of a DLL are 64 numbers.
+pub const EACH: u64 = 64;
+
+// ole32's.
+pub const STREAM: u64 = 0;
+pub const LOCK_BYTES: u64 = 1;
+/// The free-threaded marshaler: its own IUnknown, and its IMarshal, a part.
+pub const FREE_INNER: u64 = 2;
+pub const FREE_MARSHAL: u64 = 3;
+pub const STD_MARSHAL: u64 = 4;
+pub const GLOBAL_TABLE: u64 = 5;
+pub const AGILE: u64 = 6;
+/// An apartment's context: IObjContext, and its parts IComThreadingInfo and IContextCallback.
+pub const CONTEXT: u64 = 7;
+pub const CONTEXT_THREADING: u64 = 8;
+pub const CONTEXT_CALLBACK: u64 = 9;
+pub const BIND_CTX: u64 = 10;
+pub const RUNNING_TABLE: u64 = 11;
+pub const MONIKER: u64 = 12;
+pub const MONIKER_ROT: u64 = 13;
+/// Every enumerator, see `enumerate`.
+pub const ENUM: u64 = 14;
+pub const STORAGE: u64 = 15;
+pub const STORAGE_SETS: u64 = 16;
+pub const DOC_STREAM: u64 = 17;
+pub const PROP_STORAGE: u64 = 18;
+pub const CLIP_DATA: u64 = 19;
+pub const ERROR_INFO: u64 = 20;
+pub const ERROR_CREATE: u64 = 21;
+pub const RESTRICTED: u64 = 22;
+pub const RESTRICTED_LANGUAGE: u64 = 23;
+pub const OLE_ADVISE: u64 = 24;
+pub const DATA_ADVISE: u64 = 25;
+pub const PROP_SETS: u64 = 26;
+pub const STORAGE_ROOT: u64 = 27;
+pub const OWN_FACTORY: u64 = 28;
+/// The IErrorInfo of an error of the Windows Runtime's.
+pub const RESTRICTED_ERROR: u64 = 29;
+pub const OLE_CLASSES: u64 = 30;
+
+// oleaut32's.
+pub const TYPE_LIB: u64 = 64;
+pub const TYPE_LIB_CREATE: u64 = 65;
+pub const TYPE_INFO: u64 = 66;
+pub const TYPE_INFO_CREATE: u64 = 67;
+pub const TYPE_COMP: u64 = 68;
+pub const STD_DISPATCH: u64 = 69;
+pub const STD_DISPATCH_INNER: u64 = 70;
+pub const PICTURE: u64 = 71;
+pub const PICTURE_DISP: u64 = 72;
+pub const PICTURE_STREAM: u64 = 73;
+pub const FONT: u64 = 74;
+pub const FONT_DISP: u64 = 75;
+pub const FONT_STREAM: u64 = 76;
+pub const FONT_POINTS: u64 = 77;
+pub const RECORD_INFO: u64 = 78;
+pub const AUTO_LAST: u64 = 79;
+
+// rpcrt4's.
+pub const PROXY_FACTORY: u64 = 128;
+pub const RPC_LAST: u64 = 130;
+
+// propsys's.
+pub const PROP_STORE: u64 = 192;
+pub const PROP_STORE_NAMED: u64 = 193;
+pub const PROP_STORE_BAG: u64 = 194;
+pub const PROP_LAST: u64 = 195;
+
+pub const NO_CLASS: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// Where an object's own fields begin.
+pub const DATA: u64 = 16;
+
+fn field_of(dll: u64) -> u64 { if dll == 0 { OLE_TABLES } else if dll == 1 { AUTO_TABLES } else if dll == 2 { RPC_TABLES } else { PROP_TABLES } }
+/// A class's vtable, with its DLL loaded if no one has, or 0.
+pub fn vtable<S: Sys>(s: &S, class: u64) -> u64 {
+    let dll = class / EACH;
+    let mut block = s.p(field_of(dll));
+    if block == 0 {
+        let name = if dll == 0 { crate::own::ascii(s, b"ole32.dll") } else if dll == 1 { crate::own::ascii(s, b"oleaut32.dll") } else if dll == 2 { crate::own::ascii(s, b"rpcrt4.dll") } else { crate::own::ascii(s, b"propsys.dll") };
+        let _ = crate::k_base::load_library(s, name, 0);
+        block = s.p(field_of(dll));
+    }
+    if block == 0 { 0 } else { block + ROOM * (class % EACH) }
+}
+/// The class of an object, or NO_CLASS for one that isn't Mast's.
+pub fn class_of<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> {
+    let v = s.r64(o)?;
+    for dll in 0..4u64 {
+        let block = s.p(field_of(dll));
+        if block != 0 && v >= block && v < block + ROOM * EACH { return Ok(EACH * dll + (v - block) / ROOM); }
+    }
+    Ok(NO_CLASS)
+}
+/// Where a class's vtable is in its object.
+fn part_offset(class: u64) -> u64 {
+    match class {
+        FREE_MARSHAL => crate::marshal::FREE_PART,
+        CONTEXT_THREADING => crate::apartment::THREADING_PART,
+        CONTEXT_CALLBACK => crate::apartment::CALLBACK_PART,
+        MONIKER_ROT => crate::moniker::ROT_PART,
+        STORAGE_SETS => crate::storage::SETS_PART,
+        STORAGE_ROOT => crate::storage::ROOT_PART,
+        ERROR_CREATE => crate::errorinfo::CREATE_PART,
+        RESTRICTED_LANGUAGE => crate::errorinfo::LANGUAGE_PART,
+        RESTRICTED_ERROR => crate::errorinfo::ERROR_PART,
+        TYPE_LIB_CREATE => crate::typelib::LIB_PART,
+        TYPE_INFO_CREATE => crate::typelib::INFO_PART,
+        PICTURE_DISP => crate::picture::DISP_PART,
+        PICTURE_STREAM => crate::picture::STREAM_PART,
+        FONT_DISP => crate::olefont::DISP_PART,
+        FONT_STREAM => crate::olefont::STREAM_PART,
+        FONT_POINTS => crate::olefont::POINTS_PART,
+        STD_DISPATCH => crate::dispatch_api::DISPATCH_PART,
+        PROP_STORE_NAMED => crate::propsys::NAMED_PART,
+        PROP_STORE_BAG => crate::propsys::BAG_PART,
+        _ => 0,
+    }
+}
+/// The object that a part is of.
+pub fn whole<S: Sys>(s: &S, part: u64) -> Result<u64, Fault> {
+    let class = class_of(s, part)?;
+    Ok(part - if class == NO_CLASS { 0 } else { part_offset(class) })
+}
+
+/// A new object of a class with one reference: `size` bytes, zeroed. 0 without memory.
+pub fn new<S: Sys>(s: &S, class: u64, size: u64) -> u64 {
+    let v = vtable(s, class);
+    if v == 0 { return 0; }
+    let o = crate::process::guest_keep(s, size);
+    if o == 0 { return 0; }
+    fill(o, 0, size);
+    poke(o, v);
+    poke(o + 8, 1);
+    o
+}
+/// Gives an object another interface: its class's vtable at that class's offset.
+pub fn give_part<S: Sys>(s: &S, o: u64, class: u64) { poke(o + part_offset(class), vtable(s, class)); }
+
+// The methods of any object, the program's too.
+
+pub fn method<S: Sys>(s: &S, o: u64, i: u64) -> Result<u64, Fault> { s.r64(s.r64(o)? + 8 * i) }
+pub fn add_ref<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> {
+    if o == 0 { return Ok(0); }
+    s.call(method(s, o, 1)?, &[o])
+}
+pub fn release<S: Sys>(s: &S, o: u64) -> Result<u64, Fault> {
+    if o == 0 { return Ok(0); }
+    Ok(s.call(method(s, o, 2)?, &[o])? & 0xFFFFFFFF)
+}
+/// QueryInterface with a pointer to the IID of the program's.
+pub fn query_at<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer { Ok(s.call(method(s, o, 0)?, &[o, iid, to])? & 0xFFFFFFFF) }
+/// The interface that an object has by an IID, with a reference, or 0.
+pub fn query<S: Sys>(s: &S, o: u64, iid: (u64, u64)) -> Answer {
+    if o == 0 { return Ok(0); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(0); }
+    s.w64(r, 0)?;
+    s.w64(r + 8, iid.0)?;
+    s.w64(r + 16, iid.1)?;
+    let got = query_at(s, o, r + 8, r)?;
+    let p = s.r64(r)?;
+    free(s, r);
+    Ok(if failed(got) { 0 } else { p })
+}
+/// Calls method `i` with the object and up to seven arguments more; its HRESULT.
+pub fn invoke<S: Sys>(s: &S, o: u64, i: u64, arguments: &[u64]) -> Answer {
+    let mut a = [o, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut n = 0usize;
+    while n < arguments.len() && n < 11 { a[n + 1] = arguments[n]; n += 1; }
+    Ok(s.call(method(s, o, i)?, &a)? & 0xFFFFFFFF)
+}
+
+pub fn failed(r: u64) -> bool { r & 0x80000000 != 0 }
+/// HRESULT_FROM_WIN32.
+pub fn of_win32(e: u64) -> u64 { if e == 0 { 0 } else { 0x80070000 | (e & 0xFFFF) } }
+/// Room of the guest's, for what the program's code is to write or read.
+pub fn room<S: Sys>(s: &S, size: u64) -> u64 { crate::process::guest_keep(s, size) }
+pub fn free<S: Sys>(s: &S, at: u64) { if at != 0 { crate::heap::free(s, s.p(HEAP), at); } }
+pub fn guid<S: Sys>(s: &S, at: u64) -> Result<(u64, u64), Fault> { Ok((s.r64(at)?, s.r64(at + 8)?)) }
+pub fn put_guid<S: Sys>(s: &S, at: u64, g: (u64, u64)) -> Result<(), Fault> { s.w64(at, g.0)?; s.w64(at + 8, g.1) }
+/// Text in CoTaskMemAlloc's memory with a zero after it, or 0.
+pub fn task_text<S: Sys>(s: &S, w: Wide) -> u64 {
+    let at = room(s, 2 * w.count + 2);
+    if at == 0 { return 0; }
+    copy(at, w.at, 2 * w.count);
+    poke16(at + 2 * w.count, 0);
+    at
+}
+/// A copy of a text of the program's in the same memory; 0 stays 0.
+pub fn task_copy<S: Sys>(s: &S, from: u64) -> Answer { if from == 0 { Ok(0) } else { Ok(task_text(s, s.wide(from)?)) } }
+/// Hexadecimal digits in capitals.
+pub fn hex_upper<S: Sys>(b: &mut Buffer<S>, value: u64, digits: u64) {
+    let mut i = digits;
+    while i > 0 { i -= 1; let d = (value >> ((4 * i) as u32)) & 15; b.unit(if d < 10 { 48 + d } else { 55 + d }); }
+}
+/// A GUID of the runtime's memory as text in `b`.
+pub fn guid_text<S: Sys>(b: &mut Buffer<S>, g: (u64, u64)) {
+    b.unit(123);
+    hex_upper(b, g.0 & 0xFFFFFFFF, 8);
+    b.unit(45);
+    hex_upper(b, (g.0 >> 32) & 0xFFFF, 4);
+    b.unit(45);
+    hex_upper(b, g.0 >> 48, 4);
+    b.unit(45);
+    for i in 0..8u64 {
+        if i == 2 { b.unit(45); }
+        hex_upper(b, (g.1 >> ((8 * i) as u32)) & 0xFF, 2);
+    }
+    b.unit(125);
+}
+/// The process's record of what COM and OLE keep, see the C_ fields of `apartment`.
+pub fn record<S: Sys>(s: &S) -> u64 {
+    let r = s.p(OLE_RECORD);
+    if r != 0 { return r; }
+    let r = crate::own::keep(crate::apartment::C_SIZE);
+    s.set_p(OLE_RECORD, r);
+    r
+}
+/// The same of the thread.
+pub fn thread_record<S: Sys>(s: &S) -> u64 {
+    let r = s.t(OLE_THREAD);
+    if r != 0 { return r; }
+    let r = crate::own::keep(crate::apartment::A_SIZE);
+    s.set_t(OLE_THREAD, r);
+    r
+}
+
+// IUnknown of all of them.
+
+const IID_ISEQUENTIALSTREAM: (u64, u64) = (0x11CE2A1C0C733A30, 0x3D774400AA00E5AD);
+pub const IID_IRESTRICTED: (u64, u64) = (0x427D4C8882BA7092, 0x7EB6FE93DD16BCA7);
+const IID_ILANGUAGE_ERROR: (u64, u64) = (0x116CDF8304A2DBF3, 0x7DE0F6AB12084609);
+const IID_IDISPATCH: (u64, u64) = (0x20400, C0);
+
+/// Which interface of an object an IID asks for: the class that has its vtable, or NO_CLASS.
+fn offered<S: Sys>(s: &S, class: u64, o: u64, iid: (u64, u64)) -> Result<u64, Fault> {
+    if iid.0 == 0 && iid.1 == C0 { return Ok(class); }
+    let low = if iid.1 == C0 && iid.0 >> 32 == 0 { iid.0 } else { 0 };
+    Ok(match class {
+        STREAM | DOC_STREAM => if low == 0xC || iid == IID_ISEQUENTIALSTREAM { class } else { NO_CLASS },
+        LOCK_BYTES => if low == 0xA { class } else { NO_CLASS },
+        FREE_INNER => if low == 3 || low == 0x1CF { FREE_MARSHAL } else { NO_CLASS },
+        STD_MARSHAL => if low == 3 { class } else { NO_CLASS },
+        GLOBAL_TABLE => if low == 0x146 { class } else { NO_CLASS },
+        AGILE => if iid == crate::marshal::IAGILEREFERENCE || iid == crate::marshal::IAGILEOBJECT { class } else { NO_CLASS },
+        CONTEXT => if low == 0x1C6 || low == 0x1C0 { class } else if low == 0x1CE { CONTEXT_THREADING } else if low == 0x1DA { CONTEXT_CALLBACK } else { NO_CLASS },
+        BIND_CTX => if low == 0xE { class } else { NO_CLASS },
+        RUNNING_TABLE => if low == 0x10 { class } else { NO_CLASS },
+        MONIKER => if low == 0xF || low == 0x109 || low == 0x10C { class } else if iid == crate::moniker::IROTDATA { MONIKER_ROT } else { NO_CLASS },
+        ENUM => if iid == guid(s, o + crate::enumerate::E_IID)? { class } else { NO_CLASS },
+        STORAGE => if low == 0xB { class } else if low == 0x13A { STORAGE_SETS } else if low == 0x12 && crate::storage::is_root(s, o)? { STORAGE_ROOT } else { NO_CLASS },
+        PROP_STORAGE => if low == 0x138 { class } else { NO_CLASS },
+        PROP_SETS => if low == 0x13A { class } else { NO_CLASS },
+        CLIP_DATA => if low == 0x10E { class } else { NO_CLASS },
+        ERROR_INFO => if iid == crate::errorinfo::IERRORINFO { class } else if iid == crate::errorinfo::ICREATEERRORINFO { ERROR_CREATE } else { NO_CLASS },
+        RESTRICTED => if iid == IID_IRESTRICTED { class } else if iid == crate::errorinfo::IERRORINFO { RESTRICTED_ERROR } else if iid == IID_ILANGUAGE_ERROR { RESTRICTED_LANGUAGE } else { NO_CLASS },
+        OLE_ADVISE => if low == 0x111 { class } else { NO_CLASS },
+        DATA_ADVISE => if low == 0x110 { class } else { NO_CLASS },
+        OWN_FACTORY => if low == 1 { class } else { NO_CLASS },
+        TYPE_LIB => if low == 0x20402 || low == 0x20411 { class } else if low == 0x20406 || low == 0x2040F { TYPE_LIB_CREATE } else { NO_CLASS },
+        TYPE_INFO => if low == 0x20401 || low == 0x20412 { class } else if low == 0x20405 || low == 0x2040E { TYPE_INFO_CREATE } else { NO_CLASS },
+        TYPE_COMP => if low == 0x20403 { class } else { NO_CLASS },
+        STD_DISPATCH_INNER => if low == 0x20400 { STD_DISPATCH } else { NO_CLASS },
+        PICTURE => if iid == crate::picture::IPICTURE { class } else if iid == crate::picture::IPICTUREDISP || iid == IID_IDISPATCH { PICTURE_DISP } else if low == 0x109 || low == 0x10C { PICTURE_STREAM } else { NO_CLASS },
+        FONT => if iid == crate::olefont::IFONT { class } else if iid == crate::olefont::IFONTDISP || iid == IID_IDISPATCH { FONT_DISP } else if low == 0x109 || low == 0x10C { FONT_STREAM } else if iid == crate::olefont::ICONNECTIONS { FONT_POINTS } else { NO_CLASS },
+        RECORD_INFO => if low == 0x2F { class } else { NO_CLASS },
+        PROP_STORE => if iid == crate::propsys::IPROPERTYSTORE || iid == crate::propsys::ICACHE { class } else if iid == crate::propsys::INAMED { PROP_STORE_NAMED } else if iid == crate::propsys::IBAG { PROP_STORE_BAG } else { NO_CLASS },
+        PROXY_FACTORY => if iid == crate::proxy::IPSFACTORYBUFFER { class } else { NO_CLASS },
+        _ => NO_CLASS,
+    })
+}
+/// What a class lets go of with its object's last reference. The object's own memory goes after it.
+fn last<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    match class {
+        STREAM => crate::stream::gone(s, o),
+        LOCK_BYTES => crate::stream::gone(s, o),
+        FREE_INNER => Ok(()),
+        STD_MARSHAL | GLOBAL_TABLE | OWN_FACTORY | RUNNING_TABLE => Ok(()),
+        AGILE => crate::marshal::agile_gone(s, o),
+        CONTEXT => Ok(()),
+        BIND_CTX => crate::moniker::context_gone(s, o),
+        MONIKER => crate::moniker::gone(s, o),
+        ENUM => crate::enumerate::gone(s, o),
+        STORAGE => crate::storage::storage_gone(s, o),
+        DOC_STREAM => crate::storage::stream_gone(s, o),
+        PROP_STORAGE => crate::propset::gone(s, o),
+        PROP_SETS => crate::propset::sets_gone(s, o),
+        CLIP_DATA => crate::oleclip::gone(s, o),
+        ERROR_INFO => crate::errorinfo::gone(s, o),
+        RESTRICTED => crate::errorinfo::gone(s, o),
+        OLE_ADVISE | DATA_ADVISE => crate::oleapi::holder_gone(s, o),
+        TYPE_LIB => crate::typelib::lib_gone(s, o),
+        TYPE_INFO => crate::typelib::info_gone(s, o),
+        TYPE_COMP => crate::typeinfo::comp_gone(s, o),
+        STD_DISPATCH_INNER => crate::dispatch_api::gone(s, o),
+        PICTURE => crate::picture::gone(s, o),
+        FONT => crate::olefont::gone(s, o),
+        RECORD_INFO => crate::recordinfo::gone(s, o),
+        PROP_STORE => crate::propsys::gone(s, o),
+        _ => Ok(()),
+    }
+}
+/// The object whose IUnknown a part has: itself, or for one made as part of another, that one's.
+fn outer_of<S: Sys>(s: &S, class: u64, o: u64) -> Result<u64, Fault> {
+    if class == FREE_MARSHAL { return s.r64(o + crate::marshal::FREE_OUTER); }
+    if class == STD_DISPATCH { return s.r64(o + crate::dispatch_api::OUTER); }
+    Ok(0)
+}
+/// The free-threaded marshaler's IMarshal and CreateStdDispatch's IDispatch are parts of the program's object.
+fn aggregated(class: u64) -> bool { class == FREE_MARSHAL || class == STD_DISPATCH }
+
+pub fn MastObject_QueryInterface<S: Sys>(s: &S, p: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let class = class_of(s, p)?;
+    if class == NO_CLASS { return Ok(E_UNEXPECTED); }
+    let o = p - part_offset(class);
+    if aggregated(class) {
+        let outer = outer_of(s, class, o)?;
+        return query_at(s, outer, iid, to);
+    }
+    let main = class_of(s, o)?;
+    let wanted = guid(s, iid)?;
+    s.w64(to, 0)?;
+    let found = offered(s, main, o, wanted)?;
+    if found == NO_CLASS { return Ok(E_NOINTERFACE); }
+    if aggregated(found) {
+        // The part's references are the outer object's.
+        let outer = outer_of(s, found, o)?;
+        add_ref(s, outer)?;
+    } else { s.w64(o + 8, s.r64(o + 8)? + 1)?; }
+    s.w64(to, o + part_offset(found))?;
+    Ok(S_OK)
+}
+pub fn MastObject_AddRef<S: Sys>(s: &S, p: u64) -> Answer {
+    let class = class_of(s, p)?;
+    if class == NO_CLASS { return Ok(0); }
+    let o = p - part_offset(class);
+    if aggregated(class) { let outer = outer_of(s, class, o)?; return add_ref(s, outer); }
+    let n = s.r64(o + 8)? + 1;
+    s.w64(o + 8, n)?;
+    Ok(n)
+}
+pub fn MastObject_Release<S: Sys>(s: &S, p: u64) -> Answer {
+    let class = class_of(s, p)?;
+    if class == NO_CLASS { return Ok(0); }
+    let o = p - part_offset(class);
+    if aggregated(class) { let outer = outer_of(s, class, o)?; return release(s, outer); }
+    let n = s.r64(o + 8)?;
+    if n > 1 { s.w64(o + 8, n - 1)?; return Ok(n - 1); }
+    if n == 0 { return Ok(0); }
+    // While it goes it may be asked again, by what it lets go of: it counts as held once more.
+    s.w64(o + 8, 0x40000000)?;
+    let main = class_of(s, o)?;
+    last(s, main, o)?;
+    if lasting(main) { s.w64(o + 8, 1)?; return Ok(0); }
+    s.w64(o, 0)?;
+    free(s, o);
+    Ok(0)
+}
+/// The objects that the process has one of, which stay.
+fn lasting(class: u64) -> bool { class == GLOBAL_TABLE || class == RUNNING_TABLE || class == CONTEXT || class == PROXY_FACTORY }
+/// The one object of such a class, made when it is first asked for, with a reference for the caller.
+pub fn single<S: Sys>(s: &S, class: u64, field: u64, size: u64) -> u64 {
+    let r = record(s);
+    let mut o = peek(r + field);
+    if o == 0 {
+        o = new(s, class, size);
+        poke(r + field, o);
+    }
+    if o != 0 { poke(o + 8, peek(o + 8) + 1); }
+    o
+}
+
+fn fill_class<S: Sys>(s: &S, m: u64, block: u64, class: u64, names: &[&[u8]]) {
+    let at = block + ROOM * (class % EACH);
+    poke(at, crate::module::own(s, m, b"MastObject_QueryInterface"));
+    poke(at + 8, crate::module::own(s, m, b"MastObject_AddRef"));
+    poke(at + 16, crate::module::own(s, m, b"MastObject_Release"));
+    crate::com::fill_table(s, m, at + 24, names);
+}
+/// Fills the vtables of a DLL that has a block of them.
+pub fn prepare<S: Sys>(s: &S, m: u64) {
+    let block = crate::module::own(s, m, b"MastOleTables");
+    if block != 0 { prepare_ole(s, m, block); s.set_p(OLE_TABLES, block); return; }
+    let block = crate::module::own(s, m, b"MastAutoTables");
+    if block != 0 { prepare_auto(s, m, block); s.set_p(AUTO_TABLES, block); return; }
+    let block = crate::module::own(s, m, b"MastRpcTables");
+    if block != 0 { prepare_rpc(s, m, block); s.set_p(RPC_TABLES, block); return; }
+    let block = crate::module::own(s, m, b"MastPropTables");
+    if block != 0 { prepare_prop(s, m, block); s.set_p(PROP_TABLES, block); }
+}
+fn prepare_ole<S: Sys>(s: &S, m: u64, b: u64) {
+    fill_class(s, m, b, STREAM, &crate::stream::STREAM_METHODS);
+    fill_class(s, m, b, LOCK_BYTES, &crate::stream::BYTES_METHODS);
+    fill_class(s, m, b, FREE_INNER, &[]);
+    fill_class(s, m, b, FREE_MARSHAL, &crate::marshal::FREE_METHODS);
+    fill_class(s, m, b, STD_MARSHAL, &crate::marshal::STD_METHODS);
+    fill_class(s, m, b, GLOBAL_TABLE, &crate::marshal::TABLE_METHODS);
+    fill_class(s, m, b, AGILE, &crate::marshal::AGILE_METHODS);
+    fill_class(s, m, b, CONTEXT, &crate::apartment::CONTEXT_METHODS);
+    fill_class(s, m, b, CONTEXT_THREADING, &crate::apartment::THREADING_METHODS);
+    fill_class(s, m, b, CONTEXT_CALLBACK, &crate::apartment::CALLBACK_METHODS);
+    fill_class(s, m, b, BIND_CTX, &crate::moniker::CONTEXT_METHODS);
+    fill_class(s, m, b, RUNNING_TABLE, &crate::moniker::RUNNING_METHODS);
+    fill_class(s, m, b, MONIKER, &crate::moniker::METHODS);
+    fill_class(s, m, b, MONIKER_ROT, &crate::moniker::ROT_METHODS);
+    fill_class(s, m, b, ENUM, &crate::enumerate::METHODS);
+    fill_class(s, m, b, STORAGE, &crate::storage::STORAGE_METHODS);
+    fill_class(s, m, b, STORAGE_SETS, &crate::propset::SETS_METHODS);
+    fill_class(s, m, b, STORAGE_ROOT, &crate::storage::ROOT_METHODS);
+    fill_class(s, m, b, DOC_STREAM, &crate::storage::STREAM_METHODS);
+    fill_class(s, m, b, PROP_STORAGE, &crate::propset::METHODS);
+    fill_class(s, m, b, PROP_SETS, &crate::propset::SETS_METHODS);
+    fill_class(s, m, b, CLIP_DATA, &crate::oleclip::METHODS);
+    fill_class(s, m, b, ERROR_INFO, &crate::errorinfo::METHODS);
+    fill_class(s, m, b, ERROR_CREATE, &crate::errorinfo::CREATE_METHODS);
+    fill_class(s, m, b, RESTRICTED, &crate::errorinfo::RESTRICTED_METHODS);
+    fill_class(s, m, b, RESTRICTED_LANGUAGE, &crate::errorinfo::LANGUAGE_METHODS);
+    fill_class(s, m, b, RESTRICTED_ERROR, &crate::errorinfo::METHODS);
+    fill_class(s, m, b, OLE_ADVISE, &crate::oleapi::OLE_HOLDER_METHODS);
+    fill_class(s, m, b, DATA_ADVISE, &crate::oleapi::DATA_HOLDER_METHODS);
+    fill_class(s, m, b, OWN_FACTORY, &crate::classes::FACTORY_METHODS);
+}
+fn prepare_auto<S: Sys>(s: &S, m: u64, b: u64) {
+    fill_class(s, m, b, TYPE_LIB, &crate::typelib::LIB_METHODS);
+    fill_class(s, m, b, TYPE_LIB_CREATE, &crate::typelib::CREATE_LIB_METHODS);
+    fill_class(s, m, b, TYPE_INFO, &crate::typeinfo::METHODS);
+    fill_class(s, m, b, TYPE_INFO_CREATE, &crate::typelib::CREATE_INFO_METHODS);
+    fill_class(s, m, b, TYPE_COMP, &crate::typeinfo::COMP_METHODS);
+    fill_class(s, m, b, STD_DISPATCH, &crate::dispatch_api::METHODS);
+    fill_class(s, m, b, STD_DISPATCH_INNER, &[]);
+    fill_class(s, m, b, PICTURE, &crate::picture::METHODS);
+    fill_class(s, m, b, PICTURE_DISP, &crate::picture::DISP_METHODS);
+    fill_class(s, m, b, PICTURE_STREAM, &crate::picture::STREAM_METHODS);
+    fill_class(s, m, b, FONT, &crate::olefont::METHODS);
+    fill_class(s, m, b, FONT_DISP, &crate::olefont::DISP_METHODS);
+    fill_class(s, m, b, FONT_STREAM, &crate::olefont::STREAM_METHODS);
+    fill_class(s, m, b, FONT_POINTS, &crate::olefont::POINTS_METHODS);
+    fill_class(s, m, b, RECORD_INFO, &crate::recordinfo::METHODS);
+}
+fn prepare_rpc<S: Sys>(s: &S, m: u64, b: u64) {
+    fill_class(s, m, b, PROXY_FACTORY, &crate::proxy::FACTORY_METHODS);
+    poke(b + crate::rpc::SERVING, crate::module::own(s, m, b"MastRpc_Listen"));
+    poke(b + crate::rpc::SERVING + 8, crate::module::own(s, m, b"MastRpc_Serve"));
+}
+fn prepare_prop<S: Sys>(s: &S, m: u64, b: u64) {
+    fill_class(s, m, b, PROP_STORE, &crate::propsys::METHODS);
+    fill_class(s, m, b, PROP_STORE_NAMED, &crate::propsys::NAMED_METHODS);
+    fill_class(s, m, b, PROP_STORE_BAG, &crate::propsys::BAG_METHODS);
+}
+/// A scratch copy of bytes of the program's.
+pub fn bytes<S: Sys>(s: &S, at: u64, size: u64) -> Result<u64, Fault> {
+    let to = scratch(s, size + 8);
+    if size != 0 { copy(to, s.span(at, size, READ)?, size); }
+    Ok(to)
+}

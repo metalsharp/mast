@@ -1,0 +1,201 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! usp10: Uniscribe on the text functions of gdi32. A text is split where its direction changes, each unit of text has
+//! one glyph, and glyphs stand side by side. Partial: letters of Arabic and of India's scripts aren't joined or
+//! reordered, control characters that embed directions aren't followed, and marks aren't placed over their letters.
+
+use crate::effects::*;
+use crate::k_memory::free_guest;
+use crate::process::guest_keep;
+use crate::state::*;
+
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const E_PENDING: u64 = 0x8000000A;
+const E_FAIL: u64 = 0x80004005;
+
+// SCRIPT_ANALYSIS: 16 bits with the script and, from bit 10 on, fRTL, fLayoutRTL, fLinkBefore, fLinkAfter, fLogicalOrder
+// and fNoGlyphIndex; then SCRIPT_STATE's 16, which begin with the level of 5 bits.
+const A_RTL: u64 = 0x400;
+const A_LAYOUT_RTL: u64 = 0x800;
+const A_LOGICAL: u64 = 0x4000;
+const A_NO_GLYPHS: u64 = 0x8000;
+/// The scripts that ScriptItemize tells apart: SCRIPT_UNDEFINED 0, and numbers of this module's own.
+const LETTERS: u64 = 1;
+const RIGHT_TO_LEFT: u64 = 2;
+
+/// 1 for a character of a script that runs from right to left, 0 for one from left to right, 2 for one that takes the
+/// direction around it: spaces, digits and punctuation. From the ranges of Unicode's blocks.
+fn way(c: u64) -> u64 {
+    if (c >= 0x590 && c < 0x900) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFF00) { return if c >= 0x660 && c < 0x66A { 2 } else { 1 }; }
+    if c < 0x41 || (c > 0x5A && c < 0x61) || (c > 0x7A && c < 0xAA) || (c >= 0x2000 && c < 0x2070) || (c >= 0x3000 && c < 0x3004) { return 2; }
+    0
+}
+/// ScriptItemize: SCRIPT_ITEM is the first character and its SCRIPT_ANALYSIS; one more item than there are ends the list.
+pub fn ScriptItemize<S: Sys>(s: &S, text: u64, count: u64, most: u64, _control: u64, state: u64, items: u64, made: u64) -> Answer {
+    let (count, most) = (count & 0xFFFFFFFF, most & 0xFFFFFFFF);
+    if text == 0 || items == 0 || made == 0 || count == 0 || count >= 0x80000000 || most < 2 { return Ok(E_INVALIDARG); }
+    s.span(text, 2 * count, READ)?;
+    let base = if state == 0 { 0 } else { s.r16(state)? & 31 };
+    let (mut n, mut i, mut now) = (0u64, 0u64, 3u64);
+    while i < count {
+        let mut w = way(s.r16(text + 2 * i)?);
+        if w == 2 { w = if now == 3 { base & 1 } else { now }; }
+        // What is between two words of the other direction belongs to them, else to the paragraph.
+        if w != now && s.r16(text + 2 * i)? != 0 {
+            if n + 1 >= most { return Ok(E_OUTOFMEMORY); }
+            let level = if w == base & 1 { base } else { base + 1 };
+            s.w32(items + 8 * n, i)?;
+            s.w16(items + 8 * n + 4, if w == 1 { RIGHT_TO_LEFT | A_RTL | A_LAYOUT_RTL } else { LETTERS })?;
+            s.w16(items + 8 * n + 6, level)?;
+            n += 1;
+            now = w;
+        }
+        i += 1;
+    }
+    if n == 0 { s.w32(items, 0)?; s.w32(items + 4, 0)?; n = 1; }
+    s.w32(items + 8 * n, count)?;
+    s.w32(items + 8 * n + 4, 0)?;
+    s.w32(made, n)?;
+    Ok(0)
+}
+/// ScriptShape. SCRIPT_VISATTR is 16 bits: how it may be stretched, 4, fClusterStart 0x10. The cache keeps nothing, so
+/// without a device context it is E_PENDING, at which programs call again with one.
+pub fn ScriptShape<S: Sys>(s: &S, dc: u64, _cache: u64, text: u64, count: u64, most: u64, analysis: u64, glyphs: u64, clusters: u64, looks: u64, made: u64) -> Answer {
+    let (count, most) = (count & 0xFFFFFFFF, most & 0xFFFFFFFF);
+    if text == 0 || analysis == 0 || glyphs == 0 || made == 0 || count == 0 { return Ok(E_INVALIDARG); }
+    if count > most { return Ok(E_OUTOFMEMORY); }
+    if dc == 0 { return Ok(E_PENDING); }
+    let a = s.r16(analysis)?;
+    s.span(glyphs, 2 * count, WRITE)?;
+    if a & A_NO_GLYPHS != 0 {
+        let mut i = 0u64;
+        while i < count { s.w16(glyphs + 2 * i, s.r16(text + 2 * i)?)?; i += 1; }
+    } else if crate::gdi::GetGlyphIndicesW(s, dc, text, count, glyphs, 0)? & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(E_FAIL); }
+    // Right to left: the glyphs are in the order that they are seen in, unless the text's order is asked for.
+    let turned = a & A_RTL != 0 && a & A_LOGICAL == 0;
+    if turned {
+        let mut i = 0u64;
+        while i < count / 2 {
+            let (x, y) = (s.r16(glyphs + 2 * i)?, s.r16(glyphs + 2 * (count - 1 - i))?);
+            s.w16(glyphs + 2 * i, y)?;
+            s.w16(glyphs + 2 * (count - 1 - i), x)?;
+            i += 1;
+        }
+    }
+    let mut i = 0u64;
+    while i < count {
+        let g = if turned { count - 1 - i } else { i };
+        if clusters != 0 { s.w16(clusters + 2 * i, g)?; }
+        // SCRIPT_JUSTIFY_BLANK 4 and _CHARACTER 2
+        if looks != 0 { s.w16(looks + 2 * g, 0x10 | if s.r16(text + 2 * i)? == 32 { 4 } else { 2 })?; }
+        i += 1;
+    }
+    s.w32(made, count)?;
+    Ok(0)
+}
+/// ScriptPlace: each glyph's advance, no offsets, and the widths of all of them.
+pub fn ScriptPlace<S: Sys>(s: &S, dc: u64, _cache: u64, glyphs: u64, count: u64, _looks: u64, analysis: u64, advances: u64, offsets: u64, abc: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if glyphs == 0 || advances == 0 || analysis == 0 { return Ok(E_INVALIDARG); }
+    if dc == 0 { return Ok(E_PENDING); }
+    let no_glyphs = s.r16(analysis)? & A_NO_GLYPHS != 0;
+    let g = guest_keep(s, 16);
+    if g == 0 { return Ok(E_OUTOFMEMORY); }
+    let (mut i, mut whole) = (0u64, 0u64);
+    while i < count {
+        let at = glyphs + 2 * i;
+        let w = if no_glyphs {
+            if crate::gdi::GetTextExtentPoint32W(s, dc, at, 1, g)? == 0 { free_guest(s, g); return Ok(E_FAIL); }
+            s.r32(g)?
+        } else {
+            if crate::glyphs::GetCharABCWidthsI(s, dc, 0, 1, at, g)? == 0 { free_guest(s, g); return Ok(E_FAIL); }
+            s.r32(g)? + s.r32(g + 4)? + s.r32(g + 8)?
+        };
+        let w = w & 0xFFFFFFFF;
+        s.w32(advances + 4 * i, w)?;
+        if offsets != 0 { s.w64(offsets + 8 * i, 0)?; }
+        whole += w;
+        i += 1;
+    }
+    free_guest(s, g);
+    if abc != 0 { s.w32(abc, 0)?; s.w32(abc + 4, whole)?; s.w32(abc + 8, 0)?; }
+    Ok(0)
+}
+/// ScriptFreeCache: nothing is in it.
+pub fn ScriptFreeCache<S: Sys>(s: &S, cache: u64) -> Answer { if cache == 0 { return Ok(E_INVALIDARG); } s.w64(cache, 0)?; Ok(0) }
+/// ScriptIsComplex: S_OK if some of the text needs shaping by the SIC_ flags' choice, else S_FALSE. SIC_COMPLEX 1.
+pub fn ScriptIsComplex<S: Sys>(s: &S, text: u64, count: u64, flags: u64) -> Answer {
+    let mut i = 0u64;
+    while i < count & 0xFFFFFFFF {
+        let c = s.r16(text + 2 * i)?;
+        // Hebrew to Tibetan, and the forms of Hebrew and Arabic.
+        if flags & 1 != 0 && ((c >= 0x590 && c < 0x1000) || way(c) == 1) { return Ok(0); }
+        if flags & 2 != 0 && c >= 48 && c < 58 { return Ok(0); }
+        i += 1;
+    }
+    Ok(1)
+}
+
+// ScriptString: a whole line. The program's SCRIPT_STRING_ANALYSIS is a block of its own memory: the device context 0,
+// the count 8, the size 16, how many characters fit 24, and from 32 on the text and the distances, 4 bytes each.
+
+const LINE_TEXT: u64 = 32;
+
+/// ScriptStringAnalyse: SSA_CLIP 4 stops at the width asked for. Partial: SSA_FIT, tabs, hot keys and passwords aren't done.
+pub fn ScriptStringAnalyse<S: Sys>(s: &S, dc: u64, text: u64, count: u64, _glyphs: u64, _charset: u64, flags: u64, width: u64, _control: u64, _state: u64, dx: u64, _tabs: u64, _classes: u64, to: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if text == 0 || to == 0 || count == 0 || count >= 0x1000000 { return Ok(E_INVALIDARG); }
+    if dc == 0 { return Ok(E_PENDING); }
+    s.span(to, 8, WRITE)?;
+    s.span(text, 2 * count, READ)?;
+    let room = (2 * count + 3) & !3;
+    let g = guest_keep(s, LINE_TEXT + room + 4 * count);
+    if g == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut i = 0u64;
+    while i < count { s.w16(g + LINE_TEXT + 2 * i, s.r16(text + 2 * i)?)?; i += 1; }
+    s.w64(g, dc)?;
+    s.w64(g + 8, count)?;
+    s.w32(g + 24, count)?;
+    // GetTextExtentExPoint gives how far each character's end is from the start.
+    let steps = g + LINE_TEXT + room;
+    let clip = flags & 4 != 0;
+    if crate::gdi::GetTextExtentExPointW(s, dc, g + LINE_TEXT, count, if clip { width } else { 0x7FFFFFFF }, g + 24, steps, g + 16)? == 0 { free_guest(s, g); return Ok(E_FAIL); }
+    let fit = least(s.r32(g + 24)?, count);
+    let (mut i, mut before) = (0u64, 0u64);
+    while i < fit {
+        let end = s.r32(steps + 4 * i)?;
+        let step = if dx != 0 { s.r32(dx + 4 * i)? } else { end.wrapping_sub(before) & 0xFFFFFFFF };
+        s.w32(steps + 4 * i, step)?;
+        before = end;
+        i += 1;
+    }
+    if clip { s.w32(g + 16, before)?; }
+    if dx != 0 {
+        let (mut i, mut whole) = (0u64, 0u64);
+        while i < fit { whole += s.r32(steps + 4 * i)?; i += 1; }
+        s.w32(g + 16, whole)?;
+    }
+    s.w32(g + 24, fit)?;
+    s.w64(to, g)?;
+    Ok(0)
+}
+pub fn ScriptStringFree<S: Sys>(s: &S, at: u64) -> Answer {
+    if at == 0 { return Ok(E_INVALIDARG); }
+    let g = s.r64(at)?;
+    s.w64(at, 0)?;
+    if g != 0 { free_guest(s, g); }
+    Ok(0)
+}
+/// ScriptStringOut: ExtTextOut's flags and rectangle. Partial: a selection isn't shown in the colours for it.
+pub fn ScriptStringOut<S: Sys>(s: &S, g: u64, x: u64, y: u64, options: u64, rect: u64, _from: u64, _until: u64, _disabled: u64) -> Answer {
+    if g == 0 { return Ok(E_INVALIDARG); }
+    let (dc, count, fit) = (s.r64(g)?, s.r64(g + 8)?, s.r32(g + 24)?);
+    let steps = g + LINE_TEXT + ((2 * count + 3) & !3);
+    // ETO_OPAQUE 2 and ETO_CLIPPED 4
+    let r = crate::gdi::ExtTextOutW(s, dc, x, y, options & if rect == 0 { 0 } else { 6 }, rect, g + LINE_TEXT, fit, steps)?;
+    Ok(if r == 0 { E_FAIL } else { 0 })
+}
+pub fn ScriptString_pSize<S: Sys>(_s: &S, g: u64) -> Answer { Ok(if g == 0 { 0 } else { g + 16 }) }
+pub fn ScriptString_pcOutChars<S: Sys>(_s: &S, g: u64) -> Answer { Ok(if g == 0 { 0 } else { g + 24 }) }

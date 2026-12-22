@@ -1,0 +1,519 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// The devices of hid.hpp, and hid.dll's HidD_ functions from Microsoft's documentation of hidsdi.h.
+//
+// CreateFile on a device's path opens the pipe `\\.\pipe\hid#...`, see runtime/src/named_pipe.rt, whose other end is
+// here: each message is a report. So a program reads and writes with any of the ways that a file has.
+//
+// MAST_HID=FILE is a device for tests: its first line has the vendor, the product and the version in hexadecimal and a
+// name, the second the report descriptor, and the third, which may change, its input report. What is sent to it is
+// written to FILE.out.
+// Core Foundation's own HRESULT and its like stay out: Windows' are here.
+#define __COREFOUNDATION_CFPLUGINCOM__ 1
+#define IUNKNOWN_C_GUTS void *unused
+#include <IOKit/hid/IOHIDManager.h>
+#include <algorithm>
+#include <condition_variable>
+#include <cstdarg>
+#include <deque>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include "hid.hpp"
+#include "sources.hpp"
+
+namespace hid {
+namespace {
+
+std::mutex lock;
+std::vector<std::shared_ptr<Device>> all;
+std::map<uint64_t, std::function<void(Device &, const uint8_t *, size_t)>> listeners;
+uint64_t last_listener = 0;
+dispatch_queue_t queue;
+IOHIDManagerRef manager;
+std::string lower(std::string s) { for (auto &c : s) c = static_cast<char>(tolower(c)); return s; }
+std::string form(const char *f, ...) { char t[256]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a); return t; }
+uint64_t kernel(const char *name, const char *types, std::initializer_list<uint64_t> a) { mbi_addr f = program_function("kernel32.dll", name); return f ? host->call_program(f, types, a.begin()) : 0; }
+
+// A joystick or a wheel for DirectInput, from its input reports.
+class Stick final : public Source {
+    struct Field { const Item *item; uint32_t at; };
+    std::vector<Field> fields;
+    std::vector<uint8_t> data;
+public:
+    Stick(const Device &d) : data(d.preparsed) {
+        auto *p = check(data.data());
+        kind = p->usage == 4 ? stick : other;
+        name = d.name; vendor = d.vendor; model = d.model; page = p->page; usage = p->usage; path = d.path;
+        product = source_product(vendor, model);
+        instance = product;
+        uint32_t h = 2166136261;
+        for (char c : path) h = (h ^ static_cast<uint8_t>(c)) * 16777619;
+        instance.b = static_cast<uint16_t>(h); instance.c = static_cast<uint16_t>(h >> 16);
+        bool taken[8] = {};
+        WORD hats = 0, buttons = 0;
+        for (WORD k = 0; k < p->items; k++) {
+            auto &i = p->item()[k];
+            if (i.report != INPUT) continue;
+            if (i.button) {
+                if (i.array || i.page != 9) continue;
+                for (WORD b = 0; b < i.count && buttons < 128; b++, buttons++) { controls.push_back({ Control::button, false, 9, static_cast<WORD>(i.usage_min + b), buttons, 0, 1, "Button " + std::to_string(buttons) }); fields.push_back({ &i, i.at + b * i.size }); }
+                continue;
+            }
+            if (i.count != 1 || i.size > 32) continue;
+            if (i.page == 1 && i.usage_min == 0x39) { if (hats < 4) { controls.push_back({ Control::pov, false, 1, 0x39, hats++, 0, 31500, "Hat Switch" }); fields.push_back({ &i, i.at }); } continue; }
+            bool axis = i.page == 1 && i.usage_min >= 0x30 && i.usage_min <= 0x38, driving = i.page == 2 && i.usage_min >= 0xB0 && i.usage_min <= 0xD0;
+            if (!axis && !driving) continue;
+            if (i.page == 2 && i.usage_min == 0xC8) kind = wheel;
+            // X, Y, Z, Rx, Ry, Rz and two sliders; a wheel's turn is X, its gas Y and its brake Rz.
+            int want = axis ? std::min(i.usage_min - 0x30, 6) : i.usage_min == 0xC8 ? 0 : i.usage_min == 0xC4 ? 1 : i.usage_min == 0xC5 ? 5 : 6;
+            while (want < 8 && taken[want]) want++;
+            if (want == 8) for (want = 0; want < 8 && taken[want]; want++) ;
+            if (want == 8) continue;
+            taken[want] = true;
+            static const char *const names[] = { "X Axis", "Y Axis", "Z Axis", "X Rotation", "Y Rotation", "Z Rotation", "Slider", "Slider" };
+            int32_t high = i.high > i.low ? i.high : i.size < 32 ? static_cast<int32_t>((1u << i.size) - 1) : 0x7FFFFFFF;
+            controls.push_back({ Control::axis, false, i.page, i.usage_min, static_cast<WORD>(want), i.low, high, names[want] });
+            fields.push_back({ &i, i.at });
+        }
+        state.resize(controls.size());
+        for (size_t i = 0; i < controls.size(); i++) state[i] = controls[i].kind == Control::pov ? -1 : controls[i].kind == Control::axis ? static_cast<LONG>((static_cast<int64_t>(controls[i].min) + controls[i].max) / 2) : 0;
+    }
+    void take(const uint8_t *r, size_t size, uint64_t ticks) {
+        std::vector<Change> c;
+        for (uint32_t n = 0; n < controls.size(); n++) {
+            auto &i = *fields[n].item;
+            if (i.id != r[0]) continue;
+            uint32_t v = bits(r, size, fields[n].at, i.size);
+            int32_t s = i.low < 0 && i.size < 32 && v >> (i.size - 1) & 1 ? static_cast<int32_t>(v | ~0u << i.size) : static_cast<int32_t>(v);
+            if (controls[n].kind == Control::pov) s = s < i.low || s > i.high ? -1 : static_cast<int32_t>((static_cast<int64_t>(s) - i.low) * 36000 / (static_cast<int64_t>(i.high) - i.low + 1));
+            c.push_back({ n, s });
+        }
+        set(c, ticks);
+    }
+};
+
+// One opening of a device by the program: the other end of its pipe.
+struct Client {
+    std::shared_ptr<Device> device;
+    HANDLE pipe = 0;
+    HANDLE ready = 0;                   // set when `reports` has something
+    Waitable bell;
+    std::mutex lock;
+    std::deque<std::vector<uint8_t>> reports;       // those that the program hasn't read: 32, as Windows keeps
+    uint64_t hears = 0;
+};
+constexpr uint64_t NO_HANDLE = ~0ull;
+constexpr DWORD PENDING = 997, FOREVER = 0xFFFFFFFF;
+struct OVERLAPPED { uint64_t internal, high, offset, event; };
+void serve(std::unique_ptr<Client> c) {
+    auto *p = c->device->info();
+    struct Way { OVERLAPPED o = {}; bool on = false; std::vector<uint8_t> data; DWORD n = 0; } in, out;
+    in.o.event = kernel("CreateEventW", "lpiip", { 0, 1, 0, 0 });
+    out.o.event = kernel("CreateEventW", "lpiip", { 0, 1, 1, 0 });
+    in.data.resize(std::max<size_t>(p->length[OUTPUT], 64));
+    auto done = [&](Way &w) { return kernel("GetOverlappedResult", "ilppi", { c->pipe, reinterpret_cast<uint64_t>(&w.o), reinterpret_cast<uint64_t>(&w.n), 0 }) & 0xFFFFFFFF; };
+    bool on = true;
+    while (on) {
+        if (!in.on) {
+            uint64_t r = kernel("ReadFile", "ilpIpp", { c->pipe, reinterpret_cast<uint64_t>(in.data.data()), in.data.size(), 0, reinterpret_cast<uint64_t>(&in.o) });
+            if (!(r & 0xFFFFFFFF) && host->get_last_error() != PENDING) break;
+            in.on = true;
+        }
+        if (!out.on) {
+            std::unique_lock g(c->lock);
+            if (!c->reports.empty()) {
+                out.data = std::move(c->reports.front());
+                c->reports.pop_front();
+                g.unlock();
+                uint64_t r = kernel("WriteFile", "ilpIpp", { c->pipe, reinterpret_cast<uint64_t>(out.data.data()), out.data.size(), 0, reinterpret_cast<uint64_t>(&out.o) });
+                if (!(r & 0xFFFFFFFF) && host->get_last_error() != PENDING) break;
+                out.on = true;
+            }
+        }
+        HANDLE waits[3] = { in.o.event, out.on ? out.o.event : c->ready, c->ready };
+        auto which = static_cast<DWORD>(kernel("WaitForMultipleObjects", "IIpiI", { 2, reinterpret_cast<uint64_t>(waits), 0, c->device->there ? FOREVER : 100 }));
+        if (which == 0) {
+            if (!done(in)) break;
+            c->device->send(OUTPUT, in.data.data(), in.n);
+            in.on = false;
+        } else if (which == 1 && out.on) { on = done(out); out.on = false; }
+        else if (which == 0x102 && !c->device->there) on = false;
+        else if (which > 1) on = false;
+    }
+    unlisten(c->hears);
+    kernel("DisconnectNamedPipe", "il", { c->pipe });
+    for (HANDLE h : { c->pipe, c->ready, in.o.event, out.o.event }) kernel("CloseHandle", "il", { h });
+}
+template <class F> void thread(F f) {
+    auto *run = new std::function<void()>(std::move(f));
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    pthread_create(&t, &a, [](void *p) -> void * {
+        std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()> *>(p));
+        pthread_setname_np("hid");
+        host->thread_attach();
+        (*f)();
+        host->thread_detach();
+        return nullptr;
+    }, run);
+}
+HANDLE new_pipe(const Device &d) {
+    auto name = widen("\\\\.\\pipe\\" + d.path.substr(4));
+    auto *p = d.info();
+    // Both ways, overlapped; messages; as many as are wanted.
+    return kernel("CreateNamedPipeW", "lpIIIIIIp", { reinterpret_cast<uint64_t>(name.c_str()), 3 | 0x40000000, 4, 255, 32u * std::max<WORD>(p->length[INPUT], 1), 4096, 0, 0 });
+}
+void accept(std::shared_ptr<Device> d, HANDLE pipe) {
+    thread([d, first = pipe] {
+        HANDLE pipe = first;
+        OVERLAPPED o = {};
+        o.event = kernel("CreateEventW", "lpiip", { 0, 1, 0, 0 });
+        while (pipe != NO_HANDLE && d->there) {
+            bool on = (kernel("ConnectNamedPipe", "ilp", { pipe, reinterpret_cast<uint64_t>(&o) }) & 0xFFFFFFFF) != 0;
+            if (!on) {
+                uint32_t e = host->get_last_error();
+                if (e == PENDING) {
+                    // Until the device goes: nobody can open it any more then.
+                    while (d->there && (kernel("WaitForSingleObject", "IlI", { o.event, 100 }) & 0xFFFFFFFF) == 0x102) {}
+                    DWORD n;
+                    on = d->there && (kernel("GetOverlappedResult", "ilppi", { pipe, reinterpret_cast<uint64_t>(&o), reinterpret_cast<uint64_t>(&n), 1 }) & 0xFFFFFFFF) != 0;
+                } else on = e == 535;     // ERROR_PIPE_CONNECTED: it came first
+            }
+            if (!on) break;
+            HANDLE next = new_pipe(*d);
+            auto c = std::make_unique<Client>();
+            c->device = d;
+            c->pipe = pipe;
+            c->ready = kernel("CreateEventW", "lpiip", { 0, 0, 0, 0 });
+            c->bell = Waitable(c->ready);
+            Client *raw = c.get();
+            c->hears = listen([raw, d](Device &from, const uint8_t *r, size_t n) {
+                if (&from != d.get()) return;
+                { std::lock_guard g(raw->lock); if (raw->reports.size() == 32) raw->reports.pop_front(); raw->reports.emplace_back(r, r + n); }
+                raw->bell.set();
+            });
+            thread([p = std::make_shared<std::unique_ptr<Client>>(std::move(c))] { serve(std::move(*p)); });
+            pipe = next;
+        }
+        if (pipe != NO_HANDLE) kernel("CloseHandle", "il", { pipe });
+        kernel("CloseHandle", "il", { o.event });
+    });
+}
+
+// Tells windows that the devices changed: WM_DEVICECHANGE with DBT_DEVNODES_CHANGED.
+void announce() { if (mbi_addr f = program_function("user32.dll", "PostMessageW")) { uint64_t a[] = { 0xFFFF, 0x219, 7, 0 }; host->call_program(f, "ilIll", a); } }
+std::atomic<bool> started{false};
+
+void add(std::shared_ptr<Device> d) {
+    auto *p = d->info();
+    if (!p) return;
+    mbi_input_device i = {};
+    i.size = sizeof i;
+    i.vendor = d->vendor; i.product = d->model; i.version = d->version;
+    i.usage_page = p->page; i.usage = p->usage;
+    i.path = d->path.c_str(); i.preparsed = p; i.preparsed_size = p->size;
+    d->raw = host->input_device(&i);
+    HANDLE pipe = new_pipe(*d);
+    { std::lock_guard g(lock); all.push_back(d); }
+    if (pipe != NO_HANDLE) accept(d, pipe); else say(MBI_LOG_WARNING, "no pipe for %s: error %u", d->path.c_str(), host->get_last_error());
+    say(MBI_LOG_INFO, "device %04x:%04x %s", d->vendor, d->model, d->name.c_str());
+    if (started) announce();
+}
+void remove(const std::shared_ptr<Device> &d) {
+    { std::lock_guard g(lock); all.erase(std::remove(all.begin(), all.end(), d), all.end()); }
+    d->there = false;
+    if (d->source) d->source->gone();
+    if (d->raw) host->input_device_gone(d->raw);
+    if (started) announce();
+}
+// An input report in Windows' form, of the whole length.
+void reported(const std::shared_ptr<Device> &d, std::vector<uint8_t> r) {
+    r.resize(std::max<size_t>(d->info()->length[INPUT], 1));
+    if (d->source) static_cast<Stick &>(*d->source).take(r.data(), r.size(), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100);
+    if (d->raw) host->input_report(d->raw, r.data(), r.size());
+    std::lock_guard g(lock);
+    for (auto &[n, l] : listeners) l(*d, r.data(), r.size());
+}
+
+// A device of IOKit's.
+class Real final : public Device {
+public:
+    IOHIDDeviceRef ref;
+    bool ids = false;                   // whether its reports have numbers
+    std::vector<uint8_t> buffer;
+    explicit Real(IOHIDDeviceRef r) : ref(r) { CFRetain(ref); }
+    ~Real() override { CFRelease(ref); }
+    static constexpr IOHIDReportType types[] = { kIOHIDReportTypeInput, kIOHIDReportTypeOutput, kIOHIDReportTypeFeature };
+    bool send(int type, const uint8_t *r, size_t n) override {
+        if (!n) return false;
+        // IOKit wants the number in the report only if the device uses numbers.
+        return IOHIDDeviceSetReport(ref, types[type], r[0], ids ? r : r + 1, static_cast<CFIndex>(ids ? n : n - 1)) == kIOReturnSuccess;
+    }
+    bool get(int type, uint8_t *r, size_t n) override {
+        if (n < 2) return false;
+        auto got = static_cast<CFIndex>(ids ? n : n - 1);
+        return IOHIDDeviceGetReport(ref, types[type], r[0], ids ? r : r + 1, &got) == kIOReturnSuccess;
+    }
+};
+std::string text(IOHIDDeviceRef r, CFStringRef key) {
+    CFTypeRef v = IOHIDDeviceGetProperty(r, key);
+    char t[256] = "";
+    if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(static_cast<CFStringRef>(v), t, sizeof t, kCFStringEncodingUTF8);
+    return t;
+}
+uint32_t number(IOHIDDeviceRef r, CFStringRef key) {
+    CFTypeRef v = IOHIDDeviceGetProperty(r, key);
+    int32_t n = 0;
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(static_cast<CFNumberRef>(v), kCFNumberSInt32Type, &n);
+    return static_cast<uint32_t>(n);
+}
+std::string path_of(const Device &d, const std::string &middle, const std::string &where) {
+    uint32_t h = 2166136261;
+    for (char c : where) h = (h ^ static_cast<uint8_t>(c)) * 16777619;
+    return lower(form("\\\\?\\hid#vid_%04x&pid_%04x%s#7&%08x&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", d.vendor, d.model, middle.c_str(), h));
+}
+void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
+    // What a program would play with or talk to: no keyboards and mice, which are user32's and need the person's
+    // permission, nothing inside of the Mac, and no pads, which are Microsoft's controllers here.
+    auto transport = text(r, CFSTR(kIOHIDTransportKey));
+    uint32_t page = number(r, CFSTR(kIOHIDPrimaryUsagePageKey)), usage = number(r, CFSTR(kIOHIDPrimaryUsageKey));
+    if (transport != "USB" && transport.compare(0, 9, "Bluetooth")) return;
+    if (page == 1 && (usage == 1 || usage == 2 || usage == 6 || usage == 7)) return;
+    if (pads::handles(r)) return;
+    { std::lock_guard g(lock); for (auto &d : all) if (auto *x = dynamic_cast<Real *>(d.get()); x && x->ref == r) return; }
+    auto *descriptor = static_cast<CFDataRef>(IOHIDDeviceGetProperty(r, CFSTR(kIOHIDReportDescriptorKey)));
+    if (!descriptor || CFGetTypeID(descriptor) != CFDataGetTypeID()) return;
+    auto d = std::make_shared<Real>(r);
+    d->preparsed = parse(CFDataGetBytePtr(descriptor), static_cast<size_t>(CFDataGetLength(descriptor)));
+    if (d->preparsed.empty()) return;
+    d->vendor = static_cast<WORD>(number(r, CFSTR(kIOHIDVendorIDKey)));
+    d->model = static_cast<WORD>(number(r, CFSTR(kIOHIDProductIDKey)));
+    d->version = static_cast<WORD>(number(r, CFSTR(kIOHIDVersionNumberKey)));
+    d->maker = text(r, CFSTR(kIOHIDManufacturerKey));
+    d->name = text(r, CFSTR(kIOHIDProductKey));
+    d->serial = text(r, CFSTR(kIOHIDSerialNumberKey));
+    // The same place and serial number give the same path each time.
+    d->path = path_of(*d, "", d->serial + "/" + std::to_string(number(r, CFSTR(kIOHIDLocationIDKey))));
+    auto *p = d->info();
+    for (WORD k = 0; k < p->items; k++) d->ids |= p->item()[k].id != 0;
+    if (IOHIDDeviceOpen(r, kIOHIDOptionsTypeNone) != kIOReturnSuccess) { say(MBI_LOG_WARNING, "the Mac doesn't let %s be opened", d->name.c_str()); return; }
+    if (p->page == 1 && (p->usage == 4 || p->usage == 5 || p->usage == 8)) d->source = std::make_shared<Stick>(*d);
+    d->buffer.resize(std::max<size_t>(number(r, CFSTR(kIOHIDMaxInputReportSizeKey)), 1) + 1);
+    add(d);
+    IOHIDDeviceRegisterInputReportCallback(r, d->buffer.data(), static_cast<CFIndex>(d->buffer.size()), [](void *context, IOReturn, void *, IOHIDReportType, uint32_t, uint8_t *data, CFIndex n) {
+        auto *me = static_cast<Real *>(context);
+        std::shared_ptr<Device> d;
+        { std::lock_guard g(lock); for (auto &x : all) if (x.get() == me) d = x; }
+        if (!d) return;
+        std::vector<uint8_t> v;
+        if (!me->ids) v.push_back(0);
+        v.insert(v.end(), data, data + n);
+        reported(d, std::move(v));
+    }, d.get());
+}
+void vanished(void *, IOReturn, void *, IOHIDDeviceRef r) {
+    std::shared_ptr<Device> d;
+    { std::lock_guard g(lock); for (auto &x : all) if (auto *y = dynamic_cast<Real *>(x.get()); y && y->ref == r) d = x; }
+    if (d) remove(d);
+}
+
+// A pad as a HID device: what Windows makes of Microsoft's controller, with a descriptor of Mast's own that has the same
+// controls: X, Y, Rx and Ry, both triggers as Z, ten buttons and a hat.
+constexpr uint8_t PAD_DESCRIPTOR[] = { 0x05, 1, 0x09, 5, 0xA1, 1, 0xA1, 0, 0x09, 0x30, 0x09, 0x31, 0x15, 0, 0x27, 0xFF, 0xFF, 0, 0, 0x35, 0, 0x47, 0xFF, 0xFF, 0, 0, 0x95, 2, 0x75, 16, 0x81, 2, 0xC0,
+    0xA1, 0, 0x09, 0x33, 0x09, 0x34, 0x95, 2, 0x81, 2, 0xC0, 0xA1, 0, 0x09, 0x32, 0x95, 1, 0x81, 2, 0xC0, 0x05, 9, 0x19, 1, 0x29, 10, 0x15, 0, 0x25, 1, 0x35, 0, 0x45, 1, 0x95, 10, 0x75, 1, 0x81, 2, 0x95, 6, 0x81, 3,
+    0x05, 1, 0x09, 0x39, 0x15, 1, 0x25, 8, 0x35, 0, 0x46, 0x3B, 0x01, 0x66, 0x14, 0, 0x75, 4, 0x95, 1, 0x81, 0x42, 0x75, 4, 0x81, 3, 0xC0 };
+std::shared_ptr<Device> pad_devices[pads::MOST];
+std::vector<uint8_t> pad_report(const pads::State &s) {
+    std::vector<uint8_t> r = { 0 };
+    auto w = [&](int v) { r.push_back(static_cast<uint8_t>(v)); r.push_back(static_cast<uint8_t>(v >> 8)); };
+    w(s.lx + 32768); w(32767 - s.ly); w(s.rx + 32768); w(32767 - s.ry); w(std::clamp(32767 + (s.left - s.right) * 128, 0, 65535));
+    static const uint16_t order[10] = { pads::A, pads::B, pads::X, pads::Y, pads::LEFT_SHOULDER, pads::RIGHT_SHOULDER, pads::BACK, pads::START, pads::LEFT_STICK, pads::RIGHT_STICK };
+    int b = 0;
+    for (int i = 0; i < 10; i++) if (s.buttons & order[i]) b |= 1 << i;
+    w(b);
+    static const uint8_t hat[16] = { 0, 1, 5, 0, 7, 8, 6, 7, 3, 2, 4, 3, 0, 1, 5, 0 };
+    r.push_back(hat[s.buttons & 15]);
+    return r;
+}
+void pad(uint32_t i, bool there, const pads::State &s) {
+    auto &d = pad_devices[i];
+    if (!there) { if (d) { auto gone = std::exchange(d, nullptr); remove(gone); } return; }
+    if (!d) {
+        pads::Info info;
+        if (!pads::info(i, info)) return;
+        d = std::make_shared<Device>();
+        d->vendor = PAD_VENDOR; d->model = PAD_PRODUCT; d->version = PAD_VERSION;
+        d->maker = "\xC2\xA9Microsoft Corporation"; d->name = "Controller (XBOX 360 For Windows)";
+        d->preparsed = parse(PAD_DESCRIPTOR, sizeof PAD_DESCRIPTOR);
+        d->path = lower(form("\\\\?\\hid#vid_%04x&pid_%04x&ig_%02x#7&%08x&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", d->vendor, d->model, i, static_cast<uint32_t>(info.identity ^ info.identity >> 32)));
+        add(d);
+    }
+    reported(d, pad_report(s));
+}
+
+// The device of MAST_HID.
+class Test final : public Device {
+public:
+    std::string file, now;
+    bool send(int type, const uint8_t *r, size_t n) override {
+        if (FILE *f = fopen((file + ".out").c_str(), "a")) { fprintf(f, "%d", type); for (size_t i = 0; i < n; i++) fprintf(f, " %02x", r[i]); fputc('\n', f); fclose(f); }
+        return true;
+    }
+    bool get(int type, uint8_t *r, size_t n) override { for (size_t i = 1; i < n; i++) r[i] = static_cast<uint8_t>(0xA0 + i); return type == FEATURE; }
+};
+std::vector<uint8_t> hex(const char *s) { std::vector<uint8_t> v; unsigned b; int n; while (sscanf(s, " %2x%n", &b, &n) == 1) { v.push_back(static_cast<uint8_t>(b)); s += n; } return v; }
+dispatch_source_t poll;
+void test_device(const char *path) {
+    static std::shared_ptr<Test> d;
+    char line[3][4096] = {};
+    FILE *f = fopen(path, "r");
+    if (f) { for (auto &l : line) if (!fgets(l, sizeof l, f)) break; fclose(f); }
+    if (!line[0][0]) { if (d) remove(std::exchange(d, nullptr)); return; }
+    if (!d) {
+        unsigned v = 0, m = 0, r = 0;
+        char name[128] = "";
+        sscanf(line[0], "%x %x %x %127[^\n]", &v, &m, &r, name);
+        d = std::make_shared<Test>();
+        d->file = path;
+        d->vendor = static_cast<WORD>(v); d->model = static_cast<WORD>(m); d->version = static_cast<WORD>(r); d->name = name; d->maker = "Mast"; d->serial = "T1";
+        auto bytes = hex(line[1]);
+        d->preparsed = parse(bytes.data(), bytes.size());
+        if (d->preparsed.empty()) { d = nullptr; return; }
+        d->path = path_of(*d, "", "test");
+        d->source = std::make_shared<Stick>(*d);
+        add(d);
+    }
+    if (line[2][0] && d->now != line[2]) { d->now = line[2]; reported(d, hex(line[2])); }
+}
+
+void start() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        queue = dispatch_queue_create("mast.hid", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        for (uint32_t i = 0; i < pads::MOST; i++) if (pads::State s; pads::state(i, s)) pad(i, true, s);
+        // From here on on the queue, so that a pad's reports and its going away stay in order.
+        pads::listen([](uint32_t i, bool there, const pads::State &s) {
+            // A copy: a block keeps no more than the reference of a reference, and the state is gone when it runs.
+            const pads::State now = s;
+            dispatch_async(queue, ^{ pad(i, there, now); });
+        });
+        if (const char *f = getenv("MAST_HID")) {
+            test_device(f);
+            poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+            dispatch_source_set_timer(poll, DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC, NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(poll, ^{ test_device(f); });
+            dispatch_resume(poll);
+        }
+        if (!getenv("MAST_PADS") && !getenv("MAST_HID")) {
+            manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+            IOHIDManagerSetDeviceMatching(manager, nullptr);
+            if (CFSetRef set = IOHIDManagerCopyDevices(manager)) {
+                std::vector<const void *> v(static_cast<size_t>(CFSetGetCount(set)));
+                CFSetGetValues(set, v.data());
+                for (auto *r : v) appeared(nullptr, 0, nullptr, static_cast<IOHIDDeviceRef>(const_cast<void *>(r)));
+                CFRelease(set);
+            }
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, appeared, nullptr);
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, vanished, nullptr);
+            IOHIDManagerSetDispatchQueue(manager, queue);
+            IOHIDManagerActivate(manager);
+        }
+        started = true;
+    });
+}
+
+} // namespace
+
+std::vector<std::shared_ptr<Device>> devices() { start(); std::lock_guard g(lock); return all; }
+std::shared_ptr<Device> by_path(const std::string &path) {
+    auto want = lower(path);
+    auto at = want.find("hid#");
+    if (at == std::string::npos) return nullptr;
+    for (auto &d : devices()) if (!want.compare(at, std::string::npos, d->path, 4, std::string::npos)) return d;
+    return nullptr;
+}
+uint64_t listen(std::function<void(Device &, const uint8_t *, size_t)> l) { std::lock_guard g(lock); listeners[++last_listener] = std::move(l); return last_listener; }
+void unlisten(uint64_t n) { std::lock_guard g(lock); listeners.erase(n); }
+void leave() {}
+
+namespace {
+
+// hid.dll. A handle's device is found by the name of its pipe.
+std::shared_ptr<Device> of(HANDLE h) {
+    struct { DWORD size; WCHAR name[300]; } n = {};
+    if (!(kernel("GetFileInformationByHandleEx", "ilipI", { h, 2, reinterpret_cast<uint64_t>(&n), sizeof n - 2 }) & 0xFFFFFFFF)) return nullptr;
+    return by_path(narrow(n.name));
+}
+struct ATTRIBUTES { DWORD size; WORD vendor, product, version; };
+BYTE no(DWORD e) { host->set_last_error(e); return 0; }
+void HidD_GetHidGuid(GUID *out) { start(); if (out) *out = mbi::guid_of("4D1E55B2-F16F-11CF-88CB-001111000030"); }
+BYTE HidD_GetAttributes(HANDLE h, ATTRIBUTES *out) { auto d = of(h); if (!d || !out) return no(6); *out = { sizeof *out, d->vendor, d->model, d->version }; return 1; }
+BYTE HidD_GetPreparsedData(HANDLE h, void **out) {
+    auto d = of(h);
+    if (!d || !out) return no(6);
+    static const mbi_addr heap = program_function("kernel32.dll", "LocalAlloc");
+    uint64_t a[] = { 0, d->preparsed.size() };
+    auto *p = reinterpret_cast<void *>(host->call_program(heap, "lIl", a));
+    if (!p) return no(8);
+    memcpy(p, d->preparsed.data(), d->preparsed.size());
+    *out = p;
+    return 1;
+}
+BYTE HidD_FreePreparsedData(void *p) { if (!check(p)) return no(87); kernel("LocalFree", "ll", { reinterpret_cast<uint64_t>(p) }); return 1; }
+BYTE string(HANDLE h, std::string Device::*which, void *out, ULONG size) {
+    auto d = of(h);
+    if (!d) return no(6);
+    auto w = widen((*d).*which);
+    if (!out || size < 2 || w.empty()) return no(w.empty() ? 1 : 87);
+    size_t n = std::min<size_t>(size / 2 - 1, w.size());
+    memcpy(out, w.data(), 2 * n);
+    static_cast<WCHAR *>(out)[n] = 0;
+    return 1;
+}
+BYTE HidD_GetManufacturerString(HANDLE h, void *o, ULONG n) { return string(h, &Device::maker, o, n); }
+BYTE HidD_GetProductString(HANDLE h, void *o, ULONG n) { return string(h, &Device::name, o, n); }
+BYTE HidD_GetSerialNumberString(HANDLE h, void *o, ULONG n) { return string(h, &Device::serial, o, n); }
+BYTE HidD_GetIndexedString(HANDLE h, ULONG i, void *o, ULONG n) { return i == 1 ? HidD_GetManufacturerString(h, o, n) : i == 2 ? HidD_GetProductString(h, o, n) : i == 3 ? HidD_GetSerialNumberString(h, o, n) : no(87); }
+BYTE HidD_GetPhysicalDescriptor(HANDLE, void *, ULONG) { return no(1); }
+BYTE give(HANDLE h, int type, const uint8_t *r, ULONG n) { auto d = of(h); return !d ? no(6) : !r || !n ? no(87) : d->send(type, r, n) ? 1 : no(31); }
+BYTE take(HANDLE h, int type, uint8_t *r, ULONG n) { auto d = of(h); return !d ? no(6) : !r || !n ? no(87) : d->get(type, r, n) ? 1 : no(31); }
+BYTE HidD_GetFeature(HANDLE h, uint8_t *r, ULONG n) { return take(h, FEATURE, r, n); }
+BYTE HidD_SetFeature(HANDLE h, const uint8_t *r, ULONG n) { return give(h, FEATURE, r, n); }
+BYTE HidD_GetInputReport(HANDLE h, uint8_t *r, ULONG n) { return take(h, INPUT, r, n); }
+BYTE HidD_SetOutputReport(HANDLE h, const uint8_t *r, ULONG n) { return give(h, OUTPUT, r, n); }
+BYTE HidD_GetNumInputBuffers(HANDLE h, ULONG *out) { if (!of(h) || !out) return no(6); *out = 32; return 1; }
+BYTE HidD_SetNumInputBuffers(HANDLE h, ULONG n) { return !of(h) ? no(6) : n < 2 || n > 512 ? no(87) : 1; }
+BYTE HidD_FlushQueue(HANDLE h) {
+    if (!of(h)) return no(6);
+    char gone[256];
+    DWORD left = 0, got = 0;
+    // What waits in the pipe is read and forgotten.
+    while (kernel("PeekNamedPipe", "ilpIppp", { h, 0, 0, 0, reinterpret_cast<uint64_t>(&left), 0 }) & 0xFFFFFFFF && left) {
+        auto d = of(h);
+        if (!(kernel("ReadFile", "ilpIpp", { h, reinterpret_cast<uint64_t>(gone), std::min<size_t>(sizeof gone, d->info()->length[INPUT]), reinterpret_cast<uint64_t>(&got), 0 }) & 0xFFFFFFFF) || !got) break;
+    }
+    return 1;
+}
+
+} // namespace
+} // namespace hid
+
+std::vector<std::shared_ptr<Source>> hid_sources() {
+    std::vector<std::shared_ptr<Source>> v;
+    for (auto &d : hid::devices()) if (d->source && !d->source->controls.empty()) v.push_back(d->source);
+    return v;
+}
+#define D(name) MBI_EXPORT(name, hid::name)
+std::vector<mbi_module> hid_modules() {
+    static const std::vector<mbi_export> exports = [] {
+        std::vector<mbi_export> v = { D(HidD_GetHidGuid), D(HidD_GetAttributes), D(HidD_GetPreparsedData), D(HidD_FreePreparsedData), D(HidD_GetManufacturerString), D(HidD_GetProductString), D(HidD_GetSerialNumberString), D(HidD_GetIndexedString),
+            D(HidD_GetPhysicalDescriptor), D(HidD_GetFeature), D(HidD_SetFeature), D(HidD_GetInputReport), D(HidD_SetOutputReport), D(HidD_GetNumInputBuffers), D(HidD_SetNumInputBuffers), D(HidD_FlushQueue) };
+        auto more = hidp_exports();
+        v.insert(v.end(), more.begin(), more.end());
+        return v;
+    }();
+    return { { "hid.dll", exports.data(), exports.size(), "10.0.19041.1" } };
+}

@@ -1,0 +1,282 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! IDispatch's helpers: calls with arguments in VARIANTs, IDispatch made from a type's description, the objects that
+//! programs make known as active, and oleaut32's small functions.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, Wide};
+use crate::state::*;
+use crate::typelib::*;
+use crate::variant::VariantChangeTypeEx;
+
+pub const METHODS: [&[u8]; 4] = [b"MastDispatch_GetTypeInfoCount", b"MastDispatch_GetTypeInfo", b"MastDispatch_GetIDsOfNames", b"MastDispatch_Invoke"];
+/// Of CreateStdDispatch's object: its IDispatch, the object that it is a part of, the program's own, and the type.
+pub const DISPATCH_PART: u64 = 16;
+pub const OUTER: u64 = 24;
+const THIS: u64 = 32;
+const INFO: u64 = 40;
+
+const BAD_COUNT: u64 = 0x8002000E;
+const NO_PARAMETER: u64 = 0x80020004;
+const MISMATCH: u64 = 0x80020005;
+const BAD_INDEX: u64 = 0x8002000B;
+
+/// An argument by its place, or by its name, as a type.
+pub fn DispGetParam<S: Sys>(s: &S, parameters: u64, position: u64, target: u64, result: u64, argument: u64) -> Answer {
+    if parameters == 0 || result == 0 { return Ok(E_INVALIDARG); }
+    let (list, names, count, named) = (s.r64(parameters)?, s.r64(parameters + 8)?, s.r32(parameters + 16)?, s.r32(parameters + 20)?);
+    let position = position & 0xFFFFFFFF;
+    if named > count { return Ok(E_INVALIDARG); }
+    let mut found = 0u64;
+    if position < count - named { found = count - position; }
+    else { for k in 0..named { if s.r32(names + 4 * k)? == position { found = k + 1; } } }
+    if found == 0 { return Ok(NO_PARAMETER); }
+    s.clear(result, 24)?;
+    let e = VariantChangeTypeEx(s, result, list + 24 * (found - 1), 0x400, 0, target & 0xFFFF)?;
+    if failed(e) { s.want32(argument, found - 1)?; }
+    Ok(e)
+}
+pub fn DispGetIDsOfNames<S: Sys>(s: &S, info: u64, names: u64, count: u64, ids: u64) -> Answer { if info == 0 { return Ok(E_INVALIDARG); } invoke(s, info, 10, &[names, count, ids]) }
+pub fn DispInvoke<S: Sys>(s: &S, this: u64, info: u64, id: u64, flags: u64, parameters: u64, result: u64, excep: u64, argument: u64) -> Answer {
+    if info == 0 { return Ok(E_INVALIDARG); }
+    invoke(s, info, 11, &[this, id, flags, parameters, result, excep, argument])
+}
+
+/// How a result of a type comes back: in rax, in xmm0 as 4 or 8 bytes, or in room that the caller gives.
+fn comes_back(kind: u64, method: bool) -> u64 {
+    if kind == 4 { 1 } else if kind == 5 || kind == 7 { 2 } else if kind == 12 || kind == 14 || (kind == 6 && method) { 3 } else { 0 }
+}
+/// Calls a method of an object by its place in the vtable in bytes, or a function by its address without an object.
+/// The conventions are all one on x64. Partial: at most 60 arguments, and no records.
+pub fn DispCallFunc<S: Sys>(s: &S, instance: u64, entry: u64, convention: u64, back: u64, count: u64, types: u64, values: u64, result: u64) -> Answer {
+    let (count, back) = (count & 0xFFFFFFFF, back & 0xFFFF);
+    if count > 60 || convention & 0xFFFFFFFF > 9 || (count != 0 && (types == 0 || values == 0)) || back == 36 { return Ok(E_INVALIDARG); }
+    let function = if instance == 0 { entry } else { s.r64(s.r64(instance)? + entry)? };
+    let way = comes_back(back, instance != 0);
+    // Copies of what goes by a pointer, and the result's room.
+    let copies = room(s, 24 * (count + 1));
+    if copies == 0 { return Ok(E_OUTOFMEMORY); }
+    s.clear(copies, 24 * (count + 1))?;
+    let mut a = [0u64; 64];
+    let mut few = [0u64; 16];
+    let mut n = 0u64;
+    if instance != 0 { a[0] = instance; n = 1; }
+    if way == 3 { a[n as usize] = copies; n += 1; }
+    for i in 0..count {
+        let (kind, v) = (s.r16(types + 2 * i)?, s.r64(values + 8 * i)?);
+        let mut word = 0u64;
+        if kind & 0x6000 != 0 { word = s.r64(v + 8)?; }
+        else if kind == 12 || kind == 14 {
+            word = copies + 24 * (i + 1);
+            s.give(word, s.span(v, 24, READ)?, if kind == 12 { 24 } else { 16 })?;
+            // A DECIMAL's first word isn't its own.
+            if kind == 14 { s.w16(word, 0)?; }
+        } else {
+            word = match crate::variant::size_of(kind) { 1 => s.r8(v + 8)?, 2 => s.r16(v + 8)?, 4 => s.r32(v + 8)?, _ => s.r64(v + 8)? };
+            if kind != 4 { word = crate::variant::tidy(kind, word); }
+        }
+        // The first four are in the registers for reals too.
+        if n < 4 { s.set_t(VECTORS + 16 * n, word); s.set_t(VECTORS + 16 * n + 8, 0); }
+        a[n as usize] = word;
+        n += 1;
+    }
+    let mut got = 0u64;
+    if n <= 16 {
+        for i in 0..n as usize { few[i] = a[i]; }
+        got = s.call(function, &few)?;
+    } else {
+        // Room on the stack for the arguments after those that a call's frame has room for.
+        let rsp = s.t(RSP);
+        s.set_t(RSP, rsp.wrapping_sub(0x200));
+        let r = s.call(function, &a);
+        s.set_t(RSP, rsp);
+        got = r?;
+    }
+    if way == 1 { got = s.t(VECTORS) & 0xFFFFFFFF; }
+    if way == 2 { got = s.t(VECTORS); }
+    if result != 0 {
+        if back == 12 { s.give(result, s.span(copies, 24, READ)?, 24)?; }
+        else if back == 14 { s.give(result, s.span(copies, 16, READ)?, 16)?; s.w16(result, 14)?; }
+        else {
+            s.w64(result, back)?;
+            s.w64(result + 16, 0)?;
+            if way == 3 { got = s.r64(copies)?; }
+            let size = crate::variant::size_of(back);
+            s.w64(result + 8, if back & 0x6000 != 0 { got } else { match size { 1 => got & 0xFF, 2 => got & 0xFFFF, 4 => got & 0xFFFFFFFF, _ => if back == 24 { 0 } else if back == 25 { got & 0xFFFFFFFF } else { got } } })?;
+        }
+    }
+    free(s, copies);
+    Ok(S_OK)
+}
+
+/// A type for an INTERFACEDATA: METHODDATAs of 40 bytes, each with its name, PARAMDATAs, number, place in the vtable,
+/// convention, how many parameters, what kind of call, and what it gives.
+pub fn CreateDispTypeInfo<S: Sys>(s: &S, data: u64, locale: u64, to: u64) -> Answer {
+    if data == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let (list, count) = (s.r64(data)?, s.r32(data + 8)?);
+    let lib = new_library(s, 3);
+    if lib == 0 { return Ok(E_OUTOFMEMORY); }
+    let l = s.r64(lib + L_RECORD)?;
+    poke(l + L_LCID, locale & 0xFFFFFFFF);
+    let t = new_type(l, 0, INTERFACE);
+    let mut end = 0u64;
+    for i in 0..count {
+        let m = list + 40 * i;
+        let (parameters, n) = (s.r64(m + 8)?, s.r32(m + 28)?);
+        if n > 60 { release(s, lib)?; return Ok(E_INVALIDARG); }
+        let r = room(s, 88 + 40 * n + 8);
+        if r == 0 { release(s, lib)?; return Ok(E_OUTOFMEMORY); }
+        s.clear(r, 88 + 40 * n + 8)?;
+        let names = r + 88 + 32 * n;
+        s.w32(r, s.r32(m + 16)?)?;
+        s.w64(r + 16, r + 88)?;
+        // FUNC_PUREVIRTUAL, and INVOKE_FUNC for a method that may be a property's reading too.
+        let kind = s.r16(m + 32)?;
+        s.w32(r + 24, 1)?;
+        s.w32(r + 28, if kind & 1 != 0 { kind & 3 } else { kind })?;
+        s.w32(r + 32, s.r32(m + 24)?)?;
+        s.w16(r + 36, n)?;
+        let place = 8 * s.r32(m + 20)?;
+        s.w16(r + 40, place)?;
+        end = most(end, place + 8);
+        put_kind(s, r + 48, s.r16(m + 34)?)?;
+        s.w64(names, s.r64(m)?)?;
+        for k in 0..n { put_kind(s, r + 88 + 32 * k, s.r16(parameters + 16 * k + 8)?)?; s.w16(r + 88 + 32 * k + 24, 1)?; s.w64(names + 8 + 8 * k, s.r64(parameters + 16 * k)?)?; }
+        let d = copy_function(s, r, true)?;
+        let x = new_member(d);
+        set_names(s, x, names, n + 1)?;
+        let mut at = t + T_FUNCTIONS;
+        while peek(at) != 0 { at = peek(at); }
+        poke(at, x);
+        free(s, r);
+    }
+    poke(t + T_TABLE, end);
+    let info = info_for(s, lib, t)?;
+    // The type holds its library.
+    release(s, lib)?;
+    s.w64(to, info)?;
+    Ok(if info == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// A VARTYPE as a TYPEDESC: one with VT_BYREF or VT_ARRAY stays a word, which `flat` gives as it is.
+fn put_kind<S: Sys>(s: &S, e: u64, kind: u64) -> Result<(), Fault> { s.w16(e + 8, kind) }
+
+/// An object with the IUnknown that it gives, whose IDispatch calls the program's by the type. Without an outer object
+/// it is its own.
+pub fn CreateStdDispatch<S: Sys>(s: &S, outer: u64, this: u64, info: u64, to: u64) -> Answer {
+    if this == 0 || info == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let o = new(s, STD_DISPATCH_INNER, 48);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    give_part(s, o, STD_DISPATCH);
+    add_ref(s, info)?;
+    poke(o + OUTER, if outer == 0 { o } else { outer });
+    poke(o + THIS, this);
+    poke(o + INFO, info);
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> { let i = s.r64(o + INFO)?; release(s, i)?; Ok(()) }
+pub fn MastDispatch_GetTypeInfoCount<S: Sys>(s: &S, _p: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, 1)?; Ok(S_OK) }
+pub fn MastDispatch_GetTypeInfo<S: Sys>(s: &S, p: u64, number: u64, _locale: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    if number & 0xFFFFFFFF != 0 { return Ok(BAD_INDEX); }
+    let i = s.r64(p - DISPATCH_PART + INFO)?;
+    add_ref(s, i)?;
+    s.w64(to, i)?;
+    Ok(S_OK)
+}
+pub fn MastDispatch_GetIDsOfNames<S: Sys>(s: &S, p: u64, _iid: u64, names: u64, count: u64, _locale: u64, ids: u64) -> Answer { DispGetIDsOfNames(s, s.r64(p - DISPATCH_PART + INFO)?, names, count, ids) }
+pub fn MastDispatch_Invoke<S: Sys>(s: &S, p: u64, id: u64, iid: u64, _locale: u64, flags: u64, parameters: u64, result: u64, excep: u64, argument: u64) -> Answer {
+    // DISP_E_UNKNOWNINTERFACE for an IID that isn't GUID_NULL.
+    if iid != 0 && guid(s, iid)? != (0, 0) { return Ok(0x80020001); }
+    let o = p - DISPATCH_PART;
+    DispInvoke(s, s.r64(o + THIS)?, s.r64(o + INFO)?, id, flags, parameters, result, excep, argument)
+}
+
+// Active objects: in the running object table, under an item moniker of the class.
+
+fn active_name<S: Sys>(s: &S, class: u64, r: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    guid_text(&mut b, guid(s, class)?);
+    let t = task_text(s, b.done());
+    s.w64(r + 8, 33)?;
+    let e = crate::moniker::CreateItemMoniker(s, r + 8, t, r)?;
+    free(s, t);
+    if failed(e) { return Ok(e); }
+    crate::moniker::GetRunningObjectTable(s, 0, r + 8)
+}
+/// Partial: the objects are the process's own, as the running object table is.
+pub fn RegisterActiveObject<S: Sys>(s: &S, o: u64, class: u64, flags: u64, to: u64) -> Answer {
+    if o == 0 || class == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, 0)?;
+    let r = room(s, 16);
+    let mut e = active_name(s, class, r)?;
+    if !failed(e) {
+        let (name, table) = (s.r64(r)?, s.r64(r + 8)?);
+        // ACTIVEOBJECT_WEAK is 1, and ROTFLAGS_REGISTRATIONKEEPSALIVE too, for the other.
+        e = invoke(s, table, 3, &[if flags & 1 != 0 { 0 } else { 1 }, o, name, to])?;
+        release(s, name)?;
+        release(s, table)?;
+    }
+    free(s, r);
+    Ok(e)
+}
+pub fn RevokeActiveObject<S: Sys>(s: &S, number: u64, reserved: u64) -> Answer {
+    if reserved != 0 { return Ok(E_INVALIDARG); }
+    let r = room(s, 8);
+    crate::moniker::GetRunningObjectTable(s, 0, r)?;
+    let table = s.r64(r)?;
+    free(s, r);
+    let e = invoke(s, table, 4, &[number])?;
+    release(s, table)?;
+    Ok(e)
+}
+/// Partial: as RegisterActiveObject.
+pub fn GetActiveObject<S: Sys>(s: &S, class: u64, reserved: u64, to: u64) -> Answer {
+    if class == 0 || to == 0 || reserved != 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let r = room(s, 16);
+    let mut e = active_name(s, class, r)?;
+    if !failed(e) {
+        let (name, table) = (s.r64(r)?, s.r64(r + 8)?);
+        e = invoke(s, table, 6, &[name, to])?;
+        release(s, name)?;
+        release(s, table)?;
+    }
+    free(s, r);
+    Ok(if failed(e) { 0x800401E3 } else { S_OK })
+}
+
+// The small ones.
+
+/// Which hash is of no one's concern: the names' own functions here compare the names.
+pub fn LHashValOfNameSys<S: Sys>(s: &S, _system: u64, _locale: u64, name: u64) -> Answer { if name == 0 { return Ok(0); } let w = s.wide(name)?; hash(w) }
+pub fn LHashValOfNameSysA<S: Sys>(s: &S, _system: u64, _locale: u64, name: u64) -> Answer {
+    if name == 0 { return Ok(0); }
+    let n = s.length(name, 1)?;
+    let (w, _) = crate::text::widen(s, crate::text::real_page(0), s.span(name, n + 1, READ)?, n);
+    hash(w)
+}
+fn hash(w: Wide) -> Answer { let mut h = 0x0DEADBEEu64; for i in 0..w.count { h = (h.wrapping_mul(37) + crate::text::upper(w.get(i))) & 0xFFFFFFFF; } Ok(0x100000 | (h % 65599)) }
+/// A version as Windows 10 has it, with its build below.
+pub fn OaBuildVersion<S: Sys>(_s: &S) -> Answer { Ok(10 << 16 | 19041) }
+pub fn SetOaNoCache<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn SetVarConversionLocaleSetting<S: Sys>(s: &S, flags: u64) -> Answer { poke(record(s) + crate::apartment::C_VAR_LOCALE, flags & 0xFFFFFFFF); Ok(S_OK) }
+pub fn GetVarConversionLocaleSetting<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, peek(record(s) + crate::apartment::C_VAR_LOCALE))?; Ok(S_OK) }
+
+// oleaut32's own classes, and what an installer asks of the DLL.
+
+/// The class object of an OLE font or picture. ole32 leads here too.
+pub fn DllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if class == 0 || iid == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    crate::classes::own_class_object(s, class, iid, to)
+}
+/// S_FALSE: it stays.
+pub fn DllCanUnloadNow<S: Sys>(_s: &S) -> Answer { Ok(S_FALSE) }
+pub fn DllRegisterServer<S: Sys>(_s: &S) -> Answer { Ok(S_OK) }
+pub fn DllUnregisterServer<S: Sys>(_s: &S) -> Answer { Ok(S_OK) }

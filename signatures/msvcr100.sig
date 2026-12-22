@@ -84,3 +84,10 @@ data MastCxxTypes 1664
 ?__ExceptionPtrRethrow@@YAXPEBX@Z = msvcr100.eptr_rethrow
 
 same msvcrt.dll
+?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z = msvcr100._set_new_handler
+__crtLCMapStringW = kernel32.LCMapStringW
+__crtCompareStringW = kernel32.CompareStringW
+__crtLCMapStringA = msvcr120.crt_lcmap_a
+__crtCompareStringA = msvcr120.crt_compare_a
+__crt_debugger_hook = msvcr120.crt_debugger_hook
+__clean_type_info_names_internal = msvcr120.clean_type_names

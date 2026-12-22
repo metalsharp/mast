@@ -1,0 +1,368 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! kernel32's volumes and what is near them: the names of DOS devices, volumes by paths and handles in ANSI, what
+//! kind of program a file is, copies with a folder's or a program's say, and files opened as 16-bit Windows did or by
+//! their number.
+
+use crate::effects::*;
+use crate::file;
+use crate::k_base::{fail, narrow_in, put_narrow, put_wide, refuse};
+use crate::k_memory::{free_guest, guest_wide};
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, keep_wide, scratch};
+use crate::path;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+// DOS devices: the drives, whose targets are volumes of the disk numbered from the drive's letter, C: being the
+// third, the devices that every Windows has, and what DefineDosDevice added: a list of the next, a name and a target,
+// each a kept Wide.
+
+const D_NEXT: u64 = 0;
+const D_NAME: u64 = 8;
+const D_TARGET: u64 = 24;
+
+const DEVICES: [(&[u8], &[u8]); 6] = [(b"NUL", b"\\Device\\Null"), (b"CON", b"\\Device\\ConDrv\\Console"), (b"CONIN$", b"\\Device\\ConDrv\\CurrentIn"),
+    (b"CONOUT$", b"\\Device\\ConDrv\\CurrentOut"), (b"PIPE", b"\\Device\\NamedPipe"), (b"PhysicalDrive0", b"\\Device\\Harddisk0\\DR0")];
+
+fn volume_device<S: Sys>(s: &S, letter: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\Device\\HarddiskVolume");
+    b.number(letter - 64, true);
+    b.done()
+}
+/// A path of a drive as the path of its device: `\Device\HarddiskVolume3\Games\game.exe`.
+pub fn device_path<S: Sys>(s: &S, w: Wide) -> Wide {
+    let letter = text::upper(w.get(0));
+    if w.get(1) != 58 || letter < 65 || letter > 90 { return w; }
+    let mut b = Buffer::new(s);
+    b.wide(volume_device(s, letter));
+    b.wide(w.from(2));
+    b.done()
+}
+
+fn query_device<S: Sys>(s: &S, name: Option<Wide>, to: u64, room: u64, narrow: bool) -> Answer {
+    let room = room & 0xFFFFFFFF;
+    let drives = crate::k_files::GetLogicalDrives(s)?;
+    let mut b = Buffer::new(s);
+    match name {
+        None => {
+            // Every name, each with a zero after it.
+            let mut i = 0u64;
+            while i < 26 { if drives & (1 << i) != 0 { b.unit(65 + i); b.unit(58); b.unit(0); } i += 1; }
+            for (n, _) in DEVICES.iter() { b.ascii(*n); b.unit(0); }
+            let mut d = s.p(DOS_DEVICES);
+            while d != 0 { b.wide(Wide { at: peek(d + D_NAME), count: peek(d + D_NAME + 8) }); b.unit(0); d = peek(d + D_NEXT); }
+        }
+        Some(w) => {
+            // What a program defined comes first.
+            let mut d = s.p(DOS_DEVICES);
+            while d != 0 {
+                if text::same(w, Wide { at: peek(d + D_NAME), count: peek(d + D_NAME + 8) }) { b.wide(Wide { at: peek(d + D_TARGET), count: peek(d + D_TARGET + 8) }); b.unit(0); }
+                d = peek(d + D_NEXT);
+            }
+            let letter = text::upper(w.get(0));
+            if w.count == 2 && w.get(1) == 58 && letter >= 65 && letter <= 90 && drives & (1 << (letter - 65)) != 0 { b.wide(volume_device(s, letter)); b.unit(0); }
+            for (n, target) in DEVICES.iter() { if w.is(*n) { b.ascii(*target); b.unit(0); } }
+            if b.size == 0 { return fail(s, ERROR_FILE_NOT_FOUND); }
+        }
+    }
+    b.unit(0);
+    let count = b.size / 2;
+    if room < count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    if narrow {
+        let (at, n, _) = text::narrow(s, text::ANSI, Wide { at: b.at, count }, 63);
+        s.give(to, at, n)?;
+    } else { s.give(to, b.at, 2 * count)?; }
+    Ok(count)
+}
+pub fn QueryDosDeviceW<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer { let w = if name == 0 { None } else { Some(s.wide(name)?) }; query_device(s, w, to, room, false) }
+pub fn QueryDosDeviceA<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer { let w = if name == 0 { None } else { Some(narrow_in(s, name)?) }; query_device(s, w, to, room, true) }
+
+/// DefineDosDevice. Partial: a definition is this process's, which QueryDosDevice tells, and no path goes through it.
+fn define_device<S: Sys>(s: &S, flags: u64, name: Wide, target: Wide) -> Answer {
+    if flags & 0xFFFFFFE0 != 0 || name.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let mut b = Buffer::new(s);
+    // DDD_RAW_TARGET_PATH is 1: else the target is a path of Win32.
+    if flags & 1 == 0 && target.count != 0 { b.ascii(b"\\??\\"); }
+    b.wide(target);
+    let target = b.done();
+    if flags & 2 == 0 {
+        if target.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+        let d = keep(40);
+        let (n, t) = (keep_wide(name), keep_wide(target));
+        poke(d + D_NAME, n.at);
+        poke(d + D_NAME + 8, n.count);
+        poke(d + D_TARGET, t.at);
+        poke(d + D_TARGET + 8, t.count);
+        poke(d + D_NEXT, s.p(DOS_DEVICES));
+        s.set_p(DOS_DEVICES, d);
+        return Ok(1);
+    }
+    // DDD_REMOVE_DEFINITION, of the first whose target starts with this, or is this with DDD_EXACT_MATCH_ON_REMOVE.
+    let (mut before, mut d) = (0u64, s.p(DOS_DEVICES));
+    while d != 0 {
+        let have = Wide { at: peek(d + D_TARGET), count: peek(d + D_TARGET + 8) };
+        let fits = target.count == 0 || if flags & 4 != 0 { text::same(have, target) } else { text::same(have.first(target.count), target) };
+        if fits && text::same(name, Wide { at: peek(d + D_NAME), count: peek(d + D_NAME + 8) }) {
+            if before == 0 { s.set_p(DOS_DEVICES, peek(d + D_NEXT)); } else { poke(before + D_NEXT, peek(d + D_NEXT)); }
+            give_back(peek(d + D_NAME));
+            give_back(peek(d + D_TARGET));
+            give_back(d);
+            return Ok(1);
+        }
+        before = d;
+        d = peek(d + D_NEXT);
+    }
+    fail(s, ERROR_FILE_NOT_FOUND)
+}
+pub fn DefineDosDeviceW<S: Sys>(s: &S, flags: u64, name: u64, target: u64) -> Answer { let n = s.wide(name)?; let t = crate::k_base::maybe_wide(s, target)?; define_device(s, flags, n, t) }
+pub fn DefineDosDeviceA<S: Sys>(s: &S, flags: u64, name: u64, target: u64) -> Answer { let n = narrow_in(s, name)?; let t = crate::k_base::maybe_narrow(s, target)?; define_device(s, flags, n, t) }
+
+/// DeleteVolumeMountPoint: the drives of a container are no mount points that a program may take away, and a folder
+/// is none: ERROR_NOT_A_REPARSE_POINT for a folder, ERROR_ACCESS_DENIED for a drive.
+fn unmount<S: Sys>(s: &S, w: Wide) -> Answer {
+    if w.count == 0 || w.get(w.count - 1) != 92 { return fail(s, ERROR_INVALID_NAME); }
+    if w.count <= 3 { return fail(s, ERROR_DENIED); }
+    match crate::k_files::found(s, w) { Ok(_) => fail(s, 4390), Err(e) => refuse(s, e) }
+}
+pub fn DeleteVolumeMountPointW<S: Sys>(s: &S, at: u64) -> Answer { let w = s.wide(at)?; unmount(s, w) }
+pub fn DeleteVolumeMountPointA<S: Sys>(s: &S, at: u64) -> Answer { let w = narrow_in(s, at)?; unmount(s, w) }
+/// SetVolumeMountPoint and SetVolumeLabel need rights that a program of Mast's hasn't: ERROR_ACCESS_DENIED.
+pub fn SetVolumeMountPointW<S: Sys>(s: &S, _at: u64, _volume: u64) -> Answer { fail(s, ERROR_DENIED) }
+pub fn SetVolumeLabelW<S: Sys>(s: &S, _root: u64, _label: u64) -> Answer { fail(s, ERROR_DENIED) }
+pub fn SetVolumeLabelA<S: Sys>(s: &S, _root: u64, _label: u64) -> Answer { fail(s, ERROR_DENIED) }
+
+/// The ANSI form of GetVolumeNameForVolumeMountPoint if `volume`, and else of GetVolumePathName.
+fn in_ansi<S: Sys>(s: &S, from: u64, to: u64, room: u64, volume: bool) -> Answer {
+    let place = guest_wide(s, narrow_in(s, from)?)?;
+    let answer = crate::process::guest_keep(s, 1024);
+    if place == 0 || answer == 0 { free_guest(s, place); return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let r = if volume { crate::system::GetVolumeNameForVolumeMountPointW(s, place, answer, 512)? } else { crate::system::GetVolumePathNameW(s, place, answer, 512)? };
+    let mut done = r;
+    if r != 0 {
+        let w = s.wide(answer)?;
+        if put_narrow(s, to, room & 0xFFFFFFFF, w)? > w.count { fail(s, ERROR_FILENAME_EXCED_RANGE)?; done = 0; }
+    }
+    free_guest(s, place);
+    free_guest(s, answer);
+    Ok(done)
+}
+pub fn GetVolumeNameForVolumeMountPointA<S: Sys>(s: &S, root: u64, to: u64, room: u64) -> Answer { in_ansi(s, root, to, room, true) }
+pub fn GetVolumePathNameA<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer { in_ansi(s, name, to, room, false) }
+
+/// GetVolumeInformationByHandleW: of the volume that a file is on.
+pub fn GetVolumeInformationByHandleW<S: Sys>(s: &S, h: u64, label: u64, label_room: u64, serial: u64, longest: u64, flags: u64, system: u64, system_room: u64) -> Answer {
+    let o = match crate::k_files::file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if peek(o + file::DEVICE) != 0 || peek(o + file::FULL) == 0 { return fail(s, ERROR_INVALID_FUNCTION); }
+    let mut b = Buffer::new(s);
+    b.unit(peek16(peek(o + file::FULL)));
+    b.ascii(b":\\");
+    let root = guest_wide(s, b.done())?;
+    let r = crate::k_files::GetVolumeInformationW(s, root, label, label_room, serial, longest, flags, system, system_room);
+    free_guest(s, root);
+    r
+}
+/// GetFinalPathNameByHandleA: as the function for UTF-16 gives it.
+pub fn GetFinalPathNameByHandleA<S: Sys>(s: &S, h: u64, to: u64, room: u64, flags: u64) -> Answer {
+    let place = crate::process::guest_keep(s, 65536);
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let r = crate::k_files::GetFinalPathNameByHandleW(s, h, place, 32767, flags)?;
+    let answer = if r == 0 { Ok(0) } else { put_narrow(s, to, room & 0xFFFFFFFF, s.wide(place)?) };
+    free_guest(s, place);
+    answer
+}
+/// GetSystemWindowsDirectory: the shared Windows folder, which is the only one.
+pub fn GetSystemWindowsDirectoryW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { crate::k_base::GetWindowsDirectoryW(s, to, room) }
+pub fn GetSystemWindowsDirectoryA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { crate::k_base::GetWindowsDirectoryA(s, to, room) }
+/// GetComputerNameExA.
+pub fn GetComputerNameExA<S: Sys>(s: &S, kind: u64, to: u64, size: u64) -> Answer {
+    if kind & 0xFFFFFFFF > 7 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (w, room) = (if kind == 2 || kind == 6 { ascii(s, b"") } else { ascii(s, b"DESKTOP") }, s.r32(size)?);
+    if room <= w.count { s.w32(size, w.count + 1)?; return fail(s, ERROR_MORE_DATA); }
+    put_narrow(s, to, room, w)?;
+    s.w32(size, w.count)?;
+    Ok(1)
+}
+
+/// Opens a file to read, for one use of the runtime's own.
+pub fn open_to_read<S: Sys>(s: &S, name: Wide) -> Result<u64, u64> {
+    file::create(s, path::resolve(s, name)?, 0x80000000, 0, 7, file::OPEN, file::ONLY_FILE).map(|(h, _)| h)
+}
+/// The whole of a file, in the runtime's memory: where, and its size. `give_back` it.
+pub fn whole_file<S: Sys>(s: &S, name: Wide) -> Result<(u64, u64), u64> {
+    let h = open_to_read(s, name)?;
+    let o = object::get(s, h, object::FILE)?;
+    let fd = peek(o + file::FD);
+    let r = match s.stat_open(fd) {
+        Ok(stat) => {
+            let at = keep(stat.size + 8);
+            match s.read(fd, at, stat.size, Some(0)) { Ok(n) => Ok((at, n)), Err(_) => { give_back(at); Err(ACCESS_DENIED) } }
+        }
+        Err(_) => Err(ACCESS_DENIED),
+    };
+    object::close(s, h);
+    r
+}
+
+/// GetBinaryType: SCS_64BIT_BINARY 6 or SCS_32BIT_BINARY 0 of an image that is a program, and SCS_DOS_BINARY 1 of
+/// one without a later header. A DLL and what is no program have ERROR_BAD_EXE_FORMAT.
+fn binary_type<S: Sys>(s: &S, name: Wide, to: u64) -> Answer {
+    let h = match open_to_read(s, name) { Ok(h) => h, Err(e) => return refuse(s, e) };
+    let b = scratch(s, 4096);
+    fill(b, 0, 4096);
+    let o = object::get(s, h, object::FILE).unwrap_or(0);
+    let n = s.read(peek(o + file::FD), b, 4096, Some(0)).unwrap_or(0);
+    object::close(s, h);
+    if n < 64 || peek16(b) != 0x5A4D { return fail(s, 193); }
+    let at = peek32(b + 60);
+    let kind = if at + 24 > n { 1 } else if peek32(b + at) == 0x4550 {
+        // IMAGE_FILE_DLL.
+        if peek16(b + at + 22) & 0x2000 != 0 { return fail(s, 193); }
+        match peek16(b + at + 4) { 0x14C => 0, 0x8664 | 0xAA64 => 6, _ => return fail(s, 193) }
+    } else if peek16(b + at) == 0x454E { 2 } else { 1 };
+    s.w32(to, kind)?;
+    Ok(1)
+}
+pub fn GetBinaryTypeW<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = s.wide(name)?; binary_type(s, w, to) }
+pub fn GetBinaryTypeA<S: Sys>(s: &S, name: u64, to: u64) -> Answer { let w = narrow_in(s, name)?; binary_type(s, w, to) }
+
+/// CreateDirectoryExW: a folder with the attributes of another. Partial: named streams of the other aren't copied.
+pub fn CreateDirectoryExW<S: Sys>(s: &S, like: u64, name: u64, _security: u64) -> Answer {
+    let (like, name) = (s.wide(like)?, s.wide(name)?);
+    let bits = crate::k_files::get_attributes(s, like)?;
+    if bits & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(0); }
+    if bits & 0x10 == 0 { return fail(s, ERROR_DIRECTORY_32); }
+    if crate::k_files::create_folder(s, name)? == 0 { return Ok(0); }
+    crate::k_files::set_attributes(s, name, bits & 0x2007)?;
+    Ok(1)
+}
+/// CopyFile2: COPYFILE2_EXTENDED_PARAMETERS has its size, the flags, whether to cancel, and a routine. It gives an
+/// HRESULT. Partial: the routine isn't told of parts, as a copy is one step here.
+pub fn CopyFile2<S: Sys>(s: &S, from: u64, to: u64, extended: u64) -> Answer {
+    let (a, b) = (s.wide(from)?, s.wide(to)?);
+    let (mut flags, mut cancel) = (0u64, 0u64);
+    if extended != 0 {
+        if s.r32(extended)? < 32 { return Ok(0x80070057); }
+        flags = s.r32(extended + 4)?;
+        cancel = s.r64(extended + 8)?;
+    }
+    if cancel != 0 && s.r32(cancel)? != 0 { return Ok(0x800704D3); }
+    if crate::k_files::copied(s, a, b, flags & 1 != 0)? != 0 { return Ok(0); }
+    Ok(0x80070000 | (crate::rtl::last_error(s) & 0xFFFF))
+}
+
+/// OpenFile: a file by a name in ANSI, with an OFSTRUCT of 136 bytes: its size, whether the disk is fixed, the error,
+/// two reserved words and the path. Partial: OF_PROMPT and OF_VERIFY are taken for nothing.
+pub fn OpenFile<S: Sys>(s: &S, name: u64, record: u64, style: u64) -> Answer {
+    let failed = 0xFFFFFFFF;
+    let style = style & 0xFFFFFFFF;
+    let p = s.span(record, 136, WRITE)?;
+    // OF_REOPEN takes the path that the record has.
+    let given = if style & 0x8000 != 0 { narrow_in(s, record + 8)? } else { narrow_in(s, name)? };
+    let mut full = path::full(s, given);
+    if style & 0x1100 == 0 && crate::k_files::found(s, full).is_err() && given.find(92) == given.count && given.find(47) == given.count && given.find(58) == given.count {
+        // A bare name is looked for where SearchPath looks.
+        let found = in_ansi_search(s, name)?;
+        if found.count != 0 { full = found; }
+    }
+    let (at, n, _) = text::narrow(s, text::ANSI, full, 63);
+    fill(p, 0, 136);
+    poke8(p, 136);
+    poke8(p + 1, 1);
+    if n > 127 { poke16(p + 2, 206); fail(s, 206)?; return Ok(failed); }
+    copy(p + 8, at, n);
+    // OF_PARSE only fills the record.
+    if style & 0x100 != 0 { return Ok(0); }
+    let done = if style & 0x200 != 0 { crate::k_files::delete_file(s, full)? } else {
+        let access = match style & 3 { 0 => 0x80000000, 1 => 0x40000000, _ => 0xC0000000 };
+        let share = match style & 0x70 { 0x10 => 0, 0x20 => 1, 0x30 => 2, _ => 3 };
+        let h = crate::k_files::create_file(s, full, if style & 0x1000 != 0 { 0xC0000000 } else { access }, share, if style & 0x1000 != 0 { 2 } else { 3 }, 0x80)?;
+        if h == 0xFFFFFFFFFFFFFFFF { 0 } else { h }
+    };
+    if done == 0 { poke16(p + 2, crate::rtl::last_error(s)); return Ok(failed); }
+    // OF_EXIST opens it to see that it is there, and closes it.
+    if style & 0x4000 != 0 { crate::k_files::CloseHandle(s, done)?; return Ok(1); }
+    Ok(done & 0xFFFFFFFF)
+}
+fn in_ansi_search<S: Sys>(s: &S, name: u64) -> Result<Wide, Fault> {
+    let place = crate::process::guest_keep(s, 520);
+    if place == 0 { return Ok(NOTHING); }
+    let n = crate::k_files::SearchPathA(s, 0, name, 0, 260, place, 0)?;
+    let w = if n == 0 || n >= 260 { NOTHING } else { narrow_in(s, place)? };
+    free_guest(s, place);
+    Ok(w)
+}
+
+/// OpenFileById. Partial: the Mac opens files by paths, so only one that the process has open already is found by its
+/// number.
+pub fn OpenFileById<S: Sys>(s: &S, _volume: u64, descriptor: u64, access: u64, share: u64, _security: u64, flags: u64) -> Answer {
+    // FILE_ID_DESCRIPTOR: its size, the kind, 0 for a number of 64 bits, and the number.
+    let (size, kind, id) = (s.r32(descriptor)?, s.r32(descriptor + 4)?, s.r64(descriptor + 8)?);
+    if size < 24 || kind > 2 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    let mut i = 0u64;
+    while kind == 0 && i < s.p(HANDLE_LIMIT) {
+        let (_, o) = object::nth_handle(s, i);
+        if o != 0 && peek(o + object::TYPE) == object::FILE && peek(o + file::DEVICE) == 0 && peek(o + file::FULL) != 0 && peek(o + file::ID) == id {
+            let w = Wide { at: peek(o + file::FULL), count: peek(o + file::FULL + 8) };
+            return crate::k_files::create_file(s, w, access, share, 3, flags);
+        }
+        i += 1;
+    }
+    fail(s, ERROR_FILE_NOT_FOUND)?;
+    Ok(0xFFFFFFFFFFFFFFFF)
+}
+/// A handle of the console, a pipe or a file is no serial port's: ERROR_INVALID_FUNCTION.
+pub fn GetCommMask<S: Sys>(s: &S, h: u64, _mask: u64) -> Answer { if object::any(s, h).is_err() { return fail(s, ERROR_BAD_HANDLE); } fail(s, ERROR_INVALID_FUNCTION) }
+
+/// K32GetProcessImageFileName: the program's path by its device.
+pub fn K32GetProcessImageFileNameW<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer { image_name(s, h, to, room, false) }
+pub fn K32GetProcessImageFileNameA<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer { image_name(s, h, to, room, true) }
+fn image_name<S: Sys>(s: &S, h: u64, to: u64, room: u64, narrow: bool) -> Answer {
+    let place = crate::process::guest_keep(s, 65540);
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    s.w32(place, 32767)?;
+    let r = crate::peers::QueryFullProcessImageNameW(s, h, 0, place + 4, place)?;
+    if r == 0 { free_guest(s, place); return Ok(0); }
+    let w = device_path(s, s.wide(place + 4)?);
+    free_guest(s, place);
+    let room = room & 0xFFFFFFFF;
+    let n = if narrow { put_narrow(s, to, room, w)? } else { put_wide(s, to, room, w)? };
+    if n >= room { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    Ok(n)
+}
+/// The ANSI forms of the searches: a name of a volume has 49 units and its end.
+fn next_in_ansi<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer {
+    let place = crate::process::guest_keep(s, 128);
+    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let mut r = if room & 0xFFFFFFFF < 50 { fail(s, ERROR_FILENAME_EXCED_RANGE)? } else { crate::system::FindNextVolumeW(s, h, place, 64)? };
+    if r != 0 { let w = s.wide(place)?; if put_narrow(s, to, room & 0xFFFFFFFF, w)? > w.count { r = 0; } }
+    free_guest(s, place);
+    Ok(r)
+}
+pub fn FindNextVolumeA<S: Sys>(s: &S, h: u64, to: u64, room: u64) -> Answer { next_in_ansi(s, h, to, room) }
+pub fn FindFirstVolumeA<S: Sys>(s: &S, to: u64, room: u64) -> Answer {
+    s.span(to, least(room & 0xFFFFFFFF, 50), WRITE)?;
+    let place = crate::process::guest_keep(s, 128);
+    if place == 0 { fail(s, ERROR_NOT_ENOUGH_MEMORY)?; return Ok(0xFFFFFFFFFFFFFFFF); }
+    let h = if room & 0xFFFFFFFF < 50 { fail(s, ERROR_FILENAME_EXCED_RANGE)?; 0xFFFFFFFFFFFFFFFF } else { crate::system::FindFirstVolumeW(s, place, 64)? };
+    if h != 0xFFFFFFFFFFFFFFFF && h != 0 { let w = s.wide(place)?; put_narrow(s, to, room & 0xFFFFFFFF, w)?; }
+    free_guest(s, place);
+    Ok(h)
+}
+/// GetVolumePathNamesForVolumeNameA: the names are of letters, a colon and a backslash, 5 units with both ends.
+pub fn GetVolumePathNamesForVolumeNameA<S: Sys>(s: &S, volume: u64, to: u64, room: u64, got: u64) -> Answer {
+    let place = guest_wide(s, narrow_in(s, volume)?)?;
+    let answer = crate::process::guest_keep(s, 64);
+    if place == 0 || answer == 0 { free_guest(s, place); return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
+    let r = crate::system::GetVolumePathNamesForVolumeNameW(s, place, answer, room, got)?;
+    let mut i = 0u64;
+    while r != 0 && i < 5 { s.w8(to + i, s.r16(answer + 2 * i)?)?; i += 1; }
+    free_guest(s, place);
+    free_guest(s, answer);
+    Ok(r)
+}

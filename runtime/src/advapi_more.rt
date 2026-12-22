@@ -1,0 +1,166 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! advapi32's rarer functions of the registry and of time zones, and the side of Event Tracing for Windows that makes
+//! and reads sessions, of which a container has none.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_wide, narrow_in};
+use crate::k_reg::{code, node};
+use crate::own::{Buffer, Wide, copy, fill, scratch};
+use crate::registry;
+use crate::rtl::set_last_error;
+use crate::state::*;
+
+const ERROR_FILE_NOT_FOUND: u64 = 2;
+const ERROR_ACCESS_DENIED: u64 = 5;
+const ERROR_BAD_HANDLE: u64 = 6;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_MORE_DATA: u64 = 234;
+const ERROR_NO_MORE_ITEMS: u64 = 259;
+const ERROR_CANTREAD: u64 = 1012;
+const ERROR_WMI_GUID_NOT_FOUND: u64 = 4200;
+const ERROR_WMI_INSTANCE_NOT_FOUND: u64 = 4201;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+// The registry.
+
+/// RegDisablePredefinedCache: HKEY_CURRENT_USER is of the one user whether it is cached or not.
+pub fn RegDisablePredefinedCache<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn RegDisablePredefinedCacheEx<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn RegDeleteKeyValueW<S: Sys>(s: &S, h: u64, path: u64, name: u64) -> Answer {
+    let (p, w) = (maybe_wide(s, path)?, maybe_wide(s, name)?);
+    delete_value(s, h, p, w)
+}
+fn maybe_narrow<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> { if at == 0 { Ok(NOTHING) } else { narrow_in(s, at) } }
+pub fn RegDeleteKeyValueA<S: Sys>(s: &S, h: u64, path: u64, name: u64) -> Answer {
+    let (p, w) = (maybe_narrow(s, path)?, maybe_narrow(s, name)?);
+    delete_value(s, h, p, w)
+}
+pub fn RegSetKeyValueA<S: Sys>(s: &S, h: u64, path: u64, name: u64, kind: u64, from: u64, size: u64) -> Answer {
+    let (p, w) = (maybe_narrow(s, path)?, maybe_narrow(s, name)?);
+    let k = match node(s, h, p, registry::MAY_SET) { Ok(base) => registry::create(s, base, p, false).map(|(k, _)| k), Err(e) => Err(e) };
+    crate::k_reg::set_value(s, k, w, kind, from, size, true)
+}
+fn delete_value<S: Sys>(s: &S, h: u64, p: Wide, w: Wide) -> Answer {
+    let base = match node(s, h, p, registry::MAY_SET) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let k = if p.count == 0 { base } else { match registry::open(s, base, p) { Ok(k) => k, Err(e) => return Ok(code(e)) } };
+    match registry::unset(s, k, w) { Ok(()) => Ok(0), Err(e) => Ok(code(e)) }
+}
+/// RegQueryMultipleValues: VALENT is a name 0, and what is told: the size 8, where in the buffer 16, and the type 24.
+pub fn RegQueryMultipleValuesW<S: Sys>(s: &S, h: u64, list: u64, count: u64, to: u64, size_at: u64) -> Answer { several(s, h, list, count, to, size_at, false) }
+pub fn RegQueryMultipleValuesA<S: Sys>(s: &S, h: u64, list: u64, count: u64, to: u64, size_at: u64) -> Answer { several(s, h, list, count, to, size_at, true) }
+fn several<S: Sys>(s: &S, h: u64, list: u64, count: u64, to: u64, size_at: u64, narrow: bool) -> Answer {
+    let k = match node(s, h, NOTHING, registry::MAY_QUERY) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    if size_at == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let count = count & 0xFFFFFFFF;
+    s.span(list, 32 * count, WRITE)?;
+    let room = if to == 0 { 0 } else { s.r32(size_at)? };
+    let (mut need, mut i) = (0u64, 0u64);
+    while i < count {
+        let name = s.r64(list + 32 * i)?;
+        let w = if narrow { maybe_narrow(s, name)? } else { maybe_wide(s, name)? };
+        let v = match registry::get(k, w) { Ok(v) => v, Err(_) => return Ok(ERROR_CANTREAD) };
+        let (data, n) = crate::k_reg::data_of(s, v, narrow);
+        s.w32(list + 32 * i + 8, n)?;
+        s.w64(list + 32 * i + 16, to + need)?;
+        s.w32(list + 32 * i + 24, peek(v + registry::KIND))?;
+        if to != 0 && need + n <= room { s.give(to + need, data, n)?; }
+        // Each begins at a place that numbers may be read from.
+        need += (n + 7) & !7;
+        i += 1;
+    }
+    s.w32(size_at, need)?;
+    Ok(if need > room { ERROR_MORE_DATA } else { 0 })
+}
+/// The transacted functions: partial, what they do is done at once, and isn't undone with the transaction.
+pub fn RegCreateKeyTransactedW<S: Sys>(s: &S, h: u64, path: u64, zero: u64, class: u64, options: u64, access: u64, security: u64, to: u64, did: u64, _transaction: u64, _extended: u64) -> Answer { crate::k_reg::RegCreateKeyExW(s, h, path, zero, class, options, access, security, to, did) }
+pub fn RegOpenKeyTransactedW<S: Sys>(s: &S, h: u64, path: u64, options: u64, access: u64, to: u64, _transaction: u64, _extended: u64) -> Answer { crate::k_reg::RegOpenKeyExW(s, h, path, options, access, to) }
+pub fn RegDeleteKeyTransactedW<S: Sys>(s: &S, h: u64, path: u64, access: u64, zero: u64, _transaction: u64, _extended: u64) -> Answer { crate::k_reg::RegDeleteKeyExW(s, h, path, access, zero) }
+
+// Time zones.
+
+const ZONES: &[u8] = b"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
+
+/// EnumDynamicTimeZoneInformation: the zones in the registry; without any, the one that is set. DYNAMIC_TIME_ZONE_-
+/// INFORMATION has the bias 0, the names 4 and 88 of 32 units, the dates 68 and 152, their biases 84 and 168, and the
+/// key's name 172 of 128 units; a key's TZI has the three biases and the two dates.
+pub fn EnumDynamicTimeZoneInformation<S: Sys>(s: &S, number: u64, to: u64) -> Answer {
+    let number = number & 0xFFFFFFFF;
+    let zones = registry::open(s, 0, crate::own::ascii(s, ZONES)).unwrap_or(0);
+    if zones == 0 || registry::nth_key(zones, 0).is_err() {
+        if number != 0 { return Ok(ERROR_NO_MORE_ITEMS); }
+        crate::k_text::GetDynamicTimeZoneInformation(s, to)?;
+        return Ok(0);
+    }
+    let k = match registry::nth_key(zones, number) { Ok(k) => k, Err(_) => return Ok(ERROR_NO_MORE_ITEMS) };
+    let p = s.span(to, 432, WRITE)?;
+    fill(p, 0, 432);
+    if let Ok(v) = registry::get(k, crate::own::ascii(s, b"TZI")) {
+        if peek(v + registry::SIZE) >= 44 {
+            let t = peek(v + registry::DATA);
+            poke32(p, peek32(t));
+            poke32(p + 84, peek32(t + 4));
+            poke32(p + 168, peek32(t + 8));
+            copy(p + 68, t + 12, 16);
+            copy(p + 152, t + 28, 16);
+        }
+    }
+    zone_name(s, k, b"Std", p + 4);
+    zone_name(s, k, b"Dlt", p + 88);
+    let name = registry::name_of(k).first(127);
+    copy(p + 172, name.at, 2 * name.count);
+    Ok(0)
+}
+fn zone_name<S: Sys>(s: &S, k: u64, name: &[u8], to: u64) {
+    if let Ok(v) = registry::get(k, crate::own::ascii(s, name)) {
+        let w = Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim().first(31);
+        copy(to, w.at, 2 * w.count);
+    }
+}
+/// GetDynamicTimeZoneInformationEffectiveYears: the FirstEntry and LastEntry of the zone's Dynamic DST key.
+pub fn GetDynamicTimeZoneInformationEffectiveYears<S: Sys>(s: &S, zone: u64, first: u64, last: u64) -> Answer {
+    let p = s.span(zone, 432, READ)?;
+    let mut b = Buffer::new(s);
+    b.ascii(ZONES);
+    b.unit(92);
+    b.wide(Wide { at: p + 172, count: 128 }.first(Wide { at: p + 172, count: 128 }.find(0)));
+    b.ascii(b"\\Dynamic DST");
+    let k = match registry::open(s, 0, b.done()) { Ok(k) => k, Err(_) => return Ok(ERROR_FILE_NOT_FOUND) };
+    let (a, z) = (registry::get(k, crate::own::ascii(s, b"FirstEntry")), registry::get(k, crate::own::ascii(s, b"LastEntry")));
+    match (a, z) {
+        (Ok(a), Ok(z)) => { s.w32(first, peek32(peek(a + registry::DATA)))?; s.w32(last, peek32(peek(z + registry::DATA)))?; Ok(0) }
+        _ => Ok(ERROR_FILE_NOT_FOUND),
+    }
+}
+
+// Event Tracing for Windows: making a session needs an administrator's rights, and there is none to ask about or read.
+
+pub fn StartTraceW<S: Sys>(s: &S, out: u64, name: u64, properties: u64) -> Answer {
+    if out == 0 || name == 0 || properties == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    s.w64(out, 0)?;
+    Ok(ERROR_ACCESS_DENIED)
+}
+pub fn StartTraceA<S: Sys>(s: &S, out: u64, name: u64, properties: u64) -> Answer { StartTraceW(s, out, name, properties) }
+pub fn ControlTraceW<S: Sys>(_s: &S, _session: u64, _name: u64, properties: u64, _code: u64) -> Answer { Ok(if properties == 0 { ERROR_BAD_PARAMETER } else { ERROR_WMI_INSTANCE_NOT_FOUND }) }
+pub fn ControlTraceA<S: Sys>(s: &S, session: u64, name: u64, properties: u64, code: u64) -> Answer { ControlTraceW(s, session, name, properties, code) }
+pub fn StopTraceW<S: Sys>(s: &S, session: u64, name: u64, properties: u64) -> Answer { ControlTraceW(s, session, name, properties, 1) }
+pub fn QueryTraceW<S: Sys>(s: &S, session: u64, name: u64, properties: u64) -> Answer { ControlTraceW(s, session, name, properties, 0) }
+pub fn EnableTraceEx2<S: Sys>(_s: &S, _session: u64, provider: u64, _code: u64, _level: u64, _any: u64, _all: u64, _time: u64, _parameters: u64) -> Answer { Ok(if provider == 0 { ERROR_BAD_PARAMETER } else { ERROR_BAD_HANDLE }) }
+/// OpenTrace: partial, neither a session nor a file of events is read: INVALID_PROCESSTRACE_HANDLE.
+pub fn OpenTraceW<S: Sys>(s: &S, _log: u64) -> Answer { set_last_error(s, ERROR_WMI_INSTANCE_NOT_FOUND); Ok(0xFFFFFFFFFFFFFFFF) }
+pub fn OpenTraceA<S: Sys>(s: &S, log: u64) -> Answer { OpenTraceW(s, log) }
+pub fn ProcessTrace<S: Sys>(_s: &S, handles: u64, count: u64, _from: u64, _to: u64) -> Answer { Ok(if handles == 0 || count & 0xFFFFFFFF == 0 { ERROR_BAD_PARAMETER } else { ERROR_BAD_HANDLE }) }
+pub fn CloseTrace<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(ERROR_BAD_HANDLE) }
+pub fn TraceMessage<S: Sys>(_s: &S, _session: u64, _flags: u64, _guid: u64, _number: u64) -> Answer { Ok(ERROR_BAD_HANDLE) }
+/// EnumerateTraceGuidsEx: no provider is registered with a session, so the list, class 0, is empty.
+pub fn EnumerateTraceGuidsEx<S: Sys>(s: &S, class: u64, _from: u64, _from_size: u64, _to: u64, _room: u64, size: u64) -> Answer {
+    s.want32(size, 0)?;
+    Ok(if class & 0xFFFFFFFF == 0 { 0 } else { ERROR_WMI_GUID_NOT_FOUND })
+}
+/// CryptSetProvParam: PP_KEYEXCHANGE_PIN and others for devices; Mast's providers have nothing to set but a window, 1.
+pub fn CryptSetProvParam<S: Sys>(s: &S, provider: u64, which: u64, _from: u64, _flags: u64) -> Answer {
+    if provider != 0 && provider != crate::advapi::PROVIDER { return fail(s, 0x80090001); }
+    if which & 0xFFFFFFFF == 1 { return Ok(1); }
+    fail(s, 0x8009000A)
+}
