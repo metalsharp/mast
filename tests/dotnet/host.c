@@ -22,6 +22,8 @@ DEFINE_GUID(CLSID_Host, 0x90F1A06E, 0x7712, 0x4762, 0x86, 0xB5, 0x7A, 0x5E, 0xBA
 DEFINE_GUID(IID_Host, 0x90F1A06C, 0x7712, 0x4762, 0x86, 0xB5, 0x7A, 0x5E, 0xBA, 0x6B, 0xDB, 0x02);
 DEFINE_GUID(CLSID_Old, 0xCB2F6723, 0xAB3A, 0x11D2, 0x9C, 0x40, 0x00, 0xC0, 0x4F, 0xA3, 0x0A, 0x3E);
 DEFINE_GUID(IID_Old, 0xCB2F6722, 0xAB3A, 0x11D2, 0x9C, 0x40, 0x00, 0xC0, 0x4F, 0xA3, 0x0A, 0x3E);
+DEFINE_GUID(IID_Setup, 0x27FFF232, 0xA7A8, 0x40DD, 0x8D, 0x4A, 0x73, 0x4A, 0xD5, 0x9F, 0xCD, 0x41);
+DEFINE_GUID(IID_Domain, 0x05F696DC, 0x2B29, 0x3663, 0xAD, 0x8B, 0xC4, 0x38, 0x9C, 0xF2, 0xA7, 0x13);
 DEFINE_GUID(CLSID_Greeter, 0x5D0C2B1E, 0x7E0A, 0x4B7B, 0x9A, 0x51, 0x3B, 0x1F, 0x6C, 0x2D, 0x4E, 0x8F);
 DEFINE_GUID(IID_Greeter, 0x6E1D3C2F, 0x8F1B, 0x4C8C, 0xAB, 0x62, 0x4C, 0x20, 0x7D, 0x3E, 0x5F, 0x90);
 
@@ -101,6 +103,34 @@ int main(int argc, char **argv) {
             if (d) IDispatch_Release(d);
             IUnknown_Release(u);
         }
+        // What the .NET custom actions of installers do: a domain whose assemblies are in a folder, and one of these loaded.
+        IUnknown *setup = 0, *made = 0; void *with = 0, *domain = 0;
+        IS(CALL(old, 18, (void *, IUnknown **), old, &setup), S_OK);
+        if (setup) IS(IUnknown_QueryInterface(setup, &IID_Setup, &with), S_OK);
+        if (with) {
+            WCHAR folder[MAX_PATH], *part;
+            GetFullPathNameW(dll, MAX_PATH, folder, &part); *part = 0;
+            BSTR where = SysAllocString(folder);
+            IS(CALL(with, 4, (void *, BSTR), with, where), S_OK);
+            SysFreeString(where);
+            IS(CALL(old, 17, (void *, LPCWSTR, IUnknown *, IUnknown *, IUnknown **), old, L"Actions", setup, 0, &made), S_OK);
+            if (made) IS(IUnknown_QueryInterface(made, &IID_Domain, &domain), S_OK);
+            if (domain) {
+                BSTR said = 0; void *assembly = 0;
+                IS(CALL(domain, 7, (void *, BSTR *), domain, &said), S_OK);
+                CHECK(said && wcsstr(said, L"Actions"));
+                SysFreeString(said);
+                BSTR which = SysAllocString(L"hosted, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null");
+                IS(CALL(domain, 44, (void *, BSTR, void *), domain, which, &assembly), S_OK);
+                SysFreeString(which);
+                CHECK(assembly);
+                if (assembly) IUnknown_Release((IUnknown *)assembly);
+                IUnknown_Release((IUnknown *)domain);
+            }
+            if (made) IUnknown_Release(made);
+            IUnknown_Release((IUnknown *)with);
+        }
+        if (setup) IUnknown_Release(setup);
         IUnknown_Release((IUnknown *)old);
     }
 

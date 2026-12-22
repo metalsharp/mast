@@ -354,7 +354,7 @@ pub const HOST_METHODS: [&[u8]; 9] = [b"MastHost_Start", b"MastHost_Stop", b"Mas
     b"MastHost_ExecuteInAppDomain", b"MastHost_GetCurrentAppDomainId", b"MastHost_ExecuteApplication", b"MastHost_ExecuteInDefaultAppDomain"];
 pub const OLD_HOST_METHODS: [&[u8]; 19] = [b"MastOldHost_Thread", b"MastOldHost_Thread", b"MastOldHost_Count", b"MastOldHost_Count", b"MastOldHost_Count", b"MastOldHost_MapFile",
     b"MastOldHost_Refuse", b"MastHost_Start", b"MastHost_Stop", b"MastOldHost_CreateDomain", b"MastOldHost_GetDefaultDomain", b"MastOldHost_Refuse", b"MastOldHost_NextDomain",
-    b"MastOldHost_Close", b"MastOldHost_CreateDomainEx", b"MastOldHost_Refuse", b"MastOldHost_Refuse", b"MastOldHost_Close", b"MastOldHost_GetDefaultDomain"];
+    b"MastOldHost_Close", b"MastOldHost_CreateDomainEx", b"MastOldHost_CreateDomainSetup", b"MastOldHost_CreateEvidence", b"MastOldHost_Close", b"MastOldHost_GetDefaultDomain"];
 pub const CONTROL_METHODS: [&[u8]; 2] = [b"MastControl_GetCLRManager", b"MastControl_SetAppDomainManagerType"];
 pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastClr_CreateInstance", b"MastClr_LockServer"];
 
@@ -522,8 +522,60 @@ fn domain_object<S: Sys>(s: &S, name: &[u8], text_at: u64, to: u64) -> Answer {
 }
 pub fn MastOldHost_GetDefaultDomain<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { domain_object(s, b"get_CurrentDomain", 0, to) }
 pub fn MastOldHost_CreateDomain<S: Sys>(s: &S, _o: u64, name: u64, _evidence: u64, to: u64) -> Answer { if name == 0 { return Ok(E_POINTER); } domain_object(s, b"CreateDomain", name, to) }
-/// Partial: the set-up and the evidence aren't used.
-pub fn MastOldHost_CreateDomainEx<S: Sys>(s: &S, o: u64, name: u64, _setup: u64, evidence: u64, to: u64) -> Answer { MastOldHost_CreateDomain(s, o, name, evidence, to) }
+/// The object of .NET's that an IUnknown stands for, by Marshal.GetObjectForIUnknown, or 0.
+fn object_of<S: Sys>(s: &S, unknown: u64) -> Answer {
+    if unknown == 0 { return Ok(0); }
+    let word = if s.narrow() { 4u64 } else { 8 };
+    let at = room(s, word);
+    if at == 0 { return Ok(0); }
+    s.wp(at, unknown)?;
+    let core = mono(s, b"mono_get_corlib", &[])?;
+    let marshal = find_class(s, core, ascii(s, b"System.Runtime.InteropServices.Marshal"))?;
+    let method = find_method(s, marshal, b"GetObjectForIUnknown", 1)?;
+    let r = run(s, method, 0, &[at])?;
+    free(s, at);
+    Ok(match r { Ok(object) => object, Err(_) => 0 })
+}
+/// A new object of a class of the core library's, as an IUnknown.
+fn make_core<S: Sys>(s: &S, name: &[u8], to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let d = domain(s)?;
+    if d == 0 { return Ok(NO_RUNTIME); }
+    let core = mono(s, b"mono_get_corlib", &[])?;
+    let class = find_class(s, core, ascii(s, name))?;
+    let iid = room(s, 16);
+    if iid == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(iid, 0)?;
+    s.w64(iid + 8, C0)?;
+    let r = make(s, d, class, iid, to)?;
+    free(s, iid);
+    Ok(r)
+}
+pub fn MastOldHost_CreateDomainSetup<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { make_core(s, b"System.AppDomainSetup", to) }
+pub fn MastOldHost_CreateEvidence<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { make_core(s, b"System.Security.Policy.Evidence", to) }
+/// Partial: the evidence isn't used, as in .NET Framework 4, where it says nothing any more.
+pub fn MastOldHost_CreateDomainEx<S: Sys>(s: &S, o: u64, name: u64, setup: u64, evidence: u64, to: u64) -> Answer {
+    if setup == 0 { return MastOldHost_CreateDomain(s, o, name, evidence, to); }
+    if to == 0 || name == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let d = domain(s)?;
+    if d == 0 { return Ok(NO_RUNTIME); }
+    let how = object_of(s, setup)?;
+    if how == 0 { return Ok(0x80070057); }
+    let pin = mono(s, b"mono_gchandle_new", &[how, 1])? & 0xFFFFFFFF;
+    let core = mono(s, b"mono_get_corlib", &[])?;
+    let class = find_class(s, core, ascii(s, b"System.AppDomain"))?;
+    let method = find_method(s, class, b"CreateDomain", 3)?;
+    let l = s.length(name, 2)?;
+    let t = mono(s, b"mono_string_new_utf16", &[d, name, l])?;
+    let r = run(s, method, 0, &[t, 0, how])?;
+    mono(s, b"mono_gchandle_free", &[pin])?;
+    match r {
+        Err(e) => Ok(e),
+        Ok(object) => { if object == 0 { return Ok(E_FAIL); } match unknown_of(s, object)? { Ok(u) => { s.wp(to, u)?; Ok(S_OK) } Err(e) => Ok(e) } }
+    }
+}
 pub fn MastOldHost_NextDomain<S: Sys>(s: &S, _o: u64, _list: u64, to: u64) -> Answer { if to != 0 { s.wp(to, 0)?; } Ok(S_FALSE) }
 pub fn MastOldHost_Close<S: Sys>(_s: &S, _o: u64, _what: u64) -> Answer { Ok(S_OK) }
 

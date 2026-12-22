@@ -36,7 +36,7 @@ enum {
     UI_START = 1, UI_WINDOW_NEW, UI_WINDOW_SHOW, UI_WINDOW_FRAME, UI_WINDOW_TITLE, UI_WINDOW_DESTROY, UI_UNUSED,
     UI_PRESENT, UI_CURSOR, UI_SCREEN, UI_ACTIVATE, UI_ALERT, UI_PANEL, UI_CLIP_GET, UI_CLIP_SET, UI_CLIP_COUNT,
     UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT, UI_OPEN, UI_TRASH, UI_IDENTITY, UI_BUNDLES, UI_ALPHA,
-    UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE,
+    UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE, UI_LOOK,
     UI_POWER = 60
 };
 // The events that go to mast_ui_event.
@@ -1591,6 +1591,23 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         if (scripted || i >= SLOTS) return 1;
         CGRect r = CGRectMake((int32_t)(uint32_t)b, (int32_t)(b >> 32), (uint32_t)c, (double)(c >> 32));
         on_main(^{ clip_slot = i; clip_asked = r; hold_pointer(); });
+        return 1;
+    }
+    case UI_LOOK: {
+        // The title bar's look, as a program asked the compositor for it: a: the slot; b: 1 for a dark one; c: 1 if it has a
+        // color of its own, d, 0x00BBGGRR.
+        int i = (int)a - 1;
+        if (i < 0 || i >= SLOTS || !slots[i].used) return 0;
+        on_main(^{
+            NSWindow *w = slots[i].window;
+            if (!w) return;
+            // Words of a color of the program's are light where that is dark.
+            CGFloat red = (d & 0xFF) / 255.0, green = (d >> 8 & 0xFF) / 255.0, blue = (d >> 16 & 0xFF) / 255.0;
+            BOOL dark = c ? 0.299 * red + 0.587 * green + 0.114 * blue < 0.5 : b != 0;
+            [w setAppearance:dark ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua] : c ? [NSAppearance appearanceNamed:NSAppearanceNameAqua] : nil];
+            [w setTitlebarAppearsTransparent:c != 0];
+            if ([w isOpaque]) [w setBackgroundColor:c ? [NSColor colorWithSRGBRed:red green:green blue:blue alpha:1] : [NSColor windowBackgroundColor]];
+        });
         return 1;
     }
     case UI_ALPHA: {

@@ -23,4 +23,5 @@ cp -c "$built"/windows/x86_64/SDL[23].dll "$system/System32/"
 cp -c "$built"/windows/i686/SDL[23].dll "$system/SysWOW64/"
 mono=$(ls -dt "$built"/mono/wine-mono-[0-9]*/ 2>/dev/null | head -1)
 [ -n "$mono" ] || { echo "third_party/bundle.sh: no Mono in $built/mono; run third_party/wine-mono/build.sh" >&2; exit 1; }
+# The licence texts are third_party/licences.sh's.
 mkdir -p "$system/Mono" && cp -cR "$mono" "$system/Mono/"

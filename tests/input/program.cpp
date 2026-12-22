@@ -497,10 +497,13 @@ static void olddinput() {
     OK(j7->SetCooperativeLevel(NULL, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
     OK(j7->Acquire());
     put(pads, "0 2000 0 0 0 0 0 0\n");
-    DIDEVICEOBJECTDATA data[8]; DWORD n = 8;
-    OK(j7->GetDeviceData(sizeof data[0], data, &n, 0));
+    // On a busy Mac the pad's file is read later than put waits.
     bool found = false;
-    for (DWORD i = 0; i < n; i++) if (data[i].dwOfs == DIJOFS_BUTTON1) found = data[i].dwData == 0x80 && data[i].uAppData == 0x12345678;
+    for (DWORD since = GetTickCount(); !found && GetTickCount() - since < 2000; Sleep(10)) {
+        DIDEVICEOBJECTDATA data[8]; DWORD n = 8;
+        OK(j7->GetDeviceData(sizeof data[0], data, &n, 0));
+        for (DWORD i = 0; i < n; i++) if (data[i].dwOfs == DIJOFS_BUTTON1) found = data[i].dwData == 0x80 && data[i].uAppData == 0x12345678;
+    }
     CHECK(found);
     j->Release(); j7->Release(); d7->Release(); IS(d->Release(), 0);
     put(pads, "");

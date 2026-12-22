@@ -71,6 +71,7 @@ bash third_party/bundle.sh "$third" "$version"
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist LICENSE "$version/Resources/"
+bash third_party/licences.sh "$version/Resources/Licenses"
 python3 tools/hive.py resources/registry.txt build/resources/system.hive
 cp -R build/resources/system build/resources/system.hive build/resources/signatures.db "$version/Resources/"
 cp -R resources/files/. "$version/Resources/system/"

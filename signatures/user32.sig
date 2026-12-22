@@ -808,8 +808,6 @@ UnregisterPointerInputTargetEx bool(handle,u32) stub 0 5
 CreateSyntheticPointerDevice handle(u32,u32,u32) stub 0 50
 InjectSyntheticPointerInput bool(handle,ptr,u32) stub 0 87
 DestroySyntheticPointerDevice void(handle) stub 0 -
-SetWindowCompositionAttribute bool(handle,ptr) stub 0 50 https://learn.microsoft.com/en-us/windows/win32/dwm/setwindowcompositionattribute
-GetWindowCompositionAttribute bool(handle,ptr) stub 0 50 https://learn.microsoft.com/en-us/windows/win32/dwm/getwindowcompositionattribute
 WINNLSEnableIME bool(handle,bool) stub 0 - -
 WINNLSGetEnableStatus bool(handle) stub 0 - -
 WINNLSGetIMEHotkey u32(handle) stub 0 - -
@@ -830,3 +828,7 @@ module odds winuser
 GetPointerFrameArrivalTimes bool(u32,u32,ptr) stub 0 87
 RegisterForTooltipDismissNotification bool(handle,i32) stub 0 50
 SetWindowsHookA = user32.SetWindowsHookW
+
+module theme dwm
+SetWindowCompositionAttribute bool(handle,ptr) implemented https://learn.microsoft.com/en-us/windows/win32/dwm/setwindowcompositionattribute
+GetWindowCompositionAttribute bool(handle,ptr) partial https://learn.microsoft.com/en-us/windows/win32/dwm/getwindowcompositionattribute

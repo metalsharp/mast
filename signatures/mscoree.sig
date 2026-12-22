@@ -77,6 +77,8 @@ MastOldHost_Refuse i32(ptr,ptr) partial -
 MastOldHost_GetDefaultDomain i32(ptr,ptr) implemented -
 MastOldHost_CreateDomain i32(ptr,ptr,ptr,ptr) implemented -
 MastOldHost_CreateDomainEx i32(ptr,ptr,ptr,ptr,ptr) partial -
+MastOldHost_CreateDomainSetup i32(ptr,ptr) implemented -
+MastOldHost_CreateEvidence i32(ptr,ptr) implemented -
 MastOldHost_NextDomain i32(ptr,ptr,ptr) implemented -
 MastOldHost_Close i32(ptr,ptr) implemented -
 MastControl_GetCLRManager i32(ptr,ptr,ptr) partial -
