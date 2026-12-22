@@ -160,7 +160,52 @@ static void resources() {
     FreeLibrary(m);
 }
 
+// The disk and the volumes as devices, which any program may ask what they are.
+static void disks() {
+    HANDLE d = CreateFileA("\\\\.\\PhysicalDrive0", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL); CHECK(d != INVALID_HANDLE_VALUE); if (d == INVALID_HANDLE_VALUE) return;
+    FAILS(CreateFileA("\\\\.\\PhysicalDrive1", 0, 3, NULL, OPEN_EXISTING, 0, NULL) != INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
+    FAILS(CreateFileA("\\\\.\\PhysicalDrive0", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) != INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED);
+    IS(GetFileType(d), FILE_TYPE_DISK);
+    struct { DWORD property, query; BYTE more[4]; } q = { 0, 0, {} }; DWORD n = 0, head[2] = {}; static BYTE all[512]; memset(all, 0xEE, sizeof all);
+    CHECK(DeviceIoControl(d, 0x2D1400, &q, sizeof q, head, sizeof head, &n, NULL)); IS(n, 8); IS(head[0], 40); CHECK(head[1] > 40 && head[1] < sizeof all);
+    CHECK(DeviceIoControl(d, 0x2D1400, &q, sizeof q, all, sizeof all, &n, NULL)); IS(n, head[1]); IS(all[n], 0xEE); DWORD *w = (DWORD *)all; IS(w[1], head[1]); IS(w[7], 17);
+    const char *product = (char *)all + w[4], *serial = (char *)all + w[6]; CHECK(w[3] == 0); CHECK(strlen(product) > 0); IS(strlen(serial), 16); IS(w[6] + 17, n);
+    q.property = 7; CHECK(DeviceIoControl(d, 0x2D1400, &q, sizeof q, all + 256, 12, &n, NULL)); IS(n, 12); IS(all[256 + 8], 0);
+    q.property = 0; q.query = 1; CHECK(DeviceIoControl(d, 0x2D1400, &q, sizeof q, NULL, 0, &n, NULL)); IS(n, 0); q.query = 0; q.property = 999; CHECK(!DeviceIoControl(d, 0x2D1400, &q, sizeof q, all + 256, 64, &n, NULL));
+    BYTE geometry[24]; CHECK(DeviceIoControl(d, 0x70000, NULL, 0, geometry, sizeof geometry, &n, NULL)); IS(n, 24); IS(*(DWORD *)(geometry + 20), 512); IS(*(DWORD *)(geometry + 8), 12);
+    ULONGLONG longer[5] = {}; CHECK(DeviceIoControl(d, 0x700A0, NULL, 0, longer, sizeof longer, &n, NULL)); IS(n, 40); CHECK(longer[3] == *(ULONGLONG *)geometry * 255 * 63 * 512 && longer[3] > 1 << 30);
+    FAILS(DeviceIoControl(d, 0x70000, NULL, 0, geometry, 8, &n, NULL), ERROR_INSUFFICIENT_BUFFER); FAILS(DeviceIoControl(d, 0x7405C, NULL, 0, longer, 8, &n, NULL), ERROR_ACCESS_DENIED);
+    FAILS(DeviceIoControl(d, 0x560000, NULL, 0, longer, sizeof longer, &n, NULL), ERROR_INVALID_FUNCTION);
+    DWORD number[3]; CHECK(DeviceIoControl(d, 0x2D1080, NULL, 0, number, sizeof number, &n, NULL)); IS(number[0], 7); IS(number[1], 0); IS(number[2], 0); CloseHandle(d);
+    HANDLE c = CreateFileA("\\\\.\\C:", 0, 3, NULL, OPEN_EXISTING, 0, NULL); CHECK(c != INVALID_HANDLE_VALUE);
+    CHECK(DeviceIoControl(c, 0x2D1080, NULL, 0, number, sizeof number, &n, NULL)); IS(number[2], 3); ULONGLONG part[4] = {}; CHECK(DeviceIoControl(c, 0x560000, NULL, 0, part, sizeof part, &n, NULL)); IS(n, 32); IS((DWORD)part[0], 1); IS((DWORD)part[1], 0); CHECK(part[3] > 0);
+    WCHAR name[40] = {}; CHECK(DeviceIoControl(c, 0x4D0008, NULL, 0, name, sizeof name, &n, NULL)); CHECK(!wcscmp(name + 1, L"\\Device\\HarddiskVolume3")); IS(name[0], 2 * wcslen(name + 1)); CloseHandle(c);
+    // With a separator it is the root folder.
+    HANDLE r = CreateFileA("\\\\.\\C:\\", 0, 3, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL); BY_HANDLE_FILE_INFORMATION info; CHECK(r != INVALID_HANDLE_VALUE && GetFileInformationByHandle(r, &info) && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY); CloseHandle(r);
+}
+// DLLs that others bring with them, which programs look for without loading them.
+// The PEB leads to the loader's lock, whose RTL_CRITICAL_SECTION tells the thread that has it.
+static void loader_lock() {
+#ifdef _WIN64
+    char *peb = (char *)__readgsqword(0x60); CRITICAL_SECTION *lock = *(CRITICAL_SECTION **)(peb + 0x110);
+#else
+    char *peb = (char *)__readfsdword(0x30); CRITICAL_SECTION *lock = *(CRITICAL_SECTION **)(peb + 0xA0);
+#endif
+    CHECK(lock != NULL); if (!lock) return;
+    HMODULE nt = GetModuleHandleA("ntdll.dll"); auto take = (LONG (NTAPI *)(ULONG, ULONG *, ULONG_PTR *))(void *)GetProcAddress(nt, "LdrLockLoaderLock");
+    auto give = (LONG (NTAPI *)(ULONG, ULONG_PTR))(void *)GetProcAddress(nt, "LdrUnlockLoaderLock");
+    CHECK(lock->OwningThread == NULL); ULONG state = 0; ULONG_PTR cookie = 0; IS(take(0, &state, &cookie), 0); IS(state, 1);
+    IS((DWORD)(ULONG_PTR)lock->OwningThread, GetCurrentThreadId()); IS(give(0, cookie), 0); CHECK(lock->OwningThread == NULL);
+}
+static void companions() {
+    CHECK(!GetModuleHandleA("setupapi.dll"));
+    HMODULE d = LoadLibraryA("dinput8.dll"); CHECK(d);
+    HMODULE s = GetModuleHandleA("setupapi.dll"); CHECK(s && GetModuleHandleA("cfgmgr32.dll") && GetModuleHandleA("hid.dll"));
+    CHECK(s && GetProcAddress(s, "SetupDiGetClassDevsA")); CHECK(FreeLibrary(d));
+    d = LoadLibraryA("dinput8.dll"); CHECK(d && GetProcAddress(d, "DirectInput8Create") && GetModuleHandleA("setupapi.dll"));
+}
 static void volumes() {
+    disks();
     char t[MAX_PATH], v[64];
     CHECK(GetVolumeNameForVolumeMountPointA("C:\\", v, sizeof v));
     CHECK(!strncmp(v, "\\\\?\\Volume{", 11) && v[strlen(v) - 1] == '\\');
@@ -218,6 +263,34 @@ static void memory() {
     CHECK(GetProcessMemoryInfo(GetCurrentProcess(), &mc, sizeof mc));
     CHECK(mc.WorkingSetSize != 0);
     CHECK(GetSystemFirmwareTable('ACPI', 0, NULL, 0) == 0 || GetLastError() == 0);
+    // SMBIOS: every structure in its place, those that programs look for, and a number that the registry's isn't.
+    DWORD ids[2] = { 9, 9 }; IS(EnumSystemFirmwareTables('RSMB', NULL, 0), 4); IS(EnumSystemFirmwareTables('RSMB', ids, sizeof ids), 4); IS(ids[0], 0); IS(ids[1], 9);
+    UINT whole = GetSystemFirmwareTable('RSMB', 0, NULL, 0); CHECK(whole > 8);
+    static BYTE raw[4096]; memset(raw, 0xEE, sizeof raw); IS(GetSystemFirmwareTable('RSMB', 0, raw, 8), whole); IS(raw[0], 0xEE); IS(GetSystemFirmwareTable('RSMB', 0, raw, sizeof raw), whole); IS(raw[whole], 0xEE);
+    IS(*(DWORD *)(raw + 4), whole - 8); IS(raw[1], 2);
+    // NtQuerySystemInformation gives the same: SYSTEM_FIRMWARE_TABLE_INFORMATION has the provider, what to do, the table and the room.
+    auto query = (LONG (NTAPI *)(ULONG, void *, ULONG, ULONG *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    static DWORD asked[1028]; asked[0] = 'RSMB'; asked[1] = 1; ULONG got = 0;
+    IS((DWORD)query(76, asked, 16, &got), 0xC0000023); IS(got, 16 + whole); IS(asked[3], whole);
+    asked[3] = sizeof asked - 16; IS((DWORD)query(76, asked, sizeof asked, &got), 0); IS(asked[3], whole); CHECK(!memcmp(asked + 4, raw, whole)); IS((DWORD)query(76, asked, 8, &got), 0xC0000004);
+    unsigned found = 0; bool ended = false; const BYTE *at = raw + 8, *end = raw + whole; const char *maker = NULL; ULONGLONG memory = 0;
+    while (at + 4 <= end && !ended) {
+        const BYTE *text = at + at[1]; int texts = 0; const char *first = (const char *)text;
+        while (*text) { texts++; text += strlen((const char *)text) + 1; }
+        if (at[0] < 32) found |= 1u << at[0];
+        if (at[0] == 0) { CHECK(at[1] >= 0x18); IS(texts, 3); }
+        if (at[0] == 1) { IS(at[1], 0x1B); IS(texts, 5); maker = first; }
+        if (at[0] == 4) { IS(at[1], 0x2A); IS(texts, 3); IS(at[0x25], GetActiveProcessorCount(0)); }
+        if (at[0] == 16) IS(at[1], 0x17);
+        if (at[0] == 17) { IS(at[1], 0x22); WORD n = *(WORD *)(at + 12); memory = n == 0x7FFF ? *(DWORD *)(at + 0x1C) : n; }
+        ended = at[0] == 127; at = text + (texts ? 1 : 2);
+    }
+    CHECK(ended); CHECK(at == end); IS(found, 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 16 | 1 << 17); IS(memory, kb / 1024);
+    char value[64] = ""; DWORD room = sizeof value; IS(RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemManufacturer", RRF_RT_REG_SZ, NULL, value, &room), 0); CHECK(maker && !strcmp(value, maker));
+    room = sizeof value; IS(RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", "MachineGuid", RRF_RT_REG_SZ, NULL, value, &room), 0); IS(room, 37); IS(value[14], '4');
+    char again[64] = ""; room = sizeof again; IS(RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", "MachineGuid", RRF_RT_REG_SZ, NULL, again, &room), 0); CHECK(!strcmp(value, again));
+    DWORD mhz = 0; room = sizeof mhz; IS(RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", RRF_RT_REG_DWORD, NULL, &mhz, &room), 0); CHECK(mhz > 100);
+    room = sizeof value; IS(RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString", RRF_RT_REG_SZ, NULL, value, &room), 0); CHECK(room > 4);
 }
 
 static void process() {
@@ -1207,7 +1280,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (what == "service") { SERVICE_TABLE_ENTRYA e[] = { { (LPSTR)"MastTest", service_main }, { NULL, NULL } }; return StartServiceCtrlDispatcherA(e) ? 0 : 1; }
     static const struct { const char *name; void (*run)(); } parts[] = {
-        { "power", power }, { "atoms", atoms }, { "contexts", contexts }, { "resources", resources }, { "volumes", volumes },
+        { "power", power }, { "atoms", atoms }, { "contexts", contexts }, { "resources", resources }, { "volumes", volumes }, { "companions", companions }, { "loader_lock", loader_lock },
         { "memory", memory }, { "process", process }, { "texts", texts }, { "paths", paths }, { "pool", pool }, { "crypto", crypto },
         { "trustees", trustees }, { "services", services }, { "credentials", credentials }, { "registry", registry },
         { "images", images }, { "shell", shell }, { "network", network }, { "windows", windows }, { "drawing", drawing }, { "glyphs", glyphs },

@@ -1,0 +1,210 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What programs ask of the machine itself: the firmware's table of SMBIOS, as DMTF's DSP0134 describes it, and what the registry has
+//! of it that isn't the same for every container. The machine is Mast's own and says so. Its number is random, made once for
+//! each container, and tells nothing of the Mac.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_process::megahertz;
+use crate::own::{Buffer, Wide, ascii, fill, scratch};
+use crate::registry;
+use crate::state::*;
+
+const ERROR_INVALID_FUNCTION: u64 = 1;
+const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
+const ERROR_NOT_FOUND: u64 = 1168;
+/// 'RSMB', the provider of the table; a Mac has none of ACPI's.
+const SMBIOS: u64 = 0x52534D42;
+
+const PROCESSORS: &[u8] = b"\\Registry\\Machine\\Hardware\\Description\\System\\CentralProcessor\\";
+const NAME: &[u8] = b"Mast processor";
+
+fn set_text<S: Sys>(s: &S, key: u64, name: &[u8], text: &[u8]) {
+    let w = ascii(s, text);
+    let _ = registry::set(s, key, ascii(s, name), 1, w.at, 2 * w.count + 2);
+}
+/// What each process adds as it starts: the processors, which are volatile as on Windows, and the machine's number if there is none.
+pub fn describe<S: Sys>(s: &S) {
+    for i in 0..s.processors() {
+        let mut b = Buffer::new(s);
+        b.ascii(PROCESSORS);
+        b.number(i, true);
+        let Ok((k, _)) = registry::create(s, 0, b.done(), true) else { return; };
+        // As CPUID has them.
+        set_text(s, k, b"Identifier", b"Intel64 Family 6 Model 26 Stepping 5");
+        set_text(s, k, b"VendorIdentifier", b"GenuineIntel");
+        set_text(s, k, b"ProcessorNameString", NAME);
+        let n = scratch(s, 8);
+        poke(n, megahertz(s));
+        let _ = registry::set(s, k, ascii(s, b"~MHz"), 4, n, 4);
+        poke(n, 0);
+        let _ = registry::set(s, k, ascii(s, b"FeatureSet"), 4, n, 4);
+    }
+    let _ = number(s);
+}
+/// MachineGuid, 36 characters: made if there is none.
+fn number<S: Sys>(s: &S) -> Wide {
+    let path = ascii(s, b"\\Registry\\Machine\\Software\\Microsoft\\Cryptography");
+    let Ok((k, _)) = registry::create(s, 0, path, false) else { return Wide { at: 0, count: 0 }; };
+    let name = ascii(s, b"MachineGuid");
+    if let Ok(v) = registry::get(k, name) { return Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim(); }
+    let r = scratch(s, 16);
+    s.random(r, 16);
+    let mut b = Buffer::new(s);
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { b.unit(45); }
+        let v = peek8(r + i);
+        b.hex(if i == 6 { v & 0x0F | 0x40 } else if i == 8 { v & 0x3F | 0x80 } else { v }, 2, true);
+    }
+    // In small letters, as Windows has it.
+    for i in 0..b.size / 2 { let c = peek16(b.at + 2 * i); if c >= 65 && c <= 70 { poke16(b.at + 2 * i, c + 32); } }
+    let w = b.done();
+    let _ = registry::set(s, k, name, 1, w.at, 2 * w.count + 2);
+    w
+}
+
+/// The machine's number as 16 bytes, in the order of its text.
+pub fn bytes_of_number<S: Sys>(s: &S, to: u64) {
+    fill(to, 0, 16);
+    let id = number(s);
+    let (mut i, mut n) = (0u64, 0u64);
+    while i < id.count && n < 32 {
+        let c = id.get(i);
+        let d = if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 103 { c - 87 } else if c >= 65 && c < 71 { c - 55 } else { 16 };
+        if d < 16 { poke8(to + n / 2, peek8(to + n / 2) << 4 | d); n += 1; }
+        i += 1;
+    }
+}
+
+/// A structure: its type, its size, its own number and then `b`; the texts, each with its zero, that it counts from 1 end it.
+fn part<S: Sys>(all: &mut Buffer<S>, kind: u64, handle: u64, fields: &Buffer<S>, texts: &[u8]) {
+    all.byte(kind);
+    all.byte(4 + fields.size);
+    all.unit(handle);
+    all.bytes(fields.at, fields.size);
+    all.text(texts);
+    if texts.len() == 0 { all.byte(0); }
+    all.byte(0);
+}
+fn bytes<S: Sys>(b: &mut Buffer<S>, list: &[u8]) { b.text(list); }
+
+/// RawSMBIOSData: version 2.8, the size, and the structures.
+fn table<S: Sys>(s: &S) -> Buffer<S> {
+    let mut t = Buffer::new(s);
+    // The BIOS: its texts, where it is, 64 KB, no characteristics but that it is a virtual machine's, and its version 1.0.
+    let mut f = Buffer::new(s);
+    bytes(&mut f, b"\x01\x02\0\0\x03\0");
+    f.u64(8);
+    bytes(&mut f, b"\0\x10\x01\0\xFF\xFF");
+    part(&mut t, 0, 0, &f, b"MetalSharp\x001.0\x0012/22/2026\0");
+    // The system: maker, product, version, serial number, its UUID, woken by the power switch, SKU and family.
+    let mut f = Buffer::new(s);
+    bytes(&mut f, b"\x01\x02\x03\x04");
+    let from = f.size;
+    let id = scratch(s, 16);
+    bytes_of_number(s, id);
+    f.bytes(id, 16);
+    // Another number than MachineGuid itself.
+    poke8(f.at + from, peek8(f.at + from) ^ 0x5A);
+    bytes(&mut f, b"\x06\x05\x05");
+    let serial = scratch(s, 16);
+    for i in 0..8u64 { let d = (peek8(f.at + from + 8 + i / 2) >> (4 * (1 - i % 2))) & 15; poke8(serial + i, if d < 10 { 48 + d } else { 55 + d }); }
+    let mut own = Buffer::new(s);
+    own.bytes(serial, 8);
+    t.byte(1);
+    t.byte(4 + f.size);
+    t.unit(1);
+    t.bytes(f.at, f.size);
+    t.text(b"MetalSharp\0Mast\x001.0\0");
+    t.bytes(own.at, own.size);
+    t.byte(0);
+    t.text(b"Mast\0\0");
+    // The board, in the chassis, and the chassis: a desktop's, safe in all.
+    let mut f = Buffer::new(s);
+    bytes(&mut f, b"\x01\x02\x03\0\0\x01\0\x03\0\x0A\0");
+    part(&mut t, 2, 2, &f, b"MetalSharp\0Mast\x001.0\0");
+    let mut f = Buffer::new(s);
+    bytes(&mut f, b"\x01\x03\x02\0\0\x03\x03\x03\x03\0\0\0\0\0\x01\0\0");
+    part(&mut t, 3, 3, &f, b"MetalSharp\x001.0\0");
+    // The processor: a central one, of an unknown family, with CPUID's number and features, in its socket and enabled, without
+    // caches told, and its cores; it is a 64-bit one with several.
+    let cores = least(s.processors(), 255);
+    let speed = megahertz(s);
+    let mut f = Buffer::new(s);
+    bytes(&mut f, b"\x01\x03\x02\x02");
+    f.u32(0x000106A5);
+    f.u32(0x07888131);
+    bytes(&mut f, b"\x03\0");
+    f.unit(100);
+    f.unit(speed);
+    f.unit(speed);
+    bytes(&mut f, b"\x41\x06\xFF\xFF\xFF\xFF\xFF\xFF\0\0\0");
+    f.byte(cores);
+    f.byte(cores);
+    f.byte(cores);
+    f.unit(0x0C);
+    f.unit(2);
+    part(&mut t, 4, 4, &f, b"CPU 0\0GenuineIntel\0Mast processor\0");
+    // The memory, on the board for the system, and the one module that has it all.
+    let memory = s.memory();
+    let mut f = Buffer::new(s);
+    bytes(&mut f, b"\x03\x03\x03");
+    f.u32(least(memory / 1024, 0x80000000));
+    f.unit(0xFFFE);
+    f.unit(1);
+    f.u64(if memory / 1024 < 0x80000000 { 0 } else { memory });
+    part(&mut t, 16, 16, &f, b"");
+    let megabytes = memory / 1048576;
+    let mut f = Buffer::new(s);
+    f.unit(16);
+    f.unit(0xFFFE);
+    f.unit(64);
+    f.unit(64);
+    f.unit(if megabytes < 0x7FFF { megabytes } else { 0x7FFF });
+    bytes(&mut f, b"\x0B\0\x01\x02\x02\0\0");
+    f.unit(0);
+    bytes(&mut f, b"\x03\0\0\0\0");
+    f.u32(if megabytes < 0x7FFF { 0 } else { megabytes });
+    f.unit(0);
+    part(&mut t, 17, 17, &f, b"DIMM 0\0BANK 0\0MetalSharp\0");
+    let none = Buffer::new(s);
+    part(&mut t, 127, 127, &none, b"");
+    let mut all = Buffer::new(s);
+    bytes(&mut all, b"\0\x02\x08\0");
+    all.u32(t.size);
+    all.bytes(t.at, t.size);
+    all
+}
+
+/// GetSystemFirmwareTable: how large the table is, and the table if there is room for it.
+pub fn firmware_table<S: Sys>(s: &S, provider: u64, id: u64, to: u64, size: u64) -> Answer {
+    if provider & 0xFFFFFFFF != SMBIOS { return fail(s, ERROR_INVALID_FUNCTION); }
+    if id & 0xFFFFFFFF != 0 { return fail(s, ERROR_NOT_FOUND); }
+    let t = table(s);
+    if to == 0 || size & 0xFFFFFFFF < t.size { fail(s, ERROR_INSUFFICIENT_BUFFER)?; return Ok(t.size); }
+    s.give(to, t.at, t.size)?;
+    Ok(t.size)
+}
+/// EnumSystemFirmwareTables: the numbers of a provider's tables, of which SMBIOS has the one, 0.
+pub fn firmware_tables<S: Sys>(s: &S, provider: u64, to: u64, size: u64) -> Answer {
+    if provider & 0xFFFFFFFF != SMBIOS { return fail(s, ERROR_INVALID_FUNCTION); }
+    if to == 0 || size & 0xFFFFFFFF < 4 { fail(s, ERROR_INSUFFICIENT_BUFFER)?; return Ok(4); }
+    s.w32(to, 0)?;
+    Ok(4)
+}
+/// NtQuerySystemInformation's SystemFirmwareTableInformation: the provider, 0 to list or 1 to get, the table and the room for
+/// what follows, which it gives.
+pub fn information<S: Sys>(s: &S, to: u64, size: u64, got: u64) -> Answer {
+    if size < 16 { s.want32(got, 16)?; return Ok(0xC0000004); }
+    if s.r32(to)? != SMBIOS { return Ok(0xC0000002); }
+    let t = match s.r32(to + 4)? { 0 => { let mut b = Buffer::new(s); b.u32(0); b }, 1 => if s.r32(to + 8)? == 0 { table(s) } else { return Ok(0xC0000225); }, _ => return Ok(0xC000000D) };
+    let room = least(s.r32(to + 12)?, size - 16);
+    s.w32(to + 12, t.size)?;
+    s.want32(got, 16 + t.size)?;
+    // STATUS_BUFFER_TOO_SMALL.
+    if room < t.size { return Ok(0xC0000023); }
+    s.give(to + 16, t.at, t.size)?;
+    Ok(0)
+}

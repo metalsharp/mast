@@ -11,7 +11,7 @@
 use crate::effects::*;
 use crate::object::{self, FILE};
 use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide, scratch};
-use crate::path::{self, CONSOLE, CONSOLE_IN, CONSOLE_OUT, NULL_DEVICE, Spot};
+use crate::path::{self, CONSOLE, CONSOLE_IN, CONSOLE_OUT, DISK_DEVICE, NULL_DEVICE, Spot};
 use crate::state::*;
 use crate::status::*;
 use crate::text;
@@ -42,6 +42,8 @@ pub const SEEKS: u64 = 4;
 pub const STANDARD_STREAM: u64 = 8;
 /// Its place is the host's, as another process shares it, see `child`; it closes as others do.
 pub const HOST_POSITION: u64 = 16;
+/// Opened with FILE_FLAG_OVERLAPPED, see `later`.
+pub const OVERLAPPED: u64 = 32;
 
 pub const READ_DATA: u64 = 1;
 pub const WRITE_DATA: u64 = 2;
@@ -59,8 +61,6 @@ pub const OVERWRITE_IF: u64 = 5;
 pub const ONLY_FOLDER: u64 = 1;
 pub const ONLY_FILE: u64 = 0x40;
 pub const DELETE_ON_CLOSE: u64 = 0x1000;
-
-const TEMPORARY: &[u8] = b"users/user/appdata/local/temp";
 
 /// The GENERIC_ rights in a mask as a file's own.
 pub fn rights(mask: u64) -> u64 {
@@ -96,15 +96,6 @@ fn mark<S: Sys>(s: &S, path: u64, until: u64) -> u64 {
     b.text(b".wh.");
     b.bytes(path + start, until - start);
     b.ended()
-}
-
-/// The program's temporary folder isn't in the container: it goes when the process ends.
-fn temporary<S: Sys>(s: &S, path: u64) -> Option<u64> {
-    for i in 0..TEMPORARY.len() {
-        if text::lower(peek8(path + i as u64)) != TEMPORARY[i] as u64 { return None; }
-    }
-    let rest = path + TEMPORARY.len() as u64;
-    if peek8(rest) == 47 { Some(rest + 1) } else if peek8(rest) == 0 { let dot = scratch(s, 16); poke16(dot, 46); Some(dot) } else { None }
 }
 
 /// What a path below one root is, in whatever case its names are.
@@ -182,8 +173,8 @@ fn font<S: Sys>(s: &S, drive: u64, path: u64) -> Option<Found> {
 pub fn lower_layer<S: Sys>(s: &S, root: u64) -> bool { root != 0 && (root == s.p(ROOT_SYSTEM) || root == s.p(ROOT_FONTS)) }
 
 /// Whether a layer below has a path of C: that shows if the container has nothing there.
-fn below<S: Sys>(s: &S, drive: u64, path: u64, root: u64) -> Result<bool, u64> {
-    if drive != 67 || (root == s.p(ROOT_TEMP) && root != 0) || hidden(s, path)? { return Ok(false); }
+fn below<S: Sys>(s: &S, drive: u64, path: u64) -> Result<bool, u64> {
+    if drive != 67 || hidden(s, path)? { return Ok(false); }
     Ok(there(look(s, s.p(ROOT_SYSTEM), path))?.is_some() || font(s, drive, path).is_some())
 }
 fn hide<S: Sys>(s: &S, path: u64) -> Result<(), u64> {
@@ -206,15 +197,8 @@ fn hidden<S: Sys>(s: &S, path: u64) -> Result<bool, u64> {
 
 /// What a path names, in the layers' order.
 pub fn find<S: Sys>(s: &S, drive: u64, path: u64) -> Result<Found, u64> {
-    let mut path = path;
-    let mut root = path::root(s, drive);
-    let mut below = if drive == 67 { s.p(ROOT_SYSTEM) } else { 0 };
-    if drive == 67 {
-        match temporary(s, path) {
-            Some(rest) => { path = rest; root = s.temporary(); below = 0; if root == 0 { return Err(INSUFFICIENT_RESOURCES); } }
-            None => {}
-        }
-    }
+    let root = path::root(s, drive);
+    let below = if drive == 67 { s.p(ROOT_SYSTEM) } else { 0 };
     match look(s, root, path) { Ok(f) => return Ok(f), Err(e) => if e != 2 && e != 20 { return Err(from_host(e)); } }
     if below != 0 && !hidden(s, path)? {
         match there(look(s, below, path))? { Some(f) => return Ok(f), None => {} }
@@ -223,16 +207,13 @@ pub fn find<S: Sys>(s: &S, drive: u64, path: u64) -> Result<Found, u64> {
     let last = name_at(path);
     if last == 0 { return Err(OBJECT_NAME_NOT_FOUND); }
     let folder = bytes(s, &[(path, last - 1)]);
-    let kind = if drive == 67 && below == 0 {
-        match there(look(s, root, folder))? { Some(f) => f.stat.kind, None => 0 }
-    } else { match find(s, drive, folder) { Ok(f) => f.stat.kind, Err(OBJECT_NAME_NOT_FOUND) | Err(OBJECT_PATH_NOT_FOUND) => 0, Err(e) => return Err(e) } };
+    let kind = match find(s, drive, folder) { Ok(f) => f.stat.kind, Err(OBJECT_NAME_NOT_FOUND) | Err(OBJECT_PATH_NOT_FOUND) => 0, Err(e) => return Err(e) };
     Err(if kind == FOLDER { OBJECT_NAME_NOT_FOUND } else { OBJECT_PATH_NOT_FOUND })
 }
 
 /// Where a new file of this path goes. Folders that only the system layer has are made in the container first.
 fn place<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
     if drive == 67 {
-        match temporary(s, path) { Some(rest) => return (s.temporary(), rest), None => {} }
         let root = s.p(ROOT_OVERLAY);
         let last = name_at(path);
         if last != 0 {
@@ -348,13 +329,18 @@ fn device<S: Sys>(s: &S, spot: Spot, access: u64) -> Answer {
     poke(o + FD, if kind == CONSOLE_IN { 0 } else { 1 });
     poke(o + ACCESS, access);
     poke(o + SHARE, 7);
+    if kind == DISK_DEVICE { poke(o + DRIVE, spot.path); }
     object::open(s, o)
 }
 
 /// NtCreateFile: a handle, and 0 to 3 for what it did: superseded, opened, created, overwritten.
 pub fn create<S: Sys>(s: &S, spot: Spot, wanted: u64, attributes: u64, share: u64, how: u64, options: u64) -> Result<(u64, u64), u64> {
     let access = rights(wanted);
-    if spot.drive <= CONSOLE {
+    if spot.drive == DISK_DEVICE {
+        if how != OPEN && how != OPEN_IF { return Err(INVALID_PARAMETER); }
+        if access & (READ_DATA | WRITE_DATA | APPEND_DATA | DELETE) != 0 { return Err(ACCESS_DENIED); }
+    }
+    if spot.drive <= DISK_DEVICE {
         return match device(s, spot, access) { Ok(h) => Ok((h, 1)), Err(_) => Err(NO_MEMORY) };
     }
     if options & (ONLY_FOLDER | ONLY_FILE) == ONLY_FOLDER | ONLY_FILE || how > OVERWRITE_IF { return Err(INVALID_PARAMETER); }
@@ -439,7 +425,7 @@ pub fn names<S: Sys>(s: &S, drive: u64, path: u64) -> Result<(u64, u64), u64> {
     let found = find(s, drive, path)?;
     let (at, length) = list_of(s, found.root, found.path)?;
     let mut b = Buffer::new(s);
-    let layered = drive == 67 && found.root != s.p(ROOT_TEMP);
+    let layered = drive == 67;
     let mut i = 0u64;
     while i < length {
         let n = size(at + i + 1);
@@ -506,7 +492,7 @@ pub fn remove<S: Sys>(s: &S, drive: u64, path: u64, folder: bool) -> Result<(), 
         if count != 0 { return Err(DIRECTORY_NOT_EMPTY); }
     }
     // The mark comes first. Without it, an error after the container's own file is gone would show the system's.
-    if below(s, drive, path, found.root)? { hide(s, path)?; }
+    if below(s, drive, path)? { hide(s, path)?; }
     if lower_layer(s, found.root) { return Ok(()); }
     if folder && drive == 67 {
         // Only marks are left in it.
@@ -527,7 +513,7 @@ fn slash<S: Sys>(s: &S) -> u64 { let b = scratch(s, 16); poke8(b, 47); b }
 pub fn rename<S: Sys>(s: &S, o: u64, to: Spot, over: bool) -> Result<(), u64> {
     let (drive, path) = (peek(o + DRIVE), peek(o + PATH));
     let folder = peek(o + STATE) & IS_FOLDER != 0;
-    if to.drive <= CONSOLE { return Err(OBJECT_NAME_INVALID); }
+    if to.drive <= DISK_DEVICE { return Err(OBJECT_NAME_INVALID); }
     if crate::grants::read_only(s, drive) || crate::grants::read_only(s, to.drive) { return Err(ACCESS_DENIED); }
     let mut from = find(s, drive, path)?;
     let mut replaced = None;
@@ -541,7 +527,7 @@ pub fn rename<S: Sys>(s: &S, o: u64, to: Spot, over: bool) -> Result<(), u64> {
         Err(OBJECT_NAME_NOT_FOUND) => {}
         Err(e) => return Err(e),
     }
-    let below = below(s, drive, path, from.root)?;
+    let below = below(s, drive, path)?;
     // A folder with a part in the system layer would have to be copied whole.
     if below && folder { return Err(ACCESS_DENIED); }
     let (root, target) = place(s, to.drive, to.path);
@@ -569,7 +555,7 @@ pub fn rename<S: Sys>(s: &S, o: u64, to: Spot, over: bool) -> Result<(), u64> {
 
 /// Gives a file another name on the same drive. Its names are one file from then on, as on NTFS.
 pub fn link<S: Sys>(s: &S, of: Spot, to: Spot) -> Result<(), u64> {
-    if of.drive <= CONSOLE || to.drive <= CONSOLE { return Err(OBJECT_NAME_INVALID); }
+    if of.drive <= DISK_DEVICE || to.drive <= DISK_DEVICE { return Err(OBJECT_NAME_INVALID); }
     let mut from = find(s, of.drive, of.path)?;
     if from.stat.kind == FOLDER { return Err(ACCESS_DENIED); }
     match find(s, to.drive, to.path) { Ok(_) => return Err(OBJECT_NAME_COLLISION), Err(OBJECT_NAME_NOT_FOUND) => {} Err(e) => return Err(e) }

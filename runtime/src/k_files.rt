@@ -42,7 +42,11 @@ pub fn create_file<S: Sys>(s: &S, name: Wide, access: u64, share: u64, how: u64,
     let mut wanted = access | 0x100080;
     if flags & 0x4000000 != 0 { options |= file::DELETE_ON_CLOSE; wanted |= file::DELETE; }
     match file::create(s, spot, wanted, flags & 0xFFFF, share, action, options) {
-        Ok((h, did)) => { set_last_error(s, if (how == 2 && did == 3) || (how == 4 && did == 1) { ERROR_ALREADY_EXISTS } else { 0 }); Ok(h) }
+        Ok((h, did)) => {
+            if flags & 0x40000000 != 0 { if let Ok(o) = file_of(s, h) { poke(o + file::STATE, peek(o + file::STATE) | file::OVERLAPPED); } }
+            set_last_error(s, if (how == 2 && did == 3) || (how == 4 && did == 1) { ERROR_ALREADY_EXISTS } else { 0 });
+            Ok(h)
+        }
         Err(e) => { failed(s, e)?; if e == OBJECT_NAME_COLLISION { set_last_error(s, if how == 1 { ERROR_FILE_EXISTS } else { ERROR_DENIED }); } Ok(NO_HANDLE) }
     }
 }
@@ -57,7 +61,9 @@ pub fn CreateFile2<S: Sys>(s: &S, name: u64, access: u64, share: u64, how: u64, 
     // CREATEFILE2_EXTENDED_PARAMETERS: its size, the attributes and the flags.
     let flags = if extended == 0 { 0 } else { s.r32(extended + 4)? | s.r32(extended + 8)? };
     let w = name_of(s, name, false)?;
-    create_file(s, w, access, share, how, flags)
+    let h = create_file(s, w, access, share, how, flags)?;
+    // Its SECURITY_ATTRIBUTES are at 16.
+    inheritable(s, h, if extended == 0 { 0 } else { s.r64(extended + 16)? })
 }
 pub fn CloseHandle<S: Sys>(s: &S, h: u64) -> Answer { truth(s, object::close(s, h)) }
 pub fn DuplicateHandle<S: Sys>(s: &S, from: u64, h: u64, to: u64, out: u64, access: u64, inherit: u64, options: u64) -> Answer { let r = nt::NtDuplicateObject(s, from, h, to, out, access, if inherit & 0xFF != 0 { 2 } else { 0 }, options)?; truth(s, r) }
@@ -65,7 +71,7 @@ pub fn CompareObjectHandles<S: Sys>(s: &S, a: u64, b: u64) -> Answer { match (ob
 
 /// The place that an OVERLAPPED says, if there is one.
 fn place_of<S: Sys>(s: &S, overlapped: u64) -> Result<Option<u64>, Fault> { if overlapped == 0 { Ok(None) } else { Ok(Some(layout::place(s, overlapped)?)) } }
-/// Every operation ends before ReadFile or WriteFile returns: the OVERLAPPED says how, its event is set, and the
+/// An operation that ends before ReadFile or WriteFile returns, as all do but those of `later`: the OVERLAPPED says how, its event is set, and the
 /// file's completion port gets a packet, see `port::finished`.
 pub fn finished<S: Sys>(s: &S, o: u64, overlapped: u64, status: u64, count: u64) -> Result<(), Fault> {
     if overlapped == 0 { return Ok(()); }
@@ -104,6 +110,7 @@ pub fn WriteFile<S: Sys>(s: &S, h: u64, from: u64, size: u64, got: u64, overlapp
     let Ok(place) = s.span(from, size, READ) else { return fail(s, 998); };
     if peek(o + file::DEVICE) == path::PIPE_DEVICE { return crate::named_pipe::write_file(s, o, place, size, got, overlapped); }
     if peek(o + file::DEVICE) == path::SOCKET_DEVICE { return crate::winsock::write_file(s, h, from, size, got, overlapped); }
+    if crate::later::begin(s, o, place, size, overlapped)? { return fail(s, 997); }
     let at = place_of(s, overlapped)?;
     match file::write(s, o, place, size, at) {
         Ok(n) => { finished(s, o, overlapped, SUCCESS, n)?; s.want32(got, n)?; Ok(1) }
@@ -135,7 +142,7 @@ fn with_routine<S: Sys>(s: &S, overlapped: u64, routine: u64, read: bool, h: u64
 pub fn ReadFileEx<S: Sys>(s: &S, h: u64, to: u64, size: u64, overlapped: u64, routine: u64) -> Answer { with_routine(s, overlapped, routine, true, h, to, size) }
 pub fn WriteFileEx<S: Sys>(s: &S, h: u64, from: u64, size: u64, overlapped: u64, routine: u64) -> Answer { with_routine(s, overlapped, routine, false, h, from, size) }
 pub fn GetOverlappedResult<S: Sys>(s: &S, _h: u64, overlapped: u64, got: u64, wait: u64) -> Answer {
-    // A request on a file is done when ReadFile or WriteFile returns; one on a pipe may finish later.
+    // A file's read is done when ReadFile returns; its write, see `later`, and what a pipe was asked may end later.
     if !crate::named_pipe::wait_for(s, overlapped, wait != 0)? { return Ok(0); }
     s.w32(got, layout::count(s, overlapped)?)?;
     let status = layout::status(s, overlapped)?;
@@ -149,7 +156,7 @@ pub fn CancelIo<S: Sys>(s: &S, h: u64) -> Answer {
     }
 }
 fn is_pipe(o: u64) -> bool { peek(o + file::DEVICE) == path::PIPE_DEVICE }
-/// CancelIoEx: a socket's, a pipe's or a folder's requests, all or one; those of files end at once, so none are there to cancel.
+/// CancelIoEx: a socket's, a pipe's or a folder's requests, all or one; those of files end soon by themselves, so none are cancelled.
 pub fn CancelIoEx<S: Sys>(s: &S, h: u64, overlapped: u64) -> Answer {
     match file_of(s, h) {
         Ok(o) => {
@@ -212,7 +219,7 @@ pub fn GetFileType<S: Sys>(s: &S, h: u64) -> Answer {
     let o = match file_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
     set_last_error(s, 0);
     if peek(o + file::DEVICE) == path::PIPE_DEVICE || peek(o + file::DEVICE) == path::SOCKET_DEVICE { return Ok(3); }
-    if peek(o + file::DEVICE) != 0 { return Ok(2); }
+    if peek(o + file::DEVICE) != 0 { return Ok(if peek(o + file::DEVICE) == path::DISK_DEVICE { 1 } else { 2 }); }
     match s.stat_open(peek(o + file::FD)) { Ok(stat) => Ok(match stat.kind { FOLDER | PLAIN => 1, 2 | 6 => 2, 1 | 12 => 3, _ => 0 }), Err(e) => refuse(s, from_host(e)) }
 }
 /// One process of a container can't see what another locks yet; locks of its own never collide with one thread.
@@ -234,7 +241,7 @@ pub fn SetFileTime<S: Sys>(s: &S, h: u64, _created: u64, accessed: u64, written:
 
 pub fn found<S: Sys>(s: &S, name: Wide) -> Result<file::Found, u64> {
     let spot = path::resolve(s, name)?;
-    if spot.drive <= path::CONSOLE { return Err(OBJECT_NAME_INVALID); }
+    if spot.drive <= path::DISK_DEVICE { return Err(OBJECT_NAME_INVALID); }
     let f = file::find(s, spot.drive, spot.path)?;
     if spot.full.count > 3 && spot.full.get(spot.full.count - 1) == 92 && f.stat.kind != FOLDER { return Err(OBJECT_NAME_INVALID); }
     Ok(f)

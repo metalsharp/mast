@@ -1,0 +1,407 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! netprofm.dll's Network List Manager, INetworkListManager with what it leads to: programs ask it whether there is a
+//! connection to the internet, and what it costs. The Mac's connection is one network with one connection, by the interface
+//! that the Mac's route to the internet has, asked anew at each call.
+//! Partial: a program's sinks are taken and kept, but not told of changes, for Mast doesn't watch the Mac's connection;
+//! scripts can't call these by name, and the lists have no IEnumVARIANT.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::enumerate::{CONNECTED, POINTER, new_enum};
+use crate::iphlpapi::{GetBestInterface, GetBestInterfaceEx, guid_of};
+use crate::own::{ascii, give_back, keep, scratch};
+use crate::state::*;
+use crate::variant::new_bstr;
+
+const CLASS_NOT_AVAILABLE: u64 = 0x80040111;
+const NO_AGGREGATION: u64 = 0x80040110;
+const NO_CONNECTION: u64 = 0x80040200;
+const CANNOT_CONNECT: u64 = 0x80040202;
+const NOT_FOUND: u64 = 0x80070490;
+
+/// The last 8 bytes of all of its GUIDs, DCB00xxx-570F-4A9B-8D69-199FDBA5723B, and the first 8 of number 0.
+const REST: u64 = 0x3B72A5DB9F19698D;
+const FIRST: u64 = 0x4A9B570FDCB00000;
+const CLASS: u64 = 0xC01;
+const MANAGER: u64 = 0;
+const NETWORK: u64 = 2;
+const NETWORKS: u64 = 3;
+const CONNECTION: u64 = 5;
+const CONNECTIONS: u64 = 6;
+const COST_MANAGER: u64 = 8;
+const CONNECTION_COST: u64 = 10;
+/// The events' interfaces: of the manager, networks, connections, the cost, and a connection's cost.
+const EVENTS: [u64; 5] = [1, 4, 7, 9, 11];
+const IDISPATCH: (u64, u64) = (0x20400, C0);
+/// B196B284-BAB4-101A-B69C-00AA00341D07 and those after it: a container, a point, and the lists of points and connections.
+const POINTS_REST: u64 = 0x071D3400AA009CB6;
+const ICONTAINER: (u64, u64) = (0x101ABAB4B196B284, POINTS_REST);
+const IENUM_POINTS: (u64, u64) = (0x101ABAB4B196B285, POINTS_REST);
+const IPOINT: (u64, u64) = (0x101ABAB4B196B286, POINTS_REST);
+const IENUM_CONNECTIONS: (u64, u64) = (0x101ABAB4B196B287, POINTS_REST);
+
+fn own(n: u64) -> (u64, u64) { (FIRST + n, REST) }
+
+// The manager: the vtables of its two other interfaces, its sinks as a list of the runtime's memory (the next, the number that
+// Advise gave, the sink, and the events' place in EVENTS), and the last number given.
+pub const POINTS_PART: u64 = 16;
+pub const COST_PART: u64 = 24;
+const SINKS: u64 = 32;
+const LAST: u64 = 40;
+const MANAGER_SIZE: u64 = 48;
+/// A connection's INetworkConnectionCost.
+pub const LINK_COST_PART: u64 = 16;
+/// A point: the manager, and which events.
+const P_MANAGER: u64 = 16;
+const P_EVENTS: u64 = 24;
+/// A list: how many it has, 0 or 1, and how many were given.
+const L_COUNT: u64 = 16;
+const L_AT: u64 = 24;
+
+/// Which class an object of one gives for an IID.
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    let is = |n: u64| iid == own(n) || iid == IDISPATCH;
+    match class {
+        NET_MANAGER => if is(MANAGER) { class } else if iid == ICONTAINER { NET_POINTS } else if iid == own(COST_MANAGER) { NET_COST } else { NO_CLASS },
+        NET_NETWORK => if is(NETWORK) { class } else { NO_CLASS },
+        NET_LINK => if is(CONNECTION) { class } else if iid == own(CONNECTION_COST) { NET_LINK_COST } else { NO_CLASS },
+        NET_LIST => if is(NETWORKS) { class } else { NO_CLASS },
+        NET_LINKS => if is(CONNECTIONS) { class } else { NO_CLASS },
+        NET_POINT => if iid == IPOINT { class } else { NO_CLASS },
+        _ => if iid == (1, C0) { class } else { NO_CLASS },
+    }
+}
+/// What an object lets go of with its last reference.
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class == NET_POINT { release(s, peek(o + P_MANAGER))?; }
+    if class == NET_MANAGER {
+        let mut e = peek(o + SINKS);
+        poke(o + SINKS, 0);
+        while e != 0 {
+            let next = peek(e);
+            release(s, peek(e + 16))?;
+            give_back(e);
+            e = next;
+        }
+    }
+    Ok(())
+}
+
+// The class object.
+
+pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastNet_CreateInstance", b"MastNet_LockServer"];
+pub fn DllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    if guid(s, class)? != own(CLASS) { return Ok(CLASS_NOT_AVAILABLE); }
+    let o = new(s, NET_FACTORY, DATA);
+    given(s, o, iid, to)
+}
+/// DllCanUnloadNow: S_FALSE, it stays.
+pub fn DllCanUnloadNow<S: Sys>(_s: &S) -> Answer { Ok(S_FALSE) }
+/// A new object's interface for the caller, and the object's own reference given back.
+fn given<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = room(s, 8);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let answer = MastObject_QueryInterface(s, o, iid, r)?;
+    let p = s.r64(r)?;
+    free(s, r);
+    MastObject_Release(s, o)?;
+    s.wp(to, p)?;
+    Ok(answer)
+}
+pub fn MastNet_CreateInstance<S: Sys>(s: &S, _o: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    if outer != 0 { return Ok(NO_AGGREGATION); }
+    let o = new(s, NET_MANAGER, MANAGER_SIZE);
+    if o != 0 {
+        give_part(s, o, NET_POINTS);
+        give_part(s, o, NET_COST);
+    }
+    given(s, o, iid, to)
+}
+pub fn MastNet_LockServer<S: Sys>(_s: &S, _o: u64, _lock: u64) -> Answer { Ok(S_OK) }
+
+// How the Mac is connected.
+
+/// The indices of the interfaces that the Mac's routes to the internet have, for IPv4 and for IPv6, or 0. Nothing is sent.
+fn ways<S: Sys>(s: &S) -> Result<(u64, u64), Fault> {
+    let r = room(s, 40);
+    if r == 0 { return Ok((0, 0)); }
+    s.clear(r, 40)?;
+    let four = if GetBestInterface(s, 0x01010101, r + 32)? == 0 { s.r32(r + 32)? } else { 0 };
+    // AF_INET6 23, and 2606:4700:4700::1111, a public name server's.
+    s.w16(r, 23)?;
+    s.w64(r + 8, 0x0000004700470626)?;
+    s.w64(r + 16, 0x1111000000000000)?;
+    let six = if GetBestInterfaceEx(s, r, r + 32)? == 0 { s.r32(r + 32)? } else { 0 };
+    free(s, r);
+    Ok((four, six))
+}
+/// NLM_CONNECTIVITY: _IPV4_INTERNET 0x40 and _IPV6_INTERNET 0x400, or _DISCONNECTED 0.
+fn connectivity<S: Sys>(s: &S) -> Answer {
+    let (four, six) = ways(s)?;
+    Ok(if four != 0 { 0x40 } else { 0 } | if six != 0 { 0x400 } else { 0 })
+}
+fn number<S: Sys>(s: &S, to: u64, v: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, v)?; Ok(S_OK) }
+fn text<S: Sys>(s: &S, to: u64, t: &[u8]) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let b = new_bstr(s, ascii(s, t))?;
+    s.wp(to, b)?;
+    Ok(if b == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// The GUID of the adapter, as GetAdaptersAddresses names it, with its first number changed for the network and the connection.
+fn name<S: Sys>(s: &S, to: u64, change: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (four, six) = ways(s)?;
+    let g = scratch(s, 16);
+    guid_of(if four != 0 { four } else { six }, g);
+    poke32(g, peek32(g) ^ change);
+    s.give(to, g, 16)?;
+    Ok(S_OK)
+}
+const OF_NETWORK: u64 = 0x01000000;
+const OF_LINK: u64 = 0x02000000;
+fn put_object<S: Sys>(s: &S, to: u64, o: u64) -> Answer { s.wp(to, o)?; Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK }) }
+fn new_link<S: Sys>(s: &S) -> u64 {
+    let o = new(s, NET_LINK, 24);
+    if o != 0 { give_part(s, o, NET_LINK_COST); }
+    o
+}
+fn new_list<S: Sys>(s: &S, class: u64, count: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let o = new(s, class, 32);
+    if o != 0 { poke(o + L_COUNT, count); }
+    put_object(s, to, o)
+}
+
+// What the manager, a network and a connection have alike.
+
+pub fn MastNet_get_IsConnected<S: Sys>(s: &S, _o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w16(to, if connectivity(s)? != 0 { 0xFFFF } else { 0 })?;
+    Ok(S_OK)
+}
+pub fn MastNet_GetConnectivity<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { let v = connectivity(s)?; number(s, to, v) }
+/// NLM_DOMAIN_TYPE_NON_DOMAIN_NETWORK.
+pub fn MastNet_GetDomainType<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { number(s, to, 0) }
+
+// INetworkListManager.
+
+pub const MANAGER_METHODS: [&[u8]; 9] = [b"MastNet_GetNetworks", b"MastNet_GetNetwork", b"MastNet_GetNetworkConnections", b"MastNet_GetNetworkConnection", b"MastNet_get_IsConnected",
+    b"MastNet_get_IsConnected", b"MastNet_GetConnectivity", b"MastNet_SetSimulatedProfileInfo", b"MastNet_ClearSimulatedProfileInfo"];
+/// GetNetworks: with NLM_ENUM_NETWORK_CONNECTED 1 the network if it is connected, with _DISCONNECTED 2 if it isn't.
+pub fn MastNet_GetNetworks<S: Sys>(s: &S, _o: u64, flags: u64, to: u64) -> Answer {
+    let wanted = if connectivity(s)? != 0 { 1 } else { 2 };
+    new_list(s, NET_LIST, if flags & wanted != 0 { 1 } else { 0 }, to)
+}
+/// Whether a GUID is the one that `name` gives.
+fn named<S: Sys>(s: &S, id: u64, change: u64) -> Result<bool, Fault> {
+    let (four, six) = ways(s)?;
+    let g = scratch(s, 16);
+    guid_of(if four != 0 { four } else { six }, g);
+    poke32(g, peek32(g) ^ change);
+    Ok(guid(s, id)? == (peek(g), peek(g + 8)))
+}
+pub fn MastNet_GetNetwork<S: Sys>(s: &S, _o: u64, id: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    if !named(s, id, OF_NETWORK)? { return Ok(NOT_FOUND); }
+    put_object(s, to, new(s, NET_NETWORK, DATA))
+}
+pub fn MastNet_GetNetworkConnections<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { let there = connectivity(s)? != 0; new_list(s, NET_LINKS, if there { 1 } else { 0 }, to) }
+pub fn MastNet_GetNetworkConnection<S: Sys>(s: &S, _o: u64, id: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    if !named(s, id, OF_LINK)? { return Ok(NOT_FOUND); }
+    put_object(s, to, new_link(s))
+}
+/// Pretending to have another connection, for a program's tests, isn't there.
+pub fn MastNet_SetSimulatedProfileInfo<S: Sys>(_s: &S, _o: u64, _info: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastNet_ClearSimulatedProfileInfo<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+
+// INetwork.
+
+pub const NETWORK_METHODS: [&[u8]; 13] = [b"MastNet_GetName", b"MastNet_Refuse", b"MastNet_GetName", b"MastNet_Refuse", b"MastNet_GetNetworkId", b"MastNet_GetDomainType",
+    b"MastNet_GetNetworkConnections", b"MastNet_GetTimeCreatedAndConnected", b"MastNet_get_IsConnected", b"MastNet_get_IsConnected", b"MastNet_GetConnectivity", b"MastNet_GetCategory", b"MastNet_Refuse"];
+pub fn MastNet_GetName<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { text(s, to, b"Network") }
+/// A new name, description or category: only an administrator may give one, and Mast has the Mac's network from the Mac.
+pub fn MastNet_Refuse<S: Sys>(_s: &S, _o: u64, _value: u64) -> Answer { Ok(E_ACCESSDENIED) }
+pub fn MastNet_GetNetworkId<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { name(s, to, OF_NETWORK) }
+/// Four halves of two FILETIMEs. The Mac doesn't tell when, so it is now.
+pub fn MastNet_GetTimeCreatedAndConnected<S: Sys>(s: &S, _o: u64, a: u64, b: u64, c: u64, d: u64) -> Answer {
+    if a == 0 || b == 0 || c == 0 || d == 0 { return Ok(E_POINTER); }
+    let now = s.now();
+    s.w32(a, now & 0xFFFFFFFF)?;
+    s.w32(b, now >> 32)?;
+    s.w32(c, now & 0xFFFFFFFF)?;
+    s.w32(d, now >> 32)?;
+    Ok(S_OK)
+}
+/// NLM_NETWORK_CATEGORY_PRIVATE.
+pub fn MastNet_GetCategory<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { number(s, to, 1) }
+
+// INetworkConnection.
+
+pub const LINK_METHODS: [&[u8]; 7] = [b"MastNet_GetOwnNetwork", b"MastNet_get_IsConnected", b"MastNet_get_IsConnected", b"MastNet_GetConnectivity", b"MastNet_GetConnectionId", b"MastNet_GetAdapterId", b"MastNet_GetDomainType"];
+pub fn MastNet_GetOwnNetwork<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } put_object(s, to, new(s, NET_NETWORK, DATA)) }
+pub fn MastNet_GetConnectionId<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { name(s, to, OF_LINK) }
+pub fn MastNet_GetAdapterId<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { name(s, to, 0) }
+
+// IEnumNetworks and IEnumNetworkConnections.
+
+pub const LIST_METHODS: [&[u8]; 5] = [b"MastNetList_get__NewEnum", b"MastNetList_Next", b"MastNetList_Skip", b"MastNetList_Reset", b"MastNetList_Clone"];
+pub fn MastNetList_get__NewEnum<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.wp(to, 0)?; Ok(E_NOTIMPL) }
+/// How many of `count` there still are, and past them.
+fn past<S: Sys>(s: &S, o: u64, count: u64) -> Answer {
+    let at = s.r64(o + L_AT)?;
+    let n = least(count & 0xFFFFFFFF, s.r64(o + L_COUNT)? - at);
+    s.w64(o + L_AT, at + n)?;
+    Ok(n)
+}
+pub fn MastNetList_Next<S: Sys>(s: &S, o: u64, count: u64, to: u64, fetched: u64) -> Answer {
+    let wanted = count & 0xFFFFFFFF;
+    if to == 0 || (wanted != 1 && fetched == 0) { return Ok(E_POINTER); }
+    let n = past(s, o, wanted)?;
+    if n != 0 {
+        let made = if class_of(s, o)? == NET_LIST { new(s, NET_NETWORK, DATA) } else { new_link(s) };
+        if made == 0 { return Ok(E_OUTOFMEMORY); }
+        s.wp(to, made)?;
+    } else if wanted != 0 { s.wp(to, 0)?; }
+    if fetched != 0 { s.w32(fetched, n)?; }
+    Ok(if n == wanted { S_OK } else { S_FALSE })
+}
+pub fn MastNetList_Skip<S: Sys>(s: &S, o: u64, count: u64) -> Answer { let n = past(s, o, count)?; Ok(if n == count & 0xFFFFFFFF { S_OK } else { S_FALSE }) }
+pub fn MastNetList_Reset<S: Sys>(s: &S, o: u64) -> Answer { s.w64(o + L_AT, 0)?; Ok(S_OK) }
+pub fn MastNetList_Clone<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let r = new_list(s, class_of(s, o)?, s.r64(o + L_COUNT)?, to)?;
+    if r == S_OK { let c = s.rp(to)?; s.w64(c + L_AT, s.r64(o + L_AT)?)?; }
+    Ok(r)
+}
+
+// INetworkCostManager and INetworkConnectionCost: nothing is paid by the byte, as far as the Mac tells.
+
+pub const COST_METHODS: [&[u8]; 3] = [b"MastNet_GetCost", b"MastNet_GetDataPlanStatus", b"MastNet_SetDestinationAddresses"];
+pub const LINK_COST_METHODS: [&[u8]; 2] = [b"MastNetLink_GetCost", b"MastNetLink_GetDataPlanStatus"];
+// Those of a connection, which take no address: a 32-bit function takes its arguments off the stack itself, so they are others.
+pub fn MastNetLink_GetCost<S: Sys>(s: &S, p: u64, to: u64) -> Answer { MastNet_GetCost(s, p, to, 0) }
+pub fn MastNetLink_GetDataPlanStatus<S: Sys>(s: &S, p: u64, to: u64) -> Answer { MastNet_GetDataPlanStatus(s, p, to, 0) }
+/// NLM_CONNECTION_COST_UNRESTRICTED.
+pub fn MastNet_GetCost<S: Sys>(s: &S, _p: u64, to: u64, _address: u64) -> Answer { number(s, to, 1) }
+/// NLM_DATAPLAN_STATUS, 56 bytes: the adapter, and then what is unknown, 0xFFFFFFFF each and no times.
+pub fn MastNet_GetDataPlanStatus<S: Sys>(s: &S, p: u64, to: u64, _address: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.clear(to, 56)?;
+    MastNet_GetAdapterId(s, p, to)?;
+    for i in [16u64, 28, 32, 36, 48].iter() { s.w32(to + *i, 0xFFFFFFFF)?; }
+    Ok(S_OK)
+}
+pub fn MastNet_SetDestinationAddresses<S: Sys>(_s: &S, _p: u64, _count: u64, _list: u64, _append: u64) -> Answer { Ok(S_OK) }
+
+// IConnectionPointContainer and IConnectionPoint.
+
+pub const POINTS_METHODS: [&[u8]; 2] = [b"MastNet_EnumConnectionPoints", b"MastNet_FindConnectionPoint"];
+pub const POINT_METHODS: [&[u8]; 5] = [b"MastNetPoint_GetConnectionInterface", b"MastNetPoint_GetConnectionPointContainer", b"MastNetPoint_Advise", b"MastNetPoint_Unadvise", b"MastNetPoint_EnumConnections"];
+fn new_point<S: Sys>(s: &S, manager: u64, events: u64) -> Answer {
+    let o = new(s, NET_POINT, 32);
+    if o == 0 { return Ok(0); }
+    MastObject_AddRef(s, manager)?;
+    poke(o + P_MANAGER, manager);
+    poke(o + P_EVENTS, events);
+    Ok(o)
+}
+pub fn MastNet_EnumConnectionPoints<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let o = whole(s, p)?;
+    let l = keep(40);
+    for i in 0..5 { let q = new_point(s, o, EVENTS[i as usize])?; poke(l + 8 * i, q); }
+    let e = new_enum(s, IENUM_POINTS, POINTER, 8, 5, l);
+    give_back(l);
+    put_object(s, to, e)
+}
+pub fn MastNet_FindConnectionPoint<S: Sys>(s: &S, p: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let wanted = guid(s, iid)?;
+    let o = whole(s, p)?;
+    for i in 0..5 {
+        let n = EVENTS[i as usize];
+        if wanted == own(n) { let q = new_point(s, o, n)?; return put_object(s, to, q); }
+    }
+    Ok(NO_CONNECTION)
+}
+pub fn MastNetPoint_GetConnectionInterface<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_guid(s, to, own(s.r64(o + P_EVENTS)?))?;
+    Ok(S_OK)
+}
+pub fn MastNetPoint_GetConnectionPointContainer<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let m = s.r64(o + P_MANAGER)?;
+    MastObject_AddRef(s, m)?;
+    s.wp(to, m + POINTS_PART)?;
+    Ok(S_OK)
+}
+pub fn MastNetPoint_Advise<S: Sys>(s: &S, o: u64, sink: u64, to: u64) -> Answer {
+    if sink == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w32(to, 0)?;
+    let events = s.r64(o + P_EVENTS)?;
+    let q = query(s, sink, own(events))?;
+    if q == 0 { return Ok(CANNOT_CONNECT); }
+    let m = s.r64(o + P_MANAGER)?;
+    let n = s.r64(m + LAST)? + 1;
+    s.w64(m + LAST, n)?;
+    let e = keep(32);
+    poke(e, peek(m + SINKS));
+    poke(e + 8, n);
+    poke(e + 16, q);
+    poke(e + 24, events);
+    poke(m + SINKS, e);
+    s.w32(to, n)?;
+    Ok(S_OK)
+}
+pub fn MastNetPoint_Unadvise<S: Sys>(s: &S, o: u64, number: u64) -> Answer {
+    let events = s.r64(o + P_EVENTS)?;
+    let mut link = s.r64(o + P_MANAGER)? + SINKS;
+    while peek(link) != 0 {
+        let e = peek(link);
+        if peek(e + 8) == number & 0xFFFFFFFF && peek(e + 24) == events {
+            poke(link, peek(e));
+            let sink = peek(e + 16);
+            give_back(e);
+            release(s, sink)?;
+            return Ok(S_OK);
+        }
+        link = e;
+    }
+    Ok(NO_CONNECTION)
+}
+pub fn MastNetPoint_EnumConnections<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let events = s.r64(o + P_EVENTS)?;
+    let first = peek(s.r64(o + P_MANAGER)? + SINKS);
+    let (mut e, mut n) = (first, 0u64);
+    while e != 0 { if peek(e + 24) == events { n += 1; } e = peek(e); }
+    // CONNECTDATA: the sink and its number.
+    let l = keep(16 * n + 8);
+    e = first;
+    n = 0;
+    while e != 0 {
+        if peek(e + 24) == events {
+            let sink = peek(e + 16);
+            add_ref(s, sink)?;
+            poke(l + 16 * n, sink);
+            poke(l + 16 * n + 8, peek(e + 8));
+            n += 1;
+        }
+        e = peek(e);
+    }
+    let made = new_enum(s, IENUM_CONNECTIONS, CONNECTED, 16, n, l);
+    give_back(l);
+    put_object(s, to, made)
+}

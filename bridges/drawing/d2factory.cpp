@@ -250,9 +250,10 @@ public:
 IWICImageEncoder *wic::new_image_encoder(IUnknown *device) { return new d2::ImageEncoder(device); }
 
 std::vector<mbi_module> d2d_modules() {
+    // Programs import the first five by number.
     static const mbi_export exports[] = {
-        mbi::row("D2D1CreateFactory", d2::create_factory), mbi::row("D2D1CreateDevice", d2::create_device), mbi::row("D2D1CreateDeviceContext", d2::create_context),
-        mbi::row("D2D1MakeRotateMatrix", d2::rotate), mbi::row("D2D1MakeSkewMatrix", d2::skew), mbi::row("D2D1IsMatrixInvertible", d2::invertible), mbi::row("D2D1InvertMatrix", d2::invert),
+        mbi::row("D2D1CreateFactory", d2::create_factory, 1), mbi::row("D2D1CreateDevice", d2::create_device), mbi::row("D2D1CreateDeviceContext", d2::create_context),
+        mbi::row("D2D1MakeRotateMatrix", d2::rotate, 2), mbi::row("D2D1MakeSkewMatrix", d2::skew, 3), mbi::row("D2D1IsMatrixInvertible", d2::invertible, 4), mbi::row("D2D1InvertMatrix", d2::invert, 5),
         mbi::row("D2D1ConvertColorSpace", d2::convert_color), mbi::row("D2D1SinCos", d2::sine_cosine), mbi::row("D2D1Tan", d2::tangent), mbi::row("D2D1Vec3Length", d2::length3),
         mbi::row("D2D1ComputeMaximumScaleFactor", d2::largest_scale), mbi::row("D2D1GetGradientMeshInteriorPointsFromCoonsPatch", d2::coons),
     };

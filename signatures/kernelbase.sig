@@ -1043,8 +1043,8 @@ RaiseFailFastException void(ptr,ptr,u32) implemented errhandlingapi
 DelayLoadFailureHook ptr(str,str) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/delayloadfailurehook
 WinExec u32(str,u32) implemented winbase
 GetFirmwareType bool(ptr) implemented winbase
-GetSystemFirmwareTable u32(u32,u32,ptr,u32) partial sysinfoapi
-EnumSystemFirmwareTables u32(u32,ptr,u32) partial sysinfoapi
+GetSystemFirmwareTable u32(u32,u32,ptr,u32) implemented sysinfoapi
+EnumSystemFirmwareTables u32(u32,ptr,u32) implemented sysinfoapi
 GetFirmwareEnvironmentVariableW u32(wstr,wstr,ptr,u32) partial winbase
 GetFirmwareEnvironmentVariableA u32(str,str,ptr,u32) partial winbase
 EnumSystemLocalesA bool(ptr,u32) implemented winnls

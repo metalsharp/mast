@@ -16,7 +16,7 @@ cd "$out"        # the programs write files where they are started
 failed=0
 [ $# != 0 ] || set -- $(cd "$here" && ls *.cpp | sed 's/\.cpp$//' | { [ "${BITS:-64}" = 32 ] && grep -v '^types$' || cat; })
 for name in "$@"; do
-  $compiler -O2 -Wall -Wno-missing-field-initializers -static "$here/$name.cpp" -o "$out/$name.exe" -lpropsys -loleaut32 -lole32 -lrpcrt4 -lruntimeobject -luuid -loleacc -luiautomationcore -lmfplat -lmf -lmfreadwrite -lmfuuid -ldxva2 -lesent -lfontsub -lwinusb -lgdi32 -lshlwapi
+  $compiler -O2 -Wall -Wno-missing-field-initializers -static "$here/$name.cpp" -o "$out/$name.exe" -lpropsys -loleaut32 -lole32 -lrpcrt4 -lruntimeobject -luuid -loleacc -luiautomationcore -lmfplat -lmf -lmfreadwrite -lmfuuid -ldxva2 -lesent -lfontsub -lwinusb -lgdi32 -lshlwapi -liphlpapi
   echo "$name"
   timeout 120 "$mast" run "$out/$name.exe" > "$out/$name.txt" 2>&1 || true
   cat "$out/$name.txt"

@@ -45,6 +45,7 @@ static void events() {
     Provider p; VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = 3;
     CHECK(!UiaClientsAreListening());
     IS(UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId), S_OK);
+    if (auto changes = (HRESULT (WINAPI *)(void *, int, void *))(void *)GetProcAddress(GetModuleHandleW(L"uiautomationcore.dll"), "UiaRaiseChangesEvent")) { IS(changes(&p, 0, NULL), S_OK); IS(changes(NULL, 0, NULL), E_INVALIDARG); } else CHECK(!"UiaRaiseChangesEvent");
     IS(UiaRaiseAutomationPropertyChangedEvent(&p, UIA_NamePropertyId, v, v), S_OK);
     int id[2] = { UiaAppendRuntimeId, 5 };
     IS(UiaRaiseStructureChangedEvent(&p, StructureChangeType_ChildRemoved, id, 2), S_OK);

@@ -14,7 +14,7 @@ for tool in coreutils findutils gawk gnu-sed grep; do
 done
 export PATH="$(brew --prefix)/bin:$PATH" TARGET=arm64-macos EXPORTS="$crate/exports"
 [ ! -f "$crate/imports" ] || export IMPORTS="$crate/imports"
-export ANTT="$root/build/cargo/release/antt" JOBS="${JOBS:-4}" WORK="$root/build/$name"
+export ANTT="${ANTT:-$root/build/cargo/release/antt}" JOBS="${JOBS:-4}" WORK="$root/build/$name"
 # The guest's code calls the runtime, which calls the guest's window procedures, which call the runtime again: each
 # entry from C may use 4 MB of a guest thread's stack (32 or 64 MB), not Rattle's default 128 KB.
 export RATTLE_STACK_PAGES="${RATTLE_STACK_PAGES:-1024}"
@@ -24,6 +24,8 @@ export RATTLE_ARM64_BATCH="${RATTLE_ARM64_BATCH:-120}"
 # Each process that translates a batch of the runtime loads all of its names, at up to 7.5 GB, and antt's own limit of
 # its memory works on Linux only. So as many run at once as the Mac's memory holds beside everything else: with 8 on
 # a Mac of 16 GB, its window server stopped answering and macOS restarted it.
+# Most take 1 to 2 GB, though. ANTT may name a command that waits for free memory before it starts antt, and then
+# MIR_JOBS=4 is right for 16 GB, and three times as fast.
 export MIR_JOBS="${MIR_JOBS:-$((($(sysctl -n hw.memsize) >> 30) / 12))}"
 [ "$MIR_JOBS" -gt 0 ] || MIR_JOBS=1
 # A build in which an item of the crate's own was skipped stops before its code is made.

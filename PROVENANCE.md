@@ -2287,8 +2287,12 @@ Besides the pages:
 | `DlgDirSelectExA` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dlgdirselectexa) | – | Waits | Waits |
 | `DlgDirSelectExW` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dlgdirselectexw) | – | Waits | Waits |
 | `DllCanUnloadNow` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
+| `DllCanUnloadNow` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
+| `DllCanUnloadNow` | netprofm.dll | implemented | `runtime/src/netlist.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
 | `DllCanUnloadNow` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllcanunloadnow) | – | Waits | Waits |
 | `DllGetClassObject` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
+| `DllGetClassObject` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
+| `DllGetClassObject` | netprofm.dll | implemented | `runtime/src/netlist.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
 | `DllGetClassObject` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllgetclassobject) | – | Waits | Waits |
 | `DllGetVersion` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-dllgetversion) | – | Waits | Waits |
 | `DllGetVersion` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-dllgetversion) | – | Waits | Waits |
@@ -2544,7 +2548,7 @@ Besides the pages:
 | `EnumServicesStatusW` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusw) | – | Waits | Waits |
 | `EnumSystemCodePagesA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumsystemcodepagesa) | – | Waits | Waits |
 | `EnumSystemCodePagesW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumsystemcodepagesw) | – | Waits | Waits |
-| `EnumSystemFirmwareTables` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-enumsystemfirmwaretables) | – | Waits | Waits |
+| `EnumSystemFirmwareTables` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-enumsystemfirmwaretables) | – | Waits | Waits |
 | `EnumSystemGeoID` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumsystemgeoid) | – | Waits | Waits |
 | `EnumSystemGeoNames` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumsystemgeonames) | – | Waits | Waits |
 | `EnumSystemLanguageGroupsA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumsystemlanguagegroupsa) | – | Waits | Waits |
@@ -3609,7 +3613,7 @@ Besides the pages:
 | `GetSystemDirectoryW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw) | – | Waits | Waits |
 | `GetSystemDpiForProcess` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemdpiforprocess) | – | Waits | Waits |
 | `GetSystemFileCacheSize` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-getsystemfilecachesize) | – | Waits | Waits |
-| `GetSystemFirmwareTable` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable) | – | Waits | Waits |
+| `GetSystemFirmwareTable` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable) | – | Waits | Waits |
 | `GetSystemInfo` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsysteminfo) | 3 fields | Waits | Waits |
 | `GetSystemMenu` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemmenu) | – | Waits | Waits |
 | `GetSystemMetrics` | user32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemmetrics) | 2 fields | Waits | Waits |
@@ -4849,10 +4853,10 @@ Besides the pages:
 | `MastFree_ReleaseMarshalData` | ole32.dll | implemented | `runtime/src/marshal.rt` | no page of its own | – | Waits | Waits |
 | `MastFree_UnmarshalInterface` | ole32.dll | implemented | `runtime/src/marshal.rt` | no page of its own | – | Waits | Waits |
 | `MastFw_CreateInstance` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
-| `MastFw_GetIDsOfNames` | hnetcfg.dll | partial | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
-| `MastFw_GetTypeInfo` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
-| `MastFw_GetTypeInfoCount` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
-| `MastFw_Invoke` | hnetcfg.dll | partial | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
+| `MastFw_GetIDsOfNames` | hnetcfg.dll, msxml3.dll, netprofm.dll | partial | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
+| `MastFw_GetTypeInfo` | hnetcfg.dll, msxml3.dll, netprofm.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
+| `MastFw_GetTypeInfoCount` | hnetcfg.dll, msxml3.dll, netprofm.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
+| `MastFw_Invoke` | hnetcfg.dll, msxml3.dll, netprofm.dll | partial | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
 | `MastFw_LockServer` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
 | `MastFwApp_get_Enabled` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
 | `MastFwApp_get_IpVersion` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
@@ -5240,10 +5244,46 @@ Besides the pages:
 | `MastMonthCalProc` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastmonthcalproc) | – | Waits | Waits |
 | `MastMsiDialogProc` | msi.dll | implemented | `runtime/src/msi_ui.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-mastmsidialogproc) | – | Waits | Waits |
 | `MastNativeFontProc` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastnativefontproc) | – | Waits | Waits |
+| `MastNet_ClearSimulatedProfileInfo` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_CreateInstance` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_EnumConnectionPoints` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_FindConnectionPoint` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_get_IsConnected` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetAdapterId` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetCategory` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetConnectionId` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetConnectivity` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetCost` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetDataPlanStatus` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetDomainType` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetName` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetNetwork` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetNetworkConnection` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetNetworkConnections` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetNetworkId` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetNetworks` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetOwnNetwork` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_GetTimeCreatedAndConnected` | netprofm.dll | partial | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_LockServer` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_Refuse` | netprofm.dll | partial | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_SetDestinationAddresses` | netprofm.dll | partial | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNet_SetSimulatedProfileInfo` | netprofm.dll | partial | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetLink_GetCost` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetLink_GetDataPlanStatus` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetList_Clone` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetList_get__NewEnum` | netprofm.dll | partial | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetList_Next` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetList_Reset` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetList_Skip` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetPoint_Advise` | netprofm.dll | partial | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetPoint_EnumConnections` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetPoint_GetConnectionInterface` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetPoint_GetConnectionPointContainer` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
+| `MastNetPoint_Unadvise` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNotifyStart` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifystart) | – | Waits | Waits |
-| `MastObject_AddRef` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_QueryInterface` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_Release` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_AddRef` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_QueryInterface` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_Release` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
 | `MastPagerProc` | comctl32.dll | partial | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastpagerproc) | – | Waits | Waits |
 | `MastPicture_get_Attributes` | oleaut32.dll | implemented | `runtime/src/picture.rt` | no page of its own | – | Waits | Waits |
 | `MastPicture_get_CurDC` | oleaut32.dll | implemented | `runtime/src/picture.rt` | no page of its own | – | Waits | Waits |
@@ -5553,6 +5593,128 @@ Besides the pages:
 | `MastUpDownProc` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastupdownproc) | – | Waits | Waits |
 | `MastWire_Free` | oleaut32.dll | partial | `runtime/src/proxy.rt` | no page of its own | – | Waits | Waits |
 | `MastWire_Refuse` | oleaut32.dll | partial | `runtime/src/proxy.rt` | no page of its own | – | Waits | Waits |
+| `MastXml_CreateInstance` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXml_LockServer` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_abort` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createAttribute` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createCDATASection` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createComment` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createDocumentFragment` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createElement` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createEntityReference` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createProcessingInstruction` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_createTextNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_async` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_doctype` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_documentElement` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_implementation` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_namespaces` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_parseError` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_preserveWhiteSpace` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_readyState` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_resolveExternals` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_schemas` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_url` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_get_validateOnParse` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_getProperty` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_importNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_load` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_loadXML` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_nodeFromID` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_put_async` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_put_ondataavailable` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_put_onreadystatechange` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_put_ontransformnode` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_put_preserveWhiteSpace` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_put_resolveExternals` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_put_validateOnParse` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_putref_documentElement` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_putref_schemas` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_save` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_setProperty` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_validate` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlDoc_validateNode` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlElement_getAttribute` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlElement_getAttributeNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlElement_normalize` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlElement_removeAttribute` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlElement_removeAttributeNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlElement_setAttribute` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlElement_setAttributeNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlEnum_Clone` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlEnum_Next` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlEnum_Reset` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlEnum_Skip` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlError_get_errorCode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlError_get_filepos` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlError_get_line` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlError_get_linepos` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlError_get_reason` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlError_get_srcText` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlError_get_url` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlImpl_hasFeature` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlList_get__newEnum` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlList_get_item` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlList_get_length` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlList_nextNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlList_reset` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_get__newEnum` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_get_item` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_get_length` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_getNamedItem` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_getQualifiedItem` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_nextNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_removeNamedItem` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_removeQualifiedItem` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_reset` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlMap_setNamedItem` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_appendChild` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_cloneNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_attributes` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_baseName` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_childNodes` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_dataType` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_definition` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_firstChild` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_lastChild` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_namespaceURI` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_nextSibling` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_nodeName` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_nodeType` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_nodeTypedValue` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_nodeTypeString` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_nodeValue` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_ownerDocument` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_parentNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_parsed` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_prefix` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_previousSibling` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_specified` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_text` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_get_xml` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_getElementsByTagName` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_hasChildNodes` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_insertBefore` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_put_dataType` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_put_nodeTypedValue` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_put_nodeValue` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_put_text` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_removeChild` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_replaceChild` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_selectNodes` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_selectSingleNode` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_transformNode` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlNode_transformNodeToObject` | msxml3.dll | partial | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_appendData` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_deleteData` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_get_data` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_get_length` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_insertData` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_put_data` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_replaceData` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_splitText` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
+| `MastXmlText_substringData` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | no page of its own | – | Waits | Waits |
 | `mblen` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/mbclen-mblen-mblen-l) | – | Waits | Waits |
 | `mbrlen` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/mbrlen) | – | Waits | Waits |
 | `mbrtoc16` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/mbrtoc16-mbrtoc323) | 20 fields | Waits | Waits |
@@ -8779,6 +8941,7 @@ Besides the pages:
 | `UiaRaiseAsyncContentLoadedEvent` | uiautomationcore.dll | implemented | `runtime/src/uia.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraiseasynccontentloadedevent) | – | Waits | Waits |
 | `UiaRaiseAutomationEvent` | uiautomationcore.dll | implemented | `runtime/src/uia.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraiseautomationevent) | – | Waits | Waits |
 | `UiaRaiseAutomationPropertyChangedEvent` | uiautomationcore.dll | implemented | `runtime/src/uia.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraiseautomationpropertychangedevent) | – | Waits | Waits |
+| `UiaRaiseChangesEvent` | uiautomationcore.dll | implemented | `runtime/src/uia.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraisechangesevent) | – | Waits | Waits |
 | `UiaRaiseNotificationEvent` | uiautomationcore.dll | implemented | `runtime/src/uia.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraisenotificationevent) | – | Waits | Waits |
 | `UiaRaiseStructureChangedEvent` | uiautomationcore.dll | implemented | `runtime/src/uia.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraisestructurechangedevent) | – | Waits | Waits |
 | `UiaRaiseTextEditTextChangedEvent` | uiautomationcore.dll | implemented | `runtime/src/uia.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraisetextedittextchangedevent) | – | Waits | Waits |

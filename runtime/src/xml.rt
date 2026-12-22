@@ -1,0 +1,675 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! XML documents as MSXML's have them, see `xmldom` for the objects: the tree, what reads a text into it after "Extensible Markup
+//! Language (XML) 1.0", and what writes one. A document's nodes are the runtime's memory. They stay until the
+//! last object of the document goes, also those that were taken out of the tree.
+//! Partial: of a document type only its name is kept, so its entities and default values aren't known.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, ascii, give_back, keep, keep_wide, same};
+use crate::state::*;
+
+// A node: the next of all of the document's, what kind it is, its place in the tree, its name and its value, an element's
+// first attribute, the namespace that createNode gave it, the last search that took it, see `xpath`, and its document.
+pub const NODE_ALL: u64 = 0;
+pub const KIND: u64 = 8;
+pub const PARENT: u64 = 16;
+pub const CHILD: u64 = 24;
+pub const LAST_CHILD: u64 = 32;
+pub const BEFORE: u64 = 40;
+pub const AFTER: u64 = 48;
+pub const NAME: u64 = 56;
+pub const VALUE: u64 = 72;
+pub const ATTRIBUTE: u64 = 88;
+pub const SPACE: u64 = 96;
+pub const MARK: u64 = 112;
+pub const TREE: u64 = 120;
+/// The program's object for it while there is one, see `xmldom`.
+pub const OBJECT: u64 = 128;
+const NODE_SIZE: u64 = 136;
+
+// DOMNodeType.
+pub const ELEMENT: u64 = 1;
+pub const ATTR: u64 = 2;
+pub const TEXT: u64 = 3;
+pub const CDATA: u64 = 4;
+pub const PROCESSING: u64 = 7;
+pub const COMMENT: u64 = 8;
+pub const DOCUMENT: u64 = 9;
+pub const DOCTYPE: u64 = 10;
+pub const FRAGMENT: u64 = 11;
+
+// A document: how many objects lead to it, its nodes, its settings, what its searches need, and its last error.
+pub const HOLDERS: u64 = 0;
+const NODES: u64 = 8;
+pub const TOP: u64 = 16;
+pub const STAMP: u64 = 24;
+pub const PRESERVE: u64 = 32;
+pub const ASYNC: u64 = 40;
+pub const VALIDATE: u64 = 48;
+pub const RESOLVE: u64 = 56;
+/// Whether paths are XPath's, or the older XSL patterns, see `xpath`.
+pub const XPATH: u64 = 64;
+pub const SPACES: u64 = 72;
+pub const URL: u64 = 88;
+pub const ERROR: u64 = 104;
+pub const ERROR_AT: u64 = 112;
+pub const ERROR_LINE: u64 = 120;
+pub const ERROR_PLACE: u64 = 128;
+pub const ERROR_TEXT: u64 = 136;
+/// How often nodes changed their places.
+pub const CHANGES: u64 = 152;
+/// MSXML 6 takes no document type unless ProhibitDTD is off.
+pub const PROHIBIT: u64 = 160;
+/// What is told that the document is there, an IDispatch.
+pub const WHEN_READY: u64 = 168;
+/// The documents that nodes went to, a list of a next and one: they stay as long as this, whose lists may have those nodes.
+pub const ALSO: u64 = 176;
+const TREE_SIZE: u64 = 184;
+
+pub const BAD_TOP: u64 = 0xC00CE556;
+pub const NO_TOP: u64 = 0xC00CE558;
+const TWO_TOPS: u64 = 0xC00CE555;
+const NO_END: u64 = 0xC00CE553;
+const WRONG_END: u64 = 0xC00CE56D;
+const BAD_NAME: u64 = 0xC00CE504;
+const BAD_ENTITY: u64 = 0xC00CE50D;
+const TWICE: u64 = 0xC00CE50E;
+const NO_QUOTE: u64 = 0xC00CE510;
+const NO_CLOSE: u64 = 0xC00CE564;
+const PROHIBITED: u64 = 0xC00CE584;
+pub const NOT_FOUND: u64 = 0x800C0006;
+
+pub fn reason(code: u64) -> &'static [u8] {
+    match code {
+        BAD_TOP => b"Invalid at the top level of the document.\r\n",
+        NO_TOP => b"XML document must have a top level element.\r\n",
+        TWO_TOPS => b"Only one top level element is allowed in an XML document.\r\n",
+        NO_END => b"The following tags were not closed.\r\n",
+        WRONG_END => b"End tag does not match the start tag.\r\n",
+        BAD_NAME => b"A name was started with an invalid character.\r\n",
+        BAD_ENTITY => b"Reference to undefined entity.\r\n",
+        TWICE => b"Duplicate attribute.\r\n",
+        NO_QUOTE => b"A string literal was expected, but no opening quote character was found.\r\n",
+        NO_CLOSE => b"Something that was opened was not closed.\r\n",
+        PROHIBITED => b"DTD is prohibited.\r\n",
+        NOT_FOUND => b"The system cannot locate the object specified.\r\n",
+        0 => b"",
+        _ => b"Unspecified error.\r\n",
+    }
+}
+
+pub fn wide_at(at: u64) -> Wide { Wide { at: peek(at), count: peek(at + 8) } }
+/// Gives a field a copy of a text in place of what it has.
+pub fn set_wide(at: u64, w: Wide) {
+    let copied = if w.count == 0 { Wide { at: 0, count: 0 } } else { keep_wide(w) };
+    if peek(at) != 0 { give_back(peek(at)); }
+    poke(at, copied.at);
+    poke(at + 8, copied.count);
+}
+/// Whether two texts are the same, with the letters' case.
+pub fn equal(a: Wide, b: Wide) -> bool { a.count == b.count && same(a.at, b.at, 2 * a.count) }
+pub fn is_text(a: Wide, text: &[u8]) -> bool {
+    if a.count != text.len() as u64 { return false; }
+    for i in 0..text.len() { if a.get(i as u64) != text[i] as u64 { return false; } }
+    true
+}
+
+// The tree.
+
+pub fn new_tree() -> u64 {
+    let t = keep(TREE_SIZE);
+    poke(t + ASYNC, 1);
+    poke(t + VALIDATE, 1);
+    poke(t + RESOLVE, 1);
+    let top = new_node(t, DOCUMENT);
+    poke(t + TOP, top);
+    t
+}
+fn drop_nodes(t: u64, but: u64) {
+    let mut n = peek(t + NODES);
+    poke(t + NODES, but);
+    while n != 0 {
+        let next = peek(n + NODE_ALL);
+        if n != but {
+            for field in [NAME, VALUE, SPACE].iter() { if peek(n + *field) != 0 { give_back(peek(n + *field)); } }
+            give_back(n);
+        }
+        n = next;
+    }
+    if but != 0 { poke(but + NODE_ALL, 0); }
+}
+/// Gives back all nodes but the document itself, for one that no other object leads to.
+pub fn purge(t: u64) { emptied(t); drop_nodes(t, peek(t + TOP)); }
+pub fn drop_tree(t: u64) {
+    drop_nodes(t, 0);
+    let mut also = peek(t + ALSO);
+    while also != 0 { let next = peek(also); give_back(also); also = next; }
+    for field in [SPACES, URL, ERROR_TEXT].iter() { if peek(t + *field) != 0 { give_back(peek(t + *field)); } }
+    give_back(t);
+}
+pub fn new_node(t: u64, kind: u64) -> u64 {
+    let n = keep(NODE_SIZE);
+    poke(n + KIND, kind);
+    poke(n + TREE, t);
+    poke(n + NODE_ALL, peek(t + NODES));
+    poke(t + NODES, n);
+    n
+}
+pub fn named(t: u64, kind: u64, name: Wide, value: Wide) -> u64 {
+    let n = new_node(t, kind);
+    set_wide(n + NAME, name);
+    set_wide(n + VALUE, value);
+    n
+}
+fn changed(n: u64) { let at = peek(n + TREE) + CHANGES; poke(at, peek(at) + 1); }
+/// Takes a node out of where it is. Attributes are a list of their element's, with the same links.
+pub fn take_out(n: u64) {
+    let p = peek(n + PARENT);
+    if p == 0 { return; }
+    let (before, after) = (peek(n + BEFORE), peek(n + AFTER));
+    let of_attributes = peek(n + KIND) == ATTR;
+    changed(n);
+    if before != 0 { poke(before + AFTER, after); } else { poke(p + if of_attributes { ATTRIBUTE } else { CHILD }, after); }
+    if after != 0 { poke(after + BEFORE, before); } else if !of_attributes { poke(p + LAST_CHILD, before); }
+    poke(n + PARENT, 0);
+    poke(n + BEFORE, 0);
+    poke(n + AFTER, 0);
+}
+/// Puts a node among a parent's children, before one of them or at the end.
+pub fn put_in(p: u64, n: u64, before: u64) {
+    take_out(n);
+    changed(n);
+    let left = if before != 0 { peek(before + BEFORE) } else { peek(p + LAST_CHILD) };
+    poke(n + PARENT, p);
+    poke(n + BEFORE, left);
+    poke(n + AFTER, before);
+    if left != 0 { poke(left + AFTER, n); } else { poke(p + CHILD, n); }
+    if before != 0 { poke(before + BEFORE, n); } else { poke(p + LAST_CHILD, n); }
+}
+pub fn put_attribute(e: u64, a: u64) {
+    take_out(a);
+    changed(a);
+    let mut last = peek(e + ATTRIBUTE);
+    while last != 0 && peek(last + AFTER) != 0 { last = peek(last + AFTER); }
+    poke(a + PARENT, e);
+    poke(a + BEFORE, last);
+    if last != 0 { poke(last + AFTER, a); } else { poke(e + ATTRIBUTE, a); }
+}
+pub fn attribute(e: u64, name: Wide) -> u64 {
+    let mut a = peek(e + ATTRIBUTE);
+    while a != 0 && !equal(wide_at(a + NAME), name) { a = peek(a + AFTER); }
+    a
+}
+/// The next node in the document's order below `within`, or 0.
+pub fn following(n: u64, within: u64) -> u64 {
+    if peek(n + CHILD) != 0 { return peek(n + CHILD); }
+    beside(n, within)
+}
+/// The same without what is below the node.
+pub fn beside(n: u64, within: u64) -> u64 {
+    let mut n = n;
+    while n != within && n != 0 {
+        if peek(n + AFTER) != 0 { return peek(n + AFTER); }
+        n = peek(n + PARENT);
+    }
+    0
+}
+fn copy_one(t: u64, n: u64) -> u64 {
+    let c = named(t, peek(n + KIND), wide_at(n + NAME), wide_at(n + VALUE));
+    set_wide(c + SPACE, wide_at(n + SPACE));
+    let mut a = peek(n + ATTRIBUTE);
+    while a != 0 {
+        let b = named(t, ATTR, wide_at(a + NAME), wide_at(a + VALUE));
+        set_wide(b + SPACE, wide_at(a + SPACE));
+        put_attribute(c, b);
+        a = peek(a + AFTER);
+    }
+    c
+}
+/// A copy of a node for a document, with all below it if `deep`.
+pub fn copied(t: u64, n: u64, deep: bool) -> u64 {
+    let whole = copy_one(t, n);
+    if !deep { return whole; }
+    let (mut from, mut to) = (n, whole);
+    loop {
+        if peek(from + CHILD) != 0 {
+            from = peek(from + CHILD);
+        } else {
+            while from != n && peek(from + AFTER) == 0 { from = peek(from + PARENT); to = peek(to + PARENT); }
+            if from == n { return whole; }
+            from = peek(from + AFTER);
+            to = peek(to + PARENT);
+        }
+        let c = copy_one(t, from);
+        put_in(to, c, 0);
+        to = c;
+    }
+}
+
+/// Makes a node that is in no tree another document's, with all below it. Gives how many objects went along.
+pub fn adopt(n: u64, to: u64) -> u64 {
+    let from = peek(n + TREE);
+    if from == to { return 0; }
+    let mut objects = 0u64;
+    let mut c = n;
+    while c != 0 {
+        poke(c + TREE, to);
+        if peek(c + OBJECT) != 0 { objects += 1; }
+        let mut a = if peek(c + KIND) == ELEMENT { peek(c + ATTRIBUTE) } else { 0 };
+        while a != 0 { poke(a + TREE, to); if peek(a + OBJECT) != 0 { objects += 1; } a = peek(a + AFTER); }
+        c = following(c, n);
+    }
+    let mut also = peek(from + ALSO);
+    while also != 0 && peek(also + 8) != to { also = peek(also); }
+    if also == 0 {
+        also = keep(16);
+        poke(also, peek(from + ALSO));
+        poke(also + 8, to);
+        poke(from + ALSO, also);
+        poke(to + HOLDERS, peek(to + HOLDERS) + 1);
+    }
+    let mut at = from + NODES;
+    while peek(at) != 0 {
+        let m = peek(at);
+        if peek(m + TREE) == to {
+            poke(at, peek(m + NODE_ALL));
+            poke(m + NODE_ALL, peek(to + NODES));
+            poke(to + NODES, m);
+        } else { at = m + NODE_ALL; }
+    }
+    objects
+}
+
+// Names.
+
+/// Where a name's own part begins, after its prefix and the colon.
+pub fn own_part(name: Wide) -> u64 { let i = name.find(58); if i == name.count { 0 } else { i + 1 } }
+pub fn prefix(name: Wide) -> Wide { let i = own_part(name); name.first(if i == 0 { 0 } else { i - 1 }) }
+/// The namespace that a prefix has at a node, or an empty text.
+pub fn space_for<S: Sys>(s: &S, n: u64, prefix: Wide) -> Wide {
+    if is_text(prefix, b"xml") { return ascii(s, b"http://www.w3.org/XML/1998/namespace"); }
+    let mut e = n;
+    while e != 0 {
+        let mut a = peek(e + ATTRIBUTE);
+        while a != 0 {
+            let name = wide_at(a + NAME);
+            if if prefix.count == 0 { is_text(name, b"xmlns") } else { is_text(name.first(6), b"xmlns:") && equal(name.from(6), prefix) } { return wide_at(a + VALUE); }
+            a = peek(a + AFTER);
+        }
+        // What createNode gave an element holds for its prefix below it too.
+        if peek(e + KIND) == ELEMENT && peek(e + SPACE) != 0 && equal(self::prefix(wide_at(e + NAME)), prefix) { return wide_at(e + SPACE); }
+        e = peek(e + PARENT);
+    }
+    Wide { at: 0, count: 0 }
+}
+pub fn space_of<S: Sys>(s: &S, n: u64) -> Wide {
+    let kind = peek(n + KIND);
+    if kind != ELEMENT && kind != ATTR { return Wide { at: 0, count: 0 }; }
+    if peek(n + SPACE) != 0 { return wide_at(n + SPACE); }
+    let name = wide_at(n + NAME);
+    let p = prefix(name);
+    if kind == ATTR {
+        if is_text(name, b"xmlns") || is_text(p, b"xmlns") { return ascii(s, b"http://www.w3.org/2000/xmlns/"); }
+        if p.count == 0 { return p; }
+        return space_for(s, peek(n + PARENT), p);
+    }
+    space_for(s, n, p)
+}
+
+// Reading.
+
+pub fn blank(c: u64) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+fn skip(w: Wide, i: u64) -> u64 { let mut i = i; while i < w.count && blank(w.get(i)) { i += 1; } i }
+fn there(w: Wide, i: u64, text: &[u8]) -> bool {
+    if i + text.len() as u64 > w.count { return false; }
+    is_text(w.from(i).first(text.len() as u64), text)
+}
+/// Where a text is next, or the end.
+fn find(w: Wide, i: u64, text: &[u8]) -> u64 { let mut i = i; while i < w.count && !there(w, i, text) { i += 1; } i }
+/// Whether a name may begin with, or have, this unit: letters of any script, `_` and `:`, and then digits, `-` and `.`.
+pub fn letter(c: u64) -> bool { c == 95 || c == 58 || (c | 32) >= 97 && (c | 32) <= 122 || c >= 0xC0 && c != 0xD7 && c != 0xF7 && c != 0xFFFE && c != 0xFFFF }
+pub fn in_name(c: u64) -> bool { letter(c) || c >= 48 && c <= 57 || c == 45 || c == 46 || c == 0xB7 }
+fn name_end(w: Wide, i: u64) -> u64 {
+    if !letter(w.get(i)) { return i; }
+    let mut i = i;
+    while i < w.count && in_name(w.get(i)) { i += 1; }
+    i
+}
+/// A text between two places with its references' characters, and every line's end as one unit; in an attribute's value they are spaces.
+/// Or where a reference is that has no meaning.
+fn decoded<S: Sys>(s: &S, w: Wide, from: u64, to: u64, value: bool) -> Result<Wide, u64> {
+    let mut plain = true;
+    let mut i = from;
+    while i < to { let c = w.get(i); if c == 38 || c == 13 || value && c < 32 { plain = false; break; } i += 1; }
+    if plain { return Ok(w.from(from).first(to - from)); }
+    let mut b = Buffer::new(s);
+    i = from;
+    while i < to {
+        let c = w.get(i);
+        if c == 13 {
+            if w.get(i + 1) != 10 { b.unit(if value { 32 } else { 10 }); }
+            i += 1;
+            continue;
+        }
+        if c != 38 { b.unit(if value && c < 32 { 32 } else { c }); i += 1; continue; }
+        let end = i + w.from(i).find(59);
+        if end >= to { return Err(i); }
+        let name = w.from(i + 1).first(end - i - 1);
+        if name.get(0) == 35 {
+            let hex = name.get(1) == 120;
+            let (mut j, mut v) = (if hex { 2 } else { 1 }, 0u64);
+            if j >= name.count { return Err(i); }
+            while j < name.count {
+                let d = name.get(j);
+                let d = if d >= 48 && d <= 57 { d - 48 } else if hex && (d | 32) >= 97 && (d | 32) <= 102 { (d | 32) - 87 } else { return Err(i); };
+                v = v * if hex { 16 } else { 10 } + d;
+                if v > 0x10FFFF { return Err(i); }
+                j += 1;
+            }
+            if v == 0 || v & 0x1FF800 == 0xD800 { return Err(i); }
+            if v > 0xFFFF { b.unit(0xD800 + ((v - 0x10000) >> 10)); b.unit(0xDC00 + (v & 0x3FF)); } else { b.unit(v); }
+        } else if is_text(name, b"lt") { b.unit(60); }
+        else if is_text(name, b"gt") { b.unit(62); }
+        else if is_text(name, b"amp") { b.unit(38); }
+        else if is_text(name, b"quot") { b.unit(34); }
+        else if is_text(name, b"apos") { b.unit(39); }
+        else { return Err(i); }
+        i = end + 1;
+    }
+    Ok(Wide { at: b.at, count: b.size / 2 })
+}
+/// Whether an element keeps the spaces between its tags: as `xml:space` says it, or the document.
+fn keeps_spaces<S: Sys>(s: &S, t: u64, e: u64) -> bool {
+    let name = ascii(s, b"xml:space");
+    let mut e = e;
+    while e != 0 {
+        let a = attribute(e, name);
+        if a != 0 { return is_text(wide_at(a + VALUE), b"preserve"); }
+        e = peek(e + PARENT);
+    }
+    peek(t + PRESERVE) != 0
+}
+/// Reads a text into the document below `top`, or says what is wrong and where.
+fn read_into<S: Sys>(s: &S, t: u64, top: u64, w: Wide) -> Result<(), (u64, u64)> {
+    let whole = peek(top + KIND) == DOCUMENT;
+    let mut parent = top;
+    let mut roots = 0u64;
+    let mut i = if w.get(0) == 0xFEFF { 1u64 } else { 0 };
+    let start = i;
+    while i < w.count {
+        if w.get(i) != 60 {
+            let end = i + w.from(i).find(60);
+            let first = skip(w, i);
+            let empty = first >= end;
+            if parent == top && whole {
+                if !empty { return Err((BAD_TOP, first)); }
+            } else if !empty || keeps_spaces(s, t, parent) {
+                let v = match decoded(s, w, i, end, false) { Ok(v) => v, Err(at) => return Err((BAD_ENTITY, at)) };
+                put_in(parent, named(t, TEXT, Wide { at: 0, count: 0 }, v), 0);
+            }
+            i = end;
+        } else if there(w, i, b"<!--") {
+            let end = find(w, i + 4, b"-->");
+            if end == w.count { return Err((NO_CLOSE, i)); }
+            put_in(parent, named(t, COMMENT, Wide { at: 0, count: 0 }, w.from(i + 4).first(end - i - 4)), 0);
+            i = end + 3;
+        } else if there(w, i, b"<![CDATA[") {
+            if parent == top && whole { return Err((BAD_TOP, i)); }
+            let end = find(w, i + 9, b"]]>");
+            if end == w.count { return Err((NO_CLOSE, i)); }
+            put_in(parent, named(t, CDATA, Wide { at: 0, count: 0 }, w.from(i + 9).first(end - i - 9)), 0);
+            i = end + 3;
+        } else if there(w, i, b"<?") {
+            let end = find(w, i + 2, b"?>");
+            if end == w.count { return Err((NO_CLOSE, i)); }
+            let after = name_end(w, i + 2);
+            if after == i + 2 { return Err((BAD_NAME, after)); }
+            let name = w.from(i + 2).first(after - i - 2);
+            // The declaration is the document's first thing or nothing.
+            if name.is(b"xml") && i != start { return Err((BAD_NAME, i + 2)); }
+            let from = least(skip(w, after), end);
+            put_in(parent, named(t, PROCESSING, name, w.from(from).first(end - from)), 0);
+            i = end + 2;
+        } else if there(w, i, b"<!DOCTYPE") {
+            if !whole || parent != top || roots != 0 { return Err((BAD_NAME, i + 1)); }
+            if peek(t + PROHIBIT) != 0 { return Err((PROHIBITED, i + 1)); }
+            let at = skip(w, i + 9);
+            let after = name_end(w, at);
+            if after == at { return Err((BAD_NAME, at)); }
+            // To its end, over what is between quotes and brackets.
+            let (mut j, mut depth) = (after, 0u64);
+            while j < w.count && (w.get(j) != 62 || depth != 0) {
+                let c = w.get(j);
+                if c == 34 || c == 39 { j += 1 + w.from(j + 1).find(c); }
+                else if there(w, j, b"<!--") { j = find(w, j + 4, b"-->"); }
+                else if c == 91 { depth += 1; } else if c == 93 && depth != 0 { depth -= 1; }
+                j += 1;
+            }
+            if j >= w.count { return Err((NO_CLOSE, i)); }
+            put_in(parent, named(t, DOCTYPE, w.from(at).first(after - at), w.from(i).first(j + 1 - i)), 0);
+            i = j + 1;
+        } else if w.get(i + 1) == 47 {
+            let after = name_end(w, i + 2);
+            if parent == top || !equal(w.from(i + 2).first(after - i - 2), wide_at(parent + NAME)) { return Err((WRONG_END, i + 2)); }
+            let end = skip(w, after);
+            if w.get(end) != 62 { return Err((NO_CLOSE, end)); }
+            parent = peek(parent + PARENT);
+            i = end + 1;
+        } else {
+            let after = name_end(w, i + 1);
+            if after == i + 1 { return Err((BAD_NAME, i + 1)); }
+            if parent == top && whole { roots += 1; if roots > 1 { return Err((TWO_TOPS, i)); } }
+            let e = named(t, ELEMENT, w.from(i + 1).first(after - i - 1), Wide { at: 0, count: 0 });
+            put_in(parent, e, 0);
+            let mut j = after;
+            loop {
+                let next = skip(w, j);
+                if next >= w.count { return Err((NO_CLOSE, i)); }
+                let c = w.get(next);
+                if c == 62 { parent = e; i = next + 1; break; }
+                if c == 47 { if w.get(next + 1) != 62 { return Err((NO_CLOSE, next)); } i = next + 2; break; }
+                let end = name_end(w, next);
+                if end == next || next == j { return Err((BAD_NAME, next)); }
+                let name = w.from(next).first(end - next);
+                let mut at = skip(w, end);
+                if w.get(at) != 61 { return Err((NO_QUOTE, at)); }
+                at = skip(w, at + 1);
+                let quote = w.get(at);
+                if quote != 34 && quote != 39 { return Err((NO_QUOTE, at)); }
+                let close = at + 1 + w.from(at + 1).find(quote);
+                if close >= w.count { return Err((NO_CLOSE, at)); }
+                if attribute(e, name) != 0 { return Err((TWICE, next)); }
+                let v = match decoded(s, w, at + 1, close, true) { Ok(v) => v, Err(at) => return Err((BAD_ENTITY, at)) };
+                put_attribute(e, named(t, ATTR, name, v));
+                j = close + 1;
+            }
+        }
+    }
+    if parent != top { return Err((NO_END, w.count)); }
+    if whole && roots == 0 { return Err((NO_TOP, w.count)); }
+    Ok(())
+}
+/// Leaves a document without anything in it.
+pub fn emptied(t: u64) { let top = peek(t + TOP); while peek(top + CHILD) != 0 { take_out(peek(top + CHILD)); } }
+/// Says of a document that something is wrong with it, or nothing.
+pub fn set_error(t: u64, code: u64, w: Wide, at: u64) {
+    let (mut line, mut start, mut i) = (1u64, 0u64, 0u64);
+    while i < at && i < w.count { if w.get(i) == 10 { line += 1; start = i + 1; } i += 1; }
+    let mut end = start;
+    while end < w.count && w.get(end) != 10 && w.get(end) != 13 { end += 1; }
+    poke(t + ERROR, code);
+    poke(t + ERROR_AT, if code == 0 { 0 } else { at });
+    poke(t + ERROR_LINE, if code == 0 || code == NOT_FOUND { 0 } else { line });
+    poke(t + ERROR_PLACE, if code == 0 || code == NOT_FOUND { 0 } else { at + 1 - start });
+    set_wide(t + ERROR_TEXT, if code == 0 { Wide { at: 0, count: 0 } } else { w.from(start).first(end - start) });
+}
+/// Makes a text the document's content. One that isn't well formed leaves it empty, with what is wrong.
+pub fn read<S: Sys>(s: &S, t: u64, w: Wide) -> bool {
+    emptied(t);
+    match read_into(s, t, peek(t + TOP), w) {
+        Ok(()) => { set_error(t, 0, w, 0); true }
+        Err((code, at)) => { emptied(t); set_error(t, code, w, at); false }
+    }
+}
+/// The text of a file's bytes: UTF-16 with its mark, else as the declaration says, which is UTF-8 without one.
+pub fn text_of_bytes<S: Sys>(s: &S, at: u64, size: u64) -> Wide {
+    let two = if size > 1 { peek16(at) } else { 0 };
+    if two == 0xFEFF { return Wide { at: at + 2, count: (size - 2) / 2 }; }
+    // Without a mark a `<` in 16 bits tells it.
+    if two == 0x3C && size > 1 { return Wide { at, count: size / 2 }; }
+    if two == 0xFFFE || two == 0x3C00 {
+        let mut b = Buffer::new(s);
+        let mut i = if two == 0xFFFE { 2u64 } else { 0 };
+        while i + 1 < size { b.unit(peek8(at + i) << 8 | peek8(at + i + 1)); i += 2; }
+        return Wide { at: b.at, count: b.size / 2 };
+    }
+    let (at, size) = if size > 2 && two == 0xBBEF && peek8(at + 2) == 0xBF { (at + 3, size - 3) } else { (at, size) };
+    let mut b = Buffer::new(s);
+    // The declaration is ASCII: with ISO 8859-1 or Windows' 1252 each byte is a character.
+    let mut single = false;
+    if size > 5 && peek32(at) == 0x6D783F3C {
+        let mut end = 0u64;
+        while end < size && end < 200 && peek8(at + end) != 62 { b.unit(peek8(at + end)); end += 1; }
+        let w = Wide { at: b.at, count: b.size / 2 };
+        let i = find(w, 0, b"encoding");
+        let from = skip(w, skip(w, i + 8) + 1);
+        let quote = w.get(from);
+        let name = w.from(from + 1);
+        let name = name.first(name.find(quote));
+        single = i < w.count && (name.starts(b"iso-8859-1") || name.is(b"windows-1252") || name.is(b"us-ascii"));
+        b.size = 0;
+    }
+    let mut i = 0u64;
+    while i < size {
+        let c = peek8(at + i);
+        if c < 0x80 || single { b.unit(c); i += 1; continue; }
+        let (c, n, _) = crate::text::decode(at + i, size - i);
+        if c > 0xFFFF { b.unit(0xD800 + ((c - 0x10000) >> 10)); b.unit(0xDC00 + (c & 0x3FF)); } else { b.unit(c); }
+        i += n;
+    }
+    Wide { at: b.at, count: b.size / 2 }
+}
+
+// Writing.
+
+fn put_text<S: Sys>(b: &mut Buffer<S>, w: Wide, value: bool) {
+    for i in 0..w.count {
+        let c = w.get(i);
+        if c == 60 { b.ascii(b"&lt;"); } else if c == 62 { b.ascii(b"&gt;"); } else if c == 38 { b.ascii(b"&amp;"); }
+        else if value && c == 34 { b.ascii(b"&quot;"); }
+        else if value && (c == 9 || c == 10 || c == 13) { b.ascii(b"&#"); b.number(c, true); b.unit(59); }
+        else if c == 10 { b.unit(13); b.unit(10); } else { b.unit(c); }
+    }
+}
+/// The declaration without what it says of the bytes, as a text has none.
+fn put_declaration<S: Sys>(b: &mut Buffer<S>, v: Wide) {
+    let i = find(v, 0, b"encoding");
+    if i == v.count { b.wide(v); return; }
+    let quote = skip(v, skip(v, i + 8) + 1);
+    let end = quote + 1 + v.from(quote + 1).find(v.get(quote)) + 1;
+    let mut left = i;
+    while left > 0 && blank(v.get(left - 1)) { left -= 1; }
+    b.wide(v.first(left));
+    b.wide(v.from(end));
+}
+/// An attribute as it stands in a tag.
+fn put_pair<S: Sys>(b: &mut Buffer<S>, a: u64) {
+    b.wide(wide_at(a + NAME));
+    b.ascii(b"=\"");
+    put_text(b, wide_at(a + VALUE), true);
+    b.unit(34);
+}
+fn put_begin<S: Sys>(b: &mut Buffer<S>, n: u64, stored: bool) {
+    let (name, value) = (wide_at(n + NAME), wide_at(n + VALUE));
+    match peek(n + KIND) {
+        ELEMENT => {
+            b.unit(60);
+            b.wide(name);
+            // The namespace that createNode gave, unless an attribute or what it is in says it.
+            if peek(n + SPACE) != 0 {
+                let p = prefix(name);
+                let mut a = peek(n + ATTRIBUTE);
+                let mut said = false;
+                while a != 0 { let x = wide_at(a + NAME); said = said || if p.count == 0 { is_text(x, b"xmlns") } else { is_text(x.first(6), b"xmlns:") && equal(x.from(6), p) }; a = peek(a + AFTER); }
+                if !said && !equal(space_for(b.s, peek(n + PARENT), p), wide_at(n + SPACE)) {
+                    b.ascii(b" xmlns");
+                    if p.count != 0 { b.unit(58); b.wide(p); }
+                    b.ascii(b"=\"");
+                    put_text(b, wide_at(n + SPACE), true);
+                    b.unit(34);
+                }
+            }
+            let mut a = peek(n + ATTRIBUTE);
+            while a != 0 { b.unit(32); put_pair(b, a); a = peek(a + AFTER); }
+            if peek(n + CHILD) == 0 { b.unit(47); }
+            b.unit(62);
+        }
+        ATTR => put_pair(b, n),
+        TEXT => put_text(b, value, false),
+        CDATA => { b.ascii(b"<![CDATA["); b.wide(value); b.ascii(b"]]>"); }
+        COMMENT => { b.ascii(b"<!--"); b.wide(value); b.ascii(b"-->"); }
+        PROCESSING => {
+            b.ascii(b"<?");
+            b.wide(name);
+            if value.count != 0 { b.unit(32); }
+            if !stored && is_text(name, b"xml") { put_declaration(b, value); } else { b.wide(value); }
+            b.ascii(b"?>");
+        }
+        DOCTYPE => b.wide(value),
+        _ => {}
+    }
+}
+/// A node and all below it as text. What is right below a document ends its line. `stored` is for bytes.
+pub fn write<S: Sys>(b: &mut Buffer<S>, n: u64, stored: bool) {
+    let mut c = n;
+    loop {
+        put_begin(b, c, stored);
+        if peek(c + CHILD) != 0 { c = peek(c + CHILD); continue; }
+        loop {
+            let p = peek(c + PARENT);
+            if c != n && peek(p + KIND) == DOCUMENT { b.unit(13); b.unit(10); }
+            if c == n { return; }
+            if peek(c + AFTER) != 0 { c = peek(c + AFTER); break; }
+            c = p;
+            if peek(c + KIND) == ELEMENT { b.ascii(b"</"); b.wide(wide_at(c + NAME)); b.unit(62); }
+        }
+    }
+}
+/// The text of a node: its value, or all texts below it.
+pub fn raw_text<S: Sys>(s: &S, n: u64) -> Wide {
+    let kind = peek(n + KIND);
+    if kind != ELEMENT && kind != DOCUMENT && kind != FRAGMENT { return if kind == DOCTYPE { Wide { at: 0, count: 0 } } else { wide_at(n + VALUE) }; }
+    let mut c = peek(n + CHILD);
+    if c == 0 { return Wide { at: 0, count: 0 }; }
+    if peek(c + AFTER) == 0 && peek(c + KIND) == TEXT { return wide_at(c + VALUE); }
+    let mut b = Buffer::new(s);
+    while c != 0 {
+        let k = peek(c + KIND);
+        if k == TEXT || k == CDATA { b.wide(wide_at(c + VALUE)); }
+        c = following(c, n);
+    }
+    Wide { at: b.at, count: b.size / 2 }
+}
+/// The same as a program has it, without the spaces around it unless they are kept.
+pub fn text_of<S: Sys>(s: &S, t: u64, n: u64) -> Wide {
+    let w = raw_text(s, n);
+    let kind = peek(n + KIND);
+    if peek(t + PRESERVE) != 0 || kind != ELEMENT && kind != DOCUMENT && kind != FRAGMENT { return w; }
+    let (from, mut end) = (skip(w, 0), w.count);
+    while end > from && blank(w.get(end - 1)) { end -= 1; }
+    w.from(from).first(end - from)
+}
+/// A document's bytes as it is stored: UTF-16 with its mark if the declaration says so, else UTF-8.
+pub fn stored<S: Sys>(s: &S, t: u64) -> (u64, u64) {
+    let mut b = Buffer::new(s);
+    b.unit(0xFEFF);
+    write(&mut b, peek(t + TOP), true);
+    let w = Wide { at: b.at + 2, count: b.size / 2 - 1 };
+    let line = w.first(w.find(62));
+    let i = find(line, 0, b"encoding");
+    if i < line.count && find(line, i, b"UTF-16") < line.count { return (b.at, b.size); }
+    let (at, size, _) = crate::text::narrow(s, crate::text::UTF8, w, 63);
+    (at, size)
+}

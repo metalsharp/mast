@@ -257,6 +257,9 @@ static void functions() {
     ID2D1Factory *f = nullptr;
     IS(D2D1CreateFactory((D2D1_FACTORY_TYPE)7, __uuidof(ID2D1Factory), NULL, PP(f)), E_INVALIDARG);
     IS(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(IWICBitmap), NULL, PP(f)), E_NOINTERFACE);
+    // Programs may import the first five by number.
+    HMODULE d2 = GetModuleHandleA("d2d1.dll"); const char *numbered[] = { "D2D1CreateFactory", "D2D1MakeRotateMatrix", "D2D1MakeSkewMatrix", "D2D1IsMatrixInvertible", "D2D1InvertMatrix" };
+    for (int i = 0; i < 5; i++) CHECK(GetProcAddress(d2, MAKEINTRESOURCEA(i + 1)) && GetProcAddress(d2, MAKEINTRESOURCEA(i + 1)) == GetProcAddress(d2, numbered[i]));
     OK(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), NULL, PP(f)));
     ID2D1Multithread *mt;
     OK(f->QueryInterface(__uuidof(ID2D1Multithread), PP(mt)));

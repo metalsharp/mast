@@ -52,6 +52,14 @@ static int child(int argc, char **argv) {
         DWORD n;
         return WriteFile(h, "inherited", 9, &n, NULL) ? 0 : 2;
     }
+    if (!strcmp(what, "temp")) {
+        // What the parent wrote in the temporary folder is there, and what this writes is there for the parent.
+        wchar_t folder[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
+        GetTempPathW(MAX_PATH, folder);
+        swprintf(from, MAX_PATH, L"%lsfrom parent.txt", folder);
+        swprintf(to, MAX_PATH, L"%lsfrom child.txt", folder);
+        return MoveFileW(from, to) && !wcsncmp(self, folder, wcslen(folder)) ? 0 : 4;
+    }
     if (!strcmp(what, "sleep")) { Sleep(60000); return 3; }
     if (!strcmp(what, "args")) {
         for (int i = 3; i < argc; i++) printf("[%s]", argv[i]);
@@ -282,6 +290,19 @@ static void inherited(void) {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE r, w, w2;
     CHECK(CreatePipe(&r, &w, NULL, 0));
+    // Files say it too, also in a structure whose length is left at 0.
+    DWORD flags = 0;
+    SECURITY_ATTRIBUTES unsized = { 0, NULL, TRUE };
+    HANDLE f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, &unsized, OPEN_EXISTING, 0, NULL);
+    CHECK(GetHandleInformation(f, &flags) && flags == HANDLE_FLAG_INHERIT);
+    CloseHandle(f);
+    CREATEFILE2_EXTENDED_PARAMETERS more = { .dwSize = sizeof more, .dwFileAttributes = FILE_ATTRIBUTE_NORMAL, .lpSecurityAttributes = &unsized };
+    f = CreateFile2(self, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, &more);
+    CHECK(f != INVALID_HANDLE_VALUE && GetHandleInformation(f, &flags) && flags == HANDLE_FLAG_INHERIT);
+    CloseHandle(f);
+    f = CreateFile2(self, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && GetHandleInformation(f, &flags) && flags == 0);
+    CloseHandle(f);
     // Not inheritable: DuplicateHandle makes one that is.
     CHECK(DuplicateHandle(GetCurrentProcess(), w, GetCurrentProcess(), &w2, 0, TRUE, DUPLICATE_SAME_ACCESS));
     CloseHandle(w);
@@ -355,6 +376,31 @@ static void suspended(void) {
     CHECK(finish(&pi) == 5);
 }
 
+static void temporary(void) {
+    // An installer's way: a program that is unpacked in the temporary folder and started from there.
+    wchar_t folder[MAX_PATH], inner[MAX_PATH], program[MAX_PATH], from[MAX_PATH], to[MAX_PATH], line[1024];
+    GetTempPathW(MAX_PATH, folder);
+    swprintf(inner, MAX_PATH, L"%ls{A-1}", folder);
+    CHECK(CreateDirectoryW(inner, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+    wcscat(inner, L"\\.x");
+    CHECK(CreateDirectoryW(inner, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+    swprintf(program, MAX_PATH, L"%ls\\inner.exe", inner);
+    CHECK(CopyFileW(self, program, FALSE));
+    swprintf(from, MAX_PATH, L"%lsfrom parent.txt", folder);
+    swprintf(to, MAX_PATH, L"%lsfrom child.txt", folder);
+    HANDLE h = CreateFileW(from, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    swprintf(line, 1024, L"\"%ls\" child temp", program);
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    CHECK(CreateProcessW(program, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(finish(&pi) == 0);
+    CHECK(GetFileAttributesW(from) == INVALID_FILE_ATTRIBUTES);
+    CHECK(DeleteFileW(to));
+    CHECK(DeleteFileW(program));
+    CHECK(RemoveDirectoryW(inner));
+}
 static void missing(void) {
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
@@ -696,6 +742,56 @@ static VOID CALLBACK routine(DWORD error, DWORD count, OVERLAPPED *ov) {
 }
 typedef struct { LONG_PTR status; ULONG_PTR information; } io_status;
 typedef LONG (NTAPI *nt_read)(HANDLE, HANDLE, void *, void *, io_status *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+// Writes of a file opened with FILE_FLAG_OVERLAPPED: each is pending when WriteFile returns, and its event says that it ended.
+static void writes(void) {
+    enum { N = 40, SIZE = 5000 };
+    static char data[N][SIZE], back[N * SIZE + 1];
+    static OVERLAPPED ov[N];
+    HANDLE f = CreateFileA("writes.bin", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    int pending = 0, wrong = 0;
+    for (int i = 0; i < N; i++) {
+        memset(data[i], 'A' + i % 26, SIZE);
+        ov[i].hEvent = CreateEventA(NULL, TRUE, TRUE, NULL);
+        ov[i].Offset = i * SIZE;
+        SetLastError(0);
+        BOOL done = WriteFile(f, data[i], SIZE, NULL, &ov[i]);
+        if (!done && GetLastError() == ERROR_IO_PENDING) pending++; else if (!done) wrong++;
+        // With no other under way the first can't have been done at once.
+        if (i == 0) CHECK(pending == 1);
+    }
+    CHECK(wrong == 0);
+    // The file is closed before they have all ended, which they do all the same.
+    CHECK(CloseHandle(f));
+    for (int i = 0; i < N; i++) {
+        CHECK(WaitForSingleObject(ov[i].hEvent, 10000) == WAIT_OBJECT_0);
+        CHECK(ov[i].Internal == 0 && ov[i].InternalHigh == SIZE);
+        CloseHandle(ov[i].hEvent);
+    }
+    f = CreateFileA("writes.bin", GENERIC_READ | FILE_APPEND_DATA, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    DWORD n = 0;
+    CHECK(ReadFile(f, back, sizeof back, &n, NULL) && n == N * SIZE && !memcmp(back, data, N * SIZE));
+    CloseHandle(f);
+    // At the file's end, and without an event: WriteFile or GetOverlappedResult tells that all is written.
+    f = CreateFileA("writes.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    for (int i = 0; i < 2; i++) {
+        OVERLAPPED end = { .Offset = 0xFFFFFFFF, .OffsetHigh = 0xFFFFFFFF };
+        if (i) end.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(WriteFile(f, "end", 3, NULL, &end) || GetLastError() == ERROR_IO_PENDING);
+        CHECK(GetOverlappedResult(f, &end, &n, TRUE) && n == 3);
+        if (i) { CHECK(WaitForSingleObject(end.hEvent, 0) == WAIT_OBJECT_0); CloseHandle(end.hEvent); }
+    }
+    CHECK(GetFileSize(f, NULL) == N * SIZE + 6);
+    CloseHandle(f);
+    // One that may not write says so at once.
+    f = CreateFileA("writes.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    OVERLAPPED no = { .hEvent = CreateEventA(NULL, TRUE, FALSE, NULL) };
+    CHECK(!WriteFile(f, "no", 2, NULL, &no) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(no.hEvent);
+    CloseHandle(f);
+    CHECK(DeleteFileA("writes.bin"));
+}
 static void file_ex(void) {
     // A file: the routine runs in the next alertable wait, and not before.
     HANDLE f = CreateFileA("ex.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED, NULL);
@@ -757,9 +853,9 @@ static void file_ex(void) {
 static struct { const char *name; void (*run)(void); } checks[] = {
     { "exit_codes", exit_codes }, { "pipes", pipes }, { "environments", environments }, { "folders", folders },
     { "arguments", arguments }, { "inherited", inherited }, { "handle_lists", handle_lists },
-    { "termination", termination }, { "suspended", suspended }, { "missing", missing }, { "many", many },
+    { "termination", termination }, { "suspended", suspended }, { "temporary", temporary }, { "missing", missing }, { "many", many },
     { "crt_spawn", crt_spawn }, { "shell", shell },
-    { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex },
+    { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex }, { "writes", writes },
 };
 
 int main(int argc, char **argv) {
