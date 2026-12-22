@@ -5,7 +5,7 @@ their x86-64 code to arm64, and answers their Windows API calls with arm64 code 
 and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code and never Rosetta.
 
 The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestones
-M0 to M4 of it, M3 still waiting for the owner's word: the foundations; console programs for x86-64 run in containers;
+M0 to M4 of it: the foundations; console programs for x86-64 run in containers;
 a translator, ahead of time and just in time, with a simulation theorem for its register templates, that runs a
 Windows build of Clang, 7-Zip's command line and zstd; and threads, processes, pipes, sockets and guest JIT engines,
 which run Node.js with worker threads, LuaJIT and PyPy; and windows, dialogs, the shell and Mac apps for installed
