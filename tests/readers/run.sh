@@ -22,5 +22,7 @@ for cab in "$out"/made/*.cab "$@"; do
 done
 clang -O2 -Wall -Werror -fsanitize=address -I "$root/build/readers" "$here/text.c" "$root/build/readers/libreaders.a" -o "$out/text"
 python3 "$here/text.py" "$out/text" 40000 || failed=1
+clang -O1 -Wall -Werror -fsanitize=address -I "$root/build/readers" "$here/alike.c" "$root/build/readers/libreaders.a" -o "$out/alike"
+"$out/alike" 1000000 || failed=1
 [ $failed = 0 ] && echo "readers: passed"
 exit $failed
