@@ -25,7 +25,7 @@ ___
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
-  <img src="assets/how-it-works-light.svg" width="100%" alt="A Windows program goes to Mast's loader, which puts it into memory. The translator turns its x86 code into arm64 code. When that code calls Windows, Mast's own Windows API answers. Bridges pass graphics to Metal, sound to Core Audio, controllers to Game Controller, and text and network to Core Text and Network, on macOS.">
+  <img src="assets/how-it-works-light.svg" width="100%" alt="How a Windows program runs in Mast, in five steps. Load: mast-host maps, relocates and binds the program and its DLLs and starts its first thread. Translate: x86 code becomes arm64 code block by block, with x86's registers kept in arm64's. Call: a call of Windows goes through a stub DLL and a thunk to Mast's own function, and its result comes back in rax. Answer: files, the registry, threads, windows and processes are built on what macOS has. Bridge: native libraries pass graphics to Metal, sound to Core Audio, controllers to Game Controller, text to Core Text and network to Network.">
 </picture>
 
 Commands, building, tests and what is where in this repository are in the [technical guide](docs/technical.md).
