@@ -73,7 +73,7 @@ typedef struct {
     // after it, on the program's screen.
     int64_t full_width, full_height;
     int64_t x, y, width, height;
-    int full, moving, left, low;    // it is so; the Mac is changing it; the person left it; the program minimized it
+    int full, moving, leaving, left, low;   // it is so; the Mac is changing it, for the program out of it; the person left it; the program minimized it
 } Slot;
 static Slot slots[SLOTS];
 
@@ -666,6 +666,7 @@ static void full_step(int i) {
         return;
     }
     s->moving = 1;
+    s->leaving = !want;
     lay_out(i);
     [w toggleFullScreen:nil];
 }
@@ -716,8 +717,9 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     int i = slot_of([n object]); if (i < 0) return;
     Slot *s = &slots[i];
     mast_log_display("window %d left the Mac's full screen", i + 1);
-    // The program still wants it: the person left.
-    s->left = s->full_width != 0 && [s->window isVisible];
+    // The program still wants it: the person left. Unless Mast took it out for the program, which wanted it again on the way.
+    s->left = !s->leaving && s->full_width != 0 && [s->window isVisible];
+    s->leaving = 0;
     s->moving = 0; s->full = 0;
     if (!s->full_width) put_back(i);
     lay_out(i);
@@ -732,7 +734,7 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     [w setFrame:[([w screen] ?: [NSScreen mainScreen]) frame] display:YES];
     lay_out(i);
 }
-- (void)windowDidFailToExitFullScreen:(NSWindow *)w { int i = slot_of(w); if (i >= 0) { slots[i].moving = 0; lay_out(i); } }
+- (void)windowDidFailToExitFullScreen:(NSWindow *)w { int i = slot_of(w); if (i >= 0) { slots[i].moving = slots[i].leaving = 0; lay_out(i); } }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     if (scripted) return;
     hold_pointer();
@@ -1733,6 +1735,15 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             s->full_height = h;
             if (was_left) { s->left = 0; put_back(i); }
             if (!w) s->low = 0;
+            // A game that changes its resolution lets go of the screen for a moment and takes it again: the window stays there.
+            if (!w && s->full && !s->moving && !no_space() && [s->window isVisible]) {
+                NSWindow *of = [s->window retain];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    if (slots[i].used && slots[i].window == of && !slots[i].full_width) full_step(i);
+                    [of release];
+                });
+                return;
+            }
             full_step(i);
         });
         return 1;
