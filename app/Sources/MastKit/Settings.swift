@@ -1,0 +1,148 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import Foundation
+
+/// What draws a game: one of Mast's engines, or one of the person's own.
+public enum Engine: Hashable, Sendable, Codable {
+    case mullion, dxvk, d3dMetal
+    case own(String)
+
+    public init?(id: String) {
+        switch id {
+        case "mullion": self = .mullion
+        case "dxvk": self = .dxvk
+        case "d3dmetal": self = .d3dMetal
+        default:
+            guard id.hasPrefix("user/"), OwnEngine.isID(String(id.dropFirst(5))) else { return nil }
+            self = .own(String(id.dropFirst(5)))
+        }
+    }
+
+    public var id: String {
+        switch self {
+        case .mullion: "mullion"
+        case .dxvk: "dxvk"
+        case .d3dMetal: "d3dmetal"
+        case .own(let id): "user/\(id)"
+        }
+    }
+
+    /// The value of MAST_BRIDGES for it.
+    public var bridges: String {
+        switch self {
+        case .mullion: "Mullion"
+        case .dxvk: "DXVK,MetalVulkan"
+        case .d3dMetal: "D3DMetal"
+        case .own(let id): "user/\(id)"
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let id = try decoder.singleValueContainer().decode(String.self)
+        guard let engine = Engine(id: id) else { throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "no engine")) }
+        self = engine
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(id)
+    }
+}
+
+/// What a person chose for one game. `nil` is the choice that all games have.
+public struct GameChoice: Sendable, Equatable, Codable {
+    public var engine: Engine?
+    public var metalHUD: Bool?
+    public var rayTracing: Bool?
+    /// Where the game was last. Its drive may be away while the choices are written.
+    public var folder: String?
+
+    public init(engine: Engine? = nil, metalHUD: Bool? = nil, rayTracing: Bool? = nil, folder: String? = nil) {
+        self.engine = engine
+        self.metalHUD = metalHUD
+        self.rayTracing = rayTracing
+        self.folder = folder
+    }
+
+    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try? c.decodeIfPresent(Engine.self, forKey: .engine)
+        metalHUD = try? c.decodeIfPresent(Bool.self, forKey: .metalHUD)
+        rayTracing = try? c.decodeIfPresent(Bool.self, forKey: .rayTracing)
+        folder = try? c.decodeIfPresent(String.self, forKey: .folder)
+    }
+}
+
+public struct Settings: Sendable, Equatable, Codable {
+    public enum Theme: String, Sendable, Codable, CaseIterable { case mast, blue, red }
+    public enum Appearance: String, Sendable, Codable, CaseIterable { case system, light, dark }
+
+    public var engine: Engine = .mullion
+    public var metalHUD = false
+    public var rayTracing = false
+    public var games: [String: GameChoice] = [:]
+    public var libraries: [String] = []
+    /// The libraries that were there last, for the same reason as a game's folder.
+    public var knownLibraries: [String] = []
+    public var theme: Theme = .mast
+    public var appearance: Appearance = .system
+    /// A language of the app's, or nil for the Mac's.
+    public var language: String?
+    public var framework: String?
+    public var automaticUpdates = true
+    public var openingAnimation = true
+    public var started = false
+
+    public init() {}
+
+    /// Each value that is missing or that this version can't read has its default. One bad value doesn't cost the others.
+    public init(from decoder: any Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func get<T: Decodable>(_ key: CodingKeys, _ value: inout T) { if let read = try? c.decodeIfPresent(T.self, forKey: key) { value = read } }
+        get(.engine, &engine)
+        get(.metalHUD, &metalHUD)
+        get(.rayTracing, &rayTracing)
+        get(.games, &games)
+        get(.libraries, &libraries)
+        get(.knownLibraries, &knownLibraries)
+        get(.theme, &theme)
+        get(.appearance, &appearance)
+        language = try? c.decodeIfPresent(String.self, forKey: .language)
+        framework = try? c.decodeIfPresent(String.self, forKey: .framework)
+        get(.automaticUpdates, &automaticUpdates)
+        get(.openingAnimation, &openingAnimation)
+        get(.started, &started)
+    }
+}
+
+/// Keeps the settings in a file outside the app. Values that a newer version put there stay when an older one saves.
+public struct SettingsFile: Sendable {
+    public let url: URL
+    public init(_ url: URL) { self.url = url }
+
+    /// A file that isn't JSON is set aside, not overwritten.
+    public func load() -> Settings {
+        guard let data = try? Data(contentsOf: url) else { return Settings() }
+        if let settings = try? JSONDecoder().decode(Settings.self, from: data) { return settings }
+        let aside = url.deletingLastPathComponent().appending(path: "settings-unreadable.json")
+        try? FileManager.default.removeItem(at: aside)
+        try? FileManager.default.moveItem(at: url, to: aside)
+        return Settings()
+    }
+
+    public func save(_ settings: Settings) throws {
+        let new = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any] ?? [:]
+        var whole = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        for key in Settings.names { whole[key] = new[key] }
+        try Files.write(JSONSerialization.data(withJSONObject: whole, options: [.prettyPrinted, .sortedKeys]), to: url)
+    }
+}
+
+extension Settings {
+    static let names = ["engine", "metalHUD", "rayTracing", "games", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
+                        "automaticUpdates", "openingAnimation", "started"]
+}

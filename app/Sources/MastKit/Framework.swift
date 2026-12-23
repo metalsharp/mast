@@ -1,0 +1,56 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import Foundation
+
+/// The mast.framework that the app uses, and what it says that it can do.
+public struct Framework: Sendable, Equatable {
+    public let folder: URL
+    /// The file `Resources/features`, see app/CORE.md: none in a framework from before it.
+    public let features: [String: Int]
+    public let bridges: [String]
+
+    public var command: URL { folder.appending(path: "Helpers/mast") }
+    public var readsChoices: Bool { features["choices"] == 1 }
+    public var readsEngines: Bool { features["engines"] == 1 }
+    public var tellsLastGame: Bool { features["last-game"] == 1 }
+
+    public init?(_ folder: URL) {
+        guard FileManager.default.isExecutableFile(atPath: folder.appending(path: "Helpers/mast").path) else { return nil }
+        self.folder = folder
+        bridges = Files.names(in: folder.appending(path: "Bridges"))
+        var features: [String: Int] = [:]
+        for line in LineFile(contentsOf: folder.appending(path: "Resources/features"))?.lines ?? [] { features[line.word] = Int(line.value) }
+        self.features = features
+    }
+
+    /// The one that the person named, then the one in the app, then one beside the app, as in a build.
+    public static func find(named: String?, app: URL) -> Framework? {
+        var places: [URL] = []
+        if let named { places.append(URL(filePath: named)) }
+        places.append(app.appending(path: "Contents/Frameworks/mast.framework"))
+        places.append(app.deletingLastPathComponent().appending(path: "mast.framework"))
+        places.append(URL(filePath: "/Library/Frameworks/mast.framework"))
+        return places.lazy.compactMap { Framework($0) }.first
+    }
+
+    /// What `mast version` says, without the word before it. It runs a program, so it isn't for the main thread.
+    public func version() -> String? {
+        guard let result = try? Command.run(command.path, ["version"]), result.code == 0 else { return nil }
+        let words = String(decoding: result.output, as: UTF8.self).split(whereSeparator: \.isWhitespace)
+        return words.count == 2 && words[0] == "mast" ? String(words[1]) : nil
+    }
+
+    /// How a program is started with a choice. The variables are the command's own, which all that it starts gets; `--env` would
+    /// give them to the Windows program, where the engines don't look.
+    public func process(for program: URL, settings: Settings, environment: [String: String] = ProcessInfo.processInfo.environment) -> Process {
+        let process = Process()
+        process.executableURL = command
+        process.arguments = ["run", program.path]
+        process.environment = environment.merging(Choices.environment(for: settings)) { _, new in new }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        return process
+    }
+}
