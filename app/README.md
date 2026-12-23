@@ -7,13 +7,13 @@ D3DMetal and keeps itself up to date. It is written in SwiftUI, has no packages 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="pictures/graphics-dark.png">
-  <img src="pictures/graphics-light.png" width="100%" alt="The app's Graphics page: a game's Direct3D goes through the engine Mullion to Metal, below it are the engines to choose from, and then the switches for the Metal HUD and for Vulkan ray tracing.">
+  <img src="pictures/graphics-light.png" width="100%" alt="The app's Graphics page: a game's Direct3D goes through the engine Mullion to Metal, below it are the engines to choose from, then the one for the next game alone, and then the switches.">
 </picture>
 
 | At a glance | |
 | --- | --- |
 | **Needs** | An Apple silicon Mac with macOS 27 and Xcode's command-line tools. Xcode itself isn't needed |
-| **Builds** | `build/app/Mast.app`, 3 MB, in about a minute |
+| **Builds** | `build/app/Mast.app`, 4 MB, in about a minute |
 | **Languages** | English, German, Spanish, French, Italian, Portuguese (Brazil), Russian, Arabic, Chinese (simplified and traditional), Japanese and Korean |
 | **Themes** | Black and white, baby blue and soft red, each light and dark |
 
@@ -40,22 +40,25 @@ the build finds `build/mast.framework` by itself.
 | Function | State |
 | --- | --- |
 | Steam's libraries, inside and outside the Mac | ● Works. New games, removed ones and drives that come and go show up by themselves |
+| Pictures of games | ● From Steam's cache on the Mac, else from its public server by the game's number, or the person's own |
+| Clearing shader caches, of one game or of all, by engine | ● Works, tried on made-up folders. A game that runs keeps its own. Where D3DMetal keeps its shaders isn't known |
 | Engine and switches for a program started in the app | ● Works, by the variables that Mast has now |
-| Engine and switches for a game that Steam starts | ◐ Kept in `choices.conf`, and waits for the core to read it |
+| Engine and switches for a game that Steam starts: for the next one alone, for each, or for all | ◐ Kept in `choices.conf`, and waits for the core to read it |
+| Frame limit, MetalFX, Reflex, Mullion's switches, variables | ◐ Given to the engines by the variables that they read. No game has shown the effect yet |
 | A person's own DLLs as an engine | ◐ Made, checked and kept, and waits for the core to load it |
 | What the last game really got | ◐ Shown as soon as the core writes it |
 | D3DMetal's setup | ● Works with a stand-in image. Nobody has gone through it with Apple's yet, as that takes a person's own yes to Apple's licence |
 | Updates | ● Work with a stand-in feed. There is no release yet, and the app says so |
 
-What waits for the core is described in [What the core reads](CORE.md). A framework says in its file `Resources/features` what it can
+What waits for the core is described in [What the core reads](CORE.md), and what became of each of MetalSharp's settings in [MetalSharp's settings](SETTINGS.md). A framework says in its file `Resources/features` what it can
 do. Until then the pages say "Kept, but not used yet", and the drawing on the Graphics page shows the engine that games really get.
 
 ## What is where
 
 | Folder | What it has |
 | --- | --- |
-| `Sources/MastKit` | Everything that the app does, without a window: Steam's files, preferences, engines, disk images, updates |
-| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Theme.swift` its colours, `Emblem.swift` its drawings, `Pages.swift` and `MorePages.swift` its pages |
+| `Sources/MastKit` | Everything that the app does, without a window: Steam's files, preferences, engines, caches, pictures, disk images, updates |
+| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Theme.swift` its colours, `Emblem.swift` its drawings, `Pages.swift`, `GamePage.swift` and `MorePages.swift` its pages, `Kept.swift` the rows for settings and caches |
 | `Resources` | `Info.plist`, and a folder of texts for each language |
 | `Tests` | `MastKitTests` for the first and `MastTests` for texts and colours. All data in them is made up |
 
@@ -63,15 +66,26 @@ do. Until then the pages say "Kept, but not used yet", and the drawing on the Gr
 
 ## Where things are kept
 
-All in `~/Library/Application Support/Mast`, outside the app, so that an update or a new copy of the app finds it again.
+In `~/Library/Application Support/Mast`, outside the app, so that an update or a new copy of the app finds it again:
 
 | File | What it has |
 | --- | --- |
 | `App/settings.json` | Theme, language and choices. An unreadable one is set aside, not deleted |
+| `App/Pictures` | Pictures that the person chose, small copies |
 | `App/Updates` | A download, and what an update that isn't finished has done so far |
 | `choices.conf` | The choices, for the core |
 | `Engines` | The person's own engines |
 | `D3DMetal` | Apple's framework, its licence and its acknowledgements |
+
+In `~/Library/Caches/Mast`, where all of it can be made again:
+
+| Folder | What it has |
+| --- | --- |
+| `App/Pictures` | Pictures from Steam's server, at most 450 pixels high and 64 MB in all |
+| `Bridges` | The engines' caches. The app counts and clears those that it [knows](CORE.md#the-caches-that-the-app-clears), and nothing else |
+| `Translations` | The core's. The app clears it only when no Windows program runs |
+
+Mullion's detailed log goes to `~/Library/Logs/Mast`.
 
 ## Updates
 
@@ -109,12 +123,13 @@ Measured with the release build on an Apple silicon Mac with macOS 27.4, 12 game
 
 | | |
 | --- | --- |
-| Memory after the start (`footprint`) | 22 MB |
-| Memory after a look at most pages, in two languages and two themes | 43 MB |
+| Memory after the start (`footprint`) | 30 MB |
+| Memory with the list of games and their pictures | 37 MB |
+| Memory after a while in most of the new pages | 40 MB |
 | Processor time in 30 idle seconds | 0.00 s |
-| Threads when idle | 3 |
+| Threads when idle | 4 |
 
-There is no timer. Folders are watched by the kernel's events, drives by the workspace's, long lists are made as they come into view, and
+There is no timer. Folders are watched by the kernel's events, drives by the workspace's, long lists and their pictures are made as they come into view, at most 12 MB of pictures are kept in memory, and
 an animation is only there while something goes on. With Reduce Motion on, the drawings stand still.
 
 ## Languages and looks
@@ -128,14 +143,15 @@ an animation is only there while something goes on. With Reduce Motion on, the d
 
 ## Trying things
 
-Each of these is a variable for the app's environment. With the first two it leaves the real files alone.
+Each of these is a variable for the app's environment. With the first two it leaves the real files alone, caches and logs included.
 
 | Variable | What it does |
 | --- | --- |
 | `MAST_APP_SUPPORT` | Another folder instead of `~/Library/Application Support/Mast` |
 | `MAST_APP_VOLUMES` | Another folder instead of `/Volumes` |
 | `MAST_APP_FEED` | Another address for the list of releases |
-| `MAST_APP_SECTION` | The page to begin with: `start`, `games`, `graphics`, `engines`, `toolkit`, `updates` or `settings` |
+| `MAST_APP_PICTURES` | Another address for pictures of games |
+| `MAST_APP_SECTION` | The page to begin with: `start`, `games`, `graphics`, `engines`, `toolkit`, `updates`, `storage` or `settings` |
 | `MAST_APP_PICTURE` | Debug builds only: draws the window into this PNG file without showing it. `MAST_APP_SIZE` and `MAST_APP_SCRIPT` go with it |
 
 One test needs a real certificate and is skipped without `MAST_IDENTITY`: it makes sure that an app of the same team is taken and one
