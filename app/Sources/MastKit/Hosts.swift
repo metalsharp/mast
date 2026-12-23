@@ -32,6 +32,22 @@ public enum Hosts {
         return n > 0 ? String(decoding: path.prefix(Int(n)), as: UTF8.self) : nil
     }
 
+    /// What a process was started with. It is looked through for a program's path and never kept or shown.
+    static func arguments(of id: pid_t) -> [String] {
+        var name = [CTL_KERN, KERN_PROCARGS2, id], size = 0
+        guard sysctl(&name, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctl(&name, 3, &bytes, &size, nil, 0) == 0, size > 4 else { return [] }
+        let count = Int(bytes[0]) | Int(bytes[1]) << 8
+        // The number of arguments, the program's path, zeroes, and then the arguments. The environment comes after them.
+        var rest = bytes[4..<size].drop { $0 != 0 }.drop { $0 == 0 }, words: [String] = []
+        while words.count < count, let end = rest.firstIndex(of: 0) {
+            words.append(String(decoding: rest[..<end], as: UTF8.self))
+            rest = rest[(end + 1)...]
+        }
+        return words
+    }
+
     static func files(of id: pid_t) -> [String]? {
         let size = proc_pidinfo(id, PROC_PIDLISTFDS, 0, nil, 0)
         guard size > 0 else { return nil }

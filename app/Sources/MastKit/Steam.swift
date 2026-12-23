@@ -5,13 +5,34 @@ import Foundation
 
 public struct Game: Sendable, Identifiable, Equatable {
     public enum State: Sendable, Equatable { case installed, updating, missing }
-    /// Steam's number of the game, which stays the same when the game moves to another library.
+    /// Steam's number of the game, which stays the same when the game moves to another library. For any other game a name of the app's.
     public let app: String
     public let name: String
     public let folder: URL
     public let size: Int64
     public let state: State
+    /// Whose it is; `nil` for a game without a store.
+    public var store: Launcher? = .steam
+    /// The store's own name for it, and the program to start, a path from the folder on. Both are for games that aren't Steam's.
+    public var number = ""
+    public var program: String?
+    /// A launcher in Mast installed it, so that launcher knows it.
+    public var byLauncher = false
     public var id: String { folder.path }
+    public var isSteams: Bool { store == .steam }
+}
+
+extension Game {
+    /// One that a launcher in one of Mast's containers installed.
+    public init(_ game: StoreGame) {
+        self.init(app: "\(game.store?.rawValue ?? "own")-\(game.number)", name: game.name, folder: game.folder, size: 0, state: .installed,
+                  store: game.store, number: game.number, program: game.program, byLauncher: true)
+    }
+    /// One that the person added or took over.
+    public init(_ own: OwnGame) {
+        let folder = URL(filePath: own.folder)
+        self.init(app: own.id, name: own.name, folder: folder, size: 0, state: Files.isFolder(folder) ? .installed : .missing, store: own.store, number: own.number, program: own.program)
+    }
 }
 
 public struct SteamLibrary: Sendable, Identifiable, Equatable {
@@ -43,6 +64,11 @@ public struct Steam: Sendable {
         public var watched: [URL] = []
         /// Where Steam itself is installed, whose cache has the games' pictures.
         public var installs: [URL] = []
+        /// The libraries that Steam's own list has. Others are on a drive or were added in the app.
+        public var known: Set<String> = []
+        /// The launchers in Mast, and the games that those but Steam have installed.
+        public var launchers: [Launcher.Installed] = []
+        public var others: [Game] = []
         public init() {}
     }
 
@@ -72,9 +98,14 @@ public struct Steam: Sendable {
                 }
             }
         }
+        found.known = seen
         for folder in added { add(folder, always: true) }
         for folder in onDrives() { add(folder) }
         if Files.isFolder(places.containers) { found.watched.append(places.containers) }
+        found.launchers = Launcher.installed(in: places)
+        for root in Set(found.launchers.filter { $0.launcher != .steam }.map(\.root)).sorted(by: { $0.path < $1.path }) {
+            found.others += Stores.games(in: WindowsRoot(container: root)).map(Game.init)
+        }
         return found
     }
 
@@ -110,6 +141,8 @@ public struct Steam: Sendable {
         public let folder: URL
         /// The folder shows under its own name on the drive, as `F:\SteamLibrary`.
         public let named: Bool
+        /// Its letter is a small one in the list.
+        public var readOnly = false
     }
 
     /// A container's `.mast.grants`: a letter, one tab or two, and the Mac's path. Two mean that the folder has its name on the drive.
@@ -121,7 +154,7 @@ public struct Steam: Sendable {
             guard parts.count >= 2, parts[0].count == 1, let letter = parts[0].uppercased().first else { continue }
             let named = parts[1].isEmpty && parts.count == 3
             let path = named ? parts[2] : line[line.index(line.startIndex, offsetBy: 2)...]
-            if path.hasPrefix("/"), drives[letter] == nil { drives[letter] = Drive(folder: URL(filePath: String(path)), named: named) }
+            if path.hasPrefix("/"), drives[letter] == nil { drives[letter] = Drive(folder: URL(filePath: String(path)), named: named, readOnly: parts[0].first?.isLowercase == true) }
         }
         return drives
     }

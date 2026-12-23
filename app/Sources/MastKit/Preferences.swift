@@ -97,6 +97,20 @@ public struct GameChoice: Sendable, Equatable, Codable {
     }
 }
 
+/// A game that isn't Steam's and that no launcher in Mast installed: the person added it, or took it over from another app.
+public struct OwnGame: Sendable, Equatable, Codable, Identifiable {
+    public var id: String
+    public var name: String
+    public var folder: String
+    /// What starts it, a path from the folder on, or nil for the likeliest.
+    public var program: String?
+    public var store: Launcher?
+    public var number = ""
+    public init(id: String = "own-\(UUID().uuidString.lowercased())", name: String, folder: String, program: String? = nil, store: Launcher? = nil, number: String = "") {
+        self.id = id; self.name = name; self.folder = folder; self.program = program; self.store = store; self.number = number
+    }
+}
+
 public struct Preferences: Sendable, Equatable, Codable {
     public enum Theme: String, Sendable, Codable, CaseIterable { case mast, blue, red }
     public enum Layout: String, Sendable, Codable, CaseIterable { case list, grid }
@@ -109,6 +123,8 @@ public struct Preferences: Sendable, Equatable, Codable {
     /// An engine for the next game alone. It goes when a game has had it.
     public var next: NextGame?
     public var games: [String: GameChoice] = [:]
+    /// Games that aren't Steam's, in the order in which they were added.
+    public var own: [OwnGame] = []
     /// Games that come first, and games that aren't listed, by Steam's number.
     public var favourites: [String] = []
     public var hidden: [String] = []
@@ -141,6 +157,7 @@ public struct Preferences: Sendable, Equatable, Codable {
         get(.more, &more)
         next = try? c.decodeIfPresent(NextGame.self, forKey: .next)
         get(.games, &games)
+        get(.own, &own)
         get(.favourites, &favourites)
         get(.hidden, &hidden)
         get(.showHidden, &showHidden)
@@ -182,6 +199,6 @@ public struct PreferencesFile: Sendable {
 }
 
 extension Preferences {
-    static let names = ["engine", "metalHUD", "rayTracing", "more", "next", "games", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
+    static let names = ["engine", "metalHUD", "rayTracing", "more", "next", "games", "own", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
                         "automaticUpdates", "openingAnimation", "started"]
 }

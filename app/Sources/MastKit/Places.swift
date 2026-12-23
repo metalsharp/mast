@@ -16,15 +16,18 @@ public struct Places: Sendable, Equatable {
     /// Where Apple's D3DMetal keeps shaders for every program that uses it, Mast's or not: a folder with the program's name.
     public let d3dMetal: URL
     public let logs: URL
+    /// The person's folder, where other apps have theirs.
+    public let home: URL
 
-    /// Without the last four they are in `support`, as tests and pictures have them.
-    public init(support: URL, volumes: URL = URL(filePath: "/Volumes"), caches: URL? = nil, metal: URL? = nil, d3dMetal: URL? = nil, logs: URL? = nil) {
+    /// Without the last five they are in `support`, as tests and pictures have them.
+    public init(support: URL, volumes: URL = URL(filePath: "/Volumes"), caches: URL? = nil, metal: URL? = nil, d3dMetal: URL? = nil, logs: URL? = nil, home: URL? = nil) {
         self.support = support
         self.volumes = volumes
         self.caches = caches ?? support.appending(path: "Caches")
         self.metal = metal ?? support.appending(path: "Metal")
         self.d3dMetal = d3dMetal ?? support.appending(path: "d3dm")
         self.logs = logs ?? support.appending(path: "Logs")
+        self.home = home ?? support.appending(path: "Home")
     }
 
     /// MAST_APP_SUPPORT names another folder, for tests and pictures.
@@ -36,7 +39,8 @@ public struct Places: Sendable, Equatable {
         confstr(_CS_DARWIN_USER_CACHE_DIR, &folder, folder.count)
         let own = String(decoding: folder.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         return Places(support: library.appending(path: "Application Support/Mast"), volumes: volumes, caches: library.appending(path: "Caches/Mast"),
-                      metal: URL(filePath: own).appending(path: "Mast"), d3dMetal: URL(filePath: own).appending(path: "d3dm"), logs: library.appending(path: "Logs/Mast"))
+                      metal: URL(filePath: own).appending(path: "Mast"), d3dMetal: URL(filePath: own).appending(path: "d3dm"), logs: library.appending(path: "Logs/Mast"),
+                      home: FileManager.default.homeDirectoryForCurrentUser)
     }
 
     public var settings: URL { support.appending(path: "App/settings.json") }
@@ -50,6 +54,8 @@ public struct Places: Sendable, Equatable {
     public var pictures: URL { caches.appending(path: "App/Pictures") }
     public var ownPictures: URL { support.appending(path: "App/Pictures") }
     public var engines: URL { support.appending(path: "Engines") }
+    /// Games that were taken over from another app and belong to no launcher in Mast.
+    public var games: URL { support.appending(path: "Games") }
     public var toolkit: URL { support.appending(path: "D3DMetal") }
     /// MAST_CONTAINERS names another folder for the core, and so here.
     public var containers: URL {
