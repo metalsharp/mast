@@ -14,6 +14,8 @@ for tool in coreutils findutils gawk gnu-sed grep; do
 done
 export PATH="$(brew --prefix)/bin:$PATH" TARGET=arm64-macos EXPORTS="$crate/exports"
 [ ! -f "$crate/imports" ] || export IMPORTS="$crate/imports"
+# What antt has proved already, under build/ like all that is generated, not in the home folder.
+export ANTT_CACHE_DIR="${ANTT_CACHE_DIR:-$root/build/antt-cache}"
 export ANTT="${ANTT:-$root/build/cargo/release/antt}" JOBS="${JOBS:-4}" WORK="$root/build/$name"
 # The guest's code calls the runtime, which calls the guest's window procedures, which call the runtime again: each
 # entry from C may use 4 MB of a guest thread's stack (32 or 64 MB), not Rattle's default 128 KB.
