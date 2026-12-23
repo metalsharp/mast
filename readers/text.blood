@@ -1,0 +1,191 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// Text between UTF-16 and what programs call code pages: UTF-8, [RFC 3629], and pages of 256 characters whose lower half is
+/// ASCII. Most of what programs convert is ASCII, so 16 characters at a time are looked at and copied while they are that.
+/// UTF-16 is taken and given as bytes, since a program's may be at an odd address.
+namespace readers
+
+/// What isn't text in UTF-8 is this, once for each start of a character that breaks off, as Windows has it.
+const LOST: u32 = 0xFFFD
+/// In an answer beside the count: something was no character, or had none in the page.
+const BAD: u64 = 0x8000000000000000
+
+const LOW: [u8; 16] = [0u8, 255u8, 1u8, 255u8, 2u8, 255u8, 3u8, 255u8, 4u8, 255u8, 5u8, 255u8, 6u8, 255u8, 7u8, 255u8]
+const HIGH: [u8; 16] = [8u8, 255u8, 9u8, 255u8, 10u8, 255u8, 11u8, 255u8, 12u8, 255u8, 13u8, 255u8, 14u8, 255u8, 15u8, 255u8]
+const EVEN: [u8; 16] = [0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+const EVEN_AFTER: [u8; 16] = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8]
+/// The bits that a unit of ASCII lacks.
+const NOT_ASCII: [u8; 16] = [128u8, 255u8, 128u8, 255u8, 128u8, 255u8, 128u8, 255u8, 128u8, 255u8, 128u8, 255u8, 128u8, 255u8, 128u8, 255u8]
+
+@inline
+fn put_unit(mut to: [u8], n: u64, unit: u32) {
+    to[2 * n] = (unit & 0xFF).to_u8()
+    to[2 * n + 1] = (unit >> 8 & 0xFF).to_u8()
+}
+@inline
+fn unit_at(text: [u8], i: u64) -> u32 { if 2 * i + 2 <= text.len { word(text, 2 * i).to_u32() } else { 0 } }
+
+/// The character of UTF-8 at `at`, which is no ASCII: its value, and how many bytes it has. LOST and the bytes that
+/// began one, with 8 more, if it breaks off. The second byte alone decides what is too long, a surrogate, or past the end.
+fn character(text: [u8], at: u64) -> (u32, u64) {
+    let first = text[at].to_u32()
+    let more: u64 = if first >= 0xC2 && first < 0xE0 { 1 } else if first >= 0xE0 && first < 0xF0 { 2 } else if first >= 0xF0 && first < 0xF5 { 3 } else { return (LOST, 9) }
+    let value = first & (0x3Fu32 >> more.to_u32())
+    for i: u64 in 1..more + 1 {
+        let next: u32 = if at + i < text.len { text[at + i].to_u32() } else { 0 }
+        let fits = next & 0xC0 == 0x80 && (i != 1 || !((first == 0xE0 && next < 0xA0) || (first == 0xED && next >= 0xA0) || (first == 0xF0 && next < 0x90) || (first == 0xF4 && next >= 0x90)))
+        if !fits { return (LOST, i + 8) }
+        value = value << 6 | (next & 0x3F)
+    }
+    (value, more + 1)
+}
+
+/// Whether the characters of the page from A0 on have the same number in UTF-16, as in 1252 and 28591.
+fn same_from_a0(page: [u8]) -> bool {
+    if page.len != 256 { return false }
+    for k: u64 in 32..128 { if unit_at(page, k) != 128 + k.to_u32() { return false } }
+    true
+}
+
+/// `text` as UTF-16 into `to`, which has two bytes for each of `text`: how many units, and BAD if not all of it was text.
+/// `page` has the 128 units of the page's upper half; with no byte it is UTF-8, and with another count of them ASCII alone.
+@export("mast_widen") pub fn mast_widen(text: [u8], mut to: [u8], page: [u8]) -> u64 {
+    if to.len / 2 < text.len { return BAD }
+    let low = std.simd.u8x16.from_array(LOW)
+    let high = std.simd.u8x16.from_array(HIGH)
+    let limit = std.simd.u8x16.splat(128u8)
+    let after = std.simd.u8x16.splat(160u8)
+    // Looked at when the first character that isn't ASCII comes.
+    let same = false
+    let looked = false
+    let i: u64 = 0
+    let n: u64 = 0
+    let near: u64 = 0
+    let bad: u64 = 0
+    while i < text.len {
+        while i + 16 <= text.len {
+            // All 16 are written, and those from the first that is no ASCII on are written over.
+            let v = std.simd.u8x16.load_slice(text, i)
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, low), mut to, 2 * n)
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, high), mut to, 2 * n + 16)
+            let others = (v >= limit).bitmask()
+            if others != 0 && !looked { same = same_from_a0(page); looked = true }
+            if same { others = others & (after > v).bitmask() }
+            if others != 0 {
+                let plain = others.trailing_zeros().to_u64()
+                i += plain
+                n += plain
+                near = if plain < 8 { i + 32 } else { i }
+                break
+            }
+            i += 16
+            n += 16
+        }
+        // What isn't ASCII one by one, and then the quick way again, but where such characters are close to one another only
+        // after a while. The last few go one by one too.
+        while i < text.len {
+            let c = text[i].to_u32()
+            if c < 0x80 || (same && c >= 0xA0) {
+                if i >= near && i + 16 <= text.len { break }
+                put_unit(mut to, n, c)
+                i += 1
+                n += 1
+                continue
+            }
+            if page.len == 0 {
+                let (value, size) = character(text, i)
+                if size > 8 { bad = BAD }
+                i += size & 7
+                if value >= 0x10000 {
+                    put_unit(mut to, n, 0xD800u32 + (value - 0x10000 >> 10))
+                    put_unit(mut to, n + 1, 0xDC00u32 + (value - 0x10000 & 0x3FF))
+                    n += 2
+                } else { put_unit(mut to, n, value); n += 1 }
+                continue
+            }
+            if page.len == 256 { put_unit(mut to, n, unit_at(page, c.to_u64() - 128)) } else { put_unit(mut to, n, 63); bad = BAD }
+            i += 1
+            n += 1
+        }
+    }
+    n | bad
+}
+
+/// The place in the page's upper half that has the unit, or 128.
+fn place_in(page: [u8], unit: u32) -> u64 {
+    if page.len != 256 { return 128 }
+    let wanted = std.simd.u16x16.splat(unit.to_u16())
+    let k: u64 = 0
+    while k < 128 {
+        let found = (std.simd.u16x16.load(page, 2 * k) == wanted).bitmask()
+        if found != 0 { return k + found.trailing_zeros().to_u64() }
+        k += 16
+    }
+    128
+}
+
+/// The UTF-16 in `text` in the page into `to`, which has three bytes for each unit: how many bytes, and BAD if something had
+/// no character there. `other` stands for that in a page, and U+FFFD in UTF-8.
+@export("mast_narrow") pub fn mast_narrow(text: [u8], mut to: [u8], page: [u8], other: u32) -> u64 {
+    let units = text.len / 2
+    if to.len / 3 < units { return BAD }
+    let even = std.simd.u8x16.from_array(EVEN)
+    let after = std.simd.u8x16.from_array(EVEN_AFTER)
+    let not_ascii = std.simd.u8x16.from_array(NOT_ASCII)
+    let none = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0
+    let n: u64 = 0
+    let near: u64 = 0
+    let bad: u64 = 0
+    while i < units {
+        while i + 16 <= units {
+            let a = std.simd.u8x16.load_slice(text, 2 * i)
+            let b = std.simd.u8x16.load_slice(text, 2 * i + 16)
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(a, even) | std.simd.u8x16.swizzle(b, after), mut to, n)
+            if (((a | b) & not_ascii) != none).bitmask() != 0 {
+                let first = ((a & not_ascii) != none).bitmask()
+                let plain = if first != 0 { first.trailing_zeros().to_u64() / 2 } else { 8 + ((b & not_ascii) != none).bitmask().trailing_zeros().to_u64() / 2 }
+                i += plain
+                n += plain
+                near = if plain < 8 { i + 32 } else { i }
+                break
+            }
+            i += 16
+            n += 16
+        }
+        while i < units {
+            let c = unit_at(text, i)
+            if c < 0x80 && i >= near && i + 16 <= units { break }
+            i += 1
+            if c < 0x80 { to[n] = c.to_u8(); n += 1; continue }
+            if page.len != 0 {
+                let k = place_in(page, c)
+                if k == 128 { bad = BAD; to[n] = (other & 0xFF).to_u8() } else { to[n] = (128 + k).to_u8() }
+                n += 1
+                continue
+            }
+            if c < 0x800 { to[n] = (0xC0u32 | c >> 6).to_u8(); to[n + 1] = (0x80u32 | (c & 63)).to_u8(); n += 2; continue }
+            if c & 0xF800 == 0xD800 {
+                let d = unit_at(text, i)
+                if c < 0xDC00 && d & 0xFC00 == 0xDC00 {
+                    let v = 0x10000u32 + ((c & 0x3FF) << 10) + (d & 0x3FF)
+                    i += 1
+                    to[n] = (0xF0u32 | v >> 18).to_u8()
+                    to[n + 1] = (0x80u32 | (v >> 12 & 63)).to_u8()
+                    to[n + 2] = (0x80u32 | (v >> 6 & 63)).to_u8()
+                    to[n + 3] = (0x80u32 | (v & 63)).to_u8()
+                    n += 4
+                    continue
+                }
+                bad = BAD
+                c = LOST
+            }
+            to[n] = (0xE0u32 | c >> 12).to_u8()
+            to[n + 1] = (0x80u32 | (c >> 6 & 63)).to_u8()
+            to[n + 2] = (0x80u32 | (c & 63)).to_u8()
+            n += 3
+        }
+    }
+    n | bad
+}

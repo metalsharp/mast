@@ -61,11 +61,13 @@ Lrun:
     ldr x1, [x19, #THREAD_GATE]
     bl _x86_run
     mov x20, x0
-    // Out of guest code already while it waits for the lock: whoever stops the threads need not wait until this one gets it,
-    // among all that want it, and it does nothing before it has it.
+    // 2: it runs no guest code while it waits for the lock. Whoever drops translated code need not wait until this one gets it,
+    // among all that want it. To one that asks for its registers it is still on its way: what it stopped for is in them.
+    mov x9, #2
     add x10, x19, #THREAD_IN_GUEST
-    stlr xzr, [x10]
+    stlr x9, [x10]
     bl _mast_runtime_lock
+    str xzr, [x19, #THREAD_IN_GUEST]
     mov x0, x20
     cmp x0, #STOP_SYSCALL
     b.ne Lstopped
@@ -405,10 +407,12 @@ _mast_direct:
     str x10, [x19, #0x58]
 2:
 Llocked:
-    // As above. All of the thread's registers are there.
+    // As above.
+    mov x9, #2
     add x10, x19, #THREAD_IN_GUEST
-    stlr xzr, [x10]
+    stlr x9, [x10]
     bl _mast_runtime_lock
+    str xzr, [x19, #THREAD_IN_GUEST]
     ldr w22, [x19, #RAX]
     str x22, [x19, #THREAD_EXPORT]
     ldr x9, [x19, #THREAD_PROCESS]

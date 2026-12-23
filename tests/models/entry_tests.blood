@@ -1,0 +1,79 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// The table of translations, cpu/src/jit.rt: a thread looks an address up while another, with the lock, drops what a place has
+/// and puts another address there. A place is the address and where its code is. Translated code looks with `load_pair`, and
+/// `lookup` with `host::entry_code`: both words at once, as `insert` writes them.
+///
+/// The writer changes one place between two addresses. The reader wants the first, and may only be given code of the first.
+namespace models
+
+@derive(Copy)
+enum Way { Pair, Apart, Checked }
+@derive(Copy)
+struct Looks { way: Way = .Pair }
+
+@derive(Eq, Hash, Show, Copy)
+struct Place {
+    /// The address, 1 or 2, or 0 if it was dropped, and its code: the address times 16 and a number that is another each time.
+    address: u8,
+    code: u8,
+    changes: u8,
+    /// How far the reader is, what it has read, and what it was given: 0 is nothing yet, 255 that the address isn't there.
+    step: u8,
+    seen: u8,
+    given: u8,
+}
+@derive(Copy, Eq, Hash)
+enum Move { Drop, Put, Read }
+
+impl verify.Model<Place, Move> for Looks {
+    fn init(_m: Self, mut out: Vec<Place>) { out.push(Place { address: 1, code: 16, changes: 0, step: 0, seen: 0, given: 0 }) }
+    fn actions(_m: Self, _s: Place, mut out: Vec<Move>) { out.push(.Drop); out.push(.Put); out.push(.Read) }
+    fn step(m: Self, s: Place, a: Move) -> Option<Place> {
+        let n = s
+        match a {
+            // Only the address goes; the code stays until the place has another.
+            .Drop => { if n.address == 0 || n.changes == 3 { return .None }; n.address = 0 }
+            .Put => {
+                if n.address != 0 { return .None }
+                n.changes += 1
+                n.address = if n.code / 16 == 1 { 2 } else { 1 }
+                n.code = n.address * 16 + n.changes
+            }
+            .Read => {
+                if n.given != 0 { return .None }
+                match (m.way, n.step) {
+                    (.Pair, _) => { n.given = if n.address == 1 { n.code } else { 255 } }
+                    (_, 0) => { if n.address == 1 { n.step = 1 } else { n.given = 255 } }
+                    (.Apart, _) => { n.given = n.code }
+                    (.Checked, 1) => { n.seen = n.code; n.step = 2 }
+                    (.Checked, _) => { n.given = if n.address == 1 { n.seen } else { 255 } }
+                }
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Place, mut broken: Vec<verify.FailureId>) {
+        if s.given != 0 && s.given != 255 && s.given / 16 != 1 { broken.push(verify.FailureId.invariant("entry", .Custom("another address's code"))) }
+    }
+}
+impl verify.Named<Move> for Looks {
+    fn action_name(_m: Self, a: Move) -> str { match a { .Drop => "drop", .Put => "put", .Read => "read" } }
+}
+
+fn entries(m: Looks) -> verify.Proof<Move> {
+    let sp = verify.spec<Looks, Place, Move>(m)
+    sp.try_explore(name: "entry").verdict
+}
+
+test "a place of the table gives an address its own code" {
+    entries(Looks {}).assert_proved()
+}
+
+test "both words have to be read at once" {
+    verify.assert_all_break([
+        verify.breaks("the address, then the code", entries(Looks { way: .Apart }), .{}),
+        verify.breaks("the address again after that", entries(Looks { way: .Checked }), .{}),
+    ])
+}

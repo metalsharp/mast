@@ -455,6 +455,14 @@ _x86_host_writable:
 _x86_host_copy:
     b _memcpy
 
+// x86_host_entry_code(at, key): one load of 16 bytes, which nothing can come between.
+.globl _x86_host_entry_code
+_x86_host_entry_code:
+    ldp x2, x3, [x0]
+    cmp x2, x1
+    csel x0, x3, xzr, eq
+    ret
+
 .globl _x86_host_digest
 _x86_host_digest:
     b _CC_SHA256
