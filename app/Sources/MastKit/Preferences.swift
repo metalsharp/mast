@@ -55,35 +55,49 @@ public struct GameChoice: Sendable, Equatable, Codable {
     public var engine: Engine?
     public var metalHUD: Bool?
     public var rayTracing: Bool?
+    public var more = More()
     /// Where the game was last. Its drive may be away while the choices are written.
     public var folder: String?
 
-    public init(engine: Engine? = nil, metalHUD: Bool? = nil, rayTracing: Bool? = nil, folder: String? = nil) {
+    public init(engine: Engine? = nil, metalHUD: Bool? = nil, rayTracing: Bool? = nil, more: More = More(), folder: String? = nil) {
         self.engine = engine
         self.metalHUD = metalHUD
         self.rayTracing = rayTracing
+        self.more = more
         self.folder = folder
     }
 
-    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil }
+    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         engine = try? c.decodeIfPresent(Engine.self, forKey: .engine)
         metalHUD = try? c.decodeIfPresent(Bool.self, forKey: .metalHUD)
         rayTracing = try? c.decodeIfPresent(Bool.self, forKey: .rayTracing)
+        more = (try? c.decodeIfPresent(More.self, forKey: .more)) ?? More()
         folder = try? c.decodeIfPresent(String.self, forKey: .folder)
     }
 }
 
 public struct Preferences: Sendable, Equatable, Codable {
     public enum Theme: String, Sendable, Codable, CaseIterable { case mast, blue, red }
+    public enum Layout: String, Sendable, Codable, CaseIterable { case list, grid }
     public enum Appearance: String, Sendable, Codable, CaseIterable { case system, light, dark }
 
     public var engine: Engine = .mullion
     public var metalHUD = false
     public var rayTracing = false
+    public var more = More()
+    /// An engine for the next game alone. It goes when a game has had it.
+    public var next: NextGame?
     public var games: [String: GameChoice] = [:]
+    /// Games that come first, and games that aren't listed, by Steam's number.
+    public var favourites: [String] = []
+    public var hidden: [String] = []
+    public var showHidden = false
+    public var layout: Layout = .list
+    /// Whether pictures that aren't on this Mac are loaded from Steam's public addresses.
+    public var loadPictures = true
     public var libraries: [String] = []
     /// The libraries that were there last, for the same reason as a game's folder.
     public var knownLibraries: [String] = []
@@ -106,7 +120,14 @@ public struct Preferences: Sendable, Equatable, Codable {
         get(.engine, &engine)
         get(.metalHUD, &metalHUD)
         get(.rayTracing, &rayTracing)
+        get(.more, &more)
+        next = try? c.decodeIfPresent(NextGame.self, forKey: .next)
         get(.games, &games)
+        get(.favourites, &favourites)
+        get(.hidden, &hidden)
+        get(.showHidden, &showHidden)
+        get(.layout, &layout)
+        get(.loadPictures, &loadPictures)
         get(.libraries, &libraries)
         get(.knownLibraries, &knownLibraries)
         get(.theme, &theme)
@@ -143,6 +164,6 @@ public struct PreferencesFile: Sendable {
 }
 
 extension Preferences {
-    static let names = ["engine", "metalHUD", "rayTracing", "games", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
+    static let names = ["engine", "metalHUD", "rayTracing", "more", "next", "games", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
                         "automaticUpdates", "openingAnimation", "started"]
 }

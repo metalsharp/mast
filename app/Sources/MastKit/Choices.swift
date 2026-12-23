@@ -8,33 +8,59 @@ public enum Choices {
     public static let hud = "MTL_HUD_ENABLED"
     public static let rayTracing = "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING"
 
-    public static func file(for settings: Preferences) -> LineFile {
+    public static func file(for settings: Preferences, logs: URL) -> LineFile {
         var lines = [LineFile.Line("choices", "1")]
         for library in settings.knownLibraries where canName(library) { lines.append(.init("library", library + "/steamapps/common")) }
+        func set(_ all: [String: String]) { for (name, value) in all.sorted(by: { $0.key < $1.key }) { lines.append(.init("set", "\(name)=\(value)")) } }
+        let general = variables(settings, nil, logs: logs)
         lines.append(.init("game"))
         lines.append(.init("bridges", settings.engine.bridges))
-        lines.append(.init("set", "\(hud)=\(settings.metalHUD ? 1 : 0)"))
-        lines.append(.init("set", "\(rayTracing)=\(settings.rayTracing ? 1 : 0)"))
+        set(general)
         for (_, choice) in settings.games.sorted(by: { $0.key < $1.key }) {
             guard !choice.isEmpty, let folder = choice.folder, canName(folder) else { continue }
             lines.append(.init("game", folder))
             if let engine = choice.engine { lines.append(.init("bridges", engine.bridges)) }
-            if let on = choice.metalHUD { lines.append(.init("set", "\(hud)=\(on ? 1 : 0)")) }
-            if let on = choice.rayTracing { lines.append(.init("set", "\(rayTracing)=\(on ? 1 : 0)")) }
+            // Only what is other than for all games: this file is written anew whenever something is chosen.
+            let own = variables(settings, choice, logs: logs)
+            set(own.filter { general[$0.key] != $0.value })
+            for name in general.keys.sorted() where own[name] == nil { lines.append(.init("unset", name)) }
+        }
+        if let next = settings.next {
+            lines.append(.init("next", String(next.number)))
+            lines.append(.init("bridges", next.engine.bridges))
         }
         return LineFile(lines)
+    }
+
+    /// The variables of all games, or of one.
+    static func variables(_ settings: Preferences, _ choice: GameChoice?, logs: URL) -> [String: String] {
+        let more = choice?.more.over(settings.more) ?? settings.more
+        let switches = [hud: choice?.metalHUD ?? settings.metalHUD, rayTracing: choice?.rayTracing ?? settings.rayTracing].mapValues { $0 ? "1" : "0" }
+        // A variable that the person typed says more than a switch.
+        return more.environment(logs: logs).merging(switches) { typed, _ in typed }
     }
 
     static func canName(_ path: String) -> Bool { path.hasPrefix("/") && path != "/" && LineFile.canHold(path) }
 
     /// Writes the file if it says something else by now.
     public static func write(_ settings: Preferences, to places: Places) throws {
-        try Files.write(Data(file(for: settings).text.utf8), to: places.choices)
+        try Files.write(Data(file(for: settings, logs: places.logs).text.utf8), to: places.choices)
     }
 
-    /// The same choice as an environment, for a program that the app itself starts.
-    public static func environment(for settings: Preferences) -> [String: String] {
-        ["MAST_BRIDGES": settings.engine.bridges, hud: settings.metalHUD ? "1" : "0", rayTracing: settings.rayTracing ? "1" : "0"]
+    /// The same choice as an environment, for a program that the app itself starts: the next game's, that of the game whose folder it is
+    /// in, or that of all games.
+    public static func environment(for settings: Preferences, program: URL, logs: URL) -> [String: String] {
+        let path = Files.real(program).path
+        let own = settings.games.values.filter { choice in choice.folder.map { path.hasPrefix(Files.real(URL(filePath: $0)).path + "/") } ?? false }
+            .max { ($0.folder?.count ?? 0) < ($1.folder?.count ?? 0) }
+        let engine = settings.next?.engine ?? own?.engine ?? settings.engine
+        return variables(settings, own, logs: logs).merging(["MAST_BRIDGES": engine.bridges]) { _, bridges in bridges }
+    }
+
+    /// The number of the choice for one game that a game has had, by the core's `next-used.conf`.
+    public static func used(_ url: URL) -> Int64? {
+        guard let file = LineFile(contentsOf: url), file.first("next-used") == "1" else { return nil }
+        return file.first("number").flatMap { Int64($0) }
     }
 
     /// Takes what was found into the settings: where each game with a choice is, and which libraries there are. A library whose drive

@@ -1,0 +1,62 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import Darwin
+import Foundation
+
+/// The processes that run Windows programs now. Asked for when a person wants something of them, never by a timer.
+public enum Hosts {
+    public struct Host: Sendable, Equatable {
+        public let id: pid_t
+        /// It is the one for games, see `image::is_game`.
+        public let game: Bool
+        /// The files that it has open, or nil if macOS doesn't say.
+        public let files: [String]?
+        public init(id: pid_t, game: Bool, files: [String]?) { self.id = id; self.game = game; self.files = files }
+    }
+
+    /// Which program one runs isn't in its arguments: a process that a program starts has those of the first. So it is told by the
+    /// caches that it has open.
+    public static func running() -> [Host] {
+        var ids = [pid_t](repeating: 0, count: 8192)
+        let count = Int(proc_listallpids(&ids, Int32(ids.count * MemoryLayout<pid_t>.size)))
+        return ids.prefix(max(count, 0)).filter { $0 > 0 }.compactMap { id in
+            guard let path = path(of: id), path.contains("/Helpers/mast-host") else { return nil }
+            return Host(id: id, game: path.contains("/mast-host-game.app/"), files: files(of: id))
+        }
+    }
+
+    static func path(of id: pid_t) -> String? {
+        var path = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let n = proc_pidpath(id, &path, UInt32(path.count))
+        return n > 0 ? String(decoding: path.prefix(Int(n)), as: UTF8.self) : nil
+    }
+
+    static func files(of id: pid_t) -> [String]? {
+        let size = proc_pidinfo(id, PROC_PIDLISTFDS, 0, nil, 0)
+        guard size > 0 else { return nil }
+        // Some more, as it may open others meanwhile.
+        var all = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.stride + 64)
+        let got = proc_pidinfo(id, PROC_PIDLISTFDS, 0, &all, Int32(all.count * MemoryLayout<proc_fdinfo>.stride))
+        guard got > 0 else { return nil }
+        return all.prefix(Int(got) / MemoryLayout<proc_fdinfo>.stride).filter { $0.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) }.compactMap { one in
+            var info = vnode_fdinfowithpath()
+            let n = proc_pidfdinfo(id, one.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, Int32(MemoryLayout<vnode_fdinfowithpath>.size))
+            guard n > 0 else { return nil }
+            let path = withUnsafeBytes(of: &info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            return path.isEmpty ? nil : path
+        }
+    }
+
+    /// Ends the Windows programs of one framework: asks first, and after two seconds ends what is left. Says how many there were.
+    public static func stop(in framework: URL) -> Int {
+        let start = Files.real(framework).path + "/"
+        // The path is asked for again before each signal, as a number can belong to another process by then.
+        func ours(_ id: pid_t) -> Bool { path(of: id).map { $0.hasPrefix(start) && $0.contains("/Helpers/mast-host") } ?? false }
+        let ids = running().map(\.id).filter(ours)
+        for id in ids where ours(id) { kill(id, SIGTERM) }
+        for _ in 0..<20 where ids.contains(where: ours) { usleep(100_000) }
+        for id in ids where ours(id) { kill(id, SIGKILL) }
+        return ids.count
+    }
+}

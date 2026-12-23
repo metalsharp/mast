@@ -19,7 +19,7 @@ import Testing
 
     @Test func everyValueIsWrittenByName() throws {
         var s = Preferences()
-        s.language = "de"; s.framework = "/f"
+        s.language = "de"; s.framework = "/f"; s.next = NextGame(engine: .dxvk, number: 1)
         let keys = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as? [String: Any]).keys
         #expect(Set(keys) == Set(Preferences.names))
     }
@@ -45,6 +45,7 @@ import Testing
 }
 
 @Suite struct ChoicesTests {
+    static let logs = URL(filePath: "/logs")
     @Test func writesTheFormatOfTheCore() throws {
         var s = Preferences()
         s.engine = .dxvk; s.metalHUD = true
@@ -62,11 +63,63 @@ import Testing
             bridges user/mine
 
             """
-        #expect(Choices.file(for: s).text == expected)
-        #expect(LineFile(text: expected) == Choices.file(for: s))
+        #expect(Choices.file(for: s, logs: Self.logs).text == expected)
+        #expect(LineFile(text: expected) == Choices.file(for: s, logs: Self.logs))
         let stand = try Stand()
         try Choices.write(s, to: stand.places)
         #expect(LineFile(contentsOf: stand.places.choices)?.first("bridges") == "DXVK,MetalVulkan")
+    }
+
+    @Test func theNextGameThenTheGameThenAll() throws {
+        let stand = try Stand(), folder = try stand.folder("lib/A Game")
+        var s = Preferences()
+        s.engine = .dxvk; s.more.frameLimit = 60; s.more.reflex = .boost; s.more.variables = ["MULLION_ASYNC_PSO": "1"]
+        var own = GameChoice(engine: .d3dMetal, folder: folder.path)
+        own.more.frameLimit = 0; own.more.metalFX = 1.5; own.more.variables = ["MTL_HUD_ENABLED": "1", "DXVK_CONFIG": "d3d9.shaderModel=3"]
+        s.games["1"] = own
+        s.next = NextGame(engine: .mullion, number: 42)
+        #expect(Choices.file(for: s, logs: Self.logs).text == """
+            choices 1
+            game
+            bridges DXVK,MetalVulkan
+            set DXVK_CONFIG=dxvk.maxFrameRate=60
+            set METALSHARP_REFLEX=2
+            set MTL_HUD_ENABLED=0
+            set MULLION_ASYNC_PSO=1
+            set MULLION_CONFIG=d3d11.preferredMaxFrameRate=60;d3d12.preferredMaxFrameRate=60
+            set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=0
+            set VKD3D_FRAME_RATE=60
+            set WINEMETALGL_MAX_FRAME_RATE=60
+            game \(folder.path)
+            bridges D3DMetal
+            set DXVK_CONFIG=d3d11.metalSpatialUpscale=True;d3d9.shaderModel=3
+            set MTL_HUD_ENABLED=1
+            set MULLION_CONFIG=d3d11.metalSpatialUpscaleFactor=1.5
+            set MULLION_METALFX_SPATIAL_SWAPCHAIN=1
+            set VKD3D_METALFX_SPATIAL=1
+            set WINEMETALGL_METALFX=1.5
+            unset VKD3D_FRAME_RATE
+            unset WINEMETALGL_MAX_FRAME_RATE
+            next 42
+            bridges Mullion
+
+            """)
+        let inside = try stand.file("lib/A Game/bin/game.exe", "x"), outside = try stand.file("lib/A Game 2/game.exe", "x")
+        #expect(Choices.environment(for: s, program: inside, logs: Self.logs)["MAST_BRIDGES"] == "Mullion")
+        s.next = nil
+        #expect(Choices.environment(for: s, program: inside, logs: Self.logs)["MAST_BRIDGES"] == "D3DMetal")
+        #expect(Choices.environment(for: s, program: outside, logs: Self.logs)["MAST_BRIDGES"] == "DXVK,MetalVulkan")
+        try stand.file("Support/next-used.conf", "next-used 1\nnumber 42\nprogram /x\n")
+        #expect(Choices.used(stand.places.nextUsed) == 42)
+    }
+
+    @Test func takesOnlyTheEnginesVariables() throws {
+        #expect(More.variable(" MULLION_CONFIG=\"a = 1; b = 2\"").map { "\($0.name)|\($0.value)" } == "MULLION_CONFIG|a = 1; b = 2")
+        for bad in ["DYLD_INSERT_LIBRARIES=/x", "PATH=/x", "MULLION_=1", "MULLION_a b=1", "DXVK_HUD", "MULLION_X=a\nset DYLD_X=1", "MAST_BRIDGES=x", "=1"] { #expect(More.variable(bad) == nil) }
+        let read = try JSONDecoder().decode(More.self, from: Data(#"{"frameLimit": -4, "metalFX": 99, "reflex": "x", "saver": true, "variables": {"DYLD_X": "1", "DXVK_HUD": "fps"}}"#.utf8))
+        var expected = More()
+        expected.saver = true; expected.variables = ["DXVK_HUD": "fps"]
+        #expect(read == expected)
     }
 
     @Test func remembersGamesWhoseDriveIsAway() throws {
@@ -110,10 +163,13 @@ import Testing
         #expect(Framework.find(named: nil, app: stand.root.appending(path: "F/app/Mast.app"))?.folder.lastPathComponent == "mast.framework")
         var s = Preferences()
         s.engine = .d3dMetal; s.metalHUD = true
-        let program = stand.root.appending(path: "a game.exe"), process = new.process(for: program, settings: s)
+        let program = stand.root.appending(path: "a game.exe"), process = new.process(for: program, settings: s, places: stand.places)
         try process.run()
         process.waitUntilExit()
-        #expect(try String(contentsOf: URL(filePath: program.path + ".log"), encoding: .utf8) == "D3DMetal 1 \(program.path)\n")
+        #expect(try String(contentsOf: URL(filePath: program.path + ".log"), encoding: .utf8) == "  \(program.path)\n", "a framework that reads the choices gets no variables")
+        // One that can't read the choices gets them as variables.
+        let first = old.process(for: program, settings: s, places: stand.places, container: "0123")
+        #expect(first.environment?["MAST_BRIDGES"] == "D3DMetal" && first.environment?["MTL_HUD_ENABLED"] == "1" && first.arguments == ["run", "--container", "0123", program.path])
     }
 }
 

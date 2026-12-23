@@ -46,11 +46,13 @@ public struct Framework: Sendable, Equatable {
 
     /// How a program is started with a choice. The variables are the command's own, which all that it starts gets; `--env` would
     /// give them to the Windows program, where the engines don't look.
-    public func process(for program: URL, settings: Preferences, environment: [String: String] = ProcessInfo.processInfo.environment) -> Process {
+    public func process(for program: URL, settings: Preferences, places: Places, container: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) -> Process {
         let process = Process()
         process.executableURL = command
-        process.arguments = ["run", program.path]
-        process.environment = environment.merging(Choices.environment(for: settings)) { _, new in new }
+        process.arguments = ["run"] + (container.map { ["--container", $0] } ?? []) + [program.path]
+        process.environment = environment
+        // A framework that reads the choices finds them itself, also for the games that this program starts, as Steam does.
+        if !readsChoices { process.environment = environment.merging(Choices.environment(for: settings, program: program, logs: places.logs)) { _, new in new } }
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

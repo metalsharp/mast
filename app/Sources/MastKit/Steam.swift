@@ -41,6 +41,8 @@ public struct Steam: Sendable {
         public var libraries: [SteamLibrary] = []
         /// The folders whose changes can change this answer.
         public var watched: [URL] = []
+        /// Where Steam itself is installed, whose cache has the games' pictures.
+        public var installs: [URL] = []
         public init() {}
     }
 
@@ -61,6 +63,7 @@ public struct Steam: Sendable {
                 guard Files.isFolder(steam) else { continue }
                 add(steam, always: true)
                 found.watched.append(steam)
+                found.installs.append(steam)
                 let drives = Self.drives(ofContainer: root)
                 for list in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
                     for path in Self.folders(inList: steam.appending(path: list)) {
