@@ -13,7 +13,6 @@ UnhandledExceptionFilter i32(ptr) partial
 
 module k_base debugapi
 IsDebuggerPresent bool() implemented
-CheckRemoteDebuggerPresent bool(handle,ptr) implemented
 OutputDebugStringW void(wstr) implemented
 OutputDebugStringA void(str) implemented
 
@@ -978,8 +977,6 @@ Wow64RevertWow64FsRedirection bool(ptr) implemented wow64apiset
 Wow64EnableWow64FsRedirection u8(u8) implemented winbase
 GetSystemWow64DirectoryW u32(ptr,u32) implemented wow64apiset
 GetSystemWow64DirectoryA u32(ptr,u32) implemented wow64apiset
-Wow64GetThreadContext bool(handle,ptr) partial wow64apiset
-Wow64SetThreadContext bool(handle,ptr) partial wow64apiset
 Wow64SuspendThread u32(handle) implemented wow64apiset
 GetThreadSelectorEntry bool(handle,u32,ptr) partial winbase
 Wow64GetThreadSelectorEntry bool(handle,u32,ptr) partial winbase
@@ -1028,13 +1025,6 @@ WerRegisterAppLocalDump u32(wstr) partial werapi
 WerUnregisterAppLocalDump u32() partial werapi
 WerSetFlags u32(u32) partial werapi
 WerGetFlags u32(handle,ptr) implemented werapi
-WaitForDebugEvent bool(ptr,u32) partial debugapi
-WaitForDebugEventEx bool(ptr,u32) partial debugapi
-ContinueDebugEvent bool(u32,u32,u32) partial debugapi
-DebugActiveProcess bool(u32) partial debugapi
-DebugActiveProcessStop bool(u32) partial debugapi
-DebugSetProcessKillOnExit bool(bool) partial winbase
-DebugBreakProcess bool(handle) partial winbase
 FatalExit void(i32) implemented winbase
 FatalAppExitW void(u32,wstr) implemented errhandlingapi
 FatalAppExitA void(u32,str) implemented errhandlingapi
@@ -1661,3 +1651,16 @@ CreatePseudoConsole i32(u32,handle,handle,u32,ptr) implemented
 ResizePseudoConsole i32(ptr,u32) implemented
 ReleasePseudoConsole i32(ptr) implemented
 ClosePseudoConsole void(ptr) implemented
+module debug debugapi
+CheckRemoteDebuggerPresent bool(handle,ptr) implemented
+WaitForDebugEvent bool(ptr,u32) implemented
+WaitForDebugEventEx bool(ptr,u32) implemented
+ContinueDebugEvent bool(u32,u32,u32) implemented
+DebugActiveProcess bool(u32) implemented
+DebugActiveProcessStop bool(u32) implemented
+module debug winbase
+DebugSetProcessKillOnExit bool(bool) implemented
+DebugBreakProcess bool(handle) implemented
+module thread_api wow64apiset
+Wow64GetThreadContext bool(handle,ptr) implemented
+Wow64SetThreadContext bool(handle,ptr) implemented

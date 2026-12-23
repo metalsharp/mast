@@ -161,7 +161,7 @@ One Windows process is one Mac process.
 | **Child processes** | Get their program, environment, handles and start data through a pipe. Other kinds, such as documents and links, go to the Mac | ● |
 | **Between processes** | Named objects, pipes, sections, windows, memory of another process, remote threads, jobs. Named sections of some kinds are missing | ◐ |
 | **Exceptions** | Found by the program's own tables, with exact registers. C++ exceptions of Visual C++ 2005 to 2022 | ● |
-| **Debugging by a program** | `WaitForDebugEvent` and its kin fail for now | ○ |
+| **Debugging by a program** | [Events, breakpoints, steps, attaching](m6.md#debugging-by-programs), 64-bit and 32-bit. No breakpoints in debug registers | ● |
 
 ### Address space
 
@@ -317,7 +317,7 @@ through one interface, `Sys`, so tests can run it on a Mac that isn't there: wit
 | **Notification area, taskbar** | Menu bar and Dock | ● |
 | **Several displays, scales, full screen** | As the program asks, while the Mac's display keeps its mode | ● |
 | **Input methods** | Type into programs. Programs can't draw the composition themselves | ◐ |
-| **Printing** | Says that there are no printers | ○ |
+| **Printing** | [The Mac's printers and panels](m6.md#printing), pages as pictures. Not yet tried with a real printer | ◐ |
 | **Dark mode, sleep and wake** | Not told to programs | ○ |
 | **VoiceOver, by UI Automation** | Providers are taken, and nothing asks them | ○ |
 
@@ -539,7 +539,7 @@ There is no Windows PC in the project, by the owner's decision, so nothing was c
 | [M3](m3.md) | Threads, processes, code on disk, speed | Node.js, LuaJIT and PyPy under stress; budgets measured | ● 21 December 2026 |
 | [M4](m4.md) | Tier 1, panels, Mac apps, C++ exceptions | Notepad++, PuTTY and 7-Zip open, edit and save from Finder | ● 21 December 2026 |
 | [M5](m5.md) | Tier 2, bridges, sound, controllers, [32-bit](m5-32bit.md), launchers, media, Mono | A Direct3D 11 game renders, plays sound and takes a controller; Steam's 32-bit installer runs through | ◐ In progress |
-| M6 | Rest of Tier 3, ARM64 images, printing, debugging by programs | Installers and launchers of the corpus complete, and their programs are Mac apps | ○ |
+| [M6](m6.md) | Rest of Tier 3, ARM64 images, printing, debugging by programs | Installers and launchers of the corpus complete, and their programs are Mac apps | ◐ In progress |
 | M7 | Tier 4, sandbox, record and replay, fuzzing that never stops, notarised release | The corpus starts with no setup on a clean Mac | ○ |
 
 ### M5 today
@@ -580,7 +580,7 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 
 | What | When |
 | --- | --- |
-| ARM64 programs, printing, debugging by programs | M6 |
+| ARM64 programs | M6 |
 | WinRT's own classes, WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
 | Sandbox as the default, network switch, question before a first start, signer's name | M7 |
 | Record and replay, traces in files, crash reports, debug server | M7 |

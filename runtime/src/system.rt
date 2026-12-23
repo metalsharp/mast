@@ -277,44 +277,44 @@ pub fn QueryThreadCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
 
 // The modules of a process, as psapi lists them.
 
-/// Of another process, its program alone, which is the first of its modules and what programs look for: where it is, its size
-/// and its entry. None if `h` is this process, or none that can be asked.
-fn others_program<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
+/// The modules of another process, see `door::modules`. None if `h` is this process, or none that can be asked. A 32-bit
+/// program is told only of those that it can name.
+fn others_modules<S: Sys>(s: &S, h: u64) -> Option<(u64, u64)> {
     if this_process(s, h) != Err(ACCESS_DENIED) { return None; }
     let Ok(p) = crate::door::process(s, h) else { return None; };
     if p == 0 { return None; }
-    let (peb, small) = crate::door::any_peb(s, p);
-    if peb == 0 && small == 0 { return None; }
-    let place = scratch(s, 8);
-    let get = |from: u64, size: u64| -> u64 {
-        poke(place, 0);
-        if crate::door::read(s, p, from, place, size).1 != 0 { 0 } else { peek(place) }
-    };
-    let base = if small != 0 { get(small + 8, 4) } else { get(peb + 16, 8) };
-    let nt = if base == 0 { 0 } else { base + get(base + 60, 4) };
-    let (entry, size) = if nt == 0 { (0, 0) } else { (get(nt + 40, 4), get(nt + 80, 4)) };
-    if size == 0 { None } else { Some((base, size, if entry == 0 { 0 } else { base + entry })) }
+    match crate::door::modules(s, p) { Ok(list) => if s.narrow() && list.0 != list.1 && peek(list.0) >> 32 != 0 { None } else { Some(list) }, Err(_) => None }
 }
-/// The path of another process's program, if `base` is it: 0 stands for it, also when nothing more can be asked.
+/// The one of them at `base`, 0 for the program.
+fn others_module<S: Sys>(s: &S, h: u64, base: u64) -> Option<u64> {
+    let (mut m, end) = others_modules(s, h)?;
+    while m < end { if base == 0 || peek(m + crate::door::M_BASE) == base { return Some(m); } m = crate::door::next_module(m); }
+    None
+}
+/// A module's path in another process. The program's is there even when nothing more can be asked.
 fn others_path<S: Sys>(s: &S, h: u64, base: u64) -> Option<Wide> {
     if this_process(s, h) != Err(ACCESS_DENIED) { return None; }
-    if base != 0 && match others_program(s, h) { Some((at, _, _)) => at != base, None => true } { return None; }
-    crate::peers::image_of(s, h)
+    if base == 0 { return crate::peers::image_of(s, h); }
+    others_module(s, h, base).map(|m| crate::door::module_path(m))
 }
 
 pub fn K32EnumProcessModules<S: Sys>(s: &S, h: u64, to: u64, room: u64, got: u64) -> Answer {
-    match others_program(s, h) {
-        Some((base, _, _)) => {
-            let word = s.word(to);
-            s.w32(got, word)?;
-            if room & 0xFFFFFFFF >= word { s.wp(to, base)?; }
+    let word = s.word(to);
+    match others_modules(s, h) {
+        Some((mut m, end)) => {
+            let mut n = 0u64;
+            while m < end {
+                if word * (n + 1) <= (room & 0xFFFFFFFF) { s.wp(to + word * n, peek(m + crate::door::M_BASE))?; }
+                n += 1;
+                m = crate::door::next_module(m);
+            }
+            s.w32(got, word * n)?;
             return Ok(1);
         }
         None => {}
     }
     if let Err(e) = this_process(s, h) { return refuse(s, e); }
     let count = s.p(MODULE_COUNT);
-    let word = s.word(to);
     s.w32(got, word * count)?;
     let mut i = 0u64;
     while i < count && word * (i + 1) <= (room & 0xFFFFFFFF) {
@@ -364,14 +364,14 @@ pub fn K32GetModuleFileNameExA<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: 
 }
 /// K32GetModuleInformation: MODULEINFO, its base, size and entry.
 pub fn K32GetModuleInformation<S: Sys>(s: &S, h: u64, base: u64, to: u64, size: u64) -> Answer {
-    match others_program(s, h) {
-        Some((at, bytes, entry)) => if base == 0 || base == at {
+    match others_module(s, h, base) {
+        Some(m) => {
             if size & 0xFFFFFFFF < 24 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
-            s.w64(to, at)?;
-            s.w64(to + 8, bytes)?;
-            s.w64(to + 16, entry)?;
+            s.w64(to, peek(m + crate::door::M_BASE))?;
+            s.w64(to + 8, peek(m + crate::door::M_SIZE))?;
+            s.w64(to + 16, peek(m + crate::door::M_ENTRY))?;
             return Ok(1);
-        },
+        }
         None => {}
     }
     let m = match module_at(s, h, base) { Ok(m) => m, Err(e) => return refuse(s, e) };

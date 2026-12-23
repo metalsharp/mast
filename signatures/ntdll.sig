@@ -331,6 +331,7 @@ vDbgPrintEx status(u32,u32,str,ptr) implemented
 DbgPrompt u32(str,ptr,u32) implemented
 module rtl
 DbgUiRemoteBreakin void(ptr) implemented -
+RtlUserThreadStart void(ptr,ptr) implemented -
 RtlFindMessage status(ptr,u32,u32,u32,ptr) implemented -
 RtlFindCharInUnicodeString status(u32,ptr,ptr,ptr) partial -
 module odds

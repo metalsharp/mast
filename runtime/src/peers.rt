@@ -238,18 +238,31 @@ fn add(list: u64, n: u64, kind: u64, number: u64, owner: u64, parent: u64, threa
     poke(e + E_PATH_COUNT, kept.count);
 }
 
-/// CreateToolhelp32Snapshot: TH32CS_SNAPPROCESS 2, TH32CS_SNAPTHREAD 4, TH32CS_SNAPMODULE 8 and 32 bits' 16. Modules
-/// are only this process's, as no process reads another's memory.
+/// CreateToolhelp32Snapshot: TH32CS_SNAPPROCESS 2, TH32CS_SNAPTHREAD 4, TH32CS_SNAPMODULE 8 and 32 bits' 16. Another
+/// process's door tells its modules and threads.
 pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answer {
     let me = s.id() & !3;
     let wanted = process & 0xFFFFFFFF;
-    if flags & 0x18 != 0 && wanted != 0 && wanted != me { set_last_error(s, 5); return Ok(0xFFFFFFFFFFFFFFFF); }
+    // The modules come first, since whoever asks for a process that isn't there gets nothing.
+    let mut others = (0u64, 0u64);
+    if flags & 0x18 != 0 && wanted != 0 && wanted != me {
+        let p = crate::k_base::process_by_number(s, wanted);
+        if p == 0 { set_last_error(s, 87); return Ok(0xFFFFFFFFFFFFFFFF); }
+        poke(p + object::COUNT, peek(p + object::COUNT) + 1);
+        let r = crate::door::modules(s, p);
+        object::release(s, p);
+        match r { Ok(list) => others = list, Err(_) => { set_last_error(s, 5); return Ok(0xFFFFFFFFFFFFFFFF); } }
+        // A 32-bit program can't have addresses above 4 GB.
+        if s.narrow() && others.0 != others.1 && peek(others.0) >> 32 != 0 { set_last_error(s, 299); return Ok(0xFFFFFFFFFFFFFFFF); }
+    }
     // The session's records, by name.
     let (names, size) = match s.session() { Ok(folder) => s.list(folder).unwrap_or((0, 0)), Err(_) => (0, 0) };
     let mut most = 4 + s.p(THREAD_COUNT) + s.p(MODULE_COUNT);
+    let mut m = others.0;
+    while m < others.1 { most += 1; m = crate::door::next_module(m); }
     let mut i = 0u64;
     while i < size { if peek8(names + i + 1) == 114 { most += 2; } i += 1 + crate::own::size_of_text(names + i + 1) + 1; }
-    let list = keep(ENTRY_SIZE * most);
+    let mut list = keep(ENTRY_SIZE * most);
     let mut n = 0u64;
     if flags & 2 != 0 {
         add(list, n, KIND_PROCESS, 0, 0, 0, 1, 0, 0, crate::own::ascii(s, b"[System Process]"));
@@ -271,8 +284,17 @@ pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answ
                     let number = peek(r + R_NUMBER);
                     let threads = if o == 0 { s.p(THREAD_COUNT) } else { 1 };
                     if flags & 2 != 0 { add(list, n, KIND_PROCESS, number, 0, peek(r + R_PARENT), threads, 0, 0, path); n += 1; }
-                    // Another process's first thread, whose number follows from its own.
-                    if flags & 4 != 0 && o != 0 { add(list, n, KIND_THREAD, number + 4, number, 0, 0, 0, 0, Wide { at: 0, count: 0 }); n += 1; }
+                    if flags & 4 != 0 && o != 0 {
+                        // One that doesn't answer has its first thread, whose number follows from its own.
+                        let (at, count) = crate::door::threads(s, o).unwrap_or((0, 1));
+                        let wider = keep(ENTRY_SIZE * (most + count));
+                        crate::own::copy(wider, list, ENTRY_SIZE * n);
+                        give_back(list);
+                        list = wider;
+                        most += count;
+                        let mut k = 0u64;
+                        while k < count { add(list, n, KIND_THREAD, if at == 0 { number + 4 } else { peek(at + 8 * k) }, number, 0, 0, 0, 0, Wide { at: 0, count: 0 }); n += 1; k += 1; }
+                    }
                 }
                 if o > 1 { object::release(s, o); }
             }
@@ -287,7 +309,13 @@ pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answ
             t = peek(t + NEXT_THREAD);
         }
     }
-    if flags & 0x18 != 0 {
+    let mut m = others.0;
+    while m < others.1 && n < most {
+        add(list, n, KIND_MODULE, n + 1, wanted, 0, 0, peek(m + crate::door::M_BASE), peek(m + crate::door::M_SIZE), crate::door::module_path(m));
+        n += 1;
+        m = crate::door::next_module(m);
+    }
+    if flags & 0x18 != 0 && others.0 == 0 {
         let mut k = 0u64;
         while k < s.p(MODULE_COUNT) && n < most {
             let m = crate::module::nth(s, k);

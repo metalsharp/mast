@@ -737,7 +737,7 @@ static void peers(void) {
     HANDLE q = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, id);
     HMODULE at = NULL; DWORD need = 0; char narrow[MAX_PATH] = ""; MODULEINFO about = { 0 };
     CHECK(K32GetModuleFileNameExA(q, NULL, narrow, MAX_PATH) == strlen(narrow) && strlen(narrow) > 9 && !_stricmp(narrow + strlen(narrow) - 9, "procs.exe"));
-    CHECK(K32EnumProcessModules(q, &at, sizeof at, &need) && need == sizeof at && at);
+    CHECK(K32EnumProcessModules(q, &at, sizeof at, &need) && need >= 4 * sizeof at && at);
     CHECK(K32GetModuleBaseNameW(q, at, image, MAX_PATH) == 9 && !_wcsicmp(image, L"procs.exe"));
     CHECK(K32GetModuleInformation(q, at, &about, sizeof about) && about.lpBaseOfDll == (void *)at && about.SizeOfImage && about.EntryPoint > (void *)at);
     WORD mz = 0; SIZE_T had = 0;

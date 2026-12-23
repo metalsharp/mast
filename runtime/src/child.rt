@@ -9,6 +9,7 @@ use crate::effects::*;
 use crate::file::{self, ACCESS, DEVICE, FD, SEEKS, STATE};
 use crate::k_base::{fail, maybe_narrow, maybe_wide, refuse};
 use crate::k_files::found;
+use crate::module;
 use crate::mac::Mac;
 use crate::object::{self, CODE, COUNT, ENDED, FILE, NUMBER, PROCESS_OBJECT, SIGNAL, THREAD_OBJECT};
 use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, scratch};
@@ -69,7 +70,10 @@ const B_STANDARD: u64 = 104;
 const B_COUNT: u64 = 128;
 /// The descriptor of its record for the session, see `peers`, or 0.
 const B_RECORD: u64 = 136;
-const B_TEXTS: u64 = 144;
+/// The number of its debugger's process, and the debugger's port, with 1 << 32 if its own children have the same; or zeros.
+const B_DEBUGGER: u64 = 144;
+const B_PORT: u64 = 152;
+const B_TEXTS: u64 = 160;
 const MAGIC: u64 = 0x314854524942534D;
 // Then each handle it inherits: its value, the descriptor or `door::NO_FD`, and the object's description, see `door`.
 /// The first descriptor of a new process that is a handle it inherits. 3 is for its exit code and 4 its pipe.
@@ -91,9 +95,16 @@ pub struct Start {
 }
 pub struct Started { pub process: u64, pub thread: u64, pub id: u64, pub thread_id: u64 }
 
+/// Whether another process runs a 32-bit program. It is known of those that this one started, and another is asked once.
+pub fn is_narrow<S: Sys>(s: &S, o: u64) -> bool {
+    if peek(o + THIN) == 0 && peek(o + MAIN_THREAD) == 0 && peek(o + object::SIGNAL) == 0 {
+        // One that doesn't answer counts as 64 bits, and isn't waited for again.
+        let (_, small) = crate::door::any_peb(s, o);
+        poke(o + THIN, if small != 0 { 1 } else { 2 });
+    }
+    peek(o + THIN) == 1
+}
 /// Whether a process object is another process's.
-/// Whether another process runs a 32-bit program. It is known of those that this one started.
-pub fn is_narrow<S: Sys>(_s: &S, o: u64) -> bool { peek(o + THIN) != 0 }
 pub fn other(o: u64) -> bool { peek(o + HOST_ID) != 0 }
 
 // Finding the program.
@@ -374,6 +385,11 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     // Its record, which it holds from its start: a process that opens it can't miss it.
     let record = crate::peers::prepare(s, image);
     match record { Some((fd, _, _)) => { fds.u64(fd); fds.u64(FIRST_FD + count); b.u64(FIRST_FD + count); } None => b.u64(0) }
+    let debugger = if start.flags & (crate::debug::WITH_CHILDREN | crate::debug::ONLY_THIS) != 0 {
+        (s.id() & !3, crate::debug::own_port(s, start.flags & crate::debug::ONLY_THIS == 0))
+    } else { crate::debug::passed_on(s) };
+    b.u64(debugger.0);
+    b.u64(debugger.1);
     let text = |b: &mut Buffer<S>, w: Wide| { b.u64(w.count); b.wide(w); };
     text(&mut b, image);
     text(&mut b, line);
@@ -544,6 +560,8 @@ fn ended<S: Sys>(s: &S, p: u64, code: u64) {
         sync::signal(s, *o);
     }
     if peek(t + GO) != 0 { s.close(peek(t + GO) - 1); poke(t + GO, 0); }
+    poke(t + PROCESS_OF, 0);
+    crate::debug::gone(s, p);
     unlink(s, p);
     crate::job::process_ended(s, p);
     object::release(s, t);
@@ -553,7 +571,7 @@ fn ended<S: Sys>(s: &S, p: u64, code: u64) {
 /// ResumeThread on the first thread of a process that was started suspended.
 pub fn resume<S: Sys>(s: &S, t: u64) -> u64 {
     let go = peek(t + GO);
-    if go == 0 { return 0; }
+    if go == 0 { return if crate::far::is(t) { crate::far::resume(s, t).unwrap_or(0xFFFFFFFF) } else { 0 }; }
     poke(t + GO, 0);
     let b = scratch(s, 8);
     poke8(b, 1);
@@ -672,18 +690,41 @@ pub fn startup_info<S: Sys>(s: &S, to: u64) {
     }
 }
 /// The number of the process that started this one, or 0.
+pub fn debugger<S: Sys>(s: &S) -> (u64, u64) { if s.p(BIRTH) == 0 { (0, 0) } else { (peek(s.p(BIRTH) + B_DEBUGGER), peek(s.p(BIRTH) + B_PORT)) } }
 pub fn parent<S: Sys>(s: &S) -> u64 { if s.p(BIRTH) == 0 { 0 } else { peek(s.p(BIRTH) + B_PARENT) } }
 
-/// A process that was started suspended waits here, before its DLLs run, until ResumeThread lets it go on.
-pub fn wait_to_go(s: &Mac) {
+/// A process that was started suspended waits here, before its DLLs run, until ResumeThread lets it go on. Meanwhile the one
+/// that started it may look at the first thread's registers, which are as Windows has them: at RtlUserThreadStart, with the
+/// program's entry point `m` has and the PEB as its arguments. Another entry point counts, and a thread that is to begin
+/// somewhere else does: with the CONTEXT that this gives, or 0.
+pub fn wait_to_go(s: &Mac, m: u64, nt: u64) -> u64 {
     let b = s.p(BIRTH);
+    let waits = b != 0 && peek(b) != 0 && peek(b) <= 0xFFFFFFFF;
+    let t = s.thread();
+    let (start, entry) = (module::own(s, nt, b"RtlUserThreadStart"), peek(m + module::ENTRY));
+    let (first, second) = if s.narrow() { (RAX, RBX) } else { (RCX, RDX) };
+    let (pc, one, two) = (s.t(RIP), s.t(first), s.t(second));
+    if waits {
+        s.set_t(RIP, start);
+        s.set_t(first, entry);
+        s.set_t(second, if s.narrow() { crate::narrow_process::peb(s) } else { s.p(PEB) });
+    }
     if b != 0 { crate::door::open(s); }
-    if b == 0 || peek(b) == 0 || peek(b) > 0xFFFFFFFF { return; }
+    if !waits { return 0; }
     let from = peek(b) - 1;
-    let one = scratch(s, 8);
-    let _ = s.read(from, one, 1, None);
+    let one_byte = scratch(s, 8);
+    let _ = s.read(from, one_byte, 1, None);
     s.close(from);
     poke(b, 0);
+    let mut changed = 0u64;
+    if s.t(RIP) != start {
+        changed = keep(crate::exception::CONTEXT_SIZE);
+        if s.narrow() { crate::narrow_exception::capture_at(t, changed, crate::narrow_exception::ALL); } else { crate::exception::capture_at(t, changed); }
+    } else if s.t(first) != entry { poke(m + module::ENTRY, s.t(first)); }
+    s.set_t(RIP, pc);
+    s.set_t(first, one);
+    s.set_t(second, two);
+    changed
 }
 
 // What kernelbase exports.

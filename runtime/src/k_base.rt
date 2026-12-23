@@ -76,14 +76,19 @@ pub fn RaiseException<S: Sys>(s: &S, code: u64, flags: u64, count: u64, from: u6
 }
 pub fn SetUnhandledExceptionFilter<S: Sys>(s: &S, filter: u64) -> Answer { let old = s.p(TOP_FILTER); s.set_p(TOP_FILTER, filter); Ok(old) }
 pub fn UnhandledExceptionFilter<S: Sys>(s: &S, pointers: u64) -> Answer { let filter = s.p(TOP_FILTER); if filter != 0 { s.call(filter, &[pointers]) } else { Ok(1) } }
-pub fn IsDebuggerPresent<S: Sys>(_s: &S) -> Answer { Ok(0) }
-pub fn CheckRemoteDebuggerPresent<S: Sys>(s: &S, process: u64, to: u64) -> Answer {
-    if to == 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    match object::get(s, process, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) }
+/// IsDebuggerPresent reads BeingDebugged of the PEB, as on Windows, where a program may change it.
+pub fn IsDebuggerPresent<S: Sys>(s: &S) -> Answer { Ok(if peek8(if s.narrow() { crate::narrow_process::peb(s) } else { s.p(PEB) } + 2) != 0 { 1 } else { 0 }) }
+/// Without a debugger nobody gets the text, as on Windows. MAST_TRACE shows it.
+pub fn OutputDebugStringW<S: Sys>(s: &S, at: u64) -> Answer {
+    if s.p(TRACE) != 0 { let w = maybe_wide(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); }
+    if crate::debug::on(s) { crate::debug::text(s, at, true)?; }
+    Ok(0)
 }
-/// Without a debugger nobody gets the text, as on Windows. MAST_DEBUG_OUTPUT shows it.
-pub fn OutputDebugStringW<S: Sys>(s: &S, at: u64) -> Answer { if s.p(TRACE) != 0 { let w = maybe_wide(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); } Ok(0) }
-pub fn OutputDebugStringA<S: Sys>(s: &S, at: u64) -> Answer { if s.p(TRACE) != 0 { let w = maybe_narrow(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); } Ok(0) }
+pub fn OutputDebugStringA<S: Sys>(s: &S, at: u64) -> Answer {
+    if s.p(TRACE) != 0 { let w = maybe_narrow(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); }
+    if crate::debug::on(s) { crate::debug::text(s, at, false)?; }
+    Ok(0)
+}
 
 const ARGUMENT_ARRAY: u64 = 0x2000;
 const FROM_MODULE: u64 = 0x800;
@@ -235,7 +240,7 @@ pub fn GetExitCodeProcess<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
         Err(e) => refuse(s, e),
     }
 }
-pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => { s.w32(to, peek(o + object::CODE))?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => { crate::far::refresh(s, o); s.w32(to, peek(o + object::CODE))?; Ok(1) } Err(e) => refuse(s, e) } }
 
 // Threads.
 
@@ -247,10 +252,13 @@ pub fn CreateThread<S: Sys>(s: &S, _security: u64, size: u64, start: u64, parame
         Err(e) => refuse(s, e),
     }
 }
-/// CreateRemoteThread: only into this process, which needs no session.
+/// CreateRemoteThread: in another process its door makes the thread, see `far`.
 pub fn CreateRemoteThread<S: Sys>(s: &S, process: u64, security: u64, size: u64, start: u64, parameter: u64, flags: u64, id: u64) -> Answer {
     match object::get(s, process, object::PROCESS_OBJECT) {
-        Ok(o) => if o != peek(s.p(HANDLES)) { return fail(s, ERROR_ACCESS_DENIED); },
+        Ok(o) => if o != peek(s.p(HANDLES)) {
+            if start == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+            return match crate::far::create(s, o, size, flags & 0xFFFFFFFF, start, parameter) { Ok((h, number)) => { s.want32(id, number)?; Ok(h) } Err(e) => refuse(s, e) };
+        },
         Err(e) => return refuse(s, e),
     }
     CreateThread(s, security, size, start, parameter, flags, id)
@@ -258,7 +266,7 @@ pub fn CreateRemoteThread<S: Sys>(s: &S, process: u64, security: u64, size: u64,
 pub fn ResumeThread<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(threads::resume(s, o)), Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) } } }
 pub fn SuspendThread<S: Sys>(s: &S, h: u64) -> Answer {
     match object::get(s, h, object::THREAD_OBJECT) {
-        Ok(o) => if threads::records_of(o) == 0 { fail(s, ERROR_ACCESS_DENIED)?; Ok(0xFFFFFFFF) } else { Ok(threads::suspend(s, o)) },
+        Ok(o) => if threads::records_of(o) == 0 && !crate::far::is(o) { fail(s, ERROR_ACCESS_DENIED)?; Ok(0xFFFFFFFF) } else { Ok(threads::suspend(s, o)) },
         Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) }
     }
 }
@@ -269,6 +277,7 @@ pub fn OpenThread<S: Sys>(s: &S, _access: u64, _inherit: u64, id: u64) -> Answer
         if peek(t + THREAD_ID) == id & 0xFFFFFFFF { return match object::open(s, peek(t + OWN_OBJECT)) { Ok(h) => Ok(h), Err(_) => fail(s, ERROR_NOT_ENOUGH_MEMORY) }; }
         t = peek(t + NEXT_THREAD);
     }
+    if id & 0xFFFFF000 != s.id() & 0xFFFFF000 { if let Ok(h) = crate::far::open(s, id & 0xFFFFFFFF) { return Ok(h); } }
     fail(s, ERROR_BAD_PARAMETER)
 }
 /// QueueUserAPC: the APC runs when the thread next waits alertably.
@@ -567,7 +576,7 @@ pub fn IsWow64Process<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::
 /// the translator's lock, so a translation of the old code that another thread was making when the code was written
 /// is done before this, and goes with the rest. A null address is all of the process's code.
 pub fn FlushInstructionCache<S: Sys>(s: &S, h: u64, at: u64, size: u64) -> Answer {
-    match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => if crate::child::other(o) { crate::door::forget(s, o, at, size); return Ok(1); }, Err(e) => return refuse(s, e) }
     if at == 0 { s.forget_code(0, vm::HIGHEST); } else if size != 0 { s.forget_code(at, size); }
     Ok(1)
 }

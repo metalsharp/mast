@@ -76,7 +76,7 @@ pub fn create<S: Sys>(s: &S, size: u64, flags: u64, start: u64, parameter: u64, 
     poke(o + object::BORN, peek(t + CREATED));
     poke(t + HOW, how);
     poke(t + OWN_HANDLE, h);
-    poke(t + SUSPENDED, if flags & CREATE_SUSPENDED != 0 { 1 } else { 0 });
+    poke(t + SUSPENDED, if flags & CREATE_SUSPENDED != 0 { 1 } else { 0 } + if crate::debug::still(s) { FROZEN } else { 0 });
     poke(t + NEXT_THREAD, s.p(THREADS));
     s.set_p(THREADS, t);
     s.set_p(THREAD_COUNT, s.p(THREAD_COUNT) + 1);
@@ -104,6 +104,7 @@ pub fn run<S: Sys>(s: &S) -> ! {
     s.set_t(HOST_THREAD, s.host_thread());
     if s.t(PRIORITY_WANTED) == 0 { s.set_priority(0); }
     hold(s);
+    crate::debug::thread_began(s);
     let code = match begin(s) {
         // _beginthread's function returns nothing.
         Ok(code) => if s.t(HOW) == CRT_CLOSES { 0 } else { code & 0xFFFFFFFF },
@@ -167,6 +168,7 @@ pub fn take_in<S: Sys>(s: &S) -> u64 {
 /// The first thing on that thread: Windows tells the DLLs of every thread of the process.
 pub fn taken_in<S: Sys>(s: &S) {
     s.set_t(HOST_THREAD, s.host_thread());
+    crate::debug::thread_began(s);
     if module::thread_storage(s).is_err() { return; }
     let _ = crate::loader_lock::thread_calls(s, module::THREAD_ATTACH);
 }
@@ -175,6 +177,7 @@ pub fn let_go<S: Sys>(s: &S) {
     if s.p(EXITING) != 0 { return; }
     let _ = crate::k_base::fls_end(s);
     let _ = crate::loader_lock::thread_calls(s, module::THREAD_DETACH);
+    crate::debug::thread_ends(s, 0);
     wind_up(s, 0);
     unlink(s, s.thread());
     object::release(s, s.t(OWN_OBJECT));
@@ -204,6 +207,8 @@ fn let_memory_go<S: Sys>(s: &S) {
 
 /// Ends the calling thread with nothing more run in it.
 pub fn finish<S: Sys>(s: &S, code: u64) -> ! {
+    s.set_t(TERMINATING, 0);
+    crate::debug::thread_ends(s, code);
     wind_up(s, code);
     let o = s.t(OWN_OBJECT);
     if s.t(HOW) == CRT_CLOSES { let _ = object::close(s, s.t(OWN_HANDLE)); }
@@ -287,6 +292,8 @@ pub fn safepoint<S: Sys>(s: &S) {
 
 /// What the count of a thread that was stopped for a collection has more, above all that the program counts itself.
 const COLLECTING: u64 = 1 << 32;
+/// And what it has more while another thread tells a debugger of an event, see `debug`.
+pub const FROZEN: u64 = 1 << 31;
 /// Drops the oldest generation of the code cache, see `cpu::jit::collect`. Every other thread is suspended and
 /// asked to stop, and this waits, holding the runtime's lock for each look, until none runs guest code. A thread
 /// that returns from a call of the API needs the lock to go on and then stops at its safepoint, so none can be in
@@ -333,27 +340,27 @@ pub fn out_of_guest<S: Sys>(s: &S, t: u64) -> bool { if peek(t + IN_GUEST) != 0 
 /// SuspendThread: the count before.
 pub fn suspend<S: Sys>(s: &S, o: u64) -> u64 {
     let t = records_of(o);
-    if t == 0 { return 0; }
+    if t == 0 { return if crate::far::is(o) { crate::far::suspend(s, o).unwrap_or(0xFFFFFFFF) } else { 0 }; }
     let before = peek(t + SUSPENDED);
     poke(t + SUSPENDED, before + 1);
     if t == s.thread() { hold(s); } else { ask(s, t); }
-    before % COLLECTING
+    before % FROZEN
 }
 /// ResumeThread: the count before.
 pub fn resume<S: Sys>(s: &S, o: u64) -> u64 {
     let t = records_of(o);
     if t == 0 { return crate::child::resume(s, o); }
     let before = peek(t + SUSPENDED);
-    if before % COLLECTING != 0 {
+    if before % FROZEN != 0 {
         poke(t + SUSPENDED, before - 1);
         if before == 1 { sync::rouse(s, t); }
     }
-    before % COLLECTING
+    before % FROZEN
 }
 /// TerminateThread.
 pub fn terminate<S: Sys>(s: &S, o: u64, code: u64) {
     let t = records_of(o);
-    if t == 0 { return; }
+    if t == 0 { if crate::far::is(o) { let _ = crate::far::terminate(s, o, code); } return; }
     if t == s.thread() { finish(s, code); }
     poke(t + TERMINATING, ENDING | (code & 0xFFFFFFFF));
     ask(s, t);

@@ -37,11 +37,32 @@ fn stopped<S: Sys>(s: &S, t: u64) {
     while t != s.thread() && peek(t + SUSPENDED) != 0 && !crate::threads::out_of_guest(s, t) { s.give_way(); }
 }
 
+/// The same of a thread of another process, or of one that ended.
+fn far_context<S: Sys>(s: &S, o: u64, at: u64, narrow: bool, set: bool) -> Result<u64, Fault> {
+    if !crate::far::is(o) { return Ok(ACCESS_DENIED); }
+    let size = if !narrow { CONTEXT_SIZE } else if s.r32(at)? & 0x20 != 0 { NARROW_CONTEXT } else { NARROW_CONTEXT - 512 };
+    // Others run while this one asks: what it asks with is its own.
+    let own = scratch(s, CONTEXT_SIZE);
+    copy(own, s.span(at, size, if set { READ } else { WRITE })?, size);
+    if let Err(e) = if set { crate::far::set(s, o, own, narrow) } else { crate::far::get(s, o, own, narrow) } { return Ok(e); }
+    if !set { s.give(at, own, size)?; }
+    Ok(SUCCESS)
+}
+/// Wow64GetThreadContext and its counterpart: a 32-bit program's thread, for a 64-bit one. The program itself has none.
+fn wow_context<S: Sys>(s: &S, h: u64, at: u64, set: bool) -> Answer {
+    let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    if !crate::far::is(o) || !crate::child::is_narrow(s, peek(o + crate::child::PROCESS_OF)) { return fail(s, ERROR_BAD_PARAMETER); }
+    let r = far_context(s, o, at, true, set)?;
+    crate::k_base::truth(s, r)
+}
+pub fn Wow64GetThreadContext<S: Sys>(s: &S, h: u64, to: u64) -> Answer { wow_context(s, h, to, false) }
+pub fn Wow64SetThreadContext<S: Sys>(s: &S, h: u64, from: u64) -> Answer { wow_context(s, h, from, true) }
+
 /// The registers of a thread into a CONTEXT, with the flags that the program gave.
 fn get_context<S: Sys>(s: &S, h: u64, to: u64) -> Result<u64, Fault> {
     let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let t = threads::records_of(o);
-    if t == 0 { return Ok(ACCESS_DENIED); }
+    if t == 0 { return far_context(s, o, to, s.narrow(), false); }
     if s.narrow() {
         // The 32-bit CONTEXT, whose last part, the 512 bytes of the extended registers, old programs don't have.
         let flags = s.r32(to)?;
@@ -77,7 +98,7 @@ fn get_context<S: Sys>(s: &S, h: u64, to: u64) -> Result<u64, Fault> {
 fn set_context<S: Sys>(s: &S, h: u64, from: u64) -> Result<u64, Fault> {
     let o = match object::get(s, h, THREAD_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
     let t = threads::records_of(o);
-    if t == 0 { return Ok(ACCESS_DENIED); }
+    if t == 0 { return far_context(s, o, from, s.narrow(), true); }
     if s.narrow() {
         let place = s.span(from, if s.r32(from)? & 0x20 != 0 { NARROW_CONTEXT } else { NARROW_CONTEXT - 512 }, READ)?;
         stopped(s, t);
@@ -171,7 +192,7 @@ pub fn SetThreadPriorityBoost<S: Sys>(s: &S, h: u64, _off: u64) -> Answer { matc
 pub fn GetThreadPriorityBoost<S: Sys>(s: &S, h: u64, off: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(_) => { s.w32(off, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
 /// GetThreadIOPendingFlag: every operation has ended when its call returns.
 pub fn GetThreadIOPendingFlag<S: Sys>(s: &S, h: u64, pending: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(_) => { s.w32(pending, 0)?; Ok(1) } Err(e) => refuse(s, e) } }
-pub fn GetProcessIdOfThread<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(_) => Ok(s.id() & !3), Err(e) => refuse(s, e) } }
+pub fn GetProcessIdOfThread<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, THREAD_OBJECT) { Ok(o) => Ok(if crate::far::is(o) { peek(o + object::NUMBER) & 0xFFFFF000 } else { s.id() & !3 }), Err(e) => refuse(s, e) } }
 
 /// Signals an event, a semaphore or a mutant, as SetEvent, ReleaseSemaphore and ReleaseMutex do.
 fn signal_object<S: Sys>(s: &S, h: u64) -> Answer {
@@ -231,13 +252,17 @@ pub fn NtWaitForAlertByThreadId<S: Sys>(s: &S, _address: u64, limit: u64) -> Ans
     Ok(ALERTED_STATUS)
 }
 
-/// RtlCreateUserThread, for this process only.
+/// A thread in the process of a handle, this one or another.
+fn create_in<S: Sys>(s: &S, process: u64, size: u64, flags: u64, start: u64, argument: u64) -> Result<(u64, u64), u64> {
+    if other_process(s, process) { let o = object::get(s, process, object::PROCESS_OBJECT)?; return crate::far::create(s, o, size, flags, start, argument); }
+    threads::create(s, size, flags, start, argument, threads::PLAIN)
+}
+/// RtlCreateUserThread.
 pub fn RtlCreateUserThread<S: Sys>(s: &S, process: u64, _security: u64, suspended: u64, _zero: u64, _reserve: u64, commit: u64, start: u64, parameter: u64, out: u64, client: u64) -> Answer {
-    if other_process(s, process) { return Ok(ACCESS_DENIED); }
-    match threads::create(s, commit, if suspended & 0xFF != 0 { threads::CREATE_SUSPENDED } else { 0 }, start, parameter, threads::PLAIN) {
+    match create_in(s, process, commit, if suspended & 0xFF != 0 { threads::CREATE_SUSPENDED } else { 0 }, start, parameter) {
         Ok((h, number)) => {
             s.want64(out, h)?;
-            if client != 0 { s.w64(client, s.id() & !3)?; s.w64(client + 8, number)?; }
+            if client != 0 { s.w64(client, number & 0xFFFFF000)?; s.w64(client + 8, number)?; }
             Ok(SUCCESS)
         }
         Err(e) => Ok(e),
@@ -246,8 +271,7 @@ pub fn RtlCreateUserThread<S: Sys>(s: &S, process: u64, _security: u64, suspende
 /// NtCreateThreadEx: THREAD_CREATE_FLAGS_CREATE_SUSPENDED is 1. Partial: the attribute list is taken and not read.
 pub fn NtCreateThreadEx<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, process: u64, start: u64, argument: u64, flags: u64, _zero: u64, size: u64, _reserve: u64, _list: u64) -> Answer {
     s.span(out, s.word(out), WRITE)?;
-    if other_process(s, process) { return Ok(ACCESS_DENIED); }
-    match threads::create(s, size, if flags & 1 != 0 { threads::CREATE_SUSPENDED } else { 0 }, start, argument, threads::PLAIN) {
+    match create_in(s, process, size, if flags & 1 != 0 { threads::CREATE_SUSPENDED } else { 0 }, start, argument) {
         Ok((h, _)) => { crate::layout::set_handle(s, out, h)?; Ok(SUCCESS) }
         Err(e) => Ok(e),
     }

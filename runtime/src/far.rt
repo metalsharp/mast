@@ -1,0 +1,175 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The threads of other processes: what OpenThread, CreateProcess, CreateRemoteThread and a debugger's events give handles for.
+//! Such an object has its process and the thread's number, and once something is asked of it, a handle for the thread in its
+//! own process, which that process's door opened, see `door`. All else goes through the door: stopping it, letting it go
+//! on, its registers, its end.
+
+use crate::door;
+use crate::effects::*;
+use crate::exception::{self, CONTEXT_SIZE};
+use crate::narrow_exception;
+use crate::object::{self, CODE, COUNT, ENDED, NUMBER, RECORDS, SIGNAL, THREAD_OBJECT, TYPE};
+use crate::own::{Buffer, copy, fill, scratch};
+use crate::state::*;
+use crate::status::*;
+use crate::threads;
+
+/// Its process's object: that of `child`, whose first thread is one of these too.
+const PROCESS_OF: u64 = crate::child::PROCESS_OF;
+/// Its handle in its own process, or 0.
+const THERE: u64 = 176;
+/// Whether it has a reference to its process, as all but a child's first thread.
+const HOLDS: u64 = 184;
+/// When its end was last asked for, in `ticks`.
+const ASKED: u64 = 192;
+/// How often a wait asks: 5 ms.
+const PAUSE: u64 = 50000;
+
+// What is asked of a thread.
+const STATE_OF: u64 = 0;
+const SUSPEND: u64 = 1;
+const RESUME: u64 = 2;
+const GET: u64 = 3;
+const SET: u64 = 4;
+const TERMINATE: u64 = 5;
+
+/// Whether an object is a thread of another process.
+pub fn is(o: u64) -> bool { peek(o + TYPE) == THREAD_OBJECT && peek(o + RECORDS) == 0 && peek(o + PROCESS_OF) != 0 }
+/// Whether one is there to be asked: neither ended, nor waiting for its process to begin.
+fn there(o: u64) -> bool { is(o) && peek(o + SIGNAL) == 0 }
+
+/// The object of this thread of a process that this one has an object for. It has no reference yet.
+pub fn thread<S: Sys>(s: &S, p: u64, number: u64) -> u64 {
+    let first = peek(p + crate::child::MAIN_THREAD);
+    if first != 0 && peek(first + NUMBER) == number { return first; }
+    let o = object::new(THREAD_OBJECT);
+    poke(o + NUMBER, number);
+    poke(o + CODE, threads::STILL_ACTIVE);
+    poke(o + PROCESS_OF, p);
+    poke(o + HOLDS, 1);
+    poke(o + object::BORN, s.now());
+    poke(p + COUNT, peek(p + COUNT) + 1);
+    o
+}
+/// OpenThread on a thread of another process of the session.
+pub fn open<S: Sys>(s: &S, number: u64) -> Result<u64, u64> {
+    let p = crate::k_base::process_by_number(s, number & 0xFFFFF000);
+    if p == 0 { return Err(INVALID_PARAMETER); }
+    poke(p + COUNT, peek(p + COUNT) + 1);
+    let o = thread(s, p, number);
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    let found = handle(s, o);
+    let r = match found { Ok(_) => object::open(s, o).map_err(|_| NO_MEMORY), Err(e) => Err(e) };
+    object::release(s, o);
+    object::release(s, p);
+    r
+}
+/// CreateRemoteThread in another process: the handle and the number.
+pub fn create<S: Sys>(s: &S, p: u64, size: u64, flags: u64, start: u64, parameter: u64) -> Result<(u64, u64), u64> {
+    let a = door::ask_with(s, p, door::SPAWN, [size, flags, start, parameter, 0], 0, 0)?;
+    let (there, number) = (peek(a + 16), peek(a + 24));
+    let o = thread(s, p, number);
+    if peek(o + THERE) == 0 { poke(o + THERE, there); }
+    Ok((object::open(s, o).map_err(|_| NO_MEMORY)?, number))
+}
+fn handle<S: Sys>(s: &S, o: u64) -> Result<u64, u64> {
+    if peek(o + THERE) == 0 {
+        let a = door::ask_with(s, peek(o + PROCESS_OF), door::OPEN_THREAD, [peek(o + NUMBER), 0, 0, 0, 0], 0, 0)?;
+        poke(o + THERE, peek(a + 16));
+    }
+    Ok(peek(o + THERE))
+}
+/// The last reference went.
+pub fn closed<S: Sys>(s: &S, o: u64) {
+    if peek(o + HOLDS) == 0 { return; }
+    let p = peek(o + PROCESS_OF);
+    if peek(o + THERE) != 0 && peek(p + SIGNAL) == 0 { let _ = door::ask_with(s, p, door::CLOSE, [peek(o + THERE), 0, 0, 0, 0], 0, 0); }
+    object::release(s, p);
+}
+
+/// Asks for one thing: where the answer is.
+fn ask<S: Sys>(s: &S, o: u64, what: u64, value: u64, size: u64, from: u64) -> Result<u64, u64> {
+    if !there(o) { return Err(ACCESS_DENIED); }
+    // The object stays while others run.
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    let r = match handle(s, o) { Ok(h) => door::ask_with(s, peek(o + PROCESS_OF), door::THREAD, [h, what, value, 0, 0], from, size), Err(e) => Err(e) };
+    object::release(s, o);
+    r
+}
+/// Looks whether it ended, no more often than a wait needs.
+pub fn refresh<S: Sys>(s: &S, o: u64) {
+    // A child's first thread counts as running while its process does, until something is asked of it.
+    if !there(o) || (peek(o + HOLDS) == 0 && peek(o + THERE) == 0) { return; }
+    let now = s.ticks();
+    if peek(o + ASKED) != 0 && now.wrapping_sub(peek(o + ASKED)) < PAUSE { return; }
+    poke(o + ASKED, now);
+    let p = peek(o + PROCESS_OF);
+    crate::peers::refresh(s, p);
+    // A child's own end is told by its watcher. Its first thread can end before it, but not before it was let go.
+    let code = if peek(p + SIGNAL) != 0 { peek(p + CODE) } else {
+        if peek(o + crate::child::GO) != 0 { return; }
+        let start = s.t(crate::own::SCRATCH);
+        let r = ask(s, o, STATE_OF, 0, 0, 0).map(|a| (peek(a + 16), peek(a + 24)));
+        s.set_t(crate::own::SCRATCH, start);
+        match r { Ok((ended, code)) => if ended != 0 { code } else { return }, Err(_) => return }
+    };
+    if peek(o + SIGNAL) != 0 { return; }
+    poke(o + CODE, code & 0xFFFFFFFF);
+    poke(o + ENDED, s.now());
+    poke(o + SIGNAL, 1);
+}
+/// Its TEBs, or zeros.
+pub fn blocks<S: Sys>(s: &S, o: u64) -> (u64, u64) { match ask(s, o, STATE_OF, 0, 0, 0) { Ok(a) => (peek(a + 32), peek(a + 40)), Err(_) => (0, 0) } }
+/// SuspendThread and ResumeThread: the count before.
+pub fn suspend<S: Sys>(s: &S, o: u64) -> Result<u64, u64> { ask(s, o, SUSPEND, 0, 0, 0).map(|a| peek(a + 16)) }
+pub fn resume<S: Sys>(s: &S, o: u64) -> Result<u64, u64> { ask(s, o, RESUME, 0, 0, 0).map(|a| peek(a + 16)) }
+pub fn terminate<S: Sys>(s: &S, o: u64, code: u64) -> Result<(), u64> { ask(s, o, TERMINATE, code, 0, 0).map(|_| ()) }
+/// Its registers, into a CONTEXT that was checked and whose flags say what is wanted. Without the upper halves of YMM.
+pub fn get<S: Sys>(s: &S, o: u64, to: u64, narrow: bool) -> Result<(), u64> {
+    let size = context_size(to, narrow);
+    let a = ask(s, o, GET, if narrow { 1 } else { 0 }, size, to)?;
+    copy(to, a + door::ANSWER, size);
+    Ok(())
+}
+pub fn set<S: Sys>(s: &S, o: u64, from: u64, narrow: bool) -> Result<(), u64> { ask(s, o, SET, if narrow { 1 } else { 0 }, context_size(from, narrow), from).map(|_| ()) }
+fn context_size(at: u64, narrow: bool) -> u64 {
+    if !narrow { CONTEXT_SIZE } else if peek32(at) & 0x20 != 0 { narrow_exception::CONTEXT_SIZE } else { narrow_exception::CONTEXT_SIZE - 512 }
+}
+
+// What the door of the thread's own process does.
+
+pub fn answer<S: Sys>(s: &S, h: u64, what: u64, value: u64, given: u64, extra: u64, b: &mut Buffer<S>) -> Result<(), u64> {
+    let o = object::get(s, h, THREAD_OBJECT)?;
+    let t = threads::records_of(o);
+    if what == STATE_OF {
+        poke(b.at + 16, peek(o + SIGNAL));
+        poke(b.at + 24, peek(o + CODE));
+        if t != 0 { poke(b.at + 32, peek(t + TEB)); poke(b.at + 40, if s.narrow() { peek(t + TEB32) } else { 0 }); }
+        return Ok(());
+    }
+    if t == 0 { return Err(ACCESS_DENIED); }
+    match what {
+        SUSPEND => { let before = threads::suspend(s, o); poke(b.at + 16, before); }
+        RESUME => { let before = threads::resume(s, o); poke(b.at + 16, before); }
+        TERMINATE => threads::terminate(s, o, value),
+        GET | SET => {
+            let narrow = value != 0;
+            if extra < if narrow { narrow_exception::CONTEXT_SIZE - 512 } else { CONTEXT_SIZE } { return Err(INVALID_PARAMETER); }
+            if extra < context_size(given, narrow) { return Err(INVALID_PARAMETER); }
+            threads::wait_still(s, o);
+            if what == SET {
+                if narrow { narrow_exception::restore_at(t, given); } else { exception::restore_at(t, given); }
+                return Ok(());
+            }
+            let flags = peek32(given + if narrow { 0 } else { 0x30 });
+            let place = scratch(s, CONTEXT_SIZE);
+            fill(place, 0, CONTEXT_SIZE);
+            if narrow { copy(place, given, extra); narrow_exception::capture_at(t, place, flags); } else { exception::capture_at(t, place); poke32(place + 0x30, flags); }
+            b.bytes(place, context_size(given, narrow));
+        }
+        _ => return Err(NOT_SUPPORTED),
+    }
+    Ok(())
+}

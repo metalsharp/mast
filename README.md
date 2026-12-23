@@ -49,6 +49,7 @@ ___
 | [M4](docs/m4.md) | Windows, controls, dialogs, the shell and C++ runtimes |
 | [M5](docs/m5.md) | In progress: graphics, sound, controllers, launchers and media |
 | [32-bit programs](docs/m5-32bit.md) | How 32-bit x86 programs run, part of M5 |
+| [M6](docs/m6.md) | Debugging by programs, printing |
 | [Blood](docs/blood.md) | Where the Blood language could help Mast, not started |
 
 | Rules and origins | |
