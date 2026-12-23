@@ -14,6 +14,10 @@ __declspec(dllimport) const void *shift_place(void);
 __declspec(dllimport) uint64_t blocker_work(uint64_t seed, int rounds);
 #endif
 
+#ifndef BASE
+#define BASE 0x1E000000000ull
+#endif
+
 int main(void) {
     for (uint64_t seed = 1; seed < 6; seed++) printf("%llu: %016llx\n", (unsigned long long)seed, (unsigned long long)shift_work(seed, 200000));
 #ifdef BLOCKED
@@ -22,6 +26,6 @@ int main(void) {
     printf("blocked: %016llx\n", (unsigned long long)shift_work(9, 1000));
 #endif
     HMODULE m = GetModuleHandleA("shift.dll");
-    fprintf(stderr, "shift.dll at %s base, %p\n", (uintptr_t)m == 0x1E000000000ull ? "its preferred" : "another", (void *)m);
+    fprintf(stderr, "shift.dll at %s base, %p\n", (uintptr_t)m == BASE ? "its preferred" : "another", (void *)m);
     return 0;
 }

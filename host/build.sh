@@ -35,6 +35,7 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/locale.m -o build/
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
 compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
+compile -Wall -Werror -O2 -c host/translations.c -o build/host/translations.o
 compile -Wall -Werror -O2 -I "$third/native/include" -c host/tls.c -o build/host/tls.o
 compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
 compile -Wall -Werror -O2 -c host/sockets.c -o build/host/sockets.o

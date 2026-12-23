@@ -6993,7 +6993,7 @@ Besides the pages:
 | `NtSetTimer` | ntdll.dll, ntdll.dll | partial | `runtime/src/timer.rt` | no page of its own | – | Waits | Waits |
 | `NtSetTimerResolution` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `NtSetValueKey` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntsetvaluekey) | – | Waits | Waits |
-| `NtShutdownSystem` | ntdll.dll | stub | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntshutdownsystem) | – | Waits | Waits |
+| `NtShutdownSystem` | ntdll.dll, ntdll.dll | stub | `runtime/src/loader_lock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/nf-ntdef-ntshutdownsystem) | – | Waits | Waits |
 | `NtSignalAndWaitForSingleObject` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtSuspendThread` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtTerminateProcess` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ntterminateprocess) | – | Waits | Waits |

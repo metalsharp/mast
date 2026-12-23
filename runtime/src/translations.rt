@@ -11,6 +11,8 @@
 //! copied; the blocks stay in the file, and each is checked and copied into the code cache when the program gets
 //! there. Nothing runs from disk.
 //!
+//! The folder holds at most 1 GB, see host/translations.c: what was used longest ago makes room for what is new.
+//!
 //! Few programs run much of their libraries, and no one can tell which part from the file alone. So beside each file
 //! there is another, NAME-used, that every process with the image maps and to which it adds where it had to
 //! translate, see `x86_learn`. The next translation ahead of time begins with those places. What they say is advice:
@@ -68,6 +70,12 @@ const USED_NOTED: u64 = 24;
 const USED: u64 = 64;
 const MOST_USED: u64 = 1 << 21;
 const USED_FILE: u64 = USED + 4 * MOST_USED;
+/// How large that file is for the module's image. Once a page of it is written the disk gives all of it room, so there
+/// is a place for every 16 bytes of the image, which is about a block's size, and no more.
+fn used_size(m: u64) -> u64 {
+    let size = (USED + peek(m + module::SIZE) / 4 + 0x3FFF) & !0x3FFF;
+    if size > USED_FILE { USED_FILE } else { size }
+}
 /// How many new places are worth another translation, and how many seconds the program runs before it.
 const WORTH: u64 = 1500;
 const WAIT: u64 = 45;
@@ -264,7 +272,8 @@ fn take(s: &Mac, fd: u64, secret: u64, name: u64, length: u64, m: u64) -> bool {
 }
 
 /// The file of what was learned about the image, mapped. 0 if there can't be one.
-fn learned(s: &Mac, fd: u64, name: u64, length: u64) -> u64 {
+fn learned(s: &Mac, fd: u64, name: u64, length: u64, m: u64) -> u64 {
+    let whole = used_size(m);
     let mut b = Buffer::new(s);
     b.bytes(name, length);
     b.text(b"-used");
@@ -272,9 +281,10 @@ fn learned(s: &Mac, fd: u64, name: u64, length: u64) -> u64 {
     if file == 0xFFFFFFFF { return 0; }
     let stat = scratch(s, 144);
     let size = if host::fstat(file, stat) & 0xFFFFFFFF == 0 { peek(stat + 96) } else { 0 };
-    // It has holes where nothing was written yet, so its size costs nothing.
-    let good = size == USED_FILE || host::ftruncate(file, USED_FILE) & 0xFFFFFFFF == 0;
-    let map = if good { host::mmap(0, USED_FILE, READ_AND_WRITE, SHARED_MAP, file, 0) } else { 0xFFFFFFFFFFFFFFFF };
+    // Its time says when the image was last used.
+    host::futimens(file, 0);
+    let good = size >= whole || host::ftruncate(file, whole) & 0xFFFFFFFF == 0;
+    let map = if good { host::mmap(0, whole, READ_AND_WRITE, SHARED_MAP, file, 0) } else { 0xFFFFFFFFFFFFFFFF };
     host::close(file);
     if map >= 0xFFFFFFFFFFFFF000 { return 0; }
     if peek(map) != USED_MAGIC { poke(map + USED_COUNT, 0); poke(map + USED_BUILT, 0); poke(map + USED_NOTED, 0); poke(map, USED_MAGIC); }
@@ -286,10 +296,10 @@ fn grown(map: u64) -> bool {
 }
 /// From now on, what is translated of the image is noted. Gives whether enough was learned before.
 fn follow(s: &Mac, fd: u64, name: u64, length: u64, m: u64) -> bool {
-    let map = learned(s, fd, name, length);
+    let map = learned(s, fd, name, length, m);
     if map == 0 { return false; }
     let much = grown(map);
-    if host::x86_learn(s.thread, peek(m + module::BASE), peek(m + module::SIZE), map, USED_FILE) == 0 { host::munmap(map, USED_FILE); }
+    if host::x86_learn(s.thread, peek(m + module::BASE), peek(m + module::SIZE), map, used_size(m)) == 0 { host::munmap(map, used_size(m)); }
     much
 }
 /// Whether this process is the one that translates the image: until it ends, others get no for an answer.
@@ -384,9 +394,9 @@ pub fn make(s: &Mac) -> u64 {
         let probe = host::openat(fd, name, O_READ | 0x1000000, 0) & 0xFFFFFFFF;
         let there = probe != 0xFFFFFFFF;
         if there { host::close(probe); }
-        let map = learned(s, fd, name, length);
+        let map = learned(s, fd, name, length, m);
         let much = map != 0 && grown(map);
-        if map != 0 { host::munmap(map, USED_FILE); }
+        if map != 0 { host::munmap(map, used_size(m)); }
         if (there && !much) || !mine(s, fd, name, length) { continue; }
         poke(e, 1); poke(e + 8, name); poke(e + 16, length);
         // Another may have done it before this one had the lock.
@@ -404,10 +414,11 @@ pub fn make(s: &Mac) -> u64 {
         while i < count {
             let e = work + 24 * i;
             if peek(e) != 0 {
-                let map = learned(s, fd, peek(e + 8), peek(e + 16));
+                let m = module::nth(s, i);
+                let map = learned(s, fd, peek(e + 8), peek(e + 16), m);
                 let much = map != 0 && grown(map);
-                if map != 0 { host::munmap(map, USED_FILE); }
-                if much { write(s, fd, secret, module::nth(s, i), peek(e + 8), peek(e + 16)); }
+                if map != 0 { host::munmap(map, used_size(m)); }
+                if much { write(s, fd, secret, m, peek(e + 8), peek(e + 16)); }
             }
             i += 1;
         }
@@ -416,14 +427,26 @@ pub fn make(s: &Mac) -> u64 {
     0
 }
 
+/// Whether the cache has room for `need` bytes more for the image, once what was used longest ago is gone. The folder
+/// stays locked until `unlock`, so that no other process fills that room.
+fn room(fd: u64, name: u64, need: u64) -> bool {
+    host::flock(fd, 2);
+    host::mast_translations_room(fd, name, need) & 0xFFFFFFFF != 0
+}
+fn unlock(fd: u64) { host::flock(fd, 8); }
+
 fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
     let (base, size) = (peek(m + module::BASE), peek(m + module::SIZE));
+    // Without room for as little as half the image's size there is no use in translating it.
+    let likely = room(fd, name, size / 2);
+    unlock(fd);
+    if !likely { let w = words(s, b"the translation cache is full"); say(s, m, base, w, crate::launch::length(w), 0, 0); return; }
     let image = pe::Image { base, size };
     let starts = mac::large(8 * (MOST_STARTS + MOST_USED));
     let mut n = 0u64;
     // What programs were seen to run comes first.
-    let used = learned(s, fd, name, length);
-    let taken = if used == 0 || peek(used + USED_COUNT) > MOST_USED { 0 } else { peek(used + USED_COUNT) };
+    let used = learned(s, fd, name, length, m);
+    let taken = if used == 0 || peek(used + USED_COUNT) > (used_size(m) - USED) / 4 { 0 } else { peek(used + USED_COUNT) };
     let noted = if taken == 0 { 0 } else { peek(used + USED_NOTED) };
     let mut k = 0u64;
     while k < taken {
@@ -478,7 +501,7 @@ fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
         b.text(b".");
         b.number(host::getpid() & 0xFFFFFFFF, false);
         let part = b.ended();
-        let file = host::openat(fd, part, O_WRITE_NEW, 0x1A4) & 0xFFFFFFFF;
+        let file = if room(fd, name, total) { host::openat(fd, part, O_WRITE_NEW, 0x1A4) & 0xFFFFFFFF } else { 0xFFFFFFFF };
         if file != 0xFFFFFFFF {
             let mut done = 0u64;
             while done < total {
@@ -492,8 +515,9 @@ fn write(s: &Mac, fd: u64, secret: u64, m: u64, name: u64, length: u64) {
                 if used != 0 { poke(used + USED_BUILT, noted); }
             } else { host::unlinkat(fd, part, 0); }
         }
+        unlock(fd);
     }
-    if used != 0 { host::munmap(used, USED_FILE); }
+    if used != 0 { host::munmap(used, used_size(m)); }
     host::munmap(at, MOST_FILE);
 }
 

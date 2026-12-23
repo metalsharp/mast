@@ -14,7 +14,7 @@ here=tests/translator out=build/tests/translator rounds=${1:-1} size=${2:-20}
 rm -rf "$out" && mkdir -p "$out/containers"
 x86_64-w64-mingw32-gcc -O2 "$here/work.c" -o "$out/work.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/changes.c" -o "$out/changes.exe"
-mast=build/mast.framework/Helpers/mast
+mast=${MAST:-build/mast.framework/Helpers/mast}
 export MAST_CONTAINERS="$PWD/$out/containers" MAST_TRANSLATIONS="$PWD/$out/translations"
 now() { python3 -c 'import time; print(time.time())'; }
 for program in "work.exe $rounds $size" "changes.exe"; do
@@ -69,11 +69,13 @@ echo "translation cache: a changed block or file is refused, and the program run
 
 # An image moved from the base it was translated at: shift.dll, translated where it prefers to be when moved_a.exe
 # loads it, and taken from the cache by moved_b.exe, where blocker.dll has that base first.
+# Once with a base above 4 GB, and once with one below, as the DLLs of Visual C++ 2010 have.
+for base in 0x1e000000000 0x79730000; do
 mkdir -p "$out/moved"
-x86_64-w64-mingw32-gcc -O2 -mcmodel=large -shared "$here/shift.c" -o "$out/moved/shift.dll" -Wl,--image-base,0x1e000000000 -Wl,--out-implib,"$out/moved/libshift.a"
-x86_64-w64-mingw32-gcc -O2 -shared "$here/blocker.c" -o "$out/moved/blocker.dll" -Wl,--image-base,0x1e000000000 -L"$out/moved" -lshift -Wl,--out-implib,"$out/moved/libblocker.a"
-x86_64-w64-mingw32-gcc -O2 "$here/moved.c" -o "$out/moved/moved_a.exe" -L"$out/moved" -lshift
-x86_64-w64-mingw32-gcc -O2 -DBLOCKED "$here/moved.c" -o "$out/moved/moved_b.exe" -L"$out/moved" -lblocker -lshift
+x86_64-w64-mingw32-gcc -O2 -mcmodel=large -shared "$here/shift.c" -o "$out/moved/shift.dll" -Wl,--image-base,$base -Wl,--out-implib,"$out/moved/libshift.a"
+x86_64-w64-mingw32-gcc -O2 -shared "$here/blocker.c" -o "$out/moved/blocker.dll" -Wl,--image-base,$base -L"$out/moved" -lshift -Wl,--out-implib,"$out/moved/libblocker.a"
+x86_64-w64-mingw32-gcc -O2 -DBASE="${base}ull" "$here/moved.c" -o "$out/moved/moved_a.exe" -L"$out/moved" -lshift
+x86_64-w64-mingw32-gcc -O2 -DBLOCKED -DBASE="${base}ull" "$here/moved.c" -o "$out/moved/moved_b.exe" -L"$out/moved" -lblocker -lshift
 rm -rf "$MAST_TRANSLATIONS"
 MAST_INTERPRET=1 "$mast" run "$out/moved/moved_a.exe" > "$out/interpreted.txt" 2> "$out/where.txt"
 grep -q "its preferred base" "$out/where.txt" || { echo "moved_a.exe: shift.dll isn't at its preferred base"; exit 1; }
@@ -82,7 +84,8 @@ MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/moved/moved_b.exe" > "$out/cached.txt"
 grep -q "another base" "$out/said.txt" || { echo "moved_b.exe: shift.dll wasn't moved"; cat "$out/said.txt"; exit 1; }
 grep -q "blocks from the translation cache for shift.dll, moved" "$out/said.txt" || { echo "moved_b.exe: shift.dll's translation wasn't taken"; cat "$out/said.txt"; exit 1; }
 cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "moved_b.exe: the output differs"; diff "$out/cached.txt" "$out/interpreted.txt"; exit 1; }
-echo "translation cache: $(grep -o '[0-9]* blocks from the translation cache for shift.dll, moved' "$out/said.txt"), the same output"
+echo "translation cache: preferring $base, $(grep -o '[0-9]* blocks from the translation cache for shift.dll, moved' "$out/said.txt"), the same output"
+done
 
 # A DLL that LoadLibrary brings: looked up when it loads, and translated by a mast-translate that loads it too.
 x86_64-w64-mingw32-gcc -O2 -DSALT=7 -shared "$here/shift.c" -o "$out/moved/late.dll"
@@ -93,3 +96,33 @@ MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/moved/late.exe" > "$out/cached.txt" 2>
 grep -q "blocks from the translation cache for late.dll" "$out/said.txt" || { echo "late.exe: late.dll's translation wasn't taken"; cat "$out/said.txt"; exit 1; }
 cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "late.exe: the output differs"; exit 1; }
 echo "translation cache: $(grep -o '[0-9]* blocks from the translation cache for late.dll[a-z, ]*' "$out/said.txt"), loaded by LoadLibrary, the same output"
+
+# The limit: with 24 MB allowed, a new translation makes room by dropping other versions' files and then what was used
+# longest ago. What was used within the hour stays, and if that alone fills the cache nothing more is written.
+rm -rf "$MAST_TRANSLATIONS" && mkdir -p "$MAST_TRANSLATIONS"
+MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/late.exe" > /dev/null
+version=$(ls "$MAST_TRANSLATIONS" | sed -nE 's/^[0-9a-f]{64}-v([0-9]+)$/\1/p' | head -1)
+rm -rf "$MAST_TRANSLATIONS" && mkdir -p "$MAST_TRANSLATIONS"
+plant() { # letter, version, MB, minutes ago
+  local name; name=$(printf "$1%.0s" $(seq 64))-v$2
+  dd if=/dev/zero of="$MAST_TRANSLATIONS/$name" bs=1048576 count="$3" 2> /dev/null
+  echo 0 > "$MAST_TRANSLATIONS/$name-used"
+  touch -t "$(date -v-"$4"M +%Y%m%d%H%M.%S)" "$MAST_TRANSLATIONS/$name" "$MAST_TRANSLATIONS/$name-used"
+}
+there() { ls "$MAST_TRANSLATIONS" | grep -c "^$1$1$1.*" || true; }
+plant a 1 8 5; plant b "$version" 8 300; plant c "$version" 8 200; plant d "$version" 8 10
+echo half > "$MAST_TRANSLATIONS/$(printf 'e%.0s' $(seq 64))-v$version.1234"
+echo mine > "$MAST_TRANSLATIONS/another file"
+MAST_TRANSLATIONS_LIMIT=24 MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/late.exe" > "$out/cached.txt"
+cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "late.exe: the output with a limit differs"; exit 1; }
+kept="$(there a) $(there b) $(there c) $(there d) $(there e)"
+[ "$kept" = "0 0 2 2 0" ] || { echo "the limit kept '$kept' of the files, not '0 0 2 2 0'"; ls -la "$MAST_TRANSLATIONS"; exit 1; }
+[ -f "$MAST_TRANSLATIONS/another file" ] || { echo "the limit removed a file that isn't the cache's"; exit 1; }
+size=$(du -sk "$MAST_TRANSLATIONS" | cut -f1)
+[ "$size" -le 24576 ] || { echo "the cache has $size KB, more than its limit"; exit 1; }
+rm -rf "$MAST_TRANSLATIONS" && mkdir -p "$MAST_TRANSLATIONS"
+plant d "$version" 23 10
+MAST_TRANSLATIONS_LIMIT=24 MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/late.exe" > "$out/cached.txt"
+cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "late.exe: the output with a full cache differs"; exit 1; }
+[ "$(there d)" = 2 ] && [ -z "$(ls "$MAST_TRANSLATIONS" | grep -E -- '-v[0-9]+$' | grep -v '^ddd')" ] || { echo "a full cache was written to, or lost what was just used"; ls -la "$MAST_TRANSLATIONS"; exit 1; }
+echo "translation cache: stays within its limit, and drops what was used longest ago"

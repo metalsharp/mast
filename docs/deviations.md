@@ -10,7 +10,7 @@
 | `IFileDialogEvents` | Called while the user is in the dialog | Called once the panel is done, before `Show` returns; a program's button closes the panel for the time of its event | The dialog is the Mac's own panel |
 | `SHBrowseForFolder` with a function | The function hears of each choice in the dialog, and can hold back OK | It hears of the choice once the panel is done, and its window is never shown | The dialog is the Mac's own panel |
 | Folders of the shell | Views, menus and the shell's own folders, as the bin | Those of files, and a desktop with the drives and what is in the Desktop folder | There is no Explorer |
-| Assemblies side by side | A DLL is taken from `WinSxS` only if a manifest names its assembly | It is also taken, of the newest version, without a manifest, once nothing else has the name | A game finds the C++ library that its redistributable installed |
+| Assemblies side by side | A DLL is taken from `WinSxS` only if a manifest names its assembly | It is also taken, of the newest version, without a manifest: the Visual C++ runtimes of 2005 and 2008 before Mast's own, anything else once nothing else has the name. `FindActCtxSectionString` says the same | A game finds the C++ library that its redistributable installed |
 | `SetDeviceGammaRamp` | The display has the ramp until another is set | Only while the program is in front in full screen | The rest of the Mac keeps its colors |
 | `FlashWindowEx` | The title bar and the taskbar's button flash | The Dock icon bounces, once or until the program is in front | The Mac's way to say it |
 | The `WNet` functions | Network connections | No network and no connections | The Mac mounts shares itself |

@@ -6,6 +6,7 @@
 
 #include <dispatch/dispatch.h>
 #include <mast/mast.h>
+#include <removefile.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -209,6 +210,7 @@ int main(int argc, char **argv) {
 
     mast_caps caps = {sizeof caps};
     CHECK(mast_capabilities(&caps) == MAST_OK && caps.pages_4k && caps.x86_ordering && caps.address_space);
+    CHECK(removefile(folder, NULL, REMOVEFILE_RECURSIVE) == 0);
     printf("framework: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

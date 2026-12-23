@@ -149,6 +149,31 @@ static void names(void) {
     for (unsigned i = 0; i < sizeof n / sizeof *n; i++) check(!!GetProcAddress(LoadLibraryA(n[i][0]), n[i][1]), n[i][1]);
 }
 
+/* An installer's files over Mast's: a Visual C++ runtime is the installed one and starts by its own code, any other stays Mast's. */
+static void over(void) {
+    CHECK(CopyFileA("installed.dll", "C:\\Windows\\System32\\msvcr100.dll", FALSE));
+    CHECK(CopyFileA("installed.dll", "C:\\Windows\\System32\\dbghelp.dll", FALSE));
+    HMODULE r = LoadLibraryA("msvcr100.dll"), d = LoadLibraryA("dbghelp.dll"), w = LoadLibraryA("C:\\Windows\\System32\\msvcr120.dll");
+    int (*f)(void) = (void *)GetProcAddress(r, "mast_test_started");
+    CHECK(f && f() == 1);
+    CHECK(d && !GetProcAddress(d, "mast_test_started") && GetProcAddress(d, "SymInitialize"));
+    CHECK(w && GetProcAddress(w, "malloc"));
+    DeleteFileA("C:\\Windows\\System32\\msvcr100.dll"); DeleteFileA("C:\\Windows\\System32\\dbghelp.dll");
+    /* Those of 2008 are installed side by side. The runtime asks whether an assembly has it, and doesn't start otherwise. */
+    const char *folder = sizeof(void *) == 8 ? "C:\\Windows\\WinSxS\\amd64_mast.test_0_9.0.1.2_none_0" : "C:\\Windows\\WinSxS\\x86_mast.test_0_9.0.1.2_none_0";
+    char file[300], got[300] = "";
+    ACTCTX_SECTION_KEYED_DATA data = {sizeof data};
+    CHECK(!FindActCtxSectionStringA(0, NULL, 2, "msvcr90.dll", &data));
+    CreateDirectoryA("C:\\Windows\\WinSxS", NULL);
+    CHECK(CreateDirectoryA(folder, NULL));
+    sprintf(file, "%s\\msvcr90.dll", folder);
+    CHECK(CopyFileA("installed.dll", file, FALSE));
+    CHECK(FindActCtxSectionStringA(0, NULL, 2, "MSVCR90.dll", &data) && !FindActCtxSectionStringA(0, NULL, 2, "msvcr100.dll", &data));
+    HMODULE side = LoadLibraryA("msvcr90.dll");
+    CHECK(side && GetModuleFileNameA(side, got, sizeof got) && !lstrcmpiA(got, file) && (f = (void *)GetProcAddress(side, "mast_test_started")) && f() == 1);
+    DeleteFileA(file); RemoveDirectoryA(folder);
+}
+
 int main(int argc, char **argv) {
     const char *p = argc > 1 ? argv[1] : "";
     if (!strcmp(p, "run")) { /* run PROGRAM ARGUMENTS */
@@ -158,7 +183,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(p, "base")) { CHECK((ULONG_PTR)GetModuleHandleA(NULL) == ((ULONG_PTR)1 << 16 << 16)); void *q = malloc(1000); CHECK(q); free(q); }
     else if (!strcmp(p, "fusion")) fusion(0); else if (!strcmp(p, "unfusion")) fusion(1); else if (!strcmp(p, "inf")) inf(); else if (!strcmp(p, "rights")) rights();
-    else if (!strcmp(p, "versions")) versions(); else if (!strcmp(p, "delay")) delay(); else if (!strcmp(p, "media")) media(); else if (!strcmp(p, "names")) names();
+    else if (!strcmp(p, "versions")) versions(); else if (!strcmp(p, "delay")) delay(); else if (!strcmp(p, "media")) media(); else if (!strcmp(p, "names")) names(); else if (!strcmp(p, "over")) over();
     else { printf("no such part\n"); return 2; }
     printf("%s: done, %d failed\n", p, failed);
     return failed;

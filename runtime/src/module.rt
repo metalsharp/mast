@@ -130,9 +130,18 @@ pub fn shipped_runtime<S: Sys>(s: &S, wanted: Wide) -> bool {
         || starts(s, wanted, b"concrt") || starts(s, wanted, b"vccorlib") || starts(s, wanted, b"vcomp")
 }
 
+/// Whether a name ends with `end`, which is in small letters.
+fn ends(w: Wide, end: &[u8]) -> bool { let n = end.len() as u64; w.count >= n && w.from(w.count - n).is(end) }
+
+/// Whether it is a Visual C++ runtime of 2005 or 2008 that the loader takes from an assembly. Such a runtime asks for that as
+/// it starts, and doesn't run otherwise.
+pub fn of_assembly<S: Sys>(s: &S, wanted: Wide) -> bool {
+    shipped_runtime(s, wanted) && (ends(wanted, b"80.dll") || ends(wanted, b"90.dll")) && side_by_side(s, wanted).is_some()
+}
+
 /// Where a DLL of an assembly side by side is: in the folder of one that the program's manifest needs, beside the program,
 /// or among those installed in WinSxS, of the newest version. (Mast's own DLLs stand for Windows' whatever a manifest
-/// says; what is found here is what they don't have, as MFC.) No manifest is asked about WinSxS.
+/// says, but for the Visual C++ runtimes.) No manifest is asked about WinSxS.
 fn side_by_side<S: Sys>(s: &S, wanted: Wide) -> Option<Wide> {
     let exe = full_path(nth(s, 0));
     let mut i = 0u64;
@@ -181,39 +190,42 @@ fn version_in(name: Wide) -> u64 {
 
 /// Where a DLL is found: the DLL set first, then the folders of the search order. A Visual C++ runtime beside the
 /// program comes before the DLL set.
-fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<(Wide, bool)> {
+fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<Wide> {
     if wanted.find(92) < wanted.count || wanted.find(47) < wanted.count {
         let whole = path::full(s, wanted);
-        return if exists(s, whole) { Some((whole, false)) } else { None };
+        return if exists(s, whole) { Some(whole) } else { None };
     }
     if shipped_runtime(s, wanted) {
         let exe = full_path(nth(s, 0));
         let beside = join(s, exe.first(exe.after_last(92)), wanted);
-        if exists(s, beside) { return Some((beside, false)); }
+        if exists(s, beside) { return Some(beside); }
+        // Those of 2005 and 2008 are installed side by side, and their C++ library and MFC count on the C runtime that was
+        // installed with them.
+        if of_assembly(s, wanted) { return side_by_side(s, wanted); }
     }
     // Windows has no SDL. Mast brings one along for programs that count on finding it, and it is the last to be asked.
     let extra = starts(s, wanted, b"sdl2") || starts(s, wanted, b"sdl3");
     let system = join(s, path::system_folder(s), wanted);
     if !extra { match path::resolve(s, system) {
-        Ok(spot) => if s.stat(s.p(ROOT_SYSTEM), spot.path).is_ok() { return Some((system, true)); },
+        Ok(spot) => if s.stat(s.p(ROOT_SYSTEM), spot.path).is_ok() { return Some(system); },
         Err(_) => {}
     } }
     let own = join(s, from, wanted);
-    if from.count != 0 && exists(s, own) { return Some((own, false)); }
+    if from.count != 0 && exists(s, own) { return Some(own); }
     let exe = full_path(nth(s, 0));
     let beside = join(s, exe.first(exe.after_last(92)), wanted);
-    if exists(s, beside) { return Some((beside, false)); }
+    if exists(s, beside) { return Some(beside); }
     let mut k = 0u64;
     loop {
         let Some(folder) = crate::system::folders(s, k) else { break; };
         let place = join(s, folder, wanted);
-        if exists(s, place) { return Some((place, false)); }
+        if exists(s, place) { return Some(place); }
         k += 1;
     }
     let windows = crate::own::ascii(s, b"C:\\Windows");
     for folder in [path::system_folder(s), windows, Wide { at: s.p(CURRENT_FOLDER), count: s.p(CURRENT_FOLDER + 8) }].iter() {
         let place = join(s, *folder, wanted);
-        if exists(s, place) { return Some((place, false)); }
+        if exists(s, place) { return Some(place); }
     }
     match crate::process::variable(s, crate::own::ascii(s, b"PATH")) {
         Some(list) => {
@@ -221,13 +233,13 @@ fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<(Wide, bool)> {
             while rest.count != 0 {
                 let n = rest.find(59);
                 let place = join(s, rest.first(n), wanted);
-                if n != 0 && exists(s, place) { return Some((place, false)); }
+                if n != 0 && exists(s, place) { return Some(place); }
                 rest = rest.from(n + 1);
             }
         }
         None => {}
     }
-    match side_by_side(s, wanted) { Some(place) => Some((place, false)), None => None }
+    side_by_side(s, wanted)
 }
 
 fn say<S: Sys>(s: &S, parts: &[(&[u8], Wide)]) {
@@ -242,10 +254,17 @@ fn say<S: Sys>(s: &S, parts: &[(&[u8], Wide)]) {
 const NONE: Wide = Wide { at: 0, count: 0 };
 
 /// Maps a file and enters it among the modules. Its imports come next, in `bind`.
-fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
+fn enter<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
     let spot = path::resolve(s, at)?;
     let found = file::find(s, spot.drive, spot.path)?;
-    let file = s.open(found.root, found.path, O_READ).map_err(from_host)?;
+    // Mono is in the system layer too, and is x86 code like any program's.
+    let mono = at.count > 16 && text::same(at.first(16), ascii(s, b"C:\\Windows\\Mono\\"));
+    // An installer may have put Windows' own file in the place of one of Mast's. Mast's is the one that runs, but for a Visual C++
+    // runtime: there it is the installed one, with its own code, as the C++ library installed with it expects.
+    let layer = s.p(ROOT_SYSTEM);
+    let over = spot.drive == 67 && found.root != layer && !mono && !shipped_runtime(s, at.from(at.after_last(92))) && s.stat(layer, spot.path).is_ok();
+    let own = over || (found.root == layer && !mono);
+    let file = if over { s.open(layer, spot.path, O_READ) } else { s.open(found.root, found.path, O_READ) }.map_err(from_host)?;
     let mut il = false;
     match pe::read_headers(s, file) {
         Ok((h, b)) => {
@@ -271,9 +290,7 @@ fn enter<S: Sys>(s: &S, at: Wide, system: bool) -> Result<u64, u64> {
     // Its import and its entry point are for loaders that don't know .NET, and in the way of a process of the other kind.
     if il { poke(m + STATE, peek(m + STATE) | ONLY_IL); poke(m + ENTRY, 0); }
     // One of Mast's own, also when it is named by its whole path.
-    // Mono is in the system layer too, and is x86 code like any program's.
-    let mono = at.count > 16 && text::same(at.first(16), ascii(s, b"C:\\Windows\\Mono\\"));
-    if system || (found.root == s.p(ROOT_SYSTEM) && !mono) { poke(m + STATE, peek(m + STATE) | SYSTEM); }
+    if own { poke(m + STATE, peek(m + STATE) | SYSTEM); }
     Ok(m)
 }
 
@@ -359,8 +376,8 @@ fn bring_in<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, 
     let m = match bridged(s, wanted, from)? {
         Some(m) => { if peek(m + REFERENCES) != 0 { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } m }
         None => {
-            let Some((at, system)) = search(s, wanted, from) else { return Err(DLL_NOT_FOUND); };
-            enter(s, at, system)?
+            let Some(at) = search(s, wanted, from) else { return Err(DLL_NOT_FOUND); };
+            enter(s, at)?
         }
     };
     poke(m + REFERENCES, 1);
@@ -635,7 +652,7 @@ fn start<S: Sys>(s: &S, m: u64, fixed: bool) -> Result<bool, Fault> {
 
 /// Loads the program: its image and everything it imports. `None` with a status is a program that can't start.
 pub fn program<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
-    let m = enter(s, at, false)?;
+    let m = enter(s, at)?;
     poke(m + REFERENCES, 1);
     poke(m + STATE, peek(m + STATE) & ONLY_IL | PINNED);
     poke(s.p(PEB) + 0x10, peek(m + BASE));
@@ -673,7 +690,7 @@ pub fn begin<S: Sys>(s: &S, m: u64) -> Result<u64, Fault> {
 pub fn load_data<S: Sys>(s: &S, wanted: Wide) -> Result<u64, u64> {
     match loaded(s, wanted) { Some(m) => { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
     let wanted = with_extension(s, wanted);
-    let Some((at, _)) = search(s, wanted, NONE) else { return Err(DLL_NOT_FOUND); };
+    let Some(at) = search(s, wanted, NONE) else { return Err(DLL_NOT_FOUND); };
     let spot = path::resolve(s, at)?;
     let found = file::find(s, spot.drive, spot.path)?;
     let file = s.open(found.root, found.path, O_READ).map_err(from_host)?;

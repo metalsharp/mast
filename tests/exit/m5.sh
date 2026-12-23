@@ -38,6 +38,7 @@ if at r_Title_Screen 320; then
 else fail "no title"; fi
 pkill -TERM -P $run 2> /dev/null || true
 wait $run 2> /dev/null || true
+if grep -q "^url steam://run" "$out/opened" 2> /dev/null; then echo "m5: not run: the game wants to be started by Steam, and asked for that"; exit 2; fi
 [ ! -s "$out/alerts" ] || fail "an alert: $(head -1 "$out/alerts")"
 grep -q "DirectX11: Using hardware device" "$out/log.txt" || fail "no Direct3D 11 device"
 grep -q "Gamepad 0 connected" "$out/log.txt" || fail "no controller"
