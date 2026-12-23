@@ -31,8 +31,12 @@ enum Language {
 
     static func text(_ key: String, _ values: [String]) -> String {
         var text = words[key] ?? key
-        for (i, value) in values.enumerated() { text = text.replacingOccurrences(of: "{\(i)}", with: value) }
-        return text
+        for (i, value) in values.enumerated() {
+            // A name in the other direction stays together, and doesn't turn the words around it.
+            text = text.replacingOccurrences(of: "{\(i)}", with: isRightToLeft ? "\u{2068}\(value)\u{2069}" : value)
+        }
+        // A sentence that begins with a name such as D3DMetal still goes from right to left.
+        return isRightToLeft ? "\u{200F}" + text : text
     }
 }
 

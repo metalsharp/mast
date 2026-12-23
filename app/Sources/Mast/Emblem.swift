@@ -83,6 +83,7 @@ struct SmallMark: View {
         }
         .frame(width: size * 1024 / 440, height: size * 1024 / 440)
         .frame(width: size, height: size)
+        .neverMirrored()
         .accessibilityHidden(true)
     }
 }
@@ -115,6 +116,7 @@ struct Opening: View {
                     Emblem.Front().trim(from: 0, to: letter).stroke(paint.path, lineWidth: 1.5)
                 }
                 .frame(width: 340, height: 340)
+                .neverMirrored()
                 Text(verbatim: "Mast").font(.system(size: 30, weight: .semibold)).foregroundStyle(paint.ink).opacity(filled)
                 Text(verbatim: text ?? " ").font(Face.text).foregroundStyle(paint.soft).opacity(filled)
             }

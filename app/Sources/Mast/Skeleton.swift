@@ -13,6 +13,11 @@ extension View {
     }
 }
 
+extension View {
+    /// Mast's emblem and a tick look the same in languages that go from right to left.
+    func neverMirrored() -> some View { environment(\.layoutDirection, .leftToRight) }
+}
+
 struct Line: View {
     @Environment(\.paint) private var paint
     var vertical = false
@@ -72,14 +77,14 @@ struct SkeletonButton: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(kind == .quiet ? Face.text : Face.title)
-                .foregroundStyle(kind == .normal ? paint.ink : kind == .main ? paint.paper : paint.path)
+                .foregroundStyle(!enabled ? paint.soft : kind == .normal ? paint.ink : kind == .main ? paint.paper : paint.path)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, kind == .quiet ? 0 : 14)
                 .padding(.vertical, kind == .quiet ? 2 : 7)
-                .background { if kind == .main { paint.path } else if kind == .normal, over || configuration.isPressed { paint.shade } }
+                .background { if kind == .main, enabled { paint.path } else if kind == .normal, over || configuration.isPressed { paint.shade } }
                 .overlay(alignment: .bottom) { if kind == .quiet, over { paint.path.frame(height: 1) } }
-                .framed(kind == .quiet ? .clear : kind == .main || over ? paint.path : paint.ink)
-                .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+                .framed(kind == .quiet ? .clear : !enabled ? paint.line : kind == .main || over ? paint.path : paint.ink)
+                .opacity(configuration.isPressed ? 0.7 : 1)
                 .contentShape(Rectangle())
                 .onHover { over = $0 }
         }
@@ -237,6 +242,7 @@ struct Step<Content: View>: View {
                 Circle().strokeBorder(paint.path, lineWidth: 1.5)
                 if mark == .full {
                     Path { p in p.move(to: CGPoint(x: 9, y: 14.5)); p.addLine(to: CGPoint(x: 12.5, y: 18)); p.addLine(to: CGPoint(x: 19, y: 10.5)) }.stroke(paint.paper, lineWidth: 1.5)
+                        .neverMirrored()
                 } else {
                     Text(verbatim: "\(number)").font(Face.title).foregroundStyle(paint.path)
                 }
@@ -280,8 +286,12 @@ struct Field: View {
     @Binding var text: String
     @FocusState private var focused: Bool
     var body: some View {
-        TextField("", text: $text, prompt: Text(verbatim: title).foregroundStyle(paint.soft))
+        TextField("", text: $text)
             .textFieldStyle(.plain).font(Face.text).foregroundStyle(paint.ink).focused($focused).focusEffectDisabled()
+            // AppKit's own prompt stays at the left in languages that go from right to left.
+            .overlay(alignment: .leading) {
+                if text.isEmpty { Text(verbatim: title).font(Face.text).foregroundStyle(paint.soft).allowsHitTesting(false).accessibilityHidden(true) }
+            }
             .padding(.horizontal, 10).padding(.vertical, 7)
             .framed(focused ? paint.path : paint.line, width: focused ? 1.5 : 1)
             .accessibilityLabel(Text(verbatim: title))

@@ -222,7 +222,7 @@ struct GraphicsPage: View {
             Trouble()
             chain
             Part(title: L("graphics.next"), text: L("graphics.next.text")) {
-                Cells(options: model.choices.map { .init(id: $0.id, title: model.name($0), text: L($0.text)) }, selected: model.settings.engine.id, least: 220) {
+                Cells(options: model.choices.map { .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text)) }, selected: model.settings.engine.id, least: 220) {
                     if let engine = Engine(id: $0) { model.settings.engine = engine }
                 }
                 if let problem = model.problem(model.settings.engine) {

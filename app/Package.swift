@@ -11,5 +11,6 @@ let package = Package(
         .target(name: "MastKit"),
         .executableTarget(name: "Mast", dependencies: ["MastKit"]),
         .testTarget(name: "MastKitTests", dependencies: ["MastKit"]),
+        .testTarget(name: "MastTests", dependencies: ["Mast", "MastKit"]),
     ]
 )
