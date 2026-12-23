@@ -32,9 +32,10 @@ one() { # NAME BRIDGE PROGRAM TITLE CHECKS [ARGUMENTS...]
   echo "$name"
   local code=0
   MAST_INPUT_SCRIPT="$out/$name.script" timeout 120 "$mast" run "$program" "$@" > "$out/$name.txt" 2>&1 & local run=$!
-  # What draws with these is a game, whose windows belong to the helper that Game Mode knows.
+  # What draws with these is a game, whose windows belong to the helper that Game Mode knows. Others may still translate for
+  # programs that ran before.
   local helper=none i
-  for i in 1 2 3 4 5 6 7 8; do sleep 0.5; helper=$(for p in $(pgrep -x mast-host); do lsof -a -p "$p" -d txt -Fn 2>/dev/null; done | grep -F "$framework/" | grep -o "mast-host[a-z-]*\.app" | head -1 || true); [ -z "$helper" ] || break; done
+  for i in 1 2 3 4 5 6 7 8; do sleep 0.5; helper=$(for p in $(pgrep -x mast-host); do ps -o args= -p "$p" | grep -qF "$program" || continue; lsof -a -p "$p" -d txt -Fn 2>/dev/null; done | grep -F "$framework/" | grep -o "mast-host[a-z-]*\.app" | head -1 || true); [ -z "$helper" ] || break; done
   wait $run || code=$?
   # The Direct3D 8 program loads its DLL while it runs, so nothing says beforehand that it is one.
   if [ "$checks" != picture ] && [[ $name != dxvk-d3d8* ]] && [ "$helper" != mast-host-game.app ]; then echo "  it ran in '$helper', not in mast-host-game.app"; code=${code/#0/1}; fi
@@ -55,8 +56,9 @@ for b in "" -32; do
   one gl$b WineMetalGL "$src/winemetalgl/mast-tests/build/gl$b.exe" OpenGL "triangle hud" 500
   one gl1$b WineMetalGL "$src/winemetalgl/mast-tests/build/gl1$b.exe" OpenGL "triangle hud" 500
   one glu$b WineMetalGL "$src/winemetalgl/mast-tests/build/glu$b.exe" "" "picture hud" 500
-  # DXVK has Direct3D 8 for itself; for the others Mullion would come first, so it is chosen.
-  one dxvk-d3d8$b DXVK "$src/metalvulkan/mast-tests/build/d3d8$b.exe" Direct3D "triangle hud" 500
+  # DXVK has Direct3D 8 for itself; for the others Mullion would come first, so it is chosen. Direct3D 8 doesn't
+  # wait for the screen in a window, so it draws more to be there for the pictures.
+  one dxvk-d3d8$b DXVK "$src/metalvulkan/mast-tests/build/d3d8$b.exe" Direct3D "triangle hud" 5000
   export MAST_BRIDGES=DXVK,MetalVulkan
   for v in 9 10 11; do one dxvk-d3d$v$b DXVK "$src/mullion/mast-tests/build/d3d$v$b.exe" Direct3D "triangle hud" 500; done
   unset MAST_BRIDGES
