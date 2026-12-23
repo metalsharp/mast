@@ -35,6 +35,13 @@ python3 "$here/blocks.py" "$count" "$seed" > "$out/narrow.txt"
 AHEAD=1 "$out/blocks" < "$out/narrow.txt"
 python3 "$here/blocks.py" 10 "$seed" each > "$out/narrow-each.txt"
 EACH=10 "$out/blocks" < "$out/narrow-each.txt"
+# The same with x87 in the form for numbers that aren't doubles, which otherwise only comes after a while.
+WIDE=1 "$out/blocks" < "$out/narrow.txt"
+WIDE=1 AHEAD=1 "$out/blocks" < "$out/narrow.txt"
+grep -E '=(f|x87)' "$out/narrow-each.txt" > "$out/narrow-x87.txt"
+EACH=400 "$out/blocks" < "$out/narrow-x87.txt"
+WIDE=1 EACH=400 "$out/blocks" < "$out/narrow-x87.txt"
+MAST_NO_AFP=1 EACH=40 "$out/blocks" < "$out/narrow-x87.txt"
 python3 "$here/blocks.py" $((count * 4)) "$seed" frames > "$out/frames.txt"
 "$out/blocks" < "$out/frames.txt"
 if command -v i686-w64-mingw32-gcc > /dev/null; then

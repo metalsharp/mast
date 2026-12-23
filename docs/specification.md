@@ -220,7 +220,9 @@ Mac's.
 - **Atomics.** An instruction with `lock` becomes one atomic instruction of arm64 where there is one.
 - **NaNs.** Processors with the alternate floating point treat them as x86 does. For M1 and M2, which lack it, the code is made
   otherwise; this has been tried only by turning the feature off on an M6.
-- **x87.** 80-bit numbers are computed in software, which is exact and slow.
+- **x87.** Its results are exact to the last bit, in all three precisions. Numbers that are doubles are computed by the
+  processor's own arithmetic, others of 80 bits by [short routines on whole numbers](m5-32bit.md#x87). Sines, logarithms and the
+  like are software, and so is all x87 in 64-bit code.
 
 ---
 
@@ -492,7 +494,7 @@ But for Steam's, these are M3's figures, from before clang optimized what Rattle
 faster, 0.7 µs instead of 17.6, so today's calls should cost less than the table says.
 
 **Known costs.** Float code in scalar SSE is checked for zeros, denormals and NaNs before each operation. The first run of a program is mostly
-freshly translated. x87 is software. Nothing here has been compared with Wine by measurement.
+freshly translated. [x87](m5-32bit.md#x87) in 32-bit code takes 1 to 4 ns an operation, a sine 0.25 µs and an arctangent 2. Nothing here has been compared with Wine by measurement.
 
 ---
 
@@ -548,7 +550,7 @@ There is no Windows PC in the project, by the owner's decision, so nothing was c
 | **Steam** | Installs, updates, signs in, shows the library, starts Nidhogg 2 | Most other games, to be tried again since their redistributables run |
 | **Launchers** | Ubisoft Connect, Battle.net and Epic reach their login. Rockstar's signs in and shows its main window | Games from them |
 | **Graphics** | Direct3D 8 to 12, Vulkan, OpenGL, OpenCL | Direct3D 12 on MetalVulkan; a game with DLSS |
-| **32-bit programs** | Steam and all setups | A 32-bit game |
+| **32-bit programs** | Steam, all setups, Portal 2 and Mirror's Edge | |
 | **Video** | Test clips | A game that plays one |
 
 ---

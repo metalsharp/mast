@@ -663,6 +663,9 @@ psignb 3808;psignw 3809;psignd 380A;pabsb 381C;pabsw 381D;pabsd 381E;movq 6F;mov
 MMX_SHIFTS = {"mm_%s_i" % n: (op, digit) for n, op, digit in [("psrlw", 0x71, 2), ("psraw", 0x71, 4), ("psllw", 0x71, 6), ("psrld", 0x72, 2), ("psrad", 0x72, 4),
               ("pslld", 0x72, 6), ("psrlq", 0x73, 2), ("psllq", 0x73, 6)]}
 MMX_OTHERS = ["mm_emms", "mm_pmovmskb", "mm_movntq", "mm_movq2dq", "mm_movdq2q", "mm_pextrw", "mm_pinsrw"]
+# Between floats in xmm registers and whole numbers in these: the prefix and the opcode.
+MMX_FLOATS = {"mm_cvtpi2ps": ([], 0x2A), "mm_cvttps2pi": ([], 0x2C), "mm_cvtps2pi": ([], 0x2D), "mm_cvtpi2pd": ([0x66], 0x2A), "mm_cvttpd2pi": ([0x66], 0x2C), "mm_cvtpd2pi": ([0x66], 0x2D)}
+MMX_OTHERS += list(MMX_FLOATS)
 
 
 def mmx(r, name):
@@ -679,6 +682,10 @@ def mmx(r, name):
         return [0x0F, 0xC4] + (at_data(r.randrange(8), r.randrange(0x70)) if r.random() < 0.4 else direct(r.randrange(8), r.choice([0, 1, 2, 5, 6, 7]))) + count
     if name == "mm_movntq":
         return [0x0F, 0xE7] + at_data(r.randrange(8), r.randrange(0x70))
+    if name in MMX_FLOATS:
+        prefix, opcode = MMX_FLOATS[name]
+        place = r.randrange(0x70) & (~15 if r.random() < 0.9 else -1)
+        return prefix + [0x0F, opcode] + (at_data(r.randrange(8), place) if r.random() < 0.4 else direct(r.randrange(8), r.randrange(8)))
     if name in MMX_SHIFTS:
         return [0x0F, MMX_SHIFTS[name][0]] + direct(MMX_SHIFTS[name][1], r.randrange(8)) + count
     opcode, constant = MMX[name]

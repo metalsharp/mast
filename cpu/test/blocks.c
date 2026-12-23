@@ -105,6 +105,7 @@ static void tell(const char *name, long fast, long slow) {
 // For 32-bit code: x87 as each line starts, in the order of the state from CPU_X87_CONTROL. Mostly a few doubles or
 // floats, as its instructions leave them, with the precision that Windows, Direct3D or a C runtime sets.
 static uint64_t x87[24];
+static int all_wide;
 static void numbers(void) {
     static const uint16_t controls[] = {0x27F, 0x27F, 0x27F, 0x7F, 0x7F, 0x37F, 0xE7F, 0xC7F, 0x67F, 0xA7F, 0x17F, 0x27E, 0x25F};
     int top = rand() % 8, used = rand() % 5 == 0 ? 0 : rand() % 6 + 2, tags = 0;
@@ -130,7 +131,14 @@ static void numbers(void) {
         // A denormal is none with 80 bits, and is left out.
         x87[4 + 2 * i] = e == 0 ? 0 : 1ull << 63 | u << 11;
         x87[5 + 2 * i] = (u >> 63) << 15 | (e == 0 ? 0 : e == 0x7FF ? 0x7FFF : e + 15360);
-        if (k == 15) x87[4 + 2 * i] |= (uint64_t)rand() & 0x7FF;
+        if (k == 15 || (all_wide && e != 0 && e != 0x7FF && rand() % 3)) x87[4 + 2 * i] |= (uint64_t)rand() & 0x7FF;
+        // All bits of the significand, with exponents near each other, and now and then only a few bits.
+        if (all_wide && e != 0 && e != 0x7FF && rand() % 2) {
+            x87[4 + 2 * i] = 1ull << 63 | (uint64_t)rand() << 32 | (uint64_t)rand() << 1 | (rand() & 1);
+            if (rand() % 4 == 0) x87[4 + 2 * i] &= ~0ull << rand() % 64;
+            if (rand() % 8 == 0) x87[4 + 2 * i] |= ~0ull >> 1 >> rand() % 63;
+            if (rand() % 4) x87[5 + 2 * i] = (x87[5 + 2 * i] & 0x8000) | (16383 + rand() % 70 - 35);
+        }
     }
     if (rand() % 3) return;
     // As MMX leaves x87.
@@ -174,6 +182,9 @@ int main(void) {
     char name[32] = "", before[32] = "";
     long loaded = 0;
     if (getenv("NARROW")) {
+        // WIDE has every instruction of x87 translated in the form for numbers that aren't doubles.
+        extern uint64_t x86_wide_from(uint64_t all);
+        if (getenv("WIDE")) x86_wide_from(1), all_wide = 1;
         open_low_memory();
         x86_mode(1);
         CODE = 0x40001000;

@@ -863,17 +863,31 @@ static void script_counts(void) {
     extern uint64_t x86_cache(uint64_t);
     fprintf(stderr, "mast: blocks %llu, translated %llu, from files %llu, dropped for a write %llu, as asked %llu, collected %llu times\n", x86_cache(3), x86_cache(6), x86_cache(5), x86_cache(7), x86_cache(8), x86_cache(0));
     uint64_t *now = x86_counts();
-    static uint64_t before[128 * 256];
+    static uint64_t before[256 * 256];
     if (!now) return;
-    static uint64_t since[128 * 256];
-    for (int i = 0; i < 128 * 256; i++) { uint64_t n = now[i]; since[i] = n - before[i]; before[i] = n; }
-    for (int k = 0; k < 24; k++) {
-        int best = 0;
-        for (int i = 0; i < 128 * 256; i++) if (since[i] > since[best]) best = i;
-        if (!since[best]) break;
+    static uint64_t since[256 * 256];
+    // Rows 160 to 223 are the addresses, below. From 240 on x87 is, by opcode and ModRM, which gets 24 lines of its own.
+    for (int i = 0; i < 256 * 256; i++) { if (i >> 8 >= 160 && i >> 8 < 240) continue; uint64_t n = now[i]; since[i] = n - before[i]; before[i] = n; }
+    for (int k = 0; k < 48; k++) {
+        int best = k < 24 ? 0 : 240 << 8;
+        for (int i = best; i < (k < 24 ? 240 : 256) << 8; i++) if (since[i] > since[best]) best = i;
+        if (!since[best]) continue;
         fprintf(stderr, "mast: interpreted %d.%d %llu\n", best >> 8, best & 0xFF, since[best]);
         since[best] = 0;
     }
+    // Of x87's, where they are, see `sample` in x87.rt.
+    static uint64_t had[4096];
+    uint64_t *x87 = now + (160 << 8);
+    for (int k = 0; k < 40; k++) {
+        int best = 0;
+        for (int i = 0; i < 4096; i++) if (x87[4 * i + 1] - had[i] > x87[4 * best + 1] - had[best]) best = i;
+        uint64_t *w = x87 + 4 * best, n = w[1] - had[best];
+        if (n < 1000) break;
+        had[best] = w[1];
+        fprintf(stderr, "mast: x87 at %llx %llu times: %02llX %02llX, control %llx, status %llx, tags %llx, page %llx, doubles %llx\n", w[0], n, w[2] >> 24 & 0xFF, w[2] >> 16 & 0xFF,
+            w[2] & 0xFFFF, w[3] & 0xFFFF, w[3] >> 16 & 0xFF, w[2] >> 32, w[3] >> 32);
+    }
+    for (int i = 0; i < 4096; i++) had[i] = x87[4 * i + 1];
 }
 static void *tell_counts(void *every) { for (;;) { sleep((unsigned)(intptr_t)every); script_counts(); } return NULL; }
 static int script_slot = -1;

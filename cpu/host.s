@@ -607,3 +607,610 @@ _x86_code_epoch:
     cbz x0, 1f
     ldr x0, [x0, #176]
 1:  ret
+
+// The numbers of 80 bits of x87 in translated 32-bit code, for where they aren't doubles: see "Wide" in
+// `src/float_stack.rt`. `x86_wide` is copied behind the exits of each part of the code store, so it has only branches
+// within itself, and `x86_wide_table` says where each routine starts.
+//
+// A register is 16 bytes: a significand and the sign with the exponent, or a double and FORM, bit 63 of the second word.
+// Operands are finite normal numbers or zeros with exponents up to 0x7000, the rounding is to the nearest, and the
+// result is like them. For all else a routine gives a value that isn't 0 in x12, has changed nothing, and the interpreter runs
+// the instruction. x2 is the status word and x10 the control word. x6, x7, x11 to x17, x30 and v16 to v23 are free; the
+// flags are the guest's and stay.
+//
+// x6 has the address of the first operand's register, x7 that of the second, unless x14 and x15 have it, and x11 that
+// of the result's. x16 has the signs to turn: bit 15 of the second's, and bit 31 of the first's.
+// `sig` and `se` become a significand with its top bit set, or 0, and 16 bits with the sign and the exponent.
+.macro UNPACK sig, se, t
+    tbz \se, #63, 1f
+    lsl \t, \sig, #1
+    cbz \t, 2f
+    ubfx \t, \sig, #52, #11
+    add \t, \t, #3, lsl #12
+    add \t, \t, #0xC00
+    lsr \se, \sig, #63
+    orr \se, \t, \se, lsl #15
+    lsl \sig, \sig, #11
+    orr \sig, \sig, #0x8000000000000000
+    b 3f
+2:  lsr \se, \sig, #63
+    lsl \se, \se, #15
+    mov \sig, #0
+    b 3f
+1:  // Bit 63 is set but for a zero, whose exponent is 0. An exponent of 0x7FFF has no number.
+    tbz \sig, #63, 4f
+    ubfx \t, \se, #0, #15
+    sub \t, \t, #1
+    cmp \t, #7, lsl #12
+    b.hs Lwide_no
+    b 3f
+4:  ubfx \t, \se, #0, #15
+    orr \t, \t, \sig
+    cbnz \t, Lwide_no
+3:
+.endm
+
+.p2align 4
+.globl _x86_wide
+_x86_wide:
+Lwide_no:
+    fmov x17, d16
+    msr nzcv, x17
+    mov x12, #1
+    ret
+
+Lwide_add:
+    ldp x14, x15, [x7]
+Lwide_add_q:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+    fmov d16, x17
+    UNPACK x12, x13, x17
+    UNPACK x14, x15, x17
+    and x17, x16, #0x8000
+    eor x15, x15, x17
+    eor x13, x13, x16, lsr #16
+    cbz x12, Ladd_zero
+    cbz x14, Lwide_round_whole
+    // The greater one in x12 and x13.
+    and x6, x13, #0x7FFF
+    and x7, x15, #0x7FFF
+    cmp x12, x14
+    sbcs xzr, x6, x7
+    csel x16, x12, x14, hs
+    csel x14, x14, x12, hs
+    csel x17, x13, x15, hs
+    csel x15, x15, x13, hs
+    mov x12, x16
+    mov x13, x17
+    sub x6, x13, x15
+    eor x7, x13, x15
+    and x6, x6, #0x7FFF
+    cmp x6, #63
+    b.hi Ladd_far
+    // The other one so many places to the right, in x14 and x15.
+    eor x16, x6, #63
+    lsl x15, x14, #1
+    lsl x15, x15, x16
+    lsr x14, x14, x6
+Ladd_go:
+    tbnz x7, #15, Ladd_less
+    adds x12, x12, x14
+    b.cc Lwide_round
+    and x16, x15, #1
+    extr x15, x12, x15, #1
+    orr x15, x15, x16
+    lsr x12, x12, #1
+    orr x12, x12, #0x8000000000000000
+    add x13, x13, #1
+    b Lwide_round
+Ladd_less:
+    negs x15, x15
+    sbc x12, x12, x14
+    cbz x12, Ladd_deep
+Ladd_up:
+    clz x16, x12
+    cbz x16, Lwide_round
+    and x6, x13, #0x7FFF
+    cmp x6, x16
+    b.ls Lwide_no
+    lsl x12, x12, x16
+    lsr x6, x15, #1
+    eor x7, x16, #63
+    lsr x6, x6, x7
+    orr x12, x12, x6
+    lsl x15, x15, x16
+    sub x13, x13, x16
+    b Lwide_round
+Ladd_deep:
+    cbz x15, Lwide_nothing
+    and x6, x13, #0x7FFF
+    cmp x6, #64
+    b.ls Lwide_no
+    mov x12, x15
+    mov x15, #0
+    sub x13, x13, #64
+    b Ladd_up
+Ladd_far:
+    // Behind the greater one's bits: the last of them says that there were more.
+    cmp x6, #127
+    b.hi 1f
+    eor x16, x6, #63
+    lsl x15, x14, #1
+    lsl x15, x15, x16
+    cmp x15, #0
+    lsr x15, x14, x6
+    cset x16, ne
+    orr x15, x15, x16
+    mov x14, #0
+    b Ladd_go
+1:  mov x15, #1
+    mov x14, #0
+    b Ladd_go
+Ladd_zero:
+    cbz x14, 1f
+    mov x12, x14
+    mov x13, x15
+    b Lwide_round_whole
+1:  // Two zeros: their sign if it is the same.
+    and x13, x13, x15
+    b Lwide_zero
+Lwide_nothing:
+    mov x13, #0
+    // A zero with the sign of x13.
+Lwide_zero:
+    ubfx x13, x13, #15, #1
+    lsl x12, x13, #63
+    mov x13, #0x8000000000000000
+    mov x14, #0
+    b Lwide_put
+
+Lwide_multiply:
+    ldp x14, x15, [x7]
+Lwide_multiply_q:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+    fmov d16, x17
+    UNPACK x12, x13, x17
+    UNPACK x14, x15, x17
+    eor x16, x13, x15
+    and x16, x16, #0x8000
+    cbz x12, Lmultiply_zero
+    cbz x14, Lmultiply_zero
+    and x13, x13, #0x7FFF
+    and x15, x15, #0x7FFF
+    add x13, x13, x15
+    umulh x6, x12, x14
+    mul x15, x12, x14
+    mov x7, #16382
+    sub x13, x13, x7
+    tbnz x6, #63, 1f
+    adds x15, x15, x15
+    adc x6, x6, x6
+    sub x13, x13, #1
+1:  mov x12, x6
+Lwide_signed:
+    // The exponent may be anything.
+    sub x7, x13, #1
+    cmp x7, #7, lsl #12
+    b.hs Lwide_no
+    orr x13, x13, x16
+    b Lwide_round
+Lmultiply_zero:
+    mov x13, x16
+    b Lwide_zero
+
+    // The sum or the product with nothing behind its 64 bits.
+Lwide_round_whole:
+    mov x15, #0
+    // x12, whose top bit is set, and x15 behind it, with the sign and the exponent in x13, in the form that the control
+    // word's precision says.
+Lwide_round:
+    ubfx x7, x10, #8, #2
+    cmp x7, #3
+    b.ne Lround_short
+    mov x14, #0
+    cbz x15, Lwide_pack
+    and x16, x12, #1
+    mov x6, #0x8000000000000000
+    sub x6, x6, x16
+    mov x14, #0x20
+    cmp x15, x6
+    cinc x12, x12, hi
+    cbnz x12, Lwide_pack
+Lround_over:
+    mov x12, #0x8000000000000000
+    add x13, x13, #1
+    b Lwide_pack
+Lround_short:
+    // 53 bits or 24. 1 is no precision.
+    cmp x7, #1
+    b.eq Lwide_no
+    cmp x15, #0
+    cset x16, ne
+    orr x12, x12, x16
+    cmp x7, #0
+    mov x6, #0x7FF
+    mov x16, #0xFFFFFFFFFF
+    csel x6, x16, x6, eq
+    mov x14, #0
+    tst x12, x6
+    b.eq Lwide_pack
+    mov x14, #0x20
+    add x16, x6, #1
+    lsr x7, x6, #1
+    tst x12, x16
+    cinc x7, x7, ne
+    adds x12, x12, x7
+    bic x12, x12, x6
+    b.cs Lround_over
+    // To x11: as a double if it is one with an exponent that the templates take. x14 is what it raises.
+Lwide_pack:
+    and x16, x13, #0x7FFF
+    sub x7, x16, #1
+    cmp x7, #7, lsl #12
+    b.hs Lwide_no
+    tst x12, #0x7FF
+    b.ne Lwide_put
+    sub x7, x16, #3, lsl #12
+    sub x7, x7, #0xE00
+    cmp x7, #1024
+    b.hs Lwide_put
+    sub x16, x16, #3, lsl #12
+    sub x16, x16, #0xC00
+    ubfx x12, x12, #11, #52
+    bfi x12, x16, #52, #11
+    ubfx x7, x13, #15, #1
+    bfi x12, x7, #63, #1
+    mov x13, #0x8000000000000000
+Lwide_put:
+    stp x12, x13, [x11]
+    orr x2, x2, x14
+    fmov x17, d16
+    msr nzcv, x17
+    mov x12, #0
+    ret
+
+    // The operand in memory by the register's.
+Lwide_divide_from:
+    mrs x17, nzcv
+    mov x12, x14
+    mov x13, x15
+    ldp x14, x15, [x6]
+    b 1f
+Lwide_divide:
+    ldp x14, x15, [x7]
+Lwide_divide_q:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+1:  fmov d16, x17
+    UNPACK x12, x13, x17
+    UNPACK x14, x15, x17
+    eor x16, x13, x15
+    and x16, x16, #0x8000
+    cbz x14, Lwide_no
+    cbz x12, Lmultiply_zero
+    and x13, x13, #0x7FFF
+    and x15, x15, #0x7FFF
+    sub x13, x13, x15
+    mov x7, #16382
+    add x13, x13, x7
+    fmov d17, x16
+    // The first 64 bits of the quotient from x12 and x15, half of it by x14, 32 at a time.
+    mov x15, #0
+    cmp x12, x14
+    b.lo 2f
+    add x13, x13, #1
+    lsl x15, x12, #63
+    lsr x12, x12, #1
+2:  fmov d18, x13
+    lsr x7, x14, #32
+    udiv x6, x12, x7
+    msub x12, x6, x7, x12
+    mov w17, w14
+    mul x16, x6, x17
+    extr x12, x12, x15, #32
+    cmp x12, x16
+    b.hs 3f
+    sub x6, x6, #1
+    adds x12, x12, x14
+    b.cs 3f
+    cmp x12, x16
+    b.hs 3f
+    sub x6, x6, #1
+    add x12, x12, x14
+3:  sub x12, x12, x16
+    udiv x13, x12, x7
+    msub x12, x13, x7, x12
+    mul x16, x13, x17
+    lsl x12, x12, #32
+    cmp x12, x16
+    b.hs 4f
+    sub x13, x13, #1
+    adds x12, x12, x14
+    b.cs 4f
+    cmp x12, x16
+    b.hs 4f
+    sub x13, x13, #1
+    add x12, x12, x14
+4:  sub x7, x12, x16
+    add x12, x13, x6, lsl #32
+    // What is left is less than half of the divisor, half of it or more: 0, 1, or the top bit with and without a 1.
+    mov x15, #0
+    cbz x7, 5f
+    sub x6, x14, x7
+    cmp x7, x6
+    cset x15, ne
+    mov x6, #0x8000000000000000
+    csel x6, x6, xzr, hs
+    orr x15, x15, x6
+5:  fmov x13, d18
+    fmov x16, d17
+    b Lwide_signed
+
+    // The root. What the host's arithmetic raises has to be x87's already, see `claim`.
+Lwide_root:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+    fmov d16, x17
+    UNPACK x12, x13, x17
+    cbz x12, Lwide_zero
+    tbnz x13, #15, Lwide_no
+    // The square is x12 and x15: from 2^126 to 2^128, with an even exponent.
+    mov x15, #0
+    tbz x13, #0, 1f
+    lsl x15, x12, #63
+    lsr x12, x12, #1
+1:  add x13, x13, #3, lsl #12
+    add x13, x13, #0xFFF
+    lsr x13, x13, #1
+    // 53 bits of the root, and what they leave by twice the root for the rest. That may be one too few or too many.
+    ucvtf d17, x12
+    fsqrt d17, d17
+    fcvtzu x14, d17, #32
+    mul x6, x14, x14
+    umulh x7, x14, x14
+    subs x6, x15, x6
+    sbc x7, x12, x7
+    ucvtf d18, x6
+    scvtf d19, x7
+    mov x16, #0x43F0000000000000
+    fmov d20, x16
+    fmadd d18, d19, d20, d18
+    ucvtf d17, x14
+    fadd d17, d17, d17
+    fdiv d18, d18, d17
+    fcvtms x16, d18
+    adds x6, x14, x16
+    asr x7, x16, #63
+    adcs x7, x7, xzr
+    csinv x14, x6, xzr, eq
+2:  mul x6, x14, x14
+    umulh x7, x14, x14
+    subs x6, x15, x6
+    sbcs x7, x12, x7
+    b.pl 3f
+    sub x14, x14, #1
+    b 2b
+3:  // The rest is at most twice the root.
+    lsl x16, x14, #1
+    lsr x17, x14, #63
+    cmp x16, x6
+    sbcs xzr, x17, x7
+    b.hs 4f
+    add x14, x14, #1
+    b 2b
+4:  mov x12, x14
+    orr x15, x6, x7
+    cbz x15, Lwide_round
+    // It is behind the half if the rest is more than the root.
+    cmp x14, x6
+    sbcs xzr, xzr, x7
+    cset x15, lo
+    lsl x15, x15, #63
+    orr x15, x15, #1
+    b Lwide_round
+
+    // Bits 0 of x13 and x14: whether the first is less, and whether they are equal.
+Lwide_compare:
+    ldp x14, x15, [x7]
+Lwide_compare_q:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+    fmov d16, x17
+    UNPACK x12, x13, x17
+    UNPACK x14, x15, x17
+    orr x16, x12, x14
+    cbz x16, 3f
+    cbnz x12, 1f
+    // A zero has the exponent 0, and the other's sign.
+    and x13, x15, #0x8000
+1:  cbnz x14, 2f
+    and x15, x13, #0x8000
+2:  eor x16, x13, x15
+    tbnz x16, #15, 4f
+    // Without their sign, which is the same: whether the first is smaller, and whether they are equal.
+    eor x6, x12, x14
+    orr x6, x6, x16
+    cmp x12, x14
+    sbcs xzr, x13, x15
+    cset x16, lo
+    ubfx x7, x13, #15, #1
+    cmp x6, #0
+    cset x14, eq
+    eor x13, x16, x7
+    bic x13, x13, x14
+    b 5f
+3:  mov x13, #0
+    mov x14, #1
+    b 5f
+4:  ubfx x13, x13, #15, #1
+    mov x14, #0
+5:  fmov x17, d16
+    msr nzcv, x17
+    mov x12, #0
+    ret
+
+    // x14 is the first operand as a float, or as a double. It raises what it raises.
+Lwide_float:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+    fmov d16, x17
+    UNPACK x12, x13, x17
+    ubfx x15, x13, #15, #1
+    lsl x14, x15, #31
+    cbz x12, Lfloat_done
+    and x13, x13, #0x7FFF
+    mov x16, #0
+    mov x6, #0xFFFFFFFFFF
+    tst x12, x6
+    b.eq 1f
+    mov x16, #0x20
+    lsr x7, x6, #1
+    ubfx x14, x12, #40, #1
+    add x7, x7, x14
+    adds x12, x12, x7
+    b.cc 1f
+    mov x12, #0
+    add x13, x13, #1
+1:  mov x7, #16256
+    sub x13, x13, x7
+    sub x7, x13, #1
+    cmp x7, #254
+    b.hs Lwide_no
+    ubfx x14, x12, #40, #23
+    bfi x14, x13, #23, #8
+    bfi x14, x15, #31, #1
+    b Lfloat_raise
+Lwide_double:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+    fmov d16, x17
+    mov x14, x12
+    tbnz x13, #63, Lfloat_done
+    UNPACK x12, x13, x17
+    ubfx x15, x13, #15, #1
+    lsl x14, x15, #63
+    cbz x12, Lfloat_done
+    and x13, x13, #0x7FFF
+    mov x16, #0
+    tst x12, #0x7FF
+    b.eq 1f
+    mov x16, #0x20
+    ubfx x14, x12, #11, #1
+    add x14, x14, #0x3FF
+    adds x12, x12, x14
+    b.cc 1f
+    mov x12, #0
+    add x13, x13, #1
+1:  sub x13, x13, #3, lsl #12
+    sub x13, x13, #0xC00
+    sub x7, x13, #1
+    cmp x7, #2046
+    b.hs Lwide_no
+    ubfx x14, x12, #11, #52
+    bfi x14, x13, #52, #11
+    bfi x14, x15, #63, #1
+Lfloat_raise:
+    orr x2, x2, x16
+Lfloat_done:
+    fmov x17, d16
+    msr nzcv, x17
+    mov x12, #0
+    ret
+
+    // x14 is the first operand as a whole number below 2^62: the nearest, or the next to 0 if x16 isn't 0. x15 is what it
+    // raises, for the caller to put in x2.
+Lwide_whole:
+    mrs x17, nzcv
+    ldp x12, x13, [x6]
+    fmov d16, x17
+    UNPACK x12, x13, x17
+    mov x14, #0
+    mov x15, #0
+    cbz x12, Lfloat_done
+    and x6, x13, #0x7FFF
+    // How many bits are behind the point: from 2 to 63, or all of them.
+    mov x7, #16446
+    subs x6, x7, x6
+    b.mi Lwide_no
+    cmp x6, #2
+    b.lo Lwide_no
+    cmp x6, #64
+    b.hi 2f
+    b.eq 3f
+    lsr x14, x12, x6
+    neg x7, x6
+    lsl x15, x12, x7
+    b 4f
+2:  // Less than half.
+    mov x15, #1
+    b 4f
+3:  mov x15, x12
+4:  // x14, and x15 behind the point.
+    cbz x15, 5f
+    cbnz x16, 6f
+    and x7, x14, #1
+    mov x6, #0x8000000000000000
+    sub x6, x6, x7
+    cmp x15, x6
+    cinc x14, x14, hi
+6:  mov x15, #0x20
+5:  tbz x13, #15, Lfloat_done
+    neg x14, x14
+    b Lfloat_done
+
+    // x12 and x13, any 80 bits, to x11.
+Lwide_take:
+    mrs x17, nzcv
+    fmov d16, x17
+    mov x14, #0
+    and x16, x13, #0x7FFF
+    orr x7, x12, x16
+    cbz x7, Lwide_zero
+    tbz x12, #63, Lwide_put
+    sub x7, x16, #1
+    cmp x7, #7, lsl #12
+    b.hs Lwide_put
+    b Lwide_pack
+    // The first operand in 80 bits in x12 and x13.
+Lwide_give:
+    ldp x12, x13, [x6]
+    tbz x13, #63, 1f
+    lsl x14, x12, #1
+    lsr x13, x12, #63
+    lsl x13, x13, #15
+    cbnz x14, 2f
+    mov x12, #0
+1:  ret
+2:  ubfx x14, x12, #52, #11
+    add x14, x14, #3, lsl #12
+    add x14, x14, #0xC00
+    orr x13, x13, x14
+    lsl x12, x12, #11
+    orr x12, x12, #0x8000000000000000
+    ret
+Lwide_end:
+
+.p2align 3
+.globl _x86_wide_table
+_x86_wide_table:
+    .long Lwide_add - _x86_wide, Lwide_add_q - _x86_wide, Lwide_multiply - _x86_wide, Lwide_multiply_q - _x86_wide
+    .long Lwide_divide - _x86_wide, Lwide_divide_q - _x86_wide, Lwide_divide_from - _x86_wide
+    .long Lwide_compare - _x86_wide, Lwide_compare_q - _x86_wide
+    .long Lwide_float - _x86_wide, Lwide_double - _x86_wide, Lwide_whole - _x86_wide
+    .long Lwide_take - _x86_wide, Lwide_give - _x86_wide, Lwide_root - _x86_wide, Lwide_end - _x86_wide
+.p2align 2
+
+// x86_host_wide(): the routines, and x86_host_wide_at(i): where the one of number `i` starts, or their end.
+.globl _x86_host_wide
+_x86_host_wide:
+    adrp x0, _x86_wide@PAGE
+    add x0, x0, _x86_wide@PAGEOFF
+    ret
+.globl _x86_host_wide_at
+_x86_host_wide_at:
+    adrp x1, _x86_wide_table@PAGE
+    add x1, x1, _x86_wide_table@PAGEOFF
+    ldr w0, [x1, x0, lsl #2]
+    ret

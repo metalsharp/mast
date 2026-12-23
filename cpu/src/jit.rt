@@ -26,7 +26,7 @@ use crate::host;
 use crate::decode::{Insn, decode_at, point};
 use crate::memory::{EXECUTE, GUARD, allowed, peek};
 use crate::state::{Cpu, FAULT_AT, PAGES, RIP, Stop};
-use crate::translate::{self, CHECK_KINDS, EXIT_BRANCH, EXIT_INTERPRET, EXIT_SAFEPOINT, EXIT_STOP, T};
+use crate::translate::{self, CHECK_KINDS, WIDE_KINDS, EXIT_BRANCH, EXIT_INTERPRET, EXIT_SAFEPOINT, EXIT_STOP, T};
 
 const ENTRY_BITS: u64 = 22;
 const ENTRIES: u64 = 1 << ENTRY_BITS;
@@ -54,7 +54,7 @@ const END: u64 = 16;
 /// by `translate::check_kind`.
 const EXITS: u64 = 24;
 const EXIT_TABLE: u64 = 1024;
-const EXIT_ROOM: u64 = 4096;
+const EXIT_ROOM: u64 = 8192;
 const STOP_PLACE: u64 = 80;
 const FAR_PLACE: u64 = 88;
 /// Code that goes to the interpreter with the guest at x9. The table has it for an address whose first
@@ -117,6 +117,8 @@ const ALIASES: u64 = 328;
 const ALIAS_COUNT: u64 = 336;
 const HERES: u64 = 344;
 const GENS: u64 = 352;
+/// See `is_wide`.
+const WIDE: u64 = 360;
 const MOST_ALIASES: u64 = 1 << 16;
 const MANY_HERES: u64 = 1 << 16;
 /// Of each generation: where its last block ends, and how many times it was dropped.
@@ -176,6 +178,72 @@ pub fn mode(narrow: u64) -> u64 {
 
 pub const COUNTED: u64 = 256 * 256;
 
+// Which instructions of x87 are translated in their wide form, see `float_stack::wide`: those that went to the
+// interpreter often in a short time, as their numbers aren't doubles. A table of WIDE_PLACES words has the address in
+// its upper half, then when it was first counted, in 16 bits, the count, and whether it is one. Threads write it without
+// a lock: a count that is lost does no harm. Before it are the pages below 4 GB that have one, a bit each, and a word
+// that isn't 0 if all are.
+
+const WIDE_PAGES: u64 = 1 << 17;
+const WIDE_PLACES: u64 = 1 << 13;
+const WIDE_PROBES: u64 = 8;
+/// So many times in so short a time, of 34 ms each. In all it would take the interpreter half a thousandth of that.
+const OFTEN: u64 = 1024;
+const SOON: u64 = 3;
+
+/// x86_wide_from(all): for tests. Whether every instruction of x87 is wide from now on.
+pub fn wide_from(all: u64) -> u64 {
+    let r = translator();
+    if r != 0 { set(get(r.wrapping_add(WIDE)), all); }
+    0
+}
+fn wide_page(r: u64, rip: u64) -> bool {
+    let w = get(r.wrapping_add(WIDE));
+    if w == 0 || rip >> 32 != 0 { return false; }
+    let page = rip >> 12;
+    get(w) != 0 || (get(w.wrapping_add(8).wrapping_add((page >> 6) << 3)) >> ((page & 63) as u32)) & 1 != 0
+}
+/// The place in the table of the address, or of one that is free, or 0.
+fn wide_place(r: u64, rip: u64) -> u64 {
+    let table = get(r.wrapping_add(WIDE)).wrapping_add(8 + WIDE_PAGES);
+    let (mut i, mut tries) = (rip.wrapping_mul(0x9E3779B97F4A7C15) >> 51, 0u64);
+    while tries < WIDE_PROBES {
+        let at = table.wrapping_add(i << 3);
+        let w = get(at);
+        if w == 0 || w >> 32 == rip { return at; }
+        i = i.wrapping_add(1) & (WIDE_PLACES - 1);
+        tries = tries.wrapping_add(1);
+    }
+    0
+}
+pub fn is_wide(rip: u64) -> bool {
+    let r = get(host::global());
+    if r == 0 || !wide_page(r, rip) { return false; }
+    if get(get(r.wrapping_add(WIDE))) != 0 { return true; }
+    let at = wide_place(r, rip);
+    at != 0 && get(at) & 1 != 0
+}
+/// The interpreter is about to run the instruction of x87 at `rip` of 32-bit code.
+pub fn slow_float(cpu: Cpu, rip: u64) {
+    let r = get(host::global());
+    if r == 0 || get(r.wrapping_add(WIDE)) == 0 || get(r.wrapping_add(OFF)) != 0 { return; }
+    let at = wide_place(r, rip);
+    if at == 0 { return; }
+    let w = get(at);
+    if w & 1 != 0 { return; }
+    let count = (w >> 1) & 0x7FFF;
+    if count != 0 && count < OFTEN { set(at, w.wrapping_add(2)); return; }
+    let now = (host::counter() >> 25) & 0xFFFF;
+    if count == 0 || now.wrapping_sub(w >> 16) & 0xFFFF > SOON { set(at, (rip << 32) | (now << 16) | 2); return; }
+    let page = get(r.wrapping_add(WIDE)).wrapping_add(8).wrapping_add((rip >> 18) << 3);
+    host::lock();
+    set(at, w | 1);
+    set(page, get(page) | (1u64 << (((rip >> 12) & 63) as u32)));
+    host::unlock();
+    // The block that has it is made again.
+    forget_range(cpu.at, rip, 1);
+}
+
 /// x86_counts: the counts of MAST_JIT_STATS, `COUNTED` of them, or 0.
 pub fn counts() -> u64 { let r = translator(); if r == 0 { 0 } else { let c = get(r.wrapping_add(COUNTS)); if failed(c) { 0 } else { c } } }
 
@@ -196,6 +264,8 @@ fn make() -> u64 {
     let exits = host::memory(EXIT_TABLE * (MOST_GENERATIONS + 1));
     if failed(exits) || failed(table) || failed(cache) || failed(chains) || failed(aliases) || failed(log) || failed(index) { set(r.wrapping_add(OFF), 1); return r; }
     set(r.wrapping_add(ALIASES), aliases);
+    let wide = host::memory(8 + WIDE_PAGES + (WIDE_PLACES << 3));
+    if !failed(wide) { set(r.wrapping_add(WIDE), wide); }
     let gens = { let g = size >> GENERATION_BITS; if g < LEAST_GENERATIONS { LEAST_GENERATIONS } else if g > MOST_GENERATIONS { MOST_GENERATIONS } else { g } };
     set(r.wrapping_add(GENS), gens);
     let part = ((size - TEST_AREA) / gens) & !0xFFF;
@@ -293,6 +363,11 @@ fn put_exits(r: u64, at: u64, exits: u64, table: u64) {
         translate::put_check(&mut c, k);
         k = k.wrapping_add(1);
     }
+    let start = c.here();
+    k = 0;
+    while k < WIDE_KINDS { set(exits.wrapping_add(translate::WIDES + (k << 3)), start.wrapping_add(host::wide_at(k))); k = k.wrapping_add(1); }
+    let mut i = 0u64;
+    while i < host::wide_at(WIDE_KINDS) { c.put(word_at(host::wide().wrapping_add(i))); i = i.wrapping_add(4); }
     host::flush(at, c.at.wrapping_sub(at));
 }
 
@@ -442,20 +517,20 @@ fn fake_exits(at: u64) {
     while kind < 4 { set(table.wrapping_add(kind << 3), at.wrapping_add(FAKE_BASE).wrapping_add(kind << 2)); kind = kind.wrapping_add(1); }
     set(table.wrapping_add(STOP_PLACE), at.wrapping_add(FAKE_BASE).wrapping_add(EXIT_STOP << 2));
     kind = 0;
-    while kind < CHECK_KINDS {
+    while kind < CHECK_KINDS + WIDE_KINDS {
         set(table.wrapping_add(translate::CHECKS + (kind << 3)), at.wrapping_add(FAKE_BASE).wrapping_add((EXIT_STOP + 1 + kind) << 2));
         kind = kind.wrapping_add(1);
     }
 }
 /// The exit that the word `w` at `at` branches to, of those of `fake_exits(base)`: its kind, and 256 if it is a `bl`.
-/// The checks are the kinds after EXIT_STOP.
+/// The checks and the routines for wide numbers are the kinds after EXIT_STOP.
 /// All ones if it does nothing like that.
 fn exit_of(base: u64, at: u64, w: u64) -> u64 {
     if w & 0x7C000000 != 0x14000000 { return 0xFFFFFFFFFFFFFFFF; }
     let offset = (w & 0x3FFFFFF) << 2;
     let signed = if offset & 0x8000000 != 0 { offset | 0xFFFFFFFFF0000000 } else { offset };
     let kind = at.wrapping_add(signed).wrapping_sub(base.wrapping_add(FAKE_BASE)) >> 2;
-    if kind > EXIT_STOP + CHECK_KINDS { 0xFFFFFFFFFFFFFFFF } else { kind | ((w >> 31) << 8) }
+    if kind > EXIT_STOP + CHECK_KINDS + WIDE_KINDS { 0xFFFFFFFFFFFFFFFF } else { kind | ((w >> 31) << 8) }
 }
 /// How many bytes such an exit has: the guest's address follows a `bl`, and for EXIT_STOP the stop too.
 fn exit_size(exit: u64) -> u64 { if exit >> 8 == 0 || exit & 0xFF > EXIT_STOP { 4 } else if exit & 0xFF == EXIT_STOP { 20 } else { 12 } }
@@ -1101,8 +1176,6 @@ pub fn translated(state: u64, count: u64) -> u64 {
 // copies such blocks into the code cache and points those branches at this process's exits. Guest addresses are
 // in the code as they are, so the blocks serve an image at the base it had when they were made.
 
-/// The version of what `ahead` writes. Blocks of another version are not loaded.
-pub const VERSION: u64 = 16;
 /// "MASTBLK2".
 const MAGIC: u64 = 0x324B4C4254534D4D;
 const HEADER: u64 = 64;
@@ -1116,16 +1189,17 @@ const ENOUGH_CODE: u64 = 32 << 20;
 const MOST_AHEAD: u64 = 1 << 20;
 const SEEN: u64 = 1 << 22;
 /// Where the exits are in `ahead`'s memory: a word for each kind, then the table that `T` reads.
-const FAKE_BASE: u64 = 640;
+const FAKE_BASE: u64 = 768;
 const FAKE_EXITS: u64 = 32;
 
+/// Which translator made what `ahead` wrote. Blocks of another are not loaded.
 /// The blocks for a processor whose arithmetic can be x86's aren't for one that can't, see `host::alternate`, and those
 /// of a 32-bit program aren't for another.
 pub fn version() -> u64 {
     translator();
     let r = get(host::global());
     let narrow = if r == 0 { 0 } else { get(r.wrapping_add(MODE)) };
-    (VERSION << 2) | (narrow << 1) | host::alternate()
+    (crate::ops::SOURCES << 2) | (narrow << 1) | host::alternate()
 }
 
 fn word_at(at: u64) -> u64 { let w: u32 = unsafe { load(at as usize as *const u32) }; w as u64 }
@@ -1483,6 +1557,8 @@ const BATCH_ROOM: u64 = 1 << 20;
 /// other and to what is there already are made straight before any thread can get to them.
 fn fetch(cpu: Cpu, r: u64, rip: u64) -> u64 {
     let mut shelf = get(r.wrapping_add(SHELVES));
+    // What was translated ahead has no wide forms.
+    if wide_page(r, rip) || wide_page(r, rip.wrapping_add(LONGEST)) { return 0; }
     while shelf != 0 {
         let at = rip.wrapping_sub(get(shelf.wrapping_add(SHELF_LOW)));
         if at < get(shelf.wrapping_add(SHELF_EXTENT)) {
@@ -1626,7 +1702,7 @@ fn take(r: u64, shelf: u64, e: u64, rip: u64, sites: u64, jumps: &mut u64) -> u6
     while f < fixed {
         let w = word_at(fixups.wrapping_add(f << 2));
         let (site, exit) = (w & 0xFFFF, w >> 16);
-        let to = if exit & 0xFF > EXIT_STOP + CHECK_KINDS { 0 } else { exit_place(exits, exit & 0xFF) };
+        let to = if exit & 0xFF > EXIT_STOP + CHECK_KINDS + WIDE_KINDS { 0 } else { exit_place(exits, exit & 0xFF) };
         let from = block.wrapping_add(site);
         if site >= length || site & 3 != 0 || to == 0 || !reaches(from, to) { good = false; break; }
         put_word(copy.wrapping_add(site), branch(from, to, exit >> 8 == 1));

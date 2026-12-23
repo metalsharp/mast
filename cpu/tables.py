@@ -16,7 +16,9 @@ instructions' pages of Intel's manual (SDM volume 2): SAME for the forms of SSE 
 and PLAIN for those without one.
 """
 
+import hashlib
 import itertools
+import os
 import re
 import sys
 
@@ -722,6 +724,16 @@ def entries(path, narrow):
             yield line.split(" ", 8)[8].strip()
 
 
+def sources():
+    """40 bits of a hash of the translator's sources: with another, translations that were kept aren't used."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    names = [os.path.join(here, "src", n) for n in sorted(os.listdir(os.path.join(here, "src"))) if n.endswith(".rt") and n != "ops.rt"]
+    h = hashlib.sha256()
+    for name in names + [os.path.abspath(__file__), os.path.join(here, "host.s")]:
+        h.update(open(name, "rb").read() + b"\0")
+    return int(h.hexdigest()[:10], 16)
+
+
 def main():
     wide = 4 * 256 * 8 * 8 * 4
     table, descriptions, unknown, instructions = [0] * (wide + wide // 2), {0: 0}, set(), set()
@@ -770,6 +782,8 @@ def main():
         out.write("".join(f".quad {it:#x}\n" for it in forms))
     with open(sys.argv[4], "w") as out:
         out.write("// Made by cpu/tables.py.\n\n")
+        out.write("/// A number for all that the translator is made of, as kept translations are for one translator only.\n")
+        out.write(f"pub const SOURCES: u64 = {sources():#x};\n\n// The operations.\n")
         out.write("".join(f"pub const {name}: u64 = {i};\n" for i, name in enumerate(OPS)))
         out.write("\n// The operations on lanes.\n")
         out.write("".join(f"pub const {name.upper().replace('.', '_')}: u64 = {i};\n" for i, name in enumerate(PACKED)))
