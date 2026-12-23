@@ -285,6 +285,9 @@ static mbi_status window_info(mbi_hwnd window, mbi_window *out) {
     // AppKit's state is the main thread's. What a present asks for each frame doesn't wait for it: the last known goes.
     static _Atomic int known_state[4096];
     static _Atomic uint32_t known_display[4096];
+    // When it was last asked for: engines ask several times a frame, and waking the main thread each time costs the frame more
+    // than all the rest of this.
+    static _Atomic uint64_t asked[4096];
     uint32_t on = 0;
     if (slot && slot <= 4096) {
         int s = known_state[slot - 1];
@@ -297,7 +300,9 @@ static mbi_status window_info(mbi_hwnd window, mbi_window *out) {
             known_display[slot - 1] = [[[[w screen] deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
             known_state[slot - 1] = now;
         };
-        if (!(s & 1)) { on_main_and_wait(look); s = known_state[slot - 1]; } else on_main(look);
+        uint64_t time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = asked[slot - 1];
+        if (!(s & 1)) { on_main_and_wait(look); s = known_state[slot - 1]; }
+        else if (time - last > 4000000 && __c11_atomic_compare_exchange_strong(&asked[slot - 1], &last, time, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) on_main(look);
         on = known_display[slot - 1];
         if (s & 1) { full = (s & 2) != 0; hidden = (s & 4) != 0; scale = (s >> 8) / 256.0; }
     }
