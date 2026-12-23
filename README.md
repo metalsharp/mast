@@ -1,21 +1,30 @@
-# Mast
+<div align="center">
 
+  <img width="1010" height="286" alt="Mast Banner" src="https://github.com/user-attachments/assets/b84a51c2-af50-4087-b1ab-f7058b3f531f" />
+
+___
+
+<a href="https://github.com/aaf2tbz/mast/releases/tag/v1.0"><img src="https://img.shields.io/github/v/release/aaf2tbz/mast?filter=v1.0-white.svg&style=for-the-badge" alt="Release"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-white.svg?style=for-the-badge" alt="License"></a>
+<a href="https://discord.gg/H3YrTQ9ZJU"><img src="https://img.shields.io/badge/Discord-Join%20Chat-white.svg?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a> 
+
+</div>
+
+<div align="center">
+  
 Mast runs Windows programs on Apple silicon Macs with macOS 27 or later. It loads them as they are, translates
 their x86-64 code to arm64, and answers their Windows API calls with arm64 code of its own. It is a framework
-and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code and never Rosetta.
+and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code, and does not rely on FEX or Rosetta.
 
-The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestones
-M0 to M4 of it: the foundations; console programs for x86-64 run in containers;
-a translator, ahead of time and just in time, with a simulation theorem for its register templates, that runs a
-Windows build of Clang, 7-Zip's command line and zstd; and threads, processes, pipes, sockets and guest JIT engines,
-which run Node.js with worker threads, LuaJIT and PyPy; and windows, dialogs, the shell and Mac apps for installed
-programs, with which Notepad++, PuTTY and 7-Zip open, edit and save. [What M0 showed](docs/m0.md),
-[what M1 has and lacks](docs/m1.md), [what M2 has and lacks](docs/m2.md), [what M3 has and lacks](docs/m3.md),
-[what M4 has and lacks](docs/m4.md), [where windows differ](docs/deviations.md).
+</div>
+
+___
 
 ```sh
 build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
 ```
+
+___
 
 | Folder | What it has |
 | --- | --- |
@@ -77,9 +86,7 @@ SPEC=1 src/mast-rattle/arm64-model/check.sh all 4000000   # what it does against
 src/mast-rattle/arm64-model/litmus.sh               # and how its threads see each other's memory
 ```
 
-## Rules
-
-[CLEANROOM.md](CLEANROOM.md) says which sources this code may come from. Read it before you write any.
+## License
 
 The licence is AGPL-3.0 only: see [LICENSE](LICENSE). Nothing is published, neither source nor programs, before
-the first alpha is confirmed.
+the first alpha is confirmed. Third party licensed packages are noted in `Third Party Licenses`.
