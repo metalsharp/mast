@@ -1,0 +1,2185 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a function does, found by going through it once: every call is taken into its caller, every value is followed to
+//! where it is used, and loops that are known are done one round after another.
+
+use crate::hlsl::Bytes;
+use crate::hlsl_base::*;
+use crate::hlsl_code::*;
+use crate::hlsl_parse::component;
+use crate::hlsl_pre::{sign, token_place, T_INDEXED};
+use crate::hlsl_tree::*;
+use crate::state::*;
+
+/// A value, or a place that has one. `list` has a word for each of its numbers: a ref for a value, else where it is.
+#[derive(Clone, Copy)]
+pub struct Val { pub kind: u64, pub y: u64, pub list: u64, pub space: u64, pub moving: u64, pub index: u64, pub modes: u64 }
+pub const P_VALUE: u64 = 0;
+/// A variable; `space` is its declaration.
+pub const P_VARIABLE: u64 = 1;
+/// An array in memory: `space` is its record, and `moving` a register that is added.
+pub const P_ARRAY: u64 = 2;
+/// A constant buffer.
+pub const P_CONSTANT: u64 = 3;
+/// Memory of the group: `moving` is added to the place in bytes.
+pub const P_SHARED: u64 = 4;
+/// An element of a structured buffer: `space` is the buffer's ref, `index` the element's.
+pub const P_ELEMENT: u64 = 5;
+/// A texel: `index` is the list of its place's numbers, `moving` how many.
+pub const P_TEXEL: u64 = 6;
+/// Numbers of the shader's own.
+pub const P_IMMEDIATE: u64 = 7;
+/// The input of a stage with several points: `index` is which.
+pub const P_POINT: u64 = 8;
+pub const V_WORDS: u64 = 7;
+/// Among a `Val`'s modes: `index` is which buffer of an array of them, or 0 as long as that isn't said.
+pub const BY_INDEX: u64 = 0x40000000;
+
+pub fn stored(v: Val, at: u64) { put(at, 0, v.kind); put(at, 1, v.y); put(at, 2, v.list); put(at, 3, v.space); put(at, 4, v.moving); put(at, 5, v.index); put(at, 6, v.modes); }
+pub fn recalled(at: u64) -> Val { Val { kind: g(at, 0), y: g(at, 1), list: g(at, 2), space: g(at, 3), moving: g(at, 4), index: g(at, 5), modes: g(at, 6) } }
+
+/// A resource's words.
+pub const Q_NAME: u64 = 0;
+/// Its kind of object, what is in it, and how many there are.
+pub const Q_TYPE: u64 = 1;
+pub const Q_COUNT: u64 = 2;
+pub const Q_PLACES: u64 = 3;
+pub const Q_USED: u64 = 4;
+pub const Q_SLOT: u64 = 5;
+pub const Q_SPACE: u64 = 6;
+pub const Q_ID: u64 = 7;
+pub const Q_REFS: u64 = 8;
+/// The texture that a sampler of Direct3D 9 comes with, and the other way round.
+pub const Q_PAIR: u64 = 9;
+/// 1: with a counter; 2: it appends or consumes; 4: coherent; 8: compared with; 16: ordinary samples; 32: in a list already; 64: in order.
+pub const Q_FLAGS: u64 = 10;
+pub const Q_ARRAY: u64 = 11;
+/// A register that is known, one more, for Direct3D 9.
+pub const Q_DECLARED: u64 = 12;
+pub const Q_WORDS: u64 = 13;
+
+/// An array's words, and those of a variable of the group.
+pub const H_ID: u64 = 0;
+pub const H_ROWS: u64 = 1;
+pub const H_WIDTH: u64 = 2;
+pub const H_USED: u64 = 3;
+pub const H_STRIDE: u64 = 4;
+pub const H_NAME: u64 = 5;
+
+/// Where ways meet: the mark in the changes, the number of variables, and its ways.
+const J_MARK: u64 = 0;
+const J_COUNT: u64 = 1;
+/// Each a record of its place in the code, its changes' place and count.
+pub const J_WAYS: u64 = 2;
+pub const J_WAYS_COUNT: u64 = 3;
+const J_WAYS_ROOM: u64 = 4;
+pub const J_PHIS: u64 = 5;
+pub const J_PHIS_COUNT: u64 = 6;
+const J_PHIS_ROOM: u64 = 7;
+const J_PHIS_EACH: u64 = 8;
+const J_WORDS: u64 = 10;
+
+/// What encloses a statement: its kind, where `break` and `continue` go, and the variables that say that they did.
+const C_KIND: u64 = 0;
+const C_OUT: u64 = 1;
+const C_AGAIN: u64 = 2;
+const C_BROKE: u64 = 3;
+const C_WENT_ON: u64 = 4;
+const C_STEP: u64 = 5;
+const C_CONDITION: u64 = 6;
+const C_WORDS: u64 = 7;
+const FUNCTION: u64 = 1;
+const REAL_LOOP: u64 = 2;
+const ROLLED_OUT: u64 = 3;
+const REAL_SWITCH: u64 = 4;
+const ROLLED_SWITCH: u64 = 5;
+
+pub struct State {
+    /// The variables' values now, and which vector each number belongs to.
+    values: List,
+    leaves: List,
+    /// What was changed: a variable and its value before.
+    pub changes: List,
+    seen: List,
+    serial: u64,
+    /// The names in sight: a name and a `Val`.
+    sight: List,
+    /// Where the function's own begin.
+    base: u64,
+    around: List,
+    /// The object whose method this is: a `Val` or 0.
+    this: u64,
+    within: u64,
+    /// The variable with the function's result, one more, and its type.
+    result: u64,
+    result_type: u64,
+    /// This way through the code ended.
+    pub dead: bool,
+    /// The rest of the statements here isn't done, but what is after them is.
+    stopped: bool,
+    /// Something was found that changes how a variable is kept.
+    pub again: bool,
+    pub resources: List,
+    pub arrays: List,
+    pub shared: List,
+    pub immediate: List,
+    /// Whether code is made that a shader does: not so for the values of globals.
+    pub inside: bool,
+    depth: u64,
+    pub discards: bool,
+    pub wide: bool,
+    /// The functions that are being done.
+    busy: List,
+}
+impl State {
+    pub fn new() -> State {
+        State { values: List::new(8), leaves: List::new(8), changes: List::new(16), seen: List::new(8), serial: 0, sight: List::new(8 + 8 * V_WORDS), base: 0, around: List::new(8 * C_WORDS), this: 0, within: 0, result: 0, result_type: 0,
+            dead: false, stopped: false, again: false, resources: List::new(8), arrays: List::new(8), shared: List::new(8), immediate: List::new(8), inside: false, depth: 0, discards: false, wide: false, busy: List::new(8) }
+    }
+}
+
+/// How a type lies in memory: registers of a constant buffer, bytes one after another, or a register for each vector.
+pub const PACKED: u64 = 0;
+pub const TIGHT: u64 = 1;
+pub const APART: u64 = 2;
+/// As Direct3D 9: each vector has registers of its own, and a matrix as a buffer has it.
+pub const LINES: u64 = 3;
+
+/// Writes where each number of a type is, from `from` on, in units of four bytes, and gives where it ends.
+pub fn laid(y: u64, how: u64, from: u64, to: &mut u64) -> u64 {
+    let k = g(y, Y_KIND);
+    let mut at = from;
+    if k <= MATRIX {
+        let w = if g(y, Y_BASE) == DOUBLE { 2 } else { 1 };
+        let (rows, cols) = (g(y, Y_ROWS), g(y, Y_COLS));
+        if k != MATRIX {
+            let n = cols * w;
+            if how == PACKED { if w == 2 && at & 1 != 0 { at += 1; } if (at & 3) + n > 4 { at = round_up(at, 4); } } else if how != TIGHT { at = round_up(at, 4); } else if w == 2 { at = round_up(at, 2); }
+            let mut i = 0u64;
+            while i < n { if *to != 0 { poke(*to, at + i); *to += 8; } i += 1; }
+            return at + n;
+        }
+        // As rows, or as columns.
+        let first = how == APART || g(y, Y_ROWS_FIRST) != 0;
+        let (lines, each) = if first { (rows, cols * w) } else { (cols, rows * w) };
+        let step = if how == TIGHT { each } else { round_up(each, 4) };
+        if how != TIGHT { at = round_up(at, 4); } else if w == 2 { at = round_up(at, 2); }
+        let mut r = 0u64;
+        while r < rows {
+            let mut c = 0u64;
+            while c < cols * w {
+                let (line, place) = if first { (r, c) } else { (c / w, r * w + c % w) };
+                if *to != 0 { poke(*to, at + line * step + place); *to += 8; }
+                c += 1;
+            }
+            r += 1;
+        }
+        return at + (lines - 1) * step + each;
+    }
+    if k == ARRAY {
+        let e = g(y, Y_ELEMENT);
+        let mut i = 0u64;
+        while i < g(y, Y_COUNT) { if how != TIGHT { at = round_up(at, 4); } at = laid(e, how, at, to); i += 1; }
+        return at;
+    }
+    if k == STRUCT {
+        if how != TIGHT { at = round_up(at, 4); }
+        let mut d = g(y, Y_FIELDS);
+        let mut last = 0u64;
+        while d != 0 { if how == PACKED { at = own_register(g(d, D_TYPE), at, &mut last); } at = laid(g(d, D_TYPE), how, at, to); d = g(d, D_NEXT); }
+        return at;
+    }
+    // An object is nowhere.
+    if *to != 0 { poke(*to, 0); *to += 8; }
+    at
+}
+
+/// Numbers of fewer bits aren't in one register of a buffer with others.
+pub fn own_register(y: u64, at: u64, last: &mut u64) -> u64 {
+    let mut inner = y;
+    while g(inner, Y_KIND) == ARRAY { inner = g(inner, Y_ELEMENT); }
+    let b = if g(inner, Y_KIND) > MATRIX { 0 } else { g(inner, Y_BASE) };
+    let kind = if b == MIN16F { 2 } else if b == MIN10F { 3 } else if b == MIN12I { 4 } else if b == MIN16I || b == MIN16U { 5 } else { 1 };
+    let was = *last;
+    *last = kind;
+    if was != 0 && was != kind { round_up(at, 4) } else { at }
+}
+
+impl Hl {
+    pub fn bad<T>(&mut self, n: u64, code: u64, parts: &[Bytes]) -> Got<T> { let p = token_place(g(n, N_TOKEN)); Err(self.log.error(p, code, parts)) }
+    pub fn warn(&mut self, n: u64, code: u64, parts: &[Bytes]) { let p = token_place(g(n, N_TOKEN)); self.log.warning(p, code, parts); }
+    pub fn plain(&self, y: u64, list: u64) -> Val { Val { kind: P_VALUE, y, list, space: 0, moving: 0, index: 0, modes: 0 } }
+
+    // Numbers.
+
+    /// A number of a base's type as a ref: `v` is what the source says, an integer or the bits of an f64.
+    pub fn literal(&mut self, base: u64, v: u64) -> u64 {
+        let w = if is_real(base) { to_single(v) } else if base == BOOL { if v != 0 { if self.x.old { ONE } else { YES } } else { 0 } } else if self.x.old { to_single(of_int(v)) } else { v };
+        self.x.number(&mut self.a, w)
+    }
+    pub fn float(&mut self, v: f64) -> u64 { self.x.number(&mut self.a, to_single(bits(v))) }
+    pub fn int(&mut self, v: u64) -> u64 { self.literal(INT, v) }
+    /// A ref's integer, if it is known.
+    pub fn known(&self, r: u64) -> Option<u64> {
+        if r == UNKNOWN { return None; }
+        match self.x.value(r) { Some(v) => Some(if self.x.old { to_int(of_single(v), true) } else { extended(v) }), None => None }
+    }
+    /// The value of an expression that must be known now, as an integer.
+    pub fn constant(&mut self, n: u64) -> Got<u64> {
+        let v = self.eval(n)?;
+        if !is_numeric(v.y) { return self.bad(n, 3058, &[said(b"array dimensions must be literal scalar expressions")]); }
+        let r = self.load(v, n)?;
+        let i = self.to_base(r, 1, g(v.y, Y_BASE), INT);
+        match self.known(g(i, 0)) { Some(v) => Ok(v), None => { if self.e.again { return Ok(1); } self.bad(n, 3058, &[said(b"array dimensions must be literal scalar expressions")]) } }
+    }
+    pub fn op1(&mut self, op: u64, n: u64, p: u64) -> u64 { let to = self.a.words(n); self.x.each(&mut self.a, op, n, &[p], to); to }
+    pub fn op2(&mut self, op: u64, n: u64, p: u64, q: u64) -> u64 { let to = self.a.words(n); self.x.each(&mut self.a, op, n, &[p, q], to); to }
+    pub fn op3(&mut self, op: u64, n: u64, p: u64, q: u64, r: u64) -> u64 { let to = self.a.words(n); self.x.each(&mut self.a, op, n, &[p, q, r], to); to }
+    pub fn many_of(&mut self, r: u64, n: u64) -> u64 { let to = self.a.words(n); let mut i = 0u64; while i < n { put(to, i, r); i += 1; } to }
+
+    /// Numbers of one base's type as another's.
+    pub fn to_base(&mut self, p: u64, n: u64, from: u64, to: u64) -> u64 {
+        let old = self.x.old;
+        if from == to || n == 0 { return p; }
+        if from == DOUBLE || to == DOUBLE { return self.wide_to(p, n, from, to); }
+        let (f, t) = (is_real(from), is_real(to));
+        if to == BOOL { let z = self.x.number(&mut self.a, 0); let z = self.many_of(z, n); return self.op2(if f || old { NE } else { INE }, n, p, z); }
+        if from == BOOL {
+            if old { return p; }
+            let one = self.x.number(&mut self.a, if t { ONE } else { 1 });
+            let one = self.many_of(one, n);
+            return self.op2(AND, n, p, one);
+        }
+        if f == t { return p; }
+        if old { return if t { p } else { self.op1(TRUNC, n, p) }; }
+        if t { return self.op1(if is_signed(from) { ITOF } else { UTOF }, n, p); }
+        self.op1(if is_signed(to) { FTOI } else { FTOU }, n, p)
+    }
+    /// The type that both are taken to.
+    pub fn common(&self, a: u64, b: u64) -> u64 {
+        if a == b { return if a == BOOL { INT } else { a }; }
+        let rank = |t: u64| -> u64 { if t == DOUBLE { 12 } else if t == FLOAT { 11 } else if t == HALF { 10 } else if t == MIN16F { 9 } else if t == MIN10F { 8 } else if t == LITERAL_FLOAT { 7 } else if t == UINT { 6 } else if t == INT { 5 } else if t == MIN16U { 4 } else if t == MIN16I { 3 } else if t == MIN12I { 2 } else if t == LITERAL_INT { 1 } else { 0 } };
+        let (hi, lo) = if rank(a) > rank(b) { (a, b) } else { (b, a) };
+        if hi == LITERAL_FLOAT && lo != LITERAL_INT { return FLOAT; }
+        if hi == LITERAL_INT && lo == BOOL { return INT; }
+        hi
+    }
+
+    // Variables.
+
+    /// Room for a value of this type, among the variables; gives its first.
+    pub fn room(&mut self, y: u64) -> u64 { let first = self.e.values.count; self.leaf(y); first }
+    fn leaf(&mut self, y: u64) {
+        let k = g(y, Y_KIND);
+        if k <= MATRIX {
+            let each = g(y, Y_FLAT) / most(g(y, Y_ROWS), 1);
+            let mut i = 0u64;
+            while i < g(y, Y_FLAT) { let at = self.e.values.count; self.e.values.add(&mut self.a, UNKNOWN); self.e.leaves.add(&mut self.a, at - i % each); self.e.seen.add(&mut self.a, 0); i += 1; }
+        } else if k == ARRAY { let mut i = 0u64; while i < g(y, Y_COUNT) { self.leaf(g(y, Y_ELEMENT)); i += 1; } }
+        else if k == STRUCT { let mut d = g(y, Y_FIELDS); while d != 0 { self.leaf(g(d, D_TYPE)); d = g(d, D_NEXT); } }
+        else { let at = self.e.values.count; self.e.values.add(&mut self.a, UNKNOWN); self.e.leaves.add(&mut self.a, at); self.e.seen.add(&mut self.a, 0); }
+    }
+    /// A new variable, in memory if it is an array that is read at computed places.
+    pub fn new_variable(&mut self, y: u64, d: u64) -> Val {
+        let n = g(y, Y_FLAT);
+        if d != 0 && (g(d, D_INDEXED) != 0 || g(d, D_TOKEN) != 0 && g(g(d, D_TOKEN), T_INDEXED) != 0) && g(y, Y_KIND) != OBJECT {
+            let list = self.a.words(n);
+            let mut to = list;
+            let end = laid(y, APART, 0, &mut to);
+            let h = self.a.words(6);
+            put(h, H_ID, self.e.arrays.count);
+            put(h, H_ROWS, (end + 3) / 4);
+            let mut wide = 0u64;
+            let mut i = 0u64;
+            while i < n { wide = most(wide, (g(list, i) & 3) + 1); i += 1; }
+            put(h, H_WIDTH, wide);
+            self.e.arrays.add(&mut self.a, h);
+            return Val { kind: P_ARRAY, y, list, space: h, moving: 0, index: 0, modes: 0 };
+        }
+        let first = self.room(y);
+        let list = self.a.words(n);
+        let mut i = 0u64;
+        while i < n { put(list, i, first + i); i += 1; }
+        Val { kind: P_VARIABLE, y, list, space: d, moving: 0, index: 0, modes: 0 }
+    }
+    pub fn flag(&mut self) -> u64 { let y = self.scalar(BOOL); let i = self.room(y); let no = self.x.number(&mut self.a, 0); self.set(i, no); i }
+    pub fn get(&self, i: u64) -> u64 { self.e.values.get(i) }
+    pub fn set(&mut self, i: u64, r: u64) {
+        let old = self.e.values.get(i);
+        if old == r { return; }
+        let c = self.e.changes.push(&mut self.a);
+        put(c, 0, i);
+        put(c, 1, old);
+        put(self.e.values.at, i, r);
+    }
+    pub fn see(&mut self, name: u64, v: Val) { let at = self.e.sight.push(&mut self.a); put(at, 0, name); stored(v, at + 8); }
+
+    // Reading.
+
+    /// The refs of a value's numbers.
+    pub fn load(&mut self, v: Val, n: u64) -> Got<u64> {
+        let c = g(v.y, Y_FLAT);
+        if v.kind == P_VALUE { return Ok(v.list); }
+        let to = self.a.words(c);
+        let mut i = 0u64;
+        if v.kind == P_VARIABLE {
+            while i < c { put(to, i, self.get(g(v.list, i))); i += 1; }
+            return Ok(to);
+        }
+        if v.kind == P_TEXEL { return self.texel(v, n); }
+        let moving = if v.moving == 0 { 0 } else { 1 };
+        let m = self.a.words(1);
+        put(m, 0, v.moving);
+        let one = [m];
+        if v.kind == P_SHARED || v.kind == P_ELEMENT {
+            // Four numbers from a place on at a time.
+            while i < c {
+                if g(to, i) != 0 { i += 1; continue; }
+                let from = g(v.list, i);
+                let r = self.words_at(v, from, n)?;
+                let mut j = i;
+                while j < c { let o = g(v.list, j); if g(to, j) == 0 && o >= from && o < from + 4 { put(to, j, r + o - from); } j += 1; }
+                i += 1;
+            }
+            return self.raw(v.y, to);
+        }
+        while i < c {
+            let o = g(v.list, i);
+            let r = if v.kind == P_CONSTANT && v.modes & BY_INDEX != 0 { put(v.space, B_USED, 1); let q = self.many_of(v.index, 1); self.x.pure(&mut self.a, CONSTANT, 4, &[m, q], 1, v.space, o >> 2, 1) }
+                else if v.kind == P_CONSTANT { put(v.space, B_USED, 1); self.x.pure(&mut self.a, CONSTANT, 4, &one[..moving as usize], moving, v.space, o >> 2, 0) }
+                else if v.kind == P_IMMEDIATE { self.x.pure(&mut self.a, IMMEDIATE, 4, &one[..moving as usize], moving, 0, o >> 2, 0) }
+                else if v.kind == P_POINT {
+                    // Which point is a number, or one that is computed, and so may the register be.
+                    let q = self.many_of(v.index, 1);
+                    let (row, point) = ((o >> 2) & 63, (o >> 8) + 1);
+                    if v.index != 0 { if moving != 0 { self.x.pure(&mut self.a, INCOMING, 4, &[q, m], 1, v.space, row, point) } else { self.x.pure(&mut self.a, INCOMING, 4, &[q], 1, v.space, row, point) } }
+                    else if moving != 0 { let z = self.many_of(UNKNOWN, 1); self.x.pure(&mut self.a, INCOMING, 4, &[z, m], 1, v.space, row, point) }
+                    else { self.x.pure(&mut self.a, INCOMING, 4, &[], 0, v.space, row, point) }
+                }
+                else {
+                    // The four of a register are read together.
+                    let mut p = 0u64;
+                    if i != 0 && g(v.list, i - 1) >> 2 == o >> 2 { p = g(to, i - 1) & !3; }
+                    if p == 0 { put(v.space, H_USED, 1); p = self.x.done(&mut self.a, LOAD_ARRAY, 4, &one[..moving as usize], moving, v.space, o >> 2, 0); }
+                    p
+                };
+            put(to, i, r + (o & 3));
+            i += 1;
+        }
+        if v.kind == P_CONSTANT { if v.index != 0 && v.modes & BY_INDEX == 0 { put(v.index, D_USED, 1); } return self.raw(v.y, to); }
+        if v.kind == P_POINT { return self.raw(v.y, to); }
+        Ok(to)
+    }
+    /// Memory has 0 or 1, or anything else but 0, where a truth is.
+    pub fn raw(&mut self, y: u64, p: u64) -> Got<u64> {
+        let k = g(y, Y_KIND);
+        if k <= MATRIX { return Ok(if g(y, Y_BASE) == BOOL && !self.x.old { self.to_base(p, g(y, Y_FLAT), INT, BOOL) } else { p }); }
+        let to = self.a.words(g(y, Y_FLAT));
+        let mut at = 0u64;
+        if k == ARRAY {
+            let e = g(y, Y_ELEMENT);
+            let mut i = 0u64;
+            while i < g(y, Y_COUNT) { let q = self.raw(e, p + 8 * at)?; crate::own::copy(to + 8 * at, q, 8 * g(e, Y_FLAT)); at += g(e, Y_FLAT); i += 1; }
+            return Ok(to);
+        }
+        if k == STRUCT {
+            let mut d = g(y, Y_FIELDS);
+            while d != 0 { let e = g(d, D_TYPE); let q = self.raw(e, p + 8 * at)?; crate::own::copy(to + 8 * at, q, 8 * g(e, Y_FLAT)); at += g(e, Y_FLAT); d = g(d, D_NEXT); }
+            return Ok(to);
+        }
+        Ok(p)
+    }
+
+    // Writing.
+
+    pub fn store(&mut self, v: Val, refs: u64, n: u64) -> Got<()> {
+        let c = g(v.y, Y_FLAT);
+        let mut i = 0u64;
+        if v.modes & CONST != 0 && self.e.inside { return self.bad(n, 3025, &[said(b"l-value specifies const object")]); }
+        if v.kind == P_VARIABLE { while i < c { self.set(g(v.list, i), g(refs, i)); i += 1; } return Ok(()); }
+        if v.kind == P_ARRAY {
+            while i < c {
+                let row = g(v.list, i) >> 2;
+                let (at, p) = (self.a.words(4), self.a.words(4));
+                let mut m = 0u64;
+                while i < c && g(v.list, i) >> 2 == row { put(at, m, g(v.list, i) & 3); put(p, m, g(refs, i)); m += 1; i += 1; }
+                let mut places = 0u64;
+                let mut j = 0u64;
+                while j < m { places |= g(at, j) << (2 * j) as u32; j += 1; }
+                let r = self.x.done(&mut self.a, STORE_ARRAY, 0, &[p], m, v.space, row, places);
+                if v.moving != 0 { let q = self.a.words(1); put(q, 0, v.moving); self.x.operand(&mut self.a, r, 1, q, 1); }
+            }
+            return Ok(());
+        }
+        if v.kind == P_SHARED || v.kind == P_ELEMENT || v.kind == P_TEXEL { let p = self.kept_as(v.y, refs); return self.effect_store(v, p, n); }
+        self.bad(n, 3025, &[said(b"l-value specifies const object")])
+    }
+    /// A truth is 1 in memory.
+    fn kept_as(&mut self, y: u64, p: u64) -> u64 {
+        let k = g(y, Y_KIND);
+        if k <= MATRIX { return if g(y, Y_BASE) == BOOL { self.to_base(p, g(y, Y_FLAT), BOOL, INT) } else { p }; }
+        let to = self.a.words(g(y, Y_FLAT));
+        let mut at = 0u64;
+        if k == ARRAY { let e = g(y, Y_ELEMENT); let mut i = 0u64; while i < g(y, Y_COUNT) { let q = self.kept_as(e, p + 8 * at); crate::own::copy(to + 8 * at, q, 8 * g(e, Y_FLAT)); at += g(e, Y_FLAT); i += 1; } return to; }
+        if k == STRUCT { let mut d = g(y, Y_FIELDS); while d != 0 { let e = g(d, D_TYPE); let q = self.kept_as(e, p + 8 * at); crate::own::copy(to + 8 * at, q, 8 * g(e, Y_FLAT)); at += g(e, Y_FLAT); d = g(d, D_NEXT); } return to; }
+        p
+    }
+
+    // Types.
+
+    /// Takes a value's numbers to another type, as an assignment or a cast does.
+    pub fn convert(&mut self, p: u64, from: u64, to: u64, n: u64, cast: bool) -> Got<u64> {
+        if from == to { return Ok(p); }
+        let (k, l) = (g(from, Y_KIND), g(to, Y_KIND));
+        let (c, d) = (g(from, Y_FLAT), g(to, Y_FLAT));
+        if k <= MATRIX && l <= MATRIX && g(from, Y_BASE) != VOID && g(to, Y_BASE) != VOID {
+            let (b, t) = (g(from, Y_BASE), g(to, Y_BASE));
+            let (w, x) = (if b == DOUBLE { 2 } else { 1 }, if t == DOUBLE { 2 } else { 1 });
+            let (c, d) = (c / w, d / x);
+            let mut q = p;
+            if c == 1 && d > 1 { q = self.a.words(d * w); let mut i = 0u64; while i < d * w { put(q, i, g(p, i % w)); i += 1; } }
+            else if k == MATRIX && l == MATRIX && (g(from, Y_ROWS) != g(to, Y_ROWS) || g(from, Y_COLS) != g(to, Y_COLS)) {
+                let (r, s) = (g(to, Y_ROWS), g(to, Y_COLS));
+                if r > g(from, Y_ROWS) || s > g(from, Y_COLS) { return self.cannot(from, to, n); }
+                q = self.a.words(d * w);
+                let mut i = 0u64;
+                while i < d * w { put(q, i, g(p, (i / (s * w)) * g(from, Y_COLS) * w + i % (s * w))); i += 1; }
+                if !cast { self.warn(n, 3206, &[said(b"implicit truncation of vector type")]); }
+            } else if (k == MATRIX) != (l == MATRIX) && c != 1 && d != 1 && c != d { return self.cannot(from, to, n); }
+            else if c < d { return self.cannot(from, to, n); }
+            else if c > d && !cast { self.warn(n, 3206, &[said(b"implicit truncation of vector type")]); }
+            return Ok(self.to_base(q, d, b, t));
+        }
+        if k == OBJECT && l == OBJECT { return Ok(p); }
+        // A structure or an array from one number, from others of the same size, or number by number.
+        if (l == STRUCT || l == ARRAY) && k <= MATRIX && c == 1 && (cast || l == STRUCT) {
+            let b = self.many_of(g(p, 0), d);
+            let f = g(from, Y_BASE);
+            return self.shaped(b, f, to, n);
+        }
+        if (k == STRUCT || k == ARRAY || l == STRUCT || l == ARRAY) && c >= d {
+            if !cast && (k <= MATRIX || c != d) && !(k == ARRAY && l == ARRAY) { return self.cannot(from, to, n); }
+            let bases = self.a.words(c);
+            flat_bases(from, bases, 0);
+            return self.reshaped(p, bases, to, n);
+        }
+        self.cannot(from, to, n)
+    }
+    fn cannot(&mut self, from: u64, to: u64, n: u64) -> Got<u64> { let (a, b) = (self.type_name(from), self.type_name(to)); self.bad(n, 3017, &[said(b"cannot convert from '"), a, said(b"' to '"), b, said(b"'")]) }
+    fn shaped(&mut self, p: u64, base: u64, to: u64, n: u64) -> Got<u64> { let c = g(to, Y_FLAT); let b = self.many_of(base, c); self.reshaped(p, b, to, n) }
+    /// Numbers with a base's type each, as what a type has in their places.
+    pub fn reshaped(&mut self, p: u64, bases: u64, to: u64, _n: u64) -> Got<u64> {
+        let c = g(to, Y_FLAT);
+        let want = self.a.words(c);
+        flat_bases(to, want, 0);
+        let q = self.a.words(c);
+        let mut i = 0u64;
+        while i < c {
+            let mut j = i;
+            while j < c && j < i + 4 && g(want, j) == g(want, i) && g(bases, j) == g(bases, i) { j += 1; }
+            let r = if g(want, i) == VOID || g(want, i) == DOUBLE || g(bases, i) == DOUBLE { p + 8 * i } else { self.to_base(p + 8 * i, j - i, g(bases, i), g(want, i)) };
+            crate::own::copy(q + 8 * i, r, 8 * (j - i));
+            i = j;
+        }
+        Ok(q)
+    }
+    /// An expression's numbers as a type's.
+    pub fn eval_as(&mut self, n: u64, y: u64) -> Got<u64> {
+        if g(n, N_KIND) == E_LIST { return self.list_as(n, y); }
+        let v = self.eval(n)?;
+        let p = self.load(v, n)?;
+        self.convert(p, v.y, y, n, false)
+    }
+    /// `{…}`: all its numbers, one after another.
+    fn list_as(&mut self, n: u64, y: u64) -> Got<u64> {
+        let (mut refs, mut bases) = (List::new(8), List::new(8));
+        self.gathered(n, &mut refs, &mut bases)?;
+        let c = g(y, Y_FLAT);
+        if refs.count != c && !(refs.count > c && g(y, Y_KIND) == ARRAY) { return self.bad(n, 3037, &[said(b"initializer does not match type")]); }
+        self.reshaped(refs.at, bases.at, y, n)
+    }
+    fn gathered(&mut self, n: u64, refs: &mut List, bases: &mut List) -> Got<()> {
+        if g(n, N_KIND) == E_LIST { let mut e = g(n, N_A); while e != 0 { self.gathered(e, refs, bases)?; e = g(e, N_NEXT); } return Ok(()); }
+        let v = self.eval(n)?;
+        let p = self.load(v, n)?;
+        let c = g(v.y, Y_FLAT);
+        let b = self.a.words(c);
+        flat_bases(v.y, b, 0);
+        let mut i = 0u64;
+        while i < c { refs.add(&mut self.a, g(p, i)); bases.add(&mut self.a, g(b, i)); i += 1; }
+        Ok(())
+    }
+
+    // Declarations.
+
+    fn declare(&mut self, d: u64) -> Got<()> {
+        let modes = g(d, D_MODES);
+        let base = g(d, D_TYPE);
+        let init = g(d, D_INIT);
+        // `[]` takes its size from what it is given.
+        let mut whole = 0u64;
+        let mut s = g(d, D_SIZES);
+        while s != 0 { if g(s, N_KIND) == E_NUMBER && g(s, N_B) == 0 && init != 0 { let (mut r, mut b) = (List::new(8), List::new(8)); self.gathered(init, &mut r, &mut b)?; whole = r.count; } s = g(s, N_NEXT); }
+        let y = self.settled(base, g(d, D_SIZES), whole)?;
+        // A local `static` is one of the shader's; what it starts with is known once.
+        let exact = self.x.exact;
+        if modes & PRECISE != 0 { self.x.exact = true; }
+        let r = if init != 0 { self.eval_as(init, y)? } else { 0 };
+        self.x.exact = exact;
+        let mut v = self.new_variable(y, d);
+        if r != 0 { self.store(v, r, init)?; }
+        v.modes = modes & (CONST | PRECISE);
+        self.see(g(d, D_NAME), v);
+        Ok(())
+    }
+    /// A variable outside of functions, once it is parsed.
+    pub fn global(&mut self, d: u64) -> Got<()> {
+        let modes = g(d, D_MODES);
+        let name = g(d, D_NAME);
+        let init = g(d, D_INIT);
+        let node = self.node(E_NAME, g(d, D_TOKEN), name, 0, 0, 0);
+        let mut whole = 0u64;
+        let mut s = g(d, D_SIZES);
+        while s != 0 { if g(s, N_KIND) == E_NUMBER && g(s, N_B) == 0 && init != 0 { let (mut r, mut b) = (List::new(8), List::new(8)); self.gathered(init, &mut r, &mut b)?; whole = r.count; } s = g(s, N_NEXT); }
+        let y = self.settled(g(d, D_TYPE), g(d, D_SIZES), whole)?;
+        put(d, D_TYPE, y);
+        put(d, D_SIZES, 0);
+        let at = self.a.words(V_WORDS);
+        let mut inner = y;
+        while g(inner, Y_KIND) == ARRAY { inner = g(inner, Y_ELEMENT); }
+        let v;
+        if g(inner, Y_KIND) == OBJECT {
+            if g(inner, Y_OBJECT) == O_CONSTANTS { v = self.constant_buffer(d, y, inner)?; }
+            else {
+                let refs = self.resource(name, inner, g(y, Y_FLAT), if y == inner { 0 } else { 1 }, g(d, D_PLACES));
+                if g(inner, Y_SAMPLES) == ORDERED { let q = g(self.x.at(g(refs, 0)), I_X); put(q, Q_FLAGS, g(q, Q_FLAGS) | 64); }
+                if modes & COHERENT != 0 { let q = g(self.x.at(g(refs, 0)), I_X); put(q, Q_FLAGS, g(q, Q_FLAGS) | 4); }
+                v = self.plain(y, refs);
+            }
+        } else if modes & SHARED != 0 && self.stage == CS { v = self.shared_variable(d, y); }
+        else if modes & STATIC != 0 {
+            let r = if init != 0 { self.eval_as(init, y)? } else { let z = self.x.number(&mut self.a, 0); self.many_of(z, g(y, Y_FLAT)) };
+            let mut w = self.new_variable(y, d);
+            if w.kind == P_ARRAY { put(d, D_VALUES, r); } else { self.store(w, r, node)?; }
+            w.modes = modes & CONST;
+            v = w;
+            self.globals.add(&mut self.a, d);
+        } else { v = self.uniform(d, y)?; }
+        stored(v, at);
+        put(name, W_GLOBAL, at);
+        Ok(())
+    }
+    /// The static arrays that are in memory get their first values when the shader starts.
+    pub fn begin(&mut self) -> Got<()> {
+        let mut i = 0u64;
+        while i < self.globals.count {
+            let d = self.globals.get(i);
+            i += 1;
+            let w = g(g(d, D_NAME), W_GLOBAL);
+            let v = recalled(w);
+            if v.kind == P_ARRAY && g(d, D_VALUES) != 0 { let n = self.node(E_NAME, g(d, D_TOKEN), 0, 0, 0, 0); let mut v = v; v.modes = 0; self.store(v, g(d, D_VALUES), n)?; }
+        }
+        Ok(())
+    }
+    /// A resource, and refs to each of its places.
+    pub fn resource(&mut self, name: u64, y: u64, count: u64, array: u64, places: u64) -> u64 {
+        let q = self.a.words(Q_WORDS);
+        put(q, Q_NAME, name);
+        put(q, Q_TYPE, y);
+        put(q, Q_COUNT, count);
+        put(q, Q_ARRAY, array);
+        put(q, Q_PLACES, places);
+        let o = g(y, Y_OBJECT);
+        if o == O_APPEND || o == O_CONSUME { put(q, Q_FLAGS, 2); }
+        self.e.resources.add(&mut self.a, q);
+        // One without a size has its first.
+        let count = most(count, 1);
+        let list = self.a.words(count);
+        let mut i = 0u64;
+        while i < count { let n = self.x.make(&mut self.a, THING, 1); put(self.x.all.get(n), I_X, q); put(self.x.all.get(n), I_Y, i); put(list, i, n << 2); i += 1; }
+        put(q, Q_REFS, list);
+        list
+    }
+    pub fn uniform(&mut self, d: u64, y: u64) -> Got<Val> {
+        let b = if g(d, D_BUFFER) != 0 { g(d, D_BUFFER) } else if g(d, D_MODES) & IS_PARAMETER != 0 { self.parameters } else { self.loose };
+        put(d, D_BUFFER, b);
+        let n = g(y, Y_FLAT);
+        let list = self.a.words(n);
+        let mut from = g(b, B_SIZE);
+        if self.x.old { from = round_up(from, 4); }
+        else {
+            let mut last = g(b, B_KIND);
+            from = own_register(y, from, &mut last);
+            put(b, B_KIND, last);
+            let mut r = g(d, D_PLACES);
+            while r != 0 { if g(r, R_LETTER) == 112 || g(r, R_LETTER) == 99 && g(d, D_BUFFER) == self.loose { from = 4 * g(r, R_NUMBER) + g(r, R_COMPONENT); } r = g(r, R_NEXT); }
+        }
+        let mut to = list;
+        let end = laid(y, if self.x.old { LINES } else { PACKED }, from, &mut to);
+        put(d, D_OFFSET, first_of(y, from));
+        put(b, B_SIZE, most(g(b, B_SIZE), end));
+        let last = g(b, B_LAST);
+        put(d, D_NEXT, 0);
+        if last == 0 { put(b, B_FIRST, d); } else { put(last, D_NEXT, d); }
+        put(b, B_LAST, d);
+        if g(d, D_INIT) != 0 && g(y, Y_FLAT) != 0 { let r = self.eval_as(g(d, D_INIT), y)?; put(d, D_VALUES, r); }
+        Ok(Val { kind: P_CONSTANT, y, list, space: b, moving: 0, index: d, modes: CONST })
+    }
+    /// ConstantBuffer<T>, and arrays of them.
+    fn constant_buffer(&mut self, d: u64, y: u64, inner: u64) -> Got<Val> {
+        let b = self.a.words(B_WORDS);
+        put(b, B_NAME, g(d, D_NAME));
+        put(b, B_PLACES, g(d, D_PLACES));
+        put(b, B_COUNT, if y == inner { 0 } else { g(y, Y_FLAT) });
+        self.buffers.add(&mut self.a, b);
+        let t = g(inner, Y_ELEMENT);
+        let list = self.a.words(g(t, Y_FLAT));
+        let mut to = list;
+        let mut f = g(t, Y_FIELDS);
+        let mut at = 0u64;
+        let mut last = 0u64;
+        while f != 0 {
+            at = own_register(g(f, D_TYPE), at, &mut last);
+            let c = self.a.words(D_WORDS);
+            crate::own::copy(c, f, 8 * D_WORDS);
+            put(c, D_NEXT, 0);
+            put(c, D_BUFFER, b);
+            put(c, D_OFFSET, first_of(g(f, D_TYPE), at));
+            at = laid(g(f, D_TYPE), PACKED, at, &mut to);
+            if g(b, B_LAST) == 0 { put(b, B_FIRST, c); } else { put(g(b, B_LAST), D_NEXT, c); }
+            put(b, B_LAST, c);
+            f = g(f, D_NEXT);
+        }
+        put(b, B_SIZE, at);
+        put(b, B_TYPE, t);
+        if y != inner {
+            if self.model < 51 { let n = self.node(E_NAME, g(d, D_TOKEN), 0, 0, 0, 0); return self.bad(n, 3000, &[said(b"arrays of ConstantBuffer need shader model 5.1")]); }
+            put(b, B_COUNT, if g(y, Y_COUNT) == 0 { 0xFFFFFFFF } else { g(y, Y_COUNT) });
+            let y = self.array(t, g(y, Y_COUNT));
+            return Ok(Val { kind: P_CONSTANT, y, list, space: b, moving: 0, index: 0, modes: CONST | BY_INDEX });
+        }
+        Ok(Val { kind: P_CONSTANT, y: t, list, space: b, moving: 0, index: 0, modes: CONST })
+    }
+    fn shared_variable(&mut self, d: u64, y: u64) -> Val {
+        let h = self.a.words(6);
+        let list = self.a.words(g(y, Y_FLAT));
+        let mut to = list;
+        let end = laid(y, TIGHT, 0, &mut to);
+        // An array is one of structures, anything else one element.
+        let e = if g(y, Y_KIND) == ARRAY { g(y, Y_ELEMENT) } else { y };
+        let mut none = 0u64;
+        let stride = laid(e, TIGHT, 0, &mut none);
+        put(h, H_ROWS, end / most(stride, 1));
+        put(h, H_STRIDE, stride);
+        put(h, H_NAME, g(d, D_NAME));
+        self.e.shared.add(&mut self.a, h);
+        Val { kind: P_SHARED, y, list, space: h, moving: 0, index: 0, modes: 0 }
+    }
+
+    // Names.
+
+    fn found(&mut self, name: u64) -> Option<Val> {
+        let mut i = self.e.sight.count;
+        while i > self.e.base { i -= 1; let at = self.e.sight.record(i); if g(at, 0) == name { return Some(recalled(at + 8)); } }
+        if self.e.this != 0 {
+            let t = recalled(self.e.this);
+            let d = self.field(t.y, name);
+            if d != 0 { return Some(self.part(t, g(d, D_FIRST), g(d, D_TYPE))); }
+        }
+        // From the innermost namespace out.
+        let mut w = if self.e.within != 0 { word(self.e.within) } else { self.within };
+        while w.size != 0 {
+            let mut x = Text::new();
+            x.bytes(w);
+            x.bytes(word(name));
+            let n = copy_in(&mut self.a, x.whole());
+            x.release();
+            let n = self.intern(n);
+            if g(n, W_GLOBAL) != 0 { return Some(recalled(g(n, W_GLOBAL))); }
+            let mut k = w.size - 2;
+            while k > 0 && w.get(k - 1) != 58 { k -= 1; }
+            w = w.first(k);
+        }
+        if g(name, W_GLOBAL) != 0 { Some(recalled(g(name, W_GLOBAL))) } else { None }
+    }
+    /// Some of a value's numbers, those from `first` on, as another type.
+    pub fn part(&self, v: Val, first: u64, y: u64) -> Val { let mut w = v; w.list = v.list + 8 * first; w.y = y; w }
+
+    // Expressions.
+
+    pub fn eval(&mut self, n: u64) -> Got<Val> {
+        let k = g(n, N_KIND);
+        self.e.depth += 1;
+        if self.e.depth > 2000 { return self.bad(n, 3000, &[said(b"expression too complex")]); }
+        let r = if k == E_NUMBER {
+            let b = g(n, N_A);
+            let y = self.scalar(b);
+            let p = if b == DOUBLE { self.wide_number(g(n, N_B)) } else { let r = self.literal(b, g(n, N_B)); self.many_of(r, 1) };
+            Ok(self.plain(y, p))
+        } else if k == E_NAME {
+            match self.found(g(n, N_A)) { Some(v) => Ok(v), None => { let w = word(g(n, N_A)); self.bad(n, 3004, &[said(b"undeclared identifier '"), w, said(b"'")]) } }
+        } else if k == E_MEMBER { self.member(n) }
+        else if k == E_INDEX { self.indexed(n) }
+        else if k == E_CALL { self.call(n) }
+        else if k == E_MAKE { self.made(n) }
+        else if k == E_CAST { let v = self.eval(g(n, N_B))?; let p = self.load(v, n)?; let y = g(n, N_A); let q = self.convert(p, v.y, y, n, true)?; Ok(self.plain(y, q)) }
+        else if k == E_UNARY { self.signed_of(n) }
+        else if k == E_AFTER {
+            let v = self.eval(g(n, N_B))?;
+            let p = self.load(v, n)?;
+            let q = self.stepped(p, v.y, g(n, N_A) == 43, n)?;
+            self.store_any(v, q, n)?;
+            Ok(self.plain(v.y, p))
+        } else if k == E_BINARY {
+            let op = g(n, N_A);
+            if op == 44 { self.eval(g(n, N_B))?; return self.leave_eval(n, g(n, N_C)); }
+            let l = self.eval(g(n, N_B))?;
+            let p = self.load(l, n)?;
+            let r = self.eval(g(n, N_C))?;
+            let q = self.load(r, n)?;
+            self.binary_of(op, p, l.y, q, r.y, n)
+        } else if k == E_ASSIGN {
+            let op = g(n, N_A);
+            let r;
+            let to = self.eval(g(n, N_B))?;
+            let exact = self.x.exact;
+            if to.modes & PRECISE != 0 { self.x.exact = true; }
+            if op == 0 { r = self.eval_as(g(n, N_C), to.y)?; }
+            else {
+                let v = self.eval(g(n, N_C))?;
+                let q = self.load(v, n)?;
+                let p = self.load(to, n)?;
+                let w = self.binary_of(op, p, to.y, q, v.y, n)?;
+                r = self.convert(w.list, w.y, to.y, n, false)?;
+            }
+            self.x.exact = exact;
+            self.store_any(to, r, n)?;
+            // The value of an assignment is what it assigned; a place in memory isn't read again.
+            Ok(if to.kind == P_VARIABLE { to } else { self.plain(to.y, r) })
+        } else if k == E_CHOICE { self.choice(n) }
+        else if k == E_TEXT { let y = self.object(O_TEXT, 0, 0); let l = self.many_of(UNKNOWN, 1); Ok(self.plain(y, l)) }
+        else { self.bad(n, 3000, &[said(b"syntax error: unexpected token '{'")]) };
+        self.e.depth -= 1;
+        r
+    }
+    fn leave_eval(&mut self, _n: u64, right: u64) -> Got<Val> { self.e.depth -= 1; self.eval(right) }
+    fn member(&mut self, n: u64) -> Got<Val> {
+        let v = self.eval(g(n, N_A))?;
+        let name = g(n, N_B);
+        let k = g(v.y, Y_KIND);
+        let w = word(name);
+        if k == STRUCT {
+            let d = self.field(v.y, name);
+            if d == 0 { return self.bad(n, 3018, &[said(b"invalid subscript '"), w, said(b"'")]); }
+            return Ok(self.part(v, g(d, D_FIRST), g(d, D_TYPE)));
+        }
+        if k > MATRIX { return self.bad(n, 3018, &[said(b"invalid subscript '"), w, said(b"'")]); }
+        let b = g(v.y, Y_BASE);
+        let wide = if b == DOUBLE { 2 } else { 1 };
+        let mut at = [0u64; 4];
+        let mut c = 0u64;
+        let mut good = w.size != 0;
+        if k == MATRIX {
+            // `_m01` counts from 0, `_12` from 1.
+            let mut i = 0u64;
+            while good && i < w.size {
+                let m = w.get(i + 1) == 109;
+                let (p, q) = if m { (i + 2, 0u64) } else { (i + 1, 1u64) };
+                let (r, s) = (w.get(p).wrapping_sub(48 + q), w.get(p + 1).wrapping_sub(48 + q));
+                if w.get(i) != 95 || c == 4 || r >= g(v.y, Y_ROWS) || s >= g(v.y, Y_COLS) { good = false; break; }
+                at[c as usize] = r * g(v.y, Y_COLS) + s;
+                c += 1;
+                i = p + 2;
+            }
+        } else {
+            let mut i = 0u64;
+            while i < w.size { let p = component(w.get(i)); if i == 4 || p >= g(v.y, Y_COLS) { good = false; break; } at[i as usize] = p; i += 1; }
+            c = i;
+        }
+        if !good { return self.bad(n, 3018, &[said(b"invalid subscript '"), w, said(b"'")]); }
+        // A texel is read whole.
+        let v = if v.kind == P_TEXEL { let p = self.load(v, n)?; self.plain(v.y, p) } else { v };
+        let list = self.a.words(c * wide);
+        let mut i = 0u64;
+        while i < c * wide { put(list, i, g(v.list, at[(i / wide) as usize] * wide + i % wide)); i += 1; }
+        let mut r = v;
+        r.list = list;
+        r.y = self.row(b, c);
+        Ok(r)
+    }
+    fn indexed(&mut self, n: u64) -> Got<Val> {
+        // `t.mips[level][place]`, `t.sample[which][place]`.
+        let f = g(n, N_A);
+        if g(f, N_KIND) == E_INDEX && g(g(f, N_A), N_KIND) == E_MEMBER {
+            let m = word(g(g(f, N_A), N_B));
+            if m.same(said(b"mips")) || m.same(said(b"sample")) {
+                let t = self.eval(g(g(f, N_A), N_A))?;
+                if g(t.y, Y_KIND) == OBJECT { let l = self.eval(g(f, N_B))?; let p = self.eval(g(n, N_B))?; return self.level_at(t, l, p, m.size == 4, n); }
+            }
+        }
+        let v = self.eval(g(n, N_A))?;
+        let i = self.eval(g(n, N_B))?;
+        let p = self.load(i, n)?;
+        let k = g(v.y, Y_KIND);
+        if !is_numeric(i.y) { return self.bad(n, 3121, &[said(b"array, matrix, vector, or indexable object type expected in index expression")]); }
+        if k == OBJECT { return self.object_at(v, p, i.y, n); }
+        let e = if k == ARRAY { g(v.y, Y_ELEMENT) } else if k == MATRIX { self.row(g(v.y, Y_BASE), g(v.y, Y_COLS)) } else if k == VECTOR { self.scalar(g(v.y, Y_BASE)) } else { return self.bad(n, 3121, &[said(b"array, matrix, vector, or indexable object type expected in index expression")]); };
+        let count = if k == ARRAY { g(v.y, Y_COUNT) } else if k == MATRIX { g(v.y, Y_ROWS) } else { g(v.y, Y_COLS) };
+        let q = self.to_base(p, 1, g(i.y, Y_BASE), INT);
+        let each = g(e, Y_FLAT);
+        let index = g(q, 0);
+        if v.modes & BY_INDEX != 0 && v.index == 0 && k == ARRAY { let mut w = v; w.y = e; w.index = index; return Ok(w); }
+        if count == 0 { return self.moved(v, index, count, e, n); }
+        if let Some(c) = self.known(index) {
+            if c >= count {
+                if self.e.again { return Ok(self.part(v, 0, e)); }
+                return self.bad(n, 3504, &[said(b"array index out of bounds")]);
+            }
+            return Ok(self.part(v, c * each, e));
+        }
+        if count == 1 { return Ok(self.part(v, 0, e)); }
+        self.moved(v, index, count, e, n)
+    }
+    /// The element of a place that isn't known now.
+    fn moved(&mut self, v: Val, index: u64, count: u64, e: u64, n: u64) -> Got<Val> {
+        let each = g(e, Y_FLAT);
+        // Objects in an array.
+        if g(e, Y_KIND) == OBJECT {
+            let r = g(v.list, 0);
+            let q = g(self.x.at(r), I_X);
+            if self.model < 51 && !is_written(g(e, Y_OBJECT)) && self.model < 50 { return self.bad(n, 3512, &[said(b"sampler array index must be a literal expression")]); }
+            let i = self.x.make(&mut self.a, THING, 1);
+            let o = self.x.all.get(i);
+            put(o, I_X, q);
+            put(o, I_Y, g(self.x.at(r), I_Y));
+            let l = self.many_of(index, 1);
+            self.x.operand(&mut self.a, i << 2, 0, l, 1);
+            let l = self.many_of(i << 2, 1);
+            return Ok(self.plain(e, l));
+        }
+        if v.kind == P_VARIABLE && g(v.y, Y_KIND) == ARRAY && !self.x.old {
+            // The shader's own numbers, if all of it is known, else memory.
+            let d = v.space;
+            let mut known = true;
+            let c = g(v.y, Y_FLAT);
+            let mut i = 0u64;
+            while i < c { let r = self.get(g(v.list, i)); if self.x.value(r).is_none() { known = false; break; } i += 1; }
+            if known && c != 0 && (d == 0 || v.modes & CONST != 0 || g(d, D_MODES) & CONST != 0) {
+                let p = self.load(v, n)?;
+                let l = self.immediate_of(p, v.y);
+                let w = Val { kind: P_IMMEDIATE, y: v.y, list: l, space: 0, moving: 0, index: 0, modes: CONST };
+                return self.moved(w, index, count, e, n);
+            }
+            if d != 0 && g(d, D_TOKEN) != 0 { put(g(d, D_TOKEN), T_INDEXED, 1); self.e.again = true; return Ok(self.part(v, 0, e)); }
+        }
+        if v.kind == P_VALUE && g(v.y, Y_KIND) == ARRAY && !self.x.old {
+            // A value on its way: it gets a place of its own.
+            let d = self.a.words(D_WORDS);
+            put(d, D_INDEXED, 1);
+            let w = self.new_variable(v.y, d);
+            self.store(w, v.list, n)?;
+            return self.moved(w, index, count, e, n);
+        }
+        // In memory, if its elements are at equal distances.
+        if v.kind != P_VALUE && v.kind != P_VARIABLE && v.kind != P_TEXEL {
+            let step = g(v.list, each).wrapping_sub(g(v.list, 0));
+            let rows = v.kind == P_ARRAY || v.kind == P_CONSTANT || v.kind == P_IMMEDIATE || v.kind == P_POINT;
+            let mut even = !rows || step & 3 == 0;
+            let mut i = each;
+            while even && i < count * each { if g(v.list, i).wrapping_sub(g(v.list, i - each)) != step { even = false; } i += 1; }
+            if v.kind == P_CONSTANT && self.x.old && self.stage == PS { even = false; }
+            if even && v.kind == P_POINT && step >= 256 { let mut w = self.part(v, 0, e); w.index = index; return Ok(w); }
+            if even {
+                let s = self.int(if rows { step >> 2 } else { 4 * step });
+                let more = if self.x.old { self.x.two(&mut self.a, MUL, index, s) } else { self.x.two(&mut self.a, IMUL, index, s) };
+                let mut w = self.part(v, 0, e);
+                let old = self.x.old;
+                w.moving = if v.moving == 0 { more } else { self.x.two(&mut self.a, if old { ADD } else { IADD }, v.moving, more) };
+                if v.kind == P_CONSTANT { put(v.space, B_MOVING, 1); }
+                return Ok(w);
+            }
+        }
+        // One after another is compared with.
+        let place = v;
+        let p = self.load(v, n)?;
+        let to = self.a.words(each);
+        crate::own::copy(to, p + 8 * (count - 1) * each, 8 * each);
+        let mut i = count - 1;
+        while i > 0 {
+            i -= 1;
+            let c = self.int(i);
+            let is = self.x.two(&mut self.a, if self.x.old { EQ } else { IEQ }, index, c);
+            let is = self.many_of(is, each);
+            self.x.each(&mut self.a, SELECT, each, &[is, p + 8 * i * each, to], to);
+        }
+        let mut w = self.plain(e, to);
+        // Written, it is all of them that may change: `space` has the whole, see `store_moved`.
+        if place.kind != P_VALUE { let at = self.a.words(V_WORDS); stored(place, at); w.space = at; w.index = index; w.moving = count; }
+        Ok(w)
+    }
+    /// Writes to an element that `moved` had to look for.
+    fn store_any(&mut self, v: Val, r: u64, n: u64) -> Got<()> {
+        if v.kind != P_VALUE || v.space == 0 { return self.store(v, r, n); }
+        let whole = recalled(v.space);
+        let p = self.load(whole, n)?;
+        let each = g(v.y, Y_FLAT);
+        let to = self.a.words(v.moving * each);
+        let mut i = 0u64;
+        while i < v.moving {
+            let c = self.int(i);
+            let is = self.x.two(&mut self.a, if self.x.old { EQ } else { IEQ }, v.index, c);
+            let is = self.many_of(is, each);
+            self.x.each(&mut self.a, SELECT, each, &[is, r, p + 8 * i * each], to + 8 * i * each);
+            i += 1;
+        }
+        self.store(whole, to, n)
+    }
+    /// Known numbers among the shader's own: where each is.
+    fn immediate_of(&mut self, p: u64, y: u64) -> u64 {
+        let n = g(y, Y_FLAT);
+        let list = self.a.words(n);
+        let mut to = list;
+        let end = laid(y, APART, 0, &mut to);
+        let rows = (end + 3) / 4;
+        let row = self.a.words(4 * rows);
+        let mut i = 0u64;
+        while i < n { put(row, g(list, i), self.x.value(g(p, i)).unwrap_or(0)); i += 1; }
+        // The same numbers aren't kept twice.
+        let mut first = 0u64;
+        let have = self.e.immediate.count;
+        while first < have {
+            if first & 3 == 0 && first + 4 * rows <= have && crate::own::same(self.e.immediate.at + 8 * first, row, 32 * rows) { break; }
+            first += 4;
+        }
+        if first >= have { first = have; i = 0; while i < 4 * rows { self.e.immediate.add(&mut self.a, g(row, i)); i += 1; } }
+        i = 0;
+        while i < n { put(list, i, g(list, i) + first); i += 1; }
+        list
+    }
+    fn made(&mut self, n: u64) -> Got<Val> {
+        let y = g(n, N_A);
+        let (mut refs, mut bases) = (List::new(8), List::new(8));
+        let mut e = g(n, N_B);
+        while e != 0 { self.gathered(e, &mut refs, &mut bases)?; e = g(e, N_NEXT); }
+        let c = g(y, Y_FLAT);
+        if g(y, Y_KIND) > MATRIX || g(y, Y_BASE) == VOID { return self.bad(n, 3037, &[said(b"constructors only defined for numeric base types")]); }
+        let b = g(y, Y_BASE);
+        if refs.count == 1 && c > 1 && g(n, N_C) == 1 && b != DOUBLE { let v = self.to_base(refs.at, 1, bases.get(0), b); let l = self.many_of(g(v, 0), c); return Ok(self.plain(y, l)); }
+        if b == DOUBLE {
+            // Number by number: each is one or two words.
+            let to = self.a.words(c);
+            let (mut i, mut k) = (0u64, 0u64);
+            while k < c && i < refs.count { let f = bases.get(i); let q = self.to_base(refs.at + 8 * i, 1, f, DOUBLE); put(to, k, g(q, 0)); put(to, k + 1, g(q, 1)); k += 2; i += if f == DOUBLE { 2 } else { 1 }; }
+            if refs.count == 1 { while k < c { put(to, k, g(to, k - 2)); k += 1; } }
+            if k < c { let t = self.type_name(y); return self.bad(n, 3014, &[said(b"incorrect number of arguments to numeric-type constructor '"), t, said(b"'")]); }
+            return Ok(self.plain(y, to));
+        }
+        if refs.count != c { return self.bad(n, 3014, &[said(b"incorrect number of arguments to numeric-type constructor")]); }
+        let p = self.reshaped(refs.at, bases.at, y, n)?;
+        Ok(self.plain(y, p))
+    }
+    fn stepped(&mut self, p: u64, y: u64, up: bool, n: u64) -> Got<u64> {
+        let one = self.literal(LITERAL_INT, 1);
+        let l = self.many_of(one, 1);
+        let t = self.scalar(LITERAL_INT);
+        let v = self.binary_of(if up { 43 } else { 45 }, p, y, l, t, n)?;
+        self.convert(v.list, v.y, y, n, false)
+    }
+    fn signed_of(&mut self, n: u64) -> Got<Val> {
+        let op = g(n, N_A);
+        let v = self.eval(g(n, N_B))?;
+        let p = self.load(v, n)?;
+        if op == sign(b"++") || op == sign(b"--") { let q = self.stepped(p, v.y, op == sign(b"++"), n)?; self.store_any(v, q, n)?; return Ok(self.plain(v.y, q)); }
+        if !is_numeric(v.y) { return self.bad(n, 3022, &[said(b"scalar, vector, or matrix expected")]); }
+        let b = g(v.y, Y_BASE);
+        let c = g(v.y, Y_FLAT);
+        if op == 43 { return Ok(self.plain(v.y, p)); }
+        if op == 33 {
+            let c = if b == DOUBLE { c / 2 } else { c };
+            let q = self.to_base(p, c, b, BOOL);
+            let r = self.inverse(q, c);
+            let y = self.as_base(v.y, BOOL);
+            return Ok(self.plain(y, r));
+        }
+        if op == 126 {
+            if is_real(b) { return self.bad(n, 3082, &[said(b"int or unsigned int type required")]); }
+            let (q, t) = if b == BOOL { (self.to_base(p, c, BOOL, INT), INT) } else { (p, b) };
+            let y = self.as_base(v.y, t);
+            let r = self.op1(NOT, c, q);
+            return Ok(self.plain(y, r));
+        }
+        let t = if b == BOOL { INT } else { b };
+        let y = self.as_base(v.y, t);
+        let q = self.to_base(p, if b == DOUBLE { c / 2 } else { c }, b, t);
+        let r = if t == DOUBLE { self.wide_negative(q, c) } else { self.op1(if is_real(t) || self.x.old { NEG } else { INEG }, c, q) };
+        Ok(self.plain(y, r))
+    }
+    /// The other truths.
+    pub fn inverse(&mut self, p: u64, n: u64) -> u64 {
+        if self.x.old {
+            // Of a comparison the other one.
+            let to = self.a.words(n);
+            let mut k = 0u64;
+            while k < n {
+                let r = g(p, k);
+                let i = self.x.at(r);
+                let op = g(i, I_OP);
+                let other = if op == LT { GE } else if op == GE { LT } else if op == EQ { NE } else if op == NE { EQ } else { break; };
+                let q = self.x.two(&mut self.a, other, g(g(i, I_A), r & 3), g(g(i, I_A + 1), r & 3));
+                put(to, k, q);
+                k += 1;
+            }
+            if k == n { return to; }
+            let one = self.x.number(&mut self.a, ONE); let one = self.many_of(one, n); let m = self.op1(NEG, n, p); return self.op2(ADD, n, one, m); }
+        self.op1(NOT, n, p)
+    }
+    /// The shape of what two shapes give, or 0; numbers alone take the other's.
+    pub fn shape(&mut self, a: u64, b: u64, base: u64) -> u64 {
+        let (k, l) = (g(a, Y_KIND), g(b, Y_KIND));
+        let one = |y: u64| -> bool { g(y, Y_KIND) != MATRIX && g(y, Y_COLS) == 1 };
+        if k > MATRIX || l > MATRIX { return 0; }
+        if one(a) { return self.as_base(b, base); }
+        if one(b) { return self.as_base(a, base); }
+        if k == MATRIX && l == MATRIX { return self.matrix(base, least(g(a, Y_ROWS), g(b, Y_ROWS)), least(g(a, Y_COLS), g(b, Y_COLS)), g(a, Y_ROWS_FIRST) != 0); }
+        if k == MATRIX || l == MATRIX {
+            let (m, v) = if k == MATRIX { (a, b) } else { (b, a) };
+            if g(m, Y_ROWS) != 1 && g(m, Y_COLS) != 1 { return if g(m, Y_ROWS) * g(m, Y_COLS) == g(v, Y_COLS) { self.as_base(v, base) } else { 0 }; }
+            return self.row(base, least(g(m, Y_ROWS) * g(m, Y_COLS), g(v, Y_COLS)));
+        }
+        self.row(base, least(g(a, Y_COLS), g(b, Y_COLS)))
+    }
+    pub fn binary_of(&mut self, op: u64, p: u64, a: u64, q: u64, b: u64, n: u64) -> Got<Val> {
+        if !is_numeric(a) || !is_numeric(b) { return self.bad(n, 3020, &[said(b"type mismatch")]); }
+        let logic = op == sign(b"&&") || op == sign(b"||");
+        let shift = op == sign(b"<<") || op == sign(b">>");
+        let (s, t) = (g(a, Y_BASE), g(b, Y_BASE));
+        let mut base = if logic { BOOL } else if shift { if s == BOOL || s == LITERAL_INT { INT } else { s } } else { self.common(s, t) };
+        let bitwise = op == 38 || op == 124 || op == 94;
+        if bitwise && s == BOOL && t == BOOL { base = BOOL; }
+        if (bitwise || shift) && (is_real(s) || is_real(t)) { return self.bad(n, 3082, &[said(b"int or unsigned int type required")]); }
+        let y = self.shape(a, b, base);
+        if y == 0 { return self.bad(n, 3020, &[said(b"type mismatch")]); }
+        let (u, v) = (self.convert(p, a, y, n, false)?, self.convert(q, b, y, n, false)?);
+        let c = g(y, Y_FLAT);
+        let compares = op == 60 || op == 62 || op == sign(b"<=") || op == sign(b">=") || op == sign(b"==") || op == sign(b"!=");
+        let truth = self.as_base(y, BOOL);
+        if logic {
+            let old = self.x.old;
+            let r = if op == sign(b"&&") { self.op2(if old { MUL } else { AND }, c, u, v) } else { self.op2(if old { MAX } else { OR }, c, u, v) };
+            return Ok(self.plain(truth, r));
+        }
+        if base == DOUBLE { let r = self.wide_binary(op, u, v, c, n)?; return Ok(self.plain(if compares { truth } else { y }, r)); }
+        if compares { let r = self.compared(op, u, v, c, base); return Ok(self.plain(truth, r)); }
+        let r = self.sum_of(op, u, v, c, base, n)?;
+        Ok(self.plain(y, r))
+    }
+    pub fn compared(&mut self, op: u64, u: u64, v: u64, c: u64, base: u64) -> u64 {
+        let real = is_real(base) || self.x.old;
+        let signed = is_signed(base) || base == BOOL;
+        if op == sign(b"==") { return self.op2(if real { EQ } else { IEQ }, c, u, v); }
+        if op == sign(b"!=") { return self.op2(if real { NE } else { INE }, c, u, v); }
+        let (less, not) = if real { (LT, GE) } else if signed { (ILT, IGE) } else { (ULT, UGE) };
+        if op == 60 { self.op2(less, c, u, v) } else if op == 62 { self.op2(less, c, v, u) } else if op == sign(b">=") { self.op2(not, c, u, v) } else { self.op2(not, c, v, u) }
+    }
+    pub fn sum_of(&mut self, op: u64, u: u64, v: u64, c: u64, base: u64, n: u64) -> Got<u64> {
+        let old = self.x.old;
+        let real = is_real(base) || old;
+        if op == 43 { return Ok(self.op2(if real { ADD } else { IADD }, c, u, v)); }
+        if op == 45 { let m = self.op1(if real { NEG } else { INEG }, c, v); return Ok(self.op2(if real { ADD } else { IADD }, c, u, m)); }
+        if op == 42 { return Ok(self.op2(if real { MUL } else { IMUL }, c, u, v)); }
+        if op == 47 && is_real(base) { return Ok(self.op2(DIV, c, u, v)); }
+        if op == 37 && real {
+            let d = self.op2(DIV, c, u, v);
+            let m = self.op1(NEG, c, d);
+            let up = self.op2(GE, c, d, m);
+            let size = self.op1(ABS, c, d);
+            let f = self.op1(FRC, c, size);
+            let g0 = self.op1(NEG, c, f);
+            let f = self.op3(SELECT, c, up, f, g0);
+            let r = self.op2(MUL, c, f, v);
+            return Ok(if is_real(base) { r } else { self.op1(NEAR, c, r) });
+        }
+        if op == 47 && old { let d = self.op2(DIV, c, u, v); return Ok(self.op1(TRUNC, c, d)); }
+        if op == 47 || op == 37 {
+            let mut i = 0u64;
+            while i < c { if self.x.is(g(v, i), 0) && !self.e.again { return self.bad(n, 4010, &[said(b"integer divide by zero")]); } i += 1; }
+            if !is_signed(base) { return Ok(self.op2(if op == 47 { UDIV } else { UREM }, c, u, v)); }
+            // With signs: of the sizes, and the sign is put back.
+            let mut all = true;
+            i = 0;
+            while i < c { if self.x.value(g(u, i)).is_none() || self.x.value(g(v, i)).is_none() { all = false; } i += 1; }
+            if all { let to = self.a.words(c); i = 0; while i < c { let (d, r) = quotient(self.x.value(g(u, i)).unwrap_or(0), self.x.value(g(v, i)).unwrap_or(1)); let w = self.x.number(&mut self.a, if op == 47 { d } else { r }); put(to, i, w); i += 1; } return Ok(to); }
+            let s = if op == 47 { self.op2(XOR, c, u, v) } else { u };
+            let (mu, mv) = (self.op1(INEG, c, u), self.op1(INEG, c, v));
+            let (pu, pv) = (self.op2(IMAX, c, u, mu), self.op2(IMAX, c, v, mv));
+            let r = self.op2(if op == 47 { UDIV } else { UREM }, c, pu, pv);
+            let m = self.op1(INEG, c, r);
+            let top = self.x.number(&mut self.a, 0x80000000);
+            let top = self.many_of(top, c);
+            let s = self.op2(AND, c, s, top);
+            return Ok(self.op3(SELECT, c, s, m, r));
+        }
+        if old { return self.bad(n, 3535, &[said(b"Bitwise operations not supported on target")]); }
+        Ok(self.op2(if op == 38 { AND } else if op == 124 { OR } else if op == 94 { XOR } else if op == sign(b"<<") { SHL } else if is_signed(base) { ISHR } else { USHR }, c, u, v))
+    }
+    fn choice(&mut self, n: u64) -> Got<Val> {
+        let w = self.eval(g(n, N_A))?;
+        let p = self.load(w, n)?;
+        if !is_numeric(w.y) { return self.bad(n, 3022, &[said(b"scalar, vector, or matrix expected")]); }
+        let a = self.eval(g(n, N_B))?;
+        let u = self.load(a, n)?;
+        let b = self.eval(g(n, N_C))?;
+        let v = self.load(b, n)?;
+        let c = g(w.y, Y_FLAT) / if g(w.y, Y_BASE) == DOUBLE { 2 } else { 1 };
+        let is = self.to_base(p, c, g(w.y, Y_BASE), BOOL);
+        if !is_numeric(a.y) || !is_numeric(b.y) {
+            // Whole structures, or objects where the answer is known.
+            if a.y != b.y { return self.bad(n, 3020, &[said(b"type mismatch between conditional values")]); }
+            if let Some(k) = self.x.value(g(is, 0)) { return Ok(self.plain(a.y, if k != 0 { u } else { v })); }
+            let f = g(a.y, Y_FLAT);
+            let is = self.many_of(g(is, 0), f);
+            let r = self.op3(SELECT, f, is, u, v);
+            return Ok(self.plain(a.y, r));
+        }
+        let (s, t) = (g(a.y, Y_BASE), g(b.y, Y_BASE));
+        let base = if s == BOOL && t == BOOL { BOOL } else { self.common(s, t) };
+        let mut y = self.shape(a.y, b.y, base);
+        if y == 0 { return self.bad(n, 3020, &[said(b"type mismatch between conditional values")]); }
+        if c > 1 && g(y, Y_FLAT) == 1 { y = self.as_base(w.y, base); }
+        let (u, v) = (self.convert(u, a.y, y, n, false)?, self.convert(v, b.y, y, n, false)?);
+        let f = g(y, Y_FLAT);
+        let twice = if base == DOUBLE { 2 } else { 1 };
+        let l = self.a.words(f);
+        let mut i = 0u64;
+        while i < f { put(l, i, g(is, if c == 1 { 0 } else { least(i / twice, c - 1) })); i += 1; }
+        let r = self.op3(SELECT, f, l, u, v);
+        Ok(self.plain(y, r))
+    }
+
+    // Calls.
+
+    fn call(&mut self, n: u64) -> Got<Val> {
+        let callee = g(n, N_A);
+        let mut args = List::new(8 * V_WORDS + 8);
+        let mut owner = 0u64;
+        let mut name = g(callee, N_A);
+        if g(callee, N_KIND) == E_MEMBER {
+            let v = self.eval(g(callee, N_A))?;
+            name = g(callee, N_B);
+            if g(v.y, Y_KIND) == OBJECT { return self.method(v, name, n); }
+            if g(v.y, Y_KIND) != STRUCT { let w = word(name); return self.bad(n, 3018, &[said(b"invalid subscript '"), w, said(b"'")]); }
+            owner = self.a.words(V_WORDS);
+            stored(v, owner);
+        }
+        let mut e = g(n, N_B);
+        while e != 0 { let v = self.eval(e)?; let at = args.push(&mut self.a); stored(v, at); put(at, V_WORDS, e); e = g(e, N_NEXT); }
+        let f = self.chosen(name, owner, &args, n)?;
+        if f == 0 {
+            if owner == 0 && g(name, W_OWN) != 0 { return self.intrinsic(g(name, W_OWN), &args, n); }
+            let w = word(name);
+            if self.has(name, owner) { return self.bad(n, 3013, &[said(b"'"), w, said(b"': no matching "), said(digit_text(args.count)), said(b" parameter function")]); }
+            return self.bad(n, 3004, &[said(b"undeclared identifier '"), w, said(b"'")]);
+        }
+        self.enter(f, owner, &args, n)
+    }
+    fn joined_name(&mut self, a: Bytes, b: Bytes, colons: bool) -> u64 {
+        let mut x = Text::new();
+        x.bytes(a);
+        if colons { x.text(b"::"); }
+        x.bytes(b);
+        let n = copy_in(&mut self.a, x.whole());
+        x.release();
+        self.intern(n)
+    }
+    fn has(&mut self, name: u64, owner: u64) -> bool { owner != 0 || g(name, W_FUNCTION) != 0 }
+    /// The function that is meant: of the object's class and those it comes from, of the namespace, or of all.
+    fn chosen(&mut self, name: u64, owner: u64, args: &List, n: u64) -> Got<u64> {
+        let mut class = if owner != 0 { recalled(owner).y } else if self.e.this != 0 { recalled(self.e.this).y } else { 0 };
+        while class != 0 {
+            if g(class, Y_NAME) != 0 { let m = self.joined_name(word(g(class, Y_NAME)), word(name), true); let f = self.fits(m, args, n)?; if f != 0 { return Ok(f); } }
+            class = g(class, Y_PARENT);
+        }
+        if owner != 0 { return Ok(0); }
+        let mut w = if self.e.within != 0 { word(self.e.within) } else { NOTHING };
+        while w.size != 0 {
+            let m = self.joined_name(w, word(name), false);
+            let f = self.fits(m, args, n)?;
+            if f != 0 { return Ok(f); }
+            let mut k = w.size - 2;
+            while k > 0 && w.get(k - 1) != 58 { k -= 1; }
+            w = w.first(k);
+        }
+        self.fits(name, args, n)
+    }
+    /// The function of this name whose parameters are nearest to the arguments, or 0.
+    fn fits(&mut self, name: u64, args: &List, _n: u64) -> Got<u64> {
+        let mut f = g(name, W_FUNCTION);
+        let (mut best, mut least_cost) = (0u64, 0xFFFFFFFFu64);
+        while f != 0 {
+            let mut p = g(f, F_PARAMETERS);
+            let mut i = 0u64;
+            let mut cost = 0u64;
+            while p != 0 && cost < 0xFFFFFFFF {
+                if i < args.count { cost += distance(recalled(args.record(i)).y, g(p, D_TYPE), g(p, D_MODES) & OUT != 0); } else if g(p, D_INIT) == 0 { cost = 0xFFFFFFFF; }
+                p = g(p, D_NEXT);
+                i += 1;
+            }
+            if i < args.count { cost = 0xFFFFFFFF; }
+            if cost < least_cost { best = f; least_cost = cost; }
+            f = g(f, F_NEXT);
+        }
+        Ok(best)
+    }
+    /// Does a function where it is called.
+    pub fn enter(&mut self, f: u64, owner: u64, args: &List, n: u64) -> Got<Val> {
+        let w = word(g(f, F_NAME));
+        if g(f, F_BODY) == 0 { return self.bad(n, 3000, &[said(b"'"), w, said(b"': function was declared but not defined")]); }
+        if g(f, F_BUSY) != 0 { return self.bad(n, 3500, &[said(b"'"), w, said(b"': recursive functions not allowed")]); }
+        put(f, F_BUSY, 1);
+        self.e.busy.add(&mut self.a, f);
+        let mut p = g(f, F_PARAMETERS);
+        let mut own = List::new(8 * V_WORDS + 8);
+        let mut i = 0u64;
+        while p != 0 {
+            let y = g(p, D_TYPE);
+            let at = own.push(&mut self.a);
+            put(at, V_WORDS, g(p, D_NAME));
+            let given = i < args.count;
+            let v = if given { recalled(args.record(i)) } else { self.plain(y, 0) };
+            let node = if given { g(args.record(i), V_WORDS) } else { g(p, D_INIT) };
+            let mut inner = y;
+            while g(inner, Y_KIND) == ARRAY { inner = g(inner, Y_ELEMENT); }
+            if g(inner, Y_KIND) == OBJECT || g(inner, Y_INTERFACE) != 0 || given && v.kind == P_POINT && g(p, D_MODES) & OUT == 0 { stored(v, at); p = g(p, D_NEXT); i += 1; continue; }
+            // An array without a size has its argument's.
+            let y = if g(y, Y_KIND) == ARRAY && g(y, Y_COUNT) == 0 { v.y } else { y };
+            let r = if g(p, D_MODES) & IN == 0 { 0 } else if given { let r = self.load(v, node)?; self.convert(r, v.y, y, node, false)? } else { self.eval_as(node, y)? };
+            let to = self.new_variable(y, p);
+            if r != 0 { self.store(to, r, node)?; }
+            stored(to, at);
+            p = g(p, D_NEXT);
+            i += 1;
+        }
+        let was = (self.e.base, self.e.this, self.e.within, self.e.result, self.e.result_type, self.e.sight.count);
+        self.e.base = self.e.sight.count;
+        i = 0;
+        while i < own.count { let at = own.record(i); let mut v = recalled(at); v.modes &= !CONST; self.see(g(at, V_WORDS), v); i += 1; }
+        if owner != 0 || g(f, F_CLASS) == 0 || g(f, F_MODES) & STATIC != 0 { self.e.this = owner; }
+        self.e.within = g(f, F_WITHIN);
+        let y = g(f, F_TYPE);
+        let result = self.new_variable(y, 0);
+        self.e.result = if g(y, Y_FLAT) == 0 { 0 } else { g(result.list, 0) + 1 };
+        self.e.result_type = y;
+        let broke = self.flag();
+        let c = self.around(FUNCTION);
+        put(c, C_BROKE, broke + 1);
+        let exact = self.x.exact;
+        if g(f, F_MODES) & PRECISE != 0 { self.x.exact = true; }
+        self.statement_of(g(f, F_BODY))?;
+        self.x.exact = exact;
+        self.e.stopped = false;
+        self.e.around.count -= 1;
+        put(f, F_BUSY, 0);
+        self.e.busy.count -= 1;
+        self.e.base = was.0;
+        self.e.this = was.1;
+        self.e.within = was.2;
+        self.e.result = was.3;
+        self.e.result_type = was.4;
+        self.e.sight.count = was.5;
+        if g(y, Y_FLAT) != 0 && !returns(g(f, F_BODY)) { return self.bad(n, 3080, &[said(b"'"), w, said(b"': function must return a value")]); }
+        // What it gives back by its parameters.
+        p = g(f, F_PARAMETERS);
+        i = 0;
+        while p != 0 {
+            if g(p, D_MODES) & OUT != 0 && i < args.count && g(own.record(i), 0) != P_VALUE {
+                let to = recalled(args.record(i));
+                let node = g(args.record(i), V_WORDS);
+                let v = recalled(own.record(i));
+                let r = self.load(v, node)?;
+                let q = self.convert(r, v.y, to.y, node, true)?;
+                self.store_any(to, q, node)?;
+            }
+            p = g(p, D_NEXT);
+            i += 1;
+        }
+        let r = self.load(result, n)?;
+        Ok(self.plain(y, r))
+    }
+
+    // Statements.
+
+    fn around(&mut self, kind: u64) -> u64 { let c = self.e.around.push(&mut self.a); put(c, C_KIND, kind); c }
+    fn code(&mut self, op: u64, x: u64) { let none = 0u64; self.x.done(&mut self.a, op, 0, &[], 0, x, none, 0); }
+    fn code_on(&mut self, op: u64, r: u64, x: u64) { let l = self.many_of(r, 1); self.x.done(&mut self.a, op, 0, &[l], 1, x, 0, 0); }
+    /// Where ways will meet that begin here.
+    fn meeting(&mut self) -> u64 { let j = self.a.words(J_WORDS); put(j, J_MARK, self.e.changes.count); put(j, J_COUNT, self.e.values.count); j }
+    /// This way goes there now: what it changed is kept.
+    fn goes(&mut self, j: u64) {
+        let mut l = List::new(16);
+        self.e.serial += 1;
+        let s = self.e.serial;
+        let mut i = g(j, J_MARK);
+        while i < self.e.changes.count {
+            let v = g(self.e.changes.record(i), 0);
+            i += 1;
+            if v >= g(j, J_COUNT) || self.e.seen.get(v) == s { continue; }
+            put(self.e.seen.at, v, s);
+            let r = l.push(&mut self.a);
+            put(r, 0, v);
+            put(r, 1, self.get(v));
+        }
+        if g(j, J_WAYS_COUNT) == g(j, J_WAYS_ROOM) {
+            let room = most(4, 2 * g(j, J_WAYS_ROOM));
+            let w = self.a.words(3 * room);
+            crate::own::copy(w, g(j, J_WAYS), 24 * g(j, J_WAYS_COUNT));
+            put(j, J_WAYS, w);
+            put(j, J_WAYS_ROOM, room);
+        }
+        let k = g(j, J_WAYS_COUNT);
+        let w = g(j, J_WAYS) + 24 * k;
+        let r = self.x.done(&mut self.a, WAY, 0, &[], 0, j, k, 0);
+        put(w, 0, r);
+        put(w, 1, l.at);
+        put(w, 2, l.count);
+        put(j, J_WAYS_COUNT, k + 1);
+    }
+    /// The variables as they were when the meeting was set.
+    pub fn undone(&mut self, mark: u64) {
+        while self.e.changes.count > mark { let r = self.e.changes.record(self.e.changes.count - 1); put(self.e.values.at, g(r, 0), g(r, 1)); self.e.changes.count -= 1; }
+    }
+    fn new_phi(&mut self, j: u64, n: u64, ways: u64) -> u64 {
+        // Its operands: a list for each way.
+        let r = self.x.done(&mut self.a, PHI, n, &[], 0, j, ways, 0);
+        if g(j, J_PHIS_COUNT) == g(j, J_PHIS_ROOM) {
+            let room = most(8, 2 * g(j, J_PHIS_ROOM));
+            let w = self.a.words(room);
+            crate::own::copy(w, g(j, J_PHIS), 8 * g(j, J_PHIS_COUNT));
+            put(j, J_PHIS, w);
+            put(j, J_PHIS_ROOM, room);
+        }
+        put(g(j, J_PHIS), g(j, J_PHIS_COUNT), r);
+        put(j, J_PHIS_COUNT, g(j, J_PHIS_COUNT) + 1);
+        put(j, J_PHIS_EACH, 0);
+        r
+    }
+    /// All ways are here. `is` is a condition: two ways then become one choice, without a branch.
+    fn meet(&mut self, j: u64, is: u64) {
+        self.undone(g(j, J_MARK));
+        let ways = g(j, J_WAYS_COUNT);
+        self.e.dead = ways == 0;
+        self.e.stopped = false;
+        // Which variables any way changed, in order.
+        let mut all = List::new(8);
+        self.e.serial += 1;
+        let s = self.e.serial;
+        let mut k = 0u64;
+        while k < ways {
+            let w = g(j, J_WAYS) + 24 * k;
+            let mut i = 0u64;
+            while i < g(w, 2) { let v = g(g(w, 1) + 16 * i, 0); if self.e.seen.get(v) != s { put(self.e.seen.at, v, s); all.add(&mut self.a, v); } i += 1; }
+            k += 1;
+        }
+        sorted(all.at, all.count);
+        // Each way's value of each.
+        let table = self.a.words(all.count * most(ways, 1));
+        k = 0;
+        while k < ways {
+            let mut i = 0u64;
+            while i < all.count { put(table, k * all.count + i, self.get(all.get(i))); i += 1; }
+            let w = g(j, J_WAYS) + 24 * k;
+            i = 0;
+            while i < g(w, 2) { let r = g(w, 1) + 16 * i; put(table, k * all.count + position(all.at, all.count, g(r, 0)), g(r, 1)); i += 1; }
+            k += 1;
+        }
+        let mut i = 0u64;
+        while i < all.count {
+            // Numbers of one vector that differ go together.
+            let first = g(table, i);
+            let mut value = UNKNOWN;
+            let mut same = true;
+            k = 0;
+            while k < ways { let r = g(table, k * all.count + i); if value == UNKNOWN { value = r; } else if r != UNKNOWN && r != value { same = false; } k += 1; }
+            if same || ways == 1 { self.set(all.get(i), if ways == 1 { first } else { value }); i += 1; continue; }
+            let leaf = self.e.leaves.get(all.get(i));
+            let mut n = 1u64;
+            while n < 4 && i + n < all.count && self.e.leaves.get(all.get(i + n)) == leaf {
+                let mut differs = false;
+                let mut value = UNKNOWN;
+                k = 0;
+                while k < ways { let r = g(table, k * all.count + i + n); if value == UNKNOWN { value = r; } else if r != UNKNOWN && r != value { differs = true; } k += 1; }
+                if !differs { break; }
+                n += 1;
+            }
+            if is != 0 {
+                let c = self.many_of(is, n);
+                let to = self.op3(SELECT, n, c, table + 8 * i, table + 8 * (all.count + i));
+                let mut m = 0u64;
+                while m < n { self.set(all.get(i + m), g(to, m)); m += 1; }
+            } else {
+                let r = self.new_phi(j, n, ways);
+                let lists = self.a.words(ways);
+                k = 0;
+                while k < ways { let l = self.a.words(n); crate::own::copy(l, table + 8 * (k * all.count + i), 8 * n); put(lists, k, l); k += 1; }
+                put(self.x.at(r), I_Z, lists);
+                let mut m = 0u64;
+                while m < n { self.set(all.get(i + m), r + m); m += 1; }
+            }
+            i += n;
+        }
+    }
+
+    pub fn statements_of(&mut self, list: u64) -> Got<()> {
+        let mut s = list;
+        while s != 0 {
+            if self.e.dead || self.e.stopped { return Ok(()); }
+            let next = g(s, N_NEXT);
+            // What follows an `if` whose first part leaves is its other part.
+            if g(s, N_KIND) == S_IF && next != 0 && (leaves(g(s, N_B)) || g(s, N_C) != 0 && leaves(g(s, N_C))) { return self.branch(s, next); }
+            self.statement_of(s)?;
+            if self.e.dead || self.e.stopped { return Ok(()); }
+            if self.left(next)? { return Ok(()); }
+            s = next;
+        }
+        Ok(())
+    }
+    /// Whether a way that left what is around was found; the rest is then done where it wasn't.
+    fn left(&mut self, rest: u64) -> Got<bool> {
+        let mut k = self.e.around.count;
+        while k > 0 {
+            k -= 1;
+            let c = self.e.around.record(k);
+            for word in [C_BROKE, C_WENT_ON].iter() {
+                let f = g(c, *word);
+                if f == 0 { continue; }
+                let r = self.get(f - 1);
+                if self.x.is(r, 0) || r == UNKNOWN { continue; }
+                if self.x.value(r).is_some() { self.leave(k, *word == C_WENT_ON)?; return Ok(true); }
+                let j = self.meeting();
+                let m = self.x.mark();
+                self.code_on(IF, r, 0);
+                self.leave(k, *word == C_WENT_ON)?;
+                if !self.e.dead { self.goes(j); }
+                self.undone(g(j, J_MARK));
+                self.x.forget(m);
+                self.e.dead = false;
+                self.e.stopped = false;
+                self.code(ELSE, 0);
+                let no = self.x.number(&mut self.a, 0);
+                self.set(f - 1, no);
+                self.statements_of(rest)?;
+                if !self.e.dead { self.goes(j); }
+                self.x.forget(m);
+                self.code(ENDIF, 0);
+                let flat = self.model < 30 && self.may_flatten(m, j, r, 0);
+                self.meet(j, if flat { r } else { 0 });
+                self.e.stopped = !self.e.dead;
+                return Ok(true);
+            }
+            if g(c, C_KIND) == FUNCTION { break; }
+        }
+        Ok(false)
+    }
+    /// `break`, `continue` or `return`: to the end of what is around at `to`, or on with it.
+    fn leave(&mut self, to: u64, on: bool) -> Got<()> {
+        let t = self.e.around.record(to);
+        let kind = g(t, C_KIND);
+        // The innermost thing on the way that is a real loop or switch.
+        let mut k = self.e.around.count - 1;
+        while k > to { let c = g(self.e.around.record(k), C_KIND); if c == REAL_LOOP || c == REAL_SWITCH { break; } k -= 1; }
+        let real = kind == REAL_LOOP || kind == REAL_SWITCH;
+        if on && kind == REAL_LOOP {
+            // Only switches may lie between.
+            let mut only = true;
+            let mut i = self.e.around.count - 1;
+            while i > to { if g(self.e.around.record(i), C_KIND) == REAL_LOOP { only = false; } i -= 1; }
+            if only {
+                self.stepped_on(to)?;
+                if self.e.dead { return Ok(()); }
+                self.goes(g(t, C_AGAIN));
+                self.code(CONTINUE, 0);
+                self.e.dead = true;
+                return Ok(());
+            }
+        }
+        if k == to && real { self.goes(g(t, C_OUT)); self.code(BREAK, 0); self.e.dead = true; return Ok(()); }
+        let f = g(t, if on { C_WENT_ON } else { C_BROKE });
+        if f != 0 { let yes = self.literal(BOOL, 1); self.set(f - 1, yes); }
+        if k == to { self.e.stopped = true; return Ok(()); }
+        let c = self.e.around.record(k);
+        self.goes(g(c, C_OUT));
+        self.code(BREAK, 0);
+        self.e.dead = true;
+        Ok(())
+    }
+    /// The step of a loop, and for `do` its condition, before its next round.
+    fn stepped_on(&mut self, k: u64) -> Got<()> {
+        let c = self.e.around.record(k);
+        let (step, condition) = (g(c, C_STEP), g(c, C_CONDITION));
+        if step != 0 { self.eval(step)?; }
+        if condition != 0 {
+            let r = self.truth_of(condition)?;
+            if self.x.is(r, 0) { let c = self.e.around.record(k); self.goes(g(c, C_OUT)); self.code(BREAK, 0); self.e.dead = true; return Ok(()); }
+            if self.x.value(r).is_none() { self.breaks_unless(r, k); }
+        }
+        Ok(())
+    }
+    /// Leaves the loop at `k` where `r` isn't so.
+    fn breaks_unless(&mut self, r: u64, k: u64) {
+        let l = self.many_of(r, 1);
+        let not = g(self.inverse(l, 1), 0);
+        self.code_on(IF, not, 0);
+        let c = self.e.around.record(k);
+        self.goes(g(c, C_OUT));
+        self.code(BREAK, 0);
+        self.code(ENDIF, 0);
+    }
+    pub fn truth_of(&mut self, n: u64) -> Got<u64> {
+        let v = self.eval(n)?;
+        if !is_numeric(v.y) || g(v.y, Y_KIND) != SCALAR && g(v.y, Y_COLS) * g(v.y, Y_ROWS) != 1 { return self.bad(n, 3019, &[said(b"if statement conditional expressions must evaluate to a scalar")]); }
+        let p = self.load(v, n)?;
+        let q = self.to_base(p, 1, g(v.y, Y_BASE), BOOL);
+        Ok(g(q, 0))
+    }
+
+    pub fn statement_of(&mut self, s: u64) -> Got<()> {
+        let k = g(s, N_KIND);
+        self.e.depth += 1;
+        if self.e.depth > 2000 { return self.bad(s, 3000, &[said(b"program too complex")]); }
+        if k == S_BLOCK { let c = self.e.sight.count; self.statements_of(g(s, N_A))?; self.e.sight.count = c; }
+        else if k == S_DECLARE { let mut d = g(s, N_A); while d != 0 { self.declare(d)?; d = g(d, D_NEXT); } }
+        else if k == S_EXPRESSION { self.eval(g(s, N_A))?; }
+        else if k == S_IF { self.branch(s, 0)?; }
+        else if k == S_FOR {
+            if g(s, N_A) != 0 { self.statement_of(g(s, N_A))?; }
+            self.rounds(s, g(s, N_B), g(s, N_C), g(s, N_D), g(s, N_E), false)?;
+        } else if k == S_WHILE { self.rounds(s, g(s, N_A), 0, g(s, N_B), g(s, N_D), false)?; }
+        else if k == S_DO { self.rounds(s, g(s, N_A), 0, g(s, N_B), g(s, N_D), true)?; }
+        else if k == S_SWITCH { self.cases(s)?; }
+        else if k == S_DISCARD {
+            if self.stage == PS { let yes = self.literal(BOOL, 1); self.code_on(DISCARD, yes, 0); self.e.discards = true; }
+        } else if k == S_RETURN {
+            let mut to = self.e.around.count - 1;
+            while g(self.e.around.record(to), C_KIND) != FUNCTION { to -= 1; }
+            let e = g(s, N_A);
+            if e != 0 {
+                if self.e.result == 0 {
+                    let v = self.eval(e)?;
+                    if g(v.y, Y_FLAT) != 0 { return self.bad(s, 3079, &[said(b"void functions cannot return a value")]); }
+                } else {
+                    let y = self.e.result_type;
+                    let r = self.eval_as(e, y)?;
+                    let first = self.e.result - 1;
+                    let mut i = 0u64;
+                    while i < g(y, Y_FLAT) { self.set(first + i, g(r, i)); i += 1; }
+                }
+            } else if self.e.result != 0 { return self.bad(s, 3080, &[said(b"function must return a value")]); }
+            self.leave(to, false)?;
+        } else {
+            // `break` leaves the innermost loop or switch, `continue` goes on with the innermost loop.
+            let on = k == S_CONTINUE;
+            let mut to = self.e.around.count - 1;
+            loop {
+                let c = g(self.e.around.record(to), C_KIND);
+                if c == FUNCTION { return self.bad(s, 3518, &[if on { said(b"continue cannot be used here") } else { said(b"break cannot be used here") }]); }
+                if c == REAL_LOOP || c == ROLLED_OUT || !on { break; }
+                to -= 1;
+            }
+            self.leave(to, on)?;
+        }
+        self.e.depth -= 1;
+        Ok(())
+    }
+
+    /// `if`. The statements `rest` belong to the part that doesn't leave.
+    fn branch(&mut self, s: u64, rest: u64) -> Got<()> {
+        let is = self.truth_of(g(s, N_A))?;
+        let (first, second) = (g(s, N_B), g(s, N_C));
+        // Whose part has the rest.
+        let into_second = rest != 0 && leaves(first);
+        let sight = self.e.sight.count;
+        if let Some(v) = self.x.value(is) {
+            let part = if v != 0 { first } else { second };
+            if part != 0 { self.statement_of(part)?; self.e.sight.count = sight; }
+            if rest != 0 && !self.e.dead && !self.e.stopped && !self.left(rest)? { return self.statements_of(rest); }
+            return Ok(());
+        }
+        let says = g(s, N_D) & 0xFF;
+        let j = self.meeting();
+        let m = self.x.mark();
+        let (memory, discards) = (self.e.arrays.count, self.e.discards);
+        self.code_on(IF, is, says);
+        self.statement_of(first)?;
+        self.e.sight.count = sight;
+        if rest != 0 && !into_second && !self.e.dead && !self.e.stopped && !self.left(rest)? { self.statements_of(rest)?; }
+        let halted = self.e.stopped;
+        if !self.e.dead { self.goes(j); }
+        self.undone(g(j, J_MARK));
+        self.x.forget(m);
+        self.e.dead = false;
+        self.e.stopped = false;
+        self.code(ELSE, 0);
+        if second != 0 { self.statement_of(second)?; self.e.sight.count = sight; }
+        if into_second && !self.e.dead && !self.e.stopped && !self.left(rest)? { self.statements_of(rest)?; }
+        let halted = halted && self.e.stopped;
+        if !self.e.dead { self.goes(j); }
+        self.x.forget(m);
+        self.code(ENDIF, 0);
+        let _ = (memory, discards);
+        let flat = self.may_flatten(m, j, is, says);
+        self.meet(j, if flat { is } else { 0 });
+        self.e.stopped = (halted || rest != 0) && !self.e.dead;
+        Ok(())
+    }
+    /// Whether both parts of the `if` just made can be done at once, with a choice after them. If so, its marks are gone.
+    fn may_flatten(&mut self, m: Mark, j: u64, is: u64, says: u64) -> bool {
+        if g(j, J_WAYS_COUNT) != 2 { return self.lone_discard(m, is); }
+        let must = says == A_FLATTEN || self.model < 30;
+        if says == A_BRANCH && self.model >= 30 { return false; }
+        let mut i = m.order_from();
+        let (mut cost, mut gradient) = (0u64, false);
+        let mut kills = 0u64;
+        while i < self.x.order.count {
+            let r = self.x.all.get(self.x.order.get(i));
+            i += 1;
+            let op = g(r, I_OP);
+            if op == STORE_ARRAY || op == LOAD_ARRAY || op == EFFECT || op == LOOP || op == SWITCH || op == OUTPUT { return false; }
+            if op == DISCARD { kills += 1; }
+            if op == WAY || op == GONE || op == ELSE || op == ENDIF || op == NEG || op == ABS || op == CONSTANT || op == INCOMING { continue; }
+            if op == IF { if i > m.order_from() + 1 { return false; } continue; }
+            if op == FETCH && self.is_gradient(r) || op >= DDX && op <= DDY_FINE { gradient = true; }
+            cost += if op == FETCH { 6 } else if op == PHI { 2 } else { 1 };
+        }
+        if kills != 0 && !must { return false; }
+        if !must && !(cost <= 8 || gradient && cost <= 200 && self.varies(is, 0)) { return false; }
+        // What is discarded in a part is so only where the part is done.
+        i = m.order_from();
+        let mut second = false;
+        let l = self.many_of(is, 1);
+        while i < self.x.order.count {
+            let r = self.x.all.get(self.x.order.get(i));
+            let op = g(r, I_OP);
+            if op == ELSE { second = true; }
+            if op == IF || op == ELSE || op == ENDIF || op == WAY { put(r, I_OP, GONE); }
+            if op == DISCARD { put(r, I_Y, if second { 2 } else { 1 }); }
+            i += 1;
+        }
+        if kills != 0 {
+            // They are done again after all of it, with the condition.
+            let from = m.order_from();
+            let end = self.x.order.count;
+            i = from;
+            while i < end {
+                let r = self.x.all.get(self.x.order.get(i));
+                i += 1;
+                if g(r, I_OP) != DISCARD || g(r, I_Y) == 0 { continue; }
+                let side = if g(r, I_Y) == 1 { g(l, 0) } else { g(self.inverse(l, 1), 0) };
+                let old = self.x.old;
+                let c = self.x.two(&mut self.a, if old { MUL } else { AND }, side, g(g(r, I_A), 0));
+                put(r, I_OP, GONE);
+                put(r, I_Y, 0);
+                self.code_on(DISCARD, c, 0);
+            }
+        }
+        true
+    }
+    /// `if (c) discard;` is one instruction.
+    fn lone_discard(&mut self, _m: Mark, _is: u64) -> bool { false }
+    /// Whether a value differs from pixel to pixel.
+    fn varies(&self, r: u64, deep: u64) -> bool {
+        if deep > 24 { return true; }
+        let i = self.x.at(r);
+        let op = g(i, I_OP);
+        if op == NUMBER || op == CONSTANT && g(i, I_COUNTS) == 0 { return false; }
+        if op == INCOMING || op == FETCH || op == PHI || op == LOAD_ARRAY || op == EFFECT { return true; }
+        let mut k = 0u64;
+        while k < 6 {
+            let p = g(i, I_A + k);
+            let c = (g(i, I_COUNTS) >> (4 * k) as u32) & 15;
+            let mut j = 0u64;
+            while p != 0 && j < c { if self.varies(g(p, j), deep + 1) { return true; } j += 1; }
+            k += 1;
+        }
+        false
+    }
+
+    // Loops.
+
+    fn rounds(&mut self, s: u64, condition: u64, step: u64, body: u64, says: u64, after: bool) -> Got<()> {
+        let what = says & 0xFF;
+        let sight = self.e.sight.count;
+        let must = what == A_UNROLL || self.model < 30;
+        if what != A_LOOP || self.model < 30 {
+            let was = self.saved();
+            let r = self.rolled_out(condition, step, body, says >> 8, after, must);
+            let good = match r { Ok(g) => g, Err(Halt::Said) => { if must && !(self.stage == VS && self.x.old && self.model >= 20 && what != A_UNROLL) || self.e.again { return Err(Halt::Said); } false } Err(e) => return Err(e) };
+            if good { self.e.sight.count = sight; return Ok(()); }
+            self.restored(&was);
+            self.e.sight.count = sight;
+            // A vertex shader of model 2 can count.
+            if must && !(self.stage == VS && self.x.old && self.model >= 20 && what != A_UNROLL) { return self.bad(s, 3511, &[said(b"unable to unroll loop, loop does not appear to terminate in a timely manner (1024 iterations)")]); }
+        }
+        // Which variables the loop changes is found by doing it, until no more are.
+        let mut changed = List::new(8);
+        let mut names = List::new(8);
+        assigned(body, &mut names, &mut self.a, 0);
+        if step != 0 { assigned(step, &mut names, &mut self.a, 0); }
+        assigned(condition, &mut names, &mut self.a, 0);
+        self.named(&names, &mut changed);
+        let mut tries = 0u64;
+        loop {
+            let was = self.saved();
+            let more = self.real_loop(condition, step, body, after, &mut changed)?;
+            self.e.sight.count = sight;
+            if !more { return Ok(()); }
+            self.restored(&was);
+            self.e.sight.count = sight;
+            tries += 1;
+            if tries > 64 { return self.bad(s, 3000, &[said(b"program too complex")]); }
+        }
+    }
+    /// The variables of these names that are in sight.
+    fn named(&mut self, names: &List, to: &mut List) {
+        let mut i = 0u64;
+        while i < names.count {
+            let v = self.found(names.get(i));
+            i += 1;
+            let Some(v) = v else { continue; };
+            if v.kind != P_VARIABLE { continue; }
+            let mut k = 0u64;
+            while k < g(v.y, Y_FLAT) { let x = g(v.list, k); if !holds(to, x) && self.op_of(self.get(x)) != THING { to.add(&mut self.a, x); } k += 1; }
+        }
+        sorted(to.at, to.count);
+    }
+    fn op_of(&self, r: u64) -> u64 { self.x.op(r) }
+    fn saved(&mut self) -> Saved { Saved { mark: self.x.mark(), changes: self.e.changes.count, values: self.e.values.count, around: self.e.around.count, arrays: self.e.arrays.count, text: self.log.text.size, errors: self.log.errors, depth: self.e.depth, base: self.e.base, this: self.e.this, within: self.e.within, result: self.e.result, result_type: self.e.result_type, discards: self.e.discards, exact: self.x.exact, busy: self.e.busy.count } }
+    fn restored(&mut self, s: &Saved) {
+        self.x.back(s.mark);
+        self.undone(s.changes);
+        self.e.values.count = s.values;
+        self.e.leaves.count = s.values;
+        self.e.seen.count = s.values;
+        self.e.around.count = s.around;
+        self.e.arrays.count = s.arrays;
+        self.log.text.size = s.text;
+        self.log.errors = s.errors;
+        self.e.depth = s.depth;
+        self.e.base = s.base;
+        self.e.this = s.this;
+        self.e.within = s.within;
+        self.e.result = s.result;
+        self.e.result_type = s.result_type;
+        self.e.discards = s.discards;
+        self.x.exact = s.exact;
+        self.e.dead = false;
+        self.e.stopped = false;
+        // After something was given up in the middle no function is being done, but for those around.
+        while self.e.busy.count > s.busy { put(self.e.busy.last(), F_BUSY, 0); self.e.busy.count -= 1; }
+    }
+    /// Does a loop's rounds one after another. False if it isn't known when it ends, or if that is too much code.
+    fn rolled_out(&mut self, condition: u64, step: u64, body: u64, limit: u64, after: bool, must: bool) -> Got<bool> {
+        let (broke, on) = (self.flag(), self.flag());
+        let c = self.around(ROLLED_OUT);
+        put(c, C_BROKE, broke + 1);
+        put(c, C_WENT_ON, on + 1);
+        let begin = self.x.order.count;
+        let most_code = if self.model < 40 { 400 } else { 700 };
+        // `if`s that are open, for rounds that are done only where none before broke.
+        let mut open = List::new(24);
+        let mut round = 0u64;
+        let mut good = true;
+        loop {
+            if limit != 0 && round >= limit { break; }
+            if condition != 0 && !(after && round == 0) {
+                let r = self.truth_of(condition)?;
+                match self.x.value(r) {
+                    Some(v) => { if v == 0 { break; } }
+                    None => {
+                        if !must || limit == 0 { good = false; break; }
+                        // With a limit, a round is done where its condition is so.
+                        let j = self.meeting();
+                        let m = self.x.mark();
+                        self.code_on(IF, r, 0);
+                        let o = open.push(&mut self.a);
+                        put(o, 0, j);
+                        put(o, 1, m.words().0);
+                        put(o, 2, m.words().1);
+                    }
+                }
+            } else if condition == 0 && round > 1024 { good = false; break; }
+            if round >= 1024 { good = false; break; }
+            let no = self.x.number(&mut self.a, 0);
+            self.set(on, no);
+            let sight = self.e.sight.count;
+            self.statement_of(body)?;
+            self.e.sight.count = sight;
+            if self.e.dead { break; }
+            self.e.stopped = false;
+            let b = self.get(broke);
+            if self.outer_left() { if !must { good = false; } else { let k = self.e.around.count; let _ = k; good = false; } break; }
+            if self.x.value(b).is_some() { if !self.x.is(b, 0) { break; } }
+            else {
+                if !must { good = false; break; }
+                let l = self.many_of(b, 1);
+                let not = g(self.inverse(l, 1), 0);
+                let j = self.meeting();
+                let m = self.x.mark();
+                self.code_on(IF, not, 0);
+                let o = open.push(&mut self.a);
+                put(o, 0, j);
+                put(o, 1, m.words().0);
+                put(o, 2, m.words().1);
+                self.set(broke, no);
+            }
+            let no = self.x.number(&mut self.a, 0);
+            self.set(on, no);
+            if step != 0 { self.eval(step)?; }
+            round += 1;
+            if !must && self.x.order.count - begin > most_code { good = false; break; }
+            if must && self.x.order.count - begin > 200000 { good = false; break; }
+        }
+        // The other part of each of them does nothing.
+        while good && open.count > 0 {
+            let o = open.record(open.count - 1);
+            let (j, m) = (g(o, 0), Mark::of(g(o, 1), g(o, 2)));
+            if !self.e.dead { self.goes(j); }
+            self.undone(g(j, J_MARK));
+            self.x.forget(m);
+            self.e.dead = false;
+            self.code(ELSE, 0);
+            self.goes(j);
+            self.x.forget(m);
+            self.code(ENDIF, 0);
+            let is = g(g(self.x.all.get(self.x.order.get(m.order_from())), I_A), 0);
+            let flat = self.may_flatten(m, j, is, 0);
+            self.meet(j, if flat { is } else { 0 });
+            open.count -= 1;
+        }
+        self.e.around.count -= 1;
+        self.e.stopped = false;
+        Ok(good)
+    }
+    /// Whether something further out was left in a way that isn't known.
+    fn outer_left(&self) -> bool {
+        let mut k = self.e.around.count - 1;
+        while k > 0 {
+            k -= 1;
+            let c = self.e.around.record(k);
+            for word in [C_BROKE, C_WENT_ON].iter() { let f = g(c, *word); if f != 0 { let r = self.get(f - 1); if r != UNKNOWN && !self.x.is(r, 0) { return self.x.value(r).is_none(); } } }
+            if g(c, C_KIND) == FUNCTION { break; }
+        }
+        false
+    }
+    /// A loop as the shader has it. True if it changed variables that aren't in `changed`, which has them then.
+    fn real_loop(&mut self, condition: u64, step: u64, body: u64, after: bool, changed: &mut List) -> Got<bool> {
+        let before = self.e.values.count;
+        let broke = self.flag();
+        let again = self.meeting();
+        self.goes(again);
+        self.code(LOOP, again);
+        let m = self.x.mark();
+        // Each changed variable is what it was, or what the last round made of it.
+        let mut phis = List::new(24);
+        let mut i = 0u64;
+        while i < changed.count {
+            let v = changed.get(i);
+            let leaf = self.e.leaves.get(v);
+            let mut n = 1u64;
+            while n < 4 && i + n < changed.count && self.e.leaves.get(changed.get(i + n)) == leaf { n += 1; }
+            let r = self.new_phi(again, n, 0);
+            let l = self.a.words(n);
+            let mut k = 0u64;
+            while k < n { put(l, k, self.get(changed.get(i + k))); k += 1; }
+            let p = phis.push(&mut self.a);
+            put(p, 0, r);
+            put(p, 1, i);
+            put(p, 2, l);
+            k = 0;
+            while k < n { self.set(changed.get(i + k), r + k); k += 1; }
+            i += n;
+        }
+        let mark = self.e.changes.count;
+        let out = self.meeting();
+        put(again, J_MARK, mark);
+        put(again, J_COUNT, before);
+        put(out, J_COUNT, before);
+        let k = self.e.around.count;
+        let c = self.around(REAL_LOOP);
+        put(c, C_OUT, out);
+        put(c, C_AGAIN, again);
+        put(c, C_BROKE, broke + 1);
+        put(c, C_STEP, step);
+        put(c, C_CONDITION, if after { condition } else { 0 });
+        if condition != 0 && !after {
+            let r = self.truth_of(condition)?;
+            if self.x.is(r, 0) { self.goes(out); self.code(BREAK, 0); self.e.dead = true; }
+            else if self.x.value(r).is_none() { self.breaks_unless(r, k); }
+        }
+        if !self.e.dead { self.statement_of(body)?; }
+        self.e.stopped = false;
+        if !self.e.dead && !self.left(0)? { self.stepped_on(k)?; }
+        self.e.stopped = false;
+        if !self.e.dead { self.goes(again); }
+        self.x.forget(m);
+        self.e.around.count -= 1;
+        self.code(ENDLOOP, 0);
+        // What any way changed.
+        let mut more = false;
+        for j in [again, out].iter() {
+            let mut w = 0u64;
+            while w < g(*j, J_WAYS_COUNT) {
+                let r = g(*j, J_WAYS) + 24 * w;
+                let mut i = 0u64;
+                while i < g(r, 2) { let v = g(g(r, 1) + 16 * i, 0); if (*j != again || w != 0) && !holds(changed, v) { changed.add(&mut self.a, v); more = true; } i += 1; }
+                w += 1;
+            }
+        }
+        if more { sorted(changed.at, changed.count); return Ok(true); }
+        // Now all ways into each round are known.
+        let ways = g(again, J_WAYS_COUNT);
+        i = 0;
+        while i < phis.count {
+            let p = phis.record(i);
+            i += 1;
+            let r = self.x.at(g(p, 0));
+            let n = g(r, I_N);
+            let lists = self.a.words(ways);
+            put(lists, 0, g(p, 2));
+            let mut w = 1u64;
+            while w < ways {
+                let l = self.a.words(n);
+                let mut k = 0u64;
+                while k < n { put(l, k, g(p, 0) + k); k += 1; }
+                let e = g(again, J_WAYS) + 24 * w;
+                k = 0;
+                while k < g(e, 2) {
+                    let v = g(g(e, 1) + 16 * k, 0);
+                    let mut x = 0u64;
+                    while x < n { if changed.get(g(p, 1) + x) == v { put(l, x, g(g(e, 1) + 16 * k, 1)); } x += 1; }
+                    k += 1;
+                }
+                put(lists, w, l);
+                w += 1;
+            }
+            put(r, I_Y, ways);
+            put(r, I_Z, lists);
+        }
+        self.meet(out, 0);
+        Ok(false)
+    }
+
+    // Switches.
+
+    fn cases(&mut self, s: u64) -> Got<()> {
+        let v = self.eval(g(s, N_A))?;
+        let p = self.load(v, s)?;
+        if !is_numeric(v.y) { return self.bad(s, 3019, &[said(b"switch statement must evaluate to a scalar")]); }
+        let q = self.to_base(p, 1, g(v.y, Y_BASE), INT);
+        let r = g(q, 0);
+        let sight = self.e.sight.count;
+        // Every group of cases without a statement between them, the one that is chosen, if that is known.
+        if let Some(value) = self.known(r) {
+            let mut c = g(s, N_B);
+            let (mut found, mut other) = (0u64, 0u64);
+            while c != 0 { if g(c, N_A) == 0 { other = c; } else { let w = self.constant(g(c, N_A))?; if w == value && found == 0 { found = c; } } c = g(c, N_NEXT); }
+            c = if found != 0 { found } else { other };
+            while c != 0 && g(c, N_B) == 0 { c = g(c, N_NEXT); }
+            let broke = self.flag();
+            let a = self.around(ROLLED_SWITCH);
+            put(a, C_BROKE, broke + 1);
+            if c != 0 { self.statements_of(g(c, N_B))?; }
+            self.e.around.count -= 1;
+            self.e.stopped = false;
+            self.e.sight.count = sight;
+            return Ok(());
+        }
+        if self.model < 40 { return self.old_cases(s, r); }
+        let out = self.meeting();
+        let m = self.x.mark();
+        self.code_on(SWITCH, r, g(s, N_C) & 0xFF);
+        let broke = self.flag();
+        put(out, J_COUNT, self.e.values.count);
+        let a = self.around(REAL_SWITCH);
+        put(a, C_OUT, out);
+        put(a, C_BROKE, broke + 1);
+        let mut c = g(s, N_B);
+        let mut other = false;
+        while c != 0 {
+            if g(c, N_A) == 0 { other = true; self.code(DEFAULT, 0); }
+            else { let w = self.constant(g(c, N_A))?; self.code(CASE, w & 0xFFFFFFFF); }
+            if g(c, N_B) == 0 && g(c, N_NEXT) != 0 { c = g(c, N_NEXT); continue; }
+            self.statements_of(g(c, N_B))?;
+            self.e.sight.count = sight;
+            if !self.e.dead { if self.e.stopped || g(c, N_NEXT) == 0 || g(c, N_B) == 0 { self.goes(out); self.code(BREAK, 0); } else { return self.bad(c, 3533, &[said(b"non-empty case statements must have break or return")]); } }
+            self.undone(g(out, J_MARK));
+            let no = self.x.number(&mut self.a, 0);
+            self.set(broke, no);
+            self.x.forget(m);
+            self.e.dead = false;
+            self.e.stopped = false;
+            c = g(c, N_NEXT);
+        }
+        if !other { self.code(DEFAULT, 0); self.goes(out); self.code(BREAK, 0); }
+        self.code(ENDSWITCH, 0);
+        self.e.around.count -= 1;
+        self.meet(out, 0);
+        Ok(())
+    }
+    /// A switch as one `if` in another, for shader models without it.
+    fn old_cases(&mut self, s: u64, r: u64) -> Got<()> {
+        let broke = self.flag();
+        let a = self.around(ROLLED_SWITCH);
+        put(a, C_BROKE, broke + 1);
+        let mut c = g(s, N_B);
+        let mut other = 0u64;
+        let mut none = self.literal(BOOL, 1);
+        let mut is = self.x.number(&mut self.a, 0);
+        let mut fallback = false;
+        while c != 0 || other != 0 {
+            let last = c == 0;
+            if last { c = other; other = 0; is = none; }
+            else {
+                if g(c, N_A) == 0 { fallback = true; }
+                else { let w = self.constant(g(c, N_A))?; let w = self.int(w); let e = self.x.two(&mut self.a, EQ, r, w); is = self.x.two(&mut self.a, MAX, is, e); let l = self.many_of(e, 1); let n = g(self.inverse(l, 1), 0); none = self.x.two(&mut self.a, MUL, none, n); }
+                if g(c, N_B) == 0 { c = g(c, N_NEXT); continue; }
+                if fallback && other == 0 { other = c; fallback = false; if self.x.is(is, 0) { c = g(c, N_NEXT); continue; } }
+            }
+            let sight = self.e.sight.count;
+            let j = self.meeting();
+            let m = self.x.mark();
+            self.code_on(IF, is, 0);
+            self.statements_of(g(c, N_B))?;
+            self.e.sight.count = sight;
+            let no = self.x.number(&mut self.a, 0);
+            self.set(broke, no);
+            if !self.e.dead { self.goes(j); }
+            self.undone(g(j, J_MARK));
+            self.x.forget(m);
+            self.e.dead = false;
+            self.e.stopped = false;
+            self.code(ELSE, 0);
+            self.goes(j);
+            self.code(ENDIF, 0);
+            let flat = self.may_flatten(m, j, is, 0);
+            self.meet(j, if flat { is } else { 0 });
+            is = self.x.number(&mut self.a, 0);
+            c = if last { 0 } else { g(c, N_NEXT) };
+        }
+        self.e.around.count -= 1;
+        self.e.stopped = false;
+        Ok(())
+    }
+}
+
+/// How everything was before something that may be given up.
+pub struct Saved { mark: Mark, changes: u64, values: u64, around: u64, arrays: u64, text: u64, errors: u64, depth: u64, base: u64, this: u64, within: u64, result: u64, result_type: u64, discards: bool, exact: bool, busy: u64 }
+
+/// The base's type of each number of a type, from `at` on.
+pub fn flat_bases(y: u64, to: u64, at: u64) -> u64 {
+    let k = g(y, Y_KIND);
+    let mut at = at;
+    if k == ARRAY { let mut i = 0u64; while i < g(y, Y_COUNT) { at = flat_bases(g(y, Y_ELEMENT), to, at); i += 1; } return at; }
+    if k == STRUCT { let mut d = g(y, Y_FIELDS); while d != 0 { at = flat_bases(g(d, D_TYPE), to, at); d = g(d, D_NEXT); } return at; }
+    let mut i = 0u64;
+    while i < g(y, Y_FLAT) { put(to, at + i, if k == OBJECT { VOID } else { g(y, Y_BASE) }); i += 1; }
+    at + i
+}
+/// Where a type's first number is, if it may begin at `from`.
+pub fn first_of(y: u64, from: u64) -> u64 {
+    let k = g(y, Y_KIND);
+    if k == SCALAR || k == VECTOR { let n = g(y, Y_FLAT); let from = if g(y, Y_BASE) == DOUBLE { round_up(from, 2) } else { from }; if (from & 3) + n > 4 { round_up(from, 4) } else { from } } else { round_up(from, 4) }
+}
+/// What it costs to give an argument of one type to a parameter of another.
+fn distance(from: u64, to: u64, out: bool) -> u64 {
+    if from == to { return 0; }
+    let never = 0xFFFFFFFFu64;
+    let (k, l) = (g(from, Y_KIND), g(to, Y_KIND));
+    if g(to, Y_INTERFACE) != 0 { return if k == STRUCT { 1 } else { never }; }
+    if k <= MATRIX && l <= MATRIX {
+        let (a, b) = (g(from, Y_BASE), g(to, Y_BASE));
+        let (m, n) = (g(from, Y_ROWS) * g(from, Y_COLS), g(to, Y_ROWS) * g(to, Y_COLS));
+        let mut c = if a == b { 0 } else if a == LITERAL_INT { if b == INT { 1 } else if b == UINT { 2 } else if b == FLOAT { 3 } else { 4 } } else if a == LITERAL_FLOAT { if b == FLOAT { 1 } else if is_real(b) { 2 } else { 6 } }
+            else if is_real(a) && is_real(b) { if b == DOUBLE { 2 } else { 1 } } else if is_real(a) == is_real(b) { 2 } else if is_real(b) { 4 } else { 6 };
+        if m == 1 && n > 1 { if out { return never; } c += 32; }
+        else if m < n { return never; }
+        else if m > n { if out && false { return never; } if k == MATRIX && l != MATRIX && n != 1 { return never; } c += 64 + m - n; }
+        else if (k == MATRIX) != (l == MATRIX) && m != 1 { c += 16; }
+        else if k == MATRIX && (g(from, Y_ROWS) != g(to, Y_ROWS)) { return never; }
+        return c;
+    }
+    if k == ARRAY && l == ARRAY { if g(to, Y_COUNT) != 0 && g(to, Y_COUNT) != g(from, Y_COUNT) { return never; } return distance(g(from, Y_ELEMENT), g(to, Y_ELEMENT), out); }
+    if k == ARRAY && l == OBJECT && g(to, Y_OBJECT) >= O_PATCH_IN && g(to, Y_OBJECT) <= O_PATCH_OUT { return distance(g(from, Y_ELEMENT), g(to, Y_ELEMENT), out); }
+    if k == OBJECT && l == OBJECT {
+        let (a, b) = (g(from, Y_OBJECT), g(to, Y_OBJECT));
+        if a == b { return if g(from, Y_ELEMENT) == g(to, Y_ELEMENT) { 0 } else { 1 }; }
+        if is_sampler(a) && is_sampler(b) { return 1; }
+        return never;
+    }
+    if k == STRUCT && l == STRUCT { let mut p = from; while p != 0 { if p == to { return 1; } p = g(p, Y_PARENT); } }
+    never
+}
+pub fn digit_text(n: u64) -> &'static [u8] { if n == 0 { b"0" } else if n == 1 { b"1" } else if n == 2 { b"2" } else if n == 3 { b"3" } else if n == 4 { b"4" } else if n == 5 { b"5" } else { b"such" } }
+/// Whether a statement always leaves what is around it.
+fn leaves(s: u64) -> bool {
+    if s == 0 { return false; }
+    let k = g(s, N_KIND);
+    if k == S_RETURN || k == S_BREAK || k == S_CONTINUE { return true; }
+    if k == S_IF { return g(s, N_C) != 0 && leaves(g(s, N_B)) && leaves(g(s, N_C)); }
+    if k == S_BLOCK { let mut i = g(s, N_A); while i != 0 { if leaves(i) { return true; } i = g(i, N_NEXT); } }
+    false
+}
+/// Whether there is a `return` in a statement.
+fn returns(s: u64) -> bool {
+    if s == 0 { return false; }
+    let k = g(s, N_KIND);
+    if k == S_RETURN { return true; }
+    if k == S_IF { return returns(g(s, N_B)) || returns(g(s, N_C)); }
+    if k == S_FOR { return returns(g(s, N_D)); }
+    if k == S_WHILE || k == S_DO { return returns(g(s, N_B)); }
+    if k == S_SWITCH { let mut c = g(s, N_B); while c != 0 { let mut i = g(c, N_B); while i != 0 { if returns(i) { return true; } i = g(i, N_NEXT); } c = g(c, N_NEXT); } }
+    if k == S_BLOCK { let mut i = g(s, N_A); while i != 0 { if returns(i) { return true; } i = g(i, N_NEXT); } }
+    false
+}
+fn holds(l: &List, v: u64) -> bool { let mut i = 0u64; while i < l.count { if l.get(i) == v { return true; } i += 1; } false }
+/// The name at the bottom of `a.b[c].d`.
+fn root(n: u64) -> u64 { let mut n = n; loop { let k = g(n, N_KIND); if k == E_NAME { return g(n, N_A); } if k == E_MEMBER || k == E_INDEX { n = g(n, N_A); } else { return 0; } } }
+/// The names that something may change, as far as it says so itself; what a function does to globals is found later.
+fn assigned(n: u64, to: &mut List, a: &mut Arena, deep: u64) {
+    if n == 0 || deep > 500 { return; }
+    let k = g(n, N_KIND);
+    let mut add = |r: u64| { if r != 0 && !holds(to, r) { to.add(a, r); } };
+    if k == E_ASSIGN || k == E_AFTER || k == E_UNARY && g(n, N_A) > 0xFF { add(root(g(n, N_B))); }
+    if k == E_CALL {
+        // Any argument may be one that the function writes.
+        let mut e = g(n, N_B);
+        let callee = g(n, N_A);
+        let own = g(callee, N_KIND) == E_NAME && g(g(callee, N_A), W_FUNCTION) == 0;
+        let w = if g(callee, N_KIND) == E_NAME { word(g(callee, N_A)) } else { word(g(callee, N_B)) };
+        let writes = !own || w.is(b"sincos") || w.is(b"modf") || w.is(b"frexp") || w.starts(b"Interlocked") || w.is(b"asuint");
+        if g(callee, N_KIND) == E_MEMBER { add(root(g(callee, N_A))); }
+        while e != 0 { if writes { add(root(e)); } e = g(e, N_NEXT); }
+    }
+    if k == E_NAME || k == E_NUMBER || k == E_TEXT { return; }
+    if k == S_DECLARE { let mut d = g(n, N_A); while d != 0 { assigned(g(d, D_INIT), to, a, deep + 1); d = g(d, D_NEXT); } return; }
+    let list = |k: u64, w: u64| -> bool { k == S_BLOCK && w == N_A || k == E_LIST && w == N_A || (k == E_CALL || k == E_MAKE) && w == N_B || k == S_SWITCH && w == N_B || k == S_CASE && w == N_B };
+    for w in [N_A, N_B, N_C, N_D].iter() {
+        // Those words that are nodes.
+        let is = if k == E_MEMBER { *w == N_A } else if k == E_INDEX { *w <= N_B } else if k == E_CALL { *w == N_B || *w == N_A && g(g(n, N_A), N_KIND) == E_MEMBER } else if k == E_MAKE { *w == N_B } else if k == E_CAST || k == E_UNARY || k == E_AFTER { *w == N_B }
+            else if k == E_BINARY || k == E_ASSIGN { *w == N_B || *w == N_C } else if k == E_CHOICE { *w <= N_C } else if k == E_LIST { *w == N_A } else if k == S_EXPRESSION || k == S_RETURN || k == S_BLOCK { *w == N_A }
+            else if k == S_IF { *w <= N_C } else if k == S_FOR { true } else if k == S_WHILE || k == S_DO || k == S_SWITCH || k == S_CASE { *w <= N_B } else { false };
+        if !is { continue; }
+        let mut e = g(n, *w);
+        if list(k, *w) { while e != 0 { assigned(e, to, a, deep + 1); e = g(e, N_NEXT); } } else { assigned(e, to, a, deep + 1); }
+    }
+}
+/// Puts numbers in order.
+pub fn sorted(at: u64, n: u64) {
+    // By halves of halves: the lists are short, or nearly in order.
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n { let v = g(at, i); let mut j = i; while j >= gap && g(at, j - gap) > v { put(at, j, g(at, j - gap)); j -= gap; } put(at, j, v); i += 1; }
+        gap /= 2;
+    }
+}
+fn position(at: u64, n: u64, v: u64) -> u64 { let (mut lo, mut hi) = (0u64, n); while lo < hi { let m = (lo + hi) / 2; if g(at, m) < v { lo = m + 1; } else { hi = m; } } lo }

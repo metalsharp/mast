@@ -1,0 +1,544 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! d3dcompiler_47.dll, from Microsoft's pages on it and from what the reference answers: compiling and preprocessing, which
+//! `hlsl` does; blobs, and what may be taken out of a shader's container or put into it; the shader's text, see `d3ddis`,
+//! and its reflection, see `d3dreflect`.
+//!
+//! Partial: no effects, no libraries of functions and so no linker, no assembler of Direct3D 9's text, no compressed
+//! shaders and no traces. These functions fail as they do for what they can't read.
+
+use crate::comobj::*;
+use crate::d3ddis::{either, u4, Dis};
+use crate::d3dreflect::NOT_CONTAINER;
+use crate::dxbc::*;
+use crate::effects::*;
+use crate::hlsl::{Bytes, Includes, Job, Outcome};
+use crate::own::{copy, give_back, keep, scratch, Buffer, Wide};
+use crate::state::*;
+use crate::text;
+
+const INVALID: u64 = NOT_CONTAINER;
+/// What D3DCompile gives where a warning is taken for an error.
+const WARNED: u64 = 0x88760B59;
+/// A flag of a job's for the compiler: there is nothing that opens files.
+pub const NO_HANDLER: u64 = 1 << 40;
+
+// Blobs: ID3DBlob is ID3D10Blob.
+
+pub const BLOB_METHODS: [&[u8]; 2] = [b"MastBlob_GetBufferPointer", b"MastBlob_GetBufferSize"];
+const BLOB_SIZE: u64 = DATA;
+const BLOB_BYTES: u64 = 32;
+
+/// A new blob, zeroed, or 0.
+pub fn blob<S: Sys>(s: &S, size: u64) -> u64 {
+    if size > 0xFFFFFFFF { return 0; }
+    let o = new(s, BLOB, BLOB_BYTES + size + 1);
+    if o != 0 { poke(o + BLOB_SIZE, size); }
+    o
+}
+/// A blob of these bytes goes to `to`. With `ended` a zero follows, which counts.
+fn give_blob<S: Sys>(s: &S, to: u64, b: Bytes, ended: bool) -> Answer {
+    let o = blob(s, b.size + ended as u64);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    copy(o + BLOB_BYTES, b.at, b.size);
+    put_word(s, to, o)?;
+    Ok(S_OK)
+}
+/// The same of memory that isn't needed after it.
+fn give_own<S: Sys>(s: &S, to: u64, b: Bytes, ended: bool) -> Answer { let r = give_blob(s, to, b, ended); give_back(b.at); r }
+pub fn MastBlob_GetBufferPointer<S: Sys>(_s: &S, this: u64) -> Answer { Ok(this + BLOB_BYTES) }
+pub fn MastBlob_GetBufferSize<S: Sys>(s: &S, this: u64) -> Answer { s.r64(this + BLOB_SIZE) }
+pub fn D3DCreateBlob<S: Sys>(s: &S, size: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(INVALID); }
+    let o = blob(s, size);
+    put_word(s, to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn D3DReadFileToBlob<S: Sys>(s: &S, name: u64, to: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    match crate::k_volumes::whole_file(s, s.wide(name)?) {
+        Ok((at, size)) => give_own(s, to, Bytes { at, size }, false),
+        Err(e) => Ok(of_win32(crate::status::win32(e))),
+    }
+}
+pub fn D3DWriteBlobToFile<S: Sys>(s: &S, b: u64, name: u64, over: u64) -> Answer {
+    if b == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let (at, size) = (s.call(method(s, b, 3)?, &[b])?, s.call(method(s, b, 4)?, &[b])?);
+    let size = if s.narrow() { size & 0xFFFFFFFF } else { size };
+    let path = s.wide(name)?;
+    let h = crate::k_files::create_file(s, path, 0x40000000, 0, if over != 0 { 2 } else { 1 }, 0x80)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return Ok(of_win32(crate::rtl::last_error(s))); }
+    let from = s.span(at, size, READ)?;
+    let good = match crate::k_files::file_of(s, h) { Ok(o) => crate::file::write(s, o, from, size, Some(0)) == Ok(size), Err(_) => false };
+    crate::object::close(s, h);
+    Ok(if good { S_OK } else { E_FAIL })
+}
+
+// Parts of containers.
+
+/// A shader of the program's in the runtime's memory, or nothing.
+fn shader<S: Sys>(s: &S, at: u64, size: u64) -> Result<Bytes, Fault> {
+    if at == 0 || size == 0 || size > 0xFFFFFFFF { return Ok(NOTHING); }
+    Ok(Bytes { at: s.span(at, size, READ)?, size })
+}
+/// Whether it is a whole container: 0, or what's wrong.
+fn fault_of(b: Bytes) -> u64 {
+    if b.size < HEAD || peek32(b.at) != MAGIC || peek32(b.at + 24) != b.size { return INVALID; }
+    if !is_container(b.at, b.size) || !sealed(b.at, b.size) { return E_FAIL; }
+    0
+}
+/// A new container of these parts goes to `to`; one that isn't there makes it fail.
+fn of_parts<S: Sys>(s: &S, to: u64, parts: &[(u64, Bytes)]) -> Answer {
+    for (_, b) in parts { if b.at == 0 { return Ok(E_FAIL); } }
+    let mut w = Writer::new();
+    w.exact = true;
+    for (t, b) in parts { w.add(*t, *b); }
+    let b = w.done();
+    give_own(s, to, b, false)
+}
+fn get_part<S: Sys>(s: &S, at: u64, size: u64, kind: u64, flags: u64, to: u64) -> Answer {
+    let b = shader(s, at, size)?;
+    if to == 0 || flags != 0 || b.at == 0 { return Ok(INVALID); }
+    let wrong = fault_of(b);
+    if wrong != 0 { return Ok(wrong); }
+    let (at, size) = (b.at, b.size);
+    let input = either(at, size, ISG1, ISGN, 0);
+    let output = either(at, size, OSG5, OSG1, OSGN);
+    let patch = either(at, size, PSG1, PCSG, 0);
+    let raw = match kind {
+        0 => return of_parts(s, to, &[input]),
+        1 => return of_parts(s, to, &[output]),
+        2 => return of_parts(s, to, &[input, output]),
+        3 => return of_parts(s, to, &[patch]),
+        4 => return of_parts(s, to, &[input, output, patch]),
+        5 => part(at, size, SDBG),
+        6 => part(at, size, AON9),
+        7 => part(at, size, XNAP),
+        8 => part(at, size, XNAS),
+        9 => part(at, size, SPDB),
+        10 => part(at, size, PRIV),
+        11 => return of_parts(s, to, &[(RTS0, part(at, size, RTS0))]),
+        12 => part(at, size, ILDN),
+        0x8000 | 0x8001 | 0x8002 | 0x8003 => NOTHING,
+        _ => return Ok(INVALID),
+    };
+    if raw.at == 0 { return Ok(E_FAIL); }
+    give_blob(s, to, raw, false)
+}
+pub fn D3DGetBlobPart<S: Sys>(s: &S, at: u64, size: u64, kind: u64, flags: u64, to: u64) -> Answer { get_part(s, at, size, kind, flags, to) }
+pub fn D3DGetInputSignatureBlob<S: Sys>(s: &S, at: u64, size: u64, to: u64) -> Answer { get_part(s, at, size, 0, 0, to) }
+pub fn D3DGetOutputSignatureBlob<S: Sys>(s: &S, at: u64, size: u64, to: u64) -> Answer { get_part(s, at, size, 1, 0, to) }
+pub fn D3DGetInputAndOutputSignatureBlob<S: Sys>(s: &S, at: u64, size: u64, to: u64) -> Answer { get_part(s, at, size, 2, 0, to) }
+pub fn D3DGetDebugInfo<S: Sys>(s: &S, at: u64, size: u64, to: u64) -> Answer { get_part(s, at, size, 5, 0, to) }
+/// A container without the parts that `drop` says, and with another at its end.
+fn changed<S: Sys>(s: &S, b: Bytes, drop: &[u64], more: Option<(u64, Bytes)>, to: u64) -> Answer {
+    let mut w = Writer::new();
+    w.exact = true;
+    for i in 0..count(b.at) { 
+        let (t, p) = nth(b.at, i);
+        let mut stays = true;
+        for d in drop { if *d == t { stays = false; } }
+        if stays { w.add(t, p); }
+    }
+    if let Some((t, p)) = more { w.add(t, p); }
+    let b = w.done();
+    give_own(s, to, b, false)
+}
+/// Only a program's own data and a debug name can be put in.
+pub fn D3DSetBlobPart<S: Sys>(s: &S, at: u64, size: u64, kind: u64, flags: u64, from: u64, long: u64, to: u64) -> Answer {
+    let (b, p) = (shader(s, at, size)?, shader(s, from, long)?);
+    if to == 0 || flags != 0 || b.at == 0 || p.at == 0 || (kind != 10 && kind != 12) { return Ok(INVALID); }
+    let wrong = fault_of(b);
+    if wrong != 0 { return Ok(wrong); }
+    let t = if kind == 10 { PRIV } else { ILDN };
+    changed(s, b, &[t], Some((t, p)), to)
+}
+/// The flags take reflection, debug information, the program's data and the root signature away.
+pub fn D3DStripShader<S: Sys>(s: &S, at: u64, size: u64, flags: u64, to: u64) -> Answer {
+    let b = shader(s, at, size)?;
+    if to == 0 || b.at == 0 { return Ok(INVALID); }
+    let wrong = fault_of(b);
+    if wrong != 0 { return Ok(wrong); }
+    let library = part(b.at, b.size, LIBH).at != 0;
+    let (one, two) = (flags & 1 != 0 && !library, flags & 2 != 0);
+    let drop = [
+        if one { RDEF } else { 0 }, if one { STAT } else { 0 }, if two { SDBG } else { 0 }, if two { SPDB } else { 0 },
+        if flags & 8 != 0 { PRIV } else { 0 }, if flags & 0x10 != 0 { RTS0 } else { 0 },
+    ];
+    changed(s, b, &drop, None, to)
+}
+
+// The text of a shader.
+
+const DIS_FLAGS: u64 = 0xF7;
+fn disassemble<S: Sys>(s: &S, at: u64, size: u64, flags: u64, comments: u64, region: Option<(u64, u64, u64)>, to: u64) -> Answer {
+    let b = shader(s, at, size)?;
+    if to == 0 || b.size < 4 || flags & !DIS_FLAGS != 0 { return Ok(INVALID); }
+    let mut d = Dis::new(s, flags);
+    if comments != 0 { let n = s.length(comments, 1)?; if n != 0 { d.comments = Bytes { at: s.span(comments, n, READ)?, size: n }; } }
+    let old = peek16(b.at + 2) >= 0xFFFE;
+    if old {
+        if region != None { return Ok(E_INVALIDARG); }
+        if !d.bytecode(b) { return Ok(E_FAIL); }
+    } else {
+        if fault_of(b) != 0 { return Ok(E_FAIL); }
+        if let Some((start, most, _)) = region {
+            if start >= b.size { return Ok(E_INVALIDARG); }
+            d.start = start;
+            d.most = most;
+        }
+        if !d.container(b.at, b.size) { return Ok(E_FAIL); }
+        if let Some((_, _, end)) = region { if end != 0 { put_word(s, end, d.end)?; } }
+    }
+    let text = Bytes { at: d.b.at, size: d.b.size };
+    give_blob(s, to, text, true)
+}
+pub fn D3DDisassemble<S: Sys>(s: &S, at: u64, size: u64, flags: u64, comments: u64, to: u64) -> Answer { disassemble(s, at, size, flags, comments, None, to) }
+pub fn D3DDisassembleRegion<S: Sys>(s: &S, at: u64, size: u64, flags: u64, comments: u64, start: u64, most: u64, end: u64, to: u64) -> Answer {
+    let most = if s.narrow() && most == 0xFFFFFFFF { 0xFFFFFFFFFFFFFFFF } else { most };
+    disassemble(s, at, size, flags, comments, Some((start, most, end)), to)
+}
+/// Where the instructions are in the code: all with flag 1, else those that do something.
+pub fn D3DGetTraceInstructionOffsets<S: Sys>(s: &S, at: u64, size: u64, flags: u64, start: u64, room: u64, to: u64, total: u64) -> Answer {
+    let b = shader(s, at, size)?;
+    if b.at == 0 || flags & !1 != 0 { return Ok(INVALID); }
+    let wrong = fault_of(b);
+    if wrong != 0 { return Ok(wrong); }
+    let (_, code) = either(b.at, b.size, SHEX, SHDR, 0);
+    let (mut p, mut n) = (8u64, 0u64);
+    while p < code.size {
+        let w = u4(code, p);
+        let op = w & 0x7FF;
+        let long = if op == 53 { u4(code, p + 4) } else { w >> 24 & 0x7F };
+        if long == 0 { return Ok(E_FAIL); }
+        let declares = op == 53 || (op >= 88 && op <= 106) || op == 113 || (op >= 143 && op <= 162) || op == 206;
+        if !declares || flags & 1 != 0 {
+            if n >= start && n - start < room && to != 0 { put_word(s, to + word_size(s, to) * (n - start), p)?; }
+            n += 1;
+        }
+        p += 4 * long;
+    }
+    want_word(s, total, n)?;
+    Ok(S_OK)
+}
+
+// Reflection.
+
+pub fn D3DReflect<S: Sys>(s: &S, at: u64, size: u64, iid: u64, to: u64) -> Answer {
+    let b = shader(s, at, size)?;
+    if b.at == 0 || iid == 0 || to == 0 { return Ok(INVALID); }
+    match crate::d3dreflect::reflect(s, b.at, b.size, guid(s, iid)?)? {
+        Ok(o) => { put_word(s, to, o)?; Ok(S_OK) }
+        Err(e) => Ok(e),
+    }
+}
+pub fn D3DReflectLibrary<S: Sys>(s: &S, at: u64, size: u64, _iid: u64, to: u64) -> Answer { no_library(s, at, size, to, INVALID) }
+/// A shader is no library, and what is no container isn't either.
+fn no_library<S: Sys>(s: &S, at: u64, size: u64, to: u64, other: u64) -> Answer {
+    want_word(s, to, 0)?;
+    let b = shader(s, at, size)?;
+    Ok(if b.at == 0 || fault_of(b) == INVALID { other } else { E_INVALIDARG })
+}
+pub fn D3DLoadModule<S: Sys>(s: &S, at: u64, size: u64, to: u64) -> Answer { no_library(s, at, size, to, E_FAIL) }
+pub fn D3DCreateLinker<S: Sys>(s: &S, to: u64) -> Answer { want_word(s, to, 0)?; Ok(E_NOTIMPL) }
+pub fn D3DCreateFunctionLinkingGraph<S: Sys>(s: &S, flags: u64, to: u64) -> Answer { want_word(s, to, 0)?; Ok(if flags != 0 { E_INVALIDARG } else { E_NOTIMPL }) }
+
+// What isn't there.
+
+pub fn D3DAssemble<S: Sys>(s: &S, _at: u64, _size: u64, _name: u64, _macros: u64, _include: u64, _flags: u64, code: u64, errors: u64) -> Answer {
+    want_word(s, code, 0)?;
+    say(s, errors, b"error X2000: Mast has no assembler of shaders\n")?;
+    Ok(E_NOTIMPL)
+}
+pub fn D3DDisassemble10Effect<S: Sys>(s: &S, _effect: u64, _flags: u64, to: u64) -> Answer { want_word(s, to, 0)?; Ok(E_NOTIMPL) }
+pub fn D3DDisassemble11Trace<S: Sys>(s: &S, _at: u64, _size: u64, _trace: u64, _start: u64, _most: u64, _flags: u64, to: u64) -> Answer { want_word(s, to, 0)?; Ok(E_NOTIMPL) }
+pub fn D3DCompressShaders<S: Sys>(s: &S, _count: u64, _shaders: u64, _flags: u64, to: u64) -> Answer { want_word(s, to, 0)?; Ok(E_FAIL) }
+pub fn D3DDecompressShaders<S: Sys>(_s: &S, _at: u64, _size: u64, _count: u64, _start: u64, _which: u64, _flags: u64, _to: u64, _total: u64) -> Answer { Ok(E_FAIL) }
+pub fn D3DReturnFailure1<S: Sys>(_s: &S, _a: u64, _b: u64, _c: u64) -> Answer { Ok(E_FAIL) }
+pub fn DebugSetMute<S: Sys>(_s: &S) -> Answer { Ok(0) }
+
+// Compiling.
+
+/// Where `#include`'s files come from. The state is a record: how the program opens them, the folder of the source, whether
+/// a file had nothing in it, and a list of what is open, each with the runtime's place, the program's, and its size.
+struct Files<'a, S> { s: &'a S, state: u64 }
+const HANDLER: u64 = 0;
+const FOLDER: u64 = 8;
+const EMPTY: u64 = 24;
+const OPEN: u64 = 32;
+const OPEN_COUNT: u64 = 40;
+/// The compiler stops long before so many files are open.
+const MOST_OPEN: u64 = 256;
+impl<'a, S: Sys> Files<'a, S> {
+    fn add(&self, at: u64, guest: u64, size: u64) -> bool {
+        let n = peek(self.state + OPEN_COUNT);
+        if n == MOST_OPEN { return false; }
+        let e = peek(self.state + OPEN) + 24 * n;
+        poke(e, at);
+        poke(e + 8, guest);
+        poke(e + 16, size);
+        poke(self.state + OPEN_COUNT, n + 1);
+        true
+    }
+    /// The last that was opened with this place, if one is.
+    fn which(&self, at: u64) -> Option<u64> {
+        let mut n = peek(self.state + OPEN_COUNT);
+        while n > 0 { n -= 1; let e = peek(self.state + OPEN) + 24 * n; if peek(e) == at { return Some(e); } }
+        None
+    }
+}
+impl<'a, S: Sys> Includes for Files<'a, S> {
+    fn open(&self, system: bool, name: Bytes, parent: u64) -> Result<Option<Bytes>, Fault> {
+        let s = self.s;
+        let handler = peek(self.state + HANDLER);
+        if handler == 0 || name.size == 0 { return Ok(None); }
+        if handler == 1 {
+            let (w, _) = text::widen(s, text::ANSI, name.at, name.size);
+            let rooted = w.get(1) == 58 || w.get(0) == 92 || w.get(0) == 47;
+            let folder = Wide { at: peek(self.state + FOLDER), count: peek(self.state + FOLDER + 8) };
+            let mut got = None;
+            if !rooted && folder.count != 0 {
+                let mut b = Buffer::new(s);
+                b.wide(folder);
+                b.wide(w);
+                if let Ok(f) = crate::k_volumes::whole_file(s, b.done()) { got = Some(f); }
+            }
+            if got == None { if let Ok(f) = crate::k_volumes::whole_file(s, w) { got = Some(f); } }
+            let (at, size) = match got { Some(f) => f, None => return Ok(None) };
+            if !self.add(at, 0, size) { give_back(at); return Ok(None); }
+            return Ok(Some(Bytes { at, size }));
+        }
+        let r = room(s, 16 + name.size + 1);
+        if r == 0 { return Ok(None); }
+        s.w64(r, 0)?;
+        s.w64(r + 8, 0)?;
+        s.give(r + 16, name.at, name.size)?;
+        s.w8(r + 16 + name.size, 0)?;
+        let from = match self.which(parent) { Some(e) => peek(e + 8), None => 0 };
+        let e = invoke(s, handler, 0, &[system as u64, r + 16, from, r, r + 8])?;
+        let (at, size) = (word(s, r)?, s.r32(r + 8)?);
+        free(s, r);
+        if failed(e) || at == 0 { return Ok(None); }
+        if size == 0 {
+            poke(self.state + EMPTY, 1);
+            invoke(s, handler, 1, &[at])?;
+            return Ok(None);
+        }
+        let here = s.span(at, size, READ)?;
+        if !self.add(here, at, size) { return Ok(None); }
+        Ok(Some(Bytes { at: here, size }))
+    }
+    fn close(&self, data: Bytes) -> Result<(), Fault> {
+        let e = match self.which(data.at) { Some(e) => e, None => return Ok(()) };
+        let (at, guest) = (peek(e), peek(e + 8));
+        let last = peek(self.state + OPEN_COUNT) - 1;
+        copy(e, peek(self.state + OPEN) + 24 * last, 24);
+        poke(self.state + OPEN_COUNT, last);
+        if guest == 0 { give_back(at); return Ok(()); }
+        invoke(self.s, peek(self.state + HANDLER), 1, &[guest])?;
+        Ok(())
+    }
+}
+
+/// A message of the functions' own goes to `errors`.
+fn say<S: Sys>(s: &S, errors: u64, t: &[u8]) -> Result<(), Fault> {
+    let mut b = Buffer::new(s);
+    b.text(t);
+    tell(s, errors, &b)
+}
+fn tell<S: Sys>(s: &S, errors: u64, b: &Buffer<S>) -> Result<(), Fault> {
+    if errors != 0 { give_blob(s, errors, Bytes { at: b.at, size: b.size }, true)?; }
+    Ok(())
+}
+/// What the program gave for a compilation, but for the source and the flags.
+#[derive(Clone, Copy)]
+struct Asked { macros: u64, include: u64, entry: u64, target: u64, code: u64, errors: u64 }
+
+fn text_of<S: Sys>(s: &S, at: u64) -> Result<Bytes, Fault> {
+    let n = s.length(at, 1)?;
+    let to = scratch(s, n + 1);
+    if n != 0 { copy(to, s.span(at, n, READ)?, n); }
+    poke8(to + n, 0);
+    Ok(Bytes { at: to, size: n })
+}
+/// The name that messages have: a whole path, of one that the program said, or of a word in the current folder.
+fn full_name<S: Sys>(s: &S, name: Wide) -> (Wide, Bytes) {
+    let mut full = Wide { at: 0, count: 0 };
+    let special = name.count != 0 && (name.get(0) == 60 || name.starts(b"Shader@0x"));
+    if special {
+        let mut b = Buffer::new(s);
+        let here = crate::k_files::current(s);
+        b.wide(here);
+        if here.get(here.count - 1) != 92 { b.unit(92); }
+        b.wide(name);
+        full = b.done();
+    } else if name.count != 0 { full = crate::path::full(s, name); }
+    let (at, size, _) = text::narrow(s, text::ANSI, full, 63);
+    (full, Bytes { at, size })
+}
+/// Lets the compiler or the preprocessor work. The second result says that a file had nothing in it.
+fn job<S: Sys>(s: &S, source: Bytes, name: Wide, a: Asked, flags: u64, whole: bool) -> Result<(Outcome, bool), Fault> {
+    let (full, called) = full_name(s, name);
+    let mut b = Buffer::new(s);
+    let mut n = 0u64;
+    if a.macros != 0 {
+        let w = word_size(s, a.macros);
+        loop {
+            let (name, value) = (word(s, a.macros + 2 * w * n)?, word(s, a.macros + 2 * w * n + w)?);
+            if name == 0 { break; }
+            let name = text_of(s, name)?;
+            let value = if value == 0 { NOTHING } else { text_of(s, value)? };
+            for v in [name.at, name.size, value.at, value.size] { b.u64(v); }
+            n += 1;
+        }
+    }
+    let mut size = 0u64;
+    while size < source.size && peek8(source.at + size) != 0 { size += 1; }
+    let entry = if a.entry == 0 { NOTHING } else { text_of(s, a.entry)? };
+    let target = if a.target == 0 { NOTHING } else { text_of(s, a.target)? };
+    let state = keep(48);
+    poke(state + HANDLER, a.include);
+    poke(state + FOLDER, full.at);
+    poke(state + FOLDER + 8, full.after_last(92));
+    poke(state + OPEN, keep(24 * MOST_OPEN));
+    let flags = if a.include == 0 { flags | NO_HANDLER } else { flags };
+    let j = Job { source: Bytes { at: source.at, size }, name: called, macros: b.at, macro_count: n, entry, target, flags };
+    let files = Files { s, state };
+    let r = if whole { crate::hlsl::compile(&j, &files) } else { crate::hlsl::preprocess(&j, &files) };
+    let mut k = peek(state + OPEN_COUNT);
+    while k > 0 { k -= 1; let e = peek(state + OPEN) + 24 * k; if peek(e + 8) == 0 { give_back(peek(e)); } }
+    let empty = peek(state + EMPTY) != 0;
+    give_back(peek(state + OPEN));
+    give_back(state);
+    Ok((r?, empty))
+}
+
+const PIXEL: [&[u8]; 18] = [
+    b"1_0", b"1_1", b"1_2", b"1_3", b"1_4", b"2_0", b"2_a", b"2_b", b"2_sw", b"3_0", b"3_sw", b"4_0", b"4_1", b"4_0_level_9_0", b"4_0_level_9_1",
+    b"4_0_level_9_3", b"5_0", b"5_1",
+];
+const VERTEX: [&[u8]; 14] = [
+    b"1_0", b"1_1", b"2_0", b"2_a", b"2_sw", b"3_0", b"3_sw", b"4_0", b"4_1", b"4_0_level_9_0", b"4_0_level_9_1", b"4_0_level_9_3", b"5_0", b"5_1",
+];
+const FOUR_ON: [&[u8]; 4] = [b"4_0", b"4_1", b"5_0", b"5_1"];
+const FIVE_ON: [&[u8]; 2] = [b"5_0", b"5_1"];
+const OTHERS: [&[u8]; 10] = [
+    b"lib_4_0", b"lib_4_1", b"lib_4_0_level_9_1", b"lib_4_0_level_9_3", b"lib_5_0", b"fx_2_0", b"fx_4_0", b"fx_4_1", b"fx_5_0", b"tx_1_0",
+];
+fn among(t: Bytes, list: &[&[u8]]) -> bool { for w in list { if crate::d3ddis::is(t, w) { return true; } } false }
+
+/// Why a compilation isn't begun, if so: the code, with a message in `b`.
+fn refused<S: Sys>(target: Bytes, entry: Bytes, flags: u64, b: &mut Buffer<S>) -> u64 {
+    if flags & 0xDF0301C0 != 0 { b.text(b"D3DCompile: Invalid flags specified\n"); return INVALID; }
+    if flags & 0x1800 == 0x1800 { b.text(b"error X3116: Flags specified both compatibility and strict mode. These are mutually exclusive\n"); return INVALID; }
+    let library = target.size > 4 && peek32(target.at) == 0x5F62696C;
+    let known = if target.size < 4 { false } else if among(target, &OTHERS) { true } else {
+        let rest = Bytes { at: target.at + 3, size: target.size - 3 };
+        match peek32(target.at) & 0xFFFFFF {
+            0x5F7370 => among(rest, &PIXEL),
+            0x5F7376 => among(rest, &VERTEX),
+            0x5F7367 | 0x5F7363 => among(rest, &FOUR_ON),
+            0x5F7368 | 0x5F7364 => among(rest, &FIVE_ON),
+            _ => false,
+        }
+    };
+    if !known {
+        b.text(b"error X3506: unrecognized compiler target '");
+        b.bytes(target.at, target.size);
+        b.text(b"'\n");
+        return INVALID;
+    }
+    if library && entry.at != 0 {
+        b.text(b"error X3713: D3DCompile: Entry point cannot be specified for a library (mark library entry points with the export keyword)\n");
+        return INVALID;
+    }
+    if among(target, &OTHERS) {
+        b.text(b"error X3506: Mast compiles no effects and no libraries, as for target '");
+        b.bytes(target.at, target.size);
+        b.text(b"'\n");
+        return E_FAIL;
+    }
+    let model = peek8(target.at + 3);
+    if flags & 0x20000000 != 0 && model > 51 { b.text(b"error X3506: Only 3_x and earlier targets are supported on this compiler.\n"); return INVALID; }
+    if flags & 0x80000 != 0 && !(peek8(target.at) == 99 && model > 52) {
+        b.text(b"error X3719: D3DCompile: resources_may_alias option is only valid for cs_5_0+ targets\n");
+        return INVALID;
+    }
+    if peek8(target.at) == 112 && model == 49 && flags & 0x1000 == 0 {
+        b.text(b"error X3539: ps_1_x is no longer supported; use /Gec in fxc to automatically upgrade to ps_2_0\n");
+        return E_NOTIMPL;
+    }
+    0
+}
+fn contains(b: Bytes, w: &[u8]) -> bool {
+    let n = w.len() as u64;
+    let mut i = 0u64;
+    while i + n <= b.size { if crate::d3ddis::is(Bytes { at: b.at + i, size: n }, w) { return true; } i += 1; }
+    false
+}
+/// A source in the runtime's memory, whose name is said.
+fn compile<S: Sys>(s: &S, source: Bytes, name: Wide, a: Asked, flags: u64) -> Answer {
+    if a.entry == 0 && !(a.target != 0 && s.r8(a.target)? == 108) && !(a.target != 0 && s.r8(a.target)? == 102) {
+        say(s, a.errors, b"D3DCompile: pEntrypoint pointer is invalid\n")?;
+        return Ok(INVALID);
+    }
+    if a.target == 0 { say(s, a.errors, b"D3DCompile: pTarget pointer is invalid\n")?; return Ok(INVALID); }
+    let mut b = Buffer::new(s);
+    let entry = if a.entry == 0 { NOTHING } else { text_of(s, a.entry)? };
+    let why = refused(text_of(s, a.target)?, entry, flags, &mut b);
+    if why != 0 { tell(s, a.errors, &b)?; return Ok(why); }
+    let (o, empty): (Outcome, bool) = job(s, source, name, a, flags, true)?;
+    let mut code = if o.good { S_OK } else if empty { E_INVALIDARG } else if contains(o.messages, b"error X3129") { WARNED } else { E_FAIL };
+    if o.messages.size != 0 && a.errors != 0 && !(empty && !o.good) { give_blob(s, a.errors, o.messages, true)?; }
+    if o.good && a.code != 0 { code = give_blob(s, a.code, o.code, false)?; }
+    if o.messages.at != 0 { give_back(o.messages.at); }
+    if o.code.at != 0 { give_back(o.code.at); }
+    Ok(code)
+}
+/// The name of a source that the program gives none for: where it is.
+fn nameless<S: Sys>(s: &S, at: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"Shader@0x");
+    hex_upper(&mut b, at, if s.narrow() { 8 } else { 16 });
+    b.done()
+}
+fn named<S: Sys>(s: &S, name: u64) -> Result<Wide, Fault> { let t = text_of(s, name)?; Ok(text::widen(s, text::ANSI, t.at, t.size).0) }
+
+pub fn D3DCompile<S: Sys>(s: &S, at: u64, size: u64, name: u64, macros: u64, include: u64, entry: u64, target: u64, flags: u64, effect: u64, code: u64, errors: u64) -> Answer {
+    D3DCompile2(s, at, size, name, macros, include, entry, target, flags, effect, 0, 0, 0, code, errors)
+}
+/// The secondary data, another shader whose slots of UAVs are to be kept, isn't looked at.
+pub fn D3DCompile2<S: Sys>(s: &S, at: u64, size: u64, name: u64, macros: u64, include: u64, entry: u64, target: u64, flags: u64, _effect: u64, second: u64, data: u64, _data_size: u64, code: u64, errors: u64) -> Answer {
+    want_word(s, code, 0)?;
+    want_word(s, errors, 0)?;
+    if second & !7 != 0 || (second == 0 && data != 0) { return Ok(E_INVALIDARG); }
+    if at == 0 { return Ok(INVALID); }
+    let source = Bytes { at: s.span(at, most(size, 1), READ)?, size };
+    let name = if name == 0 { nameless(s, at) } else { named(s, name)? };
+    compile(s, source, name, Asked { macros, include, entry, target, code, errors }, flags)
+}
+pub fn D3DCompileFromFile<S: Sys>(s: &S, name: u64, macros: u64, include: u64, entry: u64, target: u64, flags: u64, _effect: u64, code: u64, errors: u64) -> Answer {
+    if name == 0 { return Ok(E_FAIL); }
+    let path = s.wide(name)?;
+    let (at, size) = match crate::k_volumes::whole_file(s, path) { Ok(f) => f, Err(e) => return Ok(of_win32(crate::status::win32(e))) };
+    want_word(s, code, 0)?;
+    want_word(s, errors, 0)?;
+    let r = compile(s, Bytes { at, size }, path, Asked { macros, include, entry, target, code, errors }, flags);
+    give_back(at);
+    r
+}
+pub fn D3DPreprocess<S: Sys>(s: &S, at: u64, size: u64, name: u64, macros: u64, include: u64, code: u64, errors: u64) -> Answer {
+    if at == 0 || code == 0 { return Ok(E_INVALIDARG); }
+    want_word(s, errors, 0)?;
+    let source = Bytes { at: s.span(at, most(size, 1), READ)?, size };
+    let name = if name == 0 { crate::own::ascii(s, b"<memory>") } else { named(s, name)? };
+    let a = Asked { macros, include, entry: 0, target: 0, code, errors };
+    let (o, empty): (Outcome, bool) = job(s, source, name, a, 0, false)?;
+    let mut r = if o.good { S_OK } else if empty { E_INVALIDARG } else { E_FAIL };
+    if o.messages.size != 0 && errors != 0 && !(empty && !o.good) { give_blob(s, errors, o.messages, true)?; }
+    if o.good { r = give_blob(s, code, o.code, true)?; }
+    if o.messages.at != 0 { give_back(o.messages.at); }
+    if o.code.at != 0 { give_back(o.code.at); }
+    Ok(r)
+}

@@ -39,6 +39,11 @@ Besides the pages:
 - The numbers and structures of SetupAPI's file queues, advpack's flags, and the interface ids, orders of methods and flags of
   fusion.dll were written by a language model beside the pages, and are part of the review. So are the words and exit codes of
   the small programs in `tools.rt`, `filetools.rt` and `regtools.rt`. The setups of DirectX, XNA, PhysX and Visual C++ check them.
+- What `d3dcompiler_47.dll` gives has no page beyond the functions, structures and shader instructions: the container's parts and
+  checksum, the tokens of the bytecode, and the text of the disassembly. `runtime/src/dxbc.rt`, `d3dreflect.rt`, `d3ddis.rt` and
+  `d3dcompiler.rt` have them from outside: what Microsoft's DLL wrote for shaders written for the purpose, and what it said of
+  containers made by hand. It wasn't disassembled. The checksum is MD5's rounds (RFC 1321) with another end, found the same way.
+  Direct3D 9's bytecode is on [Microsoft's pages](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/shader-code-format).
 - Mast's own bridges, in `bridges/`, have no rows: their exported functions are listed in each bridge's tables. They
   were written by a language model from Microsoft's documentation and these standards: `audio` from the pages of
   WASAPI, XAudio2, DirectSound and winmm; `input` from those of XInput, DirectInput, HID and SetupAPI and the USB HID
@@ -2205,6 +2210,25 @@ Besides the pages:
 | `cv_wait` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `cv_wait_for` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `CveEventWrite` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-cveeventwrite) | – | Waits | Waits |
+| `D3DAssemble` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
+| `D3DCompile` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dcompile) | – | Waits | Waits |
+| `D3DCompile2` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dcompile2) | – | Waits | Waits |
+| `D3DCompileFromFile` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dcompilefromfile) | – | Waits | Waits |
+| `D3DCompressShaders` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dcompressshaders) | – | Waits | Waits |
+| `D3DCreateBlob` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dcreateblob) | – | Waits | Waits |
+| `D3DCreateFunctionLinkingGraph` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dcreatefunctionlinkinggraph) | – | Waits | Waits |
+| `D3DCreateLinker` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dcreatelinker) | – | Waits | Waits |
+| `D3DDecompressShaders` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3ddecompressshaders) | – | Waits | Waits |
+| `D3DDisassemble` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3ddisassemble) | – | Waits | Waits |
+| `D3DDisassemble10Effect` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3ddisassemble10effect) | – | Waits | Waits |
+| `D3DDisassemble11Trace` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
+| `D3DDisassembleRegion` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3ddisassembleregion) | – | Waits | Waits |
+| `D3DGetBlobPart` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dgetblobpart) | – | Waits | Waits |
+| `D3DGetDebugInfo` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dgetdebuginfo) | – | Waits | Waits |
+| `D3DGetInputAndOutputSignatureBlob` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dgetinputandoutputsignatureblob) | – | Waits | Waits |
+| `D3DGetInputSignatureBlob` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dgetinputsignatureblob) | – | Waits | Waits |
+| `D3DGetOutputSignatureBlob` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dgetoutputsignatureblob) | – | Waits | Waits |
+| `D3DGetTraceInstructionOffsets` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dgettraceinstructionoffsets) | – | Waits | Waits |
 | `D3DKMTCheckVidPnExclusiveOwnership` | gdi32.dll | partial | `runtime/src/d3dkmt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/d3dkmthk/nf-d3dkmthk-d3dkmtcheckvidpnexclusiveownership) | – | Waits | Waits |
 | `D3DKMTCloseAdapter` | gdi32.dll | implemented | `runtime/src/d3dkmt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/d3dkmthk/nf-d3dkmthk-d3dkmtcloseadapter) | – | Waits | Waits |
 | `D3DKMTCreateAllocation` | gdi32.dll | partial | `runtime/src/d3dkmt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/d3dkmthk/nf-d3dkmthk-d3dkmtcreateallocation) | – | Waits | Waits |
@@ -2265,6 +2289,15 @@ Besides the pages:
 | `D3DKMTWaitForSynchronizationObject` | gdi32.dll | partial | `runtime/src/d3dkmt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/d3dkmthk/nf-d3dkmthk-d3dkmtwaitforsynchronizationobject) | – | Waits | Waits |
 | `D3DKMTWaitForSynchronizationObject2` | gdi32.dll | partial | `runtime/src/d3dkmt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/d3dkmthk/nf-d3dkmthk-d3dkmtwaitforsynchronizationobject2) | – | Waits | Waits |
 | `D3DKMTWaitForVerticalBlankEvent` | gdi32.dll | implemented | `runtime/src/d3dkmt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/d3dkmthk/nf-d3dkmthk-d3dkmtwaitforverticalblankevent) | – | Waits | Waits |
+| `D3DLoadModule` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dloadmodule) | – | Waits | Waits |
+| `D3DPreprocess` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dpreprocess) | – | Waits | Waits |
+| `D3DReadFileToBlob` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dreadfiletoblob) | – | Waits | Waits |
+| `D3DReflect` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dreflect) | – | Waits | Waits |
+| `D3DReflectLibrary` | d3dcompiler_47.dll | partial | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dreflectlibrary) | – | Waits | Waits |
+| `D3DReturnFailure1` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
+| `D3DSetBlobPart` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dsetblobpart) | – | Waits | Waits |
+| `D3DStripShader` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dstripshader) | – | Waits | Waits |
+| `D3DWriteBlobToFile` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/d3dwriteblobtofile) | – | Waits | Waits |
 | `DAD_AutoScroll` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-dad_autoscroll) | – | Waits | Waits |
 | `DAD_DragEnterEx` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-dad_dragenterex) | – | Waits | Waits |
 | `DAD_DragEnterEx2` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-dad_dragenterex2) | – | Waits | Waits |
@@ -2325,6 +2358,7 @@ Besides the pages:
 | `DebugConnect` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnect) | – | Waits | Waits |
 | `DebugConnectWide` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnectwide) | – | Waits | Waits |
 | `DebugCreate` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugcreate) | – | Waits | Waits |
+| `DebugSetMute` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
 | `DebugSetProcessKillOnExit` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugsetprocesskillonexit) | – | Waits | Waits |
 | `DecryptFileA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-decryptfilea) | – | Waits | Waits |
 | `DecryptFileW` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-decryptfilew) | – | Waits | Waits |
@@ -5141,6 +5175,8 @@ Besides the pages:
 | `MastBindCtx_RevokeObjectBound` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastBindCtx_RevokeObjectParam` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastBindCtx_SetBindOptions` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
+| `MastBlob_GetBufferPointer` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
+| `MastBlob_GetBufferSize` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
 | `MastBrowseProc` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
 | `MastButtonProc` | user32.dll | implemented | `runtime/src/controls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mastbuttonproc) | – | Waits | Waits |
 | `MastCallbackReturn` | ntdll.dll | implemented | x86 code | guest code, see `signatures/guest.s` | – | Waits | Waits |
@@ -5886,9 +5922,9 @@ Besides the pages:
 | `MastNetPoint_Unadvise` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNotifyNews` | iphlpapi.dll | implemented | `runtime/src/netwatch.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifynews) | – | Waits | Waits |
 | `MastNotifyStart` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifystart) | – | Waits | Waits |
-| `MastObject_AddRef` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_QueryInterface` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_Release` | ole32.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_AddRef` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_QueryInterface` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_Release` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_Close` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_Count` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_CreateDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
@@ -5944,6 +5980,43 @@ Besides the pages:
 | `MastRecord_RecordCreateCopy` | oleaut32.dll | implemented | `runtime/src/recordinfo.rt` | no page of its own | – | Waits | Waits |
 | `MastRecord_RecordDestroy` | oleaut32.dll | implemented | `runtime/src/recordinfo.rt` | no page of its own | – | Waits | Waits |
 | `MastRecord_RecordInit` | oleaut32.dll | implemented | `runtime/src/recordinfo.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetBitwiseInstructionCount` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetConstantBufferByIndex` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetConstantBufferByName` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetConversionInstructionCount` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetGSInputPrimitive` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetInputParameterDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetMinFeatureLevel` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetMovcInstructionCount` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetMovInstructionCount` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetNumInterfaceSlots` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetOutputParameterDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetPatchConstantParameterDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetRequiresFlags` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetResourceBindingDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetResourceBindingDescByName` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetThreadGroupSize` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_GetVariableByName` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflect_IsSampleFrequencyShader` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectBuffer_GetDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectBuffer_GetVariableByIndex` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectBuffer_GetVariableByName` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetBaseClass` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetInterfaceByIndex` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetMemberTypeByIndex` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetMemberTypeByName` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetMemberTypeName` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetNumInterfaces` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_GetSubType` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_ImplementsInterface` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_IsEqual` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectType_IsOfType` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectVariable_GetBuffer` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectVariable_GetDesc` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectVariable_GetInterfaceSlot` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
+| `MastReflectVariable_GetType` | d3dcompiler_47.dll | implemented | `runtime/src/d3dreflect.rt` | no page of its own | – | Waits | Waits |
 | `MastRich_Fine1` | riched20.dll | implemented | `runtime/src/richcom.rt` | no page of its own | – | Waits | Waits |
 | `MastRich_Fine2` | riched20.dll | implemented | `runtime/src/richcom.rt` | no page of its own | – | Waits | Waits |
 | `MastRich_Fine3` | riched20.dll | implemented | `runtime/src/richcom.rt` | no page of its own | – | Waits | Waits |

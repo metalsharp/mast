@@ -1,0 +1,1483 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! D3DDisassemble's text: of shader models 4 to 5.1, with what the container says of the shader before it, and of Direct3D 9's
+//! bytecode. The text is what the reference gives for the same bytes, but for who wrote it: programs and tools read it, such
+//! as those that look for a shader's registers. Learnt from what it says of compiled shaders and of ones made for the purpose.
+//!
+//! All of it reads a copy that is the runtime's own. What lies beyond an end reads as 0.
+
+use crate::dxbc::*;
+use crate::effects::Sys;
+use crate::hlsl::Bytes;
+use crate::own::{copy, fill, scratch, Buffer};
+use crate::state::*;
+
+/// D3DDisassemble's flags.
+pub const COLOR: u64 = 1;
+/// The values that Direct3D 9's constants have before a program sets them.
+pub const DEFAULTS: u64 = 2;
+pub const NUMBERS: u64 = 4;
+pub const PLACES: u64 = 0x20;
+pub const ONLY_CODE: u64 = 0x40;
+pub const HEX: u64 = 0x80;
+/// Who writes the text, where the shader doesn't say who wrote it.
+const WRITER: &[u8] = b"Mast's shader disassembler";
+
+const TEAL: &[u8] = b"00ffff";
+const GRAY: &[u8] = b"a0a0a0";
+const PALE: &[u8] = b"e0e0e0";
+const GOLD: &[u8] = b"ffff40";
+
+/// Which constant is next by its set and its register, of those that `done` doesn't have.
+fn next_constant(c: Bytes, done: u64) -> (u64, u64) {
+    let (n, at) = (least(u4(c, 12), c.size / 20), u4(c, 16));
+    let (mut best, mut key) = (n, 0u64);
+    for i in 0..n {
+        let k = u2(c, at + 20 * i + 4) << 16 | u2(c, at + 20 * i + 6);
+        if peek8(done + i) == 0 && (best == n || k < key) { best = i; key = k; }
+    }
+    poke8(done + best, 1);
+    (at + 20 * best, key)
+}
+/// 32 bits and 16 of a piece, 0 where it ends.
+pub fn u4(b: Bytes, at: u64) -> u64 { if at < b.size && b.size - at >= 4 { peek32(b.at + at) } else { 0 } }
+pub fn u2(b: Bytes, at: u64) -> u64 { if at < b.size && b.size - at >= 2 { peek16(b.at + at) } else { 0 } }
+/// The text that begins there, up to its zero or the piece's end.
+pub fn text_at(b: Bytes, at: u64) -> Bytes {
+    if at >= b.size { return NOTHING; }
+    let mut n = 0u64;
+    while at + n < b.size && peek8(b.at + at + n) != 0 { n += 1; }
+    Bytes { at: b.at + at, size: n }
+}
+pub fn is(t: Bytes, w: &[u8]) -> bool {
+    if t.size != w.len() as u64 { return false; }
+    for i in 0..w.len() { if peek8(t.at + i as u64) != w[i] as u64 { return false; } }
+    true
+}
+/// The same without case.
+pub fn alike(t: Bytes, w: &[u8]) -> bool {
+    if t.size != w.len() as u64 { return false; }
+    for i in 0..w.len() { if small(peek8(t.at + i as u64)) != small(w[i] as u64) { return false; } }
+    true
+}
+fn small(c: u64) -> u64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+fn whole(v: u64) -> i64 { v as u32 as i32 as i64 }
+
+pub struct Dis<'a, S> {
+    pub b: Buffer<'a, S>,
+    flags: u64,
+    /// The code, a word at a time, and which word is next.
+    code: Bytes,
+    at: u64,
+    bad: bool,
+    /// Whether registers of constant buffers, textures, samplers and UAVs have a range's number first, as in 5.1.
+    ranged: bool,
+    /// The program's own words for the head of the text.
+    pub comments: Bytes,
+    /// D3DDisassembleRegion's: the first place that is wanted, how many instructions, and where they ended.
+    pub start: u64,
+    pub most: u64,
+    pub end: u64,
+}
+
+impl<'a, S: Sys> Dis<'a, S> {
+    pub fn new(s: &'a S, flags: u64) -> Dis<'a, S> {
+        Dis { b: Buffer::new(s), flags, code: NOTHING, at: 0, bad: false, ranged: false, comments: NOTHING, start: 0, most: 0xFFFFFFFFFFFFFFFF, end: 0 }
+    }
+    fn t(&mut self, x: &[u8]) { self.b.text(x); }
+    fn bytes(&mut self, x: Bytes) { self.b.bytes(x.at, x.size); }
+    fn n(&mut self, v: u64) { self.b.number(v, false); }
+    fn z(&mut self, v: u64) { let w = whole(v); if w < 0 { self.t(b"-"); self.n((-w) as u64); } else { self.n(w as u64); } }
+    fn x(&mut self, v: u64) { self.t(b"0x"); self.b.hex(v, 8, false); }
+    fn gap(&mut self, count: u64) { for _ in 0..count { self.b.byte(32); } }
+    /// What was written since `from` at the left of a column, or at the right of it.
+    fn left(&mut self, from: u64, width: u64) { let n = self.b.size - from; if n < width { self.gap(width - n); } }
+    fn right(&mut self, from: u64, width: u64) {
+        let n = self.b.size - from;
+        if n >= width { return; }
+        self.gap(width - n);
+        let at = self.b.at + from;
+        copy(at + width - n, at, n);
+        fill(at, 32, width - n);
+    }
+    fn number(&mut self, v: u64, width: u64) { let f = self.b.size; self.n(v); self.right(f, width); }
+    fn word(&mut self, x: &[u8], width: u64) { let f = self.b.size; self.t(x); self.right(f, width); }
+    fn color(&self) -> bool { self.flags & COLOR != 0 }
+    fn on(&mut self, c: &[u8]) { if self.color() { self.t(b"<font color = \"#"); self.t(c); self.t(b"\">"); } }
+    fn off(&mut self) { if self.color() { self.t(b"</font>"); } }
+    fn paint(&mut self, c: &[u8], x: &[u8]) { self.on(c); self.t(x); self.off(); }
+
+    /// A number as printf's %f with 6 digits, or %.{short}g if `short` isn't 0: `long` for one of 64 bits. Halves are rounded away from zero, as the C
+    /// runtimes of Windows do.
+    fn real(&mut self, v: u64, long: bool, short: i64) {
+        let bits = if long { v } else { (f32::from_bits(v as u32) as f64).to_bits() };
+        let (e, f) = (bits >> 52 & 0x7FF, bits & 0xFFFFFFFFFFFFF);
+        if bits >> 63 != 0 { self.t(b"-"); }
+        if e == 0x7FF {
+            if f == 0 { self.t(b"inf"); } else if bits == 0xFFF8000000000000 { self.t(b"nan(ind)"); } else { self.t(b"nan"); }
+            return;
+        }
+        // d.ddd…e±x, all of its digits.
+        let most = 400u64;
+        let at = scratch(self.b.s, most + 64);
+        self.b.s.digits(at, most + 64, 101, if e > 0x3FF + 200 { most } else { 160 }, bits & 0x7FFFFFFFFFFFFFFF);
+        poke8(at + 1, peek8(at));
+        let d = at + 1;
+        let mut n = 1u64;
+        while peek8(at + 1 + n) >= 48 && peek8(at + 1 + n) <= 57 { n += 1; }
+        let mut ten = 0i64;
+        let less = peek8(at + n + 2) == 45;
+        let mut i = at + n + 3;
+        while peek8(i) >= 48 { ten = ten * 10 + (peek8(i) as i64 - 48); i += 1; }
+        if less { ten = -ten; }
+        let nought = bits << 1 == 0;
+        // How many digits stay.
+        let mut kept = if short != 0 { short } else { ten + 7 };
+        if kept < 0 || nought { kept = 0; }
+        let mut up = (kept as u64) < n && peek8(d + kept as u64) >= 53 && !nought;
+        let mut k = kept;
+        while up && k > 0 {
+            k -= 1;
+            let c = peek8(d + k as u64);
+            if c == 57 { poke8(d + k as u64, 48); } else { poke8(d + k as u64, c + 1); up = false; }
+        }
+        let mut first = d;
+        if up { first = d - 1; poke8(first, 49); ten += 1; kept += 1; }
+        if short != 0 {
+            if nought { self.t(b"0"); return; }
+            if kept > short { kept = short; }
+            while kept > 1 && peek8(first + kept as u64 - 1) == 48 { kept -= 1; }
+            if ten < -4 || ten >= short {
+                self.b.byte(peek8(first));
+                if kept > 1 { self.t(b"."); self.b.bytes(first + 1, kept as u64 - 1); }
+                self.t(if ten < 0 { b"e-" } else { b"e+" });
+                let a = (if ten < 0 { -ten } else { ten }) as u64;
+                if a < 10 { self.t(b"0"); }
+                self.n(a);
+            } else {
+                self.places(first, kept, ten, kept - 1 - ten);
+            }
+        } else {
+            self.places(first, kept, if nought { -1 } else { ten }, 6);
+        }
+    }
+    /// Digits of which the first counts ten to the `ten`, with this many places after the point.
+    fn places(&mut self, first: u64, kept: i64, ten: i64, after: i64) {
+        let mut p = if ten < 0 { 0 } else { ten };
+        while p >= -after || p >= 0 {
+            if p == -1 { self.t(b"."); }
+            let i = ten - p;
+            self.b.byte(if i >= 0 && i < kept { peek8(first + i as u64) } else { 48 });
+            p -= 1;
+        }
+    }
+
+    // The code.
+    fn peek(&self) -> u64 { u4(self.code, 4 * self.at) }
+    fn next(&mut self) -> u64 {
+        if 4 * self.at + 4 > self.code.size { self.bad = true; return 0; }
+        let v = self.peek();
+        self.at += 1;
+        v
+    }
+    /// What stands before a line of code.
+    /// The number before an instruction, or room for it.
+    fn numbered(&mut self, n: Option<u64>) {
+        if self.flags & NUMBERS == 0 { return; }
+        let Some(n) = n else { self.gap(6); return; };
+        self.on(PALE);
+        self.number(n, 4);
+        self.t(if self.flags & PLACES != 0 { b"  " } else { b": " });
+        self.off();
+    }
+    fn place(&mut self, at: u64) { if self.flags & PLACES != 0 { self.on(PALE); self.t(b"0x"); self.large(4 * at); self.t(b": "); self.off(); } }
+    fn large(&mut self, v: u64) {
+        let mut i = 8u32;
+        while i > 0 { i -= 1; let d = v >> (4 * i) & 15; self.b.byte(if d < 10 { 48 + d } else { 55 + d }); }
+    }
+}
+
+const NAMES: [&[u8]; 236] = [
+    b"add", b"and", b"break", b"breakc", b"call", b"callc", b"case", b"continue", b"continuec", b"cut", b"default", b"deriv_rtx", b"deriv_rty", b"discard",
+    b"div", b"dp2", b"dp3", b"dp4", b"else", b"emit", b"emit_then_cut", b"endif", b"endloop", b"endswitch", b"eq", b"exp", b"frc", b"ftoi", b"ftou", b"ge",
+    b"iadd", b"if", b"ieq", b"ige", b"ilt", b"imad", b"imax", b"imin", b"imul", b"ine", b"ineg", b"ishl", b"ishr", b"itof", b"label", b"ld", b"ldms", b"log",
+    b"loop", b"lt", b"mad", b"min", b"max", b"", b"mov", b"movc", b"mul", b"ne", b"nop", b"not", b"or", b"resinfo", b"ret", b"retc", b"round_ne", b"round_ni",
+    b"round_pi", b"round_z", b"rsq", b"sample", b"sample_c", b"sample_c_lz", b"sample_l", b"sample_d", b"sample_b", b"sqrt", b"switch", b"sincos", b"udiv",
+    b"ult", b"uge", b"umul", b"umad", b"umax", b"umin", b"ushr", b"utof", b"xor", b"dcl_resource", b"dcl_constantbuffer", b"dcl_sampler", b"dcl_indexrange",
+    b"dcl_outputtopology", b"dcl_inputprimitive", b"dcl_maxout", b"dcl_input", b"dcl_input_sgv", b"dcl_input_siv", b"dcl_input_ps", b"dcl_input_ps_sgv",
+    b"dcl_input_ps_siv", b"dcl_output", b"dcl_output_sgv", b"dcl_output_siv", b"dcl_temps", b"dcl_indexableTemp", b"dcl_globalFlags", b"jmp", b"lod",
+    b"gather4", b"samplepos", b"sampleinfo", b"", b"hs_decls", b"hs_control_point_phase", b"hs_fork_phase", b"hs_join_phase", b"emit_stream", b"cut_stream",
+    b"emit_then_cut_stream", b"fcall", b"bufinfo", b"deriv_rtx_coarse", b"deriv_rtx_fine", b"deriv_rty_coarse", b"deriv_rty_fine", b"gather4_c",
+    b"gather4_po", b"gather4_po_c", b"rcp", b"f32tof16", b"f16tof32", b"uaddc", b"usubb", b"countbits", b"firstbit_hi", b"firstbit_lo", b"firstbit_shi",
+    b"ubfe", b"ibfe", b"bfi", b"bfrev", b"swapc", b"dcl_stream", b"dcl_function_body", b"dcl_function_table", b"dcl_interface",
+    b"dcl_input_control_point_count", b"dcl_output_control_point_count", b"dcl_tessellator_domain", b"dcl_tessellator_partitioning",
+    b"dcl_tessellator_output_primitive", b"dcl_hs_max_tessfactor", b"dcl_hs_fork_phase_instance_count", b"dcl_hs_join_phase_instance_count",
+    b"dcl_thread_group", b"dcl_uav_typed", b"dcl_uav_raw", b"dcl_uav_structured", b"dcl_tgsm_raw", b"dcl_tgsm_structured", b"dcl_resource_raw",
+    b"dcl_resource_structured", b"ld_uav_typed", b"store_uav_typed", b"ld_raw", b"store_raw", b"ld_structured", b"store_structured", b"atomic_and",
+    b"atomic_or", b"atomic_xor", b"atomic_cmp_store", b"atomic_iadd", b"atomic_imax", b"atomic_imin", b"atomic_umax", b"atomic_umin", b"imm_atomic_alloc",
+    b"imm_atomic_consume", b"imm_atomic_iadd", b"imm_atomic_and", b"imm_atomic_or", b"imm_atomic_xor", b"imm_atomic_exch", b"imm_atomic_cmp_exch",
+    b"imm_atomic_imax", b"imm_atomic_imin", b"imm_atomic_umax", b"imm_atomic_umin", b"sync", b"dadd", b"dmax", b"dmin", b"dmul", b"deq", b"dge", b"dlt",
+    b"dne", b"dmov", b"dmovc", b"dtof", b"ftod", b"eval_snapped", b"eval_sample_index", b"eval_centroid", b"dcl_gsinstances", b"abort", b"debug_break", b"",
+    b"ddiv", b"dfma", b"drcp", b"msad", b"dtoi", b"dtou", b"itod", b"utod", b"", b"gather4_s", b"gather4_c_s", b"gather4_po_s", b"gather4_po_c_s", b"ld_s",
+    b"ldms_s", b"ld_uav_typed_s", b"ld_raw_s", b"ld_structured_s", b"sample_l_s", b"sample_c_lz_s", b"sample_cl_s", b"sample_b_cl_s", b"sample_d_cl_s",
+    b"sample_c_cl_s", b"check_access_fully_mapped", b"",
+];
+/// How many operands each has, how its immediates are read (f floats, i integers, u unknown), and which of its operands after
+/// the first, a bit each, are turned into the first one's precision.
+const COUNTS: &[u8] = b"3301121010022133330000003222233133343343233213420343302433023301222224555652134334433323000000000000000000004432000001\
+    1102222255622244222244525000000000000000000003333443334333332244444544440333333332422332000034242222056674544566678720";
+const KINDS: &[u8] = b"fiiiiiiiiiiffiffffiiiiiiffffffiiiiiiiiiiiiiiiiififfffiuuffiiiiiiffffffffffffifiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiifiiiiiiii\
+    iiiiiiiifiiifiiiiiiiiiiiuiiiiiiiiiiiiiiiiiiiiiuiuiuiiiiiiiiiiiiiiiiiiiiiiffffffffffffiiiiiiifiiiiiiiiffiiiiiiiffffffii";
+const TURNED: &[u8] = b"3300000000011033330000000110003000073360111000010073301630013000111110000001026006733103000000000000000000000000000000\
+    0000111100010066111111111000000000000000000000000000000000000000000000000333300001610111000037170000000000000000000000";
+/// Each operand type's name.
+const REGISTERS: [&[u8]; 43] = [
+    b"r", b"v", b"o", b"x", b"l", b"d", b"s", b"t", b"cb", b"icb", b"label", b"vPrim", b"oDepth", b"null", b"rasterizer",
+    b"oMask", b"m", b"fb", b"ft", b"fp", b"iv", b"ov", b"vOutputControlPointID", b"vForkInstanceID", b"vJoinInstanceID", b"vicp",
+    b"vocp", b"vpc", b"vDomain", b"this", b"u", b"g", b"vThreadID", b"vThreadGroupID", b"vThreadIDInGroup", b"vCoverage",
+    b"vThreadIDInGroupFlattened", b"vGSInstanceID", b"oDepthGE", b"oDepthLE", b"vCycleCounter", b"oStencilRef", b"vInnerCoverage",
+];
+const PRECISIONS: [&[u8]; 8] = [b"def32", b"min16f", b"min2_8f", b"def32", b"min16i", b"min16u", b"def32", b"def32"];
+const DIMENSIONS: [&[u8]; 14] = [
+    b"<unknown dimension>", b"buffer", b"texture1d", b"texture2d", b"texture2dms", b"texture3d", b"texturecube",
+    b"texture1darray", b"texture2darray", b"texture2dmsarray", b"texturecubearray", b"raw_buffer", b"structured_buffer",
+    b"<unknown dimension>",
+];
+const RETURNS: [&[u8]; 11] = [
+    b"<unknown resource return type>", b"unorm", b"snorm", b"sint", b"uint", b"float", b"mixed", b"double", b"<continued>",
+    b"<unused>", b"<unknown resource return type>",
+];
+const VALUES: [&[u8]; 24] = [
+    b"undefined", b"position", b"clip_distance", b"cull_distance", b"rendertarget_array_index", b"viewport_array_index",
+    b"vertex_id", b"primitive_id", b"instance_id", b"is_front_face", b"sampleIndex", b"finalQuadUeq0EdgeTessFactor",
+    b"finalQuadVeq0EdgeTessFactor", b"finalQuadUeq1EdgeTessFactor", b"finalQuadVeq1EdgeTessFactor", b"finalQuadUInsideTessFactor",
+    b"finalQuadVInsideTessFactor", b"finalTriUeq0EdgeTessFactor", b"finalTriVeq0EdgeTessFactor", b"finalTriWeq0EdgeTessFactor",
+    b"finalTriInsideTessFactor", b"finalLineDetailTessFactor", b"finalLineDensityTessFactor", b"",
+];
+const BLENDS: [&[u8]; 9] = [
+    b"undefined", b"constant", b"linear", b"linear centroid", b"linear noperspective", b"linear noperspective centroid",
+    b"linear sample", b"linear noperspective sample", b"???",
+];
+const GLOBALS: [(u32, &[u8]); 9] = [
+    (11, b"refactoringAllowed"), (12, b"enableDoublePrecisionFloatOps"), (14, b"enableRawAndStructuredBuffers"),
+    (13, b"forceEarlyDepthStencil"), (15, b"skipOptimization"), (16, b"enableMinimumPrecision"),
+    (17, b"enable11_1DoubleExtensions"), (18, b"enable11_1ShaderExtensions"), (19, b"allResourcesBound"),
+];
+
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn mask_letters(m: u64, i: u64) -> bool { m >> i & 1 != 0 }
+fn letter(i: u64) -> u64 { if i == 3 { 119 } else { 120 + i } }
+
+impl<'a, S: Sys> Dis<'a, S> {
+    /// An immediate of 32 bits, by how its instruction reads it.
+    fn immediate(&mut self, v: u64, kind: u8) {
+        let w = whole(v);
+        let near = w >= -10000 && w <= 10000;
+        if self.flags & HEX != 0 { self.x(v); return; }
+        if kind == b'i' || (kind == b'u' && near) { if near { self.z(v); } else { self.x(v); } return; }
+        let e = v >> 23 & 0xFF;
+        if kind == b'u' && (e == 0xFF || (e == 0 && v & 0x7FFFFF != 0)) { self.x(v); return; }
+        self.real(v, false, 0);
+    }
+    fn index(&mut self, how: u64, bracket: bool) {
+        let bracket = bracket || how > 1;
+        if bracket { self.t(b"["); }
+        let mut base = 0u64;
+        if how == 0 || how == 3 { base = self.next(); }
+        if how == 1 || how == 4 { self.next(); self.next(); }
+        if how > 1 { self.operand(b'i', 8); self.t(b" + "); }
+        if how != 1 { self.n(base); }
+        if bracket { self.t(b"]"); }
+    }
+    /// An operand, and its precision; `to` is the precision that it is turned into, 8 if into none.
+    fn operand(&mut self, kind: u8, to: u64) -> u64 {
+        let w = self.next();
+        let (mut more, mut modifier, mut least, mut uneven) = (w >> 31 != 0, 0u64, 0u64, false);
+        while more && !self.bad {
+            let e = self.next();
+            if e & 0x3F == 1 { modifier = e >> 6 & 0xFF; least = e >> 14 & 7; uneven = e >> 17 & 1 != 0; }
+            more = e >> 31 != 0;
+        }
+        let ty = w >> 12 & 0xFF;
+        if ty >= 43 { self.bad = true; return 0; }
+        if modifier & 1 != 0 { self.t(b"-"); }
+        if modifier & 2 != 0 { self.t(b"|"); }
+        let four = w & 3 == 2;
+        if ty == 4 || ty == 5 {
+            let n = if four { 4u64 } else if w & 3 == 1 { 1 } else { 0 };
+            self.t(REGISTERS[ty as usize]);
+            self.on(TEAL);
+            self.t(b"(");
+            let mut i = 0u64;
+            while i < n && !self.bad {
+                if i != 0 { self.t(if kind == b'u' && ty == 4 { b"," } else { b", " }); }
+                let v = self.next();
+                if ty == 4 { self.immediate(v, kind); }
+                else if self.flags & HEX != 0 { self.x(v); }
+                else { let h = if n == 4 { i += 1; self.next() } else { 0 }; self.real(v | h << 32, true, 0); self.t(b"l"); }
+                i += 1;
+            }
+            self.t(b")");
+            self.off();
+        } else {
+            if self.ranged && (ty == 6 || ty == 7 || ty == 8 || ty == 30) {
+                self.t(if ty == 6 { b"S" } else if ty == 7 { b"T" } else if ty == 8 { b"CB" } else { b"U" });
+            } else { self.t(REGISTERS[ty as usize]); }
+            let n = w >> 20 & 3;
+            for i in 0..n {
+                let how = w >> (22 + 3 * i) as u32 & 7;
+                let bracket = match ty {
+                    1 | 2 | 25 | 26 => n > 1,
+                    3 | 6 | 7 | 8 | 19 | 20 | 21 | 30 => i > 0,
+                    29 => n == 1 || i > 0,
+                    _ => false,
+                };
+                self.index(how, bracket);
+            }
+            if four { self.parts(w); } else if w & 3 == 3 { self.t(b"."); }
+        }
+        if modifier & 2 != 0 { self.t(b"|"); }
+        if (to != 8 && to != least) || least != 0 {
+            self.on(GRAY);
+            self.t(b" {");
+            self.t(PRECISIONS[least as usize]);
+            if to != 8 && to != least { self.t(b" as "); self.t(PRECISIONS[to as usize]); }
+            self.t(b"}");
+            self.off();
+        }
+        if uneven { self.paint(GRAY, b" { nonuniform }"); }
+        least
+    }
+    /// The components of an operand of four.
+    fn parts(&mut self, w: u64) {
+        self.t(b".");
+        match w >> 2 & 3 {
+            0 => { for i in 0..4 { if mask_letters(w >> 4, i) { self.b.byte(letter(i)); } } }
+            1 => { for i in 0..4 { self.b.byte(letter(w >> (4 + 2 * i) as u32 & 3)); } }
+            _ => self.b.byte(letter(w >> 4 & 3)),
+        }
+    }
+    fn returns(&mut self, v: u64) {
+        self.t(b"(");
+        for i in 0..4 {
+            if i != 0 { self.t(b","); }
+            self.t(RETURNS[least(v >> (4 * i) as u32 & 15, 10) as usize]);
+        }
+        self.t(b")");
+    }
+    /// A declared register: with its range in 5.1.
+    fn declared(&mut self, name: &[u8]) {
+        if !self.ranged { self.operand(b'i', 8); return; }
+        let w = self.next();
+        self.t(name);
+        let n = w >> 20 & 3;
+        if n > 0 { let v = self.next(); self.n(v); }
+        if n > 2 {
+            let (from, to) = (self.next(), self.next());
+            self.t(b"[");
+            self.n(from);
+            self.t(b":");
+            if to == 0xFFFFFFFF { self.t(b"*"); } else { self.n(to); }
+            self.t(b"]");
+        }
+    }
+    fn space(&mut self) { if self.ranged { let v = self.next(); self.t(b", space="); self.n(v); } }
+    fn options(&mut self, w: u64) {
+        if w >> 16 & 1 != 0 { self.paint(GOLD, b"_glc"); }
+        if w >> 17 & 1 != 0 { self.paint(GOLD, b"_rov"); }
+        if w >> 23 & 1 != 0 { self.paint(GOLD, b"_opc"); }
+    }
+    fn count(&mut self) { let v = self.next(); self.n(v); }
+    /// What follows a declaration's name.
+    fn declaration(&mut self, op: u64, w: u64) {
+        let c = w >> 11;
+        let c4 = c & 15;
+        match op {
+            88 | 156 => {
+                let d = c & 31;
+                self.on(GOLD);
+                self.t(b"_");
+                self.t(DIMENSIONS[least(d, 13) as usize]);
+                self.off();
+                if op == 88 && (d == 4 || d == 9) { self.t(b"("); self.n(w >> 16 & 127); self.t(b")"); }
+                if op == 156 { self.options(w); }
+                self.t(b" ");
+                // The return types come after the register, but are written before it.
+                let from = self.at;
+                let ext = u4(self.code, 4 * from);
+                let mut skip = 1 + (ext >> 20 & 3);
+                if ext >> 31 != 0 { skip += 1; }
+                self.returns(u4(self.code, 4 * (from + skip)));
+                self.t(b" ");
+                self.declared(if op == 88 { b"T" } else { b"U" });
+                self.next();
+                self.space();
+            }
+            89 => {
+                self.t(b" ");
+                if self.ranged { self.declared(b"CB"); self.t(b"["); self.count(); self.t(b"]"); }
+                else { let e = self.next(); self.t(b"CB"); if e >> 20 & 3 > 0 { self.count(); } self.t(b"["); self.count(); self.t(b"]"); }
+                self.t(if c & 1 != 0 { b", dynamicIndexed" } else { b", immediateIndexed" });
+                self.space();
+            }
+            90 => {
+                self.t(b" ");
+                self.declared(b"S");
+                if c4 < 3 { self.t(if c4 == 0 { b", mode_default" } else if c4 == 1 { b", mode_comparison" } else { b", mode_mono" }); }
+                self.space();
+            }
+            91 => { self.t(b" "); self.operand(b'i', 8); self.t(b" "); self.count(); }
+            92 => {
+                self.t(b" ");
+                self.t(match c & 127 { 0 => b"undefined " as &[u8], 1 => b"pointlist ", 3 => b"linestrip ", 5 => b"trianglestrip ", _ => b"??? " });
+            }
+            93 => {
+                self.t(b" ");
+                let p = c & 63;
+                if p >= 8 && p < 40 { self.t(b"patch"); self.n(p - 7); self.t(b" "); return; }
+                self.t(match p { 0 => b"undefined " as &[u8], 1 => b"point ", 2 => b"line ", 3 => b"triangle ", 6 => b"lineadj ", 7 => b"triangleadj ", _ => b"??? " });
+            }
+            94 | 104 | 153 | 154 | 206 => { self.t(b" "); self.count(); }
+            95 | 101 | 143 => { self.t(b" "); self.operand(b'i', 8); }
+            96 | 97 | 102 | 103 | 98 | 99 | 100 => {
+                self.t(b" ");
+                if op >= 98 && op <= 100 { self.t(BLENDS[least(c4, 8) as usize]); self.t(b" "); }
+                self.operand(b'i', 8);
+                if op != 98 { self.t(b", "); let v = self.next(); self.t(VALUES[least(v, 23) as usize]); }
+            }
+            105 => { self.t(b" x"); self.count(); self.t(b"["); self.count(); self.t(b"], "); self.count(); }
+            106 => {
+                let mut any = false;
+                for i in 0..9 {
+                    let (bit, name) = GLOBALS[i];
+                    if w >> bit & 1 == 0 { continue; }
+                    self.t(if any { b" | " } else { b" " });
+                    self.t(name);
+                    any = true;
+                }
+                if !any { self.t(b"none"); }
+            }
+            113 | 114 | 115 | 116 => self.t(b" "),
+            144 => { self.t(b" fb"); self.count(); }
+            145 => { self.t(b" ft"); self.count(); self.t(b" = {"); let n = self.next(); self.list(b"fb", n); }
+            146 => {
+                self.t(b" fp");
+                self.count();
+                let (functions, n) = (self.next(), self.next());
+                self.t(b"[");
+                self.n(n >> 16);
+                self.t(b"][");
+                self.n(functions);
+                self.t(b"] = {");
+                self.list(b"ft", n & 0xFFFF);
+            }
+            147 | 148 => { self.t(b" "); self.n(c & 63); }
+            149 => { self.t(b" "); self.t(match c & 3 { 1 => b"domain_isoline" as &[u8], 2 => b"domain_tri", 3 => b"domain_quad", _ => b"???" }); }
+            150 => {
+                self.t(b" ");
+                self.t(match c & 7 { 1 => b"partitioning_integer" as &[u8], 2 => b"partitioning_pow2", 3 => b"partitioning_fractional_odd", 4 => b"partitioning_fractional_even", _ => b"???" });
+            }
+            151 => {
+                if c & 7 != 0 && c & 7 < 5 { self.t(b" "); }
+                self.t(match c & 7 { 1 => b"output_point" as &[u8], 2 => b"output_line", 3 => b"output_triangle_cw", 4 => b"output_triangle_ccw", _ => b"" });
+            }
+            152 => { self.t(b" l("); let v = self.next(); self.real(v, false, 0); self.t(b")"); }
+            155 => { self.t(b" "); self.count(); self.t(b", "); self.count(); self.t(b", "); self.count(); }
+            157 | 158 => { self.options(w); self.t(b" "); self.declared(b"U"); if op == 158 { self.t(b", "); self.count(); } self.space(); }
+            161 | 162 => { self.t(b" "); self.declared(b"T"); if op == 162 { self.t(b", "); self.count(); } self.space(); }
+            159 | 160 => { self.t(b" "); self.operand(b'i', 8); self.t(b", "); self.count(); if op == 160 { self.t(b", "); self.count(); } }
+            _ => {}
+        }
+    }
+    fn list(&mut self, name: &[u8], n: u64) {
+        for i in 0..n { if self.bad { break; } if i != 0 { self.t(b", "); } self.t(name); self.count(); }
+        self.t(b"}");
+    }
+    /// An immediate constant buffer, or what else isn't an instruction.
+    fn custom(&mut self, class: u64, words: u64) {
+        if class != 3 { self.t(b"undecipherable custom data"); self.at += words; return; }
+        self.paint(GOLD, b"");
+        self.paint(GOLD, b"dcl_immediateConstantBuffer");
+        self.t(b" { ");
+        let n = words / 4;
+        let end = self.at + words;
+        for i in 0..n {
+            if i != 0 { self.t(b",\n"); self.gap(30); }
+            self.t(b"{ ");
+            for k in 0..4 { if k != 0 { self.t(b", "); } let v = self.next(); self.immediate(v, b'u'); }
+            self.t(b"}");
+        }
+        self.t(b" }");
+        self.at = end;
+    }
+    /// One instruction after its name.
+    fn instruction(&mut self, op: u64, w: u64) {
+        let (mut more, mut moved, mut shape, mut gives) = (w >> 31 != 0, 0u64, 0u64, 0u64);
+        while more && !self.bad {
+            let e = self.next();
+            match e & 0x3F { 1 => moved = e, 2 => shape = e, 3 => gives = e, _ => {} }
+            more = e >> 31 != 0;
+        }
+        self.on(GOLD);
+        self.t(NAMES[op as usize]);
+        if w >> 13 & 1 != 0 && op != 190 { self.t(b"_sat"); }
+        if moved != 0 { self.t(b"_aoffimmi"); }
+        if shape != 0 || gives != 0 { self.t(b"_indexable"); }
+        self.off();
+        if moved != 0 {
+            self.t(b"(");
+            for i in 0..3 {
+                if i != 0 { self.t(b","); }
+                let v = moved >> (9 + 4 * i) as u32 & 15;
+                self.z(if v > 7 { v | 0xFFFFFFF0 } else { v });
+            }
+            self.t(b")");
+        }
+        if shape != 0 {
+            self.t(b"(");
+            self.t(DIMENSIONS[least(shape >> 6 & 31, 13) as usize]);
+            if shape >> 11 & 0xFFF != 0 { self.t(b", stride="); self.n(shape >> 11 & 0xFFF); }
+            self.t(b")");
+        }
+        if gives != 0 { self.returns(gives >> 6); }
+        if op == 61 { let r = w >> 11 & 3; if r == 1 { self.t(b"_rcpfloat"); } else if r == 2 { self.t(b"_uint"); } }
+        if op == 111 && w >> 11 & 1 != 0 { self.t(b"_uint"); }
+        if op == 190 {
+            self.on(GOLD);
+            if w >> 13 & 1 != 0 { self.t(b"_sat"); }
+            if w >> 14 & 1 != 0 { self.t(b"_uglobal"); } else if w >> 13 & 1 != 0 { self.t(b"_ugroup"); }
+            if w >> 12 & 1 != 0 { self.t(b"_g"); }
+            if w >> 11 & 1 != 0 { self.t(b"_t"); }
+            self.off();
+            return;
+        }
+        let exact = w >> 19 & 15;
+        if exact != 0 {
+            self.t(b" [");
+            self.paint(GOLD, b"precise");
+            if exact != 15 {
+                self.t(b"(");
+                self.on(TEAL);
+                for i in 0..4 { if mask_letters(exact, i) { self.b.byte(letter(i)); } }
+                self.off();
+                self.t(b")");
+            }
+            self.t(b"]");
+        }
+        let test = op == 3 || op == 5 || op == 8 || op == 13 || op == 31 || op == 63;
+        if test { self.paint(GOLD, if w >> 18 & 1 != 0 { b"_nz " } else { b"_z " }); }
+        else { if exact != 0 { self.paint(GOLD, b""); } self.t(b" "); }
+        if op == 120 { let f = self.next(); self.operand(b'i', 8); self.t(b"["); self.n(f); self.t(b"]"); return; }
+        let turned = hexed(TURNED[op as usize]);
+        let mut to = 0u64;
+        for i in 0..(COUNTS[op as usize] - 48) as u64 {
+            if self.bad { return; }
+            if i != 0 { self.t(b", "); }
+            let p = self.operand(KINDS[op as usize], if i != 0 && turned >> (i - 1) & 1 != 0 { to } else { 8 });
+            if i == 0 { to = p; }
+        }
+    }
+
+    /// The code of a shader of model 4 or 5. False if it can't be read.
+    pub fn code(&mut self, code: Bytes) -> bool {
+        self.code = code;
+        self.at = 0;
+        let version = self.next();
+        let (major, minor) = (version >> 4 & 15, version & 15);
+        self.ranged = major == 5 && minor > 0;
+        let mut left = self.most;
+        let mark = self.b.size;
+        if self.flags & NUMBERS != 0 { self.gap(6); }
+        self.place(0);
+        match version >> 16 {
+            0 => self.t(b"ps"), 1 => self.t(b"vs"), 2 => self.t(b"gs"), 3 => self.t(b"hs"), 4 => self.t(b"ds"), 5 => self.t(b"cs"),
+            0xFFF0 => self.t(b"lib"), _ => return false,
+        }
+        self.t(b"_");
+        self.n(major);
+        self.t(b"_");
+        self.n(minor);
+        self.t(b"\n");
+        let long = self.next();
+        if 4 * long < self.code.size { self.code.size = 4 * long; }
+        self.end = 0;
+        if self.start < 8 && left > 0 { left -= 1; } else { self.b.size = mark; }
+        let (mut deep, mut count) = (0u64, 0u64);
+        while 4 * self.at < self.code.size && left > 0 {
+            let from = self.at;
+            let mark = self.b.size;
+            let w = self.next();
+            let op = w & 0x7FF;
+            if op >= 236 { return false; }
+            let mut long = w >> 24 & 0x7F;
+            if op == 53 { long = self.next(); if long < 2 { return false; } if w >> 11 == 0 { self.at = from + long; continue; } }
+            if long == 0 { return false; }
+            let declares = op == 53 || (op >= 88 && op <= 106) || op == 113 || (op >= 143 && op <= 162) || op == 206;
+            if self.color() && !declares { self.t(b"<!-- id="); self.n(count); self.t(b" -->"); }
+            self.numbered(if declares { None } else { Some(count) });
+            self.place(from);
+            if (op == 18 || op == 21 || op == 22 || op == 23) && deep > 0 { deep -= 1; }
+            self.gap(2 * deep);
+            if op == 53 { self.custom(w >> 11, long - 2); }
+            else if declares || (op >= 114 && op <= 116) { self.paint(GOLD, NAMES[op as usize]); self.declaration(op, w); }
+            else { self.instruction(op, w); }
+            if self.bad { return false; }
+            if op == 18 || op == 31 || op == 48 || op == 76 { deep += 1; }
+            if !declares { count += 1; }
+            self.t(b"\n");
+            self.at = from + long;
+            self.end = 4 * self.at;
+            if 4 * from >= self.start { left -= 1; } else { self.b.size = mark; deep = 0; }
+        }
+        true
+    }
+}
+fn hexed(c: u8) -> u64 { if c >= 97 { c as u64 - 87 } else { c as u64 - 48 } }
+
+// What the container says of a shader, before its code.
+
+/// The types of RDEF's and CTAB's variables. The number of a sampler's is another word in each.
+const TYPES: [&[u8]; 58] = [
+    b"void", b"bool", b"int", b"float", b"string", b"Texture", b"Texture1D", b"Texture2D", b"Texture3D", b"TextureCube",
+    b"SamplerState", b"sampler1D", b"sampler2D", b"sampler3D", b"samplerCUBE", b"PixelShader", b"VertexShader",
+    b"pixelfragment", b"vertexfragment", b"uint", b"byte", b"GeometryShader", b"RasterizerState", b"DepthStencilState",
+    b"BlendState", b"Buffer", b"UNKNOWN", b"UNKNOWN", b"Texture1DArray", b"Texture2DArray", b"RenderTargetView",
+    b"DepthStencilView", b"Texture2DMS", b"Texture2DMSArray", b"TextureCubeArray", b"HullShader", b"DomainShader", b"interface",
+    b"ComputeShader", b"double", b"UNKNOWN", b"UNKNOWN", b"UNKNOWN", b"UNKNOWN", b"UNKNOWN", b"UNKNOWN", b"UNKNOWN", b"UNKNOWN",
+    b"UNKNOWN", b"UNKNOWN", b"UNKNOWN", b"UNKNOWN", b"min8float", b"min10float", b"min16float", b"min12int", b"min16int",
+    b"min16uint",
+];
+const NOTES: [&[u8]; 14] = [
+    b"Double-precision floating point", b"Early depth-stencil", b"UAVs at every shader stage", b"64 UAV slots",
+    b"Minimum-precision data types", b"Double-precision extensions for 11.1", b"Shader extensions for 11.1",
+    b"Comparison filtering for feature level 9", b"Tiled resources", b"PS Output Stencil Ref", b"PS Inner Coverage",
+    b"Typed UAV Load Additional Formats", b"Raster Ordered UAVs",
+    b"SV_RenderTargetArrayIndex or SV_ViewportArrayIndex from any shader feeding rasterizer",
+];
+/// System values by D3D_NAME's number.
+const SYSTEM: [&[u8]; 17] = [
+    b"NONE", b"POS", b"CLIPDST", b"CULLDST", b"RTINDEX", b"VPINDEX", b"VERTID", b"PRIMID", b"INSTID", b"FFACE", b"SAMPLE",
+    b"QUADEDGE", b"QUADINT", b"TRIEDGE", b"TRIINT", b"LINEDET", b"LINEDEN",
+];
+const TARGETS: [&[u8]; 7] = [b"TARGET", b"DEPTH", b"COVERAGE", b"DEPTHGE", b"DEPTHLE", b"STENCILREF", b"INNERCOV"];
+const TARGET_NAMES: [&[u8]; 7] = [
+    b"SV_Target", b"SV_Depth", b"SV_Coverage", b"SV_DepthGreaterEqual", b"SV_DepthLessEqual", b"SV_StencilRef", b"SV_InnerCoverage",
+];
+
+const DOMAINS: [&[u8]; 4] = [b"Undefined", b"Isoline", b"Triangle", b"Quadrilateral"];
+const PRIMITIVES: [&[u8]; 5] = [b"Undefined", b"Point", b"Line", b"Clockwise Triangles", b"Counter-Clockwise Triangles"];
+const PARTITIONS: [&[u8]; 5] = [b"Undefined", b"Integer", b"Integer Power of 2", b"Odd Fractional", b"Even Fractional"];
+
+/// A pixel shader's output has no system value in its part: its name says which it is.
+pub fn target_by_name(name: Bytes) -> u64 {
+    for i in 0..7 { if alike(name, TARGET_NAMES[i]) { return 64 + i as u64; } }
+    0
+}
+/// One element of a signature part, whichever of the forms the part has.
+#[derive(Clone, Copy)]
+pub struct Element {
+    pub name: Bytes, pub index: u64, pub value: u64, pub kind: u64, pub register: u64, pub mask: u64, pub used: u64,
+    pub stream: u64, pub precision: u64,
+}
+/// How long each element of a signature is, by its part's tag, and whether a stream comes first.
+pub fn element_size(tag: u64) -> u64 { if tag == OSG5 { 28 } else if tag == ISG1 || tag == OSG1 || tag == PSG1 { 32 } else { 24 } }
+pub fn element_count(tag: u64, b: Bytes) -> u64 {
+    let n = u4(b, 0);
+    let most = if b.size < 8 { 0 } else { (b.size - 8) / element_size(tag) };
+    if n > most { most } else { n }
+}
+pub fn element(tag: u64, b: Bytes, i: u64) -> Element {
+    let size = element_size(tag);
+    let mut at = 8 + size * i;
+    let stream = if size != 24 { at += 4; u4(b, at - 4) } else { 0 };
+    let m = u4(b, at + 20);
+    Element {
+        name: text_at(b, u4(b, at)), index: u4(b, at + 4), value: u4(b, at + 8), kind: u4(b, at + 12), register: u4(b, at + 16),
+        mask: m & 0xFF, used: m >> 8 & 0xFF, stream, precision: if size == 32 { u4(b, at + 24) } else { 0 },
+    }
+}
+/// A container's part of either tag.
+pub fn either(at: u64, size: u64, a: u64, b: u64, c: u64) -> (u64, Bytes) {
+    for t in [a, b, c] {
+        if t == 0 { continue; }
+        let p = part(at, size, t);
+        if p.at != 0 { return (t, p); }
+    }
+    (0, NOTHING)
+}
+
+impl<'a, S: Sys> Dis<'a, S> {
+    fn line(&mut self, x: &[u8]) { self.t(b"//"); if x.len() != 0 { self.t(b" "); self.t(x); } self.t(b"\n"); }
+    fn type_name(&mut self, v: u64) { self.t(if v < 58 { TYPES[v as usize] } else { b"UNKNOWN" }); }
+    /// A type before its variable's name. Classes: 0 a scalar, 1 a vector, 2 and 3 matrices, 4 an object, 6 and 7 interfaces.
+    fn kind(&mut self, class: u64, ty: u64, rows: u64, columns: u64, name: Bytes, old: bool) {
+        if class > 4 && (class != 7 || old) { return; }
+        if class == 2 { self.t(b"row_major "); }
+        if old && ty == 10 { self.t(b"sampler"); } else { self.type_name(ty); }
+        if class == 2 || class == 3 { self.n(rows); self.t(b"x"); }
+        if class >= 1 && class <= 3 { self.n(columns); }
+        if class == 7 && name.at != 0 { self.t(b" "); self.bytes(name); }
+    }
+    fn name(&mut self, name: Bytes, many: u64) {
+        self.bytes(name);
+        if many > 1 { self.t(b"["); self.n(many); self.t(b"]"); }
+        self.t(b";");
+    }
+    /// A variable of a buffer or a member of a struct, from the line's beginning. `size` is none for a member.
+    fn variable(&mut self, r: Bytes, name: Bytes, ty: u64, at: u64, size: Option<u64>, unused: bool, deep: u64, first: bool) {
+        let five = crate::d3dreflect::five(r);
+        let (what, shape, more, members) = (u4(r, ty), u4(r, ty + 4), u4(r, ty + 8), u4(r, ty + 12));
+        let class = what & 0xFFFF;
+        let called = if five { text_at(r, u4(r, ty + 32)) } else { NOTHING };
+        let mut from = self.b.size;
+        if class == 5 && deep < 32 {
+            if !first { self.margin(deep); self.t(b"\n"); }
+            self.margin(deep);
+            self.t(b"struct");
+            if five { self.t(b" "); self.bytes(called); }
+            self.t(b"\n");
+            self.margin(deep);
+            self.t(b"{\n");
+            let n = more >> 16;
+            if n != 0 { self.margin(deep + 1); self.t(b"\n"); }
+            for i in 0..n {
+                let m = members + 12 * i;
+                if m >= r.size { break; }
+                self.variable(r, text_at(r, u4(r, m)), u4(r, m + 4), at + u4(r, m + 8), None, false, deep + 1, i == 0);
+            }
+            self.line(b"");
+            from = self.b.size;
+            self.margin(deep);
+            self.t(b"} ");
+        } else {
+            self.margin(deep);
+            self.kind(class, what >> 16, shape & 0xFFFF, shape >> 16, called, false);
+            self.t(b" ");
+        }
+        self.name(name, more & 0xFFFF);
+        self.left(from, 40);
+        self.t(b"// Offset: ");
+        self.number(at, 4);
+        if let Some(size) = size { self.t(b" Size: "); self.number(size, 5); }
+        if unused { self.t(b" [unused]"); }
+        self.t(b"\n");
+    }
+    fn margin(&mut self, deep: u64) { self.t(b"//"); self.gap(3 + 4 * deep); }
+    fn slots(&mut self, one: &[u8], many: &[u8], letter: u64, from: u64, count: u64) {
+        self.t(if count > 1 { many } else { one });
+        self.b.byte(letter);
+        self.n(from);
+        if count > 1 { self.t(b"-"); self.b.byte(letter); self.n(from + count - 1); }
+    }
+    fn buffers(&mut self, r: Bytes) {
+        let (n, at) = (u4(r, 0), u4(r, 4));
+        let five = crate::d3dreflect::five(r);
+        let long = if five { 40u64 } else { 24 };
+        if n == 0 { return; }
+        self.line(b"Buffer Definitions: ");
+        self.line(b"");
+        for i in 0..n {
+            let b = at + 24 * i;
+            if b >= r.size { break; }
+            if u4(r, b + 4) == 0 { continue; }
+            self.t(b"// ");
+            self.t(match u4(r, b + 20) { 0 => b"cbuffer" as &[u8], 1 => b"tbuffer", 2 => b"interfaces", 3 => b"Resource bind info for", _ => b"<unknown buffer type>" });
+            self.t(b" ");
+            self.bytes(text_at(r, u4(r, b)));
+            self.t(b"\n");
+            self.line(b"{");
+            self.line(b"");
+            for k in 0..u4(r, b + 4) {
+                let v = u4(r, b + 8) + long * k;
+                if v >= r.size { break; }
+                let size = u4(r, v + 8);
+                self.variable(r, text_at(r, u4(r, v)), u4(r, v + 16), u4(r, v + 4), Some(size), u4(r, v + 12) & 2 == 0, 0, k == 0);
+                let d = u4(r, v + 20);
+                if d != 0 && size != 0 {
+                    self.t(b"//      = ");
+                    self.on(TEAL);
+                    let words = least((size + 3) / 4, r.size / 4);
+                    for q in 0..words {
+                        if q != 0 && q % 4 == 0 { self.off(); self.t(b"\n//        "); self.on(TEAL); }
+                        self.x(u4(r, d + 4 * q));
+                        self.t(b" ");
+                    }
+                    self.off();
+                    self.t(b"\n");
+                }
+                if five {
+                    let (textures, samplers) = (u4(r, v + 28), u4(r, v + 36));
+                    if textures != 0 || samplers != 0 {
+                        self.gap(40);
+                        self.t(b"// ");
+                        if textures != 0 { self.slots(b"Texture:   ", b"Textures:  ", 116, u4(r, v + 24), textures); }
+                        if textures != 0 && samplers != 0 { self.t(b", "); }
+                        if samplers != 0 { self.slots(b"Sampler: ", b"Samplers: ", 115, u4(r, v + 32), samplers); }
+                        self.t(b"\n");
+                    }
+                }
+            }
+            self.line(b"");
+            self.line(b"}");
+            self.line(b"");
+        }
+        self.line(b"");
+    }
+    fn bindings(&mut self, r: Bytes) {
+        let (n, at) = (u4(r, 8), u4(r, 12));
+        if n == 0 { return; }
+        let ranged = crate::d3dreflect::ranged(r);
+        let long = if ranged { 40u64 } else { 32 };
+        self.line(b"Resource Bindings:");
+        self.line(b"");
+        self.t(b"// Name                                 Type  Format         Dim ");
+        if ranged { self.t(b"     ID "); }
+        self.t(b"     HLSL Bind  Count\n// ------------------------------ ---------- ------- -----------");
+        if ranged { self.t(b" -------"); }
+        self.t(b" -------------- ------\n");
+        for i in 0..n {
+            let e = at + long * i;
+            if e >= r.size { break; }
+            let (ty, gives, dim, samples) = (u4(r, e + 4), u4(r, e + 8), u4(r, e + 12), u4(r, e + 16));
+            let (register, count, flags) = (u4(r, e + 20), u4(r, e + 24), u4(r, e + 28));
+            self.t(b"// ");
+            let mut f = self.b.size;
+            self.bytes(text_at(r, u4(r, e)));
+            self.left(f, 30);
+            self.t(b" ");
+            let what: &[u8] = match ty {
+                0 => b"cbuffer", 1 => b"tbuffer", 2 | 5 | 7 => b"texture", 3 => if flags & 2 != 0 { b"sampler_c" } else { b"sampler" },
+                4 | 6 | 8 | 9 | 10 | 11 => b"UAV", _ => b"void",
+            };
+            self.word(what, 10);
+            self.t(b" ");
+            f = self.b.size;
+            match ty {
+                2 | 4 => {
+                    self.t(match gives {
+                        1 => b"unorm" as &[u8], 2 => b"snorm", 3 => b"sint", 4 => b"uint", 5 => b"float", 6 => b"mixed",
+                        7 => b"double", 8 => b"<continued>", _ => b"<unknown resource return type>",
+                    });
+                    if flags >> 2 & 3 != 0 { self.n((flags >> 2 & 3) + 1); }
+                }
+                5 | 6 | 9 | 10 | 11 => self.t(b"struct"),
+                7 | 8 => self.t(b"byte"),
+                _ => self.t(b"NA"),
+            }
+            self.right(f, 7);
+            self.t(b" ");
+            f = self.b.size;
+            match ty {
+                2 | 4 => {
+                    self.t(match dim {
+                        1 => b"buf" as &[u8], 2 => b"1d", 3 => b"1darray", 4 => b"2d", 5 => b"2darray", 6 => b"2dMS", 7 => b"2darrayMS",
+                        8 => b"3d", 9 => b"cube", 10 => b"cubearray", _ => b"NA",
+                    });
+                    if (dim == 6 || dim == 7) && samples != 0 { self.z(samples); }
+                }
+                5 | 7 => self.t(b"r/o"),
+                6 | 8 => self.t(b"r/w"),
+                9 => self.t(b"append"),
+                10 => self.t(b"consume"),
+                11 => self.t(b"r/w+cnt"),
+                _ => self.t(b"NA"),
+            }
+            self.right(f, 11);
+            self.t(b" ");
+            if ranged {
+                f = self.b.size;
+                self.t(match ty { 0 => b"CB" as &[u8], 1 | 2 | 5 | 7 => b"T", 3 => b"S", 4 | 6 | 8 | 9 | 10 | 11 => b"U", _ => b"BUG" });
+                self.n(u4(r, e + 36));
+                self.right(f, 7);
+                self.t(b" ");
+            }
+            f = self.b.size;
+            self.t(match ty { 0 => b"cb" as &[u8], 1 | 2 | 5 | 7 => b"t", 3 => b"s", 4 | 6 | 8 | 9 | 10 | 11 => b"u", _ => b"bug" });
+            self.n(register);
+            if ranged && u4(r, e + 32) != 0 { self.t(b",space"); self.n(u4(r, e + 32)); }
+            self.right(f, 14);
+            self.t(b" ");
+            if count == 0 { self.word(b"unbounded", 6); } else { self.number(count, 6); }
+            self.t(b" ");
+            if flags & 0x10 != 0 { self.t(b" [unused]"); }
+            self.t(b"\n");
+        }
+        self.line(b"");
+        self.line(b"");
+    }
+    fn mask(&mut self, m: u64, width: u64) {
+        let f = self.b.size;
+        for i in 0..4 { self.b.byte(if mask_letters(m, i) { letter(i) } else { 32 }); }
+        self.right(f, width);
+    }
+    /// A signature. `reads` for an input, whose second mask says what is read; an output's says what never is written.
+    fn signature(&mut self, tag: u64, b: Bytes, title: &[u8], reads: bool, pixel: bool) {
+        self.line(b"");
+        self.t(b"// ");
+        self.t(title);
+        self.t(b" signature:\n//\n// Name                 Index   Mask Register SysValue  Format   Used\n");
+        self.t(b"// -------------------- ----- ------ -------- -------- ------- ------\n");
+        let n = element_count(tag, b);
+        if n == 0 { self.t(b"// no "); self.t(title); self.t(b"\n"); return; }
+        let mut streams = false;
+        for i in 0..n { if element(tag, b, i).stream != 0 { streams = true; } }
+        for i in 0..n {
+            let e = element(tag, b, i);
+            let value = if e.value == 0 && pixel { target_by_name(e.name) } else { e.value };
+            self.t(b"// ");
+            let mut f = self.b.size;
+            if streams { self.t(b"m"); self.n(e.stream); self.t(b":"); }
+            self.bytes(e.name);
+            self.left(f, 20);
+            self.t(b" ");
+            self.number(e.index, 5);
+            self.t(b" ");
+            let used = if reads { e.used } else { !e.used & 15 };
+            if e.register == 0xFFFFFFFF {
+                self.word(b"N/A", 6);
+                self.t(b" ");
+                if alike(e.name, b"SV_StencilRef") { self.gap(3); }
+                let special: &[u8] = if value == 7 { b"primID" } else if alike(e.name, b"SV_Depth") { b"oDepth" }
+                    else if alike(e.name, b"SV_Coverage") { b"oMask" } else if alike(e.name, b"SV_DepthGreaterEqual") { b"oDepthGE" }
+                    else if alike(e.name, b"SV_DepthLessEqual") { b"oDepthLE" } else if alike(e.name, b"SV_StencilRef") { b"oStencilRef" }
+                    else { b"special" };
+                self.word(special, 8);
+            } else {
+                self.mask(e.mask, 6);
+                self.t(b" ");
+                self.number(e.register, 8);
+            }
+            self.t(b" ");
+            if value < 17 { self.word(SYSTEM[value as usize], 8); }
+            else if value >= 64 && value < 71 { self.word(TARGETS[(value - 64) as usize], 8); }
+            else { self.word(b"NONE", 8); }
+            self.t(b" ");
+            f = self.b.size;
+            self.t(match (e.kind, e.precision) {
+                (3, 1) => b"min16f" as &[u8], (3, 2) => b"min2_8f", (2, 4) => b"min16i", (1, 5) => b"min16u",
+                (1, _) => b"uint", (2, _) => b"int", (3, _) => b"float", _ => b"unknown",
+            });
+            self.right(f, 7);
+            self.t(b" ");
+            if e.register == 0xFFFFFFFF { self.word(if used != 0 { b"YES" } else { b"NO" }, 6); } else { self.mask(used, 6); }
+            self.t(b"\n");
+        }
+        self.line(b"");
+    }
+    fn of(&mut self, table: &[&[u8]], v: u64, width: u64) {
+        let f = self.b.size;
+        self.t(if v < table.len() as u64 { table[v as usize] } else { b"<internal error>" });
+        self.left(f, width);
+    }
+    /// The tables of the parts that a level 9 shader has: which constant of Direct3D 9 is what of 11.
+    fn level_nine(&mut self, a: Bytes, title: &[u8]) {
+        const DATA: [&[u8]; 4] = [b"FLT", b"BOOL", b"INT", b"UINT"];
+        self.off();
+        self.on(GRAY);
+        for (kind, letter) in [(2u64, 98u64), (1, 105)] {
+            let (n, at) = (u2(a, 16 + 4 * kind), u2(a, 18 + 4 * kind));
+            if n == 0 { continue; }
+            if kind == 2 || u2(a, 24) == 0 { self.constants(); }
+            self.line(b"Target Reg Buffer  Source Reg Component");
+            self.line(b"---------- ------- ---------- ---------");
+            for i in 0..n {
+                let e = at + 8 * i;
+                self.t(b"// ");
+                self.reg(&[letter as u8], u2(a, e + 6), 10);
+                self.reg(b"cb", u2(a, e), 7);
+                self.number(u2(a, e + 2), 10);
+                self.t(b" ");
+                self.number(u2(a, e + 4), 9);
+                self.t(b"\n");
+            }
+            self.line(b"");
+        }
+        let (n, at) = (u2(a, 16), u2(a, 18));
+        if n != 0 {
+            if u2(a, 20) == 0 && u2(a, 24) == 0 { self.constants(); }
+            self.line(b"Target Reg Buffer  Start Reg # of Regs        Data Conversion");
+            self.line(b"---------- ------- --------- --------- ----------------------");
+            for i in 0..n {
+                let e = at + 12 * i;
+                self.t(b"// ");
+                self.reg(b"c", u2(a, e + 6), 10);
+                self.reg(b"cb", u2(a, e), 7);
+                self.number(u2(a, e + 2), 9);
+                self.t(b" ");
+                self.number(u2(a, e + 4), 9);
+                self.t(b"  (");
+                let c = u4(a, e + 8);
+                for k in 0..4 {
+                    if k != 0 { self.t(b","); }
+                    let v = c >> (8 * k) as u32 & 0xFF;
+                    self.word(if v < 4 { DATA[v as usize] } else { b"UNKN" }, 4);
+                }
+                self.t(b")\n");
+            }
+            self.line(b"");
+        }
+        let (n, at) = (u2(a, 32), u2(a, 34));
+        if n != 0 {
+            self.line(b"");
+            self.line(b"Runtime generated constant mappings:");
+            self.line(b"");
+            self.line(b"Target Reg                               Constant Description");
+            self.line(b"---------- --------------------------------------------------");
+            for i in 0..n {
+                self.t(b"// ");
+                self.reg(b"c", u2(a, at + 4 * i + 2), 10);
+                let k = u2(a, at + 4 * i);
+                self.word(if k == 0 { b"Vertex Shader position offset" } else if k == 1 { b"Instance ID" } else { b"Unknown Value" }, 50);
+                self.t(b"\n");
+            }
+            self.line(b"");
+        }
+        let (n, at) = (u2(a, 28), u2(a, 30));
+        if n != 0 {
+            self.line(b"");
+            self.line(b"Sampler/Resource to DX9 shader sampler mappings:");
+            self.line(b"");
+            self.line(b"Target Sampler Source Sampler  Source Resource");
+            self.line(b"-------------- --------------- ----------------");
+            for i in 0..n {
+                let v = u4(a, at + 4 * i);
+                self.t(b"// ");
+                self.reg(b"s", v >> 16 & 0xFF, 14);
+                self.reg(b"s", v >> 8 & 0xFF, 15);
+                self.reg(b"t", v & 0xFF, 16);
+                self.t(b"\n");
+            }
+            self.line(b"");
+        }
+        self.off();
+        self.on(GRAY);
+        self.line(b"");
+        self.line(title);
+        self.line(b"");
+        let (long, at) = (u4(a, 8), u4(a, 12));
+        if at < a.size { self.old(Bytes { at: a.at + at, size: least(long, a.size - at) }); }
+    }
+    fn constants(&mut self) { self.line(b""); self.line(b"Constant buffer to DX9 shader constant mappings:"); self.line(b""); }
+    fn reg(&mut self, letter: &[u8], n: u64, width: u64) { let f = self.b.size; self.t(letter); self.n(n); self.left(f, width); self.t(b" "); }
+
+    /// The whole text of a container. False if it has no code that can be read.
+    pub fn container(&mut self, at: u64, size: u64) -> bool {
+        let (_, code) = either(at, size, SHEX, SHDR, 0);
+        if code.at == 0 { return false; }
+        let (r, stat) = (part(at, size, RDEF), part(at, size, STAT));
+        let (input, i) = either(at, size, ISGN, ISG1, 0);
+        let (output, o) = either(at, size, OSGN, OSG5, OSG1);
+        let (patch, p) = either(at, size, PCSG, PSG1, 0);
+        let ty = u4(code, 0) >> 16;
+        if self.color() { self.t(b"<pre><body bgcolor=\"#000000\">"); }
+        self.on(GRAY);
+        let told = i.at != 0 && o.at != 0 && !crate::d3dreflect::unlike(r, stat) && self.flags & ONLY_CODE == 0;
+        if told {
+            self.t(b"//\n// Generated by ");
+            if r.at != 0 { self.bytes(text_at(r, u4(r, 24))); } else { self.t(WRITER); }
+            self.t(b"\n//\n");
+            let c = self.comments;
+            self.bytes(c);
+            if r.at != 0 { self.t(b"//\n"); }
+            self.notes(part(at, size, SFI0), code);
+            if r.at != 0 { self.buffers(r); self.bindings(r); }
+            if p.at != 0 { self.signature(patch, p, b"Patch Constant", ty == 4, false); }
+            self.signature(input, i, b"Input", true, ty == 0);
+            self.signature(output, o, b"Output", false, ty == 0);
+            if u4(stat, 112) != 0 { self.line(b"Pixel Shader runs at sample frequency"); self.line(b""); }
+            if (ty == 3 || ty == 4) && (u4(stat, 120) | u4(stat, 124) | u4(stat, 128) | u4(stat, 132)) != 0 { self.patches(stat, ty == 3); }
+            let a = part(at, size, AON9);
+            if a.at != 0 { self.level_nine(a, b"Level9 shader bytecode:"); }
+            let a = part(at, size, XNAP);
+            if a.at != 0 { self.level_nine(a, b"XNA Prepass shader bytecode:"); }
+            let a = part(at, size, XNAS);
+            if a.at != 0 { self.level_nine(a, b"XNA shader bytecode:"); }
+        }
+        self.off();
+        self.on(PALE);
+        if !self.code(code) { return false; }
+        self.off();
+        if told {
+            self.on(GRAY);
+            self.t(b"// Approximately ");
+            self.n(u4(stat, 0));
+            self.t(b" instruction slots used\n");
+            self.off();
+        }
+        if self.color() { self.t(b"</pre>"); }
+        true
+    }
+    fn notes(&mut self, flags: Bytes, code: Bytes) {
+        let bits = crate::d3dreflect::needs(flags, code);
+        if bits == 0 { return; }
+        self.line(b"Note: shader requires additional functionality:");
+        for i in 0..14 { if bits >> i & 1 != 0 { self.t(b"//       "); self.t(NOTES[i as usize]); self.t(b"\n"); } }
+        self.line(b"");
+        self.line(b"");
+    }
+    fn patches(&mut self, stat: Bytes, hull: bool) {
+        self.line(b"Tessellation Domain   # of control points");
+        self.line(b"-------------------- --------------------");
+        self.t(b"// ");
+        self.of(&DOMAINS, u4(stat, 132), 20);
+        self.t(b" ");
+        self.number(u4(stat, 120), 20);
+        self.t(b"\n");
+        self.line(b"");
+        if !hull { return; }
+        self.line(b"Tessellation Output Primitive  Partitioning Type ");
+        self.line(b"------------------------------ ------------------");
+        self.t(b"// ");
+        self.of(&PRIMITIVES, u4(stat, 124), 30);
+        self.t(b" ");
+        self.of(&PARTITIONS, u4(stat, 128), 18);
+        self.t(b"\n");
+        self.line(b"");
+    }
+}
+
+// Direct3D 9's bytecode.
+
+const OLD: [&[u8]; 97] = [
+    b"nop", b"mov", b"add", b"sub", b"mad", b"mul", b"rcp", b"rsq", b"dp3", b"dp4", b"min", b"max", b"slt", b"sge", b"exp",
+    b"log", b"lit", b"dst", b"lrp", b"frc", b"m4x4", b"m4x3", b"m3x4", b"m3x3", b"m3x2", b"call", b"callnz", b"loop", b"ret",
+    b"endloop", b"label", b"dcl", b"pow", b"crs", b"sgn", b"abs", b"nrm", b"sincos", b"rep", b"endrep", b"if", b"if", b"else",
+    b"endif", b"break", b"break", b"mova", b"defb", b"defi", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"",
+    b"", b"texcrd", b"texkill", b"texld", b"texbem", b"texbeml", b"texreg2ar", b"texreg2gb", b"texm3x2pad", b"texm3x2tex",
+    b"texm3x3pad", b"texm3x3tex", b"reserved0", b"texm3x3spec", b"texm3x3vspec", b"expp", b"logp", b"cnd", b"def",
+    b"texreg2rgb", b"texdp3tex", b"texm3x2depth", b"texdp3", b"texm3x3", b"texdepth", b"cmp", b"bem", b"dp2add", b"dsx",
+    b"dsy", b"texldd", b"setp", b"texldl", b"break",
+];
+/// How many arithmetic slots each takes from model 2 on, and how many for textures.
+const SLOTS: &[u8] = b"0111111111111111111143432233120032313832331113100000000000000000010000000000001110000001122222103";
+const TEXTURES: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000000101111111110110000111110000001020";
+const USAGES: [&[u8]; 15] = [
+    b"position", b"blendweight", b"blendindices", b"normal", b"psize", b"texcoord", b"tangent", b"binormal", b"tessfactor",
+    b"positiont", b"color", b"fog", b"depth", b"sample", b"unknown",
+];
+const COMPARES: [&[u8]; 8] = [b"", b"_gt", b"_eq", b"_ge", b"_lt", b"_ne", b"_le", b""];
+const SHIFTS: [&[u8]; 16] = [b"", b"_x2", b"_x4", b"_x8", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"_d8", b"_d4", b"_d2"];
+
+impl<'a, S: Sys> Dis<'a, S> {
+    fn plain(&mut self, name: Bytes, many: u64) { self.bytes(name); if many > 1 { self.t(b"["); self.n(many); self.t(b"]"); } self.t(b";\n"); }
+    /// A constant's or a member's type and name, of a constant table.
+    fn parameter(&mut self, c: Bytes, name: Bytes, ty: u64, deep: u64) {
+        let class = u2(c, ty);
+        self.margin(deep);
+        if class != 5 || deep > 32 {
+            self.kind(class, u2(c, ty + 2), u2(c, ty + 4), u2(c, ty + 6), NOTHING, true);
+            self.t(b" ");
+        } else {
+            self.t(b"struct\n");
+            self.margin(deep);
+            self.t(b"{\n");
+            let (n, at) = (u2(c, ty + 10), u4(c, ty + 12));
+            for i in 0..n {
+                let (m, k) = (at + 8 * i, u4(c, at + 8 * i + 4));
+                if m >= c.size { break; }
+                if i != 0 && (u2(c, k) == 5 || u2(c, u4(c, m - 4)) == 5) { self.margin(deep + 1); self.t(b"\n"); }
+                self.parameter(c, text_at(c, u4(c, m)), k, deep + 1);
+            }
+            self.line(b"");
+            self.margin(deep);
+            self.t(b"} ");
+        }
+        self.plain(name, u2(c, ty + 8));
+    }
+    /// The constant table: what each constant is, and in which registers.
+    fn table(&mut self, c: Bytes) {
+        self.t(b"//\n// Generated by ");
+        self.bytes(text_at(c, u4(c, 4)));
+        self.t(b"\n");
+        let own = self.comments;
+        self.bytes(own);
+        let (n, at) = (least(u4(c, 12), c.size / 20), u4(c, 16));
+        if n == 0 { return; }
+        self.line(b"");
+        self.line(b"Parameters:");
+        self.line(b"");
+        let mut before = 9u64;
+        let mut wide = 12u64;
+        for i in 0..n {
+            let e = at + 20 * i;
+            let name = text_at(c, u4(c, e));
+            wide = most(wide, name.size);
+            let mut again = false;
+            for k in 0..i {
+                let o = text_at(c, u4(c, at + 20 * k));
+                if o.size == name.size && crate::own::same(o.at, name.at, name.size) { again = true; break; }
+            }
+            if again { continue; }
+            let class = u2(c, u4(c, e + 12));
+            if before != 9 && (class == 5 || before == 5) { self.margin(0); self.t(b"\n"); }
+            before = class;
+            self.parameter(c, name, u4(c, e + 12), 0);
+        }
+        self.line(b"");
+        self.line(b"");
+        self.line(b"Registers:");
+        self.line(b"");
+        self.margin(0);
+        let mut f = self.b.size;
+        self.t(b"Name");
+        self.left(f, wide);
+        self.t(b" Reg   Size\n");
+        self.margin(0);
+        for _ in 0..wide { self.t(b"-"); }
+        self.t(b" ----- ----\n");
+        // By set and register, and as they come where these are the same.
+        let done = scratch(self.b.s, n + 1);
+        fill(done, 0, n + 1);
+        for _ in 0..n {
+            let (e, key) = next_constant(c, done);
+            self.margin(0);
+            f = self.b.size;
+            self.bytes(text_at(c, u4(c, e)));
+            self.left(f, wide);
+            self.t(b" ");
+            f = self.b.size;
+            self.t(match key >> 16 { 0 => b"b" as &[u8], 1 => b"i", 2 => b"c", 3 => b"s", _ => b"x" });
+            self.n(key & 0xFFFF);
+            self.left(f, 5);
+            self.t(b" ");
+            self.number(u2(c, e + 8), 4);
+            self.t(b"\n");
+        }
+        self.line(b"");
+        if self.flags & DEFAULTS != 0 { self.defaults(c); }
+        self.t(b"\n");
+    }
+    fn defaults(&mut self, c: Bytes) {
+        let n = least(u4(c, 12), c.size / 20);
+        let done = scratch(self.b.s, n + 1);
+        fill(done, 0, n + 1);
+        let mut any = false;
+        for _ in 0..n {
+            let (e, key) = next_constant(c, done);
+            let (d, set) = (u4(c, e + 16), key >> 16);
+            if d == 0 || set > 2 { continue; }
+            if !any { self.line(b""); self.line(b"Default values:"); self.line(b""); any = true; }
+            self.margin(0);
+            self.bytes(text_at(c, u4(c, e)));
+            self.t(b"\n");
+            for i in 0..u2(c, e + 8) {
+                self.margin(0);
+                self.gap(2);
+                let f = self.b.size;
+                self.t(match set { 0 => b"b" as &[u8], 1 => b"i", _ => b"c" });
+                self.n((key & 0xFFFF) + i);
+                self.left(f, 5);
+                if set == 0 { self.t(if u4(c, d + 4 * i) != 0 { b"= true;\n" } else { b"= false;\n" }); continue; }
+                self.t(b"= { ");
+                for k in 0..4 {
+                    if k != 0 { self.t(b", "); }
+                    let v = u4(c, d + 16 * i + 4 * k);
+                    if set == 1 { self.z(v); } else { self.real(v, false, 6); }
+                }
+                self.t(b" };\n");
+            }
+            self.line(b"");
+        }
+    }
+    /// A register's name, from a token.
+    fn register(&mut self, w: u64, pixel: bool, major: u64) {
+        let (ty, n) = (w >> 28 & 7 | (w >> 11 & 3) << 3, w & 0x7FF);
+        let name: &[u8] = match ty {
+            0 => b"r", 1 => b"v", 2 | 11 | 12 | 13 => b"c", 3 => if pixel { b"t" } else { b"a" },
+            4 => { self.t(match n { 0 => b"oPos" as &[u8], 1 => b"oFog", 2 => b"oPts", _ => b"oX" }); if n > 2 { self.n(n); } return; }
+            5 => b"oD", 6 => if major > 2 { b"o" } else { b"oT" }, 7 => b"i", 8 => b"oC", 9 => { self.t(b"oDepth"); return; }
+            10 => b"s", 14 => b"b", 15 => { self.t(b"aL"); return; }
+            17 => { if n < 2 { self.t(if n == 0 { b"vPos" } else { b"vFace" }); return; } b"m" }
+            18 => b"l", 19 => b"p", _ => b"x",
+        };
+        self.t(name);
+        self.n(if ty >= 11 && ty <= 13 { n + 2048 * (ty - 10) } else { n });
+    }
+    fn swizzle(&mut self, w: u64) {
+        let v = w >> 16 & 0xFF;
+        if v == 0xE4 { return; }
+        self.t(b".");
+        let same = v == (v & 3) * 0x55;
+        for i in 0..(if same { 1 } else { 4u64 }) { self.b.byte(letter(v >> (2 * i) as u32 & 3)); }
+    }
+    /// What a register is relative to.
+    fn relative(&mut self, w: u64, pixel: bool, major: u64) {
+        if w >> 13 & 1 == 0 { return; }
+        self.t(b"[");
+        if major < 2 { self.t(if pixel { b"t0." } else { b"a0." }); self.b.byte(letter(w >> 16 & 3)); }
+        else { let r = self.next(); self.register(r, pixel, major); self.swizzle(r); }
+        self.t(b"]");
+    }
+    fn precision(&mut self, w: u64) {
+        let p = w >> 14 & 3;
+        if p == 0 { return; }
+        self.on(GRAY);
+        self.t(b" {");
+        self.t(PRECISIONS[p as usize]);
+        self.t(b"}");
+        self.off();
+    }
+    fn target(&mut self, pixel: bool, major: u64) {
+        let w = self.next();
+        self.register(w, pixel, major);
+        self.relative(w & !0x30000, pixel, major);
+        let m = w >> 16 & 15;
+        if m != 15 { self.t(b"."); for i in 0..4 { if mask_letters(m, i) { self.b.byte(letter(i)); } } }
+        self.precision(w);
+    }
+    fn source(&mut self, pixel: bool, major: u64) {
+        let w = self.next();
+        let m = w >> 24 & 15;
+        self.t(match m { 1 | 3 | 5 | 8 | 12 => b"-" as &[u8], 6 => b"1-", 13 => b"!", _ => b"" });
+        self.register(w, pixel, major);
+        self.relative(if major < 2 { w & !0x30000 } else { w }, pixel, major);
+        self.t(match m { 2 | 3 => b"_bias" as &[u8], 4 | 5 => b"_bx2", 7 | 8 => b"_x2", 9 => b"_dz", 10 => b"_dw", 11 | 12 => b"_abs", _ => b"" });
+        self.swizzle(w);
+        self.precision(w);
+    }
+    /// How long an instruction is after its own token: from model 2 on it says so.
+    fn long(&self, w: u64, major: u64, op: u64) -> u64 {
+        if major >= 2 { return w >> 24 & 15; }
+        if op == 81 || op == 48 { return 5; }
+        if op == 47 { return 2; }
+        let mut n = 0u64;
+        while u4(self.code, 4 * (self.at + n)) >> 31 != 0 { n += 1; }
+        n
+    }
+    /// The text of bytecode from its version on. False if it can't be read.
+    pub fn old(&mut self, code: Bytes) -> bool {
+        self.code = code;
+        self.at = 0;
+        self.bad = false;
+        let version = self.next();
+        let (pixel, major, minor) = (version >> 16 == 0xFFFF, version >> 8 & 0xFF, version & 0xFF);
+        if version >> 16 != 0xFFFF && version >> 16 != 0xFFFE { return false; }
+        self.on(GRAY);
+        // The constant table is in a comment before the code.
+        let mut i = 1u64;
+        while self.flags & ONLY_CODE == 0 && u4(code, 4 * i) & 0x8000FFFF == 0xFFFE {
+            let n = u4(code, 4 * i) >> 16 & 0x7FFF;
+            if u4(code, 4 * i + 4) == tag(b"CTAB") && n > 7 && 4 * (i + 1 + n) <= code.size {
+                self.table(Bytes { at: code.at + 4 * i + 8, size: 4 * n - 4 });
+                break;
+            }
+            i += 1 + n;
+        }
+        self.off();
+        self.on(GOLD);
+        self.t(if pixel { b"    ps_" } else { b"    vs_" });
+        self.n(major);
+        self.t(b"_");
+        if minor == 0xFF { self.t(b"sw"); } else if major == 2 && minor == 1 { self.t(b"x"); } else { self.n(minor); }
+        self.t(b"\n");
+        let (mut deep, mut sums, mut textures) = (0u64, 0u64, 0u64);
+        loop {
+            if 4 * self.at >= self.code.size { return false; }
+            let from = self.at;
+            let w = self.next();
+            let op = w & 0xFFFF;
+            if op == 0xFFFF { break; }
+            if op == 0xFFFE { self.at += w >> 16 & 0x7FFF; continue; }
+            if op != 0xFFFD && (op > 96 || OLD[op as usize].len() == 0) { return false; }
+            let end = self.at + if op == 0xFFFD { 0 } else { self.long(w, major, op) };
+            let declares = op == 31 || op == 81 || op == 47 || op == 48;
+            let joined = w >> 30 & 1 != 0 && op != 0xFFFD;
+            self.numbered(if declares || joined { None } else { Some(sums) });
+            self.place(from);
+            if (op == 29 || op == 39 || op == 42 || op == 43) && deep > 0 { deep -= 1; }
+            self.gap(2 * deep);
+            if joined { self.paint(PALE, b"  + "); } else { self.gap(4); }
+            let first = self.at;
+            // The predicate comes after the destination, and is written first.
+            let predicated = w >> 28 & 1 != 0 && op != 0xFFFD && first < end;
+            if predicated {
+                self.at = first + 1;
+                if major >= 2 && u4(code, 4 * first) >> 13 & 1 != 0 { self.at += 1; }
+                self.t(b"(");
+                self.source(pixel, major);
+                self.t(b") ");
+                self.at = first;
+            }
+            if op == 0xFFFD { self.t(b"phase"); } else { self.opcode(op, w, pixel, major, minor, first < end); }
+            let bare = op == 0 || (op >= 25 && op <= 30) || (op >= 38 && op <= 45);
+            let mut k = 0u64;
+            if op == 31 { self.at += 1; }
+            while self.at < end {
+                if k == 0 && bare { self.on(PALE); self.t(b" "); } else { if k == 0 { self.t(b" "); } self.on(PALE); }
+                if k != 0 { self.t(b", "); }
+                if k > 0 && (op == 81 || op == 48 || op == 47) {
+                    self.off();
+                    let v = self.next();
+                    self.on(TEAL);
+                    if op == 47 { self.t(if v != 0 { b"true" } else { b"false" }); }
+                    else if op == 48 { self.z(v); }
+                    else if self.flags & HEX != 0 { self.x(v); }
+                    else { self.real(v, false, 9); }
+                } else if k == 0 && !bare {
+                    self.target(pixel, major);
+                    if predicated { self.at += if u4(code, 4 * self.at) >> 13 & 1 != 0 && major >= 2 { 2 } else { 1 }; }
+                } else { self.source(pixel, major); }
+                self.off();
+                k += 1;
+            }
+            if self.flags & 0x10 == 0 { self.paint(GRAY, b""); }
+            self.t(b"\n");
+            self.at = end;
+            if op == 27 || op == 38 || (op >= 40 && op <= 42) { deep += 1; }
+            if op == 0xFFFD { continue; }
+            let (mut a, t) = ((SLOTS[op as usize] - 48) as u64, (TEXTURES[op as usize] - 48) as u64);
+            if pixel && major < 2 { a = least(a, 1); }
+            if !pixel && major < 2 { if op == 14 || op == 15 { a = 10; } else if op == 19 { a = 3; } }
+            if predicated && (major > 1 || !pixel) { a += 1; }
+            // One that is issued with the instruction before takes a slot less, of those that aren't for textures.
+            sums = if joined && sums != 0 { sums + a - 1 } else { sums + a };
+            textures += t;
+        }
+        self.t(b"\n");
+        self.off();
+        self.on(GRAY);
+        self.t(b"// approximately ");
+        self.n(sums + textures);
+        self.t(if sums + textures == 1 { b" instruction slot used" } else { b" instruction slots used" });
+        if textures > 0 { self.t(b" ("); self.n(textures); self.t(b" texture, "); self.n(sums); self.t(b" arithmetic)"); }
+        self.t(b"\n");
+        self.off();
+        true
+    }
+    /// An instruction's name, with what its token and its destination add to it.
+    fn opcode(&mut self, op: u64, w: u64, pixel: bool, major: u64, minor: u64, any: bool) {
+        let control = w >> 16 & 0xFF;
+        if op == 64 && major == 1 && minor < 4 { self.t(b"texcoord"); }
+        else if op == 66 && major == 1 && minor < 4 { self.t(b"tex"); }
+        else { self.t(OLD[op as usize]); }
+        if op == 66 && (major > 1 || minor == 4) { if control == 1 { self.t(b"p"); } else if control == 2 { self.t(b"b"); } }
+        if op == 41 || op == 45 || op == 94 { self.t(COMPARES[if control < 8 { control as usize } else { 0 }]); }
+        let bare = op == 0 || (op >= 25 && op <= 30) || (op >= 38 && op <= 45);
+        if !any || bare { return; }
+        let mut to = self.peek();
+        if op == 31 {
+            to = u4(self.code, 4 * self.at + 4);
+            let d = self.peek();
+            let (usage, index, shape) = (d & 31, d >> 16 & 15, d >> 27 & 15);
+            if to >> 28 & 7 | (to >> 11 & 3) << 3 == 10 && shape != 0 {
+                self.t(match shape { 2 => b"_2d" as &[u8], 3 => b"_cube", 4 => b"_volume", _ => b"_unknown" });
+            } else if !pixel || usage != 0 || index != 0 {
+                self.t(b"_");
+                self.t(USAGES[least(usage, 14) as usize]);
+                if index != 0 { self.n(index); }
+            }
+        }
+        self.t(SHIFTS[(to >> 24 & 15) as usize]);
+        if to >> 20 & 1 != 0 { self.t(b"_sat"); }
+        if to >> 21 & 1 != 0 { self.t(b"_pp"); }
+        if to >> 22 & 1 != 0 { self.t(b"_centroid"); }
+    }
+    /// The whole text of bytecode.
+    pub fn bytecode(&mut self, code: Bytes) -> bool {
+        if self.color() { self.t(b"<pre><body bgcolor=\"#000000\">"); }
+        let good = self.old(code);
+        if self.color() { self.t(b"</pre>"); }
+        good
+    }
+}

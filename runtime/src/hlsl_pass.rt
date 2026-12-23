@@ -1,0 +1,859 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Between what a shader does and its code: what nobody needs goes away, signs and sums go into the instructions that take
+//! them, values that are needed together are put into one register, and all get registers.
+
+use crate::hlsl_base::*;
+use crate::hlsl_code::*;
+use crate::hlsl_entry::*;
+use crate::hlsl_eval::*;
+use crate::hlsl_tree::*;
+use crate::state::*;
+
+/// Whether each result comes from one of each operand.
+pub fn is_single(op: u64) -> bool { op <= LAST_SINGLE }
+/// Whether an instruction begins or ends a way through the code.
+pub fn is_way(op: u64) -> bool { op >= IF && op <= ENDSWITCH || op == PHASE }
+fn takes_signs(op: u64) -> bool { op >= ADD && op <= FTOU || op == FTOH || op == DOT || op == MOVE || op >= DDX && op <= DDY_FINE || op == OUTPUT || op == SELECT || op == CMP || op == IF || op == DISCARD }
+fn takes_minus(op: u64) -> bool { op == IADD || op == IMUL || op == IMAD || op == IMIN || op == IMAX || op >= ILT && op <= INE || op == ITOF }
+fn may_saturate(op: u64) -> bool { op >= ADD && op <= COS || op == DOT || op == ITOF || op == UTOF || op == MOVE || op == SELECT }
+
+fn minus_of(v: u64) -> u64 { (0x100000000 - (v & 0xFFFFFFFF)) & 0xFFFFFFFF }
+
+/// Where the results are when all is done: `place` has for each ref its register, times 4, and component; `code` the
+/// instructions in order.
+pub struct Placed { pub place: u64, pub code: List, pub registers: u64, pub outputs: u64 }
+
+pub struct Pass {
+    /// What stands for a result now, one more; 0 for itself.
+    instead: u64,
+    uses: u64,
+    /// The new order.
+    out: List,
+    /// Lists that were gathered in this stretch of code: what they were, how many, and what they are.
+    have: List,
+    /// Of each instruction: its group, the next in it, and of each result which of four it is.
+    group: u64,
+    next: u64,
+    slot: u64,
+    /// Of each of a group's four: when it is needed, a list of stretches; and whether its four can't be exchanged.
+    when: u64,
+    fixed: u64,
+    count: u64,
+}
+
+const NONE: u64 = 0xFFFFFFFF;
+
+/// A stretch of time: from, to, and the next.
+fn meets(a: u64, b: u64) -> bool {
+    let (mut p, mut q) = (a, b);
+    while p != 0 && q != 0 { if g(p, 1) < g(q, 0) { p = g(p, 2); } else if g(q, 1) < g(p, 0) { q = g(q, 2); } else { return true; } }
+    false
+}
+fn both(a: u64, b: u64) -> u64 {
+    let (mut p, mut q) = (a, b);
+    let mut first = 0u64;
+    let mut last = 0u64;
+    while p != 0 || q != 0 {
+        let n = if q == 0 || p != 0 && g(p, 0) < g(q, 0) { let n = p; p = g(p, 2); n } else { let n = q; q = g(q, 2); n };
+        if last == 0 { first = n; } else { put(last, 2, n); }
+        last = n;
+    }
+    if last != 0 { put(last, 2, 0); }
+    first
+}
+
+impl Hl {
+    fn counted(&self, i: u64, k: u64) -> u64 { (g(i, I_COUNTS) >> (4 * k) as u32) & 15 }
+    /// Whether a value is read where it is: a number, an input, a constant whose place is known.
+    pub fn stays(&self, r: u64) -> bool { let i = self.x.at(r); let op = g(i, I_OP); op == NUMBER || op == THING || (op == INCOMING || op == CONSTANT && g(g(i, I_X), B_TEXTURE) == 0 || op == IMMEDIATE) && g(i, I_COUNTS) == 0 }
+
+    pub fn tidied(&mut self) -> Placed {
+        let n = 4 * self.x.all.count;
+        let mut p = Pass { instead: self.a.words(n), uses: self.a.words(n), out: List::new(8), have: List::new(24), group: 0, next: 0, slot: 0, when: 0, fixed: 0, count: 0 };
+        self.settle(&mut p);
+        self.needed(&mut p);
+        self.folded(&mut p);
+        self.needed(&mut p);
+        self.lowered(&mut p);
+        self.x.order = p.out;
+        self.registers(&mut p)
+    }
+
+    fn now(&self, p: &Pass, r: u64) -> u64 { let mut r = r; loop { let i = g(p.instead, r); if i == 0 { return r; } r = i - 1; } }
+    /// A choice between ways that all bring the same is that. All operands are then what they stand for.
+    fn settle(&mut self, p: &mut Pass) {
+        loop {
+            let mut more = false;
+            let mut k = 0u64;
+            while k < self.x.order.count {
+                let n = self.x.order.get(k);
+                k += 1;
+                let i = self.x.all.get(n);
+                if g(i, I_OP) != PHI { continue; }
+                let mut c = 0u64;
+                while c < g(i, I_N) {
+                    let me = n << 2 | c;
+                    c += 1;
+                    if g(p.instead, me) != 0 { continue; }
+                    let (mut v, mut same) = (UNKNOWN, true);
+                    let mut w = 0u64;
+                    while w < g(i, I_Y) { let t = self.now(p, g(g(g(i, I_Z), w), me & 3)); if t != UNKNOWN && t != me { if v == UNKNOWN { v = t; } else if v != t { same = false; break; } } w += 1; }
+                    if same { put(p.instead, me, v + 1); more = true; }
+                }
+            }
+            if !more { break; }
+        }
+        let mut k = 0u64;
+        while k < self.x.order.count {
+            let i = self.x.all.get(self.x.order.get(k));
+            k += 1;
+            let mut a = 0u64;
+            while a < 6 { let l = g(i, I_A + a); let c = self.counted(i, a); let mut j = 0u64; while j < c { let r = self.now(p, g(l, j)); put(l, j, r); j += 1; } a += 1; }
+            if g(i, I_OP) == PHI { let mut w = 0u64; while w < g(i, I_Y) { let l = g(g(i, I_Z), w); let mut j = 0u64; while j < g(i, I_N) { let r = self.now(p, g(l, j)); put(l, j, r); j += 1; } w += 1; } }
+        }
+        // What an object's place in its array is computed from.
+        k = 0;
+        while k < self.x.all.count { let i = self.x.all.get(k); k += 1; if g(i, I_OP) == THING && g(i, I_COUNTS) != 0 { let r = self.now(p, g(g(i, I_A), 0)); put(g(i, I_A), 0, r); } }
+    }
+
+    /// Which results are used, and how often.
+    fn needed(&mut self, p: &mut Pass) {
+        let mut k = 0u64;
+        while k < self.x.all.count { put(self.x.all.get(k), I_USED, 0); k += 1; }
+        crate::own::fill(p.uses, 0, 32 * self.x.all.count);
+        let mut work = List::new(8);
+        k = 0;
+        while k < self.x.order.count {
+            let n = self.x.order.get(k);
+            k += 1;
+            let i = self.x.all.get(n);
+            let op = g(i, I_OP);
+            if op == STORE_ARRAY && g(g(i, I_X), H_USED) == 0 { put(i, I_OP, GONE); continue; }
+            if op == EFFECT && g(i, I_N) != 0 { put(i, I_USED, 1); }
+            if op == OUTPUT || op == EFFECT || op == STORE_ARRAY || op == DISCARD || op == IF || op == SWITCH { self.all_needed(p, i, &mut work); }
+        }
+        let mut at = 0u64;
+        while at < work.count {
+            let (r, first) = (work.get(at) >> 1, work.get(at) & 1 != 0);
+            at += 1;
+            let i = self.x.at(r);
+            let op = g(i, I_OP);
+            if op == PHI { let mut w = 0u64; while w < g(i, I_Y) { self.need(p, g(g(g(i, I_Z), w), r & 3), &mut work); w += 1; } }
+            else if is_single(op) { let mut a = 0u64; while a < 6 { if g(i, I_A + a) != 0 { self.need(p, g(g(i, I_A + a), r & 3), &mut work); } a += 1; } }
+            else if first { self.all_needed(p, i, &mut work); }
+        }
+    }
+    fn all_needed(&mut self, p: &mut Pass, i: u64, work: &mut List) { let mut a = 0u64; while a < 6 { let c = self.counted(i, a); let mut j = 0u64; while j < c { self.need(p, g(g(i, I_A + a), j), work); j += 1; } a += 1; } }
+    fn need(&mut self, p: &mut Pass, r: u64, work: &mut List) {
+        if r == UNKNOWN { return; }
+        put(p.uses, r, g(p.uses, r) + 1);
+        let i = self.x.at(r);
+        // Both words of a double.
+        let bit = if g(i, I_OP) == WIDE { (1u64 << g(i, I_N) as u32) - 1 } else { 1u64 << (r & 3) as u32 };
+        if g(i, I_USED) & bit != 0 { return; }
+        // With whether it is the first of them.
+        let first = if g(i, I_USED) == 0 { 1 } else { 0 };
+        // A sample of shader model 2 fills its register.
+        let bit = if g(i, I_OP) == FETCH && self.model < 30 { 15 } else { bit };
+        put(i, I_USED, g(i, I_USED) | bit);
+        work.add(&mut self.a, r << 1 | first);
+    }
+    /// Whether an instruction's results all go to nothing but one use each.
+    fn only_once(&self, p: &Pass, n: u64) -> bool { let i = self.x.all.get(n); let mut c = 0u64; while c < g(i, I_N) { if g(i, I_USED) >> c as u32 & 1 != 0 && g(p.uses, n << 2 | c) != 1 { return false; } c += 1; } true }
+    /// Which of an operand's places count.
+    fn counts(&self, i: u64, j: u64) -> bool { !is_single(g(i, I_OP)) || g(i, I_USED) >> j as u32 & 1 != 0 }
+
+    fn folded(&mut self, p: &mut Pass) {
+        let mut k = 0u64;
+        while k < self.x.order.count {
+            let n = self.x.order.get(k);
+            k += 1;
+            let i = self.x.all.get(n);
+            let op = g(i, I_OP);
+            if op <= WIDE && g(i, I_USED) == 0 { continue; }
+            if op == SELECT { self.signs(i, 1, true); self.signs(i, 2, true); }
+            else if takes_signs(op) || takes_minus(op) { let mut a = 0u64; while a < 3 { if g(i, I_A + a) != 0 { self.signs(i, a, takes_signs(op)); } a += 1; } }
+            if op == ADD && g(i, I_MARKS) & EXACT == 0 { self.summed(p, n, MUL, MAD); }
+            if op == IADD && !self.x.old { self.summed(p, n, IMUL, IMAD); }
+            if op == SAT { self.saturated(p, n); }
+        }
+    }
+    /// Takes the signs of an operand into the instruction, if all of its numbers have the same.
+    fn signs(&mut self, i: u64, a: u64, real: bool) {
+        loop {
+            let l = g(i, I_A + a);
+            let c = self.counted(i, a);
+            let mut what = 0u64;
+            let mut good = true;
+            let mut j = 0u64;
+            while j < c {
+                if self.counts(i, j) {
+                    let r = g(l, j);
+                    let op = self.x.op(r);
+                    if op == NEG && real || op == ABS && real || op == INEG && !real { if what == 0 { what = op; } else if what != op { good = false; } } else if op != NUMBER || r == UNKNOWN { good = false; }
+                }
+                j += 1;
+            }
+            if !good || what == 0 { return; }
+            // Before shader model 3 no operand is taken by its size.
+            if what == ABS && self.model < 30 { return; }
+            // The marks that those instructions have on what they take, which are the same for all, and then what they do.
+            let (minus, size) = (1u64 << a as u32, 0x100u64 << a as u32);
+            let mut own = NONE;
+            j = 0;
+            while j < c { if self.counts(i, j) && self.x.op(g(l, j)) == what { let m = g(self.x.at(g(l, j)), I_MARKS); if own == NONE { own = m; } else if own != m { return; } } j += 1; }
+            if own & !0x101 != 0 { return; }
+            let (mut m, mut s) = if what == ABS { (0, 1) } else { (own & 1 ^ 1, own >> 8 & 1) };
+            let marks = g(i, I_MARKS);
+            let (m1, s1) = (if marks & minus != 0 { 1 } else { 0 }, if marks & size != 0 { 1 } else { 0 });
+            if s1 != 0 { m = m1; s = 1; } else { m ^= m1; }
+            let to = self.a.words(c);
+            j = 0;
+            while j < c {
+                let r = g(l, j);
+                let q = if self.x.op(r) == what { g(g(self.x.at(r), I_A), r & 3) }
+                    else if self.x.op(r) == NUMBER && self.counts(i, j) {
+                        // A number that is the same under the new marks.
+                        let v = self.x.value(r).unwrap_or(0);
+                        if !real { if s != 0 || s1 != 0 { return; } let v = if m != m1 { minus_of(v) } else { v }; self.x.number(&mut self.a, v) }
+                        else {
+                            let v = if s1 != 0 { v & 0x7FFFFFFF } else { v } ^ m1 << 31;
+                            if s != 0 && v >> 31 != m { return; }
+                            self.x.number(&mut self.a, v ^ m << 31)
+                        }
+                    } else { r };
+                put(to, j, q);
+                j += 1;
+            }
+            put(i, I_MARKS, marks & !(minus | size) | if m != 0 { minus } else { 0 } | if s != 0 { size } else { 0 });
+            put(i, I_A + a, to);
+        }
+    }
+    /// a * b + c in one, where the product is for nothing else.
+    fn summed(&mut self, p: &mut Pass, n: u64, times: u64, sum: u64) {
+        let i = self.x.all.get(n);
+        let mut a = 0u64;
+        while a < 2 {
+            let l = g(i, I_A + a);
+            let c = self.counted(i, a);
+            let mut from = NONE;
+            let mut good = g(i, I_MARKS) & (0x100 << a as u32) == 0;
+            let mut j = 0u64;
+            while j < c { if self.counts(i, j) { let m = g(l, j) >> 2; if from == NONE { from = m; } else if m != from { good = false; } } j += 1; }
+            if !good || from == NONE { a += 1; continue; }
+            let m = self.x.all.get(from);
+            if g(m, I_OP) != times || g(m, I_MARKS) & (EXACT | SATURATED) != 0 || !self.only_once(p, from) { a += 1; continue; }
+            let (u, v) = (self.a.words(c), self.a.words(c));
+            j = 0;
+            while j < c { let q = g(l, j); if q >> 2 == from { put(u, j, g(g(m, I_A), q & 3)); put(v, j, g(g(m, I_A + 1), q & 3)); } j += 1; }
+            let (own, its) = (g(i, I_MARKS), g(m, I_MARKS));
+            let other = g(i, I_A + 1 - a);
+            let sign = (its & 1) ^ (own >> a as u32 & 1);
+            let marks = own & !0xFFFF | sign | its & 0x302 | (own >> (1 - a) as u32 & 1) << 2 | (own >> (9 - a) as u32 & 1) << 10;
+            put(i, I_OP, sum);
+            put(i, I_A, u);
+            put(i, I_A + 1, v);
+            put(i, I_A + 2, other);
+            put(i, I_COUNTS, c | c << 4 | c << 8);
+            put(i, I_MARKS, marks);
+            let real = sum == MAD;
+            self.signs(i, 0, real);
+            self.signs(i, 1, real);
+            return;
+        }
+    }
+    /// Keeps a result from 0 to 1 where it is made.
+    fn saturated(&mut self, p: &mut Pass, n: u64) {
+        let i = self.x.all.get(n);
+        let l = g(i, I_A);
+        let c = self.counted(i, 0);
+        let mut from = NONE;
+        let mut j = 0u64;
+        while j < c { if self.counts(i, j) { let m = g(l, j) >> 2; if from == NONE { from = m; } else if m != from { return; } } j += 1; }
+        if from == NONE || g(i, I_MARKS) & 0xFFFF != 0 { return; }
+        let m = self.x.all.get(from);
+        if !may_saturate(g(m, I_OP)) || !self.only_once(p, from) { return; }
+        if self.x.old && (g(m, I_OP) >= DIV && g(m, I_OP) <= COS || g(m, I_OP) == SELECT) { return; }
+        // The same numbers, in this order, from the other instruction's operands.
+        put(i, I_OP, g(m, I_OP));
+        put(i, I_MARKS, g(i, I_MARKS) & EXACT | g(m, I_MARKS) | SATURATED);
+        let mut a = 0u64;
+        while a < 6 {
+            let q = g(m, I_A + a);
+            if q == 0 { put(i, I_A + a, 0); a += 1; continue; }
+            if is_single(g(m, I_OP)) { let u = self.a.words(c); j = 0; while j < c { if g(l, j) >> 2 == from { put(u, j, g(q, g(l, j) & 3)); } j += 1; } put(i, I_A + a, u); } else { put(i, I_A + a, q); }
+            a += 1;
+        }
+        if is_single(g(m, I_OP)) { let mut s = 0u64; a = 0; while a < 6 { if g(i, I_A + a) != 0 { s |= c << (4 * a) as u32; } a += 1; } put(i, I_COUNTS, s); } else { put(i, I_COUNTS, g(m, I_COUNTS)); }
+        put(i, I_X, g(m, I_X));
+        put(i, I_Y, g(m, I_Y));
+        put(i, I_Z, g(m, I_Z));
+    }
+
+    // Values that are read together have to be in one register.
+
+    /// What a value is read from: numbers from the instruction itself.
+    fn source(&self, r: u64) -> u64 { if r == UNKNOWN { NONE } else if self.x.op(r) == NUMBER { NONE - 1 } else { r >> 2 } }
+    fn copy_of(&mut self, p: &mut Pass, to: u64, places: u64, from: u64, count: u64) {
+        let c = self.x.make(&mut self.a, COPY, 0);
+        put(self.x.all.get(c), I_X, to);
+        put(self.x.all.get(c), I_Y, places);
+        put(self.x.all.get(c), I_Z, count);
+        if from != 0 { self.x.operand(&mut self.a, c << 2, 0, from, count); }
+        p.out.add(&mut self.a, c);
+    }
+    /// Gives `count` results of `to` what is in `from`, one source after another. A place whose value isn't known is only noted.
+    fn copies(&mut self, p: &mut Pass, to: u64, places: u64, from: u64, count: u64) {
+        let mut done = 0u64;
+        let mut j = 0u64;
+        while j < count {
+            if done >> j as u32 & 1 != 0 { j += 1; continue; }
+            let s = self.source(g(from, j));
+            let l = self.a.words(4);
+            let (mut m, mut w) = (0u64, 0u64);
+            let mut q = j;
+            while q < count { if done >> q as u32 & 1 == 0 && self.source(g(from, q)) == s { put(l, m, g(from, q)); w |= g(places, q) << (2 * m) as u32; m += 1; done |= 1 << q as u32; } q += 1; }
+            self.copy_of(p, to, w, if s == NONE { 0 } else { l }, m);
+            j += 1;
+        }
+    }
+    /// An operand's numbers from one place. `real` tells that it has to be a register of its own.
+    fn together_in(&mut self, p: &mut Pass, i: u64, a: u64, must: bool, pair: bool) {
+        let c = self.counted(i, a);
+        if c == 0 { return; }
+        let l = g(i, I_A + a);
+        let mut from = NONE;
+        let mut good = true;
+        let mut j = 0u64;
+        while j < c { if self.counts(i, j) { let s = self.source(g(l, j)); if s != NONE { if from == NONE { from = s; } else if from != s { good = false; } } } j += 1; }
+        if from == NONE { if !must { return; } good = false; }
+        if good && must && (from == NONE - 1 || self.stays(from << 2)) { good = false; }
+        // A double's two words are side by side.
+        if good && pair && from != NONE - 1 { let o = g(self.x.all.get(from), I_OP); if g(l, 0) & 1 != 0 || g(l, 1) != g(l, 0) + 1 || !(o == WIDE || o == GATHER && g(self.x.all.get(from), I_X) == 1 || self.stays(from << 2)) { good = false; } }
+        if good { return; }
+        // Perhaps it was put together before.
+        let mut k = p.have.count;
+        while k > 0 {
+            k -= 1;
+            let h = p.have.record(k);
+            if g(h, 1) != (c | if pair { 16 } else { 0 }) { continue; }
+            let mut same = true;
+            j = 0;
+            while j < c { if self.counts(i, j) && g(g(h, 0), j) != g(l, j) { same = false; break; } j += 1; }
+            if same { put(i, I_A + a, g(h, 2)); return; }
+        }
+        let t = self.x.make(&mut self.a, GATHER, c);
+        if pair { put(self.x.all.get(t), I_X, 1); }
+        let (from, places, to, was) = (self.a.words(c), self.a.words(c), self.a.words(c), self.a.words(c));
+        let mut m = 0u64;
+        j = 0;
+        while j < c {
+            put(to, j, t << 2 | j);
+            put(was, j, if self.counts(i, j) { g(l, j) } else { NONE });
+            if self.counts(i, j) { let r = if g(l, j) == UNKNOWN { self.x.number(&mut self.a, 0) } else { g(l, j) }; put(from, m, r); put(places, m, j); m += 1; }
+            j += 1;
+        }
+        self.copies(p, t, places, from, m);
+        put(i, I_A + a, to);
+        let h = p.have.push(&mut self.a);
+        put(h, 0, was);
+        put(h, 1, c | if pair { 16 } else { 0 });
+        put(h, 2, to);
+    }
+    /// An instruction that writes some places of something, split by where its values are from.
+    fn split(&mut self, p: &mut Pass, n: u64) {
+        let i = self.x.all.get(n);
+        let l = g(i, I_A);
+        let c = self.counted(i, 0);
+        let mut done = 0u64;
+        let mut j = 0u64;
+        while j < c {
+            if done >> j as u32 & 1 != 0 { j += 1; continue; }
+            let s = self.source(g(l, j));
+            let m = self.x.make(&mut self.a, g(i, I_OP), 0);
+            let o = self.x.all.get(m);
+            let q = self.a.words(4);
+            let (mut k, mut e, mut w) = (j, 0u64, 0u64);
+            while k < c {
+                if done >> k as u32 & 1 == 0 && self.source(g(l, k)) == s {
+                    done |= 1 << k as u32;
+                    if s != NONE { put(q, e, g(l, k)); let at = if g(i, I_OP) == OUTPUT { g(i, I_Y) + k } else { g(i, I_Z) >> (2 * k) as u32 & 3 }; w |= at << (2 * e) as u32; e += 1; }
+                }
+                k += 1;
+            }
+            j += 1;
+            if s == NONE { continue; }
+            put(o, I_X, g(i, I_X));
+            put(o, I_Y, g(i, I_Y));
+            put(o, I_Z, w);
+            put(o, I_MARKS, g(i, I_MARKS));
+            self.x.operand(&mut self.a, m << 2, 0, q, e);
+            if g(i, I_A + 1) != 0 { self.x.operand(&mut self.a, m << 2, 1, g(i, I_A + 1), 1); }
+            p.out.add(&mut self.a, m);
+        }
+    }
+
+    fn lowered(&mut self, p: &mut Pass) {
+        let mut k = 0u64;
+        while k < self.x.order.count {
+            let n = self.x.order.get(k);
+            k += 1;
+            let i = self.x.all.get(n);
+            let op = g(i, I_OP);
+            if op == GONE || op == PHI { continue; }
+            if op == WAY { self.arrives(p, i); continue; }
+            if op <= IMMEDIATE && op != STORE_ARRAY && op != EFFECT && op != OUTPUT && (g(i, I_USED) == 0 || self.stays(n << 2)) { continue; }
+            if is_way(op) && !(op == IF || op == SWITCH) { p.have.count = 0; }
+            if op == OUTPUT && self.stage == PS && self.model < 30 {
+                // All of it from one register.
+                self.together_in(p, i, 0, false, false);
+                put(i, I_Z, 0xE4);
+                p.out.add(&mut self.a, n);
+                continue;
+            }
+            if op == OUTPUT { self.split(p, n); continue; }
+            if op == STORE_ARRAY { if g(i, I_A + 1) != 0 { self.together_in(p, i, 1, true, false); } self.split(p, n); continue; }
+            let mut a = 0u64;
+            if op == CONSTANT || op == IMMEDIATE || op == LOAD_ARRAY || op == INCOMING { while a < 2 { if g(i, I_A + a) != 0 && !(g(g(i, I_A + a), 0) == UNKNOWN) { self.together_in(p, i, a, !(op == CONSTANT && a == 1 && self.x.op(g(g(i, I_A + 1), 0)) == NUMBER), false); } a += 1; } }
+            else if op == WIDE { let two = !(g(i, I_X) == 202 || g(i, I_X) == 216 || g(i, I_X) == 217); while a < 3 { self.together_in(p, i, a, false, two); a += 1; } }
+            else if op == FETCH || op == EFFECT {
+                while a < 5 {
+                    let c = self.counted(i, a);
+                    if c != 0 {
+                        let r = g(g(i, I_A + a), 0);
+                        if self.x.op(r) == THING { let t = self.x.at(r); if g(t, I_COUNTS) != 0 && self.x.op(g(g(t, I_A), 0)) != NUMBER { self.together_in(p, t, 0, true, false); } }
+                        else if !(op == EFFECT && a == 1 && g(i, I_X) == 168) { self.together_in(p, i, a, false, false); }
+                    }
+                    a += 1;
+                }
+            } else { while a < 4 { if g(i, I_A + a) != 0 { self.together_in(p, i, a, false, false); } a += 1; } }
+            if op == IF || op == SWITCH { p.have.count = 0; }
+            p.out.add(&mut self.a, n);
+        }
+    }
+    /// At the end of a way: what the choices after it get.
+    fn arrives(&mut self, p: &mut Pass, i: u64) {
+        let (j, w) = (g(i, I_X), g(i, I_Y));
+        let count = g(j, J_PHIS_COUNT);
+        // One that is given its value before another reads it is kept elsewhere first.
+        let mut k = 0u64;
+        while k < count {
+            let r = g(g(j, J_PHIS), k);
+            k += 1;
+            let f = self.x.at(r);
+            if g(f, I_OP) != PHI || g(f, I_USED) == 0 || w >= g(f, I_Y) { continue; }
+            let l = g(g(f, I_Z), w);
+            let mut c = 0u64;
+            while c < g(f, I_N) {
+                let s = g(l, c);
+                let mut m = 0u64;
+                let mut hurt = false;
+                if g(f, I_USED) >> c as u32 & 1 != 0 && s != UNKNOWN && s != (r | c) && self.x.op(s) == PHI && g(self.x.at(s), I_X) == j { hurt = true; }
+                while hurt && m < 1 {
+                    let t = self.x.make(&mut self.a, GATHER, 1);
+                    let from = self.many_of(s, 1);
+                    self.copy_of(p, t, 0, from, 1);
+                    put(l, c, t << 2);
+                    m += 1;
+                }
+                c += 1;
+            }
+        }
+        k = 0;
+        while k < count {
+            let r = g(g(j, J_PHIS), k);
+            k += 1;
+            let f = self.x.at(r);
+            if g(f, I_OP) != PHI || g(f, I_USED) == 0 || w >= g(f, I_Y) { continue; }
+            let l = g(g(f, I_Z), w);
+            let (from, places) = (self.a.words(4), self.a.words(4));
+            let (mut c, mut m) = (0u64, 0u64);
+            while c < g(f, I_N) { if g(f, I_USED) >> c as u32 & 1 != 0 && g(l, c) != (r | c) { put(from, m, g(l, c)); put(places, m, c); m += 1; } c += 1; }
+            self.copies(p, r >> 2, places, from, m);
+        }
+    }
+
+    // Registers.
+
+    /// The refs that an instruction reads from registers, into `to`.
+    fn reads(&self, i: u64, to: &mut [u64; 64]) -> u64 {
+        let mut n = 0u64;
+        let mut a = 0u64;
+        while a < 6 {
+            let c = self.counted(i, a);
+            let l = g(i, I_A + a);
+            let mut j = 0u64;
+            while j < c {
+                if self.counts(i, j) {
+                    let r = g(l, j);
+                    if r != UNKNOWN {
+                        if self.x.op(r) == THING { let t = self.x.at(r); if g(t, I_COUNTS) != 0 { let q = g(g(t, I_A), 0); if !self.stays(q) && q != UNKNOWN { to[n as usize] = q; n += 1; } } }
+                        else if !self.stays(r) { to[n as usize] = r; n += 1; }
+                    }
+                }
+                j += 1;
+            }
+            a += 1;
+        }
+        n
+    }
+    /// The refs that it gives values.
+    fn writes(&self, n: u64, i: u64, to: &mut [u64; 4]) -> u64 {
+        let mut m = 0u64;
+        let op = g(i, I_OP);
+        if op == COPY { while m < g(i, I_Z) { to[m as usize] = g(i, I_X) << 2 | g(i, I_Y) >> (2 * m) as u32 & 3; m += 1; } return m; }
+        if op >= IF || op == OUTPUT || op == STORE_ARRAY { return 0; }
+        let mut c = 0u64;
+        while c < g(i, I_N) { if g(i, I_USED) >> c as u32 & 1 != 0 { to[m as usize] = n << 2 | c; m += 1; } c += 1; }
+        m
+    }
+    fn registers(&mut self, p: &mut Pass) -> Placed {
+        let count = self.x.order.count;
+        let all = self.x.all.count;
+        // Stretches of code: each thing that begins or ends a way is one of its own.
+        let block_of = self.a.words(count + 1);
+        let mut blocks = List::new(8 * 4);
+        let mut k = 0u64;
+        let mut open = false;
+        while k < count {
+            let op = g(self.x.all.get(self.x.order.get(k)), I_OP);
+            if is_way(op) || !open { let b = blocks.push(&mut self.a); put(b, 0, k); open = !is_way(op); }
+            put(block_of, k, blocks.count - 1);
+            put(blocks.record(blocks.count - 1), 1, k + 1);
+            k += 1;
+        }
+        let bs = blocks.count;
+        // Where each goes on: lists of a stretch and the next.
+        let goes = self.a.words(bs + 1);
+        let mut around = List::new(8 * 3);
+        let link = |a: &mut Arena, from: u64, to: u64| { let e = a.words(2); put(e, 0, to); put(e, 1, g(goes, from)); put(goes, from, e); };
+        // First the ends of what is around: of an `if` its other part and its end, of others their end.
+        let (other, ends) = (self.a.words(bs + 1), self.a.words(bs + 1));
+        let mut b = 0u64;
+        while b < bs {
+            let op = g(self.x.all.get(self.x.order.get(g(blocks.record(b), 0))), I_OP);
+            if op == IF || op == LOOP || op == SWITCH { let r = around.push(&mut self.a); put(r, 0, b); }
+            else if op == ELSE { put(other, g(around.record(around.count - 1), 0), b); }
+            else if op == ENDIF || op == ENDLOOP || op == ENDSWITCH { put(ends, g(around.record(around.count - 1), 0), b); around.count -= 1; }
+            b += 1;
+        }
+        b = 0;
+        while b < bs {
+            let op = g(self.x.all.get(self.x.order.get(g(blocks.record(b), 0))), I_OP);
+            let a = &mut self.a;
+            if op == IF { let r = around.push(a); put(r, 0, b); put(r, 1, IF); link(a, b, b + 1); let o = g(other, b); link(a, b, if o != 0 { o + 1 } else { g(ends, b) }); }
+            else if op == ELSE { link(a, b, g(ends, g(around.record(around.count - 1), 0))); }
+            else if op == LOOP { let r = around.push(a); put(r, 0, b); put(r, 1, LOOP); link(a, b, b + 1); if self.x.old { link(a, b, g(ends, b) + 1); } }
+            else if op == SWITCH { let r = around.push(a); put(r, 0, b); put(r, 1, SWITCH); }
+            else if op == ENDLOOP {
+                link(a, b, g(around.record(around.count - 1), 0));
+                around.count -= 1;
+                // Direct3D 9's loops count, and end by themselves.
+                if self.x.old { link(a, b, b + 1); }
+            }
+            else if op == BREAK || op == CONTINUE {
+                let mut r = around.count;
+                while r > 0 { r -= 1; let w = g(around.record(r), 1); if w == LOOP || op == BREAK && w == SWITCH { break; } }
+                let h = g(around.record(r), 0);
+                link(a, b, if op == BREAK { g(ends, h) + 1 } else { h });
+            } else if op == CASE || op == DEFAULT { let h = g(around.record(around.count - 1), 0); link(a, h, b); link(a, b, b + 1); if op == DEFAULT { put(other, h, 1); } }
+            else {
+                if op == ENDIF || op == ENDSWITCH { let h = g(around.record(around.count - 1), 0); if op == ENDSWITCH && g(other, h) == 0 { link(a, h, b); } around.count -= 1; }
+                if b + 1 < bs { link(a, b, b + 1); }
+            }
+            b += 1;
+        }
+        // Values that are needed outside of the stretch that makes them get a number.
+        let seen = self.a.words(4 * all);
+        let number = self.a.words(4 * all);
+        let mut wide = List::new(8);
+        let mut refs = [0u64; 64];
+        let mut outs = [0u64; 4];
+        k = 0;
+        while k < count {
+            let n = self.x.order.get(k);
+            let i = self.x.all.get(n);
+            let b = g(block_of, k) + 1;
+            let c = self.reads(i, &mut refs);
+            let mut j = 0u64;
+            while j < c { let r = refs[j as usize]; if g(seen, r) != b && g(number, r) == 0 { wide.add(&mut self.a, r); put(number, r, wide.count); } j += 1; }
+            let c = self.writes(n, i, &mut outs);
+            j = 0;
+            while j < c { let r = outs[j as usize]; if g(seen, r) != 0 && g(seen, r) != b && g(number, r) == 0 { wide.add(&mut self.a, r); put(number, r, wide.count); } put(seen, r, b); j += 1; }
+            k += 1;
+        }
+        let row = wide.count / 64 + 1;
+        let (uses, kills, ins, live) = (self.a.words(bs * row), self.a.words(bs * row), self.a.words(bs * row), self.a.words(row));
+        k = 0;
+        while k < count {
+            let n = self.x.order.get(k);
+            let i = self.x.all.get(n);
+            let b = g(block_of, k) * row;
+            let c = self.reads(i, &mut refs);
+            let mut j = 0u64;
+            while j < c { let v = g(number, refs[j as usize]); if v != 0 { let (w, m) = (b + (v - 1) / 64, 1u64 << ((v - 1) % 64) as u32); if g(kills, w) & m == 0 { put(uses, w, g(uses, w) | m); } } j += 1; }
+            let c = self.writes(n, i, &mut outs);
+            j = 0;
+            while j < c { let v = g(number, outs[j as usize]); if v != 0 { let (w, m) = (b + (v - 1) / 64, 1u64 << ((v - 1) % 64) as u32); put(kills, w, g(kills, w) | m); } j += 1; }
+            k += 1;
+        }
+        loop {
+            let mut more = false;
+            b = bs;
+            while b > 0 {
+                b -= 1;
+                let mut w = 0u64;
+                while w < row {
+                    let mut o = 0u64;
+                    let mut e = g(goes, b);
+                    while e != 0 { if g(e, 0) < bs { o |= g(ins, g(e, 0) * row + w); } e = g(e, 1); }
+                    let v = g(uses, b * row + w) | o & !g(kills, b * row + w);
+                    if v != g(ins, b * row + w) { put(ins, b * row + w, v); more = true; }
+                    w += 1;
+                }
+            }
+            if !more { break; }
+        }
+        // When each is needed. Reads are at twice their place, and writes one after.
+        p.count = all;
+        p.group = self.a.words(all);
+        p.next = self.a.words(all);
+        p.slot = self.a.words(4 * all);
+        p.when = self.a.words(4 * all);
+        p.fixed = self.a.words(all);
+        let until = self.a.words(4 * all);
+        b = bs;
+        while b > 0 {
+            b -= 1;
+            let (from, to) = (g(blocks.record(b), 0), g(blocks.record(b), 1));
+            let mut w = 0u64;
+            while w < row {
+                let mut o = 0u64;
+                let mut e = g(goes, b);
+                while e != 0 { if g(e, 0) < bs { o |= g(ins, g(e, 0) * row + w); } e = g(e, 1); }
+                put(live, w, o);
+                while o != 0 { let v = 64 * w + o.trailing_zeros() as u64; put(until, wide.get(v), 2 * to); o &= o - 1; }
+                w += 1;
+            }
+            k = to;
+            while k > from {
+                k -= 1;
+                let n = self.x.order.get(k);
+                let i = self.x.all.get(n);
+                let c = self.writes(n, i, &mut outs);
+                let mut j = 0u64;
+                while j < c { let r = outs[j as usize]; let e = most(g(until, r), 2 * k + 1); self.stretch(p, r, 2 * k + 1, e); put(until, r, 0); j += 1; }
+                let c = self.reads(i, &mut refs);
+                j = 0;
+                while j < c { let r = refs[j as usize]; if g(until, r) == 0 { put(until, r, 2 * k); } j += 1; }
+            }
+            w = 0;
+            while w < row { let mut o = g(ins, b * row + w); while o != 0 { let v = 64 * w + o.trailing_zeros() as u64; let r = wide.get(v); if g(until, r) != 0 { self.stretch(p, r, 2 * from, g(until, r)); put(until, r, 0); } o &= o - 1; } w += 1; }
+        }
+        // Every instruction's results are a group.
+        k = 0;
+        while k < all { put(p.group, k, k); let i = self.x.all.get(k); if g(i, I_OP) == WIDE || g(i, I_OP) == GATHER && g(i, I_X) == 1 { put(p.fixed, k, 1); } if g(i, I_OP) == FETCH && self.x.old { put(p.fixed, k, 5); } let mut c = 0u64; while c < 4 { put(p.slot, 4 * k + c, c); c += 1; } k += 1; }
+        // Straight to outputs where nothing else needs the value.
+        let direct = self.a.words(all);
+        self.straight(p, direct, block_of);
+        // A copy whose source isn't needed any more is none if both are in the same place: first those of choices.
+        for first in [true, false].iter() {
+            k = 0;
+            while k < count {
+                let i = self.x.all.get(self.x.order.get(k));
+                k += 1;
+                if g(i, I_OP) != COPY || g(i, I_A) == 0 || (g(self.x.all.get(g(i, I_X)), I_OP) == PHI) != *first { continue; }
+                let r = g(g(i, I_A), 0);
+                if self.stays(r) || g(direct, r >> 2) != 0 { continue; }
+                self.joined(p, i);
+            }
+        }
+        // Groups in the order of their first need.
+        let place = self.a.words(4 * all);
+        let span = (2 * count + 2) / 64 + 1;
+        let mut taken = List::new(8);
+        let mut most_used = 0u64;
+        k = 0;
+        while k < count {
+            let n = self.x.order.get(k);
+            let i = self.x.all.get(n);
+            k += 1;
+            let c = self.writes(n, i, &mut outs);
+            if c == 0 { continue; }
+            let m = outs[0] >> 2;
+            if g(direct, m) != 0 { continue; }
+            let q = g(p.group, m);
+            if g(p.fixed, q) & 2 != 0 { continue; }
+            put(p.fixed, q, g(p.fixed, q) | 2);
+            // The first register with room for all of it.
+            let mut reg = 0u64;
+            let mut to = [NONE; 4];
+            loop {
+                while taken.count <= 4 * reg + 3 { let t = self.a.words(span); taken.add(&mut self.a, t); }
+                if self.fits_in(p, q, reg, &taken, &mut to) { break; }
+                reg += 1;
+            }
+            most_used = most(most_used, reg + 1);
+            let mut s = 0u64;
+            while s < 4 {
+                if to[s as usize] != NONE { let t = taken.get(4 * reg + to[s as usize]); let mut e = g(p.when, 4 * q + s); while e != 0 { let mut x = g(e, 0); while x <= g(e, 1) { put(t, x / 64, g(t, x / 64) | 1 << (x % 64) as u32); x += 1; } e = g(e, 2); } }
+                s += 1;
+            }
+            let mut m = q;
+            loop {
+                let mut c = 0u64;
+                while c < 4 { let s = g(p.slot, 4 * m + c); if to[s as usize] != NONE { put(place, 4 * m + c, 4 * reg + to[s as usize]); } c += 1; }
+                m = g(p.next, m);
+                if m == 0 { break; }
+            }
+        }
+        Placed { place, code: self.x.order, registers: most_used, outputs: direct }
+    }
+    fn stretch(&mut self, p: &mut Pass, r: u64, from: u64, to: u64) {
+        let first = g(p.when, r);
+        // One that goes on in the next.
+        if first != 0 && g(first, 0) <= to + 1 { put(first, 0, from); put(first, 1, most(g(first, 1), to)); return; }
+        let e = self.a.words(3);
+        put(e, 0, from);
+        put(e, 1, to);
+        put(e, 2, first);
+        put(p.when, r, e);
+    }
+    fn fits_in(&self, p: &Pass, q: u64, reg: u64, taken: &List, to: &mut [u64; 4]) -> bool {
+        let free = |s: u64, c: u64| -> bool {
+            let t = taken.get(4 * reg + c);
+            let mut e = g(p.when, 4 * q + s);
+            while e != 0 {
+                let (mut x, end) = (g(e, 0), g(e, 1));
+                while x <= end { let last = least(end, x | 63); let n = last - x + 1; let m = if n == 64 { !0u64 } else { ((1u64 << n as u32) - 1) << (x % 64) as u32 }; if g(t, x / 64) & m != 0 { return false; } x = last + 1; }
+                e = g(e, 2);
+            }
+            true
+        };
+        if g(p.fixed, q) & 1 != 0 {
+            let mut shift = 0u64;
+            while shift < 4 {
+                let mut good = true;
+                let mut s = 0u64;
+                while s < 4 { to[s as usize] = NONE; if g(p.when, 4 * q + s) != 0 { if s + shift > 3 || !free(s, s + shift) { good = false; break; } to[s as usize] = s + shift; } s += 1; }
+                if good { return true; }
+                // A sample's numbers are at their own places.
+                if g(p.fixed, q) & 4 != 0 { break; }
+                shift += 2;
+            }
+            return false;
+        }
+        let mut have = 0u64;
+        let mut s = 0u64;
+        while s < 4 { to[s as usize] = NONE; if g(p.when, 4 * q + s) != 0 && free(s, s) { to[s as usize] = s; have |= 1 << s as u32; } s += 1; }
+        s = 0;
+        while s < 4 {
+            if g(p.when, 4 * q + s) != 0 && to[s as usize] == NONE {
+                let mut c = 0u64;
+                while c < 4 { if have >> c as u32 & 1 == 0 && free(s, c) { break; } c += 1; }
+                if c == 4 { return false; }
+                to[s as usize] = c;
+                have |= 1 << c as u32;
+            }
+            s += 1;
+        }
+        true
+    }
+    /// Puts what a copy reads and what it writes into one group, if they are never needed at once.
+    fn joined(&mut self, p: &mut Pass, i: u64) {
+        let l = g(i, I_A);
+        let (d, s) = (g(p.group, g(i, I_X)), g(p.group, g(l, 0) >> 2));
+        if d == s { return; }
+        let mut to = [NONE; 4];
+        let mut taken = 0u64;
+        let mut j = 0u64;
+        while j < g(i, I_Z) {
+            let r = g(l, j);
+            let a = g(p.slot, r);
+            let b = g(p.slot, g(i, I_X) << 2 | g(i, I_Y) >> (2 * j) as u32 & 3);
+            if to[a as usize] != NONE && to[a as usize] != b { return; }
+            if to[a as usize] == NONE && taken >> b as u32 & 1 != 0 { return; }
+            to[a as usize] = b;
+            taken |= 1 << b as u32;
+            j += 1;
+        }
+        let fixed = (g(p.fixed, d) | g(p.fixed, s)) & 5;
+        if fixed != 0 {
+            // Only whole pairs may move.
+            let mut shift = NONE;
+            j = 0;
+            while j < 4 { if to[j as usize] != NONE { let v = to[j as usize].wrapping_sub(j) & 3; if v & 1 != 0 || shift != NONE && shift != v { return; } shift = v; } j += 1; }
+            if fixed & 4 != 0 && shift != 0 { return; }
+            j = 0;
+            while j < 4 { if g(p.when, 4 * s + j) != 0 { to[j as usize] = (j + shift) & 3; } j += 1; }
+        } else {
+            j = 0;
+            while j < 4 {
+                if g(p.when, 4 * s + j) != 0 && to[j as usize] == NONE {
+                    let mut best = NONE;
+                    let mut c = 0u64;
+                    while c < 4 { if taken >> c as u32 & 1 == 0 && !meets(g(p.when, 4 * d + c), g(p.when, 4 * s + j)) { if best == NONE || c == j { best = c; } } c += 1; }
+                    if best == NONE { return; }
+                    to[j as usize] = best;
+                    taken |= 1 << best as u32;
+                }
+                j += 1;
+            }
+        }
+        j = 0;
+        while j < 4 { if g(p.when, 4 * s + j) != 0 && meets(g(p.when, 4 * d + to[j as usize]), g(p.when, 4 * s + j)) { return; } j += 1; }
+        j = 0;
+        while j < 4 { if g(p.when, 4 * s + j) != 0 { let t = to[j as usize]; let w = both(g(p.when, 4 * d + t), g(p.when, 4 * s + j)); put(p.when, 4 * d + t, w); put(p.when, 4 * s + j, 0); } j += 1; }
+        put(p.fixed, d, g(p.fixed, d) | fixed);
+        let mut m = s;
+        let mut last;
+        loop {
+            put(p.group, m, d);
+            j = 0;
+            while j < 4 { let t = to[g(p.slot, 4 * m + j) as usize]; if t != NONE { put(p.slot, 4 * m + j, t); } j += 1; }
+            last = m;
+            m = g(p.next, m);
+            if m == 0 { break; }
+        }
+        put(p.next, last, g(p.next, d));
+        put(p.next, d, s);
+    }
+    /// Instructions whose results only go to an output write it themselves: `direct` gets the output's instruction.
+    fn straight(&mut self, p: &mut Pass, direct: u64, block_of: u64) {
+        let at = self.a.words(p.count);
+        let count = self.x.order.count;
+        let mut k = 0u64;
+        let mut last = 0u64;
+        // How often each is read now.
+        let uses = self.a.words(p.count);
+        let mut refs = [0u64; 64];
+        while k < count { let i = self.x.all.get(self.x.order.get(k)); let c = self.reads(i, &mut refs); let mut j = 0u64; while j < c { let m = refs[j as usize] >> 2; put(uses, m, g(uses, m) + 1); j += 1; } k += 1; }
+        k = 0;
+        while k < count {
+            let n = self.x.order.get(k);
+            let i = self.x.all.get(n);
+            let op = g(i, I_OP);
+            k += 1;
+            put(at, n, k);
+            if op == EFFECT && (g(i, I_X) == 117 || g(i, I_X) == 118) { last = k; }
+            if op != OUTPUT || g(i, I_MARKS) & 0xFFFF != 0 || self.stage == PS && self.model < 30 { continue; }
+            let l = g(i, I_A);
+            let c = self.counted(i, 0);
+            let r = g(l, 0);
+            let m = r >> 2;
+            if self.stays(r) || g(at, m) <= last || g(block_of, g(at, m).wrapping_sub(1)) != g(block_of, k - 1) || g(uses, m) != c { continue; }
+            let o = self.x.all.get(m);
+            let oo = g(o, I_OP);
+            if g(at, m) == 0 || oo == PHI || oo == GATHER || oo == WIDE || oo == EFFECT || oo == COPY || self.x.old && !(oo <= MAD || oo == MIN || oo == MAX || oo == DOT) { continue; }
+            // Each of its results once.
+            let mut j = 0u64;
+            let mut seen = 0u64;
+            while j < c { seen |= 1 << (g(l, j) & 3) as u32; j += 1; }
+            if seen != g(o, I_USED) || seen.count_ones() as u64 != c { continue; }
+            put(direct, m, n);
+            put(i, I_OP, GONE);
+        }
+    }
+}

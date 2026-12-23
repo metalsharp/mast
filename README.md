@@ -76,6 +76,7 @@ tests/graphics/run.sh             # a program with each graphics engine
 tests/audio/run.sh                # also tests/input, media, services, net, drawing, gdiplus: a bridge each; BITS=32 for 32-bit programs
 tests/msi/run.sh                  # Windows Installer
 tests/setups/run.sh               # what redistributables need: INF files, the assembly cache, reg, regsvr32 and the other small programs
+tests/shaders/run.sh              # d3dcompiler_47.dll: reflection, disassembly, the compiler, and what Direct3D 9 and 11 draw with its shaders
 tests/ole/run.sh                  # COM, documents, XML; also tests/system, tests/display, tests/urls
 tests/dotnet/build.sh && tests/dotnet/run.sh   # .NET programs on Mono
 tests/locale/run.sh               # the user's locale and languages, and the keyboard's layout

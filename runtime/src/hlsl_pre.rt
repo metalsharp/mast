@@ -1,0 +1,801 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The preprocessor: text into tokens, with `#include`, `#define`, `#if`, `#line`, `#error` and `#pragma`, as Microsoft's
+//! "Preprocessor Directives (HLSL)" has them.
+
+use crate::hlsl::{Bytes, Includes, Job};
+use crate::hlsl_base::*;
+use crate::own::copy;
+use crate::state::*;
+
+/// A token's words: what it is, its text, where it is, and for a number its value.
+pub const T_KIND: u64 = 0;
+pub const T_AT: u64 = 1;
+pub const T_SIZE: u64 = 2;
+pub const T_FILE: u64 = 3;
+pub const T_FILE_SIZE: u64 = 4;
+pub const T_LINE: u64 = 5;
+pub const T_COLUMN: u64 = 6;
+pub const T_VALUE: u64 = 7;
+/// 1 if it is the first of its line, 2 if there is space before it, 4 if it is a macro's name that isn't to be expanded.
+pub const T_FLAGS: u64 = 8;
+/// 1 for the name of an array that is kept in memory.
+pub const T_INDEXED: u64 = 9;
+pub const T_WORDS: u64 = 10;
+
+pub const END: u64 = 0;
+pub const NAME: u64 = 1;
+/// An integer; `value` has it, and `flags` 16 if it has a u after it.
+pub const WHOLE: u64 = 2;
+/// A real number: 32 if it has an f or an h after it, 64 for an l.
+pub const REAL: u64 = 3;
+pub const STRING: u64 = 4;
+/// A sign: `value` has its characters, the first lowest.
+pub const SIGN: u64 = 5;
+/// Only for `written`: the end of a line, and of an included file.
+const LINE_END: u64 = 6;
+pub const FIRST: u64 = 1;
+pub const SPACED: u64 = 2;
+pub const STOPPED: u64 = 4;
+pub const UNSIGNED: u64 = 16;
+pub const SINGLE: u64 = 32;
+pub const LONG: u64 = 64;
+
+/// A sign as a number.
+pub const fn sign(t: &[u8]) -> u64 {
+    let mut v = 0u64;
+    let mut i = t.len();
+    while i > 0 { i -= 1; v = v << 8 | t[i] as u64; }
+    v
+}
+
+/// A macro: the next, its name, its parameters or -1, their names, and its tokens.
+const M_NEXT: u64 = 0;
+const M_NAME: u64 = 1;
+const M_NAME_SIZE: u64 = 2;
+const M_COUNT: u64 = 3;
+const M_PARAMETERS: u64 = 4;
+const M_BODY: u64 = 5;
+const M_BODY_COUNT: u64 = 6;
+const M_GONE: u64 = 7;
+const M_BUSY: u64 = 8;
+/// 1 for __FILE__ and 2 for __LINE__.
+const M_OWN: u64 = 9;
+const NO_PARAMETERS: u64 = 0xFFFFFFFFFFFFFFFF;
+const TABLE: u64 = 256;
+const DEEPEST: u64 = 64;
+
+pub fn token_text(t: u64) -> Bytes { Bytes { at: g(t, T_AT), size: g(t, T_SIZE) } }
+pub fn token_place(t: u64) -> Place { Place { file: Bytes { at: g(t, T_FILE), size: g(t, T_FILE_SIZE) }, line: g(t, T_LINE), column: g(t, T_COLUMN), size: g(t, T_SIZE) } }
+
+pub struct Pre<'a> {
+    pub a: &'a mut Arena,
+    pub log: &'a mut Log,
+    pub out: List,
+    macros: u64,
+    depth: u64,
+    /// The files that `#pragma once` names.
+    once: List,
+    /// Given to the parser: `#pragma pack_matrix` puts a token of this name in.
+    pub warned: bool,
+    /// Whether the ends of lines are kept, for `written`.
+    pub layout: bool,
+    /// Whether the program gave no handler for `#include`: bit 40 of a job's flags.
+    unhandled: bool,
+}
+
+/// One file as it is read.
+struct File { text: Bytes, i: u64, name: Bytes, line: u64, start: u64, data: u64 }
+
+fn hashed(n: Bytes) -> u64 { let mut h = 5381u64; let mut i = 0u64; while i < n.size { h = (h * 33 + n.get(i)) & 0xFFFFFFFF; i += 1; } h % TABLE }
+
+impl File {
+    fn place(&self, at: u64) -> Place { Place { file: self.name, line: self.line, column: at - self.start + 1, size: 0 } }
+    /// The size of a backslash and the line's end after it at `at`, or 0.
+    fn joined(&self, at: u64) -> u64 {
+        if self.text.get(at) != 92 { return 0; }
+        if self.text.get(at + 1) == 10 { 2 } else if self.text.get(at + 1) == 13 && self.text.get(at + 2) == 10 { 3 } else { 0 }
+    }
+}
+
+impl<'a> Pre<'a> {
+    pub fn new(a: &'a mut Arena, log: &'a mut Log) -> Pre<'a> {
+        let macros = a.words(TABLE);
+        Pre { a, log, out: List::new(8 * T_WORDS), macros, depth: 0, once: List::new(16), warned: false, layout: false, unhandled: false }
+    }
+    fn find(&self, name: Bytes) -> u64 {
+        let mut m = g(self.macros, hashed(name));
+        while m != 0 { if (Bytes { at: g(m, M_NAME), size: g(m, M_NAME_SIZE) }).same(name) { return if g(m, M_GONE) != 0 { 0 } else { m }; } m = g(m, M_NEXT); }
+        0
+    }
+    /// Says so if there is a macro of this name already.
+    fn again(&mut self, name: Bytes, p: Place) { if self.find(name) != 0 { self.log.warning(p, 1519, &[said(b"'"), name, said(b"' : macro redefinition")]); } }
+    fn define(&mut self, name: Bytes, count: u64, parameters: u64, body: &List) -> u64 {
+        let m = self.a.words(10);
+        let h = hashed(name);
+        put(m, M_NEXT, g(self.macros, h));
+        put(m, M_NAME, name.at);
+        put(m, M_NAME_SIZE, name.size);
+        put(m, M_COUNT, count);
+        put(m, M_PARAMETERS, parameters);
+        put(m, M_BODY, body.at);
+        put(m, M_BODY_COUNT, body.count);
+        put(self.macros, h, m);
+        m
+    }
+
+    /// The end of the line, or of the file, that is being read.
+    fn end_line(&mut self, f: &File) {
+        if !self.layout { return; }
+        let t = self.out.push(self.a);
+        put(t, T_KIND, LINE_END);
+        put(t, T_FILE, f.name.at);
+        put(t, T_FILE_SIZE, f.name.size);
+        put(t, T_LINE, f.line);
+    }
+
+    /// Goes past spaces and comments. Stops at a line's end. True if there were any.
+    fn skip(&mut self, f: &mut File) -> Got<bool> {
+        let begin = f.i;
+        loop {
+            let c = f.text.get(f.i);
+            let j = f.joined(f.i);
+            if f.i >= f.text.size { break; }
+            if j != 0 { f.i += j; f.line += 1; f.start = f.i; }
+            else if blank(c) || c == 0 { f.i += 1; }
+            else if c == 47 && f.text.get(f.i + 1) == 47 {
+                while f.i < f.text.size && f.text.get(f.i) != 10 { let j = f.joined(f.i); if j != 0 { f.i += j; f.line += 1; f.start = f.i; } else { f.i += 1; } }
+            } else if c == 47 && f.text.get(f.i + 1) == 42 {
+                let p = f.place(f.i);
+                f.i += 2;
+                while f.i < f.text.size && !(f.text.get(f.i) == 42 && f.text.get(f.i + 1) == 47) { if f.text.get(f.i) == 10 { f.line += 1; f.start = f.i + 1; } f.i += 1; }
+                if f.i >= f.text.size { return Err(self.log.error(p, 1001, &[said(b"comment continues past end of file")])); }
+                f.i += 2;
+            } else { break; }
+        }
+        Ok(f.i != begin)
+    }
+
+    /// The next token of the line into the record `t`; END at the line's or the file's end.
+    fn next(&mut self, f: &mut File, t: u64) -> Got<()> {
+        let spaced = self.skip(f)?;
+        let c = f.text.get(f.i);
+        let p = f.place(f.i);
+        put(t, T_FILE, p.file.at);
+        put(t, T_FILE_SIZE, p.file.size);
+        put(t, T_LINE, p.line);
+        put(t, T_COLUMN, p.column);
+        put(t, T_FLAGS, if spaced { SPACED } else { 0 });
+        put(t, T_VALUE, 0);
+        let at = f.i;
+        put(t, T_AT, f.text.at + at);
+        if f.i >= f.text.size || c == 10 { put(t, T_KIND, END); put(t, T_SIZE, 0); return Ok(()); }
+        let mut kind = SIGN;
+        if letter(c) {
+            kind = NAME;
+            while letter(f.text.get(f.i)) || digit(f.text.get(f.i)) { f.i += 1; }
+        } else if digit(c) || c == 46 && digit(f.text.get(f.i + 1)) {
+            kind = self.number(f, t)?;
+        } else if c == 34 {
+            kind = STRING;
+            f.i += 1;
+            while f.i < f.text.size && f.text.get(f.i) != 34 && f.text.get(f.i) != 10 { f.i += if f.text.get(f.i) == 92 { 2 } else { 1 }; }
+            if f.text.get(f.i) != 34 { return Err(self.log.error(p, 1005, &[said(b"string continues past end of line")])); }
+            f.i += 1;
+        } else {
+            let (c1, c2) = (f.text.get(f.i + 1), f.text.get(f.i + 2));
+            let two = c | c1 << 8;
+            let three = two | c2 << 16;
+            let known = [sign(b"++"), sign(b"--"), sign(b"+="), sign(b"-="), sign(b"*="), sign(b"/="), sign(b"%="), sign(b"&="), sign(b"|="), sign(b"^="), sign(b"&&"), sign(b"||"),
+                sign(b"=="), sign(b"!="), sign(b"<="), sign(b">="), sign(b"<<"), sign(b">>"), sign(b"::"), sign(b"##"), sign(b"->")];
+            let mut n = 1u64;
+            if three == sign(b"<<=") || three == sign(b">>=") || three == sign(b"...") { n = 3; }
+            else { for k in known.iter() { if *k == two { n = 2; } } }
+            put(t, T_VALUE, if n == 1 { c } else if n == 2 { two } else { three });
+            f.i += n;
+        }
+        put(t, T_KIND, kind);
+        put(t, T_SIZE, f.i - at);
+        Ok(())
+    }
+    fn number(&mut self, f: &mut File, t: u64) -> Got<u64> {
+        let at = f.i;
+        let text = f.text;
+        let c = text.get(at);
+        let mut flags = g(t, T_FLAGS);
+        let mut kind = WHOLE;
+        let mut v = 0u64;
+        if c == 48 && (text.get(at + 1) | 32) == 120 {
+            f.i += 2;
+            loop {
+                let d = text.get(f.i) | 32;
+                let n = if digit(text.get(f.i)) { text.get(f.i) - 48 } else if d >= 97 && d <= 102 { d - 87 } else { break };
+                v = (v << 4 | n) & 0xFFFFFFFF;
+                f.i += 1;
+            }
+        } else {
+            while digit(text.get(f.i)) { f.i += 1; }
+            // `1.xxx` is the number 1 and its x three times.
+            let after = text.get(f.i + 1) | 32;
+            if text.get(f.i) == 46 && letter(after) && after != 101 && after != 102 && after != 104 && after != 108 {
+                let whole = text.from(at).first(f.i - at);
+                let mut i = 0u64;
+                while i < whole.size { v = (v * 10 + whole.get(i) - 48) & 0xFFFFFFFF; i += 1; }
+                put(t, T_VALUE, extended(v));
+                return Ok(WHOLE);
+            }
+            if text.get(f.i) == 46 && text.get(f.i + 1) == 35 {
+                // 1.#INF, and what is no number.
+                let rest = text.from(f.i + 2);
+                let (n, w) = if rest.starts(b"INF") { (3, 0x7FF0000000000000u64) } else if rest.starts(b"IND") { (3, 0xFFF8000000000000) } else if rest.starts(b"QNAN") { (4, 0x7FF8000000000000) } else { (0, 0) };
+                if n != 0 { f.i += 2 + n; put(t, T_VALUE, w); return Ok(REAL); }
+            }
+            if text.get(f.i) == 46 { kind = REAL; f.i += 1; while digit(text.get(f.i)) { f.i += 1; } }
+            if text.get(f.i) | 32 == 101 {
+                let n = if text.get(f.i + 1) == 43 || text.get(f.i + 1) == 45 { 2 } else { 1 };
+                if digit(text.get(f.i + n)) { kind = REAL; f.i += n; while digit(text.get(f.i)) { f.i += 1; } }
+            }
+            let whole = text.from(at).first(f.i - at);
+            let last = text.get(f.i) | 32;
+            if kind == REAL || last == 102 || last == 104 { kind = REAL; v = strtod(whole); }
+            else {
+                let mut i = 0u64;
+                let base = if c == 48 { 8 } else { 10 };
+                while i < whole.size { v = (v * base + whole.get(i) - 48) & 0xFFFFFFFF; i += 1; }
+            }
+        }
+        loop {
+            let c = text.get(f.i) | 32;
+            if kind == WHOLE && c == 117 { flags |= UNSIGNED; }
+            else if c == 108 { flags |= if kind == REAL { LONG } else { 0 }; }
+            else if kind == REAL && (c == 102 || c == 104) { flags |= SINGLE; }
+            else { break; }
+            f.i += 1;
+        }
+        if letter(text.get(f.i)) {
+            let p = f.place(at);
+            return Err(self.log.error(p, 3000, &[said(b"syntax error: unexpected token '"), text.from(f.i).first(1), said(b"'")]));
+        }
+        put(t, T_FLAGS, flags);
+        put(t, T_VALUE, if kind == WHOLE { extended(v) } else { v });
+        Ok(kind)
+    }
+    /// The rest of the line as tokens.
+    fn line(&mut self, f: &mut File) -> Got<List> {
+        let mut l = List::new(8 * T_WORDS);
+        loop {
+            let t = l.push(self.a);
+            self.next(f, t)?;
+            if g(t, T_KIND) == END { l.count -= 1; return Ok(l); }
+        }
+    }
+
+    pub fn source<I: Includes>(&mut self, job: &Job, includes: &I) -> Got<()> {
+        self.unhandled = job.flags & 1 << 40 != 0;
+        for (name, own) in [(said(b"__FILE__"), 1u64), (said(b"__LINE__"), 2u64)].iter() { let m = self.define(*name, NO_PARAMETERS, 0, &List::new(8)); put(m, M_OWN, *own); }
+        let mut i = 0u64;
+        while i < job.macro_count {
+            let r = job.macros + 32 * i;
+            let name = Bytes { at: g(r, 0), size: g(r, 1) };
+            let mut f = File { text: Bytes { at: g(r, 2), size: g(r, 3) }, i: 0, name: job.name, line: 1, start: 0, data: 0 };
+            let body = self.line(&mut f)?;
+            self.again(name, Place { file: NOTHING, line: 1, column: g(r, 3) + 1, size: 0 });
+            self.define(name, NO_PARAMETERS, 0, &body);
+            i += 1;
+        }
+        self.file(job.source, job.name, 0, includes)
+    }
+
+    fn file<I: Includes>(&mut self, text: Bytes, name: Bytes, data: u64, includes: &I) -> Got<()> {
+        self.depth += 1;
+        let mut f = File { text, i: 0, name, line: 1, start: 0, data };
+        // UTF-8's mark.
+        if text.starts(&[0xEF, 0xBB, 0xBF]) { f.i = 3; f.start = 3; }
+        // Of each #if: 1 while its lines count, 2 once one of its parts did, 4 after #else, and 8 if what is around it doesn't count.
+        let mut ifs = [0u64; 64];
+        let mut deep = 0usize;
+        // Whether the next end of a line counts: not after one that did, as D3DPreprocess gives empty lines as #line.
+        let mut owed = true;
+        let t = self.a.words(T_WORDS);
+        while f.i < f.text.size {
+            let live = deep == 0 || ifs[deep - 1] & 9 == 1;
+            self.skip(&mut f)?;
+            let c = f.text.get(f.i);
+            if c == 10 { if owed && live { self.end_line(&f); } owed = false; f.i += 1; f.line += 1; f.start = f.i; continue; }
+            if f.i >= f.text.size { break; }
+            if c == 35 {
+                f.i += 1;
+                self.next(&mut f, t)?;
+                let what = token_text(t);
+                let p = token_place(t);
+                if what.is(b"if") || what.is(b"ifdef") || what.is(b"ifndef") {
+                    if deep == 64 { return Err(self.log.error(p, 1509, &[said(b"nested #if too deep")])); }
+                    let mut on = false;
+                    if live {
+                        if what.is(b"if") { on = self.condition(&mut f)?; }
+                        else {
+                            self.next(&mut f, t)?;
+                            if g(t, T_KIND) != NAME { return Err(self.log.error(p, 1515, &[said(b"macro name expected")])); }
+                            on = (self.find(token_text(t)) != 0) == what.is(b"ifdef");
+                        }
+                    }
+                    ifs[deep] = if !live { 8 } else if on { 3 } else { 0 };
+                    deep += 1;
+                } else if what.is(b"elif") || what.is(b"else") {
+                    if deep == 0 || ifs[deep - 1] & 4 != 0 { return Err(self.log.error(p, 1509, &[said(b"unexpected #"), what])); }
+                    let s = ifs[deep - 1];
+                    let mut on = s & 10 == 0;
+                    if on && what.is(b"elif") { on = self.condition(&mut f)?; }
+                    ifs[deep - 1] = (s & 10) | if on { 3 } else { 0 } | if what.is(b"else") { 4 } else { 0 };
+                } else if what.is(b"endif") {
+                    if deep == 0 { return Err(self.log.error(p, 1510, &[said(b"unexpected #endif")])); }
+                    deep -= 1;
+                } else if live {
+                    if what.is(b"include") { self.end_line(&f); }
+                    self.directive(&mut f, t, includes)?;
+                }
+                owed = (deep == 0 || ifs[deep - 1] & 9 == 1) && !what.is(b"include") && !(what.is(b"pragma") && !self.layout);
+                // The rest of the line has nothing to say.
+                while f.i < f.text.size && f.text.get(f.i) != 10 { let b = f.i; self.skip(&mut f)?; if f.i == b { f.i += 1; } }
+                continue;
+            }
+            if !live { while f.i < f.text.size && f.text.get(f.i) != 10 { let b = f.i; self.skip(&mut f)?; if f.i == b { f.i += 1; } } continue; }
+            self.next(&mut f, t)?;
+            put(t, T_FLAGS, g(t, T_FLAGS) | FIRST);
+            self.lines(&mut f, t)?;
+            owed = true;
+        }
+        if deep != 0 { let p = f.place(f.i); return Err(self.log.error(p, 1502, &[said(b"unexpected end of file")])); }
+        if self.depth != 1 { self.end_line(&f); }
+        self.depth -= 1;
+        Ok(())
+    }
+    /// Takes the token `t` and the rest of its line, and more lines while a macro's arguments go on.
+    fn lines(&mut self, f: &mut File, t: u64) -> Got<()> {
+        let mut l = List::new(8 * T_WORDS);
+        let r = l.push(self.a);
+        copy(r, t, 8 * T_WORDS);
+        loop {
+            let t = l.push(self.a);
+            self.next(f, t)?;
+            if g(t, T_KIND) != END { continue; }
+            l.count -= 1;
+            if f.i >= f.text.size || !self.open(&l) { break; }
+            // The arguments of a macro go on in the next line, unless that is a directive.
+            f.i += 1;
+            f.line += 1;
+            f.start = f.i;
+        }
+        let mut out = self.out;
+        self.expand(&l, &mut out)?;
+        self.out = out;
+        Ok(())
+    }
+    /// Whether a macro's name, or its arguments, are at the end of the tokens so far, still open.
+    fn open(&self, l: &List) -> bool {
+        let mut i = 0u64;
+        while i < l.count {
+            let t = l.record(i);
+            i += 1;
+            if g(t, T_KIND) != NAME { continue; }
+            let m = self.find(token_text(t));
+            if m == 0 || g(m, M_COUNT) == NO_PARAMETERS { continue; }
+            if i == l.count { return true; }
+            if g(l.record(i), T_VALUE) != 40 || g(l.record(i), T_KIND) != SIGN { continue; }
+            let (mut deep, mut k) = (0u64, i);
+            loop {
+                if k == l.count { return true; }
+                let r = l.record(k);
+                if g(r, T_KIND) == SIGN { if g(r, T_VALUE) == 40 { deep += 1; } else if g(r, T_VALUE) == 41 { deep -= 1; } }
+                k += 1;
+                if deep == 0 { break; }
+            }
+        }
+        false
+    }
+
+    /// Replaces the macros in `l`, to the end of `out`.
+    fn expand(&mut self, l: &List, out: &mut List) -> Got<()> {
+        let mut i = 0u64;
+        while i < l.count {
+            let t = l.record(i);
+            i += 1;
+            let m = if g(t, T_KIND) == NAME && g(t, T_FLAGS) & STOPPED == 0 { self.find(token_text(t)) } else { 0 };
+            let calls = m != 0 && g(m, M_COUNT) != NO_PARAMETERS;
+            if m == 0 || g(m, M_BUSY) != 0 || calls && (i == l.count || g(l.record(i), T_KIND) != SIGN || g(l.record(i), T_VALUE) != 40) {
+                let r = out.push(self.a);
+                copy(r, t, 8 * T_WORDS);
+                if m != 0 && g(m, M_BUSY) != 0 { put(r, T_FLAGS, g(r, T_FLAGS) | STOPPED); }
+                continue;
+            }
+            if g(m, M_OWN) != 0 {
+                let r = out.push(self.a);
+                copy(r, t, 8 * T_WORDS);
+                if g(m, M_OWN) == 2 { put(r, T_KIND, WHOLE); put(r, T_VALUE, g(t, T_LINE)); let mut x = Text::new(); x.number(g(t, T_LINE)); let b = copy_in(self.a, x.whole()); x.release(); put(r, T_AT, b.at); put(r, T_SIZE, b.size); }
+                else { let mut x = Text::new(); x.byte(34); x.bytes(token_place(t).file); x.byte(34); let b = copy_in(self.a, x.whole()); x.release(); put(r, T_KIND, STRING); put(r, T_AT, b.at); put(r, T_SIZE, b.size); }
+                continue;
+            }
+            let mut arguments = List::new(24);
+            if calls { i = self.arguments(l, i + 1, g(m, M_COUNT), &mut arguments, t)?; }
+            let mut made = List::new(8 * T_WORDS);
+            self.substitute(m, &arguments, l, &mut made, t)?;
+            self.depth += 1;
+            if self.depth > 256 { let p = token_place(t); return Err(self.log.error(p, 1509, &[said(b"macros nested too deep")])); }
+            put(m, M_BUSY, 1);
+            // What a macro gives may be the name of another, whose arguments follow it in the line.
+            let last = if made.count == 0 { 0 } else { made.record(made.count - 1) };
+            let tail = if last != 0 && g(last, T_KIND) == NAME && i < l.count && g(l.record(i), T_KIND) == SIGN && g(l.record(i), T_VALUE) == 40 { self.find(token_text(last)) } else { 0 };
+            if tail != 0 && g(tail, M_COUNT) != NO_PARAMETERS && g(tail, M_BUSY) == 0 {
+                let mut deep = 0u64;
+                while i < l.count {
+                    let r = l.record(i);
+                    let n = made.push(self.a);
+                    copy(n, r, 8 * T_WORDS);
+                    i += 1;
+                    if g(r, T_KIND) == SIGN { if g(r, T_VALUE) == 40 { deep += 1; } else if g(r, T_VALUE) == 41 { deep -= 1; if deep == 0 { break; } } }
+                }
+            }
+            let r = self.expand(&made, out);
+            put(m, M_BUSY, 0);
+            self.depth -= 1;
+            r?;
+        }
+        Ok(())
+    }
+    /// The arguments from token `i` on, each a first token, a count, and 0 or its expanded tokens later; gives what follows the `)`.
+    fn arguments(&mut self, l: &List, from: u64, count: u64, to: &mut List, t: u64) -> Got<u64> {
+        let (mut i, mut deep, mut begin) = (from, 0u64, from);
+        loop {
+            if i >= l.count { let p = token_place(t); return Err(self.log.error(p, 1516, &[said(b"not enough actual parameters for macro '"), token_text(t), said(b"'")])); }
+            let r = l.record(i);
+            let v = if g(r, T_KIND) == SIGN { g(r, T_VALUE) } else { 0 };
+            if deep == 0 && (v == 41 || v == 44) {
+                if !(v == 41 && count == 0 && to.count == 0 && i == begin) { let a = to.push(self.a); put(a, 0, begin); put(a, 1, i - begin); }
+                begin = i + 1;
+                if v == 41 { break; }
+            } else if v == 40 || v == 91 || v == 123 { if v == 40 { deep += 1; } } else if v == 41 { deep -= 1; }
+            i += 1;
+        }
+        let p = token_place(t);
+        if to.count < count { return Err(self.log.error(p, 1516, &[said(b"not enough actual parameters for macro '"), token_text(t), said(b"'")])); }
+        if to.count > count { return Err(self.log.error(p, 1517, &[said(b"too many actual parameters for macro '"), token_text(t), said(b"'")])); }
+        Ok(i + 1)
+    }
+    /// Which parameter of the macro a token names, or -1.
+    fn parameter(&self, m: u64, t: u64) -> u64 {
+        if g(t, T_KIND) != NAME || g(m, M_COUNT) == NO_PARAMETERS { return NO_PARAMETERS; }
+        let mut i = 0u64;
+        while i < g(m, M_COUNT) { let p = g(m, M_PARAMETERS) + 16 * i; if (Bytes { at: g(p, 0), size: g(p, 1) }).same(token_text(t)) { return i; } i += 1; }
+        NO_PARAMETERS
+    }
+    fn substitute(&mut self, m: u64, arguments: &List, l: &List, out: &mut List, t: u64) -> Got<()> {
+        let (body, count) = (g(m, M_BODY), g(m, M_BODY_COUNT));
+        let mut k = 0u64;
+        // Whether the next token is to be joined to the last.
+        let mut join = false;
+        while k < count {
+            let b = body + 8 * T_WORDS * k;
+            k += 1;
+            let is = |v: u64| -> bool { g(b, T_KIND) == SIGN && g(b, T_VALUE) == v };
+            if is(sign(b"##")) { join = true; continue; }
+            let joins = join || k < count && g(body + 8 * T_WORDS * k, T_KIND) == SIGN && g(body + 8 * T_WORDS * k, T_VALUE) == sign(b"##");
+            if is(35) && k < count && self.parameter(m, body + 8 * T_WORDS * k) != NO_PARAMETERS {
+                let a = arguments.record(self.parameter(m, body + 8 * T_WORDS * k));
+                k += 1;
+                let mut x = Text::new();
+                x.byte(34);
+                let mut i = 0u64;
+                while i < g(a, 1) { let r = l.record(g(a, 0) + i); if i != 0 && g(r, T_FLAGS) & SPACED != 0 { x.byte(32); } x.bytes(token_text(r)); i += 1; }
+                x.byte(34);
+                let s = copy_in(self.a, x.whole());
+                x.release();
+                let r = out.push(self.a);
+                copy(r, b, 8 * T_WORDS);
+                put(r, T_KIND, STRING);
+                put(r, T_AT, s.at);
+                put(r, T_SIZE, s.size);
+                continue;
+            }
+            let p = self.parameter(m, b);
+            let begin = out.count;
+            if p == NO_PARAMETERS { let r = out.push(self.a); copy(r, b, 8 * T_WORDS); }
+            else {
+                let a = arguments.record(p);
+                let mut part = List::new(8 * T_WORDS);
+                let mut i = 0u64;
+                while i < g(a, 1) { let r = part.push(self.a); copy(r, l.record(g(a, 0) + i), 8 * T_WORDS); i += 1; }
+                // An argument that isn't joined to anything has its own macros replaced first.
+                if joins { i = 0; while i < part.count { let r = out.push(self.a); copy(r, part.record(i), 8 * T_WORDS); i += 1; } }
+                else { self.expand(&part, out)?; }
+            }
+            if out.count > begin {
+                let r = out.record(begin);
+                put(r, T_FLAGS, (g(r, T_FLAGS) & !(SPACED | FIRST)) | (g(b, T_FLAGS) & SPACED));
+                if join && begin > 0 { self.joined(out, begin)?; }
+            }
+            join = false;
+        }
+        // All of it is where the macro was used.
+        let mut i = 0u64;
+        while i < out.count {
+            let r = out.record(i);
+            put(r, T_FILE, g(t, T_FILE)); put(r, T_FILE_SIZE, g(t, T_FILE_SIZE)); put(r, T_LINE, g(t, T_LINE)); put(r, T_COLUMN, g(t, T_COLUMN));
+            if i == 0 { put(r, T_FLAGS, (g(r, T_FLAGS) & !(SPACED | FIRST)) | (g(t, T_FLAGS) & (SPACED | FIRST))); } else { put(r, T_FLAGS, g(r, T_FLAGS) & !FIRST); }
+            i += 1;
+        }
+        Ok(())
+    }
+    /// Makes one token of the one before number `i` and that.
+    fn joined(&mut self, out: &mut List, i: u64) -> Got<()> {
+        let (a, b) = (out.record(i - 1), out.record(i));
+        let mut x = Text::new();
+        x.bytes(token_text(a));
+        x.bytes(token_text(b));
+        let s = copy_in(self.a, x.whole());
+        x.release();
+        let mut f = File { text: s, i: 0, name: token_place(a).file, line: g(a, T_LINE), start: 0, data: 0 };
+        let flags = g(a, T_FLAGS) & (SPACED | FIRST);
+        let mut n = i - 1;
+        let rest = out.count;
+        let made = self.line(&mut f)?;
+        let mut k = 0u64;
+        // Mostly one; more if they don't join.
+        let mut tail = List::new(8 * T_WORDS);
+        let mut j = i + 1;
+        while j < rest { let r = tail.push(self.a); copy(r, out.record(j), 8 * T_WORDS); j += 1; }
+        out.count = n;
+        while k < made.count { let r = out.push(self.a); copy(r, made.record(k), 8 * T_WORDS); if k == 0 { put(r, T_FLAGS, (g(r, T_FLAGS) & !7) | flags); } k += 1; n += 1; }
+        k = 0;
+        while k < tail.count { let r = out.push(self.a); copy(r, tail.record(k), 8 * T_WORDS); k += 1; }
+        Ok(())
+    }
+
+    fn directive<I: Includes>(&mut self, f: &mut File, t: u64, includes: &I) -> Got<()> {
+        let what = token_text(t);
+        let p = token_place(t);
+        if g(t, T_KIND) == END { return Ok(()); }
+        if what.is(b"define") {
+            self.next(f, t)?;
+            if g(t, T_KIND) != NAME { return Err(self.log.error(p, 1515, &[said(b"macro name expected")])); }
+            let name = token_text(t);
+            let mut parameters = List::new(16);
+            let mut count = NO_PARAMETERS;
+            if f.text.get(f.i) == 40 {
+                f.i += 1;
+                loop {
+                    self.next(f, t)?;
+                    if g(t, T_KIND) == SIGN && g(t, T_VALUE) == 41 { break; }
+                    if g(t, T_KIND) == SIGN && g(t, T_VALUE) == 44 && parameters.count != 0 { continue; }
+                    if g(t, T_KIND) != NAME { return Err(self.log.error(p, 1515, &[said(b"macro parameter name expected")])); }
+                    let r = parameters.push(self.a);
+                    put(r, 0, token_text(t).at);
+                    put(r, 1, token_text(t).size);
+                }
+                count = parameters.count;
+            }
+            let body = self.line(f)?;
+            // The same once more is nothing to speak of.
+            let old = self.find(name);
+            let mut same = old != 0 && g(old, M_COUNT) == count && g(old, M_BODY_COUNT) == body.count;
+            let mut i = 0u64;
+            while same && i < body.count { same = token_text(g(old, M_BODY) + 8 * T_WORDS * i).same(token_text(body.record(i))); i += 1; }
+            if !same { let p = f.place(f.i); self.again(name, p); }
+            self.define(name, count, parameters.at, &body);
+        } else if what.is(b"undef") {
+            self.next(f, t)?;
+            let m = self.find(token_text(t));
+            if m != 0 { put(m, M_GONE, 1); }
+        } else if what.is(b"include") {
+            self.include(f, includes)?;
+        } else if what.is(b"error") {
+            self.skip(f)?;
+            let mut n = 0u64;
+            while f.i + n < f.text.size && f.text.get(f.i + n) != 10 && f.text.get(f.i + n) != 13 { n += 1; }
+            return Err(self.log.error(p, 0, &[f.text.from(f.i).first(n)]));
+        } else if what.is(b"line") {
+            let l = self.line(f)?;
+            let mut m = List::new(8 * T_WORDS);
+            self.expand(&l, &mut m)?;
+            if m.count != 0 && g(m.record(0), T_KIND) == WHOLE { f.line = g(m.record(0), T_VALUE).wrapping_sub(1); }
+            if m.count > 1 && g(m.record(1), T_KIND) == STRING { let s = token_text(m.record(1)); f.name = s.from(1).first(s.size - 2); }
+        } else if what.is(b"pragma") {
+            let l = self.line(f)?;
+            let what = if l.count == 0 { NOTHING } else { token_text(l.record(0)) };
+            if what.is(b"warning") { self.quiet(&l); }
+            else if l.count != 0 && !what.is(b"once") && !what.is(b"pack_matrix") && !what.is(b"def") && !what.is(b"message") && !what.is(b"ruledisable") {
+                let p = token_place(l.record(0));
+                self.log.warning(p, 3568, &[said(b"'"), what, said(b"' : unknown pragma ignored")]);
+            }
+            if l.count != 0 && token_text(l.record(0)).is(b"once") { let r = self.once.push(self.a); put(r, 0, f.name.at); put(r, 1, f.name.size); }
+            // pack_matrix is the parser's, and gets there as `__pack_matrix ( row_major )`.
+            if l.count >= 4 && token_text(l.record(0)).is(b"pack_matrix") {
+                let mut i = 0u64;
+                while i < 4 { let r = self.out.push(self.a); copy(r, l.record(i), 8 * T_WORDS); put(r, T_FLAGS, g(r, T_FLAGS) | STOPPED); if i == 0 { let b = text_in(self.a, b"__pack_matrix"); put(r, T_AT, b.at); put(r, T_SIZE, b.size); put(r, T_FLAGS, FIRST | STOPPED); } i += 1; }
+            }
+        } else if g(t, T_KIND) != WHOLE {
+            return Err(self.log.error(p, 1504, &[said(b"invalid preprocessor command '"), what, said(b"'")]));
+        }
+        Ok(())
+    }
+    /// `warning ( disable : 3206 3205 )`, whose numbers aren't warned of from here on.
+    fn quiet(&mut self, l: &List) {
+        let (mut on, mut i) = (false, 1u64);
+        while i < l.count {
+            let t = l.record(i);
+            i += 1;
+            if g(t, T_KIND) == NAME { on = token_text(t).is(b"disable"); }
+            if on && g(t, T_KIND) == WHOLE && self.log.quiet_count < 16 { self.log.quiet[self.log.quiet_count as usize] = g(t, T_VALUE); self.log.quiet_count += 1; }
+        }
+    }
+    fn include<I: Includes>(&mut self, f: &mut File, includes: &I) -> Got<()> {
+        self.skip(f)?;
+        let mut p = f.place(f.i);
+        let begin = f.i;
+        let c = f.text.get(f.i);
+        let mut name = NOTHING;
+        let mut system = false;
+        if c == 34 || c == 60 {
+            system = c == 60;
+            let end = if system { 62 } else { 34 };
+            f.i += 1;
+            let at = f.i;
+            while f.i < f.text.size && f.text.get(f.i) != end && f.text.get(f.i) != 10 { f.i += 1; }
+            if f.text.get(f.i) == end { name = f.text.from(at).first(f.i - at); f.i += 1; }
+        } else {
+            let l = self.line(f)?;
+            let mut m = List::new(8 * T_WORDS);
+            self.expand(&l, &mut m)?;
+            if m.count == 1 && g(m.record(0), T_KIND) == STRING { let s = token_text(m.record(0)); name = s.from(1).first(s.size - 2); }
+            else if m.count > 2 && g(m.record(0), T_VALUE) == 60 && g(m.record(0), T_KIND) == SIGN {
+                system = true;
+                let mut x = Text::new();
+                let mut i = 1u64;
+                while i + 1 < m.count { x.bytes(token_text(m.record(i))); i += 1; }
+                name = copy_in(self.a, x.whole());
+                x.release();
+            }
+        }
+        p.size = f.i - begin;
+        if name.size == 0 { return Err(self.log.error(p, 1505, &[said(b"No include file name specified")])); }
+        if self.depth > DEEPEST { return Err(self.log.error(p, 1509, &[said(b"#include nested too deep")])); }
+        let name = copy_in(self.a, name);
+        let mut i = 0u64;
+        while i < self.once.count { let r = self.once.record(i); if (Bytes { at: g(r, 0), size: g(r, 1) }).same_name(name) { return Ok(()); } i += 1; }
+        let got = match includes.open(system, name, f.data) { Ok(d) => d, Err(e) => return Err(Halt::Fault(e)) };
+        if let None = got { if self.unhandled { return Err(self.log.error(p, 1505, &[said(b"No include handler specified, can't perform a #include. Use D3DX APIs or provide your own include handler.")])); } }
+        let Some(data) = got else { return Err(self.log.error(p, 1507, &[said(b"failed to open source file: '"), name, said(b"'")])); };
+        // The program takes its data back, and the tokens' texts are in it.
+        let own = copy_in(self.a, data);
+        let r = self.file(own, name, data.at, includes);
+        if let Err(e) = includes.close(data) { return Err(Halt::Fault(e)); }
+        r
+    }
+
+    // #if's numbers.
+
+    fn condition(&mut self, f: &mut File) -> Got<bool> {
+        let p = f.place(f.i);
+        let l = self.line(f)?;
+        // `defined` asks before anything is replaced.
+        let mut m = List::new(8 * T_WORDS);
+        let mut i = 0u64;
+        while i < l.count {
+            let t = l.record(i);
+            i += 1;
+            let r = m.push(self.a);
+            copy(r, t, 8 * T_WORDS);
+            if g(t, T_KIND) != NAME || !token_text(t).is(b"defined") { continue; }
+            let closed = i < l.count && g(l.record(i), T_KIND) == SIGN && g(l.record(i), T_VALUE) == 40;
+            if closed { i += 1; }
+            if i >= l.count { return Err(self.log.error(p, 1515, &[said(b"macro name expected")])); }
+            let there = self.find(token_text(l.record(i))) != 0;
+            i += if closed { 2 } else { 1 };
+            put(r, T_KIND, WHOLE);
+            put(r, T_VALUE, if there { 1 } else { 0 });
+        }
+        let mut x = List::new(8 * T_WORDS);
+        self.expand(&m, &mut x)?;
+        let end = x.push(self.a);
+        put(end, T_KIND, END);
+        let mut i = 0u64;
+        let v = self.sum(&x, &mut i, 0, p)?;
+        Ok(v != 0)
+    }
+    fn sum(&mut self, l: &List, i: &mut u64, level: u64, p: Place) -> Got<u64> {
+        let t = l.record(*i);
+        let mut v;
+        if g(t, T_KIND) == WHOLE { v = g(t, T_VALUE); *i += 1; }
+        else if g(t, T_KIND) == REAL { v = to_int(g(t, T_VALUE), true); *i += 1; }
+        else if g(t, T_KIND) == NAME { v = if token_text(t).is(b"true") { 1 } else { 0 }; *i += 1; }
+        else if g(t, T_KIND) == SIGN {
+            let s = g(t, T_VALUE);
+            *i += 1;
+            if s == 40 {
+                v = self.sum(l, i, 0, p)?;
+                if g(l.record(*i), T_VALUE) != 41 { return Err(self.log.error(p, 1519, &[said(b"invalid or unsupported integer constant expression")])); }
+                *i += 1;
+            } else if s == 33 { v = if self.sum(l, i, 11, p)? == 0 { 1 } else { 0 }; }
+            else if s == 45 { v = minus(self.sum(l, i, 11, p)?); }
+            else if s == 43 { v = self.sum(l, i, 11, p)?; }
+            else if s == 126 { v = !self.sum(l, i, 11, p)?; }
+            else { return Err(self.log.error(p, 1519, &[said(b"invalid or unsupported integer constant expression")])); }
+        } else { return Err(self.log.error(p, 1519, &[said(b"invalid or unsupported integer constant expression")])); }
+        loop {
+            let t = l.record(*i);
+            if g(t, T_KIND) != SIGN { break; }
+            let s = g(t, T_VALUE);
+            let binds = binding(s);
+            if binds == 0 || binds <= level { break; }
+            *i += 1;
+            let w = self.sum(l, i, binds, p)?;
+            if (s == 47 || s == 37) && w == 0 { return Err(self.log.error(p, 1519, &[said(b"divide by zero in preprocessor expression")])); }
+            v = whole(s, v, w);
+        }
+        Ok(v)
+    }
+}
+
+/// How tightly an operator of two sides binds, from 1 for `||` to 10 for `*`; 0 for what is none.
+pub fn binding(s: u64) -> u64 {
+    if s == sign(b"||") { 1 } else if s == sign(b"&&") { 2 } else if s == 124 { 3 } else if s == 94 { 4 } else if s == 38 { 5 }
+    else if s == sign(b"==") || s == sign(b"!=") { 6 } else if s == 60 || s == 62 || s == sign(b"<=") || s == sign(b">=") { 7 }
+    else if s == sign(b"<<") || s == sign(b">>") { 8 } else if s == 43 || s == 45 { 9 } else if s == 42 || s == 47 || s == 37 { 10 } else { 0 }
+}
+/// Whether a comes before b as numbers with signs.
+pub fn before(a: u64, b: u64) -> bool { (a ^ (1 << 63)) < (b ^ (1 << 63)) }
+/// a / b and a % b toward zero, with signs. b isn't 0.
+pub fn divided(a: u64, b: u64) -> (u64, u64) {
+    let (x, y) = (if negative(a) { minus(a) } else { a }, if negative(b) { minus(b) } else { b });
+    let (q, r) = (x / y, x % y);
+    (if negative(a) != negative(b) { minus(q) } else { q }, if negative(a) { minus(r) } else { r })
+}
+fn whole(s: u64, a: u64, b: u64) -> u64 {
+    let yes = |v: bool| -> u64 { if v { 1 } else { 0 } };
+    if s == sign(b"||") { yes(a != 0 || b != 0) } else if s == sign(b"&&") { yes(a != 0 && b != 0) } else if s == 124 { a | b } else if s == 94 { a ^ b } else if s == 38 { a & b }
+    else if s == sign(b"==") { yes(a == b) } else if s == sign(b"!=") { yes(a != b) } else if s == 60 { yes(before(a, b)) } else if s == 62 { yes(before(b, a)) }
+    else if s == sign(b"<=") { yes(!before(b, a)) } else if s == sign(b">=") { yes(!before(a, b)) }
+    else if s == sign(b"<<") { extended(a << ((b & 31) as u32)) } else if s == sign(b">>") { extended((a & 0xFFFFFFFF) >> ((b & 31) as u32)) }
+    else if s == 43 { a.wrapping_add(b) } else if s == 45 { a.wrapping_sub(b) } else if s == 42 { a.wrapping_mul(b) }
+    else if s == 47 { divided(a, b).0 } else { divided(a, b).1 }
+}
+
+/// The tokens as text again, for D3DPreprocess: a space after each, and a line of its own for each line that had any. What
+/// doesn't come one line after the last begins with a `#line`.
+pub fn written(l: &List) -> Text {
+    let mut x = Text::new();
+    let (mut file, mut line) = (NOTHING, 0u64);
+    let mut i = 0u64;
+    while i < l.count {
+        let t = l.record(i);
+        let p = token_place(t);
+        i += 1;
+        if g(t, T_KIND) == END { continue; }
+        let other = file.at != p.file.at || file.size != p.file.size;
+        if other || p.line != line && p.line != line + 1 {
+            if x.size != 0 { x.byte(10); }
+            x.text(b"#line ");
+            x.number(p.line);
+            if other {
+                x.text(b" \"");
+                let mut k = 0u64;
+                while k < p.file.size { let c = p.file.get(k); if c == 92 { x.byte(92); } x.byte(c); k += 1; }
+                x.byte(34);
+            }
+            x.byte(10);
+        } else if p.line == line + 1 { x.byte(10); }
+        (file, line) = (p.file, p.line);
+        if g(t, T_KIND) == LINE_END { x.byte(10); line += 1; continue; }
+        if token_text(t).is(b"__pack_matrix") && i + 2 < l.count {
+            x.text(b"\n#pragma pack_matrix(");
+            x.bytes(token_text(l.record(i + 1)));
+            x.text(b")\n");
+            i += 3;
+            (file, line) = (NOTHING, 0);
+            continue;
+        }
+        x.bytes(token_text(t));
+        x.byte(32);
+    }
+    x
+}
