@@ -33,13 +33,13 @@ ___
 | Using and building Mast | |
 | --- | --- |
 | [Technical guide](docs/technical.md) | Commands, what is where in this repository, building and testing |
-| [Signature table](signatures/README.md) | How each Windows function is described, and how to add one |
+| [Signature table](signatures/README.md) | How each Windows function is described, and how much of it is there |
 | [Platform facts](docs/platform-facts.md) | What was measured or looked up about macOS and Windows |
 | [Differences from Windows](docs/deviations.md) | Where Mast's windows differ from Microsoft's pages, and why |
 
 | Progress | |
 | --- | --- |
-| [M0](docs/m0.md) | The compiler for arm64 and the proof that the plan works |
+| [M0](docs/m0.md) | The arm64 model checked against Apple silicon, and the first Windows function in Rattle |
 | [M1](docs/m1.md) | The loader, the interpreter, files and the registry |
 | [M2](docs/m2.md) | The translator from x86-64 to arm64 |
 | [M3](docs/m3.md) | Threads, child processes, the translation cache and speed |
