@@ -76,7 +76,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
     }
 }
 
-public struct Settings: Sendable, Equatable, Codable {
+public struct Preferences: Sendable, Equatable, Codable {
     public enum Theme: String, Sendable, Codable, CaseIterable { case mast, blue, red }
     public enum Appearance: String, Sendable, Codable, CaseIterable { case system, light, dark }
 
@@ -120,29 +120,29 @@ public struct Settings: Sendable, Equatable, Codable {
 }
 
 /// Keeps the settings in a file outside the app. Values that a newer version put there stay when an older one saves.
-public struct SettingsFile: Sendable {
+public struct PreferencesFile: Sendable {
     public let url: URL
     public init(_ url: URL) { self.url = url }
 
     /// A file that isn't JSON is set aside, not overwritten.
-    public func load() -> Settings {
-        guard let data = try? Data(contentsOf: url) else { return Settings() }
-        if let settings = try? JSONDecoder().decode(Settings.self, from: data) { return settings }
+    public func load() -> Preferences {
+        guard let data = try? Data(contentsOf: url) else { return Preferences() }
+        if let settings = try? JSONDecoder().decode(Preferences.self, from: data) { return settings }
         let aside = url.deletingLastPathComponent().appending(path: "settings-unreadable.json")
         try? FileManager.default.removeItem(at: aside)
         try? FileManager.default.moveItem(at: url, to: aside)
-        return Settings()
+        return Preferences()
     }
 
-    public func save(_ settings: Settings) throws {
+    public func save(_ settings: Preferences) throws {
         let new = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any] ?? [:]
         var whole = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-        for key in Settings.names { whole[key] = new[key] }
+        for key in Preferences.names { whole[key] = new[key] }
         try Files.write(JSONSerialization.data(withJSONObject: whole, options: [.prettyPrinted, .sortedKeys]), to: url)
     }
 }
 
-extension Settings {
+extension Preferences {
     static let names = ["engine", "metalHUD", "rayTracing", "games", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
                         "automaticUpdates", "openingAnimation", "started"]
 }

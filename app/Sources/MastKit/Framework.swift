@@ -43,7 +43,7 @@ public struct Framework: Sendable, Equatable {
 
     /// How a program is started with a choice. The variables are the command's own, which all that it starts gets; `--env` would
     /// give them to the Windows program, where the engines don't look.
-    public func process(for program: URL, settings: Settings, environment: [String: String] = ProcessInfo.processInfo.environment) -> Process {
+    public func process(for program: URL, settings: Preferences, environment: [String: String] = ProcessInfo.processInfo.environment) -> Process {
         let process = Process()
         process.executableURL = command
         process.arguments = ["run", program.path]

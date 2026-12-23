@@ -1,0 +1,155 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import AppKit
+import MastKit
+import SwiftUI
+
+struct MastApp: App {
+    @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
+    @Held private var model = Model()
+
+    var body: some Scene {
+        Window("Mast", id: "main") {
+            Root().environment(model)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 1020, height: 720)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button(L("run.button")) { model.runProgram() }.keyboardShortcut("o").disabled(model.framework == nil || model.running != nil)
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button(L("menu.settings")) { model.section = .settings }.keyboardShortcut(",")
+                Button(L("updates.check")) {
+                    model.section = .updates
+                    Task { await model.checkForUpdates() }
+                }
+            }
+            CommandGroup(replacing: .sidebar) {
+                ForEach(Array(Section.allCases.enumerated()), id: \.element) { n, section in
+                    Button(section.title) { model.section = section }.keyboardShortcut(KeyEquivalent(Character("\(n + 1)")))
+                }
+            }
+            CommandGroup(replacing: .toolbar) {}
+            CommandGroup(replacing: .help) {}
+        }
+    }
+}
+
+final class Delegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+}
+
+struct Root: View {
+    @Environment(Model.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    var body: some View {
+        let paint = Paint(palette: .of(model.settings.theme, dark: scheme == .dark))
+        ZStack {
+            HStack(spacing: 0) {
+                Sidebar()
+                Line(vertical: true)
+                page.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if let request = model.picker { PickerLayer(request: request) }
+            if !model.opened {
+                Opening(text: opening) {
+                    withAnimation(still ? nil : .easeOut(duration: 0.3)) { model.opened = true }
+                }
+                .transition(.opacity)
+            }
+        }
+        .coordinateSpace(.named("window"))
+        .ignoresSafeArea()
+        .background(paint.paper.ignoresSafeArea())
+        .frame(minWidth: 860, minHeight: 560)
+        .environment(\.paint, paint)
+        .environment(\.locale, Language.locale)
+        .environment(\.layoutDirection, Language.isRightToLeft ? .rightToLeft : .leftToRight)
+        .tint(paint.path)
+        .background(WindowPaint(color: paint.palette.paper))
+        // A new language makes every text anew.
+        .id(model.settings.language ?? "")
+        .onAppear { if model.libraries == nil { model.applyAppearance(); model.start() } }
+        .task { if !model.settings.openingAnimation { model.opened = true } }
+    }
+
+    private var opening: String? { if case .installing(let version) = model.update { L("updates.installing", version) } else { nil } }
+
+    @ViewBuilder private var page: some View {
+        switch model.section {
+        case .start: StartPage()
+        case .games: GamesPage()
+        case .graphics: GraphicsPage()
+        case .engines: EnginesPage()
+        case .toolkit: ToolkitPage()
+        case .updates: UpdatesPage()
+        case .settings: SettingsPage()
+        }
+    }
+}
+
+/// Gives the window itself the paper's colour, so that no material of macOS's shows at its edges or while it is resized.
+struct WindowPaint: NSViewRepresentable {
+    let color: UInt32
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) {
+        let color = NSColor(Palette.color(color))
+        DispatchQueue.main.async {
+            guard let window = view.window else { return }
+            window.backgroundColor = color
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.isMovableByWindowBackground = true
+        }
+    }
+}
+
+struct Sidebar: View {
+    @Environment(\.paint) private var paint
+    @Environment(Model.self) private var model
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                SmallMark()
+                Text(verbatim: "Mast").font(.system(size: 17, weight: .semibold)).foregroundStyle(paint.ink)
+            }
+            .padding(.horizontal, 18).padding(.top, 52).padding(.bottom, 22)
+            ForEach(Section.allCases) { section in
+                if section == .updates { Line().padding(.horizontal, 18).padding(.vertical, 10) }
+                item(section)
+            }
+            Spacer()
+            if let name = model.running {
+                Loading(text: L("run.running", name)).padding(.horizontal, 18).padding(.bottom, 10)
+            }
+        }
+        .frame(width: 216, alignment: .leading)
+    }
+
+    private func item(_ section: Section) -> some View {
+        let chosen = model.section == section
+        return Button { model.section = section } label: {
+            HStack(spacing: 12) {
+                Glyph(section: section).stroke(chosen ? paint.path : paint.soft, lineWidth: 1.2).frame(width: 16, height: 16)
+                    .flipsForRightToLeftLayoutDirection(section == .start || section == .settings).accessibilityHidden(true)
+                Text(verbatim: section.title).font(chosen ? Face.title : Face.text).foregroundStyle(chosen ? paint.ink : paint.soft)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if section == .updates, waits { MarkView(.full) }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 8)
+            .overlay(alignment: .leading) { if chosen { paint.path.frame(width: 2) } }
+        }
+        .buttonStyle(PlainPress())
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    private var waits: Bool {
+        switch model.update { case .found, .ready: true; default: false }
+    }
+}

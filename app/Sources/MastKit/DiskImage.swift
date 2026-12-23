@@ -11,6 +11,7 @@ public struct DiskImage: Sendable, Equatable {
         /// The text as the image has it.
         public let text: Data
         public let isRTF: Bool
+        public init(text: Data, isRTF: Bool) { self.text = text; self.isRTF = isRTF }
     }
 
     /// Whether there is a licence to accept, and its text if that is one that can be shown.

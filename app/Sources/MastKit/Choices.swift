@@ -8,7 +8,7 @@ public enum Choices {
     public static let hud = "MTL_HUD_ENABLED"
     public static let rayTracing = "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING"
 
-    public static func file(for settings: Settings) -> LineFile {
+    public static func file(for settings: Preferences) -> LineFile {
         var lines = [LineFile.Line("choices", "1")]
         for library in settings.knownLibraries where canName(library) { lines.append(.init("library", library + "/steamapps/common")) }
         lines.append(.init("game"))
@@ -28,18 +28,18 @@ public enum Choices {
     static func canName(_ path: String) -> Bool { path.hasPrefix("/") && path != "/" && LineFile.canHold(path) }
 
     /// Writes the file if it says something else by now.
-    public static func write(_ settings: Settings, to places: Places) throws {
+    public static func write(_ settings: Preferences, to places: Places) throws {
         try Files.write(Data(file(for: settings).text.utf8), to: places.choices)
     }
 
     /// The same choice as an environment, for a program that the app itself starts.
-    public static func environment(for settings: Settings) -> [String: String] {
+    public static func environment(for settings: Preferences) -> [String: String] {
         ["MAST_BRIDGES": settings.engine.bridges, hud: settings.metalHUD ? "1" : "0", rayTracing: settings.rayTracing ? "1" : "0"]
     }
 
     /// Takes what was found into the settings: where each game with a choice is, and which libraries there are. A library whose drive
     /// is away stays known. One whose drive is there and which is gone doesn't.
-    public static func remember(_ libraries: [SteamLibrary], in settings: inout Settings, volumes: URL) {
+    public static func remember(_ libraries: [SteamLibrary], in settings: inout Preferences, volumes: URL) {
         for library in libraries {
             for game in library.games where settings.games[game.app] != nil { settings.games[game.app]?.folder = game.folder.path }
         }

@@ -189,7 +189,7 @@ public struct Installer: Sendable {
     }
 
     let places: Places
-    let app: InstalledApp
+    public let app: InstalledApp
 
     public init(places: Places, app: InstalledApp) { self.places = places; self.app = app }
 

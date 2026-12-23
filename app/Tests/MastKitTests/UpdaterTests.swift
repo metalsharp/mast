@@ -72,7 +72,7 @@ extension Stand {
         let new = stand.installer(running: "0.2")
         #expect(new.recover() == .updated(from: "0.1", to: "0.2"))
         #expect(old.hasStarted && stand.beside == ["Mast.app"] && new.recover() == .nothing)
-        #expect(SettingsFile(stand.places.settings).load().theme == .red)
+        #expect(PreferencesFile(stand.places.settings).load().theme == .red)
         try Signature.check(stand.root.appending(path: "Apps/Mast.app"), requirement: ours)
     }
 

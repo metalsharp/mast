@@ -7,9 +7,9 @@ import Testing
 
 @Suite struct SettingsTests {
     @Test func comeBackAsTheyWere() throws {
-        let stand = try Stand(), file = SettingsFile(stand.places.settings)
-        #expect(file.load() == Settings())
-        var s = Settings()
+        let stand = try Stand(), file = PreferencesFile(stand.places.settings)
+        #expect(file.load() == Preferences())
+        var s = Preferences()
         s.engine = .own("my-dxvk"); s.metalHUD = true; s.theme = .red; s.language = "de"; s.automaticUpdates = false
         s.games["20"] = GameChoice(engine: .d3dMetal, rayTracing: true, folder: "/x/y z")
         s.libraries = ["/a b"]
@@ -18,14 +18,14 @@ import Testing
     }
 
     @Test func everyValueIsWrittenByName() throws {
-        var s = Settings()
+        var s = Preferences()
         s.language = "de"; s.framework = "/f"
         let keys = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as? [String: Any]).keys
-        #expect(Set(keys) == Set(Settings.names))
+        #expect(Set(keys) == Set(Preferences.names))
     }
 
     @Test func keepsWhatANewerVersionWroteAndSurvivesBadValues() throws {
-        let stand = try Stand(), file = SettingsFile(stand.places.settings)
+        let stand = try Stand(), file = PreferencesFile(stand.places.settings)
         try stand.file("Support/App/settings.json", #"{"future": [1, 2], "theme": "neon", "metalHUD": true, "engine": "mullion", "language": "fr"}"#)
         var s = file.load()
         #expect(s.theme == .mast && s.metalHUD && s.language == "fr")
@@ -37,16 +37,16 @@ import Testing
     }
 
     @Test func setsAnUnreadableFileAside() throws {
-        let stand = try Stand(), file = SettingsFile(stand.places.settings)
+        let stand = try Stand(), file = PreferencesFile(stand.places.settings)
         try stand.file("Support/App/settings.json", "{ half")
-        #expect(file.load() == Settings())
+        #expect(file.load() == Preferences())
         #expect(stand.has(stand.places.support.appending(path: "App/settings-unreadable.json")))
     }
 }
 
 @Suite struct ChoicesTests {
     @Test func writesTheFormatOfTheCore() throws {
-        var s = Settings()
+        var s = Preferences()
         s.engine = .dxvk; s.metalHUD = true
         s.knownLibraries = ["/Volumes/Games/SteamLibrary", "/bad\nname"]
         s.games = ["1": GameChoice(engine: .own("mine"), folder: "/Volumes/Games/SteamLibrary/steamapps/common/A Game # 2"),
@@ -72,7 +72,7 @@ import Testing
     @Test func remembersGamesWhoseDriveIsAway() throws {
         let stand = try Stand()
         try stand.manifest("Volumes/Stick/SteamLibrary", app: "20", name: "Game", folder: "Game")
-        var s = Settings()
+        var s = Preferences()
         s.games["20"] = GameChoice(engine: .dxvk)
         Choices.remember(Steam(places: stand.places).find().libraries, in: &s, volumes: stand.places.volumes)
         #expect(s.games["20"]?.folder?.hasSuffix("common/Game") == true)
@@ -106,7 +106,7 @@ import Testing
         let new = try #require(Framework(folder))
         #expect(new.readsChoices && !new.readsEngines && !new.tellsLastGame)
         #expect(Framework.find(named: "/nowhere", app: stand.root.appending(path: "F/Mast.app"))?.folder.lastPathComponent == "mast.framework")
-        var s = Settings()
+        var s = Preferences()
         s.engine = .d3dMetal; s.metalHUD = true
         let program = stand.root.appending(path: "a game.exe"), process = new.process(for: program, settings: s)
         try process.run()
