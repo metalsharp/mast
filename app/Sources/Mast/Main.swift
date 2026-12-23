@@ -64,6 +64,8 @@ enum Picture {
         case "picker":
             model.picker = PickerRequest(options: model.choices.map { .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text), enabled: model.problem($0) == nil) },
                                          selected: "mullion", frame: CGRect(x: 760, y: 330, width: 210, height: 28)) { _ in }
+        case "long":
+            model.picker = PickerRequest(options: (1...30).map { .init(id: String($0), title: "Tool \($0).exe", text: "tools") }, selected: "3", frame: CGRect(x: 690, y: 400, width: 264, height: 28)) { _ in }
         case "next": model.settings.next = NextGame(engine: .d3dMetal)
         case "running": model.said = L("cache.cleared", Int64(48 << 20).asSize) + " " + L("cache.running", "FROSTLINE.exe")
         // The page of a game, by Steam's number.

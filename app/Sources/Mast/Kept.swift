@@ -67,7 +67,9 @@ struct Fold<Content: View>: View {
     let title: String
     @Held private var open: Bool
     let content: Content
-    init(title: String, open: Bool = false, @ViewBuilder content: () -> Content) { self.title = title; _open = Held(wrappedValue: open); self.content = content() }
+    /// It opens by itself when something in it gets a value, and never closes by itself.
+    private let filled: Bool
+    init(title: String, open: Bool = false, @ViewBuilder content: () -> Content) { self.title = title; filled = open; _open = Held(wrappedValue: open); self.content = content() }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Button { open.toggle() } label: {
@@ -78,6 +80,7 @@ struct Fold<Content: View>: View {
             if open { content }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: filled) { if filled { open = true } }
     }
 }
 

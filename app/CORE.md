@@ -8,7 +8,7 @@ that the choice is kept and isn't used yet.
 
 | File | Who writes it | What it is for |
 | --- | --- | --- |
-| [`choices.conf`](#choices) | The app | The engine and the switches that games start with |
+| [`choices.conf`](#choices) | The app | The engine, the switches and the [options](#what-a-game-is-told-and-how-it-is-shown) that games start with |
 | [`Engines/ID/engine.conf`](#engines-of-the-persons-own) | The app | An engine made of the person's own Windows DLLs |
 | [`next-used.conf`](#the-next-game) | The core | That a choice for one game alone has been used |
 | [`last-game.conf`](#what-a-game-got) | The core | What the last game really got |
@@ -45,6 +45,9 @@ game /Volumes/Games/SteamLibrary/steamapps/common/Example Game
 bridges DXVK,MetalVulkan
 set MTL_HUD_ENABLED=1
 unset VKD3D_FRAME_RATE
+override winhttp.dll=n,b
+arguments -windowed
+windows 7
 
 next 1798000000000
 bridges D3DMetal
@@ -58,6 +61,7 @@ bridges D3DMetal
 | `bridges` | As `MAST_BRIDGES` has it. `user/ID` is an engine of the person's own |
 | `set` | `NAME=value`, a variable of the host's process, not of the guest's |
 | `unset` | `NAME`, a variable that all games have and this one hasn't |
+| `variable` and [eleven more](#what-a-game-is-told-and-how-it-is-shown) | What the program is told, and how it is shown |
 | `next` | A number. What follows is for [one game alone](#the-next-game). It comes last |
 
 **Which section counts.** From the weakest to the strongest: the one without a folder, then, line by line over it, the one whose
@@ -66,7 +70,7 @@ after `realpath`, as a library can be reached by a link.
 
 **What is a game.** A program below a `library` or below the folder of a `game`. Also one that `mast_launch` itself starts and
 that `image::is_game` calls one. Steam, its pages and the redistributables are none of these and keep the default engine, so that a
-choice can't break the launcher.
+choice can't break the launcher: programs in `/Steamworks Shared/`, `/_CommonRedist/` and `/_Redist/` are never games, also in a library.
 
 **Which variables.** `set` and `unset` are for names in capitals, digits and `_` that begin with one of these and go on: `MULLION_`,
 `DXVK_`, `VKD3D_`, `MVK_CONFIG_`, `METALSHARP_`, `WINEMETALGL_`, `METALCL_`, `D3DM_`, `MTL_HUD_`. Any other name is skipped: the file must
@@ -83,6 +87,8 @@ for its own switches, and lets a person add others to a game:
 | Memory saver, keep memory ready | `MULLION_LOSSY_TEXTURES`, `MULLION_RESIDENCY_HEARTBEAT` |
 | Detailed log | `MULLION_TRACE_GPU`, `_MEMORY`, `_SHADER` and `_PRESENT`, and `MULLION_LOG_PATH`, which is `~/Library/Logs/Mast` |
 
+With an engine `user/ID` these variables also go into the program's own environment, as a Windows build of DXVK reads them there.
+
 **When it is read.** By whoever starts the process, right before `posix_spawn`: `mast_launch` for the first one and
 `spawn` in `child.rt` for those that a program starts. It puts `MAST_BRIDGES` and the variables into the new process's
 environment, and leaves out the ones of these names that it has itself. So a game gets what is in the file at that moment, however
@@ -92,6 +98,33 @@ before Metal is loaded, which reads some of them only once. A process keeps what
 **A person at a terminal comes first.** If the environment that `mast_launch` is called with has `MAST_BRIDGES` or one of the
 variables, it adds `MAST_CHOICES=none`, which goes down to all that the program starts, and the file isn't read. The tests can
 set it too. `MAST_CHOICES=/a/file` names another file.
+
+### What a game is told, and how it is shown
+
+These words need `options 1` in [`features`](#what-the-framework-can-do). They stand in a `game` section, with a folder or without, or in
+`next`. The game's line wins over the one for all games, and `default` as the value undoes that one.
+
+| Word | Value |
+| --- | --- |
+| `variable` | `NAME=value`, a variable of the Windows program's own, with any name. A line for each |
+| `without` | `NAME`, one that is taken away from the program |
+| `override` | `NAME=ORDER`: where a DLL comes from. NAME is with or without `.dll`, and ORDER is `n` (the game's), `b` (Mast's), `n,b`, `b,n`, `d` (none) or `default`. `b` counts also for a DLL that the game names with its own folder. The [core's own DLLs](#engines-of-the-persons-own) are skipped |
+| `arguments` | Added to the command line of what the launcher starts, not of what the game starts itself. Quotes stay as they are. There is no `default` for this word: a line without a value undoes the one for all games |
+| `start` | Another program to start, a path from the game's folder on. No part of it may begin with `..`. Only in a section with a folder |
+| `windows` | `xp`, `vista`, `7`, `8`, `8.1`, `10` or `11`, which is what Mast says by itself |
+| `cores` | 1 to 64, how many processors the program sees |
+| `priority` | `low` |
+| `screen` | `1600x900`, the size of the screen that the game sees, from 320x200 to 16384x16384. A full-screen picture is fitted to the display |
+| `display` | `window`: a full-screen game in a window. `full`: a windowed one over the whole screen |
+| `retina` | `yes`: the program's screen has the display's real pixels. `no`: no size above its points is offered. `screen` counts more |
+| `log` | `yes`: writes `~/Library/Logs/Mast/PROGRAM.exe-display.log` |
+
+**Two kinds of variables.** The app has one list for both. A name that begins as the engines' do goes to `set`, any other to `variable`.
+So whatever a person types, nothing but the engines' names gets into the Mac's process.
+
+**Mods.** BepInEx, ASI loaders and others come as a `winhttp.dll`, `version.dll` or `dinput8.dll` beside the program. Mast has its own
+of these, which come first, so the mods need `override winhttp=n,b`. The app offers that when it finds one of them, or a `winmm.dll` or
+`dwmapi.dll`, in the folder of one of the game's programs. It writes nothing by itself.
 
 ### The next game
 
@@ -110,6 +143,8 @@ with `bridges`. It is for the first game that starts from then on, a game as abo
    ```
 3. Many games start with a launcher that starts the real one. So the process gets `MAST_NEXT` with the value of `bridges`, as
    `MAST_NEXT=D3DMetal`, and hands it down. A game that is started with this variable gets that engine, whatever the files say by then.
+
+The lock is a file of its own beside the other, `next-used.lock`, which stays there.
 
 The app watches the folder. When it sees the number, it takes the section out of the file and shows that things are as before.
 
@@ -152,8 +187,8 @@ narrow d3d11.dll
 5. DLLs that are the core's own are never replaced, and the app doesn't accept them: `ntdll`, `kernel32`, `kernelbase`, `user32`,
    `win32u`, `gdi32`, `gdi32full`, `advapi32`, `sechost`, `rpcrt4`, `combase`, `ole32`, `ucrtbase`, `msvcrt`, `ws2_32`, and
    all `api-ms-win-…` and `ext-ms-…`.
-6. A DLL that isn't there, is for another processor or fails in `DllMain` with a load at the program's start is passed over, and
-   `last-game.conf` says so.
+6. A DLL that isn't there, is for another processor or is one of the core's own is passed over, and `last-game.conf` says so in a
+   `problem` line. One that fails in its `DllMain` isn't passed over.
 
 **Why no Mac libraries.** A dylib that isn't signed with Mast's identity or by Apple can't be loaded into `mast-host`: library
 validation refuses it, and turning that off would weaken every program that Mast runs. The app says so when it is given one,
@@ -182,6 +217,7 @@ set MTL_HUD_ENABLED=1
 | `got` | The engine whose Direct3D, DXGI, Vulkan or OpenGL was loaded first, `user/ID` for a person's own |
 | `problem` | A sentence in English for the log, once for each thing that was passed over |
 | `set` | A variable that it started with |
+| `windows`, `cores`, `screen` … | The [options](#what-a-game-is-told-and-how-it-is-shown) that it started with. `variable` and `without` aren't here, as a value can be a secret, and the app's report leaves those values out for the same reason |
 
 ## What the framework can do
 
@@ -192,10 +228,11 @@ version of its format:
 choices 1
 engines 1
 last-game 1
+options 1
 ```
 
 `choices 1` stands for all of [Choices](#choices), `next` and `unset` included. Nothing has read the file before these were added, so the
-version stayed.
+version stayed. `options 1` stands for the twelve words that tell a game something or show it differently.
 
 A framework without the file does none of it. The app looks here and shows "kept, and not used yet" beside what the framework
 in use can't do. The line is added in the same change that makes it true.
@@ -204,7 +241,7 @@ in use can't do. The line is added in the same change that makes it true.
 
 The app counts and clears the engines' caches in `~/Library/Caches/Mast/Bridges/PROGRAM.exe`, by the names that the engines' sources
 give them (`Sources/MastKit/Caches.swift`). All else in that folder stays: `cookies`, `nvngx.dll`, MoltenVK's `.msc-deny` and
-`.msc-suspect`, and whatever it doesn't know. It relies on four things in the core:
+`.msc-suspect`, and whatever it doesn't know. It relies on these things in the core:
 
 - A cache of a new kind, or under a new name, has to be added there, or the app leaves it.
 - `com.apple.metal` may be a link to `Mast/PROGRAM.exe` in macOS's own cache folder, as `metal_folder` makes it. The app follows
@@ -212,14 +249,19 @@ give them (`Sources/MastKit/Caches.swift`). All else in that folder stays: `cook
 - Which program runs is told by the files that the `mast-host` processes have open, as a process that a program starts has the
   arguments of the first one. A game that has none of its caches open can't be told, and then the app clears nothing. A lock that each process
   holds in its cache folder from its start on would make that certain.
-- **Asked for:** where D3DMetal keeps its shaders. Apple's framework decides that by itself, and Mast's sources don't say it. Until the
-  core gives it a folder of its own or names the place, the app says that it doesn't know.
+- D3DMetal's cache is `d3dm/PROGRAM.exe/shaders.cache` in macOS's own cache folder (`getconf DARWIN_USER_CACHE_DIR`), as Apple's
+  framework names it by the process and `load` in `host/bridge.c` gives the process the program's name. Only `shaders.cache` is cleared.
+
+**D3DMetal's folder isn't Mast's alone.** MetalSharp's Wine has the same one with the same names. So clearing a game's cache clears it for
+both, and the app says so. For all games it clears only those of programs that have a folder in `Bridges/` too, so a game that only
+MetalSharp ever ran keeps its shaders. A cache that any process has open stays, whoever's it is. `d3dm/mast-host` is what all games shared
+until the framework had `options 1`; it goes with "for all games", and a game that has only that one open can't be told.
 
 ## What works without this
 
 The app starts a single program through `mast run` with `MAST_BRIDGES` and the variables in that command's own environment: the next
 game's engine, then those of the game whose folder it is in, then those of all games. That reaches the program and all that it starts,
-today. With a framework that has `choices 1` the app sends no variables, as they would come before the file. It does nothing for a game that a Steam starts which already runs.
+today. The options don't go that way: they need the file. With a framework that has `choices 1` the app sends no variables, as they would come before the file. It does nothing for a game that a Steam starts which already runs.
 
 ---
 

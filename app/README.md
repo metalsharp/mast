@@ -41,11 +41,13 @@ the build finds `build/mast.framework` by itself.
 | --- | --- |
 | Steam's libraries, inside and outside the Mac | ● Works. New games, removed ones and drives that come and go show up by themselves |
 | Pictures of games | ● From Steam's cache on the Mac, else from its public server by the game's number, or the person's own |
-| Clearing shader caches, of one game or of all, by engine | ● Works, tried on made-up folders. A game that runs keeps its own. Where D3DMetal keeps its shaders isn't known |
+| Clearing shader caches, of one game or of all, by engine | ● Works, tried on made-up folders. A game that runs keeps its own. D3DMetal's is [shared with MetalSharp](CORE.md#the-caches-that-the-app-clears) |
 | Engine and switches for a program started in the app | ● Works, by the variables that Mast has now |
-| Engine and switches for a game that Steam starts: for the next one alone, for each, or for all | ◐ Kept in `choices.conf`, and waits for the core to read it |
+| Engine and switches for a game that Steam starts: for the next one alone, for each, or for all | ◐ Kept in `choices.conf`, which a framework with `choices 1` reads. No game has shown it yet |
+| A game's screen size, window, Retina, Windows version, processors, priority, start program, arguments, DLL overrides and own variables | ◐ The same, with `options 1`. The core's own test program got all of them but Retina, window, priority and log from a file that the app wrote |
+| Mods | ● Finds the DLL that a loader comes as, and offers the override that it needs |
 | Frame limit, MetalFX, Reflex, Mullion's switches, variables | ◐ Given to the engines by the variables that they read. No game has shown the effect yet |
-| A person's own DLLs as an engine | ◐ Made, checked and kept, and waits for the core to load it |
+| A person's own DLLs as an engine | ◐ Made, checked and kept, and needs a framework with `engines 1` |
 | What the last game really got | ◐ Shown as soon as the core writes it |
 | D3DMetal's setup | ● Works with a stand-in image. Nobody has gone through it with Apple's yet, as that takes a person's own yes to Apple's licence |
 | Updates | ● Work with a stand-in feed. There is no release yet, and the app says so |
@@ -58,7 +60,7 @@ do. Until then the pages say "Kept, but not used yet", and the drawing on the Gr
 | Folder | What it has |
 | --- | --- |
 | `Sources/MastKit` | Everything that the app does, without a window: Steam's files, preferences, engines, caches, pictures, disk images, updates |
-| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Theme.swift` its colours, `Emblem.swift` its drawings, `Pages.swift`, `GamePage.swift` and `MorePages.swift` its pages, `Kept.swift` the rows for settings and caches |
+| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Theme.swift` its colours, `Emblem.swift` its drawings, `Pages.swift`, `GamePage.swift` and `MorePages.swift` its pages, `Kept.swift` and `OptionRows.swift` the rows for settings and caches |
 | `Resources` | `Info.plist`, and a folder of texts for each language |
 | `Tests` | `MastKitTests` for the first and `MastTests` for texts and colours. All data in them is made up |
 
@@ -85,7 +87,7 @@ In `~/Library/Caches/Mast`, where all of it can be made again:
 | `Bridges` | The engines' caches. The app counts and clears those that it [knows](CORE.md#the-caches-that-the-app-clears), and nothing else |
 | `Translations` | The core's. The app clears it only when no Windows program runs |
 
-Mullion's detailed log goes to `~/Library/Logs/Mast`.
+Mullion's detailed log and the display log go to `~/Library/Logs/Mast`. D3DMetal's cache is in a folder of Apple's own.
 
 ## Updates
 
@@ -125,7 +127,8 @@ Measured with the release build on an Apple silicon Mac with macOS 27.4, 12 game
 | --- | --- |
 | Memory after the start (`footprint`) | 30 MB |
 | Memory with the list of games and their pictures | 37 MB |
-| Memory after a while in most of the new pages | 40 MB |
+| Memory after a while in most pages | 40 MB |
+| Memory after every part of a game's page was open and in use | 56 MB |
 | Processor time in 30 idle seconds | 0.00 s |
 | Threads when idle | 4 |
 

@@ -8,7 +8,7 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 
 | Mark | Meaning |
 | --- | --- |
-| ● | Mast has it. Whether an engine really heeds it, no game has shown yet |
+| ● | Mast has it. The rows from DLL overrides to display log need a framework with `options 1`. Whether an engine really heeds a switch, no game has shown yet |
 | ◐ | Mast has something equal, or a simpler form of it |
 | ○ | It would make sense, and needs something in the core first |
 | – | It is only about Wine, Rosetta or FEX, and falls away |
@@ -25,23 +25,23 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 | Limit framerate | ● | 30, 60 or none, for all games or one |
 | Metal HUD | ● | For all games or one |
 | HUD metrics | ◐ | Four sets in place of twenty boxes. `MTL_HUD_ELEMENTS` as a variable takes any |
-| Environment variables | ● | For a game, with the engines' own names only, see [What the core reads](CORE.md#choices) |
+| Environment variables | ● | For a game, any name. The engines' own go to the engines and all others to the game, `-NAME` takes one away, and each can be edited or removed |
 | Shader caches, removed by lane | ● | On the game's page, with sizes, and on Storage for all games. A running game keeps its own |
 | Favorite, hide from library | ● | On the game's page |
 | Card art | ● | From Steam's own cache, else from its public server, or a picture of the person's own |
 | Make report | ◐ | A text file from Storage, without the user name. It has no logs in it |
-| DLL overrides | ◐ | [An engine of the person's own](README.md#what-works), with a switch to come before the game's DLLs |
-| Launch arguments | ◐ | Steam's launch options do it, for each game |
+| DLL overrides | ● | For a game: `n`, `b`, `n,b`, `b,n` or `d`, by name or as a whole line from a guide. [An engine of the person's own](README.md#what-works) does it for graphics DLLs |
+| Launch arguments | ● | For a game. They follow Steam's own launch options |
 | Name | ◐ | A game is called what Steam calls it |
-| D3DMetal cache | ○ | Nothing in Mast reads `METALSHARP_PIPELINE_CACHE`. Clearing waits for the place where D3DMetal keeps it |
-| RTX Remix | ○ | The switch for ray tracing is there. The rest that Remix needs isn't tried |
-| Launch executable | ○ | Steam decides which program it starts. The app can start any single program |
-| Display mode, resolution, custom resolution | ○ | The core has no setting for it |
-| High resolution (Retina) | ○ | The same |
-| Windows version | ○ | The core has no setting for it |
-| CPU cores | ○ | The core has no setting for it |
-| Low priority | ○ | The core would have to lower it when it starts a game |
-| Display log | ○ | The core has no such log |
+| D3DMetal cache | ◐ | Clearing it is there, on the game's page and on Storage. Nothing in Mast reads `METALSHARP_PIPELINE_CACHE`, which makes it larger |
+| RTX Remix | ◐ | What it needs can be set by hand: ray tracing, and an override for its `d3d9.dll`. No switch of its own, and not tried |
+| Launch executable | ● | For a game, from a list of the programs in its folder |
+| Display mode, resolution, custom resolution | ● | For all games or one: eight sizes, or any from 320x200 to 16384x16384 |
+| High resolution (Retina) | ● | For all games or one. Nothing has to restart for it |
+| Windows version | ● | XP to 11, for all games or one |
+| CPU cores | ● | For all games or one, also when Steam starts the game |
+| Low priority | ● | For all games or one |
+| Display log | ● | For all games or one, in the folder that Storage opens |
 | Vulkan renderer | ○ | Mast has MoltenVK alone, in MetalVulkan |
 | OpenGL renderer | ○ | Mast has WineMetalGL alone |
 | msync | – | Wine's own way to wait. Mast's waits are its own |
@@ -50,7 +50,8 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 | EAC on the Linux engine | – | FEX and a Linux Wine |
 | Controller input | – | On FEX, too, controllers work without it |
 | Wine configuration, registry editor, task manager, command prompt, control panel, installed programs | – | Wine's tools. For a program that hangs there is "Stop all Windows programs" |
-| Steam emulator, mod loader, pack as .app | – | Not settings but functions of their own. Not planned with this page |
+| Mod loader | ◐ | The app finds the DLL that a loader comes as and offers the override. It doesn't name the loader |
+| Steam emulator, pack as .app | – | Not settings but functions of their own. Not planned with this page |
 
 ## The app's settings
 
