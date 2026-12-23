@@ -351,6 +351,9 @@ static CGPoint on_mac(CGPoint p) {
 // a window that doesn't cover its display, or that no engine draws in, only a hidden pointer is held.
 static int cursor_hidden;
 extern int mast_bridge_draws_in(uint64_t slot);
+// AppKit's, in the window's coordinates; the headers don't have it, so whether it is there is asked first.
+@interface NSWindow (MastConfines) @property NSRect mouseConfinementRect; @end
+static NSWindow *confined;                  // compared only: its window may be gone
 void mast_log_display(const char *format, ...);
 static int has_the_mouse(void) {
     for (int i = 0; i < SLOTS; i++) {
@@ -363,6 +366,9 @@ static int has_the_mouse(void) {
     }
     return -1;
 }
+// The Mac counts a jump that a program makes as the mouse's in the next event. A pointer moved after each event would never
+// stop, so a hidden one stays parked while its place is only counted. One that is seen, where the Mac can't confine it, moves.
+static void show_place(void) { if (!cursor_hidden) CGWarpMouseCursorPosition(held_at); }
 static void hold_pointer(void) {
     int asked = clip_slot >= 0 && slots[clip_slot].used && [slots[clip_slot].window isKeyWindow];
     int who = asked ? clip_slot : has_the_mouse();
@@ -374,16 +380,32 @@ static void hold_pointer(void) {
         CGPoint a = on_mac(clip_asked.origin), b = on_mac(CGPointMake(CGRectGetMaxX(clip_asked), CGRectGetMaxY(clip_asked)));
         whole = CGRectMake(a.x, a.y, b.x - a.x, b.y - a.y);
     }
-    clip = whole;
-    int hold = !scripted && who >= 0 && [NSApp isActive];
-    if (hold != held) mast_log_display("the pointer is %s: ClipCursor of window %d, window %d has the mouse, cursor %s, program %s", hold ? "held" : "let go", clip_slot + 1, who + 1, cursor_hidden ? "hidden" : "shown", [NSApp isActive] ? "in front" : "behind");
+    int keep = !scripted && who >= 0 && [NSApp isActive];
+    // A pointer that the person sees stays the Mac's own, which confines it: moved by Mast, each move would count in the next.
+    NSWindow *in = keep && !cursor_hidden && [NSWindow instancesRespondToSelector:@selector(setMouseConfinementRect:)] ? slots[who].window : nil;
+    int hold = keep && !in && (asked || cursor_hidden);
+    if (hold != held || in != confined) mast_log_display("the pointer is %s: ClipCursor of window %d, window %d has the mouse, cursor %s, program %s", hold ? "held" : in ? "confined" : "free", clip_slot + 1, who + 1, cursor_hidden ? "hidden" : "shown", [NSApp isActive] ? "in front" : "behind");
     if (hold) {
-        if (!held) { CGEventRef now = CGEventCreate(NULL); held_at = CGEventGetLocation(now); CFRelease(now); }
+        clip = whole;
+        CGPoint before = held_at;
+        if (!held) { CGEventRef now = CGEventCreate(NULL); before = held_at = CGEventGetLocation(now); CFRelease(now); }
         keep_inside();
-        CGAssociateMouseAndMouseCursorPosition(false);
+        if (!held) CGAssociateMouseAndMouseCursorPosition(false);
+        if (!CGPointEqualToPoint(before, held_at)) show_place();
+        if (!held) CGWarpMouseCursorPosition(held_at);
+    } else if (held) {
+        // Where the program has it, which the parked one wasn't.
         CGWarpMouseCursorPosition(held_at);
-    } else if (held) CGAssociateMouseAndMouseCursorPosition(true);
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
     held = hold;
+    if (confined && confined != in) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == confined) [confined setMouseConfinementRect:NSZeroRect]; }
+    if (in) {
+        NSRect at = NSMakeRect(whole.origin.x, [[[NSScreen screens] firstObject] frame].size.height - whole.origin.y - whole.size.height, whole.size.width, whole.size.height);
+        at = [in convertRectFromScreen:at];
+        if (confined != in || !NSEqualRects(at, [in mouseConfinementRect])) [in setMouseConfinementRect:at];
+    }
+    confined = in;
 }
 @interface MastWindowView : NSView { @public int slot; NSEventModifierFlags last; } @end
 @implementation MastWindowView
@@ -396,14 +418,10 @@ static void hold_pointer(void) {
     if (not_the_script(kind >= 1 && kind <= 3)) return;
     if (kind == 0) mast_input_moved(e); else mast_input_button((uint32_t)[e buttonNumber], kind <= 3);
     NSPoint p = [e locationInWindow];
-    // An engine's picture may have come after the window filled the screen; and should the Mac's pointer have got out, it is
-    // taken back.
-    if (kind == 0 && slots[slot].full_width) {
-        CGPoint at = [e CGEvent] ? CGEventGetLocation([e CGEvent]) : held_at;
-        if (!held || !CGRectContainsPoint(CGRectInset(clip, -2, -2), at)) hold_pointer();
-    }
+    // An engine's picture may have come after the window filled the screen.
+    if (kind == 0 && !held && !confined && slots[slot].full_width) hold_pointer();
     if (held) {
-        if (kind == 0) { held_at.x += [e deltaX]; held_at.y += [e deltaY]; keep_inside(); CGWarpMouseCursorPosition(held_at); }
+        if (kind == 0) { held_at.x += [e deltaX]; held_at.y += [e deltaY]; keep_inside(); show_place(); }
         p = [[self window] convertPointFromScreen:NSMakePoint(held_at.x, [[[NSScreen screens] firstObject] frame].size.height - held_at.y)];
     }
     p = in_program(slot, [self convertPoint:p fromView:nil]);
@@ -1885,7 +1903,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         on_main(^{
             if (![NSApp isActive]) return;
             CGPoint there = on_mac(to);
-            if (held) { held_at = there; keep_inside(); CGWarpMouseCursorPosition(held_at); return; }
+            if (held) { held_at = there; keep_inside(); show_place(); return; }
             CGWarpMouseCursorPosition(there);
             // Without this the Mac ignores the mouse for a quarter of a second.
             CGAssociateMouseAndMouseCursorPosition(true);
